@@ -112,6 +112,7 @@ pub(crate) struct ColumnBuffers {
     pub(crate) stmts: cap::Vec<Node>,
     pub(crate) types: cap::Vec<Node>,
     pub(crate) type_ranges: cap::Vec<Range>,
+    pub(crate) type_scopes: cap::Vec<u32>,
     pub(crate) paths: cap::Vec<Node>,
     pub(crate) path_ranges: cap::Vec<Range>,
     pub(crate) rows: cap::Vec<Node>,
@@ -143,6 +144,7 @@ impl ColumnBuffers {
             stmts,
             types,
             type_ranges,
+            type_scopes,
             paths,
             path_ranges,
             rows,
@@ -170,6 +172,7 @@ impl ColumnBuffers {
         stmts.drop_with(alloc);
         types.drop_with(alloc);
         type_ranges.drop_with(alloc);
+        type_scopes.drop_with(alloc);
         paths.drop_with(alloc);
         path_ranges.drop_with(alloc);
         rows.drop_with(alloc);
@@ -202,6 +205,7 @@ impl<'a> Columns<'a> {
             stmts: cap::Vec::new(),
             types: cap::Vec::new(),
             type_ranges: cap::Vec::new(),
+            type_scopes: cap::Vec::new(),
             paths: cap::Vec::new(),
             path_ranges: cap::Vec::new(),
             rows: cap::Vec::new(),
@@ -243,6 +247,7 @@ impl<'a> Columns<'a> {
             stmts: &self.buffers.0.stmts,
             types: &self.buffers.0.types,
             type_ranges: &self.buffers.0.type_ranges,
+            type_scopes: &self.buffers.0.type_scopes,
             paths: &self.buffers.0.paths,
             path_ranges: &self.buffers.0.path_ranges,
             rows: &self.buffers.0.rows,
@@ -383,6 +388,7 @@ pub struct ZirBodyView<'b> {
     pub stmts: &'b [Node],
     pub types: &'b [Node],
     type_ranges: &'b [Range],
+    type_scopes: &'b [u32],
     pub paths: &'b [Node],
     path_ranges: &'b [Range],
     pub rows: &'b [Node],
@@ -558,59 +564,11 @@ impl<'b> ZirBodyView<'b> {
         self.ranged("type_ranges", self.type_ranges, t.0)
     }
 
-    /// The block scope enclosing written type `t` in this body: first any path written inside `t`
-    /// (its own `scope`, exact for `[u8; SIZE]`), then the innermost `Expr::Block` whose range
-    /// covers `t` (needed when `t` contains no path, such as `*const [_; SIZE]` in `bytes`'s
-    /// `buf_try_get_impl!` macro), falling back to the call site's enclosing block when `t`
-    /// lives in a macro expansion with no block of its own.
+    /// The lexical block active when the lowering wrote this type, including
+    /// pathless types in expansions. Nested paths and expressions finish before
+    /// their parents, so their ranges are not ordered by starting byte.
     pub fn type_scope(&self, t: TypeId) -> Result<Option<ScopeId>, TextAt> {
-        let at = self.type_range(t)?;
-        for p in 0..self.paths.len() {
-            let p = PathIdx(p as u32);
-            if at.cover(self.path_range(p)?) != Some(at) {
-                continue;
-            }
-            if let Some(s) = self.path(p)?.scope {
-                return Ok(Some(s));
-            }
-        }
-        let mut best: Option<(u32, ScopeId)> = None;
-        for e in 0..self.exprs.len() {
-            let eid = ExprId(e as u32);
-            if let Expr::Block { scope, .. } = self.expr(eid)? {
-                let br = self.expr_range(eid)?;
-                if br.cover(at) == Some(br) {
-                    let len = br.len();
-                    if best.is_none_or(|(b, _)| len < b) {
-                        best = Some((len, scope));
-                    }
-                }
-            }
-        }
-        if let Some((_, scope)) = best {
-            return Ok(Some(scope));
-        }
-        if at.in_expansion() {
-            let site = self.site(at)?;
-            for e in 0..self.exprs.len() {
-                let eid = ExprId(e as u32);
-                if let Expr::Block { scope, .. } = self.expr(eid)? {
-                    let br = self.expr_range(eid)?;
-                    if let Some(ir) = self.item_relative(br)
-                        .filter(|ir| ir.start <= site.start && site.end <= ir.end)
-                    {
-                        let len = ir.end.saturating_sub(ir.start);
-                        if best.is_none_or(|(b, _)| len < b) {
-                            best = Some((len, scope));
-                        }
-                    }
-                }
-            }
-            if let Some((_, scope)) = best {
-                return Ok(Some(scope));
-            }
-        }
-        Ok(None)
+        Ok(unopt(at("type_scopes", self.type_scopes, t.0)?).map(ScopeId))
     }
 
     pub fn path_range(&self, p: PathIdx) -> Result<BodyRange, BadRow> {
@@ -831,7 +789,7 @@ impl<'b> ZirBodyView<'b> {
     pub fn delegate_expr(&self) -> Option<&'b str> {
         let start = self.head_opt(head::DELEGATE)?;
         let end = self.head_opt(head::DELEGATE + 1)?;
-        self.text_at(BodyRange::building(Range::new(start, end))).ok()
+        self.text_at(self.range(Range::new(start, end))).ok()
     }
 }
 
@@ -1043,5 +1001,42 @@ impl<'b> ZirBodyView<'b> {
     /// Whether the item's own `cfg` turned it off.
     pub fn cfg_out(&self) -> bool {
         self.head[head::CFG_OUT] == 1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Columns, TypeId, head, idx};
+    use crate::body::{Edition, NoModule, TestCfg, lower_body};
+
+    #[test]
+    fn delegation_reads_only_valid_view_ranges() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut columns = Columns::new_in(alloc);
+        let text = "by self.inner";
+        assert_eq!(columns.view(text).delegate_expr(), None);
+        columns.head[head::DELEGATE] = 3;
+        columns.head[head::DELEGATE + 1] = idx(text.len());
+        assert_eq!(columns.view(text).delegate_expr(), Some("self.inner"));
+        columns.head[head::DELEGATE + 1] += 1;
+        assert_eq!(columns.view(text).delegate_expr(), None);
+    }
+
+    #[test]
+    fn type_scope_tracks_nested_blocks_even_without_paths() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let src = "fn f() { let a: [u8; A]; { let b: [_; B]; } let c: [u8; C]; }";
+        let body = lower_body(src, Edition::E2024, &mut TestCfg, &mut NoModule, alloc).expect("body");
+        let view = body.view();
+        let scope_of = |written: &str| {
+            let ty = (0..view.types.len()).map(|i| TypeId(idx(i))).find(|&ty| {
+                view.text_at(view.type_range(ty).expect("type range")).expect("type text") == written
+            }).expect("written type");
+            view.type_scope(ty).expect("scope row").expect("block")
+        };
+        let outer = scope_of("[u8; A]");
+        assert_eq!(view.scope(scope_of("[_; B]")).expect("inner block").parent, Some(outer));
+        assert_eq!(scope_of("[u8; C]"), outer);
+        assert!(view.type_scope(TypeId(u32::MAX)).is_err());
     }
 }

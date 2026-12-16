@@ -29,7 +29,6 @@ use parser::SyntaxKind::{self, *};
 
 use crate::body::view::{Columns, Lens, head};
 use crate::body::form::*;
-use crate::body::view::ZirBodyView;
 use crate::body::{Cfg, CfgAnswer, ZirBody, Need, ValueName, ValueNames, lit};
 
 /// Where a body-local `macro_rules!` template's locals and labels resolve: at its definition.
@@ -89,51 +88,6 @@ fn is_nonempty_quoted_str(s: &str) -> bool {
         }
     }
     false
-}
-
-/// What an item declared in one of the body's blocks makes `name` at `scope`, for a pattern:
-/// `None` when no such item is in the value namespace there (the module's answer is asked).
-fn local_value(v: &ZirBodyView<'_>, scope: ScopeId, name: NameIdx) -> Option<ValueName> {
-    let hash = v.name(name).expect("a name the lowering wrote");
-    let row = crate::body::resolve_local::local_item(v, Some(scope), hash).expect("the lowering's own scopes")?;
-    let item = v.local_item(v.row(row).expect("a local item's row")).expect("a local item");
-    let kind = item.syntax;
-    if kind == CONST as u16 {
-        Some(ValueName::Const)
-    } else if kind == STATIC as u16 {
-        Some(ValueName::Static)
-    } else if kind == FN as u16 {
-        Some(ValueName::Nothing)
-    } else if kind == STRUCT as u16 {
-        struct_shape(v.text_at(item.range).expect("a local item's text"))
-    } else {
-        None
-    }
-}
-
-/// A struct item's value: its constructor when it is a unit or a tuple struct (`struct S;`,
-/// `struct S<T>(T);`), `None` for one with named fields, which is no value. Read after the
-/// `struct` keyword: the name, the generics, then `;` or `(`.
-fn struct_shape(text: &str) -> Option<ValueName> {
-    let at = text.match_indices("struct").find(|(i, _)| {
-        let before = text[..*i].chars().next_back();
-        let after = text[i + 6..].chars().next();
-        before.is_none_or(|c| !(c.is_alphanumeric() || c == '_')) && after.is_some_and(char::is_whitespace)
-    })?;
-    let rest = text[at.0 + 6..].trim_start();
-    let rest = rest.trim_start_matches(|c: char| c.is_alphanumeric() || c == '_').trim_start();
-    let mut depth = 0u32;
-    for c in rest.chars() {
-        match c {
-            '<' => depth += 1,
-            '>' if depth > 0 => depth -= 1,
-            c if depth > 0 || c.is_whitespace() => {}
-            ';' => return Some(ValueName::UnitStruct),
-            '(' => return Some(ValueName::TupleCtor),
-            _ => return None,
-        }
-    }
-    None
 }
 
 /// What a lowering makes.
@@ -420,7 +374,7 @@ pub struct Machine<'t, 'c, 'a, 's> {
     has_local_items: bool,
     pub(crate) out: Columns<'a>,
     pub(crate) vals: LinearGuard<(cap::Vec<Val>, Alloc<'s>), for<'b> fn((cap::Vec<Val>, Alloc<'b>))>,
-    last_end: u32,
+    pub(super) last_end: u32,
     /// Inside a node skipped wholesale: the depth below it, 0 outside.
     skip: u32,
     skip_name: Range,
@@ -514,12 +468,12 @@ pub(crate) struct ExpWord {
     pub(crate) end: u32,
 }
 
-/// A `macro_rules!` a body defines: its name's range and the item's, and the depth of the
+/// A `macro_rules!` a body defines: its name's range and the definition body's, and the depth of the
 /// machine's `scopes` (the blocks open) where it is written.
 #[derive(Clone, Copy, Debug)]
 struct LocalMacroAt {
     name: Range,
-    item: Range,
+    body: MacroBody,
     depth: u32,
     /// How many `locals` were bound and `entries` open where it is written: the locals and
     /// labels its template sees (def_site.rs).
@@ -527,6 +481,12 @@ struct LocalMacroAt {
     entries: u32,
     /// A `macro` (2.0) item, not a `macro_rules!`.
     macro2: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum MacroBody {
+    Written(Range),
+    Generated { expansion: u32, start: u32, end: u32 },
 }
 
 /// A body's macro call waiting for its expansion: the call's range, its path's and its
@@ -794,13 +754,8 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         self.request.take()
     }
 
-    /// The `macro_rules!` and `macro` the body wrote that are in scope here, in the order
-    /// written: each one's name and its definition's form ([`Machine::local_form`]).
-    pub(crate) fn local_macros(&self) -> impl Iterator<Item = crate::body::expand::LocalMacro<'_>> + '_ {
-        let text = self.text();
-        self.buffers.0.local_macros
-            .iter()
-            .filter_map(move |l| self.local_form(l).map(|form| crate::body::expand::LocalMacro { name: l.name.of(text), form }))
+    pub(super) fn local_macro_count(&self) -> usize {
+        self.buffers.0.local_macros.len()
     }
 
     /// The marks of the words starting inside `r`, as [`Machine::mark_at`] reads them.
@@ -904,7 +859,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
     /// local hygiene; records the call's read (its range and the expansion's key). Gives each
     /// word's range, for the feed.
     pub(crate) fn append_expansion(
-        &mut self, request: &Request, out: &crate::body::expand::BodyOut<'_>,
+        &mut self, request: &Request, local: Option<usize>, out: &crate::body::expand::BodyOut<'_>,
     ) -> Guarded<'s, cap::Vec<Range>> {
         let alloc = self.alloc;
         let item = self.text;
@@ -967,7 +922,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             }
             with alloc = self.scratch { self.buffers.0.words.push(ExpWord { text, hygiene: w.hygiene, expansion, token: w.token, end: w.end }) };
         }
-        self.note_templates(request, &out.words.words);
+        self.note_templates(local, &out.words.words);
         ranges
     }
 
@@ -1036,6 +991,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         let mut reads = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<Node>| with alloc = alloc { v.free() });
         {
             let v = self.out.view(self.text);
+            let mut blocks = crate::body::block_uses::Lookup::new(alloc);
             for id in self.buffers.0.idents.iter() {
                 let Ok(Pat::Bind { name, .. }) = v.pat(PatId(id.pat)) else {
                     unreachable!("an identifier pattern is the binding the lowering wrote");
@@ -1043,8 +999,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 let scoped = if self.has_local_items {
                     // Inner imports precede an outer item. See the order in block_uses.
                     let scope = ScopeId(id.scope);
-                    let local = local_value(&v, scope, name);
-                    let asked = crate::body::block_uses::ask(&v, scope, name, local.is_some(), &mut *values)
+                    let (local, asked) = blocks.resolve(&v, scope, name, &mut *values)
                         .expect("the lowering's own scopes");
                     if let Some(row) = crate::body::block_uses::read_row(name, scope, local.is_some(), asked) {
                         reads.push(row);
@@ -1229,7 +1184,13 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                     let depth = idx(self.buffers.0.scopes.len());
                     let (locals, entries) = (idx(self.buffers.0.locals.len()), idx(self.buffers.0.entries.len()));
                     let macro2 = top.kind == MACRO_DEF;
-                    with alloc = self.scratch { self.buffers.0.local_macros.push(LocalMacroAt { name: self.skip_name, item: range, depth, locals, entries, macro2 }) };
+                    if let Some(body) = self.macro_body(self.skip_name, range, macro2) {
+                        with alloc = self.scratch {
+                            self.buffers.0.local_macros.push(LocalMacroAt { name: self.skip_name, body, depth, locals, entries, macro2 });
+                        }
+                    } else {
+                        self.diag(DiagKind::Syntax, range);
+                    }
                 }
                 self.after_child();
                 return;
@@ -1699,9 +1660,17 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
 
     pub(crate) fn put_type(&mut self, t: TypeRef, r: Range) -> TypeId {
         let id = idx(self.out.buffers.0.types.len());
+        // Only bodies start with the synthetic parameter scope. Any further
+        // scope is a lexical block, including the caller's during expansion.
+        let scope = if matches!(self.mode, Mode::Body | Mode::AnonConst) && self.buffers.0.scopes.len() > 1 {
+            self.scope().0
+        } else {
+            NONE
+        };
         with alloc = self.alloc {
             self.out.buffers.0.types.push(t.encode());
             self.out.buffers.0.type_ranges.push(r);
+            self.out.buffers.0.type_scopes.push(scope);
         }
         TypeId(id)
     }
@@ -1947,7 +1916,12 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 }
             }
             SPEC_CLAUSE => {
-                if self.has_tok(f, WHERE_KW) {
+                if matches!(self.parent_kind(), Some(LOOP_EXPR | WHILE_EXPR | FOR_EXPR)) {
+                    // Loop rows have no contract slots. Never discard a proof obligation
+                    // or mistake the loop's postcondition for the function's.
+                    self.done(f);
+                    self.unhandled(f.kind, r, Why::Kind);
+                } else if self.has_tok(f, WHERE_KW) {
                     let pred_range = self.kid(f, 0, |v| matches!(v, V::Skipped(_))).map_or(r, |v| v.range);
                     self.done(f);
                     let row = self.put_row(RefinementPred { pred: BodyRange::building(pred_range) }.encode(), pred_range);
@@ -3363,8 +3337,16 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 return;
             }
             WILDCARD_PAT => {
+                // The parser owns the colon here only for a union member pattern.
+                // A parameter or let annotation belongs to the enclosing node.
+                let typed = self.has_tok(f, COLON);
                 self.done(f);
-                Pat::Wild
+                if typed {
+                    self.unhandled(f.kind, r, Why::Kind);
+                    Pat::Missing
+                } else {
+                    Pat::Wild
+                }
             }
             REST_PAT => {
                 self.done(f);
@@ -4157,6 +4139,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                     has_value = true;
                 }
                 let name = name.as_str();
+                let name = name.strip_prefix("r#").unwrap_or(name);
                 let value_text = has_value.then(|| value_buf.as_str());
                 let Some(cfg) = self.cfg.as_deref_mut() else {
                     unreachable!("the cfg set is lent only while a call expands, and no step runs then")
@@ -4396,7 +4379,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         }
         self.done(f);
         // Pop any `errdefer` flags scoped to this block and disarm them on normal completion
-        // (or conditionally on `Try::branch(tail)` for a function's root block).
+        // (or conditionally on `Try::branch(tail)` at a return boundary).
         let scope_depth = idx(self.buffers.0.scopes.len());
         let mut local_errdefers = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<PatId>| with alloc = alloc { v.free() });
         while self.buffers.0.errdefers.last().is_some_and(|&(d, p)| p.0 != NONE && d == scope_depth) {
@@ -4405,22 +4388,22 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             }
         }
         if !local_errdefers.is_empty() {
-            let parent_plain_block = self.buffers.0.frames.last().is_some_and(|fr| {
-                fr.kind == BLOCK_EXPR && fr.flags & (F_TRY | F_ASYNC | F_GEN | F_CONST) == 0
+            // An async block owns its return value. For an async closure the async
+            // flag lives on the closure, and its body is an ordinary block.
+            let return_boundary = self.buffers.0.frames.as_slice().split_last().is_some_and(|(block, outer)| {
+                if block.kind != BLOCK_EXPR || block.flags & (F_TRY | F_GEN | F_CONST) != 0 {
+                    return false;
+                }
+                block.flags & F_ASYNC != 0 || outer.split_last().is_some_and(|(owner, ancestors)| {
+                    (owner.kind == CLOSURE_EXPR
+                        && owner.flags & (F_GEN | F_CONST) == 0
+                        && (self.mode == Mode::Body || owner.flags & F_ASYNC != 0))
+                        || (owner.kind == FN && self.mode == Mode::Body && ancestors.len() == self.root_depth)
+                })
             });
-            let is_fn_root = self.mode == Mode::Body
-                && parent_plain_block
-                && ((self.root_depth != usize::MAX
-                    && self.buffers.0.frames.len() == self.root_depth + 2
-                    && self.buffers.0.frames.get(self.root_depth).is_some_and(|fr| fr.kind == FN))
-                    || (self.buffers.0.frames.len() >= 2
-                        && self.buffers.0.frames[self.buffers.0.frames.len() - 2].kind == CLOSURE_EXPR
-                        && self.buffers.0.frames[self.buffers.0.frames.len() - 2].flags
-                            & (F_ASYNC | F_GEN | F_CONST)
-                            == 0));
             match tail {
                 Some(t) => {
-                    tail = Some(self.errdefer_wrap_tail(t, local_errdefers.as_slice(), is_fn_root, r));
+                    tail = Some(self.errdefer_wrap_tail(t, local_errdefers.as_slice(), return_boundary, r));
                 }
                 None => {
                     self.errdefer_disarm_stmts(local_errdefers.as_slice(), r, &mut *ids);
@@ -4850,8 +4833,8 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
     /// Binds the return-value name (`r` from `-> (r: T)` or synthetic `result`) inside an
     /// `ensures` [`SPEC_CLAUSE`]'s temporary local scope.
     fn bind_ensures_ret(&mut self, range: Range) {
-        let Some(fn_idx) = self.buffers.0.frames.iter().rposition(|f| f.kind == FN) else { return };
-        if fn_idx != self.root_depth {
+        let Some(fn_idx) = self.buffers.0.frames.len().checked_sub(2) else { return };
+        if fn_idx != self.root_depth || self.buffers.0.frames[fn_idx].kind != FN {
             return;
         }
         let fn_base = self.buffers.0.frames[fn_idx].base as usize;
@@ -5008,6 +4991,83 @@ mod verification_tests {
 
         fn verification_enabled(&self) -> parser::VerificationEnabled {
             parser::VerificationEnabled::Enabled
+        }
+    }
+
+    #[test]
+    fn raw_cfg_uses_the_same_atom_for_lookup_and_dependency() {
+        struct Unix;
+        impl Cfg for Unix {
+            fn atom(&mut self, name: &str, value: Option<&str>) -> CfgAnswer {
+                assert_eq!((name, value), ("unix", None));
+                CfgAnswer::Yes
+            }
+        }
+        let alloc = blaze_own::testing::heap().alloc();
+        let src = "fn f() { #[cfg(r#unix)] let x = 1; }";
+        let body = lower_body(src, Edition::E2024, &mut Unix, &mut NoModule, alloc).expect("cfg");
+        let v = body.view();
+        assert!(v.diags.is_empty(), "{:?}", v.diags);
+        let mut reads = v.cfg_reads();
+        let read = reads.next().expect("unix dependency");
+        assert_eq!(read.name, super::Name::of("unix").0);
+        assert!(read.answer);
+        assert!(reads.next().is_none());
+    }
+
+    #[test]
+    fn errdefer_branches_only_at_async_return_boundaries() {
+        use crate::body::LangItem;
+        let alloc = blaze_own::testing::heap().alloc();
+        for (src, branches) in [
+            ("fn f() { async { errdefer { cleanup(); } Err(()) } }", true),
+            ("fn f() { async move || { errdefer { cleanup(); } None } }", true),
+            ("fn f() { async { let x = { errdefer { cleanup(); } 1 }; Ok(x) } }", false),
+        ] {
+            let body = lower_body(src, Edition::E2024, &mut Verify, &mut NoModule, alloc).expect("body");
+            let v = body.view();
+            assert!(v.diags.is_empty(), "{src}: {:?}", v.diags);
+            assert!(v.unhandled.is_empty(), "{src}: {:?}", v.unhandled);
+            for item in [LangItem::TryTraitBranch, LangItem::TryTraitFromOutput, LangItem::TryTraitFromResidual] {
+                assert_eq!(v.langs & item.bit() != 0, branches, "{src}");
+            }
+        }
+    }
+
+    #[test]
+    fn typed_wildcard_cannot_cover_all_union_members() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let body = crate::body::lower_body_with_extensions(
+            "fn f(_: A, x: E) { match x { _: A => 1, _ => 2 } }",
+            Edition::E2024, parser::Extensions::ERROR_UNIONS, &mut Verify, &mut NoModule, alloc,
+        ).expect("body");
+        let v = body.view();
+        assert!(v.diags.is_empty(), "{:?}", v.diags);
+        let mut refused = v.unhandled();
+        assert_eq!(crate::syntax_kind(refused.next().expect("typed wildcard").syntax), parser::SyntaxKind::WILDCARD_PAT);
+        assert!(refused.next().is_none());
+        assert!(matches!(v.pat(super::PatId(0)), Ok(super::Pat::Wild)));
+        assert!(matches!(v.pat(super::PatId(2)), Ok(super::Pat::Missing)));
+        assert!(matches!(v.pat(super::PatId(3)), Ok(super::Pat::Wild)));
+    }
+
+    #[test]
+    fn loop_clauses_are_refused_at_the_clause() {
+        let alloc = blaze_own::testing::heap().alloc();
+        for src in [
+            "fn f() { loop invariant true { break; } }",
+            "fn f() { while true ensures true { break; } }",
+            "fn f() { loop decreases 1 { break; } }",
+        ] {
+            let body = lower_body(src, Edition::E2024, &mut Verify, &mut NoModule, alloc).expect("body");
+            let v = body.view();
+            assert!(v.diags.is_empty(), "{:?}", v.diags);
+            let mut refused = v.unhandled();
+            assert_eq!(crate::syntax_kind(refused.next().expect("loop clause").syntax), parser::SyntaxKind::SPEC_CLAUSE);
+            assert!(refused.next().is_none());
+            assert!(v.ensures_ret().is_none());
+            assert!(v.ensures().expect("ensures").is_empty());
+            assert!(v.decreases().expect("decreases").is_empty());
         }
     }
 

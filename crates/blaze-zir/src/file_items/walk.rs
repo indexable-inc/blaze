@@ -353,7 +353,8 @@ fn attr_of(kind: SyntaxKind, tokens: &[Tok], text: &str) -> (bool, AttrKind) {
     else {
         return (inner, AttrKind::Other);
     };
-    let attr = match first.range.of(text) {
+    let name = first.range.of(text);
+    let attr = match name.strip_prefix("r#").unwrap_or(name) {
         "cfg" => AttrKind::Cfg,
         "cfg_attr" => AttrKind::CfgAttr,
         "doc" => AttrKind::Doc,
@@ -364,4 +365,40 @@ fn attr_of(kind: SyntaxKind, tokens: &[Tok], text: &str) -> (bool, AttrKind) {
         _ => AttrKind::Other,
     };
     (inner, attr)
+}
+
+#[cfg(test)]
+mod tests {
+    use blaze_surface::{AttrKind, Edition};
+    use crate::{ZirFile, ZirTag, blaze_flags, file_items, item_flags, repr_flags, scratch::guard};
+
+    #[test]
+    fn raw_attribute_names_preserve_outline_kinds_and_qualification() {
+        let text = r#"#[r#cfg(any())] #[r#cfg_attr(all(), inline)] #[r#doc = "doc"]
+            #[r#macro_export] #[r#path = "m.rs"] #[r#cfg::other] mod m;"#;
+        let outline = file_items::outline(text, Edition::E2024, blaze_own::testing::heap().alloc());
+        let item = &outline.items()[0];
+        let attrs = outline.attrs(item);
+        assert_eq!(attrs.len(), 6);
+        assert_eq!(attrs[0].kind, AttrKind::Cfg);
+        assert_eq!(attrs[1].kind, AttrKind::CfgAttr);
+        assert_eq!(attrs[2].kind, AttrKind::Doc);
+        assert_eq!(attrs[3].kind, AttrKind::MacroExport);
+        let AttrKind::Path { literal } = attrs[4].kind else { panic!("expected path") };
+        assert_eq!(item.text(text, literal), "\"m.rs\"");
+        assert_eq!(attrs[5].kind, AttrKind::Other);
+    }
+
+    #[test]
+    fn raw_attribute_names_lower_as_builtins_without_rewriting_tokens() {
+        let text = r#"#[r#cfg(any())] #[r#cfg_attr(all(), inline)] #[r#doc = "doc"]
+            #[r#repr(r#C)] #[r#blaze::r#linear] struct S;"#;
+        let alloc = blaze_own::testing::heap().alloc();
+        let file = guard(with alloc = alloc { ZirFile::parse(text) }.expect("raw attributes"), alloc);
+        assert_eq!(file.tags.iter().filter(|&&tag| tag == ZirTag::CfgGate as u8).count(), 2);
+        assert_eq!(file.item_flags[0], item_flags::CFG_GATED);
+        assert_eq!(file.item_metadata(0).repr.flags, repr_flags::C);
+        assert_eq!(file.item_metadata(0).blaze, blaze_flags::LINEAR);
+        assert_eq!(file.view().raw_token_text(2), "r#cfg");
+    }
 }

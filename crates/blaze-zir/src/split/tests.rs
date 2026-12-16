@@ -8,7 +8,59 @@ use blaze_own::{Alloc, cap::{String, Vec}, testing::heap};
 use blaze_sim::{Broke, Config, Tape};
 
 use super::{Part, Plant, join, part_digest, resplit_in, speculate, split_top_level};
+use crate::chunk_split::{SplitConfig, split_source_chunks_with};
 use crate::scratch::{Guarded, string, vector};
+
+#[test]
+fn both_scanners_keep_continuations_and_cut_after_complete_items() {
+    let alloc = heap().alloc();
+    let cfg = SplitConfig { threshold_bytes: 0, target_chunk_bytes: 1 };
+    for text in [
+        "fn f<T>() -> ty!{} where T: Copy {} fn next() {}",
+        "fn f() -> ty! /* gap */ {} using alloc: Alloc<'_> {} fn next() {}",
+        "const C: u8 = if true { 1 } else { 2 }; fn next() {}",
+        "fn diverge() -> ! { loop {} } fn next() {}",
+        "/// doc\n#[cfg(x)] m::emit!{} fn next() {}",
+    ] {
+        let parts = with alloc = alloc { split_top_level(text) };
+        assert_eq!(parts.len(), 2, "{text}");
+        assert_eq!(&text[parts[1].to_usize()], " fn next() {}", "{text}");
+        let plan = with alloc = alloc { split_source_chunks_with(text, cfg) };
+        let Ok(plan) = plan else { panic!("small valid fixture: {text}") };
+        assert!(!plan.is_fast_path());
+        assert_eq!(plan.chunks(), &parts[..], "{text}");
+    }
+}
+
+#[test]
+fn raw_identifier_macro_between_functions_has_both_cuts() {
+    let text = "fn a() {}\nr#m!{}\nfn next() {}";
+    let alloc = heap().alloc();
+    let parts = with alloc = alloc { split_top_level(text) };
+    assert_eq!(parts.len(), 3);
+    assert_eq!(&text[parts[0].to_usize()], "fn a() {}");
+    assert_eq!(&text[parts[1].to_usize()], "\nr#m!{}");
+    assert_eq!(&text[parts[2].to_usize()], "\nfn next() {}");
+
+    let cfg = SplitConfig { threshold_bytes: 0, target_chunk_bytes: 1 };
+    let plan = with alloc = alloc { split_source_chunks_with(text, cfg) };
+    let Ok(plan) = plan else { panic!("valid raw identifier macro") };
+    assert_eq!(plan.chunks(), &parts[..]);
+}
+
+#[test]
+fn inner_docs_and_attributes_preserve_standalone_macro_cuts() {
+    for text in [
+        "//! docs\nm!{}\nn!{}\nfn next() {}",
+        "/*! docs */\nm!{}\nn!{}\nfn next() {}",
+        "#![cfg(all(x, y))]\nm!{}\nn!{}\nfn next() {}",
+    ] {
+        let parts = with alloc = heap().alloc() { split_top_level(text) };
+        assert_eq!(parts.len(), 3, "{text}");
+        assert_eq!(&text[parts[1].to_usize()], "\nn!{}", "{text}");
+        assert_eq!(&text[parts[2].to_usize()], "\nfn next() {}", "{text}");
+    }
+}
 
 const SNIPPETS: [&str; 18] = [
     "fn a() { let s = \"}\"; }\n",

@@ -11,7 +11,7 @@
 //! - Refuses empty type lists, unknown type-list constants, non-type elements, tuple arity
 //!   mismatches, syntax errors in expanded output, and runaway nesting/cardinalities loudly with
 //!   typed diagnostics (Rule 3, Rule 18).
-//! - Substitutes loop type bindings hygienically at the lexical token level (never clobbering
+//! - Substitutes loop type bindings using parser scopes and exact token spans (never clobbering
 //!   substrings like `ToOwned`, field names like `self.T` / `S { T: 1 }`, path continuations like
 //!   `foo::T`, item/local binding names, comments, string literals, or shadowed inner bindings),
 //!   automatically wrapping compound types before `::` (e.g. `T::default()` -> `<()>::default()`).
@@ -47,9 +47,6 @@ pub const MAX_ITEM_FOR_EXPANDED: usize = 4096;
 
 /// Maximum tuple binding arity supported in `comptime for (A, B, ...) in [...]` (Rule 18).
 pub const MAX_ITEM_FOR_TUPLE_ARITY: usize = 8;
-
-/// Maximum tracked nested shadow frames during hygienic token substitution (Rule 18).
-const MAX_SHADOW_DEPTH: usize = 16;
 
 /// Parsed binding pattern of an item-level `comptime for <binding> in <iterable> { ... }`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -433,79 +430,61 @@ pub fn extract_item_comptime_for_blocks<'a>(
 
 /// Parses and validates an item-level `comptime for` binding (`T`, `_`, or `(U, S)`).
 pub fn parse_item_for_binding(binding_text: &str) -> Result<ItemForBinding<'_>, ItemComptimeForError> {
-    let trimmed = binding_text.trim();
-    if trimmed.is_empty() {
-        return Err(ItemComptimeForError::InvalidBinding {
-            binding: TextHead::of(binding_text),
-        });
+    let invalid = ItemComptimeForError::InvalidBinding { binding: TextHead::of(binding_text) };
+    let lexed = LexedStr::new(Edition::Edition2024, binding_text);
+    if lexed.errors().next().is_some() {
+        return Err(invalid);
     }
-    if trimmed == "_" {
-        return Ok(ItemForBinding::Wildcard);
-    }
-    if trimmed.starts_with('(') && trimmed.ends_with(')') {
-        let inner = &trimmed[1..trimmed.len() - 1];
-        let mut names = [""; MAX_ITEM_FOR_TUPLE_ARITY];
-        let mut len = 0usize;
-        let mut saw_comma = false;
-        let mut parts = inner.split(',').peekable();
-        while let Some(raw_part) = parts.next() {
-            if parts.peek().is_some() {
-                saw_comma = true;
-            }
-            let part = raw_part.trim();
-            if part.is_empty() {
-                if parts.peek().is_none() && len > 0 {
-                    // Allow trailing comma `(A, B,)` or 1-tuple `(A,)`.
-                    break;
-                }
-                return Err(ItemComptimeForError::InvalidBinding {
-                    binding: TextHead::of(trimmed),
-                });
-            }
-            if len >= MAX_ITEM_FOR_TUPLE_ARITY {
-                return Err(ItemComptimeForError::InvalidBinding {
-                    binding: TextHead::of(trimmed),
-                });
-            }
-            if part != "_" {
-                if validate_ident(part).is_err() {
-                    return Err(ItemComptimeForError::InvalidBinding {
-                        binding: TextHead::of(part),
-                    });
-                }
-                let norm = strip_raw_ident(part);
-                for &prev in &names[..len] {
-                    if prev != "_" && strip_raw_ident(prev) == norm {
-                        return Err(ItemComptimeForError::DuplicateBinding {
-                            name: TextHead::of(part),
-                        });
-                    }
-                }
-            }
-            names[len] = part;
-            len += 1;
+    let mut tokens = (0..lexed.len()).filter(|&i| !lexed.kind(i).is_trivia());
+    let first = tokens.next().ok_or(invalid)?;
+    let parenthesized = lexed.kind(first) == K::L_PAREN;
+    let mut next = if parenthesized {
+        if tokens.next_back().map(|i| lexed.kind(i)) != Some(K::R_PAREN) {
+            return Err(invalid);
         }
-        if len == 0 {
-            return Err(ItemComptimeForError::InvalidBinding {
-                binding: TextHead::of(trimmed),
-            });
+        tokens.next()
+    } else {
+        Some(first)
+    };
+
+    let mut names = [""; MAX_ITEM_FOR_TUPLE_ARITY];
+    let mut len = 0usize;
+    let mut saw_comma = false;
+    while let Some(i) = next {
+        if len == MAX_ITEM_FOR_TUPLE_ARITY || !matches!(lexed.kind(i), K::IDENT | K::UNDERSCORE) {
+            return Err(invalid);
         }
-        // `(T)` without a comma is a parenthesized single binding, not a tuple pattern.
-        if len == 1 && !saw_comma {
-            return if names[0] == "_" {
-                Ok(ItemForBinding::Wildcard)
-            } else {
-                Ok(ItemForBinding::Single(names[0]))
-            };
+        // Borrow from the original input, independent of the temporary lexer.
+        let part = &binding_text[lexed.text_range(i)];
+        if part != "_" {
+            if validate_ident(part).is_err() {
+                return Err(ItemComptimeForError::InvalidBinding { binding: TextHead::of(part) });
+            }
+            let norm = strip_raw_ident(part);
+            if names[..len].iter().any(|&prev| strip_raw_ident(prev) == norm) {
+                return Err(ItemComptimeForError::DuplicateBinding { name: TextHead::of(part) });
+            }
         }
-        return Ok(ItemForBinding::Tuple { names, len });
+        names[len] = part;
+        len += 1;
+        let Some(separator) = tokens.next() else { break };
+        if !parenthesized || lexed.kind(separator) != K::COMMA {
+            return Err(invalid);
+        }
+        saw_comma = true;
+        next = tokens.next();
     }
-    if validate_ident(trimmed).is_err() {
-        return Err(ItemComptimeForError::InvalidBinding {
-            binding: TextHead::of(trimmed),
-        });
+    if len == 0 {
+        return Err(invalid);
     }
-    Ok(ItemForBinding::Single(trimmed))
+    // A comma distinguishes a one-tuple from a parenthesized single binding.
+    if saw_comma {
+        Ok(ItemForBinding::Tuple { names, len })
+    } else if names[0] == "_" {
+        Ok(ItemForBinding::Wildcard)
+    } else {
+        Ok(ItemForBinding::Single(names[0]))
+    }
 }
 
 /// Expands a single extracted item-level [`ZirItemComptimeForBlock`] into a validated first-class
@@ -699,14 +678,23 @@ fn expand_block_into(
     );
     let mut bindings_buf = [("", ""); MAX_ITEM_FOR_TUPLE_ARITY];
 
+    // Binding slots are independent of the concrete row. Parse the template once.
+    let Some(first) = rows.as_slice().first() else {
+        return Err(ItemComptimeForError::EmptyTypeList);
+    };
+    let count = fill_bindings(binding, *first, &mut bindings_buf);
+    let sites = LinearGuard::new(
+        substitution_sites(
+            block.body_text, &bindings_buf[..count], edition, extensions, block.verification,
+            TopEntryPoint::SourceFile,
+        )?,
+        move |v: CapVec<Substitution>| with alloc = alloc { v.free() },
+    );
     for row in rows.as_slice() {
         let bind_len = fill_bindings(binding, *row, &mut bindings_buf);
         substituted.clear();
-        substitute_type_bindings(
-            block.body_text,
-            &bindings_buf[..bind_len],
-            edition,
-            &mut substituted,
+        render_substitutions(
+            block.body_text, &bindings_buf[..bind_len], sites.as_slice(), &mut substituted,
         )?;
 
         // Recursively expand any nested item-level `comptime for` inside the substituted body.
@@ -811,13 +799,207 @@ fn emit_with_outer_attrs(
     Ok(())
 }
 
-/// One active item-level generic parameter shadow frame (`fn foo<T>`, `impl<T>`, `struct S<T>`).
+/// A substitution site refers to the same binding slot in every concrete type row.
 #[derive(Clone, Copy)]
-struct ItemShadowFrame {
-    base_depth: u32,
-    mask: u8,
-    entered_body: bool,
-    header_angles: u32,
+struct Substitution {
+    start: usize,
+    end: usize,
+    slot: usize,
+    qualifier: bool,
+}
+
+/// Scope lifetime follows parser nodes. In particular, a semicolon inside an array
+/// type cannot close a generic item, and a closure need not have a braced body.
+#[derive(Clone, Copy)]
+struct ShadowScope {
+    kind: K,
+    types: u8,
+    values: u8,
+    pending: u8,
+    type_path: bool,
+}
+
+fn substitution_sites(
+    body: &str,
+    bindings: &[(&str, &str)],
+    edition: Edition,
+    extensions: Extensions,
+    verification: parser::VerificationEnabled,
+    entry: TopEntryPoint,
+) -> Result<CapVec<Substitution>, ItemComptimeForError> using alloc: Alloc<'_> {
+    if bindings.is_empty() {
+        return Ok(CapVec::new());
+    }
+    let lexed = LexedStr::new(edition, body);
+    // The public helper also accepts statement fragments. Only the item grammar
+    // recognizes nested item loops. Ignore "comptime" in literals and comments.
+    let entry = if entry == TopEntryPoint::MacroStmts && (0..lexed.len()).any(|i| {
+        lexed.kind(i) == K::IDENT && lexed.text(i) == "comptime"
+            && next_non_trivia(&lexed, i + 1).is_some_and(|n| lexed.kind(n) == K::FOR_KW)
+    }) {
+        TopEntryPoint::SourceFile
+    } else {
+        entry
+    };
+    let input = lexed.to_input(edition);
+    let output = entry.parse(Tokens::from(&input).with_extensions(extensions).with_verification(verification));
+    let mut stack = LinearGuard::new(
+        CapVec::<ShadowScope>::new(),
+        move |v: CapVec<ShadowScope>| with alloc = alloc { v.free() },
+    );
+    let mut sites = LinearGuard::new(
+        CapVec::<Substitution>::new(),
+        move |v: CapVec<Substitution>| with alloc = alloc { v.free() },
+    );
+    let invalid = ItemComptimeForError::ExpandedLoweringFailed {
+        detail: TextHead::of("inconsistent parser events in comptime for template"),
+    };
+    let mut at = next_non_trivia(&lexed, 0).unwrap_or(lexed.len());
+    for step in output.iter() {
+        match step {
+            Step::Enter { kind } => {
+                let mut scope = ShadowScope { kind, types: 0, values: 0, pending: 0, type_path: false };
+                if let Some(parent) = stack.as_mut_slice().last_mut() {
+                    if kind == K::GENERIC_PARAM_LIST && at < lexed.len() && lexed.kind(at) == K::L_ANGLE {
+                        // Generic names are in scope even for earlier bounds in the same list.
+                        parent.types |= scan_generic_param_shadow_mask(&lexed, at, bindings);
+                    }
+                    scope.types = parent.types;
+                    if matches!(kind, K::ITEM_LIST | K::ASSOC_ITEM_LIST) && parent.kind == K::FOR_EXPR {
+                        scope.types |= parent.pending;
+                    }
+                    scope.values = if kind == K::FN { 0 } else { parent.values };
+                    if kind == K::BLOCK_EXPR && matches!(parent.kind, K::IF_EXPR | K::WHILE_EXPR) {
+                        // Only the consequent sees the condition's bindings, never the else.
+                        scope.values |= core::mem::take(&mut parent.pending);
+                    }
+                    // The innermost path decides. In `[T; T]` the element is a
+                    // PATH_TYPE and the length a PATH_EXPR, just like the index in arr[T].
+                    scope.type_path = kind == K::PATH_TYPE || (parent.type_path && kind != K::PATH_EXPR);
+                }
+                stack.try_push(scope).map_err(|_| ItemComptimeForError::AllocFailed)?;
+            }
+            Step::Exit => {
+                let scope = stack.pop().ok_or(invalid)?;
+                if let Some(parent) = stack.as_mut_slice().last_mut() {
+                    // A let binding starts after its initializer. Function and closure
+                    // parameters apply only to their owner, never to sibling expressions.
+                    if scope.kind == K::LET_STMT
+                        || (scope.kind == K::PARAM_LIST && matches!(parent.kind, K::FN | K::CLOSURE_EXPR))
+                    {
+                        parent.values |= scope.pending;
+                    }
+                    // A let chain exposes earlier patterns to later operands. Carry the
+                    // combined mask up to its consequent without changing the else scope.
+                    if matches!(scope.kind, K::LET_EXPR | K::BIN_EXPR | K::PAREN_EXPR)
+                        && matches!(parent.kind, K::IF_EXPR | K::WHILE_EXPR | K::MATCH_GUARD
+                            | K::BIN_EXPR | K::PAREN_EXPR)
+                    {
+                        parent.pending |= scope.pending;
+                        if parent.kind == K::BIN_EXPR {
+                            parent.values |= scope.pending;
+                        }
+                    }
+                    if parent.kind == K::MATCH_ARM {
+                        // The complete pattern precedes both the guard and the body.
+                        parent.values |= parent.pending;
+                        if scope.kind == K::MATCH_GUARD {
+                            parent.values |= scope.pending;
+                        }
+                    }
+                    // At pattern exit the next token is `in`. At iterable exit it is
+                    // the body's opening brace, even when the iterable itself is a block.
+                    if parent.kind == K::FOR_EXPR && at < lexed.len() && lexed.kind(at) == K::L_CURLY {
+                        parent.values |= parent.pending;
+                    }
+                }
+            }
+            Step::FloatSplit { ends_in_dot } => {
+                if at == lexed.len() {
+                    return Err(invalid);
+                }
+                at = next_non_trivia(&lexed, at + 1).unwrap_or(lexed.len());
+                for _ in 0..if ends_in_dot { 1 } else { 2 } {
+                    if stack.pop().ok_or(invalid)?.kind != K::FIELD_EXPR {
+                        return Err(invalid);
+                    }
+                }
+            }
+            // Templates may be fragments. Syntax diagnostics belong to the expanded file.
+            Step::Error { .. } => {}
+            Step::Token { n_input_tokens, .. } => {
+                for _ in 0..n_input_tokens {
+                    let i = at;
+                    if i == lexed.len() {
+                        return Err(invalid);
+                    }
+                    at = next_non_trivia(&lexed, i + 1).unwrap_or(lexed.len());
+                    if lexed.kind(i) != K::IDENT {
+                        continue;
+                    }
+                    let Some(slot) = find_binding_slot(bindings, lexed.text(i)) else { continue };
+                    let bit = 1u8 << slot;
+                    let frames = stack.as_mut_slice();
+                    let scope = *frames.last().ok_or(invalid)?;
+                    if scope.kind == K::NAME {
+                        let parents = frames.len() - 1;
+                        let ancestors = &mut frames[..parents];
+                        if ancestors.last().is_some_and(|f| f.kind == K::IDENT_PAT) {
+                            if let Some(owner) = ancestors.iter_mut().rev().find(|f| {
+                                matches!(f.kind, K::PARAM_LIST | K::LET_STMT | K::LET_EXPR
+                                    | K::MATCH_ARM | K::FOR_EXPR | K::CLOSURE_EXPR | K::FN)
+                            }) {
+                                if !matches!(owner.kind, K::CLOSURE_EXPR | K::FN) {
+                                    owner.pending |= bit;
+                                }
+                            }
+                        } else {
+                            // An inner comptime for binds a NAME or a tuple of NAMEs.
+                            // Its iterable still refers to the outer type bindings.
+                            let mut direct = ancestors.iter_mut().rev();
+                            if let Some(owner) = direct.find(|f| f.kind != K::TUPLE_PAT) {
+                                if owner.kind == K::FOR_EXPR {
+                                    owner.pending |= bit;
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    if scope.types & bit != 0 {
+                        continue;
+                    }
+                    // Only the label is a direct NAME_REF. Bounds and equality RHSs
+                    // have their own paths, even when they repeat the label's spelling.
+                    if scope.kind == K::NAME_REF && frames.iter().rev().nth(1)
+                        .is_some_and(|parent| parent.kind == K::ASSOC_TYPE_ARG)
+                    {
+                        continue;
+                    }
+                    let prev = prev_non_trivia(&lexed, i);
+                    if scope.kind == K::TOKEN_TREE && prev.is_some_and(|p| token_tree_decl_name(&lexed, p)) {
+                        continue;
+                    }
+                    if prev.is_some_and(|p| lexed.kind(p) == K::DOT
+                        || (lexed.kind(p) == K::COLON && p > 0 && lexed.kind(p - 1) == K::COLON))
+                    {
+                        continue;
+                    }
+                    let colon = at < lexed.len() && lexed.kind(at) == K::COLON;
+                    let qualifier = colon && at + 1 < lexed.len() && lexed.kind(at + 1) == K::COLON;
+                    if !scope.type_path && !qualifier && (colon || scope.values & bit != 0) {
+                        continue;
+                    }
+                    let range = lexed.text_range(i);
+                    sites.try_push(Substitution { start: range.start, end: range.end, slot, qualifier })
+                        .map_err(|_| ItemComptimeForError::AllocFailed)?;
+                }
+            }
+        }
+    }
+    if !stack.is_empty() || at != lexed.len() {
+        return Err(invalid);
+    }
+    Ok(LinearGuard::dismiss(sites))
 }
 
 /// Hygienically substitutes `(var_name, concrete_type)` pairs across `body`, preserving comments,
@@ -843,324 +1025,40 @@ pub fn substitute_type_bindings(
         });
     }
 
-    let lexed = LexedStr::new(edition, body);
-    let tok_count = lexed.len();
+    let sites = LinearGuard::new(
+        substitution_sites(
+            body, bindings, edition, Extensions::ALL_BLAZE,
+            parser::VerificationEnabled::Disabled, TopEntryPoint::MacroStmts,
+        )?,
+        move |v: CapVec<Substitution>| with alloc = alloc { v.free() },
+    );
+    render_substitutions(body, bindings, sites.as_slice(), out)
+}
 
-    // A rejected append must leave the caller's prefix intact, even when
-    // growth fails partway through a multi-token replacement.
+fn render_substitutions(
+    body: &str,
+    bindings: &[(&str, &str)],
+    sites: &[Substitution],
+    out: &mut CapString,
+) -> Result<(), ItemComptimeForError> using alloc: Alloc<'_> {
+    // Preserve the caller's prefix if any append fails.
     let prefix = out.len();
     let mut rollback = LinearGuard::new(out, move |buf: &mut CapString| buf.truncate(prefix));
     let out = &mut **rollback;
-
-    let mut brace_depth = 0u32;
-    let mut paren_depth = 0u32;
-    let mut brack_depth = 0u32;
-    let mut where_state: Option<(u32, u32)> = None; // (brace_depth, angle_depth)
-
-    // Fixed-size lexical shadow stacks (Rule 18, zero heap allocations).
-    let mut loop_shadows = [(0u32, 0u8); MAX_SHADOW_DEPTH];
-    let mut loop_shadow_len = 0usize;
-    let mut pending_loop_shadow: Option<(usize, usize, usize, u8)> = None;
-
-    let mut item_shadows = [ItemShadowFrame {
-        base_depth: 0,
-        mask: 0,
-        entered_body: false,
-        header_angles: 0,
-    }; MAX_SHADOW_DEPTH];
-    let mut item_shadow_len = 0usize;
-
-    // Block-scoped local `let` binding shadows: `(brace_depth, mask)`.
-    let mut local_shadows = [(0u32, 0u8); MAX_SHADOW_DEPTH];
-    let mut local_shadow_len = 0usize;
-
-    for i in 0..tok_count {
-        let kind = lexed.kind(i);
-        let text = lexed.text(i);
-        if kind.is_trivia() {
-            out.try_push_str(text)?;
-            continue;
-        }
-
-        let prev_i = prev_non_trivia(&lexed, i);
-        let prev_kind = prev_i.map(|p| lexed.kind(p));
-        let prev_is_thin_arrow = prev_i.is_some_and(|p| {
-            lexed.kind(p) == K::R_ANGLE && p > 0 && lexed.kind(p - 1) == K::MINUS
-        });
-
-        // Track `()` and `[]` depths so header `{...}` inside const generics / types are never
-        // mistaken for an item body `{`.
-        if kind == K::L_PAREN {
-            paren_depth = paren_depth.saturating_add(1);
-            out.try_push_str(text)?;
-            continue;
-        }
-        if kind == K::R_PAREN {
-            paren_depth = paren_depth.saturating_sub(1);
-            out.try_push_str(text)?;
-            continue;
-        }
-        if kind == K::L_BRACK {
-            brack_depth = brack_depth.saturating_add(1);
-            out.try_push_str(text)?;
-            continue;
-        }
-        if kind == K::R_BRACK {
-            brack_depth = brack_depth.saturating_sub(1);
-            out.try_push_str(text)?;
-            continue;
-        }
-
-        // Track angle-bracket depth for active item headers and `where` clauses (ignoring `->`/`=>`).
-        if kind == K::L_ANGLE && paren_depth == 0 && brack_depth == 0 {
-            if let Some((wd, ref mut wa)) = where_state {
-                if wd == brace_depth {
-                    *wa = wa.saturating_add(1);
-                }
-            }
-            if item_shadow_len > 0 {
-                let top = &mut item_shadows[item_shadow_len - 1];
-                if !top.entered_body && top.base_depth == brace_depth {
-                    top.header_angles = top.header_angles.saturating_add(1);
-                }
-            }
-            out.try_push_str(text)?;
-            continue;
-        }
-        if kind == K::R_ANGLE && paren_depth == 0 && brack_depth == 0 {
-            let is_arrow = i > 0 && matches!(lexed.kind(i - 1), K::MINUS | K::EQ);
-            if !is_arrow {
-                if let Some((wd, ref mut wa)) = where_state {
-                    if wd == brace_depth {
-                        *wa = wa.saturating_sub(1);
-                    }
-                }
-                if item_shadow_len > 0 {
-                    let top = &mut item_shadows[item_shadow_len - 1];
-                    if !top.entered_body && top.base_depth == brace_depth {
-                        top.header_angles = top.header_angles.saturating_sub(1);
-                    }
-                }
-            }
-            out.try_push_str(text)?;
-            continue;
-        }
-
-        // Track brace depth and update/pop shadow frames cleanly.
-        if kind == K::L_CURLY {
-            if where_state == Some((brace_depth, 0))
-                && paren_depth == 0
-                && brack_depth == 0
-            {
-                where_state = None;
-            }
-            if item_shadow_len > 0 {
-                let top = &mut item_shadows[item_shadow_len - 1];
-                let is_body_brace = !top.entered_body
-                    && top.base_depth == brace_depth
-                    && top.header_angles == 0
-                    && paren_depth == 0
-                    && brack_depth == 0
-                    && !prev_is_thin_arrow
-                    && !matches!(prev_kind, Some(K::COLON | K::EQ));
-                if is_body_brace {
-                    top.entered_body = true;
-                }
-            }
-            brace_depth = brace_depth.saturating_add(1);
-            if let Some((_, _, _, mask)) = pending_loop_shadow.filter(|s| s.2 == i) {
-                if loop_shadow_len < MAX_SHADOW_DEPTH {
-                    loop_shadows[loop_shadow_len] = (brace_depth, mask);
-                    loop_shadow_len += 1;
-                }
-                pending_loop_shadow = None;
-            }
-            out.try_push_str(text)?;
-            continue;
-        }
-        if kind == K::R_CURLY {
-            while loop_shadow_len > 0 && loop_shadows[loop_shadow_len - 1].0 == brace_depth {
-                loop_shadow_len -= 1;
-            }
-            while local_shadow_len > 0 && local_shadows[local_shadow_len - 1].0 == brace_depth {
-                local_shadow_len -= 1;
-            }
-            brace_depth = brace_depth.saturating_sub(1);
-            while item_shadow_len > 0
-                && item_shadows[item_shadow_len - 1].entered_body
-                && item_shadows[item_shadow_len - 1].base_depth == brace_depth
-            {
-                item_shadow_len -= 1;
-            }
-            out.try_push_str(text)?;
-            continue;
-        }
-        if kind == K::SEMICOLON {
-            if where_state.is_some_and(|(wd, _)| wd == brace_depth) {
-                where_state = None;
-            }
-            while item_shadow_len > 0
-                && !item_shadows[item_shadow_len - 1].entered_body
-                && item_shadows[item_shadow_len - 1].base_depth == brace_depth
-            {
-                item_shadow_len -= 1;
-            }
-            out.try_push_str(text)?;
-            continue;
-        }
-        if kind == K::WHERE_KW && where_state.is_none() {
-            where_state = Some((brace_depth, 0));
-            out.try_push_str(text)?;
-            continue;
-        }
-
-        // Detect local `let` pattern bindings that shadow a loop variable in the current block
-        // (excluding `if let` / `while let`, whose bindings are scoped to the branch body).
-        if kind == K::LET_KW
-            && brace_depth > 0
-            && !matches!(prev_kind, Some(K::IF_KW | K::WHILE_KW))
-        {
-            let mask = scan_let_pattern_shadow_mask(&lexed, i + 1, bindings);
-            if mask != 0 && local_shadow_len < MAX_SHADOW_DEPTH {
-                local_shadows[local_shadow_len] = (brace_depth, mask);
-                local_shadow_len += 1;
-            }
-            out.try_push_str(text)?;
-            continue;
-        }
-
-        // Detect inner `comptime for <binding> in ... {` that shadows one of our bindings.
-        if kind == K::IDENT && text == "comptime" && pending_loop_shadow.is_none() {
-            pending_loop_shadow = next_non_trivia(&lexed, i + 1)
-                .filter(|&n| lexed.kind(n) == K::FOR_KW)
-                .and_then(|n| detect_inner_comptime_for_shadow(&lexed, n + 1, bindings))
-                .filter(|shadow| shadow.3 != 0);
-        }
-
-        // Detect inner item generic parameters (`impl<T>`, `fn foo<T>`, `struct/union/enum/trait/type S<T>`).
-        let gen_open = match kind {
-            K::IMPL_KW => next_non_trivia(&lexed, i + 1).filter(|&n| lexed.kind(n) == K::L_ANGLE),
-            K::FN_KW | K::STRUCT_KW | K::ENUM_KW | K::TRAIT_KW | K::TYPE_KW => {
-                next_non_trivia(&lexed, i + 1)
-                    .filter(|&n| lexed.kind(n) == K::IDENT)
-                    .and_then(|n| next_non_trivia(&lexed, n + 1))
-                    .filter(|&a| lexed.kind(a) == K::L_ANGLE)
-            }
-            K::IDENT if text == "union" => next_non_trivia(&lexed, i + 1)
-                .filter(|&n| lexed.kind(n) == K::IDENT)
-                .and_then(|n| next_non_trivia(&lexed, n + 1))
-                .filter(|&a| lexed.kind(a) == K::L_ANGLE),
-            _ => None,
-        };
-        if let Some(angle_idx) = gen_open {
-            let mask = scan_generic_param_shadow_mask(&lexed, angle_idx, bindings);
-            if mask != 0 && item_shadow_len < MAX_SHADOW_DEPTH {
-                item_shadows[item_shadow_len] = ItemShadowFrame {
-                    base_depth: brace_depth,
-                    mask,
-                    entered_body: false,
-                    header_angles: 0,
-                };
-                item_shadow_len += 1;
-            }
-        }
-
-        if kind != K::IDENT {
-            out.try_push_str(text)?;
-            continue;
-        }
-
-        let Some(slot) = find_binding_slot(bindings, text) else {
-            out.try_push_str(text)?;
-            continue;
-        };
-
-        // Never substitute inside an inner `comptime for`'s binding pattern (`bind_start..in_idx`).
-        if pending_loop_shadow.is_some_and(|(start, end, _, _)| (start..end).contains(&i)) {
-            out.try_push_str(text)?;
-            continue;
-        }
-
-        let mut type_shadow_mask = 0u8;
-        for frame in &item_shadows[..item_shadow_len] {
-            type_shadow_mask |= frame.mask;
-        }
-        for &(_, m) in &loop_shadows[..loop_shadow_len] {
-            type_shadow_mask |= m;
-        }
-        if (type_shadow_mask & (1u8 << slot)) != 0 {
-            out.try_push_str(text)?;
-            continue;
-        }
-
-        let prev_prev_kind = prev_i.and_then(|p| prev_non_trivia(&lexed, p)).map(|p| lexed.kind(p));
-        let prev_is_colon2 = prev_i.is_some_and(|p| {
-            lexed.kind(p) == K::COLON && p > 0 && lexed.kind(p - 1) == K::COLON
-        });
-
-        let next_i = next_non_trivia(&lexed, i + 1);
-        let next_kind = next_i.map(|n| lexed.kind(n));
-        let next_is_colon2 = next_i.is_some_and(|n| {
-            lexed.kind(n) == K::COLON && n + 1 < tok_count && lexed.kind(n + 1) == K::COLON
-        });
-        let next_is_single_colon =
-            next_i.is_some_and(|n| lexed.kind(n) == K::COLON) && !next_is_colon2;
-
-        // `let` bindings live in the value namespace: they shadow value uses like `T + 1`,
-        // never type-namespace uses like `T::default()`, `: T`, `-> T`, `<T>`, or `as T`.
-        let mut local_shadow_mask = 0u8;
-        for &(_, m) in &local_shadows[..local_shadow_len] {
-            local_shadow_mask |= m;
-        }
-        if (local_shadow_mask & (1u8 << slot)) != 0
-            && !next_is_colon2
-            && !matches!(prev_kind, Some(K::COLON | K::L_ANGLE | K::AS_KW))
-            && !prev_is_thin_arrow
-        {
-            out.try_push_str(text)?;
-            continue;
-        }
-
-        let in_where_at_depth = where_state.is_some_and(|(wd, _)| wd == brace_depth);
-
-        // Hygienic exclusions: never clobber fields, path tails, declarations, loop bindings,
-        // or non-where labels.
-        let excluded = prev_kind == Some(K::DOT)
-            || prev_is_colon2
-            || matches!(
-                prev_kind,
-                Some(
-                    K::FN_KW
-                        | K::STRUCT_KW
-                        | K::ENUM_KW
-                        | K::TRAIT_KW
-                        | K::MOD_KW
-                        | K::STATIC_KW
-                        | K::LET_KW
-                        | K::TYPE_KW
-                )
-            )
-            || (prev_kind == Some(K::FOR_KW) && next_kind == Some(K::IN_KW))
-            || (prev_kind == Some(K::CONST_KW)
-                && !matches!(prev_prev_kind, Some(K::STAR | K::IMPL_KW)))
-            || (prev_kind == Some(K::MUT_KW) && prev_prev_kind == Some(K::LET_KW))
-            || (next_is_single_colon && !in_where_at_depth);
-
-        if excluded {
-            out.try_push_str(text)?;
-            continue;
-        }
-
-        let replacement = bindings[slot].1;
-        if next_is_colon2 && needs_angle_brackets_before_colon2(replacement) {
+    let mut copied = 0;
+    for site in sites {
+        out.try_push_str(&body[copied..site.start])?;
+        let replacement = bindings[site.slot].1;
+        if site.qualifier && needs_angle_brackets_before_colon2(replacement) {
             out.try_push('<')?;
             out.try_push_str(replacement)?;
             out.try_push('>')?;
         } else {
             out.try_push_str(replacement)?;
         }
+        copied = site.end;
     }
-
+    out.try_push_str(&body[copied..])?;
     LinearGuard::dismiss(rollback);
     Ok(())
 }
@@ -1364,6 +1262,9 @@ fn split_top_level_commas<'a>(
     edition: Edition,
 ) -> Result<CapVec<&'a str>, ItemComptimeForError> using alloc: Alloc<'_> {
     let lexed = LexedStr::new(edition, inner);
+    if lexed.errors().next().is_some() {
+        return Err(ItemComptimeForError::NonTypeElement { element: TextHead::of(inner) });
+    }
     let mut out = LinearGuard::new(
         CapVec::<&'a str>::new(),
         move |v: CapVec<&'a str>| with alloc = alloc { v.free() },
@@ -1372,10 +1273,15 @@ fn split_top_level_commas<'a>(
     let mut brack = 0u32;
     let mut curly = 0u32;
     let mut angle = 0u32;
-    let mut elem_start = 0usize;
+    // Keep internal trivia but never splice a trailing line comment into generated syntax.
+    let mut elem_start = None;
+    let mut elem_end = 0usize;
 
     for i in 0..lexed.len() {
         let k = lexed.kind(i);
+        if k.is_trivia() {
+            continue;
+        }
         match k {
             K::L_PAREN => paren += 1,
             K::R_PAREN => paren = paren.saturating_sub(1),
@@ -1392,24 +1298,22 @@ fn split_top_level_commas<'a>(
                 }
             }
             K::COMMA if paren == 0 && brack == 0 && curly == 0 && angle == 0 => {
-                let range = lexed.text_range(i);
-                let piece = inner[elem_start..range.start].trim();
-                if piece.is_empty() {
-                    return Err(ItemComptimeForError::NonTypeElement {
-                        element: TextHead::of(""),
-                    });
-                }
-                out.try_push(piece)
+                let start = elem_start.take().ok_or(ItemComptimeForError::NonTypeElement {
+                    element: TextHead::of(""),
+                })?;
+                out.try_push(&inner[start..elem_end])
                     .map_err(|_| ItemComptimeForError::AllocFailed)?;
-                elem_start = range.end;
+                continue;
             }
             _ => {}
         }
+        let range = lexed.text_range(i);
+        elem_start.get_or_insert(range.start);
+        elem_end = range.end;
     }
 
-    let tail = inner[elem_start..].trim();
-    if !tail.is_empty() {
-        out.try_push(tail)
+    if let Some(start) = elem_start {
+        out.try_push(&inner[start..elem_end])
             .map_err(|_| ItemComptimeForError::AllocFailed)?;
     }
 
@@ -1548,6 +1452,23 @@ fn needs_angle_brackets_before_colon2(ty: &str) -> bool {
     false
 }
 
+/// Macro arguments have no NAME nodes. Inspect only the declaration prefix so
+/// subsequent type references in the same token tree remain substitution sites.
+fn token_tree_decl_name(lexed: &LexedStr<'_>, prev: usize) -> bool {
+    match lexed.text(prev) {
+        "fn" | "struct" | "enum" | "union" | "trait" | "type" | "static" | "mod" | "let" => true,
+        "const" => !prev_non_trivia(lexed, prev).is_some_and(|p| lexed.kind(p) == K::STAR),
+        "mut" | "ref" => {
+            let mut prefix = prev_non_trivia(lexed, prev);
+            if prefix.is_some_and(|p| lexed.text(p) == "ref") {
+                prefix = prefix.and_then(|p| prev_non_trivia(lexed, p));
+            }
+            prefix.is_some_and(|p| matches!(lexed.text(p), "static" | "let"))
+        }
+        _ => false,
+    }
+}
+
 fn prev_non_trivia(lexed: &LexedStr<'_>, mut i: usize) -> Option<usize> {
     while i > 0 {
         i -= 1;
@@ -1564,66 +1485,6 @@ fn next_non_trivia(lexed: &LexedStr<'_>, mut i: usize) -> Option<usize> {
             return Some(i);
         }
         i += 1;
-    }
-    None
-}
-
-/// Inspects an inner `comptime for <binding> in <iterable> {` starting at `from` and returns
-/// `(bind_start, in_idx, body_lcurly_token_idx, shadowed_binding_bitmask)`.
-fn detect_inner_comptime_for_shadow(
-    lexed: &LexedStr<'_>,
-    from: usize,
-    bindings: &[(&str, &str)],
-) -> Option<(usize, usize, usize, u8)> {
-    let bind_i = next_non_trivia(lexed, from)?;
-    let mut mask = 0u8;
-    let after_bind = if lexed.kind(bind_i) == K::L_PAREN {
-        let mut cursor = bind_i + 1;
-        let mut depth = 1u32;
-        while cursor < lexed.len() && depth > 0 {
-            let k = lexed.kind(cursor);
-            match k {
-                K::L_PAREN => depth += 1,
-                K::R_PAREN => depth -= 1,
-                K::IDENT if depth == 1 => {
-                    if let Some(slot) = find_binding_slot(bindings, lexed.text(cursor)) {
-                        mask |= 1u8 << slot;
-                    }
-                }
-                _ => {}
-            }
-            cursor += 1;
-        }
-        if depth != 0 {
-            return None;
-        }
-        cursor
-    } else if lexed.kind(bind_i) == K::IDENT {
-        if let Some(slot) = find_binding_slot(bindings, lexed.text(bind_i)) {
-            mask |= 1u8 << slot;
-        }
-        bind_i + 1
-    } else {
-        bind_i + 1
-    };
-
-    let in_i = next_non_trivia(lexed, after_bind)?;
-    if lexed.kind(in_i) != K::IN_KW {
-        return None;
-    }
-    let mut paren = 0u32;
-    let mut brack = 0u32;
-    for t in (in_i + 1)..lexed.len() {
-        match lexed.kind(t) {
-            K::L_PAREN => paren += 1,
-            K::R_PAREN => paren = paren.saturating_sub(1),
-            K::L_BRACK => brack += 1,
-            K::R_BRACK => brack = brack.saturating_sub(1),
-            K::L_CURLY if paren == 0 && brack == 0 => {
-                return Some((bind_i, in_i, t, mask));
-            }
-            _ => {}
-        }
     }
     None
 }
@@ -1702,66 +1563,6 @@ fn scan_generic_param_shadow_mask(
     mask
 }
 
-/// Scans a `let <pat> [: Ty] = ...;` pattern starting right after `let` and returns the bitmask of
-/// `bindings` bound as local variables in the pattern (never matching type annotations after `:`,
-/// struct/enum paths before `{`/`(`/`:`, or field names before `:`).
-fn scan_let_pattern_shadow_mask(
-    lexed: &LexedStr<'_>,
-    from: usize,
-    bindings: &[(&str, &str)],
-) -> u8 {
-    let mut mask = 0u8;
-    let mut paren = 0u32;
-    let mut brack = 0u32;
-    let mut curly = 0u32;
-    let mut i = from;
-    while i < lexed.len() {
-        let k = lexed.kind(i);
-        if k.is_trivia() {
-            i += 1;
-            continue;
-        }
-        match k {
-            K::L_PAREN => paren += 1,
-            K::R_PAREN => paren = paren.saturating_sub(1),
-            K::L_BRACK => brack += 1,
-            K::R_BRACK => brack = brack.saturating_sub(1),
-            K::L_CURLY => curly += 1,
-            K::R_CURLY => curly = curly.saturating_sub(1),
-            K::EQ | K::SEMICOLON if paren == 0 && brack == 0 && curly == 0 => break,
-            K::COLON if paren == 0 && brack == 0 && curly == 0 => {
-                // Single `:` starts the type annotation; `::` is a path separator inside the pattern.
-                let is_colon2 = i + 1 < lexed.len() && lexed.kind(i + 1) == K::COLON;
-                if !is_colon2 {
-                    break;
-                }
-                i += 2;
-                continue;
-            }
-            K::IDENT => {
-                let prev_colon2 = prev_non_trivia(lexed, i).is_some_and(|p| {
-                    lexed.kind(p) == K::COLON && p > 0 && lexed.kind(p - 1) == K::COLON
-                });
-                let next_i = next_non_trivia(lexed, i + 1);
-                let next_is_path_or_ctor_or_field = next_i.is_some_and(|n| {
-                    matches!(lexed.kind(n), K::L_PAREN | K::L_CURLY)
-                        || (lexed.kind(n) == K::COLON
-                            && (n + 1 < lexed.len() && lexed.kind(n + 1) == K::COLON
-                                || curly > 0))
-                });
-                if !prev_colon2 && !next_is_path_or_ctor_or_field {
-                    if let Some(slot) = find_binding_slot(bindings, lexed.text(i)) {
-                        mask |= 1u8 << slot;
-                    }
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    mask
-}
-
 fn slice_token_span<'a>(view: ZirView<'a>, first: usize, last: usize) -> Option<&'a str> {
     if first > last || last >= view.token_ranges.len() {
         return None;
@@ -1816,6 +1617,120 @@ mod tests {
     use super::*;
     use crate::scratch::{guard, string};
     use crate::{ItemIdx, extract_impl_receiver_name};
+
+    #[test]
+    fn associated_type_labels_preserve_their_names_but_not_their_arguments() {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let mut out = string(alloc);
+            substitute_type_bindings(
+                "fn f(x: impl Trait<T: Copy>, y: impl Trait<T: Bound<T>>, z: impl Trait<T = T>) {}",
+                &[("T", "u8")], Edition::Edition2024, &mut out,
+            ).expect("associated type arguments");
+            assert_eq!(out.as_str(),
+                "fn f(x: impl Trait<T: Copy>, y: impl Trait<T: Bound<u8>>, z: impl Trait<T = u8>) {}");
+        }
+    }
+
+    #[test]
+    fn pattern_values_shadow_only_their_guard_and_body() {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let mut out = string(alloc);
+            substitute_type_bindings(
+                "fn f() { match T { Some(T) if check(T) => T, _ => T }; \
+                 if let Some(T) = T && check(T) { let _: T = T; } else { call(T); } \
+                 while let Some(T) = T { call(T); } for T in { T } { call(T); } call(T); }",
+                &[("T", "u8")], Edition::Edition2024, &mut out,
+            ).expect("pattern value scopes");
+            assert_eq!(out.as_str(),
+                "fn f() { match u8 { Some(T) if check(T) => T, _ => u8 }; \
+                 if let Some(T) = u8 && check(T) { let _: u8 = T; } else { call(u8); } \
+                 while let Some(T) = u8 { call(T); } for T in { u8 } { call(T); } call(u8); }");
+        }
+    }
+
+    #[test]
+    fn macro_argument_declarations_keep_names_and_substitute_types() {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let mut out = string(alloc);
+            substitute_type_bindings(
+                "emit!(fn T() -> T {} struct T(T); enum T {} union T { x: T } trait T {} \
+                 type T = *const T; const T: T = (); static mut T: T = (); mod T {} let mut T: T;);",
+                &[("T", "()")], Edition::Edition2024, &mut out,
+            ).expect("macro argument declarations");
+            assert_eq!(out.as_str(),
+                "emit!(fn T() -> () {} struct T(()); enum T {} union T { x: () } trait T {} \
+                 type T = *const (); const T: () = (); static mut T: () = (); mod T {} let mut T: (););");
+        }
+    }
+
+    #[test]
+    fn value_bindings_end_at_their_function_or_closure() {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let mut out = string(alloc);
+            substitute_type_bindings(
+                "fn f(T: u32) -> u32 { T } fn g((T, _): (T, T)) -> T { T } \
+                 fn h() { call(|T: T| T, |(T, _)| { T }, T); }",
+                &[("T", "A")], Edition::Edition2024, &mut out,
+            ).expect("parameter scopes");
+            assert_eq!(out.as_str(),
+                "fn f(T: u32) -> u32 { T } fn g((T, _): (A, A)) -> A { T } \
+                 fn h() { call(|T: A| T, |(T, _)| { T }, A); }");
+        }
+    }
+
+    #[test]
+    fn value_shadows_distinguish_types_from_indices_and_array_lengths() {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let mut out = string(alloc);
+            substitute_type_bindings(
+                "fn f() { let T = 0; type X = (&[T], *const T, T); let _: [T; T] = [T; T]; \
+                 core::mem::size_of::<[T; 1]>(); call(&T, (T, T), arr[T], arr[T][T], get()[T]); }",
+                &[("T", "A")], Edition::Edition2024, &mut out,
+            ).expect("type and value paths");
+            assert_eq!(out.as_str(),
+                "fn f() { let T = 0; type X = (&[A], *const A, A); let _: [A; T] = [T; T]; \
+                 core::mem::size_of::<[A; 1]>(); call(&T, (T, T), arr[T], arr[T][T], get()[T]); }");
+        }
+    }
+
+    #[test]
+    fn generic_shadow_lasts_through_array_lengths_and_ends_at_item_boundary() {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let mut out = string(alloc);
+            substitute_type_bindings(
+                "fn id<T>(a: [T; 1]) -> [T; 1] { a } type Pair<T> = ([T; 2], T); type X = T;",
+                &[("T", "u8")], Edition::Edition2024, &mut out,
+            ).expect("generic scopes");
+            assert_eq!(out.as_str(),
+                "fn id<T>(a: [T; 1]) -> [T; 1] { a } type Pair<T> = ([T; 2], T); type X = u8;");
+        }
+    }
+
+    #[test]
+    fn item_loop_reuses_scopes_across_concrete_types() {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let ExpandedFileItemFors::Expanded(boxed) = expand_file_item_comptime_fors(
+                "comptime for T in [u8, u16] { impl Marker for T { \
+                    fn f(T: usize) -> usize { T + core::mem::size_of::<[T; 1]>() } \
+                    fn id<T>(a: [T; 1]) -> [T; 1] { a } } }",
+                Edition::Edition2024, BlazeEdition::Blaze2026_11.default_extensions(),
+            ).expect("expand item loop") else {
+                panic!("expected expanded items");
+            };
+            let payload = guard(boxed.into_inner(), alloc);
+            let text = payload.source.as_str();
+            assert!(text.contains("T + core::mem::size_of::<[u8; 1]>()"), "{text}");
+            assert!(text.contains("T + core::mem::size_of::<[u16; 1]>()"), "{text}");
+            assert_eq!(text.matches("fn id<T>(a: [T; 1]) -> [T; 1] { a }").count(), 2);
+        }
+    }
 
     #[test]
     fn substitution_preserves_the_prefix_on_refused_growth() {
@@ -2145,6 +2060,45 @@ mod tests {
             // Compound type `()` gets `<()>::default()`, while bare `u8` stays `u8::default()`.
             assert!(text.contains("<()>::default()"), "{text}");
             assert!(text.contains("u8::default()"), "{text}");
+        }
+    }
+
+    #[test]
+    fn tuple_binding_uses_tokens_even_when_comments_contain_commas() {
+        let binding = parse_item_for_binding("(A, /* second, */ B, // ignored,\n _,)").unwrap();
+        let ItemForBinding::Tuple { names, len } = binding else { panic!("expected tuple") };
+        assert_eq!(&names[..len], &["A", "B", "_"]);
+        assert_eq!(parse_item_for_binding("(/* only */ T)"), Ok(ItemForBinding::Single("T")));
+        assert!(matches!(
+            parse_item_for_binding("(A, /* duplicate */ r#A)"),
+            Err(ItemComptimeForError::DuplicateBinding { .. })
+        ));
+        assert!(parse_item_for_binding("(A /* missing comma */ B)").is_err());
+        assert!(parse_item_for_binding("(A, /* empty */, B)").is_err());
+    }
+
+    #[test]
+    fn element_edges_exclude_comments_without_removing_internal_trivia() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let ext = BlazeEdition::Blaze2026_11.default_extensions();
+        let src = r#"
+            comptime for T in [ /* first */ u8 // element
+            ] { type X = T; }
+            comptime for (A, /* second */ B) in [
+                (u16 // before comma
+                , Option</* inner */ u32> /* last */), // trailing
+            ] { type Y = (A, B); }
+        "#;
+        with alloc = alloc {
+            let ExpandedFileItemFors::Expanded(boxed) =
+                expand_file_item_comptime_fors(src, Edition::Edition2024, ext).expect("expand lists")
+            else {
+                panic!("expected expanded items");
+            };
+            let payload = guard(boxed.into_inner(), alloc);
+            let text = payload.source.as_str();
+            assert!(text.contains("type X = u8;"), "{text}");
+            assert!(text.contains("type Y = (u16, Option</* inner */ u32>);"), "{text}");
         }
     }
 }

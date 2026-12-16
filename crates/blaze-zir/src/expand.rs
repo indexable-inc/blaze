@@ -166,7 +166,7 @@ fn parse_rendered_items(
                 Some(lexed)
             }
         };
-        map_rendered_inputs(&mut file, expansion, items.places)?;
+        map_rendered_inputs(&mut file, expansion, items.text, items.places)?;
         lexed
     };
     lower::lower_tokens_in::<SideBySide, ByTokens>(
@@ -175,7 +175,7 @@ fn parse_rendered_items(
 }
 
 fn map_rendered_inputs(
-    file: &mut ZirFile, expansion: &Expansion<'_>, places: &[(u32, u32, u32)],
+    file: &mut ZirFile, expansion: &Expansion<'_>, text: &str, places: &[(u32, u32, u32)],
 ) -> Result<(), ParseError> using alloc: Alloc<'_> {
     let stream = &expansion.tokens;
     let tokens = stream.tokens();
@@ -192,7 +192,9 @@ fn map_rendered_inputs(
     }
 
     let mut first = 0;
-    for range in file.token_ranges.iter() {
+    let mut joiner = parser::Joiner::new();
+    let mut previous_end = 0;
+    for (at, range) in file.token_ranges.iter().enumerate() {
         while places.get(first).is_some_and(|&(_, end, _)| end <= range.start) {
             first += 1;
         }
@@ -210,8 +212,43 @@ fn map_rendered_inputs(
             && places.get(last + 1).is_none_or(|&(_, _, token)| token != last_token + 1);
         let end = last_token + 1 + u32::from(folded_root);
         file.token_inputs.push(RangeU32 { start, end });
+
+        // Match ZirView::token_context even for a lifetime or folded `$crate`.
+        // Both the renderer and the source lexer can have used the call's edition.
+        let edition = crate::parser_edition(stream.edition_of(tokens[(end - 1) as usize].ctx));
+        let spelling = &text[range.as_range()];
+        let word = rendered_word(file.raw_tokens[at], spelling, edition);
+        // IDENT and a strict keyword affect the join to their neighbours differently.
+        if previous_end != range.start {
+            joiner.gap();
+        }
+        let joins = joiner.token(parser::word_kind(word), || spelling.ends_with('.'));
+        if joins.before {
+            file.raw_tokens[at - 1] |= parser::JOINT;
+        }
+        file.raw_tokens[at] = joins.marked(word);
+        previous_end = range.end;
     }
     finish_input_map(file, expansion)
+}
+
+fn rendered_word(word: u32, spelling: &str, edition: Edition) -> u32 {
+    let word = word & !parser::JOINT;
+    let kind = parser::word_kind(word);
+    if word == parser::word(kind, K::EOF, edition) || word == parser::word(kind, K::IDENT, edition) {
+        return word;
+    }
+    if kind.is_any_identifier() {
+        // The rendered spelling includes any raw identifier prefix.
+        if let Some(keyword) = K::from_keyword(spelling, edition) {
+            return parser::word(keyword, K::EOF, edition);
+        }
+        return parser::word(K::IDENT, K::from_contextual_keyword(spelling, edition).unwrap_or(K::IDENT), edition);
+    }
+    // Decode through the parser so contextual literal kinds survive an edition change.
+    let mut padded = [parser::Tokens::EOF_WORD; parser::Tokens::PAD + 1];
+    padded[0] = word;
+    parser::word(kind, parser::Tokens::new(&padded, false).contextual_kind(0), edition)
 }
 
 fn finish_input_map(file: &mut ZirFile, expansion: &Expansion<'_>) -> Result<(), ParseError>
@@ -281,6 +318,62 @@ mod tests {
 
     use super::*;
     use crate::{ZirInst, ZirTag, ZirView};
+
+    #[test]
+    fn rendered_keywords_follow_the_token_edition_and_raw_spelling() {
+        let ident = parser::word(K::IDENT, K::IDENT, Edition::Edition2021);
+        assert_eq!(rendered_word(ident, "gen", Edition::Edition2024),
+            parser::word(K::GEN_KW, K::EOF, Edition::Edition2024));
+        assert_eq!(rendered_word(ident, "r#gen", Edition::Edition2024),
+            parser::word(K::IDENT, K::IDENT, Edition::Edition2024));
+        let dyn_kw = parser::word(K::DYN_KW, K::EOF, Edition::Edition2021);
+        assert_eq!(rendered_word(dyn_kw, "dyn", Edition::Edition2015),
+            parser::word(K::IDENT, K::DYN_KW, Edition::Edition2015));
+    }
+
+    #[test]
+    fn rendered_items_read_marked_names_in_the_definition_edition() {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let mut tokens = TokenStream::new_in(alloc);
+            let caller = Ctx::root(blaze_expand::Edition::E2024);
+            let site = DefSite { krate: CrateItemKey(ContentId([7; 32])), module: None };
+            let marked = tokens.context(CtxNode {
+                parent: caller,
+                mark: Mark { of: MarkOf::This, transparency: Transparency::SemiOpaque,
+                    edition: blaze_expand::Edition::E2021, site, local_inner: false },
+            }).unwrap();
+            tokens.ident("fn", caller).unwrap();
+            tokens.ident("gen", marked).unwrap();
+            tokens.open(Delim::Paren, caller).unwrap();
+            tokens.close(Delim::Paren, caller).unwrap();
+            tokens.open(Delim::Brace, caller).unwrap();
+            tokens.close(Delim::Brace, caller).unwrap();
+            let text = "fn gen() {}";
+            let places = [(0, 2, 0), (3, 6, 1), (6, 7, 2), (7, 8, 3), (9, 10, 4), (10, 11, 5)];
+            let origins = places.iter().map(|&(_, _, at)| TokenOrigin::Def(at));
+            let expansion = test_expansion(tokens, origins, None);
+            let mut columns = file_items::TokenColumns::new();
+            let kinds = [K::FN_KW, K::GEN_KW, K::L_PAREN, K::R_PAREN, K::L_CURLY, K::R_CURLY];
+            for &(start, end, at) in &places {
+                let word = parser::word(kinds[at as usize], K::EOF, Edition::Edition2024);
+                columns.push(word, start, end).unwrap();
+            }
+            for columns in [None, Some(&columns)] {
+                let mut scratch = OutlineScratch::new_in(alloc);
+                let slab = crate::scratch::guard(ZirSlab::from_expansion(
+                    &expansion, Edition::Edition2024, Extensions::NONE,
+                    RenderedItems { text, columns, places: &places, scratch: &mut scratch },
+                ).expect("mixed-edition item"), alloc);
+                let view = slab.view();
+                assert!(scratch.copy_surface_outline(alloc).errors().is_empty());
+                assert_eq!(view.item_name_text(0), "gen");
+                assert_eq!(view.token_context(1).unwrap().raw(), marked.raw());
+                assert_eq!(view.raw_tokens[0], parser::word(K::FN_KW, K::EOF, Edition::Edition2024));
+                assert_eq!(view.raw_tokens[1], parser::word(K::IDENT, K::IDENT, Edition::Edition2021));
+            }
+        }
+    }
 
     #[test]
     fn direct_parser_folds_a_paired_root_and_splits_a_signed_literal() {

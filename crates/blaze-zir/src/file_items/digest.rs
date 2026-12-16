@@ -67,14 +67,14 @@ pub(crate) struct Lexed<'t> {
 /// the outline's keys ([`ByTokens`]) and the control that puts trivia back in them ([`ByBytes`]).
 /// A head (an unnamed entry's sibling key) is its tokens under either: it names, it holds nothing.
 pub trait Feed {
-    /// Whether `item`'s own text is fed by its bytes.
+    /// Whether this entry's own text must be fed by bytes.
     fn by_bytes(item: &Item) -> bool;
 }
 
 /// Tokens, but where a macro may read the layout (crate docs, "Identity", rule 21): an entry whose
 /// own tokens call a macro or carry an attribute that is no inert built-in one
-/// ([`ItemFlags::MACRO_CALL`]) is fed by its bytes. The expander tracks adjacency beyond the
-/// parser's punctuation joints: for example, `stringify!(a+b)` and `stringify!(a + b)` can print
+/// ([`ItemFlags::MACRO_CALL`]) is fed by bytes. Each child chooses its own feed. The expander tracks
+/// adjacency beyond the parser's punctuation joints: `stringify!(a+b)` and `stringify!(a + b)` can print
 /// differently. Eager position macros can also observe a change in trivia before a call.
 pub struct ByTokens;
 
@@ -185,7 +185,7 @@ pub(crate) fn digest<C: Compress, F: Feed>(
         // so a gate change invalidates both without changing sibling identities.
         let syntax = edition | (u8::from(out.verification.is_enabled()) << 2);
         entry_digests::<C, F>(own, syntax, &mut out.items, bytes, held);
-        // Last: an entry's names digest may take its `hash` or `signature_hash`.
+        // Last: an entry's names digest may take its `signature_hash`.
         crate::names_digest::names_digests::<C>(
             text,
             edition,
@@ -329,13 +329,13 @@ fn entry_digests<C: Compress, F: Feed>(
     scratch.clear();
     let mut batch = Batch {
         entries: [0; BATCH],
-        cuts: [Cut { fed: 0, child: 0 }; BATCH],
+        cuts: [Cut { fed: 0, child: 0, by_bytes: false }; BATCH],
         ends: [0; BATCH + 1],
         count: 0,
     };
     for at in (0..items.len()).rev() {
         if batch.count > 0 && wide(batch.entries[batch.count - 1]) < items[at].end.at() {
-            batch.hash::<C, F>(own, items, scratch);
+            batch.hash::<C>(own, items, scratch);
         }
         if items[at].range.len() > SHORT {
             if held.len() < HELD {
@@ -345,7 +345,7 @@ fn entry_digests<C: Compress, F: Feed>(
             let cut = feed_signature::<F>(&mut signature, own, edition, items, at);
             let signature = signature.finish();
             let mut hash = Buffered::of(&ITEM, &mut held[..HELD]);
-            feed_rest::<F>(&mut hash, own, items, at, &signature, cut);
+            feed_rest(&mut hash, own, items, at, &signature, cut);
             let item = &mut items[at];
             (item.hash, item.signature_hash) = (hash.finish(), signature);
             continue;
@@ -355,10 +355,10 @@ fn entry_digests<C: Compress, F: Feed>(
         batch.count += 1;
         batch.ends[batch.count] = scratch.len();
         if batch.count == BATCH || scratch.len() >= BATCH_BYTES {
-            batch.hash::<C, F>(own, items, scratch);
+            batch.hash::<C>(own, items, scratch);
         }
     }
-    batch.hash::<C, F>(own, items, scratch);
+    batch.hash::<C>(own, items, scratch);
 }
 
 /// An outline's text as its digests read it: its bytes and its tokens.
@@ -382,7 +382,7 @@ impl Batch {
     /// The waiting entries' signature digests, from their messages in `scratch`, side by side;
     /// then their digests, each message the signature digest and the rest of the entry's, side
     /// by side; and both emptied.
-    fn hash<C: Compress, F: Feed>(
+    fn hash<C: Compress>(
         &mut self,
         own: Own<'_>,
         items: &mut [Item],
@@ -401,7 +401,7 @@ impl Batch {
         for (at, &entry) in self.entries[..count].iter().enumerate() {
             let signature = ContentId(out[at]);
             items[wide(entry)].signature_hash = signature;
-            feed_rest::<F>(scratch, own, items, wide(entry), &signature, self.cuts[at]);
+            feed_rest(scratch, own, items, wide(entry), &signature, self.cuts[at]);
             self.ends[at + 1] = scratch.len();
         }
         let mut inputs: [&[u8]; BATCH] = [&[]; BATCH];
@@ -501,11 +501,12 @@ impl Sink for Buffered<'_> {
 }
 
 /// Where an entry's message stands at its signature's cut: the next byte of its own and its
-/// next direct child.
+/// next direct child, with the same feed for both sides of the cut.
 #[derive(Clone, Copy)]
 struct Cut {
     fed: u32,
     child: usize,
+    by_bytes: bool,
 }
 
 /// The signature's message of entry `at` (crate docs, "Identity"): the edition, then the
@@ -534,12 +535,12 @@ fn feed_signature<F: Feed>(
     }
     assert!(fed <= signature_end, "an entry's signature ends outside its children");
     run(sink, own, by_bytes, fed, signature_end, item.range.end);
-    Cut { fed: signature_end, child }
+    Cut { fed: signature_end, child, by_bytes }
 }
 
 /// The message of entry `at` past its signature's `cut`: the signature's digest, then the
 /// rest of the entry's own text as runs, with each remaining direct child as its digest.
-fn feed_rest<F: Feed>(
+fn feed_rest(
     sink: &mut impl Sink,
     own: Own<'_>,
     items: &[Item],
@@ -548,7 +549,7 @@ fn feed_rest<F: Feed>(
     cut: Cut,
 ) {
     let item = &items[at];
-    let by_bytes = F::by_bytes(item);
+    let by_bytes = cut.by_bytes;
     sink.put(&signature.0);
     let (mut fed, mut child) = (cut.fed, cut.child);
     while child < item.end.at() {

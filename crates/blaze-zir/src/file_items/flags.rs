@@ -198,42 +198,52 @@ impl InAttr {
         let mut opens_cfg_attr = false;
         if let Head::Name { flags: named, tool, cfg_attr } = self.head {
             self.head = Head::Done;
-            match kind {
-                // A path: a tool's attribute is inert, any other a macro's.
-                COLON if !tool => flags |= ItemFlags::MACRO_CALL,
-                COLON => {}
-                L_PAREN if cfg_attr => opens_cfg_attr = true,
-                _ => flags |= named,
+            if matches!(kind, COLON | COLON2) {
+                if !tool {
+                    flags |= ItemFlags::MACRO_CALL;
+                }
+            } else if kind == L_PAREN && cfg_attr {
+                opens_cfg_attr = true;
+            } else {
+                flags |= named;
             }
         }
-        match kind {
-            L_PAREN | L_BRACK | L_CURLY => {
-                self.depth += 1;
-                if opens_cfg_attr {
-                    match 1u64.checked_shl(self.depth) {
-                        Some(bit) => self.heads |= bit,
-                        // A `cfg_attr` inside 64 brackets: its arguments are read as a macro's,
-                        // the safe side, and no name in them is looked for.
-                        None => flags |= ItemFlags::MACRO_CALL,
-                    }
-                }
-                if self.head == Head::Unsafe && kind == L_PAREN {
-                    self.head = Head::Expect;
+        if matches!(kind, L_PAREN | L_BRACK | L_CURLY) {
+            self.depth += 1;
+            if opens_cfg_attr {
+                match 1u64.checked_shl(self.depth) {
+                    Some(bit) => self.heads |= bit,
+                    // A `cfg_attr` inside 64 brackets: its arguments are read as a macro's,
+                    // the safe side, and no name in them is looked for.
+                    None => flags |= ItemFlags::MACRO_CALL,
                 }
             }
-            R_PAREN | R_BRACK | R_CURLY => {
-                if let Some(bit) = 1u64.checked_shl(self.depth) {
-                    self.heads &= !bit;
-                }
-                self.depth -= 1;
-            }
-            COMMA if 1u64.checked_shl(self.depth).is_some_and(|bit| self.heads & bit != 0) => {
+            if self.head == Head::Unsafe && kind == L_PAREN {
                 self.head = Head::Expect;
             }
-            IDENT if self.head == Head::Expect => self.head = name(text),
-            UNSAFE_KW if self.head == Head::Expect => self.head = Head::Unsafe,
-            _ if matches!(self.head, Head::Expect | Head::Unsafe) => self.head = Head::Done,
-            _ => {}
+        } else if matches!(kind, R_PAREN | R_BRACK | R_CURLY) {
+            if let Some(bit) = 1u64.checked_shl(self.depth) {
+                self.heads &= !bit;
+            }
+            self.depth -= 1;
+        } else if kind == COMMA
+            && 1u64.checked_shl(self.depth).is_some_and(|bit| self.heads & bit != 0)
+        {
+            self.head = Head::Expect;
+        } else if self.head == Head::Expect {
+            self.head = if kind == IDENT {
+                name(text)
+            } else if kind == UNSAFE_KW {
+                Head::Unsafe
+            } else {
+                // Absolute and keyword-rooted paths cannot name an inert built-in or tool.
+                if matches!(kind, COLON | COLON2 | CRATE_KW | SELF_KW | SUPER_KW) {
+                    flags |= ItemFlags::MACRO_CALL;
+                }
+                Head::Done
+            };
+        } else if self.head == Head::Unsafe {
+            self.head = Head::Done;
         }
         flags
     }

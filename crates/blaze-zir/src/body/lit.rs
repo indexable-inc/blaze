@@ -1,6 +1,7 @@
 //! A literal token's form: its kind, its suffix's type, a byte string's length. The value
 //! itself stays the token's text, read by whoever needs it (const evaluation, codegen).
 
+use blaze_lex::{Base, Cpu, FrontmatterAllowed, LiteralKind, TokenKind, tokenize};
 use blaze_own::{Alloc, cap};
 use parser::SyntaxKind::{self, *};
 
@@ -78,34 +79,44 @@ fn float_ty(s: &str) -> Option<FloatTy> {
 /// An integer token: `1u8`, `0xffi32`, `0b1_0`; a decimal one with a float suffix (`1f32`) is a
 /// float, as rustc reads it.
 fn int(text: &str) -> Option<Lit> {
-    let (digits, hex) = match text.get(..2) {
-        Some("0x" | "0X") => (&text[2..], true),
-        Some("0o" | "0O" | "0b" | "0B") => (&text[2..], false),
-        _ => (text, false),
+    let (digits, radix) = match text.get(..2) {
+        Some("0x" | "0X") => (&text[2..], 16),
+        Some("0o" | "0O") => (&text[2..], 8),
+        Some("0b" | "0B") => (&text[2..], 2),
+        Some(_) | None => (text, 10),
     };
-    let at = digits
-        .char_indices()
-        .find(|&(_, c)| if hex { c == 'i' || c == 'u' } else { c.is_alphabetic() })
-        .map_or(digits.len(), |(i, _)| i);
-    let suffix = &digits[at..];
+    let digits = digits.trim_start_matches('_');
+    if !digits.chars().next()?.is_digit(radix) {
+        return None;
+    }
+    let suffix = digits.trim_start_matches(|c: char| c == '_' || c.is_digit(radix));
     if suffix.is_empty() {
         return Some(Lit::Int(None));
     }
     if let Some(s) = int_suffix(suffix) {
         return Some(Lit::Int(Some(s)));
     }
-    let decimal = digits.len() == text.len();
-    match float_ty(suffix) {
-        Some(f) if decimal => Some(Lit::Float(Some(f))),
-        _ => None,
+    if radix == 10 {
+        return float_ty(suffix).map(|f| Lit::Float(Some(f)));
     }
+    None
 }
 
 fn float_suffix(text: &str) -> Option<Option<FloatTy>> {
-    // A float's suffix starts at its `f`: no digit or exponent of a float is one.
-    match text.rfind('f') {
-        None => Some(None),
-        Some(at) => float_ty(&text[at..]).map(Some),
+    // Let the lexer consume the fraction and signed exponent before validating the whole suffix.
+    let token = tokenize(text, FrontmatterAllowed::No, Cpu::BASELINE).next()?;
+    let TokenKind::Literal {
+        kind: LiteralKind::Float { base: Base::Decimal, empty_exponent: false },
+        suffix_start,
+    } = token.kind else {
+        return None;
+    };
+    if token.len as usize != text.len() {
+        return None;
+    }
+    match text.get(suffix_start as usize..)? {
+        "" => Some(None),
+        suffix => float_ty(suffix).map(Some),
     }
 }
 
@@ -201,4 +212,30 @@ pub(crate) fn decode_str_lit(text: &str, out: &mut cap::String, alloc: Alloc<'_>
         parser::unescape::unescape_str(contents, &mut each);
     }
     ok
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn integer_suffix_begins_after_radix_digits() {
+        for text in ["0xFFxyz", "0xFFxyzu8", "0x1é", "0b1f32", "0o78u8", "7u13x"] {
+            assert_eq!(lit_of(INT_NUMBER, text), None, "{text}");
+        }
+        assert_eq!(lit_of(INT_NUMBER, "0xFF_f32"), Some(Lit::Int(None)));
+        assert_eq!(lit_of(INT_NUMBER, "0x_FF_u13"), Some(Lit::Int(Some(IntSuffix::Uint(UintTy::bits(13).unwrap())))));
+        assert_eq!(lit_of(INT_NUMBER, "0b10_i7"), Some(Lit::Int(Some(IntSuffix::Int(IntTy::bits(7).unwrap())))));
+        assert_eq!(lit_of(INT_NUMBER, "1f32"), Some(Lit::Float(Some(FloatTy::F32))));
+    }
+
+    #[test]
+    fn float_suffix_begins_after_fraction_and_exponent() {
+        for text in ["1.0xyz", "1.0xyzf32", "1e-2ff64", "1.0u8", "1e3é"] {
+            assert_eq!(lit_of(FLOAT_NUMBER, text), None, "{text}");
+        }
+        assert_eq!(lit_of(FLOAT_NUMBER, "1."), Some(Lit::Float(None)));
+        assert_eq!(lit_of(FLOAT_NUMBER, "1.0e-2_3"), Some(Lit::Float(None)));
+        assert_eq!(lit_of(FLOAT_NUMBER, "1E+2_f64"), Some(Lit::Float(Some(FloatTy::F64))));
+    }
 }

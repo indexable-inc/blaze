@@ -3,7 +3,7 @@
 //! # The scan, and why a cut is a place to resume it
 //!
 //! One scan ([`scan`]) makes every cut: a token scan outside top-level brace groups, whose ends
-//! `blaze_lex::skip_body` finds. Its state between tokens is the bracket depth and a cut it may
+//! `blaze_lex::skip_body` finds. Its state tracks bracket depth, a possible macro path and a cut it may
 //! make once it reads the next token ([`Pending`]). A cut is made only when that pending cut is
 //! decided, and a pending cut is only ever set at depth 0; so right after a cut is made, the
 //! state is the same however the scan got there: depth 0 (moved only by the tokens that decided
@@ -116,8 +116,9 @@ pub fn part_digest(bytes: &[u8]) -> ContentId {
 /// The scan lexes only outside top-level brace groups, whose ends `blaze_lex::skip_body` finds.
 /// It cuts after a `;` outside brackets unless an inner attribute or doc comment follows (that
 /// is an error entry, which the walk tells apart only after an item), and after a top-level
-/// `}` when what follows can only start an item: an identifier other than `as` or `else`, an
-/// outer attribute, an outer doc comment. Nowhere else: no expression or type at the top level
+/// `}` outside nested macro input when what follows can only start an item: an identifier
+/// other than `as`, `else` or `where`, an outer attribute, or an outer doc comment.
+/// Nowhere else: no expression or type at the top level
 /// has a `;` outside brackets, or a `}` followed by such a token, inside one item. A brace
 /// group with no end (an unclosed `{`) ends the cutting; the rest is one part.
 pub fn split_top_level<'a>(text: &str) -> crate::Guarded<'a, Vec<Range>> using alloc: Alloc<'a> {
@@ -219,7 +220,7 @@ fn wide(at: u32) -> usize {
 /// How a scan ended: at the text's end, at a brace group with no end (no cut after it, ever),
 /// or because `cut` said stop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum End {
+pub(super) enum End {
     Text,
     Unclosed,
     Stopped,
@@ -227,7 +228,7 @@ enum End {
 
 /// The scan from `from`, 0 or a cut (module docs), giving each cut to `cut` in order until it
 /// returns false.
-fn scan(text: &str, from: usize, mut cut: impl FnMut(u32) -> bool) -> End {
+pub(super) fn scan(text: &str, from: usize, mut cut: impl FnMut(u32) -> bool) -> End {
     let cpu = Cpu::BASELINE;
     let bytes = text.as_bytes();
     let (mut pos, mut frontmatter) = match from {
@@ -241,6 +242,10 @@ fn scan(text: &str, from: usize, mut cut: impl FnMut(u32) -> bool) -> End {
     };
     let mut depth = 0u32;
     let mut pending = Pending::None;
+    let mut path_only = true;
+    let mut prev_ident = false;
+    let mut prev_pound = false;
+    let mut nested_bang = false;
     'restart: while pos < bytes.len() {
         let mut at = pos;
         for token in tokenize(&text[pos..], frontmatter, cpu) {
@@ -250,6 +255,7 @@ fn scan(text: &str, from: usize, mut cut: impl FnMut(u32) -> bool) -> End {
             if is_trivia(kind) {
                 continue;
             }
+            let ident = matches!(kind, TokenKind::Ident | TokenKind::RawIdent);
             let (made, still) = match pending {
                 Pending::None => (None, Pending::None),
                 Pending::Semi(cut) | Pending::Brace(cut) if kind == TokenKind::Pound => {
@@ -261,29 +267,52 @@ fn scan(text: &str, from: usize, mut cut: impl FnMut(u32) -> bool) -> End {
                 }
                 Pending::Brace(cut) => {
                     let word = &text[start..at];
-                    let item = kind == TokenKind::Ident && word != "as" && word != "else";
+                    let item = ident && !matches!(word, "as" | "else" | "where");
                     ((item || is_doc(kind, DocStyle::Outer)).then_some(cut), Pending::None)
                 }
             };
             pending = still;
-            if made.is_some_and(|at| !cut(at)) {
-                return End::Stopped;
+            if let Some(at) = made {
+                if !cut(at) {
+                    return End::Stopped;
+                }
+                path_only = true;
+                prev_ident = false;
+                prev_pound = false;
+                nested_bang = false;
             }
-            match kind {
-                TokenKind::OpenBrace if depth == 0 => {
-                    let Ok(inside) = skip_body(cpu, &text[start..]) else { return End::Unclosed };
-                    pos = start + inside + 1;
+            // A standalone invocation has only a path before `!`. A type
+            // invocation in `fn f() -> ty!{} where ...` continues the item.
+            // A bare `!` in `fn f() -> ! {}` denotes the never type.
+            let macro_input = nested_bang;
+            nested_bang = kind == TokenKind::Bang && prev_ident && !path_only;
+            // Both doc styles and attribute prefixes leave the item path intact.
+            // Only the bang after '#' belongs to an inner attribute. Bracket
+            // depth shields the contents of both #[...] and #![...].
+            if depth == 0 {
+                path_only &= (ident && !prev_ident && &text[start..at] != "impl")
+                    || matches!(kind, TokenKind::Colon | TokenKind::Pound | TokenKind::OpenBracket)
+                    || (prev_pound && kind == TokenKind::Bang)
+                    || is_doc(kind, DocStyle::Outer)
+                    || is_doc(kind, DocStyle::Inner);
+                prev_ident = ident;
+                prev_pound = kind == TokenKind::Pound;
+            }
+            if kind == TokenKind::OpenBrace && depth == 0 {
+                let Ok(inside) = skip_body(cpu, &text[start..]) else { return End::Unclosed };
+                pos = start + inside + 1;
+                if !macro_input {
                     pending = Pending::Brace(offset(pos));
-                    frontmatter = FrontmatterAllowed::No;
-                    continue 'restart;
                 }
-                TokenKind::Semi if depth == 0 => pending = Pending::Semi(offset(at)),
-                TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace => depth += 1,
+                frontmatter = FrontmatterAllowed::No;
+                continue 'restart;
+            } else if kind == TokenKind::Semi && depth == 0 {
+                pending = Pending::Semi(offset(at));
+            } else if matches!(kind, TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace) {
+                depth += 1;
+            } else if matches!(kind, TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace) {
                 // An unbalanced closer is an error the parser reports; the scan stays at the top.
-                TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace => {
-                    depth = depth.saturating_sub(1);
-                }
-                _ => {}
+                depth = depth.saturating_sub(1);
             }
         }
         break;
@@ -311,12 +340,10 @@ fn is_trivia(kind: TokenKind) -> bool {
 }
 
 fn is_doc(kind: TokenKind, style: DocStyle) -> bool {
-    match kind {
-        TokenKind::LineComment { doc_style } | TokenKind::BlockComment { doc_style, .. } => {
-            doc_style == Some(style)
-        }
-        _ => false,
-    }
+    matches!(kind,
+        TokenKind::LineComment { doc_style } | TokenKind::BlockComment { doc_style, .. }
+            if doc_style == Some(style)
+    )
 }
 
 /// What [`resplit`] gives: the parts of the new text, and how much of it was scanned again.
@@ -452,7 +479,7 @@ pub fn chunk_starts<'a>(text: &str, chunks: usize) -> crate::Guarded<'a, Vec<u32
                 {
                     Err(at)
                 }
-                _ => Ok(()),
+                Some(_) | None => Ok(()),
             }
         });
         match next {
@@ -538,7 +565,7 @@ fn join_cuts<'a>(
                         synced = Some((look, at));
                         false
                     }
-                    _ => true,
+                    Some(Err(_)) | None => true,
                 }
             });
             if synced.is_none() {

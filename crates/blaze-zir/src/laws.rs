@@ -148,18 +148,27 @@ pub fn extract_trait_laws<'a>(
             let mut angle_depth = 0u32;
             let mut brace_depth = 0u32;
             while cursor < end {
-                match parser::word_kind(view.raw_tokens[cursor]) {
-                    K::L_CURLY => brace_depth += 1,
-                    K::R_CURLY => brace_depth = brace_depth.saturating_sub(1),
-                    K::L_ANGLE if brace_depth == 0 => angle_depth += 1,
-                    K::R_ANGLE if brace_depth == 0 => {
-                        angle_depth = angle_depth.saturating_sub(1);
+                let word = view.raw_tokens[cursor];
+                let kind = parser::word_kind(word);
+                if kind == K::L_CURLY {
+                    brace_depth += 1;
+                } else if kind == K::R_CURLY {
+                    brace_depth = brace_depth.saturating_sub(1);
+                } else if brace_depth == 0 && kind == K::L_ANGLE {
+                    angle_depth += 1;
+                } else if brace_depth == 0 && kind == K::R_ANGLE {
+                    // Raw parser words split both arrows into joint punctuation.
+                    // A composite THIN_ARROW or FAT_ARROW never enters this branch.
+                    let prev = view.raw_tokens[cursor - 1];
+                    let arrow = prev & parser::JOINT != 0
+                        && matches!(parser::word_kind(prev), K::MINUS | K::EQ);
+                    if !arrow {
+                        angle_depth -= 1;
                         if angle_depth == 0 {
                             cursor += 1;
                             break;
                         }
                     }
-                    _ => {}
                 }
                 cursor += 1;
             }
@@ -171,16 +180,15 @@ pub fn extract_trait_laws<'a>(
         let mut paren_depth = 0u32;
         let mut rparen = None;
         for t in lparen..end {
-            match parser::word_kind(view.raw_tokens[t]) {
-                K::L_PAREN => paren_depth += 1,
-                K::R_PAREN => {
-                    paren_depth = paren_depth.saturating_sub(1);
-                    if paren_depth == 0 {
-                        rparen = Some(t);
-                        break;
-                    }
+            let kind = parser::word_kind(view.raw_tokens[t]);
+            if kind == K::L_PAREN {
+                paren_depth += 1;
+            } else if kind == K::R_PAREN {
+                paren_depth -= 1;
+                if paren_depth == 0 {
+                    rparen = Some(t);
+                    break;
                 }
-                _ => {}
             }
         }
         let Some(rp) = rparen else { continue };
@@ -276,9 +284,13 @@ pub fn extract_impl_proofs<'a>(
         let rhs = rhs_text.trim();
         // Token-based classification for `<scheme> : <dotted.path>` (handles optional whitespace
         // around `:`, e.g. `lean:BlazeLir.LawfulTraits.nat_ord_refl` or `lean : M.t`).
+        // Mirror the parser's single-colon test. A joint `::` starts a path.
+        let colon = view.raw_tokens[rhs_start + 1];
         let is_scheme_ref = rhs_start + 2 <= rhs_end
             && parser::word_kind(view.raw_tokens[rhs_start]) == K::IDENT
-            && parser::word_kind(view.raw_tokens[rhs_start + 1]) == K::COLON;
+            && parser::word_kind(colon) == K::COLON
+            && !(colon & parser::JOINT != 0
+                && parser::word_kind(view.raw_tokens[rhs_start + 2]) == K::COLON);
         let kind = if is_scheme_ref {
             if view.raw_token_text(rhs_start) != "lean" {
                 continue;
@@ -313,6 +325,47 @@ mod tests {
     use super::*;
     use crate::{Edition, Extensions, lower_file};
     use crate::scratch::guard;
+
+    #[test]
+    fn arrows_inside_law_generics_do_not_close_the_parameter_list() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let ext = parser::BlazeEdition::Blaze2026_11.default_extensions();
+        let src = br#"
+            trait T {
+                law must<F: Fn() -> bool>(f: F): false;
+                law mapped<F: Fn(ty!(x => y))>(g: F): true;
+            }
+        "#;
+        with alloc = alloc {
+            let file = guard(lower_file(src, Edition::Edition2024, ext).expect("lower laws"), alloc);
+            let laws = guard(extract_trait_laws(file.view(), ItemIdx(0)), alloc);
+            assert_eq!(laws.len(), 2);
+            assert_eq!(laws.as_slice()[0].params_text, "f: F");
+            assert_eq!(laws.as_slice()[0].expr_text, "false");
+            assert_eq!(laws.as_slice()[1].params_text, "g: F");
+        }
+    }
+
+    #[test]
+    fn proof_paths_are_expressions_even_with_a_scheme_name() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let ext = parser::BlazeEdition::Blaze2026_11.default_extensions();
+        let src = br#"
+            impl T for S {
+                proof must = helpers::witness();
+                proof other = lean::witness();
+                proof external = lean : M.t;
+            }
+        "#;
+        with alloc = alloc {
+            let file = guard(lower_file(src, Edition::Edition2024, ext).expect("lower proofs"), alloc);
+            let proofs = guard(extract_impl_proofs(file.view(), ItemIdx(0)), alloc);
+            assert_eq!(proofs.len(), 3);
+            assert_eq!(proofs.as_slice()[0].kind, ZirProofKind::Expr("helpers::witness()"));
+            assert_eq!(proofs.as_slice()[1].kind, ZirProofKind::Expr("lean::witness()"));
+            assert_eq!(proofs.as_slice()[2].kind, ZirProofKind::LeanTheorem("M.t"));
+        }
+    }
 
     #[test]
     fn extracts_trait_laws_and_impl_proofs_and_erases_them_from_runtime_items() {

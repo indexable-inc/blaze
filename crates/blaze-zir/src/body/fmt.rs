@@ -7,6 +7,7 @@
 //! What stays for the checker: unused arguments, an index past the arguments, and the
 //! format specs' meaning (kept as ranges).
 
+use blaze_hash::cap::Map;
 use blaze_own::{Alloc, DropWith, LinearGuard, cap};
 use blaze_surface::Range;
 use parser::{LexedStr, OutlineStep, PrefixEntryPoint, Step, SyntaxKind};
@@ -14,10 +15,11 @@ use parser::{LexedStr, OutlineStep, PrefixEntryPoint, Step, SyntaxKind};
 use crate::body::form::*;
 use crate::body::lit;
 use crate::body::machine::{Machine, V, idx};
+use crate::scratch::{guard, vector};
 
 /// A template literal's VALUE, the string a format string is (the Reference, "String
 /// literals": a non-raw literal's escapes applied, a raw literal's value its text), with the
-/// source offset of each value byte. rustc parses the value
+/// source span of each value byte. rustc parses the value
 /// (rustc_builtin_macros format.rs, `rustc_parse_format::Parser`) and maps it back to the
 /// snippet only for spans. So `\u{e9}` is one char, and `\x7b` is a brace.
 pub(crate) struct TemplateValue<'a> {
@@ -27,11 +29,26 @@ pub(crate) struct TemplateValue<'a> {
     pub(crate) bad: Option<core::ops::Range<usize>>,
 }
 
+impl TemplateValue<'_> {
+    pub(super) fn text(&self) -> &str {
+        self.buffers.0.value.as_str()
+    }
+
+    pub(super) fn source_offset(&self, k: usize) -> u32 {
+        self.buffers.0.src[k].0
+    }
+
+    /// A continuation can separate the last included character from the next one.
+    pub(super) fn source_end(&self, k: usize) -> u32 {
+        if k == 0 { 0 } else { self.buffers.0.src[k - 1].1 }
+    }
+}
+
 #[blaze::linear]
 struct TemplateBuffers {
     value: cap::String,
-    /// `src[k]`: the source offset of value byte `k`, with the contents' length at the end.
-    src: cap::Vec<u32>,
+    /// Each decoded byte maps to its character's source span, followed by an empty EOF span.
+    src: cap::Vec<(u32, u32)>,
 }
 
 impl TemplateBuffers {
@@ -53,8 +70,9 @@ pub(crate) fn template_value<'a>(contents: &str, raw: bool, alloc: blaze_own::Al
     let mut each = |r: core::ops::Range<usize>, c: Result<char, parser::unescape::EscapeError>| match c {
         Ok(c) => {
             with alloc = alloc {
+                let span = (idx(r.start), idx(r.end));
                 for _ in 0..c.len_utf8() {
-                    buffers.0.src.push(idx(r.start));
+                    buffers.0.src.push(span);
                 }
                 buffers.0.value.push(c);
             }
@@ -68,7 +86,8 @@ pub(crate) fn template_value<'a>(contents: &str, raw: bool, alloc: blaze_own::Al
     } else {
         parser::unescape::unescape_str(contents, &mut each);
     }
-    with alloc = alloc { buffers.0.src.push(idx(contents.len())) };
+    let end = idx(contents.len());
+    with alloc = alloc { buffers.0.src.push((end, end)) };
     TemplateValue { buffers, bad }
 }
 
@@ -77,17 +96,50 @@ fn non_trivia(lexed: &LexedStr<'_>, from: usize) -> Option<usize> {
     (from..lexed.len()).find(|&i| !lexed.kind(i).is_trivia() && lexed.kind(i) != SyntaxKind::EOF)
 }
 
-/// Whether byte `colon` inside `bytes[start..]` is immediately preceded by a loop/block label
-/// lifetime (`'a: loop { ... }`), so it must not be treated as a `:fmt` format specifier.
-fn preceded_by_label_lifetime(bytes: &[u8], start: usize, colon: usize) -> bool {
-    let mut k = colon;
-    while k > start && (bytes[k - 1].is_ascii_alphanumeric() || bytes[k - 1] == b'_') {
-        k -= 1;
+/// Scan only to this interpolation's end. Comments and literals are single lexer
+/// tokens. After a format colon, fill characters obey string rules again.
+fn interpolation(text: &str, start: usize) -> Option<(Option<usize>, usize)> {
+    use blaze_lex::{Cpu, FrontmatterAllowed, TokenKind as K, tokenize};
+
+    let mut pos = start;
+    let mut braces = 0usize;
+    let mut groups = 0usize;
+    let mut label = false;
+    let mut joint = false;
+    for token in tokenize(&text[start..], FrontmatterAllowed::No, Cpu::BASELINE) {
+        let at = pos;
+        pos += token.len as usize;
+        let kind = token.kind;
+        if kind == K::OpenBrace {
+            braces += 1;
+        } else if kind == K::CloseBrace {
+            if braces == 0 {
+                return Some((None, at));
+            }
+            braces -= 1;
+        } else if matches!(kind, K::OpenBracket | K::OpenParen) {
+            groups += 1;
+        } else if matches!(kind, K::CloseBracket | K::CloseParen) {
+            groups = groups.saturating_sub(1);
+        } else if kind == K::Colon && braces == 0 && groups == 0 && !label && !joint
+            && !text[pos..].starts_with(':')
+        {
+            while pos < text.len() {
+                if text[pos..].starts_with('}') {
+                    return Some((Some(at), pos));
+                }
+                let (_, rest) = spec_char(&text[pos..], true)?;
+                pos = text.len() - rest.len();
+            }
+            return None;
+        }
+        // Only adjacent punctuation forms :: or ?:, but a label can precede trivia.
+        joint = matches!(kind, K::Colon | K::Question);
+        if !matches!(kind, K::Whitespace | K::LineComment { .. } | K::BlockComment { .. }) {
+            label = matches!(kind, K::Lifetime { .. } | K::RawLifetime);
+        }
     }
-    k < colon
-        && k > start
-        && bytes[k - 1] == b'\''
-        && (k - 1 == start || bytes[k - 2] != b'\\')
+    None
 }
 
 /// How many lexer tokens a parse's steps took.
@@ -98,18 +150,10 @@ fn consumed(output: &parser::Output) -> usize {
             OutlineStep::Step(Step::Token { n_input_tokens, .. }) => n += usize::from(n_input_tokens),
             OutlineStep::Step(Step::FloatSplit { .. }) => n += 1,
             OutlineStep::Lazy { n_input_tokens, .. } => n += n_input_tokens as usize,
-            OutlineStep::Step(_) => {}
+            OutlineStep::Step(Step::Enter { .. } | Step::Exit | Step::Error { .. }) => {}
         }
     }
     n
-}
-
-/// One written argument: its name with `name = expr`, its expression and range.
-#[derive(Clone, Copy)]
-struct Written {
-    name: Option<NameIdx>,
-    expr: ExprId,
-    range: Range,
 }
 
 impl Machine<'_, '_, '_, '_> {
@@ -124,27 +168,13 @@ impl Machine<'_, '_, '_, '_> {
         args: &[(Node, Range)],
         r: Range,
     ) -> Result<ExprId, Why> {
-        with alloc = self.scratch_allocator() { self.builtin_format_args_in(template, args, r) }
-    }
-
-    fn builtin_format_args_in(
-        &mut self,
-        template: Option<(ExprId, Range)>,
-        args: &[(Node, Range)],
-        r: Range,
-    ) -> Result<ExprId, Why> using alloc: Alloc<'_> {
         let Some((t, tr)) = template else { return Err(Why::NonStringTemplate) };
         if !matches!(Expr::decode(self.out.buffers.0.exprs[t.0 as usize]), Ok(Expr::Lit(_))) {
             return Err(Why::NonStringTemplate);
         }
         let Some((cs, ce, raw)) = lit::str_contents(tr.of(self.text())) else { return Err(Why::NonStringTemplate) };
         let template = Range::new(tr.start + idx(cs), tr.start + idx(ce));
-        let mut written = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<Written>| with alloc = alloc { v.free() });
-        for &(node, range) in args {
-            let a = FmtArg::decode(node).map_err(|_| Why::NonStringTemplate)?;
-            written.push(Written { name: a.name, expr: a.expr, range });
-        }
-        self.format_args_of(template, raw, &written, false, r)
+        with alloc = self.scratch_allocator() { self.format_args_of(template, raw, args, r) }
     }
 
     /// Lowers `format_args!(input)` (`input` the token tree's range, delimiters included).
@@ -171,76 +201,59 @@ impl Machine<'_, '_, '_, '_> {
     fn format_args_in(&mut self, newline: bool, input: Range, r: Range) -> Result<ExprId, Why> using alloc: Alloc<'_> {
         let pe = crate::body::parser_edition(self.edition);
         let inner = Range::new(input.start + 1, input.end.saturating_sub(1).max(input.start + 1));
-        // The input's text, copied out of the machine's (which an expansion lowered here may
-        // grow), and read by ranges of the machine's.
-        let mut owned = LinearGuard::new(cap::String::new(), move |s: cap::String| with alloc = alloc { s.free() });
-        owned.push_str(inner.of(self.text()));
-        let of = |r: Range| &owned[(r.start - inner.start) as usize..(r.end - inner.start) as usize];
-        // The template: the first token, a string, then `,` or the end.
-        let lexed = LexedStr::new(pe, of(inner));
+        // Parse the same builtin as the expander emits. One lexer pass gives both the
+        // grammar's token stream and the source spans used by the feed. Only the grammar
+        // decides which commas separate arguments (closures and turbofish can contain commas).
+        use parser::SyntaxKind::{BUILTIN_KW, EOF, FORMAT_ARGS_KW, IDENT, L_PAREN, POUND, R_PAREN};
+        let lexed = LexedStr::new(pe, inner.of(self.text()));
         let Some(first) = non_trivia(&lexed, 0) else { return Err(Why::NonStringTemplate) };
-        if lexed.kind(first) != SyntaxKind::STRING {
+        if lexed.kind(first) != SyntaxKind::STRING || lit::str_contents(lexed.text(first)).is_none() {
             return Err(Why::NonStringTemplate);
         }
-        let tok_start = inner.start + idx(lexed.text_start(first));
-        let tok_text = lexed.text(first);
-        let Some((cs, ce, raw)) = lit::str_contents(tok_text) else { return Err(Why::NonStringTemplate) };
-        let template = Range::new(tok_start + idx(cs), tok_start + idx(ce));
-        let mut at = inner.start + idx(lexed.text_start(first) + lexed.text_len(first));
-        // The written arguments, each `, [name =] expr`.
-        let mut written = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<Written>| with alloc = alloc { v.free() });
-        loop {
-            let rest = Range::new(at, inner.end);
-            let lexed = LexedStr::new(pe, of(rest));
-            let Some(comma) = non_trivia(&lexed, 0) else { break };
+        if let Some(comma) = non_trivia(&lexed, first + 1) {
             if lexed.kind(comma) != SyntaxKind::COMMA {
-                self.diag(DiagKind::Syntax, Range::new(rest.start + idx(lexed.text_start(comma)), rest.end));
-                break;
+                let at = inner.start + idx(lexed.text_start(comma));
+                self.diag(DiagKind::Syntax, Range::new(at, inner.end));
+                return Err(Why::NonStringTemplate);
             }
-            let Some(head) = non_trivia(&lexed, comma + 1) else { break };
-            let mut name = None;
-            let mut expr_at = head;
-            if let Some(e) = (lexed.kind(head) == SyntaxKind::IDENT)
-                .then(|| non_trivia(&lexed, head + 1)).flatten()
-                .filter(|&eq| lexed.kind(eq) == SyntaxKind::EQ
-                    && (eq + 1 >= lexed.len() || lexed.kind(eq + 1) != SyntaxKind::EQ))
-                .and_then(|eq| non_trivia(&lexed, eq + 1))
-            {
-                let nr = Range::new(rest.start + idx(lexed.text_start(head)), rest.start + idx(lexed.text_start(head) + lexed.text_len(head)));
-                name = Some(self.name(nr));
-                expr_at = e;
-            }
-            let expr_start = rest.start + idx(lexed.text_start(expr_at));
-            let expr_text = Range::new(expr_start, inner.end);
-            let sub = LexedStr::new(pe, of(expr_text));
-            let sub_input = sub.to_input(pe);
-            let output = PrefixEntryPoint::Expr.parse(sub_input.tokens().with_verification(self.verification()));
-            let expr = self.feed_format_expr(&sub, &output, expr_start);
-            // Where the expression ended: the token after the last it took.
-            let taken = consumed(&output);
-            let mut seen = 0usize;
-            let mut end = sub.len();
-            for i in 0..sub.len() {
-                if seen == taken {
-                    end = i;
-                    break;
-                }
-                if !sub.kind(i).is_trivia() {
-                    seen += 1;
-                }
-            }
-            let end_at = expr_start + idx(if end < sub.len() { sub.text_start(end) } else { sub.as_str().len() });
-            let Some((expr, range)) = expr else {
-                self.diag(DiagKind::Syntax, Range::new(expr_start, inner.end));
-                break;
-            };
-            written.push(Written { name, expr, range });
-            if end_at <= at {
-                break;
-            }
-            at = end_at;
         }
-        self.format_args_of(template, raw, &written, newline, r)
+
+        let mut words = guard(cap::Vec::with_capacity(lexed.len() + 5 + parser::Tokens::PAD), alloc);
+        let mut ranges = guard(cap::Vec::with_capacity(lexed.len() + 5), alloc);
+        for (kind, contextual) in [(IDENT, BUILTIN_KW), (POUND, EOF), (IDENT, FORMAT_ARGS_KW), (L_PAREN, EOF)] {
+            words.push(parser::word(kind, contextual, pe));
+            ranges.push(Range::new(r.start, r.start));
+        }
+        lexed.each_input_token(pe, &mut parser::Joiner::new(), |word, bytes, joins| {
+            if joins {
+                *words.last_mut().expect("a joint token has a predecessor") |= parser::JOINT;
+            }
+            with alloc = alloc {
+                words.push(word);
+                ranges.push(Range::new(inner.start + idx(bytes.start), inner.start + idx(bytes.end)));
+            }
+        });
+        words.push(parser::word(R_PAREN, EOF, pe));
+        ranges.push(Range::new(r.end, r.end));
+        words.extend_from_slice(&[parser::Tokens::EOF_WORD; parser::Tokens::PAD]);
+        let tokens = parser::Tokens::new(&words, false).with_verification(self.verification());
+        let output = PrefixEntryPoint::Expr.parse(tokens);
+
+        let base = self.open_container();
+        crate::body::feed::feed_words(self, &output, &ranges, None);
+        let expr = self.vals.0[base..].iter().rev().find(|v| v.v == V::Expr).map(|v| ExprId(v.id));
+        self.close_container(base);
+        let expr = expr.ok_or(Why::NonStringTemplate)?;
+        if newline {
+            if let Ok(Expr::FormatArgs { row }) = Expr::decode(self.out.buffers.0.exprs[expr.0 as usize]) {
+                let slot = &mut self.out.buffers.0.rows[row.0 as usize];
+                let mut format = FormatArgs::decode(*slot, crate::body::view::Lens::BUILDING)
+                    .expect("the builtin just wrote its format row");
+                format.newline = true;
+                *slot = format.encode();
+            }
+        }
+        Ok(expr)
     }
 
     /// Lowers an expression-interpolated string literal `f"hello {user.name} ({items.len():x})"`
@@ -274,7 +287,8 @@ impl Machine<'_, '_, '_, '_> {
 
         let mut pieces = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<(Node, Range)>| with alloc = alloc { v.free() });
         let mut args = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<(Node, Range)>| with alloc = alloc { v.free() });
-        let mut captured = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<(u64, NameIdx, ExprId, Range)>| with alloc = alloc { v.free() });
+        let mut captured = vector::<(Node, Range)>(alloc);
+        let mut names = guard(Map::<u64, u32>::new(), alloc);
         let mut i = 0usize;
         let mut run = 0usize;
         while i < bytes.len() {
@@ -304,93 +318,7 @@ impl Machine<'_, '_, '_, '_> {
                         let piece = BodyRange::building(Range::new(base + idx(run), base + idx(i)));
                         pieces.push((FmtPiece::Text(piece).encode(), template));
                     }
-                    // Scan matching `}` and optional top-level `:fmt` specifier.
-                    let mut j = i + 1;
-                    let mut brace_depth = 1usize;
-                    let mut paren_depth = 0usize;
-                    let mut bracket_depth = 0usize;
-                    let mut colon_pos: Option<usize> = None;
-                    let mut close: Option<usize> = None;
-                    while j < bytes.len() {
-                        match bytes[j] {
-                            b'"' => {
-                                j += 1;
-                                while j < bytes.len() {
-                                    if bytes[j] == b'\\' {
-                                        j += if j + 1 < bytes.len() { 2 } else { 1 };
-                                    } else if bytes[j] == b'"' {
-                                        j += 1;
-                                        break;
-                                    } else {
-                                        j += 1;
-                                    }
-                                }
-                            }
-                            b'\'' => {
-                                if bytes.get(j + 1) == Some(&b'\\') {
-                                    j += 2;
-                                    while j < bytes.len() && bytes[j] != b'\'' {
-                                        j += if bytes[j] == b'\\' && j + 1 < bytes.len() { 2 } else { 1 };
-                                    }
-                                    if j < bytes.len() {
-                                        j += 1;
-                                    }
-                                } else if let Some(&ch) = bytes.get(j + 1) {
-                                    let ch_len = if ch < 0x80 { 1 } else { ch.leading_ones() as usize };
-                                    if bytes.get(j + 1 + ch_len) == Some(&b'\'') {
-                                        j += 2 + ch_len;
-                                    } else {
-                                        j += 1;
-                                    }
-                                } else {
-                                    j += 1;
-                                }
-                            }
-                            b'(' => {
-                                paren_depth += 1;
-                                j += 1;
-                            }
-                            b')' => {
-                                paren_depth = paren_depth.saturating_sub(1);
-                                j += 1;
-                            }
-                            b'[' => {
-                                bracket_depth += 1;
-                                j += 1;
-                            }
-                            b']' => {
-                                bracket_depth = bracket_depth.saturating_sub(1);
-                                j += 1;
-                            }
-                            b'{' => {
-                                brace_depth += 1;
-                                j += 1;
-                            }
-                            b'}' => {
-                                brace_depth -= 1;
-                                if brace_depth == 0 {
-                                    close = Some(j);
-                                    break;
-                                }
-                                j += 1;
-                            }
-                            b':' if brace_depth == 1
-                                && paren_depth == 0
-                                && bracket_depth == 0
-                                && colon_pos.is_none()
-                                && bytes.get(j + 1) != Some(&b':')
-                                && (j == i + 1 || !matches!(bytes[j - 1], b':' | b'?'))
-                                && !preceded_by_label_lifetime(bytes, i + 1, j) =>
-                            {
-                                colon_pos = Some(j);
-                                j += 1;
-                            }
-                            _ => {
-                                j += 1;
-                            }
-                        }
-                    }
-                    let Some(close) = close else {
+                    let Some((colon_pos, close)) = interpolation(owned.as_str(), i + 1) else {
                         self.diag(DiagKind::Syntax, Range::new(base + idx(i), template.end));
                         run = bytes.len();
                         break;
@@ -431,7 +359,7 @@ impl Machine<'_, '_, '_, '_> {
                                         let off = word.as_ptr().addr() - spec_text.as_ptr().addr();
                                         let ws = c + 1 + off;
                                         let we = ws + word.len();
-                                        self.fmt_named(&[], &mut captured, word, Range::new(base + idx(ws), base + idx(we)));
+                                        self.fmt_named(&mut names, &mut captured, word, Range::new(base + idx(ws), base + idx(we)));
                                     }
                                 }
                             }
@@ -460,9 +388,7 @@ impl Machine<'_, '_, '_, '_> {
             pieces.push((FmtPiece::Text(piece).encode(), template));
         }
         let pieces = self.put_rows_of(&pieces);
-        for &(_, name, expr, range) in captured.iter() {
-            args.push((FmtArg { name: Some(name), expr, captured: true }.encode(), range));
-        }
+        args.extend_from_slice(&captured);
         let args = self.put_rows_of(&args);
         let row = self.put_row(FormatArgs { template: BodyRange::building(template), pieces, args, newline: false }.encode(), r);
         self.put_expr(Expr::FormatArgs { row }, r)
@@ -475,7 +401,7 @@ impl Machine<'_, '_, '_, '_> {
     /// `{` of an escape `\u{e9}` is no brace, and `\x7b` is one. The pieces keep the record's
     /// ranges in the template's SOURCE (front2 fmt_template.rs unescapes them), through the
     /// value's map back to the source.
-    fn format_args_of(&mut self, template: Range, raw: bool, written: &[Written], newline: bool, r: Range) -> Result<ExprId, Why> using alloc: Alloc<'_> {
+    fn format_args_of(&mut self, template: Range, raw: bool, written: &[(Node, Range)], r: Range) -> Result<ExprId, Why> using alloc: Alloc<'_> {
         let tv = template_value(template.of(self.text()), raw, alloc);
         let base = template.start;
         if let Some(bad) = &tv.bad {
@@ -484,12 +410,23 @@ impl Machine<'_, '_, '_, '_> {
             self.diag(DiagKind::Syntax, Range::new(base + idx(bad.start), base + idx(bad.end)));
         }
         // The source position of value byte `k`.
-        let at = |k: usize| base + tv.buffers.0.src[k];
-        let text = tv.buffers.0.value.as_str();
+        let at = |k: usize| base + tv.source_offset(k);
+        let text = tv.text();
         let bytes = text.as_bytes();
         // The template's pieces, and the arguments it captures.
         let mut pieces = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<(Node, Range)>| with alloc = alloc { v.free() });
-        let mut captured = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<(u64, NameIdx, ExprId, Range)>| with alloc = alloc { v.free() });
+        // Position the written arguments first. The first spelling wins, and new captures
+        // append in template order, so the map never determines the order of the rows.
+        let mut args = vector::<(Node, Range)>(alloc);
+        let mut names = guard(Map::<u64, u32>::new(), alloc);
+        for &(node, range) in written {
+            let arg = FmtArg::decode(node).map_err(|_| Why::NonStringTemplate)?;
+            if let Some(name) = arg.name {
+                let hash = self.out.buffers.0.names[name.0 as usize];
+                names.entry(hash).or_insert(idx(args.len()));
+            }
+            args.push((node, range));
+        }
         let mut next = 0u32;
         let mut i = 0usize;
         let mut run = 0usize;
@@ -520,19 +457,24 @@ impl Machine<'_, '_, '_, '_> {
                     // before the value's own. Parse with `fmt_spec` (one concept, one
                     // home) so zero-pad flags (`:0full$x`), alignment fills (`:0<full$`), and
                     // precision names (`:.prec$`) extract the exact identifier span.
-                    if let Some(parsed) = fmt_spec(spec_text) {
+                    if let Some(parsed) = parse_spec(spec_text, false) {
                         for count in [parsed.width, parsed.precision].into_iter().flatten() {
                             match count {
                                 Count::Name(word) => {
                                     let start = word.as_ptr().addr() - spec_text.as_ptr().addr();
                                     let (ws, we) = (spec_v.start + start, spec_v.start + start + word.len());
-                                    self.fmt_named(&written, &mut captured, word, Range::new(at(ws), at(we)));
+                                    self.fmt_named(&mut names, &mut args, word, Range::new(at(ws), at(we)));
                                 }
                                 Count::Star => next += 1,
                                 Count::Index(_) => {}
                             }
                         }
                     } else {
+                        // The checker sees only the spec's source range. A raw
+                        // template must never acquire cooked flags there.
+                        if raw && fmt_spec(spec_text).is_some() {
+                            self.diag(DiagKind::Syntax, spec);
+                        }
                         for (d, _) in spec_text.match_indices('$') {
                             let Some(before) = spec_text.get(..d) else { continue };
                             let start = before
@@ -544,7 +486,7 @@ impl Machine<'_, '_, '_, '_> {
                             let Some(word) = before.get(start..) else { continue };
                             if word.chars().next().is_some_and(|c| !c.is_ascii_digit()) {
                                 let (ws, we) = (spec_v.start + start, spec_v.start + d);
-                                self.fmt_named(&written, &mut captured, word, Range::new(at(ws), at(we)));
+                                self.fmt_named(&mut names, &mut args, word, Range::new(at(ws), at(we)));
                             }
                         }
                         if spec_text.contains(".*") {
@@ -567,7 +509,7 @@ impl Machine<'_, '_, '_, '_> {
                     } else {
                         let ws = i + 1 + (arg.len() - arg.trim_start().len());
                         let we = ws + arg_text.len();
-                        self.fmt_named(&written, &mut captured, &text[ws..we], Range::new(at(ws), at(we)))
+                        self.fmt_named(&mut names, &mut args, &text[ws..we], Range::new(at(ws), at(we)))
                     };
                     let piece = FmtPiece::Arg { arg: index, spec: BodyRange::building(spec) };
                     pieces.push((piece.encode(), Range::new(at(i), at(close + 1))));
@@ -587,15 +529,8 @@ impl Machine<'_, '_, '_, '_> {
             pieces.push((FmtPiece::Text(piece).encode(), template));
         }
         let pieces = self.put_rows_of(&pieces);
-        let mut args = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<(Node, Range)>| with alloc = alloc { v.free() });
-        for w in written.iter() {
-            args.push((FmtArg { name: w.name, expr: w.expr, captured: false }.encode(), w.range));
-        }
-        for &(_, name, expr, range) in captured.iter() {
-            args.push((FmtArg { name: Some(name), expr, captured: true }.encode(), range));
-        }
         let args = self.put_rows_of(&args);
-        let row = self.put_row(FormatArgs { template: BodyRange::building(template), pieces, args, newline }.encode(), r);
+        let row = self.put_row(FormatArgs { template: BodyRange::building(template), pieces, args, newline: false }.encode(), r);
         Ok(self.put_expr(Expr::FormatArgs { row }, r))
     }
 
@@ -606,18 +541,15 @@ impl Machine<'_, '_, '_, '_> {
     /// where an escape spells the name (`{\x61}` is `{a}`).
     fn fmt_named(
         &mut self,
-        written: &[Written],
-        captured: &mut cap::Vec<(u64, NameIdx, ExprId, Range)>,
+        names: &mut Map<u64, u32>,
+        args: &mut cap::Vec<(Node, Range)>,
         text: &str,
         wr: Range,
     ) -> u32 using alloc: Alloc<'_> {
         let spelled = text.strip_prefix("r#").unwrap_or(text);
         let hash = crate::body::form::Name::of(spelled).0;
-        if let Some(at) = written.iter().position(|w| w.name.is_some_and(|n| self.out.buffers.0.names[n.0 as usize] == hash)) {
-            return idx(at);
-        }
-        if let Some(at) = captured.iter().position(|c| c.0 == hash) {
-            return idx(written.len() + at);
+        if let Some(&at) = names.get(&hash) {
+            return at;
         }
         let name = if wr.of(self.text()) == text { self.name(wr) } else { self.synth_name(spelled, wr) };
         let seg = Segment {
@@ -635,8 +567,10 @@ impl Machine<'_, '_, '_, '_> {
         let path = self.put_path(path, wr);
         let e = self.path_expr(path);
         let e = self.put_expr(e, wr);
-        captured.push((hash, name, e, wr));
-        idx(written.len() + captured.len() - 1)
+        let at = idx(args.len());
+        args.push((FmtArg { name: Some(name), expr: e, captured: true }.encode(), wr));
+        names.insert(hash, at);
+        at
     }
 }
 
@@ -675,82 +609,227 @@ pub struct Spec<'s> {
 
 /// A count at the start of `s`: `n$` or `name$` (an argument), a plain `n` (a number, no
 /// argument), or nothing. Returns the count and the rest.
-fn count_at(s: &str) -> (Option<Count<'_>>, &str) {
-    if s.starts_with(|c: char| c.is_ascii_digit()) {
-        let end = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
-        let (digits, rest) = s.split_at(end);
-        return match (rest.strip_prefix('$'), digits.parse::<u32>()) {
-            (Some(rest), Ok(i)) => (Some(Count::Index(i)), rest),
-            // A plain number: a width or precision, no argument.
-            _ => (None, rest),
-        };
+fn count_at(s: &str, escapes: bool) -> (Option<Count<'_>>, &str) {
+    let mut rest = s;
+    let mut index = Some(0u32);
+    while let Some((c @ '0'..='9', after)) = spec_char(rest, escapes) {
+        let digit = u32::from(c) - u32::from('0');
+        index = index.and_then(|n| n.checked_mul(10)?.checked_add(digit));
+        rest = after;
+    }
+    if rest.len() != s.len() {
+        if let (Some(i), Some(('$', after))) = (index, spec_char(rest, escapes)) {
+            return (Some(Count::Index(i)), after);
+        }
+        // Leave an overflowing index's dollar unconsumed so the spec is rejected.
+        return (None, rest);
     }
     let end = s.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(s.len());
     let (word, rest) = s.split_at(end);
-    match rest.strip_prefix('$') {
-        Some(rest) if !word.is_empty() => (Some(Count::Name(word)), rest),
-        // A word with no `$` is the type's (`x`, `e`).
-        _ => (None, s),
+    if let Some(('$', after)) = spec_char(rest, escapes) {
+        if !word.is_empty() {
+            return (Some(Count::Name(word)), after);
+        }
     }
+    // A word with no dollar is the presentation type.
+    (None, s)
 }
 
 /// The format spec after `:` (the Reference's `std::fmt` grammar: `[[fill]align][sign]['#']
 /// ['0'][width]['.' precision][type]`); `None` when it is none.
 pub fn fmt_spec(spec: &str) -> Option<Spec<'_>> {
-    let mut s = spec;
-    let align = |c: char| matches!(c, '<' | '^' | '>');
-    // `spec` is a raw source slice of the format string literal, so an escaped fill character
-    // (`\0<pad$`, `\t>8`, `\x20^4`, `\u{0020}<10`, `\\<4`) occupies multiple source bytes
-    // before the alignment character.
-    let after_fill = if let Some(rest) = s.strip_prefix('\\') {
-        let b = rest.as_bytes();
-        let skip = match b.first().copied() {
-            Some(b'n' | b'r' | b't' | b'0' | b'\\' | b'\'' | b'"') => Some(1),
-            Some(b'x') if b.len() >= 3 && b[1].is_ascii_hexdigit() && b[2].is_ascii_hexdigit() => Some(3),
-            Some(b'u') if b.get(1) == Some(&b'{') => rest.find('}').map(|end| end + 1),
-            _ => None,
-        };
-        skip.and_then(|n| rest.get(n..))
+    // A literal backslash can itself be a raw fill. Prefer the value grammar
+    // before interpreting source escapes. Count names always borrow the input.
+    parse_spec(spec, false).or_else(|| parse_spec(spec, true))
+}
+
+fn spec_char(s: &str, escapes: bool) -> Option<(char, &str)> {
+    let first = s.chars().next()?;
+    if !escapes || first != '\\' {
+        return Some((first, &s[first.len_utf8()..]));
+    }
+    let end = if s.starts_with("\\x") {
+        4
+    } else if s.starts_with("\\u{") {
+        s.find('}')? + 1
     } else {
-        s.chars().next().map(|c| &s[c.len_utf8()..])
+        2
     };
-    if let Some(after) = after_fill.and_then(|rest| rest.strip_prefix(align)) {
-        s = after;
-    } else if let Some(rest) = s.strip_prefix(align) {
-        s = rest;
+    match parser::unescape::unescape_char(s.get(..end)?) {
+        Ok(c) => Some((c, &s[end..])),
+        Err(_) => None,
     }
-    s = s.strip_prefix(['+', '-']).unwrap_or(s);
-    s = s.strip_prefix('#').unwrap_or(s);
-    if s.starts_with('0') && !s.starts_with("0$") {
-        s = &s[1..];
-    }
-    let (width, rest) = count_at(s);
-    s = rest;
-    let mut precision = None;
-    if let Some(rest) = s.strip_prefix('.') {
-        if let Some(rest) = rest.strip_prefix('*') {
-            precision = Some(Count::Star);
-            s = rest;
-        } else {
-            let (p, rest) = count_at(rest);
-            if rest.len() == s.len() - 1 && p.is_none() {
-                return None;
-            }
-            precision = p;
+}
+
+fn parse_spec(mut s: &str, escapes: bool) -> Option<Spec<'_>> {
+    let align = |c: char| matches!(c, '<' | '^' | '>');
+    if let Some((first, rest)) = spec_char(s, escapes) {
+        if let Some((_, after)) = spec_char(rest, escapes).filter(|&(c, _)| align(c)) {
+            s = after;
+        } else if align(first) {
             s = rest;
         }
     }
-    let presentation = match s {
-        "" => Presentation::Display,
-        "?" | "x?" | "X?" => Presentation::Debug,
-        "x" => Presentation::LowerHex,
-        "X" => Presentation::UpperHex,
-        "o" => Presentation::Octal,
-        "b" => Presentation::Binary,
-        "e" => Presentation::LowerExp,
-        "E" => Presentation::UpperExp,
-        "p" => Presentation::Pointer,
-        _ => return None,
+    if let Some(('+' | '-', rest)) = spec_char(s, escapes) {
+        s = rest;
+    }
+    if let Some(('#', rest)) = spec_char(s, escapes) {
+        s = rest;
+    }
+    if let Some(('0', rest)) = spec_char(s, escapes) {
+        if !matches!(spec_char(rest, escapes), Some(('$', _))) {
+            s = rest;
+        }
+    }
+    let (width, rest) = count_at(s, escapes);
+    s = rest;
+    let mut precision = None;
+    if let Some(('.', rest)) = spec_char(s, escapes) {
+        if let Some(('*', after)) = spec_char(rest, escapes) {
+            precision = Some(Count::Star);
+            s = after;
+        } else {
+            let (p, after) = count_at(rest, escapes);
+            if rest.len() == after.len() {
+                return None;
+            }
+            precision = p;
+            s = after;
+        }
+    }
+    let presentation = if s.is_empty() {
+        Presentation::Display
+    } else {
+        match spec_char(s, escapes)? {
+            ('?', "") => Presentation::Debug,
+            ('x', "") => Presentation::LowerHex,
+            ('X', "") => Presentation::UpperHex,
+            ('x' | 'X', rest) if spec_char(rest, escapes) == Some(('?', "")) => Presentation::Debug,
+            ('o', "") => Presentation::Octal,
+            ('b', "") => Presentation::Binary,
+            ('e', "") => Presentation::LowerExp,
+            ('E', "") => Presentation::UpperExp,
+            ('p', "") => Presentation::Pointer,
+            _ => return None,
+        }
     };
     Some(Spec { presentation, width, precision })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::body::{Cfg, CfgAnswer, Edition, NoModule, lower_body};
+
+    struct Enabled;
+    impl Cfg for Enabled {
+        fn atom(&mut self, _: &str, _: Option<&str>) -> CfgAnswer {
+            CfgAnswer::Yes
+        }
+    }
+
+    #[test]
+    fn one_argument_stream_preserves_spans_and_first_capture_order() {
+        let src = r#"fn f(x: u32, width: usize) {
+            let _ = format_args_nl!("{0}{1}{n:width$}{x}{n}{width}{x}",
+                g::<u8, u16>(1, 2), (|a, b| a + b)(3, 4), /* , */ n = 5,);
+        }"#;
+        let alloc = blaze_own::testing::heap().alloc();
+        let body = lower_body(src, Edition::E2024, &mut Enabled, &mut NoModule, alloc).unwrap();
+        let v = body.view();
+        assert!(v.diags.is_empty(), "{:?}", v.diags);
+        assert!(v.unhandled.is_empty(), "{:?}", v.unhandled);
+        let format = (0..v.exprs.len()).find_map(|i| {
+            let Expr::FormatArgs { row } = v.expr(ExprId(idx(i))).unwrap() else { return None };
+            Some(v.format_args(v.row(row).unwrap()).unwrap())
+        }).expect("format_args_nl! lowers as format arguments");
+        assert!(format.newline);
+        let args = v.rows(format.args).unwrap();
+        assert_eq!(args.len(), 5);
+        for (i, expected) in ["g::<u8, u16>(1, 2)", "(|a, b| a + b)(3, 4)", "5", "width", "x"].iter().enumerate() {
+            let arg = FmtArg::decode(args[i]).unwrap();
+            assert_eq!(arg.captured, i >= 3);
+            assert_eq!(v.text_at(v.expr_range(arg.expr).unwrap()).unwrap(), *expected);
+        }
+        let pieces = v.rows(format.pieces).unwrap();
+        assert_eq!(pieces.len(), 7);
+        for (&node, expected) in pieces.iter().zip([0, 1, 2, 4, 2, 3, 4]) {
+            let FmtPiece::Arg { arg, .. } = v.fmt_piece(node).unwrap() else { panic!("expected argument") };
+            assert_eq!(arg, expected);
+        }
+    }
+
+    #[test]
+    fn interpolated_expressions_and_escaped_specs_keep_source_spans() {
+        let src = r##"fn f() {
+            let _ = f"{1 /* } */ + 2}{r#"a" } : "#.len():\x78}";
+        }"##;
+        let alloc = blaze_own::testing::heap().alloc();
+        let body = lower_body(src, Edition::E2024, &mut Enabled, &mut NoModule, alloc).unwrap();
+        let v = body.view();
+        assert!(v.diags.is_empty(), "{:?}", v.diags);
+        assert!(v.unhandled.is_empty(), "{:?}", v.unhandled);
+        let format = (0..v.exprs.len()).find_map(|i| {
+            let Expr::FormatArgs { row } = v.expr(ExprId(idx(i))).unwrap() else { return None };
+            Some(v.format_args(v.row(row).unwrap()).unwrap())
+        }).expect("interpolation lowers to format arguments");
+        let args = v.rows(format.args).unwrap();
+        assert_eq!(args.len(), 2);
+        let first = FmtArg::decode(args[0]).unwrap();
+        assert_eq!(v.text_at(v.expr_range(first.expr).unwrap()).unwrap(), "1 /* } */ + 2");
+        let pieces = v.rows(format.pieces).unwrap();
+        let FmtPiece::Arg { arg: 1, spec } = v.fmt_piece(pieces[1]).unwrap() else { panic!("second argument") };
+        assert_eq!(v.text_at(spec).unwrap(), r"\x78");
+        assert_eq!(fmt_spec(v.text_at(spec).unwrap()).unwrap().presentation, Presentation::LowerHex);
+    }
+
+    #[test]
+    fn delimiters_inside_tokens_do_not_end_interpolation() {
+        for expr in [
+            "1 /* } */ + 2",
+            "1 /* /* } */ : */ + 2",
+            "1 // } :\n + 2",
+            r##"r#"a" } : "#.len()"##,
+            "if ok { '}' } else { ':' }",
+            "'a: loop { break 'a 1 }",
+            "m::f(x ?: y)",
+        ] {
+            let alloc = blaze_own::testing::heap().alloc();
+            let mut text = crate::scratch::string(alloc);
+            with alloc = alloc {
+                text.push_str(expr);
+                text.push_str(":x}more");
+            }
+            assert_eq!(interpolation(text.as_str(), 0), Some((Some(expr.len()), expr.len() + 2)), "{expr}");
+        }
+        assert_eq!(interpolation("1 /* } */ + 2}", 0), Some((None, 13)));
+        assert_eq!(interpolation("1 /* } */", 0), None);
+    }
+
+    #[test]
+    fn escaped_counts_preserve_argument_indices_and_literal_precision() {
+        assert_eq!(fmt_spec(r"\x31$").unwrap().width, Some(Count::Index(1)));
+        assert_eq!(fmt_spec(r".\x32").unwrap(), fmt_spec(".2").unwrap());
+        let spec = fmt_spec(r"1\u{32}\x24.\x33\u{24}X").unwrap();
+        assert_eq!(spec.width, Some(Count::Index(12)));
+        assert_eq!(spec.precision, Some(Count::Index(3)));
+        assert_eq!(spec.presentation, Presentation::UpperHex);
+        assert_eq!(fmt_spec(r"0\x24").unwrap().width, Some(Count::Index(0)));
+        let spec = fmt_spec(r"width\x24.\x2a").unwrap();
+        assert_eq!(spec.width, Some(Count::Name("width")));
+        assert_eq!(spec.precision, Some(Count::Star));
+        assert_eq!(fmt_spec(r"429496729\x36$"), None);
+    }
+
+    #[test]
+    fn source_escapes_preserve_flags_counts_and_presentation() {
+        assert_eq!(fmt_spec(r"\x78"), fmt_spec("x"));
+        assert_eq!(fmt_spec(r"\u{78}\x3f"), fmt_spec("x?"));
+        assert_eq!(fmt_spec(r"\x20\u{3e}\x2b\x23\x30width$.2\u{58}"), fmt_spec(" >+#0width$.2X"));
+        assert_eq!(fmt_spec(r"\x78").unwrap().presentation, Presentation::LowerHex);
+        assert_eq!(fmt_spec(r"\x23width$\x78").unwrap().width, Some(Count::Name("width")));
+        assert_eq!(fmt_spec(r"\x7"), None);
+        assert_eq!(fmt_spec(r"\u{110000}"), None);
+        assert_eq!(fmt_spec(r"\x78x"), None);
+    }
 }

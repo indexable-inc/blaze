@@ -46,9 +46,9 @@ impl FingerprintPolicy for OmitInlineBodyFromSigPolicy {
 }
 
 pub const FINGERPRINT_SIG_DOMAIN: &str = "blaze ZIR span-free item sig 1";
-pub const FINGERPRINT_EXPANSION_SIG_DOMAIN: &str = "blaze ZIR span-free expansion sig 1";
+pub const FINGERPRINT_EXPANSION_SIG_DOMAIN: &str = "blaze ZIR span-free expansion sig 2";
 pub const FINGERPRINT_BODY_DOMAIN: &str = "blaze ZIR span-free item body 1";
-pub const FINGERPRINT_EXPANSION_BODY_DOMAIN: &str = "blaze ZIR span-free expansion body 1";
+pub const FINGERPRINT_EXPANSION_BODY_DOMAIN: &str = "blaze ZIR span-free expansion body 2";
 pub const FINGERPRINT_IDENTITY_DOMAIN: &str = "blaze ZIR span-free item identity 1";
 
 fn kind(view: ZirView<'_>, item: usize) -> ItemKind {
@@ -93,9 +93,9 @@ fn cfg_attr_contains_inline<'a, I: Iterator<Item = &'a str>>(
                     Some("(") => match tokens.next() {
                         Some("always") => return true,
                         Some(")") => {}
-                        _ => *depth += 1,
+                        Some(_) | None => *depth += 1,
                     },
-                    _ => {}
+                    Some(_) | None => {}
                 }
                 *at_attribute = false;
                 continue;
@@ -139,10 +139,10 @@ fn is_inline_attr(view: ZirView<'_>, inst: usize) -> bool {
             Some("]") => true,
             Some("(") => text.next() == Some("always")
                 && matches!(text.next(), Some("," | ")")),
-            _ => false,
+            Some(_) | None => false,
         },
         Some("cfg_attr") => cfg_attr_contains_inline(&mut text, MAX_CFG_ATTR_DEPTH),
-        _ => false,
+        Some(_) | None => false,
     }
 }
 
@@ -165,7 +165,7 @@ fn item_exports_body_with_cache(
             let start = view.item_sig_range[item].start as usize;
             // `IMPL_TRAIT_TYPE` covers both APIT generics (`fn f(_: impl T)`) and RPIT opaque
             // return types (`fn f() -> impl T`), whose hidden concrete type is inferred from the body.
-            if view.flags[start] & inst_flags::CONST != 0
+            if view.flags[start] & (inst_flags::CONST | inst_flags::ASYNC) != 0
                 || signature_nodes(view, item).any(|inst| {
                     ([K::TYPE_PARAM as u16, K::CONST_PARAM as u16, K::IMPL_TRAIT_TYPE as u16]
                         .contains(&(view.data[inst] as u16)))
@@ -192,10 +192,7 @@ fn item_exports_body_with_cache(
             if let Some(cached) = owner_generic {
                 cached[owner] != 0
             } else {
-                signature_nodes(view, owner).any(|inst| {
-                    [K::TYPE_PARAM as u16, K::CONST_PARAM as u16]
-                        .contains(&(view.data[inst] as u16))
-                })
+                declares_generics(view, owner)
             }
         }
         ItemKind::Trait | ItemKind::Impl | ItemKind::Mod | ItemKind::Use | ItemKind::Static
@@ -203,22 +200,32 @@ fn item_exports_body_with_cache(
     }
 }
 
+fn declares_generics(view: ZirView<'_>, owner: usize) -> bool {
+    signature_nodes(view, owner).any(|inst| {
+        [K::TYPE_PARAM as u16, K::CONST_PARAM as u16].contains(&(view.data[inst] as u16))
+    })
+}
+
 fn is_doc_comment(kind: K) -> bool {
     matches!(kind, K::OUTER_DOC_COMMENT | K::INNER_DOC_COMMENT)
 }
 
-/// Doc comments become attributes in macro and attribute input. Once inside a
-/// macro call, macro definition, or attribute token tree, only delimiter depth
-/// matters, including groups nested inside other groups.
+/// Both attributes and macro inputs retain doc comments. Only macro inputs
+/// preserve arbitrary token adjacency, including calls nested in attributes.
 #[derive(Default)]
 struct MacroTtTracker {
     path_end: bool,
     after_bang: bool,
     after_pound: bool,
-    depth: usize,
+    macro_tt_depth: usize,
+    attr_depth: usize,
 }
 
 impl MacroTtTracker {
+    fn in_macro_tt(&self) -> bool {
+        self.macro_tt_depth != 0
+    }
+
     fn keep(&mut self, kind: K, macro_item: bool) -> bool {
         if kind.is_trivia() {
             return false;
@@ -227,13 +234,19 @@ impl MacroTtTracker {
             return true;
         }
         if is_doc_comment(kind) {
-            return self.depth != 0;
+            return self.in_macro_tt() || self.attr_depth != 0;
         }
         let opens_attr = self.after_pound && kind == K::L_BRACK;
-        if kind.is_l_delimiter() && (self.depth != 0 || self.after_bang || opens_attr) {
-            self.depth += 1;
-        } else if self.depth != 0 && kind.is_r_delimiter() {
-            self.depth -= 1;
+        if kind.is_l_delimiter() {
+            if self.in_macro_tt() || self.after_bang {
+                self.macro_tt_depth += 1;
+            }
+            if self.attr_depth != 0 || opens_attr {
+                self.attr_depth += 1;
+            }
+        } else if kind.is_r_delimiter() {
+            self.macro_tt_depth = self.macro_tt_depth.saturating_sub(1);
+            self.attr_depth = self.attr_depth.saturating_sub(1);
         }
         self.after_bang = (self.path_end && kind == K::BANG) || (self.after_bang && kind == K::IDENT);
         self.after_pound = kind == K::POUND || (self.after_pound && kind == K::BANG);
@@ -268,31 +281,50 @@ fn hash_token(hash: &mut Hasher, kind: K, text: &str, joint: bool) {
 #[blaze::max_complexity(O(N))]
 fn hash_normalized_tokens<const N: usize>(
     mut hashes: [&mut Hasher; N], view: ZirView<'_>, range: RangeU32, preserve_adjacency: bool,
+    contexts: &[[u8; 32]],
 ) {
     let mut tracker = MacroTtTracker::default();
     let mut tokens = range.as_range().filter_map(|index| {
-        let word = view.raw_tokens[index];
-        let kind = parser::word_kind(word);
-        tracker.keep(kind, preserve_adjacency).then_some((index, word, kind))
+        let kind = parser::word_kind(view.raw_tokens[index]);
+        let was_in_attr = tracker.attr_depth != 0;
+        if !tracker.keep(kind, preserve_adjacency) {
+            return None;
+        }
+        let preserve = preserve_adjacency || tracker.in_macro_tt();
+        // Include the closing bracket's join to the following token.
+        Some((index, kind, preserve, was_in_attr || tracker.attr_depth != 0))
     }).peekable();
     let has_ctx = !view.token_contexts.is_empty();
-    while let Some((index, word, kind)) = tokens.next() {
+    while let Some((index, kind, preserve, in_attr)) = tokens.next() {
         let bytes = &view.strings[view.token_ranges[index].as_range()];
+        let joint = tokens.peek().is_some_and(|&(next, next_kind, _, _)| {
+            view.token_ranges[index].end == view.token_ranges[next].start
+                && (preserve || parser::token_key::joined(kind, next_kind))
+        });
         if !has_ctx {
-            let joint = tokens.peek().is_some_and(|&(next, _, next_kind)| {
-                view.token_ranges[index].end == view.token_ranges[next].start
-                    && (preserve_adjacency || parser::token_key::joined(kind, next_kind))
-            });
             for hash in &mut hashes {
                 hash_token_bytes(hash, kind, bytes, joint);
             }
         } else {
-            let mut header = [0u8; 8];
+            // Rendered expansion words carry incidental joins (e.g. `repr(`).
+            // Retain semantic punctuation joins and the parser's float mark.
+            let mut word = view.raw_tokens[index];
+            if in_attr && !preserve && !joint && kind != K::FLOAT_NUMBER {
+                word &= !parser::JOINT;
+            }
+            // One parser word can cover multiple inputs (lifetimes and folded `$crate`).
+            let inputs = view.token_input(index as u32).expect("expansion word has input tokens");
+            let mut header = [0u8; 13];
             header[..4].copy_from_slice(&word.to_le_bytes());
             header[4..8].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+            header[8..12].copy_from_slice(&inputs.len().to_le_bytes());
+            header[12] = u8::from(joint);
             for hash in &mut hashes {
                 hash.update(&header);
                 hash.update(bytes);
+                for &context in &view.token_contexts[inputs.as_range()] {
+                    hash.update(&contexts[context as usize]);
+                }
             }
         }
     }
@@ -306,11 +338,12 @@ pub fn normalized_token_hash(text: &str, edition: Edition, domain: &str) -> [u8;
     parser::LexedStr::new(edition, text).each_input_token(
         edition, &mut parser::Joiner::new(), |word, range, _| {
             let kind = parser::word_kind(word);
+            let inside = tracker.in_macro_tt();
             if !tracker.keep(kind, false) {
                 return;
             }
             if let Some((prior, bytes)) = previous.take() {
-                let joint = bytes.end == range.start && parser::token_key::joined(prior, kind);
+                let joint = bytes.end == range.start && (inside || parser::token_key::joined(prior, kind));
                 hash_token(&mut hash, prior, &text[bytes], joint);
             }
             previous = Some((kind, range));
@@ -322,19 +355,64 @@ pub fn normalized_token_hash(text: &str, edition: Edition, domain: &str) -> [u8;
     hash.finalize()
 }
 
-struct HashKeys {
+// Context numbers are local to an expansion. Roots precede nodes in Ctx numbering,
+// and each parent is a root or an earlier node, so a single forward pass suffices.
+fn context_digests<'a>(view: ZirView<'_>) -> Guarded<'a, Vec<[u8; 32]>> using alloc: Alloc<'a> {
+    use blaze_tokens::MarkOf;
+
+    if view.item_kind.is_empty() || view.token_contexts.is_empty() {
+        return crate::scratch::vector(alloc);
+    }
+    let roots = blaze_surface::Edition::ALL;
+    let mut digests = guard(Vec::<[u8; 32]>::with_capacity(roots.len() + view.hygiene.len()), alloc);
+    let key = blaze_blake3::context_key("blaze ZIR expansion context 1");
+    for edition in roots {
+        let mut hash = Hasher::new_from_context_key(&key);
+        hash.update(&[0, edition.byte()]);
+        digests.push(hash.finalize());
+    }
+    for row in view.hygiene {
+        let crate::CtxNode { parent, mark } = row.node();
+        let mut hash = Hasher::new_from_context_key(&key);
+        hash.update(&[1]).update(&digests[parent.raw() as usize]);
+        match mark.of {
+            MarkOf::This => hash.update(&[0]),
+            MarkOf::Outer(id) => hash.update(&[1]).update(&id.0),
+        };
+        hash.update(&[mark.transparency.byte(), mark.edition.byte(), u8::from(mark.local_inner)]);
+        hash.update(&mark.site.krate.0.0);
+        match mark.site.module {
+            None => hash.update(&[0]),
+            Some(module) => hash.update(&[1]).update(&module.0.0),
+        };
+        digests.push(hash.finalize());
+    }
+    digests
+}
+
+struct HashKeys<'a> {
+    contexts: Guarded<'a, Vec<[u8; 32]>>,
+    owner_generic: Guarded<'a, Vec<u8>>,
     signature: [u8; 32],
     body: [u8; 32],
 }
 
-impl HashKeys {
-    fn new(view: ZirView<'_>) -> Self {
+impl<'a> HashKeys<'a> {
+    fn new(view: ZirView<'_>) -> Self using alloc: Alloc<'a> {
+        let mut owner_generic = guard(Vec::<u8>::with_capacity(view.item_kind.len()), alloc);
+        for item in 0..view.item_kind.len() {
+            let generic = matches!(kind(view, item), ItemKind::Impl | ItemKind::Trait)
+                && declares_generics(view, item);
+            owner_generic.push(u8::from(generic));
+        }
         let (signature, body) = if view.token_contexts.is_empty() {
             (FINGERPRINT_SIG_DOMAIN, FINGERPRINT_BODY_DOMAIN)
         } else {
             (FINGERPRINT_EXPANSION_SIG_DOMAIN, FINGERPRINT_EXPANSION_BODY_DOMAIN)
         };
         Self {
+            contexts: context_digests(view),
+            owner_generic,
             signature: blaze_blake3::context_key(signature),
             body: blaze_blake3::context_key(body),
         }
@@ -342,8 +420,10 @@ impl HashKeys {
 }
 
 fn hash_item<P: FingerprintPolicy>(
-    view: ZirView<'_>, item: usize, exports_body: bool, keys: &HashKeys,
+    view: ZirView<'_>, item: usize, keys: &HashKeys<'_>,
 ) -> (ItemSigHash, ItemBodyHash) {
+    let exports_body = item_exports_body_with_cache(view, item, Some(keys.owner_generic.as_slice()));
+    let contexts = keys.contexts.as_slice();
     let signature = view.item_sig_tokens[item];
     let body = RangeU32 { start: signature.end, end: view.item_tokens[item].end };
     let settings = [view.edition as u8, view.extensions.bits(), u8::from(view.verification.is_enabled()), view.item_kind[item]];
@@ -363,16 +443,16 @@ fn hash_item<P: FingerprintPolicy>(
     // Lowering stores an opaque invocation entirely in the signature range.
     // Its input is also the body, so feed both digests on the same walk.
     if item_kind == ItemKind::MacroCall {
-        hash_normalized_tokens([&mut sig_hash, &mut body_hash], view, signature, preserve_adjacency);
+        hash_normalized_tokens([&mut sig_hash, &mut body_hash], view, signature, preserve_adjacency, contexts);
     } else {
-        hash_normalized_tokens([&mut sig_hash], view, signature, preserve_adjacency);
+        hash_normalized_tokens([&mut sig_hash], view, signature, preserve_adjacency, contexts);
     }
     let includes_body = exports_body && !P::OMIT_EXPORTED_BODY_FROM_SIG;
     sig_hash.update(&[includes_body as u8]);
     if includes_body {
-        hash_normalized_tokens([&mut sig_hash, &mut body_hash], view, body, preserve_adjacency);
+        hash_normalized_tokens([&mut sig_hash, &mut body_hash], view, body, preserve_adjacency, contexts);
     } else {
-        hash_normalized_tokens([&mut body_hash], view, body, preserve_adjacency);
+        hash_normalized_tokens([&mut body_hash], view, body, preserve_adjacency, contexts);
     }
     if P::LEAK_ABSOLUTE_SPAN {
         let absolute = view.item_file_starts[item].to_le_bytes();
@@ -382,21 +462,14 @@ fn hash_item<P: FingerprintPolicy>(
     (ItemSigHash(sig_hash.finalize()), ItemBodyHash(body_hash.finalize()))
 }
 
-fn fingerprint_item_with<P: FingerprintPolicy>(
-    view: ZirView<'_>, item: usize, keys: &HashKeys,
-) -> ItemFingerprint {
-    let exports_body = item_exports_body(view, item);
-    let (sig_hash, body_hash) = if P::LEAK_ABSOLUTE_SPAN || P::OMIT_EXPORTED_BODY_FROM_SIG {
-        hash_item::<P>(view, item, exports_body, keys)
-    } else {
-        (ItemSigHash(view.item_sig_hash[item]), ItemBodyHash(view.item_body_hash[item]))
-    };
-    ItemFingerprint { identity: item_identity_key(view, item), kind: kind(view, item),
-        sig_hash, body_hash, exports_body }
-}
-
 pub(crate) fn item_fingerprint(view: ZirView<'_>, item: usize) -> ItemFingerprint {
-    fingerprint_item_with::<CanonicalPolicy>(view, item, &HashKeys { signature: [0; 32], body: [0; 32] })
+    ItemFingerprint {
+        identity: item_identity_key(view, item),
+        kind: kind(view, item),
+        sig_hash: ItemSigHash(view.item_sig_hash[item]),
+        body_hash: ItemBodyHash(view.item_body_hash[item]),
+        exports_body: item_exports_body(view, item),
+    }
 }
 
 /// Populate digests and assign sibling disambiguators without reordering the item directory.
@@ -406,31 +479,16 @@ pub fn compute_file_fingerprints_with<P: FingerprintPolicy>(file: &mut ZirFile) 
     file.item_sig_hash.reserve(item_count.saturating_sub(file.item_sig_hash.len()));
     file.item_body_hash.reserve(item_count.saturating_sub(file.item_body_hash.len()));
     let mut order = guard(Vec::<usize>::with_capacity(item_count), alloc);
-    // Precompute once per `impl`/`trait` whether it declares type/const generics so methods inside
-    // large generic `impl` blocks check in O(1) instead of re-scanning the owner signature O(M*S).
-    let mut owner_generic = guard(Vec::<u8>::with_capacity(item_count), alloc);
+    file.order_rendered_holes();
+    let keys = HashKeys::new(file.view());
     file.item_sig_hash.clear();
     file.item_body_hash.clear();
-    let keys = {
-        let view = file.view();
-        for item in 0..item_count {
-            let has_generics = matches!(kind(view, item), ItemKind::Impl | ItemKind::Trait)
-                && signature_nodes(view, item).any(|inst| {
-                    [K::TYPE_PARAM as u16, K::CONST_PARAM as u16]
-                        .contains(&(view.data[inst] as u16))
-                });
-            owner_generic.push(has_generics as u8);
-        }
-        HashKeys::new(view)
-    };
     for item in 0..item_count {
-        let view = file.view();
-        let exports = item_exports_body_with_cache(view, item, Some(owner_generic.as_slice()));
-        let (sig, body) = hash_item::<P>(view, item, exports, &keys);
+        let (sig, body) = hash_item::<P>(file.view(), item, &keys);
         file.item_sig_hash.push(sig.0);
         file.item_body_hash.push(body.0);
     }
-    drop(owner_generic);
+    drop(keys);
     order.extend_from_iter(0..item_count);
     order.sort_unstable_by(|&a, &b| sibling_key(file, a).cmp(&sibling_key(file, b)).then(a.cmp(&b)));
     let mut previous = None;
@@ -771,16 +829,155 @@ pub fn verify_early_cutoff_with<P: FingerprintPolicy>(
 fn cutoff_rows<'a, P: FingerprintPolicy>(view: ZirView<'_>) -> Guarded<'a, Vec<CutoffRow>>
     using alloc: Alloc<'a>
 {
-    let keys = HashKeys::new(view);
+    // Only planted policies rehash. The canonical join needs no exports-body query.
+    let keys = if P::LEAK_ABSOLUTE_SPAN || P::OMIT_EXPORTED_BODY_FROM_SIG {
+        Some(HashKeys::new(view))
+    } else {
+        None
+    };
     let mut rows = guard(Vec::<CutoffRow>::with_capacity(view.item_kind.len()), alloc);
     for item in 0..view.item_kind.len() {
-        let fingerprint = fingerprint_item_with::<P>(view, item, &keys);
-        rows.push(CutoffRow {
-            identity: fingerprint.identity,
-            idx: ItemIdx(item as u32),
-            sig: fingerprint.sig_hash.0,
-            body: fingerprint.body_hash.0,
-        });
+        let (sig, body) = match &keys {
+            Some(keys) => {
+                let (sig, body) = hash_item::<P>(view, item, keys);
+                (sig.0, body.0)
+            }
+            None => (view.item_sig_hash[item], view.item_body_hash[item]),
+        };
+        rows.push(CutoffRow { identity: item_identity_key(view, item), idx: ItemIdx(item as u32), sig, body });
     }
     rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn expansion_body(site: u8, renumber: bool) -> [u8; 32] using alloc: Alloc<'_> {
+        use blaze_expand::{Ctx, CtxNode, DefSite, Delim, Fragment, Mark, MarkOf, TokenOrigin,
+            TokenStream, Transparency};
+        use blaze_surface::{ContentId, CrateItemKey};
+
+        let edition = blaze_expand::Edition::E2021;
+        let root = Ctx::root(edition);
+        let mark = |byte: u8| Mark {
+            of: MarkOf::This, transparency: Transparency::Opaque, edition, local_inner: false,
+            site: DefSite { krate: CrateItemKey(ContentId([byte; 32])), module: None },
+        };
+        let mut stream = TokenStream::new_in(alloc);
+        if renumber {
+            stream.context(CtxNode { parent: root, mark: mark(9) }).unwrap();
+        }
+        let parent = stream.context(CtxNode { parent: root, mark: mark(site) }).unwrap();
+        let marked = stream.context(CtxNode { parent, mark: mark(3) }).unwrap();
+        stream.ident("fn", root).unwrap();
+        stream.ident("f", root).unwrap();
+        stream.open(Delim::Paren, root).unwrap();
+        stream.close(Delim::Paren, root).unwrap();
+        stream.open(Delim::Brace, root).unwrap();
+        stream.ident("x", marked).unwrap();
+        stream.close(Delim::Brace, root).unwrap();
+        let origins = (0..stream.len()).map(|i| TokenOrigin::Def(i as u32));
+        let expansion = crate::expand::test_expansion(stream, origins, None);
+        let slab = guard(crate::ZirSlab::from_expansion(
+            &expansion, Edition::Edition2021, crate::Extensions::NONE, Fragment::Items,
+        ).expect("marked function"), alloc);
+        slab.view().item_body_hash[0]
+    }
+
+    #[test]
+    fn expansion_fingerprints_follow_parent_marks_and_ignore_context_numbers() {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let original = expansion_body(1, false);
+            assert_ne!(original, expansion_body(2, false));
+            assert_eq!(original, expansion_body(1, true));
+        }
+    }
+
+    #[test]
+    fn attribute_spacing_is_inert_but_macro_input_spacing_matters() {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let a = "#[repr(C, align(16))] fn f() {}";
+            let b = "#[repr ( C , align (16) )] fn f() {}";
+            let c = "#[repr(C, align(16))]fn f() {}";
+            let first = guard(ZirFile::parse(a).expect("tight attribute"), alloc);
+            let second = guard(ZirFile::parse(b).expect("spaced attribute"), alloc);
+            let adjacent = guard(ZirFile::parse(c).expect("adjacent attribute"), alloc);
+            assert_eq!(first.item_sig_hash[0], second.item_sig_hash[0]);
+            let hash = |text: &str| normalized_token_hash(text, Edition::CURRENT, "test");
+            assert_eq!(hash(a), hash(b));
+            assert_ne!(hash("#[doc = stringify!(a+b)]"), hash("#[doc = stringify!(a + b)]"));
+
+            // Rendered expansions use the same Joiner as source lexing. Give
+            // each parser word one input token with the same root context.
+            let expanded = |mut view: ZirView<'_>, range: RangeU32| {
+                const ROOTS: [u32; 32] = [0; 32];
+                view.token_contexts = &ROOTS[..view.raw_tokens.len()];
+                let mut hash = Hasher::new_derive_key("test");
+                hash_normalized_tokens([&mut hash], view, range, false, &[[0; 32]]);
+                hash.finalize()
+            };
+            assert_eq!(
+                expanded(first.view(), first.item_sig_tokens[0]),
+                expanded(second.view(), second.item_sig_tokens[0]),
+            );
+            assert_eq!(
+                expanded(first.view(), first.item_sig_tokens[0]),
+                expanded(adjacent.view(), adjacent.item_sig_tokens[0]),
+            );
+            let tight = guard(ZirFile::parse("fn f() { stringify!(a+b); }").expect("tight call"), alloc);
+            let spaced = guard(ZirFile::parse("fn f() { stringify!(a + b); }").expect("spaced call"), alloc);
+            assert_ne!(tight.item_body_hash[0], spaced.item_body_hash[0]);
+            assert_ne!(
+                expanded(tight.view(), tight.item_tokens[0]),
+                expanded(spaced.view(), spaced.item_tokens[0]),
+            );
+        }
+    }
+
+    #[test]
+    fn nested_macro_adjacency_affects_bodies_and_fragments() {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let a = "fn f() -> &'static str { stringify!(a+b) }";
+            let b = "fn f() -> &'static str { stringify!(a + b) }";
+            let first = guard(ZirFile::parse(a).expect("tight"), alloc);
+            let second = guard(ZirFile::parse(b).expect("spaced"), alloc);
+            assert_ne!(first.item_body_hash[0], second.item_body_hash[0]);
+            assert_eq!(first.item_sig_hash[0], second.item_sig_hash[0]);
+            let hash = |text: &str| normalized_token_hash(text, Edition::CURRENT, "test");
+            assert_ne!(hash(a), hash(b));
+            assert_eq!(hash("m!(a)+b"), hash("m!(a) + b"));
+        }
+    }
+
+    #[test]
+    fn async_body_changes_propagate() {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let old = guard(ZirFile::parse("async fn f() { a(); }").expect("old"), alloc);
+            let new = guard(ZirFile::parse("async fn f() { b(); }").expect("new"), alloc);
+            let plan = guard(verify_early_cutoff(old.view(), new.view()), alloc);
+            assert_eq!(plan.decisions[0].verdict, ItemCutoff::SignatureChanged);
+            assert!(plan.decisions[0].propagates_to_dependents);
+        }
+    }
+
+    #[test]
+    fn cutoff_reuses_generic_owner_for_sibling_methods() {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let file = guard(ZirFile::parse("impl<T> S<T> { fn a() {} fn b() {} }").expect("impl"), alloc);
+            let view = file.view();
+            let canonical = cutoff_rows::<CanonicalPolicy>(view);
+            let omitted = cutoff_rows::<OmitInlineBodyFromSigPolicy>(view);
+            for method in [1usize, 2] {
+                assert_eq!(canonical[method].sig, view.item_sig_hash[method]);
+                assert_ne!(canonical[method].sig, omitted[method].sig);
+                assert_eq!(canonical[method].body, omitted[method].body);
+            }
+        }
+    }
 }

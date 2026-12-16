@@ -142,7 +142,12 @@ fn lower_type<'a, 't>(
                 }
                 consumed += usize::from(n_input_tokens);
             }
-            Step::FloatSplit { .. } => {}
+            Step::FloatSplit { ends_in_dot } => {
+                // As in feed::float_split, one token closes one field for
+                // `0.` or both fields for `0.0`.
+                consumed += 1;
+                depth -= 1 + usize::from(!ends_in_dot);
+            }
             Step::Error { .. } => {
                 let (offset, token) = input_token_at(text, &lexed, consumed);
                 return Err(TypeTextRefused::Syntax { offset, token });
@@ -188,4 +193,27 @@ fn syntax_at_lexed<'a, 't>(
 
 fn offset(at: usize) -> u32 {
     u32::try_from(at).expect("checked: the text is under 4 GiB")
+}
+
+#[cfg(test)]
+#[test]
+fn split_tuple_fields_preserve_the_type_boundary() {
+    struct NoCfg;
+    impl Cfg for NoCfg {
+        fn atom(&mut self, _: &str, _: Option<&str>) -> crate::body::CfgAnswer {
+            panic!("unexpected cfg")
+        }
+    }
+
+    let alloc = blaze_own::testing::heap().alloc();
+    for text in ["[u8; ((1usize,),).0.0] extra", "[u8; ((1usize,),).0. 0] extra"] {
+        let ty = text.strip_suffix(" extra").unwrap();
+        let body = lower_type_text(ty, Edition::E2024, &mut NoCfg, alloc).unwrap();
+        assert!(body.view().type_root().is_some());
+        assert!(matches!(
+            lower_type_text(text, Edition::E2024, &mut NoCfg, alloc),
+            Err(TypeTextRefused::Trailing { offset: at, token: "extra" })
+                if at == offset(ty.len() + 1)
+        ), "{text}");
+    }
 }

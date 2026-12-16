@@ -249,19 +249,9 @@ pub fn lower_signature_in_context_with_scratch<'a, 's, 't>(
     alloc: Alloc<'a>,
     scratch: Alloc<'s>,
 ) -> Result<ZirBody<'a, 't>, Need<'a>> {
-    // A text that spells `$crate` is read from its words, `$crate` one of them ([`spelled_words`]).
-    let spelled = with alloc = scratch { spelled_words(text, edition) };
-    if let Some(w) = spelled {
-        return lower_signature_words_in_context_with_scratch(text, w.item_words(), edition, context, cfg, alloc, scratch);
-    }
-    let end = u32::try_from(text.len()).expect("an item of over 4 GiB: ranges are u32 pairs");
-    let pe = parser_edition(edition);
-    let lexed = parser::LexedStr::new_outline(pe, text);
-    let (words, ranges) = with alloc = scratch { input_columns(&lexed, pe) };
-    let mut m = machine::Machine::new_with_scratch(text, Mode::Signature, edition, cfg, None, alloc, scratch);
-    let output = context.reparser().parse_outline(parser::Tokens::new(&words, true).with_verification(m.verification()));
-    feed::feed_input(&mut m, &output, ranges, end);
-    m.finish()
+    lower_signature_in_context_with_extensions_and_scratch(
+        text, edition, context, parser::Extensions::NONE, cfg, alloc, scratch,
+    )
 }
 
 /// The parser's words of `lexed` (its tokens that are not trivia, then [`parser::Tokens::PAD`]
@@ -322,16 +312,19 @@ pub fn lower_signature_in_context_with_extensions_and_scratch<'a, 's, 't>(
     alloc: Alloc<'a>,
     scratch: Alloc<'s>,
 ) -> Result<ZirBody<'a, 't>, Need<'a>> {
-    if extensions.is_none() {
-        return lower_signature_in_context_with_scratch(text, edition, context, cfg, alloc, scratch);
+    // A copied macro item spells `$crate` as one word regardless of its syntax gates.
+    let spelled = with alloc = scratch { spelled_words(text, edition) };
+    if let Some(w) = spelled {
+        return lower_signature_from_words(text, w.item_words(), edition, context, extensions, cfg, alloc, scratch);
     }
+    let end = u32::try_from(text.len()).expect("an item of over 4 GiB: ranges are u32 pairs");
     let pe = parser_edition(edition);
-    let lexed = parser::LexedStr::new(pe, text);
-    let mut input = lexed.to_input(pe);
-    input.mark_extensions(0, extensions);
+    let lexed = parser::LexedStr::new_outline(pe, text);
+    let (words, ranges) = with alloc = scratch { input_columns(&lexed, pe) };
     let mut m = machine::Machine::new_with_scratch(text, Mode::Signature, edition, cfg, None, alloc, scratch);
-    let output = context.reparser().parse_outline(input.tokens().with_verification(m.verification()));
-    feed::feed(&mut m, &lexed, &output, 0);
+    let tokens = parser::Tokens::new(&words, true).with_extensions(extensions);
+    let output = context.reparser().parse_outline(tokens.with_verification(m.verification()));
+    feed::feed_input(&mut m, &output, ranges, end);
     m.finish()
 }
 
@@ -648,8 +641,22 @@ pub fn lower_signature_words_in_context_with_scratch<'a, 's, 't>(
     alloc: Alloc<'a>,
     scratch: Alloc<'s>,
 ) -> Result<ZirBody<'a, 't>, Need<'a>> {
+    lower_signature_from_words(text, words, edition, context, parser::Extensions::NONE, cfg, alloc, scratch)
+}
+
+fn lower_signature_from_words<'a, 's, 't>(
+    text: &'t str,
+    words: ItemWords<'_>,
+    edition: Edition,
+    context: ItemContext,
+    extensions: parser::Extensions,
+    cfg: &mut dyn Cfg,
+    alloc: Alloc<'a>,
+    scratch: Alloc<'s>,
+) -> Result<ZirBody<'a, 't>, Need<'a>> {
     let mut m = machine::Machine::new_with_scratch(text, Mode::Signature, edition, cfg, None, alloc, scratch);
-    let output = context.reparser().parse_outline(parser::Tokens::new(words.words, false).with_verification(m.verification()));
+    let tokens = parser::Tokens::new(words.words, false).with_extensions(extensions);
+    let output = context.reparser().parse_outline(tokens.with_verification(m.verification()));
     feed::feed_words(&mut m, &output, words.ranges, None);
     m.finish()
 }
@@ -768,8 +775,40 @@ pub fn lower_anon_const_expanding_with_marks<'a, 't>(
 }
 
 #[cfg(test)]
+pub(crate) struct TestCfg;
+
+#[cfg(test)]
+impl Cfg for TestCfg {
+    fn atom(&mut self, _: &str, _: Option<&str>) -> CfgAnswer {
+        CfgAnswer::Yes
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copied_signature_folds_crate_before_enabling_extensions() {
+        let alloc = blaze_own::testing::heap().alloc();
+        for (text, expected) in [
+            ("fn inner(_: &$crate::T) {}", Mutbl::Not),
+            ("fn inner(_: &uniq $crate::T) {}", Mutbl::Mut),
+        ] {
+            let lowered = lower_signature_with_extensions(
+                text, Edition::E2024, parser::Extensions::UNIQ, &mut TestCfg, alloc,
+            ).expect("copied signature");
+            let view = lowered.view();
+            assert!(view.diags.is_empty(), "{text}: {:?}", view.diags);
+            assert!((0..view.types.len()).any(|i| {
+                let Ok(TypeRef::Ref { mutbl, inner, .. }) = view.ty(TypeId(i as u32)) else {
+                    return false;
+                };
+                mutbl == expected && matches!(view.ty(inner), Ok(TypeRef::Path(_)))
+                    && view.text_at(view.type_range(inner).unwrap()).unwrap() == "$crate::T"
+            }), "{text}");
+        }
+    }
 
     #[test]
     fn spelled_words_requires_a_folded_path_root() {

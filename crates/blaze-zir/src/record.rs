@@ -439,7 +439,7 @@ impl<'a> ZirView<'a> {
         if tokens.is_empty() { return &[]; }
         match (self.token_input(tokens.start), self.token_input(tokens.end - 1)) {
             (Some(first), Some(last)) => &self.origin_map[first.start as usize..last.end as usize],
-            _ => &[],
+            (None, _) | (Some(_), None) => &[],
         }
     }
 
@@ -769,93 +769,84 @@ fn is_block(words: &[u32]) -> bool {
     false
 }
 
+// Plan all references before extending the writer. Persist::write is infallible,
+// so an unrepresentable record must fail before copying any of its columns.
+fn plan_column<T>(end: &mut u64, values: &[T], alignment: usize) -> u64 {
+    let alignment = alignment.max(core::mem::align_of::<T>());
+    let start = (*end).checked_next_multiple_of(alignment as u64)
+        .expect("ZIR column alignment overflow");
+    *end = start.checked_add(core::mem::size_of_val(values) as u64)
+        .expect("ZIR column extent overflow");
+    start
+}
+
+fn column_ref<T>(
+    root: u64, field_offset: usize, start: u64, len: usize,
+) -> Result<Slice<T>, blaze_format::Unfit> {
+    let field_at = root.checked_add(field_offset as u64).expect("ZIR root field offset overflow");
+    Slice::between_as(field_at, start, len)
+}
+
 impl ZirFile {
     /// Write the flat columns to a fresh writer and return the root offset for `Writer::finish`.
     /// Use `blaze_format::to_bytes` to supply the schema and finish in one call.
+    /// Panics before writing if a column exceeds the i32 displacement or u32 count limit.
     pub fn encode_flat_aligned<P: WriterIn>(&self, out: &mut Writer<P>) -> u64 {
-        // All sections start at 8-byte boundaries, including byte-sized hot columns.
-        out.pad(8); let tags = out.push_slice(&self.tags);
-        out.pad(8); let flags = out.push_slice(&self.flags);
-        out.pad(8); let data = out.push_slice(&self.data);
-        out.pad(8); let extra = out.push_slice(&self.extra);
-        out.pad(8); let item_kind = out.push_slice(&self.item_kind);
-        out.pad(8); let item_flags = out.push_slice(&self.item_flags);
-        out.pad(8); let item_metadata = out.push_slice(&self.item_metadata);
-        out.pad(8); let item_parent = out.push_slice(&self.item_parent);
-        out.pad(8); let item_bp_bytes = out.push_slice(&self.item_bp_bytes);
-        out.pad(8); let item_name = out.push_slice(&self.item_name);
-        out.pad(8); let item_disambig = out.push_slice(&self.item_disambig);
-        out.pad(8); let item_sig_range = out.push_slice(&self.item_sig_range);
-        out.pad(8); let item_body_range = out.push_slice(&self.item_body_range);
-        out.pad(8); let item_sig_hash = out.push_slice(&self.item_sig_hash);
-        out.pad(8); let item_body_hash = out.push_slice(&self.item_body_hash);
-        out.pad(8); let inst_span_delta = out.push_slice(&self.inst_span_delta);
-        out.pad(8); let span_overflow = out.push_slice(&self.span_overflow);
-        out.pad(8); let span_overflow_inst = out.push_slice(&self.span_overflow_inst);
-        out.pad(8); let inst_item = out.push_slice(&self.inst_item);
-        out.pad(8); let item_file_starts = out.push_slice(&self.item_file_starts);
-        out.pad(8); let line_starts = out.push_slice(&self.line_starts);
-        out.pad(8); let strings = out.push_slice(&self.strings);
-        out.pad(8); let raw_tokens = out.push_slice(&self.raw_tokens);
-        out.pad(8); let token_ranges = out.push_slice(&self.token_ranges);
-        out.pad(8); let inst_tokens = out.push_slice(&self.inst_tokens);
-        out.pad(8); let item_tokens = out.push_slice(&self.item_tokens);
-        out.pad(8); let item_sig_tokens = out.push_slice(&self.item_sig_tokens);
-        out.pad(8); let hygiene = out.push_slice(&self.hygiene);
-        out.pad(8); let token_inputs = out.push_slice(&self.token_inputs);
-        out.pad(8); let token_contexts = out.push_slice(&self.token_contexts);
-        out.pad(8); let origin_map = out.push_slice(&self.origin_map);
-        out.pad(8); let holes = out.push_slice(&self.holes);
-        let surface_bytes = self.surface_bytes();
-        let surface_record = out.push_buffer(surface_bytes);
-        out.pad(8);
-        let surface_names = out.push_slice(&self.surface_names);
-        out.pad(8);
-        let at = out.next::<ZirRecord>();
-        let root = ZirRecord {
-            magic: MAGIC,
-            settings: self.edition as u32 | ((self.extensions.bits() as u32) << 8)
-                | if self.verification.is_enabled() { VERIFICATION } else { 0 }
-                | if self.rendered_expansion { RENDERED_EXPANSION } else { 0 },
-            source_len: self.source_len,
-            tags: Slice::between(at + offset_of!(ZirRecord, tags) as u64, tags, self.tags.len()),
-            flags: Slice::between(at + offset_of!(ZirRecord, flags) as u64, flags, self.flags.len()),
-            data: Slice::between(at + offset_of!(ZirRecord, data) as u64, data, self.data.len()),
-            extra: Slice::between(at + offset_of!(ZirRecord, extra) as u64, extra, self.extra.len()),
-            item_kind: Slice::between(at + offset_of!(ZirRecord, item_kind) as u64, item_kind, self.item_kind.len()),
-            item_flags: Slice::between(at + offset_of!(ZirRecord, item_flags) as u64, item_flags, self.item_flags.len()),
-            item_metadata: Slice::between(at + offset_of!(ZirRecord, item_metadata) as u64, item_metadata, self.item_metadata.len()),
-            item_parent: Slice::between(at + offset_of!(ZirRecord, item_parent) as u64, item_parent, self.item_parent.len()),
-            item_bp_bytes: Slice::between(at + offset_of!(ZirRecord, item_bp_bytes) as u64, item_bp_bytes, self.item_bp_bytes.len()),
-            item_name: Slice::between(at + offset_of!(ZirRecord, item_name) as u64, item_name, self.item_name.len()),
-            item_disambig: Slice::between(at + offset_of!(ZirRecord, item_disambig) as u64, item_disambig, self.item_disambig.len()),
-            item_sig_range: Slice::between(at + offset_of!(ZirRecord, item_sig_range) as u64, item_sig_range, self.item_sig_range.len()),
-            item_body_range: Slice::between(at + offset_of!(ZirRecord, item_body_range) as u64, item_body_range, self.item_body_range.len()),
-            item_sig_hash: Slice::between(at + offset_of!(ZirRecord, item_sig_hash) as u64, item_sig_hash, self.item_sig_hash.len()),
-            item_body_hash: Slice::between(at + offset_of!(ZirRecord, item_body_hash) as u64, item_body_hash, self.item_body_hash.len()),
-            inst_span_delta: Slice::between(at + offset_of!(ZirRecord, inst_span_delta) as u64, inst_span_delta, self.inst_span_delta.len()),
-            span_overflow: Slice::between(at + offset_of!(ZirRecord, span_overflow) as u64, span_overflow, self.span_overflow.len()),
-            span_overflow_inst: Slice::between(at + offset_of!(ZirRecord, span_overflow_inst) as u64, span_overflow_inst, self.span_overflow_inst.len()),
-            inst_item: Slice::between(at + offset_of!(ZirRecord, inst_item) as u64, inst_item, self.inst_item.len()),
-            item_file_starts: Slice::between(at + offset_of!(ZirRecord, item_file_starts) as u64, item_file_starts, self.item_file_starts.len()),
-            line_starts: Slice::between(at + offset_of!(ZirRecord, line_starts) as u64, line_starts, self.line_starts.len()),
-            strings: Slice::between(at + offset_of!(ZirRecord, strings) as u64, strings, self.strings.len()),
-            raw_tokens: Slice::between(at + offset_of!(ZirRecord, raw_tokens) as u64, raw_tokens, self.raw_tokens.len()),
-            token_ranges: Slice::between(at + offset_of!(ZirRecord, token_ranges) as u64, token_ranges, self.token_ranges.len()),
-            inst_tokens: Slice::between(at + offset_of!(ZirRecord, inst_tokens) as u64, inst_tokens, self.inst_tokens.len()),
-            item_tokens: Slice::between(at + offset_of!(ZirRecord, item_tokens) as u64, item_tokens, self.item_tokens.len()),
-            item_sig_tokens: Slice::between(at + offset_of!(ZirRecord, item_sig_tokens) as u64, item_sig_tokens, self.item_sig_tokens.len()),
-            hygiene: Slice::between(at + offset_of!(ZirRecord, hygiene) as u64, hygiene, self.hygiene.len()),
-            token_inputs: Slice::between(at + offset_of!(ZirRecord, token_inputs) as u64, token_inputs, self.token_inputs.len()),
-            token_contexts: Slice::between(at + offset_of!(ZirRecord, token_contexts) as u64, token_contexts, self.token_contexts.len()),
-            origin_map: Slice::between(at + offset_of!(ZirRecord, origin_map) as u64, origin_map, self.origin_map.len()),
-            holes: Slice::between(at + offset_of!(ZirRecord, holes) as u64, holes, self.holes.len()),
-            surface_record: Slice::between(at + offset_of!(ZirRecord, surface_record) as u64, surface_record, surface_bytes.len()),
-            surface_digest: self.surface_digest,
-            surface_names: Slice::between(at + offset_of!(ZirRecord, surface_names) as u64, surface_names, self.surface_names.len()),
-        };
-        out.push(&root)
+        // One column order for layout and emission. Embedded buffers have stricter
+        // alignment than ordinary ZIR columns, including when they are empty.
+        macro_rules! columns {
+            ($($name:ident),+ $(,)?) => {{
+                let mut end = out.next::<u8>();
+                $(let $name = plan_column(&mut end, &self.$name, 8);)+
+                let surface_bytes = self.surface_bytes();
+                let surface_record = plan_column(&mut end, surface_bytes, blaze_format::ALIGN);
+                let surface_names = plan_column(&mut end, &self.surface_names, 8);
+                let at = end.checked_next_multiple_of(8).expect("ZIR root alignment overflow");
+                let root = ZirRecord {
+                    magic: MAGIC,
+                    settings: self.edition as u32 | ((self.extensions.bits() as u32) << 8)
+                        | if self.verification.is_enabled() { VERIFICATION } else { 0 }
+                        | if self.rendered_expansion { RENDERED_EXPANSION } else { 0 },
+                    source_len: self.source_len,
+                    $($name: column_ref(at, offset_of!(ZirRecord, $name), $name, self.$name.len())
+                        .unwrap_or_else(|error| panic!("ZIR column {}: {}", stringify!($name), error)),)+
+                    surface_record: column_ref(at, offset_of!(ZirRecord, surface_record),
+                        surface_record, surface_bytes.len()).expect("ZIR surface_record exceeds wire limits"),
+                    surface_digest: self.surface_digest,
+                    surface_names: column_ref(at, offset_of!(ZirRecord, surface_names),
+                        surface_names, self.surface_names.len()).expect("ZIR surface_names exceeds wire limits"),
+                };
+                $(
+                    out.pad(8);
+                    out.push_slice(&self.$name);
+                )+
+                out.push_buffer(surface_bytes);
+                out.pad(8);
+                out.push_slice(&self.surface_names);
+                out.pad(8);
+                out.push(&root)
+            }};
+        }
+        columns!(
+            tags, flags, data, extra, item_kind, item_flags, item_metadata, item_parent,
+            item_bp_bytes, item_name, item_disambig, item_sig_range, item_body_range,
+            item_sig_hash, item_body_hash, inst_span_delta, span_overflow, span_overflow_inst,
+            inst_item, item_file_starts, line_starts, strings, raw_tokens, token_ranges,
+            inst_tokens, item_tokens, item_sig_tokens, hygiene, token_inputs, token_contexts,
+            origin_map, holes,
+        )
     }
+}
+
+#[cfg(test)]
+#[test]
+fn column_displacement_includes_the_root_field_offset() {
+    let offset = offset_of!(ZirRecord, tags);
+    let root = (1u64 << 31) - offset as u64;
+    let tags = column_ref::<u8>(root, offset, 0, 1).unwrap();
+    assert_eq!(tags.offset, i32::MIN);
+    assert!(matches!(column_ref::<u8>(root + 1, offset, 0, 1),
+        Err(blaze_format::Unfit::Far { .. })));
 }
 
 impl Persist for ZirFile {

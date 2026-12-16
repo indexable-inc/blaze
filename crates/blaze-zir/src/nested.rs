@@ -240,17 +240,39 @@ enum Open {
     Call,
 }
 
+/// Significant suffix at header depth zero. Only a path's bang introduces a macro
+/// group: the bang in `fn f() -> ! {}` is the return type.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeaderTail {
+    Other,
+    Name,
+    MacroBang,
+}
+
+impl HeaderTail {
+    fn advance(self, kind: TokenKind, spelling: &str) -> Self {
+        if kind == TokenKind::RawIdent || (kind == TokenKind::Ident && !not_struct_head(spelling)) {
+            Self::Name
+        } else if kind == TokenKind::Bang && self == Self::Name {
+            Self::MacroBang
+        } else {
+            Self::Other
+        }
+    }
+}
+
 /// The item being skipped: nothing inside it is read.
 #[derive(Clone, Copy)]
 struct Skip {
     kind: NestedKind,
     start: u32,
     block: u32,
-    /// Ends at the `}` of its first top-level `{` (else only at a `;`).
+    /// Ends at the `}` of its first top-level non-macro brace (else only at a `;`).
     body: bool,
+    tail: HeaderTail,
     depth: u32,
     in_body: bool,
-    /// The offset after the `}` that closed its first top-level `{`: the item ends there
+    /// The offset after the `}` that closed a candidate body: the item ends there
     /// unless the next token says the group was a const argument (`Tr<{ N }>`).
     closed: Option<u32>,
 }
@@ -367,182 +389,131 @@ pub fn for_each_cfg_attr(
     alloc: Alloc<'_>,
     mut f: impl FnMut(CfgEmit<'_>),
 ) {
-    /// Classifies an attribute body (`cfg(...)` or `cfg_attr(...)`), requiring the builtin
-    /// attribute name to be strictly unqualified (no `::` path prefix — tool-qualified paths like
-    /// `#[xtool::cfg(any())]` or `#[xtool::cfg_attr(all(), cfg(any()))]` are inert tool
-    /// attributes, not builtin cfg gates), returning `(is_cfg, is_cfg_attr, parens_inner_range)`
-    /// when the attribute has a balanced `(...)` argument list.
-    fn classify_attr_body(slice: &str) -> (bool, bool, Option<(usize, usize)>) {
+    visit_cfg_gates(text, range, alloc, |preds, _, leaf| {
+        if preds.is_empty() {
+            f(CfgEmit::Lit("#[cfg("));
+            f(CfgEmit::Src(leaf));
+            f(CfgEmit::Lit(")]\n"));
+            return;
+        }
+        f(CfgEmit::Lit("#["));
+        for &p in preds {
+            f(CfgEmit::Lit("cfg_attr("));
+            f(CfgEmit::Src(p));
+            f(CfgEmit::Lit(", "));
+        }
+        f(CfgEmit::Lit("cfg("));
+        f(CfgEmit::Src(leaf));
+        f(CfgEmit::Lit(")"));
+        for _ in preds {
+            f(CfgEmit::Lit(")"));
+        }
+        f(CfgEmit::Lit("]\n"));
+    });
+}
+
+/// Visit each cfg leaf with its predicate stack and the length of the prefix still
+/// open from the previous leaf. Rendering needs the whole path, hashing only the suffix.
+fn visit_cfg_gates(
+    text: &str,
+    range: Range,
+    alloc: Alloc<'_>,
+    mut visit: impl FnMut(&[Range], usize, Range),
+) {
+    // Scan a balanced attribute body once. Only descend into unqualified cfg_attr
+    // payloads. Groups in predicates, cfg leaves and inert arguments are opaque.
+    fn walk(
+        body: &str,
+        base: usize,
+        preds: &mut Vec<Range>,
+        visit: &mut impl FnMut(&[Range], usize, Range),
+    ) using alloc: Alloc<'_> {
+        #[derive(Clone, Copy)]
+        enum Part {
+            Name,
+            Cfg,
+            CfgAttr,
+            Predicate(usize),
+            Leaf(usize),
+            Ignore,
+        }
+        preds.clear();
+        let mut shared = 0;
+        let mut part = Part::Name;
+        let mut depth = 0usize;
         let mut at = 0usize;
-        let mut is_cfg = false;
-        let mut is_cfg_attr = false;
-        let mut in_path = true;
-        let mut open_inner: Option<usize> = None;
-        let mut depth = 0u32;
-        for tok in tokenize(slice, FrontmatterAllowed::No, Cpu::BASELINE) {
-            let t_start = at;
-            let Ok(len) = usize::try_from(tok.len) else {
-                return (false, false, None);
-            };
+        for tok in tokenize(body, FrontmatterAllowed::No, Cpu::BASELINE) {
+            let start = at;
+            let Ok(len) = usize::try_from(tok.len) else { return };
             at += len;
             let kind = tok.kind;
-            if matches!(
-                kind,
-                TokenKind::Whitespace
-                    | TokenKind::LineComment { .. }
-                    | TokenKind::BlockComment { .. }
-            ) {
+            if is_trivia(kind) {
                 continue;
             }
-            if in_path {
-                match kind {
-                    TokenKind::Ident | TokenKind::RawIdent if !is_cfg && !is_cfg_attr => {
-                        let w = slice.get(t_start..at).map(|s| s.strip_prefix("r#").unwrap_or(s));
-                        is_cfg = w == Some("cfg");
-                        is_cfg_attr = w == Some("cfg_attr");
-                        if !is_cfg && !is_cfg_attr {
-                            return (false, false, None);
-                        }
-                    }
-                    TokenKind::OpenParen if is_cfg || is_cfg_attr => {
-                        in_path = false;
-                        open_inner = Some(at);
-                        depth = 1;
-                    }
-                    _ => return (false, false, None),
+            let open =
+                matches!(kind, TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace);
+            let close =
+                matches!(kind, TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace);
+            if depth != 0 {
+                if open {
+                    depth += 1;
+                } else if close {
+                    depth -= 1;
                 }
-            } else {
-                match kind {
-                    TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace => {
-                        depth = depth.saturating_add(1);
-                    }
-                    TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace => {
-                        depth -= 1;
-                        if depth == 0 {
-                            return if kind == TokenKind::CloseParen {
-                                (is_cfg, is_cfg_attr, open_inner.map(|s| (s, t_start)))
-                            } else {
-                                (false, false, None)
-                            };
-                        }
-                    }
-                    _ => {}
+                continue;
+            }
+            if close {
+                if kind != TokenKind::CloseParen {
+                    return;
                 }
-            }
-        }
-        (false, false, None)
-    }
-
-    /// Returns the trimmed byte range (relative to `slice`) of the next non-empty top-level
-    /// comma-separated argument starting at `*cursor`, advancing `*cursor` past its comma.
-    fn next_top_arg(slice: &str, cursor: &mut usize) -> Option<(usize, usize)> {
-        while *cursor < slice.len() {
-            let rest = slice.get(*cursor..)?;
-            let mut depth = 0u32;
-            let mut at = 0usize;
-            let mut arg_end = rest.len();
-            let mut next_cur = slice.len();
-            let mut balanced = true;
-            for tok in tokenize(rest, FrontmatterAllowed::No, Cpu::BASELINE) {
-                let t_start = at;
-                let Ok(len) = usize::try_from(tok.len) else {
-                    *cursor = slice.len();
-                    return None;
-                };
-                at += len;
-                match tok.kind {
-                    TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace => {
-                        depth = depth.saturating_add(1);
-                    }
-                    TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace => {
-                        if depth == 0 {
-                            balanced = false;
-                            break;
-                        }
-                        depth -= 1;
-                    }
-                    TokenKind::Comma if depth == 0 => {
-                        arg_end = t_start;
-                        next_cur = *cursor + at;
-                        break;
-                    }
-                    _ => {}
-                }
-            }
-            let start_base = *cursor;
-            *cursor = next_cur;
-            if !balanced || depth != 0 {
-                *cursor = slice.len();
-                return None;
-            }
-            let part = rest.get(..arg_end)?;
-            let lead = part.len() - part.trim_start().len();
-            let trimmed = part.trim();
-            if !trimmed.is_empty() {
-                return Some((start_base + lead, start_base + lead + trimmed.len()));
-            }
-        }
-        None
-    }
-
-    /// Iteratively walks nested `cfg_attr(pred, payload...)` arguments to arbitrary depth
-    /// (bounded naturally by shrinking slice length), emitting `#[cfg_attr(p0, ..., cfg(...))]`
-    /// for each gating `cfg` leaf.
-    fn walk_cfg_attr<'t>(
-        base: usize,
-        inner: &'t str,
-        preds: &mut Vec<Range>,
-        frames: &mut Vec<(usize, &'t str, usize, bool)>,
-        f: &mut impl FnMut(CfgEmit<'_>),
-    ) using alloc: Alloc<'_> {
-        preds.clear();
-        frames.clear();
-        frames.push((base, inner, 0, false));
-        while let Some(frame) = frames.last_mut() {
-            let Some((s, e)) = next_top_arg(frame.1, &mut frame.2) else {
-                let had_pred = frame.3;
-                frames.pop();
-                if had_pred {
+                if let Part::Leaf(inner) = part {
+                    visit(preds, shared, Range { start: offset(base + inner), end: offset(base + start) });
+                    shared = preds.len();
+                } else if !matches!(part, Part::Predicate(_)) {
                     preds.pop();
+                    shared = shared.min(preds.len());
                 }
-                continue;
-            };
-            let abs_start = frame.0 + s;
-            let abs_end = frame.0 + e;
-            let (Ok(abs_s), Ok(abs_e)) = (u32::try_from(abs_start), u32::try_from(abs_end)) else {
-                continue;
-            };
-            if !frame.3 {
-                frame.3 = true;
-                preds.push(Range { start: abs_s, end: abs_e });
-                continue;
-            }
-            let Some(item) = frame.1.get(s..e) else { continue };
-            let (is_cfg, is_cfg_attr, parens) = classify_attr_body(item);
-            let Some((ps, pe)) = parens else { continue };
-            if is_cfg {
-                let (Ok(ps_u32), Ok(pe_u32)) =
-                    (u32::try_from(abs_start + ps), u32::try_from(abs_start + pe))
-                else {
-                    continue;
+                if preds.is_empty() {
+                    return;
+                }
+                part = Part::Ignore;
+            } else if kind == TokenKind::Comma && !matches!(part, Part::Leaf(_)) {
+                if let Part::Predicate(inner) = part {
+                    // Keep the newline terminating a trailing line comment before the comma.
+                    if body[inner..start].trim().is_empty() {
+                        part = Part::Predicate(at);
+                        continue;
+                    }
+                    preds.push(Range { start: offset(base + inner), end: offset(base + start) });
+                } else if preds.is_empty() {
+                    return;
+                }
+                part = Part::Name;
+            } else if open {
+                part = match part {
+                    Part::Cfg if kind == TokenKind::OpenParen => Part::Leaf(at),
+                    Part::CfgAttr if kind == TokenKind::OpenParen => Part::Predicate(at),
+                    Part::Predicate(_) | Part::Leaf(_) => {
+                        depth = 1;
+                        part
+                    }
+                    Part::Name | Part::Cfg | Part::CfgAttr | Part::Ignore => {
+                        depth = 1;
+                        Part::Ignore
+                    }
                 };
-                f(CfgEmit::Lit("#["));
-                for &p in preds.iter() {
-                    f(CfgEmit::Lit("cfg_attr("));
-                    f(CfgEmit::Src(p));
-                    f(CfgEmit::Lit(", "));
-                }
-                f(CfgEmit::Lit("cfg("));
-                f(CfgEmit::Src(Range { start: ps_u32, end: pe_u32 }));
-                f(CfgEmit::Lit(")"));
-                for _ in preds.iter() {
-                    f(CfgEmit::Lit(")"));
-                }
-                f(CfgEmit::Lit("]\n"));
-            } else if is_cfg_attr {
-                if let Some(nested_inner) = item.get(ps..pe) {
-                    frames.push((abs_start + ps, nested_inner, 0, false));
-                }
+            } else if matches!(part, Part::Name | Part::Cfg | Part::CfgAttr) {
+                part = if matches!(part, Part::Name)
+                    && matches!(kind, TokenKind::Ident | TokenKind::RawIdent)
+                {
+                    match unraw_ident(&body[start..at]) {
+                        "cfg" => Part::Cfg,
+                        "cfg_attr" => Part::CfgAttr,
+                        _ => Part::Ignore,
+                    }
+                } else {
+                    Part::Ignore
+                };
             }
         }
     }
@@ -570,7 +541,6 @@ pub fn for_each_cfg_attr(
     let mut state = State::Idle;
     let mut at = 0usize;
     let mut preds = vector::<Range>(alloc);
-    let mut frames = vector::<(usize, &str, usize, bool)>(alloc);
     for tok in tokenize(slice, FrontmatterAllowed::No, Cpu::BASELINE) {
         let t_start = at;
         let Ok(len) = usize::try_from(tok.len) else {
@@ -627,24 +597,8 @@ pub fn for_each_cfg_attr(
                         if let (TokenKind::CloseBracket, Some(body)) =
                             (kind, slice.get(body_start..t_start))
                         {
-                            let base = r_start + body_start;
-                            let (is_cfg, is_cfg_attr, parens) = classify_attr_body(body);
-                            if let Some((ps, pe)) = parens {
-                                if is_cfg {
-                                    if let (Ok(start), Ok(end)) =
-                                        (u32::try_from(base + ps), u32::try_from(base + pe))
-                                    {
-                                        f(CfgEmit::Lit("#[cfg("));
-                                        f(CfgEmit::Src(Range { start, end }));
-                                        f(CfgEmit::Lit(")]\n"));
-                                    }
-                                } else if is_cfg_attr {
-                                    if let Some(inner) = body.get(ps..pe) {
-                                        with alloc = alloc {
-                                            walk_cfg_attr(base + ps, inner, &mut preds, &mut frames, &mut f);
-                                        }
-                                    }
-                                }
+                            with alloc = alloc {
+                                walk(body, r_start + body_start, &mut preds, &mut visit);
                             }
                         }
                         State::Idle
@@ -770,7 +724,7 @@ pub fn has_writing_block(text: &str) -> bool {
     depth > 0 && text.get(start..).is_some_and(may_write_block)
 }
 
-/// Byte offsets `(open, close)` of the first `{ ... }` group at depth 0 outside `(...)`,
+/// Byte offsets `(open, close)` of the first non-macro `{ ... }` group at depth 0 outside `(...)`,
 /// `[...]`, and `<...>` (ignoring `->` and `=>`), i.e. the container body of a `trait`,
 /// `struct`, `enum`, or `union`. `None` for tuple/unit structs, trait aliases, and bodyless items.
 fn outer_brace_span(text: &str) -> Option<(usize, usize)> {
@@ -783,6 +737,7 @@ fn outer_brace_span(text: &str) -> Option<(usize, usize)> {
     let mut angle = 0u32;
     let mut prev_arrow = false;
     let mut prev_const = false;
+    let mut tail = HeaderTail::Other;
     let mut open: Option<usize> = None;
     for tok in tokenize(text, FrontmatterAllowed::No, Cpu::BASELINE) {
         let Ok(len) = usize::try_from(tok.len) else {
@@ -807,7 +762,9 @@ fn outer_brace_span(text: &str) -> Option<(usize, usize)> {
             TokenKind::OpenParen | TokenKind::OpenBracket => group = group.saturating_add(1),
             TokenKind::CloseParen | TokenKind::CloseBracket => group = group.saturating_sub(1),
             TokenKind::OpenBrace => {
-                if brace == 0 && group == 0 && angle == 0 && !prev_const {
+                if brace == 0 && group == 0 && angle == 0 && !prev_const
+                    && tail != HeaderTail::MacroBang
+                {
                     open = Some(at);
                     brace = 1;
                 } else {
@@ -827,6 +784,7 @@ fn outer_brace_span(text: &str) -> Option<(usize, usize)> {
         ) {
             prev_arrow = matches!(kind, TokenKind::Minus | TokenKind::Eq);
             prev_const = kind == TokenKind::Ident && text.get(at..at + len) == Some("const");
+            tail = tail.advance(kind, &text[at..at + len]);
         }
         at += len;
     }
@@ -1190,30 +1148,26 @@ fn std_expr_call_shape(
     Some((calls, call_count))
 }
 
-/// Feeds every gating `#[cfg]` / `#[cfg_attr]` piece emitted by [`for_each_cfg_attr`] for `range`
-/// into `feed`, returning whether anything was emitted.
+/// A leaf reuses the first `shared` predicates of the previous path. Counts and
+/// byte lengths frame the remaining predicates and leaf even for arbitrary source
+/// bytes. Each predicate is fed only once, regardless of the number of descendants.
 fn feed_cfg_attrs(
     text: &str,
     range: Range,
     feed: &mut impl FnMut(&[u8]),
 ) -> bool using alloc: Alloc<'_> {
     let mut emitted = false;
-    for_each_cfg_attr(text, range, alloc, |piece| {
+    visit_cfg_gates(text, range, alloc, |preds, shared, leaf| {
         emitted = true;
-        match piece {
-            CfgEmit::Lit(s) => {
-                feed(&[1]);
-                feed(s.as_bytes());
-            }
-            CfgEmit::Src(r) => {
-                if let (Ok(s), Ok(e)) = (usize::try_from(r.start), usize::try_from(r.end)) {
-                    if let Some(part) = text.get(s..e) {
-                        feed(&[2]);
-                        feed(part.as_bytes());
-                    }
-                }
-            }
+        feed(&[1]);
+        feed(&offset(shared).to_le_bytes());
+        feed(&offset(preds.len() - shared).to_le_bytes());
+        for &r in &preds[shared..] {
+            feed(&(r.end - r.start).to_le_bytes());
+            feed(r.of(text).as_bytes());
         }
+        feed(&(leaf.end - leaf.start).to_le_bytes());
+        feed(leaf.of(text).as_bytes());
     });
     emitted
 }
@@ -1387,21 +1341,35 @@ pub fn digest_body_blocks(text: &str, feed: &mut impl FnMut(&[u8])) -> bool usin
     let unwritten_count = nested.items.iter().filter(|i| !is_written(i.block)).count();
     feed(&[7]);
     feed(&u32::try_from(unwritten_count).unwrap_or(u32::MAX).to_le_bytes());
+    if unwritten_count == 0 {
+        return false;
+    }
+
+    // The scanner appends parents before their children. An ungated block passes
+    // through its parent's key so inserting an inert scope cannot move the digest.
+    let mut inherited = vector::<[u8; 32]>(alloc);
+    for block in nested.blocks.iter() {
+        let parent = block.parent.map_or([0; 32], |p| inherited[p as usize]);
+        if block.attrs.start == block.attrs.end && block.elem_attrs.start == block.elem_attrs.end {
+            inherited.push(parent);
+            continue;
+        }
+        let mut hash = blaze_blake3::Hasher::new();
+        hash.update(b"blaze-zir/nested/cfg/v1");
+        hash.update(&parent);
+        let mut append = |bytes: &[u8]| {
+            hash.update(bytes);
+        };
+        let stmt = feed_cfg_attrs(text, block.attrs, &mut append);
+        append(&[0]);
+        let elem = feed_cfg_attrs(text, block.elem_attrs, &mut append);
+        append(&[0]);
+        inherited.push(if stmt || elem { hash.finalize() } else { parent });
+    }
     for item in nested.items.iter().filter(|i| !is_written(i.block)) {
         feed(&[item.kind as u8, u8::from(item.body_writes), u8::from(item.surface)]);
-        let mut cur = Some(item.block);
-        for _ in 0..blocks_len {
-            let Some(b) = cur else { break };
-            let Some(blk) = nested.blocks.get(b as usize) else { break };
-            if feed_cfg_attrs(text, blk.attrs, feed) {
-                feed(&[3]);
-            }
-            if feed_cfg_attrs(text, blk.elem_attrs, feed) {
-                feed(&[4]);
-            }
-            cur = blk.parent;
-        }
-        feed(&[0]);
+        feed(&inherited[item.block as usize]);
+        feed(&(item.range.end - item.range.start).to_le_bytes());
         feed(slice_of(item.range).as_bytes());
     }
     false
@@ -2002,6 +1970,9 @@ struct CallHead {
 struct BlockState {
     /// Outer attributes of the statement/arm/field currently under way in this block.
     attrs: Option<Range>,
+    /// A standalone block or control statement can end without a semicolon.
+    /// A brace inside a `let` or ordinary expression cannot end that statement.
+    brace_ends_stmt: bool,
     /// True for a `match` body, struct literal, or `struct`/`enum`/`union` body whose top-level
     /// entries are comma-separated arms/fields/variants that may each carry their own outer
     /// attributes (`#[cfg(..)]`).
@@ -2071,7 +2042,7 @@ struct GroupHead {
     angle_depth: u32,
 }
 
-/// Keywords that cannot end a struct literal path (`Path { .. }`).
+/// Keywords that cannot end a struct literal or type macro path.
 fn not_struct_head(word: &str) -> bool {
     matches!(
         word,
@@ -2226,7 +2197,12 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                 fresh = true;
                 // This token starts the next statement (or closes the block): read below.
             } else if is_open {
-                s.in_body |= s.body && s.depth == 0 && kind == TokenKind::OpenBrace;
+                if s.depth == 0 {
+                    s.in_body = s.body
+                        && kind == TokenKind::OpenBrace
+                        && s.tail != HeaderTail::MacroBang;
+                    s.tail = HeaderTail::Other;
+                }
                 s.depth += 1;
                 continue;
             } else if is_close && s.depth > 0 {
@@ -2240,6 +2216,9 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                 // and the closer is read as the block's.
                 skip = None;
             } else {
+                if s.depth == 0 && s.body {
+                    s.tail = s.tail.advance(kind, &text[start..at]);
+                }
                 if kind == TokenKind::Semi && s.depth == 0 {
                     let done = *s;
                     skip = None;
@@ -2278,7 +2257,7 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                             c.range.end = offset(at);
                         }
                     }
-                    fresh = kind == TokenKind::CloseBrace
+                    fresh = bang_stmt && kind == TokenKind::CloseBrace
                         && matches!(stack.last(), Some(Open::Brace(_)));
                 }
             }
@@ -2366,6 +2345,7 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                         start: stmt_start.unwrap_or(offset(start)),
                         block: block.unwrap_or(0),
                         body: true,
+                        tail: HeaderTail::Other,
                         depth: 1,
                         in_body: true,
                         closed: None,
@@ -2384,6 +2364,7 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                         // A block statement: its own attributes; a new statement of the parent.
                         (Some(b), _) if fresh => {
                             blocks_state[b as usize].attrs = None;
+                            blocks_state[b as usize].brace_ends_stmt = true;
                             (outer_attrs(text, stmt_start, attrs_end).unwrap_or(none), none)
                         }
                         // Inside a statement/variant of the parent, maybe within its parens.
@@ -2442,6 +2423,7 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                     };
                     blocks_state.push(BlockState {
                         attrs: None,
+                        brace_ends_stmt: false,
                         comma_entries,
                         is_adt_body: is_adt_body || is_struct_variant_body,
                         in_field_type: false,
@@ -2471,6 +2453,7 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
             if let (true, false, Some(b), Open::Other { .. }) = (fresh, keeps, block, open) {
                 if let Some(st) = block_state_mut(blocks_state, b) {
                     st.attrs = outer_attrs(text, stmt_start, attrs_end);
+                    st.brace_ends_stmt = false;
                     st.seen_fat_arrow = false;
                 }
             }
@@ -2516,10 +2499,12 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                     out.blocks.value_mut()[b as usize].close = offset(at);
                     fresh = match stack.last() {
                         Some(Open::Brace(parent)) => {
-                            if let Some(st) = block_state(blocks_state, *parent).filter(|st| st.comma_entries) {
+                            let st = &blocks_state[*parent as usize];
+                            if st.comma_entries {
                                 !st.is_adt_body && st.seen_fat_arrow
                             } else {
-                                true
+                                st.brace_ends_stmt
+                                    && !heads.last().is_some_and(|h| h.in_if_let_pat || h.match_head)
                             }
                         }
                         _ => false,
@@ -2808,6 +2793,14 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                 _ => {}
             }
         }
+        // `async` keeps the statement fresh for a possible `fn`. A following
+        // `move` belongs to the block prefix and must preserve its boundary.
+        if fresh && !(lead == Lead::Qualifier && word == Some("move")) {
+            blocks_state[block as usize].brace_ends_stmt = matches!(
+                word,
+                Some("if" | "else" | "match" | "loop" | "while" | "for" | "try" | "async" | "gen" | "with")
+            ) || matches!(kind, TokenKind::Lifetime { .. } | TokenKind::RawLifetime);
+        }
         if blocks_state[block as usize].comma_entries {
             let st = &mut blocks_state[block as usize];
             match kind {
@@ -2897,6 +2890,7 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                     start: stmt_start.unwrap_or(offset(start)),
                     block,
                     body: true,
+                    tail: HeaderTail::Other,
                     depth: 0,
                     in_body: false,
                     closed: None,
@@ -2919,13 +2913,14 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
             }
             // An ABI string after `extern`.
             TokenKind::Literal { .. } if fresh && lead == Lead::Extern => {}
-            TokenKind::Ident if fresh => {
-                let word = &text[start..at];
+            TokenKind::Ident | TokenKind::RawIdent if fresh => {
+                // Both kinds are names. Only a plain identifier has a keyword spelling.
+                let spelling = &text[start..at];
                 let begin = stmt_start.unwrap_or(offset(start));
                 // Inside a `struct`/`enum`/`union` body `{ fields/variants }`, entries are fields
                 // or variants (not item declarations), so only `pub` stays a visibility lead.
                 if blocks_state[block as usize].is_adt_body {
-                    if word == "pub" {
+                    if word == Some("pub") {
                         after_pub = true;
                         stmt_start = Some(begin);
                         continue;
@@ -2933,7 +2928,7 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                     blocks_state[block as usize].attrs = outer_attrs(text, stmt_start, attrs_end);
                     fresh = false;
                     stmt_start = None;
-                    let is_path = !not_a_macro(word);
+                    let is_path = !not_a_macro(spelling);
                     path_start = is_path.then_some(offset(start));
                     call_start = is_path.then_some(begin);
                     after_ident = is_path;
@@ -2945,16 +2940,16 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                 let item = match (lead, word) {
                     (Lead::Union, _) => Some(NestedKind::Union),
                     (Lead::MacroRules, _) => None,
-                    (Lead::Static, "move") => None,
+                    (Lead::Static, Some("move")) => None,
                     (Lead::Static, _) => Some(NestedKind::Static),
-                    (Lead::Const, "fn") => Some(NestedKind::Fn),
-                    (Lead::Const, "trait") => Some(NestedKind::Trait),
-                    (Lead::Const, "impl") => Some(NestedKind::Impl),
-                    (Lead::Const, "unsafe" | "async" | "extern" | "safe" | "auto") => None,
+                    (Lead::Const, Some("fn")) => Some(NestedKind::Fn),
+                    (Lead::Const, Some("trait")) => Some(NestedKind::Trait),
+                    (Lead::Const, Some("impl")) => Some(NestedKind::Impl),
+                    (Lead::Const, Some("unsafe" | "async" | "extern" | "safe" | "auto")) => None,
                     (Lead::Const, _) => Some(NestedKind::Const),
-                    (Lead::Extern, "crate") => Some(NestedKind::ExternCrate),
-                    (Lead::None, "pub") => None,
-                    (_, w) => item_word(w),
+                    (Lead::Extern, Some("crate")) => Some(NestedKind::ExternCrate),
+                    (Lead::None, Some("pub")) => None,
+                    (Lead::None | Lead::Qualifier | Lead::Extern, name) => name.and_then(item_word),
                 };
                 if let Some(kind) = item {
                     skip = Some(Skip {
@@ -2962,6 +2957,7 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                         start: begin,
                         block,
                         body: has_body(kind),
+                        tail: HeaderTail::Other,
                         depth: 0,
                         in_body: false,
                         closed: None,
@@ -2973,22 +2969,25 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                     continue;
                 }
                 let next = match (lead, word) {
-                    (Lead::None, "pub") => {
+                    (Lead::None, Some("pub")) => {
                         after_pub = true;
                         stmt_start = Some(begin);
                         continue;
                     }
-                    (Lead::Const, "unsafe" | "async" | "safe" | "auto") => Lead::Const,
-                    (Lead::Const, "extern") => Lead::Extern,
-                    (Lead::None | Lead::Qualifier, w) => lead_word(w),
-                    _ => Lead::None,
+                    (Lead::Const, Some("unsafe" | "async" | "safe" | "auto")) => Lead::Const,
+                    (Lead::Const, Some("extern")) => Lead::Extern,
+                    (Lead::None | Lead::Qualifier, name) => name.map_or(Lead::None, lead_word),
+                    (
+                        Lead::Const | Lead::Static | Lead::Union | Lead::MacroRules | Lead::Extern,
+                        Some(_) | None,
+                    ) => Lead::None,
                 };
                 if next == Lead::None {
                     // An expression or a `let`: the statement is under way, under the outer
                     // attributes written before it. `else` continues the preceding `if`
                     // statement/arm so it preserves the existing outer `#[cfg(..)]` and
                     // `seen_fat_arrow` state when it has no new attributes of its own.
-                    if word != "else" || stmt_start.is_some() {
+                    if word != Some("else") || stmt_start.is_some() {
                         if let Some(st) = block_state_mut(blocks_state, block) {
                             st.attrs = outer_attrs(text, stmt_start, attrs_end);
                             st.seen_fat_arrow = false;
@@ -2996,10 +2995,10 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                     }
                     fresh = false;
                     stmt_start = None;
-                    let is_path = lead == Lead::None && !not_a_macro(word);
+                    let is_path = lead == Lead::None && !not_a_macro(spelling);
                     path_start = is_path.then_some(offset(start));
                     call_start = is_path.then_some(begin);
-                    after_ident = !not_a_macro(word);
+                    after_ident = !not_a_macro(spelling);
                 } else {
                     stmt_start = Some(begin);
                     // `union` and `default` may be plain names: `union!(..)`, `default.x`.
@@ -3011,21 +3010,13 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                 lead = next;
             }
             TokenKind::Ident | TokenKind::RawIdent => {
-                if fresh {
-                    if let Some(st) = block_state_mut(blocks_state, block) {
-                        st.attrs = outer_attrs(text, stmt_start, attrs_end);
-                        st.seen_fat_arrow = false;
-                    }
-                }
                 after_ident = !not_a_macro(&text[start..at]);
                 // A word after `::` or `$` goes on the path; any other starts one: a call in an
                 // expression (`let read = tokio::select! { .. }`) is listed too.
                 if was_sep != 2 && !was_dollar {
-                    let stmt = fresh && lead == Lead::None && after_ident;
                     path_start = after_ident.then_some(offset(start));
-                    call_start =
-                        if stmt { Some(stmt_start.unwrap_or(offset(start))) } else { path_start };
-                    path_stmt = stmt;
+                    call_start = path_start;
+                    path_stmt = false;
                 }
                 fresh = false;
                 lead = Lead::None;
@@ -3641,14 +3632,23 @@ enum MetaKind {
     MatchedAttrMeta,
     /// `:meta` matched without an immediately enclosing `#[ ... ]` in the LHS.
     BareMeta,
-    /// `:item | :stmt | :tt | :block` or any unknown fragment specifier.
+    /// `:item | :stmt | :block` — a complete fragment, never a lone `!`.
     MayEmit,
+    /// `:tt` or an unknown fragment can supply punctuation between other tokens.
+    MaySplice { contiguous: bool },
 }
 
 impl MetaKind {
     #[inline]
     const fn merge(self, other: MetaKind) -> MetaKind {
         match (self, other) {
+            (MetaKind::MaySplice { contiguous: a }, MetaKind::MaySplice { contiguous: b }) => {
+                MetaKind::MaySplice { contiguous: a && b }
+            }
+            (splice @ MetaKind::MaySplice { .. }, MetaKind::MayEmit | MetaKind::BareMeta
+                | MetaKind::MatchedAttrMeta | MetaKind::NonHeadExpr | MetaKind::AlwaysSafe)
+            | (MetaKind::MayEmit | MetaKind::BareMeta | MetaKind::MatchedAttrMeta
+                | MetaKind::NonHeadExpr | MetaKind::AlwaysSafe, splice @ MetaKind::MaySplice { .. }) => splice,
             (MetaKind::MayEmit, _) | (_, MetaKind::MayEmit) => MetaKind::MayEmit,
             (MetaKind::BareMeta, _) | (_, MetaKind::BareMeta) => MetaKind::BareMeta,
             (MetaKind::MatchedAttrMeta, _) | (_, MetaKind::MatchedAttrMeta) => {
@@ -3697,7 +3697,7 @@ fn parse_lhs_metas<'a>(lhs: &'a str) -> Option<MetaTable<'a>> {
     let mut stack = [TokenKind::CloseParen; MAX_TEXTUAL_DEPTH];
     let mut sp = 0usize;
     let mut cursor = 0usize;
-    // Track whether the two preceding non-trivia tokens were `#` then `[` (outer attr start).
+    // Recognize `#[` (outer attribute) and `$(` (repetition) before a capture.
     let mut prev2 = TokenKind::Whitespace;
     let mut prev1 = TokenKind::Whitespace;
     while let Some((kind, s, e)) = next_non_trivia(lhs, &mut cursor) {
@@ -3753,7 +3753,23 @@ fn parse_lhs_metas<'a>(lhs: &'a str) -> Option<MetaTable<'a>> {
                                         MetaKind::BareMeta
                                     }
                                 }
-                                _ => MetaKind::MayEmit,
+                                "item" | "stmt" | "block" => MetaKind::MayEmit,
+                                _ => {
+                                    // Only a bare `$( $t:tt )*` (or `+`) guarantees that
+                                    // consecutive captures were adjacent in the input.
+                                    let mut peek = cursor;
+                                    let contiguous = prev2 == TokenKind::Dollar
+                                        && prev1 == TokenKind::OpenParen
+                                        && matches!(
+                                            next_non_trivia(lhs, &mut peek),
+                                            Some((TokenKind::CloseParen, _, _))
+                                        )
+                                        && matches!(
+                                            next_non_trivia(lhs, &mut peek),
+                                            Some((TokenKind::Star | TokenKind::Plus, _, _))
+                                        );
+                                    MetaKind::MaySplice { contiguous }
+                                }
                             };
                             if !table.insert(name, mk) {
                                 return None;
@@ -3817,9 +3833,9 @@ enum RhsPath<'a> {
 }
 
 /// Checks a slice (e.g. an attribute body or macro call arguments) for forbidden tokens
-/// (`macro_rules`, `macro_use`, `${`, unbalanced delimiters).
+/// (`macro_rules`, `macro_use`, `${`, bang separators, unbalanced delimiters).
 fn slice_has_forbidden_rhs_tokens(slice: &str) -> bool {
-    let mut stack = [TokenKind::CloseParen; MAX_TEXTUAL_DEPTH];
+    let mut stack = [(TokenKind::CloseParen, false); MAX_TEXTUAL_DEPTH];
     let mut sp = 0usize;
     let mut prev_dollar = false;
     let mut cursor = 0usize;
@@ -3836,7 +3852,7 @@ fn slice_has_forbidden_rhs_tokens(slice: &str) -> bool {
                 let Some(slot) = stack.get_mut(sp) else {
                     return true;
                 };
-                *slot = TokenKind::CloseParen;
+                *slot = (TokenKind::CloseParen, prev_dollar);
                 sp += 1;
                 prev_dollar = false;
             }
@@ -3844,7 +3860,7 @@ fn slice_has_forbidden_rhs_tokens(slice: &str) -> bool {
                 let Some(slot) = stack.get_mut(sp) else {
                     return true;
                 };
-                *slot = TokenKind::CloseBracket;
+                *slot = (TokenKind::CloseBracket, false);
                 sp += 1;
                 prev_dollar = false;
             }
@@ -3852,7 +3868,7 @@ fn slice_has_forbidden_rhs_tokens(slice: &str) -> bool {
                 let Some(slot) = stack.get_mut(sp) else {
                     return true;
                 };
-                *slot = TokenKind::CloseBrace;
+                *slot = (TokenKind::CloseBrace, false);
                 sp += 1;
                 prev_dollar = false;
             }
@@ -3860,7 +3876,10 @@ fn slice_has_forbidden_rhs_tokens(slice: &str) -> bool {
                 let Some(top) = sp.checked_sub(1) else {
                     return true;
                 };
-                if stack.get(top).copied() != Some(kind) {
+                let Some(&(close, is_rep)) = stack.get(top) else {
+                    return true;
+                };
+                if close != kind || (is_rep && has_bang_separator(slice, cursor)) {
                     return true;
                 }
                 sp = top;
@@ -3874,13 +3893,62 @@ fn slice_has_forbidden_rhs_tokens(slice: &str) -> bool {
     sp != 0
 }
 
+/// The input scan sees only complete calls. A token tree at a template boundary
+/// may instead supply the bang in `emit $bang ()` or `$name $bang $args`.
+/// Look ahead from just after `$` without consuming the main scanner's cursor.
+fn substitution_may_join_call(
+    text: &str,
+    mut cursor: usize,
+    metas: &MetaTable<'_>,
+    after_path: bool,
+) -> bool {
+    let Some((TokenKind::Ident | TokenKind::RawIdent, s, e)) = next_non_trivia(text, &mut cursor) else {
+        return false;
+    };
+    let name = text.get(s..e).unwrap_or("");
+    if name == "crate" {
+        return false;
+    }
+    let contiguous = match metas.get(name) {
+        Some(MetaKind::MaySplice { contiguous }) => contiguous,
+        None => false,
+        Some(
+            MetaKind::AlwaysSafe
+            | MetaKind::MayEmit
+            | MetaKind::NonHeadExpr
+            | MetaKind::MatchedAttrMeta
+            | MetaKind::BareMeta,
+        ) => return false,
+    };
+    let next = next_non_trivia(text, &mut cursor);
+    after_path
+        || matches!(
+            next,
+            Some((TokenKind::OpenParen | TokenKind::OpenBrace | TokenKind::OpenBracket | TokenKind::Dollar, _, _))
+        )
+        // Removing separators can turn `emit, !, ()` into a call.
+        || (!contiguous
+            && matches!(next, Some((TokenKind::CloseParen, _, _)))
+            && matches!(next_non_trivia(text, &mut cursor), Some((TokenKind::Star | TokenKind::Plus, _, _))))
+}
+
+/// A separator can insert the bang between two otherwise inert captures:
+/// `$($t)!*` transcribes `emit, ()` as `emit!()`.
+fn has_bang_separator(text: &str, mut cursor: usize) -> bool {
+    matches!(next_non_trivia(text, &mut cursor), Some((TokenKind::Bang, _, _)))
+        && matches!(
+            next_non_trivia(text, &mut cursor),
+            Some((TokenKind::Star | TokenKind::Plus, _, _))
+        )
+}
+
 /// Checks the argument slice of a recursive self-call (`$crate::<self>!(<args>)` or
 /// `<self>!(<args>)`): to preserve the inductive invariant that `!call_input_may_emit_textual`
 /// on the outer call implies `!call_input_may_emit_textual` on the recursive self-call, `<args>`
 /// must introduce no `macro_rules`, `macro_use`, `${`, macro-call `!`, or non-inert `#[...]`.
 fn check_self_call_args(args: &str, metas: &MetaTable<'_>) -> TextualEffect {
     let mut effect = TextualEffect::Never;
-    let mut stack = [TokenKind::CloseParen; MAX_TEXTUAL_DEPTH];
+    let mut stack = [(TokenKind::CloseParen, false); MAX_TEXTUAL_DEPTH];
     let mut sp = 0usize;
     let mut cursor = 0usize;
     let mut prev_dollar = false;
@@ -3899,6 +3967,7 @@ fn check_self_call_args(args: &str, metas: &MetaTable<'_>) -> TextualEffect {
                             MetaKind::NonHeadExpr
                             | MetaKind::MatchedAttrMeta
                             | MetaKind::BareMeta
+                            | MetaKind::MaySplice { .. }
                             | MetaKind::MayEmit,
                         )
                         | None => {
@@ -3912,6 +3981,9 @@ fn check_self_call_args(args: &str, metas: &MetaTable<'_>) -> TextualEffect {
                 prev_dollar = false;
             }
             TokenKind::Dollar => {
+                if substitution_may_join_call(args, cursor, metas, prev_ident_or_group) {
+                    return TextualEffect::Always;
+                }
                 prev_dollar = true;
                 prev_ident_or_group = false;
             }
@@ -3972,7 +4044,7 @@ fn check_self_call_args(args: &str, metas: &MetaTable<'_>) -> TextualEffect {
                 let Some(slot) = stack.get_mut(sp) else {
                     return TextualEffect::Always;
                 };
-                *slot = TokenKind::CloseParen;
+                *slot = (TokenKind::CloseParen, prev_dollar);
                 sp += 1;
                 prev_dollar = false;
                 prev_ident_or_group = false;
@@ -3981,7 +4053,7 @@ fn check_self_call_args(args: &str, metas: &MetaTable<'_>) -> TextualEffect {
                 let Some(slot) = stack.get_mut(sp) else {
                     return TextualEffect::Always;
                 };
-                *slot = TokenKind::CloseBracket;
+                *slot = (TokenKind::CloseBracket, false);
                 sp += 1;
                 prev_dollar = false;
                 prev_ident_or_group = false;
@@ -3990,7 +4062,7 @@ fn check_self_call_args(args: &str, metas: &MetaTable<'_>) -> TextualEffect {
                 let Some(slot) = stack.get_mut(sp) else {
                     return TextualEffect::Always;
                 };
-                *slot = TokenKind::CloseBrace;
+                *slot = (TokenKind::CloseBrace, false);
                 sp += 1;
                 prev_dollar = false;
                 prev_ident_or_group = false;
@@ -3999,7 +4071,10 @@ fn check_self_call_args(args: &str, metas: &MetaTable<'_>) -> TextualEffect {
                 let Some(top) = sp.checked_sub(1) else {
                     return TextualEffect::Always;
                 };
-                if stack.get(top).copied() != Some(kind) {
+                let Some(&(close, is_rep)) = stack.get(top) else {
+                    return TextualEffect::Always;
+                };
+                if close != kind || (is_rep && has_bang_separator(args, cursor)) {
                     return TextualEffect::Always;
                 }
                 sp = top;
@@ -4122,7 +4197,12 @@ fn analyze_rhs(self_name: &str, metas: &MetaTable<'_>, rhs: &str) -> (TextualEff
                     RhsDelim::Group { is_rep: false, .. } | RhsDelim::BodyBrace => {
                         non_item_depth = non_item_depth.saturating_sub(1);
                     }
-                    RhsDelim::Group { is_rep: true, .. } | RhsDelim::ItemBrace => {}
+                    RhsDelim::Group { is_rep: true, .. } => {
+                        if has_bang_separator(rhs, cursor) {
+                            return (TextualEffect::Always, false);
+                        }
+                    }
+                    RhsDelim::ItemBrace => {}
                 }
                 if non_item_depth == 0 {
                     if matches!(frame, RhsDelim::ItemBrace | RhsDelim::BodyBrace)
@@ -4203,6 +4283,15 @@ fn analyze_rhs(self_name: &str, metas: &MetaTable<'_>, rhs: &str) -> (TextualEff
                 }
             }
             TokenKind::Dollar => {
+                let after_path = !matches!(path, RhsPath::None);
+                // A repetition disappears during transcription. Its first token
+                // can supply the bang just as a direct substitution can.
+                let mut peek = cursor;
+                if substitution_may_join_call(rhs, cursor, metas, after_path)
+                    || (after_path && matches!(next_non_trivia(rhs, &mut peek), Some((TokenKind::OpenParen, _, _))))
+                {
+                    return (TextualEffect::Always, false);
+                }
                 path = RhsPath::Dollar;
             }
             TokenKind::Colon => {
@@ -4234,6 +4323,7 @@ fn analyze_rhs(self_name: &str, metas: &MetaTable<'_>, rhs: &str) -> (TextualEff
                                 MetaKind::NonHeadExpr
                                 | MetaKind::MatchedAttrMeta
                                 | MetaKind::BareMeta
+                                | MetaKind::MaySplice { .. }
                                 | MetaKind::MayEmit,
                             )
                             | None => {
@@ -4339,6 +4429,14 @@ fn analyze_rhs(self_name: &str, metas: &MetaTable<'_>, rhs: &str) -> (TextualEff
                 if matches!(path, RhsPath::Other) =>
             {
                 // Keep `RhsPath::Other` across repetition operators so `$($m)+!()` is caught.
+                // A repeated sequence ending in `!` can also acquire its group here.
+                let mut peek = cursor;
+                if matches!(
+                    next_non_trivia(rhs, &mut peek),
+                    Some((TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace, _, _))
+                ) {
+                    return (TextualEffect::Always, false);
+                }
             }
             _ => {
                 path = RhsPath::None;
@@ -4552,6 +4650,100 @@ pub fn call_input_may_emit_textual(input: &str) -> bool {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn subexpression_braces_keep_statement_gates_until_the_semicolon() {
+        let heap = blaze_own::testing::heap();
+        let text = "fn f() {
+            #[cfg(any())] let _ = { 0 } + { impl S { fn leaked() {} } 0 };
+            #[cfg(b)] n + { 0 } + m!{} + { struct B; 0 };
+            #[cfg(c)] { struct C; } #[cfg(d)] { struct D; }
+            #[cfg(e)] if c { struct E; } struct S;
+            { struct Ungated; }
+        }";
+        let out = with alloc = heap.alloc() { super::scan(text) };
+        assert_eq!(out.end, super::NestedEnd::Whole);
+        assert_eq!(out.items.len(), 7);
+        let gate = |i: usize| out.blocks[out.items[i].block as usize].attrs.of(text);
+        assert_eq!(out.items[0].kind, super::NestedKind::Impl);
+        assert_eq!(gate(0), "#[cfg(any())]");
+        assert_eq!(gate(1), "#[cfg(b)]");
+        assert_eq!(gate(2), "#[cfg(c)]");
+        assert_eq!(gate(3), "#[cfg(d)]");
+        assert_eq!(gate(4), "#[cfg(e)]");
+        assert_eq!(out.items[5].range.of(text), "struct S;");
+        assert_eq!(gate(6), "");
+    }
+
+    #[test]
+    fn raw_declaration_names_do_not_act_as_keywords() {
+        let heap = blaze_own::testing::heap();
+        let text = "fn f() { union r#type { x: u32 } const r#fn: u32 = 1;
+            static r#move: u32 = 1; r#union!{} r#const!{} r#static!{} }";
+        let out = with alloc = heap.alloc() { super::scan(text) };
+        assert_eq!(out.end, super::NestedEnd::Whole);
+        assert_eq!(out.items.len(), 3);
+        assert_eq!(out.items[0].kind, super::NestedKind::Union);
+        assert_eq!(out.items[1].kind, super::NestedKind::Const);
+        assert_eq!(out.items[2].kind, super::NestedKind::Static);
+        assert_eq!(out.calls.len(), 3);
+    }
+
+    #[test]
+    fn keyword_before_never_type_does_not_start_a_type_macro() {
+        let heap = blaze_own::testing::heap();
+        let text = "fn outer() {
+            fn f() -> &mut ! { loop {} } struct S;
+            fn g() -> *const ! { loop {} } struct G;
+            fn h() -> r#mut!{} { loop {} } struct H;
+        }";
+        let out = with alloc = heap.alloc() { super::scan(text) };
+        assert_eq!(out.end, super::NestedEnd::Whole);
+        assert_eq!(out.items.len(), 6);
+        assert_eq!(out.items[0].range.of(text), "fn f() -> &mut ! { loop {} }");
+        assert_eq!(out.items[1].range.of(text), "struct S;");
+        assert_eq!(out.items[2].range.of(text), "fn g() -> *const ! { loop {} }");
+        assert_eq!(out.items[3].range.of(text), "struct G;");
+        assert_eq!(out.items[4].range.of(text), "fn h() -> r#mut!{} { loop {} }");
+        assert_eq!(out.items[5].range.of(text), "struct H;");
+    }
+
+    #[test]
+    fn move_blocks_leave_a_fresh_statement() {
+        let heap = blaze_own::testing::heap();
+        let text = "fn outer() {
+            async move {} struct A;
+            gen move {} struct B;
+            async gen move {} struct C;
+        }";
+        let out = with alloc = heap.alloc() { super::scan(text) };
+        assert_eq!(out.end, super::NestedEnd::Whole);
+        assert_eq!(out.items.len(), 3);
+        assert_eq!(out.items[0].range.of(text), "struct A;");
+        assert_eq!(out.items[1].range.of(text), "struct B;");
+        assert_eq!(out.items[2].range.of(text), "struct C;");
+    }
+
+    #[test]
+    fn braced_type_macros_belong_to_the_item_header() {
+        let heap = blaze_own::testing::heap();
+        let text = "fn f() {
+            impl ty!{} { fn x() {} }
+            fn g() -> m::ty! /* gap */ {} { S }
+            trait T: ty!{} { fn y(); }
+            fn diverge() -> ! { loop {} }
+            struct S;
+        }";
+        let out = with alloc = heap.alloc() { super::scan(text) };
+        assert_eq!(out.end, super::NestedEnd::Whole);
+        assert_eq!(out.items.len(), 5);
+        assert_eq!(out.items[0].range.of(text), "impl ty!{} { fn x() {} }");
+        assert_eq!(out.items[1].range.of(text), "fn g() -> m::ty! /* gap */ {} { S }");
+        assert_eq!(out.items[2].range.of(text), "trait T: ty!{} { fn y(); }");
+        assert_eq!(super::trait_head(out.items[2].range.of(text)), "trait T: ty!{}");
+        assert_eq!(out.items[3].range.of(text), "fn diverge() -> ! { loop {} }");
+        assert_eq!(out.items[4].range.of(text), "struct S;");
+    }
+
+    #[test]
     fn statement_and_arm_resets_preserve_enclosing_block() {
         let heap = blaze_own::testing::heap();
         let text = "fn f() { a(); g([first!()]); match x { A => 0, B => g(second!()), } }";
@@ -4562,6 +4754,77 @@ mod tests {
         assert_eq!(out.calls[0].block, 0);
         assert_eq!(out.blocks[1].parent, Some(0));
         assert_eq!(out.calls[1].block, 1);
+    }
+
+    #[test]
+    fn cfg_attr_keeps_the_newline_ending_a_predicate_comment() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let text = "#[cfg_attr(all() // explanation\n    , cfg(any()))]";
+        let range = super::Range { start: 0, end: u32::try_from(text.len()).unwrap() };
+        let mut emitted = crate::scratch::string(alloc);
+        super::for_each_cfg_attr(text, range, alloc, |piece| with alloc = alloc {
+            match piece {
+                super::CfgEmit::Lit(s) => emitted.push_str(s),
+                super::CfgEmit::Src(r) => emitted.push_str(r.of(text)),
+            }
+        });
+        assert_eq!(emitted.as_str(), "#[cfg_attr(all() // explanation\n    , cfg(any()))]\n");
+    }
+
+    #[test]
+    fn nested_gate_hash_feeds_shared_predicates_once() {
+        let heap = blaze_own::testing::heap();
+        let text = "#[cfg_attr(outer, cfg_attr(inner, cfg(a), cfg(b)), cfg(c))]";
+        let range = super::Range { start: 0, end: super::offset(text.len()) };
+        let mut outer = 0;
+        let mut inner = 0;
+        let mut leaves = 0;
+        let gated = with alloc = heap.alloc() {
+            super::feed_cfg_attrs(text, range, &mut |part| {
+                if part == b"outer" {
+                    outer += 1;
+                } else if part == b"inner" {
+                    inner += 1;
+                } else if part == b"a" || part == b"b" || part == b"c" {
+                    leaves += 1;
+                }
+            })
+        };
+        assert!(gated);
+        assert_eq!((outer, inner, leaves), (1, 1, 3));
+    }
+
+    #[test]
+    fn unwritten_locals_feed_fixed_size_inherited_gates() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let shape = |text: &str| {
+            let mut bytes = crate::scratch::vector::<u8>(alloc);
+            let whole = with alloc = alloc {
+                super::digest_body_blocks(text, &mut |part| {
+                    with alloc = alloc { bytes.extend_from_slice(part) }
+                })
+            };
+            assert!(!whole);
+            bytes
+        };
+        let short = shape("fn f() { #[cfg(a)] { fn x() {} fn y() {} } }");
+        let deep = shape(
+            "fn f() { #[cfg(a)] { #[cfg_attr(b, cfg_attr(c, cfg(long_name)))] { fn x() {} fn y() {} } } }",
+        );
+        let changed = shape(
+            "fn f() { #[cfg(d)] { #[cfg_attr(b, cfg_attr(c, cfg(long_name)))] { fn x() {} fn y() {} } } }",
+        );
+        let inner_changed = shape(
+            "fn f() { #[cfg(a)] { #[cfg_attr(b, cfg_attr(d, cfg(long_name)))] { fn x() {} fn y() {} } } }",
+        );
+        let inert = shape("fn f() { #[cfg(a)] { { fn x() {} fn y() {} } } }");
+        assert_eq!(short.len(), deep.len());
+        assert_ne!(&short[..], &deep[..]);
+        assert_ne!(&deep[..], &changed[..]);
+        assert_ne!(&deep[..], &inner_changed[..]);
+        assert_eq!(&short[..], &inert[..]);
     }
 
     #[test]
@@ -4750,5 +5013,47 @@ mod tests {
         assert_eq!(slice_of(with_lit_call.attrs), "#[cfg(feature = \"field_c\")]");
         let after_with_lit = call_by_name("after_with_lit").expect("after_with_lit");
         assert_eq!(slice_of(after_with_lit.attrs), "");
+    }
+
+    #[test]
+    fn bang_separators_can_assemble_calls_from_inert_input() {
+        use super::{TextualEffect, call_input_may_emit_textual, textual_effect_rules_for};
+
+        assert!(!call_input_may_emit_textual("emit, ()"));
+        for rules in [
+            "($($t:tt),*) => { $($t)!*; }",
+            "($($t:tt),+) => { wrap!($($t) ! /* gap */ +); }",
+            "($($t:tt),*) => { $crate::wrap!($($t)!*); }",
+            "($($t:tt),*) => { fn f() { $($t)!*; } }",
+        ] {
+            assert_eq!(textual_effect_rules_for("wrap", rules, false).0, TextualEffect::Always);
+        }
+        assert!(super::slice_has_forbidden_rhs_tokens("($($t)!*)"));
+        assert_eq!(
+            textual_effect_rules_for("wrap", "() => { wrap!(!*ptr); }", false).0,
+            TextualEffect::Never
+        );
+    }
+
+    #[test]
+    fn textual_calls_can_cross_substitution_boundaries() {
+        use super::{
+            TextualEffect, call_input_may_emit_textual, textual_effect_macro2, textual_effect_rules_for,
+        };
+
+        assert!(!call_input_may_emit_textual("!"));
+        for rules in [
+            "($bang:tt) => { emit $bang (); }",
+            "($bang:tt) => { crate::emit /* gap */ $bang []; }",
+            "($name:ident, $bang:tt, $args:tt) => { $name $bang $args; }",
+            "($($bang:tt)?) => { emit $($bang)? {} }",
+            "($($t:tt),*) => { $($t)* }",
+            "($bang:tt) => { wrap!(emit $bang ()); }",
+        ] {
+            assert_eq!(textual_effect_rules_for("wrap", rules, false).0, TextualEffect::Always);
+        }
+        assert_eq!(textual_effect_macro2(Some("$bang:tt"), "$bang ()"), TextualEffect::Always);
+        assert_eq!(textual_effect_macro2(Some("$($t:tt)*"), "$($t)*"), TextualEffect::IfInputMay);
+        assert_eq!(textual_effect_macro2(Some("$n:ident"), "fn $n() {}"), TextualEffect::Never);
     }
 }
