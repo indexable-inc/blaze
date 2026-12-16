@@ -1,0 +1,18 @@
+{
+  "crate": "edition",
+  "status": "clean",
+  "wave": 3,
+  "last_pr": 3952,
+  "fixed": [],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Minimal #![no_std] #![forbid(unsafe_code)] #![blaze::sans_io] core defining Edition, BlazeEdition, VerificationEnabled, and source-path checks shared by parser, syntax, and downstream front-end crates."
+  },
+  "conclusions": [
+    "Audited in Wave-2 (#3927 H32) and Wave-3 cross-crate tuple (#3952 H93): zero concrete P0/P1 defects found in crates/edition/src/lib.rs.",
+    "Edition ordering, numeric conversions, Display/FromStr, manifest mappings (2015, 2018, 2021, 2024, blaze-2026.11 -> Edition2024, Blaze2027 -> Edition2024), and VerificationEnabled gates agree 100% with parser, blaze-lex, and rustc_lexer (#3952).",
+    "Downstream follow-ups noted during tuple audit (outside H93 scope): crates/blaze-cli/src/print.rs (FileTokens::item_range + fixed 4-slot edition table sizing), crates/blaze-zir/src/{split,chunk_split}.rs (edition-aware skip_body_with), and crates/blaze-zir/src/body/fmt.rs (nested f-string/raw-regex interpolation scanning)."
+  ]
+}

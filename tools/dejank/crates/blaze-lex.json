@@ -1,8 +1,8 @@
 {
   "crate": "blaze-lex",
-  "status": "dirty",
-  "wave": 1,
-  "last_pr": 3869,
+  "status": "clean",
+  "wave": 3,
+  "last_pr": 3952,
   "fixed": [
     {
       "pr": 3869,
@@ -14,24 +14,49 @@
         "crates/blaze-lex/src/skip.rs",
         "crates/blaze-lex/src/tests.rs"
       ]
-    }
-  ],
-  "open": [
+    },
     {
+      "pr": 3927,
+      "lane": "H32",
       "severity": "P1",
-      "summary": "Wave-2 parser/lex/edition de-jank audit (H32)",
+      "summary": "Wave-2 deep de-jank across blaze-lex opaque scanner, edition-aware body skipper, and bracket monoid",
+      "mechanism": "Added bounded iterative opaque scanning for nested f-strings and raw regex literals in opaque.rs; introduced edition-aware SkipOptions (f_strings, regex_literals, c_strings) and skip_body_with; fixed operator-preceded f-strings and pre-2021 c\"/cr\"/cr# splitting; replaced BracketStack depth-65 O(N^2) prefix replay with a bounded 4,096-level O(N) stack plus checked scan_brackets_checked and checked_combine/checked_apply_depth on StackMonoid.",
       "files": [
-        "crates/blaze-lex/src/"
-      ],
-      "blocked_by": null
+        "crates/blaze-lex/src/lib.rs",
+        "crates/blaze-lex/src/monoid.rs",
+        "crates/blaze-lex/src/opaque.rs",
+        "crates/blaze-lex/src/skip.rs",
+        "crates/blaze-lex/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 3952,
+      "lane": "H93",
+      "severity": "P1",
+      "summary": "Align blaze-lex skipper and opaque scanner with parser edition/prefix recovery and remove Stage-0/wildcard jank",
+      "mechanism": "Aligned SkipOptions / skip_body_with in skip.rs and expression scanning in opaque.rs (byte-identical with parser/src/lexed_str/opaque.rs) with parser's Edition-2024 guarded-string (#\", ##) reserved-prefix recovery, k#ident forced-keyword tail exposure, and pre-2021 'r#ident raw-lifetime splitting; removed remaining Stage-0 let-chains and finite-enum wildcards across classify.rs, cpu.rs, monoid.rs, and tests.rs.",
+      "files": [
+        "crates/blaze-lex/src/classify.rs",
+        "crates/blaze-lex/src/cpu.rs",
+        "crates/blaze-lex/src/monoid.rs",
+        "crates/blaze-lex/src/opaque.rs",
+        "crates/blaze-lex/src/skip.rs",
+        "crates/blaze-lex/src/tests.rs"
+      ]
     }
   ],
+  "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Wave-2 audit active in H32."
+    "notes": "Canonical #![no_std] SIMD lexer, body skipper, bracket monoid, and Keiser-Lemire UTF-8 validator; clean across Waves 1-3 (#3869, #3927, #3952)."
   },
   "conclusions": [
-    "Lexer skip seam bug resolved with tests in H2 (#3869)."
+    "blaze-lex scalar and SIMD tokenization matches vendored rustc_lexer across token kinds, Unicode identifiers, comments, strings, lifetimes, and frontmatter within u32 token-length bounds (#3952).",
+    "crates/blaze-lex/src/opaque.rs and crates/parser/src/lexed_str/opaque.rs are verified byte-identical after syncing forced-keyword and guarded-prefix interpolation recovery (#3952).",
+    "Downstream follow-up (outside H93 scope): thread crate edition into blaze_lex::skip_body_with (SkipOptions) in crates/blaze-zir/src/split.rs and crates/blaze-zir/src/chunk_split.rs instead of edition-unaware skip_body.",
+    "Downstream follow-up (outside H93 scope): update crates/blaze-zir/src/body/fmt.rs interpolation scanning to handle nested f\"...\" and raw re#\"...\"# opaque tokens matching blaze-lex/opaque.rs.",
+    "Downstream follow-up (outside H93 scope): migrate crates/blaze-cli/src/print.rs to bounded FileTokens::item_range (#3927) and audit fixed edition table sizing.",
+    "Zero open P0/P1 defects remain inside blaze-lex after Wave-3 cross-crate tuple audit (#3952)."
   ]
 }
