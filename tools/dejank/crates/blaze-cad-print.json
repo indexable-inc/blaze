@@ -1,0 +1,54 @@
+{
+  "crate": "blaze-cad-print",
+  "status": "clean",
+  "wave": 1,
+  "last_pr": 3916,
+  "fixed": [
+    {
+      "pr": 3916,
+      "lane": "H53",
+      "severity": "P1",
+      "summary": "Replace quadratic wall-thickness, clearance, and bridge-anchor DFM scans with shared BVH and balanced spatial trees",
+      "mechanism": "Built a shared median-partitioned triangle BVH with stackless traversal for wall-thickness and clearance queries, excluded source faces by identity with scale-relative ray guards, and used balanced spatial trees for bridge-anchor queries.",
+      "files": [
+        "crates/blaze-cad-print/src/dfm.rs"
+      ]
+    },
+    {
+      "pr": 3916,
+      "lane": "H53",
+      "severity": "P1",
+      "summary": "Validate mesh proof identity, build-plate contact, AMS spans/roles, checked sizing, heatmap budgets, orientation objectives, and printer profiles",
+      "mechanism": "Required matching mesh-column identities for verification proofs, fixed build-plate contact checks against the actual plate plane (rejecting below-plate faces), checked adjacency/pair/layer/AMS/framebuffer arithmetic, rejected excess AMS roles and merged overlapping spans, enforced heatmap wall-sample budgets with shared DFM severity thresholds, validated orientation weights/nonfinite scores, and validated custom printer/material profiles.",
+      "files": [
+        "crates/blaze-cad-print/src/dfm.rs",
+        "crates/blaze-cad-print/src/heatmap.rs",
+        "crates/blaze-cad-print/src/orient.rs",
+        "crates/blaze-cad-print/src/profiles.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P2",
+      "summary": "Centroid wall sampling can miss localized thinning; coincident geometry can defeat BVH pruning; bounding-box exclusion checks can over-report; orientation search remains heuristic",
+      "files": [
+        "crates/blaze-cad-print/src/dfm.rs",
+        "crates/blaze-cad-print/src/orient.rs"
+      ],
+      "blocked_by": null
+    }
+  ],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [
+      "crates/blaze-cad-print/src/dfm.rs"
+    ],
+    "notes": "DFM analysis, printer profiles, orientation, and severity heatmaps share geometry and severity semantics; DFM BVH/adjacency/bridge helpers can split internally."
+  },
+  "conclusions": [
+    "Wall-thickness, clearance, and bridge checks use shared spatial acceleration over validated mesh columns (#3916).",
+    "Aggregate DFM and heatmap wall severity share identical thresholds, and nonzero heatmap sample budgets fail explicitly when exceeded (#3916).",
+    "Preserves #![no_std] and #![forbid(unsafe_code)]; zero open P0/P1 issues remain after static audit and adversarial diff review (#3916)."
+  ]
+}

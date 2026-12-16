@@ -1,0 +1,76 @@
+{
+  "crate": "blaze-cad-field",
+  "status": "clean",
+  "wave": 1,
+  "last_pr": 3916,
+  "fixed": [
+    {
+      "pr": 3916,
+      "lane": "H53",
+      "severity": "P0",
+      "summary": "Prevent overflowing grid dimension products from authorizing out-of-bounds SDF grid indexing",
+      "mechanism": "Added checked dimension products, cumulative range checks, and shared grid-axis validation across graph construction and tape decoding before indexing or allocating voxel data.",
+      "files": [
+        "crates/blaze-cad-field/src/graph.rs",
+        "crates/blaze-cad-field/src/tape.rs"
+      ]
+    },
+    {
+      "pr": 3916,
+      "lane": "H53",
+      "severity": "P1",
+      "summary": "Validate tape table bounds, checked pool/profile/mech/font3d sizing, and nonfinite folding/eval/NURBS/ray-march arithmetic",
+      "mechanism": "Validated complete encoded tape sizes and disjoint table ranges, checked u32 offset growth and row budgets with rollback on failed interning, guarded constant folding, superellipsoid exponent overflow, gradient/sqrt/atan2 singularities, grid endpoint interpolation and interval containment, NURBS knot/weight normalization, ray advancement progress, and added checked scalar/batch/inspection error propagation.",
+      "files": [
+        "crates/blaze-cad-field/src/error.rs",
+        "crates/blaze-cad-field/src/eval.rs",
+        "crates/blaze-cad-field/src/font3d.rs",
+        "crates/blaze-cad-field/src/graph.rs",
+        "crates/blaze-cad-field/src/inspect.rs",
+        "crates/blaze-cad-field/src/level.rs",
+        "crates/blaze-cad-field/src/lib.rs",
+        "crates/blaze-cad-field/src/lower.rs",
+        "crates/blaze-cad-field/src/mech.rs",
+        "crates/blaze-cad-field/src/nurbs.rs",
+        "crates/blaze-cad-field/src/placement.rs",
+        "crates/blaze-cad-field/src/profile.rs",
+        "crates/blaze-cad-field/src/tape.rs",
+        "crates/blaze-cad-field/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 3916,
+      "lane": "H53",
+      "severity": "P1",
+      "summary": "Eliminate quadratic NURBS batch re-validation and guided-loft spline span scans",
+      "mechanism": "Validated NURBS layout once per sampling batch with binary knot-span lookup, and restricted guided-loft range traversal via binary partitioning over sorted spline spans.",
+      "files": [
+        "crates/blaze-cad-field/src/nurbs.rs",
+        "crates/blaze-cad-field/src/graph.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P2",
+      "summary": "Legacy scalar evaluators retain IEEE float behavior for compatibility (try_eval_point/try_eval_grad added); handles do not carry graph-instance identity",
+      "files": [
+        "crates/blaze-cad-field/src/eval.rs",
+        "crates/blaze-cad-field/src/graph.rs"
+      ],
+      "blocked_by": null
+    }
+  ],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [
+      "crates/blaze-cad-field/src/graph.rs"
+    ],
+    "notes": "Graph construction, tape compilation, and SDF/interval evaluation share field semantics; guided-loft and spline helpers can split internally."
+  },
+  "conclusions": [
+    "Grid dimensions, tape tables, and stored ranges are validated with checked arithmetic before indexing (#3916).",
+    "NURBS basis evaluation stays within validated knot/control bounds with O(log N) span lookup; empty-solid +inf remains intentional (#3916).",
+    "Preserves #![no_std] and public evaluator signatures; zero open P0/P1 issues remain after static audit and adversarial diff review (#3916)."
+  ]
+}

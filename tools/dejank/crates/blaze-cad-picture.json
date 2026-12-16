@@ -1,0 +1,54 @@
+{
+  "crate": "blaze-cad-picture",
+  "status": "clean",
+  "wave": 1,
+  "last_pr": 3916,
+  "fixed": [
+    {
+      "pr": 3916,
+      "lane": "H53",
+      "severity": "P1",
+      "summary": "Prevent framebuffer/depth/G-buffer/texture OOB and overflow, BVH depth blowup, unbounded bounce recursion, and NaN/subnormal ray math",
+      "mechanism": "Centralized pixel/RGBA/depth addressability validation, validated HDR/depth/G-buffer/texture backing lengths before indexing, saturated tile endpoints and step budgets, divided slab distances directly to avoid subnormal reciprocal NaNs, bounded BVH handles with median fallback on deep SAH splits, capped reflection/refraction recursion at 8 bounces, validated singular transforms, barycentrics, shading/camera inputs, and procedural lattice coordinates, cached grid column widths in compare.rs, and removed all finite-enum wildcards.",
+      "files": [
+        "crates/blaze-cad-picture/src/compare.rs",
+        "crates/blaze-cad-picture/src/lib.rs",
+        "crates/blaze-cad-picture/src/mesh.rs",
+        "crates/blaze-cad-picture/src/quad.rs",
+        "crates/blaze-cad-picture/src/shade.rs",
+        "crates/blaze-cad-picture/src/tests.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P2",
+      "summary": "Coincident triangle bounds can still cause linear BVH traversal per ray; SDF PBR shading retains Studio substitution; lib.rs:1112 ignores an evaluation result",
+      "files": [
+        "crates/blaze-cad-picture/src/mesh.rs",
+        "crates/blaze-cad-picture/src/lib.rs"
+      ],
+      "blocked_by": null
+    },
+    {
+      "severity": "P3",
+      "summary": "Direct Camera::ray_at callers must supply finite coordinates",
+      "files": [
+        "crates/blaze-cad-picture/src/lib.rs"
+      ],
+      "blocked_by": null
+    }
+  ],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [
+      "crates/blaze-cad-picture/src/mesh.rs"
+    ],
+    "notes": "Software rendering, shading, and picture composition belong together; mesh BVH construction/traversal can split into an internal submodule."
+  },
+  "conclusions": [
+    "Frame validation proves RGBA and depth indexing fits without overflow; BVH depth and secondary ray bounces are explicitly bounded (#3916).",
+    "All finite-enum tuple wildcards and allow attributes were removed; preserves #![no_std] (#3916).",
+    "Zero open P0/P1 issues remain after static audit and adversarial diff review (#3916)."
+  ]
+}

@@ -1,0 +1,90 @@
+{
+  "crate": "blaze-cad-mesh",
+  "status": "clean",
+  "wave": 1,
+  "last_pr": 3916,
+  "fixed": [
+    {
+      "pr": 3916,
+      "lane": "H53",
+      "severity": "P0",
+      "summary": "Bind mesh verification proofs directly to immutable owned mesh storage",
+      "mechanism": "Bound verification state directly to owned immutable mesh columns across mesh, check, contour, and simplify so replacing a mesh cannot retain a forged or stale verification proof.",
+      "files": [
+        "crates/blaze-cad-mesh/src/check.rs",
+        "crates/blaze-cad-mesh/src/contour.rs",
+        "crates/blaze-cad-mesh/src/mesh.rs",
+        "crates/blaze-cad-mesh/src/simplify.rs"
+      ]
+    },
+    {
+      "pr": 3916,
+      "lane": "H53",
+      "severity": "P1",
+      "summary": "Validate mesh attributes, checked grid/octree/QEM/UV/weld/hull arithmetic, and nonfinite geometry across meshing pipeline",
+      "mechanism": "Validated finite vertex positions/normals/tangents/UVs on construction, guarded component/total volume division, added checked octree/EDT/QEM/weld/UV/hull/quantization/LOD arithmetic and representability bounds, stabilized crossing interpolation, shared a scale-normalized tangent kernel, validated hull horizon cycles and decomposition split progress, and bumped CONTOUR_SCHEMA to 3 for feature-aware cache identity.",
+      "files": [
+        "crates/blaze-cad-mesh/src/bake.rs",
+        "crates/blaze-cad-mesh/src/canon.rs",
+        "crates/blaze-cad-mesh/src/check.rs",
+        "crates/blaze-cad-mesh/src/cluster.rs",
+        "crates/blaze-cad-mesh/src/contour.rs",
+        "crates/blaze-cad-mesh/src/decompose.rs",
+        "crates/blaze-cad-mesh/src/digest.rs",
+        "crates/blaze-cad-mesh/src/feature.rs",
+        "crates/blaze-cad-mesh/src/geom.rs",
+        "crates/blaze-cad-mesh/src/hull.rs",
+        "crates/blaze-cad-mesh/src/lod.rs",
+        "crates/blaze-cad-mesh/src/measure.rs",
+        "crates/blaze-cad-mesh/src/mesh.rs",
+        "crates/blaze-cad-mesh/src/quant.rs",
+        "crates/blaze-cad-mesh/src/shade.rs",
+        "crates/blaze-cad-mesh/src/simplify.rs",
+        "crates/blaze-cad-mesh/src/tests.rs",
+        "crates/blaze-cad-mesh/src/uv.rs",
+        "crates/blaze-cad-mesh/src/uv_project.rs",
+        "crates/blaze-cad-mesh/src/weld.rs"
+      ]
+    },
+    {
+      "pr": 3916,
+      "lane": "H53",
+      "severity": "P1",
+      "summary": "Eliminate quadratic piece-cache, feature-zone, QEM star, hull redistribution, clustering, and surface-bake dilation scans",
+      "mechanism": "Replaced sorted piece-cache insertion with bounded B-tree storage, added median BVH and sorted duplicate detection in contouring, bounded QEM star traversal with O(1) dead-corner unlinking, added indexed horizon linking and spatial hierarchies in hull/decompose, used packed live adjacency with bounded candidate windows in clustering, and replaced full-image bake dilation with a linear wavefront.",
+      "files": [
+        "crates/blaze-cad-mesh/src/bake.rs",
+        "crates/blaze-cad-mesh/src/cluster.rs",
+        "crates/blaze-cad-mesh/src/contour.rs",
+        "crates/blaze-cad-mesh/src/decompose.rs",
+        "crates/blaze-cad-mesh/src/hull.rs",
+        "crates/blaze-cad-mesh/src/simplify.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P2",
+      "summary": "Adversarial Quickhull inputs and heavily overlapping bounds retain quadratic worst cases; box UV projection is not injective on overlapping faces; legacy infallible accessors retain documented preconditions (checked alternatives provided)",
+      "files": [
+        "crates/blaze-cad-mesh/src/hull.rs",
+        "crates/blaze-cad-mesh/src/uv_project.rs",
+        "crates/blaze-cad-mesh/src/mesh.rs"
+      ],
+      "blocked_by": null
+    }
+  ],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [
+      "crates/blaze-cad-mesh/src/contour.rs",
+      "crates/blaze-cad-mesh/src/simplify.rs"
+    ],
+    "notes": "Mesh algorithms share indexed geometry, allocation, and verification proof invariants; large files can be modularized internally."
+  },
+  "conclusions": [
+    "Mesh construction enforces finite attributes and index bounds; verification proofs are bound to owned immutable meshes (#3916).",
+    "Checked grid/octree/buffer arithmetic precedes allocation and narrowing; spatial indexes and wavefronts eliminate repeated quadratic scans (#3916).",
+    "Preserves #![no_std]; zero open P0/P1 issues remain after static audit and adversarial diff review (#3916)."
+  ]
+}

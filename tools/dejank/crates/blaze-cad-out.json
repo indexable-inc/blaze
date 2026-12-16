@@ -1,0 +1,77 @@
+{
+  "crate": "blaze-cad-out",
+  "status": "clean",
+  "wave": 1,
+  "last_pr": 3916,
+  "fixed": [
+    {
+      "pr": 3916,
+      "lane": "H53",
+      "severity": "P1",
+      "summary": "Harden GLB/STL/JSON readers and PNG/GLB/STEP/SVG/OBJ/3MF/Flecs/blueprint/summary writers against OOB, integer overflow, amplification, and degenerate geometry",
+      "mechanism": "Added checked chunk/accessor/pixel/stride/count arithmetic, cumulative decoded mesh and image memory budgets in glb_read, forest-ownership and affine/quaternion/LOD validation, preflight BIN/JSON size enforcement and socket scale preservation in glb, two-row swappable PNG filter scratch, single-root JSON enforcement, binary STL detection hardening, rounded-facet winding validation in stl, and derived geometry/mass/escaping validation across step, svg, blueprint, flecs, and summary.",
+      "files": [
+        "crates/blaze-cad-out/src/blueprint.rs",
+        "crates/blaze-cad-out/src/flecs.rs",
+        "crates/blaze-cad-out/src/glb.rs",
+        "crates/blaze-cad-out/src/glb_read.rs",
+        "crates/blaze-cad-out/src/json.rs",
+        "crates/blaze-cad-out/src/obj.rs",
+        "crates/blaze-cad-out/src/png.rs",
+        "crates/blaze-cad-out/src/sink.rs",
+        "crates/blaze-cad-out/src/step.rs",
+        "crates/blaze-cad-out/src/stl.rs",
+        "crates/blaze-cad-out/src/stl_read.rs",
+        "crates/blaze-cad-out/src/summary.rs",
+        "crates/blaze-cad-out/src/svg.rs",
+        "crates/blaze-cad-out/src/tests.rs",
+        "crates/blaze-cad-out/src/threemf.rs"
+      ]
+    },
+    {
+      "pr": 3916,
+      "lane": "H53",
+      "severity": "P1",
+      "summary": "Eliminate quadratic 3MF palette, OBJ name-interning, and Flecs indentation cliffs",
+      "mechanism": "Replaced quadratic 3MF palette lookup with sorted deduplicated lookup, streamed OBJ triangle fans with ordered maps for identifier interning, and bounded Flecs indentation formatting.",
+      "files": [
+        "crates/blaze-cad-out/src/threemf.rs",
+        "crates/blaze-cad-out/src/obj.rs",
+        "crates/blaze-cad-out/src/flecs.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P2",
+      "summary": "Embedded PNG/JPEG export validates signatures without full decode; quantized tangent correction under nonuniform scale is incomplete; text exporters build intermediate buffers before final byte caps",
+      "files": [
+        "crates/blaze-cad-out/src/glb.rs",
+        "crates/blaze-cad-out/src/obj.rs",
+        "crates/blaze-cad-out/src/step.rs"
+      ],
+      "blocked_by": null
+    },
+    {
+      "severity": "P3",
+      "summary": "Sanitized export identifiers can collide",
+      "files": [
+        "crates/blaze-cad-out/src/obj.rs"
+      ],
+      "blocked_by": null
+    }
+  ],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [
+      "crates/blaze-cad-out/src/glb_read.rs",
+      "crates/blaze-cad-out/src/glb.rs"
+    ],
+    "notes": "Import/export format codecs share scene and sink abstractions; GLB JSON/binary layout can split internally."
+  },
+  "conclusions": [
+    "GLB/STL/PNG readers and writers enforce checked bounds, cumulative decode budgets, and forest/transform validity (#3916).",
+    "Long chains of valid rotations in GLB no longer falsely trip transform overflow checks; rounded STL facets verify emitted winding (#3916).",
+    "Preserves #![no_std] and public function signatures; zero open P0/P1 issues remain after static audit and adversarial diff review (#3916)."
+  ]
+}

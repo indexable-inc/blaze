@@ -1,0 +1,58 @@
+{
+  "crate": "blaze-cad-poly",
+  "status": "clean",
+  "wave": 1,
+  "last_pr": 3916,
+  "fixed": [
+    {
+      "pr": 3916,
+      "lane": "H53",
+      "severity": "P1",
+      "summary": "Eliminate quadratic boolean classification/welding and cubic ear-clipping cliffs; bound selector DAG evaluation",
+      "mechanism": "Replaced full opposing-mesh winding scans with BVH-filtered signed ray crossings and deterministic shared-edge ownership, deduplicated corners with spatial queries for planar welding, maintained blocker counts in ear clipping with typed PolyError failures instead of fabricated fallback triangulations, and added a shared evaluation budget to prevent exponential selector DAG expansion.",
+      "files": [
+        "crates/blaze-cad-poly/src/boolean.rs",
+        "crates/blaze-cad-poly/src/selector.rs",
+        "crates/blaze-cad-poly/src/vec3.rs"
+      ]
+    },
+    {
+      "pr": 3916,
+      "lane": "H53",
+      "severity": "P1",
+      "summary": "Validate adjacency provenance, manifold connectivity, bevel/inset/cut/subdiv bounds, lattice Jacobian positivity, and vector rescaling",
+      "mechanism": "Verified halfedge slots, endpoints, and complete coverage against the owning mesh, used corner-level union-find for manifold fan checks, preflighted subdivision/bevel/primitive counts, rejected incomplete T-junction resolution, nonmanifold boolean outputs, singular miters, reversed insets, and invalid plane cuts, certified all 27 determinant Bernstein coefficients for lattice positivity, and rescaled extreme vectors before normalization.",
+      "files": [
+        "crates/blaze-cad-poly/src/boolean.rs",
+        "crates/blaze-cad-poly/src/mesh.rs",
+        "crates/blaze-cad-poly/src/ops.rs",
+        "crates/blaze-cad-poly/src/vec3.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P2",
+      "summary": "Dense overlapping cutters, hole assignment, and ear clipping retain quadratic worst cases; conservative Bernstein lattice certificate can reject valid mixed-sign cages",
+      "files": [
+        "crates/blaze-cad-poly/src/boolean.rs",
+        "crates/blaze-cad-poly/src/ops.rs",
+        "crates/blaze-cad-poly/src/vec3.rs"
+      ],
+      "blocked_by": null
+    }
+  ],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [
+      "crates/blaze-cad-poly/src/vec3.rs",
+      "crates/blaze-cad-poly/src/boolean.rs"
+    ],
+    "notes": "Polyhedral B-Rep topology, selectors, booleans, and modeling ops form one cohesive #![no_std] #![forbid(unsafe_code)] kernel; triangulation and spatial indexing can split internally."
+  },
+  "conclusions": [
+    "Adjacency is validated against its owning mesh before dependent operations; failed triangulation and incomplete T-junction resolution propagate PolyError (#3916).",
+    "Boolean classification and welding use spatial acceleration; lattice validation checks all 27 Bernstein Jacobian coefficients (#3916).",
+    "Zero open P0/P1 issues remain after static audit and adversarial diff review (#3916)."
+  ]
+}
