@@ -20,7 +20,8 @@
 //! in any order writes equal bytes): a 256-byte header (`BZIT`, version, then u32 fields: crate
 //! flags, edition, the count of each table, the offset of each section, the strings' length, the
 //! crate's name; at 160 the crate key, at 192 the root module, at 224 the proc-macro key); then
-//! the rows of each table, each laid out at its row type below; then the strings; then the
+//! the optional code inventory ([`CodeInventory`]) up to the first file row; then the rows
+//! of each table, each laid out at its row type below; then the strings; then the
 //! item grain section ([`grain`]: each item row's chain and piece digests, its offset in header
 //! field 37), by which an edit voids only the items it touches; then the member owners section
 //! ([`owners`]: each named member's key with its owner's row, sorted by member key, its count
@@ -115,7 +116,8 @@ const MAGIC: [u8; 4] = *b"BZIT";
 /// the same way.
 /// 22: `#[blaze::drop_with]` traits are indexed in `langs` as `"blaze_drop_with"`.
 /// 23: `#[blaze::provide]` traits are indexed in `langs` as `"blaze_provide"`.
-pub const VERSION: u32 = 23;
+/// 24: complete code identity inventory between the header and the files.
+pub const VERSION: u32 = 24;
 const KEY_TAIL: usize = 24;
 const ALIGN: usize = 16;
 const HEADER: usize = 256;
@@ -441,6 +443,131 @@ pub(crate) mod plant {
 
     pub(crate) fn is(plant: Plant) -> bool {
         PLANT.with(Cell::get) == plant
+    }
+}
+
+/// Facts needed by `code_id_of` that the finished scopes no longer distinguish.
+/// Edges are by stable crate key. Expansions are paired with their call key in
+/// the same order as the expansion rows. File bytes come from the current FileItems snapshot.
+pub struct CodeInventory<'a, 'b> {
+    pub prelude: &'a str,
+    pub injected: GuardedVec<'b, (&'a str, CrateItemKey)>,
+    pub deps: GuardedVec<'b, (&'a str, CrateItemKey)>,
+    pub aliases: GuardedVec<'b, (&'a str, &'a str)>,
+    pub expansions: GuardedVec<'b, (ContentId, ContentId)>,
+}
+
+impl<'a> CrateNames<'a> {
+    /// An incomplete solve still answers ordinary item queries, but cannot
+    /// certify a code identity. Apply this check before discarding the evidence.
+    pub fn code_inventory<'b>(&self, alloc: Alloc<'b>) -> Option<CodeInventory<'a, 'b>> {
+        use crate::resolve::{ExpandNote, MadeNote, NamesNote};
+        use blaze_surface::{ExternTarget, PathKind, Rename, UseForm};
+
+        let edges = self.code_externs.as_ref()?;
+        if !self.tree.notes.is_empty() || !self.bodies.is_empty() || self.tree.modules.first()?.key != self.root {
+            return None;
+        }
+        for module in self.tree.modules.iter() {
+            self.files.get(usize::try_from(module.file).ok()?)?;
+            self.decls.get(&module.key)?;
+            self.done.get(&module.key)?;
+        }
+        for module in self.made.values() {
+            self.outline_at(module.at)?;
+        }
+        for note in self.notes.iter() {
+            match note {
+                NamesNote::Made { note: MadeNote::CfgOff, .. }
+                | NamesNote::ExternDropped { why: crate::graph::ExternGone::BuiltInto { .. }, .. }
+                | NamesNote::Expand { note: ExpandNote::Diagnostic { .. }, .. } => {}
+                NamesNote::Made { .. } | NamesNote::ExternDropped { .. } | NamesNote::Expand { .. }
+                | NamesNote::DeclsRecord { .. } | NamesNote::Root(_) | NamesNote::Lower(_)
+                | NamesNote::PreludeImportOutsideRoot { .. } => return None,
+            }
+        }
+        let mut aliases = GuardedVec::new_in(alloc);
+        let declared = self.decls.values().map(|(_, decls)| decls.as_ref())
+            .chain(self.made.values().map(|module| module.decls.as_ref()))
+            .chain(self.expansions.values().filter_map(|expansion| expansion.decls()));
+        for decls in declared {
+            for import in decls.uses.iter() {
+                if let UseForm::Named { rename: Rename::To(alias), types_only: false } = import.leaf {
+                    if let Some(&name) = import.path.segments.last() {
+                        aliases.push((name, alias));
+                    } else {
+                        // Bare module roots cannot rename a macro.
+                        match import.path.kind {
+                            PathKind::Plain | PathKind::Abs | PathKind::Super(0) => return None,
+                            PathKind::Crate | PathKind::SelfMod | PathKind::Super(_) | PathKind::DollarCrate(_) => {}
+                        }
+                    }
+                }
+            }
+            for declaration in decls.extern_crates.iter() {
+                if let ExternTarget::Dep(name) = &declaration.target {
+                    edges.binary_search_by(|dep| dep.0.cmp(*name)).ok()?;
+                }
+            }
+        }
+        aliases.sort_unstable();
+        let mut expansions = GuardedVec::new_in(alloc);
+        for (call, expansion) in self.expansions.iter() {
+            if expansion.refusal.is_some() {
+                return None;
+            }
+            if let Some(made) = expansion.made {
+                expansions.push((call.0, crate::expansion_origins::code_identity(made)?));
+            }
+        }
+        expansions.sort_unstable();
+        let mut deps = GuardedVec::with_capacity_in(edges.len(), alloc);
+        let mut injected = GuardedVec::new_in(alloc);
+        for &(name, key, in_prelude) in edges.iter() {
+            deps.push((name, key));
+            if in_prelude {
+                injected.push((name, key));
+            }
+        }
+        Some(CodeInventory { prelude: self.implicit.prelude.module(), injected, deps, aliases, expansions })
+    }
+}
+
+// 16-byte header (prelude string, dependency and alias counts), one
+// 48-byte row per nameable extern, two strings per alias, one digest per
+// expansion. Zero bytes means the solve could not prove completeness.
+fn inventory_len(deps: usize, aliases: usize, expansions: usize) -> Option<usize> {
+    16usize.checked_add(deps.checked_mul(48)?)?
+        .checked_add(aliases.checked_mul(16)?)?
+        .checked_add(expansions.checked_mul(32)?)
+}
+
+impl<'a> CodeInventory<'a, '_> {
+    fn encode(&self, out: &mut RecordBytes<'_>, strings: &mut Strings<'_, 'a>) -> Result<(), ItemsRecordError> {
+        let (at, len) = strings.put(self.prelude)?;
+        put32(out, at);
+        put32(out, len);
+        put32(out, u32_of(self.deps.len(), "code dependencies")?);
+        put32(out, u32_of(self.aliases.len(), "code aliases")?);
+        for &(name, key) in self.deps.iter() {
+            let (at, len) = strings.put(name)?;
+            put32(out, at);
+            put32(out, len);
+            out.extend_from_slice(&key.0.0);
+            put32(out, u32::from(self.injected.binary_search_by(|d| d.0.cmp(name)).is_ok()));
+            put32(out, 0);
+        }
+        for &(name, alias) in self.aliases.iter() {
+            for s in [name, alias] {
+                let (at, len) = strings.put(s)?;
+                put32(out, at);
+                put32(out, len);
+            }
+        }
+        for &(_, digest) in self.expansions.iter() {
+            out.extend_from_slice(&digest.0);
+        }
+        Ok(())
     }
 }
 
@@ -1315,6 +1442,21 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
         }
     }
     strings.plan(names.name)?;
+    let inventory = names.code_inventory(alloc);
+    let code_len = if let Some(code) = &inventory {
+        strings.plan(code.prelude)?;
+        for &(name, _) in code.deps.iter() {
+            strings.plan(name)?;
+        }
+        for &(name, alias) in code.aliases.iter() {
+            strings.plan(name)?;
+            strings.plan(alias)?;
+        }
+        inventory_len(code.deps.len(), code.aliases.len(), code.expansions.len())
+            .ok_or(ItemsRecordError::TooBig { what: "code inventory" })?
+    } else {
+        0
+    };
     strings.materialize();
 
     // Files, by index; expansions that made a text, by call key. A file row keeps its
@@ -1830,7 +1972,7 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
     let counts = [names.files.len(), calls.len(), items.len(), owners.len(), members, impls.len(), langs.len(), macros.len(), modules.len(), atoms.len()];
     let mut sections = [file_rows, expansion_rows, item_rows, owner_rows, member_rows, impl_rows, lang_rows, macro_rows, module_rows, atom_rows];
     let mut offsets = [0usize; TABLES + 1];
-    let mut at = HEADER;
+    let mut at = HEADER.checked_add(code_len).ok_or(ItemsRecordError::TooBig { what: "code inventory" })?;
     for (i, s) in sections.iter_mut().enumerate() {
         pad(s);
         offsets[i] = at;
@@ -1891,6 +2033,9 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
     out.extend_from_slice(&names.key.0.0);
     out.extend_from_slice(&names.root.0.0);
     out.extend_from_slice(&names.proc_key.map_or([0u8; 32], |k| k.0.0));
+    if let Some(code) = &inventory {
+        code.encode(&mut out, &mut strings)?;
+    }
     for s in sections.iter() {
         out.extend_from_slice(s);
     }
@@ -3164,6 +3309,59 @@ impl<'a> ItemsRecord<'a> {
         self.counts[T_FILES]
     }
 
+    /// Read exactly the projection certified by [`CrateNames::code_inventory`].
+    /// Check all counts before allocating, even on the header-only open path.
+    pub fn code_inventory<'b>(&self, alloc: Alloc<'b>) -> Option<CodeInventory<'a, 'b>> {
+        let bytes = self.bytes.get(HEADER..self.offsets[T_FILES])?;
+        let edges = usize::try_from(le32_checked(bytes, 8)?).ok()?;
+        let renames = usize::try_from(le32_checked(bytes, 12)?).ok()?;
+        if bytes.len() != inventory_len(edges, renames, self.expansions())? {
+            return None;
+        }
+        let name_at = |at| self.str_at("code inventory", le32(bytes, at), le32(bytes, at + 4)).ok();
+        let prelude = name_at(0)?;
+        let mut deps = GuardedVec::with_capacity_in(edges, alloc);
+        let mut injected = GuardedVec::new_in(alloc);
+        let mut at = 16;
+        for _ in 0..edges {
+            let name = name_at(at)?;
+            let key = CrateItemKey(id_at(bytes, at + 8));
+            let flag = le32(bytes, at + 40);
+            if flag > 1 || le32(bytes, at + 44) != 0 {
+                return None;
+            }
+            deps.push((name, key));
+            if flag == 1 {
+                injected.push((name, key));
+            }
+            at += 48;
+        }
+        if prelude.is_empty() || deps.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
+            return None;
+        }
+        let mut aliases = GuardedVec::with_capacity_in(renames, alloc);
+        for _ in 0..renames {
+            aliases.push((name_at(at)?, name_at(at + 8)?));
+            at += 16;
+        }
+        if !aliases.is_sorted() {
+            return None;
+        }
+        let mut expansions = GuardedVec::with_capacity_in(self.expansions(), alloc);
+        for i in 0..self.expansions() {
+            let row = self.expansion_at(i)?;
+            if row.id.0 == [0; 32] {
+                return None;
+            }
+            expansions.push((row.call.0, id_at(bytes, at)));
+            at += 32;
+        }
+        if expansions.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
+            return None;
+        }
+        Some(CodeInventory { prelude, injected, deps, aliases, expansions })
+    }
+
     /// File `index` of the crate.
     pub fn file_surface(&self, index: u32) -> Result<Option<FileSurface<'a>>, ItemsRecordError> {
         if index as usize >= self.counts[T_FILES] {
@@ -4300,7 +4498,7 @@ extern "system" { pub fn host_call(); }
     /// Per-file CSR index (`file_item_indices`) matches a full `0..items()` scan for every file
     /// (including an empty file, multi-item files, macro-expanded items excluded from file lists,
     /// and out-of-range file indices); `find_item_prefix` matches every item key and rejects
-    /// absent/foreign prefixes; version-15 bytes are rejected as `NotThisRecord`.
+    /// absent/foreign prefixes. Corrupt or pre-inventory bytes cannot certify code.
     #[test]
     fn file_item_indices_and_prefix_lookup_match_full_scan() {
         use blaze_surface::Edition;
@@ -4348,9 +4546,17 @@ extern "system" { pub fn host_call(); }
         let g = bump.alloc();
         let (solved, _) = resolve_by_records(&[input], Sysroot::default(), texts, &Serial, &Ready::serial(std::time::Duration::from_secs(60)), bump)
             .expect("solve multi-file crate");
-        let bytes = super::encode(solved[0].names, g).expect("encode v16 items record");
+        let bytes = super::encode(solved[0].names, g).expect("encode items record");
         let aligned_bytes = aligned(&bytes, bump);
-        let mut record = super::ItemsRecord::open(aligned_bytes, g).expect("open v16 items record");
+        let mut record = super::ItemsRecord::open(aligned_bytes, g).expect("open items record");
+        let expected = solved[0].names.code_inventory(g).expect("complete solve");
+        let inventory = record.code_inventory(g).expect("complete record");
+        assert!(!expected.expansions.is_empty());
+        assert_eq!(inventory.expansions, expected.expansions);
+        let mut corrupt = bytes.to_vec();
+        corrupt[super::HEADER + 8..super::HEADER + 12].copy_from_slice(&u32::MAX.to_le_bytes());
+        let bad = super::ItemsRecord::open(aligned(&corrupt, bump), g).expect("ordinary tables intact");
+        assert!(bad.code_inventory(g).is_none(), "invalid edge count must fail before allocation");
         assert_eq!(record.files(), 4, "4 files recorded");
         assert!(record.items() >= 8, "items recorded across files and expansion");
         assert!(matches!(record.enclosing_keys().next(), Some(Err(super::ItemsRecordError::Gone { file: Some(_), .. }))));
@@ -4383,10 +4589,10 @@ extern "system" { pub fn host_call(); }
         let foreign = [0x00u8; 16];
         assert_eq!(record.find_item_prefix(&foreign), super::ItemPrefix::Absent);
 
-        // Verify previous version 15 is rejected as `NotThisRecord`.
-        let mut v15 = bytes.to_vec();
-        v15[4..8].copy_from_slice(&15u32.to_le_bytes());
-        assert!(matches!(super::ItemsRecord::open(aligned(&v15, bump), g), Err(super::ItemsRecordError::NotThisRecord)));
+        // The last version without an inventory must be regenerated.
+        let mut old = bytes.to_vec();
+        old[4..8].copy_from_slice(&23u32.to_le_bytes());
+        assert!(matches!(super::ItemsRecord::open(aligned(&old, bump), g), Err(super::ItemsRecordError::NotThisRecord)));
     }
 
     /// Regression test for massive crates (e.g. `aws_sdk_ec2`) whose Section 3 (`items`) record

@@ -219,6 +219,18 @@ fn world() -> (Src, Option<LibKey>, &'static blaze_mem::Frame) {
 
 /// [`world`] over `app` as the app's text.
 pub(crate) fn world_of(app: &'static str) -> (Src, Option<LibKey>, &'static blaze_mem::Frame) {
+    let (_, names, frame) = paired_world(app);
+    let mut sized = None;
+    NamesSource::each_lang(names, CORE_AT, &mut |name, key| {
+        if name == "sized" {
+            sized = Some(key);
+        }
+    });
+    assert!(sized.is_some(), "core's `Sized`");
+    (names, sized, frame)
+}
+
+fn paired_world(app: &'static str) -> (&'static Names<'static>, Src, &'static blaze_mem::Frame) {
     let g = a();
     let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the records reader's frame");
     let frame: &'static blaze_mem::Frame = blaze_own::Box::leak_static(blaze_own::Box::new_in(frame, g));
@@ -252,14 +264,48 @@ pub(crate) fn world_of(app: &'static str) -> (Src, Option<LibKey>, &'static blaz
     let log: &'static Log<'static> = blaze_own::Box::leak_static(blaze_own::Box::new_in(Log::new(crate_names, g), g));
     let load: &'static Kept = frame.alloc(kept);
     let names: Src = blaze_own::Box::leak_static(blaze_own::Box::new_in(Records::new(crate_keys, load, log, frame, g), g));
-    let mut sized = None;
-    NamesSource::each_lang(names, CORE_AT, &mut |name, key| {
-        if name == "sized" {
-            sized = Some(key);
-        }
-    });
-    assert!(sized.is_some(), "core's `Sized`");
-    (names, sized, frame)
+    (solved, names, frame)
+}
+
+/// Checking the caller must evaluate its producer constant on demand, even
+/// when the reflected function has never had its body checked.
+#[test]
+fn lazy_code_id_of_matches_the_solve() {
+    use crate::front2::program::lazy::LazyProgram;
+    use crate::seam::FrontEnd;
+
+    let (solved, records, frame) = paired_world("#![no_std]
+#![feature(lang_items, intrinsics)]
+#[lang = \"copy\"] trait Copy {}
+#[rustc_intrinsic]
+const fn blaze_code_id<F>() -> [u8; 32];
+const fn code_id_of<F: Copy>(_: F) -> [u8; 32] { blaze_code_id::<F>() }
+fn producer() -> u32 { 7 }
+const ID: [u8; 32] = code_id_of(producer);
+pub fn caller() -> [u8; 32] { ID }
+");
+    let key = |name: &str| {
+        let (item, _) = solved.krate(APP_AT).tables.texts.values()
+            .find(|(item, _)| item.name == Some(name)).expect("fixture item");
+        checker_of(item.key)
+    };
+    let caller = key("caller");
+    let id = key("ID");
+    let demand = |program: &mut dyn FrontEnd| -> [u8; 32] {
+        assert!(program.const_record(id).is_none());
+        program.check_one(caller).expect("check caller").expect("caller has a body");
+        let value = program.const_record(id).expect("caller demanded ID");
+        let root = value.allocs.first().expect("ID allocation");
+        assert!(root.relocs.is_empty());
+        root.bytes.as_slice().try_into().expect("32-byte code identity")
+    };
+    let mut fresh = LazyProgram::new(solved, frame, &[], Some(caller), a()).expect("solved program");
+    let expected = demand(&mut fresh);
+    assert_ne!(expected, [0; 32]);
+    let mut lazy = LazyProgram::from_records(records, frame, &[APP_AT, CORE_AT], Some(caller), a())
+        .expect("record-backed program");
+    assert_eq!(demand(&mut lazy), expected);
+    assert!(records.errors().is_empty(), "{:?}", records.errors().as_slice());
 }
 
 /// Every cell of `app`: each item's whole want, and each impl fn's own; sorted by key.

@@ -23,14 +23,33 @@ pub fn f() { let _ = (include_str!("../assets/text"), include_bytes!("blob")); }
 macro_rules! make { () => { fn generated() { let _ = include_str!("../assets/text"); } }; }
 make!();
 "#;
+// DeferredReads deliberately refuses template calls with opaque host reads.
+// Exercise the host directly and expand a transparent template beside it.
+const CODE_LIB: &str = r#"#![no_core]
+pub fn f() { let _ = (include_str!("../assets/text"), include_bytes!("blob"), env!("CARGO_PKG_VERSION")); }
+macro_rules! make { () => { fn generated() { f(); } }; }
+make!();
+mod last;
+"#;
+const APP: &str = "#![no_core]\nextern crate pkg as _; use pkg::f as alias; pub fn root() { alias(); }";
 const TEXT: &[u8] = "café\n".as_bytes();
 const BLOB: &[u8] = &[0xff, 0, 0xfe];
 
-struct Original;
+#[derive(Clone, Copy)]
+struct Original {
+    lib: &'static str,
+    last: Option<&'static str>,
+}
 
 impl<'a> SourceTexts<'a> for Original {
     fn read(&self, krate: usize, path: &str) -> Option<&'a str> {
-        (krate == 0 && path == "/old/pkg/src/lib.rs").then_some(LIB)
+        if krate == 0 && path == "/old/pkg/src/lib.rs" {
+            Some(self.lib)
+        } else if krate == 0 && path == "/old/pkg/src/last.rs" {
+            self.last
+        } else {
+            (krate == 1 && path == "/old/app/lib.rs").then_some(APP)
+        }
     }
 }
 
@@ -60,9 +79,11 @@ impl<'a> SourceTexts<'a> for Files<'a> {
     }
 }
 
+#[derive(Clone, Copy)]
 struct Kept<'a> {
-    names: &'a [u8],
-    items: &'a [u8],
+    names: &'a [&'a [u8]],
+    items: &'a [&'a [u8]],
+    original: Original,
     /// The `make!()` call's expansion as its record keeps it: the call, its text, its origins
     /// in their joined form (empty: the solve kept none).
     made: (ItemKey, &'a str, &'a [u8]),
@@ -70,15 +91,21 @@ struct Kept<'a> {
 
 impl<'a> Load<'a> for Kept<'a> {
     fn names(&self, krate: usize) -> Option<&'a [u8]> {
-        (krate == 0).then_some(self.names)
+        self.names.get(krate).copied()
     }
 
     fn items(&self, krate: usize) -> Option<&'a [u8]> {
-        (krate == 0).then_some(self.items)
+        self.items.get(krate).copied()
     }
 
     fn file(&self, krate: usize, path: PackagePath<'_>) -> Option<&'a str> {
-        (krate == 0 && path.as_str() == "src/lib.rs").then_some(LIB)
+        if krate == 0 && path.as_str() == "src/lib.rs" {
+            Some(self.original.lib)
+        } else if krate == 0 && path.as_str() == "src/last.rs" {
+            self.original.last
+        } else {
+            (krate == 1 && path.as_str() == "lib.rs").then_some(APP)
+        }
     }
 
     fn expansion(&self, krate: usize, call: ItemKey) -> Option<LoadedExpansion<'a>> {
@@ -93,6 +120,117 @@ impl<'a> Load<'a> for Kept<'a> {
         };
         Some(LoadedExpansion { text, origins: Some(origins) })
     }
+}
+
+fn package_files<'a>(version: &'static str, alloc: blaze_own::Alloc<'a>) -> Files<'a> {
+    Files {
+        env: CrateEnv::of(EnvFacts {
+            crate_name: "pkg", package: Some(("pkg", version)), bin: None,
+            seen: SeenRoot::Package, read_folder: "/7/pkg/", build_script: false,
+            script: None, test_or_bench: false, bin_exes: blaze_scope::crate_env::BinNames::NONE, meta: None,
+        }, alloc).expect("the reader's package"),
+        reads: Cell::new(0),
+    }
+}
+
+fn package() -> CrateInput<'static> {
+    CrateInput {
+        name: "pkg", key: CrateItemKey(ContentId::of("record-backed body include test", b"pkg")),
+        root: "/old/pkg/src/lib.rs", shown_from: "/old/pkg/", edition: Edition::E2021,
+        implicit: Implicit { std: StdIs::Rust, prelude: Prelude::Rust(edition::Edition::Edition2021), proc_macro: false, entry: false },
+        features: &[], deps: &[], cfg: &[], script: None,
+    }
+}
+
+fn encode<'a>(
+    frame: &'a Frame, bump: blaze_own::Bump<'a>, solved: &blaze_scope::resolve::Names<'a>, original: Original,
+) -> Kept<'a> {
+    let pkg = solved.krate(0);
+    let (_, at) = pkg.tables.texts.values().find(|(row, _)| row.name == Some("generated")).expect("generated function");
+    let blaze_scope::resolve::At::Expansion(call) = *at else {
+        panic!("the macro-made function is placed in an expansion")
+    };
+    let made = pkg.expansions.get(&call).and_then(|e| e.made).expect("the make! expansion");
+    Kept {
+        names: frame.alloc_slice_from_iter(solved.crates().iter().map(|krate| {
+            aligned(&names_record::encode(blaze_own::Arena::of(bump), krate).expect("names record"), bump)
+        })),
+        items: frame.alloc_slice_from_iter(solved.crates().iter().map(|krate| {
+            aligned(&items_record::encode(krate, bump.alloc()).expect("items record"), bump)
+        })),
+        original,
+        made: (call, made.text, made.origins.expect("the make! origins")),
+    }
+}
+
+#[test]
+fn linked_code_identity_matches_records_across_dependency_and_host_edits() {
+    use super::code_id::linked_code_id;
+    use super::keys::{Keys, checker_of};
+
+    let identity = |last: &'static str, version: &'static str| {
+        let frame = Frame::new(blaze_mem::tag::Tag::Infer).expect("the records frame");
+        let erased = blaze_own::Erased::new(&frame);
+        let bump = erased.bump();
+        let alloc = bump.alloc();
+        let files = package_files(version, alloc);
+        let sources = Sourced(&files);
+        let pkg = package();
+        let app = CrateInput {
+            name: "app", key: CrateItemKey(ContentId::of("record-backed body include test", b"app")),
+            root: "/old/app/lib.rs", shown_from: "/old/app/", deps: &[("pkg", 0)], ..pkg
+        };
+        let original = Original { lib: CODE_LIB, last: Some(last) };
+        let solved = resolve_crates(&[pkg, app], Sysroot::default(), &original, &Serial, bump).expect("resolve");
+        let root = solved.krate(1).tables.texts.values().find(|(row, _)| row.name == Some("root")).expect("app root").0;
+        let kept = encode(&frame, bump, &solved, original);
+        let log = &*frame.alloc(Log::new(&["pkg", "app"], alloc));
+        let crates = [pkg.key, app.key];
+        let records = &*frame.alloc(Records::new(&crates, &kept, log, &frame, alloc));
+
+        // Separate caches force both paths to read the dependency and its host inputs.
+        let heap = blaze_own::testing::heap().alloc();
+        let keys = Keys::new_in(heap);
+        let item = checker_of(root.key);
+        let expected = linked_code_id(
+            &solved, Some(&sources), &keys, item, root.key, root.text, &[],
+            &mut blaze_hash::HashMap::new_in(heap), alloc,
+        ).expect("solved closure");
+        assert_eq!(files.reads.replace(0), 2);
+        let actual = linked_code_id(
+            records, Some(&sources), &keys, item, root.key, records.text_of(root.key).expect("root text").text,
+            &[], &mut blaze_hash::HashMap::new_in(heap), alloc,
+        );
+        assert!(records.errors().is_empty(), "{:?}", records.errors());
+        assert_eq!(actual.expect("record closure"), expected);
+        assert_eq!(files.reads.get(), 2);
+
+        // Head jobs must also invalidate on an edit with no item row.
+        let recorder = Recorder::new(RecorderOpts { alloc });
+        let tables = Tables::new(TablesOpts { records, reads: &recorder, impls: None, lang_crates: &[] });
+        assert_eq!(linked_code_id(
+            tables, Some(&sources), &keys, item, root.key, root.text, &[],
+            &mut blaze_hash::HashMap::new_in(heap), alloc,
+        ), Some(expected));
+        let reads = recorder.finish().expect("complete code identity reads");
+        assert!(reads.contains(&super::tables::recorder::TableRead::File { krate: pkg.key.prefix(), file: 1 }));
+        assert!(records.errors().is_empty(), "{:?}", records.errors());
+
+        // Losing the trailing source must refuse the whole closure, even
+        // though every item row still has its text.
+        let missing = Kept { original: Original { last: None, ..original }, ..kept };
+        let missing_log = &*frame.alloc(Log::new(&["pkg", "app"], alloc));
+        let incomplete = &*frame.alloc(Records::new(&crates, &missing, missing_log, &frame, alloc));
+        assert!(linked_code_id(
+            incomplete, Some(&sources), &keys, item, root.key, root.text, &[],
+            &mut blaze_hash::HashMap::new_in(heap), alloc,
+        ).is_none());
+        assert!(!incomplete.errors().is_empty());
+        expected
+    };
+    let before = identity("// empty", "1.0.0");
+    assert_ne!(before, identity("// changed", "1.0.0"), "trailing module with no item rows");
+    assert_ne!(before, identity("// empty", "1.0.1"), "env! in the dependency");
 }
 
 /// Before (tempo c0255wave87, 8 `#[tokio::test]` bodies of crates/node/tests/it): over records
@@ -110,58 +248,33 @@ fn a_record_backed_body_reads_data_relative_to_its_calling_file() {
     let erased = blaze_own::Erased::new(&frame);
     let bump = erased.bump();
     let alloc = bump.alloc();
-    let files = Files {
-        env: CrateEnv::of(EnvFacts {
-            crate_name: "pkg", package: Some(("pkg", "1.0.0")), bin: None,
-            seen: SeenRoot::Package, read_folder: "/7/pkg/", build_script: false,
-            script: None, test_or_bench: false, bin_exes: blaze_scope::crate_env::BinNames::NONE, meta: None,
-        }, alloc).expect("the reader's package"),
-        reads: Cell::new(0),
-    };
-    let input = CrateInput {
-        name: "pkg", key: CrateItemKey(ContentId::of("record-backed body include test", b"pkg")),
-        root: "/old/pkg/src/lib.rs", shown_from: "/old/pkg/", edition: Edition::E2021,
-        implicit: Implicit { std: StdIs::Rust, prelude: Prelude::Rust(edition::Edition::Edition2021), proc_macro: false, entry: false },
-        features: &[], deps: &[], cfg: &[], script: None,
-    };
-    let (kept, item, module, generated) = {
-        let solved = resolve_crates(&[input], Sysroot::default(), &Original, &Serial, bump).expect("resolve the fixture");
-        let (item, module, _) = solved.items(0)
-            .find(|(key, _, _)| solved.item_text(*key).and_then(|row| row.name) == Some("f"))
-            .expect("the function f");
-        let generated = solved.items(0)
-            .find(|(key, _, _)| solved.item_text(*key).and_then(|row| row.name) == Some("generated"))
-            .map(|(key, _, _)| key)
-            .expect("the macro-made function");
-        let sourced = Sourced(&files);
-        {
-            let solved_host = BodyHost::of(&solved, Some(&sourced), 0, generated, module, alloc);
-            assert_eq!(solved_host.include("../assets/text", IncludeAs::Str), Ok(Included::Bytes(TEXT)));
-        }
-        files.reads.set(0);
-        let krate = solved.krate(0);
-        // The `make!()` call `generated` is written by, and its expansion as the solve made it.
-        let Some(blaze_scope::resolve::At::Expansion(call)) = NamesSource::place_of(&solved, generated).map(|place| place.at) else {
-            panic!("the macro-made function is placed in an expansion")
-        };
-        let made = krate.expansions.get(&call).and_then(|e| e.made).expect("the `make!()` call's text");
-        let origins: &[u8] = match made.origins {
-            Ok(bytes) => bytes,
-            Err(e) => panic!("the origins of the `make!()` call: {e:?}"),
-        };
-        let kept = Kept {
-            names: aligned(&names_record::encode(blaze_own::Arena::of(bump), krate).expect("names record"), bump),
-            items: aligned(&items_record::encode(krate, alloc).expect("items record"), bump),
-            made: (call, made.text, origins),
-        };
-        (kept, item, module, generated)
-    };
+    let files = package_files("1.0.0", alloc);
+    let input = package();
+    let original = Original { lib: LIB, last: None };
+    let solved = resolve_crates(&[input], Sysroot::default(), &original, &Serial, bump).expect("resolve the fixture");
+    let (item, module, _) = solved.items(0)
+        .find(|(key, _, _)| solved.item_text(*key).and_then(|row| row.name) == Some("f"))
+        .expect("the function f");
+    let generated = solved.items(0)
+        .find(|(key, _, _)| solved.item_text(*key).and_then(|row| row.name) == Some("generated"))
+        .map(|(key, _, _)| key)
+        .expect("the macro-made function");
+    let kept = encode(&frame, bump, &solved, original);
     let sources = Sourced(&files);
+    {
+        let solved_host = BodyHost::of(&solved, Some(&sources), 0, generated, module, alloc);
+        assert_eq!(solved_host.include("../assets/text", IncludeAs::Str), Ok(Included::Bytes(TEXT)));
+    }
+    files.reads.set(0);
     let keys = [input.key];
     // In the frame, so it lives as long as the records made in it (first compile: a local
     // declared after the frame did not).
     let log = &*frame.alloc(Log::new(&["pkg"], alloc));
     let records = frame.alloc(Records::new(&keys, &kept, log, &frame, alloc));
+    let place = super::body_left::body_place(&*records, 0, item, LIB.len(), || Some("/7/pkg/src/lib.rs"))
+        .expect("record-backed diagnostic location");
+    assert_eq!(place.from, "/7/pkg/src/lib.rs");
+    assert!(LIB[usize::try_from(place.start).unwrap()..].starts_with("pub fn f"));
     let recorder = Recorder::new(RecorderOpts { alloc });
     let tables = Tables::new(TablesOpts { records, reads: &recorder, impls: None, lang_crates: &[] });
     let host = BodyHost::of(tables, Some(&sources), 0, item, module, alloc);
