@@ -25,9 +25,9 @@ pub(super) const MANIFESTS_DOC: &str = r#"
                                 `package` is refused naming the manifest, the table, the entry
                                 and the line to write. The workspace roots (`Cargo.toml` for W1
                                 and, when present, `apps/Cargo.toml` for W2): every directory
-                                with a Cargo.toml under crates/, crates/harness/, tools/astlog/,
-                                and (when W2 exists) apps/, plus scripts/ and the site's four
-                                wasm and renderer crates, is a member of exactly one workspace
+                                with a Cargo.toml under crates/, tools/astlog/, and (when W2
+                                exists) apps/, plus scripts/ and scripts-release/, is a member
+                                of exactly one workspace
                                 (less `NOT_MEMBERS`, which must stay out; `apps/Cargo.toml` is
                                 W2's workspace root), and has exactly one `[workspace.dependencies]`
                                 entry `name = { path = "<rel>" }` in its workspace whose name is
@@ -46,22 +46,16 @@ const NOT_MEMBERS: [(&str, &str); 1] = [
     ("crates/blaze-hvbox", "a Hypervisor.framework sandbox kept out of git and out of the workspace until its owner says (it panicked the Mac's kernel, 2026-11-16)"),
 ];
 
-/// The directories whose every child with a Cargo.toml is a member of Workspace 1 (`Cargo.toml`)
-/// or Workspace 2 (`apps/Cargo.toml`, when present, superseding D223), and the single members.
-const MEMBER_PARENTS: [&str; 3] = ["crates", "crates/harness", "tools/astlog"];
+/// Single members outside the directory scans.
 const MEMBER_DIRS: [&str; 2] = ["scripts", "scripts-release"];
 
 /// The keys an entry may hold beside `workspace = true`.
 const ALLOWED: [&str; 4] = ["workspace", "features", "optional", "default-features"];
 
-/// A member's entries that name a package the root cannot carry under the entry's key, each
-/// with why: `(member dir, key, why)`. Their form is `key = { package = "..", path = ".." }`.
-const RENAMED: [(&str, &str, &str); 1] = [
-    (
-        "crates/rustc_lexer",
-        "memchr",
-        "the code says `memchr::`, and the root's `memchr` is the third-party package vendor forks resolve; it goes when the code names `blaze_memchr`",
-    ),
+/// rustc_lexer uses blaze-memchr as memchr. The root's memchr is the
+/// third-party package for vendor forks. Only this exact rename is exempt.
+const RENAMED: [(&str, &str, &str, &str); 1] = [
+    ("crates/rustc_lexer", "memchr", "blaze-memchr", "../blaze-memchr"),
 ];
 
 /// The descents of `[workspace.dependencies]`'s keys in byte order on 2026-11-20 (none sorted
@@ -227,9 +221,12 @@ fn entry_problems(
         }
         return Ok(true);
     }
-    let renamed = RENAMED.iter().any(|(d, k, _)| *d == dir && *k == key);
-    if renamed && keys.iter().all(|it| it == "package" || it == "path") {
-        return Ok(false);
+    if keys.len() == 2 {
+        if let (Some(package), Some(path)) = (get_str(value, "package", file)?, get_str(value, "path", file)?) {
+            if RENAMED.contains(&(dir, key, package.as_str(), path.as_str())) {
+                return Ok(false);
+            }
+        }
     }
     let named: Vec<String> = keys.iter().filter(|it| !ALLOWED.contains(&it.as_str())).map(|it| format!("`{it}`")).collect();
     out.push(ManifestProblem::NotInherited { at, table: table.to_owned(), key: key.to_owned(), keys: named, write });
@@ -254,7 +251,7 @@ fn rel_from_ws(ws_dir: &str, dir: &str) -> String {
 /// The members' directories of the workspace at `ws_dir`/`ws_file`, normalized from the checkout
 /// root (`""` for a root package): `[workspace] members`, each a path or multi-segment `*` glob
 /// (every matching directory with a Cargo.toml), less `exclude`.
-fn ws_members_of(
+pub(super) fn ws_members_of(
     tree: &dyn Tree,
     ws_dir: &str,
     ws_file: &str,
@@ -265,9 +262,8 @@ fn ws_members_of(
     if let Some((line, raw_excluded)) = get_strs(ws, "exclude", ws_file)? {
         let at = Place { file: ws_file.to_owned(), line };
         for entry in raw_excluded {
-            let entry = entry.trim_end_matches('/');
-            let Some(dir) = join(ws_dir, entry) else {
-                return Err(DepsError::Outside { at, path: entry.to_owned() });
+            let Some(dir) = join(ws_dir, &entry) else {
+                return Err(DepsError::Outside { at, path: entry });
             };
             excluded.insert(dir);
         }
@@ -358,7 +354,6 @@ fn check_workspace(
                     by_package.insert(package.clone(), line);
                 }
                 let Some(raw_path) = (if value.is_table() { get_str(value, "path", ws_file)? } else { None }) else { continue };
-                let raw_path = raw_path.trim_end_matches('/').to_owned();
                 let Some(resolved) = join(ws_dir, &raw_path) else {
                     return Err(DepsError::Outside { at, path: raw_path });
                 };
@@ -401,11 +396,7 @@ fn check_workspace(
             let Some(text) = tree.read(&file)? else { return Err(DepsError::Missing { path: file, what: "a member's manifest".to_owned() }) };
             with_toml(&file, &text, |doc| {
                 let table = doc.root();
-                let package = get_table(table, "package", &file)?;
-                let name = match package {
-                    Some(it) => get_str(it, "name", &file)?.unwrap_or_default(),
-                    None => String::new(),
-                };
+                let (package, name) = super::package_name(table, &file)?;
                 if dir != ws_dir && !by_path.contains_key(dir) {
                     problems.push(ManifestProblem::NoEntry {
                         dir: dir.clone(),
@@ -424,12 +415,10 @@ fn check_workspace(
                     }
                 }
                 let mut not_inherited = 0;
-                if let Some(package) = package {
-                    for key in &package_keys {
-                        let inherits = package.get(key).is_some_and(|it| it.is_table() && it.get("workspace").and_then(|w| w.as_bool()) == Some(true));
-                        if !inherits {
-                            not_inherited += 1;
-                        }
+                for key in &package_keys {
+                    let inherits = package.get(key).is_some_and(|it| it.is_table() && it.get("workspace").and_then(|w| w.as_bool()) == Some(true));
+                    if !inherits {
+                        not_inherited += 1;
                     }
                 }
                 let lints = get_table(table, "lints", &file)?.and_then(|it| it.get("workspace")).and_then(|it| it.as_bool()) == Some(true);
@@ -466,14 +455,8 @@ pub(super) fn shape(tree: &dyn Tree) -> Result<Shape, DepsError> {
     // The directories that must be members of W1 or W2, and the ones that must stay out.
     // `apps/Cargo.toml` itself is W2's workspace root (never checked as `NotAMember`); child
     // crates under `apps/*` are checked when W2 exists.
-    let mut dirs: Vec<String> = Vec::new();
-    dirs.extend(discover_crate_dirs(tree, "crates")?);
-    for parent in MEMBER_PARENTS {
-        if parent == "crates" || parent.starts_with("crates/") {
-            continue;
-        }
-        dirs.extend(tree.manifest_dirs(parent)?);
-    }
+    let mut dirs = discover_crate_dirs(tree, "crates")?;
+    dirs.extend(tree.manifest_dirs("tools/astlog")?);
     if w2.is_some() {
         dirs.extend(tree.manifest_dirs(APPS_DIR)?);
     }
@@ -540,6 +523,9 @@ pub(super) fn selftest() {
         read(&files)
     };
     let first = |shape: &Shape| shape.problems.first().cloned();
+    let mut unnamed = fixture(&base);
+    unnamed.files.insert("crates/a/Cargo.toml".to_owned(), "[package]\n".to_owned());
+    expect(matches!(shape(&unnamed), Err(DepsError::Shape { key, .. }) if key == "package.name"), "members require a package name");
     // `x` has no root entry; with one, the three forms and a target table hold.
     let missing_x = with("Cargo.toml", root);
     expect(matches!(first(&missing_x), Some(ManifestProblem::NoRootEntry { ref key, .. }) if key == "x"), "an entry with no root entry is refused");

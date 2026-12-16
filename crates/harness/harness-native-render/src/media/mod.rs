@@ -208,6 +208,11 @@ impl Media {
         self.browsers.forget(view);
     }
 
+    /// The browser link ended. Drop its latch sink and every ring, including unlisted views with pending frames.
+    pub fn browser_reset(&mut self) {
+        self.browsers.reset();
+    }
+
     /// Where Media reports each browser view's latch (the app sends `AppUp::Latched`).
     pub fn set_browser_latch(&mut self, sink: browser::LatchSink) {
         self.browsers.set_latch(sink);

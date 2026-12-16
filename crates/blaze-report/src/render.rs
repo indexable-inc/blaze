@@ -13,8 +13,26 @@ use blaze_data::{ToValue, Value};
 use blaze_json::{BytesAs, KeyOrder, WriteOptions};
 use blaze_own::{Alloc, cap};
 
+use crate::frame::text::{PATH_PUNCTUATION, encoded};
 use crate::ui::visible_width;
 use crate::{Report, Severity, Span, Text};
+
+/// Only the renderer writes terminal instructions. Use the same visible stand-ins
+/// as source frames, borrowing the original field in the common case.
+pub(crate) fn safe(text: &str) -> std::borrow::Cow<'_, str> {
+    use crate::frame::text::{escape, needs_escape};
+    let Some(at) = text.find(needs_escape) else { return std::borrow::Cow::Borrowed(text) };
+    let mut out = String::from(&text[..at]);
+    for c in text[at..].chars() {
+        if needs_escape(c) {
+            let (bytes, len, _) = escape(c, true);
+            out.push_str(core::str::from_utf8(&bytes[..usize::from(len)]).expect("UTF-8 control picture"));
+        } else {
+            out.push(c);
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
 
 const RESET: &str = "\x1b[0m";
 const BOLD: &str = "\x1b[1m";
@@ -134,18 +152,18 @@ fn json_text(value: &Value<Alloc<'_>>) -> cap::String using alloc: Alloc<'_> {
 
 /// The headline, its rule in brackets, and the newline.
 fn headline(out: &mut String, report: &Report, caps: Caps, roots: &Roots<'_>) {
-    inline(out, &report.headline, caps, roots);
+    text_into(out, &report.headline, caps, roots);
     if let Some(rule) = &report.rule {
         out.push_str("  ");
         styled(out, caps, DIM, |out| {
             out.push('[');
             match rule.split_once(':') {
                 Some((area, name)) => {
-                    out.push_str(area);
+                    out.push_str(&safe(area));
                     out.push_str(": ");
-                    out.push_str(name);
+                    out.push_str(&safe(name));
                 }
-                None => out.push_str(rule),
+                None => out.push_str(&safe(rule)),
             }
             out.push(']');
         });
@@ -189,7 +207,7 @@ fn boxed(
     painted(out, caps, DIM, glyph);
     out.push(' ');
     let Some(width) = caps.width.filter(|&cols| cols != 0) else {
-        inline(out, text, caps, roots);
+        text_into(out, text, caps, roots);
         out.push('\n');
         return;
     };
@@ -220,7 +238,7 @@ fn boxed(
         spaces(out, space);
         for atom in &atoms.list[at..end] {
             match atom.what {
-                Piece::Word(word) => out.push_str(word),
+                Piece::Word(word) => out.push_str(&safe(word)),
                 Piece::Span(span) => piece(out, span, Atoms::caps(caps), roots),
             }
         }
@@ -242,7 +260,7 @@ fn fixes(out: &mut String, report: &Report, caps: Caps, roots: &Roots<'_>, inden
         out.push_str("   ");
         let mut first = true;
         if let Some(note) = &fix.note {
-            inline(out, note, caps, roots);
+            text_into(out, note, caps, roots);
             out.push('\n');
             first = false;
         }
@@ -252,10 +270,7 @@ fn fixes(out: &mut String, report: &Report, caps: Caps, roots: &Roots<'_>, inden
             }
             first = false;
             // A command is pasted: no backticks around it, ever.
-            match caps.color {
-                true => painted(out, caps, CODE, line),
-                false => out.push_str(line),
-            }
+            painted(out, caps, CODE, line);
             out.push('\n');
         }
         if first {
@@ -279,7 +294,7 @@ fn footer(out: &mut String, report: &Report, caps: Caps, roots: &Roots<'_>, inde
     let explain = |out: &mut String, name: &str| {
         styled(out, caps, CODE, |out| {
             out.push_str("blaze explain ");
-            out.push_str(name);
+            out.push_str(&safe(name));
         })
     };
     match (&report.log, more) {
@@ -304,23 +319,24 @@ fn footer(out: &mut String, report: &Report, caps: Caps, roots: &Roots<'_>, inde
     out.push('\n');
 }
 
-/// `text` on the current line, as it is: nothing wrapped, every space kept.
-fn inline(out: &mut String, text: &Text, caps: Caps, roots: &Roots<'_>) {
-    for span in &text.0 {
-        piece(out, span, caps, roots);
-    }
-}
-
 /// One span, styled for `caps`; its width on the terminal is that of the words it wrote
 /// outside escapes.
 fn piece(out: &mut String, span: &Span, caps: Caps, roots: &Roots<'_>) {
     match span {
-        Span::Plain(words) => out.push_str(words),
+        Span::Plain(words) => {
+            // Legacy words-only reports retain explicit line breaks.
+            for (i, line) in words.split('\n').enumerate() {
+                if i != 0 {
+                    out.push('\n');
+                }
+                out.push_str(&safe(line));
+            }
+        }
         Span::Code(code) | Span::Var(code) => match caps.color {
             true => painted(out, caps, CODE, code),
             false => {
                 out.push('`');
-                out.push_str(code);
+                out.push_str(&safe(code));
                 out.push('`');
             }
         },
@@ -334,14 +350,14 @@ fn piece(out: &mut String, span: &Span, caps: Caps, roots: &Roots<'_>) {
         }
         Span::Version(version) => painted(out, caps, DIM, version),
         Span::Hash(hash) => {
-            let cut = hash.char_indices().nth(8).map_or(hash.len(), |(at, _)| at);
+            let cut: usize = blaze_unicode::graphemes(hash).take(8).map(str::len).sum();
             painted(out, caps, DIM, &hash[..cut]);
         }
         Span::Command(command) => match caps.color {
             true => painted(out, caps, COMMAND, command),
             false => {
                 out.push('`');
-                out.push_str(command);
+                out.push_str(&safe(command));
                 out.push('`');
             }
         },
@@ -365,15 +381,7 @@ fn path(out: &mut String, path: &str, caps: Caps, roots: &Roots<'_>) {
     if let (true, Some(target)) = (link, target) {
         out.push_str("\x1b]8;;file://");
         for byte in target.iter().flat_map(|piece| piece.bytes()) {
-            match byte {
-                b'%' | b' ' | 0..=0x1f | 0x7f.. => {
-                    let [high, low] = blaze_hex::byte_upper(byte);
-                    out.push('%');
-                    out.push(char::from(high));
-                    out.push(char::from(low));
-                }
-                _ => out.push(byte as char),
-            }
+            encoded(byte, PATH_PUNCTUATION, |c| out.push(c));
         }
         out.push_str("\x1b\\");
     }
@@ -387,17 +395,17 @@ fn path(out: &mut String, path: &str, caps: Caps, roots: &Roots<'_>) {
 /// at the end of `out`.
 fn shown_into(out: &mut String, path: &str, roots: &Roots<'_>) {
     if let Some(rest) = roots.workspace.and_then(|root| below(path, root)) {
-        return out.push_str(if rest.is_empty() { "." } else { rest });
+        return out.push_str(&safe(if rest.is_empty() { "." } else { rest }));
     }
     if let Some(rest) = roots.home.and_then(|home| below(path, home)) {
         out.push('~');
         if !rest.is_empty() {
             out.push('/');
-            out.push_str(rest);
+            out.push_str(&safe(rest));
         }
         return;
     }
-    out.push_str(path);
+    out.push_str(&safe(path));
 }
 
 /// What of `path` is below `dir`: `""` for `dir` itself, `None` for a path outside it.
@@ -429,7 +437,7 @@ pub(crate) fn took_into(out: &mut String, ns: u64) {
 
 /// `text` in `style` where there is colour.
 fn painted(out: &mut String, caps: Caps, style: &str, text: &str) {
-    styled(out, caps, style, |out| out.push_str(text));
+    styled(out, caps, style, |out| out.push_str(&safe(text)));
 }
 
 /// What `write` writes, in `style` where there is colour.
@@ -493,11 +501,7 @@ impl<'t> Atoms<'t> {
                         if word.is_empty() {
                             continue;
                         }
-                        let width = if word.contains('\x1b') {
-                            visible_width(word)
-                        } else {
-                            blaze_unicode::str_width(word)
-                        };
+                        let width = blaze_unicode::str_width(&safe(word));
                         // alloc: a report's atoms, once
                         self.list.push(Atom { space, what: Piece::Word(word), width });
                         space = 0;

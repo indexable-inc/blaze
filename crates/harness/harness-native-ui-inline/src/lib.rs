@@ -9,26 +9,24 @@
 //! Prop values are strings (`"..."`, `'...'`, or the same inside braces as JSX writes them), numbers (`{12}`), or an
 //! expression (`{blazePath}`), which the words cannot evaluate: [`Tag::prop`] reports it as an error naming the prop.
 //!
-//! What a self-closing tag shows, and whether a mark follows its label, is the vocabulary's too ([`Form`]), installed
-//! from the scene once it loads ([`install`]): `<PR repo="indexable-inc/ix" n={7652}/>` reads `#7652` because
-//! `ui.inline.PR` says `label: "#{n}"`. The vocabulary is a value, [`Forms`], that its owner hands to what reads tags;
-//! [`install`] and the free functions over a process-wide one stay until the typesetter (which has no world) is handed it.
+//! What a self-closing tag shows, and whether a mark follows its label, is the vocabulary's too ([`Form`]), read
+//! from the scene once it loads: `<PR repo="indexable-inc/ix" n={7652}/>` reads `#7652` because
+//! `ui.inline.PR` says `label: "#{n}"`. The vocabulary is a value, [`Forms`], that its owner hands to what reads tags.
 //!
 //! A web address is read the same way backwards: a component whose form has an `href` format (`ui.inline.PR`:
 //! `https://github.com/{repo}/pull/{n}`) is what a link to such an address means, so `<Link href="https://github.com/
 //! indexable-inc/ix/pull/7652">`, `[the fix](https://github.com/indexable-inc/ix/pull/7652)` and the bare address all
-//! become `<PR repo="indexable-inc/ix" n={7652}/>` ([`from_url`]); the agent need not pick the component. A component
+//! become `<PR repo="indexable-inc/ix" n={7652}/>` ([`Forms::from_url`]); the agent need not pick the component. A component
 //! whose form names its `url` prop (`ui.inline.Link`: `href`) is the one links are, and a link that stays one shows its
 //! host after its words ([`Tag::meta`]).
 pub mod files;
 
 use std::collections::BTreeMap;
-use std::sync::RwLock;
 
 /// What the vocabulary says of one component's words: `label`, a format over its props ([`format`]) a self-closing tag
 /// shows (empty: its first prop's value, a path cut to its last part), `mark`, whether its label is followed by a mark
 /// its live state picks (a pull request's CI check), `href`, the format of the web address it opens (read backwards by
-/// [`from_url`]), and `url`, the prop that holds a web address when the component is a link (`ui.inline.Link`'s `href`).
+/// [`Forms::from_url`]), and `url`, the prop that holds a web address when the component is a link (`ui.inline.Link`'s `href`).
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Form {
     pub label: String,
@@ -41,7 +39,7 @@ pub struct Form {
 
 /// The vocabulary's words by component name: what reads a tag ([`Forms::tag`]), a link ([`Forms::from_url`]) or a name
 /// ([`Forms::known`]) is handed one by its owner, the host that read it from the scene (harness-native-render's
-/// `inline::install`), so nothing here is process state.
+/// `inline::forms`), so nothing here is process state.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Forms {
     by_name: BTreeMap<String, Form>,
@@ -65,27 +63,6 @@ impl Forms {
         static NONE: Form = Form { label: String::new(), mark: false, plain: false, href: String::new(), url: String::new() };
         self.by_name.get(name).unwrap_or(&NONE)
     }
-}
-
-// The process's vocabulary for the old free functions ([`install`], [`known`], [`tag`], [`from_url`]), each of which
-// calls its [`Forms`] method over it. It goes, with them, when their callers hold the `Forms` the host reads
-// (harness-native-render's inline.rs and markdown.rs, harness-native's chat.rs: the report lists each).
-static FORMS: RwLock<Forms> = RwLock::new(Forms { by_name: BTreeMap::new() });
-
-fn installed() -> std::sync::RwLockReadGuard<'static, Forms> {
-    FORMS.read().unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-/// Make `forms` (by component name) the process's vocabulary, replacing what was installed. Old form: hand a
-/// [`Forms::new`] to what reads tags instead.
-pub fn install(forms: BTreeMap<String, Form>) {
-    *FORMS.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Forms::new(forms);
-}
-
-/// [`Forms::known`] over the process's vocabulary (old form).
-#[must_use]
-pub fn known(name: &str) -> bool {
-    installed().known(name)
 }
 
 /// The props that make `fmt` (an `href` format, `https://github.com/{repo}/pull/{n}`) read `url`: each `{prop}` takes
@@ -143,22 +120,8 @@ pub fn unformat(fmt: &str, url: &str) -> Option<Vec<(String, String)>> {
     (at.is_empty() || at.starts_with('/')).then_some(props)
 }
 
-/// The component a link to `url` is, by the vocabulary's `href` formats ([`unformat`]), as a tag of its props: its
-/// label `words` when it was written with words of its own (not the address again), else its form's. None when no
-/// component's address fits, or one fits whose label its props cannot fill.
-#[must_use]
-pub fn from_url(url: &str, words: Option<&str>) -> Option<Tag> {
-    installed().from_url(url, words)
-}
-
-/// The tag starting at `chars[at]` ([`Forms::tag`]) over the process's vocabulary (old form).
-#[must_use]
-pub fn tag(chars: &[char], at: usize) -> Option<(Tag, usize)> {
-    installed().tag(chars, at)
-}
-
 impl Forms {
-    /// The component a link to `url` is in this vocabulary: [`from_url`].
+    /// Match a link against the vocabulary's href formats and label it with its own words or the matched form.
     #[must_use]
     pub fn from_url(&self, url: &str, words: Option<&str>) -> Option<Tag> {
         let (name, form, props) = self
@@ -189,19 +152,28 @@ impl Forms {
     }
 }
 
-/// A web address's host, `www.` off (`https://www.example.com/a` gives `example.com`).
+/// Strip user information only from the authority, preserving any @ in the path or query.
+fn display_address(url: &str) -> (&str, &str) {
+    let rest = match url.split_once("://") {
+        Some((scheme, rest)) if !scheme.contains(['/', '?', '#']) => rest,
+        Some(_) | None => url.strip_prefix("//").unwrap_or(url),
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let host = host.strip_prefix("www.").unwrap_or(host);
+    (host, &rest[authority.len() - host.len()..])
+}
+
+/// Host and optional port as shown by a table's URL cell.
 #[must_use]
 pub fn host(url: &str) -> &str {
-    let rest = url.split_once("://").map_or(url, |(_, r)| r);
-    let h = rest.split(['/', '?', '#']).next().unwrap_or(rest);
-    h.strip_prefix("www.").unwrap_or(h)
+    display_address(url).0
 }
 
 /// A web address as words: without its scheme, `www.` or a trailing `/` (`example.com/doc`).
 #[must_use]
 pub fn bare(url: &str) -> &str {
-    let rest = url.split_once("://").map_or(url, |(_, r)| r);
-    let rest = rest.strip_prefix("www.").unwrap_or(rest);
+    let rest = display_address(url).1;
     rest.strip_suffix('/').unwrap_or(rest)
 }
 
@@ -585,14 +557,22 @@ mod tests {
         assert!(open_target("ftp://x", None, "/c", "/h") == Err(Refused::NotATarget { loc: "ftp://x".to_owned() }));
     }
 
-    /// The old free functions read the process's vocabulary through the same `Forms` methods (the only test that
-    /// installs it, so no other test races it).
     #[test]
-    fn the_old_forms_read_the_installed_vocabulary() {
-        install(vocabulary());
-        assert!(known("PR") && !known("Nope"));
-        let c: Vec<char> = r#"<PR repo="a/b" n={3}/>"#.chars().collect();
-        assert_eq!(tag(&c, 0).unwrap().0.label, "#3");
-        assert_eq!(from_url("https://github.com/a/b/pull/3", None).unwrap().name, "PR");
+    fn display_omits_userinfo_only_in_the_authority() {
+        let url = "https://user@www.example.com:8080/@doc?q=a@b";
+        assert_eq!(host(url), "example.com:8080");
+        assert_eq!(bare(url), "example.com:8080/@doc?q=a@b");
+        assert_eq!(bare("//user@www.example.com/@doc"), "example.com/@doc");
+        assert_eq!(host("example.com/?next=https://other.com"), "example.com");
+    }
+
+    #[test]
+    fn vocabularies_are_independent() {
+        let v = Forms::new(vocabulary());
+        let empty = Forms::default();
+        let url = "https://github.com/a/b/pull/3";
+        assert!(v.known("PR") && !empty.known("PR"));
+        assert_eq!(v.from_url(url, None).unwrap().name, "PR");
+        assert!(empty.from_url(url, None).is_none());
     }
 }

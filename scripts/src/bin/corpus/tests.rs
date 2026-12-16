@@ -967,12 +967,33 @@ fn cli_and_json_parse_all_ledger_mirror_envelope_and_perses_options() {
 }
 
 #[test]
+fn offline_exact_selector_reads_nested_registry_cache() {
+    let tmp = TempDir::new("corpus-selector-").expect("tempdir");
+    let registry = tmp.path().join("index.crates.io-1949cf8c6b5b557f");
+    std::fs::create_dir(&registry).expect("create cache");
+    let archive = registry.join("serde-1.0.219.crate");
+    std::fs::write(&archive, b"archive").expect("write archive");
+    let args = Args {
+        source: Source::Top,
+        offline: true,
+        only: vec!["serde@1.0.219".to_owned()],
+        local_cache: tmp.path().to_owned(),
+        ..Args::default()
+    };
+    let specs = super::load_suite_specs(&args, tmp.path(), &[]).expect("exact selector");
+    assert_eq!(specs.len(), 1);
+    assert_eq!(specs[0].tarball.as_ref(), Some(&archive));
+}
+
+#[test]
 fn local_mirror_serves_cached_tarballs_without_network() {
     let tmp = TempDir::new("blaze-corpus-mirror-unit-").expect("tempdir");
     let mirror_dir = tmp.path();
     let tarball = mirror_dir.join("serde-1.0.219.crate");
     std::fs::write(&tarball, b"dummy-tarball-bytes").expect("write tarball");
-    assert_eq!(mirror::find_tarball(mirror_dir, "serde", "1.0.219"), Some(tarball));
-    assert_eq!(mirror::find_tarball(mirror_dir, "missing", "0.1.0"), None);
-    assert_eq!(mirror::find_tarball(mirror_dir, "../escape", "1.0.0"), None);
+    assert_eq!(mirror::find_tarball(mirror_dir, "serde", "1.0.219"), Ok(Some(tarball)));
+    assert_eq!(mirror::find_tarball(mirror_dir, "missing", "0.1.0"), Ok(None));
+    assert!(mirror::find_tarball(mirror_dir, "../escape", "1.0.0").is_err());
+    std::fs::create_dir(mirror_dir.join("bad-1.0.0.crate")).expect("fake archive directory");
+    assert!(mirror::find_tarball(mirror_dir, "bad", "1.0.0").is_err());
 }

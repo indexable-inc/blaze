@@ -389,10 +389,10 @@ fn lint(body: &[Tok]) -> Option<Lint> {
                 "eval_always" => lint.eval_always = truth(j + 2),
                 "feature_gate" => lint.gate = ident(rest.get(j + 2)).map(str::to_owned),
                 "edition" if j > 0 && rest[j - 1] == Tok::Punct('@') => {
-                    let edition = ident(rest.get(j + 1)).unwrap_or_default().to_owned();
-                    // `=>` is two tokens.
-                    let level = ident(rest.get(j + 4)).unwrap_or_default().to_owned();
-                    lint.edition = Some((edition, level));
+                    let [Tok::Ident(edition), Tok::Punct('='), Tok::Punct('>'), Tok::Ident(level), ..] = &rest[j + 1..] else {
+                        fail(SCRIPT, &format!("{}: expected `@edition EditionYYYY => Level`", lint.name))
+                    };
+                    lint.edition = Some((edition.clone(), level.clone()));
                 }
                 "future_incompatible" => {
                     let Some(open) = (j..rest.len()).find(|&k| rest[k] == Tok::Open('{')) else {

@@ -30,16 +30,6 @@ pub const LIVE: &str = "ui::inline::live";
 /// it); its owner holds it beside its `Formulas`. Read once the scene is loaded; a module missing is a scene bug, named.
 #[must_use]
 pub fn forms(w: WorldRef<'_>) -> Forms {
-    Forms::new(by_name(w))
-}
-
-/// [`forms`] made the process's vocabulary, for the callers of harness-native-ui-inline's old free functions
-/// (`tag`, `from_url`, `known`). Old form: it goes with them, once each holds a [`Forms`].
-pub fn install(w: WorldRef<'_>) {
-    harness_native_ui_inline::install(by_name(w));
-}
-
-fn by_name(w: WorldRef<'_>) -> BTreeMap<String, Form> {
     let m = w.try_lookup(MODULE).unwrap_or_else(|| panic!("the scene has no {MODULE} (inline.flecs)"));
     let mut forms = BTreeMap::new(); // alloc: the vocabulary, kept by its owner.
     m.each_child(|c| {
@@ -54,7 +44,7 @@ fn by_name(w: WorldRef<'_>) -> BTreeMap<String, Form> {
             forms.insert(c.name(), form);
         }
     });
-    forms
+    Forms::new(forms)
 }
 
 /// What every chip shares (`ui.inline.look`): its icon's ink and its corners. Missing is a scene bug, named.

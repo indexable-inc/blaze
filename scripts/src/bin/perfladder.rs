@@ -42,7 +42,7 @@ use blaze_script::{
     TempDir,
     child::{self, Ended},
     json::{self, Value},
-    read_text_lossy, repo_root, which,
+    read_text_lossy, repo_root_from, which,
 };
 
 use self::{
@@ -155,7 +155,16 @@ impl WorkSpace {
                     .map_err(|err| format!("create work dir {}: {err}", dir.display()))?;
                 let root = fs::canonicalize(dir)
                     .map_err(|err| format!("resolve work dir {}: {err}", dir.display()))?;
-                Ok(Self { _temp: None, root })
+                // Never delete or reuse a previous invocation's projects, stores, or logs.
+                for attempt in 0..1024 {
+                    let run = root.join(format!("perfladder-{}-{attempt}", std::process::id()));
+                    match fs::create_dir(&run) {
+                        Ok(()) => return Ok(Self { _temp: None, root: run }),
+                        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                        Err(err) => return Err(format!("create {}: {err}", run.display())),
+                    }
+                }
+                Err(format!("no free run directory under {}", root.display()))
             }
             None => {
                 let temp = TempDir::new("perfladder-")
@@ -183,7 +192,7 @@ impl Runner {
     fn new(work_root: &Path, timeout_secs: u64) -> Result<Self, String> {
         let home_dir = env::var_os(blaze_paths::env_vars::HOME)
             .ok_or_else(|| format!("{} is not set in environment", blaze_paths::env_vars::HOME))?;
-        let path_env = env::var_os("PATH").unwrap_or_else(|| OsString::from("/usr/bin:/bin"));
+        let path_env = env::var_os("PATH").ok_or_else(|| "PATH is not set".to_owned())?;
         let available = thread::available_parallelism()
             .map_err(|err| format!("query available parallelism: {err}"))?;
         let logical_cores = u32::try_from(available.get())
@@ -293,10 +302,6 @@ impl Runner {
     ) -> Result<ProfileSummary, String> {
         let proj_dir = run_root.join(format!("proj-{tag}"));
         let store_dir = run_root.join(format!("home-{tag}"));
-        if store_dir.exists() {
-            fs::remove_dir_all(&store_dir)
-                .map_err(|err| format!("clean {}: {err}", store_dir.display()))?;
-        }
         materialize_workspace(&proj_dir, ws)?;
 
         if ws.requires_seed_warmup {
@@ -356,18 +361,46 @@ fn resolve_blaze_bin(explicit: Option<&Path>) -> Result<PathBuf, String> {
     })
 }
 
-fn resolve_revision_id(explicit: Option<&str>) -> String {
-    if let Some(rev) = explicit {
-        return rev.to_owned();
-    }
-    format!("local-{}", now_epoch_s())
+fn kpi_row(
+    opts: &CommonOpts,
+    crate_name: String,
+    profile: &ProfileSummary,
+    cores: u32,
+    stressor: Option<Stressor>,
+    wall_ms: f64,
+) -> Result<KpiRow, String> {
+    let ts_epoch_s = now_epoch_s()?;
+    let incremental = stressor == Some(Stressor::IncStore);
+    Ok(KpiRow {
+        revision_id: opts.revision_id.clone().unwrap_or_else(|| format!("local-{ts_epoch_s}")),
+        crate_name,
+        cold_ms: if incremental { 0.0 } else { wall_ms },
+        warm_ms: 0.0,
+        inc_ms: if incremental { wall_ms } else { 0.0 },
+        rss_mb: profile.rss_mb,
+        binary_bytes: 0,
+        fsyncs: profile.fsyncs,
+        inlines: profile.inlines,
+        parallelism: profile.avg_cores,
+        brier_score: 0.0,
+        cores,
+        cpu_load_milli: 0,
+        warm_vs_cold: (if incremental { "warm" } else { "cold" }).to_owned(),
+        thermal: "nominal".to_owned(),
+        ts_epoch_s,
+    })
 }
 
-fn resolve_kpi_path(explicit: Option<&Path>) -> PathBuf {
-    match explicit {
-        Some(p) => p.to_path_buf(),
-        None => repo_root().join(DEFAULT_KPIS_REL),
+fn record_kpi(opts: &CommonOpts, row: KpiRow) -> Result<(), String> {
+    if let Some(path) = &opts.kpi_file {
+        return record_kpis_to_file(path, &[row]);
     }
+    let cwd = env::current_dir()
+        .map_err(|err| format!("resolve current directory for KPI ledger: {err}; pass --kpi-file"))?;
+    let root = repo_root_from(&cwd).ok_or_else(|| {
+        format!("no checkout found from {}; pass --kpi-file <path>", cwd.display())
+    })?;
+    record_kpis_to_file(&root.join(DEFAULT_KPIS_REL), &[row])
 }
 
 fn main() -> ExitCode {
@@ -689,36 +722,18 @@ fn ladder_command(rest: &[String]) -> Result<bool, String> {
     let total_wall_ms = started.elapsed().as_secs_f64() * 1000.0;
 
     if opts.record_kpi {
-        let rev = resolve_revision_id(opts.revision_id.as_deref());
-        let ts = now_epoch_s();
-        let warm_ms = rungs
-            .iter()
-            .find(|r| r.label == "warm_noop")
-            .map_or(0.0, |r| r.profile.wall_ms);
-        let inc_ms = rungs
-            .iter()
-            .find(|r| r.label == "warm_1line_edit")
-            .map_or(0.0, |r| r.profile.wall_ms);
-        let hello = rungs.iter().find(|r| r.label == "hello_world");
-        let kpi_row = KpiRow {
-            revision_id: rev,
-            crate_name: "perfladder_hello_world".to_owned(),
-            cold_ms: hello.map_or(0.0, |r| r.profile.wall_ms),
-            warm_ms,
-            inc_ms,
-            rss_mb: hello.map_or(0.0, |r| r.profile.rss_mb),
-            binary_bytes: 0,
-            fsyncs: hello.map_or(0, |r| r.profile.fsyncs),
-            inlines: hello.map_or(0, |r| r.profile.inlines),
-            parallelism: hello.map_or(0.0, |r| r.profile.avg_cores),
-            brier_score: 0.0,
-            cores: opts.workers.unwrap_or(runner.logical_cores),
-            cpu_load_milli: 0,
-            warm_vs_cold: "cold".to_owned(),
-            thermal: "nominal".to_owned(),
-            ts_epoch_s: ts,
+        let profile = |label: &str| {
+            rungs.iter().find(|r| r.label == label).map(|r| &r.profile)
+                .ok_or_else(|| format!("missing ladder rung {label}"))
         };
-        record_kpis_to_file(&resolve_kpi_path(opts.kpi_file.as_deref()), &[kpi_row])?;
+        let hello = profile("hello_world")?;
+        let mut row = kpi_row(
+            &opts, "perfladder_hello_world".to_owned(), hello,
+            opts.workers.unwrap_or(runner.logical_cores), None, hello.wall_ms,
+        )?;
+        row.warm_ms = profile("warm_noop")?.wall_ms;
+        row.inc_ms = profile("warm_1line_edit")?.wall_ms;
+        record_kpi(&opts, row)?;
     }
 
     if opts.as_json {
@@ -799,10 +814,10 @@ fn scale_command(rest: &[String]) -> Result<bool, String> {
     let mut measurements: Vec<(usize, ProfileSummary)> = Vec::with_capacity(sample_count);
     let mut points: Vec<ScalingPoint> = Vec::with_capacity(sample_count);
 
-    for &n in &sizes {
+    for (index, &n) in sizes.iter().enumerate() {
         let spec = generate_stressor(stressor, n);
         for rep in 0..repeats {
-            let tag = format!("scale-{}-{n}-r{rep}", stressor.as_str());
+            let tag = format!("scale-{index}-{}-{n}-r{rep}", stressor.as_str());
             let prof = runner.measure_stressor(
                 &blaze_bin,
                 &spec,
@@ -821,29 +836,11 @@ fn scale_command(rest: &[String]) -> Result<bool, String> {
 
     if opts.record_kpi {
         if let Some((last_n, last_prof)) = measurements.last() {
-            let row = KpiRow {
-                revision_id: resolve_revision_id(opts.revision_id.as_deref()),
-                crate_name: format!("scale_{}_{last_n}", stressor.as_str()),
-                cold_ms: if stressor == Stressor::IncStore { 0.0 } else { last_prof.wall_ms },
-                warm_ms: 0.0,
-                inc_ms: if stressor == Stressor::IncStore { last_prof.wall_ms } else { 0.0 },
-                rss_mb: last_prof.rss_mb,
-                binary_bytes: 0,
-                fsyncs: last_prof.fsyncs,
-                inlines: last_prof.inlines,
-                parallelism: last_prof.avg_cores,
-                brier_score: 0.0,
-                cores: opts.workers.unwrap_or(runner.logical_cores),
-                cpu_load_milli: 0,
-                warm_vs_cold: if stressor == Stressor::IncStore {
-                    "warm".to_owned()
-                } else {
-                    "cold".to_owned()
-                },
-                thermal: "nominal".to_owned(),
-                ts_epoch_s: now_epoch_s(),
-            };
-            record_kpis_to_file(&resolve_kpi_path(opts.kpi_file.as_deref()), &[row])?;
+            let row = kpi_row(
+                &opts, format!("scale_{}_{last_n}", stressor.as_str()), last_prof,
+                opts.workers.unwrap_or(runner.logical_cores), Some(stressor), last_prof.wall_ms,
+            )?;
+            record_kpi(&opts, row)?;
         }
     }
 
@@ -940,25 +937,12 @@ fn amdahl_command(rest: &[String]) -> Result<bool, String> {
 
     if opts.record_kpi {
         if let Some((max_p, max_prof)) = measurements.iter().max_by_key(|(c, _)| *c) {
-            let row = KpiRow {
-                revision_id: resolve_revision_id(opts.revision_id.as_deref()),
-                crate_name: format!("amdahl_{}_{size}", stressor.as_str()),
-                cold_ms: max_prof.wall_ms,
-                warm_ms: 0.0,
-                inc_ms: 0.0,
-                rss_mb: max_prof.rss_mb,
-                binary_bytes: 0,
-                fsyncs: max_prof.fsyncs,
-                inlines: max_prof.inlines,
-                parallelism: report.effective_parallelism,
-                brier_score: 0.0,
-                cores: *max_p,
-                cpu_load_milli: 0,
-                warm_vs_cold: "cold".to_owned(),
-                thermal: "nominal".to_owned(),
-                ts_epoch_s: now_epoch_s(),
-            };
-            record_kpis_to_file(&resolve_kpi_path(opts.kpi_file.as_deref()), &[row])?;
+            let mut row = kpi_row(
+                &opts, format!("amdahl_{}_{size}", stressor.as_str()), max_prof,
+                *max_p, Some(stressor), max_prof.wall_ms,
+            )?;
+            row.parallelism = report.effective_parallelism;
+            record_kpi(&opts, row)?;
         }
     }
 
@@ -1115,29 +1099,15 @@ fn ab_command(rest: &[String]) -> Result<bool, String> {
     let cand_label = candidate.display().to_string();
 
     if opts.record_kpi {
-        let row = KpiRow {
-            revision_id: resolve_revision_id(opts.revision_id.as_deref()),
-            crate_name: format!("ab_{}_{size}", stressor.as_str()),
-            cold_ms: report.candidate.p50,
-            warm_ms: 0.0,
-            inc_ms: 0.0,
-            rss_mb: last_cand_prof.as_ref().map_or(0.0, |p| p.rss_mb),
-            binary_bytes: 0,
-            fsyncs: last_cand_prof.as_ref().map_or(0, |p| p.fsyncs),
-            inlines: last_cand_prof.as_ref().map_or(0, |p| p.inlines),
-            parallelism: last_cand_prof.as_ref().map_or(0.0, |p| p.avg_cores),
-            brier_score: 0.0,
-            cores: opts.workers.unwrap_or(runner.logical_cores),
-            cpu_load_milli: 0,
-            warm_vs_cold: "cold".to_owned(),
-            thermal: if report.baseline.bimodal_or_noisy || report.candidate.bimodal_or_noisy {
-                "noisy".to_owned()
-            } else {
-                "nominal".to_owned()
-            },
-            ts_epoch_s: now_epoch_s(),
-        };
-        record_kpis_to_file(&resolve_kpi_path(opts.kpi_file.as_deref()), &[row])?;
+        let profile = last_cand_prof.as_ref().ok_or("missing candidate profile")?;
+        let mut row = kpi_row(
+            &opts, format!("ab_{}_{size}", stressor.as_str()), profile,
+            opts.workers.unwrap_or(runner.logical_cores), Some(stressor), report.candidate.p50,
+        )?;
+        if report.baseline.bimodal_or_noisy || report.candidate.bimodal_or_noisy {
+            row.thermal = "noisy".to_owned();
+        }
+        record_kpi(&opts, row)?;
     }
 
     if opts.as_json {
@@ -1262,27 +1232,34 @@ meter        accounted of the process's totals: user 2400ms · most resident 256
 # Committed repo KPI baseline ledger (`tools/orc/kpis.tab`).\n\
 [[revision_id crate cold_ms warm_ms inc_ms rss_mb binary_bytes fsyncs inlines parallelism brier_score cores cpu_load_milli warm_vs_cold thermal ts_epoch_s];\n\
   [r20261209-01 hello_world 21000.0 140.0 135.0 110.0 3479552 17 1432 5.6 0.03 16 125 warm nominal 1796790800]]\n";
-        let appended = append_kpi_tab_text(
-            seed_tab,
-            &[KpiRow {
-                revision_id: "r20261209-02".to_owned(),
-                crate_name: "perfladder_hello_world".to_owned(),
-                cold_ms: 950.0,
-                warm_ms: 42.0,
-                inc_ms: 68.0,
-                rss_mb: 88.5,
-                binary_bytes: 0,
-                fsyncs: 4,
-                inlines: 120,
-                parallelism: 6.2,
-                brier_score: 0.02,
-                cores: 16,
-                cpu_load_milli: 100,
-                warm_vs_cold: "cold".to_owned(),
-                thermal: "nominal".to_owned(),
-                ts_epoch_s: 1_796_800_000,
-            }],
-        );
+        let rows = [KpiRow {
+            revision_id: "r20261209-02".to_owned(),
+            crate_name: "perfladder_hello_world".to_owned(),
+            cold_ms: 950.0,
+            warm_ms: 42.0,
+            inc_ms: 68.0,
+            rss_mb: 88.5,
+            binary_bytes: 0,
+            fsyncs: 4,
+            inlines: 120,
+            parallelism: 6.2,
+            brier_score: 0.02,
+            cores: 16,
+            cpu_load_milli: 100,
+            warm_vs_cold: "cold".to_owned(),
+            thermal: "nominal".to_owned(),
+            ts_epoch_s: 1_796_800_000,
+        }];
+        let reordered = seed_tab.replace("cold_ms warm_ms", "warm_ms cold_ms");
+        let short = seed_tab.replace(" nominal 1796790800", " nominal");
+        let quoted = seed_tab.replace("r20261209-01", r#""revision ] \"example\"""#);
+        let appended = match append_kpi_tab_text(seed_tab, &rows) {
+            Ok(text) => text,
+            Err(detail) => {
+                cases.push(SelftestCase { name: "kpi_tab_append_roundtrip", passed: false, detail });
+                return cases;
+            }
+        };
         let row_lines: Vec<&str> = appended
             .lines()
             .filter(|l| l.trim_start().starts_with('[') && !l.trim_start().starts_with("[["))
@@ -1291,6 +1268,10 @@ meter        accounted of the process's totals: user 2400ms · most resident 256
             .last()
             .map_or(0, |l| l.trim().trim_matches(|c| c == '[' || c == ']').split_whitespace().count());
         let pass = row_lines.len() == 2
+            && append_kpi_tab_text(&reordered, &rows).is_err()
+            && append_kpi_tab_text(&short, &rows).is_err()
+            && append_kpi_tab_text(&quoted, &rows).is_ok()
+            && append_kpi_tab_text(seed_tab.trim_end().trim_end_matches(']'), &rows).is_err()
             && last_cols == 16
             && appended.trim_end().ends_with("]]")
             && appended.contains("r20261209-01")

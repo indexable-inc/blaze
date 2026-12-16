@@ -13,6 +13,7 @@ use crate::components::GpuSlot;
 use crate::error::UiError;
 use crate::shaders::{ClipRectGpu, GlyphInst, RectInst, ViewportUniform, prim_kind};
 use crate::types::{Rect, Rgba};
+use crate::virtual_list::usize_to_f32;
 
 /// Contiguous instance patch range (`[start .. start + count)`) for partial WebGPU `writeBuffer`.
 #[repr(C)]
@@ -73,13 +74,42 @@ const ROW6_SYMBOLS: [char; 16] = [
 ];
 
 #[inline]
-fn u8_to_f32(v: u8) -> f32 {
-    f32::from(v)
-}
-
-#[inline]
 fn usize_to_u32_sat(v: usize) -> u32 {
     u32::try_from(v).unwrap_or(u32::MAX)
+}
+
+fn slot_slice<T>(slab: &mut [T], start: u32, cap: u32, len: u32) -> Option<&mut [T]> {
+    if len > cap {
+        return None;
+    }
+    slab.get_mut(blaze_int::idx(start)..blaze_int::idx(start.checked_add(cap)?))
+}
+
+// Both old and new spans are bounded by the validated slot. Entries beyond the
+// new length must be explicitly culled or they remain visible on the GPU.
+fn patch_instances<T: Copy + PartialEq>(
+    dst: &mut [T],
+    start: u32,
+    old_len: u32,
+    new: &[T],
+    culled: T,
+) -> Option<GpuPatch> {
+    let span = new.len().max(blaze_int::idx(old_len));
+    let mut lo = span;
+    let mut hi = 0;
+    for (i, cell) in dst.iter_mut().take(span).enumerate() {
+        let next = new.get(i).copied().unwrap_or(culled);
+        if *cell != next {
+            *cell = next;
+            lo = lo.min(i);
+            hi = i + 1;
+        }
+    }
+    if lo < hi {
+        Some(GpuPatch { start: start + usize_to_u32_sat(lo), count: usize_to_u32_sat(hi - lo) })
+    } else {
+        None
+    }
 }
 
 /// Draw list frame buffers for base UI (`layer 0`) and floating overlays (`layer 1`), supporting
@@ -195,8 +225,8 @@ impl<A: Allocator + Copy> DrawList<A> {
         new_rects: &[RectInst],
         new_glyphs: &[GlyphInst],
     ) -> Result<bool, UiError> {
-        let new_r_len = usize_to_u32_sat(new_rects.len());
-        let new_g_len = usize_to_u32_sat(new_glyphs.len());
+        let new_r_len = u32::try_from(new_rects.len()).map_err(|_| UiError::CapacityExceeded)?;
+        let new_g_len = u32::try_from(new_glyphs.len()).map_err(|_| UiError::CapacityExceeded)?;
         if new_r_len > slot.rect_cap || new_g_len > slot.glyph_cap {
             return Ok(false);
         }
@@ -223,70 +253,24 @@ impl<A: Allocator + Copy> DrawList<A> {
             )
         };
 
-        let r_start = usize::try_from(slot.rect_start).unwrap_or(0);
-        let r_cap = usize::try_from(slot.rect_cap).unwrap_or(0);
-        let old_r_len = usize::try_from(slot.rect_len).unwrap_or(0);
-        if r_cap > 0 {
-            let r_end = r_start.saturating_add(r_cap);
-            let Some(dst) = rects.as_mut_slice().get_mut(r_start..r_end) else {
-                return Ok(false);
-            };
-            let span = new_rects.len().max(old_r_len).min(r_cap);
-            let mut lo = span;
-            let mut hi = 0usize;
-            for i in 0..span {
-                let next_v = new_rects.get(i).copied().unwrap_or_else(culled_rect_inst);
-                if let Some(cell) = dst.get_mut(i) {
-                    if *cell != next_v {
-                        *cell = next_v;
-                        if i < lo {
-                            lo = i;
-                        }
-                        hi = i + 1;
-                    }
-                }
-            }
-            if lo < hi {
-                r_patches
-                    .try_push(GpuPatch {
-                        start: slot.rect_start.saturating_add(usize_to_u32_sat(lo)),
-                        count: usize_to_u32_sat(hi - lo),
-                    })
-                    .map_err(|r| UiError::Alloc(r.why))?;
-            }
+        // Validate both ranges and reserve journal space before either slab changes.
+        let Some(r_dst) = slot_slice(rects.as_mut_slice(), slot.rect_start, slot.rect_cap, slot.rect_len) else {
+            return Ok(false);
+        };
+        let Some(g_dst) = slot_slice(glyphs.as_mut_slice(), slot.glyph_start, slot.glyph_cap, slot.glyph_len) else {
+            return Ok(false);
+        };
+        if slot.rect_len.max(new_r_len) > 0 {
+            r_patches.try_reserve(1)?;
         }
-
-        let g_start = usize::try_from(slot.glyph_start).unwrap_or(0);
-        let g_cap = usize::try_from(slot.glyph_cap).unwrap_or(0);
-        let old_g_len = usize::try_from(slot.glyph_len).unwrap_or(0);
-        if g_cap > 0 {
-            let g_end = g_start.saturating_add(g_cap);
-            let Some(dst) = glyphs.as_mut_slice().get_mut(g_start..g_end) else {
-                return Ok(false);
-            };
-            let span = new_glyphs.len().max(old_g_len).min(g_cap);
-            let mut lo = span;
-            let mut hi = 0usize;
-            for i in 0..span {
-                let next_v = new_glyphs.get(i).copied().unwrap_or_else(culled_glyph_inst);
-                if let Some(cell) = dst.get_mut(i) {
-                    if *cell != next_v {
-                        *cell = next_v;
-                        if i < lo {
-                            lo = i;
-                        }
-                        hi = i + 1;
-                    }
-                }
-            }
-            if lo < hi {
-                g_patches
-                    .try_push(GpuPatch {
-                        start: slot.glyph_start.saturating_add(usize_to_u32_sat(lo)),
-                        count: usize_to_u32_sat(hi - lo),
-                    })
-                    .map_err(|r| UiError::Alloc(r.why))?;
-            }
+        if slot.glyph_len.max(new_g_len) > 0 {
+            g_patches.try_reserve(1)?;
+        }
+        if let Some(patch) = patch_instances(r_dst, slot.rect_start, slot.rect_len, new_rects, culled_rect_inst()) {
+            r_patches.push(patch);
+        }
+        if let Some(patch) = patch_instances(g_dst, slot.glyph_start, slot.glyph_len, new_glyphs, culled_glyph_inst()) {
+            g_patches.push(patch);
         }
 
         slot.rect_len = new_r_len;
@@ -522,12 +506,7 @@ impl<A: Allocator + Copy> DrawList<A> {
     /// Measure the advance width of `text` at `font_px` using the Berkeley Mono advance ratio.
     #[inline]
     pub fn measure_text(&self, text: &str, font_px: f32) -> f32 {
-        let mut cols: u32 = 0;
-        for _ in text.chars() {
-            cols = cols.saturating_add(1);
-        }
-        let cols_f = u16::try_from(cols).map_or(10_000.0, f32::from);
-        cols_f * font_px * self.advance_ratio
+        usize_to_f32(text.chars().count()) * (font_px * self.advance_ratio).max(1.0)
     }
 
     /// Draw single-line UTF-8 text at `(x, y)` (top-left of line box) with Berkeley Mono ligatures.
@@ -556,60 +535,42 @@ impl<A: Allocator + Copy> DrawList<A> {
 
         let total_w = self.measure_text(text, font_px);
         let needs_ellipsis = total_w > max_w + 0.5;
-        let limit_x = if needs_ellipsis { x + (max_w - adv).max(0.0) } else { x + max_w + 1.0 };
-
-        let bytes = text.as_bytes();
-        let mut cx = x;
-        let mut i: usize = 0;
-
-        while i < bytes.len() {
-            if cx + adv > limit_x {
-                if needs_ellipsis && cx + adv <= x + max_w + 0.5 {
+        // Keep advances relative to the line start. Adding a single cell to
+        // a large absolute x can round back to x and disable clipping.
+        let limit = if needs_ellipsis { (max_w - adv).max(0.0) } else { max_w + 0.5 };
+        let mut cols = 0usize;
+        let mut chars = text.chars().peekable();
+        while let Some(ch) = chars.next() {
+            let cx = x + usize_to_f32(cols) * adv;
+            let next_w = usize_to_f32(cols + 1) * adv;
+            if next_w > limit {
+                if needs_ellipsis && next_w <= max_w + 0.5 {
                     self.emit_atlas_cell(cx, y_off, cell_w, cell_h, 5, 6, 1, color, clip_id)?;
-                    cx += adv;
+                    cols += 1;
                 }
                 break;
             }
-
-            // Check Berkeley Mono double-width OpenType ligatures (row 7) when 2 ASCII bytes fit.
-            if i + 1 < bytes.len() && cx + adv * 2.0 <= limit_x {
-                if let (Some(&b0), Some(&b1)) = (bytes.get(i), bytes.get(i + 1)) {
-                    let mut lig_col: Option<u8> = None;
-                    for (pat, idx) in LIGATURES {
-                        if pat[0] == b0 && pat[1] == b1 {
-                            lig_col = Some(idx * 2);
-                            break;
-                        }
-                    }
-                    if let Some(col) = lig_col {
-                        let x_pad = (cell_w - adv) * 0.5;
-                        self.emit_atlas_cell(cx - x_pad * 2.0, y_off, cell_w * 2.0, cell_h, col, 7, 2, color, clip_id)?;
-                        cx += adv * 2.0;
-                        i += 2;
+            let x_pad = (cell_w - adv) * 0.5;
+            if usize_to_f32(cols + 2) * adv <= limit {
+                if let Some(&next) = chars.peek() {
+                    if let Some((_, idx)) = LIGATURES.iter().find(|(pat, _)| {
+                        char::from(pat[0]) == ch && char::from(pat[1]) == next
+                    }) {
+                        self.emit_atlas_cell(cx - x_pad * 2.0, y_off, cell_w * 2.0, cell_h, *idx * 2, 7, 2, color, clip_id)?;
+                        let _ = chars.next();
+                        cols += 2;
                         continue;
                     }
                 }
             }
-
-            // Decode next UTF-8 scalar cleanly without panics.
-            let rest = text.get(i..).unwrap_or("");
-            let Some(ch) = rest.chars().next() else { break };
-            let ch_len = ch.len_utf8();
-
-            if ch == ' ' {
-                cx += adv;
-                i += ch_len;
-                continue;
+            if ch != ' ' {
+                if let Some((col, row)) = lookup_glyph_cell(ch) {
+                    self.emit_atlas_cell(cx - x_pad, y_off, cell_w, cell_h, col, row, 1, color, clip_id)?;
+                }
             }
-
-            if let Some((col, row)) = lookup_glyph_cell(ch) {
-                let x_pad = (cell_w - adv) * 0.5;
-                self.emit_atlas_cell(cx - x_pad, y_off, cell_w, cell_h, col, row, 1, color, clip_id)?;
-            }
-            cx += adv;
-            i += ch_len;
+            cols += 1;
         }
-        Ok(cx - x)
+        Ok(usize_to_f32(cols) * adv)
     }
 
     fn emit_atlas_cell(
@@ -624,10 +585,10 @@ impl<A: Allocator + Copy> DrawList<A> {
         color: Rgba,
         clip_id: u32,
     ) -> Result<(), UiError> {
-        let u0 = u8_to_f32(col) / ATLAS_COLS;
-        let u1 = u8_to_f32(col.saturating_add(col_span)) / ATLAS_COLS;
-        let v0 = u8_to_f32(row) / ATLAS_ROWS;
-        let v1 = u8_to_f32(row.saturating_add(1)) / ATLAS_ROWS;
+        let u0 = f32::from(col) / ATLAS_COLS;
+        let u1 = f32::from(col.saturating_add(col_span)) / ATLAS_COLS;
+        let v0 = f32::from(row) / ATLAS_ROWS;
+        let v1 = f32::from(row.saturating_add(1)) / ATLAS_ROWS;
         self.push_glyph_inst(GlyphInst {
             rect: [x, y, x + w, y + h],
             uv: [u0, v0, u1, v1],
@@ -638,16 +599,48 @@ impl<A: Allocator + Copy> DrawList<A> {
 }
 
 fn lookup_glyph_cell(ch: char) -> Option<(u8, u8)> {
-    let code = u32::from(ch);
-    if (u32::from(ATLAS_FIRST_CHAR)..=u32::from(ATLAS_LAST_CHAR)).contains(&code) {
-        let idx = u8::try_from(code - u32::from(ATLAS_FIRST_CHAR)).ok()?;
-        return Some((idx % 16, idx / 16));
+    if let Ok(code) = u8::try_from(ch) {
+        if (ATLAS_FIRST_CHAR..=ATLAS_LAST_CHAR).contains(&code) {
+            let idx = code - ATLAS_FIRST_CHAR;
+            return Some((idx % 16, idx / 16));
+        }
     }
-    for (i, &sym) in ROW6_SYMBOLS.iter().enumerate() {
+    for (col, &sym) in (0u8..).zip(ROW6_SYMBOLS.iter()) {
         if sym == ch {
-            let col = u8::try_from(i).ok()?;
             return Some((col, 6));
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn malformed_glyph_range_does_not_partially_patch_rects() {
+        let mut draw = DrawList::new_in(blaze_own::testing::heap().alloc());
+        draw.begin_frame(100.0, 100.0, 1.0, 0.0).expect("frame");
+        draw.reserve_slack(0, 1, 0).expect("slack");
+        let mut slot = GpuSlot { rect_cap: 1, glyph_cap: 1, ..GpuSlot::default() };
+        let inst = RectInst::default();
+        assert_eq!(draw.patch_slot(&mut slot, &[inst], &[]), Ok(false));
+        assert_eq!(draw.rects.as_slice(), &[culled_rect_inst()]);
+        assert!(draw.rect_patches.is_empty());
+        slot.glyph_cap = 0;
+        assert_eq!(draw.patch_slot(&mut slot, &[inst], &[]), Ok(true));
+        assert_eq!(draw.rect_patches.as_slice(), &[GpuPatch { start: 0, count: 1 }]);
+        assert_eq!(draw.patch_slot(&mut slot, &[], &[]), Ok(true));
+        assert_eq!(draw.rects.as_slice(), &[culled_rect_inst()]);
+    }
+
+    #[test]
+    fn clipping_uses_local_advances_at_large_origins() {
+        let mut draw = DrawList::new_in(blaze_own::testing::heap().alloc());
+        draw.begin_frame(100.0, 100.0, 1.0, 0.0).expect("frame");
+        let width = draw.text_max_width(1.0e10, 0.0, "->abc", 10.0, Rgba::WHITE, 18.0).expect("text");
+        assert_eq!(width, 18.0);
+        assert_eq!(draw.glyphs.len(), 2); // Ligature and ellipsis.
+        assert_eq!(draw.measure_text("abc", 1.0), 3.0);
+    }
 }

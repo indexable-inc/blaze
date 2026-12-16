@@ -21,28 +21,29 @@ use crate::layout::{LayoutEngine, is_layout_boundary};
 use crate::style::{Align, Direction, LayoutStyle, PaintStyle, Sizing, StylePrefabs};
 use crate::types::{Edges, Rect, Theme, ThemeKind};
 
-/// Kind of run-once reactive hole bound to an ECS widget entity.
-enum ReactiveBinding<A: Allocator + Copy + 'static> {
-    Label {
-        entity: Entity,
-        memo: Memo<OwnString<A>>,
-        last_epoch: u64,
-    },
-    SubText {
-        entity: Entity,
-        memo: Memo<OwnString<A>>,
-        last_epoch: u64,
-    },
-    Toggle {
-        entity: Entity,
-        memo: Memo<bool>,
-        last_epoch: u64,
-    },
-    BadgeTone {
-        entity: Entity,
-        memo: Memo<BadgeTone>,
-        last_epoch: u64,
-    },
+#[derive(Clone, Copy)]
+enum BindingMemo<A: Allocator + Copy + 'static> {
+    Label(Memo<OwnString<A>>),
+    SubText(Memo<OwnString<A>>),
+    Toggle(Memo<bool>),
+    BadgeTone(Memo<BadgeTone>),
+}
+
+impl<A: Allocator + Copy + 'static> BindingMemo<A> {
+    fn node_id(self) -> blaze_ecs::NodeId {
+        match self {
+            Self::Label(m) | Self::SubText(m) => m.node_id(),
+            Self::Toggle(m) => m.node_id(),
+            Self::BadgeTone(m) => m.node_id(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ReactiveBinding<A: Allocator + Copy + 'static> {
+    entity: Entity,
+    memo: BindingMemo<A>,
+    last_epoch: u64,
 }
 
 /// Complete `#![no_std]` incremental relational ECS UI context.
@@ -133,7 +134,7 @@ impl<A: Allocator + Copy + 'static> UiContext<A> {
     }
 
     /// Mark `entity`'s layout dirty, bubbling up `ChildOf` ONLY to the nearest layout containment
-    /// boundary (`Sizing::Fixed`, `clip`, `scrollable`, or pane root)!
+    /// boundary (fixed dimensions or tree root).
     pub fn mark_layout_dirty(&mut self, entity: Entity) -> Result<(), UiError> {
         let mut cur = entity;
         let mut remaining = self.world.live_count();
@@ -163,13 +164,7 @@ impl<A: Allocator + Copy + 'static> UiContext<A> {
 
     /// Switch the active [`ThemeKind`] and cascade new [`PaintStyle`]s to every widget via `IsA`.
     pub fn set_theme(&mut self, kind: ThemeKind) -> Result<(), UiError> {
-        if self.theme.kind == kind {
-            return Ok(());
-        }
-        self.theme = Theme::from_kind(kind);
-        self.prefabs.apply_theme(&mut self.world, &self.theme)?;
-        self.full_extract_dirty = true;
-        Ok(())
+        self.apply_custom_theme(Theme::from_kind(kind))
     }
 
     /// Apply a custom modified [`Theme`] and cascade via `IsA`.
@@ -177,9 +172,9 @@ impl<A: Allocator + Copy + 'static> UiContext<A> {
         if self.theme == theme {
             return Ok(());
         }
+        self.prefabs.apply_theme(&mut self.world, &theme)?;
         self.theme = theme;
-        self.prefabs.apply_theme(&mut self.world, &self.theme)?;
-        self.full_extract_dirty = true;
+        self.mark_full_dirty();
         Ok(())
     }
 
@@ -195,7 +190,9 @@ impl<A: Allocator + Copy + 'static> UiContext<A> {
                 return Ok(false);
             }
         }
+        self.invalidate_text(entity)?;
         if let Some(existing) = self.world.get_mut::<LabelText<A>>(entity)? {
+            existing.0.try_reserve(text.len().saturating_sub(existing.0.len()))?;
             existing.0.clear();
             existing.0.try_push_str(text)?;
         } else {
@@ -203,20 +200,18 @@ impl<A: Allocator + Copy + 'static> UiContext<A> {
             s.try_push_str(text)?;
             self.world.set(entity, LabelText(s))?;
         }
-        let ls = self
-            .world
-            .get_inherited::<LayoutStyle>(entity)?
-            .copied()
-            .unwrap_or_default();
-        if matches!(ls.width, Sizing::Auto) {
-            self.mark_layout_dirty(entity)?;
-        } else {
-            self.mark_paint_dirty(entity)?;
-        }
         Ok(true)
     }
 
-    /// Equality-guarded secondary/value text update (always layout-contained → `DirtyPaint` only!).
+    fn invalidate_text(&mut self, entity: Entity) -> Result<(), UiError> {
+        if crate::layout::text_affects_layout(&self.world, entity)? {
+            self.mark_layout_dirty(entity)
+        } else {
+            self.mark_paint_dirty(entity)
+        }
+    }
+
+    /// Secondary text contributes to the intrinsic width of buttons and rows.
     pub fn set_sub_text(&mut self, entity: Entity, text: &str) -> Result<bool, UiError> {
         if !self.world.is_alive(entity) {
             return Ok(false);
@@ -226,7 +221,9 @@ impl<A: Allocator + Copy + 'static> UiContext<A> {
                 return Ok(false);
             }
         }
+        self.invalidate_text(entity)?;
         if let Some(existing) = self.world.get_mut::<SubText<A>>(entity)? {
+            existing.0.try_reserve(text.len().saturating_sub(existing.0.len()))?;
             existing.0.clear();
             existing.0.try_push_str(text)?;
         } else {
@@ -234,38 +231,57 @@ impl<A: Allocator + Copy + 'static> UiContext<A> {
             s.try_push_str(text)?;
             self.world.set(entity, SubText(s))?;
         }
-        self.mark_paint_dirty(entity)?;
         Ok(true)
     }
 
-    /// Equality-guarded `PaintStyle` override on `entity` → `DirtyPaint` only (`0` layout nodes!).
+    // Text size enters intrinsic measurement, and the layout pass stores rounded clips.
+    fn invalidate_style(
+        &mut self,
+        entity: Entity,
+        previous: Option<PaintStyle>,
+        style: PaintStyle,
+    ) -> Result<(), UiError> {
+        let resized = previous.map(|p| p.text_size) != Some(style.text_size);
+        let clip_changed = previous.map_or(0.0, |p| p.radius) != style.radius
+            && self.world.get_inherited::<LayoutStyle>(entity)?.is_some_and(|ls| ls.clip);
+        if resized || clip_changed {
+            self.mark_layout_dirty(entity)
+        } else {
+            self.mark_paint_dirty(entity)
+        }
+    }
+
+    /// Apply a local override and invalidate only the affected layout or paint.
     pub fn set_paint_style(&mut self, entity: Entity, style: PaintStyle) -> Result<bool, UiError> {
-        if !self.world.set_copy_if_changed(entity, style)? {
+        if !style.is_finite() {
+            return Err(UiError::InvalidEntity(entity));
+        }
+        if self.world.get::<PaintStyle>(entity)? == Some(&style) {
             return Ok(false);
         }
-        self.mark_paint_dirty(entity)?;
+        let previous = self.world.get_inherited::<PaintStyle>(entity)?.copied();
+        self.invalidate_style(entity, previous, style)?;
+        self.world.set_copy(entity, style)?;
         Ok(true)
     }
 
-    /// Equality-guarded `IsA` style prefab update: uses $O(1)$ `world.isa_dependents_slice(prefab)`
-    /// to dirty ONLY the exact widgets inheriting from `prefab` (`0` layout nodes unless `text_size` changed!).
+    /// Apply a prefab change to widgets that inherit its paint.
     pub fn set_prefab_style(&mut self, prefab: Entity, style: PaintStyle) -> Result<bool, UiError> {
-        let prev_text_size = self.world.get::<PaintStyle>(prefab)?.map(|p| p.text_size);
-        if !self.world.set_copy_if_changed(prefab, style)? {
+        if !style.is_finite() {
+            return Err(UiError::InvalidEntity(prefab));
+        }
+        if self.world.get::<PaintStyle>(prefab)? == Some(&style) {
             return Ok(false);
         }
-        let text_resized = prev_text_size.is_some_and(|s| (s - style.text_size).abs() > 0.01);
-        let mut deps = OwnVec::new_in(self.alloc);
-        for &dep in self.world.isa_dependents_slice(prefab) {
-            deps.try_push(dep).map_err(|r| UiError::Alloc(r.why))?;
-        }
-        for &dep in deps.as_slice() {
-            if text_resized {
-                self.mark_layout_dirty(dep)?;
-            } else {
-                self.mark_paint_dirty(dep)?;
+        let previous = self.world.get_inherited::<PaintStyle>(prefab)?.copied();
+        // Dirty marking never changes IsA relations. Copy one handle at a time.
+        for i in 0..self.world.isa_dependents_slice(prefab).len() {
+            let dep = self.world.isa_dependents_slice(prefab)[i];
+            if self.world.get::<PaintStyle>(dep)?.is_none() {
+                self.invalidate_style(dep, previous, style)?;
             }
         }
+        self.world.set_copy(prefab, style)?;
         Ok(true)
     }
 
@@ -301,16 +317,7 @@ impl<A: Allocator + Copy + 'static> UiContext<A> {
             compute(cx, &mut s);
             s
         })?;
-        if let Some(val) = self.reactive.get_memo(memo)? {
-            let mut copy = OwnString::new_in(alloc);
-            copy.try_push_str(val.as_str())?;
-            let _ = self.set_label_text(entity, copy.as_str())?;
-        }
-        let ep = self.reactive.epoch();
-        self.bindings
-            .try_push(ReactiveBinding::Label { entity, memo, last_epoch: ep })
-            .map_err(|r| UiError::Alloc(r.why))?;
-        Ok(())
+        self.attach_binding(entity, BindingMemo::Label(memo))
     }
 
     /// Bind a run-once reactive `SubText` hole to `entity`.
@@ -324,16 +331,7 @@ impl<A: Allocator + Copy + 'static> UiContext<A> {
             compute(cx, &mut s);
             s
         })?;
-        if let Some(val) = self.reactive.get_memo(memo)? {
-            let mut copy = OwnString::new_in(alloc);
-            copy.try_push_str(val.as_str())?;
-            let _ = self.set_sub_text(entity, copy.as_str())?;
-        }
-        let ep = self.reactive.epoch();
-        self.bindings
-            .try_push(ReactiveBinding::SubText { entity, memo, last_epoch: ep })
-            .map_err(|r| UiError::Alloc(r.why))?;
-        Ok(())
+        self.attach_binding(entity, BindingMemo::SubText(memo))
     }
 
     /// Bind a run-once reactive [`ToggleState`] hole to `entity`.
@@ -342,16 +340,7 @@ impl<A: Allocator + Copy + 'static> UiContext<A> {
         F: FnMut(&mut ReadCx<'_, A>) -> bool + 'static,
     {
         let memo = self.reactive.memo(compute)?;
-        if let Some(&checked) = self.reactive.get_memo(memo)? {
-            if self.world.set_copy_if_changed(entity, ToggleState { checked })? {
-                self.mark_paint_dirty(entity)?;
-            }
-        }
-        let ep = self.reactive.epoch();
-        self.bindings
-            .try_push(ReactiveBinding::Toggle { entity, memo, last_epoch: ep })
-            .map_err(|r| UiError::Alloc(r.why))?;
-        Ok(())
+        self.attach_binding(entity, BindingMemo::Toggle(memo))
     }
 
     /// Bind a run-once reactive [`BadgeTone`] hole to `entity`.
@@ -360,15 +349,58 @@ impl<A: Allocator + Copy + 'static> UiContext<A> {
         F: FnMut(&mut ReadCx<'_, A>) -> BadgeTone + 'static,
     {
         let memo = self.reactive.memo(compute)?;
-        if let Some(&tone) = self.reactive.get_memo(memo)? {
-            if self.world.set_copy_if_changed(entity, tone)? {
-                self.mark_paint_dirty(entity)?;
+        self.attach_binding(entity, BindingMemo::BadgeTone(memo))
+    }
+
+    fn attach_binding(&mut self, entity: Entity, memo: BindingMemo<A>) -> Result<(), UiError> {
+        let mut scratch = OwnString::new_in(self.alloc);
+        let result = self.bindings.try_reserve(1).map_err(UiError::Alloc)
+            .and_then(|()| self.apply_binding(entity, memo, &mut scratch));
+        if let Err(err) = result {
+            self.reactive.dispose(memo.node_id());
+            self.mark_full_dirty();
+            return Err(err);
+        }
+        self.bindings.push(ReactiveBinding { entity, memo, last_epoch: self.reactive.epoch() });
+        Ok(())
+    }
+
+    fn apply_binding(
+        &mut self,
+        entity: Entity,
+        memo: BindingMemo<A>,
+        scratch: &mut OwnString<A>,
+    ) -> Result<(), UiError> {
+        if !self.world.is_alive(entity) {
+            return Err(UiError::InvalidEntity(entity));
+        }
+        match memo {
+            BindingMemo::Label(m) | BindingMemo::SubText(m) => {
+                if let Some(text) = self.reactive.get_memo(m)? {
+                    scratch.clear();
+                    scratch.try_push_str(text.as_str())?;
+                    if matches!(memo, BindingMemo::Label(_)) {
+                        self.set_label_text(entity, scratch.as_str())?;
+                    } else {
+                        self.set_sub_text(entity, scratch.as_str())?;
+                    }
+                }
+            }
+            BindingMemo::Toggle(m) => {
+                if let Some(&checked) = self.reactive.get_memo(m)? {
+                    if self.world.set_copy_if_changed(entity, ToggleState { checked })? {
+                        self.mark_paint_dirty(entity)?;
+                    }
+                }
+            }
+            BindingMemo::BadgeTone(m) => {
+                if let Some(&tone) = self.reactive.get_memo(m)? {
+                    if self.world.set_copy_if_changed(entity, tone)? {
+                        self.mark_paint_dirty(entity)?;
+                    }
+                }
             }
         }
-        let ep = self.reactive.epoch();
-        self.bindings
-            .try_push(ReactiveBinding::BadgeTone { entity, memo, last_epoch: ep })
-            .map_err(|r| UiError::Alloc(r.why))?;
         Ok(())
     }
 
@@ -377,100 +409,25 @@ impl<A: Allocator + Copy + 'static> UiContext<A> {
         let before = self.reactive.memo_evals;
         let _ = self.reactive.flush()?;
         let cur_epoch = self.reactive.epoch();
-        let alloc = self.alloc;
-        let mut scratch = OwnString::new_in(alloc);
-
-        let count = self.bindings.len();
-        for i in 0..count {
-            enum PendingUpdate {
-                None,
-                Label(Entity),
-                SubText(Entity),
-                Toggle(Entity, bool),
-                Badge(Entity, BadgeTone),
+        let mut scratch = OwnString::new_in(self.alloc);
+        let world = &self.world;
+        let reactive = &mut self.reactive;
+        self.bindings.retain(|binding| {
+            if world.is_alive(binding.entity) {
+                return true;
             }
-            let upd = match self.bindings.get_mut(i) {
-                Some(ReactiveBinding::Label { entity, memo, last_epoch }) => {
-                    if *last_epoch == cur_epoch {
-                        PendingUpdate::None
-                    } else {
-                        let e = *entity;
-                        let m = *memo;
-                        *last_epoch = cur_epoch;
-                        if let Some(s) = self.reactive.get_memo(m)? {
-                            scratch.clear();
-                            scratch.try_push_str(s.as_str())?;
-                            PendingUpdate::Label(e)
-                        } else {
-                            PendingUpdate::None
-                        }
-                    }
+            reactive.dispose(binding.memo.node_id());
+            false
+        });
+        for i in 0..self.bindings.len() {
+            let binding = self.bindings[i];
+            if binding.last_epoch != cur_epoch {
+                // An error must leave this binding eligible for retry, even without a signal change.
+                if let Err(err) = self.apply_binding(binding.entity, binding.memo, &mut scratch) {
+                    self.mark_full_dirty();
+                    return Err(err);
                 }
-                Some(ReactiveBinding::SubText { entity, memo, last_epoch }) => {
-                    if *last_epoch == cur_epoch {
-                        PendingUpdate::None
-                    } else {
-                        let e = *entity;
-                        let m = *memo;
-                        *last_epoch = cur_epoch;
-                        if let Some(s) = self.reactive.get_memo(m)? {
-                            scratch.clear();
-                            scratch.try_push_str(s.as_str())?;
-                            PendingUpdate::SubText(e)
-                        } else {
-                            PendingUpdate::None
-                        }
-                    }
-                }
-                Some(ReactiveBinding::Toggle { entity, memo, last_epoch }) => {
-                    if *last_epoch == cur_epoch {
-                        PendingUpdate::None
-                    } else {
-                        let e = *entity;
-                        let m = *memo;
-                        *last_epoch = cur_epoch;
-                        if let Some(&b) = self.reactive.get_memo(m)? {
-                            PendingUpdate::Toggle(e, b)
-                        } else {
-                            PendingUpdate::None
-                        }
-                    }
-                }
-                Some(ReactiveBinding::BadgeTone { entity, memo, last_epoch }) => {
-                    if *last_epoch == cur_epoch {
-                        PendingUpdate::None
-                    } else {
-                        let e = *entity;
-                        let m = *memo;
-                        *last_epoch = cur_epoch;
-                        if let Some(&t) = self.reactive.get_memo(m)? {
-                            PendingUpdate::Badge(e, t)
-                        } else {
-                            PendingUpdate::None
-                        }
-                    }
-                }
-                None => PendingUpdate::None,
-            };
-
-            match upd {
-                PendingUpdate::None => {}
-                PendingUpdate::Label(e) => {
-                    let _ = self.set_label_text(e, scratch.as_str())?;
-                }
-                PendingUpdate::SubText(e) => {
-                    let _ = self.set_sub_text(e, scratch.as_str())?;
-                }
-                PendingUpdate::Toggle(e, checked) => {
-                    if self.world.set_copy_if_changed(e, ToggleState { checked })? {
-                        self.mark_paint_dirty(e)?;
-                    }
-                }
-                PendingUpdate::Badge(e, tone) => {
-                    if self.world.set_copy_if_changed(e, tone)? {
-                        self.mark_paint_dirty(e)?;
-                    }
-                }
+                self.bindings[i].last_epoch = cur_epoch;
             }
         }
         Ok(u32::try_from(self.reactive.memo_evals.saturating_sub(before)).unwrap_or(u32::MAX))
@@ -479,13 +436,6 @@ impl<A: Allocator + Copy + 'static> UiContext<A> {
     // =========================================================================
     // Widget Spawners
     // =========================================================================
-
-    #[inline]
-    fn next_child_order(&mut self) -> ChildOrder {
-        let ord = self.next_order;
-        self.next_order = self.next_order.saturating_add(1);
-        ChildOrder(ord)
-    }
 
     /// Remove all `ChildOf` children of `parent` (cascading despawn cleanly).
     pub fn clear_children(&mut self, parent: Entity) -> Result<(), UiError> {
@@ -510,12 +460,15 @@ impl<A: Allocator + Copy + 'static> UiContext<A> {
         layout: LayoutStyle,
         style_prefab: Option<Entity>,
     ) -> Result<Entity, UiError> {
-        let ord = self.next_child_order();
+        let ord = ChildOrder(self.next_order);
+        self.next_order = self.next_order.checked_add(1).ok_or(UiError::CapacityExceeded)?;
         let e = if self.world.entity_by_name(name).is_none() {
             self.world.spawn_named(name)?
         } else {
             let mut uniq = OwnString::new_in(self.alloc);
-            let _ = core::fmt::write(&mut uniq, format_args!("{name}#{}", ord.0));
+            // Reserve the separator and all ten decimal digits of a u32 before fmt::Write.
+            uniq.try_reserve(name.len().saturating_add(11))?;
+            core::fmt::write(&mut uniq, format_args!("{name}#{}", ord.0))?;
             self.world.spawn_named(uniq.as_str())?
         };
         self.world.set_copy(e, kind)?;
@@ -828,6 +781,11 @@ impl<A: Allocator + Copy + 'static> UiContext<A> {
         time: f32,
         dock_bounds: Option<Rect>,
     ) -> Result<(), UiError> {
+        if !width.is_finite() || !height.is_finite() || !dpr.is_finite() || !time.is_finite()
+            || dock_bounds.is_some_and(|bounds| !bounds.is_valid())
+        {
+            return Err(UiError::InvalidEntity(self.root));
+        }
         let reactive_evals = self.flush_reactive()?;
 
         // Check if a focused TextInput needs blinking caret paint update.
@@ -1053,5 +1011,33 @@ impl<A: Allocator + Copy + 'static> UiContext<A> {
             reactive_evals,
         };
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discarded_widgets_release_reactive_bindings() {
+        let mut ui = UiContext::new_in(blaze_own::testing::heap().alloc()).expect("ui");
+        let child = ui.spawn_label(ui.root, "child", "", false).expect("child");
+        ui.bind_toggle(child, |_| true).expect("bind");
+        assert_eq!(ui.bindings.len(), 1);
+        ui.clear_children(ui.root).expect("despawn");
+        ui.flush_reactive().expect("flush without an epoch change");
+        assert!(ui.bindings.is_empty());
+    }
+
+    #[test]
+    fn invalid_frames_leave_the_last_viewport_and_theme_can_be_reset() {
+        let mut ui = UiContext::new_in(blaze_own::testing::heap().alloc()).expect("ui");
+        let original = ui.theme;
+        ui.apply_custom_theme(Theme { font_md: original.font_md + 1.0, ..original }).expect("custom");
+        ui.set_theme(original.kind).expect("reset");
+        assert_eq!(ui.theme, original);
+        let previous = ui.last_vp;
+        assert!(ui.render_frame(40.0, 40.0, f32::INFINITY, 0.0, None).is_err());
+        assert_eq!(ui.last_vp, previous);
     }
 }

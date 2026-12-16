@@ -41,6 +41,8 @@ pub mod msg;
 pub mod peek;
 mod wire;
 
+pub use wire::{opt_text, text, texts};
+
 /// The schema's version: in every connection's hello and in every chat log's [`log::MAGIC`]. A change to any type here
 /// that an older reader would decode differently bumps it (and the log magic with it, which makes the daemon convert old
 /// logs at start, as [`migrate`] does for NDJSON).

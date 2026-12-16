@@ -230,52 +230,29 @@ fn quote_object(text: &str, cursor: usize, scope: ObjectScope, quote: char) -> O
     let line = &text[lb.start..lb.end];
     let rel_cur = cur - lb.start;
 
-    // Collect unescaped quote byte offsets on the current line.
-    let mut positions = [0usize; 64];
-    let mut npos = 0usize;
+    // The first pair ending at or beyond the cursor encloses it or follows it.
+    let mut opening = None;
     let mut escaped = false;
     for (i, ch) in line.char_indices() {
         if escaped {
             escaped = false;
-            continue;
-        }
-        if ch == '\\' && quote != '\'' {
+        } else if ch == '\\' && quote != '\'' {
             escaped = true;
-            continue;
-        }
-        if ch == quote && npos < positions.len() {
-            positions[npos] = i;
-            npos += 1;
+        } else if ch == quote {
+            if let Some(start) = opening.take() {
+                if i >= rel_cur {
+                    let end = lb.start + i;
+                    return Some(match scope {
+                        ObjectScope::Inner => Span::new(start + quote.len_utf8(), end),
+                        ObjectScope::Around => Span::new(start, end + quote.len_utf8()),
+                    });
+                }
+            } else {
+                opening = Some(lb.start + i);
+            }
         }
     }
-    if npos < 2 {
-        return None;
-    }
-
-    // Prefer a pair `[q0, q1]` enclosing `rel_cur`; otherwise Vim searches forward on the line.
-    let mut chosen: Option<(usize, usize)> = None;
-    let mut k = 0;
-    while k + 1 < npos {
-        let q0 = positions[k];
-        let q1 = positions[k + 1];
-        if rel_cur >= q0 && rel_cur <= q1 {
-            chosen = Some((q0, q1));
-            break;
-        }
-        if q0 > rel_cur && chosen.is_none() {
-            chosen = Some((q0, q1));
-            break;
-        }
-        k += 2;
-    }
-    let (q0, q1) = chosen?;
-    let q_len = quote.len_utf8();
-    let abs0 = lb.start + q0;
-    let abs1 = lb.start + q1;
-    match scope {
-        ObjectScope::Inner => Some(Span::new(abs0 + q_len, abs1)),
-        ObjectScope::Around => Some(Span::new(abs0, abs1 + q_len)),
-    }
+    None
 }
 
 fn pair_object(
@@ -293,12 +270,11 @@ fn pair_object(
     let mut remaining = count;
     let mut depth = 0usize;
     let mut open_pos = None;
-    let mut p = if cur_on_open { next_char(text, cur) } else { cur };
+    let mut p = cur;
 
     if cur_on_open {
         open_pos = Some(cur);
         remaining -= 1;
-        p = cur;
     }
 
     while remaining > 0 && p > 0 {

@@ -32,7 +32,7 @@ use crate::core_meter::{CoreUtilization, write_core_meter};
 use crate::dashboard::{
     FixedStr, RowWriter, bar_eighths, format_timer, push_row, render_rule, sorted_indices, write_progress_bar,
 };
-use crate::encode::{columns as str_cols, encode_erase_lines, painted as write_styled};
+use crate::encode::{alt_frame, columns as str_cols, encode_erase_lines, painted as write_styled};
 use crate::osc_progress::{OscProgress, write_osc_progress};
 use crate::run_line::{LineBuf, RUN_EVERY_MS, RUN_QUIET_MS};
 
@@ -679,6 +679,8 @@ pub struct TestTuiOpts<'a> {
 pub struct TestTui {
     caps: Caps,
     snapshot: TestTuiSnapshot,
+    // Parallel to snapshot.executing, kept out of the public display snapshot.
+    name_tails: [u64; MAX_RUNNING_TESTS],
     now_ms: u64,
     in_alt_screen: bool,
     drawn_inline_rows: u16,
@@ -697,6 +699,7 @@ impl TestTui {
         Self {
             caps: opts.caps,
             snapshot,
+            name_tails: [0; MAX_RUNNING_TESTS],
             now_ms: 0,
             in_alt_screen: false,
             drawn_inline_rows: 0,
@@ -759,14 +762,24 @@ impl TestTui {
             elapsed_ms: 0,
             started_at_ms: self.now_ms,
         };
-        let _ = self.snapshot.push_executing(slot);
+        let index = usize::from(self.snapshot.executing_count);
+        if self.snapshot.push_executing(slot) {
+            self.name_tails[index] = name_tail_key(test_name, &slot.name);
+        }
         self.changed = true;
     }
 
     /// Records that a test in `suite_idx` finished at `now_ms` with `outcome`.
     pub fn test_finished(&mut self, now_ms: u64, suite_idx: u8, test_name: &str, outcome: TestOutcome<'_>) {
         self.advance_clock(now_ms);
-        let was_running = self.remove_executing(suite_idx, test_name);
+        let ran = matches!(outcome, TestOutcome::Pass { .. } | TestOutcome::Fail { .. });
+        let elapsed = self.remove_executing(suite_idx, test_name);
+        // Cached and skipped results need not have a corresponding start.
+        let overflow = ran && elapsed.is_none() && self.snapshot.extra_executing > 0;
+        if overflow {
+            self.snapshot.extra_executing -= 1;
+        }
+        let was_running = elapsed.is_some() || overflow;
         if was_running {
             self.snapshot.running_count = self.snapshot.running_count.saturating_sub(1);
         }
@@ -815,6 +828,13 @@ impl TestTui {
                 self.snapshot.not_run = self.snapshot.not_run.saturating_add(1);
                 (CompletedTestKind::NotRun, 0, Some(reason))
             }
+        };
+        // The CLI derives duration from the displayed name. For clipped names its
+        // lookup misses, but the matching live slot still carries the elapsed time.
+        let duration_ms = if ran && duration_ms == 0 && test_name.len() > TEST_NAME_BYTES {
+            elapsed.unwrap_or(duration_ms)
+        } else {
+            duration_ms
         };
         if let Some(reason) = failure {
             let preview = FailedPreview::new(suite_name.as_str(), test_name, reason, duration_ms);
@@ -897,25 +917,22 @@ impl TestTui {
     /// off-TTY silence (`!caps.live`), and `RUN_EVERY_MS` throttling.
     pub fn frame(&mut self, now_ms: u64) -> Option<TestTuiAction<'_>> {
         self.advance_clock(now_ms);
-        if self.over || !self.caps.live || self.caps.cols < MIN_COLS || self.now_ms < RUN_QUIET_MS {
+        if self.over || !self.caps.live || self.now_ms < RUN_QUIET_MS {
             return None;
+        }
+        if self.caps.cols < MIN_COLS || self.caps.rows == 0 {
+            return self.clear_drawn();
         }
         let layout = TestTuiLayout::for_size(self.caps.cols, self.caps.rows);
         let wants_alt = layout.uses_alt_screen();
         let entering_alt = wants_alt && !self.in_alt_screen;
-        let leaving_alt = !wants_alt && self.in_alt_screen;
-        if leaving_alt {
-            self.in_alt_screen = false;
-            self.drawn_inline_rows = 0;
-            self.last_draw_ms = None;
-            self.changed = true;
-            return Some(TestTuiAction::LeaveAltScreen);
+        if !wants_alt && self.in_alt_screen {
+            return self.clear_drawn();
         }
         let tenth = self.now_ms / 100;
         let rested = entering_alt
             || self.last_draw_ms.is_none_or(|at| self.now_ms.saturating_sub(at) >= RUN_EVERY_MS);
-        let on_screen = self.in_alt_screen || self.drawn_inline_rows > 0;
-        if !rested || (on_screen && !self.changed && tenth == self.tenth) {
+        if !rested || (self.is_drawn() && !self.changed && tenth == self.tenth) {
             return None;
         }
         self.last_draw_ms = Some(self.now_ms);
@@ -961,6 +978,11 @@ impl TestTui {
     /// was ever drawn (e.g. `< 150 ms` fast exit or off-TTY).
     pub fn finish(&mut self) -> Option<TestTuiAction<'static>> {
         self.over = true;
+        self.clear_drawn()
+    }
+
+    fn clear_drawn(&mut self) -> Option<TestTuiAction<'static>> {
+        self.last_draw_ms = None;
         if core::mem::replace(&mut self.in_alt_screen, false) {
             self.drawn_inline_rows = 0;
             return Some(TestTuiAction::LeaveAltScreen);
@@ -973,32 +995,42 @@ impl TestTui {
         }
     }
 
-    fn remove_executing(&mut self, suite_idx: u8, test_name: &str) -> bool {
+    fn remove_executing(&mut self, suite_idx: u8, test_name: &str) -> Option<u64> {
         let len = usize::from(self.snapshot.executing_count).min(MAX_RUNNING_TESTS);
-        let pos = self.snapshot.executing[..len]
+        let preview = FixedStr::<TEST_NAME_BYTES>::new(test_name);
+        let tail = name_tail_key(test_name, &preview);
+        let idx = self.snapshot.executing[..len]
             .iter()
-            .position(|slot| {
+            .zip(&self.name_tails)
+            .position(|(slot, &key)| {
                 slot.kind == RunningSlotKind::Test
                     && slot.suite_idx == suite_idx
-                    && slot.name.as_str() == test_name
-            });
-        let Some(idx) = pos else {
-            if self.snapshot.extra_executing > 0 {
-                self.snapshot.extra_executing = self.snapshot.extra_executing.saturating_sub(1);
-                return true;
-            }
-            return false;
-        };
+                    && slot.name == preview
+                    && key == tail
+            })?;
+        let elapsed = self.snapshot.executing[idx].elapsed_ms;
         // Shift left to preserve deterministic start order.
         for i in idx + 1..len {
             self.snapshot.executing[i - 1] = self.snapshot.executing[i];
+            self.name_tails[i - 1] = self.name_tails[i];
         }
-        if len > 0 {
-            self.snapshot.executing[len - 1] = RunningTestSlot::EMPTY;
-            self.snapshot.executing_count = self.snapshot.executing_count.saturating_sub(1);
-        }
-        true
+        self.snapshot.executing[len - 1] = RunningTestSlot::EMPTY;
+        self.name_tails[len - 1] = 0;
+        self.snapshot.executing_count -= 1;
+        Some(elapsed)
     }
+}
+
+// A bounded FNV-1a fingerprint distinguishes names sharing the same display prefix.
+fn name_tail_key(name: &str, preview: &FixedStr<TEST_NAME_BYTES>) -> u64 {
+    if name.len() <= TEST_NAME_BYTES {
+        return 0;
+    }
+    let tail = &name.as_bytes()[preview.as_str().len()..];
+    let hash = tail.iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, &byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)
+    });
+    hash.max(1)
 }
 
 /// Computes row count for the compact inline Test TUI block (`1..=5` rows, clamped to terminal height).
@@ -1024,13 +1056,11 @@ pub fn encode_test_tui_action(
     out: &mut dyn fmt::Write,
 ) -> fmt::Result {
     let progress = match action {
-        TestTuiAction::EnterAltScreen(frame) | TestTuiAction::DrawAltScreen(frame) => {
-            if matches!(action, TestTuiAction::EnterAltScreen(_)) {
-                if frame.prev_inline_rows > 0 {
-                    encode_erase_lines(frame.prev_inline_rows, out)?;
-                }
-                out.write_str("\x1b[?1049h\x1b[?25l")?;
-            }
+        TestTuiAction::EnterAltScreen(frame) => {
+            alt_frame(out, Some(frame.prev_inline_rows), |out| render_test_rows(frame, terminal, out))?;
+            frame.osc_progress()
+        }
+        TestTuiAction::DrawAltScreen(frame) => {
             encode_test_tui_frame(frame, terminal, out)?;
             frame.osc_progress()
         }
@@ -1101,6 +1131,14 @@ pub fn encode_test_tui_frame(
     terminal: &Terminal,
     out: &mut dyn fmt::Write,
 ) -> fmt::Result {
+    alt_frame(out, None, |out| render_test_rows(frame, terminal, out))
+}
+
+fn render_test_rows(
+    frame: &TestTuiFrame<'_>,
+    terminal: &Terminal,
+    out: &mut dyn fmt::Write,
+) -> fmt::Result {
     let total_rows = usize::from(frame.rows).max(1);
     let budget = usize::from(frame.cols).saturating_sub(1);
     let layout = frame.layout();
@@ -1117,8 +1155,6 @@ pub fn encode_test_tui_frame(
         sorted_indices::<MAX_RUNNING_TESTS, _, _>(frame.snapshot.executing(), |slot| Reverse(slot.elapsed_ms));
     let has_failures = frame.snapshot.failure_count > 0 || frame.snapshot.extra_failures > 0;
     let footer_rows = if has_failures { 3usize } else { 2usize };
-
-    out.write_str("\x1b[?2026h\x1b[?7l\x1b[H")?;
 
     let mut row_idx = 0usize;
     let emit_row = |idx: &mut usize,
@@ -1215,7 +1251,7 @@ pub fn encode_test_tui_frame(
         row_idx += 1;
     }
 
-    out.write_str("\x1b[?7h\x1b[?2026l")
+    Ok(())
 }
 
 /// Duration heat token for an executing test:
@@ -1830,14 +1866,14 @@ fn render_failures_strip(
             }
             row.write_painted(terminal, Token::Dim, ", ")?;
         }
-        let mut entry = LineBuf::<160>::new();
+        let mut entry = LineBuf::<{ SUITE_NAME_BYTES + TEST_NAME_BYTES + FAIL_REASON_BYTES + 4 }>::new();
         if !f.suite.is_empty() && !f.name.as_str().starts_with(f.suite.as_str()) {
-            let _ = write!(entry, "{}/{}", f.suite.as_str(), f.name.as_str());
+            write!(entry, "{}/{}", f.suite.as_str(), f.name.as_str())?;
         } else {
-            let _ = entry.write_str(f.name.as_str());
+            entry.write_str(f.name.as_str())?;
         }
         if !f.reason.is_empty() && i == 0 {
-            let _ = write!(entry, " ({})", f.reason.as_str());
+            write!(entry, " ({})", f.reason.as_str())?;
         }
         let rem = row.remaining();
         if i == 0 {
@@ -1847,7 +1883,7 @@ fn render_failures_strip(
         } else {
             let left = total_fail.saturating_sub(i);
             let mut more = LineBuf::<20>::new();
-            let _ = write!(more, "+{left} more");
+            write!(more, "+{left} more")?;
             if row.remaining() >= str_cols(more.as_str()) {
                 row.write_painted(terminal, Token::Dim, more.as_str())?;
             }
@@ -1935,9 +1971,9 @@ mod tests {
     use blaze_sim::{Config as SimConfig, check};
 
     use super::*;
+    use crate::dashboard_tests::strip_escapes;
 
     const ENCODED_CAP: usize = 65_536;
-    const PLAIN_CAP: usize = 32_768;
 
     fn rich_terminal(progress: bool) -> Terminal {
         Terminal {
@@ -1948,57 +1984,6 @@ mod tests {
             ground: Ground::Dark,
             ..Terminal::PIPE
         }
-    }
-
-    fn strip_escapes(raw: &str) -> LineBuf<PLAIN_CAP> {
-        let mut out = LineBuf::<PLAIN_CAP>::new();
-        let bytes = raw.as_bytes();
-        let mut i = 0usize;
-        while i < bytes.len() {
-            if bytes[i] == 0x1b && i + 1 < bytes.len() {
-                match bytes[i + 1] {
-                    b'[' => {
-                        i += 2;
-                        while i < bytes.len() && !bytes[i].is_ascii_alphabetic() {
-                            i += 1;
-                        }
-                        if i < bytes.len() {
-                            i += 1;
-                        }
-                        continue;
-                    }
-                    b']' => {
-                        i += 2;
-                        while i < bytes.len() && bytes[i] != 0x07 {
-                            i += 1;
-                        }
-                        if i < bytes.len() {
-                            i += 1;
-                        }
-                        continue;
-                    }
-                    b'P' => {
-                        i += 2;
-                        while i + 1 < bytes.len() && !(bytes[i] == 0x1b && bytes[i + 1] == b'\\') {
-                            i += 1;
-                        }
-                        i = (i + 2).min(bytes.len());
-                        continue;
-                    }
-                    _ => {
-                        i += 2;
-                        continue;
-                    }
-                }
-            }
-            if let Some(ch) = raw[i..].chars().next() {
-                out.write_char(ch).expect("plain buffer fits");
-                i += ch.len_utf8();
-            } else {
-                break;
-            }
-        }
-        out
     }
 
     fn sample_tui(cols: u16, rows: u16, unicode: bool) -> TestTui {
@@ -2049,8 +2034,9 @@ mod tests {
             let raw_str = raw.as_str();
 
             // Balanced sync updates, autowrap off/on, EL-only (zero \x1b[2J), OSC 9;4 Error state (since 1 failed).
-            assert!(raw_str.contains("\x1b[?2026h"));
-            assert!(raw_str.contains("\x1b[?2026l"));
+            assert!(raw_str.starts_with("\x1b[?2026h\x1b[?1049h"));
+            assert_eq!(raw_str.matches("\x1b[?2026h").count(), 1);
+            assert_eq!(raw_str.matches("\x1b[?2026l").count(), 1);
             assert!(!raw_str.contains("\x1b[2J"), "ED \\x1b[2J is forbidden");
             assert!(raw_str.contains("\x1b]9;4;2;"), "expected OSC 9;4 error bar when a test failed: {raw_str:?}");
             // Amber slow-test highlight SGR appears for > 5s test.
@@ -2097,6 +2083,46 @@ mod tests {
             encode_test_tui_action(&exit, &term, &mut exit_raw).expect("exit encode");
             assert_eq!(exit_raw.as_str(), "\x1b[?25h\x1b[?7h\x1b[?1049l\x1b]9;4;0\x07");
         }
+    }
+
+    #[test]
+    fn long_test_names_finish_out_of_order_across_a_utf8_cut() {
+        use core::fmt::Write;
+
+        let mut tui = TestTui::new(TestTuiOpts { caps: Caps::PIPE, worker_slots: 2, target: "unit" });
+        let suite = tui.register_suite("unit", 2);
+        let mut a = LineBuf::<160>::new();
+        let mut b = LineBuf::<160>::new();
+        for _ in 1..TEST_NAME_BYTES {
+            a.write_char('x').expect("prefix fits");
+            b.write_char('x').expect("prefix fits");
+        }
+        a.write_str("界::a").expect("suffix fits");
+        b.write_str("界::b").expect("suffix fits");
+        tui.test_started(10, suite, a.as_str());
+        tui.test_started(15, suite, b.as_str());
+        tui.test_finished(40, suite, b.as_str(), TestOutcome::Fail { duration_ms: 0, reason: "failed" });
+        assert_eq!(tui.snapshot().executing()[0].started_at_ms, 10);
+        assert_eq!(tui.snapshot().failures()[0].duration_ms, 25);
+        tui.test_finished(60, suite, a.as_str(), TestOutcome::Pass { duration_ms: 42, not_cached: false });
+        assert_eq!(tui.snapshot().recent()[0].duration_ms, 42);
+        assert!(tui.snapshot().executing().is_empty());
+        assert_eq!(tui.snapshot().running_count, 0);
+        assert_eq!(tui.snapshot().suites()[0].running, 0);
+    }
+
+    #[test]
+    fn tiny_resize_clears_drawn_state_once_and_allows_resume() {
+        let mut tui = sample_tui(140, 24, true);
+        assert!(matches!(tui.frame(500), Some(TestTuiAction::EnterAltScreen(_))));
+        tui.resize(1, 1);
+        assert_eq!(tui.frame(501), Some(TestTuiAction::LeaveAltScreen));
+        assert_eq!(tui.frame(502), None);
+        tui.resize(40, 10);
+        assert!(matches!(tui.frame(503), Some(TestTuiAction::DrawInline { .. })));
+        tui.resize(40, 0);
+        assert!(matches!(tui.frame(504), Some(TestTuiAction::EraseInline { .. })));
+        assert_eq!(tui.finish(), None);
     }
 
     #[test]

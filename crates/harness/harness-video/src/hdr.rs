@@ -14,6 +14,7 @@ use core::ptr::NonNull;
 
 use blaze_text::{Put, PutDisplay, Show, Writes};
 use harness_native_render::gpu::{Dev, Tex};
+use harness_native_render::hdr::WHITE_NITS;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::{NSError, NSString};
@@ -58,10 +59,10 @@ impl Show for HdrError {
     }
 }
 
-/// Nits of SDR reference white (BT.2408).
-pub const WHITE_NITS: f32 = 203.0;
 /// The mastering display's peak, nits; brighter is clipped here.
 pub const PEAK_NITS: f32 = 1000.0;
+/// The renderer grades frames for this target before the HDR or SDR readout.
+pub const HEADROOM: f32 = PEAK_NITS / WHITE_NITS;
 
 const KERNEL: &str = r#"
 #include <metal_stdlib>

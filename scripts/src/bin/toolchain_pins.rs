@@ -258,7 +258,7 @@ fn render_rust_txt(
             let available = built
                 .get("available")
                 .and_then(toml::Value::as_bool)
-                .unwrap_or(false);
+                .ok_or_else(|| format!("{package} for {target} is missing a boolean `available`"))?;
             if !available {
                 return Err(format!("{package} is not built for {target} in Rust {release}"));
             }

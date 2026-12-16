@@ -21,12 +21,13 @@
 
 use blaze_own::{Alloc, AllocFailure, SharedAlloc, String, Vec};
 use blaze_vt::input::key::{EncodeOpts, KeyEvent, OptionAsAlt, Platform};
-use blaze_vt::style::{Color as VtColor, Rgb as VtRgb, Underline as VtUnderline};
-use blaze_vt::terminal::{DeviceAttributes, Effect, MouseEvents, Opts, Terminal, Which};
+use blaze_vt::style::{Color as VtColor, Rgb as VtRgb};
+use blaze_vt::terminal::{DeviceAttributes, Effect, Opts, Terminal, Which};
 
-pub use blaze_vt::input::key;
+pub use blaze_vt::input::{key, mouse};
 pub use blaze_vt::input::key::{Action as KeyAction, Key, KittyFlags as KittyKeyFlags, Mods as KeyMods};
-pub use blaze_vt::terminal::Mode;
+pub use blaze_vt::style::Underline as UnderlineStyle;
+pub use blaze_vt::terminal::{Mode, MouseEvents as MouseTracking, MouseFormat};
 pub use harness_ghostty_config as ghostty_config;
 use harness_ghostty_config::Theme;
 
@@ -68,30 +69,6 @@ impl From<VtColor> for Color {
             VtColor::None => Self::Default,
             VtColor::Palette(i) => Self::Idx(i),
             VtColor::Rgb(VtRgb { r, g, b }) => Self::Rgb(r, g, b),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub enum UnderlineStyle {
-    #[default]
-    None,
-    Single,
-    Double,
-    Curly,
-    Dotted,
-    Dashed,
-}
-
-impl From<VtUnderline> for UnderlineStyle {
-    fn from(u: VtUnderline) -> Self {
-        match u {
-            VtUnderline::None => Self::None,
-            VtUnderline::Single => Self::Single,
-            VtUnderline::Double => Self::Double,
-            VtUnderline::Curly => Self::Curly,
-            VtUnderline::Dotted => Self::Dotted,
-            VtUnderline::Dashed => Self::Dashed,
         }
     }
 }
@@ -202,32 +179,6 @@ impl Cursor {
         };
         if self.explicit { base + u8::from(!self.blinking) } else { 0 }
     }
-}
-
-/// Which mouse events the program asked for.
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub enum MouseTracking {
-    #[default]
-    None,
-    /// 9: presses only.
-    X10,
-    /// 1000: presses and releases.
-    Normal,
-    /// 1002: and drags.
-    Button,
-    /// 1003: and every motion.
-    Any,
-}
-
-/// How mouse reports are encoded.
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub enum MouseFormat {
-    #[default]
-    X10,
-    Utf8,
-    Sgr,
-    Urxvt,
-    SgrPixels,
 }
 
 /// The modes input and drawing care about.
@@ -457,26 +408,12 @@ impl Term {
     pub fn modes(&self) -> Modes {
         let m = |x| self.mode(x);
         let flags = self.term.flags();
-        let mouse = match flags.mouse_event {
-            MouseEvents::None => MouseTracking::None,
-            MouseEvents::X10 => MouseTracking::X10,
-            MouseEvents::Normal => MouseTracking::Normal,
-            MouseEvents::Button => MouseTracking::Button,
-            MouseEvents::Any => MouseTracking::Any,
-        };
-        let mouse_format = match flags.mouse_format {
-            blaze_vt::terminal::MouseFormat::X10 => MouseFormat::X10,
-            blaze_vt::terminal::MouseFormat::Utf8 => MouseFormat::Utf8,
-            blaze_vt::terminal::MouseFormat::Sgr => MouseFormat::Sgr,
-            blaze_vt::terminal::MouseFormat::Urxvt => MouseFormat::Urxvt,
-            blaze_vt::terminal::MouseFormat::SgrPixels => MouseFormat::SgrPixels,
-        };
         Modes {
             app_cursor: m(Mode::CursorKeys),
             app_keypad: m(Mode::KeypadKeys),
             bracketed_paste: m(Mode::BracketedPaste),
-            mouse,
-            mouse_format,
+            mouse: flags.mouse_event,
+            mouse_format: flags.mouse_format,
             focus_events: m(Mode::FocusEvent),
             alt_scroll: m(Mode::MouseAlternateScroll),
             alt_screen: self.alternate_screen(),
@@ -577,14 +514,8 @@ impl Term {
             for &c in raw {
                 let style = s.style(c.style_id());
                 let wide = c.wide();
-                let spacer = matches!(wide, blaze_vt::page::Wide::SpacerTail | blaze_vt::page::Wide::SpacerHead);
                 let mut text = String::new_in(alloc);
-                if !spacer && c.codepoint() != 0 {
-                    push_cp(&mut text, c.codepoint())?;
-                    for &g in s.graphemes(c) {
-                        push_cp(&mut text, g)?;
-                    }
-                }
+                let spacer = self.append_cell(&mut text, c, "")?;
                 let link = match s.cell_link(c) {
                     0 => None,
                     id => match s.links.get(id) {
@@ -598,7 +529,7 @@ impl Term {
                     fg: style.fg.into(),
                     bg: style.bg.into(),
                     underline_color: style.underline_color.into(),
-                    underline: f.underline.into(),
+                    underline: f.underline,
                     bold: f.bold,
                     italic: f.italic,
                     faint: f.faint,
@@ -640,46 +571,100 @@ impl Term {
 
     /// The viewport as text into `alloc`: one line per row, trailing blanks trimmed, trailing empty lines dropped.
     pub fn text_in<'o>(&self, alloc: Alloc<'o>) -> Result<String<Alloc<'o>>, TermError> {
-        let (rows, _) = self.rows_in(alloc)?;
-        let mut s = String::new_in(alloc);
-        let mut blank_run = 0usize;
-        for r in rows.iter() {
-            let line = row_text(&r.cells, 0, r.cells.len(), alloc)?;
-            if line.is_empty() {
-                blank_run += 1;
-                continue;
-            }
-            if !s.is_empty() {
-                s.try_push_str("\n")?;
-            }
-            for _ in 0..blank_run {
-                s.try_push_str("\n")?;
-            }
-            blank_run = 0;
-            s.try_push_str(&line)?;
-        }
-        Ok(s)
+        let pages = &self.term.screen().pages;
+        let top = pages.active_top() - self.scrollback();
+        let mut out = self.read_text((top, 0), (top + pages.rows() - 1, pages.cols()), false, alloc)?;
+        let end = out.trim_end_matches('\n').len();
+        out.truncate(end);
+        Ok(out)
     }
 
-    /// The text from viewport row `r0` column `c0` to row `r1` column `c1` (exclusive), rows joined by newlines
-    /// except where a row soft-wraps into the next.
+    /// Text between viewport cells, with the final column exclusive. Soft wraps join without trimming spaces.
     pub fn contents_between_in<'o>(
         &self,
         (r0, c0): (u16, u16),
         (r1, c1): (u16, u16),
         alloc: Alloc<'o>,
     ) -> Result<String<Alloc<'o>>, TermError> {
-        let (rows, _) = self.rows_in(alloc)?;
-        let mut s = String::new_in(alloc);
-        for (i, row) in rows.iter().enumerate().take(usize::from(r1) + 1).skip(usize::from(r0)) {
-            let from = if i == usize::from(r0) { usize::from(c0) } else { 0 };
-            let to = if i == usize::from(r1) { usize::from(c1).min(row.cells.len()) } else { row.cells.len() };
-            s.try_push_str(&row_text(&row.cells, from, to, alloc)?)?;
-            if i != usize::from(r1) && !row.wrapped {
-                s.try_push_str("\n")?;
+        let pages = &self.term.screen().pages;
+        let top = pages.active_top() - self.scrollback();
+        let start = (top + usize::from(r0), usize::from(c0));
+        let end = if usize::from(r1) >= pages.rows() {
+            (top + pages.rows() - 1, pages.cols())
+        } else {
+            (top + usize::from(r1), usize::from(c1))
+        };
+        self.read_text(start, end, true, alloc)
+    }
+
+    /// Inclusive selection in live screen coordinates. Negative rows address history.
+    pub fn selection_text(
+        &self,
+        ((r0, c0), (r1, c1)): ((i64, u16), (i64, u16)),
+    ) -> Result<String<Alloc<'static>>, TermError> {
+        let pages = &self.term.screen().pages;
+        let top = pages.active_top() as i64;
+        let last = pages.rows() as i64 - 1;
+        if r1 < -top || r0 > last {
+            return Ok(String::new_in(self.alloc));
+        }
+        let start = if r0 < -top { (0, 0) } else { ((top + r0) as usize, usize::from(c0)) };
+        let end = if r1 > last {
+            (pages.total() - 1, pages.cols())
+        } else {
+            ((top + r1) as usize, usize::from(c1) + 1)
+        };
+        self.read_text(start, end, true, self.alloc)
+    }
+
+    /// Read page cells directly. A text query needs neither styles nor hyperlink copies.
+    fn read_text<'o>(
+        &self,
+        (r0, c0): (usize, usize),
+        (r1, c1): (usize, usize),
+        join_wraps: bool,
+        alloc: Alloc<'o>,
+    ) -> Result<String<Alloc<'o>>, TermError> {
+        let pages = &self.term.screen().pages;
+        let mut out = String::new_in(alloc);
+        for r in r0..=r1 {
+            let cells = pages.cells(r);
+            let to = if r == r1 { c1.min(cells.len()) } else { cells.len() };
+            let from = if r == r0 { c0.min(to) } else { 0 };
+            let begin = out.len();
+            for &cell in &cells[from..to] {
+                self.append_cell(&mut out, cell, " ")?;
+            }
+            if r == r1 || !join_wraps || !pages.row(r).wrap {
+                let end = begin + out[begin..].trim_end().len();
+                out.truncate(end);
+                if r != r1 {
+                    out.try_push('\n')?;
+                }
             }
         }
-        Ok(s)
+        Ok(out)
+    }
+
+    /// Append one grapheme and report whether this was a spacer cell.
+    fn append_cell(
+        &self,
+        out: &mut String<Alloc<'_>>,
+        cell: blaze_vt::page::Cell,
+        blank: &str,
+    ) -> Result<bool, AllocFailure> {
+        if matches!(cell.wide(), blaze_vt::page::Wide::SpacerTail | blaze_vt::page::Wide::SpacerHead) {
+            return Ok(true);
+        }
+        if cell.codepoint() == 0 {
+            out.try_push_str(blank)?;
+        } else {
+            push_cp(out, cell.codepoint())?;
+            for &cp in self.term.screen().graphemes(cell) {
+                push_cp(out, cp)?;
+            }
+        }
+        Ok(false)
     }
 
     /// Escape codes that rebuild this terminal's state on a fresh one of the same size: blaze-vt's canonical
@@ -724,7 +709,7 @@ impl Term {
         let mut out = Vec::try_with_capacity_in(most, alloc)?;
         out.resize(most, 0);
         // `max_len` is the most `encode` writes, so the buffer is never full: `BufferFull` would be a blaze-vt bug.
-        let n = key::encode(&event, &opts, &mut out).map_or(0, <[u8]>::len);
+        let n = key::encode(&event, &opts, &mut out).expect("blaze-vt exceeded key::max_len").len();
         out.truncate(n);
         Ok(out)
     }
@@ -743,19 +728,5 @@ fn lossy_in<'o>(bytes: &[u8], alloc: Alloc<'o>) -> Result<String<Alloc<'o>>, Ter
             s.try_push('\u{fffd}')?;
         }
     }
-    Ok(s)
-}
-
-/// Cells `from..to` as text, spacers skipped, blanks as spaces, trailing blanks trimmed.
-fn row_text<'o>(cells: &[Cell<'_>], from: usize, to: usize, alloc: Alloc<'o>) -> Result<String<Alloc<'o>>, TermError> {
-    let mut s = String::new_in(alloc);
-    for c in cells.get(from..to.max(from)).unwrap_or_default() {
-        if c.spacer {
-            continue;
-        }
-        if c.text.is_empty() { s.try_push(' ')? } else { s.try_push_str(&c.text)? }
-    }
-    let keep = s.trim_end().len();
-    s.truncate(keep);
     Ok(s)
 }

@@ -15,55 +15,40 @@
 //!   - Paused: `\x1b]9;4;4;<0..=100>\x07`
 //!   With optional tmux DCS passthrough (`\x1bPtmux;\x1b...\x1b\\`).
 
-use core::fmt;
+pub use blaze_report::terminal::{Progress as OscProgress, write_osc_progress};
 
 /// Raw OSC 9;4 clear sequence (`\x1b]9;4;0\x07`) for signal handlers, panic hooks, and `Drop` guards.
 pub const OSC_PROGRESS_CLEAR: &[u8] = b"\x1b]9;4;0\x07";
 
-/// Native terminal progress state (OSC 9;4).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum OscProgress {
-    /// Remove the progress indicator (`\x1b]9;4;0\x07`). Always emitted on exit, error, and Ctrl-C.
-    Clear,
-    /// Normal (green/accent) progress bar at `0..=100` percent (`\x1b]9;4;1;<pct>\x07`).
-    Normal(u8),
-    /// Error (red) progress bar at `0..=100` percent (`\x1b]9;4;2;<pct>\x07`).
-    Error(u8),
-    /// Indeterminate pulsing bar while counts are not yet known (`\x1b]9;4;3\x07`).
-    Indeterminate,
-    /// Paused (amber) progress bar at `0..=100` percent (`\x1b]9;4;4;<pct>\x07`).
-    Paused(u8),
-}
-
 /// Whether the terminal environment supports OSC 9;4 native progress bars (direct, outside tmux).
 ///
 /// Pure over `var` and `is_tty`: strictly returns `false` off a TTY, or under `NO_COLOR`, `CI`,
-/// `TF_BUILD`, `TERM=dumb`, `BLAZE_UI=plain`, or inside a multiplexer (`TMUX` / `TERM=tmux*` /
+/// `TF_BUILD`, `TERM=dumb`, `BLAZE_UI=plain`, or inside a multiplexer (`TMUX` / `STY` / `TERM=tmux*` /
 /// `TERM=screen*`). Use [`supports_osc_progress_with_tmux`] when tmux passthrough is configured.
 pub fn supports_osc_progress<S: AsRef<str>>(var: impl Fn(&str) -> Option<S>, is_tty: bool) -> bool {
     supports_osc_progress_with_tmux(var, is_tty, false)
 }
 
-/// Like [`supports_osc_progress`], additionally allowing OSC 9;4 inside tmux/screen when
+/// Like [`supports_osc_progress`], additionally allowing OSC 9;4 inside tmux when
 /// `tmux_passthrough` is `true`.
 pub fn supports_osc_progress_with_tmux<S: AsRef<str>>(
     var: impl Fn(&str) -> Option<S>,
     is_tty: bool,
     tmux_passthrough: bool,
 ) -> bool {
-    if !is_tty || !crate::caps::interactive_env(&var) {
+    if !crate::caps::live(&var, is_tty) {
         return false;
     }
     let is_eq = |name: &str, value: &str| var(name).is_some_and(|it| it.as_ref() == value);
     let is_nonempty = |name: &str| var(name).is_some_and(|it| !it.as_ref().is_empty());
-    if is_nonempty("NO_COLOR") || is_eq("BLAZE_UI", "plain") {
+    if is_nonempty("NO_COLOR") {
         return false;
     }
 
     let term = var("TERM");
     let term_str = term.as_ref().map_or("", AsRef::as_ref);
-    let muxed = is_nonempty("TMUX") || term_str.starts_with("tmux") || term_str.starts_with("screen");
-    if muxed && !tmux_passthrough {
+    let tmux = is_nonempty("TMUX") || term_str.starts_with("tmux");
+    if is_nonempty("STY") || (!tmux && term_str.starts_with("screen")) || (tmux && !tmux_passthrough) {
         return false;
     }
 
@@ -79,34 +64,6 @@ pub fn supports_osc_progress_with_tmux<S: AsRef<str>>(
         || is_nonempty("KITTY_WINDOW_ID")
         || term_str == "xterm-kitty"
         || is_eq("ConEmuANSI", "ON")
-}
-
-/// Writes an OSC 9;4 native progress escape sequence onto `out`.
-///
-/// Emits zero bytes when `enabled` is `false`. Wraps in tmux DCS passthrough when `tmux` is `true`.
-pub fn write_osc_progress(
-    out: &mut dyn fmt::Write,
-    progress: OscProgress,
-    enabled: bool,
-    tmux: bool,
-) -> fmt::Result {
-    if !enabled {
-        return Ok(());
-    }
-    if tmux {
-        out.write_str("\x1bPtmux;\x1b")?;
-    }
-    match progress {
-        OscProgress::Clear => out.write_str("\x1b]9;4;0\x07")?,
-        OscProgress::Normal(pct) => write!(out, "\x1b]9;4;1;{}\x07", pct.min(100))?,
-        OscProgress::Error(pct) => write!(out, "\x1b]9;4;2;{}\x07", pct.min(100))?,
-        OscProgress::Indeterminate => out.write_str("\x1b]9;4;3\x07")?,
-        OscProgress::Paused(pct) => write!(out, "\x1b]9;4;4;{}\x07", pct.min(100))?,
-    }
-    if tmux {
-        out.write_str("\x1b\\")?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -149,6 +106,19 @@ mod tests {
         // tmux blocks unless passthrough is enabled.
         assert!(!supports_osc_progress(env_of(&[("TERM_PROGRAM", "ghostty"), ("TMUX", "/tmp/tmux-1000")]), true));
         assert!(supports_osc_progress_with_tmux(env_of(&[("TERM_PROGRAM", "ghostty"), ("TMUX", "/tmp/tmux-1000")]), true, true));
+        assert!(!supports_osc_progress(env_of(&[("TERM_PROGRAM", "ghostty"), ("STY", "123.screen")]), true));
+        assert!(!supports_osc_progress_with_tmux(
+            env_of(&[("TERM_PROGRAM", "ghostty"), ("STY", "123.screen")]), true, true,
+        ));
+        assert!(!supports_osc_progress_with_tmux(
+            env_of(&[("TERM_PROGRAM", "ghostty"), ("TERM", "screen-256color")]), true, true,
+        ));
+        assert!(supports_osc_progress_with_tmux(
+            env_of(&[("TERM_PROGRAM", "ghostty"), ("TERM", "screen-256color"), ("TMUX", "/tmp/tmux")]),
+            true,
+            true,
+        ));
+        assert!(supports_osc_progress(env_of(&[("TERM_PROGRAM", "ghostty"), ("STY", "")]), true));
     }
 
     #[test]
@@ -179,7 +149,7 @@ mod tests {
         // Clear state (always emitted on exit / Ctrl-C).
         let mut buf = LineBuf::<256>::new();
         write_osc_progress(&mut buf, OscProgress::Clear, true, false).expect("fit");
-        assert_eq!(buf.as_str(), "\x1b]9;4;0\x07");
+        assert_eq!(buf.as_bytes(), OSC_PROGRESS_CLEAR);
 
         // Tmux passthrough wrapping.
         let mut buf = LineBuf::<256>::new();

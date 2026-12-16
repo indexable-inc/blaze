@@ -92,7 +92,7 @@ A crate is the nearest directory with a Cargo.toml under crates/ (ambient.rs `cr
                              `#![blaze::..]` inner attribute while its library names one of its
                              own `#[macro_export]` macros as `crate::name!` or `$crate::name!`
                              is refused by name (rustc refuses that path under a root tool
-                             attribute; agents/annoyances/crate-root-tool-attribute-hides-macros.json)
+                             attribute)
               sansio-write   writes the list from the tree: the first write takes the tree as
                              it is; after it a column is the lower of the row and the count (a
                              row never rises by a write; raise one by hand, with a comment above
@@ -1972,9 +1972,6 @@ fn first_sites(facts: &CrateFacts, col: Col, added: Option<&BTreeMap<String, BTr
     format!("{}{tail}{new}", named.join(", "))
 }
 
-/// The record of the class [`macro_path_problems`] guards.
-const MACRO_PATH_ANNOYANCE: &str = "agents/annoyances/crate-root-tool-attribute-hides-macros.json";
-
 /// Each crate whose root carries a `#![blaze::..]` inner attribute and whose library names one
 /// of its own `#[macro_export]` macros by path (`crate::name!`, `$crate::name!`), refused by
 /// name. A tool attribute at the root makes rustc read the whole crate as macro-expanded, and
@@ -1990,7 +1987,7 @@ fn macro_path_problems(counts: &SansCounts) -> Vec<String> {
         let more = named.len().saturating_sub(3);
         let tail = if more > 0 { format!(" and {more} more") } else { String::new() };
         out.push(format!(
-            "`{krate}`: its root {root} says `#![{tool}]`, so rustc reads the crate as macro-expanded and refuses its own exported macros named by path (\"macro-expanded `macro_export` macros from the current crate cannot be referred to by absolute paths\"), named at {}{tail}: call it by its bare name after its definition (`{first}!`, the defining module declared first, `#[macro_use]` where it is a module of its own), or move the caller to an integration test under tests/ ({MACRO_PATH_ANNOYANCE})",
+            "`{krate}`: its root {root} says `#![{tool}]`, so rustc reads the crate as macro-expanded and refuses its own exported macros named by path (\"macro-expanded `macro_export` macros from the current crate cannot be referred to by absolute paths\"), named at {}{tail}: call it by its bare name after its definition (`{first}!`, the defining module declared first, `#[macro_use]` where it is a module of its own), or move the caller to an integration test under tests/",
             sites.join(", ")
         ));
     }
@@ -2045,15 +2042,9 @@ fn sans_problems(
 
 /// The base's list, or `None` when the base has none (the list begins with the change).
 fn base_sans_rows(root: &Path, base: &str) -> Result<Option<BTreeMap<String, SansRow>>, SansError> {
-    let root_arg = root.to_string_lossy();
-    let dir = root_arg.as_ref();
-    let failed = |what: &'static str| move |why: String| SansError::Base(BaseError::Git { base: base.to_owned(), what, why });
-    let listed = git(root, &["-C", dir, "ls-tree", "--name-only", base, "--", SANS_LIST]).map_err(failed("list its tree"))?;
-    if listed.trim().is_empty() {
+    let Some(text) = base_list::read(root, base, SANS_LIST).map_err(SansError::Base)? else {
         return Ok(None);
-    }
-    let spec = format!("{base}:{SANS_LIST}");
-    let text = git(root, &["-C", dir, "show", spec.as_str()]).map_err(failed("show the list"))?;
+    };
     if previous_sans_layout(&text) {
         return Ok(None);
     }
@@ -2173,9 +2164,7 @@ pub(super) fn main_with(command: &str, base: Option<&str>, root: &Path) {
         let old_rows = parse_numbers::<PREV_WIDTH>(text, SANS_LIST).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
         let upgraded = upgrade_prev_sans(&counts, &old_rows);
         let rendered = render_sans_rows(&upgraded, &super::row_notes(text, SANS_HEADER));
-        if let Err(e) = std::fs::write(root.join(SANS_LIST), rendered) {
-            fail(SCRIPT, &format!("{SANS_LIST} is not written: {e}"));
-        }
+        heap::write_table(SANS_LIST, root, &[], &rendered);
         println!("{SCRIPT}: wrote {SANS_LIST} (upgraded {PREV_WIDTH} -> {WIDTH} columns): {}", summary(&counts));
         return;
     }
@@ -2204,9 +2193,7 @@ pub(super) fn main_with(command: &str, base: Option<&str>, root: &Path) {
             Some(text) => render_sans_rows(&held_sans(&counts, &rows), &super::row_notes(text, SANS_HEADER)),
             None => render_sans(&counts),
         };
-        if let Err(e) = std::fs::write(root.join(SANS_LIST), text) {
-            fail(SCRIPT, &format!("{SANS_LIST} is not written: {e}"));
-        }
+        heap::write_table(SANS_LIST, root, &[], &text);
         println!("{SCRIPT}: wrote {SANS_LIST}: {}", summary(&counts));
         return;
     }
@@ -2565,8 +2552,7 @@ pub(super) fn selftest() {
         &format!("a crate with a lock without its reason over its 0 row: {over:?}"),
     );
     // A tool attribute at a crate root and the crate's own exported macro named by path
-    // (agents/annoyances/crate-root-tool-attribute-hides-macros.json): the three shapes of
-    // 2026-11-20, each refused by name, and what is not one.
+    // in three forms, each refused by name, plus examples that should pass.
     let crate_of_files = |files: &[(&str, &str)]| {
         let mut facts = CrateFacts::default();
         for (path, text) in files {

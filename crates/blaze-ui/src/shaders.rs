@@ -239,44 +239,49 @@ enum TargetLang {
     Msl,
 }
 
-fn emit_sdf_shader(lang: TargetLang, out: &mut dyn fmt::Write) -> fmt::Result {
-    // Helper 1: sd_round_box(p, center, half_ext, r) -> f32
-    let p_var = IrExpr::Var("p");
-    let c_var = IrExpr::Var("center");
-    let he_var = IrExpr::Var("half_ext");
-    let r_var = IrExpr::Var("r");
-    let r_clamped_init = IrExpr::Call(
+// Both pipelines must clip against the same signed distance function.
+const SD_ROUND_BOX: IrFn<'static> = {
+    const P_VAR: IrExpr<'static> = IrExpr::Var("p");
+    const C_VAR: IrExpr<'static> = IrExpr::Var("center");
+    const HE_VAR: IrExpr<'static> = IrExpr::Var("half_ext");
+    const R_VAR: IrExpr<'static> = IrExpr::Var("r");
+    const R_CLAMPED_INIT: IrExpr<'static> = IrExpr::Call(
         "min",
-        &[r_var, IrExpr::Call("min", &[IrExpr::Field(&he_var, "x"), IrExpr::Field(&he_var, "y")])],
+        &[R_VAR, IrExpr::Call("min", &[IrExpr::Field(&HE_VAR, "x"), IrExpr::Field(&HE_VAR, "y")])],
     );
-    let rc_var = IrExpr::Var("rc");
-    let rc_vec = IrExpr::Construct(IrTy::Vec2, &[rc_var, rc_var]);
-    let abs_diff = IrExpr::Call("abs", &[IrExpr::Binary(IrBinOp::Sub, &p_var, &c_var)]);
-    let q_init = IrExpr::Binary(
+    const RC_VAR: IrExpr<'static> = IrExpr::Var("rc");
+    const RC_VEC: IrExpr<'static> = IrExpr::Construct(IrTy::Vec2, &[RC_VAR, RC_VAR]);
+    const ABS_DIFF: IrExpr<'static> = IrExpr::Call("abs", &[IrExpr::Binary(IrBinOp::Sub, &P_VAR, &C_VAR)]);
+    const Q_INIT: IrExpr<'static> = IrExpr::Binary(
         IrBinOp::Add,
-        &IrExpr::Binary(IrBinOp::Sub, &abs_diff, &he_var),
-        &rc_vec,
+        &IrExpr::Binary(IrBinOp::Sub, &ABS_DIFF, &HE_VAR),
+        &RC_VEC,
     );
-    let q_var = IrExpr::Var("q");
-    let zero2 = IrExpr::Construct(IrTy::Vec2, &[IrExpr::LitF32(0.0), IrExpr::LitF32(0.0)]);
-    let outside = IrExpr::Call("length", &[IrExpr::Call("max", &[q_var, zero2])]);
-    let inside = IrExpr::Call(
+    const Q_VAR: IrExpr<'static> = IrExpr::Var("q");
+    const ZERO2: IrExpr<'static> = IrExpr::Construct(IrTy::Vec2, &[IrExpr::LitF32(0.0), IrExpr::LitF32(0.0)]);
+    const OUTSIDE: IrExpr<'static> = IrExpr::Call("length", &[IrExpr::Call("max", &[Q_VAR, ZERO2])]);
+    const INSIDE: IrExpr<'static> = IrExpr::Call(
         "min",
         &[
-            IrExpr::Call("max", &[IrExpr::Field(&q_var, "x"), IrExpr::Field(&q_var, "y")]),
+            IrExpr::Call("max", &[IrExpr::Field(&Q_VAR, "x"), IrExpr::Field(&Q_VAR, "y")]),
             IrExpr::LitF32(0.0),
         ],
     );
-    let sd_box_ret = IrExpr::Binary(
+    const SD_BOX_RET: IrExpr<'static> = IrExpr::Binary(
         IrBinOp::Sub,
-        &IrExpr::Binary(IrBinOp::Add, &outside, &inside),
-        &rc_var,
+        &IrExpr::Binary(IrBinOp::Add, &OUTSIDE, &INSIDE),
+        &RC_VAR,
     );
-    let sd_box_body = [
-        IrStmt::Let { name: "rc", ty: None, mutable: false, init: r_clamped_init },
-        IrStmt::Let { name: "q", ty: None, mutable: false, init: q_init },
-        IrStmt::Return(Some(sd_box_ret)),
+    const SD_BOX_BODY: [IrStmt<'static>; 3] = [
+        IrStmt::Let { name: "rc", ty: None, mutable: false, init: R_CLAMPED_INIT },
+        IrStmt::Let { name: "q", ty: None, mutable: false, init: Q_INIT },
+        IrStmt::Return(Some(SD_BOX_RET)),
     ];
+    IrFn { name: "sd_round_box", params: &SD_ROUND_BOX_PARAMS, ret: IrTy::F32, body: &SD_BOX_BODY }
+};
+
+fn emit_sdf_shader(lang: TargetLang, out: &mut dyn fmt::Write) -> fmt::Result {
+    let p_var = IrExpr::Var("p");
 
     // Helper 2: sd_segment(p, a, b) -> f32
     let a_var = IrExpr::Var("a");
@@ -307,7 +312,7 @@ fn emit_sdf_shader(lang: TargetLang, out: &mut dyn fmt::Write) -> fmt::Result {
     ];
 
     let helpers = [
-        IrFn { name: "sd_round_box", params: &SD_ROUND_BOX_PARAMS, ret: IrTy::F32, body: &sd_box_body },
+        SD_ROUND_BOX,
         IrFn { name: "sd_segment", params: &SD_SEGMENT_PARAMS, ret: IrTy::F32, body: &sd_seg_body },
     ];
 
@@ -736,54 +741,7 @@ fn emit_sdf_shader(lang: TargetLang, out: &mut dyn fmt::Write) -> fmt::Result {
 }
 
 fn emit_glyph_shader(lang: TargetLang, rgba_texture: bool, out: &mut dyn fmt::Write) -> fmt::Result {
-    // Helper: sd_round_box for fragment rounded-rect glyph clipping
-    let p_var = IrExpr::Var("p");
-    let c_var = IrExpr::Var("center");
-    let he_var = IrExpr::Var("half_ext");
-    let r_var = IrExpr::Var("r");
-    let rc_init = IrExpr::Call(
-        "min",
-        &[r_var, IrExpr::Call("min", &[IrExpr::Field(&he_var, "x"), IrExpr::Field(&he_var, "y")])],
-    );
-    let rc_var = IrExpr::Var("rc");
-    let rc_vec = IrExpr::Construct(IrTy::Vec2, &[rc_var, rc_var]);
-    let q_init = IrExpr::Binary(
-        IrBinOp::Add,
-        &IrExpr::Binary(
-            IrBinOp::Sub,
-            &IrExpr::Call("abs", &[IrExpr::Binary(IrBinOp::Sub, &p_var, &c_var)]),
-            &he_var,
-        ),
-        &rc_vec,
-    );
-    let q_var = IrExpr::Var("q");
-    let zero2 = IrExpr::Construct(IrTy::Vec2, &[IrExpr::LitF32(0.0), IrExpr::LitF32(0.0)]);
-    let sd_box_ret = IrExpr::Binary(
-        IrBinOp::Sub,
-        &IrExpr::Binary(
-            IrBinOp::Add,
-            &IrExpr::Call("length", &[IrExpr::Call("max", &[q_var, zero2])]),
-            &IrExpr::Call(
-                "min",
-                &[
-                    IrExpr::Call("max", &[IrExpr::Field(&q_var, "x"), IrExpr::Field(&q_var, "y")]),
-                    IrExpr::LitF32(0.0),
-                ],
-            ),
-        ),
-        &rc_var,
-    );
-    let sd_box_body = [
-        IrStmt::Let { name: "rc", ty: None, mutable: false, init: rc_init },
-        IrStmt::Let { name: "q", ty: None, mutable: false, init: q_init },
-        IrStmt::Return(Some(sd_box_ret)),
-    ];
-    let helpers = [IrFn {
-        name: "sd_round_box",
-        params: &SD_ROUND_BOX_PARAMS,
-        ret: IrTy::F32,
-        body: &sd_box_body,
-    }];
+    let helpers = [SD_ROUND_BOX];
 
     // Vertex shader
     let vi = IrExpr::Var("vi");

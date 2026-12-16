@@ -68,7 +68,6 @@ pub struct WorkbenchApp<A: Allocator + Copy + 'static> {
     badge_entities: Entity,
     badge_clips: Entity,
     badge_instances: Entity,
-    status_label: Entity,
     insp_slider_radius: Entity,
     insp_slider_border: Entity,
     prefab_slider_panel_r: Entity,
@@ -98,10 +97,15 @@ pub struct WorkbenchApp<A: Allocator + Copy + 'static> {
     events_scratch: OwnVec<UiEvent, A>,
     last_w: f32,
     last_h: f32,
-    last_time: f32,
+    dirty_canvas: bool,
     dirty_tree: bool,
     dirty_inspector: bool,
     telemetry_syncing: bool,
+}
+
+fn bind_lab_row<A: Allocator>(idx: usize, label: &mut OwnString<A>, sub: &mut OwnString<A>) {
+    blaze_own::format_into!(label, "Row #{idx:06} · ECS Signal Entity");
+    sub.push_str(if idx % 3 == 0 { "unread" } else { "read" });
 }
 
 impl<A: Allocator + Copy + 'static> WorkbenchApp<A> {
@@ -148,7 +152,7 @@ impl<A: Allocator + Copy + 'static> WorkbenchApp<A> {
             None,
         )?;
         let statusbar = ui.spawn_toolbar(ui.root, "StatusBar", STATUSBAR_H)?;
-        let status_label = ui.spawn_label(
+        ui.spawn_label(
             statusbar,
             "StatusText",
             "Rust gpu::emit -> WGSL + MSL 2.4 · 0 scissor breaks · Drag any tab to split/dock · Click any entity to self-inspect",
@@ -189,10 +193,10 @@ impl<A: Allocator + Copy + 'static> WorkbenchApp<A> {
         )?;
         let _ = ui.spawn_label(sh_card, "ShTitle", "Rust-Authored Shaders (crates/gpu -> WGSL & MSL 2.4)", false)?;
         let mut s_buf = OwnString::new_in(alloc);
-        let _ = write!(s_buf, "{sdf_wgsl_bytes} B WGSL / {sdf_msl_bytes} B MSL 2.4");
+        write!(s_buf, "{sdf_wgsl_bytes} B WGSL / {sdf_msl_bytes} B MSL 2.4")?;
         let _ = ui.spawn_property_row(sh_card, "ShRowSdf", "ui_sdf_vs/fs", s_buf.as_str())?;
         s_buf.clear();
-        let _ = write!(s_buf, "{glyph_wgsl_bytes} B WGSL / {glyph_msl_bytes} B MSL 2.4");
+        write!(s_buf, "{glyph_wgsl_bytes} B WGSL / {glyph_msl_bytes} B MSL 2.4")?;
         let _ = ui.spawn_property_row(sh_card, "ShRowGlyph", "ui_glyph_vs/fs", s_buf.as_str())?;
         let _ = ui.spawn_property_row(sh_card, "ShRowClip", "Clip Strategy", "clips[clip_id] SDF in fragment (0 scissor breaks)")?;
         let _ = ui.spawn_property_row(sh_card, "ShRowDraws", "Draw Calls", "2 instanced base + 2 overlay (120 FPS)")?;
@@ -207,7 +211,7 @@ impl<A: Allocator + Copy + 'static> WorkbenchApp<A> {
         let _ = ui.spawn_label(shader_lines_box, "WgslHead", "Generated WGSL (ui_sdf_vs + ui_sdf_fs):", true)?;
         for (idx, line) in sdf_wgsl.as_str().lines().take(34).enumerate() {
             let mut nm = OwnString::new_in(alloc);
-            let _ = write!(nm, "WgslL{idx}");
+            write!(nm, "WgslL{idx}")?;
             let _ = ui.spawn_label(shader_lines_box, nm.as_str(), line, false)?;
         }
 
@@ -258,13 +262,13 @@ impl<A: Allocator + Copy + 'static> WorkbenchApp<A> {
         // Run-once reactive hole: badge updates ONLY when `IncrementalCount`'s signal changes!
         ui.bind_label(lab_unread_badge, move |cx, out| {
             let n = cx.val(unread_sig);
-            let _ = write!(out, "{n} unread");
+            blaze_own::format_into!(out, "{n} unread");
         })?;
         // Run-once reactive hole for edit counter row
         let lab_edit_row = ui.spawn_property_row(lab_metrics, "LabEditRow", "Reactive Signal", "edits: 0")?;
         ui.bind_sub_text(lab_edit_row, move |cx, out| {
             let n = cx.val(lab_edit_count);
-            let _ = write!(out, "edits: {n} (run-once reactive hole)");
+            blaze_own::format_into!(out, "edits: {n} (run-once reactive hole)");
         })?;
 
         let lab_vlist_box = ui.spawn_container(
@@ -276,10 +280,7 @@ impl<A: Allocator + Copy + 'static> WorkbenchApp<A> {
         )?;
         let mut lab_vlist = VirtualList::new_fixed_in(100_000, 22.0, alloc);
         lab_vlist.mount_pool(&mut ui, lab_vlist_box, "VRow", 24, ACT_VLIST_ROW_BASE)?;
-        let _ = lab_vlist.sync_visible(&mut ui, 24.0 * 22.0, |idx, lbl, sub| {
-            let _ = write!(lbl, "Row #{idx:06} · ECS Signal Entity");
-            let _ = write!(sub, "{}", if idx % 3 == 0 { "unread" } else { "read" });
-        })?;
+        let _ = lab_vlist.sync_visible(&mut ui, 24.0 * 22.0, bind_lab_row)?;
 
         // 5. Pane 4: Live Entity Inspector (`Inspects` relation!)
         let pane_inspector = ui.spawn_pane_root("Pane::Inspector", true)?;
@@ -370,7 +371,6 @@ impl<A: Allocator + Copy + 'static> WorkbenchApp<A> {
             badge_entities,
             badge_clips,
             badge_instances,
-            status_label,
             insp_slider_radius,
             insp_slider_border,
             prefab_slider_panel_r,
@@ -397,7 +397,7 @@ impl<A: Allocator + Copy + 'static> WorkbenchApp<A> {
             events_scratch: OwnVec::new_in(alloc),
             last_w: 1280.0,
             last_h: 800.0,
-            last_time: 0.0,
+            dirty_canvas: true,
             dirty_tree: true,
             dirty_inspector: true,
             telemetry_syncing: false,
@@ -406,6 +406,8 @@ impl<A: Allocator + Copy + 'static> WorkbenchApp<A> {
         app.build_default_dock()?;
         app.rebuild_hierarchy()?;
         app.rebuild_inspector()?;
+        app.dirty_tree = false;
+        app.dirty_inspector = false;
         Ok(app)
     }
 
@@ -418,6 +420,11 @@ impl<A: Allocator + Copy + 'static> WorkbenchApp<A> {
             }
         }
         self.ui.dock.maximized_tab = None;
+        self.ui.dock.dragging_tab = None;
+        self.ui.dock.dragging_splitter = None;
+        self.ui.dock.leaves.clear();
+        self.ui.dock.splitters.clear();
+        self.ui.mark_full_dirty();
         let leaf_left = self.ui.dock.spawn_leaf(&mut self.ui.world, "Leaf::Hierarchy")?;
         let leaf_mid = self.ui.dock.spawn_leaf(&mut self.ui.world, "Leaf::Viewport")?;
         let leaf_right = self.ui.dock.spawn_leaf(&mut self.ui.world, "Leaf::Inspector")?;
@@ -459,6 +466,7 @@ impl<A: Allocator + Copy + 'static> WorkbenchApp<A> {
         self.ui.world.relate::<Inspects>(self.inspector_pane, target)?;
         self.dirty_tree = true;
         self.dirty_inspector = true;
+        self.dirty_canvas = true;
         Ok(())
     }
 
@@ -495,7 +503,7 @@ impl<A: Allocator + Copy + 'static> WorkbenchApp<A> {
                         let _ = self.ui.set_signal(self.lab_edit_count, self.lab_edit_seq)?;
                         if let Some(&first_row) = self.lab_vlist.pool.first() {
                             let mut txt = OwnString::new_in(self.ui.alloc());
-                            let _ = write!(txt, "Row #000000 · patched edit #{}", self.lab_edit_seq);
+                            write!(txt, "Row #000000 · patched edit #{}", self.lab_edit_seq)?;
                             let _ = self.ui.set_label_text(first_row, txt.as_str())?;
                         }
                     }
@@ -511,18 +519,15 @@ impl<A: Allocator + Copy + 'static> WorkbenchApp<A> {
                     }
                     ACT_LAB_SCROLL_100K => {
                         let _ = self.lab_vlist.scroll_by(500.0 * 22.0, 24.0 * 22.0);
-                        let _ = self.lab_vlist.sync_visible(&mut self.ui, 24.0 * 22.0, |idx, lbl, sub| {
-                            let _ = write!(lbl, "Row #{idx:06} · ECS Signal Entity");
-                            let _ = write!(sub, "{}", if idx % 3 == 0 { "unread" } else { "read" });
-                        })?;
+                        let _ = self.lab_vlist.sync_visible(&mut self.ui, 24.0 * 22.0, bind_lab_row)?;
                         let vis = self.lab_vlist.visible_range(24.0 * 22.0, 0);
                         let mut s = OwnString::new_in(self.ui.alloc());
-                        let _ = write!(
+                        write!(
                             s,
                             "24 pooled ECS entities · row {}..{}",
                             vis.first_row,
                             vis.first_row + vis.count
-                        );
+                        )?;
                         let _ = self.ui.set_sub_text(self.lab_scroll_row, s.as_str())?;
                     }
                     a if a >= ACT_TREE_ROW_BASE && a < ACT_VLIST_ROW_BASE => {
@@ -623,6 +628,7 @@ impl<A: Allocator + Copy + 'static> WorkbenchApp<A> {
                 UiEvent::CanvasWheel { dy, .. } => {
                     let factor = if dy < 0.0 { 1.1 } else { 0.91 };
                     self.canvas_zoom = (self.canvas_zoom * factor).clamp(0.55, 2.2);
+                    self.dirty_canvas = true;
                 }
                 UiEvent::DockChanged | UiEvent::TabSelected { .. } => {
                     self.dirty_tree = true;
@@ -636,7 +642,6 @@ impl<A: Allocator + Copy + 'static> WorkbenchApp<A> {
     pub fn render_frame(&mut self, width: f32, height: f32, dpr: f32, time: f32) -> Result<(), UiError> {
         self.last_w = width.max(320.0);
         self.last_h = height.max(240.0);
-        self.last_time = time;
 
         if self.dirty_tree {
             self.rebuild_hierarchy()?;
@@ -649,13 +654,12 @@ impl<A: Allocator + Copy + 'static> WorkbenchApp<A> {
 
         // Only repopulate the hybrid GPU canvas when visible & animated/dirty (0 µs idle frames!).
         let canvas_visible = self.is_pane_visible(self.pane_canvas)?;
-        if (canvas_visible && (self.animate_graph || self.ui.last_stats.full_layout))
+        if (canvas_visible && (self.animate_graph || self.dirty_canvas || self.ui.last_stats.full_layout))
             || self.ui.draw.rects.is_empty()
         {
             self.populate_gpu_canvas(time)?;
-            if self.animate_graph && canvas_visible {
-                self.ui.mark_paint_dirty(self.canvas_ent)?;
-            }
+            self.ui.mark_paint_dirty(self.canvas_ent)?;
+            self.dirty_canvas = false;
         }
 
         let dock_bounds = Rect::new(
@@ -668,8 +672,6 @@ impl<A: Allocator + Copy + 'static> WorkbenchApp<A> {
 
         // Refresh live toolbar telemetry badges only when values actually change (equality-guarded!).
         self.update_telemetry_badges()?;
-        let _ = self.shader_lines_box;
-        let _ = self.status_label;
         Ok(())
     }
 
@@ -726,28 +728,28 @@ impl<A: Allocator + Copy + 'static> WorkbenchApp<A> {
 
         let mut any = false;
         let mut s = OwnString::new_in(alloc);
-        let _ = write!(s, "{ent_n} ent");
+        write!(s, "{ent_n} ent")?;
         any |= self.ui.set_label_text(self.badge_entities, s.as_str())?;
 
         let mut c = OwnString::new_in(alloc);
-        let _ = write!(c, "{clip_n} clips");
+        write!(c, "{clip_n} clips")?;
         any |= self.ui.set_label_text(self.badge_clips, c.as_str())?;
 
         let mut ins = OwnString::new_in(alloc);
         if st.full_extract {
-            let _ = write!(ins, "full {}B", st.gpu_bytes_patched);
+            write!(ins, "full {}B", st.gpu_bytes_patched)?;
         } else {
-            let _ = write!(ins, "Δ L:{} P:{} {}B", st.layout_nodes_visited, st.paint_nodes_visited, st.gpu_bytes_patched);
+            write!(ins, "Δ L:{} P:{} {}B", st.layout_nodes_visited, st.paint_nodes_visited, st.gpu_bytes_patched)?;
         }
         any |= self.ui.set_label_text(self.badge_instances, ins.as_str())?;
 
         if st.layout_nodes_visited > 0 || st.paint_nodes_visited > 0 || st.reactive_evals > 0 {
             let mut ls = OwnString::new_in(alloc);
-            let _ = write!(
+            write!(
                 ls,
                 "layout: {} · paint: {} · patch: {} B · evals: {}",
                 st.layout_nodes_visited, st.paint_nodes_visited, st.gpu_bytes_patched, st.reactive_evals
-            );
+            )?;
             any |= self.ui.set_sub_text(self.lab_stat_row, ls.as_str())?;
         }
         self.telemetry_syncing = any;
@@ -821,7 +823,7 @@ impl<A: Allocator + Copy + 'static> WorkbenchApp<A> {
                 lower_scratch.clear();
                 for ch in name.chars() {
                     for lc in ch.to_lowercase() {
-                        let _ = lower_scratch.try_push(lc);
+                        lower_scratch.try_push(lc)?;
                     }
                 }
                 lower_scratch.as_str().contains(filter_lower.as_str())
@@ -836,7 +838,7 @@ impl<A: Allocator + Copy + 'static> WorkbenchApp<A> {
                 let mut lbl_copy = OwnString::new_in(alloc);
                 lbl_copy.try_push_str(name)?;
                 row_name.clear();
-                let _ = write!(row_name, "TreeRow{row_idx}");
+                write!(row_name, "TreeRow{row_idx}")?;
 
                 let row_ent = self.ui.spawn_tree_row(
                     self.hierarchy_list,
@@ -894,16 +896,16 @@ impl<A: Allocator + Copy + 'static> WorkbenchApp<A> {
         let _ = self.ui.spawn_badge(header, "InspKind", kind_str, BadgeTone::Fire)?;
 
         let mut buf = OwnString::new_in(alloc);
-        let _ = write!(buf, "slot {} · gen {}", target.slot(), target.generation());
+        write!(buf, "slot {} · gen {}", target.slot(), target.generation())?;
         let _ = self.ui.spawn_property_row(self.inspector_props, "InspId", "Entity", buf.as_str())?;
 
         // Parent (`ChildOf`) relation
         buf.clear();
         if let Some(parent) = self.ui.world.parent_of(target)? {
             let pn = self.ui.world.entity_name(parent).unwrap_or("Entity");
-            let _ = write!(buf, "{pn} (#{})", parent.slot());
+            write!(buf, "{pn} (#{})", parent.slot())?;
         } else {
-            let _ = buf.try_push_str("none (root)");
+            buf.try_push_str("none (root)")?;
         }
         let _ = self.ui.spawn_property_row(self.inspector_props, "InspChildOf", "ChildOf", buf.as_str())?;
 
@@ -912,11 +914,11 @@ impl<A: Allocator + Copy + 'static> WorkbenchApp<A> {
         let isa_targets = self.ui.world.targets_of(target, self.ui.world.is_a())?;
         if let Some(&pf) = isa_targets.first() {
             let pn = self.ui.world.entity_name(pf).unwrap_or("Prefab");
-            let _ = write!(buf, "{pn} (live cascade)");
+            write!(buf, "{pn} (live cascade)")?;
         } else if self.ui.world.has_tag(target, self.ui.world.prefab())? {
-            let _ = buf.try_push_str("Prefab (source)");
+            buf.try_push_str("Prefab (source)")?;
         } else {
-            let _ = buf.try_push_str("local / none");
+            buf.try_push_str("local / none")?;
         }
         let _ = self.ui.spawn_property_row(self.inspector_props, "InspIsA", "IsA", buf.as_str())?;
 
@@ -926,7 +928,7 @@ impl<A: Allocator + Copy + 'static> WorkbenchApp<A> {
         if let Some(&leaf) = docked.first() {
             buf.clear();
             let ln = self.ui.world.entity_name(leaf).unwrap_or("DockLeaf");
-            let _ = write!(buf, "{ln} (#{})", leaf.slot());
+            write!(buf, "{ln} (#{})", leaf.slot())?;
             let _ = self.ui.spawn_property_row(self.inspector_props, "InspDocked", "DockedIn", buf.as_str())?;
         }
 
@@ -942,30 +944,30 @@ impl<A: Allocator + Copy + 'static> WorkbenchApp<A> {
         for (tname, present) in tags {
             if present {
                 if !buf.is_empty() {
-                    let _ = buf.try_push_str(", ");
+                    buf.try_push_str(", ")?;
                 }
-                let _ = buf.try_push_str(tname);
+                buf.try_push_str(tname)?;
             }
         }
         if buf.is_empty() {
-            let _ = buf.try_push_str("—");
+            buf.try_push_str("—")?;
         }
         let _ = self.ui.spawn_property_row(self.inspector_props, "InspTags", "Tags", buf.as_str())?;
 
         // Live ComputedRect
         if let Some(cr) = self.ui.world.get::<ComputedRect>(target)?.copied() {
             buf.clear();
-            let _ = write!(
+            write!(
                 buf,
-                "{}×{} @ ({}, {})",
-                f32_round_i32(cr.rect.w),
-                f32_round_i32(cr.rect.h),
-                f32_round_i32(cr.rect.x),
-                f32_round_i32(cr.rect.y),
-            );
+                "{:.0}×{:.0} @ ({:.0}, {:.0})",
+                cr.rect.w,
+                cr.rect.h,
+                cr.rect.x,
+                cr.rect.y,
+            )?;
             let _ = self.ui.spawn_property_row(self.inspector_props, "InspRect", "ComputedRect", buf.as_str())?;
             buf.clear();
-            let _ = write!(buf, "clip[{}] · layer {}", cr.clip_id, cr.layer);
+            write!(buf, "clip[{}] · layer {}", cr.clip_id, cr.layer)?;
             let _ = self.ui.spawn_property_row(self.inspector_props, "InspClip", "GPU Clip", buf.as_str())?;
         }
 
@@ -1194,26 +1196,4 @@ impl<A: Allocator + Copy + 'static> WorkbenchApp<A> {
         }
         Ok(())
     }
-}
-
-fn f32_round_i32(v: f32) -> i32 {
-    let neg = v < 0.0;
-    let abs_v = gpu::math::round(if neg { -v } else { v });
-    if !abs_v.is_finite() || abs_v >= 1_000_000.0 {
-        return 0;
-    }
-    let mut lo: u32 = 0;
-    let mut hi: u32 = 1_000_000;
-    while lo < hi {
-        let mid = lo + (hi - lo + 1) / 2;
-        let mf = f32::from(u16::try_from(mid >> 16).unwrap_or(0)) * 65536.0
-            + f32::from(u16::try_from(mid & 0xFFFF).unwrap_or(0));
-        if mf <= abs_v {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    let i = i32::try_from(lo).unwrap_or(0);
-    if neg { -i } else { i }
 }

@@ -1056,7 +1056,11 @@ impl HarnessView {
                     passes.push(gpu::Pass { draw: &f.draw, dest, over: false });
                 }
             }
-            st.renderer.render_passes(&passes);
+            if let Err(e) = st.renderer.render_passes(&passes) {
+                eprintln!("harness-native: {e}");
+                st.app.poke();
+                return;
+            }
             drop(passes);
             st.overlays.shown(&st.window, &floats, &drawn);
             // The Map cards the frame painted, each under its live map (maps.rs).

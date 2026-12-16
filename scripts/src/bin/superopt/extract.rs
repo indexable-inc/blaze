@@ -2,7 +2,6 @@
 //!
 //! Harvests bounded straight-line & branchless `AIR` expression DAGs (2..=16 ops) from:
 //! - A local Rust crate / workspace directory,
-//! - Blaze's shared corpus mirror (`$HOME/<blaze_paths::ROOT>/corpus-mirror`, matching `corpus`),
 //! - Optional `.blzpgo` profile weight files,
 //! - Or the built-in offline `--seed-bank` for zero-mirror runs and deterministic tests.
 //!
@@ -11,7 +10,7 @@
 //! `StructuralPassProposal` escalation.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use super::ir::{AirSlice, MAX_SLICE_OPS, MAX_SLICE_VARS, SliceNode, SliceOp};
 
@@ -40,13 +39,6 @@ pub(crate) struct HarvestResult {
     pub(crate) structural: Vec<StructuralCandidate>,
     pub(crate) files_scanned: usize,
     pub(crate) raw_slices_found: usize,
-}
-
-/// Returns the canonical default corpus mirror directory (`$HOME/.blaze/corpus-mirror`)
-/// constructed via `blaze_paths::ROOT` (zero raw `.blaze/` literals).
-pub(crate) fn default_corpus_mirror() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    Some(PathBuf::from(home).join(blaze_paths::ROOT).join("corpus-mirror"))
 }
 
 /// Loads optional `.blzpgo` function/site weights (`<name> <u64>` or `<name>\t<u64>` lines).
@@ -99,17 +91,8 @@ pub(crate) fn harvest_corpus(
     }
 
     if let Some(root) = corpus_path {
-        let mut rs_files = Vec::new();
-        collect_rs_files(root, &mut rs_files, max_files)?;
-        rs_files.sort();
-        for file in rs_files {
+        for (origin_prefix, src) in super::sources::read(root, max_files)? {
             files_scanned += 1;
-            let src = std::fs::read_to_string(&file)
-                .map_err(|e| format!("read corpus source {}: {e}", file.display()))?;
-            let origin_prefix = file
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "corpus.rs".to_owned());
             let (extracted, structs) = extract_from_rust_source(&src, &origin_prefix, pgo_weights);
             raw_slices_found += extracted.len();
             for s in extracted {
@@ -154,43 +137,6 @@ fn merge_structural(by_id: &mut BTreeMap<String, StructuralCandidate>, cand: Str
     } else {
         by_id.insert(cand.id.clone(), cand);
     }
-}
-
-fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>, max_files: usize) -> Result<(), String> {
-    if out.len() >= max_files {
-        return Ok(());
-    }
-    if dir.is_file() {
-        if dir.extension().and_then(|e| e.to_str()) == Some("rs") {
-            out.push(dir.to_path_buf());
-        }
-        return Ok(());
-    }
-    let entries = std::fs::read_dir(dir)
-        .map_err(|e| format!("read dir {}: {e}", dir.display()))?;
-    let mut paths = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|e| format!("read entry in {}: {e}", dir.display()))?;
-        paths.push(entry.path());
-    }
-    paths.sort();
-    for p in paths {
-        if out.len() >= max_files {
-            break;
-        }
-        let kind = p.symlink_metadata()
-            .map_err(|e| format!("inspect {}: {e}", p.display()))?.file_type();
-        if kind.is_dir() {
-            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if matches!(name, "target" | ".git" | "node_modules") {
-                continue;
-            }
-            collect_rs_files(&p, out, max_files)?;
-        } else if kind.is_file() && p.extension().and_then(|e| e.to_str()) == Some("rs") {
-            out.push(p);
-        }
-    }
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------

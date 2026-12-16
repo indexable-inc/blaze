@@ -36,6 +36,8 @@ use blaze_script::{
 
 #[path = "thirdparty/atomic.rs"]
 mod atomic;
+#[path = "thirdparty/lock.rs"]
+mod lock;
 
 const SCRIPT: &str = "clang_answers";
 /// The one form of the table this script reads and writes.
@@ -70,6 +72,10 @@ impl Input for Given {
             return Err(InputError(format!("{} is a whole number of seconds from 1 to 3600, not {secs}", f.at("deadline_secs"))));
         }
         let shelf = text_of("shelf")?;
+        // env treats every operand containing '=' before the command as an assignment.
+        if shelf.contains('=') {
+            return Err(InputError(format!("{} cannot contain '=' when launching through env", f.at("shelf"))));
+        }
         if !Path::new(&shelf).is_absolute() {
             return Err(InputError(format!("{} is an absolute path, not {shelf}", f.at("shelf"))));
         }
@@ -218,6 +224,11 @@ fn answer(given: &Given, sources: &Map, row: &Map, at: usize) -> Value {
         Ok(None) => fail(SCRIPT, &format!("rows[{at}] ran past {}s: {}", given.deadline.as_secs(), argv.join(" "))),
         Err(why) => fail(SCRIPT, &format!("rows[{at}]: {why}")),
     };
+    // A probe can legitimately fail (e.g. an unsupported flag). A signal or
+    // env's own launch failure is never an answer from the pinned compiler.
+    if ran.status < 0 || matches!(ran.status, 125..=127) {
+        fail(SCRIPT, &format!("rows[{at}]: {CLANG} probe failed with status {}: {}", ran.status, ran.err().trim()));
+    }
     let guest_output = |name: &str, bytes: &[u8]| {
         let text = std::str::from_utf8(bytes).unwrap_or_else(|e| fail(SCRIPT, &format!("rows[{at}].{name}: {e}")));
         to_guest(text, &paths, &out_dir, given.sdk.as_deref())
@@ -269,10 +280,13 @@ fn main() {
         }
     };
     let given = input::parse::<Given>(one, SCRIPT);
-    let clang = Path::new(&given.shelf).file_name().and_then(|it| it.to_str()).unwrap_or_default().to_owned();
+    let clang = Path::new(&given.shelf).file_name().and_then(|it| it.to_str())
+        .unwrap_or_else(|| fail(SCRIPT, &format!("invalid shelf path {:?}", given.shelf)));
     if clang.len() != 64 || !clang.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) {
         fail(SCRIPT, &format!("the shelf's folder is named by its archive's sha256, not `{clang}`"));
     }
+    let table_dir = Path::new(&given.table).parent().unwrap_or_else(|| fail(SCRIPT, "table must name a file"));
+    let _guard = lock::directory(table_dir).unwrap_or_else(|e| fail(SCRIPT, &format!("locking {}: {e}", table_dir.display())));
     let text = std::fs::read_to_string(&given.table).unwrap_or_else(|e| fail(SCRIPT, &os_error(&e, &given.table)));
     // Strict: a key given twice or an integer past u64 is refused (the checked-in table has
     // neither).
@@ -291,9 +305,19 @@ fn main() {
             others += 1;
             continue;
         }
-        if row.get("answer").and_then(Value::as_str) != Some("PENDING") {
-            kept += 1;
-            continue;
+        match row.get("answer") {
+            Some(Value::Map(answer)) => {
+                if answer.get("code").and_then(Value::as_u64).is_none_or(|code| code > 255)
+                    || answer.get("stdout").and_then(Value::as_str).is_none()
+                    || answer.get("stderr").and_then(Value::as_str).is_none()
+                {
+                    fail(SCRIPT, &format!("rows[{at}].answer requires an exit code and string stdout and stderr"));
+                }
+                kept += 1;
+                continue;
+            }
+            Some(value) if value.as_str() == Some("PENDING") => {}
+            Some(_) | None => fail(SCRIPT, &format!("rows[{at}].answer must be an object or PENDING")),
         }
         let answer = answer(&given, &sources, row, at);
         row.put("answer", answer);

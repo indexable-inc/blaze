@@ -97,14 +97,19 @@ fn codex_rollouts_keep_conversation_and_tool_identity() {
         r#"{"type":"turn_context","payload":{"model":"gpt-6.1-sol","effort":"high"}}"#,
         r#"{"type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"Hidden instructions"}]}}"#,
         r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Debug page admission"}]}}"#,
+        r#"{"type":"event_msg","payload":{"type":"task_started"}}"#,
         r#"{"type":"response_item","payload":{"type":"function_call","call_id":"call-1","name":"exec","arguments":"{\"cmd\":\"ls\"}"}}"#,
         r#"{"type":"response_item","payload":{"type":"function_call_output","call_id":"call-1","output":"page.rs"}}"#,
         r#"{"type":"event_msg","payload":{"type":"task_complete","last_agent_message":"Admission fixed","duration_ms":120}}"#,
+        r#"{"type":"event_msg","payload":{"type":"task_started"}}"#,
+        r#"{"type":"event_msg","payload":{"type":"turn_aborted"}}"#,
     ]);
     let parsed = parse(&source(Provider::Codex), &rows, H).unwrap();
     let got = (parsed.session.key.as_str(), parsed.session.title.as_str(), parsed.session.model.as_str(), parsed.session.effort.as_str());
     assert!(got == ("codex:thread-1", "Debug page admission", "gpt-6.1-sol", "high"));
     assert!(parsed.text.contains("page.rs") && parsed.text.contains("Admission fixed"));
+    let busy = parsed.events.iter().filter_map(|e| if let Body::Busy { busy } = &e.body { Some(*busy) } else { None });
+    assert!(busy.eq([true, false, true, false]));
     assert!(!parsed.text.contains("Hidden instructions") && !parsed.text.contains("Never index"));
     assert!(parsed.events.iter().any(|e| matches!(&e.body, Body::ToolCall { block, input, .. }
         if block.as_str() == "call-1" && input.get("cmd").is_some_and(|v| *v == "ls"))));
@@ -131,6 +136,12 @@ fn harness_cbor_keeps_provider_identity_and_tolerates_a_torn_tail() {
     assert!(parsed.events.len() == 2 && parsed.events[0] == first && parsed.events[1] == second);
     let s = &parsed.session;
     assert!((s.key.as_str(), s.agent.as_str(), s.chat_id.as_str(), s.harness_id) == ("harness:s42", "claude", "provider-1", Some(42)));
+    let resumed = Event { ts: 12, body: Body::Session {
+        agent: self::s("claude"), model: self::s("claude-fable-5-2"), session_id: Some(self::s("")), effort: None,
+    } };
+    bytes.extend_from_slice(&resumed.frame(H));
+    let resumed = parse(&source, &bytes, H).unwrap();
+    assert!(resumed.session.chat_id.as_str() == "provider-1" && resumed.session.effort.is_empty());
     bytes[boundary] = harness_proto::frame::T_DATA;
     let error = parse(&source, &bytes, H).err().unwrap();
     assert!(matches!(error.why, ParseWhy::NotEvent { ty: harness_proto::frame::T_DATA }));

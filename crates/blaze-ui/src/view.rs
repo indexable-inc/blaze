@@ -17,7 +17,7 @@ use crate::components::{
     WidgetKind,
 };
 use crate::error::UiError;
-use crate::slug::SlugFontTable;
+use crate::slug::{FontInstanceMeta, SlugFontTable, SlugGlyphMeta};
 use crate::slug_shader::{SiteInst, site_kind};
 use crate::style::{Align, Direction, Justify, LayoutStyle, PaintStyle, Sizing};
 use crate::types::{Edges, Rgba, Theme, Vec2};
@@ -309,6 +309,26 @@ impl<'w, A: Allocator + Copy + 'static> ViewNode<'w, A> {
     }
 }
 
+// Share advances with extraction, including spaces and missing glyphs.
+fn slug_cell<A: Allocator + Copy>(
+    table: &SlugFontTable<A>,
+    inst: &FontInstanceMeta,
+    family: u32,
+    ch: char,
+) -> (Option<SlugGlyphMeta>, f32) {
+    if ch == ' ' {
+        return (None, if family == 1 { 0.56 } else { 0.28 });
+    }
+    let meta = table.lookup_glyph(inst, ch).and_then(|id| table.glyphs.get(blaze_int::idx(id)));
+    let Some(meta) = meta else { return (None, 0.50) };
+    let advance = if family == 1 {
+        0.56
+    } else {
+        (meta.bbox[2].max(0.30) + 0.065).clamp(0.24, 0.92)
+    };
+    (Some(*meta), advance)
+}
+
 /// Measure a plain UTF-8 string using `SlugFontTable` outline bounds (matches `extract_slug_insts`).
 pub fn measure_ui_slug_text<A: Allocator + Copy>(
     table: &SlugFontTable<A>,
@@ -319,29 +339,30 @@ pub fn measure_ui_slug_text<A: Allocator + Copy>(
     opsz: f32,
 ) -> f32 {
     let Some(inst) = table.find_instance(family, wght, opsz).copied() else {
-        let len = u16::try_from(text.chars().count()).map_or(0.0, f32::from);
-        return len * size * 0.52;
+        return crate::virtual_list::usize_to_f32(text.chars().count()) * size * 0.52;
     };
-    let mut cx = 0.0f32;
+    let mut width = 0.0;
     for ch in text.chars() {
-        if ch == ' ' {
-            cx += if family == 1 { 0.60 * size } else { 0.28 * size };
-            continue;
-        }
-        if let Some(gid) = table.lookup_glyph(&inst, ch) {
-            if let Some(meta) = table.glyphs.get(usize::try_from(gid).unwrap_or(usize::MAX)).copied() {
-                let adv = if family == 1 {
-                    0.56
-                } else {
-                    (meta.bbox[2].max(0.30) + 0.065).clamp(0.24, 0.92)
-                };
-                cx += adv * size;
-                continue;
-            }
-        }
-        cx += 0.50 * size;
+        let (_, advance) = slug_cell(table, &inst, family, ch);
+        width += advance * size;
     }
-    cx
+    width
+}
+
+fn slug_quad(meta: SlugGlyphMeta, x: f32, baseline: f32, size: f32, color: Rgba) -> SiteInst {
+    let pad = 1.0 / size.max(1.0);
+    let x0 = meta.bbox[0] - pad;
+    let y0 = meta.bbox[1] - pad;
+    let x1 = meta.bbox[2] + pad;
+    let y1 = meta.bbox[3] + pad;
+    SiteInst {
+        rect: vec4(x + x0 * size, baseline - y1 * size, (x1 - x0) * size, (y1 - y0) * size),
+        a: vec4(x0, y1, x1 - x0, y0 - y1),
+        color: vec4(color.0[0], color.0[1], color.0[2], color.0[3]),
+        fx: vec4(site_kind::SLUG_GLYPH, 0.0, 0.0, 0.0),
+        band_tf: vec4(meta.band_tf[0], meta.band_tf[1], meta.band_tf[2], meta.band_tf[3]),
+        gdata: uvec4(meta.gdata[0], meta.gdata[1], meta.gdata[2], meta.gdata[3]),
+    }
 }
 
 /// Extract Rust GPU Slug + SDF [`SiteInst`] quads directly from a laid-out SwiftUI ECS tree
@@ -367,6 +388,9 @@ pub fn extract_slug_insts<A: Allocator + Copy + 'static>(
 
         // 1. SDF background fill (`PLATE`) & stroke border (`RING`)
         if let Some(paint) = world.get::<PaintStyle>(ent)?.copied() {
+            if !paint.is_finite() {
+                return Err(UiError::InvalidEntity(ent));
+            }
             let rad = paint.radius.min(r.w * 0.5).min(r.h * 0.5);
             if !paint.bg.is_transparent() {
                 insts
@@ -402,104 +426,50 @@ pub fn extract_slug_insts<A: Allocator + Copy + 'static>(
         // 2. HarfBuzz-shaped Slug vector text (`ShapedText<A>`)
         if let Some(shaped) = world.get::<ShapedText<A>>(ent)? {
             let size = shaped.size;
-            let pad_em = 1.0 / size.max(1.0);
+            if !size.is_finite() || !shaped.adv_em.is_finite() {
+                return Err(UiError::InvalidEntity(ent));
+            }
             let baseline_y = cr.content_rect.y + size * 0.90;
             let start_x = cr.content_rect.x;
             for g in shaped.glyphs.as_slice() {
-                let gi = usize::try_from(g.glyph_id).unwrap_or(usize::MAX);
+                let gi = blaze_int::idx(g.glyph_id);
                 let Some(meta) = table.glyphs.get(gi).copied() else { continue };
                 if !meta.drawable {
                     continue;
                 }
                 let gx = start_x + g.x_em * size;
-                let x0 = meta.bbox[0] - pad_em;
-                let y0 = meta.bbox[1] - pad_em;
-                let x1 = meta.bbox[2] + pad_em;
-                let y1 = meta.bbox[3] + pad_em;
-                glyph_count = glyph_count.saturating_add(1);
-                insts
-                    .try_push(SiteInst {
-                        rect: vec4(
-                            gx + x0 * size,
-                            baseline_y - y1 * size,
-                            (x1 - x0) * size,
-                            (y1 - y0) * size,
-                        ),
-                        a: vec4(x0, y1, x1 - x0, y0 - y1),
-                        color: vec4(g.color.0[0], g.color.0[1], g.color.0[2], g.color.0[3]),
-                        fx: vec4(site_kind::SLUG_GLYPH, 0.0, 0.0, 0.0),
-                        band_tf: vec4(
-                            meta.band_tf[0],
-                            meta.band_tf[1],
-                            meta.band_tf[2],
-                            meta.band_tf[3],
-                        ),
-                        gdata: uvec4(meta.gdata[0], meta.gdata[1], meta.gdata[2], meta.gdata[3]),
-                    })
+                if !gx.is_finite() || g.color.0.iter().any(|v| !v.is_finite()) {
+                    return Err(UiError::InvalidEntity(ent));
+                }
+                insts.try_push(slug_quad(meta, gx, baseline_y, size, g.color))
                     .map_err(|e| UiError::Alloc(e.why))?;
+                glyph_count = glyph_count.saturating_add(1);
             }
             continue;
         }
 
         // 3. Plain UTF-8 `Text` entity (`LabelText<A>` + `TextStyle`)
         if let (Some(label), Some(ts)) = (world.get::<LabelText<A>>(ent)?, world.get::<TextStyle>(ent)?.copied()) {
+            if !ts.size.is_finite() || !ts.opsz.is_finite() || ts.color.0.iter().any(|v| !v.is_finite()) {
+                return Err(UiError::InvalidEntity(ent));
+            }
             let Some(inst) = table.find_instance(ts.family, ts.weight, ts.opsz).copied() else {
                 continue;
             };
             let size = ts.size;
-            let pad_em = 1.0 / size.max(1.0);
             let baseline_y = cr.content_rect.y + size * 0.90;
-            let color_v = vec4(ts.color.0[0], ts.color.0[1], ts.color.0[2], ts.color.0[3]);
-            let mut cx = cr.content_rect.x;
+            let mut offset = 0.0;
             for ch in label.0.as_str().chars() {
-                if ch == ' ' {
-                    cx += if ts.family == 1 { 0.56 * size } else { 0.28 * size };
-                    continue;
-                }
-                if let Some(gid) = table.lookup_glyph(&inst, ch) {
-                    if let Some(meta) = table.glyphs.get(usize::try_from(gid).unwrap_or(usize::MAX)).copied() {
-                        if meta.drawable {
-                            let x0 = meta.bbox[0] - pad_em;
-                            let y0 = meta.bbox[1] - pad_em;
-                            let x1 = meta.bbox[2] + pad_em;
-                            let y1 = meta.bbox[3] + pad_em;
-                            glyph_count = glyph_count.saturating_add(1);
-                            insts
-                                .try_push(SiteInst {
-                                    rect: vec4(
-                                        cx + x0 * size,
-                                        baseline_y - y1 * size,
-                                        (x1 - x0) * size,
-                                        (y1 - y0) * size,
-                                    ),
-                                    a: vec4(x0, y1, x1 - x0, y0 - y1),
-                                    color: color_v,
-                                    fx: vec4(site_kind::SLUG_GLYPH, 0.0, 0.0, 0.0),
-                                    band_tf: vec4(
-                                        meta.band_tf[0],
-                                        meta.band_tf[1],
-                                        meta.band_tf[2],
-                                        meta.band_tf[3],
-                                    ),
-                                    gdata: uvec4(
-                                        meta.gdata[0],
-                                        meta.gdata[1],
-                                        meta.gdata[2],
-                                        meta.gdata[3],
-                                    ),
-                                })
-                                .map_err(|e| UiError::Alloc(e.why))?;
-                        }
-                        let adv = if ts.family == 1 {
-                            0.56
-                        } else {
-                            (meta.bbox[2].max(0.30) + 0.065).clamp(0.24, 0.92)
-                        };
-                        cx += adv * size;
-                        continue;
+                let (meta, advance) = slug_cell(table, &inst, ts.family, ch);
+                if let Some(glyph) = meta {
+                    if glyph.drawable {
+                        let x = cr.content_rect.x + offset;
+                        insts.try_push(slug_quad(glyph, x, baseline_y, size, ts.color))
+                            .map_err(|e| UiError::Alloc(e.why))?;
+                        glyph_count = glyph_count.saturating_add(1);
                     }
                 }
-                cx += 0.50 * size;
+                offset += advance * size;
             }
         }
     }

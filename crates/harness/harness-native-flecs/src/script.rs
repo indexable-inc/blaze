@@ -38,7 +38,7 @@ pub enum PropKind {
 }
 
 /// Declaration of one template prop: its name, expected type, and default value.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct PropDef {
     pub name: &'static str,
     pub kind: PropKind,

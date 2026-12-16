@@ -45,8 +45,11 @@ macro_rules! assert_eq_text {
             if left.trim() == right.trim() {
                 std::eprintln!("Left:\n{:?}\n\nRight:\n{:?}\n\nWhitespace difference\n", left, right);
             } else {
-                let diff = $crate::__diff(left, right);
-                std::eprintln!("Left:\n{}\n\nRight:\n{}\n\nDiff:\n{}\n", left, right, $crate::format_diff(diff));
+                let diff = $crate::__diff(&left, &right);
+                std::eprintln!("Left:\n{}\n\nRight:\n{}\n\nDiff:\n{}\n",
+                    $crate::format_diff(std::vec![$crate::Chunk::Equal(&left)]),
+                    $crate::format_diff(std::vec![$crate::Chunk::Equal(&right)]),
+                    $crate::format_diff(diff));
             }
             std::eprintln!($($tt)*);
             panic!("text differs");
@@ -56,6 +59,9 @@ macro_rules! assert_eq_text {
 
 /// Returns `TextRange` between the first two markers `$0...$0` and the copy
 /// of `text` without both of these markers.
+///
+/// Panics at the fixture's call site if a marker is missing or the range exceeds TextSize.
+#[track_caller]
 pub fn extract_range(text: &str) -> (TextRange, String) {
     // Locate both markers before joining slices, which can itself form a new marker.
     let (before, rest) = text.split_once(CURSOR_MARKER).expect("fixture lacks opening $0");
@@ -80,27 +86,32 @@ pub fn repo_root_from(start: &std::path::Path) -> Option<PathBuf> {
 /// workspace root marker (`Cargo.toml` + `crates/`).
 pub fn repo_root() -> PathBuf {
     let start = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    repo_root_from(start).unwrap_or_else(|| start.parent().unwrap().parent().unwrap().to_owned())
+    repo_root_from(start).unwrap_or_else(|| panic!("no workspace root above {}", start.display()))
 }
 
 /// Returns the path to the root directory of the workspace.
 pub fn project_root() -> Utf8PathBuf {
-    Utf8PathBuf::from_path_buf(repo_root()).unwrap()
+    Utf8PathBuf::from_path_buf(repo_root()).expect("workspace root must be UTF-8")
 }
 
 pub fn format_diff(chunks: Vec<Chunk<'_>>) -> String {
-    use core::fmt::Write as _;
-
     let mut buf = String::new();
     for chunk in chunks {
-        match chunk {
-            Chunk::Equal(text) => buf.push_str(text),
-            Chunk::Delete(text) => {
-                let _ = write!(buf, "\x1b[41m{text}\x1b[0m\x1b[K");
+        let (color, text) = match chunk {
+            Chunk::Equal(text) => ("", text),
+            Chunk::Delete(text) => ("\x1b[41m", text),
+            Chunk::Insert(text) => ("\x1b[42m", text),
+        };
+        buf.push_str(color);
+        for ch in text.chars() {
+            if ch.is_control() && !matches!(ch, '\n' | '\t') {
+                buf.extend(ch.escape_default());
+            } else {
+                buf.push(ch);
             }
-            Chunk::Insert(text) => {
-                let _ = write!(buf, "\x1b[42m{text}\x1b[0m\x1b[K");
-            }
+        }
+        if !color.is_empty() {
+            buf.push_str("\x1b[0m\x1b[K");
         }
     }
     buf
@@ -147,6 +158,25 @@ pub fn bench(label: &'static str) -> impl Drop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn marker_offsets_count_bytes_and_do_not_rescan_joined_text() {
+        let (range, text) = extract_range("λ$$00🦀$0!");
+        assert_eq!(text, "λ$0🦀!");
+        assert_eq!(range, TextRange::new(3u32.into(), 8u32.into()));
+    }
+
+    #[test]
+    #[should_panic(expected = "fixture lacks closing $0")]
+    fn lone_marker_diagnoses_the_fixture() {
+        extract_range("λ$0");
+    }
+
+    #[test]
+    fn diff_escapes_untrusted_controls() {
+        let rendered = format_diff(vec![Chunk::Equal("λ\x1b]0;title\x07\u{9b}\n")]);
+        assert_eq!(rendered, "λ\\u{1b}]0;title\\u{7}\\u{9b}\n");
+    }
 
     #[test]
     fn repo_root_and_project_root_resolve_workspace_root() {

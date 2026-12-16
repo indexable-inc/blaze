@@ -4,7 +4,7 @@
 //! and Rule 42 (`scripts-take-typed-input`): one strict typed JSON object in, zero `cargo`/`rustc`
 //! (verifies the smoke quote through `blaze run -q -p scripts --bin smoke --`).
 //!
-//!     blaze run -q -p scripts --bin land -- '{"what": "what the branch does", "smoke": "smoke.txt"}'
+//!     blaze run -q -p scripts --bin land -- '{"what": "what the branch does", "smoke": "<empty directory outside the checkout>/quote.txt"}'
 //!     blaze run -q -p scripts --bin land -- '{"follow": true}'
 //!     blaze run -q -p scripts --bin land -- '{"follow": 1234}'
 //!     blaze run -q -p scripts --bin land -- selftest
@@ -47,14 +47,14 @@ const CMD_TIMEOUT: Duration = Duration::from_secs(300);
 const KILL_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_PR_NUMBER: u64 = 2_147_483_647;
 const SMOKE_RUN: &str =
-    r#"blaze run -q -p scripts --bin smoke -- '{"blaze": "<a release blaze built from this head>", "work": "<an empty directory>"}' > smoke.txt"#;
+    r#"blaze run -q -p scripts --bin smoke -- '{"blaze": "<a release blaze built from this head>", "work": "<empty directory outside the checkout>"}'"#;
 const QUOTE_START: &str = "<!-- smoke quote (land writes this) -->";
 const LEGACY_QUOTE_START: &str = "<!-- smoke quote (land.py writes this) -->";
 const QUOTE_END: &str = "<!-- end of the smoke quote -->";
 
 const DOC: &str = r#"land: lands the current branch on main, and waits for it.
 
-    blaze run -q -p scripts --bin land -- '{"what": "what the branch does", "smoke": "smoke.txt"}'
+    blaze run -q -p scripts --bin land -- '{"what": "what the branch does", "smoke": "<empty directory outside the checkout>/quote.txt"}'
     blaze run -q -p scripts --bin land -- '{"follow": true}'
     blaze run -q -p scripts --bin land -- '{"follow": 1234}'
     blaze run -q -p scripts --bin land -- selftest
@@ -333,7 +333,7 @@ fn refusal(why: &str) -> String {
          \x20\x20A merge carries the smoke quote of a release blaze built from its exact tree (rule proof-before-merge);\n\
          \x20\x20admin merges need the smoke quote too: rule 68. No flag skips it.\n\
          \x20\x20Run on the Mac or build VM: {SMOKE_RUN}\n\
-         \x20\x20then: blaze run -q -p scripts --bin land -- '{{\"what\": \"...\", \"smoke\": \"smoke.txt\"}}'"
+         \x20\x20then: blaze run -q -p scripts --bin land -- '{{\"what\": \"...\", \"smoke\": \"<empty directory outside the checkout>/quote.txt\"}}'"
     )
 }
 
@@ -815,18 +815,21 @@ fn land_branch(asked: &Asked, cwd: &Path) -> ! {
     if !run_checked(&["git", "status", "--porcelain", "--untracked-files=no"], cwd).is_empty() {
         fail(SCRIPT, "commit or drop the changes in the worktree first; only what is committed lands");
     }
-    run_checked(&["git", "fetch", "-q", "origin", "main"], cwd);
-    if run_checked(&["git", "rev-list", "origin/main..HEAD"], cwd).is_empty() {
+    let head = run_checked(&["git", "rev-parse", "--verify", "HEAD^{commit}"], cwd);
+    run_checked(&["git", "fetch", "-q", "origin", "refs/heads/main:refs/remotes/origin/main"], cwd);
+    let main = run_checked(&["git", "rev-parse", "--verify", "refs/remotes/origin/main^{commit}"], cwd);
+    if run_checked(&["git", "rev-list", &format!("{main}..{head}")], cwd).is_empty() {
         fail(SCRIPT, &format!("{branch} has nothing that main does not have"));
     }
-    match run_cmd(&["git", "merge-base", "--is-ancestor", "origin/main", "HEAD"], cwd) {
+    match run_cmd(&["git", "merge-base", "--is-ancestor", &main, &head], cwd) {
         Ok((0, _, _)) => {}
-        Ok(_) => {
+        Ok((1, _, _)) => {
             write_stderr_line(&refusal(&format!(
                 "{branch} does not contain origin/main, so the merge's tree would be one nothing ran on: git merge origin/main, build a release blaze of the result, run the smoke on it, then land again"
             )));
             exit(1);
         }
+        Ok((status, _, err)) => fail(SCRIPT, &format!("git merge-base exited {status}: {}", err.trim())),
         Err(why) => fail(SCRIPT, &why),
     }
     if asked.smoke.is_empty() {
@@ -840,7 +843,6 @@ fn land_branch(asked: &Asked, cwd: &Path) -> ! {
             exit(1);
         }
     };
-    let head = run_checked(&["git", "rev-parse", "HEAD"], cwd);
     let head_tree = run_checked(&["git", "rev-parse", &format!("{head}^{{tree}}")], cwd);
     if let Some(why) = quote_refusal(&quote, &head_tree, cwd) {
         write_stderr_line(&refusal(&format!("{}: {why}", asked.smoke)));
@@ -887,7 +889,7 @@ fn land_branch(asked: &Asked, cwd: &Path) -> ! {
             (existing.number, existing.url)
         }
         None => {
-            let log = run_checked(&["git", "log", "--no-merges", "--format=- %s", &format!("origin/main..{head}")], cwd);
+            let log = run_checked(&["git", "log", "--no-merges", "--format=- %s", &format!("{main}..{head}")], cwd);
             let body = with_quote(&log, &quote);
             let title = format!("Merge {branch}: {}", asked.what);
             let created_url = run_checked(

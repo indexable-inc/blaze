@@ -34,7 +34,6 @@ harness-native-model.workspace = true
 harness-chat-library.workspace = true
 harness-native-ui-inline.workspace = true
 harness-native-flecs = { workspace = true, features = ["json"] }
-harness-native-ecs.workspace = true
 harness-native-api.workspace = true
 harness-native-ui-node-api.workspace = true
 harness-native-ui-layout-api.workspace = true

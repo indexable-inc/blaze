@@ -68,15 +68,17 @@ their key, every field non-empty:
 
 #[path = "thirdparty/atomic.rs"]
 mod atomic;
+#[path = "thirdparty/checkout.rs"]
+mod checkout;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
-    path::{Path, PathBuf},
+    path::Path,
 };
 
 use blaze_script::{
-    TempDir, fail, git,
+    TempDir, fail,
     input::{self, Fields, Input, InputError},
     ratchet::Members,
     toml, universal_newlines,
@@ -705,15 +707,12 @@ fn switch_problems(switches: &[(usize, Switch)], exists: &dyn Fn(&str) -> bool, 
 
 /// What the base `base` has: its tree's paths and its ledger.
 fn read_base(root: &Path, base: &str) -> Result<Base, ReadError> {
-    let dir = root.to_string_lossy().into_owned();
     let failed = |what: &'static str| move |why: String| ReadError::Base { base: base.to_owned(), what, why };
-    let commit = format!("{base}^{{commit}}");
-    git(root, &["-C", dir.as_str(), "rev-parse", "--verify", "--quiet", commit.as_str()]).map_err(failed("find the commit"))?;
-    let listed = git(root, &["-C", dir.as_str(), "ls-tree", "-r", "-t", "--name-only", base]).map_err(failed("list its tree"))?;
-    let paths: BTreeSet<String> = listed.lines().map(str::to_owned).collect();
+    let listed = checkout::git(root, &["ls-tree", "-r", "-t", "-z", "--name-only", base]).map_err(failed("list its tree"))?;
+    let paths: BTreeSet<String> = listed.split_terminator('\0').map(str::to_owned).collect();
     let switches = if paths.contains(SWITCHES) {
-        let spec = format!("{base}:{SWITCHES}");
-        let text = git(root, &["-C", dir.as_str(), "show", spec.as_str()]).map_err(failed("show the ledger"))?;
+        let spec = format!("{base}:./{SWITCHES}");
+        let text = checkout::git(root, &["cat-file", "blob", spec.as_str()]).map_err(failed("read the ledger"))?;
         let (rows, problems) = read_rows(&SWITCHES_SHAPE, &universal_newlines(text), &[0, 1]);
         if let Some(problem) = problems.into_iter().next() {
             return Err(ReadError::BaseList { base: base.to_owned(), problem });
@@ -736,7 +735,7 @@ fn switches(root: &Path, base: Option<&str>) {
     if let Some(Base { name, switches: None, .. }) = &base {
         println!("{SCRIPT} switches: {name} has no {SWITCHES}: the ledger begins with this change, so no row is compared with the base");
     }
-    let exists = |path: &str| root.join(path).exists();
+    let exists = |path: &str| root.join(path).try_exists().unwrap_or_else(|e| fail(SCRIPT, &format!("{path}: {e}")));
     let switches = switches_of(&rows);
     let mut said: Vec<String> = list_problems.iter().map(ToString::to_string).collect();
     said.extend(switch_problems(&switches, &exists, base.as_ref()).iter().map(ToString::to_string));
@@ -1036,23 +1035,20 @@ fn path_literal_problems_in_source(rel_path: &str, text: &str) -> Vec<PathLitera
     out
 }
 
-/// Walks `.rs` files under `crates/` and `scripts/` (up to [`MAX_SCAN_DEPTH`]) in sorted path order
-/// and reports every [`PathLiteralProblem`].
-fn path_literal_problems(root: &Path) -> Result<Vec<PathLiteralProblem>, ReadError> {
-    let mut stack: Vec<(String, usize)> = Vec::new();
-    for top in ["scripts", "scripts-release", "crates"] {
-        if root.join(top).is_dir() {
-            stack.push((top.to_owned(), 0));
-        }
-    }
+/// Visit each source once in sorted path order, including both homes policies in the same walk.
+fn visit_sources(root: &Path, tops: &[&str], mut visit: impl FnMut(&str, &str)) -> Result<(), ReadError> {
+    let mut stack: Vec<(String, usize)> = tops.iter().map(|top| ((*top).to_owned(), 0)).collect();
     let mut files: Vec<String> = Vec::new();
     while let Some((dir, depth)) = stack.pop() {
         if depth >= MAX_SCAN_DEPTH {
             return Err(ReadError::Unreadable { path: dir, why: format!("scan depth reached {MAX_SCAN_DEPTH}") });
         }
         let unreadable = |e: std::io::Error| ReadError::Unreadable { path: dir.clone(), why: e.to_string() };
-        let mut entries: Vec<(String, bool, bool)> = Vec::new();
-        for entry in std::fs::read_dir(root.join(&dir)).map_err(unreadable)? {
+        let full = root.join(&dir);
+        if depth == 0 && !std::fs::symlink_metadata(&full).map_err(unreadable)?.is_dir() {
+            return Err(ReadError::Unreadable { path: dir, why: "expected a directory".to_owned() });
+        }
+        for entry in std::fs::read_dir(&full).map_err(unreadable)? {
             let entry = entry.map_err(unreadable)?;
             let name = entry.file_name().into_string().map_err(|bad| ReadError::Unreadable {
                 path: dir.clone(), why: format!("non-UTF-8 entry {bad:?}"),
@@ -1062,26 +1058,21 @@ fn path_literal_problems(root: &Path) -> Result<Vec<PathLiteralProblem>, ReadErr
             }
             let ft = entry.file_type().map_err(unreadable)?;
             let rel = format!("{dir}/{name}");
-            entries.push((rel, ft.is_dir(), ft.is_file() && name.ends_with(".rs")));
-        }
-        entries.sort_by(|a, b| a.0.cmp(&b.0));
-        for (rel, is_dir, is_rs) in entries {
-            if is_dir {
+            if ft.is_dir() {
                 stack.push((rel, depth + 1));
-            } else if is_rs {
+            } else if ft.is_file() && name.ends_with(".rs") {
                 files.push(rel);
             }
         }
     }
     files.sort();
-    let mut out = Vec::new();
     for rel in files {
         let text = read_file(root, &rel)?.ok_or_else(|| ReadError::Unreadable {
             path: rel.clone(), why: "file disappeared during scan".to_owned(),
         })?;
-        out.extend(path_literal_problems_in_source(&rel, &text));
+        visit(&rel, &text);
     }
-    Ok(out)
+    Ok(())
 }
 
 /// The one canonical production home for `Maker::of_start` / `Maker::of_roots` in `blaze-cli`
@@ -1089,14 +1080,11 @@ fn path_literal_problems(root: &Path) -> Result<Vec<PathLiteralProblem>, ReadErr
 const CODE_POOL_WORKER_HOME: &str = "crates/blaze-cli/src/code_pool/worker.rs";
 const BLAZE_CLI_SRC: &str = "crates/blaze-cli/src";
 const MAKER_CONSTRUCTORS: [&str; 2] = ["Maker::of_start", "Maker::of_roots"];
-/// Gate for `homes-check`: flip to `true` once Batch 2 finishes porting the remaining callers
-/// (`build/`, `own_process.rs`, `run_parent.rs`, `test_drive.rs`, `test_suite_cache.rs`,
-/// `native_module_compile.rs`) into `crates/blaze-cli/src/code_pool/`.
-const ENFORCE_SINGLE_MAKER_SITE: bool = true;
 
 /// A violation of the 1-site `Maker::of_start` / `Maker::of_roots` invariant in `blaze-cli`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum MakerSiteProblem {
+    MissingHomeSite,
     /// A `Maker::of_start` or `Maker::of_roots` call outside [`CODE_POOL_WORKER_HOME`].
     OutsideHome { file: String, line: usize, ctor: &'static str },
     /// More than one `Maker::of_start` / `Maker::of_roots` call inside [`CODE_POOL_WORKER_HOME`].
@@ -1106,6 +1094,7 @@ enum MakerSiteProblem {
 impl fmt::Display for MakerSiteProblem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            MakerSiteProblem::MissingHomeSite => write!(f, "{CODE_POOL_WORKER_HOME}: expected one Maker construction site, found none"),
             MakerSiteProblem::OutsideHome { file, line, ctor } => write!(
                 f,
                 "{file}:{line}: `{ctor}` outside `{CODE_POOL_WORKER_HOME}`; route through `crate::code_pool::CodePool` ({RULE})"
@@ -1323,6 +1312,8 @@ fn maker_site_problems_in_source(rel_path: &str, text: &str) -> Vec<MakerSitePro
                     ctor,
                 });
             }
+        } else {
+            out.push(MakerSiteProblem::MissingHomeSite);
         }
     } else {
         for (line, ctor) in hits {
@@ -1332,54 +1323,25 @@ fn maker_site_problems_in_source(rel_path: &str, text: &str) -> Vec<MakerSitePro
     out
 }
 
-/// Walks `.rs` files under `crates/blaze-cli/src/` (up to [`MAX_SCAN_DEPTH`]) in sorted path order
-/// and reports every [`MakerSiteProblem`].
-fn maker_site_problems(root: &Path) -> Result<Vec<MakerSiteProblem>, ReadError> {
-    if !root.join(BLAZE_CLI_SRC).is_dir() {
-        return Ok(Vec::new());
-    }
-    let mut stack: Vec<(String, usize)> = vec![(BLAZE_CLI_SRC.to_owned(), 0)];
-    let mut files: Vec<String> = Vec::new();
-    while let Some((dir, depth)) = stack.pop() {
-        if depth >= MAX_SCAN_DEPTH {
-            return Err(ReadError::Unreadable { path: dir, why: format!("scan depth reached {MAX_SCAN_DEPTH}") });
+fn source_problems(root: &Path, tops: &[&str], paths: bool) -> Result<(Vec<PathLiteralProblem>, Vec<MakerSiteProblem>), ReadError> {
+    let mut literals = Vec::new();
+    let mut makers = Vec::new();
+    let mut found_home = false;
+    visit_sources(root, tops, |rel, text| {
+        if paths {
+            literals.extend(path_literal_problems_in_source(rel, text));
         }
-        let unreadable = |e: std::io::Error| ReadError::Unreadable { path: dir.clone(), why: e.to_string() };
-        let mut entries: Vec<(String, bool, bool)> = Vec::new();
-        for entry in std::fs::read_dir(root.join(&dir)).map_err(unreadable)? {
-            let entry = entry.map_err(unreadable)?;
-            let name = entry.file_name().into_string().map_err(|bad| ReadError::Unreadable {
-                path: dir.clone(), why: format!("non-UTF-8 entry {bad:?}"),
-            })?;
-            if matches!(name.as_str(), "target" | ".git") {
-                continue;
-            }
-            let ft = entry.file_type().map_err(unreadable)?;
-            let rel = format!("{dir}/{name}");
-            entries.push((rel, ft.is_dir(), ft.is_file() && name.ends_with(".rs")));
-        }
-        entries.sort_by(|a, b| a.0.cmp(&b.0));
-        for (rel, is_dir, is_rs) in entries {
-            if is_dir {
-                stack.push((rel, depth + 1));
-            } else if is_rs {
-                files.push(rel);
-            }
-        }
+        found_home |= rel == CODE_POOL_WORKER_HOME;
+        makers.extend(maker_site_problems_in_source(rel, text));
+    })?;
+    if !found_home {
+        makers.push(MakerSiteProblem::MissingHomeSite);
     }
-    files.sort();
-    let mut out = Vec::new();
-    for rel in files {
-        let text = read_file(root, &rel)?.ok_or_else(|| ReadError::Unreadable {
-            path: rel.clone(), why: "file disappeared during scan".to_owned(),
-        })?;
-        out.extend(maker_site_problems_in_source(&rel, &text));
-    }
-    Ok(out)
+    Ok((literals, makers))
 }
 
 fn maker_sites(root: &Path) {
-    let problems = maker_site_problems(root).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
+    let (_, problems) = source_problems(root, &[BLAZE_CLI_SRC], false).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
     let said: Vec<String> = problems.iter().map(ToString::to_string).collect();
     report("maker-sites", &said, &format!("exactly 1 `Maker` construction site, in `{CODE_POOL_WORKER_HOME}`"));
 }
@@ -1394,32 +1356,29 @@ fn homes(root: &Path) {
     let exists = |dir: &str| root.join(dir).join("Cargo.toml").is_file();
     let mut said: Vec<String> = list_problems.iter().map(ToString::to_string).collect();
     said.extend(home_problems(&rows, &exists).iter().map(ToString::to_string));
-    let path_problems = path_literal_problems(root).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
+    let (path_problems, maker_problems) = source_problems(root, &["scripts", "scripts-release", "crates"], true)
+        .unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
     said.extend(path_problems.iter().map(ToString::to_string));
-    if ENFORCE_SINGLE_MAKER_SITE {
-        let maker_problems = maker_site_problems(root).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
-        said.extend(maker_problems.iter().map(ToString::to_string));
-    }
+    said.extend(maker_problems.iter().map(ToString::to_string));
     report("homes", &said, &format!("{} concepts, each with one home; zero legacy v2 or scattered `.blaze/` literals", rows.len()));
 }
 
 // ---------------------------------------------------------------------------------------------
 
 fn main_with(it: &Args) {
-    let root: PathBuf =
-        std::fs::canonicalize(&it.root).unwrap_or_else(|_| std::env::current_dir().unwrap_or_default().join(&it.root));
+    let (root, base) = checkout::resolve(SCRIPT, &it.root, it.base.as_deref());
     if it.base.is_some() && !matches!(it.command.as_str(), "all" | "switches-check") {
         fail(SCRIPT, &format!("`base` is for `all` or `switches-check` only, not {}", it.command));
     }
     match it.command.as_str() {
         "all" => {
             orphans(&root, false);
-            switches(&root, it.base.as_deref());
+            switches(&root, base.as_deref());
             homes(&root);
         }
         "orphans-check" => orphans(&root, false),
         "orphans-write" => orphans(&root, true),
-        "switches-check" => switches(&root, it.base.as_deref()),
+        "switches-check" => switches(&root, base.as_deref()),
         "homes-check" => homes(&root),
         "maker-sites-check" => maker_sites(&root),
         other => fail(SCRIPT, &format!("no command {other:?}")),
@@ -1642,7 +1601,9 @@ fn selftest() {
         "legacy v2 is still refused even in crates/blaze-paths/src/lib.rs",
     );
     put("crates/a/src/bad.rs", &scattered);
-    let walked = path_literal_problems(tmp.path()).unwrap_or_else(|e| fail(&format!("{SCRIPT} selftest"), &e.to_string()));
+    let (walked, missing) = source_problems(tmp.path(), &["crates"], true)
+        .unwrap_or_else(|e| fail(&format!("{SCRIPT} selftest"), &e.to_string()));
+    expect(missing == [MakerSiteProblem::MissingHomeSite], "missing Maker home is refused");
     let want_walked = PathLiteralProblem::Scattered {
         file: "crates/a/src/bad.rs".to_owned(),
         line: 1,
@@ -1698,7 +1659,7 @@ fn selftest() {
     );
     put(CODE_POOL_WORKER_HOME, one_in_home);
     put("crates/blaze-cli/src/rogue.rs", outside_home);
-    let walked_makers = maker_site_problems(tmp.path())
+    let (_, walked_makers) = source_problems(tmp.path(), &[BLAZE_CLI_SRC], false)
         .unwrap_or_else(|e| fail(&format!("{SCRIPT} selftest"), &e.to_string()));
     expect(
         walked_makers.len() == 2

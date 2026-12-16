@@ -25,7 +25,7 @@ pub mod group;
 use core::alloc::{Allocator, AllocatorClone};
 
 use blaze_data::Value;
-use blaze_own::{AllocFailure, Arc, BTreeMap, DefaultIn, String, Vec};
+use blaze_own::{AllocFailure, Arc, BTreeMap, DefaultIn, String, Vec, VecDeque};
 use blaze_text::{Put, Show, Writes, text_in};
 use harness_proto::cbor;
 use harness_proto::event::{self as ev, Body, Event, Kind};
@@ -236,7 +236,7 @@ pub struct Transcript<A: Allocator> {
     /// The person's messages sent while a turn was in flight that the agent has not taken yet (their items' indices,
     /// oldest first): Claude takes what waits with its next tool result, or as its turn ends; Codex one a turn, as the
     /// turn before it ends (the daemon's adapter queues them).
-    pub queued: Vec<usize, A>,
+    pub queued: VecDeque<usize, A>,
     /// The item each block id is, for its deltas and its final form.
     at: BTreeMap<String<A>, usize, A>,
     /// Bytes of a frame not finished yet.
@@ -359,7 +359,7 @@ impl<A: Allocator + Copy> Transcript<A> {
             rev: 0,
             details: BTreeMap::new_in(alloc),
             started: BTreeMap::new_in(alloc),
-            queued: Vec::new_in(alloc),
+            queued: VecDeque::new_in(alloc),
             at: BTreeMap::new_in(alloc),
             buf: Vec::new_in(alloc),
             alloc,
@@ -376,7 +376,8 @@ impl<A: Allocator + Copy> Transcript<A> {
     #[must_use]
     pub fn is_queued(&self, n: usize) -> bool {
         // Indices are appended in item order and consumed from the front.
-        self.queued.as_slice().binary_search(&n).is_ok()
+        let (first, second) = self.queued.as_slices();
+        first.binary_search(&n).is_ok() || second.binary_search(&n).is_ok()
     }
 
     /// The name of tool call `block`, once its call came.
@@ -501,7 +502,7 @@ impl<A: Allocator + Copy> Transcript<A> {
                 }
                 // Sent while a turn runs, it waits until the agent takes it.
                 if self.busy {
-                    self.queued.push(self.items.len());
+                    self.queued.push_back(self.items.len());
                 }
                 self.push("", Item::User { text: text.clone_in(a), images: images.clone_in(a) });
             }
@@ -612,10 +613,7 @@ impl<A: Allocator + Copy> Transcript<A> {
                 );
                 // What waited is taken now: all of it by Claude, the next one by Codex (one a turn).
                 if self.agent == "codex" {
-                    if !self.queued.is_empty() {
-                        self.queued.as_mut_slice().rotate_left(1);
-                        self.queued.pop();
-                    }
+                    self.queued.pop_front();
                 } else {
                     self.queued.clear();
                 }
@@ -746,14 +744,16 @@ mod tests {
         ];
         let result = r#"{"ev":"tool_result","block":"t1","text":"ok","error":false}"#;
         let t = fed(&[&start]);
-        assert!(t.queued == [2] && t.turn_since == Some(11) && t.started["t1"] == 20);
+        assert!(t.queued.iter().copied().eq([2]) && t.turn_since == Some(11) && t.started["t1"] == 20);
         assert!(t.is_queued(2) && !t.is_queued(0));
         let t = fed(&[&start, &[result]]);
         assert!(t.queued.is_empty(), "claude takes it with the tool's result");
         let mut codex = start;
         codex[0] = r#"{"ev":"session","agent":"codex","model":"m"}"#;
         let t = fed(&[&codex, &[result]]);
-        assert!(t.queued == [2], "codex takes it only as the turn ends");
+        assert!(t.queued.iter().copied().eq([2]), "codex takes it only as the turn ends");
+        let t = fed(&[&codex, &[r#"{"ev":"user","text":"one more","ts":32}"#, r#"{"ev":"turn_end","ok":true,"stop":"end_turn"}"#]]);
+        assert!(t.queued.iter().copied().eq([3]) && t.is_queued(3) && !t.is_queued(2));
         let t = fed(&[&codex, &[r#"{"ev":"turn_end","ok":true,"stop":"end_turn"}"#, r#"{"ev":"busy","busy":false}"#]]);
         assert!(t.queued.is_empty() && t.turn_since.is_none());
     }

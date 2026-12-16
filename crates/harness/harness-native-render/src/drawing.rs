@@ -17,6 +17,7 @@
 //! A sans-IO core: [`Drawings::new`] reads the set into its owner's allocator (the painter's); [`Art::emit`] flattens
 //! into a scratch allocator for the frame.
 use blaze_own::{Alloc, Vec};
+pub use harness_native_kip::model::hex_colour;
 
 use crate::draw::Draw;
 use crate::pack::{LineInst, PathInst};
@@ -91,8 +92,10 @@ impl<'a> Drawings<'a> {
     pub fn get(&self, name: &str, dark: bool) -> Option<&Art<'a>> {
         let at = |n: &str| SOURCES.iter().position(|(k, _)| *k == n);
         let own = at(name)?;
-        if dark && let Some(d) = SOURCES.iter().position(|(k, _)| k.strip_suffix("_dark") == Some(name)) {
-            return Some(&self.arts[d]);
+        if dark {
+            if let Some(d) = SOURCES.iter().position(|(k, _)| k.strip_suffix("_dark") == Some(name)) {
+                return Some(&self.arts[d]);
+            }
         }
         Some(&self.arts[own])
     }
@@ -122,9 +125,9 @@ impl Art<'_> {
                 return Err(format!("a drawing flattens to more than {MAX_POINTS} points"));
             }
             budget -= rings.iter().map(|r| r.pts.len()).sum::<usize>();
-            if let Some(ink) = layer.fill
-                && let Some(inst) = PathInst::fill(&rings, layer.even_odd, (ink, ink), alpha, &mut d.edges)
-            {
+            if let Some(inst) = layer.fill.and_then(|ink| {
+                PathInst::fill(&rings, layer.even_odd, (ink, ink), alpha, &mut d.edges)
+            }) {
                 d.path(inst);
             }
             if let Some((ink, w)) = layer.stroke {
@@ -298,7 +301,6 @@ fn attributes<'s>(mut s: &'s str, out: &mut [(&'s str, &'s str); MAX_ATTRS]) -> 
 /// A paint: an ink (straight sRGB), or None for `none`.
 fn colour(v: &str) -> Result<Option<[f32; 4]>, String> {
     let v = v.trim();
-    let hex = |s: &str| u8::from_str_radix(s, 16).map(|b| f32::from(b) / 255.0).map_err(|_| format!("colour {v:?} is not hex"));
     // One hex digit `c` doubled (`#rgb`'s `c` is `cc`).
     let digit = |c: u8| -> Result<f32, String> {
         let d = char::from(c).to_digit(16).ok_or_else(|| format!("colour {v:?} is not hex"))?;
@@ -309,7 +311,10 @@ fn colour(v: &str) -> Result<Option<[f32; 4]>, String> {
         "white" => [1.0, 1.0, 1.0, 1.0],
         "black" => [0.0, 0.0, 0.0, 1.0],
         _ => match v.strip_prefix('#') {
-            Some(h) if h.len() == 6 && h.is_ascii() => [hex(&h[0..2])?, hex(&h[2..4])?, hex(&h[4..6])?, 1.0],
+            Some(h) if h.len() == 6 && h.is_ascii() => {
+                let [r, g, b] = hex_colour(v).ok_or_else(|| format!("colour {v:?} is not hex"))?;
+                [r, g, b, 1.0]
+            }
             Some(h) if h.len() == 3 && h.is_ascii() => {
                 let b = h.as_bytes();
                 [digit(b[0])?, digit(b[1])?, digit(b[2])?, 1.0]
@@ -363,6 +368,15 @@ mod tests {
 
     fn alloc() -> Alloc<'static> {
         blaze_own::testing::heap().alloc()
+    }
+
+    #[test]
+    fn svg_hex_colours_allow_shorthand_and_reject_signed_channels() {
+        assert_eq!(colour("#0Af"), Ok(Some([0.0, 170.0 / 255.0, 1.0, 1.0])));
+        assert_eq!(colour("#00aAfF"), colour("#0Af"));
+        for bad in ["#+10000", "#00+100", "#0000+1"] {
+            assert!(colour(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

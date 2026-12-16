@@ -19,7 +19,9 @@ use core::{
     sync::atomic::{AtomicBool, Ordering},
 };
 use std::{
-    fs, panic,
+    fs,
+    io::{self, Write},
+    panic,
     path::{Path, PathBuf},
 };
 
@@ -28,13 +30,13 @@ use blaze_core::lock::Lock;
 const HELP: &str = "
 You can update all `expect!` tests by running:
 
-    env UPDATE_EXPECT=1 cargo test
+    env UPDATE_EXPECT=1 blaze test
 
 To update a single test, place the cursor on `expect` token and use `run` feature of rust-analyzer.
 ";
 
 fn update_expect() -> bool {
-    std::env::var_os("UPDATE_EXPECT").is_some()
+    std::env::var_os("UPDATE_EXPECT").as_deref() == Some(std::ffi::OsStr::new("1"))
 }
 
 /// An expected text written in the test's source: `expect![[r#"..."#]]`, `expect!["..."]` or
@@ -146,19 +148,21 @@ impl ExpectFile {
     #[track_caller]
     pub fn assert_eq(&self, actual: &str) {
         let path = self.abs_path();
-        let expected = Self::read_snapshot(&path);
-        if expected.as_deref() == Some(actual) {
+        let original = Self::read_snapshot(&path);
+        let expected = original.as_deref().map(|text| text.replace("\r\n", "\n"));
+        let normalized = actual.replace("\r\n", "\n");
+        if expected.as_deref() == Some(normalized.as_str()) {
             return;
         }
         if update_expect() {
             eprintln!("\x1b[1m\x1b[92mupdating\x1b[0m: {}", self.path.display());
-            if let Err(error) = fs::write(&path, actual) {
-                panic!("can't write {}: {error}", path.display());
-            }
+            // A literal CR before CRLF would be lost on the next normalized read.
+            let stored = if normalized.contains("\r\n") { actual } else { &normalized };
+            publish(&path, stored, original.as_deref());
             return;
         }
         match expected {
-            Some(text) => fail(self.path.display().to_string(), &text, actual),
+            Some(text) => fail(self.path.display().to_string(), &text, &normalized),
             None => panic!("missing snapshot {}{HELP}", path.display()),
         }
     }
@@ -172,15 +176,11 @@ impl ExpectFile {
     /// The file's text with `\r\n` read as `\n`; a file that is not there reads as empty, so a
     /// new snapshot is made by an update.
     pub fn data(&self) -> String {
-        Self::read_snapshot(&self.abs_path()).unwrap_or_default()
+        Self::read_snapshot(&self.abs_path()).unwrap_or_default().replace("\r\n", "\n")
     }
 
     fn read_snapshot(path: &Path) -> Option<String> {
-        match fs::read_to_string(path) {
-            Ok(text) => Some(text.replace("\r\n", "\n")),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => panic!("can't read {}: {error}", path.display()),
-        }
+        read_existing(path).unwrap_or_else(|error| panic!("can't read {}: {error}", path.display()))
     }
 
     fn abs_path(&self) -> PathBuf {
@@ -194,17 +194,53 @@ impl ExpectFile {
     }
 }
 
-/// `file!()` paths are relative to the workspace root, which is two levels above this crate's
-/// manifest (`crates/test-utils`).
+/// Relative `file!()` paths start at the workspace root.
 fn to_abs_ws_path(path: &Path) -> PathBuf {
     if path.is_absolute() {
         return path.to_owned();
     }
-    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let Some(root) = manifest.parent().and_then(Path::parent) else {
-        panic!("{} is not two levels below a workspace root", manifest.display())
-    };
-    root.join(path)
+    crate::repo_root().join(path)
+}
+
+fn read_existing(path: &Path) -> io::Result<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// A sibling created exclusively also serializes publishers of the same target. A crash
+/// before rename leaves the old snapshot intact and a visible conflict on the next update.
+fn publish(path: &Path, text: &str, original: Option<&str>) {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".expect.tmp");
+    let temp = PathBuf::from(name);
+    let mut file = fs::File::create_new(&temp)
+        .unwrap_or_else(|error| panic!("can't reserve {}: {error}", temp.display()));
+    let result = (|| -> io::Result<()> {
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_file() && !meta.permissions().readonly() => {
+                file.set_permissions(meta.permissions())?;
+            }
+            Ok(_) => return Err(io::Error::other("expected a writable regular file")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        if read_existing(path)?.as_deref() != original {
+            return Err(io::Error::other("file changed during snapshot update"));
+        }
+        fs::rename(&temp, path)
+    })();
+    if let Err(error) = result {
+        if let Err(cleanup) = fs::remove_file(&temp) {
+            panic!("can't update {}: {error}, can't remove {}: {cleanup}", path.display(), temp.display());
+        }
+        panic!("can't update {}: {error}", path.display());
+    }
 }
 
 /// Whether the help has been printed in this process: once is enough.
@@ -238,22 +274,24 @@ fn update_inline(expect: &Expect, actual: &str) {
     };
     let file = &mut files[at];
     let loc = locate(&file.original_text, expect.position);
+    if actual.contains('\n') && trim_indent(&format!("\n{actual}")) != actual {
+        panic!("inline snapshot at {} would lose common indentation; use expect_file!", expect.position);
+    }
     let patch = format_patch(expect.indent.then_some(loc.line_indent), actual);
-    // Reject stale cached contents before applying another original-coordinate edit.
-    match fs::read_to_string(&file.path) {
-        Ok(current) if current == file.patchwork.text => {}
-        Ok(_) => panic!("source changed during snapshot update: {}", file.path.display()),
-        Err(error) => panic!("can't reread {} to update it: {error}", file.path.display()),
-    }
-    file.patchwork.patch(loc.literal_range, &patch);
-    if let Err(error) = fs::write(&file.path, &file.patchwork.text) {
-        panic!("can't write {}: {error}", file.path.display());
-    }
+    let mut next = Patchwork {
+        text: file.patchwork.text.clone(),
+        indels: file.patchwork.indels.clone(),
+    };
+    next.patch(loc.literal_range, &patch);
+    publish(&file.path, &next.text, Some(&file.patchwork.text));
+    file.patchwork = next;
 }
 
 fn fail(position: String, expected: &str, actual: &str) -> ! {
     let help = if HELP_PRINTED.swap(true, Ordering::Relaxed) { "" } else { HELP };
     let diff = crate::format_diff(crate::__diff(expected, actual));
+    let expected = crate::format_diff(vec![crate::Chunk::Equal(expected)]);
+    let actual = crate::format_diff(vec![crate::Chunk::Equal(actual)]);
     eprintln!(
         "\n
 \x1b[1m\x1b[91merror\x1b[97m: expect test failed\x1b[0m
@@ -292,11 +330,13 @@ pub struct Location {
 pub fn locate(file: &str, position: Position) -> Location {
     let mut target = None;
     let mut line_start = 0;
-    for (i, line) in lines_with_ends(file).enumerate() {
-        if i + 1 == position.line as usize {
+    let target_line = usize::try_from(position.line).expect("line exceeds usize");
+    for (i, line) in file.split_inclusive('\n').enumerate() {
+        if i + 1 == target_line {
             // `column` is the first character of the call: past it, the `!`, blanks and the
             // macro's delimiter is the argument.
-            let start = line.char_indices().nth(position.column.saturating_sub(1) as usize);
+            let column = usize::try_from(position.column).expect("column exceeds usize");
+            let start = line.char_indices().nth(column.checked_sub(1).expect("zero column"));
             let Some((offset, _)) = start else {
                 panic!("invalid column at {position}")
             };
@@ -414,6 +454,7 @@ impl Patchwork {
 
     /// Replaces `range` of the original text, which no earlier edit overlapped, by `patch`.
     pub fn patch(&mut self, mut range: Range<usize>, patch: &str) {
+        assert!(range.start <= range.end, "reversed snapshot range {range:?}");
         let at = self.indels.partition_point(|(delete, _)| delete.start < range.start);
         assert!(
             !self.indels[..at].last().is_some_and(|(prev, _)| prev.end > range.start)
@@ -426,8 +467,9 @@ impl Patchwork {
             .iter()
             .fold((0usize, 0usize), |(d, i), (delete, insert)| (d + delete.len(), i + insert));
         let original = range.clone();
-        range.start = range.start - delete + insert;
-        range.end = range.end - delete + insert;
+        range.start = (range.start - delete).checked_add(insert).expect("snapshot start overflow");
+        range.end = (range.end - delete).checked_add(insert).expect("snapshot end overflow");
+        assert!(self.text.get(range.clone()).is_some(), "invalid snapshot byte range {original:?}");
         self.text.replace_range(range, patch);
         self.indels.insert(at, (original, patch.len()));
     }
@@ -485,7 +527,7 @@ pub fn format_patch(desired_indent: Option<usize>, patch: &str) -> String {
         buf.push('\n');
     }
     let mut final_newline = false;
-    for line in lines_with_ends(patch) {
+    for line in patch.split_inclusive('\n') {
         if is_multiline && line != "\n" {
             if let Some(indent) = &indent {
                 buf.push_str(indent);
@@ -520,7 +562,7 @@ pub fn trim_indent(mut text: &str) -> String {
         .map(|it| it.chars().take_while(|c| c.is_whitespace()).count())
         .min()
         .unwrap_or(0);
-    lines_with_ends(text)
+    text.split_inclusive('\n')
         .map(|line| {
             let bytes: usize = line
                 .chars()
@@ -531,20 +573,6 @@ pub fn trim_indent(mut text: &str) -> String {
             &line[bytes..]
         })
         .collect()
-}
-
-/// The lines of `text`, each with its `\n`.
-fn lines_with_ends(text: &str) -> impl Iterator<Item = &str> {
-    let mut rest = text;
-    core::iter::from_fn(move || {
-        if rest.is_empty() {
-            return None;
-        }
-        let at = rest.find('\n').map_or(rest.len(), |it| it + 1);
-        let (line, next) = rest.split_at(at);
-        rest = next;
-        Some(line)
-    })
 }
 
 /// Reads the raw and unescaped literals used by the round-trip generator.
@@ -572,6 +600,41 @@ mod tests {
         Patchwork, Position, TOO_FEW_HASHES, format_patch, literal_text, locate, trim_indent,
         trimmed,
     };
+
+    #[test]
+    fn snapshot_publish_rejects_stale_contents_and_reserved_sibling() -> std::io::Result<()> {
+        use std::{fs, panic::catch_unwind};
+
+        let mut attempt = 0u64;
+        let root = loop {
+            let root = std::env::temp_dir().join(format!("expect-publish-{}-{attempt}", std::process::id()));
+            match fs::create_dir(&root) {
+                Ok(()) => break root,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => attempt += 1,
+                Err(error) => return Err(error),
+            }
+        };
+        let path = root.join("snapshot");
+        let temp = root.join("snapshot.expect.tmp");
+        super::publish(&path, "old", None);
+        assert!(catch_unwind(|| super::publish(&path, "stale", None)).is_err());
+        assert_eq!(fs::read_to_string(&path)?, "old");
+        let reservation = fs::File::create_new(&temp)?;
+        assert!(catch_unwind(|| super::publish(&path, "racing", Some("old"))).is_err());
+        assert_eq!(fs::read_to_string(&path)?, "old");
+        drop(reservation);
+        fs::remove_file(temp)?;
+        super::publish(&path, "new", Some("old"));
+        assert_eq!(fs::read_to_string(&path)?, "new");
+        fs::remove_file(path)?;
+        fs::remove_dir(root)
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid snapshot byte range")]
+    fn snapshot_patch_rejects_split_scalar() {
+        Patchwork::new("λ".to_owned()).patch(1..2, "x");
+    }
 
     #[test]
     fn snapshot_updates_preserve_blank_lines() {

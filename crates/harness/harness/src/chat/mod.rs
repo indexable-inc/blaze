@@ -715,7 +715,7 @@ mod tests {
             t.chosen_effort,
             t.plan_at,
             t.cost_usd,
-            t.queued.as_slice()
+            t.queued
         );
         for m in t.models.iter() {
             out += &proto::describe(m, a);

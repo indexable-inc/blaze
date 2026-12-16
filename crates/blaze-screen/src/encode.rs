@@ -55,13 +55,8 @@ pub fn encode_status(frame: &StatusFrame<'_>, terminal: &Terminal, out: &mut dyn
             write_osc_progress(out, osc_progress(block.progress, cap), terminal.progress, terminal.tmux)
         }
         StatusFrame::EnterAltScreen(dash) | StatusFrame::DrawDashboard(dash) => {
-            if matches!(frame, StatusFrame::EnterAltScreen(_)) {
-                if dash.prev_inline_rows > 0 {
-                    encode_erase_lines(dash.prev_inline_rows, out)?;
-                }
-                out.write_str("\x1b[?1049h\x1b[?25l")?;
-            }
-            crate::dashboard::encode_dashboard(dash, terminal, out)?;
+            let enter = matches!(frame, StatusFrame::EnterAltScreen(_)).then_some(dash.prev_inline_rows);
+            alt_frame(out, enter, |out| crate::dashboard::encode_dashboard(dash, terminal, out))?;
             let osc = if dash.snapshot.total == 0 {
                 OscProgress::Indeterminate
             } else {
@@ -122,13 +117,42 @@ fn write_bar(
 
 pub(super) fn encode_erase_lines(rows: u16, out: &mut dyn fmt::Write) -> fmt::Result {
     if rows <= 1 {
+        return erase_rows(rows, out);
+    }
+    out.write_str("\x1b[?2026h")?;
+    erase_rows(rows, out)?;
+    out.write_str("\x1b[?2026l")
+}
+
+fn erase_rows(rows: u16, out: &mut dyn fmt::Write) -> fmt::Result {
+    if rows == 0 {
+        return Ok(());
+    }
+    if rows == 1 {
         return out.write_str("\x1b[K");
     }
-    out.write_str("\x1b[?2026h\r\x1b[2K")?;
+    out.write_str("\r\x1b[2K")?;
     for _ in 1..rows {
         out.write_str("\r\n\x1b[2K")?;
     }
-    write!(out, "\r\x1b[{}A\x1b[?2026l", rows.saturating_sub(1))
+    write!(out, "\r\x1b[{}A", rows - 1)
+}
+
+/// One synchronized update covers the old inline rows, screen switch and first paint.
+/// DEC 2026 does not nest, so erasing here must not end the update early.
+pub(super) fn alt_frame(
+    out: &mut dyn fmt::Write,
+    enter_from_rows: Option<u16>,
+    render: impl FnOnce(&mut dyn fmt::Write) -> fmt::Result,
+) -> fmt::Result {
+    out.write_str("\x1b[?2026h")?;
+    if let Some(rows) = enter_from_rows {
+        erase_rows(rows, out)?;
+        out.write_str("\x1b[?1049h\x1b[?25l")?;
+    }
+    out.write_str("\x1b[?7l\x1b[H")?;
+    render(out)?;
+    out.write_str("\x1b[?7h\x1b[?2026l")
 }
 
 /// Formats `ms` as a compact live timer (`0.4s`, `42.1s`, `2m05s`).
@@ -267,33 +291,26 @@ fn block_group_row(
     let pad = 10usize.saturating_sub(label_w);
     let prefix_w = 2 + label_w + pad + 2;
     if prefix_w >= budget {
-        let mut used = fitting(out, "  ", budget)?;
-        used += fitting(out, label, budget.saturating_sub(used))?;
-        let _ = used;
-        return Ok(());
+        let used = fitting(out, "  ", budget)?;
+        return fitting(out, label, budget - used).map(drop);
     }
 
     // Build optional right-hand suffix (`  [external]` for build.rs, `  · <hint>` for Blaze).
-    let mut suffix = LineBuf::<64>::new();
-    let suffix_token = match group.kind {
-        WorkKind::BuildScript => {
-            let _ = suffix.write_str("  [external]");
-            Token::Warning
-        }
-        WorkKind::Blaze => {
-            if let Some(hint) = block.hint.filter(|s| !s.is_empty()) {
-                let sep = if block.unicode { "  · " } else { "  - " };
-                let _ = suffix.write_str(sep);
-                let _ = suffix.write_str(hint);
-            }
-            Token::Dim
-        }
-        WorkKind::Fetch | WorkKind::ProcMacro => Token::Dim,
+    // A dashboard root cause can exceed the inline hint's byte limit. Measure and
+    // write the borrowed text directly so a failed copy cannot leave just the separator.
+    let (sep, suffix, suffix_token) = match group.kind {
+        WorkKind::BuildScript => ("", "  [external]", Token::Warning),
+        WorkKind::Blaze => match block.hint.filter(|s| !s.is_empty()) {
+            Some(hint) => (if block.unicode { "  · " } else { "  - " }, hint, Token::Dim),
+            None => ("", "", Token::Dim),
+        },
+        WorkKind::Fetch | WorkKind::ProcMacro => ("", "", Token::Dim),
     };
 
     let avail = budget - prefix_w;
-    let suffix_w = columns(suffix.as_str());
-    let show_suffix = suffix_w > 0 && avail >= suffix_w + 16;
+    let text_w = columns(suffix);
+    let suffix_w = columns(sep) + text_w;
+    let show_suffix = text_w > 0 && avail >= suffix_w + 16;
     let items_room = if show_suffix { avail - suffix_w } else { avail };
 
     out.write_str("  ")?;
@@ -319,9 +336,9 @@ fn block_group_row(
     for item in group.items.iter().take(count).flatten() {
         let mut timer = LineBuf::<24>::new();
         if item.elapsed_ms >= 100 {
-            let _ = timer.write_str(" (");
-            let _ = write_timer(&mut timer, item.elapsed_ms);
-            let _ = timer.write_char(')');
+            timer.write_str(" (")?;
+            write_timer(&mut timer, item.elapsed_ms)?;
+            timer.write_char(')')?;
         }
         let name_w = columns(item.label);
         let timer_w = columns(timer.as_str());
@@ -365,7 +382,7 @@ fn block_group_row(
     let omitted = usize::from(group.extra).saturating_add(count.saturating_sub(shown));
     if omitted > 0 {
         let mut plus = LineBuf::<16>::new();
-        let _ = write!(plus, " +{omitted}");
+        write!(plus, " +{omitted}")?;
         let plus_w = columns(plus.as_str());
         if used + plus_w <= items_room {
             painted(out, terminal, Token::Dim, plus.as_str())?;
@@ -373,7 +390,10 @@ fn block_group_row(
     }
 
     if show_suffix {
-        painted(out, terminal, suffix_token, suffix.as_str())?;
+        styled(out, terminal, suffix_token, |out| {
+            out.write_str(sep)?;
+            fitting(out, suffix, text_w).map(drop)
+        })?;
     }
     Ok(())
 }

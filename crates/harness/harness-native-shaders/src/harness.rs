@@ -136,7 +136,7 @@ pub fn to_ndc(pt: Vec2, view: Vec2) -> Vec2 {
 
 /// The clip position of the view point `pt`: `float4(to_ndc(pt - frame.place.xy, frame.view), 0, 1)`.
 #[gpu::helper]
-fn clip_pos(pt: Vec2, frame: &Frame) -> Vec4 {
+pub(crate) fn clip_pos(pt: Vec2, frame: &Frame) -> Vec4 {
     let ndc = to_ndc(pt - frame.place.xy(), frame.view);
     vec4(ndc.x, ndc.y, 0.0, 1.0)
 }
@@ -597,7 +597,7 @@ pub fn srgb_decode_ext(c: Vec3) -> Vec3 {
 }
 
 #[gpu::helper]
-fn srgb_encode_one(l: f32) -> f32 {
+pub(crate) fn srgb_encode_one(l: f32) -> f32 {
     let a = l.abs();
     let c = if a <= 0.0031308 { a * 12.92 } else { 1.055 * pow(a, 1.0 / 2.4) - 0.055 };
     c * sign(l)

@@ -104,6 +104,30 @@ impl Default for LayoutStyle {
 }
 
 impl LayoutStyle {
+    /// Check raw inputs before min/max, padding and flex arithmetic can hide a NaN.
+    #[blaze::pure]
+    pub(crate) fn is_valid(&self) -> bool {
+        for size in [self.width, self.height] {
+            match size {
+                Sizing::Auto => {}
+                Sizing::Fixed(v) | Sizing::Flex(v) => {
+                    if !v.is_finite() || v < 0.0 {
+                        return false;
+                    }
+                }
+            }
+        }
+        if let Some(p) = self.abs_pos {
+            if !p.x.is_finite() || !p.y.is_finite() {
+                return false;
+            }
+        }
+        self.min_w >= 0.0 && self.min_w <= self.max_w && self.max_w.is_finite()
+            && self.min_h >= 0.0 && self.min_h <= self.max_h && self.max_h.is_finite()
+            && self.gap.is_finite()
+            && self.padding.horizontal().is_finite() && self.padding.vertical().is_finite()
+    }
+
     #[inline]
     pub const fn row() -> Self {
         Self {
@@ -232,6 +256,17 @@ impl Default for PaintStyle {
 }
 
 impl PaintStyle {
+    #[blaze::pure]
+    pub(crate) fn is_finite(&self) -> bool {
+        let colors = [
+            self.bg, self.bg_hover, self.bg_active, self.bg_selected, self.border,
+            self.border_hover, self.border_focus, self.shadow_color, self.text, self.text_muted,
+        ];
+        self.text_size.is_finite() && self.radius.is_finite() && self.border_width.is_finite()
+            && self.shadow_blur.is_finite() && self.shadow_offset_y.is_finite()
+            && colors.iter().all(|color| color.0.iter().all(|v| v.is_finite()))
+    }
+
     pub const fn transparent(t: &Theme) -> Self {
         Self {
             bg: Rgba::TRANSPARENT,

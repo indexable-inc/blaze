@@ -1,13 +1,14 @@
 //! cef: package harness's macOS apps and fetch the pinned Chromium Embedded Framework (CEF).
 //!
-//! Pure Blaze Rust replacement for `crates/harness/scripts/cef.py`.
-//!
 //!     blaze run -q -p scripts --bin cef -- '{"op": "fetch"}'
 //!     blaze run -q -p scripts --bin cef -- '{"op": "bundle", "profile": "release"}'
 //!     blaze run -q -p scripts --bin cef -- '{"op": "install"}'
 //!     blaze run -q -p scripts --bin cef -- selftest
 
 #![forbid(unsafe_code)]
+
+#[path = "thirdparty/checkout.rs"]
+mod checkout;
 
 const DOC: &str = r#"cef: package harness's macOS apps and fetch the pinned CEF.
 
@@ -24,6 +25,9 @@ The input is one JSON object:
     cache        CEF cache root (default: "~/Library/Caches/inc.indexable.harness/cef")
     destination  install destination .app (default: "/Applications/blaze.app")
     root         repository root (default: ".")
+
+Install uses HARNESS_ROOT for the Bun kernel directory containing src/mcp.ts.
+When unset it looks under <root>/crates/harness/mcp, as the harness daemon does.
 "#;
 
 use std::{
@@ -95,9 +99,13 @@ impl Input for Args {
     const FIELDS: &'static [&'static str] = &["op", "profile", "target_dir", "cache", "destination", "root"];
 
     fn parse(f: &Fields<'_>) -> Result<Args, InputError> {
+        let profile = f.str("profile", Some("release"))?;
+        if Path::new(&profile).file_name() != Some(std::ffi::OsStr::new(&profile)) {
+            return Err(InputError(format!("{} must be one directory name under target", f.at("profile"))));
+        }
         Ok(Args {
             op: f.one_of("op", &["fetch", "bundle", "install"], None)?,
-            profile: f.str("profile", Some("release"))?,
+            profile,
             target_dir: f.str_or_null("target_dir")?,
             cache: f.str_or_null("cache")?,
             destination: f.str("destination", Some("/Applications/blaze.app"))?,
@@ -285,7 +293,7 @@ fn expand_tilde(raw: &str) -> Result<PathBuf, String> {
         return home_dir();
     }
     if let Some(rest) = raw.strip_prefix("~/") {
-        return Ok(home_dir()?.join(rest));
+        return Ok(home_dir()?.join(rest.trim_start_matches('/')));
     }
     Ok(PathBuf::from(raw))
 }
@@ -318,13 +326,15 @@ fn verified_line() -> String {
     format!("sha256 {PIN_SHA256}")
 }
 
-fn is_verified(dist: &Path) -> bool {
+fn is_verified(dist: &Path) -> Result<bool, String> {
     let marker = dist.join(".verified");
-    let Ok(text) = fs::read_to_string(marker) else {
-        return false;
+    let text = match fs::read_to_string(&marker) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("reading {}: {e}", marker.display())),
     };
     let want = verified_line();
-    text.lines().any(|line| line == want)
+    Ok(text.lines().any(|line| line == want))
 }
 
 fn run_step(step: &str, cmd: &[&str], cwd: &Path, timeout: Duration) -> Result<String, String> {
@@ -503,23 +513,12 @@ fn read_toml_package_version(path: &Path) -> Result<Option<String>, String> {
 }
 
 fn resolve_native_version(harness: &Path, root: &Path) -> Result<String, String> {
-    for candidate in [
-        harness.join("harness-native/Cargo.toml"),
-        harness.join("Cargo.toml"),
-        root.join("Cargo.toml"),
-    ] {
-        if candidate.try_exists().map_err(|e| format!("reading {}: {e}", candidate.display()))? {
-            if let Some(ver) = read_toml_package_version(&candidate)? {
-                return Ok(ver);
-            }
-        }
+    let native = harness.join("harness-native/Cargo.toml");
+    if let Some(ver) = read_toml_package_version(&native)? {
+        return Ok(ver);
     }
-    Err(format!(
-        "could not resolve package.version from {}, {}, or {}",
-        harness.join("harness-native/Cargo.toml").display(),
-        harness.join("Cargo.toml").display(),
-        root.join("Cargo.toml").display()
-    ))
+    let workspace = root.join("apps/Cargo.toml");
+    read_toml_package_version(&workspace)?.ok_or_else(|| format!("missing workspace.package.version in {}", workspace.display()))
 }
 
 #[cfg(unix)]
@@ -609,7 +608,7 @@ fn swap_bundle(staging: &Path, dest: &Path, backup: &Path) -> Result<(), String>
 fn fetch(args: &Args, root: &Path) -> Result<(), String> {
     let version_dir = cache_root(args.cache.as_deref())?.join(PIN_VERSION);
     let dist = version_dir.join("cef_macos_aarch64");
-    if is_verified(&dist) {
+    if is_verified(&dist)? {
         write_stdout_line(&format!("cef: {PIN_VERSION} already at {}", dist.display()));
         return Ok(());
     }
@@ -653,7 +652,8 @@ fn fetch(args: &Args, root: &Path) -> Result<(), String> {
         )?;
 
         let top = work.join(&top_name);
-        if !top.join("Release").join(FRAMEWORK).is_dir() {
+        let framework = top.join("Release").join(FRAMEWORK);
+        if !framework.metadata().map_err(|e| format!("inspecting {}: {e}", framework.display()))?.is_dir() {
             return Err(format!("extract {}: no Release/{FRAMEWORK} in {}", archive.display(), top.display()));
         }
         fs::write(
@@ -673,7 +673,7 @@ fn bundle(args: &Args, root: &Path) -> Result<(), String> {
     let target = resolve_target_dir(args.target_dir.as_deref(), root)?;
     let out = target.join(&args.profile);
     let binary = out.join("harness-browser");
-    if !binary.is_file() {
+    if !binary.metadata().map_err(|e| format!("bundle: inspecting {}: {e}", binary.display()))?.is_file() {
         return Err(format!(
             "bundle: no {}; build it first, from the repository root: blaze build --profile {} -p harness-browser",
             binary.display(),
@@ -683,7 +683,7 @@ fn bundle(args: &Args, root: &Path) -> Result<(), String> {
     let dist = cache_root(args.cache.as_deref())?
         .join(PIN_VERSION)
         .join("cef_macos_aarch64");
-    if !is_verified(&dist) {
+    if !is_verified(&dist)? {
         return Err(format!(
             "bundle: CEF {PIN_VERSION} is not fetched at {}; run `blaze run -q -p scripts --bin cef -- '{{\"op\": \"fetch\"}}'`",
             dist.display()
@@ -796,17 +796,22 @@ fn install(args: &Args, root: &Path) -> Result<(), String> {
 
     let bun = which("bun")
         .ok_or_else(|| "install: bun is not on PATH; install Bun before packaging harness".to_owned())?;
+    let kernel_src = match std::env::var_os("HARNESS_ROOT") {
+        Some(path) if path.is_empty() => return Err("install: HARNESS_ROOT is empty".to_owned()),
+        Some(path) => absolutize(PathBuf::from(path))?,
+        None => harness.join("mcp"),
+    };
     let required = [
         out.join("harness-native"),
         out.join("harness"),
         out.join(format!("{APP}.app")),
-        harness.join("mcp/src/mcp.ts"),
-        harness.join("mcp/node_modules"),
+        kernel_src.join("src/mcp.ts"),
+        kernel_src.join("node_modules"),
     ];
     for path in &required {
-        if !path.exists() {
+        if !path.try_exists().map_err(|e| format!("inspecting {}: {e}", path.display()))? {
             return Err(format!(
-                "install: missing {}; build the release binaries, bundle the browser, and bun install in mcp first",
+                "install: missing {}; build the release binaries, bundle the browser, set HARNESS_ROOT to the kernel directory and run bun install there",
                 path.display()
             ));
         }
@@ -865,9 +870,10 @@ fn install(args: &Args, root: &Path) -> Result<(), String> {
         let kernel = resources.join("mcp");
         fs::create_dir(&kernel).map_err(|e| format!("mkdir {}: {e}", kernel.display()))?;
         for name in ["src", "skills", "node_modules", "package.json", "bun.lock", "bunfig.toml"] {
-            let src_s = harness.join("mcp").join(name).to_string_lossy().into_owned();
+            let src = kernel_src.join(name);
+            let src_s = src.to_str().ok_or_else(|| format!("non-UTF-8 kernel path {src:?}"))?;
             let dst_s = kernel.join(name).to_string_lossy().into_owned();
-            run_step(&format!("copy kernel {name}"), &["/bin/cp", "-cR", &src_s, &dst_s], root, Duration::from_secs(60))?;
+            run_step(&format!("copy kernel {name}"), &["/bin/cp", "-cR", src_s, &dst_s], root, Duration::from_secs(60))?;
         }
         let prov_json = format!("{}\n", json::to_string_pretty(&json::object(provenance)));
         fs::write(resources.join("binaries.json"), prov_json)
@@ -1012,11 +1018,15 @@ fn selftest() {
     if let Err(e) = fs::create_dir(&dist) {
         fail(SCRIPT, &format!("mkdir failed: {e}"));
     }
-    expect(SCRIPT, !is_verified(&dist), "missing .verified is unverified");
+    expect(SCRIPT, is_verified(&dist) == Ok(false), "missing .verified is unverified");
     if let Err(e) = fs::write(dist.join(".verified"), format!("{}\n", verified_line())) {
         fail(SCRIPT, &format!("write .verified failed: {e}"));
     }
-    expect(SCRIPT, is_verified(&dist), "matching .verified marker is verified");
+    expect(SCRIPT, is_verified(&dist) == Ok(true), "matching .verified marker is verified");
+    if let Err(e) = fs::write(dist.join(".verified"), [0xff_u8]) {
+        fail(SCRIPT, &format!("write .verified failed: {e}"));
+    }
+    expect(SCRIPT, is_verified(&dist).is_err(), "an unreadable marker cannot authorize cache replacement");
     let pkg_toml = tmp.path().join("Cargo.toml");
     if let Err(e) = fs::write(&pkg_toml, "[workspace.package]\nversion = \"0.9.1\"\n") {
         fail(SCRIPT, &format!("write Cargo.toml failed: {e}"));
@@ -1060,8 +1070,7 @@ fn main() {
             ),
         );
     }
-    let root = fs::canonicalize(&parsed.root)
-        .unwrap_or_else(|e| fail(SCRIPT, &format!("canonicalizing root {}: {e}", parsed.root)));
+    let (root, _) = checkout::resolve(SCRIPT, &parsed.root, None);
     let res = match parsed.op.as_str() {
         "fetch" => fetch(&parsed, &root),
         "bundle" => bundle(&parsed, &root),

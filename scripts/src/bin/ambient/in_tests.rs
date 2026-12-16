@@ -457,15 +457,7 @@ fn test_files(counts: &BTreeMap<String, Vec<TestSite>>) -> ratchet::FileCounts<W
 
 /// The base's tests' rows, or `None` when it has no tests' list.
 fn base_tests_rows(root: &Path, base: &str) -> Option<BTreeMap<String, TestRow>> {
-    let dir = root.to_string_lossy();
-    let listed = git(root, &["-C", dir.as_ref(), "ls-tree", "--name-only", base, "--", TESTS_LIST])
-        .unwrap_or_else(|why| fail(SCRIPT, &format!("{base}: git could not list its tree: {why}")));
-    if listed.trim().is_empty() {
-        return None;
-    }
-    let spec = format!("{base}:{TESTS_LIST}");
-    let text = git(root, &["-C", dir.as_ref(), "show", spec.as_str()])
-        .unwrap_or_else(|why| fail(SCRIPT, &format!("{base}: git could not show {TESTS_LIST}: {why}")));
+    let text = base_list::read(root, base, TESTS_LIST).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()))?;
     let list = parse_tests_list(&text).unwrap_or_else(|e| fail(SCRIPT, &format!("{base}'s {e}")));
     Some(list.rows)
 }

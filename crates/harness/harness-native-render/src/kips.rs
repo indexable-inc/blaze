@@ -195,9 +195,7 @@ fn picture_id(entity: u64) -> u64 {
 
 impl Kips {
     fn setup(&mut self, w: WorldRef<'_>) -> Result<Option<Setup>, String> {
-        if let Some((f, s)) = &self.setup
-            && *f == self.frame
-        {
+        if let Some((_, s)) = self.setup.as_ref().filter(|(f, _)| *f == self.frame) {
             return Ok(s.clone());
         }
         let s = setup(w)?;

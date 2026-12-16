@@ -15,7 +15,7 @@ pub struct Rect {
 impl Rect {
     #[must_use]
     pub fn contains(&self, x: f32, y: f32) -> bool {
-        x >= self.x && x <= self.x + self.w && y >= self.y && y <= self.y + self.h
+        Laid { x: self.x, y: self.y, w: self.w, h: self.h }.contains(x, y)
     }
 }
 
@@ -68,6 +68,20 @@ pub struct Laid {
 }
 
 impl Laid {
+    /// Clip this rectangle to the enclosing bounds shared by drawing and hit testing.
+    #[must_use]
+    pub fn within(self, clip: Option<Self>) -> Self {
+        let Some(other) = clip else { return self };
+        // min/max ignore a single NaN, which could turn an invalid hit box into the entire clip.
+        if [self.x, self.y, self.w, self.h, other.x, other.y, other.w, other.h].iter().any(|v| v.is_nan()) {
+            return Self::default();
+        }
+        let (x, y) = (self.x.max(other.x), self.y.max(other.y));
+        let right = (self.x + self.w).min(other.x + other.w);
+        let bottom = (self.y + self.h).min(other.y + other.h);
+        Self { x, y, w: (right - x).max(0.0), h: (bottom - y).max(0.0) }
+    }
+
     #[must_use]
     pub fn contains(&self, x: f32, y: f32) -> bool {
         x >= self.x && x <= self.x + self.w && y >= self.y && y <= self.y + self.h

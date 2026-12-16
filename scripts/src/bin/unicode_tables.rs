@@ -158,14 +158,17 @@ impl Ucd<'_> {
     }
 
     /// The code points each value of the first field takes in `name`: `value -> points`.
-    fn property(&self, name: &str) -> Result<BTreeMap<String, Points>, TableError> {
+    fn property(&self, name: &str) -> Result<Properties, TableError> {
         let text = self.text(name)?;
         let mut out: BTreeMap<String, Points> = BTreeMap::new();
         for row in rows(name, &text)? {
+            if row.points.len() != 1 {
+                return Err(TableError::Read { path: name.to_owned(), why: format!("unexpected sequence {:?}", row.points) });
+            }
             let value = &row.fields[0];
             out.entry(value.clone()).or_default().add(row.points[0], row.last);
         }
-        Ok(out)
+        Ok(Properties { path: name.to_owned(), values: out })
     }
 }
 
@@ -191,8 +194,17 @@ impl Points {
     }
 }
 
-fn get<'a>(map: &'a BTreeMap<String, Points>, key: &str, empty: &'a Points) -> &'a Points {
-    map.get(key).unwrap_or(empty)
+struct Properties {
+    path: String,
+    values: BTreeMap<String, Points>,
+}
+
+impl Properties {
+    fn require(&self, key: &str) -> Result<&Points, TableError> {
+        self.values.get(key).ok_or_else(|| TableError::Read {
+            path: self.path.clone(), why: format!("missing property {key}"),
+        })
+    }
 }
 
 /// The ranges of the scalar values `has` holds, each as long as it can be (a range does not
@@ -262,7 +274,6 @@ fn version_of(given: &str) -> Result<(u8, u8, u8), TableError> {
 fn tables(dir: &Path, version: &str) -> Result<String, TableError> {
     let (major, minor, update) = version_of(version)?;
     let ucd = Ucd { dir, version, major_minor: (major, minor) };
-    let empty = Points::default();
     let core = ucd.property("DerivedCoreProperties.txt")?;
     let general = ucd.property("extracted/DerivedGeneralCategory.txt")?;
     let emoji = ucd.property("emoji/emoji-data.txt")?;
@@ -276,10 +287,13 @@ fn tables(dir: &Path, version: &str) -> Result<String, TableError> {
     let (mut emoji_style, mut text_style) = (Points::default(), Points::default());
     for row in rows(name, &ucd.text(name)?)? {
         match row.points.as_slice() {
-            [base, 0xfe0f] => emoji_style.add(*base, *base),
-            [base, 0xfe0e] => text_style.add(*base, *base),
-            _ => {}
+            [base, 0xfe0f] if is_scalar(*base) && row.fields[0] == "emoji style" => emoji_style.add(*base, *base),
+            [base, 0xfe0e] if is_scalar(*base) && row.fields[0] == "text style" => text_style.add(*base, *base),
+            _ => return Err(TableError::Read { path: name.to_owned(), why: format!("invalid variation sequence {:?}", row.points) }),
         }
+    }
+    if emoji_style.0 != text_style.0 {
+        return Err(TableError::Read { path: name.to_owned(), why: "unpaired emoji and text variation sequences".to_owned() });
     }
 
     // UnicodeData.txt: field 3 the combining class, field 5 the decomposition (a canonical one
@@ -306,7 +320,18 @@ fn tables(dir: &Path, version: &str) -> Result<String, TableError> {
         return Err(TableError::Read { path: name.to_owned(), why: "no canonical decompositions".to_owned() });
     }
 
-    let has = |map: &BTreeMap<String, Points>, key: &str, cp: u32| get(map, key, &empty).has(cp);
+    // Resolve required properties before scanning scalar values. A truncated UCD
+    // must never silently turn a missing property into an empty output table.
+    let pcm_mark = props.require("Prepended_Concatenation_Mark")?;
+    let ignorable = core.require("Default_Ignorable_Code_Point")?;
+    let extend = core.require("Grapheme_Extend")?;
+    let hangul_v = hangul.require("V")?;
+    let hangul_t = hangul.require("T")?;
+    let prepend = grapheme.require("Prepend")?;
+    let wide_w = wide.require("W")?;
+    let wide_f = wide.require("F")?;
+    let emoji_presentation = emoji.require("Emoji_Presentation")?;
+    let pictographic = emoji.require("Extended_Pictographic")?;
     let pcm_zero = [0x605, 0x70f, 0x890, 0x891, 0x8e2];
     let regional = |cp: u32| (0x1f1e6..=0x1f1ff).contains(&cp);
     let modifier = |cp: u32| (0x1f3fb..=0x1f3ff).contains(&cp);
@@ -325,47 +350,46 @@ fn tables(dir: &Path, version: &str) -> Result<String, TableError> {
         if cp == 0x17d8 {
             return 3;
         }
-        let pcm = has(&props, "Prepended_Concatenation_Mark", cp);
-        if has(&core, "Default_Ignorable_Code_Point", cp)
-            || has(&core, "Grapheme_Extend", cp)
-            || has(&hangul, "V", cp)
-            || has(&hangul, "T", cp)
+        if ignorable.has(cp)
+            || extend.has(cp)
+            || hangul_v.has(cp)
+            || hangul_t.has(cp)
             || pcm_zero.contains(&cp)
-            || (has(&grapheme, "Prepend", cp) && !pcm)
+            || (prepend.has(cp) && !pcm_mark.has(cp))
             || cp == 0xa8fa
         {
             return 0;
         }
-        if has(&wide, "W", cp) || has(&wide, "F", cp) {
-            let presentation = has(&emoji, "Emoji_Presentation", cp) && !regional(cp) && !modifier(cp);
+        if wide_w.has(cp) || wide_f.has(cp) {
+            let presentation = emoji_presentation.has(cp) && !regional(cp) && !modifier(cp);
             return if presentation { 4 } else { 2 };
         }
         1
     };
     // Legacy clusters' values; Prepend, SpacingMark and the Hangul syllables (computed) are Any.
     let breaks = [
-        ("CR", 1),
-        ("LF", 2),
-        ("Control", 3),
-        ("Extend", 4),
-        ("ZWJ", 5),
-        ("Regional_Indicator", 6),
-        ("L", 7),
-        ("V", 8),
-        ("T", 9),
-        ("LV", 10),
-        ("LVT", 11),
+        (grapheme.require("CR")?, 1),
+        (grapheme.require("LF")?, 2),
+        (grapheme.require("Control")?, 3),
+        (grapheme.require("Extend")?, 4),
+        (grapheme.require("ZWJ")?, 5),
+        (grapheme.require("Regional_Indicator")?, 6),
+        (grapheme.require("L")?, 7),
+        (grapheme.require("V")?, 8),
+        (grapheme.require("T")?, 9),
+        (grapheme.require("LV")?, 10),
+        (grapheme.require("LVT")?, 11),
     ];
     let grapheme_value = |cp: u32| -> u8 {
         if (0xac00..=0xd7a3).contains(&cp) {
             return 0;
         }
-        for (name, value) in breaks {
-            if has(&grapheme, name, cp) {
+        for (points, value) in breaks {
+            if points.has(cp) {
                 return value;
             }
         }
-        if has(&emoji, "Extended_Pictographic", cp) { 12 } else { 0 }
+        if pictographic.has(cp) { 12 } else { 0 }
     };
 
     let mut e = Emit(format!(
@@ -377,11 +401,15 @@ fn tables(dir: &Path, version: &str) -> Result<String, TableError> {
          \n\
          pub(crate) const UNICODE_VERSION: (u8, u8, u8) = ({major}, {minor}, {update});\n"
     ));
-    e.set("XID_START", "XID_Start (DerivedCoreProperties.txt)", &set_ranges(|cp| has(&core, "XID_Start", cp)));
-    e.set("XID_CONTINUE", "XID_Continue (DerivedCoreProperties.txt)", &set_ranges(|cp| has(&core, "XID_Continue", cp)));
-    e.set("EMOJI", "Emoji=Yes (emoji/emoji-data.txt)", &set_ranges(|cp| has(&emoji, "Emoji", cp)));
-    e.set("OTHER_PUNCTUATION", "General_Category=Po (extracted/DerivedGeneralCategory.txt)", &set_ranges(|cp| has(&general, "Po", cp)));
-    e.set("DECIMAL_NUMBER", "General_Category=Nd (extracted/DerivedGeneralCategory.txt)", &set_ranges(|cp| has(&general, "Nd", cp)));
+    for (table, source, points) in [
+        ("XID_START", "XID_Start (DerivedCoreProperties.txt)", core.require("XID_Start")?),
+        ("XID_CONTINUE", "XID_Continue (DerivedCoreProperties.txt)", core.require("XID_Continue")?),
+        ("EMOJI", "Emoji=Yes (emoji/emoji-data.txt)", emoji.require("Emoji")?),
+        ("OTHER_PUNCTUATION", "General_Category=Po (extracted/DerivedGeneralCategory.txt)", general.require("Po")?),
+        ("DECIMAL_NUMBER", "General_Category=Nd (extracted/DerivedGeneralCategory.txt)", general.require("Nd")?),
+    ] {
+        e.set(table, source, &set_ranges(|cp| points.has(cp)));
+    }
     e.valued(
         "WIDTH",
         "Display width from U+00A0, default 1; 4 is 2 and Emoji_Presentation (EastAsianWidth.txt and the zero-width properties)",
@@ -391,9 +419,10 @@ fn tables(dir: &Path, version: &str) -> Result<String, TableError> {
     e.set(
         "TEXT_STYLE_BASE",
         "Emoji_Presentation bases of a text presentation sequence, outside U+1F200..U+1F2FF (emoji/emoji-variation-sequences.txt)",
-        &set_ranges(|cp| text_style.has(cp) && has(&emoji, "Emoji_Presentation", cp) && !(0x1f200..=0x1f2ff).contains(&cp)),
+        &set_ranges(|cp| text_style.has(cp) && emoji_presentation.has(cp) && !(0x1f200..=0x1f2ff).contains(&cp)),
     );
-    e.set("EMOJI_MODIFIER_BASE", "Emoji_Modifier_Base (emoji/emoji-data.txt)", &set_ranges(|cp| has(&emoji, "Emoji_Modifier_Base", cp)));
+    let modifier_base = emoji.require("Emoji_Modifier_Base")?;
+    e.set("EMOJI_MODIFIER_BASE", "Emoji_Modifier_Base (emoji/emoji-data.txt)", &set_ranges(|cp| modifier_base.has(cp)));
     e.valued(
         "GRAPHEME_BREAK",
         "Grapheme_Cluster_Break (Hangul syllables computed) and Extended_Pictographic, default Any (auxiliary/GraphemeBreakProperty.txt, emoji/emoji-data.txt)",
@@ -452,7 +481,9 @@ fn selftest() {
         }
     };
     let text = "# Test-17.0.0.txt\n0041..005A ; XID_Start # Lu\n00AA ; XID_Start\n\n0023 FE0F ; emoji style; # x\n";
-    let read = rows("t", text).unwrap_or_default();
+    let incomplete = Properties { path: "t".to_owned(), values: BTreeMap::new() };
+    check(incomplete.require("XID_Start").is_err(), "a missing property is refused");
+    let read = rows("t", text).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
     check(read.len() == 3, "three data lines");
     check(read[0].points == [0x41] && read[0].last == 0x5a && read[0].fields == ["XID_Start"], "a range");
     check(read[1].points == [0xaa] && read[1].last == 0xaa, "one code point");

@@ -64,12 +64,11 @@ pub struct Draw {
 
 impl Draw {
     fn push_seg(&mut self, kind: SegKind, index: usize) {
-        if let Some(last) = self.segs.last_mut()
-            && last.kind == kind
-            && kind != SegKind::Image
-            && kind != SegKind::Surface
-            && (last.first + last.count) as usize == index
-        {
+        if let Some(last) = self.segs.last_mut().filter(|last| {
+            last.kind == kind
+                && !matches!(kind, SegKind::Image | SegKind::Surface)
+                && last.first as usize + last.count as usize == index
+        }) {
             last.count += 1;
             return;
         }

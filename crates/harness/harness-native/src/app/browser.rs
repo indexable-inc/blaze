@@ -113,14 +113,19 @@ struct Inbox {
     broke: Option<String>,
 }
 
+enum Handshake {
+    AwaitingHello,
+    Accepted,
+}
+
 /// The link to the host.
 enum Conn {
     /// Not asked yet (nothing has wanted a view).
     Idle,
     /// The daemon is being asked on its thread: the host's Mach service, or the daemon's refusal.
     Asking(Receiver<Result<String, String>>),
-    /// Hello sent; `_source` drains our port until it drops.
-    Live { _source: Source },
+    /// A receive source and its latch sink share only this connection's inbox.
+    Linked { _source: Source, host: Rc<SendRight>, inbox: Rc<RefCell<Inbox>>, handshake: Handshake },
     /// Why there is no link, naming the harness browser and what refused.
     Failed(String),
 }
@@ -156,11 +161,6 @@ enum UiState {
 
 pub(super) struct Browser {
     conn: Conn,
-    inbox: Rc<RefCell<Inbox>>,
-    /// The host's send right, shared with Media's latch sink.
-    host: Rc<RefCell<Option<SendRight>>>,
-    /// Errors the latch sink met (it has no App to put them on).
-    latch_errors: Rc<RefCell<Vec<String>>>, // alloc: rarely more than one, read each frame
     /// When the link was asked for again after breaking ([`Browser::fail`]), within the last RECONNECT_SECS.
     reconnects: Vec<std::time::Instant>, // alloc: at most RECONNECTS
     /// The host was lost and the link is being made again: the pane's view is the old host's, to let go of.
@@ -223,9 +223,6 @@ impl Browser {
     pub(super) fn new(wake: Wake, clip: u64, pane: u64, alloc: blaze_own::Alloc<'static>, shared: H) -> Self {
         Self {
             conn: Conn::Idle,
-            inbox: Rc::default(),
-            host: Rc::default(),
-            latch_errors: Rc::default(),
             reconnects: Vec::new(),
             lost: false,
             host_pid: None,
@@ -292,11 +289,8 @@ impl Browser {
 
     /// Send `m` to the host; a refused send breaks the link, naming what was sent and why.
     fn up(&mut self, m: &AppUp) {
-        let sent = match self.host.borrow().as_ref() {
-            Some(h) => h.send(&proto::encode(m, self.shared), &[], self.alloc),
-            None => return,
-        };
-        if let Err(e) = sent {
+        let Conn::Linked { host, handshake: Handshake::Accepted, .. } = &self.conn else { return };
+        if let Err(e) = host.send(&proto::encode(m, self.shared), &[], self.alloc) {
             self.fail(format!("the harness browser's link broke sending {}: {e}", what(m)));
         }
     }
@@ -309,9 +303,13 @@ impl Browser {
         let now = std::time::Instant::now();
         self.reconnects.retain(|t| now.duration_since(*t).as_secs() < RECONNECT_SECS);
         let again = self.live() && self.reconnects.len() < RECONNECTS;
-        *self.host.borrow_mut() = None;
-        self.watched.clear();
-        self.sized.clear();
+        if self.live() {
+            if let Some(media) = &self.media {
+                media.borrow_mut().browser_reset();
+            }
+            self.latch_set = false;
+            self.ui_inbox.clear();
+        }
         self.ui_reset();
         if again {
             self.reconnects.push(now);
@@ -326,7 +324,7 @@ impl Browser {
     }
 
     fn live(&self) -> bool {
-        matches!(self.conn, Conn::Live { .. })
+        matches!(self.conn, Conn::Linked { handshake: Handshake::Accepted, .. })
     }
 
     /// Ask the daemon for the host, once, on a thread of its own.
@@ -354,11 +352,12 @@ impl Browser {
         let host = SendRight::look_up(service).map_err(|e| format!("looking up its Mach service {service}: {e}"))?;
         let port = RecvPort::new().map_err(|e| format!("making the app's receive port: {e}"))?;
         let mine = port.make_send().map_err(|e| format!("making a send right to the app's port: {e}"))?;
-        let inbox = self.inbox.clone();
+        let inbox = Rc::new(RefCell::new(Inbox::default()));
+        let receiver = inbox.clone();
         let (wake, alloc, a) = (self.wake.clone(), self.alloc, self.shared);
         let handler: harness_mach::Handler = blaze_own::Box::new_in(
             move |m: Result<Msg<&[u8]>, harness_mach::Error>| {
-                let mut i = inbox.borrow_mut();
+                let mut i = receiver.borrow_mut();
                 match m {
                     Ok(Msg { body, ports }) => match proto::decode::<AppDown>(body, a) {
                         Ok(d) => i.downs.push((d, ports.into_iter().collect())),
@@ -377,11 +376,13 @@ impl Browser {
         // would hold the pane (it opens nothing while one is) forever.
         self.opening.clear();
         self.ext_req = None;
+        // Hello resets every host watch, even if a send failed midway through the previous frame's watch list.
+        self.watched.clear();
+        self.sized.clear();
         self.ui_reset();
         host.send(&proto::encode(&AppUp::Hello { schema: harness_proto::SCHEMA }, a), &[&mine], alloc)
             .map_err(|e| format!("sending hello to {service}: {e}"))?;
-        *self.host.borrow_mut() = Some(host);
-        self.conn = Conn::Live { _source: source };
+        self.conn = Conn::Linked { _source: source, host: Rc::new(host), inbox, handshake: Handshake::AwaitingHello };
         Ok(())
     }
 }
@@ -474,7 +475,16 @@ fn set_if<T: ComponentId + PartialEq + Clone>(e: EntityView<'_>, v: T) {
 impl App {
     /// Shown into from `set_media`: Media holds the views' rings.
     pub(in crate::app) fn browser_media(&mut self, media: Rc<RefCell<Media>>) {
-        self.browser.media = Some(media);
+        if let Some(old) = self.browser.media.replace(media.clone()) {
+            if Rc::ptr_eq(&old, &media) {
+                return;
+            }
+            old.borrow_mut().browser_reset();
+        }
+        // A new renderer has none of the old rings. Let the next paint request fresh ones for visible views.
+        for view in core::mem::take(&mut self.browser.watched) {
+            self.browser.up(&AppUp::Watch { view, on: false });
+        }
         self.browser.latch_set = false;
     }
 
@@ -817,7 +827,7 @@ impl App {
         }
         let answer = match &self.browser.conn {
             Conn::Asking(rx) => Some(rx.try_recv()),
-            _ => None,
+            Conn::Idle | Conn::Linked { .. } | Conn::Failed(_) => None,
         };
         match answer {
             Some(Ok(Ok(service))) => {
@@ -831,8 +841,8 @@ impl App {
             }
             Some(Err(TryRecvError::Empty)) | None => {}
         }
-        self.browser_latch_sink();
         self.browser_drain();
+        self.browser_latch_sink();
         self.browser_fold(dt);
         // The pane shows its view.
         let s = self.web();
@@ -870,13 +880,17 @@ impl App {
             return;
         }
         let Some(media) = self.browser.media.clone() else { return };
-        let (host, errors) = (self.browser.host.clone(), self.browser.latch_errors.clone());
-        let (alloc, a) = (self.browser.alloc, self.browser.shared);
+        let Conn::Linked { host, inbox, handshake: Handshake::Accepted, .. } = &self.browser.conn else { return };
+        let (host, inbox) = (Rc::downgrade(host), inbox.clone());
+        let (alloc, a, wake) = (self.browser.alloc, self.browser.shared, self.browser.wake.clone());
         media.borrow_mut().set_browser_latch(Box::new(move |view, generation, slot| {
-            if let Some(h) = host.borrow().as_ref()
-                && let Err(e) = h.send(&proto::encode(&AppUp::Latched { view, generation, slot }, a), &[], alloc)
-            {
-                errors.borrow_mut().push(format!("the harness browser's link broke sending latched for view {view}: {e}"));
+            let Some(h) = host.upgrade() else { return };
+            if inbox.borrow().broke.is_some() {
+                return;
+            }
+            if let Err(e) = h.send(&proto::encode(&AppUp::Latched { view, generation, slot }, a), &[], alloc) {
+                inbox.borrow_mut().broke = Some(format!("the harness browser's link broke sending latched for view {view}: {e}"));
+                wake();
             }
         }));
         self.browser.latch_set = true;
@@ -884,13 +898,12 @@ impl App {
 
     /// Handle what the host sent since the last frame.
     fn browser_drain(&mut self) {
-        let (downs, broke) = {
-            let mut i = self.browser.inbox.borrow_mut();
-            (core::mem::take(&mut i.downs), i.broke.take())
-        };
-        let latch: Vec<String> = core::mem::take(&mut *self.browser.latch_errors.borrow_mut());
-        if let Some(why) = broke.or_else(|| latch.into_iter().next()) {
+        let Conn::Linked { inbox, .. } = &self.browser.conn else { return };
+        let Inbox { downs, broke } = core::mem::take(&mut *inbox.borrow_mut());
+        if let Some(why) = broke {
             self.browser.fail(why);
+            self.poke_why("browser");
+            return;
         }
         if downs.is_empty() {
             return;
@@ -899,20 +912,17 @@ impl App {
         let media = self.browser.media.clone();
         for (d, ports) in downs {
             self.browser_down(d, ports, media.as_ref());
+            // A reply sent while handling this message may have broken the link.
+            if !self.browser.live() {
+                break;
+            }
         }
     }
 
     /// A host other than the one the app last knew answered (the old one crashed or was restarted, and the daemon
-    /// started another): forget the old host's views, their pictures included, and let the pane go of its page.
-    fn browser_new_host(&mut self, media: Option<&Rc<RefCell<Media>>>) {
+    /// started another): forget its view numbers. The rings were already dropped when the link broke.
+    fn browser_new_host(&mut self) {
         let b = &mut self.browser;
-        let old: BTreeSet<u64> = b.views.keys().chain(b.opened.values()).chain(b.closed.keys()).chain(b.popup.iter()).copied().collect();
-        if let Some(m) = media {
-            let mut m = m.borrow_mut();
-            for v in &old {
-                m.browser_forget(*v);
-            }
-        }
         b.views.clear();
         b.listed = false;
         b.opened.clear();
@@ -946,10 +956,33 @@ impl App {
 
     fn browser_down(&mut self, d: AppDown, ports: Vec<SendRight>, media: Option<&Rc<RefCell<Media>>>) {
         let b = &mut self.browser;
+        if !ports.is_empty() && !matches!(&d, AppDown::Ring { .. }) {
+            b.fail(format!("the harness browser sent {} ports with a message other than a ring", ports.len()));
+            return;
+        }
+        if !b.live() && !matches!(&d, AppDown::Hello { .. }) {
+            let why = if let AppDown::Error { req: None, error } = &d {
+                format!("the harness browser refused hello: {error}")
+            } else {
+                "the harness browser sent a message before hello".into()
+            };
+            b.fail(why);
+            return;
+        }
         match d {
-            AppDown::Hello { pid, .. } => {
+            AppDown::Hello { schema, pid } => {
+                if b.live() {
+                    b.fail("the harness browser sent a second hello".into());
+                    return;
+                }
+                if schema != harness_proto::SCHEMA {
+                    b.fail(format!("the harness browser speaks schema {schema}, expected {}", harness_proto::SCHEMA));
+                    return;
+                }
+                let Conn::Linked { handshake, .. } = &mut b.conn else { return };
+                *handshake = Handshake::Accepted;
                 if b.host_pid.replace(pid).is_some_and(|old| old != pid) {
-                    self.browser_new_host(media);
+                    self.browser_new_host();
                 }
             }
             AppDown::Views { views } => {
@@ -998,9 +1031,8 @@ impl App {
                 }
             }
             AppDown::Frame { view, generation, slot, seq } => {
-                if let Some(media) = media
-                    && let Err(e) = media.borrow_mut().browser_frame(view, generation, slot, seq)
-                {
+                let Some(media) = media else { return };
+                if let Err(e) = media.borrow_mut().browser_frame(view, generation, slot, seq) {
                     b.errors.insert(view, format!("the harness browser's frames: {e}"));
                 }
             }

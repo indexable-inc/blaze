@@ -40,7 +40,7 @@ pub const fn view_of(key: u64) -> Option<u64> {
 }
 
 /// What the app hears when a view's shown slot changes: `(view, generation, slot)`, to send as `AppUp::Latched`.
-pub type LatchSink = Box<dyn FnMut(u64, u32, u8)>; // alloc: one for Media's life
+pub type LatchSink = Box<dyn FnMut(u64, u32, u8)>; // alloc: one per browser connection
 
 /// An IOSurfaceRef as Metal's `newTextureWithDescriptor:iosurface:plane:` declares it (`^{__IOSurface=}`), so objc2's
 /// encoding check passes without the objc2-io-surface crate.
@@ -88,6 +88,12 @@ impl Browsers {
 
     pub(crate) fn set_latch(&mut self, sink: LatchSink) {
         self.latch = Some(sink);
+    }
+
+    pub(crate) fn reset(&mut self) {
+        // As on ring replacement, command buffers retain textures sampled by passes in flight.
+        self.views.clear();
+        self.latch = None;
     }
 
     /// `view`'s frames now go to `surfaces` (slot order), `w` by `h` pixels, generation `generation`: wrap each once.

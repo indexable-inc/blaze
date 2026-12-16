@@ -11,7 +11,7 @@
 //! words (its path, line, column and what), not tomllib's.
 
 /// What the usage error prints: harness/v2/changed.py's docstring, with this script's commands.
-const DOC: &str = r#"changed.py: the packages a change touches and the packages that depend on them, in the order
+const DOC: &str = r#"changed: the packages a change touches and the packages that depend on them, in the order
 to check them: what `blaze check -p ...` takes to check a change in minutes, not the workspace
 in an hour.
 
@@ -60,7 +60,7 @@ The root manifest's package is a member at `.` unless excluded; a deeper member 
 Only CI filters root-owned documentation and repository metadata (keeping documentation whose
 basename occurs in a Rust file under root src/). CI triggers on Cargo.toml, Cargo.lock,
 .rustfmt.toml, rust-toolchain, rust-toolchain.toml, .github/blaze-cli-version,
-.github/workflows/blaze.yaml, scripts/src/bin/changed.rs, and paths under pins/, .cargo/,
+.github/workflows/blaze.yaml, scripts/src/bin/{changed.rs,thirdparty/checkout.rs}, and paths under pins/, .cargo/,
 library/, vendor/, or .github/actions/blaze/. An override or trigger selects full; otherwise
 all members or more than threshold_pct selects full, a positive count at or below it selects
 scoped, and zero selects none. CI packages are in dependency order and direct lists the owners;
@@ -75,7 +75,7 @@ check. A base that is no ref, or a checkout that is no workspace, stops naming i
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::Read,
-    path::{Path, PathBuf},
+    path::Path,
 };
 
 use blaze_script::{
@@ -90,7 +90,12 @@ use blaze_script::{
     toml::{Table, Value as Toml},
 };
 
-const SCRIPT: &str = "changed.py";
+#[path = "thirdparty/checkout.rs"]
+mod checkout;
+use checkout::git;
+
+const SCRIPT: &str = "changed";
+const SELECTOR: [&str; 2] = ["scripts/src/bin/changed.rs", "scripts/src/bin/thirdparty/checkout.rs"];
 /// What every package's check reads besides its own files.
 const EVERYTHING: [&str; 5] = ["Cargo.toml", "Cargo.lock", ".rustfmt.toml", "pins/", ".cargo/"];
 const TABLES: [&str; 3] = ["dependencies", "build-dependencies", "dev-dependencies"];
@@ -169,8 +174,10 @@ fn read_toml(path: &Path) -> Result<Table, String> {
     blaze_script::toml::parse(&text).map_err(|e| format!("{shown}: {}", e.display(&text)))
 }
 
-fn strs(value: Option<&Toml>) -> Vec<&str> {
-    value.and_then(Toml::as_list).map(|items| items.iter().filter_map(Toml::as_str).collect()).unwrap_or_default()
+fn strs<'a>(ws: &'a Table, key: &str) -> Result<Vec<&'a str>, String> {
+    let Some(value) = ws.get(key) else { return Ok(Vec::new()) };
+    let invalid = || format!("Cargo.toml workspace.{key} must be an array of strings");
+    value.as_list().ok_or_else(invalid)?.iter().map(|item| item.as_str().ok_or_else(invalid)).collect()
 }
 
 /// The member the dependency `key = spec` of the member in `directory` is, if it is one.
@@ -202,19 +209,29 @@ fn workspace(root: &Path) -> Result<Vec<Package>, String> {
         .filter(|ws| !ws.is_empty() || root_name.is_some())
         .ok_or_else(|| format!("{} has no [workspace]", root.join("Cargo.toml").display()))?;
     let root_s = root.to_str().ok_or_else(|| format!("workspace path is not UTF-8: {root:?}"))?;
-    let excluded: BTreeSet<String> = strs(ws.get("exclude")).into_iter().map(normpath).collect();
+    let excluded: BTreeSet<String> = strs(ws, "exclude")?.into_iter().map(normpath).collect();
     let mut found = BTreeMap::new();
     if let Some(name) = root_name.filter(|_| !excluded.contains(".")) {
         found.insert(".".to_owned(), (name.to_owned(), top.clone()));
     }
-    for pattern in strs(ws.get("members")) {
+    for pattern in strs(ws, "members")? {
         let mut paths = glob(&join(&root_s, pattern));
+        if paths.is_empty() {
+            return Err(format!("no visible workspace members matching {pattern:?} under {root_s}"));
+        }
         paths.sort();
         for path in paths {
             let rel = normpath(&relpath(&path, &root_s));
             let manifest = Path::new(&path).join("Cargo.toml");
-            if excluded.contains(&rel) || !manifest.is_file() {
+            if excluded.contains(&rel) {
                 continue;
+            }
+            if pattern.contains(['*', '?', '[']) {
+                match manifest.metadata() {
+                    Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => continue,
+                    Err(e) => return Err(format!("{}: {e}", manifest.display())),
+                    Ok(_) => {}
+                }
             }
             let toml = read_toml(&manifest)?;
             let name = toml.get("package").and_then(|it| it.get("name")).and_then(Toml::as_str).map(str::to_owned);
@@ -383,29 +400,15 @@ fn affected_with_whole(packages: &[Package], files: &[&str], dependents: bool, w
     })
 }
 
-fn git(root: &Path, args: &[&str]) -> Result<String, String> {
-    let shown = root.display().to_string();
-    let mut argv = vec!["git", "-C", shown.as_str()];
-    argv.extend_from_slice(args);
-    let ran = run(&argv, root)?;
-    if ran.status != 0 {
-        return Err(format!("`git {}` in {shown} exited {}: {}", args.join(" "), ran.status, ran.err().trim()));
-    }
-    String::from_utf8(ran.stdout).map_err(|e| format!("git output in {shown} is not UTF-8: {e}"))
-}
-
 /// Every file that differs between the merge base of `base` and HEAD (with `direct`, `base`
 /// itself) and the working tree, the untracked ones too.
 fn changed_files(root: &Path, base: &str, direct: bool) -> Result<Vec<String>, String> {
-    if base.starts_with('-') {
-        return Err(format!("expected a git revision, got {base:?}"));
-    }
     let fork = if direct {
-        git(root, &["rev-parse", "--verify", &format!("{base}^{{commit}}")])?
+        base.to_owned()
     } else {
         git(root, &["merge-base", base, "HEAD"])?
     };
-    let differing = git(root, &["diff", "--no-renames", "--name-only", "-z", fork.trim(), "--"])?;
+    let differing = git(root, &["diff", "--no-ext-diff", "--relative", "--no-renames", "--name-only", "-z", fork.trim(), "--"])?;
     let untracked = git(root, &["ls-files", "--others", "--exclude-standard", "-z"])?;
     let all: BTreeSet<&str> = differing.split('\0').chain(untracked.split('\0')).filter(|it| !it.is_empty()).collect();
     Ok(all.into_iter().map(str::to_owned).collect())
@@ -440,12 +443,12 @@ fn input_files(root: &Path, args: &Args) -> Result<Vec<String>, String> {
 
 /// A CI trigger changes selection, not the measured owners or reverse-dependency closure.
 fn ci_trigger(file: &str) -> Option<String> {
-    const EXACT: [&str; 8] = [
+    const EXACT: [&str; 7] = [
         "Cargo.toml", "Cargo.lock", ".rustfmt.toml", "rust-toolchain", "rust-toolchain.toml",
-        ".github/blaze-cli-version", ".github/workflows/blaze.yaml", "scripts/src/bin/changed.rs",
+        ".github/blaze-cli-version", ".github/workflows/blaze.yaml",
     ];
     const PREFIXES: [&str; 5] = ["pins/", ".cargo/", "library/", "vendor/", ".github/actions/blaze/"];
-    if EXACT.contains(&file) {
+    if EXACT.contains(&file) || SELECTOR.contains(&file) {
         Some(format!("core/manifest file changed: {file}"))
     } else if PREFIXES.iter().any(|prefix| file.starts_with(prefix)) {
         Some(format!("core/manifest path changed: {file}"))
@@ -575,8 +578,9 @@ fn route(packages: &[Package], files: &[&str], args: &Args) -> Result<RoutePlan,
     if !dirs.is_empty() {
         let base = if args.base.is_empty() { "HEAD" } else { &args.base };
         // Make recursively expands command-line variables even when the shell quotes them.
-        if base.starts_with('-') || [base, args.stage1_exe.as_str()].iter().chain(dirs.iter())
-            .any(|value| value.contains(['$', '\r', '\n']))
+        if [base, args.stage1_exe.as_str()].iter().chain(dirs.iter()).any(|value| {
+            value.starts_with('-') || value.chars().any(|c| !c.is_alphanumeric() && !"/._-+@:".contains(c))
+        })
         {
             return Err("unsafe make assignment in base, stage1_exe or package directory".to_owned());
         }
@@ -643,7 +647,7 @@ fn route(packages: &[Package], files: &[&str], args: &Args) -> Result<RoutePlan,
             est_secs: 10,
         });
     }
-    if files.contains(&"scripts/src/bin/changed.rs") {
+    if files.iter().any(|file| SELECTOR.contains(file)) {
         steps.push(OracleStep {
             id: "script-selftest".into(),
             kind: "script-selftest",
@@ -712,12 +716,16 @@ impl RoutePlan {
     }
 }
 
-fn main_with(args: &Args) {
+fn main_with(mut args: Args) {
     if args.base.is_empty() && !args.files_stdin && args.force_full.is_empty() {
         fail(SCRIPT, "provide `base`, `files_stdin: true`, or `force_full`");
     }
-    let root: PathBuf = std::fs::canonicalize(&args.root)
-        .unwrap_or_else(|e| fail(SCRIPT, &format!("workspace {}: {e}", args.root)));
+    let compare = args.force_full.is_empty() && !args.files_stdin;
+    let (root, base) = checkout::resolve(SCRIPT, &args.root, compare.then_some(args.base.as_str()));
+    if let Some(base) = base {
+        args.base = base;
+    }
+    let args = &args;
     let packages = workspace(&root).unwrap_or_else(|e| fail(SCRIPT, &e));
     let files = input_files(&root, args).unwrap_or_else(|e| fail(SCRIPT, &e));
     let files: Vec<&str> = files.iter().map(String::as_str).collect();
@@ -812,6 +820,7 @@ fn selftest_ci(packages: &[Package]) -> Result<(), String> {
         ("library/core/src/lib.rs", "path"),
         (".github/actions/blaze/action.yml", "path"),
         ("scripts/src/bin/changed.rs", "file"),
+        ("scripts/src/bin/thirdparty/checkout.rs", "file"),
     ] {
         let out = ci_output(root, packages, &[file, "crates/lone/src/lib.rs"], &args)?;
         expect(
@@ -915,6 +924,9 @@ fn selftest_route() -> Result<(), String> {
         }
         expect(plan.shown(&args.base).contains("\"est_parallel_secs\": 60"), "sum of group maxima");
     }
+    args.stage1_exe = "stage1;echo".to_owned();
+    expect(route(&packages, &["crates/blaze-lir/src/lib.rs"], &args).is_err(),
+        "shell metacharacters cannot enter the Stage-1 recipe");
     args.base.clear();
     args.stage1_exe.clear();
     let both = route(&packages, &["crates/blaze-emit/src/arm64.rs", "crates/blaze-lir/src/simplify.rs"], &args)?;
@@ -924,9 +936,11 @@ fn selftest_route() -> Result<(), String> {
         "unit tests follow dependencies");
     let docs = route(&packages, &["docs/usage.md"], &args)?;
     expect(docs.steps.is_empty() && docs.found.elsewhere == 1, "documentation needs no oracle");
-    let script = route(&packages, &["scripts/src/bin/changed.rs"], &args)?;
-    expect(script.steps.iter().map(|s| s.kind).eq(["ready-check", "script-selftest"]),
-        "scripts alone skip Stage-1 and --lib, and run the router selftest");
+    for file in SELECTOR {
+        let script = route(&packages, &[file], &args)?;
+        expect(script.steps.iter().map(|s| s.kind).eq(["ready-check", "script-selftest"]),
+            "selector sources skip Stage-1 and --lib, and run the router selftest");
+    }
     args.force_full = "forced".to_owned();
     let full = route(&packages, &[], &args)?;
     expect(full.found.all && full.steps[0].argv == ["blaze", "check", "--driver=ready", "--workspace"]
@@ -942,6 +956,7 @@ fn selftest() {
              [workspace.dependencies]\nids = { path = \"crates/ids\" }\nhash = { path = \"crates/hash\" }\n\
              serde = \"1\"\nlinker = { path = \"crates/link\", package = \"link\" }\n",
         ),
+        ("crates/README.md", "a wildcard may also match regular files"),
         ("crates/hash/Cargo.toml", "[package]\nname = \"hash\"\n[dev-dependencies]\ncargo-front = { path = \"../cargo\" }\n"),
         ("crates/ids/Cargo.toml", "[package]\nname = \"ids\"\n[dependencies]\nhash.workspace = true\nserde.workspace = true\n"),
         ("crates/link/Cargo.toml", "[package]\nname = \"link\"\n[dependencies]\nids = { workspace = true }\n"),
@@ -1069,7 +1084,7 @@ fn selftest() {
 pub(crate) fn run_cli(args: &[String]) {
     match args {
         [one] if one == "selftest" => selftest(),
-        [one] => main_with(&input::parse::<Args>(one, SCRIPT)),
+        [one] => main_with(input::parse::<Args>(one, SCRIPT)),
         _ => {
             eprintln!("usage: {SCRIPT} '<json>' | selftest\n\n{DOC}");
             std::process::exit(1);

@@ -38,6 +38,14 @@ mod tests {
     use super::*;
     use crate::load::{Event, Load, Loaded, Need, Warning};
 
+    #[test]
+    fn colours_require_unsigned_hex_digits() {
+        assert_eq!(parse_rgb("#aBc"), Some([0xaa, 0xbb, 0xcc]));
+        assert_eq!(parse_rgb("aAbbCc"), Some([0xaa, 0xbb, 0xcc]));
+        assert_eq!(parse_rgb("#+12233"), None);
+        assert_eq!(parse_rgb("#é1234"), None);
+    }
+
     /// Files by path, for the machine to read.
     struct Files<'f>(&'f [(&'f str, &'f str)]);
 

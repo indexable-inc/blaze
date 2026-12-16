@@ -403,13 +403,9 @@ fn generate_inc_store(n_seed_items: usize) -> GeneratedWorkspace {
     }
 }
 
-/// Materializes all generated files into `root` (replacing any stale directory contents).
+/// Each generated workspace owns a fresh directory inside its run.
 pub(super) fn materialize_workspace(root: &Path, ws: &GeneratedWorkspace) -> Result<(), String> {
-    if root.exists() {
-        fs::remove_dir_all(root)
-            .map_err(|err| format!("clean {}: {err}", root.display()))?;
-    }
-    fs::create_dir_all(root).map_err(|err| format!("mkdir {}: {err}", root.display()))?;
+    fs::create_dir(root).map_err(|err| format!("mkdir {}: {err}", root.display()))?;
     for (rel, body) in &ws.files {
         let full = root.join(rel);
         if let Some(parent) = full.parent() {
@@ -448,5 +444,5 @@ pub(super) fn apply_one_line_edit(
             path.display()
         ));
     }
-    fs::write(&path, out).map_err(|err| format!("write {}: {err}", path.display()))
+    super::atomic::write(&path, out.as_bytes()).map_err(|err| format!("write {}: {err}", path.display()))
 }

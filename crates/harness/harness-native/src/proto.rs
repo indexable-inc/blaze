@@ -8,6 +8,7 @@
 
 use blaze_data::{FromValue, ToValue};
 use blaze_own::SharedAlloc;
+pub use harness_proto::{cbor::encode, opt_text, text, texts};
 
 /// The allocator the app holds protocol values in.
 pub type H = SharedAlloc<'static>;
@@ -33,38 +34,10 @@ pub type AppUp = harness_proto::browser::AppUp<H>;
 pub type Value = blaze_data::Value<H>;
 pub type Map = blaze_data::Map<H>;
 
-/// `s` in `a`.
-#[must_use]
-pub fn text(s: &str, a: H) -> Str {
-    Str::from_str_in(s, a)
-}
-
-/// [`text`] of an optional one.
-#[must_use]
-pub fn opt_text(s: Option<&str>, a: H) -> Option<Str> {
-    s.map(|s| text(s, a))
-}
-
-/// Each of `v` in `a`.
-#[must_use]
-pub fn texts<S: AsRef<str>>(v: &[S], a: H) -> List<Str> {
-    let mut out = List::with_capacity_in(v.len(), a);
-    for s in v {
-        out.push(text(s.as_ref(), a));
-    }
-    out
-}
-
 /// `s` as a std `String`, for the code still on std.
 #[must_use]
 pub fn owned(s: &Str) -> String {
     s.as_str().to_owned()
-}
-
-/// A message's CBOR bytes in `a`.
-#[must_use]
-pub fn encode<T: ToValue<H> + ?Sized>(v: &T, a: H) -> Bytes {
-    harness_proto::cbor::encode(v, a)
 }
 
 /// A message read from CBOR bytes, or why it is not one (naming the schema).

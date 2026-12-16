@@ -9,8 +9,6 @@ use std::{
     collections::BTreeMap,
     ffi::OsString,
     fmt::Write as _,
-    fs::OpenOptions,
-    io::Write as _,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -769,26 +767,25 @@ pub(crate) fn minimize_standalone_file(
 /// Appends a formatted `--add-canary` regression test to `canary_path` (e.g.,
 /// `crates/blaze-ladder/tests/canary_ladder.rs`) if a test with the same name is not already present.
 pub(crate) fn append_canary_to_file(canary_path: &Path, snippet: &str) -> Result<bool, String> {
-    match std::fs::read_to_string(canary_path) {
-        Ok(existing) => {
-            if snippet.lines().find(|l| l.starts_with("fn ")).is_some_and(|line| existing.contains(line)) {
-                return Ok(false);
-            }
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            if let Some(parent) = canary_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("create canary parent dir {}: {e}", parent.display()))?;
-            }
-        }
+    let parent = canary_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent)
+        .map_err(|e| format!("create canary parent dir {}: {e}", parent.display()))?;
+    let _guard = super::lock::directory(parent)
+        .map_err(|e| format!("lock canary directory {}: {e}", parent.display()))?;
+    let mut existing = match std::fs::read_to_string(canary_path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(err) => return Err(format!("read canary file {}: {err}", canary_path.display())),
+    };
+    let header = snippet.lines().find(|l| l.starts_with("fn "))
+        .ok_or_else(|| "missing canary function header".to_owned())?;
+    if existing.lines().any(|line| line.trim() == header) {
+        return Ok(false);
     }
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(canary_path)
-        .map_err(|e| format!("open canary file {}: {e}", canary_path.display()))?;
-    writeln!(file, "\n{snippet}")
-        .map_err(|e| format!("append canary test to {}: {e}", canary_path.display()))?;
+    existing.push('\n');
+    existing.push_str(snippet);
+    existing.push('\n');
+    super::atomic::write(canary_path, existing.as_bytes())
+        .map_err(|e| format!("publish canary test to {}: {e}", canary_path.display()))?;
     Ok(true)
 }

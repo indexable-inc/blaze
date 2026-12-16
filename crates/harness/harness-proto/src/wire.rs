@@ -14,11 +14,28 @@
 use core::alloc::Allocator;
 
 use blaze_data::{Cursor, Fields, FromValue, Map, Shape, ShapeError, ToValue, Value};
-use blaze_own::{DefaultIn, String};
+use blaze_own::{DefaultIn, String, Vec};
 
-/// `s` in `alloc`.
-pub(crate) fn text<A: Allocator>(s: &str, alloc: A) -> String<A> {
+/// Copy protocol text into `alloc`.
+#[must_use]
+pub fn text<A: Allocator>(s: &str, alloc: A) -> String<A> {
     String::from_str_in(s, alloc)
+}
+
+/// Copy optional protocol text into `alloc`.
+#[must_use]
+pub fn opt_text<A: Allocator>(s: Option<&str>, alloc: A) -> Option<String<A>> {
+    s.map(|s| text(s, alloc))
+}
+
+/// Copy a list and its strings into `alloc`.
+#[must_use]
+pub fn texts<S: AsRef<str>, A: Allocator + Clone>(v: &[S], alloc: A) -> Vec<String<A>, A> {
+    let mut out = Vec::with_capacity_in(v.len(), alloc.clone());
+    for s in v {
+        out.push(text(s.as_ref(), alloc.clone()));
+    }
+    out
 }
 
 /// A map being written, one call per field.

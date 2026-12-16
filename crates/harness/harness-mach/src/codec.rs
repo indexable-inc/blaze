@@ -93,8 +93,14 @@ pub enum DecodeError {
     NotPort { i: usize, kind: u8 },
     /// Descriptor `i` carries disposition `disposition`, not a send right.
     NotSend { i: usize, disposition: u8 },
+    /// A null or dead port name cannot be adopted as a send right.
+    InvalidName { i: usize, name: u32 },
     /// The body's length word says `len` bytes, past the message's `size` (or past [`MAX_BODY`]).
     BodyPast { len: usize, size: usize },
+    /// The length word and alignment determine the entire message before the kernel trailer.
+    Size { expected: usize, size: usize },
+    /// The sender zeroes the final partial word.
+    Padding { at: usize },
 }
 
 impl Show for DecodeError {
@@ -109,9 +115,12 @@ impl Show for DecodeError {
             Self::NotSend { i, disposition } => {
                 out.str("descriptor ").int(i).str(" carries disposition ").int(disposition).str(", not a send right");
             }
+            Self::InvalidName { i, name } => _ = out.str("descriptor ").int(i).str(" has invalid port name ").int(name),
             Self::BodyPast { len, size } => {
                 out.str("its body says ").int(len).str(" bytes, past the message's ").int(size);
             }
+            Self::Size { expected, size } => _ = out.str("the padded message needs ").int(expected).str(" bytes, its header says ").int(size),
+            Self::Padding { at } => _ = out.str("nonzero padding at byte ").int(at),
         }
     }
 }
@@ -212,6 +221,9 @@ pub fn decode(b: &[u8]) -> Result<Decoded<'_>, DecodeError> {
         if disposition != MACH_MSG_TYPE_PORT_SEND {
             return Err(DecodeError::NotSend { i, disposition });
         }
+        if name == crate::MACH_PORT_NULL || name == u32::MAX {
+            return Err(DecodeError::InvalidName { i, name });
+        }
         // n <= MAX_PORTS, the FixedVec's room, was checked above; a refusal would be that same count.
         ports.push(name).map_err(|_| DecodeError::Descriptors { n })?;
     }
@@ -220,7 +232,15 @@ pub fn decode(b: &[u8]) -> Result<Decoded<'_>, DecodeError> {
     if len > MAX_BODY || at + LEN + len > size {
         return Err(DecodeError::BodyPast { len, size });
     }
-    let body = b.get(at + LEN..at + LEN + len).ok_or(DecodeError::Short { at: at + LEN + len })?;
+    let expected = at + LEN + pad4(len);
+    if size != expected {
+        return Err(DecodeError::Size { expected, size });
+    }
+    let end = at + LEN + len;
+    if let Some(offset) = b[end..].iter().position(|&v| v != 0) {
+        return Err(DecodeError::Padding { at: end + offset });
+    }
+    let body = &b[at + LEN..end];
     Ok(Decoded { body, ports })
 }
 
@@ -261,6 +281,37 @@ mod tests {
             let d = decode(&received).unwrap();
             assert_eq!(d.body, body);
             assert_eq!(d.ports.as_slice(), renamed.as_slice());
+        }
+    }
+
+    #[test]
+    fn refuses_null_and_dead_send_rights() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let sent = with alloc = alloc { encode(3, &[5], b"") }.unwrap();
+        let sent = LinearGuard::new(sent, move |v: Vec<u32>| v.drop_with(alloc));
+        for name in [crate::MACH_PORT_NULL, u32::MAX] {
+            let bytes = with alloc = alloc { as_received(&sent, &[name]) };
+            let bytes = LinearGuard::new(bytes, move |v: Vec<u8>| v.drop_with(alloc));
+            assert_eq!(decode(&bytes).err(), Some(DecodeError::InvalidName { i: 0, name }));
+        }
+    }
+
+    #[test]
+    fn padding_is_inside_the_message_and_the_trailer_is_outside() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let sent = with alloc = alloc { encode(3, &[], b"hi") }.unwrap();
+        let mut bytes = with alloc = alloc { as_received(&sent, &[]) };
+        sent.drop_with(alloc);
+        let expected = bytes.len();
+        with alloc = alloc { bytes.extend_from_slice(&[0, 0, 0, 0, 8, 0, 0, 0]) };
+        let mut b = LinearGuard::new(bytes, move |v: Vec<u8>| v.drop_with(alloc));
+        assert_eq!(decode(&b).unwrap().body, b"hi");
+        b[expected - 1] = 1;
+        assert_eq!(decode(&b).err(), Some(DecodeError::Padding { at: expected - 1 }));
+        b[expected - 1] = 0;
+        for size in [expected - 1, expected + 4] {
+            b[4..8].copy_from_slice(&(size as u32).to_ne_bytes());
+            assert_eq!(decode(&b).err(), Some(DecodeError::Size { expected, size }));
         }
     }
 

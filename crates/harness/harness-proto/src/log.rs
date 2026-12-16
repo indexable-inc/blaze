@@ -12,7 +12,7 @@ use blaze_own::Vec;
 use blaze_text::{Put, Show, Writes};
 
 use crate::event::Event;
-use crate::frame::{HEAD, T_EVENT};
+use crate::frame::{self, T_EVENT};
 
 /// The first bytes of every chat log: its format and the schema it holds.
 pub const MAGIC: &[u8] = b"harness-chat/1\n";
@@ -135,25 +135,16 @@ pub fn read<A: Allocator + Copy>(bytes: &[u8], alloc: A) -> Result<Log<'_, A>, N
     let mut torn = None;
     while !rest.is_empty() {
         let n = records.len() + 1;
-        let Some(h) = rest.first_chunk::<HEAD>() else {
+        // Recovery stops at the first incomplete or invalid event boundary.
+        let Ok(Some((T_EVENT, payload, used))) = frame::split(rest) else {
             torn = Some((at, rest.len()));
             break;
         };
-        let len = u32::from_be_bytes([h[1], h[2], h[3], h[4]]) as usize;
-        if h[0] != T_EVENT || len > crate::frame::MAX_FRAME {
-            // Not a frame boundary: nothing after it can be found. Only a torn header can look like this (a crash
-            // never writes bytes that are not a frame's), so it is the tail.
-            torn = Some((at, rest.len()));
-            break;
-        }
-        let Some(frame) = rest.get(..HEAD + len) else {
-            torn = Some((at, rest.len()));
-            break;
-        };
-        let event = crate::cbor::decode::<Event<A>, A>(&frame[HEAD..], alloc);
+        let (frame, remaining) = rest.split_at(used);
+        let event = crate::cbor::decode::<Event<A>, A>(payload, alloc);
         records.push(Record { n, frame, event });
-        at += frame.len();
-        rest = &rest[frame.len()..];
+        at += used;
+        rest = remaining;
     }
     Ok(Log { records, torn, end: at })
 }

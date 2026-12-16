@@ -6,7 +6,7 @@
 //! third-party package anywhere in the graph, with no ratchet at all.
 //!
 //! The input is cargo's: `cargo metadata --format-version 1 --offline --locked`, written to a
-//! file by the gate row (tools/gate.txt) and named by the `metadata` field. `--offline` reads the
+//! file by the caller and named by the `metadata` field. `--offline` reads the
 //! local registry cache and never the network; `--locked` makes a Cargo.lock that the manifests
 //! have outgrown a refusal by cargo naming the lock, never a quiet update. This file only reads
 //! the JSON: it starts no cargo itself.
@@ -30,7 +30,7 @@ pub(super) const REACH_DOC: &str = r#"
                             third-party. A
                             pair not in the file is refused with D180's row for the name; a
                             count over the file's is refused; one under it, or a pair gone, asks
-                            for `reach-write` (`just lint-write`). Test-only names (named in a
+                            for `reach-write`. Test-only names (named in a
                             member's dev-dependencies and by no reached crate's normal ones) are
                             held the same way in tools/ratchets/thirdparty-tests.txt, a line
                             `<name><TAB><crate><TAB><why>`, which only a person adds to. The
@@ -445,10 +445,10 @@ const HELD_HEADER: &str = "# The third-party packages the `blaze` binary reaches
                            # Target 0. `(reached)`: packages with a source (registry or git) reached from blaze-cli's\n\
                            # `blaze` by normal and build edges, every platform; `(with tests)`: from every member, dev\n\
                            # edges too; then `<our crate><TAB><third-party name>` for each name a reached crate of ours\n\
-                           # names directly (packages under vendor/ count as third-party). Only falls: `just lint-write`\n\
+                           # names directly (packages under vendor/ count as third-party). Only falls: `reach-write`\n\
                            # lowers it; a new pair or a higher count is refused.\n\
                            # Empty or absent, the gate refuses every third-party package outright. Checked by\n\
-                           # scripts/src/bin/thirdparty.rs (`reach-check`), a row of tools/gate.txt.\n";
+                           # scripts/src/bin/thirdparty.rs (`reach-check`).\n";
 
 const TESTS_HEADER: &str = "# The third-party packages only tests, benches and examples name, each with why (D180, \"Test-only\n\
                             # packages\"): `<name><TAB><member><TAB><why>`. A name here is in a member's dev-dependencies and\n\
@@ -509,13 +509,13 @@ impl fmt::Display for Finding {
                 write!(f, "`{krate}` names the third-party package `{name}`, a pair {RATCHET} does not hold; D180 for `{name}`: {} ({RULE})", how_of(name))
             }
             Finding::Rose { what, now, held } => write!(f, "{what} is {now}, over the {held} {RATCHET} holds ({RULE})"),
-            Finding::Fell { what, now, held } => write!(f, "{what} is {now}, under the {held} {RATCHET} holds: lower it (`just lint-write`); it only falls"),
-            Finding::PairGone { krate, name } => write!(f, "`{krate}` no longer names `{name}`: remove the pair from {RATCHET} (`just lint-write`)"),
+            Finding::Fell { what, now, held } => write!(f, "{what} is {now}, under the {held} {RATCHET} holds: lower it (`reach-write`); it only falls"),
+            Finding::PairGone { krate, name } => write!(f, "`{krate}` no longer names `{name}`: remove the pair from {RATCHET} (`reach-write`)"),
             Finding::NewTest { name, krate } => write!(
                 f,
                 "`{krate}`'s dev-dependencies name the third-party package `{name}`, which {TESTS} does not hold: a test-only package is added by a person, with why it is there ({RULE})"
             ),
-            Finding::TestGone { name, krate } => write!(f, "`{krate}` no longer names `{name}` in its dev-dependencies: remove its line from {TESTS} (`just lint-write`)"),
+            Finding::TestGone { name, krate } => write!(f, "`{krate}` no longer names `{name}` in its dev-dependencies: remove its line from {TESTS} (`reach-write`)"),
             Finding::ThirdParty { name, version, from, by } => {
                 let by = if by.is_empty() { "named by no crate of ours: reached through another package".to_owned() } else { format!("named by {}", by.join(", ")) };
                 write!(f, "the third-party package `{name}` {version} ({from}) is in the graph, {by}; D180 for it: {} ({RULE})", how_of(name))
@@ -658,7 +658,7 @@ fn report(g: &Graph, _tree: &dyn Tree, now: &Reach) -> Result<String, ReachError
 /// What the command `reach-<what>` does at `root` with the metadata at `metadata`.
 pub(super) fn run(tree: &dyn Tree, root: &std::path::Path, what: &str, metadata: Option<&str>) -> Result<(), String> {
     let Some(path) = metadata else {
-        return Err("`reach-*` takes `metadata`: the path of `cargo metadata --format-version 1 --offline --locked`'s output (tools/gate.txt's row writes it)".to_owned());
+        return Err("`reach-*` takes `metadata`: the path of `cargo metadata --format-version 1 --offline --locked`'s output".to_owned());
     };
     let text = std::fs::read_to_string(path).map_err(|e| ReachError::Unread { path: path.to_owned(), why: e.to_string() }.to_string())?;
     let g = graph(path, &text).map_err(|e| e.to_string())?;
@@ -684,10 +684,10 @@ pub(super) fn run(tree: &dyn Tree, root: &std::path::Path, what: &str, metadata:
         _ => {
             let mut wrong: Vec<String> = verdict.findings.iter().map(|f| format!("thirdparty: {f}")).collect();
             if wrong.is_empty() && !verdict.end_state && verdict.held_text.as_deref() != Some(render_held(&verdict.now).as_str()) {
-                wrong.push(format!("thirdparty: {RATCHET} is not as `reach-write` writes it (its header, the two counts, the pairs sorted): run `just lint-write`"));
+                wrong.push(format!("thirdparty: {RATCHET} is not as `reach-write` writes it (its header, the two counts, the pairs sorted): run `reach-write`"));
             }
             if wrong.is_empty() && verdict.tests_text.as_deref().unwrap_or(TESTS_HEADER) != render_tests(&verdict.now, &verdict.tests_why) {
-                wrong.push(format!("thirdparty: {TESTS} is not as `reach-write` writes it (its header, the lines sorted): run `just lint-write`"));
+                wrong.push(format!("thirdparty: {TESTS} is not as `reach-write` writes it (its header, the lines sorted): run `reach-write`"));
             }
             if !wrong.is_empty() {
                 return Err(format!("{}\nthirdparty: {} third-party findings", wrong.join("\n"), wrong.len()));

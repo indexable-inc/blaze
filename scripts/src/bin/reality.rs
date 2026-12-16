@@ -29,7 +29,7 @@ The input is one JSON object (unknown fields refused, Rule 42):
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::{self, Write as _},
-    path::{Path, PathBuf},
+    path::Path,
 };
 
 use blaze_cli_spec::blaze_app::{BLAZE_APP, find_subcommand};
@@ -195,26 +195,28 @@ fn is_test_filename(name: &str) -> bool {
         || name.ends_with("_test.rs")
 }
 
-/// Bounded iterative walk of non-test `.rs` files under `base`, sorted deterministically.
-fn collect_rs_files(
+/// Bounded deterministic inventory for both tier sources and Markdown rollups.
+fn collect_files(
     root: &Path,
     base_rel: &str,
-    skip_dirs: &[&str],
+    skip_dir: impl Fn(&str, &str) -> bool,
+    include: impl Fn(&str, &str) -> bool,
 ) -> Result<Vec<String>, String> {
-    let base = root.join(base_rel);
-    if !base.is_dir() {
-        return Err(format!("{base_rel} directory is missing"));
+    let mut base = root.to_path_buf();
+    for component in base_rel.split('/') {
+        base.push(component);
+        let meta = base.symlink_metadata().map_err(|e| format!("{}: {e}", base.display()))?;
+        if !meta.is_dir() {
+            return Err(format!("{}: expected a directory, not a link or file", base.display()));
+        }
     }
-    let mut stack: Vec<(PathBuf, String, usize)> = vec![(base, base_rel.to_owned(), 0)];
+    let mut stack = vec![(base_rel.to_owned(), 0)];
     let mut files = Vec::new();
-    while let Some((dir, rel, depth)) = stack.pop() {
+    while let Some((rel, depth)) = stack.pop() {
         if depth > MAX_SCAN_DEPTH {
             return Err(format!("{rel} exceeds max scan depth of {MAX_SCAN_DEPTH}"));
         }
-        let entries =
-            std::fs::read_dir(&dir).map_err(|e| format!("{rel} could not be read: {e}"))?;
-        let mut child_dirs = Vec::new();
-        let mut child_files = Vec::new();
+        let entries = std::fs::read_dir(root.join(&rel)).map_err(|e| format!("{rel}: {e}"))?;
         for entry in entries {
             let entry = entry.map_err(|e| format!("{rel}: {e}"))?;
             let ft = entry.file_type().map_err(|e| format!("{}: {e}", entry.path().display()))?;
@@ -222,23 +224,23 @@ fn collect_rs_files(
                 continue;
             }
             let name = entry.file_name().into_string().map_err(|bad| format!("{rel}: non-UTF-8 name {bad:?}"))?;
-            if ft.is_dir() {
-                if !skip_dirs.contains(&name.as_str()) {
-                    child_dirs.push((entry.path(), format!("{rel}/{name}")));
-                }
-            } else if ft.is_file() && name.ends_with(".rs") && !is_test_filename(&name) {
-                child_files.push(format!("{rel}/{name}"));
+            if ft.is_dir() && !skip_dir(&rel, &name) {
+                stack.push((format!("{rel}/{name}"), depth + 1));
+            } else if ft.is_file() && include(&rel, &name) {
+                files.push(format!("{rel}/{name}"));
             }
-        }
-        child_files.sort();
-        files.extend(child_files);
-        child_dirs.sort_by(|a, b| b.1.cmp(&a.1));
-        for (path, child_rel) in child_dirs {
-            stack.push((path, child_rel, depth + 1));
         }
     }
     files.sort();
     Ok(files)
+}
+
+fn collect_rs_files(root: &Path, base_rel: &str, skip_dirs: &[&str]) -> Result<Vec<String>, String> {
+    collect_files(
+        root, base_rel,
+        |_, name| skip_dirs.contains(&name),
+        |_, name| name.ends_with(".rs") && !is_test_filename(name),
+    )
 }
 
 fn line_index_at(text: &str, byte_offset: usize) -> usize {
@@ -738,65 +740,25 @@ fn parse_doc_front_matter(text: &str) -> Option<(&str, bool)> {
 }
 
 fn collect_docs_rollup(root: &Path) -> Result<DocsRollup, String> {
-    let docs_root = root.join("docs");
-    if !docs_root.is_dir() {
-        return Err("docs directory is missing".to_owned());
-    }
-    let index_path = docs_root.join("README.md");
-    let upstream_path = docs_root.join("upstream");
-    let mut stack: Vec<(PathBuf, usize)> = vec![(docs_root, 0)];
+    let files = collect_files(
+        root, "docs",
+        |dir, name| dir == "docs" && name == "upstream",
+        |dir, name| name.ends_with(".md") && !(dir == "docs" && name == "README.md"),
+    )?;
     let mut rollup = DocsRollup::default();
-
-    while let Some((dir, depth)) = stack.pop() {
-        if depth > MAX_SCAN_DEPTH {
-            return Err(format!("docs walk exceeds max depth of {MAX_SCAN_DEPTH}"));
-        }
-        let entries = std::fs::read_dir(&dir)
-            .map_err(|e| format!("{} could not be read: {e}", dir.display()))?;
-        let mut child_dirs = Vec::new();
-        let mut child_files = Vec::new();
-        for entry in entries {
-            let entry = entry.map_err(|e| format!("{}: {e}", dir.display()))?;
-            let ft = entry.file_type().map_err(|e| format!("{}: {e}", entry.path().display()))?;
-            if ft.is_symlink() {
-                continue;
-            }
-            let path = entry.path();
-            if ft.is_dir() {
-                if path != upstream_path {
-                    child_dirs.push(path);
+    for rel in files {
+        let text = read_utf8(root, &rel)?;
+        match parse_doc_front_matter(&text) {
+            Some(("current", _)) => rollup.current += 1,
+            Some(("plan", has_unbuilt)) => {
+                rollup.plan += 1;
+                if has_unbuilt {
+                    rollup.plan_with_unbuilt += 1;
                 }
-            } else if ft.is_file()
-                && path != index_path
-                && path.extension().is_some_and(|ext| ext == "md")
-            {
-                child_files.push(path);
             }
-        }
-        child_files.sort();
-        for path in child_files {
-            let bytes = std::fs::read(&path)
-                .map_err(|e| format!("{} could not be read: {e}", path.display()))?;
-            let text = universal_newlines(
-                String::from_utf8(bytes)
-                    .map_err(|_| format!("{} is not valid UTF-8", path.display()))?,
-            );
-            match parse_doc_front_matter(&text) {
-                Some(("current", _)) => rollup.current += 1,
-                Some(("plan", has_unbuilt)) => {
-                    rollup.plan += 1;
-                    if has_unbuilt {
-                        rollup.plan_with_unbuilt += 1;
-                    }
-                }
-                Some(("record", _)) => rollup.record += 1,
-                Some(("superseded", _)) => rollup.superseded += 1,
-                Some(_) | None => rollup.other += 1,
-            }
-        }
-        child_dirs.sort();
-        for path in child_dirs.into_iter().rev() {
-            stack.push((path, depth + 1));
+            Some(("record", _)) => rollup.record += 1,
+            Some(("superseded", _)) => rollup.superseded += 1,
+            Some(_) | None => rollup.other += 1,
         }
     }
     Ok(rollup)

@@ -23,7 +23,6 @@ blaze-text.workspace = true
 # The app, as a library: its scene world (tokens, prims, hn.* widgets) is what a video's scene loads into.
 harness-native.workspace = true
 harness-native-flecs = { workspace = true, features = ["json"] }
-harness-native-ecs.workspace = true
 harness-native-api.workspace = true
 harness-native-render.workspace = true
 harness-native-blaze.workspace = true

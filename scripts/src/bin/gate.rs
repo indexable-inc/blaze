@@ -41,7 +41,7 @@ use std::{
 use blaze_script::{
     fail,
     input::{self, Fields, Input, InputError},
-    read_text, run_within,
+    run_within,
 };
 
 const SCRIPT: &str = "gate";
@@ -72,7 +72,7 @@ const CI_ONLY_SCRIPTS: [(&str, &str); 2] = [
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum GateError {
     /// A file could not be read.
-    Unread { path: &'static str },
+    Unread { path: PathBuf, why: String },
     /// A row that is not `name | seconds | base | command`.
     Row { line: usize, what: &'static str },
     /// Two rows of one name.
@@ -94,7 +94,7 @@ enum GateError {
 impl fmt::Display for GateError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            GateError::Unread { path } => write!(f, "{path} could not be read"),
+            GateError::Unread { path, why } => write!(f, "{}: {why}", path.display()),
             GateError::Row { line, what } => write!(f, "{LIST}:{line}: {what} (a row is `name | seconds | base | command`)"),
             GateError::TwoRows { line, name } => write!(f, "{LIST}:{line}: a second row named {name:?}"),
             GateError::Empty => write!(f, "{LIST} has no row"),
@@ -313,7 +313,8 @@ fn check_workflow(text: &str) -> Result<(), GateError> {
 
 /// Reads `path` under `root`.
 fn read(root: &Path, path: &'static str) -> Result<String, GateError> {
-    read_text(&root.join(path)).ok_or(GateError::Unread { path })
+    let path = root.join(path);
+    std::fs::read_to_string(&path).map_err(|e| GateError::Unread { path, why: e.to_string() })
 }
 
 /// The list, after the workflow is checked against it.

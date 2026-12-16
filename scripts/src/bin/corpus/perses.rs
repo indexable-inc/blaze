@@ -1414,7 +1414,7 @@ pub(crate) fn write_minimized_repro<F>(
     let entry_contents = format_minimized_repro(report, meta);
     if report.files.len() == 1 && report.active_deps.is_empty() {
         let path = repro_dir.join(format!("{}.rs", meta.cluster_id));
-        std::fs::write(&path, entry_contents)
+        super::atomic::write(&path, entry_contents.as_bytes())
             .map_err(|e| format!("write minimized repro {}: {e}", path.display()))?;
         return Ok(path);
     }
@@ -1422,7 +1422,7 @@ pub(crate) fn write_minimized_repro<F>(
     std::fs::create_dir_all(&dir)
         .map_err(|e| format!("create multi-file repro dir {}: {e}", dir.display()))?;
     if let Some(manifest) = filtered_manifest {
-        std::fs::write(dir.join("Cargo.toml"), manifest)
+        super::atomic::write(&dir.join("Cargo.toml"), manifest.as_bytes())
             .map_err(|e| format!("write repro Cargo.toml in {}: {e}", dir.display()))?;
     }
     for (rel, content) in &report.files {
@@ -1432,7 +1432,7 @@ pub(crate) fn write_minimized_repro<F>(
                 .map_err(|e| format!("create {}: {e}", parent.display()))?;
         }
         let body = if rel == &report.entry_file { entry_contents.as_str() } else { content.as_str() };
-        std::fs::write(&dest, body)
+        super::atomic::write(&dest, body.as_bytes())
             .map_err(|e| format!("write repro file {}: {e}", dest.display()))?;
     }
     Ok(dir)

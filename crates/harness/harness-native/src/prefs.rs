@@ -97,16 +97,44 @@ pub fn set_keys<'s>(key: &str, items: impl ExactSizeIterator<Item = &'s String>,
     set(key, Value::List(list), a);
 }
 
+/// Publish a complete JSON document. Each writer owns a distinct sibling until rename.
+/// Concurrent saves still replace one another in rename order.
+pub(crate) fn replace_json(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::fs;
+    use std::io::{ErrorKind, Write};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let (tmp, mut file) = loop {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("json.{}.{n}.tmp", std::process::id()));
+        match fs::File::create_new(&tmp) {
+            Ok(file) => break (tmp, file),
+            // A previous process with the same pid may have crashed before rename.
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    };
+    let written = file.write_all(bytes);
+    drop(file);
+    if let Err(e) = written.and_then(|()| fs::rename(&tmp, path)) {
+        if let Err(cleanup) = fs::remove_file(&tmp) {
+            eprintln!("harness-native: removing {}: {cleanup}", tmp.display());
+        }
+        return Err(e);
+    }
+    Ok(())
+}
+
 /// Write the whole object (through a temporary file and a rename).
 fn write(m: Map, a: H) -> Result<(), Error> {
     let p = path();
-    let tmp = p.with_extension("json.tmp");
     let body = blaze_json::to_string_in(&Value::Map(m), blaze_json::WriteOptions::PRETTY, a)
         .map_err(|error| Error::Unwritable { path: p.clone(), error })?;
-    std::fs::create_dir_all(p.parent().unwrap_or(&p))
-        .and_then(|()| std::fs::write(&tmp, body.as_str()))
-        .and_then(|()| std::fs::rename(&tmp, &p))
-        .map_err(|error| Error::Write { path: p, error })
+    replace_json(&p, body.as_bytes()).map_err(|error| Error::Write { path: p, error })
 }
 
 /// The ids listed at `key` (the Archive's `archived`), or None when the file has no such key.

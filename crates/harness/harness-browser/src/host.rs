@@ -1,6 +1,5 @@
 //! The host's state, owned by CEF's UI thread (the main thread): every view, every socket connection, the app's port,
-//! the DevTools id table, the configuration. Other threads reach it only through a [`Poster`] (a command on a channel
-//! plus one CEF task that drains it), so nothing here is shared.
+//! the DevTools id table, the configuration. A [`Poster`] hands each command to a single CEF task.
 //!
 //! The one re-entrancy rule: CEF calls back synchronously (creating a browser asks for its view rect and screen info,
 //! closing one may run `OnBeforeClose`, a DevTools message may be answered before the send returns), so no CEF call is
@@ -9,15 +8,14 @@
 //!
 //! The one piece of global state is the thread-local [`HOST`]: CEF's tasks and handlers (`CefTask::Execute`, every
 //! client handler, Core Location's delegate, MapKit's completion block) are called with no user pointer, so a callback
-//! on the UI thread reaches the host only through it. Nothing else is static: the configuration, the command channel
-//! and the stopping flag are the host's fields and the [`Poster`]'s.
+//! on the UI thread reaches the host only through it.
 //!
 //! Errors are typed ([`HostError`], [`PaintError`]); their text is made once, at the wire (an `Error` message, a CDP
 //! error reply, a close reason), in the host's allocator.
 use core::ffi::{c_int, c_void};
 use core::cell::RefCell;
 use core::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::sync::mpsc::Sender;
 
 use blaze_data::{Map, Value};
 use blaze_json::{Duplicates, Limits, WriteOptions};
@@ -75,7 +73,7 @@ pub struct Config {
 /// What other threads (and CEF callbacks that must not act in place) ask of the UI thread.
 pub enum Cmd {
     /// A socket client said hello: its frames go to `tx`.
-    Connected { conn: u64, tx: kernel::Replies },
+    Connected { conn: u64, tx: Arc<kernel::Replies, Al> },
     Kernel { conn: u64, msg: KernelUp<Al>, done: Sender<()> },
     /// A socket client is gone.
     Dropped { conn: u64, why: Text },
@@ -88,38 +86,29 @@ pub enum Cmd {
     Quit { why: Text },
 }
 
-struct Shared {
-    tx: Sender<Cmd>,
-    /// The message loop was told to stop: nothing more is posted.
-    stopping: AtomicBool,
-}
-
 /// The one way into the UI thread from elsewhere: a clone goes to each thread that posts (the accept and connection
 /// threads, the daemon watch, location's wait).
 #[derive(Clone)]
-pub struct Poster(Arc<Shared, Al>);
+pub struct Poster(Arc<AtomicBool, Al>);
 
 impl Poster {
-    fn new(tx: Sender<Cmd>, alloc: Al) -> Self {
-        Self(Arc::new_in(Shared { tx, stopping: AtomicBool::new(false) }, alloc))
+    fn new(alloc: Al) -> Self {
+        Self(Arc::new_in(AtomicBool::new(false), alloc))
     }
 
     /// Ask the UI thread to run `cmd`. False once the host is stopping (the caller's thread should end).
     pub fn post(&self, cmd: Cmd) -> bool {
-        if self.0.stopping.load(Ordering::Acquire) {
+        if self.0.load(Ordering::Acquire) {
             return false;
         }
-        if self.0.tx.send(cmd).is_err() {
-            return false;
-        }
-        // One drain task per command, so every command has the task that runs it.
-        let mut task = handlers::drain_task();
+        // A rejected task drops its command and any dispatch acknowledgment with it.
+        let mut task = handlers::drain_task(cmd, *Arc::allocator(&self.0));
         post_task(ThreadId::UI, Some(&mut task)) == 1
     }
 
     /// Stop the message loop (once).
     pub fn stop_loop(&self, why: &str) {
-        if !self.0.stopping.swap(true, Ordering::AcqRel) {
+        if !self.0.swap(true, Ordering::AcqRel) {
             eprintln!("harness-browser: stopping: {why}");
             quit_message_loop();
         }
@@ -127,13 +116,8 @@ impl Poster {
 }
 
 /// Run one queued command (the drain task, on the UI thread), outside the host's borrow.
-pub fn drain() {
-    let next = with("draining the command queue", |h| match h.rx.try_recv() {
-        Ok(cmd) => Some(cmd),
-        // Each command posts its own task; one finding the queue empty ran after teardown took the host.
-        Err(TryRecvError::Empty | TryRecvError::Disconnected) => None,
-    });
-    if let Some(Some(cmd)) = next {
+pub fn drain(cmd: Cmd) {
+    if with("dispatching a command", |_| ()).is_some() {
         handle(cmd);
     }
 }
@@ -316,10 +300,6 @@ impl Show for StartError {
 
 // ---------------------------------------------------------------- the state
 
-struct Conn {
-    tx: kernel::Replies,
-}
-
 /// Who waits for a view's `Opened`.
 #[derive(Clone, Copy)]
 enum Waiter {
@@ -363,10 +343,9 @@ pub struct Host {
     config: Config,
     alloc: Al,
     poster: Poster,
-    /// The other end of the poster's channel: drained one command per drain task.
-    rx: Receiver<Cmd>,
     gpu: Gpu,
-    conns: BTreeMap<u64, Conn, Al>,
+    // A rejected Dropped task must not keep a writer thread or connection permit alive.
+    conns: BTreeMap<u64, blaze_own::arc::Weak<kernel::Replies, Al>, Al>,
     pages: BTreeMap<u64, Page, Al>,
     next_view: u64,
     cdp: CdpIds<Al>,
@@ -462,15 +441,15 @@ impl Host {
     }
 
     fn send_kernel(&self, conn: u64, msg: &KernelDown<Al>, id: Option<ClientId>) {
-        if let Some(c) = self.conns.get(&conn) {
-            c.tx.send(kernel::frame(msg, id, self.alloc));
+        if let Some(tx) = self.conns.get(&conn).and_then(|c| c.upgrade()) {
+            tx.send(kernel::frame(msg, id, self.alloc));
         }
     }
 
     fn to_all(&self, msg: &KernelDown<Al>) {
         let f = kernel::frame(msg, None, self.alloc);
-        for c in self.conns.values() {
-            c.tx.send(f.clone_in(self.alloc));
+        for tx in self.conns.values().filter_map(|c| c.upgrade()) {
+            tx.send(f.clone_in(self.alloc));
         }
     }
 
@@ -592,8 +571,7 @@ fn try_start(config: Config) -> Result<(), StartError> {
     let alloc = config.alloc;
     let gpu = Gpu::new().map_err(StartError::Gpu)?;
     let (listener, socket) = kernel::bind(&config.dir).map_err(StartError::Kernel)?;
-    let (tx, rx) = channel();
-    let poster = Poster::new(tx, alloc);
+    let poster = Poster::new(alloc);
     let service = harness_proto::browser::service_name(blaze_own::HostPath::from_bytes(&config.home), alloc);
     let daemon_pid = config.daemon_pid;
     HOST.with(|h| {
@@ -601,7 +579,6 @@ fn try_start(config: Config) -> Result<(), StartError> {
             config,
             alloc,
             poster: poster.clone(),
-            rx,
             gpu,
             conns: BTreeMap::new_in(alloc),
             pages: BTreeMap::new_in(alloc),
@@ -639,8 +616,24 @@ pub fn teardown() {
 fn handle(cmd: Cmd) {
     match cmd {
         Cmd::Connected { conn, tx } => {
+            // A rejected disconnect can leave views behind. Collect only on hello,
+            // then release the host borrow before closing any CEF browsers.
+            let Some(gone) = with("finding disconnected clients", |h| {
+                let mut gone = Vec::new_in(h.alloc);
+                for (id, replies) in h.conns.iter() {
+                    if replies.strong_count() == 0 {
+                        gone.push(*id);
+                    }
+                }
+                gone
+            }) else {
+                return;
+            };
+            for id in gone {
+                dropped(id, "its reader ended");
+            }
             with("a connection's hello", |h| {
-                h.conns.insert(conn, Conn { tx });
+                h.conns.insert(conn, Arc::downgrade(&tx));
             });
         }
         Cmd::Kernel { conn, msg, done } => {
@@ -957,8 +950,9 @@ fn cdp(conn: u64, view: u64, message: &str) {
 }
 
 fn dropped(conn: u64, why: &str) {
-    let Some((close_these, alloc)) = with("a dropped connection", |h| {
-        h.conns.remove(&conn);
+    let Some(Some((close_these, alloc))) = with("a dropped connection", |h| {
+        // A later hello may have already handled this disconnect.
+        h.conns.remove(&conn)?;
         h.cdp.forget_conn(conn);
         let mut theirs = Vec::new_in(h.alloc);
         for (v, p) in h.pages.iter_mut() {
@@ -968,7 +962,7 @@ fn dropped(conn: u64, why: &str) {
                 theirs.push(*v);
             }
         }
-        (theirs, h.alloc)
+        Some((theirs, h.alloc))
     }) else {
         return;
     };

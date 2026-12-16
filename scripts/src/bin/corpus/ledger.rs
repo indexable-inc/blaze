@@ -455,22 +455,30 @@ pub(crate) fn parse_fuel_metrics(output: &str) -> (u64, bool) {
 /// Counts non-empty lines of Rust source code under `dir` without following symlinks.
 pub(crate) fn count_crate_rust_loc(dir: &Path) -> u64 {
     let src_dir = dir.join("src");
-    let root = if src_dir.symlink_metadata().is_ok_and(|m| m.is_dir()) { src_dir.as_path() } else { dir };
+    let root = match src_dir.symlink_metadata() {
+        Ok(meta) if meta.is_dir() => src_dir.as_path(),
+        Ok(_) => dir,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => dir,
+        Err(e) => super::fail(super::SCRIPT, &format!("inspect {}: {e}", src_dir.display())),
+    };
     count_rust_loc_bounded(root, 0)
 }
 
 fn count_rust_loc_bounded(dir: &Path, depth: usize) -> u64 {
-    if depth >= MAX_COPY_DEPTH {
-        return 0;
+    if depth > MAX_COPY_DEPTH {
+        super::fail(super::SCRIPT, &format!("LOC depth exceeded at {}", dir.display()));
     }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return 0;
-    };
+    let entries = std::fs::read_dir(dir).unwrap_or_else(|e| {
+        super::fail(super::SCRIPT, &format!("read {}: {e}", dir.display()))
+    });
     let mut total = 0u64;
-    for entry in entries.flatten() {
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
+    for entry in entries {
+        let entry = entry.unwrap_or_else(|e| {
+            super::fail(super::SCRIPT, &format!("read entry in {}: {e}", dir.display()))
+        });
+        let ft = entry.file_type().unwrap_or_else(|e| {
+            super::fail(super::SCRIPT, &format!("inspect {}: {e}", entry.path().display()))
+        });
         if ft.is_symlink() {
             continue;
         }
@@ -482,9 +490,12 @@ fn count_rust_loc_bounded(dir: &Path, depth: usize) -> u64 {
             }
             total = total.saturating_add(count_rust_loc_bounded(&path, depth + 1));
         } else if ft.is_file() && path.extension().is_some_and(|ext| ext == "rs") {
-            let Ok(text) = std::fs::read_to_string(&path) else { continue };
+            let bytes = std::fs::read(&path).unwrap_or_else(|e| {
+                super::fail(super::SCRIPT, &format!("read {}: {e}", path.display()))
+            });
+            let text = String::from_utf8_lossy(&bytes);
             let lines = u64::try_from(text.lines().filter(|l| !l.trim().is_empty()).count())
-                .unwrap_or(0);
+                .unwrap_or(u64::MAX);
             total = total.saturating_add(lines);
         }
     }
@@ -953,7 +964,9 @@ impl CorpusLedger {
                     if entry.cluster_id.as_deref() == Some(target_cluster.as_str()) {
                         if let Some(rp) = &entry.repro_path {
                             let p = PathBuf::from(rp);
-                            if p.is_file() && !repro_files.contains(&p) {
+                            if (p.is_file() || p.join("Cargo.toml").is_file())
+                                && !repro_files.contains(&p)
+                            {
                                 repro_files.push(p);
                             }
                         }

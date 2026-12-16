@@ -47,7 +47,7 @@ fn dash_status(cols: u16, rows: u16, unicode: bool) -> RunStatus {
 
 /// Strips CSI (`\x1b[...<alpha>`) and OSC (`\x1b]...\x07`) and DCS (`\x1bP...\x1b\\`) escape
 /// sequences from `raw`, returning only the visible characters and `\r\n` row breaks.
-fn strip_escapes(raw: &str) -> LineBuf<PLAIN_CAP> {
+pub(super) fn strip_escapes(raw: &str) -> LineBuf<PLAIN_CAP> {
     let mut out = LineBuf::<PLAIN_CAP>::new();
     let bytes = raw.as_bytes();
     let mut i = 0usize;
@@ -217,7 +217,7 @@ fn golden_wide_140x40_shows_all_18_workers_aligned_dividers_and_heat_colors() {
     let raw_str = raw.as_str();
 
     // Must enter alt screen, hide cursor, use sync output, OSC 9;4, and NEVER emit ED `\x1b[2J`.
-    assert!(raw_str.starts_with("\x1b[?1049h\x1b[?25l\x1b[?2026h\x1b[?7l\x1b[H"));
+    assert!(raw_str.starts_with("\x1b[?2026h\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[H"));
     assert!(!raw_str.contains("\x1b[2J"), "ED \\x1b[2J is forbidden (tmux scrollback corruption)");
     assert!(raw_str.contains("\x1b]9;4;1;89\x07"), "expected OSC 9;4 Normal(89): {raw_str:?}");
 
@@ -524,6 +524,18 @@ fn resize_transitions_wide_medium_compact_and_back_to_wide() {
     let erase_pos = raw_reenter.as_str().find("\x1b[2K").expect("must erase stale inline block first");
     let alt_pos = raw_reenter.as_str().find("\x1b[?1049h").expect("must enter alt screen");
     assert!(erase_pos < alt_pos, "inline erase must precede alt-screen enter");
+    assert!(raw_reenter.as_str().starts_with("\x1b[?2026h"));
+    assert!(raw_reenter.as_str().ends_with("\x1b[?2026l"));
+    assert_eq!(raw_reenter.as_str().matches("\x1b[?2026h").count(), 1);
+    assert_eq!(raw_reenter.as_str().matches("\x1b[?2026l").count(), 1);
+}
+
+#[test]
+fn progress_scaling_preserves_full_width_and_holdback_at_integer_limits() {
+    let cells = usize::MAX / 8;
+    assert_eq!(crate::bar_eighths(u32::MAX, u32::MAX, 100, false, cells), cells * 8);
+    assert_eq!(crate::bar_eighths(u32::MAX, u32::MAX, 100, true, cells), cells * 8 - 1);
+    assert_eq!(crate::bar_eighths(u32::MAX, u32::MAX, 50, false, cells), cells * 4);
 }
 
 #[test]

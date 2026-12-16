@@ -204,10 +204,34 @@ fn deep_causes_have_bounded_indentation() {
 }
 
 #[test]
-fn narrow_box_counts_only_visible_columns() {
-    let report = Report::error(Text::plain("x")).at(Text::plain("\x1b[1mab\x1b[0m cd ef"));
+fn narrow_box_counts_visible_control_pictures() {
+    let report = Report::error(Text::plain("x")).at(Text::plain("\x1bab c ef"));
     let caps = Caps { width: Some(9), ..Caps::PLAIN };
-    assert_eq!(render(&report, caps, &ROOTS), "error: x\n  ─ \x1b[1mab\x1b[0m cd\n    ef\n");
+    assert_eq!(render(&report, caps, &ROOTS), "error: x\n  ─ ␛ab c\n    ef\n");
+}
+
+#[test]
+fn fields_cannot_write_terminal_instructions() {
+    use crate::ui::{Theme, wrap_words};
+    let field = "界\x1b]52;;x\x07\x1b[2J\u{9b}\u{202e}";
+    let report = Report::error(Text::plain(field)).rule(field)
+        .at(Text::new().command(field).path(field))
+        .fix(Fix::run(&[field])).log(field);
+    for output in [
+        render(&report, Caps::PLAIN, &ROOTS),
+        Theme::PLAIN.table(&[field], &[vec![field.to_owned()]], &[]),
+        Theme::PLAIN.notice_group(field, crate::palette::Token::Warning, field, &[(field, field)], Some(field)),
+        wrap_words(field, 80, field, field),
+    ] {
+        assert!(output.contains("界"));
+        assert!(!output.contains(['\x1b', '\x07', '\u{9b}', '\u{202e}']));
+    }
+    let caps = Caps { color: true, links: true, width: Some(20) };
+    let rich = render(&report, caps, &ROOTS);
+    assert!(!rich.contains("\x1b]52") && !rich.contains("\x1b[2J"));
+    assert!(rich.contains("%1B%5D52%3B%3Bx%07"));
+    let hash = Text::new().hash("1234567e\u{301}tail");
+    assert_eq!(render(&Report::note(hash), Caps::PLAIN, &ROOTS), "note: 1234567e\u{301}\n");
 }
 
 #[test]
@@ -383,16 +407,19 @@ fn terminals() {
     for (vars, terminal) in [
         (&[("TERM_PROGRAM", "ghostty")][..], false),
         (&[("TERM_PROGRAM", "ghostty"), ("CI", "true")][..], true),
+        (&[("TERM_PROGRAM", "ghostty"), ("TF_BUILD", "1")][..], true),
         (&[("TERM", "dumb")][..], true),
     ] {
         let it = terminal::detect(&config, env(vars), terminal, Some(80));
-        assert!(!it.caps.links && !it.progress && it.notifier.is_none(), "{vars:?}");
+        assert!(!it.caps.color && !it.caps.links && !it.progress && it.notifier.is_none(), "{vars:?}");
     }
-    assert!(!terminal::detect(&config, env(&[("TERM", "dumb")]), true, None).caps.color);
+    assert!(terminal::detect(&config, env(&[("CI", "0")]), true, None).caps.color);
+    assert!(!terminal::detect(&config, env(&[("CLICOLOR_FORCE", "")]), false, None).caps.color);
     assert!(!terminal::detect(&config, env(&[("NO_COLOR", "1")]), true, None).caps.color);
 
     // Behind tmux: nothing but colour, unless its passthrough is said to be on.
     let tmux = [
+        ("TERM", "screen-256color"),
         ("TERM_PROGRAM", "ghostty"),
         ("TERM_PROGRAM_VERSION", "1.2.0"),
         ("TMUX", "/run/tmux-1/default,1,0"),
@@ -401,6 +428,11 @@ fn terminals() {
     assert!(!behind.progress && behind.notifier.is_none() && !behind.caps.links);
     let mut through = Config::DEFAULT;
     through.tmux_passthrough = true;
+    for marker in [("STY", "123.session"), ("TERM", "screen-256color")] {
+        let screen = [marker, ("TERM_PROGRAM", "ghostty"), ("TERM_PROGRAM_VERSION", "1.2.0")];
+        let it = terminal::detect(&through, env(&screen), true, None);
+        assert!(!it.tmux && !it.progress && it.notifier.is_none() && !it.caps.links);
+    }
     let behind = terminal::detect(&through, env(&tmux), true, None);
     let mut out = String::new();
     behind.progress_into(&mut out, Progress::Normal(42));
@@ -421,8 +453,12 @@ fn escapes() {
     ghostty.notify_into(&mut out, "blaze test; failed", "1 failed\n");
     assert_eq!(
         out,
-        "\x1b]9;4;2;100\x07\x1b]9;4;0;0\x07\x1b]777;notify;blaze test  failed;1 failed \x07"
+        "\x1b]9;4;2;100\x07\x1b]9;4;0\x07\x1b]777;notify;blaze test  failed;1 failed \x07"
     );
+    out.clear();
+    let iterm = terminal::detect(&Config::DEFAULT, env(&[("TERM_PROGRAM", "iTerm.app")]), true, None);
+    iterm.notify_into(&mut out, "4;1;100", "done");
+    assert_eq!(out, "\x1b]9;4 1 100: done\x07");
     assert!(ghostty.notifies(true, 0));
     assert!(!ghostty.notifies(false, 3600));
     let mut always = Config::DEFAULT;

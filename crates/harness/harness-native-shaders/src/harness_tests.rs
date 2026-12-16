@@ -170,6 +170,7 @@ fn srgb_ext_curves_invert_each_other() {
         let back = srgb_encode_ext(srgb_decode_ext(v));
         assert!(close(back.x, v.x, 1e-5) && close(back.y, v.y, 1e-5) && close(back.z, v.z, 1e-5), "{v:?} -> {back:?}");
         assert_eq!(srgb_decode_ext(-v), -srgb_decode_ext(v));
+        assert_eq!(srgb_encode_ext(-v), -srgb_encode_ext(v));
         let pins = srgb_decode_ext(vec3(0.0, 1.0, 0.5));
         assert_eq!(pins.x, 0.0);
         assert!((pins.y - 1.0).abs() < 1e-6 && (pins.z - 0.214_041).abs() < 1e-5, "{pins:?}");

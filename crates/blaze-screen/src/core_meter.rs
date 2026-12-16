@@ -188,20 +188,10 @@ pub(super) fn mean_pct(slice: &[u8]) -> u8 {
     if slice.is_empty() {
         return 0;
     }
-    // Keep the previous low-32-bit divisor whenever it is nonzero.
-    let bytes = slice.len().to_le_bytes();
-    let n = u32::from_le_bytes(core::array::from_fn(|i| bytes.get(i).copied().unwrap_or(0)));
-    if n == 0 {
-        let count = u128::try_from(slice.len()).expect("sample count fits in u128");
-        let sum: u128 = slice.iter().map(|&v| u128::from(v.min(100))).sum();
-        return u8::try_from((sum + count / 2) / count).expect("percentage fits in u8");
-    }
-    let mut sum = 0u32;
-    for &v in slice {
-        sum = sum.saturating_add(u32::from(v.min(100)));
-    }
-    let avg = sum.saturating_add(n / 2) / n;
-    u8::try_from(avg).unwrap_or(100).min(100)
+    // Folding can pass raw sample slices larger than the bounded display buffers.
+    let count = u128::try_from(slice.len()).expect("sample count fits in u128");
+    let sum: u128 = slice.iter().map(|&v| u128::from(v.min(100))).sum();
+    u8::try_from((sum + count / 2) / count).expect("percentage fits in u8")
 }
 
 /// Zero-allocation sliding-window duty-cycle tracker for up to [`MAX_WORKERS`] (64) worker slots.

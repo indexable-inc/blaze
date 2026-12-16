@@ -1,11 +1,11 @@
-//! deps: the third-party packages each workspace crate depends on only go down, to none
+//! thirdparty: the third-party packages each workspace crate depends on only go down, to none
 //! (docs/plan/design/bottom.md, "Also decided on 2026-11-15"). `DOC` below is what its usage
 //! error prints; it says what each count is, what a workspace crate is, how a dependency is
 //! resolved, what the TOML reader refuses, and the rule.
 //!
-//!     blaze run -q -p scripts --bin thirdparty-- '{"command": "check", "base": "origin/main"}'
-//!     blaze run -q -p scripts --bin thirdparty-- '{"command": "write"}'
-//!     blaze run -q -p scripts --bin thirdparty-- selftest
+//!     blaze run -q -p scripts --bin thirdparty -- '{"command": "check", "base": "origin/main"}'
+//!     blaze run -q -p scripts --bin thirdparty -- '{"command": "write"}'
+//!     blaze run -q -p scripts --bin thirdparty -- selftest
 //!
 //! Why (2026-11-15): Andrew decided the compiler has no third-party crates ("we should have 0
 //! third party"). Measured on main that day: 413 third-party packages in the lock graph, 102 named
@@ -17,11 +17,11 @@
 //! Cargo.lock with blaze-toml (through blaze-script's `toml`), the workspace's own reader.
 
 /// What the usage error prints.
-const DOC: &str = r#"deps: the third-party packages each workspace crate depends on only go down, to none (docs/plan/design/bottom.md, "Also decided on 2026-11-15").
+const DOC: &str = r#"thirdparty: the third-party packages each workspace crate depends on only go down, to none (docs/plan/design/bottom.md, "Also decided on 2026-11-15").
 
-    blaze run -q -p scripts --bin thirdparty-- '{"command": "check", "base": "<rev>"}'
-    blaze run -q -p scripts --bin thirdparty-- '{"command": "write"}'
-    blaze run -q -p scripts --bin thirdparty-- selftest
+    blaze run -q -p scripts --bin thirdparty -- '{"command": "check", "base": "<rev>"}'
+    blaze run -q -p scripts --bin thirdparty -- '{"command": "write"}'
+    blaze run -q -p scripts --bin thirdparty -- selftest
 
     command   all     runs `check` (with optional `base`) and `manifests-check` in one pass
               check   each count of every workspace crate, and of `(all)`, equals its row's in
@@ -48,7 +48,7 @@ count above 0, by its package name, sorted, then `(all)`, the workspace's, each 
 A package is a name and a version: two versions of one name count twice.
 
 A workspace crate is a package whose manifest is in the repository and not under vendor/: a
-member (`[workspace] members`, each a path or `<dir>/*`, every directory of <dir> holding a
+member (`[workspace] members`, paths or globs with whole `*` components, matching directories with a
 Cargo.toml, less `exclude`), or a package that a `path` dependency or a `[patch]` reaches from
 one. Every other package is third-party: one from a registry or git (it has a `source` in
 Cargo.lock), and a fork under vendor/, which is upstream's code with our patches. A fork whose
@@ -76,13 +76,20 @@ use std::{
 };
 
 use blaze_script::{
-    fail, git,
+    fail,
     input::{self, Fields, Input, InputError},
+    ratchet::BaseError,
     toml, universal_newlines,
 };
 
 #[path = "thirdparty/atomic.rs"]
 mod atomic;
+#[path = "thirdparty/base_list.rs"]
+mod base_list;
+#[path = "thirdparty/checkout.rs"]
+mod checkout;
+#[path = "thirdparty/lock.rs"]
+mod lock;
 
 /// The manifests' shape: every dependency through the root's `[workspace.dependencies]`.
 #[path = "thirdparty/manifests.rs"]
@@ -223,7 +230,7 @@ impl fmt::Display for DepsError {
             DepsError::Unreadable { path, why } => write!(f, "{path} could not be read: {why}"),
             DepsError::Shape { at, key, want } => write!(f, "{at}: `{key}` is not {want}"),
             DepsError::Glob { at, pattern } => {
-                write!(f, "{at}: the member pattern {pattern:?} is neither a path nor `<dir>/*`, the two forms scripts/src/bin/thirdparty.rs expands")
+                write!(f, "{at}: the member pattern {pattern:?} must be a path or a glob with whole `*` components")
             }
             DepsError::Outside { at, path } => write!(f, "{at}: the path {path:?} leaves the repository"),
             DepsError::NoWorkspaceDep { at, key } => {
@@ -332,7 +339,7 @@ struct AtBase {
 
 impl AtBase {
     fn new(root: &Path, base: &str) -> Result<AtBase, BaseError> {
-        let listed = git(root, &["ls-tree", "-rz", "--name-only", base])
+        let listed = checkout::git(root, &["ls-tree", "-rz", "--name-only", base])
             .map_err(|why| BaseError::Git { base: base.to_owned(), what: "list its tree", why })?;
         Ok(AtBase { root: root.to_path_buf(), base: base.to_owned(), files: listed.split_terminator('\0').map(str::to_owned).collect() })
     }
@@ -343,9 +350,9 @@ impl Tree for AtBase {
         if !self.files.contains(path) {
             return Ok(None);
         }
-        let spec = format!("{}:{path}", self.base);
-        let text = git(&self.root, &["show", spec.as_str()])
-            .map_err(|why| DepsError::Base(BaseError::Git { base: self.base.clone(), what: "show a manifest or the lock", why }))?;
+        let spec = format!("{}:./{path}", self.base);
+        let text = checkout::git(&self.root, &["cat-file", "blob", spec.as_str()])
+            .map_err(|why| DepsError::Base(BaseError::Git { base: self.base.clone(), what: "read a manifest or the lock", why }))?;
         Ok(Some(universal_newlines(text)))
     }
 
@@ -412,14 +419,13 @@ fn child_dirs_from_files<'f>(files: impl Iterator<Item = &'f String>, dir: &str)
 /// or `"apps"`), returning normalized member directories from the checkout root. Literal patterns
 /// return their normalized path directly; globbed patterns return only matching directories that
 /// hold a `Cargo.toml`.
-pub(crate) fn expand_member_pattern(
+fn expand_member_pattern(
     tree: &dyn Tree,
     ws_dir: &str,
     pattern: &str,
     at: &Place,
 ) -> Result<Vec<String>, DepsError> {
-    let trimmed = pattern.trim_end_matches('/');
-    let Some(norm) = join(ws_dir, trimmed) else {
+    let Some(norm) = join(ws_dir, pattern) else {
         return Err(DepsError::Outside { at: at.clone(), path: pattern.to_owned() });
     };
     let has_magic = |s: &str| s.contains(|c: char| matches!(c, '*' | '?' | '[' | ']'));
@@ -463,7 +469,7 @@ pub(crate) fn expand_member_pattern(
 /// `rel` from the directory `dir` (both from the root; `""` is the root), lexically; `None` when
 /// it is absolute or leaves the root.
 fn join(dir: &str, rel: &str) -> Option<String> {
-    if rel.starts_with('/') {
+    if rel.starts_with('/') || rel.contains('\\') || rel.contains(':') {
         return None;
     }
     let mut parts: Vec<&str> = dir.split('/').filter(|it| !it.is_empty()).collect();
@@ -654,7 +660,7 @@ fn workspace(tree: &dyn Tree) -> Result<BTreeMap<String, Manifest>, DepsError> {
             return Err(DepsError::Shape { at: Place { file: ROOT.to_owned(), line: 1 }, key: "workspace".to_owned(), want: "a table: the root is no workspace" });
         };
         let root_deps = get_table(ws, "dependencies", ROOT)?;
-        let members = members_of(tree, root, ws)?;
+        let members = manifests::ws_members_of(tree, "", ROOT, root, ws)?;
         // Each directory to read, and the line that named it (none for a member).
         let mut todo: Vec<(String, Option<Place>)> = members.iter().rev().map(|dir| (dir.clone(), None)).collect();
         if let Some(patches) = get_table(root, "patch", ROOT)? {
@@ -674,30 +680,11 @@ fn workspace(tree: &dyn Tree) -> Result<BTreeMap<String, Manifest>, DepsError> {
     })
 }
 
-/// The members' directories, from the root (`""` for a root package): `[workspace] members`, each
-/// a path or multi-segment `*` glob (every matching directory with a Cargo.toml), less `exclude`.
-fn members_of(tree: &dyn Tree, root: toml::Node<'_, '_, '_>, ws: toml::Node<'_, '_, '_>) -> Result<BTreeSet<String>, DepsError> {
-    let excluded: BTreeSet<String> = get_strs(ws, "exclude", ROOT)?
-        .map_or_else(Vec::new, |(_, them)| them)
-        .iter()
-        .map(|it| it.trim_end_matches('/').to_owned())
-        .collect();
-    let mut members: BTreeSet<String> = BTreeSet::new();
-    if root.get("package").is_some() {
-        members.insert(String::new());
-    }
-    if let Some((line, patterns)) = get_strs(ws, "members", ROOT)? {
-        let at = Place { file: ROOT.to_owned(), line };
-        for pattern in patterns {
-            let is_glob = pattern.contains(|c: char| matches!(c, '*' | '?' | '[' | ']'));
-            for dir in expand_member_pattern(tree, "", &pattern, &at)? {
-                if !is_glob || !excluded.iter().any(|ex| blaze_script::ratchet::glob_matches(ex, &dir)) {
-                    members.insert(dir);
-                }
-            }
-        }
-    }
-    Ok(members)
+fn package_name<'d, 't, 'id>(table: toml::Node<'d, 't, 'id>, file: &str) -> Result<(toml::Node<'d, 't, 'id>, String), DepsError> {
+    let missing = |key: &str, want: &'static str| DepsError::Shape { at: Place { file: file.to_owned(), line: 1 }, key: key.to_owned(), want };
+    let package = get_table(table, "package", file)?.ok_or_else(|| missing("package", "a table: the manifest has no `[package]`"))?;
+    let name = get_str(package, "name", file)?.filter(|name| !name.is_empty()).ok_or_else(|| missing("package.name", "a nonempty string"))?;
+    Ok((package, name))
 }
 
 fn read_manifest_table(
@@ -707,12 +694,7 @@ fn read_manifest_table(
     root_deps: Option<toml::Node<'_, '_, '_>>,
     members: &BTreeSet<String>,
 ) -> Result<Manifest, DepsError> {
-    let Some(package) = get_table(table, "package", &file)? else {
-        return Err(DepsError::Shape { at: Place { file, line: 1 }, key: "package".to_owned(), want: "a table: the manifest has no `[package]`" });
-    };
-    let Some(name) = get_str(package, "name", &file)? else {
-        return Err(DepsError::Shape { at: Place { file, line: 1 }, key: "package.name".to_owned(), want: "a string: the package has no name" });
-    };
+    let (package, name) = package_name(table, &file)?;
     let member = members.contains(&dir);
     let vendored = dir == VENDOR || dir.starts_with("vendor/");
     let ours = !vendored || fork_is_ours(package, &file)?;
@@ -1008,11 +990,16 @@ impl<'w> Graph<'w> {
     }
 }
 
-/// Every workspace crate's third-party packages, from the tree's manifests and Cargo.lock.
-fn census(tree: &dyn Tree) -> Result<Census, DepsError> {
+/// Read the manifests and lock once so both ratchets describe the same graph.
+fn with_graph<T>(tree: &dyn Tree, visit: impl FnOnce(&mut Graph<'_>) -> Result<T, DepsError>) -> Result<T, DepsError> {
     let manifests = workspace(tree)?;
     let lock = read_lock(tree)?;
-    let mut graph = Graph::new(&manifests, &lock);
+    visit(&mut Graph::new(&manifests, &lock))
+}
+
+/// Every workspace crate's third-party packages.
+fn census(graph: &mut Graph<'_>) -> Result<Census, DepsError> {
+    let manifests = graph.manifests;
     let mut out = Census::new();
     for m in manifests.values().filter(|it| it.ours) {
         let mut counted = Counted::default();
@@ -1069,16 +1056,9 @@ struct Reached {
     deps: BTreeSet<String>,
 }
 
-/// Every workspace crate [`BINARIES`] reach, by its directory, from the tree's manifests and lock.
-fn reached(tree: &dyn Tree) -> Result<BTreeMap<String, Reached>, DepsError> {
-    reached_from(tree, &BINARIES)
-}
-
 /// Every workspace crate the packages `roots` reach, by its directory, the roots with them.
-fn reached_from(tree: &dyn Tree, roots: &[&str]) -> Result<BTreeMap<String, Reached>, DepsError> {
-    let manifests = workspace(tree)?;
-    let lock = read_lock(tree)?;
-    let graph = Graph::new(&manifests, &lock);
+fn reached_from(graph: &Graph<'_>, roots: &[&str]) -> Result<BTreeMap<String, Reached>, DepsError> {
+    let manifests = graph.manifests;
     let mut out: BTreeMap<String, Reached> = BTreeMap::new();
     let mut todo: Vec<String> = roots.iter().map(|it| (*it).to_owned()).collect();
     // Bounded: a crate is expanded once (by its directory), and only an expanded crate pushes.
@@ -1226,29 +1206,6 @@ impl fmt::Display for ListError {
 
 impl core::error::Error for ListError {}
 
-/// The base could not be read: which base, and what of it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum BaseError {
-    /// `base` names no commit of the checkout; `why` is git's message.
-    NoCommit { base: String, why: String },
-    /// A git command about `base` failed: what it was to do, and git's message.
-    Git { base: String, what: &'static str, why: String },
-    /// The base's list does not read.
-    List { base: String, error: ListError },
-}
-
-impl fmt::Display for BaseError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            BaseError::NoCommit { base, why } => write!(f, "the base {base} is no commit here (fetch it): {why}"),
-            BaseError::Git { base, what, why } => write!(f, "git could not {what} at the base {base}: {why}"),
-            BaseError::List { base, error } => write!(f, "at the base {base}: {error}"),
-        }
-    }
-}
-
-impl core::error::Error for BaseError {}
-
 /// The list's rows, the total's included.
 fn parse_rows(text: &str) -> Result<BTreeMap<String, Row>, ListError> {
     let mut rows = BTreeMap::new();
@@ -1271,18 +1228,6 @@ fn parse_rows(text: &str) -> Result<BTreeMap<String, Row>, ListError> {
         }
     }
     Ok(rows)
-}
-
-/// The base's rows: none when it has no list, before the ratchet began.
-fn rows_at_base(root: &Path, base: &str) -> Result<Option<BTreeMap<String, Row>>, BaseError> {
-    let failed = |what: &'static str| move |why: String| BaseError::Git { base: base.to_owned(), what, why };
-    let listed = git(root, &["ls-tree", "--name-only", base, "--", LIST]).map_err(failed("list its tree"))?;
-    if listed.trim().is_empty() {
-        return Ok(None);
-    }
-    let spec = format!("{base}:{LIST}");
-    let text = git(root, &["show", spec.as_str()]).map_err(failed("show the list"))?;
-    parse_rows(&text).map(Some).map_err(|error| BaseError::List { base: base.to_owned(), error })
 }
 
 /// The names a check goes over: every crate counted or listed, then the total.
@@ -1372,18 +1317,24 @@ fn summary(census: &Census) -> String {
 }
 
 fn main_with(it: &Args) {
-    // `Path(root).resolve()`.
-    let root = std::fs::canonicalize(&it.root).unwrap_or_else(|e| fail(SCRIPT, &format!("resolving {}: {e}", it.root)));
+    let (root, resolved) = checkout::resolve(SCRIPT, &it.root, it.base.as_deref());
+    let _guard = if matches!(it.command.as_str(), "write" | "reach-write") {
+        let dir = root.join("tools/ratchets");
+        Some(lock::directory(&dir).unwrap_or_else(|e| fail(SCRIPT, &format!("locking {}: {e}", dir.display()))))
+    } else {
+        None
+    };
+    let disk = Disk { root: root.clone() };
     if let Some(what) = it.command.strip_prefix("reach-") {
-        if let Err(why) = reach::run(&Disk { root: root.clone() }, &root, what, it.metadata.as_deref()) {
+        if let Err(why) = reach::run(&disk, &root, what, it.metadata.as_deref()) {
             eprintln!("{why}");
             std::process::exit(1);
         }
         return;
     }
-    if let Some(what) = it.command.strip_prefix("manifests-") {
-        let shape = manifests::shape(&Disk { root: root.clone() }).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
-        if what == "report" {
+    if it.command == "all" || it.command.starts_with("manifests-") {
+        let shape = manifests::shape(&disk).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
+        if it.command == "manifests-report" {
             print!("{}", manifests::report(&shape));
             return;
         }
@@ -1393,20 +1344,13 @@ fn main_with(it: &Args) {
             std::process::exit(1);
         }
         print!("{SCRIPT}: manifests hold: {}", manifests::report(&shape).lines().last().map_or(String::new(), |it| format!("{it}\n")));
-        return;
-    }
-    if it.command == "all" {
-        let shape = manifests::shape(&Disk { root: root.clone() }).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
-        if !shape.problems.is_empty() {
-            let lines: Vec<String> = shape.problems.iter().map(|w| format!("{SCRIPT}: {w}")).collect();
-            eprintln!("{}\n{SCRIPT}: {} manifest problems", lines.join("\n"), shape.problems.len());
-            std::process::exit(1);
+        if it.command != "all" {
+            return;
         }
-        print!("{SCRIPT}: manifests hold: {}", manifests::report(&shape).lines().last().map_or(String::new(), |it| format!("{it}\n")));
     }
-    let now = census(&Disk { root: root.clone() }).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
+    let (now, reached_now) = with_graph(&disk, |graph| Ok((census(graph)?, reached_from(graph, &BINARIES)?)))
+        .unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
     let text = render(&now);
-    let reached_now = reached(&Disk { root: root.clone() }).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
     let reached_text = render_reached(&reached_now);
     if it.command == "write" {
         if let Err(e) = atomic::write(&root.join(LIST), text.as_bytes()) {
@@ -1418,7 +1362,6 @@ fn main_with(it: &Args) {
         println!("{SCRIPT}: wrote {LIST}: {}; wrote {REACHED_LIST}: {} crates reached", summary(&now), reached_now.len());
         return;
     }
-    let disk = Disk { root: root.clone() };
     if disk.read(REACHED_LIST).unwrap_or_else(|e| fail(SCRIPT, &e.to_string())).as_deref() != Some(reached_text.as_str()) {
         fail(SCRIPT, &format!("{REACHED_LIST} is not as command `write` writes it from the manifests (the crates the binaries reach): run it"));
     }
@@ -1426,16 +1369,12 @@ fn main_with(it: &Args) {
         fail(SCRIPT, &format!("{LIST} could not be read: every crate is held to its row there (command `write` makes it)"))
     };
     let rows = parse_rows(&listed).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
-    // Pin the same commit for both the list and the explanatory census.
-    let resolved = it.base.as_deref().map(|base| {
-        let commit = format!("{base}^{{commit}}");
-        git(&root, &["rev-parse", "--verify", "--quiet", "--end-of-options", commit.as_str()])
-            .unwrap_or_else(|why| fail(SCRIPT, &BaseError::NoCommit { base: base.to_owned(), why }.to_string()))
-    });
-    let base_commit = resolved.as_deref().map(str::trim);
+    let base_commit = resolved.as_deref();
     let base_rows = match base_commit {
         Some(base) => {
-            let rows = rows_at_base(&root, base).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
+            let text = base_list::read(&root, base, LIST).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
+            let rows = text.as_deref().map(parse_rows).transpose()
+                .unwrap_or_else(|e| fail(SCRIPT, &format!("at the base {base}: {e}")));
             if rows.is_none() {
                 println!("{SCRIPT}: {base} has no {LIST}: the list begins with this change, so no row is compared with the base");
             }
@@ -1446,7 +1385,7 @@ fn main_with(it: &Args) {
     let then = match base_commit {
         Some(base) if over(&now, &rows) => {
             let tree = AtBase::new(&root, base).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
-            let then = census(&tree).unwrap_or_else(|e| {
+            let then = with_graph(&tree, census).unwrap_or_else(|e| {
                 fail(SCRIPT, &format!("the base {base}'s manifests and {LOCK}, read to name the new packages, do not read: {e}"))
             });
             Some(then)
@@ -1674,19 +1613,20 @@ fn place(file: &str, line: usize) -> Place {
 
 /// The census of the fixture with `edits`, or the selftest fails naming why.
 fn census_of(edits: &[(&str, &str, &str)]) -> Census {
-    census(&fixture(edits)).unwrap_or_else(|e| fail(&format!("{SCRIPT} selftest"), &format!("the fixture's census: {e}")))
+    with_graph(&fixture(edits), census).unwrap_or_else(|e| fail(&format!("{SCRIPT} selftest"), &format!("the fixture's census: {e}")))
 }
 
 /// What the fixture with `edits` is refused with.
 fn refused(edits: &[(&str, &str, &str)]) -> Option<DepsError> {
-    census(&fixture(edits)).err()
+    with_graph(&fixture(edits), census).err()
 }
 
 fn selftest() {
     // The reach of the shipped binaries' crates: from `t`, through normal and build
     // dependencies only (`a`'s dev `moved` is none), each crate once by its directory, and a
     // crate nothing reaches (`c`) is not there.
-    let from_t = reached_from(&fixture(&[]), &["t"]).unwrap_or_else(|e| fail(&format!("{SCRIPT} selftest"), &format!("the fixture's reach: {e}")));
+    let from_t = with_graph(&fixture(&[]), |graph| reached_from(graph, &["t"]))
+        .unwrap_or_else(|e| fail(&format!("{SCRIPT} selftest"), &format!("the fixture's reach: {e}")));
     let dirs: Vec<&str> = from_t.keys().map(String::as_str).collect();
     expect(dirs.contains(&"tools/t") && dirs.contains(&"crates/a") && dirs.contains(&"crates/b") && !dirs.contains(&"crates/c"), &format!("the reach: {dirs:?}"));
     expect(from_t.get("tools/t").is_some_and(|it| it.deps.contains("crates/a")), "t names a");
@@ -1716,6 +1656,7 @@ fn selftest() {
 
     // The pieces: paths, the lock's dependency forms, version requirements.
     expect(join("crates/x", "../y/./z") == Some("crates/y/z".to_owned()) && join("tools/t", "../../../up").is_none(), "paths join lexically");
+    expect(["/", "C:/outside", "..\\outside"].iter().all(|path| join("crates", path).is_none()), "absolute and native separator paths cannot escape the checkout");
     let lock = read_lock(&fixture(&[])).unwrap_or_else(|e| fail(&format!("{SCRIPT} selftest"), &e.to_string()));
     let version_of = |text: &str| lock_index(&lock, text, "x").map(|at| lock[at].version.clone());
     expect(version_of("unicode-width 0.2.1") == Ok("0.2.1".to_owned()), "`name version` picks that version");

@@ -560,7 +560,8 @@ impl Theme {
         if depth == Depth::None {
             return Ok(false);
         }
-        if self.mono || terminal.ground == Ground::Light || depth == Depth::Ansi16 {
+        // A custom theme can make the selected foreground and background identical.
+        if self.mono || terminal.ground == Ground::Light || depth == Depth::Ansi16 || self.track == self.text {
             out.write_str("\x1b[7m")?;
             return Ok(true);
         }
@@ -576,7 +577,11 @@ impl Theme {
             Depth::Ansi256 => {
                 let bg = self.track.to_ansi256();
                 let fg = self.text.to_ansi256();
-                write!(out, "\x1b[1;48;5;{bg};38;5;{fg}m")?;
+                if bg == fg {
+                    out.write_str("\x1b[7m")?;
+                } else {
+                    write!(out, "\x1b[1;48;5;{bg};38;5;{fg}m")?;
+                }
                 Ok(true)
             }
             Depth::Ansi16 | Depth::None => Ok(false),
@@ -778,6 +783,18 @@ mod tests {
             .write_styled(&mut buf_mono, &term(Depth::True, Ground::Dark), Theme::MONO.accent, Token::Running, true, "blaze")
             .unwrap();
         assert_eq!(buf_mono.as_str(), "\x1b[1mblaze\x1b[0m");
+    }
+
+    #[test]
+    fn selected_text_survives_palette_collisions() {
+        let mut theme = Theme { track: Rgb::new(0, 0, 0), text: Rgb::new(1, 1, 1), ..Theme::GRUVBOX };
+        let mut out = LineBuf::<64>::new();
+        assert!(theme.write_selected_start(&mut out, &term(Depth::Ansi256, Ground::Dark)).unwrap());
+        assert_eq!(out.as_str(), "\x1b[7m");
+        out.clear();
+        theme.text = theme.track;
+        assert!(theme.write_selected_start(&mut out, &term(Depth::True, Ground::Dark)).unwrap());
+        assert_eq!(out.as_str(), "\x1b[7m");
     }
 
     #[test]

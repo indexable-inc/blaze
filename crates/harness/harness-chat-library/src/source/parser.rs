@@ -454,8 +454,12 @@ impl<'s, A: Allocator + Copy> State<'s, A> {
                 "task_complete" => {
                     let last = self.s(text(p, "last_agent_message").unwrap_or(""));
                     self.end(ts, true, "end_turn", p.get("duration_ms").and_then(Value::as_u64), last)?;
+                    self.push(ts, Body::Busy { busy: false })?;
                 }
-                "turn_aborted" => self.end(ts, false, "interrupted", None, String::new_in(self.alloc))?,
+                "turn_aborted" => {
+                    self.end(ts, false, "interrupted", None, String::new_in(self.alloc))?;
+                    self.push(ts, Body::Busy { busy: false })?;
+                }
                 "thread_name_updated" => {
                     if let Some(title) = text(p, "name").or_else(|| text(p, "title")) {
                         self.title(title, 4);
@@ -512,12 +516,10 @@ impl<'s, A: Allocator + Copy> State<'s, A> {
             Body::Session { agent, model, session_id, effort } => {
                 set(&mut self.session.agent, agent);
                 set(&mut self.session.model, model);
-                if let Some(id) = session_id {
+                if let Some(id) = session_id.as_ref().filter(|id| !id.is_empty()) {
                     set(&mut self.session.chat_id, id);
                 }
-                if let Some(effort) = effort {
-                    set(&mut self.session.effort, effort);
-                }
+                set(&mut self.session.effort, effort.as_deref().unwrap_or(""));
             }
             Body::Choice { model, effort } => {
                 if let Some(model) = model {

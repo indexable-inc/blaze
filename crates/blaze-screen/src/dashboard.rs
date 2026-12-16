@@ -706,8 +706,18 @@ fn progress_units(done: u32, total: u32, cap_pct: u8, active: bool, units: u64) 
     if total == 0 || units == 0 {
         return 0;
     }
-    let raw = u64::from(done.min(total)).saturating_mul(units) / u64::from(total);
-    let cap = u64::from(cap_pct.min(100)).saturating_mul(units) / 100;
+    // Saturating the product before division makes a full bar shrink as its
+    // width grows. For the overflow case both remainder and numerator fit u32.
+    let scale = |num: u32, den: u32| {
+        let n = u64::from(num);
+        let d = u64::from(den);
+        match units.checked_mul(n) {
+            Some(product) => product / d,
+            None => (units / d) * n + (units % d) * n / d,
+        }
+    };
+    let raw = scale(done.min(total), total);
+    let cap = scale(u32::from(cap_pct.min(100)), 100);
     let filled = raw.min(cap);
     if active && done >= total && filled >= units { units - 1 } else { filled }
 }
@@ -718,8 +728,8 @@ pub(super) fn progress_pct(done: u32, total: u32, cap: u8, active: bool) -> u8 {
 
 /// Computes filled 1/8th-block units in `0..=(bar_cells * 8)` for a progress bar.
 pub fn bar_eighths(done: u32, total: u32, cap_pct: u8, active: bool, bar_cells: usize) -> usize {
-    let units = u64::try_from(bar_cells).expect("bar width fits in u64").saturating_mul(8);
-    usize::try_from(progress_units(done, total, cap_pct, active, units)).unwrap_or(0)
+    let units = u64::try_from(bar_cells.saturating_mul(8)).expect("bar width fits in u64");
+    usize::try_from(progress_units(done, total, cap_pct, active, units)).expect("fill cannot exceed bar width")
 }
 
 /// Heat-color token for a worker/task elapsed duration:
@@ -931,9 +941,7 @@ pub(super) fn sorted_indices<const N: usize, T, K: Ord>(
     (indices, count)
 }
 
-/// Encodes one complete full-screen dashboard redraw inside synchronized output (`\x1b[?2026h`..
-/// `\x1b[?2026l`) using home (`\x1b[H`), autowrap off (`\x1b[?7l`), and EL-only (`\x1b[K` /
-/// `\x1b[2K`). Never emits `\x1b[2J` (ED).
+/// Writes EL-only dashboard rows inside the synchronized alternate-screen frame.
 pub(crate) fn encode_dashboard(
     frame: &DashboardFrame<'_>,
     terminal: &Terminal,
@@ -957,9 +965,6 @@ pub(crate) fn encode_dashboard(
     });
     let (slow_order, slow_count) =
         sorted_indices::<MAX_SLOWEST, _, _>(frame.snapshot.slowest(), |s| Reverse(s.elapsed_ms));
-
-    // Begin synchronized update, autowrap off, cursor home (1,1).
-    out.write_str("\x1b[?2026h\x1b[?7l\x1b[H")?;
 
     let mut row_idx = 0usize;
     let emit_row = |idx: &mut usize,
@@ -1063,7 +1068,7 @@ pub(crate) fn encode_dashboard(
         row_idx += 1;
     }
 
-    out.write_str("\x1b[?7h\x1b[?2026l")
+    Ok(())
 }
 
 /// Row 0: `<spinner> blaze <cmd> [<target>]   ...   <elapsed> · <active>/<total> cores · <rss> (peak <peak>)`.

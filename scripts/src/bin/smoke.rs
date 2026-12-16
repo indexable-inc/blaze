@@ -1,15 +1,15 @@
 //! smoke: the proof that a built blaze does its job, quoted by every merge to main (AGENTS.md
 //! rule proof-before-merge). `DOC` below is what its usage error prints.
 //!
-//!     cargo +$(cat pins/toolchain) run --locked -q -p scripts --bin smoke -- '{"blaze": "/root/inst/blaze", "work": "/root/smoke-1113"}' > quote.txt
-//!     cargo +$(cat pins/toolchain) run --locked -q -p scripts --bin smoke -- '{"verify": {"quote": "<text>", "tree": "<git tree hash>"}}'
+//!     blaze run -q -p scripts --bin smoke -- '{"blaze": "/root/inst/blaze", "work": "/root/smoke-1113"}'
+//!     blaze run -q -p scripts --bin smoke -- '{"verify": {"quote": "<text>", "tree": "<git tree hash>"}}'
 //!
 //! The class it closes (2026-11-13): a check that the code compiles stood in for a check that
 //! the tool works. Three pull requests were merged on compile checks; the merged blaze
 //! segfaulted at start, and after that fix could not finish a cold hello-world. So a merge
 //! carries the output of the built tool doing its job, tied to the exact tree and binary, and
-//! `.github/scripts/land.py` will neither open nor merge a pull request without it. The quote's
-//! format is defined here once: `land.py` asks this script (`verify`) and never reads it itself.
+//! `land` will neither open nor merge a pull request without it. The quote's
+//! format is defined here once: `land` asks this script (`verify`) and never reads it itself.
 //!
 //! Each project is built in a copy of its fixture (harness/versus/<name>: the manifest and
 //! lock files; the source is written here) under a fresh `BLAZE_HOME`, and each step is one
@@ -24,8 +24,8 @@
 /// What the usage error prints.
 const DOC: &str = r#"smoke: a built blaze doing its job on hello-world, as the quote a merge to main carries (rule proof-before-merge).
 
-    cargo +$(cat pins/toolchain) run --locked -q -p scripts --bin smoke -- '{"blaze": "<release blaze>", "work": "<empty dir>"}' > quote.txt
-    cargo +$(cat pins/toolchain) run --locked -q -p scripts --bin smoke -- '{"verify": {"quote": "<text>", "tree": "<git tree hash>"}}'
+    blaze run -q -p scripts --bin smoke -- '{"blaze": "<release blaze>", "work": "<empty dir>"}'
+    blaze run -q -p scripts --bin smoke -- '{"verify": {"quote": "<text>", "tree": "<git tree hash>"}}'
 
 A run (the quote on standard output and in <work>/quote.txt; what went wrong on standard error):
 
@@ -42,8 +42,7 @@ and BLAZE_HOME set:
     no-op      `blaze run` again, nothing changed: the same line
     body-edit  the printed number changed, `blaze run`: the new line
     comment    a comment line added at the top, `blaze run`: the line of the body edit
-    check      `blaze check`: exit 3 and its "incomplete" closing line while a stage `check` is
-               defined to run is not built (blaze-cli work.rs `CHECK_STAGES`); exit 0 once all are
+    check      `blaze check`: exit 0 and the line "0 errors: blaze check"
     test       `blaze test`: exit 0 and a summary reporting one test ran and passed
 
 The four `run` steps are a chain: after one fails, the rest of the chain is skipped (each is an
@@ -52,7 +51,7 @@ edit from the state the one before leaves). `check` and `test` always run. Exit 
 
 A verify: `quote` is any text holding exactly one quote (a pull request's body), `tree` the git
 tree hash of the commit being merged. Prints `ok` and exits 0 when the quote names that tree,
-clean, with every step ok; else prints why and exits 1. `.github/scripts/land.py` runs it.
+clean, with every step ok; else prints why and exits 1. `land` runs it.
 
 The quote:
 
@@ -609,15 +608,18 @@ fn seed_pinned_toolchain_shelf(root: &Path, src_toolchain: &Path, dst_toolchain:
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(format!("{}: {e}", src_manifest.display())),
     };
-    let Ok(view) = ToolchainView::open(&manifest_bytes, expected_id) else {
-        return Ok(false);
-    };
+    let view = ToolchainView::open(&manifest_bytes, expected_id)
+        .map_err(|e| format!("{}: invalid pinned toolchain manifest: {e:?}", src_manifest.display()))?;
     let mut pack_names: Vec<String, Global> = Vec::new_in(Global);
     for krate in view.crates() {
         let hex_name = blaze_hex::Hex(&krate.pack).to_string();
         if !pack_names.iter().any(|seen| seen == &hex_name) {
-            if !src_toolchain.join(&hex_name).is_file() {
-                return Ok(false);
+            let pack = src_toolchain.join(&hex_name);
+            match pack.symlink_metadata() {
+                Ok(meta) if meta.is_file() => {}
+                Ok(_) => return Err(format!("{}: expected a regular pack", pack.display())),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                Err(e) => return Err(format!("{}: {e}", pack.display())),
             }
             pack_names.push(hex_name);
         }
@@ -674,12 +676,9 @@ impl Smoke {
         std::fs::create_dir_all(dir.join("src")).map_err(|e| format!("{}: {e}", dir.display()))?;
         for name in FIXTURE_FILES {
             let from = fixture.join(name);
-            if from.is_file() {
+            if name == "Cargo.toml" || from.try_exists().map_err(|e| format!("{}: {e}", from.display()))? {
                 std::fs::copy(&from, dir.join(name)).map_err(|e| format!("{} could not be copied: {e}", from.display()))?;
             }
-        }
-        if !dir.join("Cargo.toml").is_file() {
-            return Err(format!("{} has no Cargo.toml", fixture.display()));
         }
         let (body, comment) = Step::Cold.source_state();
         write_source(dir, project, body, comment)
@@ -891,8 +890,14 @@ fn sha256_file(path: &Path) -> Result<[u8; 32], String> {
 /// The checkout's tree, and the digest of what differs from it when anything does: `git diff
 /// HEAD --binary`, then each untracked file's path and its own sha256.
 fn named_tree(root: &Path) -> Result<(String, Option<String>), String> {
-    let tree = String::from_utf8_lossy(&git_bytes(root, &["rev-parse", "HEAD^{tree}"])?).trim().to_owned();
-    let diff = git_bytes(root, &["diff", "HEAD", "--binary"])?;
+    if git_bytes(root, &["rev-parse", "--show-prefix"])?.as_slice() != b"\n" {
+        return Err(format!("{} must be the checkout root", root.display()));
+    }
+    let tree = String::from_utf8_lossy(&git_bytes(root, &["rev-parse", "--verify", "HEAD^{tree}"])?).trim().to_owned();
+    if !is_hex(&tree, &TREE_LENS) {
+        return Err(format!("invalid git tree id {tree:?}"));
+    }
+    let diff = git_bytes(root, &["diff", "--no-ext-diff", "--no-textconv", "--binary", &tree, "--"])?;
     let untracked = git_bytes(root, &["ls-files", "--others", "--exclude-standard", "-z"])?;
     if diff.is_empty() && untracked.is_empty() {
         return Ok((tree, None));
@@ -900,7 +905,17 @@ fn named_tree(root: &Path) -> Result<(String, Option<String>), String> {
     let mut hasher = Sha256::new();
     hasher.update(&diff);
     for path in untracked.split(|byte| *byte == 0).filter(|path| !path.is_empty()) {
-        hasher.update(path).update(&[0]).update(&sha256_file(&root.join(OsStr::from_bytes(path)))?);
+        let full = root.join(OsStr::from_bytes(path));
+        let kind = full.symlink_metadata().map_err(|e| format!("{}: {e}", full.display()))?.file_type();
+        hasher.update(path).update(&[0]);
+        if kind.is_symlink() {
+            let target = full.read_link().map_err(|e| format!("{}: {e}", full.display()))?;
+            hasher.update(target.as_os_str().as_bytes()).update(&[0]);
+        } else if kind.is_file() {
+            hasher.update(&sha256_file(&full)?);
+        } else {
+            return Err(format!("{}: cannot hash special file", full.display()));
+        }
     }
     Ok((tree, Some(hex(&hasher.finish()))))
 }
@@ -941,11 +956,20 @@ fn smoke(it: &Run) -> ! {
     };
     let (tree, dirty) = named_tree(&root).unwrap_or_else(|why| fail(SCRIPT, &why));
     let binary = hex(&sha256_file(&blaze).unwrap_or_else(|why| fail(SCRIPT, &why)));
-    let cores = std::thread::available_parallelism().map_or(0, |it| u32::try_from(it.get()).unwrap_or(u32::MAX));
+    let cores = std::thread::available_parallelism()
+        .unwrap_or_else(|e| fail(SCRIPT, &format!("reading available parallelism: {e}")));
+    let cores = u32::try_from(cores.get()).unwrap_or_else(|e| fail(SCRIPT, &format!("core count: {e}")));
     let run = Smoke { blaze, work: work.clone(), root, home_dir, ambient_toolchain_dir, path };
     let (mut lines, mut failures) = (Vec::new_in(Global), Vec::new_in(Global));
     for project in &it.projects {
         run.project(project, &mut lines, &mut failures);
+    }
+    let (final_tree, final_dirty) = named_tree(&run.root).unwrap_or_else(|why| fail(SCRIPT, &why));
+    if tree != final_tree || dirty != final_dirty {
+        fail(SCRIPT, "checkout changed during smoke, refusing to issue a quote");
+    }
+    if binary != hex(&sha256_file(&run.blaze).unwrap_or_else(|why| fail(SCRIPT, &why))) {
+        fail(SCRIPT, "binary changed during smoke, refusing to issue a quote");
     }
     let verdict = match failures.as_slice() {
         [] => Verdict::Ok,
@@ -968,7 +992,7 @@ fn smoke(it: &Run) -> ! {
     if let Err(e) = atomic::write(&at, text.as_bytes()) {
         fail(SCRIPT, &format!("{} could not be written: {e}", at.display()));
     }
-    eprintln!("{SCRIPT}: the quote is in {} (land.py's `smoke`); the logs are in {}", at.display(), work.join("logs").display());
+    eprintln!("{SCRIPT}: the quote is in {} (land's `smoke`); the logs are in {}", at.display(), work.join("logs").display());
     exit(if ok { 0 } else { 1 })
 }
 
@@ -1196,5 +1220,8 @@ mod tests {
         assert_eq!(std::fs::read(dst_tc.join(&id_hex)).expect("read dst manifest"), &manifest[..]);
         assert_eq!(std::fs::read(dst_tc.join(&pack_hex)).expect("read dst pack"), b"pack");
         assert!(!dst_tc.join("unrelated-stale-pack").exists());
+
+        std::fs::write(src_tc.join(&id_hex), b"bad").expect("damage fixture manifest");
+        assert!(seed_pinned_toolchain_shelf(&root, &src_tc, &dst_tc).is_err());
     }
 }

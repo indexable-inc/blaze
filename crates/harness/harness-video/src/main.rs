@@ -19,7 +19,7 @@
 //!
 //! A driver over Metal, VideoToolbox and AVFoundation, entered through bstd (`run_with_heap`: its arguments, its standard
 //! error and the process heap are grants `main` hands down; every collection here is in that heap). PNGs are bstd's
-//! (`bstd::image::encode`). The files it writes (the wav, the pngs, the old mp4's removal) go through `main`'s `Fs` grant
+//! (`bstd::image::encode`). The wav, pngs and publication of the completed mp4 go through `main`'s `Fs` grant
 //! ([`place`]: an absolute path's directory as a second tree, `Fs::home`; a relative one beneath where the command
 //! started), and the encoder's waits through its `Clock` grant. Left on std: the scene's directory, a `std::path` the
 //! painter takes (`Painter::media`, harness-native-render's), and the mp4's path, which AVAssetWriter takes as a URL.
@@ -45,7 +45,7 @@ use bstd::clock::Clock as HostClock;
 #[cfg(target_os = "macos")]
 use bstd::entry::{Exit, Os, Status};
 #[cfg(target_os = "macos")]
-use bstd::fs::{Content, Dir, Fs, FsError, HomeError, ReadWrite, Unsynced};
+use bstd::fs::{Content, Dir, Fs, FsError, HomeError, ReadWrite, RemoveAllOpts, TempDirError, Unsynced, WalkError, WalkLimits};
 #[cfg(target_os = "macos")]
 use bstd::path::PathError;
 #[cfg(target_os = "macos")]
@@ -108,8 +108,7 @@ type Text = OwnString<Alloc<'static>>;
 enum VideoError<'a> {
     /// The arguments are none of the four forms.
     Usage,
-    /// AT or EVERY is not a number.
-    NotANumber { arg: &'a str },
+    BadTime { arg: &'a str },
     /// The app's scene world, a scene or the painter refused; harness-native and harness-native-render say why in
     /// text today (their errors become this variant's type when those crates type them).
     App { why: std::string::String },
@@ -129,8 +128,9 @@ enum VideoError<'a> {
     /// The glyph atlas overflowed: the frame would miss glyphs.
     AtlasOverflow { frame: u32, time: f32 },
     NoSoundtrack { scene: &'a str },
-    /// A file (the wav, a png, the old mp4's removal) could not be written at `path`.
+    /// A file could not be written at `path`.
     Write { path: Text, why: WriteWhy },
+    Cleanup { out: &'a str, failed: Option<Text>, why: WalkError<core::convert::Infallible> },
     Png { path: Text, why: ImageError },
     NoMetal,
     /// The renderer could not be made on the device: a shader, a brand mark or a Metal object.
@@ -151,7 +151,7 @@ impl Show for VideoError<'_> {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         match self {
             VideoError::Usage => _ = out.str(USAGE),
-            VideoError::NotANumber { arg } => _ = out.debug(*arg).str(": not a number; ").str(USAGE),
+            VideoError::BadTime { arg } => _ = out.debug(*arg).str(": expected finite seconds, AT >= 0 or EVERY > 0"),
             VideoError::App { why } => _ = out.str(why),
             VideoError::NoVideo { scene } => {
                 out.str(scene).str(": no entity has a Video (the root node of the frame carries one)");
@@ -161,11 +161,11 @@ impl Show for VideoError<'_> {
                 out.str("); a scene is one video");
             }
             VideoError::BadVideo { scene, video } => {
-                out.str(scene).str(": Video ").debug(video).str(": width, height, fps, seconds and scale must all be above 0");
+                out.str(scene).str(": Video ").debug(video).str(": expected finite positive values and a representable frame clock");
             }
             VideoError::OddPixels { scene, video, pw, ph } => {
                 out.str(scene).str(": Video ").debug(video).str(" is ").float(*pw).byte(b'x').float(*ph);
-                out.str(" pixels; 4:2:0 needs whole, even sides");
+                out.str(" pixels; 4:2:0 needs positive, even sides that fit the encoder's signed dimensions");
             }
             VideoError::BadSound { path, at, dur, freq, amp, pos } => {
                 out.show(path).str(": sound at ").float(*at).str(" for ").float(*dur).str(" s, ").float(*freq);
@@ -186,6 +186,13 @@ impl Show for VideoError<'_> {
             }
             VideoError::NoSoundtrack { scene } => _ = out.str(scene).str(": no BlazeMark and no Sound, so no soundtrack"),
             VideoError::Write { path, why } => _ = out.show(path).str(": ").show(why),
+            VideoError::Cleanup { out: path, failed, why } => {
+                match failed {
+                    Some(error) => _ = out.show(error),
+                    None => _ = out.str(path).str(" was published"),
+                }
+                out.str(", but removing the staging directory failed: ").put_display(why);
+            }
             VideoError::Png { path, why } => _ = out.show(path).str(": ").put_display(why),
             VideoError::NoMetal => _ = out.str("no Metal device"),
             VideoError::Renderer(e) => _ = out.show(e),
@@ -231,8 +238,6 @@ impl Stage {
         harness_native_ui_input::install(w);
         harness_native_ui_motion::install(w);
         harness_native_ui_draw::install(w);
-        // The inline components' labels, for the typesetter (which reads no world).
-        harness_native_render::inline::install(w);
         let mut videos = OwnVec::new_in(alloc);
         world.new_query::<&Video>().each_entity(|e, v| videos.push((blaze_text::text_in(alloc, |o| o.show(&e.path())), (*e.id(), *v))));
         let (root, video) = match videos.as_slice() {
@@ -246,11 +251,16 @@ impl Stage {
                 return Err(VideoError::ManyVideos { scene, paths });
             }
         };
-        if !(video.width > 0.0 && video.height > 0.0 && video.fps > 0.0 && video.seconds > 0.0 && video.scale > 0.0) {
+        let values = [video.width, video.height, video.fps, video.seconds, video.scale];
+        let timescale = (f64::from(video.fps) * 1000.0).round();
+        if values.iter().any(|&x| !x.is_finite() || x <= 0.0)
+            || !(1.0..=f64::from(i32::MAX)).contains(&timescale)
+            || (video.seconds * video.fps).round() >= u32::MAX as f32
+        {
             return Err(VideoError::BadVideo { scene, video });
         }
         let (pw, ph) = (video.width * video.scale, video.height * video.scale);
-        if pw.fract() != 0.0 || ph.fract() != 0.0 || pw as u32 % 2 != 0 || ph as u32 % 2 != 0 {
+        if [pw, ph].iter().any(|&x| x < 2.0 || x >= i32::MAX as f32 || x.fract() != 0.0 || x as u32 % 2 != 0) {
             return Err(VideoError::OddPixels { scene, video, pw, ph });
         }
         let mut painter = Painter::new(PainterOpts {
@@ -367,7 +377,7 @@ impl Stage {
                 time,
                 dark: 1.0,
                 live: sc,
-                textfx: [1.0, 0.0],
+                textfx: [hdr::HEADROOM, 0.0],
                 tune: [0.82, 1.12, 1.0, 0.0],
                 slug: [0.0, 1.0, 1.0, 0.0],
                 place: [0.0; 4],
@@ -409,12 +419,15 @@ enum Want<'a> {
 
 #[cfg(target_os = "macos")]
 fn parse<'a>(args: &[&'a str]) -> Result<(&'a str, Want<'a>), VideoError<'a>> {
-    let num = |s: &'a str| s.parse::<f32>().map_err(|_| VideoError::NotANumber { arg: s });
+    let seconds = |arg: &'a str, zero_allowed: bool| match arg.parse::<f32>() {
+        Ok(t) if t.is_finite() && (t > 0.0 || (zero_allowed && t == 0.0)) => Ok(t),
+        Ok(_) | Err(_) => Err(VideoError::BadTime { arg }),
+    };
     match *args {
         [scene, out] if out.ends_with(".mp4") => Ok((scene, Want::Video(out))),
         [scene, out] if out.ends_with(".wav") => Ok((scene, Want::Audio(out))),
-        [scene, out, at] if out.ends_with(".png") => Ok((scene, Want::Still(out, num(at)?))),
-        [scene, out, every] if out.ends_with('/') => Ok((scene, Want::Sheet(out, num(every)?))),
+        [scene, out, at] if out.ends_with(".png") => Ok((scene, Want::Still(out, seconds(at, true)?))),
+        [scene, out, every] if out.ends_with('/') => Ok((scene, Want::Sheet(out, seconds(every, false)?))),
         _ => Err(VideoError::Usage),
     }
 }
@@ -438,6 +451,7 @@ enum WriteWhy {
     Path(PathError),
     /// The absolute directory could not be opened as a second tree.
     Home(HomeError),
+    Stage(TempDirError),
     Fs(FsError),
 }
 
@@ -449,6 +463,7 @@ impl Show for WriteWhy {
             WriteWhy::AtRoot => _ = out.str("a file directly in / cannot be written (bstd's Fs opens no tree at the root)"),
             WriteWhy::Path(e) => _ = out.put_display(e),
             WriteWhy::Home(e) => _ = out.put_display(e),
+            WriteWhy::Stage(e) => _ = out.show(e),
             WriteWhy::Fs(e) => _ = out.put_display(e),
         }
     }
@@ -496,12 +511,35 @@ fn write_file(cx: &Cx, fs: &Fs, raw: &str, bytes: &[u8], alloc: Alloc<'static>) 
     Ok(())
 }
 
-/// The file at `raw` gone, when it is there (AVAssetWriter refuses to write over one).
+/// AVAssetWriter needs an absent file. Keep its output in a fresh sibling directory until
+/// the writer has closed it, then replace the destination in one rename on the same volume.
 #[cfg(target_os = "macos")]
-fn remove_file(cx: &Cx, fs: &Fs, raw: &str, alloc: Alloc<'static>) -> Result<(), VideoError<'static>> {
-    let fail = |why| VideoError::Write { path: OwnString::from_str_in(raw, alloc), why };
-    let Place { dir, leaf } = place(cx, fs, raw).map_err(fail)?;
-    dir.remove_unsynced(cx, &leaf, Unsynced::No).map_err(|e| fail(WriteWhy::Fs(e)))
+fn publish_movie<'a>(
+    cx: &Cx,
+    fs: &Fs,
+    out: &'a str,
+    alloc: Alloc<'static>,
+    encode: impl FnOnce(&str) -> Result<f32, VideoError<'a>>,
+) -> Result<f32, VideoError<'a>> {
+    let fail = |why| VideoError::Write { path: OwnString::from_str_in(out, alloc), why };
+    let Place { dir, leaf } = place(cx, fs, out).map_err(fail)?;
+    let temp = dir.temp_dir(cx, "harness-video", Unsynced::No).map_err(|e| fail(WriteWhy::Stage(e)))?;
+    let staged = temp.path().join(&leaf);
+    // Preserve the same absolute or working-directory-relative prefix that place opened.
+    let prefix = &out[..out.len() - leaf.as_str().len()];
+    let host = blaze_text::text_in(alloc, |o| o.str(prefix).str(staged.as_str()));
+    let result = encode(host.as_str()).and_then(|peak| {
+        dir.rename_replacing_unsynced(cx, &staged, &leaf, Unsynced::No).map_err(|e| fail(WriteWhy::Fs(e)))?;
+        Ok(peak)
+    });
+    let limits = WalkLimits { folders: 1, entries: 2, depth: 1 };
+    match temp.finish(cx, RemoveAllOpts { limits, frame: cx.frame() }) {
+        Ok(_) => result,
+        Err(why) => {
+            let failed = result.err().map(|e| blaze_text::text_in(alloc, |o| o.show(&e)));
+            Err(VideoError::Cleanup { out, failed, why })
+        }
+    }
 }
 
 /// `px` (RGBA8, `w x h`) as a PNG at `path`, encoded by bstd in `alloc`.
@@ -601,85 +639,90 @@ fn video<'a>(cx: &Cx, args: &[&'a str], grants: Grants<'_>, alloc: Alloc<'static
         say(&|o| _ = o.str("harness-video: wrote ").str(path).str(" (").float(v.seconds).str(" s at ").int(SR).str(" Hz)"))?;
         return Ok(());
     }
+    let total = (v.seconds * v.fps).round() as u32;
+    let end = total.checked_sub(1).ok_or(VideoError::NoFrames)?;
     let (pw, ph) = stage.pixels();
     let mut renderer = Renderer::compiled(objc2_metal::MTLCreateSystemDefaultDevice().ok_or(VideoError::NoMetal)?, alloc)
         .map_err(VideoError::Renderer)?;
     let tex = renderer.offscreen(pw as usize, ph as usize);
-    let total = (v.seconds * v.fps).round() as u32;
     let dt = 1.0 / v.fps;
     // Which frames to write: every one, one, or one every so often. Every frame before the last wanted one is stepped,
     // so springs and transitions are where they would be in the video.
-    let mut wanted = OwnVec::new_in(alloc);
-    match want {
-        Want::Video(_) => {
-            for i in 0..total {
-                wanted.push(i);
-            }
-        }
+    let (first, step) = match want {
+        Want::Video(_) => (0, 1),
         Want::Audio(_) => unreachable!("written above"),
-        Want::Still(_, at) => wanted.push(((at * v.fps).round() as u32).min(total.saturating_sub(1))),
-        Want::Sheet(_, every) => {
-            let step = ((every * v.fps).round() as u32).max(1);
-            for i in (0..total).step_by(step as usize) {
-                wanted.push(i);
-            }
-        }
-    }
-    let last = *wanted.last().ok_or(VideoError::NoFrames)?;
-    let mut encoder = match want {
-        Want::Video(out) => {
-            let sound = stage.sound(SR)?.map(|s| (SR, s));
-            remove_file(cx, fs, out, alloc)?;
-            Some(encode::Encoder::new(renderer.device(), out, (pw, ph), v.fps, sound, clock).map_err(|error| VideoError::Encode { out, error })?)
-        }
-        Want::Still(_, _) | Want::Sheet(_, _) | Want::Audio(_) => None,
+        Want::Still(_, at) => (((at * v.fps).round() as u32).min(end), total),
+        Want::Sheet(_, every) => (0, ((every * v.fps).round() as u32).max(1)),
     };
-    // A sheet's directory is made by its first png (`place`).
-    let hdr = match want {
-        Want::Video(_) => Some(hdr::P010::new(renderer.device(), pw, ph).map_err(VideoError::Hdr)?),
-        Want::Still(_, _) | Want::Sheet(_, _) | Want::Audio(_) => None,
+    let count = (end - first) / step + 1;
+    let last = first + (count - 1) * step;
+    let mut render = |destination: Option<(&'a str, &str, HostClock)>| -> Result<f32, VideoError<'a>> {
+        let mut movie = match destination {
+            Some((out, staged, clock)) => {
+                let sound = stage.sound(SR)?.map(|s| (SR, s));
+                let hdr = hdr::P010::new(renderer.device(), pw, ph).map_err(VideoError::Hdr)?;
+                let encoder = encode::Encoder::new(renderer.device(), staged, (pw, ph), v.fps, sound, clock)
+                    .map_err(|error| VideoError::Encode { out, error })?;
+                Some((out, encoder, hdr))
+            }
+            None => None,
+        };
+        for i in 0..=last {
+            // Drain temporary Metal and Foundation objects before advancing to the next frame.
+            objc2::rc::autoreleasepool(|_| -> Result<(), VideoError<'a>> {
+                let r = &renderer;
+                let draw = stage.frame(i, if i == 0 { 0.0 } else { dt }, &mut |x, y, gw, gh, b| r.upload_atlas(x, y, gw, gh, b))?;
+                if i < first || (i - first) % step != 0 {
+                    return Ok(());
+                }
+                renderer.render(&draw, Dest::Texture(tex.clone())).map_err(VideoError::Renderer)?;
+                if let Some((out, enc, hdr)) = movie.as_mut() {
+                    let out = *out;
+                    let encoding = |error| VideoError::Encode { out, error };
+                    let target = enc.target().map_err(encoding)?;
+                    hdr.convert(&tex, &target.luma, &target.chroma).map_err(VideoError::Hdr)?;
+                    enc.encode(cx, target, i).map_err(encoding)?;
+                    if i % 60 == 0 {
+                        say(&|o| _ = o.str("harness-video: frame ").int(i).byte(b'/').int(total))?;
+                    }
+                    return Ok(());
+                }
+                let mut px = renderer.read(&tex);
+                opaque(&mut px);
+                match want {
+                    Want::Video(_) => unreachable!("encoded above"),
+                    Want::Still(path, _) => write_png(cx, fs, OwnString::from_str_in(path, alloc), &px, (pw, ph), alloc)?,
+                    Want::Sheet(dir, _) => {
+                        // Keep sub-millisecond samples distinct and avoid saturating long timelines.
+                        let ms = f64::from(i) * 1000.0 / f64::from(v.fps);
+                        let path = blaze_text::text_in(alloc, |o| {
+                            o.str(dir);
+                            if f64::from(step) * 1000.0 < f64::from(v.fps) {
+                                let ns = (ms * 1_000_000.0).round() as u64;
+                                o.int_zeros(ns / 1_000_000, 5).byte(b'.').int_zeros(ns % 1_000_000, 6);
+                            } else {
+                                o.int_zeros(ms.round() as u64, 5);
+                            }
+                            o.str(".png")
+                        });
+                        write_png(cx, fs, path, &px, (pw, ph), alloc)?;
+                    }
+                    Want::Audio(_) => unreachable!("written above"),
+                }
+                Ok(())
+            })?;
+        }
+        if let Some((out, enc, hdr)) = movie {
+            enc.finish(cx).map_err(|error| VideoError::Encode { out, error })?;
+            Ok(hdr.peak_nits())
+        } else {
+            Ok(0.0)
+        }
     };
-    let mut next = wanted.iter().peekable();
-    for i in 0..=last {
-        // Drain temporary Metal and Foundation objects before advancing to the next frame.
-        objc2::rc::autoreleasepool(|_| -> Result<(), VideoError<'a>> {
-            let r = &renderer;
-            let draw = stage.frame(i, if i == 0 { 0.0 } else { dt }, &mut |x, y, gw, gh, b| r.upload_atlas(x, y, gw, gh, b))?;
-            if next.peek() != Some(&&i) {
-                return Ok(());
-            }
-            next.next();
-            renderer.render(&draw, Dest::Texture(tex.clone()));
-            if let (Some(enc), Want::Video(out)) = (encoder.as_mut(), want) {
-                let encoding = |error| VideoError::Encode { out, error };
-                let target = enc.target().map_err(encoding)?;
-                hdr.as_ref().ok_or(VideoError::NoFrames)?.convert(&tex, &target.luma, &target.chroma).map_err(VideoError::Hdr)?;
-                enc.encode(cx, target, i).map_err(encoding)?;
-                if i % 60 == 0 {
-                    say(&|o| _ = o.str("harness-video: frame ").int(i).byte(b'/').int(total))?;
-                }
-                return Ok(());
-            }
-            let mut px = renderer.read(&tex);
-            opaque(&mut px);
-            match want {
-                Want::Video(_) => unreachable!("encoded above"),
-                Want::Still(path, _) => write_png(cx, fs, OwnString::from_str_in(path, alloc), &px, (pw, ph), alloc)?,
-                Want::Sheet(dir, _) => {
-                    let ms = (i as f32 / v.fps * 1000.0).round() as u32;
-                    let sep = if dir.ends_with('/') { "" } else { "/" };
-                    let path = blaze_text::text_in(alloc, |o| o.str(dir).str(sep).int_zeros(ms, 5).str(".png"));
-                    write_png(cx, fs, path, &px, (pw, ph), alloc)?;
-                }
-                Want::Audio(_) => unreachable!("written above"),
-            }
-            Ok(())
-        })?;
-    }
-    if let (Some(enc), Want::Video(out)) = (encoder, want) {
-        enc.finish(cx).map_err(|error| VideoError::Encode { out, error })?;
-    }
-    let peak = hdr.as_ref().map_or(0.0, hdr::P010::peak_nits);
+    let peak = match want {
+        Want::Video(out) => publish_movie(cx, fs, out, alloc, |staged| render(Some((out, staged, clock))))?,
+        Want::Still(_, _) | Want::Sheet(_, _) | Want::Audio(_) => render(None)?,
+    };
     say(&|o| {
         o.str("harness-video: wrote ");
         match want {
@@ -687,8 +730,8 @@ fn video<'a>(cx: &Cx, args: &[&'a str], grants: Grants<'_>, alloc: Alloc<'static
                 o.str(p).str(" (").int(total).str(" frames, ").int(pw).byte(b'x').int(ph).str(" at ").float(v.fps);
                 o.str(" fps, HDR10, brightest pixel ").float_fixed(peak, 0).str(" nits)");
             }
-            Want::Still(p, at) => _ = o.str(p).str(" (at ").float(at).str(" s)"),
-            Want::Sheet(d, _) => _ = o.str(d).str(" (").int(wanted.len()).str(" frames)"),
+            Want::Still(p, _) => _ = o.str(p).str(" (at ").float(first as f32 / v.fps).str(" s)"),
+            Want::Sheet(d, _) => _ = o.str(d).str(" (").int(count).str(" frames)"),
             Want::Audio(_) => unreachable!("written above"),
         }
     })?;

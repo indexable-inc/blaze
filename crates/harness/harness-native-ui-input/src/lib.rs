@@ -34,14 +34,13 @@ use harness_native_ui_layout_api::{
     NoScroller, ScrollAxis, ScrollExtent, ScrollState, Scroller, ScrollerGrip, ScrollerPart, ScrollerState, axis_bit, scroller_axis,
 };
 use harness_native_ui_motion_api::{Leaving, Motion};
-use harness_native_ui_node_api::{Clip, Hidden, Hosted, Laid, Layer, Level, Node, Offscreen, Z};
+use harness_native_ui_node_api::{Clip, Hidden, Hosted, Laid, Layer, Level, Node, Offscreen, Windowed, Z};
 use harness_native_ui_spring_api::{Spring, Tune};
 
 struct Hit {
     id: u64,
+    /// Hit box after clipping to its ancestors.
     laid: Laid,
-    /// Where its `Clip` ancestors let it be hit (their rects intersected); None: nowhere clips it.
-    clip: Option<Laid>,
     /// Paint order: bigger is on top.
     key: (Level, f32, u32, u64),
     pressable: bool,
@@ -71,31 +70,24 @@ pub fn install(world: WorldRef<'_>) {
         // A view going out on its Transition (an overlay closing, a row folding away) still draws but takes no pointer; one
         // layout left out (Hidden: a ViewThatFits variant, a scroller's part while it is hidden) takes none either.
         let mut leaving = e.has(Leaving::id()) || e.has(Hidden::id());
-        // The highest Layer on it or around it: a node inside a lifted float (a popover's row) is hit in the float's stack.
-        let mut level = e.try_cloned::<&Layer>().map(|l| l.level);
         while let Some(p) = root.parent().filter(|p| p.has(Node::id())) {
             depth += 1;
             root = p;
-            if let Some(l) = p.try_cloned::<&Layer>() {
-                level = level.max(Some(l.level));
-            }
             leaving |= p.has(Leaving::id()) || p.has(Hidden::id());
             if cursor.is_none() {
                 cursor = p.try_cloned::<&Cursor>().map(|c| c.shape);
             }
         }
-        let clip = cut(e);
         if leaving || root.has(Offscreen::id()) || root.has(Hosted::id()) {
             return;
         }
-        let level = level.unwrap_or_default();
+        let (level, clip) = reach(e);
         let z = e.try_cloned::<&Z>().map_or(0.0, |z| z.z);
         // A HitBox narrows it to its part of its rectangle.
         let laid = e.try_cloned::<&HitBox>().map_or(*laid, |b| Laid { x: laid.x + b.x, y: laid.y + b.y, w: b.w, h: b.h });
         sink.borrow_mut().push(Hit {
             id: *e.id(),
-            laid,
-            clip,
+            laid: laid.within(clip),
             key: (level, z, depth, *e.id()),
             pressable: e.has(Pressable::id()),
             focusable: e.has(Focusable::id()),
@@ -114,7 +106,7 @@ pub fn install(world: WorldRef<'_>) {
         let top = hits
             .iter()
             .rev()
-            .find(|h| h.laid.contains(p.x, p.y) && h.clip.is_none_or(|c| c.contains(p.x, p.y)))
+            .find(|h| hits_point(h.laid, p.x, p.y))
             .map(|h| Top { id: h.id, pressable: h.pressable, focusable: h.focusable, cursor: h.cursor.unwrap_or_default() });
         let any = !hits.is_empty();
         hits.clear();
@@ -153,9 +145,8 @@ fn scroller(e: EntityView<'_>, w: WorldRef<'_>, c: Scroller, s: ScrollState, l: 
     let geom = |a: ScrollAxis| scroller_axis(&c, laid, ext, at, st.wide(a), a);
     // What is on top is this scroll or inside it (or nothing), and the pointer is inside every clip around it.
     let ours = top.is_none_or(|t| core::iter::successors(Some(w.entity_from_id(t)), |n| n.parent()).any(|n| n.id() == e.id()));
-    let seen = clipped(e, l);
     g.near = 0;
-    if ours && seen.contains(p.x, p.y) {
+    if ours && hits_point(l.within(reach(e).1), p.x, p.y) {
         for a in axes {
             let edge = match a {
                 ScrollAxis::Y => p.x >= l.x + l.w - c.grab,
@@ -227,39 +218,36 @@ fn scroller(e: EntityView<'_>, w: WorldRef<'_>, c: Scroller, s: ScrollState, l: 
     }
 }
 
-/// `a` within `b`.
-fn within(a: Laid, b: Laid) -> Laid {
-    let (x, y) = (a.x.max(b.x), a.y.max(b.y));
-    Laid { x, y, w: ((a.x + a.w).min(b.x + b.w) - x).max(0.0), h: ((a.y + a.h).min(b.y + b.h) - y).max(0.0) }
-}
-
-/// Where the clips around `e` let the pointer reach it (their rects intersected), as the draw pass cuts it: from its root
-/// down, every `Clip` ancestor cuts it, except that a node a `Layer` lifts above its tree's level (a float) starts again
-/// uncut, so a popover opened in a scroll is hit where it draws. None: nothing cuts it.
-fn cut(e: EntityView<'_>) -> Option<Laid> {
-    reach(e).1
-}
-
-/// The level node `e` is drawn at and the clip that cuts it ([`cut`]).
+/// The draw level and inherited clip. Lifted layers and child windows escape enclosing clips.
 fn reach(e: EntityView<'_>) -> (Level, Option<Laid>) {
     let own = e.try_cloned::<&Layer>().map(|l| l.level);
     let Some(p) = e.parent().filter(|p| p.has(Node::id())) else { return (own.unwrap_or_default(), None) };
     let (level, above) = reach(p);
-    match own {
-        Some(l) if l > level => (l, None),
-        Some(_) | None => {
-            let mine = match (p.has(Clip::id()), p.try_cloned::<&Laid>()) {
-                (true, Some(c)) => Some(above.map_or(c, |a| within(a, c))),
-                (false, _) | (true, None) => above,
-            };
-            (level, mine)
-        }
+    let current = level.max(own.unwrap_or_default());
+    if current > level || e.has(Windowed::id()) {
+        return (current, None);
     }
+    let clip = if p.has(Clip::id()) {
+        p.try_cloned::<&Laid>().map_or(above, |c| Some(c.within(above)))
+    } else {
+        above
+    };
+    (level, clip)
 }
 
-/// `l` cut to every `Clip` around `e` ([`cut`]): where the pointer can reach it.
-fn clipped(e: EntityView<'_>, l: Laid) -> Laid {
-    cut(e).map_or(l, |c| within(l, c))
+/// An empty intersection has no hit area even on its inclusive boundary.
+fn hits_point(area: Laid, x: f32, y: f32) -> bool {
+    area.w > 0.0 && area.h > 0.0 && area.contains(x, y)
+}
+
+#[test]
+fn disjoint_clips_have_no_hit_edge() {
+    let node = Laid { x: 0.0, y: 0.0, w: 10.0, h: 10.0 };
+    let clip = Laid { x: 12.0, ..node };
+    assert!(!hits_point(node.within(Some(clip)), 12.0, 5.0));
+    let invalid = Laid { x: f32::NAN, ..node };
+    assert!(!hits_point(invalid.within(Some(clip)), 15.0, 5.0));
+    assert!(hits_point(node.within(None), 10.0, 5.0));
 }
 
 /// Resolve the pointer's shape from `over` (the topmost hit's) and the press that may hold one, into `PointerShape` when it

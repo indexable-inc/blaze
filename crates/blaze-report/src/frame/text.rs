@@ -585,11 +585,7 @@ impl<'o, 'a> Pen<'o, 'a> {
     fn decorated(&mut self, style: Style, text: &str) {
         for part in chunks(text) {
             if part.starts_with('\x1b') {
-                if self.colour()
-                    && part.strip_prefix("\x1b[").and_then(|p| p.strip_suffix('m')).is_some_and(|params| {
-                        params.bytes().all(|b| b.is_ascii_digit() || matches!(b, b';' | b':'))
-                    })
-                {
+                if self.colour() && is_sgr(part) {
                     self.style(style);
                     self.out.str(part);
                 }
@@ -625,9 +621,24 @@ impl<'o, 'a> Pen<'o, 'a> {
     }
 }
 
+/// Percent-encode one OSC 8 component byte. Template punctuation and path
+/// punctuation have different meanings, but controls must never pass through.
+pub(crate) fn encoded(byte: u8, keep: &[u8], mut emit: impl FnMut(char)) {
+    if byte.is_ascii_alphanumeric() || keep.contains(&byte) {
+        emit(char::from(byte));
+    } else {
+        let [high, low] = blaze_hex::byte_upper(byte);
+        emit('%');
+        emit(char::from(high));
+        emit(char::from(low));
+    }
+}
+
+pub(crate) const PATH_PUNCTUATION: &[u8] = b"/-._~:";
+
 /// Split an already-rendered line into text and terminal controls. CSI ends at its final
 /// byte, OSC at the first BEL or ST. An unterminated sequence consumes the rest.
-fn chunks(mut text: &str) -> impl Iterator<Item = &str> {
+pub(crate) fn chunks(mut text: &str) -> impl Iterator<Item = &str> {
     core::iter::from_fn(move || {
         if text.is_empty() {
             return None;
@@ -650,6 +661,12 @@ fn chunks(mut text: &str) -> impl Iterator<Item = &str> {
         let (chunk, rest) = text.split_at(len);
         text = rest;
         Some(chunk)
+    })
+}
+
+pub(crate) fn is_sgr(part: &str) -> bool {
+    part.strip_prefix("\x1b[").and_then(|p| p.strip_suffix('m')).is_some_and(|params| {
+        params.bytes().all(|b| b.is_ascii_digit() || matches!(b, b';' | b':'))
     })
 }
 

@@ -54,7 +54,7 @@ use blaze_script::{
     finding::{self, Finding},
     input::{self, Fields, Input, InputError},
     ratchet::{self, Hit, Policy, Run, Tests, Workspaces},
-    toml, universal_newlines,
+    toml,
 };
 
 const SCRIPT: &str = "dups";
@@ -136,51 +136,19 @@ fn module_files(parts: &[String], name: &str) -> Vec<String> {
     vec![format!("{prefix}{name}.rs"), format!("{prefix}{name}/mod.rs")]
 }
 
-fn walk_rs_files(dir: &Path, prefix: &mut Vec<String>, out: &mut Vec<Vec<String>>) {
-    let entries = fs::read_dir(dir).unwrap_or_else(|e| fail(SCRIPT, &format!("{}: {e}", dir.display())));
-    let mut names: Vec<String> = entries
-        .map(|it| {
-            let entry = it.unwrap_or_else(|e| fail(SCRIPT, &format!("{}: {e}", dir.display())));
-            entry.file_name().into_string().unwrap_or_else(|bad| fail(SCRIPT, &format!("{}: non-UTF-8 entry {bad:?}", dir.display())))
-        })
-        .collect();
-    names.sort();
-    for name in names {
-        if name == "target" || name == ".git" {
-            continue;
-        }
-        let path = dir.join(&name);
-        let meta = fs::symlink_metadata(&path).unwrap_or_else(|e| fail(SCRIPT, &format!("{}: {e}", path.display())));
-        if meta.file_type().is_symlink() {
-            continue;
-        }
-        if meta.is_dir() {
-            if TEST_DIRS.contains(&name.as_str()) || name == "examples" || name == "generated" {
-                continue;
-            }
-            prefix.push(name);
-            walk_rs_files(&path, prefix, out);
-            prefix.pop();
-        } else if name.ends_with(".rs") {
-            if name == "generated.rs" || name.ends_with("_generated.rs") || name.ends_with(".gen.rs") {
-                continue;
-            }
-            let mut p = prefix.clone();
-            p.push(name);
-            out.push(p);
-        }
-    }
-}
+#[path = "thirdparty/walk.rs"]
+mod walk;
+#[path = "thirdparty/checkout.rs"]
+mod checkout;
 
 fn collect_sources(root: &Path, tests: &Tests) -> Vec<SourceFile> {
-    let top = root.join("crates");
-    if !top.is_dir() {
-        fail(SCRIPT, &format!("directory {} does not exist", top.display()));
-    }
     let members = Workspaces::load(SCRIPT, root);
-    let mut all_paths = Vec::new();
-    walk_rs_files(&top, &mut vec!["crates".to_owned()], &mut all_paths);
-    all_paths.sort();
+    let mut all_paths = walk::rust_files(root, |name| {
+        TEST_DIRS.contains(&name) || matches!(name, ".git" | "examples" | "generated")
+    });
+    all_paths.retain(|parts| parts.last().is_some_and(|name| {
+        name != "generated.rs" && !name.ends_with("_generated.rs") && !name.ends_with(".gen.rs")
+    }));
 
     if !members.root.globs.is_empty() || members.apps.as_ref().is_some_and(|a| !a.globs.is_empty()) {
         all_paths.retain(|parts| {
@@ -201,10 +169,8 @@ fn collect_sources(root: &Path, tests: &Tests) -> Vec<SourceFile> {
         let rel = parts.join("/");
         let krate = ratchet::package_of(root, &parts, &mut manifests);
         let full = parts.iter().fold(root.to_path_buf(), |p, s| p.join(s));
-        let Ok(bytes) = fs::read(&full) else {
-            fail(SCRIPT, &format!("{} could not be read", full.display()));
-        };
-        let text = universal_newlines(String::from_utf8_lossy(&bytes).into_owned());
+        let text = blaze_script::read_text_lossy(&full)
+            .unwrap_or_else(|e| fail(SCRIPT, &format!("{}: {e}", full.display())));
         let found = tests.of(&text);
         if is_test_path(&parts) || found.whole {
             test_files.insert(rel.clone());
@@ -741,7 +707,7 @@ fn jank(root: &Path, tests: &Tests, alloc: Alloc<'_>, limit: usize) -> String {
 }
 
 fn main_with(tests: &Tests, args: &Args, alloc: Alloc<'_>) {
-    let root = PathBuf::from(&args.root);
+    let (root, base) = checkout::resolve(SCRIPT, &args.root, args.base.as_deref());
     match args.command.as_str() {
         "jank" => print!("{}", jank(&root, tests, alloc, GIANT_FILE_LOC)),
         "vocab-check" | "vocab-write" => {
@@ -764,7 +730,7 @@ fn main_with(tests: &Tests, args: &Args, alloc: Alloc<'_>) {
                 header: VOCAB_RATCHET_HEADER,
                 root: &root,
                 write: args.command == "vocab-write",
-                base: args.base.as_deref(),
+                base: base.as_deref(),
                 summary: &summary,
             };
             ratchet::write_or_check(
@@ -794,7 +760,7 @@ fn main_with(tests: &Tests, args: &Args, alloc: Alloc<'_>) {
                 header: RATCHET_HEADER,
                 root: &root,
                 write: args.command == "write",
-                base: args.base.as_deref(),
+                base: base.as_deref(),
                 summary: &summary,
             };
             ratchet::write_or_check(

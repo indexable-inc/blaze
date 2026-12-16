@@ -268,15 +268,10 @@ impl Grid {
         let primary = self.faces[usize::from(style)];
         let emoji = crate::text::emoji_presentation(text);
         let mut chars = text.chars();
-        let single = match (chars.next(), chars.next()) {
-            (Some(c), None) => Some(c),
-            _ => None,
-        };
+        let single = chars.next().filter(|_| chars.next().is_none());
         let p = if !emoji && fonts.covers(primary, text) {
             Pick::Primary
-        } else if let (Some(n), Some(c), false) = (self.nerd, single, emoji)
-            && fonts.covers(n, text)
-        {
+        } else if let Some((n, c)) = self.nerd.zip(single).filter(|&(n, _)| !emoji && fonts.covers(n, text)) {
             Pick::Nerd(n, crate::text::nerd_rules::nerd(u32::from(c)).unwrap_or(Constraint::FIT))
         } else if let Some(e) = self.emoji.filter(|&e| emoji && fonts.covers(e, text)) {
             Pick::Emoji(e)
@@ -284,7 +279,7 @@ impl Grid {
             match fonts.fallback_font(primary, text) {
                 Some(f) if fonts.is_colour(f) => Pick::Emoji(f),
                 Some(f) if f != primary => Pick::Fallback(f),
-                _ => Pick::Primary,
+                Some(_) | None => Pick::Primary,
             }
         };
         if self.picks.len() > 16384 {
@@ -379,10 +374,7 @@ impl Cell {
     /// A box-drawing, block, braille, sextant or powerline character, drawn as a GPU sprite ([`crate::boxdraw`]).
     fn procedural(&self) -> Option<crate::boxdraw::Shape> {
         let mut chars = self.text.chars();
-        match (chars.next(), chars.next()) {
-            (Some(k), None) => crate::boxdraw::shape(k),
-            _ => None,
-        }
+        chars.next().filter(|_| chars.next().is_none()).and_then(crate::boxdraw::shape)
     }
 }
 
@@ -478,7 +470,7 @@ pub fn draw(
     let marked = p.marked.filter(|m| !m.is_empty() && p.scroll == 0);
     // The cells the marked (IME) text covers: the grid's own glyphs there give way to it.
     let marked_span =
-        marked.map(|m| (cursor.0, cursor.1, cursor.1.saturating_add(columns(m) as u16)));
+        marked.map(|m| (cursor.0, cursor.1, cursor.1.saturating_add(u16::try_from(columns(m)).unwrap_or(u16::MAX))));
     let in_marked =
         |r: u16, c: u16| marked_span.is_some_and(|(mr, a, b)| mr == r && (a..b).contains(&c));
     let show_cursor = snap.cursor_shown && p.scroll == 0 && marked.is_none();
@@ -500,7 +492,7 @@ pub fn draw(
     let ink_at = |cell: &Cell, r: u16, c: u16| {
         let mut ink = match theme.select_fg {
             Some(f) if p.sel.is_some_and(|s| s.holds(i64::from(r) - p.scroll as i64, c)) => f,
-            _ => cell.fg,
+            Some(_) | None => cell.fg,
         };
         if cell.dim {
             ink[3] *= 0.6;
@@ -687,9 +679,7 @@ pub fn draw(
         d.panel(rect_panel([pt(x), pt(y), pt(w), pt(ch)], theme.bg));
         let font = grid.faces[0];
         let mut cx = x;
-        let mut buf = [0u8; 4];
-        for chr in m.chars() {
-            let t: &str = chr.encode_utf8(&mut buf);
+        for t in bstd::unicode::graphemes(m) {
             let span = cw * columns(t) as i32;
             let glyphs = grid.shaped(fonts, font, &[t]);
             jobs.push(Job::Centred {
@@ -885,6 +875,16 @@ pub struct Mods {
     pub alt: bool,
 }
 
+impl Mods {
+    fn vt(self) -> gkey::Mods {
+        let on = |held: bool, bit: gkey::Mods| if held { bit } else { gkey::Mods::NONE };
+        on(self.shift, gkey::Mods::SHIFT)
+            | on(self.ctrl, gkey::Mods::CTRL)
+            | on(self.alt, gkey::Mods::ALT)
+            | on(self.cmd, gkey::Mods::SUPER)
+    }
+}
+
 /// What input needs of the terminal, read in [`snapshot`] with the cells: its modes (cursor keys, kitty flags, mouse,
 /// bracketed paste, alternate screen), the cursor in the active area, its size and how much history it holds.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -931,14 +931,9 @@ impl Keys {
             .chars()
             .filter(|c| !c.is_control() && !('\u{F700}'..='\u{F8FF}').contains(c))
             .collect();
-        let m = k.mods;
-        let on = |held: bool, bit: gkey::Mods| if held { bit } else { gkey::Mods::NONE };
-        let mods = on(m.shift, gkey::Mods::SHIFT)
-            | on(m.ctrl, gkey::Mods::CTRL)
-            | on(m.alt, gkey::Mods::ALT)
-            | on(m.cmd, gkey::Mods::SUPER);
-        // Shift made the text (A, !): it is consumed, so the kitty protocol sends the text, not a shifted key.
-        let consumed = on(m.shift && !text.is_empty(), gkey::Mods::SHIFT);
+        let mods = k.mods.vt();
+        // Shift made the text (A, !), so kitty sends the text without the consumed modifier.
+        let consumed = if k.mods.shift && !text.is_empty() { gkey::Mods::SHIFT } else { gkey::Mods::NONE };
         let mut opts = gkey::EncodeOpts::new(gkey::Platform::MacOs);
         opts.cursor_key_application = modes.app_cursor;
         opts.keypad_key_application = modes.app_keypad;
@@ -957,7 +952,7 @@ impl Keys {
         };
         // `max_len` is the most `encode` writes (blaze-vt's bound), so the buffer is never full.
         let mut out = vec![0u8; gkey::max_len(&event)];
-        let n = gkey::encode(&event, &opts, &mut out).map_or(0, <[u8]>::len);
+        let n = gkey::encode(&event, &opts, &mut out).expect("blaze-vt exceeded key::max_len").len();
         out.truncate(n);
         out
     }
@@ -1173,75 +1168,46 @@ pub enum Button {
     WheelDown,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MouseAct {
-    Press,
-    Release,
-    Motion,
-}
+pub use harness_vt::mouse::MouseAction as MouseAct;
 
-/// The report a mouse event makes in the program's mouse mode (`CSI ? 1000/1002/1003 h`, encoded per 1006 SGR, 1015
-/// urxvt, 1005 UTF-8 or the X10 default) at cell `(col, row)` of the viewport; empty when that mode does not report it.
+/// Fractional viewport cells map to the same nominal pixels as the daemon's CSI 14/16 t replies.
+/// The VT encoder suppresses repeated motion in a cell only for cell-based protocols.
 #[must_use]
-pub fn mouse(
+pub(crate) fn mouse(
     b: Button,
-    act: MouseAct,
-    col: u16,
-    row: u16,
-    m: Mods,
-    modes: &harness_vt::Modes,
+    action: MouseAct,
+    (x, y): (f32, f32),
+    mods: Mods,
+    input: &Input,
+    reported: &mut Option<(u16, u16)>,
 ) -> Vec<u8> {
-    use harness_vt::{MouseFormat as F, MouseTracking as T};
-    let wheel = matches!(b, Button::WheelUp | Button::WheelDown);
-    let wanted = match (modes.mouse, act) {
-        (T::None, _) => false,
-        (T::X10, a) => a == MouseAct::Press,
-        (_, MouseAct::Press) => true,
-        (_, MouseAct::Release) => !wheel,
-        (T::Button, MouseAct::Motion) => b != Button::None && !wheel,
-        (T::Any, MouseAct::Motion) => !wheel,
-        (T::Normal, MouseAct::Motion) => false,
+    use harness_vt::mouse::{self as vt, MouseButton as B};
+    let button = match b {
+        Button::Left => Some(B::Left),
+        Button::Middle => Some(B::Middle),
+        Button::Right => Some(B::Right),
+        Button::None => None,
+        Button::WheelUp => Some(B::Four),
+        Button::WheelDown => Some(B::Five),
     };
-    if !wanted {
-        return Vec::new();
-    }
-    let mut code: u32 = match b {
-        Button::Left => 0,
-        Button::Middle => 1,
-        Button::Right => 2,
-        Button::None => 3,
-        Button::WheelUp => 64,
-        Button::WheelDown => 65,
+    let (width, height) = harness_vt::CELL_PX;
+    let screen = vt::Pixels {
+        width: width * u32::from(input.size.0),
+        height: height * u32::from(input.size.1),
     };
-    if act == MouseAct::Motion {
-        code += 32;
-    }
-    if modes.mouse != T::X10 {
-        code += 4 * u32::from(m.shift) + 8 * u32::from(m.alt) + 16 * u32::from(m.ctrl);
-    }
-    let (x, y) = (u32::from(col) + 1, u32::from(row) + 1);
-    if matches!(modes.mouse_format, F::Sgr | F::SgrPixels) {
-        return format!("\x1b[<{code};{x};{y}{}", if act == MouseAct::Release { 'm' } else { 'M' })
-            .into_bytes();
-    }
-    // The older formats have no release button: a release is button 3.
-    if act == MouseAct::Release {
-        code = (code & !3) | 3;
-    }
-    match modes.mouse_format {
-        F::Urxvt => format!("\x1b[{};{x};{y}M", code + 32).into_bytes(),
-        F::Utf8 => {
-            let mut s = String::from("\x1b[M");
-            for v in [code + 32, x + 32, y + 32] {
-                s.push(char::from_u32(v.min(2015)).unwrap_or(' '));
-            }
-            s.into_bytes()
-        }
-        _ => {
-            let byte = |v: u32| u8::try_from(v.min(255)).unwrap_or(255);
-            vec![0x1b, b'[', b'M', byte(code + 32), byte(x + 32), byte(y + 32)]
-        }
-    }
+    let opts = vt::MouseOpts {
+        event: input.modes.mouse,
+        format: input.modes.mouse_format,
+        size: vt::Size { screen, cell: vt::Pixels { width, height }, padding: vt::Padding::default() },
+        any_button_pressed: matches!(b, Button::Left | Button::Middle | Button::Right),
+    };
+    let pos = vt::SurfacePos { x: x * width as f32, y: y * height as f32 };
+    let event = vt::MouseEvent { action, button, mods: mods.vt(), pos };
+    let mut last = reported.map(|(x, y)| vt::Cell { x, y });
+    let mut out = [0; vt::MAX_LEN];
+    let bytes = vt::encode(&event, &opts, Some(&mut last), &mut out).expect("blaze-vt exceeded mouse::MAX_LEN");
+    *reported = last.map(|cell| (cell.x, cell.y));
+    bytes.to_vec()
 }
 
 /// Characters that end a word for double-click selection (Ghostty's default `selection-word-chars`).
@@ -1278,77 +1244,21 @@ pub fn word_span(cells: &[&str], col: usize) -> (usize, usize) {
 /// Whether `s` (one grapheme) takes two columns: the East Asian wide and fullwidth ranges and emoji.
 #[must_use]
 pub fn wide_char(s: &str) -> bool {
-    s.chars().next().is_some_and(|c| {
-        matches!(c as u32,
-            0x1100..=0x115F | 0x2E80..=0x303E | 0x3041..=0x33FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xA000..=0xA4CF
-            | 0xAC00..=0xD7A3 | 0xF900..=0xFAFF | 0xFE30..=0xFE4F | 0xFF00..=0xFF60 | 0xFFE0..=0xFFE6
-            | 0x1F300..=0x1F64F | 0x1F900..=0x1F9FF | 0x20000..=0x3FFFD)
-    })
+    columns(s) == 2
 }
 
-/// How many columns `s` takes on the grid.
-#[must_use]
-pub fn columns(s: &str) -> usize {
-    s.chars().map(|c| if wide_char(c.encode_utf8(&mut [0; 4])) { 2 } else { 1 }).sum()
-}
+pub use bstd::unicode::str_width as columns;
 
-/// The text of the selection from screen row/column `s` to `e` (inclusive, reading order; negative rows are history),
-/// read a viewport at a time so it reaches into the scrollback. Rows join with newlines except where one soft-wraps;
-/// trailing blanks are trimmed. Leaves the viewport at the live screen.
+/// Copy an inclusive selection, including history, and return to the live screen.
 ///
 /// # Errors
-/// The terminal's allocator refused a viewport's rows (the viewport is left at the live screen).
+/// The terminal's allocator refused the selected text.
 pub fn selection_text(
     term: &mut harness_vt::Term,
-    (s, e): ((i64, u16), (i64, u16)),
+    selection: ((i64, u16), (i64, u16)),
 ) -> Result<String, harness_vt::TermError> {
-    let rows = i64::from(term.size().1);
-    let hist = i64::try_from(term.history()).unwrap_or(0);
-    let (r0, r1) = (s.0.max(-hist), e.0.min(rows - 1));
-    let mut out = String::new();
-    let mut at = r0;
-    while at <= r1 {
-        term.set_scrollback(usize::try_from(-at).unwrap_or(0));
-        let n = i64::try_from(term.scrollback()).unwrap_or(0);
-        let (vrows, _) = match term.rows() {
-            Ok(read) => read,
-            Err(e) => {
-                term.set_scrollback(0);
-                return Err(e);
-            }
-        };
-        let (v0, v1) = (at + n, (r1 + n).min(rows - 1));
-        if v0 < 0 || v0 > v1 {
-            break;
-        }
-        for v in v0..=v1 {
-            let Some(row) = vrows.get(usize::try_from(v).unwrap_or(0)) else { break };
-            let sr = v - n;
-            let from = if sr == s.0 { usize::from(s.1) } else { 0 };
-            let to = if sr == e.0 {
-                (usize::from(e.1) + 1).min(row.cells.len())
-            } else {
-                row.cells.len()
-            };
-            let mut line = String::new();
-            for c in row.cells.get(from..to.max(from)).unwrap_or_default() {
-                if !c.spacer {
-                    line.push_str(if c.text.is_empty() { " " } else { c.text.as_str() });
-                }
-            }
-            if sr != r1 && row.wrapped {
-                out.push_str(&line);
-            } else {
-                out.push_str(line.trim_end());
-                if sr != r1 {
-                    out.push('\n');
-                }
-            }
-        }
-        at = v1 - n + 1;
-    }
     term.set_scrollback(0);
-    Ok(out)
+    Ok(term.selection_text(selection)?.as_str().to_owned())
 }
 
 #[cfg(test)]
@@ -1434,6 +1344,10 @@ mod tests {
 
     #[test]
     fn mouse_reports() {
+        let mouse = |b, action, x: u16, y: u16, mods, modes: &Modes| {
+            let input = Input { modes: *modes, size: (80, 24), ..Input::default() };
+            mouse(b, action, (f32::from(x), f32::from(y)), mods, &input, &mut None)
+        };
         let sgr = Modes {
             mouse: MouseTracking::Normal,
             mouse_format: MouseFormat::Sgr,
@@ -1453,6 +1367,26 @@ mod tests {
         assert_eq!(mouse(Button::Left, MouseAct::Press, 0, 0, NONE, &x10), b"\x1b[M !!");
         assert_eq!(mouse(Button::Left, MouseAct::Release, 0, 0, NONE, &x10), b"\x1b[M#!!");
         assert_eq!(mouse(Button::Left, MouseAct::Press, 0, 0, NONE, &Modes::default()), b"");
+    }
+
+    #[test]
+    fn pixel_reports_keep_motion_in_one_cell_and_scale_wheel_coordinates() {
+        let mut input = Input { size: (80, 24), ..Input::default() };
+        input.modes.mouse = MouseTracking::Any;
+        input.modes.mouse_format = MouseFormat::SgrPixels;
+        let mut last = None;
+        assert_eq!(mouse(Button::None, MouseAct::Motion, (1.25, 2.5), NONE, &input, &mut last), b"\x1b[<35;10;40M");
+        assert_eq!(mouse(Button::None, MouseAct::Motion, (1.5, 2.5), NONE, &input, &mut last), b"\x1b[<35;12;40M");
+        assert_eq!(mouse(Button::WheelUp, MouseAct::Press, (1.5, 2.5), NONE, &input, &mut last), b"\x1b[<64;12;40M");
+        input.modes.mouse_format = MouseFormat::Sgr;
+        assert!(mouse(Button::None, MouseAct::Motion, (1.75, 2.5), NONE, &input, &mut last).is_empty());
+    }
+
+    #[test]
+    fn marked_text_uses_grapheme_widths() {
+        assert_eq!(columns("e\u{301}界"), 3);
+        assert_eq!(columns("👩\u{200d}💻"), 2);
+        assert_eq!(word_span(&["👩\u{200d}💻", "", "x"], 1), (0, 2));
     }
 
     #[test]

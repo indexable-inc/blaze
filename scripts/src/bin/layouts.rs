@@ -39,15 +39,19 @@ The row is `<path><TAB><CONST><TAB><verdict>`, the verdict `test <fn>`, `none` o
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::{Path, PathBuf},
+    path::Path,
 };
 
 use blaze_script::{
-    fail, git,
+    fail,
     input::{self, Fields, Input, InputError},
     read_text,
 };
 use blaze_script::regex::Regex;
+
+#[path = "thirdparty/checkout.rs"]
+mod checkout;
+use self::checkout::git;
 
 const SCRIPT: &str = "layouts";
 /// The list, from the root.
@@ -314,8 +318,8 @@ fn split_z(text: &str) -> Vec<String> {
     text.split('\0').filter(|it| !it.is_empty()).map(str::to_owned).collect()
 }
 
-fn read_head(p: &Patterns, root: &Path, dir: &str) -> Head {
-    let tracked = git(root, &["-C", dir, "ls-files", "-z", "--", "crates"]).unwrap_or_else(|e| fail(SCRIPT, &e));
+fn read_head(p: &Patterns, root: &Path) -> Head {
+    let tracked = git(root, &["ls-files", "-z", "--", "crates"]).unwrap_or_else(|e| fail(SCRIPT, &e));
     let mut head = Head { consts: BTreeMap::new(), tests: BTreeMap::new(), manifests: BTreeSet::new() };
     let files: Vec<String> = split_z(&tracked)
         .into_iter()
@@ -361,17 +365,15 @@ fn read_head(p: &Patterns, root: &Path, dir: &str) -> Head {
     head
 }
 
-fn read_base(p: &Patterns, root: &Path, dir: &str, base: &str, paths: &BTreeSet<&String>) -> Base {
-    let commit = format!("{base}^{{commit}}");
-    git(root, &["-C", dir, "rev-parse", "--verify", "--quiet", commit.as_str()])
-        .unwrap_or_else(|e| fail(SCRIPT, &format!("the base {base} is no commit here (fetch it): {e}")));
+fn read_base(p: &Patterns, root: &Path, base: &str, paths: &BTreeSet<&String>) -> Base {
     let there: BTreeSet<String> =
-        split_z(&git(root, &["-C", dir, "ls-tree", "-r", "-z", "--name-only", base, "--", "crates", LIST]).unwrap_or_else(|e| fail(SCRIPT, &e)))
+        split_z(&git(root, &["ls-tree", "-r", "-z", "--name-only", base, "--", "crates", LIST]).unwrap_or_else(|e| fail(SCRIPT, &e)))
             .into_iter()
             .collect();
     let show = |path: &str| {
-        let spec = format!("{base}:{path}");
-        git(root, &["-C", dir, "show", spec.as_str()]).unwrap_or_else(|e| fail(SCRIPT, &e))
+        let spec = format!("{base}:./{path}");
+        let text = git(root, &["cat-file", "blob", spec.as_str()]).unwrap_or_else(|e| fail(SCRIPT, &e));
+        blaze_script::universal_newlines(text)
     };
     let mut consts = BTreeMap::new();
     for path in paths.iter().filter(|path| there.contains(path.as_str())) {
@@ -385,17 +387,17 @@ fn read_base(p: &Patterns, root: &Path, dir: &str, base: &str, paths: &BTreeSet<
 
 fn main_with(it: &Args) {
     let p = Patterns::new();
-    let root: PathBuf = std::fs::canonicalize(&it.root).unwrap_or_else(|e| fail(SCRIPT, &format!("the root {} is no directory: {e}", it.root)));
-    let dir = root.to_string_lossy().into_owned();
-    let head = read_head(&p, &root, &dir);
+    let (root, base) = checkout::resolve(SCRIPT, &it.root, it.base.as_deref());
+    let dir = root.display();
+    let head = read_head(&p, &root);
     if head.consts.is_empty() {
         fail(SCRIPT, &format!("{dir}: no layout constant was found under crates/: nothing was checked"));
     }
     let Some(listed) = read_text(&root.join(LIST)) else { fail(SCRIPT, &format!("{LIST} could not be read")) };
     let rows = parse_rows(&listed).unwrap_or_else(|e| fail(SCRIPT, &e));
-    let base = it.base.as_ref().map(|base| {
+    let base = base.as_ref().map(|base| {
         let paths: BTreeSet<&String> = rows.keys().map(|(path, _)| path).collect();
-        read_base(&p, &root, &dir, base, &paths)
+        read_base(&p, &root, base, &paths)
     });
     let wrong = problems(&head, &rows, base.as_ref());
     if !wrong.is_empty() {

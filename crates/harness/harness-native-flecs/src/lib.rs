@@ -18,7 +18,7 @@ mod string;
 mod system;
 mod world;
 
-pub use checked::{FlecsError, checked, clear_error, set_message_source, take_error};
+pub use checked::{FlecsError, checked, clear_error, take_error};
 pub use entity::{Entity, EntityPath, EntityView};
 pub use harness_native_flecs_derive::{Component, Layout};
 pub use query::{Query, QueryBuilder, QueryTuple, Term};

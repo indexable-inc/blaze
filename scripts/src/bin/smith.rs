@@ -46,10 +46,9 @@ const DOC: &str = r#"smith: BlazeSmith differential fuzzer, 1-hop real-world lea
 "#;
 
 use std::{
-    collections::BTreeMap,
     fmt::Write as _,
     io::Write as _,
-    path::{Path, PathBuf},
+    path::PathBuf,
     time::Duration,
 };
 
@@ -60,6 +59,12 @@ use blaze_script::{
     json,
 };
 
+#[path = "thirdparty/atomic.rs"]
+mod atomic;
+#[path = "thirdparty/lock.rs"]
+mod lock;
+#[path = "thirdparty/sources.rs"]
+mod sources;
 #[path = "smith/slicer.rs"]
 mod slicer;
 #[path = "smith/extract.rs"]
@@ -89,7 +94,6 @@ const DEFAULT_COUNT: usize = 32;
 const DEFAULT_JOBS: usize = 8;
 const DEFAULT_BLAZE_WORKERS: usize = 2;
 const DEFAULT_TIMEOUT_SECS: u64 = 45;
-const MAX_WALK_DEPTH: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Command {
@@ -147,6 +151,42 @@ struct CliArgs {
 }
 
 impl CliArgs {
+    fn validated(mut self) -> Result<Self, String> {
+        if self.blaze.trim().is_empty() {
+            return Err("--blaze must name an executable".to_owned());
+        }
+        // Oracle subprocesses change to a temporary directory. Keep bare
+        // executable names on PATH and resolve relative paths before that.
+        if std::path::Path::new(&self.blaze).components().count() > 1 {
+            self.blaze = std::path::absolute(&self.blaze)
+                .map_err(|e| format!("resolve {}: {e}", self.blaze))?
+                .into_os_string()
+                .into_string()
+                .map_err(|_| "resolved Blaze executable path is not UTF-8".to_owned())?;
+        }
+        if self.jobs == 0 || self.blaze_workers == 0 || self.timeout_secs == 0 {
+            return Err("jobs, blaze workers and timeout seconds must be positive".to_owned());
+        }
+        if self.max_depth > 1 {
+            return Err("--max-depth must be 0 (leaf) or 1 (1-hop)".to_owned());
+        }
+        if self.min_lines == 0 {
+            return Err("--min-lines must be positive".to_owned());
+        }
+        Ok(self)
+    }
+
+    fn oracle_config(&self) -> OracleConfig {
+        OracleConfig {
+            blaze: self.blaze.clone(),
+            blaze_workers: self.blaze_workers,
+            timeout: Duration::from_secs(self.timeout_secs),
+            modes: self.modes.clone(),
+            edition: self.edition,
+            offline: self.offline,
+        }
+    }
+
     fn defaults(command: Command) -> Self {
         let default_modes = match command {
             Command::Slice => vec![RunMode::Check],
@@ -227,14 +267,15 @@ impl Input for CliArgs {
             .ok_or_else(|| InputError(format!("unknown command `{cmd_str}`")))?;
         let mut args = Self::defaults(command);
 
-        let seed_i = f.int("seed", Some(i64::try_from(args.seed).unwrap_or(1)))?;
-        args.seed = u64::try_from(seed_i).map_err(|_| InputError("seed must be >= 0".to_owned()))?;
+        if let Some(seed) = f.get("seed") {
+            args.seed = seed.as_u64().ok_or_else(|| InputError("seed must be a u64".to_owned()))?;
+        }
         let count_i = f.int("count", Some(i64::try_from(args.count).unwrap_or(32)))?;
         args.count =
             usize::try_from(count_i).map_err(|_| InputError("count must be >= 0".to_owned()))?;
         let jobs_i = f.int("jobs", Some(i64::try_from(args.jobs).unwrap_or(8)))?;
         args.jobs =
-            usize::try_from(jobs_i.max(1)).map_err(|_| InputError("jobs must be >= 1".to_owned()))?;
+            usize::try_from(jobs_i).map_err(|_| InputError("jobs must be >= 1".to_owned()))?;
         let ed_str = f.one_of("edition", &["2024", "blaze-2026.11"], Some("2024"))?;
         args.edition = EditionMode::parse(&ed_str)
             .ok_or_else(|| InputError(format!("invalid edition `{ed_str}`")))?;
@@ -249,10 +290,10 @@ impl Input for CliArgs {
 
         args.blaze = f.str("blaze", Some("blaze"))?;
         let bw_i = f.int("blaze_workers", Some(i64::try_from(DEFAULT_BLAZE_WORKERS).unwrap_or(2)))?;
-        args.blaze_workers = usize::try_from(bw_i.max(1))
+        args.blaze_workers = usize::try_from(bw_i)
             .map_err(|_| InputError("blaze_workers must be >= 1".to_owned()))?;
         let timeout_i = f.int("timeout_secs", Some(i64::try_from(DEFAULT_TIMEOUT_SECS).unwrap_or(45)))?;
-        args.timeout_secs = u64::try_from(timeout_i.max(1))
+        args.timeout_secs = u64::try_from(timeout_i)
             .map_err(|_| InputError("timeout_secs must be >= 1".to_owned()))?;
         args.offline = f.bool("offline", Some(false))?;
         args.enable_become = f.bool("enable_become", Some(false))?;
@@ -268,21 +309,21 @@ impl Input for CliArgs {
         args.signature = f.str_or_null("signature")?;
         let md_i = f.int("max_depth", Some(1))?;
         args.max_depth =
-            u8::try_from(md_i.clamp(0, 1)).map_err(|_| InputError("max_depth must be 0 or 1".to_owned()))?;
+            u8::try_from(md_i).map_err(|_| InputError("max_depth must be 0 or 1".to_owned()))?;
         let min_l = f.int("min_lines", Some(6))?;
         args.min_lines =
-            usize::try_from(min_l.max(1)).map_err(|_| InputError("min_lines must be >= 1".to_owned()))?;
+            usize::try_from(min_l).map_err(|_| InputError("min_lines must be >= 1".to_owned()))?;
         let max_l = f.int("max_lines", Some(120))?;
         args.max_lines =
-            usize::try_from(max_l.max(0)).map_err(|_| InputError("max_lines must be >= 0".to_owned()))?;
+            usize::try_from(max_l).map_err(|_| InputError("max_lines must be >= 0".to_owned()))?;
         let lim_i = f.int("limit", Some(0))?;
         args.limit =
-            usize::try_from(lim_i.max(0)).map_err(|_| InputError("limit must be >= 0".to_owned()))?;
+            usize::try_from(lim_i).map_err(|_| InputError("limit must be >= 0".to_owned()))?;
         args.include_stubs = f.bool("include_stubs", Some(false))?;
         args.include_tests = f.bool("include_tests", Some(false))?;
         args.run_slices = f.bool("run", Some(false))?;
         args.as_json = f.bool("json", Some(false))?;
-        Ok(args)
+        args.validated().map_err(InputError)
     }
 }
 
@@ -315,7 +356,7 @@ fn parse_cli(argv: &[String]) -> Result<CliArgs, String> {
         write_stdout(DOC);
         exit(0);
     }
-    if argv.len() == 1 && argv[0].trim_start().starts_with('{') {
+    if argv.len() == 1 && (argv[0].trim_start().starts_with('{') || argv[0] == "-") {
         return Ok(input::parse::<CliArgs>(&argv[0], SCRIPT));
     }
 
@@ -347,7 +388,7 @@ fn parse_cli(argv: &[String]) -> Result<CliArgs, String> {
             }
             "--jobs" => {
                 let v = next_val(&mut i, "--jobs")?;
-                args.jobs = v.parse::<usize>().map_err(|_| format!("invalid --jobs `{v}`"))?.max(1);
+                args.jobs = v.parse::<usize>().map_err(|_| format!("invalid --jobs `{v}`"))?;
             }
             "--edition" => {
                 let v = next_val(&mut i, "--edition")?;
@@ -364,12 +405,12 @@ fn parse_cli(argv: &[String]) -> Result<CliArgs, String> {
             "--blaze-workers" => {
                 let v = next_val(&mut i, "--blaze-workers")?;
                 args.blaze_workers =
-                    v.parse::<usize>().map_err(|_| format!("invalid --blaze-workers `{v}`"))?.max(1);
+                    v.parse::<usize>().map_err(|_| format!("invalid --blaze-workers `{v}`"))?;
             }
             "--timeout-secs" => {
                 let v = next_val(&mut i, "--timeout-secs")?;
                 args.timeout_secs =
-                    v.parse::<u64>().map_err(|_| format!("invalid --timeout-secs `{v}`"))?.max(1);
+                    v.parse::<u64>().map_err(|_| format!("invalid --timeout-secs `{v}`"))?;
             }
             "--offline" => args.offline = true,
             "--become" => args.enable_become = true,
@@ -387,11 +428,7 @@ fn parse_cli(argv: &[String]) -> Result<CliArgs, String> {
             "--signature" => args.signature = Some(next_val(&mut i, "--signature")?),
             "--max-depth" => {
                 let v = next_val(&mut i, "--max-depth")?;
-                let d = v.parse::<u8>().map_err(|_| format!("invalid --max-depth `{v}`"))?;
-                if d > 1 {
-                    return Err("--max-depth must be 0 (leaf) or 1 (1-hop)".to_owned());
-                }
-                args.max_depth = d;
+                args.max_depth = v.parse::<u8>().map_err(|_| format!("invalid --max-depth `{v}`"))?;
             }
             "--min-lines" => {
                 let v = next_val(&mut i, "--min-lines")?;
@@ -425,7 +462,7 @@ fn parse_cli(argv: &[String]) -> Result<CliArgs, String> {
         i += 1;
     }
 
-    Ok(args)
+    args.validated()
 }
 
 fn write_stdout(text: &str) {
@@ -433,56 +470,6 @@ fn write_stdout(text: &str) {
     if let Err(err) = out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
         fail(SCRIPT, &format!("stdout write failed: {err}"));
     }
-}
-
-fn collect_rs_files_under(root: &Path) -> Result<BTreeMap<String, String>, String> {
-    let mut files = BTreeMap::new();
-    if root.is_file() {
-        let text = std::fs::read_to_string(root)
-            .map_err(|e| format!("read {}: {e}", root.display()))?;
-        let name = root
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("input.rs")
-            .to_owned();
-        files.insert(name, text);
-        return Ok(files);
-    }
-    if !root.is_dir() {
-        return Err(format!("path does not exist: {}", root.display()));
-    }
-    walk_rs_rec(root, root, 0, &mut files)?;
-    Ok(files)
-}
-
-fn walk_rs_rec(root: &Path, dir: &Path, depth: usize, out: &mut BTreeMap<String, String>) -> Result<(), String> {
-    if depth >= MAX_WALK_DEPTH {
-        return Err(format!("walk depth exceeded at {}", dir.display()));
-    }
-    let entries = std::fs::read_dir(dir).map_err(|e| format!("read {}: {e}", dir.display()))?;
-    for entry in entries {
-        let entry = entry.map_err(|e| format!("read entry in {}: {e}", dir.display()))?;
-        let ft = entry.file_type().map_err(|e| format!("stat {}: {e}", entry.path().display()))?;
-        if ft.is_symlink() {
-            continue;
-        }
-        let path = entry.path();
-        if ft.is_dir() {
-            let name = entry.file_name();
-            if name == "target" || name == ".blaze" || name == ".git" || name == "node_modules" {
-                continue;
-            }
-            walk_rs_rec(root, &path, depth + 1, out)?;
-        } else if ft.is_file()
-            && path.extension().is_some_and(|e| e == "rs")
-        {
-            let rel = path.strip_prefix(root).map_err(|e| format!("{}: {e}", path.display()))?;
-            let text = std::fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
-            let name = rel.to_str().ok_or_else(|| format!("non-UTF-8 path: {rel:?}"))?;
-            out.insert(name.replace(std::path::MAIN_SEPARATOR, "/"), text);
-        }
-    }
-    Ok(())
 }
 
 fn run_emit(args: &CliArgs) {
@@ -494,19 +481,37 @@ fn run_emit(args: &CliArgs) {
     write_stdout(&prog.source);
 }
 
+fn write_campaign_json(
+    count_key: &str,
+    total: usize,
+    passed: usize,
+    failed: usize,
+    clusterer: &extract::FailureClusterer,
+) {
+    let mut root = json::map();
+    root.put(count_key, json::of(&total));
+    root.put("passed", json::of(&passed));
+    root.put("failed", json::of(&failed));
+    root.put("distinct_bugs", json::of(&clusterer.distinct_count()));
+    root.put("clusters", json::list(clusterer.ranked().into_iter().map(|c| {
+        let mut m = json::map();
+        m.put("cluster_id", json::text(&c.cluster_id));
+        m.put("kind", json::text(&c.kind_tag));
+        m.put("hits", json::of(&c.hits));
+        m.put("signature", json::text(&c.signature));
+        m.put("first_example", json::text(&c.first_example));
+        m.put("examples", json::list(c.examples.iter().map(|s| json::text(s))));
+        Value::Map(m)
+    })));
+    write_stdout(&format!("{}\n", json::to_string(&Value::Map(root))));
+}
+
 fn run_fuzz(args: &CliArgs, alloc: Alloc<'_>) {
     let mut smith_cfg = SmithConfig::for_edition(args.edition);
     if args.enable_become {
         smith_cfg.features.enable_become = true;
     }
-    let oracle_cfg = OracleConfig {
-        blaze: args.blaze.clone(),
-        blaze_workers: args.blaze_workers,
-        timeout: Duration::from_secs(args.timeout_secs),
-        modes: args.modes.clone(),
-        edition: args.edition,
-        offline: args.offline,
-    };
+    let oracle_cfg = args.oracle_config();
 
     let report = match run_fuzz_campaign(
         args.seed,
@@ -514,7 +519,7 @@ fn run_fuzz(args: &CliArgs, alloc: Alloc<'_>) {
         args.jobs,
         &smith_cfg,
         &oracle_cfg,
-        args.shrink,
+        args.shrink || args.repro_dir.is_some() || args.add_canary.is_some(),
         args.repro_dir.as_deref(),
         args.add_canary.as_deref(),
         alloc,
@@ -524,27 +529,7 @@ fn run_fuzz(args: &CliArgs, alloc: Alloc<'_>) {
     };
 
     if args.as_json {
-        let mut clusters_json: Vec<Value> = Vec::new();
-        for c in report.clusterer.ranked() {
-            let mut m = json::map();
-            m.put("cluster_id", json::text(&c.cluster_id));
-            m.put("kind", json::text(&c.kind_tag));
-            m.put("hits", json::of(&i64::try_from(c.hits).unwrap_or(i64::MAX)));
-            m.put("signature", json::text(&c.signature));
-            m.put("first_example", json::text(&c.first_example));
-            m.put("examples", json::list(c.examples.iter().map(|s| json::text(s))));
-            clusters_json.push(Value::Map(m));
-        }
-        let mut root = json::map();
-        root.put("seeds_run", json::of(&i64::try_from(report.seeds_run).unwrap_or(0)));
-        root.put("passed", json::of(&i64::try_from(report.passed).unwrap_or(0)));
-        root.put("failed", json::of(&i64::try_from(report.failed).unwrap_or(0)));
-        root.put(
-            "distinct_bugs",
-            json::of(&i64::try_from(report.clusterer.distinct_count()).unwrap_or(0)),
-        );
-        root.put("clusters", json::list(clusters_json));
-        write_stdout(&format!("{}\n", json::to_string(&Value::Map(root))));
+        write_campaign_json("seeds_run", report.seeds_run, report.passed, report.failed, &report.clusterer);
     } else {
         let mut out = String::new();
         drop(writeln!(
@@ -590,7 +575,7 @@ fn run_slice(args: &CliArgs, alloc: Alloc<'_>) {
     let Some(root_path) = &args.path else {
         fail(SCRIPT, "`slice` requires `--path <file-or-dir>`");
     };
-    let files = match collect_rs_files_under(root_path) {
+    let files = match sources::read(root_path, usize::MAX) {
         Ok(f) => f,
         Err(err) => fail(SCRIPT, &err),
     };
@@ -612,7 +597,7 @@ fn run_slice(args: &CliArgs, alloc: Alloc<'_>) {
         for (i, slice) in slices.iter().enumerate() {
             let filename = format!("{i:04}_{}_d{}.rs", sanitize_filename(&slice.target_fn), slice.depth);
             let dest = out_dir.join(filename);
-            if let Err(err) = std::fs::write(&dest, &slice.source) {
+            if let Err(err) = atomic::write(&dest, slice.source.as_bytes()) {
                 fail(SCRIPT, &format!("write slice {}: {err}", dest.display()));
             }
         }
@@ -621,6 +606,15 @@ fn run_slice(args: &CliArgs, alloc: Alloc<'_>) {
     if !args.run_slices {
         let leaf_count = slices.iter().filter(|s| s.depth == 0).count();
         let hop1_count = slices.iter().filter(|s| s.depth == 1).count();
+        if args.as_json {
+            let mut root = json::map();
+            root.put("total_slices", json::of(&slices.len()));
+            root.put("files", json::of(&files.len()));
+            root.put("leaf", json::of(&leaf_count));
+            root.put("one_hop", json::of(&hop1_count));
+            write_stdout(&format!("{}\n", json::to_string(&Value::Map(root))));
+            return;
+        }
         let mut out = String::new();
         drop(writeln!(
             out,
@@ -654,38 +648,11 @@ fn run_slice(args: &CliArgs, alloc: Alloc<'_>) {
         return;
     }
 
-    let oracle_cfg = OracleConfig {
-        blaze: args.blaze.clone(),
-        blaze_workers: args.blaze_workers,
-        timeout: Duration::from_secs(args.timeout_secs),
-        modes: args.modes.clone(),
-        edition: args.edition,
-        offline: args.offline,
-    };
+    let oracle_cfg = args.oracle_config();
     let batch = run_slice_batch(&slices, args.jobs, &oracle_cfg);
 
     if args.as_json {
-        let mut clusters_json: Vec<Value> = Vec::new();
-        for c in batch.clusterer.ranked() {
-            let mut m = json::map();
-            m.put("cluster_id", json::text(&c.cluster_id));
-            m.put("kind", json::text(&c.kind_tag));
-            m.put("hits", json::of(&i64::try_from(c.hits).unwrap_or(i64::MAX)));
-            m.put("signature", json::text(&c.signature));
-            m.put("first_example", json::text(&c.first_example));
-            m.put("examples", json::list(c.examples.iter().map(|s| json::text(s))));
-            clusters_json.push(Value::Map(m));
-        }
-        let mut root = json::map();
-        root.put("total_slices", json::of(&i64::try_from(batch.total_slices).unwrap_or(0)));
-        root.put("passed", json::of(&i64::try_from(batch.passed).unwrap_or(0)));
-        root.put("failed", json::of(&i64::try_from(batch.failed).unwrap_or(0)));
-        root.put(
-            "distinct_bugs",
-            json::of(&i64::try_from(batch.clusterer.distinct_count()).unwrap_or(0)),
-        );
-        root.put("clusters", json::list(clusters_json));
-        write_stdout(&format!("{}\n", json::to_string(&Value::Map(root))));
+        write_campaign_json("total_slices", batch.total_slices, batch.passed, batch.failed, &batch.clusterer);
     } else {
         let mut out = String::new();
         drop(writeln!(
@@ -723,14 +690,7 @@ fn run_minimize(args: &CliArgs, alloc: Alloc<'_>) {
         Ok(s) => s,
         Err(err) => fail(SCRIPT, &format!("read {}: {err}", file_path.display())),
     };
-    let oracle_cfg = OracleConfig {
-        blaze: args.blaze.clone(),
-        blaze_workers: args.blaze_workers,
-        timeout: Duration::from_secs(args.timeout_secs),
-        modes: args.modes.clone(),
-        edition: args.edition,
-        offline: args.offline,
-    };
+    let oracle_cfg = args.oracle_config();
     let (report, signature) = match minimize_standalone_file(
         &source,
         args.target_item.clone(),
@@ -743,7 +703,7 @@ fn run_minimize(args: &CliArgs, alloc: Alloc<'_>) {
     };
 
     if let Some(out_file) = &args.out_file {
-        if let Err(err) = std::fs::write(out_file, &report.source) {
+        if let Err(err) = atomic::write(out_file, report.source.as_bytes()) {
             fail(SCRIPT, &format!("write {}: {err}", out_file.display()));
         }
     }
