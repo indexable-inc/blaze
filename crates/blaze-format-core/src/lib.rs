@@ -308,19 +308,19 @@ unsafe impl Record for bool {
 unsafe impl<T: Record, const N: usize> Record for [T; N] {
     const SCHEMA: SchemaHash =
         schema_of(&[Part::Str("array"), Part::U64(N as u64), Part::Schema(T::SCHEMA)]);
-    const PLAIN: bool = T::PLAIN;
-    const SHALLOW_PLAIN: bool = T::SHALLOW_PLAIN;
-    const COLUMNS: bool = T::COLUMNS;
+    const PLAIN: bool = N == 0 || T::PLAIN;
+    const SHALLOW_PLAIN: bool = N == 0 || T::SHALLOW_PLAIN;
+    const COLUMNS: bool = N != 0 && T::COLUMNS;
     const SOUND: bool = T::SOUND;
     const VERIFIED: () = T::VERIFIED;
     fn check(bytes: &[u8], buffer: &[u8]) -> Result<(), FormatError> {
-        if T::PLAIN {
+        if Self::PLAIN {
             return fits::<[T; N]>(bytes, buffer);
         }
         (0..N).try_for_each(|i| check_field::<T>(bytes, i * size_of::<T>(), buffer))
     }
     fn check_shallow(bytes: &[u8], buffer: &[u8]) -> Result<(), FormatError> {
-        if T::SHALLOW_PLAIN {
+        if Self::SHALLOW_PLAIN {
             return fits::<[T; N]>(bytes, buffer);
         }
         (0..N).try_for_each(|i| check_field_shallow::<T>(bytes, i * size_of::<T>(), buffer))
@@ -369,11 +369,12 @@ fn position<F>(field: &F, buffer: &[u8]) -> Result<u64, FormatError> {
 /// walk checks of every reference it reaches, so a [`Verified`] reads them with no check.
 fn target<T>(field_at: u64, offset: i64, count: u64, buffer: &[u8]) -> Result<usize, FormatError> {
     let bad = FormatError::OutOfBounds { at: field_at };
-    let target = field_at as i64 + offset;
-    if target < HEADER_LEN as i64 {
+    let Some(target) = field_at.checked_add_signed(offset) else {
+        return Err(bad);
+    };
+    if target < HEADER_LEN as u64 || count > isize::MAX as u64 {
         return Err(bad);
     }
-    let target = target as u64;
     let len =
         (size_of::<T>() as u64).checked_mul(count).ok_or(FormatError::OutOfBounds { at: field_at })?;
     // The bound a [`Verified`] relies on to read a target inside the bytes before its field.
@@ -430,20 +431,20 @@ impl<T: Record, O: Offset> Rel<T, O> {
     /// references in it are checked when they are followed in turn, so following each
     /// reference of a buffer once costs what [`open`] did, not that times the depth.
     pub fn follow<'a>(&'a self, buffer: &'a [u8]) -> Result<Option<&'a T>, FormatError> {
-        self.follow_as::<false>(buffer)
+        let Some((_, start)) = self.destination(buffer)? else {
+            return Ok(None);
+        };
+        raw::view::<T, false>(&buffer[start..start + size_of::<T>()], buffer).map(Some)
     }
 
-    /// [`Rel::follow`], the `T` checked with all it reaches when `DEEP`: [`Record::check`].
-    fn follow_as<'a, const DEEP: bool>(
-        &'a self,
-        buffer: &'a [u8],
-    ) -> Result<Option<&'a T>, FormatError> {
-        if self.offset == O::ZERO {
+    /// Field and target offsets, with this edge checked even on a memo hit.
+    fn destination(&self, buffer: &[u8]) -> Result<Option<(u64, usize)>, FormatError> {
+        if self.is_none() {
             return Ok(None);
         }
         let at = position(self, buffer)?;
-        let target = target::<T>(at, self.offset.distance(), 1, buffer)?;
-        raw::view::<T, DEEP>(&buffer[target..target + size_of::<T>()], buffer).map(Some)
+        let start = target::<T>(at, self.offset.distance(), 1, buffer)?;
+        Ok(Some((at, start)))
     }
 }
 
@@ -492,16 +493,34 @@ impl<T: Record, O: Offset> Slice<T, O> {
         self.follow_as::<false>(buffer)
     }
 
-    /// [`Slice::follow`], each `T` checked with all it reaches when `DEEP`: [`Record::check`].
-    fn follow_as<'a, const DEEP: bool>(&'a self, buffer: &'a [u8]) -> Result<&'a [T], FormatError> {
+    /// Field offset, checked start and element count for a nonempty slice.
+    fn destination(&self, buffer: &[u8]) -> Result<Option<(u64, usize, usize)>, FormatError> {
         if self.is_empty() {
-            return Ok(&[]);
+            return Ok(None);
         }
         let at = position(self, buffer)?;
         let count = O::count(self.len);
-        let target = target::<T>(at, self.offset.distance(), count, buffer)?;
-        let len = count as usize;
-        raw::view_slice::<T, DEEP>(&buffer[target..target + size_of::<T>() * len], len, buffer)
+        let start = target::<T>(at, self.offset.distance(), count, buffer)?;
+        Ok(Some((at, start, count as usize)))
+    }
+
+    /// [`Slice::follow`], each `T` checked with all it reaches when `DEEP`: [`Record::check`].
+    fn follow_as<'a, const DEEP: bool>(&'a self, buffer: &'a [u8]) -> Result<&'a [T], FormatError> {
+        let Some((_, start, len)) = self.destination(buffer)? else {
+            return Ok(&[]);
+        };
+        if size_of::<T>() == 0 {
+            const { T::VERIFIED };
+            let plain = if DEEP { T::PLAIN } else { T::SHALLOW_PLAIN };
+            raw::view_slice::<T, DEEP>(&buffer[start..start], usize::from(!plain), buffer)?;
+            // SAFETY: target checked start <= buffer.len(), alignment and len <= isize::MAX.
+            // Every zero-sized element occupies the same empty range, checked once above
+            // or plain. The pointer and the returned slice borrow this buffer.
+            return Ok(unsafe {
+                core::slice::from_raw_parts(buffer.as_ptr().add(start).cast::<T>(), len)
+            });
+        }
+        raw::view_slice::<T, DEEP>(&buffer[start..start + size_of::<T>() * len], len, buffer)
     }
 }
 
@@ -537,7 +556,18 @@ unsafe impl<T: Record, O: Offset> Record for Rel<T, O> {
     const SCHEMA: SchemaHash = reference_schema::<O>("Rel", T::SCHEMA);
     const SHALLOW_PLAIN: bool = true;
     fn check(bytes: &[u8], buffer: &[u8]) -> Result<(), FormatError> {
-        raw::in_place::<Rel<T, O>>(bytes, buffer)?.follow_as::<true>(buffer).map(|_| ())
+        let rel = raw::in_place::<Self>(bytes, buffer)?;
+        let Some((at, start)) = rel.destination(buffer)? else {
+            return Ok(());
+        };
+        let validate = || {
+            raw::view::<T, true>(&buffer[start..start + size_of::<T>()], buffer).map(|_| ())
+        };
+        if T::PLAIN {
+            return validate();
+        }
+        let scope = check_ctx::nested(buffer);
+        scope.check::<T>(check_ctx::KIND_REL, at, start, 1, validate)
     }
     fn check_shallow(bytes: &[u8], buffer: &[u8]) -> Result<(), FormatError> {
         raw::in_place::<Rel<T, O>>(bytes, buffer).map(|_| ())
@@ -557,7 +587,18 @@ unsafe impl<T: Record, O: Offset> Record for Slice<T, O> {
     const SCHEMA: SchemaHash = reference_schema::<O>("Slice", T::SCHEMA);
     const SHALLOW_PLAIN: bool = true;
     fn check(bytes: &[u8], buffer: &[u8]) -> Result<(), FormatError> {
-        raw::in_place::<Slice<T, O>>(bytes, buffer)?.follow_as::<true>(buffer).map(|_| ())
+        let slice = raw::in_place::<Self>(bytes, buffer)?;
+        if size_of::<T>() == 0 || T::PLAIN {
+            return slice.follow_as::<true>(buffer).map(|_| ());
+        }
+        let Some((at, start, len)) = slice.destination(buffer)? else {
+            return Ok(());
+        };
+        let scope = check_ctx::nested(buffer);
+        scope.check::<T>(check_ctx::KIND_SLICE, at, start, len, || {
+            raw::view_slice::<T, true>(&buffer[start..start + size_of::<T>() * len], len, buffer)
+                .map(|_| ())
+        })
     }
     fn check_shallow(bytes: &[u8], buffer: &[u8]) -> Result<(), FormatError> {
         raw::in_place::<Slice<T, O>>(bytes, buffer).map(|_| ())
@@ -572,7 +613,7 @@ unsafe impl<T: Record, O: Offset> Record for Slice<T, O> {
             let at = (items.as_ptr() as usize).wrapping_sub(buffer.as_ptr() as usize);
             out.push_table(WordTable { at, rows: items.len(), stride: row_words::<T>() });
         }
-        if !T::PLAIN {
+        if !T::PLAIN && size_of::<T>() != 0 {
             items.iter().for_each(|item| T::columns(bytes_of(item), buffer, out));
         }
     }
@@ -682,6 +723,7 @@ pub fn record_at<R: Record>(buffer: &[u8], at: u64) -> Result<&Verified<R>, Form
     if !(buffer.as_ptr() as usize).wrapping_add(start).is_multiple_of(align_of::<R>()) {
         return Err(bad());
     }
+    let _scope = check_ctx::enter(buffer);
     raw::view::<R, true>(&buffer[start..end], buffer)?;
     // SAFETY: `Verified`'s invariant, for the buffer's bytes up to the `R`'s end: they start at
     // the start of `buffer`, the `R` is their last `size_of::<R>()` bytes, aligned for it
@@ -805,3 +847,339 @@ impl fmt::Display for FormatError {
 }
 
 impl core::error::Error for FormatError {}
+
+/// A walk shares proofs only while a guard keeps the same bytes borrowed. Recursive
+/// Record::check calls carry just the buffer, so locate its active walk by address and length.
+mod check_ctx {
+    #![blaze::sans_io]
+
+    use core::{
+        any::TypeId,
+        cell::UnsafeCell,
+        hint::spin_loop,
+        sync::atomic::{AtomicBool, Ordering},
+    };
+
+    use super::{ContentId, FormatError, Record, SchemaHash};
+
+    const SLOTS: usize = 64;
+    const MEMO_ENTRIES: usize = 2048;
+    const UTF8_RANGES: usize = 64;
+    pub(super) const KIND_REL: u8 = 1;
+    pub(super) const KIND_SLICE: u8 = 2;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct MemoKey {
+        kind: u8,
+        target: usize,
+        count: usize,
+        schema: SchemaHash,
+        // Two Record implementations can name the same schema but check different invariants.
+        ty: TypeId,
+    }
+
+    impl MemoKey {
+        const EMPTY: Self = Self {
+            kind: 0,
+            target: 0,
+            count: 0,
+            schema: SchemaHash(ContentId([0; 32])),
+            ty: TypeId::of::<()>(),
+        };
+
+        fn index(self) -> usize {
+            let hash = self.target ^ self.count.rotate_left(7) ^ usize::from(self.kind);
+            let mixed = (hash as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            (mixed >> (u64::BITS - MEMO_ENTRIES.ilog2())) as usize
+        }
+    }
+
+    struct SlotInner {
+        ptr: usize,
+        len: usize,
+        refs: usize,
+        visits_left: usize,
+        utf8_bytes_left: usize,
+        // Keep occupancy contiguous so closing a small walk leaves the large keys untouched.
+        occupied: [bool; MEMO_ENTRIES],
+        memo: [MemoKey; MEMO_ENTRIES],
+        utf8_ranges: [(usize, usize); UTF8_RANGES],
+        utf8_count: usize,
+    }
+
+    impl SlotInner {
+        const EMPTY: Self = Self {
+            ptr: 0,
+            len: 0,
+            refs: 0,
+            visits_left: 0,
+            utf8_bytes_left: 0,
+            occupied: [false; MEMO_ENTRIES],
+            memo: [MemoKey::EMPTY; MEMO_ENTRIES],
+            utf8_ranges: [(0, 0); UTF8_RANGES],
+            utf8_count: 0,
+        };
+
+        fn matches(&self, ptr: usize, len: usize) -> bool {
+            self.refs != 0 && self.ptr == ptr && self.len == len
+        }
+
+        fn retain(&mut self) {
+            if self.refs == 0 {
+                self.visits_left = self.len.saturating_mul(8).max(65_536);
+                self.utf8_bytes_left = self.len.saturating_mul(4).max(65_536);
+            }
+            self.refs += 1;
+        }
+
+        fn insert_range(&mut self, mut start: usize, mut end: usize) {
+            let ranges = &mut self.utf8_ranges;
+            let mut first = ranges[..self.utf8_count].partition_point(|&(_, b)| b < start);
+            let mut after = first;
+            while after < self.utf8_count && ranges[after].0 <= end {
+                start = start.min(ranges[after].0);
+                end = end.max(ranges[after].1);
+                after += 1;
+            }
+            if first == after && self.utf8_count == UTF8_RANGES {
+                let mut smallest = 0;
+                for i in 1..UTF8_RANGES {
+                    if ranges[i].1 - ranges[i].0 < ranges[smallest].1 - ranges[smallest].0 {
+                        smallest = i;
+                    }
+                }
+                if end - start <= ranges[smallest].1 - ranges[smallest].0 {
+                    return;
+                }
+                ranges.copy_within(smallest + 1..self.utf8_count, smallest);
+                self.utf8_count -= 1;
+                if smallest < first {
+                    first -= 1;
+                }
+                after = first;
+            }
+            ranges.copy_within(after..self.utf8_count, first + 1);
+            self.utf8_count = self.utf8_count - (after - first) + 1;
+            ranges[first] = (start, end);
+        }
+    }
+
+    struct Release<'a>(&'a AtomicBool);
+
+    fn acquire(flag: &AtomicBool) -> Release<'_> {
+        while flag.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            spin_loop();
+        }
+        Release(flag)
+    }
+
+    impl Drop for Release<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+
+    struct CheckSlot {
+        busy: AtomicBool,
+        inner: UnsafeCell<SlotInner>,
+    }
+
+    // SAFETY: all access to inner is serialized by busy. No reference to the contents
+    // escapes with(), and Release publishes all changes even on unwind.
+    unsafe impl Sync for CheckSlot {}
+
+    impl CheckSlot {
+        fn with<R>(&self, f: impl FnOnce(&mut SlotInner) -> R) -> R {
+            let _release = acquire(&self.busy);
+            // SAFETY: the acquire above grants exclusive access until _release drops.
+            f(unsafe { &mut *self.inner.get() })
+        }
+    }
+
+    static POOL: [CheckSlot; SLOTS] = [const {
+        CheckSlot { busy: AtomicBool::new(false), inner: UnsafeCell::new(SlotInner::EMPTY) }
+    }; SLOTS];
+    static ASSIGNING: AtomicBool = AtomicBool::new(false);
+
+    pub(super) struct ScopeGuard<'a> {
+        slot: Option<&'static CheckSlot>,
+        _buffer: &'a [u8],
+    }
+
+    pub(super) fn enter(buffer: &[u8]) -> ScopeGuard<'_> {
+        scope(buffer, true)
+    }
+
+    pub(super) fn nested(buffer: &[u8]) -> ScopeGuard<'_> {
+        scope(buffer, false)
+    }
+
+    fn scope(buffer: &[u8], root: bool) -> ScopeGuard<'_> {
+        let mut guard = ScopeGuard { slot: None, _buffer: buffer };
+        if crate::planted::forward() || crate::planted::not_utf8() {
+            return guard;
+        }
+        let ptr = buffer.as_ptr() as usize;
+        let len = buffer.len();
+        let home = ((ptr >> 4) ^ (ptr >> 12) ^ len) % SLOTS;
+        if !root {
+            let reentered = POOL[home].with(|inner| {
+                if !inner.matches(ptr, len) {
+                    return false;
+                }
+                inner.retain();
+                true
+            });
+            if reentered {
+                guard.slot = Some(&POOL[home]);
+                return guard;
+            }
+        }
+
+        // Each root walk gets exclusive ownership of its (ptr, len) slot so validation
+        // budgets are 100% deterministic under concurrent opens, and pool saturation waits
+        // for a bounded in-flight walk rather than falling back to unbounded validation.
+        loop {
+            let mut free = None;
+            let mut conflict = false;
+            {
+                let _assigning = acquire(&ASSIGNING);
+                for i in 0..SLOTS {
+                    let slot = &POOL[(home + i) % SLOTS];
+                    let outcome = slot.with(|inner| {
+                        if inner.refs == 0 {
+                            if free.is_none() {
+                                free = Some(slot);
+                            }
+                            return 0u8;
+                        }
+                        if inner.matches(ptr, len) {
+                            if root {
+                                return 2u8;
+                            }
+                            inner.retain();
+                            return 1u8;
+                        }
+                        0u8
+                    });
+                    if outcome == 1 {
+                        guard.slot = Some(slot);
+                        return guard;
+                    }
+                    if outcome == 2 {
+                        conflict = true;
+                        break;
+                    }
+                }
+                if !conflict {
+                    if let Some(slot) = free {
+                        slot.with(|inner| {
+                            inner.ptr = ptr;
+                            inner.len = len;
+                            inner.retain();
+                        });
+                        guard.slot = Some(slot);
+                        return guard;
+                    }
+                }
+            }
+            spin_loop();
+        }
+    }
+
+    impl Drop for ScopeGuard<'_> {
+        fn drop(&mut self) {
+            if let Some(slot) = self.slot {
+                slot.with(|inner| {
+                    inner.refs -= 1;
+                    if inner.refs == 0 {
+                        inner.ptr = 0;
+                        inner.len = 0;
+                        inner.visits_left = 0;
+                        inner.utf8_bytes_left = 0;
+                        inner.utf8_count = 0;
+                        inner.occupied.fill(false);
+                    }
+                });
+            }
+        }
+    }
+
+    impl ScopeGuard<'_> {
+        pub(super) fn check<T: Record>(
+            &self,
+            kind: u8,
+            at: u64,
+            target: usize,
+            count: usize,
+            validate: impl FnOnce() -> Result<(), FormatError>,
+        ) -> Result<(), FormatError> {
+            let Some(slot) = self.slot else { return validate() };
+            let key = MemoKey { kind, target, count, schema: T::SCHEMA, ty: TypeId::of::<T>() };
+            let index = key.index();
+            let hit = slot.with(|inner| -> Result<bool, FormatError> {
+                if inner.occupied[index] && inner.memo[index] == key {
+                    return Ok(true);
+                }
+                inner.visits_left = inner.visits_left.checked_sub(count).ok_or(FormatError::Invalid {
+                    at,
+                    what: "record reference graph exceeds check budget",
+                })?;
+                Ok(false)
+            })?;
+            if !hit {
+                validate()?;
+                slot.with(|inner| {
+                    inner.memo[index] = key;
+                    inner.occupied[index] = true;
+                });
+            }
+            Ok(())
+        }
+    }
+
+    pub(super) fn check_utf8_range(start: usize, len: usize, buffer: &[u8]) -> Result<(), FormatError> {
+        let guard = nested(buffer);
+        let end = start + len;
+        let invalid = || FormatError::Invalid { at: start as u64, what: "text that is not UTF-8" };
+        let Some(slot) = guard.slot else {
+            return core::str::from_utf8(&buffer[start..end]).map(|_| ()).map_err(|_| invalid());
+        };
+        let mut cursor = start;
+        while cursor < end {
+            // Copy just the next intersecting proof. Even if another reader evicts it
+            // while we validate the gap, this guard still borrows the unchanged bytes.
+            let (a, b) = slot.with(|inner| -> Result<(usize, usize), FormatError> {
+                let ranges = &inner.utf8_ranges[..inner.utf8_count];
+                let next = ranges.partition_point(|&(_, b)| b <= cursor);
+                let (a, b) = ranges.get(next).copied().unwrap_or((end, end));
+                let gap = a.min(end).saturating_sub(cursor);
+                inner.utf8_bytes_left =
+                    inner.utf8_bytes_left.checked_sub(gap).ok_or(FormatError::Invalid {
+                        at: start as u64,
+                        what: "text validation exceeds check budget",
+                    })?;
+                Ok((a, b))
+            })?;
+            if cursor < a {
+                core::str::from_utf8(&buffer[cursor..a.min(end)]).map_err(|_| invalid())?;
+                if a >= end {
+                    break;
+                }
+            }
+            // A subslice of valid UTF-8 is valid iff both cuts are character boundaries.
+            let left = cursor.max(a);
+            let right = b.min(end);
+            if (left > a && buffer[left] & 0xc0 == 0x80)
+                || (right < b && buffer[right] & 0xc0 == 0x80)
+            {
+                return Err(invalid());
+            }
+            cursor = right;
+        }
+        if start < end {
+            slot.with(|inner| inner.insert_range(start, end));
+        }
+        Ok(())
+    }
+}

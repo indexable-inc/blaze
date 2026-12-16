@@ -4007,11 +4007,12 @@ impl<A: Allocator + Clone> Plain<A> {
     }
 
     pub(super) fn restore_extents(&mut self, bytes: &[u8], from: usize) {
-        if from != 0 && let Some(delta) = bytes.get(from..) {
-            self.extents.restore(&self.manifest, delta);
-            if !self.extents.repair {
-                self.extents.bytes = bytes.len();
-                return;
+        if from != 0 {
+            if let Some(delta) = bytes.get(from..) {
+                if self.extents.restore_delta(&self.manifest, delta) {
+                    self.extents.bytes = bytes.len();
+                    return;
+                }
             }
         }
         self.extents.restore(&self.manifest, bytes);
@@ -11801,13 +11802,19 @@ impl<A: Allocator + Clone> Plain<A> {
                 .filter(|(_, loc)| flip.sidecar_delta.live(&self.sidecar, &loc.segment_digest));
             let file = self.extent_file();
             let tag = self.tag(EXTENT_WRITE, 0);
-            flip.extent_effect = Some(if same_base && self.extents.checkpoint_due() {
+            flip.extent_effect = Some(if same_base && (self.extents.bytes == 0 || self.extents.checkpoint_due()) {
                 let kept = self.extent_locations().filter(|(_, loc)| flip.sidecar_delta.live(&self.sidecar, &loc.segment_digest));
                 let bytes = super::extent_frames::encode(generation, checksum, kept.chain(additions));
                 self.extents.bytes = bytes.len();
                 Effect::WriteUnsynced { file, bytes, tag }
             } else {
-                let bytes = super::extent_frames::encode(generation, checksum, additions);
+                let prev = if same_base {
+                    let current = (self.manifest.generation, self.manifest.segment_set_checksum());
+                    if self.extents.synced_head == Some(current) { Some(current) } else { None }
+                } else {
+                    None
+                };
+                let bytes = super::extent_frames::encode_delta(generation, checksum, prev, additions);
                 self.extents.bytes = self.extents.bytes.saturating_add(bytes.len());
                 Effect::Append { file, bytes, tag }
             });
@@ -12134,6 +12141,11 @@ impl<A: Allocator + Clone> Plain<A> {
             }
         }
         self.pending_extents.clear();
+        if self.extents.repair {
+            self.extents.synced_head = None;
+        } else if self.extent_reload.is_none() && self.extents.active() {
+            self.extents.synced_head = Some((self.manifest.generation, self.manifest.segment_set_checksum()));
+        }
         self.sidecar.apply(flip.sidecar_delta, |id| self.by_id.contains_key(&id));
         if flip.sidecar_written.is_some() {
             let pending = core::mem::replace(&mut self.pending_sidecar, blaze_own::Vec::new_in(SIDECAR_ALLOC));

@@ -224,6 +224,14 @@ pub(crate) enum SlotRead {
     Slot(Slot),
 }
 
+// A write may stop partway through the magic and leave a zero-filled suffix.
+fn magic_is_foreign(prefix: &[u8]) -> bool {
+    let n = prefix.len().min(HEAD_MAGIC.len());
+    let head = &prefix[..n];
+    let same = head.iter().zip(HEAD_MAGIC.iter()).take_while(|(a, b)| a == b).count();
+    head[same..].iter().any(|it| *it != 0)
+}
+
 impl Slot {
     /// Bytes 0..4 magic `BLPH`, 4..8 format, 8..16 generation, 16..24 manifest log id, 24..32
     /// manifest offset, 32..36 manifest length, 36..40 manifest CRC-32C, 40..60 zero, 60..64
@@ -248,22 +256,17 @@ impl Slot {
     }
 
     pub(crate) fn decode(bytes: &[u8]) -> SlotRead {
+        if magic_is_foreign(bytes) {
+            return SlotRead::Foreign;
+        }
+        if bytes.len() < SLOT {
+            return SlotRead::Torn;
+        }
         let bytes = &bytes[..SLOT];
         if bytes.iter().all(|it| *it == 0) {
             return SlotRead::Blank;
         }
-        let magic: [u8; 4] = bytes[0..4].try_into().expect("4 bytes");
-        // A slot the store wrote begins with its magic; a part of it (or none) and then zeros
-        // is a write that landed in part, or a short head extended with zeros: torn, never
-        // another store's.
-        let same = magic.iter().zip(HEAD_MAGIC.iter()).take_while(|(a, b)| a == b).count();
-        if same < 4 && magic[same..].iter().all(|it| *it == 0) {
-            return SlotRead::Torn;
-        }
-        if magic != HEAD_MAGIC {
-            return SlotRead::Foreign;
-        }
-        if crc32c::crc32c(&bytes[..60]) != u32_at(bytes, 60) {
+        if !bytes.starts_with(&HEAD_MAGIC) || crc32c::crc32c(&bytes[..60]) != u32_at(bytes, 60) {
             return SlotRead::Torn;
         }
         let found = u32_at(bytes, 4);
@@ -340,8 +343,7 @@ fn slot_in(bytes: &[u8], at: usize) -> SlotRead {
     // A head the store made is never short (made at its full length and synced before the
     // first flip); one cut short is a trace that what it held may be gone.
     let present = &bytes[at.min(bytes.len())..];
-    let n = present.len().min(4);
-    if present[..n] != HEAD_MAGIC[..n] && present[..n].iter().any(|it| *it != 0) {
+    if magic_is_foreign(present) {
         return SlotRead::Foreign;
     }
     SlotRead::Torn
@@ -927,35 +929,50 @@ pub fn seal_segment<A: core::alloc::Allocator + Clone>(namespace: Namespace, rec
     // The payloads lie in key order, as a commit lays them: the bytes are the records', not
     // the order they came in (rule 25).
     let laid = order;
-    let mut entries: Vec<Entry, A> = Vec::with_capacity_in(laid.len(), alloc);
+    // Include every index entry before sizing the payloads. Refuse an impossible
+    // layout before hashing any payload, reserving the segment or clearing out.
+    let too_large = |len| StoreError::Shape { namespace, why: RowRefused::TooLong { len, most: SEGMENT_MOST } };
+    let count = u32::try_from(laid.len()).map_err(|_| too_large(u64::MAX))?;
+    let tail = u64::from(count) * ENTRY as u64 + FOOTER as u64;
     let mut at = HEADER as u64;
     for &i in &laid {
         let (record, payload) = records[i];
-        // A record of 4 GiB or more, or records past what an entry's offset holds (16 TiB).
-        let too_long = StoreError::TooLong { tag: record.tag, key: record.key, len: payload.len() as u64 };
-        let Ok(len) = payload.len().narrow::<u32>() else { return Err(too_long) };
-        if at + u64::from(len) > OFFSET_MOST {
-            return Err(too_long);
+        let Ok(len) = payload.len().narrow::<u32>() else {
+            return Err(StoreError::TooLong { tag: record.tag, key: record.key, len: payload.len() as u64 });
+        };
+        let end = at.checked_add(u64::from(len)).ok_or_else(|| too_large(u64::MAX))?;
+        at = end.div_ceil(ALIGN).checked_mul(ALIGN).ok_or_else(|| too_large(u64::MAX))?;
+        let total = at.checked_add(tail).ok_or_else(|| too_large(u64::MAX))?;
+        if total > SEGMENT_MOST {
+            return Err(too_large(total));
         }
-        entries.push(Entry { key: record.key, tag: record.tag, at, len, crc: record_crc(&record.key, record.tag, payload) });
-        at = aligned(at + u64::from(len));
     }
     let index_at = at;
-    // `laid` was already sorted and deduplicated by `key` above, so `entries` is strictly sorted.
-    debug_assert!(entries.windows(2).all(|w| w[0].key < w[1].key));
+    let total_len = index_at.checked_add(tail).ok_or_else(|| too_large(u64::MAX))?;
+    shape(total_len, index_at, count, SEGMENT_MOST).map_err(|why| StoreError::Shape { namespace, why })?;
+    if total_len > isize::MAX as u64 {
+        return Err(too_large(total_len));
+    }
+    let mut entries: Vec<Entry, A> = Vec::with_capacity_in(laid.len(), alloc);
     let sealed = seal_into(
         namespace,
         Temperature::for_namespace(namespace),
         index_at,
-        entries.len().saturate::<u32>(),
+        count,
         out,
         |bytes| {
             for &i in &laid {
-                bytes.extend_from_slice(records[i].1);
+                let (record, payload) = records[i];
+                entries.push(Entry {
+                    key: record.key, tag: record.tag, at: bytes.len().widen_to::<u64>(),
+                    len: payload.len().narrow_or_stop::<u32>(), crc: record_crc(&record.key, record.tag, payload),
+                });
+                bytes.extend_from_slice(payload);
                 // fits: the aligned end lies within the reserved segment.
                 bytes.resize(aligned(bytes.len().widen_to::<u64>()).narrow_or_stop::<usize>(), 0);
             }
             debug_assert_eq!(bytes.len().widen_to::<u64>(), index_at);
+            debug_assert!(entries.windows(2).all(|w| w[0].key < w[1].key));
             for entry in &entries {
                 entry.encode_into(bytes);
             }
@@ -1158,7 +1175,7 @@ impl Segment {
 
 /// THE SHAPE A SEGMENT MAY HAVE, the one home of it (rules 74, 76): a file of `len` bytes
 /// whose index of `count` entries starts at `index_at` is at most `most` bytes (the store's
-/// segment cap, [`SEGMENT_MOST`] outside a simulation), its index starts at a multiple of
+/// segment cap, [`SEGMENT_MOST`] outside a simulation), its index starts after the header at a multiple of
 /// [`ALIGN`], and the index and the footer end at its length. What a commit's layout and a
 /// merge's copy ask before a byte of the segment is written, and what [`Row::new`] asks of a
 /// row before it is written into a manifest or read out of one.
@@ -1166,10 +1183,13 @@ pub(crate) fn shape(len: u64, index_at: u64, count: u32, most: u64) -> Result<()
     if len > most {
         return Err(RowRefused::TooLong { len, most });
     }
+    let end = index_at.checked_add(u64::from(count) * ENTRY as u64 + FOOTER as u64);
+    if index_at < HEADER as u64 {
+        return Err(RowRefused::NotItsEnd { index_at, count, end, len });
+    }
     if !index_at.is_multiple_of(ALIGN) {
         return Err(RowRefused::Unaligned { index_at, align: ALIGN });
     }
-    let end = index_at.checked_add(u64::from(count) * ENTRY as u64 + FOOTER as u64);
     if end != Some(len) {
         return Err(RowRefused::NotItsEnd { index_at, count, end, len });
     }
@@ -1713,12 +1733,21 @@ impl Manifest {
             return Err(short());
         }
         let mut manifest = Manifest { generation, segments: Vec::with_capacity_in(s, Global), ..Manifest::default() };
+        let mut local: Map<u64, (), BuildKeyHasher, Global> = Map::new(MapOpts {
+            hasher: BuildKeyHasher::default(),
+            alloc: Global,
+            capacity: (r > 0).then_some(s),
+        });
         for i in 0..s {
             let at = MANIFEST_HEADER + SEGMENT_ROW * i;
             let fields = RowFields::read(bytes, at);
             let segment = u64::from_le_bytes(fields.digest.0[0..8].try_into().expect("8 bytes"));
             let row = Row::new(fields, generation, most).map_err(|why| StoreError::Row { generation, segment, at: at as u64, why })?;
-            manifest.push_segment(row.segment());
+            let seg = row.segment();
+            if r > 0 && seg.local {
+                local.insert(seg.id, ());
+            }
+            manifest.push_segment(seg);
         }
         let mut retired = Vec::with_capacity_in(r, Global);
         for i in 0..r {
@@ -1732,7 +1761,11 @@ impl Manifest {
             if log && lost.is_some() {
                 return Err(bad("a retired log is marked lost: only a segment is", at + 12));
             }
-            retired.push(Retired { id: u64_at(bytes, at), log, since_ns: u64_at(bytes, at + 16), lost });
+            let id = u64_at(bytes, at);
+            if !log && local.contains_key(&id) {
+                return Err(bad("a live local segment is also listed as retired", at));
+            }
+            retired.push(Retired { id, log, since_ns: u64_at(bytes, at + 16), lost });
         }
         let mut leases = Vec::with_capacity_in(l, Global);
         let mut lease_holders: Map<u64, (), BuildKeyHasher, Global> = Map::new(MapOpts {
@@ -2246,6 +2279,9 @@ impl Entry {
     /// The entry at `bytes[..ENTRY]`, its reserved bits checked (bits 56..64 of its place): what
     /// [`check_segment`] and a ranged probe of an unchecked index use. Why not, naming the rule.
     pub fn decode(bytes: &[u8]) -> Result<Entry, &'static str> {
+        if bytes.len() < ENTRY {
+            return Err("an entry is shorter than 48 bytes");
+        }
         let place = u64_at(bytes, 32);
         if place >> 56 != 0 {
             return Err("an entry's place has bits 56..64 set, which no entry of format 2 or 3 sets");
@@ -2388,6 +2424,77 @@ mod par_tests {
             generation: 1, boot: 2, touched: 0,
         };
         Row::new(fields, 1, SEGMENT_MOST).unwrap().segment()
+    }
+
+    #[test]
+    fn partial_magic_is_torn_even_in_a_short_head() {
+        for (prefix, expected) in [
+            (&b"BL\0\0"[..], SlotRead::Torn),
+            (&b"BL\0"[..], SlotRead::Torn),
+            (&b"BLX"[..], SlotRead::Foreign),
+            (&b"BL\0H"[..], SlotRead::Foreign),
+        ] {
+            assert_eq!(slot_in(prefix, 0), expected);
+            assert_eq!(Slot::decode(prefix), expected);
+            let mut padded = [0; SLOT];
+            padded[..prefix.len()].copy_from_slice(prefix);
+            assert_eq!(Slot::decode(&padded), expected);
+        }
+    }
+
+    #[test]
+    fn segment_cap_includes_index_and_footer_before_writing() {
+        let payload = vec![0u8; 1 << 20];
+        let records: Vec<_> = (0u32..4096).map(|i| {
+            // Distinct keys survive deduplication while sharing one payload.
+            let mut key = [0; 32];
+            key[..4].copy_from_slice(&i.to_le_bytes());
+            (RecordRef { key: ContentId(key), tag: Tag(1) }, payload.as_slice())
+        }).collect();
+        let mut out = vec![17u8];
+        assert!(matches!(
+            seal_segment(Namespace::LOCAL, &records, &mut out),
+            Err(StoreError::Shape { why: RowRefused::TooLong { len, most: SEGMENT_MOST }, .. })
+                if len == SEGMENT_MOST + (HEADER + 4096 * ENTRY + FOOTER) as u64
+        ));
+        assert_eq!(out.as_slice(), &[17]);
+    }
+
+    #[test]
+    fn index_cannot_overlap_the_header_even_if_the_end_matches() {
+        let len = (ENTRY + FOOTER) as u64;
+        assert_eq!(
+            shape(len, 0, 1, SEGMENT_MOST),
+            Err(RowRefused::NotItsEnd { index_at: 0, count: 1, end: Some(len), len })
+        );
+    }
+
+    #[test]
+    fn truncated_entries_are_refused_before_reading_any_fields() {
+        let bytes = [0; ENTRY];
+        for len in 0..ENTRY {
+            assert_eq!(Entry::decode(&bytes[..len]), Err("an entry is shorter than 48 bytes"));
+        }
+    }
+
+    #[test]
+    fn checkpoint_cannot_retire_a_live_local_file() {
+        let seg = delta_segment(7);
+        let mut manifest = Manifest { generation: 1, ..Manifest::default() };
+        manifest.push_segment(seg);
+        manifest.retired.push(Retired { id: seg.id, log: false, since_ns: 1, lost: None });
+        let decode = |m: &Manifest| Manifest::decode(&m.encode(SEGMENT_MOST).unwrap(), SEGMENT_MOST);
+        assert!(matches!(
+            decode(&manifest),
+            Err(StoreError::Manifest { what: "a live local segment is also listed as retired", at, .. })
+                if at == (MANIFEST_HEADER + SEGMENT_ROW) as u64
+        ));
+        manifest.retired[0].log = true;
+        assert_eq!(decode(&manifest).unwrap(), manifest);
+        manifest.retired[0].log = false;
+        manifest.segments[0].local = false;
+        manifest.segments[0].published = true;
+        assert_eq!(decode(&manifest).unwrap(), manifest);
     }
 
     #[test]

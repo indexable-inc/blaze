@@ -402,11 +402,13 @@ unsafe impl<O: Offset> Record for Text<O> {
     const SHALLOW_PLAIN: bool = true;
     fn check(bytes: &[u8], buffer: &[u8]) -> Result<(), FormatError> {
         let text = raw::in_place::<Text<O>>(bytes, buffer)?;
-        <Slice<u8, O> as Record>::check(bytes, buffer)?;
-        match crate::planted::not_utf8() {
-            false => text.as_str(buffer).map(|_| ()),
-            true => Ok(()),
+        let Some((_, start, len)) = text.bytes.destination(buffer)? else {
+            return Ok(());
+        };
+        if crate::planted::not_utf8() {
+            return Ok(());
         }
+        crate::check_ctx::check_utf8_range(start, len, buffer)
     }
     fn check_shallow(bytes: &[u8], buffer: &[u8]) -> Result<(), FormatError> {
         raw::in_place::<Text<O>>(bytes, buffer).map(|_| ())

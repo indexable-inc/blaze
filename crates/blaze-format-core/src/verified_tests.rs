@@ -302,6 +302,135 @@ impl Aligned {
     }
 }
 
+#[test]
+fn a_zero_sized_slice_checks_and_follows_at_maximum_count() {
+    type EmptyRows = Slice<[bool; 0]>;
+    let mut out = out_of(EmptyRows::SCHEMA);
+    let at = out.next::<EmptyRows>();
+    let count = u32::MAX as usize;
+    out.push(&EmptyRows::between(at, at, count));
+    let buffer = Aligned::of(&out.finish(at));
+    let opened = open::<EmptyRows>(buffer.bytes());
+    if count > isize::MAX as usize {
+        assert_eq!(opened.err(), Some(FormatError::OutOfBounds { at }));
+    } else {
+        let rows = opened.expect("zero-sized elements occupy no bytes");
+        assert_eq!(rows.items().len(), count);
+        assert_eq!(rows.follow(buffer.bytes()).expect("shallow slice").len(), count);
+    }
+}
+
+#[test]
+fn distinct_overlapping_slices_share_one_visit_budget() {
+    let mut out = out_of(Slice::<Slice<bool>>::SCHEMA);
+    let flags = out.push_slice(&[true; 640]);
+    let slices = out.next::<Slice<bool>>();
+    for index in 0..256u64 {
+        let at = out.next::<Slice<bool>>();
+        out.push(&Slice::<bool>::between(at, flags + index, 384));
+    }
+    let at = out.next::<Slice<Slice<bool>>>();
+    out.push(&Slice::<Slice<bool>>::between(at, slices, 256));
+    let buffer = Aligned::of(&out.finish(at));
+    // The root charges 256 visits. Exactly 170 of the distinct slices fit after that.
+    assert_eq!(
+        open::<Slice<Slice<bool>>>(buffer.bytes()).err(),
+        Some(FormatError::Invalid {
+            at: slices + 170 * size_of::<Slice<bool>>() as u64,
+            what: "record reference graph exceeds check budget",
+        })
+    );
+}
+
+#[test]
+fn shifted_text_windows_share_validation_and_forget_it_after_open() {
+    let mut out = out_of(Slice::<Text>::SCHEMA);
+    let payload = "a€".repeat(16_384);
+    let start = out.push_str(&payload);
+    let texts = out.next::<Text>();
+    let width = payload.len() - 4 * 4095;
+    for index in 0..4096u64 {
+        let at = out.next::<Text>();
+        out.push(&Text::between(at, start + 4 * index, width));
+    }
+    let at = out.next::<Slice<Text>>();
+    out.push(&Slice::<Text>::between(at, texts, 4096));
+    let mut buffer = Aligned::of(&out.finish(at));
+    let root = open::<Slice<Text>>(buffer.bytes()).expect("overlapping UTF-8 windows");
+    assert_eq!(root.items().len(), 4096);
+    // Reuse the allocation. The last byte belongs only to the final window.
+    buffer.set(start as usize + payload.len() - 1, 0xff);
+    assert_eq!(
+        open::<Slice<Text>>(buffer.bytes()).err(),
+        Some(FormatError::Invalid { at: start + 4 * 4095, what: "text that is not UTF-8" })
+    );
+}
+
+#[test]
+fn cached_text_still_requires_both_utf8_boundaries() {
+    // Validate the euro sign first, then query inside it or across either end.
+    let payload = "a€z";
+    for (begin, end) in [(2, 4), (1, 3), (0, 3), (2, 5), (0, 5)] {
+        let mut out = out_of(Slice::<Text>::SCHEMA);
+        let start = out.push_str(payload);
+        let texts = out.next::<Text>();
+        out.push(&Text::between(texts, start + 1, 3));
+        let at = out.next::<Text>();
+        let target = start + begin as u64;
+        out.push(&Text::between(at, target, end - begin));
+        let at = out.next::<Slice<Text>>();
+        out.push(&Slice::<Text>::between(at, texts, 2));
+        let buffer = Aligned::of(&out.finish(at));
+        let expected = payload.get(begin..end).ok_or(FormatError::Invalid {
+            at: target,
+            what: "text that is not UTF-8",
+        }).err();
+        let _scope = crate::check_ctx::enter(buffer.bytes());
+        for _ in 0..2 {
+            assert_eq!(open::<Slice<Text>>(buffer.bytes()).err(), expected);
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DagNode {
+    left: Rel<DagNode>,
+    right: Rel<DagNode>,
+    ok: bool,
+    pad: [u8; 3],
+}
+
+// Name this recursive schema directly so its hash does not depend on itself.
+impl Declared for DagNode {
+    const SCHEMA: SchemaHash = schema("verified_tests DagNode 1");
+    type Layout = Fields<(Rel<DagNode>, (Rel<DagNode>, (bool, ([u8; 3], ()))))>;
+}
+
+#[test]
+fn shared_dag_targets_are_checked_once_per_open() {
+    let mut out = out_of(<DagNode as Record>::SCHEMA);
+    let leaf = out.push(&DagNode { left: Rel::NONE, right: Rel::NONE, ok: true, pad: [0; 3] });
+    let mut child = leaf;
+    for _ in 0..60 {
+        let at = out.next::<DagNode>();
+        child = out.push(&DagNode {
+            left: Rel::between(at + offset_of!(DagNode, left) as u64, child),
+            right: Rel::between(at + offset_of!(DagNode, right) as u64, child),
+            ok: true,
+            pad: [0; 3],
+        });
+    }
+    let mut buffer = Aligned::of(&out.finish(child));
+    open::<DagNode>(buffer.bytes()).expect("sixty levels of shared children");
+    let at = leaf + offset_of!(DagNode, ok) as u64;
+    buffer.set(at as usize, 2);
+    assert_eq!(
+        open::<DagNode>(buffer.bytes()).err(),
+        Some(FormatError::Invalid { at, what: "a bool that is neither 0 nor 1" })
+    );
+}
+
 // The reads through the proof, with no check.
 
 fn leaf_unchecked(leaf: &Verified<Leaf>) -> LeafModel {
