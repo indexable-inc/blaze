@@ -1952,10 +1952,12 @@ fn emit_lut_integer(
         && entries.windows(2).all(|pair| delta(pair) == step)
     {
         let idx = lut_index(writer, idx, ty, loc);
-        let scaled = if step.abs() == 1 {
+        // Negating a power of two preserves its trailing zero count.
+        let shift = step.trailing_zeros();
+        let scaled = if shift == 0 {
             idx
         } else {
-            let shift = writer.iconst(ty, u128::from(step.abs().trailing_zeros()), loc);
+            let shift = writer.iconst(ty, u128::from(shift), loc);
             writer.binary(Op::Shl, Flags::NONE, ty, idx, shift, loc)
         };
         if step > 0 && entries[0].integer == 0 {

@@ -481,9 +481,8 @@ fn statement(mut stmt: &[u8], st: &mut State<'_, impl ByteSink>) -> Result<(), &
         if stmt.is_empty() {
             return Ok(());
         }
-        let mut fields = stmt.splitn(2, u8::is_ascii_whitespace);
-        let first = fields.next().expect("non-empty statement");
-        let tail = fields.next().unwrap_or_default();
+        let split = stmt.iter().position(u8::is_ascii_whitespace).unwrap_or(stmt.len());
+        let (first, tail) = stmt.split_at(split);
         if let Some(label_tok) = first.strip_suffix(b":") {
             if !label_tok.is_empty() && label_tok.iter().all(u8::is_ascii_digit) {
                 let num = core::str::from_utf8(label_tok)

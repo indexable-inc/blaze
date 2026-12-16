@@ -23924,8 +23924,13 @@ static void emit_type_def_deps(
         }
         return;
     }
-    /* C requires complete array elements even behind a chain of pointers. */
     if (ty->kind == MB_TY_REF || ty->kind == MB_TY_RAW_PTR) {
+        /* push_c_type emits a pointer to a DST struct as a fat value. */
+        if (ty->inner != NULL && ty->inner->is_dst_struct) {
+            emit_type_def_deps(prog, out_c, ty->inner, defs);
+            return;
+        }
+        /* C requires complete array elements even behind a chain of pointers. */
         const MbType *leaf = array_pointer_leaf(ty);
         if (leaf == NULL) { return; }
         ty = leaf->inner;

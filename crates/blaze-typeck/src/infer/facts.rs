@@ -2890,7 +2890,7 @@ impl<'a> FactCache<'a> {
         // (`Map<Filter<Enumerate<..>, {closure#0}>, {closure#1}>`, blaze-mem's `Slab::iter_mut`),
         // is made from its owner's facts first ([`Self::body_terms`]); the rest is converted
         // around them. Each one's question is folded into the digest below (rule 21).
-        let mut bodies = blaze_hash::IndexSet::new_in(self.alloc);
+        let mut bodies: blaze_hash::IndexSet<Question, Alloc<'a>> = blaze_hash::IndexSet::new_in(self.alloc);
         let hidden_ty = match hidden {
             Some(h) => {
                 let c = self.table(q, h.types);

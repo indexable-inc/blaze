@@ -986,7 +986,7 @@ pub fn infer_private_method_view<'a>(
     }
 
     // 2. Method calls and free calls passing `self`.
-    let mut seen_uses = HashSet::new_in(alloc);
+    let mut seen_uses: HashSet<(ItemKey, u16), Alloc<'a>> = HashSet::new_in(alloc);
     for (ix, &node) in body.exprs.iter().enumerate() {
         let e = ExprId(ix as u32);
         let (recv_opt, args_list) = match node {

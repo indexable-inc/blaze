@@ -397,7 +397,7 @@ fn estimate_kernel_register_pressure<A: Allocator + Copy>(
 ) -> (u32, u32) {
     let mut inv_gprs = 0u32;
     let mut inv_fprs = 0u32;
-    let mut seen_inv = Set::new(SetOpts { hasher: FixedState, alloc, capacity: None });
+    let mut seen_inv: Set<u32, FixedState, A> = Set::new(SetOpts { hasher: FixedState, alloc, capacity: None });
 
     let mut count_inv = |v: u32| {
         let vi = to_idx(v);
