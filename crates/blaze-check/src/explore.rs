@@ -57,10 +57,12 @@ impl Default for Builder {
 
 impl Builder {
     pub fn new() -> Builder {
-        let max_preemptions = match env::var("CHECK_MAX_PREEMPTIONS").as_deref() {
-            Ok("none") => None,
-            Ok(_) => var("CHECK_MAX_PREEMPTIONS"),
-            Err(_) => Some(3),
+        let max_preemptions = match var::<String>("CHECK_MAX_PREEMPTIONS").as_deref() {
+            Some("none") => None,
+            Some(value) => Some(value.parse().unwrap_or_else(|_| {
+                panic!("blaze-check: invalid CHECK_MAX_PREEMPTIONS={value}")
+            })),
+            None => Some(3),
         };
         Builder {
             max_preemptions,

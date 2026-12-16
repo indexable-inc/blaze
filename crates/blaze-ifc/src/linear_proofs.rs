@@ -206,7 +206,7 @@ impl fmt::Display for AuthError {
 impl core::error::Error for AuthError {}
 
 /// Signed wire credential presented to [`AuthGate::verify_and_mint`].
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct AuthCredential {
     /// Subject authenticated by this credential.
     pub subject_id: SubjectId,
@@ -220,6 +220,19 @@ pub struct AuthCredential {
     pub expires_at_tick: u64,
     /// 32-byte keyed BLAKE3 authentication tag.
     pub mac: [u8; 32],
+}
+
+impl fmt::Debug for AuthCredential {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // The complete signed credential is sufficient to request another proof.
+        f.debug_struct("AuthCredential")
+            .field("subject_id", &self.subject_id)
+            .field("tenant_id", &self.tenant_id)
+            .field("granted_role", &self.granted_role)
+            .field("issued_at_tick", &self.issued_at_tick)
+            .field("expires_at_tick", &self.expires_at_tick)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Linear, non-`Copy`, non-`Clone` authorization proof for role `R`.
@@ -397,8 +410,8 @@ impl<const MAX_REVOKED: usize> AuthGate<MAX_REVOKED> {
         Ok(())
     }
 
-    /// Verify `cred` in constant time against the signing key, `expected_tenant`, explicit
-    /// `now_tick`, revocation table, and required role `R::LEVEL`; mint linear [`AuthProof<R>`].
+    /// Check the MAC, tenant, time window, full revocation table and role before
+    /// disclosing the first failed check or minting a linear [`AuthProof<R>`].
     pub fn verify_and_mint<R: Role>(
         &self,
         cred: &AuthCredential,
@@ -412,36 +425,42 @@ impl<const MAX_REVOKED: usize> AuthGate<MAX_REVOKED> {
             cred.issued_at_tick,
             cred.expires_at_tick,
         );
-        let mac_ok = ct_eq_bytes(&expected_mac, &cred.mac).declassify_bool();
+        let mac_ok = ct_eq_bytes(&expected_mac, &cred.mac);
         zeroize_bytes(&mut expected_mac);
-        if !mac_ok {
+        let tenant_ok = Choice::from_u64_eq(cred.tenant_id.as_u64(), expected_tenant.as_u64());
+        let outside_window = Choice::from_u64_gt(now_tick, cred.expires_at_tick)
+            .or(Choice::from_u64_lt(now_tick, cred.issued_at_tick));
+        let mut is_revoked = Choice::FALSE;
+        let subject_raw = cred.subject_id.as_u64();
+        for &revoked_raw in self.revoked.iter() {
+            is_revoked = is_revoked.or(Choice::from_u64_eq(revoked_raw, subject_raw));
+        }
+        let insufficient_role = Choice::from_u8_lt(cred.granted_role.as_u8(), R::LEVEL.as_u8());
+
+        // The error variant is public. Preserve signature-first error priority.
+        if !mac_ok.declassify_bool() {
             return Err(AuthError::InvalidSignature);
         }
 
-        if cred.tenant_id != expected_tenant {
+        if !tenant_ok.declassify_bool() {
             return Err(AuthError::TenantMismatch {
                 expected: expected_tenant,
                 actual: cred.tenant_id,
             });
         }
 
-        if now_tick > cred.expires_at_tick || now_tick < cred.issued_at_tick {
+        if outside_window.declassify_bool() {
             return Err(AuthError::TokenExpired {
                 now_tick,
                 expires_at_tick: cred.expires_at_tick,
             });
         }
 
-        let mut is_revoked = Choice::FALSE;
-        let subject_raw = cred.subject_id.as_u64();
-        for &revoked_raw in self.revoked.iter() {
-            is_revoked = is_revoked.or(Choice::from_u64_eq(revoked_raw, subject_raw));
-        }
         if is_revoked.declassify_bool() {
             return Err(AuthError::RevokedSubject { subject_id: cred.subject_id });
         }
 
-        if cred.granted_role < R::LEVEL {
+        if insufficient_role.declassify_bool() {
             return Err(AuthError::InsufficientRole {
                 required: R::LEVEL,
                 granted: cred.granted_role,
@@ -742,7 +761,18 @@ mod tests {
             Err(AuthError::TenantMismatch { .. })
         ));
 
-        // 4. Expired tick rejected.
+        // 4. Both endpoints are inclusive, and a bad signature takes priority.
+        for tick in [100, 200] {
+            assert!(gate.verify_and_mint::<Admin>(&admin_cred, tenant, tick).is_ok());
+        }
+        assert!(matches!(
+            gate.verify_and_mint::<Admin>(&admin_cred, tenant, 99),
+            Err(AuthError::TokenExpired { now_tick: 99, expires_at_tick: 200 })
+        ));
+        assert!(matches!(
+            gate.verify_and_mint::<Admin>(&forged, other_tenant, 201),
+            Err(AuthError::InvalidSignature)
+        ));
         assert!(matches!(
             gate.verify_and_mint::<Admin>(&admin_cred, tenant, 201),
             Err(AuthError::TokenExpired { now_tick: 201, expires_at_tick: 200 })

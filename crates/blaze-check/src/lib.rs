@@ -33,7 +33,7 @@
 
 pub mod cell;
 mod clock;
-#[allow(unsafe_code)]
+#[expect(unsafe_code, reason = "stack switching and OS fiber ownership are confined to coro")]
 mod coro;
 mod explore;
 mod held;

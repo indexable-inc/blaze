@@ -44,6 +44,13 @@ const DOMAIN_PROOF_DIGEST: &str = "blaze-verify v1 verified-proof";
 pub struct ProofDigest(pub [u8; 32]);
 
 impl ProofDigest {
+    /// The same standalone goal commitment is used at proof creation and replay.
+    pub(crate) fn predicate(ir: &VerifyIr<'_>, pred: PredId) -> Result<Self, VerifyError> {
+        let mut hasher = blaze_blake3::Hasher::new_derive_key(DOMAIN_PROOF_DIGEST);
+        ir.hash_pred_into(pred, &mut hasher, 0)?;
+        Ok(Self(hasher.finalize()))
+    }
+
     /// Returns the raw 32-byte digest.
     #[inline]
     pub const fn as_bytes(&self) -> &[u8; 32] {
@@ -816,9 +823,7 @@ fn solve_query_planted<'id>(
         return Err(reason);
     }
 
-    let mut hasher = blaze_blake3::Hasher::new_derive_key(DOMAIN_PROOF_DIGEST);
-    ir.hash_pred_into(original_pred, &mut hasher, 0).map_err(UnknownReason::IrError)?;
-    let digest = ProofDigest(hasher.finalize());
+    let digest = ProofDigest::predicate(ir, original_pred).map_err(UnknownReason::IrError)?;
     Ok(QueryAnswer::Proved(VerifiedProof::mint(digest, 1, ctx.budget.used(), prune_stats)))
 }
 

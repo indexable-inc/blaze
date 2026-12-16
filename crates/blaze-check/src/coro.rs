@@ -4,8 +4,8 @@
 //! change at a schedule point is one switch; the explorer gets the thread back only at a
 //! [`suspend`] (a finding, a new thread to start, the end of the execution) or a job's end.
 //!
-//! On x86-64 and aarch64 Unix a switch saves the callee-saved registers on the stack it leaves
-//! and loads them from the one it enters (a few instructions; [`switch`]), on stacks mapped with
+//! On x86-64 and aarch64 Linux and macOS a switch saves the callee-saved registers on the stack it leaves
+//! and loads them from the one it enters, on stacks mapped with
 //! a guard page below them. On Windows a coroutine is a fiber. A coroutine runs one job after
 //! another on the same stack, so stacks are made once per model and reused by every execution.
 //!
@@ -61,8 +61,7 @@ struct Shared {
     ctx: arch::Context,
     /// Its index among the explorer's coroutines: the model thread it runs.
     index: usize,
-    /// A job was started and has not ended: its frames are live on the stack, and it can be
-    /// switched to.
+    /// A job is queued or running. Only after `run_jobs` takes it are its frames live.
     busy: bool,
 }
 
@@ -82,7 +81,7 @@ thread_local! {
 }
 
 pub(crate) struct Coroutine {
-    /// Owned: freed by `drop` unless the coroutine is busy.
+    /// Owned: freed by `drop` unless suspended inside a job.
     shared: *mut Shared,
     stack: arch::Stack,
 }
@@ -91,17 +90,18 @@ impl Coroutine {
     /// The coroutine that runs model thread `index`.
     pub(crate) fn new(stack_size: usize, index: usize) -> Coroutine {
         assert!(index < MAX_THREADS, "blaze-check: a coroutine past the {MAX_THREADS} a model has");
+        // Finish fallible stack/fiber setup before transferring ownership to a raw pointer.
+        let stack = arch::Stack::new(stack_size);
+        let mut ctx = arch::Context::default();
+        ctx.prepare(&stack);
         // alloc: a coroutine's shared state, once per model thread, kept across executions
         let shared = Box::into_raw(Box::new(Shared {
             job: None,
             ended: None,
-            ctx: arch::Context::default(),
+            ctx,
             index,
             busy: false,
         }));
-        let stack = arch::Stack::new(stack_size, entry_point(), shared.cast());
-        // SAFETY: `shared` was just made and no coroutine runs on it yet.
-        unsafe { (*shared).ctx.prepare(&stack) };
         ALL.with(|all| all[index].set(shared));
         Coroutine { shared, stack }
     }
@@ -123,13 +123,13 @@ impl Coroutine {
         let shared = self.shared;
         // SAFETY: called by the explorer, so no coroutine runs; `shared` is alive.
         assert!(unsafe { (*shared).busy }, "blaze-check: a coroutine resumed with no job");
-        let outer = RUNNING.replace(shared);
-        assert!(outer.is_null(), "blaze-check: a coroutine resumed from inside another");
+        assert!(!inside(), "blaze-check: a coroutine resumed from inside another");
+        RUNNING.set(shared);
         // SAFETY: `shared` is this coroutine's, alive as long as it is (`self` holds it);
         // `ctx` holds the context it saved when it last switched out (or its first frame, made
         // by `prepare` on `self.stack`), which is still mapped: `self` owns the stack.
         unsafe { arch::resume(shared) };
-        let last = RUNNING.replace(outer);
+        let last = RUNNING.replace(ptr::null_mut());
         // SAFETY: `last` is the coroutine that switched back to the explorer: `RUNNING` names
         // the running coroutine, set by `resume` and by `switch_to`, which only switch to
         // registered coroutines, alive while registered. It is switched out now.
@@ -147,19 +147,20 @@ impl Coroutine {
 impl Drop for Coroutine {
     fn drop(&mut self) {
         // SAFETY: dropped by the explorer, so no coroutine runs; `shared` is alive.
-        let (index, busy) = unsafe { ((*self.shared).index, (*self.shared).busy) };
+        let shared = unsafe { &*self.shared };
+        let index = shared.index;
         ALL.with(|all| {
             if all[index].get() == self.shared {
                 all[index].set(ptr::null_mut());
             }
         });
-        if busy {
+        if shared.busy && shared.job.is_none() {
             // Frames of the unfinished job are on the stack and may be pointed into: keep both.
             self.stack.leak();
             return;
         }
-        // SAFETY: made by `Box::into_raw` in `new` and freed only here; the coroutine is idle and
-        // no longer registered, so nothing reaches it again.
+        // SAFETY: sole owner from Box::into_raw, now unregistered. A queued job
+        // has no frames yet, so both it and an idle stack can be dropped normally.
         drop(unsafe { Box::from_raw(self.shared) });
     }
 }
@@ -206,43 +207,45 @@ pub(crate) fn inside() -> bool {
 ///
 /// # Safety
 ///
-/// `shared` is the coroutine's own [`Shared`], alive while the coroutine is.
-unsafe fn run_jobs(shared: *mut Shared) -> ! {
+/// Enter only on a fresh stack after publishing its live `Shared` in `RUNNING`.
+unsafe fn run_jobs() -> ! {
+    // Keep the original pointer across suspensions, never a borrow of the allocation.
+    let shared = RUNNING.get();
     loop {
         // SAFETY: this coroutine runs, so it may touch its own `Shared` (`Shared`'s rule).
         let job = unsafe { (*shared).job.take() };
         let job = job.expect("blaze-check: a coroutine resumed with no job");
         let ended = panic::catch_unwind(AssertUnwindSafe(|| job.run()));
-        // SAFETY: as above.
+        // SAFETY: the job has returned to its own stack. No borrow survives a switch.
         unsafe { (*shared).ended = Some(ended) };
         // SAFETY: `shared` is the coroutine running here.
         unsafe { arch::suspend(shared) };
     }
 }
 
-#[cfg(all(unix, any(target_arch = "x86_64", target_arch = "aarch64")))]
-fn entry_point() -> usize {
-    entry as *const () as usize
+/// The coroutine's first Rust frame, called by `trampoline`.
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+extern "C" fn entry() -> ! {
+    // SAFETY: both resume and switch_to install this stack's live Shared before entry.
+    unsafe { run_jobs() }
 }
 
-/// The coroutine's first Rust frame, called by `trampoline` with the argument `prepare` left.
-#[cfg(all(unix, any(target_arch = "x86_64", target_arch = "aarch64")))]
-extern "C" fn entry(shared: *mut u8) -> ! {
-    // SAFETY: `shared` is the argument `Stack::new` put in the first frame: the coroutine's
-    // `Shared`, alive while it is.
-    unsafe { run_jobs(shared.cast()) }
-}
-
-#[cfg(windows)]
-fn entry_point() -> usize {
-    0
-}
-
-#[cfg(all(unix, any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 mod arch {
     use core::ptr;
+    use std::io::Write;
 
     use super::Shared;
+
+    // Both switch routines save a full 64-bit stack register into a pointer slot.
+    // The CPU architecture alone also matches ILP32 ABIs with four-byte slots.
+    const _: () = assert!(core::mem::size_of::<*mut u8>() == 8);
 
     /// The stack pointers of the two sides of a switch.
     pub(super) struct Context {
@@ -293,16 +296,16 @@ mod arch {
         unsafe { switch(&raw mut (*from).ctx.own, (*to).ctx.own) }
     }
 
-    /// A mapped stack with an unmapped guard page below it.
+    /// A mapped stack with an inaccessible guard page below it.
     pub(super) struct Stack {
-        base: *mut core::ffi::c_void,
+        base: ptr::NonNull<u8>,
         len: usize,
         /// The stack pointer of the first switch into it.
         first: *mut u8,
     }
 
     impl Stack {
-        pub(super) fn new(size: usize, entry: usize, arg: *mut u8) -> Stack {
+        pub(super) fn new(size: usize) -> Stack {
             #[cfg(target_os = "macos")]
             let page = blaze_sys::facts::Aux::from_system()
                 .unwrap_or_else(|error| panic!("blaze-check: reading page size: {error}"))
@@ -315,6 +318,7 @@ mod arch {
             }
             .unwrap_or_else(|error| panic!("blaze-check: reading page size: {error}"))
             .page_size();
+            assert!(page >= 16 && page.is_power_of_two(), "blaze-check: invalid page size {page}");
             let len = size.max(64 << 10)
                 .checked_next_multiple_of(page)
                 .and_then(|usable| usable.checked_add(page))
@@ -335,18 +339,20 @@ mod arch {
             .unwrap_or_else(|error| {
                 panic!("blaze-check: mapping a {len}-byte coroutine stack: {error}")
             });
-            // SAFETY: the first page of the mapping just made: an overflow faults there.
+            // Own the mapping before any further failure, including guard setup.
+            let mut stack = Stack { base, len, first: ptr::null_mut() };
+            // SAFETY: the first page belongs exclusively to this fresh, unused mapping.
             let guarded = unsafe {
                 blaze_sys::posix::io::mprotect(base, page, blaze_sys::posix::io::Prot::NONE)
             };
             if let Err(error) = guarded {
                 panic!("blaze-check: protecting a coroutine stack's guard page: {error}");
             }
-            let top = (base.as_ptr() as usize + len) & !15;
-            // SAFETY: `top` is the 16-aligned end of the mapping, which is writable for far more
-            // than the frame `first_frame` writes below it.
-            let first = unsafe { first_frame(top as *mut usize, entry, arg as usize) };
-            Stack { base: base.as_ptr().cast(), len, first }
+            let top = base.as_ptr().wrapping_add(len);
+            // SAFETY: both base and length are page-aligned, hence 16-aligned. The
+            // final 64 KiB below this one-past pointer are writable and unaliased.
+            stack.first = unsafe { first_frame(top) };
+            stack
         }
 
         pub(super) fn leak(&mut self) {
@@ -357,32 +363,36 @@ mod arch {
     impl Drop for Stack {
         fn drop(&mut self) {
             if self.len != 0 {
-                // SAFETY: the mapping `new` made, which no frame uses: the coroutine is idle.
-                let base = unsafe { core::ptr::NonNull::new_unchecked(self.base.cast::<u8>()) };
-                let _ = unsafe { blaze_sys::posix::io::munmap(base, self.len) };
+                // SAFETY: the original whole mapping, either unused or idle. Drop of a
+                // suspended job sets len to zero before this destructor runs.
+                if let Err(error) = unsafe { blaze_sys::posix::io::munmap(self.base, self.len) } {
+                    // A failed diagnostic must not panic during unwinding.
+                    drop(writeln!(
+                        std::io::stderr(),
+                        "blaze-check: unmapping a {}-byte coroutine stack: {error}",
+                        self.len
+                    ));
+                }
             }
         }
     }
 
     /// The frame `switch` pops on the first switch into a stack: it returns into `trampoline`
-    /// with the entry and its argument in callee-saved registers.
+    /// with the entry in a callee-saved register.
     ///
     /// # Safety
     ///
-    /// `top` is 16-aligned with at least 160 writable bytes below it.
+    /// `top` is 16-aligned with at least 80 writable zero-filled bytes below it.
     #[cfg(target_arch = "x86_64")]
-    unsafe fn first_frame(top: *mut usize, entry: usize, arg: usize) -> *mut u8 {
-        // From the stack pointer up: MXCSR and the x87 control word (their defaults), r15, r14,
-        // r13 (the entry), r12 (its argument), rbx, rbp (0: the end of the frame chain), the
-        // return address, and 16 bytes so the trampoline's call is 16-aligned.
-        let frame: [usize; 10] =
-            [0x037F_0000_1F80, 0, 0, entry, arg, 0, 0, trampoline as usize, 0, 0];
-        // SAFETY: the caller's contract.
-        unsafe {
-            let sp = top.sub(frame.len());
-            sp.copy_from_nonoverlapping(frame.as_ptr(), frame.len());
-            sp.cast()
-        }
+    unsafe fn first_frame(top: *mut u8) -> *mut u8 {
+        let sp = top.wrapping_sub(80);
+        // SAFETY: aligned first slot of the fresh frame, MXCSR then x87 control word.
+        unsafe { sp.cast::<u64>().write(0x037F_0000_1F80) };
+        // SAFETY: after the control slot, r15 and r14, switch pops r13 at byte 24.
+        unsafe { sp.wrapping_add(24).cast::<*const ()>().write(super::entry as *const ()) };
+        // SAFETY: after r12, rbx and rbp, ret consumes bytes 56..64, leaving rsp aligned.
+        unsafe { sp.wrapping_add(56).cast::<*const ()>().write(trampoline as *const ()) };
+        sp
     }
 
     /// # Safety
@@ -417,39 +427,35 @@ mod arch {
         )
     }
 
+    /// # Safety
+    /// Enter via the initial frame with r13 holding entry and rsp aligned for a call.
     #[cfg(target_arch = "x86_64")]
     #[unsafe(naked)]
     unsafe extern "C" fn trampoline() {
-        core::arch::naked_asm!("mov rdi, r12", "call r13", "ud2")
+        core::arch::naked_asm!("call r13", "ud2")
     }
 
     /// # Safety
     ///
-    /// As the x86-64 one.
+    /// `top` is 16-aligned with at least 176 writable zero-filled bytes below it.
     #[cfg(target_arch = "aarch64")]
-    unsafe fn first_frame(top: *mut usize, entry: usize, arg: usize) -> *mut u8 {
-        // From the stack pointer up: x19 (the argument), x20 (the entry), x21 to x28, x29 (0:
-        // the end of the frame chain), x30 (the return address), d8 to d15.
-        let mut frame = [0usize; 20];
-        frame[0] = arg;
-        frame[1] = entry;
-        frame[11] = trampoline as *const () as usize;
-        // SAFETY: the caller's contract.
-        unsafe {
-            let sp = top.sub(frame.len());
-            sp.copy_from_nonoverlapping(frame.as_ptr(), frame.len());
-            sp.cast()
-        }
+    unsafe fn first_frame(top: *mut u8) -> *mut u8 {
+        let sp = top.wrapping_sub(176);
+        // SAFETY: x20 is the second aligned slot in the fresh frame.
+        unsafe { sp.wrapping_add(8).cast::<*const ()>().write(super::entry as *const ()) };
+        // SAFETY: x30 follows x19..x29. d8..d15 and FPCR/FPSR start zeroed.
+        unsafe { sp.wrapping_add(88).cast::<*const ()>().write(trampoline as *const ()) };
+        sp
     }
 
     /// # Safety
     ///
-    /// As the x86-64 one.
+    /// `save` is writable and `to` points to a live suspended or initial 176-byte frame.
     #[cfg(target_arch = "aarch64")]
     #[unsafe(naked)]
     unsafe extern "C" fn switch(_save: *mut *mut u8, _to: *mut u8) {
         core::arch::naked_asm!(
-            "sub sp, sp, #160",
+            "sub sp, sp, #176",
             "stp x19, x20, [sp, #0]",
             "stp x21, x22, [sp, #16]",
             "stp x23, x24, [sp, #32]",
@@ -460,6 +466,9 @@ mod arch {
             "stp d10, d11, [sp, #112]",
             "stp d12, d13, [sp, #128]",
             "stp d14, d15, [sp, #144]",
+            "mrs x2, fpcr",
+            "mrs x3, fpsr",
+            "stp x2, x3, [sp, #160]",
             "mov x2, sp",
             "str x2, [x0]",
             "mov sp, x1",
@@ -473,21 +482,27 @@ mod arch {
             "ldp d10, d11, [sp, #112]",
             "ldp d12, d13, [sp, #128]",
             "ldp d14, d15, [sp, #144]",
-            "add sp, sp, #160",
+            "ldp x2, x3, [sp, #160]",
+            "msr fpcr, x2",
+            "msr fpsr, x3",
+            "add sp, sp, #176",
             "ret",
         )
     }
 
+    /// # Safety
+    /// Enter via the initial frame with x20 holding entry and sp aligned for a call.
     #[cfg(target_arch = "aarch64")]
     #[unsafe(naked)]
     unsafe extern "C" fn trampoline() {
-        core::arch::naked_asm!("mov x0, x19", "blr x20", "brk #1")
+        core::arch::naked_asm!("blr x20", "brk #1")
     }
 }
 
 #[cfg(windows)]
 mod arch {
     use core::{cell::Cell, ffi::c_void, ptr};
+    use std::io::Write;
 
     use blaze_sys::windows::WinError;
     use blaze_sys::windows::threading::{
@@ -553,16 +568,18 @@ mod arch {
         fiber: *mut c_void,
     }
 
-    unsafe extern "system" fn fiber_entry(arg: *mut c_void) {
-        // SAFETY: `arg` is the coroutine's `Shared`, given to `CreateFiberEx`.
-        unsafe { super::run_jobs(arg.cast()) }
+    /// # Safety
+    /// Called only by Windows on the new fiber after resume or hand_over.
+    unsafe extern "system" fn fiber_entry(_: *mut c_void) {
+        // SAFETY: both paths install the fiber's live Shared in RUNNING before switching.
+        unsafe { super::run_jobs() }
     }
 
     impl Stack {
-        pub(super) fn new(size: usize, _: usize, arg: *mut u8) -> Stack {
-            // SAFETY: a new fiber whose start routine runs jobs from `arg`, which outlives it.
+        pub(super) fn new(size: usize) -> Stack {
+            // SAFETY: the system-ABI callback ignores the null argument and cannot return.
             let fiber = unsafe {
-                CreateFiberEx(0, size, FIBER_FLAG_FLOAT_SWITCH, Some(fiber_entry), arg.cast())
+                CreateFiberEx(0, size, FIBER_FLAG_FLOAT_SWITCH, Some(fiber_entry), ptr::null())
             };
             assert!(
                 !fiber.is_null(),
@@ -588,13 +605,13 @@ mod arch {
 
     /// The OS thread as a fiber for as long as a model runs on it.
     pub(crate) struct Host {
-        converted: bool,
+        _thread_bound: core::marker::PhantomData<*mut ()>,
     }
 
     impl Host {
         pub(crate) fn new() -> Host {
-            // SAFETY: asks whether this thread is a fiber already.
             assert!(
+                // SAFETY: asks whether this thread is a fiber already.
                 !unsafe { IsThreadAFiber() }.is_true(),
                 "blaze-check: a model runs on a thread that is already a fiber"
             );
@@ -606,24 +623,35 @@ mod arch {
                 WinError::last()
             );
             HOST.set(fiber);
-            Host { converted: true }
+            Host { _thread_bound: core::marker::PhantomData }
         }
     }
 
     impl Drop for Host {
         fn drop(&mut self) {
-            if self.converted {
-                HOST.set(ptr::null_mut());
-                // SAFETY: this thread was converted by `new` and runs on its own fiber again.
-                unsafe { ConvertFiberToThread() };
+            HOST.set(ptr::null_mut());
+            // SAFETY: this non-Send guard owns the conversion and outlives all resumes.
+            if !unsafe { ConvertFiberToThread() }.is_true() {
+                let error = WinError::last();
+                // A failed diagnostic must not panic during unwinding.
+                drop(writeln!(
+                    std::io::stderr(),
+                    "blaze-check: restoring the model's thread: {error}"
+                ));
             }
         }
     }
 }
 
-#[cfg(not(any(windows, all(unix, any(target_arch = "x86_64", target_arch = "aarch64")))))]
+#[cfg(not(any(
+    windows,
+    all(
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+)))]
 compile_error!(
-    "blaze-check has coroutines for x86-64 and aarch64 Unix and for Windows; this target has none"
+    "blaze-check supports x86-64 and aarch64 Linux and macOS, and Windows"
 );
 
 /// What the OS thread needs while a model's coroutines run on it: nothing on Unix, its own fiber

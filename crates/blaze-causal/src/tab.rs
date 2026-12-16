@@ -206,8 +206,8 @@ pub fn summary_to_value<'a, A: Allocator + Copy>(
     let mut total_dur_ns = 0u64;
     let mut wasted_dur_ns = 0u64;
 
-    for row in graph.rows() {
-        if row.parent_idx < 0 {
+    for (index, row) in graph.rows().iter().enumerate() {
+        if row.is_root_at(index) {
             root_count = root_count.saturating_add(1);
         }
         if row.identical {

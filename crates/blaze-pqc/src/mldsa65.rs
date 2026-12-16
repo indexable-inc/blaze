@@ -96,7 +96,7 @@ const INV_256_MOD_Q: u64 = 8_347_681; // 256^(-1) mod Q
 pub enum MlDsaError {
     /// Byte slice length did not match the algorithm's fixed wire length.
     InvalidLength { expected: usize, got: usize },
-    /// Secret key encoding contained out-of-range `s1`/`s2` nibble values (`> 2 * eta`).
+    /// The secret key has out-of-range coefficients or inconsistent `tr` or `t0`.
     InvalidSecretKey,
     /// Pure ML-DSA context string exceeded the 255-byte FIPS 204 limit.
     ContextTooLong { len: usize },
@@ -879,27 +879,24 @@ pub struct MlDsa65SecretKey {
 
 impl MlDsa65SecretKey {
     /// Decode and validate a 4032-byte `ML-DSA-65` secret key, checking `s1`/`s2` nibble bounds
-    /// (`<= 2 * eta`) and `tr == SHAKE256(pk, 64)` in constant time.
+    /// (`<= 2 * eta`), the packed low bits `t0`, and `tr == SHAKE256(pk, 64)`.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, MlDsaError> {
-        if bytes.len() != ML_DSA_65_SK_LEN {
-            return Err(MlDsaError::InvalidLength {
+        let encoded: &[u8; ML_DSA_65_SK_LEN] =
+            bytes.try_into().map_err(|_| MlDsaError::InvalidLength {
                 expected: ML_DSA_65_SK_LEN,
                 got: bytes.len(),
-            });
-        }
-        let eta_slice = bytes.get(S1_OFFSET..T0_OFFSET).ok_or(MlDsaError::InvalidSecretKey)?;
+            })?;
+        let eta_slice = encoded.get(S1_OFFSET..T0_OFFSET).ok_or(MlDsaError::InvalidSecretKey)?;
         if !validate_eta_packed_ct(eta_slice).declassify_bool() {
             return Err(MlDsaError::InvalidSecretKey);
         }
-        let mut arr = [0u8; ML_DSA_65_SK_LEN];
-        arr.copy_from_slice(bytes);
-        let sk = Self { bytes: arr };
-
-        let pk = sk.derive_public_key();
-        let mut expected_tr = [0u8; 64];
-        shake256(pk.as_bytes(), &mut expected_tr);
-        let stored_tr = sk.bytes.get(TR_OFFSET..S1_OFFSET).ok_or(MlDsaError::InvalidSecretKey)?;
-        if !ct_eq(stored_tr, &expected_tr) {
+        // The public key commits only to the high bits. Rebuild both redundant
+        // fields in the owned buffer and compare against the original encoding.
+        let mut sk = Self { bytes: *encoded };
+        let pk = Self::derive_from_bytes(encoded, Some(&mut sk.bytes));
+        let tr = sk.bytes.get_mut(TR_OFFSET..S1_OFFSET).ok_or(MlDsaError::InvalidSecretKey)?;
+        shake256(pk.as_bytes(), tr);
+        if !ct_eq(encoded, &sk.bytes) {
             return Err(MlDsaError::InvalidSecretKey);
         }
         Ok(sk)
@@ -912,8 +909,8 @@ impl MlDsa65SecretKey {
         &self.bytes
     }
 
-    fn unpack_s(&self, s1: &mut [Poly; L], s2: &mut [Poly; K]) {
-        if let Some(bytes) = self.bytes.get(S1_OFFSET..T0_OFFSET) {
+    fn unpack_s(encoded: &[u8; ML_DSA_65_SK_LEN], s1: &mut [Poly; L], s2: &mut [Poly; K]) {
+        if let Some(bytes) = encoded.get(S1_OFFSET..T0_OFFSET) {
             for (poly, src) in s1.iter_mut().chain(s2).zip(bytes.chunks_exact(POLY_ETA_PACKED_LEN)) {
                 unpack_eta(src, poly);
             }
@@ -923,14 +920,21 @@ impl MlDsa65SecretKey {
     /// Derive the corresponding 1952-byte [`MlDsa65PublicKey`] directly from `(rho, s1, s2)`.
     #[must_use]
     pub fn derive_public_key(&self) -> MlDsa65PublicKey {
+        Self::derive_from_bytes(&self.bytes, None)
+    }
+
+    fn derive_from_bytes(
+        encoded: &[u8; ML_DSA_65_SK_LEN],
+        sk: Option<&mut [u8; ML_DSA_65_SK_LEN]>,
+    ) -> MlDsa65PublicKey {
         let mut rho = [0u8; 32];
-        if let Some(src) = self.bytes.get(..KEY_OFFSET) {
+        if let Some(src) = encoded.get(..KEY_OFFSET) {
             rho.copy_from_slice(src);
         }
         let mut s1 = [Poly::ZERO; L];
         let mut s2 = [Poly::ZERO; K];
-        self.unpack_s(&mut s1, &mut s2);
-        let pk = compute_public_key_from_secrets(&rho, &s1, &s2, None);
+        Self::unpack_s(encoded, &mut s1, &mut s2);
+        let pk = compute_public_key_from_secrets(&rho, &s1, &s2, sk);
         zeroize_polys(&mut s1);
         zeroize_polys(&mut s2);
         pk
@@ -1044,7 +1048,7 @@ fn compute_public_key_from_secrets(
         t_i.add_assign(s2_r);
         t_i.freeze_in_place();
 
-        // Reuse the row for t0. Only key generation needs its packed low bits.
+        // Key generation and secret key validation both need the packed low bits.
         for (high, low) in t1_i.0.iter_mut().zip(t_i.0.iter_mut()) {
             (*high, *low) = power2round(*low);
         }
@@ -1149,7 +1153,7 @@ fn sign_internal_parts(
     let mut s1_hat = [Poly::ZERO; L];
     let mut s2_hat = [Poly::ZERO; K];
     let mut t0_hat = [Poly::ZERO; K];
-    sk.unpack_s(&mut s1_hat, &mut s2_hat);
+    MlDsa65SecretKey::unpack_s(&sk.bytes, &mut s1_hat, &mut s2_hat);
     for poly in s1_hat.iter_mut().chain(&mut s2_hat) {
         poly.ntt();
     }
@@ -1787,6 +1791,14 @@ mod tests {
         bad_tr_bytes[64] ^= 0x01;
         assert_eq!(
             MlDsa65SecretKey::from_bytes(&bad_tr_bytes).err(),
+            Some(MlDsaError::InvalidSecretKey)
+        );
+
+        // Changing t0 leaves the derived public key and its digest unchanged.
+        let mut bad_t0_bytes = *sk.as_bytes();
+        bad_t0_bytes[super::T0_OFFSET] ^= 1;
+        assert_eq!(
+            MlDsa65SecretKey::from_bytes(&bad_t0_bytes).err(),
             Some(MlDsaError::InvalidSecretKey)
         );
     }

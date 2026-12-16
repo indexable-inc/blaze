@@ -246,10 +246,8 @@ const LN_10_UP: (u128, u128) = (2_302_585_093, 1_000_000_000);
 /// found with chance at least `1 - 10^-nines`: `ceil(n * k^(d-1) * nines * ln 10)`, since
 /// `r` runs miss with chance at most `exp(-r / (n k^(d-1)))`. At least 1; `u64::MAX` past it.
 pub fn priority_runs(threads: u32, steps: u32, depth: u32, nines: u32) -> u64 {
-    let mut space = u128::from(threads.max(1));
-    for _ in 1..depth.max(1) {
-        space = space.saturating_mul(u128::from(steps.max(1)));
-    }
+    let drops = u128::from(steps.max(1)).saturating_pow(depth.saturating_sub(1));
+    let space = u128::from(threads.max(1)).saturating_mul(drops);
     let needed = space.saturating_mul(u128::from(nines)).saturating_mul(LN_10_UP.0);
     let needed = needed.div_ceil(LN_10_UP.1);
     u64::try_from(needed).unwrap_or(u64::MAX).max(1)

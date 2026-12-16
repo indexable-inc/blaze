@@ -13,19 +13,51 @@ use core::{
 
 pub use core::sync::atomic::{Ordering, compiler_fence};
 
-use crate::rt::{self, At, FENCE, Kind, Op, Runtime};
+use crate::rt::{self, At, FENCE, Kind, Op, Runtime, memory::Value};
 
-/// A `std` atomic as the model's `u64` values.
+trait Word: Copy {
+    fn encode(self) -> Value;
+    fn decode(value: Value) -> Self;
+}
+
+impl Word for u64 {
+    fn encode(self) -> Value {
+        Value::Bits(self)
+    }
+
+    fn decode(value: Value) -> Self {
+        let Value::Bits(bits) = value else {
+            unreachable!("a numeric atomic has a numeric history")
+        };
+        bits
+    }
+}
+
+impl<T> Word for *mut T {
+    fn encode(self) -> Value {
+        Value::Pointer(self.cast())
+    }
+
+    fn decode(value: Value) -> Self {
+        let Value::Pointer(ptr) = value else {
+            unreachable!("a pointer atomic has a pointer history")
+        };
+        ptr.cast()
+    }
+}
+
+/// A `std` atomic and its representation in the model.
 trait Plain {
-    fn get(&self) -> u64;
-    fn put(&self, value: u64);
+    type Word: Word;
+    fn get(&self) -> Self::Word;
+    fn put(&self, value: Self::Word);
 }
 
 /// Where a shim's state is, for the operations every type shares.
 struct Loc<'a, P: Plain> {
     id: &'a Id,
     real: &'a P,
-    init: u64,
+    init: P::Word,
 }
 
 impl<P: Plain> Loc<'_, P> {
@@ -33,7 +65,7 @@ impl<P: Plain> Loc<'_, P> {
         // Each execution starts it from the value it was made with: a `static` touched by an
         // earlier execution, or outside any model (another test in the process), brings none of
         // that in, so a model's outcomes never depend on what ran before it.
-        rt.atomic(self.id, self.init)
+        rt.atomic(self.id, self.init.encode())
     }
 
     fn run<R>(
@@ -41,7 +73,7 @@ impl<P: Plain> Loc<'_, P> {
         at: At,
         what: &'static str,
         kind: Kind,
-        act: impl FnOnce(&mut Runtime, u32, u64) -> Result<R, String>,
+        act: impl FnOnce(&mut Runtime, u32, Value) -> Result<R, String>,
     ) -> Option<R> {
         let obj = Cell::new(0);
         rt::op(
@@ -51,21 +83,23 @@ impl<P: Plain> Loc<'_, P> {
                 obj.set(self.object(rt));
                 Ok(Op { obj: obj.get(), kind })
             },
-            |rt| act(rt, obj.get(), self.real.get()),
+            |rt| act(rt, obj.get(), self.real.get().encode()),
         )
     }
 
-    fn load(&self, at: At, order: Ordering) -> Option<u64> {
+    fn load(&self, at: At, order: Ordering) -> Option<P::Word> {
         check_load(order);
         let kind = if order == Ordering::SeqCst { Kind::Also(FENCE) } else { Kind::Load };
-        self.run(at, "load", kind, |rt, obj, real| rt.load(obj, order, at, real))
+        self.run(at, "load", kind, |rt, obj, real| {
+            rt.load(obj, order, at, real).map(P::Word::decode)
+        })
     }
 
-    fn store(&self, at: At, value: u64, order: Ordering) -> Option<()> {
+    fn store(&self, at: At, value: P::Word, order: Ordering) -> Option<()> {
         check_store(order);
         let kind = if order == Ordering::SeqCst { Kind::Also(FENCE) } else { Kind::Store };
         self.run(at, "store", kind, |rt, obj, real| {
-            rt.store(obj, value, order, at, real)?;
+            rt.store(obj, value.encode(), order, at, real)?;
             self.real.put(value);
             Ok(())
         })
@@ -79,8 +113,8 @@ impl<P: Plain> Loc<'_, P> {
         what: &'static str,
         success: Ordering,
         failure: Ordering,
-        f: impl FnOnce(u64) -> Option<u64>,
-    ) -> Option<Result<u64, u64>> {
+        f: impl FnOnce(P::Word) -> Option<P::Word>,
+    ) -> Option<Result<P::Word, P::Word>> {
         let kind = if success == Ordering::SeqCst || failure == Ordering::SeqCst {
             Kind::Also(FENCE)
         } else {
@@ -89,29 +123,29 @@ impl<P: Plain> Loc<'_, P> {
         self.run(at, what, kind, |rt, obj, real| {
             let new = Cell::new(None);
             let out = rt.rmw(obj, success, failure, at, real, |old| {
-                new.set(f(old));
-                new.get()
+                new.set(f(P::Word::decode(old)));
+                new.get().map(Word::encode)
             })?;
             if let Some(new) = new.get() {
                 self.real.put(new);
             }
-            Ok(out)
+            Ok(out.map(P::Word::decode).map_err(P::Word::decode))
         })
     }
 
-    fn swap(&self, at: At, value: u64, order: Ordering) -> Option<u64> {
+    fn swap(&self, at: At, value: P::Word, order: Ordering) -> Option<P::Word> {
         self.rmw(at, "swap", order, Ordering::Relaxed, |_| Some(value)).map(unwrap_either)
     }
 
     fn compare_exchange(
         &self,
         at: At,
-        current: u64,
-        new: u64,
+        current: P::Word,
+        new: P::Word,
         success: Ordering,
         failure: Ordering,
         weak: bool,
-    ) -> Option<Result<u64, u64>> {
+    ) -> Option<Result<P::Word, P::Word>> {
         check_failure(failure);
         let what = if weak { "compare_exchange_weak" } else { "compare_exchange" };
         let kind = if success == Ordering::SeqCst || failure == Ordering::SeqCst {
@@ -120,11 +154,11 @@ impl<P: Plain> Loc<'_, P> {
             Kind::Rmw
         };
         self.run(at, what, kind, |rt, obj, real| {
-            let out = rt.cas(obj, success, failure, at, real, current, new, weak)?;
+            let out = rt.cas(obj, success, failure, at, real, current.encode(), new.encode(), weak)?;
             if out.is_ok() {
                 self.real.put(new);
             }
-            Ok(out)
+            Ok(out.map(P::Word::decode).map_err(P::Word::decode))
         })
     }
 
@@ -133,8 +167,8 @@ impl<P: Plain> Loc<'_, P> {
         at: At,
         what: &'static str,
         order: Ordering,
-        f: impl FnOnce(u64) -> u64,
-    ) -> Option<u64> {
+        f: impl FnOnce(P::Word) -> P::Word,
+    ) -> Option<P::Word> {
         self.rmw(at, what, order, Ordering::Relaxed, |old| Some(f(old))).map(unwrap_either)
     }
 
@@ -143,29 +177,29 @@ impl<P: Plain> Loc<'_, P> {
     fn plain_write(&self, at: At) {
         let value = rt::with(|rt| {
             let obj = self.object(rt);
-            rt.plain_write(obj, at, self.real.get())
+            rt.plain_write(obj, at, self.real.get().encode())
         });
         match value {
-            Some(Ok(value)) => self.real.put(value),
+            Some(Ok(value)) => self.real.put(P::Word::decode(value)),
             Some(Err(found)) => rt::stop(found),
             None => {}
         }
     }
 
     /// `into_inner`: a non-atomic read of the newest value.
-    fn plain_read(&self, at: At) -> Option<u64> {
+    fn plain_read(&self, at: At) -> Option<P::Word> {
         let value = rt::with(|rt| {
             let obj = self.object(rt);
-            rt.plain_read(obj, at, self.real.get())
+            rt.plain_read(obj, at, self.real.get().encode())
         })?;
         match value {
-            Ok(value) => Some(value),
+            Ok(value) => Some(P::Word::decode(value)),
             Err(found) => rt::stop(found),
         }
     }
 }
 
-fn unwrap_either(out: Result<u64, u64>) -> u64 {
+fn unwrap_either<W>(out: Result<W, W>) -> W {
     match out {
         Ok(it) | Err(it) => it,
     }
@@ -225,6 +259,8 @@ pub fn fence(order: Ordering) {
 macro_rules! atomic_int {
     ($($(#[$attr:meta])* $name:ident($int:ty);)*) => {$(
         impl Plain for imp::$name {
+            type Word = u64;
+
             #[inline]
             fn get(&self) -> u64 {
                 self.load(Relaxed) as u64
@@ -463,6 +499,8 @@ atomic_int! {
 }
 
 impl Plain for imp::AtomicBool {
+    type Word = u64;
+
     #[inline]
     fn get(&self) -> u64 {
         u64::from(self.load(Relaxed))
@@ -642,27 +680,21 @@ impl fmt::Debug for AtomicBool {
 }
 
 impl<T> Plain for imp::AtomicPtr<T> {
+    type Word = *mut T;
+
     #[inline]
-    fn get(&self) -> u64 {
-        self.load(Relaxed).expose_provenance() as u64
+    fn get(&self) -> *mut T {
+        self.load(Relaxed)
     }
 
     #[inline]
-    fn put(&self, value: u64) {
-        self.store(core::ptr::with_exposed_provenance_mut(value as usize), Relaxed);
+    fn put(&self, value: *mut T) {
+        self.store(value, Relaxed);
     }
 }
 
-fn to_ptr<T>(value: u64) -> *mut T {
-    core::ptr::with_exposed_provenance_mut(value as usize)
-}
-
-fn from_ptr<T>(ptr: *mut T) -> u64 {
-    ptr.expose_provenance() as u64
-}
-
-/// `std::sync::atomic::AtomicPtr`. A pointer goes through the model as its address with its
-/// provenance exposed, and comes back with it.
+/// `std::sync::atomic::AtomicPtr`. The model keeps pointers intact, including
+/// when a load selects an older store at the same address.
 pub struct AtomicPtr<T> {
     real: imp::AtomicPtr<T>,
     /// The pointer it was made with (in an atomic: a raw pointer is neither `Send` nor `Sync`).
@@ -676,28 +708,28 @@ impl<T> AtomicPtr<T> {
     }
 
     fn loc(&self) -> Loc<'_, imp::AtomicPtr<T>> {
-        Loc { id: &self.id, real: &self.real, init: from_ptr(self.init.load(Relaxed)) }
+        Loc { id: &self.id, real: &self.real, init: self.init.load(Relaxed) }
     }
 
     #[track_caller]
     pub fn load(&self, order: Ordering) -> *mut T {
         match self.loc().load(Location::caller(), order) {
-            Some(value) => to_ptr(value),
+            Some(value) => value,
             None => self.real.load(order),
         }
     }
 
     #[track_caller]
     pub fn store(&self, ptr: *mut T, order: Ordering) {
-        if self.loc().store(Location::caller(), from_ptr(ptr), order).is_none() {
+        if self.loc().store(Location::caller(), ptr, order).is_none() {
             self.real.store(ptr, order);
         }
     }
 
     #[track_caller]
     pub fn swap(&self, ptr: *mut T, order: Ordering) -> *mut T {
-        match self.loc().swap(Location::caller(), from_ptr(ptr), order) {
-            Some(old) => to_ptr(old),
+        match self.loc().swap(Location::caller(), ptr, order) {
+            Some(old) => old,
             None => self.real.swap(ptr, order),
         }
     }
@@ -711,10 +743,8 @@ impl<T> AtomicPtr<T> {
         failure: Ordering,
     ) -> Result<*mut T, *mut T> {
         let at = Location::caller();
-        match self.loc().compare_exchange(
-            at, from_ptr(current), from_ptr(new), success, failure, false,
-        ) {
-            Some(out) => out.map(to_ptr).map_err(to_ptr),
+        match self.loc().compare_exchange(at, current, new, success, failure, false) {
+            Some(out) => out,
             None => self.real.compare_exchange(current, new, success, failure),
         }
     }
@@ -729,10 +759,8 @@ impl<T> AtomicPtr<T> {
         failure: Ordering,
     ) -> Result<*mut T, *mut T> {
         let at = Location::caller();
-        match self.loc().compare_exchange(
-            at, from_ptr(current), from_ptr(new), success, failure, true,
-        ) {
-            Some(out) => out.map(to_ptr).map_err(to_ptr),
+        match self.loc().compare_exchange(at, current, new, success, failure, true) {
+            Some(out) => out,
             None => self.real.compare_exchange_weak(current, new, success, failure),
         }
     }
@@ -767,7 +795,7 @@ impl<T> AtomicPtr<T> {
     pub fn into_inner(self) -> *mut T {
         let value = self.loc().plain_read(Location::caller());
         match value {
-            Some(value) => to_ptr(value),
+            Some(value) => value,
             None => self.real.into_inner(),
         }
     }

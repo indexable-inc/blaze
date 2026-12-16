@@ -15,7 +15,10 @@ use crate::{
     linear::{History, Spec},
     model,
     path::{Mode, Path},
-    rt::{FENCE, Kind, Object, Op, Runtime, memory},
+    rt::{
+        FENCE, Kind, Object, Op, Runtime,
+        memory::{self, Value::Bits},
+    },
     sync::{
         Arc, Condvar, Mutex, OnceLock, RwLock,
         atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicUsize, Ordering, fence},
@@ -269,31 +272,17 @@ fn compare_exchange_elects_one_winner() {
     assert_eq!(seen, BTreeSet::from([(true, false, 1), (false, true, 2)]));
 }
 
-/// A cell shared between threads, as a crate's own type shares one: `UnsafeCell` is `!Sync`
-/// like std's, so the claim that sharing is safe is the wrapper's, and the model checks it.
-struct Shared<T>(UnsafeCell<T>);
-
-#[allow(unsafe_code)]
-// SAFETY: every access goes through `with`/`with_mut`, which the model checks for races.
-unsafe impl<T: Send> Sync for Shared<T> {}
-
-impl<T> core::ops::Deref for Shared<T> {
-    type Target = UnsafeCell<T>;
-
-    fn deref(&self) -> &UnsafeCell<T> {
-        &self.0
-    }
+// Model threads run on the same host thread. Share the tracked cell between
+// them without making it Sync. Its shadow is reset by the execution epoch.
+std::thread_local! {
+    static SHARED: UnsafeCell<u32> = const { UnsafeCell::new(0) };
 }
 
 #[test]
 fn an_unsynchronized_cell_write_is_a_race() {
     let report = finding(&builder(), || {
-        let cell = Arc::new(Shared(UnsafeCell::new(0u32)));
-        let other = {
-            let cell = cell.clone();
-            thread::spawn(move || cell.with_mut(|_| ()))
-        };
-        cell.with(|_| ());
+        let other = thread::spawn(|| SHARED.with(|cell| cell.with_mut(|_| ())));
+        SHARED.with(|cell| cell.with(|_| ()));
         other.join().unwrap();
     });
     assert!(report.contains("data race"), "{report}");
@@ -303,17 +292,16 @@ fn an_unsynchronized_cell_write_is_a_race() {
 #[test]
 fn a_relaxed_flag_does_not_order_a_cell() {
     let report = finding(&builder(), || {
-        let cell = Arc::new(Shared(UnsafeCell::new(0u32)));
         let flag = Arc::new(AtomicBool::new(false));
         let writer = {
-            let (cell, flag) = (cell.clone(), flag.clone());
+            let flag = flag.clone();
             thread::spawn(move || {
-                cell.with_mut(|_| ());
+                SHARED.with(|cell| cell.with_mut(|_| ()));
                 flag.store(true, Relaxed);
             })
         };
         if flag.load(Relaxed) {
-            cell.with(|_| ());
+            SHARED.with(|cell| cell.with(|_| ()));
         }
         writer.join().unwrap();
     });
@@ -323,20 +311,19 @@ fn a_relaxed_flag_does_not_order_a_cell() {
 #[test]
 fn a_release_acquire_flag_orders_a_cell() {
     builder().check(|| {
-        let cell = Arc::new(Shared(UnsafeCell::new(0u32)));
         let flag = Arc::new(AtomicBool::new(false));
         let writer = {
-            let (cell, flag) = (cell.clone(), flag.clone());
+            let flag = flag.clone();
             thread::spawn(move || {
-                cell.with_mut(|_| ());
+                SHARED.with(|cell| cell.with_mut(|_| ()));
                 flag.store(true, Release);
             })
         };
         if flag.load(Acquire) {
-            cell.with(|_| ());
+            SHARED.with(|cell| cell.with(|_| ()));
         }
         writer.join().unwrap();
-        cell.with(|_| ());
+        SHARED.with(|cell| cell.with(|_| ()));
     });
 }
 
@@ -619,23 +606,42 @@ fn each_model_thread_has_its_own_thread_local() {
 
 #[test]
 fn an_atomic_ptr_publishes_what_it_points_to() {
-    builder().check(|| {
-        let slot = Arc::new(AtomicPtr::<u64>::new(core::ptr::null_mut()));
+    let seen = outcomes(&builder(), || {
+        let owner = Arc::new(AtomicU32::new(0));
+        let slot = Arc::new(AtomicPtr::<AtomicU32>::new(core::ptr::null_mut()));
         let writer = {
             let slot = slot.clone();
+            let owner = owner.clone();
             thread::spawn(move || {
-                let boxed = Box::into_raw(Box::new(7u64));
-                slot.store(boxed, Release);
+                owner.store(7, Relaxed);
+                slot.store(Arc::as_ptr(&owner).cast_mut(), Release);
             })
         };
-        writer.join().unwrap();
+        // Joining first would publish the payload even if the swap lost its acquire.
         let ptr = slot.swap(core::ptr::null_mut(), Acquire);
-        assert!(!ptr.is_null());
-        #[allow(unsafe_code)]
-        // SAFETY: `ptr` is the writer's `Box::into_raw`, which the swap took out of the slot:
-        // nothing else holds it.
-        let boxed = unsafe { Box::from_raw(ptr) };
-        assert_eq!(*boxed, 7);
+        if !ptr.is_null() {
+            assert_eq!(ptr, Arc::as_ptr(&owner).cast_mut());
+            assert_eq!(owner.load(Relaxed), 7);
+        }
+        writer.join().unwrap();
+        !ptr.is_null()
+    });
+    assert_eq!(seen, BTreeSet::from([false, true]));
+}
+
+#[test]
+fn pointer_cas_compares_addresses_and_returns_the_stored_pointer() {
+    builder().check(|| {
+        let mut bytes = [0u8; 2];
+        let first = bytes.as_mut_ptr();
+        let second = first.wrapping_add(1);
+        let mut slot = AtomicPtr::new(first);
+        let expected = core::ptr::without_provenance_mut(first.addr());
+        assert_eq!(slot.compare_exchange(expected, second, AcqRel, Acquire), Ok(first));
+        assert_eq!(slot.compare_exchange(first, first, AcqRel, Acquire), Err(second));
+        *slot.get_mut() = first;
+        assert_eq!(slot.load(Relaxed), first);
+        assert_eq!(slot.into_inner(), first);
     });
 }
 
@@ -656,17 +662,16 @@ fn statics_start_again_in_each_execution() {
 #[test]
 fn a_finding_replays_from_its_schedule() {
     fn racy() {
-        let cell = Arc::new(Shared(UnsafeCell::new(0u32)));
         let flag = Arc::new(AtomicBool::new(false));
         let writer = {
-            let (cell, flag) = (cell.clone(), flag.clone());
+            let flag = flag.clone();
             thread::spawn(move || {
-                cell.with_mut(|_| ());
+                SHARED.with(|cell| cell.with_mut(|_| ()));
                 flag.store(true, Relaxed);
             })
         };
         if flag.load(Relaxed) {
-            cell.with(|_| ());
+            SHARED.with(|cell| cell.with(|_| ()));
         }
         writer.join().unwrap();
     }
@@ -994,6 +999,7 @@ fn freed_bytes_can_not_be_read_but_can_be_allocated_again() {
         crate::cell::read(buffer().wrapping_add(4), 2);
     });
     assert!(report.contains("use after free"), "{report}");
+    assert!(report.contains("bytes 0..2 of the 2-byte access"), "{report}");
     let report = finding(&builder(), || {
         crate::cell::write(buffer(), 8);
         crate::cell::free(buffer(), 8);
@@ -1034,16 +1040,19 @@ fn point(rt: &mut Runtime, obj: u32, kind: Kind) {
 fn one_execution(rt: &mut Runtime, ids: &[Id; 3]) {
     let at = Location::caller();
     rt.begin();
-    let x = rt.atomic(&ids[0], 0);
+    let x = rt.atomic(&ids[0], Bits(0));
     let lock = rt.mutex(&ids[1]);
     let cell = rt.object(&ids[2], |_| Object::Cell(memory::Cell::new()));
     for round in 0..50 {
         point(rt, x, Kind::Store);
-        assert!(rt.store(x, round, Release, at, 0).is_ok());
+        assert!(rt.store(x, Bits(round), Release, at, Bits(0)).is_ok());
         point(rt, x, Kind::Load);
-        assert!(rt.load(x, Acquire, at, 0).is_ok());
+        assert!(rt.load(x, Acquire, at, Bits(0)).is_ok());
         point(rt, x, Kind::Rmw);
-        assert!(rt.rmw(x, AcqRel, Acquire, at, 0, |old| Some(old + 1)).is_ok());
+        assert!(rt.rmw(x, AcqRel, Acquire, at, Bits(0), |old| {
+            let Bits(old) = old else { unreachable!("numeric store") };
+            Some(Bits(old + 1))
+        }).is_ok());
         point(rt, FENCE, Kind::Rmw);
         rt.fence(SeqCst);
         point(rt, lock, Kind::Write);
@@ -1237,13 +1246,11 @@ fn lot_wait_while_for_max_duration_waits_for_notification_outside_a_model() {
 #[test]
 fn unrelated_sc_fences_do_not_publish_a_cell() {
     let report = finding(&builder(), || {
-        let cell = Arc::new(Shared(UnsafeCell::new(0u32)));
-        let other = cell.clone();
-        let child = thread::spawn(move || {
+        let child = thread::spawn(|| {
             fence(SeqCst);
-            other.with(|_| ());
+            SHARED.with(|cell| cell.with(|_| ()));
         });
-        cell.with_mut(|_| ());
+        SHARED.with(|cell| cell.with_mut(|_| ()));
         fence(SeqCst);
         child.join().unwrap();
     });
@@ -1347,10 +1354,10 @@ fn clock_rejects_unseen_sentinel() {
 #[test]
 fn callback_keeps_cell_borrowed_across_spawn() {
     let report = finding(&builder(), || {
-        let cell = Arc::new(Shared(UnsafeCell::new(0u32)));
-        cell.with_mut(|_| {
-            let other = cell.clone();
-            thread::spawn(move || other.with(|_| ())).join().unwrap();
+        SHARED.with(|cell| {
+            cell.with_mut(|_| {
+                thread::spawn(|| SHARED.with(|other| other.with(|_| ()))).join().unwrap();
+            });
         });
     });
     assert!(report.contains("data race"), "{report}");
@@ -1716,14 +1723,14 @@ fn a_later_store_cannot_hide_an_unordered_writer_from_into_inner() {
         let child = thread::spawn(|| ());
         crate::rt::with(|rt| {
             let at = Location::caller();
-            let obj = rt.atomic(&Id::new(0), 0);
+            let obj = rt.atomic(&Id::new(0), Bits(0));
             rt.active = Some(1);
             rt.tick();
-            rt.store(obj, 1, Relaxed, at, 0).unwrap();
+            rt.store(obj, Bits(1), Relaxed, at, Bits(0)).unwrap();
             rt.active = Some(0);
             rt.tick();
-            rt.store(obj, 2, Relaxed, at, 0).unwrap();
-            let error = rt.plain_read(obj, at, 2).unwrap_err();
+            rt.store(obj, Bits(2), Relaxed, at, Bits(0)).unwrap();
+            let error = rt.plain_read(obj, at, Bits(2)).unwrap_err();
             assert!(error.contains("data race"), "{error}");
         }).unwrap();
         child.join().unwrap();

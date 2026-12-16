@@ -352,6 +352,7 @@ fn proof_kernel_accepts_all_five_witness_kinds_and_rejects_planted_bad_witnesses
                 impl_digest: ref_impl,
                 domain_min: 0,
                 domain_max: 255,
+                required_equivalence_digest: step_proof.digest(),
             },
         };
         let ref_ok = ProofWitness::RefinementWitness(RefinementWitnessData {
@@ -364,6 +365,23 @@ fn proof_kernel_accepts_all_five_witness_kinds_and_rejects_planted_bad_witnesses
             equivalence_proof: step_proof,
         });
         assert!(ProofKernel::check_witness(&ref_ob, &ref_ok).is_ok());
+        let ProofWitness::RefinementWitness(valid) = ref_ok else { unreachable!() };
+        let short = ProofWitness::RefinementWitness(RefinementWitnessData {
+            checked_points: 255,
+            ..valid
+        });
+        assert_eq!(
+            ProofKernel::check_witness(&ref_ob, &short),
+            Err(KernelReject::InsufficientRefinementPoints { checked: 255 })
+        );
+        let swapped = ProofWitness::RefinementWitness(RefinementWitnessData {
+            equivalence_proof: base_proof,
+            ..valid
+        });
+        assert_eq!(
+            ProofKernel::check_witness(&ref_ob, &swapped),
+            Err(KernelReject::DigestMismatch { component: DigestComponent::RefinementEquivalence })
+        );
 
         let ref_narrow = ProofWitness::RefinementWitness(RefinementWitnessData {
             proof_key: pk1,
@@ -401,6 +419,12 @@ fn proof_kernel_accepts_all_five_witness_kinds_and_rejects_planted_bad_witnesses
             backing_proof: base_proof,
         });
         assert!(ProofKernel::check_witness(&unsafe_ob, &unsafe_ok).is_ok());
+        let ProofWitness::UnsafeDischargeWitness(mut extra) = unsafe_ok else { unreachable!() };
+        extra.discharged_rule_mask |= rule_bits::CONTRACT;
+        assert!(matches!(
+            ProofKernel::check_witness(&unsafe_ob, &ProofWitness::UnsafeDischargeWitness(extra)),
+            Err(KernelReject::InvalidRuleMask { .. })
+        ));
 
         let unsafe_partial = ProofWitness::UnsafeDischargeWitness(UnsafeDischargeWitnessData {
             proof_key: pk1,
@@ -1016,10 +1040,20 @@ fn dogfood_blaze_subsystem_codedb_queries_proof_cache_and_unsafe_discharge() {
         let slice_cert = {
             let obs = code_db.item_obligations_mut(id_slice_get).ok().unwrap();
             obs.first_mut().unwrap()
-                .discharge_with_witness(&slice_proof_ob, &slice_witness)
+                .discharge_with_witness(&ir, &slice_proof_ob, &slice_witness)
                 .ok()
                 .unwrap()
         };
+        let mut unrelated = UnsafeObligation::new(
+            id_slice_get, 48, UnsafeObligationKind::PtrInBounds, ge0,
+        );
+        assert!(matches!(
+            unrelated.discharge_with_witness(&ir, &slice_proof_ob, &slice_witness),
+            Err(UnsafeProveError::KernelRejected(KernelReject::DigestMismatch {
+                component: DigestComponent::BoundsSolver,
+            }))
+        ));
+        assert!(unrelated.status.is_unproven());
         assert!(proof_db.insert(slice_cert, alloc) == Ok(InsertOutcome::Inserted));
         assert!(code_db.attach_proof_cert(id_slice_get, slice_cert, slice_pk).is_ok());
 
@@ -1396,10 +1430,29 @@ fn valid_entry_args_discharges_safe_refs_and_refuses_raw_ptr_and_unsafe_cell_ali
         second.free(alloc);
         assert!(ob_safe_2.status.is_proved());
 
+        // A different provable predicate under the same key must neither hit nor replace it.
+        let original = db.get(key).unwrap();
+        ob_safe.precondition = ir.pred_true(alloc).unwrap();
+        assert!(matches!(
+            prove_or_reuse_unsafe_obligation(&mut ob_safe, &ir, key, &mut db, alloc),
+            Err(UnsafeProveError::ProofDbError(ProofDbError::ConflictingCertForKey {
+                key: conflict, existing, ..
+            })) if conflict == key && existing == original.cert_digest()
+        ));
+        assert!(ob_safe.status.is_unproven());
+        assert_eq!(db.get(key), Some(original));
+
         // 2. Raw `*const T` has ZERO synthetic validity -> counterexample!
         let raw_nn_e = ir.var(raw_nn, alloc).ok().unwrap();
         let raw_goal = ir.eq(raw_nn_e, one, alloc).ok().unwrap();
         let raw_imp = ir.implies(entry, raw_goal, alloc).ok().unwrap();
+        // Same item, offset, key and rule, but the actual predicate has changed.
+        ob_safe_2.precondition = raw_imp;
+        let stale = prove_or_reuse_unsafe_obligation(&mut ob_safe_2, &ir, key, &mut db, alloc)
+            .ok().unwrap();
+        assert!(matches!(stale, UnsafeCachedDischarge::Counterexample { .. }));
+        stale.free(alloc);
+        assert!(ob_safe_2.status.is_unproven());
         let raw_key = ProofKey::derive(BodyDigest::from_bytes(b"raw_deref"), SpecDigest::from_bytes(b"fn(*const u32)"), &[], &[]);
         let mut ob_raw = UnsafeObligation::new(ItemId(2), 4, UnsafeObligationKind::PtrNonNull, raw_imp);
         let raw_out = prove_or_reuse_unsafe_obligation(&mut ob_raw, &ir, raw_key, &mut db, alloc).ok().unwrap();

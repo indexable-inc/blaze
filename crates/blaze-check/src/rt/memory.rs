@@ -9,6 +9,14 @@ use std::collections::VecDeque;
 use super::{At, Object, Runtime};
 use crate::clock::{Clock, MAX_THREADS, Stamp, Tid};
 
+/// Each history entry retains the pointer that was actually stored. CAS
+/// compares addresses, but equal addresses can carry different provenance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Value {
+    Bits(u64),
+    Pointer(*mut ()),
+}
+
 /// Initial scratch capacity. The history grows to retain every coherent candidate.
 pub(crate) const HISTORY: usize = 128;
 
@@ -16,7 +24,7 @@ const UNSEEN: u32 = u32::MAX;
 
 #[derive(Clone, Debug)]
 pub(crate) struct Store {
-    value: u64,
+    value: Value,
     stamp: Stamp,
     /// What a load that reads it acquires.
     sync: Clock,
@@ -31,7 +39,7 @@ pub(crate) struct Store {
 }
 
 impl Store {
-    fn initial(value: u64) -> Store {
+    fn initial(value: Value) -> Store {
         Store {
             value,
             stamp: Stamp::INIT,
@@ -100,7 +108,7 @@ fn place(at: Option<At>) -> String {
 }
 
 /// Starts the history at `index` again from one initial store, keeping its capacity.
-fn restart(histories: &mut Vec<VecDeque<Store>>, index: usize, value: u64) {
+fn restart(histories: &mut Vec<VecDeque<Store>>, index: usize, value: Value) {
     if histories.len() <= index {
         histories.resize_with(index + 1, VecDeque::new);
     }
@@ -111,7 +119,7 @@ fn restart(histories: &mut Vec<VecDeque<Store>>, index: usize, value: u64) {
 
 impl Runtime {
     /// The atomic `id` names, made with the value `initial` holds now if it names none.
-    pub(crate) fn atomic(&mut self, id: &core::sync::atomic::AtomicU64, initial: u64) -> u32 {
+    pub(crate) fn atomic(&mut self, id: &core::sync::atomic::AtomicU64, initial: Value) -> u32 {
         self.object(id, |rt| {
             let index = rt.objects.len();
             restart(&mut rt.histories, index, initial);
@@ -141,7 +149,7 @@ impl Runtime {
 
     /// Checks an atomic access against the last non-atomic write, records it, and starts the
     /// history again from `real` if `get_mut` changed the value.
-    fn atomic_access(&mut self, obj: u32, thread: Tid, at: At, real: u64) -> Result<(), String> {
+    fn atomic_access(&mut self, obj: u32, thread: Tid, at: At, real: Value) -> Result<(), String> {
         let clock = self.threads[thread].clock;
         let atomic = self.atomic_mut(obj);
         if !atomic.plain.before(&clock) {
@@ -168,8 +176,8 @@ impl Runtime {
         obj: u32,
         ord: Ordering,
         at: At,
-        real: u64,
-    ) -> Result<u64, String> {
+        real: Value,
+    ) -> Result<Value, String> {
         let thread = self.current();
         self.atomic_access(obj, thread, at, real)?;
         let index = self.choose_read(obj, ord, None)?.expect("a load has no success branch");
@@ -184,11 +192,11 @@ impl Runtime {
         success: Ordering,
         failure: Ordering,
         at: At,
-        real: u64,
-        current: u64,
-        new: u64,
+        real: Value,
+        current: Value,
+        new: Value,
         weak: bool,
-    ) -> Result<Result<u64, u64>, String> {
+    ) -> Result<Result<Value, Value>, String> {
         let thread = self.current();
         self.atomic_access(obj, thread, at, real)?;
         if let Some(index) = self.choose_read(obj, failure, Some((current, weak)))? {
@@ -206,7 +214,7 @@ impl Runtime {
         &mut self,
         obj: u32,
         ord: Ordering,
-        cas: Option<(u64, bool)>,
+        cas: Option<(Value, bool)>,
     ) -> Result<Option<usize>, String> {
         let thread = self.current();
         let th = &self.threads[thread];
@@ -247,7 +255,7 @@ impl Runtime {
         Ok(choice.checked_sub(success).map(|index| self.candidates[index]))
     }
 
-    fn observe(&mut self, obj: u32, index: usize, ord: Ordering) -> u64 {
+    fn observe(&mut self, obj: u32, index: usize, ord: Ordering) -> Value {
         let thread = self.current();
         let th = &mut self.threads[thread];
         let store = &mut self.histories[obj as usize][index];
@@ -266,10 +274,10 @@ impl Runtime {
     pub(crate) fn store(
         &mut self,
         obj: u32,
-        value: u64,
+        value: Value,
         ord: Ordering,
         at: At,
-        real: u64,
+        real: Value,
     ) -> Result<(), String> {
         let thread = self.current();
         self.atomic_access(obj, thread, at, real)?;
@@ -277,7 +285,7 @@ impl Runtime {
         Ok(())
     }
 
-    fn push_store(&mut self, obj: u32, thread: Tid, value: u64, ord: Ordering, rmw: bool) {
+    fn push_store(&mut self, obj: u32, thread: Tid, value: Value, ord: Ordering, rmw: bool) {
         let th = &self.threads[thread];
         let clock = th.clock;
         let mut sync = if releases(ord) { clock } else { th.fence_release };
@@ -312,9 +320,9 @@ impl Runtime {
         success: Ordering,
         failure: Ordering,
         at: At,
-        real: u64,
-        f: impl FnOnce(u64) -> Option<u64>,
-    ) -> Result<Result<u64, u64>, String> {
+        real: Value,
+        f: impl FnOnce(Value) -> Option<Value>,
+    ) -> Result<Result<Value, Value>, String> {
         let thread = self.current();
         self.atomic_access(obj, thread, at, real)?;
         let index = self.histories[obj as usize].len() - 1;
@@ -352,7 +360,7 @@ impl Runtime {
 
     /// `get_mut`: a non-atomic write, which every atomic access must happen before. Gives the
     /// newest value, which the caller writes where `&mut` points.
-    pub(crate) fn plain_write(&mut self, obj: u32, at: At, real: u64) -> Result<u64, String> {
+    pub(crate) fn plain_write(&mut self, obj: u32, at: At, real: Value) -> Result<Value, String> {
         let thread = self.tick();
         let clock = self.threads[thread].clock;
         let atomic = self.atomic_mut(obj);
@@ -380,7 +388,7 @@ impl Runtime {
 
     /// `into_inner`: a non-atomic read of the newest value, which every store must happen
     /// before.
-    pub(crate) fn plain_read(&mut self, obj: u32, at: At, real: u64) -> Result<u64, String> {
+    pub(crate) fn plain_read(&mut self, obj: u32, at: At, real: Value) -> Result<Value, String> {
         let thread = self.tick();
         let clock = self.threads[thread].clock;
         let atomic = self.atomic_mut(obj);
@@ -443,7 +451,7 @@ impl Runtime {
         let Some(end) = addr.checked_add(len) else {
             // alloc: a finding's or an error's text, made once, when the model stops
             return Err(format!(
-                "`cell::{kind:?}` at {at} of {len} bytes at {addr:#x} wraps the address space"
+                "`cell::{kind:?}` at {at} of {len} bytes wraps the address space"
             ));
         };
         if len == 0 {
@@ -455,9 +463,12 @@ impl Runtime {
         self.bytes.split(end);
         let (from, to) = self.bytes.range(addr, end);
         for span in &mut self.bytes.spans[from..to] {
-            let start = span.start;
+            // The splits above confine each span to this access. Report offsets so
+            // replaying in a different address space gives the same diagnostic.
+            let start = span.start - addr;
+            let stop = span.end - addr;
             // alloc: called only to report a race
-            let what = || format!("the bytes at {start:#x}..{:#x}", span.end);
+            let what = || format!("bytes {start}..{stop} of the {len}-byte access");
             if span.freed {
                 let found = match kind {
                     Bytes::Read => "use after free: a read",

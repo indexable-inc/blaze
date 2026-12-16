@@ -513,6 +513,50 @@ fn spans_nest_and_finish_closes_one_left_open() {
 }
 
 #[test]
+fn caught_inner_panic_does_not_extend_outer_span() {
+    let tape = Tape::calm();
+    tape.span("outer", |t| {
+        t.coin("a");
+        let caught = catch_unwind(|| {
+            t.span("inner", |inner| {
+                inner.coin("b");
+                panic!("caught inside outer");
+            });
+        });
+        assert!(caught.is_err());
+        t.coin("c");
+    });
+    tape.coin("outside");
+    assert_eq!(
+        finished(&tape).spans,
+        [
+            Span { label: "outer", start: 0, end: 3 },
+            Span { label: "inner", start: 1, end: 3 },
+        ]
+    );
+}
+
+#[test]
+fn stale_span_cannot_close_a_reused_index_after_reset() {
+    let tape = Tape::calm();
+    let stale = catch_unwind(|| {
+        tape.span("old", |t| {
+            t.reset(&[], Tail::Calm);
+            let caught = catch_unwind(|| {
+                t.span("new", |inner| {
+                    inner.coin("a");
+                    panic!("leave the new span open");
+                });
+            });
+            assert!(caught.is_err());
+        });
+    });
+    assert!(stale.is_err());
+    tape.coin("b");
+    assert_eq!(finished(&tape).spans, [Span { label: "new", start: 0, end: 2 }]);
+}
+
+#[test]
 fn a_vecs_elements_are_spans_and_its_length_stays_in_sizes() {
     let mut lengths = BTreeSet::new();
     for seed in 0..64 {

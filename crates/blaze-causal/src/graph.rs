@@ -52,6 +52,15 @@ pub struct CausalGraph<A: Allocator> {
     rows: Vec<CausalRow<A>, A>,
 }
 
+impl<A: Allocator> CausalRow<A> {
+    pub(super) fn is_root_at(&self, index: usize) -> bool {
+        self.parent_idx < 0
+            && self.task_idx.widen_to::<usize>() == index
+            && self.depth == 0
+            && self.root_idx == self.task_idx
+    }
+}
+
 impl<A: Allocator + Clone> Clone for CausalGraph<A> {
     fn clone(&self) -> Self {
         CausalGraph { rows: self.rows.clone() }
@@ -124,8 +133,7 @@ impl<A: Allocator> CausalGraph<A> {
         while let Some(parent) = self.attributed_parent(node) {
             node = parent;
         }
-        let root = &self.rows[node];
-        root.parent_idx < 0 && root.depth == 0 && root.root_idx == root.task_idx
+        self.rows[node].is_root_at(node)
     }
 
     /// Allocator backing this graph's buffers.
@@ -250,9 +258,7 @@ impl<A: Allocator + Copy> CausalGraph<A> {
 
         let mut roots = Vec::new_in(alloc);
         for (i, row) in self.rows.iter().enumerate() {
-            if row.parent_idx < 0 && row.task_idx.widen_to::<usize>() == i
-                && self.has_rooted_path(row.task_idx)
-            {
+            if row.is_root_at(i) {
                 roots.push(RootAttribution {
                     root_idx: row.task_idx,
                     task_id: row.task_id,
