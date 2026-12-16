@@ -386,7 +386,7 @@ pub enum PagerCommitPhase {
     WriteSuperblock,
     /// Phase 4: strict durability barrier `sync()` making the new superblock durable.
     SyncSuperblock,
-    /// Phase 5: reclaim superseded pages via `trim()` and finalize in-memory state.
+    /// Phase 5: reclaim superseded pages after installing the durable generation.
     TrimRetired,
     /// Commit completed cleanly.
     Done,
@@ -397,10 +397,33 @@ pub struct PreparedPagerCommit<A: Allocator> {
     next_sb: Superblock,
     next_bitmap: Vec<u8, A>,
     pages_to_write: Vec<(u64, Block4K), A>,
-    written_cursor: usize,
     retired_to_trim: Vec<u64, A>,
-    superblock_block: Block4K,
     phase: PagerCommitPhase,
+}
+
+/// The pager owns the only commit plan. Only an active transaction can be rolled back.
+pub enum TxState<A: Allocator> {
+    /// No transaction is open.
+    Idle,
+    /// Tentative pages can be changed or discarded.
+    Active,
+    /// The frozen commit is being driven through its durability and reclamation phases.
+    Publishing(PreparedPagerCommit<A>),
+    /// The generation is durable and installed, but reclamation failed.
+    Published { txg: u64 },
+    /// A superblock may have reached storage. Reopen to determine the live generation.
+    ReopenRequired,
+}
+
+impl<A: Allocator> TxState<A> {
+    fn prepared_mut(&mut self) -> Result<&mut PreparedPagerCommit<A>, DbError> {
+        match self {
+            Self::Publishing(prepared) => Ok(prepared),
+            Self::Active => Err(DbError::CommitNotPrepared),
+            Self::Idle | Self::Published { .. } => Err(DbError::NoActiveTransaction),
+            Self::ReopenRequired => Err(DbError::ReopenRequired),
+        }
+    }
 }
 
 impl<A: Allocator> PreparedPagerCommit<A> {
@@ -447,7 +470,7 @@ pub struct Pager<D: BlockDriver, A: Allocator + Copy> {
     committed_bitmap: Vec<u8, A>,
     working_bitmap: Vec<u8, A>,
     cache: ClockCache<A>,
-    in_tx: bool,
+    tx_state: TxState<A>,
     tx_catalog_root: u64,
     tx_schema_hash: [u8; 32],
     tx_next_page: u64,
@@ -493,26 +516,18 @@ impl<D: BlockDriver, A: Allocator + Copy> Pager<D, A> {
         let bm_block = encode_bitmap_page(2, 1, bitmap.as_slice());
         let sb_block = initial_sb.encode();
         let vol = BlockVol::<MAX_BITMAP_BLOCKS>::grant_for_host();
+        let mut pages_written = 0u64;
 
         // Phase 1: write initial bitmap at LBA 2 and zero unused superblock slot 0.
-        let mut slots = [bm_block, Block4K::ZERO];
-        let mut batch = IoBatch::<2>::new();
-        {
-            let mut w = batch.writer();
-            w.push_write(Lba(2), 0).map_err(StorageError::from)?;
-            w.push_write(Lba(0), 1).map_err(StorageError::from)?;
-        }
-        let _ = driver.execute_batch(vol.submit_batch(&batch), &mut slots)?;
+        Self::write_commit_pages::<2>(
+            &mut driver,
+            &[(2, bm_block), (0, Block4K::ZERO)],
+            &mut pages_written,
+        )?;
         driver.execute_sync(vol.sync())?;
 
         // Phase 2: write superblock at LBA 1 (`txg = 1 -> slot 1`) and sync.
-        let mut sb_slots = [sb_block];
-        let mut sb_batch = IoBatch::<1>::new();
-        {
-            let mut w = sb_batch.writer();
-            w.push_write(Lba(1), 0).map_err(StorageError::from)?;
-        }
-        let _ = driver.execute_batch(vol.submit_batch(&sb_batch), &mut sb_slots)?;
+        Self::write_commit_pages::<1>(&mut driver, &[(1, sb_block)], &mut pages_written)?;
         driver.execute_sync(vol.sync())?;
 
         let working_bitmap = Vec::from_slice_in(bitmap.as_slice(), alloc);
@@ -528,7 +543,7 @@ impl<D: BlockDriver, A: Allocator + Copy> Pager<D, A> {
             committed_bitmap: bitmap,
             working_bitmap,
             cache,
-            in_tx: false,
+            tx_state: TxState::Idle,
             tx_catalog_root: initial_sb.catalog_root_pba,
             tx_schema_hash: initial_sb.schema_hash,
             tx_next_page: initial_sb.next_page,
@@ -536,7 +551,7 @@ impl<D: BlockDriver, A: Allocator + Copy> Pager<D, A> {
             tx_allocated: Vec::new_in(alloc),
             tx_retired: Vec::new_in(alloc),
             disk_reads: 0,
-            pages_written: 3,
+            pages_written,
             commits: 1,
             rollbacks: 0,
         })
@@ -550,7 +565,7 @@ impl<D: BlockDriver, A: Allocator + Copy> Pager<D, A> {
 
     /// Opens an existing volume with a custom bounded clock cache size.
     pub fn open_with_cache(
-        driver: D,
+        mut driver: D,
         read_only: bool,
         cache_slots: usize,
         alloc: A,
@@ -560,6 +575,12 @@ impl<D: BlockDriver, A: Allocator + Copy> Pager<D, A> {
             return Err(DbError::VolumeTooSmall { capacity, min_blocks: MIN_VOLUME_BLOCKS });
         }
         let usable_cap = capacity.min(MAX_BITMAP_BLOCKS);
+        // Flush any volatile device writes on writable reopen so recovery never adopts an
+        // unsynced superblock from a prior failed sync that a later power loss could drop.
+        if !read_only {
+            let vol = BlockVol::<MAX_BITMAP_BLOCKS>::grant_for_host();
+            driver.execute_sync(vol.sync())?;
+        }
 
         let mut sb0_blk = Block4K::ZERO;
         let mut sb1_blk = Block4K::ZERO;
@@ -606,7 +627,7 @@ impl<D: BlockDriver, A: Allocator + Copy> Pager<D, A> {
             committed_bitmap,
             working_bitmap,
             cache,
-            in_tx: false,
+            tx_state: TxState::Idle,
             tx_catalog_root: chosen.catalog_root_pba,
             tx_schema_hash: chosen.schema_hash,
             tx_next_page: chosen.next_page,
@@ -670,7 +691,7 @@ impl<D: BlockDriver, A: Allocator + Copy> Pager<D, A> {
     #[inline]
     #[must_use]
     pub const fn active_txg(&self) -> u64 {
-        if self.in_tx {
+        if self.is_in_tx() {
             self.committed_sb.txg + 1
         } else {
             self.committed_sb.txg
@@ -688,7 +709,7 @@ impl<D: BlockDriver, A: Allocator + Copy> Pager<D, A> {
     #[inline]
     #[must_use]
     pub const fn catalog_root_pba(&self) -> u64 {
-        if self.in_tx {
+        if self.is_in_tx() {
             self.tx_catalog_root
         } else {
             self.committed_sb.catalog_root_pba
@@ -699,18 +720,72 @@ impl<D: BlockDriver, A: Allocator + Copy> Pager<D, A> {
     #[inline]
     #[must_use]
     pub const fn schema_hash(&self) -> [u8; 32] {
-        if self.in_tx {
+        if self.is_in_tx() {
             self.tx_schema_hash
         } else {
             self.committed_sb.schema_hash
         }
     }
 
-    /// Returns `true` if a transaction is currently active.
+    /// Read-only view of the transaction and any frozen commit plan.
+    #[inline]
+    #[must_use]
+    pub const fn tx_state(&self) -> &TxState<A> {
+        &self.tx_state
+    }
+
+    /// Returns `true` only while tentative changes are allowed.
     #[inline]
     #[must_use]
     pub const fn is_in_tx(&self) -> bool {
-        self.in_tx
+        match &self.tx_state {
+            TxState::Active => true,
+            TxState::Idle
+            | TxState::Publishing(_)
+            | TxState::Published { .. }
+            | TxState::ReopenRequired => false,
+        }
+    }
+
+    /// A frozen or already published generation must never be rolled back.
+    #[must_use]
+    pub const fn can_rollback(&self) -> bool {
+        self.is_in_tx()
+    }
+
+    /// Whether the durable generation can only be determined by reopening the volume.
+    #[must_use]
+    pub const fn requires_reopen(&self) -> bool {
+        match &self.tx_state {
+            TxState::ReopenRequired => true,
+            TxState::Idle
+            | TxState::Active
+            | TxState::Publishing(_)
+            | TxState::Published { .. } => false,
+        }
+    }
+
+    pub(crate) fn require_active(&self) -> Result<(), DbError> {
+        match &self.tx_state {
+            TxState::Active => Ok(()),
+            TxState::Idle | TxState::Published { .. } => Err(DbError::NoActiveTransaction),
+            TxState::Publishing(_) => Err(DbError::CommitInProgress),
+            TxState::ReopenRequired => Err(DbError::ReopenRequired),
+        }
+    }
+
+    pub(crate) fn require_readable(&self) -> Result<(), DbError> {
+        match &self.tx_state {
+            TxState::Idle | TxState::Active | TxState::Published { .. } => Ok(()),
+            TxState::Publishing(prepared) => match prepared.phase {
+                PagerCommitPhase::WriteDataPages
+                | PagerCommitPhase::SyncDataBarrier
+                | PagerCommitPhase::WriteSuperblock
+                | PagerCommitPhase::SyncSuperblock => Err(DbError::CommitInProgress),
+                PagerCommitPhase::TrimRetired | PagerCommitPhase::Done => Ok(()),
+            },
+            TxState::ReopenRequired => Err(DbError::ReopenRequired),
+        }
     }
 
     /// Returns `true` if opened read-only.
@@ -765,10 +840,13 @@ impl<D: BlockDriver, A: Allocator + Copy> Pager<D, A> {
         if self.read_only {
             return Err(DbError::ReadOnlyVolume);
         }
-        if self.in_tx {
-            return Err(DbError::TransactionAlreadyActive);
+        match &self.tx_state {
+            TxState::Idle | TxState::Published { .. } => {}
+            TxState::Active => return Err(DbError::TransactionAlreadyActive),
+            TxState::Publishing(_) => return Err(DbError::CommitInProgress),
+            TxState::ReopenRequired => return Err(DbError::ReopenRequired),
         }
-        self.in_tx = true;
+        self.tx_state = TxState::Active;
         self.tx_catalog_root = self.committed_sb.catalog_root_pba;
         self.tx_schema_hash = self.committed_sb.schema_hash;
         self.tx_next_page = self.committed_sb.next_page;
@@ -782,9 +860,7 @@ impl<D: BlockDriver, A: Allocator + Copy> Pager<D, A> {
 
     /// Updates the tentative catalog root PBA and schema hash inside an active transaction.
     pub fn set_catalog_root(&mut self, root_pba: u64, schema_hash: [u8; 32]) -> Result<(), DbError> {
-        if !self.in_tx {
-            return Err(DbError::NoActiveTransaction);
-        }
+        self.require_active()?;
         self.tx_catalog_root = root_pba;
         self.tx_schema_hash = schema_hash;
         Ok(())
@@ -795,9 +871,7 @@ impl<D: BlockDriver, A: Allocator + Copy> Pager<D, A> {
         if self.read_only {
             return Err(DbError::ReadOnlyVolume);
         }
-        if !self.in_tx {
-            return Err(DbError::NoActiveTransaction);
-        }
+        self.require_active()?;
         let pba = find_free_pba(self.working_bitmap.as_slice(), self.capacity)
             .ok_or(DbError::OutOfSpace { needed: 1, capacity: self.capacity })?;
         // Push before setting the bitmap bit so an allocation failure never leaks a page bit.
@@ -819,9 +893,7 @@ impl<D: BlockDriver, A: Allocator + Copy> Pager<D, A> {
         if self.read_only {
             return Err(DbError::ReadOnlyVolume);
         }
-        if !self.in_tx {
-            return Err(DbError::NoActiveTransaction);
-        }
+        self.require_active()?;
         if pba < 2 || pba >= self.capacity {
             return Ok(());
         }
@@ -844,9 +916,7 @@ impl<D: BlockDriver, A: Allocator + Copy> Pager<D, A> {
         if self.read_only {
             return Err(DbError::ReadOnlyVolume);
         }
-        if !self.in_tx {
-            return Err(DbError::NoActiveTransaction);
-        }
+        self.require_active()?;
         if pba < 2 || pba >= self.capacity {
             return Err(DbError::PageOutOfRange { page: pba, capacity: self.capacity });
         }
@@ -870,10 +940,11 @@ impl<D: BlockDriver, A: Allocator + Copy> Pager<D, A> {
     /// Reads 4 KiB page `pba`, consulting transaction dirty pages first, then the bounded clock
     /// cache, then the underlying [`BlockDriver`].
     pub fn read_page(&mut self, pba: u64) -> Result<Block4K, DbError> {
+        self.require_readable()?;
         if pba >= self.capacity {
             return Err(DbError::PageOutOfRange { page: pba, capacity: self.capacity });
         }
-        if self.in_tx {
+        if self.is_in_tx() {
             for &(k, ref blk) in self.dirty_pages.as_slice() {
                 if k == pba {
                     return Ok(*blk);
@@ -892,9 +963,7 @@ impl<D: BlockDriver, A: Allocator + Copy> Pager<D, A> {
 
     /// Discards all uncommitted writes and allocations in O(dirty_pages).
     pub fn rollback_tx(&mut self) -> Result<(), DbError> {
-        if !self.in_tx {
-            return Err(DbError::NoActiveTransaction);
-        }
+        self.require_active()?;
         for &pba in self.tx_allocated.as_slice() {
             clear_bitmap_bit(&mut self.working_bitmap, pba);
             self.cache.invalidate(pba);
@@ -905,19 +974,17 @@ impl<D: BlockDriver, A: Allocator + Copy> Pager<D, A> {
         self.tx_catalog_root = self.committed_sb.catalog_root_pba;
         self.tx_schema_hash = self.committed_sb.schema_hash;
         self.tx_next_page = self.committed_sb.next_page;
-        self.in_tx = false;
+        self.tx_state = TxState::Idle;
         self.rollbacks = self.rollbacks.saturating_add(1);
         Ok(())
     }
 
     /// Prepares the 2-phase atomic CoW commit plan without touching the underlying [`BlockDriver`].
-    pub fn prepare_commit(&mut self) -> Result<PreparedPagerCommit<A>, DbError> {
+    pub fn prepare_commit(&mut self) -> Result<&PreparedPagerCommit<A>, DbError> {
         if self.read_only {
             return Err(DbError::ReadOnlyVolume);
         }
-        if !self.in_tx {
-            return Err(DbError::NoActiveTransaction);
-        }
+        self.require_active()?;
         let new_txg = self.committed_sb.txg.checked_add(1).ok_or(DbError::IntegerOverflow)?;
 
         // Allocate fresh PBA for the new durable free bitmap (never overwriting the committed one).
@@ -955,84 +1022,98 @@ impl<D: BlockDriver, A: Allocator + Copy> Pager<D, A> {
             schema_hash: self.tx_schema_hash,
             page_count: self.capacity,
         };
-        let superblock_block = next_sb.encode();
-
-        Ok(PreparedPagerCommit {
+        self.tx_state = TxState::Publishing(PreparedPagerCommit {
             next_sb,
             next_bitmap,
             pages_to_write,
-            written_cursor: 0,
             retired_to_trim: retired,
-            superblock_block,
             phase: PagerCommitPhase::WriteDataPages,
-        })
+        });
+        Ok(self.tx_state.prepared_mut()?)
+    }
+
+    // Only the plan is consumed on failure. A fresh preparation always starts at the first
+    // page, even if some batches already reached storage before a data write failed.
+    fn write_commit_pages<const CAP: usize>(
+        driver: &mut D,
+        pages: &[(u64, Block4K)],
+        pages_written: &mut u64,
+    ) -> Result<(), DbError> {
+        let vol = BlockVol::<MAX_BITMAP_BLOCKS>::grant_for_host();
+        for chunk in pages.chunks(CAP) {
+            let mut slots = [Block4K::ZERO; CAP];
+            let mut batch = IoBatch::<CAP>::new();
+            {
+                let mut writer = batch.writer();
+                for (i, (slot, &(pba, blk))) in slots.iter_mut().zip(chunk).enumerate() {
+                    *slot = blk;
+                    let index = u16::try_from(i).map_err(|_| DbError::IntegerOverflow)?;
+                    writer.push_write(Lba(pba), index).map_err(StorageError::from)?;
+                }
+            }
+            let done = driver.execute_batch(vol.submit_batch(&batch), &mut slots)?;
+            if usize::from(done.completed) != chunk.len() {
+                return Err(DbError::ShortBatchWrite {
+                    expected: chunk.len(),
+                    completed: done.completed,
+                });
+            }
+            *pages_written = pages_written.saturating_add(chunk.len().widen_to::<u64>());
+        }
+        Ok(())
     }
 
     /// Executes one phase of a [`PreparedPagerCommit`], returning the next phase.
     pub fn step_commit_phase<P: Planted<PagerPlant>>(
         &mut self,
-        prepared: &mut PreparedPagerCommit<A>,
         plant: P,
     ) -> Result<PagerCommitPhase, DbError> {
+        let prepared = self.tx_state.prepared_mut()?;
         let vol = BlockVol::<MAX_BITMAP_BLOCKS>::grant_for_host();
         match prepared.phase {
             PagerCommitPhase::WriteDataPages => {
-                while prepared.written_cursor < prepared.pages_to_write.len() {
-                    let remaining = prepared.pages_to_write.len() - prepared.written_cursor;
-                    let chunk = remaining.min(COMMIT_BATCH_CAP);
-                    let mut slots = [Block4K::ZERO; COMMIT_BATCH_CAP];
-                    let mut batch = IoBatch::<COMMIT_BATCH_CAP>::new();
-                    {
-                        let mut writer = batch.writer();
-                        for i in 0..chunk {
-                            let Some(&(pba, blk)) =
-                                prepared.pages_to_write.get(prepared.written_cursor + i)
-                            else {
-                                break;
-                            };
-                            if let Some(slot_buf) = slots.get_mut(i) {
-                                *slot_buf = blk;
-                            }
-                            let slot_u16 = u16::try_from(i).unwrap_or(0);
-                            writer.push_write(Lba(pba), slot_u16).map_err(StorageError::from)?;
-                        }
-                    }
-                    let _ = self.driver.execute_batch(vol.submit_batch(&batch), &mut slots)?;
-                    self.pages_written =
-                        self.pages_written.saturating_add(chunk.widen_to::<u64>());
-                    prepared.written_cursor += chunk;
+                if let Err(err) = Self::write_commit_pages::<COMMIT_BATCH_CAP>(
+                    &mut self.driver,
+                    prepared.pages_to_write(),
+                    &mut self.pages_written,
+                ) {
+                    self.tx_state = TxState::Active;
+                    return Err(err);
                 }
                 prepared.phase = PagerCommitPhase::SyncDataBarrier;
                 Ok(prepared.phase)
             }
             PagerCommitPhase::SyncDataBarrier => {
                 if !plant.has(PagerPlant::SkipPreSuperblockSync) {
-                    self.driver.execute_sync(vol.sync())?;
+                    if let Err(err) = self.driver.execute_sync(vol.sync()) {
+                        self.tx_state = TxState::Active;
+                        return Err(err.into());
+                    }
                 }
                 prepared.phase = PagerCommitPhase::WriteSuperblock;
                 Ok(prepared.phase)
             }
             PagerCommitPhase::WriteSuperblock => {
-                let sb_lba = Lba(prepared.next_sb.txg & 1);
-                let mut slots = [prepared.superblock_block];
-                let mut batch = IoBatch::<1>::new();
-                {
-                    let mut writer = batch.writer();
-                    writer.push_write(sb_lba, 0).map_err(StorageError::from)?;
+                let sb = prepared.next_sb;
+                if let Err(err) = Self::write_commit_pages::<1>(
+                    &mut self.driver,
+                    &[(sb.txg & 1, sb.encode())],
+                    &mut self.pages_written,
+                ) {
+                    self.tx_state = TxState::ReopenRequired;
+                    return Err(err);
                 }
-                let _ = self.driver.execute_batch(vol.submit_batch(&batch), &mut slots)?;
-                self.pages_written = self.pages_written.saturating_add(1);
                 prepared.phase = PagerCommitPhase::SyncSuperblock;
                 Ok(prepared.phase)
             }
             PagerCommitPhase::SyncSuperblock => {
-                self.driver.execute_sync(vol.sync())?;
-                prepared.phase = PagerCommitPhase::TrimRetired;
-                Ok(prepared.phase)
-            }
-            PagerCommitPhase::TrimRetired => {
+                if let Err(err) = self.driver.execute_sync(vol.sync()) {
+                    self.tx_state = TxState::ReopenRequired;
+                    return Err(err.into());
+                }
+                // Durable commit point. Install the complete generation before any fallible
+                // reclamation so the next allocator can never reuse its live pages.
                 for &pba in prepared.retired_to_trim.as_slice() {
-                    let _ = self.driver.execute_trim(vol.trim(Lba(pba), 1))?;
                     self.cache.invalidate(pba);
                 }
                 for &(pba, blk) in prepared.pages_to_write.as_slice() {
@@ -1048,12 +1129,32 @@ impl<D: BlockDriver, A: Allocator + Copy> Pager<D, A> {
                 self.dirty_pages.clear();
                 self.tx_allocated.clear();
                 self.tx_retired.clear();
-                self.in_tx = false;
+                self.tx_catalog_root = self.committed_sb.catalog_root_pba;
+                self.tx_schema_hash = self.committed_sb.schema_hash;
+                self.tx_next_page = self.committed_sb.next_page;
                 self.commits = self.commits.saturating_add(1);
-                prepared.phase = PagerCommitPhase::Done;
+                prepared.phase = PagerCommitPhase::TrimRetired;
                 Ok(prepared.phase)
             }
-            PagerCommitPhase::Done => Ok(PagerCommitPhase::Done),
+            PagerCommitPhase::TrimRetired => {
+                let txg = prepared.next_sb.txg;
+                let mut first_error = None;
+                for &pba in prepared.retired_to_trim.as_slice() {
+                    if let Err(source) = self.driver.execute_trim(vol.trim(Lba(pba), 1)) {
+                        let _ = first_error.get_or_insert(source);
+                    }
+                }
+                if let Some(source) = first_error {
+                    self.tx_state = TxState::Published { txg };
+                    return Err(DbError::CommittedWithTrimError { txg, source });
+                }
+                self.tx_state = TxState::Idle;
+                Ok(PagerCommitPhase::Done)
+            }
+            PagerCommitPhase::Done => {
+                self.tx_state = TxState::Idle;
+                Ok(PagerCommitPhase::Done)
+            }
         }
     }
 
@@ -1064,10 +1165,8 @@ impl<D: BlockDriver, A: Allocator + Copy> Pager<D, A> {
 
     /// Atomically commits the active transaction through the [`Planted<PagerPlant>`] seam.
     pub fn commit_tx_planted<P: Planted<PagerPlant>>(&mut self, plant: P) -> Result<u64, DbError> {
-        let mut prepared = self.prepare_commit()?;
-        while prepared.phase != PagerCommitPhase::Done {
-            let _ = self.step_commit_phase(&mut prepared, plant)?;
-        }
+        self.prepare_commit()?;
+        while self.step_commit_phase(plant)? != PagerCommitPhase::Done {}
         Ok(self.committed_sb.txg)
     }
 }
