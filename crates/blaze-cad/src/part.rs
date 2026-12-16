@@ -105,7 +105,7 @@ pub struct Part<K: Ex = Bound> {
     pub name: Name,
     /// Material role index into `ExportOpts::materials` (defaults to `MaterialRole(0)`).
     pub material: MaterialRole,
-    /// Optional parent part in a scene/model hierarchy (defaults to `None` for a root node).
+    /// Optional exported parent. The placement stays absolute in the CAD assembly.
     pub parent: Option<PartId>,
     /// Per-part triangle budget and tessellation override (defaults to [`PartBudget::Auto`]).
     pub budget: PartBudget,

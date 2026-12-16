@@ -14,6 +14,130 @@ use blaze_deflate::{Level, Limits as InflateLimits, MAX_RATIO, crc32, inflate};
 use crate::tests::heap;
 use crate::*;
 
+#[test]
+fn glb_preview_materials_keep_sparse_extensions_on_their_own_roles() {
+    let base = Material { name: "paint", base_colour: [1.0; 4], metallic: 0.0, roughness: 0.5, .. };
+    let materials = [
+        base,
+        Material {
+            name: "glass",
+            transmission: Some(Transmission {
+                factor: 0.875,
+                ior: 1.625,
+                thickness: 0.125,
+                attenuation_colour: [0.25, 0.5, 1.0],
+                attenuation_distance: 2.0,
+            }),
+            ..base
+        },
+        Material { name: "plain", ..base },
+        Material {
+            name: "fabric",
+            sheen: Some(Sheen { colour: [0.25, 0.5, 0.75], roughness: 0.625 }),
+            anisotropy: Some(Anisotropy { strength: 0.5, rotation: -0.125 }),
+            ..base
+        },
+    ];
+    let scene = Scene { parts: &[], materials: &materials, .. };
+    let limits = Limits::SHIPPED;
+    let opts = GlbOpts { encoding: Encoding::Float, up: Up::Z, limits, alloc: heap(), scratch: heap() };
+    let bytes = glb(&scene, opts).unwrap();
+    let read = GlbReadOpts { up: Up::Z, limits, alloc: heap(), scratch: heap() };
+    let loaded = crate::glb_read::read_glb_with_materials(&bytes, read).unwrap();
+    assert!(loaded.materials().eq(materials.iter().copied()));
+}
+
+#[test]
+fn glb_nonuniform_grid_preserves_tangent_frame_and_linear_rgba() {
+    use blaze_cad_mesh::{Columns, MeshView};
+
+    let colours = [[0, 1, 2, 3], [127, 128, 129, 0], [255, 254, 253, 255]];
+    let view = MeshView::new(Columns {
+        positions: &[[0.0; 3], [4.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+        normals: &[[0.0, 0.0, 1.0]; 3],
+        tangents: &[[0.6, 0.8, 0.0, -1.0]; 3],
+        uvs: &[],
+        colours: &colours,
+        triangles: &[[0, 1, 2]],
+        parts: &[PartId(0)],
+        roles: &[MaterialRole(0)],
+        creases: &[],
+    }).unwrap();
+    let parts = [Part {
+        name: "sheet",
+        parent: None,
+        transform: Transform::IDENTITY,
+        mesh: Some(view),
+        lods: &[],
+        mass: None,
+        joint: None,
+        collider: None,
+        ..
+    }];
+    let materials = [Material { name: "paint", base_colour: [1.0; 4], metallic: 0.0, roughness: 1.0, .. }];
+    let scene = Scene { parts: &parts, materials: &materials, .. };
+    let limits = Limits::SHIPPED;
+    let encoding = Encoding::Quantized { normals: NormalBits::Eight };
+    let bytes = glb(&scene, GlbOpts { encoding, up: Up::Y, limits, alloc: heap(), scratch: heap() }).unwrap();
+    // Inspect the encoded direction independently of our reader. The BIN starts with three
+    // 8-byte positions and three 4-byte normals. Applying the node scale must recover T.
+    let json_len = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
+    let at = 28 + blaze_int::idx(json_len) + 3 * (8 + 4);
+    let tx = f32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+    let ty = f32::from_le_bytes(bytes[at + 4..at + 8].try_into().unwrap());
+    assert!((4.0 * tx / ty - 0.75).abs() < 1e-6);
+
+    let opts = GlbReadOpts { up: Up::Y, limits, alloc: heap(), scratch: heap() };
+    let loaded = read_glb(&bytes, opts).unwrap();
+    let mesh = loaded.parts[0].mesh.as_ref().unwrap().view();
+    assert_eq!(mesh.colours().unwrap(), &colours[..]);
+    for &[x, y, z, w] in mesh.tangents().unwrap() {
+        assert!((x - 0.6).abs() < 1e-6 && (y - 0.8).abs() < 1e-6);
+        assert_eq!([z, w], [0.0, -1.0]);
+    }
+
+    // An omitted material uses glTF defaults. Explicit indices still refer to the file palette.
+    let json = core::str::from_utf8(&bytes[20..20 + blaze_int::idx(json_len)]).unwrap();
+    assert!(!json.contains("\"alphaMode\":\"BLEND\""));
+    let mut bad_tangent = bytes.to_vec();
+    bad_tangent[at + 12..at + 16].fill(0);
+    assert!(matches!(read_glb(&bad_tangent, opts), Err(GlbReadError::BadMesh { .. })));
+    let material_key = "\"material\":";
+    let material_at = 20 + json.find(material_key).unwrap();
+    let mut implicit = bytes.to_vec();
+    implicit[material_at + 1] = b'X';
+    let implicit = read_glb(&implicit, opts).unwrap();
+    assert_eq!(implicit.materials.len(), 2);
+    assert_eq!(implicit.parts[0].mesh.as_ref().unwrap().view().roles(), &[MaterialRole(1)]);
+    assert_eq!(implicit.materials[0].metallic, 0.0);
+    assert_eq!(implicit.materials[1].metallic, 1.0);
+    assert_eq!(implicit.materials[1].textures, MaterialTextures::NONE);
+    let mut bad_index = bytes.to_vec();
+    bad_index[material_at + material_key.len()] = b'1';
+    assert!(matches!(read_glb(&bad_index, opts), Err(GlbReadError::OutOfRange { .. })));
+
+    // A reflected child can have the same name but cannot be folded as a positive grid.
+    let key = "\"scale\":[";
+    let first = json.rfind(key).unwrap() + key.len();
+    let end = first + json[first..].find(',').unwrap();
+    let mut reflected = bytes.to_vec();
+    reflected[20 + first..20 + end].fill(b' ');
+    reflected[20 + first..22 + first].copy_from_slice(b"-1");
+    let reflected = read_glb(&reflected, opts).unwrap();
+    assert_eq!(reflected.parts.len(), 2);
+    assert!(reflected.world_matrix(1).det() < 0.0);
+
+    let mut unsupported = bytes.to_vec();
+    let extension = json.rfind("KHR_mesh_quantization").unwrap();
+    unsupported[20 + extension] = b'X';
+    assert!(matches!(read_glb(&unsupported, opts), Err(GlbReadError::InvalidStructure { .. })));
+
+    let mut invalid = bytes.to_vec();
+    let factor = "\"roughnessFactor\":";
+    invalid[20 + json.find(factor).unwrap() + factor.len()] = b'2';
+    assert!(matches!(read_glb(&invalid, opts), Err(GlbReadError::InvalidStructure { .. })));
+}
+
 /// Build an exact verified closed box mesh `[0..dx] x [0..dy] x [0..dz]` in metres.
 fn make_box_mesh(dx: f32, dy: f32, dz: f32) -> Mesh<'static> {
     let p: [P3; 8] = [

@@ -1356,11 +1356,9 @@ fn render_tile_pixels(
                             shade_hit_sample(full_tape, cam, ctx, o, p, dir, n, eps, sc, stats)
                         }
                     };
-                    for c in 0..4 {
-                        sum[c] += sample[c];
-                    }
+                    shade::accumulate(&mut sum, sample);
                 }
-                let px = resolve_samples(sum, 0.25, ctx.linear_blend);
+                let px = if min_depth.is_finite() { resolve_samples(sum, 0.25, ctx.linear_blend) } else { o.background };
                 let idx = row + (x as usize + p_idx);
                 depth[idx] = min_depth;
                 let off = idx * 4;

@@ -288,7 +288,10 @@ fn resolve_accessor<'a, A: core::alloc::Allocator>(
     Ok(AccessorSlice { data, count, stride, component_type, components })
 }
 
-fn parse_glb_chunks(glb_bytes: &[u8]) -> Result<(&[u8], &[u8]), GltfIoError> {
+fn parse_glb<'b, 's>(
+    glb_bytes: &'b [u8],
+    scratch: Alloc<'s>,
+) -> Result<(Value<Alloc<'s>>, &'b [u8]), GltfIoError> {
     if glb_bytes.len() < 12 || !glb_bytes.starts_with(b"glTF") || read_u32_le(glb_bytes, 4)? != 2
         || usize::try_from(read_u32_le(glb_bytes, 8)?).map_err(|_| GltfIoError::BadHeader)? != glb_bytes.len() {
         return Err(GltfIoError::BadHeader);
@@ -316,7 +319,14 @@ fn parse_glb_chunks(glb_bytes: &[u8]) -> Result<(&[u8], &[u8]), GltfIoError> {
     }
     let json_bytes = json_chunk.ok_or(GltfIoError::MissingJsonChunk)?;
     let bin = bin_chunk.ok_or(GltfIoError::MissingBinChunk)?;
-    Ok((json_bytes, bin))
+    // The container and the embedded glTF document carry independent versions.
+    let root = blaze_json::read_in(json_bytes, blaze_json::Limits::SHIPPED, scratch)
+        .map_err(|_| GltfIoError::JsonParse)?;
+    let version = root.get("asset").and_then(|asset| asset.get("version")).and_then(Value::as_str);
+    if version != Some("2.0") {
+        return Err(GltfIoError::BadHeader);
+    }
+    Ok((root, bin))
 }
 
 type VertexKey = (usize, Option<usize>, Option<usize>);
@@ -348,9 +358,7 @@ pub fn read_glb_skeleton_mesh<'a>(
     alloc: Alloc<'a>,
     scratch: Alloc<'_>,
 ) -> Result<LoadedGlb<'a>, GltfIoError> {
-    let (json_bytes, bin) = parse_glb_chunks(glb_bytes)?;
-    let json_str = core::str::from_utf8(json_bytes).map_err(|_| GltfIoError::JsonParse)?;
-    let root = blaze_json::read_in(json_str.as_bytes(), blaze_json::Limits::SHIPPED, scratch).map_err(|_| GltfIoError::JsonParse)?;
+    let (root, bin) = parse_glb(glb_bytes, scratch)?;
 
     let meshes = root.get("meshes").and_then(Value::as_list).ok_or(GltfIoError::MissingMesh { index: 0 })?;
 
@@ -614,10 +622,7 @@ pub fn read_glb_panel_metadata<'a>(
     alloc: Alloc<'a>,
     scratch: Alloc<'_>,
 ) -> Result<LoadedPanelMap<'a>, GltfIoError> {
-    let (json_bytes, bin) = parse_glb_chunks(glb_bytes)?;
-    let json_str = core::str::from_utf8(json_bytes).map_err(|_| GltfIoError::JsonParse)?;
-    let root = blaze_json::read_in(json_str.as_bytes(), blaze_json::Limits::SHIPPED, scratch)
-        .map_err(|_| GltfIoError::JsonParse)?;
+    let (root, bin) = parse_glb(glb_bytes, scratch)?;
 
     let mut panels = Vec::new_in(alloc);
     let mut tri_panel = Vec::new_in(alloc);

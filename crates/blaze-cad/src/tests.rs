@@ -465,6 +465,32 @@ fn glb_json_chunk(glb: &[u8]) -> &str {
 }
 
 #[test]
+fn exported_child_keeps_assembly_frame_under_mirrored_parent() {
+    let alloc = heap();
+    let mut model = Model::new(ModelOpts { alloc, .. });
+    let block = model.graph().cuboid(BoxOpts { size: mm3(24.0, 32.0, 16.0), .. }).expect("block");
+    let (base, _) = model.add(PartOpts { solid: block, name: "base" }).expect("base");
+    let (child, _) = model.add(PartOpts { solid: block, name: "child" }).expect("child");
+    let parent_frame = Placement::shift(Length::mm(50.0), Length::ZERO, Length::ZERO)
+        .then_after(&Placement::mirror(Axis::X));
+    model.move_part(base, parent_frame).expect("mirror");
+    model.move_part(child, Placement::shift(Length::mm(10.0), Length::ZERO, Length::ZERO)).expect("move");
+    model.set_parent(child, Some(base)).expect("attach");
+    let exported = export_glb(
+        model.graph_ref(), model.parts(),
+        ExportOpts { alloc, scratch: alloc, tolerance: Length::mm(1.0), .. }, None,
+    ).expect("export");
+    let scene = blaze_cad_out::read_glb(&exported.glb, blaze_cad_out::GlbReadOpts {
+        up: blaze_cad_out::Up::Z, limits: blaze_cad_out::Limits::SHIPPED, alloc, scratch: alloc,
+    }).expect("read");
+    assert_eq!(scene.parts[1].parent, Some(0));
+    assert!(scene.parts[1].local_matrix().det() < 0.0);
+    let world = scene.world_matrix(1);
+    assert!(world.det() > 0.0);
+    assert!((world.translation[0] - 0.010).abs() < 1e-9);
+}
+
+#[test]
 fn export_glb_gpu_optimized_lods_colliders_materials_and_hierarchy() {
     let mut model = Model::new(ModelOpts { alloc: heap(), .. });
     let base_solid = model.graph().cuboid(BoxOpts { size: mm3(40.0, 40.0, 20.0), .. }).expect("base");
@@ -1248,6 +1274,16 @@ fn game_asset_workflow_budgets_fidelity_report_and_mesh_preview() {
     assert_eq!(asset.report.parts[2].holes, Some(1), "chimney must preserve its flue hole:\n{}", Shown(&asset.report));
     assert!(asset.report.fidelity_passed, "fidelity checks must pass:\n{}", Shown(&asset.report));
 
+    // The first part's LOD and hull meshes precede the roof in the paired GLB.
+    let walls = &asset.report.parts[0];
+    assert_eq!(walls.collider_hulls, 1);
+    let roof_index = 1 + walls.lod_count + walls.collider_hulls;
+    let prefab = asset.export_flecs_prefab(&materials, &[], blaze_cad_out::FlecsOpts {
+        prefab_name: "Cabin", asset_uri: "cabin.glb", alloc: heap(), scratch: heap(), ..
+    }).expect("prefab");
+    let roof_ref = format!("node: \"roof\", mesh_index: {roof_index} }}");
+    assert!(core::str::from_utf8(&prefab).expect("UTF-8").contains(roof_ref.as_str()));
+
     let report_text = format!("{}", Shown(&asset.report));
     assert!(report_text.contains("walls") && report_text.contains("roof") && report_text.contains("chimney"));
     assert!(report_text.contains("TOTAL (3 parts)"));
@@ -1796,6 +1832,37 @@ fn camera_fidelity_checks_silhouette_seams_decals_and_catches_plants() {
 }
 
 #[test]
+fn atlas_composites_decals_as_straight_alpha_and_preserves_linear_channels() {
+    let mesh = blaze_cad_mesh::MeshView::new(blaze_cad_mesh::Columns {
+        positions: &[[0.0; 3], [0.01, 0.0, 0.0], [0.0, 0.01, 0.0]],
+        normals: &[[0.0, 0.0, 1.0]; 3],
+        tangents: &[[1.0, 0.0, 0.0, 1.0]; 3],
+        uvs: &[[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+        triangles: &[[0, 1, 2]],
+        roles: &[MaterialRole(0)],
+        parts: &[blaze_cad_mesh::PartId(0)],
+        colours: &[],
+        creases: &[],
+    }).expect("triangle");
+    let decal = Decal::new(DecalOpts {
+        name: "ink",
+        frame: AttachmentFrame::from_surface_point(
+            Name::new("plane"), Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0), Vec3::new(0.0, 1.0, 0.0), 0.0, 0.0,
+        ),
+        shape: DecalShape::Circle { radius: Length::mm(20.0) },
+        material: DecalMaterial { base_colour: [1.0, 0.0, 0.0, 0.5], roughness: 0.0, metallic: 1.0, relief: None },
+        ..
+    });
+    let clear = Material { base_colour: [0.0, 0.0, 1.0, 0.0], ..STEEL };
+    let opts = BakeOpts { size: 4, gutter_px: 0, alloc: heap(), scratch: heap(), .. };
+    let maps = bake_surface_maps(&mesh, &[clear], None, &[decal], &[], opts).expect("baked");
+    assert_eq!(&maps.base_colour.rgba[..4], &[255, 0, 0, 128]);
+    assert_eq!(&maps.metallic_roughness.rgba[..4], &[255, 0, 255, 255]);
+    let bad = Material { metallic: f64::NAN, ..clear };
+    assert!(matches!(bake_surface_maps(&mesh, &[bad], None, &[], &[], opts), Err(ModelError::Argument { .. })));
+}
+
+#[test]
 fn power_cell_milestone_curvature_edit_keeps_cover_decal_and_highlights_aligned() {
     use blaze_cad_field::{
         EdgeSelect, GuideRail, GuidedLoftOpts, GuidedStation, LoftContinuity, Profile, ProfileOpts, RadiusProfile, RailPoint,
@@ -1808,7 +1875,7 @@ fn power_cell_milestone_curvature_edit_keeps_cover_decal_and_highlights_aligned(
     const MATS: [Material<'static>; 3] = [
         Material {
             name: "ceramic",
-            base_colour: [0.76, 0.75, 0.71, 1.0],
+            base_colour: [0.76, 0.75, 0.71, 0.75],
             metallic: 0.0,
             roughness: 0.45,
             ..
@@ -2082,7 +2149,7 @@ fn power_cell_milestone_curvature_edit_keeps_cover_decal_and_highlights_aligned(
                 material_regions: &mregs,
                 decals: &decals,
                 finishes: &finishes,
-                bake: Some(AssetBakeOpts { size: 128, gutter_px: 2, bake_cad_normals: true, normal_strength: 1.0 }),
+                bake: Some(AssetBakeOpts { size: 128, gutter_px: 2, bake_cad_normals: true, normal_strength: 0.5 }),
                 fidelity: None,
                 ..
             },
@@ -2099,6 +2166,17 @@ fn power_cell_milestone_curvature_edit_keeps_cover_decal_and_highlights_aligned(
         assert!(h_mesh.view().uvs().is_some(), "housing GLB must carry TEXCOORD_0");
         assert!(h_mesh.view().tangents().is_some(), "housing GLB must carry TANGENT");
         let h_baked = asset.parts[0].baked.as_ref().expect("housing baked");
+        let role = asset.parts[0].baked_role.expect("housing baked role");
+        // The original material and its neutral-factor atlas both require blending.
+        assert_eq!(glb_json_chunk(&asset.glb).matches("\"alphaMode\":\"BLEND\"").count(), 2);
+        let textures = loaded.materials[role.0 as usize].textures;
+        assert_eq!(textures.normal_scale, 1.0, "XY strength is already in the PNG");
+        let image = &loaded.images[textures.normal.expect("normal map") as usize];
+        assert_eq!(image.rgba.as_slice(), h_baked.normal.rgba.as_slice());
+        let prefab = asset.export_flecs_prefab(&MATS, &[], blaze_cad_out::FlecsOpts {
+            prefab_name: "Device", asset_uri: "device.glb", alloc: heap(), scratch: heap(), ..
+        }).expect("prefab");
+        assert!(core::str::from_utf8(&prefab).expect("UTF-8").contains("(cad.UsesMaterial, materials_Device.housing)"));
         assert!(h_baked.decal_texels > 0, "07 decal must bake onto curved housing shoulder");
         assert!(h_baked.covered_texels > 0);
 

@@ -17,9 +17,10 @@
 
 use core::cmp::Ordering;
 
-use blaze_cad_mesh::geom::{D3, dot, point_order, sqrt, tri_normal, unit, wide};
+use blaze_cad_mesh::geom::{D3, P3, dot, sqrt, tri_normal, unit, wide};
 use blaze_cad_mesh::ids::TriId;
-use blaze_cad_mesh::{Verified, bounds, mass_properties};
+use blaze_cad_mesh::measure::surface_bounds;
+use blaze_cad_mesh::{Verified, mass_properties};
 use blaze_int::{Int, idx};
 use blaze_own::{Alloc, AllocFailure, Vec};
 use blaze_text::Writes;
@@ -127,7 +128,7 @@ pub fn blueprint<'a>(
     }
 
     let view = mesh.view();
-    let aabb = bounds(&view);
+    let aabb = surface_bounds(&view);
     let dx = f64::from(aabb.max[0]) - f64::from(aabb.min[0]);
     let dy = f64::from(aabb.max[1]) - f64::from(aabb.min[1]);
     let dz = f64::from(aabb.max[2]) - f64::from(aabb.min[2]);
@@ -140,33 +141,8 @@ pub fn blueprint<'a>(
     let s = opts.scratch;
 
     // 1. Build geometric edge adjacency by exact vertex position (handles split shading vertices).
-    let positions = view.positions();
-    let n_verts = positions.len();
-    let mut order: Vec<u32, Alloc<'_>> = Vec::try_with_capacity_in(n_verts, s)?;
-    for i in 0..n_verts {
-        order.try_push(u32::try_from(i).map_err(|_| BlueprintError::CountOverflow)?).map_err(|r| r.why)?;
-    }
-    order.sort_unstable_by(|&a, &b| point_order(positions[idx(a)], positions[idx(b)]).then(a.cmp(&b)));
-
-    let mut spot_of: Vec<u32, Alloc<'_>> = Vec::try_with_capacity_in(n_verts, s)?;
-    for _ in 0..n_verts {
-        spot_of.try_push(0).map_err(|r| r.why)?;
-    }
-    let mut spot_pos: Vec<D3, Alloc<'_>> = Vec::new_in(s);
-    for &vi in order.iter() {
-        let p = positions[idx(vi)];
-        let is_new = match spot_pos.last() {
-            None => true,
-            Some(&prev) => {
-                let prev_f32 = blaze_cad_mesh::geom::narrow(prev);
-                point_order(p, prev_f32) != Ordering::Equal
-            }
-        };
-        if is_new {
-            spot_pos.try_push(wide(p)).map_err(|r| r.why)?;
-        }
-        spot_of[idx(vi)] = u32::try_from(spot_pos.len() - 1).map_err(|_| BlueprintError::CountOverflow)?;
-    }
+    let spots = mesh.spots(s)?;
+    let spot_of = &spots.of_vertex;
 
     // Compute per-triangle unit normals.
     let n_tris = view.triangle_count();
@@ -203,7 +179,7 @@ pub fn blueprint<'a>(
             j += 1;
         }
         let t1 = if j > i + 1 { Some(half_edges[i + 1].tri) } else { None };
-        geom_edges.try_push(GeomEdge { lo, hi, t0, t1 }).map_err(|r| r.why)?;
+        geom_edges.try_push(GeomEdge { lo: spots.first[idx(lo)], hi: spots.first[idx(hi)], t0, t1 }).map_err(|r| r.why)?;
         i = j;
     }
 
@@ -267,10 +243,14 @@ pub fn blueprint<'a>(
     const ISO_INNER_W: f64 = 440.0;
     const ISO_INNER_H: f64 = 260.0;
 
-    let top_ext = projected_bounds(&spot_pos, &view_top);
-    let front_ext = projected_bounds(&spot_pos, &view_front);
-    let right_ext = projected_bounds(&spot_pos, &view_right);
-    let iso_ext = projected_bounds(&spot_pos, &view_iso);
+    // Only triangle corners belong to the drawing. Unused vertices can be arbitrarily distant.
+    let min = wide(aabb.min);
+    let max = wide(aabb.max);
+    let ortho = |u: usize, v: usize| Bounds2D { min_u: min[u], max_u: max[u], min_v: min[v], max_v: max[v] };
+    let top_ext = ortho(0, 1);
+    let front_ext = ortho(0, 2);
+    let right_ext = ortho(1, 2);
+    let iso_ext = projected_bounds(view.triangles().iter().flatten().map(|&i| wide(view.positions()[idx(i)])), &view_iso);
 
     let ortho_max_u = top_ext.span_u().max(front_ext.span_u()).max(right_ext.span_u());
     let ortho_max_v = top_ext.span_v().max(front_ext.span_v()).max(right_ext.span_v());
@@ -323,7 +303,7 @@ pub fn blueprint<'a>(
     let dec = opts.unit.decimals();
 
     let geometry = ViewGeometry {
-        spot_pos: &spot_pos,
+        positions: view.positions(),
         tri_normals: &tri_normals,
         edges: &geom_edges,
         crease_cos: opts.crease_cos,
@@ -528,12 +508,12 @@ impl ProjSeg {
     }
 }
 
-fn projected_bounds(pts: &[D3], spec: &ViewSpec) -> Bounds2D {
+fn projected_bounds(pts: impl Iterator<Item = D3>, spec: &ViewSpec) -> Bounds2D {
     let mut min_u = f64::INFINITY;
     let mut max_u = f64::NEG_INFINITY;
     let mut min_v = f64::INFINITY;
     let mut max_v = f64::NEG_INFINITY;
-    for &p in pts {
+    for p in pts {
         let u = dot(p, spec.u);
         let v = dot(p, spec.v);
         if u < min_u {
@@ -560,7 +540,7 @@ fn fit_scale(span_u: f64, span_v: f64, max_w: f64, max_h: f64) -> f64 {
 }
 
 struct ViewGeometry<'a> {
-    spot_pos: &'a [D3],
+    positions: &'a [P3],
     tri_normals: &'a [D3],
     edges: &'a [GeomEdge],
     crease_cos: f64,
@@ -609,8 +589,8 @@ fn emit_view(
         if !is_visible && !show_hidden {
             continue;
         }
-        let (x1, y1) = project(geometry.spot_pos[idx(e.lo)]);
-        let (x2, y2) = project(geometry.spot_pos[idx(e.hi)]);
+        let (x1, y1) = project(wide(geometry.positions[idx(e.lo)]));
+        let (x2, y2) = project(wide(geometry.positions[idx(e.hi)]));
         let dx = x2 - x1;
         let dy = y2 - y1;
         if dx * dx + dy * dy < 1e-4 {
@@ -728,4 +708,42 @@ fn emit_svg_line(out: &mut Bytes<'_>, x1: f64, y1: f64, x2: f64, y2: f64, end: &
 #[inline]
 fn put_coord(out: &mut Bytes<'_>, v: f64) {
     out.float_fixed(canon(v), 2);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blaze_cad_mesh::{CheckOpts, Columns, MaterialRole, MeshLimits, MeshView, PartId, check};
+    use crate::tests::heap;
+
+    #[test]
+    fn unused_vertex_cannot_change_dimensions_or_any_projection() {
+        let positions = [
+            [0.0; 3], [1.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 3.0], [1000.0, -4000.0, 500.0],
+        ];
+        let normals = [[0.0, 0.0, 1.0]; 5];
+        let draw = |count: usize| {
+            let view = MeshView::new(Columns {
+                positions: &positions[..count],
+                normals: &normals[..count],
+                triangles: &[[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]],
+                parts: &[PartId(0); 4],
+                roles: &[MaterialRole(0); 4],
+                tangents: &[],
+                uvs: &[],
+                colours: &[],
+                creases: &[],
+            }).unwrap();
+            let solid = check(view, CheckOpts { limits: MeshLimits::SHIPPED, scratch: heap() }).unwrap();
+            blueprint(&solid, BlueprintOpts {
+                part_name: "tetrahedron",
+                unit: BlueprintUnit::Meter,
+                limits: Limits::SHIPPED,
+                alloc: heap(),
+                scratch: heap(),
+                ..
+            }).unwrap()
+        };
+        assert_eq!(draw(4), draw(5));
+    }
 }

@@ -828,7 +828,7 @@ pub(crate) fn validate_opts(fn_name: &'static str, view: &MeshView<'_>, opts: &D
         });
     }
     // 4 * sqrt(3) * 1e9 m fits i64 nanometres, even for doubled bridge spans.
-    if !view.positions().iter().flatten().all(|v| v.abs() <= 1e9) {
+    if !view.triangles().iter().flatten().all(|&i| view.positions()[idx(i)].iter().all(|v| v.abs() <= 1e9)) {
         return Err(PrintError::Argument { function: fn_name, arg: "positions", accepted: "finite coordinates within ±1e9 m" });
     }
     let tris = view.triangle_count();
@@ -914,16 +914,17 @@ pub(crate) fn with_tri_geom<R>(
 ) -> Result<R, PrintError> {
     validate_rotation(rotation)?;
     let tcount = idx(view.triangle_count());
-    let mut raw_min = Vec3::splat(f64::INFINITY);
-    let mut raw_max = Vec3::splat(f64::NEG_INFINITY);
-    for &p in view.positions() {
-        let r = rotation.apply(mesh_point(p));
-        raw_min = raw_min.min(r);
-        raw_max = raw_max.max(r);
-    }
-
     let offset = match placement {
         BedPlacement::CenterOnPlate => {
+            // MeshView permits unreferenced vertices. Only the printed faces
+            // determine the plate contact plane and centre.
+            let mut raw_min = Vec3::splat(f64::INFINITY);
+            let mut raw_max = Vec3::splat(f64::NEG_INFINITY);
+            for &i in view.triangles().iter().flatten() {
+                let r = rotation.apply(mesh_point(view.positions()[idx(i)]));
+                raw_min = raw_min.min(r);
+                raw_max = raw_max.max(r);
+            }
             let cx = 0.5 * (raw_min.x + raw_max.x);
             let cy = 0.5 * (raw_min.y + raw_max.y);
             Vec3::new(

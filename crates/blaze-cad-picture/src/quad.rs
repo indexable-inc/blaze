@@ -241,10 +241,14 @@ fn apply_ink_overlay(
                     let r0 = f64::from(px_slice[0]) / 255.0;
                     let g0 = f64::from(px_slice[1]) / 255.0;
                     let b0 = f64::from(px_slice[2]) / 255.0;
-                    px_slice[0] = quantize(r0 * (1.0 - a) + ink_r * a);
-                    px_slice[1] = quantize(g0 * (1.0 - a) + ink_g * a);
-                    px_slice[2] = quantize(b0 * (1.0 - a) + ink_b * a);
-                    px_slice[3] = 255;
+                    let under = f64::from(px_slice[3]) / 255.0 * (1.0 - a);
+                    let alpha = a + under;
+                    if alpha > 0.0 {
+                        px_slice[0] = quantize((r0 * under + ink_r * a) / alpha);
+                        px_slice[1] = quantize((g0 * under + ink_g * a) / alpha);
+                        px_slice[2] = quantize((b0 * under + ink_b * a) / alpha);
+                        px_slice[3] = quantize(alpha);
+                    }
                 }
             }
         }

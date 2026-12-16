@@ -14,7 +14,7 @@ use crate::texture::{OwnedTexture, TextureView, fbm3, hash2};
 use crate::tonemap::{linear_to_srgb, quantize_u8};
 
 /// Borrowed CC0 PBR texture pack (compatible with AmbientCG / Poly Haven / glTF 2.0 ORM).
-#[derive(Clone, Copy, Default, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct Cc0PackView<'a> {
     /// sRGB RGBA8 base colour map.
     pub albedo: Option<TextureView<'a>>,
@@ -28,6 +28,12 @@ pub struct Cc0PackView<'a> {
     pub hex_tile: bool,
     /// UV repeat scale (`1.0` = use mesh metric UVs verbatim).
     pub uv_scale: [f64; 2],
+}
+
+impl Default for Cc0PackView<'_> {
+    fn default() -> Self {
+        Self::NONE
+    }
 }
 
 impl<'a> Cc0PackView<'a> {
@@ -238,9 +244,10 @@ pub fn synthesize_cc0_pack<'a>(
             let xp = (px + 1) % res;
             let dh_dx = (height[py * res + xp] - height[py * res + xm]) * 0.5 * (res as f64) * 0.06 * bump_gain;
             let dh_dy = (height[yp * res + px] - height[ym * res + px]) * 0.5 * (res as f64) * 0.06 * bump_gain;
-            // OpenGL / glTF tangent-space normal (+Y up, image top-to-bottom -> flip dh_dy).
+            // Both UV coordinates increase with pixel indices. The tangent-space
+            // normal opposes the height gradient along both +U and +V.
             let nx = -dh_dx;
-            let ny = dh_dy;
+            let ny = -dh_dy;
             let nz = 1.0;
             let inv = 1.0 / sqrt(nx * nx + ny * ny + nz * nz);
             normal_px.try_push(quantize_u8(nx * inv * 0.5 + 0.5)).map_err(|r| r.why)?;

@@ -2391,6 +2391,18 @@ pub fn bake_surface_maps<'a>(
             accepted: "a mesh with a non-empty tangents column",
         });
     };
+    let valid_factors = |rgba: [f64; 4], roughness: f64, metallic: f64| {
+        rgba.iter().all(|v| (0.0..=1.0).contains(v))
+            && (0.0..=1.0).contains(&roughness)
+            && (0.0..=1.0).contains(&metallic)
+    };
+    if materials.iter().any(|m| !valid_factors(m.base_colour, m.roughness, m.metallic))
+        || decals.iter().any(|d| !valid_factors(d.material.base_colour, d.material.roughness, d.material.metallic))
+    {
+        return Err(ModelError::Argument {
+            function: "bake_surface_maps", arg: "materials/decals", accepted: "finite RGBA, roughness and metallic in [0, 1]",
+        });
+    }
 
     let s = o.scratch;
     let size_us = o.size as usize;
@@ -2554,14 +2566,10 @@ pub fn bake_surface_maps<'a>(
                 let t_hand = if w0_tan * w0 + w1_tan * w1 + w2_tan * w2 < 0.0 { -1.0 } else { 1.0 };
                 let b_vec = n_shade.cross(t_vec) * t_hand;
 
-                let mut col = [
-                    mat.base_colour[0].clamp(0.0, 1.0),
-                    mat.base_colour[1].clamp(0.0, 1.0),
-                    mat.base_colour[2].clamp(0.0, 1.0),
-                ];
-                let alpha = mat.base_colour[3].clamp(0.0, 1.0);
-                let mut rough = mat.roughness.clamp(0.04, 1.0);
-                let mut metal = mat.metallic.clamp(0.0, 1.0);
+                let mut col = [mat.base_colour[0], mat.base_colour[1], mat.base_colour[2]];
+                let mut alpha = mat.base_colour[3];
+                let mut rough = mat.roughness;
+                let mut metal = mat.metallic;
                 let mut n_world = n_shade;
 
                 // 1. High-resolution CAD normal baking.
@@ -2588,7 +2596,7 @@ pub fn bake_surface_maps<'a>(
                     })?;
                     let g_t = fs.height_grad_world - n_world * fs.height_grad_world.dot(n_world);
                     n_world = (n_world - g_t).normalized().unwrap_or(n_world);
-                    rough = (rough + fs.roughness_delta).clamp(0.04, 1.0);
+                    rough = (rough + fs.roughness_delta).clamp(0.0, 1.0);
 
                     if let Some(wear) = fa.wear.filter(|_| fs.wear_factor > 0.0) {
                         let wf = fs.wear_factor.clamp(0.0, 1.0);
@@ -2596,7 +2604,7 @@ pub fn bake_surface_maps<'a>(
                             col[c] = lerp(col[c], wear.substrate_colour[c].clamp(0.0, 1.0), wf);
                         }
                         metal = lerp(metal, wear.substrate_metallic.clamp(0.0, 1.0), wf);
-                        rough = lerp(rough, wear.substrate_roughness.clamp(0.04, 1.0), wf);
+                        rough = lerp(rough, wear.substrate_roughness.clamp(0.0, 1.0), wf);
                     }
                 }
 
@@ -2614,13 +2622,16 @@ pub fn bake_surface_maps<'a>(
                         hi_res_tape,
                         Some(&mut sc),
                     ) {
-                        let eff_a = (ds.coverage * dec.material.base_colour[3].clamp(0.0, 1.0)).clamp(0.0, 1.0);
-                        if eff_a > 1e-4 {
+                        let eff_a = ds.coverage * dec.material.base_colour[3];
+                        if eff_a > 0.0 {
+                            // Source-over in linear light, retaining straight alpha for PNG/glTF.
+                            alpha = eff_a + (1.0 - eff_a) * alpha;
+                            let weight = eff_a / alpha;
                             for c in 0..3 {
-                                col[c] = lerp(col[c], dec.material.base_colour[c].clamp(0.0, 1.0), eff_a);
+                                col[c] = lerp(col[c], dec.material.base_colour[c], weight);
                             }
-                            rough = lerp(rough, dec.material.roughness.clamp(0.04, 1.0), eff_a);
-                            metal = lerp(metal, dec.material.metallic.clamp(0.0, 1.0), eff_a);
+                            rough = lerp(rough, dec.material.roughness, weight);
+                            metal = lerp(metal, dec.material.metallic, weight);
                             decal_mask[idx] = 1;
                         }
                         if let Some(relief) = dec.material.relief {
@@ -2640,9 +2651,20 @@ pub fn bake_surface_maps<'a>(
                 }
 
                 // 4. Encode tangent-space normal, sRGB base colour, and glTF metallic-roughness.
-                let tx = n_world.dot(t_vec) * o.normal_strength;
-                let ty = n_world.dot(b_vec) * o.normal_strength;
-                let tz = n_world.dot(n_shade).max(0.05);
+                let mut tx = n_world.dot(t_vec);
+                let mut ty = n_world.dot(b_vec);
+                let mut tz = n_world.dot(n_shade).max(0.05);
+                // Bound the largest component before normalization. Even a finite
+                // strength can overflow the squared length and erase a tilted normal.
+                let xy = tx.abs().max(ty.abs());
+                if o.normal_strength > 1.0 && xy > 1.0 / o.normal_strength {
+                    tx /= xy;
+                    ty /= xy;
+                    tz = (tz / o.normal_strength) / xy;
+                } else {
+                    tx *= o.normal_strength;
+                    ty *= o.normal_strength;
+                }
                 let tn = Vec3::new(tx, ty, tz).normalized().unwrap_or(Vec3::new(0.0, 0.0, 1.0));
 
                 let off = idx * 4;

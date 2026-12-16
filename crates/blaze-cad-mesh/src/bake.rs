@@ -436,9 +436,8 @@ fn rasterize<'a, T: Copy>(
         let i0 = at(tri[0]);
         let i1 = at(tri[1]);
         let i2 = at(tri[2]);
-        let uv0 = [f64::from(uvs[i0][0]) * w_f, (1.0 - f64::from(uvs[i0][1])) * h_f];
-        let uv1 = [f64::from(uvs[i1][0]) * w_f, (1.0 - f64::from(uvs[i1][1])) * h_f];
-        let uv2 = [f64::from(uvs[i2][0]) * w_f, (1.0 - f64::from(uvs[i2][1])) * h_f];
+        // glTF and the CAD surface baker both put v=0 on the first image row.
+        let [uv0, uv1, uv2] = [i0, i1, i2].map(|i| [f64::from(uvs[i][0]) * w_f, f64::from(uvs[i][1]) * h_f]);
 
         let area = edge_fn(uv0, uv1, uv2);
         if area.abs() < 1e-9 {

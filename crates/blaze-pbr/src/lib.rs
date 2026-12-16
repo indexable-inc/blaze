@@ -45,7 +45,8 @@ pub use env::{DominantLight, EnvironmentPreset, dominant_light, eval_ibl, eval_i
 pub use smart::{SmartMaterial, SurfaceMasks, apply_smart_material};
 pub use texture::{
     OwnedTexture, TextureView, decode_tangent_normal, fbm3, hash2, hash3, noise3, perturb_normal, rnm_blend, sample_bilinear,
-    sample_hex_tile, sample_triplanar,
+    sample_bilinear_normal, sample_bilinear_srgb, sample_hex_tile, sample_hex_tile_normal, sample_hex_tile_srgb, sample_triplanar,
+    sample_triplanar_normal, sample_triplanar_srgb,
 };
 pub use tonemap::{ToneMap, apply_tonemap, linear_to_srgb, quantize_u8, srgb_to_linear, srgb_to_linear_u8};
 
@@ -72,6 +73,19 @@ mod tests {
         assert!(r_metal[0] > r_matte[0] * 3.0, "smooth gold mirror highlight must vastly exceed matte: {r_metal:?} vs {r_matte:?}");
         assert!(r_metal[0] > r_metal[2] * 2.0, "gold specular must preserve metallic tint: {r_metal:?}");
         assert!(r_metal.iter().all(|x| x.is_finite() && *x >= 0.0));
+    }
+
+    #[test]
+    fn agx_preserves_neutral_greys_and_srgb_bytes_round_trip() {
+        for mode in [ToneMap::AgX, ToneMap::AgXPunchy] {
+            for grey in [0.05, 0.18, 1.0, 4.0] {
+                let [r, g, b] = apply_tonemap([grey; 3], 1.0, mode);
+                assert!((r - g).abs() < 0.002 && (r - b).abs() < 0.002);
+            }
+        }
+        for byte in 0..=u8::MAX {
+            assert_eq!(quantize_u8(linear_to_srgb(srgb_to_linear_u8(byte))), byte);
+        }
     }
 
     #[test]
@@ -113,6 +127,25 @@ mod tests {
         assert!(convex.metallic > base.metallic + 0.25, "convex edge must expose bare metal: {}", convex.metallic);
         assert!(convex.base_colour[0] > concave.base_colour[0] * 2.0, "convex wear must be brighter than crevice grime");
         assert!(concave.roughness > convex.roughness + 0.25, "crevice grime must be rougher than burnished edge");
+    }
+
+    #[test]
+    fn cc0_defaults_keep_uvs_and_relief_follows_increasing_v() {
+        let h = heap().alloc();
+        let pack = synthesize_cc0_pack(
+            ProceduralKind::TimberPlanks { base_rgb: [0.36, 0.20, 0.10], planks: 4 },
+            64,
+            h,
+            h,
+        )
+        .unwrap();
+        let view = Cc0PackView { normal: Some(pack.normal.view()), ..Cc0PackView::default() };
+        assert_eq!(view.uv_scale, [1.0, 1.0]);
+        assert_eq!(view.normal_scale, 1.0);
+        // From row 0 to row 2 the board rises out of the lap groove.
+        // At row 1 the normal must tilt toward decreasing V.
+        let sample = sample_bilinear(&view.normal.unwrap(), [0.5 / 64.0, 1.5 / 64.0]);
+        assert!(decode_tangent_normal(sample, view.normal_scale)[1] < 0.0);
     }
 
     #[test]

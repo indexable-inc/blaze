@@ -26,7 +26,7 @@ use crate::MeshLimits;
 use crate::digest::MeshDigest;
 use crate::geom::{P3, cross, dot, sub, tri_normal, wide};
 use crate::ids::{TriId, VertexId};
-use crate::measure::{bounds, components_from, signed_volume};
+use crate::measure::{components_from, signed_volume, surface_bounds};
 use crate::mesh::{Mesh, MeshView};
 use crate::vecs::{Dsu, V, at, edge_runs, filled, halves, len32, push, spots};
 
@@ -99,6 +99,12 @@ pub struct Verified<'a> {
 }
 
 impl<'a> Verified<'a> {
+    /// Recover the exact position indices used by the verifier for solid formats
+    /// that require shared indices across shading and UV seams.
+    pub fn spots<'s>(&self, scratch: Alloc<'s>) -> Result<crate::Spots<'s>, AllocFailure> {
+        spots(self.view.positions(), scratch)
+    }
+
     #[inline]
     pub fn view(&self) -> MeshView<'a> {
         self.view
@@ -191,7 +197,7 @@ pub fn check<'a>(view: MeshView<'a>, opts: CheckOpts<'_>) -> Result<Verified<'a>
         }
     }
     // mass_properties divides by this exact sum, in this order and about this origin.
-    let volume = signed_volume(view.positions(), tris, bounds(&view).centre());
+    let volume = signed_volume(view.positions(), tris, surface_bounds(&view).centre());
     if !volume.is_finite() || volume <= 0.0 {
         return Err(Defect::VolumeCancellation { volume });
     }

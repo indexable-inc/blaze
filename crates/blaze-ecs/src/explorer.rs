@@ -12,12 +12,8 @@ use blaze_json::{Limits as JsonLimits, WriteOptions as JsonWriteOptions};
 use blaze_own::cap::{String as CapString, Vec as CapVec};
 use blaze_own::{Alloc, AllocFailure, DropWith, String as OwnString};
 
-use super::error::EcsError;
-use super::guarded::{CapStringWriter, dismiss, guard};
-use super::id::{Entity, Id};
-use super::query::QuerySpec;
-use super::reflect::ReflectError;
-use super::world::World;
+use crate::guarded::{CapStringWriter, Release, dismiss, guard};
+use crate::{EcsError, Entity, Id, QuerySpec, ReflectError, World};
 
 /// Structured HTTP response produced by [`handle_request`].
 #[blaze::linear]
@@ -39,7 +35,7 @@ impl ExplorerResponse {
     }
 }
 
-impl<C: crate::guarded::Release> DropWith<C> for ExplorerResponse {
+impl<C: Release> DropWith<C> for ExplorerResponse {
     #[inline]
     #[blaze::consumes]
     fn drop_with(self, cx: C) {
@@ -236,6 +232,9 @@ using alloc: Alloc<'a> {
                 return json_error(400, "invalid percent encoding or UTF-8");
             };
             let comp_name = guard(comp_name, alloc);
+            if world.component_ids_by_name(comp_name.0.as_str()).len() > 1 {
+                return json_error(400, "ambiguous component name");
+            }
             let patch_val = match blaze_json::read_in(body, JsonLimits::SHIPPED, alloc) {
                 Ok(v) => v,
                 Err(_) => return json_error(400, "invalid JSON body"),
@@ -281,14 +280,26 @@ using alloc: Alloc<'a> {
             json_error(404, "not found")
         }
         "parent" => {
+            // Preserve the hierarchy storage chosen by the application.
+            let component_parent = match world.parent_component_of(entity) {
+                Ok(parent) => parent,
+                Err(err) => return ecs_error_response(err),
+            };
+            let rel = world.child_of();
+            let pair = match world.targets_of(entity, rel) {
+                Ok(targets) => guard(targets, alloc),
+                Err(err) => return ecs_error_response(err),
+            };
+            if pair.0.len() > 1 || (!pair.0.is_empty() && component_parent.is_some()) {
+                return json_error(400, "ambiguous hierarchy: multiple parents");
+            }
             if method == "DELETE" && parts.next().is_none() {
-                let existing = match world.parent_of(entity) {
-                    Ok(p) => p,
-                    Err(err) => return ecs_error_response(err),
-                };
-                if let Some(p) = existing {
-                    let rel = world.child_of();
-                    if let Err(err) = world.remove_pair(entity, rel, p) {
+                if let Some(&parent) = pair.0.as_slice().first() {
+                    if let Err(err) = world.remove_pair(entity, rel, parent) {
+                        return ecs_error_response(err);
+                    }
+                } else if component_parent.is_some() {
+                    if let Err(err) = world.remove_parent(entity) {
                         return ecs_error_response(err);
                     }
                 }
@@ -307,8 +318,12 @@ using alloc: Alloc<'a> {
                     Ok(None) => return json_error(404, "parent entity not found or stale"),
                     Err(_) => return json_error(400, "invalid parent slot or generation"),
                 };
-                let rel = world.child_of();
-                return match world.add_pair(entity, rel, parent) {
+                let result = if component_parent.is_some() {
+                    world.set_parent(entity, parent)
+                } else {
+                    world.add_pair(entity, rel, parent)
+                };
+                return match result {
                     Ok(()) => entity_json_response(world, 200, entity),
                     Err(err) => ecs_error_response(err),
                 };
@@ -410,12 +425,15 @@ using alloc: Alloc<'a> {
 
     if let Some(cm) = comps_map {
         for (cname, cval) in cm.iter() {
-            let Some(cid) = world.component_id_by_name(cname) else {
-                return json_error(400, "unknown component name");
+            let &[cid] = world.component_ids_by_name(cname) else {
+                return json_error(400, "unknown or ambiguous component name");
             };
             let Some(meta) = world.component_meta(cid) else {
                 return json_error(400, "unknown component");
             };
+            if meta.is_sparse {
+                return reflect_error_response(ReflectError::NotReflected(cid));
+            }
             if let Err(err) = meta.validate_value(cval, alloc) {
                 return reflect_error_response(err);
             }
@@ -515,7 +533,11 @@ using alloc: Alloc<'a> {
             if required && name == "Prefab" {
                 include_prefabs = true;
             }
-            let id = if let Some(cid) = world.component_id_by_name(name) {
+            let components = world.component_ids_by_name(name);
+            if components.len() > 1 {
+                return json_error(400, "ambiguous component name");
+            }
+            let id = if let Some(&cid) = components.first() {
                 Id::Component(cid)
             } else if let Some(tag_ent) = world.entity_by_name(name) {
                 Id::Tag(tag_ent)
@@ -549,13 +571,10 @@ using alloc: Alloc<'a> {
             alloc,
         );
         ents.0.as_mut_slice().sort_unstable_by_key(|e| e.slot());
-        for &e in ents.0.as_slice() {
-            let val = match world.entity_to_value(e) {
-                Ok(v) => v,
-                Err(err) => return reflect_error_response(err),
-            };
-            matched_vals.try_push(val).map_err(|r| r.why)?;
-        }
+        matched_vals = match world.entities_to_values(ents.0.as_slice()) {
+            Ok(values) => values,
+            Err(err) => return reflect_error_response(err),
+        };
     }
 
     let count = matched_vals.len();
@@ -1994,7 +2013,7 @@ mark.fm.cur { background: color-mix(in srgb, var(--fire) 46%, transparent); colo
 // Minimal JS + WebGPU host shim over `blaze-ecs-wasm` (zero UI rendering logic in JS!)
 const $ = (id) => document.getElementById(id);
 const enc = new TextEncoder();
-const dec = new TextDecoder();
+const dec = new TextDecoder("utf-8", { fatal: true });
 
 let W = null, H = 0, worldJson = null, statusObj = {}, autoTimer = null;
 
@@ -2013,13 +2032,17 @@ function wasmCallBytes(fn, str) {
   }
 }
 function wasmReadOut(len, ptrGetter = W.explorer_out_ptr) {
-  if (!len) return "";
+  if (len <= 0) throw new Error("Explorer output unavailable");
   const ptr = ptrGetter(H) >>> 0;
-  if (!ptr) throw new Error("Explorer output unavailable");
-  return dec.decode(new Uint8Array(W.memory.buffer, ptr, len));
+  const memory = W.memory.buffer;
+  if (!ptr || ptr + len > memory.byteLength) throw new RangeError("Invalid Explorer output range");
+  return dec.decode(new Uint8Array(memory, ptr, len));
 }
 function dispatch(obj) {
-  wasmCallBytes(W.explorer_action, JSON.stringify(obj));
+  if (!wasmCallBytes(W.explorer_action, JSON.stringify(obj))) {
+    alert("Explorer rejected the action. Refresh to see the current world.");
+    return;
+  }
   renderAll();
 }
 
@@ -2032,7 +2055,21 @@ async function api(method, path, body) {
   const r = await fetch(path, opts);
   const txt = await r.text();
   let json = null;
-  try { json = JSON.parse(txt); } catch (_) {}
+  try {
+    // Snapshots and PATCH replies also supply the component clipboard. Keep
+    // ordinary slot and generation numbers usable for strict comparisons.
+    if (method === "PATCH" || path === "/api/world") {
+      json = JSON.parse(txt, (key, value, context) => {
+        if (typeof value === "number" && Math.abs(value) > Number.MAX_SAFE_INTEGER &&
+            context?.source && typeof JSON.rawJSON === "function") {
+          return JSON.rawJSON(context.source);
+        }
+        return value;
+      });
+    } else {
+      json = JSON.parse(txt);
+    }
+  } catch (_) {}
   return { ok: r.ok, status: r.status, text: txt, json };
 }
 
@@ -2070,14 +2107,15 @@ function rebuildGpuBindGroups() {
   }
 }
 
+let gpuInit = null;
 async function initGpuDevice() {
   if (gpu.dev) return true;
   if (!navigator.gpu) return false;
   const adapter = await navigator.gpu.requestAdapter();
   if (!adapter) return false;
-  gpu.dev = await adapter.requestDevice();
-  gpu.fmt = navigator.gpu.getPreferredCanvasFormat();
-  gpu.camBuf = gpu.dev.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  const dev = await adapter.requestDevice();
+  const fmt = navigator.gpu.getPreferredCanvasFormat();
+  const camBuf = dev.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
 
   const blend = {
     color: { srcFactor: "src-alpha", dstFactor: "one-minus-src-alpha", operation: "add" },
@@ -2085,20 +2123,21 @@ async function initGpuDevice() {
   };
   const edgeCode = wasmReadOut(W.explorer_wgsl_edge(H));
   const nodeCode = wasmReadOut(W.explorer_wgsl_node(H));
-  const edgeMod = gpu.dev.createShaderModule({ code: edgeCode });
-  const nodeMod = gpu.dev.createShaderModule({ code: nodeCode });
-  gpu.edgePipe = gpu.dev.createRenderPipeline({
+  const edgeMod = dev.createShaderModule({ code: edgeCode });
+  const nodeMod = dev.createShaderModule({ code: nodeCode });
+  const edgePipe = await dev.createRenderPipelineAsync({
     layout: "auto",
     vertex: { module: edgeMod, entryPoint: "edge_vs" },
-    fragment: { module: edgeMod, entryPoint: "edge_fs", targets: [{ format: gpu.fmt, blend }] },
+    fragment: { module: edgeMod, entryPoint: "edge_fs", targets: [{ format: fmt, blend }] },
     primitive: { topology: "triangle-list" }
   });
-  gpu.nodePipe = gpu.dev.createRenderPipeline({
+  const nodePipe = await dev.createRenderPipelineAsync({
     layout: "auto",
     vertex: { module: nodeMod, entryPoint: "node_vs" },
-    fragment: { module: nodeMod, entryPoint: "node_fs", targets: [{ format: gpu.fmt, blend }] },
+    fragment: { module: nodeMod, entryPoint: "node_fs", targets: [{ format: fmt, blend }] },
     primitive: { topology: "triangle-list" }
   });
+  Object.assign(gpu, { dev, fmt, camBuf, edgePipe, nodePipe });
   return true;
 }
 
@@ -2106,11 +2145,11 @@ function fitCamera() {
   const stage = $("gpuStage");
   if (!stage || !W) return;
   const r = stage.getBoundingClientRect();
-  const [cx, cy, sw, sh] = JSON.parse(wasmReadOut(W.explorer_fit_graph(H)) || "[0,0,320,240]");
+  const [cx, cy, sw, sh] = JSON.parse(wasmReadOut(W.explorer_fit_graph(H)));
   if (![cx, cy, sw, sh, r.width, r.height].every(Number.isFinite) || sw <= 0 || sh <= 0) return;
   gpu.cam.cx = cx;
   gpu.cam.cy = cy;
-  gpu.cam.zoom = Math.max(0.25, Math.min(3.2, Math.min((r.width || 640) / sw, (r.height || 420) / sh) * 0.86));
+  gpu.cam.zoom = Math.max(1e-12, Math.min(3.2, Math.min((r.width || 640) / sw, (r.height || 420) / sh) * 0.86));
   gpu.didFit = true;
 }
 
@@ -2122,7 +2161,15 @@ function screenToWorld(canvas, clientX, clientY) {
   ];
 }
 
+function endGraphDrag() {
+  if (gpu.drag.mode === "node") W.explorer_graph_drag(H, gpu.drag.slot, 0, 0, 0);
+  gpu.drag.mode = null;
+  gpu.mountedCanvas?.classList.remove("dragging");
+}
+
 function stopGpuLoop() {
+  endGraphDrag();
+  if (gpu.mountedCanvas) W.explorer_graph_hover_slot(H, -1);
   if (gpu.raf) { cancelAnimationFrame(gpu.raf); gpu.raf = 0; }
   gpu.mountedCanvas = null;
 }
@@ -2135,7 +2182,9 @@ async function mountWebGpu() {
   stopGpuLoop();
   gpu.mountedCanvas = canvas;
 
-  const ok = await initGpuDevice();
+  if (!gpuInit) gpuInit = initGpuDevice().finally(() => { gpuInit = null; });
+  const ok = await gpuInit;
+  if (gpu.mountedCanvas !== canvas) return;
   if (!ok) {
     const err = $("gpuErr");
     if (err) { err.hidden = false; err.textContent = "WebGPU unavailable in this browser (requires navigator.gpu)."; }
@@ -2149,6 +2198,7 @@ async function mountWebGpu() {
   if (!gpu.didFit) fitCamera();
 
   canvas.addEventListener("pointermove", (ev) => {
+    if (gpu.drag.mode && gpu.drag.pointer !== ev.pointerId) return;
     const [wx, wy] = screenToWorld(canvas, ev.clientX, ev.clientY);
     if (gpu.drag.mode === "node") {
       if (Math.hypot(ev.clientX - gpu.drag.sx, ev.clientY - gpu.drag.sy) > 3) gpu.drag.moved = true;
@@ -2157,40 +2207,37 @@ async function mountWebGpu() {
       gpu.cam.cx = gpu.drag.cx - (ev.clientX - gpu.drag.sx) / gpu.cam.zoom;
       gpu.cam.cy = gpu.drag.cy - (ev.clientY - gpu.drag.sy) / gpu.cam.zoom;
     } else {
-      const hit = W.explorer_graph_pick(H, wx, wy, 7 / gpu.cam.zoom);
-      W.explorer_graph_hover(H, hit);
+      const hit = W.explorer_graph_pick_slot(H, wx, wy, 7 / gpu.cam.zoom);
+      W.explorer_graph_hover_slot(H, hit);
       canvas.classList.toggle("pointing", hit >= 0);
     }
   });
   canvas.addEventListener("pointerdown", (ev) => {
-    if (ev.button !== 0) return;
+    if (ev.button !== 0 || gpu.drag.mode) return;
     canvas.setPointerCapture(ev.pointerId);
     const [wx, wy] = screenToWorld(canvas, ev.clientX, ev.clientY);
-    const hit = W.explorer_graph_pick(H, wx, wy, 7 / gpu.cam.zoom);
-    gpu.drag = { mode: hit >= 0 ? "node" : "pan", slot: hit, sx: ev.clientX, sy: ev.clientY, cx: gpu.cam.cx, cy: gpu.cam.cy, moved: false };
+    const hit = W.explorer_graph_pick_slot(H, wx, wy, 7 / gpu.cam.zoom);
+    gpu.drag = { mode: hit >= 0 ? "node" : "pan", pointer: ev.pointerId, slot: hit, sx: ev.clientX, sy: ev.clientY, cx: gpu.cam.cx, cy: gpu.cam.cy, moved: false };
     if (hit >= 0) {
       W.explorer_graph_drag(H, hit, wx, wy, 1);
       dispatch({ op: "select", slot: hit, openInspector: false });
     }
     canvas.classList.add("dragging");
   });
-  const endDrag = () => {
-    if (gpu.drag.mode === "node") W.explorer_graph_drag(H, gpu.drag.slot, 0, 0, 0);
-    gpu.drag.mode = null;
-    canvas.classList.remove("dragging");
-  };
-  canvas.addEventListener("pointerup", endDrag);
-  canvas.addEventListener("pointercancel", endDrag);
+  canvas.addEventListener("lostpointercapture", ev => {
+    if (gpu.mountedCanvas === canvas && gpu.drag.pointer === ev.pointerId) endGraphDrag();
+  });
+  canvas.addEventListener("pointerleave", () => W.explorer_graph_hover_slot(H, -1));
   canvas.addEventListener("dblclick", (ev) => {
     const [wx, wy] = screenToWorld(canvas, ev.clientX, ev.clientY);
-    const hit = W.explorer_graph_pick(H, wx, wy, 8 / gpu.cam.zoom);
+    const hit = W.explorer_graph_pick_slot(H, wx, wy, 8 / gpu.cam.zoom);
     if (hit >= 0) dispatch({ op: "select", slot: hit, openInspector: true });
   });
   canvas.addEventListener("wheel", (ev) => {
     ev.preventDefault();
     const [wx, wy] = screenToWorld(canvas, ev.clientX, ev.clientY);
     const factor = Math.exp(-ev.deltaY * 0.0014);
-    gpu.cam.zoom = Math.max(0.2, Math.min(5.0, gpu.cam.zoom * factor));
+    gpu.cam.zoom = Math.max(1e-12, Math.min(5.0, gpu.cam.zoom * factor));
     const [wx2, wy2] = screenToWorld(canvas, ev.clientX, ev.clientY);
     gpu.cam.cx += wx - wx2;
     gpu.cam.cy += wy - wy2;
@@ -2198,6 +2245,15 @@ async function mountWebGpu() {
 
   gpu.lastT = performance.now();
   const frame = (now) => {
+    try {
+      drawFrame(now);
+    } catch (error) {
+      stopGpuLoop();
+      $("gpuErr").hidden = false;
+      $("gpuErr").textContent = error.message;
+    }
+  };
+  const drawFrame = (now) => {
     if (gpu.mountedCanvas !== canvas) return;
     const dt = Math.min(0.05, Math.max(0.001, (now - gpu.lastT) / 1000));
     gpu.lastT = now;
@@ -2210,7 +2266,10 @@ async function mountWebGpu() {
     if (![gpu.cam.cx, gpu.cam.cy, gpu.cam.zoom].every(v => Number.isFinite(Math.fround(v))) || gpu.cam.zoom <= 0) {
       gpu.cam = {cx: 0, cy: 0, zoom: 1};
     }
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    gpu.cam.cx = Math.min(1e13, Math.max(-1e13, gpu.cam.cx));
+    gpu.cam.cy = Math.min(1e13, Math.max(-1e13, gpu.cam.cy));
+    const dpr = Math.min(window.devicePixelRatio || 1, 2,
+      gpu.dev.limits.maxTextureDimension2D / Math.max(r.width, r.height));
     const pw = Math.max(1, Math.round(r.width * dpr));
     const ph = Math.max(1, Math.round(r.height * dpr));
     if (canvas.width !== pw || canvas.height !== ph) {
@@ -2224,20 +2283,25 @@ async function mountWebGpu() {
     const eLen = W.explorer_graph_edges_len(H);
     const nPtr = W.explorer_graph_nodes_ptr(H) >>> 0;
     const ePtr = W.explorer_graph_edges_ptr(H) >>> 0;
-    if ((nLen && !nPtr) || (eLen && !ePtr) || nLen % 8 || eLen % 8) throw new Error("Invalid graph buffers");
+    if (nLen < 0 || eLen < 0 || (nLen && !nPtr) || (eLen && !ePtr) ||
+        nPtr % 4 || ePtr % 4 || nLen % 8 || eLen % 8) throw new Error("Invalid graph buffers");
     const nView = new Float32Array(W.memory.buffer, nPtr, nLen);
     const eView = new Float32Array(W.memory.buffer, ePtr, eLen);
 
+    const limit = Math.min(gpu.dev.limits.maxBufferSize, gpu.dev.limits.maxStorageBufferBindingSize);
+    if (Math.max(nView.byteLength, eView.byteLength) > limit) {
+      throw new Error("Graph exceeds this device's storage buffer limit.");
+    }
     let resized = false;
     if (Math.max(32, nView.byteLength) > gpu.nodeCap) {
       if (gpu.nodeBuf) gpu.nodeBuf.destroy();
-      gpu.nodeCap = Math.max(4096, nView.byteLength * 2);
+      gpu.nodeCap = Math.min(limit, Math.max(4096, nView.byteLength * 2));
       gpu.nodeBuf = gpu.dev.createBuffer({ size: gpu.nodeCap, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
       resized = true;
     }
     if (Math.max(32, eView.byteLength) > gpu.edgeCap) {
       if (gpu.edgeBuf) gpu.edgeBuf.destroy();
-      gpu.edgeCap = Math.max(4096, eView.byteLength * 2);
+      gpu.edgeCap = Math.min(limit, Math.max(4096, eView.byteLength * 2));
       gpu.edgeBuf = gpu.dev.createBuffer({ size: gpu.edgeCap, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
       resized = true;
     }
@@ -2294,7 +2358,18 @@ function isLightTheme() {
 // --- Render cycle (100% HTML generated in Rust/WASM!) ---
 function renderAll() {
   if (!W) return;
-  statusObj = JSON.parse(wasmReadOut(W.explorer_render_status(H)) || "{}");
+  let sidebar, main;
+  try {
+    statusObj = JSON.parse(wasmReadOut(W.explorer_render_status(H)));
+    sidebar = wasmReadOut(W.explorer_render_sidebar(H));
+    main = wasmReadOut(W.explorer_render_main(H));
+  } catch (error) {
+    // Never leave an older entity's controls bound to the new selection.
+    stopGpuLoop();
+    $("sideRoot").replaceChildren();
+    $("viewRoot").textContent = error.message;
+    throw error;
+  }
 
   $("tabArchCnt").textContent = statusObj.archetypes ?? 0;
   $("tabCompCnt").textContent = statusObj.components ?? 0;
@@ -2311,7 +2386,7 @@ function renderAll() {
   else if (statusObj.findNone) { $("findCount").textContent = "0 of 0"; bar.setAttribute("data-none", ""); }
   else { $("findCount").textContent = `${statusObj.findCur} of ${statusObj.findTotal}`; bar.removeAttribute("data-none"); }
 
-  $("sideRoot").innerHTML = wasmReadOut(W.explorer_render_sidebar(H));
+  $("sideRoot").innerHTML = sidebar;
   bindGlideHover();
 
   const isGraph = statusObj.view === "graph";
@@ -2319,18 +2394,27 @@ function renderAll() {
   if (isGraph && gpu.mountedCanvas && $("gpuCanvas") === gpu.mountedCanvas) {
     // Keep live WebGPU canvas intact; only update HUD if needed
     const tmp = document.createElement("div");
-    tmp.innerHTML = wasmReadOut(W.explorer_render_main(H));
+    tmp.innerHTML = main;
     const newBl = tmp.querySelector(".gpu-hud-bl");
     const oldBl = $("viewRoot").querySelector(".gpu-hud-bl");
     if (newBl && oldBl) oldBl.replaceWith(newBl);
     else if (newBl) $("gpuStage").appendChild(newBl);
+    else if (oldBl) oldBl.remove();
     const newTl = tmp.querySelector(".gpu-hud-tl");
     const oldTl = $("viewRoot").querySelector(".gpu-hud-tl");
     if (newTl && oldTl) oldTl.replaceWith(newTl);
   } else {
     stopGpuLoop();
-    $("viewRoot").innerHTML = wasmReadOut(W.explorer_render_main(H));
-    if (isGraph) mountWebGpu();
+    $("viewRoot").innerHTML = main;
+    if (isGraph) {
+      const stage = $("gpuStage");
+      mountWebGpu().catch(error => {
+        if ($("gpuStage") !== stage) return;
+        stopGpuLoop();
+        $("gpuErr").hidden = false;
+        $("gpuErr").textContent = error.message;
+      });
+    }
   }
 
   if (statusObj.findOpen && statusObj.findTotal) {
@@ -2356,12 +2440,37 @@ function bindGlideHover() {
   list.addEventListener("pointerleave", () => { hov.style.opacity = "0"; });
 }
 
-async function refresh() {
-  const r = await api("GET", "/api/world");
-  if (!r.ok || !r.text) return;
-  if (!wasmCallBytes(W.explorer_load_world, r.text)) throw new Error("Explorer snapshot rejected");
-  worldJson = r.json;
-  renderAll();
+let refreshSequence = 0;
+let refreshing = false;
+let querySequence = 0;
+let pendingWrite = Promise.resolve();
+function editing() {
+  return statusObj.view === "query" || gpu.drag.mode || document.querySelector(".scrubbing") ||
+    document.activeElement?.matches("[data-comp], .qinput, #inTag, #selParent, #attachSel");
+}
+async function refresh(automatic = false) {
+  if (automatic && (refreshing || editing())) return;
+  const sequence = ++refreshSequence;
+  refreshing = true;
+  try {
+    const writes = pendingWrite;
+    await writes;
+    if (sequence !== refreshSequence) return;
+    const r = await api("GET", "/api/world");
+    if (sequence !== refreshSequence || (automatic && editing())) return;
+    if (writes !== pendingWrite) {
+      if (!automatic) return refresh();
+      return;
+    }
+    if (!r.ok || !r.json) throw new Error("Explorer snapshot unavailable");
+    endGraphDrag();
+    if (!wasmCallBytes(W.explorer_load_world, r.text)) throw new Error("Explorer snapshot rejected");
+    worldJson = r.json;
+    ++querySequence;
+    renderAll();
+  } finally {
+    if (sequence === refreshSequence) refreshing = false;
+  }
 }
 
 function entityKey(slot) {
@@ -2370,8 +2479,10 @@ function entityKey(slot) {
   return entity.slot + ":" + entity.gen;
 }
 
-async function commitField(inp) {
-  if (!inp.isConnected) return;
+// Scrubbing can enqueue another PATCH while the previous one is still in flight.
+// Capture the generation at edit time and publish server acknowledgements in order.
+function commitField(inp) {
+  if (!inp.isConnected || inp.matches(":disabled")) return;
   const slot = statusObj.selected;
   const cname = inp.dataset.comp;
   const ftype = inp.dataset.type || "";
@@ -2382,34 +2493,49 @@ async function commitField(inp) {
     val = inp.checked;
     const lbl = inp.parentElement && inp.parentElement.querySelector(".sw-val");
     if (lbl) lbl.textContent = val ? "true" : "false";
-    wasmCallBytes(W.explorer_action, JSON.stringify({ op: "patch_local", slot, comp: cname, field: inp.dataset.field, bool: val }));
   } else if (/^(f32|f64)$/.test(ftype)) {
     val = Number(inp.value);
     if (!inp.value.trim() || !Number.isFinite(val) || (ftype === "f32" && !Number.isFinite(Math.fround(val)))) {
       if (st) st.textContent = "Expected a finite number";
       return;
     }
-    wasmCallBytes(W.explorer_action, JSON.stringify({ op: "patch_local", slot, comp: cname, field: inp.dataset.field, num: val }));
   } else if (/^(i|u)(8|16|32|64|size)$/.test(ftype)) {
     val = Number(inp.value);
     if (!inp.value.trim() || !Number.isSafeInteger(val)) {
       if (st) st.textContent = "Expected an exactly representable integer";
       return;
     }
-    wasmCallBytes(W.explorer_action, JSON.stringify({ op: "patch_local", slot, comp: cname, field: inp.dataset.field, num: val }));
   } else {
     val = inp.value;
   }
   const payload = inp.dataset.direct ? val : { [inp.dataset.field]: val };
-  const r = await api("PATCH", `/api/entity/${entityKey(slot)}/component/${encodeURIComponent(cname)}`, payload);
-  if (r.ok) {
+  const key = entityKey(slot);
+  pendingWrite = pendingWrite.then(async () => {
+    const r = await api("PATCH", `/api/entity/${key}/component/${encodeURIComponent(cname)}`, payload);
+    if (!r.ok) throw new Error(r.json?.error || `HTTP ${r.status}`);
+    const entity = worldJson.entities.find(e => e.slot === slot);
+    if (!entity || key !== entity.slot + ":" + entity.gen) return;
+    if (!r.json || key !== r.json.slot + ":" + r.json.gen ||
+        !wasmCallBytes(W.explorer_action, JSON.stringify({ op: "patch_result", raw: r.text }))) {
+      // A refresh waits for this queue. Schedule it after this write settles.
+      void refresh();
+      return;
+    }
+    entity.components = r.json.components;
+    ++querySequence;
+    if (statusObj.view === "query") {
+      // Keep unfinished filters and focus while invalidating the old rows.
+      $("viewRoot").querySelectorAll(".stat-pills, .etable").forEach(el => el.remove());
+    } else if (!inp.isConnected && statusObj.selected === slot && !editing()) {
+      renderAll();
+    }
     if (st) { st.className = "comp-status ok"; st.textContent = "saved"; }
     if (well) { well.classList.remove("err"); well.classList.add("saved"); setTimeout(() => well.classList.remove("saved"), 550); }
     setTimeout(() => { if (st && st.textContent === "saved") st.textContent = ""; }, 1100);
-  } else {
+  }).catch(err => {
     if (well) well.classList.add("err");
-    if (st) { st.className = "comp-status err"; st.textContent = (r.json && r.json.error) || `err ${r.status}`; }
-  }
+    if (st) { st.className = "comp-status err"; st.textContent = err.message; }
+  });
 }
 
 // --- Delegated events (zero per-render listener churn!) ---
@@ -2462,14 +2588,35 @@ $("viewRoot").addEventListener("click", async (ev) => {
     ev.preventDefault(); ev.stopPropagation();
     const cn = copy.dataset.copyComp;
     const ent = worldJson && worldJson.entities.find(e => e.slot === statusObj.selected);
-    if (ent && navigator.clipboard) navigator.clipboard.writeText(JSON.stringify(ent.components[cn], null, 2));
     const st = $(`st_${cn}`);
+    try {
+      if (!ent?.components || !Object.prototype.hasOwnProperty.call(ent.components, cn)) {
+        throw new Error("Component unavailable");
+      }
+      if (!navigator.clipboard?.writeText) throw new Error("Clipboard unavailable");
+      const text = JSON.stringify(ent.components[cn], (key, value) => {
+        if (typeof value === "number" && Math.abs(value) > Number.MAX_SAFE_INTEGER) {
+          throw new Error("Browser cannot copy this number exactly");
+        }
+        return value;
+      }, 2);
+      await navigator.clipboard.writeText(text);
+    } catch (error) {
+      if (st) { st.className = "comp-status err"; st.textContent = error.message; }
+      else alert(error.message);
+      return;
+    }
     if (st) { st.className = "comp-status ok"; st.textContent = "copied"; setTimeout(() => { if (st.textContent === "copied") st.textContent = ""; }, 900); }
     return;
   }
   const rmTag = t.closest("[data-rm-tag]");
   if (rmTag) { await api("DELETE", `/api/entity/${entityKey(statusObj.selected)}/tag/${encodeURIComponent(rmTag.dataset.rmTag)}`); await refresh(); return; }
-  if (t.closest("#btnDeleteEnt")) { await api("DELETE", `/api/entity/${entityKey(statusObj.selected)}`); await refresh(); return; }
+  if (t.closest("#btnDeleteEnt")) {
+    const r = await api("DELETE", `/api/entity/${entityKey(statusObj.selected)}`);
+    if (!r.ok) alert(r.json?.error || `HTTP ${r.status}`);
+    await refresh();
+    return;
+  }
   if (t.closest("#btnAttach")) {
     const cname = $("attachSel").value;
     const meta = worldJson && worldJson.components.find(c => c.name === cname);
@@ -2525,7 +2672,7 @@ $("viewRoot").addEventListener("pointerdown", (ev) => {
   if (!lbl || ev.button !== 0) return;
   const well = lbl.closest(".well");
   const inp = well && well.querySelector("input");
-  if (!inp) return;
+  if (!inp || inp.matches(":disabled")) return;
   ev.preventDefault();
   lbl.setPointerCapture(ev.pointerId);
   const startX = ev.clientX, startVal = Number(inp.value) || 0;
@@ -2558,13 +2705,17 @@ $("viewRoot").addEventListener("pointerdown", (ev) => {
 });
 
 async function runQuery() {
+  const sequence = ++querySequence;
   const w = ($("qWith") && $("qWith").value.trim()) || "";
   const wo = ($("qWithout") && $("qWithout").value.trim()) || "";
   const qs = [];
   if (w) qs.push("with=" + w.split(",").map(encodeURIComponent).join(","));
   if (wo) qs.push("without=" + wo.split(",").map(encodeURIComponent).join(","));
   const r = await api("GET", "/api/query" + (qs.length ? "?" + qs.join("&") : ""));
-  if (r.ok) dispatch({ op: "query_result", with: w, without: wo, raw: r.text });
+  if (sequence !== querySequence || $("qWith")?.value.trim() !== w ||
+      $("qWithout")?.value.trim() !== wo) return;
+  if (!r.ok) { alert(r.json?.error || `HTTP ${r.status}`); return; }
+  dispatch({ op: "query_result", with: w, without: wo, raw: r.text });
 }
 
 // Topbar & Find bar
@@ -2572,11 +2723,14 @@ $("tabs").addEventListener("click", (ev) => {
   const t = ev.target.closest(".tab");
   if (t) dispatch({ op: "tab", view: t.dataset.view });
 });
-$("btnRefresh").addEventListener("click", refresh);
+$("btnRefresh").addEventListener("click", () => refresh());
 $("btnBuiltins").addEventListener("click", () => dispatch({ op: "builtins" }));
 $("btnAuto").addEventListener("click", () => {
   if (autoTimer) { clearInterval(autoTimer); autoTimer = null; $("btnAuto").classList.remove("on"); }
-  else { autoTimer = setInterval(refresh, 1500); $("btnAuto").classList.add("on"); }
+  else {
+    autoTimer = setInterval(() => refresh(true), 1500);
+    $("btnAuto").classList.add("on");
+  }
 });
 
 $("findClose").addEventListener("click", () => dispatch({ op: "find_close" }));
@@ -2601,7 +2755,8 @@ window.addEventListener("keydown", (ev) => {
 async function openExport(fmt) {
   const r = await api("GET", fmt === "tab" ? "/api/world.tab" : "/api/world");
   $("exportTitle").textContent = fmt === "tab" ? "World Snapshot (TAB)" : "World Snapshot (JSON)";
-  $("exportPre").textContent = fmt === "json" && r.json ? JSON.stringify(r.json, null, 2) : r.text;
+  // Preserve 64-bit integers exactly as emitted by the server.
+  $("exportPre").textContent = r.text;
   $("exportModal").classList.add("open");
 }
 $("btnCloseExport").addEventListener("click", () => $("exportModal").classList.remove("open"));
@@ -2655,7 +2810,7 @@ $("btnConfirmSpawn").addEventListener("click", async () => {
   if (!H) throw new Error("Explorer initialization failed");
   wasmCallBytes(W.explorer_action, JSON.stringify({ op: "theme", light: isLightTheme() }));
   await refresh();
-})();
+})().catch(error => { $("viewRoot").textContent = error.message; });
 </script>
 </body>
 </html>

@@ -12,7 +12,7 @@
 //! Never write linear memory while a guest call is executing.
 
 #![no_std]
-#![feature(register_tool, custom_inner_attributes)]
+#![feature(allocator_api, register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 #![blaze::sans_io]
 #![deny(blaze::std_use)]
@@ -43,7 +43,10 @@ fn wasm_panic(_info: &core::panic::PanicInfo<'_>) -> ! {
 // =============================================================================
 
 const HEADER_BYTES: usize = 16;
-const NUM_CLASSES: usize = 20; // 16B .. 8MiB power-of-two size classes
+// The shipped JSON reader accepts 256 MiB. A payload at that boundary
+// plus its allocation header needs the next class (512 MiB). Classes
+// reserve only a free-list head until a block is actually requested.
+const NUM_CLASSES: usize = 26;
 const MIN_CLASS_SHIFT: u32 = 4; // 16 bytes
 #[cfg(target_arch = "wasm32")]
 const WASM_PAGE_BYTES: usize = 65_536;
@@ -701,18 +704,35 @@ fn valid_position(x: f32, y: f32) -> bool {
     x.abs() <= MAX_COORD && y.abs() <= MAX_COORD
 }
 
-/// Hit-test WebGPU graph nodes at world coordinate `(wx, wy)`; returns entity slot or `-1`.
+fn pick_slot(h: *const Handle, wx: f32, wy: f32, pad: f32) -> Option<u32> {
+    if !valid_position(wx, wy) || !(0.0..=MAX_COORD).contains(&pad) {
+        return None;
+    }
+    let mut access = Access::acquire(false)?;
+    access.handle(h)?.app.pick_graph_slot(wx, wy, pad)
+}
+
+/// Hit-test WebGPU graph nodes. Returns `-1` on a miss or a slot outside i32.
+/// Use [`explorer_graph_pick_slot`] for the complete slot domain.
 ///
 /// # Safety
 /// `h` from `explorer_new`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn explorer_graph_pick(h: *const Handle, wx: f32, wy: f32, pad: f32) -> i32 {
-    if !valid_position(wx, wy) || !(0.0..=MAX_COORD).contains(&pad) {
-        return -1;
+    match pick_slot(h, wx, wy, pad) {
+        Some(slot) => i32::try_from(slot).unwrap_or(-1),
+        None => -1,
     }
-    let Some(mut access) = Access::acquire(false) else { return -1 };
-    let Some(handle) = access.handle(h) else { return -1 };
-    handle.app.pick_graph(wx, wy, pad)
+}
+
+/// Hit-test in world coordinates. A JS Number represents every u32 slot and
+/// the `-1` miss sentinel exactly, including slots with the high bit set.
+///
+/// # Safety
+/// `h` from `explorer_new`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn explorer_graph_pick_slot(h: *const Handle, wx: f32, wy: f32, pad: f32) -> f64 {
+    pick_slot(h, wx, wy, pad).map_or(-1.0, f64::from)
 }
 
 /// Pin/drag a WebGPU graph node in the client-side relational ECS.
@@ -743,4 +763,92 @@ pub unsafe extern "C" fn explorer_graph_hover(h: *mut Handle, slot: i32) {
     let Some(mut access) = Access::acquire(false) else { return };
     let Some(handle) = access.handle(h) else { return };
     handle.app.hover_graph(slot);
+}
+
+fn exact_slot(value: f64) -> Option<u32> {
+    if !(0.0..=f64::from(u32::MAX)).contains(&value) {
+        return None;
+    }
+    // In [2^52, 2^53) binary64 values are one integer apart. Recover
+    // that offset, then reject any fractional input rounded by the add.
+    let base = f64::from_bits(0x4330_0000_0000_0000);
+    let offset = (base + value).to_bits() - base.to_bits();
+    let Ok(slot) = u32::try_from(offset) else { return None };
+    (f64::from(slot) == value).then_some(slot)
+}
+
+/// Apply the full-width result of [`explorer_graph_pick_slot`]. Only `-1`
+/// clears hover. Invalid numbers leave the current hover unchanged.
+///
+/// # Safety
+/// `h` from `explorer_new`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn explorer_graph_hover_slot(h: *mut Handle, slot: f64) {
+    let target = if slot == -1.0 {
+        None
+    } else {
+        let Some(slot) = exact_slot(slot) else { return };
+        Some(slot)
+    };
+    let Some(mut access) = Access::acquire(false) else { return };
+    let Some(handle) = access.handle(h) else { return };
+    handle.app.hover_graph_slot(target);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HEADER_BYTES, align_up, exact_slot, size_to_class};
+
+    #[test]
+    fn hover_accepts_only_exact_slot_numbers() {
+        for slot in [0, 1, 0x7fff_ffff, 0x8000_0000, u32::MAX] {
+            assert_eq!(exact_slot(f64::from(slot)), Some(slot));
+        }
+        for bad in [-1.0, 0.5, 4_294_967_296.0, f64::INFINITY, f64::NAN] {
+            assert_eq!(exact_slot(bad), None);
+        }
+    }
+
+    #[test]
+    fn arena_covers_snapshot_with_header_and_rejects_overflow() {
+        let payload = 256usize << 20;
+        let (_, block) = size_to_class(payload + HEADER_BYTES).expect("snapshot class");
+        assert!(block >= payload + HEADER_BYTES);
+        assert_eq!(size_to_class(usize::MAX), None);
+        assert_eq!(align_up(usize::MAX, HEADER_BYTES), None);
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    #[test]
+    fn input_views_require_owned_utf8_prefixes_and_exclusive_access() {
+        use super::{Access, explorer_alloc, explorer_drop, explorer_free, explorer_new, input_bytes};
+
+        let token = explorer_new();
+        assert!(!token.is_null());
+        // SAFETY: the token stays live until the final drop, and the only write
+        // is to its three-byte input allocation before borrowing the registry.
+        let ptr = unsafe { explorer_alloc(token, 3) };
+        assert!(!ptr.is_null());
+        // SAFETY: all three bytes belong to the just-allocated host input.
+        unsafe { ptr.copy_from_nonoverlapping("é!".as_ptr(), 3) };
+        {
+            let mut access = Access::acquire(false).expect("registry");
+            assert!(Access::acquire(false).is_none());
+            let inputs = access.handle(token).expect("handle").inputs.as_slice();
+            assert_eq!(input_bytes(inputs, ptr, 3), Some("é!".as_bytes()));
+            assert_eq!(input_bytes(inputs, ptr, 2), Some("é".as_bytes()));
+            assert_eq!(input_bytes(inputs, ptr, 1), None);
+            assert_eq!(input_bytes(inputs, ptr, 4), None);
+            assert_eq!(input_bytes(inputs, ptr, usize::MAX), None);
+            assert_eq!(input_bytes(inputs, ptr.wrapping_add(1), 0), None);
+            assert_eq!(input_bytes(&[], ptr, 0), None);
+        }
+        // SAFETY: all views have ended. Release the exact allocation and its owner once.
+        unsafe {
+            explorer_free(token, ptr, 3);
+            explorer_drop(token);
+        }
+        let mut access = Access::acquire(false).expect("registry");
+        assert!(access.handle(token).is_none());
+    }
 }

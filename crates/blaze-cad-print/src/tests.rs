@@ -271,6 +271,21 @@ fn clean_cube_passes_all_9_dfm_checks_and_verified_reuse() {
 }
 
 #[test]
+fn unused_vertex_cannot_lift_the_part_or_shrink_its_heatmap() {
+    let mut mesh = TestMesh::box_mm([20.0; 3]);
+    let opts = HeatmapOpts { width: 64, height: 64, .. };
+    let faces = classify_faces(mesh.view(), x1c_pla!(), heap(), heap()).expect("cube faces");
+    let before = render_heatmap_rgba(mesh.view(), &faces, opts, heap(), heap()).expect("cube");
+    mesh.positions.push([1e20, 0.0, -1.0]);
+    mesh.normals.push([0.0, 0.0, 1.0]);
+    let report = audit_dfm(mesh.view(), x1c_pla!(), heap()).expect("indexed cube");
+    assert!(report.build_volume.fits_volume);
+    assert_eq!(report.stability.bed_contact_faces, 2);
+    let after = render_heatmap_rgba(mesh.view(), &faces, opts, heap(), heap()).expect("indexed cube");
+    assert_eq!(before.as_slice(), after.as_slice());
+}
+
+#[test]
 fn check1_non_watertight_mesh_is_caught() {
     let mut m = TestMesh::box_mm([20.0; 3]);
     // Plant an open hole by removing one triangle.

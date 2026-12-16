@@ -30,7 +30,8 @@
 //! the part's `extras.dequantize` for its levels of detail and hulls, which no node draws. A
 //! renderer turns normals by the inverse transpose of that scale, so each stored normal is the
 //! unit vector along `scale ⊙ n` (an axis of zero extent gets scale 1: its `q` is 0, so the
-//! position does not change, and the normal is turned by nothing there).
+//! position does not change, and the normal is turned by nothing there). Tangents transform
+//! as directions, so their stored xyz is along the tangent divided by the same scale.
 //!
 //! # A part's node
 //!
@@ -558,12 +559,14 @@ fn put_mesh<P: Planted<GlbPlant>>(
     let tangent = match view.tangents() {
         Some(tangents) => {
             let start = bin.begin_view()?;
+            let scale = wide(dequant.map(node_scale).unwrap_or([1.0; 3]));
             for (v, &t) in tangents.iter().enumerate() {
                 let w = t[3];
                 if w != 1.0 && w != -1.0 {
                     return Err(GlbError::BadTangent { part, mesh: slot, vertex: count32(v)? });
                 }
-                let Some(u) = unit(wide(turn_p3([t[0], t[1], t[2]], ctx.up))) else {
+                let xyz = wide(turn_p3([t[0], t[1], t[2]], ctx.up));
+                let Some(u) = unit(core::array::from_fn(|i| xyz[i] / scale[i])) else {
                     return Err(GlbError::BadTangent { part, mesh: slot, vertex: count32(v)? });
                 };
                 for x in plus_zeros(narrow(u)) {
@@ -750,7 +753,7 @@ fn check_part(i: u32, part: &Part<'_>) -> Result<(), GlbError> {
     Ok(())
 }
 
-fn check_material(i: u32, m: &Material<'_>) -> Result<(), GlbError> {
+pub(super) fn check_material(i: u32, m: &Material<'_>) -> Result<(), GlbError> {
     let unit_range = |x: f64| x.is_finite() && (0.0..=1.0).contains(&x);
     let bad = |field| GlbError::BadMaterial { material: i, field };
     if !m.base_colour.iter().all(|&x| unit_range(x)) {
@@ -784,7 +787,7 @@ fn check_material(i: u32, m: &Material<'_>) -> Result<(), GlbError> {
             return Err(bad(MaterialField::Transmission));
         }
     }
-    if m.pbr_textures.normal.is_some_and(|n| !n.scale.is_finite()) {
+    if m.pbr_textures.normal.is_some_and(|n| !n.scale.is_finite() || n.scale < 0.0) {
         return Err(bad(MaterialField::NormalScale));
     }
     if m.pbr_textures.occlusion.is_some_and(|o| !unit_range(o.strength)) {
@@ -901,6 +904,27 @@ pub fn glb_textured_planted<'a>(
     textures: &TexturePack<'_>,
     opts: GlbOpts<'a, '_>,
     plant: impl Planted<GlbPlant>,
+) -> Result<Vec<u8, Alloc<'a>>, GlbError> {
+    write_glb(scene, textures, opts, plant, &[])
+}
+
+/// As [`glb_textured`], with known transparency flags indexed by packed PNG image.
+/// Set a flag when any pixel has alpha below 255. Only base colour maps affect blending.
+pub fn glb_textured_with_alpha<'a>(
+    scene: &Scene<'_>,
+    textures: &TexturePack<'_>,
+    opts: GlbOpts<'a, '_>,
+    png_alpha: &[bool],
+) -> Result<Vec<u8, Alloc<'a>>, GlbError> {
+    write_glb(scene, textures, opts, NoPlant, png_alpha)
+}
+
+fn write_glb<'a>(
+    scene: &Scene<'_>,
+    textures: &TexturePack<'_>,
+    opts: GlbOpts<'a, '_>,
+    plant: impl Planted<GlbPlant>,
+    png_alpha: &[bool],
 ) -> Result<Vec<u8, Alloc<'a>>, GlbError> {
     let s = opts.scratch;
     let parts = scene.parts;
@@ -1023,12 +1047,12 @@ pub fn glb_textured_planted<'a>(
         recs.try_push(PartRec { main, lods: (lod_start, hull_start), hulls: (hull_start, hull_end), dequant })
             .map_err(|r| r.why)?;
     }
-    let mut image_views: V<'_, (u32, &'static str)> = Vec::try_with_capacity_in(idx(image_count.narrow_or_stop::<u32>()), s)?;
-    for &img in textures.png_images {
+    let mut image_views: V<'_, (u32, &'static str, bool)> = Vec::try_with_capacity_in(idx(image_count.narrow_or_stop::<u32>()), s)?;
+    for (i, &img) in textures.png_images.iter().enumerate() {
         let start = bin.begin_view()?;
         bin.put(img)?;
         let iv = bin.end_view(start, 0, None)?;
-        image_views.try_push((iv, "image/png")).map_err(|r| r.why)?;
+        image_views.try_push((iv, "image/png", png_alpha.get(i).copied().unwrap_or(false))).map_err(|r| r.why)?;
     }
     let scene_img_base = count32(textures.png_images.len())?;
     for img in scene.images {
@@ -1060,7 +1084,11 @@ pub fn glb_textured_planted<'a>(
             }
         };
         let iv = bin.end_view(start, 0, None)?;
-        image_views.try_push((iv, mime)).map_err(|r| r.why)?;
+        let translucent = match img.data {
+            ImageData::Rgba8 { pixels, .. } => pixels.chunks_exact(4).any(|p| p[3] < 255),
+            ImageData::Png(_) | ImageData::Jpeg(_) => false,
+        };
+        image_views.try_push((iv, mime, translucent)).map_err(|r| r.why)?;
     }
     bin.pad()?;
 
@@ -1120,7 +1148,7 @@ pub fn glb_textured_planted<'a>(
 struct Doc<'d> {
     scene: &'d Scene<'d>,
     material_textures: &'d [MaterialTextures],
-    image_views: &'d [(u32, &'static str)],
+    image_views: &'d [(u32, &'static str, bool)],
     scene_img_base: u32,
     quantized: bool,
     up: Up,
@@ -1222,7 +1250,11 @@ impl Doc<'_> {
         if !scene.materials.is_empty() {
             j.key("materials").list();
             for (i, m) in scene.materials.iter().enumerate() {
-                material(j, m, self.material_textures.get(i).copied(), self.scene_img_base);
+                let packed = self.material_textures.get(i).copied().unwrap_or(MaterialTextures::NONE);
+                let base = packed.base_colour.or_else(|| m.pbr_textures.base_colour.map(|r| self.scene_img_base + r.image.0));
+                // COLOR_0.a can pack surface height, so it cannot select blending.
+                let translucent = base.is_some_and(|image| self.image_views[idx(image)].2);
+                material(j, m, packed, self.scene_img_base, translucent);
             }
             j.end_list();
         }
@@ -1236,7 +1268,7 @@ impl Doc<'_> {
             }
             j.end_list();
             j.key("images").list();
-            for &(view, mime) in self.image_views {
+            for &(view, mime, _) in self.image_views {
                 j.map();
                 j.key("bufferView").uint(u64::from(view));
                 j.key("mimeType").str(mime);
@@ -1476,7 +1508,7 @@ fn material_uses_tex_transform(m: &Material<'_>) -> bool {
         || t.occlusion.is_some_and(|o| o.uv_scale != [1.0, 1.0])
 }
 
-fn material<W: Put>(j: &mut Json<'_, W>, m: &Material<'_>, textures: Option<MaterialTextures>, img_base: u32) {
+fn material<W: Put>(j: &mut Json<'_, W>, m: &Material<'_>, packed: MaterialTextures, img_base: u32, translucent: bool) {
     let texture = |j: &mut Json<'_, W>, key: &str, index: u32, scale: [f64; 2], offset: [f64; 2], factor: Option<(&str, f64)>| {
         j.key(key).map().key("index").uint(u64::from(index));
         if let Some((name, value)) = factor {
@@ -1503,7 +1535,6 @@ fn material<W: Put>(j: &mut Json<'_, W>, m: &Material<'_>, textures: Option<Mate
             texture(j, key, img_base + r.image.0, r.scale, r.offset, None);
         }
     };
-    let packed = textures.unwrap_or(MaterialTextures::NONE);
     let pbr = m.pbr_textures;
     j.map();
     j.key("name").str(m.name);
@@ -1526,7 +1557,7 @@ fn material<W: Put>(j: &mut Json<'_, W>, m: &Material<'_>, textures: Option<Mate
     if m.emissive != [0.0; 3] {
         j.key("emissiveFactor").nums(&m.emissive);
     }
-    if m.base_colour[3] < 1.0 {
+    if m.base_colour[3] < 1.0 || translucent {
         j.key("alphaMode").str("BLEND");
     }
     if m.double_sided {

@@ -575,6 +575,26 @@ fn verifier_names_planted_defects() {
 }
 
 #[test]
+fn unused_positions_do_not_move_mass_or_cylindrical_uv_origins() {
+    use blaze_units::Length;
+
+    let mut soup = SoupBuf::default();
+    box_soup(&mut soup, &BoxSpec { lo: [-1.0; 3], hi: [1.0; 3], n: 1, part: 0, top: TopRoles::Uniform });
+    let mut mesh = soup.weld(Twins::Keep).unwrap();
+    let expected = mass_properties(&verify(mesh.view().unwrap()).unwrap());
+    let mode = UvMode::Cylindrical { axis: UvAxis::Z, radius: Length::m(1.0), tile_size: Length::m(1.0) };
+    let opts = ProjectUvOpts { mode, alloc: heap(), scratch: heap() };
+    let projected = project_uvs(&mesh.view().unwrap(), opts).unwrap();
+    mesh.positions.push([1e20; 3]);
+    mesh.normals.push([0.0, 0.0, 1.0]);
+    let view = mesh.view().unwrap();
+    assert_eq!(bounds(&view).max, [1e20; 3]);
+    assert_eq!(measure::surface_bounds(&view).max, [1.0; 3]);
+    assert_eq!(mass_properties(&verify(view).unwrap()), expected);
+    assert_eq!(project_uvs(&view, opts).unwrap().view().uvs(), projected.view().uvs());
+}
+
+#[test]
 fn mass_properties_of_boxes() {
     check(Config::cases(200), |tape| {
         let glue = tape.coin("glued");
@@ -1294,6 +1314,30 @@ mesh_property! {
     quant_case, quantized_positions_round_trip_within_bound(1000), quant_plants_are_caught(1000),
     QuantPlant {
         TowardZero => MeshBroken::QuantOutOfBound { .. },
+    }
+}
+
+#[test]
+fn zero_quantization_scale_always_has_zero_codes() {
+    // The largest subnormal extent whose step rounds to zero, followed by
+    // the first extent whose step rounds to the smallest positive f32.
+    let hi = [f32::from_bits(32767), f32::from_bits(32768), 0.0];
+    let mesh = Built {
+        positions: vec![[0.0; 3], hi],
+        normals: vec![[0.0, 0.0, 1.0]; 2],
+        ..Built::default()
+    };
+    let view = mesh.view().unwrap();
+    for within in [Within::OwnBounds, Within::Box(bounds(&view))] {
+        let q = quantize_positions(&view, QuantOpts { within, alloc: heap() }).unwrap();
+        assert_eq!(q.dequantize.scale, [0.0, f32::from_bits(1), 0.0]);
+        assert_eq!(q.values[1], [0, u16::MAX, 0]);
+        let mut node = q.dequantize;
+        node.scale = node.scale.map(|s| if s == 0.0 { 1.0 } else { s });
+        let decoded = node.apply(q.values[1]);
+        for axis in 0..3 {
+            assert!((f64::from(decoded[axis]) - f64::from(hi[axis])).abs() <= q.bound[axis]);
+        }
     }
 }
 
@@ -2449,6 +2493,35 @@ fn uv_box_metric_and_tangents_orthonormal_with_planted_controls() {
         }
     }
     assert!(flipped_count > tangents.len() / 2, "FlipHandedness must flip handedness");
+}
+
+#[test]
+fn sdf_normal_bake_places_positive_bitangent_in_top_uv_row() {
+    use blaze_cad_field::{BoxOpts, CompileOpts, Graph, GraphOpts, compile};
+    use blaze_units::Length;
+
+    let mut g = Graph::new(GraphOpts { alloc: heap(), .. });
+    let cube = g.cuboid(BoxOpts { size: [Length::m(2.0); 3], .. }).unwrap();
+    let tape = compile(&g, cube.id(), CompileOpts { alloc: heap(), .. }).unwrap();
+    // The field gradient is +Y, the bitangent of this +Z patch. Only the
+    // upper-left texel centre of a 2x2 texture lies inside the UV triangle.
+    let view = MeshView::new(Columns {
+        positions: &[[0.0, 1.0, 0.0], [0.25, 1.0, 0.0], [0.0, 1.125, 0.0]],
+        normals: &[[0.0, 0.0, 1.0]; 3],
+        tangents: &[[1.0, 0.0, 0.0, 1.0]; 3],
+        uvs: &[[0.0, 0.0], [1.0, 0.0], [0.0, 0.5]],
+        colours: &[],
+        triangles: &[[0, 1, 2]],
+        parts: &[PartId(0)],
+        roles: &[MaterialRole(0)],
+        creases: &[],
+    }).unwrap();
+    let image = bake_sdf_normal_map(&view, &tape, BakeNormalOpts {
+        width: 2, height: 2, max_snap: Length::ZERO, snap_steps: 0, gutter_px: 0, alloc: heap(), scratch: heap(), ..
+    }).unwrap();
+    assert_eq!(image.covered_texels, 1);
+    assert_eq!(&image.pixels[..4], &[128, 255, 128, 255]);
+    assert_eq!(&image.pixels[8..12], &[128, 128, 255, 255]);
 }
 
 #[test]

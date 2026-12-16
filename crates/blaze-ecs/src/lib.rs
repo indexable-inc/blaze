@@ -52,7 +52,7 @@ pub mod defer;
 pub mod error;
 pub mod explorer;
 pub mod fetch;
-pub(crate) mod guarded;
+pub mod guarded;
 pub mod id;
 pub mod observer;
 pub mod pipeline;

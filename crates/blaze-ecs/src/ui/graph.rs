@@ -1,6 +1,6 @@
-//! Relational ECS WebGPU graph & spatial scene engine built directly on [`crate::World`].
+//! Relational ECS WebGPU graph & spatial scene engine built directly on [`World`].
 //!
-//! Every remote entity is mirrored as a real [`crate::Entity`] in a client-side [`crate::World`]
+//! Every remote entity is mirrored as a real [`Entity`] in a client-side [`World`]
 //! with [`RemoteSlot`], [`GraphNode`], and [`SpatialBody`] components plus real `ChildOf` and
 //! `IsA` relational pairs. [`step_and_pack`] runs deterministic physics (or projects live
 //! `Transform`/`Velocity` coordinates) and writes tightly packed `f32` WebGPU instance buffers
@@ -12,7 +12,7 @@ use blaze_int::Int as _;
 use blaze_own::cap::{String as CapString, Vec as CapVec};
 use blaze_own::{Alloc, DropWith};
 
-use crate::guarded::{CapStringWriter, f64_to_f32_no_cast, guard};
+use crate::guarded::{CapStringWriter, Release, f64_to_f32_no_cast, guard};
 use crate::{Entity, World};
 
 /// Client-side ECS component linking a UI entity to its server entity slot.
@@ -31,6 +31,9 @@ pub struct GraphNode {
     pub is_prefab: bool,
     pub comp_count: u16,
 }
+
+/// Largest drawable radius in world units, including the selection highlight.
+pub const MAX_NODE_RADIUS: f32 = 1.0e6;
 
 /// Live spatial transform & velocity mirrored from the server's `Transform`/`Velocity` components.
 #[derive(Clone, Copy, Debug)]
@@ -70,7 +73,8 @@ pub struct NodeEntry {
 /// Packed GPU buffers and label JSON emitted by [`step_and_pack`].
 #[blaze::linear]
 pub struct GraphBuffers {
-    /// 8 floats per node: `[x, y, radius, flags, r, g, b, a]` (16-byte aligned for WGSL `vec4`).
+    /// 8 floats per node: `[x, y, radius, flags, r, g, b, a]`. The CPU slice
+    /// is f32-aligned. After upload WGSL reads a vec4 color at byte offset 16.
     pub nodes: CapVec<f32>,
     /// 8 floats per edge: `[x0, y0, x1, y1, r, g, b, a]`.
     pub edges: CapVec<f32>,
@@ -92,7 +96,7 @@ impl GraphBuffers {
     }
 }
 
-impl<C: crate::guarded::Release> DropWith<C> for GraphBuffers {
+impl<C: Release> DropWith<C> for GraphBuffers {
     #[inline]
     #[blaze::consumes]
     fn drop_with(self, cx: C) {
@@ -143,6 +147,33 @@ pub(super) fn valid_position(v: f32) -> bool {
     v.is_finite() && v.abs() <= 1.0e12
 }
 
+fn displayed_position(
+    world: &World<'_>,
+    entity: Entity,
+    mode: GraphMode,
+    x: f32,
+    y: f32,
+) -> Option<(f32, f32)> {
+    match mode {
+        GraphMode::Relational => (valid_position(x) && valid_position(y)).then_some((x, y)),
+        GraphMode::Spatial => {
+            let Ok(Some(body)) = world.get::<SpatialBody>(entity) else { return None };
+            if !body.has_transform || ![body.x, body.y, body.z].iter().all(|&v| valid_position(v)) {
+                return None;
+            }
+            Some((body.x * 2.4 + body.z * 0.65, -body.y * 2.4 - body.z * 0.45))
+        }
+    }
+}
+
+fn displayed_radius(radius: f32, selected: bool, hovered: bool) -> f32 {
+    if !radius.is_finite() || radius <= 0.0 {
+        return 0.0;
+    }
+    let extra = if selected { 2.2 } else if hovered { 1.2 } else { 0.0 };
+    (radius + extra).min(MAX_NODE_RADIUS)
+}
+
 /// Advance the `World`-backed force-directed layout (or project live `SpatialBody` coordinates)
 /// and pack WebGPU instance buffers directly in WASM memory (zero unchecked indexing).
 #[expect(clippy::too_many_arguments, reason = "flat WASM viewport state avoids wrapper allocation")]
@@ -176,7 +207,8 @@ pub fn step_and_pack(
     let mut index = guard(CapVec::<(Entity, usize)>::new(), alloc);
     for (i, e) in entries.iter().enumerate() {
         let Ok(Some(gb)) = world.get::<GraphNode>(e.entity) else { return };
-        if ![gb.x, gb.y, gb.vx, gb.vy, gb.radius].iter().all(|&v| valid_position(v))
+        if (mode == GraphMode::Relational
+            && ![gb.x, gb.y, gb.vx, gb.vy].iter().all(|&v| valid_position(v)))
             || index.0.try_push((e.entity, i)).is_err()
         {
             return;
@@ -190,7 +222,7 @@ pub fn step_and_pack(
             vy: gb.vy,
             fx: 0.0,
             fy: 0.0,
-            radius: gb.radius,
+            radius: displayed_radius(gb.radius, selected_slot == Some(e.slot), hovered_slot == Some(e.slot)),
             pinned: gb.pinned,
             is_prefab: gb.is_prefab,
             px: gb.x,
@@ -208,6 +240,7 @@ pub fn step_and_pack(
     for (j, target) in entries.iter().enumerate() {
         for (sources, isa) in [
             (world.children_slice(target.entity), false),
+            (world.parent_children_slice(target.entity), false),
             (world.isa_dependents_slice(target.entity), true),
         ] {
             for source in sources {
@@ -311,25 +344,17 @@ pub fn step_and_pack(
 
     // Compute displayed (px, py) positions based on mode
     for s in sim.0.as_mut_slice() {
-        if mode == GraphMode::Spatial {
-            if let Ok(Some(sb)) = world.get::<SpatialBody>(s.entity) {
-                if sb.has_transform && [sb.x, sb.y, sb.z].iter().all(|&v| valid_position(v)) {
-                    s.px = sb.x * 2.4 + sb.z * 0.65;
-                    s.py = -sb.y * 2.4 - sb.z * 0.45;
-                    s.visible = true;
-                    continue;
-                }
-            }
-            s.visible = false;
+        if let Some((x, y)) = displayed_position(world, s.entity, mode, s.x, s.y) {
+            s.px = x;
+            s.py = y;
+            s.visible = s.radius > 0.0;
         } else {
-            s.px = s.x;
-            s.py = s.y;
-            s.visible = true;
+            s.visible = false;
         }
     }
 
     // Highlight hovered node & relational neighbors
-    let hover_idx = hovered_slot.and_then(|hs| sim.0.as_slice().iter().position(|s| s.slot == hs));
+    let hover_idx = hovered_slot.and_then(|hs| sim.0.as_slice().iter().position(|s| s.visible && s.slot == hs));
     if let Some(hi) = hover_idx {
         if let Some(sh) = sim.0.as_mut_slice().get_mut(hi) {
             sh.neighbor = true;
@@ -353,6 +378,9 @@ pub fn step_and_pack(
             let (Some(na), Some(nb)) = (sim.0.as_slice().get(a), sim.0.as_slice().get(b)) else {
                 continue;
             };
+            if !na.visible || !nb.visible {
+                continue;
+            }
             let lit = hover_idx.is_none() || hover_idx == Some(a) || hover_idx == Some(b);
             let sel_touch = selected_slot == Some(na.slot) || selected_slot == Some(nb.slot);
             let (r, g, bl, al) = if is_isa {
@@ -432,14 +460,6 @@ pub fn step_and_pack(
         let is_find_hit = hits.binary_search(&s.slot).is_ok();
         let dimmed = hover_idx.is_some() && !s.neighbor && !is_sel;
 
-        let base_r = if is_sel {
-            s.radius + 2.2
-        } else if is_hov {
-            s.radius + 1.2
-        } else {
-            s.radius
-        };
-
         let (r, g, b, a) = if is_sel || is_find_cur {
             (0.878f32, 0.275f32, 0.102f32, 1.0f32)
         } else if is_find_hit {
@@ -472,7 +492,7 @@ pub fn step_and_pack(
 
         let _ = out.nodes.try_push(s.px);
         let _ = out.nodes.try_push(s.py);
-        let _ = out.nodes.try_push(base_r);
+        let _ = out.nodes.try_push(s.radius);
         let _ = out.nodes.try_push(flags);
         let _ = out.nodes.try_push(r);
         let _ = out.nodes.try_push(g);
@@ -534,24 +554,32 @@ pub fn pick_node(
     wy: f32,
     pad: f32,
 ) -> Option<u32> {
+    pick_highlighted(world, entries, mode, wx, wy, pad, None, None)
+}
+
+pub(super) fn pick_highlighted(
+    world: &World<'_>,
+    entries: &[NodeEntry],
+    mode: GraphMode,
+    wx: f32,
+    wy: f32,
+    pad: f32,
+    selected: Option<u32>,
+    hovered: Option<u32>,
+) -> Option<u32> {
+    if !wx.is_finite() || !wy.is_finite() || !pad.is_finite() || pad < 0.0 {
+        return None;
+    }
     let mut best: Option<(u32, f32)> = None;
     for e in entries {
-        let (nx, ny, nr) = if mode == GraphMode::Spatial {
-            let Ok(Some(sb)) = world.get::<SpatialBody>(e.entity) else { continue };
-            if !sb.has_transform || ![sb.x, sb.y, sb.z].iter().all(|&v| valid_position(v)) {
-                continue;
-            }
-            let Ok(Some(node)) = world.get::<GraphNode>(e.entity) else { continue };
-            let r = node.radius;
-            (sb.x * 2.4 + sb.z * 0.65, -sb.y * 2.4 - sb.z * 0.45, r)
-        } else {
-            let Ok(Some(gb)) = world.get::<GraphNode>(e.entity) else { continue };
-            (gb.x, gb.y, gb.radius)
-        };
+        let Ok(Some(node)) = world.get::<GraphNode>(e.entity) else { continue };
+        let Some((nx, ny)) = displayed_position(world, e.entity, mode, node.x, node.y) else { continue };
+        let nr = displayed_radius(node.radius, selected == Some(e.slot), hovered == Some(e.slot));
         let dx = wx - nx;
         let dy = wy - ny;
         let d = blaze_math::sqrtf(dx * dx + dy * dy);
-        if d <= nr + pad && best.is_none_or(|(_, bd)| d < bd) {
+        // A later instance is drawn over an earlier one at the same position.
+        if nr > 0.0 && d <= nr + pad && best.is_none_or(|(_, bd)| d <= bd) {
             best = Some((e.slot, d));
         }
     }
@@ -570,19 +598,11 @@ pub fn fit_bounds(
     let mut max_y = f32::MIN;
     let mut any = false;
     for e in entries {
-        let (x, y) = if mode == GraphMode::Spatial {
-            let Ok(Some(sb)) = world.get::<SpatialBody>(e.entity) else { continue };
-            if !sb.has_transform || ![sb.x, sb.y, sb.z].iter().all(|&v| valid_position(v)) {
-                continue;
-            }
-            (sb.x * 2.4 + sb.z * 0.65, -sb.y * 2.4 - sb.z * 0.45)
-        } else {
-            let Ok(Some(gb)) = world.get::<GraphNode>(e.entity) else { continue };
-            (gb.x, gb.y)
-        };
-        if !valid_position(x * 0.25) || !valid_position(y * 0.25) {
+        let Ok(Some(node)) = world.get::<GraphNode>(e.entity) else { continue };
+        if displayed_radius(node.radius, false, false) == 0.0 {
             continue;
         }
+        let Some((x, y)) = displayed_position(world, e.entity, mode, node.x, node.y) else { continue };
         any = true;
         if x < min_x {
             min_x = x;
@@ -631,6 +651,65 @@ fn write_json_escaped<W: core::fmt::Write>(out: &mut W, s: &str) {
             c => {
                 let _ = write!(out, r"\u{:04x}", u32::from(c));
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        GraphBuffers, GraphMode, GraphNode, MAX_NODE_RADIUS, NodeEntry, SpatialBody, World,
+        displayed_radius, fit_bounds,
+        pick_highlighted, pick_node, step_and_pack,
+    };
+    use blaze_own::testing::heap;
+
+    #[test]
+    fn highlighted_radii_stay_inside_the_shader_range() {
+        assert_eq!(displayed_radius(MAX_NODE_RADIUS, true, false), MAX_NODE_RADIUS);
+        assert_eq!(displayed_radius(f32::NAN, true, false), 0.0);
+        assert_eq!(displayed_radius(-1.0, false, true), 0.0);
+    }
+
+    #[test]
+    fn spatial_instances_fit_and_pick_use_the_same_world_units() {
+        let a = heap().alloc();
+        with alloc = a {
+            let mut world = World::new().expect("world");
+            world.register_copy::<GraphNode>().expect("node");
+            world.register_copy::<SpatialBody>().expect("body");
+            let entity = world.spawn().expect("entity");
+            world.set_copy(entity, GraphNode {
+                x: 0.0, y: 0.0, vx: 0.0, vy: 0.0, radius: 6.0,
+                pinned: false, is_prefab: false, comp_count: 2,
+            }).expect("set node");
+            world.set_copy(entity, SpatialBody {
+                x: 5.0, y: 10.0, z: 20.0, dx: 5.0, dy: 0.0, dz: 0.0,
+                has_transform: true, has_velocity: true, active: true,
+            }).expect("set body");
+            let entries = [NodeEntry {
+                entity, slot: 42, name_start: 0, name_end: 1,
+                parent_slot: None, prefab_slot: None,
+            }];
+            let mut gpu = GraphBuffers::new();
+            let mode = GraphMode::Spatial;
+            step_and_pack(
+                &mut world, &entries, "A", mode, 0.016, Some(42), None,
+                &[], None, false, &mut gpu,
+            );
+            assert_eq!(gpu.nodes.len(), 8);
+            assert_eq!(&gpu.nodes.as_slice()[..4], &[25.0, -33.0, 8.2, 1.0]);
+            assert_eq!(gpu.edges.len(), 8);
+            assert_eq!(&gpu.edges.as_slice()[..4], &[25.0, -33.0, 41.8, -33.0]);
+            assert_eq!(fit_bounds(&world, &entries, mode), (25.0, -33.0, 240.0, 240.0));
+            assert_eq!(pick_node(&world, &entries, mode, 33.0, -33.0, 0.0), None);
+            assert_eq!(
+                pick_highlighted(&world, &entries, mode, 33.0, -33.0, 0.0, Some(42), None),
+                Some(42),
+            );
+            assert_eq!(pick_node(&world, &entries, mode, 25.0, -33.0, f32::INFINITY), None);
+            gpu.free();
+            world.free();
         }
     }
 }

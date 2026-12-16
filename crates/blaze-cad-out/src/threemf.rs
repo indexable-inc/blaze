@@ -12,7 +12,7 @@
 //!   `<build><item .../></build>`.
 //! - **Multi-color AMS plates**: `<m:colorgroup id="1">` (`xmlns:m="http://schemas.microsoft.com/3dmanufacturing/material/2015/02"`)
 //!   with per-part colors (`pid`/`pindex` on `<object>`) and optional per-triangle role color tables
-//!   (`pid`/`pindex` on `<triangle>`).
+//!   (`pid`/`p1` on `<triangle>`).
 
 #![blaze::sans_io]
 
@@ -263,8 +263,11 @@ fn build_model_xml<'s>(
         out.str(">\n      <mesh>\n        <vertices>\n");
 
         let view = part.mesh.view();
-        for &pos in view.positions() {
-            let p = wide(pos);
+        // The verified solid is closed by position. Separate shading vertices
+        // at a UV or normal seam must share one 3MF vertex index.
+        let spots = part.mesh.spots(scratch)?;
+        for &vertex in spots.first.iter() {
+            let p = wide(view.positions()[idx(vertex)]);
             let sx = canon(p[0] * scale);
             let sy = canon(p[1] * scale);
             let sz = canon(p[2] * scale);
@@ -282,7 +285,8 @@ fn build_model_xml<'s>(
         out.str("        </vertices>\n        <triangles>\n");
 
         let roles = view.roles();
-        for (ti, &tri) in view.triangles().iter().enumerate() {
+        for (ti, &vertices) in view.triangles().iter().enumerate() {
+            let tri = vertices.map(|v| spots.of_vertex[idx(v)]);
             out.str("          <triangle v1=\"")
                 .int(tri[0])
                 .str("\" v2=\"")

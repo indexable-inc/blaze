@@ -35,6 +35,16 @@ pub fn bounds(view: &MeshView<'_>) -> Aabb {
     b
 }
 
+/// The box of the triangles alone. A distant unused vertex must not change
+/// a solid's dimensions or the numerical origin of its mass integrals.
+pub fn surface_bounds(view: &MeshView<'_>) -> Aabb {
+    let mut b = Aabb::EMPTY;
+    for &v in view.triangles().iter().flatten() {
+        b.include(view.positions()[at(v)]);
+    }
+    b
+}
+
 /// The surface's area, summed in triangle order.
 pub fn area(view: &MeshView<'_>) -> f64 {
     let mut total = 0.0;
@@ -98,7 +108,7 @@ pub struct MassProps {
 /// See the module's documentation for the method.
 pub fn mass_properties(mesh: &Verified<'_>) -> MassProps {
     let view = mesh.view();
-    let o = bounds(&view).centre();
+    let o = surface_bounds(&view).centre();
     let mut volume = 0.0f64;
     let mut first = [0.0f64; 3];
     let mut c = [[0.0f64; 3]; 3];

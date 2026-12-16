@@ -408,7 +408,9 @@ fn sample_prefiltered_env(
     if cone < 0.015 {
         return sample_environment(preset, r_dir, up);
     }
-    let helper = if r_dir.z.abs() < 0.9 { Vec3::new(0.0, 0.0, 1.0) } else { Vec3::new(1.0, 0.0, 0.0) };
+    // Rotate the quadrature directions with the scene, including isotropic lobes.
+    let (right, _, vertical) = basis_from_up(up);
+    let helper = if r_dir.dot(vertical).abs() < 0.9 { vertical } else { right };
     let u_ax = if anisotropy.abs() > 1e-3 {
         (t - r_dir * r_dir.dot(t)).normalized().unwrap_or_else(|| helper.cross(r_dir).normalized().unwrap_or(t))
     } else {
@@ -451,8 +453,10 @@ fn env_brdf_approx(roughness: f64, ndotv: f64) -> (f64, f64) {
 #[inline]
 fn basis_from_up(up: Vec3) -> (Vec3, Vec3, Vec3) {
     let up = up.normalized().unwrap_or(Vec3::new(0.0, 0.0, 1.0));
-    let ref_v = if up.z.abs() > 0.9 { Vec3::new(0.0, 1.0, 0.0) } else { Vec3::new(0.0, 0.0, 1.0) };
-    let right = ref_v.cross(up).normalized().unwrap_or(Vec3::new(1.0, 0.0, 0.0));
+    // CAD to glTF maps (x, y, z) to (x, z, -y). Keep +X as right
+    // for both up axes by projecting it onto the horizontal plane.
+    let reference = if up.x.abs() > 0.9 { Vec3::new(0.0, 1.0, 0.0) } else { Vec3::new(1.0, 0.0, 0.0) };
+    let right = (reference - up * up.dot(reference)).normalized().unwrap_or(Vec3::new(1.0, 0.0, 0.0));
     let forward = up.cross(right).normalized().unwrap_or(Vec3::new(0.0, 1.0, 0.0));
     (right, forward, up)
 }
@@ -466,6 +470,32 @@ fn smoothstep(edge0: f64, edge1: f64, x: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cad_to_gltf_rotation_preserves_lighting_and_rough_reflections() {
+        let turn = |v: Vec3| Vec3::new(v.x, v.z, -v.y);
+        let up = Vec3::new(0.0, 0.0, 1.0);
+        let t = Vec3::new(1.0, 0.0, 0.0);
+        let b = up.cross(t);
+        let surface = SurfacePbr { roughness: 0.75, metallic: 0.9, ..SurfacePbr::DEFAULT };
+        for preset in [
+            EnvironmentPreset::StudioSoftbox,
+            EnvironmentPreset::GoldenHour,
+            EnvironmentPreset::OvercastSky,
+            EnvironmentPreset::HangarBay,
+        ] {
+            let dir = dominant_light(preset, up).direction;
+            assert!(turn(dir).dot(dominant_light(preset, turn(up)).direction) > 1.0 - 1e-10);
+            let sky = sample_environment(preset, dir, up);
+            let turned_sky = sample_environment(preset, turn(dir), turn(up));
+            let light = eval_ibl(preset, &surface, up, t, b, dir, up, 1.0);
+            let turned_light = eval_ibl(preset, &surface, turn(up), turn(t), turn(b), turn(dir), turn(up), 1.0);
+            for c in 0..3 {
+                assert!((sky[c] - turned_sky[c]).abs() < 1e-8);
+                assert!((light[c] - turned_light[c]).abs() < 1e-8);
+            }
+        }
+    }
 
     #[test]
     fn golden_hour_channel_blends_produce_finite_deterministic_radiance() {

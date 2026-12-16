@@ -8,9 +8,11 @@ use blaze_math::{Vec3, cos, sin, sqrt};
 use blaze_own::{Alloc, Vec};
 
 use crate::brdf::unit;
+use crate::tonemap::srgb_to_linear_u8;
 
 // Multiplicative identity for unavailable images and undefined projections.
 const UNTEXTURED: [f64; 4] = [1.0; 4];
+const FLAT_NORMAL: [f64; 4] = [0.5, 0.5, 1.0, 1.0];
 
 /// Borrowed RGBA8 image view (row-major, top-to-bottom, 4 bytes per pixel).
 #[derive(Clone, Copy, Debug)]
@@ -36,16 +38,31 @@ impl<'a> OwnedTexture<'a> {
 }
 
 /// Wrapping bilinear sample of an RGBA8 texture in normalized `[0, 1]` channels.
+/// As in glTF, the origin is at the top left and V increases down the image.
 /// Empty or truncated views and undefined coordinates contribute opaque white.
 pub fn sample_bilinear(tex: &TextureView<'_>, uv: [f64; 2]) -> [f64; 4] {
+    bilinear::<false, false>(tex, uv)
+}
+
+/// Like [`sample_bilinear`], decoding sRGB texels before filtering. Alpha stays linear.
+pub fn sample_bilinear_srgb(tex: &TextureView<'_>, uv: [f64; 2]) -> [f64; 4] {
+    bilinear::<true, false>(tex, uv)
+}
+
+/// Sample tangent-space detail, keeping the surface flat when the sample is unavailable.
+pub fn sample_bilinear_normal(tex: &TextureView<'_>, uv: [f64; 2], strength: f64) -> [f64; 3] {
+    decode_tangent_normal(bilinear::<false, true>(tex, uv), strength)
+}
+
+fn bilinear<const SRGB: bool, const NORMAL: bool>(tex: &TextureView<'_>, uv: [f64; 2]) -> [f64; 4] {
     let w = tex.width as usize;
     let h = tex.height as usize;
     // Count whole rows without multiplying attacker-controlled dimensions.
     if w == 0 || h == 0 || h > tex.pixels.len() / 4 / w || !uv[0].is_finite() || !uv[1].is_finite() {
-        return UNTEXTURED;
+        return if NORMAL { FLAT_NORMAL } else { UNTEXTURED };
     }
     let u = core::f64::math::rem_euclid(uv[0], 1.0);
-    let v = core::f64::math::rem_euclid(1.0 - uv[1], 1.0);
+    let v = core::f64::math::rem_euclid(uv[1], 1.0);
 
     let fx = u * (w as f64) - 0.5;
     let fy = v * (h as f64) - 0.5;
@@ -59,10 +76,10 @@ pub fn sample_bilinear(tex: &TextureView<'_>, uv: [f64; 2]) -> [f64; 4] {
     let ix1 = (ix0 + 1) % w;
     let iy1 = (iy0 + 1) % h;
 
-    let p00 = load_px(tex.pixels, iy0 * w + ix0);
-    let p10 = load_px(tex.pixels, iy0 * w + ix1);
-    let p01 = load_px(tex.pixels, iy1 * w + ix0);
-    let p11 = load_px(tex.pixels, iy1 * w + ix1);
+    let p00 = load_px::<SRGB>(tex.pixels, iy0 * w + ix0);
+    let p10 = load_px::<SRGB>(tex.pixels, iy0 * w + ix1);
+    let p01 = load_px::<SRGB>(tex.pixels, iy1 * w + ix0);
+    let p11 = load_px::<SRGB>(tex.pixels, iy1 * w + ix1);
 
     core::array::from_fn(|c| {
         let top = p00[c] + (p10[c] - p00[c]) * tx;
@@ -75,6 +92,20 @@ pub fn sample_bilinear(tex: &TextureView<'_>, uv: [f64; 2]) -> [f64; 4] {
 /// arbitrarily large architectural/ship surfaces by randomly offsetting and rotating 3 overlapping
 /// triangular lattice tiles per shading point with contrast-preserving weights.
 pub fn sample_hex_tile(tex: &TextureView<'_>, uv: [f64; 2], scale: f64) -> [f64; 4] {
+    hex_tile::<false, false>(tex, uv, scale)
+}
+
+/// Like [`sample_hex_tile`], filtering and blending sRGB textures in linear light.
+pub fn sample_hex_tile_srgb(tex: &TextureView<'_>, uv: [f64; 2], scale: f64) -> [f64; 4] {
+    hex_tile::<true, false>(tex, uv, scale)
+}
+
+/// Blend rotated hex tiles in the mesh tangent frame and decode the normal.
+pub fn sample_hex_tile_normal(tex: &TextureView<'_>, uv: [f64; 2], scale: f64, strength: f64) -> [f64; 3] {
+    decode_tangent_normal(hex_tile::<false, true>(tex, uv, scale), strength)
+}
+
+fn hex_tile<const SRGB: bool, const NORMAL: bool>(tex: &TextureView<'_>, uv: [f64; 2], scale: f64) -> [f64; 4] {
     // Transform UV into equilateral triangular grid coordinates.
     let s = scale.max(1e-4);
     let p = [uv[0] * s * 3.464101615, uv[1] * s * 3.464101615];
@@ -82,7 +113,7 @@ pub fn sample_hex_tile(tex: &TextureView<'_>, uv: [f64; 2], scale: f64) -> [f64;
     let gx = p[0] - p[1] * 0.577350269;
     let gy = p[1] * 1.154700538;
     if !gx.is_finite() || !gy.is_finite() {
-        return UNTEXTURED;
+        return if NORMAL { FLAT_NORMAL } else { UNTEXTURED };
     }
 
     let vx = core::f64::math::floor(gx);
@@ -101,18 +132,18 @@ pub fn sample_hex_tile(tex: &TextureView<'_>, uv: [f64; 2], scale: f64) -> [f64;
     let p2 = w2 * w2 * w2;
     let p3 = w3 * w3 * w3;
     let inv_sum = 1.0 / (p1 + p2 + p3).max(1e-9);
-    let bw1 = p1 * inv_sum;
     let bw2 = p2 * inv_sum;
     let bw3 = p3 * inv_sum;
 
-    let c1 = sample_bilinear(tex, hex_cell_uv(uv, v1));
-    let c2 = sample_bilinear(tex, hex_cell_uv(uv, v2));
-    let c3 = sample_bilinear(tex, hex_cell_uv(uv, v3));
+    let c1 = hex_cell::<SRGB, NORMAL>(tex, uv, v1);
+    let c2 = hex_cell::<SRGB, NORMAL>(tex, uv, v2);
+    let c3 = hex_cell::<SRGB, NORMAL>(tex, uv, v3);
 
-    core::array::from_fn(|c| c1[c] * bw1 + c2[c] * bw2 + c3[c] * bw3)
+    // Interpolate differences so constant samples (especially flat normals) stay exact.
+    core::array::from_fn(|c| c1[c] + (c2[c] - c1[c]) * bw2 + (c3[c] - c1[c]) * bw3)
 }
 
-fn hex_cell_uv(uv: [f64; 2], cell: [f64; 2]) -> [f64; 2] {
+fn hex_cell<const SRGB: bool, const NORMAL: bool>(tex: &TextureView<'_>, uv: [f64; 2], cell: [f64; 2]) -> [f64; 4] {
     let h1 = hash2(cell[0] as i64, cell[1] as i64, 0x9e37_79b9);
     let h2 = hash2(cell[0] as i64, cell[1] as i64, 0x85eb_ca6b);
     let h3 = hash2(cell[0] as i64, cell[1] as i64, 0xc2b2_ae35);
@@ -121,16 +152,33 @@ fn hex_cell_uv(uv: [f64; 2], cell: [f64; 2]) -> [f64; 2] {
     let ang = (h3 - 0.5) * 0.35;
     let c = cos(ang);
     let s = sin(ang);
-    [uv[0] * c - uv[1] * s + h1, uv[0] * s + uv[1] * c + h2]
+    let mut rgba = bilinear::<SRGB, NORMAL>(tex, [uv[0] * c - uv[1] * s + h1, uv[0] * s + uv[1] * c + h2]);
+    if NORMAL {
+        // Pull the tangent components back by the transpose of the UV rotation.
+        let x = rgba[0] - 0.5;
+        let y = rgba[1] - 0.5;
+        rgba[0] = 0.5 + c * x + s * y;
+        rgba[1] = 0.5 - s * x + c * y;
+    }
+    rgba
 }
 
 /// World-space triplanar texture sampling (zero UV seams on arbitrary CAD geometry).
 pub fn sample_triplanar(tex: &TextureView<'_>, pos: Vec3, normal: Vec3, tile_size_m: f64, hex_tile: bool) -> [f64; 4] {
+    triplanar::<false>(tex, pos, normal, tile_size_m, hex_tile)
+}
+
+/// Like [`sample_triplanar`], filtering and blending sRGB textures in linear light.
+pub fn sample_triplanar_srgb(tex: &TextureView<'_>, pos: Vec3, normal: Vec3, tile_size_m: f64, hex_tile: bool) -> [f64; 4] {
+    triplanar::<true>(tex, pos, normal, tile_size_m, hex_tile)
+}
+
+fn projections(pos: Vec3, normal: Vec3, tile_size_m: f64) -> Option<([[f64; 2]; 3], [f64; 3])> {
     let inv = 1.0 / tile_size_m.max(1e-4);
     // Common scaling cancels in the normalized fourth-power weights.
     let peak = normal.x.abs().max(normal.y.abs()).max(normal.z.abs());
     if peak == 0.0 || !normal.x.is_finite() || !normal.y.is_finite() || !normal.z.is_finite() {
-        return UNTEXTURED;
+        return None;
     }
     let nx = normal.x.abs() / peak;
     let ny = normal.y.abs() / peak;
@@ -145,11 +193,39 @@ pub fn sample_triplanar(tex: &TextureView<'_>, pos: Vec3, normal: Vec3, tile_siz
     let uv_y = [pos.x * inv, pos.z * inv];
     let uv_z = [pos.x * inv, pos.y * inv];
 
-    let sx = if hex_tile { sample_hex_tile(tex, uv_x, 0.5) } else { sample_bilinear(tex, uv_x) };
-    let sy = if hex_tile { sample_hex_tile(tex, uv_y, 0.5) } else { sample_bilinear(tex, uv_y) };
-    let sz = if hex_tile { sample_hex_tile(tex, uv_z, 0.5) } else { sample_bilinear(tex, uv_z) };
+    Some(([uv_x, uv_y, uv_z], [wx, wy, wz]))
+}
+
+fn triplanar<const SRGB: bool>(tex: &TextureView<'_>, pos: Vec3, normal: Vec3, tile_size_m: f64, use_hex: bool) -> [f64; 4] {
+    let Some(([uv_x, uv_y, uv_z], [wx, wy, wz])) = projections(pos, normal, tile_size_m) else {
+        return UNTEXTURED;
+    };
+    let sample = |uv| if use_hex { hex_tile::<SRGB, false>(tex, uv, 0.5) } else { bilinear::<SRGB, false>(tex, uv) };
+    let sx = sample(uv_x);
+    let sy = sample(uv_y);
+    let sz = sample(uv_z);
 
     core::array::from_fn(|c| sx[c] * wx + sy[c] * wy + sz[c] * wz)
+}
+
+/// Return a world-space normal using the same projections as [`sample_triplanar`].
+pub fn sample_triplanar_normal(
+    tex: &TextureView<'_>, pos: Vec3, normal: Vec3, tile_size_m: f64, use_hex: bool, strength: f64,
+) -> Vec3 {
+    let [nx, ny, nz] = tangent_direction([normal.x, normal.y, normal.z]);
+    let n = Vec3::new(nx, ny, nz);
+    let Some((uvs, [wx, wy, wz])) = projections(pos, normal, tile_size_m) else {
+        return n;
+    };
+    let [x, y, z] = uvs.map(|uv| {
+        if use_hex { sample_hex_tile_normal(tex, uv, 0.5, strength) }
+        else { sample_bilinear_normal(tex, uv, strength) }
+    });
+    // Each plane has its own +U and +V (YZ, XZ, XY). Project the combined
+    // detail onto the actual tangent plane so flat maps preserve curved surfaces.
+    let detail = Vec3::new(y[0] * wy + z[0] * wz, x[0] * wx + z[1] * wz, x[1] * wx + y[1] * wy);
+    let height = x[2] * wx + y[2] * wy + z[2] * wz;
+    (detail + n * (height - detail.dot(n))).normalized().unwrap_or(n)
 }
 
 /// Decode an RGBA tangent-space normal sample (`[0, 1]` channels) with normal scale `strength`.
@@ -265,15 +341,63 @@ pub fn hash3(x: i64, y: i64, z: i64) -> f64 {
 }
 
 #[inline]
-fn load_px(pixels: &[u8], idx: usize) -> [f64; 4] {
+fn load_px<const SRGB: bool>(pixels: &[u8], idx: usize) -> [f64; 4] {
     let off = idx * 4;
     let px = &pixels[off..off + 4];
-    core::array::from_fn(|c| f64::from(px[c]) / 255.0)
+    core::array::from_fn(|c| if SRGB && c < 3 { srgb_to_linear_u8(px[c]) } else { f64::from(px[c]) / 255.0 })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unavailable_normal_maps_preserve_the_surface() {
+        let tex = TextureView { width: 1, height: 1, pixels: &[255; 3] };
+        let uv = [0.25, 0.75];
+        let flat = [0.0, 0.0, 1.0];
+        assert_eq!(sample_bilinear_normal(&tex, uv, 1.0), flat);
+        assert_eq!(sample_hex_tile_normal(&tex, uv, 0.45, 1.0), flat);
+        let x = Vec3::new(1.0, 0.0, 0.0);
+        for use_hex in [false, true] {
+            let n = sample_triplanar_normal(&tex, x, x * f64::MAX, 1.0, use_hex, 1.0);
+            assert!(n.dot(x) > 1.0 - 1e-10);
+        }
+    }
+
+    #[test]
+    fn detail_follows_projected_u_and_hex_cell_rotation() {
+        let tex = TextureView { width: 1, height: 1, pixels: &[204, 128, 230, 255] };
+        let x = Vec3::new(1.0, 0.0, 0.0);
+        let y = Vec3::new(0.0, 1.0, 0.0);
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        for (axis, u) in [(x, y), (y, x), (z, x)] {
+            for sign in [-1.0, 1.0] {
+                let n = axis * sign;
+                let perturbed = sample_triplanar_normal(&tex, z, n, 1.0, false, 1.0);
+                assert!(perturbed.dot(u) > 0.55 && perturbed.dot(n) > 0.75);
+            }
+        }
+        // Only the origin cell contributes at UV zero.
+        let angle = (hash2(0, 0, 0xc2b2_ae35) - 0.5) * 0.35;
+        let tn = sample_hex_tile_normal(&tex, [0.0, 0.0], 1.0, 1.0);
+        let original = decode_tangent_normal(sample_bilinear(&tex, [0.0, 0.0]), 1.0);
+        assert!((tn[1] + sin(angle) * original[0] - cos(angle) * original[1]).abs() < 1e-10);
+    }
+
+    #[test]
+    fn wrapping_uses_gltf_rows_and_filters_albedo_in_linear_light() {
+        let tex = TextureView { width: 1, height: 2, pixels: &[0, 128, 0, 128, 255, 128, 0, 128] };
+        assert_eq!(sample_bilinear(&tex, [0.5, 0.25])[0], 0.0);
+        assert_eq!(sample_bilinear(&tex, [0.5, -0.25])[0], 1.0);
+        let mid = sample_bilinear_srgb(&tex, [0.5, 0.5]);
+        assert_eq!(mid, [0.5, srgb_to_linear_u8(128), 0.0, 128.0 / 255.0]);
+        let up = Vec3::new(0.0, 0.0, 1.0);
+        let p = Vec3::new(0.5, 0.5, 0.0);
+        assert_eq!(sample_triplanar_srgb(&tex, p, up, 1.0, false), mid);
+        let hex = sample_hex_tile_srgb(&tex, [0.5, 0.5], 0.45);
+        assert!((hex[1] - mid[1]).abs() < 1e-12 && (hex[3] - mid[3]).abs() < 1e-12);
+    }
 
     #[test]
     fn sample_bilinear_interpolates_corners_and_fbm3_matches_scalar_fold() {

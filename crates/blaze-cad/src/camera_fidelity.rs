@@ -16,7 +16,7 @@
 //! [`GameCameraRig::standard_views`] derives a scale-invariant 6-camera inspection rig
 //! (`Aiming`, `Carried`, `Inspect`, `HeroThreeQuarter`, `TopOrthographic`, `ZebraInspect`) from
 //! any asset's bounding box. [`render_glb_views`] parses the actual shipped `.glb` bytes via
-//! `blaze_cad_out::read_glb` (preserving node transforms, PBR materials, and embedded PNG texture
+//! `blaze_cad_out::glb_read::read_glb_with_materials` (preserving transforms, PBR factors and PNG
 //! maps), renders every camera to RGBA8 + PNG, and composes a 2-column contact sheet.
 //! [`compare_glb_revisions`] renders two `.glb` revisions from the same saved cameras and builds
 //! quantitative `[Previous | Current | Diff]` revision strips and a combined comparison sheet.
@@ -25,7 +25,8 @@
 
 use blaze_cad_field::{Name, Placement, Scratch, Tape, eval_point};
 use blaze_cad_mesh::{FeatureRegion, MeshView};
-use blaze_cad_out::{GlbReadError, GlbReadOpts, Limits, LoadedGlb, Material, Matrix, PngOpts, Transform, Up, read_glb};
+use blaze_cad_out::glb_read::{GlbWithMaterials, read_glb_with_materials};
+use blaze_cad_out::{GlbReadError, GlbReadOpts, Limits, Material, Matrix, PngOpts, Transform, Up};
 use blaze_cad_picture::{
     Camera, MaterialMaps, MeshPictureOpts, MeshScenePart, Picture, PictureError, Projection, RenderMode, Shading, StripLight,
     StudioOpts, TextureMap, View, ZebraOpts, compose_grid, compose_side_by_side, diff_pictures, render_mesh_scene,
@@ -1016,6 +1017,8 @@ impl GameCameraRig {
 #[blaze::args]
 #[derive(Clone, Copy, Debug)]
 pub struct GlbPreviewOpts<'a, 's> {
+    /// Frame of the supplied cameras. The renderer uses CAD Z-up for both the
+    /// scene and the cameras so the ground plane and lighting stay aligned.
     pub up: Up = Up::Z,
     pub shading: Shading = Shading::Studio(StudioOpts::DEFAULT),
     pub supersample: u8 = 2,
@@ -1061,14 +1064,15 @@ pub struct GlbRevisionComparison<'a> {
     pub sheet_png: Vec<u8, Alloc<'a>>,
 }
 
-/// Borrowed mesh parts, scalar materials, and decoded texture maps bound to a [`LoadedGlb`].
+/// Borrowed mesh parts, scalar materials, and decoded texture maps bound to a [`GlbWithMaterials`].
 struct GlbSceneBindings<'m, 's> {
     parts: Vec<MeshScenePart<'m>, Alloc<'s>>,
     materials: Vec<Material<'m>, Alloc<'s>>,
     material_maps: Vec<MaterialMaps<'m>, Alloc<'s>>,
 }
 
-fn build_scene_bindings<'m, 's>(loaded: &'m LoadedGlb<'_>, scratch: Alloc<'s>) -> Result<GlbSceneBindings<'m, 's>, ModelError> {
+fn build_scene_bindings<'m, 's>(source: &'m GlbWithMaterials<'_>, scratch: Alloc<'s>) -> Result<GlbSceneBindings<'m, 's>, ModelError> {
+    let loaded = source.scene();
     let mut parts: Vec<MeshScenePart<'m>, Alloc<'s>> = Vec::new_in(scratch);
     parts
         .try_reserve(loaded.parts.len())
@@ -1126,9 +1130,9 @@ fn build_scene_bindings<'m, 's>(loaded: &'m LoadedGlb<'_>, scratch: Alloc<'s>) -
         }
         Ok(Some(TextureMap { width: img.width, height: img.height, rgba: &img.rgba }))
     };
-    for mat in loaded.materials.iter() {
+    for (mat, scalar) in loaded.materials.iter().zip(source.materials()) {
         materials
-            .try_push(mat.as_material())
+            .try_push(scalar)
             .map_err(|_| ModelError::Alloc { what: "glb preview materials" })?;
         material_maps
             .try_push(MaterialMaps {
@@ -1143,7 +1147,7 @@ fn build_scene_bindings<'m, 's>(loaded: &'m LoadedGlb<'_>, scratch: Alloc<'s>) -
     Ok(GlbSceneBindings { parts, materials, material_maps })
 }
 
-/// Parse actual `.glb` bytes with `blaze_cad_out::read_glb`, render every requested camera with
+/// Parse actual `.glb` bytes with [`read_glb_with_materials`], render every requested camera with
 /// `render_mesh_scene` (using `RenderMode::Zebra` for [`GameCameraPreset::ZebraInspect`] and
 /// applying [`GlbPreviewOpts::strip_lights`] to [`Shading::Studio`]), encode every view to PNG,
 /// and compose a 2-column contact sheet + PNG.
@@ -1160,7 +1164,7 @@ pub fn render_glb_views<'a>(
         });
     }
 
-    let loaded = read_glb(glb_bytes, GlbReadOpts { up: o.up, limits: o.limits, alloc: o.scratch, scratch: o.scratch })
+    let loaded = read_glb_with_materials(glb_bytes, preview_read_opts(&o))
         .map_err(|e| map_glb_read_err("render_glb_views", e))?;
     let bindings = build_scene_bindings(&loaded, o.scratch)?;
     let shading = effective_shading(&o.shading, &o.strip_lights);
@@ -1175,7 +1179,7 @@ pub fn render_glb_views<'a>(
         let picture = render_mesh_scene(
             &bindings.parts,
             &bindings.materials,
-            named_cam.view,
+            preview_view(named_cam.view, o.up)?,
             MeshPictureOpts {
                 alloc: o.alloc,
                 scratch: o.scratch,
@@ -1234,9 +1238,9 @@ pub fn compare_glb_revisions<'a>(
         });
     }
 
-    let prev_loaded = read_glb(previous_glb, GlbReadOpts { up: o.up, limits: o.limits, alloc: o.scratch, scratch: o.scratch })
+    let prev_loaded = read_glb_with_materials(previous_glb, preview_read_opts(&o))
         .map_err(|e| map_glb_read_err("compare_glb_revisions", e))?;
-    let curr_loaded = read_glb(current_glb, GlbReadOpts { up: o.up, limits: o.limits, alloc: o.scratch, scratch: o.scratch })
+    let curr_loaded = read_glb_with_materials(current_glb, preview_read_opts(&o))
         .map_err(|e| map_glb_read_err("compare_glb_revisions", e))?;
     let prev_scene = build_scene_bindings(&prev_loaded, o.scratch)?;
     let curr_scene = build_scene_bindings(&curr_loaded, o.scratch)?;
@@ -1249,10 +1253,11 @@ pub fn compare_glb_revisions<'a>(
 
     for &(preset, named_cam) in views {
         let mode = mode_for_preset(preset);
+        let view = preview_view(named_cam.view, o.up)?;
         let prev_pic = render_mesh_scene(
             &prev_scene.parts,
             &prev_scene.materials,
-            named_cam.view,
+            view,
             MeshPictureOpts {
                 alloc: o.scratch,
                 scratch: o.scratch,
@@ -1266,7 +1271,7 @@ pub fn compare_glb_revisions<'a>(
         let curr_pic = render_mesh_scene(
             &curr_scene.parts,
             &curr_scene.materials,
-            named_cam.view,
+            view,
             MeshPictureOpts {
                 alloc: o.scratch,
                 scratch: o.scratch,
@@ -1357,6 +1362,50 @@ fn effective_shading(shading: &Shading, strip_lights: &[Option<StripLight>; 4]) 
         }
         Shading::Pbr(pbr) => Shading::Pbr(pbr),
     }
+}
+
+fn preview_read_opts<'s>(o: &GlbPreviewOpts<'_, 's>) -> GlbReadOpts<'s, 's> {
+    GlbReadOpts { up: Up::Z, limits: o.limits, alloc: o.scratch, scratch: o.scratch }
+}
+
+/// Apply the same right-handed glTF-to-CAD rotation as the reader, keeping exact nanometres.
+fn preview_view(view: View, up: Up) -> Result<View, ModelError> {
+    match up {
+        Up::Z => Ok(view),
+        Up::Y => {
+            let point = |[x, y, z]: [Length; 3]| -> Result<[Length; 3], ModelError> {
+                let neg_z = z.as_nm().checked_neg().ok_or(ModelError::Argument {
+                    function: "preview_view", arg: "camera", accepted: "coordinates representable in CAD Z-up",
+                })?;
+                Ok([x, Length::nm(neg_z), y])
+            };
+            let [x, y, z] = view.up;
+            Ok(View { eye: point(view.eye)?, target: point(view.target)?, up: [x, -z, y], ..view })
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn glb_preview_cameras_share_the_renderers_z_up_frame() {
+    let native = View {
+        eye: [Length::nm(1), Length::nm(2), Length::nm(-3)],
+        target: [Length::nm(4), Length::nm(5), Length::nm(6)],
+        up: [0.0, 1.0, 0.0],
+        projection: Projection::Perspective { fov: Angle::degrees(45.0) },
+        width: 32,
+        height: 24,
+    };
+    let cad = View {
+        eye: [Length::nm(1), Length::nm(3), Length::nm(2)],
+        target: [Length::nm(4), Length::nm(-6), Length::nm(5)],
+        up: [0.0, 0.0, 1.0],
+        ..native
+    };
+    assert_eq!(preview_view(native, Up::Y).unwrap(), cad);
+    assert_eq!(preview_view(cad, Up::Z).unwrap(), cad);
+    let extreme = View { target: [Length::ZERO, Length::ZERO, Length::nm(i64::MIN)], ..native };
+    assert!(matches!(preview_view(extreme, Up::Y), Err(ModelError::Argument { .. })));
 }
 
 fn perspective_view(

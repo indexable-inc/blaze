@@ -1009,6 +1009,11 @@ impl PolyMesh {
     /// [`blaze_cad_mesh::Mesh`] and its [`Proof`].
     pub fn to_verified_mesh<'a>(&self, alloc: Alloc<'a>, scratch: Alloc<'_>) -> Result<(Mesh<'a>, Proof), PolyError> {
         let welded = self.to_welded_mesh(alloc, scratch)?;
+        // Soup welding keeps only one copy of coincident triangles, even across
+        // material roles. A proof of the repaired shell would hide that loss.
+        if welded.duplicates != 0 {
+            return Err(PolyError::NonManifoldEdge);
+        }
         let proof = match check(
             welded.mesh.view(),
             CheckOpts {

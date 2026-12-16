@@ -799,6 +799,7 @@ impl<'a> GarmentMesh<'a> {
         }
 
         // Top face quads (smoothly shaded across face, crisp crease at perimeter!).
+        let mut top_flip = [[false; NU]; NV];
         for j in 0..NV {
             for i in 0..NU {
                 let a = grid_top[j][i];
@@ -809,6 +810,7 @@ impl<'a> GarmentMesh<'a> {
                     .cross(top_pos[j + 1][i + 1] - top_pos[j][i])
                     .dot(surf_nrm[j][i])
                     < 0.0;
+                top_flip[j][i] = flip;
                 self.append_quad([a, b, c, d], flip, fabric_idx, layer, panel_id)?;
 
                 // For detached overhanging flaps, emit the underside face too so camera angles
@@ -825,7 +827,13 @@ impl<'a> GarmentMesh<'a> {
 
         // Sharp split-normal folded gusset side walls (creates crisp 85° tailored pocket edges
         // instead of smooth marshmallow blobs!).
-        let emit_crisp_wall = |p_t0: Vec3, p_t1: Vec3, p_b0: Vec3, p_b1: Vec3, uv0: Vec2, uv1: Vec2, r0: Vec2, r1: Vec2, s: &mut Self| -> Result<(), AllocFailure> {
+        let emit_crisp_wall = |a: (usize, usize), b: (usize, usize), flip: bool, s: &mut Self| -> Result<(), AllocFailure> {
+            // Follow the adjacent top quad so the wall traverses the shared edge in reverse.
+            let ((j0, i0), (j1, i1)) = if flip { (b, a) } else { (a, b) };
+            let (p_t0, p_t1) = (top_pos[j0][i0], top_pos[j1][i1]);
+            let (p_b0, p_b1) = (bot_pos[j0][i0], bot_pos[j1][i1]);
+            let (uv0, uv1) = (grid_uv[j0][i0], grid_uv[j1][i1]);
+            let (r0, r1) = (grid_rest[j0][i0], grid_rest[j1][i1]);
             let wn = (p_b1 - p_b0).cross(p_t1 - p_b0).normalized().unwrap_or(Vec3::new(1.0, 0.0, 0.0));
             let base = s.positions.len() as u32;
             for (k, (p, uv, rm)) in [(p_b0, uv0, r0), (p_b1, uv1, r1), (p_t1, uv1, r1), (p_t0, uv0, r0)].into_iter().enumerate() {
@@ -837,12 +845,12 @@ impl<'a> GarmentMesh<'a> {
             s.append_quad([base, base + 1, base + 2, base + 3], false, fabric_idx, layer, panel_id)
         };
         for i in 0..NU {
-            emit_crisp_wall(top_pos[0][i], top_pos[0][i + 1], bot_pos[0][i], bot_pos[0][i + 1], grid_uv[0][i], grid_uv[0][i + 1], grid_rest[0][i], grid_rest[0][i + 1], self)?;
-            emit_crisp_wall(top_pos[NV][i + 1], top_pos[NV][i], bot_pos[NV][i + 1], bot_pos[NV][i], grid_uv[NV][i + 1], grid_uv[NV][i], grid_rest[NV][i + 1], grid_rest[NV][i], self)?;
+            emit_crisp_wall((0, i), (0, i + 1), top_flip[0][i], self)?;
+            emit_crisp_wall((NV, i + 1), (NV, i), top_flip[NV - 1][i], self)?;
         }
         for j in 0..NV {
-            emit_crisp_wall(top_pos[j][NU], top_pos[j + 1][NU], bot_pos[j][NU], bot_pos[j + 1][NU], grid_uv[j][NU], grid_uv[j + 1][NU], grid_rest[j][NU], grid_rest[j + 1][NU], self)?;
-            emit_crisp_wall(top_pos[j + 1][0], top_pos[j][0], bot_pos[j + 1][0], bot_pos[j][0], grid_uv[j + 1][0], grid_uv[j][0], grid_rest[j + 1][0], grid_rest[j][0], self)?;
+            emit_crisp_wall((j, NU), (j + 1, NU), top_flip[j][NU - 1], self)?;
+            emit_crisp_wall((j + 1, 0), (j, 0), top_flip[j][0], self)?;
         }
         Ok(())
     }
@@ -899,8 +907,10 @@ impl<'a> GarmentMesh<'a> {
                         [40, 150, 0, 0], anchor, vi,
                     )?;
                 }
+                let flip = tu.cross(tv).dot(nrm) < 0.0;
                 for k in 0..SEGS {
-                    let kn = (k + 1) % SEGS;
+                    let next = (k + 1) % SEGS;
+                    let (k, kn) = if flip { (next, k) } else { (k, next) };
                     let t0 = ring_top_start + k as u32;
                     let t1 = ring_top_start + kn as u32;
                     let b0 = ring_bot_start + k as u32;
@@ -998,8 +1008,9 @@ impl<'a> GarmentMesh<'a> {
             [3, 7, 6, 2], // +Y top
             [0, 1, 5, 4], // -Y bottom
         ];
+        let flip = ax.cross(ay).dot(az) < 0.0;
         for f in faces {
-            self.append_quad([base + f[0], base + f[1], base + f[2], base + f[3]], false, fab, 3, panel_id)?;
+            self.append_quad([base + f[0], base + f[1], base + f[2], base + f[3]], flip, fab, 3, panel_id)?;
         }
         Ok(())
     }

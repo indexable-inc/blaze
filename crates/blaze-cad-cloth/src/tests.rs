@@ -579,6 +579,70 @@ fn make_layered_front_garment<'a>(alloc: Alloc<'a>) -> (PatternSet<'a>, GarmentM
 }
 
 #[test]
+fn cloth_readers_reject_incompatible_asset_inside_glb_v2() {
+    let heap = blaze_own::testing::heap();
+    let alloc = heap.alloc();
+    let (ps, garment) = make_layered_front_garment(alloc);
+    let mut glb = write_skinned_glb(&garment, &ps.fabrics, &[], &[], &[], alloc, alloc).unwrap();
+    let version = b"\"version\":\"2.0\"";
+    let start = glb.windows(version.len()).position(|s| s == version).unwrap();
+    glb[start + version.len() - 4] = b'1';
+    assert!(matches!(read_glb_skeleton_mesh(&glb, None, alloc, alloc), Err(crate::GltfIoError::BadHeader)));
+    assert!(matches!(read_glb_panel_metadata(&glb, alloc, alloc), Err(crate::GltfIoError::BadHeader)));
+}
+
+#[test]
+fn glb_attachment_winding_follows_both_panel_orientations() {
+    use crate::{HardwareKind, HardwareMount};
+
+    let heap = blaze_own::testing::heap();
+    let alloc = heap.alloc();
+    let (mut ps, _) = make_layered_front_garment(alloc);
+    ps.panels[1].wrap = Wrap3D::Planar {
+        origin: Vec3::ZERO,
+        u_axis: Vec3::new(1.0, 0.0, 0.0),
+        v_axis: Vec3::new(0.0, 1.0, 0.0),
+    };
+    for (name, kind) in [
+        ("snap", HardwareKind::SnapButton { radius: Length::mm(5.0), height: Length::mm(2.0) }),
+        ("buckle", HardwareKind::Buckle {
+            width: Length::mm(20.0), height: Length::mm(10.0), thickness: Length::mm(3.0),
+        }),
+    ] {
+        ps.hardware.try_push(HardwareMount {
+            name, panel: "jacket_front", s: 0.5, t: 0.2, normal_offset: Length::mm(1.0), kind, fabric_idx: 0,
+        }).map_err(|e| e.why).unwrap();
+    }
+    for flip in [false, true] {
+        ps.panels[1].flip_normal = flip;
+        let cloth = build_cloth_mesh(&ps, Some(2), alloc).unwrap();
+        let mut garment = GarmentMesh::new(alloc);
+        garment.append_draped_layer(&cloth, &ps, 0, alloc).unwrap();
+        let glb = write_skinned_glb(&garment, &ps.fabrics, &[], &[], &[], alloc, alloc).unwrap();
+        let mesh = read_glb_skeleton_mesh(&glb, Some(0), alloc, alloc).unwrap();
+        let panels = read_glb_panel_metadata(&glb, alloc, alloc).unwrap();
+        let mut walls = 0;
+        let mut hardware = 0;
+        for (i, &[a, b, c]) in mesh.triangles.iter().enumerate() {
+            let p = mesh.positions[a as usize];
+            let face = (mesh.positions[b as usize] - p).cross(mesh.positions[c as usize] - p);
+            let panel = panels.panel_for_triangle(i).unwrap();
+            if panel.kind == PanelKind::Hardware {
+                hardware += 1;
+                for v in [a, b, c] {
+                    assert!(face.dot(garment.normals[v as usize]) > 0.0);
+                }
+            } else if panel.kind == PanelKind::SurfacePatch && face.z == 0.0 {
+                walls += 1;
+                // Pocket centre is on the inside of each vertical wall.
+                assert!(face.dot(p - Vec3::new(0.0, 0.16, 0.0)) > 0.0);
+            }
+        }
+        assert!(walls > 0 && hardware > 0);
+    }
+}
+
+#[test]
 fn pose_sweep_flags_first_lining_breakthrough_and_pocket_pull_away_and_catches_plants() {
     let heap = blaze_own::testing::heap();
     let alloc = heap.alloc();

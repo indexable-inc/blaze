@@ -86,12 +86,12 @@ pub enum StepPrimitive {
     Torus { axis: StepAxis, major_radius: f64, minor_radius: f64 },
 }
 
-/// One solid body exported into a STEP AP214 `ADVANCED_BREP_SHAPE_REPRESENTATION`.
+/// A shape exported into a STEP AP214 `ADVANCED_BREP_SHAPE_REPRESENTATION`.
 #[derive(Clone, Copy, Debug)]
 pub enum StepShape<'a> {
     /// Exact analytic primitive with native curved surfaces.
     Analytic(StepPrimitive),
-    /// Verified closed manifold triangle mesh written as an exact planar `MANIFOLD_SOLID_BREP`.
+    /// One exact planar `MANIFOLD_SOLID_BREP` per connected component of a verified mesh.
     Mesh(&'a Verified<'a>),
 }
 
@@ -136,8 +136,8 @@ pub enum StepError {
 
 alloc_error!(StepError);
 
-/// Export a single [`Verified`] triangle mesh as an ISO 10303-21 STEP AP214 planar
-/// `MANIFOLD_SOLID_BREP`.
+/// Export a [`Verified`] triangle mesh as one STEP AP214 planar
+/// `MANIFOLD_SOLID_BREP` per connected component.
 pub fn step_mesh<'a>(mesh: &Verified<'_>, opts: StepOpts<'a, '_, '_>) -> Result<Vec<u8, Alloc<'a>>, StepError> {
     write_step(&[StepNamedShape { name: opts.name, shape: StepShape::Mesh(mesh) }], &opts)
 }
@@ -235,8 +235,12 @@ fn write_step<'a>(shapes: &[StepNamedShape<'_>], opts: &StepOpts<'a, '_, '_>) ->
     };
     let angle_unit = w.emit_line("(NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.))");
     let solid_angle_unit = w.emit_line("(NAMED_UNIT(*) SI_UNIT($,.STERADIAN.) SOLID_ANGLE_UNIT())");
+    // Preserve the millimetre export's 1 nm distance tolerance in all file units.
+    let tolerance = 1.0e-9 * w.scale;
     let uncertainty = w.emit_with(|out| {
-        out.str("UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.0E-6),#")
+        out.str("UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(");
+        put_step_real(out, tolerance);
+        out.str("),#")
             .int(len_unit)
             .str(",'distance_accuracy_value','confusion accuracy')");
     });
@@ -259,11 +263,13 @@ fn write_step<'a>(shapes: &[StepNamedShape<'_>], opts: &StepOpts<'a, '_, '_>) ->
     let mut solid_ids: Vec<u64, Alloc<'_>> = Vec::try_with_capacity_in(shapes.len(), opts.scratch)?;
     for (shape_idx, item) in shapes.iter().enumerate() {
         let label = if item.name.is_empty() { product_name } else { item.name };
-        let solid_id = match item.shape {
-            StepShape::Analytic(prim) => emit_primitive(&mut w, shape_idx, label, prim)?,
-            StepShape::Mesh(mesh) => emit_verified_mesh(&mut w, shape_idx, label, mesh, opts.scratch)?,
-        };
-        solid_ids.try_push(solid_id).map_err(|r| r.why)?;
+        match item.shape {
+            StepShape::Analytic(prim) => {
+                let solid_id = emit_primitive(&mut w, shape_idx, label, prim)?;
+                solid_ids.try_push(solid_id).map_err(|r| r.why)?;
+            }
+            StepShape::Mesh(mesh) => emit_verified_mesh(&mut w, shape_idx, label, mesh, opts.scratch, &mut solid_ids)?,
+        }
     }
 
     // 4. Bind solids to the AP214 shape representation.
@@ -830,16 +836,18 @@ fn emit_verified_mesh(
     name: &str,
     mesh: &Verified<'_>,
     scratch: Alloc<'_>,
-) -> Result<u64, StepError> {
+    solid_ids: &mut Vec<u64, Alloc<'_>>,
+) -> Result<(), StepError> {
     let view = mesh.view();
-    let positions = view.positions();
-    let n_verts = positions.len();
+    let spots = mesh.spots(scratch)?;
+    let point = |spot: u32| wide(view.positions()[idx(spots.first[idx(spot)])]);
+    let triangle = |t: u32| view.triangles()[idx(t)].map(|v| spots.of_vertex[idx(v)]);
     let n_tris = view.triangle_count();
 
-    // 1. Emit one CARTESIAN_POINT + VERTEX_POINT per mesh vertex.
-    let mut vert_ids: Vec<u64, Alloc<'_>> = Vec::try_with_capacity_in(n_verts, scratch)?;
-    for &p in positions {
-        let pm = wide(p);
+    // 1. Share VERTEX_POINT and EDGE_CURVE across shading seams exactly as the verifier does.
+    let mut vert_ids: Vec<u64, Alloc<'_>> = Vec::try_with_capacity_in(spots.first.len(), scratch)?;
+    for &vertex in spots.first.iter() {
+        let pm = wide(view.positions()[idx(vertex)]);
         let scaled = scale(pm, w.scale);
         if !all_finite(scaled) {
             return Err(StepError::DegenerateFace { shape, triangle: 0 });
@@ -853,7 +861,7 @@ fn emit_verified_mesh(
     let edge_count = n_tris_usize.checked_mul(3).ok_or(StepError::CountOverflow)?;
     let mut edges_key: Vec<UndirEdge, Alloc<'_>> = Vec::try_with_capacity_in(edge_count, scratch)?;
     for t in 0..n_tris {
-        let tri = view.triangles()[idx(t)];
+        let tri = triangle(t);
         for &(a, b) in &[(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
             let (key, _) = UndirEdge::new(a, b);
             edges_key.try_push(key).map_err(|r| r.why)?;
@@ -873,21 +881,25 @@ fn emit_verified_mesh(
     // 3. Emit one LINE + EDGE_CURVE per unique undirected edge.
     let mut edge_ids: Vec<u64, Alloc<'_>> = Vec::try_with_capacity_in(unique_len, scratch)?;
     for &e in edges_key.iter() {
-        let p0 = wide(positions[idx(e.lo)]);
-        let p1 = wide(positions[idx(e.hi)]);
+        let p0 = point(e.lo);
+        let p1 = point(e.hi);
         let ec = w
             .emit_line_edge(p0, p1, vert_ids[idx(e.lo)], vert_ids[idx(e.hi)])
             .ok_or(StepError::DegenerateFace { shape, triangle: 0 })?;
         edge_ids.try_push(ec).map_err(|r| r.why)?;
     }
 
-    // 4. Emit one planar ADVANCED_FACE per triangle.
-    let mut face_ids: Vec<u64, Alloc<'_>> = Vec::try_with_capacity_in(n_tris_usize, scratch)?;
+    // 4. A CLOSED_SHELL must be connected. Split only when the proof
+    // identifies multiple components, retaining triangle order within each.
+    let count = mesh.proof().components();
+    let components = if count > 1 { Some(blaze_cad_mesh::components(&view, scratch)?) } else { None };
+    let mut shells: Vec<Vec<u64, Alloc<'_>>, Alloc<'_>> = Vec::try_with_capacity_in(idx(count), scratch)?;
+    for _ in 0..count {
+        shells.try_push(Vec::new_in(scratch)).map_err(|r| r.why)?;
+    }
     for t in 0..n_tris {
-        let tri = view.triangles()[idx(t)];
-        let p0 = wide(positions[idx(tri[0])]);
-        let p1 = wide(positions[idx(tri[1])]);
-        let p2 = wide(positions[idx(tri[2])]);
+        let tri = triangle(t);
+        let [p0, p1, p2] = tri.map(point);
         let Some(n) = unit(tri_normal(p0, p1, p2)) else {
             return Err(StepError::DegenerateFace { shape, triangle: t });
         };
@@ -906,10 +918,14 @@ fn emit_verified_mesh(
             oes[k] = w.emit_oriented_edge(edge_ids[pos], sense);
         }
         let face = w.emit_face_from_edges(plane, &oes);
-        face_ids.try_push(face).map_err(|r| r.why)?;
+        let shell = components.as_ref().map_or(0, |c| idx(c.of_triangle[idx(t)]));
+        shells[shell].try_push(face).map_err(|r| r.why)?;
     }
 
-    Ok(w.emit_solid(name, &face_ids))
+    for faces in shells.iter() {
+        solid_ids.try_push(w.emit_solid(name, faces)).map_err(|r| r.why)?;
+    }
+    Ok(())
 }
 
 #[inline]
