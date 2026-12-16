@@ -358,19 +358,48 @@ impl crate::poll::StackMemory for SignalStack {
     }
 }
 
+/// Retrying the same load on a protected page would fault forever.
+fn disarm_poll_page_or_stop() {
+    disarm_poll_page_with(crate::poll::disarm_poll_page, poll_disarm_failed);
+}
+
+fn disarm_poll_page_with<R>(disarm: impl FnOnce() -> Result<(), SysError>, failed: impl FnOnce(SysError) -> R) {
+    if let Err(err) = disarm() {
+        failed(err);
+    }
+}
+
+fn poll_disarm_failed(err: SysError) -> ! {
+    poll_disarm_line(err).write();
+    os::exit_now(134)
+}
+
+fn poll_disarm_line(err: SysError) -> Line {
+    let mut line = Line::new();
+    line.put(b"stopped: failed to disarm blaze_poll_page at ");
+    line.hex(err.at);
+    line.put(b" len=");
+    line.hex(err.len);
+    line.put(b" errno=");
+    line.hex(err.errno as usize);
+    line.put(b"\n");
+    line
+}
+
 /// Handles a `SIGSEGV`/`SIGBUS` triggered by a fast-tier back-edge load from `blaze_poll_page`.
 ///
-/// Async-signal-safe: zero locks, zero heap allocations, zero formatting. On a matching OSR
+/// Async-signal-safe: zero locks, zero heap allocations, no `core::fmt`. On a matching OSR
 /// variant, rewrites the thread's `ucontext_t` registers and stack arguments via
 /// [`crate::poll::on_poll_fault`] + [`crate::poll::apply`] so returning from the signal resumes
 /// execution directly inside the compiled `Opt` loop-entry variant; otherwise disarms
-/// `blaze_poll_page` back to `PROT_READ` so the load retries cleanly.
+/// `blaze_poll_page` back to `PROT_READ` so the load retries cleanly. If disarming fails,
+/// reports the failed mapping and stops the process.
 #[inline(never)]
 pub(crate) fn handle_osr_poll_fault(ctx: *mut c_void) {
     #[cfg(target_arch = "aarch64")]
     {
         if ctx.is_null() {
-            let _ = crate::poll::disarm_poll_page();
+            disarm_poll_page_or_stop();
             return;
         }
         let mut regs = crate::poll::ThreadRegs::default();
@@ -380,7 +409,7 @@ pub(crate) fn handle_osr_poll_fault(ctx: *mut c_void) {
             let uc = unsafe { &*(ctx.cast::<os::ucontext_t>()) };
             let mc = uc.uc_mcontext;
             if mc.is_null() {
-                let _ = crate::poll::disarm_poll_page();
+                disarm_poll_page_or_stop();
                 return;
             }
             // SAFETY: non-null `uc_mcontext` points to the kernel-saved `__darwin_mcontext64`.
@@ -444,18 +473,18 @@ pub(crate) fn handle_osr_poll_fault(ctx: *mut c_void) {
                     mc.sp = regs.sp;
                     mc.pc = regs.pc;
                 }
-                let _ = crate::poll::disarm_poll_page();
+                disarm_poll_page_or_stop();
                 return;
             }
         }
         // No ready variant for this loop (or concurrent disarm race): restore `PROT_READ`
         // so the interrupted `ldr xzr, [x16, ...]` retries cleanly without crashing.
-        let _ = crate::poll::disarm_poll_page();
+        disarm_poll_page_or_stop();
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
         let _ = ctx;
-        let _ = crate::poll::disarm_poll_page();
+        disarm_poll_page_or_stop();
     }
 }
 
@@ -752,4 +781,32 @@ fn refuse(sig: c_int, flag: &[u8]) {
     line.put(flag);
     line.put(b" is not carried out by blaze's launcher (signals.rs, rule 3)\n");
     line.write();
+}
+
+#[cfg(test)]
+mod poll_disarm_tests {
+    use super::{SysError, disarm_poll_page_with, poll_disarm_line};
+
+    const ERROR: SysError = SysError { call: "mprotect", errno: 13, at: 0xabc000, len: 4096 };
+
+    #[test]
+    fn successful_disarm_returns_without_failure() {
+        disarm_poll_page_with(|| Ok(()), |err| panic!("unexpected disarm failure: {err:?}"));
+    }
+
+    #[test]
+    fn failed_disarm_forwards_the_original_error() {
+        let mut failure = None;
+        disarm_poll_page_with(|| Err(ERROR), |err| failure = Some(err));
+        assert_eq!(failure, Some(ERROR));
+    }
+
+    #[test]
+    fn diagnostic_names_the_page_extent_and_errno() {
+        let line = poll_disarm_line(ERROR);
+        assert_eq!(
+            &line.bytes[..line.at],
+            b"stopped: failed to disarm blaze_poll_page at 0xabc000 len=0x1000 errno=0xd\n"
+        );
+    }
 }

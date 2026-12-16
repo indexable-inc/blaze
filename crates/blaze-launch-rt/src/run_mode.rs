@@ -1267,6 +1267,8 @@ pub struct RunMode<'a> {
     received: received::Received<'a>,
     /// Per-slot tiering state and bounded inflight queue for background opt tier-up.
     tier_up: TierUpTracker<'a>,
+    /// Wire slots whose completed requests must release the shared ring's pending bit.
+    cleared_promote_slots: Guarded<'a, cap::Vec<Slot>>,
     /// Verified opt `CodeRecord` bytes delivered inline via `TierUpDown::Ready` / `OsrReady`.
     tier_up_records: TierUpRecords<'a>,
     /// Per-local-slot placed fast-tier code base address (`0` until `Region::Area` places it),
@@ -1347,6 +1349,7 @@ impl<'a> RunMode<'a> {
             thread_locals: thread_locals::ThreadLocals::new(),
             received: received::Received::new(alloc),
             tier_up: TierUpTracker::new(alloc),
+            cleared_promote_slots: guard(cap::Vec::new(), alloc),
             tier_up_records: TierUpRecords::new(alloc),
             fast_code_at: guard(cap::Vec::new(), alloc),
             sig_hashes: guard(cap::Vec::new(), alloc),
@@ -1494,6 +1497,7 @@ impl<'a> RunMode<'a> {
                     return Err(RunModeError::TierUpSlotMismatch { message: "Skip", slot, symbol });
                 }
                 let _ = self.tier_up.mark_skipped(local);
+                self.record_cleared_promote_slot(slot);
                 Ok(())
             }
             TierUpDown::OsrReady { slot, symbol, header, record, code_record, values } => {
@@ -1813,6 +1817,9 @@ impl<'a> RunMode<'a> {
         {
             self.hook(slot, HookKind::Plain, memory)?;
         }
+        if let Some(wire) = self.slots.wire(slot) {
+            self.record_cleared_promote_slot(wire);
+        }
         Ok(())
     }
 
@@ -2063,8 +2070,22 @@ impl<'a> RunMode<'a> {
         Ok(queued)
     }
 
+    fn record_cleared_promote_slot(&mut self, slot: Slot) {
+        if !self.cleared_promote_slots.contains(&slot) {
+            with alloc = self.alloc { self.cleared_promote_slots.get_mut().0.push(slot); }
+        }
+    }
+
+    pub(crate) fn drain_cleared_promote_slots(&mut self, mut f: impl FnMut(Slot)) {
+        for &slot in self.cleared_promote_slots.iter() {
+            f(slot);
+        }
+        self.cleared_promote_slots.clear();
+    }
+
     /// Enqueues non-blocking `TierUpUp::Request` frames without stalling mutators.
     pub fn poll_hot_counters(&mut self, memory: &mut impl Memory) -> Result<usize, RunModeError> {
+        self.cleared_promote_slots.clear();
         self.poll_hot_with(memory, |mode, slot, memory| {
             Ok(if mode.notify_hot(slot, memory)? { HotDispatch::Queued } else { HotDispatch::Skip })
         })
@@ -2083,6 +2104,7 @@ impl<'a> RunMode<'a> {
         ring: &crate::ShmPromoteRing,
         mut before_enqueue: impl FnMut(Slot, CodeSymbol),
     ) -> Result<usize, RunModeError> {
+        self.drain_cleared_promote_slots(|wire| ring.clear_pending(wire.0));
         self.poll_hot_with(memory, |mode, slot, memory| {
             mode.enqueue_hot_into_ring(slot, memory, ring, &mut before_enqueue)
         })
@@ -2396,13 +2418,12 @@ impl<'a> RunMode<'a> {
             }
             self.fast_code_at.get_mut().0[idx] = code_at;
             if view.polls() > 0 {
-                let mut pinned: std::vec::Vec<u8, _> = std::vec::Vec::new_in(blaze_launch::KEPT);
-                pinned.extend_from_slice(bytes);
-                let leaked: &'static [u8] = pinned.leak();
-                let _ = crate::poll::global_osr_registry().register_fast_record(
+                pin_osr_fast_record(
+                    crate::poll::global_osr_registry(),
                     code_at,
                     code.len() as u64,
-                    leaked,
+                    bytes,
+                    blaze_launch::KEPT,
                 );
             }
         }
@@ -2470,20 +2491,37 @@ impl<'a> RunMode<'a> {
                     reason: HotPatchRefuse::SlotNotDeclared,
                 });
             };
-            if resolved.get().0.iter().any(|&(prev, _)| prev == local) {
+            if resolved.get().0.iter().any(|&(prev, _, _)| prev == local) {
                 return self.emit_hot_patch_up(HotPatchUp::HotPatchRefused {
                     txn,
                     slot: bind.slot,
                     reason: HotPatchRefuse::DuplicateSlot,
                 });
             }
-            if let Some(expected) = self.sig_hash(local)
-                && expected != bind.sig_hash
-            {
+            let Some(expected) = self.sig_hash(local) else {
+                return self.emit_hot_patch_up(HotPatchUp::HotPatchRefused {
+                    txn,
+                    slot: bind.slot,
+                    reason: HotPatchRefuse::SigMismatch { expected: FnSigHash::ZERO, got: bind.sig_hash },
+                });
+            };
+            if expected != bind.sig_hash {
                 return self.emit_hot_patch_up(HotPatchUp::HotPatchRefused {
                     txn,
                     slot: bind.slot,
                     reason: HotPatchRefuse::SigMismatch { expected, got: bind.sig_hash },
+                });
+            }
+            // The commit gate needs a live target for every slot until the flag flips.
+            let old_body = (local.0 < self.observe.len())
+                .then(|| self.observe.body(Slot(local.0)))
+                .flatten()
+                .filter(|&addr| addr != 0);
+            if together && binds.len() > 1 && old_body.is_none() {
+                return self.emit_hot_patch_up(HotPatchUp::HotPatchRefused {
+                    txn,
+                    slot: bind.slot,
+                    reason: HotPatchRefuse::InvalidBatch,
                 });
             }
             // Verify record bytes exist and decode cleanly before reserving or modifying anything.
@@ -2515,14 +2553,14 @@ impl<'a> RunMode<'a> {
                     reason: HotPatchRefuse::RecordInvalid,
                 });
             }
-            with alloc = self.alloc { resolved.get_mut().0.push((local, bind)); }
+            with alloc = self.alloc { resolved.get_mut().0.push((local, bind, old_body.unwrap_or(0))); }
         }
 
         // Phase 2: Place every new body into fresh code pages (`Copy -> Flush -> Register`),
         // without changing any live slot word yet.
         let mut placed = guard(with alloc = self.alloc { cap::Vec::with_capacity(resolved.get().0.len()) }, self.alloc);
         let personality = self.personality_at(&*memory);
-        for &(local, bind) in resolved.get().0.iter() {
+        for &(local, bind, old_body) in resolved.get().0.iter() {
             let mut scratch = std::vec::Vec::new();
             let raw = match self.tier_up_records.get(bind.record) {
                 Some(bytes) => bytes,
@@ -2651,11 +2689,6 @@ impl<'a> RunMode<'a> {
             memory.carry(Step::Flush, &placing)?;
             memory.carry(Step::Register, &placing)?;
 
-            let old_body = if local.0 < self.observe.len() {
-                self.observe.body(Slot(local.0)).unwrap_or(0)
-            } else {
-                0
-            };
             with alloc = self.alloc { placed.get_mut().0.push(PlacedPatch {
                 local,
                 wire: bind.slot,
@@ -2671,12 +2704,13 @@ impl<'a> RunMode<'a> {
         }
 
         // Phase 3: Atomic slot-word commit!
-        // When `together && placed.len() > 1` and every slot has a live `old_body`, install a
+        // Every multi-slot `together` transaction installs a
         // transactional commit gate (`flag = 0 -> point slots to gate -> store 1 -> direct slots`)
         // so all patched functions switch together in one atomic `SeqCst` store.
         let placed = placed.get().0.as_slice();
         let mut gate_to_retire: Option<u64> = None;
-        if together && placed.len() > 1 && placed.iter().all(|p| p.old_body != 0) {
+        if together && placed.len() > 1 {
+            debug_assert!(placed.iter().all(|p| p.old_body != 0));
             let mut pairs = guard(with alloc = self.alloc { cap::Vec::with_capacity(placed.len()) }, self.alloc);
             for p in placed.iter() {
                 with alloc = self.alloc { pairs.get_mut().0.push((p.old_body, p.new_body)); }
@@ -2707,15 +2741,15 @@ impl<'a> RunMode<'a> {
         let generation = self.hot_generation;
         let mut retreated_total = 0u32;
         let mut obs_writes = guard(cap::Vec::new(), self.alloc);
+        // Publish every patched body first so invalidating inliners in a multi-slot batch cannot
+        // momentarily redirect another slot in the same batch back to its old fast body.
         for p in placed.iter() {
             obs_writes.clear();
             self.observe.publish(Slot(p.local.0), p.new_body, &mut obs_writes);
-            retreated_total = retreated_total.saturating_add(
-                self.observe.invalidate_inliners(Slot(p.local.0), &mut obs_writes),
-            );
             apply_observe_writes(memory, &obs_writes)?;
             self.set_sig_hash(p.local, p.sig_hash);
             self.tier_up.reset_cold(p.local);
+            self.record_cleared_promote_slot(p.wire);
             if p.old_body != 0 {
                 self.retired_code.push(generation, p.local, p.old_body);
             }
@@ -2735,6 +2769,13 @@ impl<'a> RunMode<'a> {
                     p.record,
                 ));
             }
+        }
+        for p in placed.iter() {
+            obs_writes.clear();
+            retreated_total = retreated_total.saturating_add(
+                self.observe.invalidate_inliners(Slot(p.local.0), &mut obs_writes),
+            );
+            apply_observe_writes(memory, &obs_writes)?;
         }
         if let Some(gate_at) = gate_to_retire {
             self.retired_code.push(generation, placed[0].local, gate_at);
@@ -2758,6 +2799,30 @@ impl<'a> RunMode<'a> {
         let generation = memory.publish_hot_blob(asset_id, bytes.get().0.as_slice())?;
         self.emit_hot_patch_up(HotPatchUp::BlobUpdated { asset_id, generation })
     }
+}
+
+/// Only published records need process-lifetime storage for signal handlers.
+fn pin_osr_fast_record<A: core::alloc::Allocator + 'static>(
+    registry: &crate::poll::OsrRegistry,
+    code_at: u64,
+    code_len: u64,
+    bytes: &[u8],
+    alloc: A,
+) -> bool {
+    if code_len == 0 || bytes.is_empty() || registry.record_count() >= crate::poll::MAX_OSR_RECORDS {
+        return false;
+    }
+    let mut pinned = std::vec::Vec::new_in(alloc);
+    pinned.extend_from_slice(bytes);
+    let pinned = core::mem::ManuallyDrop::new(pinned);
+    // SAFETY: the initialized bytes and their 'static allocator stay pinned forever on
+    // publication. A failed registration retains no reference, so only then can we free them.
+    let record: &'static [u8] = unsafe { core::slice::from_raw_parts(pinned.as_ptr(), pinned.len()) };
+    if registry.register_fast_record(code_at, code_len, record) {
+        return true;
+    }
+    drop(core::mem::ManuallyDrop::into_inner(pinned));
+    false
 }
 
 /// The run's words as blaze-code's placement and a datum's fill ask for them. A refusal is kept
@@ -5588,6 +5653,62 @@ mod statics_tests;
 mod tests;
 
 #[cfg(test)]
+mod osr_pin_tests {
+    use core::alloc::{AllocError, Allocator, Layout};
+    use core::cell::Cell;
+    use core::ptr::NonNull;
+    use std::rc::Rc;
+
+    use super::pin_osr_fast_record;
+    use crate::poll::{MAX_OSR_RECORDS, OsrRegistry};
+
+    #[derive(Clone)]
+    struct Counting {
+        registry: Rc<OsrRegistry>,
+        allocations: Rc<Cell<usize>>,
+        live_bytes: Rc<Cell<usize>>,
+    }
+
+    // SAFETY: both operations forward the original layout and allocation to the global heap.
+    unsafe impl Allocator for Counting {
+        fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+            let block = blaze_launch::KEPT.allocate(layout)?;
+            self.allocations.set(self.allocations.get() + 1);
+            self.live_bytes.set(self.live_bytes.get() + layout.size());
+            // Another publisher takes the final slot between the capacity check and registration.
+            assert!(self.registry.register_fast_record(1, 1, b"winner"));
+            Ok(block)
+        }
+
+        unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+            self.live_bytes.set(self.live_bytes.get() - layout.size());
+            // SAFETY: the caller returns a live block allocated above with this layout.
+            unsafe { blaze_launch::KEPT.deallocate(ptr, layout) };
+        }
+    }
+
+    #[test]
+    fn losing_last_record_frees_storage_and_full_registry_skips_allocation() {
+        let registry = Rc::new(OsrRegistry::new());
+        for i in 0..MAX_OSR_RECORDS - 1 {
+            assert!(registry.register_fast_record(10 + i as u64, 1, b"existing"));
+        }
+        let alloc = Counting {
+            registry: registry.clone(),
+            allocations: Rc::new(Cell::new(0)),
+            live_bytes: Rc::new(Cell::new(0)),
+        };
+        assert!(!pin_osr_fast_record(&registry, 2, 1, b"loser", alloc.clone()));
+        assert_eq!(alloc.allocations.get(), 1);
+        assert_eq!(alloc.live_bytes.get(), 0);
+        assert_eq!(registry.record_count(), MAX_OSR_RECORDS);
+        assert!(!pin_osr_fast_record(&registry, 3, 1, b"full", alloc.clone()));
+        assert_eq!(alloc.allocations.get(), 1);
+        assert_eq!(alloc.live_bytes.get(), 0);
+    }
+}
+
+#[cfg(test)]
 mod position_tests {
     use super::*;
     use blaze_code::record::{PositionField, PositionPart, PositionRow};
@@ -8141,6 +8262,53 @@ mod tier_up_tests {
     }
 
     #[test]
+    fn skipped_then_patched_slot_can_requeue_on_the_promote_ring() {
+        let alloc = Alloc::global();
+        let mut mode = RunMode::new(alloc);
+        let mut mem = TierMem::new();
+        let mut acts = guard(cap::Vec::new(), alloc);
+        let ring = crate::ShmPromoteRing::create_anonymous(crate::ShmRingConfig {
+            req_capacity: 2,
+            done_capacity: 2,
+            slot_count: 2,
+        }).expect("ring");
+        let slot = Slot(1);
+        let symbol = WireSymbol([7; 32]);
+        let (local, _) = mode.declare_pair(symbol, slot).expect("declare");
+        assert_ne!(local.0, slot.0);
+        let (fast, fast_bytes) = ret_record(alloc, 0xd280_0000);
+        let (patch, patch_bytes) = ret_record(alloc, 0xd280_0020);
+        for (record, part) in [(fast, fast_bytes.as_slice()), (patch, patch_bytes.as_slice())] {
+            mode.down(Down::Bytes { record, at: 0, total: part.len() as u64, part }, &mut acts).expect("bytes");
+        }
+        mode.down(Down::Publish { slot, tier: Tier::Zero, record: fast }, &mut acts).expect("publish");
+        mode.place(local, fast, &EmptySource, &mut mem, Plant::None, &mut acts).expect("place");
+        acts.clear();
+        mode.enable_tier_up(TIER_UP_CALL_THRESHOLD, 1);
+        with alloc = alloc { mem.hot_queue.get_mut().0.push_back(local); }
+        assert_eq!(mode.poll_hot_counters_into_ring(&mut mem, &ring, |_, _| {}).expect("enqueue"), 1);
+        assert_eq!(ring.try_pop_request().expect("first request").slot_idx, slot.0);
+        assert!(ring.is_slot_pending(slot.0));
+
+        mode.on_tier_up_down(TierUpDown::Skip { slot, symbol }, &mut acts).expect("skip");
+        assert_eq!(mode.tier_state(local), TierState::Skipped);
+        assert_eq!(mode.cleared_promote_slots.as_slice(), &[slot]);
+        let sig_hash = FnSigHash([3; 32]);
+        mode.down(Down::SlotSig { pairs: List::of(&[SlotSig { slot, sig_hash }]) }, &mut acts).expect("signature");
+        let bind = PatchBind { slot, record: patch, sig_hash };
+        mode.down(Down::PatchSlot { txn: Txn(1), binds: List::of(&[bind]), together: false }, &mut acts).expect("patch");
+        mode.apply_hot_patch(&EmptySource, &mut mem, Plant::None).expect("apply");
+        assert_eq!(mode.tier_state(local), TierState::Cold);
+        assert_eq!(mode.cleared_promote_slots.as_slice(), &[slot]);
+
+        with alloc = alloc { mem.hot_queue.get_mut().0.push_back(local); }
+        assert_eq!(mode.poll_hot_counters_into_ring(&mut mem, &ring, |_, _| {}).expect("requeue"), 1);
+        assert_eq!(ring.try_pop_request().expect("fresh request").slot_idx, slot.0);
+        assert!(mode.cleared_promote_slots.is_empty());
+        assert_eq!(mode.tier_state(local), TierState::Queued);
+    }
+
+    #[test]
     fn poll_hot_counters_preserves_slots_past_inflight_and_old_pending_cap() {
         let mut mode = RunMode::new(Alloc::global());
         let mut mem = TierMem::new();
@@ -8179,6 +8347,70 @@ mod tier_up_tests {
         let out = encoded(&seal(rec).expect("seal"), alloc);
         let id = RecordId(blaze_blake3::hash(out.as_slice()));
         (id, out)
+    }
+
+    fn assert_patch_refused_before_placement<const N: usize>(
+        signatures: &[SlotSig],
+        slots: [Slot; N],
+        expected: HotPatchUp,
+    ) {
+        let alloc = Alloc::global();
+        let mut mode = RunMode::new(alloc);
+        let mut acts = guard(cap::Vec::new(), alloc);
+        let mut mem = TierMem::new();
+        let pairs = [
+            Declared { symbol: WireSymbol([1; 32]), slot: Slot(0) },
+            Declared { symbol: WireSymbol([2; 32]), slot: Slot(1) },
+        ];
+        mode.down(Down::Declare { pairs: List::of(&pairs) }, &mut acts).expect("declare");
+        let (fast, fast_bytes) = ret_record(alloc, 0xd280_0000);
+        let (patch, patch_bytes) = ret_record(alloc, 0xd280_0020);
+        for (record, part) in [(fast, fast_bytes.as_slice()), (patch, patch_bytes.as_slice())] {
+            mode.down(Down::Bytes { record, at: 0, total: part.len() as u64, part }, &mut acts).expect("bytes");
+        }
+        // Only the first slot has a live body.
+        mem.stub(SlotId(0)).expect("stub");
+        mode.down(Down::Publish { slot: Slot(0), tier: Tier::Zero, record: fast }, &mut acts).expect("publish");
+        mode.place(SlotId(0), fast, &EmptySource, &mut mem, Plant::None, &mut acts).expect("place");
+        if !signatures.is_empty() {
+            mode.down(Down::SlotSig { pairs: List::of(signatures) }, &mut acts).expect("signatures");
+        }
+        mode.sent();
+        acts.clear();
+        let old_body = mode.observe.body(Slot(0)).expect("bound");
+        let before = (mem.area_next, mem.hot_next, mem.slot_words.len(), mem.body_words.len());
+        let binds = slots.map(|slot| PatchBind { slot, record: patch, sig_hash: FnSigHash([7; 32]) });
+        mode.down(Down::PatchSlot {
+            txn: Txn(1), binds: List::of(&binds), together: binds.len() > 1,
+        }, &mut acts).expect("patch");
+        assert_eq!(acts.as_slice(), &[Act::HotPatch]);
+        mode.apply_hot_patch(&EmptySource, &mut mem, Plant::None).expect("refuse");
+        let (item, took) = split(mode.outbox()).expect("frame").expect("reply");
+        assert_eq!(took, mode.outbox().len());
+        assert_eq!(HotPatchUp::decode(item).expect("decode").1, expected);
+        assert_eq!(mode.observe.body(Slot(0)), Some(old_body));
+        assert!(mode.observe.len() <= 1 || mode.observe.body(Slot(1)).is_none());
+        assert_eq!((mem.area_next, mem.hot_next, mem.slot_words.len(), mem.body_words.len()), before);
+    }
+
+    #[test]
+    fn patch_without_slot_signature_refuses_before_placement() {
+        assert_patch_refused_before_placement(&[], [Slot(0)], HotPatchUp::HotPatchRefused {
+            txn: Txn(1),
+            slot: Slot(0),
+            reason: HotPatchRefuse::SigMismatch { expected: FnSigHash::ZERO, got: FnSigHash([7; 32]) },
+        });
+    }
+
+    #[test]
+    fn together_patch_with_unbound_slot_refuses_before_placement() {
+        let slots = [Slot(0), Slot(1)];
+        let signatures = slots.map(|slot| SlotSig { slot, sig_hash: FnSigHash([7; 32]) });
+        assert_patch_refused_before_placement(&signatures, slots, HotPatchUp::HotPatchRefused {
+            txn: Txn(1),
+            slot: Slot(1),
+            reason: HotPatchRefuse::InvalidBatch,
+        });
     }
 
     #[test]
@@ -8240,10 +8472,14 @@ mod tier_up_tests {
         assert_ne!(mode.observe.body(Slot(local.0)).expect("opt body"), fast_body);
         acts.clear();
 
-        let bind = PatchBind { slot: callee.slot, record: patch, sig_hash: FnSigHash::ZERO };
+        let sig_hash = FnSigHash([7; 32]);
+        let sig = SlotSig { slot: callee.slot, sig_hash };
+        mode.down(Down::SlotSig { pairs: List::of(&[sig]) }, &mut acts).expect("signature");
+        let bind = PatchBind { slot: callee.slot, record: patch, sig_hash };
         mode.down(Down::PatchSlot { txn: Txn(1), binds: List::of(&[bind]), together: false }, &mut acts).expect("patch");
         assert_eq!(acts.as_slice(), &[Act::HotPatch]);
         mode.apply_hot_patch(&EmptySource, &mut mem, Plant::None).expect("apply patch");
+        assert_eq!(mode.cleared_promote_slots.as_slice(), &[caller.slot, callee.slot]);
         assert_eq!(mode.observe.optimized_body(Slot(local.0)), None);
         assert_eq!(mode.observe.body(Slot(local.0)), Some(fast_body));
         let last = mem.slot_words.iter().rev().find(|&&(slot, _)| slot == local);
