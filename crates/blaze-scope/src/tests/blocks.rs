@@ -472,7 +472,7 @@ fn a_dependency_s_call_whose_expansion_writes_a_block_is_expanded() {
         .krate(0)
         .made
         .values()
-        .filter(|m| m.info.name.is_some_and(|n| n.starts_with(crate::expanded_blocks::EXPANSION_BLOCK)))
+        .filter(|m| m.origin.is_block() && m.info.name.is_some_and(|n| n.starts_with(crate::expanded_blocks::EXPANSION_BLOCK)))
         .count();
     assert_eq!(expansion_blocks, BODIES, "one module per `shown!` expansion's block holding a call: {notes:?}");
     std::println!("BLOCK a dependency's format!-shaped call: expanded in {BODIES} bodies, {expansion_blocks} expansion block modules; flat! not expanded");
@@ -673,7 +673,7 @@ fn builtin_assert_with_message_files_its_expansion_block_modules() {
         .krate(0)
         .made
         .values()
-        .filter(|m| m.info.name.is_some_and(|n| n.starts_with(crate::expanded_blocks::EXPANSION_BLOCK)))
+        .filter(|m| m.origin.is_block() && m.info.name.is_some_and(|n| n.starts_with(crate::expanded_blocks::EXPANSION_BLOCK)))
         .count();
     // `with_msg`'s `assert!(x > K, ..)` writes two nested expansion block modules:
     // 1. `assert!`'s `if !(..) { $crate::panic::panic_2021!(..) }`

@@ -68,10 +68,10 @@ fn group_seen(v: Option<Value>) -> GroupSeen {
 }
 
 const MAGIC: [u8; 4] = *b"BZGR";
-const FORM: u32 = 4;
+const FORM: u32 = 5;
 /// Where each member's scope starts in a record: a multiple of this from the record's start.
 const SCOPE_ALIGN: usize = 16;
-const TEXTUAL_DOMAIN: &str = "blaze v2 names group textual 1";
+const TEXTUAL_DOMAIN: &str = "blaze v2 names group textual 2";
 const GROUP_DOMAIN: &str = "blaze v2 names group record 1";
 const EXPANSION_DOMAIN: &str = "blaze v2 names group expansion 1";
 
@@ -238,6 +238,8 @@ pub fn write_groups<'a, N: crate::Name>(
 /// Why a crate's groups were not written, naming the module (rule 19).
 #[derive(Clone, Debug)]
 pub enum GroupsError {
+    /// The member, own-text or read columns cannot be encoded together.
+    Layout { what: &'static str },
     /// A node of `module` (`reader`) read an undecided node (`on`) when run over the decided
     /// values: the solve left it undecided, or its rule reads something the solve did not.
     Waited { module: ItemKey, reader: NodeAt, on: NodeAt },
@@ -254,6 +256,8 @@ pub enum GroupsError {
 /// Why a group record's bytes were not read, naming where (rule 19).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RecordError {
+    /// The record disagrees with its membership, padding or declared length.
+    Layout { at: usize },
     /// The bytes end before the field at `at`.
     Short { at: usize },
     /// Not a names group record.
@@ -280,9 +284,12 @@ fn take_u32(b: &[u8], at: &mut usize) -> Result<u32, RecordError> {
 }
 
 fn skip_seen(b: &[u8], at: &mut usize) -> Result<(), RecordError> {
+    let start = *at;
     let tag = take(b, at, 1)?[0];
-    if tag == 2 {
-        take(b, at, 32)?;
+    match tag {
+        0 | 1 => {}
+        2 => { take(b, at, 32)?; }
+        tag => return Err(RecordError::Tag { at: start, tag }),
     }
     Ok(())
 }
@@ -308,10 +315,17 @@ pub(crate) fn scope_in<'b>(members: &[ItemKey], b: &'b [u8], member: ItemKey) ->
         if form != FORM {
             return Err(RecordError::Form { form });
         }
-        let members = take_u32(b, &mut at)? as usize;
+        if take_u32(b, &mut at)? as usize != members.len() {
+            return Err(RecordError::Layout { at: 8 });
+        }
         let rows = take_u32(b, &mut at)?;
-        let keys = members.checked_mul(64).ok_or(RecordError::Short { at })?;
-        take(b, &mut at, keys)?;
+        for key in members {
+            let start = at;
+            if take(b, &mut at, 32)? != key.0.0 {
+                return Err(RecordError::Layout { at: start });
+            }
+            take(b, &mut at, 32)?;
+        }
         for _ in 0..rows {
             let row = at;
             match take(b, &mut at, 1)?[0] {
@@ -329,18 +343,24 @@ pub(crate) fn scope_in<'b>(members: &[ItemKey], b: &'b [u8], member: ItemKey) ->
                 tag => return Err(RecordError::Tag { at: row, tag }),
             }
         }
-        for i in 0..members {
+        let mut selected = None;
+        for i in 0..members.len() {
             let len = take(b, &mut at, 8)?;
             let len = u64::from_le_bytes([len[0], len[1], len[2], len[3], len[4], len[5], len[6], len[7]]);
             let len = usize::try_from(len).map_err(|_| RecordError::Short { at })?;
             let pad = at.next_multiple_of(SCOPE_ALIGN) - at;
-            take(b, &mut at, pad)?;
+            if take(b, &mut at, pad)?.iter().any(|&byte| byte != 0) {
+                return Err(RecordError::Layout { at: at - pad });
+            }
             let scope = take(b, &mut at, len)?;
             if i == index {
-                return Ok(scope);
+                selected = Some(scope);
             }
         }
-        Err(RecordError::Short { at })
+        if at != b.len() {
+            return Err(RecordError::Layout { at });
+        }
+        selected.ok_or(RecordError::NotMember { module: member })
     }
 }
 
@@ -354,6 +374,7 @@ pub enum OwnError {
 impl core::fmt::Display for GroupsError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            GroupsError::Layout { what } => write!(f, "names groups: {what}"),
             GroupsError::Waited { module, reader, on } => {
                 write!(f, "names groups: {reader:?} of module {module:?} read the undecided {on:?} over the solved crate")
             }
@@ -553,7 +574,13 @@ impl<'a, N: crate::Name> Cells<'a, N> {
     /// The groups of this solved crate: one per strongly connected component of the written
     /// modules' (`done`'s keys) reads, with each group's reads outside it. Leaves every decided
     /// value as it was. The records are written from the crate's final scopes ([`write_groups`]).
-    pub(crate) fn groups<'o>(&mut self, written: &dyn Fn(ItemKey) -> bool, own: &dyn Fn(ItemKey) -> Result<ContentId, GroupsError>, out: Alloc<'o>) -> Result<GuardedVec<'o, GroupShape<'o>>, GroupsError> {
+    pub(crate) fn groups<'o>(
+        &mut self,
+        written: &dyn Fn(ItemKey) -> bool,
+        own: &dyn Fn(ItemKey) -> Result<ContentId, GroupsError>,
+        done: &HashMap<ItemKey, Resolved<'o, N>, Alloc<'o>>,
+        out: Alloc<'o>,
+    ) -> Result<GuardedVec<'o, GroupShape<'o>>, GroupsError> {
         // The walk's scratch is the core's own allocator; the shapes are in `out`.
         let alloc = self.alloc;
         // The written modules, by key: the graph's nodes.
@@ -710,7 +737,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                 rows.extend(r.rows.iter().filter(|(t, _)| !inside(*t)).map(|(_, row)| *row));
                 for &t in r.texts.iter() {
                     if !inside(t) {
-                        let seen = self.textual_digest(t, &frags_of, &expansion_of, &mut textual);
+                        let seen = self.textual_digest(t, &frags_of, &expansion_of, &mut textual, done);
                         rows.push(GroupRead::Textual { module: self.modules[t as usize].key, seen });
                     }
                 }
@@ -732,7 +759,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                 let m = local[i as usize];
                 defines.push((globs_cell(key), self.globs_digest(m)));
                 // Each member's textual sequence: what a `macro_rules!` lookup walking its text reads.
-                let d = self.textual_digest(m, &frags_of, &expansion_of, &mut textual);
+                let d = self.textual_digest(m, &frags_of, &expansion_of, &mut textual, done);
                 defines.push((textual_cell(key), d));
             }
             calls.sort_unstable();
@@ -800,7 +827,14 @@ impl<'a, N: crate::Name> Cells<'a, N> {
     /// reader of `m`'s sequence with the children's flattened in (write.rs, `textual_recorded`),
     /// so the cell moves when what it answers moves (rule 21). The recursion follows the module
     /// tree down, so it ends.
-    fn textual_digest(&self, m: ModId, frags_of: &[GuardedVec<'a, FragId>], expansion_of: &HashMap<FragId, ItemKey, Alloc<'a>>, memo: &mut HashMap<ModId, ContentId, Alloc<'a>>) -> ContentId {
+    fn textual_digest<'o>(
+        &self,
+        m: ModId,
+        frags_of: &[GuardedVec<'a, FragId>],
+        expansion_of: &HashMap<FragId, ItemKey, Alloc<'a>>,
+        memo: &mut HashMap<ModId, ContentId, Alloc<'a>>,
+        done: &HashMap<ItemKey, Resolved<'o, N>, Alloc<'o>>,
+    ) -> ContentId {
         if let Some(&d) = memo.get(&m) {
             return d;
         }
@@ -852,6 +886,15 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                 }
             }
             let mut b: GuardedVec<'_, u8> = GuardedVec::new_in(self.alloc);
+            // A body can move across a definition without changing the slot
+            // sequence. Commit to its position using the writer's sorted marks.
+            if let Some(scope) = done.get(&self.modules[frame.cur as usize].key) {
+                for mark in scope.scope.0.marks.iter() {
+                    b.push(4);
+                    b.extend_from_slice(&mark.child.0.0);
+                    b.extend_from_slice(&mark.len.to_le_bytes());
+                }
+            }
             for &(call, f) in frame.frags.iter() {
                 b.push(0xFF);
                 if let Some(k) = call {
@@ -913,8 +956,13 @@ fn record<'a, N: crate::Name>(members: &[ItemKey], own: &[ContentId], rows: &[Gr
     let mut b: GuardedVec<'a, u8> = GuardedVec::new_in(alloc);
     b.extend_from_slice(&MAGIC);
     b.extend_from_slice(&FORM.to_le_bytes());
-    b.extend_from_slice(&(members.len() as u32).to_le_bytes());
-    b.extend_from_slice(&(rows.len() as u32).to_le_bytes());
+    if members.len() != own.len() || members.windows(2).any(|pair| pair[0] >= pair[1]) {
+        return Err(GroupsError::Layout { what: "expected sorted unique members and one own digest per member" });
+    }
+    let member_count = u32::try_from(members.len()).map_err(|_| GroupsError::Layout { what: "too many members" })?;
+    let row_count = u32::try_from(rows.len()).map_err(|_| GroupsError::Layout { what: "too many reads" })?;
+    b.extend_from_slice(&member_count.to_le_bytes());
+    b.extend_from_slice(&row_count.to_le_bytes());
     for (k, o) in members.iter().zip(own.iter()) {
         b.extend_from_slice(&k.0.0);
         b.extend_from_slice(&o.0);

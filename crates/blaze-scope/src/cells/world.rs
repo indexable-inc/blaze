@@ -132,7 +132,7 @@ pub(crate) fn solve_world<F: ScopeFacts<Name = N>>(
             }
         }
         c.run(facts, &expand, &order).map_err(|e| format!("crate {krate:?}: the run: {e}"))?;
-        let ix = c.write_index(alloc);
+        let ix = c.write_index(alloc).map_err(|module| format!("module {module:?}: textual cut too large"))?;
         let keys: Vec<ItemKey> = c.modules.iter().filter(|m| !m.foreign && !m.unread && m.text != FragId::MAX).map(|m| m.key).collect();
         for k in keys {
             let Some((scope, unknown)) = (with alloc = alloc { c.scope(&ix, k) }) else { continue };

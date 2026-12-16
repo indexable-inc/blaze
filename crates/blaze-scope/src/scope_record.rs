@@ -95,7 +95,9 @@ pub const MAGIC: [u8; 4] = *b"BZCS";
 // `DepRecord::may_export` / `module_export_bloom`; a version-11 record is refused (`NotThisRecord`).
 // 13: public declarations follow the aligned module blob. The last section descriptor fits
 // in the old header padding. Byte 75 distinguishes inner records even without textual scopes.
-pub const VERSION: u32 = 13;
+// 14: generated block modules are anonymous by origin and never bind a name in their parent.
+// Textual marks also retain body boundaries.
+pub const VERSION: u32 = 14;
 pub(crate) const ALIGN: usize = 16;
 /// The errored flag of an error crate's record (crate_scope.rs `error_record`); 0 in any other.
 pub(crate) const ERRORED: u8 = 1;

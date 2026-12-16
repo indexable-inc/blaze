@@ -324,7 +324,7 @@ fn ask(fresh: &Names<'static>, read: &RecordItems<'static, Loaded>, all: &[&'sta
         for m in fresh.modules(k) {
             listed += 1;
             let row = rec(read.module(m.key), "a module")?.ok_or_else(|| differs(format!("`{c}` module `{}`: no row", m.path)))?;
-            same((m.parent, Some(m.path), true), (row.parent, row.path, row.listed), &format!("`{c}` module `{}`", m.path))?;
+            same((m.parent, Some(m.path), true, m.origin), (row.parent, row.path, row.listed, row.origin), &format!("`{c}` module `{}`", m.path))?;
             same(n.tables.texts.contains_key(&m.key), rec(read.item(m.key), "an item")?.is_some(), &format!("`{c}` module `{}` as an item", m.path))?;
         }
         let mut rows = 0;
@@ -794,8 +794,10 @@ pub fn run() {
 #[test]
 fn d189_held_bodies_record_and_solve_from_records_match_in_memory() {
     use crate::body_scope::{body_scope, body_scope_from_records};
+    use crate::names::{Written, path};
     use crate::prepares::Prepares;
     use crate::resolve::BodyDeps;
+    use crate::{Namespace, PathKind};
 
     const SRC: &str = "\
 #![no_core]
@@ -807,6 +809,7 @@ pub fn with_local_items() {
     impl Tr for LocalA { fn f(&self) {} }
     make_impl!(Host);
 }
+macro_rules! make_impl { ($t:ty) => { struct Wrong; } }
 pub fn with_nested_block() {
     {
         struct LocalB;
@@ -825,7 +828,9 @@ write_body!();
     let sysroot = Sysroot { core: None, alloc: None, std: None, proc_macro: None, bstd: None };
     let names = resolve_crates(&[krate], sysroot, &texts, &BodiesPar, bump).expect("resolve under BlockScopes::Bodies");
     let c = names.krate(0);
-    assert!(!c.bodies.is_empty(), "expected held bodies under BlockScopes::Bodies");
+    let target = Written { kind: PathKind::Plain, segments: &["with_local_items"] };
+    let local = names.item_at(c.root, Namespace::Values, target, alloc).expect("with_local_items").def.key;
+    assert!(c.bodies.iter().any(|body| body.src.key == local), "the body between the two macro definitions must be held");
 
     // Persist NamesRecord, ItemsRecord, TreeRecord, and HeldBodiesRecord (`BZHB` v2).
     let names_bytes = encode_names(blaze_own::Arena::of(bump), c).expect("encode NamesRecord");
@@ -877,6 +882,32 @@ write_body!();
         let in_mem = body_scope(c, &deps, &krate, 0, held_body, &texts, prepares, bump).expect("in-memory body_scope");
         let from_rec = body_scope_from_records(&host, row, &deps, krate.into(), 0, &texts, prepares, &crate::task::Scratch::kept, bump)
             .expect("record-backed body_scope_from_records");
+        assert_eq!(row.cut, held_body.cut);
+        if held_body.src.key == local {
+            use crate::body_scope::{BodyWorld, RecordBodyWorld};
+            use blaze_zir::body::by_name::{MacroNames, PathAt};
+            let module = held_body.src.module;
+            let block = in_mem.outermost[0];
+            let plain = Written { kind: PathKind::Plain, segments: &["make_impl"] };
+            let first = c.done[&module].scope.0.textual[0].def;
+            let last = names.item_at(module, Namespace::Macros, plain, alloc).expect("later definition").def.key;
+            assert_ne!(first, last);
+            assert_eq!(row.cut, Some(1));
+            assert_eq!(crate::names::body_macro_path(&host.names, row.module, row.cut, plain, alloc).expect("held row").def.key, first);
+            assert!(crate::names::body_macro_path(&host.names, row.module, None, plain, alloc).is_err());
+            assert!(crate::names::body_macro_path(&host.names, row.module, Some(u32::MAX), plain, alloc).is_err());
+            assert_eq!(in_mem.impls.len(), 2, "the earlier definition writes an impl");
+            let live = BodyWorld { krate: c, body: &in_mem };
+            let restored = RecordBodyWorld { host: &host, body: &from_rec };
+            assert_eq!(path(&live, block, Namespace::Macros, plain, alloc).expect("live").def.key, first);
+            assert_eq!(path(&restored, block, Namespace::Macros, plain, alloc).expect("records").def.key, first);
+            let cache = Prepares::new_in(bump);
+            let scoped = crate::body_macros::Scoped { names: &names, module, prepared: Some(cache) }
+                .for_body(row.key).expect("the held function");
+            assert!(scoped.resolve("make_impl", PathAt::default(), blaze_expand::ProcKind::FnLike, alloc).is_ok());
+            assert!(cache.get(first).is_some());
+            assert!(cache.get(last).is_none());
+        }
         assert_eq!(from_rec.key, in_mem.key, "BodyScope key must match");
         assert_eq!(from_rec.reads, in_mem.reads, "BodyScope reads digest must match");
         assert_eq!(from_rec.impl_rows, in_mem.impl_rows, "BodyScope impl_rows digest must match");
@@ -885,6 +916,8 @@ write_body!();
         assert_eq!(from_rec.locals, in_mem.locals, "BodyScope locals must match");
         let mem_bytes = in_mem.write(alloc).expect("write in_mem");
         let rec_bytes = from_rec.write(alloc).expect("write from_rec");
+        let view = crate::body_scope::BodyScopeView::read(aligned(&rec_bytes, bump), alloc).expect("reopen body scope");
+        assert_eq!(view.cut, row.cut);
         assert_eq!(rec_bytes.as_slice(), mem_bytes.as_slice(), "BodyScope serialized bytes must match bit-for-bit");
     }
     assert_eq!(expanded_bodies, 1, "the macro-written function must be held");

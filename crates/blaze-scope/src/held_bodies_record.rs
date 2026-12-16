@@ -219,6 +219,9 @@ pub fn write_rows<'b>(krate: CrateItemKey, rows: &[HeldBodyRow<'_>], alloc: Allo
         };
         let is_exp = matches!(r.source, HeldBodySource::Expansion(_));
         let flags = (if is_exp { FLAG_EXPANSION } else { 0 }) | (if has_dir { FLAG_INCLUDED_DIR } else { 0 });
+        if r.cut == Some(NONE) {
+            return Err(HeldBodiesError::TooLarge { what: "HeldBodies textual cut" });
+        }
         let cut = r.cut.unwrap_or(NONE);
 
         row_bytes.extend_from_slice(&r.key.0.0);

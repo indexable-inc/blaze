@@ -80,7 +80,7 @@ fn trait_fixture(texts: &'static Texts) -> (Names<'static>, NamesRecord<'static>
 
 #[test]
 fn trait_globs_respect_the_callers_visibility_in_builders_and_records() {
-    use crate::names::{ScopeRead, World, traits_in_scope};
+    use crate::names::{ScopeRead, World, traits_exported_for, traits_in_scope};
 
     static SOURCE: Texts = Texts(&[&[("/k/lib.rs", "#![no_core]
 mod other {
@@ -92,9 +92,11 @@ mod a {
     pub trait Public {}
     pub use crate::other::PubAnon as _;
     use crate::other::PrivAnon as _;
-    mod child { use super::*; }
+    mod child { use super::*; use crate::relay::*; }
 }
 use a::*;
+mod relay { pub use crate::a::*; pub use crate::back::*; }
+mod back { pub use crate::relay::*; }
 mod b { use crate::a::*; }
 mod outside { use crate::b::*; }
 ")]]);
@@ -104,6 +106,7 @@ mod outside { use crate::b::*; }
             world.scope(module).expect("scope").get(Namespace::Types, name).expect(name).def.key
         };
         let traits = |module: ItemKey| traits_in_scope::<&'static str, _>(world, module, alloc).expect("traits in scope");
+        let exported = |target, caller| traits_exported_for::<&'static str, _>(world, target, caller, alloc).expect("glob traits");
         let a = key(root, "a");
         let other = key(root, "other");
         let hidden = key(a, "Hidden");
@@ -115,6 +118,11 @@ mod outside { use crate::b::*; }
         let root_traits = traits(root);
         assert!(root_traits.contains(&public) && root_traits.contains(&pub_anon), "public trait and `pub use .. as _` reach root");
         assert!(!root_traits.contains(&hidden) && !root_traits.contains(&priv_anon), "private trait and private `as _` stay in a");
+        assert_eq!(&exported(a, root)[..], &root_traits[..]);
+        assert_eq!(&exported(a, key(a, "child"))[..], &a_traits[..]);
+        // The child can name a's private traits directly, but neither relay can import them.
+        assert_eq!(&exported(key(root, "back"), key(a, "child"))[..], &root_traits[..]);
+        assert!(exported(key(root, "b"), key(root, "outside")).is_empty(), "private glob stays in b");
         assert!(traits(key(a, "child")).contains(&hidden), "a child can see its parent's private trait");
         let b_traits = traits(key(root, "b"));
         assert!(b_traits.contains(&public) && b_traits.contains(&pub_anon) && !b_traits.contains(&hidden) && !b_traits.contains(&priv_anon), "a private glob imports only visible traits locally");

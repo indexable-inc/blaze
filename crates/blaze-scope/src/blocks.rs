@@ -27,7 +27,7 @@
 //! module is named by its ordinal among the body's written blocks, in text order, so its key
 //! and its impls' keys change only with an edit to the same body.
 //!
-//! A block's module is anonymous ([`is_block_module`]), as the Reference's block is ("Block
+//! A block's module is anonymous ([`ModuleOrigin::AnonBlock`]), as the Reference's block is ("Block
 //! expressions": an anonymous scope, no module): a written `self` names the nearest module
 //! around it that is no block's and `super` that module's parent (`paths.qualifiers.mod-self`,
 //! `paths.qualifiers.super`; the cells' `Cells::up`, names.rs `written_up`), and a private,
@@ -52,14 +52,35 @@ use blaze_id::{CrateItemKey, ItemKey};
 use blaze_own::Alloc;
 use crate::guarded::{GuardedString, GuardedVec};
 
+/// Only a module header emitted by the block renderer creates an anonymous scope.
+/// Walked modules (including the root) and copied or expanded `mod` items are named.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ModuleOrigin {
+    Named,
+    AnonBlock,
+}
+
+impl ModuleOrigin {
+    pub fn is_block(self) -> bool {
+        self == Self::AnonBlock
+    }
+
+    pub(crate) fn of_item(item: &blaze_surface::Item, synthetic_blocks: &[u32]) -> Self {
+        let start = item.name.and_then(|name| item.range.start.checked_add(name.start));
+        if start.is_some_and(|at| synthetic_blocks.binary_search(&at).is_ok()) {
+            Self::AnonBlock
+        } else {
+            Self::Named
+        }
+    }
+}
+
 /// The name of the module of a body's `ordinal`th written block.
 pub const BLOCK_MODULE: &str = "__blaze_block_";
 
 /// The name of the synthetic block module holding direct macro calls outside any `{ ... }`
 /// block in an item's head or body (e.g. `type A = [u8; make_len!()];`, `const C: usize =
-/// make_len!();`). Starts with [`BLOCK_MODULE`] so `is_block_module` is `true` and its calls
-/// expand in statement/expression position via `statements_as_items`, without ever colliding
-/// with numeric `__blaze_block_<N>` or expansion `__blaze_block_x<tag>_<N>` names.
+/// make_len!();`). Its name offset is recorded just as for a braced block.
 pub const HEAD_BLOCK_MODULE: &str = "__blaze_block_head";
 
 /// Key of the [`HEAD_BLOCK_MODULE`] created under `body` for its unbraced top-level macro calls.
@@ -68,13 +89,20 @@ pub fn head_call_module(krate: CrateItemKey, body: ItemKey) -> ItemKey {
     crate::task::key_of(krate, fragment, "mod", HEAD_BLOCK_MODULE, 0)
 }
 
-/// Whether a module named `name` is a block's module, written for a body's block
-/// ([`BLOCK_MODULE`]) or for a block an expansion writes
-/// ([`crate::expanded_blocks::EXPANSION_BLOCK`], which starts with it): an anonymous scope,
-/// never the module a written `self`, `super`, `pub(self)` or `pub(super)` names. The name is
-/// an input of the module's key, so this is a function of the key. The one test of it.
+/// Legacy spelling predicate for downstream readers that have only text. Even an
+/// exact match can be user-written. Scope decisions must use [`ModuleOrigin`].
 pub fn is_block_module(name: &str) -> bool {
-    name.starts_with(BLOCK_MODULE)
+    fn ordinal(s: &str) -> bool {
+        !s.is_empty() && (s == "0" || !s.starts_with('0')) && s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<u32>().is_ok()
+    }
+    if name == HEAD_BLOCK_MODULE {
+        return true;
+    }
+    if let Some(expansion) = name.strip_prefix(crate::expanded_blocks::EXPANSION_BLOCK) {
+        let Some((tag, index)) = expansion.split_once('_') else { return false };
+        return tag.len() == 16 && tag.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) && ordinal(index);
+    }
+    name.strip_prefix(BLOCK_MODULE).is_some_and(ordinal)
 }
 
 /// Which blocks of `nested` are written as modules: one that holds an item that makes a
@@ -129,7 +157,7 @@ pub fn module_text<'a>(text: &str, nested: &Nested<'_>, copied: &mut dyn FnMut(c
 }
 
 /// As [`module_text`], also recording the sorted byte offsets of every synthetic block module
-/// name written into the returned text so `resolve::make_modules` can distinguish synthetic blocks
+/// name written into the returned text so `task::lower` can distinguish synthetic blocks
 /// from user-written modules whose names happen to start with [`BLOCK_MODULE`].
 pub(crate) fn module_text_with_blocks<'a>(
     text: &str,
@@ -145,11 +173,6 @@ pub(crate) fn module_text_with_blocks<'a>(
     if !nested.head_calls.is_empty() {
         let name_start = u32::try_from(out.len() + "mod ".len()).unwrap_or(u32::MAX);
         synthetic_blocks.push(name_start);
-        // `HEAD_BLOCK_MODULE` begins with `BLOCK_MODULE` (`__blaze_block_`), so `is_block_module`
-        // is `true`: the cell core treats it as an anonymous scope (`Cells::anonymous`), skipping
-        // it for written `self::` / `super::` paths (`Cells::up`, `names::written_up`) while the
-        // leading `use super::*;` acts as the lexical glob (`Cells::lexical_glob`) inheriting the
-        // enclosing module's items.
         let _ = writeln!(out, "mod {HEAD_BLOCK_MODULE} {{\nuse super::*;");
         for c in nested.head_calls.iter() {
             crate::expanded_blocks::emit_cfg_attrs(text, c.attrs, &mut out, copied, alloc);
@@ -180,6 +203,16 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         let nested = with alloc = alloc { scan(text) };
         module_text_with_blocks(text, &nested, &mut |_| {}, &mut GuardedVec::new_in(alloc), alloc)
+    }
+
+    #[test]
+    fn legacy_block_spelling_accepts_only_rendered_forms() {
+        for spelling in ["__blaze_block_0", "__blaze_block_head", "__blaze_block_x49b4c4837b78ffc5_1"] {
+            assert!(super::is_block_module(spelling));
+        }
+        for spelling in ["__blaze_block_", "__blaze_block_real", "__blaze_block_01", "__blaze_block_xf_0"] {
+            assert!(!super::is_block_module(spelling));
+        }
     }
 
     #[test]

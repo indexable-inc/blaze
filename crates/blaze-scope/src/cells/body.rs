@@ -268,7 +268,7 @@ pub(crate) fn solve_body_in<'a, F: ScopeFacts<Name = &'a str>>(
     if let Some(r) = c.member_refusal {
         return Err(Unwritten::Member(r));
     }
-    let ix = c.write_index(work);
+    let ix = c.write_index(work).map_err(|module| Unwritten::TextualLimit { module })?;
     let mut keys: GuardedVec<'_, ItemKey> = GuardedVec::new_in(work);
     keys.extend(c.modules.iter().filter(|m| m.answered == Answered::Text && !m.foreign && !m.unread && m.text != FragId::MAX).map(|m| m.key));
     keys.sort_unstable();
@@ -306,9 +306,9 @@ impl<N: crate::Name> Cells<'_, N> {
     /// Count the flattened textual sequence through each requested position (including
     /// equal slots). Walk a module once, even when another module carries its definitions
     /// out through `#[macro_use]`. Only expansions inherit the enclosing prefix.
-    pub(super) fn textual_cuts(&self, at: &[(ItemKey, u32)], cuts: &mut GuardedVec<'_, ((ItemKey, u32), u32)>) {
+    pub(super) fn textual_cuts(&self, at: &[(ItemKey, u32)], cuts: &mut GuardedVec<'_, ((ItemKey, u32), u32)>) -> Result<(), ItemKey> {
         if at.is_empty() {
-            return;
+            return Ok(());
         }
         let mut queries: GuardedVec<'_, (FragId, u32, usize)> = GuardedVec::with_capacity_in(at.len(), self.alloc);
         for (i, &(owner, pos)) in at.iter().enumerate() {
@@ -344,6 +344,9 @@ impl<N: crate::Name> Cells<'_, N> {
             stack.push(enter(root, 0));
             while let Some(frame) = stack.last_mut() {
                 let frag = &self.frags[frame.frag as usize];
+                // MAX encodes a missing cut in both held-body and body-scope records.
+                let add = |a: u32, b: u32| a.checked_add(b).filter(|&n| n != u32::MAX)
+                    .ok_or_else(|| self.modules[module as usize].key);
                 let next = frag.slots.get(frame.slot).copied();
                 while let Some(&(f, pos, i)) = queries.get(frame.query) {
                     if f != frame.frag || next.is_some_and(|(p, _)| p <= pos) {
@@ -358,7 +361,7 @@ impl<N: crate::Name> Cells<'_, N> {
                     if frag.up.is_none() {
                         totals.insert(frag.module, Some(count));
                         if let Some(parent) = stack.last_mut() {
-                            parent.count += count;
+                            parent.count = add(parent.count, count)?;
                         }
                     } else if let Some(parent) = stack.last_mut() {
                         parent.count = count;
@@ -369,7 +372,7 @@ impl<N: crate::Name> Cells<'_, N> {
                 match slot {
                     Slot::Rules(_, def, _) => {
                         if matches!(def.kind, DefKind::Macro(_)) {
-                            frame.count += 1;
+                            frame.count = add(frame.count, 1)?;
                         }
                     }
                     Slot::Mod(_, false) => {}
@@ -380,11 +383,11 @@ impl<N: crate::Name> Cells<'_, N> {
                         }
                         if c.text == FragId::MAX {
                             let Some(r) = self.recorded_textual.get(&child) else { break };
-                            let Ok(len) = u32::try_from(r.defs.len()) else { break };
-                            frame.count += len;
+                            let len = u32::try_from(r.defs.len()).map_err(|_| c.key)?;
+                            frame.count = add(frame.count, len)?;
                         } else if let Some(&total) = totals.get(&child) {
                             let Some(len) = total else { break };
-                            frame.count += len;
+                            frame.count = add(frame.count, len)?;
                         } else {
                             totals.insert(child, None);
                             stack.push(enter(c.text, 0));
@@ -405,5 +408,6 @@ impl<N: crate::Name> Cells<'_, N> {
                 cuts.push((place, len));
             }
         }
+        Ok(())
     }
 }

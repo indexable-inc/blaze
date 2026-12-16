@@ -118,6 +118,12 @@ impl<'a, T> GuardedVec<'a, T> {
     }
 
     #[inline]
+    pub(crate) fn allocator(&self) -> Alloc<'a> {
+        self.1
+    }
+
+    #[cfg(test)]
+    #[inline]
     pub(crate) fn remove_swap(&mut self, index: usize) -> T {
         self.0.remove_swap(index)
     }

@@ -32,7 +32,7 @@
 use core::fmt;
 
 use blaze_own::cap::Vec;
-use blaze_own::Alloc;
+use blaze_own::{ABTreeSet, Alloc};
 use blaze_surface::Edition;
 use blaze_unit_graph::{Implicit, ToolchainUnit};
 
@@ -267,11 +267,12 @@ impl<'a, N: Name> CrateGraph<'a, N> {
             return Err(GraphError::TooMany { crates: n });
         }
         for c in crates.iter() {
-            for (at, d) in c.deps.iter().enumerate() {
+            let mut names = ABTreeSet::new_in(alloc);
+            for d in c.deps.iter() {
                 if d.krate.index() >= n {
                     return Err(GraphError::NoSuchCrate { krate: c.name, name: d.name, index: d.krate.0 });
                 }
-                if c.deps[..at].iter().any(|e| e.name == d.name) {
+                if c.deps.len() > 1 && !names.insert(d.name) {
                     return Err(GraphError::TwoDepsOfOneName { krate: c.name, name: d.name });
                 }
             }
@@ -314,7 +315,8 @@ impl<'a, N: Name> CrateGraph<'a, N> {
         }
         edges.0.sort_unstable();
         // Kahn's algorithm by waves: a crate's wave is one past its deepest dependency's.
-        let mut left = guard(Vec::from_elem(0u32, n), alloc);
+        // Multiple dependency names may target one crate. Count edges, not crate IDs.
+        let mut left = guard(Vec::from_elem(0usize, n), alloc);
         let mut wave: GuardedVec<'a, u32> = GuardedVec::with_capacity_in(n, alloc);
         wave.resize(n, 0);
         for &(_, dependent) in edges.0.iter() {
@@ -346,7 +348,7 @@ impl<'a, N: Name> CrateGraph<'a, N> {
             depth += 1;
         }
         if order.len() < n {
-            return Err(GraphError::Cycle { crates: cycle_of(&crates, left.0.as_slice()) });
+            return Err(GraphError::Cycle { crates: cycle_of(&crates, left.0.as_slice(), &built_from) });
         }
         Ok(CrateGraph { crates, sysroot, order, wave, built_from, alloc })
     }
@@ -490,28 +492,29 @@ impl<'n> NameOf for &'n str {
     }
 }
 
-/// A cycle among the crates Kahn's algorithm left (`left[i] > 0`): from the first of them,
-/// follow a dependency that is also left until a crate repeats; the crates from its first
-/// visit on are the cycle.
-fn cycle_of<'a, N: Name>(crates: &[GraphCrate<'a, N>], left: &[u32]) -> GuardedVec<'a, N> using alloc: Alloc<'a> {
+/// Start in the earliest unfinished sysroot group. An implicit edge always waits on
+/// an earlier group, and an explicit dependency belongs to this group or an earlier
+/// one. Thus every unfinished node we visit has an unfinished explicit dependency.
+fn cycle_of<'a, N: Name>(crates: &[GraphCrate<'a, N>], left: &[usize], built_from: &[u8]) -> GuardedVec<'a, N> using alloc: Alloc<'a> {
     let mut path = guard(Vec::new(), alloc);
+    let mut visited = guard(Vec::from_elem(usize::MAX, crates.len()), alloc);
     let mut out: GuardedVec<'a, N> = GuardedVec::new_in(alloc);
-    let Some(start) = left.iter().position(|l| *l > 0) else { return out };
+    let start = (0..crates.len()).filter(|&i| left[i] > 0).min_by_key(|&i| built_from[i].trailing_zeros())
+        .expect("Kahn's walk left an unfinished crate");
     let mut at = start as u32;
-    for _ in 0..=crates.len() {
-        if let Some(first) = path.0.iter().position(|p| *p == at) {
+    loop {
+        let first = visited.0[at as usize];
+        if first != usize::MAX {
             for &p in path.0[first..].iter() {
                 out.push(crates[p as usize].name);
             }
             return out;
         }
+        visited.0[at as usize] = path.0.len();
         path.0.push(at);
-        match crates[at as usize].deps.iter().find(|d| left[d.krate.index()] > 0) {
-            Some(d) => at = d.krate.0,
-            None => return out,
-        }
+        at = crates[at as usize].deps.iter().find(|d| left[d.krate.index()] > 0)
+            .expect("unfinished dependency in the earliest unfinished group").krate.0;
     }
-    out
 }
 
 #[cfg(test)]
@@ -578,6 +581,15 @@ mod tests {
             other => panic!("not a cycle: {other:?}"),
         }
         assert_eq!(e.to_string(), "a cycle of crate dependencies: `b` -> `c` -> `b`");
+    }
+
+    #[test]
+    fn cycle_report_skips_a_crate_waiting_only_on_the_sysroot() {
+        let error = graph(
+            [krate("app", &[], rust()), krate("core", &[("helper", 2)], rust()), krate("helper", &[("core", 1)], rust())],
+            Sysroot { core: Some(CrateId(1)), ..Sysroot::default() },
+        ).expect_err("the sysroot contains a cycle");
+        assert_eq!(error.to_string(), "a cycle of crate dependencies: `core` -> `helper` -> `core`");
     }
 
     fn names(list: &[GraphDep<&'static str>]) -> GuardedVec<'static, (&'static str, u32)> {

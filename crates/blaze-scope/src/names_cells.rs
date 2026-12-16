@@ -1138,6 +1138,11 @@ impl<'w, N: Name, S: ScopeRead<'w, N>> ScopeRead<'w, N> for LoggedScope<'w, S> {
         self.scope.textual(child, name)
     }
 
+    fn textual_prefix(self, len: u32, name: N) -> Option<Option<(ItemKey, MacroShapes)>> {
+        self.log.put(NameCell::Textual { module: self.module });
+        self.scope.textual_prefix(len, name)
+    }
+
     /// The marks are the scope's `Textual` cell's ([`textual_cell_digest`]).
     fn marked(self, child: ItemKey) -> bool {
         self.log.put(NameCell::Textual { module: self.module });
@@ -1226,6 +1231,10 @@ impl<'l, N: Name, W: World<N>> World<N> for Logged<'l, W> {
     fn anonymous(&self, module: ItemKey) -> bool {
         self.log.put(NameCell::Module { module });
         self.world.anonymous(module)
+    }
+
+    fn body_cut(&self, child: ItemKey) -> Option<u32> {
+        self.world.body_cut(child)
     }
 }
 

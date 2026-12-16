@@ -1682,7 +1682,7 @@ impl crate::names::World<N> for Records<'_> {
         self.s.chain.get(&module).is_some_and(|c| c.iter().any(|m| self.w.modules[m].no_implicit_prelude))
     }
     fn anonymous(&self, module: ItemKey) -> bool {
-        self.w.modules.get(&module).is_some_and(|info| info.name.is_some_and(|n| crate::blocks::is_block_module(n.as_ref())))
+        self.w.blocks.contains(&module)
     }
 }
 

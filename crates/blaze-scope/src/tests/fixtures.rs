@@ -184,6 +184,8 @@ pub(crate) fn prelude() -> (World, Prelude) {
     let p = w.module(std_root, "prelude", V::Pub);
     w.use_(p, "crate::vec", V::Pub);
     let root = w.root(1, Edition::E2021);
+    // Solve the prelude's own imports before the consumer reads them.
+    w.dep(root, "std", std_root);
     w.cr(root).head.prelude = Some(p);
     let a = w.module(root, "a", V::Priv);
     w.use_(a, "vec::Vec", V::Priv);

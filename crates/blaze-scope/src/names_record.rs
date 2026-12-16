@@ -71,7 +71,8 @@ const MAGIC: [u8; 4] = *b"BZNM";
 /// `#[macro_use]` prelude); a version-6 record is not read, and its names are made again.
 /// 8: the crate root it holds is form 5 (blaze-surface `CrateRootRoot`: the crate's effective
 /// `#![recursion_limit = "N"]`); a version-7 record is not read, and its names are made again.
-pub const VERSION: u32 = 8;
+/// 9: anonymous flags come from rendered module origins. Textual marks include body boundaries.
+pub const VERSION: u32 = 9;
 /// A refused call's row: call key, path at and length, record at and length, flags (bit 0
 /// implicit, byte 1 shape, byte 2 kind), file at and length, then the length of the name of the
 /// item a derive is on (0: none; its text follows the file's in the texts).
@@ -316,10 +317,9 @@ fn encode_in<'b>(arena: Arena<'b>, names: &CrateNames<'_>) -> Result<RecordBytes
     dedup_sorted(&mut modules.0);
     let modules = modules.0.as_slice();
 
-    // Deduplicate and prefix/suffix-share module ancestor chains deterministically: longest
-    // chains first, tie-broken by module key. Every emitted chain registers all its prefixes
-    // and suffixes, so parent/ancestor modules slice straight into a descendant's chain with
-    // zero copy and zero format change (rule 25, rule 51).
+    // Longest first, tie-broken by module key. Chains run from self to root, so an
+    // ancestor's chain is a suffix, uniquely identified by its first module. A proper
+    // prefix still starts at self and cannot be another module's chain.
     let mut chain_order = guard(Vec::with_capacity(modules.len()), alloc);
     for (idx, m) in modules.iter().enumerate() {
         if let Some(chain) = names.chains.get(m) {
@@ -327,42 +327,30 @@ fn encode_in<'b>(arena: Arena<'b>, names: &CrateNames<'_>) -> Result<RecordBytes
         }
     }
     chain_order.0.sort_unstable_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
-    // Pass 1: pre-populate `chain_places` with the exact `chain_order.len()` module chains that
-    // can ever be queried (mapped to `None`), then deduplicate longest-first updating only those
-    // pre-existing slots. Because no new keys are ever inserted during the loop, `chain_places`
-    // stays O(modules) and never rehashes even on deep trunk + many-leaf broom trees. Pass 2 then
-    // allocates `chains` once at the exact deduplicated `chain_keys * KEY` byte length.
+    // Index only the requested modules. Never hash a whole suffix per offset (quadratic
+    // per leaf). Compare a shared chain before assigning it, once per ancestor in a
+    // tree, so even a partial solve can only reuse bytes identical to its own chain.
     let chain_order = chain_order.0.as_slice();
     let mut emitted = guard(Vec::with_capacity(chain_order.len()), alloc);
     let mut module_chain_at = guard(Vec::from_elem(NONE, modules.len()), alloc);
     // Only looked up, never iterated: its hash order reaches no byte of the record.
-    let mut chain_places = guard(Map::<&[ItemKey], Option<u32>>::with_capacity(chain_order.len()), alloc);
-    for &(_, slice) in chain_order.iter() {
-        chain_places.0.insert(slice, None);
+    let mut chain_places = guard(Map::with_capacity(chain_order.len()), alloc);
+    for &(idx, slice) in chain_order.iter() {
+        chain_places.0.insert(modules[idx], (idx, slice));
     }
     let mut chain_keys = 0usize;
     for &(idx, slice) in chain_order.iter() {
-        let at = if let Some(existing) = chain_places.0.get(slice).copied().flatten() {
-            existing
-        } else {
-            let start = u32_of(chain_keys, "names chains")?;
+        if module_chain_at.0[idx] == NONE {
+            module_chain_at.0[idx] = u32_of(chain_keys, "names chains")?;
             emitted.0.push(slice);
-            for len in 1..=slice.len() {
-                if let Some(slot) = chain_places.0.get_mut(&slice[..len]) {
-                    slot.get_or_insert(start);
-                }
-            }
-            for off in 1..slice.len() {
-                let sub_start = u32_of(chain_keys + off, "names chains")?;
-                if let Some(slot) = chain_places.0.get_mut(&slice[off..]) {
-                    slot.get_or_insert(sub_start);
+            for (off, ancestor) in slice.iter().enumerate().skip(1) {
+                if let Some(&(parent, expected)) = chain_places.0.get(ancestor) {
+                    if module_chain_at.0[parent] == NONE && expected == &slice[off..] {
+                        module_chain_at.0[parent] = u32_of(chain_keys + off, "names chains")?;
+                    }
                 }
             }
             chain_keys += slice.len();
-            start
-        };
-        if let Some(slot) = module_chain_at.0.get_mut(idx) {
-            *slot = at;
         }
     }
     // The record's sections are `RecordBytes` on the arena's `Alloc` (`pad`, `write_into` and
@@ -469,7 +457,7 @@ fn encode_in<'b>(arena: Arena<'b>, names: &CrateNames<'_>) -> Result<RecordBytes
         };
         let (chain_first, chain_len) = match names.chains.get(m) {
             Some(chain) => {
-                let first = module_chain_at.0.get(idx).copied().unwrap_or(NONE);
+                let first = module_chain_at.0[idx];
                 let len = u16::try_from(chain.len()).map_err(|_| NamesRecordError::TooBig { what: "a module chain" })?;
                 (first, len)
             }
@@ -642,8 +630,9 @@ impl Head {
         within("blob", head.blob_at, head.blob_len, 1)?;
         within("failed calls", head.failed_at, head.failed_len, 1)?;
         if head.failed_len < ALIGN
+            || head.failed_at + head.failed_len != bytes.len()
             || !head.failed_at.is_multiple_of(ALIGN)
-            || (le32(bytes, head.failed_at) as usize).checked_mul(FAILED_ROW).is_none_or(|rows| head.failed_len < ALIGN + rows)
+            || (le32(bytes, head.failed_at) as usize).checked_mul(FAILED_ROW).is_none_or(|rows| head.failed_len - ALIGN < rows)
         {
             return Err(NamesRecordError::Short { what: "failed call rows", at: head.failed_at });
         }
@@ -828,12 +817,16 @@ impl<'m> Verified<'m> {
             if at != NONE {
                 let (start, len) = (at as usize, le32(bytes, row + 36) as usize);
                 if start.checked_add(len).is_none_or(|end| end > head.blob_len) {
-                    return Err(NamesRecordError::Short { what: "a module scope", at: head.blob_at + start });
+                    return Err(NamesRecordError::Short { what: "a module scope", at: head.blob_at.saturating_add(start) });
                 }
                 let start = head.blob_at + start;
                 let view = ScopeView::read(&bytes[start..start + len]).map_err(|error| NamesRecordError::Scope { module, error })?;
                 if view.module() != module {
                     return Err(NamesRecordError::NotItsScope { module, found: view.module() });
+                }
+                let len = view.textual().len();
+                if view.marks().any(|mark| mark.len as usize > len) {
+                    return Err(NamesRecordError::Short { what: "a textual prefix", at: start });
                 }
             }
             let first = le32(bytes, row + 40);
@@ -982,7 +975,9 @@ impl<'m> NamesRecord<'m> {
         match self.mode {
             CheckMode::Full => Some(reopen()),
             CheckMode::Lazy(words) => verify_module(words, idx, || {
-                ScopeView::read(part).ok().filter(|view| view.module() == module)
+                let Ok(view) = ScopeView::read(part) else { return None };
+                let len = view.textual().len();
+                (view.module() == module && view.marks().all(|mark| mark.len as usize <= len)).then_some(view)
             }, reopen),
         }
     }
@@ -1222,14 +1217,41 @@ pub struct Decoded {
     pub bytes: usize,
 }
 
+/// Names and items both route item keys by eight bytes. A prefix shared by
+/// distinct crates cannot identify either, even if a key is listed again later.
+pub(crate) struct RecordCrates<'a> {
+    keys: Guarded<'a, Vec<CrateItemKey>>,
+    by_prefix: Guarded<'a, Map<[u8; 8], Option<usize>>>,
+}
+
+impl<'a> RecordCrates<'a> {
+    pub(crate) fn new(keys: &[CrateItemKey]) -> Self using alloc: Alloc<'a> {
+        let mut by_prefix = guard(Map::with_capacity(keys.len()), alloc);
+        for (i, k) in keys.iter().enumerate() {
+            let slot = by_prefix.0.entry(k.prefix()).or_insert(Some(i));
+            if let Some(prev) = *slot {
+                *slot = (keys[prev] == *k).then_some(i);
+            }
+        }
+        Self { keys: guard(Vec::from_slice(keys), alloc), by_prefix }
+    }
+
+    pub(crate) fn crate_of(&self, key: ItemKey) -> Option<usize> {
+        self.by_prefix.0.get(&key.crate_prefix()).copied().flatten()
+    }
+
+    pub(crate) fn key(&self, index: usize) -> CrateItemKey {
+        self.keys.0[index]
+    }
+}
+
 /// The full names of a set of crates, through their names records, each crate's record checked
 /// the first time something asks about it (its [`NamesRecord`] kept: one pointer and a header a
 /// crate, the only state); every answer after is read in place. The `World` the path walk
 /// ([`crate::names::path`]) takes, with the answers of the solved crates' own
 /// [`crate::resolve::Names`], for any name type.
 pub struct RecordNames<'a, L> {
-    keys: Guarded<'a, Vec<CrateItemKey>>,
-    by_prefix: Guarded<'a, Map<[u8; 8], usize>>,
+    crates: RecordCrates<'a>,
     records: Guarded<'a, Vec<OnceCell<Option<NamesRecord<'a>>>>>,
     load: L,
 }
@@ -1244,20 +1266,15 @@ impl<'a, L: LoadNames<'a>> RecordNames<'a, L> {
     }
 
     fn build(keys: &[CrateItemKey], load: L) -> Self using alloc: Alloc<'a> {
-        let mut by_prefix = guard(Map::new(), alloc);
-        for (i, k) in keys.iter().enumerate() {
-            by_prefix.0.insert(k.prefix(), i);
-        }
+        let crates = RecordCrates::new(keys);
         let mut records = guard(Vec::with_capacity(keys.len()), alloc);
         records.0.extend_from_iter((0..keys.len()).map(|_| OnceCell::new()));
-        RecordNames { keys: guard(Vec::from_slice(keys), alloc), by_prefix, records, load }
+        RecordNames { crates, records, load }
     }
 
-    /// The crate whose key `key` (any item of it) begins with.
+    /// The unique crate whose key `key` (any item of it) begins with.
     pub fn crate_of(&self, key: ItemKey) -> Option<usize> {
-        let mut p = [0u8; 8];
-        p.copy_from_slice(&key.0.0[..8]);
-        self.by_prefix.0.get(&p).copied()
+        self.crates.crate_of(key)
     }
 
     /// The crate's record, checked the first time asked. A record that does not check is a
@@ -1269,11 +1286,13 @@ impl<'a, L: LoadNames<'a>> RecordNames<'a, L> {
 
     fn cached(&self, krate: usize) -> Option<&NamesRecord<'a>> {
         self.records.0.get(krate)?.get_or_init(|| {
-            if let Some(proof) = self.load.load_verified(krate) {
-                return Some(NamesRecord::open(proof));
-            }
-            let bytes = self.load.load(krate)?;
-            Some(NamesRecord::open(Verified::check(bytes).unwrap_or_else(|e| panic!("the names record of crate {:?} does not check: {e:?}", self.keys.0[krate]))))
+            let expected = self.crates.key(krate);
+            let proof = match self.load.load_verified(krate) {
+                Some(proof) => proof,
+                None => Verified::check(self.load.load(krate)?)
+                    .unwrap_or_else(|e| panic!("the names record of crate {expected:?} does not check: {e:?}")),
+            };
+            (proof.key() == expected).then(|| NamesRecord::open(proof))
         }).as_ref()
     }
 
@@ -1315,7 +1334,11 @@ impl<'a, N: Name, L: LoadNames<'a>> World<N> for RecordNames<'a, L> {
     }
 
     fn root(&self, krate: CrateItemKey) -> Option<CrateRootView<'_>> {
-        Some(self.cached(*self.by_prefix.0.get(&krate.prefix())?)?.crate_root())
+        let index = self.crate_of(ItemKey(krate.0))?;
+        if self.crates.key(index) != krate {
+            return None;
+        }
+        Some(self.cached(index)?.crate_root())
     }
 
     fn variant(&self, owner: ItemKey, name: N) -> Option<Option<VariantHit>> {
@@ -1442,6 +1465,30 @@ mod sizing_tests {
         let head = Verified::check(aligned(&bytes, bump)).expect("valid enum runs").head;
         assert_eq!((head.enums, head.variants), (2, 2));
         (bytes, head)
+    }
+
+    #[test]
+    fn record_lookup_never_substitutes_a_crate_with_the_same_prefix() {
+        struct OneRecord<'a>(&'a [u8]);
+        impl<'a> LoadNames<'a> for OneRecord<'a> {
+            fn load(&self, _: usize) -> Option<&'a [u8]> {
+                Some(self.0)
+            }
+        }
+        let frame = blaze_mem::Frame::new(blaze_mem::Tag::Nameres).expect("frame");
+        let erased = blaze_own::Erased::new(&frame);
+        let bump = erased.bump();
+        let (bytes, head) = two_enums(bump);
+        let record = aligned(&bytes, bump);
+        let mut other = head.key;
+        other.0.0[31] ^= 1;
+        let world = RecordNames::new(&[head.key], OneRecord(record), bump.alloc());
+        assert!(World::<&str>::root(&world, head.key).is_some());
+        assert!(World::<&str>::root(&world, other).is_none());
+        let wrong = RecordNames::new(&[other], OneRecord(record), bump.alloc());
+        assert!(wrong.record(0).is_none());
+        let ambiguous = RecordNames::new(&[head.key, other, head.key], OneRecord(record), bump.alloc());
+        assert_eq!(ambiguous.crate_of(head.root_module), None);
     }
 
     #[test]

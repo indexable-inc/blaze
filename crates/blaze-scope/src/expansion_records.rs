@@ -261,7 +261,7 @@ pub enum ExpansionRecordsError {
     Origins { call: ItemKey, error: OriginsError },
     /// Two expansions of one record key with other bytes (rule 21: the fix is the key).
     TwoValues { key: ContentId, first: ItemKey, second: ItemKey },
-    /// Bytes shorter than their head or rows say.
+    /// A length or count disagrees with the required size.
     Short { what: &'static str, len: usize, want: usize },
     /// Another form than this reader's: the record is rebuilt (rule 26), never migrated.
     OldForm { what: &'static str, found: u32 },
@@ -289,7 +289,7 @@ impl core::fmt::Display for ExpansionRecordsError {
             ExpansionRecordsError::TwoValues { key, first, second } => {
                 write!(f, "macro calls {first:?} and {second:?} made other expansions under one record key {key:?} {RULE}")
             }
-            ExpansionRecordsError::Short { what, len, want } => write!(f, "{what} of {len} bytes is shorter than the {want} its head says {RULE}"),
+            ExpansionRecordsError::Short { what, len, want } => write!(f, "{what} has length {len}, expected {want} {RULE}"),
             ExpansionRecordsError::OldForm { what, found } => write!(f, "{what} of form {found}: the crate's record is rebuilt (rule 26) {RULE}"),
             ExpansionRecordsError::Range { call, start, len } => write!(f, "the call part of macro call {call:?} at {start}+{len} runs past its directory {RULE}"),
             ExpansionRecordsError::Utf8 => write!(f, "an expansion record's text is not UTF-8 {RULE}"),
@@ -598,42 +598,59 @@ impl<'n, 'a> Prepared<'n, 'a> {
     pub fn finish_directory(self, stored_keys: &[ContentId], alloc: Alloc<'a>) -> Result<(GuardedVec<'a, u8>, GuardedVec<'a, usize>), ExpansionRecordsError> {
         let count = fits(self.calls.len(), "a crate's macro calls")?;
         let n_rec = stored_keys.len();
+        if n_rec != self.unique.len() {
+            return Err(ExpansionRecordsError::Short { what: "stored expansion keys", len: n_rec, want: self.unique.len() });
+        }
         let rec_count = fits(n_rec, "a crate's expansion records")?;
         // Deterministic record-key order (sorted by stored ContentId, rule 25).
         let mut order = GuardedVec::from_iter_in(0..n_rec, alloc);
-        order.sort_unstable_by_key(|&u| stored_keys.get(u).copied().unwrap_or_default());
+        order.sort_unstable_by_key(|&u| stored_keys[u]);
         let mut rank: GuardedVec<'_, u32> = GuardedVec::new_in(alloc);
         rank.resize(n_rec, 0);
         for (sorted_idx, &u) in order.iter().enumerate() {
-            if let Some(slot) = rank.get_mut(u) {
-                *slot = u32::try_from(sorted_idx).unwrap_or(u32::MAX);
+            // Each slot represents a distinct payload. Equal stored keys would
+            // make the store serve one expansion for two different payloads.
+            if sorted_idx > 0 && stored_keys[order[sorted_idx - 1]] == stored_keys[u] {
+                let representative = |slot: usize| {
+                    let i = self.call_to_unique.iter().position(|&index| index as usize == slot)
+                        .expect("each unique expansion came from a call");
+                    self.calls[i].call
+                };
+                return Err(ExpansionRecordsError::TwoValues {
+                    key: stored_keys[u], first: representative(order[sorted_idx - 1]), second: representative(u),
+                });
             }
+            rank[u] = sorted_idx as u32; // bounded by rec_count
         }
-        let blob: usize = self.calls.iter().map(|c| c.call_part.len()).sum();
+        let blob = self.calls.iter().try_fold(0usize, |len, c| len.checked_add(c.call_part.len()))
+            .ok_or(ExpansionRecordsError::TooBig { what: "a crate's call parts", bytes: usize::MAX })?;
         fits(blob, "a crate's call parts")?;
-        let keys_bytes = n_rec.checked_mul(32).ok_or(ExpansionRecordsError::TooBig { what: "a crate's expansion record keys", bytes: usize::MAX })?;
-        let mut directory = GuardedVec::with_capacity_in(DIRECTORY_HEAD + keys_bytes + self.calls.len() * DIRECTORY_ROW + blob, alloc);
+        let capacity = n_rec.checked_mul(32)
+            .and_then(|keys| keys.checked_add(DIRECTORY_HEAD))
+            .and_then(|head| head.checked_add(self.calls.len().checked_mul(DIRECTORY_ROW)?))
+            .and_then(|rows| rows.checked_add(blob))
+            .filter(|&len| len <= isize::MAX as usize)
+            .ok_or(ExpansionRecordsError::TooBig { what: "an expansions directory", bytes: usize::MAX })?;
+        let mut directory = GuardedVec::with_capacity_in(capacity, alloc);
         directory.extend_from_slice(&count.to_le_bytes());
         directory.extend_from_slice(&DIRECTORY_FORM.to_le_bytes());
         directory.extend_from_slice(&rec_count.to_le_bytes());
         directory.resize(DIRECTORY_HEAD, 0);
         for &u in order.iter() {
-            if let Some(k) = stored_keys.get(u) {
-                directory.extend_from_slice(&k.0);
-            }
+            directory.extend_from_slice(&stored_keys[u].0);
         }
         let mut at = 0u32;
         for (c, &u) in self.calls.iter().zip(self.call_to_unique.iter()) {
             directory.extend_from_slice(&c.call.0.0);
-            let r = usize::try_from(u).ok().and_then(|idx| rank.get(idx).copied()).unwrap_or(0);
+            let r = rank[u as usize];
             directory.extend_from_slice(&r.to_le_bytes());
-            let text_len = u32::try_from(c.text.len()).unwrap_or(0);
-            let col_len = u32::try_from(c.column.len()).unwrap_or(0);
-            let part_len = u32::try_from(c.call_part.len()).unwrap_or(0);
+            let text_len = fits(c.text.len(), "an expansion's text")?;
+            let col_len = fits(c.column.len(), "an expansion's column")?;
+            let part_len = fits(c.call_part.len(), "an expansion's call part")?;
             for word in [text_len, col_len, at, part_len] {
                 directory.extend_from_slice(&word.to_le_bytes());
             }
-            at = at.saturating_add(part_len);
+            at += part_len; // the entire blob fits a u32
         }
         for c in self.calls.iter() {
             directory.extend_from_slice(c.call_part);
@@ -896,6 +913,17 @@ impl<'s> Directory<'s> {
         let (Some(record_keys), Some(rows), Some(blob)) = (bytes.get(DIRECTORY_HEAD..keys_end), bytes.get(keys_end..want), bytes.get(want..)) else {
             return Err(ExpansionRecordsError::Short { what: "an expansions directory", len: bytes.len(), want });
         };
+        // Call parts are packed in row order. Check the end here in constant
+        // time and the preceding boundary of each row when it is accessed.
+        let end = if rows.is_empty() {
+            0
+        } else {
+            u32_at(rows, rows.len() - 8).checked_add(u32_at(rows, rows.len() - 4))
+                .ok_or(ExpansionRecordsError::TooBig { what: "a crate's call parts", bytes: usize::MAX })? as usize
+        };
+        if end != blob.len() {
+            return Err(ExpansionRecordsError::Short { what: "a crate's call parts", len: blob.len(), want: end });
+        }
         Ok(Directory {
             record_keys,
             rows,
@@ -926,13 +954,16 @@ impl<'s> Directory<'s> {
 
     /// Row `i`, in call-key order.
     pub fn entry_at(&self, i: usize) -> Result<Entry<'s>, ExpansionRecordsError> {
+        if i >= self.len() {
+            return Err(ExpansionRecordsError::Short { what: "expansion directory rows", len: self.len(), want: i.saturating_add(1) });
+        }
         let r = i * DIRECTORY_ROW;
         let call = self.call_at(i);
         let rec_idx = u32_at(self.rows, r + 32);
         if rec_idx >= self.records {
             return Err(ExpansionRecordsError::Range { call, start: rec_idx, len: 1 });
         }
-        let rk = usize::try_from(rec_idx).unwrap_or(usize::MAX / 32) * 32;
+        let rk = rec_idx as usize * 32; // open checked the entire key table
         let Some(rec_slice) = self.record_keys.get(rk..rk + 32) else {
             return Err(ExpansionRecordsError::Range { call, start: rec_idx, len: 1 });
         };
@@ -940,6 +971,15 @@ impl<'s> Directory<'s> {
         record.copy_from_slice(rec_slice);
         let (text_len, column_len) = (u32_at(self.rows, r + 36), u32_at(self.rows, r + 40));
         let (start, len) = (u32_at(self.rows, r + 44), u32_at(self.rows, r + 48));
+        let previous_end = if r == 0 { Some(0) } else {
+            u32_at(self.rows, r - 8).checked_add(u32_at(self.rows, r - 4))
+        };
+        if previous_end != Some(start) {
+            return Err(ExpansionRecordsError::Range { call, start, len });
+        }
+        if (len == 0) != (column_len == 0) {
+            return Err(ExpansionRecordsError::Origins { call, error: OriginsError::Head { what: "column length inconsistent with call part", word: column_len } });
+        }
         let range = (start as usize).checked_add(len as usize).filter(|end| *end <= self.blob.len()).map(|end| start as usize..end);
         let call_part = range.map(|range| &self.blob[range]).ok_or(ExpansionRecordsError::Range { call, start, len })?;
         Ok(Entry { call, record: ContentId(record), text_len, column_len, call_part })
@@ -976,6 +1016,28 @@ mod tests {
     use blaze_sim::{Config, Tape};
 
     use super::*;
+
+    #[test]
+    fn directory_requires_one_distinct_stored_key_per_payload() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let keys = [ContentId([1; 32]), ContentId([2; 32])];
+        let finish = |stored: &[ContentId]| {
+            let mut calls = GuardedVec::new_in(alloc);
+            let mut unique = GuardedVec::new_in(alloc);
+            for (text, key) in [("a", keys[0]), ("b", keys[1])] {
+                calls.push(Call { call: ItemKey(key), text, call_part: &[], column: &[], key });
+                unique.push((text, &[] as &[u8]));
+            }
+            let call_to_unique = GuardedVec::from_iter_in([0u32, 1], alloc);
+            Prepared { calls, unique, call_to_unique }.finish_directory(stored, alloc)
+        };
+        assert!(matches!(finish(&keys[..1]), Err(ExpansionRecordsError::Short { .. })));
+        assert!(matches!(finish(&[keys[0]; 2]), Err(ExpansionRecordsError::TwoValues { .. })));
+        let (bytes, _) = finish(&keys).expect("two distinct keys");
+        let directory = Directory::open(&bytes).expect("valid directory");
+        assert_eq!(directory.entry_at(1).expect("second row").record, keys[1]);
+        assert!(matches!(directory.entry_at(usize::MAX), Err(ExpansionRecordsError::Short { .. })));
+    }
 
     #[test]
     fn stretch_keeps_only_decoded_text_and_column() {

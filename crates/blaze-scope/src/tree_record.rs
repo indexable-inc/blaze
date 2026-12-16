@@ -118,8 +118,12 @@ impl Out<'_> {
         Ok(())
     }
 
-    fn opt(&mut self, v: Option<u32>) {
+    fn opt(&mut self, v: Option<u32>) -> Result<(), TreeRecordError> {
+        if v == Some(NONE) {
+            return Err(TreeRecordError::TooLong { what: "optional module index" });
+        }
         self.bytes.extend_from_slice(&v.unwrap_or(NONE).to_le_bytes());
+        Ok(())
     }
 
     fn flag(&mut self, v: bool) {
@@ -183,8 +187,8 @@ impl<'r> TreeRecord<'r> {
         out.u32(self.modules.len(), "modules")?;
         for m in self.modules.iter() {
             out.key(m.key);
-            out.opt(m.parent);
-            out.opt(m.item);
+            out.opt(m.parent)?;
+            out.opt(m.item)?;
             out.u32(m.exports as usize, "exports")?;
             out.u32(m.macros as usize, "macros")?;
             out.flag(m.no_implicit_prelude);
@@ -254,6 +258,9 @@ impl<'r> TreeRecord<'r> {
         }
         let crate_root = r.take(len).map_err(TreeRecordError::Short)?;
         let n = count(&mut r)?;
+        if n == 0 {
+            return Err(TreeRecordError::Malformed { what: "missing root module" });
+        }
         // Each module takes more than 32 bytes: a count past that is a short record, not memory.
         let mut modules: GuardedVec<'r, TreeModule<'r>> = GuardedVec::with_capacity_in(n.min(bytes.len() / 32), alloc);
         for at in 0..n {
@@ -270,6 +277,11 @@ impl<'r> TreeRecord<'r> {
             let named = flag(&mut r)?;
             let name = text(&mut r)?;
             let (file, dir, path_dir, path) = (text(&mut r)?, text(&mut r)?, text(&mut r)?, text(&mut r)?);
+            // Only a named child in its parent's file can carry an inline item
+            // index. The root is always the file itself.
+            if named != parent.is_some() || (item.is_some() && !parent.is_some_and(|p| modules[p as usize].file == file)) {
+                return Err(TreeRecordError::Malformed { what: "module location" });
+            }
             let has_file_attrs = flag(&mut r)?;
             let (cfg_ok, nip, mu) = (flag(&mut r)?, flag(&mut r)?, flag(&mut r)?);
             let n = count(&mut r)?;
@@ -333,6 +345,18 @@ impl<'r> TreeRecord<'r> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tree_requires_a_root_before_any_lookup() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let empty = TreeRecord {
+            modules: GuardedVec::new_in(alloc), enums: GuardedVec::new_in(alloc), tools: GuardedVec::new_in(alloc),
+            no_std: false, no_core: false, arbitrary_ints: false, recursion_limit: 128, crate_root: &[],
+        };
+        let bytes = empty.write(alloc).expect("encode malformed input");
+        assert_eq!(TreeRecord::read(&bytes, alloc), Err(TreeRecordError::Malformed { what: "missing root module" }));
+    }
 
     #[test]
     fn previous_version_4_is_rejected() {

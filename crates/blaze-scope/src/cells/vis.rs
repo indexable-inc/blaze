@@ -131,6 +131,8 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             WrittenVis::In(p) => {
                 let mut at = match p.kind {
                     PathKind::Crate => self.root,
+                    // A macro's `$crate` can only name an ancestor in its defining crate.
+                    PathKind::DollarCrate(key) if key == self.krate => self.root,
                     PathKind::SelfMod => self.normal(m),
                     PathKind::Super(n) => match self.up(m, n) {
                         Some(a) => a,

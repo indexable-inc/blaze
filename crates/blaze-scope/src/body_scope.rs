@@ -54,17 +54,17 @@ pub use view::{BodyScopeReadError, BodyScopeView, ImplAt, RoundTripDiff};
 pub use impl_table::{BlockScopesVerdict, BlocksTally, DifferentialError, ImplDiff, ImplHeaders, ImplRow, ModulesSide, OneLine, bodies_impl_table, impl_diff, inside_only, modules_impl_table, written_in_a_body};
 pub use world::{BodyWorld, RecordBodyWorld};
 
-/// The record's version: in its key and its bytes. 4: a block's declared names hold the names
-/// its `extern crate`s bind.
-pub const BODY_SCOPE_VERSION: u32 = 5;
+/// Version 6 stores each module's origin, the outermost blocks' textual cut and nested body marks.
+pub const BODY_SCOPE_VERSION: u32 = 6;
 
 const KEY_DOMAIN: &str = "blaze-scope body scope 1";
-const READS_DOMAIN: &str = "blaze-scope body scope reads 1";
+const READS_DOMAIN: &str = "blaze-scope body scope reads 2";
 const MAGIC: [u8; 4] = *b"BSCP";
 
 /// One block's module of the body: its scope, the names it declares, where it is.
 #[derive(Debug)]
 pub struct BlockRow<'a> {
+    pub origin: crate::blocks::ModuleOrigin,
     pub module: ItemKey,
     /// Its ordinal among the body's written blocks (the module doc); `None` for a module made
     /// inside a block, not by the body's own text (an expansion's module or block, or a block
@@ -121,6 +121,8 @@ pub struct BodyScope<'a> {
     pub locals: GuardedVec<'a, LocalHead<'a>>,
     /// The body's outermost block modules, sorted.
     pub outermost: GuardedVec<'a, ItemKey>,
+    /// Shared textual boundary of the outermost blocks in their enclosing module.
+    pub cut: Option<u32>,
     /// The whole solve: the tables, expansions and notes its items add (what the body's own
     /// check and the impl table read beside the rows).
     pub solved: BodySolved<'a>,
@@ -204,7 +206,7 @@ pub fn reads_digest_from_records(
     };
     h.update(&count(reads.modules.len()));
     for m in reads.modules.iter() {
-        h.update(&m.0.0);
+        h.update(&m.0.0).update(&[u8::from(names.anonymous(*m))]);
         match names.scope(*m) {
             Some(view) => {
                 let scope = with alloc = alloc { guard(ScopeBuilder::from(&view), alloc) };
@@ -250,7 +252,7 @@ pub fn reads_digest(c: &CrateNames<'_>, cut: Option<u32>, reads: &BodyReads<'_>,
     };
     h.update(&count(reads.modules.len()));
     for m in reads.modules.iter() {
-        h.update(&m.0.0);
+        h.update(&m.0.0).update(&[u8::from(c.anonymous(*m))]);
         match c.done.get(m) {
             Some(r) => {
                 let bytes = r.scope.0.write(alloc)?;
@@ -414,17 +416,22 @@ fn finish_body<'a>(
             let call_name = call.and_then(|k| solved.tables.calls.get(&k).map(|s| s.name));
             return Err(BodyScopeRefusal::ExportedFromExpansion { body: at, block: module, name: d.name, def: d.def, call, call_name });
         }
-        let made = solved.made.get(&module);
-        let mut declared: GuardedVec<'a, (Namespace, &'a str, Def)> = GuardedVec::new_in(alloc);
-        if let Some(m) = made {
-            for it in m.decls.0.items.iter() {
+        let made = solved.made.get(&module).ok_or(BodyScopeRefusal::Undecided {
+            body: at,
+            error: BodySolveError::HeldBodySource { body: at, why: "body scope missing its made module" },
+        })?;
+        let declared = {
+            let mut declared: GuardedVec<'a, (Namespace, &'a str, Def)> = GuardedVec::new_in(alloc);
+            for it in made.decls.0.items.iter() {
                 declared.push((it.ns, it.name, it.def));
                 if it.ns == Namespace::Types && it.def.kind != DefKind::Module {
                     locals.push(LocalHead { key: it.def.key, module, name: it.name });
                 }
             }
-            for ch in m.decls.0.mods.iter() {
-                declared.push((Namespace::Types, ch.name, Def::module(ch.module)));
+            for ch in made.decls.0.mods.iter() {
+                if !solved.made.get(&ch.module).is_some_and(|child| child.origin.is_block()) {
+                    declared.push((Namespace::Types, ch.name, Def::module(ch.module)));
+                }
             }
             // The Reference, "Extern crate declarations" [items.extern-crate.intro]: "The
             // external crate is then bound into the declaring scope as the given identifier in
@@ -434,7 +441,7 @@ fn finish_body<'a>(
             // crate self;` without `as` is no binding ([items.extern-crate.self]). The cells
             // bind every one they accept in the block's own scope; one they refuse fails the
             // solve before this (`Unwritten`), so a name the scope lacks is no binding here.
-            for ec in m.decls.0.extern_crates.iter() {
+            for ec in made.decls.0.extern_crates.iter() {
                 let name = match (ec.rename, ec.target) {
                     (Rename::To(name), _) | (Rename::Same, ExternTarget::Dep(name)) => name,
                     (Rename::Underscore, _) | (Rename::Same, ExternTarget::SelfCrate) => continue,
@@ -443,9 +450,10 @@ fn finish_body<'a>(
                     declared.push((Namespace::Types, name, bound.def));
                 }
             }
-        }
+            declared
+        };
         let ordinal = ordinals.binary_search_by_key(&module, |o| o.0).ok().and_then(|i| ordinals.get(i).map(|o| o.1));
-        blocks.push(BlockRow { module, ordinal, parent: made.and_then(|m| m.info.parent), declared, scope });
+        blocks.push(BlockRow { origin: made.origin, module, ordinal, parent: made.info.parent, declared, scope });
     }
     blocks.sort_unstable_by_key(|b| b.module);
     locals.sort_unstable();
@@ -460,7 +468,10 @@ fn finish_body<'a>(
         BodyHost::Records(records, cut) => reads_digest_from_records(&records.names, cut, &solved.reads, work.alloc()),
     }).map_err(|error| BodyScopeRefusal::Record { body: at, error })?;
     let outermost = core::mem::replace(&mut solved.outermost, GuardedVec::new_in(alloc));
-    let mut scope = BodyScope { key, reads, impl_rows: ContentId([0; 32]), blocks, impls, locals, outermost, solved };
+    let cut = match host {
+        BodyHost::Memory(_, cut) | BodyHost::Records(_, cut) => cut,
+    };
+    let mut scope = BodyScope { key, reads, impl_rows: ContentId([0; 32]), blocks, impls, locals, outermost, cut, solved };
     // File through the body's own blocks before digesting.
     scope.impl_rows = match host {
         BodyHost::Memory(c, _) => merged::body_rows(c, &scope, alloc)
@@ -493,9 +504,9 @@ fn block_ordinals<'a>(
 impl<'a> BodyScope<'a> {
     /// The record's bytes: one deterministic layout (every list sorted by key, integers little
     /// endian, each string and scope by its length): the magic, the version, the key, the read
-    /// list's digest, the impl rows' digest (version 3), the blocks (module, ordinal or `u32::MAX`, parent or zeros, the declared
+    /// list's digest, the impl rows' digest (version 3), the blocks (module, origin byte, ordinal or `u32::MAX`, parent or zeros, the declared
     /// names, the scope's own record bytes), the impls (key, module, header), the locals (key,
-    /// module, name), the outermost blocks.
+    /// module, name), the outermost blocks and their cut (`u32::MAX` for absent).
     pub fn write<'o>(&self, alloc: Alloc<'o>) -> Result<GuardedVec<'o, u8>, BuildError> {
         let mut out: GuardedVec<'o, u8> = GuardedVec::new_in(alloc);
         out.extend_from_slice(&MAGIC);
@@ -505,7 +516,14 @@ impl<'a> BodyScope<'a> {
         out.extend_from_slice(&self.impl_rows.0);
         out.extend_from_slice(&count(self.blocks.len()));
         for b in self.blocks.iter() {
+            if b.ordinal == Some(u32::MAX) {
+                return Err(BuildError::TooLarge { table: "BodyScope block ordinal" });
+            }
+            if b.ordinal.is_some() && !b.origin.is_block() {
+                return Err(BuildError::Disagrees { table: "BodyScope", what: "named module with block ordinal" });
+            }
             out.extend_from_slice(&b.module.0.0);
+            out.push(u8::from(b.origin.is_block()));
             out.extend_from_slice(&b.ordinal.unwrap_or(u32::MAX).to_le_bytes());
             out.extend_from_slice(&b.parent.map_or([0u8; 32], |p| p.0.0));
             out.extend_from_slice(&count(b.declared.len()));
@@ -538,6 +556,10 @@ impl<'a> BodyScope<'a> {
         for o in self.outermost.iter() {
             out.extend_from_slice(&o.0.0);
         }
+        if self.cut == Some(u32::MAX) {
+            return Err(BuildError::TooLarge { table: "BodyScope textual cut" });
+        }
+        out.extend_from_slice(&self.cut.unwrap_or(u32::MAX).to_le_bytes());
         Ok(out)
     }
 

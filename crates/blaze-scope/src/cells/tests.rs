@@ -82,6 +82,40 @@ fn two_globs_with_different_items_are_ambiguous_where_used() {
     assert!(matches!(outcome(&bad, root, 0), Outcome::Named(_)), "the control");
 }
 
+#[test]
+fn glob_ambiguity_keeps_the_same_visibility_in_both_orders() {
+    let mut w = World::new();
+    let root = w.root(1, Edition::E2021);
+    let a = w.module(root, "a", V::Pub);
+    let b = w.module(root, "b", V::Pub);
+    w.fun(a, "x", V::Pub);
+    w.fun(b, "x", V::Pub);
+    let left = w.module(root, "left", V::Pub);
+    let right = w.module(root, "right", V::Pub);
+    w.glob(left, "crate::a", V::Pub);
+    w.glob(left, "crate::b", V::Crate);
+    w.glob(right, "crate::b", V::Crate);
+    w.glob(right, "crate::a", V::Pub);
+    let mut cells = cells_of(&w, root, CellPlant::None);
+    let first = cells.ask(left, Namespace::Values, "x").expect("left");
+    assert!(matches!(first, Some(Value::Ambiguous(..))));
+    assert_eq!(first, cells.ask(right, Namespace::Values, "x").expect("right"));
+}
+
+#[test]
+fn an_unread_glob_may_conflict_with_a_known_glob() {
+    let mut w = World::new();
+    let root = w.root(1, Edition::E2021);
+    let a = w.module(root, "a", V::Pub);
+    w.fun(a, "x", V::Pub);
+    let b = w.module(root, "b", V::Pub);
+    w.decls.remove(&b);
+    w.glob(root, "crate::a", V::Pub);
+    w.glob(root, "crate::b", V::Pub);
+    let mut cells = cells_of(&w, root, CellPlant::None);
+    assert_eq!(cells.ask(root, Namespace::Values, "x").expect("unread glob"), Some(Value::Outside));
+}
+
 /// R3. RFC 1560, "Changes to the name resolution algorithm": imports are resolved by a work
 /// list "until fixed point"; globs that import each other are legal and bring what reaches the
 /// cycle from outside.
@@ -981,11 +1015,20 @@ fn the_macro_use_prelude_reads_the_dependencys_exports() {
     with alloc = Alloc::global() { w.cr(root).macro_use.push(crate::MacroUseCrate::all(dep)); };
     let call = w.call(root, "mac", crate::CallShape::FnLike);
     let nope = w.call(root, "nope", crate::CallShape::FnLike);
+    let isolated = w.module_with(root, "isolated", V::Priv, false, true);
+    let hidden = w.call(isolated, "mac", crate::CallShape::FnLike);
     let ok = with_dep(&w, root, dep, CellPlant::None);
     assert!(matches!(ok.call_outcome(call), Some(Outcome::Called(d)) if d.key == mac), "{:?}", ok.call_outcome(call));
     assert!(matches!(ok.call_outcome(nope), Some(Outcome::Failed(Unresolved::NotFound))), "{:?}", ok.call_outcome(nope));
+    assert_eq!(ok.call_outcome(hidden), Some(Outcome::Failed(Unresolved::NotFound)));
     let bad = with_dep(&w, root, dep, CellPlant::DepIsOutside);
     assert_eq!(bad.call_outcome(call), Some(Outcome::Outside), "the control DepIsOutside");
+    // Only the earlier dependency is held. The later one might shadow its macro.
+    let later = w.root(3, Edition::E2021);
+    w.dep(root, "later", later);
+    with alloc = Alloc::global() { w.cr(root).macro_use.push(crate::MacroUseCrate::all(later)); }
+    let partial = with_dep(&w, root, dep, CellPlant::None);
+    assert_eq!(partial.call_outcome(call), Some(Outcome::Outside));
 }
 
 /// An `extern crate` item binds its name in its module. The Reference, `items.extern-crate`:
@@ -1293,7 +1336,7 @@ fn written_errors(w: &World, root: ItemKey, plant: CellPlant) -> String {
         w.expanded.borrow_mut().insert(call);
     };
     c.run(w, &expand, &[]).expect("the core runs");
-    let ix = c.write_index(Alloc::global());
+    let ix = c.write_index(Alloc::global()).expect("textual cuts fit");
     let (scope, unknown) = with alloc = Alloc::global() { c.scope(&ix, root) }.expect("the root is written");
     assert_eq!(unknown, 0, "{:?}", scope.0.errors);
     format!("{:?}", scope.0.errors)
@@ -1351,7 +1394,7 @@ fn grouped_cuts_include_equal_positions_and_stop_at_a_missing_record() {
     let mut c = cells_of(&w, root, CellPlant::None);
     let places = [(root, 0), (root, 1), (root, 2), (root, 3), (root, 4), (call, 0), (call, 1), (child, 0), (child, 1)];
     let mut cuts = GuardedVec::new_in(Alloc::global());
-    c.textual_cuts(&places, &mut cuts);
+    c.textual_cuts(&places, &mut cuts).expect("textual cuts fit");
     // Expansions inherit the enclosing prefix, carried modules start their own.
     assert_eq!(
         &cuts[..],
@@ -1362,7 +1405,7 @@ fn grouped_cuts_include_equal_positions_and_stop_at_a_missing_record() {
     let m = c.by_key[&child];
     c.modules[m as usize].text = super::FragId::MAX;
     cuts.clear();
-    c.textual_cuts(&places, &mut cuts);
+    c.textual_cuts(&places, &mut cuts).expect("textual cuts fit");
     assert_eq!(&cuts[..], &[((root, 0), 0), ((root, 1), 1), ((root, 2), 2), ((call, 0), 1), ((call, 1), 2)]);
 }
 
@@ -1496,12 +1539,12 @@ fn a_2015_use_path_starts_at_the_crate_root() {
     // `task_info`'s scope (names-G1: an error at the item, never a refused load).
     let alloc = blaze_own::testing::heap().alloc();
     let good = with_dep(&w, root, dep, CellPlant::None);
-    let gix = good.write_index(alloc);
+    let gix = good.write_index(alloc).expect("textual cuts fit");
     let (gscope, _) = with alloc = alloc { good.scope(&gix, ti) }.expect("`task_info` is written");
     let gscope = &gscope.0;
     assert!(!gscope.errors.iter().any(|e| matches!(e, blaze_surface::ScopeError::RestrictedNotAncestor { .. })), "`pub(in task_info)`: {:?}", gscope.errors);
     let bad = with_dep(&w, root, dep, CellPlant::Use2015Lexical);
-    let ix = bad.write_index(alloc);
+    let ix = bad.write_index(alloc).expect("textual cuts fit");
     let (scope, _) = with alloc = alloc { bad.scope(&ix, ti) }.expect("`task_info` is written");
     let scope = &scope.0;
     assert!(
@@ -1854,7 +1897,7 @@ fn written_scope(w: &World, root: ItemKey, m: ItemKey, plant: CellPlant, backwar
         w.expanded.borrow_mut().insert(call);
     };
     c.run(w, &expand, &[]).expect("the core runs");
-    let ix = c.write_index(Alloc::global());
+    let ix = c.write_index(Alloc::global()).expect("textual cuts fit");
     let (scope, unknown) = with alloc = Alloc::global() { c.scope(&ix, m) }.expect("the module is written");
     assert_eq!(unknown, 0, "{:?}", scope.0.errors);
     scope
@@ -1977,7 +2020,7 @@ fn a_blocks_call_reads_its_modules_named_import_before_the_prelude() {
         if renamed {
             w.use_as(root, "e::other", "format", V::Priv);
         }
-        let block = w.module(root, "__blaze_block_0", V::Priv);
+        let block = w.block(root, "__blaze_block_0");
         w.glob(block, "super", V::Priv);
         let call = w.call(block, "format", crate::CallShape::FnLike);
         (w, root, dep, call, format, other)
@@ -2094,7 +2137,7 @@ fn a_blocks_call_with_unrelated_glob_reads_its_modules_named_import_before_the_p
         w.item(unrelated, "Something", Namespace::Types, crate::DefKind::Other, V::Pub);
         w.item(unrelated, "assert_eq", Namespace::Macros, crate::DefKind::Macro(crate::MacroShapes::FN_LIKE), V::Priv);
 
-        let block = w.module(root, "__blaze_block_0", V::Priv);
+        let block = w.block(root, "__blaze_block_0");
         w.glob(block, "super", V::Priv);
         w.glob(block, "crate::unrelated", V::Priv);
         let call = w.call(block, "assert_eq", crate::CallShape::FnLike);
@@ -2117,7 +2160,7 @@ fn a_blocks_call_with_unrelated_glob_reads_its_modules_named_import_before_the_p
         w.use_as(root, "e::pretty_assert_eq", "assert_eq", V::Priv);
         w.item(root, "MyEnum", Namespace::Types, crate::DefKind::Enum, V::Pub);
 
-        let block = w.module(root, "__blaze_block_0", V::Priv);
+        let block = w.block(root, "__blaze_block_0");
         w.glob(block, "super", V::Priv);
         w.glob(block, "crate::MyEnum", V::Priv);
         let call = w.call(block, "assert_eq", crate::CallShape::FnLike);
@@ -2141,7 +2184,7 @@ fn a_blocks_call_with_unrelated_glob_reads_its_modules_named_import_before_the_p
         let bar = w.module(root, "bar", V::Pub);
         w.use_as(bar, "e::pretty_assert_eq", "assert_eq", V::Pub);
 
-        let block = w.module(root, "__blaze_block_0", V::Priv);
+        let block = w.block(root, "__blaze_block_0");
         w.glob(block, "super", V::Priv);
         w.glob(block, "crate::bar", V::Priv);
         let call = w.call(block, "assert_eq", crate::CallShape::FnLike);

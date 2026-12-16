@@ -37,6 +37,7 @@ use blaze_expand::{
     Call, CallKind, CallSite, Delim, Eager, ExpandCx, ExpandError, Expanded, Failed, Inside, LexError, LitKind, NestedKind, ReadAnswer,
     ReadKind, StreamError, TokenKind, TokenStream, attr_literal, call_key, expand, lex, write_token, write_tokens,
 };
+use blaze_hash::HashSet;
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
 use blaze_own::cap::String;
 use blaze_own::{Alloc, Bump};
@@ -74,13 +75,28 @@ pub struct ValueSite<'t> {
     pub tokens: CallTokens<'t>,
 }
 
-/// Whether an attribute value as written (`expr` after the `=`) is a macro call: a `!` before
-/// any `"` (`"a!b"` is a string, `concat!("a")` a call). The lowering's rule
-/// (`crate::task::attr_string`), said once here for the readers of [`ValueRow`]s.
+/// Recognize a macro path, bang and opening delimiter. Lowering and readers of
+/// [`ValueRow`]s must agree even when a comment contains quotes or bangs.
+/// [`one_call`] checks the complete invocation once the tokens are available.
 pub fn is_call(expr: &str) -> bool {
-    match (expr.find('!'), expr.find('"')) {
-        (Some(bang), quote) => quote.is_none_or(|q| bang < q),
-        (None, _) => false,
+    use crate::task::skip_attr_trivia;
+    let expr = skip_attr_trivia(expr);
+    let mut rest = expr.strip_prefix("::").unwrap_or(expr);
+    loop {
+        let start = skip_attr_trivia(rest);
+        let dollar = start.strip_prefix('$');
+        let segment = dollar.map_or(start, skip_attr_trivia);
+        let end = segment.find(|c: char| c.is_whitespace() || matches!(c, '/' | ':' | '!')).unwrap_or(segment.len());
+        let (word, tail) = segment.split_at(end);
+        if (dollar.is_some() && word != "crate") || blaze_expand::meta_list_ident(word).is_none() {
+            return false;
+        }
+        let tail = skip_attr_trivia(tail);
+        if let Some(next) = tail.strip_prefix("::") {
+            rest = next;
+        } else {
+            return tail.strip_prefix('!').is_some_and(|after| skip_attr_trivia(after).starts_with(['(', '[', '{']));
+        }
     }
 }
 
@@ -170,7 +186,7 @@ impl fmt::Display for ValueRefused<'_> {
 
 /// What a value read: a macro's source (its digest, `crate::asked::macro_digest`), or a fact of
 /// the host (an `env!` variable, as blaze-expand records it).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum ValueRead<'a> {
     Macro { def: ItemKey, digest: ContentId },
     Host { kind: ReadKind, subject: &'a str, answer: ReadAnswer },
@@ -264,7 +280,8 @@ pub(crate) fn value_rows<'a, C: ExpandCx>(
 
 /// One site's row.
 fn value_of<'a, C: ExpandCx>(own: &CrateNames<'a>, built: &Built<'_, 'a>, cuts: &[((ItemKey, u32), u32)], cx: &C, site: ValueSite<'a>, alloc: Bump<'a>) -> ValueRow<'a> {
-    let Some(cut) = cuts.binary_search_by_key(&site.place, |c| c.0).ok().map(|i| cuts[i].1) else {
+    let cut = cuts.binary_search_by_key(&site.place, |c| c.0).ok().map(|i| cuts[i].1);
+    let Some(cut) = cut.filter(|&len| own.done.get(&site.module).is_some_and(|m| len as usize <= m.scope.0.textual.len())) else {
         let why = ValueRefused { item: site.item, attr: site.attr, why: ValueWhy::NoCut, form: site.value };
         return ValueRow { item: site.item, attr: site.attr, value: Err(why), reads: &[] };
     };
@@ -276,6 +293,7 @@ fn value_of<'a, C: ExpandCx>(own: &CrateNames<'a>, built: &Built<'_, 'a>, cuts: 
         item: site.item,
         attr: site.attr,
         reads: GuardedVec::new_in(alloc.alloc()),
+        seen: HashSet::new_in(alloc.alloc()),
         form: site.value,
     };
     let value = driver.value(site);
@@ -411,12 +429,23 @@ impl<'w, 'a> ScopeRead<'w, &'a str> for ValueScope<'w, 'a> {
             // The site's own module: the definitions before the item (the Reference, "Macros
             // By Example", "Textual scope": a `macro_rules!` is in scope after it is defined).
             (ValueScope::Own { scope, cut: Some(cut) }, None) => {
-                let end = (cut as usize).min(scope.textual.len());
-                scope.textual[..end].iter().rev().find(|d| d.name == name).map(|d| (d.def, d.shapes))
+                scope.textual_prefix(cut, name).flatten()
             }
             (ValueScope::Own { scope, .. }, child) => <&'w ScopeBuilder<&'a str> as ScopeRead<'w, &'a str>>::textual(scope, child, name),
             // A walk never enters a dependency's textual scope.
             (ValueScope::Dep { .. }, _) => None,
+        }
+    }
+
+    fn textual_prefix(self, len: u32, name: &'a str) -> Option<Option<(ItemKey, MacroShapes)>> {
+        match self {
+            ValueScope::Own { scope, cut } => {
+                if cut.is_some_and(|limit| len > limit) {
+                    return None;
+                }
+                scope.textual_prefix(len, name)
+            }
+            ValueScope::Dep { .. } => None,
         }
     }
 
@@ -569,6 +598,7 @@ struct Driver<'q, 'r, 'a, C> {
     item: ItemKey,
     attr: &'static str,
     reads: GuardedVec<'a, ValueRead<'a>>,
+    seen: HashSet<ValueRead<'a>, Alloc<'a>>,
     /// The last form reached, rendered.
     form: &'a str,
 }
@@ -888,7 +918,7 @@ impl<'q, 'r, 'a, C: ExpandCx> Driver<'q, 'r, 'a, C> {
 
     /// `read` noted once, in the order first read.
     fn read(&mut self, read: ValueRead<'a>) {
-        if !self.reads.contains(&read) {
+        if self.seen.insert(read) {
             self.reads.push(read);
         }
     }
@@ -906,6 +936,23 @@ mod tests {
     use crate::task::Serial;
 
     const ROOT: &str = "/ring/src/lib.rs";
+
+    #[test]
+    fn lowering_and_symbol_readers_agree_on_calls() {
+        for (expr, call) in [
+            (r#"/* ! */ "plain""#, false),
+            (r##"r#"a!b"#"##, false),
+            (r#"/* " */ ::m::r#name /* " */ ! { "symbol" }"#, true),
+            ("$ crate :: prefix ! // comment\n []", true),
+            ("!false", false),
+        ] {
+            assert_eq!(is_call(expr), call, "{expr}");
+            let attr = std::format!("/* lead */ link_name /* = */ = {expr}");
+            assert_eq!(crate::task::attr_string(&attr).1.is_some(), call, "{expr}");
+        }
+        assert_eq!(crate::task::attr_string(r#"path = /* ! */ "a.rs""#).0, Some("a.rs"));
+        assert_eq!(crate::task::attr_string(r#"path = f("a.rs")"#), (None, None));
+    }
 
     /// One crate, `ring`, its root `text`, its package at `version`.
     struct OneCrate {
