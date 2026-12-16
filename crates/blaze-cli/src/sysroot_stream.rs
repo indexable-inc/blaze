@@ -61,7 +61,7 @@ use crate::CliError;
 use crate::engine_check::global;
 use crate::graph::TargetTriple;
 use crate::store::plain_place::StoreAlloc;
-use crate::store::roots::{RootError, RootName, keep_toolchain, toolchain_keys};
+use crate::store::roots::{RootError, RootName, toolchain_keys};
 use crate::store::{HomeRoot, open_for_command};
 
 /// Default public R2 base URL serving `sysroot/<pin>/sysroot-<target>.bzex01` bundles.
@@ -419,16 +419,15 @@ fn shelf_file_verified_on_disk(dir: &Path, toolchain: ToolchainId, file_id: &[u8
     Ok(true)
 }
 
-/// Checks whether a `BZEX01` segment (identified by its canonical extent ID) is
-/// completely live in `lent` (and `shelf_dir` for any embedded shelf files), returning the keys
-/// that must be pinned under `tool.<toolchain>` when skipping its download via HTTP `Range:`.
+/// Recover a segment's members only while its records, pointers and shelf files
+/// are live. A live pointer says nothing about bundle membership of its target.
 #[cfg(any(feature = "fetch", test))]
-fn local_segment_cached_keys<D: Driver>(
+fn local_segment_cached_members<D: Driver>(
     lent: &Lent<D, StoreAlloc>,
     toolchain: ToolchainId,
     seg_digest: &ExtentId,
     shelf_dir: Option<&Path>,
-) -> Result<Option<std::vec::Vec<CasKey>>, SysrootError> {
+) -> Result<Option<SegmentMembers>, SysrootError> {
     let root = RootName::toolchain(toolchain);
     let read_error = |why| SysrootError::WalkStore { root, why };
     let receipt_key = segment_membership_key(seg_digest);
@@ -438,12 +437,14 @@ fn local_segment_cached_keys<D: Driver>(
     if rec.tag != ReservedTag::Drive.tag() {
         return Err(SysrootError::GlobalShard("wrong segment receipt tag"));
     }
-    let (mut cas_keys, pointers, shelf_ids) = decode_segment_membership(seg_digest, rec.bytes)
+    let (cas_keys, pointers, shelf_ids) = decode_segment_membership(seg_digest, rec.bytes)
         .ok_or_else(|| SysrootError::GlobalShard("malformed segment receipt"))?;
-    for key in &cas_keys {
-        if lent.tag_of(key).map_err(read_error)?.is_none() {
+    let mut records = std::vec::Vec::with_capacity(cas_keys.len());
+    for key in cas_keys {
+        let Some(tag) = lent.tag_of(&key).map_err(read_error)? else {
             return Ok(None);
-        }
+        };
+        records.push((key, tag));
     }
     for (ptr_key, tgt_key) in &pointers {
         let pointed = match lent.pointed(ReservedTag::Code.tag(), ptr_key) {
@@ -455,8 +456,6 @@ fn local_segment_cached_keys<D: Driver>(
         if pointed != Some(*tgt_key) {
             return Ok(None);
         }
-        cas_keys.push(*ptr_key);
-        cas_keys.push(*tgt_key);
     }
     if let Some(dir) = shelf_dir {
         for file_id in &shelf_ids {
@@ -465,8 +464,7 @@ fn local_segment_cached_keys<D: Driver>(
             }
         }
     }
-    cas_keys.push(receipt_key);
-    Ok(Some(cas_keys))
+    Ok(Some(SegmentMembers { records, pointers, receipt: Some(receipt_key) }))
 }
 
 #[cfg(any(feature = "fetch", test))]
@@ -1461,7 +1459,111 @@ fn verify_range_segments_parallel(
     })
 }
 
-/// Metadata passed to [`commit_verified_sysroot`] summarizing transfer accounting and cached keys.
+/// Only ordinary code records can satisfy a pointer edge, regardless of cache state.
+struct SegmentMembers {
+    records: std::vec::Vec<(CasKey, Tag)>,
+    pointers: std::vec::Vec<(CasKey, CasKey)>,
+    receipt: Option<CasKey>,
+}
+
+mod closed_bundle {
+    use super::{CasKey, Driver, Lent, ReservedTag, SegmentMembers, StoreAlloc, SysrootError, ToolchainId};
+    use crate::store::roots::keep_toolchain;
+
+    pub(super) struct ClosedBundle {
+        pin_keys: std::vec::Vec<CasKey>,
+        fresh_pointers: std::vec::Vec<(CasKey, CasKey)>,
+    }
+
+    impl ClosedBundle {
+        pub(super) fn verify(
+            cached_segments: &[SegmentMembers],
+            fresh_segments: &[SegmentMembers],
+            bundle_receipt: Option<CasKey>,
+        ) -> Result<Self, SysrootError> {
+            let segments = || cached_segments.iter().chain(fresh_segments);
+            let mut tagged_records: std::vec::Vec<_> =
+                segments().flat_map(|seg| seg.records.iter().copied()).collect();
+            tagged_records.sort_unstable();
+            tagged_records.dedup();
+            if tagged_records.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+                return Err(SysrootError::GlobalShard("conflicting tags for sysroot bundle record"));
+            }
+            if tagged_records.iter().any(|&(_, tag)| tag == ReservedTag::Pointer.tag()) {
+                return Err(SysrootError::GlobalShard("pointer tag in sysroot ordinary records"));
+            }
+            let ordinary_records: std::vec::Vec<_> =
+                tagged_records.iter().map(|&(key, _)| key).collect();
+            let code_records: std::vec::Vec<_> = tagged_records
+                .iter()
+                .filter_map(|&(key, tag)| (tag == ReservedTag::Code.tag()).then_some(key))
+                .collect();
+
+            let edges = || segments().flat_map(|seg| &seg.pointers);
+            let mut names: std::vec::Vec<_> = edges().map(|&(name, _)| name).collect();
+            names.sort_unstable();
+            if names.windows(2).any(|pair| pair[0] == pair[1])
+                || names.iter().any(|name| ordinary_records.binary_search(name).is_ok())
+            {
+                return Err(SysrootError::GlobalShard("duplicate sysroot code pointer"));
+            }
+            for (_, target) in edges() {
+                if code_records.binary_search(target).is_err() {
+                    return Err(SysrootError::GlobalShard("code pointer target is outside the sysroot bundle"));
+                }
+            }
+
+            let mut receipts: std::vec::Vec<_> =
+                segments().filter_map(|seg| seg.receipt).chain(bundle_receipt).collect();
+            receipts.sort_unstable();
+            receipts.dedup();
+            if receipts.iter().any(|key| {
+                ordinary_records.binary_search(key).is_ok() || names.binary_search(key).is_ok()
+            }) {
+                return Err(SysrootError::GlobalShard("sysroot receipt key collides with bundle record or pointer"));
+            }
+
+            // Widen membership to the GC pin set only after checking every edge.
+            let mut pin_keys = ordinary_records;
+            pin_keys.extend(names);
+            pin_keys.extend(receipts);
+            pin_keys.sort_unstable();
+            pin_keys.dedup();
+            let fresh_pointers = fresh_segments.iter().flat_map(|seg| seg.pointers.iter().copied()).collect();
+            Ok(Self { pin_keys, fresh_pointers })
+        }
+
+        pub(super) fn is_empty(&self) -> bool {
+            self.pin_keys.is_empty()
+        }
+
+        pub(super) fn pin_count(&self) -> usize {
+            self.pin_keys.len()
+        }
+
+        pub(super) fn install_pointers<D: Driver>(&self, lent: &Lent<D, StoreAlloc>) -> Result<(), SysrootError> {
+            for (name, target) in &self.fresh_pointers {
+                lent.point(ReservedTag::Code.tag(), name, target).map_err(SysrootError::StorePut)?;
+            }
+            Ok(())
+        }
+
+        pub(super) fn publish_toolchain_root<D: Driver>(
+            &self,
+            lent: &Lent<D, StoreAlloc>,
+            toolchain: ToolchainId,
+        ) -> Result<(), SysrootError> {
+            let _root = keep_toolchain(lent, toolchain, &self.pin_keys, &[])
+                .map_err(SysrootError::StoreRoot)?
+                .ok_or_else(|| SysrootError::GlobalShard("missing toolchain root for installed records"))?;
+            Ok(())
+        }
+    }
+}
+
+use closed_bundle::ClosedBundle;
+
+/// Metadata passed to [`commit_verified_sysroot`] summarizing transfer accounting and membership.
 struct CommitSummary {
     header: StoreBundleHeader,
     wire_bytes: u64,
@@ -1469,7 +1571,7 @@ struct CommitSummary {
     segments_fetched: u32,
     segments_cached: u32,
     verified_bundle_receipt: Option<[u8; 32]>,
-    cached_pin_keys: Vec<CasKey>,
+    cached_segments: std::vec::Vec<SegmentMembers>,
     batches: Vec<VerifiedSegmentBatch>,
 }
 
@@ -1534,8 +1636,8 @@ fn commit_verified_sysroot<D: Driver>(
     policy: ShardPolicy<'_>,
 ) -> Result<FetchReport, SysrootError> {
     policy.check()?;
-    let mut installed_keys = std::vec::Vec::new();
-    let mut pointers: std::vec::Vec<(CasKey, CasKey)> = std::vec::Vec::new();
+    let mut fresh_segments = std::vec::Vec::with_capacity(summary.batches.len());
+    let mut fresh_puts: std::vec::Vec<(CasKey, Tag, &[u8])> = std::vec::Vec::new();
     let mut shelf_blobs: std::vec::Vec<([u8; 32], &[u8])> = std::vec::Vec::new();
     let mut segment_receipts: std::vec::Vec<(CasKey, std::vec::Vec<u8>)> =
         std::vec::Vec::with_capacity(summary.batches.len());
@@ -1543,26 +1645,37 @@ fn commit_verified_sysroot<D: Driver>(
     // A range pull can fetch a shard while the segment with its directory is
     // already local, or vice versa. Only receipts for this bundle count.
     let mut shards = ShardRecords::default();
-    // Lent::point deliberately permits retargeting. A portable bundle must
-    // instead give each pointer one meaning across cached and fresh segments.
-    let mut pointer_names = std::collections::BTreeSet::new();
     let root = RootName::toolchain(toolchain);
-    for key in &summary.cached_pin_keys {
-        match lent.get(key) {
-            Ok(Some(held)) => shards.observe(key.0, held.tag, held.bytes)?,
-            Err(LentError::PointerTag { .. }) => {
-                if !pointer_names.insert(*key) {
-                    return Err(SysrootError::GlobalShard("duplicate cached sysroot code pointer"));
-                }
+    let read_error = |why| SysrootError::WalkStore { root, why };
+    for seg in &summary.cached_segments {
+        for &(key, tag) in &seg.records {
+            let held = lent.get(&key).map_err(read_error)?
+                .ok_or(SysrootError::WalkMissing { root, key })?;
+            if held.tag != tag {
+                return Err(SysrootError::GlobalShard("cached sysroot record tag changed"));
             }
-            Ok(None) => return Err(SysrootError::WalkMissing { root, key: *key }),
-            Err(why) => return Err(SysrootError::WalkStore { root, why }),
+            if is_segment_membership_record(key, held.tag, held.bytes)
+                || is_bundle_sha256_record(key, held.tag, held.bytes)
+            {
+                return Err(SysrootError::GlobalShard("cached sysroot record is a local receipt"));
+            }
+            shards.observe(key.0, held.tag, held.bytes)?;
+        }
+        for (name, target) in &seg.pointers {
+            if lent.pointed(ReservedTag::Code.tag(), name).map_err(read_error)? != Some(*target) {
+                return Err(SysrootError::GlobalShard("cached sysroot code pointer changed"));
+            }
+        }
+        if let Some(key) = seg.receipt {
+            if lent.tag_of(&key).map_err(read_error)? != Some(ReservedTag::Drive.tag()) {
+                return Err(SysrootError::GlobalShard("missing or mistagged cached segment receipt"));
+            }
         }
     }
 
-    // Stage ordinary records privately. No root is published until the entire
-    // directory and every record it references have been verified.
+    // Parse fresh batches purely first so closure rejection writes zero records.
     for batch in &summary.batches {
+        let mut seg_records = std::vec::Vec::with_capacity(batch.records.len());
         let mut seg_cas_keys = std::vec::Vec::with_capacity(batch.records.len());
         let mut seg_pointers: std::vec::Vec<(CasKey, CasKey)> = std::vec::Vec::new();
         let mut seg_shelf_ids = std::vec::Vec::new();
@@ -1603,43 +1716,49 @@ fn commit_verified_sysroot<D: Driver>(
                 && rec.payload.len() == 70
                 && rec.payload[0..6] == PTR_RECORD_MAGIC
             {
-                let mut ptr_raw = [0u8; 32];
-                let mut tgt_raw = [0u8; 32];
-                ptr_raw.copy_from_slice(&rec.payload[6..38]);
-                tgt_raw.copy_from_slice(&rec.payload[38..70]);
-                if rec.key == pointer_record_key(&ptr_raw) {
-                    let ptr_key = CasKey(ContentId(ptr_raw));
-                    let tgt_key = CasKey(ContentId(tgt_raw));
-                    if !pointer_names.insert(ptr_key) {
-                        return Err(SysrootError::GlobalShard("duplicate sysroot code pointer"));
-                    }
-                    pointers.push((ptr_key, tgt_key));
-                    seg_pointers.push((ptr_key, tgt_key));
+                let ptr_key = key_of(&rec.payload[6..38]);
+                if rec.key == pointer_record_key(&ptr_key.0.0) {
+                    seg_pointers.push((ptr_key, key_of(&rec.payload[38..70])));
                     continue;
                 }
             }
-            // Always file fetched sysroot records under `Namespace::LOCAL`: never admit fetched
-            // network bytes into `Namespace::PUBLIC` even on a `publish`-featured binary.
-            lent.put(&cas_key, Namespace::LOCAL, rec.tag, &rec.payload)
-                .map_err(SysrootError::StorePut)?;
-            installed_keys.push(cas_key);
+            fresh_puts.push((cas_key, rec.tag, rec.payload.as_slice()));
+            seg_records.push((cas_key, rec.tag));
             seg_cas_keys.push(cas_key);
         }
+        seg_records.sort_unstable();
+        seg_records.dedup();
         seg_cas_keys.sort_unstable();
         seg_cas_keys.dedup();
         seg_pointers.sort_unstable();
-        seg_pointers.dedup();
         seg_shelf_ids.sort_unstable();
         seg_shelf_ids.dedup();
-        if !seg_cas_keys.is_empty() || !seg_pointers.is_empty() || !seg_shelf_ids.is_empty() {
+        let receipt = if !seg_cas_keys.is_empty() || !seg_pointers.is_empty() || !seg_shelf_ids.is_empty() {
             let receipt_key = segment_membership_key(&batch.extent);
             let receipt_bytes = encode_segment_membership(batch.extent, &seg_cas_keys, &seg_pointers, &seg_shelf_ids)?;
             segment_receipts.push((receipt_key, receipt_bytes));
-        }
+            Some(receipt_key)
+        } else {
+            None
+        };
+        fresh_segments.push(SegmentMembers { records: seg_records, pointers: seg_pointers, receipt });
     }
 
-    installed_keys.extend_from_slice(&summary.cached_pin_keys);
-    // Validate the graph before installing pointers, writing receipts or
+    let bundle_receipt = summary.verified_bundle_receipt.map(|_| bundle_sha256_key(&summary.header.digest));
+    let closed = ClosedBundle::verify(&summary.cached_segments, &fresh_segments, bundle_receipt)?;
+    if closed.is_empty() && shelf_blobs.is_empty() {
+        return Err(SysrootError::EmptyBundle);
+    }
+
+    // Stage ordinary records privately only after bundle closure has been proved.
+    // Always file fetched sysroot records under `Namespace::LOCAL`: never admit fetched
+    // network bytes into `Namespace::PUBLIC` even on a `publish`-featured binary.
+    for (cas_key, tag, payload) in fresh_puts {
+        lent.put(&cas_key, Namespace::LOCAL, tag, payload)
+            .map_err(SysrootError::StorePut)?;
+    }
+
+    // Validate the shard graph before installing pointers, writing receipts or
     // touching the shelf. A locally generated receipt cannot supply a shard.
     let imported = match shards.directory {
         Some(bytes) => {
@@ -1651,36 +1770,18 @@ fn commit_verified_sysroot<D: Driver>(
         None => return Err(SysrootError::GlobalShard("missing directory for toolchain shards")),
     };
 
-    installed_keys.sort_unstable();
-    for (_, target) in &pointers {
-        if installed_keys.binary_search(target).is_err() {
-            return Err(SysrootError::GlobalShard("code pointer target is outside the sysroot bundle"));
-        }
-    }
-    for (ptr_key, tgt_key) in pointers {
-        lent.point(ReservedTag::Code.tag(), &ptr_key, &tgt_key)
-            .map_err(SysrootError::StorePut)?;
-        installed_keys.push(ptr_key);
-    }
-
+    closed.install_pointers(lent)?;
     for (receipt_key, receipt_bytes) in &segment_receipts {
         lent.put(receipt_key, Namespace::LOCAL, ReservedTag::Drive.tag(), receipt_bytes)
             .map_err(SysrootError::StorePut)?;
-        installed_keys.push(*receipt_key);
     }
 
-    if let Some(sha) = summary.verified_bundle_receipt {
-        let sha_key = bundle_sha256_key(&summary.header.digest);
+    if let (Some(sha_key), Some(sha)) = (bundle_receipt, summary.verified_bundle_receipt) {
         let mut sha_payload = [0u8; 64];
         sha_payload[0..32].copy_from_slice(&summary.header.digest.0);
         sha_payload[32..64].copy_from_slice(&sha);
         lent.put(&sha_key, Namespace::LOCAL, ReservedTag::Drive.tag(), &sha_payload)
             .map_err(SysrootError::StorePut)?;
-        installed_keys.push(sha_key);
-    }
-
-    if installed_keys.is_empty() && shelf_blobs.is_empty() {
-        return Err(SysrootError::EmptyBundle);
     }
 
     let mut shelf_files_installed = 0usize;
@@ -1724,18 +1825,14 @@ fn commit_verified_sysroot<D: Driver>(
         }
     }
 
-    if !installed_keys.is_empty() {
+    if !closed.is_empty() {
         // A sysroot stream cannot replace signed selections, even on a CAS miss.
         if let (ShardPolicy::Bundled, Some(directory)) = (policy, imported) {
             directory.publish(lent).map_err(SysrootError::GlobalShard)?;
         }
-        installed_keys.sort_unstable();
-        installed_keys.dedup();
-        let _root = keep_toolchain(lent, toolchain, &installed_keys, &[])
-            .map_err(SysrootError::StoreRoot)?
-            .ok_or_else(|| SysrootError::GlobalShard("missing toolchain root for installed records"))?;
+        closed.publish_toolchain_root(lent, toolchain)?;
     }
-    if !installed_keys.is_empty() || lent.has_pending_roots() {
+    if !closed.is_empty() || lent.has_pending_roots() {
         policy.check()?;
         lent.commit().map_err(SysrootError::StoreCommit)?;
     }
@@ -1743,7 +1840,7 @@ fn commit_verified_sysroot<D: Driver>(
     Ok(FetchReport {
         imported_shards: if matches!(policy, ShardPolicy::Bundled) { shards.directory.map(global::transport_key) } else { None },
         header: summary.header,
-        records_installed: installed_keys.len(),
+        records_installed: closed.pin_count(),
         shelf_files_installed,
         wire_bytes: summary.wire_bytes,
         bytes_saved_via_range: summary.bytes_saved_via_range,
@@ -1813,7 +1910,7 @@ fn stage_sysroot_file(
         segments_fetched,
         segments_cached: 0,
         verified_bundle_receipt: Some(actual_sha),
-        cached_pin_keys: Vec::new(),
+        cached_segments: Vec::new(),
         batches,
     })
 }
@@ -1866,8 +1963,7 @@ fn parse_content_range(value: &str) -> Option<ParsedContentRange> {
 }
 
 /// Plans missing segments against `lent` + `shelf_dir` using [`plan_missing_segment_ranges`],
-/// also collecting local `CasKey`s of every cached segment so they are pinned under
-/// `tool.<toolchain>` in the final atomic commit.
+/// preserving cached segment membership for bundle-wide verification at commit.
 #[cfg(any(feature = "fetch", test))]
 fn plan_missing_against_store<D: Driver>(
     lent: &Lent<D, StoreAlloc>,
@@ -1875,16 +1971,16 @@ fn plan_missing_against_store<D: Driver>(
     shelf_dir: Option<&Path>,
     prefix: &BundlePrefix<SharedAlloc<'static>>,
     shared: SharedAlloc<'static>,
-) -> Result<(RangePullPlan<SharedAlloc<'static>>, std::vec::Vec<CasKey>), SysrootError> {
-    let mut cached_pin_keys = std::vec::Vec::new();
+) -> Result<(RangePullPlan<SharedAlloc<'static>>, std::vec::Vec<SegmentMembers>), SysrootError> {
+    let mut cached_segments = std::vec::Vec::new();
     // Resolve fallible probes before the planner's infallible lookup. The
     // checked prefix assigns each entry its position in the directory.
     let mut cached = OwnVec::with_capacity_in(prefix.entries.len(), shared);
     for entry in prefix.entries.as_slice() {
-        let keys = local_segment_cached_keys(lent, toolchain, &entry.extent.id, shelf_dir)?;
-        cached.push(keys.is_some());
-        if let Some(keys) = keys {
-            cached_pin_keys.extend_from_slice(&keys);
+        let members = local_segment_cached_members(lent, toolchain, &entry.extent.id, shelf_dir)?;
+        cached.push(members.is_some());
+        if let Some(members) = members {
+            cached_segments.push(members);
         }
     }
     let plan = plan_missing_segment_ranges(
@@ -1894,7 +1990,7 @@ fn plan_missing_against_store<D: Driver>(
         shared,
     )
     .map_err(SysrootError::Bundle)?;
-    Ok((plan, cached_pin_keys))
+    Ok((plan, cached_segments))
 }
 
 #[cfg(any(feature = "fetch", test))]
@@ -1979,7 +2075,7 @@ where
             segments_fetched,
             segments_cached: 0,
             verified_bundle_receipt: Some(actual_sha),
-            cached_pin_keys: Vec::new(),
+            cached_segments: Vec::new(),
             batches,
         })
     };
@@ -2056,7 +2152,7 @@ where
         }));
     }
 
-    let (plan, cached_pin_keys) = plan_missing_against_store(lent, toolchain, shelf_dir, &prefix, shared)?;
+    let (plan, cached_segments) = plan_missing_against_store(lent, toolchain, shelf_dir, &prefix, shared)?;
 
     // The verified graph root already pins every raw extent. Only an additional
     // wire SHA-256 pin needs a receipt for a previously verified complete stream.
@@ -2076,7 +2172,7 @@ where
             segments_fetched: 0,
             segments_cached: plan.cached_segments,
             verified_bundle_receipt: None,
-            cached_pin_keys,
+            cached_segments,
             batches: Vec::new(),
         });
     }
@@ -2168,7 +2264,7 @@ where
         segments_fetched: plan.missing_segments,
         segments_cached: plan.cached_segments,
         verified_bundle_receipt: None,
-        cached_pin_keys,
+        cached_segments,
         batches,
     })
 }
@@ -3124,10 +3220,10 @@ mod tests {
     use bstd::test::BUDGET;
 
     use super::{
-        Alloc, CasKey, CommitSummary, ContentId, HomeRoot, OwnVec, ParsedContentRange, RangeResponse,
+        Alloc, CasKey, ClosedBundle, CommitSummary, ContentId, HomeRoot, OwnVec, ParsedContentRange, RangeResponse,
         RecordRef, RootName, SHARD_DIRECTORY_TAG, ShardPolicy, StoreBundleLimits, StoreBundleMeta,
-        SysrootError, TargetTriple, ToolchainId, ToolchainView, bundle_prefix_len, commit_verified_sysroot,
-        default_sysroot_url, fetch_sysroot_with_range_probe, global, inspect_store_bundle, keep_toolchain,
+        SegmentMembers, SysrootError, TargetTriple, ToolchainId, ToolchainView, bundle_prefix_len, commit_verified_sysroot,
+        default_sysroot_url, fetch_sysroot_with_range_probe, global, inspect_store_bundle,
         pack_store_bundle, pack_sysroot_from_lent, parse_bundle_prefix_checked, parse_content_range,
         parse_hex_32, plan_missing_against_store, seal_segment, stage_sysroot_file,
     };
@@ -3232,12 +3328,23 @@ mod tests {
 
         src_lent.put(&k_span, Namespace::LOCAL, SpanTable::TAG, &spans).expect("put span");
         src_lent.put(&k_code, Namespace::LOCAL, ReservedTag::Code.tag(), &code_payload).expect("put code");
-        src_lent.point(ReservedTag::Code.tag(), &k_code_ptr, &k_code).expect("point code");
         src_lent.put(&k_code_rec, Namespace::LOCAL, CodeRecord::TAG, &code_payload).expect("put code record");
         src_lent.put(&k_drive, Namespace::LOCAL, ReservedTag::Drive.tag(), &drive_payload).expect("put drive");
         let (generation, directory) = global::seed_toolchain(&src_lent);
-        keep_toolchain(&src_lent, tc, &[k_span, k_code, k_code_ptr, k_code_rec, k_drive, CasKey(generation)], &[])
-            .expect("pin toolchain");
+        let source = SegmentMembers {
+            records: std::vec![
+                (k_span, SpanTable::TAG),
+                (k_code, ReservedTag::Code.tag()),
+                (k_code_rec, CodeRecord::TAG),
+                (k_drive, ReservedTag::Drive.tag()),
+                (CasKey(generation), ReservedTag::Drive.tag()),
+            ],
+            pointers: std::vec![(k_code_ptr, k_code)],
+            receipt: None,
+        };
+        let closed = ClosedBundle::verify(&[], &[source], None).expect("closed source bundle");
+        closed.install_pointers(&src_lent).expect("point code");
+        closed.publish_toolchain_root(&src_lent, tc).expect("pin toolchain");
         src_lent.commit().expect("commit src");
 
         // 2. Pack into a real `.bzex01` bundle file on disk (records + pointer + shelf manifest).
@@ -3291,7 +3398,7 @@ mod tests {
         let wire = std::fs::read(&bundle_path).expect("read bundle for range plan");
         let prefix = parse_bundle_prefix_checked(&wire, None, StoreBundleLimits::DEFAULT, heap.shared())
             .expect("verified bundle prefix");
-        let (plan, keys) = plan_missing_against_store(&dst_lent, tc, Some(&dst_shelf), &prefix, heap.shared())
+        let (plan, cached_segments) = plan_missing_against_store(&dst_lent, tc, Some(&dst_shelf), &prefix, heap.shared())
             .expect("cached plan");
         assert_eq!(plan.missing_segments, 0);
         let cached = commit_verified_sysroot(
@@ -3299,7 +3406,7 @@ mod tests {
             &CommitSummary {
                 header: prefix.header, wire_bytes: 0, bytes_saved_via_range: plan.bytes_saved_via_range,
                 segments_fetched: 0, segments_cached: plan.cached_segments,
-                verified_bundle_receipt: None, cached_pin_keys: keys, batches: Vec::new(),
+                verified_bundle_receipt: None, cached_segments, batches: Vec::new(),
             },
             ShardPolicy::Bundled,
         ).expect("reuse cached directory");
@@ -3420,6 +3527,208 @@ mod tests {
         }
 
         std::fs::remove_dir_all(&tmp_base).expect("remove test directory");
+    }
+
+    #[test]
+    fn closed_bundle_checks_pointer_names_and_targets_across_every_cache_split() {
+        let code = CasKey(ContentId([1; 32]));
+        let name = CasKey(ContentId([2; 32]));
+        let receipt = CasKey(ContentId([3; 32]));
+        let bundle = CasKey(ContentId([4; 32]));
+        let non_code = CasKey(ContentId([5; 32]));
+        let segment = |target| SegmentMembers {
+            records: std::vec![(code, ReservedTag::Code.tag()), (non_code, SpanTable::TAG)],
+            pointers: std::vec![(name, target)],
+            receipt: Some(receipt),
+        };
+        let duplicate = [segment(code), segment(code)];
+        for split in 0..=duplicate.len() {
+            let (cached, fresh) = duplicate.split_at(split);
+            assert!(matches!(
+                ClosedBundle::verify(cached, fresh, None),
+                Err(SysrootError::GlobalShard("duplicate sysroot code pointer"))
+            ));
+        }
+        let mut collision = segment(code);
+        collision.records.push((name, ReservedTag::Code.tag()));
+        assert!(matches!(
+            ClosedBundle::verify(&[], &[collision], None),
+            Err(SysrootError::GlobalShard("duplicate sysroot code pointer"))
+        ));
+        for target in [receipt, bundle, name, non_code] {
+            let segments = [segment(target)];
+            for split in 0..=segments.len() {
+                let (cached, fresh) = segments.split_at(split);
+                assert!(matches!(
+                    ClosedBundle::verify(cached, fresh, Some(bundle)),
+                    Err(SysrootError::GlobalShard("code pointer target is outside the sysroot bundle"))
+                ));
+            }
+        }
+        for colliding in [receipt, bundle] {
+            let mut rec_collision = segment(code);
+            rec_collision.records.push((colliding, ReservedTag::Drive.tag()));
+            assert!(matches!(
+                ClosedBundle::verify(&[], &[rec_collision], Some(bundle)),
+                Err(SysrootError::GlobalShard("sysroot receipt key collides with bundle record or pointer"))
+            ));
+            let ptr_collision = SegmentMembers {
+                records: std::vec![(code, ReservedTag::Code.tag())],
+                pointers: std::vec![(colliding, code)],
+                receipt: Some(receipt),
+            };
+            assert!(matches!(
+                ClosedBundle::verify(&[], &[ptr_collision], Some(bundle)),
+                Err(SysrootError::GlobalShard("sysroot receipt key collides with bundle record or pointer"))
+            ));
+        }
+        let closed = ClosedBundle::verify(&[segment(code)], &[], Some(bundle)).expect("closed");
+        assert_eq!(closed.pin_count(), 5);
+    }
+
+    #[test]
+    fn sysroot_pointer_closure_is_independent_of_range_cache() {
+        use super::{Lent, PTR_RECORD_MAGIC, StoreAlloc, pointer_record_key, segment_membership_key};
+
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let shared = heap.shared();
+        let io = Io::simulated(SimWorld::new(2042, Limits::USUAL));
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
+        let fs = io.need_fs().expect("fs");
+        let open = |path: &str, nonce| {
+            Home::of(&cx, &fs, Some(HomeRoot::UserHome(path))).expect("home")
+                .open_store(&Settings::default(), Facts { boot: Some(1), nonce }, alloc).expect("store")
+        };
+        let tc = ToolchainId([0x43; 32]);
+        let pin = tc.hex();
+        let target = TargetTriple::Aarch64AppleDarwin;
+        let meta = StoreBundleMeta {
+            namespace: Namespace::PUBLIC, toolchain: pin.as_str(), target: target.as_str(), cfg: "release",
+        };
+        let seal = |records: &[(RecordRef, &[u8])]| {
+            let mut raw = std::vec::Vec::new_in(alloc);
+            seal_segment(Namespace::PUBLIC, records, &mut raw).expect("seal segment");
+            raw
+        };
+        let pack = |segments: &[&[u8]]| {
+            let mut wire = OwnVec::new_in(alloc);
+            pack_store_bundle(meta, segments, &mut wire, alloc).expect("pack bundle");
+            wire
+        };
+        let pointer = |name: ContentId, dest: ContentId| {
+            let mut payload = [0u8; 70];
+            payload[..6].copy_from_slice(&PTR_RECORD_MAGIC);
+            payload[6..38].copy_from_slice(&name.0);
+            payload[38..].copy_from_slice(&dest.0);
+            (RecordRef { key: pointer_record_key(&name.0), tag: ReservedTag::Drive.tag() }, payload)
+        };
+        let code = ContentId::of("sysroot code", b"body");
+        let name = ContentId::of("sysroot pointer", b"entry");
+        let (record, payload) = pointer(name, code);
+        let seg0 = seal(&[(RecordRef { key: code, tag: ReservedTag::Code.tag() }, b"body")]);
+        let span_key = ContentId::of("sysroot metadata", b"span");
+        let seg1 = seal(&[
+            (record, &payload),
+            (RecordRef { key: span_key, tag: SpanTable::TAG }, b"span"),
+        ]);
+        let other_key = ContentId::of("sysroot metadata", b"other");
+        let seg2 = seal(&[
+            (RecordRef { key: other_key, tag: SpanTable::TAG }, b"other"),
+        ]);
+
+        type Store = Lent<bstd::io::LentDriver, StoreAlloc>;
+        let pull = |lent: &Store, segments: &[&[u8]], cached: u32| {
+            let wire = pack(segments);
+            let bytes = wire.as_slice();
+            let header = inspect_store_bundle(bytes).expect("header");
+            let prefix_len = bundle_prefix_len(&header).expect("prefix length");
+            let mut probed = false;
+            let stage = fetch_sysroot_with_range_probe(
+                lent, tc, target, "release", Some(header.digest), None, None, 2, shared,
+                "https://example.test/closure.bzex01",
+                |_, _| probed = true,
+                |start, end| {
+                    let end = if start == 0 { end.min(prefix_len) } else { end };
+                    let start = usize::try_from(start).expect("range start");
+                    let end = usize::try_from(end).expect("range end");
+                    Ok(RangeResponse::Partial {
+                        bytes: bytes[start..end].to_vec(),
+                        etag: None,
+                        total_len: Some(u64::try_from(bytes.len()).expect("wire length")),
+                    })
+                },
+                || Ok(bytes.to_vec()),
+                |body, decoder, sha256, on_raw| {
+                    sha256.update(&body);
+                    decoder.feed_raw_segments(&body, &mut *on_raw).map_err(SysrootError::Bundle)?;
+                    Ok(())
+                },
+            ).expect("verified transfer");
+            assert_eq!(probed, cached != 0);
+            assert_eq!(stage.segments_cached, cached);
+            assert_eq!(stage.segments_fetched, header.segment_count - cached);
+            commit_verified_sysroot(lent, tc, None, None, &stage, ShardPolicy::Bundled)
+        };
+        let reject = |lent: &Store, segments: &[&[u8]], cached| {
+            let generation = lent.generation();
+            let roots = lent.roots();
+            let pending = lent.has_pending_roots();
+            let puts = lent.counts().puts;
+            let commits = lent.counts().commits;
+            assert!(matches!(
+                pull(lent, segments, cached),
+                Err(SysrootError::GlobalShard("code pointer target is outside the sysroot bundle"))
+            ));
+            assert_eq!(lent.generation(), generation);
+            assert_eq!(lent.roots(), roots);
+            assert_eq!(lent.has_pending_roots(), pending);
+            assert_eq!(lent.counts().puts, puts);
+            assert_eq!(lent.counts().commits, commits);
+        };
+
+        let complete = [seg0.as_slice(), seg1.as_slice()];
+        let warm = open("/closure-warm", 501);
+        pull(&warm, &complete, 0).expect("cold install");
+        pull(&warm, &complete, 2).expect("fully cached install");
+        let partial = open("/closure-partial", 502);
+        pull(&partial, &[&seg0], 0).expect("cache code");
+        pull(&partial, &complete, 1).expect("fresh pointer to cached code");
+        let repacked = seal(&[
+            (RecordRef { key: code, tag: ReservedTag::Code.tag() }, b"body"),
+            (RecordRef { key: ContentId::of("sysroot metadata", b"new"), tag: SpanTable::TAG }, b"new"),
+        ]);
+        pull(&partial, &[&seg1, &repacked], 1).expect("cached pointer to freshly supplied code");
+        for lent in [&warm, &partial] {
+            assert_eq!(lent.pointed(ReservedTag::Code.tag(), &CasKey(name)).expect("pointer"), Some(CasKey(code)));
+        }
+
+        reject(&open("/closure-missing", 503), &[&seg1], 0);
+        reject(&warm, &[&seg1], 1);
+        reject(&warm, &[&seg1, &seg2], 1);
+        assert!(warm.get(&CasKey(other_key)).expect("rejected seg2 record").is_none());
+        let other = open("/closure-other", 504);
+        pull(&other, &[&seg0, &seg2], 0).expect("cache code and unrelated segment");
+        assert!(other.get(&CasKey(code)).expect("local code").is_some());
+        reject(&other, &[&seg1, &seg2], 1);
+
+        // Keep the original edge closed so only the extra edge can cause rejection.
+        let wire = pack(&[&seg1]);
+        let prefix = parse_bundle_prefix_checked(wire.as_slice(), None, StoreBundleLimits::DEFAULT, shared)
+            .expect("pointer segment prefix");
+        let receipt = segment_membership_key(&prefix.entries.as_slice()[0].extent.id);
+        assert_eq!(warm.tag_of(&receipt).expect("receipt"), Some(ReservedTag::Drive.tag()));
+        for (dest, path, nonce) in [
+            (receipt.0, "/closure-receipt", 505),
+            (name, "/closure-name", 506),
+            (span_key, "/closure-noncode", 507),
+        ] {
+            let (edge, body) = pointer(ContentId::of("sysroot pointer", b"extra"), dest);
+            let extra = seal(&[(edge, &body)]);
+            let invalid = [seg0.as_slice(), seg1.as_slice(), extra.as_slice()];
+            reject(&open(path, nonce), &invalid, 0);
+            reject(&warm, &invalid, 2);
+        }
     }
 
     #[test]
