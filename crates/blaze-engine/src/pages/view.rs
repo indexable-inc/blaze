@@ -1,4 +1,4 @@
-//! A page read in place (`BEP8`). Its bytes come proved ([`Sealed`]); its header, start table,
+//! A page read in place (`BEP9`). Its bytes come proved ([`Sealed`]); its header, start table,
 //! and dictionaries sit at its head, so [`VerifiedPage::open`] checks the head alone and
 //! allocates nothing.
 //!
@@ -97,8 +97,8 @@ fn phase(bytes: &[u8]) -> Phase {
     Phase::new(stage, u16::from_le_bytes([wave_lo, wave_hi]))
 }
 
-/// Borrowed slices of a `BEP8` page's three sorted unique dictionaries (48 bytes, `Copy`, zero
-/// allocations). In compact `BEP8` mode, BOTH `names` and `cells` are empty (`0` bytes).
+/// Borrowed slices of a `BEP9` page's three sorted unique dictionaries (48 bytes, `Copy`, zero
+/// allocations). In compact `BEP9` mode, BOTH `names` and `cells` are empty (`0` bytes).
 #[derive(Clone, Copy)]
 pub(super) struct PageDicts<'b> {
     names: &'b [u8],
@@ -181,7 +181,7 @@ impl<'b> PageDicts<'b> {
 }
 
 /// Zero-alloc view over `u32` `TaskId`s (compact delta-varint `~1.1 B/edge`) or page-local
-/// `name_idx`s (self-contained fixed `4 B/edge`) in a `BEP8` `READERS` entry.
+/// `name_idx`s (self-contained fixed `4 B/edge`) in a `BEP9` `READERS` entry.
 #[derive(Clone, Copy)]
 pub struct StoredTaskIds<'b> {
     bytes: &'b [u8],
@@ -307,7 +307,7 @@ impl Iterator for StoredTaskIds<'_> {
 }
 impl ExactSizeIterator for StoredTaskIds<'_> {}
 
-/// Zero-alloc view over parallel `u128` [`ModBloom`] values in a `BEP8` `READERS` entry,
+/// Zero-alloc view over parallel `u128` [`ModBloom`] values in a `BEP9` `READERS` entry,
 /// supporting BOTH dense (`count x 16 B`) and sparse (`bloom_count x (reader_idx: u32, bloom: u128)`)
 /// wire encodings transparently.
 #[derive(Clone, Copy)]
@@ -415,7 +415,7 @@ impl Iterator for StoredBlooms<'_> {
 }
 impl ExactSizeIterator for StoredBlooms<'_> {}
 
-/// Zero-alloc iterator over sparse `bloom_runs: [(read_idx: u16, bloom: u128)]` on a `BEP8` row.
+/// Zero-alloc iterator over sparse `bloom_runs: [(read_idx: u16, bloom: u128)]` on a `BEP9` row.
 #[derive(Clone)]
 pub struct StoredBloomRuns<'b> {
     chunks: core::slice::ChunksExact<'b, u8>,
@@ -433,7 +433,7 @@ impl Iterator for StoredBloomRuns<'_> {
 }
 impl ExactSizeIterator for StoredBloomRuns<'_> {}
 
-/// The list of names in a stored file plan or reverse reader list (self-contained `BEP8` mode).
+/// The list of names in a stored file plan or reverse reader list (self-contained `BEP9` mode).
 #[derive(Clone)]
 pub struct StoredNames<'b> {
     chunks: core::slice::ChunksExact<'b, u8>,
@@ -451,7 +451,7 @@ impl Iterator for StoredNames<'_> {
 }
 impl ExactSizeIterator for StoredNames<'_> {}
 
-/// Zero-alloc iterator over a compact `BEP8` row's canonically sorted read [`CellId`]s,
+/// Zero-alloc iterator over a compact `BEP9` row's canonically sorted read [`CellId`]s,
 /// decoding LEB128 delta-varint global `CellNo`s and resolving through `tasks`.
 #[derive(Clone)]
 pub struct StoredGenReads<'b, 't> {
@@ -629,7 +629,7 @@ fn row_facts_v7(b: &[u8], dicts: PageDicts<'_>, tasks: Option<&TaskTable<'_>>) -
     }
 }
 
-/// O(log D) binary search for `wanted` in a `BEP8` row's `Cell`-sorted `defines` bytes.
+/// O(log D) binary search for `wanted` in a `BEP9` row's `Cell`-sorted `defines` bytes.
 fn search_defines_v7(defines: &[u8], dicts: PageDicts<'_>, global_delta: bool, wanted: Cell) -> Option<ContentId> {
     if global_delta {
         let count = defines.len() / DEFINE_V8_COMPACT;
@@ -717,7 +717,7 @@ impl<'b> StoredRow<'b> {
         }
     }
 
-    /// `BEP8` page row reader (handles both compact delta-varint and self-contained modes).
+    /// `BEP9` page row reader (handles both compact delta-varint and self-contained modes).
     pub(super) fn from_checked_v7(
         b: &'b [u8],
         dicts: PageDicts<'b>,
@@ -958,7 +958,7 @@ impl<'b> StoredRow<'b> {
 
     /// Materializes a compact generation-checked row into an owned [`Row`] using `tasks` (filling
     /// each read's digest with `ABSENT` since compact rows stand by generation), restoring
-    /// canonical `CellId` sort order after BEP8 `CellNo` delta-varint decoding.
+    /// canonical `CellId` sort order after BEP9 `CellNo` delta-varint decoding.
     pub fn to_owned_with_tasks<'a>(&self, tasks: &TaskTable<'_>, alloc: SharedAlloc<'a>) -> Row<'a> {
         self.to_owned_with_tasks_inner(tasks, alloc, |_, _| {})
     }
@@ -1010,14 +1010,14 @@ impl<'b> StoredRow<'b> {
                 reads_vec.push((cid, dig));
             }
         }
-        // `bloom_runs` indices refer to wire-order reads (sorted by `CellNo` in BEP8 delta mode),
+        // `bloom_runs` indices refer to wire-order reads (sorted by `CellNo` in BEP9 delta mode),
         // so map them to `CellId` before restoring canonical `CellId` order.
         for (read_idx, bloom) in self.bloom_runs() {
             if let Some(&(cid, _)) = reads_vec.get(usize::from(read_idx)) {
                 on_bloom(cid, bloom);
             }
         }
-        // BEP8 delta-varint encodes `ROWS.reads` in ascending `CellNo(u32)` order; across
+        // BEP9 delta-varint encodes `ROWS.reads` in ascending `CellNo(u32)` order; across
         // incremental commits append-only `CellNo` assignment does not match `CellId` order,
         // so restore canonical `CellId` order before building `by_cell`.
         if self.global_delta {
@@ -1369,7 +1369,7 @@ pub(super) fn key_width(section: usize) -> usize {
     if matches!(section, CELLS | OWED_CELLS | READERS) { CELL_ID } else { NAME }
 }
 
-/// A `BEP8` page whose bytes are its key's ([`Sealed`]) and whose head delimits its dictionaries
+/// A `BEP9` page whose bytes are its key's ([`Sealed`]) and whose head delimits its dictionaries
 /// and entries: the pages' one reader. Borrows the record directly, allocates nothing.
 pub struct VerifiedPage<'b> {
     bytes: &'b [u8],
@@ -1386,7 +1386,7 @@ impl<'b> VerifiedPage<'b> {
         self.bytes.len()
     }
 
-    /// Raw `BEP8` page flags byte.
+    /// Raw `BEP9` page flags byte.
     #[inline]
     pub fn page_flags(&self) -> u8 {
         self.page_flags
@@ -1417,7 +1417,7 @@ impl<'b> VerifiedPage<'b> {
         self.dicts.names_count()
     }
 
-    /// Number of entries in this page's per-page `cells_dict` (`0` for compact `BEP8` pages).
+    /// Number of entries in this page's per-page `cells_dict` (`0` for compact `BEP9` pages).
     #[inline]
     pub fn cells_dict_len(&self) -> usize {
         self.dicts.cells_count()
@@ -1526,7 +1526,7 @@ impl<'b> VerifiedPage<'b> {
         }
     }
 
-    /// Restores a compact `BEP8` page into `kept` and `reader_pairs` using `tasks`.
+    /// Restores a compact `BEP9` page into `kept` and `reader_pairs` using `tasks`.
     pub(super) fn restore_compact<'r>(
         &self,
         tasks: &TaskTable<'_>,
@@ -1629,8 +1629,8 @@ impl<'b> VerifiedPage<'b> {
     }
 
     /// Page `page` of a root paged by `bits`, its bytes proved by `sealed`: the head alone is
-    /// checked (magic `BEP8`, bits, index, flags, dictionary sizes, start table bounds). Rejects
-    /// `BEP7`, `BEP6`, `BEP5`, and any other magic with [`PagesError::Magic`] (Rule 3 & Rule 26).
+    /// checked (magic `BEP9`, bits, index, flags, dictionary sizes, start table bounds). Rejects
+    /// `BEP8` and any other magic with [`PagesError::Magic`] (Rule 3 & Rule 26).
     pub fn open(sealed: Sealed<'b>, page: u32, bits: u8) -> Result<Self, PagesError> {
         let bytes = sealed.bytes();
         let mut r = Rd { bytes, at: 0, page };
@@ -1704,7 +1704,7 @@ impl<'b> VerifiedPage<'b> {
         Self::open_whole_inner(sealed, page, bits, None)
     }
 
-    /// [`VerifiedPage::open_whole`] for a compact `TaskTable`-backed `BEP8` page: validates every
+    /// [`VerifiedPage::open_whole`] for a compact `TaskTable`-backed `BEP9` page: validates every
     /// `TaskId` and `CellNo` against `tasks`, page placement, delta-varint ordering, sparse/dense
     /// blooms, and 16-byte `CELLS` prefixes.
     pub fn open_whole_compact(
@@ -2063,7 +2063,7 @@ impl<'b> VerifiedPage<'b> {
             .map(|b| StoredRow::from_checked_v7(b, self.dicts, self.page_flags, None))
     }
 
-    /// Looks up `wanted`'s row on either a compact `TaskTable` or self-contained `BEP8` page.
+    /// Looks up `wanted`'s row on either a compact `TaskTable` or self-contained `BEP9` page.
     pub fn row_with_tasks(&self, wanted: Name, tasks: &TaskTable<'_>) -> Option<StoredRow<'b>> {
         let t = if self.is_compact() { Some(tasks) } else { None };
         self.find_name_with_tasks(ROWS, wanted, t)
@@ -2146,7 +2146,7 @@ impl<'b> VerifiedPage<'b> {
     }
 
     /// Looks up a cell's 16-byte BLAKE3 digest prefix and `moved_at: Gen` on a compact (or
-    /// self-contained) `BEP8` page.
+    /// self-contained) `BEP9` page.
     pub fn cell_prefix(&self, wanted: &CellId, tasks: Option<&TaskTable<'_>>) -> Option<([u8; CELL_PREFIX_LEN], Gen)> {
         let b = self.find_cell_with_tasks(CELLS, wanted, tasks)?;
         if (self.page_flags & PAGE_FLAG_CELL_PREFIX16) != 0 {
@@ -2165,7 +2165,7 @@ impl<'b> VerifiedPage<'b> {
         self.find_cell(OWED_CELLS, wanted).map(|b| serial(b.get(4..).unwrap_or(&[])))
     }
 
-    /// Looks up `wanted`'s owed cell generation on either a compact `TaskTable` or self-contained `BEP8` page.
+    /// Looks up `wanted`'s owed cell generation on either a compact `TaskTable` or self-contained `BEP9` page.
     pub fn owed_cell_with_tasks(&self, wanted: &CellId, tasks: &TaskTable<'_>) -> Option<Gen> {
         let t = if self.is_compact() { Some(tasks) } else { None };
         self.find_cell_with_tasks(OWED_CELLS, wanted, t)
@@ -2182,7 +2182,7 @@ impl<'b> VerifiedPage<'b> {
         })
     }
 
-    /// Looks up `wanted`'s owed task plan on either a compact `TaskTable` or self-contained `BEP8` page.
+    /// Looks up `wanted`'s owed task plan on either a compact `TaskTable` or self-contained `BEP9` page.
     pub fn owed_task_with_tasks(&self, wanted: Name, tasks: &TaskTable<'_>) -> Option<Planned> {
         let t = if self.is_compact() { Some(tasks) } else { None };
         let b = self.find_name_with_tasks(OWED_TASKS, wanted, t)?;
@@ -2204,7 +2204,7 @@ impl<'b> VerifiedPage<'b> {
         read_cause_v7(&mut Rd { bytes: b, at: IDX, page: 0 }, self.dicts, false, None).map(Some)
     }
 
-    /// Looks up `wanted`'s cause on either a compact `TaskTable` or self-contained `BEP8` page.
+    /// Looks up `wanted`'s cause on either a compact `TaskTable` or self-contained `BEP9` page.
     pub fn cause_with_tasks(&self, wanted: Name, tasks: &TaskTable<'_>) -> Result<Option<(Gen, Cause)>, PagesError> {
         let t = if self.is_compact() { Some(tasks) } else { None };
         let Some(b) = self.find_name_with_tasks(CAUSES, wanted, t) else { return Ok(None) };
@@ -2338,7 +2338,7 @@ impl<'b> VerifiedPage<'b> {
         }
     }
 
-    /// Zero-alloc Bloom-filtered forward wake directly over this `BEP8` `READERS` page's SoA
+    /// Zero-alloc Bloom-filtered forward wake directly over this `BEP9` `READERS` page's SoA
     /// columns: pushes every live reader `Name` for which `delta.mask.is_none() || (bloom & mask) != 0`
     /// onto `out`.
     pub fn wake_with_mask(
@@ -2386,7 +2386,7 @@ impl<'b> VerifiedPage<'b> {
     }
 
     /// Iterates every live member `Name` of `wanted`'s stored file plan on either a compact
-    /// `TaskTable` or self-contained `BEP8` page.
+    /// `TaskTable` or self-contained `BEP9` page.
     pub fn file_tasks_with_tasks<'s>(&'s self, wanted: Name, tasks: &'s TaskTable<'_>) -> impl Iterator<Item = Name> + 's {
         let t = if self.is_compact() { Some(tasks) } else { None };
         let dicts = self.dicts;
@@ -2413,7 +2413,7 @@ impl<'b> VerifiedPage<'b> {
     }
 
     /// Number of stored file-plan member entries for `wanted` on either a compact `TaskTable`
-    /// or self-contained `BEP8` page.
+    /// or self-contained `BEP9` page.
     pub fn file_members_len_with_tasks(&self, wanted: Name, tasks: Option<&TaskTable<'_>>) -> usize {
         let t = if self.is_compact() { tasks } else { None };
         self.file_members_with_tasks(wanted, t).len() / FILE_MEMBER_V7
@@ -2433,7 +2433,7 @@ impl<'b> VerifiedPage<'b> {
     }
 
     /// All live members of `wanted`'s stored file plan with each standing member's certified key
-    /// on either a compact `TaskTable` or self-contained `BEP8` page, alongside an exact upper
+    /// on either a compact `TaskTable` or self-contained `BEP9` page, alongside an exact upper
     /// bound on the member count from a single `FILES` lookup.
     pub fn file_member_keys_with_tasks_counted<'s>(
         &'s self,
@@ -2460,7 +2460,7 @@ impl<'b> VerifiedPage<'b> {
     }
 
     /// All live members of `wanted`'s stored file plan with each standing member's certified key
-    /// on either a compact `TaskTable` or self-contained `BEP8` page.
+    /// on either a compact `TaskTable` or self-contained `BEP9` page.
     pub fn file_member_keys_with_tasks<'s>(&'s self, wanted: Name, tasks: &'s TaskTable<'_>) -> impl Iterator<Item = (Name, Option<Key>)> + 's {
         let t = if self.is_compact() { Some(tasks) } else { None };
         let dicts = self.dicts;
@@ -2507,7 +2507,7 @@ impl<'b> VerifiedPage<'b> {
             .then(|| Key(self.dicts.id(word(b.get(5..).unwrap_or(&[])))))
     }
 
-    /// [`VerifiedPage::planned_key`] on either a compact `TaskTable` or self-contained `BEP8` page.
+    /// [`VerifiedPage::planned_key`] on either a compact `TaskTable` or self-contained `BEP9` page.
     pub fn planned_key_with_tasks(&self, file: Name, wanted: Name, tasks: &TaskTable<'_>) -> Option<Key> {
         let t = if self.is_compact() { Some(tasks) } else { None };
         let b = self.member_v7(self.file_members_with_tasks(file, t), wanted, t)?;
@@ -2515,7 +2515,7 @@ impl<'b> VerifiedPage<'b> {
             .then(|| Key(self.dicts.id(word(b.get(5..).unwrap_or(&[])))))
     }
 
-    /// Check whether `wanted`'s stored `BEP8` file members equal the freshly built flat staging
+    /// Check whether `wanted`'s stored `BEP9` file members equal the freshly built flat staging
     /// slice `flat_members` (without allocating).
     pub(super) fn file_members_match_flat(&self, wanted: Name, flat_members: &[u8]) -> bool {
         let v7 = self.file_members(wanted);

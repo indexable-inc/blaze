@@ -175,7 +175,9 @@ pub use crate::segment::{Reads, RowView, RowsBytes, SegmentKind};
 /// home is reported and rebuilt, never migrated (rule 26).
 /// 2: the record key in the cold column and kinds 5 to 8.
 /// 3: each definition stores the full content ID a task observes.
-pub const FORMAT: u32 = 3;
+/// 4: rows segment reach includes every indirect payload key. Change the segment
+/// bytes too, since its immutable reach index is addressed by the segment ID.
+pub const FORMAT: u32 = 4;
 /// A segment's first bytes.
 pub const SEGMENT_MAGIC: [u8; 4] = *b"BAS1";
 /// A root's first bytes.

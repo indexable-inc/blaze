@@ -1,9 +1,9 @@
 //! Incremental `BED8` delta-only answer commit journal and `DeltaAnswerView` (`LastAnswer`
-//! overlay over an immutable `BEP8` base answer).
+//! overlay over an immutable `BEP9` base answer).
 //!
 //! # Problem
 //!
-//! Rewriting a full `BEP8` answer after a small edit touching `k` rows out of `N` total rows
+//! Rewriting a full `BEP9` answer after a small edit touching `k` rows out of `N` total rows
 //! pays `O(N)` encoding and root-assembly overhead. When `k <= DELTA_ROW_THRESHOLD` (`2,048` rows)
 //! and `k / N < 5%`, emitting a compact `BED8` delta overlay record instead reduces commit output
 //! to strictly `O(N_dirty)` bytes (`~1–32 KiB` instead of tens of MiB).
@@ -28,11 +28,11 @@
 //!
 //! # Compaction / Auto-Rollup
 //!
-//! At most `MAX_DELTA_DEPTH` (`8`) deltas may chain onto one immutable `BEP8` base. Once depth
+//! At most `MAX_DELTA_DEPTH` (`8`) deltas may chain onto one immutable `BEP9` base. Once depth
 //! reaches `MAX_DELTA_DEPTH` (or an edit exceeds the dirty-row or 5% ratio threshold),
 //! [`DeltaJournal::commit_delta`] folds the accumulated chain plus the incoming edit into a single
 //! canonical [`FoldedDelta`] and returns [`DeltaCommitOutcome::RequiresFullRollup`] so the driver
-//! compacts a fresh `BEP8` base and resets `delta_depth` to `0`.
+//! compacts a fresh `BEP9` base and resets `delta_depth` to `0`.
 
 use core::cmp::Ordering;
 use core::fmt;
@@ -54,14 +54,14 @@ use crate::readers::dedup_sorted_copy;
 pub const DELTA_MAGIC: &[u8; 4] = b"BED8";
 /// Wire format version for `BED8` delta records.
 pub const DELTA_FORMAT_VERSION: u16 = 1;
-/// Maximum dirty rows eligible for a `BED8` delta commit before triggering a full `BEP8` commit.
+/// Maximum dirty rows eligible for a `BED8` delta commit before triggering a full `BEP9` commit.
 pub const DELTA_ROW_THRESHOLD: usize = 2_048;
 /// Numerator of the maximum dirty-row ratio (`dirty_rows / base_rows < 5 / 100`).
 pub const DELTA_RATIO_NUM: u64 = 5;
 /// Denominator of the maximum dirty-row ratio (`dirty_rows / base_rows < 5 / 100`).
 pub const DELTA_RATIO_DEN: u64 = 100;
-/// Maximum number of chained `BED8` delta records permitted on top of one `BEP8` base before
-/// automatic compaction rollup into a fresh `BEP8` base.
+/// Maximum number of chained `BED8` delta records permitted on top of one `BEP9` base before
+/// automatic compaction rollup into a fresh `BEP9` base.
 pub const MAX_DELTA_DEPTH: u8 = 8;
 
 const DELTA_CHECKSUM_DOMAIN: &str = "blaze-engine delta answer bed8 v1";
@@ -81,7 +81,7 @@ const READER_FLAG_ADDED: u8 = 1;
 const READER_FLAG_HAS_BLOOM: u8 = 2;
 const READER_FLAGS_MASK: u8 = READER_FLAG_ADDED | READER_FLAG_HAS_BLOOM;
 
-/// Whether a commit wrote an incremental `BED8` delta or required a full `BEP8` answer write.
+/// Whether a commit wrote an incremental `BED8` delta or required a full `BEP9` answer write.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AnswerCommitMode {
     Delta,
@@ -101,10 +101,10 @@ impl fmt::Display for FullCommitReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             FullCommitReason::NoBaseAnswer => {
-                write!(f, "no existing BEP8 base answer to attach a BED8 delta to")
+                write!(f, "no existing BEP9 base answer to attach a BED8 delta to")
             }
             FullCommitReason::DepthLimitReached { current_depth, max_depth } => {
-                write!(f, "BED8 delta depth {current_depth} reached limit {max_depth}; rolling up into fresh BEP8 base")
+                write!(f, "BED8 delta depth {current_depth} reached limit {max_depth}; rolling up into fresh BEP9 base")
             }
             FullCommitReason::DirtyRowsExceedThreshold { dirty_rows, threshold } => {
                 write!(f, "dirty row count {dirty_rows} exceeds BED8 delta threshold {threshold}")
@@ -146,8 +146,8 @@ pub struct AnswerCommitStats {
     pub base_bytes_avoided: u64,
 }
 
-/// Decides whether an edit with `dirty_rows` over a `BEP8` base of `base_rows` at
-/// `current_delta_depth` should emit a `BED8` delta or compact into a fresh `BEP8` base.
+/// Decides whether an edit with `dirty_rows` over a `BEP9` base of `base_rows` at
+/// `current_delta_depth` should emit a `BED8` delta or compact into a fresh `BEP9` base.
 pub fn decide_commit_mode(base_rows: usize, dirty_rows: usize, current_delta_depth: u8) -> CommitDecision {
     if base_rows == 0 {
         return CommitDecision::Full { reason: FullCommitReason::NoBaseAnswer };
@@ -820,7 +820,7 @@ impl<'a> DropWith<Alloc<'a>> for DeltaEdit {
 }
 
 /// Net folded changes produced when a `BED8` delta chain hits [`MAX_DELTA_DEPTH`] or the dirty
-/// threshold and must roll up into a fresh `BEP8` base answer.
+/// threshold and must roll up into a fresh `BEP9` base answer.
 #[blaze::linear]
 pub struct FoldedDelta {
     pub serial: Serial,
@@ -845,14 +845,14 @@ impl<'a> DropWith<Alloc<'a>> for FoldedDelta {
 /// Result of [`DeltaJournal::commit_delta`].
 #[blaze::linear]
 pub enum DeltaCommitOutcome {
-    /// Committed as an `O(N_dirty)` `BED8` delta record on top of the existing `BEP8` base.
+    /// Committed as an `O(N_dirty)` `BED8` delta record on top of the existing `BEP9` base.
     Delta {
         encoded: CapVec<u8>,
         record_digest: [u8; 32],
         stats: AnswerCommitStats,
     },
     /// Delta chain reached [`MAX_DELTA_DEPTH`] or dirty threshold; caller must write a fresh
-    /// `BEP8` base applying `folded` and then call [`DeltaJournal::record_full_rollup`].
+    /// `BEP9` base applying `folded` and then call [`DeltaJournal::record_full_rollup`].
     RequiresFullRollup {
         folded: FoldedDelta,
         stats: AnswerCommitStats,
@@ -878,7 +878,7 @@ impl<'a> DropWith<Alloc<'a>> for DeltaCommitOutcome {
     }
 }
 
-/// Stateful sans-IO journal tracking the current `BEP8` base answer and up to [`MAX_DELTA_DEPTH`]
+/// Stateful sans-IO journal tracking the current `BEP9` base answer and up to [`MAX_DELTA_DEPTH`]
 /// chained `BED8` delta overlays.
 #[blaze::linear]
 pub struct DeltaJournal {
@@ -889,7 +889,7 @@ pub struct DeltaJournal {
 }
 
 impl DeltaJournal {
-    /// Opens a fresh journal anchored at an immutable `BEP8` base answer.
+    /// Opens a fresh journal anchored at an immutable `BEP9` base answer.
     pub const fn new(base_answer_digest: [u8; 32], base_rows: usize, base_bytes: u64) -> Self {
         Self {
             base_answer_digest,
@@ -899,7 +899,7 @@ impl DeltaJournal {
         }
     }
 
-    /// Digest of the immutable `BEP8` base answer.
+    /// Digest of the immutable `BEP9` base answer.
     #[inline]
     pub const fn base_answer_digest(&self) -> [u8; 32] {
         self.base_answer_digest
@@ -1042,7 +1042,7 @@ impl DeltaJournal {
         }
     }
 
-    /// Resets the delta chain after the caller has persisted a compacted `BEP8` base answer.
+    /// Resets the delta chain after the caller has persisted a compacted `BEP9` base answer.
     pub fn record_full_rollup(
         &mut self,
         new_base_digest: [u8; 32],
@@ -1082,7 +1082,7 @@ enum RowOverride {
 }
 
 /// Compact in-memory lookup index built once from `<= 8` `BED8` deltas so every row, cell, and
-/// reader query resolves in O(log K) where `K` is only the dirty set (never touching `BEP8` base
+/// reader query resolves in O(log K) where `K` is only the dirty set (never touching `BEP9` base
 /// pages for overridden keys).
 #[blaze::linear]
 struct DeltaOverlayIndex {
@@ -1327,7 +1327,7 @@ impl<B: Iterator<Item = (CellId, ContentId)>> Iterator for DeltaSeen<'_, B> {
 }
 
 /// Live [`LastAnswer`] view resolving queries against up to [`MAX_DELTA_DEPTH`] `BED8` delta
-/// overlays first and falling back to the immutable `BEP8` base answer for untouched rows/cells.
+/// overlays first and falling back to the immutable `BEP9` base answer for untouched rows/cells.
 #[blaze::linear]
 pub struct DeltaAnswerView<'b, L: LastAnswer<Task = Name, Cell = CellId>> {
     base: &'b L,
@@ -2258,7 +2258,7 @@ mod tests {
     }
 
     /// Rule-23 causal test:
-    /// 50,000-row BEP8 base + 5-row edit ->
+    /// 50,000-row BEP9 base + 5-row edit ->
     /// 1. `answer_commit_mode == AnswerCommitMode::Delta`
     /// 2. `delta_bytes_written < 4_096`
     /// 3. `base_bytes_avoided > 500_000`
@@ -2272,10 +2272,10 @@ mod tests {
 
         const BASE_ROWS: u32 = 50_000;
         const BASE_ROWS_USIZE: usize = 50_000;
-        // Realistic compact BEP8 base size for 50,000 rows (~160 B/row = 8 MB).
+        // Realistic compact BEP9 base size for 50,000 rows (~160 B/row = 8 MB).
         const BASE_BYTES: u64 = 8_000_000;
         let base_answer = build_base_answer(BASE_ROWS, shared);
-        let base_digest = ContentId::of("bep8 base root", b"50k-base").0;
+        let base_digest = ContentId::of("bep9 base root", b"50k-base").0;
 
         let mut journal = LinearGuard::new(
             DeltaJournal::new(base_digest, BASE_ROWS_USIZE, BASE_BYTES),
@@ -2528,7 +2528,7 @@ mod tests {
         }
 
         // Applying full rollup resets delta depth to 0 cleanly.
-        let new_base = ContentId::of("bep8 rolled-up root", b"v2").0;
+        let new_base = ContentId::of("bep9 rolled-up root", b"v2").0;
         journal.record_full_rollup(new_base, BASE_ROWS_USIZE - 2, BASE_BYTES, alloc);
         assert_eq!(journal.delta_depth(), 0);
         assert_eq!(journal.head_digest(), new_base);

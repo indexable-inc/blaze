@@ -339,7 +339,7 @@ pub fn project_kept_base<'a>(
         }
     }
 
-    // 3. Populate `seen` digests for generation-checked (`BEP8`) rows, collect cross-boundary
+    // 3. Populate `seen` digests for generation-checked (`BEP9`) rows, collect cross-boundary
     //    `owed_cells` for reads whose definer was dropped, and build the CSR `Readers` index
     //    directly from kept rows' reads (ZERO `READERS` pages read!).
     let mut reader_pairs: SVec<'a, (CellId, Name)> = Vec::with_capacity_in(total_reads, alloc);
@@ -601,7 +601,7 @@ mod tests {
     }
 
     /// Regression + equivalence test:
-    /// Builds a 160-file stored compact `BEP8` answer (with standing tasks, inline `Made` records,
+    /// Builds a 160-file stored compact `BEP9` answer (with standing tasks, inline `Made` records,
     /// cross-boundary reads where a kept task reads a dropped file's cell, and findings), then
     /// narrows to 4 kept files and proves:
     /// 1. `project_kept_base` + `Engine::new_in` produces the EXACT same entered tasks, causes,
@@ -686,7 +686,7 @@ mod tests {
         }
         let cold_kept = Kept::after(BTreeMap::new_in(a), cold_finished.answer, &cold_finished.causes, cold_records);
         let mut encode_tasks = TaskTable::new_in(a);
-        // Use `bits = 10` (1,024-page 2-level radix `BER8` root) so the test directly exercises
+        // Use `bits = 10` (1,024-page 2-level radix `BER9` root) so the test directly exercises
         // radix leaf shards and proves `pages_read_on_open` scales with `O(kept)` not `O(total_pages)`.
         let encoded = pages::encode_compact_at_bits(&cold_kept, &mut encode_tasks, 10, a).expect("encode_compact_at_bits");
         let mut backing: StdBTreeMap<Key, StdVec<u8>> = StdBTreeMap::new();

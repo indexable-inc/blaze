@@ -677,6 +677,7 @@ impl Lack {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum HeadReadFault {
     Missing { key: Key, snapshot_gen: u64, source: HeadSource },
+    MissingShard { name: Name, record: Key, key: Key },
     /// The record is there and does not read as its form: the reader's own finding, said.
     Form(&'static str),
     /// The store's snapshot refused the read of the record under `key` (front_load.rs
@@ -694,6 +695,9 @@ impl core::fmt::Display for HeadReadFault {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             HeadReadFault::Form(said) => f.write_str(said),
+            HeadReadFault::MissingShard { name, record, key } => {
+                write!(f, "{name:?} record {record} references missing shard {key} (rule 3)")
+            }
             HeadReadFault::Missing { key, snapshot_gen, source } => {
                 let source = match source {
                     HeadSource::Stored => "the prior stored answer",
@@ -712,6 +716,9 @@ impl core::fmt::Display for HeadReadFault {
 impl From<HeadReadFault> for crate::engine_check::EngineCheckError {
     fn from(fault: HeadReadFault) -> Self {
         match fault {
+            HeadReadFault::MissingShard { name, record, key } => {
+                Self::MissingAnswerPayload { name, record, key }
+            }
             HeadReadFault::Missing { key, snapshot_gen, source: HeadSource::Stored } => {
                 Self::StoredHeadMissing { key, snapshot_gen }
             }
@@ -1176,7 +1183,11 @@ impl<'p> RequestTable<'p> {
                 return Err("a member head record identifies another task".into());
             }
             let shard = Key(view.source);
-            (shard, self.member_bytes(shard, source)?)
+            let frame = self.member_bytes(shard, source).map_err(|fault| match fault {
+                HeadReadFault::Missing { .. } => HeadReadFault::MissingShard { name, record: key, key: shard },
+                other => other,
+            })?;
+            (shard, frame)
         };
         let shards = self.shards.pin();
         let index = shards.get_or_insert(key, OnceLock::new()).get_or_init(|| {

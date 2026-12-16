@@ -649,18 +649,20 @@ fn the_oracle_catches_prefix_padding() {
 }
 
 #[test]
-fn a_prefix_only_answer_reports_its_format_before_fetching_rows() {
-    // BAR1 form 2, empty summary, one 41-byte rows reference. Both a certificate probe and a
+fn obsolete_answers_report_their_format_before_fetching_rows() {
+    // BAR1, empty summary, one 41-byte rows reference. Both a certificate probe and a
     // normal open must report the old home even if its rows have already been reclaimed.
     let mut old = [0u8; 88 + 41];
     old[..4].copy_from_slice(b"BAR1");
-    old[4..8].copy_from_slice(&2u32.to_le_bytes());
     old[84..88].copy_from_slice(&1u32.to_le_bytes());
     old[88] = SegmentKind::Rows.as_u8();
-    let why = AnswerError::Format { segment: crate::ROOT, found: 2 };
-    assert_eq!(nothing_changed(&old, &TreeDigest([0; 32])), Err(why));
-    let opened = AnswerView::open(&old, |_| panic!("opened a form 2 row"), Plant::None, shared());
-    assert_eq!(opened.err(), Some(why));
+    for found in [2u32, 3] {
+        old[4..8].copy_from_slice(&found.to_le_bytes());
+        let why = AnswerError::Format { segment: crate::ROOT, found };
+        assert_eq!(nothing_changed(&old, &TreeDigest([0; 32])), Err(why));
+        let opened = AnswerView::open(&old, |_| panic!("opened an obsolete form {found} row"), Plant::None, shared());
+        assert_eq!(opened.err(), Some(why));
+    }
 }
 
 #[test]

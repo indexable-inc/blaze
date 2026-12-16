@@ -71,7 +71,7 @@ pub struct Effects<'m> {
 struct EffectBuffers<'m> {
     writes: Vec<Write>,
     segments: Vec<SegmentRef>,
-    records: RowRecords,
+    records: Vec<(Name, Key)>,
     alloc: Alloc<'m>,
 }
 
@@ -84,7 +84,7 @@ impl<'m> Effects<'m> {
             });
             (segments, records).drop_with(alloc);
         }
-        let buffers = EffectBuffers { writes: Vec::new(), segments: Vec::new(), records: RowRecords::empty(), alloc };
+        let buffers = EffectBuffers { writes: Vec::new(), segments: Vec::new(), records: Vec::new(), alloc };
         let release: for<'a> fn(EffectBuffers<'a>) = release;
         Self { serial, lines, buffers: LinearGuard::new(buffers, release) }
     }
@@ -104,6 +104,9 @@ impl<'m> Effects<'m> {
 
     fn finish(mut self, tree: &TreeDigest, summary: &[u8], plant: Plant) -> Self {
         let buffers = &mut *self.buffers;
+        // Contiguous groups let the sink expand a shared record once regardless
+        // of the order in which its tasks completed.
+        buffers.records.sort_unstable_by_key(|&(name, record)| (name.kind, record));
         with (alloc = buffers.alloc) {
             buffers.writes.reserve(1);
             let bytes = encode_root(self.serial, tree, &self.lines, summary, &buffers.segments);
@@ -130,10 +133,10 @@ impl<'m> Effects<'m> {
         self.lines
     }
 
-    /// The payloads referenced by the rows segment in this batch of writes, and the
-    /// subset whose payloads can own expansion records.
-    pub fn row_records(&self) -> (&[Key], &[(Name, Key)]) {
-        (&self.buffers.records.keys, &self.buffers.records.scopes)
+    /// Every payload in this batch's rows segment, grouped by kind and record, with the name needed to
+    /// interpret its references when building the segment's reach index.
+    pub fn row_records(&self) -> &[(Name, Key)] {
+        &self.buffers.records
     }
 
     /// The root's bytes.
@@ -145,34 +148,6 @@ impl<'m> Effects<'m> {
                 Write::Segment { .. } => None,
             })
             .expect("every effects lists its root")
-    }
-}
-
-#[blaze::linear]
-struct RowRecords {
-    keys: Vec<Key>,
-    scopes: Vec<(Name, Key)>,
-}
-
-impl<'a> DropWith<Alloc<'a>> for RowRecords {
-    fn drop_with(self, alloc: Alloc<'a>) {
-        self.keys.drop_with(alloc);
-        self.scopes.drop_with(alloc);
-    }
-}
-
-impl RowRecords {
-    fn empty() -> Self {
-        Self { keys: Vec::new(), scopes: Vec::new() }
-    }
-
-    fn add(&mut self, name: Name, key: Key) using alloc: Alloc<'_> {
-        if key != Key::default() {
-            self.keys.push(key);
-            if name.kind == blaze_drive::Kind::CrateScope {
-                self.scopes.push((name, key));
-            }
-        }
     }
 }
 
@@ -197,7 +172,7 @@ struct CommitBuffers<'m> {
     alloc: Alloc<'m>,
     dict: DictBuilder,
     rows: RowsBuilder,
-    records: RowRecords,
+    records: Vec<(Name, Key)>,
     entries: Vec<(u32, u32, i32)>,
     /// The plans' and the findings' changes: (file or 0, task, +1 or -1).
     plans: Vec<(u32, u32, i32)>,
@@ -220,7 +195,7 @@ impl<'v, 'a, 'm> Commit<'v, 'a, 'm> {
             alloc,
             dict: DictBuilder::new(last.tasks(), last.cells()),
             rows: RowsBuilder::new(),
-            records: RowRecords::empty(),
+            records: Vec::new(),
             entries: Vec::new(),
             plans: Vec::new(),
             findings: Vec::new(),
@@ -467,7 +442,9 @@ impl<'v, 'a, 'm> Commit<'v, 'a, 'm> {
             self.buffers.dict.name(task)
         };
         with alloc = alloc {
-            self.buffers.records.add(name, row.record);
+            if row.record != Key::default() {
+                self.buffers.records.push((name, row.record));
+            }
             self.index(task, old, Some((row.file, row.flags, row.findings)));
         }
         Ok(())
@@ -712,7 +689,10 @@ pub fn compact<'m>(last: &AnswerView<'_>, plant: Plant, alloc: Alloc<'m>) -> Res
         };
         let (meta, packed) = row.packed();
         with alloc = alloc {
-            effects.buffers.records.add(name, Key(ContentId(head.record)));
+            let record = Key(ContentId(head.record));
+            if record != Key::default() {
+                effects.buffers.records.push((name, record));
+            }
             rows.push(head, meta, packed, row.defines().map(|(cell, digest)| (cell.0, digest.0)));
         }
     }

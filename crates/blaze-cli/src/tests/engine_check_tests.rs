@@ -3635,7 +3635,7 @@ fn corrupt_answer(
         // Re-seal pointer pointing at `encoded.root` with `Headers::Absent` so `last.header()`
         // reads directly from the poisoned page.
         let mut ptr_bytes: blaze_own::Vec<u8, &Frame> = blaze_own::Vec::new_in(frame);
-        ptr_bytes.extend_from_slice(b"BELA");
+        ptr_bytes.extend_from_slice(crate::engine_answer::POINTER_MAGIC);
         ptr_bytes.extend_from_slice(&encoded.root.0.0);
         ptr_bytes.extend_from_slice(&ptr.lines.0.0);
         ptr_bytes.extend_from_slice(&ptr.facts.files.to_le_bytes());

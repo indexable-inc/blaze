@@ -638,6 +638,17 @@ fn twin(io: &Io, worlds: &[World], how: Handed, print: bool, plant: blaze_engine
             };
             let finished = request(&world, if first { Handed::Whole } else { how }, last, opts.heap.shared(), plant);
             let (effects, written) = finished.answer.commit(&close(&world), Plant::None, alloc).expect("the rows commit");
+            // Supply actual drive records for each changed row. Signatures carry
+            // the same run facts as a trailer after their (empty here) runs.
+            let mut facts = Vec::new_in(alloc);
+            crate::engine_body_facts::write(crate::engine_body_facts::Class::Clean, &[], None, &mut facts).expect("run facts");
+            let len = facts.len();
+            facts.extend_from_slice(&u32::try_from(len).expect("short constructor facts").to_le_bytes());
+            for &(name, key) in effects.row_records() {
+                let payload = if name.kind == Kind::Signature { &facts[..] } else { &facts[..len] };
+                let bytes = blaze_drive::record::write_plain(name, name.subject, key.0, &[], payload, alloc);
+                crate::store::Store::put(store, cx, key, &bytes).expect("put row payload");
+            }
             write_effects(&mut StoreSink { cx, store: &mut *store, lent, toolchain: opts.toolchain }, &names, &effects, alloc).expect("the store takes the writes");
             let entered = with alloc = alloc {
                 let mut entered = Scratch::new();
