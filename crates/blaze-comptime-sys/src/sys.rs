@@ -846,7 +846,10 @@ impl<'a, P: Planted<SysPlant>> Sys<'a, P> {
             buffers.path2.push(b'/');
         }
         swap_linear(&mut buffers.path, &mut buffers.path2);
-        if buffers.path.len() > self.limits.most_path as usize { Err(Errno::NameTooLong) } else { Ok(()) }
+        if buffers.path.len() > self.limits.most_path as usize {
+            return Err(Errno::NameTooLong);
+        }
+        Ok(())
     }
 
     /// The answer, owned: bytes moved into `self.buffers.0.scratch` (one copy, from the guest's frame).
@@ -964,10 +967,12 @@ impl<'a, P: Planted<SysPlant>> Sys<'a, P> {
                 Ok(())
             }
             (Pending::Hello, Got::Hello(host)) => Err(self.broke(Fault::Protocol { host })),
-            (Pending::Cwd, Got::Value { set: true })
-                if self.scratch().starts_with(b"/")
+            // Mounts::NONE deliberately has no working directory. Keep it empty
+            // so relative lookups fail with ENOENT until an absolute chdir.
+            (Pending::Cwd, Got::Value { set })
+                if !set || (self.scratch().starts_with(b"/")
                     && !self.scratch().contains(&0)
-                    && self.scratch().len() <= self.limits.most_path as usize => {
+                    && self.scratch().len() <= self.limits.most_path as usize) => {
                 let buffers = &mut self.buffers.0;
                 buffers.cwd.clear();
                 buffers.cwd.extend_from_slice(&buffers.scratch);
@@ -1044,11 +1049,15 @@ impl<'a, P: Planted<SysPlant>> Sys<'a, P> {
                         Pending::OpenWriteCreate { flags, truncated: true },
                     )
                 } else {
+                    let call = Call::WriteFile { path: &self.buffers.0.path, at: 0, bytes: &[] };
+                    if !self.guest.wire_limits().call_fits(&call) {
+                        return self.finish(Err(Errno::NameTooLong));
+                    }
                     ask_guest(
                         &mut self.guest,
                         &mut self.state,
                         &mut self.pending,
-                        &Call::WriteFile { path: &self.buffers.0.path, at: 0, bytes: &[] },
+                        &call,
                         Pending::OpenWriteCreate { flags, truncated: false },
                     )
                 }
@@ -1586,6 +1595,11 @@ impl<'a, P: Planted<SysPlant>> Sys<'a, P> {
             let opened = self.install(Desc::Null { access, append: flags & c.o_append != 0 });
             return self.finish(opened.map(|fd| Ret::Int(fd.0 as i64)));
         }
+        // Every initial open request has the same size (Look or SetLen(0)).
+        // Check before installing a directory stub. /dev/null never crosses.
+        if !self.guest.wire_limits().call_fits(&Call::Look { path: &self.buffers.0.path, want: Want::Read }) {
+            return self.finish(Err(Errno::NameTooLong));
+        }
         let writes = access != 0 || flags & (c.o_creat | c.o_trunc) != 0;
         if !writes {
             if directory {
@@ -1652,6 +1666,9 @@ impl<'a, P: Planted<SysPlant>> Sys<'a, P> {
         match self.buffers.0.opens.get(open as usize).and_then(Option::as_ref).map(|open| &open.desc) {
             Some(Desc::Dir { .. }) => self.finish(Ok(Ret::Int(fd.0 as i64))),
             Some(Desc::DirStub { path }) if path.is_empty() => self.finish(Err(Errno::NoEnt)),
+            Some(Desc::DirStub { path }) if !self.guest.wire_limits().call_fits(&Call::Look { path, want: Want::List }) => {
+                self.finish(Err(Errno::NameTooLong))
+            }
             Some(Desc::DirStub { path }) => ask_guest(
                 &mut self.guest,
                 &mut self.state,
@@ -1728,7 +1745,11 @@ impl<'a, P: Planted<SysPlant>> Sys<'a, P> {
         if let Err(errno) = resolved {
             return self.finish(Err(errno));
         }
-        ask_guest(&mut self.guest, &mut self.state, &mut self.pending, &Call::Look { path: &self.buffers.0.path, want: Want::Stat }, pending)
+        let call = Call::Look { path: &self.buffers.0.path, want: Want::Stat };
+        if !self.guest.wire_limits().call_fits(&call) {
+            return self.finish(Err(Errno::NameTooLong));
+        }
+        ask_guest(&mut self.guest, &mut self.state, &mut self.pending, &call, pending)
     }
 
     /// `write`, `pwrite` (`at` given) and `writev` (gathered by the caller).
@@ -1744,8 +1765,11 @@ impl<'a, P: Planted<SysPlant>> Sys<'a, P> {
             Some(Desc::Null { access: 0, .. } | Desc::File { access: 0, .. }) => self.finish(Err(Errno::BadF)),
             Some(Desc::File { .. }) if bytes.is_empty() => self.finish(Ok(Ret::Int(0))),
             Some(Desc::Std(Some(stream))) => {
-                let stream = *stream;
-                self.ask(&Call::Write { stream, bytes }, Pending::Done { ret: len as i64 })
+                let call = Call::Write { stream: *stream, bytes };
+                if !self.guest.wire_limits().call_fits(&call) {
+                    return self.finish(Err(Errno::FBig));
+                }
+                self.ask(&call, Pending::Done { ret: len as i64 })
             }
             Some(Desc::Null { .. }) => self.finish(Ok(Ret::Int(len as i64))),
             Some(Desc::PipeWrite { pipe }) => {
@@ -1794,6 +1818,10 @@ impl<'a, P: Planted<SysPlant>> Sys<'a, P> {
                 {
                     return self.finish(Err(Errno::FBig));
                 }
+                let call = Call::WriteFile { path, at: place, bytes };
+                if !path.is_empty() && !self.guest.wire_limits().call_fits(&call) {
+                    return self.finish(Err(Errno::FBig));
+                }
                 // The bytes are kept for the shadow until the host says done.
                 buffers.path2.clear();
                 with alloc = alloc { buffers.path2.extend_from_slice(bytes); }
@@ -1806,7 +1834,7 @@ impl<'a, P: Planted<SysPlant>> Sys<'a, P> {
                     &mut self.guest,
                     &mut self.state,
                     &mut self.pending,
-                    &Call::WriteFile { path, at: place, bytes },
+                    &call,
                     pending,
                 )
             }
@@ -1836,11 +1864,15 @@ impl<'a, P: Planted<SysPlant>> Sys<'a, P> {
                     self.pending = Pending::SetLen { open, len };
                     return with alloc = self.buffers.1 { self.advance(Got::Done) };
                 }
+                let call = Call::SetLen { path, len };
+                if !self.guest.wire_limits().call_fits(&call) {
+                    return self.finish(Err(Errno::FBig));
+                }
                 ask_guest(
                     &mut self.guest,
                     &mut self.state,
                     &mut self.pending,
-                    &Call::SetLen { path, len },
+                    &call,
                     Pending::SetLen { open, len },
                 )
             }
@@ -1876,11 +1908,15 @@ impl<'a, P: Planted<SysPlant>> Sys<'a, P> {
         // The reply reuses scratch, so retain the target in the spare path buffer.
         let buffers = &mut self.buffers.0;
         swap_linear(&mut buffers.scratch, &mut buffers.path2);
+        let call = Call::Rename { from: &buffers.path, to: &buffers.path2 };
+        if !self.guest.wire_limits().call_fits(&call) {
+            return self.finish(Err(Errno::NameTooLong));
+        }
         ask_guest(
             &mut self.guest,
             &mut self.state,
             &mut self.pending,
-            &Call::Rename { from: &buffers.path, to: &buffers.path2 },
+            &call,
             Pending::Rename,
         )
     }
@@ -1892,6 +1928,9 @@ impl<'a, P: Planted<SysPlant>> Sys<'a, P> {
             return self.finish(Err(errno));
         }
         let call = call(&self.buffers.0.path);
+        if !self.guest.wire_limits().call_fits(&call) {
+            return self.finish(Err(Errno::NameTooLong));
+        }
         let pending = if matches!(call, Call::Remove { .. }) { Pending::Remove } else { Pending::Done { ret: 0 } };
         ask_guest(&mut self.guest, &mut self.state, &mut self.pending, &call, pending)
     }
@@ -1954,9 +1993,13 @@ impl<'a, P: Planted<SysPlant>> Sys<'a, P> {
                 return self.finish(Ok(Ret::Env(set.then_some(at as u32))));
             }
         }
+        let call = Call::Env { name };
+        if !self.guest.wire_limits().call_fits(&call) {
+            return self.finish(Err(Errno::NameTooLong));
+        }
         self.buffers.0.path2.clear();
         with alloc = self.buffers.1 { self.buffers.0.path2.extend_from_slice(name); }
-        self.ask(&Call::Env { name }, Pending::Getenv)
+        self.ask(&call, Pending::Getenv)
     }
 
     /// `setenv` (`value` `Some`) and `unsetenv`: the overlay only; nothing crosses, nothing is
@@ -2034,9 +2077,17 @@ impl<'a, P: Planted<SysPlant>> Sys<'a, P> {
         self.ask(&Call::Clock { which: ClockKind::Monotonic }, Pending::WaitClock { deadline })
     }
 
+    /// Maximum random bytes in one request on this guest's wire.
+    pub fn most_random(&self) -> u32 {
+        self.guest.wire_limits().random_payload_limit()
+    }
+
     /// `getentropy` (at most 256), `getrandom`, `arc4random_buf`, `CCRandomGenerateBytes`.
     pub fn random(&mut self, len: u32) -> Result<(), Fault> {
         self.begin()?;
+        if len > self.most_random() {
+            return self.finish(Err(Errno::FBig));
+        }
         self.ask(&Call::Random { len }, Pending::Random { len })
     }
 
@@ -2200,11 +2251,15 @@ impl<'a, P: Planted<SysPlant>> Sys<'a, P> {
     /// `envp` words, both NUL-ended (`Words`).
     pub fn spawn(&mut self, program: &[u8], args: &[u8], env: &[u8], actions: Option<u32>) -> Result<(), Fault> {
         self.begin()?;
-        if program.is_empty() || self.buffers.0.cwd.is_empty() {
+        if program.is_empty() {
             return self.finish(Err(Errno::NoEnt));
         }
         if program.contains(&0) {
             return self.finish(Err(Errno::Inval));
+        }
+        let wire = self.guest.wire_limits();
+        if program.len() > self.limits.most_path.min(wire.most_name) as usize {
+            return self.finish(Err(Errno::NameTooLong));
         }
         if self.buffers.0.children.len() >= self.limits.most_spawns as usize
             || self.buffers.0.children.len() > (i32::MAX - FIRST_PID) as usize
@@ -2225,33 +2280,32 @@ impl<'a, P: Planted<SysPlant>> Sys<'a, P> {
             Ok(sinks) => sinks,
             Err(errno) => return self.finish(Err(errno)),
         };
-        if let Some(at) = actions {
-            let buffers = &mut self.buffers.0;
-            if let Some(path) = buffers.actions[at as usize].as_ref().and_then(|action| action.chdir.as_ref()) {
-                buffers.scratch.clear();
-                with alloc = alloc { buffers.scratch.extend_from_slice(path); }
-                let raw = self.scratch_owned();
-                let res = with alloc = alloc { self.resolve_into_path(consts(self.os).at_fdcwd, &raw) };
-                replace_linear(&mut self.buffers.0.scratch, raw).drop_with(alloc);
-                if let Err(errno) = res {
-                    return self.finish(Err(errno));
-                }
-                return ask_guest(
-                    &mut self.guest,
-                    &mut self.state,
-                    &mut self.pending,
-                    &Call::Spawn { program, args, env, cwd: &self.buffers.0.path },
-                    Pending::Spawn { sinks },
-                );
+        let buffers = &mut self.buffers.0;
+        let dir = actions.and_then(|at| buffers.actions[at as usize].as_ref()).and_then(|action| action.chdir.as_ref());
+        let cwd = if let Some(path) = dir {
+            buffers.scratch.clear();
+            with alloc = alloc { buffers.scratch.extend_from_slice(path); }
+            let raw = self.scratch_owned();
+            let res = with alloc = alloc { self.resolve_into_path(consts(self.os).at_fdcwd, &raw) };
+            replace_linear(&mut self.buffers.0.scratch, raw).drop_with(alloc);
+            if let Err(errno) = res {
+                return self.finish(Err(errno));
             }
+            &self.buffers.0.path
+        } else {
+            &self.buffers.0.cwd
+        };
+        if cwd.is_empty() {
+            return self.finish(Err(Errno::NoEnt));
         }
-        ask_guest(
-            &mut self.guest,
-            &mut self.state,
-            &mut self.pending,
-            &Call::Spawn { program, args, env, cwd: &self.buffers.0.cwd },
-            Pending::Spawn { sinks },
-        )
+        if cwd.len() > wire.most_name as usize {
+            return self.finish(Err(Errno::NameTooLong));
+        }
+        let call = Call::Spawn { program, args, env, cwd };
+        if !wire.call_fits(&call) {
+            return self.finish(Err(Errno::FBig));
+        }
+        ask_guest(&mut self.guest, &mut self.state, &mut self.pending, &call, Pending::Spawn { sinks })
     }
 
     /// Replay dup2 in order. A later action can name an earlier destination.

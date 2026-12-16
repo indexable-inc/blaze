@@ -32,6 +32,29 @@ impl WireLimits {
     /// 256 MiB a frame (a macro's output may be 2^28 bytes: host.rs `Limits.output`), 4 KiB a
     /// name (`PATH_MAX`), 1 MiB a word list (`ARG_MAX` is of that order), 1 MiB of randomness.
     pub const SHIPPED: WireLimits = WireLimits { most_frame: 256 << 20, most_name: 4096, most_words: 1 << 20, most_random: 1 << 20 };
+
+    /// Whether this call fits an empty send buffer, including its CBOR headers.
+    pub fn call_fits(self, call: &Call<'_>) -> bool {
+        call_body_len(call, self).and_then(|body| frame_size(len64(body), 0, self)).is_ok()
+    }
+
+    /// Largest random payload whose reply fits this frame, or zero if none fits.
+    pub fn random_payload_limit(self) -> u32 {
+        let mut high = self.most_random;
+        if byte_reply_fits(high, self) {
+            return high;
+        }
+        let mut low = 0;
+        while high - low > 1 {
+            let mid = low + (high - low) / 2;
+            if byte_reply_fits(mid, self) {
+                low = mid;
+            } else {
+                high = mid;
+            }
+        }
+        low
+    }
 }
 
 /// Why bytes are not a frame.

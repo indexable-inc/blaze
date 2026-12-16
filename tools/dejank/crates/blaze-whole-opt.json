@@ -1,0 +1,51 @@
+{
+  "crate": "blaze-whole-opt",
+  "status": "dirty",
+  "wave": 3,
+  "last_pr": 3944,
+  "fixed": [
+    {
+      "pr": 3922,
+      "lane": "H34",
+      "severity": "P1",
+      "summary": "Harden ABI register-pool/clobber propagation, layout range/SoA/traffic synthesis, and conservative specialization joins/budgets",
+      "mechanism": "Rejected unsupported ExternC signatures/capacities, enforced disjoint param/ret/scratch register pools, propagated body/setup/veneer clobbers across recursive call graphs, fixed cross-site move savings, and enforced single-pass spill accounting in abi_synth.rs; validated signed/unsigned range endpoints before biasing, canonicalized zero-width placements, made SoA eligibility/tie-breaking deterministic, added checked cache-traffic arithmetic (LayoutOverflow), and fixed reordered/cold-part traffic counting in layout_synth.rs; joined all incoming facts (including cold/recursive paths) before specialization, rejected invalid ranges/non-integer clamps/mismatched capability witnesses, enforced exact code-growth budgets, deterministic priority ordering, and control-char safe blaze-tab formatting in specialize.rs.",
+      "files": [
+        "crates/blaze-whole-opt/src/abi_synth.rs",
+        "crates/blaze-whole-opt/src/layout_synth.rs",
+        "crates/blaze-whole-opt/src/lib.rs",
+        "crates/blaze-whole-opt/src/specialize.rs",
+        "crates/blaze-whole-opt/src/tests.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P2",
+      "summary": "Unreferenced library crate (0 workspace callers): unify layout_synth::synthesize_layout with blaze-std/src/logical_table.rs choose_layout_from_pgo and wire a real compiler consumer or retire unconsumed synthesis passes (architecture.json merge #13)",
+      "files": [
+        "crates/blaze-whole-opt/src/layout_synth.rs",
+        "crates/blaze-whole-opt/src/lib.rs"
+      ],
+      "blocked_by": "Compiler pipeline consumer wiring or retirement decision"
+    },
+    {
+      "severity": "P2",
+      "summary": "Optimizer range endpoints use i64 (narrower than blaze-ty i128 pattern domains for wide integers)",
+      "files": [
+        "crates/blaze-whole-opt/src/layout_synth.rs",
+        "crates/blaze-whole-opt/src/specialize.rs"
+      ],
+      "blocked_by": null
+    }
+  ],
+  "placement": {
+    "optimal": false,
+    "split_candidates": [],
+    "notes": "Zero workspace callers (architecture.json zero_caller_library_review / merge #13); resolve overlap between layout_synth::synthesize_layout and blaze-std::logical_table::choose_layout_from_pgo and either wire into the compiler optimization pipeline or retire."
+  },
+  "conclusions": [
+    "Full static audit cleared all P0/P1 ABI synthesis, layout synthesis, and specialization soundness defects (#3922).",
+    "Cross-crate seam audit in #3944 confirmed register ABI, pointer-width, and alignment conventions agree with blaze-code and blaze-ty; 0 open P0/P1 issues remain, while status stays dirty solely because placement.optimal is false (unreferenced crate per architecture.json merge #13)."
+  ]
+}

@@ -86,6 +86,7 @@ fn harness(what: impl fmt::Debug) -> Broken<SysBroken> {
 #[derive(Default)]
 struct Host {
     env_asks: StdVec<String>,
+    no_cwd: bool,
     reject_forward: bool,
     env_all_calls: usize,
     listing: Option<StdVec<u8>>,
@@ -103,7 +104,7 @@ impl Host {
                 }
                 Answer::Hello { protocol }
             }
-            Call::Cwd => Answer::Value { value: Some(&b"/pkg"[..]) },
+            Call::Cwd => Answer::Value { value: (!self.no_cwd).then_some(&b"/pkg"[..]) },
             Call::Args => Answer::Words { words: Words::new(b"prog\0").ok_or_else(|| harness("words"))? },
             Call::EnvAll => {
                 self.env_all_calls += 1;
@@ -1028,6 +1029,94 @@ fn directory_listings_count_until_the_last_duplicate_closes() {
     assert_eq!(int(drive(&mut sys, &mut host).unwrap()), Ok(fd.0 as i64));
     sys.opendir(b"/pkg/src").unwrap();
     assert_eq!(drive(&mut sys, &mut host).unwrap(), Some(Err(Errno::FBig)));
+}
+
+#[test]
+fn missing_cwd_allows_startup_and_absolute_chdir() {
+    let mut host = Host { no_cwd: true, ..Host::default() };
+    let mut sys = Sys::new(SysOpts { os: Os::Mac, limits: Limits { page: 16384, .. }, alloc: heap(), .. });
+    drive(&mut sys, &mut host).unwrap();
+    assert_eq!(sys.state(), SysState::Ready);
+    assert!(sys.cwd().is_empty());
+    sys.stat(crate::MAC.at_fdcwd, b"a.txt").unwrap();
+    assert!(sys.next_effect().is_none());
+    assert_eq!(sys.result(), Ok(Err(Errno::NoEnt)));
+    sys.spawn(b"command", b"", b"", None).unwrap();
+    assert_eq!(sys.result(), Ok(Err(Errno::NoEnt)));
+    let actions = sys.actions_new();
+    sys.actions_chdir(actions, b"/pkg/src").unwrap();
+    sys.spawn(b"command", b"", b"", Some(actions)).unwrap();
+    let pid = int(drive(&mut sys, &mut host).unwrap()).unwrap() as i32;
+    assert_eq!(sys.waitpid(pid), Ok((pid, 9)));
+    assert!(sys.cwd().is_empty());
+    sys.chdir(b"/pkg").unwrap();
+    assert_eq!(int(drive(&mut sys, &mut host).unwrap()), Ok(0));
+    assert_eq!(sys.cwd(), b"/pkg");
+}
+
+#[test]
+fn oversized_random_completes_locally_and_keeps_the_guest_ready() {
+    let mut host = Host::default();
+    let wire = WireLimits { most_random: 3, ..WireLimits::SHIPPED };
+    let mut sys = Sys::new(SysOpts { os: Os::Linux, limits: Limits { page: 4096, .. }, wire, alloc: heap() });
+    drive(&mut sys, &mut host).unwrap();
+    sys.random(4).unwrap();
+    assert!(sys.next_effect().is_none());
+    assert_eq!(sys.result(), Ok(Err(Errno::FBig)));
+    sys.random(3).unwrap();
+    let GuestEffect::Send { frame } = sys.next_effect().unwrap();
+    let (body, _) = split_frame(frame, wire).unwrap().unwrap();
+    assert_eq!(read_call(body, wire).unwrap(), Call::Random { len: 3 });
+}
+
+#[test]
+fn request_caps_return_local_errors_without_breaking_the_session() {
+    let mut host = Host::default();
+    let wire = WireLimits { most_frame: 10, most_name: 4, most_words: 4, most_random: u32::MAX };
+    let mut sys = Sys::new(SysOpts { os: Os::Linux, limits: Limits { page: 4096, .. }, wire, alloc: heap() });
+    drive(&mut sys, &mut host).unwrap();
+    sys.getenv(b"ABCDE").unwrap();
+    assert_eq!(sys.result(), Ok(Err(Errno::NameTooLong)));
+    sys.stat(crate::consts(Os::Linux).at_fdcwd, b"x").unwrap();
+    assert_eq!(sys.result(), Ok(Err(Errno::NameTooLong)));
+    sys.spawn(b"12345", b"", b"", None).unwrap();
+    assert_eq!(sys.result(), Ok(Err(Errno::NameTooLong)));
+    for (args, env) in [(&b"abcd\0"[..], &b""[..]), (b"", b"X=ab\0"), (b"a\0", b"")] {
+        sys.spawn(b"x", args, env, None).unwrap();
+        assert_eq!(sys.result(), Ok(Err(Errno::FBig)));
+    }
+    assert_eq!(sys.most_random(), 7);
+    sys.random(8).unwrap();
+    assert_eq!(sys.result(), Ok(Err(Errno::FBig)));
+    sys.write(Fd(1), b"1234567", None).unwrap();
+    assert_eq!(sys.result(), Ok(Err(Errno::FBig)));
+    assert!(sys.next_effect().is_none());
+    sys.write(Fd(1), b"123456", None).unwrap();
+    assert_eq!(int(drive(&mut sys, &mut host).unwrap()), Ok(6));
+}
+
+#[test]
+fn path_and_regular_write_respect_the_whole_request_frame() {
+    let mut host = Host::default();
+    let wire = WireLimits { most_frame: 16, ..WireLimits::SHIPPED };
+    let mut sys = Sys::new(SysOpts { os: Os::Mac, limits: Limits { page: 16384, .. }, wire, alloc: heap() });
+    drive(&mut sys, &mut host).unwrap();
+    let c = crate::MAC;
+    // Look has four bytes of overhead for this path.
+    sys.stat(c.at_fdcwd, b"/123456789012").unwrap();
+    assert!(sys.next_effect().is_none());
+    assert_eq!(sys.result(), Ok(Err(Errno::NameTooLong)));
+    sys.open(c.at_fdcwd, b"/out/f", c.o_rdwr | c.o_creat | c.o_trunc).unwrap();
+    let fd = Fd(int(drive(&mut sys, &mut host).unwrap()).unwrap() as i32);
+    // WriteFile with this path and offset zero leaves five bytes of payload.
+    sys.write(fd, b"123456", None).unwrap();
+    assert!(sys.next_effect().is_none());
+    assert_eq!(sys.result(), Ok(Err(Errno::FBig)));
+    sys.write(fd, b"12345", None).unwrap();
+    assert_eq!(int(drive(&mut sys, &mut host).unwrap()), Ok(5));
+    let mut bytes = [0; 6];
+    assert_eq!(sys.read(fd, &mut bytes, Some(0)), Ok(5));
+    assert_eq!(&bytes, b"12345\0");
 }
 
 #[test]

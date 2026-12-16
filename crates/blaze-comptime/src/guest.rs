@@ -129,6 +129,11 @@ impl<'a> Guest<'a> {
         }
     }
 
+    /// The caps checked when encoding requests and decoding replies.
+    pub const fn wire_limits(&self) -> WireLimits {
+        self.wire
+    }
+
     pub fn state(&self) -> GuestState {
         match self.phase {
             Phase::Ready => GuestState::Ready,
