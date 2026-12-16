@@ -342,7 +342,7 @@ mod tests {
     use core::mem::size_of;
 
     use blaze_own::testing::Counting;
-    use blaze_own::{BrandedAlloc, DropWith, with_brand};
+    use blaze_own::{BrandedAlloc, DropWith};
 
     use crate::BuildKeyHasher;
 
@@ -354,8 +354,7 @@ mod tests {
         assert_eq!(size_of::<UnmanagedMap<'_, u64, u32>>(), 24);
 
         let counting = Counting::new(blaze_own::testing::heap().alloc());
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(&counting, brand);
+        BrandedAlloc::scope(&counting, |alloc| {
             let mut map: UnmanagedMap<'_, [u8; 32], u32, BuildKeyHasher> =
                 UnmanagedMap::with_hasher(BuildKeyHasher::default());
             assert!(map.is_empty());
@@ -363,7 +362,7 @@ mod tests {
             for i in 0u32..512 {
                 let mut k = [0u8; 32];
                 k[..4].copy_from_slice(&i.to_le_bytes());
-                assert_eq!(map.insert(&alloc, k, i * 3), None);
+                assert_eq!(map.insert(alloc, k, i * 3), None);
             }
             assert_eq!(map.len(), 512);
 
@@ -372,7 +371,7 @@ mod tests {
                 k[..4].copy_from_slice(&i.to_le_bytes());
                 assert_eq!(map.get(&k), Some(&(i * 3)));
                 if i % 2 == 0 {
-                    assert_eq!(map.insert(&alloc, k, i * 7), Some(i * 3));
+                    assert_eq!(map.insert(alloc, k, i * 7), Some(i * 3));
                 }
             }
             for i in (0u32..512).step_by(3) {
@@ -387,11 +386,11 @@ mod tests {
             assert!(map.is_empty());
 
             let k = [0xAAu8; 32];
-            map.insert(&alloc, k, 99);
+            map.insert(alloc, k, 99);
             *map.get_mut(&k).expect("present") = 100;
             assert_eq!(map.get(&k), Some(&100));
 
-            map.drop_with(&alloc);
+            map.drop_with(alloc);
         });
         counting.assert_empty();
     }
@@ -399,22 +398,21 @@ mod tests {
     #[test]
     fn unmanaged_map_try_with_capacity_consumes_linear_map_on_error() {
         let counting = Counting::new(blaze_own::testing::heap().alloc());
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(&counting, brand);
-            match UnmanagedMap::<u64, u32>::try_with_capacity_in(&alloc, usize::MAX) {
+        BrandedAlloc::scope(&counting, |alloc| {
+            match UnmanagedMap::<u64, u32>::try_with_capacity_in(alloc, usize::MAX) {
                 Ok(m) => {
-                    m.free(&alloc);
+                    m.free(alloc);
                     panic!("usize::MAX capacity must fail");
                 }
                 Err(_) => {}
             }
 
-            let mut map = UnmanagedMap::<u64, u32>::try_with_capacity_in(&alloc, 16)
+            let mut map = UnmanagedMap::<u64, u32>::try_with_capacity_in(alloc, 16)
                 .expect("small capacity succeeds");
             assert!(map.capacity() >= 16);
-            assert_eq!(map.insert(&alloc, 42, 7), None);
+            assert_eq!(map.insert(alloc, 42, 7), None);
             assert_eq!(map.get(&42), Some(&7));
-            map.free(&alloc);
+            map.free(alloc);
         });
         counting.assert_empty();
     }

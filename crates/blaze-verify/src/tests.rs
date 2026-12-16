@@ -1,17 +1,15 @@
 //! Unit tests, `blaze-sim` soundness & completeness oracle tests (256+ randomized formulas),
 //! and planted-bug controls for `blaze-verify`.
 //!
-//! Every test runs under [`blaze_own::testing::Counting`] inside [`blaze_own::with_brand`] and
-//! asserts zero leaked allocations (`counting.assert_empty()`).
+//! Tests using [`run_leak_checked`] run under [`BrandedAlloc::scope`] with a [`Counting`]
+//! allocator and check for leaks when the scope ends.
 
 #![blaze::sans_io]
 
 use blaze_own::planted::NoPlant;
 use blaze_own::testing::{Counting, TestHeap};
 use blaze_own::cap::CompactVec;
-use blaze_own::{
-    Alloc, BrandedAlloc, Erased, LinearGuard, String as OwnString, with_brand,
-};
+use blaze_own::{Alloc, BrandedAlloc, Erased, LinearGuard, String as OwnString};
 use blaze_sim::{Broke, Config, Tape, broke, check};
 
 use crate::{ProofHint, ProveBudget, prove_pred_with_budget, verify_contract_with_budget};
@@ -39,10 +37,7 @@ use crate::vc::{
 /// asserting zero leaked blocks on exit.
 fn run_leak_checked<R>(f: impl for<'id, 'a> FnOnce(&BrandedAlloc<'id, Alloc<'a>>) -> R) -> R {
     let erased = Erased::new(Counting::new(TestHeap));
-    let out = with_brand(|brand| {
-        let alloc = BrandedAlloc::new(Alloc::of(&erased), brand);
-        f(&alloc)
-    });
+    let out = BrandedAlloc::scope(Alloc::of(&erased), |alloc| f(alloc));
     erased.inner().assert_empty();
     out
 }

@@ -11,7 +11,7 @@ use blaze_ids::Hasher;
 use blaze_native::Platform as NativePlatform;
 #[cfg(feature = "native")]
 use blaze_native::image::{FixTo as NativeFixTo, Region as NativeRegion, TlsReloc as NativeTlsReloc};
-use blaze_own::{Alloc, BrandedAlloc, DropWith, LinearGuard, with_brand};
+use blaze_own::{Alloc, BrandedAlloc, DropWith, LinearGuard};
 use blaze_own::cap::{String, Vec};
 use blaze_tier::record::{
     Emitted, FormError, RecordView, Sealed, encoded, read as read_record, seal, seal_x86_64,
@@ -753,8 +753,7 @@ fn export_records_par_inner<'a, R: ExportRunner, S: EmitSink>(
     let t_eh_room = runner.now_ns();
     let room = eh_room_with_par(&members, program.personality, platform, program.natives, runner)?;
     times.eh_room_ns = runner.now_ns().saturating_sub(t_eh_room);
-    with_brand(|brand| {
-    let balloc = BrandedAlloc::new(alloc, brand);
+    BrandedAlloc::scope(alloc, |balloc| {
     let (laid, text_plan) = lay_out_plan_par(
         &members,
         program.data,
@@ -766,7 +765,7 @@ fn export_records_par_inner<'a, R: ExportRunner, S: EmitSink>(
         init_plan,
         platform.is_x86_64(),
         incremental,
-        &balloc,
+        balloc,
         runner,
         &mut times,
     )?;
@@ -1133,8 +1132,7 @@ pub(crate) fn export_records_dylib_inner<'a, R: ExportRunner>(
     let t_eh_room = runner.now_ns();
     let room = eh_room_with_par(&members, program.personality, platform, program.natives, runner)?;
     times.eh_room_ns = runner.now_ns().saturating_sub(t_eh_room);
-    with_brand(|brand| {
-    let balloc = BrandedAlloc::new(alloc, brand);
+    BrandedAlloc::scope(alloc, |balloc| {
     let (laid, text_plan) = lay_out_plan_par(
         &members,
         program.data,
@@ -1146,7 +1144,7 @@ pub(crate) fn export_records_dylib_inner<'a, R: ExportRunner>(
         init_plan,
         platform.is_x86_64(),
         IncrementalLayoutConfig::COMPACT,
-        &balloc,
+        balloc,
         runner,
         &mut times,
     )?;

@@ -356,7 +356,6 @@ mod tests {
     use super::*;
     use blaze_cert::bv_lrat::verify_lrat_text;
     use blaze_cert::pcc::{CertKind, EffectManifest, verify_pcc_wire};
-    use blaze_own::with_brand;
     use blaze_verify::{FuncArity, VerifyLimits};
 
     const U8: IntSort = IntSort::Range { min: 0, max: 255 };
@@ -364,8 +363,7 @@ mod tests {
     #[test]
     fn equal_arguments_force_equal_results_but_distinct_arguments_need_not() {
         let alloc = blaze_own::testing::heap().alloc();
-        with_brand(|brand| {
-            let a = &BrandedAlloc::new(alloc, brand);
+        BrandedAlloc::scope(alloc, |a| {
             let mut ir = VerifyIr::new(VerifyLimits::SHIPPED);
             let env = SpecEnv::new();
             let width = BvWidth::new(8, false).expect("u8");
@@ -446,8 +444,7 @@ mod tests {
     #[test]
     fn spec_equation_and_residual_congruence_produce_checked_pcc() {
         let alloc = blaze_own::testing::heap().alloc();
-        with_brand(|brand| {
-            let a = &BrandedAlloc::new(alloc, brand);
+        BrandedAlloc::scope(alloc, |a| {
             let mut ir = VerifyIr::new(VerifyLimits::SHIPPED);
             let mut env = SpecEnv::new();
             let width = BvWidth::new(8, false).expect("u8");

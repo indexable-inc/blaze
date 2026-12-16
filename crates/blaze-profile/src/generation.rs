@@ -1395,30 +1395,28 @@ impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for GenerationLog
 #[test]
 fn radix_paths_share_siblings_and_authenticate_canonical_prefixes() {
     use blaze_own::testing::{Counting, heap};
-    use blaze_own::with_brand;
 
     let counting = Counting::new(heap().alloc());
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(&counting, brand);
-        let mut log = LinearGuard::new(GenerationLog::new(), |l| l.free(&alloc));
-        let mut reverse = LinearGuard::new(GenerationLog::new(), |l| l.free(&alloc));
+    BrandedAlloc::scope(&counting, |alloc| {
+        let mut log = LinearGuard::new(GenerationLog::new(), |l| l.free(alloc));
+        let mut reverse = LinearGuard::new(GenerationLog::new(), |l| l.free(alloc));
         let a = AppHash([1; 32]);
         let b = AppHash([2; 32]);
         let names = [("aa", a), ("a", a), ("aaa", a), ("b", a), ("é", a)];
-        let base = log.promote_batch(&alloc, &names).expect("base");
+        let base = log.promote_batch(alloc, &names).expect("base");
         for &(name, hash) in names.iter().rev() {
-            reverse.promote(&alloc, name, hash).expect("reverse insertion");
+            reverse.promote(alloc, name, hash).expect("reverse insertion");
         }
         let digest = log.get_generation(base).expect("base").root_hash;
         assert_eq!(digest, reverse.active_generation().expect("reverse").root_hash);
         assert_eq!(log.nodes.len(), 2 * names.len() - 1);
         let count = log.nodes.len();
-        log.promote_batch(&alloc, &[("é", a), ("é", b)]).expect("replace");
+        log.promote_batch(alloc, &[("é", a), ("é", b)]).expect("replace");
         // Only the root and the high-bit leaf change. All ASCII keys share a subtree.
         assert_eq!(log.nodes.len(), count + 2);
         assert_eq!(log.leaves.len(), names.len() + 1);
         let mut visited = 0;
-        log.visit_apps(&alloc, |_| true, |_| {
+        log.visit_apps(alloc, |_| true, |_| {
             visited += 1;
             Ok(())
         }).expect("visit shared leaves");
@@ -1427,9 +1425,9 @@ fn radix_paths_share_siblings_and_authenticate_canonical_prefixes() {
         let replaced = log.active_generation().expect("replacement");
         assert_ne!(digest, replaced.root_hash);
         assert!(log.changes(replaced).eq([("é", Some(b))]));
-        log.remove_command(&alloc, "é").expect("remove");
+        log.remove_command(alloc, "é").expect("remove");
         assert!(log.changes(log.active_generation().expect("removed")).eq([("é", None)]));
-        log.promote(&alloc, "é", a).expect("restore");
+        log.promote(alloc, "é", a).expect("restore");
         assert_eq!(log.active_generation().expect("restored").root_hash, digest);
     });
     counting.assert_empty();

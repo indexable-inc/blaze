@@ -5,7 +5,7 @@ use core::alloc::Allocator;
 
 use blaze_own::{
     AThinArcSlice, Alloc, Brand, BrandedAlloc, DropWith, Erased, FixedVec, LinearGuard,
-    cap::CompactVec, with_brand,
+    cap::CompactVec,
 };
 
 #[cfg(test)]
@@ -362,11 +362,10 @@ impl<'a> ParetoHotSet<'a> {
         config: ParetoConfig,
         alloc: Alloc<'a>,
     ) -> Result<Self, HeatError> {
-        with_brand(|brand| {
-            let scratch = BrandedAlloc::new(alloc, brand);
+        BrandedAlloc::scope(alloc, |scratch| {
             let tree = LinearGuard::new(
-                WeightedPatriciaTree::from_canonical_weights(weights, &scratch)?,
-                |tree| tree.free(&scratch),
+                WeightedPatriciaTree::from_canonical_weights(weights, scratch)?,
+                |tree| tree.free(scratch),
             );
             tree.select_pareto(config, alloc)
         })

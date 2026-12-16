@@ -1,16 +1,14 @@
 //! Unit, round-trip, planted-bad-witness, refinement, and end-to-end dogfood tests for the
 //! 2040 verification foundation (`proof_db`, `unsafe_prove`, `codedb`).
 //!
-//! Every test runs under `blaze_own::testing::Counting` inside `blaze_own::with_brand` and
-//! asserts zero leaked allocations (`counting.assert_empty()`).
+//! Each test uses [`BrandedAlloc::scope`] with a [`Counting`] allocator and checks for leaks
+//! when the scope ends.
 
 #![blaze::sans_io]
 
 use blaze_own::testing::{Counting, TestHeap};
 use blaze_own::cap::CompactVec;
-use blaze_own::{
-    Alloc, BrandedAlloc, DropWith, Erased, LinearGuard, String as OwnString, with_brand,
-};
+use blaze_own::{Alloc, BrandedAlloc, DropWith, Erased, LinearGuard, String as OwnString};
 
 use crate::codedb::{
     AddItemOpts, CodeDb, CodeDbError, CodeDbLimits, HotUnverifiedResult, ItemProofStatus,
@@ -34,10 +32,7 @@ use crate::unsafe_prove::{
 
 fn run_leak_checked<R>(f: impl for<'id, 'a> FnOnce(&BrandedAlloc<'id, Alloc<'a>>) -> R) -> R {
     let erased = Erased::new(Counting::new(TestHeap));
-    let out = with_brand(|brand| {
-        let alloc = BrandedAlloc::new(Alloc::of(&erased), brand);
-        f(&alloc)
-    });
+    let out = BrandedAlloc::scope(Alloc::of(&erased), |alloc| f(alloc));
     erased.inner().assert_empty();
     out
 }

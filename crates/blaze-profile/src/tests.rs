@@ -14,7 +14,6 @@ use blaze_own::testing::{Counting, every_failure, heap};
 use blaze_own::{
     Alloc, BrandedAlloc, DropWith, Erased, LinearGuard,
     cap::{CompactVec, Vec},
-    with_brand,
 };
 
 use crate::gc::ReclaimEntries;
@@ -84,9 +83,8 @@ fn code_record_identity_separates_all_dimensions_and_field_boundaries() {
 #[test]
 fn four_apps_cross_app_coderecord_dedup_and_verify_once() {
     let counting = Counting::new(heap().alloc());
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(&counting, brand);
-        let mut store = LinearGuard::new(ProfileStore::new(), |s| s.free(&alloc));
+    BrandedAlloc::scope(&counting, |alloc| {
+        let mut store = LinearGuard::new(ProfileStore::new(), |s| s.free(alloc));
 
         // Shared `bstd` + `blaze_blake3` function CodeRecords reused across all 4 apps.
         let bstd_vec_payload = [0xA1u8; 2048];
@@ -116,7 +114,7 @@ fn four_apps_cross_app_coderecord_dedup_and_verify_once() {
 
         let blaze_hash = store
             .install_app(
-                &alloc,
+                alloc,
                 "blaze",
                 TARGET_TRIPLE,
                 &[r_bstd_vec, r_bstd_map, r_bstd_text, r_blake3_c, r_blake3_t, r_blaze],
@@ -124,7 +122,7 @@ fn four_apps_cross_app_coderecord_dedup_and_verify_once() {
             .expect("install blaze");
         let rg_hash = store
             .install_app(
-                &alloc,
+                alloc,
                 "ripgrep",
                 TARGET_TRIPLE,
                 &[r_bstd_vec, r_bstd_map, r_bstd_text, r_blake3_c, r_blake3_t, r_rg],
@@ -132,7 +130,7 @@ fn four_apps_cross_app_coderecord_dedup_and_verify_once() {
             .expect("install ripgrep");
         let arbor_hash = store
             .install_app(
-                &alloc,
+                alloc,
                 "arbor",
                 TARGET_TRIPLE,
                 &[r_bstd_vec, r_bstd_map, r_bstd_text, r_blake3_c, r_blake3_t, r_arbor],
@@ -140,7 +138,7 @@ fn four_apps_cross_app_coderecord_dedup_and_verify_once() {
             .expect("install arbor");
         let ix_hash = store
             .install_app(
-                &alloc,
+                alloc,
                 "ix",
                 TARGET_TRIPLE,
                 &[r_bstd_vec, r_bstd_map, r_bstd_text, r_blake3_c, r_blake3_t, r_ix],
@@ -215,9 +213,8 @@ fn four_apps_cross_app_coderecord_dedup_and_verify_once() {
 #[test]
 fn tampered_coderecord_and_conflict_rejected_loudly() {
     let counting = Counting::new(heap().alloc());
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(&counting, brand);
-        let mut store = LinearGuard::new(ProfileStore::new(), |s| s.free(&alloc));
+    BrandedAlloc::scope(&counting, |alloc| {
+        let mut store = LinearGuard::new(ProfileStore::new(), |s| s.free(alloc));
 
         let good_payload = [0x5Au8; 512];
         let mut tampered_payload = good_payload;
@@ -227,7 +224,7 @@ fn tampered_coderecord_and_conflict_rejected_loudly() {
         let bad_input = CodeRecordInput { payload: &tampered_payload, ..valid_input };
 
         let err = store
-            .install_app(&alloc, "evil", TARGET_TRIPLE, &[bad_input])
+            .install_app(alloc, "evil", TARGET_TRIPLE, &[bad_input])
             .expect_err("tampered payload must fail loudly");
         assert!(matches!(err, ProfileError::CorruptCodeRecord { .. }));
         // Atomic on error: zero state committed.
@@ -236,7 +233,7 @@ fn tampered_coderecord_and_conflict_rejected_loudly() {
 
         // Install valid app first.
         let _ = store
-            .install_app(&alloc, "good", TARGET_TRIPLE, &[valid_input])
+            .install_app(alloc, "good", TARGET_TRIPLE, &[valid_input])
             .expect("install good");
 
         // The same compilation identity cannot describe two distinct payloads.
@@ -245,14 +242,14 @@ fn tampered_coderecord_and_conflict_rejected_loudly() {
             ..bad_input
         };
         let conflict_err = store
-            .install_app(&alloc, "spoof", TARGET_TRIPLE, &[conflicting_input])
+            .install_app(alloc, "spoof", TARGET_TRIPLE, &[conflicting_input])
             .expect_err("conflicting code record must fail");
         assert!(matches!(conflict_err, ProfileError::ConflictingCodeRecord { .. }));
         assert_eq!(store.registry().app_count(), 1);
 
         // Duplicate record in one manifest must fail loudly.
         let dup_err = store
-            .install_app(&alloc, "dup", TARGET_TRIPLE, &[valid_input, valid_input])
+            .install_app(alloc, "dup", TARGET_TRIPLE, &[valid_input, valid_input])
             .expect_err("duplicate record in manifest must fail");
         assert!(matches!(dup_err, ProfileError::DuplicateRecordInManifest { .. }));
     });
@@ -266,9 +263,8 @@ fn tampered_coderecord_and_conflict_rejected_loudly() {
 #[test]
 fn atomic_promote_and_o1_rollback() {
     let counting = Counting::new(heap().alloc());
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(&counting, brand);
-        let mut store = LinearGuard::new(ProfileStore::new(), |s| s.free(&alloc));
+    BrandedAlloc::scope(&counting, |alloc| {
+        let mut store = LinearGuard::new(ProfileStore::new(), |s| s.free(alloc));
 
         let p_v1 = [0x11u8; 256];
         let p_v2 = [0x22u8; 256];
@@ -276,7 +272,7 @@ fn atomic_promote_and_o1_rollback() {
 
         let blaze_v1 = store
             .install_app(
-                &alloc,
+                alloc,
                 "blaze",
                 TARGET_TRIPLE,
                 &[make_record(b"blaze::v1", b"", TARGET_CHIP, &p_v1)],
@@ -284,7 +280,7 @@ fn atomic_promote_and_o1_rollback() {
             .expect("blaze v1");
         let blaze_v2 = store
             .install_app(
-                &alloc,
+                alloc,
                 "blaze",
                 TARGET_TRIPLE,
                 &[make_record(b"blaze::v2", b"", TARGET_CHIP, &p_v2)],
@@ -292,7 +288,7 @@ fn atomic_promote_and_o1_rollback() {
             .expect("blaze v2");
         let rg_v1 = store
             .install_app(
-                &alloc,
+                alloc,
                 "rg",
                 TARGET_TRIPLE,
                 &[make_record(b"rg::v1", b"", TARGET_CHIP, &p_rg)],
@@ -302,13 +298,13 @@ fn atomic_promote_and_o1_rollback() {
         // Refuses promoting uninstalled AppHash.
         let fake_hash = AppHash::from_bytes([0xFF; 32]);
         assert_eq!(
-            store.promote(&alloc, "ghost", fake_hash),
+            store.promote(alloc, "ghost", fake_hash),
             Err(ProfileError::AppNotFound { app_hash: fake_hash })
         );
 
-        let g1 = store.promote(&alloc, "blaze", blaze_v1).expect("gen 1");
-        let g2 = store.promote(&alloc, "rg", rg_v1).expect("gen 2");
-        let g3 = store.promote(&alloc, "blaze", blaze_v2).expect("gen 3");
+        let g1 = store.promote(alloc, "blaze", blaze_v1).expect("gen 1");
+        let g2 = store.promote(alloc, "rg", rg_v1).expect("gen 2");
+        let g3 = store.promote(alloc, "blaze", blaze_v2).expect("gen 3");
         assert_eq!(g1.raw(), 1);
         assert_eq!(g2.raw(), 2);
         assert_eq!(g3.raw(), 3);
@@ -367,46 +363,45 @@ fn atomic_promote_and_o1_rollback() {
 #[test]
 fn per_directory_pinning_ancestor_walk_and_traversal_rejection() {
     let counting = Counting::new(heap().alloc());
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(&counting, brand);
-        let mut store = LinearGuard::new(ProfileStore::new(), |s| s.free(&alloc));
+    BrandedAlloc::scope(&counting, |alloc| {
+        let mut store = LinearGuard::new(ProfileStore::new(), |s| s.free(alloc));
 
         let p1 = [0x01u8; 128];
         let p2 = [0x02u8; 128];
         let p3 = [0x03u8; 128];
         let blaze_v1 = store
-            .install_app(&alloc, "blaze", TARGET_TRIPLE, &[make_record(b"b1", b"", TARGET_CHIP, &p1)])
+            .install_app(alloc, "blaze", TARGET_TRIPLE, &[make_record(b"b1", b"", TARGET_CHIP, &p1)])
             .expect("v1");
         let blaze_v2 = store
-            .install_app(&alloc, "blaze", TARGET_TRIPLE, &[make_record(b"b2", b"", TARGET_CHIP, &p2)])
+            .install_app(alloc, "blaze", TARGET_TRIPLE, &[make_record(b"b2", b"", TARGET_CHIP, &p2)])
             .expect("v2");
         let blaze_v3 = store
-            .install_app(&alloc, "blaze", TARGET_TRIPLE, &[make_record(b"b3", b"", TARGET_CHIP, &p3)])
+            .install_app(alloc, "blaze", TARGET_TRIPLE, &[make_record(b"b3", b"", TARGET_CHIP, &p3)])
             .expect("v3");
 
-        let g1 = store.promote(&alloc, "blaze", blaze_v3).expect("global v3");
+        let g1 = store.promote(alloc, "blaze", blaze_v3).expect("global v3");
 
         // Pin repoA -> blaze@v1, repoB -> blaze@v2, nested repoA/sub -> blaze@v3.
-        store.pin_directory(&alloc, "/work/repoA/", "blaze", blaze_v1).expect("pin repoA");
-        store.pin_directory(&alloc, "/work/repoB", "blaze", blaze_v2).expect("pin repoB");
+        store.pin_directory(alloc, "/work/repoA/", "blaze", blaze_v1).expect("pin repoA");
+        store.pin_directory(alloc, "/work/repoB", "blaze", blaze_v2).expect("pin repoB");
         store
-            .pin_directory(&alloc, "/work/repoA/sub", "blaze", blaze_v3)
+            .pin_directory(alloc, "/work/repoA/sub", "blaze", blaze_v3)
             .expect("pin nested");
         // Windows path pinning (normalized to `C:/Projects/WinRepo`).
         store
-            .pin_directory(&alloc, "c:\\Projects\\WinRepo\\", "blaze", blaze_v2)
+            .pin_directory(alloc, "c:\\Projects\\WinRepo\\", "blaze", blaze_v2)
             .expect("pin windows");
 
         // Simultaneous per-directory resolution: repoA gets v1, repoB gets v2!
         let r_a = store
-            .resolve_command(&alloc, "/work/repoA/crates/core", "blaze")
+            .resolve_command(alloc, "/work/repoA/crates/core", "blaze")
             .expect("resolve repoA")
             .expect("found");
         assert_eq!(r_a.app_hash, blaze_v1);
         assert_eq!(r_a.source, ResolutionSource::DirectoryPin { ancestor_depth: 2 });
 
         let r_b = store
-            .resolve_command(&alloc, "/work/repoB/src", "blaze")
+            .resolve_command(alloc, "/work/repoB/src", "blaze")
             .expect("resolve repoB")
             .expect("found");
         assert_eq!(r_b.app_hash, blaze_v2);
@@ -414,7 +409,7 @@ fn per_directory_pinning_ancestor_walk_and_traversal_rejection() {
 
         // Nested override wins over parent repoA pin.
         let r_nested = store
-            .resolve_command(&alloc, "/work/repoA/sub/deep", "blaze")
+            .resolve_command(alloc, "/work/repoA/sub/deep", "blaze")
             .expect("resolve nested")
             .expect("found");
         assert_eq!(r_nested.app_hash, blaze_v3);
@@ -422,7 +417,7 @@ fn per_directory_pinning_ancestor_walk_and_traversal_rejection() {
 
         // Unpinned directory falls back to active_gen (v3).
         let r_global = store
-            .resolve_command(&alloc, "/work/other/dir", "blaze")
+            .resolve_command(alloc, "/work/other/dir", "blaze")
             .expect("resolve global")
             .expect("found");
         assert_eq!(r_global.app_hash, blaze_v3);
@@ -430,7 +425,7 @@ fn per_directory_pinning_ancestor_walk_and_traversal_rejection() {
 
         // Windows ancestor walk matches normalized drive & slash form.
         let r_win = store
-            .resolve_command(&alloc, "C:\\Projects\\WinRepo\\crates\\cli", "blaze")
+            .resolve_command(alloc, "C:\\Projects\\WinRepo\\crates\\cli", "blaze")
             .expect("resolve win")
             .expect("found");
         assert_eq!(r_win.app_hash, blaze_v2);
@@ -447,12 +442,12 @@ fn per_directory_pinning_ancestor_walk_and_traversal_rejection() {
         ];
         for bad in traversal_cases {
             assert_eq!(
-                store.resolve_command(&alloc, bad, "blaze"),
+                store.resolve_command(alloc, bad, "blaze"),
                 Err(ProfileError::PathTraversal),
                 "expected PathTraversal for {bad}"
             );
             assert_eq!(
-                store.pin_directory(&alloc, bad, "blaze", blaze_v1),
+                store.pin_directory(alloc, bad, "blaze", blaze_v1),
                 Err(ProfileError::PathTraversal),
                 "expected PathTraversal on pin for {bad}"
             );
@@ -461,7 +456,7 @@ fn per_directory_pinning_ancestor_walk_and_traversal_rejection() {
         let invalid_cases = ["", "relative/path", "/work//repoA", "/work/repoA\0x", "C://foo"];
         for bad in invalid_cases {
             assert_eq!(
-                store.resolve_command(&alloc, bad, "blaze"),
+                store.resolve_command(alloc, bad, "blaze"),
                 Err(ProfileError::InvalidPath),
                 "expected InvalidPath for {bad}"
             );
@@ -528,9 +523,8 @@ fn assert_gc_oracle<'id, A: core::alloc::Allocator>(
 #[test]
 fn gc_reclaims_dead_gen_preserves_shared_and_planted_bug_controls() {
     let counting = Counting::new(heap().alloc());
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(&counting, brand);
-        let mut store = LinearGuard::new(ProfileStore::new(), |s| s.free(&alloc));
+    BrandedAlloc::scope(&counting, |alloc| {
+        let mut store = LinearGuard::new(ProfileStore::new(), |s| s.free(alloc));
 
         let shared_bstd = [0xAAu8; 4096];
         let shared_blake3 = [0xBBu8; 2048];
@@ -552,16 +546,16 @@ fn gc_reclaims_dead_gen_preserves_shared_and_planted_bug_controls() {
         let arbor_rec_hash = compute_code_record_hash(r_arbor.identity);
 
         let blaze_v1 = store
-            .install_app(&alloc, "blaze", TARGET_TRIPLE, &[r_bstd, r_blake3, r_v1])
+            .install_app(alloc, "blaze", TARGET_TRIPLE, &[r_bstd, r_blake3, r_v1])
             .expect("blaze v1");
         let blaze_v2 = store
-            .install_app(&alloc, "blaze", TARGET_TRIPLE, &[r_bstd, r_blake3, r_v2])
+            .install_app(alloc, "blaze", TARGET_TRIPLE, &[r_bstd, r_blake3, r_v2])
             .expect("blaze v2");
         let rg_v1 = store
-            .install_app(&alloc, "ripgrep", TARGET_TRIPLE, &[r_bstd, r_blake3, r_rg])
+            .install_app(alloc, "ripgrep", TARGET_TRIPLE, &[r_bstd, r_blake3, r_rg])
             .expect("rg v1");
         let arbor_v1 = store
-            .install_app(&alloc, "arbor", TARGET_TRIPLE, &[r_bstd, r_arbor])
+            .install_app(alloc, "arbor", TARGET_TRIPLE, &[r_bstd, r_arbor])
             .expect("arbor v1");
 
         let bstd_page_id = store.registry().lookup_page(&bstd_hash).expect("bstd pid");
@@ -569,11 +563,11 @@ fn gc_reclaims_dead_gen_preserves_shared_and_planted_bug_controls() {
 
         // gen 1: blaze@v1 + rg@v1. gen 2: blaze@v2 + rg@v1. arbor@v1 pinned only via directory.
         let g1 = store
-            .promote_batch(&alloc, &[("blaze", blaze_v1), ("rg", rg_v1)])
+            .promote_batch(alloc, &[("blaze", blaze_v1), ("rg", rg_v1)])
             .expect("gen 1");
-        let g2 = store.promote(&alloc, "blaze", blaze_v2).expect("gen 2");
+        let g2 = store.promote(alloc, "blaze", blaze_v2).expect("gen 2");
         store
-            .pin_directory(&alloc, "/work/arbor_repo", "arbor", arbor_v1)
+            .pin_directory(alloc, "/work/arbor_repo", "arbor", arbor_v1)
             .expect("pin arbor dir");
 
         let slab_before = store.registry().physical_slab_bytes();
@@ -606,10 +600,10 @@ fn gc_reclaims_dead_gen_preserves_shared_and_planted_bug_controls() {
                     live_records_count: 5,
                     reclaimable_bytes: 4096,
                 },
-                |p| p.free(&alloc),
+                |p| p.free(alloc),
             );
             assert_eq!(
-                store.apply_gc(&alloc, &bad_plan),
+                store.apply_gc(alloc, &bad_plan),
                 Err(ProfileError::CannotReclaimLiveRecord { record_hash: bstd_hash })
             );
             // Nothing was mutated on refusal.
@@ -619,8 +613,8 @@ fn gc_reclaims_dead_gen_preserves_shared_and_planted_bug_controls() {
 
         // Omitting the last owner's unshared record must abort before mutation.
         let plan = LinearGuard::new(
-            store.plan_gc(&alloc, GcPolicy::strict()).expect("plan gc"),
-            |p| p.free(&alloc),
+            store.plan_gc(alloc, GcPolicy::strict()).expect("plan gc"),
+            |p| p.free(alloc),
         );
         assert_eq!(plan.dead_generations.as_slice(), &[g1]);
         assert_eq!(plan.dead_apps.as_slice(), &[blaze_v1]);
@@ -646,17 +640,17 @@ fn gc_reclaims_dead_gen_preserves_shared_and_planted_bug_controls() {
                     live_records_count: 6,
                     reclaimable_bytes: 0,
                 },
-                |p| p.free(&alloc),
+                |p| p.free(alloc),
             );
-            let before = LinearGuard::new(store.encode_wire(&alloc).expect("before"), |e| e.free(&alloc));
+            let before = LinearGuard::new(store.encode_wire(alloc).expect("before"), |e| e.free(alloc));
             assert_eq!(
-                store.apply_gc(&alloc, &buggy_plan),
+                store.apply_gc(alloc, &buggy_plan),
                 Err(ProfileError::WireOrphanPage { record_hash: v1_rec_hash })
             );
-            let after = LinearGuard::new(store.encode_wire(&alloc).expect("after"), |e| e.free(&alloc));
+            let after = LinearGuard::new(store.encode_wire(alloc).expect("after"), |e| e.free(alloc));
             assert_eq!(before.as_bytes(), after.as_bytes());
         }
-        let report = store.apply_gc(&alloc, &plan).expect("apply complete plan");
+        let report = store.apply_gc(alloc, &plan).expect("apply complete plan");
         assert_eq!(report.reclaimed_records, 1);
         assert_eq!(report.reclaimed_bytes, 1500);
 
@@ -684,23 +678,23 @@ fn gc_reclaims_dead_gen_preserves_shared_and_planted_bug_controls() {
         // Rollback into reclaimed gen 1 fails cleanly (no dangling generation).
         assert_eq!(store.rollback(), Err(ProfileError::GenerationNotFound { id: g1 }));
 
-        assert_gc_oracle(&alloc, &store, GcPolicy::strict());
+        assert_gc_oracle(alloc, &store, GcPolicy::strict());
 
         // Unpin `/work/arbor_repo` and run GC -> `arbor@v1` and `arbor_only` are reclaimed while
         // shared `bstd` stays alive (still referenced by `blaze@v2` and `rg@v1`).
-        assert!(store.unpin_directory(&alloc, "/work/arbor_repo", "arbor").expect("unpin"));
+        assert!(store.unpin_directory(alloc, "/work/arbor_repo", "arbor").expect("unpin"));
         let plan2 = LinearGuard::new(
-            store.plan_gc(&alloc, GcPolicy::strict()).expect("plan2"),
-            |p| p.free(&alloc),
+            store.plan_gc(alloc, GcPolicy::strict()).expect("plan2"),
+            |p| p.free(alloc),
         );
         assert_eq!(plan2.dead_apps.as_slice(), &[arbor_v1]);
         assert_eq!(plan2.dead_records.as_slice(), &[arbor_rec_hash]);
-        let rep2 = store.apply_gc(&alloc, &plan2).expect("apply2");
+        let rep2 = store.apply_gc(alloc, &plan2).expect("apply2");
         assert_eq!(rep2.reclaimed_apps, 1);
         assert_eq!(rep2.reclaimed_records, 1);
         assert_eq!(rep2.reclaimed_bytes, 1800);
         assert_eq!(store.registry().lookup_page(&bstd_hash), Some(bstd_page_id));
-        assert_gc_oracle(&alloc, &store, GcPolicy::strict());
+        assert_gc_oracle(alloc, &store, GcPolicy::strict());
     });
     counting.assert_empty();
 }
@@ -708,30 +702,29 @@ fn gc_reclaims_dead_gen_preserves_shared_and_planted_bug_controls() {
 #[test]
 fn stale_gc_plan_cannot_orphan_a_previously_shared_page() {
     let counting = Counting::new(heap().alloc());
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(&counting, brand);
-        let mut store = LinearGuard::new(ProfileStore::new(), |s| s.free(&alloc));
+    BrandedAlloc::scope(&counting, |alloc| {
+        let mut store = LinearGuard::new(ProfileStore::new(), |s| s.free(alloc));
         let shared = make_record(b"shared", b"", TARGET_CHIP, b"code");
         let record_hash = compute_code_record_hash(shared.identity);
-        let a = store.install_app(&alloc, "a", TARGET_TRIPLE, &[shared]).expect("install a");
-        let b = store.install_app(&alloc, "b", TARGET_TRIPLE, &[shared]).expect("install b");
-        store.pin_directory(&alloc, "/work", "cmd", a).expect("pin a");
+        let a = store.install_app(alloc, "a", TARGET_TRIPLE, &[shared]).expect("install a");
+        let b = store.install_app(alloc, "b", TARGET_TRIPLE, &[shared]).expect("install b");
+        store.pin_directory(alloc, "/work", "cmd", a).expect("pin a");
         let stale = LinearGuard::new(
-            store.plan_gc(&alloc, GcPolicy::strict()).expect("plan to remove b"),
-            |p| p.free(&alloc),
+            store.plan_gc(alloc, GcPolicy::strict()).expect("plan to remove b"),
+            |p| p.free(alloc),
         );
         assert_eq!(stale.dead_apps.as_slice(), &[b]);
         assert!(stale.dead_records.is_empty());
-        store.pin_directory(&alloc, "/work", "cmd", b).expect("replace pin");
+        store.pin_directory(alloc, "/work", "cmd", b).expect("replace pin");
         let fresh = LinearGuard::new(
-            store.plan_gc(&alloc, GcPolicy::strict()).expect("plan to remove a"),
-            |p| p.free(&alloc),
+            store.plan_gc(alloc, GcPolicy::strict()).expect("plan to remove a"),
+            |p| p.free(alloc),
         );
-        assert_eq!(store.apply_gc(&alloc, &fresh).expect("remove a").reclaimed_apps, 1);
-        assert!(store.unpin_directory(&alloc, "/work", "cmd").expect("unpin b"));
-        assert_eq!(store.apply_gc(&alloc, &stale), Err(ProfileError::WireOrphanPage { record_hash }));
+        assert_eq!(store.apply_gc(alloc, &fresh).expect("remove a").reclaimed_apps, 1);
+        assert!(store.unpin_directory(alloc, "/work", "cmd").expect("unpin b"));
+        assert_eq!(store.apply_gc(alloc, &stale), Err(ProfileError::WireOrphanPage { record_hash }));
         assert!(store.registry().contains_app(&b));
-        store.encode_wire(&alloc).expect("still encodable").free(&alloc);
+        store.encode_wire(alloc).expect("still encodable").free(alloc);
     });
     counting.assert_empty();
 }
@@ -755,21 +748,20 @@ fn profile_payloads_share_extent_identity_by_role() {
 #[test]
 fn exhausted_generation_keeps_wire_and_active_root_unchanged() {
     let counting = Counting::new(heap().alloc());
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(&counting, brand);
-        let mut store = LinearGuard::new(ProfileStore::new(), |s| s.free(&alloc));
+    BrandedAlloc::scope(&counting, |alloc| {
+        let mut store = LinearGuard::new(ProfileStore::new(), |s| s.free(alloc));
         let app = store
-            .install_app(&alloc, "tool", TARGET_TRIPLE, &[make_record(b"v1", b"", TARGET_CHIP, b"one")])
+            .install_app(alloc, "tool", TARGET_TRIPLE, &[make_record(b"v1", b"", TARGET_CHIP, b"one")])
             .expect("install");
-        let active = store.promote(&alloc, "tool", app).expect("active");
+        let active = store.promote(alloc, "tool", app).expect("active");
         store.generations.set_wire_header_state(u64::MAX - 1, Some(active)).expect("last valid next id");
-        let before = LinearGuard::new(store.encode_wire(&alloc).expect("before"), |e| e.free(&alloc));
-        assert_eq!(store.remove_command(&alloc, "tool"), Err(ProfileError::GenerationIdOverflow));
-        let after = LinearGuard::new(store.encode_wire(&alloc).expect("after"), |e| e.free(&alloc));
+        let before = LinearGuard::new(store.encode_wire(alloc).expect("before"), |e| e.free(alloc));
+        assert_eq!(store.remove_command(alloc, "tool"), Err(ProfileError::GenerationIdOverflow));
+        let after = LinearGuard::new(store.encode_wire(alloc).expect("after"), |e| e.free(alloc));
         assert_eq!(before.as_bytes(), after.as_bytes());
         let loaded = LinearGuard::new(
-            ProfileStore::decode_wire(&alloc, after.as_bytes()).expect("round trip"),
-            |d| d.free(&alloc),
+            ProfileStore::decode_wire(alloc, after.as_bytes()).expect("round trip"),
+            |d| d.free(alloc),
         );
         assert_eq!(loaded.store.generations().active_generation_id(), Some(active));
         assert_eq!(loaded.store.generations().next_generation_id(), u64::MAX - 1);
@@ -780,25 +772,24 @@ fn exhausted_generation_keeps_wire_and_active_root_unchanged() {
 #[test]
 fn generation_wire_shares_unchanged_bindings_across_branches_and_gc() {
     let counting = Counting::new(heap().alloc());
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(&counting, brand);
-        let mut store = LinearGuard::new(ProfileStore::new(), |s| s.free(&alloc));
+    BrandedAlloc::scope(&counting, |alloc| {
+        let mut store = LinearGuard::new(ProfileStore::new(), |s| s.free(alloc));
         let first = store
-            .install_app(&alloc, "tool", TARGET_TRIPLE, &[make_record(b"v1", b"", TARGET_CHIP, b"one")])
+            .install_app(alloc, "tool", TARGET_TRIPLE, &[make_record(b"v1", b"", TARGET_CHIP, b"one")])
             .expect("install v1");
         let second = store
-            .install_app(&alloc, "tool", TARGET_TRIPLE, &[make_record(b"v2", b"", TARGET_CHIP, b"two")])
+            .install_app(alloc, "tool", TARGET_TRIPLE, &[make_record(b"v2", b"", TARGET_CHIP, b"two")])
             .expect("install v2");
         let names = [
             "a", "aa", "ab", "ac", "ad", "ae", "af", "ag", "ah", "ai", "aj", "ak", "al",
             "am", "an", "ao", "ap", "aq", "ar", "as", "at", "au", "av", "aw", "ax", "ay",
         ];
-        let base = store.promote_batch(&alloc, &names.map(|name| (name, first))).expect("base");
-        let initial = LinearGuard::new(store.encode_wire(&alloc).expect("base wire"), |e| e.free(&alloc));
+        let base = store.promote_batch(alloc, &names.map(|name| (name, first))).expect("base");
+        let initial = LinearGuard::new(store.encode_wire(alloc).expect("base wire"), |e| e.free(alloc));
         let mut tip = base;
         for round in 0..24 {
             let app = if round % 2 == 0 { second } else { first };
-            tip = store.promote(&alloc, "a", app).expect("replace prefix");
+            tip = store.promote(alloc, "a", app).expect("replace prefix");
         }
         let log = store.generations();
         assert_eq!(
@@ -806,13 +797,13 @@ fn generation_wire_shares_unchanged_bindings_across_branches_and_gc() {
             log.get_generation(tip).expect("tip").root_hash
         );
         store.switch_generation(base).expect("fork");
-        let fork = store.remove_command(&alloc, "a").expect("delete prefix");
-        let image = LinearGuard::new(store.encode_wire(&alloc).expect("history"), |e| e.free(&alloc));
+        let fork = store.remove_command(alloc, "a").expect("delete prefix");
+        let image = LinearGuard::new(store.encode_wire(alloc).expect("history"), |e| e.free(alloc));
         // Even just the unchanged app hashes in flat snapshots would exceed this bound.
         assert!(image.as_bytes().len() - initial.as_bytes().len() < 25 * (names.len() - 1) * 32);
         let mut decoded = LinearGuard::new(
-            ProfileStore::decode_wire(&alloc, image.as_bytes()).expect("decode history"),
-            |d| d.free(&alloc),
+            ProfileStore::decode_wire(alloc, image.as_bytes()).expect("decode history"),
+            |d| d.free(alloc),
         );
         let restored = &mut decoded.store;
         assert_eq!(restored.generations().active_generation_id(), Some(fork));
@@ -827,14 +818,14 @@ fn generation_wire_shares_unchanged_bindings_across_branches_and_gc() {
 
         // Removing the parent must leave the surviving branch independently decodable.
         restored.switch_generation(fork).expect("select fork");
-        let plan = LinearGuard::new(restored.plan_gc(&alloc, GcPolicy::strict()).expect("plan"), |p| {
-            p.free(&alloc)
+        let plan = LinearGuard::new(restored.plan_gc(alloc, GcPolicy::strict()).expect("plan"), |p| {
+            p.free(alloc)
         });
-        restored.apply_gc(&alloc, &plan).expect("prune");
-        let pruned = LinearGuard::new(restored.encode_wire(&alloc).expect("encode fork"), |e| e.free(&alloc));
+        restored.apply_gc(alloc, &plan).expect("prune");
+        let pruned = LinearGuard::new(restored.encode_wire(alloc).expect("encode fork"), |e| e.free(alloc));
         let mut survivor = LinearGuard::new(
-            ProfileStore::decode_wire(&alloc, pruned.as_bytes()).expect("decode fork"),
-            |d| d.free(&alloc),
+            ProfileStore::decode_wire(alloc, pruned.as_bytes()).expect("decode fork"),
+            |d| d.free(alloc),
         );
         assert_eq!(survivor.store.rollback(), Err(ProfileError::GenerationNotFound { id: base }));
         let active = survivor.store.generations().active_generation().expect("surviving fork");
@@ -849,8 +840,7 @@ fn generation_wire_shares_unchanged_bindings_across_branches_and_gc() {
 #[test]
 fn wire_bzex01_roundtrip_determinism_and_1bit_corruption() {
     let counting = Counting::new(heap().alloc());
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(&counting, brand);
+    BrandedAlloc::scope(&counting, |alloc| {
 
         let shared_a = [0x61u8; 512];
         let shared_b = [0x62u8; 384];
@@ -863,42 +853,42 @@ fn wire_bzex01_roundtrip_determinism_and_1bit_corruption() {
         let r_u2 = make_record(b"ix::main", b"", TARGET_CHIP, &uniq_2);
 
         // Build Store A installing apps in order (blaze, ix).
-        let mut store_a = LinearGuard::new(ProfileStore::new(), |s| s.free(&alloc));
+        let mut store_a = LinearGuard::new(ProfileStore::new(), |s| s.free(alloc));
         let h_blaze_a = store_a
-            .install_app(&alloc, "blaze", TARGET_TRIPLE, &[r_sa, r_sb, r_u1])
+            .install_app(alloc, "blaze", TARGET_TRIPLE, &[r_sa, r_sb, r_u1])
             .expect("a blaze");
         let h_ix_a = store_a
-            .install_app(&alloc, "ix", TARGET_TRIPLE, &[r_sa, r_sb, r_u2])
+            .install_app(alloc, "ix", TARGET_TRIPLE, &[r_sa, r_sb, r_u2])
             .expect("a ix");
-        let g1_a = store_a.promote(&alloc, "blaze", h_blaze_a).expect("g1");
+        let g1_a = store_a.promote(alloc, "blaze", h_blaze_a).expect("g1");
         store_a.pin_generation(g1_a).expect("pin g1");
-        let _g2_a = store_a.promote(&alloc, "ix", h_ix_a).expect("g2");
+        let _g2_a = store_a.promote(alloc, "ix", h_ix_a).expect("g2");
         store_a
-            .pin_directory(&alloc, "/work/repoA", "blaze", h_blaze_a)
+            .pin_directory(alloc, "/work/repoA", "blaze", h_blaze_a)
             .expect("pin a");
 
         // Build Store B installing apps in REVERSE order (ix, blaze) — wire bytes MUST be identical!
-        let mut store_b = LinearGuard::new(ProfileStore::new(), |s| s.free(&alloc));
+        let mut store_b = LinearGuard::new(ProfileStore::new(), |s| s.free(alloc));
         let h_ix_b = store_b
-            .install_app(&alloc, "ix", TARGET_TRIPLE, &[r_sa, r_sb, r_u2])
+            .install_app(alloc, "ix", TARGET_TRIPLE, &[r_sa, r_sb, r_u2])
             .expect("b ix");
         let h_blaze_b = store_b
-            .install_app(&alloc, "blaze", TARGET_TRIPLE, &[r_sa, r_sb, r_u1])
+            .install_app(alloc, "blaze", TARGET_TRIPLE, &[r_sa, r_sb, r_u1])
             .expect("b blaze");
         assert_eq!(h_blaze_a, h_blaze_b);
         assert_eq!(h_ix_a, h_ix_b);
-        let g1_b = store_b.promote(&alloc, "blaze", h_blaze_b).expect("g1");
+        let g1_b = store_b.promote(alloc, "blaze", h_blaze_b).expect("g1");
         store_b.pin_generation(g1_b).expect("pin g1");
-        let _g2_b = store_b.promote(&alloc, "ix", h_ix_b).expect("g2");
+        let _g2_b = store_b.promote(alloc, "ix", h_ix_b).expect("g2");
         store_b
-            .pin_directory(&alloc, "/work/repoA", "blaze", h_blaze_b)
+            .pin_directory(alloc, "/work/repoA", "blaze", h_blaze_b)
             .expect("pin b");
 
-        let enc_a = LinearGuard::new(store_a.encode_wire(&alloc).expect("encode a"), |e| {
-            e.free(&alloc)
+        let enc_a = LinearGuard::new(store_a.encode_wire(alloc).expect("encode a"), |e| {
+            e.free(alloc)
         });
-        let enc_b = LinearGuard::new(store_b.encode_wire(&alloc).expect("encode b"), |e| {
-            e.free(&alloc)
+        let enc_b = LinearGuard::new(store_b.encode_wire(alloc).expect("encode b"), |e| {
+            e.free(alloc)
         });
 
         let manifest = UnifiedExtentManifest::decode(enc_a.as_bytes()).expect("authenticated prefix");
@@ -911,8 +901,8 @@ fn wire_bzex01_roundtrip_determinism_and_1bit_corruption() {
 
         // Round-trip decode & full verification.
         let decoded = LinearGuard::new(
-            ProfileStore::decode_wire(&alloc, enc_a.as_bytes()).expect("decode wire"),
-            |d| d.free(&alloc),
+            ProfileStore::decode_wire(alloc, enc_a.as_bytes()).expect("decode wire"),
+            |d| d.free(alloc),
         );
         assert_eq!(decoded.root_digest, enc_a.root_digest);
         assert_eq!(decoded.store.dedup_stats(), store_a.dedup_stats());
@@ -931,8 +921,8 @@ fn wire_bzex01_roundtrip_determinism_and_1bit_corruption() {
 
         // Re-encoding decoded store reproduces byte-for-byte identical BZEX01 wire image.
         let enc_rt = LinearGuard::new(
-            decoded.store.encode_wire(&alloc).expect("re-encode"),
-            |e| e.free(&alloc),
+            decoded.store.encode_wire(alloc).expect("re-encode"),
+            |e| e.free(alloc),
         );
         assert_eq!(enc_rt.as_bytes(), enc_a.as_bytes());
 
@@ -948,7 +938,7 @@ fn wire_bzex01_roundtrip_determinism_and_1bit_corruption() {
         ];
         let erased = Erased::new(alloc.alloc());
         let handle = erased.handle();
-        let store_alloc = &alloc;
+        let store_alloc = alloc;
         with alloc = handle {
             for &offset in &probe_offsets {
                 let mut corrupted = LinearGuard::new(
@@ -1024,29 +1014,28 @@ fn exhaustive_oom_zero_leaks_and_no_panics() {
 
     let base = heap().alloc();
     let points = every_failure(&base, |failing_alloc| -> Result<(), ProfileError> {
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(failing_alloc, brand);
-            let mut store = LinearGuard::new(ProfileStore::new(), |s| s.free(&alloc));
+        BrandedAlloc::scope(failing_alloc, |alloc| {
+            let mut store = LinearGuard::new(ProfileStore::new(), |s| s.free(alloc));
 
-            let a1 = store.install_app(&alloc, "app1", TARGET_TRIPLE, &[r_s, r_1])?;
-            let a2 = store.install_app(&alloc, "app2", TARGET_TRIPLE, &[r_s, r_2])?;
-            let _g1 = store.promote(&alloc, "app", a1)?;
-            let _g2 = store.promote(&alloc, "app", a2)?;
+            let a1 = store.install_app(alloc, "app1", TARGET_TRIPLE, &[r_s, r_1])?;
+            let a2 = store.install_app(alloc, "app2", TARGET_TRIPLE, &[r_s, r_2])?;
+            let _g1 = store.promote(alloc, "app", a1)?;
+            let _g2 = store.promote(alloc, "app", a2)?;
             // Do NOT pin `a1` so GC actually reclaims `g1`, `a1`, and `r_1`, exercising
             // atomic payload & key slab compaction under every OOM failure point!
-            let plan = LinearGuard::new(store.plan_gc(&alloc, GcPolicy::strict())?, |p| {
-                p.free(&alloc)
+            let plan = LinearGuard::new(store.plan_gc(alloc, GcPolicy::strict())?, |p| {
+                p.free(alloc)
             });
-            let _ = store.apply_gc(&alloc, &plan)?;
+            let _ = store.apply_gc(alloc, &plan)?;
             // Post-GC invariant: physical_slab_bytes always matches dedup_stats().physical_bytes.
             assert_eq!(
                 u64::try_from(store.registry().physical_slab_bytes()).unwrap_or(u64::MAX),
                 store.dedup_stats().physical_bytes
             );
-            store.pin_directory(&alloc, "/work/p", "app", a2)?;
-            let encoded = LinearGuard::new(store.encode_wire(&alloc)?, |e| e.free(&alloc));
-            let decoded = ProfileStore::decode_wire(&alloc, encoded.as_bytes())?;
-            decoded.free(&alloc);
+            store.pin_directory(alloc, "/work/p", "app", a2)?;
+            let encoded = LinearGuard::new(store.encode_wire(alloc)?, |e| e.free(alloc));
+            let decoded = ProfileStore::decode_wire(alloc, encoded.as_bytes())?;
+            decoded.free(alloc);
             Ok(())
         })
     })
@@ -1093,14 +1082,13 @@ fn wrap_wire_body(body: &[u8], payload: Option<&[u8]>) -> CompactVec<u8> using a
 #[test]
 fn impossible_wire_sizes_fail_before_allocating() {
     let counting = Counting::new(heap().alloc());
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(&counting, brand);
+    BrandedAlloc::scope(&counting, |alloc| {
         let reject = |wire: &[u8], expected: ProfileError| {
             let before = counting.allocations();
-            match ProfileStore::decode_wire(&alloc, wire) {
+            match ProfileStore::decode_wire(alloc, wire) {
                 Err(error) => assert_eq!(error, expected),
                 Ok(decoded) => {
-                    decoded.free(&alloc);
+                    decoded.free(alloc);
                     panic!("accepted impossible profile sizes");
                 }
             }
@@ -1159,8 +1147,7 @@ fn impossible_wire_sizes_fail_before_allocating() {
 #[test]
 fn crafted_wire_inner_validation_adversarial() {
     let counting = Counting::new(heap().alloc());
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(&counting, brand);
+    BrandedAlloc::scope(&counting, |alloc| {
 
         let bundle = UnifiedExtentManifest::encode(
             ExtentManifestMode::InlineStream, ManifestRole::StoreBundle, &[], &[],
@@ -1173,10 +1160,10 @@ fn crafted_wire_inner_validation_adversarial() {
             (bundle, ProfileError::WireWrongRole),
             (oversized, ProfileError::WireLimitExceeded),
         ] {
-            match ProfileStore::decode_wire(&alloc, &header) {
+            match ProfileStore::decode_wire(alloc, &header) {
                 Err(error) => assert_eq!(error, expected),
                 Ok(decoded) => {
-                    decoded.free(&alloc);
+                    decoded.free(alloc);
                     panic!("accepted an invalid profile header");
                 }
             }
@@ -1184,7 +1171,7 @@ fn crafted_wire_inner_validation_adversarial() {
 
         let erased = Erased::new(alloc.alloc());
         let handle = erased.handle();
-        let store_alloc = &alloc;
+        let store_alloc = alloc;
         with alloc = handle {
             // 1. Forged CodeRecordHash (valid payload digest & valid outer BLAKE3 checksum, wrong key!).
             {
@@ -1308,26 +1295,25 @@ fn crafted_wire_inner_validation_adversarial() {
 #[test]
 fn root_pins_windows_aliases_ancestor_retention_and_gc_slot_reuse() {
     let counting = Counting::new(heap().alloc());
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(&counting, brand);
-        let mut store = LinearGuard::new(ProfileStore::new(), |s| s.free(&alloc));
+    BrandedAlloc::scope(&counting, |alloc| {
+        let mut store = LinearGuard::new(ProfileStore::new(), |s| s.free(alloc));
 
         let p1 = [0x10u8; 64];
         let p2 = [0x20u8; 64];
         let p3 = [0x30u8; 64];
         let a1 = store
-            .install_app(&alloc, "tool", TARGET_TRIPLE, &[make_record(b"t1", b"", TARGET_CHIP, &p1)])
+            .install_app(alloc, "tool", TARGET_TRIPLE, &[make_record(b"t1", b"", TARGET_CHIP, &p1)])
             .expect("a1");
         let a2 = store
-            .install_app(&alloc, "tool", TARGET_TRIPLE, &[make_record(b"t2", b"", TARGET_CHIP, &p2)])
+            .install_app(alloc, "tool", TARGET_TRIPLE, &[make_record(b"t2", b"", TARGET_CHIP, &p2)])
             .expect("a2");
         let a3 = store
-            .install_app(&alloc, "tool", TARGET_TRIPLE, &[make_record(b"t3", b"", TARGET_CHIP, &p3)])
+            .install_app(alloc, "tool", TARGET_TRIPLE, &[make_record(b"t3", b"", TARGET_CHIP, &p3)])
             .expect("a3");
 
         // Root `/` and `C:/` pinning & descendant resolution via both APIs.
-        store.pin_directory(&alloc, "/", "tool", a1).expect("pin /");
-        store.pin_directory(&alloc, "c:\\", "tool", a2).expect("pin C:/");
+        store.pin_directory(alloc, "/", "tool", a1).expect("pin /");
+        store.pin_directory(alloc, "c:\\", "tool", a2).expect("pin C:/");
         assert_eq!(
             store.resolve_command_canonical("/", "tool").expect("root").map(|r| (r.app_hash, r.source)),
             Some((a1, ResolutionSource::DirectoryPin { ancestor_depth: 0 }))
@@ -1342,7 +1328,7 @@ fn root_pins_windows_aliases_ancestor_retention_and_gc_slot_reuse() {
         );
 
         // Equivalent Windows spellings replace existing pin rather than duplicating.
-        store.pin_directory(&alloc, "C:/", "tool", a3).expect("replace C:/");
+        store.pin_directory(alloc, "C:/", "tool", a3).expect("replace C:/");
         assert_eq!(store.generations().directory_pins().len(), 2);
         assert_eq!(
             store.resolve_command_canonical("C:/sub", "tool").expect("win replaced").map(|r| r.app_hash),
@@ -1350,20 +1336,20 @@ fn root_pins_windows_aliases_ancestor_retention_and_gc_slot_reuse() {
         );
 
         // Reject POSIX literal backslash, Windows trailing dot/space, and noncanonical fast-path inputs.
-        assert_eq!(store.resolve_command(&alloc, "/work/a\\b", "tool"), Err(ProfileError::InvalidPath));
-        assert_eq!(store.resolve_command(&alloc, "C:\\repo.\\sub", "tool"), Err(ProfileError::InvalidPath));
-        assert_eq!(store.resolve_command(&alloc, "C:\\repo \\sub", "tool"), Err(ProfileError::InvalidPath));
+        assert_eq!(store.resolve_command(alloc, "/work/a\\b", "tool"), Err(ProfileError::InvalidPath));
+        assert_eq!(store.resolve_command(alloc, "C:\\repo.\\sub", "tool"), Err(ProfileError::InvalidPath));
+        assert_eq!(store.resolve_command(alloc, "C:\\repo \\sub", "tool"), Err(ProfileError::InvalidPath));
         assert_eq!(store.resolve_command_canonical("/work/", "tool"), Err(ProfileError::InvalidPath));
         assert_eq!(store.resolve_command_canonical("c:/sub", "tool"), Err(ProfileError::InvalidPath));
         assert_eq!(store.resolve_command_canonical("C:\\sub", "tool"), Err(ProfileError::InvalidPath));
 
         // Clear root pins so we can test generation ancestor retention & remove_command & slot reuse.
-        assert!(store.unpin_directory(&alloc, "/", "tool").expect("unpin /"));
-        assert!(store.unpin_directory(&alloc, "C:/", "tool").expect("unpin C:/"));
+        assert!(store.unpin_directory(alloc, "/", "tool").expect("unpin /"));
+        assert!(store.unpin_directory(alloc, "C:/", "tool").expect("unpin C:/"));
 
-        let g1 = store.promote(&alloc, "tool", a1).expect("g1");
-        let g2 = store.promote(&alloc, "tool", a2).expect("g2");
-        let g3 = store.promote(&alloc, "tool", a3).expect("g3");
+        let g1 = store.promote(alloc, "tool", a1).expect("g1");
+        let g2 = store.promote(alloc, "tool", a2).expect("g2");
+        let g3 = store.promote(alloc, "tool", a3).expect("g3");
 
         // Pin & unpin generation lifecycle.
         store.pin_generation(g1).expect("pin g1");
@@ -1371,10 +1357,10 @@ fn root_pins_windows_aliases_ancestor_retention_and_gc_slot_reuse() {
 
         // `keep_recent_ancestors: 1` from g3 keeps g3 + g2, reclaims g1 + a1!
         let policy = GcPolicy { keep_recent_ancestors: 1 };
-        let plan = LinearGuard::new(store.plan_gc(&alloc, policy).expect("plan"), |p| p.free(&alloc));
+        let plan = LinearGuard::new(store.plan_gc(alloc, policy).expect("plan"), |p| p.free(alloc));
         assert_eq!(plan.dead_generations.as_slice(), &[g1]);
         assert_eq!(plan.dead_apps.as_slice(), &[a1]);
-        let rep = store.apply_gc(&alloc, &plan).expect("apply");
+        let rep = store.apply_gc(alloc, &plan).expect("apply");
         assert_eq!(rep.reclaimed_generations, 1);
         assert_eq!(rep.reclaimed_apps, 1);
         assert_eq!(rep.reclaimed_records, 1);
@@ -1383,7 +1369,7 @@ fn root_pins_windows_aliases_ancestor_retention_and_gc_slot_reuse() {
         store.switch_generation(g3).expect("back to g3");
 
         // `remove_command` removes binding cleanly in g4.
-        let _g4 = store.remove_command(&alloc, "tool").expect("remove tool");
+        let _g4 = store.remove_command(alloc, "tool").expect("remove tool");
         assert_eq!(store.resolve_command_canonical("/home", "tool").expect("none"), None);
 
         // Repeated install + promote + GC churn must reuse freed page slots (bounded slot count!)
@@ -1396,17 +1382,17 @@ fn root_pins_windows_aliases_ancestor_retention_and_gc_slot_reuse() {
             let rec = make_record(&def_tag, b"", TARGET_CHIP, &payload);
             let rec_hash = compute_code_record_hash(rec.identity);
             let h = store
-                .install_app(&alloc, "churn", TARGET_TRIPLE, &[rec])
+                .install_app(alloc, "churn", TARGET_TRIPLE, &[rec])
                 .expect("install churn");
             if round == 0 {
                 stale_pid = store.registry().lookup_page(&rec_hash);
             }
-            let _ = store.promote(&alloc, "churn", h).expect("promote churn");
+            let _ = store.promote(alloc, "churn", h).expect("promote churn");
             let p = LinearGuard::new(
-                store.plan_gc(&alloc, GcPolicy::strict()).expect("gc churn"),
-                |p| p.free(&alloc),
+                store.plan_gc(alloc, GcPolicy::strict()).expect("gc churn"),
+                |p| p.free(alloc),
             );
-            let _ = store.apply_gc(&alloc, &p).expect("apply churn");
+            let _ = store.apply_gc(alloc, &p).expect("apply churn");
         }
         assert!(
             store.registry().page_slot_count() <= initial_slots + 2,

@@ -1,5 +1,5 @@
 use blaze_own::testing::{every_failure, heap};
-use blaze_own::{BrandedAlloc, Erased, LinearGuard, with_brand};
+use blaze_own::{BrandedAlloc, Erased, LinearGuard};
 
 use super::{HeatError, ParetoConfig, ParetoHotSet, WeightedPatriciaTree, WeightedSymbol};
 
@@ -108,9 +108,8 @@ fn check_node(tree: &WeightedPatriciaTree<'_>, node: u32, min_bit: u16) -> (u128
 }
 
 fn in_order(rows: &[WeightedSymbol], config: ParetoConfig) -> ParetoHotSet<'static> {
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(heap().alloc(), brand);
-        let mut tree = LinearGuard::new(WeightedPatriciaTree::new(alloc.brand()), |t| t.free(&alloc));
+    BrandedAlloc::scope(heap().alloc(), |alloc| {
+        let mut tree = LinearGuard::new(WeightedPatriciaTree::new(alloc.brand()), |t| t.free(alloc));
         for &input in rows {
             with alloc = heap().alloc() { tree.insert_unique(input).unwrap(); }
         }
@@ -211,9 +210,8 @@ fn every_allocation_failure_preserves_the_prefix_and_releases_all_storage() {
     let base = heap().alloc();
     let points = every_failure(&base, |failing| -> Result<(), HeatError> {
         let erased = Erased::new(failing);
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(failing, brand);
-            let mut tree = LinearGuard::new(WeightedPatriciaTree::new(alloc.brand()), |t| t.free(&alloc));
+        BrandedAlloc::scope(failing, |alloc| {
+            let mut tree = LinearGuard::new(WeightedPatriciaTree::new(alloc.brand()), |t| t.free(alloc));
             for i in 0..32u8 {
                 let inserted = with alloc = erased.handle() { tree.insert_unique(row(i, 1)) };
                 if let Err(error) = inserted {
