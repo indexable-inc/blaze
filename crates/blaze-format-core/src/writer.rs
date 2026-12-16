@@ -18,7 +18,7 @@
 #![blaze::sans_io]
 
 use core::alloc::Allocator;
-use core::mem::{align_of, offset_of};
+use core::mem::{align_of, offset_of, size_of};
 
 // The `alloc` feature's two names, each once: the feature goes whole when its callers are ported
 // (tools/switches.txt).
@@ -198,7 +198,13 @@ impl<P: WriterIn> Writer<P> {
 
     /// Where `value` was written, from the buffer's start.
     pub fn push<T: Record>(&mut self, value: &T) -> u64 {
-        self.push_slice(core::slice::from_ref(value))
+        let at = self.push_slice(core::slice::from_ref(value));
+        if size_of::<T>() == 0 {
+            // A standalone record needs a position before the end for finish() and
+            // strictly before the next Rel field, where offset zero means NONE.
+            self.bytes.extend_from_slice(&[0]);
+        }
+        at
     }
 
     pub fn push_slice<T: Record>(&mut self, values: &[T]) -> u64 {
@@ -281,6 +287,8 @@ pub fn to_bytes<T: Persist, P: WriterIn>(value: &T, alloc: P) -> P::Buffer {
 #[repr(C, align(16))]
 pub(crate) struct Block([u8; ALIGN]);
 
+const _: () = assert!(size_of::<Block>() == ALIGN && align_of::<Block>() == ALIGN);
+
 /// Owned bytes at an address aligned to [`ALIGN`], in the allocator `A` the caller names: what a
 /// buffer is read from when it is not mmapped (a `Vec<u8>` is aligned to 1). Copying into one is
 /// the one allocation a reader of unaligned bytes makes; mapped or aligned bytes are read where
@@ -293,8 +301,24 @@ pub struct AlignedIn<A: Allocator> {
 
 impl<A: Allocator> AlignedIn<A> {
     /// `bytes`, copied into blocks of [`ALIGN`] bytes in `alloc`, the last one's tail zeros.
+    /// Returns the block layout overflow or allocator refusal without publishing a partial copy.
+    pub fn try_copy_from(bytes: &[u8], alloc: A) -> Result<Self, blaze_own::AllocFailure> {
+        let mut blocks = blaze_own::Vec::new_in(alloc);
+        raw::try_copy_into_blocks(bytes, &mut blocks)?;
+        Ok(AlignedIn { blocks, len: bytes.len() })
+    }
+
+    /// [`Self::try_copy_from`], panicking if the allocation fails.
     pub fn copy_from(bytes: &[u8], alloc: A) -> AlignedIn<A> {
-        AlignedIn { blocks: raw::copy_into_blocks(bytes, alloc), len: bytes.len() }
+        // Keep the allocator alive to report its refusal, as Vec::with_capacity_in does.
+        let mut blocks = blaze_own::Vec::new_in(alloc);
+        if let Err(failure) = raw::try_copy_into_blocks(bytes, &mut blocks) {
+            match blaze_own::alloc_ref::Describe::refusal(blocks.allocator()) {
+                Some(full) => panic!("blaze_own: {failure}: {full}"),
+                None => panic!("blaze_own: {failure}"),
+            }
+        }
+        AlignedIn { blocks, len: bytes.len() }
     }
 }
 

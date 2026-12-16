@@ -39,8 +39,8 @@ use core::mem::{align_of, size_of};
 use core::mem::type_info::{self, Type, TypeKind};
 
 use crate::{
-    FormatError, Record, SchemaHash, WordTables, check_field, check_field_shallow, field_columns,
-    raw,
+    ColumnError, FormatError, Record, SchemaHash, WordTables, check_field, check_field_shallow,
+    field_columns, raw,
 };
 
 /// A record declared in safe code: its schema, and its layout, which the format checks against
@@ -141,7 +141,9 @@ pub unsafe trait Layout<S>: sealed::Sealed<S> {
     const VERIFIED: ();
     fn check(bytes: &[u8], buffer: &[u8]) -> Result<(), FormatError>;
     fn check_shallow(bytes: &[u8], buffer: &[u8]) -> Result<(), FormatError>;
-    fn columns<O: WordTables + ?Sized>(bytes: &[u8], buffer: &[u8], out: &mut O);
+    fn columns<O: WordTables + ?Sized>(
+        bytes: &[u8], buffer: &[u8], out: &mut O,
+    ) -> Result<(), ColumnError>;
 }
 
 /// A struct's layout: its fields' types, in order, as a list `(F0, (F1, (.. , ())))`, which
@@ -166,7 +168,9 @@ pub unsafe trait FieldList<S>: sealed::List<S> {
     const VERIFIED: ();
     fn check(record: &[u8], buffer: &[u8]) -> Result<(), FormatError>;
     fn check_shallow(record: &[u8], buffer: &[u8]) -> Result<(), FormatError>;
-    fn columns<O: WordTables + ?Sized>(record: &[u8], buffer: &[u8], out: &mut O);
+    fn columns<O: WordTables + ?Sized>(
+        record: &[u8], buffer: &[u8], out: &mut O,
+    ) -> Result<(), ColumnError>;
 }
 
 impl<S> sealed::List<S> for () {}
@@ -188,7 +192,9 @@ unsafe impl<S> FieldList<S> for () {
     fn check_shallow(_: &[u8], _: &[u8]) -> Result<(), FormatError> {
         Ok(())
     }
-    fn columns<O: WordTables + ?Sized>(_: &[u8], _: &[u8], _: &mut O) {}
+    fn columns<O: WordTables + ?Sized>(_: &[u8], _: &[u8], _: &mut O) -> Result<(), ColumnError> {
+        Ok(())
+    }
 }
 
 impl<S, F, R: FieldList<S>> sealed::List<S> for (F, R) {}
@@ -256,9 +262,15 @@ unsafe impl<S: 'static, F: Record, R: FieldList<S>> FieldList<S> for (F, R) {
         R::check_shallow(record, buffer)
     }
     #[inline]
-    fn columns<O: WordTables + ?Sized>(record: &[u8], buffer: &[u8], out: &mut O) {
-        field_columns::<F, O>(record, <Self as FieldOf<S>>::OFFSET, buffer, out);
-        R::columns(record, buffer, out);
+    fn columns<O: WordTables + ?Sized>(
+        record: &[u8], buffer: &[u8], out: &mut O,
+    ) -> Result<(), ColumnError> {
+        if !<Self as FieldList<S>>::COLUMNS {
+            return Ok(());
+        }
+        let _scope = crate::check_ctx::inline_columns(record, buffer, 0)?;
+        field_columns::<F, O>(record, <Self as FieldOf<S>>::OFFSET, buffer, out)?;
+        R::columns(record, buffer, out)
     }
 }
 
@@ -293,8 +305,10 @@ unsafe impl<S: 'static, L: FieldList<S>> Layout<S> for Fields<L> {
         L::check_shallow(bytes, buffer)
     }
     #[inline]
-    fn columns<O: WordTables + ?Sized>(bytes: &[u8], buffer: &[u8], out: &mut O) {
-        L::columns(bytes, buffer, out);
+    fn columns<O: WordTables + ?Sized>(
+        bytes: &[u8], buffer: &[u8], out: &mut O,
+    ) -> Result<(), ColumnError> {
+        L::columns(bytes, buffer, out)
     }
 }
 
@@ -354,7 +368,9 @@ unsafe impl<S: FromByte> Layout<S> for ByteEnum {
     fn check_shallow(bytes: &[u8], buffer: &[u8]) -> Result<(), FormatError> {
         <ByteEnum as Layout<S>>::check(bytes, buffer)
     }
-    fn columns<O: WordTables + ?Sized>(_: &[u8], _: &[u8], _: &mut O) {}
+    fn columns<O: WordTables + ?Sized>(_: &[u8], _: &[u8], _: &mut O) -> Result<(), ColumnError> {
+        Ok(())
+    }
 }
 
 // SAFETY: the module's comment: `VERIFIED` is the layout's verdict asserted, which every view
@@ -387,8 +403,13 @@ unsafe impl<T: Declared> Record for T {
     }
 
     #[inline]
-    fn columns<O: WordTables + ?Sized>(bytes: &[u8], buffer: &[u8], out: &mut O) {
-        <T::Layout as Layout<T>>::columns(bytes, buffer, out);
+    fn columns<O: WordTables + ?Sized>(
+        bytes: &[u8], buffer: &[u8], out: &mut O,
+    ) -> Result<(), ColumnError> {
+        if !<T as Record>::COLUMNS {
+            return Ok(());
+        }
+        <T::Layout as Layout<T>>::columns(bytes, buffer, out)
     }
 }
 

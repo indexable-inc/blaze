@@ -39,7 +39,7 @@ use blaze_ids::ContentId;
 // Every public item of blaze-format-core, named one by one: a path of this crate is a promise
 // to the hundred crates that use it, so none appears or goes by a glob.
 pub use blaze_format_core::{
-    ALIGN, AlignedIn, BUFFER_DOMAIN, FormatError, HEADER_LEN, Header, Items, MAGIC, Offset, Own,
+    ALIGN, AlignedIn, BUFFER_DOMAIN, ColumnError, FormatError, HEADER_LEN, Header, Items, MAGIC, Offset, Own,
     Part, Persist, Placed, Record, Rel, RelSpan, SCHEMA_DOMAIN, SchemaHash, Slice, SpanRef, Str,
     Text, Unfit, Verified, WRITER_CAPACITY, WordTable, WordTables, WriteBuffer, Writer, WriterIn,
     WriterOpts, buffer_id, bytes_of_slice, check_field, check_field_shallow, declared, field,

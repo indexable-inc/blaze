@@ -39,7 +39,8 @@ impl Placed {
         out.bytes.reserve(bytes.checked_add(align_of::<T>()).expect("column capacity overflow"));
         let at = out.next::<T>();
         for _ in 0..len {
-            out.push(&values.next().expect("too few values for column"));
+            let value = values.next().expect("too few values for column");
+            out.push_slice(core::slice::from_ref(&value));
         }
         assert!(values.next().is_none(), "too many values for column");
         debug_assert_eq!(out.bytes.len() as u64, at + bytes as u64);
