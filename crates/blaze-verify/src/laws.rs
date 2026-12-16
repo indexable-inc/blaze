@@ -25,6 +25,7 @@ use blaze_blake3::Hasher;
 use blaze_own::planted::Plants;
 use blaze_own::{Alloc, BrandedAlloc, LinearGuard, TextHead};
 
+use crate::ProofHint;
 use crate::ir::{FuncArity, IntSort, VerifyError, VerifyIr, VerifyLimits};
 use crate::solver::{ProofDigest, Verdict, prove_pred};
 
@@ -395,7 +396,11 @@ pub enum LawCheckResult {
     /// Falsified with an exact concrete violating witness `(a, b[, c])`.
     Counterexample(Witness),
     /// Could not be proved automatically and no falsifier counterexample was found within fuel.
-    NeedsProof { obligation_digest: ProofDigest, reason: NeedsProofReason },
+    NeedsProof {
+        obligation_digest: ProofDigest,
+        reason: NeedsProofReason,
+        hint: Option<ProofHint>,
+    },
 }
 
 /// Typed planted-bug seam for `blaze-sim` soundness oracle controls over trait-law checks (Rule 53).
@@ -433,6 +438,7 @@ pub fn check_law_obligation<'id>(
             return Ok(LawCheckResult::NeedsProof {
                 obligation_digest: ob.digest(),
                 reason: NeedsProofReason::ExternalProofRequested,
+                hint: None,
             });
         }
         LawProofHint::Auto | LawProofHint::InlineExpr(_) => {}
@@ -442,6 +448,7 @@ pub fn check_law_obligation<'id>(
         return Ok(LawCheckResult::NeedsProof {
             obligation_digest: ob.digest(),
             reason: NeedsProofReason::NoAlgebraicForm,
+            hint: None,
         });
     };
 
@@ -454,6 +461,7 @@ pub fn check_law_obligation<'id>(
         return Ok(LawCheckResult::NeedsProof {
             obligation_digest: ob.digest(),
             reason: NeedsProofReason::NoAlgebraicForm,
+            hint: None,
         });
     };
 
@@ -479,9 +487,10 @@ pub fn check_law_obligation<'id>(
                 vectors_tested: *steps_used,
             }))
         }
-        Verdict::Unknown { .. } => Ok(LawCheckResult::NeedsProof {
+        Verdict::Unknown { hint, .. } => Ok(LawCheckResult::NeedsProof {
             obligation_digest: ob.digest(),
             reason: NeedsProofReason::SolverUnknown,
+            hint: Some(*hint),
         }),
     }
 }
@@ -648,7 +657,16 @@ fn build_algebraic_law_pred<'id>(
             let p = ir.lt(ea, ea, alloc)?;
             Ok(Some((p, [a, b, c], 1)))
         }
-        _ => Ok(None),
+        // All other form-kind combinations lack a corresponding algebraic lowering.
+        (
+            AlgebraicLawForm::NaturalIntOrd | AlgebraicLawForm::ReverseIntOrd
+            | AlgebraicLawForm::UninterpretedHashEq | AlgebraicLawForm::IntervalSubset
+            | AlgebraicLawForm::IntervalTwoArmExhaustive | AlgebraicLawForm::BrokenNonReflexiveOrd,
+            LawKind::OrdReflexive | LawKind::OrdAntisymmetric | LawKind::OrdTransitive
+            | LawKind::EqReflexive | LawKind::EqSymmetric | LawKind::EqTransitive
+            | LawKind::HashEqConsistent | LawKind::PatternSubsetSound
+            | LawKind::PatternExhaustiveSound | LawKind::Custom,
+        ) => Ok(None),
     }
 }
 
@@ -688,6 +706,7 @@ where
         return LawCheckResult::NeedsProof {
             obligation_digest: falsifier_pass_digest("ord_empty_or_zero_fuel", 0),
             reason: NeedsProofReason::FuelExhausted,
+            hint: None,
         };
     }
     let mut tested = 0u32;
@@ -760,8 +779,10 @@ where
                     let ac = cmp(a, c);
                     let violated = match (ab, bc) {
                         (Ordering::Equal, Ordering::Equal) => ac != Ordering::Equal,
-                        (Ordering::Less, _) | (_, Ordering::Less) => ac != Ordering::Less,
-                        _ => false,
+                        (Ordering::Less, Ordering::Less | Ordering::Equal | Ordering::Greater)
+                        | (Ordering::Equal | Ordering::Greater, Ordering::Less) => ac != Ordering::Less,
+                        (Ordering::Greater, Ordering::Equal | Ordering::Greater)
+                        | (Ordering::Equal, Ordering::Greater) => false,
                     };
                     if violated {
                         return LawCheckResult::Counterexample(Witness {
@@ -781,6 +802,7 @@ where
         return LawCheckResult::NeedsProof {
             obligation_digest: falsifier_pass_digest("ord_fuel_exhausted", tested),
             reason: NeedsProofReason::FuelExhausted,
+            hint: None,
         };
     }
 
@@ -821,6 +843,7 @@ where
         return LawCheckResult::NeedsProof {
             obligation_digest: falsifier_pass_digest("hash_eq_empty_or_zero_fuel", 0),
             reason: NeedsProofReason::FuelExhausted,
+            hint: None,
         };
     }
     let mut tested = 0u32;
@@ -912,6 +935,7 @@ where
         return LawCheckResult::NeedsProof {
             obligation_digest: falsifier_pass_digest("hash_eq_fuel_exhausted", tested),
             reason: NeedsProofReason::FuelExhausted,
+            hint: None,
         };
     }
 
@@ -972,6 +996,7 @@ where
         return LawCheckResult::NeedsProof {
             obligation_digest: falsifier_pass_digest("pattern_domain_empty_or_zero_fuel", 0),
             reason: NeedsProofReason::FuelExhausted,
+            hint: None,
         };
     }
     let mut tested = 0u32;
@@ -1056,6 +1081,7 @@ where
         return LawCheckResult::NeedsProof {
             obligation_digest: falsifier_pass_digest("pattern_domain_fuel_exhausted", tested),
             reason: NeedsProofReason::FuelExhausted,
+            hint: None,
         };
     }
 
@@ -1161,6 +1187,27 @@ mod tests {
         });
         erased.inner().assert_empty();
         out
+    }
+
+    #[test]
+    fn solver_unknown_retains_the_law_proof_hint() {
+        run_leak_checked(|alloc| {
+            let ob = LawObligation {
+                law: TraitLaw::canonical("OrdStrategy", LawKind::OrdTransitive),
+                impl_target: TextHead::of("i64"),
+                proof_hint: LawProofHint::Auto,
+                algebraic_form: Some(AlgebraicLawForm::NaturalIntOrd),
+            };
+            let fuel = LawFuel { max_steps: 1, ..LawFuel::DEFAULT };
+            assert!(matches!(
+                check_law_obligation(&ob, fuel, alloc).unwrap(),
+                LawCheckResult::NeedsProof {
+                    reason: NeedsProofReason::SolverUnknown,
+                    hint: Some(ProofHint::FuelExhausted { used_steps: 1, limit_steps: 1, .. }),
+                    ..
+                }
+            ));
+        });
     }
 
     #[test]

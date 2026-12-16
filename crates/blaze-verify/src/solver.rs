@@ -22,14 +22,15 @@ use blaze_own::planted::{NoPlant, Planted};
 use blaze_own::cap::CompactVec;
 use blaze_own::{Alloc, BrandedAlloc, DropWith, LinearGuard, Vec as OwnVec};
 
+use crate::hint::{ProofHint, loop_hint, synthesize_proof_hint};
 use crate::ir::{
     CmpOp, Expr, ExprId, FnContract, FuncSymId, Model, ModelBinding, ModelKey, Pred, PredId,
-    StepBudget, VarId, VerifyError, VerifyIr, VerifyLimits,
+    ProveBudget, StepBudget, VarId, VerifyError, VerifyIr, VerifyLimits,
 };
 use crate::plant::VerifyPlant;
 pub use crate::vc::{PruneStats, TheorySlice};
 use crate::vc::{
-    PrunedObligation, TheoryPartition, VcObligation, VcSet, generate_vcs_planted,
+    PrunedObligation, TheoryPartition, VcKind, VcObligation, VcSet, generate_vcs_budgeted,
     partition_obligations_by_theory, prune_and_isolate_context,
 };
 
@@ -170,11 +171,20 @@ pub enum Verdict<'id> {
     Unknown {
         failing_vc: Option<VcObligation>,
         reason: UnknownReason,
+        hint: ProofHint,
         steps_used: u32,
     },
 }
 
 impl<'id> Verdict<'id> {
+    /// Actionable guidance for an undecided obligation.
+    pub fn proof_hint(&self) -> Option<&ProofHint> {
+        match self {
+            Verdict::Unknown { hint, .. } => Some(hint),
+            Verdict::Proved(_) | Verdict::Counterexample { .. } => None,
+        }
+    }
+
     /// Returns `Some(&VerifiedProof)` if proved.
     #[inline]
     pub fn proof(&self) -> Option<&VerifiedProof> {
@@ -236,7 +246,39 @@ pub fn verify_contract_planted<'id>(
     alloc: &BrandedAlloc<'id, Alloc<'_>>,
     plant: impl Planted<VerifyPlant>,
 ) -> Result<Verdict<'id>, VerifyError> {
-    let vcs = generate_vcs_planted(ir, contract, alloc, plant)?;
+    let budget = ProveBudget::from_limits(ir.limits(), 0);
+    verify_contract_budgeted(ir, contract, budget, alloc, plant)
+}
+
+/// Bound VC generation and each individual proof query without changing the IR's limits.
+pub fn verify_contract_with_budget<'id>(
+    ir: &mut VerifyIr<'id>,
+    contract: &FnContract,
+    budget: ProveBudget,
+    alloc: &BrandedAlloc<'id, Alloc<'_>>,
+) -> Result<Verdict<'id>, VerifyError> {
+    let budget = ProveBudget::from_limits(ir.limits().with_budget(budget), budget.seed);
+    match verify_contract_budgeted(ir, contract, budget, alloc, NoPlant) {
+        Err(e @ VerifyError::StepBudgetExhausted { used, .. }) => {
+            let reason = UnknownReason::IrError(e);
+            let hint = synthesize_proof_hint(
+                ir, contract.ensures, reason, budget, u64::from(used), 0, alloc,
+            );
+            Ok(Verdict::Unknown { failing_vc: None, reason, hint, steps_used: used })
+        }
+        result => result,
+    }
+}
+
+fn verify_contract_budgeted<'id>(
+    ir: &mut VerifyIr<'id>,
+    contract: &FnContract,
+    budget: ProveBudget,
+    alloc: &BrandedAlloc<'id, Alloc<'_>>,
+    plant: impl Planted<VerifyPlant>,
+) -> Result<Verdict<'id>, VerifyError> {
+    let max_steps = ir.limits().with_budget(budget).max_steps;
+    let vcs = generate_vcs_budgeted(ir, contract, max_steps, alloc, plant)?;
     let vcs_guard = LinearGuard::new(vcs, move |v: VcSet<'id>| v.free(alloc));
 
     let mut total_steps = vcs_guard.steps_used();
@@ -258,11 +300,11 @@ pub fn verify_contract_planted<'id>(
         part.nonlinear_arith.as_slice(),
     ];
 
-    let mut first_unknown: Option<(VcObligation, UnknownReason)> = None;
+    let mut first_unknown = None;
 
     for slice_obs in slices {
         for &ob in slice_obs {
-            let v = prove_pred_planted(ir, ob.pred, alloc, plant);
+            let v = prove_pred_budgeted(ir, ob.pred, budget, alloc, plant).0;
             match v {
                 Verdict::Proved(proof) => {
                     total_steps = total_steps.saturating_add(proof.steps_used());
@@ -277,18 +319,29 @@ pub fn verify_contract_planted<'id>(
                         steps_used: total_steps,
                     });
                 }
-                Verdict::Unknown { reason, steps_used, .. } => {
+                Verdict::Unknown { reason, steps_used, hint, .. } => {
                     total_steps = total_steps.saturating_add(steps_used);
                     if first_unknown.is_none() {
-                        first_unknown = Some((ob, reason));
+                        first_unknown = Some((ob, reason, hint));
                     }
                 }
             }
         }
     }
 
-    if let Some((ob, reason)) = first_unknown {
-        return Ok(Verdict::Unknown { failing_vc: Some(ob), reason, steps_used: total_steps });
+    if let Some((ob, reason, hint)) = first_unknown {
+        let loop_vc = matches!(
+            ob.kind,
+            VcKind::LoopBaseCase { .. } | VcKind::LoopInductiveStep { .. }
+        );
+        let hint = match hint {
+            ProofHint::FuelExhausted { .. } => hint,
+            ProofHint::MissingCalleeContract { .. } if !loop_vc => hint,
+            ProofHint::MissingLoopInvariant { .. }
+            | ProofHint::MissingCalleeContract { .. }
+            | ProofHint::OpaqueOperation { .. } => loop_hint(ir, contract, ob, alloc).unwrap_or(hint),
+        };
+        return Ok(Verdict::Unknown { failing_vc: Some(ob), reason, hint, steps_used: total_steps });
     }
 
     let digest = ProofDigest(hasher.finalize());
@@ -302,6 +355,17 @@ pub fn prove_pred<'id>(
     alloc: &BrandedAlloc<'id, Alloc<'_>>,
 ) -> Verdict<'id> {
     prove_pred_planted(ir, pred, alloc, NoPlant)
+}
+
+/// Proves a predicate with a deterministic allowance shared by both solving passes.
+pub fn prove_pred_with_budget<'id>(
+    ir: &VerifyIr<'id>,
+    pred: PredId,
+    budget: ProveBudget,
+    alloc: &BrandedAlloc<'id, Alloc<'_>>,
+) -> Verdict<'id> {
+    let budget = ProveBudget::from_limits(ir.limits().with_budget(budget), budget.seed);
+    prove_pred_budgeted(ir, pred, budget, alloc, NoPlant).0
 }
 
 /// Proves a single predicate `pred`, returning its [`Verdict`] alongside Verus-style
@@ -332,15 +396,29 @@ pub fn prove_pred_with_stats_planted<'id>(
     alloc: &BrandedAlloc<'id, Alloc<'_>>,
     plant: impl Planted<VerifyPlant>,
 ) -> (Verdict<'id>, PruneStats, TheorySlice) {
+    prove_pred_budgeted(ir, pred, ProveBudget::from_limits(ir.limits(), 0), alloc, plant)
+}
+
+fn prove_pred_budgeted<'id>(
+    ir: &VerifyIr<'id>,
+    pred: PredId,
+    budget: ProveBudget,
+    alloc: &BrandedAlloc<'id, Alloc<'_>>,
+    plant: impl Planted<VerifyPlant>,
+) -> (Verdict<'id>, PruneStats, TheorySlice) {
+    let unknown = |reason, steps_used, conflicts| Verdict::Unknown {
+        failing_vc: None,
+        reason,
+        hint: synthesize_proof_hint(
+            ir, pred, reason, budget, u64::from(steps_used), conflicts, alloc,
+        ),
+        steps_used,
+    };
     let pruned = match prune_and_isolate_context(ir, pred, alloc) {
         Ok(p) => LinearGuard::new(p, move |p: PrunedObligation<'id>| p.free(alloc)),
         Err(e) => {
             return (
-                Verdict::Unknown {
-                    failing_vc: None,
-                    reason: UnknownReason::IrError(e),
-                    steps_used: 0,
-                },
+                unknown(UnknownReason::IrError(e), 0, 0),
                 PruneStats::ZERO,
                 TheorySlice::LinearInt,
             );
@@ -350,45 +428,51 @@ pub fn prove_pred_with_stats_planted<'id>(
     let slice = pruned.slice;
     let pruned_mode = stats.pruned_assumptions > 0;
 
-    // Pass 1: Solve the pruned, theory-isolated sub-query `(kept_assumptions ==> goal)`.
-    let first = solve_query_planted(
-        ir,
-        pred,
-        pruned.kept_assumptions.as_slice(),
-        pruned.goal,
-        pruned_mode,
-        stats,
-        alloc,
-        plant,
-    );
-
-    if !pruned_mode {
-        return (first, stats, slice);
-    }
-
-    match first {
-        Verdict::Proved(proof) => {
-            // Soundness: proving `(H_kept ==> G)` mathematically proves `(H_all ==> G)`.
-            (Verdict::Proved(proof), stats, slice)
-        }
-        Verdict::Counterexample { model, .. } => {
-            // Free Pass-1 partial model and verify against the full context so contradictory
-            // pruned assumptions are never missed and every counterexample binds all variables.
-            model.free(alloc);
-            let full = solve_query_planted(ir, pred, &[], pred, false, stats, alloc, plant);
-            (full, stats, slice)
-        }
-        Verdict::Unknown { reason, steps_used, failing_vc } => {
-            match reason {
-                UnknownReason::NonLinear | UnknownReason::NonDifferenceIncomplete => {
-                    let full =
-                        solve_query_planted(ir, pred, &[], pred, false, stats, alloc, plant);
-                    (full, stats, slice)
-                }
-                _ => (Verdict::Unknown { failing_vc, reason, steps_used }, stats, slice),
+    // A full-context retry spends the remainder of the same deterministic allowance.
+    let mut steps = StepBudget::new(ir.limits().with_budget(budget).max_steps);
+    let mut conflicts = 0;
+    let mut solve = |assumptions: &[PredId], goal, pruned| {
+        solve_query_planted(
+            ir, pred, assumptions, goal, pruned, stats, budget, &mut steps, &mut conflicts,
+            alloc, plant,
+        )
+    };
+    let first = solve(pruned.kept_assumptions.as_slice(), pruned.goal, pruned_mode);
+    let result = if pruned_mode {
+        match first {
+            // Proving (H_kept ==> G) proves (H_all ==> G).
+            Ok(QueryAnswer::Proved(proof)) => Ok(QueryAnswer::Proved(proof)),
+            Ok(QueryAnswer::Counterexample(model)) => {
+                // A partial model may violate a pruned assumption. Recheck every hypothesis.
+                model.free(alloc);
+                solve(&[], pred, false)
             }
+            Err(UnknownReason::NonLinear | UnknownReason::NonDifferenceIncomplete) => {
+                solve(&[], pred, false)
+            }
+            Err(reason @ (UnknownReason::StepBudgetExhausted { .. }
+            | UnknownReason::BranchBudgetExhausted { .. }
+            | UnknownReason::DepthExceeded { .. }
+            | UnknownReason::WeightOverflow
+            | UnknownReason::AllocFailure
+            | UnknownReason::IrError(_))) => Err(reason),
         }
-    }
+    } else {
+        first
+    };
+    let verdict = match result {
+        Ok(QueryAnswer::Proved(proof)) => Verdict::Proved(proof),
+        Ok(QueryAnswer::Counterexample(model)) => {
+            Verdict::Counterexample { failing_vc: None, model, steps_used: steps.used() }
+        }
+        Err(reason) => unknown(reason, steps.used(), conflicts),
+    };
+    (verdict, stats, slice)
+}
+
+enum QueryAnswer<'id> {
+    Proved(VerifiedProof),
+    Counterexample(Model<'id>),
 }
 
 fn solve_query_planted<'id>(
@@ -398,46 +482,29 @@ fn solve_query_planted<'id>(
     goal: PredId,
     pruned_mode: bool,
     prune_stats: PruneStats,
+    budget: ProveBudget,
+    steps: &mut StepBudget,
+    conflicts: &mut u64,
     alloc: &BrandedAlloc<'id, Alloc<'_>>,
     plant: impl Planted<VerifyPlant>,
-) -> Verdict<'id> {
-    let limits = ir.limits();
+) -> Result<QueryAnswer<'id>, UnknownReason> {
     let scratch = *alloc.alloc();
-    let mut budget = StepBudget::new(limits.max_steps);
-
-    let mut terms = match TermTable::new(scratch) {
-        Ok(t) => t,
-        Err(reason) => {
-            return Verdict::Unknown { failing_vc: None, reason, steps_used: budget.used() };
-        }
-    };
-
-    // Collect every variable, `len(arr)`, and uninterpreted function appearing in the kept
-    // assumptions and goal formula (pruned/isolated symbols are never interned).
-    let mut ai = 0;
-    while ai < assumptions.len() {
-        if let Err(reason) = terms.collect_pred(ir, assumptions[ai], 0, &mut budget) {
-            return Verdict::Unknown { failing_vc: None, reason, steps_used: budget.used() };
-        }
-        ai += 1;
+    let mut terms = TermTable::new(scratch)?;
+    for &assumption in assumptions {
+        terms.collect_pred(ir, assumption, 0, steps)?;
     }
-    if let Err(reason) = terms.collect_pred(ir, goal, 0, &mut budget) {
-        return Verdict::Unknown { failing_vc: None, reason, steps_used: budget.used() };
-    }
+    terms.collect_pred(ir, goal, 0, steps)?;
 
-    // Build baseline background edges from variable sorts (`Nat`, `U64`, `I64`, `Range`),
-    // non-negativity of `len(arr)`, and alias definitions (`ConstAlias`, `ShiftAlias`).
+    // Background edges encode variable sorts, length non-negativity and alias definitions.
     let mut base_edges: OwnVec<DiffEdge, Alloc<'_>> = OwnVec::new_in(scratch);
-    if let Err(reason) = terms.emit_background_edges(ir, &mut base_edges) {
-        return Verdict::Unknown { failing_vc: None, reason, steps_used: budget.used() };
-    }
+    terms.emit_background_edges(ir, &mut base_edges)?;
 
     let mut ctx = SolverCtx {
         ir,
-        limits,
+        limits: ir.limits().with_budget(budget),
         terms: &terms,
-        budget: &mut budget,
-        branches_used: 0,
+        budget: steps,
+        branches_used: conflicts,
         plant_skip_neg_cycle: plant.has(VerifyPlant::SkipNegativeCycleCheck),
         plant_ignore_diseq: plant.has(VerifyPlant::IgnoreDisequality),
         plant_skip_congruence: plant.has(VerifyPlant::SkipCongruencePropagation),
@@ -447,66 +514,29 @@ fn solve_query_planted<'id>(
         pruned_mode,
     };
 
-    let init_state = match BranchState::from_base(base_edges.as_slice(), scratch) {
-        Ok(s) => s,
-        Err(reason) => {
-            return Verdict::Unknown { failing_vc: None, reason, steps_used: ctx.budget.used() };
-        }
-    };
-
-    // To prove `(H_1 && ... && H_k) ==> goal` valid, check UNSAT of `H_1 && ... && H_k && !goal`.
-    // Push negated `goal` first and hypotheses in reverse order so hypotheses pop & constrain
-    // the difference graph before any goal disjunction splits.
+    let init_state = BranchState::from_base(base_edges.as_slice(), scratch)?;
+    // Push the negated goal first so hypotheses constrain the graph before goal splits.
     let mut queue: OwnVec<TableauTask<'_>, Alloc<'_>> = OwnVec::new_in(scratch);
     let mut init_goals: OwnVec<(PredId, bool), Alloc<'_>> = OwnVec::new_in(scratch);
-    if init_goals.try_push((goal, true)).is_err() {
-        return Verdict::Unknown {
-            failing_vc: None,
-            reason: UnknownReason::AllocFailure,
-            steps_used: ctx.budget.used(),
-        };
+    init_goals.try_push((goal, true)).map_err(|_| UnknownReason::AllocFailure)?;
+    for &assumption in assumptions.iter().rev() {
+        init_goals.try_push((assumption, false)).map_err(|_| UnknownReason::AllocFailure)?;
     }
-    let mut hi = assumptions.len();
-    while hi > 0 {
-        hi -= 1;
-        if init_goals.try_push((assumptions[hi], false)).is_err() {
-            return Verdict::Unknown {
-                failing_vc: None,
-                reason: UnknownReason::AllocFailure,
-                steps_used: ctx.budget.used(),
-            };
-        }
-    }
-    if queue.try_push(TableauTask { goals: init_goals, state: init_state }).is_err() {
-        return Verdict::Unknown {
-            failing_vc: None,
-            reason: UnknownReason::AllocFailure,
-            steps_used: ctx.budget.used(),
-        };
-    }
+    queue
+        .try_push(TableauTask { goals: init_goals, state: init_state })
+        .map_err(|_| UnknownReason::AllocFailure)?;
 
-    let mut saw_unknown: Option<UnknownReason> = None;
-
+    let mut saw_unknown = None;
     while let Some(task) = queue.pop() {
-        if let Err((used, limit)) = ctx.budget.charge(1) {
-            return Verdict::Unknown {
-                failing_vc: None,
-                reason: UnknownReason::StepBudgetExhausted { used, limit },
-                steps_used: ctx.budget.used(),
-            };
-        }
+        ctx.charge(1)?;
         match ctx.expand_tableau_task(task, &mut queue, alloc) {
-            TaskOutcome::Unsat => {}
-            TaskOutcome::Expanded => {}
-            TaskOutcome::Sat(model) => {
-                return Verdict::Counterexample {
-                    failing_vc: None,
-                    model,
-                    steps_used: ctx.budget.used(),
-                };
-            }
+            TaskOutcome::Unsat | TaskOutcome::Expanded => {}
+            TaskOutcome::Sat(model) => return Ok(QueryAnswer::Counterexample(model)),
             TaskOutcome::Unknown(reason) => {
-                if saw_unknown.is_none() {
+                if saw_unknown.is_none()
+                    || matches!(reason, UnknownReason::BranchBudgetExhausted { .. }
+                        | UnknownReason::StepBudgetExhausted { .. })
+                {
                     saw_unknown = Some(reason);
                 }
             }
@@ -514,19 +544,13 @@ fn solve_query_planted<'id>(
     }
 
     if let Some(reason) = saw_unknown {
-        return Verdict::Unknown { failing_vc: None, reason, steps_used: ctx.budget.used() };
+        return Err(reason);
     }
 
     let mut hasher = blaze_blake3::Hasher::new_derive_key(DOMAIN_PROOF_DIGEST);
-    if let Err(e) = ir.hash_pred_into(original_pred, &mut hasher, 0) {
-        return Verdict::Unknown {
-            failing_vc: None,
-            reason: UnknownReason::IrError(e),
-            steps_used: ctx.budget.used(),
-        };
-    }
+    ir.hash_pred_into(original_pred, &mut hasher, 0).map_err(UnknownReason::IrError)?;
     let digest = ProofDigest(hasher.finalize());
-    Verdict::Proved(VerifiedProof::mint(digest, 1, ctx.budget.used(), prune_stats))
+    Ok(QueryAnswer::Proved(VerifiedProof::mint(digest, 1, ctx.budget.used(), prune_stats)))
 }
 
 // ============================================================================
@@ -595,10 +619,10 @@ impl<'alloc> TermTable<'alloc> {
         // Keep a generous term cap derived from `max_nodes`.
         let max_terms = limit.saturating_mul(2).max(64);
         if self.terms.len() >= usize::try_from(max_terms).expect("term cap fits usize") {
-            return Err(UnknownReason::StepBudgetExhausted {
-                used: u32::try_from(self.terms.len()).expect("term count is bounded by the term cap"),
+            return Err(UnknownReason::IrError(VerifyError::TooManyNodes {
+                count: u32::try_from(self.terms.len()).expect("term count is bounded by the term cap"),
                 limit: max_terms,
-            });
+            }));
         }
         let id = TermId::from_index(self.terms.len());
         self.terms.try_push(term).map_err(|_| UnknownReason::AllocFailure)?;
@@ -1228,11 +1252,11 @@ impl Interval {
     fn add(self, other: Interval) -> Interval {
         let lo = match (self.lo, other.lo) {
             (Some(a), Some(b)) => a.checked_add(b),
-            _ => None,
+            (None, _) | (Some(_), None) => None,
         };
         let hi = match (self.hi, other.hi) {
             (Some(a), Some(b)) => a.checked_add(b),
-            _ => None,
+            (None, _) | (Some(_), None) => None,
         };
         Interval { lo, hi }
     }
@@ -1272,7 +1296,7 @@ impl Interval {
             (Some(a), None, Some(c), None) if a >= 0 && c >= 0 => {
                 Interval { lo: a.checked_mul(c), hi: None }
             }
-            _ => Interval::TOP,
+            (None, ..) | (_, None, ..) | (_, _, None, _) | (_, _, _, None) => Interval::TOP,
         }
     }
 }
@@ -1286,7 +1310,7 @@ struct SolverCtx<'a, 'id, 'alloc> {
     limits: VerifyLimits,
     terms: &'a TermTable<'alloc>,
     budget: &'a mut StepBudget,
-    branches_used: u32,
+    branches_used: &'a mut u64,
     plant_skip_neg_cycle: bool,
     plant_ignore_diseq: bool,
     plant_skip_congruence: bool,
@@ -1304,13 +1328,13 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
     }
 
     fn reserve_branch(&mut self) -> Result<(), UnknownReason> {
-        self.branches_used = self.branches_used.saturating_add(1);
-        if self.branches_used > self.limits.max_branches {
+        if *self.branches_used >= u64::from(self.limits.max_branches) {
             return Err(UnknownReason::BranchBudgetExhausted {
-                branches: self.branches_used,
+                branches: self.limits.max_branches,
                 limit: self.limits.max_branches,
             });
         }
+        *self.branches_used += 1;
         Ok(())
     }
 
@@ -1554,7 +1578,7 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                     return Ok(true);
                 }
             }
-            _ => {}
+            0 | 3.. => {}
         }
 
         state
@@ -1638,7 +1662,7 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                     return Ok(true);
                 }
             }
-            _ => {}
+            0 | 3.. => {}
         }
 
         state
@@ -2103,7 +2127,7 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                             self.terms.find_term(Term::Var(vb)),
                         ) {
                             (Some(ta), Some(tb)) => Self::entailed_equal(ta, tb, dist, scc),
-                            _ => false,
+                            (None, _) | (Some(_), None) => false,
                         }
                     }
                     (Term::App { func: f1, arg: a1 }, Term::App { func: f2, arg: a2 }) => {
@@ -2117,7 +2141,9 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                             && Self::entailed_equal(l1, l2, dist, scc)
                             && Self::entailed_equal(r1, r2, dist, scc)
                     }
-                    _ => false,
+                    (Term::Zero | Term::Var(_) | Term::ConstAlias(_) | Term::ShiftAlias { .. }
+                        | Term::Opaque(_), _)
+                    | (Term::Len(_) | Term::App { .. } | Term::App2 { .. }, _) => false,
                 };
                 if congruent
                     && !Self::entailed_equal(TermId::from_index(i), TermId::from_index(j), dist, scc)
@@ -2174,7 +2200,7 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                                 let term_iv = intervals[tk.index()].scale(ck);
                                 rest_lo = match (rest_lo, term_iv.lo) {
                                     (Some(acc), Some(tlo)) => acc.checked_add(tlo),
-                                    _ => None,
+                                    (None, _) | (Some(_), None) => None,
                                 };
                                 if rest_lo.is_none() {
                                     break;
@@ -2386,7 +2412,7 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                         .terms
                         .find_term(Term::App2 { func, lhs: l, rhs: r })
                         .map_or(Interval::TOP, |t| intervals[t.index()]),
-                    _ => Interval::TOP,
+                    (None, _) | (Some(_), None) => Interval::TOP,
                 })
             }
         }
@@ -2487,7 +2513,9 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                                 }
                             }
                         }
-                        _ => {}
+                        (Term::Zero | Term::Var(_) | Term::ConstAlias(_) | Term::ShiftAlias { .. }
+                            | Term::Opaque(_), _)
+                        | (Term::Len(_) | Term::App { .. } | Term::App2 { .. }, _) => {}
                     }
                 }
                 j += 1;
@@ -2625,7 +2653,10 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
         alloc: &BrandedAlloc<'id, Alloc<'alloc>>,
     ) -> Option<TaskOutcome<'id>> {
         let scratch = *alloc.alloc();
-        let intervals = self.compute_term_intervals(state.edges.as_slice(), scratch).ok()?;
+        let intervals = match self.compute_term_intervals(state.edges.as_slice(), scratch) {
+            Ok(intervals) => intervals,
+            Err(reason) => return Some(TaskOutcome::Unknown(reason)),
+        };
         let n = self.terms.len();
 
         // Try upper-bound assignment (`hi[t]`) and lower-bound assignment (`lo[t]`) if all terms
@@ -2633,7 +2664,7 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
         for use_hi in [true, false] {
             let mut vals: OwnVec<i128, Alloc<'alloc>> = OwnVec::new_in(scratch);
             if vals.try_reserve(n).is_err() {
-                return None;
+                return Some(TaskOutcome::Unknown(UnknownReason::AllocFailure));
             }
             let mut all_finite = true;
             let mut i = 0;
@@ -2642,7 +2673,7 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                 match v {
                     Some(x) => {
                         if vals.try_push(x).is_err() {
-                            return None;
+                            return Some(TaskOutcome::Unknown(UnknownReason::AllocFailure));
                         }
                     }
                     None => {
@@ -2671,8 +2702,10 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
             if !self.model_satisfies_generals(vals.as_slice(), state.generals.as_slice()) {
                 continue;
             }
-            if let Ok(Some(model)) = self.build_and_verify_model(vals.as_slice(), alloc) {
-                return Some(TaskOutcome::Sat(model));
+            match self.build_and_verify_model(vals.as_slice(), alloc) {
+                Ok(Some(model)) => return Some(TaskOutcome::Sat(model)),
+                Ok(None) => {}
+                Err(reason) => return Some(TaskOutcome::Unknown(reason)),
             }
         }
         None

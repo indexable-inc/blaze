@@ -27,6 +27,7 @@
 #![deny(blaze::process_static)]
 
 pub mod codedb;
+pub mod hint;
 pub mod ir;
 pub mod laws;
 pub mod plant;
@@ -47,9 +48,10 @@ pub use codedb::{
     HotUnverifiedResult, ItemProofStatus, ItemRecord, NameSpan, ObligationSpan,
     ProofCoverageSummary, SpecChange, SpecImpactResult, UnprovenUnsafeHit, UnprovenUnsafeResult,
 };
+pub use hint::ProofHint;
 pub use ir::{
     CmpOp, Expr, ExprId, FnContract, FuncArity, FuncSymId, FuncSymInfo, IntSort, Model,
-    ModelBinding, ModelKey, Pred, PredId, StepBudget, Stmt, StmtId, VarId, VarInfo, VcId,
+    ModelBinding, ModelKey, Pred, PredId, ProveBudget, StepBudget, Stmt, StmtId, VarId, VarInfo, VcId,
     VerifyError, VerifyIr, VerifyLimits,
 };
 pub use laws::{
@@ -70,7 +72,8 @@ pub use proof_db::{
 pub use smtlib2::{SmtEmitError, SmtLogic, emit_smtlib2};
 pub use solver::{
     AssumeWitness, ProofDigest, UnknownReason, Verdict, VerifiedProof, prove_pred,
-    prove_pred_planted, verify_contract, verify_contract_planted,
+    prove_pred_planted, prove_pred_with_budget, verify_contract, verify_contract_planted,
+    verify_contract_with_budget,
 };
 pub use tv_cert::{
     AssumeAtom, AssumeHint, AssumeLowerReport, AssumeScope, RegMapEntry, TvAirBlock, TvAirInst,
