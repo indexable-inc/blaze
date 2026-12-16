@@ -217,7 +217,8 @@ impl<'t, 's> Machine<'t, '_, '_, 's> {
         for _ in 0..=self.buffers.0.template_sites.len() {
             match self.find_entry(keyed(hash, hygiene), want_loop, below) {
                 Err(DiagKind::UndeclaredLabel) => {}
-                found => return found,
+                Ok(entry) => return Ok(entry),
+                Err(diag) => return Err(diag),
             }
             if hygiene == 0 {
                 break;

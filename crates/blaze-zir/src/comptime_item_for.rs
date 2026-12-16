@@ -294,29 +294,20 @@ pub fn extract_item_comptime_for_blocks<'a>(
 
         // Skip any leading outer attributes (`#[...]`) or outer/inner doc comments attached to `FOR_EXPR`.
         let mut scan = start;
+        let raw_kind = |i: usize| word_kind(view.raw_tokens[i]);
         while scan < end {
-            match word_kind(view.raw_tokens[scan]) {
-                K::POUND => {
-                    scan += 1;
-                    if scan < end && word_kind(view.raw_tokens[scan]) == K::L_BRACK {
-                        let mut depth = 1u32;
-                        scan += 1;
-                        while scan < end && depth > 0 {
-                            match word_kind(view.raw_tokens[scan]) {
-                                K::L_BRACK => depth += 1,
-                                K::R_BRACK => depth -= 1,
-                                _ => {}
-                            }
-                            scan += 1;
-                        }
-                    } else {
-                        break;
-                    }
+            let k = raw_kind(scan);
+            if k == K::POUND {
+                scan += 1;
+                if scan >= end || raw_kind(scan) != K::L_BRACK {
+                    break;
                 }
-                K::OUTER_DOC_COMMENT | K::INNER_DOC_COMMENT | K::COMMENT => {
-                    scan += 1;
-                }
-                _ => break,
+                scan = crate::comptime::group_close(scan + 1..end, K::L_BRACK, K::R_BRACK, raw_kind)
+                    .map_or(end, |close| close + 1);
+            } else if matches!(k, K::OUTER_DOC_COMMENT | K::INNER_DOC_COMMENT | K::COMMENT) {
+                scan += 1;
+            } else {
+                break;
             }
         }
 
@@ -330,20 +321,10 @@ pub fn extract_item_comptime_for_blocks<'a>(
 
         let bind_start = scan + 2;
         let after_bind = if word_kind(view.raw_tokens[bind_start]) == K::L_PAREN {
-            let mut depth = 1u32;
-            let mut cursor = bind_start + 1;
-            while cursor < end && depth > 0 {
-                match word_kind(view.raw_tokens[cursor]) {
-                    K::L_PAREN => depth += 1,
-                    K::R_PAREN => depth -= 1,
-                    _ => {}
-                }
-                cursor += 1;
-            }
-            if depth != 0 {
-                continue;
-            }
-            cursor
+            let Some(close) = crate::comptime::group_close(
+                bind_start + 1..end, K::L_PAREN, K::R_PAREN, raw_kind,
+            ) else { continue };
+            close + 1
         } else {
             bind_start + 1
         };
@@ -358,17 +339,13 @@ pub fn extract_item_comptime_for_blocks<'a>(
         let mut paren_depth = 0u32;
         let mut brack_depth = 0u32;
         for t in iter_start..end {
-            match word_kind(view.raw_tokens[t]) {
-                K::L_PAREN => paren_depth += 1,
-                K::R_PAREN => paren_depth = paren_depth.saturating_sub(1),
-                K::L_BRACK => brack_depth += 1,
-                K::R_BRACK => brack_depth = brack_depth.saturating_sub(1),
-                K::L_CURLY if paren_depth == 0 && brack_depth == 0 => {
-                    lcurly = Some(t);
-                    break;
-                }
-                _ => {}
+            let k = raw_kind(t);
+            if k == K::L_CURLY && paren_depth == 0 && brack_depth == 0 {
+                lcurly = Some(t);
+                break;
             }
+            update_pair(&mut paren_depth, k, K::L_PAREN, K::R_PAREN);
+            update_pair(&mut brack_depth, k, K::L_BRACK, K::R_BRACK);
         }
         let Some(lc) = lcurly else { continue };
         if lc <= iter_start || end <= lc + 1 || word_kind(view.raw_tokens[end - 1]) != K::R_CURLY {
@@ -1222,37 +1199,56 @@ fn resolve_type_rows<'a>(
 /// very end of `text` (rejecting expressions like `[u8] + [u16]`).
 fn outer_delims_match(text: &str, open: K, close: K, edition: Edition) -> bool {
     let lexed = LexedStr::new(edition, text);
-    let mut depth = 0u32;
-    let mut opened = false;
-    let mut closed_at = None;
-    let mut last_non_trivia = None;
-    for i in 0..lexed.len() {
-        let k = lexed.kind(i);
-        if k.is_trivia() {
-            continue;
-        }
-        last_non_trivia = Some(i);
-        if !opened {
-            if k != open {
-                return false;
-            }
-            opened = true;
-            depth = 1;
-            continue;
-        }
-        if closed_at.is_some() {
-            return false;
-        }
-        if k == open {
-            depth += 1;
-        } else if k == close {
-            depth -= 1;
-            if depth == 0 {
-                closed_at = Some(i);
-            }
-        }
+    let Some(start) = next_non_trivia(&lexed, 0) else { return false };
+    if lexed.kind(start) != open {
+        return false;
     }
-    opened && depth == 0 && closed_at == last_non_trivia
+    crate::comptime::group_close(start + 1..lexed.len(), open, close, |i| lexed.kind(i))
+        .is_some_and(|end| next_non_trivia(&lexed, end + 1).is_none())
+}
+
+fn update_pair(depth: &mut u32, k: K, open: K, close: K) {
+    if k == open {
+        *depth += 1;
+    } else if k == close {
+        *depth = depth.saturating_sub(1);
+    }
+}
+
+#[derive(Default)]
+struct TypeDepth {
+    paren: u32,
+    brack: u32,
+    curly: u32,
+    angle: u32,
+}
+
+impl TypeDepth {
+    fn outside_groups(&self) -> bool {
+        self.paren == 0 && self.brack == 0 && self.curly == 0
+    }
+
+    fn at(&self, angle: u32) -> bool {
+        self.angle == angle && self.outside_groups()
+    }
+
+    /// Consume delimiters, leaving other tokens to the list scanner.
+    fn delimiter(&mut self, lexed: &LexedStr<'_>, i: usize, k: K) -> bool {
+        if k.is_delimiter() {
+            update_pair(&mut self.paren, k, K::L_PAREN, K::R_PAREN);
+            update_pair(&mut self.brack, k, K::L_BRACK, K::R_BRACK);
+            update_pair(&mut self.curly, k, K::L_CURLY, K::R_CURLY);
+            return true;
+        }
+        if matches!(k, K::L_ANGLE | K::R_ANGLE) && self.outside_groups() {
+            // Ignore the closing angle of an arrow.
+            if k != K::R_ANGLE || i == 0 || !matches!(lexed.kind(i - 1), K::MINUS | K::EQ) {
+                update_pair(&mut self.angle, k, K::L_ANGLE, K::R_ANGLE);
+            }
+            return true;
+        }
+        false
+    }
 }
 
 /// Splits `inner` on top-level commas respecting `()`, `[]`, `{}`, `<>` nesting and trivia/literals.
@@ -1269,10 +1265,7 @@ fn split_top_level_commas<'a>(
         CapVec::<&'a str>::new(),
         move |v: CapVec<&'a str>| with alloc = alloc { v.free() },
     );
-    let mut paren = 0u32;
-    let mut brack = 0u32;
-    let mut curly = 0u32;
-    let mut angle = 0u32;
+    let mut depth = TypeDepth::default();
     // Keep internal trivia but never splice a trailing line comment into generated syntax.
     let mut elem_start = None;
     let mut elem_end = 0usize;
@@ -1282,30 +1275,13 @@ fn split_top_level_commas<'a>(
         if k.is_trivia() {
             continue;
         }
-        match k {
-            K::L_PAREN => paren += 1,
-            K::R_PAREN => paren = paren.saturating_sub(1),
-            K::L_BRACK => brack += 1,
-            K::R_BRACK => brack = brack.saturating_sub(1),
-            K::L_CURLY => curly += 1,
-            K::R_CURLY => curly = curly.saturating_sub(1),
-            K::L_ANGLE if paren == 0 && brack == 0 && curly == 0 => angle += 1,
-            K::R_ANGLE if paren == 0 && brack == 0 && curly == 0 => {
-                // Ignore `->` and `=>` arrows when tracking generic angle brackets.
-                let is_arrow = i > 0 && matches!(lexed.kind(i - 1), K::MINUS | K::EQ);
-                if !is_arrow {
-                    angle = angle.saturating_sub(1);
-                }
-            }
-            K::COMMA if paren == 0 && brack == 0 && curly == 0 && angle == 0 => {
-                let start = elem_start.take().ok_or(ItemComptimeForError::NonTypeElement {
-                    element: TextHead::of(""),
-                })?;
-                out.try_push(&inner[start..elem_end])
-                    .map_err(|_| ItemComptimeForError::AllocFailed)?;
-                continue;
-            }
-            _ => {}
+        if !depth.delimiter(&lexed, i, k) && k == K::COMMA && depth.at(0) {
+            let start = elem_start.take().ok_or(ItemComptimeForError::NonTypeElement {
+                element: TextHead::of(""),
+            })?;
+            out.try_push(&inner[start..elem_end])
+                .map_err(|_| ItemComptimeForError::AllocFailed)?;
+            continue;
         }
         let range = lexed.text_range(i);
         elem_start.get_or_insert(range.start);
@@ -1400,27 +1376,16 @@ fn is_const_path_like(target: &str, edition: Edition) -> bool {
         if k.is_trivia() {
             continue;
         }
-        match k {
-            K::IDENT => {
-                if colon_run == 1 {
-                    return false;
-                }
-                colon_run = 0;
-                saw_ident = true;
+        if matches!(k, K::IDENT | K::CRATE_KW | K::SELF_KW | K::SUPER_KW) {
+            if colon_run == 1 {
+                return false;
             }
-            K::CRATE_KW | K::SELF_KW | K::SUPER_KW => {
-                if colon_run == 1 {
-                    return false;
-                }
-                colon_run = 0;
-            }
-            K::COLON => {
-                colon_run += 1;
-                if colon_run > 2 {
-                    return false;
-                }
-            }
-            _ => return false,
+            colon_run = 0;
+            saw_ident |= k == K::IDENT;
+        } else if k == K::COLON && colon_run < 2 {
+            colon_run += 1;
+        } else {
+            return false;
         }
     }
     saw_ident && colon_run == 0
@@ -1497,66 +1462,31 @@ fn scan_generic_param_shadow_mask(
     bindings: &[(&str, &str)],
 ) -> u8 {
     let mut mask = 0u8;
-    let mut angle = 1u32;
-    let mut paren = 0u32;
-    let mut brack = 0u32;
-    let mut curly = 0u32;
+    let mut depth = TypeDepth { angle: 1, ..TypeDepth::default() };
     let mut expect_param_name = true;
     let mut i = angle_idx + 1;
-    while i < lexed.len() && angle > 0 {
+    while i < lexed.len() && depth.angle > 0 {
         let k = lexed.kind(i);
         if k.is_trivia() {
             i += 1;
             continue;
         }
         // Skip outer attributes on generic parameters (`fn f<#[attr] T>()`).
-        let attr = if k == K::POUND && angle == 1 && paren == 0 && brack == 0 && curly == 0 {
-            next_non_trivia(lexed, i + 1).filter(|&lb| lexed.kind(lb) == K::L_BRACK)
-        } else {
-            None
-        };
-        if let Some(lb) = attr {
-            let mut attr_d = 1u32;
-            let mut cur = lb + 1;
-            while cur < lexed.len() && attr_d > 0 {
-                match lexed.kind(cur) {
-                    K::L_BRACK => attr_d += 1,
-                    K::R_BRACK => attr_d -= 1,
-                    _ => {}
-                }
-                cur += 1;
+        if k == K::POUND && depth.at(1) {
+            if let Some(lb) = next_non_trivia(lexed, i + 1).filter(|&lb| lexed.kind(lb) == K::L_BRACK) {
+                i = crate::comptime::group_close(lb + 1..lexed.len(), K::L_BRACK, K::R_BRACK, |j| {
+                    lexed.kind(j)
+                }).map_or(lexed.len(), |close| close + 1);
+                continue;
             }
-            i = cur;
-            continue;
         }
-        match k {
-            K::L_PAREN => paren += 1,
-            K::R_PAREN => paren = paren.saturating_sub(1),
-            K::L_BRACK => brack += 1,
-            K::R_BRACK => brack = brack.saturating_sub(1),
-            K::L_CURLY => curly += 1,
-            K::R_CURLY => curly = curly.saturating_sub(1),
-            K::L_ANGLE if paren == 0 && brack == 0 && curly == 0 => angle += 1,
-            K::R_ANGLE if paren == 0 && brack == 0 && curly == 0 => {
-                let is_arrow = i > 0 && matches!(lexed.kind(i - 1), K::MINUS | K::EQ);
-                if !is_arrow {
-                    angle -= 1;
-                }
-            }
-            K::COMMA if angle == 1 && paren == 0 && brack == 0 && curly == 0 => {
-                expect_param_name = true;
-            }
-            K::CONST_KW if angle == 1 && paren == 0 && brack == 0 && curly == 0 => {}
-            K::IDENT if angle == 1 && paren == 0 && brack == 0 && curly == 0 && expect_param_name => {
+        if !depth.delimiter(lexed, i, k) && depth.at(1) && k != K::CONST_KW {
+            if k == K::IDENT && expect_param_name {
                 if let Some(slot) = find_binding_slot(bindings, lexed.text(i)) {
                     mask |= 1u8 << slot;
                 }
-                expect_param_name = false;
             }
-            _ if angle == 1 && paren == 0 && brack == 0 && curly == 0 => {
-                expect_param_name = false;
-            }
-            _ => {}
+            expect_param_name = k == K::COMMA;
         }
         i += 1;
     }

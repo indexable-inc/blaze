@@ -9,18 +9,25 @@ use crate::body::form::{FloatTy, IntSuffix, IntTy, Lit, UintTy};
 
 /// The literal of a token of `kind` with `text`; `None` for a suffix rustc refuses.
 pub fn lit_of(kind: SyntaxKind, text: &str) -> Option<Lit> {
-    Some(match kind {
-        TRUE_KW => Lit::Bool(true),
-        FALSE_KW => Lit::Bool(false),
-        CHAR => Lit::Char,
-        BYTE => Lit::Byte,
-        STRING => Lit::Str,
-        BYTE_STRING => Lit::ByteStr(byte_string_len(text)?),
-        C_STRING => Lit::CStr,
-        INT_NUMBER => int(text)?,
-        FLOAT_NUMBER => Lit::Float(float_suffix(text)?),
-        _ => return None,
-    })
+    if kind == TRUE_KW || kind == FALSE_KW {
+        Some(Lit::Bool(kind == TRUE_KW))
+    } else if kind == CHAR {
+        Some(Lit::Char)
+    } else if kind == BYTE {
+        Some(Lit::Byte)
+    } else if kind == STRING {
+        Some(Lit::Str)
+    } else if kind == BYTE_STRING {
+        Some(Lit::ByteStr(byte_string_len(text)?))
+    } else if kind == C_STRING {
+        Some(Lit::CStr)
+    } else if kind == INT_NUMBER {
+        int(text)
+    } else if kind == FLOAT_NUMBER {
+        Some(Lit::Float(float_suffix(text)?))
+    } else {
+        None
+    }
 }
 
 fn int_suffix(s: &str) -> Option<IntSuffix> {

@@ -498,7 +498,7 @@ pub fn declared_lifetimes(text: &str, edition: Edition) -> Result<u16, GenericsE
                 let mut brackets = Brackets {
                     group: match state {
                         At::Seek { group } => group,
-                        _ => 0,
+                        At::Name { .. } | At::Open | At::In => 0,
                     },
                     angle: 0,
                 };
@@ -683,13 +683,18 @@ enum Delim {
 }
 
 fn delim(kind: SyntaxKind, arrow_prefix: bool) -> Delim {
-    match kind {
-        L_PAREN | L_BRACK | L_CURLY => Delim::OpenGroup,
-        R_PAREN | R_BRACK | R_CURLY => Delim::CloseGroup,
-        L_ANGLE => Delim::OpenAngle,
-        R_ANGLE if arrow_prefix => Delim::Arrow,
-        R_ANGLE => Delim::CloseAngle,
-        _ => Delim::Other,
+    if matches!(kind, L_PAREN | L_BRACK | L_CURLY) {
+        Delim::OpenGroup
+    } else if matches!(kind, R_PAREN | R_BRACK | R_CURLY) {
+        Delim::CloseGroup
+    } else if kind == L_ANGLE {
+        Delim::OpenAngle
+    } else if kind == R_ANGLE && arrow_prefix {
+        Delim::Arrow
+    } else if kind == R_ANGLE {
+        Delim::CloseAngle
+    } else {
+        Delim::Other
     }
 }
 

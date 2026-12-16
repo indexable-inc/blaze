@@ -35,6 +35,15 @@ impl<'t> WrittenPath<'t> {
         &self.segments[..self.len]
     }
 
+    fn push_super(&mut self) -> Option<()> {
+        self.kind = match self.kind {
+            PathKind::Plain => PathKind::Super(1),
+            PathKind::Super(n) => PathKind::Super(n.checked_add(1)?),
+            PathKind::Crate | PathKind::SelfMod | PathKind::Abs | PathKind::DollarCrate(_) => return None,
+        };
+        Some(())
+    }
+
     /// Appends `segment`; `false` (nothing changed) past [`MAX_SEGMENTS`].
     #[must_use]
     pub fn push(&mut self, segment: &'t str) -> bool {
@@ -110,20 +119,54 @@ fn sep_at(t: &[Tok<'_>], at: usize) -> bool {
     kind_is(t.get(at), TokenKind::Colon) && kind_is(t.get(at + 1), TokenKind::Colon)
 }
 
+/// The token distinctions used to scan groups, macro paths and use trees.
+enum PathToken {
+    OpenBrace,
+    Open,
+    Close,
+    Word,
+    Colon,
+    Pound,
+    Dollar,
+    Star,
+    Other,
+}
+
+fn path_token(kind: TokenKind) -> PathToken {
+    use blaze_lex::TokenKind as T;
+    match kind {
+        T::OpenBrace => PathToken::OpenBrace,
+        T::OpenParen | T::OpenBracket => PathToken::Open,
+        T::CloseParen | T::CloseBracket | T::CloseBrace => PathToken::Close,
+        T::Ident | T::RawIdent => PathToken::Word,
+        T::Colon => PathToken::Colon,
+        T::Pound => PathToken::Pound,
+        T::Dollar => PathToken::Dollar,
+        T::Star => PathToken::Star,
+        T::LineComment { .. } | T::BlockComment { .. } | T::Whitespace | T::Frontmatter { .. }
+        | T::InvalidIdent | T::ForcedKeywordIdent | T::UnknownPrefix | T::UnknownPrefixLifetime
+        | T::RawLifetime | T::GuardedStrPrefix | T::Literal { .. } | T::Lifetime { .. }
+        | T::Semi | T::Comma | T::Dot | T::At | T::Tilde | T::Question | T::Eq | T::Bang
+        | T::Lt | T::Gt | T::Minus | T::And | T::Or | T::Plus | T::Slash | T::Caret
+        | T::Percent | T::Unknown | T::Eof => PathToken::Other,
+    }
+}
+
 /// The index after the bracket group that opens at `at` (`t[at]` an open bracket); `None` when
 /// it does not close.
 fn group_end(t: &[Tok<'_>], at: usize) -> Option<usize> {
     let mut depth = 0u32;
     for (i, tok) in t.iter().enumerate().skip(at) {
-        match tok.kind {
-            TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace => depth += 1,
-            TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace => {
+        match path_token(tok.kind) {
+            PathToken::Open | PathToken::OpenBrace => depth += 1,
+            PathToken::Close => {
                 depth = depth.checked_sub(1)?;
                 if depth == 0 {
                     return Some(i + 1);
                 }
             }
-            _ => {}
+            PathToken::Word | PathToken::Colon | PathToken::Pound | PathToken::Dollar
+            | PathToken::Star | PathToken::Other => {}
         }
     }
     None
@@ -171,13 +214,12 @@ fn path_at<'t>(t: &[Tok<'t>], mut at: usize) -> Option<(WrittenPath<'t>, usize)>
         let tok = word(t.get(at))?;
         at += 1;
         let head = path.len == 0;
-        match (tok.text, path.kind) {
-            ("crate", PathKind::Plain) if head => path.kind = PathKind::Crate,
-            ("self", PathKind::Plain) if head => path.kind = PathKind::SelfMod,
-            ("super", PathKind::Plain) if head => path.kind = PathKind::Super(1),
-            ("super", PathKind::Super(n)) if head => path.kind = PathKind::Super(n.checked_add(1)?),
-            ("crate" | "self" | "super" | "Self", _) => return None,
-            (w, _) => {
+        match tok.text {
+            "crate" if head && path.kind == PathKind::Plain => path.kind = PathKind::Crate,
+            "self" if head && path.kind == PathKind::Plain => path.kind = PathKind::SelfMod,
+            "super" if head => path.push_super()?,
+            "crate" | "self" | "super" | "Self" => return None,
+            w => {
                 if !path.push(w) {
                     return None;
                 }
@@ -229,14 +271,15 @@ fn index_group_ends(t: &mut [Tok<'_>], eof: u32) using alloc: Alloc<'_> {
     let mut i = t.len();
     while i > 0 {
         i -= 1;
-        match t[i].kind {
-            TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace => {
+        match path_token(t[i].kind) {
+            PathToken::Close => {
                 ends.push(t[i].at.saturating_add(1));
             }
-            TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace => {
+            PathToken::Open | PathToken::OpenBrace => {
                 t[i].at = ends.pop().unwrap_or(eof);
             }
-            _ => {}
+            PathToken::Word | PathToken::Colon | PathToken::Pound | PathToken::Dollar
+            | PathToken::Star | PathToken::Other => {}
         }
     }
 }
@@ -264,10 +307,10 @@ pub fn input_mark<'t>(
     let mut indexed = false;
     let mut i = 1usize;
     while let Some(&tok) = t.get(i) {
-        let candidate = match tok.kind {
-            TokenKind::Pound => return Some(InputMark::Attribute),
-            TokenKind::Dollar => return Some(InputMark::Unread),
-            TokenKind::Ident | TokenKind::RawIdent => {
+        let candidate = match path_token(tok.kind) {
+            PathToken::Pound => return Some(InputMark::Attribute),
+            PathToken::Dollar => return Some(InputMark::Unread),
+            PathToken::Word => {
                 let w = tok.text;
                 if w == "union" {
                     if is_word(t.get(i + 1)) {
@@ -282,8 +325,9 @@ pub fn input_mark<'t>(
                 let after_sep = i >= 2 && sep_at(&t, i - 2);
                 !after_dot && !after_sep && !not_a_macro(w)
             }
-            TokenKind::Colon => sep_at(&t, i) && !is_word(t.get(i.wrapping_sub(1))),
-            _ => false,
+            PathToken::Colon => sep_at(&t, i) && !is_word(t.get(i.wrapping_sub(1))),
+            PathToken::Open | PathToken::OpenBrace | PathToken::Close | PathToken::Star
+            | PathToken::Other => false,
         };
         let path = if candidate { path_at(&t, i) } else { None };
         if let Some((path, end)) = path.filter(|&(_, end)| {
@@ -396,13 +440,13 @@ fn tree<'t>(
         }
         loop {
             let tok = t.get(*at)?;
-            match tok.kind {
-                TokenKind::Star => {
+            match path_token(tok.kind) {
+                PathToken::Star => {
                     *at += 1;
                     each(UseBinding { path, binds: None });
                     break;
                 }
-                TokenKind::OpenBrace => {
+                PathToken::OpenBrace => {
                     *at += 1;
                     if kind_is(t.get(*at), TokenKind::CloseBrace) {
                         *at += 1;
@@ -415,23 +459,20 @@ fn tree<'t>(
                     depth += 1;
                     continue 'child;
                 }
-                TokenKind::Ident | TokenKind::RawIdent => {
+                PathToken::Word => {
                     *at += 1;
                     let head = path.len == 0;
                     let mut last = None;
-                    match (tok.text, path.kind) {
-                        ("crate", PathKind::Plain) if head => path.kind = PathKind::Crate,
-                        ("self", PathKind::Plain) if head && sep_at(t, *at) => {
+                    match tok.text {
+                        "crate" if head && path.kind == PathKind::Plain => path.kind = PathKind::Crate,
+                        "self" if head && path.kind == PathKind::Plain && sep_at(t, *at) => {
                             path.kind = PathKind::SelfMod
                         }
-                        ("super", PathKind::Plain) if head => path.kind = PathKind::Super(1),
-                        ("super", PathKind::Super(n)) if head => {
-                            path.kind = PathKind::Super(n.checked_add(1)?)
-                        }
+                        "super" if head => path.push_super()?,
                         // `a::{self}`: binds the prefix's own last name.
-                        ("self", _) if !head => last = Some(*path.segments().last()?),
-                        ("self" | "crate" | "super", _) => return None,
-                        (w, _) => {
+                        "self" if !head => last = Some(*path.segments().last()?),
+                        "self" | "crate" | "super" => return None,
+                        w => {
                             if !path.push(w) {
                                 return None;
                             }
@@ -455,7 +496,8 @@ fn tree<'t>(
                     each(UseBinding { path, binds: Some(binds) });
                     break;
                 }
-                _ => return None,
+                PathToken::Open | PathToken::Close | PathToken::Colon | PathToken::Pound
+                | PathToken::Dollar | PathToken::Other => return None,
             }
         }
         loop {

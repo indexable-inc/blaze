@@ -28,6 +28,7 @@ use blaze_surface::{Edition, Range};
 use parser::SyntaxKind::{self, *};
 
 use crate::body::view::{Columns, Lens, head};
+use crate::ItemKind;
 use crate::body::form::*;
 use crate::body::{Cfg, CfgAnswer, ZirBody, Need, ValueName, ValueNames, lit};
 
@@ -290,6 +291,10 @@ pub(crate) struct Val {
 }
 
 impl Val {
+    fn token(self) -> Option<SyntaxKind> {
+        if let V::Tok(kind) = self.v { Some(kind) } else { None }
+    }
+
     fn of(v: V, id: u32, range: Range) -> Val {
         Val { v, id, node: Node::of(0), range }
     }
@@ -308,7 +313,7 @@ struct SignatureFacts {
     ret: Option<u32>,
     effect_row: Option<u32>,
     abi: Option<Val>,
-    fields: Option<(List, V)>,
+    fields: Option<(List, Option<Shape>)>,
     bounds: Option<List>,
     items: Option<List>,
     t0: Option<u32>,
@@ -505,26 +510,386 @@ pub(crate) fn idx(len: usize) -> u32 {
     u32::try_from(len).expect("a column of over u32::MAX rows: an item of under 4 GiB never makes one")
 }
 
+// Scope hooks share the same distinction between binding and control-flow nodes.
+#[derive(Clone, Copy)]
+enum ScopeNode {
+    Arm,
+    If,
+    For,
+    Array,
+    Block,
+    With,
+    Statements,
+    Spec,
+    Loop,
+    Closure,
+    Function,
+    Other,
+}
+
+static SCOPE_NODE: [ScopeNode; SyntaxKind::__LAST as usize + 1] = {
+    let mut table = [ScopeNode::Other; SyntaxKind::__LAST as usize + 1];
+    table[MATCH_ARM as usize] = ScopeNode::Arm;
+    table[IF_EXPR as usize] = ScopeNode::If;
+    table[FOR_EXPR as usize] = ScopeNode::For;
+    table[ARRAY_EXPR as usize] = ScopeNode::Array;
+    table[BLOCK_EXPR as usize] = ScopeNode::Block;
+    table[WITH_EXPR as usize] = ScopeNode::With;
+    table[STMT_LIST as usize] = ScopeNode::Statements;
+    table[SPEC_CLAUSE as usize] = ScopeNode::Spec;
+    table[LOOP_EXPR as usize] = ScopeNode::Loop;
+    table[WHILE_EXPR as usize] = ScopeNode::Loop;
+    table[CLOSURE_EXPR as usize] = ScopeNode::Closure;
+    table[FN as usize] = ScopeNode::Function;
+    table
+};
+
+fn scope_node(kind: SyntaxKind) -> ScopeNode {
+    SCOPE_NODE[kind as usize]
+}
+
+// The parser also emits transparent nodes. Only the forms dispatched by lower_in
+// reach the expression and pattern handlers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExprNode {
+    PathExpr,
+    ParenExpr,
+    TupleExpr,
+    ArrayExpr,
+    ArgList,
+    CallExpr,
+    MethodCallExpr,
+    FieldExpr,
+    IndexExpr,
+    PrefixExpr,
+    RefExpr,
+    BinExpr,
+    CastExpr,
+    RangeExpr,
+    RecordExpr,
+    RecordExprFieldList,
+    RecordExprField,
+    IfExpr,
+    LetExpr,
+    MatchExpr,
+    MatchArmList,
+    MatchArm,
+    LoopExpr,
+    WhileExpr,
+    ForExpr,
+    BreakExpr,
+    ContinueExpr,
+    ReturnExpr,
+    BecomeExpr,
+    YieldExpr,
+    TryExpr,
+    AwaitExpr,
+    DoExpr,
+    DeferExpr,
+    ErrdeferExpr,
+    ClosureExpr,
+    FormatArgsExpr,
+    UnderscoreExpr,
+    AsmExpr,
+    OffsetOfExpr,
+    IncludeBytesExpr,
+    YeetExpr,
+    UnsafeBinderCastExpr,
+    Error,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PatNode {
+    IdentPat,
+    WildcardPat,
+    RestPat,
+    TuplePat,
+    TupleStructPat,
+    ParenPat,
+    RefPat,
+    BoxPat,
+    LiteralPat,
+    RegexPat,
+    PathPat,
+    RecordPat,
+    RecordPatFieldList,
+    RecordPatField,
+    OrPat,
+    SlicePat,
+    RangePat,
+    NotNull,
+    ConstBlockPat,
+    DerefPat,
+    GuardPat,
+    CfgPredPat,
+}
+
+#[derive(Clone, Copy)]
+enum NodeDispatch {
+    Name,
+    NameRef,
+    Lifetime,
+    Literal,
+    PathSegment,
+    TypeAnchor,
+    Path,
+    GenericArgList,
+    ParenthesizedArgList,
+    ReturnTypeSyntax,
+    RetType,
+    SpecClause,
+    TypeArg,
+    LifetimeArg,
+    AssocTypeArg,
+    PathType,
+    RefType,
+    PtrType,
+    TupleType,
+    ParenType,
+    ArrayType,
+    SliceType,
+    FnPtrType,
+    ForType,
+    ImplOrDynTraitType,
+    NeverOrInferType,
+    MacroExpansion,
+    PatternType,
+    RefinedType,
+    EffectRow,
+    RecordType,
+    UnionType,
+    InRegionType,
+    UnsafeBinderType,
+    Abi,
+    TypeBoundList,
+    TypeBound,
+    UseBoundGenericArgs,
+    VisibilityInner,
+    ForBinder,
+    GenericParamList,
+    LifetimeParam,
+    TypeParam,
+    ConstParam,
+    WhereClause,
+    WherePred,
+    FormatArgsArg,
+    ParamList,
+    Param,
+    UsingClause,
+    UsingParam,
+    SelfParam,
+    Attr,
+    PathMeta,
+    KeyValueMeta,
+    TokenTreeMeta,
+    UnsafeMeta,
+    CfgMeta,
+    CfgAttrMeta,
+    CfgAtom,
+    CfgComposite,
+    Visibility,
+    FieldList,
+    Field,
+    VariantList,
+    Variant,
+    AssocItemList,
+    MachineTransition,
+    MachineState,
+    StmtList,
+    BlockExpr,
+    TryBlockModifier,
+    Label,
+    LetStmt,
+    RegionStmt,
+    WithBinding,
+    WithExpr,
+    LetElse,
+    ExprStmt,
+    MatchGuard,
+    AsmOperandNamed,
+    AsmClobberAbi,
+    AsmOptions,
+    MacroCall,
+    Expr(ExprNode),
+    Pat(PatNode),
+    Transparent,
+}
+
+static NODE_DISPATCH: [NodeDispatch; SyntaxKind::__LAST as usize + 1] = {
+    let mut table = [NodeDispatch::Transparent; SyntaxKind::__LAST as usize + 1];
+    table[NAME as usize] = NodeDispatch::Name;
+    table[NAME_REF as usize] = NodeDispatch::NameRef;
+    table[LIFETIME as usize] = NodeDispatch::Lifetime;
+    table[LITERAL as usize] = NodeDispatch::Literal;
+    table[PATH_SEGMENT as usize] = NodeDispatch::PathSegment;
+    table[TYPE_ANCHOR as usize] = NodeDispatch::TypeAnchor;
+    table[PATH as usize] = NodeDispatch::Path;
+    table[GENERIC_ARG_LIST as usize] = NodeDispatch::GenericArgList;
+    table[PARENTHESIZED_ARG_LIST as usize] = NodeDispatch::ParenthesizedArgList;
+    table[RETURN_TYPE_SYNTAX as usize] = NodeDispatch::ReturnTypeSyntax;
+    table[RET_TYPE as usize] = NodeDispatch::RetType;
+    table[SPEC_CLAUSE as usize] = NodeDispatch::SpecClause;
+    table[TYPE_ARG as usize] = NodeDispatch::TypeArg;
+    table[LIFETIME_ARG as usize] = NodeDispatch::LifetimeArg;
+    table[ASSOC_TYPE_ARG as usize] = NodeDispatch::AssocTypeArg;
+    table[PATH_TYPE as usize] = NodeDispatch::PathType;
+    table[REF_TYPE as usize] = NodeDispatch::RefType;
+    table[PTR_TYPE as usize] = NodeDispatch::PtrType;
+    table[TUPLE_TYPE as usize] = NodeDispatch::TupleType;
+    table[PAREN_TYPE as usize] = NodeDispatch::ParenType;
+    table[ARRAY_TYPE as usize] = NodeDispatch::ArrayType;
+    table[SLICE_TYPE as usize] = NodeDispatch::SliceType;
+    table[FN_PTR_TYPE as usize] = NodeDispatch::FnPtrType;
+    table[FOR_TYPE as usize] = NodeDispatch::ForType;
+    table[IMPL_TRAIT_TYPE as usize] = NodeDispatch::ImplOrDynTraitType;
+    table[DYN_TRAIT_TYPE as usize] = NodeDispatch::ImplOrDynTraitType;
+    table[NEVER_TYPE as usize] = NodeDispatch::NeverOrInferType;
+    table[INFER_TYPE as usize] = NodeDispatch::NeverOrInferType;
+    table[MACRO_TYPE as usize] = NodeDispatch::MacroExpansion;
+    table[MACRO_EXPR as usize] = NodeDispatch::MacroExpansion;
+    table[MACRO_PAT as usize] = NodeDispatch::MacroExpansion;
+    table[MACRO_STMTS as usize] = NodeDispatch::MacroExpansion;
+    table[PATTERN_TYPE as usize] = NodeDispatch::PatternType;
+    table[REFINED_TYPE as usize] = NodeDispatch::RefinedType;
+    table[EFFECT_ROW as usize] = NodeDispatch::EffectRow;
+    table[RECORD_TYPE as usize] = NodeDispatch::RecordType;
+    table[UNION_TYPE as usize] = NodeDispatch::UnionType;
+    table[IN_REGION_TYPE as usize] = NodeDispatch::InRegionType;
+    table[UNSAFE_BINDER_TYPE as usize] = NodeDispatch::UnsafeBinderType;
+    table[ABI as usize] = NodeDispatch::Abi;
+    table[TYPE_BOUND_LIST as usize] = NodeDispatch::TypeBoundList;
+    table[TYPE_BOUND as usize] = NodeDispatch::TypeBound;
+    table[USE_BOUND_GENERIC_ARGS as usize] = NodeDispatch::UseBoundGenericArgs;
+    table[VISIBILITY_INNER as usize] = NodeDispatch::VisibilityInner;
+    table[FOR_BINDER as usize] = NodeDispatch::ForBinder;
+    table[GENERIC_PARAM_LIST as usize] = NodeDispatch::GenericParamList;
+    table[LIFETIME_PARAM as usize] = NodeDispatch::LifetimeParam;
+    table[TYPE_PARAM as usize] = NodeDispatch::TypeParam;
+    table[CONST_PARAM as usize] = NodeDispatch::ConstParam;
+    table[WHERE_CLAUSE as usize] = NodeDispatch::WhereClause;
+    table[WHERE_PRED as usize] = NodeDispatch::WherePred;
+    table[FORMAT_ARGS_ARG as usize] = NodeDispatch::FormatArgsArg;
+    table[PARAM_LIST as usize] = NodeDispatch::ParamList;
+    table[PARAM as usize] = NodeDispatch::Param;
+    table[USING_CLAUSE as usize] = NodeDispatch::UsingClause;
+    table[USING_PARAM as usize] = NodeDispatch::UsingParam;
+    table[SELF_PARAM as usize] = NodeDispatch::SelfParam;
+    table[ATTR as usize] = NodeDispatch::Attr;
+    table[PATH_META as usize] = NodeDispatch::PathMeta;
+    table[KEY_VALUE_META as usize] = NodeDispatch::KeyValueMeta;
+    table[TOKEN_TREE_META as usize] = NodeDispatch::TokenTreeMeta;
+    table[UNSAFE_META as usize] = NodeDispatch::UnsafeMeta;
+    table[CFG_META as usize] = NodeDispatch::CfgMeta;
+    table[CFG_ATTR_META as usize] = NodeDispatch::CfgAttrMeta;
+    table[CFG_ATOM as usize] = NodeDispatch::CfgAtom;
+    table[CFG_COMPOSITE as usize] = NodeDispatch::CfgComposite;
+    table[VISIBILITY as usize] = NodeDispatch::Visibility;
+    table[RECORD_FIELD_LIST as usize] = NodeDispatch::FieldList;
+    table[TUPLE_FIELD_LIST as usize] = NodeDispatch::FieldList;
+    table[RECORD_FIELD as usize] = NodeDispatch::Field;
+    table[TUPLE_FIELD as usize] = NodeDispatch::Field;
+    table[VARIANT_LIST as usize] = NodeDispatch::VariantList;
+    table[VARIANT as usize] = NodeDispatch::Variant;
+    table[ASSOC_ITEM_LIST as usize] = NodeDispatch::AssocItemList;
+    table[MACHINE_TRANSITION as usize] = NodeDispatch::MachineTransition;
+    table[MACHINE_STATE as usize] = NodeDispatch::MachineState;
+    table[STMT_LIST as usize] = NodeDispatch::StmtList;
+    table[BLOCK_EXPR as usize] = NodeDispatch::BlockExpr;
+    table[TRY_BLOCK_MODIFIER as usize] = NodeDispatch::TryBlockModifier;
+    table[LABEL as usize] = NodeDispatch::Label;
+    table[LET_STMT as usize] = NodeDispatch::LetStmt;
+    table[REGION_STMT as usize] = NodeDispatch::RegionStmt;
+    table[WITH_BINDING as usize] = NodeDispatch::WithBinding;
+    table[WITH_EXPR as usize] = NodeDispatch::WithExpr;
+    table[LET_ELSE as usize] = NodeDispatch::LetElse;
+    table[EXPR_STMT as usize] = NodeDispatch::ExprStmt;
+    table[MATCH_GUARD as usize] = NodeDispatch::MatchGuard;
+    table[ASM_OPERAND_NAMED as usize] = NodeDispatch::AsmOperandNamed;
+    table[ASM_CLOBBER_ABI as usize] = NodeDispatch::AsmClobberAbi;
+    table[ASM_OPTIONS as usize] = NodeDispatch::AsmOptions;
+    table[MACRO_CALL as usize] = NodeDispatch::MacroCall;
+    table[PATH_EXPR as usize] = NodeDispatch::Expr(ExprNode::PathExpr);
+    table[PAREN_EXPR as usize] = NodeDispatch::Expr(ExprNode::ParenExpr);
+    table[TUPLE_EXPR as usize] = NodeDispatch::Expr(ExprNode::TupleExpr);
+    table[ARRAY_EXPR as usize] = NodeDispatch::Expr(ExprNode::ArrayExpr);
+    table[ARG_LIST as usize] = NodeDispatch::Expr(ExprNode::ArgList);
+    table[CALL_EXPR as usize] = NodeDispatch::Expr(ExprNode::CallExpr);
+    table[METHOD_CALL_EXPR as usize] = NodeDispatch::Expr(ExprNode::MethodCallExpr);
+    table[FIELD_EXPR as usize] = NodeDispatch::Expr(ExprNode::FieldExpr);
+    table[INDEX_EXPR as usize] = NodeDispatch::Expr(ExprNode::IndexExpr);
+    table[PREFIX_EXPR as usize] = NodeDispatch::Expr(ExprNode::PrefixExpr);
+    table[REF_EXPR as usize] = NodeDispatch::Expr(ExprNode::RefExpr);
+    table[BIN_EXPR as usize] = NodeDispatch::Expr(ExprNode::BinExpr);
+    table[CAST_EXPR as usize] = NodeDispatch::Expr(ExprNode::CastExpr);
+    table[RANGE_EXPR as usize] = NodeDispatch::Expr(ExprNode::RangeExpr);
+    table[RECORD_EXPR as usize] = NodeDispatch::Expr(ExprNode::RecordExpr);
+    table[RECORD_EXPR_FIELD_LIST as usize] = NodeDispatch::Expr(ExprNode::RecordExprFieldList);
+    table[RECORD_EXPR_FIELD as usize] = NodeDispatch::Expr(ExprNode::RecordExprField);
+    table[IF_EXPR as usize] = NodeDispatch::Expr(ExprNode::IfExpr);
+    table[LET_EXPR as usize] = NodeDispatch::Expr(ExprNode::LetExpr);
+    table[MATCH_EXPR as usize] = NodeDispatch::Expr(ExprNode::MatchExpr);
+    table[MATCH_ARM_LIST as usize] = NodeDispatch::Expr(ExprNode::MatchArmList);
+    table[MATCH_ARM as usize] = NodeDispatch::Expr(ExprNode::MatchArm);
+    table[LOOP_EXPR as usize] = NodeDispatch::Expr(ExprNode::LoopExpr);
+    table[WHILE_EXPR as usize] = NodeDispatch::Expr(ExprNode::WhileExpr);
+    table[FOR_EXPR as usize] = NodeDispatch::Expr(ExprNode::ForExpr);
+    table[BREAK_EXPR as usize] = NodeDispatch::Expr(ExprNode::BreakExpr);
+    table[CONTINUE_EXPR as usize] = NodeDispatch::Expr(ExprNode::ContinueExpr);
+    table[RETURN_EXPR as usize] = NodeDispatch::Expr(ExprNode::ReturnExpr);
+    table[BECOME_EXPR as usize] = NodeDispatch::Expr(ExprNode::BecomeExpr);
+    table[YIELD_EXPR as usize] = NodeDispatch::Expr(ExprNode::YieldExpr);
+    table[TRY_EXPR as usize] = NodeDispatch::Expr(ExprNode::TryExpr);
+    table[AWAIT_EXPR as usize] = NodeDispatch::Expr(ExprNode::AwaitExpr);
+    table[DO_EXPR as usize] = NodeDispatch::Expr(ExprNode::DoExpr);
+    table[DEFER_EXPR as usize] = NodeDispatch::Expr(ExprNode::DeferExpr);
+    table[ERRDEFER_EXPR as usize] = NodeDispatch::Expr(ExprNode::ErrdeferExpr);
+    table[CLOSURE_EXPR as usize] = NodeDispatch::Expr(ExprNode::ClosureExpr);
+    table[FORMAT_ARGS_EXPR as usize] = NodeDispatch::Expr(ExprNode::FormatArgsExpr);
+    table[UNDERSCORE_EXPR as usize] = NodeDispatch::Expr(ExprNode::UnderscoreExpr);
+    table[ASM_EXPR as usize] = NodeDispatch::Expr(ExprNode::AsmExpr);
+    table[OFFSET_OF_EXPR as usize] = NodeDispatch::Expr(ExprNode::OffsetOfExpr);
+    table[INCLUDE_BYTES_EXPR as usize] = NodeDispatch::Expr(ExprNode::IncludeBytesExpr);
+    table[YEET_EXPR as usize] = NodeDispatch::Expr(ExprNode::YeetExpr);
+    table[UNSAFE_BINDER_CAST_EXPR as usize] = NodeDispatch::Expr(ExprNode::UnsafeBinderCastExpr);
+    table[ERROR as usize] = NodeDispatch::Expr(ExprNode::Error);
+    table[IDENT_PAT as usize] = NodeDispatch::Pat(PatNode::IdentPat);
+    table[WILDCARD_PAT as usize] = NodeDispatch::Pat(PatNode::WildcardPat);
+    table[REST_PAT as usize] = NodeDispatch::Pat(PatNode::RestPat);
+    table[TUPLE_PAT as usize] = NodeDispatch::Pat(PatNode::TuplePat);
+    table[TUPLE_STRUCT_PAT as usize] = NodeDispatch::Pat(PatNode::TupleStructPat);
+    table[PAREN_PAT as usize] = NodeDispatch::Pat(PatNode::ParenPat);
+    table[REF_PAT as usize] = NodeDispatch::Pat(PatNode::RefPat);
+    table[BOX_PAT as usize] = NodeDispatch::Pat(PatNode::BoxPat);
+    table[LITERAL_PAT as usize] = NodeDispatch::Pat(PatNode::LiteralPat);
+    table[REGEX_PAT as usize] = NodeDispatch::Pat(PatNode::RegexPat);
+    table[PATH_PAT as usize] = NodeDispatch::Pat(PatNode::PathPat);
+    table[RECORD_PAT as usize] = NodeDispatch::Pat(PatNode::RecordPat);
+    table[RECORD_PAT_FIELD_LIST as usize] = NodeDispatch::Pat(PatNode::RecordPatFieldList);
+    table[RECORD_PAT_FIELD as usize] = NodeDispatch::Pat(PatNode::RecordPatField);
+    table[OR_PAT as usize] = NodeDispatch::Pat(PatNode::OrPat);
+    table[SLICE_PAT as usize] = NodeDispatch::Pat(PatNode::SlicePat);
+    table[RANGE_PAT as usize] = NodeDispatch::Pat(PatNode::RangePat);
+    table[NOT_NULL as usize] = NodeDispatch::Pat(PatNode::NotNull);
+    table[CONST_BLOCK_PAT as usize] = NodeDispatch::Pat(PatNode::ConstBlockPat);
+    table[DEREF_PAT as usize] = NodeDispatch::Pat(PatNode::DerefPat);
+    table[GUARD_PAT as usize] = NodeDispatch::Pat(PatNode::GuardPat);
+    table[CFG_PRED_PAT as usize] = NodeDispatch::Pat(PatNode::CfgPredPat);
+    table
+};
+
+fn root_kind(kind: SyntaxKind) -> Option<ItemKind> {
+    let item = crate::lower::item_kind(kind, None)?;
+    match item {
+        ItemKind::Fn | ItemKind::Struct | ItemKind::Enum | ItemKind::Union | ItemKind::Trait
+        | ItemKind::Impl | ItemKind::Mod | ItemKind::Use | ItemKind::Const | ItemKind::Static
+        | ItemKind::Type | ItemKind::MacroDef | ItemKind::ExternBlock | ItemKind::ExternCrate
+        | ItemKind::MacroRules | ItemKind::Machine => Some(item),
+        ItemKind::MacroCall | ItemKind::Variant | ItemKind::Field | ItemKind::TraitAlias => None,
+    }
+}
+
 fn is_item(kind: SyntaxKind) -> bool {
-    matches!(
-        kind,
-        CONST
-            | ENUM
-            | EXTERN_BLOCK
-            | EXTERN_CRATE
-            | FN
-            | IMPL
-            | MACRO_RULES
-            | MACRO_DEF
-            | MACHINE_DEF
-            | MODULE
-            | STATIC
-            | STRUCT
-            | TRAIT
-            | TYPE_ALIAS
-            | UNION
-            | USE
-    )
+    root_kind(kind).is_some()
 }
 
 fn is_type(kind: SyntaxKind) -> bool {
@@ -568,39 +933,59 @@ fn is_binder(kind: SyntaxKind) -> bool {
     )
 }
 
+static BIN_OP: [Option<(BinOp, bool)>; SyntaxKind::__LAST as usize + 1] = {
+    let mut table = [None; SyntaxKind::__LAST as usize + 1];
+    table[PLUS as usize] = Some((BinOp::Add, false));
+    table[MINUS as usize] = Some((BinOp::Sub, false));
+    table[STAR as usize] = Some((BinOp::Mul, false));
+    table[SLASH as usize] = Some((BinOp::Div, false));
+    table[PERCENT as usize] = Some((BinOp::Rem, false));
+    table[AMP as usize] = Some((BinOp::BitAnd, false));
+    table[PIPE as usize] = Some((BinOp::BitOr, false));
+    table[CARET as usize] = Some((BinOp::BitXor, false));
+    table[SHL as usize] = Some((BinOp::Shl, false));
+    table[SHR as usize] = Some((BinOp::Shr, false));
+    table[EQ2 as usize] = Some((BinOp::Eq, false));
+    table[NEQ as usize] = Some((BinOp::Ne, false));
+    table[L_ANGLE as usize] = Some((BinOp::Lt, false));
+    table[LTEQ as usize] = Some((BinOp::Le, false));
+    table[R_ANGLE as usize] = Some((BinOp::Gt, false));
+    table[GTEQ as usize] = Some((BinOp::Ge, false));
+    table[AMP2 as usize] = Some((BinOp::And, false));
+    table[PIPE2 as usize] = Some((BinOp::Or, false));
+    table[PLUSEQ as usize] = Some((BinOp::Add, true));
+    table[MINUSEQ as usize] = Some((BinOp::Sub, true));
+    table[STAREQ as usize] = Some((BinOp::Mul, true));
+    table[SLASHEQ as usize] = Some((BinOp::Div, true));
+    table[PERCENTEQ as usize] = Some((BinOp::Rem, true));
+    table[AMPEQ as usize] = Some((BinOp::BitAnd, true));
+    table[PIPEEQ as usize] = Some((BinOp::BitOr, true));
+    table[CARETEQ as usize] = Some((BinOp::BitXor, true));
+    table[SHLEQ as usize] = Some((BinOp::Shl, true));
+    table[SHREQ as usize] = Some((BinOp::Shr, true));
+    table
+};
+
 fn bin_op(kind: SyntaxKind) -> Option<(BinOp, bool)> {
-    Some(match kind {
-        PLUS => (BinOp::Add, false),
-        MINUS => (BinOp::Sub, false),
-        STAR => (BinOp::Mul, false),
-        SLASH => (BinOp::Div, false),
-        PERCENT => (BinOp::Rem, false),
-        AMP => (BinOp::BitAnd, false),
-        PIPE => (BinOp::BitOr, false),
-        CARET => (BinOp::BitXor, false),
-        SHL => (BinOp::Shl, false),
-        SHR => (BinOp::Shr, false),
-        EQ2 => (BinOp::Eq, false),
-        NEQ => (BinOp::Ne, false),
-        L_ANGLE => (BinOp::Lt, false),
-        LTEQ => (BinOp::Le, false),
-        R_ANGLE => (BinOp::Gt, false),
-        GTEQ => (BinOp::Ge, false),
-        AMP2 => (BinOp::And, false),
-        PIPE2 => (BinOp::Or, false),
-        PLUSEQ => (BinOp::Add, true),
-        MINUSEQ => (BinOp::Sub, true),
-        STAREQ => (BinOp::Mul, true),
-        SLASHEQ => (BinOp::Div, true),
-        PERCENTEQ => (BinOp::Rem, true),
-        AMPEQ => (BinOp::BitAnd, true),
-        PIPEEQ => (BinOp::BitOr, true),
-        CARETEQ => (BinOp::BitXor, true),
-        SHLEQ => (BinOp::Shl, true),
-        SHREQ => (BinOp::Shr, true),
-        _ => return None,
-    })
+    BIN_OP[kind as usize]
 }
+
+static SIG_FLAGS: [u32; SyntaxKind::__LAST as usize + 1] = {
+    let mut table = [0; SyntaxKind::__LAST as usize + 1];
+    table[CONST_KW as usize] = sig::CONST;
+    table[ASYNC_KW as usize] = sig::ASYNC;
+    table[UNSAFE_KW as usize] = sig::UNSAFE;
+    table[DEFAULT_KW as usize] = sig::DEFAULT;
+    table[SAFE_KW as usize] = sig::SAFE;
+    table[GEN_KW as usize] = sig::GEN;
+    table[AUTO_KW as usize] = sig::AUTO;
+    table[BANG as usize] = sig::NEGATIVE;
+    table[MUT_KW as usize] = sig::MUT;
+    table[UNDERSCORE as usize] = sig::UNDERSCORE;
+    table[PURE_KW as usize] = sig::PURE;
+    table[COMPTIME_KW as usize] = sig::COMPTIME;
+    table
+};
 
 impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
     pub(crate) fn new(
@@ -788,7 +1173,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 start: a.token,
                 end: b.end,
             },
-            _ => crate::body::expand::CallInput::Text(r.of(self.text())),
+            (Some(_), Some(_)) | (None, _) | (Some(_), None) => crate::body::expand::CallInput::Text(r.of(self.text())),
         }
     }
 
@@ -1293,25 +1678,27 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             self.skip = 1;
             return;
         }
-        match p.kind {
-            MATCH_ARM if p.flags & F_ACTIVE == 0 && last.v == V::Pat => {
+        match scope_node(p.kind) {
+            ScopeNode::Arm if p.flags & F_ACTIVE == 0 && last.v == V::Pat => {
                 self.activate(p.pending);
                 self.top_mut().flags |= F_ACTIVE;
             }
-            IF_EXPR if p.flags & F_POPPED == 0 && self.count(&p, |v| v == V::Expr) == 2 => {
+            ScopeNode::If if p.flags & F_POPPED == 0 && self.count(&p, |v| v == V::Expr) == 2 => {
                 // The condition's `let` bindings are out of scope in the `else`.
                 self.pop_locals(p.locals);
                 self.top_mut().flags |= F_POPPED;
             }
-            _ => {}
+            ScopeNode::Arm | ScopeNode::If | ScopeNode::For | ScopeNode::Array
+            | ScopeNode::Block | ScopeNode::With | ScopeNode::Statements | ScopeNode::Spec
+            | ScopeNode::Loop | ScopeNode::Closure | ScopeNode::Function | ScopeNode::Other => {}
         }
     }
 
     fn before_child(&mut self, kind: SyntaxKind) {
         let depth = self.buffers.0.frames.len();
         let Some(p) = self.buffers.0.frames.last().copied() else { return };
-        match p.kind {
-            FOR_EXPR if p.flags & F_FOR == 0 && self.count(&p, |v| matches!(v, V::Pat | V::Expr)) == 2 => {
+        match scope_node(p.kind) {
+            ScopeNode::For if p.flags & F_FOR == 0 && self.count(&p, |v| matches!(v, V::Pat | V::Expr)) == 2 => {
                 // The body: the pattern's bindings come into scope, and the loop opens.
                 self.activate(p.pending);
                 if p.flags & F_INLINE != 0 {
@@ -1325,7 +1712,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                     self.top_mut().flags |= F_FOR | F_LOOP;
                 }
             }
-            ARRAY_EXPR if p.flags & F_SEMI != 0 => {
+            ScopeNode::Array if p.flags & F_SEMI != 0 => {
                 // A repeat's length is an anonymous constant: no local of the body.
                 let barrier = idx(self.buffers.0.locals.len());
                 let saved = self.barrier;
@@ -1335,7 +1722,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 top.saved_barrier = saved;
                 top.flags = (top.flags & !F_SEMI) | F_BARRIER | F_LOOP;
             }
-            BLOCK_EXPR if kind == STMT_LIST => {
+            ScopeNode::Block if kind == STMT_LIST => {
                 if p.flags & (F_ASYNC | F_GEN) != 0 {
                     with alloc = self.scratch { self.buffers.0.coros.push(p.flags & (F_ASYNC | F_GEN)) };
                     self.push_entry(Jk::Barrier, 0);
@@ -1352,7 +1739,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                     self.top_mut().flags |= F_LOOP;
                 }
             }
-            FN if depth == self.root_depth.wrapping_add(1)
+            ScopeNode::Function if depth == self.root_depth.wrapping_add(1)
                 && self.mode == Mode::Body
                 && kind == BLOCK_EXPR
                 && p.flags & F_ASYNC != 0 =>
@@ -1360,34 +1747,36 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 with alloc = self.scratch { self.buffers.0.coros.push(F_ASYNC) };
                 self.top_mut().flags |= F_CORO;
             }
-            WITH_EXPR if kind == BLOCK_EXPR => {
+            ScopeNode::With if kind == BLOCK_EXPR => {
                 self.activate(p.pending);
             }
-            _ => {}
+            ScopeNode::Arm | ScopeNode::If | ScopeNode::For | ScopeNode::Array
+            | ScopeNode::Block | ScopeNode::With | ScopeNode::Statements | ScopeNode::Spec
+            | ScopeNode::Loop | ScopeNode::Closure | ScopeNode::Function | ScopeNode::Other => {}
         }
     }
 
     fn on_enter(&mut self, kind: SyntaxKind) {
         let depth = self.buffers.0.frames.len() - 1;
-        match kind {
-            STMT_LIST | WITH_EXPR => {
+        match scope_node(kind) {
+            ScopeNode::Statements | ScopeNode::With => {
                 let parent = self.buffers.0.scopes.last().copied();
                 let id = idx(self.out.buffers.0.scopes.len());
                 with alloc = self.alloc { self.out.buffers.0.scopes.push(Scope { parent: parent.map(ScopeId), items: List { start: 0, len: 0 } }.encode()) };
                 with alloc = self.scratch { self.buffers.0.scopes.push(id) };
                 self.top_mut().flags |= F_SCOPE | F_LOCALS;
             }
-            MATCH_ARM | IF_EXPR | FOR_EXPR | SPEC_CLAUSE => self.top_mut().flags |= F_LOCALS,
-            LOOP_EXPR | WHILE_EXPR => {
+            ScopeNode::Arm | ScopeNode::If | ScopeNode::For | ScopeNode::Spec => self.top_mut().flags |= F_LOCALS,
+            ScopeNode::Loop => {
                 self.push_entry(Jk::Loop, 0);
                 self.top_mut().flags |= F_LOOP | F_LOCALS;
             }
-            CLOSURE_EXPR => {
+            ScopeNode::Closure => {
                 self.push_entry(Jk::Barrier, 0);
                 self.top_mut().flags |= F_LOOP | F_LOCALS;
             }
-            FN if depth == self.root_depth && self.mode == Mode::Body => self.top_mut().flags |= F_LOCALS,
-            _ => {}
+            ScopeNode::Function if depth == self.root_depth && self.mode == Mode::Body => self.top_mut().flags |= F_LOCALS,
+            ScopeNode::Array | ScopeNode::Block | ScopeNode::Function | ScopeNode::Other => {}
         }
     }
 
@@ -1586,11 +1975,12 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             let e = self.buffers.0.entries[i];
             match e.kind {
                 Jk::Barrier => break,
-                _ if label != 0 => {
+                Jk::Block | Jk::Loop | Jk::Try if label != 0 => {
                     if e.label == label && i < below {
-                        return match (e.kind, want_loop) {
-                            (Jk::Block, true) => Err(DiagKind::ContinueToBlock),
-                            _ => Ok(i),
+                        return if e.kind == Jk::Block && want_loop {
+                            Err(DiagKind::ContinueToBlock)
+                        } else {
+                            Ok(i)
                         };
                     }
                 }
@@ -1607,7 +1997,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             match self.buffers.0.entries[i].kind {
                 Jk::Barrier => return None,
                 Jk::Try => return Some(i),
-                _ => {}
+                Jk::Block | Jk::Loop => {}
             }
         }
         None
@@ -1830,32 +2220,39 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
     }
 
     fn lower_in(&mut self, f: &Frame, r: Range) using alloc: Alloc<'_> {
-        match f.kind {
-            NAME => {
+        if self.is_root_frame() {
+            if let Some(item) = root_kind(f.kind) {
+                return match self.mode {
+                    Mode::Signature => self.signature_root(f, item),
+                    Mode::Body | Mode::AnonConst | Mode::Type => self.body_root(f, r, item),
+                };
+            }
+        }
+        match NODE_DISPATCH[f.kind as usize] {
+            NodeDispatch::Name => {
                 let t = self.kid(f, 0, |v| matches!(v, V::Tok(_))).map_or(Range::new(r.start, r.start), |v| v.range);
                 self.done(f);
                 let n = self.name(t);
                 self.push(V::Name, n.0, r);
             }
-            NAME_REF => {
+            NodeDispatch::NameRef => {
                 let t = self.kid(f, 0, |v| matches!(v, V::Tok(_)));
                 self.done(f);
-                let (kind, range) = t.map_or((ERROR, Range::new(r.start, r.start)), |v| match v.v {
-                    V::Tok(k) => (k, v.range),
-                    _ => (ERROR, v.range),
+                let (kind, range) = t.map_or((ERROR, Range::new(r.start, r.start)), |v| {
+                    (v.token().unwrap_or(ERROR), v.range)
                 });
                 let n = self.name(range);
                 self.push(V::NameRef(kind), n.0, r);
             }
-            LIFETIME => {
+            NodeDispatch::Lifetime => {
                 let t = self.kid(f, 0, |v| matches!(v, V::Tok(_))).map_or(r, |v| v.range);
                 self.done(f);
                 let n = self.name(t);
                 self.push(V::Lifetime, n.0, r);
             }
-            LITERAL => self.literal(f, r),
-            PATH_SEGMENT => self.path_segment(f, r),
-            TYPE_ANCHOR => {
+            NodeDispatch::Literal => self.literal(f, r),
+            NodeDispatch::PathSegment => self.path_segment(f, r),
+            NodeDispatch::TypeAnchor => {
                 let ty = self.kid(f, 0, |v| v == V::Type).map(|v| TypeId(v.id));
                 let tr = self.kid(f, 1, |v| v == V::Type).map(|v| TypeId(v.id));
                 self.done(f);
@@ -1873,16 +2270,20 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 node.f = 0;
                 self.push_node(V::Seg, node, r);
             }
-            PATH => self.path(f, r),
-            GENERIC_ARG_LIST => self.generic_args(f, r),
-            PARENTHESIZED_ARG_LIST => {
+            NodeDispatch::Path => self.path(f, r),
+            NodeDispatch::GenericArgList => self.generic_args(f, r),
+            NodeDispatch::ParenthesizedArgList => {
                 let mut nodes = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<(Node, Range)>| with alloc = alloc { v.free() });
                 for i in f.base as usize..self.vals.0.len() {
                     let v = self.vals.0[i];
                     match v.v {
                         V::Type => nodes.push((GenericArg::Type(TypeId(v.id)).encode(), v.range)),
                         V::Row(ROW_ARG) => nodes.push((v.node, v.range)),
-                        _ => {}
+                        V::Tok(_) | V::Expr | V::Pat | V::Stmt | V::Name | V::NameRef(_) | V::Lifetime | V::Lit
+                        | V::Seg | V::Path | V::Row(_) | V::List(_) | V::Skipped(_) | V::CfgFalse | V::Pred(_)
+                        | V::CfgStr | V::CfgBad | V::Ret | V::Abi | V::Vis | V::Else | V::Guard | V::StmtList
+                        | V::ForFields | V::RetPat | V::SpecRequires | V::SpecEnsures | V::SpecDecreases
+                        | V::SpecRecommends | V::EmptyUsing | V::EffectRow | V::RefinementPred => {}
                     }
                 }
                 self.done(f);
@@ -1892,14 +2293,14 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 node.b = 1;
                 with alloc = self.scratch { self.vals.0.push(Val { v: V::List(L::GArgs), id: l.start, node, range: r }) };
             }
-            RETURN_TYPE_SYNTAX => {
+            NodeDispatch::ReturnTypeSyntax => {
                 self.done(f);
                 let mut node = Node::of(0);
                 node.a = 0;
                 node.b = 2;
                 with alloc = self.scratch { self.vals.0.push(Val { v: V::List(L::GArgs), id: idx(self.out.buffers.0.rows.len()), node, range: r }) };
             }
-            RET_TYPE => {
+            NodeDispatch::RetType => {
                 let t = self.first(f, V::Type);
                 let p = self.first(f, V::Pat);
                 let refinement = self.first(f, V::RefinementPred);
@@ -1915,7 +2316,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                     self.push(V::RetPat, p.id, p.range);
                 }
             }
-            SPEC_CLAUSE => {
+            NodeDispatch::SpecClause => {
                 if matches!(self.parent_kind(), Some(LOOP_EXPR | WHILE_EXPR | FOR_EXPR)) {
                     // Loop rows have no contract slots. Never discard a proof obligation
                     // or mistake the loop's postcondition for the function's.
@@ -1947,22 +2348,22 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                     }
                 }
             }
-            TYPE_ARG => {
+            NodeDispatch::TypeArg => {
                 let t = self.first(f, V::Type);
                 self.done(f);
                 let t = t.map_or_else(|| self.put_type(TypeRef::Error, r), |v| TypeId(v.id));
                 self.push_node(V::Row(ROW_ARG), GenericArg::Type(t).encode(), r);
             }
-            LIFETIME_ARG => {
+            NodeDispatch::LifetimeArg => {
                 let l = self.first(f, V::Lifetime);
                 self.done(f);
                 if let Some(l) = l {
                     self.push_node(V::Row(ROW_ARG), GenericArg::Lifetime(NameIdx(l.id)).encode(), r);
                 }
             }
-            ASSOC_TYPE_ARG => self.assoc_type_arg(f, r),
+            NodeDispatch::AssocTypeArg => self.assoc_type_arg(f, r),
             // Types.
-            PATH_TYPE => {
+            NodeDispatch::PathType => {
                 let p = self.first(f, V::Path);
                 self.done(f);
                 let t = match p {
@@ -1972,7 +2373,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 let t = self.put_type(t, r);
                 self.push(V::Type, t.0, r);
             }
-            REF_TYPE => {
+            NodeDispatch::RefType => {
                 let lifetime = self.first(f, V::Lifetime).map(|v| NameIdx(v.id));
                 let is_out = self.has_tok_before_view(f, OUT_KW);
                 let mutbl = if self.has_tok_before_view(f, MUT_KW) || self.has_tok_before_view(f, UNIQ_KW) {
@@ -1989,19 +2390,19 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                     self.type_of(inner, r, |inner| TypeRef::Ref { mutbl, lifetime, inner, view });
                 }
             }
-            PTR_TYPE => {
+            NodeDispatch::PtrType => {
                 let mutbl = if self.has_tok(f, MUT_KW) { Mutbl::Mut } else { Mutbl::Not };
                 let inner = self.first(f, V::Type);
                 self.done(f);
                 self.type_of(inner, r, |inner| TypeRef::Ptr { mutbl, inner });
             }
-            TUPLE_TYPE => {
+            NodeDispatch::TupleType => {
                 let l = self.put_ids(f, V::Type);
                 self.done(f);
                 let t = self.put_type(TypeRef::Tuple(l), r);
                 self.push(V::Type, t.0, r);
             }
-            PAREN_TYPE => {
+            NodeDispatch::ParenType => {
                 // `(T)` is `T`.
                 let inner = self.first(f, V::Type);
                 self.done(f);
@@ -2010,7 +2411,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                     None => self.type_of(None, r, |_| TypeRef::Error),
                 }
             }
-            ARRAY_TYPE => {
+            NodeDispatch::ArrayType => {
                 let elem = self.first(f, V::Type);
                 let len = self.first(f, V::Skipped(CONST_ARG));
                 self.done(f);
@@ -2019,17 +2420,17 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                         let c = self.put_const(len.range);
                         TypeRef::Array { elem: TypeId(elem.id), len: c }
                     }
-                    _ => TypeRef::Error,
+                    (None, _) | (Some(_), None) => TypeRef::Error,
                 };
                 let t = self.put_type(t, r);
                 self.push(V::Type, t.0, r);
             }
-            SLICE_TYPE => {
+            NodeDispatch::SliceType => {
                 let inner = self.first(f, V::Type);
                 self.done(f);
                 self.type_of(inner, r, TypeRef::Slice);
             }
-            FN_PTR_TYPE => {
+            NodeDispatch::FnPtrType => {
                 let abi = self.first(f, V::Abi);
                 let unsafety = self.has_tok(f, UNSAFE_KW);
                 let pure = self.has_tok(f, PURE_KW);
@@ -2052,31 +2453,31 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 let t = self.put_type(t, r);
                 self.push(V::Type, t.0, r);
             }
-            FOR_TYPE => {
+            NodeDispatch::ForType => {
                 let binder = self.list_of(f, L::GParams).map_or(List { start: 0, len: 0 }, |l| l.0);
                 let inner = self.first(f, V::Type);
                 self.done(f);
                 self.type_of(inner, r, |inner| TypeRef::For { binder, inner });
             }
-            IMPL_TRAIT_TYPE | DYN_TRAIT_TYPE => {
+            NodeDispatch::ImplOrDynTraitType => {
                 let bounds = self.list_of(f, L::Bounds).map_or(List { start: 0, len: 0 }, |l| l.0);
                 self.done(f);
                 let t = if f.kind == IMPL_TRAIT_TYPE { TypeRef::Impl(bounds) } else { TypeRef::Dyn(bounds) };
                 let t = self.put_type(t, r);
                 self.push(V::Type, t.0, r);
             }
-            NEVER_TYPE | INFER_TYPE => {
+            NodeDispatch::NeverOrInferType => {
                 self.done(f);
                 let t = self.put_type(if f.kind == NEVER_TYPE { TypeRef::Never } else { TypeRef::Infer }, r);
                 self.push(V::Type, t.0, r);
             }
-            MACRO_TYPE | MACRO_EXPR | MACRO_PAT | MACRO_STMTS => {
+            NodeDispatch::MacroExpansion => {
                 // The macro call left the value of the place it is in: unexpanded, its node;
                 // expanded, its expansion's, lowered in place (statements stay in their
                 // block's values, each one of its statements).
             }
             // `builtin # pattern_type(base is pat)`, `base is pat`, `base is in CONST_EXPR`, or `base is where EXPR`.
-            PATTERN_TYPE => {
+            NodeDispatch::PatternType => {
                 let base = self.first(f, V::Type).map(|v| TypeId(v.id));
                 let not_null = self.has_tok(f, NOT_NULL);
                 let is_where = self.has_tok(f, WHERE_KW);
@@ -2091,7 +2492,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                                 self.put_row(RefinementPred { pred: BodyRange::building(pred_range) }.encode(), pred_range);
                             TypeRef::Refined { base, pred }
                         }
-                        _ => {
+                        (None, _) | (Some(_), None) => {
                             self.unhandled(f.kind, r, Why::Kind);
                             TypeRef::Error
                         }
@@ -2106,7 +2507,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                     };
                     match (base, pat) {
                         (Some(base), Some(pat)) => TypeRef::Pat { base, pat },
-                        _ => {
+                        (None, _) | (Some(_), None) => {
                             self.unhandled(f.kind, r, Why::Kind);
                             TypeRef::Error
                         }
@@ -2115,7 +2516,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 let t = self.put_type(t, r);
                 self.push(V::Type, t.0, r);
             }
-            REFINED_TYPE => {
+            NodeDispatch::RefinedType => {
                 let base = self.first(f, V::Type).map(|v| TypeId(v.id));
                 let pred_range = self.kid(f, 0, |v| matches!(v, V::Skipped(_))).map(|v| v.range);
                 self.done(f);
@@ -2125,12 +2526,12 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                             self.put_row(RefinementPred { pred: BodyRange::building(pred_range) }.encode(), pred_range);
                         TypeRef::Refined { base, pred }
                     }
-                    _ => TypeRef::Error,
+                    (None, _) | (Some(_), None) => TypeRef::Error,
                 };
                 let t = self.put_type(t, r);
                 self.push(V::Type, t.0, r);
             }
-            EFFECT_ROW => {
+            NodeDispatch::EffectRow => {
                 let braced = self.has_tok(f, L_CURLY);
                 let mut entries = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<(Node, Range)>| with alloc = alloc { v.free() });
                 let mut after_tail = !braced;
@@ -2142,7 +2543,11 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                             let kind = if after_tail { EffectEntryKind::RowVar } else { EffectEntryKind::Concrete };
                             entries.push((EffectEntry { name: NameIdx(v.id), kind }.encode(), v.range));
                         }
-                        _ => {}
+                        V::Tok(_) | V::Expr | V::Pat | V::Type | V::Stmt | V::Name | V::Lifetime | V::Lit | V::Seg
+                        | V::Path | V::Row(_) | V::List(_) | V::Skipped(_) | V::CfgFalse | V::Pred(_) | V::CfgStr
+                        | V::CfgBad | V::Ret | V::Abi | V::Vis | V::Else | V::Guard | V::StmtList | V::ForFields
+                        | V::RetPat | V::SpecRequires | V::SpecEnsures | V::SpecDecreases | V::SpecRecommends
+                        | V::EmptyUsing | V::EffectRow | V::RefinementPred => {}
                     }
                 }
                 self.done(f);
@@ -2150,36 +2555,36 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 let row = self.put_row(EffectRowRef { entries, is_var: !braced }.encode(), r);
                 self.push(V::EffectRow, row.0, r);
             }
-            RECORD_TYPE => {
+            NodeDispatch::RecordType => {
                 let fields = self.list_of(f, L::Fields(Shape::Record)).map_or(List { start: 0, len: 0 }, |l| l.0);
                 self.done(f);
                 let t = self.put_type(TypeRef::Record(fields), r);
                 self.push(V::Type, t.0, r);
             }
-            UNION_TYPE => {
+            NodeDispatch::UnionType => {
                 let members = self.put_ids(f, V::Type);
                 self.done(f);
                 let t = self.put_type(TypeRef::Union(members), r);
                 self.push(V::Type, t.0, r);
             }
-            IN_REGION_TYPE => {
+            NodeDispatch::InRegionType => {
                 let ty = self.first(f, V::Type).map(|v| TypeId(v.id));
                 let region = self.first(f, V::Name).map(|v| NameIdx(v.id));
                 self.done(f);
                 let t = match (ty, region) {
                     (Some(ty), Some(region)) => TypeRef::InRegion { ty, region },
-                    _ => TypeRef::Error,
+                    (None, _) | (Some(_), None) => TypeRef::Error,
                 };
                 let t = self.put_type(t, r);
                 self.push(V::Type, t.0, r);
             }
-            UNSAFE_BINDER_TYPE => {
+            NodeDispatch::UnsafeBinderType => {
                 self.done(f);
                 self.unhandled(f.kind, r, Why::Kind);
                 let t = self.put_type(TypeRef::Error, r);
                 self.push(V::Type, t.0, r);
             }
-            ABI => {
+            NodeDispatch::Abi => {
                 let s = self.kid(f, 0, |v| matches!(v, V::Tok(STRING)));
                 self.done(f);
                 let mut node = Node::of(0);
@@ -2187,13 +2592,13 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 with alloc = self.scratch { self.vals.0.push(Val { v: V::Abi, id: NONE, node, range: s.map_or(r, |s| s.range) }) };
             }
             // Bounds and generics.
-            TYPE_BOUND_LIST => {
+            NodeDispatch::TypeBoundList => {
                 let l = self.put_rows(f, ROW_BOUND);
                 self.done(f);
                 self.push_list(L::Bounds, l, r);
             }
-            TYPE_BOUND => self.type_bound(f, r),
-            USE_BOUND_GENERIC_ARGS => {
+            NodeDispatch::TypeBound => self.type_bound(f, r),
+            NodeDispatch::UseBoundGenericArgs => {
                 let start = idx(self.out.buffers.0.ids.len());
                 for i in f.base as usize..self.vals.0.len() {
                     let v = self.vals.0[i];
@@ -2206,8 +2611,8 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 self.push_list(L::Names, l, r);
             }
             // Read through: their children's values are their parent's.
-            VISIBILITY_INNER => {}
-            FOR_BINDER => {
+            NodeDispatch::VisibilityInner => {}
+            NodeDispatch::ForBinder => {
                 if self.has_tok(f, IN_KW) {
                     let param = self.first(f, V::Name);
                     let kind = self.first(f, V::Tok(IDENT));
@@ -2223,12 +2628,12 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                     }
                 }
             }
-            GENERIC_PARAM_LIST => {
+            NodeDispatch::GenericParamList => {
                 let l = self.put_rows(f, ROW_GENERIC_PARAM);
                 self.done(f);
                 self.push_list(L::GParams, l, r);
             }
-            LIFETIME_PARAM => {
+            NodeDispatch::LifetimeParam => {
                 let name = self.first(f, V::Lifetime);
                 let mut nodes = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<(Node, Range)>| with alloc = alloc { v.free() });
                 for i in f.base as usize..self.vals.0.len() {
@@ -2248,7 +2653,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                     self.push_node(V::Row(ROW_GENERIC_PARAM), p.encode(), r);
                 }
             }
-            TYPE_PARAM => {
+            NodeDispatch::TypeParam => {
                 let attrs = self.put_rows(f, ROW_ATTR);
                 let name = self.first(f, V::Name);
                 let bounds = self.list_of(f, L::Bounds).map_or(List { start: 0, len: 0 }, |l| l.0);
@@ -2259,7 +2664,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                     self.push_node(V::Row(ROW_GENERIC_PARAM), p.encode(), r);
                 }
             }
-            CONST_PARAM => {
+            NodeDispatch::ConstParam => {
                 let name = self.first(f, V::Name);
                 let ty = self.first(f, V::Type);
                 let default = self.first(f, V::Skipped(CONST_ARG));
@@ -2271,12 +2676,12 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                     self.push_node(V::Row(ROW_GENERIC_PARAM), p.encode(), r);
                 }
             }
-            WHERE_CLAUSE => {
+            NodeDispatch::WhereClause => {
                 let l = self.put_rows(f, ROW_WHERE);
                 self.done(f);
                 self.push_list(L::Where, l, r);
             }
-            WHERE_PRED => {
+            NodeDispatch::WherePred => {
                 let for_fields = self.first(f, V::ForFields);
                 let binder = self.list_of(f, L::GParams).map_or(List { start: 0, len: 0 }, |l| l.0);
                 let ty = self.first(f, V::Type);
@@ -2302,7 +2707,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 self.push_node(V::Row(ROW_WHERE), p.encode(), r);
             }
             // `name = expr` or `expr`, an argument of `builtin # format_args(..)`.
-            FORMAT_ARGS_ARG => {
+            NodeDispatch::FormatArgsArg => {
                 let name = self.first(f, V::Name).map(|v| NameIdx(v.id));
                 let expr = self.first(f, V::Expr);
                 self.done(f);
@@ -2310,8 +2715,8 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 self.push_node(V::Row(ROW_FMT_ARG), FmtArg { name, expr, captured: false }.encode(), r);
             }
             // Parameters.
-            PARAM_LIST => self.param_list(f, r),
-            PARAM => {
+            NodeDispatch::ParamList => self.param_list(f, r),
+            NodeDispatch::Param => {
                 let attrs = self.put_rows(f, ROW_ATTR);
                 let pat = self.first(f, V::Pat).map(|v| PatId(v.id));
                 let mut ty = self.first(f, V::Type).map(|v| TypeId(v.id));
@@ -2347,7 +2752,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 };
                 self.push_node(V::Row(ROW_PARAM), p.encode(), r);
             }
-            USING_CLAUSE => {
+            NodeDispatch::UsingClause => {
                 let has_empty_delim = self.has_tok(f, L_CURLY) || self.has_tok(f, L_PAREN);
                 let l = self.put_rows(f, ROW_PARAM);
                 self.done(f);
@@ -2366,7 +2771,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                     self.push_list(L::UsingParams, l, r);
                 }
             }
-            USING_PARAM => {
+            NodeDispatch::UsingParam => {
                 let name_val = self.first(f, V::Name);
                 let ty = self.first(f, V::Type).map(|v| TypeId(v.id));
                 let is_mut = self.has_tok(f, MUT_KW);
@@ -2401,24 +2806,13 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 };
                 self.push_node(V::Row(ROW_PARAM), p.encode(), r);
             }
-            SELF_PARAM => self.self_param(f, r),
+            NodeDispatch::SelfParam => self.self_param(f, r),
             // Attributes.
-            ATTR => self.attr(f, r),
-            PATH_META | KEY_VALUE_META | TOKEN_TREE_META => {
-                let path = self.first(f, V::Path);
-                let args = self.kid(f, 0, |v| matches!(v, V::Skipped(_)));
-                self.done(f);
-                let meta = match f.kind {
-                    PATH_META => AttrMeta::Path,
-                    KEY_VALUE_META => AttrMeta::KeyValue,
-                    _ => AttrMeta::Tokens,
-                };
-                let path = path.map_or(Range::new(r.start, r.start), |p| p.range);
-                let args = args.map_or(Range::new(r.end, r.end), |a| a.range);
-                let a = Attr { path: BodyRange::building(path), args: BodyRange::building(args), meta, inner: false };
-                self.push_node(V::Row(ROW_ATTR), a.encode(), r);
-            }
-            UNSAFE_META => {
+            NodeDispatch::Attr => self.attr(f, r),
+            NodeDispatch::PathMeta => self.attr_meta(f, r, AttrMeta::Path),
+            NodeDispatch::KeyValueMeta => self.attr_meta(f, r, AttrMeta::KeyValue),
+            NodeDispatch::TokenTreeMeta => self.attr_meta(f, r, AttrMeta::Tokens),
+            NodeDispatch::UnsafeMeta => {
                 for i in f.base as usize..self.vals.0.len() {
                     if self.vals.0[i].v == V::Row(ROW_ATTR) {
                         self.vals.0[i].node.flags = (self.vals.0[i].node.flags & !3) | 3;
@@ -2426,14 +2820,14 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 }
                 self.keep(f.base, |v| matches!(v, V::Row(ROW_ATTR) | V::CfgFalse));
             }
-            CFG_META => {
+            NodeDispatch::CfgMeta => {
                 let p = self.first_pred(f);
                 self.done(f);
                 if p == CfgAnswer::No {
                     self.push(V::CfgFalse, NONE, r);
                 }
             }
-            CFG_ATTR_META => {
+            NodeDispatch::CfgAttrMeta => {
                 let p = self.first_pred(f);
                 if p == CfgAnswer::No {
                     self.done(f);
@@ -2441,9 +2835,9 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                     self.keep(f.base, |v| matches!(v, V::Row(ROW_ATTR) | V::CfgFalse));
                 }
             }
-            CFG_ATOM => self.cfg_atom(f, r),
-            CFG_COMPOSITE => self.cfg_composite(f, r),
-            VISIBILITY => {
+            NodeDispatch::CfgAtom => self.cfg_atom(f, r),
+            NodeDispatch::CfgComposite => self.cfg_composite(f, r),
+            NodeDispatch::Visibility => {
                 // `pub(crate)`, `pub(self)`, `pub(super)` are one-segment paths; `pub(in p)`
                 // any path.
                 let path = self.first(f, V::Path).map_or(NONE, |p| p.id);
@@ -2464,13 +2858,13 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 self.push_node(V::Vis, node, r);
             }
             // Fields, variants, associated items.
-            RECORD_FIELD_LIST | TUPLE_FIELD_LIST => {
+            NodeDispatch::FieldList => {
                 let l = self.put_rows(f, ROW_FIELD);
                 self.done(f);
                 let shape = if f.kind == RECORD_FIELD_LIST { Shape::Record } else { Shape::Tuple };
                 self.push_list(L::Fields(shape), l, r);
             }
-            RECORD_FIELD | TUPLE_FIELD => {
+            NodeDispatch::Field => {
                 let attrs = self.put_rows(f, ROW_ATTR);
                 let vis = self.vis_of(f);
                 let name = self.first(f, V::Name).map(|v| NameIdx(v.id));
@@ -2485,30 +2879,27 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 let field = Field { name, vis, ty, attrs, default, omitted };
                 self.push_node(V::Row(ROW_FIELD), field.encode(), r);
             }
-            VARIANT_LIST => {
+            NodeDispatch::VariantList => {
                 let l = self.put_rows(f, ROW_VARIANT);
                 self.done(f);
                 self.push_list(L::Variants, l, r);
             }
-            VARIANT => {
+            NodeDispatch::Variant => {
                 let attrs = self.put_rows(f, ROW_ATTR);
                 let name = self.first(f, V::Name);
-                let fields = self
-                    .kid(f, 0, |v| matches!(v, V::List(L::Fields(_))))
-                    .map(|v| (List { start: v.id, len: v.node.a }, v.v));
+                let (fields, shape) = self.vals.0[f.base as usize..].iter().find_map(|v| {
+                    let V::List(L::Fields(shape)) = v.v else { return None };
+                    Some((List { start: v.id, len: v.node.a }, shape))
+                }).unwrap_or((List { start: 0, len: 0 }, Shape::Unit));
                 let disc = self.kid(f, 0, |v| matches!(v, V::Skipped(k) if k != DOC_COMMENT));
                 self.done(f);
-                let (fields, shape) = match fields {
-                    Some((l, V::List(L::Fields(shape)))) => (l, shape),
-                    _ => (List { start: 0, len: 0 }, Shape::Unit),
-                };
                 let discriminant = disc.map(|d| self.put_const(d.range));
                 if let Some(name) = name {
                     let v = Variant { name: NameIdx(name.id), shape, fields, discriminant, attrs };
                     self.push_node(V::Row(ROW_VARIANT), v.encode(), r);
                 }
             }
-            ASSOC_ITEM_LIST => {
+            NodeDispatch::AssocItemList => {
                 let start = idx(self.out.buffers.0.rows.len());
                 let count = self.count(f, |v| matches!(v, V::Skipped(_)));
                 with alloc = self.alloc {
@@ -2528,7 +2919,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 self.done(f);
                 self.push_list(L::Items, List { start, len: idx(count) }, r);
             }
-            MACHINE_TRANSITION => {
+            NodeDispatch::MachineTransition => {
                 let attrs = self.put_rows(f, ROW_ATTR);
                 let event = self.first(f, V::Name);
                 let target = self.kid(f, 0, |v| matches!(v, V::NameRef(_)));
@@ -2546,7 +2937,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                     self.push_node(V::Row(ROW_MACHINE_TRANSITION), tr.encode(), r);
                 }
             }
-            MACHINE_STATE => {
+            NodeDispatch::MachineState => {
                 let attrs = self.put_rows(f, ROW_ATTR);
                 let name = self.first(f, V::Name);
                 let transitions = self.put_rows(f, ROW_MACHINE_TRANSITION);
@@ -2557,44 +2948,36 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                     self.push_node(V::Row(ROW_MACHINE_STATE), st.encode(), r);
                 }
             }
-            // Items: the root's, or one skipped.
-            FN | STRUCT | ENUM | UNION | TRAIT | IMPL | TYPE_ALIAS | CONST | STATIC | MODULE | USE | MACRO_RULES
-            | MACRO_DEF | MACHINE_DEF | EXTERN_BLOCK | EXTERN_CRATE
-                if self.is_root_frame() =>
-            {
-                match self.mode {
-                    Mode::Signature => self.signature_root(f),
-                    Mode::Body | Mode::AnonConst | Mode::Type => self.body_root(f, r),
-                }
-            }
             // Statements and blocks.
-            STMT_LIST => self.stmt_list(f, r),
-            BLOCK_EXPR => self.block(f, r),
-            TRY_BLOCK_MODIFIER => {
+            NodeDispatch::StmtList => self.stmt_list(f, r),
+            NodeDispatch::BlockExpr => self.block(f, r),
+            NodeDispatch::TryBlockModifier => {
                 self.done(f);
                 self.top_mut().flags |= F_TRY;
             }
-            LABEL => {
+            NodeDispatch::Label => {
                 let l = self.first(f, V::Lifetime);
                 self.done(f);
                 if let Some(l) = l {
                     let hash = self.local_key(NameIdx(l.id));
-                    match self.parent_kind() {
-                        Some(LOOP_EXPR | WHILE_EXPR) => {
+                    match self.parent_kind().map_or(ScopeNode::Other, scope_node) {
+                        ScopeNode::Loop => {
                             if let Some(e) = self.buffers.0.entries.last_mut() {
                                 e.label = hash;
                             }
                         }
-                        Some(FOR_EXPR) => self.top_mut().aux = l.id,
-                        Some(BLOCK_EXPR) => {
+                        ScopeNode::For => self.top_mut().aux = l.id,
+                        ScopeNode::Block => {
                             self.push_entry(Jk::Block, hash);
                             self.top_mut().flags |= F_LOOP;
                         }
-                        _ => {}
+                        ScopeNode::Arm | ScopeNode::If | ScopeNode::Array | ScopeNode::With
+                        | ScopeNode::Statements | ScopeNode::Spec | ScopeNode::Closure | ScopeNode::Function
+                        | ScopeNode::Other => {}
                     }
                 }
             }
-            LET_STMT => {
+            NodeDispatch::LetStmt => {
                 let pat = self.first(f, V::Pat).map(|v| PatId(v.id));
                 let ty = self.first(f, V::Type).map(|v| TypeId(v.id));
                 let init = self.first(f, V::Expr).map(|v| ExprId(v.id));
@@ -2615,7 +2998,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 self.activate(f.pending);
                 self.push(V::Stmt, s.0, r);
             }
-            REGION_STMT => {
+            NodeDispatch::RegionStmt => {
                 let pat = self.first(f, V::Pat).map(|v| PatId(v.id));
                 let ty = self.first(f, V::Type).map(|v| TypeId(v.id));
                 let init = self.first(f, V::Expr).map(|v| ExprId(v.id));
@@ -2628,7 +3011,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 self.activate(f.pending);
                 self.push(V::Stmt, s.0, r);
             }
-            WITH_BINDING => {
+            NodeDispatch::WithBinding => {
                 let name_val = self.first(f, V::Name);
                 let init = self.first(f, V::Expr).map(|v| ExprId(v.id));
                 let is_mut = self.has_tok(f, MUT_KW);
@@ -2649,7 +3032,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 }
                 self.push(V::Stmt, s.0, r);
             }
-            WITH_EXPR => {
+            NodeDispatch::WithExpr => {
                 let scope = ScopeId(self.buffers.0.scopes.last().copied().unwrap_or(0));
                 // This scope holds the binding initializers and has no opening brace.
                 // The child STMT_LIST records the source block's own brace and items.
@@ -2659,7 +3042,11 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                     match v.v {
                         V::Stmt => ids.push(v.id),
                         V::Expr => tail = Some(ExprId(v.id)),
-                        _ => {}
+                        V::Tok(_) | V::Pat | V::Type | V::Name | V::NameRef(_) | V::Lifetime | V::Lit | V::Seg
+                        | V::Path | V::Row(_) | V::List(_) | V::Skipped(_) | V::CfgFalse | V::Pred(_) | V::CfgStr
+                        | V::CfgBad | V::Ret | V::Abi | V::Vis | V::Else | V::Guard | V::StmtList | V::ForFields
+                        | V::RetPat | V::SpecRequires | V::SpecEnsures | V::SpecDecreases | V::SpecRecommends
+                        | V::EmptyUsing | V::EffectRow | V::RefinementPred => {}
                     }
                 }
                 self.done(f);
@@ -2670,14 +3057,14 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 }
                 self.push(V::Expr, e.0, r);
             }
-            LET_ELSE => {
+            NodeDispatch::LetElse => {
                 let e = self.first(f, V::Expr);
                 self.done(f);
                 if let Some(e) = e {
                     self.push(V::Else, e.id, r);
                 }
             }
-            EXPR_STMT
+            NodeDispatch::ExprStmt
                 if self.vals.0[f.base as usize..]
                     .iter()
                     .any(|v| v.v == V::Stmt || matches!(v.v, V::Skipped(k) if is_item(k)))
@@ -2696,7 +3083,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                     self.vals.0[at] = Val { v: V::Stmt, id: s.0, ..v };
                 }
             }
-            EXPR_STMT => {
+            NodeDispatch::ExprStmt => {
                 let stmt_cost = self.loop_cost_attr(f);
                 let e = self.first(f, V::Expr);
                 let semi = self.has_tok(f, SEMICOLON);
@@ -2721,7 +3108,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                     }
                 }
             }
-            MATCH_GUARD => {
+            NodeDispatch::MatchGuard => {
                 let e = self.first(f, V::Expr);
                 self.done(f);
                 if let Some(e) = e {
@@ -2729,19 +3116,20 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 }
             }
             // `asm!`'s parts, each packed into one value its `ASM_EXPR` reads (`asm.rs`).
-            ASM_OPERAND_NAMED | ASM_CLOBBER_ABI | ASM_OPTIONS => self.asm_part(f, r),
-            MACRO_CALL => self.macro_call(f, r),
-            _ => self.expr_or_pat(f, r),
+            NodeDispatch::AsmOperandNamed => self.asm_part(f, r, super::asm::AsmPart::Operand),
+            NodeDispatch::AsmClobberAbi => self.asm_part(f, r, super::asm::AsmPart::ClobberAbi),
+            NodeDispatch::AsmOptions => self.asm_part(f, r, super::asm::AsmPart::Options),
+            NodeDispatch::MacroCall => self.macro_call(f, r),
+            NodeDispatch::Expr(node) => self.expression(f, r, node),
+            NodeDispatch::Pat(node) => self.pattern(f, r, node),
+            // A transparent node leaves its children for the parent.
+            NodeDispatch::Transparent => {}
         }
     }
 
-    fn expr_or_pat(&mut self, f: &Frame, r: Range) {
-        with alloc = self.scratch { self.expr_or_pat_in(f, r) }
-    }
-
-    fn expr_or_pat_in(&mut self, f: &Frame, r: Range) using alloc: Alloc<'_> {
-        let e = match f.kind {
-            PATH_EXPR => {
+    fn expression(&mut self, f: &Frame, r: Range, node: ExprNode) using alloc: Alloc<'_> {
+        let e = match node {
+            ExprNode::PathExpr => {
                 let p = self.first(f, V::Path);
                 let name = self.kid(f, 0, |v| matches!(v, V::NameRef(_)));
                 self.done(f);
@@ -2752,27 +3140,27 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                         fields: None,
                         base: StructBase::None,
                     },
-                    _ => Expr::Missing,
+                    (None, None) => Expr::Missing,
                 }
             }
-            PAREN_EXPR => {
+            ExprNode::ParenExpr => {
                 let e = self.first(f, V::Expr);
                 self.done(f);
                 e.map_or(Expr::Missing, |e| Expr::Paren(ExprId(e.id)))
             }
-            TUPLE_EXPR => {
+            ExprNode::TupleExpr => {
                 let l = self.put_ids(f, V::Expr);
                 self.done(f);
                 Expr::Tuple { elems: l }
             }
-            ARRAY_EXPR => {
+            ExprNode::ArrayExpr => {
                 if self.has_tok(f, SEMICOLON) {
                     let elem = self.kid(f, 0, |v| v == V::Expr);
                     let len = self.kid(f, 1, |v| v == V::Expr);
                     self.done(f);
                     match (elem, len) {
                         (Some(a), Some(b)) => Expr::Repeat { elem: ExprId(a.id), len: ExprId(b.id) },
-                        _ => Expr::Missing,
+                        (None, _) | (Some(_), None) => Expr::Missing,
                     }
                 } else {
                     let l = self.put_ids(f, V::Expr);
@@ -2780,19 +3168,19 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                     Expr::Array { elems: l }
                 }
             }
-            ARG_LIST => {
+            ExprNode::ArgList => {
                 let l = self.put_ids(f, V::Expr);
                 self.done(f);
                 self.push_list(L::Exprs, l, r);
                 return;
             }
-            CALL_EXPR => {
+            ExprNode::CallExpr => {
                 let callee = self.first(f, V::Expr);
                 let args = self.list_of(f, L::Exprs).map_or(List { start: 0, len: 0 }, |l| l.0);
                 self.done(f);
                 callee.map_or(Expr::Missing, |c| Expr::Call { callee: ExprId(c.id), args })
             }
-            METHOD_CALL_EXPR => {
+            ExprNode::MethodCallExpr => {
                 let receiver = self.first(f, V::Expr);
                 let name = self.kid(f, 0, |v| matches!(v, V::NameRef(_)));
                 let gargs = self.list_of(f, L::GArgs);
@@ -2810,10 +3198,10 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                         let row = self.put_row(m.encode(), r);
                         Expr::MethodCall { row, scope: self.scope() }
                     }
-                    _ => Expr::Missing,
+                    (None, _) | (Some(_), None) => Expr::Missing,
                 }
             }
-            FIELD_EXPR => {
+            ExprNode::FieldExpr => {
                 let base = self.first(f, V::Expr);
                 let name = self.kid(f, 0, |v| matches!(v, V::NameRef(_)));
                 self.done(f);
@@ -2832,10 +3220,10 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                         }
                     }
                     (Some(b), Some(n)) => Expr::Field { base: ExprId(b.id), name: NameIdx(n.id) },
-                    _ => Expr::Missing,
+                    (None, _) | (Some(_), None) => Expr::Missing,
                 }
             }
-            INDEX_EXPR => {
+            ExprNode::IndexExpr => {
                 let reflected = self.has_tok(f, DOT);
                 let a = self.kid(f, 0, |v| v == V::Expr);
                 let b = self.kid(f, 1, |v| v == V::Expr);
@@ -2845,21 +3233,21 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                         Expr::ReflectedField { base: ExprId(a.id), field: ExprId(b.id) }
                     }
                     (Some(a), Some(b)) => Expr::Index { base: ExprId(a.id), index: ExprId(b.id) },
-                    _ => Expr::Missing,
+                    (None, _) | (Some(_), None) => Expr::Missing,
                 }
             }
-            PREFIX_EXPR => {
+            ExprNode::PrefixExpr => {
                 let op = self.kid(f, 0, |v| matches!(v, V::Tok(_)));
                 let e = self.first(f, V::Expr);
                 self.done(f);
-                let op = match op.map(|o| o.v) {
-                    Some(V::Tok(MINUS)) => UnOp::Neg,
-                    Some(V::Tok(BANG)) => UnOp::Not,
-                    _ => UnOp::Deref,
+                let op = match op.and_then(Val::token) {
+                    Some(MINUS) => UnOp::Neg,
+                    Some(BANG) => UnOp::Not,
+                    Some(_) | None => UnOp::Deref,
                 };
                 e.map_or(Expr::Missing, |e| Expr::Unary { op, operand: ExprId(e.id) })
             }
-            REF_EXPR => {
+            ExprNode::RefExpr => {
                 let raw = self.has_tok(f, RAW_KW);
                 let is_out = self.has_tok(f, OUT_KW);
                 let mutbl = if self.has_tok(f, MUT_KW) || self.has_tok(f, UNIQ_KW) { Mutbl::Mut } else { Mutbl::Not };
@@ -2873,17 +3261,17 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                     }
                 })
             }
-            BIN_EXPR => self.binary(f, r),
-            CAST_EXPR => {
+            ExprNode::BinExpr => self.binary(f, r),
+            ExprNode::CastExpr => {
                 let e = self.first(f, V::Expr);
                 let t = self.first(f, V::Type);
                 self.done(f);
                 match (e, t) {
                     (Some(e), Some(t)) => Expr::Cast { operand: ExprId(e.id), ty: TypeId(t.id) },
-                    _ => Expr::Missing,
+                    (None, _) | (Some(_), None) => Expr::Missing,
                 }
             }
-            RANGE_EXPR => {
+            ExprNode::RangeExpr => {
                 let base = f.base as usize;
                 let op = self.vals.0[base..].iter().position(|v| matches!(v.v, V::Tok(DOT2 | DOT2EQ | DOT3)));
                 let inclusive = self.has_tok(f, DOT2EQ) || self.has_tok(f, DOT3);
@@ -2903,7 +3291,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 self.push(V::Expr, e.0, r);
                 return;
             }
-            RECORD_EXPR => {
+            ExprNode::RecordExpr => {
                 // A leading dot disambiguates anonymous record syntax (`.{ .. }`) and inferred
                 // enum struct variants (`.Variant { .. }`) from nominal struct literals.
                 let path = self.first(f, V::Path);
@@ -2933,10 +3321,10 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                         let base = decode_base(l);
                         Expr::Record { fields: List { start: l.id, len: l.node.a }, base }
                     }
-                    _ => Expr::Missing,
+                    (_, _, None) => Expr::Missing,
                 }
             }
-            RECORD_EXPR_FIELD_LIST => {
+            ExprNode::RecordExprFieldList => {
                 let l = self.put_rows(f, ROW_FIELD_INIT);
                 let mut had_bare_dots = false;
                 let base_start = idx(self.out.buffers.0.ids.len());
@@ -2956,7 +3344,12 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                                     break;
                                 }
                                 V::Tok(COMMA | R_CURLY | DOT2) | V::Row(ROW_FIELD_INIT) => break,
-                                _ => j += 1,
+                                V::Tok(_) | V::Pat | V::Type | V::Stmt | V::Name | V::NameRef(_) | V::Lifetime
+                                | V::Lit | V::Seg | V::Path | V::Row(_) | V::List(_) | V::Skipped(_) | V::CfgFalse
+                                | V::Pred(_) | V::CfgStr | V::CfgBad | V::Ret | V::Abi | V::Vis | V::Else
+                                | V::Guard | V::StmtList | V::ForFields | V::RetPat | V::SpecRequires
+                                | V::SpecEnsures | V::SpecDecreases | V::SpecRecommends | V::EmptyUsing
+                                | V::EffectRow | V::RefinementPred => j += 1,
                             }
                         }
                         match found {
@@ -2994,7 +3387,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 with alloc = self.scratch { self.vals.0.push(Val { v: V::List(L::Inits), id: l.start, node, range: r }) };
                 return;
             }
-            RECORD_EXPR_FIELD => {
+            ExprNode::RecordExprField => {
                 let name = self.kid(f, 0, |v| matches!(v, V::NameRef(_)));
                 let e = self.first(f, V::Expr);
                 self.done(f);
@@ -3007,7 +3400,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 self.push_node(V::Row(ROW_FIELD_INIT), init.encode(), r);
                 return;
             }
-            IF_EXPR => {
+            ExprNode::IfExpr => {
                 let c = self.kid(f, 0, |v| v == V::Expr);
                 let t = self.kid(f, 1, |v| v == V::Expr);
                 let e = self.kid(f, 2, |v| v == V::Expr);
@@ -3016,32 +3409,32 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                     (Some(c), Some(t)) => {
                         Expr::If { cond: ExprId(c.id), then: ExprId(t.id), else_: e.map(|e| ExprId(e.id)) }
                     }
-                    _ => Expr::Missing,
+                    (None, _) | (Some(_), None) => Expr::Missing,
                 }
             }
-            LET_EXPR => {
+            ExprNode::LetExpr => {
                 let p = self.first(f, V::Pat);
                 let e = self.first(f, V::Expr);
                 self.done(f);
                 self.activate(f.pending);
                 match (p, e) {
                     (Some(p), Some(e)) => Expr::Let { pat: PatId(p.id), init: ExprId(e.id) },
-                    _ => Expr::Missing,
+                    (None, _) | (Some(_), None) => Expr::Missing,
                 }
             }
-            MATCH_EXPR => {
+            ExprNode::MatchExpr => {
                 let s = self.first(f, V::Expr);
                 let arms = self.list_of(f, L::Arms).map_or(List { start: 0, len: 0 }, |l| l.0);
                 self.done(f);
                 s.map_or(Expr::Missing, |s| Expr::Match { scrutinee: ExprId(s.id), arms, source: MatchSource::Normal })
             }
-            MATCH_ARM_LIST => {
+            ExprNode::MatchArmList => {
                 let l = self.put_rows(f, ROW_ARM);
                 self.done(f);
                 self.push_list(L::Arms, l, r);
                 return;
             }
-            MATCH_ARM => {
+            ExprNode::MatchArm => {
                 let p = self.first(f, V::Pat);
                 let g = self.first(f, V::Guard).map(|v| ExprId(v.id));
                 let b = self.first(f, V::Expr);
@@ -3052,7 +3445,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 }
                 return;
             }
-            LOOP_EXPR => {
+            ExprNode::LoopExpr => {
                 let cost = self.loop_cost_attr(f).unwrap_or(LoopCost::Normal);
                 let b = self.first(f, V::Expr);
                 self.done(f);
@@ -3062,7 +3455,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 self.push(V::Expr, e.0, r);
                 return;
             }
-            WHILE_EXPR => {
+            ExprNode::WhileExpr => {
                 let cost = self.loop_cost_attr(f).unwrap_or(LoopCost::Normal);
                 let cond = self.kid(f, 0, |v| v == V::Expr).map(|v| ExprId(v.id));
                 let body = self.kid(f, 1, |v| v == V::Expr).map(|v| ExprId(v.id));
@@ -3074,7 +3467,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 self.push(V::Expr, e.0, r);
                 return;
             }
-            FOR_EXPR => {
+            ExprNode::ForExpr => {
                 let cost = self.loop_cost_attr(f).unwrap_or(LoopCost::Normal);
                 let pat = self.first(f, V::Pat).map(|v| PatId(v.id));
                 let head = self.kid(f, 0, |v| v == V::Expr).map(|v| ExprId(v.id));
@@ -3095,11 +3488,11 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 self.push(V::Expr, e.outer.0, r);
                 return;
             }
-            BREAK_EXPR | CONTINUE_EXPR => {
+            ExprNode::BreakExpr | ExprNode::ContinueExpr => {
                 let label = self.first(f, V::Lifetime).map(|l| NameIdx(l.id));
                 let value = self.first(f, V::Expr).map(|v| ExprId(v.id));
                 self.done(f);
-                let want_loop = f.kind == CONTINUE_EXPR;
+                let want_loop = node == ExprNode::ContinueExpr;
                 let found = match label {
                     Some(name) => self.find_label(name, want_loop),
                     None => self.find_entry(0, want_loop, usize::MAX),
@@ -3141,7 +3534,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 self.push(V::Expr, outer.0, r);
                 return;
             }
-            RETURN_EXPR => {
+            ExprNode::ReturnExpr => {
                 let v = self.first(f, V::Expr).map(|v| ExprId(v.id));
                 self.done(f);
                 let mut active = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<PatId>| with alloc = alloc { v.free() });
@@ -3157,12 +3550,12 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                     self.errdefer_wrap_return(v, active.as_slice(), r)
                 }
             }
-            BECOME_EXPR => {
+            ExprNode::BecomeExpr => {
                 let v = self.first(f, V::Expr);
                 self.done(f);
                 v.map_or(Expr::Missing, |v| Expr::Become { value: ExprId(v.id) })
             }
-            YIELD_EXPR => {
+            ExprNode::YieldExpr => {
                 let v = self.first(f, V::Expr).map(|v| ExprId(v.id));
                 self.done(f);
                 if !self.in_coroutine() {
@@ -3170,7 +3563,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 }
                 Expr::Yield { value: v }
             }
-            TRY_EXPR => {
+            ExprNode::TryExpr => {
                 let e = self.first(f, V::Expr);
                 self.done(f);
                 let e = e.map_or_else(|| self.put_expr(Expr::Missing, r), |e| ExprId(e.id));
@@ -3178,7 +3571,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 self.push(V::Expr, e.0, r);
                 return;
             }
-            AWAIT_EXPR => {
+            ExprNode::AwaitExpr => {
                 let e = self.first(f, V::Expr);
                 self.done(f);
                 let e = e.map_or_else(|| self.put_expr(Expr::Missing, r), |e| ExprId(e.id));
@@ -3186,7 +3579,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 self.push(V::Expr, e.0, r);
                 return;
             }
-            DO_EXPR => {
+            ExprNode::DoExpr => {
                 let e = self.first(f, V::Expr);
                 self.done(f);
                 let e = e.map_or_else(|| self.put_expr(Expr::Missing, r), |e| ExprId(e.id));
@@ -3194,7 +3587,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 self.push(V::Expr, e.0, r);
                 return;
             }
-            DEFER_EXPR => {
+            ExprNode::DeferExpr => {
                 let e = self.first(f, V::Expr);
                 self.done(f);
                 let e = e.map_or_else(|| self.put_expr(Expr::Missing, r), |e| ExprId(e.id));
@@ -3202,7 +3595,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 self.push(V::Expr, e.0, r);
                 return;
             }
-            ERRDEFER_EXPR => {
+            ExprNode::ErrdeferExpr => {
                 let e = self.first(f, V::Expr);
                 self.done(f);
                 if !matches!(self.parent_kind(), Some(EXPR_STMT | STMT_LIST)) {
@@ -3220,11 +3613,11 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 self.push(V::Stmt, defer_stmt.0, r);
                 return;
             }
-            CLOSURE_EXPR => self.closure(f, r),
+            ExprNode::ClosureExpr => self.closure(f, r),
             // `builtin # format_args("..", args)`, the expander's `format_args!` once its
             // template is expanded: its arguments lowered here as any expression (from the
             // expansion's own words, `$crate` paths and hygiene kept), the template read.
-            FORMAT_ARGS_EXPR => {
+            ExprNode::FormatArgsExpr => {
                 let template = self.first(f, V::Expr).map(|v| (ExprId(v.id), v.range));
                 let mut args = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<(Node, Range)>| with alloc = alloc { v.free() });
                 for v in &self.vals.0[f.base as usize..] {
@@ -3249,7 +3642,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 self.push(V::Expr, e.0, r);
                 return;
             }
-            UNDERSCORE_EXPR => {
+            ExprNode::UnderscoreExpr => {
                 self.done(f);
                 Expr::Underscore
             }
@@ -3257,8 +3650,8 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             // for `asm!` and `naked_asm!`: their templates parsed and their operands placed
             // (`asm.rs`, which clears the frame's values); `builtin # global_asm(..)` is
             // refused there (`Why::Asm`).
-            ASM_EXPR => self.asm_expr(f, r),
-            OFFSET_OF_EXPR => {
+            ExprNode::AsmExpr => self.asm_expr(f, r),
+            ExprNode::OffsetOfExpr => {
                 // `builtin # offset_of(Ty, a.b.0)`: the type, then the field path's names; the
                 // lexer makes `0.1` one float, split here at its dot.
                 let ty = self.first(f, V::Type).map(|v| TypeId(v.id));
@@ -3280,22 +3673,26 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                             }
                         }
                         V::NameRef(_) => with alloc = self.alloc { self.out.buffers.0.ids.push(v.id) },
-                        _ => {}
+                        V::Tok(_) | V::Expr | V::Pat | V::Type | V::Stmt | V::Name | V::Lifetime | V::Lit | V::Seg
+                        | V::Path | V::Row(_) | V::List(_) | V::Skipped(_) | V::CfgFalse | V::Pred(_) | V::CfgStr
+                        | V::CfgBad | V::Ret | V::Abi | V::Vis | V::Else | V::Guard | V::StmtList | V::ForFields
+                        | V::RetPat | V::SpecRequires | V::SpecEnsures | V::SpecDecreases | V::SpecRecommends
+                        | V::EmptyUsing | V::EffectRow | V::RefinementPred => {}
                     }
                 }
                 self.done(f);
                 let fields = List { start, len: idx(self.out.buffers.0.ids.len()) - start };
                 match ty {
                     Some(ty) if fields.len > 0 => Expr::OffsetOf { ty, fields },
-                    _ => Expr::Missing,
+                    Some(_) | None => Expr::Missing,
                 }
             }
-            INCLUDE_BYTES_EXPR | YEET_EXPR | UNSAFE_BINDER_CAST_EXPR => {
+            ExprNode::IncludeBytesExpr | ExprNode::YeetExpr | ExprNode::UnsafeBinderCastExpr => {
                 self.done(f);
                 self.unhandled(f.kind, r, Why::Kind);
                 Expr::Missing
             }
-            ERROR => {
+            ExprNode::Error => {
                 self.done(f);
                 self.diag(DiagKind::Syntax, r);
                 if matches!(self.parent_kind(), Some(STMT_LIST | ARG_LIST | BIN_EXPR)) {
@@ -3304,18 +3701,14 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                     return;
                 }
             }
-            _ => {
-                self.pattern(f, r);
-                return;
-            }
         };
         let id = self.put_expr(e, r);
         self.push(V::Expr, id.0, r);
     }
 
-    fn pattern(&mut self, f: &Frame, r: Range) {
-        let p = match f.kind {
-            IDENT_PAT => {
+    fn pattern(&mut self, f: &Frame, r: Range, node: PatNode) {
+        let p = match node {
+            PatNode::IdentPat => {
                 let by_ref = self.has_tok(f, REF_KW);
                 let mutable = self.has_tok(f, MUT_KW) || (by_ref && self.has_tok(f, UNIQ_KW));
                 let name = self.first(f, V::Name);
@@ -3336,7 +3729,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 self.push(V::Pat, p.0, r);
                 return;
             }
-            WILDCARD_PAT => {
+            PatNode::WildcardPat => {
                 // The parser owns the colon here only for a union member pattern.
                 // A parameter or let annotation belongs to the enclosing node.
                 let typed = self.has_tok(f, COLON);
@@ -3348,26 +3741,26 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                     Pat::Wild
                 }
             }
-            REST_PAT => {
+            PatNode::RestPat => {
                 self.done(f);
                 Pat::Rest
             }
-            TUPLE_PAT | TUPLE_STRUCT_PAT => {
+            PatNode::TuplePat | PatNode::TupleStructPat => {
                 let path = self.first(f, V::Path);
                 let name = self.kid(f, 0, |v| matches!(v, V::NameRef(_)));
                 let (elems, rest) = self.pats_without_rest(f);
                 self.done(f);
-                match (f.kind, path, name) {
-                    (TUPLE_PAT, _, _) => Pat::Tuple { elems, rest },
-                    (_, Some(p), _) => Pat::TupleStruct { path: PathIdx(p.id), elems, rest },
-                    (_, None, Some(n)) => Pat::InferredVariant {
+                match (node == PatNode::TuplePat, path, name) {
+                    (true, _, _) => Pat::Tuple { elems, rest },
+                    (false, Some(p), _) => Pat::TupleStruct { path: PathIdx(p.id), elems, rest },
+                    (false, None, Some(n)) => Pat::InferredVariant {
                         name: NameIdx(n.id),
                         kind: InferredVariantPat::Tuple { elems, rest },
                     },
-                    _ => Pat::Missing,
+                    (false, None, None) => Pat::Missing,
                 }
             }
-            PAREN_PAT => {
+            PatNode::ParenPat => {
                 let p = self.first(f, V::Pat);
                 self.done(f);
                 if let Some(p) = p {
@@ -3375,18 +3768,18 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 }
                 return;
             }
-            REF_PAT => {
+            PatNode::RefPat => {
                 let mutbl = if self.has_tok(f, MUT_KW) || self.has_tok(f, UNIQ_KW) { Mutbl::Mut } else { Mutbl::Not };
                 let p = self.first(f, V::Pat);
                 self.done(f);
                 p.map_or(Pat::Missing, |p| Pat::Ref { mutbl, inner: PatId(p.id) })
             }
-            BOX_PAT => {
+            PatNode::BoxPat => {
                 let p = self.first(f, V::Pat);
                 self.done(f);
                 p.map_or(Pat::Missing, |p| Pat::Box(PatId(p.id)))
             }
-            LITERAL_PAT => {
+            PatNode::LiteralPat => {
                 let neg = self.has_tok(f, MINUS);
                 let l = self.first(f, V::Lit);
                 self.done(f);
@@ -3396,7 +3789,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                     None => Pat::Missing,
                 }
             }
-            REGEX_PAT => {
+            PatNode::RegexPat => {
                 let tok = self.first(f, V::Tok(REGEX_STRING));
                 self.done(f);
                 match tok.and_then(|t| parse_regex_lit_range(self.text(), t.range)) {
@@ -3407,7 +3800,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                     None => Pat::Missing,
                 }
             }
-            PATH_PAT => {
+            PatNode::PathPat => {
                 let p = self.first(f, V::Path);
                 let name = self.kid(f, 0, |v| matches!(v, V::NameRef(_)));
                 self.done(f);
@@ -3417,10 +3810,10 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                         name: NameIdx(n.id),
                         kind: InferredVariantPat::Unit,
                     },
-                    _ => Pat::Missing,
+                    (None, None) => Pat::Missing,
                 }
             }
-            RECORD_PAT => {
+            PatNode::RecordPat => {
                 let path = self.first(f, V::Path);
                 let name = self.kid(f, 0, |v| matches!(v, V::NameRef(_)));
                 let fields = self.first(f, V::List(L::PatFields));
@@ -3442,10 +3835,10 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                         fields: List { start: l.id, len: l.node.a },
                         rest: l.node.b == 1,
                     },
-                    _ => Pat::Missing,
+                    (_, _, None) => Pat::Missing,
                 }
             }
-            RECORD_PAT_FIELD_LIST => {
+            PatNode::RecordPatFieldList => {
                 let l = self.put_rows(f, ROW_FIELD_PAT);
                 let rest = self.vals.0[f.base as usize..]
                     .iter()
@@ -3457,7 +3850,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 with alloc = self.scratch { self.vals.0.push(Val { v: V::List(L::PatFields), id: l.start, node, range: r }) };
                 return;
             }
-            RECORD_PAT_FIELD => {
+            PatNode::RecordPatField => {
                 let name = self.kid(f, 0, |v| matches!(v, V::NameRef(_)));
                 let p = self.first(f, V::Pat);
                 self.done(f);
@@ -3478,12 +3871,12 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 self.push_node(V::Row(ROW_FIELD_PAT), fp.encode(), r);
                 return;
             }
-            OR_PAT => {
+            PatNode::OrPat => {
                 let l = self.put_ids(f, V::Pat);
                 self.done(f);
                 Pat::Or { alts: l }
             }
-            SLICE_PAT => {
+            PatNode::SlicePat => {
                 let start = idx(self.out.buffers.0.ids.len());
                 let mut rest = None;
                 for i in f.base as usize..self.vals.0.len() {
@@ -3507,7 +3900,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 self.done(f);
                 Pat::Slice { elems, rest }
             }
-            RANGE_PAT => {
+            PatNode::RangePat => {
                 let op = self.vals.0[f.base as usize..]
                     .iter()
                     .position(|v| matches!(v.v, V::Tok(DOT2 | DOT2EQ | DOT3)));
@@ -3528,19 +3921,15 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             }
             // `!null`, only a pattern type's pattern: its `null` is no binding; the parent
             // `PATTERN_TYPE` reads this token value.
-            NOT_NULL => {
+            PatNode::NotNull => {
                 self.done(f);
                 self.push(V::Tok(NOT_NULL), 0, r);
                 return;
             }
-            CONST_BLOCK_PAT | DEREF_PAT | GUARD_PAT | CFG_PRED_PAT => {
+            PatNode::ConstBlockPat | PatNode::DerefPat | PatNode::GuardPat | PatNode::CfgPredPat => {
                 self.done(f);
                 self.unhandled(f.kind, r, Why::Kind);
                 Pat::Missing
-            }
-            _ => {
-                // A node this lowering reads through: its children's values are its parent's.
-                return;
             }
         };
         let id = self.put_pat(p, r);
@@ -3549,6 +3938,16 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
 
     // -----------------------------------------------------------------------------------------
     // Pieces
+
+    fn attr_meta(&mut self, f: &Frame, r: Range, meta: AttrMeta) {
+        let path = self.first(f, V::Path);
+        let args = self.kid(f, 0, |v| matches!(v, V::Skipped(_)));
+        self.done(f);
+        let path = path.map_or(Range::new(r.start, r.start), |p| p.range);
+        let args = args.map_or(Range::new(r.end, r.end), |a| a.range);
+        let a = Attr { path: BodyRange::building(path), args: BodyRange::building(args), meta, inner: false };
+        self.push_node(V::Row(ROW_ATTR), a.encode(), r);
+    }
 
     fn push_list(&mut self, l: L, list: List, r: Range) {
         let mut node = Node::of(0);
@@ -3639,10 +4038,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             self.push(V::Expr, e.0, t.range);
             return;
         }
-        let lit = t.and_then(|t| match t.v {
-            V::Tok(kind) => lit::lit_of(kind, t.range.of(self.text())).map(|l| (l, t.range)),
-            _ => None,
-        });
+        let lit = t.and_then(|t| lit::lit_of(t.token()?, t.range.of(self.text())).map(|l| (l, t.range)));
         let in_pat = self.parent_kind() == Some(LITERAL_PAT);
         match (lit, in_pat) {
             (Some((l, tr)), true) => {
@@ -3681,12 +4077,12 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         let args = self.list_of(f, L::GArgs);
         let ret = self.first(f, V::Ret).map(|v| TypeId(v.id));
         self.done(f);
-        let kind = match name.map(|n| n.v) {
-            Some(V::NameRef(SELF_KW)) => SegKind::SelfMod,
-            Some(V::NameRef(SUPER_KW)) => SegKind::Super,
-            Some(V::NameRef(CRATE_KW)) => SegKind::Crate,
-            Some(V::NameRef(SELF_TYPE_KW)) => SegKind::SelfTy,
-            _ => SegKind::Ident,
+        let kind = match name.and_then(|n| if let V::NameRef(k) = n.v { Some(k) } else { None }) {
+            Some(SELF_KW) => SegKind::SelfMod,
+            Some(SUPER_KW) => SegKind::Super,
+            Some(CRATE_KW) => SegKind::Crate,
+            Some(SELF_TYPE_KW) => SegKind::SelfTy,
+            Some(_) | None => SegKind::Ident,
         };
         let seg = Segment {
             kind,
@@ -3805,7 +4201,11 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                     let c = self.put_const(v.range);
                     nodes.push((GenericArg::Const(c).encode(), v.range));
                 }
-                _ => {}
+                V::Tok(_) | V::Expr | V::Pat | V::Type | V::Stmt | V::Name | V::NameRef(_) | V::Lifetime | V::Lit
+                | V::Seg | V::Path | V::Row(_) | V::List(_) | V::Skipped(_) | V::CfgFalse | V::Pred(_) | V::CfgStr
+                | V::CfgBad | V::Ret | V::Abi | V::Vis | V::Else | V::Guard | V::StmtList | V::ForFields
+                | V::RetPat | V::SpecRequires | V::SpecEnsures | V::SpecDecreases | V::SpecRecommends
+                | V::EmptyUsing | V::EffectRow | V::RefinementPred => {}
             }
         }
         self.done(f);
@@ -3858,8 +4258,8 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         let l = self.put_rows(f, ROW_PARAM);
         self.done(f);
         let parent = self.buffers.0.frames.last().copied();
-        match parent.map(|p| p.kind) {
-            Some(CLOSURE_EXPR) => {
+        match parent.map_or(ScopeNode::Other, |p| scope_node(p.kind)) {
+            ScopeNode::Closure => {
                 self.activate(f.pending);
                 // A plain closure is no coroutine: `.await` and `yield` in it are refused, as
                 // rustc does, though it sits in one.
@@ -3868,11 +4268,13 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 self.top_mut().flags |= F_CORO;
             }
             // The root fn's own parameters (the root's frame is still open above this list).
-            Some(FN) if self.mode == Mode::Body && self.buffers.0.frames.len() == self.root_depth + 1 => {
+            ScopeNode::Function if self.mode == Mode::Body && self.buffers.0.frames.len() == self.root_depth + 1 => {
                 self.activate(f.pending)
             }
             // A fn pointer's names, a signature's patterns: bound nowhere.
-            _ => self.buffers.0.pending.truncate(f.pending as usize),
+            ScopeNode::Arm | ScopeNode::If | ScopeNode::For | ScopeNode::Array
+            | ScopeNode::Block | ScopeNode::With | ScopeNode::Statements | ScopeNode::Spec
+            | ScopeNode::Loop | ScopeNode::Function | ScopeNode::Other => self.buffers.0.pending.truncate(f.pending as usize),
         }
         self.push_list(L::Params, l, r);
     }
@@ -3957,7 +4359,11 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                     pending_minus = false;
                     pending_mut = false;
                 }
-                _ => {}
+                V::Tok(_) | V::Expr | V::Pat | V::Type | V::Stmt | V::Name | V::Lifetime | V::Lit | V::Seg
+                | V::Path | V::Row(_) | V::List(_) | V::Skipped(_) | V::CfgFalse | V::Pred(_) | V::CfgStr
+                | V::CfgBad | V::Ret | V::Abi | V::Vis | V::Else | V::Guard | V::StmtList | V::ForFields
+                | V::RetPat | V::SpecRequires | V::SpecEnsures | V::SpecDecreases | V::SpecRecommends
+                | V::EmptyUsing | V::EffectRow | V::RefinementPred => {}
             }
         }
         let fields = self.put_rows_of(&entries);
@@ -4079,10 +4485,9 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
     }
 
     fn first_pred(&self, f: &Frame) -> CfgAnswer {
-        match self.kid(f, 0, |v| matches!(v, V::Pred(_))).map(|v| v.v) {
-            Some(V::Pred(a)) => a,
-            _ => CfgAnswer::Yes,
-        }
+        self.vals.0[f.base as usize..].iter().find_map(|v| {
+            if let V::Pred(answer) = v.v { Some(answer) } else { None }
+        }).unwrap_or(CfgAnswer::Yes)
     }
 
     fn cfg_atom(&mut self, f: &Frame, r: Range) {
@@ -4098,8 +4503,8 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                     .kid(&p, 0, |v| matches!(v, V::Tok(IDENT)))
                     .is_some_and(|t| t.range.of(self.text()) == "version")
         });
-        match first.map(|t| (t.v, t.range)) {
-            Some((V::Tok(STRING), sr)) => {
+        match first.and_then(|t| Some((t.token()?, t.range))) {
+            Some((STRING, sr)) => {
                 if in_composite {
                     self.push(V::CfgStr, NONE, sr);
                 } else {
@@ -4107,13 +4512,13 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                     self.push(V::Pred(CfgAnswer::No), NONE, r);
                 }
             }
-            Some((V::Tok(TRUE_KW), _)) if !in_version => {
+            Some((TRUE_KW, _)) if !in_version => {
                 self.push(V::Pred(CfgAnswer::Yes), NONE, r);
             }
-            Some((V::Tok(FALSE_KW), _)) if !in_version => {
+            Some((FALSE_KW, _)) if !in_version => {
                 self.push(V::Pred(CfgAnswer::No), NONE, r);
             }
-            Some((V::Tok(IDENT), name_range)) if !in_version => {
+            Some((IDENT, name_range)) if !in_version => {
                 if has_eq && value.is_none() {
                     self.push(V::Pred(CfgAnswer::No), NONE, r);
                     return;
@@ -4156,7 +4561,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 }
                 self.push(V::Pred(answer), NONE, r);
             }
-            Some((V::Tok(_), _)) => {
+            Some((_, _)) => {
                 if in_composite {
                     self.push(V::CfgBad, NONE, r);
                 } else {
@@ -4164,7 +4569,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                     self.push(V::Pred(CfgAnswer::No), NONE, r);
                 }
             }
-            _ => {
+            None => {
                 self.push(V::Pred(CfgAnswer::No), NONE, r);
             }
         }
@@ -4206,7 +4611,11 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                     total_args += 1;
                     bad = true;
                 }
-                _ => {}
+                V::Tok(_) | V::Expr | V::Pat | V::Type | V::Stmt | V::Name | V::NameRef(_) | V::Lifetime | V::Lit
+                | V::Seg | V::Path | V::Row(_) | V::List(_) | V::Skipped(_) | V::CfgFalse | V::Ret | V::Abi
+                | V::Vis | V::Else | V::Guard | V::StmtList | V::ForFields | V::RetPat | V::SpecRequires
+                | V::SpecEnsures | V::SpecDecreases | V::SpecRecommends | V::EmptyUsing | V::EffectRow
+                | V::RefinementPred => {}
             }
         }
         self.done(f);
@@ -4236,7 +4645,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                     }
                 }
             }
-            _ => {
+            Some(_) | None => {
                 // rustc refuses an unknown or malformed predicate; so does the lowering, by a diagnostic.
                 self.diag(DiagKind::Syntax, r);
                 CfgAnswer::No
@@ -4248,9 +4657,9 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
     fn binary(&mut self, f: &Frame, r: Range) -> Expr {
         let lhs = self.kid(f, 0, |v| v == V::Expr);
         let rhs = self.kid(f, 1, |v| v == V::Expr);
-        let op = self.vals.0[f.base as usize..].iter().find_map(|v| match v.v {
-            V::Tok(k) if matches!(k, EQ | QUESTION_COLON | PIPE_GT) || bin_op(k).is_some() => Some(k),
-            _ => None,
+        let op = self.vals.0[f.base as usize..].iter().find_map(|v| {
+            let k = v.token()?;
+            (matches!(k, EQ | QUESTION_COLON | PIPE_GT) || bin_op(k).is_some()).then_some(k)
         });
         self.done(f);
         let (Some(lhs), Some(rhs), Some(op)) = (lhs, rhs, op) else { return Expr::Missing };
@@ -4374,7 +4783,11 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                     item_at += 1;
                     ids.push(id);
                 }
-                _ => {}
+                V::Tok(_) | V::Pat | V::Type | V::Name | V::NameRef(_) | V::Lifetime | V::Lit | V::Seg | V::Path
+                | V::Row(_) | V::List(_) | V::Skipped(_) | V::CfgFalse | V::Pred(_) | V::CfgStr | V::CfgBad
+                | V::Ret | V::Abi | V::Vis | V::Else | V::Guard | V::StmtList | V::ForFields | V::RetPat
+                | V::SpecRequires | V::SpecEnsures | V::SpecDecreases | V::SpecRecommends | V::EmptyUsing
+                | V::EffectRow | V::RefinementPred => {}
             }
         }
         self.done(f);
@@ -4437,7 +4850,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             let kind = match (f.flags & F_ASYNC != 0, f.flags & F_GEN != 0) {
                 (true, true) => CoroutineKind::AsyncGen,
                 (true, false) => CoroutineKind::Async,
-                _ => CoroutineKind::Gen,
+                (false, true) | (false, false) => CoroutineKind::Gen,
             };
             let c = Closure {
                 params: List { start: 0, len: 0 },
@@ -4486,7 +4899,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             Some(MACRO_TYPE) => MacroPlace::Type,
             Some(STMT_LIST | MACRO_STMTS) => MacroPlace::Stmt,
             Some(MACRO_EXPR) => MacroPlace::Expr,
-            _ => MacroPlace::Item,
+            Some(_) | None => MacroPlace::Item,
         };
         let mut why = Why::Kind;
         // `format_args!` and its kin stay one node, their template parsed here (`fmt`): by
@@ -4623,11 +5036,11 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         }
     }
 
-    fn signature_root(&mut self, f: &Frame) {
-        with alloc = self.scratch { self.signature_root_in(f) }
+    fn signature_root(&mut self, f: &Frame, item: ItemKind) {
+        with alloc = self.scratch { self.signature_root_in(f, item) }
     }
 
-    fn signature_root_in(&mut self, f: &Frame) using alloc: Alloc<'_> {
+    fn signature_root_in(&mut self, f: &Frame, item: ItemKind) using alloc: Alloc<'_> {
         let mut root = SignatureFacts::default();
         let attr_start = idx(self.out.buffers.0.rows.len());
         // Only attributes can be placed immediately. Machine states follow any
@@ -4640,8 +5053,8 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 V::Row(ROW_ATTR) => {
                     self.put_row(v.node, v.range);
                 }
-                V::Row(ROW_MACHINE_STATE) if f.kind == MACHINE_DEF => states.push(i),
-                V::Skipped(kind) if f.kind == MACHINE_DEF && is_item(kind) => helpers.push((i, kind)),
+                V::Row(ROW_MACHINE_STATE) if item == ItemKind::Machine => states.push(i),
+                V::Skipped(kind) if item == ItemKind::Machine && is_item(kind) => helpers.push((i, kind)),
                 V::Skipped(BLOCK_EXPR) if root.block.is_none() => root.block = Some(v.range),
                 V::Skipped(IMPL_DELEGATE) if root.delegate.is_none() => root.delegate = Some(v.range),
                 V::Vis if root.vis.is_none() => root.vis = Some(Vis::decode(v.node.flags, v.node.a)),
@@ -4658,33 +5071,28 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                         L::Where if root.where_.is_none() => root.where_ = Some(l),
                         L::Params if root.params.is_none() => root.params = Some(l),
                         L::UsingParams if root.using_params.is_none() => root.using_params = Some(l),
-                        L::Fields(_) | L::Variants if root.fields.is_none() => root.fields = Some((l, v.v)),
+                        L::Fields(shape) if root.fields.is_none() => root.fields = Some((l, Some(shape))),
+                        L::Variants if root.fields.is_none() => root.fields = Some((l, None)),
                         L::Bounds if root.bounds.is_none() => root.bounds = Some(l),
                         L::Items if root.items.is_none() => root.items = Some(l),
-                        _ => {}
+                        L::Exprs | L::Arms | L::Params | L::UsingParams | L::GArgs | L::Bounds
+                        | L::GParams | L::Where | L::Fields(_) | L::Variants | L::Inits | L::PatFields
+                        | L::Items | L::Names => {}
                     }
                 }
                 V::EmptyUsing => root.flags |= sig::EXPLICIT_EMPTY_USING,
                 V::Tok(FOR_KW) => root.has_for = true,
                 V::Tok(k) => {
-                    root.flags |= match k {
-                        CONST_KW => sig::CONST,
-                        ASYNC_KW => sig::ASYNC,
-                        UNSAFE_KW => sig::UNSAFE,
-                        DEFAULT_KW => sig::DEFAULT,
-                        SAFE_KW => sig::SAFE,
-                        GEN_KW => sig::GEN,
-                        AUTO_KW => sig::AUTO,
-                        BANG => sig::NEGATIVE,
-                        MUT_KW => sig::MUT,
-                        UNDERSCORE => sig::UNDERSCORE,
-                        PURE_KW => sig::PURE,
-                        COMPTIME_KW => sig::COMPTIME,
-                        EQ if f.kind == TRAIT => sig::TRAIT_ALIAS,
-                        _ => 0,
+                    root.flags |= if k == EQ && item == ItemKind::Trait {
+                        sig::TRAIT_ALIAS
+                    } else {
+                        SIG_FLAGS[k as usize]
                     };
                 }
-                _ => {}
+                V::Expr | V::Pat | V::Type | V::Stmt | V::Name | V::NameRef(_) | V::Lifetime | V::Lit | V::Seg
+                | V::Path | V::Row(_) | V::Skipped(_) | V::CfgFalse | V::Pred(_) | V::CfgStr | V::CfgBad | V::Ret
+                | V::Abi | V::Vis | V::Else | V::Guard | V::StmtList | V::ForFields | V::RetPat | V::SpecRequires
+                | V::SpecEnsures | V::SpecDecreases | V::SpecRecommends | V::EffectRow | V::RefinementPred => {}
             }
         }
         let attrs = List { start: attr_start, len: idx(self.out.buffers.0.rows.len()) - attr_start };
@@ -4711,17 +5119,17 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             (p, _) => p,
         };
         let body = root.block.is_some() || f.flags & F_EQ != 0;
-        if let (FN, Some(block)) = (f.kind, root.block) {
+        if let (ItemKind::Fn, Some(block)) = (item, root.block) {
             self.out.head[head::FN_TEXT_PREFIX] = block.start;
         }
         let mut flags = root.flags;
-        if f.kind == FN {
+        if item == ItemKind::Fn {
             flags = sig::with_fn_mode(flags, self.fn_mode(f));
         }
         if root.abi.is_some() {
             flags |= sig::EXTERN;
         }
-        let delegate = if f.kind == IMPL {
+        let delegate = if item == ItemKind::Impl {
             root.delegate.and_then(|range| {
                 let raw = range.of(self.text());
                 let after_by = raw.strip_prefix("by")?;
@@ -4737,13 +5145,13 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         } else {
             None
         };
-        if matches!(f.kind, FN | CONST | STATIC) && body {
+        if matches!(item, ItemKind::Fn | ItemKind::Const | ItemKind::Static) && body {
             flags |= sig::HAS_BODY;
         }
         if params.is_some_and(|p| self.variadic(p)) {
             flags |= sig::VARIADIC;
         }
-        let machine_row = if f.kind == MACHINE_DEF {
+        let machine_row = if item == ItemKind::Machine {
             let start = idx(self.out.buffers.0.rows.len());
             for &i in states.iter() {
                 let v = self.vals.0[i];
@@ -4792,13 +5200,10 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         set_list(h, head::PARAMS, params);
         set_list(h, head::BOUNDS, root.bounds);
         set_list(h, head::ITEMS, root.items);
-        if let Some((l, v)) = root.fields {
+        if let Some((l, shape)) = root.fields {
             set_list(h, head::FIELDS, Some(l));
-            h[head::SHAPE] = match v {
-                V::List(L::Fields(s)) => shape_bits(s) as u32,
-                _ => NONE,
-            };
-        } else if matches!(f.kind, STRUCT | UNION) {
+            h[head::SHAPE] = shape.map_or(NONE, |s| shape_bits(s) as u32);
+        } else if matches!(item, ItemKind::Struct | ItemKind::Union) {
             h[head::SHAPE] = shape_bits(Shape::Unit) as u32;
         }
         h[head::NAME] = name;
@@ -4809,15 +5214,18 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             (h[head::ABI], h[head::ABI + 1]) =
                 if abi.node.a == 1 { (abi.range.start, abi.range.end) } else { (NONE - 1, NONE - 1) };
         }
-        match f.kind {
-            FN => h[head::TY] = opt(root.ret),
-            IMPL if root.has_for => {
+        match item {
+            ItemKind::Fn => h[head::TY] = opt(root.ret),
+            ItemKind::Impl if root.has_for => {
                 h[head::TRAIT] = opt(root.t0);
                 h[head::SELF_TY] = opt(root.t1);
             }
-            IMPL => h[head::SELF_TY] = opt(root.t0),
-            TYPE_ALIAS | CONST | STATIC => h[head::TY] = opt(root.t0),
-            _ => {}
+            ItemKind::Impl => h[head::SELF_TY] = opt(root.t0),
+            ItemKind::Type | ItemKind::Const | ItemKind::Static => h[head::TY] = opt(root.t0),
+            ItemKind::Struct | ItemKind::Enum | ItemKind::Union | ItemKind::Trait | ItemKind::Mod
+            | ItemKind::Use | ItemKind::MacroDef | ItemKind::MacroCall | ItemKind::ExternBlock
+            | ItemKind::ExternCrate | ItemKind::Variant | ItemKind::Field | ItemKind::MacroRules
+            | ItemKind::TraitAlias | ItemKind::Machine => {}
         }
         // `#[repr(..)]`: the row of the attribute, read by layout. `attrs` are the rows
         // the root scan just wrote: one that does not read back is a bug of this
@@ -4868,14 +5276,14 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         self.push_local(name_hash, pat_id, prev);
     }
 
-    fn body_root(&mut self, f: &Frame, r: Range) {
-        with alloc = self.scratch { self.body_root_in(f, r) }
+    fn body_root(&mut self, f: &Frame, r: Range, item: ItemKind) {
+        with alloc = self.scratch { self.body_root_in(f, r, item) }
     }
 
-    fn body_root_in(&mut self, f: &Frame, r: Range) using alloc: Alloc<'_> {
+    fn body_root_in(&mut self, f: &Frame, r: Range, item: ItemKind) using alloc: Alloc<'_> {
         self.out.head[head::SYNTAX] = f.kind as u32;
-        match f.kind {
-            FN => {
+        match item {
+            ItemKind::Fn => {
                 let params = self.list_of(f, L::Params).map(|l| l.0);
                 let using_params = self.list_of(f, L::UsingParams).map(|l| l.0);
                 let body = self.first(f, V::Expr);
@@ -4933,14 +5341,17 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 self.out.head[head::PARAMS] = pats.start;
                 self.out.head[head::PARAMS + 1] = pats.len;
             }
-            CONST | STATIC => {
+            ItemKind::Const | ItemKind::Static => {
                 let body = self.first(f, V::Expr);
                 self.done(f);
                 if let Some(body) = body {
                     self.out.head[head::ROOT] = body.id;
                 }
             }
-            _ => self.done(f),
+            ItemKind::Struct | ItemKind::Enum | ItemKind::Union | ItemKind::Trait | ItemKind::Mod
+            | ItemKind::Use | ItemKind::MacroDef | ItemKind::MacroCall | ItemKind::ExternBlock
+            | ItemKind::ExternCrate | ItemKind::Variant | ItemKind::Field | ItemKind::MacroRules
+            | ItemKind::TraitAlias | ItemKind::Machine | ItemKind::Impl | ItemKind::Type => self.done(f),
         }
     }
 }

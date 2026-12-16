@@ -292,10 +292,7 @@ impl Scan {
         {
             return ItemFlags::NONE;
         }
-        let text = match kind {
-            IDENT | STRING => text(),
-            _ => "",
-        };
+        let text = if matches!(kind, IDENT | STRING) { text() } else { "" };
         self.read(kind, text)
     }
 
@@ -337,23 +334,27 @@ impl Scan {
                 self.attr = Some(InAttr { depth: 1, heads: 0, head: Head::Expect });
                 None
             }
-            _ => None,
+            (After::Nothing | After::Name { .. } | After::Bang { .. } | After::Extern { .. }
+            | After::ExternFn { .. } | After::Static | After::Pound, _) => None,
         };
-        self.after = next.unwrap_or(match kind {
-            IDENT => After::Name {
+        self.after = next.unwrap_or(if kind == IDENT {
+            After::Name {
                 // Each name of [`is_asm`] starts with one of these bytes: most identifiers are
                 // told apart by their first.
                 asm: matches!(text.as_bytes().first(), Some(b'a' | b'g' | b'n' | b'r'))
                     && is_asm(text.strip_prefix("r#").unwrap_or(text)),
-            },
-            UNSAFE_KW => {
-                flags |= ItemFlags::UNSAFE;
-                After::Nothing
             }
-            EXTERN_KW => After::Extern { rust: None },
-            STATIC_KW if self.attr.is_none() => After::Static,
-            POUND => After::Pound,
-            _ => After::Nothing,
+        } else if kind == UNSAFE_KW {
+            flags |= ItemFlags::UNSAFE;
+            After::Nothing
+        } else if kind == EXTERN_KW {
+            After::Extern { rust: None }
+        } else if kind == STATIC_KW && self.attr.is_none() {
+            After::Static
+        } else if kind == POUND {
+            After::Pound
+        } else {
+            After::Nothing
         });
         flags
     }

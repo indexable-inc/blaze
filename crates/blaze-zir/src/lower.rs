@@ -214,7 +214,7 @@ pub(crate) fn lower_tokens_in<C: Compress, F: Feed>(
                     if !suppressed && current_item != NONE && is_body(kind, parent, file, at) {
                         set_body(file, current_item, start, at);
                     }
-                    let mut tag = tag(kind);
+                    let mut tag = tag(kind, own_kind);
                     let mut opaque = suppressed || kind == K::MACRO_CALL
                         || (kind == K::TOKEN_TREE && matches!(parent, Some(K::MACRO_RULES | K::MACRO_DEF)));
                     if kind == K::ATTR && !suppressed {
@@ -265,12 +265,25 @@ pub(crate) fn lower_tokens_in<C: Compress, F: Feed>(
                     let end = at + n_input_tokens as u32;
                     if !stack.last().is_some_and(|f| f.opaque) {
                         if let Some(frame) = stack.last() {
-                            let modifier = match (frame.kind, kind) {
-                                (K::CLOSURE_EXPR | K::BLOCK_EXPR, K::MOVE_KW) => flags::MOVE,
-                                (K::FN | K::BLOCK_EXPR | K::TRAIT | K::IMPL | K::EXTERN_BLOCK | K::STATIC, K::UNSAFE_KW) => flags::UNSAFE,
-                                (K::FN | K::CLOSURE_EXPR | K::BLOCK_EXPR | K::CONST, K::CONST_KW) => flags::CONST,
-                                (K::FN | K::CLOSURE_EXPR | K::BLOCK_EXPR, K::ASYNC_KW) => flags::ASYNC,
-                                _ => 0,
+                            let modifier = if kind == K::MOVE_KW
+                                && matches!(frame.kind, K::CLOSURE_EXPR | K::BLOCK_EXPR)
+                            {
+                                flags::MOVE
+                            } else if kind == K::UNSAFE_KW
+                                && matches!(frame.kind, K::FN | K::BLOCK_EXPR | K::TRAIT
+                                    | K::IMPL | K::EXTERN_BLOCK | K::STATIC)
+                            {
+                                flags::UNSAFE
+                            } else if kind == K::CONST_KW
+                                && matches!(frame.kind, K::FN | K::CLOSURE_EXPR | K::BLOCK_EXPR | K::CONST)
+                            {
+                                flags::CONST
+                            } else if kind == K::ASYNC_KW
+                                && matches!(frame.kind, K::FN | K::CLOSURE_EXPR | K::BLOCK_EXPR)
+                            {
+                                flags::ASYNC
+                            } else {
+                                0
                             };
                             file.flags[frame.inst as usize] |= modifier;
                             if frame.kind == K::VISIBILITY && kind == K::PUB_KW {
@@ -327,12 +340,13 @@ pub(crate) fn lower_tokens_in<C: Compress, F: Feed>(
                         let kind = parser::word_kind(file.raw_tokens[t as usize]);
                         // Derive conservative outline flags from the same raw token.
                         if current_item != NONE {
-                            lazy_flags |= match kind {
-                                K::FN_KW | K::STRUCT_KW | K::ENUM_KW | K::IMPL_KW | K::MOD_KW |
-                                K::TRAIT_KW | K::CONST_KW | K::STATIC_KW | K::TYPE_KW => item_flags::HAS_INNER_ITEMS,
-                                K::BANG => item_flags::HAS_MACRO_CALL,
-                                _ => 0,
-                            };
+                            if matches!(kind, K::FN_KW | K::STRUCT_KW | K::ENUM_KW | K::IMPL_KW
+                                | K::MOD_KW | K::TRAIT_KW | K::CONST_KW | K::STATIC_KW | K::TYPE_KW)
+                            {
+                                lazy_flags |= item_flags::HAS_INNER_ITEMS;
+                            } else if kind == K::BANG {
+                                lazy_flags |= item_flags::HAS_MACRO_CALL;
+                            }
                         }
                         push_inst(file, spans, ZirTag::Token, flags::TOKEN,
                             kind as u64,
@@ -502,10 +516,22 @@ fn finish_node(file: &mut ZirFile, spans: &mut [ItemSpan], frame: &Frame,
     }
     if tag == ZirTag::MacroCall {
         let input = frame.macro_input.unwrap_or(RangeU32 { start: frame.token, end: at });
-        let delim_token = (input.start..input.end).find(|&t| parser::word_kind(file.raw_tokens[t as usize]).is_l_delimiter());
+        let delimiter = (input.start..input.end).find_map(|t| {
+            let kind = parser::word_kind(file.raw_tokens[t as usize]);
+            let code = if kind == K::L_PAREN {
+                1
+            } else if kind == K::L_BRACK {
+                2
+            } else if kind == K::L_CURLY {
+                3
+            } else {
+                return None;
+            };
+            Some((t, code))
+        });
         let parent = parents.last().map(|f| f.kind);
         let (place, context_token) = if frame.kind == K::ATTR {
-            let name = delim_token.map_or(frame.token, |open| open + 1);
+            let name = delimiter.map_or(frame.token, |(open, _)| open + 1);
             let place = if name < at && token_text(file, name) == "derive" && !qualified_attribute(file, name) {
                 MacroPlace::Derive
             } else {
@@ -513,23 +539,25 @@ fn finish_node(file: &mut ZirFile, spans: &mut [ItemSpan], frame: &Frame,
             };
             (place, name)
         } else {
-            let place = match parent {
-                Some(K::MACRO_TYPE) => MacroPlace::Type,
-                Some(K::MACRO_PAT) => MacroPlace::Pattern,
-                Some(K::MACRO_EXPR) => MacroPlace::Expression,
-                Some(K::EXPR_STMT | K::STMT_LIST) => MacroPlace::Statement,
-                _ => MacroPlace::Item,
+            let place = if parent == Some(K::MACRO_TYPE) {
+                MacroPlace::Type
+            } else if parent == Some(K::MACRO_PAT) {
+                MacroPlace::Pattern
+            } else if parent == Some(K::MACRO_EXPR) {
+                MacroPlace::Expression
+            } else if matches!(parent, Some(K::EXPR_STMT | K::STMT_LIST)) {
+                MacroPlace::Statement
+            } else {
+                MacroPlace::Item
             };
             (place, frame.token)
         };
-        let delim = delim_token.map_or(0, |t| match parser::word_kind(file.raw_tokens[t as usize]) {
-            K::L_PAREN => 1, K::L_BRACK => 2, K::L_CURLY => 3, _ => 0,
-        });
         let extra = file.extra.len() as u32;
         let ctx = file.view().token_context(context_token)
             .and_then(blaze_tokens::Ctx::node)
             .unwrap_or(NONE);
-        file.extra.extend_from_slice(&[frame.inst, place as u32, delim as u32,
+        let delim = delimiter.map_or(0, |(_, code)| code);
+        file.extra.extend_from_slice(&[frame.inst, place as u32, delim,
             input.start, input.len(), ctx]);
         file.extra.extend_from_slice(opaque_events);
         file.data[i] = u64::from(extra) | ((opaque_events.len() as u64) << 32);
@@ -565,18 +593,34 @@ fn finish_spans(file: &mut ZirFile, spans: &[ItemSpan]) using alloc: Alloc<'_> {
 }
 
 pub(crate) fn item_kind(kind: K, parent: Option<K>) -> Option<ItemKind> {
-    Some(match kind {
-        K::FN => ItemKind::Fn, K::STRUCT => ItemKind::Struct, K::ENUM => ItemKind::Enum,
-        K::UNION => ItemKind::Union, K::TRAIT => ItemKind::Trait, K::IMPL => ItemKind::Impl,
-        K::MODULE => ItemKind::Mod, K::USE => ItemKind::Use, K::CONST => ItemKind::Const,
-        K::STATIC => ItemKind::Static, K::TYPE_ALIAS => ItemKind::Type,
-        K::MACRO_DEF => ItemKind::MacroDef, K::MACRO_RULES => ItemKind::MacroRules,
-        K::MACRO_CALL if matches!(parent, Some(K::SOURCE_FILE | K::ITEM_LIST | K::ASSOC_ITEM_LIST | K::EXTERN_ITEM_LIST | K::MACRO_ITEMS)) => ItemKind::MacroCall,
-        K::EXTERN_BLOCK => ItemKind::ExternBlock, K::EXTERN_CRATE => ItemKind::ExternCrate,
-        K::MACHINE_DEF => ItemKind::Machine,
-        K::VARIANT => ItemKind::Variant, K::RECORD_FIELD | K::TUPLE_FIELD => ItemKind::Field,
-        _ => return None,
-    })
+    static ITEM_KIND: [Option<ItemKind>; K::__LAST as usize + 1] = {
+        let mut table = [None; K::__LAST as usize + 1];
+        table[K::FN as usize] = Some(ItemKind::Fn);
+        table[K::STRUCT as usize] = Some(ItemKind::Struct);
+        table[K::ENUM as usize] = Some(ItemKind::Enum);
+        table[K::UNION as usize] = Some(ItemKind::Union);
+        table[K::TRAIT as usize] = Some(ItemKind::Trait);
+        table[K::IMPL as usize] = Some(ItemKind::Impl);
+        table[K::MODULE as usize] = Some(ItemKind::Mod);
+        table[K::USE as usize] = Some(ItemKind::Use);
+        table[K::CONST as usize] = Some(ItemKind::Const);
+        table[K::STATIC as usize] = Some(ItemKind::Static);
+        table[K::TYPE_ALIAS as usize] = Some(ItemKind::Type);
+        table[K::MACRO_DEF as usize] = Some(ItemKind::MacroDef);
+        table[K::MACRO_RULES as usize] = Some(ItemKind::MacroRules);
+        table[K::EXTERN_BLOCK as usize] = Some(ItemKind::ExternBlock);
+        table[K::EXTERN_CRATE as usize] = Some(ItemKind::ExternCrate);
+        table[K::MACHINE_DEF as usize] = Some(ItemKind::Machine);
+        table[K::VARIANT as usize] = Some(ItemKind::Variant);
+        table[K::RECORD_FIELD as usize] = Some(ItemKind::Field);
+        table[K::TUPLE_FIELD as usize] = Some(ItemKind::Field);
+        table
+    };
+    if kind == K::MACRO_CALL {
+        return matches!(parent, Some(K::SOURCE_FILE | K::ITEM_LIST | K::ASSOC_ITEM_LIST
+            | K::EXTERN_ITEM_LIST | K::MACRO_ITEMS)).then_some(ItemKind::MacroCall);
+    }
+    ITEM_KIND[kind as usize]
 }
 
 fn is_body(kind: K, parent: Option<K>, file: &ZirFile, at: u32) -> bool {
@@ -588,40 +632,87 @@ fn is_body(kind: K, parent: Option<K>, file: &ZirFile, at: u32) -> bool {
             && file.raw_tokens.get(at as usize).is_some_and(|&word| parser::word_kind(word) == K::L_CURLY))
 }
 
-fn tag(kind: K) -> ZirTag {
-    match kind {
-        K::FN => ZirTag::FnSig, K::STRUCT | K::ENUM | K::UNION => ZirTag::AdtSig,
-        K::TRAIT => ZirTag::TraitSig, K::IMPL => ZirTag::ImplHead,
-        K::MODULE => ZirTag::Mod, K::USE => ZirTag::Use,
-        K::MACRO_CALL => ZirTag::MacroCall, K::ATTR => ZirTag::Attr,
-        K::BLOCK_EXPR => ZirTag::Block, K::MATCH_ARM => ZirTag::MatchArm,
-        K::MATCH_GUARD => ZirTag::MatchGuard,
-        K::CLOSURE_EXPR => ZirTag::Closure, K::USING_CLAUSE => ZirTag::UsingClause,
-        K::REFINED_TYPE | K::PATTERN_TYPE => ZirTag::Refine, K::MACHINE_DEF => ZirTag::Machine,
-        K::IDENT_PAT | K::LET_STMT | K::LET_EXPR => ZirTag::Bind, K::NAME | K::NAME_REF => ZirTag::Name,
-        K::LITERAL => ZirTag::Literal, K::CALL_EXPR => ZirTag::Call,
-        K::METHOD_CALL_EXPR => ZirTag::MethodCall, K::SELF_PARAM => ZirTag::Receiver,
-        K::BIN_EXPR => ZirTag::Binary, K::PREFIX_EXPR => ZirTag::Unary,
-        K::RETURN_EXPR => ZirTag::Return, K::IF_EXPR => ZirTag::If,
-        K::LOOP_EXPR | K::WHILE_EXPR | K::FOR_EXPR => ZirTag::Loop, K::MATCH_EXPR => ZirTag::Match,
-        K::REF_EXPR => ZirTag::Borrow, K::FIELD_EXPR => ZirTag::Field,
-        K::INDEX_EXPR => ZirTag::Index, K::AWAIT_EXPR => ZirTag::Await,
-        K::ARRAY_EXPR | K::ARRAY_TYPE => ZirTag::Array, K::SLICE_TYPE => ZirTag::Slice,
-        K::TUPLE_EXPR | K::TUPLE_TYPE => ZirTag::Tuple,
-        K::RECORD_EXPR => ZirTag::Record, K::RECORD_EXPR_FIELD => ZirTag::RecordField,
-        K::RECORD_PAT_FIELD => ZirTag::PatternField,
-        K::RANGE_EXPR => ZirTag::Range, K::TRY_EXPR => ZirTag::Try,
-        K::PTR_TYPE => ZirTag::PointerType, K::CAST_EXPR => ZirTag::Cast,
-        K::WITH_EXPR | K::USING_PARAM => ZirTag::Capability,
-        K::GENERIC_PARAM_LIST | K::GENERIC_ARG_LIST => ZirTag::Generic,
-        K::WHERE_CLAUSE => ZirTag::Where,
-        K::TUPLE_PAT | K::TUPLE_STRUCT_PAT | K::RECORD_PAT | K::SLICE_PAT | K::OR_PAT |
-        K::REF_PAT | K::WILDCARD_PAT | K::REST_PAT | K::PATH_PAT | K::RANGE_PAT |
-        K::LITERAL_PAT | K::REGEX_PAT | K::PAREN_PAT => ZirTag::Pattern,
-        K::CONST | K::STATIC | K::TYPE_ALIAS | K::EXTERN_BLOCK | K::EXTERN_CRATE |
-        K::MACRO_DEF | K::MACRO_RULES | K::VARIANT | K::RECORD_FIELD | K::TUPLE_FIELD => ZirTag::Item,
-        _ => ZirTag::Syntax,
+fn tag(kind: K, item: Option<ItemKind>) -> ZirTag {
+    if let Some(item) = item {
+        return match item {
+            ItemKind::Fn => ZirTag::FnSig,
+            ItemKind::Struct | ItemKind::Enum | ItemKind::Union => ZirTag::AdtSig,
+            ItemKind::Trait | ItemKind::TraitAlias => ZirTag::TraitSig,
+            ItemKind::Impl => ZirTag::ImplHead,
+            ItemKind::Mod => ZirTag::Mod,
+            ItemKind::Use => ZirTag::Use,
+            ItemKind::Machine => ZirTag::Machine,
+            ItemKind::MacroCall => ZirTag::MacroCall,
+            ItemKind::Const | ItemKind::Static | ItemKind::Type | ItemKind::ExternBlock
+            | ItemKind::ExternCrate | ItemKind::MacroDef | ItemKind::MacroRules
+            | ItemKind::Variant | ItemKind::Field => ZirTag::Item,
+        };
     }
+    static TAG: [ZirTag; K::__LAST as usize + 1] = {
+        let mut table = [ZirTag::Syntax; K::__LAST as usize + 1];
+        table[K::MACRO_CALL as usize] = ZirTag::MacroCall;
+        table[K::ATTR as usize] = ZirTag::Attr;
+        table[K::BLOCK_EXPR as usize] = ZirTag::Block;
+        table[K::MATCH_ARM as usize] = ZirTag::MatchArm;
+        table[K::MATCH_GUARD as usize] = ZirTag::MatchGuard;
+        table[K::CLOSURE_EXPR as usize] = ZirTag::Closure;
+        table[K::USING_CLAUSE as usize] = ZirTag::UsingClause;
+        table[K::REFINED_TYPE as usize] = ZirTag::Refine;
+        table[K::PATTERN_TYPE as usize] = ZirTag::Refine;
+        table[K::IDENT_PAT as usize] = ZirTag::Bind;
+        table[K::LET_STMT as usize] = ZirTag::Bind;
+        table[K::LET_EXPR as usize] = ZirTag::Bind;
+        table[K::NAME as usize] = ZirTag::Name;
+        table[K::NAME_REF as usize] = ZirTag::Name;
+        table[K::LITERAL as usize] = ZirTag::Literal;
+        table[K::CALL_EXPR as usize] = ZirTag::Call;
+        table[K::METHOD_CALL_EXPR as usize] = ZirTag::MethodCall;
+        table[K::SELF_PARAM as usize] = ZirTag::Receiver;
+        table[K::BIN_EXPR as usize] = ZirTag::Binary;
+        table[K::PREFIX_EXPR as usize] = ZirTag::Unary;
+        table[K::RETURN_EXPR as usize] = ZirTag::Return;
+        table[K::IF_EXPR as usize] = ZirTag::If;
+        table[K::LOOP_EXPR as usize] = ZirTag::Loop;
+        table[K::WHILE_EXPR as usize] = ZirTag::Loop;
+        table[K::FOR_EXPR as usize] = ZirTag::Loop;
+        table[K::MATCH_EXPR as usize] = ZirTag::Match;
+        table[K::REF_EXPR as usize] = ZirTag::Borrow;
+        table[K::FIELD_EXPR as usize] = ZirTag::Field;
+        table[K::INDEX_EXPR as usize] = ZirTag::Index;
+        table[K::AWAIT_EXPR as usize] = ZirTag::Await;
+        table[K::ARRAY_EXPR as usize] = ZirTag::Array;
+        table[K::ARRAY_TYPE as usize] = ZirTag::Array;
+        table[K::SLICE_TYPE as usize] = ZirTag::Slice;
+        table[K::TUPLE_EXPR as usize] = ZirTag::Tuple;
+        table[K::TUPLE_TYPE as usize] = ZirTag::Tuple;
+        table[K::RECORD_EXPR as usize] = ZirTag::Record;
+        table[K::RECORD_EXPR_FIELD as usize] = ZirTag::RecordField;
+        table[K::RECORD_PAT_FIELD as usize] = ZirTag::PatternField;
+        table[K::RANGE_EXPR as usize] = ZirTag::Range;
+        table[K::TRY_EXPR as usize] = ZirTag::Try;
+        table[K::PTR_TYPE as usize] = ZirTag::PointerType;
+        table[K::CAST_EXPR as usize] = ZirTag::Cast;
+        table[K::WITH_EXPR as usize] = ZirTag::Capability;
+        table[K::USING_PARAM as usize] = ZirTag::Capability;
+        table[K::GENERIC_PARAM_LIST as usize] = ZirTag::Generic;
+        table[K::GENERIC_ARG_LIST as usize] = ZirTag::Generic;
+        table[K::WHERE_CLAUSE as usize] = ZirTag::Where;
+        table[K::TUPLE_PAT as usize] = ZirTag::Pattern;
+        table[K::TUPLE_STRUCT_PAT as usize] = ZirTag::Pattern;
+        table[K::RECORD_PAT as usize] = ZirTag::Pattern;
+        table[K::SLICE_PAT as usize] = ZirTag::Pattern;
+        table[K::OR_PAT as usize] = ZirTag::Pattern;
+        table[K::REF_PAT as usize] = ZirTag::Pattern;
+        table[K::WILDCARD_PAT as usize] = ZirTag::Pattern;
+        table[K::REST_PAT as usize] = ZirTag::Pattern;
+        table[K::PATH_PAT as usize] = ZirTag::Pattern;
+        table[K::RANGE_PAT as usize] = ZirTag::Pattern;
+        table[K::LITERAL_PAT as usize] = ZirTag::Pattern;
+        table[K::REGEX_PAT as usize] = ZirTag::Pattern;
+        table[K::PAREN_PAT as usize] = ZirTag::Pattern;
+        table
+    };
+    TAG[kind as usize]
 }
 
 fn attribute(file: &ZirFile, at: u32) -> (ZirTag, u16) {
@@ -696,14 +787,14 @@ fn attribute_metadata(file: &ZirFile, start: u32, end: u32, mut metadata: ItemMe
     let mut argument = name + 2;
     let mut depth = 0u32;
     for t in argument..end - 2 {
-        match parser::word_kind(file.raw_tokens[t as usize]) {
-            K::L_PAREN | K::L_BRACK | K::L_CURLY => depth += 1,
-            K::R_PAREN | K::R_BRACK | K::R_CURLY => depth = depth.saturating_sub(1),
-            K::COMMA if depth == 0 => {
-                repr_argument(file, argument, t, &mut metadata.repr);
-                argument = t + 1;
-            }
-            _ => (),
+        let kind = parser::word_kind(file.raw_tokens[t as usize]);
+        if kind.is_l_delimiter() {
+            depth += 1;
+        } else if kind.is_r_delimiter() {
+            depth = depth.saturating_sub(1);
+        } else if kind == K::COMMA && depth == 0 {
+            repr_argument(file, argument, t, &mut metadata.repr);
+            argument = t + 1;
         }
     }
     if argument < end - 2 { repr_argument(file, argument, end - 2, &mut metadata.repr); }

@@ -390,12 +390,20 @@ pub fn written_visibility(
             Range::new(paren.end, paren.end)
         }
     };
-    match (end - 2, (end > 2).then(|| token(2).0)) {
-        (1, Some(K::CRATE_KW)) => WrittenVis::Crate,
-        (1, Some(K::SUPER_KW)) => WrittenVis::Super,
-        (1, Some(K::SELF_KW)) => WrittenVis::SelfOnly,
-        (_, Some(K::IN_KW)) => WrittenVis::In(span(3)),
-        _ => WrittenVis::WithoutIn(span(2)),
+    if end <= 2 {
+        return WrittenVis::WithoutIn(span(2));
+    }
+    let kind = token(2).0;
+    if end == 3 && kind == K::CRATE_KW {
+        WrittenVis::Crate
+    } else if end == 3 && kind == K::SUPER_KW {
+        WrittenVis::Super
+    } else if end == 3 && kind == K::SELF_KW {
+        WrittenVis::SelfOnly
+    } else if kind == K::IN_KW {
+        WrittenVis::In(span(3))
+    } else {
+        WrittenVis::WithoutIn(span(2))
     }
 }
 

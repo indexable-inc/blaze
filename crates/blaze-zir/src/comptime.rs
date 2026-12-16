@@ -234,6 +234,28 @@ pub struct ComptimeTypeCall<'a> {
     pub parent_item: u32,
 }
 
+/// Find the mate of an already consumed opener, counting only its own delimiter pair.
+pub(crate) fn group_close(
+    inside: core::ops::Range<usize>,
+    open: K,
+    close: K,
+    kind: impl Fn(usize) -> K,
+) -> Option<usize> {
+    let mut depth = 1u32;
+    for i in inside {
+        let k = kind(i);
+        if k == open {
+            depth += 1;
+        } else if k == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
 /// Inspects a lowered `ItemKind::Type` item in `view` for a Blaze comptime structural type call
 /// (`type UserPatch = Partial(User);` or `type Patch = Partial(T);`).
 ///
@@ -260,34 +282,27 @@ pub fn extract_comptime_type_alias<'a>(
     // Locate top-level `type` keyword first (skipping leading outer attributes like `#[doc = "..."]`),
     // then find the top-level `=` outside `<...>`, `(...)`, `[...]`, `{...}` (never matching a
     // generic parameter default like `type Patch<T = u8> = Partial(T);`).
-    let mut type_kw = None;
-    let mut attr_depth = 0u32;
-    for t in start..end {
-        match parser::word_kind(view.raw_tokens[t]) {
-            K::L_BRACK | K::L_PAREN | K::L_CURLY => attr_depth += 1,
-            K::R_BRACK | K::R_PAREN | K::R_CURLY => attr_depth = attr_depth.saturating_sub(1),
-            K::TYPE_KW if attr_depth == 0 => {
-                type_kw = Some(t);
-                break;
-            }
-            _ => {}
-        }
-    }
-    let after_type = type_kw? + 1;
+    let mut saw_type = false;
     let mut eq_at = None;
     let mut delim_depth = 0u32;
     let mut angle_depth = 0u32;
-    for t in after_type..end {
-        match parser::word_kind(view.raw_tokens[t]) {
-            K::L_BRACK | K::L_PAREN | K::L_CURLY => delim_depth += 1,
-            K::R_BRACK | K::R_PAREN | K::R_CURLY => delim_depth = delim_depth.saturating_sub(1),
-            K::L_ANGLE if delim_depth == 0 => angle_depth += 1,
-            K::R_ANGLE if delim_depth == 0 => angle_depth = angle_depth.saturating_sub(1),
-            K::EQ if delim_depth == 0 && angle_depth == 0 => {
+    for t in start..end {
+        let kind = parser::word_kind(view.raw_tokens[t]);
+        if kind.is_l_delimiter() {
+            delim_depth += 1;
+        } else if kind.is_r_delimiter() {
+            delim_depth = delim_depth.saturating_sub(1);
+        } else if delim_depth == 0 {
+            if !saw_type {
+                saw_type = kind == K::TYPE_KW;
+            } else if kind == K::L_ANGLE {
+                angle_depth += 1;
+            } else if kind == K::R_ANGLE {
+                angle_depth = angle_depth.saturating_sub(1);
+            } else if kind == K::EQ && angle_depth == 0 {
                 eq_at = Some(t);
                 break;
             }
-            _ => {}
         }
     }
     let rhs = eq_at? + 1;
@@ -313,22 +328,9 @@ pub fn extract_comptime_type_alias<'a>(
         return None;
     }
     // Find matching `)` at depth 0.
-    let mut depth = 1u32;
-    let mut rparen = None;
-    for t in (lp + 1)..end {
-        match parser::word_kind(view.raw_tokens[t]) {
-            K::L_PAREN => depth += 1,
-            K::R_PAREN => {
-                depth -= 1;
-                if depth == 0 {
-                    rparen = Some(t);
-                    break;
-                }
-            }
-            _ => {}
-        }
-    }
-    let rp = rparen?;
+    let rp = group_close(lp + 1..end, K::L_PAREN, K::R_PAREN, |t| {
+        parser::word_kind(view.raw_tokens[t])
+    })?;
     // Ensure nothing follows `)` except `;` (or `where` clause).
     if rp + 1 < end {
         let after = parser::word_kind(view.raw_tokens[rp + 1]);

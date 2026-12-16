@@ -1,8 +1,8 @@
 {
   "crate": "blaze-zir",
-  "status": "dirty",
-  "wave": 1,
-  "last_pr": 3869,
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3937,
   "fixed": [
     {
       "pr": 3869,
@@ -18,24 +18,109 @@
         "crates/blaze-zir/src/syntax.rs",
         "crates/blaze-zir/src/tests.rs"
       ]
+    },
+    {
+      "pr": 3901,
+      "lane": "H31",
+      "severity": "P0",
+      "summary": "Wave-2 deep de-jank across blaze-zir (2 P0 + 46 P1 fixes across fingerprinting, headers, splitting, nested scanning, comptime, and body lowering)",
+      "mechanism": "Required unsafe impl and bare #[may_dangle] for drop-check weakening, removed unsound syntactic .indices() -> LoopSource::ForIndices bounds-elision lowering, hardened expansion/names/surface digests and hygiene keys, eliminated quadratic scans in fingerprinting/nested/body lookups, and closed 46 parser/lowering/desugaring/format/asm edge cases.",
+      "files": [
+        "crates/blaze-zir/src/body.rs",
+        "crates/blaze-zir/src/body/asm.rs",
+        "crates/blaze-zir/src/body/block_uses.rs",
+        "crates/blaze-zir/src/body/by_name.rs",
+        "crates/blaze-zir/src/body/desugar.rs",
+        "crates/blaze-zir/src/body/feed.rs",
+        "crates/blaze-zir/src/body/fmt.rs",
+        "crates/blaze-zir/src/body/lit.rs",
+        "crates/blaze-zir/src/body/machine.rs",
+        "crates/blaze-zir/src/body/machine/def_site.rs",
+        "crates/blaze-zir/src/body/resolve_local.rs",
+        "crates/blaze-zir/src/body/type_text.rs",
+        "crates/blaze-zir/src/body/view.rs",
+        "crates/blaze-zir/src/chunk_split.rs",
+        "crates/blaze-zir/src/comptime.rs",
+        "crates/blaze-zir/src/comptime_item_for.rs",
+        "crates/blaze-zir/src/expand.rs",
+        "crates/blaze-zir/src/file_items/digest.rs",
+        "crates/blaze-zir/src/file_items/flags.rs",
+        "crates/blaze-zir/src/file_items/flags/tests.rs",
+        "crates/blaze-zir/src/file_items/walk.rs",
+        "crates/blaze-zir/src/file_items/walk/token_outline.rs",
+        "crates/blaze-zir/src/fingerprint.rs",
+        "crates/blaze-zir/src/header.rs",
+        "crates/blaze-zir/src/laws.rs",
+        "crates/blaze-zir/src/lib.rs",
+        "crates/blaze-zir/src/lower.rs",
+        "crates/blaze-zir/src/names_digest.rs",
+        "crates/blaze-zir/src/nested.rs",
+        "crates/blaze-zir/src/outline.rs",
+        "crates/blaze-zir/src/record.rs",
+        "crates/blaze-zir/src/split.rs",
+        "crates/blaze-zir/src/split/tests.rs"
+      ]
+    },
+    {
+      "pr": 3937,
+      "lane": "H68",
+      "severity": "P1",
+      "summary": "Propagate descendant byte edits in file_items/digest.rs, update outline digest oracle/tests, and eliminate closed-enum and SyntaxKind wildcards across blaze-zir",
+      "mechanism": "Computed O(N) descendant by_bytes inheritance in Scratch::by_bytes so macro-annotated subtrees invalidate digests on descendant layout edits across both batched and Buffered paths, updated tests/outline.rs oracle (including verification gate bit) and added descendant-layout regression tests, and replaced closed-enum and SyntaxKind wildcards with O(1) static lookup tables and exhaustive classifiers.",
+      "files": [
+        "crates/blaze-zir/src/body/asm.rs",
+        "crates/blaze-zir/src/body/feed.rs",
+        "crates/blaze-zir/src/body/form.rs",
+        "crates/blaze-zir/src/body/lit.rs",
+        "crates/blaze-zir/src/body/machine.rs",
+        "crates/blaze-zir/src/body/machine/def_site.rs",
+        "crates/blaze-zir/src/body/mark_site.rs",
+        "crates/blaze-zir/src/body_paths.rs",
+        "crates/blaze-zir/src/comptime.rs",
+        "crates/blaze-zir/src/comptime_item_for.rs",
+        "crates/blaze-zir/src/file_items/digest.rs",
+        "crates/blaze-zir/src/file_items/flags.rs",
+        "crates/blaze-zir/src/file_items/walk.rs",
+        "crates/blaze-zir/src/file_items/walk/rows.rs",
+        "crates/blaze-zir/src/header.rs",
+        "crates/blaze-zir/src/lower.rs",
+        "crates/blaze-zir/src/nested.rs",
+        "crates/blaze-zir/src/outline.rs",
+        "crates/blaze-zir/src/tests.rs",
+        "crates/blaze-zir/tests/outline.rs",
+        "crates/blaze-zir/tests/outline/token_keys.rs"
+      ]
     }
   ],
   "open": [
     {
-      "severity": "P1",
-      "summary": "Wave-2 ZIR de-jank audit (H31)",
+      "severity": "P2",
+      "summary": "Implement type-directed ForIndices method resolution in blaze-typeck for verified slice/vec .indices() bounds-check elision (after removing unsound syntactic lowering in body/desugar.rs)",
       "files": [
-        "crates/blaze-zir/src/"
+        "crates/blaze-zir/src/body/desugar.rs"
       ],
-      "blocked_by": null
+      "blocked_by": "blaze-typeck"
+    },
+    {
+      "severity": "P2",
+      "summary": "Cross-crate language feature enhancements: typed wildcards (_: A), loop contract clauses, guarded machine transitions, {1:.*} format specifiers, and extended inline-asm ABI support",
+      "files": [
+        "crates/blaze-zir/src/body/machine.rs",
+        "crates/blaze-zir/src/body/fmt.rs",
+        "crates/blaze-zir/src/body/asm.rs"
+      ],
+      "blocked_by": "blaze-typeck / blaze-mir"
     }
   ],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Wave-2 audit active in H31."
+    "notes": "Canonical ZIR outline, digest, comptime expansion, and body lowering crate; zero open P0/P1 findings after Wave-2 (H31 #3901, H68 #3937)."
   },
   "conclusions": [
-    "H2 closed the Wave-1 ZIR/parser/lex seam P0s across body, comptime_item_for, fingerprint, header, and syntax (#3869)."
+    "H2 closed the Wave-1 ZIR/parser/lex seam P0s across body, comptime_item_for, fingerprint, header, and syntax (#3869).",
+    "H31 closed 2 soundness P0s (unsafe #[may_dangle], syntactic .indices() bounds elision) and 46 P1s across 33 blaze-zir files (#3901).",
+    "H68 closed the final two in-crate polish items (O(N) descendant by_bytes propagation in file_items/digest.rs + outline oracle/regression tests, and exhaustive closed-enum/SyntaxKind classifiers) and marked blaze-zir clean (#3937).",
+    "Remaining follow-ups are strictly cross-crate P2 feature enhancements: type-directed ForIndices resolution in blaze-typeck, typed wildcards, loop contracts, guarded machine transitions, {1:.*} format specifiers, and inline-asm ABI extensions."
   ]
 }

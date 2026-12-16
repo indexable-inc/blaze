@@ -61,13 +61,15 @@ pub enum Root {
 /// - `crate`: an opaque mark's crate (a `macro` item's, and the renderer's `$crate`, [`root_mark`]);
 ///   a semi-opaque or transparent mark, or none: [`Root::Here`].
 pub fn root_by_mark(first: &str, mark: Option<TextMark>) -> Root {
-    match (first, mark) {
-        ("$crate", Some(m)) if m.transparency != Transparency::Transparent => {
-            Root::Crate(m.site.krate)
-        }
-        ("$crate", _) => Root::Here,
-        ("crate", Some(m)) if m.transparency == Transparency::Opaque => Root::Crate(m.site.krate),
-        ("crate", _) => Root::Here,
+    match first {
+        "$crate" => match mark {
+            Some(m) if m.transparency != Transparency::Transparent => Root::Crate(m.site.krate),
+            Some(_) | None => Root::Here,
+        },
+        "crate" => match mark {
+            Some(m) if m.transparency == Transparency::Opaque => Root::Crate(m.site.krate),
+            Some(_) | None => Root::Here,
+        },
         _ => Root::NotARoot,
     }
 }
@@ -303,7 +305,7 @@ pub fn site_of(
             None if absolute || dollar => call,
             None => return Err(SiteRefused::OpaqueWithoutModule { krate: m.site.krate }),
         },
-        _ => call,
+        Some(_) | None => call,
     };
     Ok(PathSite { module, dollar_crate })
 }
