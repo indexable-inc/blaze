@@ -196,9 +196,13 @@ fn classify_response_headers<S: AsRef<str>>(headers: &[(S, S)]) -> ResponseWireF
         let name = name.as_ref();
         let value = value.as_ref().trim();
         if name.eq_ignore_ascii_case("content-type") {
-            content_type = Some(value);
+            if content_type.replace(value).is_some() {
+                return ResponseWireFormat::Other;
+            }
         } else if name.eq_ignore_ascii_case("x-blaze-format") {
-            blaze_format = Some(value);
+            if blaze_format.replace(value).is_some() {
+                return ResponseWireFormat::Other;
+            }
         }
     }
     let media_type = content_type
@@ -301,13 +305,18 @@ impl CodeDbQueryTransport for HttpCodeDbQueryTransport {
         handle.fetch(wire, timeout, 0, &tx);
         drop(tx);
         let wait = bound.remaining(TIMEOUT).map_err(|_| QueryTransportError::TimedOut)?;
-        match blaze_http::mailbox::answer("Code DB query", &rx, wait) {
-            Ok(Some((0, Fetched::Answered { status, headers, body, .. }))) => {
+        let answer = blaze_http::mailbox::answer("Code DB query", &rx, wait)
+            .map_err(|_| QueryTransportError::TimedOut)?;
+        let Some((0, fetched)) = answer else {
+            return Err(failed);
+        };
+        match fetched {
+            Fetched::Answered { status, headers, body, .. } => {
                 let wire_format = classify_response_headers(headers.as_slice());
                 Ok(CodeDbHttpResponse { status, wire_format, body })
             }
-            Ok(Some((0, Fetched::TimedOut))) | Err(_) => Err(QueryTransportError::TimedOut),
-            Ok(_) => Err(failed),
+            Fetched::TimedOut => Err(QueryTransportError::TimedOut),
+            Fetched::Failed(_) => Err(failed),
         }
     }
 }
@@ -389,14 +398,20 @@ fn validate_ok_response<'a>(
             // Str::decode_into takes the JSON crate's allocator-backed output buffer.
             let mut decoded = blaze_own::String::new_in(alloc);
             while let Some(item) = reader.next().map_err(|_| invalid_json)? {
+                // Reader validates syntax but does not detect duplicate keys.
+                if pending_ok {
+                    if saw_ok_true || !matches!(item.event, Event::Bool(true)) {
+                        return Err(invalid_json);
+                    }
+                    saw_ok_true = true;
+                }
+                pending_ok = false;
                 match item.event {
                     Event::StartMap | Event::StartList => {
                         depth = depth.saturating_add(1);
-                        pending_ok = false;
                     }
                     Event::EndMap | Event::EndList => {
                         depth = depth.saturating_sub(1);
-                        pending_ok = false;
                     }
                     Event::Key(value) => {
                         decoded.clear();
@@ -414,23 +429,8 @@ fn validate_ok_response<'a>(
                                 return Err(invalid_json);
                             }
                         }
-                        pending_ok = false;
                     }
-                    Event::Bool(flag) => {
-                        if depth == 1 && pending_ok {
-                            if !flag {
-                                return Err(invalid_json);
-                            }
-                            saw_ok_true = true;
-                        }
-                        pending_ok = false;
-                    }
-                    Event::Null | Event::Int(_) | Event::Float(_) => {
-                        if depth == 1 && pending_ok {
-                            return Err(invalid_json);
-                        }
-                        pending_ok = false;
-                    }
+                    Event::Null | Event::Bool(_) | Event::Int(_) | Event::Float(_) => {}
                 }
             }
             if !saw_ok_true {
@@ -522,7 +522,7 @@ fn parse_server_error<'a>(
                         Field::Detail if detail.is_none() => {
                             detail = sanitize_single_line(decoded.as_str());
                         }
-                        _ => {}
+                        Field::None | Field::Error | Field::Detail => {}
                     }
                 }
                 pending = Field::None;
@@ -667,8 +667,7 @@ fn read_script_file(
         return Err(CliError::Usage("blaze query: invalid --file path"));
     }
     let mut bytes = Bytes::new_in(frame, "blaze query script");
-    let _ = fs
-        .root()
+    fs.root()
         .read_range_confined(cx, &path, 0, MAX_EXEC_EXPR_BYTES + 1, &mut bytes)
         .map_err(CliError::Fs)?;
     if bytes.as_slice().len() > MAX_EXEC_EXPR_BYTES {
@@ -748,7 +747,11 @@ fn command_with_transport_and_stdin(
     let alloc = erased.handle();
     let parsed = match blaze_tool_rt::entry::parse::<crate::AuthError>(args, alloc) {
         Ok(ParseOutcome::Matched(matched)) => matched,
-        Ok(ParseOutcome::Help { .. } | ParseOutcome::Version { .. }) => return Ok(Status::OK),
+        Ok(ParseOutcome::Help { .. }) => return blaze_tool_rt::entry::print_help(cx, Some("query"), out),
+        Ok(ParseOutcome::Version { name, version }) => {
+            out.line(cx, format_args!("{name} {version}"))?;
+            return Ok(Status::OK);
+        }
         Err(_) => return Err(CliError::Usage("invalid blaze query arguments; see blaze query --help")),
     };
     let Some(resolved) = resolve_opt_in_code_db_auth(cx, fs, env, None, frame).map_err(CliError::Tool)? else {
@@ -764,47 +767,6 @@ fn command_with_transport_and_stdin(
 
     let inline_expr = parsed.positional(0);
     let file_opt = parsed.opt("file");
-    if inline_expr.is_some() && file_opt.is_some() {
-        return Err(CliError::Usage(
-            "blaze query: pass an inline expression or --file, not both",
-        ));
-    }
-
-    let mut raw_expr = guard(CapString::new(), alloc);
-    let expr = match (inline_expr, file_opt) {
-        (Some("-"), None) | (None, Some("-")) | (None, None) => {
-            with alloc = alloc { stdin.read(&mut raw_expr.0)?; }
-            raw_expr.0.as_str()
-        }
-        (Some(expr), None) => {
-            if expr.len() > MAX_EXEC_EXPR_BYTES {
-                return Err(CliError::Usage(
-                    "blaze query: expression exceeds the 32 KiB Code DB limit",
-                ));
-            }
-            expr
-        }
-        (None, Some(path)) => {
-            with alloc = alloc { read_script_file(cx, fs, path, &token, frame, &mut raw_expr.0)?; }
-            raw_expr.0.as_str()
-        }
-        (Some(_), Some(_)) => {
-            return Err(CliError::Usage(
-                "blaze query: pass an inline expression or --file, not both",
-            ));
-        }
-    };
-    let expr = expr.trim();
-    if expr.is_empty() {
-        return Err(CliError::Usage(
-            "blaze query: expression must not be empty (pass a Blaze REPL expression, --file <path>, or pipe via stdin)",
-        ));
-    }
-    if expr.len() > MAX_EXEC_EXPR_BYTES {
-        return Err(CliError::Usage(
-            "blaze query: expression exceeds the 32 KiB Code DB limit",
-        ));
-    }
 
     let format = if parsed.flag("json") {
         ExecOutputFormat::Json
@@ -830,6 +792,35 @@ fn command_with_transport_and_stdin(
     if snap_id.is_some_and(|hex| !is_valid_snap_id(hex)) {
         return Err(CliError::Usage(
             "blaze query: --snap-id must be a non-zero 64-character hex BLAKE3 digest",
+        ));
+    }
+
+    let mut raw_expr = guard(CapString::new(), alloc);
+    let expr = match (inline_expr, file_opt) {
+        (Some("-"), None) | (None, Some("-")) | (None, None) => {
+            with alloc = alloc { stdin.read(&mut raw_expr.0)?; }
+            raw_expr.0.as_str()
+        }
+        (Some(expr), None) => expr,
+        (None, Some(path)) => {
+            with alloc = alloc { read_script_file(cx, fs, path, &token, frame, &mut raw_expr.0)?; }
+            raw_expr.0.as_str()
+        }
+        (Some(_), Some(_)) => {
+            return Err(CliError::Usage(
+                "blaze query: pass an inline expression or --file, not both",
+            ));
+        }
+    };
+    if expr.len() > MAX_EXEC_EXPR_BYTES {
+        return Err(CliError::Usage(
+            "blaze query: expression exceeds the 32 KiB Code DB limit",
+        ));
+    }
+    let expr = expr.trim();
+    if expr.is_empty() {
+        return Err(CliError::Usage(
+            "blaze query: expression must not be empty (pass a Blaze REPL expression, --file <path>, or pipe via stdin)",
         ));
     }
 

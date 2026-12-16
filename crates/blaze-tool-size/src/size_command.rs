@@ -13,6 +13,7 @@ use blaze_report::palette::{Depth, Ground, Token};
 use blaze_report::ui::{Theme, fmt_bytes};
 use bstd::Cx;
 use bstd::args::Args;
+use bstd::cli::ParseOutcome;
 use bstd::data::{Int, Map, Value};
 use bstd::entry::Status;
 use bstd::env::Env;
@@ -111,12 +112,15 @@ impl Delta<'_> {
     }
 
     fn status(&self) -> &'static str {
-        match (self.before, self.after, self.bytes().cmp(&0)) {
-            (None, Some(_), _) => "added",
-            (Some(_), None, _) => "removed",
-            (_, _, Ordering::Greater) => "grew",
-            (_, _, Ordering::Less) => "shrank",
-            _ => "unchanged",
+        match (self.before, self.after) {
+            (None, Some(_)) => "added",
+            (Some(_), None) => "removed",
+            (None, None) => "unchanged",
+            (Some(before), Some(after)) => match after.cmp(&before) {
+                Ordering::Greater => "grew",
+                Ordering::Less => "shrank",
+                Ordering::Equal => "unchanged",
+            },
         }
     }
 }
@@ -258,8 +262,15 @@ fn parse_report_rows(value: &Value<Alloc<'_>>, symbols: bool, rows: &mut Vec<Row
     Some(())
 }
 
-fn parse_baseline<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Option<Guarded<'a, SizeReport>> {
-    let value = bstd::json::read_in(bytes, bstd::json::Limits::SHIPPED, alloc).ok()?;
+fn parse_baseline<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Result<Guarded<'a, SizeReport>, CliError> {
+    let value = bstd::json::read_in(bytes, bstd::json::Limits::SHIPPED, alloc)
+        .map_err(|err| CliError::UsageText(blaze_tool_rt::cli_util::format_usage_text(
+            &format_args!("blaze size: invalid baseline JSON: {err}"),
+        )))?;
+    baseline_report(&value, alloc).ok_or(CliError::Text { what: "blaze size: invalid baseline report" })
+}
+
+fn baseline_report<'a>(value: &Value<Alloc<'_>>, alloc: Alloc<'a>) -> Option<Guarded<'a, SizeReport>> {
     let root = value.as_map()?;
     if root.len() != 4 {
         return None;
@@ -273,6 +284,14 @@ fn parse_baseline<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Option<Guarded<'a, Size
     with alloc = alloc {
         parse_report_rows(root.get("sections")?, false, &mut report.0.sections)?;
         parse_report_rows(root.get("top_symbols")?, true, &mut report.0.symbols)?;
+        let mut names = Scratch::with_capacity(report.0.sections.len());
+        names.extend_from_iter(report.0.sections.iter().map(|row| row.name.as_str()));
+        names.sort_unstable_by(|a, b| a.cmp(b));
+        for symbol in report.0.symbols.iter() {
+            if names.as_slice().binary_search(&symbol.section.as_str()).is_err() {
+                return None;
+            }
+        }
     }
     Some(report)
 }
@@ -428,37 +447,46 @@ fn read_input<T>(
     cx: &Cx,
     dir: &Dir<ReadWrite>,
     path: &Path,
+    limit: usize,
     decode: impl FnOnce(&[u8]) -> Result<T, CliError>,
 ) -> Result<T, CliError> {
     let file = dir.open_read(cx, path)?;
     let Some(stat) = dir.stat(cx, path)? else {
         return Err(CliError::Text { what: "blaze size: input vanished before reading" });
     };
-    let size = stat.len;
-    let Some(reserve) = usize::try_from(size).ok().and_then(|size| size.checked_add(64 << 10)) else {
-        return Err(CliError::Text { what: "blaze size: input exceeds this machine's address space" });
-    };
+    let oversized = || CliError::Text { what: "blaze size: input exceeds this machine's address space" };
+    let size = usize::try_from(stat.len).map_err(|_| oversized())?;
+    if size > limit {
+        return Err(CliError::Text { what: "blaze size: baseline exceeds the JSON input limit" });
+    }
+    let reserve = size.checked_add(64 << 10).filter(|&n| n <= isize::MAX as usize).ok_or_else(oversized)?;
     // This command reads arbitrary binaries, which can exceed the normal request frame.
     // The input bytes die as soon as the parser has copied the names it needs.
     let input = Frame::with_reserve(reserve, Tag::Other)
         .map_err(|_| CliError::Text { what: "blaze size: could not reserve input memory" })?;
     let mut bytes = Bytes::new_in(&input, "blaze size input");
-    if file.read_all(cx, &mut bytes)? as u64 != size {
-        return Err(CliError::Text { what: "blaze size: input length changed while reading" });
+    file.read_all(cx, &mut bytes)?;
+    if bytes.as_slice().len() != size || dir.stat(cx, path)? != Some(stat) {
+        return Err(CliError::Text { what: "blaze size: input changed while reading" });
     }
     decode(bytes.as_slice())
 }
 
 pub(crate) fn run(cx: &Cx, args: &Args, fs: &Fs, env: Option<&Env>, out: &Out, heap: &Heap) -> Result<Status, CliError> {
     let alloc = heap.alloc();
-    let bstd::cli::ParseOutcome::Matched(parsed) = crate::entry::parse(args, alloc)? else {
-        return crate::entry::print_help(cx, Some("size"), out);
+    let parsed = match crate::entry::parse(args, alloc)? {
+        ParseOutcome::Matched(parsed) => parsed,
+        ParseOutcome::Help { .. } => return crate::entry::print_help(cx, Some("size"), out),
+        ParseOutcome::Version { name, version } => {
+            out.line(cx, format_args!("{name} {version}"))?;
+            return Ok(Status::OK);
+        }
     };
     let &[bin] = parsed.positionals() else {
         return Err(CliError::Usage("blaze size requires exactly one binary path"));
     };
     let (bin_dir, bin_path) = file_location(cx, fs, bin, alloc)?;
-    let mut report = read_input(cx, &bin_dir, &bin_path, |bytes| match formats::analyze(bytes, alloc) {
+    let mut report = read_input(cx, &bin_dir, &bin_path, usize::MAX, |bytes| match formats::analyze(bytes, alloc) {
         Some(report) => Ok(report),
         None => Err(CliError::Text { what: "blaze size: malformed or unsupported binary (expected Mach-O 64, ELF 64, or PE)" }),
     })?;
@@ -466,9 +494,8 @@ pub(crate) fn run(cx: &Cx, args: &Args, fs: &Fs, env: Option<&Env>, out: &Out, h
 
     let baseline = if let Some(path) = parsed.opt("diff") {
         let (dir, path) = file_location(cx, fs, path, alloc)?;
-        Some(read_input(cx, &dir, &path, |bytes| match parse_baseline(bytes, alloc) {
-            Some(baseline) => Ok(baseline),
-            None => Err(CliError::Text { what: "blaze size: invalid baseline JSON" }),
+        Some(read_input(cx, &dir, &path, bstd::json::Limits::SHIPPED.most_bytes, |bytes| {
+            parse_baseline(bytes, alloc)
         })?)
     } else {
         None
@@ -597,9 +624,23 @@ mod tests {
         let reopened = parse_baseline(baseline.as_bytes(), alloc).expect("baseline");
         assert_eq!(render_size_json(&reopened.0, alloc).expect("JSON"), baseline);
         assert!(delta_oracle(&diff(&reopened.0, &after.0, alloc).expect("diff")));
-        assert!(parse_baseline(baseline.as_bytes().split_last().expect("JSON bytes").1, alloc).is_none());
-        assert!(parse_baseline(br#"{"total_bytes":1,"total_bytes":1,"format":"ELF 64","sections":[],"top_symbols":[]}"#, alloc).is_none());
-        assert!(parse_baseline(br#"{"total_bytes":1,"format":"ELF 64","sections":[],"top_symbols":[],"extra":false}"#, alloc).is_none());
+        assert!(parse_baseline(baseline.as_bytes().split_last().expect("JSON bytes").1, alloc).is_err());
+        assert!(parse_baseline(br#"{"total_bytes":1,"total_bytes":1,"format":"ELF 64","sections":[],"top_symbols":[]}"#, alloc).is_err());
+        assert!(parse_baseline(br#"{"total_bytes":1,"format":"ELF 64","sections":[],"top_symbols":[],"extra":false}"#, alloc).is_err());
+        let orphan = br#"{"total_bytes":1,"format":"ELF 64","sections":[],"top_symbols":[{"name":"x","section":".text","bytes":1}]}"#;
+        assert!(parse_baseline(orphan, alloc).is_err());
+    }
+
+    #[test]
+    fn duplicate_symbols_aggregate_before_diff_and_fail_on_overflow() {
+        let frame = Frame::with_reserve(1 << 20, Tag::Other).expect("frame");
+        let erased = Erased::new(&frame);
+        let alloc = erased.handle();
+        let before = fixture(100, &[("x", 4), ("x", 7)], alloc);
+        let after = fixture(100, &[("x", 11)], alloc);
+        assert!(diff(&before.0, &after.0, alloc).expect("diff").symbols.is_empty());
+        let overflow = fixture(100, &[("x", u64::MAX), ("x", 1)], alloc);
+        assert!(diff(&overflow.0, &after.0, alloc).is_none());
     }
 
     #[test]

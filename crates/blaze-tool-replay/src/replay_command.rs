@@ -6,7 +6,10 @@
 
 use blaze_own::cap::String;
 use blaze_own::{Alloc, Heap};
-use blaze_replay::{EventSeq, ReplayReader, format_events_tab, format_log_summary_tab};
+use blaze_replay::{
+    EventSeq, HEADER_LEN, LogHeader, MAX_EVENT_BODY_LEN, ReplayReader, format_events_tab,
+    format_log_summary_tab,
+};
 use bstd::Cx;
 use bstd::args::Args;
 use bstd::entry::Status;
@@ -47,7 +50,8 @@ fn trace_location(cx: &Cx, fs: &Fs, raw: &str, alloc: Alloc<'_>) -> Result<(Dir<
     let Some(relative) = absolute else {
         return Ok((fs.root(), Path::new(normalized)?));
     };
-    let root = &raw[..raw.len() - relative.len()];
+    let root = raw.strip_suffix(relative)
+        .ok_or(CliError::Usage("blaze replay: invalid absolute path"))?;
     let Some((folder, leaf)) = normalized.rsplit_once('/') else {
         return Err(CliError::Usage("blaze replay: absolute paths must name a file below a directory"));
     };
@@ -64,17 +68,32 @@ fn read_trace<T>(
     decode: impl FnOnce(&[u8]) -> Result<T, CliError>,
 ) -> Result<T, CliError> {
     let file = dir.open_read(cx, path)?;
-    let Some(stat) = dir.stat(cx, path)? else {
-        return Err(CliError::Text { what: "blaze replay: trace vanished before reading" });
-    };
-    let size = stat.len;
-    let Some(reserve) = usize::try_from(size).ok().and_then(|s| s.checked_add(64 << 10)) else {
-        return Err(CliError::Text { what: "blaze replay: trace exceeds this machine's address space" });
-    };
+    // A contiguous byte slice and the driver's extra EOF probe must fit in isize.
+    let too_large = || CliError::Text { what: "blaze replay: trace exceeds this machine's address space" };
+    let size = usize::try_from(file.len(cx)?).map_err(|_| too_large())?;
+    let reserve = size.checked_add(64 << 10)
+        .filter(|&n| isize::try_from(n).is_ok())
+        .ok_or_else(too_large)?;
+    // Reject large unrelated or sparse files before allocating their entire length.
+    // verify_all still validates the actual bytes read, including the header.
+    if size > MAX_EVENT_BODY_LEN {
+        let mut header = [0; HEADER_LEN];
+        let mut filled = 0usize;
+        while filled < HEADER_LEN {
+            let offset = u64::try_from(filled).map_err(|_| too_large())?;
+            let read = file.read_into(&mut header[filled..], offset).wait(cx)?;
+            if read == 0 {
+                return Err(CliError::Text { what: "blaze replay: short read of trace header" });
+            }
+            filled += read;
+        }
+        LogHeader::decode(&header)
+            .map_err(|err| CliError::UsageText(blaze_tool_rt::cli_util::format_usage_text(&err)))?;
+    }
     let input = Frame::with_reserve(reserve, Tag::Other)
         .map_err(|_| CliError::Text { what: "blaze replay: could not reserve trace buffer" })?;
     let mut bytes = Bytes::new_in(&input, "blaze replay input");
-    if u64::try_from(file.read_all(cx, &mut bytes)?).unwrap_or(u64::MAX) != size {
+    if file.read_all(cx, &mut bytes)? != size {
         return Err(CliError::Text { what: "blaze replay: trace length changed while reading" });
     }
     decode(bytes.as_slice())
@@ -110,6 +129,9 @@ pub(crate) fn run(cx: &Cx, args: &Args, fs: &Fs, out: &Out, heap: &Heap) -> Resu
         Some(raw) => Some(EventSeq(parse_u64_opt(raw, "blaze replay: `--to` expects an unsigned EventSeq integer")?)),
         None => None,
     };
+    if inspect && to_seq.is_some_and(|end| end < from_seq) {
+        return Err(CliError::Usage("blaze replay: `--to` must be at least `--from`"));
+    }
     let limit = match parsed.opt("limit") {
         Some(raw) => parse_usize_opt(raw, "blaze replay: `--limit` expects an unsigned integer")?,
         None => DEFAULT_INSPECT_LIMIT,
@@ -181,9 +203,9 @@ mod tests {
         let mk_args = |words: &[&str]| Args::from_list(ArgList::from_slices_in(words, alloc));
 
         let mut rec = ReplayRecorder::new(FixedLogBuf::<2048>::new(), 73, [0x42; 32]).expect("rec");
-        let _ = rec.record(&BoundaryEvent::ClockTick { mono_ns: 1_000 }).expect("ev0");
-        let _ = rec.record(&BoundaryEvent::PanicMarker { site_hash: [0x99; 32], msg: "bug73" }).expect("ev1");
-        let _ = rec.seal().expect("seal");
+        rec.record(&BoundaryEvent::ClockTick { mono_ns: 1_000 }).expect("ev0");
+        rec.record(&BoundaryEvent::PanicMarker { site_hash: [0x99; 32], msg: "bug73" }).expect("ev1");
+        rec.seal().expect("seal");
         let buf = rec.into_sink();
 
         let trace_path = Path::new("crash.bzrl").expect("path");
@@ -210,5 +232,38 @@ mod tests {
         assert!(inspect_str.contains("bug73"));
         bstd::tab::read(inspect_str.as_bytes(), bstd::tab::Limits::SHIPPED, erased.handle())
             .expect("inspect table parses as blaze-tab");
+    }
+
+    #[test]
+    fn invalid_ranges_and_incomplete_traces_produce_no_output() {
+        let io = Io::simulated(SimWorld::new(74, Limits::USUAL));
+        let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("context");
+        let fs = io.need_fs().expect("fs");
+        let out = io.need_out().expect("stdout");
+        let heap = blaze_own::testing::heap();
+        let invoke = |words: &[&str]| {
+            let args = Args::from_list(ArgList::from_slices_in(words, heap.shared()));
+            run(&cx, &args, &fs, &out, heap)
+        };
+        let path = Path::new("trace").expect("path");
+        let mut rec = ReplayRecorder::new(FixedLogBuf::<512>::new(), 74, [0; 32]).expect("rec");
+        rec.record(&BoundaryEvent::ClockTick { mono_ns: 1 }).expect("tick");
+        rec.seal().expect("seal");
+        let buf = rec.into_sink();
+        let bytes = buf.as_slice();
+        fs.root().publish(&cx, &path, Content::bytes(bytes), Durable::No).expect("trace");
+        assert!(matches!(
+            invoke(&["blaze", "replay", "trace", "--inspect", "--from", "2", "--to", "1"]),
+            Err(CliError::Usage(_))
+        ));
+        for prefix in [
+            bytes.get(..HEADER_LEN - 1).expect("partial header"),
+            bytes.get(..HEADER_LEN + 1).expect("partial record"),
+            bytes.split_last().expect("sealed trace").1,
+        ] {
+            fs.root().publish(&cx, &path, Content::bytes(prefix), Durable::No).expect("prefix");
+            assert!(matches!(invoke(&["blaze", "replay", "trace"]), Err(CliError::UsageText(_))));
+        }
+        assert!(io.script(|host| host.out.is_empty()).expect("stdout"));
     }
 }

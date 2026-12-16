@@ -306,24 +306,25 @@ pub(crate) struct ServerUrl<'a> {
     base: Guarded<'a, CapString>,
     scheme: ServerScheme,
     is_ip_host: bool,
+    loopback: bool,
 }
 
 impl<'a> ServerUrl<'a> {
     pub(crate) fn parse_in(raw: &str, alloc: Alloc<'a>) -> Result<Self, DeployError> {
         let trimmed = raw.trim().trim_end_matches('/');
-        if trimmed.is_empty() {
+        if !trimmed.is_ascii() || trimmed.contains(['?', '#', '%']) {
             return Err(DeployError::InvalidServerUrl {
-                url: owned_heap(raw),
-                why: "deploy server URL cannot be empty",
+                url: owned_heap("<redacted>"),
+                why: "expected an ASCII base URL without query, fragment or encoded components",
             });
         }
         let parsed = Url::parse(trimmed).map_err(|_| DeployError::InvalidServerUrl {
-            url: owned_heap(raw),
+            url: owned_heap("<redacted>"),
             why: "not a valid URL (expected `http://host[:port]` or `https://host[:port]`)",
         })?;
         let Some(origin) = parsed.origin() else {
             return Err(DeployError::InvalidServerUrl {
-                url: owned_heap(raw),
+                url: owned_heap("<redacted>"),
                 why: "deploy server URL must include a host origin",
             });
         };
@@ -332,16 +333,26 @@ impl<'a> ServerUrl<'a> {
             "https" => ServerScheme::Https,
             _ => {
                 return Err(DeployError::InvalidServerUrl {
-                    url: owned_heap(raw),
+                    url: owned_heap("<redacted>"),
                     why: "deploy server URL scheme must be `http` or `https`",
                 });
             }
         };
-        let is_ip_host = origin.at().socket_addr().is_some();
+        if parsed.target().split('/').any(|part| matches!(part, "." | ".."))
+            || parsed.target().contains("//") || origin.at().port() == 0
+        {
+            return Err(DeployError::InvalidServerUrl {
+                url: owned_heap("<redacted>"),
+                why: "invalid deploy base path or port",
+            });
+        }
+        let socket = origin.at().socket_addr();
         Ok(Self {
             base: with alloc = alloc { guard(CapString::from_str(trimmed), alloc) },
             scheme,
-            is_ip_host,
+            is_ip_host: socket.is_some(),
+            loopback: socket.is_some_and(|addr| addr.ip().is_loopback())
+                || origin.at().host().eq_ignore_ascii_case("localhost"),
         })
     }
 
@@ -379,16 +390,15 @@ impl<'a> DeployToken<'a> {
     /// Validates `raw` as an HTTP Bearer token (non-empty, visible ASCII without whitespace or
     /// control characters so HTTP header injection is impossible).
     pub(crate) fn parse_in(raw: &str, alloc: Alloc<'a>) -> Result<Self, DeployError> {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
+        if raw.is_empty() {
             return Err(DeployError::InvalidToken { why: "deploy auth token cannot be empty" });
         }
-        if trimmed.bytes().any(|b| b <= 0x20 || b >= 0x7f) {
+        if raw.bytes().any(|b| b <= 0x20 || b >= 0x7f) {
             return Err(DeployError::InvalidToken {
                 why: "deploy auth token must contain only visible ASCII characters (no whitespace or control bytes)",
             });
         }
-        let inner = with alloc = alloc { guard(CapString::from_str(trimmed), alloc) };
+        let inner = with alloc = alloc { guard(CapString::from_str(raw), alloc) };
         Ok(Self { inner })
     }
 
@@ -453,7 +463,6 @@ pub enum DeployError {
     Fs(FsError),
     Path(PathError),
     NoNet,
-    #[cfg_attr(feature = "fetch", allow(dead_code, reason = "constructed when built without the `fetch` feature"))]
     UnsupportedTransport { url: std::string::String, why: &'static str },
     NetworkTimeout { endpoint: DeployEndpoint, waited: Duration },
     Network { endpoint: DeployEndpoint, detail: std::string::String },
@@ -561,7 +570,8 @@ pub(crate) fn is_valid_relative_posix_path(rel_path: &str) -> bool {
     if rel_path.is_empty()
         || rel_path.starts_with('/')
         || rel_path.ends_with('/')
-        || rel_path.contains('\\')
+        || rel_path.contains(['\\', ':'])
+        || rel_path.chars().any(char::is_control)
     {
         return false;
     }
@@ -802,33 +812,30 @@ pub(crate) fn plan_upload_delta<'a, 's, 'data>(
     missing: &[FileDigest],
     alloc: Alloc<'a>,
 ) -> Result<UploadPlan<'a, 's, 'data>, DeployError> {
-    // Verify every digest the server requested actually exists in our snapshot.
+    // One ordered index tracks both requested digests and which ones we found.
+    let mut requested = blaze_own::BTreeMap::new_in(alloc);
     for &digest in missing {
-        if snapshot.find_by_digest(digest).is_none() {
-            return Err(DeployError::Protocol {
-                endpoint: DeployEndpoint::Negotiate,
-                detail: std::format!(
-                    "server requested unknown blob digest `{digest}` not present in local snapshot"
-                ),
-            });
+        requested.insert(digest, false);
+    }
+    let mut unique_blobs = with alloc = alloc { Scratch::with_capacity(requested.len()) };
+    let mut synced_files = 0;
+    let mut synced_bytes = 0u64;
+    for file in snapshot.files.iter() {
+        if let Some(found) = requested.get_mut(&file.digest) {
+            synced_files += 1;
+            if !*found {
+                *found = true;
+                synced_bytes += file.size;
+                with alloc = alloc { unique_blobs.push(file); }
+            }
         }
     }
-
-    let mut unique_blobs: crate::guarded::Scratch<'_, &SnapshotFile<'_>> =
-        with alloc = alloc { crate::guarded::Scratch::new() };
-    let mut synced_files: usize = 0;
-    let mut synced_bytes: u64 = 0;
-
-    // Walk snapshot in deterministic sorted order; count every snapshot file whose digest is missing,
-    // while adding each distinct missing blob at most once.
-    for file in snapshot.files.iter() {
-        if !missing.contains(&file.digest) {
-            continue;
-        }
-        synced_files += 1;
-        if !unique_blobs.iter().any(|existing| (*existing).digest == file.digest) {
-            synced_bytes = synced_bytes.saturating_add(file.size);
-            with alloc = alloc { unique_blobs.push(file); }
+    for (digest, found) in requested.iter() {
+        if !*found {
+            return Err(DeployError::Protocol {
+                endpoint: DeployEndpoint::Negotiate,
+                detail: std::format!("server requested unknown blob digest `{digest}`"),
+            });
         }
     }
 
@@ -979,8 +986,66 @@ fn extract_error_reason(body: &[u8], alloc: Alloc<'_>) -> std::string::String {
     }
     match core::str::from_utf8(body) {
         Ok(text) if !text.trim().is_empty() => owned_heap(text.trim()),
-        _ => owned_heap("server returned empty or non-UTF-8 error body"),
+        Ok(_) | Err(_) => owned_heap("server returned empty or non-UTF-8 error body"),
     }
+}
+
+fn response_string<'a>(
+    map: &bstd::data::Map<Alloc<'_>>,
+    key: &str,
+    endpoint: DeployEndpoint,
+    alloc: Alloc<'a>,
+) -> Result<Guarded<'a, CapString>, DeployError> {
+    let text = map.get(key).and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty() && !s.chars().any(char::is_control))
+        .ok_or_else(|| DeployError::Protocol {
+            endpoint,
+            detail: std::format!("missing or invalid response string `{key}`"),
+        })?;
+    if key == "code_hash" && (!matches!(text.len(), 16 | 32 | 64)
+        || !text.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err(DeployError::Protocol {
+            endpoint,
+            detail: owned_heap("invalid hexadecimal code hash"),
+        });
+    }
+    if matches!(key, "url" | "direct_url") {
+        let url = Url::parse(text).map_err(|_| DeployError::Protocol {
+            endpoint,
+            detail: std::format!("invalid response URL `{key}`"),
+        })?;
+        if url.origin().is_none() || !matches!(url.scheme().as_str(), "http" | "https") {
+            return Err(DeployError::Protocol {
+                endpoint,
+                detail: std::format!("expected HTTP(S) URL in `{key}`"),
+            });
+        }
+    }
+    Ok(with alloc = alloc { guard(CapString::from_str(text), alloc) })
+}
+
+fn response_count(
+    map: &bstd::data::Map<Alloc<'_>>,
+    key: &str,
+    endpoint: DeployEndpoint,
+) -> Result<u64, DeployError> {
+    map.get(key).and_then(Value::as_u64).ok_or_else(|| DeployError::Protocol {
+        endpoint,
+        detail: std::format!("missing or invalid unsigned response count `{key}`"),
+    })
+}
+
+fn check_success(map: &bstd::data::Map<Alloc<'_>>, endpoint: DeployEndpoint) -> Result<(), DeployError> {
+    if map.get("ok").is_some_and(|v| v.as_bool() != Some(true))
+        || map.get("error").is_some_and(|v| !v.is_null())
+    {
+        return Err(DeployError::Protocol {
+            endpoint,
+            detail: owned_heap("server reported failure in HTTP success response"),
+        });
+    }
+    Ok(())
 }
 
 /// Decodes Step 1 response: `{"missing": ["<64-hex>", ...]}`.
@@ -1004,6 +1069,13 @@ pub(crate) fn decode_negotiate_response_in<'a>(
             detail: owned_heap("negotiate response missing required `missing` array"),
         });
     };
+    check_success(map, DeployEndpoint::Negotiate)?;
+    if items.len() > MAX_DEPLOY_FILES {
+        return Err(DeployError::Protocol {
+            endpoint: DeployEndpoint::Negotiate,
+            detail: owned_heap("missing digest count exceeds snapshot limit"),
+        });
+    }
     let mut out = with alloc = alloc { Scratch::with_capacity(items.len()) };
     for (idx, item) in items.iter().enumerate() {
         let Value::Text(hex) = item else {
@@ -1028,6 +1100,15 @@ pub(crate) fn decode_upload_response(
     body: &[u8],
     alloc: Alloc<'_>,
 ) -> Result<(), DeployError> {
+    decode_upload_receipt(app, status, body, alloc).map(|_| ())
+}
+
+fn decode_upload_receipt(
+    app: &AppName,
+    status: u16,
+    body: &[u8],
+    alloc: Alloc<'_>,
+) -> Result<Option<u64>, DeployError> {
     if status != 200 {
         return Err(DeployError::ServerRefused {
             endpoint: DeployEndpoint::Upload,
@@ -1046,15 +1127,18 @@ pub(crate) fn decode_upload_response(
             detail: owned_heap("expected JSON object in upload response"),
         });
     };
-    match map.get("ok") {
-        Some(Value::Bool(true)) => Ok(()),
-        Some(Value::Bool(false)) => Err(DeployError::ServerRefused {
+    match map.get("ok").and_then(Value::as_bool) {
+        Some(true) => {
+            check_success(map, DeployEndpoint::Upload)?;
+            map.get("stored").map(|_| response_count(map, "stored", DeployEndpoint::Upload)).transpose()
+        }
+        Some(false) => Err(DeployError::ServerRefused {
             endpoint: DeployEndpoint::Upload,
             status,
             app: app.clone(),
             reason: extract_error_reason(body, alloc),
         }),
-        _ => Err(DeployError::Protocol {
+        None => Err(DeployError::Protocol {
             endpoint: DeployEndpoint::Upload,
             detail: owned_heap("upload response missing required boolean `ok` field"),
         }),
@@ -1080,81 +1164,36 @@ pub(crate) fn decode_build_response_in<'a>(
     body: &[u8],
     alloc: Alloc<'a>,
 ) -> Result<BuildResponse<'a>, DeployError> {
-    let parsed = read_json_in(body, JsonLimits::SHIPPED, alloc);
-    let val = match parsed {
-        Ok(val) => val,
-        Err(err) => {
-            if status != 200 {
-                return Err(DeployError::BuildRefused {
-                    app: expected_app.clone(),
-                    status,
-                    reason: extract_error_reason(body, alloc),
-                });
-            }
-            return Err(DeployError::Protocol {
-                endpoint: DeployEndpoint::Build,
-                detail: std::format!("invalid JSON in build response: {err}"),
-            });
-        }
-    };
-    let Value::Map(ref map) = val else {
-        if status != 200 {
-            return Err(DeployError::BuildRefused {
-                app: expected_app.clone(),
-                status,
-                reason: extract_error_reason(body, alloc),
-            });
-        }
-        return Err(DeployError::Protocol {
-            endpoint: DeployEndpoint::Build,
-            detail: owned_heap("expected JSON object in build response"),
-        });
-    };
-
-    let ok = match map.get("ok") {
-        Some(Value::Bool(b)) => *b,
-        _ if status != 200 => false,
-        _ => {
-            return Err(DeployError::Protocol {
-                endpoint: DeployEndpoint::Build,
-                detail: owned_heap("build response missing required boolean `ok` field"),
-            });
-        }
-    };
-
-    if status != 200 || !ok {
-        let reason = extract_error_reason(body, alloc);
+    if status != 200 {
         return Err(DeployError::BuildRefused {
             app: expected_app.clone(),
             status,
-            reason,
+            reason: extract_error_reason(body, alloc),
         });
     }
-
-    let req_str = |key: &str| -> Result<Guarded<'a, CapString>, DeployError> {
-        match map.get(key) {
-            Some(Value::Text(s)) if !s.as_str().is_empty() => {
-                Ok(with alloc = alloc { guard(CapString::from_str(s.as_str()), alloc) })
-            }
-            _ => Err(DeployError::Protocol {
-                endpoint: DeployEndpoint::Build,
-                detail: std::format!("build response missing required non-empty string `{key}`"),
-            }),
-        }
-    };
-    let req_u64 = |key: &str| -> Result<u64, DeployError> {
-        match map.get(key) {
-            Some(Value::Int(n)) => n.as_u64().ok_or_else(|| DeployError::Protocol {
-                endpoint: DeployEndpoint::Build,
-                detail: std::format!("build response field `{key}` must be a non-negative integer"),
-            }),
-            _ => Err(DeployError::Protocol {
-                endpoint: DeployEndpoint::Build,
-                detail: std::format!("build response missing required integer `{key}`"),
-            }),
-        }
-    };
-
+    let endpoint = DeployEndpoint::Build;
+    let val = read_json_in(body, JsonLimits::SHIPPED, alloc).map_err(|err| DeployError::Protocol {
+        endpoint,
+        detail: std::format!("invalid JSON in build response: {err}"),
+    })?;
+    let map = val.as_map().ok_or_else(|| DeployError::Protocol {
+        endpoint,
+        detail: owned_heap("expected JSON object in build response"),
+    })?;
+    let ok = map.get("ok").and_then(Value::as_bool).ok_or_else(|| DeployError::Protocol {
+        endpoint,
+        detail: owned_heap("build response missing required boolean `ok` field"),
+    })?;
+    if !ok {
+        return Err(DeployError::BuildRefused {
+            app: expected_app.clone(),
+            status,
+            reason: extract_error_reason(body, alloc),
+        });
+    }
+    check_success(map, endpoint)?;
+    let req_str = |key: &str| response_string(map, key, endpoint, alloc);
+    let req_u64 = |key: &str| response_count(map, key, endpoint);
     let app = req_str("app")?;
     if app.as_str() != expected_app.as_str() {
         return Err(DeployError::Protocol {
@@ -1168,10 +1207,17 @@ pub(crate) fn decode_build_response_in<'a>(
     }
     let url = req_str("url")?;
     let code_digest = req_str("code_digest")?;
+    FileDigest::from_lower_hex(code_digest.as_str()).map_err(|err| DeployError::Protocol {
+        endpoint,
+        detail: std::format!("invalid code digest: {err}"),
+    })?;
     let generation = req_u64("generation")?;
     let migrated_instances = req_u64("migrated_instances")?;
-    let exec_mode = if map.get("exec_mode").is_some() { Some(req_str("exec_mode")?) } else { None };
-    let direct_url = if map.get("direct_url").is_some() { Some(req_str("direct_url")?) } else { None };
+    let optional_str = |key: &str| {
+        map.get(key).filter(|value| !value.is_null()).map(|_| req_str(key)).transpose()
+    };
+    let exec_mode = optional_str("exec_mode")?;
+    let direct_url = optional_str("direct_url")?;
 
     Ok(BuildResponse { app, url, exec_mode, direct_url, code_digest, generation, migrated_instances })
 }
@@ -1284,7 +1330,13 @@ impl<'a, 's, 'data> DeployProtocol<'a, 's, 'data> {
                 }
             }
             ProtocolPhase::AwaitingUpload => {
-                decode_upload_response(&self.app, status, body, self.alloc)?;
+                let stored = decode_upload_receipt(&self.app, status, body, self.alloc)?;
+                if stored.is_some_and(|n| usize::try_from(n) != Ok(self.uploaded_blobs)) {
+                    return Err(DeployError::Protocol {
+                        endpoint: DeployEndpoint::Upload,
+                        detail: std::format!("stored count differs from {} uploaded blobs", self.uploaded_blobs),
+                    });
+                }
                 let build_body = encode_build_request_in(&self.app, &self.domain, self.snapshot, self.alloc)?;
                 self.phase = ProtocolPhase::AwaitingBuild;
                 Ok(DeployStep::Post { endpoint: DeployEndpoint::Build, body: build_body })
@@ -1332,7 +1384,7 @@ pub(crate) fn format_bytes_human_in<'a>(bytes: u64, alloc: Alloc<'a>) -> Guarded
         let tenths = (bytes * 10 + (MIB / 2)) / MIB;
         format_scratch(alloc, format_args!("{}.{} MiB", tenths / 10, tenths % 10))
     } else {
-        let tenths = (bytes * 10 + (GIB / 2)) / GIB;
+        let tenths = (bytes / GIB) * 10 + ((bytes % GIB) * 10 + GIB / 2) / GIB;
         format_scratch(alloc, format_args!("{}.{} GiB", tenths / 10, tenths % 10))
     }
 }
@@ -1442,17 +1494,8 @@ pub(crate) fn decode_binary_deploy_response_in<'a>(
             detail: owned_heap("expected JSON object in /v1/deploy response"),
         });
     };
-    let req_str = |key: &str| -> Result<Guarded<'a, CapString>, DeployError> {
-        match map.get(key) {
-            Some(Value::Text(s)) if !s.as_str().is_empty() => {
-                Ok(with alloc = alloc { guard(CapString::from_str(s.as_str()), alloc) })
-            }
-            _ => Err(DeployError::Protocol {
-                endpoint: DeployEndpoint::V1Deploy,
-                detail: std::format!("/v1/deploy response missing required non-empty string `{key}`"),
-            }),
-        }
-    };
+    check_success(map, DeployEndpoint::V1Deploy)?;
+    let req_str = |key: &str| response_string(map, key, DeployEndpoint::V1Deploy, alloc);
     let service = req_str("service")?;
     if service.as_str() != expected_app.as_str() {
         return Err(DeployError::Protocol {
@@ -1472,18 +1515,7 @@ pub(crate) fn decode_binary_deploy_response_in<'a>(
     };
     let addr = req_str("addr")?;
     let code_hash = req_str("code_hash")?;
-    let epoch = match map.get("epoch") {
-        Some(Value::Int(n)) => n.as_u64().ok_or_else(|| DeployError::Protocol {
-            endpoint: DeployEndpoint::V1Deploy,
-            detail: owned_heap("/v1/deploy response field `epoch` must be a non-negative integer"),
-        })?,
-        _ => {
-            return Err(DeployError::Protocol {
-                endpoint: DeployEndpoint::V1Deploy,
-                detail: owned_heap("/v1/deploy response missing required integer `epoch`"),
-            });
-        }
-    };
+    let epoch = response_count(map, "epoch", DeployEndpoint::V1Deploy)?;
     Ok(BinaryDeployResponse { service, reloaded: *reloaded, addr, code_hash, epoch })
 }
 
@@ -1573,17 +1605,8 @@ pub(crate) fn decode_rollback_response_in<'a>(
             detail: owned_heap("/v1/rollback response missing `rolled_back: true`"),
         });
     };
-    let req_str = |key: &str| -> Result<Guarded<'a, CapString>, DeployError> {
-        match map.get(key) {
-            Some(Value::Text(s)) if !s.as_str().is_empty() => {
-                Ok(with alloc = alloc { guard(CapString::from_str(s.as_str()), alloc) })
-            }
-            _ => Err(DeployError::Protocol {
-                endpoint: DeployEndpoint::V1Rollback,
-                detail: std::format!("/v1/rollback response missing required non-empty string `{key}`"),
-            }),
-        }
-    };
+    check_success(map, DeployEndpoint::V1Rollback)?;
+    let req_str = |key: &str| response_string(map, key, DeployEndpoint::V1Rollback, alloc);
     let service = req_str("service")?;
     if service.as_str() != expected_app.as_str() {
         return Err(DeployError::Protocol {
@@ -1596,18 +1619,7 @@ pub(crate) fn decode_rollback_response_in<'a>(
         });
     }
     let code_hash = req_str("code_hash")?;
-    let epoch = match map.get("epoch") {
-        Some(Value::Int(n)) => n.as_u64().ok_or_else(|| DeployError::Protocol {
-            endpoint: DeployEndpoint::V1Rollback,
-            detail: owned_heap("/v1/rollback response field `epoch` must be a non-negative integer"),
-        })?,
-        _ => {
-            return Err(DeployError::Protocol {
-                endpoint: DeployEndpoint::V1Rollback,
-                detail: owned_heap("/v1/rollback response missing required integer `epoch`"),
-            });
-        }
-    };
+    let epoch = response_count(map, "epoch", DeployEndpoint::V1Rollback)?;
     Ok(RollbackResponse { service, code_hash, epoch })
 }
 
@@ -1675,6 +1687,7 @@ pub(crate) fn decode_services_response_in<'a>(
             detail: owned_heap("expected JSON object in /v1/services response"),
         });
     };
+    check_success(map, DeployEndpoint::V1Services)?;
     let Some(Value::List(items)) = map.get("services") else {
         return Err(DeployError::Protocol {
             endpoint: DeployEndpoint::V1Services,
@@ -1689,29 +1702,8 @@ pub(crate) fn decode_services_response_in<'a>(
                 detail: std::format!("/v1/services `services[{idx}]` must be a JSON object"),
             });
         };
-        let req_str = |key: &str| -> Result<Guarded<'a, CapString>, DeployError> {
-            match smap.get(key) {
-                Some(Value::Text(s)) if !s.as_str().is_empty() => {
-                    Ok(with alloc = alloc { guard(CapString::from_str(s.as_str()), alloc) })
-                }
-                _ => Err(DeployError::Protocol {
-                    endpoint: DeployEndpoint::V1Services,
-                    detail: std::format!("/v1/services `services[{idx}]` missing string `{key}`"),
-                }),
-            }
-        };
-        let req_u64 = |key: &str| -> Result<u64, DeployError> {
-            match smap.get(key) {
-                Some(Value::Int(n)) => n.as_u64().ok_or_else(|| DeployError::Protocol {
-                    endpoint: DeployEndpoint::V1Services,
-                    detail: std::format!("/v1/services `services[{idx}].{key}` must be a non-negative integer"),
-                }),
-                _ => Err(DeployError::Protocol {
-                    endpoint: DeployEndpoint::V1Services,
-                    detail: std::format!("/v1/services `services[{idx}]` missing integer `{key}`"),
-                }),
-            }
-        };
+        let req_str = |key: &str| response_string(smap, key, DeployEndpoint::V1Services, alloc);
+        let req_u64 = |key: &str| response_count(smap, key, DeployEndpoint::V1Services);
         let entry = ServiceStatusEntry {
             name: req_str("name")?,
             addr: req_str("addr")?,
@@ -1721,25 +1713,21 @@ pub(crate) fn decode_services_response_in<'a>(
         };
         with alloc = alloc { services.push(entry); }
     }
-    let stats = match map.get("stats") {
-        Some(Value::Map(st)) => {
-            let get_u64 = |k: &str| match st.get(k) {
-                Some(Value::Int(n)) => n.as_u64(),
-                _ => None,
-            };
-            match (
-                get_u64("turns"),
-                get_u64("turn_p50_us"),
-                get_u64("turn_p99_us"),
-                get_u64("missed_50ms_deadlines"),
-            ) {
-                (Some(turns), Some(turn_p50_us), Some(turn_p99_us), Some(missed_50ms_deadlines)) => {
-                    Some(RuntimeStatusStats { turns, turn_p50_us, turn_p99_us, missed_50ms_deadlines })
-                }
-                _ => None,
-            }
-        }
-        _ => None,
+    services.sort_unstable_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
+    let stats = if let Some(value) = map.get("stats").filter(|value| !value.is_null()) {
+        let endpoint = DeployEndpoint::V1Services;
+        let st = value.as_map().ok_or_else(|| DeployError::Protocol {
+            endpoint,
+            detail: owned_heap("expected JSON object for service stats"),
+        })?;
+        Some(RuntimeStatusStats {
+            turns: response_count(st, "turns", endpoint)?,
+            turn_p50_us: response_count(st, "turn_p50_us", endpoint)?,
+            turn_p99_us: response_count(st, "turn_p99_us", endpoint)?,
+            missed_50ms_deadlines: response_count(st, "missed_50ms_deadlines", endpoint)?,
+        })
+    } else {
+        None
     };
     Ok(ServicesStatusResponse { services, stats })
 }
@@ -1828,39 +1816,40 @@ fn read_file_bounded<'a>(
     rel: &Path,
     alloc: Alloc<'a>,
 ) -> Result<Scratch<'a, u8>, DeployError> {
-    let file = dir.open_read(cx, rel).map_err(DeployError::Fs)?;
-    let len_u64 = file.len(cx).map_err(DeployError::Fs)?;
-    if len_u64 > MAX_DEPLOY_FILE_BYTES {
+    let before = dir.stat(cx, rel).map_err(DeployError::Fs)?
+        .ok_or_else(|| DeployError::WalkLimit { why: std::format!("{} disappeared", rel.as_str()) })?;
+    if before.len > MAX_DEPLOY_FILE_BYTES {
         return Err(DeployError::FileTooLarge {
             path: owned_heap(rel.as_str()),
-            size: len_u64,
+            size: before.len,
             max: MAX_DEPLOY_FILE_BYTES,
         });
     }
-    let len = usize::try_from(len_u64).unwrap_or(usize::MAX);
-    let mut buf = with alloc = alloc {
-        let mut buf = Scratch::with_capacity(len);
-        buf.resize(len, 0u8);
-        buf
-    };
-    let mut filled = 0usize;
-    while filled < len {
-        let off = u64::try_from(filled).unwrap_or(u64::MAX);
-        let Some(dst) = buf.as_mut_slice().get_mut(filled..) else {
-            break;
-        };
-        let n = file.read_into(dst, off).wait(cx).map_err(DeployError::Fs)?;
-        if n == 0 {
-            break;
-        }
-        filled += n;
-    }
-    if filled != len {
-        return Err(DeployError::WalkLimit {
-            why: std::format!("{} changed while reading ({filled} of {len} bytes)", rel.as_str()),
+    // The confined reader reserves one extra byte to detect a file that grew.
+    // Keep that probe outside the accepted payload size.
+    let capacity = usize::try_from(MAX_DEPLOY_FILE_BYTES + 1)
+        .map_err(|_| DeployError::Usage("file limit exceeds address space"))?;
+    let scratch = Frame::with_reserve(capacity, Tag::Other).map_err(|err| DeployError::WalkLimit {
+        why: std::format!("cannot reserve file buffer: {err}"),
+    })?;
+    let mut bytes = Bytes::new_in(&scratch, "deploy source file");
+    let read = dir.read_all_confined(cx, rel, &mut bytes).map_err(DeployError::Fs)?;
+    let size = u64::try_from(read).map_err(|_| DeployError::Usage("file size exceeds u64"))?;
+    if size > MAX_DEPLOY_FILE_BYTES {
+        return Err(DeployError::FileTooLarge {
+            path: owned_heap(rel.as_str()),
+            size,
+            max: MAX_DEPLOY_FILE_BYTES,
         });
     }
-    Ok(buf)
+    if read != bytes.len() || size != before.len
+        || dir.stat(cx, rel).map_err(DeployError::Fs)? != Some(before)
+    {
+        return Err(DeployError::WalkLimit {
+            why: std::format!("{} changed while reading", rel.as_str()),
+        });
+    }
+    Ok(with alloc = alloc { copy_bytes(bytes.as_slice()) })
 }
 
 /// Walks the project directory deterministically using bounded `Dir::walk` and builds a
@@ -1893,6 +1882,9 @@ fn read_project_snapshot<'a>(
                 }
                 EntryKind::File => {
                     let path = entries.path(i).map_err(DeployError::Path)?;
+                    if !is_root && !is_valid_relative_posix_path(path.as_str()) {
+                        return Err(DeployError::InvalidSnapshotPath { path: owned_heap(path.as_str()) });
+                    }
                     if !should_include_path(path.as_str()) {
                         continue;
                     }
@@ -1911,10 +1903,14 @@ fn read_project_snapshot<'a>(
                     }
                     with alloc = alloc { paths.push(path); }
                 }
-                EntryKind::Link
-                | EntryKind::Other
-                | EntryKind::Gone
-                | EntryKind::Unknown => {}
+                EntryKind::Link | EntryKind::Other | EntryKind::Gone | EntryKind::Unknown => {
+                    if !is_root || matches!(name, "Cargo.toml" | "Cargo.lock" | "build.rs" | "src" | "crates") {
+                        let path = entries.path(i).map_err(DeployError::Path)?;
+                        return Err(DeployError::WalkLimit {
+                            why: std::format!("{} is not a stable regular file or directory", path.as_str()),
+                        });
+                    }
+                }
             }
         }
         Ok(())
@@ -1956,7 +1952,7 @@ fn read_project_snapshot<'a>(
                     "both src/main.rs and src/main.bl exist; pass one file or add Cargo.toml",
                 ));
             }
-            _ => {}
+            (true, false) | (false, true) => {}
         }
     }
     Ok(snapshot)
@@ -1986,6 +1982,9 @@ fn read_target<'a, 'p>(
         if !dir.stat(cx, &path).map_err(DeployError::Fs)?.is_some_and(|meta| meta.dir) {
             let bytes = read_file_bounded(cx, &dir, &path, alloc)?;
             if ext == "ixa64" {
+                if bytes.is_empty() {
+                    return Err(DeployError::Usage("cannot deploy an empty .ixa64 binary"));
+                }
                 let digest = FileDigest::hash_bytes(bytes.as_slice());
                 return Ok(DeployTarget::Binary { bytes, digest, fallback_name: stem });
             }
@@ -2018,15 +2017,13 @@ fn infer_rollback_app(
     let (parent, leaf) = target.rsplit_once('/').unwrap_or((".", target));
     if let Some((stem, "rs" | "bl" | "ixa64")) = leaf.rsplit_once('.') {
         let parent = if parent.is_empty() { "/" } else { parent };
-        if let Ok(dir) = open_project_dir(cx, fs, Some(parent), frame) {
-            if let Ok(path) = Path::new(leaf) {
-                if matches!(dir.stat(cx, &path), Ok(Some(meta)) if !meta.dir) {
-                    return AppName::parse_normalized(stem).map_err(|err| DeployError::InvalidAppName {
-                        raw: owned_heap(stem),
-                        err,
-                    });
-                }
-            }
+        let dir = open_project_dir(cx, fs, Some(parent), frame)?;
+        let path = Path::new(leaf).map_err(DeployError::Path)?;
+        if matches!(dir.stat(cx, &path).map_err(DeployError::Fs)?, Some(meta) if !meta.dir) {
+            return AppName::parse_normalized(stem).map_err(|err| DeployError::InvalidAppName {
+                raw: owned_heap(stem),
+                err,
+            });
         }
     }
     let dir = open_project_dir(cx, fs, path_arg, frame)?;
@@ -2087,8 +2084,14 @@ impl<'a, 'data> DeployTransport<'a, 'data> {
         heap: &'static blaze_own::Heap,
     ) -> Result<Self, DeployError> {
         // Choose transport ONCE up front from stated facts (rule 3).
+        let net = net.ok_or(DeployError::NoNet)?;
+        if token.is_some() && server.scheme() == ServerScheme::Http && !server.loopback {
+            return Err(DeployError::UnsupportedTransport {
+                url: owned_heap("<redacted>"),
+                why: "bearer authentication requires HTTPS outside loopback",
+            });
+        }
         if server.scheme() == ServerScheme::Http && server.is_ip_host() {
-            let net = net.ok_or(DeployError::NoNet)?;
             let http = Http::over(net, clock, &Roots::none(), DEPLOY_WIRE);
             return Ok(DeployTransport::BstdHttp { cx, http, server, token });
         }
@@ -2131,9 +2134,9 @@ impl<'a, 'data> DeployTransport<'a, 'data> {
 
         #[cfg(not(feature = "fetch"))]
         {
-            let _ = (cx, net, clock, token, heap);
+            let _heap = heap;
             Err(DeployError::UnsupportedTransport {
-                url: owned_heap(server.as_str()),
+                url: owned_heap("<redacted>"),
                 why: "HTTPS or DNS-hostname deploy targets require `blaze-cli` built with the `fetch` feature; use an `http://<ip>:<port>` URL or rebuild with `fetch`",
             })
         }
@@ -2168,7 +2171,7 @@ impl<'a, 'data> DeployTransport<'a, 'data> {
             DeployTransport::BstdHttp { cx, http, server, token } => {
                 let url_str = server.path_url_in(path_and_query, alloc);
                 let url = Url::parse(url_str.0.as_str()).map_err(|_| DeployError::InvalidServerUrl {
-                    url: owned_heap(url_str.0.as_str()),
+                    url: owned_heap("<redacted>"),
                     why: "could not form endpoint URL",
                 })?;
                 let accept = HttpHeader::new("accept", "application/json").map_err(|err| {
@@ -2228,14 +2231,24 @@ impl<'a, 'data> DeployTransport<'a, 'data> {
                     body,
                     range: None,
                 };
-                let scratch = Frame::with_reserve(MAX_RESPONSE_BYTES.min(4 << 20), Tag::Other).map_err(|err| {
+                let scratch = Frame::with_reserve(MAX_RESPONSE_BYTES, Tag::Other).map_err(|err| {
                     DeployError::Network {
                         endpoint,
                         detail: std::format!("failed to reserve HTTP response frame: {err}"),
                     }
                 })?;
-                let mut resp_bytes = Bytes::new_in(&scratch, "blaze deploy HTTP response");
+                let mut resp_bytes = Bytes::with_capacity_in(&scratch, "blaze deploy HTTP response", MAX_RESPONSE_BYTES)
+                    .map_err(|err| DeployError::Network {
+                        endpoint,
+                        detail: std::format!("cannot allocate response body: {err}"),
+                    })?;
                 let response = http.request(cx, &req, &mut resp_bytes).map_err(|err| map_bstd_http_err(endpoint, err))?;
+                if response.body != resp_bytes.len() || response.hops != 0 || response.range.is_some() {
+                    return Err(DeployError::Protocol {
+                        endpoint,
+                        detail: owned_heap("incomplete or redirected deploy response"),
+                    });
+                }
                 let out = with alloc = alloc { copy_bytes(resp_bytes.as_slice()) };
                 Ok(HttpReply { status: response.status, body: out })
             }
@@ -2296,13 +2309,20 @@ impl<'a, 'data> DeployTransport<'a, 'data> {
                             Kind::NoAnswer { .. } | Kind::Stalled { .. } => {
                                 Err(DeployError::NetworkTimeout { endpoint, waited: DEPLOY_REQUEST_WAIT })
                             }
-                            _ => Err(DeployError::Network {
+                            Kind::Url(_) | Kind::Header(_) | Kind::NotHttps
+                            | Kind::Downgraded { .. } | Kind::Redirects { .. }
+                            | Kind::RedirectsNowhere { .. } | Kind::TooBig { .. }
+                            | Kind::Io { .. } | Kind::Gzip(_) | Kind::InUse => Err(DeployError::Network {
                                 endpoint,
                                 detail: std::format!("{err}"),
                             }),
                         },
                     },
-                    Ok(_) => Err(DeployError::Network {
+                    Ok(Some(_)) => Err(DeployError::Protocol {
+                        endpoint,
+                        detail: owned_heap("HTTP driver returned a mismatched request key"),
+                    }),
+                    Ok(None) => Err(DeployError::Network {
                         endpoint,
                         detail: owned_heap("HTTP driver channel closed without response"),
                     }),
@@ -2322,7 +2342,12 @@ fn map_bstd_http_err(endpoint: DeployEndpoint, err: HttpError) -> DeployError {
         HttpKind::Stopped(bstd::Stopped::Deadline { .. }) => {
             DeployError::NetworkTimeout { endpoint, waited: DEPLOY_REQUEST_WAIT }
         }
-        _ => DeployError::Network { endpoint, detail: std::format!("{err}") },
+        HttpKind::NotAllowed | HttpKind::NoOrigin | HttpKind::NotHttp | HttpKind::NoTls
+        | HttpKind::NoProvider | HttpKind::Net(_) | HttpKind::Protocol(_) | HttpKind::TooBig { .. }
+        | HttpKind::Unending { .. } | HttpKind::Redirect(_) | HttpKind::MethodRedirect { .. }
+        | HttpKind::Location(_) | HttpKind::Transport(_) | HttpKind::Handler(_) | HttpKind::InvalidState
+        | HttpKind::Stopped(bstd::Stopped::Cancelled { .. } | bstd::Stopped::OutOfMemory { .. }
+            | bstd::Stopped::Stalled { .. }) => DeployError::Network { endpoint, detail: std::format!("{err}") },
     }
 }
 
@@ -2370,19 +2395,28 @@ pub(crate) fn command(
     heap: &'static blaze_own::Heap,
 ) -> Result<Status, CliError> {
     let frame = cx.frame();
-    let erased = blaze_own::Erased::new(frame);
-    let alloc = erased.handle();
+    // Snapshot + encoded uploads exceed TASK_FRAME even for valid projects.
+    let alloc = heap.alloc();
 
     let mut argv: OwnVec<&str, &Frame> = OwnVec::with_capacity_in(args.len(), frame);
     argv.extend(args.each());
     let spec = BLAZE_APP;
     let parsed = match parse_in(&spec, argv.as_slice().get(1..).unwrap_or(&[]), alloc) {
         Ok(ParseOutcome::Matched(parsed)) => parsed,
-        Ok(ParseOutcome::Help { .. } | ParseOutcome::Version { .. }) => return Ok(Status::OK),
+        Ok(ParseOutcome::Help { .. }) => {
+            let help = blaze_tool_rt::entry::render_help(cx, Some("deploy"), out.is_terminal())
+                .map_err(|why| box_err(DeployError::Usage(why), heap))?;
+            out.line(cx, help.as_str().trim_end_matches('\n'))?;
+            return Ok(Status::OK);
+        }
+        Ok(ParseOutcome::Version { name, version }) => {
+            out.line(cx, format_args!("{name} {version}"))?;
+            return Ok(Status::OK);
+        }
         Err(error) => return Err(crate::parse_error_to_cli(error)),
     };
 
-    let positionals = parsed.pre_passthrough_positionals();
+    let positionals = parsed.positionals();
     if positionals.len() > 1 {
         return Err(box_err(
             DeployError::Usage("takes at most one project path positional (`blaze deploy [PATH] ...`)"),
@@ -2426,6 +2460,34 @@ pub(crate) fn command(
     let token = resolve_deploy_token_in(token_flag, env_token, env_ix_token, alloc)
         .map_err(|e| box_err(e, heap))?;
 
+    // Server diagnostics and display fields may echo the Authorization header,
+    // including through JSON escapes. Redact only after decoding the response.
+    let remote_error = |mut err: DeployError| {
+        if let DeployError::ServerRefused { reason, .. }
+            | DeployError::BuildRefused { reason, .. }
+            | DeployError::StatusRefused { reason, .. }
+            | DeployError::Protocol { detail: reason, .. }
+            | DeployError::Network { detail: reason, .. } = &mut err
+        {
+            reason.retain(|ch| !ch.is_control());
+            if token.as_ref().is_some_and(|secret| reason.contains(secret.inner.as_str())) {
+                *reason = owned_heap("<redacted server diagnostic>");
+            }
+        }
+        box_err(err, heap)
+    };
+    let write_reply = |line: &str| -> Result<(), CliError> {
+        if let Some(secret) = token.as_ref() {
+            if line.contains(secret.inner.as_str()) {
+                let safe = line.replace(secret.inner.as_str(), "<redacted>");
+                out.line(cx, safe.as_str())?;
+                return Ok(());
+            }
+        }
+        out.line(cx, line)?;
+        Ok(())
+    };
+
     if status {
         let filter = match app_flag {
             Some(raw) => Some(AppName::parse_normalized(raw).map_err(|err| {
@@ -2435,7 +2497,7 @@ pub(crate) fn command(
         };
         let reply = {
             let mut transport = DeployTransport::open(cx, net, clock, &server, token.as_ref(), heap)
-                .map_err(|e| box_err(e, heap))?;
+                .map_err(remote_error)?;
             transport
                 .send(
                     DeployEndpoint::V1Services,
@@ -2445,14 +2507,14 @@ pub(crate) fn command(
                     &[],
                     alloc,
                 )
-                .map_err(|e| box_err(e, heap))?
+                .map_err(remote_error)?
         };
         let parsed_status =
             decode_services_response_in(reply.status, reply.body.as_slice(), alloc)
-                .map_err(|e| box_err(e, heap))?;
+                .map_err(remote_error)?;
         let lines = format_services_status_in(&parsed_status, filter.as_ref(), alloc);
         for line in lines.iter() {
-            out.line(cx, line.0.as_str())?;
+            write_reply(line.as_str())?;
         }
         return Ok(Status::OK);
     }
@@ -2462,12 +2524,12 @@ pub(crate) fn command(
             Some(raw) => AppName::parse_normalized(raw).map_err(|err| {
                 box_err(DeployError::InvalidAppName { raw: owned_heap(raw), err }, heap)
             })?,
-            None => infer_rollback_app(cx, fs, path_arg, frame, alloc).map_err(|e| box_err(e, heap))?,
+            None => infer_rollback_app(cx, fs, path_arg, frame, alloc).map_err(remote_error)?,
         };
         let req_path = format_v1_rollback_path_in(&app, alloc);
         let reply = {
             let mut transport = DeployTransport::open(cx, net, clock, &server, token.as_ref(), heap)
-                .map_err(|e| box_err(e, heap))?;
+                .map_err(remote_error)?;
             transport
                 .send(
                     DeployEndpoint::V1Rollback,
@@ -2477,12 +2539,12 @@ pub(crate) fn command(
                     &[],
                     alloc,
                 )
-                .map_err(|e| box_err(e, heap))?
+                .map_err(remote_error)?
         };
         let rolled = decode_rollback_response_in(&app, reply.status, reply.body.as_slice(), alloc)
-            .map_err(|e| box_err(e, heap))?;
+            .map_err(remote_error)?;
         let summary = format_rollback_summary_in(&rolled, alloc);
-        let written = out.line(cx, summary.0.as_str());
+        let written = write_reply(summary.as_str());
         drop(summary);
         written?;
         return Ok(Status::OK);
@@ -2494,7 +2556,7 @@ pub(crate) fn command(
     })?;
 
     let project_label = path_arg.unwrap_or(".");
-    match read_target(cx, fs, project_label, frame, alloc).map_err(|e| box_err(e, heap))? {
+    match read_target(cx, fs, project_label, frame, alloc).map_err(remote_error)? {
         DeployTarget::Binary { bytes, digest, fallback_name } => {
             let raw_app = app_flag.unwrap_or(fallback_name);
             let app = AppName::parse_normalized(raw_app).map_err(|err| {
@@ -2506,7 +2568,7 @@ pub(crate) fn command(
             if dry_run {
                 let line =
                     format_binary_dry_run_in(&app, size_bytes, digest, port, supervisor, &server, alloc);
-                let written = out.line(cx, line.0.as_str());
+                let written = write_reply(line.as_str());
                 drop(line);
                 written?;
                 return Ok(Status::OK);
@@ -2516,7 +2578,7 @@ pub(crate) fn command(
             let reply = {
                 let mut transport =
                     DeployTransport::open(cx, net, clock, &server, token.as_ref(), heap)
-                        .map_err(|e| box_err(e, heap))?;
+                        .map_err(remote_error)?;
                 transport
                     .send(
                         DeployEndpoint::V1Deploy,
@@ -2526,13 +2588,22 @@ pub(crate) fn command(
                         bytes.as_slice(),
                         alloc,
                     )
-                    .map_err(|e| box_err(e, heap))?
+                    .map_err(remote_error)?
             };
             let deployed =
                 decode_binary_deploy_response_in(&app, reply.status, reply.body.as_slice(), alloc)
-                    .map_err(|e| box_err(e, heap))?;
+                    .map_err(remote_error)?;
+            // The v1 codec accepts abbreviated and full hexadecimal hashes.
+            // Compare every digit returned, including for uppercase replies.
+            let reported = deployed.code_hash.as_bytes();
+            if !digest.to_hex_array().get(..reported.len()).is_some_and(|hex| hex.eq_ignore_ascii_case(reported)) {
+                return Err(box_err(DeployError::Protocol {
+                    endpoint: DeployEndpoint::V1Deploy,
+                    detail: owned_heap("server code hash differs from uploaded binary"),
+                }, heap));
+            }
             let summary = format_binary_deploy_summary_in(&deployed, size_bytes, alloc);
-            let written = out.line(cx, summary.0.as_str());
+            let written = write_reply(summary.as_str());
             drop(summary);
             written?;
             Ok(Status::OK)
@@ -2540,9 +2611,9 @@ pub(crate) fn command(
         DeployTarget::Source { snapshot, fallback_name } => {
             let package = match (app_flag, snapshot.root_cargo_toml()) {
                 (None, Some(toml)) => Some(
-                    parse_package_name_from_cargo_toml(toml, alloc).map_err(|e| box_err(e, heap))?,
+                    parse_package_name_from_cargo_toml(toml, alloc).map_err(remote_error)?,
                 ),
-                _ => None,
+                (Some(_), Some(_)) | (Some(_), None) | (None, None) => None,
             };
             let raw_app = app_flag
                 .or_else(|| package.as_ref().map(|name| name.0.as_str()))
@@ -2551,9 +2622,12 @@ pub(crate) fn command(
                 box_err(DeployError::InvalidAppName { raw: owned_heap(raw_app), err }, heap)
             })?;
 
+            if app.as_str().len() + 1 + domain.as_str().len() > DOMAIN_MAX_LEN {
+                return Err(box_err(DeployError::Usage("combined app and domain exceed DNS length limit"), heap));
+            }
             if dry_run {
                 let line = format_dry_run_in(&app, &domain, &server, &snapshot, alloc);
-                let written = out.line(cx, line.0.as_str());
+                let written = write_reply(line.as_str());
                 drop(line);
                 written?;
                 return Ok(Status::OK);
@@ -2562,13 +2636,13 @@ pub(crate) fn command(
             let outcome = {
                 let mut transport =
                     DeployTransport::open(cx, net, clock, &server, token.as_ref(), heap)
-                        .map_err(|e| box_err(e, heap))?;
+                        .map_err(remote_error)?;
                 let mut protocol = DeployProtocol::new(app, domain, &snapshot, alloc);
-                drive_deploy(&mut protocol, &mut transport, alloc).map_err(|e| box_err(e, heap))?
+                drive_deploy(&mut protocol, &mut transport, alloc).map_err(remote_error)?
             };
 
             let summary = format_deploy_summary_in(&outcome, alloc);
-            let written = out.line(cx, summary.0.as_str());
+            let written = write_reply(summary.as_str());
             drop(summary);
             written?;
             Ok(Status::OK)
@@ -2801,7 +2875,7 @@ mod tests {
 
         // Case 2: 0 missing blobs -> skips upload completely!
         let mut proto2 = DeployProtocol::new(app.clone(), domain.clone(), &snap, alloc);
-        let _ = proto2.start().unwrap();
+        drop(proto2.start().unwrap());
         let DeployStep::Post { endpoint, .. } = proto2.on_response(200, br#"{"missing":[]}"#).unwrap() else {
             panic!("expected direct build post");
         };
@@ -2820,7 +2894,7 @@ mod tests {
 
         // Case 4: Server asks for a digest not in our snapshot -> loud Protocol error.
         let mut proto3 = DeployProtocol::new(app, domain, &snap, alloc);
-        let _ = proto3.start().unwrap();
+        drop(proto3.start().unwrap());
         let bad = proto3
             .on_response(
                 200,
@@ -2829,6 +2903,47 @@ mod tests {
             .err()
             .expect("unknown digest must fail loudly");
         assert!(matches!(bad, DeployError::Protocol { endpoint: DeployEndpoint::Negotiate, .. }));
+    }
+
+    #[test]
+    fn refuses_partial_upload_and_malformed_success() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let snap = snapshot_fixture(&[("src/main.rs", b"fn main() {}")], alloc);
+        let app = AppName::parse_normalized("demo").unwrap();
+        let domain = DeployDomain::parse(DEFAULT_DOMAIN).unwrap();
+        let mut protocol = DeployProtocol::new(app.clone(), domain, &snap, alloc);
+        drop(protocol.start().unwrap());
+        let reply = std::format!(r#"{{"missing":["{}"]}}"#, snap.files[0].digest);
+        drop(protocol.on_response(200, reply.as_bytes()).unwrap());
+        assert!(matches!(
+            protocol.on_response(200, br#"{"ok":true,"stored":0}"#),
+            Err(DeployError::Protocol { endpoint: DeployEndpoint::Upload, .. })
+        ));
+        assert!(decode_upload_response(&app, 200, br#"{"ok":true,"stored":-1}"#, alloc).is_err());
+        assert!(decode_services_response_in(200, br#"{"services":[],"stats":{}}"#, alloc).is_err());
+        assert!(decode_services_response_in(200, br#"{"services":[],"stats":null}"#, alloc).unwrap().stats.is_none());
+        let build = decode_build_response_in(
+            &app,
+            200,
+            br#"{"ok":true,"app":"demo","url":"https://demo.app.ix.dev","code_digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","generation":1,"migrated_instances":0,"exec_mode":null,"direct_url":null}"#,
+            alloc,
+        ).unwrap();
+        assert!(build.exec_mode.is_none() && build.direct_url.is_none());
+        assert!(decode_negotiate_response_in(br#"{"ok":false,"missing":[]}"#, alloc).is_err());
+    }
+
+    #[test]
+    fn rejects_ambiguous_base_urls_and_handles_maximum_sizes() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        for url in ["https://host?secret", "http://host#secret", "https://secret@host", "https://host/../secret"] {
+            let Err(error) = ServerUrl::parse_in(url, alloc) else { panic!("accepted invalid URL") };
+            assert!(!std::format!("{error:?}").contains("secret"));
+        }
+        assert!(!is_valid_relative_posix_path("C:/file"));
+        assert!(!is_valid_relative_posix_path("src/foo\0bar"));
+        assert_eq!(format_bytes_human_in(u64::MAX, alloc).as_str(), "17179869184.0 GiB");
     }
 
     #[test]
@@ -2894,13 +3009,13 @@ mod tests {
         assert!(matches!(empty_flag, DeployError::InvalidToken { .. }));
 
         // Control chars / CR / LF / whitespace inside token are refused without echoing the secret.
-        for bad in ["secret-val\r\nX-Injected: 1", "secret-val\nnext", "secret-val with space", "secret-val\0nul"] {
+        for bad in ["secret-val\r\nX-Injected: 1", "secret-val\nnext", "secret-val with space", "secret-val\0nul", "secret-val\r"] {
             let Err(err) = DeployToken::parse_in(bad, alloc) else {
                 panic!("invalid token must be refused");
             };
             assert!(matches!(err, DeployError::InvalidToken { .. }));
             let mut rendered = OwnString::new_in(alloc);
-            let _ = write!(rendered, "{err}");
+            write!(rendered, "{err}").expect("mock deploy I/O");
             assert!(!rendered.as_str().contains("Injected") && !rendered.as_str().contains("secret-val"), "{}", rendered.as_str());
         }
     }
@@ -3149,8 +3264,8 @@ mod tests {
     }
 
     fn handle_mock_connection(mut stream: TcpStream, state: &Arc<Mutex<MockServerState>>) {
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+        stream.set_read_timeout(Some(Duration::from_secs(5))).expect("mock deploy I/O");
+        stream.set_write_timeout(Some(Duration::from_secs(5))).expect("mock deploy I/O");
 
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
@@ -3164,18 +3279,16 @@ mod tests {
         let mut auth_header: Option<OwnString<blaze_own::SharedAlloc<'static>>> = None;
 
         while header_end.is_none() {
-            let Ok(n) = stream.read(&mut chunk) else { return };
-            if n == 0 {
-                return;
-            }
+            let n = stream.read(&mut chunk).expect("mock request read");
+            assert_ne!(n, 0, "truncated mock request");
             raw.extend_from_slice(&chunk[..n]);
             if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
                 header_end = Some(pos + 4);
-                let head = core::str::from_utf8(&raw[..pos]).unwrap_or("");
+                let head = core::str::from_utf8(&raw[..pos]).expect("valid mock request head");
                 for line in head.lines().skip(1) {
                     if let Some((k, v)) = line.split_once(':') {
                         if k.trim().eq_ignore_ascii_case("content-length") {
-                            content_len = v.trim().parse().unwrap_or(0);
+                            content_len = v.trim().parse().expect("valid Content-Length");
                         } else if k.trim().eq_ignore_ascii_case("authorization") {
                             auth_header = Some(OwnString::from_str_in(v.trim(), shared));
                         }
@@ -3183,19 +3296,18 @@ mod tests {
                 }
             }
         }
-        let body_start = header_end.unwrap();
-        while raw.len() < body_start + content_len {
-            let Ok(n) = stream.read(&mut chunk) else { return };
-            if n == 0 {
-                break;
-            }
+        let body_start = header_end.expect("complete request headers");
+        let end = body_start.checked_add(content_len).expect("request length overflow");
+        while raw.len() < end {
+            let n = stream.read(&mut chunk).expect("mock request read");
+            assert_ne!(n, 0, "truncated mock request");
             raw.extend_from_slice(&chunk[..n]);
         }
 
-        let head = core::str::from_utf8(&raw[..body_start]).unwrap_or("");
-        let first_line = head.lines().next().unwrap_or("");
-        let path = first_line.split_whitespace().nth(1).unwrap_or("");
-        let body = &raw[body_start..raw.len().min(body_start + content_len)];
+        let head = core::str::from_utf8(&raw[..body_start]).expect("valid mock request head");
+        let first_line = head.lines().next().expect("request line");
+        let path = first_line.split_whitespace().nth(1).expect("request method and target");
+        let body = raw.get(body_start..end).expect("complete request body");
 
         let unauthorized = {
             let mut st = state.lock().unwrap();
@@ -3227,9 +3339,9 @@ mod tests {
                 st.negotiate_calls += 1;
                 let mut missing = std::vec::Vec::new();
                 for entry in files.iter() {
-                    let Value::Map(fmap) = entry else { continue };
-                    let Some(Value::Text(p)) = fmap.get("path") else { continue };
-                    let Some(Value::Text(hex)) = fmap.get("blake3") else { continue };
+                    let Value::Map(fmap) = entry else { panic!("malformed deploy request entry") };
+                    let Some(Value::Text(p)) = fmap.get("path") else { panic!("malformed deploy request entry") };
+                    let Some(Value::Text(hex)) = fmap.get("blake3") else { panic!("malformed deploy request entry") };
                     st.seen_paths.push(std::string::String::from(p.as_str()));
                     let digest = blaze_hex::decode_lower_array::<32>(hex.as_str().as_bytes()).unwrap();
                     if !st.blobs.contains_key(&digest) {
@@ -3255,9 +3367,9 @@ mod tests {
                 st.upload_calls += 1;
                 st.upload_blob_counts.push(blobs.len());
                 for blob in blobs.iter() {
-                    let Value::Map(bmap) = blob else { continue };
-                    let Some(Value::Text(hex)) = bmap.get("blake3") else { continue };
-                    let Some(Value::Text(b64)) = bmap.get("content_base64") else { continue };
+                    let Value::Map(bmap) = blob else { panic!("malformed deploy request entry") };
+                    let Some(Value::Text(hex)) = bmap.get("blake3") else { panic!("malformed deploy request entry") };
+                    let Some(Value::Text(b64)) = bmap.get("content_base64") else { panic!("malformed deploy request entry") };
                     let expected = blaze_hex::decode_lower_array::<32>(hex.as_str().as_bytes()).unwrap();
                     let decoded = bstd::base64::STANDARD
                         .decode_in(b64.as_str().as_bytes(), alloc)
@@ -3281,12 +3393,12 @@ mod tests {
                 // Simulate server-side proof-carrying `forbid_unsafe` check over uploaded blobs!
                 let mut unsafe_file = None;
                 for entry in files.iter() {
-                    let Value::Map(fmap) = entry else { continue };
-                    let Some(Value::Text(p)) = fmap.get("path") else { continue };
-                    let Some(Value::Text(hex)) = fmap.get("blake3") else { continue };
+                    let Value::Map(fmap) = entry else { panic!("malformed deploy request entry") };
+                    let Some(Value::Text(p)) = fmap.get("path") else { panic!("malformed deploy request entry") };
+                    let Some(Value::Text(hex)) = fmap.get("blake3") else { panic!("malformed deploy request entry") };
                     let digest = blaze_hex::decode_lower_array::<32>(hex.as_str().as_bytes()).unwrap();
                     let bytes = st.blobs.get(&digest).expect("every manifest file blob must exist in server code-DB");
-                    if core::str::from_utf8(bytes).unwrap_or("").contains("unsafe {") {
+                    if bytes.windows(b"unsafe {".len()).any(|chunk| chunk == b"unsafe {") {
                         unsafe_file = Some(std::string::String::from(p.as_str()));
                     }
                 }
@@ -3321,8 +3433,8 @@ mod tests {
             "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
             resp_body.len()
         );
-        let _ = stream.write_all(response.as_bytes());
-        let _ = stream.flush();
+        stream.write_all(response.as_bytes()).expect("mock deploy I/O");
+        stream.flush().expect("mock deploy I/O");
     }
 
     #[derive(Clone, Copy)]
@@ -3370,7 +3482,7 @@ mod tests {
                         }
                         handle_mock_connection(stream, &srv_state);
                     }
-                    Err(_) => break,
+                    Err(err) => panic!("mock accept: {err}"),
                 }
             }
         });
@@ -3560,9 +3672,9 @@ mod tests {
 
         // Clean up mock server and temp project directory.
         stop.store(true, Ordering::Relaxed);
-        let _ = TcpStream::connect(addr);
-        let _ = server_thread.join();
-        let _ = std::fs::remove_dir_all(&proj_dir);
+        TcpStream::connect(addr).expect("mock deploy I/O");
+        server_thread.join().expect("mock deploy I/O");
+        std::fs::remove_dir_all(&proj_dir).expect("mock deploy I/O");
     }
 
     #[test]
@@ -3598,12 +3710,12 @@ mod tests {
 
         let server_thread = thread::spawn(move || {
             for _ in 0..16 {
-                let Ok((mut stream, _)) = listener.accept() else { break };
+                let (mut stream, _) = listener.accept().expect("mock accept");
                 if srv_stop.load(Ordering::Relaxed) {
                     break;
                 }
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-                let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                stream.set_read_timeout(Some(Duration::from_secs(5))).expect("mock deploy I/O");
+                stream.set_write_timeout(Some(Duration::from_secs(5))).expect("mock deploy I/O");
 
                 let mut raw = std::vec::Vec::new();
                 let mut chunk = [0u8; 4096];
@@ -3612,18 +3724,16 @@ mod tests {
                 let mut content_type = std::string::String::new();
                 let mut auth = std::string::String::new();
                 while header_end.is_none() {
-                    let Ok(n) = stream.read(&mut chunk) else { break };
-                    if n == 0 {
-                        break;
-                    }
+                    let n = stream.read(&mut chunk).expect("mock request read");
+                    assert_ne!(n, 0, "truncated mock request");
                     raw.extend_from_slice(&chunk[..n]);
                     if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
                         header_end = Some(pos + 4);
-                        let head = core::str::from_utf8(&raw[..pos]).unwrap_or("");
+                        let head = core::str::from_utf8(&raw[..pos]).expect("valid mock request head");
                         for line in head.lines().skip(1) {
                             if let Some((k, v)) = line.split_once(':') {
                                 if k.trim().eq_ignore_ascii_case("content-length") {
-                                    content_len = v.trim().parse().unwrap_or(0);
+                                    content_len = v.trim().parse().expect("valid Content-Length");
                                 } else if k.trim().eq_ignore_ascii_case("content-type") {
                                     content_type = owned_heap(v.trim());
                                 } else if k.trim().eq_ignore_ascii_case("authorization") {
@@ -3633,22 +3743,21 @@ mod tests {
                         }
                     }
                 }
-                let Some(body_start) = header_end else { continue };
-                while raw.len() < body_start + content_len {
-                    let Ok(n) = stream.read(&mut chunk) else { break };
-                    if n == 0 {
-                        break;
-                    }
+                let body_start = header_end.expect("complete request headers");
+                let end = body_start.checked_add(content_len).expect("request length overflow");
+                while raw.len() < end {
+                    let n = stream.read(&mut chunk).expect("mock request read");
+                    assert_ne!(n, 0, "truncated mock request");
                     raw.extend_from_slice(&chunk[..n]);
                 }
 
-                let head = core::str::from_utf8(&raw[..body_start]).unwrap_or("");
-                let first_line = head.lines().next().unwrap_or("");
+                let head = core::str::from_utf8(&raw[..body_start]).expect("valid mock request head");
+                let first_line = head.lines().next().expect("request line");
                 let mut parts = first_line.split_whitespace();
-                let method = parts.next().unwrap_or("");
-                let target = parts.next().unwrap_or("");
+                let method = parts.next().expect("request method and target");
+                let target = parts.next().expect("request method and target");
                 let (path, query) = target.split_once('?').unwrap_or((target, ""));
-                let body = &raw[body_start..raw.len().min(body_start + content_len)];
+                let body = raw.get(body_start..end).expect("complete request body");
 
                 let (status_line, resp_body) = if auth.as_str() != MOCK_DEPLOY_BEARER {
                     ("401 Unauthorized", owned_heap(r#"{"error":"invalid_capability_token"}"#))
@@ -3676,6 +3785,11 @@ mod tests {
                                 st.active_hash = owned_heap(hex);
                                 st.deploys += 1;
                                 st.epoch += 1;
+                                let hex = if reloaded {
+                                    hex.get(..32).expect("32 hexadecimal digits").to_ascii_uppercase()
+                                } else {
+                                    owned_heap(hex)
+                                };
                                 (
                                     "200 OK",
                                     std::format!(
@@ -3717,8 +3831,8 @@ mod tests {
                     "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
                     resp_body.len()
                 );
-                let _ = stream.write_all(response.as_bytes());
-                let _ = stream.flush();
+                stream.write_all(response.as_bytes()).expect("mock deploy I/O");
+                stream.flush().expect("mock deploy I/O");
             }
         });
 
@@ -3803,8 +3917,8 @@ mod tests {
         assert!(!err5.contains(MOCK_DEPLOY_TOKEN));
 
         stop.store(true, Ordering::Relaxed);
-        let _ = TcpStream::connect(addr);
-        let _ = server_thread.join();
-        let _ = std::fs::remove_dir_all(&proj_dir);
+        TcpStream::connect(addr).expect("mock deploy I/O");
+        server_thread.join().expect("mock deploy I/O");
+        std::fs::remove_dir_all(&proj_dir).expect("mock deploy I/O");
     }
 }

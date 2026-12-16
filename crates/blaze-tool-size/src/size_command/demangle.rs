@@ -46,7 +46,12 @@ fn decimal(input: &mut &str) -> Option<usize> {
     if digits > 1 && input.starts_with('0') {
         return None;
     }
-    take(input, digits)?.parse().ok()
+    if digits == 0 {
+        return None;
+    }
+    take(input, digits)?.bytes().try_fold(0usize, |value, digit| {
+        value.checked_mul(10)?.checked_add(usize::from(digit - b'0'))
+    })
 }
 
 fn take<'s>(input: &mut &'s str, bytes: usize) -> Option<&'s str> {
@@ -100,10 +105,11 @@ fn legacy_part(part: &str, out: &mut String) -> Option<bool> using alloc: Alloc<
                 "RP" => ')',
                 _ => {
                     let hex = code.strip_prefix('u')?;
-                    if hex.is_empty() || hex.len() > 6 {
+                    if hex.is_empty() || hex.len() > 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
                         return None;
                     }
-                    let c = char::from_u32(u32::from_str_radix(hex, 16).ok()?)?;
+                    let Ok(value) = u32::from_str_radix(hex, 16) else { return None };
+                    let c = char::from_u32(value)?;
                     if c.is_control() {
                         return None;
                     }
@@ -180,13 +186,12 @@ fn v0_path(full: &str, input: &mut &str, out: &mut String, depth: usize) -> Opti
             Some(())
         }
         "B" => {
-            let offset = usize::try_from(base62(input)?).ok()?;
-            if offset >= start {
-                return None;
-            }
-            let mut reference = full.get(offset..)?;
-            v0_path(full, &mut reference, out, depth - 1)?;
-            (full.len() - reference.len() <= start).then_some(())
+            let Ok(offset) = usize::try_from(base62(input)?) else { return None };
+            // Keep absolute offsets but make the referring B unreachable,
+            // even through a nested path that points back to an ancestor.
+            let prefix = full.get(..start)?;
+            let mut reference = prefix.get(offset..)?;
+            v0_path(prefix, &mut reference, out, depth - 1)
         }
         _ => None,
     }
@@ -344,7 +349,11 @@ mod tests {
     fn unrelated_and_incomplete_symbols_keep_the_original_spelling() {
         let frame = Frame::with_reserve(1 << 20, Tag::Other).expect("frame");
         let erased = Erased::new(&frame);
-        for spelling in ["_printf", "_ZN3foo3barE", "__ZN40aE", "_ZN1éE", "_RNvC4demo99x", "_RNvC4demou1z", "_RB_", "_RIC4demoE"] {
+        for spelling in [
+            "_printf", "_ZN3foo3barE", "__ZN40aE", "_ZN1éE", "_RNvC4demo99x",
+            "_RNvC4demou1z", "_RB_", "_RIC4demoE", "_RNvB_3foo", "_RC1é",
+            "_ZN6$u+41$E", "_RC18446744073709551616a", "_RC2C2B1_",
+        ] {
             assert_eq!(demangle(spelling, erased.handle()).0.as_str(), spelling);
         }
     }

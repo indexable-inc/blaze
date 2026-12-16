@@ -5,7 +5,7 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::Vec;
+use blaze_own::String;
 use bstd::path::{Path, PathError, PathWhy};
 
 /// What the checkout argument names.
@@ -23,21 +23,23 @@ pub enum Checkout {
 pub fn checkout<A: Allocator>(raw: Option<&str>, alloc: A) -> Result<Checkout, PathError> {
     let Some(raw) = raw else { return Ok(Checkout::Here) };
     let refused = |why| PathError { path: raw.into(), why };
+    if raw.is_empty() {
+        return Err(refused(PathWhy::Empty));
+    }
     if raw.starts_with('/') {
         return Err(refused(PathWhy::Rooted));
     }
-    let mut canonical: Vec<u8, A> = Vec::with_capacity_in(raw.len(), alloc);
+    let mut canonical = String::with_capacity_in(raw.len(), alloc);
     for part in raw.split('/').filter(|part| !part.is_empty() && *part != ".") {
         if !canonical.is_empty() {
-            canonical.push(b'/');
+            canonical.push('/');
         }
-        canonical.extend_from_slice(part.as_bytes());
+        canonical.push_str(part);
     }
     if canonical.is_empty() {
         return Ok(Checkout::Here);
     }
-    let text = core::str::from_utf8(&canonical).expect("whole parts of a str joined by `/` are UTF-8");
-    Path::new(text).map(Checkout::Under).map_err(|error| refused(error.why))
+    Path::new(canonical.as_str()).map(Checkout::Under).map_err(|error| refused(error.why))
 }
 
 #[cfg(test)]
@@ -55,6 +57,11 @@ mod tests {
     #[test]
     fn no_argument_is_here() {
         assert_eq!(of(None), Ok(Checkout::Here));
+    }
+
+    #[test]
+    fn empty_argument_does_not_select_the_working_directory() {
+        assert_eq!(of(Some("")).expect_err("empty path").why, PathWhy::Empty);
     }
 
     #[test]

@@ -7,7 +7,7 @@ use bstd::fs::{Fs, FsKind};
 use bstd::mem::{Bytes, Frame};
 use bstd::path::Path;
 
-/// Filename of the optional live `BZIX01` package index stored under `$HOME/.blaze/`.
+/// Filename of the optional live `BZIX01` package index under the resolved Blaze home.
 pub const PKG_INDEX_NAME: &str = "pkg-index.bzix";
 
 #[derive(Clone, Copy)]
@@ -21,13 +21,13 @@ impl bstd::error::Why for Ignore {
     fn id(self) -> &'static str {
         match self {
             Ignore::PkgIndexEnv => {
-                "pkg-index-env: HOME environment variable unavailable while probing optional ~/.blaze/pkg-index.bzix; continuing with curated built-in package seed"
+                "pkg-index-env: home environment unavailable while probing optional pkg-index.bzix; continuing with curated built-in package seed"
             }
             Ignore::PkgIndexIo => {
-                "pkg-index-io: optional ~/.blaze/pkg-index.bzix could not be opened or read; continuing with curated built-in package seed"
+                "pkg-index-io: optional pkg-index.bzix could not be opened or read; continuing with curated built-in package seed"
             }
             Ignore::PkgIndexDecode => {
-                "pkg-index-decode: optional ~/.blaze/pkg-index.bzix failed BZIX01 verification; ignoring corrupt overlay and continuing with curated built-in package seed"
+                "pkg-index-decode: optional pkg-index.bzix failed BZIX01 verification; ignoring corrupt overlay and continuing with curated built-in package seed"
             }
         }
     }
@@ -46,7 +46,7 @@ pub fn parse_tilde_query(raw_dir: &str) -> Option<&str> {
     Some(rest)
 }
 
-/// Loads optional `$HOME/.blaze/pkg-index.bzix` into `frame` if present and within
+/// Loads optional `pkg-index.bzix` from the resolved Blaze home into `frame` if present and within
 /// [`MAX_INDEX_BYTES`]. Returns `None` when absent or unreadable so callers transparently serve
 /// the curated built-in seed.
 pub fn load_home_pkg_index_bytes<'f>(
@@ -55,35 +55,38 @@ pub fn load_home_pkg_index_bytes<'f>(
     env: Option<&Env>,
     frame: &'f Frame,
 ) -> Option<Bytes<'f>> {
-    let home = match crate::cli_util::user_home(env) {
-        Ok(Some(h)) if !h.is_empty() => h,
-        Ok(_) => return None,
+    let home = match crate::home::HomeRoot::from_env(env) {
+        Ok(Some(h)) => h,
+        Ok(None) => return None,
         Err(err) => {
             bstd::error::ignored(err, Ignore::PkgIndexEnv);
             return None;
         }
     };
-    let root_rel = Path::new(blaze_paths::home::ROOT).ok()?;
-    let blaze_dir = match fs.home(cx, home, &root_rel) {
+    let blaze_dir = match home.open_dir(cx, fs) {
         Ok(d) => d,
         Err(err) => {
             bstd::error::ignored(err, Ignore::PkgIndexIo);
             return None;
         }
     };
-    let leaf = Path::new(PKG_INDEX_NAME).ok()?;
-    match blaze_dir.stat(cx, &leaf) {
-        Ok(Some(meta)) if !meta.dir && usize::try_from(meta.len).is_ok_and(|len| len <= MAX_INDEX_BYTES) => {}
-        Ok(_) => return None,
+    let leaf = Path::new(PKG_INDEX_NAME).expect("fixed package index filename");
+    let len = match blaze_dir.stat(cx, &leaf) {
+        Ok(Some(meta)) if !meta.dir => match usize::try_from(meta.len) {
+            Ok(len) if len <= MAX_INDEX_BYTES => len,
+            Ok(_) | Err(_) => return None,
+        },
+        Ok(Some(_) | None) => return None,
         Err(err) if matches!(err.kind, FsKind::NotFound) => return None,
         Err(err) => {
             bstd::error::ignored(err, Ignore::PkgIndexIo);
             return None;
         }
-    }
+    };
     let mut raw = Bytes::new_in(frame, "pkg-index.bzix read");
-    match blaze_dir.read_all(cx, &leaf, &mut raw) {
-        Ok(_) if raw.as_slice().len() <= MAX_INDEX_BYTES => Some(raw),
+    // Read one extra byte to detect growth without allocating for an unbounded replacement.
+    match blaze_dir.read_range_confined(cx, &leaf, 0, len.checked_add(1)?, &mut raw) {
+        Ok(read) if read == len => Some(raw),
         Ok(_) => None,
         Err(err) if matches!(err.kind, FsKind::NotFound) => None,
         Err(err) => {

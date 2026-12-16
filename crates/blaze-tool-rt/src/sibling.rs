@@ -3,7 +3,7 @@
 
 use core::fmt;
 
-use blaze_own::cap::String;
+use blaze_own::cap::{BTreeSet, String};
 use blaze_own::Alloc;
 use blaze_report::frame::{Caps, FixBox, FixOption, fix_box};
 
@@ -143,6 +143,12 @@ pub fn candidate_paths<'a>(
     exe_suffix: &str,
     alloc: Alloc<'a>,
 ) -> CandidatePaths<'a> {
+    // Both pieces must stay inside a single filename on either host.
+    if matches!(binary_name, "" | "." | "..")
+        || [binary_name, exe_suffix].iter().any(|part| part.contains(['/', '\\', ':', '\0']))
+    {
+        return CandidatePaths { paths: with alloc = alloc { Scratch::new() } };
+    }
     let sep = if exe_suffix == ".exe" { '\\' } else { '/' };
     let beside = [binary_name];
     let under_blaze = ["bin", binary_name];
@@ -153,19 +159,49 @@ pub fn candidate_paths<'a>(
         .map(|dir| (dir, &under_blaze[..]))
         .or_else(|| user_home_dir.filter(|dir| !dir.is_empty()).map(|dir| (dir, &under_user[..])));
 
+    // A semicolon inside a quoted Windows directory is part of its name.
+    let mut quoted = false;
     let path_dirs = path_env
         .unwrap_or("")
-        .split(if exe_suffix == ".exe" { ';' } else { ':' })
-        .map(|dir| if exe_suffix == ".exe" { dir.trim_matches('"') } else { dir })
+        .split(|ch| {
+            if sep == '/' {
+                return ch == ':';
+            }
+            if ch == '"' {
+                quoted = !quoted;
+            }
+            ch == ';' && !quoted
+        })
+        .filter_map(|dir| {
+            if sep == '/' || !dir.contains('"') {
+                return Some(dir);
+            }
+            let inner = dir.strip_prefix('"')?.strip_suffix('"')?;
+            (!inner.contains('"')).then_some(inner)
+        })
         .filter(|dir| !dir.is_empty())
         .map(|dir| (dir, &beside[..]));
     with alloc = alloc {
         let mut paths: Scratch<'a, Guarded<'a, String>> = Scratch::with_capacity(2);
-        for (dir, parts) in [local, home].into_iter().flatten().chain(path_dirs) {
+        for (dir, parts) in [local, home].into_iter().flatten() {
             let mut path = guard(String::new(), alloc);
             join_path(&mut path.0, dir, parts, sep, exe_suffix);
             if !paths.as_slice().iter().any(|seen| seen.as_str() == path.as_str()) {
                 paths.push(path);
+            }
+        }
+        let preferred = paths.len();
+        let mut seen = guard(BTreeSet::new(), alloc);
+        for (dir, parts) in path_dirs {
+            // Index borrowed directory components before appending the binary name.
+            // A nonempty all-separator directory always denotes the root.
+            let normalized = dir.trim_end_matches(['/', sep]);
+            if seen.0.insert(normalized) {
+                let mut path = guard(String::new(), alloc);
+                join_path(&mut path.0, dir, parts, sep, exe_suffix);
+                if !paths.as_slice().iter().take(preferred).any(|p| p.as_str() == path.as_str()) {
+                    paths.push(path);
+                }
             }
         }
         CandidatePaths { paths }
@@ -427,6 +463,12 @@ mod tests {
         let direct =
             normalize_tool_argv("prove", &["prove"], &["blaze-prove", "--fuel", "100", "src/lib.rs"], alloc);
         assert_eq!(direct.as_slice(), &["blaze", "prove", "--fuel", "100", "src/lib.rs"]);
+
+        let empty = normalize_tool_argv("query", &["query"], &[], alloc);
+        assert_eq!(empty.as_slice(), &["blaze", "query"]);
+        let tail = ["blaze-query", "", "--", "--grant", "", "--help"];
+        let normalized = normalize_tool_argv("query", &["query"], &tail, alloc);
+        assert_eq!(normalized.as_slice(), &["blaze", "query", "", "--", "--grant", "", "--help"]);
     }
 
     #[test]
@@ -443,6 +485,26 @@ mod tests {
         );
         assert_eq!(cands.paths.len(), 1);
         assert_eq!(cands.paths[0].as_str(), "/Users/dev/.blaze/bin/blaze-codemod");
+    }
+
+    #[test]
+    fn quoted_windows_directory_keeps_semicolons() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let cands = candidate_paths(
+            None, None, None, Some(r#""C:\one;two";D:\bin;"C:\one;two\""#),
+            "blaze-query", ".exe", alloc,
+        );
+        assert_eq!(cands.paths.len(), 2);
+        assert_eq!(cands.paths[0].as_str(), r"C:\one;two\blaze-query.exe");
+        assert_eq!(cands.paths[1].as_str(), r"D:\bin\blaze-query.exe");
+    }
+
+    #[test]
+    fn rejects_non_filename_components() {
+        let alloc = blaze_own::testing::heap().alloc();
+        for (name, suffix) in [("..", ""), ("../foo", ""), ("blaze", r"\..\foo")] {
+            assert!(candidate_paths(None, None, None, Some("/bin"), name, suffix, alloc).paths.is_empty());
+        }
     }
 
     #[test]

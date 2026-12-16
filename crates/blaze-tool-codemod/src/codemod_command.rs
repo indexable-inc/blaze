@@ -11,7 +11,7 @@
 //! - `--add-use <path>` (idempotently insert `use <path>;` in matched files)
 //! - `--in <dir|file.rs>` (restrict scope; default `.`)
 //! - `--skip-tests` (exclude `tests/` directories and `*_test.rs` / `*_tests.rs` / `tests.rs`)
-//! - `--apply` (atomically publish rewritten files via `Dir::publish_unsynced`; dry-run otherwise)
+//! - `--apply` (atomically publish rewritten files via `Dir::publish_synced`; dry-run otherwise)
 //! - `--json` (emit deterministic JSON summary and hunks)
 
 use blaze_cli_spec::blaze_app::BLAZE_APP;
@@ -23,8 +23,9 @@ use blaze_own::{Alloc, Erased, Heap, String as OwnString, Vec as OwnVec};
 use bstd::Cx;
 use bstd::args::Args;
 use bstd::cli::{ParseOutcome, parse_in};
+use bstd::digest::blake3;
 use bstd::entry::Status;
-use bstd::fs::{Content, Dir, EntryKind, Fs, ReadWrite, Unsynced, WalkError, WalkLimits};
+use bstd::fs::{Content, Dir, EntryKind, Fs, ReadWrite, WalkError, WalkLimits};
 use bstd::mem::{Bytes, Frame};
 use bstd::out::Out;
 use bstd::path::Path;
@@ -63,7 +64,19 @@ pub(crate) fn command(
 
     let parsed = match parse_in(&BLAZE_APP, argv.as_slice().get(1..).unwrap_or(&[]), frame_alloc) {
         Ok(ParseOutcome::Matched(m)) => m,
-        Ok(ParseOutcome::Help { .. } | ParseOutcome::Version { .. }) => return Ok(Status::OK),
+        Ok(ParseOutcome::Help { .. }) => {
+            let help = blaze_tool_rt::entry::render_help(cx, Some("codemod"), out.is_terminal())
+                .map_err(|what| CliError::Text { what })?;
+            out.write_all(cx, help.as_bytes())?;
+            return Ok(Status::OK);
+        }
+        Ok(ParseOutcome::Version { name, version }) => {
+            out.write_all(cx, name.as_bytes())?;
+            out.write_all(cx, b" ")?;
+            out.write_all(cx, version.as_bytes())?;
+            out.write_all(cx, b"\n")?;
+            return Ok(Status::OK);
+        }
         Err(err) => return Err(crate::parse_error_to_cli(err)),
     };
 
@@ -82,69 +95,59 @@ pub(crate) fn command(
     })?;
 
     let heap_alloc = heap.alloc();
-    let scope = resolve_target_scope(cx, fs, target_arg, frame, heap_alloc)?;
+    let scope = resolve_target_scope(cx, fs, target_arg, frame)?;
 
     let mut plans: OwnVec<FilePlan<Alloc<'static>>, Alloc<'static>> = OwnVec::new_in(heap_alloc);
-    let mut plan_paths: OwnVec<Path, Alloc<'static>> = OwnVec::new_in(heap_alloc);
+    let mut sources = OwnVec::new_in(heap_alloc);
     let mut raw_buf = Bytes::new_in(frame, "codemod source");
-
-    let target_dir = match scope {
-        TargetScope::SingleFile { dir, rel, display_path } => {
-            process_one_file(
-                cx,
-                &dir,
-                &rel,
-                display_path.as_str(),
-                &rule,
-                add_use,
-                &mut raw_buf,
-                &mut plans,
-                &mut plan_paths,
-                heap_alloc,
-            )?;
-            dir
+    let mut candidates: OwnVec<Path, Alloc<'static>> = OwnVec::new_in(heap_alloc);
+    let (dir, prefix) = match scope {
+        TargetScope::SingleFile { dir, rel, display_prefix } => {
+            candidates.push(rel);
+            (dir, display_prefix)
         }
         TargetScope::Walk { dir, start, display_prefix } => {
-            let mut candidate_paths: OwnVec<Path, Alloc<'static>> = OwnVec::new_in(heap_alloc);
-            collect_rs_files(
-                cx,
-                &dir,
-                start.as_ref(),
-                skip_tests,
-                frame,
-                &mut candidate_paths,
-            )?;
-
-            for rel in candidate_paths.as_slice() {
-                crate::check_cancelled()?;
-                let display_owned =
-                    make_display_path(display_prefix.as_ref(), rel.as_str(), frame);
-                process_one_file(
-                    cx,
-                    &dir,
-                    rel,
-                    display_owned.as_str(),
-                    &rule,
-                    add_use,
-                    &mut raw_buf,
-                    &mut plans,
-                    &mut plan_paths,
-                    heap_alloc,
-                )?;
+            let in_tests = target_arg.is_some_and(|path| path.split('/').any(|p| p == "tests"));
+            if !skip_tests || !in_tests {
+                collect_rs_files(cx, &dir, start.as_ref(), skip_tests, frame, &mut candidates)?;
+            } else if start.is_none() && dir.own_entries_if_there(cx)?.is_none() {
+                // Fs::home permits a missing directory. A skipped walk would hide it.
+                return Err(CliError::Usage("`blaze codemod`: target directory does not exist"));
             }
-            dir
+            (dir, display_prefix)
         }
     };
 
-    if apply {
-        for (rel, plan) in plan_paths.as_slice().iter().zip(plans.as_slice().iter()) {
-            crate::check_cancelled()?;
-            target_dir.publish_unsynced(
-                cx,
-                rel,
-                Content::bytes(plan.rewritten.as_bytes()),
-                Unsynced::No,
-            )?;
+    for rel in candidates.as_slice() {
+        crate::check_cancelled()?;
+        let mut joined = OwnString::new_in(heap_alloc);
+        let display = match prefix {
+            Some(pre) => {
+                joined.push_str(pre);
+                joined.push('/');
+                joined.push_str(rel.as_str());
+                joined.as_str()
+            }
+            None => rel.as_str(),
+        };
+        if skip_tests && is_test_path(display) {
+            continue;
+        }
+        read_source(cx, &dir, rel, &mut raw_buf)?;
+        let src = core::str::from_utf8(raw_buf.as_slice()).map_err(|err| {
+            CliError::UsageText(crate::format_usage_text(&format_args!(
+                "`blaze codemod`: invalid UTF-8 in `{display}`: {err}"
+            )))
+        })?;
+        let plan = apply_rule_to_file_in(display, src, &rule, add_use, heap_alloc)
+            .map_err(|err| CliError::UsageText(crate::format_usage_text(&format_args!(
+                "`blaze codemod`: {err} in `{display}`"
+            ))))?;
+        if let Some(plan) = plan {
+            if apply {
+                sources.push((rel.clone(), blake3(src.as_bytes())));
+            }
+            plans.push(plan);
         }
     }
 
@@ -156,6 +159,22 @@ pub(crate) fn command(
     };
     if fmt_res.is_err() {
         return Err(CliError::Text { what: "`blaze codemod`: failed to format output" });
+    }
+    // Finish planning and rendering before the first mutation. Recheck each
+    // source immediately before replacement to catch edits made during the walk.
+    if apply {
+        for ((rel, digest), plan) in sources.as_slice().iter().zip(plans.as_slice()) {
+            crate::check_cancelled()?;
+            read_source(cx, &dir, rel, &mut raw_buf)?;
+            if &blake3(raw_buf.as_slice()) != digest {
+                return Err(CliError::UsageText(crate::format_usage_text(&format_args!(
+                    "`blaze codemod`: source changed during planning: `{}`", rel.as_str()
+                ))));
+            }
+            if raw_buf.as_slice() != plan.rewritten.as_bytes() {
+                dir.publish_synced(cx, rel, Content::bytes(plan.rewritten.as_bytes()))?;
+            }
+        }
     }
     if !rendered.is_empty() {
         out.write_all(cx, rendered.as_bytes())?;
@@ -238,114 +257,81 @@ fn select_rule<'a>(parsed: &bstd::cli::Matches<'a, Alloc<'_>>) -> Result<RuleKin
     ))
 }
 
-enum TargetScope {
+enum TargetScope<'a> {
     Walk {
         dir: Dir<ReadWrite>,
         start: Option<Path>,
-        display_prefix: Option<OwnString<Alloc<'static>>>,
+        display_prefix: Option<&'a str>,
     },
     SingleFile {
         dir: Dir<ReadWrite>,
         rel: Path,
-        display_path: OwnString<Alloc<'static>>,
+        display_prefix: Option<&'a str>,
     },
 }
 
-fn resolve_target_scope(
+fn resolve_target_scope<'a>(
     cx: &Cx,
     fs: &Fs,
-    target_arg: Option<&str>,
+    target_arg: Option<&'a str>,
     frame: &Frame,
-    heap_alloc: Alloc<'static>,
-) -> Result<TargetScope, CliError> {
-    if let Some(raw) = target_arg
-        && raw.starts_with('/')
-    {
+) -> Result<TargetScope<'a>, CliError> {
+    if target_arg == Some("") {
+        return Err(CliError::Usage("`blaze codemod`: empty target; use `.` for the workspace"));
+    }
+    let (dir, rel, display_prefix) = if let Some(raw) = target_arg.filter(|s| s.starts_with('/')) {
         let trimmed = raw.trim_end_matches('/');
-        if trimmed.is_empty() {
+        let Some((parent, leaf)) = trimmed.rsplit_once('/') else {
             return Err(CliError::Usage(
                 "`blaze codemod`: `--in /` is too broad; pass a workspace or subdirectory",
             ));
-        }
-        if trimmed.ends_with(".rs") {
-            let Some((folder, leaf)) = trimmed.rsplit_once('/') else {
-                return Err(CliError::Usage("`blaze codemod`: invalid absolute file path"));
-            };
-            let folder_rel = folder.strip_prefix('/').unwrap_or("");
-            if folder_rel.is_empty() {
-                return Err(CliError::Usage(
-                    "`blaze codemod`: target file directly in `/` is not supported",
-                ));
-            }
-            let dir = fs.home(cx, "/", &Path::new(folder_rel)?).map_err(|err| {
-                CliError::UsageText(crate::format_usage_text(&format_args!(
-                    "`blaze codemod`: cannot open `{folder}`: {err}"
-                )))
-            })?;
-            let rel = Path::new(leaf)?;
-            if let Some(meta) = dir.stat(cx, &rel)?
-                && meta.len > MAX_FILE_BYTES
-            {
-                return Err(CliError::UsageText(crate::format_usage_text(&format_args!(
-                    "`blaze codemod`: `{trimmed}` exceeds {MAX_FILE_BYTES}-byte safety cap"
-                ))));
-            }
-            return Ok(TargetScope::SingleFile {
-                dir,
-                rel,
-                display_path: OwnString::from_str_in(trimmed, heap_alloc),
-            });
-        }
-
-        let dir_rel = trimmed.strip_prefix('/').unwrap_or("");
-        let dir = fs.home(cx, "/", &Path::new(dir_rel)?).map_err(|err| {
+        };
+        // Anchor the driver at the explicitly named folder's parent. On macOS
+        // /tmp can itself be a link, but reads below the root remain confined.
+        let (folder, file) = if leaf.ends_with(".rs") {
+            (parent, Some(Path::new(leaf)?))
+        } else {
+            (trimmed, None)
+        };
+        let Some((base, name)) = folder.rsplit_once('/') else {
+            return Err(CliError::Usage(
+                "`blaze codemod`: target file directly in `/` is not supported",
+            ));
+        };
+        // Validate all components before passing the parent as a raw home path.
+        // The input starts with an ASCII slash, so byte one is a UTF-8 boundary.
+        Path::new(&folder[1..])?;
+        let home = if base.is_empty() { "/" } else { base };
+        let dir = fs.home(cx, home, &Path::new(name)?).map_err(|err| {
             CliError::UsageText(crate::format_usage_text(&format_args!(
-                "`blaze codemod`: cannot open `{trimmed}`: {err}"
+                "`blaze codemod`: cannot open `{folder}`: {err}"
             )))
         })?;
-        return Ok(TargetScope::Walk {
-            dir,
-            start: None,
-            display_prefix: Some(OwnString::from_str_in(trimmed, heap_alloc)),
-        });
-    }
-
-    match crate::checkout::checkout(target_arg, frame)? {
-        crate::checkout::Checkout::Here => Ok(TargetScope::Walk {
-            dir: fs.root(),
-            start: None,
-            display_prefix: None,
-        }),
-        crate::checkout::Checkout::Under(rel) => {
-            let root = fs.root();
-            match root.stat(cx, &rel)? {
-                Some(meta) if meta.dir => Ok(TargetScope::Walk {
-                    dir: root,
-                    start: Some(rel),
-                    display_prefix: None,
-                }),
-                Some(meta) => {
-                    if meta.len > MAX_FILE_BYTES {
-                        return Err(CliError::UsageText(crate::format_usage_text(&format_args!(
-                            "`blaze codemod`: `{}` exceeds {MAX_FILE_BYTES}-byte safety cap",
-                            rel.as_str()
-                        ))));
-                    }
-                    let display_path = OwnString::from_str_in(rel.as_str(), heap_alloc);
-                    Ok(TargetScope::SingleFile { dir: root, rel, display_path })
-                }
-                None => {
-                    // Surface standard typed `FsError(FsKind::NotFound)` naming the missing path.
-                    let dir = fs.open_dir(cx, &rel)?;
-                    Ok(TargetScope::Walk {
-                        dir,
-                        start: None,
-                        display_prefix: Some(OwnString::from_str_in(rel.as_str(), heap_alloc)),
-                    })
-                }
+        let Some(rel) = file else {
+            return Ok(TargetScope::Walk { dir, start: None, display_prefix: Some(folder) });
+        };
+        (dir, rel, Some(folder))
+    } else {
+        match crate::checkout::checkout(target_arg, frame)? {
+            crate::checkout::Checkout::Here => {
+                return Ok(TargetScope::Walk { dir: fs.root(), start: None, display_prefix: None });
             }
+            crate::checkout::Checkout::Under(rel) => (fs.root(), rel, None),
         }
+    };
+    match dir.stat(cx, &rel)? {
+        Some(meta) if meta.dir => Ok(TargetScope::Walk { dir, start: Some(rel), display_prefix }),
+        Some(_) => Ok(TargetScope::SingleFile { dir, rel, display_prefix }),
+        None => Err(CliError::UsageText(crate::format_usage_text(&format_args!(
+            "`blaze codemod`: no such target `{}`", target_arg.unwrap_or(".")
+        )))),
     }
+}
+
+fn is_test_path(path: &str) -> bool {
+    let mut parts = path.rsplit('/');
+    let name = parts.next().unwrap_or("");
+    is_test_rs_file(name) || parts.any(|part| part == "tests")
 }
 
 fn is_skipped_dir(name: &str, skip_tests: bool) -> bool {
@@ -368,6 +354,7 @@ fn collect_rs_files(
     out: &mut OwnVec<Path, Alloc<'static>>,
 ) -> Result<(), CliError> {
     let walk_res = dir.walk(cx, start, WALK_LIMITS, frame, |entries, enter| -> Result<(), CliError> {
+        crate::check_cancelled()?;
         for i in 0..entries.len() {
             let name = entries.name(i);
             match entries.kind(i) {
@@ -396,16 +383,22 @@ fn collect_rs_files(
                     let path = entries.path(i)?;
                     out.push(path);
                 }
-                EntryKind::Link
-                | EntryKind::Other
-                | EntryKind::Gone
-                | EntryKind::Unknown => {}
+                EntryKind::Link | EntryKind::Other => {}
+                EntryKind::Gone | EntryKind::Unknown => {
+                    return Err(CliError::UsageText(crate::format_usage_text(&format_args!(
+                        "`blaze codemod`: cannot classify `{}` ({:?})",
+                        entries.path(i)?.as_str(), entries.kind(i)
+                    ))));
+                }
             }
         }
         Ok(())
     });
 
     match walk_res {
+        Ok(walked) if walked.folders == 0 => Err(CliError::Usage(
+            "`blaze codemod`: target directory does not exist",
+        )),
         Ok(_) => Ok(()),
         Err(WalkError::Fs(err)) => Err(CliError::Fs(err)),
         Err(WalkError::Name(err)) => Err(CliError::Path(err)),
@@ -420,48 +413,64 @@ fn collect_rs_files(
     }
 }
 
-fn make_display_path<'f>(
-    prefix: Option<&OwnString<Alloc<'static>>>,
-    rel: &str,
-    frame: &'f Frame,
-) -> OwnString<&'f Frame> {
-    let Some(pre) = prefix else {
-        return OwnString::from_str_in(rel, frame);
-    };
-    let mut joined = OwnString::with_capacity_in(pre.len().saturating_add(1).saturating_add(rel.len()), frame);
-    joined.push_str(pre.as_str());
-    joined.push('/');
-    joined.push_str(rel);
-    joined
-}
-
-fn process_one_file(
+fn read_source(
     cx: &Cx,
     dir: &Dir<ReadWrite>,
     rel: &Path,
-    display_path: &str,
-    rule: &RuleKind<'_>,
-    add_use: Option<&str>,
-    raw_buf: &mut Bytes<'_>,
-    plans: &mut OwnVec<FilePlan<Alloc<'static>>, Alloc<'static>>,
-    plan_paths: &mut OwnVec<Path, Alloc<'static>>,
-    heap_alloc: Alloc<'static>,
+    buf: &mut Bytes<'_>,
 ) -> Result<(), CliError> {
-    raw_buf.clear();
-    dir.read_all(cx, rel, raw_buf)?;
-    let src = core::str::from_utf8(raw_buf.as_slice()).map_err(|_| CliError::Text {
-        what: "`blaze codemod`: `.rs` source file is not valid UTF-8",
-    })?;
+    buf.clear();
+    let Some(meta) = dir.stat(cx, rel)? else {
+        return Err(CliError::UsageText(crate::format_usage_text(&format_args!(
+            "`blaze codemod`: missing source `{}`", rel.as_str()
+        ))));
+    };
+    if meta.len > MAX_FILE_BYTES {
+        return Err(CliError::UsageText(crate::format_usage_text(&format_args!(
+            "`blaze codemod`: `{}` exceeds {MAX_FILE_BYTES}-byte safety cap", rel.as_str()
+        ))));
+    }
+    let expected = usize::try_from(meta.len)
+        .map_err(|_| CliError::Usage("`blaze codemod`: source length exceeds address space"))?;
+    // One extra byte detects growth without allocating for an unbounded file.
+    if dir.read_range_confined(cx, rel, 0, expected.saturating_add(1), buf)? != expected {
+        return Err(CliError::UsageText(crate::format_usage_text(&format_args!(
+            "`blaze codemod`: size changed while reading `{}`", rel.as_str()
+        ))));
+    }
+    Ok(())
+}
 
-    match apply_rule_to_file_in(display_path, src, rule, add_use, heap_alloc) {
-        Ok(Some(plan)) => {
-            plans.push(plan);
-            plan_paths.push(rel.clone());
-            Ok(())
+#[cfg(test)]
+mod tests {
+    use bstd::args::{ArgList, Args};
+    use bstd::io::{Io, Limits, SimWorld};
+
+    use super::{CliError, command, is_test_path};
+
+    #[test]
+    fn missing_target_is_not_an_empty_successful_walk() {
+        let io = Io::simulated(SimWorld::new(1, Limits::USUAL));
+        let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("context");
+        let fs = io.need_fs().expect("files");
+        let out = io.need_out().expect("stdout");
+        let heap = blaze_own::testing::heap();
+        let args = Args::from_list(ArgList::from_slices_in(
+            &["blaze", "codemod", "--rename-path", "old", "--to", "new", "--in", "missing"],
+            heap.shared(),
+        ));
+        match command(&cx, &args, &fs, &out, heap) {
+            Err(CliError::UsageText(message)) => assert!(message.as_str().contains("no such target")),
+            Err(err) => panic!("unexpected error: {err}"),
+            Ok(status) => panic!("missing target returned {status:?}"),
         }
-        Ok(None) => Ok(()),
-        Err(err) => Err(CliError::UsageText(crate::format_usage_text(&format_args!(
-            "`blaze codemod`: {err}"
-        )))),
+    }
+
+    #[test]
+    fn explicitly_targeted_tests_follow_the_walk_policy() {
+        assert!(is_test_path("tests/nested/α.rs"));
+        assert!(is_test_path("/repo/src/α_tests.rs"));
+        assert!(is_test_path("src/tests.rs"));
+        assert!(!is_test_path("latest_tests/src/contest.rs"));
     }
 }

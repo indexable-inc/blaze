@@ -26,8 +26,8 @@ use bstd::cli::cache::{
     decode_cache_entry_in, encode_cache_entry_in,
 };
 use bstd::cli::complete::{
-    Candidate, DynamicNeed, Shell, format_candidates_into, plan_completions_in,
-    render_completions_in, split_command_line_in,
+    Candidate, CompleteTarget, DynamicNeed, Shell, format_candidates_into, plan_completions_in,
+    render_completions_in, resolve_complete_target, split_command_line_in,
 };
 use bstd::cli::man::{ManOptions, render_all_man_pages_in, render_man_in};
 use bstd::cli::{Matches, ParseOutcome};
@@ -133,14 +133,29 @@ fn optional_non_empty_env<'e>(env: Option<&'e Env>, name: &str, why: Ignore) -> 
 }
 
 fn require_home<'e>(env: Option<&'e Env>, what: &str, heap: &'static Heap) -> Result<&'e str, CliError> {
-    non_empty_env(env, "HOME")?.ok_or_else(|| {
+    let home = non_empty_env(env, "HOME")?.ok_or_else(|| {
         shell_err(format_args!("{what}: HOME environment variable is not set"), heap)
-    })
+    })?;
+    install_base(home)
+}
+
+// Validate before appending suffixes. In particular "/" must never become an
+// empty prefix, which would put user completions in a system directory.
+fn install_base(raw: &str) -> Result<&str, CliError> {
+    let base = raw.trim_end_matches('/');
+    let Some(relative) = base.strip_prefix('/') else {
+        return Err(CliError::Usage("HOME and XDG install paths must be absolute and below root"));
+    };
+    if base.chars().any(char::is_control) {
+        return Err(CliError::Usage("control character in installation path"));
+    }
+    Path::new(relative)?;
+    Ok(base)
 }
 
 fn xdg_config_home<'a>(env: Option<&'a Env>, home: &'a str, alloc: Alloc<'a>) -> Result<OwnString<Alloc<'a>>, CliError> {
     if let Some(dir) = non_empty_env(env, "XDG_CONFIG_HOME")? {
-        return Ok(OwnString::from_str_in(dir.trim_end_matches('/'), alloc));
+        return Ok(OwnString::from_str_in(install_base(dir)?, alloc));
     }
     let mut out = OwnString::new_in(alloc);
     out.push_str(home.trim_end_matches('/'));
@@ -150,7 +165,7 @@ fn xdg_config_home<'a>(env: Option<&'a Env>, home: &'a str, alloc: Alloc<'a>) ->
 
 fn xdg_data_home<'a>(env: Option<&'a Env>, home: &'a str, alloc: Alloc<'a>) -> Result<OwnString<Alloc<'a>>, CliError> {
     if let Some(dir) = non_empty_env(env, "XDG_DATA_HOME")? {
-        return Ok(OwnString::from_str_in(dir.trim_end_matches('/'), alloc));
+        return Ok(OwnString::from_str_in(install_base(dir)?, alloc));
     }
     let mut out = OwnString::new_in(alloc);
     out.push_str(home.trim_end_matches('/'));
@@ -167,31 +182,25 @@ fn open_abs_dir(
     abs_dir: &str,
     heap: &'static Heap,
 ) -> Result<Dir<ReadWrite>, CliError> {
-    let trimmed = abs_dir.trim_end_matches('/');
+    let trimmed = install_base(abs_dir)?;
     let relative = home.map(|v| v.trim_end_matches('/')).filter(|v| !v.is_empty()).and_then(|h| {
         let rel = trimmed.strip_prefix(h)?.strip_prefix('/')?;
         (!rel.is_empty()).then_some((h, rel))
     });
-    if let Some((h, rel)) = relative {
-        let rel_path = Path::new(rel)?;
-        return fs.home(cx, h, &rel_path).map_err(|err| {
+    let (root, rel) = relative.unwrap_or(("/", trimmed.trim_start_matches('/')));
+    let open = |path: &Path| {
+        fs.home(cx, root, path).map_err(|err| {
             shell_err(format_args!("cannot open directory `{abs_dir}`: {err}"), heap)
-        });
-    }
-
-    let Some(rel) = trimmed.strip_prefix('/') else {
-        return Err(shell_err(
-            format_args!("expected absolute directory path, got `{abs_dir}`"),
-            heap,
-        ));
+        })
     };
-    if rel.is_empty() {
-        return Err(shell_err(format_args!("cannot write directly into `/`"), heap));
+    if let Some((parent, leaf)) = rel.rsplit_once('/') {
+        let dir = open(&Path::new(parent)?)?;
+        let leaf = Path::new(leaf)?;
+        // Check the entire target relative to the native driver root before publication.
+        drop(dir.entries_confined(cx, &leaf)?);
+        return Ok(dir.subdir(&leaf));
     }
-    let rel_path = Path::new(rel)?;
-    fs.home(cx, "/", &rel_path).map_err(|err| {
-        shell_err(format_args!("cannot open directory `{abs_dir}`: {err}"), heap)
-    })
+    open(&Path::new(rel)?)
 }
 
 /// Opens an absolute OR checkout-relative output directory via `bstd::fs::Fs`.
@@ -208,7 +217,11 @@ fn open_target_dir(
     }
     match checkout::checkout(Some(raw_dir), frame)? {
         checkout::Checkout::Here => Ok(fs.root()),
-        checkout::Checkout::Under(rel) => Ok(fs.open_dir(cx, &rel)?),
+        checkout::Checkout::Under(rel) => {
+            // Reject an existing symlink in any checkout-relative component.
+            drop(fs.root().entries_confined(cx, &rel)?);
+            Ok(fs.open_dir(cx, &rel)?)
+        }
     }
 }
 
@@ -231,6 +244,41 @@ fn publish_in_abs_dir(
     Ok(())
 }
 
+// The renderers quote prose, but emit these tokens directly into shell case
+// patterns, function definitions, compgen word lists and man page filenames.
+fn validate_tokens(cmd: &bstd::cli::CommandSpec<'_>) -> Result<(), CliError> {
+    fn token(s: &str) -> Result<(), CliError> {
+        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':')) {
+            return Err(CliError::Text { what: "invalid shell token in Blaze CLI specification" });
+        }
+        Ok(())
+    }
+    token(cmd.name)?;
+    for (long, short) in cmd.flags.iter().map(|f| (f.long, f.short))
+        .chain(cmd.opts.iter().map(|o| (o.long, o.short)))
+    {
+        token(long)?;
+        if short.is_some_and(|ch| !ch.is_ascii_alphanumeric()) {
+            return Err(CliError::Text { what: "invalid short flag in Blaze CLI specification" });
+        }
+    }
+    for values in cmd.opts.iter().map(|o| o.possible_values)
+        .chain(cmd.positionals.iter().map(|p| p.possible_values))
+    {
+        for value in values {
+            token(value.name)?;
+        }
+    }
+    for sub in cmd.subcommands {
+        token(sub.name)?;
+        for alias in sub.aliases {
+            token(alias)?;
+        }
+        validate_tokens(sub.spec)?;
+    }
+    Ok(())
+}
+
 fn render_blaze_completions_in<'a>(
     shell: Shell,
     alloc: Alloc<'a>,
@@ -242,13 +290,13 @@ fn render_blaze_completions_in<'a>(
         // or `blaze run ~ripg<Tab>` -> `github:BurntSushi/ripgrep`) is not filtered out by Zsh.
         const OLD: &str = "_describe -t dynamic 'completions' entries\n";
         const NEW: &str = "_describe -t dynamic 'completions' entries -U\n";
-        if let Some(pos) = script.as_str().find(OLD) {
-            let mut patched = OwnString::new_in(alloc);
-            patched.push_str(&script.as_str()[..pos]);
-            patched.push_str(NEW);
-            patched.push_str(&script.as_str()[pos + OLD.len()..]);
-            return Ok(patched);
-        }
+        let (before, after) = script.as_str().split_once(OLD)
+            .ok_or(CliError::Text { what: "missing zsh dynamic completion hook" })?;
+        let mut patched = OwnString::new_in(alloc);
+        patched.push_str(before);
+        patched.push_str(NEW);
+        patched.push_str(after);
+        return Ok(patched);
     }
     Ok(script)
 }
@@ -287,6 +335,7 @@ fn completions(
 
     let install = parsed.flag("install");
     let shell_arg = parsed.positional(0);
+    validate_tokens(&BLAZE_APP)?;
 
     if !install {
         let Some(raw_shell) = shell_arg else {
@@ -387,8 +436,8 @@ fn install_optional_zsh_site_functions(
                 continue;
             }
         };
-        let exists_as_dir = match zsh_dir.stat(cx, &site_rel) {
-            Ok(Some(meta)) => meta.dir,
+        let exists_as_dir = match zsh_dir.entries_confined(cx, &site_rel) {
+            Ok(Some(_)) => true,
             Ok(None) => false,
             Err(err) => {
                 bstd::error::ignored(err, Ignore::OptionalZshSiteDir);
@@ -427,6 +476,7 @@ fn man(
     let install = parsed.flag("install");
     let out_dir = parsed.opt("out-dir");
     let cmd_arg = parsed.positional(0);
+    validate_tokens(&BLAZE_APP)?;
 
     if install && out_dir.is_some() {
         return Err(CliError::Usage(
@@ -514,8 +564,7 @@ fn complete(
     heap: &'static Heap,
 ) -> Result<Status, CliError> {
     let frame = cx.frame();
-    let erased = Erased::new(frame);
-    let alloc = erased.handle();
+    let alloc = heap.alloc();
     let Some(parsed) = parse_shell_args(cx, args, out, alloc)? else { return Ok(Status::OK) };
 
     let shell = parsed
@@ -527,6 +576,9 @@ fn complete(
         .opt_parse::<usize>("index")
         .map_err(parse_error_to_cli)?;
 
+    if parsed.opt("line").is_some() && parsed.saw_passthrough() {
+        return Err(CliError::Usage("use either --line or -- followed by words"));
+    }
     let split_owned = match parsed.opt("line") {
         Some(line) => Some(
             split_command_line_in(line, alloc)
@@ -546,26 +598,26 @@ fn complete(
         }
     }
 
+    // Fish may omit an empty current token, so len itself is a valid insertion point.
+    let cursor_index = explicit_index.unwrap_or_else(|| words.len().saturating_sub(1));
+    let Some(previous) = words.as_slice().get(..cursor_index) else {
+        return Err(CliError::Usage("completion index exceeds the word count"));
+    };
     if words.is_empty() {
         return Ok(Status::OK);
     }
-
-    let cursor_index = explicit_index.unwrap_or_else(|| words.len().saturating_sub(1));
     let plan = plan_completions_in(&BLAZE_APP, words.as_slice(), cursor_index, alloc)
         .map_err(|_| CliError::Text { what: "cannot plan completions" })?;
 
-    let mut merged: OwnVec<Candidate<Alloc<'_>>, Alloc<'_>> = OwnVec::new_in(alloc);
-    for cand in plan.static_candidates {
-        push_unique_candidate(&mut merged, cand);
-    }
-
+    let mut merged = plan.static_candidates;
+    let static_count = merged.len();
     for need in plan.dynamic.as_slice() {
         resolve_dynamic_need(
             cx,
             fs,
             env,
             clock,
-            words.as_slice(),
+            previous,
             *need,
             &mut merged,
             frame,
@@ -574,24 +626,51 @@ fn complete(
         );
     }
 
+    // Static candidates already include an inline option. Dynamic providers
+    // only see the value query, so restore the option on their results.
+    if merged.len() > static_count && words.as_slice().get(cursor_index).is_some_and(|w| w.starts_with("--") && w.contains('=')) {
+        if let CompleteTarget::OptValue { inline_flag: Some(flag), .. } =
+            resolve_complete_target(&BLAZE_APP, words.as_slice(), cursor_index)
+        {
+            for candidate in merged.as_mut_slice().iter_mut().skip(static_count) {
+                let mut value = OwnString::from_str_in(flag, alloc);
+                value.push_str(candidate.value.as_str());
+                candidate.value = value;
+            }
+        }
+    }
     let mut rendered = OwnString::new_in(alloc);
-    if format_candidates_into(shell, merged.as_slice(), &mut rendered).is_err() {
-        return Err(CliError::Text { what: "cannot format completion candidates" });
+    // Keep provider priority and the first description without rescanning the output.
+    let mut seen = blaze_own::BTreeSet::new_in(alloc);
+    for candidate in merged.as_slice() {
+        let value = candidate.value.as_str();
+        if safe_completion_word(value) && seen.insert(value) {
+            format_candidates_into(shell, core::slice::from_ref(candidate), &mut rendered)
+                .map_err(|_| CliError::Text { what: "cannot format completion candidates" })?;
+        }
     }
     if !rendered.is_empty() {
+        // The formatter escapes field separators. Strip remaining terminal controls in descriptions.
+        if rendered.as_str().chars().any(|ch| ch.is_control() && !matches!(ch, '\n' | '\t')) {
+            let mut clean = OwnString::new_in(alloc);
+            for ch in rendered.as_str().chars() {
+                if !ch.is_control() || matches!(ch, '\n' | '\t') {
+                    clean.push(ch);
+                }
+            }
+            rendered = clean;
+        }
         out.write_all(cx, rendered.as_bytes())?;
     }
     Ok(Status::OK)
 }
 
-fn push_unique_candidate<'a>(
-    out: &mut OwnVec<Candidate<Alloc<'a>>, Alloc<'a>>,
-    cand: Candidate<Alloc<'a>>,
-) {
-    if out.as_slice().iter().any(|existing| existing.value.as_str() == cand.value.as_str()) {
-        return;
-    }
-    out.push(cand);
+// All supported scripts insert these as shell words. Reject syntax before
+// rendering so a filename or cache entry cannot introduce another command.
+fn safe_completion_word(value: &str) -> bool {
+    !value.is_empty() && !value.starts_with('=') && value.chars().all(|ch| {
+        ch.is_alphanumeric() || matches!(ch, '-' | '_' | '.' | '/' | ':' | '=' | '+' | '@' | ',')
+    })
 }
 
 #[expect(clippy::too_many_arguments, reason = "dynamic completion dispatcher passes explicit capabilities and allocators")]
@@ -662,33 +741,12 @@ fn resolve_local_dirs_and_rs<'a>(
     let (dir_prefix, scan_rel, leaf_prefix) = match query.rsplit_once('/') {
         Some((parent, leaf)) => {
             let clean = parent.trim_start_matches("./").trim_end_matches('/');
-            (Some(parent), clean, leaf)
+            (Some(parent), if clean == "." { "" } else { clean }, leaf)
         }
         None => (None, "", query),
     };
 
-    let entries = if scan_rel.is_empty() {
-        match root.own_entries(cx) {
-            Ok(e) => e,
-            Err(err) => {
-                bstd::error::ignored(err, Ignore::WorkspaceScanIo);
-                return;
-            }
-        }
-    } else {
-        let Ok(path) = Path::new(scan_rel) else {
-            return;
-        };
-        match root.entries(cx, &path) {
-            Ok(Some(e)) => e,
-            Ok(None) => return,
-            Err(err) => {
-                bstd::error::ignored(err, Ignore::WorkspaceScanIo);
-                return;
-            }
-        }
-    };
-
+    let Some(entries) = workspace_entries(cx, &root, scan_rel) else { return };
     let at = if scan_rel.is_empty() { InPackage::Root } else { InPackage::Beneath };
     let show_hidden = leaf_prefix.starts_with('.');
     let mut emitted = 0usize;
@@ -707,36 +765,24 @@ fn resolve_local_dirs_and_rs<'a>(
         if !name.starts_with(leaf_prefix) {
             continue;
         }
-        match entries.kind(i) {
-            EntryKind::Dir => {
-                let mut val = OwnString::new_in(alloc);
-                if let Some(prefix) = dir_prefix {
-                    val.push_str(prefix);
-                    val.push('/');
-                }
-                val.push_str(name);
-                val.push('/');
-                if let Ok(cand) = Candidate::with_group_in(val.as_str(), "directory", "local", alloc) {
-                    push_unique_candidate(out, cand);
-                    emitted += 1;
-                }
-            }
-            EntryKind::File if edition::is_source_path(name) => {
-                let mut val = OwnString::new_in(alloc);
-                if let Some(prefix) = dir_prefix {
-                    val.push_str(prefix);
-                    val.push('/');
-                }
-                val.push_str(name);
-                let desc = if edition::is_bl_file(name) { "Blaze source file" } else { "Rust source file" };
-                if let Ok(cand) =
-                    Candidate::with_group_in(val.as_str(), desc, "local", alloc)
-                {
-                    push_unique_candidate(out, cand);
-                    emitted += 1;
-                }
-            }
-            EntryKind::File | EntryKind::Link | EntryKind::Other | EntryKind::Gone | EntryKind::Unknown => {}
+        let desc = match entries.kind(i) {
+            EntryKind::Dir => "directory",
+            EntryKind::File if edition::is_bl_file(name) => "Blaze source file",
+            EntryKind::File if edition::is_source_path(name) => "Rust source file",
+            EntryKind::File | EntryKind::Link | EntryKind::Other | EntryKind::Gone | EntryKind::Unknown => continue,
+        };
+        let mut val = OwnString::new_in(alloc);
+        if let Some(prefix) = dir_prefix {
+            val.push_str(prefix);
+            val.push('/');
+        }
+        val.push_str(name);
+        if is_dir {
+            val.push('/');
+        }
+        if safe_completion_word(val.as_str()) {
+            push_grouped(out, val.as_str(), desc, "local", alloc);
+            emitted += 1;
         }
     }
 }
@@ -776,12 +822,13 @@ fn resolve_run_targets<'a>(
     let count = search_with_overlay(overlay, query, &mut matches);
 
     let mut desc = OwnString::new_in(alloc);
-    for m in matches.get(..count).unwrap_or(&[]) {
+    for m in matches.iter().take(count) {
         desc.clear();
-        let _ = write_completion_description(m.entry, &mut desc);
-        if let Ok(cand) = Candidate::with_group_in(m.entry.target, desc.as_str(), "packages", alloc) {
-            push_unique_candidate(out, cand);
+        if let Err(err) = write_completion_description(m.entry, &mut desc) {
+            bstd::error::ignored(err, Ignore::WorkspaceScanIo);
+            desc.clear();
         }
+        push_grouped(out, m.entry.target, desc.as_str(), "packages", alloc);
     }
 }
 
@@ -801,61 +848,38 @@ fn resolve_github_repos<'a>(
     alloc: Alloc<'a>,
     heap: &'static Heap,
 ) {
-    let home = optional_non_empty_env(env, "HOME", Ignore::CompletionCacheIo);
-    let cache_dir = home.and_then(|h| {
-        let rel = Path::new(blaze_paths::home::COMPLETIONS).ok()?;
-        match fs.home(cx, h, &rel) {
-            Ok(d) => Some(d),
-            Err(err) => {
-                bstd::error::ignored(err, Ignore::CompletionCacheIo);
-                None
-            }
+    let cache_dir = match completion_cache_dir(cx, fs, env) {
+        Ok(dir) => dir,
+        Err(err) => {
+            bstd::error::ignored(err, Ignore::CompletionCacheIo);
+            None
         }
-    });
-
+    };
+    let now_secs = clock.wall().secs();
     // Short queries (< 2 chars and no `owner/`) never hit the network: serve any matching cached
     // entries so Tab stays instant and never blocks.
-    if query.len() < 2 && !query.contains('/') {
+    if query.chars().nth(1).is_none() && !query.contains('/') {
         if let Some(ref dir) = cache_dir {
-            collect_cached_github_prefix(cx, dir, query, out, frame, alloc);
+            collect_cached_github_prefix(cx, dir, query, now_secs, out, frame, alloc);
         }
         return;
     }
 
-    let now_secs = clock.wall().secs();
-    let cache_leaf = cache_filename_in("github-repo", query, alloc)
-        .ok()
-        .and_then(|name| Path::new(name.as_str()).ok());
-    let mut stale_entry: Option<CompletionCacheEntry<Alloc<'a>>> = None;
-
+    let cache_leaf = github_cache_path(query, alloc);
+    let mut stale_entry = None;
     if let (Some(dir), Some(leaf)) = (&cache_dir, &cache_leaf) {
-        let mut raw = Bytes::new_in(frame, "github completion cache read");
-        match dir.read_all(cx, leaf, &mut raw) {
-            Ok(_) if raw.as_slice().len() > MAX_CACHE_BYTES => {}
-            Ok(_) => {
-                if let Ok(text) = core::str::from_utf8(raw.as_slice()) {
-                    match decode_cache_entry_in(text, alloc) {
-                        Ok(entry) => match entry.freshness(now_secs, GITHUB_CACHE_STALE_GRACE_SECS) {
-                            CacheFreshness::Fresh => {
-                                for cand in entry.candidates {
-                                    push_unique_candidate(out, cand);
-                                }
-                                return;
-                            }
-                            CacheFreshness::StaleUsable => {
-                                stale_entry = Some(entry);
-                            }
-                            CacheFreshness::Expired => {}
-                        },
-                        Err(err) => {
-                            bstd::error::ignored(err, Ignore::CompletionCacheDecode);
+        if let Some(entry) = read_github_cache(cx, dir, leaf, now_secs, frame, alloc) {
+            if entry.key.as_str().strip_prefix("github-repo:") == Some(query) {
+                match entry.freshness(now_secs, GITHUB_CACHE_STALE_GRACE_SECS) {
+                    CacheFreshness::Fresh => {
+                        for cand in entry.candidates {
+                            out.push(cand);
                         }
+                        return;
                     }
+                    CacheFreshness::StaleUsable => stale_entry = Some(entry),
+                    CacheFreshness::Expired => {}
                 }
-            }
-            Err(err) if matches!(err.kind, FsKind::NotFound) => {}
-            Err(err) => {
-                bstd::error::ignored(err, Ignore::CompletionCacheIo);
             }
         }
     }
@@ -867,7 +891,7 @@ fn resolve_github_repos<'a>(
     ) else {
         if let Some(entry) = stale_entry {
             for cand in entry.candidates {
-                push_unique_candidate(out, cand);
+                out.push(cand);
             }
         }
         return;
@@ -880,34 +904,27 @@ fn resolve_github_repos<'a>(
         fetch_github_candidates_live(env, endpoint.url.as_str(), alloc, heap)
     };
     if let Some(fresh_candidates) = fresh {
+        let mut key = OwnString::from_str_in("github-repo:", alloc);
+        key.push_str(query);
+        let entry = CompletionCacheEntry {
+            key,
+            fetched_at_secs: now_secs,
+            ttl_secs: GITHUB_CACHE_TTL_SECS,
+            candidates: fresh_candidates,
+        };
         if let (Some(dir), Some(leaf)) = (&cache_dir, &cache_leaf) {
-            let mut key = OwnString::from_str_in("github-repo:", alloc);
-            key.push_str(query);
-            let mut to_store = OwnVec::new_in(alloc);
-            for c in fresh_candidates.as_slice() {
-                if let Ok(copy) = Candidate::with_group_in(
-                    c.value.as_str(),
-                    c.description.as_str(),
-                    c.group.as_ref().map_or("github", OwnString::as_str),
-                    alloc,
-                ) {
-                    to_store.push(copy);
+            match encode_cache_entry_in(&entry, alloc) {
+                Ok(encoded) if encoded.len() <= MAX_CACHE_BYTES => {
+                    if let Err(err) = dir.publish_unsynced(cx, leaf, Content::bytes(encoded.as_bytes()), Unsynced::No) {
+                        bstd::error::ignored(err, Ignore::CompletionCacheIo);
+                    }
                 }
-            }
-            let entry = CompletionCacheEntry {
-                key,
-                fetched_at_secs: now_secs,
-                ttl_secs: GITHUB_CACHE_TTL_SECS,
-                candidates: to_store,
-            };
-            if let Ok(encoded) = encode_cache_entry_in(&entry, alloc) {
-                if let Err(err) = dir.publish_unsynced(cx, leaf, Content::bytes(encoded.as_bytes()), Unsynced::No) {
-                    bstd::error::ignored(err, Ignore::CompletionCacheIo);
-                }
+                Ok(_) => {}
+                Err(err) => bstd::error::ignored(err, Ignore::CompletionCacheIo),
             }
         }
-        for cand in fresh_candidates {
-            push_unique_candidate(out, cand);
+        for cand in entry.candidates {
+            out.push(cand);
         }
         return;
     }
@@ -915,15 +932,104 @@ fn resolve_github_repos<'a>(
     // Timeout, offline, or simulated world: serve stale cache gracefully if available.
     if let Some(entry) = stale_entry {
         for cand in entry.candidates {
-            push_unique_candidate(out, cand);
+            out.push(cand);
         }
     }
+}
+
+fn completion_cache_dir(
+    cx: &Cx,
+    fs: &Fs,
+    env: Option<&Env>,
+) -> Result<Option<Dir<ReadWrite>>, CliError> {
+    let Some(root) = blaze_tool_rt::home::HomeRoot::from_env(env)? else { return Ok(None) };
+    let dir = root.open_private(cx, fs)
+        .map_err(|err| CliError::UsageText(format_usage_text(&err)))?;
+    let path = Path::new(blaze_paths::home::names::COMPLETIONS)?;
+    // Inspect the single component without listing every cached query.
+    match dir.look(cx, &path)?.look.kind {
+        EntryKind::Dir | EntryKind::Gone => Ok(Some(dir.subdir(&path))),
+        EntryKind::File | EntryKind::Link | EntryKind::Other | EntryKind::Unknown => {
+            Err(CliError::Text { what: "expected a real completion cache directory" })
+        }
+    }
+}
+
+fn github_cache_path(query: &str, alloc: Alloc<'_>) -> Option<Path> {
+    let name = match cache_filename_in("github-repo", query, alloc) {
+        Ok(name) => name,
+        Err(err) => {
+            bstd::error::ignored(err, Ignore::CompletionCacheIo);
+            return None;
+        }
+    };
+    match Path::new(name.as_str()) {
+        Ok(path) => Some(path),
+        Err(err) => {
+            bstd::error::ignored(err, Ignore::CompletionCacheIo);
+            None
+        }
+    }
+}
+
+fn read_github_cache<'a>(
+    cx: &Cx,
+    dir: &Dir<ReadWrite>,
+    leaf: &Path,
+    now_secs: u64,
+    frame: &Frame,
+    alloc: Alloc<'a>,
+) -> Option<CompletionCacheEntry<Alloc<'a>>> {
+    let mut raw = Bytes::new_in(frame, "github completion cache read");
+    match dir.read_range_confined(cx, leaf, 0, MAX_CACHE_BYTES + 1, &mut raw) {
+        Ok(len) if len <= MAX_CACHE_BYTES => {}
+        Ok(_) => return None,
+        Err(err) if matches!(err.kind, FsKind::NotFound) => return None,
+        Err(err) => {
+            bstd::error::ignored(err, Ignore::CompletionCacheIo);
+            return None;
+        }
+    }
+    let text = match core::str::from_utf8(raw.as_slice()) {
+        Ok(text) => text,
+        Err(err) => {
+            bstd::error::ignored(err, Ignore::CompletionCacheDecode);
+            return None;
+        }
+    };
+    let entry = match decode_cache_entry_in(text, alloc) {
+        Ok(entry) => entry,
+        Err(err) => {
+            bstd::error::ignored(err, Ignore::CompletionCacheDecode);
+            return None;
+        }
+    };
+    let query = entry.key.as_str().strip_prefix("github-repo:")?;
+    if entry.fetched_at_secs > now_secs || entry.ttl_secs > GITHUB_CACHE_TTL_SECS
+        || matches!(entry.freshness(now_secs, GITHUB_CACHE_STALE_GRACE_SECS), CacheFreshness::Expired)
+        || github_cache_path(query, alloc)?.as_str() != leaf.as_str()
+        || !entry.candidates.as_slice().iter().all(|cand| valid_github_target(cand.value.as_str()))
+    {
+        return None;
+    }
+    Some(entry)
+}
+
+fn valid_github_target(value: &str) -> bool {
+    let Some((owner, repo)) = value.strip_prefix("github:").and_then(|name| name.split_once('/')) else {
+        return false;
+    };
+    [owner, repo].iter().all(|part| {
+        !part.is_empty() && !matches!(*part, "." | "..")
+            && part.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    })
 }
 
 fn collect_cached_github_prefix<'a>(
     cx: &Cx,
     cache_dir: &Dir<ReadWrite>,
     query: &str,
+    now_secs: u64,
     out: &mut OwnVec<Candidate<Alloc<'a>>, Alloc<'a>>,
     frame: &Frame,
     alloc: Alloc<'a>,
@@ -955,15 +1061,7 @@ fn collect_cached_github_prefix<'a>(
             continue;
         };
         scanned += 1;
-        let mut raw = Bytes::new_in(frame, "warm github cache read");
-        if cache_dir.read_all(cx, &leaf, &mut raw).is_err() || raw.as_slice().len() > MAX_CACHE_BYTES
-        {
-            continue;
-        }
-        let Ok(text) = core::str::from_utf8(raw.as_slice()) else {
-            continue;
-        };
-        let Ok(entry) = decode_cache_entry_in(text, alloc) else {
+        let Some(entry) = read_github_cache(cx, cache_dir, &leaf, now_secs, frame, alloc) else {
             continue;
         };
         for cand in entry.candidates {
@@ -971,9 +1069,8 @@ fn collect_cached_github_prefix<'a>(
                 break;
             }
             if starts_with_ignore_ascii_case(cand.value.as_str(), prefix.as_str()) {
-                let before = out.len();
-                push_unique_candidate(out, cand);
-                if out.len() > before {
+                if !out.as_slice().iter().rev().take(added).any(|prior| prior.value.as_str() == cand.value.as_str()) {
+                    out.push(cand);
                     added += 1;
                 }
             }
@@ -1061,7 +1158,7 @@ fn fetch_github_candidates_live<'a>(
             bstd::error::ignored(err, Ignore::CompletionNetworkFetch);
             return None;
         }
-        Ok(_) => return None,
+        Ok(None | Some((_, Fetched::TimedOut | Fetched::Answered { .. }))) => return None,
         Err(err) => {
             bstd::error::ignored(err, Ignore::CompletionNetworkFetch);
             return None;
@@ -1084,21 +1181,16 @@ fn fetch_github_candidates_live<'a>(
     for item in parsed.0.as_slice() {
         let mut value = OwnString::from_str_in("github:", alloc);
         value.push_str(item.insert.as_str());
-        let mut desc = OwnString::new_in(alloc);
-        if !item.detail.is_empty() {
-            desc.push_str(item.detail.as_str());
-        }
-        if !item.doc.is_empty() {
-            if !desc.is_empty() {
-                desc.push_str(" · ");
-            }
-            let room = MAX_GITHUB_DESC_BYTES.saturating_sub(desc.len());
-            if room > 4 {
+        if valid_github_target(value.as_str()) {
+            let mut desc = OwnString::new_in(alloc);
+            push_truncated_str(&mut desc, item.detail.as_str(), MAX_GITHUB_DESC_BYTES);
+            let sep = if desc.is_empty() { "" } else { " · " };
+            let room = MAX_GITHUB_DESC_BYTES.saturating_sub(desc.len()).saturating_sub(sep.len());
+            if !item.doc.is_empty() && room >= '…'.len_utf8() {
+                desc.push_str(sep);
                 push_truncated_str(&mut desc, item.doc.as_str(), room);
             }
-        }
-        if let Ok(cand) = Candidate::with_group_in(value.as_str(), desc.as_str(), "github", alloc) {
-            out.push(cand);
+            push_grouped(&mut out, value.as_str(), desc.as_str(), "github", alloc);
         }
     }
     Some(out)
@@ -1109,7 +1201,7 @@ fn push_truncated_str(dst: &mut OwnString<Alloc<'_>>, text: &str, max_bytes: usi
         dst.push_str(text);
         return;
     }
-    let mut take = max_bytes.saturating_sub(1);
+    let Some(mut take) = max_bytes.checked_sub('…'.len_utf8()) else { return };
     while take > 0 && !text.is_char_boundary(take) {
         take -= 1;
     }
@@ -1119,31 +1211,53 @@ fn push_truncated_str(dst: &mut OwnString<Alloc<'_>>, text: &str, max_bytes: usi
     }
 }
 
+#[cfg(test)]
+#[test]
+fn completion_words_and_description_bounds() {
+    for word in ["", "=cmd", "$(x)", "a;b", "a\nb", "a\tb", "a b", "`cmd`", "a\\b"] {
+        assert!(!safe_completion_word(word));
+    }
+    assert!(safe_completion_word("fs=ro:."));
+    assert!(safe_completion_word("./café.rs"));
+    assert!(!valid_github_target("github:../../a"));
+    assert!(valid_github_target("github:owner/repo.rs"));
+    let mut desc = OwnString::new_in(blaze_own::testing::heap().alloc());
+    push_truncated_str(&mut desc, "ééé", 5);
+    assert_eq!(desc.as_str(), "é…");
+    push_truncated_str(&mut desc, "abc", 2);
+    assert_eq!(desc.as_str(), "é…");
+}
+
 // ---------------------------------------------------------------------------
 // Dynamic provider: workspace packages & binary targets
 // ---------------------------------------------------------------------------
 
-fn read_manifest_text<'a>(
+fn read_manifest_text<'b>(
     cx: &Cx,
     root: &Dir<ReadWrite>,
     rel_path: &str,
-    frame: &Frame,
-    alloc: Alloc<'a>,
-) -> Option<OwnString<Alloc<'a>>> {
-    let path = Path::new(rel_path).ok()?;
-    match root.stat(cx, &path) {
-        Ok(Some(m)) if !m.dir && usize::try_from(m.len).is_ok_and(|len| len <= MAX_MANIFEST_BYTES) => {}
+    buf: &'b mut Bytes<'_>,
+) -> Option<&'b str> {
+    let path = match Path::new(rel_path) {
+        Ok(path) => path,
+        Err(err) => {
+            bstd::error::ignored(err, Ignore::WorkspaceScanIo);
+            return None;
+        }
+    };
+    buf.clear();
+    // One extra byte distinguishes an oversized file from an exact fit, even
+    // if another process is replacing the manifest during completion.
+    match root.read_range_confined(cx, &path, 0, MAX_MANIFEST_BYTES + 1, buf) {
+        Ok(len) if len <= MAX_MANIFEST_BYTES => {}
         Ok(_) => return None,
         Err(err) => {
             bstd::error::ignored(err, Ignore::WorkspaceScanIo);
             return None;
         }
     }
-    let mut buf = Bytes::new_in(frame, "completion manifest read");
-    match root.read_all(cx, &path, &mut buf) {
-        Ok(_) => core::str::from_utf8(buf.as_slice())
-            .ok()
-            .map(|text| OwnString::from_str_in(text, alloc)),
+    match core::str::from_utf8(buf.as_slice()) {
+        Ok(text) => Some(text),
         Err(err) => {
             bstd::error::ignored(err, Ignore::WorkspaceScanIo);
             None
@@ -1151,158 +1265,64 @@ fn read_manifest_text<'a>(
     }
 }
 
-fn parse_toml_quoted_value(raw: &str) -> Option<&str> {
-    let trimmed = raw.trim();
-    let quote = trimmed.as_bytes().first().copied()?;
-    if quote != b'"' && quote != b'\'' {
-        return None;
-    }
-    let rest = trimmed.get(1..)?;
-    let end = rest.find(char::from(quote))?;
-    rest.get(..end)
-}
-
-fn extract_package_meta(toml: &str) -> (Option<&str>, Option<&str>) {
-    let mut in_package = false;
-    let mut name: Option<&str> = None;
-    let mut description: Option<&str> = None;
-
-    for raw_line in toml.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if line.starts_with('[') {
-            in_package = line == "[package]" || line.starts_with("[package]");
-            continue;
-        }
-        if !in_package {
-            continue;
-        }
-        if let Some((key, val)) = line.split_once('=') {
-            let k = key.trim();
-            if k == "name" && name.is_none() {
-                name = parse_toml_quoted_value(val);
-            } else if k == "description" && description.is_none() {
-                description = parse_toml_quoted_value(val);
+fn workspace_entries(cx: &Cx, root: &Dir<ReadWrite>, rel: &str) -> Option<bstd::fs::Entries> {
+    let result = if rel.is_empty() {
+        root.own_entries(cx).map(Some)
+    } else {
+        let path = match Path::new(rel) {
+            Ok(path) => path,
+            Err(err) => {
+                bstd::error::ignored(err, Ignore::WorkspaceScanIo);
+                return None;
             }
-        }
-    }
-    (name, description)
-}
-
-fn extract_bin_names<'t, 'a>(toml: &'t str, alloc: Alloc<'a>) -> OwnVec<&'t str, Alloc<'a>> {
-    let mut bins = OwnVec::new_in(alloc);
-    let mut in_bin = false;
-    for raw_line in toml.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if line.starts_with('[') {
-            in_bin = line == "[[bin]]" || line.starts_with("[[bin]]");
-            continue;
-        }
-        if !in_bin {
-            continue;
-        }
-        let name = line.split_once('=')
-            .filter(|(key, _)| key.trim() == "name")
-            .and_then(|(_, val)| parse_toml_quoted_value(val));
-        if let Some(name) = name {
-            bins.push(name);
-        }
-    }
-    bins
-}
-
-fn extract_workspace_members<'t, 'a>(toml: &'t str, alloc: Alloc<'a>) -> OwnVec<&'t str, Alloc<'a>> {
-    let mut members = OwnVec::new_in(alloc);
-    let mut in_workspace = false;
-    let mut in_members_array = false;
-
-    for raw_line in toml.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if !in_members_array && line.starts_with('[') {
-            in_workspace = line == "[workspace]" || line.starts_with("[workspace]");
-            continue;
-        }
-        if !in_workspace {
-            continue;
-        }
-        let scan = if in_members_array {
-            line
-        } else if let Some((_, val)) = line.split_once('=').filter(|(key, _)| key.trim() == "members") {
-            let Some(after_bracket) = val.trim().strip_prefix('[') else {
-                continue;
-            };
-            in_members_array = true;
-            after_bracket
-        } else {
-            continue;
         };
-
-        let mut rest = scan;
-        while !rest.is_empty() && members.len() < MAX_WORKSPACE_MEMBERS {
-            let trimmed = rest.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ',');
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                break;
-            }
-            if trimmed.starts_with(']') {
-                in_members_array = false;
-                break;
-            }
-            let Some(quote) = trimmed.chars().next().filter(|q| matches!(*q, '"' | '\'')) else {
-                break;
-            };
-            let Some((item, tail)) = trimmed.strip_prefix(quote).and_then(|s| s.split_once(quote)) else {
-                break;
-            };
-            if !item.is_empty() {
-                members.push(item);
-            }
-            rest = tail;
+        root.entries_confined(cx, &path)
+    };
+    match result {
+        Ok(entries) => entries,
+        Err(err) => {
+            bstd::error::ignored(err, Ignore::WorkspaceScanIo);
+            None
         }
     }
-
-    members
 }
 
 fn collect_member_dirs<'a>(
     cx: &Cx,
     root: &Dir<ReadWrite>,
-    root_toml: &str,
+    workspace: bstd::toml::Item<'_, '_, '_>,
     alloc: Alloc<'a>,
 ) -> OwnVec<OwnString<Alloc<'a>>, Alloc<'a>> {
     let mut dirs = OwnVec::new_in(alloc);
-    let raw_members = extract_workspace_members(root_toml, alloc);
-
-    for &pattern in raw_members.as_slice() {
+    let Some(members) = workspace.get("members").filter(|v| v.is_array()) else { return dirs };
+    fn normalize<'d>(item: bstd::toml::Item<'d, '_, '_>) -> Option<&'d str> {
+        item.as_str().map(|s| s.trim_start_matches("./").trim_end_matches('/'))
+    }
+    let mut patterns = OwnVec::new_in(alloc);
+    for pattern in members.children().filter_map(normalize) {
+        if !pattern.is_empty() {
+            patterns.push(pattern);
+        }
+    }
+    patterns.as_mut_slice().sort_unstable();
+    patterns.dedup();
+    let mut excluded = OwnVec::new_in(alloc);
+    if let Some(exclude) = workspace.get("exclude").filter(|v| v.is_array()) {
+        for path in exclude.children().filter_map(normalize) {
+            excluded.push(path);
+        }
+        excluded.as_mut_slice().sort_unstable();
+    }
+    for &pattern in patterns.as_slice() {
         if dirs.len() >= MAX_WORKSPACE_MEMBERS {
             break;
         }
-        let clean = pattern.trim_start_matches("./").trim_end_matches('/');
-        if clean.is_empty() {
-            continue;
-        }
-        if let Some(parent) = clean.strip_suffix("/*") {
-            if parent.contains('*') || parent.contains('?') || parent.contains('[') {
+        let parent = if pattern == "*" { Some("") } else { pattern.strip_suffix("/*") };
+        if let Some(parent) = parent {
+            if parent.is_empty() && pattern != "*" || parent.contains(['*', '?', '[']) {
                 continue;
             }
-            let Ok(parent_path) = Path::new(parent) else {
-                continue;
-            };
-            let entries = match root.entries(cx, &parent_path) {
-                Ok(Some(e)) => e,
-                Ok(None) => continue,
-                Err(err) => {
-                    bstd::error::ignored(err, Ignore::WorkspaceScanIo);
-                    continue;
-                }
-            };
+            let Some(entries) = workspace_entries(cx, root, parent) else { continue };
             for i in 0..entries.len() {
                 if dirs.len() >= MAX_WORKSPACE_MEMBERS {
                     break;
@@ -1311,16 +1331,57 @@ fn collect_member_dirs<'a>(
                     continue;
                 }
                 let mut member = OwnString::from_str_in(parent, alloc);
-                member.push('/');
+                if !parent.is_empty() {
+                    member.push('/');
+                }
                 member.push_str(entries.name(i));
-                dirs.push(member);
+                if excluded.as_slice().binary_search(&member.as_str()).is_err() {
+                    dirs.push(member);
+                }
             }
-        } else if !clean.contains('*') && !clean.contains('?') && !clean.contains('[') {
-            dirs.push(OwnString::from_str_in(clean, alloc));
+        } else if !pattern.contains(['*', '?', '[']) && excluded.as_slice().binary_search(&pattern).is_err() {
+            dirs.push(OwnString::from_str_in(pattern, alloc));
         }
     }
-
+    dirs.as_mut_slice().sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
+    dirs.dedup_by(|a, b| a.as_str() == b.as_str());
     dirs
+}
+
+fn visit_workspace(
+    cx: &Cx,
+    root: &Dir<ReadWrite>,
+    frame: &Frame,
+    alloc: Alloc<'_>,
+    mut visit: impl FnMut(Option<&str>, bstd::toml::Item<'_, '_, '_>, &str),
+) {
+    let mut buf = Bytes::new_in(frame, "completion manifest read");
+    let Some(text) = read_manifest_text(cx, root, "Cargo.toml", &mut buf) else { return };
+    let mut dirs = OwnVec::new_in(alloc);
+    let mut inspect = |dir: Option<&str>, manifest: bstd::toml::Item<'_, '_, '_>| {
+        if let Some(name) = manifest.get("package").and_then(|p| p.get("name")).and_then(|v| v.as_str()) {
+            visit(dir, manifest, name);
+        }
+    };
+    if let Err(err) = bstd::toml::Document::with_parsed(text, bstd::toml::Limits::CARGO, alloc, |doc| {
+        inspect(None, doc.root());
+        if let Some(workspace) = doc.root().get("workspace") {
+            dirs = collect_member_dirs(cx, root, workspace, alloc);
+        }
+    }) {
+        bstd::error::ignored(err, Ignore::WorkspaceScanIo);
+        return;
+    }
+    for dir in dirs.as_slice() {
+        let mut path = OwnString::from_str_in(dir.as_str(), alloc);
+        path.push_str("/Cargo.toml");
+        let Some(text) = read_manifest_text(cx, root, path.as_str(), &mut buf) else { continue };
+        if let Err(err) = bstd::toml::Document::with_parsed(text, bstd::toml::Limits::CARGO, alloc, |doc| {
+            inspect(Some(dir.as_str()), doc.root());
+        }) {
+            bstd::error::ignored(err, Ignore::WorkspaceScanIo);
+        }
+    }
 }
 
 fn push_grouped<'a>(
@@ -1330,8 +1391,9 @@ fn push_grouped<'a>(
     group: &str,
     alloc: Alloc<'a>,
 ) {
-    if let Ok(candidate) = Candidate::with_group_in(name, description, group, alloc) {
-        push_unique_candidate(out, candidate);
+    match Candidate::with_group_in(name, description, group, alloc) {
+        Ok(candidate) => out.push(candidate),
+        Err(err) => bstd::error::ignored(err, Ignore::WorkspaceScanIo),
     }
 }
 
@@ -1343,121 +1405,46 @@ fn resolve_workspace_packages<'a>(
     frame: &Frame,
     alloc: Alloc<'a>,
 ) {
-    let root = fs.root();
-    let Some(root_toml) = read_manifest_text(cx, &root, "Cargo.toml", frame, alloc) else {
-        return;
-    };
-
-    let (root_name, root_desc) = extract_package_meta(root_toml.as_str());
-    if let Some(name) = root_name.filter(|name| name.starts_with(query)) {
-        push_grouped(out, name, root_desc.unwrap_or(""), "packages", alloc);
-    }
-
-    let member_dirs = collect_member_dirs(cx, &root, root_toml.as_str(), alloc);
-    for dir_name in member_dirs.as_slice() {
-        let mut manifest_path = OwnString::from_str_in(dir_name.as_str(), alloc);
-        manifest_path.push_str("/Cargo.toml");
-        let Some(toml) = read_manifest_text(cx, &root, manifest_path.as_str(), frame, alloc) else {
-            continue;
-        };
-        let (pkg_name, pkg_desc) = extract_package_meta(toml.as_str());
-        if let Some(name) = pkg_name.filter(|name| name.starts_with(query)) {
-            push_grouped(out, name, pkg_desc.unwrap_or(""), "packages", alloc);
+    visit_workspace(cx, &fs.root(), frame, alloc, |_, manifest, name| {
+        if name.starts_with(query) {
+            let description = manifest.get("package").and_then(|p| p.get("description")).and_then(|v| v.as_str());
+            push_grouped(out, name, description.unwrap_or(""), "packages", alloc);
         }
-    }
+    });
 }
 
 fn find_selected_package<'w>(words: &[&'w str]) -> Option<&'w str> {
-    let mut i = 0usize;
-    while let Some(&tok) = words.get(i) {
-        if tok == "--" {
-            break;
-        }
+    let mut args = words.iter().copied().take_while(|arg| *arg != "--");
+    while let Some(tok) = args.next() {
         if tok == "-p" || tok == "--package" {
-            return words.get(i + 1).copied();
+            return args.next().filter(|value| !value.is_empty() && !value.starts_with('-'));
         }
         if let Some(val) = tok.strip_prefix("--package=") {
-            return Some(val);
+            return (!val.is_empty()).then_some(val);
         }
         if let Some(val) = tok.strip_prefix("-p").filter(|v| !v.is_empty()) {
-            return Some(val);
+            let package = val.strip_prefix('=').unwrap_or(val);
+            return (!package.is_empty()).then_some(package);
         }
-        i += 1;
     }
     None
 }
 
-fn scan_bins_in_dir<'a>(
-    cx: &Cx,
-    root: &Dir<ReadWrite>,
-    prefix_dir: Option<&str>,
-    toml: &str,
-    query: &str,
-    out: &mut OwnVec<Candidate<Alloc<'a>>, Alloc<'a>>,
-    alloc: Alloc<'a>,
-) {
-    for bin_name in extract_bin_names(toml, alloc) {
-        if bin_name.starts_with(query) {
-            push_grouped(out, bin_name, "binary target", "bins", alloc);
-        }
-    }
+#[cfg(test)]
+#[test]
+fn package_selection_stops_at_guest_arguments() {
+    assert_eq!(find_selected_package(&["run", "-p", "--", "guest"]), None);
+    assert_eq!(find_selected_package(&["run", "--", "-p", "guest"]), None);
+    assert_eq!(find_selected_package(&["build", "-p=demo"]), Some("demo"));
+    assert_eq!(find_selected_package(&["build", "--package=demo"]), Some("demo"));
+}
 
-    // Default binary target when `src/main.rs` exists.
-    let main_rel = match prefix_dir {
-        Some(dir) => {
-            let mut s = OwnString::from_str_in(dir, alloc);
-            s.push_str("/src/main.rs");
-            s
-        }
-        None => OwnString::from_str_in("src/main.rs", alloc),
-    };
-    let has_main = Path::new(main_rel.as_str())
-        .ok()
-        .is_some_and(|path| matches!(root.stat(cx, &path), Ok(Some(meta)) if !meta.dir));
-    if has_main {
-        if let Some(name) = extract_package_meta(toml).0.filter(|name| name.starts_with(query)) {
-            push_grouped(out, name, "default binary (src/main.rs)", "bins", alloc);
-        }
-    }
-
-    // Auto-discovered `src/bin/*.rs` and `src/bin/*/main.rs`.
-    let bin_dir_rel = match prefix_dir {
-        Some(dir) => {
-            let mut s = OwnString::from_str_in(dir, alloc);
-            s.push_str("/src/bin");
-            s
-        }
-        None => OwnString::from_str_in("src/bin", alloc),
-    };
-    let Ok(bin_dir_path) = Path::new(bin_dir_rel.as_str()) else { return };
-    if let Ok(Some(entries)) = root.entries(cx, &bin_dir_path) {
-        for i in 0..entries.len() {
-            let entry_name = entries.name(i);
-            match entries.kind(i) {
-                EntryKind::File => {
-                    if let Some((stem, _)) = edition::strip_source_ext(entry_name).filter(|(stem, _)| stem.starts_with(query)) {
-                        push_grouped(out, stem, "src/bin target", "bins", alloc);
-                    }
-                }
-                EntryKind::Dir => {
-                    let has_main = ["main.bl", "main.rs"].into_iter().any(|main_file| {
-                        let mut sub_main = OwnString::from_str_in(bin_dir_rel.as_str(), alloc);
-                        sub_main.push('/');
-                        sub_main.push_str(entry_name);
-                        sub_main.push('/');
-                        sub_main.push_str(main_file);
-                        Path::new(sub_main.as_str())
-                            .ok()
-                            .is_some_and(|p| matches!(root.stat(cx, &p), Ok(Some(meta)) if !meta.dir))
-                    });
-                    if has_main && entry_name.starts_with(query) {
-                        push_grouped(out, entry_name, "src/bin target", "bins", alloc);
-                    }
-                }
-                EntryKind::Link | EntryKind::Other | EntryKind::Gone | EntryKind::Unknown => {}
-            }
-        }
-    }
+fn has_main(cx: &Cx, root: &Dir<ReadWrite>, dir: &str) -> bool {
+    workspace_entries(cx, root, dir).is_some_and(|entries| {
+        (0..entries.len()).any(|i| {
+            matches!(entries.name(i), "main.bl" | "main.rs") && entries.kind(i) == EntryKind::File
+        })
+    })
 }
 
 fn resolve_workspace_bins<'a>(
@@ -1470,31 +1457,55 @@ fn resolve_workspace_bins<'a>(
     alloc: Alloc<'a>,
 ) {
     let root = fs.root();
-    let Some(root_toml) = read_manifest_text(cx, &root, "Cargo.toml", frame, alloc) else {
-        return;
-    };
-
-    let selected_pkg = find_selected_package(words);
-    let (root_pkg, _) = extract_package_meta(root_toml.as_str());
-    if selected_pkg.is_none() || selected_pkg == root_pkg {
-        scan_bins_in_dir(cx, &root, None, root_toml.as_str(), query, out, alloc);
-    }
-
-    let member_dirs = collect_member_dirs(cx, &root, root_toml.as_str(), alloc);
-    for dir_name in member_dirs.as_slice() {
-        let mut manifest_path = OwnString::from_str_in(dir_name.as_str(), alloc);
-        manifest_path.push_str("/Cargo.toml");
-        let Some(toml) = read_manifest_text(cx, &root, manifest_path.as_str(), frame, alloc) else {
-            continue;
-        };
-        if let Some(wanted) = selected_pkg {
-            let (pkg_name, _) = extract_package_meta(toml.as_str());
-            if pkg_name != Some(wanted) {
-                continue;
+    let selected = find_selected_package(words);
+    visit_workspace(cx, &root, frame, alloc, |dir, manifest, name| {
+        if selected.is_some_and(|wanted| wanted != name) {
+            return;
+        }
+        if let Some(bins) = manifest.get("bin").filter(|v| v.is_array()) {
+            for bin in bins.children() {
+                if let Some(target) = bin.get("name").and_then(|v| v.as_str()).filter(|s| s.starts_with(query)) {
+                    push_grouped(out, target, "binary target", "bins", alloc);
+                }
             }
         }
-        scan_bins_in_dir(cx, &root, Some(dir_name.as_str()), toml.as_str(), query, out, alloc);
-    }
+        if manifest.get("package").and_then(|p| p.get("autobins")).and_then(|v| v.as_bool()) == Some(false) {
+            return;
+        }
+        let mut src = OwnString::new_in(alloc);
+        if let Some(dir) = dir {
+            src.push_str(dir);
+            src.push('/');
+        }
+        src.push_str("src");
+        if name.starts_with(query) && has_main(cx, &root, src.as_str()) {
+            push_grouped(out, name, "default binary", "bins", alloc);
+        }
+        src.push_str("/bin");
+        let Some(entries) = workspace_entries(cx, &root, src.as_str()) else { return };
+        for i in 0..entries.len() {
+            let entry = entries.name(i);
+            if !entry.starts_with(query) {
+                continue;
+            }
+            match entries.kind(i) {
+                EntryKind::File => {
+                    if let Some((stem, _)) = edition::strip_source_ext(entry).filter(|(s, _)| s.starts_with(query)) {
+                        push_grouped(out, stem, "src/bin target", "bins", alloc);
+                    }
+                }
+                EntryKind::Dir => {
+                    let mut subdir = OwnString::from_str_in(src.as_str(), alloc);
+                    subdir.push('/');
+                    subdir.push_str(entry);
+                    if has_main(cx, &root, subdir.as_str()) {
+                        push_grouped(out, entry, "src/bin target", "bins", alloc);
+                    }
+                }
+                EntryKind::Link | EntryKind::Other | EntryKind::Gone | EntryKind::Unknown => {}
+            }
+        }
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -1613,6 +1624,18 @@ mod tests {
     }
 
     #[test]
+    fn reject_ambiguous_install_roots_and_shell_syntax_in_tokens() {
+        for raw in ["", "/", "///", "relative", "/home/../etc", "/h/./x", "/h\n"] {
+            assert!(super::install_base(raw).is_err(), "{raw:?}");
+        }
+        assert_eq!(super::install_base("/h/").expect("home"), "/h");
+        let mut spec = super::BLAZE_APP;
+        assert!(super::validate_tokens(&spec).is_ok());
+        spec.name = "bad;command";
+        assert!(super::validate_tokens(&spec).is_err());
+    }
+
+    #[test]
     fn direct_and_dispatched_completion_keep_guest_flags_after_separator() {
         use blaze_tool_rt::sibling::{SiblingTool, normalize_tool_argv};
 
@@ -1630,6 +1653,23 @@ mod tests {
                 .expect("valid completion request")
                 .expect("guest --help is a completion word");
             assert_eq!(parsed.passthrough(), &["blaze", "run", "--help"]);
+            assert!(stdout_of(&io).is_empty());
+        }
+    }
+
+    #[test]
+    fn completion_rejects_out_of_bounds_cursor_and_conflicting_input() {
+        let heap = blaze_own::testing::heap();
+        for argv in [
+            ["blaze", "__complete", "--index", "2", "--", "blaze"],
+            ["blaze", "__complete", "--line", "blaze", "--", "blaze"],
+        ] {
+            let io = sim_with(&argv, &[]);
+            let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
+            assert!(complete(
+                &cx, &io.need_args().expect("args"), &io.need_fs().expect("fs"),
+                io.env().as_ref(), &io.need_clock().expect("clock"), &io.need_out().expect("out"), heap,
+            ).is_err());
             assert!(stdout_of(&io).is_empty());
         }
     }
@@ -1887,6 +1927,22 @@ mod tests {
         assert!(grant_out.contains("fs=ro:.\n"));
         assert!(grant_out.contains("fs=rw:.\n"));
         assert!(!grant_out.contains('\t'));
+
+        let inline = sim_with(
+            &["blaze", "__complete", "--shell", "bash", "--", "blaze", "run", "--grant=fs="],
+            &[],
+        );
+        let cx = inline.cx(BUDGET, TASK_FRAME).expect("cx");
+        complete(
+            &cx,
+            &inline.need_args().expect("args"),
+            &inline.need_fs().expect("fs"),
+            inline.env().as_ref(),
+            &inline.need_clock().expect("clock"),
+            &inline.need_out().expect("out"),
+            heap,
+        ).expect("inline grant completion");
+        assert_eq!(stdout_of(&inline), "--grant=fs=ro:.\n--grant=fs=rw:.\n");
     }
 
     #[test]

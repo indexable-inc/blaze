@@ -128,6 +128,18 @@ fn telemetry_level(_args: &Args) -> bstd::telemetry::Level {
     bstd::telemetry::Level::Totals
 }
 
+fn requests_help(args: &Args, alloc: blaze_own::Alloc<'_>) -> bool {
+    // Only the parser knows whether "--help" is an option value, a flag,
+    // or part of a passthrough. Completion receives an opaque command line.
+    if args.each().nth(1) == Some("__complete")
+        || !args.each().skip(2).take_while(|a| *a != "--").any(|a| matches!(a, "-h" | "--help"))
+    {
+        return false;
+    }
+    // Leave errors to the tool's own diagnostics, including credential redaction.
+    matches!(parse::<Infallible>(args, alloc), Ok(bstd::cli::ParseOutcome::Help { .. }))
+}
+
 /// Normalize both direct and dispatched invocations before granting control to the tool.
 fn run<E: fmt::Debug + fmt::Display>(
     tool: SiblingTool,
@@ -148,12 +160,30 @@ fn run<E: fmt::Debug + fmt::Display>(
     let name = tool.subcommand();
     let argv = normalize_tool_argv(name, &[name], raw.as_slice(), erased.handle());
     let args = Args::from_list(ArgList::from_slices_in(argv.as_slice(), heap.shared()));
-    if name != "__complete" && args.each().skip(2).take_while(|a| *a != "--").any(|a| matches!(a, "-h" | "--help")) {
+    if requests_help(&args, erased.handle()) {
         return print_help::<E>(cx, Some(name), &io.need_out()?).map_err(Error::from);
     }
     match command(cx, &args, io, heap) {
         Err(CliError::Interrupted(by)) => Ok(Status(128 + by.number())),
         result => result.map_err(Error::from),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn help_respects_values_and_completion() {
+        let heap = blaze_own::testing::heap();
+        let help = |argv: &[&str]| {
+            let args = Args::from_list(ArgList::from_slices_in(argv, heap.shared()));
+            requests_help(&args, heap.alloc())
+        };
+        assert!(help(&["blaze", "query", "--help"]));
+        assert!(!help(&["blaze", "query", "--file", "--help"]));
+        assert!(!help(&["blaze", "query", "--", "--help"]));
+        assert!(!help(&["blaze", "__complete", "query", "--help"]));
     }
 }
 

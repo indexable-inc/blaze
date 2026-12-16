@@ -31,11 +31,21 @@ const MAX_HOST_PATH_BYTES: usize = 512;
 #[derive(Clone, Copy)]
 enum Ignore {
     EnvReadOptional,
+    SlotOptional,
+    #[cfg(unix)]
+    ThemeOptional,
+    #[cfg(unix)]
+    TerminalOptional,
 }
 
 impl bstd::error::Why for Ignore {
     fn id(self) -> &'static str {
         match self {
+            Ignore::SlotOptional => "live-slot-optional: telemetry failures must not abort a command",
+            #[cfg(unix)]
+            Ignore::ThemeOptional => "monitor-theme-optional: keep defaults when the file cannot be read in full",
+            #[cfg(unix)]
+            Ignore::TerminalOptional => "monitor-output-optional: terminal redraw and restoration are best effort",
             Ignore::EnvReadOptional => "live-slot-env-optional: live-slot registration is best-effort telemetry and never aborts a build when an env var is restricted or unavailable",
         }
     }
@@ -66,7 +76,13 @@ fn live_home<'e>(env: Option<&'e Env>) -> Option<HomeRoot<'e>> {
 /// Honors `BLAZE_HOME` first (`<BLAZE_HOME>/v2/live`), falling back to `<user_home>/.blaze/v2/live`.
 /// Returns `None` if neither home is configured or the directory cannot be opened.
 pub fn open_live_dir(cx: &Cx, fs: &Fs, env: Option<&Env>) -> Option<Dir<ReadWrite>> {
-    live_home(env)?.open_subpath(cx, fs, blaze_paths::home::V2_LIVE, cx.frame()).ok()
+    match live_home(env)?.open_subpath(cx, fs, blaze_paths::home::V2_LIVE, cx.frame()) {
+        Ok(dir) => Some(dir),
+        Err(err) => {
+            bstd::error::ignored(err, Ignore::SlotOptional);
+            None
+        }
+    }
 }
 
 /// Computes the host-filesystem NUL-terminated path of `<blaze_home>/v2/live/<pid>.slot` for
@@ -75,27 +91,20 @@ pub fn open_live_dir(cx: &Cx, fs: &Fs, env: Option<&Env>) -> Option<Dir<ReadWrit
 fn format_host_slot_path(
     cx: &Cx,
     env: Option<&Env>,
-    pid: u32,
+    name: &str,
     buf: &mut [u8; MAX_HOST_PATH_BYTES],
 ) -> Option<usize> {
     let base = live_home(env)?.format_subpath(blaze_paths::home::V2_LIVE, cx.frame());
-    let mut name = blaze_screen::LineBuf::<32>::new();
-    let _ = write!(name, "{pid}.slot");
-    let parts: [&[u8]; 3] = [base.as_bytes(), b"/", name.as_str().as_bytes()];
-    let total: usize = parts.iter().map(|p| p.len()).sum::<usize>() + 1;
-    if total > buf.len() {
+    // Cleanup must use the exact path, even if a display buffer would truncate it.
+    let end = base.len().checked_add(1)?.checked_add(name.len())?;
+    if end >= buf.len() || base.as_bytes().contains(&0) || name.as_bytes().contains(&0) {
         return None;
     }
-    let mut rest = &mut buf[..];
-    for part in parts {
-        let (head, tail) = rest.split_at_mut(part.len());
-        head.copy_from_slice(part);
-        rest = tail;
-    }
-    if let Some(nul) = rest.first_mut() {
-        *nul = 0;
-    }
-    Some(total)
+    buf[..base.len()].copy_from_slice(base.as_bytes());
+    buf[base.len()] = b'/';
+    buf[base.len() + 1..end].copy_from_slice(name.as_bytes());
+    buf[end] = 0;
+    Some(end + 1)
 }
 
 /// RAII guard that publishes `<blaze_home>/v2/live/<pid>.slot` on entry and removes it on drop.
@@ -177,17 +186,23 @@ impl LiveSlotGuard {
         slot.set_target(target);
         slot.set_workspace(workspace);
 
-        if let Some(proc_tel) = i32::try_from(pid).ok().and_then(|raw| blaze_sys::sample_proc_telemetry(raw).ok()) {
-            slot.footprint_bytes = proc_tel.phys_footprint_bytes;
-            slot.rss_bytes = proc_tel.rss_bytes;
-            slot.read_bytes = proc_tel.disk_read_bytes;
-            slot.write_bytes = proc_tel.disk_write_bytes;
-            slot.threads = proc_tel.threads;
+        let Ok(raw_pid) = i32::try_from(pid) else {
+            return Self::inert();
+        };
+        match blaze_sys::sample_proc_telemetry(raw_pid) {
+            Ok(proc_tel) => {
+                slot.footprint_bytes = proc_tel.phys_footprint_bytes;
+                slot.rss_bytes = proc_tel.rss_bytes;
+                slot.read_bytes = proc_tel.disk_read_bytes;
+                slot.write_bytes = proc_tel.disk_write_bytes;
+                slot.threads = proc_tel.threads;
+            }
+            Err(err) => bstd::error::ignored(err, Ignore::SlotOptional),
         }
 
         let mut name_buf = blaze_screen::LineBuf::<32>::new();
-        let _ = write!(name_buf, "{pid}.slot");
-        if write_slot_file(cx, &dir, name_buf.as_str(), &slot).is_err() {
+        if let Err(err) = write!(name_buf, "{pid}.slot") {
+            bstd::error::ignored(err, Ignore::SlotOptional);
             return LiveSlotGuard::inert();
         }
 
@@ -198,8 +213,16 @@ impl LiveSlotGuard {
             // Simulated files must never cause host filesystem cleanup.
             0
         } else {
-            format_host_slot_path(cx, env, pid, &mut host_path_nul).unwrap_or(0)
+            // Never publish a host slot that the guard cannot name during cleanup.
+            let Some(len) = format_host_slot_path(cx, env, name_buf.as_str(), &mut host_path_nul) else {
+                return Self::inert();
+            };
+            len
         };
+
+        if write_slot_file(cx, &dir, name_buf.as_str(), &slot).is_err() {
+            return Self::inert();
+        }
 
         LiveSlotGuard {
             active: Some(ActiveSlot {
@@ -217,28 +240,32 @@ impl Drop for LiveSlotGuard {
         let Some(active) = self.active.take() else {
             return;
         };
+        #[cfg(not(unix))]
+        let ActiveSlot {} = active;
         #[cfg(unix)]
         if let Some(sys_path) = active.host_path_nul.get(..active.host_path_len)
             .filter(|slice| slice.len() > 1)
             .and_then(blaze_sys::Path::from_bytes_with_nul)
         {
-            let _ = blaze_sys::posix::proc::unlink_at(
+            if let Err(err) = blaze_sys::posix::proc::unlink_at(
                 blaze_sys::posix::io::CWD,
                 sys_path,
                 blaze_sys::posix::proc::Unlink::File,
-            );
+            ) {
+                bstd::error::ignored(err, Ignore::SlotOptional);
+            }
         }
     }
 }
 
 /// Publishes a live slot under its PID filename.
 pub fn write_slot_file(cx: &Cx, dir: &Dir<ReadWrite>, file_name: &str, slot: &LiveSlot) -> Result<(), ()> {
-    let rel = Path::new(file_name).map_err(|_| ())?;
+    let rel = Path::new(file_name).map_err(|err| bstd::error::ignored(err, Ignore::SlotOptional))?;
     let mut encoded = [0u8; SLOT_BYTES];
     slot.encode(&mut encoded);
     dir.publish_unsynced(cx, &rel, Content::bytes(&encoded), Unsynced::No)
         .map(|_| ())
-        .map_err(|_| ())
+        .map_err(|err| bstd::error::ignored(err, Ignore::SlotOptional))
 }
 
 fn summarize_args<'a>(kind: LiveKind, args: &'a Args) -> (u8, &'a str, &'static str) {
@@ -310,13 +337,19 @@ pub fn load_user_theme<'a>(
     cli_override: Option<&str>,
 ) -> Result<(Theme, ThemePreset), blaze_screen::ThemeParseError> {
     #[cfg(unix)]
-    let mut raw = [0u8; MAX_THEME_TOML_BYTES];
+    let mut raw = [0u8; MAX_THEME_TOML_BYTES + 1];
     #[cfg(unix)]
     let toml_text: Option<&str> = {
         let mut path_buf = [0u8; 512];
         build_theme_config_path(&var, &mut path_buf)
             .and_then(|path| read_bounded_file(path, &mut raw))
-            .and_then(|len| core::str::from_utf8(&raw[..len]).ok())
+            .map(|len| {
+                core::str::from_utf8(&raw[..len]).map_err(|err| blaze_screen::ThemeParseError {
+                    line: 1 + raw[..err.valid_up_to()].iter().filter(|&&b| b == b'\n').count(),
+                    kind: blaze_screen::ThemeParseErrorKind::InvalidValue,
+                })
+            })
+            .transpose()?
     };
     #[cfg(not(unix))]
     let toml_text: Option<&str> = None;
@@ -349,36 +382,83 @@ fn build_theme_config_path<'a, 'b>(
 #[cfg(unix)]
 fn read_bounded_file(path: blaze_sys::Path<'_>, buf: &mut [u8]) -> Option<usize> {
     use blaze_sys::posix::io::{OpenFlags, open, read};
-    let fd = open(path, OpenFlags::READ.with(OpenFlags::CLOSE_ON_EXEC), 0).ok()?;
-    let mut len = 0usize;
-    let mut reads = 0usize;
-    while len < buf.len() && reads < 16 {
-        match read(fd.fd(), &mut buf[len..]) {
-            Ok(0) => break,
-            Ok(n) => len = len.saturating_add(n).min(buf.len()),
-            Err(Errno::Intr) => {}
-            Err(_) => return None,
+    let flags = OpenFlags::READ.with(OpenFlags::CLOSE_ON_EXEC).with(OpenFlags::NONBLOCK);
+    let fd = match open(path, flags, 0) {
+        Ok(fd) => fd,
+        Err(Errno::NoEnt) => return None,
+        Err(err) => {
+            bstd::error::ignored(err, Ignore::ThemeOptional);
+            return None;
         }
-        reads += 1;
+    };
+    match read_complete(buf, |bytes| read(fd.fd(), bytes)) {
+        Ok(len) => Some(len),
+        Err(err) => {
+            bstd::error::ignored(err, Ignore::ThemeOptional);
+            None
+        }
     }
-    Some(len)
+}
+
+/// Reserve the last byte for an overflow probe. Only EOF proves the file is complete.
+#[cfg(unix)]
+fn read_complete(
+    buf: &mut [u8],
+    mut read: impl FnMut(&mut [u8]) -> Result<usize, Errno>,
+) -> Result<usize, Errno> {
+    let mut len = 0usize;
+    let mut interrupts = 0;
+    while len < buf.len() {
+        match read(&mut buf[len..]) {
+            Ok(0) => return Ok(len),
+            Ok(n) => len = len.checked_add(n).ok_or(Errno::Overflow)?,
+            Err(Errno::Intr) if interrupts < 16 => interrupts += 1,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(Errno::FBig)
 }
 
 /// Bounded write-all helper over `blaze_sys::posix::io::write` (Rule 18, zero `std::io` panic).
 #[cfg(unix)]
 pub fn write_all_fd(fd: Fd, mut bytes: &[u8]) {
     let mut spins = 0usize;
-    while !bytes.is_empty() && spins < MAX_WRITE_SPINS {
+    while !bytes.is_empty() {
         match blaze_sys::posix::io::write(fd, bytes) {
-            Ok(0) => break,
+            Ok(0) => return bstd::error::ignored(Errno::Io, Ignore::TerminalOptional),
             Ok(n) => {
-                bytes = &bytes[n..];
+                let Some(rest) = bytes.get(n..) else {
+                    return bstd::error::ignored(Errno::Overflow, Ignore::TerminalOptional);
+                };
+                bytes = rest;
                 spins = 0;
             }
-            Err(Errno::Intr | Errno::Again) => {
+            Err(Errno::Intr | Errno::Again) if spins < MAX_WRITE_SPINS => {
                 spins += 1;
             }
-            Err(_) => break,
+            Err(err) => return bstd::error::ignored(err, Ignore::TerminalOptional),
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::{Errno, read_complete};
+
+    #[test]
+    fn theme_needs_eof_even_after_many_short_reads() {
+        let mut buf = [0u8; 33];
+        let mut remaining = 32usize;
+        let result = read_complete(&mut buf, |out| {
+            if remaining == 0 {
+                return Ok(0);
+            }
+            remaining -= 1;
+            out[0] = b' ';
+            Ok(1)
+        });
+        assert_eq!(result, Ok(32));
+        assert_eq!(read_complete(&mut buf, |out| Ok(out.len())), Err(Errno::FBig));
+        assert_eq!(read_complete(&mut buf, |_| Err(Errno::Intr)), Err(Errno::Intr));
     }
 }

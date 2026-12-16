@@ -17,6 +17,7 @@ use blaze_ladder::front2::inspect_view::{
 };
 use blaze_own::{Box as OwnBox, String as OwnString, Vec as OwnVec};
 use bstd::args::Args;
+use bstd::cli::ParseOutcome;
 use bstd::cx::Cx;
 use bstd::entry::Status;
 use bstd::fs::{Dir, Fs, FsKind, ReadWrite};
@@ -160,7 +161,7 @@ fn read_target_source<'f>(
     }
     let rel_path = Path::new(clean.as_str())?;
     let root = fs.root();
-    if matches!(root.stat(cx, &rel_path), Ok(Some(meta)) if meta.dir) {
+    if matches!(root.stat(cx, &rel_path)?, Some(meta) if meta.dir) {
         let sub = root.subdir(&rel_path);
         let entry = read_dir_entry(cx, &sub, out)?;
         clean.push('/');
@@ -188,7 +189,7 @@ fn load_workspace_context<'f>(
     source: &str,
     edition: edition::PackageEdition,
     frame: &'f Frame,
-) -> OwnVec<LoadedContext<'f>, &'f Frame> {
+) -> Result<OwnVec<LoadedContext<'f>, &'f Frame>, CliError> {
     let mut loaded: OwnVec<LoadedContext<'f>, &'f Frame> = OwnVec::new_in(frame);
     let mut seen: HashSet<OwnString<&'f Frame>, &'f Frame> = HashSet::new_in(frame);
     seen.insert(OwnString::from_str_in(target_rel, frame));
@@ -201,56 +202,79 @@ fn load_workspace_context<'f>(
 
     let mut total_bytes = 0usize;
 
-    let mut try_load = |rel: &str, crate_name: &str, loaded: &mut OwnVec<LoadedContext<'f>, &'f Frame>, seen: &mut HashSet<OwnString<&'f Frame>, &'f Frame>| {
+    let mut try_load = |rel: &str, crate_name: &str| -> Result<(), CliError> {
         if loaded.len() >= MAX_CONTEXT_FILES || total_bytes >= MAX_CONTEXT_BYTES {
-            return;
+            return Ok(());
         }
         let cleaned = clean_rel_path(rel, frame);
-        if cleaned.is_empty() || seen.contains(&cleaned) {
-            return;
+        // An import can expand to many paths with the same missing prefix.
+        // Cache misses and over-budget files too, before performing any I/O.
+        if cleaned.is_empty() || !seen.insert(OwnString::from_str_in(cleaned.as_str(), frame)) {
+            return Ok(());
         }
-        let Ok(path) = Path::new(cleaned.as_str()) else { return };
+        let path = Path::new(cleaned.as_str())?;
+        let meta = match root.stat(cx, &path) {
+            Ok(Some(meta)) if !meta.dir => meta,
+            Ok(Some(_)) | Ok(None) => return Ok(()),
+            // These are speculative candidates, e.g. both foo.rs and foo/mod.rs.
+            Err(e) if matches!(e.kind, FsKind::NotFound | FsKind::NotADirectory | FsKind::IsADirectory) => {
+                return Ok(());
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let Ok(len) = usize::try_from(meta.len) else {
+            return Ok(()); // Larger than the address space and thus the context budget.
+        };
+        if len > MAX_CONTEXT_BYTES - total_bytes {
+            return Ok(());
+        }
+        let file = root.open_read(cx, &path)?;
+        // Read one sentinel byte beyond the stated length, bounding even a growing file.
         let mut buf = Bytes::new_in(frame, "inspect context");
-        if root.read_all(cx, &path, &mut buf).is_err() {
-            return;
+        while buf.as_slice().len() <= len {
+            let offset = buf.as_slice().len();
+            let read = file.read_at(cx, offset as u64, len + 1 - offset, &mut buf)?;
+            if read == 0 {
+                break;
+            }
+            if buf.as_slice().len() <= offset {
+                return Err(CliError::Text { what: "inspect context read made no progress" });
+            }
         }
-        if total_bytes.saturating_add(buf.as_slice().len()) > MAX_CONTEXT_BYTES {
-            return;
-        }
-        let Ok(text_str) = core::str::from_utf8(buf.as_slice()) else { return };
-        total_bytes = total_bytes.saturating_add(text_str.len());
-        seen.insert(OwnString::from_str_in(cleaned.as_str(), frame));
+        let text_str = context_text(buf.as_slice(), len)?;
+        total_bytes += len;
         loaded.push(LoadedContext {
             path: cleaned,
             crate_name: OwnString::from_str_in(crate_name, frame),
             text: OwnString::from_str_in(text_str, frame),
         });
+        Ok(())
     };
 
     // 1. Sibling `mod foo;` declarations.
     for (mod_name, explicit_path) in hints.mods.iter() {
         if let Some(explicit) = explicit_path {
             let joined = join_rel(target_dir, explicit.as_str(), frame);
-            try_load(joined.as_str(), "crate", &mut loaded, &mut seen);
+            try_load(joined.as_str(), "crate")?;
             continue;
         }
         // Standard module paths: `<dir>/<name>.{bl,rs}`, `<dir>/<name>/mod.{bl,rs}`, and `<dir>/<stem>/<name>.{bl,rs}`.
         for ext in edition::SOURCE_EXTENSIONS {
             let mut c1 = join_rel(target_dir, mod_name.as_str(), frame);
             c1.push_str(ext);
-            try_load(c1.as_str(), "crate", &mut loaded, &mut seen);
+            try_load(c1.as_str(), "crate")?;
 
             let mut c2 = join_rel(target_dir, mod_name.as_str(), frame);
             c2.push_str("/mod");
             c2.push_str(ext);
-            try_load(c2.as_str(), "crate", &mut loaded, &mut seen);
+            try_load(c2.as_str(), "crate")?;
 
             if !edition::is_root_file_name(target_leaf) && !edition::is_mod_file_name(target_leaf) {
                 let mut sub_dir = join_rel(target_dir, target_stem, frame);
                 sub_dir.push('/');
                 sub_dir.push_str(mod_name.as_str());
                 sub_dir.push_str(ext);
-                try_load(sub_dir.as_str(), "crate", &mut loaded, &mut seen);
+                try_load(sub_dir.as_str(), "crate")?;
             }
         }
     }
@@ -269,25 +293,25 @@ fn load_workspace_context<'f>(
                     for ext in edition::SOURCE_EXTENSIONS {
                         let mut p1 = join_rel(src_dir, s, frame);
                         p1.push_str(ext);
-                        try_load(p1.as_str(), "crate", &mut loaded, &mut seen);
+                        try_load(p1.as_str(), "crate")?;
 
                         let mut p2 = join_rel(src_dir, s, frame);
                         p2.push_str("/mod");
                         p2.push_str(ext);
-                        try_load(p2.as_str(), "crate", &mut loaded, &mut seen);
+                        try_load(p2.as_str(), "crate")?;
 
                         if let Some(t) = third {
                             let mut p3 = join_rel(src_dir, s, frame);
                             p3.push('/');
                             p3.push_str(t);
                             p3.push_str(ext);
-                            try_load(p3.as_str(), "crate", &mut loaded, &mut seen);
+                            try_load(p3.as_str(), "crate")?;
                         }
                     }
                 }
                 for root_name in ["lib.bl", "lib.rs"] {
                     let root_lib = join_rel(src_dir, root_name, frame);
-                    try_load(root_lib.as_str(), "crate", &mut loaded, &mut seen);
+                    try_load(root_lib.as_str(), "crate")?;
                 }
             }
         } else if first == "super" {
@@ -297,22 +321,22 @@ fn load_workspace_context<'f>(
                 for ext in edition::SOURCE_EXTENSIONS {
                     let mut p1 = join_rel(parent_dir, s, frame);
                     p1.push_str(ext);
-                    try_load(p1.as_str(), "crate", &mut loaded, &mut seen);
+                    try_load(p1.as_str(), "crate")?;
 
                     let mut p2 = join_rel(target_dir, s, frame);
                     p2.push_str(ext);
-                    try_load(p2.as_str(), "crate", &mut loaded, &mut seen);
+                    try_load(p2.as_str(), "crate")?;
                 }
             }
             if !target_dir.is_empty() {
                 for ext in edition::SOURCE_EXTENSIONS {
                     let mut parent_file = OwnString::from_str_in(target_dir, frame);
                     parent_file.push_str(ext);
-                    try_load(parent_file.as_str(), "crate", &mut loaded, &mut seen);
+                    try_load(parent_file.as_str(), "crate")?;
                 }
                 for mod_name in ["mod.bl", "mod.rs"] {
                     let parent_mod = join_rel(target_dir, mod_name, frame);
-                    try_load(parent_mod.as_str(), "crate", &mut loaded, &mut seen);
+                    try_load(parent_mod.as_str(), "crate")?;
                 }
             }
         } else if !matches!(first, "core" | "alloc" | "std" | "self") {
@@ -327,25 +351,25 @@ fn load_workspace_context<'f>(
                 for ext in edition::SOURCE_EXTENSIONS {
                     let mut m1 = join_rel(ws_src.as_str(), s, frame);
                     m1.push_str(ext);
-                    try_load(m1.as_str(), first, &mut loaded, &mut seen);
+                    try_load(m1.as_str(), first)?;
 
                     let mut m2 = join_rel(ws_src.as_str(), s, frame);
                     m2.push_str("/mod");
                     m2.push_str(ext);
-                    try_load(m2.as_str(), first, &mut loaded, &mut seen);
+                    try_load(m2.as_str(), first)?;
 
                     if let Some(t) = third {
                         let mut m3 = join_rel(ws_src.as_str(), s, frame);
                         m3.push('/');
                         m3.push_str(t);
                         m3.push_str(ext);
-                        try_load(m3.as_str(), first, &mut loaded, &mut seen);
+                        try_load(m3.as_str(), first)?;
                     }
                 }
             }
             for root_name in ["lib.bl", "lib.rs"] {
                 let ws_lib = join_rel(ws_src.as_str(), root_name, frame);
-                try_load(ws_lib.as_str(), first, &mut loaded, &mut seen);
+                try_load(ws_lib.as_str(), first)?;
             }
         }
     }
@@ -354,11 +378,20 @@ fn load_workspace_context<'f>(
     if let Some(src_dir) = crate_src_dir.filter(|_| !saw_crate_or_super) {
         for root_name in ["lib.bl", "lib.rs"] {
             let root_lib = join_rel(src_dir, root_name, frame);
-            try_load(root_lib.as_str(), "crate", &mut loaded, &mut seen);
+            try_load(root_lib.as_str(), "crate")?;
         }
     }
 
-    loaded
+    Ok(loaded)
+}
+
+fn context_text(bytes: &[u8], stated_len: usize) -> Result<&str, CliError> {
+    if bytes.len() != stated_len {
+        return Err(CliError::Text { what: "inspect context file changed length during read" });
+    }
+    core::str::from_utf8(bytes).map_err(|_| CliError::Text {
+        what: "inspect context file is not valid UTF-8",
+    })
 }
 
 fn find_crate_src_dir(rel: &str) -> Option<&str> {
@@ -426,8 +459,13 @@ pub(crate) fn run(
     heap: &'static blaze_own::Heap,
 ) -> Result<Status, CliError> {
     let alloc = heap.alloc();
-    let bstd::cli::ParseOutcome::Matched(parsed) = crate::entry::parse(args, alloc)? else {
-        return crate::entry::print_help(cx, Some("inspect"), out);
+    let parsed = match crate::entry::parse(args, alloc)? {
+        ParseOutcome::Matched(parsed) => parsed,
+        ParseOutcome::Help { .. } => return crate::entry::print_help(cx, Some("inspect"), out),
+        ParseOutcome::Version { name, version } => {
+            out.line(cx, format_args!("{name} {version}"))?;
+            return Ok(Status::OK);
+        }
     };
     let target_arg = match parsed.positionals() {
         [] => None,
@@ -468,7 +506,7 @@ pub(crate) fn run(
     })?;
 
     let loaded_ctx = if opts.show_docs && is_workspace_rel {
-        load_workspace_context(cx, fs, display_path.as_str(), source, edition, frame)
+        load_workspace_context(cx, fs, display_path.as_str(), source, edition, frame)?
     } else {
         OwnVec::new_in(frame)
     };
@@ -501,4 +539,18 @@ pub(crate) fn run(
     };
     out.write_all(cx, rendered.as_bytes())?;
     Ok(Status::OK)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::context_text;
+
+    #[test]
+    fn context_requires_the_stated_byte_length_and_valid_utf8() {
+        assert!(context_text(b"a", 2).is_err());
+        assert!(context_text(b"ab", 1).is_err());
+        assert!(context_text(&[0xc3], 1).is_err());
+        assert!(matches!(context_text("é".as_bytes(), 2), Ok("é")));
+        assert!(matches!(context_text(b"", 0), Ok("")));
+    }
 }
