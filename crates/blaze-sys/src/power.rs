@@ -148,7 +148,7 @@ fn linux_power_source() -> PowerSource {
         match probe(path, &mut buffer) {
             Some(b"1") => return PowerSource::Ac,
             Some(b"0") => offline = true,
-            _ => {}
+            Some(_) | None => {}
         }
     }
     if offline {
@@ -164,7 +164,7 @@ fn linux_power_source() -> PowerSource {
                 return PowerSource::Battery;
             }
             Some(b"Charging" | b"Full") => return PowerSource::Ac,
-            _ => {}
+            Some(_) | None => {}
         }
     }
     PowerSource::Unknown

@@ -361,8 +361,8 @@ unsafe fn register(
         return Ok(());
     };
     let error = io::Error::from_raw_os_error(i32::from(errno.raw()));
-    Err(match errno {
-        Errno::Inval | Errno::OpNotSupp => io::Error::new(
+    Err(if matches!(errno, Errno::Inval | Errno::OpNotSupp) {
+        io::Error::new(
             io::ErrorKind::Unsupported,
             // alloc: the error of a setup that failed.
             format!(
@@ -370,9 +370,10 @@ unsafe fn register(
                  (Linux {}) refuses it, by lacking it or by refusing what it was given",
                 crate::cgroup::kernel()
             ),
-        ),
+        )
+    } else {
         // alloc: the error of a setup that failed.
-        _ => io::Error::new(error.kind(), format!("io_uring {what}: {error}")),
+        io::Error::new(error.kind(), format!("io_uring {what}: {error}"))
     })
 }
 
@@ -483,11 +484,11 @@ impl Table {
     /// `fd` put in a slot of the driver's half, if one is free.
     fn install(self: &Rc<Table>, fd: OwnedFd) -> io::Result<Fixed> {
         let slot = self.free.borrow_mut().pop();
-        if let Some(slot) = slot
-            && let Err(error) = self.set(slot, fd.as_raw_fd())
-        {
-            self.free.borrow_mut().push(slot);
-            return Err(error);
+        if let Some(slot) = slot {
+            if let Err(error) = self.set(slot, fd.as_raw_fd()) {
+                self.free.borrow_mut().push(slot);
+                return Err(error);
+            }
         }
         // clone: a reference count.
         Ok(Fixed { fd: Some(fd), slot, table: Rc::clone(self) })
@@ -724,7 +725,7 @@ impl ReservedCheck {
         match errno {
             Some(code) if code == i32::from(Errno::NoEnt.raw()) => Some(ReservedCheck::Upstream),
             Some(code) if code == i32::from(Errno::Inval.raw()) => Some(ReservedCheck::Inverted),
-            _ => None,
+            Some(_) | None => None,
         }
     }
 
@@ -761,7 +762,7 @@ fn pbuf_refused(reg: &linux::BufReg, check: ReservedCheck, error: &io::Error) ->
         // alloc: the error of a setup that failed.
         Some(Errno::Fault) => "the kernel could not read the registration or pin the ring's page".to_owned(),
         // alloc: the error of a setup that failed.
-        _ => format!("an answer io_register_pbuf_ring is not known to give on Linux {kernel}"),
+        Some(_) | None => format!("an answer io_register_pbuf_ring is not known to give on Linux {kernel}"),
     };
     io::Error::new(
         error.kind(),
@@ -872,9 +873,10 @@ impl Ring {
             let disabled = std::fs::read_to_string("/proc/sys/kernel/io_uring_disabled")
                 .ok()
                 .and_then(|it| it.trim().parse().ok());
-            let kind = match code {
-                Errno::NoSys | Errno::Inval => io::ErrorKind::Unsupported,
-                _ => error.kind(),
+            let kind = if matches!(code, Errno::NoSys | Errno::Inval) {
+                io::ErrorKind::Unsupported
+            } else {
+                error.kind()
             };
             let why = setup_refused(errno, &error, disabled, &crate::cgroup::kernel());
             io::Error::new(kind, why)
@@ -1070,7 +1072,7 @@ fn setup_refused(errno: i32, error: &io::Error, disabled: Option<u8>, kernel: &s
     let name = match code {
         Some(e @ (Errno::NoSys | Errno::Perm | Errno::Acces | Errno::Inval | Errno::NoMem
             | Errno::MFile | Errno::NFile)) => e.name(),
-        _ => "",
+        Some(_) | None => "",
     };
     let seccomp = "a seccomp policy that refuses io_uring_setup, such as Docker's default profile \
                    (Docker 25 and later) or a systemd unit's SystemCallFilter";
@@ -1121,7 +1123,7 @@ fn setup_refused(errno: i32, error: &io::Error, disabled: Option<u8>, kernel: &s
             "no file descriptor is left for the ring, in this process or the system. \
              Fix: raise the open-file limit (ulimit -n)"
         ),
-        _ => write!(
+        (Some(_) | None, _) => write!(
             out,
             "an answer io_uring_setup is not known to give on Linux {kernel}. \
              Fix: check that the kernel is Linux 6.0 or later, that kernel.io_uring_disabled is 0, \
@@ -1146,6 +1148,8 @@ struct Watching {
     /// A buffer of [`Uring::buffers`].
     buffer: Vec<u8>,
     stopping: bool,
+    /// Membership in `ungrown` belongs to this generation of the watch slot.
+    queued: bool,
     /// Flushes waiting for this read, cancelled for them, to complete: the descriptor is
     /// drained then, while the ring's kernel thread holds no read of it.
     flushes: Vec<Tag>,
@@ -1655,12 +1659,11 @@ fn stamper(
             ToStamp::End => usize::MAX,
         };
         for next in [2 * me + 1, 2 * me + 2] {
-            if next < wanted
-                && let Some(it) = inboxes.get(next)
-            {
+            if let Some(it) = inboxes.get(next).filter(|_| next < wanted) {
                 _ = it.send(match &work {
                     ToStamp::Sweep(job) => ToStamp::Sweep(Arc::clone(job)),
-                    _ => ToStamp::End,
+                    ToStamp::List(_) => unreachable!("a list has no children"),
+                    ToStamp::End => ToStamp::End,
                 });
             }
         }
@@ -1884,11 +1887,10 @@ pub struct Uring {
     started: Vec<Started>,
     /// Grows the walker told, to be merged ([`Uring::put_in_place`]).
     grown: Vec<Grown>,
-    /// How many grows are out on the walker: with `starting`, at most [`STARTS`].
+    /// Grows sent and not yet merged: with `starting`, at most [`STARTS`].
     grows_out: usize,
-    /// Watches with directories to grow and no room on the walker for them yet, by tag and
-    /// [`Watching`] handle's bits: each handed over as a walk ends.
-    ungrown: Vec<(Tag, u64)>,
+    /// Watches waiting for room on the walker, in order of first request.
+    ungrown: VecDeque<(Tag, Handle<Watching>)>,
     /// Made for the first inotify walk.
     walker: Option<Walker>,
     /// A test's hold on the walker, given it as it is made ([`crate::watch::Gate`]).
@@ -2004,7 +2006,7 @@ impl Uring {
             started: Vec::with_capacity_in(STARTS, Global),
             grown: Vec::with_capacity_in(STARTS, Global),
             grows_out: 0,
-            ungrown: Vec::with_capacity_in(STARTS, Global),
+            ungrown: VecDeque::with_capacity(STARTS),
             walker: None,
             #[cfg(test)]
             walk_gate: None,
@@ -2141,7 +2143,6 @@ impl Uring {
     /// writes from the span's address, with no copy and no buffer of the driver's. Refused before
     /// anything is asked where the span is not one of a registered region's, or, around the page
     /// cache, is not whole blocks.
-    #[allow(clippy::too_many_arguments, reason = "an effect's fields, taken apart once")]
     fn on_memory(
         &mut self,
         tag: Tag,
@@ -2153,10 +2154,13 @@ impl Uring {
         idle: bool,
         part: Option<u32>,
     ) -> io::Result<()> {
-        let what = match (kind, part) {
-            (Kind::ReadInto, None) => "a read into memory of",
-            (Kind::ReadInto, Some(_)) => "a batched read into memory of",
-            _ => "a write from memory to",
+        let what = if kind == Kind::ReadInto {
+            match part {
+                None => "a read into memory of",
+                Some(_) => "a batched read into memory of",
+            }
+        } else {
+            "a write from memory to"
         };
         let span = crate::spans::resolve(span, name, at, cache, what)
             // alloc: an error path.
@@ -2309,18 +2313,28 @@ impl Uring {
         self.off_ring_with(tag, move |root| {
             // What the thread waits in is said by file (every-wait-says-what): a write-back
             // of 162 MB is a second of this thread, and was in no span.
-            let (op, file) = match &effect {
-                Effect::WriteBack { file, .. } => ("write back", file.as_str()),
-                Effect::Prewarm { file, .. } => ("prewarm", file.as_str()),
-                Effect::CopyData { from, .. } => ("copy the data of", from.as_str()),
-                Effect::List { dir, .. } => ("list", dir.name().map_or(".", crate::FileName::as_str)),
-                Effect::Private { dir, .. } => ("make private", dir.as_str()),
-                Effect::Allocate { file, .. } => ("allocate", file.as_str()),
-                Effect::Discard { file, .. } => ("discard", file.as_str()),
-                Effect::ReadAdvise { file, .. } => ("read advise", file.as_str()),
-                Effect::Swap { a, .. } => ("swap", a.as_str()),
-                Effect::WriteMany { file, .. } => ("write many", file.as_str()),
-                _ => ("carry out", ""),
+            let (op, file) = if let Effect::WriteBack { file, .. } = &effect {
+                ("write back", file.as_str())
+            } else if let Effect::Prewarm { file, .. } = &effect {
+                ("prewarm", file.as_str())
+            } else if let Effect::CopyData { from, .. } = &effect {
+                ("copy the data of", from.as_str())
+            } else if let Effect::List { dir, .. } = &effect {
+                ("list", dir.name().map_or(".", crate::FileName::as_str))
+            } else if let Effect::Private { dir, .. } = &effect {
+                ("make private", dir.as_str())
+            } else if let Effect::Allocate { file, .. } = &effect {
+                ("allocate", file.as_str())
+            } else if let Effect::Discard { file, .. } = &effect {
+                ("discard", file.as_str())
+            } else if let Effect::ReadAdvise { file, .. } = &effect {
+                ("read advise", file.as_str())
+            } else if let Effect::Swap { a, .. } = &effect {
+                ("swap", a.as_str())
+            } else if let Effect::WriteMany { file, .. } = &effect {
+                ("write many", file.as_str())
+            } else {
+                ("carry out", "")
             };
             // alloc: clone: the file's name for the span, once a call off the ring
             let file = file.to_owned();
@@ -2406,10 +2420,7 @@ impl Uring {
                 self.offload.out -= 1;
                 match walked {
                     Walked::Started(started) => self.started.push(started),
-                    Walked::Grown(grown) => {
-                        self.grows_out -= 1;
-                        self.grown.push(grown);
-                    }
+                    Walked::Grown(grown) => self.grown.push(grown),
                 }
             }
         }
@@ -2440,10 +2451,10 @@ impl Uring {
         })
     }
 
-    /// Each start the walker is done with: put in place (its read in flight, a journal's first
-    /// batch told), ended where it was unwatched meanwhile, or failed naming why. Then what was
+    /// Merge completed grows, then put each finished start in place (its read in flight, a
+    /// journal's first batch told), end it if unwatched meanwhile, or report its failure. What was
     /// held for a start goes, in the order it was asked; what waits for a start still out is
-    /// held again. Then each grow the walker is done with is merged ([`Uring::merge`]).
+    /// held again.
     fn put_in_place(&mut self) {
         if !self.grown.is_empty() {
             let mut grown = core::mem::take(&mut self.grown);
@@ -2460,6 +2471,7 @@ impl Uring {
             let Some(mut start) = self.starting.remove(&tag) else {
                 unreachable!("the start of {tag:?}, which no watch is starting")
             };
+            self.drain_ungrown();
             match tree {
                 Ok(tree) if start.stop => {
                     let spare = tree.end();
@@ -2729,38 +2741,33 @@ impl Driver for Uring {
                 continue;
             }
             let tag = effect.tag();
-            match effect {
-                Effect::Unwatch { .. } => {
-                    match self.watches.get(&tag).copied() {
-                        Some(id) => self.stop(id),
-                        None => match self.starting.get_mut(&tag) {
-                            // Ended once its walk is done: the walker holds its tables till then.
-                            Some(starting) => starting.stop = true,
-                            None => self.refuse(tag, format!("nothing is watched as {tag:?}")),
-                        },
-                    }
-                    continue;
+            if let Effect::Unwatch { .. } = &effect {
+                match self.watches.get(&tag).copied() {
+                    Some(id) => self.stop(id),
+                    None => match self.starting.get_mut(&tag) {
+                        // Ended once its walk is done: the walker holds its tables till then.
+                        Some(starting) => starting.stop = true,
+                        None => self.refuse(tag, format!("nothing is watched as {tag:?}")),
+                    },
                 }
-                Effect::Unlisten { .. } => {
-                    match self.listens.get(&tag).copied() {
-                        Some(id) => self.stop(id),
-                        None => self.refuse(tag, format!("nothing is listened on as {tag:?}")), // alloc: an error.
-                    }
-                    continue;
+                continue;
+            } else if let Effect::Unlisten { .. } = &effect {
+                match self.listens.get(&tag).copied() {
+                    Some(id) => self.stop(id),
+                    None => self.refuse(tag, format!("nothing is listened on as {tag:?}")), // alloc: an error.
                 }
-                Effect::Kill { .. } => {
-                    self.kill(tag);
-                    continue;
-                }
-                // The host's, told as work off the ring is: the ring reads its wake until the
-                // completion is in.
-                effect if crate::host::Host::takes(&effect) => {
-                    self.in_flight += 1;
-                    self.offloaded(tag);
-                    self.host.submit(effect);
-                    continue;
-                }
-                _ => {}
+                continue;
+            } else if let Effect::Kill { .. } = &effect {
+                self.kill(tag);
+                continue;
+            }
+            // The host's, told as work off the ring is: the ring reads its wake until the
+            // completion is in.
+            if crate::host::Host::takes(&effect) {
+                self.in_flight += 1;
+                self.offloaded(tag);
+                self.host.submit(effect);
+                continue;
             }
             self.in_flight += 1;
             let started = match effect {
@@ -3887,9 +3894,8 @@ mod tests {
         let mut client = None;
         while client.is_none() && Instant::now() < deadline {
             ring.poll(&mut out, Deadline::after(ring.now(), Duration::from_millis(50)));
-            client = out.iter().find_map(|it| match it.done {
-                Done::Connected { conn } => Some(conn),
-                _ => None,
+            client = out.iter().find_map(|it| {
+                if let Done::Connected { conn } = it.done { Some(conn) } else { None }
             });
         }
         let client = client.expect("connected");
@@ -4622,6 +4628,139 @@ mod tests {
         assert!(!in_place_at_stat(true), "the control was not caught");
     }
 
+    /// Keep the walker under the test's control. Starts occupy their slots until the test
+    /// supplies a result. No worker thread can complete a grow incidentally.
+    fn controlled_walker(root: &Path, starts: usize) -> (Uring, crate::chan::Receiver<Walking>) {
+        std::fs::create_dir_all(root).unwrap();
+        let mut driver = Uring::new(root).unwrap();
+        let (inbox, jobs) = crate::chan::bounded(STARTS);
+        let (_told, done) = crate::chan::bounded(STARTS);
+        driver.walker = Some(Walker { inbox, done });
+        for n in 0..starts {
+            driver.starting.insert(
+                Tag(n as u64),
+                Starting {
+                    dir: FileName::new("starting").unwrap(),
+                    first: None,
+                    flushes: Vec::new(),
+                    stop: false,
+                },
+            );
+        }
+        (driver, jobs)
+    }
+
+    fn pending_watch(driver: &mut Uring, name: &str) -> Handle<Watching> {
+        let dir = FileName::new(name).unwrap();
+        let path = driver.root.join(name);
+        std::fs::create_dir(&path).unwrap();
+        crate::watch::FANOTIFY_REFUSED.set(true);
+        let tree = crate::watch::Tree::reusing(None, &driver.root, &dir, true);
+        crate::watch::FANOTIFY_REFUSED.set(false);
+        let mut tree = tree.unwrap();
+        std::fs::create_dir(path.join("new")).unwrap();
+        let mut buffer = driver.buffer();
+        tree.drain(&mut buffer, |_| {}).unwrap();
+        assert!(tree.pending());
+        driver.watchings.insert(Watching {
+            tree,
+            buffer,
+            stopping: false,
+            queued: false,
+            flushes: Vec::new(),
+            journal: None,
+        })
+    }
+
+    #[test]
+    fn a_watch_tag_is_reserved_from_start_to_end() {
+        fn reject_duplicates(driver: &mut Uring, tag: Tag) {
+            let other = FileName::new("other").unwrap();
+            let error = driver.watch(tag, other, None).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+            assert_eq!(driver.pressure(tag).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        }
+
+        let root = dir("uring-duplicate-watch");
+        let (mut driver, jobs) = controlled_walker(&root, 0);
+        let tag = Tag(1);
+        std::fs::create_dir(root.join("src")).unwrap();
+        crate::watch::FANOTIFY_REFUSED.set(true);
+        let start = driver.watch(tag, FileName::new("src").unwrap(), None);
+        crate::watch::FANOTIFY_REFUSED.set(false);
+        start.unwrap();
+        reject_duplicates(&mut driver, tag);
+        assert_eq!(driver.starting.get(&tag).unwrap().dir.as_str(), "src");
+        let Ok(Walking::Start(original, walk)) = jobs.try_recv() else {
+            panic!("expected the original watch's start")
+        };
+        assert_eq!(original, tag);
+        driver.started.push(Started { tag, tree: walk.run(&root) });
+        driver.put_in_place();
+        let id = *driver.watches.get(&tag).unwrap();
+        reject_duplicates(&mut driver, tag);
+        assert_eq!(driver.watches.get(&tag), Some(&id));
+        assert!(jobs.try_recv().is_err());
+        drop(driver);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_start_releases_its_slot_to_growth_without_a_grow_completion() {
+        let root = dir("uring-start-to-grow");
+        let (mut driver, jobs) = controlled_walker(&root, STARTS);
+        let watch = pending_watch(&mut driver, "src");
+        driver.grow(Tag(100), watch);
+        assert_eq!(driver.ungrown.len(), 1);
+        assert_eq!(driver.grows_out, 0);
+        driver.started.push(Started { tag: Tag(0), tree: Err(io::Error::other("start failed")) });
+        driver.put_in_place();
+        assert!(driver.ungrown.is_empty());
+        assert_eq!(driver.grows_out, 1);
+        assert!(matches!(
+            jobs.try_recv(),
+            Ok(Walking::Grow(Tag(100), bits, _)) if bits == watch.to_bits()
+        ));
+        drop(driver);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn queued_growth_is_fifo_and_unique_per_watch_generation() {
+        let root = dir("uring-grow-fifo");
+        let (mut driver, jobs) = controlled_walker(&root, STARTS);
+        let old = pending_watch(&mut driver, "old");
+        driver.grow(Tag(100), old);
+        drop(driver.watchings.remove(old).unwrap());
+        let next = pending_watch(&mut driver, "next");
+        assert_eq!(old.index(), next.index());
+        assert_ne!(old.generation(), next.generation());
+        let first = pending_watch(&mut driver, "first");
+        driver.grow(Tag(101), first);
+        driver.grow(Tag(100), next);
+        driver.grow(Tag(101), first);
+        assert_eq!(driver.ungrown.len(), 3);
+        // Popping the stale entry and the first live entry must leave the tail in place.
+        let tail = core::ptr::from_ref(driver.ungrown.back().unwrap());
+        driver.started.push(Started { tag: Tag(0), tree: Err(io::Error::other("start failed")) });
+        driver.put_in_place();
+        assert_eq!(driver.ungrown.len(), 1);
+        assert_eq!(core::ptr::from_ref(driver.ungrown.front().unwrap()), tail);
+        let Ok(Walking::Grow(tag, watching, grow)) = jobs.try_recv() else {
+            panic!("the oldest live watch did not grow")
+        };
+        assert_eq!((tag, watching), (Tag(101), first.to_bits()));
+        driver.merge(Grown { tag, watching, grown: grow.refused(io::Error::other("walk failed")) });
+        assert!(driver.ungrown.is_empty());
+        assert_eq!(driver.grows_out, 1);
+        assert!(matches!(
+            jobs.try_recv(),
+            Ok(Walking::Grow(Tag(100), bits, _)) if bits == next.to_bits()
+        ));
+        drop(driver);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     /// The invariant (`crate::watch`, "A directory made in"): under inotify a directory made
     /// under a watched one is watched off the loop, and a file made in it before its watch is
     /// in place is told, by the grow's own listing, before a flush asked after it is answered.
@@ -5066,9 +5205,13 @@ mod tests {
             assert!(out.iter().all(|it| it.tag == tag), "{out:?}");
             let payload: u64 = out
                 .iter()
-                .map(|it| match &it.done {
-                    Done::Changed { files, .. } if !files.is_empty() => 1 + files.len() as u64,
-                    _ => 0,
+                .map(|it| {
+                    if let Done::Changed { files, .. } = &it.done {
+                        if !files.is_empty() {
+                            return 1 + files.len() as u64;
+                        }
+                    }
+                    0
                 })
                 .sum();
             let used = added.allocations + told.allocations + removed.allocations;
@@ -5136,12 +5279,11 @@ mod tests {
                 while (!read || !sent) && Instant::now() < deadline {
                     ring.poll(&mut out, Deadline::after(ring.now(), Duration::from_millis(50)));
                     for it in &mut out[seen..] {
-                        match &mut it.done {
-                            Done::Sent(bytes) => {
-                                sent = true;
-                                sending = core::mem::take(bytes);
-                            }
-                            Done::Read(bytes) if bytes.len() < 4 => {
+                        if let Done::Sent(bytes) = &mut it.done {
+                            sent = true;
+                            sending = core::mem::take(bytes);
+                        } else if let Done::Read(bytes) = &mut it.done {
+                            if bytes.len() < 4 {
                                 let into = core::mem::take(bytes);
                                 effects.push(Effect::Recv {
                                     conn: server,
@@ -5149,12 +5291,10 @@ mod tests {
                                     into,
                                     tag: it.tag,
                                 });
-                            }
-                            Done::Read(bytes) => {
+                            } else {
                                 read = true;
                                 receiving = core::mem::take(bytes);
                             }
-                            _ => {}
                         }
                     }
                     seen = out.len();
@@ -5934,9 +6074,9 @@ mod tests {
             assert_eq!(stat_sqe.len, 0);
             assert_eq!(
                 handler
-                    .perform(stat_req, |p| match p {
-                        Perform::Answered(res) => res,
-                        _ => unreachable!(),
+                    .perform(stat_req, |p| {
+                        let Perform::Answered(res) = p else { unreachable!() };
+                        res
                     })
                     .unwrap(),
                 Ok(None)
@@ -5945,9 +6085,9 @@ mod tests {
             let file = handler
                 .perform(
                     root.open_write(OpenOpts { path: path.clone(), create: true, truncate: true }),
-                    |p| match p {
-                        Perform::Answered(res) => res,
-                        _ => unreachable!(),
+                    |p| {
+                        let Perform::Answered(res) = p else { unreachable!() };
+                        res
                     },
                 )
                 .unwrap()
@@ -5967,9 +6107,9 @@ mod tests {
             assert_eq!(write_sqe.off, 16);
             assert_eq!(write_sqe.len, 11);
             let written = handler
-                .perform(write_req, |p| match p {
-                    Perform::Answered(res) => res,
-                    _ => unreachable!(),
+                .perform(write_req, |p| {
+                    let Perform::Answered(res) = p else { unreachable!() };
+                    res
                 })
                 .unwrap()
                 .unwrap();
@@ -5989,9 +6129,9 @@ mod tests {
             assert_eq!(read_sqe.off, 16);
             assert_eq!(read_sqe.len, 64);
             let filled = handler
-                .perform(read_req, |p| match p {
-                    Perform::Answered(res) => res,
-                    _ => unreachable!(),
+                .perform(read_req, |p| {
+                    let Perform::Answered(res) = p else { unreachable!() };
+                    res
                 })
                 .unwrap()
                 .unwrap();
@@ -6028,9 +6168,9 @@ mod tests {
             assert_eq!(chain_flush_sqe.user_data, 0xDEAD_BEEF);
 
             let flushed_file = match handler
-                .perform(chain_req, |p| match p {
-                    Perform::Answered(out) => out,
-                    _ => unreachable!(),
+                .perform(chain_req, |p| {
+                    let Perform::Answered(out) = p else { unreachable!() };
+                    out
                 })
                 .unwrap()
             {
@@ -6042,9 +6182,9 @@ mod tests {
             };
             assert_eq!(
                 handler
-                    .perform(flushed_file.close(), |p| match p {
-                        Perform::Answered(res) => res,
-                        _ => unreachable!(),
+                    .perform(flushed_file.close(), |p| {
+                        let Perform::Answered(res) = p else { unreachable!() };
+                        res
                     })
                     .unwrap(),
                 Ok(())

@@ -273,10 +273,10 @@ impl Ring {
         let mut kept = 0usize;
         let mut at = 0usize;
         while at < self.len {
-            if let Some(&src) = self.samples.get(at)
-                && let Some(dst) = self.samples.get_mut(kept)
-            {
-                *dst = src;
+            if let Some(&src) = self.samples.get(at) {
+                if let Some(dst) = self.samples.get_mut(kept) {
+                    *dst = src;
+                }
             }
             kept = kept.wrapping_add(1);
             at = at.wrapping_add(2);
@@ -361,6 +361,8 @@ pub struct Slot {
     top: AtomicU64,
     thread: AtomicU32,
     pub(crate) timer: AtomicI32,
+    #[cfg(target_os = "linux")]
+    pub(crate) timer_token: AtomicU64,
     writing: AtomicBool,
     closed: AtomicBool,
     drained: AtomicBool,
@@ -394,6 +396,8 @@ impl Slot {
             top: AtomicU64::new(0),
             thread: AtomicU32::new(0),
             timer: AtomicI32::new(-1),
+            #[cfg(target_os = "linux")]
+            timer_token: AtomicU64::new(0),
             writing: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             drained: AtomicBool::new(false),
@@ -538,7 +542,7 @@ mod tests {
         fn read(&self, at: u64) -> u64 {
             match at.checked_sub(self.base).map(|off| off / 8).and_then(|i| self.words.get(i as usize)) {
                 Some(word) if at % 8 == 0 => *word,
-                _ => {
+                Some(_) | None => {
                     self.outside.set(self.outside.get().wrapping_add(1));
                     0
                 }

@@ -12,10 +12,10 @@
 
 use core::{
     ffi::c_void,
-    sync::atomic::{AtomicBool, AtomicPtr, Ordering},
+    sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering},
 };
 
-use super::{nr, raw, wait::SigSet};
+use super::raw;
 use crate::{
     Errno, Path, Timespec,
     sample::{Regs, SamplePlant, Slot, take},
@@ -207,20 +207,27 @@ unsafe fn on_alternate_stack(context: *const c_void) -> bool {
 //
 // [`install`] once; [`enter`] on each worker's thread as it starts (records its tid and stack,
 // registers its `&'static Slot`, arms its timer); [`stop`] for each slot before the fold reads
-// it ([`Slot::close`] after). The handler is this file's own: a timer's `si_value` is an index
-// into [`REGISTERED`], never a pointer, so a forged `SIGPROF` (a `sigqueue` with any value)
-// finds an empty or out-of-range index, or a slot whose thread is not the one interrupted, and
-// is ignored.
+// it ([`Slot::close`] after). si_value packs a generation and registry index. Never
+// dereference signal data, even for SI_TIMER.
 
 /// The slots one process may register: one per worker, more than any machine's cores.
 pub const SLOTS: usize = 1024;
 
+// Kernel timer IDs can be recycled. Never reuse a token, even after a failed arm.
+static NEXT_TOKEN: AtomicUsize = AtomicUsize::new(0);
+
 /// `si_code` of a POSIX timer's signal.
 const SI_TIMER: i32 = -2;
 
-/// Every registered slot, by the index its timer's `si_value` carries. Written once per index
-/// (null to a `&'static Slot`), never cleared.
+/// Null → RESERVED → a static slot → null. RESERVED is deliberately misaligned for Slot.
+/// Only a committed pointer is readable by the signal handler.
+const RESERVED: *mut Slot = core::ptr::without_provenance_mut(1);
 static REGISTERED: [AtomicPtr<Slot>; SLOTS] = [const { AtomicPtr::new(core::ptr::null_mut()) }; SLOTS];
+
+// Linux kernel timer IDs are nonnegative. Serialize registration and teardown without
+// exposing a timer to deletion while it is being armed.
+const IDLE: i32 = -1;
+const BUSY: i32 = -2;
 
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 
@@ -272,33 +279,78 @@ pub fn enter(slot: &'static Slot, every: Timespec) -> Result<(), SampleError> {
     let Some((low, high)) = mapping_of(local)? else {
         return Err(SampleError::NoStack);
     };
-    let tid = gettid();
-    if !slot.record_stack(tid as u32, low, high) {
+    register(&REGISTERED, slot, gettid(), (low, high), every, timer_create_thread_cpu, timer_settime, timer_delete)
+}
+
+#[blaze::noalloc]
+fn register<
+    #[blaze::noalloc] C: FnOnce(u32, i32, usize) -> Result<TimerId, Errno>,
+    #[blaze::noalloc] A: FnOnce(TimerId, Timespec) -> Result<(), Errno>,
+    #[blaze::noalloc] D: FnOnce(TimerId) -> Result<(), Errno>,
+>(
+    registry: &[AtomicPtr<Slot>],
+    slot: &'static Slot,
+    tid: i32,
+    (low, high): (u64, u64),
+    every: Timespec,
+    create: C,
+    arm: A,
+    delete: D,
+) -> Result<(), SampleError> {
+    if slot.timer.compare_exchange(IDLE, BUSY, Ordering::AcqRel, Ordering::Acquire).is_err() {
         return Err(SampleError::Entered);
     }
-    let mut index = None;
-    let me = core::ptr::from_ref(slot).cast_mut();
-    for (at, cell) in REGISTERED.iter().enumerate() {
-        if cell.compare_exchange(core::ptr::null_mut(), me, Ordering::AcqRel, Ordering::Acquire).is_ok() {
-            index = Some(at);
-            break;
+    // record_stack is irreversible. Defer it until all fallible timer work has succeeded.
+    if slot.entered() || every == Timespec::ZERO {
+        let recorded = every == Timespec::ZERO && slot.record_stack(tid as u32, low, high);
+        slot.timer.store(IDLE, Ordering::Release);
+        return if recorded { Ok(()) } else { Err(SampleError::Entered) };
+    }
+    for (index, cell) in registry.iter().enumerate() {
+        if cell.compare_exchange(core::ptr::null_mut(), RESERVED, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            continue;
         }
+        let Ok(base) = NEXT_TOKEN.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(SLOTS)) else {
+            cell.store(core::ptr::null_mut(), Ordering::Release);
+            slot.timer.store(IDLE, Ordering::Release);
+            return Err(SampleError::Full);
+        };
+        let token = base | index;
+        let timer = match create(SIGPROF, tid, token) {
+            Ok(timer) => timer,
+            Err(errno) => {
+                cell.store(core::ptr::null_mut(), Ordering::Release);
+                slot.timer.store(IDLE, Ordering::Release);
+                return Err(SampleError::Call { call: "timer_create", errno });
+            }
+        };
+        let failure = match arm(timer, every) {
+            Err(errno) => SampleError::Call { call: "timer_settime", errno },
+            Ok(()) => {
+                if slot.record_stack(tid as u32, low, high) {
+                    slot.timer_token.store(token as u64, Ordering::Relaxed);
+                    cell.store(core::ptr::from_ref(slot).cast_mut(), Ordering::Release);
+                    slot.timer.store(timer.0, Ordering::Release);
+                    return Ok(());
+                }
+                SampleError::Entered
+            }
+        };
+        cell.store(core::ptr::null_mut(), Ordering::Release);
+        return match delete(timer) {
+            Ok(()) => {
+                slot.timer.store(IDLE, Ordering::Release);
+                Err(failure)
+            }
+            Err(errno) => {
+                // Keep the only handle for a subsequent stop, even after a failed arm.
+                slot.timer.store(timer.0, Ordering::Release);
+                Err(SampleError::Call { call: "timer_delete during registration rollback", errno })
+            }
+        };
     }
-    let Some(index) = index else {
-        return Err(SampleError::Full);
-    };
-    if every == Timespec::ZERO {
-        return Ok(());
-    }
-    let timer = match timer_create_thread_cpu(SIGPROF, tid, index) {
-        Ok(timer) => timer,
-        Err(errno) => return Err(SampleError::Call { call: "timer_create", errno }),
-    };
-    slot.timer.store(timer.0, Ordering::Release);
-    match timer_settime(timer, every) {
-        Ok(()) => Ok(()),
-        Err(errno) => Err(SampleError::Call { call: "timer_settime", errno }),
-    }
+    slot.timer.store(IDLE, Ordering::Release);
+    Err(SampleError::Full)
 }
 
 /// The slot's timer deleted: no tick is sent for it from now on (one in flight may still run;
@@ -306,14 +358,37 @@ pub fn enter(slot: &'static Slot, every: Timespec) -> Result<(), SampleError> {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn stop(slot: &Slot) -> Result<(), SampleError> {
-    let timer = slot.timer.swap(-1, Ordering::AcqRel);
-    if timer < 0 {
+    unregister(&REGISTERED, slot, timer_delete)
+}
+
+#[blaze::noalloc]
+#[blaze::nopanic]
+fn unregister<#[blaze::noalloc] #[blaze::nopanic] D: FnOnce(TimerId) -> Result<(), Errno>>(
+    registry: &[AtomicPtr<Slot>],
+    slot: &Slot,
+    delete: D,
+) -> Result<(), SampleError> {
+    let timer = slot.timer.load(Ordering::Acquire);
+    if timer == IDLE {
         return Ok(());
     }
-    match timer_delete(TimerId(timer)) {
-        Ok(()) => Ok(()),
-        Err(errno) => Err(SampleError::Call { call: "timer_delete", errno }),
+    if timer == BUSY || slot.timer.compare_exchange(timer, BUSY, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        return Err(SampleError::Call { call: "sampler stop", errno: Errno::Busy });
     }
+    if let Err(errno) = delete(TimerId(timer)) {
+        slot.timer.store(timer, Ordering::Release);
+        return Err(SampleError::Call { call: "timer_delete", errno });
+    }
+    let me = core::ptr::from_ref(slot).cast_mut();
+    for cell in registry {
+        if cell.load(Ordering::Acquire) == me {
+            // Only this owner can remove the slot while its timer is BUSY.
+            cell.store(core::ptr::null_mut(), Ordering::Release);
+            break;
+        }
+    }
+    slot.timer.store(IDLE, Ordering::Release);
+    Ok(())
 }
 
 /// The readable mapping of `/proc/self/maps` that holds `address`, as `(start, end)`: read
@@ -378,17 +453,23 @@ extern "C" fn on_tick(signal: i32, info: *mut c_void, context: *mut c_void) {
         return;
     }
     // SAFETY: as above, for a timer's signal (`si_code` checked).
-    let index = unsafe { siginfo_value(info) };
+    let token = unsafe { siginfo_value(info) };
+    let index = token % SLOTS;
     let Some(cell) = REGISTERED.get(index) else {
         return;
     };
     let registered = cell.load(Ordering::Acquire);
-    if registered.is_null() {
+    if registered.is_null() || registered == RESERVED {
         return;
     }
-    // SAFETY: a non-null entry was stored by `enter` from a `&'static Slot` and is never
-    // changed: the slot lives for the rest of the process.
+    // SAFETY: only committed static slots remain. Even after stop and index reuse, this
+    // slot and its once-recorded stack bounds live for the rest of the process.
     let slot: &'static Slot = unsafe { &*registered };
+    // SAFETY: SI_TIMER's _tid (kernel timer ID) is at offset 16 on both targets.
+    let timer = unsafe { info.cast::<u8>().add(16).cast::<i32>().read() };
+    if timer < 0 || slot.timer.load(Ordering::Acquire) != timer || slot.timer_token.load(Ordering::Relaxed) != token as u64 {
+        return;
+    }
     let me = gettid() as u32;
     // SAFETY: the kernel's `ucontext_t` for this delivery.
     let at = unsafe { interrupted(context) };
@@ -419,4 +500,80 @@ extern "C" fn on_tick(signal: i32, info: *mut c_void, context: *mut c_void) {
         };
         take(ring, marks.parked, regs, top, marks.span, tick, read, SamplePlant::None);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PERIOD: Timespec = Timespec { sec: 0, nsec: 1 };
+
+    #[test]
+    fn registration_failures_leave_the_same_slot_and_index_reusable() {
+        static SLOT: Slot = Slot::new();
+        let registry = [AtomicPtr::new(core::ptr::null_mut())];
+        let mut deleted = None;
+        let mut reserved = false;
+        let create = |_, _, _| Ok(TimerId(7));
+        let arm = |_, _| Ok(());
+        let delete = |id| {
+            deleted = Some(id);
+            Ok(())
+        };
+        assert_eq!(
+            register(&registry, &SLOT, 1, (8, 16), PERIOD, |_, _, _| Err(Errno::Again), arm, delete),
+            Err(SampleError::Call { call: "timer_create", errno: Errno::Again })
+        );
+        assert_eq!(deleted, None);
+        assert!(!SLOT.entered());
+        assert!(registry[0].load(Ordering::Acquire).is_null());
+        let fail_arm = |_, _| {
+            reserved = registry[0].load(Ordering::Acquire) == RESERVED && !SLOT.entered();
+            Err(Errno::Inval)
+        };
+        assert_eq!(
+            register(&registry, &SLOT, 2, (16, 32), PERIOD, create, fail_arm, |id| {
+                deleted = Some(id);
+                Ok(())
+            }),
+            Err(SampleError::Call { call: "timer_settime", errno: Errno::Inval })
+        );
+        assert!(reserved);
+        assert_eq!(deleted, Some(TimerId(7)));
+        assert!(!SLOT.entered());
+        assert!(registry[0].load(Ordering::Acquire).is_null());
+        let delete = |_| Ok(());
+        assert_eq!(register(&registry, &SLOT, 3, (32, 64), PERIOD, create, arm, delete), Ok(()));
+        assert_eq!(SLOT.marks().thread, 3);
+        assert_eq!(SLOT.stack(), (32, 64));
+        assert_eq!(registry[0].load(Ordering::Acquire), core::ptr::from_ref(&SLOT).cast_mut());
+        assert_eq!(unregister(&registry, &SLOT, |_| Err(Errno::Perm)), Err(SampleError::Call { call: "timer_delete", errno: Errno::Perm }));
+        assert_eq!(SLOT.timer.load(Ordering::Acquire), 7);
+        assert_eq!(unregister(&registry, &SLOT, delete), Ok(()));
+        assert!(registry[0].load(Ordering::Acquire).is_null());
+        assert_eq!(register(&registry, &SLOT, 4, (64, 128), PERIOD, create, arm, delete), Err(SampleError::Entered));
+    }
+
+    #[test]
+    fn full_registry_and_failed_rollback_do_not_lose_ownership() {
+        static SLOT: Slot = Slot::new();
+        let registry = [AtomicPtr::new(RESERVED)];
+        let create = |_, _, _| Ok(TimerId(0));
+        let arm = |_, _| Err(Errno::Inval);
+        let delete = |_| Err(Errno::Perm);
+        assert_eq!(register(&registry, &SLOT, 1, (8, 16), PERIOD, create, arm, delete), Err(SampleError::Full));
+        assert!(!SLOT.entered());
+        registry[0].store(core::ptr::null_mut(), Ordering::Release);
+        assert_eq!(
+            register(&registry, &SLOT, 1, (8, 16), PERIOD, create, arm, delete),
+            Err(SampleError::Call { call: "timer_delete during registration rollback", errno: Errno::Perm })
+        );
+        assert!(registry[0].load(Ordering::Acquire).is_null());
+        assert!(!SLOT.entered());
+        assert_eq!(SLOT.timer.load(Ordering::Acquire), 0);
+        assert_eq!(unregister(&registry, &SLOT, |_| Ok(())), Ok(()));
+        assert_eq!(register(&registry, &SLOT, 1, (8, 16), Timespec::ZERO, create, arm, delete), Ok(()));
+        assert!(SLOT.entered());
+        assert!(registry[0].load(Ordering::Acquire).is_null());
+    }
 }

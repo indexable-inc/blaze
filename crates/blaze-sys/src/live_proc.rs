@@ -246,7 +246,7 @@ pub fn wall_clock_ms() -> u64 {
                     .saturating_mul(1_000)
                     .saturating_add((ts.nsec as u64) / 1_000_000)
             }
-            _ => 0,
+            Ok(_) | Err(_) => 0,
         }
     }
     #[cfg(not(any(

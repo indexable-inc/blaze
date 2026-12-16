@@ -471,10 +471,10 @@ mod tests {
             panic!("a lent buffer");
         };
         let mut into = Bytes::new_in(cx.frame(), "bstd::io read_write test bound");
-        match reader.read_until(&cx, Until { byte: b'\n', most: 5 }, &mut into) {
-            Err(BufError::TooLong { most: 5 }) => {}
-            _ => panic!("a line of 11 bytes under a bound of 5 is refused, naming the bound"),
-        }
+        assert!(matches!(
+            reader.read_until(&cx, Until { byte: b'\n', most: 5 }, &mut into),
+            Err(BufError::TooLong { most: 5 })
+        ), "a line of 11 bytes under a bound of 5 is refused, naming the bound");
         assert_eq!(into.as_slice(), b"first", "what was appended stays");
         let mut rest = [0u8; 16];
         let Ok(n) = reader.read_some(&cx, &mut rest) else { panic!("the reader goes on") };

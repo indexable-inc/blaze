@@ -107,11 +107,11 @@ impl<T> OnceCore<T> {
         let making = Making { core: self, wake };
         // Between the look above and the win, a maker may have published and let go: look again,
         // under the flag, so a value is made at most once.
-        if self.plant != OncePlant::ClaimSkipsRecheck
-            && let Some(value) = self.done.get()
-        {
-            drop(making);
-            return Claim::Done(value);
+        if self.plant != OncePlant::ClaimSkipsRecheck {
+            if let Some(value) = self.done.get() {
+                drop(making);
+                return Claim::Done(value);
+            }
         }
         Claim::Claimed(making)
     }

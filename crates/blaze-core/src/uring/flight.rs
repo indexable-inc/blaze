@@ -35,9 +35,9 @@ pub(super) fn raw(fd: &Option<OwnedFd>) -> RawFd {
 
 /// Where a read into `bytes` puts what it reads, and how much it may: the spare capacity after
 /// its length, which is never zeroed first (the kernel's copy is the one pass over the bytes).
-pub(super) fn spare_of(bytes: &[u8], capacity: usize) -> (u64, u32) {
-    let spare = capacity - bytes.len();
-    (bytes.as_ptr().wrapping_add(bytes.len()) as u64, spare.min(u32::MAX as usize) as u32)
+pub(super) fn spare_of(bytes: &mut Vec<u8>) -> (u64, u32) {
+    let spare = bytes.spare_capacity_mut();
+    (spare.as_mut_ptr() as u64, spare.len().min(u32::MAX as usize) as u32)
 }
 
 /// `res` bytes the kernel read into `bytes`' spare capacity ([`spare_of`]) counted in its
@@ -67,12 +67,32 @@ const IOPRIO_IDLE: u16 = 3 << 13;
 /// completion is not in (so an open ahead of a chain is one more), and for a zero-copy send
 /// one per notification owed and one for its send in flight.
 fn owed(hot: &Hot) -> usize {
-    match hot.kind {
-        Kind::Send if hot.flags & ZERO_COPY != 0 => {
-            usize::from(hot.notifs) + usize::from(hot.flags & FINISHED == 0)
+    hot.links.count_ones() as usize + usize::from(hot.notifs)
+}
+
+/// Retire a link even during teardown. A zero-copy result exchanges its send link for
+/// a notification when MORE is set. A previous notification cannot retire a later send.
+fn retire(hot: &mut Hot, link: usize, flags: u32) {
+    if hot.kind == Kind::Send && hot.flags & ZERO_COPY != 0 {
+        if flags & CQE_F_NOTIF != 0 {
+            hot.notifs = hot.notifs.checked_sub(1).expect("a send owes this notification");
+            return;
         }
-        _ => hot.links.count_ones() as usize,
+        if flags & CQE_F_MORE != 0 {
+            hot.notifs = hot.notifs.checked_add(1).expect("sent reserves a notification");
+        }
+    } else if flags & CQE_F_MORE != 0 {
+        return;
     }
+    hot.links &= !(1 << link);
+}
+
+/// Only these operations create process descriptors. In later phases even a successful
+/// result of zero can be a byte count or a status, never a descriptor to close.
+fn returns_fd(hot: &Hot) -> bool {
+    (hot.kind == Kind::Accept && hot.flags & UNIX_PEER != 0)
+        || (hot.phase == files::OPENING
+            && matches!(hot.kind, Kind::Open | Kind::Load | Kind::Clone | Kind::Map))
 }
 
 /// Whether the request of `kind` is one on a path, or a close of a slot (`super::files`).
@@ -144,7 +164,10 @@ impl Uring {
                 unkeep(&mut self.kept, Handle::from_bits(hot.of));
             }
             Kind::Close => {}
-            kind if on_path(kind) => self.path_end(&hot, cold),
+            Kind::Load | Kind::WriteAt | Kind::Write | Kind::Rename | Kind::Open
+            | Kind::Remove | Kind::Link | Kind::Clone | Kind::Map | Kind::Stat => {
+                self.path_end(&hot, cold);
+            }
             Kind::Watch => {
                 let Watching { tree, buffer, mut flushes, .. } = self
                     .watchings
@@ -175,13 +198,13 @@ impl Uring {
             Kind::Send | Kind::Shutdown => self.release(Conn(hot.of)),
             Kind::Accept => _ = self.listeners.remove(Handle::from_bits(hot.of)),
             Kind::Connect => _ = self.connectings.remove(Handle::from_bits(hot.of)),
-            _ => {}
+            Kind::Cancel | Kind::Pressure | Kind::Wake => {}
         }
     }
 
     /// The SQEs the request `id` is, as it now stands, into `sqes`: one, or each link of a
     /// chain. How many.
-    fn sqes(&self, id: Id, sqes: &mut [Sqe; LINKS]) -> usize {
+    fn sqes(&mut self, id: Id, sqes: &mut [Sqe; LINKS]) -> usize {
         let hot = self.ops.get(id).expect("a request in flight");
         if on_path(hot.kind) {
             return self.path_sqes(id, sqes);
@@ -189,7 +212,8 @@ impl Uring {
         let (cold, buf) = (self.ops.cold(id), self.ops.buf(id));
         let user_data = data(id, 0);
         let done = hot.done as usize;
-        // What of its buffer is still to go: where it starts and how long it is.
+        // Only destinations need a mutable pointer. A previous zero-copy send can
+        // still be reading the same allocation while we submit its remaining bytes.
         let rest =
             || (buf[done..].as_ptr() as u64, (buf.len() - done).min(u32::MAX as usize) as u32);
         let kept = || {
@@ -202,8 +226,9 @@ impl Uring {
         // what a request holds in them stays until it ends (`Uring::end`).
         sqes[0] = match hot.kind {
             Kind::Read => {
-                let ((fd, flags), (addr, len)) = (kept(), spare_of(buf, buf.capacity()));
+                let (fd, flags) = kept();
                 let off = cold.at + buf.len() as u64;
+                let (addr, len) = spare_of(self.ops.buf_mut(id));
                 Sqe { opcode: OP_READ, flags, fd, off, addr, len, user_data, ..Sqe::default() }
             }
             Kind::Append => {
@@ -253,13 +278,13 @@ impl Uring {
             Kind::Watch => {
                 let watching = self
                     .watchings
-                    .get(Handle::from_bits(hot.of))
+                    .get_mut(Handle::from_bits(hot.of))
                     .expect("a watch's read's watching");
                 Sqe {
                     opcode: OP_READ,
                     fd: watching.tree.raw(),
                     off: u64::MAX,
-                    addr: watching.buffer.as_ptr() as u64,
+                    addr: watching.buffer.as_mut_ptr() as u64,
                     len: watching.buffer.len() as u32,
                     user_data,
                     ..Sqe::default()
@@ -291,15 +316,19 @@ impl Uring {
                 ..Sqe::default()
             },
             // A pipe has no position.
-            Kind::Output => Sqe {
-                opcode: OP_READ,
-                fd: raw(&cold.fds[0]),
-                off: u64::MAX,
-                addr: buf.as_ptr() as u64,
-                len: buf.len() as u32,
-                user_data,
-                ..Sqe::default()
-            },
+            Kind::Output => {
+                let fd = raw(&cold.fds[0]);
+                let output = self.ops.buf_mut(id);
+                Sqe {
+                    opcode: OP_READ,
+                    fd,
+                    off: u64::MAX,
+                    addr: output.as_mut_ptr() as u64,
+                    len: output.len() as u32,
+                    user_data,
+                    ..Sqe::default()
+                }
+            }
             Kind::Input => {
                 let (addr, len) = rest();
                 Sqe {
@@ -316,7 +345,8 @@ impl Uring {
             // so its peer's uid is read before it is put in a slot ([`UNIX_PEER`], `admitted`).
             Kind::Accept if hot.flags & UNIX_PEER != 0 => Sqe {
                 opcode: OP_ACCEPT,
-                ioprio: ACCEPT_MULTISHOT,
+                // One shot: a failed table install can end this listener immediately
+                // without leaving the kernel accepting process descriptors for a stale id.
                 fd: self
                     .listeners
                     .get(Handle::from_bits(hot.of))
@@ -443,10 +473,10 @@ impl Uring {
 
     /// Shows the kernel what was written to the ring, waking its thread where it sleeps.
     pub(super) fn submit_ring(&mut self) {
-        if self.ring.unsubmitted > 0
-            && let Err(error) = self.ring.enter(None, &Monotonic::since(self.start))
-        {
-            self.fail_unsubmitted(&error);
+        if self.ring.unsubmitted > 0 {
+            if let Err(error) = self.ring.enter(None, &Monotonic::since(self.start)) {
+                self.fail_unsubmitted(&error);
+            }
         }
     }
 
@@ -485,6 +515,8 @@ impl Uring {
                     let watching = watchings
                         .get_mut(Handle::from_bits(hot.of))
                         .expect("a watch's read's watching");
+                    watching.stopping = true;
+                    watching.queued = false;
                     ready.extend(watching.flushes.drain(..).map(failed));
                     ready.push(failed(hot.tag));
                 }
@@ -515,7 +547,10 @@ impl Uring {
                     let done = Done::unsent(Vec::new(), &why); // alloc: none, an empty `Vec`.
                     ready.push(Completion { tag: hot.tag, done });
                 }
-                _ => ready.push(failed(hot.tag)),
+                Kind::Read | Kind::Load | Kind::Append | Kind::WriteAt | Kind::Sync
+                | Kind::Write | Kind::Rename | Kind::Remove | Kind::Link | Kind::Clone
+                | Kind::Map | Kind::Stat | Kind::Pressure | Kind::Accept | Kind::Connect
+                | Kind::Shutdown => ready.push(failed(hot.tag)),
             }
         }
         // Each batched read in flight is told once: a part already in keeps how it went, and
@@ -559,6 +594,7 @@ impl Uring {
             conn.receiving = None;
         }
         self.watches.clear();
+        self.ungrown.clear();
         self.listens.clear();
         self.offload.reading = None;
         self.waiting.clear();
@@ -566,6 +602,20 @@ impl Uring {
         self.slot_waiting.clear();
         self.load_waiting.clear();
         self.ring.unsubmitted = 0;
+    }
+
+    /// Reclaim resources delivered after cancellation or ring failure without stepping
+    /// an effect that has already ended.
+    fn discard_result(&mut self, hot: Hot, res: i32, flags: u32) {
+        if res >= 0 && returns_fd(&hot) {
+            // SAFETY: this CQE alone owns the successful NO_SLOT open or Unix accept,
+            // and the normal completion path never sees a discarded CQE.
+            drop(unsafe { OwnedFd::from_raw_fd(res) });
+        } else if res >= 0 && hot.kind == Kind::Accept {
+            drop(self.table.accepted(res as u32));
+        } else if hot.kind == Kind::Recv && flags & CQE_F_BUFFER != 0 {
+            self.provided.give((flags >> CQE_BUFFER_SHIFT) as u16);
+        }
     }
 
     /// Takes the completion whose `user_data` is `user_data`: its effect's completion, or the
@@ -578,11 +628,11 @@ impl Uring {
     pub(super) fn completed(&mut self, user_data: u64, res: i32, flags: u32) {
         let (id, link) = of_data(user_data);
         let Some(hot) = self.ops.get_mut(id) else { return };
+        retire(hot, link, flags);
         if hot.flags & ABANDONED != 0 {
+            let abandoned = *hot;
+            self.discard_result(abandoned, res, flags);
             return;
-        }
-        if flags & CQE_F_MORE == 0 {
-            hot.links &= !(1 << link);
         }
         let (tag, kind) = (hot.tag, hot.kind);
         // A part of a batched read ends into its batch, told once the batch's last part is in.
@@ -784,7 +834,7 @@ impl Uring {
     fn watched_read(&mut self, hot: Hot, res: i32) -> Step {
         let tag = hot.tag;
         let Uring { watchings, ready, watches, .. } = self;
-        let Watching { tree, buffer, stopping, flushes, journal } =
+        let Watching { tree, buffer, stopping, flushes, journal, .. } =
             watchings.get_mut(Handle::from_bits(hot.of)).expect("a watch's read's watching");
         match res {
             // Cancelled for a flush, or by a flush's cancel that came after the read it was for.
@@ -927,11 +977,10 @@ impl Uring {
         if flags & CQE_F_BUFFER != 0 {
             let bid = (flags >> CQE_BUFFER_SHIFT) as u16;
             let Uring { provided, conns, ready, .. } = self;
-            if res > 0
-                && let Some(connection) = conns.get_mut(conn_of(conn))
-                && !connection.hung
-            {
-                take_in(connection, provided.bytes(bid, res as usize), ready);
+            if res > 0 {
+                if let Some(connection) = conns.get_mut(conn_of(conn)).filter(|c| !c.hung) {
+                    take_in(connection, provided.bytes(bid, res as usize), ready);
+                }
             }
             provided.give(bid);
         }
@@ -985,11 +1034,11 @@ impl Uring {
         let hot = self.ops.get_mut(id).expect("a request in flight");
         let mut errno = 0;
         if flags & CQE_F_NOTIF != 0 {
-            // Counted with wrapping, so a notification read before its send's result (which the
-            // kernel does not do) would still balance.
-            hot.notifs = hot.notifs.wrapping_sub(1);
+            // Only the first notification after hitting the limit resumes a short send.
+            if hot.flags & FINISHED == 0 && hot.notifs == u16::MAX - 1 {
+                return Step::Again;
+            }
         } else {
-            hot.notifs = hot.notifs.wrapping_add(u16::from(flags & CQE_F_MORE != 0));
             if res > 0 {
                 hot.done += res as u64;
             }
@@ -999,7 +1048,8 @@ impl Uring {
                 _ => 0,
             };
             if errno == 0 && hot.done < len {
-                return Step::Again;
+                // Reserve room for the next notification before lending the pages again.
+                return if hot.notifs == u16::MAX { Step::Held } else { Step::Again };
             }
             hot.flags |= FINISHED;
         }
@@ -1032,47 +1082,41 @@ impl Uring {
     pub(super) fn stop(&mut self, id: Id) {
         let Some(hot) = self.ops.get_mut(id) else { return };
         let (tag, kind, of) = (hot.tag, hot.kind, hot.of);
-        match kind {
-            Kind::Watch => {
-                let watching = self
-                    .watchings
-                    .get_mut(Handle::from_bits(of))
-                    .expect("a watch's read's watching");
-                if mem::replace(&mut watching.stopping, true) {
-                    return;
-                }
+        if kind == Kind::Watch {
+            let watching = self
+                .watchings
+                .get_mut(Handle::from_bits(of))
+                .expect("a watch's read's watching");
+            if mem::replace(&mut watching.stopping, true) {
+                return;
             }
-            Kind::Accept | Kind::Pressure => {
-                if hot.flags & STOPPING != 0 {
-                    return;
-                }
-                hot.flags |= STOPPING;
+        } else if matches!(kind, Kind::Accept | Kind::Pressure) {
+            if hot.flags & STOPPING != 0 {
+                return;
             }
-            _ => unreachable!("a watch's, a listen's or a memory pressure watch's request"),
+            hot.flags |= STOPPING;
+        } else {
+            unreachable!("a watch's, a listen's or a memory pressure watch's request");
         }
         let Some(at) = self.waiting.iter().position(|&it| it == id) else {
             self.cancel(id);
             return;
         };
         self.waiting.remove(at);
-        let done = match kind {
-            Kind::Watch => {
-                self.watches.remove(&tag);
-                let watching = self
-                    .watchings
-                    .get_mut(Handle::from_bits(of))
-                    .expect("a watch's read's watching");
-                unflushed(&mut self.ready, &mut watching.flushes);
-                Done::Unwatched
-            }
-            Kind::Pressure => {
-                self.watches.remove(&tag);
-                Done::Unwatched
-            }
-            _ => {
-                self.listens.remove(&tag);
-                Done::Unlistened
-            }
+        let done = if kind == Kind::Watch {
+            self.watches.remove(&tag);
+            let watching = self
+                .watchings
+                .get_mut(Handle::from_bits(of))
+                .expect("a watch's read's watching");
+            unflushed(&mut self.ready, &mut watching.flushes);
+            Done::Unwatched
+        } else if kind == Kind::Pressure {
+            self.watches.remove(&tag);
+            Done::Unwatched
+        } else {
+            self.listens.remove(&tag);
+            Done::Unlistened
         };
         self.ready.push(Completion { tag, done });
         self.end(id);
@@ -1095,7 +1139,7 @@ impl Uring {
                 "{watch:?} watches memory pressure, not a directory: there is nothing to flush"
             )));
         }
-        let Watching { tree, buffer, stopping, flushes, journal } =
+        let Watching { tree, buffer, stopping, flushes, journal, .. } =
             self.watchings.get_mut(Handle::from_bits(hot.of)).expect("a watch's read's watching");
         if *stopping {
             return Err(io::Error::other("the watch ended before the flush"));
@@ -1123,13 +1167,12 @@ impl Uring {
     pub(super) fn grow(&mut self, tag: Tag, handle: Handle<Watching>) {
         let bits = handle.to_bits();
         let Some(watching) = self.watchings.get_mut(handle) else { return };
-        if watching.stopping || !watching.tree.pending() {
+        if watching.stopping || watching.queued || !watching.tree.pending() {
             return;
         }
         if self.starting.len() + self.grows_out >= STARTS {
-            if !self.ungrown.contains(&(tag, bits)) {
-                self.ungrown.push((tag, bits));
-            }
+            watching.queued = true;
+            self.ungrown.push_back((tag, handle));
             return;
         }
         let grow = match watching.tree.grow() {
@@ -1160,18 +1203,41 @@ impl Uring {
                 self.offloaded(tag);
             }
             Err((grow, why)) => {
-                self.merge(Grown { tag, watching: bits, grown: grow.refused(why) });
+                // A refused grow never took a slot. The current drain can keep going.
+                self.apply_grown(Grown { tag, watching: bits, grown: grow.refused(why) });
             }
         }
     }
 
-    /// A grow the [`Walker`] is done with, merged into its watch: what it found told, the
+    /// Give the released slot to the oldest waiting watch before this one can grow again.
+    pub(super) fn merge(&mut self, result: Grown) {
+        self.grows_out -= 1;
+        self.drain_ungrown();
+        self.apply_grown(result);
+    }
+
+    /// Startup and growth share one bound. A removed watch leaves a stale handle here,
+    /// even if its tag and slot have both been reused. A stopping watch is skipped by `grow`.
+    pub(super) fn drain_ungrown(&mut self) {
+        while self.starting.len() + self.grows_out < STARTS {
+            let Some((tag, handle)) = self.ungrown.pop_front() else { break };
+            if let Some(watching) = self.watchings.get_mut(handle) {
+                watching.queued = false;
+                self.grow(tag, handle);
+            }
+        }
+    }
+
+    /// A grow merged into its watch: what it found told, the
     /// watch's next grow handed over (directories heard made meanwhile), and its flushes
     /// answered once nothing is pending. A grow of a watch that ended is dropped (its watches
-    /// went with the instance). Then watches waiting for room on the walker get it.
-    pub(super) fn merge(&mut self, Grown { tag, watching, grown }: Grown) {
+    /// went with the instance).
+    fn apply_grown(&mut self, Grown { tag, watching, grown }: Grown) {
         let handle = Handle::from_bits(watching);
         if let Some(it) = self.watchings.get_mut(handle) {
+            if it.stopping {
+                return;
+            }
             let done = it.tree.grown(grown);
             if !matches!(&done, Done::Changed { files, lost: false } if files.is_empty()) {
                 let done = told(it.journal.as_ref(), done);
@@ -1179,10 +1245,6 @@ impl Uring {
             }
             self.grow(tag, handle);
             self.answer_flushes(tag, handle);
-        }
-        while self.starting.len() + self.grows_out < STARTS && !self.ungrown.is_empty() {
-            let (tag, watching) = self.ungrown.remove(0);
-            self.grow(tag, Handle::from_bits(watching));
         }
     }
 
@@ -1338,6 +1400,18 @@ impl Uring {
         Ok(())
     }
 
+    /// Unwatch addresses both directory and pressure watches by tag alone. Keep the tag
+    /// reserved through startup and cancellation until the original watch actually ends.
+    fn require_free_watch_tag(&self, tag: Tag) -> io::Result<()> {
+        if self.starting.contains_key(&tag) || self.watches.contains_key(&tag) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("a watch already owns {tag:?}"),
+            ));
+        }
+        Ok(())
+    }
+
     /// Starts the watch `tag` of `dir`, into the tables of one that ended where there is one;
     /// an [`Effect::Journal`]'s with its `first` batch. fanotify's start is a constant number
     /// of system calls, made here; inotify's is a walk of the tree, handed to the [`Walker`],
@@ -1345,6 +1419,7 @@ impl Uring {
     /// walk is done ([`Uring::put_in_place`]): until then a look under it waits
     /// ([`Uring::holds`]).
     pub(super) fn watch(&mut self, tag: Tag, dir: FileName, first: Option<Done>) -> io::Result<()> {
+        self.require_free_watch_tag(tag)?;
         let (spare, flushes) = match self.trees.pop() {
             Some((spare, flushes)) => (Some(spare), flushes),
             None => (None, Vec::new_in(Global)),
@@ -1385,8 +1460,14 @@ impl Uring {
         let Starting { dir, first, flushes, .. } = start;
         let buffer = self.buffer();
         let journal = first.is_some().then_some(dir);
-        let watch =
-            self.watchings.insert(Watching { tree, buffer, stopping: false, flushes, journal });
+        let watch = self.watchings.insert(Watching {
+            tree,
+            buffer,
+            stopping: false,
+            queued: false,
+            flushes,
+            journal,
+        });
         let id =
             self.start(Hot::new(tag, Kind::Watch, watch.to_bits()), ops::NO_BYTES, Cold::EMPTY);
         self.watches.insert(tag, id);
@@ -1402,6 +1483,7 @@ impl Uring {
     /// fails it here, naming the file: the asker runs without a pressure source.
     pub(super) fn pressure(&mut self, tag: Tag) -> io::Result<()> {
         use std::{io::Write as _, os::unix::fs::OpenOptionsExt as _};
+        self.require_free_watch_tag(tag)?;
         let path = crate::cgroup::pressure_file()?;
         let named = |error: io::Error, doing: &str| {
             // alloc: an error path.
@@ -1470,11 +1552,11 @@ impl Uring {
 /// order, while nothing received before waits in its inbox, so most bytes are copied once
 /// (from the provided buffer to the asker's); the rest into its inbox, for receives to come.
 fn take_in(connection: &mut Connection, mut bytes: &[u8], ready: &mut Vec<Completion>) {
-    while connection.inbox.is_empty()
-        && !bytes.is_empty()
-        && let Some((tag, most, into)) = connection.recvs.front_mut()
-        && *most > 0
-    {
+    while connection.inbox.is_empty() && !bytes.is_empty() {
+        let Some((tag, most, into)) = connection.recvs.front_mut() else { break };
+        if *most == 0 {
+            break;
+        }
         let n = (*most).min(RECV_MOST).min(bytes.len());
         // alloc: none once the asker's buffer has room for `n` more.
         into.extend_from_slice(&bytes[..n]);
@@ -1502,16 +1584,13 @@ impl Drop for Uring {
         self.on_open.clear();
         self.slot_waiting.clear();
         self.load_waiting.clear();
-        // alloc: drop, once.
-        let mut owed: Map<Id, usize, FixedState, std::alloc::Global> =
-            self.ops.iter().map(|(id, hot)| (id, owed(hot))).collect();
         // Those the kernel holds nothing of: never handed to it, or every completion in.
-        owed.retain(|&id, left| {
-            if *left == 0 {
-                self.ops.remove(id);
-            }
-            *left > 0
-        });
+        // alloc: drop, once.
+        let idle: Vec<Id> =
+            self.ops.iter().filter_map(|(id, hot)| (owed(hot) == 0).then_some(id)).collect();
+        for id in idle {
+            self.ops.remove(id);
+        }
         let clock = Monotonic::since(self.start);
         let deadline = Deadline::after(clock.now(), LETTING_GO);
         let mut posted = Vec::new(); // alloc: the driver's drop, once.
@@ -1527,39 +1606,22 @@ impl Drop for Uring {
             alive = !deadline.passed(clock.now()) && self.ring.enter(None, &clock).is_ok();
             self.ring.reap(|user_data, res, flags| posted.push((user_data, res, flags)));
         }
-        while alive {
+        // Even a failed enter can leave posted descriptors to reclaim.
+        loop {
             for (user_data, res, flags) in posted.drain(..) {
-                let (id, _) = of_data(user_data);
-                match self.ops.get(id).map(|it| (it.kind, it.flags)) {
-                    // A connection the accept made after it was cancelled, let go here: a Unix
-                    // listen's is a descriptor ([`UNIX_PEER`]), closed; a TCP one's a slot.
-                    Some((Kind::Accept, kind)) if res >= 0 && kind & UNIX_PEER != 0 => {
-                        // SAFETY: as in `admitted`: a descriptor the kernel just made, which
-                        // nothing else names.
-                        drop(unsafe { OwnedFd::from_raw_fd(res) });
-                    }
-                    Some((Kind::Accept, _)) if res >= 0 => _ = self.table.set(res as u32, -1),
-                    Some((Kind::Recv, _)) if flags & CQE_F_BUFFER != 0 => {
-                        self.provided.give((flags >> CQE_BUFFER_SHIFT) as u16);
-                    }
-                    _ => {}
-                }
-                // A multishot request the kernel still holds is not given back yet.
-                if flags & CQE_F_MORE == 0
-                    && let Some(left) = owed.get_mut(&id)
-                    && *left > 0
-                {
-                    *left -= 1;
-                    if *left == 0 {
-                        // A connection's or a spawn's request let go: what it used goes with
-                        // the driver below.
+                let (id, link) = of_data(user_data);
+                if let Some(hot) = self.ops.get_mut(id) {
+                    retire(hot, link, flags);
+                    let retired = *hot;
+                    self.discard_result(retired, res, flags);
+                    if owed(&retired) == 0 {
                         self.ops.remove(id);
                     }
                 }
             }
             self.provided.publish();
             let lent = self.ops.iter().any(|(_, it)| it.kind != Kind::Cancel);
-            if !lent || deadline.passed(clock.now()) {
+            if !alive || !lent || deadline.passed(clock.now()) {
                 break;
             }
             alive = self.ring.enter(Some(deadline), &clock).is_ok();
@@ -1588,5 +1650,93 @@ impl Drop for Uring {
         unsafe { ManuallyDrop::drop(&mut self.connectings) };
         // SAFETY: as above: no read of the wake the kernel holds writes into the count.
         unsafe { ManuallyDrop::drop(&mut self.offload.count) };
+    }
+}
+
+#[cfg(test)]
+mod completion_tests {
+    use super::*;
+    use std::{io::Read as _, os::fd::IntoRawFd as _, os::unix::net::UnixStream};
+
+    #[test]
+    fn reads_write_only_the_remaining_spare_capacity() {
+        // alloc: the synthetic read's destination.
+        let mut bytes = Vec::with_capacity(3);
+        for byte in [1u8, 2, 3] {
+            let remaining = bytes.capacity() - bytes.len();
+            let (addr, len) = spare_of(&mut bytes);
+            assert_eq!(len as usize, remaining);
+            assert!(len > 0);
+            // SAFETY: simulate the kernel initializing the first byte of the spare
+            // region just lent, with no intervening access or reallocation.
+            unsafe { (addr as *mut u8).write(byte) };
+            assert_eq!(filled(&mut bytes, 1), remaining > 1);
+        }
+        assert_eq!(bytes, [1, 2, 3]);
+    }
+
+    #[test]
+    fn abandoned_opens_and_unix_accepts_close_only_process_descriptors() {
+        let mut ring = Uring::new(".").unwrap();
+        for kind in [Kind::Load, Kind::Open, Kind::Map, Kind::Clone, Kind::Accept] {
+            let mut hot = Hot::new(Tag(1), kind, 0);
+            hot.flags = ABANDONED;
+            if kind == Kind::Accept {
+                assert!(!returns_fd(&hot), "TCP accepts a fixed slot");
+                hot.flags |= UNIX_PEER;
+            }
+            hot.links = 1;
+            let id = ring.ops.insert(hot, ops::NO_BYTES, Cold::EMPTY);
+            let (fd, mut peer) = UnixStream::pair().unwrap();
+            peer.set_nonblocking(true).unwrap();
+            ring.completed(data(id, 0), fd.into_raw_fd(), 0);
+            assert_eq!(peer.read(&mut [0]).unwrap(), 0, "{kind:?}");
+        }
+        for kind in [Kind::Write, Kind::WriteAt, Kind::Rename] {
+            assert!(!returns_fd(&Hot::new(Tag(1), kind, 0)));
+        }
+    }
+
+    #[test]
+    fn a_clone_owns_the_first_descriptor_before_the_second_completes() {
+        let mut ring = Uring::new(".").unwrap();
+        let mut hot = Hot::new(Tag(1), Kind::Clone, 0);
+        hot.links = 3;
+        let id = ring.ops.insert(hot, ops::NO_BYTES, Cold::EMPTY);
+        let (fd, mut peer) = UnixStream::pair().unwrap();
+        peer.set_nonblocking(true).unwrap();
+        ring.completed(data(id, 0), fd.into_raw_fd(), 0);
+        assert!(ring.ops.cold(id).fds[0].is_some());
+        drop(ring.ops.remove(id));
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+    }
+
+    #[test]
+    fn short_zero_copy_sends_wait_for_notification_room() {
+        let mut ring = Uring::new(".").unwrap();
+        let mut hot = Hot::new(Tag(1), Kind::Send, 0);
+        hot.flags = ZERO_COPY;
+        hot.links = 1;
+        hot.notifs = u16::MAX - 1;
+        // alloc: the synthetic send's two bytes.
+        let id = ring.ops.insert(hot, vec![1, 2], Cold::EMPTY);
+        let mut complete = |flags, res| {
+            let hot = ring.ops.get_mut(id).unwrap();
+            retire(hot, 0, flags);
+            let retired = *hot;
+            (owed(&retired), ring.sent(id, retired, res, flags))
+        };
+        let limit = usize::from(u16::MAX);
+        assert!(matches!(complete(CQE_F_MORE, 1), (n, Step::Held) if n == limit));
+        assert!(matches!(complete(CQE_F_NOTIF, 0), (n, Step::Again) if n == limit - 1));
+        assert!(matches!(complete(CQE_F_NOTIF, 0), (n, Step::Held) if n == limit - 2));
+        // A notification from an earlier send cannot retire the resumed send's link.
+        let hot = ring.ops.get_mut(id).unwrap();
+        hot.links = 1;
+        hot.notifs = 1;
+        retire(hot, 0, CQE_F_NOTIF);
+        assert_eq!(owed(hot), 1);
+        retire(hot, 0, 0);
+        assert_eq!(owed(hot), 0);
     }
 }

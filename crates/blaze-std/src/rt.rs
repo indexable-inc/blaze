@@ -232,10 +232,10 @@ impl Reporting {
 
 impl Drop for Reporting {
     fn drop(&mut self) {
-        if self.armed
-            && let Err(why) = self.end(crate::telemetry::Exit::Panicked)
-        {
-            error_line(&why);
+        if self.armed {
+            if let Err(why) = self.end(crate::telemetry::Exit::Panicked) {
+                error_line(&why);
+            }
         }
     }
 }
@@ -657,9 +657,7 @@ mod machine {
                 let bytes = s.as_bytes();
                 let room = self.buf.len().saturating_sub(self.len);
                 let take = bytes.len().min(room);
-                if let Some(dst) = self.buf.get_mut(self.len..self.len + take)
-                    && let Some(src) = bytes.get(..take)
-                {
+                if let (Some(dst), Some(src)) = (self.buf.get_mut(self.len..self.len + take), bytes.get(..take)) {
                     dst.copy_from_slice(src);
                     self.len += take;
                 }
@@ -681,11 +679,12 @@ mod machine {
         let entries = fs::read_dir(dir).ok()?;
         for entry in entries.flatten() {
             let name = entry.file_name();
-            if let Some(num) = name.to_str().and_then(|it| it.strip_prefix("node"))
-                && let Ok(node) = num.parse::<u32>()
-                && node < blaze_mem::chunks::MAX_NODES
-            {
-                return Some(node);
+            if let Some(num) = name.to_str().and_then(|it| it.strip_prefix("node")) {
+                if let Ok(node) = num.parse::<u32>() {
+                    if node < blaze_mem::chunks::MAX_NODES {
+                        return Some(node);
+                    }
+                }
             }
         }
         None
@@ -981,7 +980,7 @@ fn open_native_on(
     // `BLAZE_TRACE=1` (any non-empty value other than `0`) to capture global trace records.
     let limits = match env.get("BLAZE_TRACE") {
         Some(v) if !v.is_empty() && v != "0" => Limits::USUAL,
-        _ => Limits::QUIET,
+        Some(_) | None => Limits::QUIET,
     };
     let world = NativeWorld {
         root,
@@ -1170,7 +1169,7 @@ impl crate::error::Why for RtIgnore {
                 "attempt-signal-park: caller re-checks completion flag and deadline on next poll"
             }
             RtIgnore::ReaperWait => {
-                "reaper-wait: standby reaper worker re-polls queue on next loop turn"
+                "reaper-wait: re-check the ring after a failed wait"
             }
             RtIgnore::ReaperUnlock => {
                 "reaper-unlock: retired lock fd already closed; unlock failure cannot be reported to dropped owner"
@@ -1231,25 +1230,18 @@ impl<T> AtomicSlot<T> {
         }
     }
 
+    /// A writer still publishing has no result available yet.
     #[expect(unsafe_code, reason = "reads `value` out once after winning FULL -> TAKING CAS")]
     pub fn take(&self) -> Option<T> {
         use core::sync::atomic::Ordering;
-        loop {
-            match self
-                .state
-                .compare_exchange(Self::FULL, Self::TAKING, Ordering::Acquire, Ordering::Acquire)
-            {
-                Ok(_) => {
-                    // SAFETY: `FULL` was published with Release after initialization, and winning
-                    // `FULL -> TAKING` grants exclusive ownership to move the value out once.
-                    let value = unsafe { (*self.value.get()).assume_init_read() };
-                    self.state.store(Self::EMPTY, Ordering::Release);
-                    return Some(value);
-                }
-                Err(Self::WRITING) => core::hint::spin_loop(),
-                Err(_) => return None,
-            }
+        if self.state.compare_exchange(Self::FULL, Self::TAKING, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            return None;
         }
+        // SAFETY: FULL was published with Release after initialization, and winning
+        // FULL -> TAKING grants exclusive ownership to move the value out once.
+        let value = unsafe { (*self.value.get()).assume_init_read() };
+        self.state.store(Self::EMPTY, Ordering::Release);
+        Some(value)
     }
 }
 
@@ -1284,7 +1276,8 @@ enum AttemptPoll<T> {
 unsafe impl<T: Send> Send for AttemptCell<T> {}
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[expect(unsafe_code, reason = "AttemptCell grants exclusive slot access to the CAS winner")]
-// SAFETY: Only the thread winning `RUNNING -> WRITING` writes and only `DONE -> TAKEN` reads.
+// SAFETY: The writer owns the value until it publishes DONE. On abandonment it
+// retains ownership. Only a caller winning DONE -> TAKEN reads a published value.
 unsafe impl<T: Send> Sync for AttemptCell<T> {}
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1303,18 +1296,23 @@ impl<T> AttemptCell<T> {
     }
 
     #[expect(unsafe_code, reason = "writes attempt result exclusively after winning RUNNING -> WRITING CAS")]
-    fn worker_finish(&self, res: T) -> Option<T> {
+    fn worker_finish(&self, res: T, before_publish: impl FnOnce()) -> Option<T> {
         use core::sync::atomic::Ordering;
         match self
             .state
             .compare_exchange(Self::RUNNING, Self::WRITING, Ordering::Acquire, Ordering::Acquire)
         {
             Ok(_) => {
-                // SAFETY: Won `RUNNING -> WRITING`; caller spins while `WRITING` and never reads
-                // until `DONE` is stored with Release.
+                before_publish();
+                // SAFETY: won RUNNING -> WRITING. Cancellation changes only the state.
                 unsafe { (*self.value.get()).write(res) };
-                self.state.store(Self::DONE, Ordering::Release);
-                None
+                if self.state.compare_exchange(Self::WRITING, Self::DONE, Ordering::Release, Ordering::Relaxed).is_ok() {
+                    None
+                } else {
+                    // SAFETY: the only competing transition is WRITING -> ABANDONED.
+                    // DONE was never published, so the worker still owns the initialized value.
+                    Some(unsafe { (*self.value.get()).assume_init_read() })
+                }
             }
             Err(_) => Some(res),
         }
@@ -1337,14 +1335,13 @@ impl<T> AttemptCell<T> {
                         return AttemptPoll::Done(res);
                     }
                 }
-                Self::WRITING => core::hint::spin_loop(),
-                Self::RUNNING => {
+                state @ (Self::RUNNING | Self::WRITING) => {
                     if !abandon_if_running {
                         return AttemptPoll::StillRunning;
                     }
                     if self
                         .state
-                        .compare_exchange(Self::RUNNING, Self::ABANDONED, Ordering::AcqRel, Ordering::Acquire)
+                        .compare_exchange(state, Self::ABANDONED, Ordering::AcqRel, Ordering::Acquire)
                         .is_ok()
                     {
                         return AttemptPoll::Abandoned;
@@ -1413,12 +1410,12 @@ impl<T> PendingRing<T> {
     }
 
     #[expect(unsafe_code, reason = "writes into ring slot exclusively after claiming sequence number `pos`")]
-    fn push(&self, item: T) {
+    fn try_push(&self, item: T) -> Result<(), T> {
         use core::sync::atomic::Ordering;
         let mut pos = self.enqueue_pos.load(Ordering::Relaxed);
         loop {
             let Some(slot) = self.slots.get(pos & self.mask) else {
-                return;
+                unreachable!("reaper ring mask is one less than its capacity");
             };
             let seq = slot.seq.load(Ordering::Acquire);
             let diff = seq.wrapping_sub(pos);
@@ -1432,11 +1429,12 @@ impl<T> PendingRing<T> {
                     // `slot.seq` is released as `pos + 1`.
                     unsafe { (*slot.cell.get()).write(item) };
                     slot.seq.store(pos.wrapping_add(1), Ordering::Release);
-                    return;
+                    return Ok(());
                 }
-            } else if diff > usize::MAX / 2 {
-                core::hint::spin_loop();
+                // The winner can stall before publishing. Follow the new tail.
                 pos = self.enqueue_pos.load(Ordering::Relaxed);
+            } else if diff > usize::MAX / 2 {
+                return Err(item);
             } else {
                 pos = self.enqueue_pos.load(Ordering::Relaxed);
             }
@@ -1468,9 +1466,11 @@ impl<T> PendingRing<T> {
                     slot.seq.store(pos.wrapping_add(cap), Ordering::Release);
                     return Some(item);
                 }
-            } else if diff > usize::MAX / 2 {
-                core::hint::spin_loop();
+                // The winner can stall before recycling. Follow the new head.
                 pos = self.dequeue_pos.load(Ordering::Relaxed);
+            } else if diff > usize::MAX / 2 {
+                // A later producer can increment pending before the head is published.
+                return None;
             } else {
                 pos = self.dequeue_pos.load(Ordering::Relaxed);
             }
@@ -1637,9 +1637,24 @@ impl<T> LockFreeReaper<T> {
         wake_surplus
     }
 
-    fn retire_reserved(&self, item: T) {
+    fn retire_reserved(&self, mut item: T) {
+        // Admission reserves capacity, but a worker can be preempted between claiming
+        // and recycling a slot. Keep ownership and retry without burning a CPU on wrap.
+        let mut spin = crate::sync::SpinWait::new();
+        while let Err(held) = self.ring.try_push(item) {
+            item = held;
+            if !spin.pause() {
+                match blaze_sys::posix::io::nanosleep(blaze_sys::Timespec { sec: 0, nsec: 1_000_000 }) {
+                    Ok(()) | Err(blaze_sys::Errno::Intr) => {}
+                    Err(errno) => crate::error::ignored(errno, RtIgnore::ReaperWait),
+                }
+            }
+        }
+        self.published();
+    }
+
+    fn published(&self) {
         use core::sync::atomic::Ordering;
-        self.ring.push(item);
         let mut cur = self.state.load(Ordering::SeqCst);
         loop {
             let mut next = ReaperCounts::unpack(cur);
@@ -1667,7 +1682,13 @@ impl<T> LockFreeReaper<T> {
                     Ok(_) => {
                         return match self.ring.pop() {
                             Some(item) => StandbyWorkerStep::Work(item),
-                            None => StandbyWorkerStep::Wait,
+                            None => {
+                                // Return both the work credit and the worker. The head producer
+                                // advances wake_seq after publishing, so a park using the sequence
+                                // sampled before this poll cannot miss its publication.
+                                self.worker_idle(true);
+                                StandbyWorkerStep::Wait
+                            }
                         };
                     }
                     Err(seen) => cur = seen,
@@ -1684,13 +1705,16 @@ impl<T> LockFreeReaper<T> {
         }
     }
 
-    fn worker_finished_drop(&self) {
+    fn worker_idle(&self, restore_pending: bool) {
         use core::sync::atomic::Ordering;
         let mut cur = self.state.load(Ordering::SeqCst);
         loop {
             let mut next = ReaperCounts::unpack(cur);
-            next.active = next.active.saturating_sub(1);
+            next.active -= 1;
             next.idle += 1;
+            if restore_pending {
+                next.pending += 1;
+            }
             match self.state.compare_exchange_weak(cur, next.pack(), Ordering::SeqCst, Ordering::SeqCst) {
                 Ok(_) => return,
                 Err(seen) => cur = seen,
@@ -1738,7 +1762,7 @@ fn reaper_pool_state() -> &'static ReaperPoolState {
 
 /// Atomically reserves a slot in the stalled-reader reaper backlog when admitting a new
 /// [`RootReader`] and pre-spawns a parked standby `bstd-io-reaper` worker if needed so
-/// [`retire_stalled_io`] NEVER needs `thread::spawn`, NEVER fails, and NEVER loops retrying.
+/// [`retire_stalled_io`] never needs `thread::spawn` and has reserved capacity.
 #[cfg(target_os = "linux")]
 pub(crate) fn try_reserve_reaper_slot() -> Result<(), ReaperReserveError> {
     use crate::procs::hermetic::StandbyWorkerStep;
@@ -1760,7 +1784,7 @@ pub(crate) fn try_reserve_reaper_slot() -> Result<(), ReaperReserveError> {
                         StandbyWorkerStep::Work((retired_io, retired_root)) => {
                             drop(retired_root);
                             drop(retired_io);
-                            state.reaper.worker_finished_drop();
+                            state.reaper.worker_idle(false);
                         }
                         StandbyWorkerStep::Exit => break,
                         StandbyWorkerStep::Wait => {
@@ -2151,7 +2175,7 @@ impl<H: Send + 'static> LockRuntime<H> {
                             crate::error::ignored(fault, RtIgnore::ReaperUnlock);
                         }
                     }
-                    self.inner.reaper.worker_finished_drop();
+                    self.inner.reaper.worker_idle(false);
                 }
                 StandbyWorkerStep::Exit => break,
                 StandbyWorkerStep::Wait => {
@@ -2201,7 +2225,8 @@ impl<H: Send + 'static> LockRuntime<H> {
         backend: &blaze_own::Arc<B, blaze_own::SharedAlloc<'static>>,
     ) {
         self.inner.reaper.retire_reserved(handle);
-        backend.notify_reaper(self.inner.reaper.wake_seq(), false);
+        // Publishing a stalled head may make several following items ready at once.
+        backend.notify_reaper(self.inner.reaper.wake_seq(), true);
     }
 
     pub fn lock_exclusive<B: LockBackend<H>>(
@@ -2237,7 +2262,7 @@ impl<H: Send + 'static> LockRuntime<H> {
             let plant = self.inner.plant;
             let spawned = backend.spawn_worker("bstd-lock-op", move || {
                 let res: LockMsg<H> = backend_w.open_and_try_lock();
-                if let Some(abandoned_res) = attempt_w.worker_finish(res) {
+                if let Some(abandoned_res) = attempt_w.worker_finish(res, || {}) {
                     if let Ok(Some(h)) = abandoned_res {
                         if plant != LockPlant::SkipAbandonUnlock {
                             match backend_w.unlock_and_close(h) {
@@ -3559,6 +3584,68 @@ mod darwin_open_tests;
 
 #[cfg(test)]
 mod tests {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn stalled_lock_publication_allows_cancellation_and_worker_cleanup() {
+        use super::{AtomicSlot, AttemptCell, AttemptPoll};
+        use core::sync::atomic::Ordering;
+
+        let result = AtomicSlot::<u8>::empty();
+        result.state.store(AtomicSlot::<u8>::WRITING, Ordering::Relaxed);
+        assert_eq!(result.take(), None);
+
+        let attempt = AttemptCell::new();
+        let recovered = attempt.worker_finish(42, || {
+            assert!(matches!(attempt.caller_poll(false), AttemptPoll::StillRunning));
+            assert!(matches!(attempt.caller_poll(true), AttemptPoll::Abandoned));
+        });
+        assert_eq!(recovered, Some(42));
+        let completed = AttemptCell::new();
+        assert_eq!(completed.worker_finish(7, || {}), None);
+        assert!(matches!(completed.caller_poll(true), AttemptPoll::Done(7)));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn reaper_restores_pending_credit_until_the_head_is_published() {
+        use super::LockFreeReaper;
+        use crate::procs::hermetic::StandbyWorkerStep;
+        use core::sync::atomic::Ordering;
+
+        let pool = LockFreeReaper::new(2, 1, blaze_own::testing::heap().shared());
+        for _ in 0..2 {
+            assert_eq!(pool.begin_reserve(), Ok(true));
+            pool.on_worker_started();
+        }
+        // Hide the first producer's initialized value until the second has published.
+        assert_eq!(pool.ring.try_push(1), Ok(()));
+        let head = &pool.ring.slots[0].seq;
+        head.store(0, Ordering::Relaxed);
+        pool.retire_reserved(2);
+        assert!(matches!(pool.worker_poll(), StandbyWorkerStep::Wait));
+        let c = pool.counts();
+        assert_eq!((c.pending, c.reserved, c.idle, c.active), (1, 1, 2, 0));
+        assert_eq!(pool.wake_seq().load(Ordering::SeqCst), 1);
+        head.store(1, Ordering::Release);
+        pool.published();
+        assert_eq!(pool.wake_seq().load(Ordering::SeqCst), 2);
+        assert!(matches!(pool.worker_poll(), StandbyWorkerStep::Work(1)));
+        assert!(matches!(pool.worker_poll(), StandbyWorkerStep::Work(2)));
+        pool.worker_idle(false);
+        pool.worker_idle(false);
+        let c = pool.counts();
+        assert_eq!((c.pending, c.reserved, c.idle, c.active), (0, 0, 2, 0));
+
+        // At wrap, the consumer of slot zero has advanced the head but has yet
+        // to release its sequence. The producer must retain the rejected item.
+        head.store(1, Ordering::Relaxed);
+        assert_eq!(pool.ring.try_push(3), Ok(()));
+        assert_eq!(pool.ring.try_push(4), Ok(()));
+        assert_eq!(pool.ring.try_push(5), Err(5));
+        head.store(4, Ordering::Release);
+        assert_eq!(pool.ring.try_push(5), Ok(()));
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[test]
     fn open_native_with_telemetry_configures_workers_in_one_shot() {

@@ -7,11 +7,6 @@
 //! [`WideCStr`] for a path, so a path without its NUL is a refusal at construction and not a
 //! read past the end.
 
-#![allow(
-    non_upper_case_globals,
-    reason = "the information classes keep their Win32 names (`FileBasicInfo`, `ExtendedFileIdType`)"
-)]
-
 use core::ffi::c_void;
 use core::mem::MaybeUninit;
 
@@ -959,12 +954,46 @@ pub fn lock_file_range(
     if nonblocking {
         flags |= LOCKFILE_FAIL_IMMEDIATELY;
     }
+    // Even an immediate completion on an overlapped file can post the stack
+    // pointer to a completion port. Suppress those packets in both lock modes
+    // and use a private event so only this operation can wake the wait.
+    let event = private_event()?;
     let mut ov = OVERLAPPED::default();
+    ov.hEvent = Handle::from_raw(event.handle().raw().map_addr(|addr| addr | 1));
     ov.Anonymous.Anonymous.Offset = offset as u32;
     ov.Anonymous.Anonymous.OffsetHigh = (offset >> 32) as u32;
-    // SAFETY: `ov` is a live `OVERLAPPED` whose offset fields specify the range start; synchronous
-    // handles do not retain `ov` after `LockFileEx` returns.
-    unsafe { LockFileEx(file, flags, 0, len as u32, (len >> 32) as u32, &raw mut ov) }.ok()
+    let operation = &raw mut ov;
+    // SAFETY: the operation and its event stay live through completion below.
+    let result = unsafe { LockFileEx(file, flags, 0, len as u32, (len >> 32) as u32, operation) }.ok();
+    finish_lock(result, || {
+        let mut bytes = 0;
+        // SAFETY: wait on the exact operation submitted above before its stack frame ends.
+        unsafe { super::io::GetOverlappedResult(file, operation, &raw mut bytes, Bool::TRUE) }.ok()
+    })
+}
+
+#[blaze::noalloc]
+#[blaze::nopanic]
+fn finish_lock<#[blaze::noalloc] #[blaze::nopanic] F: FnOnce() -> Result<(), WinError>>(
+    result: Result<(), WinError>,
+    wait: F,
+) -> Result<(), WinError> {
+    match result {
+        Err(error) if error.code() == super::foundation::ERROR_IO_PENDING => wait(),
+        Err(error) => Err(error),
+        Ok(()) => Ok(()),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn pending_lock_waits_for_the_final_result_only() {
+    let pending = WinError(super::foundation::ERROR_IO_PENDING);
+    let conflict = WinError(super::foundation::ERROR_LOCK_VIOLATION);
+    assert_eq!(finish_lock(Err(pending), || Ok(())), Ok(()));
+    assert_eq!(finish_lock(Err(pending), || Err(conflict)), Err(conflict));
+    assert_eq!(finish_lock(Err(conflict), || Ok(())), Err(conflict));
+    assert_eq!(finish_lock(Ok(()), || Err(conflict)), Ok(()));
 }
 
 /// `UnlockFileEx`: releases a byte-range lock on `file` at `[offset, offset + len)`.
@@ -1184,18 +1213,23 @@ pub(crate) struct PositionedIo<'a> {
     event: super::OwnedHandle,
 }
 
+#[blaze::noalloc]
+#[blaze::nopanic]
+fn private_event() -> Result<super::OwnedHandle, WinError> {
+    // SAFETY: null name and attributes request a private event with default security.
+    let event = unsafe {
+        super::threading::CreateEventW(core::ptr::null(), Bool::TRUE, Bool::FALSE, core::ptr::null())
+    };
+    if event.is_null() {
+        return Err(WinError::last());
+    }
+    // SAFETY: CreateEventW returned a new open handle owned by this caller.
+    Ok(unsafe { super::OwnedHandle::from_raw(event) })
+}
+
 impl<'a> PositionedIo<'a> {
     pub(crate) fn new(file: &'a super::OwnedHandle) -> Result<Self, WinError> {
-        // SAFETY: null name and attributes request a private event with default security.
-        let event = unsafe {
-            super::threading::CreateEventW(core::ptr::null(), Bool::TRUE, Bool::FALSE, core::ptr::null())
-        };
-        if event.is_null() {
-            return Err(WinError::last());
-        }
-        // SAFETY: CreateEventW returned a new open handle owned by this worker.
-        let event = unsafe { super::OwnedHandle::from_raw(event) };
-        Ok(Self { file, event })
+        Ok(Self { file, event: private_event()? })
     }
 
     fn operation(&self, offset: u64) -> OVERLAPPED {

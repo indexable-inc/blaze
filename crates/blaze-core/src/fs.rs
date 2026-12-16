@@ -2,7 +2,7 @@
 //! [`crate::uring::Uring`] does where it is submitted; and [`Mapped`], every crate's read-only
 //! file mapping.
 
-#[allow(unsafe_code, reason = "mmap and MapViewOfFile, and the byte view of what they map")]
+#[expect(unsafe_code, reason = "mmap and MapViewOfFile, and the byte view of what they map")]
 mod mapped;
 
 pub(crate) mod beneath;
@@ -37,6 +37,7 @@ use std::{
 
 use blaze_own::Share;
 use crate::{FileName, Meta};
+use crate::threads::inline::LentRead;
 #[cfg(unix)]
 use crate::{Names, Stamp};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -137,7 +138,7 @@ fn root_child(name: &std::ffi::OsStr, path: impl FnOnce() -> PathBuf) -> io::Res
 pub(crate) fn make_parent_unsynced(path: &Path) -> io::Result<()> {
     match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => std::fs::create_dir_all(parent),
-        _ => Ok(()),
+        Some(_) | None => Ok(()),
     }
 }
 
@@ -172,7 +173,7 @@ pub(crate) fn make_parent_synced(path: &Path) -> io::Result<()> {
     if missing > 0 {
         match parent.parent() {
             Some(grand) if !grand.as_os_str().is_empty() => sync_dir(grand)?,
-            _ => sync_dir(parent)?,
+            Some(_) | None => sync_dir(parent)?,
         }
     }
     Ok(())
@@ -289,10 +290,22 @@ pub(crate) fn truncate(path: &Path, len: u64) -> io::Result<()> {
 pub(crate) fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
     blaze_mem::scratch::with_path(|temporary| {
         temporary_into(path, temporary);
-        let written = (|| {
-            let open = || OpenOptions::new().write(true).create_new(true).open(&*temporary);
-            let mut file = making_parent_synced(path, open)?;
-            file.write_all(bytes)?;
+        write_via_temporary(path, temporary, bytes, true)
+    })
+}
+
+/// Only a successful exclusive create gives this writer a temporary name to clean up.
+/// In particular a collision can belong to a different writer or a prior process.
+#[cfg(unix)]
+fn write_via_temporary(path: &Path, temporary: &Path, bytes: &[u8], sync: bool) -> io::Result<()> {
+    let open = || OpenOptions::new().write(true).create_new(true).open(temporary);
+    let mut file = if sync {
+        making_parent_synced(path, open)?
+    } else {
+        making_parent_unsynced(path, open)?
+    };
+    let written = file.write_all(bytes).and_then(|()| {
+        if sync {
             // durable: `write_atomically` is `Effect::Write` carried out: the bytes are ordered
             // before the rename on macOS (`F_BARRIERFSYNC`), then `commit_rename` flushes with
             // one `F_FULLFSYNC`.
@@ -306,13 +319,24 @@ pub(crate) fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
             {
                 file.sync_all()
             }
-        })();
-        if let Err(error) = written {
-            _ = std::fs::remove_file(&*temporary);
-            return Err(error);
+        } else {
+            Ok(())
         }
+    });
+    drop(file);
+    if let Err(error) = written {
+        _ = std::fs::remove_file(temporary);
+        return Err(error);
+    }
+    if sync {
         commit_rename(temporary, path)
-    })
+    } else {
+        let renamed = std::fs::rename(temporary, path);
+        if renamed.is_err() {
+            _ = std::fs::remove_file(temporary);
+        }
+        renamed
+    }
 }
 
 /// [`crate::Effect::WriteUnsynced`]: `bytes` as the whole of `path`, written to a temporary
@@ -323,15 +347,7 @@ pub(crate) fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
 pub fn write_unsynced(path: &Path, bytes: &[u8]) -> io::Result<()> {
     blaze_mem::scratch::with_path(|temporary| {
         temporary_into(path, temporary);
-        let written = (|| {
-            let open = || OpenOptions::new().write(true).create_new(true).open(&*temporary);
-            making_parent_unsynced(path, open)?.write_all(bytes)
-        })();
-        let renamed = written.and_then(|()| std::fs::rename(&*temporary, path));
-        if renamed.is_err() {
-            _ = std::fs::remove_file(&*temporary);
-        }
-        renamed
+        write_via_temporary(path, temporary, bytes, false)
     })
 }
 
@@ -371,14 +387,13 @@ pub(crate) fn rename(from: &Path, to: &Path) -> io::Result<()> {
     }
     #[cfg(target_os = "macos")]
     {
-        if let (Some(was), Some(is)) = (from.parent(), to.parent())
-            && was != is
-            && !was.as_os_str().is_empty()
-        {
-            use std::os::fd::AsRawFd as _;
-            let dir = File::open(was)?;
-            sys_io::barrier_fsync(Fd::new(dir.as_raw_fd()))
-                .map_err(|error| io::Error::from_raw_os_error(i32::from(error.raw())))?;
+        if let (Some(was), Some(is)) = (from.parent(), to.parent()) {
+            if was != is && !was.as_os_str().is_empty() {
+                use std::os::fd::AsRawFd as _;
+                let dir = File::open(was)?;
+                sys_io::barrier_fsync(Fd::new(dir.as_raw_fd()))
+                    .map_err(|error| io::Error::from_raw_os_error(i32::from(error.raw())))?;
+            }
         }
         sync_dir_of(to)
     }
@@ -387,7 +402,7 @@ pub(crate) fn rename(from: &Path, to: &Path) -> io::Result<()> {
         sync_dir_of(to)?;
         match (from.parent(), to.parent()) {
             (Some(was), Some(is)) if was != is => sync_dir_of(from),
-            _ => Ok(()),
+            (Some(_), Some(_)) | (None, _) | (Some(_), None) => Ok(()),
         }
     }
 }
@@ -431,6 +446,126 @@ pub(crate) fn read(path: &Path, at: u64, len: usize) -> io::Result<Vec<u8>> {
     read_file_at(&file, at, len)
 }
 
+/// The payload and its growth probe must both fit in the destination.
+fn whole_read_len(stated: u64) -> Option<usize> {
+    match usize::try_from(stated.checked_add(1)?) {
+        Ok(asked) if asked <= isize::MAX as usize => Some(asked),
+        Ok(_) | Err(_) => None,
+    }
+}
+
+/// Read through the probe or an explicit EOF. A short positive read, including a
+/// syscall capped exactly at the stated length, says nothing about the next byte.
+fn read_stated<T>(
+    stated: u64,
+    room: &mut [T],
+    mut read_at: impl FnMut(&mut [T], u64) -> io::Result<usize>,
+) -> io::Result<LentRead> {
+    let Some(into) = whole_read_len(stated).and_then(|asked| room.get_mut(..asked)) else {
+        return Ok(LentRead::NoRoom { len: stated });
+    };
+    let mut filled = 0;
+    while filled < into.len() {
+        let count = (into.len() - filled).min(i32::MAX as usize);
+        let n = read_at(&mut into[filled..filled + count], filled as u64)?;
+        if n == 0 {
+            break;
+        }
+        if n > count {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "read exceeded destination"));
+        }
+        filled += n;
+    }
+    let read = filled as u64;
+    if read != stated {
+        return Ok(LentRead::Moved { stated, read });
+    }
+    Ok(LentRead::Read { len: stated })
+}
+
+#[cfg(all(test, target_pointer_width = "64"))]
+#[test]
+fn whole_read_probes_after_the_syscall_limit() {
+    // Unit elements exercise the actual chunk boundary without allocating payload bytes.
+    let stated = i32::MAX as u64;
+    let mut room = [(); i32::MAX as usize + 1];
+    for extra in [0_usize, 1] {
+        let mut calls = 0;
+        let outcome = read_stated(stated, &mut room, |dst, at| {
+            calls += 1;
+            if calls == 1 {
+                assert_eq!(at, 0);
+                assert_eq!(dst.len(), i32::MAX as usize);
+                return Ok(dst.len());
+            }
+            assert_eq!(at, stated);
+            assert_eq!(dst.len(), 1);
+            Ok(extra)
+        }).unwrap();
+        assert_eq!(calls, 2);
+        let expected = if extra == 0 {
+            LentRead::Read { len: stated }
+        } else {
+            LentRead::Moved { stated, read: stated + 1 }
+        };
+        assert_eq!(outcome, expected);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn whole_read_probes_after_exact_and_short_chunks() {
+    // Positive short reads can also land exactly on the stated size.
+    for stated in [0_u64, 3, 4, 8] {
+        for extra in [0_usize, 1] {
+            let mut room = [0_u8; 10];
+            let mut offset = 0;
+            let mut probes = 0;
+            let outcome = read_stated(stated, &mut room, |dst, at| {
+                assert_eq!(at, offset);
+                assert_eq!(dst.len() as u64, stated + 1 - at);
+                if at == stated {
+                    probes += 1;
+                    dst[..extra].fill(2);
+                    return Ok(extra);
+                }
+                let n = (stated - at).min(4);
+                dst[..n as usize].fill(1);
+                offset += n;
+                Ok(n as usize)
+            }).unwrap();
+            assert_eq!(probes, 1);
+            let expected = if extra == 0 {
+                LentRead::Read { len: stated }
+            } else {
+                LentRead::Moved { stated, read: stated + 1 }
+            };
+            assert_eq!(outcome, expected);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn whole_read_requires_probe_room_and_propagates_probe_errors() {
+    assert_eq!(whole_read_len(isize::MAX as u64), None);
+    assert_eq!(whole_read_len(u64::MAX), None);
+    let mut room = [0_u8; 5];
+    for stated in [5, u64::MAX] {
+        let outcome = read_stated(stated, &mut room, |_, _| panic!("no probe room")).unwrap();
+        assert_eq!(outcome, LentRead::NoRoom { len: stated });
+    }
+    let shrank = read_stated(4, &mut room, |_, at| Ok(if at == 0 { 2 } else { 0 })).unwrap();
+    assert_eq!(shrank, LentRead::Moved { stated: 4, read: 2 });
+    let failed = read_stated(4, &mut room, |_, at| {
+        if at == 0 {
+            return Ok(4);
+        }
+        Err(io::Error::from(io::ErrorKind::PermissionDenied))
+    });
+    assert_eq!(failed.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+}
+
 /// [`crate::Effect::ReadAll`] into the asker's memory
 /// ([`crate::threads::inline::Inline::read_all_lent`]): open, one `fstat` for the length, the
 /// room asked of `room` for the length and ONE byte more, `pread` into it, close. No `Vec` is
@@ -438,15 +573,11 @@ pub(crate) fn read(path: &Path, at: u64, len: usize) -> io::Result<Vec<u8>> {
 ///
 /// The byte past the stated length says the file grew between the `fstat` and the read; a
 /// read that ends short of it says it shrank: either is [`LentRead::Moved`], never the bytes as
-/// they happened to be (see `LentRead::Moved` for why not a second read). A read of a regular
-/// file returns fewer bytes than asked only at its end (or at the kernel's cap on one call,
-/// `INT_MAX` on macOS, where the loop goes on), so a whole file is one `pread` and the length's
-/// check costs no call. A missing file is an empty read, as `ReadAll`'s queued route answers it.
+/// they happened to be. A missing file is an empty read, as `ReadAll`'s queued route answers it.
 pub(crate) fn read_whole_into<'b>(
     path: &Path,
     room: impl FnOnce(u64) -> Option<&'b mut [u8]>,
 ) -> io::Result<crate::threads::inline::LentRead> {
-    use crate::threads::inline::LentRead;
     let file = match std::fs::File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(LentRead::Read { len: 0 }),
@@ -454,24 +585,7 @@ pub(crate) fn read_whole_into<'b>(
     };
     let stated = file.metadata()?.len();
     let Some(into) = room(stated) else { return Ok(LentRead::NoRoom { len: stated }) };
-    let mut filled = 0usize;
-    while filled < into.len() {
-        let n = read_at(&file, &mut into[filled..], filled as u64)?;
-        if n == 0 {
-            break;
-        }
-        filled += n;
-        // Short of the room after reaching the stated length: the file's end (the room is one
-        // byte longer, so a full room says it grew).
-        if filled as u64 >= stated && filled < into.len() {
-            break;
-        }
-    }
-    let read = filled as u64;
-    if read != stated {
-        return Ok(LentRead::Moved { stated, read });
-    }
-    Ok(LentRead::Read { len: stated })
+    read_stated(stated, into, |dst, at| read_at(&file, dst, at))
 }
 
 /// [`crate::Effect::Append`]: `bytes` at the end of the file at `path`, made with its
@@ -1204,7 +1318,7 @@ fn sync_dir_of(path: &Path) -> io::Result<()> {
     match path.parent() {
         // durable: the directory's sync of `Effect::Write` and `Effect::Rename`: the new name survives a crash
         Some(parent) if !parent.as_os_str().is_empty() => File::open(parent)?.sync_all(),
-        _ => Ok(()),
+        Some(_) | None => Ok(()),
     }
 }
 
@@ -1278,9 +1392,7 @@ pub(crate) fn list(dir: &Path, name: &crate::DirName) -> io::Result<Vec<(FileNam
         let first = found.len();
         blaze_mem::scratch::with_path(|path| {
             path.push(dir);
-            if let crate::DirName::Named(inner) = &parent
-                && at.is_some()
-            {
+            if let (crate::DirName::Named(inner), Some(_)) = (&parent, at) {
                 path.push(&inner.as_str()[name.start()..]);
             }
             listed(path, &parent, &mut found)
@@ -1364,9 +1476,8 @@ fn listed(dir: &Path, parent: &crate::DirName, out: &mut Vec<(FileName, Meta)>) 
         };
         // alloc: the name, the listing's payload.
         let file = name_under(parent, &leaf, || entry.path())?;
-        #[allow(clippy::unnecessary_cast, reason = "st_dev is u64 on Linux, narrower on other Unixes")]
-        let dev = stat.st_dev as u64;
-        out.push((file, Meta::of(&stamp_of(&stat), dev)));
+        let stamp = stamp_of(&stat);
+        out.push((file, Meta::of(&stamp, stamp.dev)));
     }
     Ok(())
 }
@@ -1396,7 +1507,7 @@ pub(crate) fn remove(path: &Path) -> io::Result<()> {
         Err(error) if error.kind() != io::ErrorKind::NotFound => {
             match std::fs::symlink_metadata(path) {
                 Ok(meta) if meta.is_dir() => std::fs::remove_dir(path),
-                _ => Err(error),
+                Ok(_) | Err(_) => Err(error),
             }
         }
         other => other,
@@ -1427,7 +1538,7 @@ pub(crate) fn clone(from: &Path, to: &Path) -> io::Result<()> {
                 volume_of(from)
             ),
         ),
-        _ => error,
+        Some(_) | None => error,
     })
 }
 
@@ -1822,8 +1933,11 @@ fn created_mode() -> io::Result<u32> {
         .write(true)
         .create_new(true)
         .open(&probe)
-        .and_then(|file| file.metadata());
-    _ = std::fs::remove_file(&probe);
+        .and_then(|file| {
+            let metadata = file.metadata();
+            std::fs::remove_file(&probe)?;
+            metadata
+        });
     let mode = made
         .map_err(|error| {
             // alloc: an error path.
@@ -1848,9 +1962,13 @@ pub(crate) fn stamp_of(stat: &sys_proc::stat) -> Stamp {
         mtime_ns: ns(stat.st_mtime as i64, stat.st_mtime_nsec as i64),
         ctime_ns: ns(stat.st_ctime as i64, stat.st_ctime_nsec as i64),
         // As `meta_of` (std's `MetadataExt::dev`) and the listing's `Meta` widen it.
-        #[allow(clippy::unnecessary_cast, reason = "st_dev is u64 on Linux, narrower on other Unixes")]
+        #[cfg(target_os = "linux")]
+        dev: stat.st_dev,
+        #[cfg(not(target_os = "linux"))]
         dev: stat.st_dev as u64,
-        #[allow(clippy::useless_conversion, reason = "st_mode is u16 on macOS, u32 on Linux")]
+        #[cfg(target_os = "linux")]
+        mode: stat.st_mode,
+        #[cfg(not(target_os = "linux"))]
         mode: u32::from(stat.st_mode),
     }
 }
@@ -1870,7 +1988,7 @@ pub(crate) fn stamp_at(dir: std::os::fd::BorrowedFd<'_>, name: &core::ffi::CStr)
         Ok(stat) => stamp_of(&stat),
         Err(error) => match error.raw_os_error() {
             Some(code) if code == i32::from(Errno::NoEnt.raw()) || code == i32::from(Errno::NotDir.raw()) => Stamp::GONE,
-            _ => Stamp::UNKNOWN,
+            Some(_) | None => Stamp::UNKNOWN,
         },
     }
 }
@@ -2014,6 +2132,21 @@ pub(crate) fn assert_syncs_a_sealed_file(driver: &mut impl crate::Driver, root: 
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_exclusive_create_preserves_the_other_writers_file() {
+        let root = dir("write-collision");
+        let target = root.join("target");
+        let temporary = root.join("temporary");
+        std::fs::write(&target, b"old").unwrap();
+        std::fs::write(&temporary, b"other").unwrap();
+        for sync in [true, false] {
+            let error = write_via_temporary(&target, &temporary, b"new", sync).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+            assert_eq!(std::fs::read(&temporary).unwrap(), b"other");
+            assert_eq!(std::fs::read(&target).unwrap(), b"old");
+        }
+    }
 
     /// The invariant ([`assert_syncs_a_sealed_file`]'s, on the file calls every driver but the
     /// ring's makes): [`sync`] and [`barrier`] of a file sealed read-only succeed, and of a

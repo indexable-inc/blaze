@@ -886,6 +886,15 @@ pub struct Entries<'a> {
     left: &'a [u8],
 }
 
+impl<'a> Entries<'a> {
+    /// Parse only the bytes returned by one getdents64 call, regardless of alignment.
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub(super) const fn from_buffer(left: &'a [u8]) -> Self {
+        Self { left }
+    }
+}
+
 /// Where a `linux_dirent64`'s name starts: after `d_ino` (8), `d_off` (8), `d_reclen` (2) and
 /// `d_type` (1).
 const DIRENT_NAME: usize = 19;
@@ -938,7 +947,7 @@ pub fn getdents64(fd: Fd, into: &mut [u8]) -> Result<Entries<'_>, Errno> {
     let filled = raw::check(unsafe {
         raw::syscall3(nr::GETDENTS64, arg(fd), into.as_mut_ptr() as usize, into.len())
     })?;
-    Ok(Entries { left: into.get(..filled).unwrap_or(&[]) })
+    Ok(Entries::from_buffer(into.get(..filled).ok_or(Errno::Overflow)?))
 }
 
 /// `FICLONE`: `_IOW(0x94, 9, int)`.

@@ -216,7 +216,7 @@ mod unix {
         receives: SegQueue<Receive, std::alloc::Global>,
         /// What its receiving thread parks on while `receives` is empty.
         parker: Parker,
-        /// Whether its receiving thread was started.
+        /// Whether a worker owns the receive queue, including while it starts.
         receiving: AtomicBool,
         /// Set as it is unbound: its receiving thread ends once `receives` is drained.
         unbound: AtomicBool,
@@ -415,21 +415,21 @@ mod unix {
                 let done = bound.failed(batch, false, peer, None, format_args!("sending {refused}"));
                 return self.tell(tag, done);
             }
-            if !bound.options.ecn
-                && let Some(head) = batch.heads.iter().find(|it| it.ecn != Ecn::NotEct)
-            {
-                let (peer, ecn) = (head.peer, head.ecn);
-                let done = bound.failed(
-                    batch,
-                    false,
-                    Some(peer),
-                    None,
-                    format_args!(
-                        "sending a datagram marked {ecn:?} on a socket bound without \
-                         Options::ecn: its codepoint would not be sent"
-                    ),
-                );
-                return self.tell(tag, done);
+            if !bound.options.ecn {
+                if let Some(head) = batch.heads.iter().find(|it| it.ecn != Ecn::NotEct) {
+                    let (peer, ecn) = (head.peer, head.ecn);
+                    let done = bound.failed(
+                        batch,
+                        false,
+                        Some(peer),
+                        None,
+                        format_args!(
+                            "sending a datagram marked {ecn:?} on a socket bound without \
+                             Options::ecn: its codepoint would not be sent"
+                        ),
+                    );
+                    return self.tell(tag, done);
+                }
             }
             match send_now(bound, batch, At::default()) {
                 Ok(done) => self.tell(tag, done),
@@ -437,19 +437,19 @@ mod unix {
                 Err((batch, at)) => {
                     // clone: a count of the socket, for the thread that waits on it.
                     let bound = Arc::clone(bound);
-                    let started = self.shared().and_then(|shared| {
-                        // clone: a count, for the thread.
-                        let thread = Arc::clone(&shared);
+                    let started = start_send(batch, |pending| {
+                        let thread = self.shared()?;
+                        let socket = Arc::clone(&bound);
                         spawn("blaze-host-send", move || {
-                            let done = send_when_room(&thread, &bound, batch, at);
+                            let batch = core::mem::take(&mut *pending.lock());
+                            let done = send_when_room(&thread, &socket, batch, at);
                             thread.sink.tell(Completion { tag, done });
                         })
                     });
-                    if let Err(error) = started {
-                        // The batch went with the thread not started.
+                    if let Err((batch, error)) = started {
+                        let peer = batch.heads.get(at.run).map(|it| it.peer);
                         let why = format!("sending: starting its wait for room: {error}");
-                        let done =
-                            Done::dgram_failed(Batch::new(), false, sock, None, None, None, why);
+                        let done = bound.failed(batch, false, peer, Some(&error), why);
                         self.tell(tag, done);
                     }
                 }
@@ -488,11 +488,11 @@ mod unix {
                 spawn("blaze-host-recv", move || serve_receives(&shared, &thread))
             });
             if let Err(error) = started {
-                bound.receiving.store(false, Ordering::Release);
                 while let Some(Receive { tag, into, .. }) = bound.receives.pop() {
                     let why = format!("receiving: starting its thread: {error}");
                     self.tell(tag, bound.failed(into, true, None, None, why));
                 }
+                bound.receiving.store(false, Ordering::Release);
             }
         }
 
@@ -709,6 +709,36 @@ mod unix {
         }
     }
 
+    /// Spawning consumes the closure even on failure. Keep the batch recoverable
+    /// until the worker starts, without copying its bytes on the blocked path.
+    fn start_send(
+        batch: Batch,
+        start: impl FnOnce(Arc<Lock<Batch>>) -> io::Result<()>,
+    ) -> Result<(), (Batch, io::Error)> {
+        let pending = Arc::new_in(Lock::new("core.host.pending_send", batch), Global);
+        start(Arc::clone(&pending)).map_err(|error| {
+            (core::mem::take(&mut *pending.lock()), error)
+        })
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn failed_send_start_returns_the_original_batch() {
+        let mut batch = Batch::new();
+        let peer = "127.0.0.1:1234".parse().unwrap();
+        batch.push(peer, Ecn::NotEct, b"sent");
+        batch.push(peer, Ecn::NotEct, b"pending");
+        let bytes = batch.bytes.as_ptr();
+        let (back, error) = start_send(batch, |worker| {
+            drop(worker);
+            Err(io::Error::from(io::ErrorKind::WouldBlock))
+        }).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(back.bytes.as_ptr(), bytes);
+        assert_eq!(back.bytes.as_slice(), b"sentpending");
+        assert_eq!(back.heads.len(), 2);
+    }
+
     /// The rest of a batch's send after a wait for room. Each wait ends with room, the
     /// socket's unbind or the host's end; each send after it moves at least a message, so the
     /// loop ends in at most as many turns as the batch has datagrams.
@@ -731,6 +761,32 @@ mod unix {
                 Err((back, next)) => (batch, at) = (back, next),
             }
         }
+    }
+
+    /// Release the failed worker's claim after draining errors. A submitter that
+    /// saw the old claim published its push before our swap, so check again.
+    /// A later submitter can start a replacement, in which case it owns the queue.
+    fn reclaim_receives(receiving: &AtomicBool, pending: impl FnOnce() -> bool) -> bool {
+        let _ = receiving.swap(false, Ordering::AcqRel);
+        pending() && !receiving.swap(true, Ordering::AcqRel)
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn park_failure_hands_off_receives_without_losing_a_push() {
+        let receiving = AtomicBool::new(true);
+        // Empty queue. The next submission starts a new worker.
+        assert!(!reclaim_receives(&receiving, || false));
+        assert!(!receiving.swap(true, Ordering::AcqRel));
+        // A push after the failed worker's last pop, before release.
+        assert!(receiving.swap(true, Ordering::AcqRel));
+        assert!(reclaim_receives(&receiving, || true));
+        // A push during the recheck already started a replacement.
+        assert!(!reclaim_receives(&receiving, || {
+            assert!(!receiving.swap(true, Ordering::AcqRel));
+            true
+        }));
+        assert!(receiving.load(Ordering::Acquire));
     }
 
     /// A socket's receiving thread: each receive queued, in order, until the socket is
@@ -758,7 +814,9 @@ mod unix {
                     let done = bound.failed(into, true, None, None, format_args!("{error}"));
                     shared.sink.tell(Completion { tag, done });
                 }
-                return;
+                if !reclaim_receives(&bound.receiving, || !bound.receives.is_empty()) {
+                    return;
+                }
             }
         }
     }

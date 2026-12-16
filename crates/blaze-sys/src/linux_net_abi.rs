@@ -411,9 +411,9 @@ pub fn parse_hex_u16(bytes: &[u8]) -> Option<u16> {
         }
     }
     let slice = bytes.get(start..end)?;
-    let digits = match (slice.first(), slice.get(1)) {
-        (Some(&b'0'), Some(&b'x' | &b'X')) => slice.get(2..)?,
-        _ => slice,
+    let digits = match slice {
+        [b'0', b'x' | b'X', rest @ ..] => rest,
+        other => other,
     };
     if digits.is_empty() || digits.len() > 4 {
         return None;

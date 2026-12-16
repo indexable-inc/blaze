@@ -535,7 +535,7 @@ impl FastDatapathCap {
                 RdmaDeviceKind::AzureMlx5Sriov => FastDatapathTier::AzureMlx5Sriov,
                 RdmaDeviceKind::Unknown => Self::select_non_rdma_tier(&inputs),
             },
-            _ => Self::select_non_rdma_tier(&inputs),
+            Some(_) | None => Self::select_non_rdma_tier(&inputs),
         };
 
         Self {

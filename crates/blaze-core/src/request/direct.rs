@@ -288,7 +288,7 @@ pub fn plan_read_into_with<P: Planted<SqePlanPlant>>(
         Some(idx) if !plant.has(SqePlanPlant::SkipFixedBufOpcode) => {
             (SqeOpcode::ReadFixed, Some(idx))
         }
-        _ => (SqeOpcode::Read, None),
+        Some(_) | None => (SqeOpcode::Read, None),
     };
     let flags =
         if plant.has(SqePlanPlant::SkipFixedFileFlag) { SqeFlags::NONE } else { SqeFlags::FIXED_FILE };
@@ -320,7 +320,7 @@ pub fn plan_write_from_with<P: Planted<SqePlanPlant>>(
         Some(idx) if !plant.has(SqePlanPlant::SkipFixedBufOpcode) => {
             (SqeOpcode::WriteFixed, Some(idx))
         }
-        _ => (SqeOpcode::Write, None),
+        Some(_) | None => (SqeOpcode::Write, None),
     };
     let flags =
         if plant.has(SqePlanPlant::SkipFixedFileFlag) { SqeFlags::NONE } else { SqeFlags::FIXED_FILE };
@@ -845,13 +845,12 @@ impl NativeDirectFs {
     }
 
     fn map_io_err(path: &FileName, error: OsError) -> FsError {
-        match error.kind() {
-            OsErrorKind::NotFound => FsError::NotFound { path: path.share() },
-            OsErrorKind::StorageFull => FsError::NoSpace { path: path.share() },
-            _ => FsError::Io {
-                path: Some(path.share()),
-                message: fmt_into(format_args!("{error}")),
-            },
+        if error.kind() == OsErrorKind::NotFound {
+            FsError::NotFound { path: path.share() }
+        } else if error.kind() == OsErrorKind::StorageFull {
+            FsError::NoSpace { path: path.share() }
+        } else {
+            FsError::Io { path: Some(path.share()), message: fmt_into(format_args!("{error}")) }
         }
     }
 
@@ -871,11 +870,8 @@ impl DirectFsBackend for NativeDirectFs {
     fn open_write(&mut self, path: &FileName, create: bool, truncate: bool) -> Result<(), FsError> {
         crate::threads::at(&self.root, path, |p| match (create, truncate) {
             (true, true) => crate::fs::truncate(p, 0),
-            (true, false) => match crate::fs::open_positional(p, true, crate::Cache::Kept) {
-                Ok(_) => Ok(()),
-                Err(err) if err.kind() == OsErrorKind::NotFound => crate::fs::truncate(p, 0),
-                Err(err) => Err(err),
-            },
+            // A competing creator's data must survive a non-truncating open.
+            (true, false) => crate::fs::append(p, &[]),
             (false, true) => {
                 let file = crate::fs::open_positional(p, true, crate::Cache::Kept)?;
                 file.set_len(0)
@@ -933,9 +929,12 @@ impl DirectFsBackend for NativeDirectFs {
                 crate::fs::rename_unsynced(from_path, to_path)
             })
         })
-        .map_err(|e| match e.kind() {
-            OsErrorKind::NotFound => FsError::NotFound { path: from.share() },
-            _ => Self::map_io_err(to, e),
+        .map_err(|e| {
+            if e.kind() == OsErrorKind::NotFound {
+                FsError::NotFound { path: from.share() }
+            } else {
+                Self::map_io_err(to, e)
+            }
         })
     }
 
@@ -1042,6 +1041,7 @@ impl<'io, 'b, B: DirectFsBackend> DirectFsHandler<'io, 'b, B> {
             Err(e) => return Ok(Err(FsError::StaleHandle(e))),
         };
         let full_path = resolve_path(&base, &path);
+        self.files.check_capacity().map_err(DirectFsHandlerError::TableFull)?;
         if let Err(e) = self.backend.open_write(&full_path, create, truncate) {
             return Ok(Err(e));
         }
@@ -1085,15 +1085,28 @@ impl<'io, 'b, B: DirectFsBackend> DirectFsHandler<'io, 'b, B> {
         };
         let pre_sized = !buf.is_empty();
         let want = if pre_sized { buf.len() } else { buf.capacity() };
+        let want = want.min(usize::try_from(u32::MAX).unwrap_or(usize::MAX));
         if !pre_sized {
             buf.bytes.resize(want, 0);
         }
-        match self.backend.read_at(&path, at.0, buf.as_mut_slice()) {
-            Ok(n) => {
+        match self.backend.read_at(&path, at.0, &mut buf.as_mut_slice()[..want]) {
+            Ok(n) if n <= want => {
                 if !pre_sized {
                     buf.bytes.truncate(n);
                 }
-                Ok(Ok(FilledBuf { buf, filled: ByteLen(u32::try_from(n).unwrap_or(u32::MAX)) }))
+                Ok(Ok(FilledBuf { buf, filled: ByteLen(u32::try_from(n).expect("bounded read")) }))
+            }
+            Ok(n) => {
+                if !pre_sized {
+                    buf.bytes.clear();
+                }
+                Ok(Err(BufError {
+                    buf,
+                    error: FsError::Io {
+                        path: Some(path),
+                        message: fmt_into(format_args!("read returned {n} bytes for {want} requested")),
+                    },
+                }))
             }
             Err(error) => {
                 if !pre_sized {
@@ -1204,8 +1217,8 @@ impl<'io, 'b, B: DirectFsBackend> DirectFsHandler<'io, 'b, B> {
     > {
         let mut ready: blaze_machine::FixedVec<BatchReady<Result<Option<Meta>, FsError>>, CAP> =
             blaze_machine::FixedVec::new();
-        for (idx, req) in batch.into_items().into_iter().enumerate() {
-            let index = u16::try_from(idx).unwrap_or(u16::MAX);
+        let items = super::handler::indexed_stats(batch).map_err(DirectFsHandlerError::TableFull)?;
+        for (index, req) in items {
             let answer = self.exec_stat(req)?;
             let _ = ready.push(BatchReady { index, answer });
         }

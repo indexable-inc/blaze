@@ -7,7 +7,7 @@
 
 use core::sync::atomic::{Ordering, fence};
 
-use super::fs::{CWD, OpenFlags, getdents64, openat, read};
+use super::fs::{CWD, Entries, OpenFlags, getdents64, openat, read};
 use crate::{Errno, Path};
 
 pub use crate::linux_net_abi::{
@@ -32,16 +32,93 @@ fn probe_uverbs_present() -> bool {
     let Ok(dir) = openat(CWD, Path::new(c"/dev/infiniband"), flags, 0) else {
         return false;
     };
-    let mut dirent_buf = [0u8; 512];
-    let Ok(entries) = getdents64(dir.fd(), &mut dirent_buf) else {
-        return false;
-    };
+    let mut dirent_buf = [0u8; 4096];
+    walk_uverbs(|| getdents64(dir.fd(), &mut dirent_buf).map(scan_uverbs))
+}
+
+enum UverbsBatch {
+    Found,
+    More,
+    End,
+}
+
+// Even a short nonempty batch can have a successor. Entries validates each
+// record's length and terminating NUL within the bytes returned by the kernel.
+#[blaze::pure]
+#[blaze::noalloc]
+#[blaze::nopanic]
+fn scan_uverbs(entries: Entries<'_>) -> UverbsBatch {
+    let mut batch = UverbsBatch::End;
     for entry in entries {
-        if entry.name.len() >= 6 && entry.name.get(..6) == Some(b"uverbs") {
-            return true;
+        if entry.name.starts_with(b"uverbs") {
+            return UverbsBatch::Found;
+        }
+        batch = UverbsBatch::More;
+    }
+    batch
+}
+
+#[blaze::noalloc]
+#[blaze::nopanic]
+fn walk_uverbs<#[blaze::noalloc] #[blaze::nopanic] F: FnMut() -> Result<UverbsBatch, Errno>>(
+    mut next: F,
+) -> bool {
+    loop {
+        match next() {
+            Ok(UverbsBatch::Found) => return true,
+            Ok(UverbsBatch::More) | Err(Errno::Intr) => {}
+            Ok(UverbsBatch::End) | Err(_) => return false,
         }
     }
-    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Entries, Errno, UverbsBatch, scan_uverbs, walk_uverbs};
+
+    fn record(name: &[u8]) -> [u8; 32] {
+        let mut bytes = [0u8; 32];
+        bytes[16..18].copy_from_slice(&32u16.to_ne_bytes());
+        bytes[19..19 + name.len()].copy_from_slice(name);
+        bytes
+    }
+
+    #[test]
+    fn uverbs_after_a_short_batch_and_an_interruption() {
+        let mut first = [0u8; 32 * 20];
+        for (i, slot) in first.chunks_exact_mut(32).enumerate() {
+            slot.copy_from_slice(&record(if i % 2 == 0 { b"umad0" } else { b"issm0" }));
+        }
+        let mut second = [0u8; 65];
+        second[1..33].copy_from_slice(&record(b"umad1"));
+        second[33..].copy_from_slice(&record(b"uverbs0"));
+        let mut batches = [
+            Ok(&first[..]),
+            Err(Errno::Intr),
+            Ok(&second[1..]),
+        ].into_iter();
+        assert!(walk_uverbs(|| batches.next().unwrap_or(Err(Errno::Inval)).map(|b| scan_uverbs(Entries::from_buffer(b)))));
+        assert!(batches.next().is_none());
+    }
+
+    #[test]
+    fn uverbs_stops_at_eof_or_permanent_error() {
+        for end in [Ok(scan_uverbs(Entries::from_buffer(&[]))), Err(Errno::Inval)] {
+            let mut batches = [Ok(UverbsBatch::More), end, Ok(UverbsBatch::Found)].into_iter();
+            assert!(!walk_uverbs(|| batches.next().unwrap_or(Err(Errno::Inval))));
+            assert!(matches!(batches.next(), Some(Ok(UverbsBatch::Found))));
+        }
+    }
+
+    #[test]
+    fn malformed_dirent_cannot_match_or_repeat() {
+        let mut bytes = record(b"uverbs0");
+        // At length 26 the first NUL lies just outside the record.
+        for len in [0u16, 18, 19, 26, 33] {
+            bytes[16..18].copy_from_slice(&len.to_ne_bytes());
+            assert!(matches!(scan_uverbs(Entries::from_buffer(&bytes)), UverbsBatch::End));
+        }
+    }
 }
 
 #[blaze::noalloc]

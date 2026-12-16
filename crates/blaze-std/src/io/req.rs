@@ -307,7 +307,9 @@ mod tests {
                     request: StdioReq::ReadStdin(ReadStdinReq { max_bytes: chunk }),
                     next: DrainAndReportMachine::Reading { chunk, banner, collected },
                 },
-                _ => unreachable!("DrainAndReportMachine::start called on non-Init state"),
+                DrainAndReportMachine::Reading { .. } | DrainAndReportMachine::WritingBanner { .. } => {
+                    unreachable!("DrainAndReportMachine::start called on non-Init state")
+                }
             }
         }
 
@@ -346,7 +348,11 @@ mod tests {
                 (DrainAndReportMachine::WritingBanner { .. }, StdioAns::Stderr(Err(err))) => {
                     Turn::Fail(err)
                 }
-                _ => unreachable!("typed StdioAns always matches active state"),
+                (DrainAndReportMachine::Init { .. }, _)
+                | (DrainAndReportMachine::Reading { .. }, StdioAns::Stdout(_) | StdioAns::Stderr(_))
+                | (DrainAndReportMachine::WritingBanner { .. }, StdioAns::Stdout(_) | StdioAns::Stdin(_)) => {
+                    unreachable!("typed StdioAns always matches active state")
+                }
             }
         }
     }

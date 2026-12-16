@@ -657,7 +657,7 @@ const INT_MOST: u32 = i32::MAX as u32;
 fn bytes_form(ask: &Ask<Bytes>) -> Option<Why> {
     match ask.value() {
         Some(Bytes(n)) if n == 0 || n > INT_MOST => Some(Why::Form("a byte count is 1 to 2^31 - 1")),
-        _ => None,
+        Some(_) | None => None,
     }
 }
 
@@ -677,14 +677,15 @@ pub fn check_tcp(options: &TcpOptions, side: Side, platform: Platform) -> Result
         Some(KeepAlive::On { idle, interval, probes }) if idle.0 > INT_MOST || interval.0 > INT_MOST || probes > INT_MOST => {
             Some(Why::Form("a keep-alive's times and probes are each at most 2^31 - 1"))
         }
-        _ => None,
+        Some(KeepAlive::On { .. } | KeepAlive::Off) | None => None,
     };
     let fast_open_form = match (o.fast_open_listen.value(), platform) {
         (Some(FastOpen::On), Platform::Linux) => Some(Why::Form("Linux takes a queue length: FastOpen::Queue(n)")),
         (Some(FastOpen::Queue(_)), Platform::Macos) => Some(Why::Form("macOS takes no queue length: FastOpen::On")),
         (Some(FastOpen::Queue(0)), _) => Some(Why::Form("a queue of 0 is fast open off: leave the option")),
         (Some(FastOpen::Queue(n)), _) if n > INT_MOST => Some(Why::Form("a queue is at most 2^31 - 1")),
-        _ => None,
+        (None, _) | (Some(FastOpen::On), Platform::Macos | Platform::Simulated | Platform::Other)
+        | (Some(FastOpen::Queue(_)), Platform::Linux | Platform::Simulated | Platform::Other) => None,
     };
     let s = &mut skipped;
     judge(s, platform, Opt::NoDelay, how(&o.no_delay), None)?;
@@ -733,7 +734,7 @@ pub fn check_udp(options: &crate::dgram::Options, platform: Platform) -> Result<
     };
     let multicast_join_form = match t.multicast_join.value() {
         Some(m) if !m.group.is_multicast() => Some(Why::Form("multicast group must be in 224.0.0.0/4")),
-        _ => None,
+        Some(_) | None => None,
     };
     judge(s, platform, Opt::RecvBuffer, how(&t.recv_buffer), bytes_form(&t.recv_buffer))?;
     judge(s, platform, Opt::SendBuffer, how(&t.send_buffer), bytes_form(&t.send_buffer))?;
@@ -757,7 +758,7 @@ pub(crate) mod native {
     use std::{
         io,
         net::{SocketAddr, TcpListener, TcpStream, UdpSocket},
-        os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd},
+        os::fd::{AsRawFd as _, RawFd},
         path::Path,
     };
 
@@ -1042,7 +1043,7 @@ pub(crate) mod native {
                 set(Call::KeepInterval, count(interval.0))?;
                 set(Call::KeepCount, count(probes))?;
             }
-            _ => {}
+            (None, _) | (Some(_), false) => {}
         }
         if let (Some(linger), true) = (o.linger.value(), wanted(Opt::Linger)) {
             let value = match linger {
@@ -1176,11 +1177,7 @@ pub(crate) mod native {
     ) -> Result<UdpSocket, (&'static str, io::Error)> {
         let skipped = check_udp(options, Platform::HOST).map_err(|refusal| ("its options", refused(refusal)))?;
         let address = sockaddr(at).map_err(|error| ("its address", error))?;
-        let raw = net::socket(address.domain, net::SOCK_DGRAM, 0)
-            .map_err(|errno| ("socket", io::Error::from_raw_os_error(i32::from(errno.raw()))))?;
-        // SAFETY: the call returned a descriptor of its own.
-        let fd = unsafe { OwnedFd::from_raw_fd(raw.raw()) };
-        crate::net::set_cloexec(fd.as_raw_fd()).map_err(|error| ("FD_CLOEXEC", error))?;
+        let fd = crate::net::socket(address.domain, net::SOCK_DGRAM)?;
         let (raw, v6, t) = (fd.as_raw_fd(), at.is_ipv6(), &options.tuning);
         let wanted = |opt: Opt| !skipped.contains(opt);
         let set = |call: Call, value: c_int| knob_in(knob, call, v6).and_then(|knob| set_int(raw, knob, value));

@@ -60,6 +60,36 @@ const CONNECTIONS: u32 = 1 << 20;
 #[cfg(windows)]
 const UNIX_ONLY: &str = "processes and sockets are built on Unix only; Windows' are lane usercode's (AppContainer and job objects)";
 
+// The driver handles these directly. Shared by both file dispatch paths.
+macro_rules! driver_effects {
+    () => {
+        Effect::Timer { .. }
+        | Effect::Watch { .. }
+        | Effect::Journal { .. }
+        | Effect::Unwatch { .. }
+        | Effect::Flush { .. }
+        | Effect::Spawn { .. }
+        | Effect::Kill { .. }
+        | Effect::Listen { .. }
+        | Effect::Unlisten { .. }
+        | Effect::Connect { .. }
+        | Effect::Recv { .. }
+        | Effect::Send { .. }
+        | Effect::Hangup { .. }
+        | Effect::Pressure { .. }
+        | Effect::Bind { .. }
+        | Effect::SendTo { .. }
+        | Effect::RecvFrom { .. }
+        | Effect::Unbind { .. }
+        | Effect::Resolve { .. }
+        | Effect::ReadStdin { .. }
+        | Effect::WriteOut { .. }
+        | Effect::Now { .. }
+        | Effect::Random { .. }
+        | Effect::Roots { .. }
+    };
+}
+
 /// Values in slots of their own, each named by a [`Tag`] and by a generational handle: what a
 /// driver keeps of the spawns, watches and listens in flight. A handle of one removed, or
 /// replaced by another of its tag, names nothing.
@@ -70,11 +100,11 @@ pub mod inline;
 pub mod lanes;
 /// How the kqueue driver's file threads open the file of an effect a kept descriptor serves.
 #[cfg(target_os = "macos")]
-#[allow(unsafe_code, reason = "mmap of a kept descriptor, under Effect::Map's contract")]
+#[expect(unsafe_code, reason = "mmap of a kept descriptor, under Effect::Map's contract")]
 pub mod opening;
 /// A thread's QoS class on macOS, and the guard that holds a stretch of work at one.
 #[cfg(target_os = "macos")]
-#[allow(unsafe_code, reason = "pthread_get_qos_class_np and pthread_set_qos_class_self_np of the calling thread")]
+#[expect(unsafe_code, reason = "pthread_get_qos_class_np and pthread_set_qos_class_self_np of the calling thread")]
 pub mod qos;
 
 pub(crate) mod tagged {
@@ -162,7 +192,7 @@ pub(crate) mod tagged {
             self.slab.iter().map(|(id, it)| (id, it.tag, &it.value))
         }
 
-        #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+        #[cfg(target_os = "macos")]
         pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = (Id<T>, Tag, &mut T)> {
             self.slab.iter_mut().map(|(id, it)| (id, it.tag, &mut it.value))
         }
@@ -253,8 +283,9 @@ pub(crate) mod tagged {
     }
 }
 
-#[cfg_attr(not(unix), allow(unused_imports))]
-use tagged::{Id, Tagged};
+#[cfg(unix)]
+use tagged::Id;
+use tagged::Tagged;
 
 fn lock<T>(mutex: &Lock<T>) -> LockGuard<'_, T> {
     mutex.lock()
@@ -346,6 +377,9 @@ enum Told {
     /// What the watch `watch` heard, or its end.
     #[cfg(target_os = "linux")]
     Watch { watch: Id<Watching>, completion: Completion },
+    /// A successful flush depends on delivery of the preceding watch batches.
+    #[cfg(target_os = "linux")]
+    Flushed { watch: Id<Watching>, tag: Tag },
     /// How the watch `watch` started: in place, or failed. Told before anything it hears.
     #[cfg(target_os = "linux")]
     Started { watch: Id<Watching>, started: io::Result<()> },
@@ -403,7 +437,7 @@ impl Shared {
     /// Runs `f`, which makes what a completion carries: counted apart in the
     /// allocation-budget tests.
     #[inline]
-    #[cfg_attr(not(unix), allow(dead_code))]
+    #[cfg(unix)]
     fn payload<R>(&self, f: impl FnOnce() -> R) -> R {
         #[cfg(test)]
         {
@@ -634,27 +668,39 @@ impl Threads {
         match told {
             Told::Done(completion) => self.end(completion),
             #[cfg(target_os = "macos")]
-            Told::Heard(completion) => match completion.done {
-                Done::Flushed => self.end(completion),
-                // A watch's batches are all taken in before it is stopped (`retire`).
-                _ => self.ready.push(completion),
-            },
+            Told::Heard(completion) => {
+                if matches!(completion.done, Done::Flushed) {
+                    self.end(completion);
+                } else {
+                    // A watch's batches are all taken in before it is stopped (`retire`).
+                    self.ready.push(completion);
+                }
+            }
             #[cfg(target_os = "linux")]
             Told::Started { watch, started } => self.started(watch, started),
+            #[cfg(target_os = "linux")]
+            Told::Flushed { watch, tag } => {
+                let done = if self.watches.by_id(watch).is_some() {
+                    Done::Flushed
+                } else {
+                    // The replaced watch's batches were discarded too.
+                    Done::Failed(IoError("the watch was replaced before the flush".into()))
+                };
+                self.end(Completion { tag, done });
+            }
             #[cfg(target_os = "linux")]
             Told::Watch { watch, completion } => {
                 // A watch replaced by another of its tag tells nothing more.
                 if self.watches.by_id(watch).is_none() {
                     return;
                 }
-                match completion.done {
-                    Done::Changed { .. } | Done::Journaled(_) => self.ready.push(completion),
-                    _ => {
-                        if let Some((_, watching)) = self.watches.remove_id(watch) {
-                            self.keep(watching.control);
-                        }
-                        self.end(completion);
+                if matches!(completion.done, Done::Changed { .. } | Done::Journaled(_)) {
+                    self.ready.push(completion);
+                } else {
+                    if let Some((_, watching)) = self.watches.remove_id(watch) {
+                        self.keep(watching.control);
                     }
+                    self.end(completion);
                 }
             }
             #[cfg(unix)]
@@ -723,6 +769,34 @@ impl Threads {
         since: Option<crate::Cursor>,
         tag: Tag,
     ) -> io::Result<()> {
+        let starts = self.starting.len();
+        if let Some(old) = self.watches.remove(tag) {
+            old.control.stop();
+            self.in_flight -= 1;
+            // Even a failed start is ignored once its generation is replaced.
+            // Take its pending flushes now, under the same lock as the worker.
+            old.control.unanswered(|flush| {
+                let done = Done::Failed(IoError("the watch was replaced before the flush".into()));
+                self.end(Completion { tag: flush, done });
+            });
+            self.starting.retain(|it| it.tag != tag);
+        }
+        let replaced_start = self.starting.len() != starts;
+        let result = self.start_watch(dir, since, tag);
+        if replaced_start {
+            // Check looks against the new watch set, even if setup failed.
+            self.release_held();
+        }
+        result
+    }
+
+    #[cfg(target_os = "linux")]
+    fn start_watch(
+        &mut self,
+        dir: crate::DirName,
+        since: Option<crate::Cursor>,
+        tag: Tag,
+    ) -> io::Result<()> {
         // The inotify walk names each folder under a named one; bstd asks no journal on Linux
         // (it keeps none), so the root is refused by name ([`crate::journal::root_not_journaled`]'s rule).
         let crate::DirName::Named(dir) = dir else {
@@ -731,12 +805,6 @@ impl Threads {
                 "a journal of the driver's root: the threads driver journals named directories only on Linux",
             ));
         };
-        if let Some(old) = self.watches.remove(tag) {
-            old.control.stop();
-            self.in_flight -= 1;
-            // Its errand's word of its start names a watch no longer kept, and is dropped.
-            self.starting.retain(|it| it.tag != tag);
-        }
         let control = match self.spare.pop() {
             Some(control) => control,
             None => linux::Control::new()?,
@@ -812,6 +880,11 @@ impl Threads {
                 self.end(Completion { tag, done: Done::Failed(why) });
             }
         }
+        self.release_held();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn release_held(&mut self) {
         if self.held.is_empty() {
             return;
         }
@@ -996,6 +1069,10 @@ impl Threads {
 
 impl Drop for Threads {
     fn drop(&mut self) {
+        // Processing a late Started while stopping watches must not resubmit
+        // looks into the closed file queue. Their caller has gone away.
+        #[cfg(target_os = "linux")]
+        self.held.clear();
         self.shared.files.close();
         #[cfg(target_os = "linux")]
         for (_, _, watching) in self.watches.iter() {
@@ -1101,6 +1178,70 @@ pub(crate) fn run(root: &Path, kept: &Descriptors, effect: Effect) -> io::Result
     done
 }
 
+// Shared by the dispatcher and the outlined handlers so that a new effect
+// must be assigned explicitly and cannot silently fall through a handler.
+macro_rules! read_effects {
+    () => {
+        Effect::ReadAll { .. }
+        | Effect::ReadLink { .. }
+        | Effect::Read { .. }
+        | Effect::ReadInto { .. }
+        | Effect::ReadMany { .. }
+    };
+}
+
+macro_rules! write_effects {
+    () => {
+        Effect::WriteFrom { .. }
+        | Effect::Append { .. }
+        | Effect::Sync { .. }
+        | Effect::SyncDir { .. }
+        | Effect::Barrier { .. }
+        | Effect::WriteBack { .. }
+        | Effect::Truncate { .. }
+        | Effect::Allocate { .. }
+        | Effect::Discard { .. }
+        | Effect::Write { .. }
+        | Effect::WriteUnsynced { .. }
+        | Effect::WriteAt { .. }
+        | Effect::WriteMany { .. }
+    };
+}
+
+macro_rules! metadata_effects {
+    () => {
+        Effect::Rename { .. }
+        | Effect::RenameUnsynced { .. }
+        | Effect::Swap { .. }
+        | Effect::Mode { .. }
+        | Effect::Seal { .. }
+        | Effect::Private { .. }
+        | Effect::Times { .. }
+        | Effect::Clone { .. }
+        | Effect::CopyData { .. }
+        | Effect::Prewarm { .. }
+        | Effect::ReadAdvise { .. }
+        | Effect::Link { .. }
+        | Effect::Stat { .. }
+        | Effect::Lstat { .. }
+    };
+}
+
+macro_rules! directory_effects {
+    () => {
+        Effect::Stamp { .. }
+        | Effect::Entries { .. }
+        | Effect::List { .. }
+        | Effect::Remove { .. }
+        | Effect::MakeDir { .. }
+        | Effect::RemoveDir { .. }
+        | Effect::Ancestors { .. }
+        | Effect::Above { .. }
+        | Effect::Map { .. }
+        | Effect::MapWrite { .. }
+    };
+}
+
 /// The names `effect` changes what is under: whose kept descriptors no longer read what the
 /// name holds. A write in place (`WriteAt`, `WriteFrom`) changes the bytes of the inode a
 /// descriptor reads, which it then reads too, so it closes none.
@@ -1121,7 +1262,34 @@ pub(crate) fn changes(effect: &Effect) -> [Option<crate::FileName>; 2] {
         Effect::Clone { to, .. } | Effect::CopyData { to, .. } | Effect::Link { to, .. } => {
             [Some(to.share()), None]
         }
-        _ => [None, None],
+        read_effects!()
+        | driver_effects!()
+        | Effect::Lock { .. }
+        | Effect::Unlock { .. }
+        | Effect::WriteFrom { .. }
+        | Effect::Append { .. }
+        | Effect::Sync { .. }
+        | Effect::SyncDir { .. }
+        | Effect::Barrier { .. }
+        | Effect::WriteBack { .. }
+        | Effect::Discard { .. }
+        | Effect::WriteAt { .. }
+        | Effect::WriteMany { .. }
+        | Effect::Mode { .. }
+        | Effect::Seal { .. }
+        | Effect::Private { .. }
+        | Effect::Times { .. }
+        | Effect::ReadAdvise { .. }
+        | Effect::Stat { .. }
+        | Effect::Lstat { .. }
+        | Effect::Stamp { .. }
+        | Effect::Entries { .. }
+        | Effect::List { .. }
+        | Effect::MakeDir { .. }
+        | Effect::Ancestors { .. }
+        | Effect::Above { .. }
+        | Effect::Map { .. }
+        | Effect::MapWrite { .. } => [None, None],
     }
 }
 
@@ -1181,7 +1349,8 @@ fn read_run(root: &Path, kept: &Descriptors, run: &mut [crate::ReadPart], cache:
         }
         let mut end = first;
         let mut spans = [None; RUN_MOST];
-        while end < run.len() && let Some(span) = resolved[end] {
+        while end < run.len() {
+            let Some(span) = resolved[end] else { break };
             spans[end - first] = Some(span);
             end += 1;
         }
@@ -1247,79 +1416,18 @@ fn part_error(part: &crate::ReadPart, error: &io::Error) -> IoError {
 
 fn run_kept(root: &Path, kept: &Descriptors, effect: Effect) -> io::Result<Done> {
     match effect {
-        Effect::ReadAll { .. }
-        | Effect::ReadLink { .. }
-        | Effect::Read { .. }
-        | Effect::ReadInto { .. }
-        | Effect::ReadMany { .. } => run_kept_read(root, kept, effect),
+        read_effects!() => run_kept_read(root, kept, effect),
 
-        Effect::WriteFrom { .. }
-        | Effect::Append { .. }
-        | Effect::Sync { .. }
-        | Effect::SyncDir { .. }
-        | Effect::Barrier { .. }
-        | Effect::WriteBack { .. }
-        | Effect::Truncate { .. }
-        | Effect::Allocate { .. }
-        | Effect::Discard { .. }
-        | Effect::Write { .. }
-        | Effect::WriteUnsynced { .. }
-        | Effect::WriteAt { .. }
-        | Effect::WriteMany { .. } => run_kept_write(root, effect),
+        write_effects!() => run_kept_write(root, effect),
 
-        Effect::Rename { .. }
-        | Effect::RenameUnsynced { .. }
-        | Effect::Swap { .. }
-        | Effect::Mode { .. }
-        | Effect::Seal { .. }
-        | Effect::Private { .. }
-        | Effect::Times { .. }
-        | Effect::Clone { .. }
-        | Effect::CopyData { .. }
-        | Effect::Prewarm { .. }
-        | Effect::ReadAdvise { .. }
-        | Effect::Link { .. }
-        | Effect::Stat { .. }
-        | Effect::Lstat { .. } => run_kept_meta(root, effect),
+        metadata_effects!() => run_kept_meta(root, effect),
 
-        Effect::Stamp { .. }
-        | Effect::Entries { .. }
-        | Effect::List { .. }
-        | Effect::Remove { .. }
-        | Effect::MakeDir { .. }
-        | Effect::RemoveDir { .. }
-        | Effect::Ancestors { .. }
-        | Effect::Above { .. }
-        | Effect::Map { .. }
-        | Effect::MapWrite { .. } => run_kept_dir_map(root, effect),
+        directory_effects!() => run_kept_dir_map(root, effect),
 
         Effect::Lock { .. } | Effect::Unlock { .. } => {
             Err(io::Error::other("file locks are kept by the driver, which takes each as it is asked for"))
         }
-        Effect::Timer { .. }
-        | Effect::Watch { .. }
-        | Effect::Journal { .. }
-        | Effect::Unwatch { .. }
-        | Effect::Flush { .. }
-        | Effect::Spawn { .. }
-        | Effect::Kill { .. }
-        | Effect::Listen { .. }
-        | Effect::Unlisten { .. }
-        | Effect::Connect { .. }
-        | Effect::Recv { .. }
-        | Effect::Send { .. }
-        | Effect::Hangup { .. }
-        | Effect::Pressure { .. }
-        | Effect::Bind { .. }
-        | Effect::SendTo { .. }
-        | Effect::RecvFrom { .. }
-        | Effect::Unbind { .. }
-        | Effect::Resolve { .. }
-        | Effect::ReadStdin { .. }
-        | Effect::WriteOut { .. }
-        | Effect::Now { .. }
-        | Effect::Random { .. }
-        | Effect::Roots { .. } => Err(io::Error::other(
+        driver_effects!() => Err(io::Error::other(
             "timers, watches, processes, sockets, the standard streams, the clock and \
              randomness are kept by the driver",
         )),
@@ -1358,7 +1466,12 @@ fn run_kept_read(root: &Path, kept: &Descriptors, effect: Effect) -> io::Result<
             })?;
             Ok(Done::ReadMany(parts))
         }
-        _ => Err(io::Error::other("unexpected effect dispatched to run_kept_read")),
+        write_effects!()
+        | metadata_effects!()
+        | directory_effects!()
+        | driver_effects!()
+        | Effect::Lock { .. }
+        | Effect::Unlock { .. } => Err(io::Error::other("unexpected effect dispatched to run_kept_read")),
     }
 }
 
@@ -1430,7 +1543,12 @@ fn run_kept_write(root: &Path, effect: Effect) -> io::Result<Done> {
             Ok(Done::WrittenMany { bytes })
         })
         .map_err(|error| named(&file, &error)),
-        _ => Err(io::Error::other("unexpected effect dispatched to run_kept_write")),
+        read_effects!()
+        | metadata_effects!()
+        | directory_effects!()
+        | driver_effects!()
+        | Effect::Lock { .. }
+        | Effect::Unlock { .. } => Err(io::Error::other("unexpected effect dispatched to run_kept_write")),
     }
 }
 
@@ -1490,7 +1608,12 @@ fn run_kept_meta(root: &Path, effect: Effect) -> io::Result<Done> {
         Effect::Lstat { file, .. } => {
             Ok(Done::Stat(at(root, &file, |path| fs::stat(path, false))?))
         }
-        _ => Err(io::Error::other("unexpected effect dispatched to run_kept_meta")),
+        read_effects!()
+        | write_effects!()
+        | directory_effects!()
+        | driver_effects!()
+        | Effect::Lock { .. }
+        | Effect::Unlock { .. } => Err(io::Error::other("unexpected effect dispatched to run_kept_meta")),
     }
 }
 
@@ -1536,7 +1659,16 @@ fn run_kept_dir_map(root: &Path, effect: Effect) -> io::Result<Done> {
         Effect::MapWrite { file, len, .. } => Ok(Done::MappedWrite(
             at(root, &file, |path| fs::map_write(path, len)).map_err(|error| named(&file, &error))?,
         )),
-        _ => Err(io::Error::other("unexpected effect dispatched to run_kept_dir_map")),
+        #[cfg(not(any(unix, windows)))]
+        Effect::Stamp { .. } | Effect::Entries { .. } => {
+            Err(io::Error::other("stamps and entries require Unix or Windows"))
+        }
+        read_effects!()
+        | write_effects!()
+        | metadata_effects!()
+        | driver_effects!()
+        | Effect::Lock { .. }
+        | Effect::Unlock { .. } => Err(io::Error::other("unexpected effect dispatched to run_kept_dir_map")),
     }
 }
 
@@ -1850,8 +1982,9 @@ impl Errand {
     }
 
     /// Runs the errand to its end: what it ends with, `None` when there is nothing to tell.
-    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
     fn run(self, shared: &Shared, room: &mut Room) -> Option<Told> {
+        #[cfg(not(target_os = "linux"))]
+        let _ = room;
         let failed = |tag: Tag, error: io::Error| {
             // alloc: an error path.
             Told::Done(Completion { tag, done: Done::Failed(IoError(error.to_string())) })
@@ -2011,6 +2144,62 @@ impl Threads {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn failed_watch_replacement_releases_looks_and_ends_each_flush_once() {
+    let root = crate::temp::TempDir::for_test("threads-replaced-watch-");
+    let mut driver = Threads::new(root.path(), 1);
+    let (open, gate) = crate::chan::unbounded();
+    driver.gate_walks(gate);
+    let name = || crate::FileName::new("missing").unwrap();
+    driver.submit(&mut vec![
+        Effect::Watch { dir: name(), tag: Tag(1) },
+        Effect::Stat { file: name(), tag: Tag(2) },
+        Effect::Flush { watch: Tag(1), tag: Tag(3) },
+    ]);
+    let watch = driver.watches.id(Tag(1)).unwrap();
+    assert!(driver.is_held(Tag(2)));
+    // The unsupported root fails synchronously, like failing to allocate
+    // the replacement's control. No later start can release the stat.
+    driver.submit(&mut vec![Effect::Journal {
+        dir: crate::DirName::Root,
+        since: crate::Cursor::None,
+        tag: Tag(1),
+    }]);
+    assert!(!driver.is_held(Tag(2)));
+    assert_eq!(driver.in_flight(), 3);
+    // A delayed failure from the removed generation owns no more flushes.
+    driver.started(watch, Err(io::Error::other("old walk failed")));
+    drop(open);
+    let mut seen = Vec::new();
+    crate::run_until_idle(&mut driver, &mut Vec::new(), |completion, _| {
+        if completion.tag == Tag(2) {
+            assert!(matches!(completion.done, Done::Stat(None)));
+        } else {
+            assert!(matches!(completion.done, Done::Failed(_)));
+        }
+        seen.push(completion.tag.0);
+    })
+    .unwrap();
+    seen.sort_unstable();
+    assert_eq!(seen, [1, 2, 3]);
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn dropping_a_starting_watch_does_not_resubmit_held_looks() {
+    let root = crate::temp::TempDir::for_test("threads-drop-watch-");
+    let mut driver = Threads::new(root.path(), 1);
+    let name = || crate::FileName::new("missing").unwrap();
+    driver.submit(&mut vec![
+        Effect::Watch { dir: name(), tag: Tag(1) },
+        Effect::Stat { file: name(), tag: Tag(2) },
+    ]);
+    // No poll has taken the start, even if the worker has already finished.
+    assert!(driver.is_held(Tag(2)));
+    drop(driver);
+}
+
 /// A watch whose errand has not yet told how it started ([`Threads::starting`]).
 #[cfg(target_os = "linux")]
 struct Starting {
@@ -2156,7 +2345,7 @@ mod linux {
             true => crate::journal::live(dir, done),
             false => done,
         };
-        let end = read_until_stopped(shared, room, &mut tree, &control, &tell, &heard);
+        let end = read_until_stopped(shared, room, &mut tree, &control, watch, &tell, &heard);
         let mut state = lock(&control.state);
         state.open = false;
         state.spare = Some(tree.end());
@@ -2177,6 +2366,7 @@ mod linux {
         room: &mut Room,
         tree: &mut crate::watch::Tree,
         control: &Control,
+        watch: Id<Watching>,
         tell: &impl Fn(Done) -> bool,
         heard: &impl Fn(Done) -> Done,
     ) -> Option<Done> {
@@ -2209,12 +2399,15 @@ mod linux {
                     return None;
                 }
                 for flush in room.taken.drain(..) {
-                    let done = match &drained {
-                        Ok(()) => Done::Flushed,
+                    let told = match &drained {
+                        Ok(()) => Told::Flushed { watch, tag: flush },
                         // alloc: an error path.
-                        Err(error) => Done::Failed(IoError(format!("flushing the watch: {error}"))),
+                        Err(error) => {
+                            let done = Done::Failed(IoError(format!("flushing the watch: {error}")));
+                            Told::Done(Completion { tag: flush, done })
+                        }
                     };
-                    if shared.done.push(Told::Done(Completion { tag: flush, done })).is_err() {
+                    if shared.done.push(told).is_err() {
                         return None;
                     }
                 }

@@ -419,14 +419,14 @@ impl<K: Hash + Eq, V, A: AllocatorClone, L: ShardLock, const S: usize> Core<K, V
         match published {
             Publish::Won(value) => value,
             Publish::Lost { kept, ours } => {
-                if let Agree::By(eq) = &self.agree
-                    && !eq(kept, &ours.value)
-                {
-                    panic!(
-                        "bstd::sync::Memo {}: two computations of one key gave different values: its compute is not pure \
-                         (shared-memo.md, class 6)",
-                        self.name
-                    );
+                if let Agree::By(eq) = &self.agree {
+                    if !eq(kept, &ours.value) {
+                        panic!(
+                            "bstd::sync::Memo {}: two computations of one key gave different values: its compute is not pure \
+                             (shared-memo.md, class 6)",
+                            self.name
+                        );
+                    }
                 }
                 drop(ours);
                 kept

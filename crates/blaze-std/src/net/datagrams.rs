@@ -216,7 +216,7 @@ impl Datagrams {
             Some(budget) if !after => {
                 budget.take(asked).map_err(|over| error(NetOp::Send, &self.addr, NetKind::OverLimit(over)))?;
             }
-            _ => {}
+            Some(_) | None => {}
         }
         let sock = self.socket.sock;
         let done = io
@@ -228,7 +228,7 @@ impl Datagrams {
                     .take(asked)
                     .map(|()| batch)
                     .map_err(|over| error(NetOp::Send, &self.addr, NetKind::OverLimit(over))),
-                _ => Ok(batch),
+                Some(_) | None => Ok(batch),
             },
             Done::DatagramsFailed { error: failed, .. } => {
                 Err(error(NetOp::Send, &self.addr, NetKind::Datagrams(*failed)))
@@ -274,7 +274,7 @@ impl Datagrams {
         let done = match cx.wait(io, tag, Ends::Once) {
             Ok(done) => done,
             Err(stopped) => {
-                io.forget(tag, Ends::Once);
+                // wait already settled or forgot this one-shot tag.
                 unused(0);
                 return Err(error(NetOp::Recv, &self.addr, NetKind::Stopped(stopped)));
             }
@@ -302,12 +302,16 @@ impl Datagrams {
     #[blaze::consumes]
     pub fn close(mut self, cx: &Cx) -> Result<(), NetError> {
         self.unfinished.finished();
-        self.socket.open = false;
         let sock = self.socket.sock;
+        // Keep Drop responsible until Io::call passes its cancellation check.
+        let open = &mut self.socket.open;
         let done = self
             .socket
             .io
-            .call(cx, |tag| Effect::Unbind { sock, tag })
+            .call(cx, |tag| {
+                *open = false;
+                Effect::Unbind { sock, tag }
+            })
             .map_err(|stopped| error(NetOp::Close, &self.addr, NetKind::Stopped(stopped)))?;
         match done {
             Done::Unbound => Ok(()),

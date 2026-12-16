@@ -86,6 +86,9 @@ unsafe extern "C" {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn enter(slot: &Slot) -> Result<bool, Kern> {
+    if slot.entered() {
+        return Ok(false);
+    }
     // SAFETY: `pthread_self` has no precondition and returns the calling thread, alive.
     let me = unsafe { pthread_self() };
     // SAFETY: `me` is the calling thread; its port name is valid while it lives.
@@ -99,7 +102,14 @@ pub fn enter(slot: &Slot) -> Result<bool, Kern> {
     let top = unsafe { pthread_get_stackaddr_np(me) } as u64;
     // SAFETY: as above: its size.
     let size = unsafe { pthread_get_stacksize_np(me) } as u64;
-    Ok(slot.record_stack(port, top.saturating_sub(size), top))
+    if slot.record_stack(port, top.saturating_sub(size), top) {
+        return Ok(true);
+    }
+    // Another thread claimed the slot after our first check. Only its reference
+    // must outlive registration. Our thread and its port are still live here.
+    // SAFETY: undo exactly the successful +1 above, on the same send right.
+    let released = unsafe { mach_port_mod_refs(mach_task_self_, port, MACH_PORT_RIGHT_SEND, -1) };
+    if released == 0 { Ok(false) } else { Err(Kern(released)) }
 }
 
 /// What one sample of a worker did.
@@ -211,6 +221,26 @@ mod tests {
 
     unsafe extern "C" {
         fn dlsym(handle: *mut core::ffi::c_void, name: *const core::ffi::c_char) -> *mut core::ffi::c_void;
+        fn mach_port_get_refs(task: u32, name: u32, right: u32, refs: *mut u32) -> i32;
+    }
+
+    #[test]
+    fn duplicate_entry_keeps_one_send_reference() {
+        let slot = std::boxed::Box::new(Slot::new());
+        assert_eq!(super::enter(&slot), Ok(true));
+        let port = slot.marks().thread;
+        let refs = || {
+            let mut count = 0;
+            // SAFETY: enter retained this thread's port and count is a live output.
+            let status = unsafe {
+                mach_port_get_refs(super::mach_task_self_, port, super::MACH_PORT_RIGHT_SEND, &raw mut count)
+            };
+            assert_eq!(status, 0);
+            count
+        };
+        let before = refs();
+        assert_eq!(super::enter(&slot), Ok(false));
+        assert_eq!(refs(), before);
     }
 
     /// `RTLD_DEFAULT` on macOS.

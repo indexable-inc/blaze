@@ -579,7 +579,7 @@ impl<'buf> pending::Complete<'buf> for WriteFrom<'buf> {
             WriteFrom::InFlight { peer, budget, asked, after } => match done {
                 Ok(Done::Sent(_)) => match budget {
                     Some(budget) if after => budget.take(asked).map_err(|over| error(NetOp::Send, peer, NetKind::OverLimit(over))),
-                    _ => Ok(()),
+                    Some(_) | None => Ok(()),
                 },
                 Ok(done) => Err(unexpected(NetOp::Send, peer, done)),
                 Err(stopped) => Err(error(NetOp::Send, peer, NetKind::Stopped(stopped))),
@@ -657,7 +657,7 @@ impl Conn {
         let budget = self.budget.as_deref();
         let short = match budget {
             Some(budget) if !after => budget.take(asked).err(),
-            _ => None,
+            Some(_) | None => None,
         };
         if let Some(short) = short {
             return pending::refused(&self.link.io, "bstd::net write_from", WriteFrom::Refused(error(NetOp::Send, peer, NetKind::OverLimit(short))));
@@ -686,11 +686,8 @@ impl Conn {
         let asked = total as u64;
         let after = self.link.io.plant() == Plant::BudgetCheckedAfter;
         let budget = self.budget.as_deref();
-        if let Some(budget) = budget
-            && !after
-            && let Err(short) = budget.take(asked)
-        {
-            return Err(error(NetOp::Send, &self.peer, NetKind::OverLimit(short)));
+        if let Some(budget) = budget.filter(|_| !after) {
+            budget.take(asked).map_err(|short| error(NetOp::Send, &self.peer, NetKind::OverLimit(short)))?;
         }
         // alloc: the effect's bytes, filled once directly from `parts`.
         let mut bytes = Vec::with_capacity(total);
@@ -791,12 +788,16 @@ impl Conn {
     #[blaze::consumes]
     pub fn finish(mut self, cx: &Cx) -> Result<(), NetError> {
         self.unfinished.finished();
-        self.link.open = false;
         let conn = self.link.conn;
+        // Io::call skips its closure if already stopped. Leave Drop armed in that case.
+        let open = &mut self.link.open;
         let done = self
             .link
             .io
-            .call(cx, |tag| Effect::Hangup { conn, tag })
+            .call(cx, |tag| {
+                *open = false;
+                Effect::Hangup { conn, tag }
+            })
             .map_err(|stopped| error(NetOp::Finish, &self.peer, NetKind::Stopped(stopped)))?;
         match done {
             Done::HungUp => Ok(()),
