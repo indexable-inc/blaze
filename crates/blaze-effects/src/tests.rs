@@ -39,6 +39,8 @@ const ATOMIC: AirTy = AirTy(12);
 const SHARED_ATOMIC: AirTy = AirTy(13);
 const BOOL: AirTy = AirTy(14);
 const FLOAT: AirTy = AirTy(15);
+const SHARED_WORD_REF: AirTy = AirTy(16);
+const SUB_ROOTS: u32 = 80;
 
 const KEYS: &[u128] = &[
     0x03, 0x04, 0x10, 0x11, 0x12, 0x18, 0x19, 0x1a, 0x1b, 0x20, 0x21, 0x30, 0x31, 0x40, 0x50, 0x60,
@@ -76,6 +78,7 @@ fn fixture(inst: u128) -> AirBody using alloc: Alloc<'_> {
         PortableTy::SharedRef(ATOMIC),
         PortableTy::Bool,
         PortableTy::F32,
+        PortableTy::SharedRef(SHARED_WORD),
     ] {
         tys.push(ty);
     }
@@ -272,6 +275,30 @@ fn fixture(inst: u128) -> AirBody using alloc: Alloc<'_> {
                 (1, 2),
             );
             f.call(0x50, &[], (2, 3));
+        }
+        0x7a => {
+            let mut params = guard(blaze_own::cap::Vec::new(), alloc);
+            for j in 0..SUB_ROOTS {
+                params.push(f.local(SHARED_WORD, LocalKind::Param(j)));
+            }
+            // Whole facts in reverse parameter order, then an Exact reborrow of the same roots.
+            let input = f.local(SHARED_WORD, LocalKind::Temp(0));
+            for &param in params.iter().rev() {
+                f.assign(input, Value::Use(Operand::Copy(param)), (0, 1));
+            }
+            // Reborrow from the original input so call feedback cannot weaken the Exact facts.
+            let merged = f.local(SHARED_WORD, LocalKind::Temp(2));
+            f.assign(merged, Value::Use(Operand::Copy(input)), (0, 1));
+            let global = f.constant(SHARED_WORD, ConstKind::StaticAddr(item(0x21)));
+            f.assign(merged, Value::Use(global), (0, 1));
+            let word = f.project(input, Proj::Deref, WORD);
+            let reborrow = f.borrow_shared(word, SHARED_WORD);
+            f.assign(merged, Value::Use(Operand::Copy(reborrow)), (1, 2));
+            let first = Operand::Copy(params[0]);
+            f.call(0x11, &[Operand::Copy(merged), first], (2, 3));
+            // Passing the slot also flows Opaque facts back into it during settlement.
+            let slot = f.borrow_shared(merged, SHARED_WORD_REF);
+            f.call(0x12, &[first, Operand::Copy(slot)], (3, 4));
         }
         _ => panic!("no body k{inst:x}"),
     }
@@ -566,6 +593,36 @@ fn judged(root: u128) -> Judged<u128> {
 
 fn pure(root: u128) -> Result<(), crate::check::Violation<u128>> {
     check_declared(&judged(root), Declared::Bound(EffectSet::PURE_BOUND))
+}
+
+#[test]
+fn substitutions_join_by_argument_and_root_in_first_seen_order() {
+    use crate::{Mode, Root, Sub};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        let body = guard(fixture(0x7a), alloc);
+        let verified = body.verify().expect("substitution fixture");
+        let facts = Facts { body: verified.view() };
+        let Answer::Have(result) = scan(verified, &facts).expect("scan substitutions") else {
+            panic!("unexpected pending fixture");
+        };
+        let result = guard(result, alloc);
+        assert_eq!(result.calls.len(), 2);
+        let mut direct = result.subs_of(&result.calls[0]).iter().copied();
+        let mut indirect = result.subs_of(&result.calls[1]).iter().copied();
+        let first = Sub { arg: 0, root: Root::Param(0), floor: Mode::Excl };
+        assert_eq!(indirect.next(), Some(first));
+        let params = (0..SUB_ROOTS).rev().map(Root::Param);
+        for root in params.chain(core::iter::once(Root::Global)) {
+            // Only the direct Opaque facts take the shared hop of the slot's value.
+            assert_eq!(direct.next(), Some(Sub { arg: 0, root, floor: Mode::Shared }));
+            assert_eq!(indirect.next(), Some(Sub { arg: 1, root, floor: Mode::Excl }));
+        }
+        assert_eq!(direct.next(), Some(Sub { arg: 1, ..first }));
+        assert_eq!(direct.next(), None);
+        assert_eq!(indirect.next(), None);
+    }
 }
 
 #[test]

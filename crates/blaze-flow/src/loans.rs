@@ -23,7 +23,7 @@ use crate::flow::{
     Block, BorrowKind, Bound, Flow, Loan, Local, Operand, Origin, Place, Point, Proj, Span, Stmt,
     StmtKind, Value,
 };
-use crate::moves::{Inits, for_each_operand};
+use crate::moves::{Inits, OutTargets, for_each_init_effect, for_each_operand};
 use crate::record::Plant;
 use crate::semiring::{
     BitMatrixMut, BitMatrixView, alloc_bit_matrix, reflexive_transitive_closure,
@@ -85,7 +85,8 @@ pub fn for_each_access<A: Allocator>(flow: &Flow<A>, s: Stmt, mut f: impl FnMut(
         StmtKind::Switch { on, .. } => f(access(on, false, false)),
         // A `Mention` reads nothing (the Reference, "Wildcard pattern"): no access, so no loan
         // is invalidated by it. Its use of the place's local is liveness's (`uses_and_def`).
-        _ => {}
+        StmtKind::Mention(_) | StmtKind::StorageLive(_) | StmtKind::Goto(_)
+        | StmtKind::Return | StmtKind::Unreachable | StmtKind::Suspend { .. } => {}
     }
 }
 
@@ -95,14 +96,20 @@ pub fn for_each_access<A: Allocator>(flow: &Flow<A>, s: Stmt, mut f: impl FnMut(
 /// an index and a subslice, when the index lies outside it. Anything else may overlap.
 pub fn constant_disjoint(x: Proj, y: Proj) -> bool {
     use Proj::{ConstantIndex as Ci, Subslice as Sub};
+    use Proj::{Deref, DerefBox, Downcast, Field, Fields, Index};
     match (x, y) {
-        (Ci { offset: a, from_end: fa, .. }, Ci { offset: b, from_end: fb, .. }) if fa == fb => a != b,
+        (Ci { offset: a, from_end: false, .. }, Ci { offset: b, from_end: false, .. })
+        | (Ci { offset: a, from_end: true, .. }, Ci { offset: b, from_end: true, .. }) => a != b,
         (Ci { offset: begin, min_length: m1, from_end: false }, Ci { offset: end, min_length: m2, from_end: true })
         | (Ci { offset: end, min_length: m2, from_end: true }, Ci { offset: begin, min_length: m1, from_end: false }) => begin < m1.max(m2).saturating_sub(end),
         (Ci { offset, from_end: false, .. }, Sub { from, to, from_end: false }) | (Sub { from, to, from_end: false }, Ci { offset, from_end: false, .. }) => offset < from || offset >= to,
         (Ci { offset, from_end: false, .. }, Sub { from, from_end: true, .. }) | (Sub { from, from_end: true, .. }, Ci { offset, from_end: false, .. }) => offset < from,
         (Ci { offset, from_end: true, .. }, Sub { to, from_end: true, .. }) | (Sub { to, from_end: true, .. }, Ci { offset, from_end: true, .. }) => offset <= to,
-        _ => false,
+        (Ci { from_end: true, .. }, Sub { from_end: false, .. })
+        | (Sub { from_end: false, .. }, Ci { from_end: true, .. })
+        | (Sub { .. }, Sub { .. })
+        | (Field(_) | Fields(_) | Deref | DerefBox | Index | Downcast(_), _)
+        | (_, Field(_) | Fields(_) | Deref | DerefBox | Index | Downcast(_)) => false,
     }
 }
 
@@ -153,8 +160,8 @@ pub fn overlap<A: Allocator>(flow: &Flow<A>, a: Place, a_shallow: bool, b: Place
                 false
             }
             (Some(Proj::Downcast(x)), Some(Proj::Downcast(y))) if x != y => false,
-            (Some(x), Some(y)) if constant_disjoint(x, y) => false,
-            _ => true,
+            (Some(x), Some(y)) => !constant_disjoint(x, y),
+            (None, _) | (_, None) => true,
         };
     }
     if rb.depth <= ra.depth {
@@ -225,11 +232,10 @@ pub fn conflicts<A: Allocator>(flow: &Flow<A>, l: Loan, a: Access, activated: bo
 /// `loan_killed_at(l, Start(s))`: "a prefix of the path borrowed in loan `loan` is
 /// assigned/overwritten at the point".
 pub fn kills<A: Allocator>(flow: &Flow<A>, s: Stmt, l: Loan) -> bool {
-    match flow.stmt(s).kind {
-        StmtKind::Assign { dest, .. } | StmtKind::Call { dest, .. } => {
-            flow.is_prefix(dest, flow.loan(l).place)
-        }
-        _ => false,
+    if let StmtKind::Assign { dest, .. } | StmtKind::Call { dest, .. } = flow.stmt(s).kind {
+        flow.is_prefix(dest, flow.loan(l).place)
+    } else {
+        false
     }
 }
 
@@ -240,7 +246,9 @@ fn stmt_def<A: Allocator>(flow: &Flow<A>, s: Stmt) -> Option<Local> {
             (flow.place(dest).depth == 0).then(|| flow.place(dest).local)
         }
         StmtKind::StorageLive(l) | StmtKind::StorageDead(l) => Some(l),
-        _ => None,
+        StmtKind::Drop(_) | StmtKind::Activate(_) | StmtKind::Mention(_) | StmtKind::Goto(_)
+        | StmtKind::Switch { .. } | StmtKind::Return | StmtKind::Unreachable
+        | StmtKind::Suspend { .. } => None,
     }
 }
 
@@ -279,15 +287,33 @@ fn for_each_stmt_use_no_drop<A: Allocator>(flow: &Flow<A>, s: Stmt, mut used: im
             }
         }
         StmtKind::Switch { on, .. } => used(local(on)),
-        // A mention defines nothing and is an access of nothing (`for_each_access` gives it
-        // none); it uses its local only through a `Deref` (`Flow::mention_use`).
-        StmtKind::Mention(p) => {
+        // Computing either address reads the pointer, including its non-dropping origins.
+        StmtKind::Mention(p) | StmtKind::Drop(p) => {
             if let Some(l) = flow.mention_use(p) {
                 used(l);
             }
         }
         StmtKind::Return => used(Local(0)),
-        _ => {}
+        StmtKind::StorageLive(_) | StmtKind::StorageDead(_)
+        | StmtKind::Goto(_) | StmtKind::Unreachable | StmtKind::Suspend { .. } => {}
+    }
+}
+
+/// The local whose destructor may run. A dereference reads its pointer separately.
+pub(crate) fn drop_local<A: Allocator, B: Allocator>(
+    flow: &Flow<A>,
+    out_targets: &OutTargets<B>,
+    s: Stmt,
+    p: Place,
+) -> Option<Local> {
+    if flow.deref_below(p, 0) {
+        match out_targets.alias_target(flow, s, p) {
+            Ok(Some(target)) => Some(flow.place(target).local),
+            // External memory has no local. Ambiguous aliases are rejected at the drop.
+            Ok(None) | Err(()) => None,
+        }
+    } else {
+        Some(flow.place(p).local)
     }
 }
 
@@ -298,9 +324,10 @@ fn uses_and_def<A: Allocator>(flow: &Flow<A>, init: &Inits<A>, s: Stmt, include_
     // excluded when `include_drops` is false.
     if let StmtKind::Drop(p) = flow.stmt(s).kind {
         if include_drops && init.drop_may_run(flow, s, p) {
-            used(flow.place(p).local);
+            if let Some(l) = drop_local(flow, &init.out_targets, s, p) {
+                used(l);
+            }
         }
-        return None;
     }
     for_each_stmt_use_no_drop(flow, s, used);
     stmt_def(flow, s)
@@ -364,7 +391,7 @@ impl<A: Allocator> LiveFacts<A> {
         };
         let in_live = match evs.get(idx) {
             Some(&e) if (e & EVENT_STMT_MASK) < block_end => (e & EVENT_FLAG) != 0,
-            _ => cross_out(),
+            Some(_) | None => cross_out(),
         };
         if !p.is_mid() || in_live {
             return in_live;
@@ -374,7 +401,7 @@ impl<A: Allocator> LiveFacts<A> {
         if evs.get(idx).is_some_and(|&e| (e & EVENT_STMT_MASK) == s.0) {
             match evs.get(idx + 1) {
                 Some(&e2) if (e2 & EVENT_STMT_MASK) < block_end => (e2 & EVENT_FLAG) != 0,
-                _ => cross_out(),
+                Some(_) | None => cross_out(),
             }
         } else {
             false
@@ -760,14 +787,14 @@ fn step_tracked_init<A: Allocator>(
     mi_row: &mut [u64],
     mut on_flip: impl FnMut(u32),
 ) {
-    let mut set_sub = |p: Place, on: bool| {
+    for_each_init_effect(flow, &init.out_targets, s, |p, on| {
         let dli = local_to_dl[flow.place(p).local.index()];
         if dli == u32::MAX {
             return;
         }
         let dli_u32 = dli;
         let dli = dli as usize;
-        for &q in init.subtrees.subtree(p) {
+        for &q in init.subtrees.value_places(flow, p) {
             let qi = q as usize;
             let was = bits::test(cur_init, qi);
             if was != on {
@@ -787,30 +814,7 @@ fn step_tracked_init<A: Allocator>(
                 }
             }
         }
-    };
-    match flow.stmt(s).kind {
-        StmtKind::Assign { dest, value } => {
-            for_each_operand(flow, value, |o| {
-                if let Operand::Move(p) = o {
-                    set_sub(p, false);
-                }
-            });
-            set_sub(dest, true);
-        }
-        StmtKind::Call { args, dest } => {
-            for &o in flow.ops(args) {
-                if let Operand::Move(p) = o {
-                    set_sub(p, false);
-                }
-            }
-            set_sub(dest, true);
-        }
-        StmtKind::StorageLive(l) | StmtKind::StorageDead(l) => {
-            set_sub(flow.local_place(l), false);
-        }
-        StmtKind::Drop(p) => set_sub(p, false),
-        _ => {}
-    }
+    });
 }
 
 fn build_block_preds<A: Allocator + Copy>(flow: &Flow<A>, nb: usize, alloc: A) -> Csr<u32, A> {
@@ -1159,8 +1163,9 @@ pub(crate) fn facts_with_inits<A: Allocator + Copy>(
             for s in 0..n {
                 let stmt = Stmt(s as u32);
                 if let StmtKind::Drop(p) = flow.stmt(stmt).kind {
-                    let l = flow.place(p).local;
-                    if has_drop_origin[l.index()] != 0 && init.drop_may_run(flow, stmt, p) {
+                    if let Some(l) = drop_local(flow, &init.out_targets, stmt, p)
+                        .filter(|l| has_drop_origin[l.index()] != 0 && init.drop_may_run(flow, stmt, p))
+                    {
                         let dli = if local_to_dl[l.index()] == u32::MAX {
                             let idx = dl_count;
                             local_to_dl[l.index()] = idx;
@@ -1595,18 +1600,24 @@ pub(crate) fn facts_with_inits<A: Allocator + Copy>(
         }
         let al = al_count as usize;
         if al > 0 {
+            let activation_event = |s: Stmt| {
+                let (loan, active) = match flow.stmt(s).kind {
+                    StmtKind::Activate(l) => (l, true),
+                    StmtKind::Assign { value: Value::Borrow { loan, .. }, .. } => (loan, false),
+                    StmtKind::Assign { value: Value::Use(_) | Value::Aggregate(_), .. }
+                    | StmtKind::Call { .. } | StmtKind::StorageLive(_) | StmtKind::StorageDead(_)
+                    | StmtKind::Drop(_) | StmtKind::Mention(_) | StmtKind::Goto(_)
+                    | StmtKind::Switch { .. } | StmtKind::Return | StmtKind::Unreachable
+                    | StmtKind::Suspend { .. } => return None,
+                };
+                let ai = loan_to_al[loan.index()];
+                (ai != u32::MAX).then_some((ai as usize, active))
+            };
             let mut ev_off = Vec::with_capacity_in(al + 1, alloc);
             ev_off.resize(al + 1, 0u32);
             for s in 0..n {
-                match flow.stmt(Stmt(s as u32)).kind {
-                    StmtKind::Activate(l)
-                    | StmtKind::Assign { value: Value::Borrow { loan: l, .. }, .. } => {
-                        let ai = loan_to_al[l.index()];
-                        if ai != u32::MAX {
-                            ev_off[ai as usize] += 1;
-                        }
-                    }
-                    _ => {}
+                if let Some((ai, _)) = activation_event(Stmt(s as u32)) {
+                    ev_off[ai] += 1;
                 }
             }
             let mut total_ev = 0u32;
@@ -1619,22 +1630,9 @@ pub(crate) fn facts_with_inits<A: Allocator + Copy>(
             ev_entries.resize(total_ev as usize, 0u32);
             for s in (0..n).rev() {
                 let su = s as u32;
-                match flow.stmt(Stmt(su)).kind {
-                    StmtKind::Activate(l) => {
-                        let ai = loan_to_al[l.index()];
-                        if ai != u32::MAX {
-                            ev_off[ai as usize] -= 1;
-                            ev_entries[ev_off[ai as usize] as usize] = su | EVENT_FLAG;
-                        }
-                    }
-                    StmtKind::Assign { value: Value::Borrow { loan: l, .. }, .. } => {
-                        let ai = loan_to_al[l.index()];
-                        if ai != u32::MAX {
-                            ev_off[ai as usize] -= 1;
-                            ev_entries[ev_off[ai as usize] as usize] = su;
-                        }
-                    }
-                    _ => {}
+                if let Some((ai, active)) = activation_event(Stmt(su)) {
+                    ev_off[ai] -= 1;
+                    ev_entries[ev_off[ai] as usize] = if active { su | EVENT_FLAG } else { su };
                 }
             }
             let events = Csr { offsets: ev_off, entries: ev_entries };
@@ -1708,20 +1706,8 @@ pub(crate) fn facts_with_inits<A: Allocator + Copy>(
                     scratch.fill(0);
                     block_active.copy_row_into(blk, &mut scratch);
                     for s in range.start..range.end {
-                        match flow.stmt(Stmt(s)).kind {
-                            StmtKind::Activate(l) => {
-                                let ai = loan_to_al[l.index()];
-                                if ai != u32::MAX {
-                                    bits::put(&mut scratch, ai as usize, true);
-                                }
-                            }
-                            StmtKind::Assign { value: Value::Borrow { loan, .. }, .. } => {
-                                let ai = loan_to_al[loan.index()];
-                                if ai != u32::MAX {
-                                    bits::put(&mut scratch, ai as usize, false);
-                                }
-                            }
-                            _ => {}
+                        if let Some((ai, active)) = activation_event(Stmt(s)) {
+                            bits::put(&mut scratch, ai, active);
                         }
                     }
                     flow.for_each_block_succ(blk, |tb| {
@@ -1741,6 +1727,36 @@ pub(crate) fn facts_with_inits<A: Allocator + Copy>(
         }
     }
     Ok(Facts { live, active, liveness_squaring_steps, activation_squaring_steps, init })
+}
+
+#[cfg(test)]
+#[test]
+fn out_initialized_guard_keeps_a_borrow_live_until_drop() {
+    let alloc = crate::test_alloc();
+    let span = Span { lo: 0, hi: 1 };
+    let mut b = crate::flow::FlowBuilder::new_in(5, 1, alloc);
+    let (x, guard, out, reference) = (Place(1), Place(2), Place(3), Place(4));
+    let held = b.origin(false);
+    let output = b.origin(false);
+    b.mentions(2, held);
+    b.mentions(3, output);
+    b.mentions(4, held);
+    let entry = b.block();
+    b.start(entry);
+    b.borrow(out, BorrowKind::Out, guard, output, span);
+    let loan = b.borrow(reference, BorrowKind::Shared, x, held, span);
+    b.call(&[Operand::Move(out), Operand::Move(reference)], Place(0), span);
+    let write = b.assign(x, Operand::Const, span);
+    b.stmt(StmtKind::Drop(guard), span);
+    b.ret(span);
+    let flow = b.finish().expect("terminated block");
+    let record = crate::check(&flow, alloc).expect("borrow analysis");
+    assert!(record.moves.is_empty());
+    assert!(record.borrows.iter().any(|finding| matches!(
+        *finding,
+        BorrowFinding::Invalidated { at, loan: borrowed, .. }
+            if at == Point::start(write) && borrowed == loan
+    )));
 }
 
 #[cfg(test)]
