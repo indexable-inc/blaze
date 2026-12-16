@@ -341,13 +341,37 @@ fn symlink_aliases_guard_both_header_orders_without_lending_hard_link_identity()
         assert_eq!(refused(&[link(), file(path)], LIMITS), Why::ThroughLink);
         assert_eq!(refused(&[file(path), link()], LIMITS), Why::PathConflict);
     }
-    let target = || raw(b'2', b"source", b"pkg/DIR/l/../file", b"");
+    let target = || raw(b'2', b"source", b"pkg/DIR/l/file", b"");
     assert_eq!(refused(&[target(), link()], LIMITS), Why::UnderTarget);
     assert_eq!(refused(&[link(), target()], LIMITS), Why::ThroughLink);
+    let parent = || raw(b'2', b"source", b"pkg/DIR/l/../file", b"");
+    assert_eq!(refused(&[parent(), link()], LIMITS), Why::TargetEscapes);
+    assert_eq!(refused(&[link(), parent()], LIMITS), Why::ThroughLink);
     let hard = || raw(b'1', b"h", b"pkg/file", b"");
     assert_eq!(refused(&[file(b"Pkg/File"), hard()], LIMITS), Why::HardLinkTarget);
     let valid = archive(&[file(b"Pkg/File"), file(b"pkg/file"), hard()]);
     assert_eq!(read_all(&valid, LIMITS, &[], NoPlant).expect("exact spellings").len(), 3);
+}
+
+#[test]
+fn source_names_and_targets_share_listing_restrictions() {
+    for (path, why) in [(b"d/.GiT/x".as_slice(), PathWhy::Repository), (b"d/a\nb", PathWhy::Newline)] {
+        assert_eq!(refused(&[raw(b'0', path, b"", b"")], LIMITS), Why::Path(why));
+        for kind in [b'1', b'2'] {
+            assert_eq!(refused(&[raw(kind, b"l", path, b"")], LIMITS), Why::Target(why));
+        }
+    }
+}
+
+#[test]
+fn parent_steps_cannot_pop_a_possible_unicode_alias() {
+    for (name, alias) in [("É", "e\u{301}"), ("ß", "SS")] {
+        let pivot = || raw(b'2', name.as_bytes(), b".", b"");
+        let link = || raw(b'2', b"l", format!("{alias}/../file").as_bytes(), b"");
+        assert_eq!(refused(&[link(), pivot()], LIMITS), Why::TargetEscapes);
+        assert_eq!(refused(&[pivot(), link()], LIMITS), Why::TargetEscapes);
+    }
+    assert_eq!(refused(&[raw(b'2', b"d/l", b"x/./../file", b"")], LIMITS), Why::TargetEscapes);
 }
 
 #[test]
@@ -432,9 +456,12 @@ fn signed_legacy_checksum_counts_non_ascii_bytes_as_i8() {
 }
 
 #[test]
-fn directory_obligations_survive_parent_steps_and_header_order() {
+fn directory_obligations_survive_header_order() {
     let pivot = || raw(b'2', b"d/x", b"..", b"");
-    for target in [b"d/x/../../file".as_slice(), b"d/x/", b"d/x/.", b"d/x/y"] {
+    let parent = || raw(b'2', b"l", b"d/x/../../file", b"");
+    assert_eq!(refused(&[pivot(), parent()], LIMITS), Why::ThroughLink);
+    assert_eq!(refused(&[parent(), pivot()], LIMITS), Why::TargetEscapes);
+    for target in [b"d/x/".as_slice(), b"d/x/.", b"d/x/y"] {
         let link = || raw(b'2', b"l", target, b"");
         assert_eq!(refused(&[pivot(), link()], LIMITS), Why::ThroughLink);
         assert_eq!(refused(&[link(), pivot()], LIMITS), Why::UnderTarget);
@@ -754,7 +781,7 @@ fn bounds(tape: &Tape) -> Result<(), Broken<BoundBroken>> {
                 | Why::LinksRefused
                 | Why::Path(
                     PathWhy::Empty | PathWhy::Absolute | PathWhy::Parent | PathWhy::Nul
-                    | PathWhy::Backslash | PathWhy::NotUtf8 | PathWhy::NotNormal,
+                    | PathWhy::Backslash | PathWhy::Newline | PathWhy::Repository | PathWhy::NotUtf8 | PathWhy::NotNormal,
                 )
                 | Why::Target(_)
                 | Why::TargetEscapes

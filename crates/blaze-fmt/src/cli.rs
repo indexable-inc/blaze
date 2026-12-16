@@ -11,6 +11,7 @@ use blaze_own::Alloc;
 
 use crate::config::file_lines::FileLinesError;
 use crate::config::{ConfigError, ToTomlError};
+use crate::emitter::ConfigOutput;
 use crate::getopts::{Fail, Matches, Options};
 
 use crate::term;
@@ -55,7 +56,7 @@ enum Operation {
     /// Format files and their child modules.
     Format {
         files: Vec<(PathBuf, Option<Edition>)>,
-        minimal_config_path: Option<PathBuf>,
+        minimal_config_output: Option<ConfigOutput>,
     },
     /// Print the help message.
     Help(HelpOp),
@@ -369,7 +370,7 @@ fn execute<'a>(
         Operation::ConfigOutputDefault { path } => {
             let toml = Config::default().all_options().to_toml(alloc)?;
             if let Some(path) = path {
-                crate::emitter::write_config(Path::new(&path), &toml)?;
+                ConfigOutput::plan(PathBuf::from(path))?.write(&toml)?;
             } else {
                 out.write_all(toml.as_bytes())?;
             }
@@ -397,8 +398,8 @@ fn execute<'a>(
         Operation::Stdin { input } => format_string(input, options, out, alloc),
         Operation::Format {
             files,
-            minimal_config_path,
-        } => format(files, minimal_config_path, options, out, alloc),
+            minimal_config_output,
+        } => format(files, minimal_config_output, options, out, alloc),
     }
 }
 
@@ -458,7 +459,7 @@ fn apply_file_lines(config: &mut Config, lines: FileLines) {
 
 fn format<'a>(
     files: Vec<(PathBuf, Option<Edition>)>,
-    minimal_config_path: Option<PathBuf>,
+    minimal_config_output: Option<ConfigOutput>,
     mut options: GetOptsOptions,
     mut out: &mut dyn Write,
     alloc: Alloc<'a>,
@@ -480,7 +481,7 @@ fn format<'a>(
     }
 
     let mut session = Session::new(config, Some(&mut out), alloc);
-    session.minimal_config_target = minimal_config_path;
+    session.minimal_config_target = minimal_config_output.as_ref().map(|output| output.path().to_owned());
 
     for (index, (file, edition)) in files.into_iter().enumerate() {
         if !file.exists() {
@@ -529,9 +530,9 @@ fn format<'a>(
     // If we were given a path via dump-minimal-config, output any options
     // that were used during formatting as TOML.
     let complete = !session.has_operational_errors() && !session.has_parsing_errors();
-    if let Some(path) = session.minimal_config_target.as_deref().filter(|_| complete) {
+    if let Some(output) = minimal_config_output.filter(|_| complete) {
         let toml = session.config.used_options().to_toml(alloc)?;
-        crate::emitter::write_config(path, &toml)?;
+        output.write(&toml)?;
     }
 
     let code = exit_code(&session, options.check);
@@ -706,25 +707,22 @@ fn determine_operation<'a>(
         return Ok(Operation::Stdin { input: buffer });
     }
 
-    let minimal_config_path = if let Some(path) = minimal_config_path {
-        match Path::new(&path).canonicalize() {
-            Ok(target) if seen.contains(&target) => {
-                return Err(IoError::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("refusing to overwrite input {path} with minimal config"),
-                ).into());
-            }
-            Ok(target) => Some(target),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Some(PathBuf::from(path)),
-            Err(error) => return Err(error.into()),
+    let minimal_config_output = if let Some(path) = minimal_config_path {
+        let output = ConfigOutput::plan(PathBuf::from(&path))?;
+        if seen.contains(output.path()) {
+            return Err(IoError::new(
+                io::ErrorKind::InvalidInput,
+                format!("refusing to overwrite input {path} with minimal config"),
+            ).into());
         }
+        Some(output)
     } else {
         None
     };
     options.verify_file_lines(&seen);
     Ok(Operation::Format {
         files,
-        minimal_config_path,
+        minimal_config_output,
     })
 }
 

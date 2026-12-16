@@ -5,11 +5,11 @@
 //! at most [`Limits::most_meta`] bytes) and the current names are kept alongside a component index.
 //!
 //! Refuse malformed headers, truncated archives, devices and entries over the caller's bounds.
-//! Paths must be relative UTF-8 without NUL, backslash, drive prefixes or parent components.
+//! Paths must be relative UTF-8 without NUL, newline, backslash, drive prefixes, `.git` or parent components.
 //! Each normalized name can be declared once. Only directories may have children.
 //! With [`Links::Inside`], hard links require an earlier file. Symbolic targets may use
-//! `..` inside the destination. No symbolic link can stand at a traversed directory in
-//! either header order, even if a later `..` removes the directory from the resolved name.
+//! `..` inside the destination before the first named step. No symbolic link can stand at
+//! a traversed directory in either header order under ASCII case folding.
 //!
 //! With these held, writing the entries in order under one directory, every link last (as
 //! blaze-fetch does), writes nothing outside it and follows no link. The reader knows nothing

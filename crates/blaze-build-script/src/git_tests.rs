@@ -860,11 +860,51 @@ fn index_untracked_uses_negation_nested_and_info_exclude_rules() {
 /// An entry path git would never write (`verify_path`): `..`, absolute, `.git` inside.
 #[test]
 fn hostile_index_paths_outside_the_worktree() {
-    for path in ["../x", "/etc/passwd", "a/../../x", ".git/config", "a//b", "A/.GIT/x"] {
+    for path in ["../x", "/etc/passwd", "a/../../x", ".git/config", "a//b", "A/.GIT/x", "a\rb", "a\nb", "a\\b", "dir/C:x"] {
         let bytes = index(2, &[(path, b"x", 1000)]);
         let alloc = Alloc::global();
         assert!(matches!(with alloc = alloc { parse_index(&bytes) }, Err(Refused::IndexPath { at: 12 })), "{path}");
     }
+}
+
+#[test]
+fn index_leaves_cannot_also_be_directories() {
+    let alloc = Alloc::global();
+    for version in [2, 4] {
+        let bytes = index(version, &[("a", b"x", 1000), ("a-b", b"y", 1000), ("a/c", b"z", 1000)]);
+        assert!(matches!(with alloc = alloc { parse_index(&bytes) }, Err(Refused::IndexPath { .. })));
+    }
+}
+
+#[test]
+fn gitlink_replacements_and_child_changes_cannot_answer_clean() {
+    use crate::git_objects::{CoveredSince, Gen, StatusPlant, status_after};
+    let mut mem = Mem::default();
+    let mut bytes = index(2, &[("Dep", b"", 1000)]);
+    bytes[36..40].copy_from_slice(&0o160000u32.to_be_bytes());
+    let end = bytes.len() - 20;
+    let sum = blaze_sha1::digest(&bytes[..end]);
+    bytes[end..].copy_from_slice(&sum);
+    mem.put(".git/index", &bytes);
+    let alloc = Alloc::global();
+    with alloc = alloc {
+        let start = Gen { journal: [0; 24], at: 1 };
+        let old = status_after(None, None, false, false, ".git", ".git", "", |_, _| Ok(TREE), start, &mut mem, StatusPlant::None).unwrap();
+        assert!(old.answer.text.is_empty());
+        mem.put("Dep/file", b"child");
+        let now = Gen { at: 2, ..start };
+        // The journal can report a case alias of the indexed path or its child.
+        for event in ["Dep/file", "dep/file", "dep"] {
+            let changed = [event];
+            let covered = CoveredSince::replayed(start, &changed);
+            let new = status_after(Some(&old.answer), Some(&covered), false, false, ".git", ".git", "", |_, _| Ok(TREE), now, &mut mem, StatusPlant::None);
+            assert!(matches!(new, Err(Refused::Submodule)), "{event}");
+        }
+    }
+    assert_eq!(porcelain(&mut mem, false), Err(Refused::Submodule));
+    mem.files.remove("Dep/file");
+    mem.put("Dep", b"replacement");
+    assert_eq!(porcelain(&mut mem, false), Err(Refused::TypeChanged));
 }
 
 /// A v4 entry whose path varint would start at the checksum (found by reading: it indexed past

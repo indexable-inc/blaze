@@ -6,8 +6,8 @@ use crate::config::{Config, EmitMode, Verbosity};
 use crate::rustfmt_diff::{ModifiedLines, make_diff, print_diff};
 use blaze_own::Alloc;
 use std::fs;
-use std::io::{self, Write};
-use std::path::Path;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
 
 mod checkstyle;
 mod json;
@@ -64,7 +64,9 @@ impl<'a> Emitter<'a> {
                     return Err(io::Error::new(io::ErrorKind::InvalidInput, "cannot write stdin to files"));
                 };
                 if original_text != formatted_text {
-                    replace_file(path, formatted_text, Some(original_text), *backup)?;
+                    let target = path.canonicalize()?;
+                    let original = Original::Source { text: original_text, backup: *backup };
+                    replace_file(path, &target, formatted_text, original)?;
                     if *print_names {
                         writeln!(output, "{}", path.display())?;
                     }
@@ -134,31 +136,80 @@ impl<'a> Emitter<'a> {
     }
 }
 
-pub(crate) fn write_config(path: &Path, text: &str) -> io::Result<()> {
-    match path.symlink_metadata() {
-        Ok(_) => replace_file(path, text, None, false),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => publish_file(path, text, None),
-        Err(error) => Err(error),
+/// A source backup may appear at either a vacant or a previously occupied path.
+/// Keep the planned file open so its inode cannot be reused during formatting.
+pub(crate) enum ConfigOutput {
+    Create(PathBuf),
+    Replace { path: PathBuf, target: PathBuf, file: fs::File, bytes: Vec<u8> },
+}
+
+impl ConfigOutput {
+    pub(crate) fn plan(path: PathBuf) -> io::Result<Self> {
+        match path.symlink_metadata() {
+            Ok(_) => {
+                let target = path.canonicalize()?;
+                if !target.symlink_metadata()?.is_file() {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "expected a regular file"));
+                }
+                #[cfg(windows)]
+                let mut file = {
+                    use std::os::windows::fs::OpenOptionsExt;
+                    // Omit FILE_SHARE_DELETE so the config cannot be moved aside or deleted.
+                    fs::OpenOptions::new().read(true).share_mode(1 | 2).open(&target)?
+                };
+                #[cfg(not(windows))]
+                let mut file = fs::File::open(&target)?;
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes)?;
+                Ok(Self::Replace { path, target, file, bytes })
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::Create(path)),
+            Err(error) => Err(error),
+        }
     }
+
+    pub(crate) fn path(&self) -> &Path {
+        match self {
+            Self::Create(path) => path,
+            Self::Replace { target, .. } => target,
+        }
+    }
+
+    pub(crate) fn write(self, text: &str) -> io::Result<()> {
+        match self {
+            Self::Create(path) => publish_file(&path, text, None),
+            Self::Replace { path, target, file, bytes } => {
+                replace_file(&path, &target, text, Original::Config { file, bytes })
+            }
+        }
+    }
+}
+
+enum Original<'a> {
+    Source { text: &'a str, backup: bool },
+    Config { file: fs::File, bytes: Vec<u8> },
 }
 
 struct Replacement<'a> {
     path: &'a Path,
     permissions: fs::Permissions,
-    original: Option<&'a str>,
-    backup: bool,
+    original: Original<'a>,
 }
 
-fn replace_file(path: &Path, text: &str, original: Option<&str>, backup: bool) -> io::Result<()> {
-    let target = path.canonicalize()?;
-    let metadata = target.metadata()?;
+fn replace_file(
+    path: &Path,
+    target: &Path,
+    text: &str,
+    original: Original<'_>,
+) -> io::Result<()> {
+    let metadata = target.symlink_metadata()?;
     if !metadata.is_file() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "expected a regular file"));
     }
     // Directory write access alone must not let formatting bypass source permissions.
-    fs::OpenOptions::new().write(true).open(&target)?;
-    let replacement = Replacement { path, permissions: metadata.permissions(), original, backup };
-    publish_file(&target, text, Some(replacement))
+    fs::OpenOptions::new().write(true).open(target)?;
+    let replacement = Replacement { path, permissions: metadata.permissions(), original };
+    publish_file(target, text, Some(replacement))
 }
 
 /// Stage beside the resolved target so the single publishing rename preserves symlinks
@@ -195,6 +246,7 @@ fn publish_file(
             Err(error) => return Err(error),
         }
     };
+    let creating = existing.is_none();
     let publish = || -> io::Result<()> {
         staged.write_all(text.as_bytes())?;
         if let Some(file) = &existing {
@@ -202,7 +254,7 @@ fn publish_file(
         }
         staged.sync_all()?;
         drop(staged);
-        let Some(file) = &existing else {
+        let Some(file) = existing else {
             // A concurrently created config must not be overwritten.
             return fs::hard_link(&tmp, target);
         };
@@ -215,12 +267,27 @@ fn publish_file(
         {
             return Err(changed());
         }
-        if let Some(original) = file.original {
-            if fs::read(target)? != original.as_bytes() {
-                return Err(changed());
+        let (bytes, backup) = match &file.original {
+            Original::Source { text, backup } => (text.as_bytes(), *backup),
+            Original::Config { file, bytes } => {
+                let planned = file.metadata()?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if (planned.dev(), planned.ino()) != (metadata.dev(), metadata.ino()) {
+                        return Err(changed());
+                    }
+                }
+                if planned.permissions() != metadata.permissions() {
+                    return Err(changed());
+                }
+                (bytes.as_slice(), false)
             }
+        };
+        if fs::read(target)? != bytes {
+            return Err(changed());
         }
-        if file.backup {
+        if backup {
             // Keep the original in place until publication. Never clobber an existing .bk.
             let saved = target.with_extension("bk");
             fs::hard_link(target, &saved).map_err(|error| {
@@ -234,6 +301,8 @@ fn publish_file(
                 ))
             });
         }
+        // On Windows the planned config handle would block our own rename.
+        drop(file);
         fs::rename(&tmp, target)
     };
     if let Err(error) = publish() {
@@ -245,7 +314,7 @@ fn publish_file(
         }
         return Err(error);
     }
-    if existing.is_none() {
+    if creating {
         fs::remove_file(tmp)?;
     }
     Ok(())

@@ -2,7 +2,7 @@
   "crate": "blaze-tar",
   "status": "clean",
   "wave": 3,
-  "last_pr": 3941,
+  "last_pr": 3973,
   "fixed": [
     {
       "pr": 3881,
@@ -42,6 +42,19 @@
         "crates/blaze-tar/src/write.rs",
         "crates/blaze-tar/src/tests.rs"
       ]
+    },
+    {
+      "pr": 3973,
+      "lane": "H105",
+      "severity": "P0",
+      "summary": "Block Unicode case-alias symlink parent-pop escapes and align reserved .git and LF restrictions with blaze-pack",
+      "mechanism": "Refused `..` after any named link-target component (matching blaze-pack::pack::check_link), added PathWhy::{Newline, Repository} across entry names and link targets, and used checked capacity arithmetic for resolved link paths.",
+      "files": [
+        "crates/blaze-tar/src/error.rs",
+        "crates/blaze-tar/src/path.rs",
+        "crates/blaze-tar/src/read.rs",
+        "crates/blaze-tar/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -53,6 +66,7 @@
   "conclusions": [
     "Tar extraction path/symlink/hardlink validation is O(N log N) with terminal refusals and overflow-safe counters (#3881).",
     "All 7 source files audited (including plant.rs, which required no changes); root-stripping symlink escapes, ASCII case-alias symlink bypasses, PAX/GNU metadata handling, and writer safety hardened with zero remaining in-crate P0/P1 findings (#3941).",
-    "Destination-specific Unicode normalization remains an explicit caller responsibility under the reader's documented path contract (#3941)."
+    "Destination-specific Unicode normalization remains an explicit caller responsibility under the reader's documented path contract (#3941).",
+    "Cross-crate seam with blaze-pack verified: relative normalization, drive-prefix rejection, exact earlier-file hard-link identity, root-stripping checks, bounded offsets, and .git/LF/post-named-parent symlink rules now agree (#3973)."
   ]
 }

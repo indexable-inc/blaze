@@ -2,7 +2,7 @@
   "crate": "blaze-pack",
   "status": "clean",
   "wave": 3,
-  "last_pr": 3941,
+  "last_pr": 3973,
   "fixed": [
     {
       "pr": 3881,
@@ -27,6 +27,17 @@
         "crates/blaze-pack/src/plan.rs",
         "crates/blaze-pack/src/tree.rs"
       ]
+    },
+    {
+      "pr": 3973,
+      "lane": "H105",
+      "severity": "P1",
+      "summary": "Add canonical #![no_std] tree::parse_in + ParseProblem for Deduplication #2 and bound written/resolved link-target lengths",
+      "mechanism": "Exposed zero-copy `tree::parse_in` and allocation-free `ParseProblem` preserving all existing signatures and 100% `blaze tree 3` parity (with component interning in listing order for canonical collision diagnostics); enforced lexical written and resolved symlink target length limits in Builder, check_link, and Codec::check_lengths before decompression.",
+      "files": [
+        "crates/blaze-pack/src/pack.rs",
+        "crates/blaze-pack/src/tree.rs"
+      ]
     }
   ],
   "open": [],
@@ -38,6 +49,7 @@
   "conclusions": [
     "Path prefix folding in blaze-pack is linear in depth with deterministic sorting (#3881).",
     "All 7 source files audited (blake3.rs, casefold.rs, and cut.rs required no changes); zero remaining in-crate P0/P1 findings (#3941).",
-    "Unicode path collision checks are enforced at pack build time; zero-copy PackView readers validate canonical byte order, bounds, decompression limits, and digests without repeating Unicode folding (#3941)."
+    "Unicode path collision checks are enforced at pack build time; zero-copy PackView readers validate canonical byte order, bounds, decompression limits, and digests without repeating Unicode folding (#3941).",
+    "Deduplication #2 ready: crates/blaze-pack/src/tree.rs exposes canonical `HEADER`, `Kind`, `TreeEntry`, `TreeProblem`, `ParseProblem`, `bad_path`, `fold_in`, `casefold_char`, `check_in`, `listing_in`, and `parse_in` with full `blaze tree 3` parity so 258-LOC crates/blaze-fetch/src/tree.rs can be dropped in one PR; cross-crate seams with blaze-tar and blaze-build-script verified (#3973)."
   ]
 }

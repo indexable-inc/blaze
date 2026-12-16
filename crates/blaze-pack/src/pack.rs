@@ -163,7 +163,10 @@ impl Codec {
         }
     }
 
-    fn check_lengths(self, stored: u64, raw: u64) -> Result<usize, PackRefused> {
+    fn check_lengths(self, mode: Mode, stored: u64, raw: u64) -> Result<usize, PackRefused> {
+        if mode == Mode::Link && raw > u64::from(u16::MAX) {
+            return Err(PackRefused::PathOver { most: u16::MAX });
+        }
         let len = usize::try_from(raw).map_err(|cause| PackRefused::Integer { field: "file length", cause })?;
         match self {
             Codec::Raw if raw != stored => Err(PackRefused::Form { why: "raw row stored and raw lengths differ" }),
@@ -222,7 +225,8 @@ pub struct Limits {
     pub most_files: u32,
     /// Bytes of all files' data.
     pub most_bytes: u64,
-    /// Bytes of one path.
+    /// Maximum bytes per path, including a link's written target and its
+    /// lexical resolved target. Readers and unpackers check symlink chains.
     pub most_path: u16,
 }
 
@@ -526,9 +530,7 @@ impl<'a, S: Sink> Builder<'a, S> {
             let raw = self.out.bytes().get(start..end).ok_or(PackRefused::Form { why: "file range outside buffer" })?;
             if mode == Mode::Link {
                 let path = path_at_len(&self.paths, path_at, path_len);
-                if !link_inside(path, raw) {
-                    return Err(PackRefused::LinkOut { path: Cut::of(path.as_bytes()) });
-                }
+                check_link(path, raw, self.limits.most_path)?;
             }
             if mode == Mode::Submodule && raw_usize != 20 {
                 return Err(PackRefused::Form { why: "a submodule entry must be a 20-byte commit id" });
@@ -596,7 +598,7 @@ impl<'a, S: Sink> Builder<'a, S> {
         let Ok(path_len) = u16::try_from(path.len()) else {
             return Err(PackRefused::PathOver { most: self.limits.most_path });
         };
-        if path_len > self.limits.most_path {
+        if path_len > self.limits.most_path || (mode == Mode::Link && size > u64::from(self.limits.most_path)) {
             return Err(PackRefused::PathOver { most: self.limits.most_path });
         }
         let left = self.limits.most_bytes.saturating_sub(self.raw_total);
@@ -744,24 +746,34 @@ fn mode_byte(mode: Mode) -> u8 {
     }
 }
 
-/// Whether a link at `path` to `target` (relative, `/`-separated) stays inside the folder:
-/// only leading parent steps can be resolved from the link's known directory.
-pub(crate) fn link_inside(path: &str, target: &[u8]) -> bool {
-    let Ok(target) = core::str::from_utf8(target) else { return false };
+/// Resolve leading parents from the link's known directory. After a named step
+/// the target may traverse a link, so its parent is no longer known.
+fn check_link(path: &str, target: &[u8], most: u16) -> Result<(), PackRefused> {
+    let outside = || PackRefused::LinkOut { path: Cut::of(path.as_bytes()) };
+    let target = core::str::from_utf8(target).map_err(|_| outside())?;
     if target.is_empty() || tree::bad_relative_path(target).is_some() {
-        return false;
+        return Err(outside());
     }
-    let mut parents = path.matches('/').count();
+    let mut parent = path.rsplit_once('/').map_or("", |(dir, _)| dir);
+    let mut resolved = parent.len();
     for part in target.split('/') {
         match part {
             "" | "." => {}
-            ".." if parents == 0 => return false,
-            ".." => parents -= 1,
-            // A named component may itself be a link to the root.
-            _ => parents = 0,
+            ".." if parent.is_empty() => return Err(outside()),
+            ".." => {
+                parent = parent.rsplit_once('/').map_or("", |(dir, _)| dir);
+                resolved = parent.len();
+            }
+            _ => {
+                parent = "";
+                resolved += usize::from(resolved != 0) + part.len();
+                if resolved > usize::from(most) {
+                    return Err(PackRefused::PathOver { most });
+                }
+            }
         }
     }
-    true
+    Ok(())
 }
 
 /// A record read in place, its form and digest checked once ([`PackView::open`]).
@@ -893,7 +905,7 @@ impl<'b> FileEntry<'b> {
     /// Reads this file's uncompressed bytes into `alloc` (zero-copy when `self.codec == Codec::Raw`).
     /// Fails closed with [`PackRefused::Submodule`] when called on a gitlink submodule entry.
     pub fn read_in<A: Allocator + Copy>(&self, alloc: A) -> Result<FileBytes<'b, A>, PackRefused> {
-        let raw_usize = self.codec.check_lengths(self.stored.len().widen_to::<u64>(), self.raw_len)?;
+        let raw_usize = self.codec.check_lengths(self.mode, self.stored.len().widen_to::<u64>(), self.raw_len)?;
         if self.mode == Mode::Submodule {
             return Err(self.submodule_err(self.path));
         }
@@ -918,9 +930,7 @@ impl<'b> FileEntry<'b> {
             }
         };
         if self.mode == Mode::Link {
-            if !link_inside(self.path, bytes.as_slice()) {
-                return Err(PackRefused::LinkOut { path: Cut::of(self.path.as_bytes()) });
-            }
+            check_link(self.path, bytes.as_slice(), u16::MAX)?;
             if self.codec == Codec::Raw && Blake3::of(self.stored) != self.blake3 {
                 return Err(PackRefused::Digest);
             }
@@ -975,8 +985,8 @@ impl<'b> PackView<'b> {
             pending = (start.0 + u64::from(row.path_len), start.1 + row.stored_len);
             let entry = view.row_entry(row);
             if entry.codec == Codec::Raw {
-                if entry.mode == Mode::Link && !link_inside(entry.path, entry.stored) {
-                    return Err(PackRefused::LinkOut { path: Cut::of(entry.path.as_bytes()) });
+                if entry.mode == Mode::Link {
+                    check_link(entry.path, entry.stored, u16::MAX)?;
                 }
                 if Blake3::of(entry.stored) != entry.blake3 {
                     return Err(PackRefused::Digest);
@@ -1101,7 +1111,7 @@ impl<'b> PackView<'b> {
             paths_left = paths_left.checked_sub(u64::from(row.path_len)).ok_or(form("excess path bytes"))?;
             data_left = data_left.checked_sub(row.stored_len).ok_or(form("excess stored bytes"))?;
             self.raw_total = self.raw_total.checked_add(row.raw_len).ok_or(form("raw lengths overflow"))?;
-            codec.check_lengths(row.stored_len, row.raw_len)?;
+            codec.check_lengths(row.mode, row.stored_len, row.raw_len)?;
             if row.mode == Mode::Submodule && (codec != Codec::Raw || row.raw_len != 20) {
                 return Err(form("a submodule row must be 20 raw bytes"));
             }
@@ -1490,12 +1500,31 @@ mod bl_source_tests {
     #[test]
     fn builder_rejects_parent_steps_after_links_and_drive_targets() {
         let alloc = blaze_own::testing::heap().alloc();
-        for target in ["redirect/../x", "../C:x", "../../x"] {
+        for target in ["redirect/../x", "../C:x", "../../x", "../.Git/config", "x\ny", ""] {
             let mut builder = Builder::new(Kind::Tree, [0; 32], SMALL, 0, alloc).expect("builder");
             builder.file("d/redirect", Mode::Link, b"..").expect("root link");
             builder.file("d/l", Mode::Link, target.as_bytes()).expect("second link");
             assert!(matches!(builder.finish(), Err(PackRefused::LinkOut { .. })));
         }
+    }
+
+    #[test]
+    fn link_limits_cover_written_and_resolved_targets() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let limits = Limits { most_path: 5, ..SMALL };
+        let mut builder = Builder::new(Kind::Tree, [0; 32], limits, 0, alloc).expect("builder");
+        assert!(matches!(builder.begin("l", Mode::Link, 6), Err(PackRefused::PathOver { most: 5 })));
+        builder.file("pkg/l", Mode::Link, b"xx").expect("target fits alone");
+        assert!(matches!(builder.finish(), Err(PackRefused::PathOver { most: 5 })));
+        let mut builder = Builder::new(Kind::Tree, [0; 32], limits, 0, alloc).expect("builder");
+        builder.file("pkg/l", Mode::Link, b"../xx").expect("parent removed");
+        builder.file("pkg/m", Mode::Link, b"x").expect("exact limit");
+        let bytes = builder.finish().expect("targets fit");
+        let view = PackView::open(&bytes).expect("reader agrees");
+        let mut entry = view.entry(0);
+        entry.codec = super::Codec::Zstd;
+        entry.raw_len = u64::from(u16::MAX) + 1;
+        assert!(matches!(entry.read_in(alloc), Err(PackRefused::PathOver { most: u16::MAX })));
     }
 
     #[test]

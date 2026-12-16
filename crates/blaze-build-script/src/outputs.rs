@@ -91,11 +91,12 @@ use crate::instr::{self, Instr, Line, LinkTo, Malformed, OutputError, OutputLimi
 
 /// The record's layout word: `bzbsout` and the layout's number. `bzbsout5` added the stored
 /// files, `bzbsout6` the C inputs, `bzbsout7` the process trees' folder and environment
-/// ([`CTree`]), `bzbsout8` the control-byte note and stricter directive parsing.
+/// ([`CTree`]), `bzbsout8` the control-byte note and stricter directive parsing, and
+/// `bzbsout9` rejects backslashes, CR, LF and drive-qualified components in output names.
 /// Earlier records have another layout ([`RecordError::Layout`]) and the run key
 /// holds this word (`key.rs`), so an old home's records are never found and are made again
 /// (rule 26).
-pub const LAYOUT: u64 = u64::from_le_bytes(*b"bzbsout8");
+pub const LAYOUT: u64 = u64::from_le_bytes(*b"bzbsout9");
 
 /// The domain of [`snap_digest`].
 pub const SNAP_DOMAIN: &str = "blaze build-script c input 1";
@@ -107,7 +108,9 @@ pub fn snap_digest(bytes: &[u8]) -> [u8; 32] {
 
 /// File and snapshot names share one spelling relative to OUT_DIR.
 pub(crate) fn valid_output_name(name: &str) -> bool {
-    !name.contains('\0') && !name.split('/').any(|part| matches!(part, "" | "." | ".."))
+    blaze_expand::is_root_relative(name)
+        && !name.contains(['\0', '\r', '\n'])
+        && !name.split('/').any(|part| matches!(part.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic()))
 }
 
 /// One deferred request: its argv joined by NUL, and the `OUT_DIR` state it saw.
