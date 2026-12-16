@@ -840,6 +840,9 @@ where
     F: FnMut(usize) -> Option<&'a str>,
 {
     let n = files.len();
+    if u32::try_from(n).is_err() {
+        return None;
+    }
     if n == 0 {
         let empty = LazyModuleGraph::build(&[], &[], &[], &[], frame);
         return Some(empty.solve(demand, frame));
@@ -863,13 +866,13 @@ where
     }
 
     let mut root_count = 0;
-    let mut root_names = 0;
-    let mut child_count = 0;
+    let mut root_names = 0usize;
+    let mut child_count = 0usize;
     for file in files {
-        child_count += file.child_files.len();
+        child_count = child_count.checked_add(file.child_files.len())?;
         if file.is_crate_root {
             root_count += 1;
-            root_names += 1 + file.crate_aliases.len();
+            root_names = root_names.checked_add(1)?.checked_add(file.crate_aliases.len())?;
         }
     }
 
@@ -972,15 +975,25 @@ where
                 | ItemDetail::Const { body_holds_items: true }
                 | ItemDetail::Static { body_holds_items: true }
                 | ItemDetail::MacroRules { exported: true }
+                | ItemDetail::Error
+                | ItemDetail::Unhandled { .. }
                 | ItemDetail::MacroCall { .. } => {
-                    // Body-nested `impl`/`#[no_mangle]`, exported `macro_rules!`, or item-position
-                    // macro calls can hoist symbols/impls and must always stay pulled.
+                    // Keep possible hoisted symbols and impls, including items the
+                    // outline could not classify (for example, global assembly).
                     has_soundness_root = true;
                 }
                 ItemDetail::Const { body_holds_items: false } if item.name.is_none() => {
                     has_soundness_root = true;
                 }
-                _ => {}
+                ItemDetail::Struct | ItemDetail::Enum | ItemDetail::Union
+                | ItemDetail::Trait | ItemDetail::TraitAlias | ItemDetail::TypeAlias
+                | ItemDetail::Fn { body_holds_items: false }
+                | ItemDetail::Const { body_holds_items: false }
+                | ItemDetail::Static { body_holds_items: false }
+                | ItemDetail::MacroRules { exported: false }
+                | ItemDetail::Mod { .. } | ItemDetail::Use { .. }
+                | ItemDetail::ExternCrate { .. } | ItemDetail::ExternBlock { .. }
+                | ItemDetail::MacroDef | ItemDetail::Variant { .. } | ItemDetail::Field { .. } => {}
             }
             if !has_soundness_root {
                 for attr in f.view.attrs(&item) {
@@ -1008,10 +1021,8 @@ where
                 let item = entry.item;
                 if needs_attr_check {
                     for attr in f.view.attrs(&item) {
-                        if !attr.inner
-                            && !matches!(attr.kind, AttrKind::Doc | AttrKind::Cfg)
-                            && item.checked_in_file(attr.range).and_then(|r| r.get(text))
-                                .is_some_and(|slice| attr_requires_eager_pull(slice, frame))
+                        if !attr.inner && !matches!(attr.kind, AttrKind::Doc | AttrKind::Cfg)
+                            && attr_requires_eager_pull(item.checked_in_file(attr.range)?.get(text)?, frame)
                         {
                             has_soundness_root = true;
                             break;
@@ -1069,6 +1080,7 @@ where
 
     let mut q_head = 0usize;
     let mut g_head = 0usize;
+    let mut child_scan_len = 0usize;
     let mut reexport_scan_len = 0usize;
     let mut mentions_dirty = true;
 
@@ -1099,18 +1111,22 @@ where
                 match item.detail {
                     ItemDetail::Mod { inline: false, path: path_attr } => {
                         let mod_name = strip_raw_prefix(entry.name);
-                        let explicit_path = path_attr
-                            .and_then(|r| item.checked_in_file(r))
-                            .and_then(|r| r.get(text))
-                            .and_then(strip_string_literal_quotes);
-                        let is_macro_use = f.view.attrs(&item).any(|attr| {
-                            !attr.inner
-                                && !matches!(attr.kind, AttrKind::Doc | AttrKind::Cfg)
-                                && item
-                                    .checked_in_file(attr.range)
-                                    .and_then(|r| r.get(text))
-                                    .is_some_and(|s| attr_is_macro_use(s, frame))
-                        });
+                        let explicit_path = match path_attr {
+                            Some(r) => {
+                                let literal = item.checked_in_file(r)?.get(text)?;
+                                Some(strip_string_literal_quotes(literal)?)
+                            }
+                            None => None,
+                        };
+                        let mut is_macro_use = false;
+                        for attr in f.view.attrs(&item) {
+                            if !attr.inner && !matches!(attr.kind, AttrKind::Doc | AttrKind::Cfg)
+                                && attr_is_macro_use(item.checked_in_file(attr.range)?.get(text)?, frame)
+                            {
+                                is_macro_use = true;
+                                break;
+                            }
+                        }
                         let mut matched_any = false;
                         for (ci, &child_name) in f.child_files.iter().enumerate() {
                             let Ok(pos) = by_file_name.binary_search_by_key(&child_name, |&(nm, _)| nm)
@@ -1168,10 +1184,7 @@ where
                     ItemDetail::ExternCrate { rename } => {
                         let ext_name = strip_raw_prefix(entry.name);
                         let alias_name = match rename {
-                            Rename::To(r) => item
-                                .checked_in_file(r)
-                                .and_then(|rng| rng.get(text))
-                                .map(strip_raw_prefix),
+                            Rename::To(r) => Some(strip_raw_prefix(item.checked_in_file(r)?.get(text)?)),
                             Rename::Same | Rename::Underscore => None,
                         };
                         let roots = range_in_sorted_by_key(crate_roots_by_name.as_slice(), ext_name);
@@ -1187,7 +1200,14 @@ where
                             }
                         }
                     }
-                    _ => {}
+                    ItemDetail::Mod { inline: true, .. }
+                    | ItemDetail::Fn { .. } | ItemDetail::Struct | ItemDetail::Enum
+                    | ItemDetail::Union | ItemDetail::Trait | ItemDetail::TraitAlias
+                    | ItemDetail::Impl | ItemDetail::Const { .. } | ItemDetail::Static { .. }
+                    | ItemDetail::TypeAlias | ItemDetail::Use { .. } | ItemDetail::ExternBlock { .. }
+                    | ItemDetail::MacroRules { .. } | ItemDetail::MacroDef | ItemDetail::MacroCall { .. }
+                    | ItemDetail::Variant { .. } | ItemDetail::Field { .. }
+                    | ItemDetail::Error | ItemDetail::Unhandled { .. } => {}
                 }
             }
 
@@ -1201,7 +1221,8 @@ where
             // Pass B: inspect `use` statements, macro calls, and item bodies/signatures.
             for entry in f.view.items() {
                 let item = entry.item;
-                if let Some(use_slice) = item.range.get(text).filter(|_| matches!(item.detail, ItemDetail::Use { .. })) {
+                if matches!(item.detail, ItemDetail::Use { .. }) {
+                    let use_slice = item.range.get(text)?;
                     let is_reexport = !matches!(item.visibility, WrittenVis::Private);
                     let mut use_paths: Vec<UsePathRef<'a, 'f>, &'f Frame> = Vec::new_in(frame);
                     parse_use_paths(use_slice, &mut use_paths, frame);
@@ -1268,7 +1289,7 @@ where
                                     let children = range_in_sorted_by_key(local_mod_map.as_slice(), target_mod);
                                     let roots = range_in_sorted_by_key(crate_roots_by_name.as_slice(), target_mod);
                                     let aliases = range_in_sorted_by_key(local_crate_aliases.as_slice(), target_mod);
-                                    reexports.reserve(children.len() + aliases.len() + roots.len());
+                                    reexports.reserve(children.len().checked_add(aliases.len())?.checked_add(roots.len())?);
                                     for &(_, target) in children.iter().chain(aliases.iter()).chain(roots.iter()) {
                                         reexports.push((idx, exported, Some(target), seg_slice));
                                     }
@@ -1339,7 +1360,8 @@ where
                     ItemDetail::Mod { inline: false, .. } | ItemDetail::Use { .. }
                 );
                 let scan_top = scan_item && item.parent.is_none();
-                if let Some(slice) = item.range.get(text).filter(|_| scan_top) {
+                if scan_top {
+                    let slice = item.range.get(text)?;
                     ident_scratch.clear();
                     macro_call_scratch.clear();
                     scan_idents_and_macros_in_slice(
@@ -1460,10 +1482,12 @@ where
         }
 
         // Resolve mentioned identifiers against declared child modules & lazy re-exports.
-        if mentions_dirty || reexport_scan_len != reexports.len() {
-            mentions_dirty = false;
-            reexport_scan_len = reexports.len();
-            for &(owner_idx, mod_ident, child_idx) in declared_children.iter() {
+        // Earlier files may already have mentioned a newly declared child.
+        // With no new names, visit only declarations added since the last pass.
+        if mentions_dirty || child_scan_len != declared_children.len() {
+            let start = if mentions_dirty { 0 } else { child_scan_len };
+            child_scan_len = declared_children.len();
+            for &(owner_idx, mod_ident, child_idx) in &declared_children[start..] {
                 if mentioned_idents.contains(mod_ident) {
                     push_edge(owner_idx, child_idx, EdgeKind::ExplicitUse, &mut mod_edges);
                     if !pulled[child_idx] {
@@ -1472,6 +1496,10 @@ where
                     }
                 }
             }
+        }
+        if mentions_dirty || reexport_scan_len != reexports.len() {
+            mentions_dirty = false;
+            reexport_scan_len = reexports.len();
             for &(owner_idx, exported_ident, target_idx, segs) in reexports.iter() {
                 if mentioned_idents.contains(exported_ident) {
                     if let Some(target_idx) = target_idx {
@@ -1492,6 +1520,9 @@ where
     }
 
     // Solve the unified CSR `LazyModuleGraph` to produce the canonical `DemandPlan`!
+    if u32::try_from(mod_edges.len()).is_err() {
+        return None;
+    }
     let graph = LazyModuleGraph::build(specs.as_slice(), &[], mod_edges.as_slice(), &[], frame);
     Some(graph.solve(DemandMode::ReachableFromEntry, frame))
 }
@@ -2250,7 +2281,16 @@ fn strip_raw_prefix(word: &str) -> &str {
 #[inline]
 fn strip_string_literal_quotes(lit: &str) -> Option<&str> {
     let trimmed = lit.trim();
-    trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+    if let Some(raw) = trimmed.strip_prefix('r') {
+        let (hashes, body) = raw.split_once('"')?;
+        if !hashes.bytes().all(|b| b == b'#') {
+            return None;
+        }
+        return body.strip_suffix(hashes)?.strip_suffix('"');
+    }
+    // An escaped spelling cannot be compared directly with a filesystem path.
+    let body = trimmed.strip_prefix('"')?.strip_suffix('"')?;
+    (!body.contains('\\')).then_some(body)
 }
 
 #[inline]
@@ -2382,7 +2422,10 @@ fn attr_is_macro_use(attr_text: &str, frame: &Frame) -> bool {
     matches!(inner.first(), Some(&(TokenKind::Ident, "macro_use")))
 }
 
-fn meta_list_requires_eager_pull(tokens: &[(TokenKind, &str)]) -> bool {
+fn meta_list_requires_eager_pull(tokens: &[(TokenKind, &str)], remaining: u8) -> bool {
+    use TokenKind::*;
+    // Deeply nested attribute wrappers cannot establish that a file is safe to skip.
+    let Some(next) = remaining.checked_sub(1) else { return true };
     let mut start = 0usize;
     let mut depth = 0u32;
     let mut idx = 0usize;
@@ -2400,11 +2443,16 @@ fn meta_list_requires_eager_pull(tokens: &[(TokenKind, &str)]) -> bool {
                     false
                 }
                 TokenKind::Comma if depth == 0 => true,
-                _ => false,
+                LineComment { .. } | BlockComment { .. } | Whitespace | Frontmatter { .. } | Ident
+                    | InvalidIdent | RawIdent | ForcedKeywordIdent | UnknownPrefix
+                    | UnknownPrefixLifetime | RawLifetime | GuardedStrPrefix | Literal { .. }
+                    | Lifetime { .. } | Semi | Comma | Dot | At | Pound | Tilde | Question | Colon
+                    | Dollar | Eq | Bang | Lt | Gt | Minus | And | Or | Plus | Star | Slash | Caret
+                    | Percent | Unknown | Eof => false,
             }
         };
         if at_split {
-            if meta_item_requires_eager_pull(&tokens[start..idx]) {
+            if meta_item_requires_eager_pull(&tokens[start..idx], next) {
                 return true;
             }
             start = idx.saturating_add(1);
@@ -2415,6 +2463,7 @@ fn meta_list_requires_eager_pull(tokens: &[(TokenKind, &str)]) -> bool {
 }
 
 fn paren_body<'a>(item: &'a [(TokenKind, &'a str)], open_pos: usize) -> Option<&'a [(TokenKind, &'a str)]> {
+    use TokenKind::*;
     if !matches!(item.get(open_pos), Some((TokenKind::OpenParen, _))) {
         return None;
     }
@@ -2432,11 +2481,15 @@ fn paren_body<'a>(item: &'a [(TokenKind, &'a str)], open_pos: usize) -> Option<&
                     return Some(&item[inner_start..scan]);
                 }
             }
-            _ => {}
+            LineComment { .. } | BlockComment { .. } | Whitespace | Frontmatter { .. } | Ident
+                | InvalidIdent | RawIdent | ForcedKeywordIdent | UnknownPrefix | UnknownPrefixLifetime
+                | RawLifetime | GuardedStrPrefix | Literal { .. } | Lifetime { .. } | Semi | Comma
+                | Dot | At | Pound | Tilde | Question | Colon | Dollar | Eq | Bang | Lt | Gt | Minus
+                | And | Or | Plus | Star | Slash | Caret | Percent | Unknown | Eof => {}
         }
         scan = scan.saturating_add(1);
     }
-    Some(&item[inner_start..])
+    None
 }
 
 /// Fail-closed attribute check on unpulled files: returns `true` for ANY soundness root
@@ -2444,7 +2497,8 @@ fn paren_body<'a>(item: &'a [(TokenKind, &'a str)], open_pos: usize) -> Option<&
 /// `#[panic_handler]`, `#[alloc_error_handler]`, `#[lang]`, `#[start]`, `#[ctor]`, `#[dtor]`,
 /// `#[macro_export]`), ANY custom/proc-macro attribute (`#[my_attr]`, `#[tokio::main]`), ANY
 /// non-builtin `#[derive(CustomDerive)]`, or `cfg_attr` / `unsafe(...)` wrapping any of them!
-fn meta_item_requires_eager_pull(item: &[(TokenKind, &str)]) -> bool {
+fn meta_item_requires_eager_pull(item: &[(TokenKind, &str)], remaining: u8) -> bool {
+    use TokenKind::*;
     if item.is_empty() {
         return false;
     }
@@ -2463,7 +2517,12 @@ fn meta_item_requires_eager_pull(item: &[(TokenKind, &str)]) -> bool {
                 }
                 pos = pos.saturating_add(1);
             }
-            _ => break,
+            (LineComment { .. } | BlockComment { .. } | Whitespace | Frontmatter { .. } | InvalidIdent
+                | ForcedKeywordIdent | UnknownPrefix | UnknownPrefixLifetime | RawLifetime
+                | GuardedStrPrefix | Literal { .. } | Lifetime { .. } | Semi | Comma | Dot | OpenParen
+                | CloseParen | OpenBrace | CloseBrace | OpenBracket | CloseBracket | At | Pound
+                | Tilde | Question | Dollar | Eq | Bang | Lt | Gt | Minus | And | Or | Plus | Star
+                | Slash | Caret | Percent | Unknown | Eof, _) => break,
         }
     }
     let Some(seg) = last_seg else {
@@ -2505,7 +2564,7 @@ fn meta_item_requires_eager_pull(item: &[(TokenKind, &str)]) -> bool {
         let Some(inner) = paren_body(item, pos) else {
             return true;
         };
-        return meta_list_requires_eager_pull(inner);
+        return meta_list_requires_eager_pull(inner, remaining);
     }
     if !multi_seg && seg == "cfg_attr" {
         let Some(inner) = paren_body(item, pos) else {
@@ -2521,9 +2580,14 @@ fn meta_item_requires_eager_pull(item: &[(TokenKind, &str)]) -> bool {
                     pdepth = pdepth.saturating_sub(1);
                 }
                 TokenKind::Comma if pdepth == 0 => {
-                    return meta_list_requires_eager_pull(&inner[at.saturating_add(1)..]);
+                    return meta_list_requires_eager_pull(&inner[at.saturating_add(1)..], remaining);
                 }
-                _ => {}
+                LineComment { .. } | BlockComment { .. } | Whitespace | Frontmatter { .. } | Ident
+                    | InvalidIdent | RawIdent | ForcedKeywordIdent | UnknownPrefix
+                    | UnknownPrefixLifetime | RawLifetime | GuardedStrPrefix | Literal { .. }
+                    | Lifetime { .. } | Semi | Comma | Dot | At | Pound | Tilde | Question | Colon
+                    | Dollar | Eq | Bang | Lt | Gt | Minus | And | Or | Plus | Star | Slash | Caret
+                    | Percent | Unknown | Eof => {}
             }
         }
         return true;
@@ -2536,7 +2600,7 @@ fn meta_item_requires_eager_pull(item: &[(TokenKind, &str)]) -> bool {
 pub fn attr_requires_eager_pull(attr_text: &str, frame: &Frame) -> bool {
     let tokens = tokenize_non_ws(attr_text, frame);
     let inner = attr_inner_tokens(tokens.as_slice());
-    meta_list_requires_eager_pull(inner)
+    meta_list_requires_eager_pull(inner, 64)
 }
 
 /// Returns `true` when an `impl` header is NOT unambiguously an impl whose head `SelfTy`
@@ -2546,6 +2610,7 @@ fn impl_header_needs_eager_pull<'a, 'f>(
     local_types: &BTreeSet<&'a str, &'f Frame>,
     frame: &'f Frame,
 ) -> bool {
+    use TokenKind::*;
     let tokens = tokenize_non_ws(sig, frame);
     let slice = tokens.as_slice();
     let mut idx = 0usize;
@@ -2560,7 +2625,12 @@ fn impl_header_needs_eager_pull<'a, 'f>(
                 idx = idx.saturating_add(1);
                 break;
             }
-            _ => {}
+            (LineComment { .. } | BlockComment { .. } | Whitespace | Frontmatter { .. } | Ident
+                | InvalidIdent | RawIdent | ForcedKeywordIdent | UnknownPrefix | UnknownPrefixLifetime
+                | RawLifetime | GuardedStrPrefix | Literal { .. } | Lifetime { .. } | Semi | Comma
+                | Dot | OpenParen | CloseParen | OpenBrace | CloseBrace | At | Pound | Tilde
+                | Question | Colon | Dollar | Eq | Bang | Lt | Gt | Minus | And | Or | Plus | Star
+                | Slash | Caret | Percent | Unknown | Eof, _) => {}
         }
         idx = idx.saturating_add(1);
     }
@@ -2612,7 +2682,12 @@ fn impl_header_needs_eager_pull<'a, 'f>(
                         expect_param = false;
                     }
                 }
-                _ => {}
+                (LineComment { .. } | BlockComment { .. } | Whitespace | Frontmatter { .. } | Ident
+                    | InvalidIdent | RawIdent | ForcedKeywordIdent | UnknownPrefix
+                    | UnknownPrefixLifetime | RawLifetime | GuardedStrPrefix | Literal { .. }
+                    | Lifetime { .. } | Semi | Comma | Dot | At | Pound | Tilde | Question | Colon
+                    | Dollar | Eq | Bang | Lt | Gt | Minus | And | Or | Plus | Star | Slash | Caret
+                    | Percent | Unknown | Eof, _) => {}
             }
             idx = idx.saturating_add(1);
         }
@@ -2645,7 +2720,11 @@ fn impl_header_needs_eager_pull<'a, 'f>(
             (TokenKind::Ident, "for") if depth == 0 && for_at.is_none() => {
                 for_at = Some(at);
             }
-            _ => {}
+            (LineComment { .. } | BlockComment { .. } | Whitespace | Frontmatter { .. } | Ident
+                | InvalidIdent | RawIdent | ForcedKeywordIdent | UnknownPrefix | UnknownPrefixLifetime
+                | RawLifetime | GuardedStrPrefix | Literal { .. } | Lifetime { .. } | Semi | Comma
+                | Dot | At | Pound | Tilde | Question | Colon | Dollar | Eq | Bang | Gt | Minus | And
+                | Or | Plus | Star | Slash | Caret | Percent | Unknown | Eof, _) => {}
         }
     }
     if depth != 0 {
@@ -2686,6 +2765,7 @@ fn parse_use_paths<'a, 'f>(
     out: &mut Vec<UsePathRef<'a, 'f>, &'f Frame>,
     frame: &'f Frame,
 ) {
+    use TokenKind::*;
     let tokens = tokenize_non_ws(use_slice, frame);
     let slice = tokens.as_slice();
     let Some(use_pos) = slice.iter().position(|&(k, w)| k == TokenKind::Ident && w == "use") else {
@@ -2792,7 +2872,11 @@ fn parse_use_paths<'a, 'f>(
                 }
                 break;
             }
-            _ => {}
+            LineComment { .. } | BlockComment { .. } | Whitespace | Frontmatter { .. } | InvalidIdent
+                | ForcedKeywordIdent | UnknownPrefix | UnknownPrefixLifetime | RawLifetime
+                | GuardedStrPrefix | Literal { .. } | Lifetime { .. } | Dot | OpenParen | CloseParen
+                | OpenBracket | CloseBracket | At | Pound | Tilde | Question | Colon | Dollar | Eq
+                | Bang | Lt | Gt | Minus | And | Or | Plus | Slash | Caret | Percent | Unknown | Eof => {}
         }
     }
 }
@@ -2802,6 +2886,7 @@ fn scan_idents_and_macros_in_slice<'a, 'f>(
     idents_out: &mut Vec<&'a str, &'f Frame>,
     macros_out: &mut Vec<&'a str, &'f Frame>,
 ) {
+    use TokenKind::*;
     let mut pos = 0usize;
     let mut last_ident: Option<&'a str> = None;
     for tok in tokenize(slice, FrontmatterAllowed::No, Cpu::BASELINE) {
@@ -2836,7 +2921,12 @@ fn scan_idents_and_macros_in_slice<'a, 'f>(
                     macros_out.push(mac);
                 }
             }
-            _ => {
+            Frontmatter { .. } | InvalidIdent | ForcedKeywordIdent | UnknownPrefix
+                | UnknownPrefixLifetime | RawLifetime | GuardedStrPrefix | Literal { .. }
+                | Lifetime { .. } | Semi | Comma | Dot | OpenParen | CloseParen | OpenBrace
+                | CloseBrace | OpenBracket | CloseBracket | At | Pound | Tilde | Question | Colon
+                | Dollar | Eq | Lt | Gt | Minus | And | Or | Plus | Star | Slash | Caret | Percent
+                | Unknown | Eof => {
                 last_ident = None;
             }
         }

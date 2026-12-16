@@ -7,6 +7,7 @@
 //! The file's ZIR columns grow with the caller's allocator capability and store no allocator.
 //! Scratch storage is guarded so parser recovery and unwinding release each column.
 #![no_std]
+#![forbid(unsafe_code)]
 #![feature(allocator_api, register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 #![blaze::sans_io]

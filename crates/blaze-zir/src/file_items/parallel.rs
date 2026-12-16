@@ -1,9 +1,10 @@
-use blaze_own::{Alloc, cap::Vec};
-use blaze_surface::{Edition, Range};
+use blaze_ids::ContentId;
+use blaze_own::{Alloc, SharedAlloc, cap::Vec};
+use blaze_surface::{Attr, AttrSpan, Edition, Item, ItemFlags, ItemIndex, Range, SyntaxError};
 
 use super::{Assembled, Bodies, ByTokens, Extensions, Outline, OutlineScratch, SideBySide, walk};
-use crate::parallel::{OutlinePar, SharedResult};
-use crate::scratch::{Guarded, guard};
+use crate::parallel::OutlinePar;
+use crate::scratch::{Guarded, SharedVec, guard, vector};
 use crate::{parser_edition, skip_options, split_top_level_par_with};
 
 /// [`super::outline_with_extensions`] using the caller's scoped parallel driver.
@@ -44,9 +45,63 @@ pub fn outline_parallel_with_ranges<'a>(
     (outline, ranges)
 }
 
+/// Scratch rows have no topology. Guard each column as soon as it is
+/// copied so an allocation failure in a later column releases earlier ones.
+struct SharedRows<'a> {
+    items: SharedVec<'a, Item>,
+    attrs: SharedVec<'a, Attr>,
+    file_attrs: AttrSpan,
+    errors: SharedVec<'a, SyntaxError>,
+    messages: SharedVec<'a, u8>,
+    keys: SharedVec<'a, (ItemIndex, ContentId)>,
+    names: SharedVec<'a, ContentId>,
+    file_names: ContentId,
+    own_flags: ItemFlags,
+    flags: ItemFlags,
+    extensions: Extensions,
+    verification: parser::VerificationEnabled,
+}
+
+impl<'a> SharedRows<'a> {
+    fn copy_from(out: &Outline<'_>, shared: SharedAlloc<'a>) -> Self {
+        Self {
+            items: SharedVec::copy_from(&out.items, shared),
+            attrs: SharedVec::copy_from(&out.attrs, shared),
+            file_attrs: out.file_attrs,
+            errors: SharedVec::copy_from(&out.errors, shared),
+            messages: SharedVec::copy_from(&out.messages, shared),
+            keys: SharedVec::copy_from(&out.keys, shared),
+            names: SharedVec::copy_from(&out.names, shared),
+            file_names: out.file_names,
+            own_flags: out.own_flags,
+            flags: out.flags,
+            extensions: out.extensions,
+            verification: out.verification,
+        }
+    }
+
+    fn into_outline(self) -> Outline<'a> {
+        Outline {
+            items: self.items.into_local(),
+            topology: None,
+            attrs: self.attrs.into_local(),
+            file_attrs: self.file_attrs,
+            errors: self.errors.into_local(),
+            messages: self.messages.into_local(),
+            keys: self.keys.into_local(),
+            names: self.names.into_local(),
+            file_names: self.file_names,
+            own_flags: self.own_flags,
+            flags: self.flags,
+            extensions: self.extensions,
+            verification: self.verification,
+        }
+    }
+}
+
 struct Job<'r, 'a> {
     ranges: &'r [Range],
-    outlines: Option<SharedResult<Guarded<'a, Vec<Outline<'a>>>>>,
+    rows: &'r mut [Option<SharedRows<'a>>],
 }
 
 /// Divide contiguous parts near the remaining byte budget per job. Cap any one
@@ -54,6 +109,7 @@ struct Job<'r, 'a> {
 /// should not starve the surrounding items of workers.
 fn batches<'r, 'a>(
     mut ranges: &'r [Range],
+    mut rows: &'r mut [Option<SharedRows<'a>>],
     len: usize,
     count: usize,
 ) -> Guarded<'a, Vec<Job<'r, 'a>>> using alloc: Alloc<'a> {
@@ -75,7 +131,9 @@ fn batches<'r, 'a>(
             end += 1;
         }
         let (batch, rest) = ranges.split_at(end);
-        jobs.push(Job { ranges: batch, outlines: None });
+        let (slots, tail) = rows.split_at_mut(end);
+        jobs.push(Job { ranges: batch, rows: slots });
+        rows = tail;
         ranges = rest;
         remaining -= bytes;
     }
@@ -112,16 +170,16 @@ fn try_outline_parts<'a>(
     ranges: &[Range],
 ) -> Option<Outline<'a>> using alloc: Alloc<'a> {
     let shared = par.shared_alloc();
-    let mut jobs = with alloc = shared.local() { batches(ranges, text.len(), count) };
+    let mut rows = vector::<Option<SharedRows<'_>>>(shared.local());
+    let mut jobs = with alloc = shared.local() {
+        rows.extend_from_iter(ranges.iter().map(|_| None));
+        batches(ranges, rows.as_mut_slice(), text.len(), count)
+    };
     let edition = parser_edition(edition);
     let verification = crate::detect_verification_enabled(text);
     par.for_each_mut(jobs.as_mut_slice(), |job, scratch| {
         let mut scratch = OutlineScratch::new_in(scratch);
-        let output = shared.local();
-        let mut outlines = with alloc = output {
-            guard(Vec::<Outline<'_>>::with_capacity(job.ranges.len()), output)
-        };
-        for &range in job.ranges {
+        for (&range, slot) in job.ranges.iter().zip(job.rows.iter_mut()) {
             let bytes = range.to_usize();
             let first = bytes.start == 0;
             let last = bytes.end == text.len();
@@ -151,22 +209,23 @@ fn try_outline_parts<'a>(
             {
                 return;
             }
-            with alloc = output {
-                outlines.push(out.copy_rows());
-            }
+            *slot = Some(SharedRows::copy_from(out, shared));
         }
-        // SAFETY: the vector, its guarded rows and all cleanup grants use the
-        // shared allocator. No worker scratch storage crosses the join.
-        job.outlines = Some(unsafe { SharedResult::new(outlines) });
     });
-
-    if jobs.iter().any(|job| job.outlines.is_none()) {
+    drop(jobs);
+    if rows.iter().any(Option::is_none) {
         return None;
     }
-    let parts = jobs.iter().flat_map(|job| {
-        let outlines = job.outlines.as_ref().expect("all batches completed").get();
-        job.ranges.iter().zip(outlines.iter()).map(|(range, out)| (range.start, out))
-    });
+    let mut outlines = vector::<Outline<'_>>(shared.local());
+    with alloc = shared.local() {
+        outlines.reserve_exact(rows.len());
+        for slot in rows.iter_mut() {
+            let part = blaze_own::take_option(slot).expect("all parts completed");
+            outlines.push(part.into_outline());
+        }
+    }
+    drop(rows);
+    let parts = ranges.iter().zip(outlines.iter()).map(|(range, out)| (range.start, out));
     let assembled = with alloc = shared.local() { Assembled::new(parts) };
     Some(assembled.to_outline())
 }

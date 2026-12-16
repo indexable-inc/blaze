@@ -304,11 +304,14 @@ pub fn strip_shebang(input: &str) -> Option<usize> {
 /// problem with a `RawStr`/`RawByteStr` with a `None` field.
 #[inline]
 pub fn validate_raw_str(input: &str, prefix_len: u32) -> Result<(), RawStrError> {
-    debug_assert!(!input.is_empty());
     let mut cursor = Cursor::new(input, FrontmatterAllowed::No);
-    // Move past the leading `r` or `br`.
+    // blaze: a truncated prefix is a malformed starter, even in debug builds.
+    let mut last = EOF_CHAR;
     for _ in 0..prefix_len {
-        cursor.bump().unwrap();
+        last = cursor.bump().ok_or(RawStrError::InvalidStarter { bad_char: EOF_CHAR })?;
+    }
+    if last != 'r' {
+        return Err(RawStrError::InvalidStarter { bad_char: last });
     }
     cursor.raw_double_quoted_string(prefix_len).map(|_| ())
 }
@@ -338,7 +341,7 @@ fn find_newline_fence(text: &str, dashes: usize) -> Option<usize> {
     while let Some(at) = memchr::memchr(b'\n', &bytes[from..]) {
         let newline = from + at;
         // Too few bytes left after this newline: none after a later one either.
-        let fence = bytes.get(newline + 1..newline + 1 + dashes)?;
+        let fence = bytes[newline + 1..].get(..dashes)?;
         if fence.iter().all(|&b| b == b'-') {
             return Some(newline);
         }
@@ -498,9 +501,11 @@ impl<'a> Cursor<'a> {
         self.chars.as_str().is_empty()
     }
 
-    /// Returns amount of already consumed symbols.
+    /// blaze: reject a token too large for the public byte count instead of
+    /// returning a truncated length that could leave the caller at the same byte.
     pub(crate) fn pos_within_token(&self) -> u32 {
-        (self.len_remaining - self.chars.as_str().len()) as u32
+        u32::try_from(self.len_remaining - self.chars.as_str().len())
+            .expect("lexer token length exceeds u32")
     }
 
     /// Resets the number of bytes consumed to 0.
@@ -1119,11 +1124,9 @@ impl<'a> Cursor<'a> {
     pub fn guarded_double_quoted_string(&mut self) -> Option<GuardedStr> {
         debug_assert!(self.prev() != '#');
 
-        let mut n_start_hashes: u32 = 0;
-        while self.first() == '#' {
-            n_start_hashes += 1;
-            self.bump();
-        }
+        let start_pos = self.pos_within_token();
+        self.eat_while(|c| c == '#');
+        let n_start_hashes = self.pos_within_token() - start_pos;
 
         if self.first() != '"' {
             return None;
@@ -1181,12 +1184,8 @@ impl<'a> Cursor<'a> {
         let mut max_hashes = 0;
 
         // Count opening '#' symbols.
-        let mut eaten = 0;
-        while self.first() == '#' {
-            eaten += 1;
-            self.bump();
-        }
-        let n_start_hashes = eaten;
+        self.eat_while(|c| c == '#');
+        let n_start_hashes = self.pos_within_token() - start_pos;
 
         // Check that string is started.
         match self.bump() {
