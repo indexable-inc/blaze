@@ -315,6 +315,7 @@ struct Struct {
 
 /// Fns and structs by one-segment name; one type table for all their types.
 struct TestWorld {
+    tracking_queries: core::cell::Cell<usize>,
     types: PortableTys<'static>,
     /// What [`Adts::panic`] answers (tests/unwind.rs sets `Unwind`).
     panic: crate::Panic,
@@ -424,6 +425,7 @@ impl TestWorld {
     fn new() -> TestWorld {
         let alloc = blaze_own::testing::heap().alloc();
         TestWorld {
+            tracking_queries: core::cell::Cell::new(0),
             types: PortableTys::new_in(alloc),
             panic: crate::Panic::Abort,
             // The fixture's bodies were written for wrapping arithmetic (the release setting).
@@ -1070,6 +1072,7 @@ impl Adts for TestAdts<'_> {
     }
 
     fn track_caller(&self, instance: Instance, _: &mut PortableTys<'_>) -> Result<Option<bool>, BuildError> {
+        self.world.tracking_queries.set(self.world.tracking_queries.get() + 1);
         let item = instance.item;
         Ok(self.world.fns.0.iter().any(|f| f.key == item).then(|| self.world.tracked.0.contains(&item)))
     }
@@ -1868,6 +1871,8 @@ fn two_calls_of_one_instance_share_one_ref() {
     let u8_ = g.intern(U8).expect("a type interns");
     let args = g.intern_list(&[u8_]).expect("a list interns");
     assert_eq!(built.refs.as_slice(), &[Instance { item: PICK, args }]);
+    // One query for the entry and one for pick::<u8>, shared by both calls.
+    assert_eq!(w.tracking_queries.get(), 2);
 }
 
 /// One random arithmetic tree over suffixed literals of one type, built in postfix order.

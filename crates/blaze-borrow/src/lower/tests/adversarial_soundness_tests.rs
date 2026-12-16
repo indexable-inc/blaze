@@ -780,6 +780,7 @@ fn adversarial_linear_drops_overwrites_generic_sink_forget_and_fn_closure_reject
         }
         let base = b.local(pair);
         let first = b.field_expr(base, "0");
+        b.exprs[first.ix()] = blaze_typeck::Expr::TupleField { base, index: 0 };
         let sink = b.path(&["consume_tok"]);
         let call = b.call(sink, &[first]);
         let end = if consume {

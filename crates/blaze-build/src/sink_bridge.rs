@@ -829,7 +829,7 @@ mod tests {
 
     #[test]
     fn cycle_scan_releases_scratch_and_skips_forward_edges() {
-        let counting = blaze_own::testing::Counting::new(heap());
+        let counting = blaze_own::testing::Counting::new(heap().alloc());
         let erased = blaze_own::Erased::new(&counting);
         let places = [0, 1, 2];
         let edges = [(Block(0), Block(2)), (Block(2), Block(1)), (Block(1), Block(2))];

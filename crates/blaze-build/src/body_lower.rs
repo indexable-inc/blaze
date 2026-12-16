@@ -1708,7 +1708,8 @@ mod contract_assume_tests {
         let mut body = Bb::new();
         let x = body.param("x");
         let zero = body.int_valued(None, 0);
-        let req_expr = body.bin(BinOp::Gt, body.local(x), zero);
+        let req_x = body.local(x);
+        let req_expr = body.bin(BinOp::Gt, req_x, zero);
         let ens_expr = body.bool();
         let ret_expr = body.local(x);
         let root = body.block(&[], Some(ret_expr));

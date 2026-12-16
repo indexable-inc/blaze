@@ -670,6 +670,8 @@ struct LowerCx<'b, 'g, 't, A: Allocator + Copy> {
     local_slots: Vec<(u32, Local), A>,
     refs: Vec<Instance, A>,
     ref_slots: crate::instance::IndexSlots<A>,
+    // Indexed by the full ground instance, not by the per-call AIR callee row.
+    ref_tracks_caller: Vec<Option<bool>, A>,
     statics: Vec<ItemKey, A>,
     static_slots: crate::instance::IndexSlots<A>,
     thread_locals: Vec<ItemKey, A>,
@@ -774,6 +776,7 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
             local_slots: Vec::new_in(alloc),
             refs: Vec::new_in(alloc),
             ref_slots: crate::instance::IndexSlots::new_in(alloc),
+            ref_tracks_caller: Vec::new_in(alloc),
             statics: Vec::new_in(alloc),
             static_slots: crate::instance::IndexSlots::new_in(alloc),
             thread_locals: Vec::new_in(alloc),
@@ -1051,10 +1054,25 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
         }
         let reference = self.refs.len();
         self.refs.push(instance);
+        self.ref_tracks_caller.push(None);
         self.ref_slots.record_push(&self.refs, reference, hash, |&row| {
             crate::instance::hash_instance(row)
         });
         reference as u32
+    }
+
+    // Resolving a trait method can run selection. Share only the ABI bit:
+    // each tracked call still gets its own source location.
+    fn reference_tracks_caller(&mut self, reference: u32) -> Result<bool, BuildError> {
+        let index = reference as usize;
+        if let Some(tracked) = self.ref_tracks_caller[index] {
+            return Ok(tracked);
+        }
+        let caps = self.adts.using_caps(self.refs[index], self.layout_cx.ground)?;
+        if let UsingCapQuery::Known(list) = caps {
+            self.ref_tracks_caller[index] = Some(list.tracks_caller());
+        }
+        Ok(caps.tracks_caller())
     }
 
     fn ground_node(&self, ty: PTy) -> Result<PNode, BuildError> {
@@ -1381,9 +1399,9 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
         let instance = Instance { item, args };
         // The synthesized drop glue calls any tracked destructor with its own
         // definition site. Its own entry signature is always untracked.
-        let tracks_caller = name != "drop_in_place"
-            && self.adts.using_caps(instance, self.layout_cx.ground)?.tracks_caller();
-        Ok(DropTarget { reference: self.reference(instance), conv: Conv::C, tracks_caller })
+        let reference = self.reference(instance);
+        let tracks_caller = name != "drop_in_place" && self.reference_tracks_caller(reference)?;
+        Ok(DropTarget { reference, conv: Conv::C, tracks_caller })
     }
 
     fn air_needs_drop(&mut self, ty: AirTy) -> NeedsDrop {
@@ -1789,12 +1807,16 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
         if self.adts.lang_fn("drop_in_place") == Some(instance.item) {
             return Ok(false);
         }
-        self.adts.using_caps(instance, self.layout_cx.ground)
-            .map(UsingCapQuery::tracks_caller)
-            .map_err(|error| {
-                self.failure = Some(error);
-                StageBError::Witness { callee }
-            })
+        let hash = crate::instance::hash_instance(instance);
+        let tracked = match self.ref_slots.find_by(&self.refs, hash, |&row| row == instance) {
+            Some(index) => self.reference_tracks_caller(index as u32),
+            // Dynamic dispatch uses a vtable slot, with no function reference.
+            None => self.adts.using_caps(instance, self.layout_cx.ground).map(UsingCapQuery::tracks_caller),
+        };
+        tracked.map_err(|error| {
+            self.failure = Some(error);
+            StageBError::Witness { callee }
+        })
     }
 
     fn caller_location_at<B: Allocator + Clone, S: Sink<B>>(
@@ -2615,8 +2637,9 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
                     if abi.c_abi || abi.variadic.is_some() {
                         return Err(BuildError::UnsupportedSig { what: "a non-Rust DropWith implementation" });
                     }
-                    let tracks_caller = self.adts.using_caps(instance, self.layout_cx.ground)?.tracks_caller();
-                    Ok(DropTarget { reference: self.reference(instance), conv: abi.conv, tracks_caller })
+                    let reference = self.reference(instance);
+                    let tracks_caller = self.reference_tracks_caller(reference)?;
+                    Ok(DropTarget { reference, conv: abi.conv, tracks_caller })
                 });
             return target.map_err(|error| {
                 self.failure = Some(error);
@@ -2657,11 +2680,9 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
                     BuildError::Malformed { what: "the shallow Box drop argument table is full" }
                 })?;
                 let instance = Instance { item, args };
-                let tracks_caller =
-                    self.adts.using_caps(instance, self.layout_cx.ground)?.tracks_caller();
-                let target = DropTarget {
-                    reference: self.reference(instance), conv: Conv::C, tracks_caller,
-                };
+                let reference = self.reference(instance);
+                let tracks_caller = self.reference_tracks_caller(reference)?;
+                let target = DropTarget { reference, conv: Conv::C, tracks_caller };
                 self.box_drop_calls.push(BoxDropCall { offset: 0, target });
             }
             let id = self.layouts.of(ground, &mut self.layout_cx).map_err(crate::shims::layout_error)?;

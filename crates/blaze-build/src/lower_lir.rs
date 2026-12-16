@@ -931,6 +931,8 @@ pub trait StageBLowerCx {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StageBStats {
+    #[cfg(test)]
+    pub liveness_edges: usize,
     pub elided_bump_drops: u32,
     pub ssa_promoted_locals: u32,
     pub address_taken_locals: u32,
@@ -1077,6 +1079,7 @@ fn compute_block_liveness(
     view: LoweringView<'_>,
     ssa_locals: &[u32],
     return_local: Option<u32>,
+    _stats: &mut StageBStats,
 ) -> Vec<u64> using alloc: Alloc<'_> {
     const NO_SSA: u32 = u32::MAX;
     let num_blocks = view.blocks.len();
@@ -1334,65 +1337,54 @@ fn compute_block_liveness(
     for b in 0..num_blocks {
         pred_offsets[b + 1] += pred_offsets[b];
     }
-    let mut pred_edges = scratch(Vec::from_elem(0u32, total_edges), alloc);
+    // A normal return defines its destination. An unwind edge from the same
+    // statement carries the old value, so keep the kill on the edge.
+    let mut pred_edges = scratch(Vec::from_elem((0u32, NO_SSA), total_edges), alloc);
     let mut cursor = scratch(Vec::from_slice(&pred_offsets[..num_blocks]), alloc);
     for b in 0..num_blocks {
-        for_each_air_block_succ(view, b, |succ, _| {
+        for_each_air_block_succ(view, b, |succ, is_resume| {
             let succ = succ as usize;
             if succ < num_blocks {
                 let pos = cursor[succ] as usize;
                 cursor[succ] += 1;
-                pred_edges[pos] = b as u32;
+                pred_edges[pos] = (b as u32, if is_resume { resume_kill[b] } else { NO_SSA });
             }
         });
     }
 
+    // Propagate new bits to predecessors. Pulling all successors each time
+    // one changes rescans a wide switch once per arm. Reuse the use sets
+    // as pending deltas: a nonzero word has exactly one worklist entry.
     let mut live_in = Vec::from_slice(use_bits.as_slice());
+    let mut pending = use_bits;
     let mut worklist = scratch(Vec::with_capacity(num_blocks), alloc);
-    let mut in_worklist = scratch(Vec::from_elem(1u8, num_blocks), alloc);
-    let mut scratch_out = scratch(Vec::from_elem(0u64, words), alloc);
-    for b in 0..num_blocks {
-        worklist.push(b as u32);
+    for (index, &bits) in pending.iter().enumerate() {
+        if bits != 0 {
+            worklist.push(index);
+        }
     }
-    while let Some(b_u32) = worklist.pop() {
-        let b = b_u32 as usize;
-        in_worklist[b] = 0;
-        for w in scratch_out.iter_mut() {
-            *w = 0;
+    while let Some(index) = worklist.pop() {
+        let block = index / words;
+        let word = index % words;
+        let delta = core::mem::take(&mut pending[index]);
+        let start = pred_offsets[block] as usize;
+        let end = pred_offsets[block + 1] as usize;
+        #[cfg(test)]
+        {
+            _stats.liveness_edges += end - start;
         }
-        let kill_on_resume = resume_kill[b];
-        for_each_air_block_succ(view, b, |succ, is_resume| {
-            let succ = succ as usize;
-            if succ >= num_blocks {
-                return;
+        for &(pred, kill) in &pred_edges[start..end] {
+            let dest = pred as usize * words + word;
+            let mut added = delta & !(def_bits[dest] | live_in[dest]);
+            if kill != NO_SSA && (kill as usize >> 6) == word {
+                added &= !(1u64 << (kill & 63));
             }
-            let s_base = succ * words;
-            for w in 0..words {
-                let mut bits = live_in[s_base + w];
-                if is_resume && kill_on_resume != NO_SSA && (kill_on_resume as usize >> 6) == w {
-                    bits &= !(1u64 << (kill_on_resume as usize & 63));
+            if added != 0 {
+                live_in[dest] |= added;
+                if pending[dest] == 0 {
+                    worklist.push(dest);
                 }
-                scratch_out[w] |= bits;
-            }
-        });
-        let b_base = b * words;
-        let mut changed = false;
-        for w in 0..words {
-            let next = use_bits[b_base + w] | (scratch_out[w] & !def_bits[b_base + w]);
-            if next != live_in[b_base + w] {
-                live_in[b_base + w] = next;
-                changed = true;
-            }
-        }
-        if changed {
-            let start = pred_offsets[b] as usize;
-            let end = pred_offsets[b + 1] as usize;
-            for &pred in &pred_edges[start..end] {
-                let p = pred as usize;
-                if in_worklist[p] == 0 {
-                    in_worklist[p] = 1;
-                    worklist.push(pred);
-                }
+                pending[dest] |= added;
             }
         }
     }
@@ -2070,7 +2062,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
                     ssa_locals.push(index);
                 }
                 let computed = scratch(
-                    compute_block_liveness(self.view, ssa_locals.as_slice(), liveness_return_local),
+                    compute_block_liveness(self.view, ssa_locals.as_slice(), liveness_return_local, &mut self.stats),
                     alloc,
                 );
                 let mut total_params = 0usize;
@@ -6492,6 +6484,68 @@ mod tests {
     }
 
     #[test]
+    fn decode_stage_b_liveness_work() {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let mut types = PortableTys::new();
+            let int = types.push(PortableTy::I32);
+            let mut body = AirBodyBuilder::new(types);
+            let ret = add_local(&mut body, int, LocalKind::Return);
+            let input = add_local(&mut body, int, LocalKind::Param(0));
+            let temp = add_local(&mut body, int, LocalKind::Temp(0));
+            body.consts.push(ConstDecl { ty: int, kind: ConstKind::Scalar { bits: 1 } });
+            let one = Operand::Const(ConstId(0));
+
+            // Put dispatch last. The return keeps input live through every fallthrough
+            // arm. Rescanning dispatch whenever one arm changes takes quadratic work.
+            const EXIT: u32 = 148;
+            add_statement(&mut body, StmtKind::Goto(AirBlock(EXIT + 1)));
+            end_block(&mut body, 0);
+            for arm in 1..EXIT {
+                body.cases.push(blaze_typeck::typed_body::SwitchCase {
+                    value: u128::from(arm), target: AirBlock(arm),
+                });
+                let start = body.statements.len() as u32;
+                add_statement(&mut body, StmtKind::Assign { dest: temp, value: Value::Use(one) });
+                for rhs in [one, one, one, Operand::Copy(temp)] {
+                    add_statement(&mut body, StmtKind::Assign {
+                        dest: temp,
+                        value: Value::Binary { op: BinOp::Add, lhs: Operand::Copy(temp), rhs },
+                    });
+                }
+                add_statement(&mut body, StmtKind::Goto(AirBlock(arm + 1)));
+                end_block(&mut body, start);
+            }
+            let exit = body.statements.len() as u32;
+            add_statement(&mut body, StmtKind::Assign { dest: ret, value: Value::Use(Operand::Copy(input)) });
+            add_statement(&mut body, StmtKind::Return);
+            end_block(&mut body, exit);
+            let dispatch = body.statements.len() as u32;
+            add_statement(&mut body, StmtKind::SwitchInt {
+                on: Operand::Copy(input),
+                cases: Range { start: 0, end: EXIT - 1 },
+                otherwise: AirBlock(EXIT),
+            });
+            end_block(&mut body, dispatch);
+
+            let body = LinearGuard::new(body.finish(), |b| b.drop_with(alloc));
+            let checked = body.verify().unwrap();
+            let mut facts = DispatchFacts {
+                enum_: None, niche: false, witness: WitnessPlan::Unavailable, captures: &[], coroutine: None,
+            };
+            let lowered = lower_stage_a_to_b(&checked, &mut facts, OPTS).unwrap();
+            let view = lowered.view();
+            assert_eq!(view.blocks(), 150);
+            assert!((1..view.blocks()).all(|i| view.params(Block(i as u32)).len() == 1));
+            // One live word, 296 CFG edges. Allow two visits per edge.
+            // The old successor rescan visited 22,052 edges. Counting work
+            // excludes first-call JIT compilation and host scheduling noise.
+            let edges = lowered.stats().liveness_edges;
+            assert!((1..=4 * EXIT as usize).contains(&edges), "{edges} liveness edge visits");
+        }
+    }
+
+    #[test]
     fn backward_liveness_omits_dead_locals_from_non_entry_block_params() {
         let alloc = blaze_own::testing::heap().alloc();
         with alloc = alloc {
@@ -6837,7 +6891,9 @@ mod tests {
             let body = LinearGuard::new(body.finish(), |b| b.drop_with(alloc));
             let checked = body.verify().unwrap();
             let ssa_locals = [1u32]; // local 1 == `x`
-            let live_in = scratch(compute_block_liveness(checked.as_lowering().view(), &ssa_locals, Some(0)), alloc);
+            let live_in = scratch(compute_block_liveness(
+                checked.as_lowering().view(), &ssa_locals, Some(0), &mut StageBStats::default(),
+            ), alloc);
             // `x` (bit 0) MUST remain live-in to Block 1 because Block 3 reads the pre-call `x`.
             assert_eq!(live_in[1] & 1, 1, "unwinding CallPoly must not kill dest along Unwind::Cleanup edge");
             assert_eq!(live_in[2] & 1, 1);
