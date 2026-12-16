@@ -25,9 +25,10 @@
 //! (`crate::key::HostToolKey`, D71), the OS's build (the host tools' libraries and `/bin/sh`'s
 //! shell are the OS's: its build names them all; D112 interim), each laid source root by its
 //! digest (the package), the runner's form (what it adds to the environment and how it lays
-//! the state) and [`FIXED_ENV`]. The demand is not in it: the tree makes what it makes.
+//! the state), [`FIXED_ENV`] and the link instructions that determine demand. The runner
+//! refuses a demanded non-file or host-bearing log it could otherwise leave out.
 //!
-//! THE RECORD at the key ([`TREE_MAGIC`]): the files the tree made or changed under `OUT_DIR`,
+//! THE RECORD at the key ([`TREE_MAGIC`]): the count left out and the files the tree made or changed under `OUT_DIR`,
 //! each its name, length, mode and SHA-256, sorted by name; their bytes are in the home's file
 //! area. Nothing here reads a clock, a host path or the environment (rule 75).
 
@@ -39,7 +40,7 @@ use blaze_own::Alloc;
 use crate::c_tasks::{Area, CStore, FORM, FileRef, GuestRoot, GuestRoots, LayError, Refused, Toolchain};
 use crate::guarded::{GuardedString, GuardedVec, Scratch};
 use crate::key::HostToolKey;
-use crate::outputs::{CTreeRef, FileMode, OutFileRef, OutputsRef, Snap, StoredFile};
+use crate::outputs::{CTreeRef, FileMode, OutputsRef, Snap, StoredFile};
 
 /// The variables every tree runs with, whatever the script gave, sorted: one language
 /// (`LANG=C`, `LC_ALL=C`), one clock (`SOURCE_DATE_EPOCH=0`, which the run's fixed clock also
@@ -56,7 +57,7 @@ pub const TREE_LINES: usize = 20;
 pub const MOST_TREE_FILES: usize = 1 << 14;
 
 /// A tree record's first bytes.
-pub const TREE_MAGIC: &[u8; 5] = b"BCTR1";
+pub const TREE_MAGIC: &[u8; 5] = b"BCTR2";
 
 /// One recorded tree request: its index, its argv joined by NUL, and its folder and
 /// environment.
@@ -224,11 +225,14 @@ impl core::fmt::Display for TreeError<'_, '_> {
 pub fn tree_job<'a, 'b>(package: &'b str, outputs: &OutputsRef<'b>, roots: &GuestRoots<'_>, trees: &[u32], alloc: Alloc<'a>) -> Result<TreeJob<'a, 'b>, TreeError<'a, 'b>> {
     let mut steps: GuardedVec<'a, TreeStep<'b>> = GuardedVec::with_capacity_in(trees.len(), alloc);
     let mut state: Option<u32> = None;
+    // Both the plan and the validated context table are in spawn order. Consume each
+    // stream once, including any intervening non-tree requests.
+    let mut requests = outputs.c_requests().zip(outputs.c_request_states()).enumerate();
+    let mut contexts = outputs.c_trees();
     for &request in trees {
         let missing = TreeError::NoContext { package, request };
-        let Some(text) = outputs.c_requests().nth(request as usize) else { return Err(missing) };
-        let Some(seen) = outputs.c_request_states().nth(request as usize) else { return Err(missing) };
-        let Some(tree) = outputs.c_tree(request) else { return Err(missing) };
+        let Some((_, (text, seen))) = requests.find(|(at, _)| *at == request as usize) else { return Err(missing) };
+        let Some(tree) = contexts.find(|tree| tree.request == request) else { return Err(missing) };
         match state {
             None => state = Some(seen),
             Some(first) if first != seen => return Err(TreeError::StatesDiffer { package, request, first, seen }),
@@ -247,6 +251,8 @@ pub fn tree_job<'a, 'b>(package: &'b str, outputs: &OutputsRef<'b>, roots: &Gues
 /// file's by the record's own file of its name).
 pub fn state_digest<'b>(outputs: &OutputsRef<'b>, state: u32) -> Result<[u8; 32], LayError<'b>> {
     let entries = outputs.c_state(state).ok_or(LayError::NoState { state })?;
+    // Both streams are sorted by name. Only inline files can supply a final snapshot.
+    let mut finals = outputs.files();
     let mut hasher = Hasher::new(FORM);
     hasher.part(b"tree state");
     for (name, snap) in entries {
@@ -258,12 +264,10 @@ pub fn state_digest<'b>(outputs: &OutputsRef<'b>, state: u32) -> Result<[u8; 32]
             Snap::Held(digest) => {
                 hasher.update(&[1]).update(&digest);
             }
-            Snap::Final => match outputs.file(name) {
-                Some(OutFileRef::Inline(bytes)) => {
-                    hasher.update(&[1]).update(&crate::outputs::snap_digest(bytes));
-                }
-                Some(OutFileRef::Stored(_)) | None => return Err(LayError::Unheld { state, name }),
-            },
+            Snap::Final => {
+                let (_, bytes) = finals.find(|(path, _)| *path == name).ok_or(LayError::Unheld { state, name })?;
+                hasher.update(&[1]).update(&crate::outputs::snap_digest(bytes));
+            }
         }
     }
     Ok(hasher.finish().0)
@@ -275,6 +279,7 @@ pub fn tree_key(job: &TreeJob<'_, '_>, outputs: &OutputsRef<'_>, inputs: &TreeIn
     let mut hasher = Hasher::new(FORM);
     hasher
         .part(b"tree")
+        .part(TREE_MAGIC)
         .update(&[t.kind as u8])
         .part(&t.compiler)
         .part(t.sdk)
@@ -283,6 +288,16 @@ pub fn tree_key(job: &TreeJob<'_, '_>, outputs: &OutputsRef<'_>, inputs: &TreeIn
         .part(inputs.runner.as_bytes())
         .part(outputs.out_dir().as_bytes())
         .part(&state);
+    // These are the two input streams of c_tasks::script_demand. Frame each separately
+    // and preserve their order without materializing the search path × library product.
+    hasher.update(&(outputs.link_search().count() as u64).to_le_bytes());
+    for (kind, path) in outputs.link_search() {
+        hasher.update(&[kind as u8]).part(path.as_bytes());
+    }
+    hasher.update(&(outputs.link_libs().count() as u64).to_le_bytes());
+    for lib in outputs.link_libs() {
+        hasher.part(lib.as_bytes());
+    }
     hasher.update(&(inputs.tools.len() as u64).to_le_bytes());
     for tool in inputs.tools {
         hasher.part(tool.name.as_bytes()).part(&tool.digest).update(&[u8::from(tool.runs_out_dir)]);
@@ -307,9 +322,10 @@ pub fn tree_key(job: &TreeJob<'_, '_>, outputs: &OutputsRef<'_>, inputs: &TreeIn
 }
 
 /// `files` (sorted, checked) as a tree record into `out`.
-fn encode_tree(files: &[StoredFile<'_>], out: &mut blaze_own::cap::Vec<u8>) using alloc: Alloc<'_> {
+fn encode_tree(files: &[StoredFile<'_>], left_out: u32, out: &mut blaze_own::cap::Vec<u8>) using alloc: Alloc<'_> {
     out.clear();
     out.extend_from_slice(TREE_MAGIC);
+    out.extend_from_slice(&left_out.to_le_bytes());
     out.extend_from_slice(&(files.len() as u32).to_le_bytes());
     for file in files {
         out.extend_from_slice(&(file.name.len() as u32).to_le_bytes());
@@ -323,7 +339,17 @@ fn encode_tree(files: &[StoredFile<'_>], out: &mut blaze_own::cap::Vec<u8>) usin
 /// A tree record's files, checked as [`check_files`] checks a run's; `None` when the bytes are
 /// not one.
 pub fn decode_tree<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Option<GuardedVec<'a, StoredFile<'a>>> {
+    Some(decode_record(bytes, alloc)?.files)
+}
+
+struct TreeRecord<'a> {
+    left_out: u32,
+    files: GuardedVec<'a, StoredFile<'a>>,
+}
+
+fn decode_record<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Option<TreeRecord<'a>> {
     let mut cur = bytes.strip_prefix(TREE_MAGIC.as_slice())?;
+    let left_out = word(take(&mut cur, 4)?)?;
     let n = word(take(&mut cur, 4)?)? as usize;
     if n > MOST_TREE_FILES {
         return None;
@@ -341,7 +367,7 @@ pub fn decode_tree<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Option<GuardedVec<'a, 
         return None;
     }
     check_files(&mut files).ok()?;
-    Some(files)
+    Some(TreeRecord { left_out, files })
 }
 
 /// The next `n` bytes of `cur`, which moves past them.
@@ -359,11 +385,10 @@ fn word(bytes: &[u8]) -> Option<u32> {
 /// `..` or empty part), held twice, or past [`MOST_TREE_FILES`], refused.
 pub fn check_files<'f>(files: &'f mut [StoredFile<'_>]) -> Result<(), &'f str> {
     files.sort_unstable_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
-    let bad = |name: &str| name.is_empty() || name.starts_with('/') || name.split('/').any(|part| matches!(part, "" | "." | ".."));
     let mut fault: Option<usize> = None;
     for at in 0..files.len() {
         let name = files[at].name.as_str();
-        if bad(name) || at >= MOST_TREE_FILES || (at > 0 && files[at - 1].name.as_str() == name) {
+        if !crate::outputs::valid_output_name(name) || at >= MOST_TREE_FILES || (at > 0 && files[at - 1].name.as_str() == name) {
             fault = Some(at);
             break;
         }
@@ -418,17 +443,17 @@ pub fn run_tree<'a, 'b>(
     with alloc = alloc {
         let mut held = Scratch::new();
         if store.get(key, &mut held).map_err(|_| TreeError::Store { package })? {
-            let files = decode_tree(&held, alloc).ok_or(TreeError::Damaged { package, key })?;
+            let TreeRecord { files, left_out } = decode_record(&held, alloc).ok_or(TreeError::Damaged { package, key })?;
             if files.iter().all(|f| area.verify(FileRef { sha256: f.sha256, len: f.len }).is_some()) {
-                return Ok(TreeDone { key, files, ran: false, left_out: 0 });
+                return Ok(TreeDone { key, files, ran: false, left_out });
             }
         }
     }
     let (mut files, left_out) = match runner.run(&job, outputs, key, alloc) {
         Ok(TreeRan::Made { files, left_out }) => (files, left_out),
         Ok(TreeRan::Failed { request, exit, last_lines }) => {
-            let text = job.steps.iter().find(|step| step.request == request).map_or("", |step| step.text);
-            return Err(TreeError::Failed { package, request, command: with alloc = alloc { command(text) }, exit, last_lines });
+            let step = job.steps.iter().find(|step| step.request == request).ok_or(TreeError::NoContext { package, request })?;
+            return Err(TreeError::Failed { package, request, command: with alloc = alloc { command(step.text) }, exit, last_lines });
         }
         Ok(TreeRan::HostPath { file, host }) => return Err(TreeError::HostPath { package, file, host }),
         Err(refused) => return Err(TreeError::Refused { package, words: refused.words }),
@@ -438,7 +463,7 @@ pub fn run_tree<'a, 'b>(
     }
     let bytes = with alloc = alloc {
         let mut bytes = Scratch::new();
-        encode_tree(&files, &mut bytes);
+        encode_tree(&files, left_out, &mut bytes);
         bytes
     };
     store.put(key, &bytes).map_err(|_| TreeError::Store { package })?;

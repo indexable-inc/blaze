@@ -333,6 +333,84 @@ fn every_escape_is_refused() {
     assert_eq!(got[0].what, "symlink a/c");
 }
 
+#[test]
+fn directory_obligations_survive_parent_steps_and_header_order() {
+    let pivot = || raw(b'2', b"d/x", b"..", b"");
+    for target in [b"d/x/../../file".as_slice(), b"d/x/", b"d/x/.", b"d/x/y"] {
+        let link = || raw(b'2', b"l", target, b"");
+        assert_eq!(refused(&[pivot(), link()], LIMITS), Why::ThroughLink);
+        assert_eq!(refused(&[link(), pivot()], LIMITS), Why::UnderTarget);
+    }
+    let child = || raw(b'0', b"d//x/./child", b"", b"");
+    assert_eq!(refused(&[child(), pivot()], LIMITS), Why::PathConflict);
+    assert_eq!(refused(&[child(), child()], LIMITS), Why::Duplicate);
+    assert_eq!(refused(&[raw(b'0', b"d/x", b"", b""), child()], LIMITS), Why::PathConflict);
+    assert_eq!(refused(&[raw(b'2', b"l", b"l/..", b"")], LIMITS), Why::ThroughLink);
+    let valid = archive(&[
+        child(),
+        raw(b'5', b"d/x/", b"", b""),
+        raw(b'2', b"d/xy", b"x/child", b""),
+        raw(b'1', b"alias", b"./d/x/child", b""),
+    ]);
+    let got = read_all(&valid, LIMITS, &[1, 511, 12], NoPlant).expect("directory after child, distinct sibling");
+    assert_eq!(got[2].what, "symlink d/x/child");
+    assert_eq!(got[3].what, "hardlink d/x/child");
+}
+
+#[test]
+fn shared_link_prefixes_stay_distinct_across_index_growth() {
+    let mut out = Vec::new_in(heap());
+    let mut writer = crate::Writer::new();
+    for i in (0..1024).rev() {
+        writer.entry(&format!("pkg/bin/l{i}"), Make::Symlink { target: "../lib/tool" }, &[], &mut out)
+            .expect("sibling link");
+    }
+    writer.entry("pkg/bin/l1024", Make::File { exec: false }, b"x", &mut out).expect("distinct name");
+    writer.entry("pkg/lib", Make::Symlink { target: "other" }, &[], &mut out).expect("late link");
+    writer.finish(&mut out).expect("finish");
+    let error = read_all(&out, LIMITS, &[511, 1, 513], NoPlant).expect_err("shared target directory");
+    assert_eq!(error.entry, 1025);
+    assert_eq!(error.why, Why::UnderTarget);
+}
+
+#[test]
+fn hard_links_require_a_prior_file_and_unambiguous_names() {
+    let hard = |target: &[u8]| raw(b'1', b"h", target, b"");
+    let file = || raw(b'0', b"x", b"", b"");
+    assert_eq!(refused(&[hard(b"x"), file()], LIMITS), Why::HardLinkTarget);
+    assert_eq!(refused(&[raw(b'5', b"x", b"", b""), hard(b"x")], LIMITS), Why::HardLinkTarget);
+    assert_eq!(refused(&[raw(b'2', b"x", b"y", b""), hard(b"x")], LIMITS), Why::ThroughLink);
+    assert_eq!(refused(&[file(), hard(b"x/")], LIMITS), Why::Target(PathWhy::NotNormal));
+    assert_eq!(refused(&[hard(b"../x")], LIMITS), Why::Target(PathWhy::Parent));
+    assert_eq!(refused(&[hard(b"/x")], LIMITS), Why::Target(PathWhy::Absolute));
+    assert_eq!(refused(&[hard(b"./c:x")], LIMITS), Why::Target(PathWhy::Absolute));
+    assert_eq!(refused(&[raw(b'0', b"./C:/x", b"", b"")], LIMITS), Why::Path(PathWhy::Absolute));
+    assert_eq!(refused(&[raw(b'2', b"l", b"../C:/x", b"")], LIMITS), Why::Target(PathWhy::Absolute));
+    assert_eq!(refused(&[raw(b'L', b"long", b"", b"x\0y\0"), file()], LIMITS), Why::Path(PathWhy::Nul));
+}
+
+#[test]
+fn a_refused_link_cannot_be_followed_by_a_successful_finish() {
+    let mut reader = crate::Reader::new_in(LIMITS, heap());
+    let error = reader.step(&raw(b'2', b"l", b"../x", b"")).expect_err("escapes");
+    assert_eq!(error.why, Why::TargetEscapes);
+    assert_eq!(reader.step(&[0; 1024]), Err(error));
+    assert_eq!(reader.finish(), Err(error));
+}
+
+#[test]
+fn a_short_entry_stays_open_until_all_its_bytes_arrive() {
+    let mut writer = crate::Writer::new();
+    let mut out = Vec::new_in(heap());
+    writer.begin("x", Make::File { exec: false }, 1, &mut out).expect("header");
+    assert_eq!(writer.end(&mut out).expect_err("short").why, crate::WriteWhy::Size { declared: 1, written: 0 });
+    assert_eq!(writer.finish(&mut out).expect_err("still open").why, crate::WriteWhy::Order);
+    writer.data(b"x", &mut out).expect("complete the file");
+    writer.end(&mut out).expect("pad");
+    writer.finish(&mut out).expect("finish");
+    assert_eq!(read_all(&out, LIMITS, &[], NoPlant).expect("valid")[0].bytes.as_slice(), b"x");
+}
+
 /// The escape oracle's invariants: a hostile archive is refused.
 #[derive(Clone, PartialEq, Eq, Debug)]
 enum EscapeBroken {
@@ -568,7 +646,26 @@ fn bounds(tape: &Tape) -> Result<(), Broken<BoundBroken>> {
                     tape.reach(BoundPoint::TotalOver);
                     most == limits.most_total && at < hs.len() && files(at + 1).sum::<u64>() > most
                 }
-                why => return Err(Broken::Oracle(BoundBroken::Refused { why })),
+                Why::Checksum { .. }
+                | Why::Number(_)
+                | Why::EndBlock
+                | Why::Truncated
+                | Why::PaxRecord
+                | Why::Kind(_)
+                | Why::Device(_)
+                | Why::LinksRefused
+                | Why::Path(
+                    PathWhy::Empty | PathWhy::Absolute | PathWhy::Parent | PathWhy::Nul
+                    | PathWhy::Backslash | PathWhy::NotUtf8 | PathWhy::NotNormal,
+                )
+                | Why::Target(_)
+                | Why::TargetEscapes
+                | Why::ThroughLink
+                | Why::UnderTarget
+                | Why::Duplicate
+                | Why::PathConflict
+                | Why::HardLinkTarget
+                | Why::Alloc(_) => return Err(Broken::Oracle(BoundBroken::Refused { why: e.why })),
             };
             match legal {
                 true => Ok(()),

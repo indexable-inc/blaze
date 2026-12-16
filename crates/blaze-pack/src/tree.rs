@@ -101,13 +101,30 @@ impl fmt::Display for TreeProblem {
 
 impl core::error::Error for TreeProblem {}
 
+/// Path restrictions shared by listed names and relative link targets.
+pub(crate) fn bad_relative_path(path: &str) -> Option<&'static str> {
+    if path.starts_with('/') {
+        return Some("is absolute");
+    }
+    if path.contains('\0') {
+        return Some("contains a NUL");
+    }
+    if path.contains('\\') {
+        return Some("contains a backslash");
+    }
+    if path.split('/').any(|part| matches!(part.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic())) {
+        return Some("has a drive-qualified part");
+    }
+    None
+}
+
 /// Why `path` cannot be listed, if it cannot.
 pub fn bad_path(path: &str) -> Option<&'static str> {
     if path.contains('\n') {
         return Some("has a newline");
     }
-    if path.starts_with('/') {
-        return Some("is absolute");
+    if let Some(why) = bad_relative_path(path) {
+        return Some(why);
     }
     path.split('/').find_map(|part| match part {
         "" => Some("has an empty part"),
@@ -122,18 +139,14 @@ pub fn bad_path(path: &str) -> Option<&'static str> {
 /// `path` folded for a caseless, normalization-insensitive compare (Unicode 16, D145):
 /// NFD -> full case fold (`casefold::FOLD`) -> NFD.
 pub fn fold_in<'a>(path: &str, alloc: Alloc<'a>) -> Result<String<Alloc<'a>>, AllocFailure> {
-    let mut decomposed = String::try_with_capacity_in(path.len(), alloc)?;
-    for ch in blaze_unicode::nfd_chars(path) {
-        decomposed.try_push(ch)?;
-    }
-    let mut folded = String::try_with_capacity_in(decomposed.len(), alloc)?;
-    for it in decomposed.chars() {
-        match crate::casefold::FOLD.binary_search_by_key(&it, |row| row.0) {
-            Ok(at) => folded.try_push_str(crate::casefold::FOLD[at].1)?,
-            Err(_) => folded.try_push(it)?,
+    let mut folded = String::try_with_capacity_in(path.len(), alloc)?;
+    for it in blaze_unicode::nfd_chars(path) {
+        match casefold_char(it) {
+            Some(text) => folded.try_push_str(text)?,
+            None => folded.try_push(it)?,
         }
     }
-    decomposed.clear();
+    let mut decomposed = String::try_with_capacity_in(folded.len(), alloc)?;
     for ch in blaze_unicode::nfd_chars(folded.as_str()) {
         decomposed.try_push(ch)?;
     }
@@ -142,10 +155,54 @@ pub fn fold_in<'a>(path: &str, alloc: Alloc<'a>) -> Result<String<Alloc<'a>>, Al
 
 /// Full Unicode case-fold table lookup (statuses C and F of `CaseFolding.txt`).
 pub fn casefold_char(ch: char) -> Option<&'static str> {
-    crate::casefold::FOLD
-        .binary_search_by_key(&ch, |row| row.0)
-        .ok()
-        .map(|at| crate::casefold::FOLD[at].1)
+    match crate::casefold::FOLD.binary_search_by_key(&ch, |row| row.0) {
+        Ok(at) => Some(crate::casefold::FOLD[at].1),
+        Err(_) => None,
+    }
+}
+
+struct Name<'p, 'a> {
+    path: &'p str,
+    folded: String<Alloc<'a>>,
+}
+
+enum Conflict<'p> {
+    Twice(&'p str),
+    Under { file: &'p str, dir: &'p str },
+}
+
+impl Name<'_, '_> {
+    // Slash is a normalization starter and case folding preserves component boundaries.
+    fn parts(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.folded.as_str().split('/').zip(self.path.split('/'))
+    }
+
+    // Before the first conflict both spellings are identical, so a single raw offset
+    // suffices even when folding expands a component (e.g. ß to ss).
+    fn conflict<'n>(&'n self, other: &'n Self) -> Option<(&'n str, Conflict<'n>)> {
+        let (mut folded_at, mut at) = (0, 0);
+        for ((folded, a), (other_folded, b)) in self.parts().zip(other.parts()) {
+            if folded != other_folded {
+                return None;
+            }
+            let a_end = at + a.len();
+            let b_end = at + b.len();
+            folded_at += folded.len();
+            let a_file = a_end == self.path.len();
+            let b_file = b_end == other.path.len();
+            if a != b || a_file || b_file {
+                let conflict = match (a_file, b_file) {
+                    (true, false) => Conflict::Under { file: self.path, dir: &other.path[..b_end] },
+                    (false, true) => Conflict::Under { file: other.path, dir: &self.path[..a_end] },
+                    (true, true) | (false, false) => Conflict::Twice(&other.path[..b_end]),
+                };
+                return Some((&self.folded.as_str()[..folded_at], conflict));
+            }
+            at = a_end + 1;
+            folded_at += 1;
+        }
+        None
+    }
 }
 
 /// Checks every canonical tree rule over `entries` (already sorted by path bytes).
@@ -159,41 +216,34 @@ pub fn check_in<'a>(entries: &[TreeEntry<'_>], alloc: Alloc<'a>) -> Result<(), T
             return Err(TreeProblem::Path { path: Cut::of(entry.path.as_bytes()), why });
         }
     }
-    let mut names: Vec<(String<Alloc<'a>>, &str, bool), Alloc<'a>> =
+    let mut names: Vec<Name<'_, 'a>, Alloc<'a>> =
         Vec::try_with_capacity_in(entries.len(), alloc).map_err(TreeProblem::Alloc)?;
     for entry in entries {
-        for (at, _) in entry.path.match_indices('/') {
-            let folded = fold_in(&entry.path[..at], alloc).map_err(TreeProblem::Alloc)?;
-            names.try_reserve(1).map_err(TreeProblem::Alloc)?;
-            names.push((folded, &entry.path[..at], true));
-        }
         let folded = fold_in(entry.path, alloc).map_err(TreeProblem::Alloc)?;
-        names.try_reserve(1).map_err(TreeProblem::Alloc)?;
-        names.push((folded, entry.path, false));
+        names.push(Name { path: entry.path, folded });
     }
-    names.sort_unstable_by(|a, b| {
-        a.0.as_str().cmp(b.0.as_str()).then_with(|| a.1.cmp(b.1)).then_with(|| a.2.cmp(&b.2))
-    });
-    names.dedup_by(|b, a| a.0.as_str() == b.0.as_str() && a.1 == b.1 && a.2 && b.2);
-    for pair in names.windows(2) {
-        let (folded_a, a, a_dir) = (pair[0].0.as_str(), pair[0].1, pair[0].2);
-        let (folded_b, b, b_dir) = (pair[1].0.as_str(), pair[1].1, pair[1].2);
-        if folded_a != folded_b {
-            continue;
-        }
-        if a_dir != b_dir {
-            let (file, dir) = if a_dir { (b, a) } else { (a, b) };
+    // Group siblings by folded component then spelling, with a file before its children.
+    // A conflicting ancestor always precedes any conflicting descendant in byte order.
+    // Keep the first pair on ties to preserve the canonical diagnostic across spellings.
+    names.sort_unstable_by(|a, b| a.parts().cmp(b.parts()));
+    let first = names
+        .windows(2)
+        .filter_map(|pair| pair[0].conflict(&pair[1]))
+        .min_by(|a, b| a.0.cmp(b.0));
+    match first {
+        None => Ok(()),
+        Some((_, Conflict::Twice(path))) => Err(TreeProblem::Twice { path: Cut::of(path.as_bytes()) }),
+        Some((_, Conflict::Under { file, dir })) => {
             let under = entries
                 .iter()
-                .find(|it| it.path.starts_with(dir) && it.path[dir.len()..].starts_with('/'));
-            return Err(TreeProblem::Under {
+                .find(|it| it.path.starts_with(dir) && it.path[dir.len()..].starts_with('/'))
+                .expect("directory prefix came from a tree entry");
+            Err(TreeProblem::Under {
                 path: Cut::of(file.as_bytes()),
-                under: Cut::of(under.map_or(dir, |it| it.path).as_bytes()),
-            });
+                under: Cut::of(under.path.as_bytes()),
+            })
         }
-        return Err(TreeProblem::Twice { path: Cut::of(b.as_bytes()) });
     }
-    Ok(())
 }
 
 /// The canonical `blaze tree 3` listing of `entries` (sorted by path first), allocated in `alloc`.

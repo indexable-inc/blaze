@@ -15,8 +15,8 @@ use blaze_own::{
 };
 
 use crate::{
-    error::{Name, PathWhy, Why},
-    path::normalize,
+    error::{Name, PathWhy},
+    path::{normalize, syntax},
     plant::TarPlant,
     read::BLOCK,
 };
@@ -35,7 +35,7 @@ pub enum Make<'a> {
 pub enum WriteWhy {
     /// The path is not one the reader would take as it is.
     Path(PathWhy),
-    /// A link target that is empty or holds a NUL.
+    /// An empty or malformed link target.
     Target(PathWhy),
     /// The entry's bytes were not the size its header gave.
     Size { declared: u64, written: u64 },
@@ -120,7 +120,15 @@ impl<P: Planted<TarPlant>> PlantedWriter<P> {
         if self.stage != Stage::Between {
             return Err(fail(WriteWhy::Order));
         }
-        check_path(path.as_bytes(), out.allocator().clone(), self.plant).map_err(|why| fail(WriteWhy::Path(why)))?;
+        let mut full = Vec::new_in(out.allocator().clone());
+        normalize(path.as_bytes(), u32::MAX, &mut full, self.plant, WriteWhy::Path, WriteWhy::Alloc)
+            .map_err(fail)?;
+        if full.is_empty() {
+            return Err(fail(WriteWhy::Path(PathWhy::Empty)));
+        }
+        if full[..] != *path.as_bytes() {
+            return Err(fail(WriteWhy::Path(PathWhy::NotNormal)));
+        }
         let size = match make {
             Make::File { .. } => size,
             Make::Dir | Make::Symlink { .. } => 0,
@@ -130,19 +138,14 @@ impl<P: Planted<TarPlant>> PlantedWriter<P> {
                 if target.is_empty() {
                     return Err(fail(WriteWhy::Target(PathWhy::Empty)));
                 }
-                if target.as_bytes().contains(&0) {
-                    return Err(fail(WriteWhy::Target(PathWhy::Nul)));
-                }
+                syntax(target.as_bytes()).map_err(|why| fail(WriteWhy::Target(why)))?;
                 target.as_bytes()
             }
-            _ => b"",
+            Make::File { .. } | Make::Dir => b"",
         };
         // The name as written: a directory's ends in `/`.
-        let mut full = Vec::new_in(out.allocator().clone());
-        full.try_reserve(path.len() + 1).map_err(|e| fail(WriteWhy::Alloc(e)))?;
-        full.extend_from_slice(path.as_bytes());
         if make == Make::Dir {
-            full.push(b'/');
+            full.try_push(b'/').map_err(|e| fail(WriteWhy::Alloc(e.why)))?;
         }
         let split = split(&full);
         let long_link = target.len() > 100;
@@ -162,10 +165,13 @@ impl<P: Planted<TarPlant>> PlantedWriter<P> {
                 pax_record(b"size", text, &mut records).map_err(alloc)?;
             }
             let pax = header(b"", PAX_NAME, b'x', 0o644, records.len() as u64, b"");
-            out.try_reserve(2 * BLOCK + records.len()).map_err(alloc)?;
+            // Reserve through the entry header before publishing a pax override.
+            out.try_reserve(3 * BLOCK + records.len()).map_err(alloc)?;
             out.extend_from_slice(&pax);
             out.extend_from_slice(&records);
             pad(records.len() as u64, out);
+        } else {
+            out.try_reserve(BLOCK).map_err(alloc)?;
         }
         let (prefix, name_part) = split.unwrap_or((&[], truncate(&full, 100)));
         let (kind, mode) = match make {
@@ -179,7 +185,6 @@ impl<P: Planted<TarPlant>> PlantedWriter<P> {
             false => size,
         };
         let block = header(prefix, name_part, kind, mode, field_size.min(OCTAL_MOST), truncate(target, 100));
-        out.try_reserve(BLOCK).map_err(alloc)?;
         out.extend_from_slice(&block);
         self.stage = Stage::Open { name, size, written: 0 };
         Ok(())
@@ -190,7 +195,10 @@ impl<P: Planted<TarPlant>> PlantedWriter<P> {
         let Stage::Open { name, size, written } = &mut self.stage else {
             return Err(WriteError { name: Name::NONE, why: WriteWhy::Order });
         };
-        let now = *written + bytes.len() as u64;
+        let now = written.checked_add(bytes.len() as u64).ok_or(WriteError {
+            name: *name,
+            why: WriteWhy::Size { declared: *size, written: u64::MAX },
+        })?;
         if now > *size {
             return Err(WriteError { name: *name, why: WriteWhy::Size { declared: *size, written: now } });
         }
@@ -204,12 +212,12 @@ impl<P: Planted<TarPlant>> PlantedWriter<P> {
         let Stage::Open { name, size, written } = self.stage else {
             return Err(WriteError { name: Name::NONE, why: WriteWhy::Order });
         };
-        self.stage = Stage::Between;
         if written != size {
             return Err(WriteError { name, why: WriteWhy::Size { declared: size, written } });
         }
         out.try_reserve(BLOCK).map_err(|e| WriteError { name, why: WriteWhy::Alloc(e) })?;
         pad(size, out);
+        self.stage = Stage::Between;
         Ok(())
     }
 
@@ -236,20 +244,6 @@ impl<P: Planted<TarPlant>> PlantedWriter<P> {
             self.data(bytes, out)?;
         }
         self.end(out)
-    }
-}
-
-/// A path the reader takes as it is: normal form, and nothing it refuses.
-fn check_path<B: Allocator>(path: &[u8], alloc: B, plant: impl Planted<TarPlant>) -> Result<(), PathWhy> {
-    let mut normal = Vec::new_in(alloc);
-    match normalize(path, u32::MAX, &mut normal, plant) {
-        Ok(()) if normal.is_empty() => Err(PathWhy::Empty),
-        Ok(()) if normal[..] != *path => Err(PathWhy::NotNormal),
-        Ok(()) => Ok(()),
-        Err(Why::Path(why)) => Err(why),
-        // `normalize` refuses only paths, and memory, which a short path's copy is not worth
-        // a variant for: the copy is the writer's own check.
-        Err(_) => Err(PathWhy::TooLong { len: path.len() as u32, most: u32::MAX }),
     }
 }
 

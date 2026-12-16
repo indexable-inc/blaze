@@ -104,6 +104,11 @@ pub fn snap_digest(bytes: &[u8]) -> [u8; 32] {
     blaze_ids::ContentId::of(SNAP_DOMAIN, bytes).0
 }
 
+/// File and snapshot names share one spelling relative to OUT_DIR.
+pub(crate) fn valid_output_name(name: &str) -> bool {
+    !name.contains('\0') && !name.split('/').any(|part| matches!(part, "" | "." | ".."))
+}
+
 /// One deferred request: its argv joined by NUL, and the `OUT_DIR` state it saw.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CRequest<'a> {
@@ -500,8 +505,7 @@ impl<'a> Outputs<'a> {
     /// That `name` is a name a record may hold, held by neither section yet, with room for
     /// one more file.
     fn room_for(&self, name: &str, limits: FileLimits) -> Result<(), FileError> {
-        let bad = name.is_empty() || name.starts_with('/') || name.split('/').any(|part| matches!(part, "" | "." | ".."));
-        if bad {
+        if !valid_output_name(name) {
             return Err(FileError::BadName);
         }
         if self.files.len() + self.stored.len() >= limits.files {
@@ -668,10 +672,10 @@ pub enum RecordError {
     Kind { at: usize },
     /// Bytes are left after the last section.
     Trailing { at: usize },
-    /// The `OUT_DIR` at `at` is not an absolute path.
+    /// The OUT_DIR root or a file name in its sorted, disjoint sections is invalid.
     OutDir { at: usize },
     /// The C inputs at `at` are not whole: a request's state that is not there, a count of
-    /// states other than the requests', a held digest with no bytes, bytes out of order.
+    /// states other than the requests', invalid state names, missing or mismatched bytes.
     CInput { at: usize },
 }
 
@@ -846,28 +850,47 @@ impl<'b> OutputsRef<'b> {
         }
         let at = cur.at;
         let out_dir = cur.text()?;
-        if !out_dir.starts_with('/') {
+        if !out_dir.starts_with('/') || out_dir.contains('\0') {
             return Err(RecordError::OutDir { at });
         }
         let mut starts = [(0, 0); SECTIONS];
         for (section, start) in starts.iter_mut().enumerate() {
             let n = cur.u32()?;
             *start = (cur.at, n);
+            let mut previous: Option<&str> = None;
             for _ in 0..n {
-                entry(section, &mut cur)?;
+                let at = cur.at;
+                if let Entry::File(name, _) = entry(section, &mut cur)? {
+                    if !valid_output_name(name) || previous.is_some_and(|last| last >= name) {
+                        return Err(RecordError::OutDir { at });
+                    }
+                    previous = Some(name);
+                }
             }
         }
         let n = cur.u32()?;
         let stored_at = (cur.at, n);
+        let mut previous: Option<&str> = None;
         for _ in 0..n {
-            stored_entry(&mut cur)?;
+            let at = cur.at;
+            let name = stored_entry(&mut cur)?.name;
+            if !valid_output_name(name) || previous.is_some_and(|last| last >= name) {
+                return Err(RecordError::OutDir { at });
+            }
+            previous = Some(name);
         }
         let n = cur.u32()?;
         let c_states = (cur.at, n);
         for _ in 0..n {
             let entries = cur.u32()?;
+            let mut previous: Option<&str> = None;
             for _ in 0..entries {
-                c_entry(&mut cur)?;
+                let at = cur.at;
+                let (name, _) = c_entry(&mut cur)?;
+                if !valid_output_name(name) || previous.is_some_and(|last| last >= name) {
+                    return Err(RecordError::CInput { at });
+                }
+                previous = Some(name);
             }
         }
         let count_at = cur.at;
@@ -888,13 +911,13 @@ impl<'b> OutputsRef<'b> {
         for _ in 0..n {
             let at = cur.at;
             let tree = c_tree_entry(bytes, &mut cur)?;
-            if tree.request >= starts[11].1 || last_request.is_some_and(|last| last >= tree.request) || !tree.cwd.starts_with('/') {
+            if tree.request >= starts[11].1 || last_request.is_some_and(|last| last >= tree.request) || !tree.cwd.starts_with('/') || tree.cwd.contains('\0') {
                 return Err(RecordError::CInput { at });
             }
             last_request = Some(tree.request);
             let mut last_name: Option<&str> = None;
-            for (name, _) in tree.env() {
-                if last_name.is_some_and(|last| last >= name) {
+            for (name, value) in tree.env() {
+                if name.contains('\0') || value.contains('\0') || last_name.is_some_and(|last| last >= name) {
                     return Err(RecordError::CInput { at });
                 }
                 last_name = Some(name);
@@ -902,35 +925,54 @@ impl<'b> OutputsRef<'b> {
         }
         let n = cur.u32()?;
         let c_bytes = (cur.at, n);
+        // Walk the fixed-width index and the payload together. Verify each distinct
+        // blob once, even if many states refer to it by digest.
+        let mut index = cur;
+        let size = (n as usize).checked_mul(C_BYTES_ENTRY).ok_or(RecordError::Short { at: cur.at })?;
+        cur.take(size)?;
+        let c_blobs = cur.at;
         let mut last: Option<&[u8]> = None;
-        let mut offset = 0u64;
         for _ in 0..n {
-            let at = cur.at;
-            let digest = cur.take(32)?;
-            let (from, len) = (cur.u64()?, cur.u64()?);
-            if last.is_some_and(|last| last >= digest) || from != offset {
+            let at = index.at;
+            let digest = index.take(32)?;
+            let from = index.u64()?;
+            let len = usize::try_from(index.u64()?).map_err(|_| RecordError::CInput { at })?;
+            if last.is_some_and(|last| last >= digest) || from != (cur.at - c_blobs) as u64 {
+                return Err(RecordError::CInput { at });
+            }
+            if snap_digest(cur.take(len)?).as_slice() != digest {
                 return Err(RecordError::CInput { at });
             }
             last = Some(digest);
-            offset = offset.checked_add(len).ok_or(RecordError::CInput { at })?;
         }
-        let c_blobs = cur.at;
-        let blobs = usize::try_from(offset).map_err(|_| RecordError::Short { at: c_blobs })?;
-        cur.take(blobs)?;
         if cur.at != bytes.len() {
             return Err(RecordError::Trailing { at: cur.at });
         }
         let opened = OutputsRef { bytes, out_dir, starts, stored_at, c_states, c_at, c_trees, c_bytes, c_blobs, area: None };
-        // Each held digest has its bytes (a final file is looked up by name where it is laid).
+        let mut inline = opened.files().peekable();
+        for file in opened.stored() {
+            while inline.peek().is_some_and(|(name, _)| *name < file.name) {
+                let _ = inline.next();
+            }
+            if inline.peek().is_some_and(|(name, _)| *name == file.name) {
+                return Err(RecordError::OutDir { at: stored_at.0 });
+            }
+        }
+        // Each snapshot has its bytes. Final names and inline files are both sorted.
         let mut cur = Cursor { bytes, at: c_states.0 };
         for _ in 0..c_states.1 {
             let entries = cur.u32()?;
+            let mut finals = opened.files();
             for _ in 0..entries {
                 let at = cur.at;
-                if let (_, Snap::Held(digest)) = c_entry(&mut cur)? {
-                    if opened.c_held(&digest).is_none() {
-                        return Err(RecordError::CInput { at });
-                    }
+                let (name, snap) = c_entry(&mut cur)?;
+                let present = match snap {
+                    Snap::Folder => true,
+                    Snap::Held(digest) => opened.c_held(&digest).is_some(),
+                    Snap::Final => finals.any(|(path, _)| path == name),
+                };
+                if !present {
+                    return Err(RecordError::CInput { at });
                 }
             }
         }
@@ -990,9 +1032,10 @@ impl<'b> OutputsRef<'b> {
                 core::cmp::Ordering::Less => lo = mid + 1,
                 core::cmp::Ordering::Greater => hi = mid,
                 core::cmp::Ordering::Equal => {
-                    let word = |at: usize| u64::from_le_bytes(one[at..at + 8].try_into().unwrap_or([0; 8]));
-                    let (from, len) = (usize::try_from(word(32)).ok()?, usize::try_from(word(40)).ok()?);
-                    return self.bytes.get(self.c_blobs + from..self.c_blobs + from + len);
+                    let from = usize::try_from(u64::from_le_bytes(one[32..40].try_into().ok()?)).ok()?;
+                    let len = usize::try_from(u64::from_le_bytes(one[40..48].try_into().ok()?)).ok()?;
+                    let start = self.c_blobs.checked_add(from)?;
+                    return self.bytes.get(start..start.checked_add(len)?);
                 }
             }
         }
@@ -1163,8 +1206,8 @@ impl<'b> OutputsRef<'b> {
         self.texts(11)
     }
 
-    /// The record owned in `alloc`.
-    pub fn to_owned<'a>(&self, alloc: Alloc<'a>) -> Outputs<'a> {
+    /// The instructions and files after the deferred requests have been discharged.
+    pub(crate) fn owned_without_requests<'a>(&self, alloc: Alloc<'a>) -> Outputs<'a> {
         let own = |text: &str| GuardedString::from_str_in(text, alloc);
         let mut out = Outputs::new_in(self.out_dir, alloc);
         for (name, value) in self.cfgs() {
@@ -1182,11 +1225,18 @@ impl<'b> OutputsRef<'b> {
         for (name, bytes) in self.files() {
             out.files.push(OutFile { name: own(name), bytes: GuardedVec::from_slice_in(bytes, alloc) });
         }
-        for (argv, state) in self.c_requests().zip(self.c_request_states()) {
-            out.c_requests.push(CRequest { argv: own(argv), state });
-        }
         for stored in self.stored() {
             out.stored.push(StoredFile { name: own(stored.name), len: stored.len, mode: stored.mode, sha256: *stored.sha256 });
+        }
+        out
+    }
+
+    /// The record owned in `alloc`.
+    pub fn to_owned<'a>(&self, alloc: Alloc<'a>) -> Outputs<'a> {
+        let mut out = self.owned_without_requests(alloc);
+        let own = |text: &str| GuardedString::from_str_in(text, alloc);
+        for (argv, state) in self.c_requests().zip(self.c_request_states()) {
+            out.c_requests.push(CRequest { argv: own(argv), state });
         }
         for state in 0..self.c_state_count() {
             let entries = with alloc = alloc {

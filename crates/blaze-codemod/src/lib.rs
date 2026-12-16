@@ -122,10 +122,9 @@ pub enum StringMatch<'a> {
 pub struct MatchHunk<A: Allocator> {
     /// 1-based line number where the match begins.
     pub line: u32,
-    /// Original source line(s) covering the matched byte span (without trailing line ending).
-    pub old_line: String<A>,
-    /// Rewritten line(s) with this match applied (without trailing line ending).
-    pub new_line: String<A>,
+    /// Text replacing only the matched byte span.
+    pub replacement: String<A>,
+    lines: core::ops::Range<usize>,
     /// Inclusive start byte offset in the original source.
     pub byte_start: usize,
     /// Exclusive end byte offset in the original source.
@@ -136,8 +135,7 @@ impl<A: Allocator> fmt::Debug for MatchHunk<A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MatchHunk")
             .field("line", &self.line)
-            .field("old_line", &self.old_line.as_str())
-            .field("new_line", &self.new_line.as_str())
+            .field("replacement", &self.replacement.as_str())
             .field("byte_start", &self.byte_start)
             .field("byte_end", &self.byte_end)
             .finish()
@@ -147,8 +145,8 @@ impl<A: Allocator> fmt::Debug for MatchHunk<A> {
 impl<A: Allocator> PartialEq for MatchHunk<A> {
     fn eq(&self, other: &Self) -> bool {
         self.line == other.line
-            && self.old_line.as_str() == other.old_line.as_str()
-            && self.new_line.as_str() == other.new_line.as_str()
+            && self.lines == other.lines
+            && self.replacement.as_str() == other.replacement.as_str()
             && self.byte_start == other.byte_start
             && self.byte_end == other.byte_end
     }
@@ -156,12 +154,40 @@ impl<A: Allocator> PartialEq for MatchHunk<A> {
 
 impl<A: Allocator> Eq for MatchHunk<A> {}
 
+/// Source-ordered matches sharing one immutable copy of the original source.
+pub struct MatchHunks<A: Allocator> {
+    source: String<A>,
+    entries: Vec<MatchHunk<A>, A>,
+}
+
+impl<A: Allocator> core::ops::Deref for MatchHunks<A> {
+    type Target = [MatchHunk<A>];
+
+    fn deref(&self) -> &Self::Target {
+        self.entries.as_slice()
+    }
+}
+
+impl<A: Allocator> MatchHunks<A> {
+    /// Iterate over each match with its original lines and the three parts of its
+    /// rewritten preview (prefix, replacement, suffix), excluding the line ending.
+    pub fn previews(&self) -> impl Iterator<Item = (&MatchHunk<A>, &str, [&str; 3])> {
+        let src = self.source.as_str();
+        self.iter().map(move |hunk| {
+            let original = &src[hunk.lines.clone()];
+            let prefix = &src[hunk.lines.start..hunk.byte_start];
+            let suffix = &src[hunk.byte_end..hunk.lines.end];
+            (hunk, original, [prefix, hunk.replacement.as_str(), suffix])
+        })
+    }
+}
+
 /// Complete rewrite plan for a single Rust source file that had at least one match.
 pub struct FilePlan<A: Allocator> {
     /// Display path of the file.
     pub path: String<A>,
     /// Non-overlapping match hunks in ascending source order.
-    pub matches: Vec<MatchHunk<A>, A>,
+    pub matches: MatchHunks<A>,
     /// Full rewritten file contents (including any inserted `use` line).
     pub rewritten: String<A>,
     /// Whether `add_use` inserted a new `use <path>;` line.
@@ -172,7 +198,7 @@ impl<A: Allocator> fmt::Debug for FilePlan<A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FilePlan")
             .field("path", &self.path.as_str())
-            .field("matches", &self.matches.as_slice())
+            .field("matches", &self.matches.entries.as_slice())
             .field("rewritten", &self.rewritten.as_str())
             .field("added_use", &self.added_use)
             .finish()
@@ -182,7 +208,8 @@ impl<A: Allocator> fmt::Debug for FilePlan<A> {
 impl<A: Allocator> PartialEq for FilePlan<A> {
     fn eq(&self, other: &Self) -> bool {
         self.path.as_str() == other.path.as_str()
-            && self.matches.as_slice() == other.matches.as_slice()
+            && self.matches.entries.as_slice() == other.matches.entries.as_slice()
+            && self.matches.source.as_str() == other.matches.source.as_str()
             && self.rewritten.as_str() == other.rewritten.as_str()
             && self.added_use == other.added_use
     }
@@ -403,10 +430,10 @@ pub fn format_plan_text_into<A: Allocator>(
         if plan.added_use {
             total_uses = total_uses.saturating_add(1);
         }
-        for hunk in plan.matches.as_slice() {
+        for (hunk, original, rewritten) in plan.matches.previews() {
             writeln!(out, "{}:{}", plan.path.as_str(), hunk.line)?;
-            write_prefixed_lines(out, "  - ", hunk.old_line.as_str())?;
-            write_prefixed_lines(out, "  + ", hunk.new_line.as_str())?;
+            write_prefixed_lines(out, "  - ", &[original])?;
+            write_prefixed_lines(out, "  + ", &rewritten)?;
         }
         if plan.added_use {
             writeln!(out, "{}: (+use)", plan.path.as_str())?;
@@ -466,14 +493,14 @@ pub fn format_plan_json_into<A: Allocator>(
             out.write_char(',')?;
         }
         out.write_str("{\"path\":")?;
-        write_json_str(out, plan.path.as_str())?;
+        write_json_str(out, &[plan.path.as_str()])?;
         write!(
             out,
             ",\"added_use\":{},\"match_count\":{},\"hunks\":[",
             plan.added_use,
             plan.matches.len()
         )?;
-        for (hunk_idx, hunk) in plan.matches.as_slice().iter().enumerate() {
+        for (hunk_idx, (hunk, original, rewritten)) in plan.matches.previews().enumerate() {
             if hunk_idx > 0 {
                 out.write_char(',')?;
             }
@@ -482,9 +509,9 @@ pub fn format_plan_json_into<A: Allocator>(
                 "{{\"line\":{},\"byte_start\":{},\"byte_end\":{},\"old_line\":",
                 hunk.line, hunk.byte_start, hunk.byte_end
             )?;
-            write_json_str(out, hunk.old_line.as_str())?;
+            write_json_str(out, &[original])?;
             out.write_str(",\"new_line\":")?;
-            write_json_str(out, hunk.new_line.as_str())?;
+            write_json_str(out, &rewritten)?;
             out.write_char('}')?;
         }
         out.write_str("]}")?;
@@ -546,7 +573,7 @@ pub struct SpliceOutcome<A: Allocator> {
     /// Rewritten source string with every edit applied.
     pub rewritten: String<A>,
     /// Line-annotated [`MatchHunk`]s in ascending source order.
-    pub hunks: Vec<MatchHunk<A>, A>,
+    pub hunks: MatchHunks<A>,
 }
 
 /// One argument or parameter span returned by [`split_delimited_args`] /
@@ -584,113 +611,118 @@ pub struct UseInsertionPoint {
 
 type UseInsertion = UseInsertionPoint;
 
-/// Applies strictly ascending, non-overlapping [`SpanEdit`]s to `src`, returning the rewritten
-/// source and line-annotated [`MatchHunk`]s in one linear pass.
+impl<A: Allocator> SpanEdit<A> {
+    fn borrowed(&self) -> (usize, usize, &str) {
+        (self.byte_start, self.byte_end, self.replacement.as_str())
+    }
+}
+
+/// Applies non-overlapping [`SpanEdit`]s in source order. Insertions at a shared offset
+/// retain caller order and precede a replacement starting there.
 ///
 /// Refuses out-of-bounds, inverted, non-UTF-8-boundary, or overlapping edits with
-/// [`CodemodError::InvalidSpanEdit`].
+/// [`CodemodError::InvalidSpanEdit`]. Work is linear in source and replacement bytes plus
+/// O(k log k) for k edits supplied out of order. Previews share the original source.
 pub fn splice_span_edits<A: Allocator + Copy>(
     src: &str,
     edits: &[SpanEdit<A>],
     alloc: A,
 ) -> Result<SpliceOutcome<A>, CodemodError> {
-    let mut hunks: Vec<MatchHunk<A>, A> = Vec::try_with_capacity_in(edits.len(), alloc)?;
-    let mut rewritten = String::try_with_capacity_in(src.len(), alloc)?;
-
-    let mut src_cursor = 0usize;
-    let mut line_cursor = 0usize;
-    let mut current_line = 1usize;
-
-    for edit in edits {
-        if edit.byte_start < src_cursor
-            || edit.byte_end < edit.byte_start
-            || edit.byte_end > src.len()
-            || !src.is_char_boundary(edit.byte_start)
-            || !src.is_char_boundary(edit.byte_end)
-        {
-            return Err(CodemodError::InvalidSpanEdit {
-                byte_start: edit.byte_start,
-                byte_end: edit.byte_end,
-            });
+    let mut entries = Vec::try_with_capacity_in(edits.len(), alloc)?;
+    let mut newlines = src.match_indices('\n').peekable();
+    let mut line_start = 0;
+    let mut line = 1u32;
+    let mut advance = |pos: usize| {
+        while let Some((offset, _)) = newlines.next_if(|&(offset, _)| offset < pos) {
+            line_start = offset + 1;
+            line = line.saturating_add(1);
         }
-        if let Some(between) = src.as_bytes().get(line_cursor..edit.byte_start) {
-            current_line = current_line.saturating_add(count_newlines(between));
-        }
-        line_cursor = edit.byte_start;
-
-        let line_start = find_line_start(src.as_bytes(), edit.byte_start);
-        let line_end = find_line_end(src.as_bytes(), edit.byte_end);
-
-        let old_slice = src.get(line_start..line_end).unwrap_or("");
-        let old_line = String::try_from_str_in(old_slice, alloc)?;
-
-        let prefix_slice = src.get(line_start..edit.byte_start).unwrap_or("");
-        let suffix_slice = src.get(edit.byte_end..line_end).unwrap_or("");
-        let mut new_line = String::try_with_capacity_in(
-            prefix_slice
-                .len()
-                .saturating_add(edit.replacement.len())
-                .saturating_add(suffix_slice.len()),
-            alloc,
-        )?;
-        new_line.try_push_str(prefix_slice)?;
-        new_line.try_push_str(edit.replacement.as_str())?;
-        new_line.try_push_str(suffix_slice)?;
-
-        hunks
-            .try_push(MatchHunk {
-                line: u32::try_from(current_line).unwrap_or(u32::MAX),
-                old_line,
-                new_line,
-                byte_start: edit.byte_start,
-                byte_end: edit.byte_end,
-            })
-            .map_err(|r| r.why)?;
-
-        if let Some(unchanged) = src.get(src_cursor..edit.byte_start) {
-            rewritten.try_push_str(unchanged)?;
-        }
-        rewritten.try_push_str(edit.replacement.as_str())?;
-        src_cursor = edit.byte_end;
-    }
-
-    if let Some(tail) = src.get(src_cursor..) {
-        rewritten.try_push_str(tail)?;
-    }
-
-    Ok(SpliceOutcome { rewritten, hunks })
+        let line_end = newlines.peek().map_or(src.len(), |&(offset, _)| offset);
+        (line, line_start, line_end)
+    };
+    let rewritten = splice_range(
+        src,
+        0..src.len(),
+        edits,
+        SpanEdit::borrowed,
+        |byte_start, byte_end, replacement| {
+            // Consume each newline once, retaining the first line for multi-line previews.
+            let (first_line, first, _) = advance(byte_start);
+            let (_, _, mut end) = advance(byte_end);
+            if end > byte_end && src.as_bytes()[end - 1] == b'\r' {
+                end -= 1;
+            }
+            let replacement = String::try_from_str_in(replacement, alloc)?;
+            entries
+                .try_push(MatchHunk {
+                    line: first_line,
+                    lines: first..end,
+                    replacement,
+                    byte_start,
+                    byte_end,
+                })
+                .map_err(|r| r.why)?;
+            Ok(())
+        },
+        alloc,
+    )?;
+    let source = if entries.is_empty() {
+        String::new_in(alloc)
+    } else {
+        String::try_from_str_in(src, alloc)?
+    };
+    Ok(SpliceOutcome { rewritten, hunks: MatchHunks { source, entries } })
 }
 
-/// Lightweight span splicer over ascending, non-overlapping `(byte_start, byte_end, replacement)`
-/// tuples without constructing intermediate owned replacement strings.
+/// Applies borrowed edits with the same ordering and validation as [`splice_span_edits`],
+/// without allocating previews or owned replacements.
 pub fn splice_borrowed_edits<A: Allocator + Copy>(
     src: &str,
     edits: &[(usize, usize, &str)],
     alloc: A,
 ) -> Result<String<A>, CodemodError> {
-    let mut rewritten = String::try_with_capacity_in(src.len(), alloc)?;
-    let mut src_cursor = 0usize;
+    splice_range(src, 0..src.len(), edits, |edit| *edit, |_, _, _| Ok(()), alloc)
+}
 
-    for &(byte_start, byte_end, replacement) in edits {
-        if byte_start < src_cursor
-            || byte_end < byte_start
-            || byte_end > src.len()
-            || !src.is_char_boundary(byte_start)
-            || !src.is_char_boundary(byte_end)
-        {
+fn splice_range<'a, A: Allocator + Copy, E>(
+    src: &str,
+    range: core::ops::Range<usize>,
+    edits: &'a [E],
+    view: impl Fn(&'a E) -> (usize, usize, &'a str),
+    mut preview: impl FnMut(usize, usize, &str) -> Result<(), CodemodError>,
+    alloc: A,
+) -> Result<String<A>, CodemodError> {
+    if src.get(range.clone()).is_none() {
+        return Err(CodemodError::InvalidSpanEdit { byte_start: range.start, byte_end: range.end });
+    }
+    // The rule engine emits ordered edits. Allocate a permutation only for unsorted input.
+    let key = |i: usize| {
+        let (start, end, _) = view(&edits[i]);
+        (start, end, i)
+    };
+    let mut order = Vec::new_in(alloc);
+    if (1..edits.len()).any(|i| key(i - 1) > key(i)) {
+        order = Vec::try_with_capacity_in(edits.len(), alloc)?;
+        for i in 0..edits.len() {
+            order.try_push(i).map_err(|r| r.why)?;
+        }
+        order.as_mut_slice().sort_unstable_by_key(|&i| key(i));
+    }
+
+    let mut rewritten = String::try_with_capacity_in(range.len(), alloc)?;
+    let mut cursor = range.start;
+    for i in 0..edits.len() {
+        let index = if order.is_empty() { i } else { order[i] };
+        let (byte_start, byte_end, replacement) = view(&edits[index]);
+        if byte_start < cursor || byte_end > range.end || src.get(byte_start..byte_end).is_none() {
             return Err(CodemodError::InvalidSpanEdit { byte_start, byte_end });
         }
-        if let Some(unchanged) = src.get(src_cursor..byte_start) {
-            rewritten.try_push_str(unchanged)?;
-        }
+        preview(byte_start, byte_end, replacement)?;
+        rewritten.try_push_str(&src[cursor..byte_start])?;
         rewritten.try_push_str(replacement)?;
-        src_cursor = byte_end;
+        cursor = byte_end;
     }
-
-    if let Some(tail) = src.get(src_cursor..) {
-        rewritten.try_push_str(tail)?;
-    }
-
+    rewritten.try_push_str(&src[cursor..range.end])?;
     Ok(rewritten)
 }
 
@@ -842,11 +874,14 @@ fn is_trivia(kind: TokenKind) -> bool {
 }
 
 fn close_for_open(kind: TokenKind) -> Option<TokenKind> {
-    match kind {
-        TokenKind::OpenParen => Some(TokenKind::CloseParen),
-        TokenKind::OpenBracket => Some(TokenKind::CloseBracket),
-        TokenKind::OpenBrace => Some(TokenKind::CloseBrace),
-        _ => None,
+    if kind == TokenKind::OpenParen {
+        Some(TokenKind::CloseParen)
+    } else if kind == TokenKind::OpenBracket {
+        Some(TokenKind::CloseBracket)
+    } else if kind == TokenKind::OpenBrace {
+        Some(TokenKind::CloseBrace)
+    } else {
+        None
     }
 }
 
@@ -1492,7 +1527,7 @@ fn find_rename_path_edits<A: Allocator + Copy>(
                 Some(&t) if is_ident_tok(t.kind) && tok_str(src, t) == seg => {
                     pos += 1;
                 }
-                _ => {
+                Some(_) | None => {
                     matched = false;
                     break;
                 }
@@ -1678,7 +1713,16 @@ fn decode_rust_string_literal(
             }
             Ok(true)
         }
-        _ => Ok(false),
+        LiteralKind::RawStr { n_hashes: None }
+        | LiteralKind::Str { terminated: false }
+        | LiteralKind::Int { .. }
+        | LiteralKind::Float { .. }
+        | LiteralKind::Char { .. }
+        | LiteralKind::Byte { .. }
+        | LiteralKind::ByteStr { .. }
+        | LiteralKind::CStr { .. }
+        | LiteralKind::RawByteStr { .. }
+        | LiteralKind::RawCStr { .. } => Ok(false),
     }
 }
 
@@ -1812,15 +1856,12 @@ fn contains_top_level_use<A: Allocator + Copy>(
             let mut j = tree_start;
             let mut local_depth = 0usize;
             while j < slice.len() {
-                match slice[j].kind {
-                    TokenKind::OpenBrace | TokenKind::OpenParen | TokenKind::OpenBracket => {
-                        local_depth += 1;
-                    }
-                    TokenKind::CloseBrace | TokenKind::CloseParen | TokenKind::CloseBracket => {
-                        local_depth = local_depth.saturating_sub(1);
-                    }
-                    TokenKind::Semi if local_depth == 0 => break,
-                    _ => {}
+                if close_for_open(slice[j].kind).is_some() {
+                    local_depth += 1;
+                } else if is_close_delim(slice[j].kind) {
+                    local_depth = local_depth.saturating_sub(1);
+                } else if slice[j].kind == TokenKind::Semi && local_depth == 0 {
+                    break;
                 }
                 j += 1;
             }
@@ -1883,18 +1924,13 @@ fn group_contains_direct_ident(src: &str, inner: &[LexTok], leaf_text: &str) -> 
         let at_split = if idx == inner.len() {
             true
         } else {
-            match inner[idx].kind {
-                TokenKind::OpenBrace | TokenKind::OpenParen | TokenKind::OpenBracket => {
-                    depth += 1;
-                    false
-                }
-                TokenKind::CloseBrace | TokenKind::CloseParen | TokenKind::CloseBracket => {
-                    depth = depth.saturating_sub(1);
-                    false
-                }
-                TokenKind::Comma if depth == 0 => true,
-                _ => false,
+            let kind = inner[idx].kind;
+            if close_for_open(kind).is_some() {
+                depth += 1;
+            } else if is_close_delim(kind) {
+                depth = depth.saturating_sub(1);
             }
+            kind == TokenKind::Comma && depth == 0
         };
 
         if at_split {
@@ -1938,69 +1974,69 @@ fn find_use_insertion(src: &str) -> UseInsertion {
                 None => break,
             },
         };
-        let (kind, start, end) = cur;
-        match kind {
+        let (kind, _, end) = cur;
+        if matches!(
+            kind,
             TokenKind::Whitespace
-            | TokenKind::LineComment { doc_style: None }
-            | TokenKind::BlockComment { doc_style: None, .. } => {
-                // Whitespace and plain comments before `#![...]` or `//!` are allowed in the file
-                // header without advancing `after_header` unless an inner doc/attr follows.
-            }
+                | TokenKind::LineComment { doc_style: None }
+                | TokenKind::BlockComment { doc_style: None, .. }
+        ) {
+            // Plain comments only belong to the header if an inner doc or attribute follows.
+            continue;
+        }
+        if matches!(
+            kind,
             TokenKind::Frontmatter { .. }
-            | TokenKind::LineComment { doc_style: Some(DocStyle::Inner) }
-            | TokenKind::BlockComment { doc_style: Some(DocStyle::Inner), .. } => {
-                after_header = advance_past_line_end(bytes, end);
+                | TokenKind::LineComment { doc_style: Some(DocStyle::Inner) }
+                | TokenKind::BlockComment { doc_style: Some(DocStyle::Inner), .. }
+        ) {
+            after_header = advance_past_line_end(bytes, end);
+            continue;
+        }
+        if kind == TokenKind::Pound {
+            // Check if this is an inner attribute `#![...]`.
+            let mut look_off = raw_tokens_offset;
+            let mut look_iter = tokenize_from(src, look_off);
+            let mut bang_tok = None;
+            while let Some(t) = next_raw(&mut look_iter, &mut look_off) {
+                if !is_trivia(t.0) {
+                    bang_tok = Some(t);
+                    break;
+                }
             }
-            TokenKind::Pound => {
-                // Check if this is an inner attribute `#![...]`.
-                let mut look_off = raw_tokens_offset;
-                let mut look_iter = tokenize_from(src, look_off);
-                let mut bang_tok = None;
+            let is_inner_attr = bang_tok.is_some_and(|(k, _, _)| k == TokenKind::Bang);
+            if is_inner_attr {
+                let mut bracket_tok = None;
                 while let Some(t) = next_raw(&mut look_iter, &mut look_off) {
                     if !is_trivia(t.0) {
-                        bang_tok = Some(t);
+                        bracket_tok = Some(t);
                         break;
                     }
                 }
-                let is_inner_attr = bang_tok.is_some_and(|(k, _, _)| k == TokenKind::Bang);
-                if is_inner_attr {
-                    let mut bracket_tok = None;
-                    while let Some(t) = next_raw(&mut look_iter, &mut look_off) {
-                        if !is_trivia(t.0) {
-                            bracket_tok = Some(t);
+                if bracket_tok.is_some_and(|(k, _, _)| k == TokenKind::OpenBracket) {
+                    // Consume through matching `]`.
+                    let mut depth = 1usize;
+                    let mut attr_end = look_off;
+                    while depth > 0 {
+                        let Some((k, _, e)) = next_raw(&mut look_iter, &mut look_off) else {
                             break;
+                        };
+                        attr_end = e;
+                        if k == TokenKind::OpenBracket {
+                            depth += 1;
+                        } else if k == TokenKind::CloseBracket {
+                            depth = depth.saturating_sub(1);
                         }
                     }
-                    if bracket_tok.is_some_and(|(k, _, _)| k == TokenKind::OpenBracket) {
-                        // Consume through matching `]`.
-                        let mut depth = 1usize;
-                        let mut attr_end = look_off;
-                        while depth > 0 {
-                            let Some((k, _, e)) = next_raw(&mut look_iter, &mut look_off) else {
-                                break;
-                            };
-                            attr_end = e;
-                            match k {
-                                TokenKind::OpenBracket => depth += 1,
-                                TokenKind::CloseBracket => depth = depth.saturating_sub(1),
-                                _ => {}
-                            }
-                        }
-                        iter = look_iter;
-                        raw_tokens_offset = look_off;
-                        after_header = advance_past_line_end(bytes, attr_end);
-                        continue;
-                    }
+                    iter = look_iter;
+                    raw_tokens_offset = look_off;
+                    after_header = advance_past_line_end(bytes, attr_end);
+                    continue;
                 }
-                // Not an inner attribute (e.g. outer attribute `#[...]`); enter Phase 2.
-                pending = Some((kind, start, end));
-                break;
-            }
-            _ => {
-                pending = Some((kind, start, end));
-                break;
             }
         }
+        pending = Some(cur);
+        break;
     }
 
     // Phase 2: scan leading top-level `use ...;` (and `extern crate ...;`) statements.
@@ -2041,10 +2077,10 @@ fn find_use_insertion(src: &str) -> UseInsertion {
                 let Some(t) = pull_sig(&mut pending, &mut iter, &mut raw_tokens_offset) else {
                     break;
                 };
-                match t.0 {
-                    TokenKind::OpenBracket => depth += 1,
-                    TokenKind::CloseBracket => depth = depth.saturating_sub(1),
-                    _ => {}
+                if t.0 == TokenKind::OpenBracket {
+                    depth += 1;
+                } else if t.0 == TokenKind::CloseBracket {
+                    depth = depth.saturating_sub(1);
                 }
             }
             let Some(after_attr) = pull_sig(&mut pending, &mut iter, &mut raw_tokens_offset) else {
@@ -2069,10 +2105,10 @@ fn find_use_insertion(src: &str) -> UseInsertion {
                     let Some(t) = pull_sig(&mut pending, &mut iter, &mut raw_tokens_offset) else {
                         break;
                     };
-                    match t.0 {
-                        TokenKind::OpenParen => depth += 1,
-                        TokenKind::CloseParen => depth = depth.saturating_sub(1),
-                        _ => {}
+                    if t.0 == TokenKind::OpenParen {
+                        depth += 1;
+                    } else if t.0 == TokenKind::CloseParen {
+                        depth = depth.saturating_sub(1);
                     }
                 }
                 let Some(after_vis) = pull_sig(&mut pending, &mut iter, &mut raw_tokens_offset) else {
@@ -2089,15 +2125,12 @@ fn find_use_insertion(src: &str) -> UseInsertion {
             let mut semi_end = cur.2;
             while let Some(t) = pull_sig(&mut pending, &mut iter, &mut raw_tokens_offset) {
                 semi_end = t.2;
-                match t.0 {
-                    TokenKind::OpenBrace | TokenKind::OpenParen | TokenKind::OpenBracket => {
-                        depth += 1;
-                    }
-                    TokenKind::CloseBrace | TokenKind::CloseParen | TokenKind::CloseBracket => {
-                        depth = depth.saturating_sub(1);
-                    }
-                    TokenKind::Semi if depth == 0 => break,
-                    _ => {}
+                if close_for_open(t.0).is_some() {
+                    depth += 1;
+                } else if is_close_delim(t.0) {
+                    depth = depth.saturating_sub(1);
+                } else if t.0 == TokenKind::Semi && depth == 0 {
+                    break;
                 }
             }
             after_last_use = Some(advance_past_line_end(bytes, semi_end));
@@ -2371,16 +2404,15 @@ fn find_matching_gt(tokens: &[SignificantToken], lt_idx: usize, end_idx: usize) 
             i = tok.matching_close + 1;
             continue;
         }
-        match tok.kind {
-            TokenKind::Lt => depth += 1,
-            TokenKind::Gt => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(i);
-                }
+        if tok.kind == TokenKind::Lt {
+            depth += 1;
+        } else if tok.kind == TokenKind::Gt {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
             }
-            TokenKind::Semi | TokenKind::OpenBrace | TokenKind::CloseBrace => return None,
-            _ => {}
+        } else if matches!(tok.kind, TokenKind::Semi | TokenKind::OpenBrace | TokenKind::CloseBrace) {
+            return None;
         }
         i += 1;
     }
@@ -2411,28 +2443,14 @@ fn rewrite_migrate_subrange<A: Allocator + Copy>(
             alloc,
         )?;
     }
-    if sub_edits.is_empty() {
-        return Ok(String::try_from_str_in(src.get(byte_start..byte_end).unwrap_or(""), alloc)?);
-    }
-    let mut out = String::new_in(alloc);
-    let mut cursor = byte_start;
-    for edit in sub_edits.as_slice() {
-        if edit.byte_start < cursor || edit.byte_end > byte_end {
-            return Err(CodemodError::InvalidSpanEdit {
-                byte_start: edit.byte_start,
-                byte_end: edit.byte_end,
-            });
-        }
-        if let Some(gap) = src.get(cursor..edit.byte_start) {
-            out.try_push_str(gap)?;
-        }
-        out.try_push_str(edit.replacement.as_str())?;
-        cursor = edit.byte_end;
-    }
-    if let Some(tail) = src.get(cursor..byte_end) {
-        out.try_push_str(tail)?;
-    }
-    Ok(out)
+    splice_range(
+        src,
+        byte_start..byte_end,
+        sub_edits.as_slice(),
+        SpanEdit::borrowed,
+        |_, _, _| Ok(()),
+        alloc,
+    )
 }
 
 fn find_migrate_using_alloc_edits<A: Allocator + Copy>(
@@ -2657,50 +2675,25 @@ fn find_migrate_using_alloc_edits_depth<A: Allocator + Copy>(
 // Formatting & line-slicing helpers
 // ---------------------------------------------------------------------------
 
-fn count_newlines(bytes: &[u8]) -> usize {
-    let mut n = 0usize;
-    for &b in bytes {
-        if b == b'\n' {
-            n += 1;
+fn write_prefixed_lines(out: &mut impl fmt::Write, prefix: &str, parts: &[&str]) -> fmt::Result {
+    out.write_str(prefix)?;
+    let mut chars = parts.iter().flat_map(|part| part.chars()).peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' if matches!(chars.peek(), Some('\n') | None) => {}
+            '\n' => {
+                out.write_char('\n')?;
+                out.write_str(prefix)?;
+            }
+            other => out.write_char(other)?,
         }
     }
-    n
+    out.write_char('\n')
 }
 
-fn find_line_start(bytes: &[u8], pos: usize) -> usize {
-    let clamped = pos.min(bytes.len());
-    let mut i = clamped;
-    while i > 0 {
-        i -= 1;
-        if bytes[i] == b'\n' {
-            return i + 1;
-        }
-    }
-    0
-}
-
-fn find_line_end(bytes: &[u8], pos: usize) -> usize {
-    let mut i = pos.min(bytes.len());
-    while i < bytes.len() && bytes[i] != b'\n' {
-        i += 1;
-    }
-    if i > pos && bytes.get(i - 1) == Some(&b'\r') {
-        i -= 1;
-    }
-    i
-}
-
-fn write_prefixed_lines(out: &mut impl fmt::Write, prefix: &str, text: &str) -> fmt::Result {
-    for line in text.split('\n') {
-        let clean = line.strip_suffix('\r').unwrap_or(line);
-        writeln!(out, "{prefix}{clean}")?;
-    }
-    Ok(())
-}
-
-fn write_json_str(out: &mut impl fmt::Write, s: &str) -> fmt::Result {
+fn write_json_str(out: &mut impl fmt::Write, parts: &[&str]) -> fmt::Result {
     out.write_char('"')?;
-    for ch in s.chars() {
+    for ch in parts.iter().flat_map(|part| part.chars()) {
         match ch {
             '"' => out.write_str("\\\"")?,
             '\\' => out.write_str("\\\\")?,
@@ -3040,6 +3033,40 @@ fn paths() {
         assert_eq!(
             splice_borrowed_edits("0123456789", &bad, a),
             Err(CodemodError::InvalidSpanEdit { byte_start: 3, byte_end: 7 })
+        );
+    }
+
+    #[test]
+    fn unordered_spans_preserve_insertion_order_and_original_preview_lines() {
+        let a = heap();
+        let src = "aβ\r\nz!";
+        let edits = [(5, 6, "Z"), (1, 3, "B"), (1, 1, "+"), (7, 7, "?"), (1, 1, "=")];
+        let expected = "a+=B\r\nZ!?";
+        assert_eq!(splice_borrowed_edits(src, &edits, a).expect("borrowed").as_str(), expected);
+        let owned = edits.map(|(byte_start, byte_end, text)| SpanEdit {
+            byte_start,
+            byte_end,
+            replacement: String::try_from_str_in(text, a).expect("replacement"),
+        });
+        let outcome = splice_span_edits(src, &owned, a).expect("owned");
+        assert_eq!(outcome.rewritten.as_str(), expected);
+        let mut previews = outcome.hunks.previews().map(|(hunk, old, parts)| (hunk.line, old, parts));
+        assert_eq!(previews.next(), Some((1, "aβ", ["a", "+", "β"])));
+        assert_eq!(previews.next(), Some((1, "aβ", ["a", "=", "β"])));
+        assert_eq!(previews.next(), Some((1, "aβ", ["a", "B", ""])));
+        assert_eq!(previews.next(), Some((2, "z!", ["", "Z", "!"])));
+        assert_eq!(previews.next(), Some((2, "z!", ["z!", "?", ""])));
+        assert_eq!(previews.next(), None);
+        for (byte_start, byte_end) in [(2, 3), (1, 2), (5, 4), (7, 8)] {
+            let bad = [(byte_start, byte_end, "x")];
+            assert_eq!(
+                splice_borrowed_edits(src, &bad, a),
+                Err(CodemodError::InvalidSpanEdit { byte_start, byte_end })
+            );
+        }
+        assert_eq!(
+            splice_borrowed_edits(src, &[(1, 1, "x"), (0, 3, "a")], a),
+            Err(CodemodError::InvalidSpanEdit { byte_start: 1, byte_end: 1 })
         );
     }
 

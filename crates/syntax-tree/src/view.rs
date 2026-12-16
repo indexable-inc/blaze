@@ -343,11 +343,11 @@ impl<'t, L: Language> Node<'t, L> {
     }
 
     pub fn first_token(self) -> Option<Token<'t, L>> {
-        self.first_child_or_token()?.first_token()
+        self.first_child_or_token()?.edge_token(|node| node.first_child_or_token())
     }
 
     pub fn last_token(self) -> Option<Token<'t, L>> {
-        self.last_child_or_token()?.last_token()
+        self.last_child_or_token()?.edge_token(|node| node.last_child_or_token())
     }
 
     #[inline]
@@ -436,7 +436,13 @@ impl<'t, L: Language> Node<'t, L> {
         <TokenAtOffset<Token<'t, L>>>::at::<Element<'t, L>>(
             self.text_range(),
             offset,
-            |range| self.child_or_token_at_range(range),
+            // Jump to the leaf covering the byte. Only a lazy leaf needs
+            // another search, in its part, which has no lazy nodes.
+            |range| {
+                let (place, at) = self.inner();
+                let leaf = place.tree.last_starting(at, range.start())?;
+                Some(place.element(leaf))
+            },
             |it, offset| it.token_at_offset(offset),
         )
     }

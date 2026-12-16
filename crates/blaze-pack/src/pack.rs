@@ -367,7 +367,7 @@ impl Sink for Fixed<'_> {
     fn room(&mut self, more: usize, _exact: bool) -> Result<(), PackRefused> {
         match self.len.checked_add(more) {
             Some(end) if end <= self.buf.len() => Ok(()),
-            _ => Err(PackRefused::RoomOver { room: self.buf.len() as u64 }),
+            Some(_) | None => Err(PackRefused::RoomOver { room: self.buf.len() as u64 }),
         }
     }
 
@@ -585,14 +585,15 @@ impl<'a, S: Sink> Builder<'a, S> {
 
     /// The next bytes of the file begun last.
     pub fn append(&mut self, bytes: &[u8]) -> Result<(), PackRefused> {
+        // A failed begin may already have sealed and compressed the preceding row.
+        let Some(row) = self.rows.get_mut(self.sealed) else {
+            return Err(PackRefused::Form { why: "file bytes without an open file" });
+        };
         let len_u64 = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
         let left = self.limits.most_bytes.saturating_sub(self.raw_total);
         if len_u64 > left {
             return Err(PackRefused::BytesOver { most: self.limits.most_bytes });
         }
-        let Some(row) = self.rows.last_mut() else {
-            return Err(PackRefused::Form { why: "file bytes before any file" });
-        };
         self.out.room(bytes.len(), false)?;
         self.out.extend(bytes);
         row.raw_len = row.raw_len.saturating_add(len_u64);
@@ -700,25 +701,20 @@ fn mode_byte(mode: Mode) -> u8 {
 }
 
 /// Whether a link at `path` to `target` (relative, `/`-separated) stays inside the folder:
-/// resolved part by part from the link's own folder, never above the top. An absolute target
-/// or one with a `\` or a NUL is outside.
+/// only leading parent steps can be resolved from the link's known directory.
 pub(crate) fn link_inside(path: &str, target: &[u8]) -> bool {
     let Ok(target) = core::str::from_utf8(target) else { return false };
-    if target.is_empty() || target.starts_with('/') || target.contains('\\') || target.contains('\0') {
+    if target.is_empty() || tree::bad_relative_path(target).is_some() {
         return false;
     }
-    // Depth below the top of the link's folder.
-    let mut depth = path.matches('/').count() as i64;
+    let mut parents = path.matches('/').count();
     for part in target.split('/') {
         match part {
             "" | "." => {}
-            ".." => {
-                depth -= 1;
-                if depth < 0 {
-                    return false;
-                }
-            }
-            _ => depth += 1,
+            ".." if parents == 0 => return false,
+            ".." => parents -= 1,
+            // A named component may itself be a link to the root.
+            _ => parents = 0,
         }
     }
     true
@@ -844,8 +840,8 @@ impl<'b> FileEntry<'b> {
         if self.mode == Mode::Submodule {
             return Err(self.submodule_err(self.path));
         }
-        match self.codec {
-            Codec::Raw => Ok(FileBytes::Borrowed(self.stored)),
+        let bytes = match self.codec {
+            Codec::Raw => FileBytes::Borrowed(self.stored),
             Codec::Zstd | Codec::ZstdRustDict => {
                 let raw_usize = usize::try_from(self.raw_len)
                     .map_err(|cause| PackRefused::Integer { field: "decompressed length", cause })?;
@@ -859,9 +855,13 @@ impl<'b> FileEntry<'b> {
                 if out.len() != raw_usize {
                     return Err(PackRefused::Form { why: "decompressed length does not match row" });
                 }
-                Ok(FileBytes::Owned(out))
+                FileBytes::Owned(out)
             }
+        };
+        if self.mode == Mode::Link && !link_inside(self.path, bytes.as_slice()) {
+            return Err(PackRefused::LinkOut { path: Cut::of(self.path.as_bytes()) });
         }
+        Ok(bytes)
     }
 
     /// Reads this file's uncompressed bytes as a `&'f [u8]` slice: zero-copy `&'b [u8]` when
@@ -993,8 +993,27 @@ impl<'b> PackView<'b> {
             let end = start.checked_add(usize::from(row.path_len)).ok_or(form("path range overflow"))?;
             let path = core::str::from_utf8(self.bytes.get(start..end).ok_or(form("a row outside its record"))?)
                 .map_err(PackRefused::PathEncoding)?;
-            if last.is_some_and(|last| last.as_bytes() >= path.as_bytes()) {
-                return Err(form("rows out of order or twice"));
+            if let Some(why) = tree::bad_path(path) {
+                return Err(PackRefused::Tree(TreeProblem::Path { path: Cut::of(path.as_bytes()), why }));
+            }
+            if let Some(previous) = last {
+                let shared = previous.bytes().zip(path.bytes()).take_while(|(a, b)| a == b).count();
+                let next = path.as_bytes().get(shared);
+                if previous.as_bytes().get(shared) >= next {
+                    return Err(form("rows out of order or twice"));
+                }
+                // Earlier slashes are shared with the validated previous row. A longer
+                // ancestor would sort after that row. Only a slash at the first difference
+                // can introduce a conflict, possibly separated by punctuation (a, a!, a/b).
+                if next == Some(&b'/') {
+                    let parent = &path[..shared];
+                    if previous.len() == shared || self.find_index_before(parent, at).is_some() {
+                        return Err(PackRefused::Tree(TreeProblem::Under {
+                            path: Cut::of(parent.as_bytes()),
+                            under: Cut::of(path.as_bytes()),
+                        }));
+                    }
+                }
             }
             last = Some(path);
         }
@@ -1070,7 +1089,12 @@ impl<'b> PackView<'b> {
 
     /// Zero-copy index lookup of `path` by binary search (never decompresses payload).
     pub fn find_index(&self, path: &str) -> Option<usize> {
-        let (mut low, mut high) = (0, self.n);
+        self.find_index_before(path, self.n)
+    }
+
+    // During open, only rows before the current one have validated offsets and UTF-8.
+    fn find_index_before(&self, path: &str, mut high: usize) -> Option<usize> {
+        let mut low = 0;
         while low < high {
             let mid = low + (high - low) / 2;
             let entry = self.entry(mid);
@@ -1182,8 +1206,99 @@ impl<'b> PackView<'b> {
 
 #[cfg(test)]
 mod bl_source_tests {
-    use super::{Builder, Kind, Limits, Mode, PackRefused, PackView};
-    use crate::Blake3;
+    use super::{Builder, FOOTER, HEADER, Kind, Limits, Mode, PackRefused, PackView};
+    use crate::{Blake3, Cut, tree::TreeProblem};
+
+    const SMALL: Limits = Limits { most_files: 8, most_bytes: 256, most_path: 128 };
+
+    #[test]
+    fn reader_refuses_descendants_even_with_intervening_siblings() {
+        let alloc = blaze_own::testing::heap().alloc();
+        for mode in [Mode::File, Mode::Link] {
+            let mut builder = Builder::new(Kind::Tree, [0; 32], SMALL, 0, alloc).expect("builder");
+            builder.file("a", mode, b"x").expect("parent");
+            builder.file("a!", Mode::File, b"").expect("sibling");
+            builder.file("b/y", Mode::File, b"").expect("child");
+            let mut packed = builder.finish().expect("valid tree");
+            let paths = PackView::open(&packed).expect("valid pack").paths_at;
+            packed[paths + 3] = b'a';
+            let footer_at = packed.len() - FOOTER;
+            let (body, footer) = packed.as_mut_slice().split_at_mut(footer_at);
+            footer.copy_from_slice(&Blake3::of(body).0);
+            assert!(matches!(
+                PackView::open(&packed),
+                Err(PackRefused::Tree(TreeProblem::Under { path, under }))
+                    if path.bytes() == b"a" && under.bytes() == b"a/y"
+            ));
+        }
+    }
+
+    #[test]
+    fn verified_rows_still_require_portable_names_and_link_targets() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut builder = Builder::new(Kind::Tree, [0; 32], SMALL, 0, alloc).expect("builder");
+        builder.file("d/l", Mode::Link, b"../x").expect("relative link");
+        let mut packed = builder.finish().expect("leading parent inside tree");
+        let paths = PackView::open_verified(&packed).expect("valid pack").paths_at;
+        packed[HEADER..HEADER + 4].copy_from_slice(b"x/..");
+        let view = PackView::open_verified(&packed).expect("targets checked on read");
+        assert!(matches!(view.read_at(0, alloc), Err(PackRefused::LinkOut { .. })));
+        for name in [b"C:x", b"a\\b", b"x\0y"] {
+            packed[paths..paths + 3].copy_from_slice(name);
+            assert!(matches!(
+                PackView::open_verified(&packed),
+                Err(PackRefused::Tree(TreeProblem::Path { .. }))
+            ));
+        }
+    }
+
+    #[test]
+    fn builder_rejects_parent_steps_after_links_and_drive_targets() {
+        let alloc = blaze_own::testing::heap().alloc();
+        for target in ["redirect/../x", "../C:x", "../../x"] {
+            let mut builder = Builder::new(Kind::Tree, [0; 32], SMALL, 0, alloc).expect("builder");
+            builder.file("d/redirect", Mode::Link, b"..").expect("root link");
+            builder.file("d/l", Mode::Link, target.as_bytes()).expect("second link");
+            assert!(matches!(builder.finish(), Err(PackRefused::LinkOut { .. })));
+        }
+    }
+
+    #[test]
+    fn failed_begin_leaves_no_writable_row() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let limits = Limits { most_files: 1, ..SMALL };
+        let mut builder = Builder::new(Kind::Tree, [0; 32], limits, 0, alloc).expect("builder");
+        builder.file("link", Mode::Link, b"x").expect("link");
+        assert!(matches!(builder.begin("next", Mode::File, 0), Err(PackRefused::FilesOver { .. })));
+        assert!(matches!(builder.append(b"/.."), Err(PackRefused::Form { .. })));
+        let packed = builder.finish().expect("sealed link intact");
+        let view = PackView::open(&packed).expect("valid pack");
+        assert_eq!(view.entry(0).blake3, Blake3::of(b"x"));
+        assert_eq!(view.read_at(0, alloc).expect("link").bytes.as_slice(), b"x");
+    }
+
+    #[test]
+    fn folded_conflicts_keep_byte_order_and_original_spelling() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut builder = Builder::new(Kind::Tree, [0; 32], SMALL, 0, alloc).expect("builder");
+        for path in ["a/ß", "a/ss/x", "a!/É/z", "a!/e\u{301}/y"] {
+            builder.file(path, Mode::File, b"").expect("file");
+        }
+        // Component order visits a before a!, but a! sorts before a/ in the listing.
+        assert!(matches!(
+            builder.finish(),
+            Err(PackRefused::Tree(TreeProblem::Twice { path }))
+                if path == Cut::of("a!/É".as_bytes())
+        ));
+        let mut builder = Builder::new(Kind::Tree, [0; 32], SMALL, 0, alloc).expect("builder");
+        builder.file("ß", Mode::Link, b"x").expect("link");
+        builder.file("ss/y", Mode::File, b"").expect("child");
+        assert!(matches!(
+            builder.finish(),
+            Err(PackRefused::Tree(TreeProblem::Under { path, under }))
+                if path.bytes() == "ß".as_bytes() && under.bytes() == b"ss/y"
+        ));
+    }
 
     #[test]
     fn reservation_must_fit_the_header_too() {

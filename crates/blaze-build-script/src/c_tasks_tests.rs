@@ -233,10 +233,12 @@ impl Area for AreaOf<'_> {
 #[derive(Default)]
 struct Store {
     held: std::vec::Vec<(ContentId, std::vec::Vec<u8>)>,
+    gets: usize,
 }
 
 impl CStore for Store {
     fn get(&mut self, key: ContentId, into: &mut blaze_own::cap::Vec<u8>) -> Result<bool, StoreFailed> using alloc: Alloc<'_> {
+        self.gets += 1;
         into.clear();
         match self.held.iter().find(|(k, _)| *k == key) {
             Some((_, bytes)) => {
@@ -803,61 +805,241 @@ fn decode_verified_file_record_distinguishes_present_evicted_and_damaged() {
     assert_eq!(decode_verified_file_record(&raw, &area), VerifiedRecord::Evicted);
 }
 
-/// Even when all `PATH_SETS` slots for a unit's `pre_key` are occupied, evicting the matching
-/// slot's object blob from `Area` must return `Looked::Miss` (and recover via `admit` reusing
-/// the existing slot) rather than failing with `TaskError::PathSets`.
+/// The same source and directory listings can select many different transitive headers.
+/// Changing the selector's contents must route directly to that branch, even after GC.
 #[test]
-fn full_path_sets_recovers_from_evicted_area_blob() {
-    use crate::c_tasks::{Looked, PATH_SETS, admit, look};
+fn header_variants_share_one_pre_key_without_scanning_history() {
+    use crate::c_tasks::{Looked, admit, look};
 
     let alloc = blaze_own::testing::heap().alloc();
     let bytes = script_record(alloc);
-    let outputs = OutputsRef::open(&bytes).unwrap_or_else(|e| panic!("{e:?}"));
-    let demand = script_demand(&outputs, alloc);
-    let demand_strs: std::vec::Vec<&str> = demand.iter().map(|d| d.as_str()).collect();
-    let plan = plan(&outputs, &roots(), &demand_strs, alloc).unwrap_or_else(|e| panic!("{e:?}"));
+    let outputs = OutputsRef::open(&bytes).expect("opens");
+    let plan = plan(&outputs, &roots(), &["libfoo.a"], alloc).expect("plans");
     let unit = &plan.units[0];
     let tc = toolchain(7);
     let files = core::cell::RefCell::new(Files::default());
+    let mut area = AreaOf(&files);
     let mut store = Store::default();
     let mut world = World::new("/host/a");
+    let selector = "/package/include/h.h";
+    for variant in 0..64 {
+        world.set(&format!("/deps/lib/header_{variant}.h"), &format!("value {variant}"));
+    }
 
-    // Populate all `PATH_SETS` slots by varying a synthetic read set per slot.
-    let mut last_file = None;
-    for slot in 0..PATH_SETS {
-        let header = std::format!("/package/include/slot_{slot}.h");
-        world.set(&header, &std::format!("/* slot {slot} */"));
-        let Looked::Miss { pre, free_slot } = look("foo", unit, &tc, world.of(unit.state), &AreaOf(&files), &mut store, alloc)
-            .unwrap_or_else(|e| panic!("slot {slot} look: {e:?}"))
-        else {
-            panic!("expected cold miss for slot {slot}");
+    for variant in 0..64 {
+        let header = format!("/deps/lib/header_{variant}.h");
+        world.set(selector, &header);
+        let Looked::Miss { pre, free_slot } = look("foo", unit, &tc, &world, &area, &mut store, alloc).expect("look") else {
+            panic!("stale hit for header {variant}");
         };
-        assert_eq!(free_slot, slot);
-        let obj = AreaOf(&files).put(std::format!("obj-{slot}").as_bytes()).expect("put obj");
-        admit("foo", unit, pre, free_slot, obj, [header.as_str()], &roots(), world.of(unit.state), &mut store, alloc)
-            .unwrap_or_else(|e| panic!("slot {slot} admit: {e:?}"));
-        last_file = Some((obj, header));
+        let object = area.put(header.as_bytes()).expect("object");
+        let reads = [unit.source, selector, header.as_str()];
+        admit("foo", unit, pre, free_slot, object, reads, &roots(), &world, &mut store, alloc).expect("record variant");
     }
 
-    // Evict every blob from `Area` while all `PATH_SETS` slots remain occupied in `store`.
-    let (evicted_obj, last_header) = last_file.expect("last slot");
+    for variant in [0, 31, 32, 63] {
+        let header = format!("/deps/lib/header_{variant}.h");
+        world.set(selector, &header);
+        let before = store.gets;
+        let Looked::Hit(found) = look("foo", unit, &tc, &world, &area, &mut store, alloc).expect("look again") else {
+            panic!("lost header variant {variant}");
+        };
+        assert!(store.gets - before <= 4, "one selector change must not probe unrelated variants");
+        assert_eq!(files.borrow().bytes(found.file()), Some(header.as_bytes()));
+    }
+
+    let header = "/deps/lib/header_63.h";
+    world.set(header, "changed dependency");
+    assert!(matches!(look("foo", unit, &tc, &world, &area, &mut store, alloc), Ok(Looked::Miss { .. })));
+    world.set(header, "value 63");
     files.borrow_mut().held.clear();
-    let Looked::Miss { pre, free_slot } = look("foo", unit, &tc, world.of(unit.state), &AreaOf(&files), &mut store, alloc)
-        .unwrap_or_else(|e| panic!("full-slots evicted look should miss, not PathSets: {e:?}"))
-    else {
-        panic!("evicted blob must not hit");
+    let Looked::Miss { pre, free_slot } = look("foo", unit, &tc, &world, &area, &mut store, alloc).expect("evicted") else {
+        panic!("evicted object hit");
     };
-    assert_eq!(free_slot, PATH_SETS);
+    let rebuilt = area.put_verified(header.as_bytes()).expect("rebuild");
+    let reads = [header, selector, unit.source, selector];
+    admit("foo", unit, pre, free_slot, rebuilt.file(), reads, &roots(), &world, &mut store, alloc).expect("re-admit");
+    assert_eq!(look("foo", unit, &tc, &world, &area, &mut store, alloc).expect("rebuilt"), Looked::Hit(rebuilt));
+}
 
-    // Recompile & re-admit the same read set: must reuse its existing slot and hit again.
-    let rebuilt = AreaOf(&files).put(std::format!("obj-{}", PATH_SETS - 1).as_bytes()).expect("reput");
-    assert_eq!(rebuilt, evicted_obj);
-    admit("foo", unit, pre, free_slot, rebuilt, [last_header.as_str()], &roots(), world.of(unit.state), &mut store, alloc)
-        .unwrap_or_else(|e| panic!("re-admit into full slots must reuse matching slot: {e:?}"));
-    let hit = look("foo", unit, &tc, world.of(unit.state), &AreaOf(&files), &mut store, alloc)
-        .unwrap_or_else(|e| panic!("rebuilt look: {e:?}"));
-    match hit {
-        Looked::Hit(verified) => assert_eq!(verified.file(), rebuilt),
-        Looked::Miss { .. } => panic!("expected hit after rebuilding evicted blob"),
+#[test]
+fn incomplete_dependency_reports_cannot_publish_objects() {
+    use crate::c_tasks::{Looked, admit, look};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let bytes = script_record(alloc);
+    let outputs = OutputsRef::open(&bytes).expect("opens");
+    let plan = plan(&outputs, &roots(), &["libfoo.a"], alloc).expect("plans");
+    let unit = &plan.units[0];
+    let files = core::cell::RefCell::new(Files::default());
+    let mut area = AreaOf(&files);
+    let mut store = Store::default();
+    let world = World::new("/host/a");
+    let object = area.put(b"incomplete").expect("object");
+    let reports: [&[&str]; 2] = [&["/package/include/h.h"], &[unit.source, "/package/include/missing.h"]];
+    for report in reports {
+        let Looked::Miss { pre, free_slot } = look("foo", unit, &toolchain(7), &world, &area, &mut store, alloc).expect("cold") else {
+            panic!("incomplete read list was cached");
+        };
+        let result = admit("foo", unit, pre, free_slot, object, report.iter().copied(), &roots(), &world, &mut store, alloc);
+        assert!(result.is_err(), "accepted incomplete report {report:?}");
+        assert!(store.held.is_empty(), "published before validating {report:?}");
     }
+}
+
+#[test]
+fn object_keys_preserve_driver_flags_search_order_and_toolchain() {
+    use crate::c_tasks::{Request, pre_key, read};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let obj = format!("{OUT}/a.o");
+    let key = |driver: &str, flags: &[&str], tc: &Toolchain<'_>| {
+        let joined = flags.join("\0");
+        let text = [driver, joined.as_str(), "-o", obj.as_str(), "-c", "/package/src/a.c"].join("\0");
+        let Request::Object(unit) = read(0, 0, &text, &roots(), alloc).expect("read") else { panic!("expected object") };
+        pre_key(&unit, [1; 32], tc)
+    };
+    let flags = ["-v", "-O2", "-DX=1", "-I/package/include", "-I/deps/lib", "--sysroot=/sdk"];
+    let tc = toolchain(1);
+    let base = key("cc", &flags, &tc);
+    assert_ne!(base, key("c++", &flags, &tc));
+    assert_ne!(base, key("cc", &flags, &Toolchain { target: "x86_64-apple-darwin", ..tc }));
+    assert_ne!(base, key("cc", &flags, &Toolchain { sdk: b"other sdk", ..tc }));
+    assert_ne!(base, key("cc", &flags, &Toolchain { kind: CompilerKind::Cfront, ..tc }));
+    for (at, flag) in [(1, "-O3"), (2, "-DX=2"), (3, "-I/package/src"), (5, "--sysroot=/sdk/other")] {
+        let mut changed = flags;
+        changed[at] = flag;
+        assert_ne!(base, key("cc", &changed, &tc), "ignored {flag}");
+    }
+    let mut reordered = flags;
+    reordered.swap(3, 4);
+    assert_ne!(base, key("cc", &reordered, &tc));
+    let relative = ["cc", "-Irelative", "-o", obj.as_str(), "-c", "/package/src/a.c"].join("\0");
+    assert_eq!(read(0, 0, &relative, &roots(), alloc).expect_err("unrooted include").why, RequestWhy::HostPath);
+    for flag in ["-Wp,-I/other", "-march=native", "-mcpu=native", "@response"] {
+        let text = ["cc", flag, "-o", obj.as_str(), "-c", "/package/src/a.c"].join("\0");
+        assert!(read(0, 0, &text, &roots(), alloc).is_err(), "admitted {flag}");
+    }
+}
+
+#[test]
+fn missing_state_read_preserves_the_next_header() {
+    use crate::c_tasks::{PATH_SET_MAGIC, PathSet, StateToday, object_key};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut paths = PATH_SET_MAGIC.to_vec();
+    paths.extend_from_slice(&3u32.to_le_bytes());
+    paths.extend_from_slice(&0u32.to_le_bytes());
+    paths.extend_from_slice(format!("{OUT}/a.h\0{OUT}/b.h\0{OUT}/c.h\0").as_bytes());
+    let set = PathSet::open(&paths).expect("sorted read set");
+    let rest = World::new("/host/a");
+    let key = |held: &str, final_text: &str| {
+        let record = state_record(&[], &[&[("b.h", Some(held)), ("c.h", None)]], &[("c.h", final_text)], alloc);
+        let outputs = OutputsRef::open(&record).expect("state record");
+        let today = StateToday { outputs: &outputs, state: 0, rest: &rest };
+        object_key(ContentId([1; 32]), &set, &today).expect("dependency facts")
+    };
+    let base = key("B", "C");
+    assert_ne!(base, key("edited", "C"));
+    assert_ne!(base, key("B", "edited"));
+}
+
+#[test]
+fn path_sets_reject_corruption_and_bind_the_file_listing_boundary() {
+    use crate::c_tasks::{PATH_SET_MAGIC, PathSet, object_key};
+
+    let record = |reads: u32, listed: u32, paths: &[u8]| {
+        let mut bytes = PATH_SET_MAGIC.to_vec();
+        bytes.extend_from_slice(&reads.to_le_bytes());
+        bytes.extend_from_slice(&listed.to_le_bytes());
+        bytes.extend_from_slice(paths);
+        bytes
+    };
+    for bytes in [
+        record(u32::MAX, 1, b""),
+        record(1, 0, b"/\xff\0"),
+        record(1, 0, b"/a"),
+        record(1, 0, b"/a\0\0"),
+        record(1, 0, b"relative\0"),
+        record(2, 0, b"/a\0/a\0"),
+        record(0, 2, b"/b\0/a\0"),
+    ] {
+        assert!(PathSet::open(&bytes).is_none(), "accepted {bytes:?}");
+    }
+    // Both facts are absent today, so only the file/listing boundary distinguishes these keys.
+    let world = World::new("/host/a");
+    let key = |bytes: &[u8]| object_key(ContentId([1; 32]), &PathSet::open(bytes).expect("path set"), &world).expect("facts");
+    assert_ne!(key(&record(1, 0, b"/package/gone\0")), key(&record(0, 1, b"/package/gone\0")));
+}
+
+#[test]
+fn archive_append_keeps_duplicates_and_replace_uses_member_names() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let (a, b, new, lib) = (format!("{OUT}/a.o"), format!("{OUT}/b.o"), format!("{OUT}/dir/a.o"), format!("{OUT}/libx.a"));
+    let (a, b, new, lib) = (a.as_str(), b.as_str(), new.as_str(), lib.as_str());
+    let requests: [(&[&str], u32); 7] = [
+        (&["cc", "-c", "/package/a.c", "-o", a], 0),
+        (&["cc", "-c", "/package/b.c", "-o", b], 0),
+        (&["cc", "-c", "/package/new.c", "-o", new], 0),
+        (&["ar", "cq", lib, a, b], 0),
+        (&["ar", "q", lib, b], 0),
+        (&["ar", "r", lib, new], 0),
+        (&["ar", "d", lib, "b.o"], 0),
+    ];
+    let bytes = state_record(&requests[..6], &[&[]], &[], alloc);
+    let outputs = OutputsRef::open(&bytes).expect("opens");
+    let planned = plan(&outputs, &roots(), &["libx.a"], alloc).expect("plans");
+    let members = planned.archives[0].members.iter().map(|index| planned.units[*index as usize].output);
+    assert!(members.eq([new, b, b]));
+
+    let bytes = state_record(&requests, &[&[]], &[], alloc);
+    let outputs = OutputsRef::open(&bytes).expect("opens");
+    let Err(PlanError::Request { error, .. }) = plan(&outputs, &roots(), &["libx.a"], alloc) else {
+        panic!("unsupported archive deletion must stop planning");
+    };
+    assert_eq!((error.request, error.why), (6, RequestWhy::ArOperation));
+
+    let mut reordered = requests;
+    reordered.swap(0, 3);
+    let bytes = state_record(&reordered[..6], &[&[]], &[], alloc);
+    let outputs = OutputsRef::open(&bytes).expect("opens");
+    assert_eq!(plan(&outputs, &roots(), &["libx.a"], alloc).expect_err("append before compile"),
+        PlanError::MemberNotCompiled { archive: lib, member: a });
+}
+
+#[test]
+fn snapshots_open_only_under_the_digest_of_their_actual_bytes() {
+    use crate::outputs::RecordError;
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut bytes = state_record(&[], &[&[("a.h", Some("A")), ("b.h", Some("B"))], &[("a.h", Some("B"))]], &[], alloc);
+    let opened = OutputsRef::open(&bytes).expect("shared held bytes");
+    assert_eq!(opened.c_held(&snap_digest(b"B")), Some(b"B".as_slice()));
+    // The final section is the concatenated blob area. Keep all paths, lengths,
+    // offsets and digest references unchanged while modifying a header.
+    *bytes.last_mut().expect("held header") ^= 1;
+    assert!(matches!(OutputsRef::open(&bytes), Err(RecordError::CInput { .. })));
+}
+
+#[test]
+fn snapshots_require_a_single_sorted_relative_spelling_for_each_file() {
+    use crate::outputs::RecordError;
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let bytes = state_record(&[], &[&[("missing.h", None)]], &[], alloc);
+    assert!(matches!(OutputsRef::open(&bytes), Err(RecordError::CInput { .. })));
+    for name in ["", "/x", "x//y", "x/../y", "x/.", "x\0y"] {
+        let bytes = state_record(&[], &[&[(name, Some("A"))]], &[], alloc);
+        assert!(matches!(OutputsRef::open(&bytes), Err(RecordError::CInput { .. })), "{name:?}");
+    }
+    for name in ["b.h", "a.h"] {
+        let bytes = state_record(&[], &[&[("b.h", Some("B")), (name, Some("A"))]], &[], alloc);
+        assert!(matches!(OutputsRef::open(&bytes), Err(RecordError::CInput { .. })), "{name:?}");
+    }
+    let bytes = state_record(&[], &[&[("a.h", None), ("b.h", None)]], &[("a.h", "A"), ("b.h", "B")], alloc);
+    let mut record = OutputsRef::open(&bytes).expect("sorted final files").to_owned(alloc);
+    record.files.swap(0, 1);
+    let mut broken = GuardedVec::new_in(alloc);
+    record.encode_into(&mut broken);
+    assert!(matches!(OutputsRef::open(&broken), Err(RecordError::OutDir { .. })));
 }

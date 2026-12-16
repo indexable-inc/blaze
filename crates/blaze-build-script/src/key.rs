@@ -10,7 +10,7 @@
 //!   so a read of one variable cannot be told from the rest, and the unit's configuration is
 //!   what it varies with anyway;
 //! - the answers the sandbox gives to a spawn: the pinned compiler's version text and the
-//!   probe table ([`crate::probe::answers_id`]), and the C mode ([`CMode`]);
+//!   probe table ([`crate::probe::answers_id`]), target and cfg tables, and the C mode ([`CMode`]);
 //! - the runner's limits, which decide whether a run is cut off.
 //!
 //! The run's reads (`file:`, `dir:`, `stat:` subjects with the digests found, as the sandbox
@@ -18,6 +18,8 @@
 //! did not read leaves its record found.
 
 #![blaze::sans_io]
+
+use std::sync::OnceLock;
 
 use blaze_ids::{ContentId, Hasher};
 
@@ -101,6 +103,30 @@ impl<'k> HostToolKey<'k> {
     }
 }
 
+/// The same target tables used by the native and traced `--print=cfg` handlers.
+pub const RUSTC_ANSWERS: &str = include_str!("../../../pins/answers/rustc.json");
+/// Additional cfg answers for targets defined by Blaze.
+pub const OWN_TARGET_ANSWERS: &str = include_str!("../../../pins/answers/own_targets.json");
+
+/// A script can explicitly query a triple other than HOST or TARGET. Bind every
+/// answer it can observe, hashing these immutable tables only once per process.
+fn print_answers() -> &'static ContentId {
+    static ID: OnceLock<ContentId> = OnceLock::new();
+    ID.get_or_init(|| {
+        let mut hasher = Hasher::new("blaze build-script rustc print answers 1");
+        hasher
+            .part(RUSTC_ANSWERS.as_bytes())
+            .part(OWN_TARGET_ANSWERS.as_bytes())
+            .part(blaze_pins::RUST_TXT.as_bytes())
+            // The target-features header, lists and architecture dispatch live together.
+            .part(include_str!("probe.rs").as_bytes());
+        for row in &blaze_pins::ARCHIVES {
+            hasher.part(row.host.as_bytes()).part(row.target.as_bytes());
+        }
+        hasher.finish()
+    })
+}
+
 /// The domain of the base key; a change to what it covers takes the next number.
 /// The outputs record's layout word is hashed in too, so a record of another layout is never
 /// looked up under a key of this one. 3: a deferred C request's relative paths are rooted at
@@ -109,7 +135,8 @@ impl<'k> HostToolKey<'k> {
 /// `--param` value is no longer taken for a path (`rooted` made it `/package/ssp-buffer-size=4`).
 /// 5: compiler probes (`cc-probe`) are recorded per probe in the script's read list instead of
 /// hashing the whole `pins/answers/clang.json` table into every script's base key.
-pub const DOMAIN: &str = "blaze v2 build-script run 5";
+/// 6: target-specific Rust print answers and corrected deferred C probe routing.
+pub const DOMAIN: &str = "blaze v2 build-script run 6";
 
 /// The base key.
 pub fn base(inputs: &KeyInputs<'_>, scratch: &mut crate::guarded::GuardedVec<'_, u8>) -> ContentId {
@@ -122,6 +149,7 @@ pub fn base(inputs: &KeyInputs<'_>, scratch: &mut crate::guarded::GuardedVec<'_,
         .part(&inputs.module)
         .part(scratch)
         .id(&inputs.answers)
+        .id(print_answers())
         .update(&[inputs.c_mode as u8])
         .update(&l.fuel.to_le_bytes())
         .update(&l.memory.to_le_bytes())
