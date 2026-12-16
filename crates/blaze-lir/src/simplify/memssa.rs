@@ -457,6 +457,8 @@ fn op_may_trap_or_diverge(view: &View<'_>, inst: usize) -> bool {
             | Op::TailCallIndirect
             | Op::Asm
             | Op::AsmBr
+            | Op::DynAlloca
+            | Op::GpuBarrier
             | Op::Suspend
             | Op::Trap
             | Op::Unreachable
@@ -469,9 +471,17 @@ fn op_may_trap_or_diverge(view: &View<'_>, inst: usize) -> bool {
 // Canonical Alias & Escape Analysis (One Home, Rule 30)
 // ============================================================================
 
+/// Ignore ranges crossing the signed target address boundary. Two distinct
+/// host offsets can denote the same byte after pointer-width truncation.
+fn checked_ptr_sum(ptr_bits: u32, off: i64, delta: i64) -> Option<i64> {
+    let sum = off.checked_add(delta)?;
+    (ptr_bits == 64 || i32::try_from(sum).is_ok()).then_some(sum)
+}
+
 /// Function-wide slot escape classification, `BaseObj` pointer-provenance table, and Tree Borrows
 /// (PLDI '25) protector/escape metadata (SoA flat arrays).
 pub struct AliasAnalysis<A: Allocator> {
+    ptr_bits: u32,
     slot_escape: Vec<SlotEscape, A>,
     /// Per SSA instruction: canonical root memory object ([`BaseObj`]) this pointer derives from.
     val_base: Vec<BaseObj, A>,
@@ -596,15 +606,14 @@ impl<A: Allocator + Copy> AliasAnalysis<A> {
                             continue;
                         }
                         let base_slot = at_u32(&val_slot, base);
-                        let (off, known) = if at_bool(&val_off_known, base)
-                            && let Some(delta) = const_i64(view, by)
-                            && let Some(sum) = at_i64(&val_off, base).checked_add(delta)
-                        {
-                            (sum, true)
+                        let off = if at_bool(&val_off_known, base) {
+                            const_i64(view, by).and_then(|delta| {
+                                checked_ptr_sum(view.head.ptr_bits, at_i64(&val_off, base), delta)
+                            })
                         } else {
-                            (0, false)
+                            None
                         };
-                        (base_obj, base_slot, off, known)
+                        (base_obj, base_slot, off.unwrap_or(0), off.is_some())
                     }
                     Op::Freeze | Op::Bitcast => {
                         let src = to_idx(at_u32(view.data, inst));
@@ -778,6 +787,7 @@ impl<A: Allocator + Copy> AliasAnalysis<A> {
         }
 
         Self {
+            ptr_bits: view.head.ptr_bits,
             slot_escape,
             val_base,
             val_slot,
@@ -832,7 +842,7 @@ impl<A: Allocator + Copy> AliasAnalysis<A> {
         if s == NONE || !at_bool(&self.val_off_known, pi) {
             return None;
         }
-        let off = at_i64(&self.val_off, pi).checked_add(inline_off)?;
+        let off = checked_ptr_sum(self.ptr_bits, at_i64(&self.val_off, pi), inline_off)?;
         Some((s, off))
     }
 
@@ -841,7 +851,7 @@ impl<A: Allocator + Copy> AliasAnalysis<A> {
     ///
     /// When `base_ptr != NONE`, `total_off` is exact relative to SSA value `base_ptr`.
     /// When `off_known` is `true`, `total_off` is also exact relative to `self.base_of(ptr)` for
-    /// any non-`Unknown` root. Returns `(NONE, 0, slot_id, false)` on `i64` offset overflow.
+    /// any non-`Unknown` root. Returns `(NONE, 0, slot_id, false)` on target offset overflow.
     pub fn resolve_ptr_const(
         &self,
         view: &View<'_>,
@@ -853,7 +863,9 @@ impl<A: Allocator + Copy> AliasAnalysis<A> {
         let orig_slot = at_u32(&self.val_slot, orig_pi);
 
         let mut cur = ptr;
-        let mut off = inline_off;
+        let Some(mut off) = checked_ptr_sum(self.ptr_bits, 0, inline_off) else {
+            return (NONE, 0, orig_slot, false);
+        };
         for _ in 0..16 {
             let pi = to_idx(cur);
             match view.op(pi) {
@@ -862,7 +874,7 @@ impl<A: Allocator + Copy> AliasAnalysis<A> {
                     let base = at_u32(view.extra, at);
                     let by = at_u32(view.extra, at.saturating_add(1));
                     if let Some(d) = const_i64(view, to_idx(by)) {
-                        if let Some(next_off) = off.checked_add(d) {
+                        if let Some(next_off) = checked_ptr_sum(self.ptr_bits, off, d) {
                             cur = base;
                             off = next_off;
                             continue;
@@ -881,7 +893,7 @@ impl<A: Allocator + Copy> AliasAnalysis<A> {
 
         if orig_base_obj != BaseObj::Unknown {
             if at_bool(&self.val_off_known, orig_pi) {
-                let Some(exp) = at_i64(&self.val_off, orig_pi).checked_add(inline_off) else {
+                let Some(exp) = checked_ptr_sum(self.ptr_bits, at_i64(&self.val_off, orig_pi), inline_off) else {
                     return (NONE, 0, orig_slot, false);
                 };
                 let cur_is_root = matches!(
@@ -924,13 +936,16 @@ impl<A: Allocator + Copy> AliasAnalysis<A> {
             && a.off_known
             && b.off_known;
         let same_ssa_base = a.base != NONE && a.base == b.base;
-        if (same_root_known || same_ssa_base)
-            && let (Some(a_end), Some(b_end)) =
-                (a.off.checked_add(a.size), b.off.checked_add(b.size))
-        {
-            return a_end <= b.off || b_end <= a.off;
+        if !same_root_known && !same_ssa_base {
+            return false;
         }
-        false
+        let Some(a_end) = checked_ptr_sum(self.ptr_bits, a.off, a.size) else {
+            return false;
+        };
+        let Some(b_end) = checked_ptr_sum(self.ptr_bits, b.off, b.size) else {
+            return false;
+        };
+        a_end <= b.off || b_end <= a.off
     }
 
     // ========================================================================
@@ -1097,33 +1112,29 @@ impl<A: Allocator + Copy> AliasAnalysis<A> {
         load_a: usize,
         load_b: usize,
     ) -> ReadReorderVerdict {
-        if load_a >= view.len() || load_b >= view.len() {
+        match self.read_reorder_verdict(view, load_a) {
+            ReadReorderVerdict::Allowed => self.read_reorder_verdict(view, load_b),
+            refused @ ReadReorderVerdict::Refused(_) => refused,
+        }
+    }
+
+    fn read_reorder_verdict(&self, view: &View<'_>, inst: usize) -> ReadReorderVerdict {
+        if inst >= view.len() {
             return ReadReorderVerdict::Refused("instruction index out of range");
         }
-        if view.op(load_a) != Op::Load || view.op(load_b) != Op::Load {
+        if view.op(inst) != Op::Load {
             return ReadReorderVerdict::Refused("instruction is not Op::Load");
         }
-        if Flags(at_u8(view.flags, load_a)).contains(Flags::VOLATILE)
-            || Flags(at_u8(view.flags, load_b)).contains(Flags::VOLATILE)
-        {
+        if Flags(at_u8(view.flags, inst)).contains(Flags::VOLATILE) {
             return ReadReorderVerdict::Refused("volatile load");
         }
-        let at_a = to_idx(at_u32(view.data, load_a));
-        let ptr_a = at_u32(view.extra, at_a);
-        let off_a = i64::from(at_u32(view.extra, at_a.saturating_add(1)).cast_signed());
-        let ty_a = Ty(at_u16(view.tys, load_a));
-
-        let at_b = to_idx(at_u32(view.data, load_b));
-        let ptr_b = at_u32(view.extra, at_b);
-        let off_b = i64::from(at_u32(view.extra, at_b.saturating_add(1)).cast_signed());
-        let ty_b = Ty(at_u16(view.tys, load_b));
-
-        let (Some(_loc_a), Some(_loc_b)) = (
-            self.decompose_loc(view, ptr_a, off_a, ty_a),
-            self.decompose_loc(view, ptr_b, off_b, ty_b),
-        ) else {
+        let at = to_idx(at_u32(view.data, inst));
+        let ptr = at_u32(view.extra, at);
+        let off = i64::from(at_u32(view.extra, at.saturating_add(1)).cast_signed());
+        let ty = Ty(at_u16(view.tys, inst));
+        if self.decompose_loc(view, ptr, off, ty).is_none() {
             return ReadReorderVerdict::Refused("unanalyzable load location");
-        };
+        }
 
         // Under Tree Borrows (PLDI '25), non-volatile reads on non-aliasing, `Frozen`, `Reserved`,
         // `ActivatedUnique`, or unprotected pointers commute without triggering protector UB.
@@ -1237,7 +1248,7 @@ fn resolve_slot_ptr_const_view(view: &View<'_>, mut ptr: u32, mut off: i64) -> O
             let base = at_u32(view.extra, at);
             let by = at_u32(view.extra, at.saturating_add(1));
             let d = const_i64(view, to_idx(by))?;
-            off = off.checked_add(d)?;
+            off = checked_ptr_sum(view.head.ptr_bits, off, d)?;
             ptr = base;
             continue;
         }
@@ -1768,6 +1779,8 @@ fn push_active_write(writes: &mut blaze_own::cap::Vec<ActiveWrite>, w: ActiveWri
 
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 struct LoopModSummary {
+    /// Suspension invalidates every private slot, including untouched ones.
+    suspends: bool,
     /// `true` if any instruction in the loop writes to Heap/Escaped memory.
     mod_heap: bool,
     /// `true` if an opaque call (`Call`, `CallIndirect`, `Invoke`, `InvokeIndirect`, `TailCall`,
@@ -1786,7 +1799,7 @@ fn scan_loop_modifications<A: Allocator + Copy>(
     view: &View<'_>,
     alias: &AliasAnalysis<A>,
     loop_body: &[u32],
-    mod_slot: &mut [bool],
+    mod_slot: &mut [u32],
     heap_stores: &mut blaze_own::cap::Vec<MemLoc>,
     heap_bulk_bases: &mut blaze_own::cap::Vec<BaseObj>,
     clobbered_escaped_slots: &mut blaze_own::cap::Vec<u32>,
@@ -1796,6 +1809,8 @@ fn scan_loop_modifications<A: Allocator + Copy>(
     heap_bulk_bases.clear();
     clobbered_escaped_slots.clear();
     let mut summary = LoopModSummary::default();
+    // collect_natural_loop puts its unique header first.
+    let header = at_u32(loop_body, 0);
     for &bb in loop_body {
         for inst in view.block(Block(bb)) {
             let op = view.op(inst);
@@ -1809,13 +1824,13 @@ fn scan_loop_modifications<A: Allocator + Copy>(
                     let volatile = Flags(at_u8(view.flags, inst)).contains(Flags::VOLATILE);
                     let s = alias.slot_of_val(ptr);
                     if s != NONE && alias.is_non_escaping(s) {
-                        set_at(mod_slot, to_idx(s), true);
+                        set_at(mod_slot, to_idx(s), header);
                     } else {
                         summary.mod_heap = true;
                         if volatile {
                             summary.hard_opaque_heap = true;
                         } else if let Some(loc) = alias.decompose_loc(view, ptr, off, val_ty)
-                            && loc.off.checked_add(loc.size).is_some()
+                            .filter(|loc| checked_ptr_sum(view.head.ptr_bits, loc.off, loc.size).is_some())
                         {
                             heap_stores.push(loc);
                         } else {
@@ -1830,7 +1845,7 @@ fn scan_loop_modifications<A: Allocator + Copy>(
                     let volatile = Flags(at_u8(view.flags, inst)).contains(Flags::VOLATILE);
                     let s = alias.slot_of_val(dst);
                     if s != NONE && alias.is_non_escaping(s) {
-                        set_at(mod_slot, to_idx(s), true);
+                        set_at(mod_slot, to_idx(s), header);
                     } else {
                         summary.mod_heap = true;
                         if volatile {
@@ -1843,7 +1858,7 @@ fn scan_loop_modifications<A: Allocator + Copy>(
                                 .and_then(|n| i64::try_from(n).ok())
                                 .filter(|&n| n > 0);
                             if let Some(clen) = const_len
-                                && dst_off.checked_add(clen).is_some()
+                                .filter(|&n| checked_ptr_sum(view.head.ptr_bits, dst_off, n).is_some())
                             {
                                 heap_stores.push(MemLoc {
                                     base: dst_base,
@@ -1862,7 +1877,7 @@ fn scan_loop_modifications<A: Allocator + Copy>(
                 Op::SlotLive | Op::SlotDead => {
                     let s = at_u32(view.data, inst);
                     if alias.is_non_escaping(s) {
-                        set_at(mod_slot, to_idx(s), true);
+                        set_at(mod_slot, to_idx(s), header);
                     } else {
                         summary.mod_heap = true;
                         clobbered_escaped_slots.push(s);
@@ -1872,9 +1887,7 @@ fn scan_loop_modifications<A: Allocator + Copy>(
                 Op::Suspend => {
                     summary.mod_heap = true;
                     summary.hard_opaque_heap = true;
-                    for m in mod_slot.iter_mut() {
-                        *m = true;
-                    }
+                    summary.suspends = true;
                 }
                 Op::Call
                 | Op::CallIndirect
@@ -1886,21 +1899,12 @@ fn scan_loop_modifications<A: Allocator + Copy>(
                     summary.opaque_call = true;
                 }
                 Op::TargetIntrinsic if view.is_pure_target_intrinsic(inst) => {}
-                Op::AtomicLoad
-                | Op::AtomicStore
-                | Op::AtomicRmw
-                | Op::Cmpxchg
-                | Op::Fence
-                | Op::GpuBarrier
-                | Op::MaskedStore
-                | Op::Scatter
-                | Op::Asm
-                | Op::AsmBr
-                | Op::TargetIntrinsic => {
-                    summary.mod_heap = true;
-                    summary.hard_opaque_heap = true;
+                other => {
+                    if other.may_clobber_memory() {
+                        summary.mod_heap = true;
+                        summary.hard_opaque_heap = true;
+                    }
                 }
-                _ => {}
             }
         }
     }
@@ -1940,16 +1944,21 @@ fn forward_loads_memssa<A: Allocator + Copy>(
         with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(alias.non_escaping_count) },
         move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
     );
-    for s in 0..nslots {
-        let s32 = to_u32(s);
-        if alias.is_non_escaping(s32) {
-            set_at(&mut slot_to_ne, s, to_u32(ne_to_slot.len()));
-            with alloc = wave_alloc { ne_to_slot.push(s32) };
+    // Bound both exit versions and phi operands. Above budget keep local
+    // forwarding, but never build a per-slot version graph at joins.
+    let track_cross_block_slots = alias.non_escaping_count > 0
+        && blocks.max(cfg.graph.pred_data.len())
+            .saturating_mul(alias.non_escaping_count) <= MAX_TRACKED_SLOTS_MATRIX;
+    if track_cross_block_slots {
+        for s in 0..nslots {
+            let s32 = to_u32(s);
+            if alias.is_non_escaping(s32) {
+                set_at(&mut slot_to_ne, s, to_u32(ne_to_slot.len()));
+                with alloc = wave_alloc { ne_to_slot.push(s32) };
+            }
         }
     }
     let ne_count = ne_to_slot.len();
-    let track_cross_block_slots =
-        ne_count > 0 && blocks.saturating_mul(ne_count) <= MAX_TRACKED_SLOTS_MATRIX;
 
     let mut graph = MemSsaGraph::new(alloc);
     let mut rewrites = filled(len, LoadRewrite::Keep, &alloc);
@@ -1989,7 +1998,7 @@ fn forward_loads_memssa<A: Allocator + Copy>(
         with alloc = wave_alloc { blaze_own::cap::Vec::new() },
         move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
     );
-    let mut loop_mod_slot = filled(nslots, false, &alloc);
+    let mut loop_mod_slot = filled(nslots, NONE, &alloc);
     let mut loop_heap_stores = blaze_own::LinearGuard::new(
         with alloc = wave_alloc { blaze_own::cap::Vec::new() },
         move |v: blaze_own::cap::Vec<MemLoc>| with alloc = wave_alloc { v.free() },
@@ -2052,9 +2061,6 @@ fn forward_loads_memssa<A: Allocator + Copy>(
                 &mut loop_body_scratch,
                 &mut loop_work_scratch,
             ) };
-            for m in loop_mod_slot.iter_mut() {
-                *m = false;
-            }
             let loop_mod = with alloc = wave_alloc { scan_loop_modifications(
                 &view,
                 alias,
@@ -2152,7 +2158,7 @@ fn forward_loads_memssa<A: Allocator + Copy>(
             // loop-modified slots receive a `MemPhi` barrier (preventing unsound backedge forwarding!).
             for ne in 0..ne_count {
                 let s = at_u32(&ne_to_slot, ne);
-                if !at_bool(&loop_mod_slot, to_idx(s))
+                if !loop_mod.suspends && at_u32(&loop_mod_slot, to_idx(s)) != b
                     && single_pre_ready
                     && track_cross_block_slots
                 {
@@ -2323,7 +2329,7 @@ fn forward_loads_memssa<A: Allocator + Copy>(
                             if !loc.off_known
                                 || volatile
                                 || loc.off < 0
-                                || loc.off.checked_add(loc.size).is_none()
+                                || checked_ptr_sum(view.head.ptr_bits, loc.off, loc.size).is_none()
                             {
                                 clear_partition(
                                     &mut cur_writes,
@@ -2351,7 +2357,7 @@ fn forward_loads_memssa<A: Allocator + Copy>(
                             // Heap / Escaped store: ONLY advances `Heap` version, NEVER touches
                             // proven non-escaping stack slots or immutable `DataAddr`!
                             cur_heap_ver = graph.push_def(to_u32(inst), cur_heap_ver);
-                            if volatile || loc.off.checked_add(loc.size).is_none() {
+                            if volatile || checked_ptr_sum(view.head.ptr_bits, loc.off, loc.size).is_none() {
                                 clear_partition(&mut cur_writes, Partition::Heap);
                             } else {
                                 clobber_heap_by_loc(&mut cur_writes, alias, loc);
@@ -2416,14 +2422,11 @@ fn forward_loads_memssa<A: Allocator + Copy>(
                             let next = graph.push_def(to_u32(inst), prev);
                             set_at(&mut cur_slot_ver, to_idx(ne), next);
                         }
-                        if !volatile
-                            && dst_off_known
-                            && dst_off >= 0
-                            && let Some(mlen) = const_len
-                            && let Ok(mlen_u64) = u64::try_from(mlen)
-                            && dst_off.checked_add(mlen).is_some()
-                            && slot_range_in_bounds(&view, dst_slot, dst_off, mlen_u64)
-                        {
+                        if let Some(mlen) = const_len.filter(|&n| {
+                            !volatile && dst_off_known
+                                && checked_ptr_sum(view.head.ptr_bits, dst_off, n).is_some()
+                                && u64::try_from(n).is_ok_and(|size| slot_range_in_bounds(&view, dst_slot, dst_off, size))
+                        }) {
                             with alloc = wave_alloc { clobber_slot_range(&mut cur_writes, dst_slot, dst_off, mlen) };
                             if let Some(byte) = const_byte {
                                 with alloc = wave_alloc { push_active_write(
@@ -2450,7 +2453,7 @@ fn forward_loads_memssa<A: Allocator + Copy>(
                         if volatile {
                             clear_partition(&mut cur_writes, Partition::Heap);
                         } else if let Some(mlen) = const_len
-                            && dst_off.checked_add(mlen).is_some()
+                            .filter(|&n| checked_ptr_sum(view.head.ptr_bits, dst_off, n).is_some())
                         {
                             let dst_loc = MemLoc {
                                 base: dst_base,
@@ -2461,10 +2464,9 @@ fn forward_loads_memssa<A: Allocator + Copy>(
                                 base_obj: dst_base_obj,
                             };
                             clobber_heap_by_loc(&mut cur_writes, alias, dst_loc);
-                            if (dst_base != NONE || dst_off_known)
-                                && !dst_base_obj.is_immutable_data()
-                                && let Some(byte) = const_byte
-                            {
+                            if let Some(byte) = const_byte.filter(|_| {
+                                (dst_base != NONE || dst_off_known) && !dst_base_obj.is_immutable_data()
+                            }) {
                                 with alloc = wave_alloc { push_active_write(
                                     &mut cur_writes,
                                     ActiveWrite {
@@ -2502,12 +2504,11 @@ fn forward_loads_memssa<A: Allocator + Copy>(
                             let next = graph.push_def(to_u32(inst), prev);
                             set_at(&mut cur_slot_ver, to_idx(ne), next);
                         }
-                        if !volatile
-                            && dst_off_known
-                            && dst_off >= 0
-                            && let Some(clen) = const_len
-                            && dst_off.checked_add(clen).is_some()
-                        {
+                        if let Some(clen) = const_len.filter(|&n| {
+                            !volatile && dst_off_known
+                                && checked_ptr_sum(view.head.ptr_bits, dst_off, n).is_some()
+                                && u64::try_from(n).is_ok_and(|size| slot_range_in_bounds(&view, dst_slot, dst_off, size))
+                        }) {
                             with alloc = wave_alloc { clobber_slot_range(&mut cur_writes, dst_slot, dst_off, clen) };
                         } else {
                             clear_partition(&mut cur_writes, Partition::NonEscapingSlot(dst_slot));
@@ -2517,7 +2518,7 @@ fn forward_loads_memssa<A: Allocator + Copy>(
                         if volatile {
                             clear_partition(&mut cur_writes, Partition::Heap);
                         } else if let Some(clen) = const_len
-                            && dst_off.checked_add(clen).is_some()
+                            .filter(|&n| checked_ptr_sum(view.head.ptr_bits, dst_off, n).is_some())
                         {
                             let dst_loc = MemLoc {
                                 base: dst_base,
@@ -2544,7 +2545,7 @@ fn forward_loads_memssa<A: Allocator + Copy>(
                     let Some(loc) = alias.decompose_loc(&view, ptr, off, load_ty) else {
                         continue;
                     };
-                    let Some(load_end) = loc.off.checked_add(loc.size) else {
+                    let Some(load_end) = checked_ptr_sum(view.head.ptr_bits, loc.off, loc.size) else {
                         continue;
                     };
 
@@ -2805,25 +2806,6 @@ fn forward_loads_memssa<A: Allocator + Copy>(
                     clobber_heap_across_opaque_call(&mut cur_writes, alias);
                 }
                 Op::TargetIntrinsic if view.is_pure_target_intrinsic(inst) => {}
-                Op::TailCall
-                | Op::TailCallIndirect
-                | Op::AtomicLoad
-                | Op::AtomicStore
-                | Op::AtomicRmw
-                | Op::Cmpxchg
-                | Op::Fence
-                | Op::GpuBarrier
-                | Op::MaskedStore
-                | Op::Scatter
-                | Op::Asm
-                | Op::AsmBr
-                | Op::TargetIntrinsic => {
-                    // Non-aliasing guarantee: ONLY advance Escaped/Heap `MemVersion` and clear
-                    // Heap/escaped writes; NEVER clobber proven non-escaping `Op::Slot` intervals
-                    // or immutable `DataAddr` loads!
-                    cur_heap_ver = graph.push_def(to_u32(inst), cur_heap_ver);
-                    clear_partition(&mut cur_writes, Partition::Heap);
-                }
                 Op::Suspend => {
                     // Coroutine suspension parks the frame; clobber mutable partitions while
                     // preserving global immutable `DataAddr` loads.
@@ -2843,7 +2825,12 @@ fn forward_loads_memssa<A: Allocator + Copy>(
                         }
                     }
                 }
-                _ => {}
+                other => {
+                    if other.may_clobber_memory() {
+                        cur_heap_ver = graph.push_def(to_u32(inst), cur_heap_ver);
+                        clear_partition(&mut cur_writes, Partition::Heap);
+                    }
+                }
             }
         }
 
@@ -2894,18 +2881,14 @@ fn forward_loads_memssa<A: Allocator + Copy>(
         return Err(SimplifyError::Refused { inst: 0, what: "more values than LIR numbers" });
     }
 
-    // Pass 1b: resolve `ForwardVal` chains transitively (bounded by `len`, handles non-RPO layout).
-    for inst in 0..len {
-        if let LoadRewrite::ForwardVal(mut target) =
-            rewrites.get(inst).copied().unwrap_or(LoadRewrite::Keep)
-        {
-            for _ in 0..=len {
-                match rewrites.get(to_idx(target)).copied().unwrap_or(LoadRewrite::Keep) {
-                    LoadRewrite::ForwardVal(next) if next != target => target = next,
-                    _ => break,
-                }
-            }
-            let mapped = at_u32(&val_map, to_idx(target));
+    // Only reachable loads are rewritten. Their replacements dominate them,
+    // so one RPO walk resolves even arbitrarily long chains in linear time.
+    for &b in &cfg.graph.rpo {
+        for inst in view.block(Block(b)) {
+            let Some(&LoadRewrite::ForwardVal(target)) = rewrites.get(inst) else {
+                continue;
+            };
+            let mapped = val_map.get(to_idx(target)).copied().unwrap_or(NONE);
             if mapped == NONE {
                 return Err(SimplifyError::Refused {
                     inst,
@@ -3191,7 +3174,8 @@ fn eliminate_dead_stores_memssa<A: Allocator + Copy>(
         with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(16) },
         move |v: blaze_own::cap::Vec<KilledInterval>| with alloc = wave_alloc { v.free() },
     );
-    let mut slot_live_after = filled(nslots, true, &alloc);
+    // Tag overrides by block so untouched slots cost nothing at block entry.
+    let mut slot_live_after = filled(nslots, (NONE, false), &alloc);
 
     for b in 0..blocks {
         killed_ivs.clear();
@@ -3202,9 +3186,12 @@ fn eliminate_dead_stores_memssa<A: Allocator + Copy>(
             term_op,
             Op::Return | Op::TailCall | Op::TailCallIndirect | Op::Unreachable
         );
-        for s in 0..nslots {
-            set_at(&mut slot_live_after, s, !exits_frame);
-        }
+        let live_after = |state: &[(u32, bool)], s: usize| {
+            match state.get(s) {
+                Some(&(owner, live)) if owner == b32 => live,
+                Some(_) | None => !exits_frame,
+            }
+        };
 
         for inst in (range.start..range.end).rev() {
             let op = view.op(inst);
@@ -3218,7 +3205,7 @@ fn eliminate_dead_stores_memssa<A: Allocator + Copy>(
                     if volatile {
                         let s = alias.slot_of_val(ptr);
                         if s != NONE && alias.is_non_escaping(s) {
-                            set_at(&mut slot_live_after, to_idx(s), true);
+                            set_at(&mut slot_live_after, to_idx(s), (b32, true));
                             clear_killed_partition(&mut killed_ivs, Partition::NonEscapingSlot(s));
                         } else {
                             clear_killed_partition(&mut killed_ivs, Partition::Heap);
@@ -3229,15 +3216,14 @@ fn eliminate_dead_stores_memssa<A: Allocator + Copy>(
                     let ptr_slot = alias.slot_of_val(ptr);
                     if ptr_slot != NONE && alias.is_non_escaping(ptr_slot) {
                         let s_idx = to_idx(ptr_slot);
-                        if !at_bool(&slot_read, s_idx) || !at_bool(&slot_live_after, s_idx) {
+                        if !at_bool(&slot_read, s_idx) || !live_after(&slot_live_after, s_idx) {
                             set_at(&mut kill, inst, true);
                             killed_count = killed_count.saturating_add(1);
                             continue;
                         }
                         if let Some(loc) = alias.decompose_loc(&view, ptr, off, val_ty)
-                            && loc.off_known
-                            && loc.off >= 0
-                            && loc.off.checked_add(loc.size).is_some()
+                            .filter(|loc| loc.off_known && loc.off >= 0
+                                && checked_ptr_sum(view.head.ptr_bits, loc.off, loc.size).is_some())
                         {
                             if slot_interval_fully_covered(&killed_ivs, ptr_slot, loc.off, loc.size)
                             {
@@ -3256,7 +3242,7 @@ fn eliminate_dead_stores_memssa<A: Allocator + Copy>(
                             }
                         }
                     } else if let Some(loc) = alias.decompose_loc(&view, ptr, off, val_ty) {
-                        let loc_end = loc.off.checked_add(loc.size);
+                        let loc_end = checked_ptr_sum(view.head.ptr_bits, loc.off, loc.size);
                         let covered = loc_end.is_some_and(|l_end| {
                             killed_ivs.iter().any(|&k| {
                                 let same_root = k.base_obj != BaseObj::Unknown
@@ -3304,7 +3290,7 @@ fn eliminate_dead_stores_memssa<A: Allocator + Copy>(
 
                     if volatile {
                         if dst_slot != NONE && alias.is_non_escaping(dst_slot) {
-                            set_at(&mut slot_live_after, to_idx(dst_slot), true);
+                            set_at(&mut slot_live_after, to_idx(dst_slot), (b32, true));
                             clear_killed_partition(
                                 &mut killed_ivs,
                                 Partition::NonEscapingSlot(dst_slot),
@@ -3317,15 +3303,13 @@ fn eliminate_dead_stores_memssa<A: Allocator + Copy>(
 
                     if dst_slot != NONE && alias.is_non_escaping(dst_slot) {
                         let s_idx = to_idx(dst_slot);
-                        if let Some(mlen) = const_len
-                            && dst_off_known
-                            && dst_off >= 0
-                            && let Ok(mlen_u64) = u64::try_from(mlen)
-                            && dst_off.checked_add(mlen).is_some()
-                            && slot_range_in_bounds(&view, dst_slot, dst_off, mlen_u64)
-                        {
+                        if let Some(mlen) = const_len.filter(|&n| {
+                            dst_off_known
+                                && checked_ptr_sum(view.head.ptr_bits, dst_off, n).is_some()
+                                && u64::try_from(n).is_ok_and(|size| slot_range_in_bounds(&view, dst_slot, dst_off, size))
+                        }) {
                             if !at_bool(&slot_read, s_idx)
-                                || !at_bool(&slot_live_after, s_idx)
+                                || !live_after(&slot_live_after, s_idx)
                                 || slot_interval_fully_covered(&killed_ivs, dst_slot, dst_off, mlen)
                             {
                                 set_at(&mut kill, inst, true);
@@ -3352,13 +3336,12 @@ fn eliminate_dead_stores_memssa<A: Allocator + Copy>(
                     let off = i64::from(at_u32(view.extra, at.saturating_add(1)).cast_signed());
                     let ptr_slot = alias.slot_of_val(ptr);
                     if ptr_slot != NONE {
-                        set_at(&mut slot_live_after, to_idx(ptr_slot), true);
+                        set_at(&mut slot_live_after, to_idx(ptr_slot), (b32, true));
                     }
                     if ptr_slot != NONE && alias.is_non_escaping(ptr_slot) {
-                        if let Some(loc) =
-                            alias.decompose_loc(&view, ptr, off, Ty(at_u16(view.tys, inst)))
-                            && loc.off_known
-                            && loc.off.checked_add(loc.size).is_some()
+                        if let Some(loc) = alias.decompose_loc(&view, ptr, off, Ty(at_u16(view.tys, inst)))
+                            .filter(|loc| loc.off_known
+                                && checked_ptr_sum(view.head.ptr_bits, loc.off, loc.size).is_some())
                         {
                             with alloc = wave_alloc { expose_slot_read(&mut killed_ivs, ptr_slot, loc.off, loc.size) };
                         } else {
@@ -3413,17 +3396,12 @@ fn eliminate_dead_stores_memssa<A: Allocator + Copy>(
                         .filter(|&n| n > 0);
 
                     // In backward order: first record write to `dst`, then read of `src`.
-                    if !volatile
-                        && dst_slot != NONE
-                        && alias.is_non_escaping(dst_slot)
-                        && dst_off_known
-                        && dst_off >= 0
-                        && let Some(clen) = const_len
-                        && let Ok(clen_u64) = u64::try_from(clen)
-                        && dst_off.checked_add(clen).is_some()
-                        && slot_range_in_bounds(&view, dst_slot, dst_off, clen_u64)
-                        && killed_ivs.len() < MAX_KILLED_INTERVALS
-                    {
+                    if let Some(clen) = const_len.filter(|&n| {
+                        !volatile && dst_slot != NONE && alias.is_non_escaping(dst_slot)
+                            && killed_ivs.len() < MAX_KILLED_INTERVALS && dst_off_known
+                            && checked_ptr_sum(view.head.ptr_bits, dst_off, n).is_some()
+                            && u64::try_from(n).is_ok_and(|size| slot_range_in_bounds(&view, dst_slot, dst_off, size))
+                    }) {
                         with alloc = wave_alloc { killed_ivs.push(KilledInterval {
                             partition: Partition::NonEscapingSlot(dst_slot),
                             base: dst_slot,
@@ -3436,11 +3414,10 @@ fn eliminate_dead_stores_memssa<A: Allocator + Copy>(
                     }
 
                     if src_slot != NONE && alias.is_non_escaping(src_slot) {
-                        set_at(&mut slot_live_after, to_idx(src_slot), true);
-                        if src_off_known
-                            && let Some(clen) = const_len
-                            && src_off.checked_add(clen).is_some()
-                        {
+                        set_at(&mut slot_live_after, to_idx(src_slot), (b32, true));
+                        if let Some(clen) = const_len.filter(|&n| {
+                            src_off_known && checked_ptr_sum(view.head.ptr_bits, src_off, n).is_some()
+                        }) {
                             with alloc = wave_alloc { expose_slot_read(&mut killed_ivs, src_slot, src_off, clen) };
                         } else {
                             clear_killed_partition(
@@ -3450,12 +3427,12 @@ fn eliminate_dead_stores_memssa<A: Allocator + Copy>(
                         }
                     } else {
                         if src_slot != NONE {
-                            set_at(&mut slot_live_after, to_idx(src_slot), true);
+                            set_at(&mut slot_live_after, to_idx(src_slot), (b32, true));
                         }
                         if volatile {
                             clear_killed_partition(&mut killed_ivs, Partition::Heap);
                         } else if let Some(clen) = const_len
-                            && src_off.checked_add(clen).is_some()
+                            .filter(|&n| checked_ptr_sum(view.head.ptr_bits, src_off, n).is_some())
                         {
                             let src_loc = MemLoc {
                                 base: src_base,
@@ -3503,47 +3480,24 @@ fn eliminate_dead_stores_memssa<A: Allocator + Copy>(
                 Op::SlotLive | Op::SlotDead => {
                     let s = at_u32(view.data, inst);
                     if alias.is_non_escaping(s) {
-                        set_at(&mut slot_live_after, to_idx(s), false);
+                        set_at(&mut slot_live_after, to_idx(s), (b32, false));
                         clear_killed_partition(&mut killed_ivs, Partition::NonEscapingSlot(s));
                     } else {
                         clear_killed_partition(&mut killed_ivs, Partition::Heap);
                     }
                 }
                 Op::Suspend => {
+                    // Suspend terminates the block, so the default is already live.
                     killed_ivs.clear();
-                    for live in slot_live_after.iter_mut() {
-                        *live = true;
-                    }
                 }
                 Op::TargetIntrinsic if view.is_pure_target_intrinsic(inst) => {}
-                Op::Call
-                | Op::CallIndirect
-                | Op::Invoke
-                | Op::InvokeIndirect
-                | Op::TailCall
-                | Op::TailCallIndirect
-                | Op::Memcmp
-                | Op::MaskedLoad
-                | Op::Gather
-                | Op::MaskedStore
-                | Op::Scatter
-                | Op::AtomicLoad
-                | Op::AtomicStore
-                | Op::AtomicRmw
-                | Op::Cmpxchg
-                | Op::Fence
-                | Op::GpuBarrier
-                | Op::Asm
-                | Op::AsmBr
-                | Op::TargetIntrinsic
-                | Op::Resume
-                | Op::Trap
-                | Op::Unreachable
-                | Op::Cancelled => {
-                    // Non-escaping local stack slots survive calls/invokes/atomics/fences!
-                    clear_killed_partition(&mut killed_ivs, Partition::Heap);
+                other => {
+                    if other.may_read_memory() || other.may_clobber_memory()
+                        || op_may_trap_or_diverge(&view, inst)
+                    {
+                        clear_killed_partition(&mut killed_ivs, Partition::Heap);
+                    }
                 }
-                _ => {}
             }
         }
     }
@@ -3591,127 +3545,99 @@ fn eliminate_dead_stores_memssa<A: Allocator + Copy>(
 // Alias-Aware Memory LICM (using Canonical AliasAnalysis + CfgInfo)
 // ============================================================================
 
-/// Returns `true` when `header` unconditionally reaches `target_inst` inside `target_bb` along a
-/// chain of unconditional `Op::Jump` terminators with no earlier potentially-trapping or
-/// potentially-diverging instruction.
-fn header_unconditionally_reaches(
+/// Mark the unconditional prefix once per loop. Stop before any trap,
+/// divergence, branch or repeated block.
+fn mark_unconditional_prefix(
     view: &View<'_>,
     header: u32,
-    target_bb: u32,
-    target_inst: usize,
-    blocks: usize,
-) -> bool {
+    in_loop: &[bool],
+    reached: &mut [u32],
+) {
     let mut cur = header;
-    for _ in 0..=blocks {
+    while at_bool(in_loop, to_idx(cur)) {
         let range = view.block(Block(cur));
-        let stop = if cur == target_bb { target_inst } else { range.end };
-        for i in range.start..stop {
-            if op_may_trap_or_diverge(view, i) {
-                return false;
-            }
+        if at_u32(reached, range.start) == header {
+            return;
         }
-        if cur == target_bb {
-            return true;
+        for i in range {
+            if op_may_trap_or_diverge(view, i) {
+                return;
+            }
+            set_at(reached, i, header);
         }
         let term = view.terminator(Block(cur));
         if view.op(term) != Op::Jump {
-            return false;
+            return;
         }
         let at = to_idx(at_u32(view.data, term));
-        let next = at_u32(view.extra, at);
-        if next == cur || next == header {
-            return false;
-        }
-        cur = next;
+        cur = at_u32(view.extra, at);
     }
-    false
 }
 
-/// Returns `true` when `preheader` already contains a non-volatile `Op::Load` or non-`Uninit`
-/// `Op::Store` covering `[target.off, target.off + target.size)` on the same canonical root or
-/// SSA base, with alignment `>= target_align`, compatible `range` metadata, and no subsequent
-/// `Op::SlotDead` for `target.slot` in `preheader`.
-fn preheader_already_derefs<A: Allocator + Copy>(
+/// A past heap access cannot prove that an allocation is still live. For
+/// private slots, remember one initialized range per slot after its last
+/// lifetime marker. Tag it with the preheader to reuse scratch across loops.
+fn index_slot_derefs<A: Allocator + Copy>(
     view: &View<'_>,
     alias: &AliasAnalysis<A>,
     preheader: u32,
-    target: MemLoc,
-    target_ty: Ty,
-    target_align: u8,
-    target_range: u32,
-) -> bool {
-    let Some(t_end) = target.off.checked_add(target.size) else {
-        return false;
-    };
-    let mut proven = false;
+    defined: &[bool],
+    witnesses: &mut [Option<(u32, i64, i64)>],
+) {
     for inst in view.block(Block(preheader)) {
         let op = view.op(inst);
-        if op == Op::SlotDead {
-            let dead_slot = at_u32(view.data, inst);
-            if target.slot != NONE && dead_slot == target.slot {
-                proven = false;
-            }
+        if matches!(op, Op::SlotLive | Op::SlotDead) {
+            set_at(witnesses, to_idx(at_u32(view.data, inst)), None);
             continue;
         }
-        if Flags(at_u8(view.flags, inst)).contains(Flags::VOLATILE) {
+        let bulk = matches!(op, Op::Memcpy | Op::Memmove | Op::Memset);
+        if !bulk && !matches!(op, Op::Load | Op::Store) {
             continue;
         }
-        let p_attrs = view.mem_attrs(inst);
-        let p_align = p_attrs.map_or(0, |m| m.align);
-        let p_range = p_attrs.map_or(0, |m| m.range);
-        if p_align < target_align {
-            continue;
-        }
-        let (loc, is_load, load_ty) = match op {
-            Op::Load => {
-                let at = to_idx(at_u32(view.data, inst));
-                let ptr = at_u32(view.extra, at);
-                let off = i64::from(at_u32(view.extra, at.saturating_add(1)).cast_signed());
-                let lty = Ty(at_u16(view.tys, inst));
-                (alias.decompose_loc(view, ptr, off, lty), true, lty)
-            }
-            Op::Store => {
-                let at = to_idx(at_u32(view.data, inst));
-                let val = at_u32(view.extra, at);
-                if view.op(to_idx(val)) == Op::Uninit {
-                    continue;
-                }
-                let ptr = at_u32(view.extra, at.saturating_add(1));
-                let off = i64::from(at_u32(view.extra, at.saturating_add(2)).cast_signed());
-                let vty = Ty(at_u16(view.tys, to_idx(val)));
-                (alias.decompose_loc(view, ptr, off, vty), false, vty)
-            }
-            _ => (None, false, Ty::NONE),
-        };
-        let Some(p_loc) = loc else {
-            continue;
-        };
-        let same_root = p_loc.base_obj != BaseObj::Unknown
-            && p_loc.base_obj == target.base_obj
-            && p_loc.off_known
-            && target.off_known;
-        let same_ssa = p_loc.base != NONE && p_loc.base == target.base;
-        if !(same_root || same_ssa) {
-            continue;
-        }
-        if target_range != 0 {
-            // A load carrying validity `range` metadata can only be speculatively hoisted if an
-            // identical load (same offset, size, type, and range) already executed in `preheader`.
-            if is_load
-                && p_loc.off == target.off
-                && p_loc.size == target.size
-                && load_ty == target_ty
-                && p_range == target_range
-            {
-                proven = true;
-            }
-        } else if p_loc.off <= target.off
-            && p_loc.off.checked_add(p_loc.size).is_some_and(|p_end| p_end >= t_end)
+        // A plain load can return Uninit without proving the bytes initialized.
+        if op == Op::Load
+            && !view.mem_attrs(inst).is_some_and(|m| m.bits & MemAttrsRec::NOUNDEF != 0)
         {
-            proven = true;
+            continue;
+        }
+        let at = to_idx(at_u32(view.data, inst));
+        let (ptr, off, size, initialized) = if bulk {
+            // Copies can transfer uninitialized bytes. No bulk write establishes a witness.
+            let len = to_idx(at_u32(view.extra, at.saturating_add(2)));
+            let size = Fitting.const_u64(view, len).and_then(|n| i64::try_from(n).ok());
+            (at_u32(view.extra, at), 0, size, false)
+        } else {
+            let (pos, value) = if op == Op::Load {
+                (at, inst)
+            } else {
+                (at.saturating_add(1), to_idx(at_u32(view.extra, at)))
+            };
+            let off = i64::from(at_u32(view.extra, pos.saturating_add(1)).cast_signed());
+            let size = access_bytes(Ty(at_u16(view.tys, value)), view.head.ptr_bits);
+            // A store can forward Uninit directly or through a select or block argument.
+            let initialized = op == Op::Load || at_bool(defined, value);
+            (at_u32(view.extra, pos), off, size, initialized)
+        };
+        let (_, start, slot, known) = alias.resolve_ptr_const(view, ptr, off);
+        if slot == NONE || !alias.is_non_escaping(slot) || size == Some(0) {
+            continue;
+        }
+        let s = to_idx(slot);
+        let end = size.filter(|_| known).and_then(|n| checked_ptr_sum(view.head.ptr_bits, start, n));
+        if initialized && !Flags(at_u8(view.flags, inst)).contains(Flags::VOLATILE) {
+            if let Some(end) = end {
+                set_at(witnesses, s, Some((preheader, start, end)));
+            }
+        } else if !initialized {
+            // A dynamic or overflowing destination range may overlap any byte in the slot.
+            let disjoint = witnesses.get(s).copied().flatten().is_some_and(|(_, lo, hi)| {
+                end.is_some_and(|end| end <= lo || start >= hi)
+            });
+            if !disjoint {
+                set_at(witnesses, s, None);
+            }
         }
     }
-    proven
 }
 
 /// Collects up to 4 pure loop-internal address-producing instructions (`DataAddr`, `SlotAddr`,
@@ -3833,7 +3759,14 @@ fn hoist_invariant_loads_ssa<A: Allocator + Copy>(
         with alloc = wave_alloc { blaze_own::cap::Vec::new() },
         move |v: blaze_own::cap::Vec<BaseObj>| with alloc = wave_alloc { v.free() },
     );
-    let mut clobbered_slots = filled(view.slots.len(), false, &alloc);
+    let mut clobbered_slots = filled(view.slots.len(), NONE, &alloc);
+    let mut reached = filled(len, NONE, &alloc);
+    let mut witnesses = filled(view.slots.len(), None, &alloc);
+    let mut defined = None;
+    // Bound pairwise disjointness proofs across the function. Reserve the
+    // full comparison cost before attempting a load, never infer no-alias
+    // from a partial scan.
+    let mut alias_budget = len.saturating_mul(8);
 
     for h in 1..blocks {
         let header = to_u32(h);
@@ -3856,21 +3789,17 @@ fn hoist_invariant_loads_ssa<A: Allocator + Copy>(
         let mut has_call_clobber = false;
         let mut has_hard_opaque_clobber = false;
         let mut has_suspend = false;
-        let mut loop_loads = blaze_own::LinearGuard::new(
-            with alloc = wave_alloc { blaze_own::cap::Vec::new() },
-            move |v: blaze_own::cap::Vec<usize>| with alloc = wave_alloc { v.free() },
-        );
+        // Read reordering requires each load to be nonvolatile and analyzable.
+        let mut reads_commute = true;
         store_locs.clear();
         bulk_dst_bases.clear();
-        for c in clobbered_slots.iter_mut() {
-            *c = false;
-        }
         for &bb in body.iter() {
             for inst in view.block(Block(bb)) {
                 let op = view.op(inst);
                 match op {
                     Op::Load => {
-                        with alloc = wave_alloc { loop_loads.push(inst) };
+                        reads_commute &= alias.read_reorder_verdict(&view, inst)
+                            == ReadReorderVerdict::Allowed;
                     }
                     Op::Store => {
                         let at = to_idx(at_u32(view.data, inst));
@@ -3882,18 +3811,18 @@ fn hoist_invariant_loads_ssa<A: Allocator + Copy>(
                         if volatile {
                             let s = alias.slot_of_val(ptr);
                             if s != NONE && alias.is_non_escaping(s) {
-                                set_at(&mut clobbered_slots, to_idx(s), true);
+                                set_at(&mut clobbered_slots, to_idx(s), header);
                             } else {
                                 has_hard_opaque_clobber = true;
                             }
                         } else if let Some(loc) = alias.decompose_loc(&view, ptr, off, val_ty)
-                            && loc.off.checked_add(loc.size).is_some()
+                            .filter(|loc| checked_ptr_sum(view.head.ptr_bits, loc.off, loc.size).is_some())
                         {
                             with alloc = wave_alloc { store_locs.push(loc) };
                         } else {
                             let s = alias.slot_of_val(ptr);
                             if s != NONE && alias.is_non_escaping(s) {
-                                set_at(&mut clobbered_slots, to_idx(s), true);
+                                set_at(&mut clobbered_slots, to_idx(s), header);
                             } else {
                                 with alloc = wave_alloc { bulk_dst_bases.push(alias.base_of(ptr)) };
                             }
@@ -3912,12 +3841,12 @@ fn hoist_invariant_loads_ssa<A: Allocator + Copy>(
                             .filter(|&n| n > 0);
                         if volatile {
                             if dst_slot != NONE && alias.is_non_escaping(dst_slot) {
-                                set_at(&mut clobbered_slots, to_idx(dst_slot), true);
+                                set_at(&mut clobbered_slots, to_idx(dst_slot), header);
                             } else {
                                 has_hard_opaque_clobber = true;
                             }
                         } else if let Some(clen) = const_len
-                            && dst_off.checked_add(clen).is_some()
+                            .filter(|&n| checked_ptr_sum(view.head.ptr_bits, dst_off, n).is_some())
                         {
                             with alloc = wave_alloc { store_locs.push(MemLoc {
                                 base: dst_base,
@@ -3928,14 +3857,14 @@ fn hoist_invariant_loads_ssa<A: Allocator + Copy>(
                                 base_obj: dst_base_obj,
                             }) };
                         } else if dst_slot != NONE && alias.is_non_escaping(dst_slot) {
-                            set_at(&mut clobbered_slots, to_idx(dst_slot), true);
+                            set_at(&mut clobbered_slots, to_idx(dst_slot), header);
                         } else {
                             with alloc = wave_alloc { bulk_dst_bases.push(dst_base_obj) };
                         }
                     }
                     Op::SlotLive | Op::SlotDead => {
                         let s = at_u32(view.data, inst);
-                        set_at(&mut clobbered_slots, to_idx(s), true);
+                        set_at(&mut clobbered_slots, to_idx(s), header);
                         if !alias.is_non_escaping(s) {
                             with alloc = wave_alloc { bulk_dst_bases.push(BaseObj::Slot(SlotId(s))) };
                         }
@@ -3953,23 +3882,30 @@ fn hoist_invariant_loads_ssa<A: Allocator + Copy>(
                         has_call_clobber = true;
                     }
                     Op::TargetIntrinsic if view.is_pure_target_intrinsic(inst) => {}
-                    Op::MaskedStore
-                    | Op::Scatter
-                    | Op::AtomicStore
-                    | Op::AtomicRmw
-                    | Op::Cmpxchg
-                    | Op::Fence
-                    | Op::GpuBarrier
-                    | Op::Asm
-                    | Op::AsmBr
-                    | Op::TargetIntrinsic => {
-                        has_hard_opaque_clobber = true;
+                    other => {
+                        has_hard_opaque_clobber |= other.may_clobber_memory();
                     }
-                    _ => {}
                 }
             }
         }
 
+        if !reads_commute {
+            for &bb in body.iter() {
+                set_at(&mut in_loop, to_idx(bb), false);
+            }
+            continue;
+        }
+        mark_unconditional_prefix(&view, header, &in_loop, &mut reached);
+        if alias.has_non_escaping() {
+            let facts = defined.get_or_insert_with(|| {
+                super::stream_fusion::known_defined(
+                    &view,
+                    |b| !cfg.graph.preds(to_u32(b)).is_empty(),
+                    alloc,
+                )
+            });
+            index_slot_derefs(&view, alias, preheader, facts, &mut witnesses);
+        }
         body.sort_unstable_by_key(|&bb| (cfg.graph.rpo_num(bb), bb));
         for &bb in body.iter() {
             for inst in view.block(Block(bb)) {
@@ -4004,55 +3940,53 @@ fn hoist_invariant_loads_ssa<A: Allocator + Copy>(
                 // Crash & UB safety: safe to hoist into `preheader` ONLY when:
                 // 1. Guaranteed to execute on every loop entry (unconditional chain from `header`
                 //    before any trap/call/div), OR
-                // 2. Already dereferenced/initialized with compatible alignment & range in `preheader`, OR
+                // 2. Private slot with a live, aligned range witnessed in `preheader`, OR
                 // 3. Immutable static `BaseObj::DataAddr` proven in-bounds, aligned, and range-free, OR
                 // 4. Tree Borrows (PLDI '25) protected, non-escaping `NOALIAS` `BaseObj::Param`
                 //    proven `dereferenceable` + aligned and free of `range`/`nonnull`/`noundef` UB promises
                 //    (a child read on `Frozen`/`Reserved`/`ActivatedUnique` never activates or triggers UB).
-                let load_ty = Ty(at_u16(view.tys, inst));
                 let load_attrs = view.mem_attrs(inst);
                 let load_align = load_attrs.map_or(0, |m| m.align);
-                let load_range = load_attrs.map_or(0, |m| m.range);
-                let load_bits = load_attrs.map_or(0, |m| m.bits);
+                // Address validity alone cannot establish value or invariance
+                // promises on a zero-trip path.
+                if at_u32(&reached, inst) != header && load_attrs.is_some_and(|m| {
+                    m.range != 0 || m.pointee_align != 0 || m.bits != 0
+                }) {
+                    continue;
+                }
                 let size_u64 = u64::try_from(loc.size).ok();
                 let speculatively_safe = match loc.base_obj {
                     BaseObj::DataAddr(ref_id) => {
                         loc.off_known
-                            && load_range == 0
                             && size_u64.is_some_and(|sz| {
                                 data_speculatively_loadable(&view, ref_id, loc.off, sz, load_align)
                             })
                     }
                     BaseObj::Param { index, is_noalias: true } => {
                         loc.off_known
-                            && load_range == 0
-                            && (load_bits & (MemAttrsRec::NONNULL | MemAttrsRec::NOUNDEF)) == 0
                             && alias.is_protected_non_escaping_param(index)
                             && size_u64.is_some_and(|sz| {
                                 param_speculatively_loadable(&view, index, loc.off, sz, load_align)
                             })
                     }
-                    BaseObj::Slot(_) | BaseObj::Param { is_noalias: false, .. } | BaseObj::Unknown => {
+                    BaseObj::Slot(slot) => {
+                        let s = to_idx(slot.0);
+                        loc.off_known && load_align < 64
+                            && view.slots.get(s).is_some_and(|rec| rec.align >= load_align)
+                            && loc.off.trailing_zeros() >= u32::from(load_align)
+                            && size_u64.is_some_and(|sz| slot_range_in_bounds(&view, slot.0, loc.off, sz))
+                            && witnesses.get(s).copied().flatten().is_some_and(|(owner, lo, hi)| {
+                                owner == preheader && lo <= loc.off
+                                    && checked_ptr_sum(view.head.ptr_bits, loc.off, loc.size).is_some_and(|end| end <= hi)
+                            })
+                    }
+                    BaseObj::Param { is_noalias: false, .. } | BaseObj::Unknown => {
                         false
                     }
                 };
                 let guaranteed_deref = speculatively_safe
-                    || header_unconditionally_reaches(&view, header, bb, inst, blocks)
-                    || preheader_already_derefs(
-                        &view, alias, preheader, loc, load_ty, load_align, load_range,
-                    );
+                    || at_u32(&reached, inst) == header;
                 if !guaranteed_deref {
-                    continue;
-                }
-
-                // Tree Borrows (PLDI '25) read-read reordering check: allow hoisting past
-                // non-volatile reads on non-aliasing / `Frozen` / `Reserved` pointers, while
-                // refusing reordering past `Flags::VOLATILE` loads in the loop.
-                if loop_loads.iter().any(|&other| {
-                    other != inst
-                        && alias.can_reorder_reads(&view, other, inst)
-                            != ReadReorderVerdict::Allowed
-                }) {
                     continue;
                 }
 
@@ -4065,30 +3999,30 @@ fn hoist_invariant_loads_ssa<A: Allocator + Copy>(
                     if has_suspend {
                         continue;
                     }
-                    if loc.slot != NONE && at_bool(&clobbered_slots, to_idx(loc.slot)) {
+                    if loc.slot != NONE && at_u32(&clobbered_slots, to_idx(loc.slot)) == header {
                         continue;
                     }
-                    let is_invariant_attr = (load_bits & MemAttrsRec::INVARIANT) != 0;
-                    if !is_invariant_attr {
-                        let survives_hard_opaque =
-                            loc.slot != NONE && alias.is_non_escaping(loc.slot);
-                        let survives_call = survives_hard_opaque
-                            || alias.is_protected_non_escaping_base(loc.base_obj);
-                        if has_hard_opaque_clobber && !survives_hard_opaque {
-                            continue;
-                        }
-                        if has_call_clobber && !survives_call {
-                            continue;
-                        }
-                        if store_locs.iter().any(|&st| !alias.no_alias(loc, st)) {
-                            continue;
-                        }
-                        if bulk_dst_bases
-                            .iter()
-                            .any(|&b_obj| alias.may_alias_bases(loc.base_obj, b_obj))
-                        {
-                            continue;
-                        }
+                    // Invariance while reachable does not establish lifetime or
+                    // permit crossing an acquire that publishes the allocation.
+                    let private = loc.slot != NONE && alias.is_non_escaping(loc.slot);
+                    if has_hard_opaque_clobber && !private {
+                        continue;
+                    }
+                    if has_call_clobber && !private
+                        && !alias.is_protected_non_escaping_base(loc.base_obj)
+                    {
+                        continue;
+                    }
+                    let comparisons = store_locs.len().saturating_add(bulk_dst_bases.len());
+                    let Some(remaining) = alias_budget.checked_sub(comparisons) else {
+                        continue;
+                    };
+                    alias_budget = remaining;
+                    if store_locs.iter().any(|&st| !alias.no_alias(loc, st)) {
+                        continue;
+                    }
+                    if bulk_dst_bases.iter().any(|&base| alias.may_alias_bases(loc.base_obj, base)) {
+                        continue;
                     }
                 }
 
@@ -4233,8 +4167,9 @@ fn resolve_ptr_origin(view: &View<'_>, block_of: &[u32], mut ptr: u32) -> PtrOri
             let at = to_idx(at_u32(view.data, pi));
             let base = at_u32(view.extra, at);
             let by = at_u32(view.extra, at.saturating_add(1));
-            off = off
-                .and_then(|cur| const_i64(view, to_idx(by)).and_then(|d| cur.checked_add(d)));
+            off = off.and_then(|cur| {
+                checked_ptr_sum(view.head.ptr_bits, cur, const_i64(view, to_idx(by))?)
+            });
             ptr = base;
             hopped = true;
             continue;
@@ -4306,75 +4241,36 @@ fn resolve_slot_root_any(view: &View<'_>, mut ptr: u32) -> Option<u32> {
 
 fn blocks_temp_copy_elision(
     view: &View<'_>,
-    slot_escaped: &[bool],
     inst: usize,
     temp_slot: u32,
     src_origin: PtrOrigin,
-    src_root_slot: Option<u32>,
 ) -> bool {
-    match view.op(inst) {
-        Op::Store => {
+    let op = view.op(inst);
+    let may_touch_source = |slot: u32| match src_origin {
+        PtrOrigin::Slot { slot: src, .. } => slot == src,
+        PtrOrigin::EntryParam | PtrOrigin::Data => view.slots.get(to_idx(slot))
+            .is_none_or(|rec| rec.kind == crate::func::SlotKind::WorkgroupShared as u8),
+        // A depth-limited walk may have stopped inside the very slot being written.
+        PtrOrigin::Unknown => true,
+    };
+    match op {
+        Op::Store | Op::Memcpy | Op::Memmove | Op::Memset => {
             if Flags(at_u8(view.flags, inst)).contains(Flags::VOLATILE) {
                 return true;
             }
             let at = to_idx(at_u32(view.data, inst));
-            let dst = at_u32(view.extra, at.saturating_add(1));
-            if let Some(w_slot) = resolve_slot_root_any(view, dst)
-                && w_slot != temp_slot
-                && src_root_slot != Some(w_slot)
-                && !at_bool(slot_escaped, to_idx(w_slot))
-            {
-                return false;
-            }
-            true
+            let pos = if op == Op::Store { at.saturating_add(1) } else { at };
+            let dst = at_u32(view.extra, pos);
+            resolve_slot_root_any(view, dst)
+                .is_none_or(|slot| slot == temp_slot || may_touch_source(slot))
         }
-        Op::Memcpy | Op::Memmove | Op::Memset => {
-            if Flags(at_u8(view.flags, inst)).contains(Flags::VOLATILE) {
-                return true;
-            }
-            let at = to_idx(at_u32(view.data, inst));
-            let dst = at_u32(view.extra, at);
-            if let Some(w_slot) = resolve_slot_root_any(view, dst)
-                && w_slot != temp_slot
-                && src_root_slot != Some(w_slot)
-                && !at_bool(slot_escaped, to_idx(w_slot))
-            {
-                return false;
-            }
-            true
-        }
-        Op::MaskedStore
-        | Op::Scatter
-        | Op::Call
-        | Op::CallIndirect
-        | Op::Invoke
-        | Op::InvokeIndirect
-        | Op::TailCall
-        | Op::TailCallIndirect
-        | Op::AtomicLoad
-        | Op::AtomicStore
-        | Op::AtomicRmw
-        | Op::Cmpxchg
-        | Op::Fence
-        | Op::GpuBarrier
-        | Op::Asm
-        | Op::AsmBr
-        | Op::Suspend => true,
         Op::TargetIntrinsic => !view.is_pure_target_intrinsic(inst),
         Op::Load => Flags(at_u8(view.flags, inst)).contains(Flags::VOLATILE),
         Op::SlotLive | Op::SlotDead => {
-            let k_slot = at_u32(view.data, inst);
-            if k_slot == temp_slot {
-                true
-            } else {
-                match src_origin {
-                    PtrOrigin::Slot { slot: s_slot, .. } => k_slot == s_slot,
-                    PtrOrigin::EntryParam | PtrOrigin::Data => false,
-                    PtrOrigin::Unknown => src_root_slot.is_none_or(|s| k_slot == s),
-                }
-            }
+            let slot = at_u32(view.data, inst);
+            slot == temp_slot || may_touch_source(slot)
         }
-        _ => false,
+        other => other.may_clobber_memory() || op_may_trap_or_diverge(view, inst),
     }
 }
 
@@ -4405,48 +4301,6 @@ fn eliminate_temp_bulk_copies_round<A: Allocator + Copy>(
     for inst in 0..len {
         if view.op(inst) == Op::SlotAddr {
             set_at(&mut slot_addr_of, inst, at_u32(view.data, inst));
-        }
-    }
-
-    // Track whether any `Op::SlotAddr` (or `Op::PtrAdd` derived from it) escapes beyond direct
-    // memory-op address operands. Writes to a non-escaping slot cannot alias any pointer that does
-    // not derive from that same slot.
-    let mut slot_escaped = filled(nslots, false, &alloc);
-    for (s, rec) in view.slots.iter().enumerate() {
-        if rec.kind == crate::func::SlotKind::WorkgroupShared as u8 {
-            set_at(&mut slot_escaped, s, true);
-        }
-    }
-    for inst in 0..len {
-        match view.op(inst) {
-            Op::SlotAddr | Op::SlotLive | Op::SlotDead | Op::PtrAdd | Op::Load => {}
-            Op::Store => {
-                let at = to_idx(at_u32(view.data, inst));
-                let val = at_u32(view.extra, at);
-                if let Some(s) = resolve_slot_root_any(&view, val) {
-                    set_at(&mut slot_escaped, to_idx(s), true);
-                }
-            }
-            Op::Memcpy | Op::Memmove | Op::Memset | Op::Memcmp => {
-                let at = to_idx(at_u32(view.data, inst));
-                let len_val = at_u32(view.extra, at.saturating_add(2));
-                if let Some(s) = resolve_slot_root_any(&view, len_val) {
-                    set_at(&mut slot_escaped, to_idx(s), true);
-                }
-                if view.op(inst) == Op::Memset {
-                    let byte_val = at_u32(view.extra, at.saturating_add(1));
-                    if let Some(s) = resolve_slot_root_any(&view, byte_val) {
-                        set_at(&mut slot_escaped, to_idx(s), true);
-                    }
-                }
-            }
-            _ => {
-                for_each_use(&view, inst, |v| {
-                    if let Some(s) = resolve_slot_root_any(&view, v) {
-                        set_at(&mut slot_escaped, to_idx(s), true);
-                    }
-                });
-            }
         }
     }
 
@@ -4719,17 +4573,9 @@ fn eliminate_temp_bulk_copies_round<A: Allocator + Copy>(
                 }
 
                 let src_origin = resolve_ptr_origin(&view, &block_of, w_src);
-                let src_root_slot = resolve_slot_root_any(&view, w_src);
                 let mut blocked = false;
                 for k in w_inst.saturating_add(1)..r_inst {
-                    if blocks_temp_copy_elision(
-                        &view,
-                        &slot_escaped,
-                        k,
-                        s32,
-                        src_origin,
-                        src_root_slot,
-                    ) {
+                    if blocks_temp_copy_elision(&view, k, s32, src_origin) {
                         blocked = true;
                         break;
                     }
@@ -6155,10 +6001,49 @@ mod tests {
     }
 
     #[test]
+    fn memssa_zero_trip_load_requires_initialized_slot_bytes() {
+        for (offset, flags, expected) in [
+            (0, Flags::NONE, 0),
+            (4, Flags::VOLATILE, 0),
+            (8, Flags::NONE, 1),
+        ] {
+            let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I1)], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            let [entry, header, body, exit] = [(); 4].map(|_| b.create_block(BlockKind::Normal));
+            b.begin(entry);
+            let enter = b.param(Ty::I1);
+            let slot = b.slot(16, 3, SlotKind::Named);
+            let ptr = b.slot_addr(slot);
+            let zero = b.iconst(Ty::I64, 0);
+            b.store(Flags::NONE, zero, ptr, 0, MemAttrs::aligned(3));
+            let unknown = b.uninit(Ty::I64);
+            b.store(flags, unknown, ptr, offset, MemAttrs::aligned(2));
+            b.jump((header, &[enter, zero]));
+
+            b.begin(header);
+            let keep = b.param(Ty::I1);
+            let acc = b.param(Ty::I64);
+            b.br(Flags::NONE, keep, (body, &[]), (exit, &[acc]));
+            b.begin(body);
+            let value = b.load(Ty::I64, Flags::NONE, ptr, 0, MemAttrs::aligned(3));
+            let stop = b.iconst(Ty::I1, 0);
+            b.jump((header, &[stop, value]));
+            b.begin(exit);
+            let result = b.param(Ty::I64);
+            b.ret(&[result]);
+
+            let func = b.finish_checked().expect("valid zero-trip loop");
+            let out = optimize_memssa(func.view(), TestHeap).expect("optimize zero-trip loop");
+            assert_eq!(out.stats.loads_hoisted, expected, "Uninit store at offset {offset}");
+        }
+    }
+
+    #[test]
     fn memssa_forwards_and_hoists_data_addr_and_disjoint_slot_loads_across_heap_stores() {
         let alloc = blaze_own::testing::heap().alloc();
 
-        // Worker signature: `(out_p: ptr [NOALIAS], ro_p: ptr [NOALIAS | READONLY, deref(8)], n: i64, init: i64) -> i64`.
+        // Both the readonly input and the initialized private slot are readable on zero trips.
         let out_param_spec = Param {
             facts: Facts { bits: ParamFactsRec::NOALIAS, ..Facts::default() },
             ..Param::of(Ty::PTR)
@@ -6166,12 +6051,14 @@ mod tests {
         let ro_param_spec = Param {
             facts: Facts {
                 deref: 8,
+                align: 3,
                 bits: ParamFactsRec::NOALIAS | ParamFactsRec::READONLY,
                 ..Facts::default()
             },
             ..Param::of(Ty::PTR)
         };
-        let worker_params = [out_param_spec, ro_param_spec, Param::of(Ty::I64), Param::of(Ty::I64)];
+        let init_spec = crate::simplify::defined_param(Ty::I64);
+        let worker_params = [out_param_spec, ro_param_spec, Param::of(Ty::I64), init_spec];
 
         let mut b = Builder::<_, Full>::new_in(64, alloc);
         let sig = b.sig(Conv::C, Variadic::No, &worker_params, &[Param::of(Ty::I64)]);
@@ -6216,7 +6103,7 @@ mod tests {
         // All three loads are provably disjoint from `store out_p` and non-trapping in `body`:
         // - `tbl_v`: `BaseObj::DataAddr` (via `Op::Freeze`), in-bounds [8..16] <= 16
         // - `slot_v`: non-escaping `BaseObj::Slot`, in-bounds [0..8] <= 8
-        // - `ro_v`: `NOALIAS` + `deref(8)` `BaseObj::Param(1)` (also already dereferenced in `entry`)
+        // - `ro_v`: `NOALIAS` + `deref(8)` + `align(3)` on `BaseObj::Param(1)`
         let tbl_v = b.load(Ty::I64, Flags::NONE, tbl_frozen, 8, MemAttrs::aligned(3));
         let slot_v = b.load(Ty::I64, Flags::NONE, local_p, 0, MemAttrs::aligned(3));
         let ro_v = b.load(Ty::I64, Flags::NONE, ro_p, 0, MemAttrs::aligned(3));

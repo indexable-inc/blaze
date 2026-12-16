@@ -730,6 +730,13 @@ fn check_legal(
     };
     let view = caller.view;
     let root = root_node.view;
+    // The splice has no operation carrying a convergent call's uniformity
+    // constraint, and a naked root cannot acquire frame slots or byval copies.
+    if callee.head.attrs & crate::func::FnAttrs::GPU_CONVERGENT != 0
+        || root.head.attrs & crate::func::FnAttrs::NAKED != 0
+    {
+        return Ok(false);
+    }
     if callee.head.ptr_bits != root.head.ptr_bits {
         return Err(InlineError::Refused {
             inst: at,
@@ -2358,7 +2365,13 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, A> {
             }
             Layout::Data(Field::Slot) => self.slot(frame, view.data[at]),
             Layout::Data(Field::Ref) => self.reference(frame, view.data[at], at)?,
-            Layout::Data(_) => view.data[at],
+            Layout::Data(Field::Imm) => view.data[at],
+            Layout::Data(
+                Field::Offset | Field::IntCond | Field::FloatCond | Field::Rmw
+                | Field::Sig | Field::Intrinsic | Field::Asm | Field::Block
+                | Field::Target | Field::Values | Field::Blocks | Field::Mask
+                | Field::Const | Field::Cases,
+            ) => return Err(InlineError::Refused { inst: at, what: "an unsupported inline operand layout" }),
             Layout::Extra(fields) => {
                 let start = row(self.out.extra.len(), "extra")?;
                 let words: &[u32] = &view.extra[view.data[at] as usize..];

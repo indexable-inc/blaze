@@ -30,7 +30,7 @@ use crate::{
     flags::{Flags, Ordering},
     func::{
         AsmOperandKind, AsmPieceRec, Block, BlockKind, Conv, Ext, MemAttrsRec, NONE, ParamKind,
-        ParamRec, PositionField, RefKind, SCOPE_IN, SigId, SigRec, SlotKind, Value, View,
+        PositionField, RefKind, SCOPE_IN, SigId, SigRec, SlotKind, Value, View,
     },
     op::{
         End, Field, GpuBuiltinKind, GpuDerivKind, Layout, Op, Operands, RayQueryKind, Res, SubgroupKind, TexSampleKind, Values,
@@ -271,7 +271,10 @@ fn inline_word(field: Field, data: u32) -> Word {
     match field {
         Field::Value => Word::Value(data),
         Field::Block => Word::Block(data),
-        _ => Word::Of(field, data),
+        Field::Imm | Field::Offset | Field::IntCond | Field::FloatCond | Field::Rmw
+        | Field::Ref | Field::Sig | Field::Slot | Field::Intrinsic | Field::Asm
+        | Field::Target | Field::Values | Field::Blocks | Field::Mask | Field::Const
+        | Field::Cases => Word::Of(field, data),
     }
 }
 
@@ -352,10 +355,10 @@ fn structure_tables(view: &View<'_>) -> Result {
     if view.head.sig as usize >= view.sigs.len() {
         return Err(func("its own signature past `sigs`"));
     }
+    // Establish disjoint ranges before walking any variable-length row.
+    // Otherwise overlapping rows can make us rescan the entire column per row.
+    canonical(view)?;
     for (r, rec) in view.compounds.iter().enumerate() {
-        if !within(rec.first, rec.len, view.compound_tys.len()) {
-            return Err(row("compounds", r, "members past `compound_tys`"));
-        }
         if rec.len == 0 {
             return Err(row("compounds", r, "a compound of no members"));
         }
@@ -367,9 +370,6 @@ fn structure_tables(view: &View<'_>) -> Result {
         }
     }
     for (r, rec) in view.sigs.iter().enumerate() {
-        if !within(rec.first, rec.params as u32 + rec.rets as u32, view.sig_params.len()) {
-            return Err(row("sigs", r, "parameters past `sig_params`"));
-        }
         if Conv::from_byte(rec.conv).is_none() || rec.bits & !SigRec::VARIADIC != 0 || rec.pad != [0; 2] {
             return Err(row("sigs", r, "a convention, bit or padding of no known meaning"));
         }
@@ -416,11 +416,6 @@ fn structure_tables(view: &View<'_>) -> Result {
         }
     }
     for (r, rec) in view.datas.iter().enumerate() {
-        if !within(rec.bytes_first, rec.bytes_len, view.data_bytes.len())
-            || !within(rec.relocs_first, rec.relocs_len, view.data_relocs.len())
-        {
-            return Err(row("datas", r, "bytes or addresses past their columns"));
-        }
         if rec.align >= 32 {
             return Err(row("datas", r, "an alignment past 2^31"));
         }
@@ -431,9 +426,6 @@ fn structure_tables(view: &View<'_>) -> Result {
             {
                 return Err(row("datas", r, "an address past its data or naming no reference"));
             }
-        }
-        if !within(rec.positions_first, rec.positions_len, view.data_positions.len()) {
-            return Err(row("datas", r, "source positions past `data_positions`"));
         }
         let positions = &view.data_positions[rec.positions_first as usize..][..rec.positions_len as usize];
         let mut end = 0u64;
@@ -446,14 +438,20 @@ fn structure_tables(view: &View<'_>) -> Result {
                 return Err(row("datas", r, "source positions not by ascending offset, or overlapping"));
             }
             end = at + 4;
-            if relocs.iter().any(|it| (it.offset as u64) < end && at < it.offset as u64 + ptr_bytes as u64) {
+        }
+        // Positions are sorted and disjoint. Only the first one ending past
+        // the relocation's start can witness an overlap.
+        for reloc in relocs {
+            let start = u64::from(reloc.offset);
+            let i = positions.partition_point(|p| u64::from(p.offset) + 4 <= start);
+            if positions.get(i).is_some_and(|p| u64::from(p.offset) < start + u64::from(ptr_bytes)) {
                 return Err(row("datas", r, "a source position overlapping an address"));
             }
         }
     }
     for (r, rec) in view.intrinsics.iter().enumerate() {
-        if !within(rec.name_first, rec.name_len, view.names.len()) || rec.sig as usize >= view.sigs.len() {
-            return Err(row("intrinsics", r, "a name past `names` or a signature past `sigs`"));
+        if rec.sig as usize >= view.sigs.len() {
+            return Err(row("intrinsics", r, "a signature past `sigs`"));
         }
         if core::str::from_utf8(&view.names[rec.name_first as usize..][..rec.name_len as usize]).is_err() {
             return Err(row("intrinsics", r, "a name that is not UTF-8"));
@@ -465,12 +463,6 @@ fn structure_tables(view: &View<'_>) -> Result {
         }
     }
     for (r, rec) in view.asms.iter().enumerate() {
-        if !within(rec.pieces_first, rec.pieces_len, view.asm_pieces.len())
-            || !within(rec.operands_first, rec.operands_len, view.asm_operands.len())
-            || !within(rec.clobbers_first, rec.clobbers_len, view.asm_text.len())
-        {
-            return Err(row("asms", r, "pieces, operands or clobbers past their columns"));
-        }
         let options = crate::func::AsmRec::NAMED.iter().fold(0, |all, it| all | it.0);
         if rec.options & !options != 0 {
             return Err(row("asms", r, "an option of no known meaning"));
@@ -487,10 +479,8 @@ fn structure_tables(view: &View<'_>) -> Result {
         for piece in pieces {
             match piece.kind {
                 AsmPieceRec::TEXT => {
-                    if !within(piece.a, piece.b, view.asm_text.len())
-                        || core::str::from_utf8(view.asm_str(piece.a, piece.b)).is_err()
-                    {
-                        return Err(row("asms", r, "template text past `asm_text` or not UTF-8"));
+                    if core::str::from_utf8(view.asm_str(piece.a, piece.b)).is_err() {
+                        return Err(row("asms", r, "template text that is not UTF-8"));
                     }
                     if piece.b == 0 || text_before {
                         return Err(row("asms", r, "an empty text piece or two in a row, which are written as one"));
@@ -512,12 +502,11 @@ fn structure_tables(view: &View<'_>) -> Result {
             let Some(kind) = AsmOperandKind::from_byte(operand.kind) else {
                 return Err(row("asms", r, "an operand of no known kind"));
             };
-            if !within(operand.reg_first, operand.reg_len, view.asm_text.len())
-                || core::str::from_utf8(view.asm_str(operand.reg_first, operand.reg_len)).is_err()
+            if core::str::from_utf8(view.asm_str(operand.reg_first, operand.reg_len)).is_err()
                 || operand.class > 1
                 || operand.pad != [0; 2]
             {
-                return Err(row("asms", r, "an operand's register past `asm_text`, or its class or padding of no meaning"));
+                return Err(row("asms", r, "an operand's register that is not UTF-8, or its class or padding of no meaning"));
             }
             if matches!(kind, AsmOperandKind::Sym) && operand.aux as usize >= view.refs.len() {
                 return Err(row("asms", r, "a `sym` operand naming no reference"));
@@ -527,7 +516,32 @@ fn structure_tables(view: &View<'_>) -> Result {
     if core::str::from_utf8(view.features).is_err() {
         return Err(func("target features that are not UTF-8"));
     }
-    canonical(view)
+    for r in 0..view.sigs.len() {
+        let id = u32::try_from(r).map_err(|_| row("sigs", r, "a signature index beyond u32"))?;
+        let sig = view.sig(SigId(id));
+        let mut sret = false;
+        for param in sig.params {
+            match ParamKind::from_byte(param.kind) {
+                Some(ParamKind::Value) => {}
+                Some(ParamKind::Sret | ParamKind::Byval) => {
+                    if Ty(param.ty) != Ty::PTR {
+                        return Err(row("sigs", r, "a byval or sret parameter that is not a pointer"));
+                    }
+                    if param.kind == ParamKind::Sret.to_byte() {
+                        if sret {
+                            return Err(row("sigs", r, "more than one sret parameter"));
+                        }
+                        sret = true;
+                    }
+                }
+                None => return Err(row("sigs", r, "an unknown parameter kind")),
+            }
+        }
+        if sig.rets.iter().any(|p| p.kind != ParamKind::Value.to_byte()) {
+            return Err(row("sigs", r, "a byval or sret in the return list"));
+        }
+    }
+    Ok(())
 }
 
 /// Whether the ranges `(first, len)` follow one another from 0 and end at `total`.
@@ -545,7 +559,7 @@ fn tiles(ranges: impl Iterator<Item = (u32, u32)>, total: usize) -> bool {
 /// Each list table's rows lie one after another in their columns, in row order, and fill
 /// them: so one function has one encoding, and equal functions are equal bytes.
 fn canonical(view: &View<'_>) -> Result {
-    let checks: [(&'static str, bool); 9] = [
+    let checks: [(&'static str, bool); 8] = [
         ("compounds", tiles(view.compounds.iter().map(|it| (it.first, it.len)), view.compound_tys.len())),
         (
             "sigs",
@@ -560,26 +574,26 @@ fn canonical(view: &View<'_>) -> Result {
         ("intrinsics", tiles(view.intrinsics.iter().map(|it| (it.name_first, it.name_len)), view.names.len())),
         ("asms", tiles(view.asms.iter().map(|it| (it.pieces_first, it.pieces_len)), view.asm_pieces.len())),
         ("asms", tiles(view.asms.iter().map(|it| (it.operands_first, it.operands_len)), view.asm_operands.len())),
-        ("asms", {
-            // Each block's text: its template's text pieces, its operands' registers, then
-            // its clobbers.
-            let text = view.asms.iter().flat_map(|rec| {
-                let pieces = view.asm_pieces[rec.pieces_first as usize..][..rec.pieces_len as usize]
-                    .iter()
-                    .filter(|it| it.kind == AsmPieceRec::TEXT)
-                    .map(|it| (it.a, it.b));
-                let regs = view.asm_operands[rec.operands_first as usize..][..rec.operands_len as usize]
-                    .iter()
-                    .map(|it| (it.reg_first, it.reg_len));
-                pieces.chain(regs).chain(core::iter::once((rec.clobbers_first, rec.clobbers_len)))
-            });
-            tiles(text, view.asm_text.len())
-        }),
     ];
-    match checks.iter().find(|it| !it.1) {
-        Some(&(table, _)) => Err(row(table, 0, "rows that do not follow one another in their columns, in row order")),
-        None => Ok(()),
+    if let Some(&(table, _)) = checks.iter().find(|it| !it.1) {
+        return Err(row(table, 0, "rows that do not follow one another in their columns, in row order"));
     }
+    // Only now are the pieces and operands safe to slice. Each block's text
+    // contains its template, its operands' registers and then its clobbers.
+    let text = view.asms.iter().flat_map(|rec| {
+        let pieces = view.asm_pieces[rec.pieces_first as usize..][..rec.pieces_len as usize]
+            .iter()
+            .filter(|it| it.kind == AsmPieceRec::TEXT)
+            .map(|it| (it.a, it.b));
+        let regs = view.asm_operands[rec.operands_first as usize..][..rec.operands_len as usize]
+            .iter()
+            .map(|it| (it.reg_first, it.reg_len));
+        pieces.chain(regs).chain(core::iter::once((rec.clobbers_first, rec.clobbers_len)))
+    });
+    if !tiles(text, view.asm_text.len()) {
+        return Err(row("asms", 0, "asm text ranges that do not follow one another in row order"));
+    }
+    Ok(())
 }
 
 fn structure_debug(view: &View<'_>) -> Result {
@@ -820,11 +834,15 @@ fn semantics<A: Allocator>(view: &View<'_>, alloc: &A) -> Result {
         let flags = view.flags(at);
         let ty = Ty(view.tys[at]);
         check_op_result(op, flags, ty).map_err(|rule| inst(view, at, rule))?;
-        types(view, view.operands(at), op, flags, ty, &own, alloc).map_err(|rule| inst(view, at, rule))?;
-        // Every value used is defined where it dominates the use.
-        if !cfg.is_reachable(of[at]) {
-            continue;
-        }
+        let operands = view.operands(at);
+        types(view, operands, op, flags, ty, &own, alloc).map_err(|rule| inst(view, at, rule))?;
+        check_memory(view, operands, op, ty, |value| {
+            let i = value.index();
+            memory_fact(view.op(i), view.operands(i), view.head.ptr_bits)
+        })
+        .map_err(|rule| inst(view, at, rule))?;
+        // Even unreachable operands must name values (including variadic
+        // arguments and asm inputs, which have no declared parameter type).
         let mut bad = None;
         let mut visit = |word: Word| -> core::result::Result<(), ()> {
             if let Word::Value(value) = word {
@@ -879,6 +897,13 @@ pub(crate) fn verify_gpu_function<A: Allocator>(
 ) -> Result {
     let is_fragment = own_conv == Some(Conv::GpuFragment);
     let is_device_helper = own_conv == Some(Conv::GpuDevice);
+    const UNIFORM: u8 = 0;
+    const SUBGROUP: u8 = 1;
+    const VARYING: u8 = 2;
+    let mut val_level = Vec::with_capacity_in(view.len(), alloc);
+    val_level.resize(view.len(), UNIFORM);
+    let mut required = Vec::new_in(alloc);
+    // Classify stage legality, result uniformity floors and convergence in one exhaustive pass.
     for at in 0..view.len() {
         let op = view.op(at);
         match op {
@@ -902,79 +927,124 @@ pub(crate) fn verify_gpu_function<A: Allocator>(
             Op::GpuDeriv if !(is_fragment || is_device_helper) => {
                 return Err(inst(view, at, "`gpu_deriv` is only valid in `gpu_fragment` or `gpu_device` functions"));
             }
+            Op::GpuDiscard => {}
+            Op::GpuDeriv => required.push((at, SUBGROUP)),
+            Op::GpuBarrier => {
+                let subgroup = (view.data[at] & gpu_barrier::SCOPE_MASK) == gpu_barrier::SCOPE_SUBGROUP;
+                required.push((at, if subgroup { SUBGROUP } else { UNIFORM }));
+            }
             Op::TexSample => {
                 let mut o = view.operands(at);
-                if TexSampleKind::from_word(o.imm()) == Some(TexSampleKind::Implicit)
-                    && !(is_fragment || is_device_helper)
-                {
+                let implicit = TexSampleKind::from_word(o.imm()) == Some(TexSampleKind::Implicit);
+                if implicit && !(is_fragment || is_device_helper) {
                     return Err(inst(
                         view,
                         at,
                         "implicit-LOD `tex_sample` is only valid in `gpu_fragment` or `gpu_device` functions",
                     ));
                 }
+                if implicit {
+                    required.push((at, SUBGROUP));
+                }
             }
-            _ => {}
+            Op::GpuBuiltin => {
+                let Some(kind) = GpuBuiltinKind::from_word(view.operands(at).imm()) else {
+                    return Err(inst(view, at, "a `gpu_builtin` with an unknown kind"));
+                };
+                val_level[at] = if kind.is_workgroup_uniform() {
+                    UNIFORM
+                } else if kind.is_subgroup_uniform() {
+                    SUBGROUP
+                } else {
+                    VARYING
+                };
+            }
+            Op::SubgroupOp => {
+                required.push((at, SUBGROUP));
+                let Some(kind) = SubgroupKind::from_word(view.operands(at).imm()) else {
+                    return Err(inst(view, at, "a `subgroup_op` with an unknown kind"));
+                };
+                val_level[at] = match kind {
+                    SubgroupKind::Elect | SubgroupKind::PrefixAdd => VARYING,
+                    SubgroupKind::Ballot
+                    | SubgroupKind::ReduceAdd
+                    | SubgroupKind::ReduceMin
+                    | SubgroupKind::ReduceMax
+                    | SubgroupKind::BroadcastFirst => SUBGROUP,
+                    SubgroupKind::Shuffle | SubgroupKind::ShuffleXor => UNIFORM,
+                };
+            }
+            Op::Param => {
+                // Stage inputs and helper arguments can differ between invocations.
+                if of[at] == 0 && own_conv != Some(Conv::GpuKernel) {
+                    val_level[at] = VARYING;
+                }
+            }
+            Op::SlotAddr => {
+                if view.slots[view.operands(at).slot().index()].kind != SlotKind::WorkgroupShared as u8 {
+                    val_level[at] = VARYING;
+                }
+            }
+            // Uniform operands do not imply uniform observations. Even identical atomic adds
+            // to a shared counter can return a different old value in every lane.
+            Op::Uninit | Op::Load | Op::MaskedLoad | Op::Gather | Op::Memcmp
+            | Op::AtomicLoad | Op::AtomicRmw | Op::Cmpxchg | Op::Call | Op::CallIndirect
+            | Op::TargetIntrinsic | Op::Asm | Op::AsmBr | Op::RayQuery => val_level[at] = VARYING,
+            Op::Iconst | Op::IconstWide | Op::Fconst | Op::FconstWide | Op::Vconst | Op::Null | Op::Add
+            | Op::Sub | Op::Mul | Op::Neg | Op::Udiv | Op::Sdiv | Op::Urem | Op::Srem
+            | Op::And | Op::Or | Op::Xor | Op::Not | Op::Shl | Op::Lshr | Op::Ashr | Op::Rotl
+            | Op::Rotr | Op::Umulhi | Op::Smulhi | Op::UaddSat | Op::SaddSat | Op::UsubSat
+            | Op::SsubSat | Op::Umin | Op::Umax | Op::Smin | Op::Smax | Op::UaddOverflow
+            | Op::SaddOverflow | Op::UsubOverflow | Op::SsubOverflow | Op::UmulOverflow
+            | Op::SmulOverflow | Op::Clz | Op::Ctz | Op::Popcnt | Op::Bswap | Op::Bitrev
+            | Op::Icmp | Op::Fcmp | Op::Select | Op::Zext | Op::Sext | Op::Trunc | Op::Fpext
+            | Op::Fptrunc | Op::FptoUi | Op::FptoSi | Op::UitoFp | Op::SitoFp | Op::Bitcast
+            | Op::Fadd | Op::Fsub | Op::Fmul | Op::Fdiv | Op::Frem | Op::FminNum | Op::FmaxNum
+            | Op::Fminimum | Op::Fmaximum | Op::Fcopysign | Op::Fneg | Op::Fabs | Op::Sqrt
+            | Op::Floor | Op::Ceil | Op::Ftrunc | Op::Nearest | Op::Fround | Op::Fma
+            | Op::Fmuladd | Op::Freeze | Op::Assume | Op::PtrAdd | Op::PtrAddr | Op::Expose
+            | Op::FromExposed | Op::PtrWithAddr | Op::FuncAddr | Op::DataAddr | Op::SlotLive
+            | Op::SlotDead | Op::Store | Op::Memcpy | Op::Memmove | Op::Memset | Op::AtomicStore
+            | Op::Fence | Op::Splat | Op::Extract | Op::Insert | Op::Shuffle | Op::Swizzle
+            | Op::ReduceAdd | Op::ReduceMul | Op::ReduceAnd | Op::ReduceOr | Op::ReduceXor
+            | Op::ReduceUmin | Op::ReduceUmax | Op::ReduceSmin | Op::ReduceSmax | Op::ReduceFadd
+            | Op::ReduceFmul | Op::ReduceFmin | Op::ReduceFmax | Op::Bitmask | Op::MaskedStore
+            | Op::Scatter | Op::Project | Op::Jump | Op::Br | Op::Switch | Op::Return
+            | Op::Unreachable | Op::Trap | Op::TailCall | Op::TailCallIndirect | Op::AddrSpaceCast => {}
         }
     }
-    if skip_convergence_plant {
+    if skip_convergence_plant || required.is_empty() {
         return Ok(());
     }
-    verify_gpu_convergence(view, cfg, of, alloc)
+    let mut blk_level = Vec::with_capacity_in(view.blocks(), alloc);
+    blk_level.resize(view.blocks(), UNIFORM);
+    verify_gpu_convergence(view, cfg, alloc, &mut val_level, &mut blk_level);
+    for &(at, req) in &required {
+        let b = of[at];
+        if cfg.is_reachable(b) && blk_level[b as usize] > req {
+            return Err(inst(view, at, "a convergent GPU operation inside divergent control flow"));
+        }
+    }
+    Ok(())
 }
 
 /// Post-dominator convergence verification for GPU functions, reusing
 /// [`CfgAnalysis::build_postdom`].
 ///
 /// Tracks 3-level uniformity (`0 = Uniform`, `1 = SubgroupUniform`, `2 = Varying`) across SSA
-/// values and control-dependence regions of non-uniform `Br`/`Switch` terminators, rejecting
-/// divergent `GpuBarrier`, `SubgroupOp`, `GpuDeriv`, and implicit-LOD `TexSample`.
+/// values and control-dependence regions of non-uniform branches.
 fn verify_gpu_convergence<A: Allocator>(
     view: &View<'_>,
     cfg: &CfgAnalysis<&A>,
-    of: &[u32],
     alloc: &A,
-) -> Result {
-    const UNIFORM: u8 = 0;
-    const SUBGROUP: u8 = 1;
-    const VARYING: u8 = 2;
-
+    val_level: &mut [u8],
+    blk_level: &mut [u8],
+) {
     let n_insts = view.len();
     let n_blocks = view.blocks();
-    if n_blocks == 0 {
-        return Ok(());
-    }
     let postdom = CfgAnalysis::build_postdom(view, alloc);
-    let mut val_level: Vec<u8, &A> = Vec::with_capacity_in(n_insts, alloc);
-    val_level.resize(n_insts, UNIFORM);
-    let mut blk_level: Vec<u8, &A> = Vec::with_capacity_in(n_blocks, alloc);
-    blk_level.resize(n_blocks, UNIFORM);
-
-    // Seed intrinsic floors. The fixpoint also joins subgroup results with their operands.
-    for at in 0..n_insts {
-        if view.op(at) == Op::GpuBuiltin {
-            let mut o = view.operands(at);
-            val_level[at] = match GpuBuiltinKind::from_word(o.imm()) {
-                Some(k) if k.is_workgroup_uniform() => UNIFORM,
-                Some(k) if k.is_subgroup_uniform() => SUBGROUP,
-                _ => VARYING,
-            };
-        } else if view.op(at) == Op::SubgroupOp {
-            let Some(kind) = SubgroupKind::from_word(view.operands(at).imm()) else {
-                return Err(inst(view, at, "a `subgroup_op` with an unknown kind"));
-            };
-            val_level[at] = match kind {
-                SubgroupKind::Elect | SubgroupKind::PrefixAdd => VARYING,
-                SubgroupKind::Ballot
-                | SubgroupKind::ReduceAdd
-                | SubgroupKind::ReduceMin
-                | SubgroupKind::ReduceMax
-                | SubgroupKind::BroadcastFirst
-                | SubgroupKind::Shuffle
-                | SubgroupKind::ShuffleXor => UNIFORM,
-            };
-        }
-    }
+    let mut propagated = Vec::with_capacity_in(n_blocks, alloc);
+    propagated.resize(n_blocks, 0u8);
 
     // Bounded monotone RPO fixpoint (Rule 18): each value/block can rise at most twice (0 -> 1 -> 2).
     let max_rounds = (n_blocks + n_insts).saturating_mul(2).saturating_add(4);
@@ -1005,6 +1075,21 @@ fn verify_gpu_convergence<A: Allocator>(
                         | Op::GpuBuiltin
                 ) {
                     continue;
+                }
+                if op == Op::SubgroupOp {
+                    if let Some(kind) = SubgroupKind::from_word(view.operands(at).imm()) {
+                        match kind {
+                            SubgroupKind::Ballot
+                            | SubgroupKind::ReduceAdd
+                            | SubgroupKind::ReduceMin
+                            | SubgroupKind::ReduceMax
+                            | SubgroupKind::BroadcastFirst => continue,
+                            SubgroupKind::Elect
+                            | SubgroupKind::PrefixAdd
+                            | SubgroupKind::Shuffle
+                            | SubgroupKind::ShuffleXor => {}
+                        }
+                    }
                 }
                 let ty = Ty(view.tys[at]);
                 if ty.is_none() {
@@ -1041,7 +1126,10 @@ fn verify_gpu_convergence<A: Allocator>(
             let term = view.terminator(Block(b_u32));
             let term_op = view.op(term);
             let b_lvl = blk_level[b];
-            let branch_lvl = if matches!(term_op, Op::Br | Op::Switch) {
+            // An asm label can be selected using lane-local state invisible to SSA.
+            let branch_lvl = if term_op == Op::AsmBr {
+                val_level[term]
+            } else if matches!(term_op, Op::Br | Op::Switch) {
                 let mut o = view.operands(term);
                 let cond = o.value();
                 val_level[cond.index()].max(b_lvl)
@@ -1060,8 +1148,11 @@ fn verify_gpu_convergence<A: Allocator>(
                     }
                 }
             });
-            // 2. Propagate control-dependence divergence from non-uniform Br / Switch using postdom.
-            if matches!(term_op, Op::Br | Op::Switch) && branch_lvl > UNIFORM {
+            // 2. Propagate control-dependence divergence from non-uniform branches using postdom.
+            // The region is fixed by the CFG. Revisit it only when its source level rises,
+            // at most twice per branch, independently of the number of SSA rounds.
+            if matches!(term_op, Op::Br | Op::Switch | Op::AsmBr) && branch_lvl > propagated[b] {
+                propagated[b] = branch_lvl;
                 // If `b` itself or ANY successor of `b` cannot reach `virtual_exit` (exit-less
                 // loop/SCC), `postdom.idom(b)` ignores the non-terminating arm and would falsely
                 // treat the other branch as post-dominating `b`. Treat reconvergence as `NONE` so
@@ -1109,37 +1200,6 @@ fn verify_gpu_convergence<A: Allocator>(
             break;
         }
     }
-
-    // 3. Enforce convergence requirements at every convergent GPU operation.
-    for at in 0..n_insts {
-        let b = of[at];
-        if !cfg.is_reachable(b) {
-            continue;
-        }
-        let op = view.op(at);
-        let required = match op {
-            Op::GpuBarrier => {
-                let imm = view.data[at];
-                if (imm & gpu_barrier::SCOPE_MASK) == gpu_barrier::SCOPE_SUBGROUP {
-                    Some(SUBGROUP)
-                } else {
-                    Some(UNIFORM)
-                }
-            }
-            Op::SubgroupOp | Op::GpuDeriv => Some(SUBGROUP),
-            Op::TexSample => {
-                let mut o = view.operands(at);
-                (TexSampleKind::from_word(o.imm()) == Some(TexSampleKind::Implicit)).then_some(SUBGROUP)
-            }
-            _ => None,
-        };
-        if let Some(req) = required
-            && blk_level[b as usize] > req
-        {
-            return Err(inst(view, at, "a convergent GPU operation inside divergent control flow"));
-        }
-    }
-    Ok(())
 }
 
 /// Why the use of `value` at instruction `at` is not dominated by its definition, if it is
@@ -1147,6 +1207,9 @@ fn verify_gpu_convergence<A: Allocator>(
 fn dominance<A: Allocator>(view: &View<'_>, cfg: &CfgAnalysis<A>, of: &[u32], value: usize, at: usize) -> Option<&'static str> {
     if view.ty(Value(value as u32)).is_none() {
         return Some("a use of an instruction that makes no value");
+    }
+    if !cfg.is_reachable(of[at]) {
+        return None;
     }
     let defining = view.op(value);
     // An invoke's or asm_br's value is defined at the head of the block it returns to.
@@ -1194,6 +1257,58 @@ fn check_op_result(op: Op, flags: Flags, ty: Ty) -> core::result::Result<(), &'s
         Res::Some if ty.is_none() => Err("no result type on an operation that makes one"),
         Res::None | Res::Some | Res::Any => Ok(()),
     }
+}
+
+/// The only producer facts needed after checking operand types. A constant
+/// used as a dyn_alloca alignment must already have pointer width.
+#[derive(Clone, Copy)]
+enum MemoryFact {
+    InvalidAlignment,
+    Slot(crate::func::SlotId),
+}
+
+fn memory_fact(op: Op, mut operands: Operands<'_>, bits: u32) -> Option<MemoryFact> {
+    if op == Op::SlotAddr {
+        return Some(MemoryFact::Slot(operands.slot()));
+    }
+    let constant = if op == Op::Iconst {
+        crate::arith::iconst_value(operands.imm(), bits)
+    } else if op == Op::IconstWide {
+        crate::arith::wide_value(operands.constant(), bits)
+    } else {
+        return None;
+    };
+    (!constant.is_power_of_two()).then_some(MemoryFact::InvalidAlignment)
+}
+
+fn check_memory(
+    view: &View<'_>,
+    mut operands: Operands<'_>,
+    op: Op,
+    ty: Ty,
+    fact: impl Fn(Value) -> Option<MemoryFact>,
+) -> core::result::Result<(), &'static str> {
+    if op == Op::DynAlloca {
+        operands.value();
+        if matches!(fact(operands.value()), Some(MemoryFact::InvalidAlignment)) {
+            return Err("a constant dyn_alloca alignment that is not a power of two");
+        }
+    } else if matches!(op, Op::AtomicLoad | Op::AtomicStore | Op::AtomicRmw | Op::Cmpxchg) {
+        if op == Op::AtomicRmw {
+            operands.rmw();
+        }
+        let stored = if op == Op::AtomicStore { view.ty(operands.value()) } else { ty };
+        if let Some(MemoryFact::Slot(id)) = fact(operands.value()) {
+            let slot = view.slots[id.index()];
+            let access = if op == Op::Cmpxchg { view.ty(operands.value()) } else { stored };
+            let bytes = access.bits(view.head.ptr_bits).div_ceil(8);
+            // The stream checks the complete slot table only at finish.
+            if slot.align >= 32 || bytes > slot.size || (1u32 << slot.align) < bytes {
+                return Err("an atomic access wider than its slot or its alignment");
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Checks the types of an instruction's operands and result.
@@ -1386,12 +1501,12 @@ fn types<A: Allocator>(
         }
         Op::AtomicLoad => {
             let p = t(o.value());
-            need(p.is_scalar() && p.is_ptr() && ty.is_scalar(), "an atomic load not of a scalar from a pointer")?;
+            need(p.is_scalar() && p.is_ptr() && ty.is_scalar() && !ty.is_handle(), "an atomic load not of a scalar from a pointer")?;
             need(!matches!(flags.ordering(), Some(Ordering::Release | Ordering::AcqRel)), "an atomic load that releases")
         }
         Op::AtomicStore => {
             let (v, p) = (t(o.value()), t(o.value()));
-            need(p.is_scalar() && p.is_ptr() && v.is_scalar(), "an atomic store not of a scalar to a pointer")?;
+            need(p.is_scalar() && p.is_ptr() && v.is_scalar() && !v.is_handle(), "an atomic store not of a scalar to a pointer")?;
             need(!matches!(flags.ordering(), Some(Ordering::Acquire | Ordering::AcqRel)), "an atomic store that acquires")
         }
         Op::AtomicRmw => {
@@ -1482,13 +1597,13 @@ fn types<A: Allocator>(
                     "a tail call whose callee returns other than the caller",
                 )
             } else {
-                need(returns(view, sig) == Some(ty), "a call's result that is not its signature's returns")
+                need(returns(view, sig, ty), "a call's result that is not its signature's returns")
             }
         }
         Op::TargetIntrinsic => {
             let sig = SigId(view.intrinsics[o.intrinsic().index()].sig);
             arguments(view, sig, o.values())?;
-            need(returns(view, sig) == Some(ty), "an intrinsic's result that is not its signature's returns")
+            need(returns(view, sig, ty), "an intrinsic's result that is not its signature's returns")
         }
         Op::Asm | Op::AsmBr => {
             let asm = o.asm();
@@ -1630,16 +1745,21 @@ fn types<A: Allocator>(
             let args = o.values();
             need(tex == Ty::TEX2D, "a `tex_sample` whose texture operand is not `tex2d`")?;
             need(samp == Ty::SAMPLER, "a `tex_sample` whose sampler operand is not `sampler`")?;
+            need(!args.is_empty(), "a tex2d operation without coordinates")?;
+            let coord = t(args.get(0));
+            need(coord.form() == Form::Vector && coord.lanes() == 2, "tex2d coordinates must be a fixed pair")?;
             let args_ok = match kind {
-                TexSampleKind::Implicit => args.len() == 1 && is_float_ty(t(args.get(0))),
-                TexSampleKind::Lod => args.len() == 2 && is_float_ty(t(args.get(0))) && is_float_ty(t(args.get(1))),
+                TexSampleKind::Implicit => args.len() == 1 && is_float_ty(coord),
+                TexSampleKind::Lod => args.len() == 2 && is_float_ty(coord) && t(args.get(1)) == coord.lane(),
                 TexSampleKind::Grad => {
                     args.len() == 3
-                        && is_float_ty(t(args.get(0)))
-                        && is_float_ty(t(args.get(1)))
-                        && is_float_ty(t(args.get(2)))
+                        && is_float_ty(coord)
+                        && t(args.get(1)) == coord
+                        && t(args.get(2)) == coord
                 }
-                TexSampleKind::Load => !args.is_empty() && args.len() <= 2 && is_int_ty(t(args.get(0))),
+                TexSampleKind::Load => {
+                    is_int_ty(coord) && (args.len() == 1 || (args.len() == 2 && t(args.get(1)) == coord.lane()))
+                }
             };
             need(args_ok, "a `tex_sample` with mismatched coordinate/LOD/gradient operands")?;
             need(is_float_ty(ty) || is_int_ty(ty), "a `tex_sample` result that is not a float or integer scalar/vector")
@@ -1687,16 +1807,12 @@ fn arguments(view: &View<'_>, sig: SigId, args: Values<'_>) -> core::result::Res
     Ok(())
 }
 
-/// The result type of a call of `sig` in `view`: none, its one return, or the compound of
-/// its returns (which must be in `compounds`).
-fn returns(view: &View<'_>, sig: SigId) -> Option<Ty> {
-    let rets: &[ParamRec] = view.sig(sig).rets;
-    match rets {
-        [] => Some(Ty::NONE),
-        [one] => Some(Ty(one.ty)),
-        many => (0..view.compounds.len())
-            .filter_map(|row| Ty::compound(row as u32))
-            .find(|&ty| view.members(ty).iter().copied().eq(many.iter().map(|it| it.ty))),
+/// Check the result's own validated row, without searching unrelated compounds.
+fn returns(view: &View<'_>, sig: SigId, ty: Ty) -> bool {
+    match view.sig(sig).rets {
+        [] => ty.is_none(),
+        [one] => ty.0 == one.ty,
+        many => view.members(ty).iter().copied().eq(many.iter().map(|it| it.ty)),
     }
 }
 

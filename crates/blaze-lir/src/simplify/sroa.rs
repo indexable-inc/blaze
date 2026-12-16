@@ -173,36 +173,22 @@ fn root(view: &View<'_>, mut value: u32) -> Option<u32> {
     // Each step goes to an operand; a verified function has no cycle of `ptr_add`s outside
     // a block parameter, so as many steps as instructions is a bound never reached.
     for _ in 0..view.len() {
-        match view.op(value as usize) {
-            Op::SlotAddr => return Some(view.data[value as usize]),
-            Op::PtrAdd => value = view.operands(value as usize).value().0,
-            _ => return None,
+        let at = to_idx(value);
+        if view.op(at) == Op::SlotAddr {
+            return Some(view.data[at]);
         }
+        if view.op(at) != Op::PtrAdd {
+            return None;
+        }
+        value = view.operands(at).value().0;
     }
     None
 }
 
 /// `value`'s constant, sign-extended from its width, if it is an integer constant.
 fn constant(view: &View<'_>, value: u32) -> Option<i128> {
-    let at = value as usize;
-    let ty = Ty(view.tys[at]);
-    if !(ty.is_scalar() && ty.is_int()) {
-        return None;
-    }
-    let width = ty.bits(view.head.ptr_bits);
-    let bits = match view.op(at) {
-        Op::Iconst => {
-            let word = view.data[at];
-            match width {
-                ..=32 => u128::from(word),
-                _ => (word as i32 as i128) as u128,
-            }
-        }
-        Op::IconstWide => {
-            view.operands(at).constant().iter().rev().fold(0u128, |it, &word| (it << 32) | u128::from(word))
-        }
-        _ => return None,
-    };
+    let bits = super::dce::constant_of(view, value)?;
+    let width = Ty(view.tys[to_idx(value)]).bits(view.head.ptr_bits);
     let shift = 128 - width;
     Some(((bits << shift) as i128) >> shift)
 }
@@ -331,18 +317,15 @@ fn resolve_slot_ptr(view: &View<'_>, mut val: u32) -> Option<(u32, i128)> {
         if at >= view.len() {
             return None;
         }
-        match view.op(at) {
-            Op::SlotAddr => return Some((at_u32(view.data, at), off)),
-            Op::PtrAdd => {
-                let extra_at = to_idx(at_u32(view.data, at));
-                let base = view.extra.get(extra_at).copied()?;
-                let by_val = view.extra.get(extra_at + 1).copied()?;
-                let by = constant(view, by_val)?;
-                off = off.checked_add(by)?;
-                val = base;
-            }
-            _ => return None,
+        if view.op(at) == Op::SlotAddr {
+            return Some((at_u32(view.data, at), off));
         }
+        if view.op(at) != Op::PtrAdd {
+            return None;
+        }
+        let mut operands = view.operands(at);
+        val = operands.value().0;
+        off = off.checked_add(constant(view, operands.value().0)?)?;
     }
     None
 }
@@ -371,26 +354,23 @@ fn each_plain_target(
         *cursor = args_end;
         Ok(())
     };
-    match op {
-        Op::Jump => take_target(&mut cursor, &mut f)?,
-        Op::Br => {
-            cursor += 1;
-            take_target(&mut cursor, &mut f)?;
+    if op == Op::Jump {
+        take_target(&mut cursor, &mut f)?;
+    } else if op == Op::Br {
+        cursor += 1;
+        take_target(&mut cursor, &mut f)?;
+        take_target(&mut cursor, &mut f)?;
+    } else if op == Op::Switch {
+        let scrutinee = view.extra.get(cursor).copied().ok_or_else(|| layout_error(at))?;
+        let width = to_idx(Ty(at_u16(view.tys, to_idx(scrutinee))).const_words());
+        cursor += 1;
+        take_target(&mut cursor, &mut f)?;
+        let ncases = to_idx(view.extra.get(cursor).copied().ok_or_else(|| layout_error(at))?);
+        cursor += 1;
+        for _ in 0..ncases {
+            cursor = cursor.checked_add(width).ok_or_else(|| layout_error(at))?;
             take_target(&mut cursor, &mut f)?;
         }
-        Op::Switch => {
-            let scrutinee = view.extra.get(cursor).copied().ok_or_else(|| layout_error(at))?;
-            let width = to_idx(Ty(at_u16(view.tys, to_idx(scrutinee))).const_words());
-            cursor += 1;
-            take_target(&mut cursor, &mut f)?;
-            let ncases = to_idx(view.extra.get(cursor).copied().ok_or_else(|| layout_error(at))?);
-            cursor += 1;
-            for _ in 0..ncases {
-                cursor = cursor.checked_add(width).ok_or_else(|| layout_error(at))?;
-                take_target(&mut cursor, &mut f)?;
-            }
-        }
-        _ => {}
     }
     Ok(())
 }
@@ -416,6 +396,50 @@ enum SlotPlainTarget {
     None,
     Single { to: u32, param_idx: u32 },
     Multi,
+}
+
+/// A stack address may be removed only in these operand positions. Both
+/// the phi pre-pass and the main walk must reject volatile and unknown uses.
+enum SlotOperand {
+    Offset,
+    Load,
+    Store,
+    Copy,
+    Set,
+    Escape,
+}
+
+fn slot_operand(op: Op, k: usize, non_volatile: bool) -> SlotOperand {
+    match op {
+        Op::PtrAdd if k == 0 => SlotOperand::Offset,
+        Op::Load if k == 0 && non_volatile => SlotOperand::Load,
+        Op::Store if k == 1 && non_volatile => SlotOperand::Store,
+        Op::Memcpy | Op::Memmove if k <= 1 && non_volatile => SlotOperand::Copy,
+        Op::Memset if k == 0 && non_volatile => SlotOperand::Set,
+        Op::PtrAdd | Op::Load | Op::Store | Op::Memcpy | Op::Memmove | Op::Memset | Op::PtrWithAddr
+        | Op::Extract | Op::Swizzle | Op::Freeze | Op::Bitcast | Op::AddrSpaceCast | Op::Splat | Op::Select
+        | Op::Insert | Op::Shuffle | Op::MaskedLoad | Op::Gather | Op::Jump | Op::Br | Op::Switch | Op::Param
+        | Op::Iconst | Op::IconstWide | Op::Fconst | Op::FconstWide | Op::Vconst | Op::Null | Op::Uninit
+        | Op::Add | Op::Sub | Op::Mul | Op::Neg | Op::Udiv | Op::Sdiv | Op::Urem | Op::Srem | Op::And | Op::Or
+        | Op::Xor | Op::Not | Op::Shl | Op::Lshr | Op::Ashr | Op::Rotl | Op::Rotr | Op::Umulhi | Op::Smulhi
+        | Op::UaddSat | Op::SaddSat | Op::UsubSat | Op::SsubSat | Op::Umin | Op::Umax | Op::Smin | Op::Smax
+        | Op::UaddOverflow | Op::SaddOverflow | Op::UsubOverflow | Op::SsubOverflow | Op::UmulOverflow
+        | Op::SmulOverflow | Op::Clz | Op::Ctz | Op::Popcnt | Op::Bswap | Op::Bitrev | Op::Icmp | Op::Fcmp
+        | Op::Zext | Op::Sext | Op::Trunc | Op::Fpext | Op::Fptrunc | Op::FptoUi | Op::FptoSi | Op::UitoFp
+        | Op::SitoFp | Op::Fadd | Op::Fsub | Op::Fmul | Op::Fdiv | Op::Frem | Op::FminNum | Op::FmaxNum
+        | Op::Fminimum | Op::Fmaximum | Op::Fcopysign | Op::Fneg | Op::Fabs | Op::Sqrt | Op::Floor | Op::Ceil
+        | Op::Ftrunc | Op::Nearest | Op::Fround | Op::Fma | Op::Fmuladd | Op::Assume | Op::PtrAddr | Op::Expose
+        | Op::FromExposed | Op::FuncAddr | Op::DataAddr | Op::TlsAddr | Op::SlotAddr | Op::SlotLive
+        | Op::SlotDead | Op::Memcmp | Op::AtomicLoad | Op::AtomicStore | Op::AtomicRmw | Op::Cmpxchg | Op::Fence
+        | Op::ReduceAdd | Op::ReduceMul | Op::ReduceAnd | Op::ReduceOr | Op::ReduceXor | Op::ReduceUmin
+        | Op::ReduceUmax | Op::ReduceSmin | Op::ReduceSmax | Op::ReduceFadd | Op::ReduceFmul | Op::ReduceFmin
+        | Op::ReduceFmax | Op::Bitmask | Op::MaskedStore | Op::Scatter | Op::Call | Op::CallIndirect
+        | Op::TargetIntrinsic | Op::Asm | Op::Project | Op::FrameAddress | Op::ReturnAddress | Op::StackPointer
+        | Op::Return | Op::Unreachable | Op::Trap | Op::Resume | Op::Invoke | Op::InvokeIndirect | Op::TailCall
+        | Op::TailCallIndirect | Op::AsmBr | Op::Suspend | Op::Cancelled | Op::GpuBarrier | Op::SubgroupOp
+        | Op::GpuBuiltin | Op::GpuDiscard | Op::GpuDeriv | Op::TexSample | Op::RayQuery | Op::DynAlloca
+        | Op::StackSave | Op::StackRestore => SlotOperand::Escape,
+    }
 }
 
 /// One reachable non-plain-terminator use of a value derived from a stack slot.
@@ -486,38 +510,40 @@ fn promote_slot_addr_phis_round<A: Allocator + Copy>(
     let mut ptr_off = filled(n, 0i128, &alloc);
     for &b in cfg.inner.rpo.iter() {
         for at in view.block(Block(b)) {
-            match view.op(at) {
-                Op::SlotAddr => {
-                    set_at(&mut ptr_slot, at, at_u32(view.data, at));
-                    set_at(&mut ptr_off, at, 0);
-                }
-                Op::PtrAdd => {
-                    let extra_at = to_idx(at_u32(view.data, at));
-                    let base = at_u32(view.extra, extra_at);
-                    let by_val = at_u32(view.extra, extra_at + 1);
-                    let s = at_none(&ptr_slot, to_idx(base));
-                    if s != NONE {
-                        if let Some(delta) = constant(view, by_val) {
-                            let base_off = ptr_off.get(to_idx(base)).copied().unwrap_or(0);
-                            if let Some(new_off) = base_off.checked_add(delta) {
-                                set_at(&mut ptr_slot, at, s);
-                                set_at(&mut ptr_off, at, new_off);
-                            }
+            if view.op(at) == Op::SlotAddr {
+                set_at(&mut ptr_slot, at, at_u32(view.data, at));
+                set_at(&mut ptr_off, at, 0);
+            } else if view.op(at) == Op::PtrAdd {
+                let extra_at = to_idx(at_u32(view.data, at));
+                let base = at_u32(view.extra, extra_at);
+                let by_val = at_u32(view.extra, extra_at + 1);
+                let s = at_none(&ptr_slot, to_idx(base));
+                if s != NONE {
+                    if let Some(delta) = constant(view, by_val) {
+                        let base_off = ptr_off.get(to_idx(base)).copied().unwrap_or(0);
+                        if let Some(new_off) = base_off.checked_add(delta) {
+                            set_at(&mut ptr_slot, at, s);
+                            set_at(&mut ptr_off, at, new_off);
                         }
                     }
                 }
-                _ => {}
             }
         }
     }
 
     // Pre-scan slot escape / copy / zeroset facts for validating `Memcpy`/`Memmove` partners.
+    // Phi promotion reads each incoming slot before the branch, including untaken
+    // edges. A slot with explicit lifetime boundaries may be dead at that point.
+    let mut lifetime_bound = filled(nslots, false, &alloc);
     let mut slot_escapes_any = filled(nslots, false, &alloc);
     let mut slot_copy_count = filled(nslots, 0u32, &alloc);
     let mut slot_has_zeroset = filled(nslots, false, &alloc);
     for &b in cfg.inner.rpo.iter() {
         for at in view.block(Block(b)) {
             let op = view.op(at);
+            if matches!(op, Op::SlotLive | Op::SlotDead) {
+                lifetime_bound[to_idx(at_u32(view.data, at))] = true;
+            }
             let non_volatile = !view.flags(at).contains(Flags::VOLATILE);
             each_value(view, at, |k, v| {
                 let s = at_none(&ptr_slot, to_idx(v));
@@ -526,17 +552,17 @@ fn promote_slot_addr_phis_round<A: Allocator + Copy>(
                 }
                 let base = ptr_off.get(to_idx(v)).copied().unwrap_or(0);
                 let slot_size = view.slots.get(to_idx(s)).map_or(0, |sr| i128::from(sr.size));
-                let ok = match (op, k) {
-                    (Op::PtrAdd, 0) => at_none(&ptr_slot, at) == s,
-                    (Op::Load, 0) if non_volatile => {
+                let ok = match slot_operand(op, k, non_volatile) {
+                    SlotOperand::Offset => at_none(&ptr_slot, at) == s,
+                    SlotOperand::Load => {
                         let ty = Ty(at_u16(view.tys, at));
                         let off = i128::from(at_u32(view.extra, to_idx(at_u32(view.data, at)) + 1).cast_signed());
                         is_sroa_ty(ty)
                             && base
                                 .checked_add(off)
-                                .is_some_and(|total| total >= 0 && total + bytes(ty, ptr_bits) <= slot_size)
+                                .is_some_and(|total| total >= 0 && total <= slot_size - bytes(ty, ptr_bits))
                     }
-                    (Op::Store, 1) if non_volatile => {
+                    SlotOperand::Store => {
                         let extra_at = to_idx(at_u32(view.data, at));
                         let stored = at_u32(view.extra, extra_at);
                         let ty = Ty(at_u16(view.tys, to_idx(stored)));
@@ -544,9 +570,9 @@ fn promote_slot_addr_phis_round<A: Allocator + Copy>(
                         is_sroa_ty(ty)
                             && base
                                 .checked_add(off)
-                                .is_some_and(|total| total >= 0 && total + bytes(ty, ptr_bits) <= slot_size)
+                                .is_some_and(|total| total >= 0 && total <= slot_size - bytes(ty, ptr_bits))
                     }
-                    (Op::Memcpy | Op::Memmove, 0 | 1) if non_volatile => {
+                    SlotOperand::Copy => {
                         let extra_at = to_idx(at_u32(view.data, at));
                         let dst = at_u32(view.extra, extra_at);
                         let src = at_u32(view.extra, extra_at + 1);
@@ -573,7 +599,7 @@ fn promote_slot_addr_phis_round<A: Allocator + Copy>(
                         }
                         bounds_ok
                     }
-                    (Op::Memset, 0) if non_volatile => {
+                    SlotOperand::Set => {
                         let extra_at = to_idx(at_u32(view.data, at));
                         let byte_val = at_u32(view.extra, extra_at + 1);
                         let len_val = at_u32(view.extra, extra_at + 2);
@@ -587,7 +613,7 @@ fn promote_slot_addr_phis_round<A: Allocator + Copy>(
                         }
                         ok_z
                     }
-                    _ => false,
+                    SlotOperand::Escape => false,
                 };
                 if !ok {
                     set_at(&mut slot_escapes_any, to_idx(s), true);
@@ -697,7 +723,7 @@ fn promote_slot_addr_phis_round<A: Allocator + Copy>(
                                     }
                                     SlotPlainTarget::Single { to: t0, param_idx: i0 }
                                         if t0 == to && i0 == idx_u32 => {}
-                                    _ => *cur = SlotPlainTarget::Multi,
+                                    SlotPlainTarget::Single { .. } | SlotPlainTarget::Multi => *cur = SlotPlainTarget::Multi,
                                 }
                             }
                         }
@@ -885,6 +911,7 @@ fn promote_slot_addr_phis_round<A: Allocator + Copy>(
                     Some((slot_j, base_off_j))
                         if base_off_j >= 0
                             && to_idx(slot_j) < nslots
+                            && !lifetime_bound[to_idx(slot_j)]
                             && !is_shared_slot(&view.slots[to_idx(slot_j)])
                             && !at_bool(&claimed_slots, to_idx(slot_j)) =>
                     {
@@ -933,8 +960,8 @@ fn promote_slot_addr_phis_round<A: Allocator + Copy>(
                     }
                     let op = view.op(inst);
                     let non_volatile = !view.flags(inst).contains(Flags::VOLATILE);
-                    match (op, ue.op_k) {
-                        (Op::PtrAdd, 0) => {
+                    match slot_operand(op, to_idx(ue.op_k), non_volatile) {
+                        SlotOperand::Offset => {
                             let extra_at = to_idx(at_u32(view.data, inst));
                             let by_val = at_u32(view.extra, extra_at + 1);
                             match constant(view, by_val) {
@@ -958,7 +985,7 @@ fn promote_slot_addr_phis_round<A: Allocator + Copy>(
                                 }
                             }
                         }
-                        (Op::Load, 0) if non_volatile => {
+                        SlotOperand::Load => {
                             let load_ty = Ty(at_u16(view.tys, inst));
                             let extra_at = to_idx(at_u32(view.data, inst));
                             let load_off = i128::from(at_u32(view.extra, extra_at + 1).cast_signed());
@@ -977,7 +1004,7 @@ fn promote_slot_addr_phis_round<A: Allocator + Copy>(
                                 break;
                             }
                         }
-                        _ => {
+                        SlotOperand::Store | SlotOperand::Copy | SlotOperand::Set | SlotOperand::Escape => {
                             uses_ok = false;
                             break;
                         }
@@ -1052,7 +1079,7 @@ fn promote_slot_addr_phis_round<A: Allocator + Copy>(
                     SlotPlainTarget::None => {}
                     SlotPlainTarget::Single { to, param_idx: p_idx }
                         if to == m && to_idx(p_idx) == param_idx => {}
-                    _ => {
+                    SlotPlainTarget::Single { .. } | SlotPlainTarget::Multi => {
                         slots_ok = false;
                         break;
                     }
@@ -1072,13 +1099,13 @@ fn promote_slot_addr_phis_round<A: Allocator + Copy>(
                         let non_volatile = !view.flags(inst).contains(Flags::VOLATILE);
                         let under_m = cfg.inner.dominates(m, su.block);
                         let base = ptr_off.get(to_idx(su.val)).copied().unwrap_or(0);
-                        match (op, su.op_k) {
-                            (Op::PtrAdd, 0) => {
+                        match slot_operand(op, to_idx(su.op_k), non_volatile) {
+                            SlotOperand::Offset => {
                                 if at_none(&ptr_slot, inst) != s {
                                     slots_ok = false;
                                 }
                             }
-                            (Op::Load, 0) if non_volatile => {
+                            SlotOperand::Load => {
                                 let ty = Ty(at_u16(view.tys, inst));
                                 let off = i128::from(
                                     at_u32(view.extra, to_idx(at_u32(view.data, inst)) + 1).cast_signed(),
@@ -1086,7 +1113,7 @@ fn promote_slot_addr_phis_round<A: Allocator + Copy>(
                                 if let Some(total) = base.checked_add(off) {
                                     if is_sroa_ty(ty)
                                         && total >= 0
-                                        && total + bytes(ty, ptr_bits) <= slot_size
+                                        && total <= slot_size - bytes(ty, ptr_bits)
                                     {
                                         slot_accesses.push((s, total, ty.0));
                                     } else {
@@ -1096,7 +1123,7 @@ fn promote_slot_addr_phis_round<A: Allocator + Copy>(
                                     slots_ok = false;
                                 }
                             }
-                            (Op::Store, 1) if non_volatile && !under_m => {
+                            SlotOperand::Store if !under_m => {
                                 let extra_at = to_idx(at_u32(view.data, inst));
                                 let stored = at_u32(view.extra, extra_at);
                                 let ty = Ty(at_u16(view.tys, to_idx(stored)));
@@ -1104,7 +1131,7 @@ fn promote_slot_addr_phis_round<A: Allocator + Copy>(
                                 if let Some(total) = base.checked_add(off) {
                                     if is_sroa_ty(ty)
                                         && total >= 0
-                                        && total + bytes(ty, ptr_bits) <= slot_size
+                                        && total <= slot_size - bytes(ty, ptr_bits)
                                     {
                                         slot_accesses.push((s, total, ty.0));
                                     } else {
@@ -1114,7 +1141,7 @@ fn promote_slot_addr_phis_round<A: Allocator + Copy>(
                                     slots_ok = false;
                                 }
                             }
-                            (Op::Memcpy | Op::Memmove, 0 | 1) if non_volatile => {
+                            SlotOperand::Copy => {
                                 if su.op_k == 0 && under_m {
                                     slots_ok = false;
                                 } else {
@@ -1151,7 +1178,7 @@ fn promote_slot_addr_phis_round<A: Allocator + Copy>(
                                     }
                                 }
                             }
-                            (Op::Memset, 0) if non_volatile && !under_m => {
+                            SlotOperand::Set if !under_m => {
                                 let extra_at = to_idx(at_u32(view.data, inst));
                                 let byte_val = at_u32(view.extra, extra_at + 1);
                                 let len_val = at_u32(view.extra, extra_at + 2);
@@ -1166,7 +1193,7 @@ fn promote_slot_addr_phis_round<A: Allocator + Copy>(
                                     _ => slots_ok = false,
                                 }
                             }
-                            _ => slots_ok = false,
+                            SlotOperand::Store | SlotOperand::Set | SlotOperand::Escape => slots_ok = false,
                         }
                         if !slots_ok {
                             break;
@@ -1206,26 +1233,29 @@ fn promote_slot_addr_phis_round<A: Allocator + Copy>(
                         if !non_volatile {
                             continue;
                         }
-                        let (acc_ty, acc_off) = match (op, su.op_k) {
-                            (Op::Load, 0) => {
+                        let (acc_ty, acc_off) = match slot_operand(op, to_idx(su.op_k), non_volatile) {
+                            SlotOperand::Load => {
                                 let extra_at = to_idx(at_u32(view.data, inst));
                                 let off = i128::from(at_u32(view.extra, extra_at + 1).cast_signed());
                                 (Ty(at_u16(view.tys, inst)), off)
                             }
-                            (Op::Store, 1) => {
+                            SlotOperand::Store => {
                                 let extra_at = to_idx(at_u32(view.data, inst));
                                 let sv = at_u32(view.extra, extra_at);
                                 let off = i128::from(at_u32(view.extra, extra_at + 2).cast_signed());
                                 (Ty(at_u16(view.tys, to_idx(sv))), off)
                             }
-                            _ => continue,
+                            SlotOperand::Offset | SlotOperand::Copy | SlotOperand::Set | SlotOperand::Escape => continue,
                         };
                         let base = ptr_off.get(to_idx(su.val)).copied().unwrap_or(0);
                         let Some(f_off) = base.checked_add(acc_off) else {
                             slots_ok = false;
                             break;
                         };
-                        let f_end = f_off + bytes(acc_ty, ptr_bits);
+                        let Some(f_end) = f_off.checked_add(bytes(acc_ty, ptr_bits)) else {
+                            slots_ok = false;
+                            break;
+                        };
                         if f_off < other_end && f_end > other_off {
                             if f_off < other_off || f_end > other_end {
                                 slots_ok = false;
@@ -1458,6 +1488,7 @@ struct FieldRec {
 
 /// What the first walk found.
 struct Found<A: Allocator> {
+    copy_roots: Vec<u32, A>,
     partial: Vec<Region<A>, A>,
     /// Root slot of a resolved address, for removing fully promoted pointer chains.
     ptr_slot: Vec<u32, A>,
@@ -1488,12 +1519,9 @@ impl<A: Allocator> Found<A> {
     fn find_field(&self, slot: u32, offset: i128, ty: Ty) -> Option<u32> {
         let range = self.fields_of(slot);
         let slice = self.fields.get(to_idx(range.start)..to_idx(range.end))?;
-        for (idx, rec) in slice.iter().enumerate() {
-            if rec.offset == offset && rec.ty == ty {
-                return Some(range.start + to_u32(idx));
-            }
-        }
-        None
+        let idx = slice.partition_point(|rec| rec.offset < offset);
+        let rec = slice.get(idx)?;
+        (rec.offset == offset && rec.ty == ty).then_some(range.start + to_u32(idx))
     }
 }
 
@@ -1515,19 +1543,17 @@ impl<A: Allocator + Copy> Walk<'_, A> {
     fn inst(&mut self, at: usize, reachable: bool) -> Result<(), SimplifyError> {
         let view = self.view;
         let op = view.op(at);
-        match op {
-            Op::SlotAddr => {
-                self.ptr_at[at] = self.ptrs.len() as u32;
-                self.ptrs.push((view.data[at], 0));
-            }
-            Op::SlotLive | Op::SlotDead if reachable => self.accesses.push(Access {
+        if op == Op::SlotAddr {
+            self.ptr_at[at] = self.ptrs.len() as u32;
+            self.ptrs.push((view.data[at], 0));
+        } else if reachable && matches!(op, Op::SlotLive | Op::SlotDead) {
+            self.accesses.push(Access {
                 slot: view.data[at],
                 offset: 0,
                 ty: Ty::NONE,
                 kind: Kind::Reset,
                 field: NONE,
-            }),
-            _ => {}
+            });
         }
         each_value(&view, at, |k, value| self.operand(at, op, k, value, reachable))
     }
@@ -1551,8 +1577,8 @@ impl<A: Allocator + Copy> Walk<'_, A> {
         let (slot, base) = self.ptrs[row as usize];
         let non_volatile = !view.flags(at).contains(Flags::VOLATILE);
         let mut o = view.operands(at);
-        let allowed = match (op, k) {
-            (Op::Load, 0) if non_volatile => {
+        let allowed = match slot_operand(op, k, non_volatile) {
+            SlotOperand::Load => {
                 o.value();
                 let ty = Ty(view.tys[at]);
                 match (is_sroa_ty(ty), base.checked_add(i128::from(o.offset()))) {
@@ -1563,7 +1589,7 @@ impl<A: Allocator + Copy> Walk<'_, A> {
                     _ => false,
                 }
             }
-            (Op::Store, 1) if non_volatile => {
+            SlotOperand::Store => {
                 let stored = o.value().0;
                 o.value();
                 let ty = Ty(view.tys[stored as usize]);
@@ -1575,7 +1601,7 @@ impl<A: Allocator + Copy> Walk<'_, A> {
                     _ => false,
                 }
             }
-            (Op::PtrAdd, 0) => {
+            SlotOperand::Offset => {
                 o.value();
                 let by = o.value().0;
                 match constant(&view, by).and_then(|by| base.checked_add(by)) {
@@ -1587,7 +1613,7 @@ impl<A: Allocator + Copy> Walk<'_, A> {
                     None => false,
                 }
             }
-            (Op::Memcpy | Op::Memmove, 0 | 1) if non_volatile => {
+            SlotOperand::Copy => {
                 let dst = o.value().0;
                 let src = o.value().0;
                 let len_val = o.value().0;
@@ -1622,7 +1648,7 @@ impl<A: Allocator + Copy> Walk<'_, A> {
                     false
                 }
             }
-            (Op::Memset, 0) if non_volatile => {
+            SlotOperand::Set => {
                 o.value();
                 let byte_val = o.value().0;
                 let len_val = o.value().0;
@@ -1637,7 +1663,7 @@ impl<A: Allocator + Copy> Walk<'_, A> {
                     _ => false,
                 }
             }
-            _ => false,
+            SlotOperand::Escape => false,
         };
         if !allowed {
             self.kept[slot as usize] = true;
@@ -1651,33 +1677,33 @@ impl<A: Allocator + Copy> Walk<'_, A> {
     }
 }
 
-/// If either slot of a `Copy` is kept in memory, both must stay in memory.
-fn propagate_kept_copies(kept: &mut [bool], accesses: &[Access]) {
-    let limit = kept.len().saturating_add(1);
-    for _ in 0..limit {
-        let mut changed = false;
-        for access in accesses {
-            if let Kind::Copy { src_slot, .. } = access.kind {
-                let d = to_idx(access.slot);
-                let s = to_idx(src_slot);
-                let kd = kept.get(d).copied().unwrap_or(true);
-                let ks = kept.get(s).copied().unwrap_or(true);
-                if kd && !ks {
-                    if let Some(flag) = kept.get_mut(s) {
-                        *flag = true;
-                        changed = true;
-                    }
-                } else if ks && !kd {
-                    if let Some(flag) = kept.get_mut(d) {
-                        *flag = true;
-                        changed = true;
-                    }
-                }
-            }
+/// Copy partners form undirected components. Resolve them once, then propagate
+/// each round's additional vetoes by marking their representative.
+fn copy_components<A: Allocator + Copy>(slots: usize, accesses: &[Access], alloc: A) -> Vec<u32, A> {
+    let mut sets = super::mach_egraph::UnionFind::new(slots, alloc);
+    for _ in 0..slots {
+        sets.make_set();
+    }
+    for a in accesses {
+        if let Kind::Copy { src_slot, .. } = a.kind {
+            sets.union(a.slot, src_slot);
         }
-        if !changed {
-            break;
+    }
+    let mut roots = Vec::with_capacity_in(slots, alloc);
+    for s in 0..slots {
+        roots.push(sets.find(to_u32(s)));
+    }
+    roots
+}
+
+fn propagate_kept_copies(kept: &mut [bool], roots: &[u32]) {
+    for (slot, &root) in roots.iter().enumerate() {
+        if kept[slot] {
+            kept[to_idx(root)] = true;
         }
+    }
+    for (slot, &root) in roots.iter().enumerate() {
+        kept[slot] = kept[to_idx(root)];
     }
 }
 
@@ -1699,9 +1725,7 @@ fn coalesce_ptr_pun_candidates<A: Allocator>(cand: &mut Vec<(u32, i128, u16), A>
             }
             end += 1;
         }
-        if end - read == 2
-            && let Some(pi) = ptr_int
-        {
+        if let (2, Some(pi)) = (end - read, ptr_int) {
             let second_ty = cand.get(read + 1).map_or(0, |t| t.2);
             let is_pair = (first_ty == Ty::PTR.0 && second_ty == pi.0)
                 || (first_ty == pi.0 && second_ty == Ty::PTR.0);
@@ -1745,16 +1769,14 @@ fn find_field_compat(
 ) -> Option<u32> {
     let (first, count) = slot_fields.get(to_idx(slot)).copied()?;
     let slice = fields.get(to_idx(first)..to_idx(first.saturating_add(count)))?;
-    for (idx, rec) in slice.iter().enumerate() {
-        if rec.offset == offset
-            && (rec.ty == ty
-                || (rec.ty == Ty::PTR && Some(ty) == ptr_int)
-                || (is_native_vec128(rec.ty) && is_native_vec128(ty)))
-        {
-            return Some(first.saturating_add(to_u32(idx)));
-        }
-    }
-    None
+    // Non-overlap leaves at most one canonical field at each offset.
+    let idx = slice.partition_point(|rec| rec.offset < offset);
+    let rec = slice.get(idx)?;
+    (rec.offset == offset
+        && (rec.ty == ty
+            || (rec.ty == Ty::PTR && Some(ty) == ptr_int)
+            || (is_native_vec128(rec.ty) && is_native_vec128(ty))))
+        .then_some(first + to_u32(idx))
 }
 
 const MAX_COPY_PROP_ROUNDS: usize = 64;
@@ -1988,7 +2010,12 @@ fn find<A: Allocator + Copy>(w: Walk<'_, A>, cfg: &Cfg<A>, alloc: &A) -> Result<
             *row = ptrs[to_idx(*row)].0;
         }
     }
-    propagate_kept_copies(&mut kept, &accesses);
+    let copy_roots = if accesses.iter().any(|a| matches!(a.kind, Kind::Copy { .. })) {
+        copy_components(slots, &accesses, *alloc)
+    } else {
+        Vec::new_in(*alloc)
+    };
+    propagate_kept_copies(&mut kept, &copy_roots);
 
     // Direct scalar fields `(slot, offset, ty)` of slots not kept, plus copy/zeroset presence.
     let mut cand: Vec<(u32, i128, u16), A> = Vec::new_in(*alloc);
@@ -2001,9 +2028,8 @@ fn find<A: Allocator + Copy>(w: Walk<'_, A>, cfg: &Cfg<A>, alloc: &A) -> Result<
         match access.kind {
             Kind::Load | Kind::Store { .. } => {
                 let size = bytes(access.ty, view.head.ptr_bits);
-                let end = access.offset + size;
                 let slot_size = view.slots.get(to_idx(access.slot)).map_or(0, |s| i128::from(s.size));
-                if access.offset < 0 || end > slot_size {
+                if access.offset < 0 || access.offset > slot_size - size {
                     if let Some(flag) = kept.get_mut(to_idx(access.slot)) {
                         *flag = true;
                     }
@@ -2026,8 +2052,8 @@ fn find<A: Allocator + Copy>(w: Walk<'_, A>, cfg: &Cfg<A>, alloc: &A) -> Result<
             with alloc = wave_alloc { blaze_own::cap::Vec::new() },
             move |v: blaze_own::cap::Vec<(u32, i128, u16)>| with alloc = wave_alloc { v.free() },
         );
-        for _ in 0..MAX_COPY_PROP_ROUNDS {
-            propagate_kept_copies(&mut kept, &accesses);
+        'rounds: for _ in 0..MAX_COPY_PROP_ROUNDS {
+            propagate_kept_copies(&mut kept, &copy_roots);
             new_fields.clear();
             for access in accesses.iter() {
                 let Kind::Copy { src_slot, src_offset, len } = access.kind else { continue };
@@ -2042,7 +2068,15 @@ fn find<A: Allocator + Copy>(w: Walk<'_, A>, cfg: &Cfg<A>, alloc: &A) -> Result<
                 let src_end = src_offset + len;
                 let dst_size = view.slots.get(to_idx(dst_slot)).map_or(0, |s| i128::from(s.size));
                 let src_size = view.slots.get(to_idx(src_slot)).map_or(0, |s| i128::from(s.size));
-                for &(f_slot, f_off, f_ty_raw) in cand.iter() {
+                let row = |slot: u32| {
+                    let lo = cand.partition_point(|f| f.0 < slot);
+                    let hi = cand.partition_point(|f| f.0 <= slot);
+                    &cand[lo..hi]
+                };
+                let dst = if src_slot == dst_slot { &[][..] } else { row(dst_slot) };
+                for &(f_slot, f_off, f_ty_raw) in row(src_slot).iter().chain(dst.iter()) {
+                    // Bound each push before deduplication. An overlapping same-slot
+                    // memmove can propagate one field in both directions.
                     let f_size = bytes(Ty(f_ty_raw), view.head.ptr_bits);
                     let f_end = f_off + f_size;
                     if f_slot == src_slot && f_off < src_end && f_end > src_offset {
@@ -2063,6 +2097,9 @@ fn find<A: Allocator + Copy>(w: Walk<'_, A>, cfg: &Cfg<A>, alloc: &A) -> Result<
                                     *flag = true;
                                 }
                             } else {
+                                if new_fields.len() >= MAX_PROP_FIELDS {
+                                    break 'rounds;
+                                }
                                 with alloc = wave_alloc { new_fields.push((dst_slot, mapped, f_ty_raw)) };
                             }
                         }
@@ -2085,6 +2122,9 @@ fn find<A: Allocator + Copy>(w: Walk<'_, A>, cfg: &Cfg<A>, alloc: &A) -> Result<
                                     *flag = true;
                                 }
                             } else {
+                                if new_fields.len() >= MAX_PROP_FIELDS {
+                                    break 'rounds;
+                                }
                                 with alloc = wave_alloc { new_fields.push((src_slot, mapped, f_ty_raw)) };
                             }
                         }
@@ -2155,10 +2195,9 @@ fn find<A: Allocator + Copy>(w: Walk<'_, A>, cfg: &Cfg<A>, alloc: &A) -> Result<
             }
             let z_start = access.offset;
             let z_end = z_start + len;
-            for &(f_slot, f_off, f_ty_raw) in cand.iter() {
-                if f_slot != slot {
-                    continue;
-                }
+            let lo = cand.partition_point(|f| f.0 < slot);
+            let hi = cand.partition_point(|f| f.0 <= slot);
+            for &(_, f_off, f_ty_raw) in &cand[lo..hi] {
                 let ty = Ty(f_ty_raw);
                 let f_end = f_off + bytes(ty, view.head.ptr_bits);
                 if f_off < z_end && f_end > z_start {
@@ -2172,7 +2211,7 @@ fn find<A: Allocator + Copy>(w: Walk<'_, A>, cfg: &Cfg<A>, alloc: &A) -> Result<
             }
         }
     }
-    propagate_kept_copies(&mut kept, &accesses);
+    propagate_kept_copies(&mut kept, &copy_roots);
 
     // The fields of the slots not kept, in (slot, offset, type) order.
     let mut fields = Vec::new_in(*alloc);
@@ -2202,7 +2241,7 @@ fn find<A: Allocator + Copy>(w: Walk<'_, A>, cfg: &Cfg<A>, alloc: &A) -> Result<
         }
     }
     let mut found = Found {
-        kept, accesses, block_acc, access_of, fields, slot_fields, ptr_slot, partial: Vec::new_in(*alloc),
+        copy_roots, kept, accesses, block_acc, access_of, fields, slot_fields, ptr_slot, partial: Vec::new_in(*alloc),
     };
     if !escapes.is_empty() {
         found.plan_regions(view, cfg, &escapes, alloc)?;
@@ -2336,9 +2375,9 @@ impl<A: Allocator + Copy> Found<A> {
                 let (start, end) = self.block_acc[to_idx(b)];
                 for a in &mut self.accesses[to_idx(start)..to_idx(end)] {
                     if a.slot == slot && matches!(a.kind, Kind::Load | Kind::Store { .. }) {
-                        if let Some(f) = self.find_field(slot, a.offset, a.ty) {
-                            a.field = f;
-                        }
+                        let index = plan.fields.binary_search_by_key(&a.offset, |f| f.offset)
+                            .map_err(|_| SimplifyError::Refused { inst: 0, what: "missing partial slot field" })?;
+                        a.field = first + to_u32(index);
                     }
                 }
             }
@@ -2429,6 +2468,7 @@ impl<A: Allocator + Copy> Found<A> {
                 }
             }
         }
+        fields.sort_unstable_by_key(|field| field.offset);
         Some(fields)
     }
 }
@@ -2538,6 +2578,7 @@ fn place<A: Allocator + Copy>(view: &View<'_>, cfg: &Cfg<A>, found: &mut Found<A
     uses.dedup();
     // The dominance frontier, as (block, frontier block), sorted.
     let mut df: Vec<(u32, u32), A> = Vec::new_in(*alloc);
+    let mut frontier_seen = filled(blocks, NONE, alloc);
     for &b in cfg.inner.rpo.iter().skip(1) {
         let preds = cfg.preds_of(b);
         if preds.iter().filter(|&&p| cfg.reachable(p)).count() < 2 {
@@ -2548,16 +2589,17 @@ fn place<A: Allocator + Copy>(view: &View<'_>, cfg: &Cfg<A>, found: &mut Found<A
             // Up the dominator tree: at most as many steps as blocks.
             let b_idom = cfg.inner.idom(b);
             for _ in 0..blocks {
-                if runner == b_idom {
+                // Predecessor paths share the entire suffix above their first join.
+                if runner == b_idom || frontier_seen[to_idx(runner)] == b {
                     break;
                 }
+                frontier_seen[to_idx(runner)] = b;
                 df.push((runner, b));
                 runner = cfg.inner.idom(runner);
             }
         }
     }
     df.sort_unstable();
-    df.dedup();
     let mut df_start = filled(blocks + 1, 0u32, alloc);
     for &(from, _) in df.iter() {
         df_start[from as usize + 1] += 1;
@@ -2627,7 +2669,7 @@ fn place<A: Allocator + Copy>(view: &View<'_>, cfg: &Cfg<A>, found: &mut Found<A
             found.kept[found.fields[f as usize].slot as usize] = true;
         }
     }
-    propagate_kept_copies(&mut found.kept, &found.accesses);
+    propagate_kept_copies(&mut found.kept, &found.copy_roots);
     placed.retain(|&(_, f)| !found.kept[found.fields[f as usize].slot as usize]);
     placed.sort_unstable();
     let mut start = filled(blocks + 1, 0u32, alloc);
@@ -3529,7 +3571,7 @@ fn emit<A: Allocator + Copy>(
                                 };
                                 set_at(&mut map, at, conv);
                             }
-                            _ => {}
+                            Kind::Store { .. } | Kind::Reset | Kind::Copy { .. } | Kind::ZeroSet { .. } => {}
                         }
                         continue;
                     }

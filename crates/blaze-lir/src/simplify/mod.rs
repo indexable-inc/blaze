@@ -96,8 +96,9 @@ pub mod escape {
         classify_ref: impl Fn(u32) -> AllocRole,
         alloc: A,
     ) -> Result<EscapeOutput<A>, SimplifyError> {
-        // The emitter recognizes malloc/free and Rust's sized pair by name.
-        // Never interpret extra allocator/context arguments as part of those ABIs.
+        // Callers can explicitly classify a size-only allocator. The symbol
+        // classifier does not grant that role to malloc by name.
+        // Reject extra allocator or context arguments for either ABI.
         let classify = |id, arity| {
             let role = classify_ref(id);
             let expected = match role {
@@ -258,6 +259,13 @@ mod reassoc_tests;
 mod sound_tests;
 #[cfg(test)]
 mod sroa_tests;
+
+#[cfg(test)]
+fn defined_param(ty: crate::Ty) -> crate::builder::Param {
+    let mut param = crate::builder::Param::of(ty);
+    param.facts.bits = crate::func::ParamFactsRec::NOUNDEF;
+    param
+}
 
 #[inline]
 fn to_idx(v: u32) -> usize {

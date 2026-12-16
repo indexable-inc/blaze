@@ -2,7 +2,7 @@
 //!
 //! Converts closed sets of indirect function/closure calls (`Op::CallIndirect` arising from
 //! closure captures, function-pointer tables, or closed-world `dyn Trait` dispatch) into:
-//! - **1-target devirtualization without an explicit tag:** direct `Op::Call` with zero branches and
+//! - **Proven 1-target devirtualization without an explicit tag:** direct `Op::Call` with zero branches and
 //!   zero block splits, preserving instruction and block layout.
 //! - **Dense `Op::Switch` defunctionalization:** a dense tagged `Op::Switch`
 //!   dispatching each closure tag to a direct `Op::Call` arm per distinct callee, eliminating indirect
@@ -29,12 +29,11 @@ use blaze_own::Vec;
 use crate::{
     Block, Flags, Func, IntCond, Op, Ty, Value, View,
     func::{BlockKind, RefId, RefKind, SigId},
-    op::{Field, Layout},
     simplify::{
         SimplifyError,
         dce::{
-            EmitVal, NONE, ValFixup, apply_val_fixups, copy_remapped_with_fixups, filled,
-            push_emit_val,
+            EmitVal, Incoming, NONE, ValFixup, apply_val_fixups, copy_remapped_with_fixups, filled,
+            incoming, push_emit_val,
         },
     },
     verify,
@@ -205,8 +204,8 @@ pub fn defunctionalize<A: Allocator + Copy>(
     while let Some((_, site)) = pending.pop() {
         stats.sites_analyzed = stats.sites_analyzed.saturating_add(1);
 
-        if let Some(Rewrite { next, stats: site_stats, val_map }) =
-            defunc_one(cur.view(), site, alloc)?
+        if let Some(Rewrite { stats: site_stats, val_map }) =
+            defunc_one(&mut cur, site, alloc)?
         {
             if let Some(map) = val_map {
                 for (_, later) in pending.iter_mut() {
@@ -214,7 +213,6 @@ pub fn defunctionalize<A: Allocator + Copy>(
                     later.tag = later.tag.map(|v| Value(at(&map, v.index(), NONE)));
                 }
             }
-            cur = next;
             stats.sites_devirt_direct =
                 stats.sites_devirt_direct.saturating_add(site_stats.sites_devirt_direct);
             stats.sites_defunctionalized =
@@ -229,6 +227,9 @@ pub fn defunctionalize<A: Allocator + Copy>(
         }
     }
 
+    if stats.sites_devirt_direct != 0 {
+        verify::verify_in(cur.view(), alloc).map_err(SimplifyError::Verify)?;
+    }
     Ok((cur, stats))
 }
 
@@ -257,10 +258,12 @@ pub fn defunctionalize_auto<A: Allocator + Copy>(
     }
 
     let mut cands: Vec<RefId, A> = Vec::new_in(alloc);
+    // Analyze the original graph once. Rewriting a later call cannot change a
+    // closed pointer trace (calls themselves are never admissible leaves).
+    let mut index = TraceIndex::new(alloc);
     for call_inst in call_sites {
         total.sites_analyzed = total.sites_analyzed.saturating_add(1);
-        cands.clear();
-        let Some(sig) = discover_closed_callees(&cur.view(), to_idx(call_inst), cap, &mut cands, alloc)
+        let Some(sig) = index.discover(&view, to_idx(call_inst), cap, &mut cands, alloc)
         else {
             continue;
         };
@@ -269,10 +272,13 @@ pub fn defunctionalize_auto<A: Allocator + Copy>(
             sig,
             candidates: cands.as_slice(),
             tag: None,
-            default_policy,
+            // Discovery proves a singleton always matches, so no trap is reachable.
+            default_policy: match default_policy {
+                ClosedDefault::Trap if cands.len() == 1 => ClosedDefault::LastCandidate,
+                ClosedDefault::Trap | ClosedDefault::LastCandidate | ClosedDefault::ColdIndirectFallback => default_policy,
+            },
         };
-        if let Some(Rewrite { next, stats: s, .. }) = defunc_one(cur.view(), site, alloc)? {
-            cur = next;
+        if let Some(Rewrite { stats: s, .. }) = defunc_one(&mut cur, site, alloc)? {
             total.sites_devirt_direct =
                 total.sites_devirt_direct.saturating_add(s.sites_devirt_direct);
             total.sites_defunctionalized =
@@ -286,6 +292,9 @@ pub fn defunctionalize_auto<A: Allocator + Copy>(
         }
     }
 
+    if total.sites_devirt_direct != 0 {
+        verify::verify_in(cur.view(), alloc).map_err(SimplifyError::Verify)?;
+    }
     Ok((cur, total))
 }
 
@@ -300,271 +309,132 @@ pub fn discover_closed_callees<A: Allocator + Copy>(
     out_callees: &mut Vec<RefId, A>,
     alloc: A,
 ) -> Option<SigId> {
-    if call_inst >= view.len() || view.op(call_inst) != Op::CallIndirect {
-        return None;
-    }
-    let extra_at = to_idx(at(view.data, call_inst, 0));
-    let fp_val = *view.extra.get(extra_at)?;
-    let sig_id = SigId(*view.extra.get(extra_at.checked_add(1)?)?);
+    TraceIndex::new(alloc).discover(view, call_inst, max_targets, out_callees, alloc)
+}
 
-    // O(1) zero-allocation fast path: most `CallIndirect` sites load a vtable slot or read an
-    // opaque parameter, or point directly at a single `FuncAddr`.
-    let fp_idx = to_idx(fp_val);
-    if fp_idx >= view.len() || max_targets == 0 {
-        return None;
+/// One immutable input graph, queried at most once per call instruction.
+/// Instruction numbers are unique visit stamps, so short traces don't reset
+/// function-sized tables. Build the edge index only for non-entry parameters.
+struct TraceIndex<A: Allocator> {
+    visited: Vec<u32, A>,
+    discovered: Vec<u32, A>,
+    incoming: Option<Incoming<A>>,
+}
+
+impl<A: Allocator + Copy> TraceIndex<A> {
+    fn new(alloc: A) -> Self {
+        Self {
+            visited: Vec::new_in(alloc),
+            discovered: Vec::new_in(alloc),
+            incoming: None,
+        }
     }
-    match view.op(fp_idx) {
-        Op::FuncAddr => {
-            let r = RefId(at(view.data, fp_idx, NONE));
+
+    fn discover(
+        &mut self,
+        view: &View<'_>,
+        call_inst: usize,
+        max_targets: usize,
+        out_callees: &mut Vec<RefId, A>,
+        alloc: A,
+    ) -> Option<SigId> {
+        out_callees.clear();
+        if call_inst >= view.len() || view.op(call_inst) != Op::CallIndirect || max_targets == 0 {
+            return None;
+        }
+        let extra_at = to_idx(*view.data.get(call_inst)?);
+        let fp_val = *view.extra.get(extra_at)?;
+        let sig_id = SigId(*view.extra.get(extra_at.checked_add(1)?)?);
+        let fp_idx = to_idx(fp_val);
+        if fp_idx >= view.len() {
+            return None;
+        }
+        let source = view.op(fp_idx);
+        if source == Op::FuncAddr {
+            let r = RefId(*view.data.get(fp_idx)?);
             if !is_valid_func_ref(view, r) {
                 return None;
             }
-            if !out_callees.contains(&r) {
-                if out_callees.len() >= max_targets {
-                    return None;
-                }
-                out_callees.push(r);
-            }
-            out_callees.sort_unstable();
+            out_callees.push(r);
             return Some(sig_id);
         }
-        Op::Freeze | Op::Select | Op::Param => {}
-        _ => return None,
-    }
-
-    let blocks = view.blocks();
-    // Lazily populated only if the backward trace actually encounters an `Op::Param`.
-    let mut inst_block: Vec<u32, A> = Vec::new_in(alloc);
-    let mut pred_head: Vec<u32, A> = Vec::new_in(alloc);
-    let mut pred_edges: Vec<(u32, u32), A> = Vec::new_in(alloc);
-
-    let mut discovered = filled(view.refs.len(), false, &alloc);
-    for r in out_callees.iter() {
-        set_at(&mut discovered, r.index(), true);
-    }
-    let mut visited = filled(view.len(), false, &alloc);
-    let mut work: Vec<u32, A> = Vec::with_capacity_in(16, alloc);
-    work.push(fp_val);
-    let mut steps = 0usize;
-    let step_budget = view.len().saturating_mul(2).max(64);
-
-    while let Some(v) = work.pop() {
-        steps = steps.saturating_add(1);
-        if steps > step_budget {
+        if !matches!(source, Op::Freeze | Op::Select | Op::Param) {
             return None;
         }
-        let vi = to_idx(v);
-        if vi >= view.len() {
+        // The entry's parameters are external inputs, even for a singleton set.
+        if source == Op::Param && fp_idx < view.block(Block(0)).end {
             return None;
         }
-        if at(&visited, vi, false) {
-            continue;
+        let stamp = u32::try_from(call_inst).ok()?;
+        if self.visited.is_empty() {
+            self.visited = filled(view.len(), NONE, &alloc);
+            self.discovered = filled(view.refs.len(), NONE, &alloc);
         }
-        set_at(&mut visited, vi, true);
-
-        match view.op(vi) {
-            Op::FuncAddr => {
-                let r = RefId(at(view.data, vi, NONE));
+        let mut work = Vec::with_capacity_in(16, alloc);
+        work.push(fp_val);
+        while let Some(v) = work.pop() {
+            let vi = to_idx(v);
+            let seen = self.visited.get_mut(vi)?;
+            if *seen == stamp {
+                continue;
+            }
+            *seen = stamp;
+            let op = view.op(vi);
+            if op == Op::FuncAddr {
+                let r = RefId(*view.data.get(vi)?);
                 if !is_valid_func_ref(view, r) {
                     return None;
                 }
-                if !at(&discovered, r.index(), false) {
-                    set_at(&mut discovered, r.index(), true);
+                let found = self.discovered.get_mut(r.index())?;
+                if *found != stamp {
+                    *found = stamp;
                     if out_callees.len() >= max_targets {
                         return None;
                     }
                     out_callees.push(r);
                 }
-            }
-            Op::Freeze => {
-                let inner = at(view.data, vi, NONE);
-                work.push(inner);
-            }
-            Op::Select => {
-                let s_at = to_idx(at(view.data, vi, 0));
-                let t_val = *view.extra.get(s_at.checked_add(1)?)?;
-                let f_val = *view.extra.get(s_at.checked_add(2)?)?;
-                work.push(t_val);
-                work.push(f_val);
-            }
-            Op::Param => {
-                if vi < view.params(Block(0)).end {
-                    // Entry block parameters are unknown external inputs; reject before
-                    // allocating `inst_block` or scanning terminators for predecessor edges.
+            } else if op == Op::Freeze {
+                work.push(*view.data.get(vi)?);
+            } else if op == Op::Select {
+                let start = to_idx(*view.data.get(vi)?);
+                work.push(*view.extra.get(start.checked_add(1)?)?);
+                work.push(*view.extra.get(start.checked_add(2)?)?);
+            } else if op == Op::Param {
+                let block = view.block_starts.partition_point(|&start| start <= v).checked_sub(1)?;
+                if block == 0 {
                     return None;
                 }
-                if inst_block.is_empty() {
-                    inst_block = filled(view.len(), NONE, &alloc);
-                    for blk in 0..blocks {
-                        let range = view.block(Block(u32_of(blk)));
-                        for inst in range {
-                            set_at(&mut inst_block, inst, u32_of(blk));
-                        }
-                    }
-                    pred_head = filled(blocks, NONE, &alloc);
-                    pred_edges.reserve(blocks.saturating_mul(2));
-                    for pb in (0..blocks).rev() {
-                        let pb_u32 = u32_of(pb);
-                        crate::cfg::for_each_succ(view, pb_u32, |succ| {
-                            let si = to_idx(succ);
-                            if si < blocks {
-                                let prev = at(&pred_head, si, NONE);
-                                if prev == NONE
-                                    || pred_edges.get(to_idx(prev)).is_none_or(|&(p, _)| p != pb_u32)
-                                {
-                                    let edge_idx = u32_of(pred_edges.len());
-                                    pred_edges.push((pb_u32, prev));
-                                    set_at(&mut pred_head, si, edge_idx);
-                                }
-                            }
-                        });
-                    }
-                }
-                let b = at(&inst_block, vi, NONE);
-                if b == NONE || b == 0 {
-                    // Entry block parameters are unknown external inputs.
+                let ordinal = vi.checked_sub(to_idx(view.block_starts[block]))?;
+                let edges = self.incoming.get_or_insert_with(|| {
+                    let all = filled(view.blocks(), true, &alloc);
+                    let choices = filled(view.len(), NONE, &alloc);
+                    incoming(view, &all, &choices, &alloc)
+                });
+                let starts = edges.edges_into(block);
+                if !edges.targets_only[block] || starts.is_empty() {
                     return None;
                 }
-                let b_range = view.block(Block(b));
-                let param_ordinal = vi.checked_sub(b_range.start)?;
-                let mut found_pred = false;
-                let mut all_targets_ok = true;
-                let mut edge_cur = at(&pred_head, to_idx(b), NONE);
-                while edge_cur != NONE {
-                    let Some(&(pred_b, next_edge)) = pred_edges.get(to_idx(edge_cur)) else {
-                        break;
-                    };
-                    let term = view.terminator(Block(pred_b));
-                    if !collect_incoming_param_args(
-                        view,
-                        term,
-                        b,
-                        param_ordinal,
-                        &mut work,
-                        &mut found_pred,
-                    ) {
-                        all_targets_ok = false;
-                        break;
+                for &start in starts {
+                    let start = to_idx(start);
+                    if ordinal >= to_idx(*view.extra.get(start.checked_sub(1)?)?) {
+                        return None;
                     }
-                    edge_cur = next_edge;
+                    work.push(*view.extra.get(start.checked_add(ordinal)?)?);
                 }
-                if !all_targets_ok || !found_pred {
-                    return None;
-                }
-            }
-            _ => return None,
-        }
-    }
-
-    if out_callees.is_empty() {
-        return None;
-    }
-    out_callees.sort_unstable();
-    Some(sig_id)
-}
-
-/// Inspects terminator `term` for any edge targeting `dst_blk`: pushes the `param_ordinal`-th
-/// block argument onto `work`. Returns `false` if a non-argument edge targets `dst_blk`.
-fn collect_incoming_param_args<A: Allocator>(
-    view: &View<'_>,
-    term: usize,
-    dst_blk: u32,
-    param_ordinal: usize,
-    work: &mut Vec<u32, A>,
-    found_pred: &mut bool,
-) -> bool {
-    let fields = match view.op(term).info().layout {
-        Layout::Data(Field::Block) => {
-            return at(view.data, term, NONE) != dst_blk;
-        }
-        Layout::Extra(fields) => fields,
-        _ => return true,
-    };
-
-    let words = view.extra;
-    let mut cursor = to_idx(at(view.data, term, 0));
-    let mut scrutinee: Option<u32> = None;
-
-    for &field in fields {
-        match field {
-            Field::Value => {
-                scrutinee = words.get(cursor).copied();
-                cursor = cursor.saturating_add(1);
-            }
-            Field::Block => {
-                if at(words, cursor, NONE) == dst_blk {
-                    return false;
-                }
-                cursor = cursor.saturating_add(1);
-            }
-            Field::Imm
-            | Field::Offset
-            | Field::IntCond
-            | Field::FloatCond
-            | Field::Rmw
-            | Field::Ref
-            | Field::Sig
-            | Field::Slot
-            | Field::Intrinsic
-            | Field::Asm => cursor = cursor.saturating_add(1),
-            Field::Target => {
-                let target_blk = at(words, cursor, NONE);
-                let n = to_idx(at(words, cursor.saturating_add(1), 0));
-                if target_blk == dst_blk {
-                    if param_ordinal >= n {
-                        return false;
-                    }
-                    let arg = at(words, cursor.saturating_add(2).saturating_add(param_ordinal), NONE);
-                    work.push(arg);
-                    *found_pred = true;
-                }
-                cursor = cursor.saturating_add(2).saturating_add(n);
-            }
-            Field::Values | Field::Mask => {
-                let n = to_idx(at(words, cursor, 0));
-                cursor = cursor.saturating_add(1).saturating_add(n);
-            }
-            Field::Blocks => {
-                let n = to_idx(at(words, cursor, 0));
-                for k in 0..n {
-                    if at(words, cursor.saturating_add(1).saturating_add(k), NONE) == dst_blk {
-                        return false;
-                    }
-                }
-                cursor = cursor.saturating_add(1).saturating_add(n);
-            }
-            Field::Const => {
-                let w = to_idx(Ty(at(view.tys, term, 0)).const_words());
-                cursor = cursor.saturating_add(w);
-            }
-            Field::Cases => {
-                let width = scrutinee
-                    .map_or(0, |s| to_idx(Ty(at(view.tys, to_idx(s), 0)).const_words()));
-                let count = to_idx(at(words, cursor, 0));
-                cursor = cursor.saturating_add(1);
-                for _ in 0..count {
-                    cursor = cursor.saturating_add(width);
-                    let target_blk = at(words, cursor, NONE);
-                    let n = to_idx(at(words, cursor.saturating_add(1), 0));
-                    if target_blk == dst_blk {
-                        if param_ordinal >= n {
-                            return false;
-                        }
-                        let arg =
-                            at(words, cursor.saturating_add(2).saturating_add(param_ordinal), NONE);
-                        work.push(arg);
-                        *found_pred = true;
-                    }
-                    cursor = cursor.saturating_add(2).saturating_add(n);
-                }
+            } else {
+                // Closed-set proof admits only the pointer constructors above.
+                return None;
             }
         }
+        if out_callees.is_empty() {
+            return None;
+        }
+        out_callees.sort_unstable();
+        Some(sig_id)
     }
-    true
 }
 
 struct Rewrite<A: Allocator> {
-    next: Func<A>,
     stats: DefuncStats,
     /// Present exactly when dispatch split a block and renumbered instructions.
     val_map: Option<Vec<u32, A>>,
@@ -572,10 +442,11 @@ struct Rewrite<A: Allocator> {
 
 /// Defunctionalizes a single `Op::CallIndirect` site.
 fn defunc_one<A: Allocator + Copy>(
-    view: View<'_>,
+    current: &mut Func<A>,
     site: DefuncSite<'_>,
     alloc: A,
 ) -> Result<Option<Rewrite<A>>, SimplifyError> {
+    let view = current.view();
     let ci = to_idx(site.call_inst);
     if ci >= view.len() || view.op(ci) != Op::CallIndirect {
         return Ok(None);
@@ -649,11 +520,18 @@ fn defunc_one<A: Allocator + Copy>(
     // Fast path 1: `K == 1` -> zero-branch direct `Op::Call` devirtualization in place!
     // `Op::CallIndirect` and `Op::Call` share identical `extra` layout length
     // (`[fn_ptr|callee_ref, sig_id, argc, args...]`).
-    if cands.len() == 1 && site.tag.is_none() {
-        let mut func = view.to_func_in(alloc);
-        set_at(&mut func.extra, extra_at, cands[0].0);
-        set_at(&mut func.ops, ci, Op::Call.to_byte());
-        verify::verify_in(func.view(), alloc).map_err(SimplifyError::Verify)?;
+    let unconditional = match site.default_policy {
+        ClosedDefault::LastCandidate => true,
+        ClosedDefault::ColdIndirectFallback => false,
+        ClosedDefault::Trap => {
+            let fp = to_idx(fp_val);
+            fp < view.len() && view.op(fp) == Op::FuncAddr && view.data[fp] == cands[0].0
+        }
+    };
+    if cands.len() == 1 && site.tag.is_none() && unconditional {
+        // No layout or type changes. Verify the batch once at the public boundary.
+        current.extra[extra_at] = cands[0].0;
+        current.ops[ci] = Op::Call.to_byte();
         let stats = DefuncStats {
             sites_analyzed: 0,
             sites_devirt_direct: 1,
@@ -662,7 +540,7 @@ fn defunc_one<A: Allocator + Copy>(
             direct_calls_emitted: 1,
             switch_arms_emitted: 0,
         };
-        return Ok(Some(Rewrite { next: func, stats, val_map: None }));
+        return Ok(Some(Rewrite { stats, val_map: None }));
     }
 
     // Locate the block containing `ci`.
@@ -931,7 +809,8 @@ fn defunc_one<A: Allocator + Copy>(
         direct_calls_emitted: u32_of(k_count),
         switch_arms_emitted: u32_of(k_count),
     };
-    Ok(Some(Rewrite { next: func, stats, val_map: Some(val_map) }))
+    *current = func;
+    Ok(Some(Rewrite { stats, val_map: Some(val_map) }))
 }
 
 #[cfg(test)]

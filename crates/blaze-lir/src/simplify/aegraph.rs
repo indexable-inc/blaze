@@ -112,7 +112,7 @@ impl EClassId {
 /// Configuration for [`aegraph_optimize`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct AegraphOpts {
-    /// Contract `fadd[contract](fmul(a, b), c)` into native hardware `Op::Fma(a, b, c)`.
+    /// Contract `fadd[contract](fmul[contract](a, b), c)` into native hardware `Op::Fma(a, b, c)`.
     pub hardware_fma: bool,
     /// Strength-reduce non-power-of-2 64-bit unsigned `udiv`/`urem` by constant via
     /// Granlund–Montgomery `umulhi` + shift.
@@ -235,10 +235,12 @@ pub(super) fn is_commutative(op: Op) -> bool {
 
 #[inline]
 fn is_trap_free_div_rem(op: Op, cb: Option<u128>, mask: u128) -> bool {
-    match op {
-        Op::Udiv | Op::Urem => cb.is_some_and(|d| d != 0),
-        Op::Sdiv | Op::Srem => cb.is_some_and(|d| d != 0 && d != mask),
-        _ => true,
+    if matches!(op, Op::Sdiv | Op::Srem) {
+        cb.is_some_and(|d| d != 0 && d != mask)
+    } else if matches!(op, Op::Udiv | Op::Urem) {
+        cb.is_some_and(|d| d != 0)
+    } else {
+        super::dce::removable(op)
     }
 }
 
@@ -680,7 +682,9 @@ impl<'a> ScopedCtxEq<'a> {
         eg: &'b AeGraph<'_>,
     ) -> impl Iterator<Item = EClassId> + 'b {
         core::iter::once(rep).chain(
-            self.links.iter().copied()
+            // Bound optional GVN probes before filtering. Otherwise unrelated
+            // equalities force a full scope scan on every miss.
+            self.links.iter().rev().take(8).copied()
                 .flat_map(|(a, b)| [a, b])
                 .filter(move |&alias| alias != rep && self.rep_of(alias, eg) == rep),
         )
@@ -706,7 +710,8 @@ impl<'a> ScopedCtxEq<'a> {
         let same = |x, cx: Option<u128>, y, cy| {
             x == y || (cx.is_some() && cx == cy && eg.ty_of(x) == eg.ty_of(y))
         };
-        for fact in self.relations.iter().rev() {
+        // A miss only forgoes a fold. Probe a bounded window of nearby facts.
+        for fact in self.relations.iter().rev().take(32) {
             let left = self.rep_of(fact.a, eg);
             let right = self.rep_of(fact.b, eg);
             let lc = self.const_of(left, eg);
@@ -1037,13 +1042,14 @@ enum ENode {
     Orig(u32),
     /// Folded scalar integer constant `(ty, value masked to width)`.
     IntConst { ty: u16, val: ConstId },
-    /// Folded scalar float constant `(ty, bits)` (`f32`/`f64`).
-    FloatConst { ty: u16, bits: u64 },
+    /// Folded IEEE constants retain their exact storage width.
+    F32Const(u32),
+    F64Const(u64),
     /// Rewritten unary op (`Neg`, `Not`, `Fneg`, `Fabs`).
     Unary { op: Op, ty: u16, a: EClassId },
     /// Rewritten binary op (`Add`, `Sub`, `Mul`, `And`, `Or`, `Xor`, `Shl`, `Lshr`, `Ashr`).
     Binary { op: Op, ty: u16, a: EClassId, b: EClassId },
-    /// Hardware FMA contracted from `fadd[contract](fmul(a, b), c)`.
+    /// Hardware FMA contracted from `fadd[contract](fmul[contract](a, b), c)`.
     Fma { ty: u16, flags: u8, a: EClassId, b: EClassId, c: EClassId },
     /// Granlund–Montgomery magic 64-bit unsigned division / remainder (`is_rem`).
     MagicDiv64 { a: EClassId, plan: DivId, is_rem: bool },
@@ -1083,7 +1089,7 @@ enum ClassShape {
     IntToPtr(EClassId),
 }
 
-// Fma fills a four-byte header and three class IDs. FloatConst stays inline.
+// Fma fills a four-byte header and three class IDs. Float constants stay inline.
 const _: () = {
     assert!(core::mem::size_of::<GvnKey>() == 16);
     assert!(core::mem::size_of::<ConstId>() == 4);
@@ -1319,11 +1325,11 @@ impl<'a> AeGraph<'a> {
             while node_idx != NONE {
                 let node = self.enodes[u32_ix(node_idx)];
                 let cost = self.node_cost(view, inst_class, node);
-                // Prefer strictly lower cost; on tie, prefer `IntConst`/`FloatConst`, then `Orig`.
+                // Prefer strictly lower cost; on tie, prefer constants, then `Orig`.
                 let better = cost < cur_cost
                     || (cost == cur_cost
-                        && matches!(node, ENode::IntConst { .. } | ENode::FloatConst { .. })
-                        && !matches!(cur_best, ENode::IntConst { .. } | ENode::FloatConst { .. }));
+                        && matches!(node, ENode::IntConst { .. } | ENode::F32Const(_) | ENode::F64Const(_))
+                        && !matches!(cur_best, ENode::IntConst { .. } | ENode::F32Const(_) | ENode::F64Const(_)));
                 if better {
                     cur_cost = cost;
                     cur_best = node;
@@ -1364,7 +1370,7 @@ impl<'a> AeGraph<'a> {
     /// Hardware-calibrated node cost for bottom-up extraction (AArch64/x86-64 cycle-weighted).
     fn node_cost(&self, view: &View<'_>, inst_class: &[u32], node: ENode) -> u32 {
         match node {
-            ENode::IntConst { .. } | ENode::FloatConst { .. } => 1,
+            ENode::IntConst { .. } | ENode::F32Const(_) | ENode::F64Const(_) => 1,
             ENode::Unary { op, a, .. } => {
                 let c_a = self.class_tree_cost(a);
                 let op_c = op_base_cost(op);
@@ -1586,78 +1592,89 @@ fn pure_call_key(
     })
 }
 
-/// Exact iterated-dominance-frontier check for safe cross-block memory forwarding.
-///
-/// Blocks at which inherited facts must be discarded. An empty vector means
-/// there are no such blocks in the dominator walk.
+/// Both the local forwarding table and its frontier must see the same writes
+/// and synchronization points.
+enum MemoryAction {
+    Read,
+    Write,
+    PureCall,
+    Barrier,
+    Other,
+}
+
+fn memory_action(view: &View<'_>, inst: usize) -> MemoryAction {
+    let op = view.op(inst);
+    if matches!(op, Op::Load | Op::Store) {
+        if view.flags(inst).contains(Flags::VOLATILE) {
+            MemoryAction::Barrier
+        } else if op == Op::Load {
+            MemoryAction::Read
+        } else {
+            MemoryAction::Write
+        }
+    } else if is_pure_call_or_intrinsic(view, inst) {
+        MemoryAction::PureCall
+    } else if op.may_clobber_memory() {
+        MemoryAction::Barrier
+    } else {
+        MemoryAction::Other
+    }
+}
+
+/// Compute the iterated dominance frontier deepest definitions first. Any
+/// edge escaping a previously scanned subtree that could reach this root's
+/// frontier was already marked by the deeper definition. Each block and
+/// outgoing edge therefore needs only one visit.
 fn memory_frontier<'a>(
     view: &View<'_>,
     dom: &CfgAnalysis<Alloc<'a>>,
     alloc: Alloc<'a>,
 ) -> Vec<bool, Alloc<'a>> {
     let blocks = view.blocks();
-    let mut work = Vec::new_in(alloc);
+    let mut heads = Vec::from_elem_in(NONE, blocks, alloc);
+    let mut next = Vec::from_elem_in(NONE, blocks, alloc);
+    let mut scheduled = Vec::from_elem_in(false, blocks, alloc);
     for b in 0..blocks {
-        if !dom.is_reachable(usize_u32(b)) {
-            continue;
-        }
-        for inst in view.block(Block(usize_u32(b))) {
-            let op = view.op(inst);
-            let flags = Flags(view.flags.get(inst).copied().unwrap_or(0));
-            let is_writer = match op {
-                Op::Call | Op::TargetIntrinsic if is_pure_call_or_intrinsic(view, inst) => false,
-                Op::Load => flags.contains(Flags::VOLATILE),
-                Op::Store
-                | Op::Call
-                | Op::CallIndirect
-                | Op::Invoke
-                | Op::InvokeIndirect
-                | Op::Memcpy
-                | Op::Memmove
-                | Op::Memset
-                | Op::MaskedStore
-                | Op::Scatter
-                | Op::AtomicLoad
-                | Op::AtomicStore
-                | Op::AtomicRmw
-                | Op::Cmpxchg
-                | Op::Fence
-                | Op::Asm
-                | Op::AsmBr
-                | Op::TargetIntrinsic
-                | Op::SlotLive
-                | Op::SlotDead
-                | Op::DynAlloca
-                | Op::StackSave
-                | Op::StackRestore => true,
-                _ => false,
-            };
-            if is_writer {
-                work.push(usize_u32(b));
-                break;
-            }
+        let block = usize_u32(b);
+        if dom.is_reachable(block) && view.block(Block(block)).any(|inst| {
+            matches!(memory_action(view, inst), MemoryAction::Write | MemoryAction::Barrier)
+        }) {
+            let level = u32_ix(dom.dom_level(block));
+            next[b] = heads[level];
+            heads[level] = block;
+            scheduled[b] = true;
         }
     }
 
-    if work.is_empty() {
-        return Vec::new_in(alloc);
-    }
     let mut in_idf = Vec::from_elem_in(false, blocks, alloc);
-    let mut dfs_stack: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(blocks, alloc);
-    while let Some(w) = work.pop() {
-        dfs_stack.push(w);
-        while let Some(u) = dfs_stack.pop() {
-            for &succ in dom.succs(u) {
-                let si = u32_ix(succ);
-                if dom.idom(succ) != w && !in_idf.get(si).copied().unwrap_or(true) {
-                    if let Some(slot) = in_idf.get_mut(si) {
-                        *slot = true;
-                    }
-                    work.push(succ);
+    let mut visited = Vec::from_elem_in(false, blocks, alloc);
+    let mut stack = Vec::new_in(alloc);
+    for level in (0..blocks).rev() {
+        while heads[level] != NONE {
+            let root = heads[level];
+            heads[level] = next[u32_ix(root)];
+            stack.push(root);
+            while let Some(u) = stack.pop() {
+                if visited[u32_ix(u)] {
+                    continue;
                 }
+                visited[u32_ix(u)] = true;
+                for &succ in dom.succs(u) {
+                    // The successor's immediate dominator dominates u.
+                    // Only strictly dominated successors lie deeper than root.
+                    let depth = u32_ix(dom.dom_level(succ));
+                    if depth <= level {
+                        let si = u32_ix(succ);
+                        in_idf[si] = true;
+                        if !scheduled[si] {
+                            scheduled[si] = true;
+                            next[si] = heads[depth];
+                            heads[depth] = succ;
+                        }
+                    }
+                }
+                stack.extend_from_slice(dom.dom_children(u));
             }
-            // The dominator tree has one parent per child, even for cyclic CFGs.
-            dfs_stack.extend_from_slice(dom.dom_children(u));
         }
     }
     in_idf
@@ -1675,6 +1692,28 @@ pub fn aegraph_optimize<'a>(
     let blocks = view.blocks();
     let len = view.len();
     let ptr_bits = view.head.ptr_bits;
+
+    // A resume substitutes new entry arguments. Ordinary dominance alone
+    // cannot carry GVN keys or predicate facts across this boundary.
+    // Unfrozen bits can differ at every use, so they cannot participate in
+    // congruence, branch facts or memory forwarding as a single SSA value.
+    let unstable = view.ops.contains(&Op::Uninit.to_byte()) && (0..len).any(|inst| {
+        if view.op(inst) == Op::Freeze {
+            return false;
+        }
+        let mut found = false;
+        super::dce::for_each_use(&view, inst, |raw| {
+            found |= view.op(u32_ix(raw)) == Op::Uninit;
+        });
+        found
+    });
+    if unstable || view.ops.contains(&Op::Suspend.to_byte()) {
+        let func = view.to_func_in(alloc);
+        verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
+        let count = usize_u32(len);
+        let stats = AegraphStats { insts_before: count, insts_after: count, ..AegraphStats::default() };
+        return Ok(AegraphOutput { func, stats });
+    }
 
     let dom = CfgAnalysis::build(&view, alloc);
     let loops = dom.loops(alloc);
@@ -1792,16 +1831,16 @@ pub fn aegraph_optimize<'a>(
                     };
 
                     // Memory operations & pure calls: update dominator-scoped memory state.
-                    match op {
-                        Op::Load if !flags.contains(Flags::VOLATILE) => {
+                    match memory_action(&view, inst) {
+                        MemoryAction::Read => {
                             let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32));
                             if let Some(slot) = inst_class.get_mut(inst) {
                                 *slot = c.0;
                             }
-                            if let Some(&at_raw) = view.data.get(inst)
-                                && let Some((raw_ptr, raw_off)) = extra_pair(&view, u32_ix(at_raw))
-                                && let Some(ptr_cls) = resolve(&mut eg, &inst_class, raw_ptr)
-                            {
+                            let read = extra_pair(&view, u32_ix(view.data[inst])).and_then(|(ptr, off)| {
+                                Some((resolve(&mut eg, &inst_class, ptr)?, off))
+                            });
+                            if let Some((ptr_cls, raw_off)) = read {
                                 let off = raw_off.cast_signed();
                                 let mem_attrs = view.mem_attrs(inst);
                                 let align = mem_attrs.map_or(0, |m| m.align);
@@ -1821,10 +1860,8 @@ pub fn aegraph_optimize<'a>(
                                     if let Some(slot) = inst_class.get_mut(inst) {
                                         *slot = prev_root.0;
                                     }
-                                    if align <= prev_align
-                                        && let Some(k) = inst_kept.get_mut(inst)
-                                    {
-                                        *k = false;
+                                    if align <= prev_align {
+                                        inst_kept[inst] = false;
                                     }
                                     stats.cse_hits = stats.cse_hits.saturating_add(1);
                                 } else if mem_known.len() < MAX_MEM_FACTS {
@@ -1833,27 +1870,26 @@ pub fn aegraph_optimize<'a>(
                             }
                             continue;
                         }
-                        Op::Store if has_loads && !flags.contains(Flags::VOLATILE) => {
+                        MemoryAction::Write if has_loads => {
                             let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32));
                             if let Some(slot) = inst_class.get_mut(inst) {
                                 *slot = c.0;
                             }
                             mem_known.clear();
-                            if let Some(&at_raw) = view.data.get(inst)
-                                && let Some((raw_val, raw_ptr, raw_off)) = extra_triple(&view, u32_ix(at_raw))
-                                && let (Some(val_cls), Some(ptr_cls)) = (
-                                    resolve(&mut eg, &inst_class, raw_val),
-                                    resolve(&mut eg, &inst_class, raw_ptr),
-                                )
-                                && let Some(&val_ty) = view.tys.get(u32_ix(raw_val))
-                            {
+                            let write = extra_triple(&view, u32_ix(view.data[inst]))
+                                .and_then(|(val, ptr, off)| {
+                                    let value = resolve(&mut eg, &inst_class, val)?;
+                                    let address = resolve(&mut eg, &inst_class, ptr)?;
+                                    Some((value, address, off, view.tys[u32_ix(val)]))
+                                });
+                            if let Some((val_cls, ptr_cls, raw_off, val_ty)) = write {
                                 let off = raw_off.cast_signed();
                                 let align = view.mem_attrs(inst).map_or(0, |m| m.align);
                                 mem_known.push((ptr_cls.0, off, val_ty, align, 0, val_cls.0));
                             }
                             continue;
                         }
-                        Op::Call | Op::TargetIntrinsic if is_pure_call_or_intrinsic(&view, inst) => {
+                        MemoryAction::PureCall => {
                             // Register-only intrinsics are also safe to discard when unused.
                             if op == Op::TargetIntrinsic {
                                 inst_kept[inst] = false;
@@ -1879,30 +1915,7 @@ pub fn aegraph_optimize<'a>(
                             }
                             continue;
                         }
-                        Op::Load
-                        | Op::Store
-                        | Op::Call
-                        | Op::CallIndirect
-                        | Op::Invoke
-                        | Op::InvokeIndirect
-                        | Op::Memcpy
-                        | Op::Memmove
-                        | Op::Memset
-                        | Op::MaskedStore
-                        | Op::Scatter
-                        | Op::AtomicLoad
-                        | Op::AtomicStore
-                        | Op::AtomicRmw
-                        | Op::Cmpxchg
-                        | Op::Fence
-                        | Op::Asm
-                        | Op::AsmBr
-                        | Op::TargetIntrinsic
-                        | Op::SlotLive
-                        | Op::SlotDead
-                        | Op::DynAlloca
-                        | Op::StackSave
-                        | Op::StackRestore => {
+                        MemoryAction::Write | MemoryAction::Barrier => {
                             mem_known.clear();
                             let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32));
                             if let Some(slot) = inst_class.get_mut(inst) {
@@ -1910,7 +1923,7 @@ pub fn aegraph_optimize<'a>(
                             }
                             continue;
                         }
-                        _ => {}
+                        MemoryAction::Other => {}
                     }
 
                     // Record dominator-scoped contextual assumptions (`Op::Assume`) immediately
@@ -2083,24 +2096,27 @@ pub fn aegraph_optimize<'a>(
                         }
                     }
 
-                    // Hardware FMA contraction: `fadd[contract](fmul(a, b), c)` -> `fma(a, b, c)`.
+                    // Contraction permission belongs to the original operations.
+                    // A strict multiply can share a class with a contractible one.
                     if opts.hardware_fma
                         && op == Op::Fadd
                         && ty.is_scalar()
                         && ty.is_float()
                         && flags.contains(Flags::CONTRACT)
-                        && let Some(&at_raw) = view.data.get(inst)
-                        && let Some((ra, rb)) = extra_pair(&view, u32_ix(at_raw))
-                        && let (Some(a), Some(b)) = (resolve(&mut eg, &inst_class, ra), resolve(&mut eg, &inst_class, rb))
                     {
-                        let fma_ops = match (eg.shape_of(a), eg.shape_of(b)) {
-                            (ClassShape::Fmul { a: ma, b: mb }, _) => Some((ma, mb, b)),
-                            (_, ClassShape::Fmul { a: ma, b: mb }) => Some((ma, mb, a)),
-                            _ => None,
+                        let mut contract = |raw: u32, addend: u32| {
+                            let mul = u32_ix(raw);
+                            if view.op(mul) != Op::Fmul || !view.flags(mul).contains(Flags::CONTRACT) {
+                                return None;
+                            }
+                            let product = resolve(&mut eg, &inst_class, raw)?;
+                            let ClassShape::Fmul { a, b } = eg.shape_of(product) else { return None };
+                            Some((a, b, resolve(&mut eg, &inst_class, addend)?))
                         };
+                        let fma_ops = extra_pair(&view, u32_ix(view.data[inst]))
+                            .and_then(|(a, b)| contract(a, b).or_else(|| contract(b, a)));
                         if let Some((fa, fb, fc)) = fma_ops {
-                            let (ka, kb) = if fa.0 > fb.0 { (fb, fa) } else { (fa, fb) };
-                            let key = GvnKey { op: 0xFE, cond: flags.0, ty: ty.0, a: ka.0, b: kb.0, c: fc.0 };
+                            let key = GvnKey { op: 0xFE, cond: flags.0, ty: ty.0, a: fa.0, b: fb.0, c: fc.0 };
                             if let Some(prev) = gvn.lookup(key) {
                                 let prev_root = eg.find(prev);
                                 if let Some(slot) = inst_class.get_mut(inst) {
@@ -3236,21 +3252,17 @@ pub fn aegraph_optimize<'a>(
                             if let Some(a) = view.data.get(inst).copied().and_then(|r| resolve(&mut eg, &inst_class, r))
                             {
                                 // Exact IEEE-754 bit-exact unary float constant folding (`fneg`, `fabs`).
-                                if matches!(op, Op::Fneg | Op::Fabs)
-                                    && let Some(ca) = float_const_bits(&eg, a, ty)
-                                    && let Some(bits) = arith::fold_float_unary(op, ty, ca)
-                                    && let Ok(res) = u64::try_from(bits)
-                                {
-                                    let c = register_folded_float(&mut eg, &mut gvn, ty, inst_u32, res, &mut stats);
+                                let folded = float_const_bits(&eg, a, ty)
+                                    .and_then(|ca| arith::fold_float_unary(op, ty, ca));
+                                if let Some(res) = folded {
+                                    let c = register_folded_float(&mut eg, &mut gvn, ty, inst_u32, res, &mut stats)?;
                                     if let Some(slot) = inst_class.get_mut(inst) {
                                         *slot = c.0;
                                     }
                                     continue;
                                 }
                                 // `fneg(fneg(x)) == x`.
-                                if op == Op::Fneg
-                                    && let ClassShape::Fneg(inner) = eg.shape_of(a)
-                                {
+                                if let (Op::Fneg, ClassShape::Fneg(inner)) = (op, eg.shape_of(a)) {
                                     let r = eg.find(inner);
                                     if let Some(slot) = inst_class.get_mut(inst) {
                                         *slot = r.0;
@@ -3267,9 +3279,7 @@ pub fn aegraph_optimize<'a>(
                                     continue;
                                 }
                                 // `fabs(fneg(x))` canonicalizes to `fabs(x)`.
-                                let canon_a = if op == Op::Fabs
-                                    && let ClassShape::Fneg(inner) = eg.shape_of(a)
-                                {
+                                let canon_a = if let (Op::Fabs, ClassShape::Fneg(inner)) = (op, eg.shape_of(a)) {
                                     eg.find(inner)
                                 } else {
                                     a
@@ -3317,18 +3327,16 @@ pub fn aegraph_optimize<'a>(
                         | Op::Fcopysign
                             if ty.is_scalar() && ty.is_float() =>
                         {
-                            if let Some(&at_raw) = view.data.get(inst)
-                                && let Some((ra, rb)) = extra_pair(&view, u32_ix(at_raw))
-                                && let (Some(a), Some(b)) =
-                                    (resolve(&mut eg, &inst_class, ra), resolve(&mut eg, &inst_class, rb))
-                            {
-                                if matches!(op, Op::Fadd | Op::Fsub | Op::Fmul | Op::Fdiv)
-                                    && let Some(ca) = float_const_bits(&eg, a, ty)
-                                    && let Some(cb) = float_const_bits(&eg, b, ty)
-                                    && let Some(bits) = arith::fold_float_binary(op, ty, ca, cb)
-                                    && let Ok(res) = u64::try_from(bits)
-                                {
-                                    let c = register_folded_float(&mut eg, &mut gvn, ty, inst_u32, res, &mut stats);
+                            let pair = extra_pair(&view, u32_ix(view.data[inst])).and_then(|(ra, rb)| {
+                                Some((resolve(&mut eg, &inst_class, ra)?, resolve(&mut eg, &inst_class, rb)?))
+                            });
+                            if let Some((a, b)) = pair {
+                                let folded = float_const_bits(&eg, a, ty)
+                                    .zip(float_const_bits(&eg, b, ty))
+                                    .filter(|_| matches!(op, Op::Fadd | Op::Fsub | Op::Fmul | Op::Fdiv))
+                                    .and_then(|(ca, cb)| arith::fold_float_binary(op, ty, ca, cb));
+                                if let Some(res) = folded {
+                                    let c = register_folded_float(&mut eg, &mut gvn, ty, inst_u32, res, &mut stats)?;
                                     if let Some(slot) = inst_class.get_mut(inst) {
                                         *slot = c.0;
                                     }
@@ -3345,7 +3353,7 @@ pub fn aegraph_optimize<'a>(
                                     continue;
                                 }
                                 let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32));
-                                if op == Op::Fmul && (flags.0 == 0 || flags.contains(Flags::CONTRACT)) {
+                                if op == Op::Fmul && flags.contains(Flags::CONTRACT) {
                                     eg.set_shape(c, ClassShape::Fmul { a, b });
                                 }
                                 gvn.insert(key, c);
@@ -3496,43 +3504,50 @@ fn register_folded_float<'a>(
     gvn: &mut ScopedGvn<'a>,
     ty: Ty,
     inst_u32: u32,
-    bits: u64,
+    bits: u128,
     stats: &mut AegraphStats,
-) -> EClassId {
-    stats.constants_folded = stats.constants_folded.saturating_add(1);
-    let key = match ty.elem() {
-        Scalar::F32 => GvnKey {
-            op: Op::Fconst.to_byte(),
-            cond: 0,
-            ty: ty.0,
-            a: low_u32(u128::from(bits)),
-            b: 0,
-            c: 0,
-        },
-        Scalar::F64 => GvnKey {
-            op: Op::FconstWide.to_byte(),
-            cond: 0,
-            ty: ty.0,
-            a: low_u32(u128::from(bits)),
-            b: low_u32(u128::from(bits >> 32)),
-            c: 0,
-        },
-        _ => GvnKey::EMPTY,
+) -> Result<EClassId, SimplifyError> {
+    let bits = u64::try_from(bits).map_err(|_| SimplifyError::Refused {
+        inst: u32_ix(inst_u32),
+        what: "aegraph float constant exceeds 64 bits",
+    })?;
+    let (op, node) = match ty.elem() {
+        Scalar::F32 => {
+            let narrow = u32::try_from(bits).map_err(|_| SimplifyError::Refused {
+                inst: u32_ix(inst_u32),
+                what: "aegraph f32 constant exceeds 32 bits",
+            })?;
+            (Op::Fconst, ENode::F32Const(narrow))
+        }
+        Scalar::F64 => (Op::FconstWide, ENode::F64Const(bits)),
+        Scalar::None | Scalar::I1 | Scalar::I8 | Scalar::I16 | Scalar::I32
+        | Scalar::I64 | Scalar::I128 | Scalar::F16 | Scalar::F128 | Scalar::Ptr
+        | Scalar::Tex2d | Scalar::Sampler | Scalar::Tlas => {
+            return Err(SimplifyError::Refused {
+                inst: u32_ix(inst_u32),
+                what: "unsupported aegraph folded float width",
+            });
+        }
     };
-    let mut create = || {
-        let c = eg.make_class(ty.0, inst_u32, ENode::FloatConst { ty: ty.0, bits });
+    stats.constants_folded = stats.constants_folded.saturating_add(1);
+    let key = GvnKey {
+        op: op.to_byte(),
+        cond: 0,
+        ty: ty.0,
+        a: low_u32(u128::from(bits)),
+        b: low_u32(u128::from(bits >> 32)),
+        c: 0,
+    };
+    let (class, hit) = gvn.intern(key, || {
+        let c = eg.make_class(ty.0, inst_u32, node);
         eg.set_const(c, u128::from(bits));
         c
-    };
-    if key == GvnKey::EMPTY {
-        return create();
-    }
-    let (class, hit) = gvn.intern(key, create);
+    });
     if hit {
         stats.cse_hits = stats.cse_hits.saturating_add(1);
-        return eg.find(class);
+        return Ok(eg.find(class));
     }
-    class
+    Ok(class)
 }
 
 #[expect(
@@ -4121,13 +4136,14 @@ fn elaborate<'a>(
                 || op == Op::Param
                 || op.info().result == Res::None
                 || op.info().flags.meanings_only(flags).0 != 0
-                || match op {
-                    Op::Load | Op::Call | Op::TargetIntrinsic => inst_kept.get(inst).copied().unwrap_or(true),
-                    Op::Udiv | Op::Sdiv | Op::Urem | Op::Srem => {
-                        !trap_free.get(inst).copied().unwrap_or(false)
-                    }
-                    Op::FptoUi | Op::FptoSi => flags != Flags::NONE,
-                    _ => !super::dce::removable(op),
+                || if matches!(op, Op::Load | Op::Call | Op::TargetIntrinsic) {
+                    inst_kept[inst]
+                } else if matches!(op, Op::Udiv | Op::Sdiv | Op::Urem | Op::Srem) {
+                    !trap_free[inst]
+                } else if matches!(op, Op::FptoUi | Op::FptoSi) {
+                    flags != Flags::NONE
+                } else {
+                    !super::dce::removable(op)
                 };
             if is_root {
                 if let Some(slot) = pinned.get_mut(inst) {
@@ -4155,7 +4171,7 @@ fn elaborate<'a>(
 
     while let Some(c) = work.pop() {
         match eg.best(c) {
-            ENode::IntConst { .. } | ENode::FloatConst { .. } => {}
+            ENode::IntConst { .. } | ENode::F32Const(_) | ENode::F64Const(_) => {}
             ENode::Unary { a, .. } => mark_class(a, &mut class_live, &mut work),
             ENode::Binary { a, b, .. } => {
                 mark_class(a, &mut class_live, &mut work);
@@ -4354,27 +4370,6 @@ pub(super) fn emit_int_const(func: &mut Func<Alloc<'_>>, ty: Ty, val: u128, loc:
     push_raw_inst(func, Op::Iconst, Flags::NONE, ty, small.cast_unsigned(), 0, loc)
 }
 
-fn emit_float_const(func: &mut Func<Alloc<'_>>, ty: Ty, bits: u64, loc: u32) -> u32 {
-    match ty.elem() {
-        Scalar::F32 => push_raw_inst(
-            func,
-            Op::Fconst,
-            Flags::NONE,
-            ty,
-            low_u32(u128::from(bits)),
-            0,
-            loc,
-        ),
-        Scalar::F64 => {
-            let at = usize_u32(func.extra.len());
-            func.extra.push(low_u32(u128::from(bits)));
-            func.extra.push(low_u32(u128::from(bits >> 32)));
-            push_raw_inst(func, Op::FconstWide, Flags::NONE, ty, at, 0, loc)
-        }
-        _ => push_raw_inst(func, Op::Fconst, Flags::NONE, ty, 0, 0, loc),
-    }
-}
-
 #[inline]
 fn resolve_emitted_operand(
     raw_inst: u32,
@@ -4455,7 +4450,13 @@ fn emit_enode(
             func,
         ),
         ENode::IntConst { ty, val } => emit_int_const(func, Ty(ty), eg.constant(val), loc),
-        ENode::FloatConst { ty, bits } => emit_float_const(func, Ty(ty), bits, loc),
+        ENode::F32Const(bits) => push_raw_inst(func, Op::Fconst, Flags::NONE, Ty::F32, bits, 0, loc),
+        ENode::F64Const(bits) => {
+            let at = usize_u32(func.extra.len());
+            func.extra.push(low_u32(u128::from(bits)));
+            func.extra.push(low_u32(u128::from(bits >> 32)));
+            push_raw_inst(func, Op::FconstWide, Flags::NONE, Ty::F64, at, 0, loc)
+        }
         ENode::Unary { op, ty, a } => {
             let data_pos = func.ops.len();
             let a_v = resolve_class_operand(a, eg, class_emitted, fixups, false, data_pos, loc, func);

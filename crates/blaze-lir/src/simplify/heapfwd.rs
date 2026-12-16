@@ -14,7 +14,7 @@ use super::{
 use crate::{
     Block, Flags, Func, IntCond, Op, Ty, View,
     cfg::{CfgAnalysis, build_csr},
-    func::ParamKind,
+    func::{ParamFactsRec, ParamKind},
 };
 
 /// Trusted call effects. `Alloc` permits eliding a fresh allocation as a
@@ -170,11 +170,7 @@ fn clobbers(
     if op == Op::Load {
         return view.flags(i).contains(Flags::VOLATILE);
     }
-    // The exhaustive pure-op list lives in DCE. Everything else (including
-    // atomics, lifetimes, indirect calls, asm and barriers) stops forwarding.
-    !dce::removable(op) && !matches!(op,
-        Op::Param | Op::Jump | Op::Br | Op::Switch | Op::Assume | Op::FromExposed
-        | Op::Memcmp | Op::Udiv | Op::Sdiv | Op::Urem | Op::Srem | Op::MaskedLoad | Op::Gather)
+    op.may_clobber_memory()
 }
 
 struct Analysis<'a, A: Allocator> {
@@ -194,7 +190,13 @@ impl<A: Allocator + Copy> Analysis<'_, A> {
     ) -> Vec<Alternate, A> {
         let view = &self.view;
         let mut alt = filled(view.len(), Alternate::None, &alloc);
-        for &b in &self.cfg.rpo {
+        // A resume can replace the entry parameters (including size) after
+        // the zero test, on a path that never passes through the copy.
+        let may_suspend = view.ops.contains(&Op::Suspend.to_byte());
+        // Check each argument once, even on a switch carrying many distinct
+        // allocations. An unresolved join is an escape for its incoming roots.
+        for bi in 0..view.blocks() {
+            let b = to_u32(bi);
             let term = view.terminator(Block(b));
             dce::each(view, term, |item| {
                 let Item::Edge(edge) = item else { return };
@@ -202,10 +204,20 @@ impl<A: Allocator + Copy> Analysis<'_, A> {
                 let first = view.block(Block(edge.block)).start;
                 for (k, &v) in view.extra[start..start + n].iter().enumerate() {
                     let p = self.root[first + k];
-                    if p == NONE || self.root[to_idx(v)] == p {
+                    let from = self.root[to_idx(v)];
+                    if from == p {
+                        continue;
+                    }
+                    if from != NONE {
+                        alt[to_idx(from)] = Alternate::Unproven;
+                    }
+                    if p == NONE || !self.cfg.is_reachable(b) {
                         continue;
                     }
                     let p = to_idx(p);
+                    if may_suspend {
+                        alt[p] = Alternate::Unproven;
+                    }
                     if alt[p] == Alternate::Unproven {
                         continue;
                     }
@@ -247,8 +259,9 @@ impl<A: Allocator + Copy> Analysis<'_, A> {
         if reads.iter().any(|&r| self.owner[r] == cb && r <= copy) {
             return false;
         }
-        // No walk or per-block storage for the common straight-line case.
-        if reads.iter().all(|&r| self.owner[r] == cb) && self.cfg.succs(cb).is_empty() {
+        // Every re-entry executes the copy before the local reads again.
+        // Successors never extend this interval, even inside loops.
+        if reads.iter().all(|&r| self.owner[r] == cb) {
             return (copy + 1..reads.iter().copied().max().unwrap_or(copy))
                 .all(|i| !clobbers(view, i, src, classify));
         }
@@ -319,6 +332,10 @@ impl<A: Allocator + Copy> Analysis<'_, A> {
             return None;
         };
         let size = *layout.get(size_arg)?;
+        // Distinct uses of an unfrozen uninit need not agree on the length.
+        if view.op(to_idx(size)) == Op::Uninit {
+            return None;
+        }
         let member = |v: u32| self.root[to_idx(v)] == to_u32(p);
         let mut copy = None;
         let mut reads = Vec::new_in(alloc);
@@ -359,9 +376,12 @@ impl<A: Allocator + Copy> Analysis<'_, A> {
                         }
                         let _ = o.reference();
                         let sig = view.sig(o.sig());
-                        // The copy's argument promises (e.g. alignment or noalias)
-                        // may be false of the original storage.
-                        if sig.params.iter().zip(args).any(|(param, &v)| member(v) && param.facts != 0) {
+                        // Replacing the copy can also invalidate noalias on
+                        // the *other* argument if it points into the source.
+                        if sig.params.iter().zip(args).any(|(param, &v)| {
+                            (member(v) && param.facts != 0)
+                                || view.facts(param).is_some_and(|f| f.bits & ParamFactsRec::NOALIAS != 0)
+                        }) {
                             return None;
                         }
                         reads.push(i);
@@ -372,6 +392,19 @@ impl<A: Allocator + Copy> Analysis<'_, A> {
                             || !matches!((layout.len(), args.len()), (1, 1) | (2, 3))
                         {
                             return None;
+                        }
+                        // A nonzero constant on the empty path could name a
+                        // different allocation. Only erase a free guarded by
+                        // the nonempty arm of a size test in this case.
+                        if alternate == Alternate::Empty {
+                            let b = self.owner[i];
+                            let &[pred] = self.cfg.preds(b) else { return None };
+                            let succs = self.cfg.succs(pred);
+                            if succs.len() != 2 || !zero_arm(
+                                view, view.terminator(Block(pred)), u32::from(succs[0] == b), size,
+                            ) {
+                                return None;
+                            }
                         }
                     }
                     HeapFwdCallRole::Alloc { .. } | HeapFwdCallRole::ReadOnlyCall
@@ -384,31 +417,16 @@ impl<A: Allocator + Copy> Analysis<'_, A> {
                 {
                     return None;
                 }
-            } else if matches!(op, Op::Jump | Op::Br | Op::Switch) {
-                let mut valid = true;
-                dce::each(view, i, |item| {
-                    if let Item::Edge(edge) = item {
-                        if let Some((start, n)) = edge.args {
-                            let first = view.block(Block(edge.block)).start;
-                            for (k, &v) in view.extra[start..start + n].iter().enumerate() {
-                                if member(v) && !member(to_u32(first + k)) {
-                                    valid = false;
-                                }
-                            }
-                        }
-                    }
-                });
-                if !valid {
-                    return None;
-                }
-            } else if !matches!(op, Op::Freeze | Op::PtrAdd) || !member(to_u32(i)) {
+            } else if !matches!(op, Op::Jump | Op::Br | Op::Switch)
+                && !(matches!(op, Op::Freeze | Op::PtrAdd) && member(to_u32(i)))
+            {
                 return None;
             }
         }
         let (ci, src) = copy?;
         // Invoke and asm-branch results are only available on their normal
         // edge. Dominance of the terminator's block alone cannot prove that.
-        if view.op(to_idx(src)).is_terminator() {
+        if view.op(to_idx(src)).is_terminator() || view.op(to_idx(src)) == Op::Uninit {
             return None;
         }
         let precedes = |def: usize, i: usize| {
@@ -418,7 +436,14 @@ impl<A: Allocator + Copy> Analysis<'_, A> {
         if !precedes(to_idx(src), p) || users.iter().any(|&i| !precedes(to_idx(src), i)) {
             return None;
         }
-        if alternate == Alternate::None && reads.iter().any(|&r| !precedes(ci, r)) {
+        // A zero-length bypass excuses lack of dominance only after a
+        // join. Require the allocation path to copy before it can branch
+        // or pass its pointer on, including to a second join.
+        if alternate == Alternate::Empty {
+            if self.owner[ci] != self.owner[p] {
+                return None;
+            }
+        } else if reads.iter().any(|&r| !precedes(ci, r)) {
             return None;
         }
         self.stable(ci, src, &reads, classify, alloc).then_some(src)

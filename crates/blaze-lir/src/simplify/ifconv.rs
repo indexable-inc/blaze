@@ -22,13 +22,14 @@ use super::{
     dce::{
         EmitVal, Item, NONE, ValFixup, apply_val_fixups, coalesce_cfg, constant_of, copy_remapped_with_fixups, dead, each,
         filled, for_each_use, incoming, push_bin, push_emit_val, push_icmp_emit, push_iconst, push_jump_emit,
-        push_raw_inst, reachable,
+        push_raw_inst, reachable, removable, trivial,
     },
+    stream_fusion::{known_defined, strict_operands},
     at_u16, at_u32, set_at, to_idx, to_u32,
 };
 use crate::{
     Block, BlockKind, Flags, Func, IntCond, Op, Ty, View,
-    arith::{compare, iconst_value, mask, sext, wide_value},
+    arith::{compare, mask, sext},
     verify,
 };
 
@@ -184,7 +185,8 @@ fn is_zero_cost_const(op: Op) -> bool {
 
 #[inline]
 fn is_speculable_pure(op: Op, flags: Flags) -> bool {
-    if op.info().flags.meanings_only(flags).0 != 0 {
+    // Speculation must first satisfy DCE's exhaustive effect classification.
+    if !removable(op) || op.info().flags.meanings_only(flags).0 != 0 {
         return false;
     }
     matches!(
@@ -246,8 +248,6 @@ fn is_speculable_pure(op: Op, flags: Flags) -> bool {
             | Op::PtrAdd
             | Op::PtrAddr
             | Op::PtrWithAddr
-            | Op::Expose
-            | Op::FromExposed
     )
 }
 
@@ -413,6 +413,11 @@ fn try_match_switch(
 ) -> Option<SwitchPattern> {
     let at = to_idx(at_u32(view.data, term));
     let scrut = at_u32(view.extra, at);
+    // The select tree may compare the scrutinee repeatedly. Each use of
+    // Uninit may choose different bits, unlike the original single dispatch.
+    if view.op(to_idx(scrut)) == Op::Uninit {
+        return None;
+    }
     let scrut_ty = Ty(at_u16(view.tys, to_idx(scrut)));
     let scrut_bits = scrut_ty.bits(64);
     if !scrut_ty.is_scalar() || !scrut_ty.is_int() || !(8..=64).contains(&scrut_bits) {
@@ -582,29 +587,35 @@ fn find_if_pattern<A: Allocator + Copy>(
         return FindOutcome::Done { predictable_preserved: 0 };
     }
 
-    let mut inst_block = filled(len, 0u32, &alloc);
-    let mut preds: Vec<Vec<u32, A>, A> = Vec::with_capacity_in(blocks, alloc);
-    for _ in 0..blocks {
-        preds.push(Vec::new_in(alloc));
+    let inst_block = super::dce::owners(view, &alloc);
+    let mut escapes = filled(blocks, false, &alloc);
+    let mut first_pred = filled(blocks, NONE, &alloc);
+    let mut multiple_preds = filled(blocks, false, &alloc);
+    for inst in 0..len {
+        let owner = inst_block[inst];
+        for_each_use(view, inst, |v| {
+            let def = inst_block[to_idx(v)];
+            if def != owner {
+                escapes[to_idx(def)] = true;
+            }
+        });
     }
     for b in 0..blocks {
         let b32 = to_u32(b);
-        for inst in view.block(Block(b32)) {
-            set_at(&mut inst_block, inst, b32);
-        }
         let term = view.terminator(Block(b32));
         each(view, term, |item| {
             if let Item::Edge(edge) = item {
                 let tb = to_idx(edge.block);
-                if let Some(p) = preds.get_mut(tb) {
-                    if p.as_slice().last() != Some(&b32) {
-                        p.push(b32);
-                    }
+                if first_pred[tb] == NONE {
+                    first_pred[tb] = b32;
+                } else if first_pred[tb] != b32 {
+                    multiple_preds[tb] = true;
                 }
             }
         });
     }
 
+    let defined = known_defined(view, |b| first_pred[b] != NONE, alloc);
     let arm_ok = |head: u32,
                   arm: u32,
                   expected_argc: usize,
@@ -614,8 +625,8 @@ fn find_if_pattern<A: Allocator + Copy>(
         if arm == 0 || arm == head || view.block_kind(Block(arm)) != BlockKind::Normal {
             return None;
         }
-        let arm_preds = preds.get(to_idx(arm))?;
-        if arm_preds.len() != 1 || arm_preds.first().copied() != Some(head) {
+        let index = to_idx(arm);
+        if escapes[index] || multiple_preds[index] || first_pred[index] != head {
             return None;
         }
         let arm_params = view.params(Block(arm));
@@ -637,30 +648,25 @@ fn find_if_pattern<A: Allocator + Copy>(
             if !is_speculable_pure(op, Flags(at_u8(view.flags, inst))) {
                 return None;
             }
+            // An untaken arm must not newly observe unspecified bits. A scalar
+            // select forwards a value, but a vector mask reads selected lanes.
+            let mut safe = true;
+            strict_operands(view, inst, |v| safe &= defined[to_idx(v)]);
+            if !safe {
+                return None;
+            }
+            if op == Op::Select && !defined[inst] {
+                let cond = at_u32(view.extra, to_idx(at_u32(view.data, inst)));
+                if Ty(at_u16(view.tys, to_idx(cond))).is_vector() {
+                    return None;
+                }
+            }
             if !is_zero_cost_const(op) {
                 non_const_insts += 1;
             }
         }
         if non_const_insts > max_insts {
             return None;
-        }
-        // Ensure no instruction or parameter defined inside `arm` is used directly in any other block.
-        for b in 0..blocks {
-            let b32 = to_u32(b);
-            if b32 == arm {
-                continue;
-            }
-            for inst in view.block(Block(b32)) {
-                let mut escaped = false;
-                for_each_use(view, inst, |v| {
-                    if at_u32(&inst_block, to_idx(v)) == arm {
-                        escaped = true;
-                    }
-                });
-                if escaped {
-                    return None;
-                }
-            }
         }
         let jat = to_idx(at_u32(view.data, term));
         let join = at_u32(view.extra, jat);
@@ -714,6 +720,10 @@ fn find_if_pattern<A: Allocator + Copy>(
         let budget = branch_budget(target, taken);
         let at = to_idx(at_u32(view.data, term));
         let cond = at_u32(view.extra, at);
+        // Multiple join parameters must all observe the same branch decision.
+        if view.op(to_idx(cond)) == Op::Uninit {
+            continue;
+        }
         let t_blk = at_u32(view.extra, at + 1);
         let t_argc = to_idx(at_u32(view.extra, at + 2));
         let e_at = at + 3 + t_argc;
@@ -987,44 +997,6 @@ fn emit_switch_head<A: Allocator + Copy>(
     push_jump_emit(ctx.func, sw.join, merged.as_slice(), ctx.fixups);
 }
 
-fn trivial_target(view: &View<'_>, inst: usize) -> u32 {
-    match view.op(inst) {
-        Op::Br => {
-            let mut o = view.operands(inst);
-            let cond = o.value();
-            let (then, otherwise) = (o.target(), o.target());
-            match constant_of(view, cond.0) {
-                Some(value) => {
-                    if value != 0 {
-                        0
-                    } else {
-                        1
-                    }
-                }
-                None if then.block == otherwise.block && then.args.0 == otherwise.args.0 => 0,
-                None => NONE,
-            }
-        }
-        Op::Switch => {
-            let mut o = view.operands(inst);
-            let scrutinee = o.value();
-            let Some(value) = constant_of(view, scrutinee.0) else {
-                return NONE;
-            };
-            let width = Ty(at_u16(view.tys, scrutinee.index())).bits(view.head.ptr_bits);
-            let _ = o.target();
-            let found = o
-                .cases(scrutinee)
-                .position(|(words, _)| wide_value(words, width) == value);
-            match found {
-                Some(case) => to_u32(case).saturating_add(1),
-                None => 0,
-            }
-        }
-        _ => NONE,
-    }
-}
-
 /// Remaps per-block PGO taken-permille biases across `dead` (`fold_trivial = true`) or
 /// `coalesce_cfg` (`fold_trivial = false`), preserving each surviving block's terminator bias.
 fn remap_taken_for_cleanup<A: Allocator + Copy>(
@@ -1039,7 +1011,7 @@ fn remap_taken_for_cleanup<A: Allocator + Copy>(
     if fold_trivial {
         for b in 0..blocks {
             let end = view.terminator(Block(to_u32(b)));
-            let chosen = trivial_target(view, end);
+            let chosen = trivial(view, end);
             if chosen != NONE {
                 set_at(&mut jump, end, chosen);
             }
@@ -1274,22 +1246,18 @@ fn apply_if_pattern<A: Allocator + Copy>(
                 // Canonicalize conditional reductions:
                 //   `Select(c, acc + x, acc) -> acc + Select(c, x, 0)`
                 //   `Select(c, acc, acc + x) -> acc + Select(c, 0, x)`
-                if cond_new != NONE
-                    && fixups.is_empty()
-                    && let Some((rop, x, id)) = match_reduction_on_acc(&func, tv, ev, pty)
-                {
+                let reduction = if cond_new != NONE && fixups.is_empty() {
+                    match_reduction_on_acc(&func, tv, ev, pty)
+                        .map(|r| (r, ev, true))
+                        .or_else(|| match_reduction_on_acc(&func, ev, tv, pty).map(|r| (r, tv, false)))
+                } else {
+                    None
+                };
+                if let Some(((rop, x, id), acc, on_true)) = reduction {
                     let id_c = push_iconst(&mut func, pty, id);
-                    let masked_x = push_select(&mut func, pty, cond_new, x, id_c);
-                    let upd = push_bin(&mut func, rop, Flags::NONE, pty, ev, masked_x);
-                    with alloc = wave_alloc { merged_vals.push(EmitVal::New(upd)) };
-                    canonicalized += 1;
-                } else if cond_new != NONE
-                    && fixups.is_empty()
-                    && let Some((rop, x, id)) = match_reduction_on_acc(&func, ev, tv, pty)
-                {
-                    let id_c = push_iconst(&mut func, pty, id);
-                    let masked_x = push_select(&mut func, pty, cond_new, id_c, x);
-                    let upd = push_bin(&mut func, rop, Flags::NONE, pty, tv, masked_x);
+                    let (t, f) = if on_true { (x, id_c) } else { (id_c, x) };
+                    let masked_x = push_select(&mut func, pty, cond_new, t, f);
+                    let upd = push_bin(&mut func, rop, Flags::NONE, pty, acc, masked_x);
                     with alloc = wave_alloc { merged_vals.push(EmitVal::New(upd)) };
                     canonicalized += 1;
                 } else {
@@ -1380,24 +1348,6 @@ struct ConstCmp {
     rhs: u128,
 }
 
-fn extract_iconst(view: &View<'_>, val: u32, width: u32) -> Option<u128> {
-    let vi = to_idx(val);
-    if vi >= view.len() {
-        return None;
-    }
-    match view.op(vi) {
-        Op::Iconst => Some(iconst_value(at_u32(view.data, vi), width)),
-        Op::IconstWide => {
-            let ty = Ty(at_u16(view.tys, vi));
-            let words = to_idx(ty.const_words());
-            let at = to_idx(at_u32(view.data, vi));
-            let slice = view.extra.get(at..at.checked_add(words)?)?;
-            Some(wide_value(slice, width))
-        }
-        _ => None,
-    }
-}
-
 fn extract_const_cmp(view: &View<'_>, cond_val: u32) -> Option<ConstCmp> {
     let ci = to_idx(cond_val);
     if ci >= view.len() || view.op(ci) != Op::Icmp {
@@ -1423,13 +1373,13 @@ fn extract_const_cmp(view: &View<'_>, cond_val: u32) -> Option<ConstCmp> {
     if !(1..=128).contains(&width) {
         return None;
     }
-    if let Some(k) = extract_iconst(view, rhs, width) {
+    if let Some(k) = constant_of(view, rhs) {
         if view.op(lhs_idx) == Op::Uninit {
             return None;
         }
         return Some(ConstCmp { lhs, ty, pred, rhs: k });
     }
-    if let Some(k) = extract_iconst(view, lhs, width) {
+    if let Some(k) = constant_of(view, lhs) {
         if view.op(rhs_idx) == Op::Uninit {
             return None;
         }
@@ -1798,9 +1748,7 @@ fn balance_select_chains_once<A: Allocator + Copy>(
                 continue;
             }
             let ri = at_u32(&rewrite_idx, inst);
-            if ri != NONE
-                && let Some(bs) = rewrites.get(to_idx(ri)).copied()
-            {
+            if let Some(bs) = rewrites.get(to_idx(ri)).copied() {
                 let mapped = |v| resolve_val(&val_map, v);
                 let first = push_select_emit(
                     bs.ty, mapped(bs.first_cond), mapped(bs.first_t), mapped(bs.first_f), &mut fixups, &mut func,
@@ -1923,7 +1871,33 @@ mod tests {
         builder::{Builder, Full, MemAttrs, Param, Variadic},
         eval::{self, Outcome, Val},
         func::{Conv, RefKind, SlotKind},
+        simplify::defined_param,
     };
+
+    #[test]
+    fn if_convert_keeps_not_of_uninit_in_conditional_arm() {
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::C, Variadic::No, &[defined_param(Ty::I1)], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let [entry, arm, join] = [(); 3].map(|_| b.create_block(BlockKind::Normal));
+        b.begin(entry);
+        let cond = b.param(Ty::I1);
+        let undef = b.uninit(Ty::I64);
+        let zero = b.iconst(Ty::I64, 0);
+        b.br(Flags::NONE, cond, (arm, &[]), (join, &[zero]));
+        b.begin(arm);
+        let inverted = b.unary(Op::Not, Flags::NONE, undef);
+        b.jump((join, &[inverted]));
+        b.begin(join);
+        let result = b.param(Ty::I64);
+        b.ret(&[result]);
+        let func = b.finish_checked().unwrap();
+
+        let out = if_convert(func.view(), 4, TestHeap).unwrap();
+        assert_eq!(out.stats.branches_converted, 0);
+        let after = eval::run_in(out.func.view(), &[Val::Int(0)], 10_000, TestHeap).unwrap();
+        assert!(matches!(after, Outcome::Returned(ref vals) if vals.as_slice() == [Val::Int(0)]));
+    }
 
     #[test]
     fn if_convert_triangle_canonicalizes_conditional_reduction_and_matches_eval() {
@@ -2052,7 +2026,7 @@ mod tests {
         let sig = b.sig(
             Conv::C,
             Variadic::No,
-            &[Param::of(Ty::I64), Param::of(Ty::I64), Param::of(Ty::I64)],
+            &[defined_param(Ty::I64); 3],
             &[Param::of(Ty::I64)],
         );
         b.set_signature(sig);
@@ -2105,7 +2079,7 @@ mod tests {
         let sig = b.sig(
             Conv::C,
             Variadic::No,
-            &[Param::of(Ty::I8), Param::of(Ty::I64), Param::of(Ty::I64)],
+            &[Param::of(Ty::I8), Param::of(Ty::I64), defined_param(Ty::I64)],
             &[Param::of(Ty::I64)],
         );
         b.set_signature(sig);
@@ -2230,7 +2204,7 @@ mod tests {
         // 1. Switch arm with `Op::Load` must NOT be if-converted.
         {
             let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
-            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I8), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I8), defined_param(Ty::I64)], &[Param::of(Ty::I64)]);
             b.set_signature(sig);
             let slot = b.slot(8, 3, SlotKind::Temp);
             let [entry, a0, a1, adef, join] = [(); 5].map(|_| b.create_block(BlockKind::Normal));
@@ -2263,7 +2237,7 @@ mod tests {
         // 2. Switch arm with `Op::Store` must NOT be if-converted.
         {
             let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
-            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I8), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I8), defined_param(Ty::I64)], &[Param::of(Ty::I64)]);
             b.set_signature(sig);
             let slot = b.slot(8, 3, SlotKind::Temp);
             let [entry, a0, a1, adef, join] = [(); 5].map(|_| b.create_block(BlockKind::Normal));
@@ -2295,7 +2269,7 @@ mod tests {
         // 3. Switch arm with `Op::Call` must NOT be if-converted.
         {
             let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
-            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I8), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I8), defined_param(Ty::I64)], &[Param::of(Ty::I64)]);
             let callee_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
             let callee = b.reference(RefKind::Func, 0);
             b.set_signature(sig);
@@ -2330,7 +2304,7 @@ mod tests {
         // 1. Dense `m == 8` (`0..=7` in scrambled order) + distinct default for `>= 8`.
         {
             let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
-            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I32), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I32), defined_param(Ty::I64)], &[Param::of(Ty::I64)]);
             b.set_signature(sig);
             let [entry, join] = [(); 2].map(|_| b.create_block(BlockKind::Normal));
             let arms = [(); 9].map(|_| b.create_block(BlockKind::Normal));
@@ -2380,7 +2354,7 @@ mod tests {
         // 2. Sparse `I64` switch with wide constant + deduplicated shared arm.
         {
             let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
-            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64), defined_param(Ty::I64)], &[Param::of(Ty::I64)]);
             b.set_signature(sig);
             let [entry, a_shared, a_wide, a_def, join] = [(); 5].map(|_| b.create_block(BlockKind::Normal));
             let wide_k = 0x1_0000_0007u128;
@@ -2842,12 +2816,7 @@ mod tests {
         let sig = b.sig(
             Conv::C,
             Variadic::No,
-            &[
-                Param::of(Ty::I64),
-                Param::of(Ty::I64),
-                Param::of(Ty::I64),
-                Param::of(Ty::I64),
-            ],
+            &[defined_param(Ty::I64); 4],
             &[Param::of(Ty::I64)],
         );
         b.set_signature(sig);
@@ -2939,12 +2908,7 @@ mod tests {
         let sig = b.sig(
             Conv::C,
             Variadic::No,
-            &[
-                Param::of(Ty::I64),
-                Param::of(Ty::I64),
-                Param::of(Ty::I64),
-                Param::of(Ty::I64),
-            ],
+            &[defined_param(Ty::I64); 4],
             &[Param::of(Ty::I64)],
         );
         b.set_signature(sig);
@@ -3069,7 +3033,7 @@ mod tests {
         let sig = b.sig(
             Conv::C,
             Variadic::No,
-            &[Param::of(Ty::I64), Param::of(Ty::I64), Param::of(Ty::I64)],
+            &[defined_param(Ty::I64); 3],
             &[Param::of(Ty::I64)],
         );
         b.set_signature(sig);
@@ -3199,7 +3163,7 @@ mod tests {
             let sig = b.sig(
                 Conv::C,
                 Variadic::No,
-                &[Param::of(Ty::I64), Param::of(Ty::I64), Param::of(Ty::I64)],
+                &[defined_param(Ty::I64); 3],
                 &[Param::of(Ty::I64)],
             );
             b.set_signature(sig);
@@ -3279,7 +3243,7 @@ mod tests {
             let sig = b.sig(
                 Conv::C,
                 Variadic::No,
-                &[Param::of(Ty::I64), Param::of(Ty::I64), Param::of(Ty::I64)],
+                &[defined_param(Ty::I64); 3],
                 &[Param::of(Ty::I64)],
             );
             b.set_signature(sig);
@@ -3363,7 +3327,7 @@ mod tests {
         // Speculating `ptr_add.inbounds(p, n)` out of `if n < 8` must clear `Flags::INBOUNDS`
         // so `n = 9` (untaken arm) does not trigger UB.
         let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
-        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I8)]);
+        let sig = b.sig(Conv::C, Variadic::No, &[defined_param(Ty::I64)], &[Param::of(Ty::I8)]);
         b.set_signature(sig);
         let [entry, arm, join] = [(); 3].map(|_| b.create_block(BlockKind::Normal));
 
@@ -3420,7 +3384,7 @@ mod tests {
         let sig = b.sig(
             Conv::C,
             Variadic::No,
-            &[Param::of(Ty::I1), Param::of(Ty::I32)],
+            &[Param::of(Ty::I1), defined_param(Ty::I32)],
             &[Param::of(Ty::I32)],
         );
         b.set_signature(sig);

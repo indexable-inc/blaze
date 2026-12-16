@@ -177,6 +177,15 @@ macro_rules! ops {
 
 static INFO: [Info; Op::COUNT] = INFOS;
 
+/// Access to program memory. Clobbers include synchronization and lifetime
+/// changes, even when the instruction itself writes no bytes.
+enum MemoryEffect {
+    None,
+    Read,
+    Clobber,
+    ReadAndClobber,
+}
+
 impl Op {
     /// What the operation takes and makes.
     pub fn info(self) -> &'static Info {
@@ -204,6 +213,69 @@ impl Op {
     /// Whether the operation ends its block.
     pub fn is_terminator(self) -> bool {
         matches!(self.info().end, End::Yes)
+    }
+
+    /// Opcode-level invalidation of memory facts. Check volatile load flags
+    /// separately. A proven register-only intrinsic can refine this bound.
+    pub(crate) fn may_clobber_memory(self) -> bool {
+        match self.memory_effect() {
+            MemoryEffect::Clobber | MemoryEffect::ReadAndClobber => true,
+            MemoryEffect::None | MemoryEffect::Read => false,
+        }
+    }
+
+    /// Whether an instruction can observe earlier stores. For dead-store
+    /// elimination, synchronization must also be checked via may_clobber_memory.
+    pub(crate) fn may_read_memory(self) -> bool {
+        match self.memory_effect() {
+            MemoryEffect::Read | MemoryEffect::ReadAndClobber => true,
+            MemoryEffect::None | MemoryEffect::Clobber => false,
+        }
+    }
+
+    /// This classifies memory only. It says nothing about traps, provenance,
+    /// convergence, or whether an instruction can be dropped or speculated.
+    fn memory_effect(self) -> MemoryEffect {
+        match self {
+            Op::Load | Op::MaskedLoad | Op::Gather | Op::Memcmp
+            | Op::TexSample | Op::RayQuery => MemoryEffect::Read,
+            Op::Store | Op::MaskedStore | Op::Scatter | Op::Memset
+            | Op::AtomicStore | Op::Fence | Op::GpuBarrier
+            | Op::SlotLive | Op::SlotDead | Op::DynAlloca | Op::StackRestore => MemoryEffect::Clobber,
+            // TlsAddr can call the slow TLS getter on first access.
+            Op::TlsAddr | Op::Memcpy | Op::Memmove | Op::AtomicLoad | Op::AtomicRmw | Op::Cmpxchg
+            | Op::Call | Op::CallIndirect | Op::Invoke | Op::InvokeIndirect
+            | Op::TailCall | Op::TailCallIndirect | Op::TargetIntrinsic
+            | Op::Asm | Op::AsmBr | Op::Suspend => MemoryEffect::ReadAndClobber,
+            Op::Param | Op::Iconst | Op::IconstWide | Op::Fconst | Op::FconstWide
+            | Op::Vconst | Op::Null | Op::Uninit
+            | Op::Add | Op::Sub | Op::Mul | Op::Neg | Op::Udiv | Op::Sdiv | Op::Urem | Op::Srem
+            | Op::And | Op::Or | Op::Xor | Op::Not | Op::Shl | Op::Lshr | Op::Ashr
+            | Op::Rotl | Op::Rotr | Op::Umulhi | Op::Smulhi
+            | Op::UaddSat | Op::SaddSat | Op::UsubSat | Op::SsubSat
+            | Op::Umin | Op::Umax | Op::Smin | Op::Smax
+            | Op::UaddOverflow | Op::SaddOverflow | Op::UsubOverflow | Op::SsubOverflow
+            | Op::UmulOverflow | Op::SmulOverflow
+            | Op::Clz | Op::Ctz | Op::Popcnt | Op::Bswap | Op::Bitrev
+            | Op::Icmp | Op::Fcmp | Op::Select
+            | Op::Zext | Op::Sext | Op::Trunc | Op::Fpext | Op::Fptrunc
+            | Op::FptoUi | Op::FptoSi | Op::UitoFp | Op::SitoFp | Op::Bitcast
+            | Op::Fadd | Op::Fsub | Op::Fmul | Op::Fdiv | Op::Frem
+            | Op::FminNum | Op::FmaxNum | Op::Fminimum | Op::Fmaximum
+            | Op::Fcopysign | Op::Fneg | Op::Fabs | Op::Sqrt | Op::Floor | Op::Ceil
+            | Op::Ftrunc | Op::Nearest | Op::Fround | Op::Fma | Op::Fmuladd
+            | Op::Freeze | Op::Assume | Op::PtrAdd | Op::PtrAddr | Op::Expose
+            | Op::FromExposed | Op::PtrWithAddr | Op::FuncAddr | Op::DataAddr
+            | Op::SlotAddr
+            | Op::Splat | Op::Extract | Op::Insert | Op::Shuffle | Op::Swizzle
+            | Op::ReduceAdd | Op::ReduceMul | Op::ReduceAnd | Op::ReduceOr | Op::ReduceXor
+            | Op::ReduceUmin | Op::ReduceUmax | Op::ReduceSmin | Op::ReduceSmax
+            | Op::ReduceFadd | Op::ReduceFmul | Op::ReduceFmin | Op::ReduceFmax | Op::Bitmask
+            | Op::Project | Op::FrameAddress | Op::ReturnAddress | Op::StackPointer
+            | Op::Jump | Op::Br | Op::Switch | Op::Return | Op::Unreachable | Op::Trap
+            | Op::Resume | Op::Cancelled | Op::AddrSpaceCast | Op::SubgroupOp
+            | Op::GpuBuiltin | Op::GpuDiscard | Op::GpuDeriv | Op::StackSave => MemoryEffect::None,
+        }
     }
 }
 
