@@ -1433,9 +1433,9 @@ fn chain_word(chain: blaze_ids::ContentId) -> u64 {
     u64::from_le_bytes(digest.0[..8].try_into().expect("a digest holds 8 bytes"))
 }
 
-/// The item of `outline` whose [`item_chain`] is `chain`: its start in the file today.
-pub(crate) fn item_by_chain(outline: &blaze_zir::file_items::Outline<'_>, text: &str, chain: u64) -> Option<u32> {
-    outline.items().iter().find(|item| item_chain(outline, item, text) == chain).map(|item| item.range.start)
+/// The range today of the first item of `outline` whose [`item_chain`] is `chain`.
+pub(crate) fn item_by_chain(outline: &blaze_zir::file_items::Outline<'_>, text: &str, chain: u64) -> Option<blaze_surface::Range> {
+    outline.items().iter().find(|item| item_chain(outline, item, text) == chain).map(|item| item.range)
 }
 
 /// The innermost item of `outline` whose range holds `offset`.

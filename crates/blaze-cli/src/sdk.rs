@@ -936,6 +936,102 @@ fn xcrun_process<'f>(_env: &XcrunEnv<'_>, _frame: &'f Frame) -> Result<&'f str, 
     Err(XcrunFailed::NotMacos)
 }
 
+/// The xcrun record caches a location only. Recompute the native cache input even
+/// on a recorded hit. Unlike a pinned archive, a local SDK may contain absolute
+/// links into its installation. Refuse those rather than hash a host path.
+pub(crate) fn darwin_tree_digest(folder: &str) -> std::io::Result<ContentId> {
+    use std::fs;
+    use std::io::{self, Read as _};
+    use std::path::{Component, Path as HostPath};
+
+    fn visit(
+        root: &HostPath,
+        dir: &HostPath,
+        depth: u32,
+        hash: &mut blaze_ids::Hasher,
+        buffer: &mut [u8],
+    ) -> io::Result<()> {
+        // Match the directory and name limits of native_setting::hash_pinned_tree.
+        if depth > 64 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "Darwin SDK directory depth exceeds 64"));
+        }
+        let mut names = fs::read_dir(dir)?
+            .map(|entry| entry.map(|item| item.file_name()))
+            .collect::<io::Result<std::vec::Vec<_>>>()?;
+        names.sort_unstable();
+        for name in names {
+            let path = dir.join(&name);
+            let meta = fs::symlink_metadata(&path)?;
+            let name = name.to_str().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, format!("non-UTF-8 Darwin SDK entry {path:?}"))
+            })?;
+            hash.part(name.as_bytes());
+            if meta.is_dir() {
+                hash.update(b"D");
+                visit(root, &path, depth + 1, hash, buffer)?;
+            } else if meta.is_symlink() {
+                let target = fs::read_link(&path)?;
+                if target.has_root() || matches!(target.components().next(), Some(Component::Prefix(_))) {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, format!("absolute Darwin SDK link {path:?}")));
+                }
+                // A parent traversal can leave the SDK through an unkeyed redirect and
+                // end inside again. Check each such step after resolving earlier aliases.
+                let external = || io::Error::new(io::ErrorKind::InvalidData, format!("external Darwin SDK link {path:?}"));
+                let mut prefix = dir.to_path_buf();
+                for step in target.components() {
+                    prefix.push(step.as_os_str());
+                    if step == Component::ParentDir && !fs::canonicalize(&prefix)?.starts_with(root) {
+                        return Err(external());
+                    }
+                }
+                if !fs::canonicalize(&path)?.starts_with(root) {
+                    return Err(external());
+                }
+                hash.update(b"L").part(target.as_os_str().as_encoded_bytes());
+            } else if meta.is_file() {
+                let mut file = fs::File::open(&path)?;
+                let opened = file.metadata()?;
+                let changed = || io::Error::new(io::ErrorKind::InvalidData, "Darwin SDK file changed during hashing");
+                if !opened.is_file() || opened.len() != meta.len() {
+                    return Err(changed());
+                }
+                let mut left = opened.len();
+                hash.update(b"F").update(&left.to_le_bytes());
+                loop {
+                    let count = file.read(buffer)?;
+                    if count == 0 {
+                        break;
+                    }
+                    left = left.checked_sub(u64::try_from(count).map_err(|_| changed())?).ok_or_else(changed)?;
+                    hash.update(buffer.get(..count).ok_or_else(changed)?);
+                }
+                if left != 0 {
+                    return Err(changed());
+                }
+            } else {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "special file in Darwin SDK"));
+            }
+        }
+        // A length-prefixed empty name ends a directory and cannot be an entry.
+        hash.part(b"");
+        Ok(())
+    }
+
+    let root = fs::canonicalize(folder)?;
+    if root.to_str().is_none() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("non-UTF-8 Darwin SDK root {root:?}")));
+    }
+    for marker in [SETTINGS, SYSTEM_VERSION] {
+        let path = fs::canonicalize(root.join(marker))?;
+        if !path.starts_with(&root) || !fs::metadata(&path)?.is_file() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("expected regular Darwin SDK metadata inside SDK at {marker}")));
+        }
+    }
+    let mut hash = blaze_ids::Hasher::new("blaze-cli Darwin SDK tree 1");
+    visit(&root, &root, 0, &mut hash, &mut [0; 16384])?;
+    Ok(hash.finish())
+}
+
 /// Resolves the macOS SDK for an `aarch64-apple-darwin` target:
 /// 1. When `darwin_sysroot_env` (`BLAZE_SYSROOT_AARCH64_APPLE_DARWIN`) is set and non-empty, or
 ///    when running on a non-macOS host (cross-compiling to macOS from Linux!), resolves the pinned

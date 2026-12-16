@@ -1197,6 +1197,24 @@ pub(crate) fn result_slot_key(address: Address, slot: Slot) -> CasKey {
     CasKey(h.finish())
 }
 
+/// Both the pre-run lookup and the post-run filing decision require a reusable pass.
+/// Only an absent slot is a miss. A pass rejected by `result::file` cannot attest a hit.
+fn read_pass<D: Driver>(lent: &Lent<D, StoreAlloc>, test: TestId, address: Address) -> Result<Option<result::Passed>, RunError> {
+    let slot = Slot::Pass;
+    let Some(record) = lent.get(&result_slot_key(address, slot))
+        .map_err(|why| RunError::ResultStore { test, slot, why })? else {
+        return Ok(None);
+    };
+    if record.tag != TestRun::TAG {
+        return Err(RunError::ResultMisfiled { test, slot });
+    }
+    match result::open(record.bytes) {
+        Ok(Verdict::Pass(pass)) if pass.kept.is_ok() => Ok(Some(pass)),
+        Ok(Verdict::Pass(_) | Verdict::Fail(_)) => Err(RunError::ResultMisfiled { test, slot }),
+        Err(why) => Err(RunError::ResultRecord { test, slot, why }),
+    }
+}
+
 const PASS_OUTPUT_HEADER: usize = 44;
 const PASS_OUTPUT_MAGIC: &[u8; 4] = b"BZTO";
 
@@ -2707,16 +2725,7 @@ impl<'a, 'm, D: Driver> TestCache<'a, 'm, D> {
         };
         #[cfg(not(test))]
         let address = compute_address(test, &fn_pairs, &read_pairs);
-        let key = result_slot_key(address, Slot::Pass);
-        match self.lent.get(&key) {
-            Ok(Some(lend)) if lend.tag == TestRun::TAG => match result::open(lend.bytes) {
-                Ok(Verdict::Pass(pass)) => Ok(Some(pass)),
-                Ok(Verdict::Fail(_)) | Err(_) => Ok(None),
-            },
-            Ok(_) => Ok(None),
-            // A store that fails to read is the store's error by name, never "no pass here".
-            Err(why) => Err(DriveError::CacheStore { what: "reading a test's pass record", why: CacheError::Store(why) }),
-        }
+        read_pass(self.lent, test, address).map_err(DriveError::from)
     }
 
     pub(crate) fn put_pass_output(&self, bytes: &[u8]) -> Result<(), DriveError> {
@@ -3063,16 +3072,7 @@ impl<D: Driver> Answers for TestCache<'_, '_, D> {
         // Only "no record under the slot's key" is no answer (the test runs). A store that fails
         // to read, a record that does not read, or one that is not this slot's verdict stops the
         // command by name: never read as absent, so a test is never silently run again over it.
-        let pass = match self.lent.get(&result_slot_key(address, Slot::Pass)) {
-            Ok(None) => None,
-            Ok(Some(lend)) if lend.tag == TestRun::TAG => match result::open(lend.bytes) {
-                Ok(Verdict::Pass(passed)) => Some(passed),
-                Ok(Verdict::Fail(_)) => return Err(RunError::ResultMisfiled { test, slot: Slot::Pass }),
-                Err(why) => return Err(RunError::ResultRecord { test, slot: Slot::Pass, why }),
-            },
-            Ok(Some(_)) => return Err(RunError::ResultMisfiled { test, slot: Slot::Pass }),
-            Err(why) => return Err(RunError::ResultStore { test, slot: Slot::Pass, why }),
-        };
+        let pass = read_pass(self.lent, test, address)?;
         let failure = match self.lent.get(&result_slot_key(address, Slot::Failure)) {
             Ok(None) => None,
             Ok(Some(lend)) if lend.tag == TestRun::TAG => match result::open(lend.bytes) {
@@ -4441,6 +4441,48 @@ mod tests {
             VerifiedDecode::Corrupt,
             "v1 BZTV must be refused, never loaded as v2 pairs",
         );
+    }
+
+    #[test]
+    fn only_an_absent_pass_slot_is_a_miss() {
+        use blaze_cas::plain::Settings;
+        use blaze_core::FileName;
+        use blaze_core::sim::{Faults, Sim};
+        use blaze_run::result::Passed;
+        use crate::store::plain_place::{Facts, config, open};
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let cfg = config(FileName::new("store").expect("a store name"), &Settings::default(), Facts { boot: Some(1), nonce: 1 }, alloc);
+        let lent = bstd::test::expect_ok(open(Sim::new(42, Faults::default()), cfg, alloc));
+        let test = TestId([7; 32]);
+        let address = Address([1; 32]);
+        assert_eq!(bstd::test::expect_ok(read_pass(&lent, test, address)), None);
+        let bytes = bstd::test::expect_ok(Verdict::Pass(Passed::KEPT).encode(alloc));
+        let key = result_slot_key(address, Slot::Pass);
+        let _put = bstd::test::expect_ok(lent.put(&key, Namespace::LOCAL, TestRun::TAG, bytes.as_slice()));
+        assert_eq!(bstd::test::expect_ok(read_pass(&lent, test, address)), Some(Passed::KEPT));
+
+        let broken = Address([2; 32]);
+        let key = result_slot_key(broken, Slot::Pass);
+        let _put = bstd::test::expect_ok(lent.put(&key, Namespace::LOCAL, TestRun::TAG, b"bad"));
+        match read_pass(&lent, test, broken) {
+            Err(RunError::ResultRecord { test: id, slot: Slot::Pass, why: result::ResultError::Short { len: 3, .. } }) => assert_eq!(id, test),
+            other => panic!("expected a truncated pass record, got {other:?}"),
+        }
+
+        let unkept = Passed::canonical(Err(NotKept::Clock));
+        let rejected = bstd::test::expect_ok(Verdict::Pass(unkept).encode(alloc));
+        for (at, tag, payload) in [
+            (Address([3; 32]), TestIndex::TAG, bytes.as_slice()),
+            (Address([4; 32]), TestRun::TAG, rejected.as_slice()),
+        ] {
+            let key = result_slot_key(at, Slot::Pass);
+            let _put = bstd::test::expect_ok(lent.put(&key, Namespace::LOCAL, tag, payload));
+            match read_pass(&lent, test, at) {
+                Err(RunError::ResultMisfiled { test: id, slot: Slot::Pass }) => assert_eq!(id, test),
+                other => panic!("expected a misfiled pass, got {other:?}"),
+            }
+        }
     }
 
     /// RULE 3 at the one verified-pairs reader (`read_verified`, behind `TestCache::load_verified`,

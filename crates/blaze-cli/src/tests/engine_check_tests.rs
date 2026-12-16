@@ -3614,7 +3614,7 @@ fn corrupt_answer(
         .expect("decode stored answer");
         change(&mut decoded);
 
-        let encoded = blaze_engine::pages::encode(&decoded, None, alloc);
+        let encoded = try_encode_fixture(&decoded, alloc).expect("encode poisoned answer");
         for (k, b) in encoded.puts.iter() {
             store.put_local(&cx, *k, b).expect("put poisoned page");
         }
@@ -3705,7 +3705,7 @@ fn scoped_ready_requires_overlap_and_refuses_blocking_debt() {
     use crate::engine_ready_edit::{Chosen, DriverFacts, PhasesWhy, StoredBase, choose_driver};
     use blaze_engine::pages::{self, Kept, Sealed};
     let alloc = blaze_own::testing::heap().shared();
-    let encoded = pages::encode(&Kept::new_in(alloc), None, alloc);
+    let encoded = try_encode_fixture(&Kept::new_in(alloc), alloc).expect("encode empty answer");
     let get = |key| encoded.puts.iter().find(|(k, _)| *k == key).map(|(_, bytes)| Sealed::hashed(key, bytes));
     let mut root = pages::decode_root_with(get(encoded.root).expect("root").expect("seal"), get, alloc).expect("directory");
     let decide = |root: &pages::Root<'_>, overlap, lines| {

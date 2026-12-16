@@ -34,8 +34,8 @@
 //!   naming the path: the scripts that need it fail by name (a native one), or every script
 //!   does (the runtime, the spawn setting); none is run without it, none is skipped.
 //!
-//! A native run's source holds the macOS SDK's identity (its version, blaze-apple-sdk; never
-//! its folder), resolved once at the command's edge (sdk.rs): [`parts`].
+//! [`command_parts`] binds native runs to the macOS SDK version, build and tree content.
+//! Its installation folder stays out of the source key.
 //!
 //! Owed (said in the closing note's words of each refusal): the setting's other machine facts
 //! (the OS pins) become a fact the record reads when the drive takes command
@@ -346,6 +346,38 @@ fn sdk_bytes(ran_as: RanAs, sdk: Option<NativeSysrootId>) -> ([u8; 1 + MAX_SDK_K
             (out, 33)
         }
     }
+}
+
+/// Read the Darwin tree once for all native runs, before either planning or reusing them.
+pub(crate) fn command_parts(
+    keys: impl Iterator<Item = (ContentId, ContentId, RanAs)>,
+    env: &FetchEnv<'_>,
+    cx: &Cx,
+    probes: &SharedCommandProbes,
+) -> Result<std::vec::Vec<(Name, ContentId), Global>, CliError> {
+    let mut keys = keys.peekable();
+    if keys.peek().is_none() {
+        return Ok(std::vec::Vec::new_in(Global));
+    }
+    let identity = sdk_identity(env);
+    if let Some(NativeSysrootId::Macos(id)) = identity {
+        let sdk = env.sdk.map_err(|why| CliError::Sdk(blaze_own::format_in!(env.heap.shared(), "{why}")))?;
+        let tree = probes.encode_sdk_hex(cx, sdk, env.heap.shared()).map_err(|why| CliError::Sdk(why.detail))?;
+        return Ok(darwin_parts(keys, id, tree));
+    }
+    Ok(parts(keys, identity))
+}
+
+fn darwin_parts(
+    keys: impl Iterator<Item = (ContentId, ContentId, RanAs)>,
+    id: blaze_apple_sdk::SdkId,
+    tree: &str,
+) -> std::vec::Vec<(Name, ContentId), Global> {
+    let bound = keys.map(|(subject, crate_key, ran_as)| {
+        let mut h = blaze_ids::Hasher::new("blaze-cli script crate and Darwin SDK tree 1");
+        (subject, h.id(&crate_key).part(tree.as_bytes()).finish(), ran_as)
+    });
+    parts(bound, Some(NativeSysrootId::Macos(id)))
 }
 
 /// The `Script` parts of a world whose crates read the runs `keys` (`Names::script_keys`: each
@@ -1171,6 +1203,7 @@ impl CheckedHexSlot {
 /// - `fact_pins::command_spawn_setting` errors are preserved and propagated verbatim (Rule 3).
 pub(crate) struct SharedCommandProbes {
     c_probes: bstd::sync::Once<Option<blaze_proc_macro::probe_clang::CProbeSetting>>,
+    sdk_hex: bstd::sync::Once<Result<blaze_own::String<blaze_own::SharedAlloc<'static>>, ProbeSetupError>>,
     rustc_probes: bstd::sync::Once<Result<Option<blaze_proc_macro::script_probes::ScriptProbes>, ProbeSetupError>>,
     spawn_setting: bstd::sync::Once<Result<SpawnSetting, ProbeSetupError>>,
     native_run: bstd::sync::Once<Result<Arc<SharedNativeRun>, ProbeSetupError>>,
@@ -1190,6 +1223,7 @@ impl SharedCommandProbes {
     pub(crate) fn new() -> Self {
         Self {
             c_probes: bstd::sync::Once::new("command.c_probes"),
+            sdk_hex: bstd::sync::Once::new("command.sdk_hex"),
             rustc_probes: bstd::sync::Once::new("command.rustc_probes"),
             spawn_setting: bstd::sync::Once::new("command.spawn_setting"),
             native_run: bstd::sync::Once::new("command.native_run"),
@@ -1205,6 +1239,7 @@ impl SharedCommandProbes {
     pub(crate) fn new_with_plant(plant: ProbeOncePlant) -> Self {
         Self {
             c_probes: bstd::sync::Once::new("command.c_probes"),
+            sdk_hex: bstd::sync::Once::new("command.sdk_hex"),
             rustc_probes: bstd::sync::Once::new("command.rustc_probes"),
             spawn_setting: bstd::sync::Once::new("command.spawn_setting"),
             native_run: bstd::sync::Once::new("command.native_run"),
@@ -1212,6 +1247,32 @@ impl SharedCommandProbes {
             fs_root: bstd::sync::Once::new("command.fs_root"),
             checked_dep_probe_hex: CheckedHexSlot::new(),
             plant,
+        }
+    }
+
+    /// A command's probe setup, dependency keys and saved reads share one SDK snapshot.
+    pub(crate) fn encode_sdk_hex(
+        &self,
+        cx: &Cx,
+        sdk: blaze_apple_sdk::Sdk<'_>,
+        shared: blaze_own::SharedAlloc<'static>,
+    ) -> Result<&str, ProbeSetupError> {
+        let slot = self.sdk_hex.get_or_make(cx, |_| {
+            let identity = crate::sdk::darwin_tree_digest(sdk.folder()).map(|tree| {
+                let mut hex = [0u8; 64];
+                blaze_own::String::from_str_in(blaze_hex::encode_array_str(&tree.0, &mut hex), shared)
+            }).map_err(|why| ProbeSetupError::new(
+                ProbeErrorKind::CProbesOpen,
+                blaze_own::format_in!(shared, "hashing Darwin SDK {}: {why}", sdk.folder()),
+            ));
+            Ok::<_, core::convert::Infallible>(identity)
+        }).map_err(|why| ProbeSetupError::new(
+            ProbeErrorKind::CProbesOpen,
+            blaze_own::format_in!(shared, "opening command SDK identity: {why}"),
+        ))?;
+        match slot {
+            Ok(hex) => Ok(hex.as_str()),
+            Err(why) => Err(why.duplicate()),
         }
     }
 
@@ -1415,10 +1476,13 @@ impl<'a> CommandProbes<'a> {
         &self,
         cx: &Cx,
     ) -> Result<Option<blaze_proc_macro::probe_clang::CProbeSetting>, ProbeSetupError> {
+        let Some(home_root) = self.env.home_root() else { return self.c_probes_with(cx, |_| None) };
+        let sdk_pair = match self.sdk {
+            Ok(sdk) => Some((sdk.folder(), self.inner.encode_sdk_hex(cx, sdk, self.shared())?)),
+            Err(_) => None,
+        };
         self.c_probes_with(cx, |cx| {
-            self.env.home_root().map(|home_root| {
-                open_c_probes_with_sdk(cx, self.env, self.sdk, home_root, crate::graph::TRIPLE, self.env.heap.alloc())
-            })
+            Some(open_c_probes_with_sdk(cx, self.env, sdk_pair, home_root, crate::graph::TRIPLE, self.env.heap.alloc()))
         })
     }
 
@@ -1593,8 +1657,14 @@ impl<'a> CommandProbes<'a> {
         }
         let spawn = self.spawn_setting(cx)?;
         let c_probes = self.c_probes(cx)?;
-        let mut sdk_buf = [0u8; blaze_apple_sdk::SdkId::KEY_LEN * 2];
-        let sdk_id = encode_sdk_hex(self.sdk, &mut sdk_buf).map(|(_, id)| id);
+        use blaze_proc_macro::probe_clang::CProbeSetting;
+        let sdk_id = match c_probes.as_ref() {
+            Some(CProbeSetting::Unavailable(_)) => match self.sdk {
+                Ok(sdk) => Some(self.inner.encode_sdk_hex(cx, sdk, self.shared())?),
+                Err(_) => None,
+            },
+            Some(CProbeSetting::Ready(_)) | None => None,
+        };
         crate::native_module_compile::dep_probe_identity_from_setting(
             cx,
             crate::graph::TRIPLE,
@@ -1940,27 +2010,6 @@ fn open_spawn_setting(
     })
 }
 
-/// Encodes any resolved Apple SDK identity into `(folder, 64-hex-id)` on `buf`.
-fn encode_sdk_hex<'a>(
-    sdk: Result<blaze_apple_sdk::Sdk<'a>, blaze_apple_sdk::SdkRefused<'a>>,
-    buf: &'a mut [u8; blaze_apple_sdk::SdkId::KEY_LEN * 2],
-) -> Option<(&'a str, &'a str)> {
-    let sdk = sdk.ok()?;
-    let key = sdk.identity().key();
-    for (i, byte) in key.iter().enumerate() {
-        let hi = byte >> 4;
-        let lo = byte & 15;
-        if let Some(slot) = buf.get_mut(2 * i) {
-            *slot = if hi < 10 { b'0' + hi } else { b'a' + (hi - 10) };
-        }
-        if let Some(slot) = buf.get_mut(2 * i + 1) {
-            *slot = if lo < 10 { b'0' + lo } else { b'a' + (lo - 10) };
-        }
-    }
-    let id_str = core::str::from_utf8(buf).unwrap_or("");
-    Some((sdk.folder(), id_str))
-}
-
 /// Opens the command's hermetic C compiler probe setting (`probe_clang::open_command_c_probes_at_root`)
 /// for `host`, honoring `HomeRoot` (`$BLAZE_HOME` or `<home>/.blaze`) and encoding any resolved
 /// Apple SDK identity into the `(folder, hex_id)` pair.
@@ -1968,7 +2017,7 @@ fn encode_sdk_hex<'a>(
 fn open_c_probes_with_sdk(
     cx: &Cx,
     env: &FetchEnv<'_>,
-    sdk: Result<blaze_apple_sdk::Sdk<'_>, blaze_apple_sdk::SdkRefused<'_>>,
+    sdk_pair: Option<(&str, &str)>,
     home_root: crate::store::HomeRoot<'_>,
     host: &str,
     alloc: Alloc<'_>,
@@ -1986,8 +2035,6 @@ fn open_c_probes_with_sdk(
         }
     };
     let store_dir = home_root.store_dir();
-    let mut sdk_hex = [0u8; blaze_apple_sdk::SdkId::KEY_LEN * 2];
-    let sdk_pair = encode_sdk_hex(sdk, &mut sdk_hex);
     blaze_proc_macro::probe_clang::open_command_c_probes_at_root(
         cx,
         &env.fs,
@@ -3860,7 +3907,7 @@ mod shared_command_probes_dst {
         );
         kept.causes.insert(pm_name, (Gen(1), Cause::New));
         kept.records.insert(pm_name, pm_rec_key);
-        let enc = pages::encode_at_bits(&kept, 4, alloc);
+        let enc = crate::tests::try_encode_fixture(&kept, alloc).expect("encode pinned probe snapshot");
         for (k, b) in enc.puts.iter() {
             crate::store::Store::put(&mut store, &cx, *k, b).expect("put page");
         }
@@ -4185,7 +4232,7 @@ mod shared_command_probes_dst {
             if let Some(k) = rec_key {
                 kept.records.insert(pm_name, k);
             }
-            let enc = pages::encode_at_bits(&kept, 4, alloc);
+            let enc = crate::tests::try_encode_fixture(&kept, alloc).expect("encode pinned probe record");
             for (k, b) in enc.puts.iter() {
                 crate::store::Store::put(store, &cx, *k, b).expect("put page");
             }

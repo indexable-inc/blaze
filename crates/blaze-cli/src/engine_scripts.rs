@@ -1856,6 +1856,7 @@ impl<'f> ScriptsStage<'f> {
         discovered: &Discovered<'_>,
         tools: Tools,
         env: &FetchEnv<'_>,
+        script_parts: &[(Name, ContentId)],
         scoped: Option<&crate::engine_check::ScopedUnits>,
         planned_dep_probes: PlannedDepProbes<'f>,
         alloc: SharedAlloc<'h>,
@@ -1923,7 +1924,7 @@ impl<'f> ScriptsStage<'f> {
         // reads, from the crate list's runs table (names.rs `NamesWorld::script_runs` and its
         // `ListFacts` wrote it from the graph): the runs the world's crates read, never every
         // unit of the graph on both sides, and no graph decoded to plan them.
-        for (name, source) in crate::scripts::parts(names.script_keys(), crate::scripts::sdk_identity(env)) {
+        for &(name, source) in script_parts {
             if scoped_sets.as_ref().is_some_and(|sets| sets.scripts.binary_search(&name).is_err()) {
                 continue;
             }

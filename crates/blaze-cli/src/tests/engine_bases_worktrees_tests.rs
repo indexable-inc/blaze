@@ -477,7 +477,7 @@ fn toolchain_base_populates_by_file_and_retires_stale_cratescopes_on_layout_chan
         decoded.causes.insert(ghost_scope, (decoded.answer.serial, Cause::New));
 
         // Rewrite `tool-base` with `ghost_scope` present and properly owned in `root.files`.
-        let encoded = blaze_engine::pages::encode(&decoded, None, opts.heap.shared());
+        let encoded = try_encode_fixture(&decoded, opts.heap.shared()).expect("encode tool base with ghost scope");
         for (k, b) in encoded.puts.iter() {
             store.put(&cx, *k, b).expect("put updated tool-base page");
         }
