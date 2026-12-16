@@ -162,6 +162,7 @@ pub struct BuildArgs<'a> {
     pub out_dir: Option<Text<'a>>,
     pub cache_dir: Option<Text<'a>>,
     pub sysroot: Option<Text<'a>>,
+    pub no_sysroot: bool,
     pub print_closure: bool,
     pub check_items: Option<Buffer<'a, CheckItem<'a>>>,
     pub check_changes: Option<Text<'a>>,

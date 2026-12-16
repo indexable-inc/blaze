@@ -439,10 +439,10 @@ fn distinct_private_definitions_share_exact_lir_without_source_text() {
         assert_eq!(runtime.canonical(index), Some(index));
     }
     let stats = runtime.shapes.stats();
-    assert_eq!((stats.nominal_instances, stats.canonical_shapes), (9, 8));
-    assert_eq!((stats.address_taken, stats.externally_visible), (4, 2));
-    assert_eq!(stats.ineligible, 7);
-    assert_eq!(stats.dedup_ratio(), 1.0 / 9.0);
+    assert_eq!((stats.nominal_instances, stats.canonical_shapes), (10, 9));
+    assert_eq!((stats.address_taken, stats.externally_visible), (4, 3));
+    assert_eq!(stats.ineligible, 8);
+    assert_eq!(stats.dedup_ratio(), 1.0 / 10.0);
     let deps = view.fn_emit_view(WorldFnId(3)).unwrap().air_deps;
     let names = BootstrapNames {
         refs: (&program.functions[3], deps), imports: &[], runtime: &runtime,
@@ -1473,7 +1473,7 @@ mod cache_tests {
     struct MemoryCache(SpinMutex<Entry, Spin>);
 
     impl FnCodeCache for MemoryCache {
-        fn get<'a>(&self, key: &FnCacheKey, alloc: Alloc<'a>) -> Option<Buffer<'a, u8>> {
+        fn get<'a>(&self, key: &FnCacheKey, alloc: Alloc<'a>) -> Option<(Buffer<'a, u8>, usize)> {
             let mut entry = self.0.try_lock().unwrap();
             let hit = (0..2).find_map(|i| {
                 decode_cache_entry(key, &entry.frames[i][..entry.lengths[i]], alloc)
@@ -1502,8 +1502,8 @@ mod cache_tests {
         }
     }
 
-    // Rebuild the same world on every invocation. Only the literal can change.
-    fn emit<'a>(literal: u128, cache: Option<&dyn FnCodeCache>, out: Alloc<'a>) -> Buffer<'a, u8> {
+    // Rebuild the same world on every invocation, varying only the literal or target.
+    fn emit<'a>(target: TargetSpec, literal: u128, cache: Option<&dyn FnCodeCache>, out: Alloc<'a>) -> Buffer<'a, u8> {
         let arena = HeapArena::new();
         let alloc = arena.alloc();
         let mut world = CompiledWorldBuilder::new_in(alloc);
@@ -1530,7 +1530,7 @@ mod cache_tests {
             traps: &[], statics: &[], thread_locals: &[], vtables: &[], foreign: &[(0, "external")],
         });
         let program = EmitData {
-            entry_symbol: symbol, entry_kind: EntryKind::CMain, functions,
+            entry: blaze_export::Entry::CMain { main: symbol }, functions,
             statics: Buffer::new_in(alloc), files: Buffer::new_in(alloc),
             static_symbols: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
             vtable_symbols: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
@@ -1542,10 +1542,15 @@ mod cache_tests {
             view: &view, program: &program, files: Buffer::new_in(alloc), items,
             descriptor: Symbol([2; 32]), getter: Symbol([3; 32]),
         };
-        let target = TargetSpec::LinuxArm64;
-        with alloc = alloc { runtime.plan_shapes(target).unwrap(); }
-        let (bytes, tier) = emit_one(&runtime, 0, target, arena.bump(), out, cache).unwrap();
+        let pinned = with alloc = alloc { runtime.plan_shapes(target, alloc).unwrap() };
+        if target == TargetSpec::WindowsArm64 {
+            assert_eq!(pinned.as_slice(), &[symbol]);
+        } else {
+            assert!(pinned.is_empty());
+        }
+        let (bytes, tier, code_len) = emit_one(&runtime, 0, target, arena.bump(), out, cache).unwrap();
         assert_eq!(tier, Tier::Optimized);
+        assert_eq!(code_len, read(bytes.as_slice()).unwrap().code().len());
         bytes
     }
 
@@ -1701,12 +1706,12 @@ mod cache_tests {
         let cache = memory_cache();
         let cold = emit(2, Some(&cache), alloc);
         assert_eq!(cache.stats(), FnCacheStats { hits: 0, misses: 1, stores: 1, corrupt: 0 });
-        let warm = emit(2, Some(&cache), alloc);
+        let warm = emit(target, 2, Some(&cache), alloc);
         assert_eq!(cache.stats(), FnCacheStats { hits: 1, misses: 1, stores: 1, corrupt: 0 });
         // A fresh encoding would have a different allocation in this live arena.
         assert_eq!(warm.as_ptr().addr(), cache.0.try_lock().unwrap().hit_address);
         assert_eq!(warm.as_slice(), cold.as_slice());
-        assert_eq!(warm.as_slice(), emit(2, None, alloc).as_slice());
+        assert_eq!(warm.as_slice(), emit(target, 2, None, alloc).as_slice());
         assert_eq!(&warm[..8], b"bzcode10");
         let a = read(cold.as_slice()).unwrap();
         let b = read(warm.as_slice()).unwrap();
@@ -1721,16 +1726,23 @@ mod cache_tests {
         for i in 0..a.unwind_rows() {
             assert_eq!(a.unwind_row(i), b.unwind_row(i));
         }
-        let edited = emit(3, Some(&cache), alloc);
+        let edited = emit(target, 3, Some(&cache), alloc);
         assert_ne!(a.code(), read(edited.as_slice()).unwrap().code());
         assert_eq!(cache.stats(), FnCacheStats { hits: 1, misses: 2, stores: 2, corrupt: 0 });
+
+        // The same LIR for a different ARM64 ABI must miss, then replay unchanged.
+        let windows = emit(TargetSpec::WindowsArm64, 3, Some(&cache), alloc);
+        assert_eq!(cache.stats(), FnCacheStats { hits: 1, misses: 3, stores: 3, corrupt: 0 });
+        let replay = emit(TargetSpec::WindowsArm64, 3, Some(&cache), alloc);
+        assert_eq!(cache.stats(), FnCacheStats { hits: 2, misses: 3, stores: 3, corrupt: 0 });
+        assert_eq!(windows.as_slice(), replay.as_slice());
     }
 
     #[test]
     fn rejects_torn_corrupt_and_misdirected_frames() {
         let arena = HeapArena::new();
         let alloc = arena.alloc();
-        let record = emit(2, None, alloc);
+        let record = emit(TargetSpec::LinuxArm64, 2, None, alloc);
         let key = FnCacheKey([7; 32]);
         let mut frame = encode_cache_entry(&key, record.as_slice(), alloc).unwrap();
         assert_eq!(decode_cache_entry(&key, &frame, alloc).unwrap().as_slice(), record.as_slice());
@@ -1832,8 +1844,8 @@ pub fn emit_and_link<'a, R: ExportRunner>(
         }
     }
 
-    let planned = with alloc = declarations.alloc() { runtime.plan_shapes(target) };
-    planned.ok_or_else(|| BootstrapError::Emit(
+    let planned = with alloc = declarations.alloc() { runtime.plan_shapes(target, heap.alloc()) };
+    let pinned = planned.ok_or_else(|| BootstrapError::Emit(
         fmt_msg(format_args!("invalid function reference during address escape analysis"), alloc),
     ))?;
     let stats = runtime.shapes.stats();
@@ -1849,6 +1861,8 @@ pub fn emit_and_link<'a, R: ExportRunner>(
     // Bound temporary results by the progress interval. Striping distributes
     // adjacent bodies across lanes without a shared queue or atomic cursor.
     let mut base = 0usize;
+    let mut code_bytes = 0usize;
+    let mut encoded_bytes = 0usize;
     while base < program.functions.len() {
         let end = (base + EMIT_PROGRESS_INTERVAL).min(program.functions.len());
         let stride = jobs.max(1).min(end - base);

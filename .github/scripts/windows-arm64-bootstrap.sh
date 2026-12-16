@@ -97,6 +97,16 @@ for name in freestanding windows-tls; do
   [[ "$status" == 42 ]] || { echo "::error::$name.exe returned $status, expected 42" >&2; exit 1; }
 done
 
+# Check that replay preserves the PE's TLS directory, imports and unwind data.
+cache=$(mktemp -d "$out/fn-cache.XXXXXXXX")
+for pass in cold warm; do
+  "$compiler" build --manifest-path "$fixture/windows-tls/Cargo.toml" --no-sysroot \
+    --cache-dir "$cache" --out "$out/$pass.exe" 2>&1 | tee "$out/$pass.log"
+  cmp "$out/windows-tls.exe" "$out/$pass.exe"
+done
+grep -Eq 'fn_cache hits=[0-9]+ misses=[1-9][0-9]* stores=[1-9][0-9]* corrupt=0' "$out/cold.log"
+grep -Eq 'fn_cache hits=[1-9][0-9]* misses=0 stores=0 corrupt=0' "$out/warm.log"
+
 if diagnostic=$("$compiler" build --manifest-path "$fixture/front/Cargo.toml" --no-sysroot 2>&1); then
   echo "::error::--no-sysroot accepted a crate that requires the toolchain" >&2
   exit 1
