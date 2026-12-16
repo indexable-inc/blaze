@@ -21,6 +21,16 @@
 //! - Any other form (another version, no install name, a relative one, a quoted name with an
 //!   escape in it, a key given twice) is refused by name ([`TbdError`]), never guessed.
 
+#![no_std]
+#![feature(allocator_api, register_tool, custom_inner_attributes)]
+#![register_tool(blaze)]
+#![blaze::sans_io]
+#![deny(blaze::sans_io_core)]
+#![deny(blaze::std_use)]
+#![deny(blaze::implicit_allocator)]
+#![deny(blaze::process_static)]
+#![forbid(unsafe_code)]
+
 use core::fmt;
 
 /// The first line of a TAPI text stub.
@@ -62,7 +72,7 @@ impl fmt::Display for TbdError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             TbdError::NotUtf8 => write!(f, "its bytes are not UTF-8"),
-            TbdError::NotTapi => write!(f, "its first line is not `{HEAD}`: it is no TAPI text stub"),
+            TbdError::NotTapi => write!(f, "its first line is not `--- !tapi-tbd`: it is no TAPI text stub"),
             TbdError::NoVersion => write!(f, "its first document has no `tbd-version`"),
             TbdError::Version { line } => write!(f, "its `tbd-version` (line {line}) is not 4, the only form read"),
             TbdError::NoInstallName => write!(f, "its first document has no `install-name`"),
@@ -89,7 +99,7 @@ pub fn read(bytes: &[u8]) -> Result<Stub<'_>, TbdError> {
     let mut targets: Option<(bool, u32)> = None;
     while let Some((line, at)) = lines.next() {
         // The first document ends at YAML's end marker or the next document's start.
-        if line == "..." || line.starts_with("---") {
+        if document_boundary(line) {
             break;
         }
         // An indented line belongs to a nested value; a blank line or a comment is no key.
@@ -123,6 +133,25 @@ pub fn read(bytes: &[u8]) -> Result<Stub<'_>, TbdError> {
         .filter(|path| path.len() > 1 && path.starts_with('/') && !path.contains('\0'))
         .ok_or(TbdError::InstallName { line })?;
     Ok(Stub { install_name })
+}
+
+/// A top-level end marker (`...`) or next-document start (`---`); `...` allows only
+/// trailing whitespace or a YAML comment, and `---` must stand alone or precede whitespace.
+fn document_boundary(line: &str) -> bool {
+    if let Some(rest) = line.strip_prefix("...") {
+        if rest.is_empty() {
+            return true;
+        }
+        if rest.starts_with([' ', '\t']) {
+            let trimmed = rest.trim_start_matches([' ', '\t']);
+            return trimmed.is_empty() || trimmed.starts_with('#');
+        }
+        return false;
+    }
+    if let Some(rest) = line.strip_prefix("---") {
+        return rest.is_empty() || rest.starts_with([' ', '\t']);
+    }
+    false
 }
 
 /// `slot` set to `value`, once.
@@ -163,7 +192,7 @@ fn flow_list_has_macos_arm64<'t>(value: &'t str, at: u32, lines: &mut impl Itera
             return Ok(found);
         }
         match lines.next() {
-            Some((next, _)) if next != "..." && !next.starts_with("---") => text = next,
+            Some((next, _)) if !document_boundary(next) => text = next,
             Some(_) | None => return Err(TbdError::Targets { line: at }),
         }
     }
@@ -224,8 +253,6 @@ install-name:    '/usr/lib/system/libcache.dylib'\n\
     /// exports linked all the same, and the umbrella's own name, not a re-exported one.
     /// TWIN (the target rule): the same stub listing only x86_64 is refused, and one listing
     /// plain `arm64-macos` on its second line is taken.
-    ///
-    /// Prints `tbd: Foundation /System/Library/Frameworks/Foundation.framework/Versions/C/Foundation`.
     #[test]
     fn the_install_name_is_the_first_documents() {
         assert_eq!(name(FOUNDATION), Ok("/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation"));
@@ -235,12 +262,21 @@ install-name:    '/usr/lib/system/libcache.dylib'\n\
         assert_eq!(name(intel), Err(TbdError::NotForMacosArm64));
         let later = "--- !tapi-tbd\ntbd-version: 4\ntargets: [ x86_64-macos,\n  arm64-macos ]\ninstall-name: /usr/lib/libz.1.dylib\n";
         assert_eq!(name(later), Ok("/usr/lib/libz.1.dylib"));
-        std::println!("tbd: Foundation {}", name(FOUNDATION).unwrap_or_default());
+    }
+
+    #[test]
+    fn a_document_end_stops_keys_and_unfinished_targets() {
+        let missing = "--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-macos ]\n... # end\ninstall-name: /other\n";
+        assert_eq!(name(missing), Err(TbdError::NoInstallName));
+        let open = "--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-macos,\n...  \n]\ninstall-name: /other\n";
+        assert_eq!(name(open), Err(TbdError::Targets { line: 3 }));
+        let trailing_junk = "--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-macos ]\ninstall-name: /a\n... foo\ninstall-name: /b\n";
+        assert_eq!(name(trailing_junk), Err(TbdError::Twice { line: 6 }));
+        let non_boundary_key = "--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-macos ]\n---extra: ignored\ninstall-name: /usr/lib/libz.1.dylib\n";
+        assert_eq!(name(non_boundary_key), Ok("/usr/lib/libz.1.dylib"));
     }
 
     /// Each other form is refused by name. CONTROL: the stub each case breaks reads.
-    ///
-    /// Prints `tbd: 8 forms refused`.
     #[test]
     fn other_forms_are_refused_by_name() {
         let good = "--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64e-macos ]\ninstall-name: '/usr/lib/libz.1.dylib'\n...\n";
@@ -259,6 +295,5 @@ install-name:    '/usr/lib/system/libcache.dylib'\n\
             assert_eq!(name(text), Err(refused), "{text}");
         }
         assert_eq!(read(&[0xFF, 0xFE]), Err(TbdError::NotUtf8));
-        std::println!("tbd: {} forms refused", cases.len());
     }
 }

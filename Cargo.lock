@@ -1491,6 +1491,7 @@ dependencies = [
  "blaze-coff",
  "blaze-hash",
  "blaze-own",
+ "blaze-tbd",
  "blaze-unwind",
 ]
 
@@ -2132,6 +2133,10 @@ dependencies = [
  "blaze-sim",
  "tar",
 ]
+
+[[package]]
+name = "blaze-tbd"
+version = "0.0.0"
 
 [[package]]
 name = "blaze-text"

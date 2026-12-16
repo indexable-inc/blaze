@@ -10,6 +10,7 @@
 //! | [`object`] | the one object model both formats are read into, and [`object::read`], which dispatches by the platform and the magic |
 //! | [`macho`] | Mach-O `MH_OBJECT` for `CPU_TYPE_ARM64`: sections, `nlist_64` symbols, `ARM64_RELOC_*` (ADDEND and SUBTRACTOR pairs folded), `__LD,__compact_unwind` rows |
 //! | [`elf`] | ELF64 little-endian `ET_REL` for `EM_AARCH64`: sections, symbols, RELA relocations, `SHT_GROUP` COMDAT groups |
+//! | [`tbd`] | macOS SDK install names from TAPI v4 text stubs via `blaze-tbd` |
 //! | [`unwind`] | Mach-O `__unwind_info` and ELF `.eh_frame_hdr` writers from `blaze-unwind` |
 //!
 //! Sans-IO: bytes in, tables out, every name and section's bytes borrowed from the input in place.
@@ -39,7 +40,7 @@ pub mod macho;
 pub mod object;
 pub mod resolve;
 pub mod synthetic;
-pub mod tbd;
+pub use blaze_tbd as tbd;
 pub use blaze_unwind as unwind;
 
 /// The platform a native object is built for: it fixes the one object format accepted

@@ -1,0 +1,30 @@
+{
+  "crate": "blaze-tbd",
+  "status": "clean",
+  "wave": 3,
+  "last_pr": 4007,
+  "fixed": [
+    {
+      "pr": 4007,
+      "lane": "H151",
+      "severity": "P1",
+      "summary": "Extract the macOS TAPI v4 stub reader from blaze-native",
+      "mechanism": "Move the parser and its unit tests into a dependency-free no_std sans-IO crate that borrows the install name from the input bytes.",
+      "files": [
+        "crates/blaze-tbd/Cargo.toml",
+        "crates/blaze-tbd/src/lib.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Parsing the first TAPI document and validating the arm64 macOS target require only core."
+  },
+  "conclusions": [
+    "Callers can read SDK install names without the native linker or an allocator.",
+    "blaze-native re-exports the reader as blaze_native::tbd.",
+    "End markers with trailing whitespace or comments stop both key scanning and multiline target parsing."
+  ]
+}
