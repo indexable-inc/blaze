@@ -19,7 +19,7 @@ use core::alloc::Allocator;
 use blaze_lir::builder::{MemAttrs, Param, Sink};
 use blaze_lir::func::SlotKind;
 use blaze_lir::{BlockKind, Builder, Flags, IntCond, Op, Ty, Value};
-use blaze_typeck::{AdtKind, CtorKind, ItemKey, Name, PNode, PTy, Variant};
+use blaze_typeck::{AdtKind, CtorKind, Name, PNode, PTy, Variant};
 
 use crate::layout::{Fields, LayoutArch, LayoutCx, Layouts, Prim, TagEncoding, Tail, Variants};
 use crate::{Abi, BuildError, Instance, MONO_OUTLINE_ITEM};
@@ -47,12 +47,12 @@ pub enum VariantColdness {
     Cold(ColdVariantReason),
 }
 
-/// Only recognize complete tuple-constructor pairs. Neither field size,
-/// generic argument order nor a lone variant named Err proves coldness.
-pub fn cold_variants(variants: &[Variant], index: usize, cold_attr: bool) -> VariantColdness {
+/// An explicit attribute works at any index. Infer coldness only for
+/// complete tuple-constructor pairs, never from field size or a lone Err.
+pub fn cold_variants(variants: &[Variant], index: usize) -> VariantColdness {
     use ColdVariantReason::{ColdAttr, ControlFlowBreak, ResultErr};
     use VariantColdness::{Cold, Hot};
-    if cold_attr {
+    if variants.get(index).is_some_and(|variant| variant.is_cold) {
         return Cold(ColdAttr);
     }
     let [first, second] = variants else { return Hot };
@@ -161,7 +161,7 @@ impl<A: Allocator + Copy> SplitColdVariantPlan<A> {
     /// Both ends must have the same closed identity, layout and attribute facts.
     pub fn new(
         target: SplitColdVariantAbi, instance: Instance, abi: Abi, result: PTy, layouts: &mut Layouts<A>,
-        cx: &mut LayoutCx<'_, '_>, cold_attr: impl Fn(ItemKey) -> bool,
+        cx: &mut LayoutCx<'_, '_>,
     ) -> Result<Option<SplitColdVariantPlan<A>>, BuildError> {
         if abi != Abi::Rust || instance.item != MONO_OUTLINE_ITEM
             || crate::mono_outline_of(instance, cx.ground.view()).is_none()
@@ -216,7 +216,7 @@ impl<A: Allocator + Copy> SplitColdVariantPlan<A> {
             {
                 return Ok(None);
             }
-            let coldness = cold_variants(adt.variants, i, cold_attr(def.key));
+            let coldness = cold_variants(adt.variants, i);
             let fields = types.get(def.fields.range()).ok_or_else(malformed)?;
             let mut start = row.size;
             let mut end = 0u64;
@@ -833,7 +833,7 @@ mod tests {
         AggregateKind, AirBodyBuilder, ConstDecl, ConstId, ConstKind, ItemId, RefEntry, Span,
         Value as AirValue, ref_kind,
     };
-    use blaze_typeck::{Adt, List, UintTy};
+    use blaze_typeck::{Adt, ItemKey, List, UintTy};
 
     const OWNER: ItemKey = ItemKey(123);
     const BYTE: PNode = PNode::Uint(UintTy::U8);
@@ -848,7 +848,6 @@ mod tests {
     struct Facts {
         world: World,
         variants: Vec<Vec<Variant>>,
-        cold: Vec<ItemKey>,
     }
 
     impl Facts {
@@ -899,8 +898,7 @@ mod tests {
             SplitColdVariantAbi::Aarch64Fast => LayoutArch::Aarch64,
         };
         let mut layouts = Layouts::with_target_in(8, arch, scratch);
-        SplitColdVariantPlan::new(abi, entry, Abi::Rust, result, &mut layouts, &mut cx,
-            |key| world.cold.contains(&key)).unwrap()
+        SplitColdVariantPlan::new(abi, entry, Abi::Rust, result, &mut layouts, &mut cx).unwrap()
     }
 
     #[test]
@@ -920,11 +918,11 @@ mod tests {
         for arch in [LayoutArch::Other, LayoutArch::X86_64] {
             let mut other = Layouts::with_target_in(8, arch, scratch);
             assert!(SplitColdVariantPlan::new(
-                SplitColdVariantAbi::Aarch64Fast, entry, Abi::Rust, result, &mut other, &mut cx, |_| false,
+                SplitColdVariantAbi::Aarch64Fast, entry, Abi::Rust, result, &mut other, &mut cx,
             ).unwrap().is_none());
         }
         for abi in Abi::ALL {
-            let answer = SplitColdVariantPlan::new(native, entry, abi, result, &mut layouts, &mut cx, |_| false).unwrap();
+            let answer = SplitColdVariantPlan::new(native, entry, abi, result, &mut layouts, &mut cx).unwrap();
             assert_eq!(answer.is_some(), abi == Abi::Rust);
         }
         // no_mangle, export_name, link_name, imports, address-taken and
@@ -937,7 +935,7 @@ mod tests {
             Instance { item: crate::REIFY_SHIM_ITEM, args: entry.args },
             Instance { item: MONO_OUTLINE_ITEM, args: List::EMPTY },
         ] {
-            assert!(SplitColdVariantPlan::new(native, rejected, Abi::Rust, result, &mut layouts, &mut cx, |_| false).unwrap().is_none());
+            assert!(SplitColdVariantPlan::new(native, rejected, Abi::Rust, result, &mut layouts, &mut cx).unwrap().is_none());
         }
         let small = g.array(byte, 16);
         let too_big = g.array(byte, 17);
@@ -1016,7 +1014,7 @@ mod tests {
         let key = facts.define(&[&[F::P(0)], &[], &[F::P(1)]], &["Hit", "Empty", "Diagnostic"]);
         let ty = g.adt(key, &[word, large]);
         assert!(plan(SplitColdVariantAbi::NativePair, &facts, &mut g, ty).is_none());
-        facts.cold.push(facts.variants[1][2].key);
+        facts.variants[1][2].is_cold = true;
         let p = plan(SplitColdVariantAbi::NativePair, &facts, &mut g, ty).unwrap();
         assert_eq!(p.returns().len(), 2);
         assert_eq!(p.arms[1].payload.size, 0);
@@ -1024,13 +1022,14 @@ mod tests {
         round_trip(&p, 1);
         let four = facts.define(&[&[F::P(1)], &[], &[F::P(0)], &[F::P(1)]],
             &["Error", "Empty", "Hit", "Diagnostic"]);
-        facts.cold.extend([facts.variants[2][0].key, facts.variants[2][3].key]);
+        facts.variants[2][0].is_cold = true;
+        facts.variants[2][3].is_cold = true;
         let ty = g.adt(four, &[word, large]);
         let p = plan(SplitColdVariantAbi::NativePair, &facts, &mut g, ty).unwrap();
         round_trip(&p, 2);
 
         let niche_key = facts.define(&[&[F::P(1)], &[F::P(0)], &[]], &["Diagnostic", "Hit", "Empty"]);
-        facts.cold.push(facts.variants[3][0].key);
+        facts.variants[3][0].is_cold = true;
         let boolean = g.n(PNode::Bool);
         let carrier = g.tuple(&[large, boolean]);
         let ty = g.adt(niche_key, &[byte, carrier]);
@@ -1143,7 +1142,8 @@ mod tests {
                 else { u128::from(i as u8) }
             };
             let sentinel = b.iconst(Ty::I8, 201);
-            b.store(Flags::NONE, sentinel, out, 399, mem);
+            let last = p.cold_size as i32 - 1;
+            b.store(Flags::NONE, sentinel, out, last, mem);
             let first_byte = if slice {
                 b.store(Flags::NONE, src, src, payload.offset as i32, mem);
                 8
@@ -1184,7 +1184,7 @@ mod tests {
                 diff = b.binary(Op::Or, Flags::NONE, diff, delta);
             }
             if !cold {
-                let got = b.load(Ty::I8, Flags::NONE, out, 399, mem);
+                let got = b.load(Ty::I8, Flags::NONE, out, last, mem);
                 let delta = b.binary(Op::Xor, Flags::NONE, got, sentinel);
                 diff = b.binary(Op::Or, Flags::NONE, diff, delta);
             }
@@ -1216,6 +1216,7 @@ mod tests {
 
     fn stage(
         facts: &Facts, g: &mut G, key: ItemKey, entry: Instance, caller: bool, zst: bool,
+        hot_index: u32,
     ) -> VerifiedFunc<Alloc<'static>> {
         let alloc = Alloc::global();
         with alloc = alloc {
@@ -1262,7 +1263,7 @@ mod tests {
                 body.blocks.push(BlockDecl { kind, stmts: Range { start: 0, end: 1 } });
             } else if zst {
                 body.statements.push(Statement {
-                    span, kind: StmtKind::SetDiscriminant { place: PlaceId(0), variant: 0 },
+                    span, kind: StmtKind::SetDiscriminant { place: PlaceId(0), variant: hot_index },
                 });
             } else {
                 body.consts.push(ConstDecl { ty: hot, kind: ConstKind::Scalar { bits: 42 } });
@@ -1270,7 +1271,7 @@ mod tests {
                 body.statements.push(Statement {
                     span, kind: StmtKind::Assign {
                         dest: PlaceId(0), value: AirValue::Aggregate {
-                            kind: AggregateKind::Adt(0), ty: result, operands: Range { start: 0, end: 1 },
+                            kind: AggregateKind::Adt(hot_index), ty: result, operands: Range { start: 0, end: 1 },
                         },
                     },
                 });
@@ -1296,14 +1297,47 @@ mod tests {
     }
 
     #[test]
+    fn stage_b_splits_custom_cold_variants_in_either_order() {
+        for cold in [0usize, 1] {
+            let mut facts = Facts::default();
+            let key = if cold == 0 {
+                facts.define(&[&[F::P(1)], &[F::P(0)]], &["Err", "Ok"])
+            } else {
+                facts.define(&[&[F::P(0)], &[F::P(1)]], &["Fast", "Slow"])
+            };
+            let mut g = G::new();
+            let word = g.n(PNode::Uint(UintTy::U64));
+            let large = g.array(word, 16);
+            let result = g.adt(key, &[word, large]);
+            let abi = SplitColdVariantAbi::NativePair;
+            assert!(plan(abi, &facts, &mut g, result).is_none());
+            facts.variants[0][cold].is_cold = true;
+            let p = plan(abi, &facts, &mut g, result).unwrap();
+            assert_eq!(p.cold_size, 128);
+            assert_eq!(p.arms[cold].coldness, VariantColdness::Cold(ColdVariantReason::ColdAttr));
+            round_trip(&p, 1);
+
+            // Exercise the real outline boundary as well as the planner.
+            let entry = outline(&mut g);
+            let hot = 1 - cold as u32;
+            let leaf = stage(&facts, &mut g, key, entry, false, false, hot);
+            let owner = stage(&facts, &mut g, key, entry, true, false, hot);
+            let callee = leaf.view();
+            assert_eq!(callee.sig(SigId(callee.head.sig)).rets.len(), 2);
+            only_cold_copies(callee, 0);
+            only_cold_copies(owner.view(), 2);
+        }
+    }
+
+    #[test]
     fn stage_b_keeps_the_source_entry_indirect_and_splits_the_private_edge() {
         let mut facts = Facts::default();
         let key = result_type(&mut facts);
         let mut g = G::new();
         let entry = outline(&mut g);
         for zst in [true, false] {
-            let leaf = stage(&facts, &mut g, key, entry, false, zst);
-            let owner = stage(&facts, &mut g, key, entry, true, zst);
+            let leaf = stage(&facts, &mut g, key, entry, false, zst, 0);
+            let owner = stage(&facts, &mut g, key, entry, true, zst, 0);
             let callee = leaf.view();
             let caller = owner.view();
             let sig = callee.sig(SigId(callee.head.sig));

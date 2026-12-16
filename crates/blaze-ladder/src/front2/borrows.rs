@@ -4227,16 +4227,7 @@ fn adt_facts_of<'n, 'a, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, roots: &
         if lang != AdtLang::Plain || (row.lifetimes == 0 && row.generics == 0) {
             continue;
         }
-        for (vi, v) in row.variants.iter().enumerate() {
-            for (j, f) in row.fields.get(v.fields.range()).unwrap_or(&[]).iter().enumerate() {
-                let col = match reader.field(key, vi as u32, j as u32) {
-                    Ok(c) if c.ty() == f.ty => Ok(c.as_slice()),
-                    Ok(_) => Err(tc::region_facts::RegionsUnread { item: key, why: tc::region_facts::UnreadWhy::Refused { what: "a field's region column is laid over another type than the field's" } }),
-                    Err(u) => Err(u),
-                };
-                input.field(tys, &arity, f.ty, col);
-            }
-        }
+        input.head_fields(key, row, tys, &arity, &reader);
         // Its declared outlives bounds (where-clauses and parameters' bounds), the seeds of its
         // requirements (RFC 2093: explicit predicates are part of what a use requires). A bound
         // under its own `for<..>` binds its region and is no requirement.

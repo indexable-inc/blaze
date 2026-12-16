@@ -240,7 +240,8 @@ const MAGIC: [u8; 4] = *b"BZHD";
 /// `immovable`, and `PClause::RowLacks` is encoded with tag 6.
 /// 60: `ItemRow` widens to 5 bytes for 10-bit `EffectSet` (`fs`, `net`), and `ReprAttrs` carries
 /// `soa` (`#[repr(soa)]`) and `wire_version: Option<u16>` (`#[repr(wire(vN))]`).
-pub const VERSION: u32 = 60;
+/// 61: each ADT variant carries its explicit `#[cold]` marker after the constructor kind.
+pub const VERSION: u32 = 61;
 /// The digest domains: the record's out digest, a fn text's check, the regions digest.
 const DIGEST_DOMAIN: &str = "blaze.head-record.v1";
 const TEXT_DOMAIN: &str = "blaze.head-record.text.v1";
@@ -1485,6 +1486,7 @@ fn encode_into_scratch<'b>(
                     tc::CtorKind::Tuple => 1,
                     tc::CtorKind::Unit => 2,
                 });
+                o.flag(v.is_cold);
                 o.u32(v.fields.start);
                 o.u32(v.fields.len);
             }
@@ -3945,9 +3947,10 @@ impl<'r> In<'r, '_, '_, '_> {
                 2 => tc::CtorKind::Unit,
                 byte => return r.fail_byte("a variant's constructor kind", byte),
             };
+            let is_cold = r.flag("a variant's cold marker")?;
             let start = r.u32("a variant's first field")?;
             let len = r.u32("a variant's field count")?;
-            Some(tc::Variant { key, name, ctor, fields: List { start, len } })
+            Some(tc::Variant { key, name, ctor, is_cold, fields: List { start, len } })
         })?;
         let fields = self.own("an ADT's fields", |r| Some(tc::Field { name: r.name("a field's name")?, ty: r.ty("a field's type")? }))?;
         let field_vis = self.own("an ADT's field visibilities", |r| {
@@ -5186,7 +5189,8 @@ impl<A: core::alloc::Allocator + Copy> RegionFacts for RegionReader<'_, A> {
 pub const EXTENDED_HEAD_MAGIC: [u8; 4] = *b"BZHV";
 
 /// Current version of the `BZHV` extended head envelope.
-pub const EXTENDED_HEAD_VERSION: u32 = 3;
+/// Version 4 uses byte 25 of each 36-byte variant row for the cold marker.
+pub const EXTENDED_HEAD_VERSION: u32 = 4;
 
 /// Sentinel stored in [`FnRowFacts::c_variadic`] and [`FnRowFacts::intrinsic`] when absent.
 pub const FN_ROW_NONE: u32 = u32::MAX;
@@ -5646,6 +5650,7 @@ impl<'m> AdtHeadView<'m> {
             key: ItemKey(u128::from_le_bytes(k)),
             name: Name(name),
             ctor,
+            is_cold: row[25] != 0,
             fields: List { start, len },
         })
     }
@@ -6105,7 +6110,7 @@ fn encode_adt_head_input(out: &mut RecordBytes<'_>, adt: &AdtHeadInput<'_>) -> R
             tc::CtorKind::Tuple => 1u8,
             tc::CtorKind::Unit => 2u8,
         };
-        out.extend_from_slice(&[c, 0, 0, 0]);
+        out.extend_from_slice(&[c, u8::from(v.is_cold), 0, 0]);
         out.extend_from_slice(&v.fields.start.to_le_bytes());
         out.extend_from_slice(&v.fields.len.to_le_bytes());
     }
@@ -6358,7 +6363,10 @@ fn decode_adt_head_view<'m>(bytes: &'m [u8]) -> Result<(AdtHeadView<'m>, &'m [u8
     let (ty_lists_raw, tail) = r4.split_at_checked(lbytes).ok_or_else(|| E::Short { what: "AdtHeadView ty lists", at: 68 + vbytes + fbytes + dbytes + nbytes })?;
     for i in 0..vc {
         let row = &variants_raw[i * 36..(i + 1) * 36];
-        if row[24] > 2 || row[25] != 0 || row[26] != 0 || row[27] != 0 {
+        if row[25] > 1 {
+            return Err(E::Byte { what: "AdtHeadView variant cold marker", byte: row[25] });
+        }
+        if row[24] > 2 || row[26] != 0 || row[27] != 0 {
             return Err(E::Byte { what: "AdtHeadView variant ctor/padding", byte: row[24] });
         }
     }
@@ -6785,6 +6793,35 @@ mod region_tests {
         old[4..8].copy_from_slice(&34u32.to_le_bytes());
         let err34 = decode(&old, None, &tys_empty(), a()).err().expect("version 34 must be rejected");
         assert_eq!(form_of(&err34), Some(34));
+    }
+
+    #[test]
+    fn extended_adt_preserves_and_validates_variant_cold_markers() {
+        let cold = tc::Variant {
+            key: ItemKey(71),
+            name: Name::of("Slow"),
+            ctor: tc::CtorKind::Unit,
+            is_cold: true,
+            fields: List { start: 0, len: 0 },
+        };
+        let hot = tc::Variant { key: ItemKey(72), name: Name::of("Fast"), is_cold: false, ..cold };
+        let mut bytes = RecordBytes::new_in(a());
+        encode_adt_head_input(&mut bytes, &AdtHeadInput {
+            kind: tc::AdtKind::Enum,
+            generics: 0,
+            repr: ReprAttrs::RUST,
+            valid: blaze_build::layout::ValidRange::default(),
+            variants: &[cold, hot],
+            fields: &[],
+            discrs: &[0, 1],
+            tys: tys_empty().view(),
+        }).unwrap();
+        let (view, rest) = decode_adt_head_view(&bytes).unwrap();
+        assert!(rest.is_empty());
+        assert_eq!(view.variant_at(0), Some(cold));
+        assert_eq!(view.variant_at(1), Some(hot));
+        bytes[68 + 25] = 2;
+        assert!(matches!(decode_adt_head_view(&bytes), Err(HeadRecordError::Byte { byte: 2, .. })));
     }
 
     /// Extended `BZHV` head records expose `FnHead::{effects, linear_type_params, consumes_params,

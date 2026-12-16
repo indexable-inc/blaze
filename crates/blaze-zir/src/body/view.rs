@@ -750,6 +750,17 @@ impl<'b> ZirBodyView<'b> {
         Attr::decode(n, self.lens)
     }
 
+    /// Whether this variant carries a bare `#[cold]` marker.
+    pub fn variant_is_cold(&self, variant: Variant) -> Result<bool, TextAt> {
+        for &node in self.rows(variant.attrs)? {
+            let attr = self.attr(node)?;
+            if attr.meta == AttrMeta::Path && self.text_at(attr.path)?.trim() == "cold" {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub fn macro_call(&self, n: Node) -> Result<MacroCall, BadRow> {
         MacroCall::decode(n, self.lens)
     }

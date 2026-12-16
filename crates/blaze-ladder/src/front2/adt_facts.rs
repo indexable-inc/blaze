@@ -257,15 +257,62 @@ impl<'s, 'a> AdtFactsInput<'s, 'a> {
         }
     }
 
+    /// Both declaration assertions and borrow checking read the same field columns.
+    pub(super) fn head_fields(
+        &mut self, key: tc::ItemKey, row: &super::heads::AdtRow, tys: tc::PTys<'_>,
+        arity: &impl Arity, reader: &'s impl tc::region_facts::RegionFacts,
+    ) -> &[LaidNode] {
+        let start = self.laid.len();
+        for (vi, v) in row.variants.iter().enumerate() {
+            for (j, f) in row.fields.get(v.fields.range()).unwrap_or(&[]).iter().enumerate() {
+                let col = match reader.field(key, vi as u32, j as u32) {
+                    Ok(c) if c.ty() == f.ty => Ok(c.as_slice()),
+                    Ok(_) => Err(tc::region_facts::RegionsUnread { item: key, why: tc::region_facts::UnreadWhy::Refused { what: "a field's region column is laid over another type than the field's" } }),
+                    Err(u) => Err(u),
+                };
+                self.field(tys, arity, f.ty, col);
+            }
+        }
+        &self.laid[start..]
+    }
+
     /// The facts of every ADT given.
-    pub fn solve(self) -> AdtFactsTable<'a> {
+    pub fn solve(mut self) -> AdtFactsTable<'a> {
+        self.solve_asserted()
+    }
+
+    /// Retain the laid fields for a diagnostic if a covariance assertion fails.
+    pub(super) fn solve_asserted(&mut self) -> AdtFactsTable<'a> {
         let alloc = self.alloc;
         with alloc = alloc {
             self.solve_inner()
         }
     }
 
-    fn solve_inner(mut self) -> AdtFactsTable<'a> using alloc: Alloc<'a> {
+    /// Replay only the failing ADT against the settled variances. The first
+    /// prefix that rules out covariance ends at a witnessing field, even if
+    /// later fields meet contravariance down to invariance.
+    pub(super) fn offending_field(&self, table: &AdtFactsTable<'a>, key: u128, slot: usize) -> Option<usize> {
+        let at = self.rows.binary_search_by_key(&key, |row| row.key).ok()?;
+        let row = &self.rows[at];
+        let fields = self.fields.as_slice().get(row.fields.0 as usize..row.fields.1 as usize)?;
+        let look = Look { rows: &self.rows, table };
+        with alloc = self.alloc {
+            let mut ctx = guard(Vec::new(), self.alloc);
+            let mut out = guard(Vec::new(), self.alloc);
+            out.0.resize(table.variances(key)?.len(), Solving::Bi);
+            for (index, field) in fields.iter().enumerate() {
+                let laid = self.laid.as_slice().get(field.laid.0 as usize..field.laid.1 as usize)?;
+                constrain_field(laid, field.col, row.lifetimes, row.generics, &look, &mut ctx.0, &mut out.0).ok()?;
+                if matches!(*out.0.as_slice().get(slot)?, Solving::In | Solving::Contra) {
+                    return Some(index);
+                }
+            }
+        }
+        None
+    }
+
+    fn solve_inner(&mut self) -> AdtFactsTable<'a> using alloc: Alloc<'a> {
         self.rows.sort_unstable_by_key(|r| r.key);
         let mut kept = 0;
         for read in 0..self.rows.len() {

@@ -918,6 +918,7 @@ fn adt_answer(adt: Option<Adt<'_>>, scratch: Alloc<'_>) -> Result<ContentId, Sto
             w.part(&(ByHash(adt.kind), adt.generics));
             w.seq_with(adt.variants, |w, v| {
                 w.part(&(Item(v.key), NameOf(v.name), ByHash(v.ctor), v.fields.len));
+                w.part(&v.is_cold);
                 Ok::<(), Stop>(())
             })?;
             w.seq_with(adt.fields, |w, field| {

@@ -3767,6 +3767,9 @@ struct FrameLowering<'n> {
     /// The names module for a top-level item, the member's library key for a member.
     scope: LibKey,
     low: ZirBody<'static, 'n>,
+    // A marked head can participate in recursive variance constraints before
+    // it is eligible for publication. Keep it on its resumable frame.
+    pending_adt: Option<Box<AdtRow>>,
 }
 
 fn cycle(stack: &[HeadFrame<'_>]) -> Vec<LibKey, Global> {
@@ -5424,10 +5427,10 @@ impl<'n> Store<'n> {
         let mut pending = guard(blaze_hash::cap::Set::new(), work);
         for _ in 0..MOST_STEPS {
             self.more_needs.clear();
-            let Some(frame) = stack.last_mut() else { return Ok(()) };
+            let Some((frame, parents)) = stack.as_mut_slice().split_last_mut() else { return Ok(()) };
             let top = frame.want;
             let stepped = super::tables::cost::Cost::step_start(self.cost);
-            let step = self.step(names, keys, top, frame.supers_only, &mut frame.lowered);
+            let step = self.step(names, keys, top, frame.supers_only, &mut frame.lowered, parents);
             super::tables::cost::Cost::step_end(self.cost, stepped, matches!(&step, Ok(Step::Need(_))));
             let step = step?;
             let (need, need_supers) = match step {
@@ -5531,7 +5534,7 @@ impl<'n> Store<'n> {
             }
         };
         let low = self.lower_alloc_here(names, key, text, self.work_alloc())?;
-        Ok(lowered.insert(FrameLowering { detail, text, scope: module, low }))
+        Ok(lowered.insert(FrameLowering { detail, text, scope: module, low, pending_adt: None }))
     }
 
     /// An earlier, cfg-disabled duplicate must neither hit nor evict the parked signature.
@@ -5551,10 +5554,10 @@ impl<'n> Store<'n> {
         if low.view().cfg_out() {
             return Ok(None);
         }
-        Ok(Some(lowered.insert(FrameLowering { detail: member.detail, text: member.text, scope: member.lib, low })))
+        Ok(Some(lowered.insert(FrameLowering { detail: member.detail, text: member.text, scope: member.lib, low, pending_adt: None })))
     }
 
-    fn step<S: NamesSource<'n>>(&mut self, names: S, keys: &mut Keys, want: Want, supers_only: bool, lowered: &mut Option<FrameLowering<'n>>) -> Result<Step, HeadError> {
+    fn step<S: NamesSource<'n>>(&mut self, names: S, keys: &mut Keys, want: Want, supers_only: bool, lowered: &mut Option<FrameLowering<'n>>, parents: &[HeadFrame<'n>]) -> Result<Step, HeadError> {
         let key = want.key();
         let ck = checker_of(key);
         // The one test the world's answers share (front2 by_origin.rs `Store::made`).
@@ -5615,7 +5618,26 @@ impl<'n> Store<'n> {
                 if !self.maps.generics.contains_key(&key) {
                     return Ok(Step::Need(key));
                 }
-                self.adt(names, keys, key, module, &v, detail)
+                let (row, asserted) = match frame.pending_adt.take() {
+                    Some(row) => (*row, true),
+                    None => match self.adt(names, keys, key, module, &v, detail) {
+                        Ok(result) => result,
+                        Err(Why::Need(k)) => return Ok(Step::Need(k)),
+                        Err(why) => return Err(HeadError::item(key, self.named_local(names, keys, ck, why))),
+                    },
+                };
+                if asserted {
+                    let checked = with alloc = self.work_alloc() {
+                        self.check_covariance(names, keys, key, &v, &row, parents)
+                    };
+                    if let Some(need) = checked.map_err(|why| HeadError::item(key, why))? {
+                        frame.pending_adt = Some(Box::new(row));
+                        return Ok(Step::First(Want::Adt(need)));
+                    }
+                }
+                self.adts.insert(ck, row);
+                self.adt_life_from_view(names, keys, key, module, &v);
+                Ok(())
             }
             (Want::Members(_), ItemDetail::Trait) => {
                 if !self.maps.traits.contains_key(&key) {
@@ -7112,8 +7134,127 @@ impl<'n> Store<'n> {
         Ok(())
     }
 
+    /// Resolve active ZIR attributes against the solver's lifetime-first slots.
+    /// A missing nested head goes through the normal dependency stack so frozen
+    /// heads record what the assertion read. Recursive edges use parked rows.
+    fn check_covariance<S: NamesSource<'n>>(
+        &self, names: S, keys: &Keys, key: LibKey, v: &ZirBodyView<'_>,
+        root: &AdtRow, parents: &[HeadFrame<'n>],
+    ) -> Result<Option<LibKey>, Why> using alloc: Alloc<'_> {
+        use super::adt_facts::{AdtFactsInput, MOST_ADTS};
+        use super::adt_variance::{AdtLang, Solving};
+
+        let name = names.name_of(key).unwrap_or("<local ADT>");
+        let mut types = blaze_own::Vec::new_in(alloc);
+        param_names(v, root.lifetimes, &mut types, Consts::Skip)?;
+        let mut lives = guard(CapVec::new(), alloc);
+        for &row in v.rows(v.list(head::GENERICS))? {
+            if let lf::GenericParam::Lifetime { name, .. } = lf::GenericParam::decode(row)? {
+                lives.0.push(v.name_text(name)?.trim_start_matches('\''));
+            }
+        }
+        let mut requested = guard(CapVec::new(), alloc);
+        let attrs = v.list(head::ATTRS);
+        for (i, &node) in v.rows(attrs)?.iter().enumerate() {
+            let attr = v.attr(node)?;
+            if !is_blaze_attr(v.text_at(attr.path)?.trim(), "covariant") {
+                continue;
+            }
+            let site = v.site(v.row_range(attrs.start + i as u32)?)?;
+            let malformed = || Why::Program("expected #[blaze::covariant(T)] or #[blaze::covariant('a, T)] on a struct or enum".into(), site);
+            if attr.meta != lf::AttrMeta::Tokens || root.kind == tc::AdtKind::Union {
+                return Err(malformed());
+            }
+            let list = v.text_at(attr.args)?.trim().strip_prefix('(')
+                .and_then(|s| s.strip_suffix(')')).ok_or_else(malformed)?.trim();
+            for param in list.strip_suffix(',').unwrap_or(list).split(',').map(str::trim) {
+                if param.is_empty() { return Err(malformed()); }
+                let found = if let Some(life) = param.strip_prefix('\'') {
+                    lives.0.iter().position(|&n| n == life)
+                } else {
+                    let ty = Name::of(param.strip_prefix("r#").unwrap_or(param));
+                    types.iter().find(|(n, _)| *n == ty).map(|&(_, i)| i as usize)
+                };
+                let slot = found.ok_or_else(|| Why::Program(
+                    format!("#[blaze::covariant] on `{name}`: unknown type or lifetime parameter `{param}`").into_boxed_str(), site,
+                ))?;
+                requested.0.push((param, slot, site));
+            }
+        }
+        let ck = checker_of(key);
+        let reader = self.regions.reader(alloc);
+        let arity = HeadsArity { heads: &self.maps, opaques: &[], names };
+        let mut input = AdtFactsInput::new_in(alloc);
+        let mut seen = guard(blaze_hash::cap::Set::new(), alloc);
+        let mut todo = guard(CapVec::new(), alloc);
+        seen.0.insert(ck);
+        todo.0.push((ck, key, root));
+        while let Some((owner, lib, row)) = todo.0.pop() {
+            let lang = if is_lang_item(names, lib, "phantom_data") {
+                AdtLang::PhantomData
+            } else if is_lang_item(names, lib, "unsafe_cell") {
+                AdtLang::UnsafeCell
+            } else {
+                AdtLang::Plain
+            };
+            input.adt(owner.0, lang, row.lifetimes, row.generics);
+            if lang != AdtLang::Plain { continue; }
+            for node in input.head_fields(owner, row, self.tys.view(), &arity, &reader) {
+                let PNode::Adt(child, args) = node.node else { continue };
+                if (args.len == 0 && node.own == 0) || !seen.0.insert(child) { continue; }
+                let child_lib = keys.library_in(names, child).ok_or_else(|| Why::Program(
+                    format!("cannot check covariance of `{name}`: missing ADT key {child:?}").into_boxed_str(), requested.0[0].2,
+                ))?;
+                if seen.0.len() > MOST_ADTS {
+                    return Err(Why::Program("covariance dependency limit exceeded".into(), requested.0[0].2));
+                }
+                let nested = super::tables::view::BodyHeadFacts::new(self, names).adt(child).or_else(|| parents.iter()
+                    .find(|f| f.want == Want::Adt(child_lib))
+                    .and_then(|f| f.lowered.as_ref()?.pending_adt.as_deref()));
+                let Some(nested) = nested else { return Ok(Some(child_lib)) };
+                todo.0.push((child, child_lib, nested));
+            }
+        }
+        let table = input.solve_asserted();
+        for &(param, slot, site) in requested.0.iter() {
+            let actual = match table.variances(ck.0).and_then(|slots| slots.get(slot)) {
+                Some(Solving::Co | Solving::Bi) => continue,
+                Some(Solving::In) => "invariant",
+                Some(Solving::Contra) => "contravariant",
+                None => return Err(Why::Program(format!(
+                    "cannot verify covariance of `{name}` in `{param}`: {:?}", table.refused(ck.0).0,
+                ).into_boxed_str(), site)),
+            };
+            let reason = if let Some(index) = input.offending_field(&table, ck.0, slot) {
+                let (vi, variant) = root.variants.iter().enumerate()
+                    .find(|(_, var)| var.fields.range().contains(&index)).ok_or_else(|| Why::Program("missing covariance witness variant".into(), site))?;
+                let fields = v.list(head::FIELDS);
+                let (prefix, rows) = if root.kind == tc::AdtKind::Enum {
+                    let var = lf::Variant::decode(v.rows(fields)?[vi])?;
+                    (format!("{}::", v.name_text(var.name)?), var.fields)
+                } else {
+                    (self::alloc::string::String::new(), fields)
+                };
+                let j = index - variant.fields.start as usize;
+                let field = lf::Field::decode(v.rows(rows)?[j])?;
+                let label = match field.name {
+                    Some(n) => format!("{}", v.name_text(n)?),
+                    None => format!("{j}"),
+                };
+                let ty = v.text_at(v.type_range(field.ty)?)?;
+                format!("field `{prefix}{label}: {ty}` prevents covariance")
+            } else {
+                self::alloc::string::String::from("the language item has fixed variance")
+            };
+            return Err(Why::Program(format!(
+                "`{name}` is {actual} in `{param}`, but #[blaze::covariant] requires covariance: {reason}",
+            ).into_boxed_str(), site));
+        }
+        Ok(None)
+    }
+
     #[expect(clippy::too_many_arguments, reason = "the item's parts, each read once by the caller")]
-    fn adt<S: NamesSource<'n>>(&mut self, names: S, keys: &mut Keys, key: LibKey, module: LibKey, v: &ZirBodyView<'_>, detail: ItemDetail) -> Result<(), Why> {
+    fn adt<S: NamesSource<'n>>(&mut self, names: S, keys: &mut Keys, key: LibKey, module: LibKey, v: &ZirBodyView<'_>, detail: ItemDetail) -> Result<(AdtRow, bool), Why> {
         let ck = checker_of(key);
         adt_syntax(v)?;
         let alloc = self.tys.alloc();
@@ -7136,7 +7277,7 @@ impl<'n> Store<'n> {
             lf::Shape::Tuple => tc::CtorKind::Tuple,
             lf::Shape::Unit => tc::CtorKind::Unit,
         };
-        // Each variant: its key, name, ctor and field rows; a struct's one variant is itself.
+        // Each variant: its key, name, ctor, cold marker and field rows. A struct is its own variant.
         let mut shapes = guard(CapVec::new(), alloc);
         // Each variant's written discriminant (`A = 1`) and the variant's range.
         let mut written = blaze_own::Vec::new_in(alloc);
@@ -7158,7 +7299,7 @@ impl<'n> Store<'n> {
                 let name = name.strip_prefix("r#").unwrap_or(name);
                 let &lk = lib_vs.0.get(name).ok_or_else(|| Why::Program(format!("variant `{name}` is not in the names library").into_boxed_str(), r))?;
                 with alloc = alloc {
-                    shapes.0.push((checker_of(lk), Name::of(name), ctor_of(var.shape), var.fields));
+                    shapes.0.push((checker_of(lk), Name::of(name), ctor_of(var.shape), v.variant_is_cold(var)?, var.fields));
                 }
             }
         } else {
@@ -7170,7 +7311,7 @@ impl<'n> Store<'n> {
             let name = names.name_of(key).unwrap_or("");
             let vk = keys.member(ck, MemberKind::Ctor, "").map_err(|c| Why::Program(format!("{c}").into_boxed_str(), Range::new(0, 0)))?;
             with alloc = alloc {
-                shapes.0.push((vk, Name::of(name), ctor, v.list(head::FIELDS)));
+                shapes.0.push((vk, Name::of(name), ctor, false, v.list(head::FIELDS)));
             }
         }
         let mut variants = blaze_own::Vec::new_in(alloc);
@@ -7182,7 +7323,7 @@ impl<'n> Store<'n> {
         let mut default_heads = guard(CapVec::new(), alloc);
         // Each field where it is written and what it made: the fields' columns (D148).
         let mut field_at = guard(CapVec::new(), alloc);
-        for (vi, &(vk, name, ctor, rows)) in shapes.0.iter().enumerate() {
+        for (vi, &(vk, name, ctor, is_cold, rows)) in shapes.0.iter().enumerate() {
             let start = fields.len() as u32;
             for (j, &n) in v.rows(rows)?.iter().enumerate() {
                 let f = lf::Field::decode(n)?;
@@ -7236,7 +7377,7 @@ impl<'n> Store<'n> {
                     default_heads.0.push((dk, text, ty));
                 }
             }
-            variants.push(tc::Variant { key: vk, name, ctor, fields: List { start, len: fields.len() as u32 - start } });
+            variants.push(tc::Variant { key: vk, name, ctor, is_cold, fields: List { start, len: fields.len() as u32 - start } });
             if ctor == tc::CtorKind::Tuple {
                 let mut inputs = blaze_own::Vec::with_capacity_in(fields.len() - start as usize, alloc);
                 inputs.extend(fields[start as usize..].iter().map(|f| f.ty));
@@ -7364,6 +7505,7 @@ impl<'n> Store<'n> {
         let mut reflect = false;
         let mut soa = false;
         let mut hot_state = false;
+        let mut asserted = false;
         let mut no_auto_mask = 0u8;
         let mut linear = LinearMarks::default();
         let decl = self.adt_declarations.get(&ck).ok_or(Why::Need(key))?;
@@ -7390,6 +7532,7 @@ impl<'n> Store<'n> {
             let attr = blaze_attr(path);
             if let Some(name) = attr {
                 match name {
+                    "covariant" => asserted = true,
                     "args" => args = true,
                     "capability" => capability = true,
                     "handle" => handle = true,
@@ -7434,9 +7577,8 @@ impl<'n> Store<'n> {
         };
         self.auto_copy_pub.insert(ck, auto_pub);
         self.hot_state.insert(ck, hot_state && kind == tc::AdtKind::Struct);
-        self.adts.insert(ck, AdtRow { kind, generics, variants, fields, field_vis, repr, valid, discrs, args, capability, handle, sans_io, coarse_key, pod, zeroable, immovable, reflect, soa, linear, marks: coherence, always_sized, lifetimes, field_regions });
-        self.adt_life_from_view(names, keys, key, module, v);
-        Ok(())
+        let row = AdtRow { kind, generics, variants, fields, field_vis, repr, valid, discrs, args, capability, handle, sans_io, coarse_key, pod, zeroable, immovable, reflect, soa, linear, marks: coherence, always_sized, lifetimes, field_regions };
+        Ok((row, asserted))
     }
 
     /// Current depth of `active_consts` so callers can truncate cleanly on exit.
@@ -9352,6 +9494,68 @@ pub fn p(q: fn(&u8) -> &u8) {}
         assert_eq!(store.file_inferred_output(owner, from, PTy(1)), Some(PTy(1)));
         assert_eq!(store.file_inferred_output(owner, from, PTy(2)), None);
         assert_eq!(store.inferred_outputs.get(&owner), Some(&PTy(1)));
+    }
+
+    #[test]
+    fn covariance_assertions_accept_shared_and_unused_parameters() {
+        let (names, sized, frame) = world_of("
+            #[blaze::covariant('a, T)]
+            pub struct Shared<'a, T> { value: &'a T }
+            #[blaze::covariant(T)]
+            #[blaze::covariant('a, U)]
+            pub enum Maybe<'a, T, U> { None, Some(&'a T) }
+            #[blaze::covariant(T)]
+            pub struct Outer<T> { inner: Inner<T> }
+            #[blaze::covariant(T)]
+            pub struct Inner<T> { next: *const Outer<T>, value: T }
+        ");
+        let mut store = Store::new(sized, frame, a());
+        let mut keys = Keys::new_in(a());
+        for name in ["Shared", "Maybe", "Outer"] {
+            store.ensure(names, &mut keys, Want::Adt(item(names, name)))
+                .unwrap_or_else(|err| panic!("{name} should accept covariance: {err:?}"));
+        }
+    }
+
+    #[test]
+    fn covariance_assertions_reject_bad_fields_at_the_definition() {
+        let (names, sized, frame) = world_of("
+            pub trait Index { type Ptr<T>; }
+            #[blaze::covariant(T)]
+            pub struct RawParts<T, I: Index> { len: usize, ptr: I::Ptr<T> }
+            #[blaze::covariant('a, T)]
+            pub struct Unique<'a, T> { first: &'a T, exclusive: &'a mut T }
+            #[blaze::covariant(T)]
+            pub enum Action<T> { Idle, Call { callback: fn(T) } }
+            #[blaze::covariant(T)]
+            #[blaze::covariant('a)]
+            pub struct Borrow<'a, T> { data: T, consume: fn(&'a u8) }
+            #[blaze::covariant(U)]
+            pub struct Typo<T> { value: T }
+            pub struct Mutable<T> { value: *mut T }
+            #[blaze::covariant(T)]
+            pub struct Wrapper<T> { storage: Mutable<T> }
+        ");
+        for (name, details) in [
+            ("RawParts", &["T", "invariant", "ptr"][..]),
+            ("Unique", &["T", "invariant", "exclusive"]),
+            ("Action", &["T", "contravariant", "callback"]),
+            ("Borrow", &["'a", "contravariant", "consume"]),
+            ("Typo", &["U", "unknown"]),
+            ("Wrapper", &["T", "invariant", "storage"]),
+        ] {
+            let mut store = Store::new(sized, frame, a());
+            let mut keys = Keys::new_in(a());
+            let key = item(names, name);
+            let err = store.ensure(names, &mut keys, Want::Adt(key)).expect_err("invalid covariance");
+            let super::HeadError::Item(at, why) = err else { panic!("{name}: {err:?}") };
+            assert_eq!(at, key);
+            let super::Why::Program(message, _) = *why else { panic!("{name}: {why:?}") };
+            assert!(message.contains(name), "{name}: {message}");
+            for &expected in details {
+                assert!(message.contains(expected), "{name}: expected {expected:?} in {message}");
+            }
+        }
     }
 
     #[test]

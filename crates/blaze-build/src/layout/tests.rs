@@ -130,6 +130,7 @@ impl World {
                 key: ItemKey(key.0 * 64 + vi as u128),
                 name: Name(vi as u64),
                 ctor: CtorKind::Tuple,
+                is_cold: false,
                 fields: List { start, len: fs.len() as u32 },
             });
         }

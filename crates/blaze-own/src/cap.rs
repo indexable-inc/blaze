@@ -614,6 +614,7 @@ const _: () = {
 /// - [`SmallVec<T>`] (`I = u16`, 12 B).
 #[blaze::linear]
 #[blaze::holds]
+#[blaze::covariant(T)]
 pub struct VecIdx<T, I: LenIdx> {
     raw: RawParts<T, I>,
 }
@@ -1450,6 +1451,7 @@ impl<I: LenIdx> DerefMut for StringIdx<I> {
 /// Single owned heap/arena value with **zero stored allocator** (`size_of::<Box<T>>() == size_of::<usize>()`).
 #[blaze::linear]
 #[blaze::holds]
+#[blaze::covariant(T)]
 pub struct Box<T> {
     ptr: NonNull<T>,
     _owns: PhantomData<T>,
