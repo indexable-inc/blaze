@@ -1,0 +1,54 @@
+{
+  "crate": "blaze-site-gen",
+  "status": "clean",
+  "wave": 1,
+  "last_pr": 3894,
+  "fixed": [
+    {
+      "pr": 3894,
+      "lane": "H50",
+      "severity": "P1",
+      "summary": "Reject invalid --wasm overrides and publish exact hashed bytes",
+      "mechanism": "Required explicit --wasm overrides to be readable and nonempty, propagated non-NotFound filesystem errors on optional reads, and published the exact hashed wasm bytes after static copy.",
+      "files": [
+        "crates/blaze-site-gen/src/main.rs"
+      ]
+    },
+    {
+      "pr": 3894,
+      "lane": "H50",
+      "severity": "P1",
+      "summary": "Sanitize link URLs, bound inline-markup recursion, eliminate quadratic delimiter rescans, and harden JSON/XML/SVG output",
+      "mechanism": "Added crate-local href.rs URL sanitizer, enforced MAX_INLINE_DEPTH=32 and cached failed closing-delimiter scans in render_inline, tightened JSON/XML escaping and SVG isolation while preserving custom sizing, and eliminated Stage-0 wildcards.",
+      "files": [
+        "crates/blaze-site-gen/src/css/home.rs",
+        "crates/blaze-site-gen/src/href.rs",
+        "crates/blaze-site-gen/src/html.rs",
+        "crates/blaze-site-gen/src/lib.rs",
+        "crates/blaze-site-gen/src/pages/docs.rs",
+        "crates/blaze-site-gen/src/pages/home.rs",
+        "crates/blaze-site-gen/src/pages/mod.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P2",
+      "summary": "Malformed UTF-8 optional asset fallbacks and discarded ECS lookup errors remain in CLI/page assembly",
+      "files": [
+        "crates/blaze-site-gen/src/main.rs",
+        "crates/blaze-site-gen/src/pages/mod.rs"
+      ],
+      "blocked_by": null
+    }
+  ],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Clean split between sans-IO library core and thin bstd::fs CLI driver in main.rs."
+  },
+  "conclusions": [
+    "Deterministic page declaration order and UTF-8-safe syntax highlighter advancement verified (#3894).",
+    "Preserves #![no_std] library core, #![forbid(unsafe_code)], explicit allocators, and Stage-0 compatibility (#3894)."
+  ]
+}

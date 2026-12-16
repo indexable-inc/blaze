@@ -1,0 +1,55 @@
+{
+  "crate": "blaze-site",
+  "status": "clean",
+  "wave": 1,
+  "last_pr": 3894,
+  "fixed": [
+    {
+      "pr": 3894,
+      "lane": "H50",
+      "severity": "P1",
+      "summary": "Filter dangerous URL schemes in HTML projection and navigation and replace finite-enum wildcards",
+      "mechanism": "Added crate-local href.rs safe_href sanitizer rejecting javascript:/vbscript:/data: schemes, wired it into HTML/navigation sinks, removed prohibited lint allowances, and replaced finite-enum wildcards with exhaustive matches.",
+      "files": [
+        "crates/blaze-site/src/href.rs",
+        "crates/blaze-site/src/html.rs",
+        "crates/blaze-site/src/lib.rs",
+        "crates/blaze-site/src/og.rs",
+        "crates/blaze-site/src/site.rs"
+      ]
+    },
+    {
+      "pr": 3894,
+      "lane": "H50",
+      "severity": "P1",
+      "summary": "Bound floating-point line balancing, validate command-part IDs, and reject cyclic item graphs",
+      "mechanism": "Required strict midpoint progress during line balancing, checked command-part IDs against declared part counts before growing storage, and added iterative item-graph cycle validation before ECS mount and layout.",
+      "files": [
+        "crates/blaze-site/src/layout.rs",
+        "crates/blaze-site/src/model.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P2",
+      "summary": "Quadratic search/selection sorting, incomplete Unicode lowercase expansion, and discarded OG allocation errors remain",
+      "files": [
+        "crates/blaze-site/src/site.rs",
+        "crates/blaze-site/src/og.rs"
+      ],
+      "blocked_by": null
+    }
+  ],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [
+      "Interaction handling in site.rs"
+    ],
+    "notes": "Appropriate sans-IO site model/layout/projection crate boundary."
+  },
+  "conclusions": [
+    "Preserves #![no_std], #![forbid(unsafe_code)], explicit allocators, public APIs, and Stage-0 compatibility (#3894).",
+    "Termination, cycle rejection, index bounds, and URL scheme filtering verified by static diff review (#3894)."
+  ]
+}

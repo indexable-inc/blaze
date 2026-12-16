@@ -1,0 +1,37 @@
+{
+  "crate": "blaze-sysmon",
+  "status": "clean",
+  "wave": 1,
+  "last_pr": 3894,
+  "fixed": [
+    {
+      "pr": 3894,
+      "lane": "H50",
+      "severity": "P1",
+      "summary": "Invalidate baselines on PID reuse or duplicate PIDs and isolate per-direction disk counter resets",
+      "mechanism": "Invalidated prior process baselines when known start times differ or duplicate PIDs appear, computed independent saturating read/write disk deltas aggregated in u128, and removed Stage-0 let-chains and finite-enum wildcards.",
+      "files": [
+        "crates/blaze-sysmon/src/lib.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P2",
+      "summary": "PID reuse remains indistinguishable when start times are unknown or collide within 1-second OS resolution",
+      "files": [
+        "crates/blaze-sysmon/src/lib.rs"
+      ],
+      "blocked_by": null
+    }
+  ],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Appropriate sans-IO state-machine boundary; internal folder-attribution and tree-rendering submodules could be split later without splitting the crate."
+  },
+  "conclusions": [
+    "Zero-capacity history rings, elapsed-time zero guards, UTF-8 slicing boundaries, indexed PID lookups, and iterative tree traversal verified clean (#3894).",
+    "Preserves #![no_std], #![forbid(unsafe_code)], #![blaze::sans_io], explicit allocators, and Stage-0 compatibility (#3894)."
+  ]
+}

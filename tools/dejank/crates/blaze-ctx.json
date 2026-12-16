@@ -1,0 +1,56 @@
+{
+  "crate": "blaze-ctx",
+  "status": "clean",
+  "wave": 1,
+  "last_pr": 3894,
+  "fixed": [
+    {
+      "pr": 3894,
+      "lane": "H50",
+      "severity": "P1",
+      "summary": "Fix Markdown UTF-8 indexing panic, quadratic workspace exclusions, unbounded cache reservations, and embedding dimension poisoning",
+      "mechanism": "Advanced Markdown crates/ suffix scanning only across validated ASCII bytes, replaced quadratic exclusion scans with an ordered membership set, bounded initial cache reservations, and validated embedding dimensions before mutating state or allocating.",
+      "files": [
+        "crates/blaze-ctx/src/embed.rs",
+        "crates/blaze-ctx/src/tree.rs"
+      ]
+    },
+    {
+      "pr": 3894,
+      "lane": "H50",
+      "severity": "P1",
+      "summary": "Enforce finite ranking scores, overflow-safe budget/rounding math, and Stage-0 syntax compliance",
+      "mechanism": "Filtered nonfinite fused/graph scores, preserved large finite scores during decimal rounding, used overflow-safe KB budget arithmetic and accurate rendered-token accounting, fixed vacuous budget test assertion, and removed Stage-0 let-chains and finite-enum wildcards.",
+      "files": [
+        "crates/blaze-ctx/src/bin/blaze-ctx.rs",
+        "crates/blaze-ctx/src/graph.rs",
+        "crates/blaze-ctx/src/math.rs",
+        "crates/blaze-ctx/src/search.rs",
+        "crates/blaze-ctx/src/tests.rs",
+        "crates/blaze-ctx/src/tree.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P2",
+      "summary": "Generic CBOR materialization precedes typed schema validation and path-only entry changes can retain stale cached pointers",
+      "files": [
+        "crates/blaze-ctx/src/tree.rs"
+      ],
+      "blocked_by": null
+    }
+  ],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [
+      "tree.rs cache codec",
+      "tree.rs source parsers"
+    ],
+    "notes": "Appropriate crate boundary; splitting tree.rs internally into codec and parser modules is a low-priority maintenance cleanup."
+  },
+  "conclusions": [
+    "Zero-norm cosine handling, guarded BM25 denominators, bounded 1-hop graph expansion, and deterministic ordered collections verified (#3894).",
+    "Preserves #![no_std], #![forbid(unsafe_code)], #![blaze::sans_io], explicit allocators, and Stage-0 compatibility (#3894)."
+  ]
+}

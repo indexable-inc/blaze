@@ -1,0 +1,70 @@
+{
+  "crate": "blaze-ui",
+  "status": "dirty",
+  "wave": 1,
+  "last_pr": 3894,
+  "fixed": [
+    {
+      "pr": 3894,
+      "lane": "H50",
+      "severity": "P1",
+      "summary": "Prevent slider/layout clamp panics, cyclic dock/ancestor hangs, and quadratic sibling/tab/dirty-set cliffs",
+      "mechanism": "Validated bounds before clamp, validated dock edges and bounded ancestor walks by live_count, and replaced quadratic sorts and deduplication with in-place sorting and ordered sets.",
+      "files": [
+        "crates/blaze-ui/src/components.rs",
+        "crates/blaze-ui/src/dock.rs",
+        "crates/blaze-ui/src/input.rs",
+        "crates/blaze-ui/src/layout.rs",
+        "crates/blaze-ui/src/ui.rs"
+      ]
+    },
+    {
+      "pr": 3894,
+      "lane": "H50",
+      "severity": "P1",
+      "summary": "Fix virtual-list float stalls, overscan overflow, action-ID aliasing/overflow, GPU clip bounds, Slug BZG1 decoding, and unbounded canvas grid loops",
+      "mechanism": "Computed virtual-list endpoints directly, preserved recycled action IDs and rejected overflow, validated GPU clip indices with recovery after failed patches, hardened BZG1 section/offset validation, bounded workbench grid iteration, and removed prohibited lint allowances.",
+      "files": [
+        "crates/blaze-ui/src/draw.rs",
+        "crates/blaze-ui/src/extract.rs",
+        "crates/blaze-ui/src/layout.rs",
+        "crates/blaze-ui/src/slug.rs",
+        "crates/blaze-ui/src/ui.rs",
+        "crates/blaze-ui/src/view.rs",
+        "crates/blaze-ui/src/virtual_list.rs",
+        "crates/blaze-ui/src/workbench.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P1",
+      "summary": "Pre-existing ECS integration mismatch: blaze-ui exposes World<A> and ReactiveGraph<A> while current blaze-ecs declares lifetime-parameterized types",
+      "files": [
+        "crates/blaze-ui/src/ui.rs",
+        "crates/blaze-ui/src/lib.rs"
+      ],
+      "blocked_by": "Cross-crate blaze-ecs API migration across apps/ consumers"
+    },
+    {
+      "severity": "P2",
+      "summary": "Extreme-coordinate f32 precision loss, ignored formatting errors, and nonfinite raw style inputs remain; BZG1 section order should be verified against production font assets",
+      "files": [
+        "crates/blaze-ui/src/layout.rs",
+        "crates/blaze-ui/src/slug.rs"
+      ],
+      "blocked_by": null
+    }
+  ],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [
+      "slug.rs BZG1 font/curve codec if reused outside UI"
+    ],
+    "notes": "Existing relational ECS UI crate boundary is sound; slug.rs is the only optional future extraction candidate."
+  },
+  "conclusions": [
+    "Preserves #![no_std], #![forbid(unsafe_code)], #![blaze::sans_io], explicit allocators, zero as casts, and Stage-0 compatibility (#3894).",
+    "Remains dirty solely due to the pre-existing cross-crate blaze-ecs World<A> vs World<'a> type signature mismatch (#3894)."
+  ]
+}

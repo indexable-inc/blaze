@@ -1,0 +1,50 @@
+{
+  "crate": "blaze-site-wasm",
+  "status": "clean",
+  "wave": 1,
+  "last_pr": 3894,
+  "fixed": [
+    {
+      "pr": 3894,
+      "lane": "H50",
+      "severity": "P1",
+      "summary": "Validate WASM ABI address ranges, alignment, and pointer provenance across allocator and FFI exports",
+      "mechanism": "Added checked host_address page-count/alignment bounds checks, fixed expose_provenance/with_addr provenance in WasmAlloc and exports, and guarded header-offset arithmetic.",
+      "files": [
+        "crates/blaze-site-wasm/src/lib.rs"
+      ]
+    },
+    {
+      "pr": 3894,
+      "lane": "H50",
+      "severity": "P1",
+      "summary": "Sanitize search link URLs, harden JSON decoding, and preserve search index on empty records",
+      "mechanism": "Added crate-local href.rs URL filtering for search results, hardened JSON escape/record parsing, and prevented empty search records from wiping the live index.",
+      "files": [
+        "crates/blaze-site-wasm/src/href.rs",
+        "crates/blaze-site-wasm/src/lib.rs",
+        "crates/blaze-site-wasm/src/state.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P2",
+      "summary": "Clock rollover, zero-length allocation handling, discarded ECS errors, and quadratic substring matching remain",
+      "files": [
+        "crates/blaze-site-wasm/src/lib.rs",
+        "crates/blaze-site-wasm/src/state.rs"
+      ],
+      "blocked_by": null
+    }
+  ],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Appropriate separation between wasm32 C-ABI boundary (lib.rs) and sans-IO client state machine (state.rs)."
+  },
+  "conclusions": [
+    "UTF-8 preview boundaries, exhaustive event matching, deterministic search tie-breaking, and provenance-safe WASM ABI verified statically (#3894).",
+    "Raw handle ownership and liveness across the C ABI remain caller obligations documented in safety comments (#3894)."
+  ]
+}
