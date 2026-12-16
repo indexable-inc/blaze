@@ -12,9 +12,8 @@
 //! it walks the other slots, and the first it finds unread is marked `DESTROY` and left to
 //! finish the free when its reader sets `READ`.
 
-#[allow(blaze::std_use, reason = "the deprecated `SegQueue::new` and `Default` alone (the crate's doc)")]
 use alloc::alloc::Global;
-use core::alloc::Allocator;
+use core::alloc::{Allocator, Layout};
 use core::{cell::UnsafeCell, fmt, marker::PhantomData, mem::MaybeUninit, ptr};
 
 use blaze_own::{
@@ -46,9 +45,6 @@ struct Slot<T> {
 }
 
 impl<T> Slot<T> {
-    const EMPTY: Slot<T> =
-        Slot { value: UnsafeCell::new(MaybeUninit::uninit()), state: AtomicUsize::new(0) };
-
     fn wait_write(&self) {
         SpinWait::until("a value a SegQueue push is writing", || {
             self.state.load(Ordering::Acquire) & WRITE != 0
@@ -64,8 +60,28 @@ struct Block<T, const CAP: usize> {
 impl<T, const CAP: usize> Block<T, CAP> {
     /// A block of empty slots, in `alloc`.
     fn new_in<A: Allocator>(alloc: A) -> Box<Block<T, CAP>, A> {
-        let block = Block { next: AtomicPtr::new(ptr::null_mut()), slots: [Slot::EMPTY; CAP] };
-        Box::new_in(block, alloc)
+        // A caller-selected CAP can put the whole block beyond the stack limit.
+        let layout = Layout::new::<Self>();
+        let block = match alloc.allocate(layout) {
+            Ok(bytes) => bytes.cast::<Self>(),
+            Err(_) => panic!("blaze_queue: allocation refused for SegQueue block {layout:?}"),
+        };
+        // Own the allocation even during initialization. Both atomic constructors
+        // are const, and no payload is initialized or needs dropping here.
+        // SAFETY: MaybeUninit has the block's layout and permits the fresh bytes.
+        let mut storage = unsafe { Box::from_non_null_in(block.cast::<MaybeUninit<Self>>(), alloc) };
+        let raw = MaybeUninit::as_mut_ptr(&mut *storage);
+        // SAFETY: fresh, aligned storage for this exact block. Initialize each
+        // atomic in place without forming a reference to an uninitialized block.
+        // UnsafeCell<MaybeUninit<T>> permits uninitialized payload bytes.
+        unsafe {
+            ptr::addr_of_mut!((*raw).next).write(AtomicPtr::new(ptr::null_mut()));
+            for at in 0..CAP {
+                ptr::addr_of_mut!((*raw).slots[at].state).write(AtomicUsize::new(0));
+            }
+            let (initialized, alloc) = Box::into_raw_with_allocator(storage);
+            Box::from_raw_in(initialized.cast::<Self>(), alloc)
+        }
     }
 
     /// The next block, which the push that filled this one's last slot is installing.
@@ -106,23 +122,25 @@ impl<T, const CAP: usize> Block<T, CAP> {
                 }
             }
         }
-        // SAFETY: as the contract says, and every slot is read: this is the block's one free.
-        let block = unsafe { Box::from_raw_in(this, alloc) };
-        for slot in &block.slots {
-            sync::freed(slot.value.get());
+        for at in 0..CAP {
+            // SAFETY: storage is still live. The plant may have concurrent readers,
+            // so obtain only the address, without claiming exclusive ownership.
+            let cell = unsafe { ptr::addr_of_mut!((*this).slots[at].value) };
+            sync::freed(UnsafeCell::raw_get(cell));
         }
         // The plant's free is the model's alone: the bytes stay, so what the model reports is
         // the read after it, not a crash of the test. (`ask` is always true under `NoPlant`.)
         if !ask {
-            core::mem::forget(block);
             return;
         }
-        drop(block);
+        // SAFETY: every slot has been read and this is the block's one free.
+        drop(unsafe { Box::from_raw_in(this, alloc) });
     }
 }
 
 /// A position: an index and the block it is in.
 struct Position<T, const CAP: usize> {
+    snapshots: crate::Snapshots,
     index: AtomicUsize,
     block: AtomicPtr<Block<T, CAP>>,
 }
@@ -158,14 +176,17 @@ impl<T, const CAP: usize> SegQueue<T, Global, CAP> {
 
 impl<T, A: Allocator, const CAP: usize> SegQueue<T, A, CAP> {
     /// An empty queue whose blocks come from `alloc`. Its first block is allocated by its
-    /// first push.
+    /// first push. Panics if the block cannot contain a slot and a representable sentinel.
     pub const fn new_in(alloc: A) -> SegQueue<T, A, CAP> {
+        assert!(CAP > 0 && CAP < (usize::MAX >> SHIFT), "invalid SegQueue block capacity");
         SegQueue {
             head: Padded(Position {
+                snapshots: crate::Snapshots::new(),
                 index: AtomicUsize::new(0),
                 block: AtomicPtr::new(ptr::null_mut()),
             }),
             tail: Padded(Position {
+                snapshots: crate::Snapshots::new(),
                 index: AtomicUsize::new(0),
                 block: AtomicPtr::new(ptr::null_mut()),
             }),
@@ -179,6 +200,24 @@ impl<T, A: Allocator, const CAP: usize> SegQueue<T, A, CAP> {
 // here asks `A: Clone`, and `Drop` frees the same way.
 impl<T, A: Allocator, const CAP: usize> SegQueue<T, A, CAP> {
     const LAP: usize = CAP + 1;
+    // Only complete blocks fit in the counter. A machine-word wrap in the
+    // middle of a block would give the same slot to two different pushes.
+    const STEPS: usize = ((usize::MAX >> SHIFT) + 1) / Self::LAP * Self::LAP;
+
+    fn advance(index: usize) -> usize {
+        if index >> SHIFT == Self::STEPS - 1 {
+            index & HAS_NEXT
+        } else {
+            index + (1 << SHIFT)
+        }
+    }
+
+    // At a sentinel the last slot is already counted, just as at the
+    // following block's start. Convert both to the same logical position.
+    fn position(index: usize) -> usize {
+        let step = index >> SHIFT;
+        if step == Self::STEPS - 1 { 0 } else { step - step / Self::LAP }
+    }
 
     /// Pushes `value`, allocating a block in the queue's allocator when the last is full.
     ///
@@ -186,26 +225,29 @@ impl<T, A: Allocator, const CAP: usize> SegQueue<T, A, CAP> {
     ///
     /// When the allocator refuses a block (blaze-own's rule for a method without `try_`).
     pub fn push(&self, value: T) {
-        let mut tail = self.tail.index.load(Ordering::Acquire);
-        let mut block = self.tail.block.load(Ordering::Acquire);
         let mut next_block = None;
         loop {
+            let mut pin = self.tail.snapshots.pin();
+            let tail = self.tail.index.load(Ordering::Acquire);
+            let block = self.tail.block.load(Ordering::Acquire);
             let offset = (tail >> SHIFT) % Self::LAP;
             if offset == CAP {
                 // Another push is installing the next block.
+                drop(pin);
                 SpinWait::until("the next block a SegQueue push is installing", || {
                     self.tail.index.load(Ordering::Acquire) != tail
                 });
-                tail = self.tail.index.load(Ordering::Acquire);
-                block = self.tail.block.load(Ordering::Acquire);
                 continue;
             }
             // This push may fill the block: have the next one ready before taking the slot,
             // so the others wait for a store and not an allocation.
             if offset + 1 == CAP && next_block.is_none() {
+                drop(pin);
                 next_block = Some(Block::<T, CAP>::new_in(&self.alloc));
+                continue;
             }
             if block.is_null() {
+                drop(pin);
                 // The first push: install the first block.
                 let (new, _) =
                     Box::into_raw_with_allocator(Block::<T, CAP>::new_in(&self.alloc));
@@ -216,16 +258,16 @@ impl<T, A: Allocator, const CAP: usize> SegQueue<T, A, CAP> {
                     .is_ok()
                 {
                     self.head.block.store(new, Ordering::Release);
-                    block = new;
                 } else {
                     // SAFETY: `new` is this push's, published nowhere: keep it for the next.
                     next_block = Some(unsafe { Box::from_raw_in(new, &self.alloc) });
-                    tail = self.tail.index.load(Ordering::Acquire);
-                    block = self.tail.block.load(Ordering::Acquire);
-                    continue;
                 }
+                continue;
             }
-            let new_tail = tail + (1 << SHIFT);
+            let new_tail = Self::advance(tail);
+            if new_tail >> SHIFT == Self::STEPS - 1 && !pin.try_close() {
+                continue;
+            }
             match self.tail.index.compare_exchange_weak(
                 tail,
                 new_tail,
@@ -238,7 +280,7 @@ impl<T, A: Allocator, const CAP: usize> SegQueue<T, A, CAP> {
                         let (next, _) =
                             Box::into_raw_with_allocator(next_block.take().expect("made above"));
                         self.tail.block.store(next, Ordering::Release);
-                        self.tail.index.store(new_tail.wrapping_add(1 << SHIFT), Ordering::Release);
+                        self.tail.index.store(Self::advance(new_tail), Ordering::SeqCst);
                         // SAFETY: `block` is not freed before its last slot is read, which
                         // is not before the value below is written.
                         unsafe { (*block).next.store(next, Ordering::Release) };
@@ -253,10 +295,7 @@ impl<T, A: Allocator, const CAP: usize> SegQueue<T, A, CAP> {
                     slot.state.fetch_or(WRITE, Ordering::Release);
                     return;
                 }
-                Err(now) => {
-                    tail = now;
-                    block = self.tail.block.load(Ordering::Acquire);
-                }
+                Err(_) => continue,
             }
         }
     }
@@ -267,25 +306,21 @@ impl<T, A: Allocator, const CAP: usize> SegQueue<T, A, CAP> {
 
     /// [`SegQueue::pop`] with a plant (`NoPlant` outside the model tests).
     pub(crate) fn pop_with(&self, plant: impl Planted<QueuePlant>) -> Option<T> {
-        let mut head = self.head.index.load(Ordering::Acquire);
-        let mut block = self.head.block.load(Ordering::Acquire);
         loop {
+            let mut pin = self.head.snapshots.pin();
+            let head = self.head.index.load(Ordering::Acquire);
+            let block = self.head.block.load(Ordering::Acquire);
             let offset = (head >> SHIFT) % Self::LAP;
-            if offset == CAP {
-                // The pop of the block's last slot is moving the head to the next.
-                SpinWait::until("the next block a SegQueue pop is moving to", || {
-                    self.head.index.load(Ordering::Acquire) != head
-                });
-                head = self.head.index.load(Ordering::Acquire);
-                block = self.head.block.load(Ordering::Acquire);
-                continue;
-            }
-            let mut new_head = head + (1 << SHIFT);
+            // A block switch holds the admission gate across both stores.
+            let mut new_head = Self::advance(head);
             if new_head & HAS_NEXT == 0 {
                 atomic::fence(Ordering::SeqCst);
                 let tail = self.tail.index.load(Ordering::Relaxed);
                 if head >> SHIFT == tail >> SHIFT {
-                    return None;
+                    if self.head.index.load(Ordering::SeqCst) == head {
+                        return None;
+                    }
+                    continue;
                 }
                 // Head and tail in different blocks: the head's is not the last.
                 if (head >> SHIFT) / Self::LAP != (tail >> SHIFT) / Self::LAP {
@@ -294,13 +329,26 @@ impl<T, A: Allocator, const CAP: usize> SegQueue<T, A, CAP> {
             }
             if block.is_null() {
                 // The first push has taken the tail but not yet published its block.
+                drop(pin);
                 SpinWait::until("the first block of a SegQueue", || {
                     !self.head.block.load(Ordering::Acquire).is_null()
                 });
-                head = self.head.index.load(Ordering::Acquire);
-                block = self.head.block.load(Ordering::Acquire);
                 continue;
             }
+            // Wait before claiming anything: a timeout must leave the item
+            // reachable and the head outside the transition sentinel.
+            // SAFETY: retiring this block requires draining all head snapshots.
+            let slot = unsafe { &(*block).slots[offset] };
+            slot.wait_write();
+            let next = if offset + 1 == CAP {
+                if !pin.try_close() {
+                    continue;
+                }
+                // SAFETY: still pinned. WRITE follows publication of this link.
+                unsafe { (*block).wait_next() }
+            } else {
+                ptr::null_mut()
+            };
             match self.head.index.compare_exchange_weak(
                 head,
                 new_head,
@@ -309,22 +357,18 @@ impl<T, A: Allocator, const CAP: usize> SegQueue<T, A, CAP> {
             ) {
                 Ok(_) => {
                     if offset + 1 == CAP {
-                        // SAFETY: `block` is freed only below, by this pop or a later reader
-                        // of it.
-                        let next = unsafe { (*block).wait_next() };
-                        let mut next_index = (new_head & !HAS_NEXT).wrapping_add(1 << SHIFT);
+                        let mut next_index = Self::advance(new_head & !HAS_NEXT);
                         // SAFETY: `next` is the head's block from here: freed only after its
                         // own last slot is read, which is after this.
                         if !unsafe { (*next).next.load(Ordering::Relaxed) }.is_null() {
                             next_index |= HAS_NEXT;
                         }
                         self.head.block.store(next, Ordering::Release);
-                        self.head.index.store(next_index, Ordering::Release);
+                        self.head.index.store(next_index, Ordering::SeqCst);
                     }
+                    drop(pin);
                     // SAFETY: the head's step at `offset` of `block` is this pop's: no other
                     // pop takes the slot, and the block is freed only once it is read.
-                    let slot = unsafe { &(*block).slots[offset] };
-                    slot.wait_write();
                     let at = slot.value.get();
                     sync::read(at);
                     // SAFETY: `WRITE` (acquired above) says the push wrote it.
@@ -339,10 +383,7 @@ impl<T, A: Allocator, const CAP: usize> SegQueue<T, A, CAP> {
                     }
                     return Some(value);
                 }
-                Err(now) => {
-                    head = now;
-                    block = self.head.block.load(Ordering::Acquire);
-                }
+                Err(_) => continue,
             }
         }
     }
@@ -351,37 +392,27 @@ impl<T, A: Allocator, const CAP: usize> SegQueue<T, A, CAP> {
     #[inline]
     #[blaze::max_complexity(O(1))]
     pub fn is_empty(&self) -> bool {
+        let _pin = self.head.snapshots.pin();
         let head = self.head.index.load(Ordering::SeqCst);
         let tail = self.tail.index.load(Ordering::SeqCst);
-        head >> SHIFT == tail >> SHIFT
+        Self::position(head) == Self::position(tail) && self.head.index.load(Ordering::SeqCst) == head
     }
 
     /// The values in it at one moment: a tail read twice the same around a head.
     pub fn len(&self) -> usize {
         let mut spin = SpinWait::new();
         loop {
-            let mut tail = self.tail.index.load(Ordering::SeqCst);
-            let mut head = self.head.index.load(Ordering::SeqCst);
+            let pin = self.tail.snapshots.pin();
+            let tail = self.tail.index.load(Ordering::SeqCst);
+            let head = self.head.index.load(Ordering::SeqCst);
             if self.tail.index.load(Ordering::SeqCst) == tail {
-                tail &= !((1 << SHIFT) - 1);
-                head &= !((1 << SHIFT) - 1);
-                // A step at a lap's end is the next lap's start.
-                if (tail >> SHIFT) % Self::LAP == Self::LAP - 1 {
-                    tail = tail.wrapping_add(1 << SHIFT);
-                }
-                if (head >> SHIFT) % Self::LAP == Self::LAP - 1 {
-                    head = head.wrapping_add(1 << SHIFT);
-                }
-                // Both from the head's block, so the counts fit.
-                let lap = (head >> SHIFT) / Self::LAP;
-                tail = tail.wrapping_sub((lap * Self::LAP) << SHIFT);
-                head = head.wrapping_sub((lap * Self::LAP) << SHIFT);
-                tail >>= SHIFT;
-                head >>= SHIFT;
-                // Each lap's last step holds nothing.
-                return tail - head - tail / Self::LAP;
+                let first = Self::position(head);
+                let last = Self::position(tail);
+                let period = Self::STEPS / Self::LAP * CAP;
+                return if first <= last { last - first } else { period - first + last };
             }
             // The tail moved between the two looks: back off before the next.
+            drop(pin);
             spin.relax();
         }
     }
@@ -401,42 +432,46 @@ impl<T, A: Allocator, const CAP: usize> Drop for SegQueue<T, A, CAP> {
         // only the linked blocks (O(N / CAP)) instead of stepping every slot individually.
         #[cfg(not(blaze_check))]
         if !core::mem::needs_drop::<T>() {
-            while !block.is_null() {
-                // SAFETY: `&mut self`: no push or pop is under way, so every block from `head`
-                // through `next` is owned exclusively by this queue and allocated through
-                // `&self.alloc`.
-                let next = unsafe { (*block).next.load(Ordering::Relaxed) };
-                // SAFETY: as above.
-                drop(unsafe { Box::from_raw_in(block, &self.alloc) });
-                block = next;
-            }
+            crate::drain_on_unwind(|| {
+                while !block.is_null() {
+                    let old = block;
+                    // SAFETY: exclusive access to the linked blocks through `&mut self`.
+                    block = unsafe { (*old).next.load(Ordering::Relaxed) };
+                    // SAFETY: this block was allocated through `&self.alloc` and is unlinked.
+                    drop(unsafe { Box::from_raw_in(old, &self.alloc) });
+                }
+            });
             return;
         }
         let mut head = self.head.index.load(Ordering::Relaxed) & !((1 << SHIFT) - 1);
         let tail = self.tail.index.load(Ordering::Relaxed) & !((1 << SHIFT) - 1);
         // `&mut self`: no push or pop is under way, so every slot from the head to the tail
         // holds a written value, and every block from the head's on is this queue's alone.
-        while head != tail {
-            let offset = (head >> SHIFT) % Self::LAP;
-            if offset < CAP {
-                // SAFETY: as above.
-                let at = unsafe { (*block).slots[offset].value.get() };
-                sync::read(at);
-                // SAFETY: as above.
-                unsafe { (*at).assume_init_drop() };
-            } else {
-                // SAFETY: as above.
-                let next = unsafe { (*block).next.load(Ordering::Relaxed) };
-                // SAFETY: as above; the block was made through `&self.alloc`.
-                drop(unsafe { Box::from_raw_in(block, &self.alloc) });
-                block = next;
+        crate::drain_on_unwind(|| {
+            while head != tail {
+                let offset = (head >> SHIFT) % Self::LAP;
+                // Advance before running a destructor so unwinding resumes at the next slot.
+                head = Self::advance(head);
+                if offset < CAP {
+                    // SAFETY: as above.
+                    let at = unsafe { (*block).slots[offset].value.get() };
+                    sync::read(at);
+                    // SAFETY: as above.
+                    unsafe { (*at).assume_init_drop() };
+                } else {
+                    let old = block;
+                    // SAFETY: as above.
+                    block = unsafe { (*old).next.load(Ordering::Relaxed) };
+                    // SAFETY: as above; the block was made through `&self.alloc`.
+                    drop(unsafe { Box::from_raw_in(old, &self.alloc) });
+                }
             }
-            head = head.wrapping_add(1 << SHIFT);
-        }
-        if !block.is_null() {
-            // SAFETY: as above.
-            drop(unsafe { Box::from_raw_in(block, &self.alloc) });
-        }
+            if !block.is_null() {
+                let last = core::mem::replace(&mut block, ptr::null_mut());
+                // SAFETY: as above.
+                drop(unsafe { Box::from_raw_in(last, &self.alloc) });
+            }
+        });
     }
 }
 
@@ -477,4 +512,62 @@ impl<T, A: Allocator, const CAP: usize> fmt::Debug for IntoIter<T, A, CAP> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_tuple("IntoIter").field(&self.0).finish()
     }
+}
+
+#[cfg(all(test, not(blaze_check)))]
+#[test]
+fn non_power_of_two_lap_wraps_only_between_blocks() {
+    let queue = SegQueue::<usize, _, 2>::new_in(blaze_own::testing::heap().shared());
+    let steps = ((usize::MAX >> SHIFT) + 1) / 3 * 3;
+    let start = (steps - 3) << SHIFT;
+    queue.head.index.store(start, Ordering::Relaxed);
+    queue.tail.index.store(start, Ordering::Relaxed);
+    for value in 0..5 {
+        queue.push(value);
+        assert_eq!(queue.len(), value + 1);
+    }
+    for value in 0..5 {
+        assert_eq!(queue.pop(), Some(value));
+        assert_eq!(queue.len(), 4 - value);
+    }
+    assert!(queue.is_empty());
+}
+
+#[cfg(all(test, blaze_check))]
+#[test]
+fn model_competing_pushes_and_pops_at_rollover() {
+    use blaze_check::{model, sync::Arc, thread};
+    model(|| {
+        let queue = Arc::new(SegQueue::<u32, _, 2>::new_in(blaze_own::testing::heap().shared()));
+        let steps = ((usize::MAX >> SHIFT) + 1) / 3 * 3;
+        let start = (steps - 3) << SHIFT;
+        queue.head.index.store(start, Ordering::Relaxed);
+        queue.tail.index.store(start, Ordering::Relaxed);
+        queue.push(0);
+        let other = queue.clone();
+        let worker = thread::spawn(move || {
+            other.push(1);
+            other.pop()
+        });
+        queue.push(2);
+        let mut got = [queue.pop(), worker.join().unwrap(), queue.pop()];
+        got.sort_unstable();
+        assert_eq!(got, [Some(0), Some(1), Some(2)]);
+        assert!(queue.is_empty());
+    });
+}
+
+#[cfg(all(test, not(blaze_check)))]
+#[test]
+#[should_panic(expected = "invalid SegQueue block capacity")]
+fn zero_capacity_has_no_writable_slot() {
+    let _queue = SegQueue::<(), _, 0>::new_in(blaze_own::testing::heap().shared());
+}
+
+#[cfg(all(test, not(blaze_check)))]
+#[test]
+fn large_blocks_are_initialized_in_the_allocator() {
+    let queue = SegQueue::<u64, _, 262144>::new_in(blaze_own::testing::heap().shared());
+    queue.push(42);
+    assert_eq!(queue.pop(), Some(42));
 }

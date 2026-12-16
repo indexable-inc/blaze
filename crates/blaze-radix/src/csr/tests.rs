@@ -174,6 +174,75 @@ fn a_second_walk_with_other_rows_panics() {
 }
 
 #[test]
+fn unwind_drops_only_placed_items_and_resets_the_columns() {
+    struct Item<'a>(&'a Cell<usize>);
+
+    impl Drop for Item<'_> {
+        fn drop(&mut self) {
+            self.0.set(self.0.get() + 1);
+        }
+    }
+
+    let drops = Cell::new(0usize);
+    let calls = Cell::new(0usize);
+    let mut csr = Csr::new_in(Global);
+    let mut cursors = Vec::new();
+    let pairs = [2u32, 0, 0, 2].into_iter().map(|row| {
+        calls.set(calls.get() + 1);
+        assert_ne!(calls.get(), 7, "panic after two noncontiguous writes");
+        (row, Item(&drops))
+    });
+    let caught = catch_unwind(AssertUnwindSafe(|| csr.rebuild(3, pairs, &mut cursors)));
+    assert!(caught.is_err());
+    assert_eq!(drops.get(), 6);
+    assert_eq!((csr.rows(), csr.len()), (0, 0));
+    drop(csr);
+    assert_eq!(drops.get(), 6);
+}
+
+#[test]
+fn failed_count_preserves_the_previous_rows() {
+    let mut csr = build(2, [(1, 5u32)]);
+    let caught = catch_unwind(AssertUnwindSafe(|| {
+        csr.rebuild(1, [(0, 7), (1, 9)], &mut Vec::new());
+    }));
+    assert!(caught.is_err());
+    assert_eq!(csr.row(1), [5]);
+}
+
+#[test]
+#[should_panic(expected = "CSR row count overflow")]
+fn rejects_overflowing_boundary_count_before_allocating() {
+    let mut csr = Csr::<(), Global>::new_in(Global);
+    csr.rebuild(usize::MAX, std::iter::empty(), &mut Vec::new());
+}
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn a_full_u32_graph_still_visits_targets() {
+    assert_eq!(targets(u32::MAX as usize + 1).next(), Some(0));
+}
+
+#[test]
+fn dedup_keeps_unread_items_in_their_rows_on_panic() {
+    #[derive(Clone, Copy)]
+    struct Item(u32);
+
+    impl PartialEq for Item {
+        fn eq(&self, other: &Self) -> bool {
+            assert_ne!(self.0, 3, "comparison failed");
+            self.0 == other.0
+        }
+    }
+
+    let mut csr = build(4, [(0, Item(1)), (0, Item(1)), (1, Item(2)), (1, Item(3)), (3, Item(4))]);
+    let caught = catch_unwind(AssertUnwindSafe(|| csr.dedup_rows()));
+    assert!(caught.is_err());
+    assert_eq!(csr.starts(), &[0, 1, 3, 3, 4]);
+    assert!(csr.items().iter().map(|item| item.0).eq([1, 2, 3, 4]));
+}
+
+#[test]
 fn dedup_keeps_each_rows_first_of_a_run() {
     let mut csr = build(3, [(0, 1u32), (0, 1), (0, 2), (2, 2), (2, 2), (0, 1)]);
     csr.dedup_rows();

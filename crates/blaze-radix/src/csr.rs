@@ -153,21 +153,47 @@ impl<T, A: Allocator> Csr<T, A> {
         T: PartialEq,
     {
         let rows = self.rows();
-        let mut write = 0usize;
+        let mut compact = Compact { csr: self, read: 0, write: 0, next: 0 };
         for row in 0..rows {
-            let (start, end) = (self.starts[row] as usize, self.starts[row + 1] as usize);
-            self.starts[row] = write as u32;
-            for read in start..end {
-                if read == start || self.items[read] != self.items[write - 1] {
-                    self.items.swap(write, read);
-                    write += 1;
+            compact.next = row + 1;
+            let end = compact.csr.starts[compact.next] as usize;
+            compact.csr.starts[row] = compact.write as u32;
+            let start = compact.read;
+            let items = &mut compact.csr.items;
+            while compact.read < end {
+                if compact.read == start || items[compact.read] != items[compact.write - 1] {
+                    items.swap(compact.write, compact.read);
+                    compact.write += 1;
                 }
+                compact.read += 1;
             }
         }
-        if rows > 0 {
-            self.starts[rows] = write as u32;
+    }
+}
+
+/// `write..read` holds discarded duplicates. If equality panics, the current item
+/// still belongs to the unread suffix, along with every following row.
+struct Compact<'a, T, A: Allocator> {
+    csr: &'a mut Csr<T, A>,
+    read: usize,
+    write: usize,
+    next: usize,
+}
+
+impl<T, A: Allocator> Drop for Compact<'_, T, A> {
+    fn drop(&mut self) {
+        let removed = self.read - self.write;
+        if removed == 0 {
+            return;
         }
-        self.items.truncate(write);
+        for boundary in &mut self.csr.starts[self.next..] {
+            *boundary -= removed as u32;
+        }
+        let items = &mut self.csr.items;
+        for at in self.read..items.len() {
+            items.swap(at - removed, at);
+        }
+        items.truncate(items.len() - removed);
     }
 }
 
@@ -208,11 +234,16 @@ impl<A: Allocator> Csr<u32, A> {
             cursors,
         );
         let by_target = &*by_target;
-        let sources = (0..nodes as u32).flat_map(move |target| {
+        let sources = targets(nodes).flat_map(move |target| {
             by_target.row(target as usize).iter().map(move |&source| (source, target))
         });
         self.rebuild(nodes, sources, cursors);
     }
+}
+
+// The number of nodes can exceed the largest representable target.
+fn targets(nodes: usize) -> impl Iterator<Item = u32> + Clone {
+    (0..=u32::MAX).take(nodes)
 }
 
 /// The counting sort under [`Csr::rebuild`], into bare columns: `starts` gets `rows + 1`
@@ -231,34 +262,40 @@ pub fn group_into<T, I, S, V, B>(
     I: IntoIterator<Item = (u32, T)>,
     I::IntoIter: Clone,
 {
+    let boundaries = rows.checked_add(1).expect("CSR row count overflow");
     let pairs = pairs.into_iter();
-    starts.clear();
-    starts.reserve_exact(rows + 1);
-    starts.resize(rows + 1, 0);
-    let mut total = 0usize;
+    cursors.clear();
+    cursors.reserve_exact(rows);
+    cursors.resize(rows, 0);
+    let mut total = 0u32;
     for (row, _) in pairs.clone() {
         assert!((row as usize) < rows, "a CSR pair's row {row} is not below its {rows} rows");
-        starts[row as usize + 1] += 1;
-        total += 1;
+        total = total.checked_add(1).expect("a CSR can hold at most 2^32 - 1 items");
+        cursors[row as usize] += 1;
     }
-    assert!(u32::try_from(total).is_ok(), "a CSR of {total} items: at most 2^32 - 1");
-    for at in 1..starts.len() {
-        starts[at] += starts[at - 1];
-    }
-    cursors.clear();
-    cursors.extend_from_slice(&starts[..rows]);
+    let total = total as usize;
+    starts.clear();
     items.clear();
+    starts.reserve_exact(boundaries);
     items.reserve_exact(total);
-    let room = &mut items.spare_capacity_mut()[..total];
+    let mut offset = 0u32;
+    for count in cursors.iter_mut() {
+        starts.push(offset);
+        let size = core::mem::replace(count, offset);
+        offset += size;
+    }
+    starts.push(offset);
+    let pending = Pending { starts, items, cursors };
+    let room = &mut pending.items.spare_capacity_mut()[..total];
     let mut placed = 0usize;
     for (row, item) in pairs {
         let row = row as usize;
-        let at = cursors[row];
-        if at >= starts[row + 1] {
+        let at = pending.cursors[row];
+        if at >= pending.starts[row + 1] {
             changed();
         }
         room[at as usize].write(item);
-        cursors[row] = at + 1;
+        pending.cursors[row] = at + 1;
         placed += 1;
     }
     if placed != total {
@@ -267,7 +304,31 @@ pub fn group_into<T, I, S, V, B>(
     // SAFETY: every write was at a row's cursor, below that row's end, and each cursor only
     // moved up from its row's start, so the writes were at distinct places of `0..total`;
     // `placed == total` of them means every place holds an initialised item.
-    unsafe { items.set_len(total) };
+    unsafe { pending.items.set_len(total) };
+    core::mem::forget(pending);
+}
+
+/// Until the length is published, each row owns just its initialised prefix.
+struct Pending<'a, T, S: Allocator, V: Allocator> {
+    starts: &'a mut Vec<u32, S>,
+    items: &'a mut Vec<T, V>,
+    cursors: &'a mut [u32],
+}
+
+impl<T, S: Allocator, V: Allocator> Drop for Pending<'_, T, S, V> {
+    fn drop(&mut self) {
+        if core::mem::needs_drop::<T>() {
+            let room = self.items.spare_capacity_mut();
+            for (&start, &end) in self.starts.iter().zip(self.cursors.iter()) {
+                for slot in &mut room[start as usize..end as usize] {
+                    // SAFETY: each cursor advances only after a write. Row ranges are disjoint
+                    // and the vector's length is still zero, so this is the only drop.
+                    unsafe { slot.assume_init_drop() };
+                }
+            }
+        }
+        self.starts.clear();
+    }
 }
 
 #[cold]

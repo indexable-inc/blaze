@@ -159,7 +159,8 @@ impl<'a> Kept<'a> {
 
     /// What `row` refers to: its callees' instance keys, then its statics'.
     pub fn targets_of(&self, row: &KeptRow) -> &'a [ContentId] {
-        &self.targets[row.target_at as usize..(row.target_at + row.target_len) as usize]
+        let start = row.target_at as usize;
+        &self.targets[start..start + row.target_len as usize]
     }
 
     /// The instances `row` calls, sorted.
@@ -174,7 +175,8 @@ impl<'a> Kept<'a> {
 
     /// The front end's ask `row`'s plan task was given.
     pub fn ask_of(&self, row: &KeptRow) -> &'a [u8] {
-        &self.asks[row.ask_at as usize..(row.ask_at + row.ask_len) as usize]
+        let start = row.ask_at as usize;
+        &self.asks[start..start + row.ask_len as usize]
     }
 }
 
@@ -276,7 +278,7 @@ pub fn changes<E: Extend<RowChange>>(kept: Kept<'_>, walked: &[Row], gone: &[Key
         let take_walked = match (walked.get(w), gone.get(g)) {
             (Some(row), Some(went)) => row.instance.id() <= went.id(),
             (Some(_), None) => true,
-            _ => false,
+            (None, _) => false,
         };
         if take_walked {
             let row = walked[w];

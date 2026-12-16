@@ -472,7 +472,7 @@ impl fmt::Display for TwoValues {
         match (self.differs_at, self.len) {
             (Some(at), _) => write!(f, ", first differing at byte {at}"),
             (None, Some(len)) if len == self.held_len && self.tag == self.held_tag => f.write_str(", their bytes not at hand (their checksums differ)"),
-            _ => Ok(()),
+            (None, _) => Ok(()),
         }
     }
 }

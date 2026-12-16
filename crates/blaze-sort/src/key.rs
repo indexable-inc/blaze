@@ -174,7 +174,13 @@ nonzero!(u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize);
 /// `high`'s image above `low_bytes` bytes of `low`'s: the low 128 bits of the two end to end.
 #[inline(always)]
 fn join(high: u128, low_bytes: usize, low: u128) -> u128 {
-    high.unbounded_shl((8 * low_bytes) as u32) | low
+    if low_bytes >= 16 { low } else { (high << (8 * low_bytes)) | low }
+}
+
+#[cfg(test)]
+#[test]
+fn a_wide_suffix_displaces_every_high_bit() {
+    assert_eq!(join(1, 1usize << 29, 2), 2);
 }
 
 // SAFETY: the images end to end, each element's of `T::BYTES`, the first most significant:
@@ -281,9 +287,20 @@ macro_rules! radix_key {
             const BYTES: usize = <$inner as $crate::RadixKey>::BYTES;
             #[inline(always)]
             fn image(&self) -> u128 {
-                let $value: &$ty = self;
-                let inner: $inner = $image;
-                <$inner as $crate::RadixKey>::image(&inner)
+                let project = |$value: &$ty| -> $inner { $image };
+                <$inner as $crate::RadixKey>::image(&project(self))
+            }
+
+            #[inline(always)]
+            fn byte(&self, at: usize) -> u8 {
+                let project = |$value: &$ty| -> $inner { $image };
+                <$inner as $crate::RadixKey>::byte(&project(self), at)
+            }
+
+            #[inline(always)]
+            fn cmp_image(&self, other: &Self) -> ::core::cmp::Ordering {
+                let project = |$value: &$ty| -> $inner { $image };
+                <$inner as $crate::RadixKey>::cmp_image(&project(self), &project(other))
             }
         }
     };

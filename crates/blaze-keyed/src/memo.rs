@@ -26,6 +26,7 @@
 
 use alloc::vec::Vec;
 use alloc::alloc::Global;
+use alloc::collections::BTreeMap;
 
 use blaze_format::Aligned;
 use blaze_ids::ContentId;
@@ -104,22 +105,21 @@ struct Table {
 
 /// A bounded table per arena.
 pub struct Resident {
-    arenas: Vec<Table, Global>,
+    // Arena IDs can be sparse, even when the record budget is tiny.
+    arenas: BTreeMap<Arena, Table>,
     cap_bytes: u64,
     bytes: u64,
 }
 
 impl Resident {
     pub fn new(cap_bytes: u64) -> Resident {
-        Resident { arenas: Vec::new_in(Global), cap_bytes, bytes: 0 }
+        Resident { arenas: BTreeMap::new(), cap_bytes, bytes: 0 }
     }
 
     fn table(&mut self, arena: Arena) -> &mut Table {
-        let at = arena as usize;
-        while self.arenas.len() <= at {
-            self.arenas.push(Table { entries: Vec::new_in(Global), bytes: 0, last_manifest: None });
-        }
-        &mut self.arenas[at]
+        self.arenas.entry(arena).or_insert_with(|| Table {
+            entries: Vec::new_in(Global), bytes: 0, last_manifest: None,
+        })
     }
 }
 
@@ -127,7 +127,7 @@ impl Memo for Resident {
     const NAME: &'static str = "resident";
 
     fn get<K: Kind>(&self, arena: Arena, key: &Key<K>) -> Option<&[u8]> {
-        let table = self.arenas.get(arena as usize)?;
+        let table = self.arenas.get(&arena)?;
         let wanted = (K::TAG, key.id());
         match table.entries.binary_search_by(|(tag, id, _)| (*tag, *id).cmp(&wanted)) {
             Ok(at) => Some(&*table.entries[at].2),
@@ -144,7 +144,7 @@ impl Memo for Resident {
             return;
         }
         let len = record.len() as u64;
-        if self.bytes + len > self.cap_bytes {
+        if len > self.cap_bytes - self.bytes {
             // Over the bound: every arena goes, wholesale; they refill from the store.
             self.arenas.clear();
             self.bytes = 0;
@@ -169,11 +169,8 @@ impl Memo for Resident {
     }
 
     fn drop_arena(&mut self, arena: Arena) {
-        if let Some(table) = self.arenas.get_mut(arena as usize) {
+        if let Some(table) = self.arenas.remove(&arena) {
             self.bytes -= table.bytes;
-            table.entries.clear();
-            table.bytes = 0;
-            table.last_manifest = None;
         }
     }
 
@@ -236,5 +233,33 @@ pub fn with_policy<W: WithMemo>(policy: Policy, work: W) -> W::Out {
         Policy::RecordsOnly => work.run(RecordsOnly),
         Policy::Resident { cap_bytes } => work.run(Resident::new(cap_bytes)),
         Policy::Audit => work.run(Audit),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{proof, record};
+
+    #[test]
+    fn sparse_arenas_allocate_only_live_tables() {
+        let key = Key::<Mark>::from_id(ContentId([1; 32]));
+        let bytes = Aligned::copy_from(&record::write_mark(
+            &key, ContentId([2; 32]), ContentId([3; 32]), ContentId([4; 32]), Global,
+        ));
+        let len = bytes.len() as u64;
+        let mut memo = Resident::new(2 * len);
+        proof::scope(|snap| {
+            let holds = proof::hit(snap, key, &bytes).unwrap().holds();
+            memo.keep(0, &holds, &bytes);
+            memo.keep(u32::MAX, &holds, &bytes);
+            assert_eq!(memo.arenas.len(), 2);
+            assert_eq!(memo.get(u32::MAX, &key), Some(&*bytes));
+            memo.drop_arena(u32::MAX);
+            assert_eq!(memo.arenas.len(), 1);
+            assert_eq!(memo.resident_bytes(), len);
+            assert_eq!(memo.get(0, &key), Some(&*bytes));
+            assert!(memo.get(u32::MAX, &key).is_none());
+        });
     }
 }

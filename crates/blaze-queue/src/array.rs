@@ -12,7 +12,6 @@
 //! slots made at start and never used costs the address space, not 4,096 stamp writes and the
 //! faults under them. [`Slot::turn`] and [`Slot::set_turn`] are the only reads and writes.
 
-#[allow(blaze::std_use, reason = "the deprecated `ArrayQueue::new` alone (the crate's doc)")]
 use alloc::alloc::Global;
 use core::alloc::{Allocator, Layout};
 use core::{
@@ -29,7 +28,7 @@ use blaze_own::{
 use blaze_spin::SpinWait;
 
 use crate::{
-    Padded, QueuePlant,
+    Padded, QueuePlant, Snapshots,
     sync::{
         self,
         atomic::{self, AtomicUsize, Ordering},
@@ -57,11 +56,22 @@ impl<T> Slot<T> {
     }
 }
 
+struct Cursor {
+    index: AtomicUsize,
+    snapshots: Snapshots,
+}
+
+impl Cursor {
+    fn new() -> Self {
+        Self { index: AtomicUsize::new(0), snapshots: Snapshots::new() }
+    }
+}
+
 /// A bounded queue of `T` that any number of threads push to and pop from, its ring in `A`
 /// (no default: D170 C1). Shared between threads, `A` is `Send + Sync` (a `SharedAlloc`).
 pub struct ArrayQueue<T, A: Allocator> {
-    head: Padded<AtomicUsize>,
-    tail: Padded<AtomicUsize>,
+    head: Padded<Cursor>,
+    tail: Padded<Cursor>,
     buffer: Box<[Slot<T>], A>,
     cap: usize,
     one_lap: usize,
@@ -110,11 +120,14 @@ impl<T, A: Allocator> ArrayQueue<T, A> {
     /// When `cap` is 0.
     pub fn try_new_in(cap: usize, alloc: A) -> Result<ArrayQueue<T, A>, AllocFailure> {
         assert!(cap > 0, "an ArrayQueue of no slots");
+        // A valid layout of nonzero-sized slots bounds cap by isize::MAX, so both
+        // the increment and rounding up to a power of two fit in usize.
+        let buffer = Self::slots(cap, alloc)?;
         let one_lap = (cap + 1).next_power_of_two();
         Ok(ArrayQueue {
-            head: Padded(AtomicUsize::new(0)),
-            tail: Padded(AtomicUsize::new(0)),
-            buffer: Self::slots(cap, alloc)?,
+            head: Padded(Cursor::new()),
+            tail: Padded(Cursor::new()),
+            buffer,
             cap,
             one_lap,
         })
@@ -156,8 +169,9 @@ impl<T, A: Allocator> ArrayQueue<T, A> {
 
     /// [`ArrayQueue::push`] with a plant (`NoPlant` outside the model tests).
     pub(crate) fn push_with(&self, value: T, plant: impl Planted<QueuePlant>) -> Result<(), T> {
-        let mut tail = self.tail.load(Ordering::Relaxed);
         loop {
+            let mut pin = self.tail.snapshots.pin();
+            let tail = self.tail.index.load(Ordering::Relaxed);
             let index = tail & (self.one_lap - 1);
             let lap = tail & !(self.one_lap - 1);
             let next =
@@ -165,8 +179,11 @@ impl<T, A: Allocator> ArrayQueue<T, A> {
             let slot = &self.buffer[index];
             let stamp = slot.turn(index, Ordering::Acquire);
             if tail == stamp {
-                // The slot's turn is this push's: take the tail.
-                match self.tail.compare_exchange_weak(
+                // Drain stale stamp observations before repeating a tail value.
+                if next == 0 && !pin.try_close() {
+                    continue;
+                }
+                match self.tail.index.compare_exchange_weak(
                     tail,
                     next,
                     Ordering::SeqCst,
@@ -187,38 +204,42 @@ impl<T, A: Allocator> ArrayQueue<T, A> {
                         slot.set_turn(index, tail + 1, publish);
                         return Ok(());
                     }
-                    Err(now) => tail = now,
+                    Err(_) => continue,
                 }
             } else if stamp.wrapping_add(self.one_lap) == tail + 1 {
                 // The slot holds last lap's value: full, unless a pop has moved the head.
                 atomic::fence(Ordering::SeqCst);
-                let head = self.head.load(Ordering::Relaxed);
+                let head = self.head.index.load(Ordering::Relaxed);
                 if head.wrapping_add(self.one_lap) == tail {
-                    return Err(value);
+                    if self.tail.index.load(Ordering::SeqCst) == tail {
+                        return Err(value);
+                    }
+                    continue;
                 }
                 // A pop has taken the head and not yet freed the slot: wait for a change
                 // before looking again, as a retry at once would spin with no back-off.
+                drop(pin);
                 SpinWait::until("a slot of an ArrayQueue a pop is freeing", || {
                     slot.turn(index, Ordering::Acquire) != stamp
-                        || self.tail.load(Ordering::Relaxed) != tail
-                        || self.head.load(Ordering::Relaxed) != head
+                        || self.tail.index.load(Ordering::Relaxed) != tail
+                        || self.head.index.load(Ordering::Relaxed) != head
                 });
-                tail = self.tail.load(Ordering::Relaxed);
             } else {
                 // Another push or pop is mid-way through the slot.
+                drop(pin);
                 SpinWait::until("a slot of an ArrayQueue another thread is writing", || {
                     slot.turn(index, Ordering::Acquire) != stamp
-                        || self.tail.load(Ordering::Relaxed) != tail
+                        || self.tail.index.load(Ordering::Relaxed) != tail
                 });
-                tail = self.tail.load(Ordering::Relaxed);
             }
         }
     }
 
     /// Pops the oldest value, or `None` when the ring is empty.
     pub fn pop(&self) -> Option<T> {
-        let mut head = self.head.load(Ordering::Relaxed);
         loop {
+            let mut pin = self.head.snapshots.pin();
+            let head = self.head.index.load(Ordering::Relaxed);
             let index = head & (self.one_lap - 1);
             let lap = head & !(self.one_lap - 1);
             let slot = &self.buffer[index];
@@ -226,7 +247,11 @@ impl<T, A: Allocator> ArrayQueue<T, A> {
             if head + 1 == stamp {
                 let next =
                     if index + 1 < self.cap { head + 1 } else { lap.wrapping_add(self.one_lap) };
-                match self.head.compare_exchange_weak(
+                // Drain stale stamp observations before repeating a head value.
+                if next == 0 && !pin.try_close() {
+                    continue;
+                }
+                match self.head.index.compare_exchange_weak(
                     head,
                     next,
                     Ordering::SeqCst,
@@ -242,29 +267,32 @@ impl<T, A: Allocator> ArrayQueue<T, A> {
                         slot.set_turn(index, head.wrapping_add(self.one_lap), Ordering::Release);
                         return Some(value);
                     }
-                    Err(now) => head = now,
+                    Err(_) => continue,
                 }
             } else if stamp == head {
                 // The slot waits for this lap's push: empty, unless a push has moved the tail.
                 atomic::fence(Ordering::SeqCst);
-                let tail = self.tail.load(Ordering::Relaxed);
+                let tail = self.tail.index.load(Ordering::Relaxed);
                 if tail == head {
-                    return None;
+                    if self.head.index.load(Ordering::SeqCst) == head {
+                        return None;
+                    }
+                    continue;
                 }
                 // A push has taken the tail and not yet filled the slot: wait for a change
                 // before looking again, as a retry at once would spin with no back-off.
+                drop(pin);
                 SpinWait::until("a slot of an ArrayQueue a push is filling", || {
                     slot.turn(index, Ordering::Acquire) != stamp
-                        || self.head.load(Ordering::Relaxed) != head
-                        || self.tail.load(Ordering::Relaxed) != tail
+                        || self.head.index.load(Ordering::Relaxed) != head
+                        || self.tail.index.load(Ordering::Relaxed) != tail
                 });
-                head = self.head.load(Ordering::Relaxed);
             } else {
+                drop(pin);
                 SpinWait::until("a slot of an ArrayQueue another thread is writing", || {
                     slot.turn(index, Ordering::Acquire) != stamp
-                        || self.head.load(Ordering::Relaxed) != head
+                        || self.head.index.load(Ordering::Relaxed) != head
                 });
-                head = self.head.load(Ordering::Relaxed);
             }
         }
     }
@@ -278,26 +306,30 @@ impl<T, A: Allocator> ArrayQueue<T, A> {
     #[inline]
     #[blaze::max_complexity(O(1))]
     pub fn is_empty(&self) -> bool {
-        let head = self.head.load(Ordering::SeqCst);
-        let tail = self.tail.load(Ordering::SeqCst);
-        tail == head
+        let _pin = self.head.snapshots.pin();
+        let head = self.head.index.load(Ordering::SeqCst);
+        let tail = self.tail.index.load(Ordering::SeqCst);
+        // A pop between the reads proves the ring was nonempty, even if the tail wrapped.
+        tail == head && self.head.index.load(Ordering::SeqCst) == head
     }
 
     #[inline]
     #[blaze::max_complexity(O(1))]
     pub fn is_full(&self) -> bool {
-        let tail = self.tail.load(Ordering::SeqCst);
-        let head = self.head.load(Ordering::SeqCst);
-        head.wrapping_add(self.one_lap) == tail
+        let _pin = self.tail.snapshots.pin();
+        let tail = self.tail.index.load(Ordering::SeqCst);
+        let head = self.head.index.load(Ordering::SeqCst);
+        head.wrapping_add(self.one_lap) == tail && self.tail.index.load(Ordering::SeqCst) == tail
     }
 
     /// The values in the ring at one moment: a tail read twice the same around a head.
     pub fn len(&self) -> usize {
         let mut spin = SpinWait::new();
         loop {
-            let tail = self.tail.load(Ordering::SeqCst);
-            let head = self.head.load(Ordering::SeqCst);
-            if self.tail.load(Ordering::SeqCst) == tail {
+            let pin = self.tail.snapshots.pin();
+            let tail = self.tail.index.load(Ordering::SeqCst);
+            let head = self.head.index.load(Ordering::SeqCst);
+            if self.tail.index.load(Ordering::SeqCst) == tail {
                 let first = head & (self.one_lap - 1);
                 let last = tail & (self.one_lap - 1);
                 return if first < last {
@@ -311,6 +343,7 @@ impl<T, A: Allocator> ArrayQueue<T, A> {
                 };
             }
             // The tail moved between the two looks: back off before the next.
+            drop(pin);
             spin.relax();
         }
     }
@@ -324,16 +357,19 @@ impl<T, A: Allocator> Drop for ArrayQueue<T, A> {
         if !core::mem::needs_drop::<T>() {
             return;
         }
-        let head = self.head.load(Ordering::Relaxed);
+        let head = self.head.index.load(Ordering::Relaxed);
         let first = head & (self.one_lap - 1);
-        for at in 0..self.len() {
-            let index = if first + at < self.cap { first + at } else { first + at - self.cap };
-            let value = self.buffer[index].value.get();
-            sync::read(value);
-            // SAFETY: `&mut self`: no push or pop is under way, and the `len` slots from the
-            // head each hold a written value no pop took.
-            unsafe { (*value).assume_init_drop() };
-        }
+        let mut remaining = 0..self.len();
+        crate::drain_on_unwind(|| {
+            for at in remaining.by_ref() {
+                let index = if first + at < self.cap { first + at } else { first + at - self.cap };
+                let value = self.buffer[index].value.get();
+                sync::read(value);
+                // SAFETY: The ring is exclusive and each live slot occurs once. The iterator
+                // advances before drop, so a panic cannot revisit this slot.
+                unsafe { (*value).assume_init_drop() };
+            }
+        });
     }
 }
 
@@ -374,4 +410,28 @@ impl<T, A: Allocator> fmt::Debug for IntoIter<T, A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_tuple("IntoIter").field(&self.0).finish()
     }
+}
+
+#[cfg(all(test, not(blaze_check)))]
+#[test]
+fn ring_reuses_slots_across_counter_rollover() {
+    let queue = ArrayQueue::new_in(3, blaze_own::testing::heap().shared());
+    let lap = 0usize.wrapping_sub(queue.one_lap);
+    queue.head.index.store(lap, Ordering::Relaxed);
+    queue.tail.index.store(lap, Ordering::Relaxed);
+    for i in 0..queue.cap {
+        queue.buffer[i].set_turn(i, lap + i, Ordering::Relaxed);
+    }
+    for i in 0..3 {
+        assert_eq!(queue.push(i), Ok(()));
+    }
+    assert!(queue.is_full());
+    assert_eq!(queue.push(3), Err(3));
+    assert_eq!(queue.pop(), Some(0));
+    assert_eq!(queue.push(3), Ok(()));
+    assert_eq!(queue.len(), 3);
+    for i in 1..=3 {
+        assert_eq!(queue.pop(), Some(i));
+    }
+    assert!(queue.is_empty());
 }

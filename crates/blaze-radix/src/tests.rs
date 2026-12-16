@@ -207,6 +207,127 @@ fn one_thread_takes_the_serial_path_from_parallel_sizes() {
     assert_eq!(got, stable(&pairs));
 }
 
+#[test]
+fn a_key_with_seventeen_varying_bytes_orders_the_high_byte_last() {
+    #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+    struct Wide(u8, u128);
+
+    impl Key for Wide {
+        const BITS: u32 = 136;
+        const ZERO: Self = Self(0, 0);
+
+        fn and(self, rhs: Self) -> Self {
+            Self(self.0 & rhs.0, self.1 & rhs.1)
+        }
+        fn or(self, rhs: Self) -> Self {
+            Self(self.0 | rhs.0, self.1 | rhs.1)
+        }
+        fn xor(self, rhs: Self) -> Self {
+            Self(self.0 ^ rhs.0, self.1 ^ rhs.1)
+        }
+        fn digit(self, shift: u32, mask: usize) -> usize {
+            if shift >= 128 {
+                return (self.0 as usize >> (shift - 128)) & mask;
+            }
+            let low = (self.1 >> shift) as usize;
+            let high = (self.0 as usize).checked_shl(128 - shift).unwrap_or(0);
+            (low | high) & mask
+        }
+    }
+
+    let mut keys = [Wide(0, u128::MAX); SMALL + 2];
+    keys[0] = Wide(1, 0);
+    keys[1] = Wide::ZERO;
+    Radix::SERIAL.sort(&mut keys);
+    assert!(keys.is_sorted());
+    assert_eq!(keys[0], Wide::ZERO);
+    assert_eq!(keys[SMALL + 1], Wide(1, 0));
+}
+
+#[test]
+fn a_partial_digit_at_the_maximum_key_width_terminates() {
+    for bits in [8u32, 11] {
+        let last = ((u32::MAX - 1) / bits) * bits;
+        assert_eq!(next_shift(last - bits, bits), last);
+        assert_eq!(next_shift(last, bits), u32::MAX);
+    }
+}
+
+#[test]
+fn rounded_chunks_cover_a_maximal_zst_slice() {
+    let n = usize::MAX;
+    let chunk = n.div_ceil(2);
+    assert_eq!(chunk_range(n, chunk, 0), 0..chunk);
+    assert_eq!(chunk_range(n, chunk, 1), chunk..n);
+}
+
+#[test]
+fn a_pool_failure_during_copy_back_preserves_the_permutation() {
+    struct FailCopy(AtomicUsize);
+
+    // SAFETY: jobs run serially once each on success. No job is running
+    // when the pool itself fails between jobs.
+    unsafe impl Workers for FailCopy {
+        fn threads(&self) -> usize {
+            2
+        }
+
+        fn run(&self, jobs: usize, job: &(dyn Fn(usize) + Sync)) {
+            // Survey, count, scatter, then copy back.
+            if self.0.fetch_add(1, Ordering::Relaxed) == 3 {
+                job(0);
+                panic!("pool failed to start the second copy");
+            }
+            (0..jobs).for_each(job);
+        }
+    }
+
+    let mut items = vec![1u8; PARALLEL];
+    items[PARALLEL / 2..].fill(0);
+    let pool = FailCopy(AtomicUsize::new(0));
+    let result = catch_unwind(AssertUnwindSafe(|| on(&pool).sort(&mut items)));
+    assert!(result.is_err());
+    assert_eq!(items.iter().filter(|&&item| item == 1).count(), PARALLEL / 2);
+}
+
+#[test]
+fn a_pool_that_catches_panics_cannot_publish_partial_scratch() {
+    struct Catching;
+
+    // SAFETY: each job runs once in turn and completes or unwinds before return.
+    unsafe impl Workers for Catching {
+        fn threads(&self) -> usize {
+            2
+        }
+
+        fn run(&self, jobs: usize, job: &(dyn Fn(usize) + Sync)) {
+            for at in 0..jobs {
+                let _ = catch_unwind(AssertUnwindSafe(|| job(at)));
+            }
+        }
+    }
+
+    // First survey, then count, then scatter. The one varying bit takes one pass.
+    for fail in [1, PARALLEL + 1, 2 * PARALLEL + 1] {
+        let calls = AtomicUsize::new(0);
+        let mut items = vec![MaybeUninit::<u32>::uninit(); PARALLEL];
+        let mut scratch = Vec::new();
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            on(&Catching).sort_copy_by_key_in(
+                &mut items,
+                |_| {
+                    let call = calls.fetch_add(1, Ordering::Relaxed);
+                    assert_ne!(call, fail);
+                    call & 1
+                },
+                &mut scratch,
+            );
+        }));
+        assert!(result.is_err());
+        assert!(scratch.is_empty());
+    }
+}
+
 static ASKED: AtomicUsize = AtomicUsize::new(0);
 
 fn three_threads(with: &mut dyn FnMut(&dyn Workers)) -> bool {

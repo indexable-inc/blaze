@@ -61,7 +61,7 @@ pub const PARALLEL: usize = 100_000;
 const MIN_CHUNK: usize = 1 << 14;
 /// The most jobs a parallel pass is cut into: their counters stay a small part of the pass.
 const MAX_JOBS: usize = 64;
-/// The most digits of a key: a `u128` of 8-bit digits.
+/// The most digits in one plan: a `u128` of 8-bit digits.
 const MAX_DIGITS: usize = 16;
 
 /// An unsigned integer sorted by its value.
@@ -301,7 +301,33 @@ impl Radix<'_> {
             insertion(items, key);
             return;
         }
-        if n >= PARALLEL {
+        // Custom keys can exceed the fixed plan. Stable byte sorts compose
+        // least significant first, reusing the same scratch and workers.
+        if K::BITS > u128::BITS {
+            let Some(all) = survey(items, key) else { return };
+            if all.sorted {
+                return;
+            }
+            let diff = all.and.xor(all.or);
+            let mut shift = 0;
+            while shift < K::BITS {
+                if diff.digit(shift, 255) != 0 {
+                    self.run_plan(items, &|item| key(item).digit(shift, 255), scratch);
+                }
+                shift = next_shift(shift, 8);
+            }
+            return;
+        }
+        self.run_plan(items, key, scratch);
+    }
+
+    fn run_plan<E: Copy + Send + Sync, K: Key>(
+        self,
+        items: &mut [E],
+        key: &(impl Fn(&E) -> K + Sync),
+        scratch: &mut Vec<E>,
+    ) {
+        if items.len() >= PARALLEL {
             let mut done = false;
             // dyn: see `Radix::workers`.
             let mut go = |workers: &dyn Workers| {
@@ -416,6 +442,12 @@ impl Plan {
     }
 }
 
+/// A user-defined Key may declare up to u32::MAX bits. At the last
+/// partial digit, stop at that limit instead of wrapping to a low bit.
+fn next_shift(shift: u32, bits: u32) -> u32 {
+    shift.saturating_add(bits)
+}
+
 /// The digits of `n` keys whose differing bits are `diff`: those where some keys differ. 11-bit
 /// digits only where their counters, a row per pass and one of ends, fit in `counters`.
 fn plan<K: Key>(diff: K, n: usize, counters: usize) -> Plan {
@@ -428,7 +460,7 @@ fn plan<K: Key>(diff: K, n: usize, counters: usize) -> Plan {
                 plan.shifts[plan.len] = shift;
                 plan.len += 1;
             }
-            shift += bits;
+            shift = next_shift(shift, bits);
         }
         plan
     };
@@ -582,15 +614,12 @@ impl<T: Copy> Parts<T> {
     ///
     /// The buffer outlives the result, its elements in `range` are initialized, and no other
     /// reference to them is used while the result is.
-    #[allow(clippy::mut_from_ref)]
-    unsafe fn part(&self, range: Range<usize>) -> &mut [T] {
+    unsafe fn part(&self, range: Range<usize>) -> *mut [T] {
         assert!(range.start <= range.end && range.end <= self.len);
         // SAFETY: `range.start <= self.len` (just checked), so the pointer stays in the buffer
         // or one past it.
         let start = unsafe { self.at.add(range.start) };
-        // SAFETY: in bounds (just checked); live, initialized and not aliased, as the caller
-        // promises.
-        unsafe { slice::from_raw_parts_mut(start, range.end - range.start) }
+        core::ptr::slice_from_raw_parts_mut(start, range.end - range.start)
     }
 
     /// # Safety
@@ -612,6 +641,13 @@ fn changed() -> ! {
     panic!("a radix sort's key gave an item another digit in a later read of the same pass");
 }
 
+fn chunk_range(n: usize, chunk: usize, job: usize) -> Range<usize> {
+    // A ZST slice may have usize::MAX elements. Rounding the chunk size up
+    // can put the last boundary past even that.
+    let start = job.saturating_mul(chunk).min(n);
+    start..start.saturating_add(chunk).min(n)
+}
+
 fn parallel<E: Copy + Send + Sync, K: Key>(
     items: &mut [E],
     key: &(impl Fn(&E) -> K + Sync),
@@ -622,10 +658,7 @@ fn parallel<E: Copy + Send + Sync, K: Key>(
     let n = items.len();
     let jobs = workers.threads().min(n / MIN_CHUNK).clamp(1, MAX_JOBS);
     let chunk = n.div_ceil(jobs);
-    let range = move |job: usize| {
-        let start = (job * chunk).min(n);
-        start..(start + chunk).min(n)
-    };
+    let range = move |job: usize| chunk_range(n, chunk, job);
 
     let mut surveys = vec![None; jobs];
     {
@@ -637,6 +670,9 @@ fn parallel<E: Copy + Send + Sync, K: Key>(
             unsafe { out.write(job, it) };
         });
     }
+    // Each chunk is nonempty: rounding up costs fewer than MAX_JOBS
+    // elements of the last chunk, which has at least MIN_CHUNK before rounding.
+    assert!(surveys.iter().all(Option::is_some), "incomplete radix survey");
     let Some(all) = surveys.into_iter().fold(None, merge) else { return };
     if all.sorted {
         return;
@@ -665,7 +701,7 @@ fn parallel<E: Copy + Send + Sync, K: Key>(
             workers.run(jobs, &|job| {
                 // SAFETY: row `job` of `starts` is this job's alone and initialized, and
                 // `starts` outlives the run.
-                let row = unsafe { counts.part(job * buckets..(job + 1) * buckets) };
+                let row = unsafe { &mut *counts.part(job * buckets..(job + 1) * buckets) };
                 row.fill(0);
                 for item in &src[range(job)] {
                     row[key(item).digit(shift, plan.mask)] += 1;
@@ -684,13 +720,16 @@ fn parallel<E: Copy + Send + Sync, K: Key>(
                 ends[at] = sum;
             }
         }
-        let scattered = {
-            let (starts, ends) = (Parts::new(&mut starts), &ends);
-            catch_unwind(AssertUnwindSafe(|| {
+        // A pool can join a panicked job without resuming its panic. Require
+        // both complete counts and complete writes before publishing scratch.
+        assert_eq!(sum, n, "incomplete radix count");
+        let scattered = catch_unwind(AssertUnwindSafe(|| {
+            {
+                let rows = Parts::new(&mut starts);
                 workers.run(jobs, &|job| {
                     let row = job * buckets..(job + 1) * buckets;
                     // SAFETY: as in the count above.
-                    let starts = unsafe { starts.part(row.clone()) };
+                    let starts = unsafe { &mut *rows.part(row.clone()) };
                     let ends = &ends[row];
                     for item in &src[range(job)] {
                         let digit = key(item).digit(shift, plan.mask);
@@ -705,9 +744,10 @@ fn parallel<E: Copy + Send + Sync, K: Key>(
                         // and which nothing reads this pass.
                         unsafe { to.write(at, *item) };
                     }
-                })
-            }))
-        };
+                });
+            }
+            assert!(starts == ends, "incomplete radix scatter");
+        }));
         if let Err(panic) = scattered {
             // Every job has stopped (`run`'s promise); an odd pass was writing `items`, which
             // gets back the permutation `scratch` holds.
@@ -720,18 +760,25 @@ fn parallel<E: Copy + Send + Sync, K: Key>(
             // SAFETY: the first pass wrote every element of `scratch`'s first `n` (it was
             // cleared and has room for `n`):
             // each job wrote each item of its chunk once, at a distinct place of its own
-            // ranges, whose lengths sum to its chunk's length, and the chunks cover `0..n`;
-            // had any job panicked, `run` would have raised it before this.
+            // ranges. The checked sum covers `0..n` and each cursor reached its end.
             unsafe { scratch.set_len(n) };
         }
     }
     if plan.len % 2 == 1 {
         let (out, src) = (Parts::new(items), &scratch[..]);
-        workers.run(jobs, &|job| {
-            let range = range(job);
-            // SAFETY: the chunks are disjoint, `items` outlives the run, and nothing else uses
-            // it meanwhile.
-            unsafe { out.part(range.clone()) }.copy_from_slice(&src[range]);
-        });
+        let copied = catch_unwind(AssertUnwindSafe(|| {
+            workers.run(jobs, &|job| {
+                let range = range(job);
+                // SAFETY: the chunks are disjoint, `items` outlives the run, and nothing else
+                // uses it meanwhile.
+                unsafe { &mut *out.part(range.clone()) }.copy_from_slice(&src[range]);
+            });
+        }));
+        if let Err(panic) = copied {
+            // A pool may fail after copying only some chunks. All jobs have
+            // stopped, so restore the complete permutation before unwinding.
+            items.copy_from_slice(src);
+            resume_unwind(panic);
+        }
     }
 }

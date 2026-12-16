@@ -121,7 +121,7 @@ impl Symbol {
 
     #[inline]
     pub fn intern(s: &str) -> Self {
-        Symbol::intern_hashed(s, blaze_phf::name_hash(s.as_bytes()))
+        Self::intern_at(s, symbols::COMPILED.get(s))
     }
 
     /// [`Symbol::intern`] of `s` whose [`blaze_phf::name_hash`] is `hash`, from a caller that
@@ -133,12 +133,23 @@ impl Symbol {
     /// could pick thousands of names with one (`crate::table`'s doc).
     #[inline]
     pub fn intern_hashed(s: &str, hash: u64) -> Self {
-        debug_assert_eq!(
-            hash,
-            blaze_phf::name_hash(s.as_bytes()),
-            "{s:?}: a hash not its name_hash"
-        );
-        match symbols::COMPILED.index_by_name_hash(hash, s.as_bytes()) {
+        Self::intern_at(s, Self::compiled_hashed(s, hash))
+    }
+
+    #[inline]
+    fn compiled_hashed(s: &str, hash: u64) -> Option<usize> {
+        let index = symbols::COMPILED.index_by_name_hash(hash, s.as_bytes());
+        // Hits already compared the bytes. A false miss would give a compiled-in
+        // name a second ID in the overlay, breaking pointer-free symbol equality.
+        if index.is_none() {
+            assert_eq!(hash, blaze_phf::name_hash(s.as_bytes()), "{s:?}: a hash not its name_hash");
+        }
+        index
+    }
+
+    #[inline]
+    fn intern_at(s: &str, compiled: Option<usize>) -> Self {
+        match compiled {
             Some(index) => Symbol::from_index(index),
             None => Symbol::from_table(text::intern(s)),
         }
@@ -147,19 +158,19 @@ impl Symbol {
     /// The symbol of `s`, if one was interned.
     #[inline]
     pub fn find(s: &str) -> Option<Symbol> {
-        Symbol::find_hashed(s, blaze_phf::name_hash(s.as_bytes()))
+        Self::find_at(s, symbols::COMPILED.get(s))
     }
 
     /// [`Symbol::find`] of `s` whose [`blaze_phf::name_hash`] is `hash`, as
     /// [`Symbol::intern_hashed`].
     #[inline]
     pub fn find_hashed(s: &str, hash: u64) -> Option<Symbol> {
-        debug_assert_eq!(
-            hash,
-            blaze_phf::name_hash(s.as_bytes()),
-            "{s:?}: a hash not its name_hash"
-        );
-        match symbols::COMPILED.index_by_name_hash(hash, s.as_bytes()) {
+        Self::find_at(s, Self::compiled_hashed(s, hash))
+    }
+
+    #[inline]
+    fn find_at(s: &str, compiled: Option<usize>) -> Option<Symbol> {
+        match compiled {
             Some(index) => Some(Symbol::from_index(index)),
             None => text::find(s).map(Symbol::from_table),
         }
@@ -411,6 +422,20 @@ mod tests {
         }
         assert_eq!(Symbol::intern("c_int"), sym::c_int);
         assert_eq!(Symbol::intern("__m128i"), sym::__m128i);
+    }
+
+    #[test]
+    fn stale_hash_cannot_bypass_a_declared_symbol() {
+        // A stale hash can still hit the right slot. Exercise a definite false miss.
+        let stale = symbols::TEXTS
+            .iter()
+            .map(|text| blaze_phf::name_hash(text.str.as_bytes()))
+            .find(|&hash| symbols::COMPILED.index_by_name_hash(hash, b"self").is_none())
+            .expect("a hash that misses self");
+        assert!(std::panic::catch_unwind(|| Symbol::find_hashed("self", stale)).is_err());
+        assert!(std::panic::catch_unwind(|| Symbol::intern_hashed("self", stale)).is_err());
+        assert_eq!(text::find("self"), None);
+        assert_eq!(Symbol::intern("self"), sym::self_);
     }
 
     #[test]

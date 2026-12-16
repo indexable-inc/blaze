@@ -401,7 +401,7 @@ impl<K: Kind<Root = Traced>> Filer<K> {
             (FileStage::PutValue, Put::Other) => {
                 return Err(OutsideError::TwoValues { key: self.settled.key.id(), address: self.settled.address.id() });
             }
-            _ => return Err(OutsideError::Misused("a put given to a filer that asked none")),
+            (FileStage::Read(_) | FileStage::Done, _) => return Err(OutsideError::Misused("a put given to a filer that asked none")),
         }
         Ok(())
     }

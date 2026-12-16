@@ -18,20 +18,20 @@
 //!   [`crate::store::SegmentProof`].
 //!
 //! What a proof costs at run time: the brand is zero-sized; [`Certified`] is zero-sized;
-//! [`Holds`] is the key it proves (32 bytes, the `Key` it stands in for); [`AnyHolds`] is that key
-//! and its two-byte tag. No proof holds a pointer, a count or a flag.
+//! [`Holds`] carries the key and the two keys a mark can prove. [`AnyHolds`] preserves
+//! the concrete kind as well as the wire tag.
 //!
-//! There is no function that takes a proof and checks again.
+//! A detached byte slice must still be matched to its proof.
 
 #![blaze::sans_io]
 
-use core::{fmt, marker::PhantomData};
+use core::{any::{Any, TypeId}, fmt, marker::PhantomData};
 
 use blaze_ids::ContentId;
 
 use crate::{
-    kind::{Certificate, Key, Kind, Mark, Tag},
-    record::{self, HasPayload, Headed, RecordError},
+    kind::{Certificate, Key, Kind, Mark, Surface, Tag, UnitManifest},
+    record::{self, HasPayload, MarkRoot, RecordError},
 };
 
 /// Invariant in `'s`: two snapshots' brands never unify.
@@ -83,6 +83,7 @@ pub struct Checks {
 pub struct Holds<'s, K> {
     key: Key<K>,
     brand: Brand<'s>,
+    named: Option<(ContentId, ContentId)>,
 }
 
 impl<'s, K> Holds<'s, K> {
@@ -101,7 +102,7 @@ impl<K> Copy for Holds<'_, K> {}
 
 impl<K> PartialEq for Holds<'_, K> {
     fn eq(&self, other: &Self) -> bool {
-        self.key == other.key
+        self.key == other.key && self.named == other.named
     }
 }
 
@@ -125,7 +126,13 @@ impl<'s, K: Kind> Holds<'s, K> {
     /// filed after every record it names, so they are in the store, and the mark's key covers
     /// every input of them. No lookup each.
     pub fn named_by(mark: &Holds<'s, Mark>, key: Key<K>) -> Holds<'s, K> {
-        Holds { key, brand: mark.brand }
+        let (manifest, surface) = mark.named.expect("a mark proof carries its named records");
+        assert!(
+            (TypeId::of::<K>() == TypeId::of::<UnitManifest>() && key.id() == manifest)
+                || (TypeId::of::<K>() == TypeId::of::<Surface>() && key.id() == surface),
+            "record is not named by this mark"
+        );
+        Holds { key, brand: mark.brand, named: None }
     }
 }
 
@@ -133,6 +140,8 @@ impl<'s, K: Kind> Holds<'s, K> {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct AnyHolds<'s> {
     tag: Tag,
+    kind: TypeId,
+    named: Option<(ContentId, ContentId)>,
     key: ContentId,
     brand: Brand<'s>,
 }
@@ -148,13 +157,13 @@ impl<'s> AnyHolds<'s> {
 
     /// The typed proof, when it is of kind `K`.
     pub fn get<K: Kind>(self) -> Option<Holds<'s, K>> {
-        (self.tag == K::TAG).then_some(Holds { key: Key::from_id(self.key), brand: self.brand })
+        (self.kind == TypeId::of::<K>()).then_some(Holds { key: Key::from_id(self.key), brand: self.brand, named: self.named })
     }
 }
 
 impl<'s, K: Kind> From<Holds<'s, K>> for AnyHolds<'s> {
     fn from(holds: Holds<'s, K>) -> AnyHolds<'s> {
-        AnyHolds { tag: K::TAG, key: holds.key.id(), brand: holds.brand }
+        AnyHolds { tag: K::TAG, kind: TypeId::of::<K>(), named: holds.named, key: holds.key.id(), brand: holds.brand }
     }
 }
 
@@ -175,7 +184,8 @@ pub struct Hit<'s, 'b, K: Kind> {
 /// version, the full key). An equal key is not followed by any other check.
 pub fn hit<'s, 'b, K: Kind>(snap: Snapshot<'s>, key: Key<K>, bytes: &'b [u8]) -> Result<Hit<'s, 'b, K>, RecordError> {
     let root = record::open::<K>(bytes, &key)?;
-    Ok(Hit { holds: Holds { key, brand: snap.brand }, root, bytes })
+    let named = (root as &dyn Any).downcast_ref::<MarkRoot>().map(|mark| (mark.manifest, mark.surface));
+    Ok(Hit { holds: Holds { key, brand: snap.brand, named }, root, bytes })
 }
 
 impl<'s, 'b, K: Kind> Hit<'s, 'b, K> {
@@ -207,19 +217,60 @@ where
 /// payload for code that holds a proof but not the [`Hit`] that made it (a record a mark names,
 /// an outside value found by address, an action's input).
 ///
-/// No head is compared and nothing is verified: the proof was made by the record's one check,
-/// and a key's bytes never change in the store. What runs is the format's bounds on the buffer,
-/// which reading any byte of it needs (the root's place and the payload's range), and in debug
-/// builds an assertion that the head is the proof's key.
+/// Unlike a `Hit`, an independently supplied buffer has no type-level link to the proof.
+/// Bind it to the proved kind, version and full key before returning its bytes.
 pub fn payload<'b, K: Kind>(holds: &Holds<'_, K>, record: &'b [u8]) -> Result<&'b [u8], RecordError>
 where
     K::Root: HasPayload,
 {
-    let root = blaze_format::open::<K::Root>(record).map_err(RecordError::Format)?;
-    debug_assert!(
-        root.head().key == holds.key().id() && root.head().tag == K::TAG.0,
-        "a proof of {:?} given another record",
-        holds.key().id()
-    );
+    let root = record::open(record, &holds.key())?;
     root.payload().follow(record).map_err(RecordError::Format)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kind::Body;
+    use blaze_format::Aligned;
+    use std::alloc::Global;
+
+    #[test]
+    fn a_matching_tag_alone_cannot_certify_a_body() {
+        let key = Key::<Body>::from_id(ContentId([1; 32]));
+        let bytes = Aligned::copy_from(&record::write_traced(&key, &[], &[], b"body", Global));
+        scope(|snap| {
+            let mut any = AnyHolds::from(hit(snap, key, &bytes).unwrap().holds());
+            // Simulate another Kind implementation reusing the certificate wire tag.
+            any.tag = Certificate::TAG;
+            assert!(any.get::<Certificate>().is_none());
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "record is not named by this mark")]
+    fn a_mark_only_proves_its_own_surface() {
+        let key = Key::<Mark>::from_id(ContentId([1; 32]));
+        let manifest = ContentId([2; 32]);
+        let surface = ContentId([3; 32]);
+        let bytes = Aligned::copy_from(&record::write_mark(&key, manifest, surface, ContentId([4; 32]), Global));
+        scope(|snap| {
+            let any = AnyHolds::from(hit(snap, key, &bytes).unwrap().holds());
+            let mark = any.get::<Mark>().unwrap();
+            assert_eq!(Holds::<Surface>::named_by(&mark, Key::from_id(surface)).key().id(), surface);
+            let _ = Holds::<Surface>::named_by(&mark, Key::from_id(manifest));
+        });
+    }
+
+    #[test]
+    fn detached_payload_requires_the_proved_key() {
+        let key = Key::<Body>::from_id(ContentId([1; 32]));
+        let other = Key::<Body>::from_id(ContentId([2; 32]));
+        let bytes = Aligned::copy_from(&record::write_traced(&key, &[], &[], b"right", Global));
+        let wrong = Aligned::copy_from(&record::write_traced(&other, &[], &[], b"wrong", Global));
+        scope(|snap| {
+            let holds = hit(snap, key, &bytes).unwrap().holds();
+            assert_eq!(payload(&holds, &bytes).unwrap(), b"right");
+            assert!(matches!(payload(&holds, &wrong), Err(RecordError::Key { .. })));
+        });
+    }
 }

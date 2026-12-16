@@ -28,6 +28,9 @@ fn offsets_inside_a_character_are_refused() {
 
 #[test]
 fn a_column_with_no_null_keeps_no_validity() {
+    for ty in [Type::One(Scalar::U32), Type::List(Scalar::U32)] {
+        assert_eq!(Column::nulls(ty, 0, TestHeap).validity(), None);
+    }
     let column = Column::options([Some(1u32), Some(2)], TestHeap);
     assert_eq!(column.validity(), None);
     let column = Column::options([Some(1u32), None], TestHeap);
@@ -107,6 +110,12 @@ fn point_reads_preserve_nulls_empty_strings_and_dictionary_order() {
     // Every key is a placeholder. Even key zero would be out of bounds.
     let nulls = Column::nulls(Type::One(Scalar::Dict), 1, TestHeap);
     assert_eq!(nulls.strs().unwrap().get(0), None);
+    assert_eq!(nulls.buffer().strs().unwrap().get(0), None);
+    let raw = Values::Dict {
+        keys: Vec::from_slice_in(&[u32::MAX, 0], TestHeap),
+        values: texts(&["x"]),
+    };
+    assert!(raw.strs().unwrap().iter().eq([None, Some("x")]));
 }
 
 mod offsets {

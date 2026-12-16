@@ -743,7 +743,8 @@ impl<'a> KeptParts<'a> {
 
     /// The files `span` read, with the digests seen.
     pub fn span_reads_of(&self, span: &KeptSpan) -> &'a [Fact] {
-        &self.span_reads[span.read_at as usize..(span.read_at + span.read_len) as usize]
+        let start = span.read_at as usize;
+        &self.span_reads[start..start + span.read_len as usize]
     }
 
     /// The ordinals into `spans` of the tables row `r` names.
@@ -790,12 +791,11 @@ pub fn write_kept<A: Allocator>(parts: &KeptParts<'_>, alloc: A) -> Vec<u8, A> {
     out.finish(root_at)
 }
 
-/// A kept program's payload, opened: every part in bounds, the rows sorted by instance, the
-/// dictionary by id, every ordinal and posting inside its table.
-pub fn read_kept(payload: &[u8]) -> Result<KeptParts<'_>, RecordError> {
+/// Reopen the slices of an immutable payload previously validated by [`read_kept`].
+pub(crate) fn kept_slices(payload: &[u8]) -> Result<KeptParts<'_>, RecordError> {
     let root = blaze_format::open::<ProgramKeptRoot>(payload).map_err(RecordError::Format)?;
     let f = RecordError::Format;
-    let parts = KeptParts {
+    Ok(KeptParts {
         program: root.program,
         manifests: root.manifests.follow(payload).map_err(f)?,
         rows: root.rows.follow(payload).map_err(f)?,
@@ -810,7 +810,13 @@ pub fn read_kept(payload: &[u8]) -> Result<KeptParts<'_>, RecordError> {
         row_spans: root.row_spans.follow(payload).map_err(f)?,
         row_span_at: root.row_span_at.follow(payload).map_err(f)?,
         linker: root.linker.follow(payload).map_err(f)?,
-    };
+    })
+}
+
+/// A kept program's payload, opened: every part in bounds, the rows sorted by instance, the
+/// dictionary by id, every ordinal and posting inside its table.
+pub fn read_kept(payload: &[u8]) -> Result<KeptParts<'_>, RecordError> {
+    let parts = kept_slices(payload)?;
     sorted(parts.dictionary)?;
     if let Some(at) = parts.manifests.windows(2).position(|pair| pair[0] >= pair[1]) {
         return Err(RecordError::Unsorted { at: at as u32 + 1 });
@@ -818,7 +824,7 @@ pub fn read_kept(payload: &[u8]) -> Result<KeptParts<'_>, RecordError> {
     if let Some(at) = parts.rows.windows(2).position(|pair| pair[0].instance >= pair[1].instance) {
         return Err(RecordError::Unsorted { at: at as u32 + 1 });
     }
-    let inside = |at: u32, len: u32, of: usize| (at as usize).checked_add(len as usize).is_some_and(|end| end <= of);
+    let inside = |at: u32, len: u32, of: usize| at.checked_add(len).is_some_and(|end| end as usize <= of);
     if let Some(at) = parts.rows.iter().position(|row| {
         !inside(row.shape_at, row.shape_len, parts.shapes.len())
             || !inside(row.target_at, row.target_len, parts.targets.len())
@@ -831,20 +837,47 @@ pub fn read_kept(payload: &[u8]) -> Result<KeptParts<'_>, RecordError> {
         return Err(RecordError::Malformed { at: at as u32, what: "kept program shape" });
     }
     if parts.posting_at.len() != parts.dictionary.len() + 1
+        || parts.posting_at.first() != Some(&0)
         || parts.posting_at.windows(2).any(|pair| pair[0] > pair[1])
-        || parts.posting_at.last().is_some_and(|&end| end as usize > parts.postings.len())
+        || parts.posting_at.last().is_some_and(|&end| end as usize != parts.postings.len())
         || parts.postings.iter().any(|&row| row as usize >= parts.rows.len())
     {
         return Err(RecordError::Malformed { at: 0, what: "kept program postings" });
+    }
+    // The driver revisits only posted rows. Each distinct (row, ordinal) in a
+    // shape needs a posting, even when every index in the record is in bounds.
+    let mut remaining = parts.postings.len();
+    for (r, row) in parts.rows.iter().enumerate() {
+        let start = row.shape_at as usize;
+        let shape = &parts.shapes[start..start + row.shape_len as usize];
+        if shape.len() > remaining || shape.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return Err(RecordError::Malformed { at: r as u32, what: "kept program shape" });
+        }
+        remaining -= shape.len();
+    }
+    if remaining != 0 {
+        return Err(RecordError::Malformed { at: 0, what: "kept program postings" });
+    }
+    for (ord, range) in parts.posting_at.windows(2).enumerate() {
+        let rows = &parts.postings[range[0] as usize..range[1] as usize];
+        if rows.windows(2).any(|pair| pair[0] >= pair[1]) || rows.iter().any(|&r| {
+            let row = &parts.rows[r as usize];
+            let start = row.shape_at as usize;
+            parts.shapes[start..start + row.shape_len as usize].binary_search(&(ord as u32)).is_err()
+        }) {
+            return Err(RecordError::Malformed { at: ord as u32, what: "kept program postings" });
+        }
     }
     if let Some(at) = parts.spans.windows(2).position(|pair| pair[0].anchor >= pair[1].anchor) {
         return Err(RecordError::Unsorted { at: at as u32 + 1 });
     }
     if let Some(at) = parts.spans.iter().position(|span| {
-        !inside(span.read_at, span.read_len, parts.span_reads.len())
-            || parts.span_reads[span.read_at as usize..(span.read_at + span.read_len) as usize]
-                .iter()
-                .any(|read| kind_of(&read.id) != Some(FactKind::SpanFile))
+        if !inside(span.read_at, span.read_len, parts.span_reads.len()) {
+            return true;
+        }
+        let reads = parts.span_reads_of(span);
+        reads.windows(2).any(|pair| pair[0].id >= pair[1].id)
+            || reads.iter().any(|read| kind_of(&read.id) != Some(FactKind::SpanFile))
     }) {
         return Err(RecordError::Malformed { at: at as u32, what: "kept program span table" });
     }
@@ -853,6 +886,9 @@ pub fn read_kept(payload: &[u8]) -> Result<KeptParts<'_>, RecordError> {
         || parts.row_span_at.first().is_some_and(|&start| start != 0)
         || parts.row_span_at.last().is_some_and(|&end| end as usize != parts.row_spans.len())
         || parts.row_spans.iter().any(|&span| span as usize >= parts.spans.len())
+        || parts.row_span_at.windows(2).any(|range| {
+            parts.row_spans[range[0] as usize..range[1] as usize].windows(2).any(|pair| pair[0] >= pair[1])
+        })
     {
         return Err(RecordError::Malformed { at: 0, what: "kept program row spans" });
     }
@@ -906,14 +942,19 @@ pub enum Route {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Unrouted {
     pub id: ContentId,
-    /// The byte at 10 that is no [`FactKind`].
+    /// The unknown kind byte, or one incompatible with this owner.
     pub kind: u8,
 }
 
 /// The table that answers `id`: from its bytes alone. Floor: O(1).
 pub fn route(id: &ContentId) -> Result<Route, Unrouted> {
-    let kind = kind_of(id).ok_or(Unrouted { id: *id, kind: id.0[10] })?;
-    Ok(match Owner::of_id(id) {
+    let error = Unrouted { id: *id, kind: id.0[10] };
+    let kind = kind_of(id).ok_or(error)?;
+    let owner = Owner::of_id(id);
+    if (owner == Owner::OUTSIDE) != (kind == FactKind::Late) {
+        return Err(error);
+    }
+    Ok(match owner {
         Owner::ASKER => Route::Asker,
         Owner::OUTSIDE => Route::Outside,
         owner if kind.made_by_body() => Route::Made(owner),
@@ -1112,6 +1153,7 @@ pub fn check_read<'b, K: Kind<Root = Traced>>(buffer: &'b [u8], key: Key<K>) -> 
     let reads = root.reads.follow(buffer).map_err(RecordError::Format)?;
     sorted(reads)?;
     sorted(root.facts.follow(buffer).map_err(RecordError::Format)?)?;
+    root.payload.follow(buffer).map_err(RecordError::Format)?;
     let at = address(key, reads);
     if root.head.key != at.id() {
         return Err(RecordError::Address { found: root.head.key, wanted: at.id() });
@@ -1230,6 +1272,7 @@ pub fn write_chunk<A: Allocator>(parts: &ChunkParts<'_>, alloc: A) -> (Key<UnitC
     let mut hasher = Hasher::new("blaze-keyed unit chunk");
     hasher.id(&parts.unit).id(&parts.file).update(&(parts.entries.len() as u64).to_le_bytes());
     for entry in parts.entries {
+        assert!(entry.pad == 0 && entry.pad2 == 0, "noncanonical chunk entry padding");
         hasher.id(&entry.item).id(&entry.key).id(&entry.address).id(&entry.result);
         hasher.update(&entry.shape_at.to_le_bytes()).update(&entry.shape_len.to_le_bytes()).update(&entry.tag.to_le_bytes());
     }
@@ -1281,10 +1324,12 @@ pub struct ManifestParts<'a> {
 
 /// A manifest root, filed by content: its address and its bytes in `alloc`. Floor: one pass over its parts.
 pub fn write_manifest<A: Allocator>(parts: &ManifestParts<'_>, alloc: A) -> (Key<UnitManifest>, Vec<u8, A>) {
+    assert_eq!(parts.made.len(), parts.makers.len(), "each made fact must have exactly one maker");
     let mut hasher = Hasher::new("blaze-keyed unit manifest");
     hasher.id(&parts.key.id()).id(&parts.surface_key).id(&parts.surface).id(&parts.surface_result);
     hasher.update(&(parts.files.len() as u64).to_le_bytes());
     for file in parts.files {
+        assert_eq!(file.pad, 0, "noncanonical file padding");
         hasher.id(&file.file).id(&file.chunk).id(&file.keys).update(&file.items.to_le_bytes());
     }
     hasher.update(&(parts.dictionary.len() as u64).to_le_bytes());
@@ -1325,4 +1370,84 @@ pub fn write_manifest<A: Allocator>(parts: &ManifestParts<'_>, alloc: A) -> (Key
     };
     let root_at = out.push(&root);
     (key, out.finish(root_at))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blaze_format::Aligned;
+    use std::alloc::Global;
+
+    #[test]
+    #[should_panic(expected = "noncanonical chunk entry padding")]
+    fn padding_cannot_change_chunk_bytes_under_one_address() {
+        let id = ContentId([1; 32]);
+        let entry = Entry {
+            item: id, key: id, address: id, result: id, shape_at: 0, shape_len: 0,
+            tag: crate::kind::Body::TAG.0, pad: 1, pad2: 0,
+        };
+        let _ = write_chunk(&ChunkParts {
+            unit: id, file: id, entries: &[entry], shapes: &[], dictionary: &[], postings: &[], posting_at: &[0],
+        }, Global);
+    }
+
+    #[test]
+    #[should_panic(expected = "noncanonical file padding")]
+    fn padding_cannot_change_manifest_bytes_under_one_address() {
+        let id = ContentId([1; 32]);
+        let file = FileChunk { file: id, chunk: id, keys: id, items: 0, pad: 1 };
+        let _ = write_manifest(&ManifestParts {
+            key: Key::from_id(id), surface_key: id, surface: id, surface_result: id,
+            files: &[file], dictionary: &[], readers: &[], reader_at: &[0], surface_shape: &[],
+            made: &[], makers: &[],
+        }, Global);
+    }
+
+    #[test]
+    fn late_reads_can_only_route_outside() {
+        let mut id = late_id(1, b"ENV");
+        assert_eq!(route(&id), Ok(Route::Outside));
+        id.0[0] = 1;
+        assert!(route(&id).is_err());
+        id.0[0] = Owner::OUTSIDE.0[0];
+        id.0[10] = FactKind::Signature as u8;
+        assert!(route(&id).is_err());
+    }
+
+    #[test]
+    fn kept_postings_must_name_the_actual_reader() {
+        let id = ContentId([1; 32]);
+        let reader = KeptRow {
+            instance: id, item: id, plan: id, result: id, code: id,
+            shape_at: 0, shape_len: 1, target_at: 0, target_len: 0, call_len: 0,
+            tier: 0, ask_at: 0, ask_len: 0,
+        };
+        let other = KeptRow { instance: ContentId([2; 32]), shape_at: 1, shape_len: 0, ..reader };
+        let mut parts = KeptParts {
+            program: id, manifests: &[], rows: &[reader, other], targets: &[], asks: &[],
+            shapes: &[0], dictionary: &[Fact { id, digest: id }], postings: &[0], posting_at: &[0, 1],
+            spans: &[], span_reads: &[], row_spans: &[], row_span_at: &[0, 0, 0], linker: &[],
+        };
+        let good = Aligned::copy_from(&write_kept(&parts, Global));
+        assert!(read_kept(&good).is_ok());
+        parts.postings = &[1];
+        let wrong = Aligned::copy_from(&write_kept(&parts, Global));
+        assert!(matches!(read_kept(&wrong), Err(RecordError::Malformed { .. })));
+        parts.postings = &[];
+        parts.posting_at = &[0, 0];
+        let missing = Aligned::copy_from(&write_kept(&parts, Global));
+        assert!(matches!(read_kept(&missing), Err(RecordError::Malformed { .. })));
+    }
+
+    #[test]
+    #[should_panic(expected = "each made fact must have exactly one maker")]
+    fn manifest_never_hashes_a_truncated_pairing() {
+        let id = ContentId([1; 32]);
+        let parts = ManifestParts {
+            key: Key::from_id(id), surface_key: id, surface: id, surface_result: id,
+            files: &[], dictionary: &[], readers: &[], reader_at: &[0], surface_shape: &[],
+            made: &[Fact { id, digest: id }], makers: &[],
+        };
+        let _ = write_manifest(&parts, Global);
+    }
 }

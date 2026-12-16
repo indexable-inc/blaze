@@ -10,7 +10,12 @@ impl Symbol {
     /// [`Symbol::intern`] of `parts` joined, with no heap allocation when they come to at most
     /// 64 bytes.
     pub fn intern_concat(parts: &[&str]) -> Symbol {
-        let len = parts.iter().map(|it| it.len()).sum::<usize>();
+        // Reject lengths the record cannot represent before allocating the joined text.
+        let len = parts
+            .iter()
+            .try_fold(0usize, |sum, part| sum.checked_add(part.len()))
+            .filter(|&len| len <= u32::MAX as usize)
+            .expect("concatenated symbol exceeds the record length limit");
         let mut stack = [0u8; STACK];
         let mut heap;
         let buf: &mut [u8] = if len <= STACK {
@@ -32,6 +37,14 @@ impl Symbol {
 #[cfg(test)]
 mod tests {
     use crate::Symbol;
+
+    #[test]
+    #[should_panic(expected = "concatenated symbol exceeds the record length limit")]
+    fn oversized_join_is_rejected_before_allocation() {
+        let part = "x".repeat(1 << 16);
+        let parts = vec![part.as_str(); 1 << 16];
+        Symbol::intern_concat(&parts);
+    }
 
     /// The copies this replaced: the parts joined into a growable buffer, then interned.
     fn joined_reference(parts: &[&str]) -> Symbol {

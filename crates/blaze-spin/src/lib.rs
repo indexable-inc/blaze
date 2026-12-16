@@ -32,7 +32,7 @@ use core::hint;
 
 /// WebAssembly without threads (`wasm32-unknown-unknown`): one thread, nothing to give the CPU
 /// to, so a yield is nothing (std's `yield_now` there is the same no-op).
-#[cfg(all(not(blaze_check), target_family = "wasm"))]
+#[cfg(all(not(blaze_check), target_family = "wasm", not(unix), not(windows)))]
 fn yield_thread() {}
 
 #[cfg(all(not(blaze_check), not(unix), not(windows), not(target_family = "wasm")))]
@@ -223,6 +223,21 @@ pub fn busy_on(until: Duration, mut now: impl FnMut() -> Duration) {
 pub fn busy(long: Duration) {
     let start = monotonic();
     busy_on(long, || monotonic().saturating_sub(start));
+}
+
+#[cfg(all(test, not(blaze_check)))]
+#[test]
+fn spin_yields_only_until_the_park_boundary() {
+    let mut wait = SpinWait::new();
+    for _ in 0..SPINS {
+        assert!(wait.pause());
+    }
+    assert!(!wait.pause());
+    for _ in 0..YIELDS {
+        assert!(wait.spin());
+    }
+    assert!(!wait.spin());
+    assert!(!wait.spin());
 }
 
 #[cfg(test)]

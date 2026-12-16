@@ -215,7 +215,7 @@ pub fn prefetch<T>(at: *const T) {
 
 /// The first slot tagged `tag` that `hit` accepts, probing from `hash`'s home group in a table
 /// of `groups` (a power of two) until a group with an empty slot. `ctrl` loads group `g`'s
-/// word; a table never fills, so a miss ends.
+/// word. If no empty slot remains, a miss ends after one pass.
 #[inline]
 pub fn find<const SLOTS: usize, T>(
     hash: u64,
@@ -224,23 +224,44 @@ pub fn find<const SLOTS: usize, T>(
     ctrl: impl FnMut(usize) -> Ctrl<SLOTS>,
     hit: impl FnMut(At<SLOTS>) -> Option<T>,
 ) -> Option<T> {
-    find_or_vacant(hash, tag, groups, ctrl, hit).ok()
+    match probe(hash, tag, groups, ctrl, hit) {
+        Ok(found) => Some(found),
+        Err(_) => None,
+    }
 }
 
 /// [`find`], and on a miss the slot an insert of `hash` takes: the first empty slot of the
 /// group the probe stopped at, which is where [`vacant`] would put it. So a get-or-insert
 /// probes once either way; the vacancy holds until the table changes.
+/// Panics on a miss if the table has no empty slot.
 #[inline]
 pub fn find_or_vacant<const SLOTS: usize, T>(
     hash: u64,
     tag: u8,
     groups: usize,
+    ctrl: impl FnMut(usize) -> Ctrl<SLOTS>,
+    hit: impl FnMut(At<SLOTS>) -> Option<T>,
+) -> Result<T, At<SLOTS>> {
+    probe(hash, tag, groups, ctrl, hit)
+        .map_err(|at| at.expect("SwissTable miss without an empty slot"))
+}
+
+// DEAD is also a valid tag in append-only tables. An exhausted probe cannot
+// treat it as a vacancy without overwriting a potentially live value.
+#[inline]
+fn probe<const SLOTS: usize, T>(
+    hash: u64,
+    tag: u8,
+    groups: usize,
     mut ctrl: impl FnMut(usize) -> Ctrl<SLOTS>,
     mut hit: impl FnMut(At<SLOTS>) -> Option<T>,
-) -> Result<T, At<SLOTS>> {
+) -> Result<T, Option<At<SLOTS>>> {
+    if groups == 0 {
+        return Err(None);
+    }
     let mask = groups - 1;
     let mut group = home(hash, groups);
-    loop {
+    for _ in 0..groups {
         let word = ctrl(group);
         for slot in word.matching(tag) {
             if let Some(found) = hit(At { group, slot, ctrl: word }) {
@@ -248,29 +269,32 @@ pub fn find_or_vacant<const SLOTS: usize, T>(
             }
         }
         if let Some(slot) = word.empty().first() {
-            return Err(At { group, slot, ctrl: word });
+            return Err(Some(At { group, slot, ctrl: word }));
         }
         group = (group + 1) & mask;
     }
+    Err(None)
 }
 
 /// The first empty slot from `hash`'s home group, where an insert of `hash` goes: the group a
-/// [`find`] of it stops at. For the table's one writer.
+/// [`find`] of it stops at. For the table's one writer. Panics if no slot is empty.
 #[inline]
 pub fn vacant<const SLOTS: usize>(
     hash: u64,
     groups: usize,
     mut ctrl: impl FnMut(usize) -> Ctrl<SLOTS>,
 ) -> At<SLOTS> {
+    assert!(groups > 0, "SwissTable has no groups");
     let mask = groups - 1;
     let mut group = home(hash, groups);
-    loop {
+    for _ in 0..groups {
         let word = ctrl(group);
         if let Some(slot) = word.empty().first() {
             return At { group, slot, ctrl: word };
         }
         group = (group + 1) & mask;
     }
+    panic!("SwissTable has no empty slot")
 }
 
 /// Slots in a group of an [`Index`]: a control word and six `u32`s, 32 bytes aligned to 32, so
@@ -896,6 +920,48 @@ mod tests {
             assert!(Ctrl::<SLOTS>(words[stop.group]).empty().any());
             assert_eq!(stop.ctrl.0, words[stop.group]);
         }
+    }
+
+    #[test]
+    fn exhausted_lookup_visits_each_group_once() {
+        let mut reads = 0usize;
+        let miss = find::<2, usize>(
+            1,
+            live_tag(1),
+            2,
+            |group| {
+                assert!(reads < 2);
+                assert_eq!(group, 1 - reads);
+                reads += 1;
+                Ctrl(0x8080)
+            },
+            |at| Some(at.index()),
+        );
+        assert_eq!(miss, None);
+        assert_eq!(reads, 2);
+        // Append-only tables may have a live key tagged 0x80 in the last group.
+        let hit = find_or_vacant::<2, usize>(
+            1,
+            tag(1),
+            2,
+            |_| Ctrl(0x8080),
+            |at| (at.index() == 1).then_some(at.index()),
+        );
+        assert_eq!(hit, Ok(1));
+    }
+
+    #[test]
+    #[should_panic(expected = "SwissTable miss without an empty slot")]
+    fn exhausted_insert_probe_rejects_tombstones() {
+        let mut word = Some(Ctrl::<2>(0x8080));
+        let _ = find_or_vacant(0, live_tag(0), 1, |_| word.take().expect("repeated group"), |_| None::<()>);
+    }
+
+    #[test]
+    #[should_panic(expected = "SwissTable has no empty slot")]
+    fn exhausted_vacancy_rejects_full_table() {
+        let mut word = Some(Ctrl::<2>(0xffff));
+        vacant(0, 1, |_| word.take().expect("repeated group"));
     }
 
     #[test]
