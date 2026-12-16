@@ -67,6 +67,7 @@ use blaze_build::data::DataRecord;
 use blaze_build::layout::{ClosureFacts, IntRepr, LayoutFacts, Missing, ReprAttrs, ValidRange};
 use blaze_build::coroutine_state::{LaidState, StateName};
 use blaze_build::{Abi, Adts, BuildError, Instance, InstanceKey, Intrinsic, StateNiche, StateShape, StaticItem};
+use blaze_hash::cap::{Map, OrderSet};
 use blaze_ids::key::{Field, KeyPart, KeyWriter, PartWriter, Read, Refusal, RefusalTag, Seq, kinds};
 use blaze_ids::{ContentId, Domain, Hasher};
 use blaze_own::Alloc;
@@ -79,21 +80,21 @@ use crate::symbols::{SymbolError, decode_instance, encode_instance_into};
 
 /// Every answer's digest: the question's kind ([`KIND`]) and the answer ([`VALUE`]), written by
 /// `blaze_ids::key` (docs/plan/design/key-parts.md), so a refusal, "none" and a value are
-/// three parts that never meet. Version 2: version 1 fed hand-made parts (a refused question's
-/// `b"refused"` beside `None`'s discriminant), whose bytes these are not. No stored answer of
-/// version 1 is ever compared with one of version 2: a read list lives only in a code entry,
-/// found by its code key, and that key holds `ProducerId<CodeBuilder>`, the digest of the
-/// sources of blaze-ladder and every crate it is built of (blaze-cli build.rs,
-/// `CODE_BUILDER_SOURCE`), which this file and blaze-ids are; the version moves anyway, so the
-/// claim does not rest on that table alone.
-static ANSWER: Domain = Domain::new("blaze-ladder code entry read answer 2");
+/// three parts that never meet. Version 3 replaces version 2's type trees with canonical DAGs
+/// and gives `OutRef` its own tag. The containing code entry also keys on
+/// `ProducerId<CodeBuilder>`, which includes this source (blaze-cli build.rs,
+/// `CODE_BUILDER_SOURCE`).
+static ANSWER: Domain = Domain::new("blaze-ladder code entry read answer 3");
 /// An answer's first field: its question's kind.
 const KIND: Field = Field::new(1);
 /// An answer's second field: the answer.
 const VALUE: Field = Field::new(2);
 
-/// The most nodes one type in an answer may have.
+/// Maximum canonical definitions in a term, also bounding its active DFS path.
 pub const TERM_NODES: usize = 1 << 16;
+
+/// Maximum child slots across distinct reachable handles, counting repeated edges.
+pub const TERM_EDGES: usize = 1 << 20;
 
 /// The most questions one build may log.
 pub const READS_CAP: usize = 1 << 20;
@@ -212,7 +213,7 @@ impl ReadKind {
 /// Why a read list was not made or not read.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ReadsError {
-    /// A type in the answer to `kind` of `item` has more than [`TERM_NODES`] nodes.
+    /// A type in the answer to `kind` of `item` exceeds [`TERM_NODES`] or [`TERM_EDGES`].
     TermTooLarge { kind: ReadKind, item: ItemKey },
     /// A type handle of the answer to `kind` of `item` is past its table.
     Malformed { kind: ReadKind, item: ItemKey },
@@ -244,7 +245,7 @@ impl fmt::Display for ReadsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let rule = "a code entry's read list (blaze-ladder code_reads.rs)";
         match *self {
-            ReadsError::TermTooLarge { kind, item } => write!(f, "{rule}: {} of item {:#x} is a type of more than {TERM_NODES} nodes", kind.as_str(), item.0),
+            ReadsError::TermTooLarge { kind, item } => write!(f, "{rule}: {} of item {:#x} exceeds the type limit of {TERM_NODES} canonical nodes or {TERM_EDGES} edges", kind.as_str(), item.0),
             ReadsError::Malformed { kind, item } => write!(f, "{rule}: {} of item {:#x} names a type past its table", kind.as_str(), item.0),
             ReadsError::TwoAnswers { kind, item } => write!(f, "{rule}: {} of item {:#x} was answered two ways in one build", kind.as_str(), item.0),
             ReadsError::Symbol { kind, item, why } => write!(f, "{rule}: {} of item {:#x} has no instance name: {why}", kind.as_str(), item.0),
@@ -482,16 +483,16 @@ impl<'a> ReadLog<'a> {
         };
         for &(q_start, q_len, answer, kind, item) in rows.0.iter() {
             let q = &bytes[q_start as usize..q_start as usize + q_len as usize];
-            match out.last() {
-                Some(&(ls, ll, was)) if &bytes[ls as usize..ls as usize + ll as usize] == q => {
-                    if was != answer {
-                        return Err(ReadsError::TwoAnswers { kind, item });
-                    }
+            let previous = out.last().copied().filter(|&(ls, ll, _)| {
+                &bytes[ls as usize..ls as usize + ll as usize] == q
+            });
+            if let Some((_, _, was)) = previous {
+                if was != answer {
+                    return Err(ReadsError::TwoAnswers { kind, item });
                 }
-                _ => {
-                    with alloc = scratch {
-                        out.push((q_start, q_len, answer));
-                    }
+            } else {
+                with alloc = scratch {
+                    out.push((q_start, q_len, answer));
                 }
             }
         }
@@ -589,16 +590,8 @@ impl core::hash::Hasher for Fed<'_> {
     }
 }
 
-/// `list`'s children pushed so the first is popped first; its length.
-fn kids(stack: &mut CapVec<PTy>, types: PTys<'_>, list: List) -> Result<u32, Stop> using alloc: Alloc<'_> {
-    let all = types.list(list).map_err(|_| Stop::Malformed)?;
-    stack.extend_from_iter(all.iter().rev().copied());
-    Ok(all.len() as u32)
-}
-
-/// Where [`term`] writes a type's nodes: a key's [`PartWriter`] (a read answer), or a raw
-/// [`Hasher`] for front2/program.rs's object-trait shape (domain "blaze-ladder front2 object
-/// trait 4"), whose bytes stay what they were until that writer moves to `blaze_ids::key`.
+/// Both read answers and front2/program.rs's object-trait shape use the same
+/// versioned term stream, including when the outer hash is a raw [`Hasher`].
 pub(crate) trait TermOut {
     /// One node's tag and scalars.
     fn node(&mut self, value: impl Hash);
@@ -616,131 +609,179 @@ impl TermOut for PartWriter<'_> {
     }
 }
 
-/// Type `t` of `types` into `out` by its structure, pre-order: each node's tag, its scalars and
-/// its lists' lengths, then its children. No handle of the table is written, so one type in
-/// two tables (or two runs) digests the same; at most [`TERM_NODES`] nodes. Each node's tag
-/// fixes its scalars and its children's count, so the nodes of a type are one self-delimiting
-/// value. `scratch` holds the walk's node stack.
-pub(crate) fn term(out: &mut impl TermOut, t: PTy, types: PTys<'_>, scratch: Alloc<'_>) -> Result<(), Stop> {
-    let mut stack = guard(CapVec::new(), scratch);
-    with alloc = scratch {
-        term_nodes(out, t, types, &mut stack.0)
+const TERM_DAG_V1: u8 = 255;
+const TERM_END: u8 = 254;
+
+fn term_tag(node: PNode) -> u8 {
+    match node {
+        PNode::Bool => 0,
+        PNode::Char => 1,
+        PNode::Int(_) => 2,
+        PNode::Uint(_) => 3,
+        PNode::Float(_) => 4,
+        PNode::Str => 5,
+        PNode::Never => 6,
+        PNode::Tuple(_) => 7,
+        PNode::Ref(..) => 8,
+        PNode::Ptr(..) => 9,
+        PNode::Array(..) => 10,
+        PNode::Slice(_) => 11,
+        PNode::Pat(..) => 12,
+        PNode::Adt(..) => 13,
+        PNode::FnDef(..) => 14,
+        PNode::FnPtr(..) => 15,
+        PNode::Closure { .. } => 16,
+        PNode::Future(..) => 17,
+        PNode::Coroutine { .. } => 18,
+        PNode::Param(_) => 19,
+        PNode::Alias { .. } => 20,
+        PNode::Opaque(..) => 21,
+        PNode::Infer => 22,
+        PNode::Error => 23,
+        PNode::ConstValue { .. } => 24,
+        PNode::ConstParam(_) => 25,
+        PNode::Dynamic(_) => 26,
+        PNode::ExTrait(..) => 27,
+        PNode::ExProj { .. } => 28,
+        PNode::ExAuto(_) => 29,
+        PNode::Foreign(_) => 30,
+        PNode::Record(..) => 31,
+        PNode::Union(_) => 32,
+        PNode::OutRef(_) => 33,
     }
 }
 
-fn term_nodes(out: &mut impl TermOut, t: PTy, types: PTys<'_>, stack: &mut CapVec<PTy>) -> Result<(), Stop> using alloc: Alloc<'_> {
-    stack.push(t);
-    let mut seen = 0usize;
-    while let Some(t) = stack.pop() {
-        seen += 1;
-        if seen > TERM_NODES || stack.len() > TERM_NODES {
-            return Err(Stop::TooLarge);
+/// Each tag fixes the scalar fields and (with any list length) the number of
+/// child ordinals that follow. Handles never enter either output writer.
+fn term_head(out: &mut impl TermOut, node: PNode) {
+    out.node(term_tag(node));
+    match node {
+        PNode::Bool | PNode::Char | PNode::Str | PNode::Never | PNode::Infer | PNode::Error
+        | PNode::OutRef(_) | PNode::Array(..) | PNode::Slice(_) => {}
+        PNode::Int(it) => out.node(it),
+        PNode::Uint(it) => out.node(it),
+        PNode::Float(it) => out.node(it),
+        PNode::Tuple(l) | PNode::Pat(_, l) | PNode::Dynamic(l) | PNode::Union(l) => out.node(l.len),
+        PNode::Ref(m, _) | PNode::Ptr(m, _) => out.node(m),
+        PNode::Adt(key, l) | PNode::FnDef(key, l) | PNode::Opaque(key, l) | PNode::ExTrait(key, l) => out.node((key, l.len)),
+        PNode::FnPtr(l, header) => out.node((header, l.len)),
+        PNode::Closure { owner, ordinal, args } | PNode::Coroutine { owner, ordinal, args } => out.node((owner, ordinal, args.len)),
+        PNode::Future(expr, ..) => out.node(expr),
+        PNode::Param(i) | PNode::ConstParam(i) => out.node(i),
+        PNode::Alias { trait_, name, args } | PNode::ExProj { trait_, name, args, .. } => out.node((trait_, name, args.len)),
+        PNode::ConstValue { bits, .. } => out.node(bits),
+        PNode::ExAuto(key) | PNode::Foreign(key) => out.node(key),
+        PNode::Record(s, l) => out.node((s.0, l.len)),
+    }
+}
+
+/// Declaration order from `PTys::children_of`, borrowing even a shared wide list.
+#[derive(Clone, Copy)]
+struct TermChildren<'a> {
+    prefix: Option<PTy>,
+    list: &'a [PTy],
+    suffix: Option<PTy>,
+}
+
+impl<'a> TermChildren<'a> {
+    fn new(types: PTys<'a>, node: PNode, remaining: &mut usize) -> Result<Self, Stop> {
+        let list = |l| types.list(l).map_err(|_| Stop::Malformed);
+        let (prefix, list, suffix): (_, &[PTy], _) = match node {
+            PNode::Tuple(l) | PNode::Record(_, l) | PNode::Union(l) | PNode::Adt(_, l) | PNode::FnDef(_, l) | PNode::FnPtr(l, _)
+            | PNode::Opaque(_, l) | PNode::Closure { args: l, .. } | PNode::Coroutine { args: l, .. }
+            | PNode::Alias { args: l, .. } | PNode::Dynamic(l) | PNode::ExTrait(_, l) => (None, list(l)?, None),
+            PNode::Ref(_, t) | PNode::OutRef(t) | PNode::Ptr(_, t) | PNode::Slice(t) | PNode::ConstValue { ty: t, .. } => (Some(t), &[], None),
+            PNode::Future(_, a, b) | PNode::Array(a, b) => (Some(a), &[], Some(b)),
+            PNode::Pat(base, ranges) => (Some(base), list(ranges)?, None),
+            PNode::ExProj { args, term, .. } => (None, list(args)?, Some(term)),
+            PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_) | PNode::Str
+            | PNode::Never | PNode::Param(_) | PNode::ConstParam(_) | PNode::Infer | PNode::Error | PNode::ExAuto(_)
+            | PNode::Foreign(_) => (None, &[], None),
+        };
+        let arity = list.len() + usize::from(prefix.is_some()) + usize::from(suffix.is_some());
+        *remaining = remaining.checked_sub(arity).ok_or(Stop::TooLarge)?;
+        Ok(Self { prefix, list, suffix })
+    }
+
+    fn get(self, i: usize) -> Option<PTy> {
+        let Some(slot) = i.checked_sub(usize::from(self.prefix.is_some())) else { return self.prefix };
+        if slot == self.list.len() { self.suffix } else { self.list.get(slot).copied() }
+    }
+}
+
+/// Write each distinct structure once, in first DFS completion order. A definition's
+/// ordinal is its position, and the last definition is the root. Even in a flat table
+/// with duplicate nodes, a repeated subtree can only revisit definitions already
+/// emitted by its first occurrence. Thus neither sharing nor table order affects the
+/// stream. The end byte separates adjacent terms in both writers.
+pub(crate) fn term(out: &mut impl TermOut, t: PTy, types: PTys<'_>, scratch: Alloc<'_>) -> Result<(), Stop> {
+    let root = types.node(t).map_err(|_| Stop::Malformed)?;
+    let mut remaining = TERM_EDGES;
+    let children = TermChildren::new(types, root, &mut remaining)?;
+    out.node(TERM_DAG_V1);
+    if remaining == TERM_EDGES {
+        term_head(out, root);
+    } else {
+        with alloc = scratch {
+            term_nodes(out, t, types, children, remaining)?;
         }
-        let node = types.node(t).map_err(|_| Stop::Malformed)?;
-        match node {
-            PNode::Bool => out.node(0u8),
-            PNode::Char => out.node(1u8),
-            PNode::Int(it) => out.node((2u8, it)),
-            PNode::Uint(it) => out.node((3u8, it)),
-            PNode::Float(it) => out.node((4u8, it)),
-            PNode::Str => out.node(5u8),
-            PNode::Never => out.node(6u8),
-            PNode::Tuple(l) => {
-                let n = kids(stack, types, l)?;
-                out.node((7u8, n));
+    }
+    out.node(TERM_END);
+    Ok(())
+}
+
+fn term_nodes<'a>(out: &mut impl TermOut, root: PTy, types: PTys<'a>, children: TermChildren<'a>, mut remaining: usize) -> Result<(), Stop> using alloc: Alloc<'_> {
+    // Charge each handle's entire arity before descent. Every non-root handle,
+    // child ordinal and sequence insertion consumes an already charged edge.
+    let mut frames = guard(CapVec::new(), alloc);
+    let mut ordinals = guard(CapVec::<u32>::new(), alloc);
+    let mut seen = guard(Map::<PTy, Option<u32>>::new(), alloc);
+    let mut sequences = guard(OrderSet::new(), alloc);
+    let mut definitions = guard(OrderSet::new(), alloc);
+    seen.0.insert(root, None);
+    frames.0.push((root, children, 0usize));
+    while let Some(&(t, children, first_id)) = frames.0.last() {
+        if let Some(child) = children.get(ordinals.0.len() - first_id) {
+            match seen.0.get(&child).copied() {
+                Some(Some(id)) => ordinals.0.push(id),
+                Some(None) => return Err(Stop::Malformed), // edge to an active ancestor
+                None => {
+                    // A proper subtree of a finite term differs from every ancestor.
+                    if frames.0.len() >= TERM_NODES {
+                        return Err(Stop::TooLarge);
+                    }
+                    let node = types.node(child).map_err(|_| Stop::Malformed)?;
+                    let children = TermChildren::new(types, node, &mut remaining)?;
+                    seen.0.insert(child, None);
+                    frames.0.push((child, children, ordinals.0.len()));
+                }
             }
-            PNode::Ref(m, p) => {
-                out.node((8u8, m));
-                stack.push(p);
+            continue;
+        }
+
+        // Intern exact (prefix, child) pairs so even rehashing a wide list uses
+        // fixed-size keys. Zero denotes the empty sequence. Only the definition
+        // ordinals, never these internal sequence numbers, reach the stream.
+        let mut sequence = 0usize;
+        for &id in &ordinals.0[first_id..] {
+            sequence = sequences.0.insert_full((sequence, id)).0 + 1;
+        }
+        let shape = blaze_typeck::node_shape(types.node(t).map_err(|_| Stop::Malformed)?);
+        let (index, fresh) = definitions.0.insert_full((shape, sequence));
+        let id = u32::try_from(index).map_err(|_| Stop::TooLarge)?;
+        if fresh {
+            if index >= TERM_NODES {
+                return Err(Stop::TooLarge);
             }
-            PNode::OutRef(p) => {
-                out.node(27u8);
-                stack.push(p);
-            }
-            PNode::Ptr(m, p) => {
-                out.node((9u8, m));
-                stack.push(p);
-            }
-            PNode::Array(elem, len) => {
-                out.node(10u8);
-                stack.push(len);
-                stack.push(elem);
-            }
-            PNode::Slice(p) => {
-                out.node(11u8);
-                stack.push(p);
-            }
-            PNode::Pat(base, ranges) => {
-                let n = kids(stack, types, ranges)?;
-                stack.push(base);
-                out.node((12u8, n));
-            }
-            PNode::Adt(key, l) => {
-                let n = kids(stack, types, l)?;
-                out.node((13u8, key, n));
-            }
-            PNode::FnDef(key, l) => {
-                let n = kids(stack, types, l)?;
-                out.node((14u8, key, n));
-            }
-            PNode::FnPtr(l, header) => {
-                let n = kids(stack, types, l)?;
-                out.node((15u8, header, n));
-            }
-            PNode::Closure { owner, ordinal, args } => {
-                let n = kids(stack, types, args)?;
-                out.node((16u8, owner, ordinal, n));
-            }
-            PNode::Future(expr, output, interior) => {
-                out.node((17u8, expr));
-                stack.push(interior);
-                stack.push(output);
-            }
-            PNode::Coroutine { owner, ordinal, args } => {
-                let n = kids(stack, types, args)?;
-                out.node((18u8, owner, ordinal, n));
-            }
-            PNode::Param(i) => out.node((19u8, i)),
-            PNode::Alias { trait_, name, args } => {
-                let n = kids(stack, types, args)?;
-                out.node((20u8, trait_, name, n));
-            }
-            PNode::Opaque(key, l) => {
-                let n = kids(stack, types, l)?;
-                out.node((21u8, key, n));
-            }
-            PNode::Infer => out.node(22u8),
-            PNode::Error => out.node(23u8),
-            PNode::ConstValue { ty, bits } => {
-                out.node((24u8, bits));
-                stack.push(ty);
-            }
-            PNode::ConstParam(i) => out.node((25u8, i)),
-            PNode::Dynamic(l) => {
-                let n = kids(stack, types, l)?;
-                out.node((26u8, n));
-            }
-            PNode::ExTrait(key, l) => {
-                let n = kids(stack, types, l)?;
-                out.node((27u8, key, n));
-            }
-            PNode::ExProj { trait_, name, args, term } => {
-                stack.push(term);
-                let n = kids(stack, types, args)?;
-                out.node((28u8, trait_, name, n));
-            }
-            PNode::ExAuto(key) => out.node((29u8, key)),
-            // An extern type, by its item: a tag no earlier node had.
-            PNode::Foreign(key) => out.node((30u8, key)),
-            PNode::Record(s, l) => {
-                let n = kids(stack, types, l)?;
-                out.node((31u8, s.0, n));
-            }
-            PNode::Union(l) => {
-                let n = kids(stack, types, l)?;
-                out.node((32u8, n));
+            term_head(out, shape);
+            for &child in &ordinals.0[first_id..] {
+                out.node(child);
             }
         }
+        seen.0.insert(t, Some(id));
+        let _ = frames.0.pop();
+        ordinals.0.truncate(first_id);
+        ordinals.0.push(id);
     }
     Ok(())
 }
@@ -889,9 +930,10 @@ impl Refused {
     }
 
     fn of_build(why: &BuildError) -> Refused {
-        match why {
-            BuildError::Select(why) => Refused::of_resolve(why),
-            _ => Refused::Build,
+        if let BuildError::Select(why) = why {
+            Refused::of_resolve(why)
+        } else {
+            Refused::Build
         }
     }
 }
@@ -902,7 +944,7 @@ fn answer(kind: ReadKind, value: &(impl KeyPart + ?Sized)) -> ContentId {
 }
 
 /// The answer to a `kind` question that `fill` writes as one value, stopped where it stops (a
-/// type past its table or over [`TERM_NODES`]).
+/// type past its table or over [`TERM_NODES`] or [`TERM_EDGES`]).
 fn answer_with(kind: ReadKind, fill: impl FnOnce(&mut PartWriter<'_>) -> Result<(), Stop>) -> Result<ContentId, Stop> {
     let mut key = KeyWriter::new(&ANSWER);
     key.field(KIND, &kind).field_with(VALUE, fill)?;
@@ -1635,19 +1677,17 @@ pub fn verify_today<'r>(
             }
             ReadKind::CoroutineState | ReadKind::CoroutineNiche => {
                 let ordinal = u32::try_from(extra).map_err(|_| ReadsError::Question)?;
-                match kind {
-                    ReadKind::CoroutineState => {
-                        let _ = recorded.coroutine_state(item, ordinal, &args, ground.view());
-                    }
-                    _ => {
-                        let _ = recorded.coroutine_niche(item, ordinal, &args, ground.view());
-                    }
+                if kind == ReadKind::CoroutineState {
+                    let _ = recorded.coroutine_state(item, ordinal, &args, ground.view());
+                } else {
+                    let _ = recorded.coroutine_niche(item, ordinal, &args, ground.view());
                 }
             }
             ReadKind::ForeignStatic | ReadKind::ForeignFn => {
-                let today = match kind {
-                    ReadKind::ForeignStatic => beyond.foreign_static(item),
-                    _ => beyond.foreign_fn(item),
+                let today = if kind == ReadKind::ForeignStatic {
+                    beyond.foreign_static(item)
+                } else {
+                    beyond.foreign_fn(item)
                 };
                 match today {
                     Ok(symbol) if kind == ReadKind::ForeignStatic => log.ask_foreign_static(item, symbol),
@@ -1699,10 +1739,11 @@ pub fn verify_today<'r>(
             }
             ReadKind::ConstBlock | ReadKind::Promoted => {
                 let expr = ExprId(u32::try_from(extra).map_err(|_| ReadsError::Question)?);
-                match kind {
-                    ReadKind::ConstBlock => recorded.const_block_value(item, expr, &args),
-                    _ => recorded.promoted_value(item, expr, &args),
-                };
+                if kind == ReadKind::ConstBlock {
+                    recorded.const_block_value(item, expr, &args);
+                } else {
+                    recorded.promoted_value(item, expr, &args);
+                }
             }
             ReadKind::Static => {
                 recorded.static_item(item);
@@ -1829,6 +1870,179 @@ pub fn verify(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_term_variant_has_a_distinct_tag() {
+        use blaze_typeck::{FloatTy, FnPtrHeader, IntTy, RecordSchema, UintTy};
+        let p = PTy(0);
+        let l = List::EMPTY;
+        let k = ItemKey(0);
+        // Keep each fixture beside its pattern. A new variant makes the match incomplete.
+        macro_rules! check_tags {
+            ($($pattern:pat => $example:expr),+ $(,)?) => {{
+                let mut seen = [false; 256];
+                assert_ne!(TERM_DAG_V1, TERM_END);
+                seen[usize::from(TERM_DAG_V1)] = true;
+                seen[usize::from(TERM_END)] = true;
+                for node in [$($example),+] {
+                    match node {
+                        $($pattern => assert_eq!(node, $example),)+
+                    }
+                    let tag = term_tag(node);
+                    assert!(!seen[usize::from(tag)], "duplicate tag {tag} for {node:?}");
+                    seen[usize::from(tag)] = true;
+                }
+            }};
+        }
+        check_tags! {
+            PNode::Bool => PNode::Bool,
+            PNode::Char => PNode::Char,
+            PNode::Int(..) => PNode::Int(IntTy::I8),
+            PNode::Uint(..) => PNode::Uint(UintTy::U8),
+            PNode::Float(..) => PNode::Float(FloatTy::F32),
+            PNode::Str => PNode::Str,
+            PNode::Never => PNode::Never,
+            PNode::Tuple(..) => PNode::Tuple(l),
+            PNode::Record(..) => PNode::Record(RecordSchema::EMPTY, l),
+            PNode::Union(..) => PNode::Union(l),
+            PNode::Ref(..) => PNode::Ref(Mutbl::Not, p),
+            PNode::OutRef(..) => PNode::OutRef(p),
+            PNode::Ptr(..) => PNode::Ptr(Mutbl::Not, p),
+            PNode::Array(..) => PNode::Array(p, p),
+            PNode::Slice(..) => PNode::Slice(p),
+            PNode::Pat(..) => PNode::Pat(p, l),
+            PNode::Adt(..) => PNode::Adt(k, l),
+            PNode::FnDef(..) => PNode::FnDef(k, l),
+            PNode::FnPtr(..) => PNode::FnPtr(l, FnPtrHeader::RUST),
+            PNode::Closure { .. } => PNode::Closure { owner: k, ordinal: 0, args: l },
+            PNode::Future(..) => PNode::Future(ExprId(0), p, p),
+            PNode::Coroutine { .. } => PNode::Coroutine { owner: k, ordinal: 0, args: l },
+            PNode::Param(..) => PNode::Param(0),
+            PNode::Alias { .. } => PNode::Alias { trait_: k, name: Name(0), args: l },
+            PNode::Opaque(..) => PNode::Opaque(k, l),
+            PNode::Infer => PNode::Infer,
+            PNode::Error => PNode::Error,
+            PNode::ConstValue { .. } => PNode::ConstValue { ty: p, bits: 0 },
+            PNode::ConstParam(..) => PNode::ConstParam(0),
+            PNode::Dynamic(..) => PNode::Dynamic(l),
+            PNode::ExTrait(..) => PNode::ExTrait(k, l),
+            PNode::ExProj { .. } => PNode::ExProj { trait_: k, name: Name(0), args: l, term: p },
+            PNode::ExAuto(..) => PNode::ExAuto(k),
+            PNode::Foreign(..) => PNode::Foreign(k),
+        }
+    }
+
+    // Record exact typed parts, including the boundaries of TermOut calls.
+    #[derive(Debug, Default, PartialEq, Eq)]
+    struct TermTape(Vec<Vec<u8>>);
+
+    impl TermOut for TermTape {
+        fn node(&mut self, value: impl Hash) {
+            let mut buf = [0u8; 256];
+            let mut tape = blaze_ids::key::Tape::new(&mut buf);
+            tape.part(&ByHash(value));
+            let Ok(bytes) = tape.bytes() else { panic!("term part exceeds tape") };
+            self.0.push(bytes.to_vec());
+        }
+    }
+
+    #[test]
+    fn diamond_terms_are_linear_and_independent_of_sharing() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let encode = |root, types: PTys<'_>| {
+            let mut tape = TermTape::default();
+            term(&mut tape, root, types, alloc).expect("depth 30 fits the DAG budget");
+            tape
+        };
+        let mut table = PortableTys::new_in(alloc);
+        let mut root = table.intern(PNode::Bool).expect("leaf");
+        for level in 1..=30 {
+            let pair = table.intern_list(&[root, root]).expect("shared children");
+            root = table.intern(PNode::Tuple(pair)).expect("tuple");
+            if level == 16 {
+                // Fully expand the diamond into 131071 handles, but only 17 definitions.
+                let leaves = 1u32 << 16;
+                let mut nodes = std::vec![PNode::Bool; leaves as usize];
+                let mut lists = Vec::new();
+                for i in 0..leaves - 1 {
+                    lists.extend_from_slice(&[PTy(2 * i), PTy(2 * i + 1)]);
+                    nodes.push(PNode::Tuple(List { start: 2 * i, len: 2 }));
+                }
+                let expanded = encode(PTy(2 * leaves - 2), PTys::flat(&nodes, &lists));
+                assert_eq!(expanded, encode(root, table.view()));
+            }
+        }
+        let shared = encode(root, table.view());
+        // Prefix, leaf, 30 tuples (tag, length, two ordinals), end.
+        assert_eq!(shared.0.len(), 1 + 1 + 30 * 4 + 1);
+
+        // Flat views can have multiple handles for the same structure. Use two copies
+        // at every level, disjoint list offsets, and an unrelated node at index zero.
+        let mut nodes = std::vec![PNode::Never, PNode::Bool, PNode::Bool];
+        let mut lists = Vec::new();
+        for level in 0..30u32 {
+            for copy in 0..2u32 {
+                lists.extend_from_slice(&[PTy(2 * level + 1), PTy(2 * level + 2)]);
+                nodes.push(PNode::Tuple(List { start: 4 * level + 2 * copy, len: 2 }));
+            }
+        }
+        let flat = PTy(61);
+        assert_eq!(shared, encode(flat, PTys::flat(&nodes, &lists)));
+        nodes[2] = PNode::Char;
+        let different = encode(flat, PTys::flat(&nodes, &lists));
+        assert_ne!(shared, different);
+        lists.swap(0, 1);
+        assert_ne!(different, encode(flat, PTys::flat(&nodes, &lists)), "child order matters");
+    }
+
+    struct TermCount(usize);
+
+    impl TermOut for TermCount {
+        fn node(&mut self, _: impl Hash) {
+            self.0 += 1;
+        }
+    }
+
+    #[test]
+    fn shared_pattern_lists_charge_full_arity_before_descent() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let depth = 1024u32;
+        let arity = TERM_EDGES / depth as usize;
+        let ranges = List { start: 0, len: (arity - 1) as u32 };
+        let lists = std::vec![PTy(0); arity - 1];
+        let mut nodes = std::vec![PNode::Bool];
+        for i in 0..=depth {
+            nodes.push(PNode::Pat(PTy(i), ranges));
+        }
+        let types = PTys::flat(&nodes, &lists);
+        let mut refused = TermCount(0);
+        assert_eq!(term(&mut refused, PTy(depth + 1), types, alloc), Err(Stop::TooLarge));
+        assert_eq!(refused.0, 1, "only the version precedes refusal");
+
+        let small = 32u32;
+        let mut count = TermCount(0);
+        term(&mut count, PTy(small), types, alloc).expect("shared lists fit");
+        assert_eq!(count.0, 3 + small as usize * (2 + arity));
+    }
+
+    #[test]
+    fn shallow_tuple_charges_each_fresh_definition() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let len = TERM_NODES as u32;
+        let mut nodes: Vec<_> = (0..len).map(PNode::Param).collect();
+        let lists: Vec<_> = (0..len).map(PTy).collect();
+        nodes.push(PNode::Tuple(List { start: 0, len }));
+        let mut count = TermCount(0);
+        assert_eq!(term(&mut count, PTy(len), PTys::flat(&nodes, &lists), alloc), Err(Stop::TooLarge));
+        assert_eq!(count.0, 1 + 2 * TERM_NODES, "all parameters fit, the tuple does not");
+    }
+
+    #[test]
+    fn cyclic_term_is_malformed() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let nodes = [PNode::Slice(PTy(0))];
+        assert_eq!(term(&mut TermTape::default(), PTy(0), PTys::flat(&nodes, &[]), alloc), Err(Stop::Malformed));
+    }
 
     #[test]
     fn verify_today_reports_only_newly_kept_rows() {

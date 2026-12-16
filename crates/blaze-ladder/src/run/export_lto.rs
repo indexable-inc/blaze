@@ -5,7 +5,7 @@
 //! typed error ([`ExportLtoError`]), the cache and progress/clock seams ([`ExportLtoCache`],
 //! [`LtoProgressSink`]) and timings ([`ExportLtoTimes`]), the `BLZLIR03` pre-LTO [`BuiltLir`]
 //! codec ([`encode_built_lir`], [`decode_built_lir`]) and its key ([`built_lir_cache_key`]), the
-//! IEEE-754 libm call lowering run before inlining ([`prepare_built_lir_in_place`]), static
+//! typed float intrinsic lowering run before inlining ([`prepare_built_lir_in_place`]), static
 //! loop-heat scoring for hot-body ranking, and the non-seed keep/expand filters.
 
 use core::alloc::Allocator;
@@ -16,13 +16,13 @@ use blaze_emit::Isa;
 use blaze_hash::{FixedState, Map};
 use blaze_hex::Hex;
 use blaze_lir::{
-    Block, BlockKind, Field, Flags, Layout, Op, Ty, VerifyError,
-    func::{Conv, FnAttrs, Inline, ParamKind, RefId, SigId, SigRec},
+    Block, BlockKind, Flags, Layout, Op, Ty, VerifyError,
+    func::{FnAttrs, Inline, ParamKind, SigId, SigRec},
     inline::InlinePolicy,
     op::{Word, walk},
     pgo::{PgoRecordError, PgoSiteTable},
     simplify::SimplifyError,
-    verify,
+    verify_in,
 };
 use blaze_own::cap::Vec as CapVec;
 use blaze_own::{Alloc, SharedAlloc, SpinMutex, SpinMutexOpts, Vec, Yield};
@@ -707,7 +707,8 @@ const SEC_C_TEXT: usize = 8;
 const SEC_DECLARED: usize = 9;
 pub use all_crates::{LTO_SCC_CACHE_MAGIC, LTO_THIN_SUMMARY_MAGIC};
 /// Hash domain for canonical [`LtoProducerId`] derivation (Rule 21, Rule 54).
-const LTO_ID_DOMAIN: &str = "blaze v2 lto producer id 2";
+/// Version 3 excludes bodies that replaced foreign C calls by spelling alone.
+const LTO_ID_DOMAIN: &str = "blaze v2 lto producer id 3";
 /// Hash domain for cached pre-LTO [`BuiltLir`] keys (Rule 21, Rule 54; v2 binds strongly-typed
 /// [`LtoProducerId`] and `blaze_tier::record::MAGIC` so cross-version `HomeLtoCache` records can
 /// never collide).
@@ -872,18 +873,95 @@ impl From<ParLtoErr> for ExportLtoError {
 
 type DeclaredRow = (ItemKey, Vec<u8, SharedAlloc<'static>>);
 
-/// Lowers hardware-exact IEEE-754 libm calls in `built` in place for `machine` and verifies the
-/// rewritten LIR if changed.
-pub fn prepare_built_lir_in_place<A: core::alloc::Allocator>(
+/// Only the intrinsic table carries an operation identity. A BuiltCallee::C is a
+/// source-level link name, even on Darwin (Mach-O decoration happens at export).
+/// Neither its spelling nor a C signature rules out interposition, errno or unwind.
+fn scalar_float_op(verified: blaze_lir::Verified<'_>, at: usize, machine: Machine) -> Option<Op> {
+    use blaze_build::intrinsics::target::float;
+
+    let view = verified.view();
+    if view.op(at) != Op::TargetIntrinsic || view.flags(at) != Flags::NONE {
+        return None;
+    }
+    let id = view.operands(at).intrinsic();
+    let name = core::str::from_utf8(view.intrinsic_name(id)).expect("verified intrinsic name");
+    // rint and nearbyint read the rounding mode. Nearest cannot express that.
+    if !blaze_lir::op::is_pure_target_intrinsic(name) {
+        return None;
+    }
+    let call = float::named(name)?;
+    let ty = call.shape.elem();
+    let sig = view.sig(SigId(view.intrinsics[id.index()].sig));
+    if call.shape.lanes().is_some()
+        || sig.bits & SigRec::VARIADIC != 0
+        || sig.params.len() != call.func.arity()
+        || sig.rets.len() != 1
+        || !sig.params.iter().chain(sig.rets.iter()).all(|p| {
+            Ty(p.ty) == ty && ParamKind::from_byte(p.kind) == Some(ParamKind::Value)
+        })
+    {
+        return None;
+    }
+    let op = call.func.op();
+    let unary = matches!(op, Op::Sqrt | Op::Fabs | Op::Floor | Op::Ceil | Op::Ftrunc | Op::Fround | Op::Nearest);
+    let supported = match machine.arch {
+        Arch::Arm64 => unary || op == Op::Fma,
+        Arch::X86_64 => {
+            unary || matches!(op, Op::Fcopysign | Op::FminNum | Op::FmaxNum)
+                || (op == Op::Fma && machine.features & Machine::FMA != 0)
+        }
+        Arch::Nvptx64 | Arch::Amdgpu => false,
+    };
+    supported.then_some(op)
+}
+
+/// Canonicalize verified scalar math intrinsics before inlining. No instruction
+/// changes position, so SSA values, block starts and both invoke edges stay valid.
+pub fn prepare_built_lir_in_place<A: Allocator>(
     built: &mut BuiltLir<A>,
     machine: Machine,
     scratch: Alloc<'_>,
 ) -> Result<bool, VerifyError> {
-    let lowered = with alloc = scratch { lower_ieee_libm_calls(built, machine) };
-    if lowered {
-        verify(built.func.view())?;
+    if built.func.intrinsics.is_empty() {
+        return Ok(false);
     }
-    Ok(lowered)
+    let verified = verify_in(built.func.view(), scratch)?;
+    let view = verified.view();
+    let Some(first) = (0..view.len()).find(|&i| scalar_float_op(verified, i, machine).is_some()) else {
+        return Ok(false);
+    };
+    let mut ops = Vec::from_slice_in(view.ops, scratch);
+    let mut data = Vec::from_slice_in(view.data, scratch);
+    let mut extra = Vec::with_capacity_in(view.extra.len(), scratch);
+    let mut copied = 0;
+    let mut removed = 0u32;
+    for at in first..view.len() {
+        if !matches!(view.op(at).info().layout, Layout::Extra(_)) {
+            continue;
+        }
+        data[at] -= removed;
+        if let Some(op) = scalar_float_op(verified, at, machine) {
+            // Verified extra is contiguous. Remove [intrinsic, argc], leaving
+            // binary and ternary operands in place. Unary ops store their value in data.
+            let start = usize::try_from(view.data[at]).expect("verified extra offset");
+            extra.extend_from_slice(&view.extra[copied..start]);
+            copied = start + 2;
+            removed += 2;
+            if matches!(op.info().layout, Layout::Data(_)) {
+                data[at] = view.extra[copied];
+                copied += 1;
+                removed += 1;
+            }
+            ops[at] = op.to_byte();
+        }
+    }
+    extra.extend_from_slice(&view.extra[copied..]);
+    verify_in(blaze_lir::View { ops: &ops, data: &data, extra: &extra, ..view }, scratch)?;
+    built.func.ops.as_mut_slice().copy_from_slice(&ops);
+    built.func.data.as_mut_slice().copy_from_slice(&data);
+    built.func.extra.clear();
+    built.func.extra.extend_from_slice(&extra);
+    Ok(true)
 }
 
 /// Zero-copy verified view over a 16-byte-aligned `BLZLIR03` mapped record (zero `Vec` allocs).
@@ -1470,404 +1548,6 @@ fn put_at<T, A: core::alloc::Allocator>(
     Err(ParLtoErr::BadRef { symbol, what, ref_id })
 }
 
-/// Appends `(symbol, bytes)` to `out` if `symbol` is not already present.
-fn push_vtable_datum(
-    out: &mut Vec<(Symbol, Vec<u8, SharedAlloc<'static>>), SharedAlloc<'static>>,
-    symbol: Symbol,
-    bytes: &[u8],
-    alloc: SharedAlloc<'static>,
-) {
-    if out.iter().any(|(s, _)| *s == symbol) {
-        return;
-    }
-    let mut copied: Vec<u8, SharedAlloc<'static>> = Vec::with_capacity_in(bytes.len(), alloc);
-    copied.extend_from_slice(bytes);
-    out.push((symbol, copied));
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct LibmOp {
-    op: Op,
-    ty: Ty,
-    arity: u8,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct LoweredLibmCall {
-    op: Op,
-    ty: Ty,
-    arity: u8,
-    args: [u32; 3],
-    /// `Some(normal_blk)` when lowering an `Op::Invoke` terminator (emits `Op::Jump(normal_blk)`
-    /// right after the native float op); `None` when lowering an `Op::Call`.
-    invoke_normal: Option<u32>,
-}
-
-fn op_byte(op: Op) -> Option<u8> {
-    let idx = Op::ALL.iter().position(|&o| o == op)?;
-    u8::try_from(idx).ok()
-}
-
-/// Maps an IEEE-754 C libm symbol name (with or without a leading `_`) to its exact hardware LIR
-/// op, gated strictly to ops supported by `blaze-emit`'s `opt` backend for `machine`.
-///
-/// (`Op::Fcopysign` is intentionally omitted because neither `opt/isel.rs` nor `opt/x86_64.rs`
-/// supports it yet.)
-fn match_ieee_libm(raw_name: &str, machine: Machine) -> Option<LibmOp> {
-    let name = raw_name.strip_prefix('_').unwrap_or(raw_name);
-    let candidate = match name {
-        "fmaf" => LibmOp { op: Op::Fma, ty: Ty::F32, arity: 3 },
-        "fma" => LibmOp { op: Op::Fma, ty: Ty::F64, arity: 3 },
-        "sqrtf" => LibmOp { op: Op::Sqrt, ty: Ty::F32, arity: 1 },
-        "sqrt" => LibmOp { op: Op::Sqrt, ty: Ty::F64, arity: 1 },
-        "fabsf" => LibmOp { op: Op::Fabs, ty: Ty::F32, arity: 1 },
-        "fabs" => LibmOp { op: Op::Fabs, ty: Ty::F64, arity: 1 },
-        "floorf" => LibmOp { op: Op::Floor, ty: Ty::F32, arity: 1 },
-        "floor" => LibmOp { op: Op::Floor, ty: Ty::F64, arity: 1 },
-        "ceilf" => LibmOp { op: Op::Ceil, ty: Ty::F32, arity: 1 },
-        "ceil" => LibmOp { op: Op::Ceil, ty: Ty::F64, arity: 1 },
-        "truncf" => LibmOp { op: Op::Ftrunc, ty: Ty::F32, arity: 1 },
-        "trunc" => LibmOp { op: Op::Ftrunc, ty: Ty::F64, arity: 1 },
-        "rintf" | "nearbyintf" | "roundevenf" => LibmOp { op: Op::Nearest, ty: Ty::F32, arity: 1 },
-        "rint" | "nearbyint" | "roundeven" => LibmOp { op: Op::Nearest, ty: Ty::F64, arity: 1 },
-        "roundf" => LibmOp { op: Op::Fround, ty: Ty::F32, arity: 1 },
-        "round" => LibmOp { op: Op::Fround, ty: Ty::F64, arity: 1 },
-        _ => return None,
-    };
-    let supported = match machine.arch {
-        Arch::Arm64 => true,
-        Arch::X86_64 => candidate.op == Op::Fma && (machine.features & Machine::FMA) != 0,
-        Arch::Nvptx64 | Arch::Amdgpu => false,
-    };
-    if supported { Some(candidate) } else { None }
-}
-
-/// Checks whether instruction `inst` is a non-variadic `Conv::C` `Op::Call` or `Op::Invoke` to an
-/// exact IEEE-754 libm function supported by `opt` on `machine` with matching signature and types.
-fn detect_libm_call<A: core::alloc::Allocator>(built: &BuiltLir<A>, inst: usize, machine: Machine) -> Option<LoweredLibmCall> {
-    let view = built.func.view();
-    let op = Op::from_byte(*view.ops.get(inst)?)?;
-    if !matches!(op, Op::Call | Op::Invoke) {
-        return None;
-    }
-    let extra_start = usize::try_from(*view.data.get(inst)?).ok()?;
-    let ref_word = *view.extra.get(extra_start)?;
-    let sig_word = *view.extra.get(extra_start.checked_add(1)?)?;
-    let (invoke_normal, args_len_pos) = if op == Op::Invoke {
-        let normal_blk = *view.extra.get(extra_start.checked_add(2)?)?;
-        let normal_idx = usize::try_from(normal_blk).ok()?;
-        if normal_blk == 0 || normal_idx >= view.blocks() || normal_idx >= view.block_kinds.len() {
-            return None;
-        }
-        let normal_block = Block(normal_blk);
-        if view.block_kind(normal_block).is_landing() || !view.params(normal_block).is_empty() {
-            return None;
-        }
-        (Some(normal_blk), extra_start.checked_add(4)?)
-    } else {
-        (None, extra_start.checked_add(2)?)
-    };
-
-    let place_idx = super::session::func_place(&view, RefId(ref_word))?;
-    let BuiltCallee::C { start, len } = *built.funcs.get(place_idx)? else {
-        return None;
-    };
-    let c_name = built.c_str(start, len)?;
-    let libm = match_ieee_libm(c_name, machine)?;
-    let arity = usize::from(libm.arity);
-
-    let sig_rec = view.sigs.get(SigId(sig_word).index())?;
-    if Conv::from_byte(sig_rec.conv) != Some(Conv::C)
-        || (sig_rec.bits & SigRec::VARIADIC) != 0
-        || usize::from(sig_rec.params) != arity
-        || sig_rec.rets != 1
-    {
-        return None;
-    }
-    let sig_first = usize::try_from(sig_rec.first).ok()?;
-    // IEEE libm operands and the single result all have the same value type.
-    let sig_ret_pos = sig_first.checked_add(arity)?;
-    for p in view.sig_params.get(sig_first..=sig_ret_pos)? {
-        if Ty(p.ty) != libm.ty || ParamKind::from_byte(p.kind) != Some(ParamKind::Value) {
-            return None;
-        }
-    }
-
-    if Ty(*view.tys.get(inst)?) != libm.ty {
-        return None;
-    }
-    let argc = usize::try_from(*view.extra.get(args_len_pos)?).ok()?;
-    if argc != arity {
-        return None;
-    }
-    let args_start = args_len_pos.checked_add(1)?;
-    let arg_words = view.extra.get(args_start..args_start.checked_add(arity)?)?;
-    let mut args = [0u32; 3];
-    for (k, &v) in arg_words.iter().enumerate() {
-        let v_idx = usize::try_from(v).ok()?;
-        if Ty(*view.tys.get(v_idx)?) != libm.ty {
-            return None;
-        }
-        if let Some(slot) = args.get_mut(k) {
-            *slot = v;
-        }
-    }
-
-    Some(LoweredLibmCall {
-        op: libm.op,
-        ty: libm.ty,
-        arity: libm.arity,
-        args,
-        invoke_normal,
-    })
-}
-
-fn remap_val(val_map: &[u32], old: u32) -> Option<u32> {
-    let idx = usize::try_from(old).ok()?;
-    val_map.get(idx).copied()
-}
-
-fn copy_remapped_values(
-    words: &mut impl Iterator<Item = u32>,
-    val_map: &[u32],
-    out_extra: &mut CapVec<u32>,
-) -> Option<()> using alloc: Alloc<'_> {
-    let count = words.next()?;
-    out_extra.push(count);
-    for _ in 0..count {
-        out_extra.push(remap_val(val_map, words.next()?)?);
-    }
-    Some(())
-}
-
-fn copy_remapped_extra(
-    old_extra: &[u32],
-    start: usize,
-    fields: &[Field],
-    ty: Ty,
-    old_tys: &[u16],
-    val_map: &[u32],
-    out_extra: &mut CapVec<u32>,
-) -> Option<()> using alloc: Alloc<'_> {
-    let mut words = old_extra.iter().copied().skip(start);
-    let mut last_value = None;
-    for &field in fields {
-        match field {
-            Field::Value => {
-                let v = words.next()?;
-                last_value = Some(v);
-                out_extra.push(remap_val(val_map, v)?);
-            }
-            Field::Block
-            | Field::Imm
-            | Field::Offset
-            | Field::IntCond
-            | Field::FloatCond
-            | Field::Rmw
-            | Field::Ref
-            | Field::Sig
-            | Field::Slot
-            | Field::Intrinsic
-            | Field::Asm => out_extra.push(words.next()?),
-            Field::Target | Field::Values => {
-                if field == Field::Target {
-                    out_extra.push(words.next()?);
-                }
-                copy_remapped_values(&mut words, val_map, out_extra)?;
-            }
-            Field::Blocks | Field::Mask | Field::Const => {
-                let count = if field == Field::Const {
-                    ty.const_words()
-                } else {
-                    let count = words.next()?;
-                    out_extra.push(count);
-                    count
-                };
-                for _ in 0..count {
-                    out_extra.push(words.next()?);
-                }
-            }
-            Field::Cases => {
-                let scrut_idx = usize::try_from(last_value?).ok()?;
-                let width = Ty(*old_tys.get(scrut_idx)?).const_words();
-                let count = words.next()?;
-                out_extra.push(count);
-                for _ in 0..count {
-                    for _ in 0..width {
-                        out_extra.push(words.next()?);
-                    }
-                    out_extra.push(words.next()?); // target block
-                    copy_remapped_values(&mut words, val_map, out_extra)?;
-                }
-            }
-        }
-    }
-    Some(())
-}
-
-/// Lowers hardware-exact IEEE-754 libm `Op::Call` / `Op::Invoke` instructions in `built` to native
-/// LIR float ops supported by `opt` on `machine`, rebuilding `extra` contiguously and preserving
-/// SSA numbering across `Op::Invoke -> [Op::Fma/Sqrt/..., Op::Jump(normal)]` expansions.
-///
-/// Running this immediately after `maker.build_lir` turns `std::f32::mul_add` / `std::f64::mul_add`
-/// / `sqrt` wrappers into tiny unwind-free pure leaves that `lto_optimize_module` inlines directly
-/// into caller loops (exposing `Op::Fma` to `gemm.rs` SME2 `FMOPA.S`/`FMOPA.D`).
-/// Returns `true` iff at least one call/invoke was lowered.
-fn lower_ieee_libm_calls<A: core::alloc::Allocator>(built: &mut BuiltLir<A>, machine: Machine) -> bool using alloc: Alloc<'_> {
-    let n = built.func.ops.len();
-    if n == 0 || built.funcs.is_empty() || built.c_text.is_empty() {
-        return false;
-    }
-
-    // Fast path: scan before allocating any rewrite buffers.
-    let Some((first_idx, first_hit)) = (0..n)
-        .find_map(|i| detect_libm_call(built, i, machine).map(|hit| (i, hit)))
-    else {
-        return false;
-    };
-    rewrite_libm_calls(built, machine, first_idx, first_hit).is_some()
-}
-
-/// Stage all columns before committing. A failed remap leaves the original body intact.
-fn rewrite_libm_calls<A: core::alloc::Allocator>(
-    built: &mut BuiltLir<A>,
-    machine: Machine,
-    first_idx: usize,
-    first_hit: LoweredLibmCall,
-) -> Option<()> using alloc: Alloc<'_> {
-    let n = built.func.ops.len();
-    let mut rewrites = guard(CapVec::from_elem(None, n), alloc);
-    *rewrites.0.get_mut(first_idx)? = Some(first_hit);
-    let mut extra_insts = usize::from(first_hit.invoke_normal.is_some());
-    for i in (first_idx + 1)..n {
-        if let Some(hit) = detect_libm_call(built, i, machine) {
-            if hit.invoke_normal.is_some() {
-                extra_insts = extra_insts.saturating_add(1);
-            }
-            *rewrites.0.get_mut(i)? = Some(hit);
-        }
-    }
-
-    let mut val_map = guard(CapVec::with_capacity(n), alloc);
-    let mut next_inst = 0u32;
-    for i in 0..n {
-        val_map.0.push(next_inst);
-        next_inst = next_inst.checked_add(1)?;
-        if matches!(rewrites.0.get(i), Some(Some(r)) if r.invoke_normal.is_some()) {
-            next_inst = next_inst.checked_add(1)?;
-        }
-    }
-
-    let jump_byte = op_byte(Op::Jump)?;
-    let new_cap = n.saturating_add(extra_insts);
-    let mut new_ops = guard(CapVec::with_capacity(new_cap), alloc);
-    let mut new_flags = guard(CapVec::with_capacity(new_cap), alloc);
-    let mut new_tys = guard(CapVec::with_capacity(new_cap), alloc);
-    let mut new_data = guard(CapVec::with_capacity(new_cap), alloc);
-    let mut new_extra = guard(CapVec::with_capacity(built.func.extra.len()), alloc);
-    let mut new_attrs = guard(CapVec::with_capacity(new_cap), alloc);
-    let mut new_locs = guard(CapVec::with_capacity(new_cap), alloc);
-
-    {
-        let view = built.func.view();
-        for i in 0..n {
-            let old_loc = *view.locs.get(i)?;
-            if let Some(Some(hit)) = rewrites.0.get(i).copied() {
-                let byte = op_byte(hit.op)?;
-                let data_word = if hit.arity == 1 {
-                    let [a0_old, ..] = hit.args;
-                    remap_val(val_map.0.as_slice(), a0_old)?
-                } else {
-                    let pos = u32::try_from(new_extra.0.len()).ok()?;
-                    for k in 0..usize::from(hit.arity) {
-                        let arg = *hit.args.get(k)?;
-                        let mapped = remap_val(val_map.0.as_slice(), arg)?;
-                        new_extra.0.push(mapped);
-                    }
-                    pos
-                };
-                new_ops.0.push(byte);
-                new_flags.0.push(Flags::NONE.0);
-                new_tys.0.push(hit.ty.0);
-                new_data.0.push(data_word);
-                new_attrs.0.push(0);
-                new_locs.0.push(old_loc);
-
-                if let Some(normal_blk) = hit.invoke_normal {
-                    let jump_pos = u32::try_from(new_extra.0.len()).ok()?;
-                    new_ops.0.push(jump_byte);
-                    new_flags.0.push(Flags::NONE.0);
-                    new_tys.0.push(Ty::NONE.0);
-                    new_data.0.push(jump_pos);
-                    new_attrs.0.push(0);
-                    new_locs.0.push(old_loc);
-                    new_extra.0.push(normal_blk);
-                    new_extra.0.push(0);
-                }
-                continue;
-            }
-
-            let old_op_byte = *view.ops.get(i)?;
-            let old_op = Op::from_byte(old_op_byte)?;
-            let old_flag = *view.flags.get(i)?;
-            let old_ty_raw = *view.tys.get(i)?;
-            let old_data = *view.data.get(i)?;
-            let old_attr = *view.attrs.get(i)?;
-
-            let new_data_word = match old_op.info().layout {
-                Layout::None => 0,
-                Layout::Data(Field::Value) => remap_val(val_map.0.as_slice(), old_data)?,
-                Layout::Data(_) => old_data,
-                Layout::Extra(fields) => {
-                    let pos = u32::try_from(new_extra.0.len()).ok()?;
-                    let old_start = usize::try_from(old_data).ok()?;
-                    copy_remapped_extra(
-                        view.extra,
-                        old_start,
-                        fields,
-                        Ty(old_ty_raw),
-                        view.tys,
-                        val_map.0.as_slice(),
-                        &mut new_extra.0,
-                    )?;
-                    pos
-                }
-            };
-
-            new_ops.0.push(old_op_byte);
-            new_flags.0.push(old_flag);
-            new_tys.0.push(old_ty_raw);
-            new_data.0.push(new_data_word);
-            new_attrs.0.push(old_attr);
-            new_locs.0.push(old_loc);
-        }
-    }
-
-    let mut new_block_starts = guard(CapVec::with_capacity(built.func.block_starts.len()), alloc);
-    for &old_start in built.func.block_starts.iter() {
-        let mapped = remap_val(val_map.0.as_slice(), old_start)?;
-        new_block_starts.0.push(mapped);
-    }
-
-    built.func.ops.clear();
-    built.func.ops.extend_from_slice(new_ops.0.as_slice());
-    built.func.flags.clear();
-    built.func.flags.extend_from_slice(new_flags.0.as_slice());
-    built.func.tys.clear();
-    built.func.tys.extend_from_slice(new_tys.0.as_slice());
-    built.func.data.clear();
-    built.func.data.extend_from_slice(new_data.0.as_slice());
-    built.func.extra.clear();
-    built.func.extra.extend_from_slice(new_extra.0.as_slice());
-    built.func.attrs.clear();
-    built.func.attrs.extend_from_slice(new_attrs.0.as_slice());
-    built.func.locs.clear();
-    built.func.locs.extend_from_slice(new_locs.0.as_slice());
-    built.func.block_starts.clear();
-    built.func.block_starts.extend_from_slice(new_block_starts.0.as_slice());
-    Some(())
-}
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct LoopHeat {
     max_depth: u32,
@@ -2265,9 +1945,9 @@ mod tests {
     use super::*;
     use blaze_emit::{ScratchOrder, OptRecordAbiOpts};
     use blaze_lir::{
-        Builder, Full,
+        Builder, Full, verify,
         builder::{Param, Variadic},
-        func::RefKind,
+        func::{Conv, RefKind},
     };
     use blaze_tier::{CallClobbers, Os as TierOs};
     use crate::code_records::{InstanceNames, emit_code_record_for_machine_with_abi};
@@ -2341,68 +2021,88 @@ mod tests {
     }
 
     #[test]
-    fn lowers_call_fmaf_and_underscored_fma() {
+    fn elf_arm64_preserves_underscored_foreign_sqrt() {
         let alloc = blaze_own::testing::heap().alloc();
-        for (name, ty) in [("fmaf", Ty::F32), ("_fmaf", Ty::F32), ("fma", Ty::F64), ("_fma", Ty::F64)] {
-            let mut built = build_c_call_fn(name, &[ty, ty, ty], ty, Variadic::No, alloc);
-            let lowered = with alloc = alloc { lower_ieee_libm_calls(&mut built, arm64_machine()) };
-            assert!(lowered, "{name} should lower");
-            verify(built.func.view()).expect("lowered LIR must verify");
-
-            let view = built.func.view();
-            let call_count = (0..view.len()).filter(|&i| matches!(view.op(i), Op::Call | Op::Invoke)).count();
-            assert_eq!(call_count, 0, "{name} should have no calls left");
-
-            let fma_inst = (0..view.len()).find(|&i| view.op(i) == Op::Fma).expect("expected Op::Fma");
-            assert_eq!(Ty(view.tys[fma_inst]), ty);
-            assert_eq!(view.flags(fma_inst), Flags::NONE);
-            let mut ops = view.operands(fma_inst);
-            assert_eq!(ops.value().0, 0);
-            assert_eq!(ops.value().0, 1);
-            assert_eq!(ops.value().0, 2);
-        }
-    }
-
-    #[test]
-    fn lowers_call_unary_ieee_libm_ops_on_arm64() {
-        let alloc = blaze_own::testing::heap().alloc();
-        let cases = [
-            ("sqrtf", Ty::F32, Op::Sqrt),
-            ("sqrt", Ty::F64, Op::Sqrt),
-            ("_sqrtf", Ty::F32, Op::Sqrt),
-            ("fabsf", Ty::F32, Op::Fabs),
-            ("fabs", Ty::F64, Op::Fabs),
-            ("floorf", Ty::F32, Op::Floor),
-            ("floor", Ty::F64, Op::Floor),
-            ("ceilf", Ty::F32, Op::Ceil),
-            ("ceil", Ty::F64, Op::Ceil),
-            ("truncf", Ty::F32, Op::Ftrunc),
-            ("trunc", Ty::F64, Op::Ftrunc),
-            ("rintf", Ty::F32, Op::Nearest),
-            ("rint", Ty::F64, Op::Nearest),
-            ("roundf", Ty::F32, Op::Fround),
-            ("round", Ty::F64, Op::Fround),
-        ];
-        for (name, ty, expected_op) in cases {
+        let linux = Machine { os: TierOs::Linux, ..arm64_machine() };
+        for (name, ty) in [("_sqrt", Ty::F64), ("_sqrtf", Ty::F32)] {
             let mut built = build_c_call_fn(name, &[ty], ty, Variadic::No, alloc);
-            let lowered = with alloc = alloc { lower_ieee_libm_calls(&mut built, arm64_machine()) };
-            assert!(lowered, "{name} should lower");
-            verify(built.func.view()).expect("lowered unary libm LIR must verify");
-
-            let view = built.func.view();
-            assert_eq!(
-                (0..view.len()).filter(|&i| matches!(view.op(i), Op::Call | Op::Invoke)).count(),
-                0
-            );
-            let inst = (0..view.len()).find(|&i| view.op(i) == expected_op).expect("expected lowered unary op");
-            assert_eq!(Ty(view.tys[inst]), ty);
-            assert_eq!(view.flags(inst), Flags::NONE);
-            assert_eq!(view.operands(inst).value().0, 0);
+            assert!(!prepare_built_lir_in_place(&mut built, linux, alloc).expect("valid call"));
+            assert_eq!(built.func.view().op(1), Op::Call);
+            assert_eq!(built.c_text.as_slice(), name.as_bytes());
         }
     }
 
     #[test]
-    fn lowers_chained_invoke_fmaf_and_sqrtf_and_verifies() {
+    fn darwin_preserves_unverified_names_and_rust_overrides() {
+        let alloc = blaze_own::testing::heap().alloc();
+        for name in ["sqrt", "_sqrt", "\x01_sqrt", "llvm.sqrt.f64", "user_sqrt"] {
+            let mut built = build_c_call_fn(name, &[Ty::F64], Ty::F64, Variadic::No, alloc);
+            assert!(!prepare_built_lir_in_place(&mut built, arm64_machine(), alloc).expect("valid call"));
+            assert_eq!(built.func.view().op(1), Op::Call);
+            built.funcs[0] = BuiltCallee::Symbol(Symbol::of_name(name));
+            assert!(!prepare_built_lir_in_place(&mut built, arm64_machine(), alloc).expect("valid override"));
+            assert_eq!(built.func.view().op(1), Op::Call);
+        }
+    }
+
+    fn math_intrinsics(ty: Ty, first_name: &str, alloc: Alloc<'static>) -> BuiltLir<Alloc<'static>> {
+        use blaze_build::intrinsics::target::float;
+
+        let mut b: Builder<Alloc<'static>, Full> = Builder::new_in(64, alloc);
+        let p = Param::of(ty);
+        let ternary = b.sig(Conv::C, Variadic::No, &[p, p, p], &[p]);
+        let unary = b.sig(Conv::C, Variadic::No, &[p], &[p]);
+        b.set_signature(ternary);
+        let fma = if ty == Ty::F32 { "llvm.fma.f32" } else { "llvm.fma.f64" };
+        let fma_id = b.intrinsic(fma, ternary);
+        let arity = float::named(first_name).expect("known float intrinsic").func.arity();
+        let first_sig = if arity == 2 { b.sig(Conv::C, Variadic::No, &[p, p], &[p]) } else { unary };
+        let first_id = b.intrinsic(first_name, first_sig);
+        let foreign = b.reference(RefKind::Func, 0);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let a = b.param(ty);
+        let x = b.param(ty);
+        let c = b.param(ty);
+        let value = b.target_intrinsic(first_id, &[a, x][..arity]);
+        let product = b.target_intrinsic(fma_id, &[value, x, c]);
+        let result = b.call(Flags::NONE, foreign, unary, &[product]);
+        b.ret(&[result]);
+        let name = if ty == Ty::F32 { "sqrtf" } else { "sqrt" };
+        make_built_with_c_callees(b.finish_checked().expect("valid intrinsic body"), &[name], alloc)
+    }
+
+    #[test]
+    fn darwin_lowers_only_verified_scalar_math_in_a_mixed_body() {
+        let alloc = blaze_own::testing::heap().alloc();
+        for (ty, name) in [(Ty::F32, "llvm.sqrt.f32"), (Ty::F64, "llvm.sqrt.f64")] {
+            let mut built = math_intrinsics(ty, name, alloc);
+            assert!(prepare_built_lir_in_place(&mut built, arm64_machine(), alloc).expect("valid math"));
+            let view = built.func.view();
+            assert_eq!(view.op(3), Op::Sqrt);
+            assert_eq!(view.operands(3).value().0, 0);
+            assert_eq!(view.op(4), Op::Fma);
+            let mut args = view.operands(4);
+            assert_eq!([args.value().0, args.value().0, args.value().0], [3, 1, 2]);
+            assert_eq!(view.op(5), Op::Call);
+            assert_eq!(view.operands(6).values().get(0).0, 5);
+            assert!(!prepare_built_lir_in_place(&mut built, arm64_machine(), alloc).expect("idempotent"));
+        }
+    }
+
+    #[test]
+    fn preserves_rounding_mode_reads_and_mismatched_intrinsic_types() {
+        let alloc = blaze_own::testing::heap().alloc();
+        for name in ["llvm.rint.f32", "llvm.nearbyint.f32", "llvm.sqrt.f64"] {
+            let mut built = math_intrinsics(Ty::F32, name, alloc);
+            assert!(prepare_built_lir_in_place(&mut built, arm64_machine(), alloc).expect("valid FMA"));
+            assert_eq!(built.func.view().op(3), Op::TargetIntrinsic);
+            assert_eq!(built.func.view().op(4), Op::Fma);
+        }
+    }
+
+    #[test]
+    fn preserves_chained_foreign_invokes_and_cleanup() {
         let alloc = blaze_own::testing::heap().alloc();
         let mut b: Builder<Alloc<'static>, Full> = Builder::new_in(64, alloc);
         let own_sig = b.sig(
@@ -2450,27 +2150,9 @@ mod tests {
         let func = b.finish_checked().expect("valid initial invoke LIR");
         let mut built = make_built_with_c_callees(func, &["fmaf", "sqrtf"], alloc);
 
-        let lowered = with alloc = alloc { lower_ieee_libm_calls(&mut built, arm64_machine()) };
-        assert!(lowered);
-        verify(built.func.view()).expect("lowered invoke LIR must verify");
-
-        let view = built.func.view();
-        assert_eq!(
-            (0..view.len()).filter(|&i| matches!(view.op(i), Op::Call | Op::Invoke)).count(),
-            0,
-            "all libm invokes should be lowered"
-        );
-        let fma_inst = (0..view.len()).find(|&i| view.op(i) == Op::Fma).expect("expected Op::Fma");
-        let sqrt_inst = (0..view.len()).find(|&i| view.op(i) == Op::Sqrt).expect("expected Op::Sqrt");
-        assert_eq!(view.op(fma_inst + 1), Op::Jump);
-        assert_eq!(view.op(sqrt_inst + 1), Op::Jump);
-
-        let ret_inst = (0..view.len()).find(|&i| view.op(i) == Op::Return).expect("expected Op::Return");
-        let ret_val = view.operands(ret_inst).values().get(0);
-        assert_eq!(view.op(ret_val.index()), Op::Fadd);
-        let mut final_ops = view.operands(ret_val.index());
-        assert_eq!(final_ops.value().index(), sqrt_inst);
-        assert_eq!(final_ops.value().index(), fma_inst);
+        let before = built.func.clone();
+        assert!(!prepare_built_lir_in_place(&mut built, arm64_machine(), alloc).expect("valid invokes"));
+        assert_eq!(built.func.view(), before.view());
     }
 
     #[test]
@@ -2492,7 +2174,7 @@ mod tests {
             ("fmaf", &[Ty::F32, Ty::F32, Ty::F32][..], Ty::F32, Variadic::Yes),
         ] {
             let mut built = build_c_call_fn(name, params, ret, variadic, alloc);
-            let lowered = with alloc = alloc { lower_ieee_libm_calls(&mut built, arm64_machine()) };
+            let lowered = prepare_built_lir_in_place(&mut built, arm64_machine(), alloc).expect("valid call");
             assert!(
                 !lowered,
                 "{name} ({params:?} -> {ret:?}, {variadic:?}) must not lower"
@@ -2503,20 +2185,37 @@ mod tests {
                 1
             );
         }
+    }
 
-        // x86-64 gating: `Op::Fma` requires `Machine::FMA`; `Op::Sqrt` is unsupported on x86-64 opt.
-        let mut fma_no_feat = build_c_call_fn("fmaf", &[Ty::F32, Ty::F32, Ty::F32], Ty::F32, Variadic::No, alloc);
-        let lowered = with alloc = alloc { lower_ieee_libm_calls(&mut fma_no_feat, x64_machine(0)) };
-        assert!(!lowered);
-
-        let mut fma_with_feat = build_c_call_fn("fmaf", &[Ty::F32, Ty::F32, Ty::F32], Ty::F32, Variadic::No, alloc);
-        let lowered = with alloc = alloc { lower_ieee_libm_calls(&mut fma_with_feat, x64_machine(Machine::FMA)) };
-        assert!(lowered);
-        verify(fma_with_feat.func.view()).expect("x86-64 FMA lowered LIR must verify");
-
-        let mut sqrt_x64 = build_c_call_fn("sqrtf", &[Ty::F32], Ty::F32, Variadic::No, alloc);
-        let lowered = with alloc = alloc { lower_ieee_libm_calls(&mut sqrt_x64, x64_machine(Machine::FMA | Machine::AVX2)) };
-        assert!(!lowered);
+    #[test]
+    fn x64_lowers_scalar_math_and_gates_fma() {
+        let alloc = blaze_own::testing::heap().alloc();
+        for (ty, name, op) in [
+            (Ty::F32, "llvm.sqrt.f32", Op::Sqrt),
+            (Ty::F64, "llvm.sqrt.f64", Op::Sqrt),
+            (Ty::F32, "llvm.fabs.f32", Op::Fabs),
+            (Ty::F64, "llvm.floor.f64", Op::Floor),
+            (Ty::F32, "llvm.ceil.f32", Op::Ceil),
+            (Ty::F64, "llvm.trunc.f64", Op::Ftrunc),
+            (Ty::F32, "llvm.round.f32", Op::Fround),
+            (Ty::F64, "llvm.roundeven.f64", Op::Nearest),
+            (Ty::F32, "llvm.copysign.f32", Op::Fcopysign),
+            (Ty::F64, "llvm.minnum.f64", Op::FminNum),
+            (Ty::F32, "llvm.maxnum.f32", Op::FmaxNum),
+        ] {
+            let mut built = math_intrinsics(ty, name, alloc);
+            assert!(prepare_built_lir_in_place(&mut built, x64_machine(0), alloc).expect("valid math"));
+            let view = built.func.view();
+            assert_eq!(view.op(3), op);
+            let mut args = view.operands(3);
+            assert_eq!(args.value().0, 0);
+            if matches!(op, Op::Fcopysign | Op::FminNum | Op::FmaxNum) {
+                assert_eq!(args.value().0, 1);
+            }
+            assert_eq!(view.op(4), Op::TargetIntrinsic);
+            assert!(prepare_built_lir_in_place(&mut built, x64_machine(Machine::FMA), alloc).expect("valid FMA"));
+            assert_eq!(built.func.view().op(4), Op::Fma);
+        }
     }
 
     fn build_straight_line_fn(is_cold: bool, alloc: Alloc<'static>) -> blaze_lir::Func<Alloc<'static>> {

@@ -21,6 +21,8 @@ use blaze_core::wait::Clock;
 use blaze_emit::Optimizer;
 use blaze_launch_rt::exec::Executable;
 use blaze_lir::{VerifyError, func::View, verify};
+#[cfg(any(test, all(target_arch = "aarch64", unix)))]
+use blaze_lir::{Ty, func::{Conv, Ext, FnAttrs, ParamKind, ParamRec, Sig, SigId}};
 use blaze_own::Alloc;
 use blaze_tier::{
     Arch, Machine, Names, Os, Outside, RoutinePlaces, Tier, TierError,
@@ -48,6 +50,10 @@ pub enum DirectExecError {
     /// The LIR function failed verification, so it is outside the direct pure-comptime subset
     /// (route to Tier 1 `bstd::procs::hermetic` instead).
     Verify(VerifyError),
+    /// The entry is outside the fixed C ABI supported by the native call sites.
+    UnsupportedSignature,
+    /// The requested call does not match the verified entry.
+    ArityMismatch { expected: usize, supplied: usize },
     /// `Optimizer` made no code for the function (e.g., external symbols / syscalls).
     Emit(TierError),
     /// The emitted code was not sealed into a record.
@@ -65,6 +71,8 @@ impl core::fmt::Display for DirectExecError {
         match self {
             Self::UnsupportedHost => write!(f, "direct LIR JIT comptime requires an aarch64 host"),
             Self::Verify(e) => write!(f, "LIR function requires Tier 1 hermetic execution: LIR verify failed: {e:?}"),
+            Self::UnsupportedSignature => write!(f, "direct comptime requires a fixed C entry with 0–2 plain i64 arguments and one i64 result"),
+            Self::ArityMismatch { expected, supplied } => write!(f, "direct comptime expected {expected} arguments, received {supplied}"),
             Self::Emit(e) => write!(f, "LIR function requires Tier 1 hermetic execution: {e:?}"),
             Self::Seal(e) => write!(f, "LIR function requires Tier 1 hermetic execution: seal failed: {e:?}"),
             Self::Place(e) => write!(f, "LIR function requires Tier 1 hermetic execution: place failed: {e:?}"),
@@ -99,11 +107,53 @@ impl Words for PureLeafWords {
     }
 }
 
+/// The only admitted entries are fixed C functions over unrestricted 64-bit words.
+#[cfg(any(test, all(target_arch = "aarch64", unix)))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ComptimeSig {
+    Nullary = 0,
+    Unary = 1,
+    Binary = 2,
+}
+
+#[cfg(any(test, all(target_arch = "aarch64", unix)))]
+impl ComptimeSig {
+    fn entry(verified: blaze_lir::Verified<'_>) -> Result<Self, DirectExecError> {
+        let view = verified.view();
+        if view.head.ptr_bits != 64 || view.head.attrs & (FnAttrs::NAKED | FnAttrs::NORETURN) != 0 {
+            return Err(DirectExecError::UnsupportedSignature);
+        }
+        Self::check(view.sig(SigId(view.head.sig)))
+    }
+
+    fn check(sig: Sig<'_>) -> Result<Self, DirectExecError> {
+        // Even a scalar with range facts need not accept arbitrary u64 inputs.
+        let word = ParamRec { ty: Ty::I64.0, kind: ParamKind::Value as u8, ext: Ext::None as u8, facts: 0 };
+        if sig.conv != Conv::C as u8 || sig.bits != 0 || sig.rets != [word] {
+            return Err(DirectExecError::UnsupportedSignature);
+        }
+        match sig.params {
+            [] => Ok(Self::Nullary),
+            [a] if *a == word => Ok(Self::Unary),
+            [a, b] if *a == word && *b == word => Ok(Self::Binary),
+            [..] => Err(DirectExecError::UnsupportedSignature),
+        }
+    }
+
+    fn require(self, requested: Self) -> Result<(), DirectExecError> {
+        if self != requested {
+            return Err(DirectExecError::ArityMismatch { expected: self as usize, supplied: requested as usize });
+        }
+        Ok(())
+    }
+}
+
 /// A compiled, executable native LIR comptime kernel backed by [`blaze_launch_rt::exec::Executable`]
 /// (strict W^X sealed RX memory, zero `libc`).
 #[cfg(all(target_arch = "aarch64", unix))]
 pub struct CompiledComptime {
     exec: Executable,
+    sig: ComptimeSig,
     code_bytes: usize,
     compile_time: Duration,
 }
@@ -117,6 +167,7 @@ impl CompiledComptime {
         let os = if cfg!(target_os = "macos") { Os::MacOs } else { Os::Linux };
         let machine = Machine { arch: Arch::Arm64, os, features: Machine::LSE };
         let verified = verify(view).map_err(DirectExecError::Verify)?;
+        let sig = ComptimeSig::entry(verified)?;
         let emitted = Optimizer::standalone().emit(verified, &PureNoNames, machine, alloc).map_err(DirectExecError::Emit)?;
 
         let sealed = seal(emitted).map_err(DirectExecError::Seal)?;
@@ -143,6 +194,7 @@ impl CompiledComptime {
 
         Ok(Self {
             exec,
+            sig,
             code_bytes,
             compile_time: clock.now().saturating_sub(start),
         })
@@ -157,24 +209,27 @@ impl CompiledComptime {
     }
 
     /// Invokes a 0-argument `() -> u64` pure comptime LIR function.
-    pub fn call0(&self) -> u64 {
-        // SAFETY: `self.exec` holds sealed AArch64 code verified by `Optimizer::standalone()`.
+    pub fn call0(&self) -> Result<u64, DirectExecError> {
+        self.sig.require(ComptimeSig::Nullary)?;
+        // SAFETY: the borrowed mapping owns the checked C () -> i64 entry.
         let f: extern "C" fn() -> u64 = unsafe { self.exec.as_fn() };
-        f()
+        Ok(f())
     }
 
     /// Invokes a 1-argument `(u64) -> u64` pure comptime LIR function.
-    pub fn call1(&self, a0: u64) -> u64 {
-        // SAFETY: `self.exec` holds sealed AArch64 code verified by `Optimizer::standalone()`.
+    pub fn call1(&self, a0: u64) -> Result<u64, DirectExecError> {
+        self.sig.require(ComptimeSig::Unary)?;
+        // SAFETY: the borrowed mapping owns the checked C (i64) -> i64 entry.
         let f: extern "C" fn(u64) -> u64 = unsafe { self.exec.as_fn() };
-        f(a0)
+        Ok(f(a0))
     }
 
     /// Invokes a 2-argument `(u64, u64) -> u64` pure comptime LIR function.
-    pub fn call2(&self, a0: u64, a1: u64) -> u64 {
-        // SAFETY: `self.exec` holds sealed AArch64 code verified by `Optimizer::standalone()`.
+    pub fn call2(&self, a0: u64, a1: u64) -> Result<u64, DirectExecError> {
+        self.sig.require(ComptimeSig::Binary)?;
+        // SAFETY: the borrowed mapping owns the checked C (i64, i64) -> i64 entry.
         let f: extern "C" fn(u64, u64) -> u64 = unsafe { self.exec.as_fn() };
-        f(a0, a1)
+        Ok(f(a0, a1))
     }
 }
 
@@ -185,7 +240,7 @@ pub fn exec_lir_u64_1(view: View<'_>, arg0: u64, clock: &dyn Clock, alloc: Alloc
     {
         let compiled = CompiledComptime::compile(view, clock, alloc)?;
         let exec_start = clock.now();
-        let value = compiled.call1(arg0);
+        let value = compiled.call1(arg0)?;
         let exec_time = clock.now().saturating_sub(exec_start);
         Ok(DirectExecResult {
             value,
@@ -205,10 +260,69 @@ pub fn exec_lir_u64_1(view: View<'_>, arg0: u64, clock: &dyn Clock, alloc: Alloc
 mod tests {
     use super::*;
     use blaze_lir::{
-        Flags, IntCond, Op, Ty,
         builder::{Builder, Full, Param, Variadic},
-        func::{BlockKind, Conv},
+        func::{BlockKind, SigRec},
     };
+    #[cfg(all(target_arch = "aarch64", unix))]
+    use blaze_lir::{Flags, IntCond, Op};
+
+    #[test]
+    fn rejects_non_word_and_non_c_signatures() {
+        let word = ParamRec { ty: Ty::I64.0, ..ParamRec::default() };
+        let base = Sig { conv: Conv::C as u8, bits: 0, params: &[word], rets: &[word] };
+        assert_eq!(ComptimeSig::check(Sig { params: &[], ..base }), Ok(ComptimeSig::Nullary));
+        assert_eq!(ComptimeSig::check(Sig { params: &[word, word], ..base }), Ok(ComptimeSig::Binary));
+        for sig in [
+            Sig { conv: Conv::BlazeResult as u8, ..base },
+            Sig { bits: SigRec::VARIADIC, ..base },
+            Sig { params: &[word, word, word], ..base },
+            Sig { rets: &[], ..base },
+            Sig { rets: &[word, word], ..base },
+        ] {
+            assert_eq!(ComptimeSig::check(sig), Err(DirectExecError::UnsupportedSignature));
+        }
+        for bad in [
+            ParamRec { ty: Ty::F64.0, ..word },
+            ParamRec { ty: Ty::I32.0, ..word },
+            ParamRec { kind: ParamKind::Sret as u8, ..word },
+            ParamRec { kind: ParamKind::Byval as u8, ..word },
+            ParamRec { ext: Ext::Zext as u8, ..word },
+            ParamRec { facts: 1, ..word },
+        ] {
+            assert_eq!(ComptimeSig::check(Sig { params: &[word, bad], ..base }), Err(DirectExecError::UnsupportedSignature));
+            assert_eq!(ComptimeSig::check(Sig { rets: &[bad], ..base }), Err(DirectExecError::UnsupportedSignature));
+        }
+    }
+
+    #[test]
+    fn only_the_actual_entry_arity_is_callable() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut b = Builder::<_, Full>::new_in(64, alloc);
+        let word = Param::of(Ty::I64);
+        // An unrelated first signature must not determine the entry's ABI.
+        let _other = b.sig(Conv::C, Variadic::No, &[], &[word]);
+        let own = b.sig(Conv::C, Variadic::No, &[word], &[word]);
+        b.set_signature(own);
+        let block = b.create_block(BlockKind::Normal);
+        b.begin(block);
+        let arg = b.param(Ty::I64);
+        b.ret(&[arg]);
+        let func = b.finish_checked().expect("identity LIR");
+        let sig = ComptimeSig::entry(verify(func.view()).expect("verified identity")).expect("word ABI");
+        assert_eq!(sig.require(ComptimeSig::Unary), Ok(()));
+        let zero = Err(DirectExecError::ArityMismatch { expected: 1, supplied: 0 });
+        let two = Err(DirectExecError::ArityMismatch { expected: 1, supplied: 2 });
+        assert_eq!(sig.require(ComptimeSig::Nullary), zero);
+        assert_eq!(sig.require(ComptimeSig::Binary), two);
+        #[cfg(all(target_arch = "aarch64", unix))]
+        {
+            let clock = blaze_core::wait::Monotonic::new();
+            let compiled = CompiledComptime::compile(func.view(), &clock, alloc).expect("compile identity");
+            assert_eq!(compiled.call0(), Err(DirectExecError::ArityMismatch { expected: 1, supplied: 0 }));
+            assert_eq!(compiled.call2(1, 2), Err(DirectExecError::ArityMismatch { expected: 1, supplied: 2 }));
+            assert_eq!(compiled.call1(u64::MAX), Ok(u64::MAX));
+        }
+    }
 
     #[test]
     #[cfg(all(target_arch = "aarch64", unix))]

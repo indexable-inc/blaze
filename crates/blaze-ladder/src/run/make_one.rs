@@ -4014,17 +4014,72 @@ impl<'w, P: FrontEnd> Asking<'w, P> {
     }
 }
 
+/// Resolve the trait goal Clone<Self> to the selected builtin shim. The trait's
+/// key is distinct from every method call (including field Clone::clone calls).
+/// Its answer is the whole-program key argument list, never the shim's ABI args.
+#[derive(Clone, Copy)]
+struct CloneQuery {
+    trait_: ItemKey,
+    copy: Option<ItemKey>,
+}
+
+impl CloneQuery {
+    fn new<P: FrontEnd>(program: &P, method: ItemKey) -> Result<Self, RunError> {
+        let trait_ = program.lang_item(LangItem::Clone).map_err(RunError::Lang)?
+            .ok_or(RunError::OneBody { key: method, why: "builtin clone has no Clone lang trait" })?;
+        Ok(Self { trait_, copy: program.lang_item(LangItem::Copy).map_err(RunError::Lang)? })
+    }
+
+    fn select<P: FrontEnd>(
+        self,
+        program: &P,
+        i: usize,
+        shim: crate::clone_shim::CloneShim,
+        facts: &dyn LayoutFacts,
+        ground: &mut PortableTys<'_>,
+        scratch: Alloc<'_>,
+    ) -> Result<crate::clone_shim::ClonePlan, crate::clone_shim::NoteError> {
+        shim.plan(self.copy, facts, ground, scratch, |trait_, ty, ground| program.holds(i, trait_, ty, ground))
+    }
+}
+
 /// The questions of a read list beyond `Adts`, asked again of today's program in fn `i`'s
 /// world, as [`Asking`] asked them.
 struct Today<'p, P> {
     program: &'p P,
     i: usize,
+    clone_query: Option<CloneQuery>,
+    facts: &'p dyn LayoutFacts,
+    scratch: Alloc<'p>,
+    // Beyond::resolve can only return solver errors. Preserve grounding errors
+    // for the enclosing verification before it accepts any answers.
+    clone_error: Option<(ItemKey, BuildError)>,
     /// Each coroutine the rows name, laid again in full and digested (lay_states.rs `relay`).
     laid: &'p [(blaze_build::CoroutineOf, ContentId)],
 }
 
 impl<P: FrontEnd> reads::Beyond for Today<'_, P> {
     fn resolve(&mut self, item: ItemKey, args: List, ground: &mut PortableTys<'_>) -> Result<(ItemKey, List), blaze_typeck::ResolveError> {
+        if let Some(query) = self.clone_query.filter(|query| query.trait_ == item) {
+            let method = self.program.function(self.i).key;
+            let called = Instance { item: method, args };
+            let selected = crate::clone_shim::language_clone(self.program, called, ground)
+                .map_err(crate::clone_shim::NoteError::Build)
+                .and_then(|shim| match shim {
+                    Some(shim) => query.select(self.program, self.i, shim, self.facts, ground, self.scratch),
+                    None => Err(crate::clone_shim::NoteError::Resolve(ResolveError::NotGround { item })),
+                });
+            return match selected {
+                Ok(plan) => Ok((method, plan.key_args)),
+                // ask_resolve turns Missing into an unmade row, never a cached refusal.
+                Err(crate::clone_shim::NoteError::Resolve(error))
+                | Err(crate::clone_shim::NoteError::Build(BuildError::Select(error @ ResolveError::Missing(_)))) => Err(error),
+                Err(crate::clone_shim::NoteError::Build(error)) => {
+                    self.clone_error = Some((item, error));
+                    Err(ResolveError::NotGround { item })
+                }
+            };
+        }
         let shared = self.program.can_share_resolve(item, None).then(|| self.program.shared_front()).flatten();
         let scratch = ground.alloc();
         let mut key_bytes = Covariant::new(CapVec::new(), scratch);
@@ -4743,11 +4798,18 @@ fn verify_rows<P: FrontEnd>(
     }
     // Keep safe answers learned during Needs rounds, and publish once the whole entry holds.
     let mut publish = guard(CapVec::new(), fn_alloc);
+    let clone_query = if program.lang_trait_fn(LangItem::Clone, "clone") == Some(tabled) {
+        Some(CloneQuery::new(program, tabled)?)
+    } else {
+        None
+    };
     loop {
-        let verified = core.with_bodies(tabled, fn_alloc, |bodies, work| {
+        let (verified, clone_error) = core.with_bodies(tabled, fn_alloc, |bodies, work| {
             let front = FrontAdts(&*program, i, &[], &work.langs, bodies);
-            let mut today = Today { program: &*program, i, laid: relaid };
-            reads::verify_today(
+            let mut today = Today {
+                program: &*program, i, clone_query, facts: &front, scratch: fn_alloc, clone_error: None, laid: relaid,
+            };
+            let result = reads::verify_today(
                 rows.clone(), &front, &mut today, &mut known, true, &mut work.ground, fn_alloc,
                 |kind, question, answer| {
                     if kind != ReadKind::Resolve {
@@ -4759,9 +4821,25 @@ fn verify_rows<P: FrontEnd>(
                         }
                     }
                 },
-            )
+            );
+            (result, today.clone_error)
         })?;
         let verified = verified.map_err(|e| refused(&*program, CodeRecordError::Reads(e)))?;
+        if let Some((item, error)) = clone_error {
+            // A new capture may need a lazy ADT head, or the recorded closure
+            // ordinal may have vanished even though its owner still exists.
+            let stale = Verdict::Stale { kind: ReadKind::Resolve, item };
+            if build_error_asks_again(&error) {
+                if rounds.allow_key(build_error_ask_key(&error)) && unless_gone(program.make_asked(i))? == Some(true) {
+                    continue;
+                }
+                return Ok(stale);
+            }
+            if build_error_unchecked_owner(&error).is_some() {
+                return Ok(stale);
+            }
+            return Err(RunError::Build { function: program.function(i).named(), error, range: None });
+        }
         match verified.verdict {
             Verdict::Holds => {
                 if let Some(shared) = shared {
@@ -5059,7 +5137,14 @@ fn build_lir_phase<'f, P: FrontEnd>(
                     blaze_build::build_test_report_shim(test_item, &program.sig(i), report_fn, &program.sig(report_row), &mut subst, &adts, g)
                 })
             } else if let Some(made) = builtin_clone {
-                blaze_build::build_builtin_clone(made.clone, made.bytes, &mut subst, &adts, g)
+                // The lazy front gives the bodiless method its trait's world (ctor_world).
+                // The name keys the owner, but a capture's Copy impl may live elsewhere.
+                let query = CloneQuery::new(program, made.clone)?;
+                let plan = query.select(program, i, made, &adts, subst.ground, fn_alloc)
+                    .map_err(|error| note_refusal(program, subst.ground, name(), instance, error))?;
+                let goal = Instance { item: query.trait_, args: instance.args };
+                work.reads.ask_resolve(goal, Ok((made.clone, plan.key_args)), subst.ground.view(), fn_alloc);
+                blaze_build::build_builtin_clone(made.clone, plan.bytes, &mut subst, &adts, g)
             } else if let Some(made) = builtin_from {
                 blaze_build::build_builtin_from(made.from, &mut subst, &adts, g)
             } else if let Some(made) = builtin_fn_ptr {
@@ -5843,7 +5928,7 @@ fn name_ref<'p, 'f, P: FrontEnd>(
     // Config` cloning its `fn(..)` field, 30 tests NOT RUN; t1855d: the same `Config` cloning a
     // tuple field, 30 NOT RUN). Tabled at the trait's `clone` row; a tuple's field clones are
     // resolved in that row's world (world_items.rs `ctor_world`: its trait's).
-    if let Some(crate::clone_shim::LanguageClone { clone, .. }) = crate::clone_shim::language_clone_unconditional(program, called, ground).map_err(shim_refused)? {
+    if let Some(crate::clone_shim::CloneShim { clone, .. }) = crate::clone_shim::language_clone_unconditional(program, called, ground).map_err(shim_refused)? {
         return declare_shim(clone, ground);
     }
     if let Some(crate::clone_shim::LanguageFrom { from }) = crate::clone_shim::language_from(program, called, ground).map_err(shim_refused)? {
@@ -5864,7 +5949,7 @@ fn name_ref<'p, 'f, P: FrontEnd>(
     let (item, resolved) = match selected {
         Ok(r) => r,
         Err(blaze_typeck::ResolveError::NoImpl { trait_, .. }) => {
-            if let Some(crate::clone_shim::LanguageClone { clone, .. }) = crate::clone_shim::language_clone_adt(program, i, called, trait_, ground)
+            if let Some(crate::clone_shim::CloneShim { clone, .. }) = crate::clone_shim::language_clone_adt(program, i, called, trait_, ground)
                 .map_err(|error| resolve_refusal(program, adts, ground, name(), called, error))?
             {
                 return declare_shim(clone, ground);
