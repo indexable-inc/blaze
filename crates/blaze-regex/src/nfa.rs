@@ -669,6 +669,7 @@ pub(crate) fn compile_ast<A: Allocator + Copy>(
     let mut states: Vec<Inst, A> = Vec::new_in(alloc);
     let mut frames: Vec<CompileFrame, A> = Vec::new_in(alloc);
     let mut results: Vec<StateId, A> = Vec::new_in(alloc);
+    let mut nullable: Vec<bool, A> = Vec::new_in(alloc);
 
     let match_state = push_state(&mut states, Inst::Match, limits.most_states)?;
     let save_end =
@@ -969,7 +970,24 @@ pub(crate) fn compile_ast<A: Allocator + Copy>(
                 let idx = usize::try_from(split.0).map_err(|_| invalid_split)?;
                 let slot = states.get_mut(idx).ok_or(invalid_split)?;
                 *slot = Inst::Split { primary, secondary };
-                let loop_entry = if return_split { split } else { inner_entry };
+                // A greedy star whose body can match empty needs a distinct entry.
+                // Otherwise the visited mark on the loop suppresses the first empty
+                // iteration, losing its captures and priority over later alternatives.
+                let entry = usize::try_from(inner_entry.0).map_err(|_| invalid_split)?;
+                let loop_entry = if !return_split {
+                    inner_entry
+                } else if greedy
+                    && inner_entry != split
+                    && matches!(
+                        states.get(entry),
+                        Some(Inst::Save { .. } | Inst::Anchor { .. } | Inst::Split { .. })
+                    )
+                    && can_match_empty(&ast, inner, &mut nullable)?
+                {
+                    push_state(&mut states, Inst::Split { primary, secondary }, limits.most_states)?
+                } else {
+                    split
+                };
                 if remaining_min > 0 {
                     frames
                         .try_push(CompileFrame::RepeatReqStep {
@@ -992,6 +1010,44 @@ pub(crate) fn compile_ast<A: Allocator + Copy>(
         push_state(&mut states, Inst::Save { slot: 0, next: root_entry }, limits.most_states)?;
 
     Ok(Nfa { states, ranges: ast.ranges, start, num_groups: ast.num_groups })
+}
+
+// The parser appends children before parents. Extend this prefix once across all
+// greedy stars, including repeated copies of the same subtree.
+fn can_match_empty<A: Allocator>(
+    ast: &Ast<A>,
+    inner: NodeId,
+    nullable: &mut Vec<bool, A>,
+) -> Result<bool, RegexError> {
+    let invalid = RegexError::new(0, RegexErrorKind::InvalidQuantifier);
+    let index = |id: NodeId| usize::try_from(id.0).map_err(|_| invalid);
+    let target = index(inner)?;
+    while nullable.len() <= target {
+        let node = *ast.nodes.get(nullable.len()).ok_or(invalid)?;
+        let child = |id: NodeId| nullable.get(index(id)?).copied().ok_or(invalid);
+        let empty = match node {
+            Node::Empty | Node::Anchor(_) => true,
+            Node::Literal { .. } | Node::AnyChar { .. } | Node::Class { .. } => false,
+            Node::Capture { inner, .. } => child(inner)?,
+            Node::Repeat { inner, min, .. } => min == 0 || child(inner)?,
+            Node::Concat { children_start, children_len } | Node::Alt { children_start, children_len } => {
+                let start = usize::try_from(children_start).map_err(|_| invalid)?;
+                let len = usize::try_from(children_len).map_err(|_| invalid)?;
+                let end = start.checked_add(len).ok_or(invalid)?;
+                let concat = matches!(node, Node::Concat { .. });
+                let mut result = concat;
+                for &id in ast.children.get(start..end).ok_or(invalid)? {
+                    result = child(id)?;
+                    if result != concat {
+                        break;
+                    }
+                }
+                result
+            }
+        };
+        nullable.try_push(empty).map_err(|r| RegexError::alloc(r.why))?;
+    }
+    nullable.get(target).copied().ok_or(invalid)
 }
 
 fn push_state<A: Allocator>(

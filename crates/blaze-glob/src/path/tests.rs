@@ -138,6 +138,8 @@ fn hyphen_before_named_class_is_literal() {
     assert!(pat(r"[é\-[:digit:]]").matches("-"));
     assert!(pat("[A-[:x]").matches("B"));
     assert_eq!(PathPattern::new("[é-[:oops:]]"), Err(PathPatternError::UnknownClass { at: 4 }));
+    assert_eq!(PathPattern::new("[é-[:digit2:]]"), Err(PathPatternError::UnknownClass { at: 4 }));
+    assert_eq!(PathPattern::new("[é-[:λ:]]"), Err(PathPatternError::UnknownClass { at: 4 }));
 }
 
 #[test]

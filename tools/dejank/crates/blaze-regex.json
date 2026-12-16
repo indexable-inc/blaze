@@ -25,6 +25,7 @@
     "notes": "Self-contained #![no_std] regex parser and NFA engine; Wave-2 hardening complete in H43 (#3925) and re-verified clean in H92 (#3947)."
   },
   "conclusions": [
-    "Escape parsing, inline-flag validation, compilation limits, and NFA execution budgets are verified clean with zero remaining P0/P1 issues (#3925, #3947)."
+    "Escape parsing, inline-flag validation, compilation limits, and NFA execution budgets are verified clean with zero remaining P0/P1 issues (#3925, #3947).",
+    "Miri-grade unsafe/soundness audit (H119): verified #![forbid(unsafe_code)] (0 unsafe blocks) and preserved empty-alternative priority and capture slots in greedy repetitions with nullable bodies in nfa.rs."
   ]
 }

@@ -117,8 +117,8 @@ impl<'t, 'a> Parser<'t, 'a> {
                 }
                 Some(Frame::Map { active_key: None, .. }) => {}
                 Some(Frame::Table { cols, row_index, .. }) => {
+                    before = write_step(&mut out, Step::Index(*row_index), before).expect("String writes are infallible");
                     if let Some(Frame::TableRow { col_index, .. }) = self.frames.get(i + 1) {
-                        before = write_step(&mut out, Step::Index(*row_index), before).expect("String writes are infallible");
                         if let Some(col_name) = cols.get(*col_index) {
                             before = write_step(&mut out, Step::Key(col_name.as_str()), before)
                                 .expect("String writes are infallible");
@@ -806,15 +806,18 @@ impl<'t, 'a> Parser<'t, 'a> {
                 Ok(i + 2)
             }
             // Line-continuation escape: `\` followed by optional spaces/tabs then newline skips leading ws.
-            Some(b'\n') => {
-                let mut next = i + 2;
-                while matches!(bytes.get(next), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+            Some(first @ (b' ' | b'\t' | b'\n' | b'\r')) => {
+                let mut next = i + 1;
+                while matches!(bytes.get(next), Some(b' ' | b'\t')) {
                     next += 1;
                 }
-                Ok(next)
-            }
-            Some(b'\r') if bytes.get(i + 2) == Some(&b'\n') => {
-                let mut next = i + 3;
+                if bytes.get(next) == Some(&b'\r') {
+                    next += 1;
+                }
+                if bytes.get(next) != Some(&b'\n') {
+                    return Err(self.err(i + 1, What::BadEscape { found: char::from(first) }));
+                }
+                next += 1;
                 while matches!(bytes.get(next), Some(b' ' | b'\t' | b'\n' | b'\r')) {
                     next += 1;
                 }

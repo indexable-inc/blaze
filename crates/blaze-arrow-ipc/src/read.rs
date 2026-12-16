@@ -341,6 +341,10 @@ fn record<A: Allocator + Clone>(
     alloc: &A,
 ) -> Result<Batch<A>, IpcError> {
     let mut parts = Parts::of(record, body)?;
+    // Batch derives its row count from its first column.
+    if schema.fields.is_empty() && parts.rows != 0 {
+        return Err(IpcError::Unsupported { field: None, what: "a nonempty batch with no columns", code: 0 });
+    }
     let mut columns = Vec::with_capacity_in(schema.fields.len().min(256), alloc.clone());
     for (at, (field, leaf)) in schema.fields.iter().zip(schema.leaves.iter()).enumerate() {
         let (rows, nulls) = parts.node(at)?;
@@ -398,6 +402,10 @@ fn dictionary<A: Allocator + Clone>(
     parts.finish()?;
     match dicts.iter_mut().find(|it| it.0 == id) {
         Some((_, old)) if delta => {
+            // Refuse the entire delta before changing the stream's dictionary.
+            if old.text().len().checked_add(values.text().len()).is_none_or(|n| u32::try_from(n).is_err()) {
+                return Err(IpcError::TooLarge { field, what: "dictionary text past u32::MAX bytes" });
+            }
             for value in values.iter() {
                 old.try_push(value).map_err(|error| IpcError::Column { field, error })?;
             }

@@ -69,7 +69,7 @@ pub struct Concat<B: AsRef<[u8]>, A: Allocator + Copy> {
 
 /// The pages of the column chunk `raw` (of codec `codec`) appended to `out` in `to`, each page
 /// decompressed and compressed again with its header's sizes rewritten (its encoding as it
-/// was); where its first data page and its dictionary page now start in `out`.
+/// was); the new data and dictionary offsets and uncompressed size including headers.
 fn recode<A: Allocator + Copy>(
     name: &str,
     raw: &[u8],
@@ -77,16 +77,17 @@ fn recode<A: Allocator + Copy>(
     to: Compression,
     out: &mut Vec<u8, A>,
     (plain, packed): (&mut Vec<u8, A>, &mut Vec<u8, A>),
-) -> Result<(usize, Option<usize>), ParquetError> {
+) -> Result<(usize, Option<usize>, i64), ParquetError> {
     let corrupt = |what| ParquetError::Corrupt { column: crate::column_name(name), what };
     let mut at = 0;
     let (mut data, mut dictionary) = (None, None);
+    let mut uncompressed = 0i64;
     while at < raw.len() {
         let (mut header, header_len, _) = meta::read_page_header(&raw[at..])?;
-        if header.ty == meta::page::DATA_PAGE_V2 || header.ty == meta::page::INDEX_PAGE {
+        if !matches!(header.ty, meta::page::DATA_PAGE | meta::page::DICTIONARY_PAGE) {
             return Err(ParquetError::Unsupported {
                 column: crate::column_name(name),
-                what: "a merge that recompresses a v2 data page or an index page",
+                what: "a merge that recompresses a page other than v1 data or dictionary",
                 code: header.ty.into(),
             });
         }
@@ -110,10 +111,15 @@ fn recode<A: Allocator + Copy>(
         } else {
             data.get_or_insert(out.len());
         }
+        let header_start = out.len();
         meta::write_page_header(out, &header, None);
+        // The compressed size varint can change width, and page statistics are omitted.
+        uncompressed = uncompressed.checked_add((out.len() - header_start).widen_to::<u64>().cast_signed())
+            .and_then(|n| n.checked_add(i64::from(header.uncompressed_page_size)))
+            .ok_or_else(|| corrupt("uncompressed chunk size overflow"))?;
         out.extend_from_slice(body);
     }
-    Ok((data.ok_or_else(|| corrupt("a column chunk of no data page"))?, dictionary))
+    Ok((data.ok_or_else(|| corrupt("a column chunk of no data page"))?, dictionary, uncompressed))
 }
 
 impl<B: AsRef<[u8]>, A: Allocator + Copy> Concat<B, A> {
@@ -185,6 +191,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Copy> Concat<B, A> {
             let mut columns = Vec::with_capacity_in(group.columns.len().min(1024), self.alloc);
             let group_start = offset(self.out.len())?;
             let mut compressed = 0i64;
+            let mut uncompressed = 0i64;
             for chunk in group.columns.iter() {
                 let corrupt = |what| {
                     failed("copying a column chunk of the input", ParquetError::Corrupt { column: crate::column_name(""), what })
@@ -216,7 +223,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Copy> Concat<B, A> {
                     self.out.extend_from_slice(raw);
                 } else {
                     let name = column.path.last().map_or("", |it| it.as_str());
-                    let (data, dictionary) = recode(
+                    let (data, dictionary, size) = recode(
                         name,
                         raw,
                         column.codec,
@@ -229,9 +236,11 @@ impl<B: AsRef<[u8]>, A: Allocator + Copy> Concat<B, A> {
                     column.dictionary_page_offset = dictionary.map(offset).transpose()?;
                     column.index_page_offset = None;
                     column.codec = self.compression.codec();
+                    column.total_uncompressed_size = size;
                     column.total_compressed_size = offset(self.out.len())? - new_start;
                 }
                 compressed = compressed.checked_add(column.total_compressed_size).ok_or_else(|| too_large("group size overflow"))?;
+                uncompressed = uncompressed.checked_add(column.total_uncompressed_size).ok_or_else(|| too_large("group size overflow"))?;
                 columns.push(ColumnChunk {
                     file_path: None,
                     file_offset: new_start,
@@ -242,7 +251,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Copy> Concat<B, A> {
             let ordinal = (self.groups.len() <= 32767).then(|| self.groups.len().truncate_to::<i16>());
             self.groups.push(RowGroup {
                 columns,
-                total_byte_size: group.total_byte_size,
+                total_byte_size: uncompressed,
                 num_rows: group.num_rows,
                 file_offset: Some(group_start),
                 total_compressed_size: group.total_compressed_size.map(|_| compressed),

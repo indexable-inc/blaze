@@ -88,8 +88,8 @@ struct Splice<B: Allocator> {
     at: usize,
     end: usize,
     text: String<B>,
-    /// Canonical written key within a new assignment, for duplicate detection.
-    key: Option<core::ops::Range<usize>>,
+    /// Canonical written key and the start of its section header, if any.
+    key: Option<(core::ops::Range<usize>, Option<usize>)>,
 }
 
 /// Edits to one [`Document`], applied together by [`Edit::finish`].
@@ -139,7 +139,7 @@ impl<'d, 't, 'id, B: Allocator + Clone> Edit<'d, 't, 'id, B> {
         self.splice_entry(at, end, text, None);
     }
 
-    fn splice_entry(&mut self, at: usize, end: usize, text: String<B>, key: Option<core::ops::Range<usize>>) {
+    fn splice_entry(&mut self, at: usize, end: usize, text: String<B>, key: Option<(core::ops::Range<usize>, Option<usize>)>) {
         let seq = self.splices.len();
         self.splices.push(Splice { seq, at, end, text, key });
     }
@@ -188,7 +188,8 @@ impl<'d, 't, 'id, B: Allocator + Clone> Edit<'d, 't, 'id, B> {
                 text.push_str(" = ");
                 write_inline(value, &mut text).map_err(|error| EditError { at, what: EditWhat::Value(error) })?;
                 text.push('\n');
-                self.splice_entry(at, at, text, Some(written_key));
+                let header = (table.id != 0).then_some(span.start);
+                self.splice_entry(at, at, text, Some((written_key, header)));
             }
             Origin::Inline => {
                 // After the last value written in it: before a trailing comma, a comment or
@@ -220,7 +221,7 @@ impl<'d, 't, 'id, B: Allocator + Clone> Edit<'d, 't, 'id, B> {
                 if last.is_none() && !bare {
                     text.push_str(&self.doc.text()[at..end]);
                 }
-                self.splice_entry(at, end, text, Some(written_key));
+                self.splice_entry(at, end, text, Some((written_key, None)));
             }
             origin @ (Origin::Value | Origin::Implicit | Origin::Dotted) => {
                 return Err(EditError { at: span.start, what: EditWhat::NotEditable { origin } });
@@ -374,6 +375,10 @@ impl<'d, 't, 'id, B: Allocator + Clone> Edit<'d, 't, 'id, B> {
         let end = item.span().end;
         let mut text = String::new_in(self.alloc.clone());
         if let Some(comma) = comma_after(bytes, end) {
+            // TOML 1.1 also allows comments before the separator.
+            if bytes[end..comma].contains(&b'#') {
+                text.push_str(&self.doc.text()[end..comma]);
+            }
             // The comma after it, and the blanks up to what follows.
             let mut until = comma + 1;
             while bytes.get(until).copied().is_some_and(blank) {
@@ -488,12 +493,21 @@ impl<'d, 't, 'id, B: Allocator + Clone> Edit<'d, 't, 'id, B> {
         // at one position can share bytes but cannot both define the same TOML key.
         let mut keys = Vec::new_in(self.alloc.clone());
         let mut done = 0;
+        let mut previous = 0..0;
         for splice in self.splices.iter() {
             if splice.at < done || source.get(splice.at..splice.end).is_none() {
                 return Err(EditError { at: splice.at, what: EditWhat::Overlap { at: done } });
             }
-            if let Some(range) = &splice.key {
+            if let Some((range, header)) = &splice.key {
+                // A removed section ends exactly where an append would put its new key.
+                // Without the header, that key would belong to the preceding table.
+                if header.is_some_and(|at| previous.contains(&at)) {
+                    return Err(EditError { at: splice.at, what: EditWhat::Overlap { at: previous.start } });
+                }
                 keys.push((splice.at, &splice.text.as_str()[range.clone()]));
+            }
+            if splice.at < splice.end {
+                previous = splice.at..splice.end;
             }
             done = splice.end;
         }

@@ -26,6 +26,7 @@
   },
   "conclusions": [
     "FlatBuffers table/vtable/vector bounds, depth cap (8), null physical dictionary indices, footer block uniqueness, and writer rollback are hardened by construction (#3925, H43).",
-    "Cross-crate seam audit with blaze-parquet over shared blaze-columns types found zero interface mismatches (#3947, H92)."
+    "Cross-crate seam audit with blaze-parquet over shared blaze-columns types found zero interface mismatches (#3947, H92).",
+    "Miri-grade unsafe/soundness audit (H119): verified #![forbid(unsafe_code)] (0 unsafe blocks), rejected nonempty zero-column batches, and preflighted dictionary delta text-byte overflow before mutating stream dictionaries in read.rs."
   ]
 }

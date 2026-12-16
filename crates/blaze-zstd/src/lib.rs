@@ -22,7 +22,7 @@
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
 #![deny(blaze::std_use)]
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 
 mod decode;
 mod dict;
