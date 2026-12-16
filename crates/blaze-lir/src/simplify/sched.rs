@@ -988,8 +988,7 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
         return Ok(SchedOutput { func: view.to_func_in(alloc), stats });
     };
 
-    with_brand(|brand| {
-    let balloc = BrandedAlloc::new(alloc, brand);
+    BrandedAlloc::scope(alloc, |balloc| {
     // O(N) whole-function state packed into one single-slab SoA: use summary, global loop
     // parameter replacement heads, per-block liveness stamps, per-segment pressure tables,
     // and output value remapping. The walk below keeps `each`'s two arms on purpose: `use_block`/
@@ -998,7 +997,7 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
     // block for `has_loop`. Heuristic only: no instruction moves past the terminator.
     let mut func_inst = LinearGuard::new(
         FuncInstSoa::from_elem_in(
-            &balloc,
+            balloc,
             FuncInstRow {
                 use_block: NONE,
                 last_use_inst: 0,
@@ -1015,7 +1014,7 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
             },
             len,
         ),
-        |s| s.free(&balloc),
+        |s| s.free(balloc),
     );
     let mut has_loop = false;
     {
@@ -1059,7 +1058,7 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
     // Whole-function loop-carried block-parameter replacement edges (computed once per function,
     // O(V + E)) so multi-block loop bodies defer exit-only replacements even when the back-edge
     // lives in a later latch block and an earlier exit block also reads the replaced parameter.
-    let global_rep_edges = collect_global_loop_reps(&view, &mut *func_inst, &balloc);
+    let global_rep_edges = collect_global_loop_reps(&view, &mut *func_inst, balloc);
     if !global_rep_edges.is_empty() {
         has_loop = true;
     }
@@ -1129,7 +1128,7 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
             cur_stamp += 1;
             let mut seg = LinearGuard::new(
                 SegInstSoa::from_elem_in(
-                    &balloc,
+                    balloc,
                     SegInstRow {
                         pred_rem: 0,
                         lat: 0,
@@ -1142,7 +1141,7 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
                     },
                     seg_len,
                 ),
-                |s| s.free(&balloc),
+                |s| s.free(balloc),
             );
             let mut succs: Vec<Vec<usize, A>, A> = Vec::with_capacity_in(seg_len, alloc);
             let mut op_starts: Vec<usize, A> = Vec::with_capacity_in(seg_len + 1, alloc);

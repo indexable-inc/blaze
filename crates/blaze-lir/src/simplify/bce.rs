@@ -17,7 +17,7 @@
 use core::alloc::Allocator;
 
 use blaze_hash::{FixedState, Map, MapOpts};
-use blaze_own::{BrandedAlloc, LinearGuard, Vec, with_brand};
+use blaze_own::{BrandedAlloc, LinearGuard, Vec};
 
 use super::{
     decode::{BoolMode, const_int, disjoint_or_const},
@@ -2574,9 +2574,8 @@ fn eliminate_impl<A: Allocator + Copy>(
     }
     let mut eliminated = 0u32;
 
-    with_brand(|brand| {
-        let balloc = BrandedAlloc::new(alloc, brand);
-        let value_info = LinearGuard::new(ValueInfo::analyze(view, &balloc), |v| v.free(&balloc));
+    BrandedAlloc::scope(alloc, |balloc| {
+        let value_info = LinearGuard::new(ValueInfo::analyze(view, balloc), |v| v.free(balloc));
         let mut scopes = FactScopes {
             active: ActiveFacts::new(len, alloc),
             edge_intersect_fact,

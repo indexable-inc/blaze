@@ -2331,7 +2331,7 @@ mod tests {
     use core::fmt;
 
     use blaze_own::testing::{Counting, TestHeap};
-    use blaze_own::{Alloc, BrandedAlloc, Erased, LinearGuard, with_brand};
+    use blaze_own::{Alloc, BrandedAlloc, Erased, LinearGuard};
     use blaze_sim::{Broken, Config, Tape, controls, plants};
 
     fn must_ok<#[blaze::linear] T, E>(res: Result<T, E>, msg: &str) -> T {
@@ -2510,14 +2510,13 @@ mod tests {
 
     fn lattice_dst_case(tape: &Tape, plant: PortablePgoPlant) -> Result<(), Broken<LatticeBroken>> {
         let counting = Counting::new(TestHeap);
-        let outcome = with_brand(|brand| {
-            let alloc = BrandedAlloc::new(&counting, brand);
+        let outcome = BrandedAlloc::scope(&counting, |alloc| {
             let erased = Erased::new(&counting);
             let bytes_alloc = erased.handle();
 
-            let a = LinearGuard::new(draw_profile(tape, &alloc, plant), |p| p.free(&alloc));
-            let b = LinearGuard::new(draw_profile(tape, &alloc, plant), |p| p.free(&alloc));
-            let c = LinearGuard::new(draw_profile(tape, &alloc, plant), |p| p.free(&alloc));
+            let a = LinearGuard::new(draw_profile(tape, alloc, plant), |p| p.free(alloc));
+            let b = LinearGuard::new(draw_profile(tape, alloc, plant), |p| p.free(alloc));
+            let c = LinearGuard::new(draw_profile(tape, alloc, plant), |p| p.free(alloc));
 
             // 1. Permutation determinism of construction/encoding (catches SkipCanonicalSort).
             let mut rev_bodies: std::vec::Vec<BodyObservation> = a.bodies().to_vec();
@@ -2529,12 +2528,12 @@ mod tests {
                         a.calls(),
                         a.indirects(),
                         a.branches(),
-                        &alloc,
+                        alloc,
                         plant,
                     ),
                     "a_rev",
                 ),
-                |p| p.free(&alloc),
+                |p| p.free(alloc),
             );
             let a_bytes = encoded(&a, "enc a", bytes_alloc);
             let a_rev_bytes = encoded(&a_rev, "enc a_rev", bytes_alloc);
@@ -2543,15 +2542,15 @@ mod tests {
             }
 
             // 2. Idempotence: a ⊔ a == a (catches SumInsteadOfMax).
-            let aa = LinearGuard::new(must_ok(a.join_planted(&a, &alloc, plant), "a ⊔ a"), |p| p.free(&alloc));
+            let aa = LinearGuard::new(must_ok(a.join_planted(&a, alloc, plant), "a ⊔ a"), |p| p.free(alloc));
             let aa_bytes = encoded(&aa, "enc aa", bytes_alloc);
             if aa_bytes.as_slice() != a_bytes.as_slice() {
                 return Err(Broken::Oracle(LatticeBroken::NotIdempotent));
             }
 
             // 3. Commutativity: a ⊔ b == b ⊔ a.
-            let ab = LinearGuard::new(must_ok(a.join_planted(&b, &alloc, plant), "a ⊔ b"), |p| p.free(&alloc));
-            let ba = LinearGuard::new(must_ok(b.join_planted(&a, &alloc, plant), "b ⊔ a"), |p| p.free(&alloc));
+            let ab = LinearGuard::new(must_ok(a.join_planted(&b, alloc, plant), "a ⊔ b"), |p| p.free(alloc));
+            let ba = LinearGuard::new(must_ok(b.join_planted(&a, alloc, plant), "b ⊔ a"), |p| p.free(alloc));
             let ab_bytes = encoded(&ab, "enc ab", bytes_alloc);
             let ba_bytes = encoded(&ba, "enc ba", bytes_alloc);
             if ab_bytes.as_slice() != ba_bytes.as_slice() {
@@ -2560,10 +2559,10 @@ mod tests {
 
             // 4. Associativity: (a ⊔ b) ⊔ c == a ⊔ (b ⊔ c).
             let ab_c =
-                LinearGuard::new(must_ok(ab.join_planted(&c, &alloc, plant), "(a⊔b)⊔c"), |p| p.free(&alloc));
-            let bc = LinearGuard::new(must_ok(b.join_planted(&c, &alloc, plant), "b⊔c"), |p| p.free(&alloc));
+                LinearGuard::new(must_ok(ab.join_planted(&c, alloc, plant), "(a⊔b)⊔c"), |p| p.free(alloc));
+            let bc = LinearGuard::new(must_ok(b.join_planted(&c, alloc, plant), "b⊔c"), |p| p.free(alloc));
             let a_bc =
-                LinearGuard::new(must_ok(a.join_planted(&bc, &alloc, plant), "a⊔(b⊔c)"), |p| p.free(&alloc));
+                LinearGuard::new(must_ok(a.join_planted(&bc, alloc, plant), "a⊔(b⊔c)"), |p| p.free(alloc));
             let ab_c_bytes = encoded(&ab_c, "enc ab_c", bytes_alloc);
             let a_bc_bytes = encoded(&a_bc, "enc a_bc", bytes_alloc);
             if ab_c_bytes.as_slice() != a_bc_bytes.as_slice() {
@@ -2575,7 +2574,7 @@ mod tests {
                 Ok(v) => v,
                 Err(_) => return Err(Broken::Oracle(LatticeBroken::RoundTripMismatch)),
             };
-            let rt = LinearGuard::new(must_ok(verified.to_portable(&alloc), "to_portable"), |p| p.free(&alloc));
+            let rt = LinearGuard::new(must_ok(verified.to_portable(alloc), "to_portable"), |p| p.free(alloc));
             let rt_bytes = encoded(&rt, "enc rt", bytes_alloc);
             if rt_bytes.as_slice() != ab_c_bytes.as_slice() {
                 return Err(Broken::Oracle(LatticeBroken::RoundTripMismatch));
@@ -2583,15 +2582,15 @@ mod tests {
 
             // 6. Projection agreement between owned PortablePgo and zero-copy VerifiedPortablePgo.
             let proj_owned = LinearGuard::new(
-                must_ok(project_weights(&ab_c, SourceBucketWeights::DEFAULT, &alloc), "proj owned"),
-                |w| w.free(&alloc),
+                must_ok(project_weights(&ab_c, SourceBucketWeights::DEFAULT, alloc), "proj owned"),
+                |w| w.free(alloc),
             );
             let proj_ver = LinearGuard::new(
                 must_ok(
-                    project_verified_weights(&verified, SourceBucketWeights::DEFAULT, &alloc),
+                    project_verified_weights(&verified, SourceBucketWeights::DEFAULT, alloc),
                     "proj ver",
                 ),
-                |w| w.free(&alloc),
+                |w| w.free(alloc),
             );
             if proj_owned.bodies() != proj_ver.bodies()
                 || proj_owned.calls() != proj_ver.calls()
@@ -2662,8 +2661,7 @@ mod tests {
     #[test]
     fn portable_pgo_reimport_10x_and_cross_bucket_projection_to_site_table() {
         let counting = Counting::new(TestHeap);
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(&counting, brand);
+        BrandedAlloc::scope(&counting, |alloc| {
             let erased = Erased::new(&counting);
             let bytes_alloc = erased.handle();
             let k_hot = body_key(1, 1);
@@ -2690,11 +2688,11 @@ mod tests {
                             taken: 90,
                             not_taken: 10,
                         }],
-                        &alloc,
+                        alloc,
                     ),
                     "ci_shard_0",
                 ),
-                |p| p.free(&alloc),
+                |p| p.free(alloc),
             );
 
             let local_run = LinearGuard::new(
@@ -2712,11 +2710,11 @@ mod tests {
                             taken: 20,
                             not_taken: 5,
                         }],
-                        &alloc,
+                        alloc,
                     ),
                     "local_run",
                 ),
-                |p| p.free(&alloc),
+                |p| p.free(alloc),
             );
 
             let release = LinearGuard::new(
@@ -2730,29 +2728,29 @@ mod tests {
                         &[],
                         &[],
                         &[],
-                        &alloc,
+                        alloc,
                     ),
                     "release",
                 ),
-                |p| p.free(&alloc),
+                |p| p.free(alloc),
             );
 
             // Merge once in order (ci ⊔ local ⊔ release).
-            let m1 = LinearGuard::new(must_ok(ci_shard_0.join(&local_run, &alloc), "m1"), |p| p.free(&alloc));
+            let m1 = LinearGuard::new(must_ok(ci_shard_0.join(&local_run, alloc), "m1"), |p| p.free(alloc));
             let baseline =
-                LinearGuard::new(must_ok(m1.join(&release, &alloc), "baseline"), |p| p.free(&alloc));
+                LinearGuard::new(must_ok(m1.join(&release, alloc), "baseline"), |p| p.free(alloc));
             let base_bytes = encoded(&baseline, "encode baseline", bytes_alloc);
 
             // Re-import ci_shard_0 10 times in a row: MUST stay bit-identical (zero double-counting).
             let empty = PortablePgo::empty();
-            let mut acc = must_ok(baseline.join(&empty, &alloc), "clone via empty join");
-            empty.free(&alloc);
+            let mut acc = must_ok(baseline.join(&empty, alloc), "clone via empty join");
+            empty.free(alloc);
             for _ in 0..10 {
-                let next = must_ok(acc.join(&ci_shard_0, &alloc), "reimport");
-                acc.free(&alloc);
+                let next = must_ok(acc.join(&ci_shard_0, alloc), "reimport");
+                acc.free(alloc);
                 acc = next;
             }
-            let acc = LinearGuard::new(acc, |p| p.free(&alloc));
+            let acc = LinearGuard::new(acc, |p| p.free(alloc));
             let reimport_bytes = encoded(&acc, "encode reimport", bytes_alloc);
             assert!(base_bytes.as_slice() == reimport_bytes.as_slice());
 
@@ -2762,10 +2760,10 @@ mod tests {
             let verified = must_ok(decode_blzpgo(base_bytes.as_slice()), "decode valid BLZPGO01");
             let proj = LinearGuard::new(
                 must_ok(
-                    project_verified_weights(&verified, SourceBucketWeights::DEFAULT, &alloc),
+                    project_verified_weights(&verified, SourceBucketWeights::DEFAULT, alloc),
                     "project",
                 ),
-                |w| w.free(&alloc),
+                |w| w.free(alloc),
             );
             assert!(proj.body_weight(k_hot) == 700);
             assert!(proj.body_weight(k_warm) == 48);
@@ -2868,13 +2866,12 @@ mod tests {
 
         // 9. Empty profile round-trips cleanly with zero leaks
         let counting = Counting::new(TestHeap);
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(&counting, brand);
+        BrandedAlloc::scope(&counting, |alloc| {
             let erased = Erased::new(&counting);
             let bytes_alloc = erased.handle();
             let empty = PortablePgo::empty();
             let bytes = encoded(&empty, "enc empty", bytes_alloc);
-            empty.free(&alloc);
+            empty.free(alloc);
             let verified = must_ok(decode_blzpgo(bytes.as_slice()), "decode empty");
             assert!(verified.is_empty());
         });
@@ -2884,8 +2881,7 @@ mod tests {
     #[test]
     fn portable_pgo_two_tier_stale_matching_and_exact_precedence() {
         let counting = Counting::new(TestHeap);
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(&counting, brand);
+        BrandedAlloc::scope(&counting, |alloc| {
             let sym_foo = [0x11; 32];
             let sym_bar = [0x22; 32];
             let sym_baz = [0x33; 32];
@@ -2952,15 +2948,15 @@ mod tests {
                             taken: 800,
                             not_taken: 200,
                         }],
-                        &alloc,
+                        alloc,
                     ),
                     "build stale test profile",
                 ),
-                |p| p.free(&alloc),
+                |p| p.free(alloc),
             );
             let proj = LinearGuard::new(
-                must_ok(project_weights(&pgo, SourceBucketWeights::EQUAL, &alloc), "project"),
-                |w| w.free(&alloc),
+                must_ok(project_weights(&pgo, SourceBucketWeights::EQUAL, alloc), "project"),
+                |w| w.free(alloc),
             );
 
             let symbol_of_key = |k: PortableBodyKey| -> Option<[u8; 32]> {
@@ -3091,8 +3087,7 @@ mod tests {
 
         check(Config::cases(128), |tape: &Tape| -> Result<(), Broken<&'static str>> {
             let counting = Counting::new(TestHeap);
-            let res = with_brand(|brand| {
-                let alloc = BrandedAlloc::new(&counting, brand);
+            let res = BrandedAlloc::scope(&counting, |alloc| {
                 let exact_w = tape.range(10..5_000, "exact_w");
                 let stale_w = tape.range(10..50_000, "stale_w");
                 let shape_tag = u8::try_from(tape.range(1..200, "shape_tag")).expect("u8");
@@ -3121,15 +3116,15 @@ mod tests {
                             &[],
                             &[],
                             &[],
-                            &alloc,
+                            alloc,
                         ),
                         "prop pgo",
                     ),
-                    |p| p.free(&alloc),
+                    |p| p.free(alloc),
                 );
                 let proj = LinearGuard::new(
-                    must_ok(project_weights(&pgo, SourceBucketWeights::EQUAL, &alloc), "proj"),
-                    |w| w.free(&alloc),
+                    must_ok(project_weights(&pgo, SourceBucketWeights::EQUAL, alloc), "proj"),
+                    |w| w.free(alloc),
                 );
                 let sym_map = |k: PortableBodyKey| {
                     if k == old_key || k == new_key { Some(sym) } else { None }

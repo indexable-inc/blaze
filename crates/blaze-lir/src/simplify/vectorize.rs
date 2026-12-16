@@ -29,7 +29,7 @@
 use core::alloc::Allocator;
 
 use blaze_hash::{FixedState, Map, MapOpts, Set, SetOpts};
-use blaze_own::{BrandedAlloc, DropWith, LinearGuard, Vec, with_brand};
+use blaze_own::{BrandedAlloc, DropWith, LinearGuard, Vec};
 
 use super::{
     decode::{BoolMode, IntMode::ZeroIndex, disjoint_or_const},
@@ -3243,18 +3243,17 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
             stats: VectorizeStats::default(),
         });
     }
-    with_brand(|brand| {
-    let balloc = BrandedAlloc::new(alloc, brand);
+    BrandedAlloc::scope(alloc, |balloc| {
     let mut vi: LinearGuard<Option<ValueInfo<'_>>, _> =
-        LinearGuard::new(None, |v| v.drop_with(&balloc));
+        LinearGuard::new(None, |v| v.drop_with(balloc));
     let (vec_plan, scan_plan) = {
         let inst_block = super::dce::owners(&view, &alloc);
         let preds = crate::cfg::AllPreds::build(&view, alloc);
         let users = foreign_users(&view, &inst_block, alloc);
-        if let Some(plan) = find_vectorizable_loop(&view, vec_bytes, &inst_block, &users, &preds, &mut *vi, &balloc) {
+        if let Some(plan) = find_vectorizable_loop(&view, vec_bytes, &inst_block, &users, &preds, &mut *vi, balloc) {
             (Some(plan), None)
         } else {
-            (None, find_prefix_scan_loop(&view, &inst_block, &users, &preds, &mut *vi, &balloc))
+            (None, find_prefix_scan_loop(&view, &inst_block, &users, &preds, &mut *vi, balloc))
         }
     };
     let Some(plan) = vec_plan else {
@@ -4827,10 +4826,9 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
     }
 
     const U32_FAST_MAX: u64 = 1u64 << 30;
-    let found: Option<(IvDivPlan<A>, bool)> = with_brand(|brand| {
-    let balloc = BrandedAlloc::new(alloc, brand);
+    let found: Option<(IvDivPlan<A>, bool)> = BrandedAlloc::scope(alloc, |balloc| {
     let mut vi: LinearGuard<Option<ValueInfo<'_>>, _> =
-        LinearGuard::new(None, |v| v.drop_with(&balloc));
+        LinearGuard::new(None, |v| v.drop_with(balloc));
     let mut found: Option<IvDivPlan<A>> = None;
     // Each accepted body has exactly one predecessor and is visited once.
     let mut is_red_upd = filled(len, false, &alloc);
@@ -5074,7 +5072,7 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
         }
 
         let iv_init = at(&pre_args, iv_pos);
-        let info = ValueInfo::get_or_analyze(&mut *vi, view, &balloc);
+        let info = ValueInfo::get_or_analyze(&mut *vi, view, balloc);
         if trip_count_provably_below(
             &view,
             info,

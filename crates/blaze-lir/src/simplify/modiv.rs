@@ -7,7 +7,7 @@
 use core::alloc::Allocator;
 
 use blaze_hash::{FixedState, Map, MapOpts};
-use blaze_own::{BrandedAlloc, LinearGuard, Vec, with_brand};
+use blaze_own::{BrandedAlloc, LinearGuard, Vec};
 
 use super::{
     SimplifyError,
@@ -374,9 +374,8 @@ pub fn reduce_mod_ivs<A: Allocator + Copy>(
     };
     let mut stats = ModIvStats::default();
     candidates.sort_unstable();
-    with_brand(|brand| {
-        let balloc = BrandedAlloc::new(alloc, brand);
-        let info = LinearGuard::new(ValueInfo::analyze(view, &balloc), |v| v.free(&balloc));
+    BrandedAlloc::scope(alloc, |balloc| {
+        let info = LinearGuard::new(ValueInfo::analyze(view, balloc), |v| v.free(balloc));
         let analysis = Analysis {
             view, owner: &owner, cfg: &cfg, param_ends: &param_ends,
             offsets: &offsets, incoming: &incoming, info: &info,

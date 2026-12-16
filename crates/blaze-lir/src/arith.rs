@@ -121,23 +121,28 @@ const fn wide_mul(a: u128, b: u128) -> (u128, u128) {
 
 /// The high half of the `2 * width`-bit product.
 fn mulhi(a: u128, b: u128, width: u32, signed: bool) -> u128 {
-    if width < 128 {
+    if width <= 64 {
         let product = match signed {
             true => (sext(a, width) * sext(b, width) >> width) as u128,
             false => (a * b) >> width,
         };
         return product & mask(width);
     }
-    let (high, _) = wide_mul(a, b);
-    match signed {
-        // The signed high half from the unsigned: less `b` where `a` is negative, and `a`
-        // where `b` is.
-        true => {
-            let high = if (a as i128) < 0 { high.wrapping_sub(b) } else { high };
-            if (b as i128) < 0 { high.wrapping_sub(a) } else { high }
+    // Bits [width, 2 * width) straddle the halves of the full product for widths 65..128.
+    let (hi, lo) = wide_mul(a, b);
+    let mut high = if width == 128 { hi } else { (hi << (128 - width)) | (lo >> width) };
+    if signed {
+        // Each negative operand represents its unsigned value minus 2^width.
+        // The cross term at 2^(2 * width) disappears under the final mask.
+        let sign = 1u128 << (width - 1);
+        if a & sign != 0 {
+            high = high.wrapping_sub(b);
         }
-        false => high,
+        if b & sign != 0 {
+            high = high.wrapping_sub(a);
+        }
     }
+    high & mask(width)
 }
 
 /// A two-operand integer operation of `width` bits; `Err` for a trap.
@@ -686,4 +691,44 @@ pub(crate) const fn float_op(op: Op) -> Option<FloatOp> {
         int_binary!() | int_unary!() | int_overflow!() | Op::Sext | Op::Zext | Op::Trunc
         | other_ops!() => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Op, Trap, binary, mask};
+
+    #[test]
+    fn high_products_at_every_width() {
+        for width in 1..=128 {
+            let max = mask(width);
+            let min = 1u128 << (width - 1);
+            // (2^width - 1)^2 has high half 2^width - 2. Signed, this is (-1)^2.
+            assert_eq!(binary(Op::Umulhi, max, max, width), Ok(max - 1));
+            assert_eq!(binary(Op::Smulhi, max, max, width), Ok(0));
+            assert_eq!(binary(Op::Smulhi, min, min, width), Ok(min >> 1));
+            if width > 1 {
+                let positive = min - 1;
+                let negative_quarter = min | (min >> 1);
+                assert_eq!(binary(Op::Smulhi, positive, positive, width), Ok(positive >> 1));
+                assert_eq!(binary(Op::Smulhi, min, positive, width), Ok(negative_quarter));
+                assert_eq!(binary(Op::Smulhi, positive, min, width), Ok(negative_quarter));
+            }
+        }
+    }
+
+    #[test]
+    fn division_traps_and_full_width_shifts() {
+        for width in 1..=128 {
+            let min = 1u128 << (width - 1);
+            let minus_one = mask(width);
+            assert_eq!(binary(Op::Sdiv, min, minus_one, width), Err(Trap::DivOverflow));
+            assert_eq!(binary(Op::Srem, min, minus_one, width), Ok(0));
+            for op in [Op::Udiv, Op::Urem, Op::Sdiv, Op::Srem] {
+                assert_eq!(binary(op, min, 0, width), Err(Trap::DivByZero));
+            }
+            for op in [Op::Shl, Op::Lshr, Op::Ashr, Op::Rotl, Op::Rotr] {
+                assert_eq!(binary(op, min, u128::from(width), width), Ok(min));
+            }
+        }
+    }
 }
