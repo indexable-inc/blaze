@@ -60,14 +60,11 @@ use blaze_code::record::Symbol;
 use blaze_code::unwind::{self, Action, Frame, Row as UnwindRow, UnwindError, reg};
 use blaze_leb128::len_u64 as uleb_len;
 use blaze_own::{Alloc, LinearGuard, cap::Vec};
+use blaze_unwind::{self as native_unwind, Row};
 
 #[cfg(feature = "native")]
 use blaze_native::image::Region as NativeRegion;
 use crate::input::Image;
-#[cfg(feature = "native")]
-use blaze_native::unwind::{self as native_unwind, Row};
-#[cfg(not(feature = "native"))]
-use crate::unwind_info::{self as native_unwind, Row};
 
 use crate::bytes::{sleb, u64_of, uleb, usize_of};
 #[cfg(test)]
@@ -77,14 +74,11 @@ use crate::input::Platform;
 use crate::layout::{Laid, Member};
 #[cfg(feature = "native")]
 use crate::native_merge::MergeError;
+use crate::par::{ExportRunner, SequentialExportRunner, resize_zero};
 
-#[cfg(feature = "native")]
-fn unwind_index_error(error: blaze_native::unwind::UnwindInfoError) -> ExportError {
+fn unwind_index_error(error: blaze_unwind::UnwindInfoError) -> ExportError {
     ExportError::NativeUnwind { error }
 }
-#[cfg(not(feature = "native"))]
-fn unwind_index_error(error: ExportError) -> ExportError { error }
-use crate::par::{ExportRunner, SequentialExportRunner, resize_zero};
 
 /// `DW_EH_PE_pcrel | DW_EH_PE_sdata4`.
 pub const PCREL_SDATA4: u8 = 0x1b;
@@ -99,6 +93,7 @@ pub const COMPACT_DWARF: u32 = 0x0300_0000;
 /// `UNWIND_ARM64_DWARF_SECTION_OFFSET`.
 const DWARF_OFFSET: u32 = 0x00ff_ffff;
 /// `UNWIND_ARM64_MODE_MASK`.
+#[cfg(feature = "native")]
 const MODE_MASK: u32 = 0x0f00_0000;
 /// The page a native image's stand-in place is rounded to while the room is measured.
 #[cfg(feature = "native")]
@@ -177,7 +172,7 @@ impl EhSections {
 /// `eh_pointers`), the image placed at `shift` (image address + `shift` = image offset here).
 /// [`tables`] copies the image's eh_frame after the Rust FDEs (one `__eh_frame`), re-encodes each
 /// of its pc-relative fields, and writes one `__unwind_info` over both row lists with
-/// blaze-native's writer (one builder, rule 30); the image's personality is named by its GOT
+/// the `blaze-unwind` writer (one builder, rule 30); the image's personality is named by its GOT
 /// cell in the personality array.
 pub struct Outside<'o, 'n> {
     pub image: &'o Image<'n>,
@@ -534,7 +529,7 @@ fn measure_tables(
             }
             native_unwind::unwind_info_len(&rows).map_err(unwind_index_error)? as u64
         }
-        Platform::LinuxArm64 | Platform::LinuxX86_64 => 12 + 8 * u64::from(functions),
+        Platform::LinuxArm64 | Platform::LinuxX86_64 => native_unwind::header_size(functions),
         Platform::WindowsX86_64 | Platform::WindowsArm64 => 0,
     };
 
@@ -1064,15 +1059,8 @@ fn tables_par<R: ExportRunner>(
 fn append_unwind_info(rows: &[Row], out: &mut Vec<u8>) -> Result<(), ExportError> using alloc: Alloc<'_> {
     let len = native_unwind::unwind_info_len(rows).map_err(unwind_index_error)?;
     out.try_reserve_exact(len).map_err(|cause| ExportError::Allocation { what: "__unwind_info", cause })?;
-    #[cfg(feature = "native")]
-    {
-        native_unwind::write_unwind_info(rows, |word| out.extend_from_slice(&word.to_le_bytes()))
-            .map_err(unwind_index_error)
-    }
-    #[cfg(not(feature = "native"))]
-    {
-        native_unwind::unwind_info(rows, out)
-    }
+    native_unwind::write_unwind_info(rows, |word| out.extend_from_slice(&word.to_le_bytes()))
+        .map_err(unwind_index_error)
 }
 
 /// Parallel row-building variant of [`write_unwind_info`].
@@ -1282,7 +1270,7 @@ fn encoding(c: &Covered<'_>, given: Given) -> Result<u32, ExportError> {
     }
 }
 
-/// Mach-O's one `__unwind_info`, by blaze-native's writer (the one builder of the format, rule
+/// Mach-O's one `__unwind_info`, by the `blaze-unwind` writer (the one builder of the format, rule
 /// 30): a row per placed Rust function, reaching the next one's start (so the padding between
 /// two needs no entry of its own), then the native image's rows moved by its `shift`, their
 /// DWARF-mode offsets moved by where its FDEs sit in the one eh_frame (`native_at`), their
@@ -1712,7 +1700,7 @@ pub fn eh_room_with_par<R: ExportRunner>(
             }
             native_unwind::unwind_info_len(&rows).map_err(unwind_index_error)? as u64
         }
-        Platform::LinuxArm64 | Platform::LinuxX86_64 => 12 + 8 * u64::from(fn_count),
+        Platform::LinuxArm64 | Platform::LinuxX86_64 => native_unwind::header_size(fn_count),
         Platform::WindowsX86_64 | Platform::WindowsArm64 => 0,
     };
 

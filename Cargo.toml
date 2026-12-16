@@ -238,6 +238,7 @@ blaze-code.opt-level = 2
 blaze-export.opt-level = 2
 blaze-exttsp.opt-level = 2
 blaze-native.opt-level = 2
+blaze-unwind.opt-level = 2
 blaze-manifest.opt-level = 2
 blaze-unit-graph.opt-level = 2
 blaze-build-script.opt-level = 2
@@ -514,6 +515,7 @@ blaze-typeck = { path = "crates/blaze-typeck", features = ["contracts", "machine
 blaze-unicode = { path = "crates/blaze-unicode" }
 blaze-unit-graph = { path = "crates/blaze-unit-graph" }
 blaze-units = { path = "crates/blaze-units" }
+blaze-unwind = { path = "crates/blaze-unwind" }
 blaze-url = { path = "crates/blaze-url" }
 blaze-verify = { path = "crates/blaze-verify" }
 blaze-whole-opt = { path = "crates/blaze-whole-opt" }

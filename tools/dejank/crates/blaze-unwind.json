@@ -1,0 +1,29 @@
+{
+  "crate": "blaze-unwind",
+  "status": "clean",
+  "wave": 3,
+  "last_pr": 3984,
+  "fixed": [
+    {
+      "pr": 3984,
+      "lane": "H126",
+      "severity": "P1",
+      "summary": "Extract shared unwind indexing from blaze-native and blaze-export",
+      "mechanism": "Centralize Mach-O compact unwind layout and ELF .eh_frame_hdr generation in a no_std sans-IO crate with explicit allocation.",
+      "files": [
+        "crates/blaze-unwind/Cargo.toml",
+        "crates/blaze-unwind/src/lib.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Only blaze-leb128 and blaze-own are needed for frame decoding and explicit allocation."
+  },
+  "conclusions": [
+    "Both exporter configurations can build unwind indexes independently of the native linker.",
+    "blaze-native re-exports the shared API."
+  ]
+}

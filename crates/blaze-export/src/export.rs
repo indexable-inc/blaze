@@ -1524,17 +1524,6 @@ pub fn read_macho_uuid(bytes: &[u8]) -> Option<[u8; 16]> {
 
 const DELTA_INPUTS_DOMAIN: &str = "blaze-export delta program inputs 2";
 
-pub(crate) fn space_tag(space: Space) -> u8 {
-    match space {
-        Space::Func => 0,
-        Space::Static => 1,
-        Space::Vtable => 2,
-        Space::Tls => 3,
-        Space::Outside => 4,
-        Space::WeakOutside => 5,
-    }
-}
-
 #[cfg(feature = "native")]
 fn native_region_tag(region: NativeRegion) -> u8 {
     match region {
@@ -1835,7 +1824,7 @@ fn records_delta_inputs_digest_using(program: &RecordsProgramIn<'_>) -> [u8; 32]
         let Some(d) = program.data.get(idx) else {
             continue;
         };
-        h.update(&[space_tag(d.target.space)]);
+        h.update(&[d.target.space.wire_byte()]);
         h.update(&d.target.symbol.0);
         h.update(&d.align.to_le_bytes());
         match d.place {
@@ -1854,7 +1843,7 @@ fn records_delta_inputs_digest_using(program: &RecordsProgramIn<'_>) -> [u8; 32]
             match w.target {
                 None => { h.update(&[0]); }
                 Some(t) => {
-                    h.update(&[1, space_tag(t.space)]);
+                    h.update(&[1, t.space.wire_byte()]);
                     h.update(&t.symbol.0);
                 }
             }

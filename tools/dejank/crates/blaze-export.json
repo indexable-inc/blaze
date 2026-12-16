@@ -2,7 +2,7 @@
   "crate": "blaze-export",
   "status": "clean",
   "wave": 3,
-  "last_pr": 3960,
+  "last_pr": 3984,
   "fixed": [
     {
       "pr": 3873,
@@ -64,18 +64,35 @@
         "crates/blaze-export/src/exttsp.rs",
         "crates/blaze-exttsp/src/lib.rs"
       ]
+    },
+    {
+      "pr": 3984,
+      "lane": "H126",
+      "severity": "P1",
+      "summary": "Share unwind indexing across feature configurations and centralize Space wire bytes",
+      "mechanism": "Use blaze-unwind for both native and bootstrap exports and route hashing and slot table encoding through blaze-code's Space codec.",
+      "files": [
+        "crates/blaze-export/Cargo.toml",
+        "crates/blaze-export/src/eh_out.rs",
+        "crates/blaze-export/src/error.rs",
+        "crates/blaze-export/src/export.rs",
+        "crates/blaze-export/src/layout.rs",
+        "crates/blaze-export/src/lib.rs",
+        "crates/blaze-export/src/unwind_info.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "H99 moved call-graph scoring and function ordering to blaze-exttsp. The exporter supplies the target page size and applies the resulting order to native code."
+    "notes": "H99 moved call-graph scoring and function ordering to blaze-exttsp. The exporter supplies the target page size and applies the resulting order to native code. H126 shares unwind indexing with blaze-native through blaze-unwind."
   },
   "conclusions": [
     "native_merge uses an O(1) word map instead of linear scanning (#3873).",
     "H21 (#3897) eliminated layout overflow, quadratic placement/CIE/sort cliffs, and finite-enum wildcards.",
     "H72 (#3931) propagated structured RunnerError/ExportError::Runner across all 38 parallel dispatch sites while keeping BootstrapExportRunner compatible.",
-    "H99 preserves the blaze_export::exttsp API through re-exports and keeps the chain length limit and page-aware ordering crate-private in blaze-export."
+    "H99 preserves the blaze_export::exttsp API through re-exports and keeps the chain length limit and page-aware ordering crate-private in blaze-export.",
+    "H126 uses the same unwind writer and error type with and without native linking. Space wire values come from blaze-code."
   ]
 }

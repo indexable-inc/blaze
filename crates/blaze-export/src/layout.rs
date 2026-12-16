@@ -2379,18 +2379,6 @@ pub(crate) fn lay_out_with_tls<'a, 'r>(
 }
 
 #[inline]
-const fn space_tag(space: Space) -> u64 {
-    match space {
-        Space::Func => 0,
-        Space::Static => 1,
-        Space::Vtable => 2,
-        Space::Tls => 3,
-        Space::Outside => 4,
-        Space::WeakOutside => 5,
-    }
-}
-
-#[inline]
 pub(crate) fn reloc_kind_tag(kind: RelocKind) -> u64 {
     match kind {
         RelocKind::Branch26 => 1,
@@ -4445,7 +4433,7 @@ pub(crate) fn hash_record_relro(record: RecordView<'_>) -> [u8; 32] {
             _ => {
                 let target = record.target(to_idx(idx));
                 h.update(&[2]);
-                h.update(&space_tag(target.space).to_le_bytes());
+                h.update(&u64::from(target.space.wire_byte()).to_le_bytes());
                 h.update(&target.symbol.0);
             }
         }
@@ -4590,22 +4578,19 @@ impl<'a> SlotReader<'a> {
 }
 
 fn encode_data_space(space: Space) -> Result<u8, SlotTableCodecError> {
+    let tag = space.wire_byte();
     match space {
-        Space::Static => Ok(1),
-        Space::Vtable => Ok(2),
-        Space::Func => Err(SlotTableCodecError::InvalidSpaceTag { tag: 0 }),
-        Space::Tls => Err(SlotTableCodecError::InvalidSpaceTag { tag: 3 }),
-        Space::Outside => Err(SlotTableCodecError::InvalidSpaceTag { tag: 4 }),
-        Space::WeakOutside => Err(SlotTableCodecError::InvalidSpaceTag { tag: 5 }),
+        Space::Static | Space::Vtable => Ok(tag),
+        Space::Func | Space::Tls | Space::Outside | Space::WeakOutside => {
+            Err(SlotTableCodecError::InvalidSpaceTag { tag })
+        }
     }
 }
 
 fn decode_data_space(tag: u8) -> Result<Space, SlotTableCodecError> {
-    match tag {
-        1 => Ok(Space::Static),
-        2 => Ok(Space::Vtable),
-        other => Err(SlotTableCodecError::InvalidSpaceTag { tag: other }),
-    }
+    let space = Space::from_wire_byte(tag).ok_or(SlotTableCodecError::InvalidSpaceTag { tag })?;
+    encode_data_space(space)?;
+    Ok(space)
 }
 
 /// Full-export context captured alongside [`Laid`] when building a Mach-O delta [`SlotTable`].
