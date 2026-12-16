@@ -300,7 +300,7 @@ impl Sketch<'_, '_, '_, '_> {
                         Expr::Lit(l) => self.out.write_str(lit_words(l))?,
                         Expr::Local(p) => match self.view.pats.get(p.ix()) {
                             Some(Pat::Bind { name, .. }) => self.name(*name)?,
-                            _ => self.out.write_str("{local}")?,
+                            Some(_) | None => self.out.write_str("{local}")?,
                         },
                         Expr::Path(p) => self.path(p)?,
                         Expr::Paren(inner) => {
@@ -345,7 +345,7 @@ impl Sketch<'_, '_, '_, '_> {
                         Expr::Cast { operand, ty } => {
                             let suffix = match self.view.types.node(ty) {
                                 Ok(PNode::Infer) => " as _",
-                                _ => " as {type}",
+                                Ok(_) | Err(_) => " as {type}",
                             };
                             let _ = stack.push(SketchTask::Str(suffix));
                             let _ = stack.push(SketchTask::Expr(operand, d));

@@ -352,7 +352,7 @@ enum Action {
     },
 }
 
-/// Structural type equality over `TypeCtx` ignoring erased lifetimes (explicit iterative worklist
+/// Structural type equality including region headers outside `TyView` (explicit iterative worklist
 /// bounded by `MAX_TY_DEPTH`, zero direct recursion per Rule 18).
 fn ty_eq<C: TypeCtx>(cx: &mut C, a: Ty, b: Ty, start_depth: usize) -> bool {
     const WORKLIST_CAP: usize = 128;
@@ -408,6 +408,9 @@ fn ty_eq<C: TypeCtx>(cx: &mut C, a: Ty, b: Ty, start_depth: usize) -> bool {
         if a == b {
             continue;
         }
+        if !cx.same_region_header(a, b) {
+            return false;
+        }
         let vb = cx.view(b);
         let ok = match cx.view(a) {
             TyView::Bool => matches!(vb, TyView::Bool),
@@ -421,151 +424,134 @@ fn ty_eq<C: TypeCtx>(cx: &mut C, a: Ty, b: Ty, start_depth: usize) -> bool {
             TyView::Foreign(k1) => matches!(vb, TyView::Foreign(k2) if k1 == k2),
             TyView::ConstParam(p1) => matches!(vb, TyView::ConstParam(p2) if p1 == p2),
             TyView::ExAuto(k1) => matches!(vb, TyView::ExAuto(k2) if k1 == k2),
-            TyView::Ref(m1, t1) => match vb {
-                TyView::Ref(m2, t2) if m1 == m2 => push_pair(&mut stack, &mut sp, t1, t2, depth + 1),
-                _ => false,
-            },
-            TyView::Ptr(m1, t1) => match vb {
-                TyView::Ptr(m2, t2) if m1 == m2 => push_pair(&mut stack, &mut sp, t1, t2, depth + 1),
-                _ => false,
-            },
-            TyView::OutRef(t1) => match vb {
-                TyView::OutRef(t2) => push_pair(&mut stack, &mut sp, t1, t2, depth + 1),
-                _ => false,
-            },
-            TyView::Slice(t1) => match vb {
-                TyView::Slice(t2) => push_pair(&mut stack, &mut sp, t1, t2, depth + 1),
-                _ => false,
-            },
-            TyView::Array(t1, c1) => match vb {
-                TyView::Array(t2, c2) => {
-                    push_pair(&mut stack, &mut sp, t1, t2, depth + 1)
-                        && push_pair(&mut stack, &mut sp, c1, c2, depth + 1)
-                }
-                _ => false,
-            },
-            TyView::Pat(b1, l1) => match vb {
-                TyView::Pat(b2, l2) => {
-                    push_pair(&mut stack, &mut sp, b1, b2, depth + 1)
-                        && push_list(cx, l1, l2, depth + 1, &mut stack, &mut sp)
-                }
-                _ => false,
-            },
-            TyView::Adt(k1, l1) => match vb {
-                TyView::Adt(k2, l2) if k1 == k2 => {
-                    push_list(cx, l1, l2, depth + 1, &mut stack, &mut sp)
-                }
-                _ => false,
-            },
-            TyView::Opaque(k1, l1) => match vb {
-                TyView::Opaque(k2, l2) if k1 == k2 => {
-                    push_list(cx, l1, l2, depth + 1, &mut stack, &mut sp)
-                }
-                _ => false,
-            },
-            TyView::FnDef(k1, l1) => match vb {
-                TyView::FnDef(k2, l2) if k1 == k2 => {
-                    push_list(cx, l1, l2, depth + 1, &mut stack, &mut sp)
-                }
-                _ => false,
-            },
-            TyView::ExTrait(k1, l1) => match vb {
-                TyView::ExTrait(k2, l2) if k1 == k2 => {
-                    push_list(cx, l1, l2, depth + 1, &mut stack, &mut sp)
-                }
-                _ => false,
-            },
-            TyView::Tuple(l1) => match vb {
-                TyView::Tuple(l2) => push_list(cx, l1, l2, depth + 1, &mut stack, &mut sp),
-                _ => false,
-            },
-            TyView::Union(l1) => match vb {
-                TyView::Union(l2) => push_list(cx, l1, l2, depth + 1, &mut stack, &mut sp),
-                _ => false,
-            },
-            TyView::Dynamic(l1) => match vb {
-                TyView::Dynamic(l2) => push_list(cx, l1, l2, depth + 1, &mut stack, &mut sp),
-                _ => false,
-            },
-            TyView::Record(s1, l1) => match vb {
-                TyView::Record(s2, l2) if s1 == s2 => {
-                    push_list(cx, l1, l2, depth + 1, &mut stack, &mut sp)
-                }
-                _ => false,
-            },
-            TyView::FnPtr(l1, h1) => match vb {
-                TyView::FnPtr(l2, h2) if h1 == h2 => {
-                    push_list(cx, l1, l2, depth + 1, &mut stack, &mut sp)
-                }
-                _ => false,
-            },
-            TyView::Alias { trait_: t1, name: n1, args: l1 } => match vb {
-                TyView::Alias { trait_: t2, name: n2, args: l2 } if t1 == t2 && n1 == n2 => {
-                    push_list(cx, l1, l2, depth + 1, &mut stack, &mut sp)
-                }
-                _ => false,
-            },
-            TyView::ExProj { trait_: t1, name: n1, args_term: l1 } => match vb {
-                TyView::ExProj { trait_: t2, name: n2, args_term: l2 } if t1 == t2 && n1 == n2 => {
-                    push_list(cx, l1, l2, depth + 1, &mut stack, &mut sp)
-                }
-                _ => false,
-            },
-            TyView::Closure(e1, s1) => match vb {
-                TyView::Closure(e2, s2) if e1 == e2 => push_pair(&mut stack, &mut sp, s1, s2, depth + 1),
-                _ => false,
-            },
+            TyView::Ref(m1, t1) => {
+                let TyView::Ref(m2, t2) = vb else { return false };
+                if m1 != m2 { return false; }
+                push_pair(&mut stack, &mut sp, t1, t2, depth + 1)
+            }
+            TyView::Ptr(m1, t1) => {
+                let TyView::Ptr(m2, t2) = vb else { return false };
+                if m1 != m2 { return false; }
+                push_pair(&mut stack, &mut sp, t1, t2, depth + 1)
+            }
+            TyView::OutRef(t1) => {
+                let TyView::OutRef(t2) = vb else { return false };
+                push_pair(&mut stack, &mut sp, t1, t2, depth + 1)
+            }
+            TyView::Slice(t1) => {
+                let TyView::Slice(t2) = vb else { return false };
+                push_pair(&mut stack, &mut sp, t1, t2, depth + 1)
+            }
+            TyView::Array(t1, c1) => {
+                let TyView::Array(t2, c2) = vb else { return false };
+                push_pair(&mut stack, &mut sp, t1, t2, depth + 1)
+                    && push_pair(&mut stack, &mut sp, c1, c2, depth + 1)
+            }
+            TyView::Pat(b1, l1) => {
+                let TyView::Pat(b2, l2) = vb else { return false };
+                push_pair(&mut stack, &mut sp, b1, b2, depth + 1)
+                    && push_list(cx, l1, l2, depth + 1, &mut stack, &mut sp)
+            }
+            TyView::Adt(k1, l1) => {
+                let TyView::Adt(k2, l2) = vb else { return false };
+                if k1 != k2 { return false; }
+                push_list(cx, l1, l2, depth + 1, &mut stack, &mut sp)
+            }
+            TyView::Opaque(k1, l1) => {
+                let TyView::Opaque(k2, l2) = vb else { return false };
+                if k1 != k2 { return false; }
+                push_list(cx, l1, l2, depth + 1, &mut stack, &mut sp)
+            }
+            TyView::FnDef(k1, l1) => {
+                let TyView::FnDef(k2, l2) = vb else { return false };
+                if k1 != k2 { return false; }
+                push_list(cx, l1, l2, depth + 1, &mut stack, &mut sp)
+            }
+            TyView::ExTrait(k1, l1) => {
+                let TyView::ExTrait(k2, l2) = vb else { return false };
+                if k1 != k2 { return false; }
+                push_list(cx, l1, l2, depth + 1, &mut stack, &mut sp)
+            }
+            TyView::Tuple(l1) => {
+                let TyView::Tuple(l2) = vb else { return false };
+                push_list(cx, l1, l2, depth + 1, &mut stack, &mut sp)
+            }
+            TyView::Union(l1) => {
+                let TyView::Union(l2) = vb else { return false };
+                push_list(cx, l1, l2, depth + 1, &mut stack, &mut sp)
+            }
+            TyView::Dynamic(l1) => {
+                let TyView::Dynamic(l2) = vb else { return false };
+                push_list(cx, l1, l2, depth + 1, &mut stack, &mut sp)
+            }
+            TyView::Record(s1, l1) => {
+                let TyView::Record(s2, l2) = vb else { return false };
+                if s1 != s2 { return false; }
+                push_list(cx, l1, l2, depth + 1, &mut stack, &mut sp)
+            }
+            TyView::FnPtr(l1, h1) => {
+                let TyView::FnPtr(l2, h2) = vb else { return false };
+                if h1 != h2 { return false; }
+                push_list(cx, l1, l2, depth + 1, &mut stack, &mut sp)
+            }
+            TyView::Alias { trait_: t1, name: n1, args: l1 } => {
+                let TyView::Alias { trait_: t2, name: n2, args: l2 } = vb else { return false };
+                if t1 != t2 || n1 != n2 { return false; }
+                push_list(cx, l1, l2, depth + 1, &mut stack, &mut sp)
+            }
+            TyView::ExProj { trait_: t1, name: n1, args_term: l1 } => {
+                let TyView::ExProj { trait_: t2, name: n2, args_term: l2 } = vb else { return false };
+                if t1 != t2 || n1 != n2 { return false; }
+                push_list(cx, l1, l2, depth + 1, &mut stack, &mut sp)
+            }
+            TyView::Closure(e1, s1) => {
+                let TyView::Closure(e2, s2) = vb else { return false };
+                if e1 != e2 { return false; }
+                push_pair(&mut stack, &mut sp, s1, s2, depth + 1)
+            }
             TyView::ClosureOf { owner: o1, ordinal: d1, args: l1, sig: s1, kind: k1, upvars: u1 } => {
-                match vb {
-                    TyView::ClosureOf {
-                        owner: o2,
-                        ordinal: d2,
-                        args: l2,
-                        sig: s2,
-                        kind: k2,
-                        upvars: u2,
-                    } if o1 == o2 && d1 == d2 && k1 == k2 => {
-                        let upvars_ok = match (u1, u2) {
-                            (None, None) => true,
-                            (Some(a1), Some(a2)) => push_pair(&mut stack, &mut sp, a1, a2, depth + 1),
-                            _ => false,
-                        };
-                        upvars_ok
-                            && push_pair(&mut stack, &mut sp, s1, s2, depth + 1)
-                            && push_list(cx, l1, l2, depth + 1, &mut stack, &mut sp)
-                    }
-                    _ => false,
-                }
+                let TyView::ClosureOf {
+                    owner: o2,
+                    ordinal: d2,
+                    args: l2,
+                    sig: s2,
+                    kind: k2,
+                    upvars: u2,
+                } = vb else { return false };
+                if o1 != o2 || d1 != d2 || k1 != k2 { return false; }
+                let upvars_ok = match (u1, u2) {
+                    (None, None) => true,
+                    (Some(a1), Some(a2)) => push_pair(&mut stack, &mut sp, a1, a2, depth + 1),
+                    (None, Some(_)) | (Some(_), None) => false,
+                };
+                upvars_ok
+                    && push_pair(&mut stack, &mut sp, s1, s2, depth + 1)
+                    && push_list(cx, l1, l2, depth + 1, &mut stack, &mut sp)
             }
             TyView::CoroutineOf { owner: o1, ordinal: d1, args: l1, output: out1, interior: int1 } => {
-                match vb {
-                    TyView::CoroutineOf {
-                        owner: o2,
-                        ordinal: d2,
-                        args: l2,
-                        output: out2,
-                        interior: int2,
-                    } if o1 == o2 && d1 == d2 => {
-                        push_pair(&mut stack, &mut sp, out1, out2, depth + 1)
-                            && push_pair(&mut stack, &mut sp, int1, int2, depth + 1)
-                            && push_list(cx, l1, l2, depth + 1, &mut stack, &mut sp)
-                    }
-                    _ => false,
-                }
+                let TyView::CoroutineOf {
+                    owner: o2,
+                    ordinal: d2,
+                    args: l2,
+                    output: out2,
+                    interior: int2,
+                } = vb else { return false };
+                if o1 != o2 || d1 != d2 { return false; }
+                push_pair(&mut stack, &mut sp, out1, out2, depth + 1)
+                    && push_pair(&mut stack, &mut sp, int1, int2, depth + 1)
+                    && push_list(cx, l1, l2, depth + 1, &mut stack, &mut sp)
             }
-            TyView::Future(e1, out1, int1) => match vb {
-                TyView::Future(e2, out2, int2) if e1 == e2 => {
-                    push_pair(&mut stack, &mut sp, out1, out2, depth + 1)
-                        && push_pair(&mut stack, &mut sp, int1, int2, depth + 1)
-                }
-                _ => false,
-            },
-            TyView::ConstValue { ty: t1, bits: b1 } => match vb {
-                TyView::ConstValue { ty: t2, bits: b2 } if b1 == b2 => {
-                    push_pair(&mut stack, &mut sp, t1, t2, depth + 1)
-                }
-                _ => false,
-            },
+            TyView::Future(e1, out1, int1) => {
+                let TyView::Future(e2, out2, int2) = vb else { return false };
+                if e1 != e2 { return false; }
+                push_pair(&mut stack, &mut sp, out1, out2, depth + 1)
+                    && push_pair(&mut stack, &mut sp, int1, int2, depth + 1)
+            }
+            TyView::ConstValue { ty: t1, bits: b1 } => {
+                let TyView::ConstValue { ty: t2, bits: b2 } = vb else { return false };
+                if b1 != b2 { return false; }
+                push_pair(&mut stack, &mut sp, t1, t2, depth + 1)
+            }
             TyView::Infer(v1) => matches!(vb, TyView::Infer(v2) if v1 == v2),
             TyView::ConstInfer(v1) => matches!(vb, TyView::ConstInfer(v2) if v1 == v2),
             TyView::Error => false,
@@ -589,21 +575,23 @@ fn match_capability<C: TypeCtx>(
 
     // 1. Exact type match.
     if ty_eq(cx, cap_ty, req_ty, 0) {
-        return Some(match cx.view(req_ty) {
-            // Reborrow `&mut T` so subsequent calls in the same scope can still use `cap`!
-            TyView::Ref(Mutbl::Mut, _) => UsingPassMode::Reborrow { mutbl: Mutbl::Mut },
-            _ => UsingPassMode::CopyLocal,
+        // Reborrow `&mut T` so subsequent calls can still use `cap`.
+        return Some(if matches!(cx.view(req_ty), TyView::Ref(Mutbl::Mut, _)) {
+            UsingPassMode::Reborrow { mutbl: Mutbl::Mut }
+        } else {
+            UsingPassMode::CopyLocal
         });
     }
 
     // 2. Reference coercions / borrows from owned or `&mut` capability bindings.
-    match cx.view(req_ty) {
-        TyView::Ref(Mutbl::Not, inner_req) => {
+    let TyView::Ref(mutbl, inner_req) = cx.view(req_ty) else { return None };
+    match mutbl {
+        Mutbl::Not => {
             // `&mut T` -> `&T` reborrow coercion.
-            if let TyView::Ref(Mutbl::Mut, inner_cap) = cx.view(cap_ty)
-                && ty_eq(cx, inner_cap, inner_req, 0)
-            {
-                return Some(UsingPassMode::Reborrow { mutbl: Mutbl::Not });
+            if let TyView::Ref(Mutbl::Mut, inner_cap) = cx.view(cap_ty) {
+                if ty_eq(cx, inner_cap, inner_req, 0) {
+                    return Some(UsingPassMode::Reborrow { mutbl: Mutbl::Not });
+                }
             }
             // Owned `T` (e.g. `region tmp = Arena::new();`) -> `&T` borrow.
             if ty_eq(cx, cap_ty, inner_req, 0) {
@@ -611,14 +599,13 @@ fn match_capability<C: TypeCtx>(
             }
             None
         }
-        TyView::Ref(Mutbl::Mut, inner_req) => {
+        Mutbl::Mut => {
             // Owned `mut T` (e.g. `region mut tmp = Arena::new();`) -> `&mut T` borrow.
             if cap.is_mut && ty_eq(cx, cap_ty, inner_req, 0) {
                 return Some(UsingPassMode::Borrow { mutbl: Mutbl::Mut });
             }
             None
         }
-        _ => None,
     }
 }
 
@@ -666,18 +653,13 @@ fn region_depth(
 /// Peels one reference layer (`&T` / `&mut T`) for primitive checks on a receiver type.
 fn peel_ref_ty<C: TypeCtx>(cx: &mut C, ty: Ty) -> Ty {
     let t = cx.shallow_resolve(ty);
-    match cx.view(t) {
-        TyView::Ref(_, inner) => cx.shallow_resolve(inner),
-        _ => t,
-    }
+    if let TyView::Ref(_, inner) = cx.view(t) { cx.shallow_resolve(inner) } else { t }
 }
 
 /// Extracts `(name, is_mut)` from a simple binding pattern `Pat::Bind`.
 fn bind_info(body: &crate::body::BodyView<'_>, pat: PatId) -> Option<(Name, bool)> {
-    match body.pat(pat).ok()? {
-        Pat::Bind { ann, name, .. } => Some((name, ann.mutable)),
-        _ => None,
-    }
+    let Pat::Bind { ann, name, .. } = body.pat(pat).ok()? else { return None };
+    Some((name, ann.mutable))
 }
 
 impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
@@ -965,7 +947,15 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             });
                             work.push(Action::EnterExpr(body));
                         }
-                        _ => {
+                        Expr::Missing | Expr::Lit(..) | Expr::Local(..) | Expr::Path(..) | Expr::Paren(..)
+                        | Expr::If { .. } | Expr::Let { .. } | Expr::Match { .. } | Expr::Loop { .. }
+                        | Expr::Break { .. } | Expr::Continue { .. } | Expr::Return { .. } | Expr::Become { .. }
+                        | Expr::Call { .. } | Expr::MethodCall { .. } | Expr::Field { .. } | Expr::TupleField { .. }
+                        | Expr::Unary { .. } | Expr::Binary { .. } | Expr::Assign { .. } | Expr::AssignOp { .. }
+                        | Expr::Ref { .. } | Expr::Cast { .. } | Expr::Tuple { .. } | Expr::Array { .. }
+                        | Expr::Repeat { .. } | Expr::Struct { .. } | Expr::Record { .. } | Expr::Index { .. }
+                        | Expr::FormatArgs { .. } | Expr::Await(..) | Expr::Do(..) | Expr::Defer(..) | Expr::Underscore
+                        | Expr::OffsetOf { .. } | Expr::RawRef { .. } | Expr::OutRef { .. } | Expr::Asm { .. } => {
                             work.push(Action::ExitExpr(e));
                             self.push_expr_children(e, expr, &mut work)?;
                         }
@@ -1204,7 +1194,16 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 Some(t),
                                 true,
                             ),
-                            _ => (
+                            Expr::Missing | Expr::Lit(..) | Expr::Local(..) | Expr::Path(..) | Expr::Paren(..)
+                            | Expr::Block { .. } | Expr::If { .. } | Expr::Let { .. } | Expr::Match { .. }
+                            | Expr::Loop { .. } | Expr::Break { .. } | Expr::Continue { .. } | Expr::Return { .. }
+                            | Expr::Become { .. } | Expr::Call { .. } | Expr::MethodCall { .. } | Expr::Field { .. }
+                            | Expr::TupleField { .. } | Expr::Unary { .. } | Expr::Binary { .. } | Expr::Assign { .. }
+                            | Expr::AssignOp { .. } | Expr::Ref { .. } | Expr::Cast { .. } | Expr::Tuple { .. }
+                            | Expr::Array { .. } | Expr::Repeat { .. } | Expr::Struct { .. } | Expr::Record { .. }
+                            | Expr::Index { .. } | Expr::FormatArgs { .. } | Expr::Await(..) | Expr::Do(..) | Expr::Defer(..)
+                            | Expr::Underscore | Expr::OffsetOf { .. } | Expr::RawRef { .. } | Expr::OutRef { .. }
+                            | Expr::ConstBlock { .. } | Expr::Asm { .. } => (
                                 scalar_rty,
                                 None,
                                 RcapSet::EMPTY,
@@ -1362,7 +1361,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             expr_rcaps[inner.ix()],
                             expr_region_tier[inner.ix()],
                         ),
-                        Expr::Ref { operand: inner, .. } | Expr::RawRef { operand: inner, .. } => {
+                        Expr::Ref { operand: inner, .. } | Expr::RawRef { operand: inner, .. }
+                        | Expr::OutRef { operand: inner } => {
                             let irty = expr_region_ty[inner.ix()];
                             let iown = expr_owner_region[inner.ix()];
                             let irc = expr_rcaps[inner.ix()];
@@ -1808,7 +1808,6 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         | Expr::Defer(_)
                         | Expr::Underscore
                         | Expr::OffsetOf { .. }
-                        | Expr::OutRef { .. }
                         | Expr::Asm { .. } => (scalar_rty, None, RcapSet::EMPTY, TierProvenance::Unconstrained),
                     };
 
@@ -1854,16 +1853,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let Ok(resolved) = self.ty.resolve(ty) else {
             return false;
         };
-        match self.ty.view(resolved) {
-            TyView::Bool
-            | TyView::Char
-            | TyView::Int(_)
-            | TyView::Uint(_)
-            | TyView::Float(_)
-            | TyView::Never => true,
-            TyView::Tuple(l) => self.ty.list_len(l) == 0,
-            _ => false,
-        }
+        let view = self.ty.view(resolved);
+        matches!(view, TyView::Bool | TyView::Char | TyView::Int(_) | TyView::Uint(_) | TyView::Float(_) | TyView::Never)
+            || matches!(view, TyView::Tuple(l) if self.ty.list_len(l) == 0)
     }
 
     /// Classifies `ty` into its OxCaml [`ModalKind`] using an explicit iterative worklist bounded
@@ -2110,18 +2102,14 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             return Ok(CapClassId::LocalRegion);
         }
         let inner = peel_ref_ty(self.ty, cap_ty);
-        match self.ty.view(inner) {
-            TyView::Adt(adt_key, _) => {
-                let attrs = self.reads.attrs(adt_key)?;
-                if attrs.is_immovable() {
-                    Ok(CapClassId::NonPortable)
-                } else if attrs.is_capability() {
-                    Ok(CapClassId::Root)
-                } else {
-                    Ok(CapClassId::Alloc)
-                }
-            }
-            _ => Ok(CapClassId::Alloc),
+        let TyView::Adt(adt_key, _) = self.ty.view(inner) else { return Ok(CapClassId::Alloc) };
+        let attrs = self.reads.attrs(adt_key)?;
+        if attrs.is_immovable() {
+            Ok(CapClassId::NonPortable)
+        } else if attrs.is_capability() {
+            Ok(CapClassId::Root)
+        } else {
+            Ok(CapClassId::Alloc)
         }
     }
 
@@ -2137,6 +2125,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             | Expr::Unary { operand: x, .. }
             | Expr::Ref { operand: x, .. }
             | Expr::RawRef { operand: x, .. }
+            | Expr::OutRef { operand: x }
             | Expr::Cast { operand: x, .. }
             | Expr::Field { base: x, .. }
             | Expr::TupleField { base: x, .. }
@@ -2222,7 +2211,18 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     work.push(Action::EnterExpr(a));
                 }
             }
-            _ => {}
+            Expr::Asm { operands, .. } => {
+                for operand in self.body.asm_operand_list(operands)?.iter().rev() {
+                    if let Some(out) = operand.out_expr {
+                        work.push(Action::EnterExpr(out));
+                    }
+                    work.push(Action::EnterExpr(operand.expr));
+                }
+            }
+            Expr::Missing | Expr::Local(_) | Expr::Lit(_) | Expr::Path(_) | Expr::Underscore
+            | Expr::Block { .. } | Expr::ConstBlock { .. } | Expr::Closure { .. } | Expr::AsyncBlock { .. }
+            | Expr::Return { value: None } | Expr::Break { value: None, .. } | Expr::Continue { .. }
+            | Expr::OffsetOf { .. } => {}
         }
         Ok(())
     }
@@ -2431,13 +2431,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         if let TyView::Dynamic(preds) = self.ty.view(inner) {
             let n = self.ty.list_len(preds);
             for i in 0..n {
-                match self.ty.view(self.ty.list_get(preds, i)) {
-                    TyView::ExTrait(tr, _) | TyView::ExAuto(tr) => {
-                        if self.is_intrinsic_or_coherent_trait(tr)? {
-                            return Ok(true);
-                        }
+                if let TyView::ExTrait(tr, _) | TyView::ExAuto(tr) = self.ty.view(self.ty.list_get(preds, i)) {
+                    if self.is_intrinsic_or_coherent_trait(tr)? {
+                        return Ok(true);
                     }
-                    _ => {}
                 }
             }
         }
@@ -2458,9 +2455,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         alloc: Alloc<'a>,
     ) -> Result<ScopedParamKind<'a>, Stop> {
         let req_ty = self.ty.shallow_resolve(req_ty);
-        let (req_ref_mutbl, req_inner) = match self.ty.view(req_ty) {
-            TyView::Ref(m, inner) => (Some(m), self.ty.shallow_resolve(inner)),
-            _ => (None, req_ty),
+        let (req_ref_mutbl, req_inner) = if let TyView::Ref(m, inner) = self.ty.view(req_ty) {
+            (Some(m), self.ty.shallow_resolve(inner))
+        } else {
+            (None, req_ty)
         };
 
         // Form B: Trait-object scoped trait parameter (`using ord: &dyn OrdStrategy<T>`).
@@ -2468,22 +2466,22 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             let mut bounds: Vec<(ItemKey, TyList), Alloc<'a>> = Vec::new_in(alloc);
             let n = self.ty.list_len(ex_preds);
             for i in 0..n {
-                match self.ty.view(self.ty.list_get(ex_preds, i)) {
-                    TyView::ExTrait(tr, tail_args) => {
-                        if self.is_intrinsic_or_coherent_trait(tr)? {
-                            return Ok(ScopedParamKind::ForbiddenIntrinsic);
-                        }
-                        bounds.push((tr, tail_args));
-                    }
-                    TyView::ExAuto(tr) => {
-                        if self.is_intrinsic_or_coherent_trait(tr)? {
-                            return Ok(ScopedParamKind::ForbiddenIntrinsic);
-                        }
-                        let empty = self.ty.mk_list(&[])?;
-                        bounds.push((tr, empty));
-                    }
-                    _ => {}
+                let pred = self.ty.view(self.ty.list_get(ex_preds, i));
+                let (tr, args) = if let TyView::ExTrait(tr, args) = pred {
+                    (tr, Some(args))
+                } else if let TyView::ExAuto(tr) = pred {
+                    (tr, None)
+                } else {
+                    continue;
+                };
+                if self.is_intrinsic_or_coherent_trait(tr)? {
+                    return Ok(ScopedParamKind::ForbiddenIntrinsic);
                 }
+                let tail = match args {
+                    Some(args) => args,
+                    None => self.ty.mk_list(&[])?,
+                };
+                bounds.push((tr, tail));
             }
             if !bounds.is_empty() {
                 return Ok(ScopedParamKind::Dynamic { req_ref_mutbl, bounds });
@@ -2497,10 +2495,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let Some(&sig_input) = sig.inputs.get(param_index as usize) else {
             return Ok(ScopedParamKind::Concrete);
         };
-        let sig_inner = match sig.types.node(sig_input) {
-            Ok(PNode::Ref(_, inner)) => inner,
-            _ => sig_input,
-        };
+        let sig_inner = if let Ok(PNode::Ref(_, inner)) = sig.types.node(sig_input) { inner } else { sig_input };
         let Ok(PNode::Param(gen_idx)) = sig.types.node(sig_inner) else {
             return Ok(ScopedParamKind::Concrete);
         };
@@ -2572,30 +2567,29 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// with no capability/handle/immovable/non-exhaustive restrictions -> `adt_key`).
     fn zero_sized_witness_adt(&mut self, ty: Ty) -> Result<Option<ItemKey>, Stop> {
         let ty = self.ty.shallow_resolve(ty);
-        match self.ty.view(ty) {
-            TyView::Tuple(l) if self.ty.list_len(l) == 0 => Ok(Some(ItemKey(0))),
-            TyView::Adt(adt_key, _) => {
-                let Some(adt) = self.reads.adt(adt_key)? else {
-                    return Ok(None);
-                };
-                if adt.kind == AdtKind::Struct
-                    && adt.generics == 0
-                    && adt.variants.len() == 1
-                    && adt.fields.is_empty()
-                {
-                    let attrs = self.reads.attrs(adt_key)?;
-                    let restricted = TypeAttrs::CAPABILITY
-                        | TypeAttrs::HANDLE
-                        | TypeAttrs::IMMOVABLE
-                        | TypeAttrs::NON_EXHAUSTIVE;
-                    if (attrs.0 & restricted) == 0 {
-                        return Ok(Some(adt_key));
-                    }
-                }
-                Ok(None)
-            }
-            _ => Ok(None),
+        let view = self.ty.view(ty);
+        if matches!(view, TyView::Tuple(l) if self.ty.list_len(l) == 0) {
+            return Ok(Some(ItemKey(0)));
         }
+        let TyView::Adt(adt_key, _) = view else { return Ok(None) };
+        let Some(adt) = self.reads.adt(adt_key)? else {
+            return Ok(None);
+        };
+        if adt.kind == AdtKind::Struct
+            && adt.generics == 0
+            && adt.variants.len() == 1
+            && adt.fields.is_empty()
+        {
+            let attrs = self.reads.attrs(adt_key)?;
+            let restricted = TypeAttrs::CAPABILITY
+                | TypeAttrs::HANDLE
+                | TypeAttrs::IMMOVABLE
+                | TypeAttrs::NON_EXHAUSTIVE;
+            if (attrs.0 & restricted) == 0 {
+                return Ok(Some(adt_key));
+            }
+        }
+        Ok(None)
     }
 
     /// Rule 3 (Canonical Default Fallback): when no explicit `with` or enclosing `using` binding
@@ -2626,16 +2620,15 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
         // 1. Associated type `Canonical` or `Default` with a default type.
         for a in tdef.assoc_types {
-            if (a.name == Name::of("Canonical") || a.name == Name::of("Default"))
-                && let Some(default_pty) = a.default
-            {
+            if a.name == Name::of("Canonical") || a.name == Name::of("Default") {
+                let Some(default_pty) = a.default else { continue };
                 let witness_ty =
                     self.lower(tdef.types, default_pty, Lower::Args(lower_args), Cause::Expr(call))?;
                 let witness_ty = self.ty.shallow_resolve(witness_ty);
-                if let Some(adt_key) = self.zero_sized_witness_adt(witness_ty)?
-                    && self.satisfies_all_scoped_bounds(witness_ty, bounds, alloc)?
-                {
-                    return Ok(Some((witness_ty, adt_key)));
+                if let Some(adt_key) = self.zero_sized_witness_adt(witness_ty)? {
+                    if self.satisfies_all_scoped_bounds(witness_ty, bounds, alloc)? {
+                        return Ok(Some((witness_ty, adt_key)));
+                    }
                 }
             }
         }
@@ -2646,10 +2639,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 let witness_ty =
                     self.lower(tdef.types, default_pty, Lower::Args(lower_args), Cause::Expr(call))?;
                 let witness_ty = self.ty.shallow_resolve(witness_ty);
-                if let Some(adt_key) = self.zero_sized_witness_adt(witness_ty)?
-                    && self.satisfies_all_scoped_bounds(witness_ty, bounds, alloc)?
-                {
-                    return Ok(Some((witness_ty, adt_key)));
+                if let Some(adt_key) = self.zero_sized_witness_adt(witness_ty)? {
+                    if self.satisfies_all_scoped_bounds(witness_ty, bounds, alloc)? {
+                        return Ok(Some((witness_ty, adt_key)));
+                    }
                 }
             }
         }
@@ -2726,9 +2719,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         // Concrete scoped witness coerced to `&dyn Trait` via `UsingPassMode::Unsize`.
                         match req_ref_mutbl {
                             Some(Mutbl::Not) => {
-                                let (cand_self, reborrow) = match self.ty.view(cap_ty) {
-                                    TyView::Ref(_, inner) => (self.ty.shallow_resolve(inner), true),
-                                    _ => (cap_ty, false),
+                                let (cand_self, reborrow) = if let TyView::Ref(_, inner) = self.ty.view(cap_ty) {
+                                    (self.ty.shallow_resolve(inner), true)
+                                } else {
+                                    (cap_ty, false)
                                 };
                                 let dyn_inner = peel_ref_ty(self.ty, req_ty);
                                 let unsize_ok = if let Some(unsize_tr) = self.lang(LangItem::Unsize)? {
@@ -2748,33 +2742,33 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                     None
                                 }
                             }
-                            _ => None,
+                            Some(Mutbl::Mut) | None => None,
                         }
                     }
                 } else {
                     let req_inner = req_inner_opt.unwrap_or(req_ty);
                     let candidate = match req_ref_mutbl {
                         None => Some((cap_ty, UsingPassMode::CopyLocal)),
-                        Some(Mutbl::Not) => match self.ty.view(cap_ty) {
-                            TyView::Ref(Mutbl::Not, inner) => {
-                                Some((self.ty.shallow_resolve(inner), UsingPassMode::CopyLocal))
+                        Some(Mutbl::Not) => {
+                            if let TyView::Ref(mutbl, inner) = self.ty.view(cap_ty) {
+                                let pass = match mutbl {
+                                    Mutbl::Not => UsingPassMode::CopyLocal,
+                                    Mutbl::Mut => UsingPassMode::Reborrow { mutbl: Mutbl::Not },
+                                };
+                                Some((self.ty.shallow_resolve(inner), pass))
+                            } else {
+                                Some((cap_ty, UsingPassMode::Borrow { mutbl: Mutbl::Not }))
                             }
-                            TyView::Ref(Mutbl::Mut, inner) => Some((
-                                self.ty.shallow_resolve(inner),
-                                UsingPassMode::Reborrow { mutbl: Mutbl::Not },
-                            )),
-                            _ => Some((cap_ty, UsingPassMode::Borrow { mutbl: Mutbl::Not })),
-                        },
-                        Some(Mutbl::Mut) => match self.ty.view(cap_ty) {
-                            TyView::Ref(Mutbl::Mut, inner) => Some((
-                                self.ty.shallow_resolve(inner),
-                                UsingPassMode::Reborrow { mutbl: Mutbl::Mut },
-                            )),
-                            _ if cap.is_mut => {
+                        }
+                        Some(Mutbl::Mut) => {
+                            if let TyView::Ref(Mutbl::Mut, inner) = self.ty.view(cap_ty) {
+                                Some((self.ty.shallow_resolve(inner), UsingPassMode::Reborrow { mutbl: Mutbl::Mut }))
+                            } else if cap.is_mut {
                                 Some((cap_ty, UsingPassMode::Borrow { mutbl: Mutbl::Mut }))
+                            } else {
+                                None
                             }
-                            _ => None,
-                        },
+                        }
                     };
                     if let Some((cand_self, pass)) = candidate {
                         let ty_compatible = self.is_ty_var(req_inner)
@@ -2870,10 +2864,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         }
 
         // Rule 3: Canonical Default Fallback when no active `with` binding is in scope.
-        if !req_is_mut
-            && let Some((witness_ty, witness_adt)) =
-                self.find_canonical_default_witness(call, &bounds, alloc)?
-        {
+        let default = if req_is_mut {
+            None
+        } else {
+            self.find_canonical_default_witness(call, &bounds, alloc)?
+        };
+        if let Some((witness_ty, witness_adt)) = default {
             let compatible = match req_inner_opt {
                 Some(req_inner) => {
                     if self.is_ty_var(req_inner) {
@@ -3500,6 +3496,9 @@ mod tests {
         let mut cx = InferCtx::new_in(alloc);
         let reads = Reads::new_in(&fx, alloc);
         let mut m = Machine::new_in(b.view(ItemKey(42), e), reads, &mut cx, Plant::None, alloc).unwrap();
+        let mut work = blaze_own::Vec::new_in(alloc);
+        m.push_expr_children(e, crate::body::Expr::OutRef { operand: e }, &mut work).unwrap();
+        assert!(matches!(work.as_slice(), [super::Action::EnterExpr(child)] if *child == e));
         let mut depths = [0; 131];
         let mut scopes = [None; 131];
         m.record_pat_decl_info(pat, None, 1, &mut scopes, &mut depths).unwrap();
@@ -4068,6 +4067,20 @@ mod tests {
                 checked.diags
             );
         }
+    }
+
+    #[test]
+    fn capability_equality_respects_the_object_lifetime() {
+        use crate::ty::Ty;
+        use blaze_ty::{List, Region};
+
+        let mut cx = InferCtx::new_in(blaze_own::testing::heap().alloc());
+        let tys = &mut cx.terms.cx.tys;
+        let param = tys.re_early_param(0);
+        let a = Ty(tys.dynamic(List::EMPTY, param).node().bits());
+        let b = Ty(tys.dynamic(List::EMPTY, Region::STATIC).node().bits());
+        assert!(!super::ty_eq(&mut cx, a, b, 0));
+        assert!(super::ty_eq(&mut cx, a, a, 0));
     }
 
     #[test]

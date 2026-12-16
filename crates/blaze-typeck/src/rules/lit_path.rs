@@ -79,12 +79,18 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 // An unsuffixed integer takes an expected integer type directly; an expected
                 // `char` gives `u8`, a pointer or fn `usize` (for the cast that follows).
                 let hint = match expect.to_option() {
-                    Some(t) => match self.view(t) {
-                        TyView::Int(_) | TyView::Uint(_) => Some(self.ty.shallow_resolve(t)),
-                        TyView::Char => Some(c.u8_),
-                        TyView::Ptr(..) | TyView::FnDef(..) | TyView::FnPtr(..) => Some(c.usize_),
-                        _ => None,
-                    },
+                    Some(t) => {
+                        let view = self.view(t);
+                        if matches!(view, TyView::Int(_) | TyView::Uint(_)) {
+                            Some(self.ty.shallow_resolve(t))
+                        } else if matches!(view, TyView::Char) {
+                            Some(c.u8_)
+                        } else if matches!(view, TyView::Ptr(..) | TyView::FnDef(..) | TyView::FnPtr(..)) {
+                            Some(c.usize_)
+                        } else {
+                            None
+                        }
+                    }
                     None => None,
                 };
                 match hint {
@@ -94,13 +100,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             }
             Lit::Float(Some(fl)) => self.mk(TyView::Float(fl))?,
             Lit::Float(None) => {
-                let hint = match expect.to_option() {
-                    Some(t) => match self.view(t) {
-                        TyView::Float(_) => Some(self.ty.shallow_resolve(t)),
-                        _ => None,
-                    },
-                    None => None,
-                };
+                let hint = expect.to_option().filter(|&t| matches!(self.view(t), TyView::Float(_)))
+                    .map(|t| self.ty.shallow_resolve(t));
                 match hint {
                     Some(t) => t,
                     None => self.fresh_float()?,
@@ -258,12 +259,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let mut v: Vec<Ty, Alloc<'a>> = Vec::with_capacity_in(count as usize, self.alloc);
         for (i, &t) in written.iter().enumerate() {
             let declared = consts.and_then(|c| c.type_of(from + i as u32).map(|d| (d, c.types)));
-            if let Some((ty, _)) = declared
-                && let Some(deferred) = self.reads.deferred_const
-                && matches!(self.body.types.node(t)?, PNode::Infer)
-                && let Some(key) = deferred(seg.generic_args.start + i as u32, ty)
-            {
-                return Err(Stop::Need(crate::world::Question::Const(key)));
+            if let (Some((ty, _)), Some(deferred)) = (declared, self.reads.deferred_const) {
+                if matches!(self.body.types.node(t)?, PNode::Infer) {
+                    if let Some(key) = deferred(seg.generic_args.start + i as u32, ty) {
+                        return Err(Stop::Need(crate::world::Question::Const(key)));
+                    }
+                }
             }
             v.push(self.generic_arg(at, t, declared)?);
         }
@@ -297,33 +298,33 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         }
         let empty = self.mk_list(&[])?;
         let d = self.lower(dtypes, d, Lower::Args(empty), at.cause())?;
-        if let PNode::ConstValue { ty, bits } = node
-            && let PNode::Infer = self.body.types.node(ty)?
-        {
-            if !matches!(self.view(d), TyView::Int(_) | TyView::Uint(_)) {
-                self.diag(DiagCode::Mismatch, at, About::expected(d));
-                return self.ty.fresh(VarKind::Const).map_err(Stop::from);
+        if let PNode::ConstValue { ty, bits } = node {
+            if let PNode::Infer = self.body.types.node(ty)? {
+                if !matches!(self.view(d), TyView::Int(_) | TyView::Uint(_)) {
+                    self.diag(DiagCode::Mismatch, at, About::expected(d));
+                    return self.ty.fresh(VarKind::Const).map_err(Stop::from);
+                }
+                return self.mk(TyView::ConstValue { ty: d, bits });
             }
-            return self.mk(TyView::ConstValue { ty: d, bits });
         }
         let arg = self.lower_body_ty(t, at)?;
-        let found = match self.view(arg) {
-            TyView::ConstValue { ty, .. } => ty,
-            TyView::ConstParam(j) => {
-                let owner = self.body.owner;
-                let own = self.reads.const_params(owner)?;
-                let Some(pt) = own.type_of(j) else {
-                    let site = crate::error::ParamSite::ConstParamType { owner };
-                    return Err(CheckError::Malformed(Malformed::Param { index: j, args: 0, site }).into());
-                };
-                let empty = self.mk_list(&[])?;
-                self.lower(own.types, pt, Lower::Args(empty), at.cause())?
-            }
-            TyView::ConstInfer(_) => return Ok(arg),
-            _ => {
-                self.diag(DiagCode::GenericArgKind, at, About::found(arg));
-                return self.ty.fresh(VarKind::Const).map_err(Stop::from);
-            }
+        let view = self.view(arg);
+        let found = if let TyView::ConstValue { ty, .. } = view {
+            ty
+        } else if let TyView::ConstParam(j) = view {
+            let owner = self.body.owner;
+            let own = self.reads.const_params(owner)?;
+            let Some(pt) = own.type_of(j) else {
+                let site = crate::error::ParamSite::ConstParamType { owner };
+                return Err(CheckError::Malformed(Malformed::Param { index: j, args: 0, site }).into());
+            };
+            let empty = self.mk_list(&[])?;
+            self.lower(own.types, pt, Lower::Args(empty), at.cause())?
+        } else if let TyView::ConstInfer(_) = view {
+            return Ok(arg);
+        } else {
+            self.diag(DiagCode::GenericArgKind, at, About::found(arg));
+            return self.ty.fresh(VarKind::Const).map_err(Stop::from);
         };
         if !self.demand_eq(at, d, found)? {
             return self.ty.fresh(VarKind::Const).map_err(Stop::from);
@@ -448,7 +449,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 Def::TyParam(i) => AssocPrefix::Param(i),
                 Def::SelfTy => AssocPrefix::ImplSelf,
                 Def::Adt(_) if consumed == 1 && segs[0].name == SELF_NAME => AssocPrefix::ImplSelf,
-                _ => AssocPrefix::Other,
+                Def::Fn(_) | Def::Const(_) | Def::Static(..) | Def::Ctor { .. } | Def::Adt(_)
+                | Def::Trait(_) | Def::Prim(_) | Def::Alias(_) => AssocPrefix::Other,
             };
             let Some(projected) = self.assoc_ty_of_prefix(at, cause, prefix, segs[consumed])? else {
                 return Ok(self.common.err);
@@ -484,7 +486,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     // checker has no code: refused by name.
                     return Err(CheckError::Unported("generic arguments on `Self` in a value path (E0109)").into());
                 }
-                if by_self && !seg.has_args && let Some(t) = self.impl_self_ty(cause)? {
+                let impl_ty = if by_self && !seg.has_args { self.impl_self_ty(cause)? } else { None };
+                if let Some(t) = impl_ty {
                     t
                 } else {
                     let Some(hdr) = self.reads.adt_header(k)? else {
@@ -518,18 +521,19 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     if hdr.kind == crate::world::AdtKind::Enum
                         && seg.has_args
                         && hdr.variants.contains(seg.name)
-                        && let Some(adt) = self.reads.adt(k)?
                     {
-                        if let Some((i, v)) = adt.variants.iter().enumerate().find(|(_, v)| v.name == seg.name) {
-                            let (vkey, ctor) = (v.key, v.ctor);
-                            let def = Def::Ctor { adt: k, variant: i as u32, kind: ctor };
-                            // `E::A::<T>`: the arguments on the variant's segment.
-                            let args = self.explicit_args(at, Some(seg), k, 0, adt.generics)?;
-                            let t = self.ctor_ty(at, k, vkey, ctor, args, Some(seg.name))?;
-                            if !self.is_err(t) {
-                                self.defs.push((at, def));
+                        if let Some(adt) = self.reads.adt(k)? {
+                            if let Some((i, v)) = adt.variants.iter().enumerate().find(|(_, v)| v.name == seg.name) {
+                                let (vkey, ctor) = (v.key, v.ctor);
+                                let def = Def::Ctor { adt: k, variant: i as u32, kind: ctor };
+                                // `E::A::<T>`: the arguments on the variant's segment.
+                                let args = self.explicit_args(at, Some(seg), k, 0, adt.generics)?;
+                                let t = self.ctor_ty(at, k, vkey, ctor, args, Some(seg.name))?;
+                                if !self.is_err(t) {
+                                    self.defs.push((at, def));
+                                }
+                                return Ok(t);
                             }
-                            return Ok(t);
                         }
                     }
                     self.mk(TyView::Adt(k, args))?
@@ -571,7 +575,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             // A prefix with no associated values the checker looks in (a trait whose fn of
             // that name the world did not find, a fn, a const, a constructor): the segment
             // after it names nothing, on it.
-            _ => {
+            Def::Fn(_) | Def::Const(_) | Def::Static(..) | Def::Ctor { .. } => {
                 let miss = PathMiss::At { segment: res.consumed, after: Some(PathPrefix::Def(res.def)), why: MissWhy::NotFound };
                 self.path_miss(at, &names, miss);
                 return Ok(self.common.err);
@@ -615,9 +619,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 Some(assoc) => {
                     use crate::rules::self_path::AssocPrefix;
                     let resolved = self.try_structurally_resolve(self_ty)?;
-                    let prefix = match self.view(resolved) {
-                        TyView::Param(i) => AssocPrefix::Param(i),
-                        _ => AssocPrefix::Other,
+                    let prefix = if let TyView::Param(i) = self.view(resolved) {
+                        AssocPrefix::Param(i)
+                    } else {
+                        AssocPrefix::Other
                     };
                     let Some(projected) = self.assoc_ty_of_prefix(at, cause, prefix, assoc)? else {
                         return Ok(self.common.err);
@@ -681,9 +686,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     let args = self.explicit_args(at, Some(assoc), decl.item, def.generics, own)?;
                     self.concat(trait_args, args)?
                 }
-            } else if let Some(g) = self.reads.assoc_generics(tr, assoc.name)?
-                && g.own > 0
-            {
+            } else if let Some(g) = self.reads.assoc_generics(tr, assoc.name)?.filter(|g| g.own > 0) {
                 let args = self.fresh_generic_args(decl.item, def.generics, g.own)?;
                 self.concat(trait_args, args)?
             } else {
@@ -756,13 +759,15 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         };
         let self_ty = self.lower(h.types, h.self_ty, Lower::Body, cause)?;
         let self_ty = self.try_structurally_resolve(self_ty)?;
-        let args = match self.view(self_ty) {
-            TyView::Adt(k, args) if k == adt => args,
-            // The world's `Self` and the impl's header name different types: no value to give.
-            _ => {
-                self.diag(DiagCode::UnresolvedPath, at, About::found_maybe_named(self_ty, name));
-                return Ok(self.common.err);
-            }
+        let args = if let TyView::Adt(k, args) = self.view(self_ty) {
+            (k == adt).then_some(args)
+        } else {
+            None
+        };
+        // The world's Self and the impl's header name different types.
+        let Some(args) = args else {
+            self.diag(DiagCode::UnresolvedPath, at, About::found_maybe_named(self_ty, name));
+            return Ok(self.common.err);
         };
         let Some(info) = self.reads.adt(adt)? else {
             self.diag(DiagCode::UnresolvedPath, at, About::path(name));
@@ -771,7 +776,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let first = info.variants.first().map(|v| (v.key, v.ctor));
         let (vkey, ctor) = match (info.kind, first) {
             (crate::world::AdtKind::Struct, Some(v)) => v,
-            _ => {
+            (crate::world::AdtKind::Struct, None) | (crate::world::AdtKind::Enum | crate::world::AdtKind::Union, _) => {
                 self.diag(DiagCode::NotAValue, at, About::found_maybe_named(self_ty, name));
                 return Ok(self.common.err);
             }
@@ -981,10 +986,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let mut left_out = false;
         let mut first_unmet: Option<ItemKey> = None;
         let mut private_hit = false;
-        if let Some(shape) = nominal
-            && let Some(t) = self.inherent_value(at, cause, self_ty, seg, shape, true, &mut left_out, &mut first_unmet, &mut private_hit)?
-        {
-            return Ok(t);
+        if let Some(shape) = nominal {
+            if let Some(t) = self.inherent_value(at, cause, self_ty, seg, shape, true, &mut left_out, &mut first_unmet, &mut private_hit)? {
+                return Ok(t);
+            }
         }
         if let Some(t) = self.type_relative_variant(at, self_ty, seg)? {
             return Ok(t);
@@ -1035,23 +1040,25 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         }
         // The second pass ("consider unstable candidates if not found"): only the inherent
         // items change, and only when the first left one out.
-        if left_out
-            && let Some(shape) = nominal
-            && let Some(t) = self.inherent_value(at, cause, self_ty, seg, shape, false, &mut left_out, &mut first_unmet, &mut private_hit)?
-        {
-            return Ok(t);
+        if left_out {
+            if let Some(shape) = nominal {
+                if let Some(t) = self.inherent_value(at, cause, self_ty, seg, shape, false, &mut left_out, &mut first_unmet, &mut private_hit)? {
+                    return Ok(t);
+                }
+            }
         }
         if private_hit {
             self.diag(DiagCode::PrivateMethod, at, About::found_named(self_ty, seg.name));
             return Ok(self.common.err);
         }
-        if let Some(imp) = first_unmet
-            && let Some(args) = self.impl_args(imp, self_ty, Cause::Body)?
-            && let Some(goal) = self.first_unmet_impl_clause(imp, args)?
-        {
-            self.errors += 1;
-            self.diags.push(PendingDiag::unmet(DiagCode::NoMethod, at, Some(self_ty), goal, None).with_name(Some(seg.name)));
-            return Ok(self.common.err);
+        if let Some(imp) = first_unmet {
+            if let Some(args) = self.impl_args(imp, self_ty, Cause::Body)? {
+                if let Some(goal) = self.first_unmet_impl_clause(imp, args)? {
+                    self.errors += 1;
+                    self.diags.push(PendingDiag::unmet(DiagCode::NoMethod, at, Some(self_ty), goal, None).with_name(Some(seg.name)));
+                    return Ok(self.common.err);
+                }
+            }
         }
         self.diag(DiagCode::NoMethod, at, About::found_named(self_ty, seg.name));
         Ok(self.common.err)
@@ -1066,7 +1073,6 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// impls or in-scope trait items (e.g. `SyncP::<T>::YES` over `NoSync::YES`) can apply; the
     /// first dropped impl is recorded in `first_unmet` for E0599's bound diagnostic if nothing
     /// else matches.
-    #[allow(clippy::too_many_arguments)]
     fn inherent_value(
         &mut self,
         at: At,

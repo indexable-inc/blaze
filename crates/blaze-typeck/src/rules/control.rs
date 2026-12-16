@@ -123,18 +123,17 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     inputs.push(self.lower_sig_ty(sig.types, t, cause)?);
                 }
                 let has_output_infer = Self::ptys_has_infer(sig.types, sig.output, self.alloc)?;
-                let is_result_err_infer = match sig.types.node(sig.output)? {
-                    crate::PNode::Adt(k, args) => {
-                        let list = sig.types.list(args)?;
-                        list.len() == 2
-                            && matches!(sig.types.node(list[1])?, crate::PNode::Infer)
-                            && self.is_result_adt(k)?
-                    }
-                    crate::PNode::Union(args) => {
-                        let list = sig.types.list(args)?;
-                        list.len() == 2 && matches!(sig.types.node(list[1])?, crate::PNode::Infer)
-                    }
-                    _ => false,
+                let output_kind = sig.types.node(sig.output)?;
+                let is_result_err_infer = if let crate::PNode::Adt(k, args) = output_kind {
+                    let list = sig.types.list(args)?;
+                    list.len() == 2
+                        && matches!(sig.types.node(list[1])?, crate::PNode::Infer)
+                        && self.is_result_adt(k)?
+                } else if let crate::PNode::Union(args) = output_kind {
+                    let list = sig.types.list(args)?;
+                    list.len() == 2 && matches!(sig.types.node(list[1])?, crate::PNode::Infer)
+                } else {
+                    false
                 };
                 let out_cause = self.sig_place(n_inputs, n_inputs);
                 // Each opaque the output names is this body's to define (rules/opaque_def.rs).
@@ -158,16 +157,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     self.inferred_output_ty = Some(output);
                 }
                 if is_result_err_infer {
-                    let err_ty = match self.view(output) {
-                        TyView::Adt(_, args) | TyView::Union(args) if self.ty.list_len(args) == 2 => {
-                            Some(self.ty.list_get(args, 1))
+                    if let TyView::Adt(_, args) | TyView::Union(args) = self.view(output) {
+                        if self.ty.list_len(args) == 2 {
+                            let ev = self.ty.list_get(args, 1);
+                            if self.is_ty_var(ev) {
+                                self.inferred_err_var = Some(ev);
+                            }
                         }
-                        _ => None,
-                    };
-                    if let Some(ev) = err_ty
-                        && self.is_ty_var(ev)
-                    {
-                        self.inferred_err_var = Some(ev);
                     }
                 }
                 self.sig_rows = false;
@@ -178,10 +174,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 // A C-variadic fn definition (`unsafe extern "C" fn f(x: c_int, mut args: ...)`):
                 // its external signature carries only the fixed parameters (`sig.c_variadic`),
                 // while inside the body the trailing `...` parameter has type `core::ffi::VaList<'_>`.
-                if sig.c_variadic
-                    && self.body.params.len() == inputs.len() + 1
-                    && let Some(&va_pat) = self.body.params.get(inputs.len())
-                {
+                if sig.c_variadic && self.body.params.len() == inputs.len() + 1 {
+                    let va_pat = self.body.params[inputs.len()];
                     let va_ty = match self.need_lang(LangItem::VaList, At::Pat(va_pat))? {
                         Some(va) => {
                             let none = self.mk_list(&[])?;
@@ -202,10 +196,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         // ABI must take a single non-self tuple argument"); a type parameter passes by its bound.
         // OWED (typeck.md): a "rust-call" fn with no parameter has no place in the body to
         // report at; its finding belongs to the fn head's reader.
-        if rust_call && let (Some(&p), Some(&last)) = (self.body.params.last(), inputs.last()) {
-            if let Some(tuple) = self.need_lang(LangItem::Tuple, At::Pat(p))? {
-                let args = self.mk_list(&[last])?;
-                self.register_trait(tuple, args, Cause::Pat(p))?;
+        if rust_call {
+            if let (Some(&p), Some(&last)) = (self.body.params.last(), inputs.last()) {
+                if let Some(tuple) = self.need_lang(LangItem::Tuple, At::Pat(p))? {
+                    let args = self.mk_list(&[last])?;
+                    self.register_trait(tuple, args, Cause::Pat(p))?;
+                }
             }
         }
         // An `async fn`'s body returns the written type; its signature's output is the future.
@@ -215,7 +211,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let async_root = self.async_root()?;
         let output = match self.body.coroutine {
             Some(CoroutineKind::Async { output }) if !async_root => self.lower_body_ty(output, At::Body)?,
-            _ => output,
+            Some(_) | None => output,
         };
         // The signature's projections are settled in the param env before the body runs
         // (rustc's `check_fn` takes the signature normalized): lowering `X::A` gave a variable
@@ -358,20 +354,18 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             for &(_, fargs, _) in try_obs.iter() {
                 if self.ty.list_len(fargs) >= 2 {
                     let self_ty = self.ty.resolve(self.ty.list_get(fargs, 0))?;
-                    let matches_owner = match self.view(self_ty) {
-                        TyView::Adt(_, a) | TyView::Union(a) if self.ty.list_len(a) == 2 => {
-                            self.ty.shallow_resolve(self.ty.list_get(a, 1)) == ev_res
-                        }
-                        _ => false,
-                    };
+                    let matches_owner = matches!(
+                        self.view(self_ty),
+                        TyView::Adt(_, a) | TyView::Union(a)
+                            if self.ty.list_len(a) == 2 && self.ty.shallow_resolve(self.ty.list_get(a, 1)) == ev_res
+                    );
                     if matches_owner {
                         let res_ty = self.ty.resolve(self.ty.list_get(fargs, 1))?;
-                        match self.view(res_ty) {
-                            TyView::Adt(_, rargs) | TyView::Union(rargs) if self.ty.list_len(rargs) == 2 => {
+                        if let TyView::Adt(_, rargs) | TyView::Union(rargs) = self.view(res_ty) {
+                            if self.ty.list_len(rargs) == 2 {
                                 let e_ty = self.ty.list_get(rargs, 1);
                                 self.collect_inferred_err_members(e_ty, &mut members)?;
                             }
-                            _ => {}
                         }
                     }
                 }
@@ -410,10 +404,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 return Err(CheckError::Limit(crate::error::Limit::Table).into());
             }
             let resolved = self.ty.resolve(cur)?;
-            let resolved = match self.view(resolved) {
-                TyView::Infer(crate::ty::Var { kind: crate::ty::VarKind::Int, .. }) => self.common.i32_,
-                TyView::Infer(crate::ty::Var { kind: crate::ty::VarKind::Float, .. }) => self.common.f64_,
-                _ => resolved,
+            let view = self.view(resolved);
+            let resolved = if matches!(view, TyView::Infer(crate::ty::Var { kind: crate::ty::VarKind::Int, .. })) {
+                self.common.i32_
+            } else if matches!(view, TyView::Infer(crate::ty::Var { kind: crate::ty::VarKind::Float, .. })) {
+                self.common.f64_
+            } else {
+                resolved
             };
             match self.view(resolved) {
                 TyView::Never | TyView::Error | TyView::Infer(_) | TyView::ConstInfer(_) => {}
@@ -423,7 +420,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         stack.push(self.ty.list_get(list, i));
                     }
                 }
-                _ => {
+                TyView::Bool | TyView::Char | TyView::Int(..) | TyView::Uint(..) | TyView::Float(..) | TyView::Str
+                | TyView::Tuple(..) | TyView::Record(..) | TyView::Ref(..) | TyView::OutRef(..) | TyView::Ptr(..)
+                | TyView::Array(..) | TyView::Slice(..) | TyView::Pat(..) | TyView::Adt(..) | TyView::FnDef(..)
+                | TyView::FnPtr(..) | TyView::Closure(..) | TyView::ClosureOf { .. } | TyView::CoroutineOf { .. }
+                | TyView::Future(..) | TyView::Param(..) | TyView::Alias { .. } | TyView::Opaque(..)
+                | TyView::ConstValue { .. } | TyView::ConstParam(..) | TyView::Dynamic(..) | TyView::ExTrait(..)
+                | TyView::ExProj { .. } | TyView::ExAuto(..) | TyView::Foreign(..) => {
                     let mut dup = false;
                     for &seen in out.iter() {
                         if seen == resolved || self.probe(|m| m.unify(seen, resolved))? {
@@ -588,16 +591,16 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 self.match_pats(f, e, arm_list)
             }
             2 => {
-                if f.c & 4 != 0
-                    && let Some(prev_idx) = f.a.checked_sub(1)
-                    && let Some(prev_arm) = usize::try_from(prev_idx).ok().and_then(|i| arm_list.get(i))
-                {
+                let prev = f.a.checked_sub(1).and_then(|idx| usize::try_from(idx).ok()).and_then(|i| arm_list.get(i));
+                if let (true, Some(prev_arm)) = (f.c & 4 != 0, prev) {
                     let unguarded = prev_arm.guard.is_none();
                     let pat = self.body.pat(prev_arm.pat)?;
                     match pat {
                         Pat::Wild | Pat::Bind { sub: None, ty: None, .. } => {
-                            if unguarded && let Some(narrow) = self.match_narrow.last_mut() {
-                                narrow.remaining.clear();
+                            if unguarded {
+                                if let Some(narrow) = self.match_narrow.last_mut() {
+                                    narrow.remaining.clear();
+                                }
                             }
                         }
                         Pat::Or { alts } => {
@@ -644,8 +647,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                     self.diag(DiagCode::RedundantPattern, At::Pat(prev_arm.pat), About::found(ty));
                                 }
                             }
-                            if has_catchall && unguarded && let Some(narrow) = self.match_narrow.last_mut() {
-                                narrow.remaining.clear();
+                            if has_catchall && unguarded {
+                                if let Some(narrow) = self.match_narrow.last_mut() {
+                                    narrow.remaining.clear();
+                                }
                             }
                         }
                         Pat::Bind { sub: None, ty: Some(_), .. } => {
@@ -734,7 +739,14 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     self.match_narrow.push(MatchNarrow { orig_members, remaining, peeled_mode });
                     return Ok(true);
                 }
-                _ => return Ok(false),
+                TyView::Bool | TyView::Char | TyView::Int(..) | TyView::Uint(..) | TyView::Float(..) | TyView::Str
+                | TyView::Never | TyView::Tuple(..) | TyView::Record(..) | TyView::OutRef(..) | TyView::Ptr(..)
+                | TyView::Array(..) | TyView::Slice(..) | TyView::Pat(..) | TyView::Adt(..) | TyView::FnDef(..)
+                | TyView::FnPtr(..) | TyView::Closure(..) | TyView::ClosureOf { .. } | TyView::CoroutineOf { .. }
+                | TyView::Future(..) | TyView::Param(..) | TyView::Alias { .. } | TyView::Opaque(..)
+                | TyView::Infer(..) | TyView::Error | TyView::ConstValue { .. } | TyView::ConstParam(..)
+                | TyView::ConstInfer(..) | TyView::Dynamic(..) | TyView::ExTrait(..) | TyView::ExProj { .. }
+                | TyView::ExAuto(..) | TyView::Foreign(..) => return Ok(false),
             }
         }
         Ok(false)
@@ -745,10 +757,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         if let Some(arm) = arms.get(f.a as usize) {
             f.a += 1;
             self.resume(f, 2)?;
-            if f.c & 4 != 0
-                && matches!(self.body.pat(arm.pat)?, Pat::Bind { ty: None, .. })
-                && let Some(narrow) = self.match_narrow.last()
-            {
+            let narrowing = f.c & 4 != 0 && matches!(self.body.pat(arm.pat)?, Pat::Bind { ty: None, .. });
+            if let (true, Some(narrow)) = (narrowing, self.match_narrow.last()) {
                 let orig_members = narrow.orig_members;
                 let orig_len = usize::try_from(self.ty.list_len(orig_members)).unwrap_or(usize::MAX);
                 let rem_len = narrow.remaining.len();
@@ -757,9 +767,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     if rem_len == 0 {
                         self.push_pat(arm.pat, self.common.never, mode)?;
                         return Ok(Flow::Wait);
-                    } else if rem_len == 1
-                        && let Some(&rem_v) = narrow.remaining.first()
-                    {
+                    } else if rem_len == 1 {
+                        let rem_v = narrow.remaining[0];
                         let member_ty = self.ty.list_get(orig_members, rem_v);
                         self.union_pats.push((arm.pat, UnionPat::Variant(rem_v)));
                         self.push_pat(arm.pat, member_ty, mode)?;
@@ -787,7 +796,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         f.expect = self.adjust_for_branches(f.expect);
         let first = match f.expect {
             Expectation::HasType(t) if t != self.common.unit => t,
-            _ => self.fresh()?,
+            Expectation::HasType(_) | Expectation::None | Expectation::Castable(_) | Expectation::RvalueLikeUnsized(_) => self.fresh()?,
         };
         f.b = self.new_coerce_many(first)?;
         f.a = 0;

@@ -413,7 +413,7 @@ fn dyn_incompatible_diags_with(plant: Plant) -> Vec<(&'static str, Option<Name>,
     let c = check_body(&fx, &b, fx.key_of("f"), root, plant, InferPlant::None);
     let rule = |d: &crate::diag::Diag| match d.because {
         Some(crate::diag::Because::Dyn { rule, .. }) => Some(rule),
-        _ => None,
+        Some(_) | None => None,
     };
     c.diags.iter().map(|d| (d.code.code(), d.name, rule(d))).collect()
 }
@@ -495,7 +495,7 @@ fn dyn_in_a_field_or_a_bodiless_signature_is_e0038() {
             .map(|d| {
                 let because = match d.because {
                     Some(crate::diag::Because::Dyn { trait_, rule, .. }) => Some((trait_, rule)),
-                    _ => None,
+                    Some(_) | None => None,
                 };
                 (d.code, d.at.start, d.at.end, d.name, because)
             })

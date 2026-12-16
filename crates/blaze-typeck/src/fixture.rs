@@ -207,10 +207,9 @@ fn shape_of(t: PTys<'_>, p: PTy) -> Option<Shape> {
         PNode::Param(_) | PNode::Alias { .. } | PNode::Infer | PNode::Error => return None,
         PNode::ConstValue { .. } | PNode::ConstParam(_) => return None,
         PNode::Dynamic(l) => Shape::Dynamic(match t.list(l).ok().and_then(|r| r.first()) {
-            Some(&f) => match *t.get(f)? {
-                PNode::ExTrait(k, _) => Some(k),
-                _ => None,
-            },
+            Some(&f) => {
+                if let PNode::ExTrait(k, _) = *t.get(f)? { Some(k) } else { None }
+            }
             None => None,
         }),
         PNode::ExTrait(..) | PNode::ExProj { .. } | PNode::ExAuto(_) => return None,
@@ -762,7 +761,7 @@ impl Fx {
         let ctor = if tys.is_empty() { CtorKind::Unit } else { CtorKind::Tuple };
         let vkey = match ctor {
             CtorKind::Tuple => self.key(name),
-            _ => key,
+            CtorKind::Braces | CtorKind::Unit => key,
         };
         if ctor == CtorKind::Tuple {
             let mut clauses = Vec::new();
@@ -924,9 +923,8 @@ impl Fx {
     /// Sets a default type on associated type `assoc_name` of `trait_`.
     pub fn set_assoc_default(&mut self, trait_: ItemKey, assoc_name: &str, default: PTy) {
         let name = Name::of(assoc_name);
-        if let Some(t) = self.traits.iter_mut().find(|t| t.key == trait_)
-            && let Some(a) = t.assoc.iter_mut().find(|a| a.name == name)
-        {
+        let Some(t) = self.traits.iter_mut().find(|t| t.key == trait_) else { return };
+        if let Some(a) = t.assoc.iter_mut().find(|a| a.name == name) {
             a.default = Some(default);
         }
     }
@@ -1050,10 +1048,10 @@ impl Fx {
                 self_outside_receiver = true;
                 break;
             }
-            if let PNode::Alias { args, .. } = n
-                && view.list(args).expect("the fixture's types").first().is_some_and(|&s| is_self(s))
-            {
-                continue;
+            if let PNode::Alias { args, .. } = n {
+                if view.list(args).expect("the fixture's types").first().is_some_and(|&s| is_self(s)) {
+                    continue;
+                }
             }
             kids.clear();
             crate::machine::children(n, view, &mut kids).expect("the fixture's types");
@@ -1555,7 +1553,7 @@ impl World for Fx {
         }
         Ok(match self.adt_row(item) {
             Some(a) if a.kind == AdtKind::Enum => TypeAttrs(0).with_discr(crate::world::DiscrRepr::Int(IntTy::Isize)),
-            _ => TypeAttrs(0),
+            Some(_) | None => TypeAttrs(0),
         })
     }
 
@@ -2086,7 +2084,7 @@ impl Bb {
     pub fn method(&mut self, receiver: ExprId, name: &str, args: &[ExprId]) -> ExprId {
         let args = self.exprs_list(args);
         let e = self.e(Expr::MethodCall { receiver, name: Name::of(name), generic_args: List::EMPTY, args, scope: ScopeId(0) });
-        if let Some(base) = name.strip_suffix("_mut") && !base.is_empty() {
+        if let Some(base) = name.strip_suffix("_mut").filter(|base| !base.is_empty()) {
             self.mut_method_bases.push((e, Name::of(base)));
         }
         e
@@ -2444,7 +2442,12 @@ pub fn show(fx: &Fx, t: PTys<'_>, p: PTy) -> String {
         PNode::ExTrait(k, l) if l.len == 0 => return String::from(fx.name_of(k)),
         PNode::ExAuto(k) => return String::from(fx.name_of(k)),
         PNode::Foreign(k) => return String::from(fx.name_of(k)),
-        _ => {}
+        PNode::Tuple(_) | PNode::Record(..) | PNode::Union(_) | PNode::Ref(..)
+        | PNode::OutRef(_) | PNode::Ptr(..) | PNode::Array(..) | PNode::Slice(_) | PNode::Pat(..)
+        | PNode::Adt(..) | PNode::FnDef(..) | PNode::FnPtr(..) | PNode::Closure { .. }
+        | PNode::Future(..) | PNode::Coroutine { .. } | PNode::Param(_) | PNode::Alias { .. }
+        | PNode::ConstValue { .. } | PNode::ConstParam(_) | PNode::Dynamic(_) | PNode::ExTrait(..)
+        | PNode::ExProj { .. } => {}
     }
     enum Task<'a> {
         Ty(PTy),
@@ -2467,9 +2470,7 @@ pub fn show(fx: &Fx, t: PTys<'_>, p: PTy) -> String {
             Task::List { list, next, end, sep } => {
                 let all = t.list(list).expect("a shown list in its table");
                 let limit = end.unwrap_or(all.len());
-                if let Some(&x) = all.get(next)
-                    && next < limit
-                {
+                if let Some(&x) = all.get(next).filter(|_| next < limit) {
                     if next + 1 < limit {
                         stack.push(Task::List { list, next: next + 1, end, sep });
                     }
@@ -2659,7 +2660,7 @@ pub fn show(fx: &Fx, t: PTys<'_>, p: PTy) -> String {
                     Some(PNode::Uint(crate::ids::UintTy::Usize)) => {
                         let _ = write!(out, "{bits}");
                     }
-                    _ => {
+                    Some(_) | None => {
                         let _ = write!(out, "{bits}");
                         stack.push(Task::Ty(ty));
                     }

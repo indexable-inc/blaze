@@ -290,7 +290,7 @@ pub fn check_pure_fn_with_effect_row<'a>(
     }
     let declared_impure = match declared_effect_row {
         Some(row) if sig_is_pure && !row.is_pure() => row,
-        _ => EffectSet::PURE,
+        Some(_) | None => EffectSet::PURE,
     };
     let effective = PureCheckInput {
         effects: input.effects.union(declared_impure),

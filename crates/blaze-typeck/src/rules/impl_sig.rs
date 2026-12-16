@@ -550,11 +550,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 }
                 TyView::Ref(m, c) => {
                     let c = norm_child(self, c, &done);
-                    self.mk(TyView::Ref(m, c))?
+                    self.ty.rebuild_view(t, TyView::Ref(m, c))?
                 }
                 TyView::OutRef(c) => {
                     let c = norm_child(self, c, &done);
-                    self.mk(TyView::OutRef(c))?
+                    self.ty.rebuild_view(t, TyView::OutRef(c))?
                 }
                 TyView::Ptr(m, c) => {
                     let c = norm_child(self, c, &done);
@@ -584,7 +584,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 }
                 TyView::FnPtr(l, h) => {
                     let l = norm_list(self, l, &done, &mut items)?;
-                    self.mk(TyView::FnPtr(l, h))?
+                    self.ty.rebuild_view(t, TyView::FnPtr(l, h))?
                 }
                 TyView::Opaque(k, l) => {
                     let l = norm_list(self, l, &done, &mut items)?;
@@ -592,7 +592,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 }
                 TyView::Dynamic(l) => {
                     let l = norm_list(self, l, &done, &mut items)?;
-                    self.mk(TyView::Dynamic(l))?
+                    self.ty.rebuild_view(t, TyView::Dynamic(l))?
                 }
                 TyView::ExTrait(k, l) => {
                     let l = norm_list(self, l, &done, &mut items)?;
@@ -602,7 +602,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     let args_term = norm_list(self, args_term, &done, &mut items)?;
                     self.mk(TyView::ExProj { trait_, name, args_term })?
                 }
-                _ => t,
+                TyView::Bool | TyView::Char | TyView::Int(_) | TyView::Uint(_) | TyView::Float(_)
+                | TyView::Str | TyView::Never | TyView::Closure(..) | TyView::ClosureOf { .. }
+                | TyView::CoroutineOf { .. } | TyView::Future(..) | TyView::Param(_) | TyView::Infer(_)
+                | TyView::Error | TyView::ConstValue { .. } | TyView::ConstParam(_) | TyView::ConstInfer(_)
+                | TyView::ExAuto(_) | TyView::Foreign(_) => t,
             };
             done.insert(t, rebuilt);
         }
@@ -714,16 +718,15 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             Goal::Trait { args, .. } | Goal::Projection { args, .. } if self.ty.list_len(args) > 0 => {
                 Some(self.ty.list_get(args, 0))
             }
-            _ => None,
+            Goal::Trait { .. } | Goal::Projection { .. } | Goal::WellFormed(_)
+            | Goal::ConstHolds { .. } | Goal::ForFields { .. } => None,
         };
-        if let Some(st) = self_ty
-            && let TyView::Param(p) = self.ty.view(st)
-        {
+        if let Some(TyView::Param(p)) = self_ty.map(|st| self.ty.view(st)) {
             for (i, &in_ty) in impl_sig.inputs.iter().enumerate() {
-                if matches!(impl_sig.types.node(in_ty), Ok(PNode::Param(ip)) if ip == p)
-                    && let Some(&pat) = self.body.params.get(i)
-                {
-                    return At::Pat(pat);
+                if matches!(impl_sig.types.node(in_ty), Ok(PNode::Param(ip)) if ip == p) {
+                    if let Some(&pat) = self.body.params.get(i) {
+                        return At::Pat(pat);
+                    }
                 }
             }
         }

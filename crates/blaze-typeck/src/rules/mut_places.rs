@@ -104,21 +104,20 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     break;
                 }
                 *slot = true;
-                match node {
-                    Expr::Paren(base)
-                    | Expr::Field { base, .. }
-                    | Expr::TupleField { base, .. }
-                    | Expr::Index { base, .. } => x = base,
-                    Expr::Unary { op: UnOp::Deref, operand } => {
-                        // `*p` of a raw pointer: the place below is only read for the pointer.
-                        let &op_ty = self.expr_ty.get(operand.ix()).ok_or(Stop::Error(CheckError::Malformed(Malformed::Expr(operand))))?;
-                        let t = self.try_structurally_resolve(op_ty)?;
-                        if matches!(self.view(t), TyView::Ptr(..)) {
-                            break;
-                        }
-                        x = operand
+                if let Expr::Paren(base) | Expr::Field { base, .. } | Expr::TupleField { base, .. }
+                    | Expr::Index { base, .. } = node
+                {
+                    x = base;
+                } else if let Expr::Unary { op: UnOp::Deref, operand } = node {
+                    // `*p` of a raw pointer: the place below is only read for the pointer.
+                    let &op_ty = self.expr_ty.get(operand.ix()).ok_or(Stop::Error(CheckError::Malformed(Malformed::Expr(operand))))?;
+                    let t = self.try_structurally_resolve(op_ty)?;
+                    if matches!(self.view(t), TyView::Ptr(..)) {
+                        break;
                     }
-                    _ => break,
+                    x = operand;
+                } else {
+                    break;
                 }
             }
         }
@@ -240,26 +239,23 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let mut lhs: Vec<ExprId, Alloc<'a>> = Vec::new_in(self.alloc);
         let mut pats: Vec<PatId, Alloc<'a>> = Vec::new_in(self.alloc);
         for &node in body.exprs {
-            match node {
-                Expr::Ref { mutbl: Mutbl::Mut, operand } | Expr::RawRef { mutbl: Mutbl::Mut, operand }
-                | Expr::OutRef { operand } => {
-                    roots.push(operand)
+            if let Expr::Ref { mutbl: Mutbl::Mut, operand } | Expr::RawRef { mutbl: Mutbl::Mut, operand }
+                | Expr::OutRef { operand } = node
+            {
+                roots.push(operand);
+            } else if let Expr::Assign { lhs: l, .. } | Expr::AssignOp { lhs: l, .. } = node {
+                lhs.push(l);
+            } else if let Expr::Let { pat, init } = node {
+                if self.binds_ref_mut(pat, &mut pats)? {
+                    roots.push(init);
                 }
-                Expr::Assign { lhs: l, .. } | Expr::AssignOp { lhs: l, .. } => lhs.push(l),
-                Expr::Let { pat, init } => {
-                    if self.binds_ref_mut(pat, &mut pats)? {
-                        roots.push(init);
+            } else if let Expr::Match { scrutinee, arms } = node {
+                for arm in body.arm_list(arms)? {
+                    if self.binds_ref_mut(arm.pat, &mut pats)? {
+                        roots.push(scrutinee);
+                        break;
                     }
                 }
-                Expr::Match { scrutinee, arms } => {
-                    for arm in body.arm_list(arms)? {
-                        if self.binds_ref_mut(arm.pat, &mut pats)? {
-                            roots.push(scrutinee);
-                            break;
-                        }
-                    }
-                }
-                _ => {}
             }
         }
         for &stmt in body.stmts {
@@ -272,17 +268,19 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         // The left of an assignment: a place, or a destructuring one's places (the Reference,
         // "Destructuring assignments": tuples, slices, tuple structs, structs, `_`).
         while let Some(l) = lhs.pop() {
-            match body.expr(l)? {
-                Expr::Paren(inner) => lhs.push(inner),
-                Expr::Tuple { elems } | Expr::Array { elems } => lhs.extend_from_slice(body.expr_list(elems)?),
-                Expr::Call { args, .. } => lhs.extend_from_slice(body.expr_list(args)?),
-                Expr::Struct { fields, .. } | Expr::Record { fields, .. } => {
-                    for fi in body.field_init_list(fields)? {
-                        lhs.push(fi.expr);
-                    }
+            let node = body.expr(l)?;
+            if let Expr::Paren(inner) = node {
+                lhs.push(inner);
+            } else if let Expr::Tuple { elems } | Expr::Array { elems } = node {
+                lhs.extend_from_slice(body.expr_list(elems)?);
+            } else if let Expr::Call { args, .. } = node {
+                lhs.extend_from_slice(body.expr_list(args)?);
+            } else if let Expr::Struct { fields, .. } | Expr::Record { fields, .. } = node {
+                for fi in body.field_init_list(fields)? {
+                    lhs.push(fi.expr);
                 }
-                Expr::Underscore => {}
-                _ => roots.push(l),
+            } else if !matches!(node, Expr::Underscore) {
+                roots.push(l);
             }
         }
         Ok(())

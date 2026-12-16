@@ -190,7 +190,6 @@ impl Checked<'_> {
     /// witness-walk scratch in `scratch` while allocating only the final [`StalledDecision`] in
     /// `out_alloc`, so retry rounds (`Need`, `OpaqueHiddenUnknown`) reclaim 100% of their solver
     /// memory when `scratch` resets.
-    #[allow(clippy::too_many_arguments)]
     pub fn decide_stalled_with_storage_in<'a, 's, W: World>(
         &self, body: &BodyView<'_>, types: &'a PortableTys<'a>, exact: &[(ExprId, PTy)],
         world: &W, scratch: Alloc<'s>, out_alloc: Alloc<'a>, failed_field: impl FnMut(Diag, ExprId, PTy),
@@ -203,7 +202,6 @@ impl Checked<'_> {
     }
 
     /// The decision, with the findings' chains into `chains` when given.
-    #[allow(clippy::too_many_arguments)]
     fn decide_rows<'a, 's, W: World>(
         &self, body: &BodyView<'_>, types: PTys<'_>, exact: &[(ExprId, PTy)], chains: Option<Chains<'_, '_, 'a>>,
         world: &W, scratch: Alloc<'s>, out_alloc: Alloc<'a>, mut failed_field: impl FnMut(Diag, ExprId, PTy),
@@ -231,7 +229,6 @@ struct Chains<'c, 't, 'a> {
     why: &'c mut Vec<WhyStep, Alloc<'a>>,
 }
 
-#[allow(clippy::too_many_arguments)]
 fn decide<'a, 's, W: World>(
     body: &BodyView<'_>, checked: &Checked<'_>, types: PTys<'_>, exact: &[(ExprId, PTy)],
     reads: &mut Reads<'_, '_, W>, alloc: Alloc<'s>, out_alloc: Alloc<'a>, fields: &mut Vec<(Diag, ExprId, PTy), Alloc<'s>>,
@@ -282,21 +279,23 @@ fn decide<'a, 's, W: World>(
         // A deferred projection whose trait/where-clauses now select cleanly on exact interiors
         // and normalize to a different type than its term is E0271 (`DiagCode::ProjectionMismatch`),
         // matching `Machine::report_each_fulfill_error`.
-        if saw_mismatch
-            && let Goal::Projection { trait_, args, name, .. } = goal
-            && let Some(Because::Unmet { goal: UnmetGoal::Projection { term: expected_term, .. }, leaf: None }) = row.diag.because
-            && let Some(found_ty) = projection_found(&mut cx, reads, trait_, args, name, alloc)?
-        {
-            let mut diag = row.diag;
-            diag.code = DiagCode::ProjectionMismatch;
-            diag.expected = Some(expected_term);
-            diag.name = Some(name);
-            diag.found = match chains.as_mut() {
-                Some(c) => export_as(&mut cx.exporter(), found_ty, c.table, Keep::Owner, 0)?,
-                None => None,
-            };
-            out.push(diag);
-            continue;
+        if saw_mismatch {
+            if let (Goal::Projection { trait_, args, name, .. },
+                Some(Because::Unmet { goal: UnmetGoal::Projection { term: expected_term, .. }, leaf: None }),
+            ) = (goal, row.diag.because) {
+                if let Some(found_ty) = projection_found(&mut cx, reads, trait_, args, name, alloc)? {
+                    let mut diag = row.diag;
+                    diag.code = DiagCode::ProjectionMismatch;
+                    diag.expected = Some(expected_term);
+                    diag.name = Some(name);
+                    diag.found = match chains.as_mut() {
+                        Some(c) => export_as(&mut cx.exporter(), found_ty, c.table, Keep::Owner, 0)?,
+                        None => None,
+                    };
+                    out.push(diag);
+                    continue;
+                }
+            }
         }
         let definitive_pass1 = saw_unsatisfied || (saw_mismatch && !saw_ambiguous);
         if !definitive_pass1 && saw_ambiguous {
@@ -376,12 +375,12 @@ fn import_row<W: World>(
     match row.import_witness_goal(cx, src, record) {
         Ok(goal) => Ok(goal),
         Err(StalledError::Check(e)) => {
-            if let CheckError::Malformed(Malformed::NoRecord(Question::Coroutine(cor_owner, ordinal))) = e
-                && src.asked.reads.coroutine_record(cor_owner, ordinal)?.is_some_and(|f| f.is == crate::InteriorIs::Superset)
-            {
-                return Err(CheckError::ForeignWitness {
-                    gap: crate::EXTERNAL_WITNESS_GAP, item: cor_owner, ordinal: Some(ordinal), at: row.diag.at,
-                }.into());
+            if let CheckError::Malformed(Malformed::NoRecord(Question::Coroutine(cor_owner, ordinal))) = e {
+                if src.asked.reads.coroutine_record(cor_owner, ordinal)?.is_some_and(|f| f.is == crate::InteriorIs::Superset) {
+                    return Err(CheckError::ForeignWitness {
+                        gap: crate::EXTERNAL_WITNESS_GAP, item: cor_owner, ordinal: Some(ordinal), at: row.diag.at,
+                    }.into());
+                }
             }
             Err(e.at_coroutine_import(owner, row.diag.at).into())
         }
@@ -412,7 +411,11 @@ fn ambiguous_foreign_witness<W: World>(
         Some(WhyLeaf::HiddenUnknown { opaque }) => {
             return Ok(Some(opaque_witness_gap(opaque, row, reads, alloc)?));
         }
-        _ => {}
+        None | Some(WhyLeaf::InteriorUnknown { coroutine: WhyDef::Expr(_) }
+            | WhyLeaf::NoImpl | WhyLeaf::NegativeImpl { .. } | WhyLeaf::Refused { .. }
+            | WhyLeaf::BuiltinNo | WhyLeaf::Cycle | WhyLeaf::NotKept | WhyLeaf::Unresolved { .. }
+            | WhyLeaf::Ambiguous { .. } | WhyLeaf::Limit { .. } | WhyLeaf::CapturesUnknown { .. }
+            | WhyLeaf::Unnormalized { .. } | WhyLeaf::RuleUndecided { .. }) => {}
     }
     if let Some((item, ordinal)) = first_superset {
         return Ok(Some(CheckError::ForeignWitness {
@@ -445,7 +448,6 @@ fn opaque_witness_gap<W: World>(
 /// inference variable. Returns `Ok((cx2, goal2))` if the goal is still definitively `No`
 /// (independent of provisional foreign state), or `Err(ForeignWitness / OpaqueHiddenUnknown)`
 /// if the failure relied on a foreign `Superset` interior.
-#[allow(clippy::too_many_arguments)]
 fn verify_without_superset<'a, W: World>(
     row: &Stalled,
     body: &BodyView<'_>,
@@ -534,17 +536,17 @@ fn drop_implied_projections(
         if let (
             DiagCode::Unsatisfied,
             Some(Because::Unmet { goal: UnmetGoal::Projection { trait_, args, .. }, .. }),
-        ) = (d.code, d.because)
-            && let Some(&head) = trait_head.get(&(d.at, trait_))
-        {
-            let proj_args = record.list(args)?;
-            let mut cur = head;
-            while cur != usize::MAX {
-                let (a2, next) = trait_entries[cur];
-                if record.list(a2)? == proj_args {
-                    return Ok(true);
+        ) = (d.code, d.because) {
+            if let Some(&head) = trait_head.get(&(d.at, trait_)) {
+                let proj_args = record.list(args)?;
+                let mut cur = head;
+                while cur != usize::MAX {
+                    let (a2, next) = trait_entries[cur];
+                    if record.list(a2)? == proj_args {
+                        return Ok(true);
+                    }
+                    cur = next;
                 }
-                cur = next;
             }
         }
         Ok(false)
@@ -647,7 +649,6 @@ impl Stalled {
 /// named no stored value: tempo's zone_node rpc.rs:1180 was a bare "`Pin<Box<Future>>:
 /// CoerceUnsized<..>`" (rule 19: the finding names the thing). `None` when no stored value of
 /// a local future is the reason (the `Output` disagrees, or a foreign future's record is).
-#[allow(clippy::too_many_arguments)]
 fn unsize_storage<W: World>(
     row: &Stalled, goal: Goal, body: &BodyView<'_>, types: PTys<'_>, exact: LocalWitnesses<'_, '_>,
     cx: &mut InferCtx<'_>, reads: &mut Reads<'_, '_, W>, alloc: Alloc<'_>,
@@ -683,7 +684,14 @@ fn unsize_storage<W: World>(
                 }
             }
             TyView::Ref(_, p) | TyView::Ptr(_, p) => work.push(p),
-            _ => {}
+            TyView::Bool | TyView::Char | TyView::Int(_) | TyView::Uint(_) | TyView::Float(_)
+            | TyView::Str | TyView::Never | TyView::Tuple(_) | TyView::Record(..) | TyView::Union(_)
+            | TyView::OutRef(_) | TyView::Array(..) | TyView::Slice(_) | TyView::Pat(..)
+            | TyView::FnDef(..) | TyView::FnPtr(..) | TyView::Closure(..) | TyView::ClosureOf { .. }
+            | TyView::CoroutineOf { .. } | TyView::Future(..) | TyView::Param(_) | TyView::Alias { .. }
+            | TyView::Opaque(..) | TyView::Infer(_) | TyView::Error | TyView::ConstValue { .. }
+            | TyView::ConstParam(_) | TyView::ConstInfer(_) | TyView::ExTrait(..)
+            | TyView::ExProj { .. } | TyView::ExAuto(_) | TyView::Foreign(_) => {}
         }
     }
     if autos.is_empty() {
@@ -812,12 +820,12 @@ fn projection_found<W: World>(
                         if probe.0.list_len(aa) > 0 {
                             let head = probe.0.list_get(aa, 0);
                             let head = probe.0.shallow_resolve(head);
-                            if let TyView::Opaque(k, _) = probe.0.view(head)
-                                && reads.predicates(k)?.clauses.iter().any(|c| {
+                            if let TyView::Opaque(k, _) = probe.0.view(head) {
+                                if reads.predicates(k)?.clauses.iter().any(|c| {
                                     matches!(c, PClause::Projection { trait_, name, .. } if *trait_ == at && *name == an)
-                                })
-                            {
-                                return Ok(None);
+                                }) {
+                                    return Ok(None);
+                                }
                             }
                         }
                         continue;
@@ -865,7 +873,9 @@ fn projection_found<W: World>(
                         work.push(probe.0.list_get(l, i));
                     }
                 }
-                _ => {}
+                TyView::OutRef(_) | TyView::Bool | TyView::Char | TyView::Int(_) | TyView::Uint(_) | TyView::Float(_)
+                | TyView::Str | TyView::Never | TyView::Param(_) | TyView::Infer(_) | TyView::Error
+                | TyView::ConstParam(_) | TyView::ConstInfer(_) | TyView::ExAuto(_) | TyView::Foreign(_) => {}
             }
         }
     }

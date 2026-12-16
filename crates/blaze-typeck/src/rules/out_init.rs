@@ -910,7 +910,7 @@ pub fn check_out_ref_flow<'a>(
             Some(full_mask) if param.ty.is_single() => {
                 PlacementProof::certify_piecewise(param.ty, full_mask)
             }
-            _ => PlacementProof::certify(param.ty, InitState::Init),
+            Some(_) | None => PlacementProof::certify(param.ty, InitState::Init),
         }
         .map_err(|error| OutInitDiagnostic::Violation {
             expr: body.exit_expr,
@@ -980,7 +980,7 @@ fn direct_out_param(
     let e = strip_parens(body, expr);
     match body.exprs.get(e.ix()) {
         Some(&Expr::Local(pat)) => lookup_out_param(map, pat),
-        _ => None,
+        Some(_) | None => None,
     }
 }
 
@@ -992,7 +992,7 @@ fn deref_out_param(
     let e = strip_parens(body, expr);
     match body.exprs.get(e.ix()) {
         Some(&Expr::Unary { op: UnOp::Deref, operand }) => direct_out_param(body, map, operand),
-        _ => None,
+        Some(_) | None => None,
     }
 }
 
@@ -1008,7 +1008,7 @@ fn index_out_param(
                 .or_else(|| deref_out_param(body, map, base))
                 .map(|p| (p, index))
         }
-        _ => None,
+        Some(_) | None => None,
     }
 }
 
@@ -1025,7 +1025,7 @@ fn field_of_out_param(
     let (base, fallback_idx) = match body.exprs.get(e.ix()) {
         Some(&Expr::Field { base, .. }) => (base, None),
         Some(&Expr::TupleField { base, index }) => (base, Some(index)),
-        _ => return None,
+        Some(_) | None => return None,
     };
     let param = direct_out_param(body, map, base)
         .or_else(|| deref_out_param(body, map, base))?;
@@ -1094,30 +1094,30 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 continue;
             };
             let inner = self.ty.shallow_resolve(inner);
-            let (out_ty, field_count) = match self.view(inner) {
-                TyView::Slice(_) => (OutRefTy::Slice(blaze_ty::Ty::ERROR), None),
-                TyView::Tuple(l) | TyView::Record(_, l) => {
-                    let count = u8::try_from(self.ty.list_len(l))
-                        .ok()
-                        .filter(|&n| n > 0 && n <= MAX_TRACKED_FIELDS);
-                    (OutRefTy::Single(blaze_ty::Ty::ERROR), count)
-                }
-                TyView::Adt(k, _) => {
-                    let count = match self.reads.adt(k)? {
-                        Some(adt) if adt.kind == AdtKind::Struct => adt
-                            .variants
-                            .first()
-                            .and_then(|v| u8::try_from(v.fields.len).ok())
-                            .filter(|&n| n > 0 && n <= MAX_TRACKED_FIELDS),
-                        _ => None,
-                    };
-                    (OutRefTy::Single(blaze_ty::Ty::ERROR), count)
-                }
-                _ => (OutRefTy::Single(blaze_ty::Ty::ERROR), None),
+            let view = self.view(inner);
+            let (out_ty, field_count) = if let TyView::Slice(_) = view {
+                (OutRefTy::Slice(blaze_ty::Ty::ERROR), None)
+            } else if let TyView::Tuple(l) | TyView::Record(_, l) = view {
+                let count = u8::try_from(self.ty.list_len(l))
+                    .ok()
+                    .filter(|&n| n > 0 && n <= MAX_TRACKED_FIELDS);
+                (OutRefTy::Single(blaze_ty::Ty::ERROR), count)
+            } else if let TyView::Adt(k, _) = view {
+                let count = match self.reads.adt(k)? {
+                    Some(adt) if adt.kind == AdtKind::Struct => adt
+                        .variants
+                        .first()
+                        .and_then(|v| u8::try_from(v.fields.len).ok())
+                        .filter(|&n| n > 0 && n <= MAX_TRACKED_FIELDS),
+                    Some(_) | None => None,
+                };
+                (OutRefTy::Single(blaze_ty::Ty::ERROR), count)
+            } else {
+                (OutRefTy::Single(blaze_ty::Ty::ERROR), None)
             };
             let name = match self.body.pats.get(pat.ix()) {
                 Some(&Pat::Bind { name, .. }) => name,
-                _ => Name::of("_out"),
+                Some(_) | None => Name::of("_out"),
             };
             let id = OutParamId(u32::try_from(params.len()).unwrap_or(u32::MAX));
             params.push(OutParam { id, name, ty: out_ty });
@@ -1512,7 +1512,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                                 deref_out_param(&self.body, &pat_map, operand)
                                                     .or_else(|| direct_out_param(&self.body, &pat_map, operand))
                                             }
-                                            _ => None,
+                                            Some(_) | None => None,
                                         })
                                     {
                                         if is_out_ty {
@@ -1601,7 +1601,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                                 deref_out_param(&self.body, &pat_map, operand)
                                                     .or_else(|| direct_out_param(&self.body, &pat_map, operand))
                                             }
-                                            _ => None,
+                                            Some(_) | None => None,
                                         })
                                     {
                                         if is_out_ty {
@@ -1746,7 +1746,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         Expr::Let { init, .. } | Expr::Await(init) | Expr::Do(init) | Expr::Defer(init) => {
                             tasks.push(LowerTask::Expr { block, expr: init });
                         }
-                        _ => {
+                        Expr::Missing | Expr::Lit(_) | Expr::Path(_) | Expr::Become { .. }
+                        | Expr::FormatArgs { .. } | Expr::Underscore | Expr::OffsetOf { .. }
+                        | Expr::ConstBlock { .. } | Expr::Asm { .. } => {
                             if is_never {
                                 tasks.push(LowerTask::Op { block, op: OutFlowOp::DivergeUnwind { expr } });
                             }

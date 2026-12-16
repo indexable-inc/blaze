@@ -380,18 +380,19 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 continue;
             }
             let mut x_res = self.ty.shallow_resolve(x);
-            if matches!(self.ty.view(x_res), TyView::Record(..))
-                && let Ok(norm) = self.normalize_record_for_writeback(x_res)
-                && norm != x_res
-            {
-                if let TyView::Record(ns, _) = self.ty.view(norm)
-                    && let Some(names) = self.record_names(ns)
-                {
-                    let mut copied: Vec<crate::ids::Name, Alloc<'a>> = Vec::with_capacity_in(names.len(), self.alloc);
-                    copied.extend_from_slice(names);
-                    ex.out.register_record_schema(ns, &copied).map_err(|_| CheckError::Limit(Limit::Table))?;
+            if matches!(self.ty.view(x_res), TyView::Record(..)) {
+                if let Ok(norm) = self.normalize_record_for_writeback(x_res) {
+                    if norm != x_res {
+                        if let TyView::Record(ns, _) = self.ty.view(norm) {
+                            if let Some(names) = self.record_names(ns) {
+                                let mut copied: Vec<crate::ids::Name, Alloc<'a>> = Vec::with_capacity_in(names.len(), self.alloc);
+                                copied.extend_from_slice(names);
+                                ex.out.register_record_schema(ns, &copied).map_err(|_| CheckError::Limit(Limit::Table))?;
+                            }
+                        }
+                        x_res = norm;
+                    }
                 }
-                x_res = norm;
             }
             let v = self.ty.view(x_res);
             if !expanded {
@@ -712,7 +713,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 Lit::Bool(_) if t == self.common.bool_ => lit_tag[ix] = LIT_BOOL,
                 Lit::Char if t == self.common.char_ => lit_tag[ix] = LIT_CHAR,
                 Lit::Str if t == self.common.static_str => lit_tag[ix] = LIT_STR,
-                _ => {}
+                Lit::Bool(_) | Lit::Char | Lit::Str | Lit::ByteStr(_) | Lit::CStr | Lit::Int(_) | Lit::Float(_) => {}
             }
         }
         let mut expr_ty: Vec<PTy, Alloc<'a>> = Vec::with_capacity_in(n_exprs, alloc);
@@ -942,9 +943,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     .map_or((ClosureKind::Fn, None), |&(_, k, env)| (k, env)),
             };
             let t = self.ty.resolve(self.expr_ty[i])?;
-            let sig = match self.ty.view(t) {
-                TyView::Closure(_, sig) => self.export(ex, sig, At::Expr(e))?,
-                _ => ex.out.intern(PNode::Error)?,
+            let sig = if let TyView::Closure(_, sig) = self.ty.view(t) {
+                self.export(ex, sig, At::Expr(e))?
+            } else {
+                ex.out.intern(PNode::Error)?
             };
             let upvars = upvars.map(|t| self.export(ex, t, At::Expr(e))).transpose()?;
             // Where its signature came from (D148): a closure the walk never reached took no
@@ -1103,10 +1105,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let r = Recs { types: &ex.out, expr_ty, pat_ty, local_ty, binds: &binds, holes: &holes, pat_holes: &pat_holes, adjusts, callees };
         if let Some(at) = first_unknown(r, alloc)? {
             // A node the walk never reached is the lowering's, not an unknown type.
-            if let crate::error::Recorded::ExprTy(x) = at
-                && !self.reached.get(x.ix()).copied().unwrap_or(true)
-            {
-                return Err(CheckError::Malformed(crate::error::Malformed::Unreached(x)));
+            if let crate::error::Recorded::ExprTy(x) = at {
+                if !self.reached.get(x.ix()).copied().unwrap_or(true) {
+                    return Err(CheckError::Malformed(crate::error::Malformed::Unreached(x)));
+                }
             }
             return Err(CheckError::UnknownInCleanBody { at });
         }

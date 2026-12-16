@@ -460,7 +460,16 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 Expr::Asm { options, .. } if forbid_unsafe || (open && (options & crate::asm::ASM_NAKED) == 0) => {
                     self.refuse(ctx, At::Expr(e), UnsafeOp::InlineAsm);
                 }
-                _ => {}
+                Expr::Missing | Expr::Lit(..) | Expr::Local(..) | Expr::Path(..) | Expr::Paren(..)
+                | Expr::Block { .. } | Expr::If { .. } | Expr::Let { .. } | Expr::Match { .. }
+                | Expr::Loop { .. } | Expr::Break { .. } | Expr::Continue { .. } | Expr::Return { .. }
+                | Expr::Become { .. } | Expr::Field { .. } | Expr::TupleField { .. } | Expr::Unary { .. }
+                | Expr::Binary { .. } | Expr::Assign { .. } | Expr::AssignOp { .. } | Expr::Ref { .. }
+                | Expr::Cast { .. } | Expr::Tuple { .. } | Expr::Array { .. } | Expr::Repeat { .. }
+                | Expr::Struct { .. } | Expr::Record { .. } | Expr::Index { .. } | Expr::Closure { .. }
+                | Expr::FormatArgs { .. } | Expr::Await(..) | Expr::Do(..) | Expr::Defer(..)
+                | Expr::AsyncBlock { .. } | Expr::Underscore | Expr::OffsetOf { .. } | Expr::RawRef { .. }
+                | Expr::OutRef { .. } | Expr::ConstBlock { .. } | Expr::Asm { .. } => {}
             }
             // The patterns this node binds, in its context.
             match x {
@@ -482,7 +491,15 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         self.union_pats(p, ctx, &mut pats)?;
                     }
                 }
-                _ => {}
+                Expr::Missing | Expr::Lit(..) | Expr::Local(..) | Expr::Path(..) | Expr::Paren(..)
+                | Expr::If { .. } | Expr::Loop { .. } | Expr::Break { .. } | Expr::Continue { .. }
+                | Expr::Return { .. } | Expr::Become { .. } | Expr::Call { .. } | Expr::MethodCall { .. }
+                | Expr::Field { .. } | Expr::TupleField { .. } | Expr::Unary { .. } | Expr::Binary { .. }
+                | Expr::Assign { .. } | Expr::AssignOp { .. } | Expr::Ref { .. } | Expr::Cast { .. }
+                | Expr::Tuple { .. } | Expr::Array { .. } | Expr::Repeat { .. } | Expr::Struct { .. }
+                | Expr::Record { .. } | Expr::Index { .. } | Expr::FormatArgs { .. } | Expr::Await(..)
+                | Expr::Do(..) | Expr::Defer(..) | Expr::AsyncBlock { .. } | Expr::Underscore
+                | Expr::OffsetOf { .. } | Expr::RawRef { .. } | Expr::OutRef { .. } | Expr::Asm { .. } => {}
             }
             kids.clear();
             body.children(x, &mut kids)?;
@@ -493,7 +510,16 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     // parentheses (the module doc).
                     Expr::Assign { lhs, .. } => k == lhs,
                     Expr::Field { .. } | Expr::TupleField { .. } | Expr::Paren(_) => assigned,
-                    _ => false,
+                    Expr::Missing | Expr::Lit(..) | Expr::Local(..) | Expr::Path(..) | Expr::Block { .. }
+                    | Expr::If { .. } | Expr::Let { .. } | Expr::Match { .. } | Expr::Loop { .. }
+                    | Expr::Break { .. } | Expr::Continue { .. } | Expr::Return { .. } | Expr::Become { .. }
+                    | Expr::Call { .. } | Expr::MethodCall { .. } | Expr::Unary { .. } | Expr::Binary { .. }
+                    | Expr::AssignOp { .. } | Expr::Ref { .. } | Expr::Cast { .. } | Expr::Tuple { .. }
+                    | Expr::Array { .. } | Expr::Repeat { .. } | Expr::Struct { .. } | Expr::Record { .. }
+                    | Expr::Index { .. } | Expr::Closure { .. } | Expr::FormatArgs { .. } | Expr::Await(..)
+                    | Expr::Do(..) | Expr::Defer(..) | Expr::AsyncBlock { .. } | Expr::Underscore
+                    | Expr::OffsetOf { .. } | Expr::RawRef { .. } | Expr::OutRef { .. } | Expr::ConstBlock { .. }
+                    | Expr::Asm { .. } => false,
                 };
                 stack.push(Visit { e: k, ctx, assigned });
             }
@@ -569,7 +595,16 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     out.push(e);
                     return Ok(());
                 }
-                _ => return Ok(()),
+                Expr::Missing | Expr::Lit(..) | Expr::Local(..) | Expr::Block { .. } | Expr::If { .. }
+                | Expr::Let { .. } | Expr::Match { .. } | Expr::Loop { .. } | Expr::Break { .. }
+                | Expr::Continue { .. } | Expr::Return { .. } | Expr::Become { .. } | Expr::Call { .. }
+                | Expr::MethodCall { .. } | Expr::Field { .. } | Expr::TupleField { .. } | Expr::Unary { .. }
+                | Expr::Binary { .. } | Expr::Assign { .. } | Expr::AssignOp { .. } | Expr::Ref { .. }
+                | Expr::Cast { .. } | Expr::Tuple { .. } | Expr::Array { .. } | Expr::Repeat { .. }
+                | Expr::Struct { .. } | Expr::Record { .. } | Expr::Index { .. } | Expr::Closure { .. }
+                | Expr::FormatArgs { .. } | Expr::Await(..) | Expr::Do(..) | Expr::Defer(..)
+                | Expr::AsyncBlock { .. } | Expr::Underscore | Expr::OffsetOf { .. } | Expr::RawRef { .. }
+                | Expr::OutRef { .. } | Expr::ConstBlock { .. } | Expr::Asm { .. } => return Ok(()),
             }
         }
         Err(CheckError::Limit(Limit::Table).into())
@@ -602,9 +637,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 }
                 Pat::Struct { fields, .. } => {
                     let fields = body.field_pat_list(fields)?;
-                    if let Some(ty) = self.pat_ty.get(p.ix()).copied()
-                        && self.is_union(ty)?
-                    {
+                    let union = match self.pat_ty.get(p.ix()).copied() {
+                        Some(ty) => self.is_union(ty)?,
+                        None => false,
+                    };
+                    if union {
                         if fields.iter().any(|f| !matches!(body.pat(f.pat), Ok(Pat::Wild))) {
                             self.refuse(ctx, At::Pat(p), UnsafeOp::UnionField);
                         }
@@ -625,10 +662,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// through them).
     fn is_union(&mut self, mut t: Ty) -> Result<bool, Stop> {
         for _ in 0..MOST_PEELS {
-            match self.view(t) {
-                TyView::Ref(_, inner) | TyView::OutRef(inner) => t = inner,
-                TyView::Adt(k, _) => return Ok(self.reads.adt(k)?.is_some_and(|a| a.kind == AdtKind::Union)),
-                _ => return Ok(false),
+            let view = self.view(t);
+            if let TyView::Ref(_, inner) | TyView::OutRef(inner) = view {
+                t = inner;
+            } else if let TyView::Adt(k, _) = view {
+                return Ok(self.reads.adt(k)?.is_some_and(|a| a.kind == AdtKind::Union));
+            } else {
+                return Ok(false);
             }
         }
         Err(CheckError::Limit(Limit::Table).into())

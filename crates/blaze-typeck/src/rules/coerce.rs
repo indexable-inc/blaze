@@ -60,20 +60,17 @@ enum UnsizeShape {
 /// heads on the speculative path and leave all pointee work inside it.
 fn unsize_shape(a: TyView, b: TyView) -> Option<UnsizeShape> {
     use TyView::*;
-    match (a, b) {
-        (Ref(ma, source), Ref(mb, target) | Ptr(mb, target)) | (Ptr(ma, source), Ptr(mb, target)) => {
-            if ma == Mutbl::Not && mb == Mutbl::Mut {
-                return None;
-            }
-            Some(UnsizeShape::Pointer { source, target, mutbl: mb, raw: matches!(b, Ptr(..)) })
+    if let (Ref(ma, source), Ref(mb, target) | Ptr(mb, target)) | (Ptr(ma, source), Ptr(mb, target)) = (a, b) {
+        if ma == Mutbl::Not && mb == Mutbl::Mut {
+            return None;
         }
-        (Adt(ka, _), Adt(kb, args)) if ka == kb => Some(UnsizeShape::Adt(args)),
-        (Alias { .. } | Infer(_) | Param(_) | ConstInfer(_) | ConstParam(_) | Opaque(..) | Error, _)
-        | (_, Alias { .. } | Infer(_) | Param(_) | ConstInfer(_) | ConstParam(_) | Opaque(..) | Error) => {
-            Some(UnsizeShape::Unresolved)
-        }
-        _ => None,
+        return Some(UnsizeShape::Pointer { source, target, mutbl: mb, raw: matches!(b, Ptr(..)) });
     }
+    if let (Adt(ka, _), Adt(kb, args)) = (a, b) {
+        return (ka == kb).then_some(UnsizeShape::Adt(args));
+    }
+    let unresolved = |t| matches!(t, Alias { .. } | Infer(_) | Param(_) | ConstInfer(_) | ConstParam(_) | Opaque(..) | Error);
+    (unresolved(a) || unresolved(b)).then_some(UnsizeShape::Unresolved)
 }
 
 impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
@@ -165,107 +162,113 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
 
     fn coerce_without_unsizing(&mut self, a: Ty, b: Ty, two_phase: bool, cause: Cause) -> Result<Option<()>, Stop> {
         self.adj_scratch.clear();
-        match self.view(b) {
-            TyView::Ptr(mb, _) => return self.coerce_raw_ptr(a, b, mb),
-            TyView::Ref(mb, _) => return self.coerce_borrowed(a, b, mb, two_phase, cause),
-            TyView::Union(lb) => return self.coerce_to_union(a, b, lb),
-            _ => {}
+        let target = self.view(b);
+        if let TyView::Ptr(mb, _) = target {
+            return self.coerce_raw_ptr(a, b, mb);
         }
-        match (self.view(a), self.view(b)) {
-            // `coerce_from_fn_item`: the fn's own header (`extern "C" fn` reifies to
-            // `extern "C" fn(..)`), then, to an `unsafe` target, `UnsafeFnPointer` after it.
-            (TyView::FnDef(k, args), TyView::FnPtr(_, hb)) => {
-                // The one rule for reifying a fn item (rules/reify.rs): an intrinsic is refused
-                // by name there, and the coercion taken, so no second error follows as a
-                // mismatch (as a missing lang item in `coerce_unsized`).
-                let (reified, list, ha) = match self.reify_fn_item(a, k, args, cause)? {
-                    crate::rules::reify::Reify::Ptr { ty, list, header, gated } => {
-                        // A safe `#[target_feature]` fn to a SAFE pointer outside its features
-                        // (rules/target_feature.rs): Rust's refusal by name, and the coercion
-                        // taken, so no second error follows as a mismatch.
-                        if gated && hb.safety == Safety::Safe {
-                            self.diag(
-                                crate::diag::DiagCode::TargetFeatureToSafeFnPointer,
-                                crate::diag::At::of(cause),
-                                crate::diag::About::types(b, a),
-                            );
-                            return Ok(Some(()));
-                        }
-                        (ty, list, header)
+        if let TyView::Ref(mb, _) = target {
+            return self.coerce_borrowed(a, b, mb, two_phase, cause);
+        }
+        if let TyView::Union(lb) = target {
+            return self.coerce_to_union(a, b, lb);
+        }
+        let pair = (self.view(a), target);
+        // `coerce_from_fn_item`: the fn's own header (`extern "C" fn` reifies to
+        // `extern "C" fn(..)`), then, to an `unsafe` target, `UnsafeFnPointer` after it.
+        if let (TyView::FnDef(k, args), TyView::FnPtr(_, hb)) = pair {
+            // The one rule for reifying a fn item (rules/reify.rs): an intrinsic is refused
+            // by name there, and the coercion taken, so no second error follows as a
+            // mismatch (as a missing lang item in `coerce_unsized`).
+            let (reified, list, ha) = match self.reify_fn_item(a, k, args, cause)? {
+                crate::rules::reify::Reify::Ptr { ty, list, header, gated } => {
+                    // A safe `#[target_feature]` fn to a SAFE pointer outside its features
+                    // (rules/target_feature.rs): Rust's refusal by name, and the coercion
+                    // taken, so no second error follows as a mismatch.
+                    if gated && hb.safety == Safety::Safe {
+                        self.diag(
+                            crate::diag::DiagCode::TargetFeatureToSafeFnPointer,
+                            crate::diag::At::of(cause),
+                            crate::diag::About::types(b, a),
+                        );
+                        return Ok(Some(()));
                     }
-                    crate::rules::reify::Reify::NoSig => return Ok(None),
-                    crate::rules::reify::Reify::Refused => return Ok(Some(())),
-                };
-                if ha.safety == Safety::Safe && hb.safety == Safety::Unsafe {
-                    let unsafe_ = self.mk(TyView::FnPtr(list, FnPtrHeader { safety: Safety::Unsafe, ..ha }))?;
-                    if !self.unify(unsafe_, b)? {
-                        return Ok(None);
-                    }
-                    self.adj_scratch.push((AdjustKind::ReifyFnPointer, reified));
-                    self.adj_scratch.push((AdjustKind::UnsafeFnPointer, b));
-                    return Ok(Some(()));
+                    (ty, list, header)
                 }
-                if !self.unify(reified, b)? {
-                    return Ok(None);
-                }
-                self.adj_scratch.push((AdjustKind::ReifyFnPointer, b));
-                Ok(Some(()))
-            }
-            // `coerce_closure_to_fn`: the Reference, "Type coercions", "Coercion types": "Non
-            // capturing closures to `fn` pointers". The pointer is the closure's signature with
-            // the Rust ABI and the target's safety (rustc's `ClosureFnPointer(safety)`).
-            (TyView::Closure(c, sig), TyView::FnPtr(_, hb)) => {
-                let TyView::FnPtr(l, _) = self.view(sig) else { return Ok(None) };
-                if !self.can_reify_closure(c)? {
-                    return Ok(None);
-                }
-                let ptr = self.mk(TyView::FnPtr(l, FnPtrHeader { safety: hb.safety, ..FnPtrHeader::RUST }))?;
-                if !self.unify(ptr, b)? {
-                    return Ok(None);
-                }
-                self.adj_scratch.push((AdjustKind::ClosureFnPointer, b));
-                Ok(Some(()))
-            }
-            // `coerce_from_safe_fn`: a safe fn pointer to the `unsafe` one of the same ABI.
-            (TyView::FnPtr(l, ha), TyView::FnPtr(_, hb)) if ha.safety == Safety::Safe && hb.safety == Safety::Unsafe => {
-                let unsafe_ = self.mk(TyView::FnPtr(l, FnPtrHeader { safety: Safety::Unsafe, ..ha }))?;
+                crate::rules::reify::Reify::NoSig => return Ok(None),
+                crate::rules::reify::Reify::Refused => return Ok(Some(())),
+            };
+            if ha.safety == Safety::Safe && hb.safety == Safety::Unsafe {
+                let unsafe_ = self.mk(TyView::FnPtr(list, FnPtrHeader { safety: Safety::Unsafe, ..ha }))?;
                 if !self.unify(unsafe_, b)? {
                     return Ok(None);
                 }
+                self.adj_scratch.push((AdjustKind::ReifyFnPointer, reified));
                 self.adj_scratch.push((AdjustKind::UnsafeFnPointer, b));
-                Ok(Some(()))
+                return Ok(Some(()));
             }
-            // Width-subtyping projection of closed structural records: `{ a, b } -> { a }`.
-            // Open row-polymorphic records fall through to `unify_some` -> `unify_records_row_poly`
-            // so the tail variable `..R` receives the residual fields and `Lacks` is checked.
-            (TyView::Record(src_schema, src_tys), TyView::Record(dst_schema, dst_tys))
-                if src_schema != dst_schema
-                    && !self.is_open_record(a)
-                    && !self.is_open_record(b)
-                    && self.ty.list_len(src_tys) > self.ty.list_len(dst_tys) =>
-            {
-                self.coerce_record_project(b, src_schema, src_tys, dst_schema, dst_tys)
+            if !self.unify(reified, b)? {
+                return Ok(None);
             }
-            // GPU uniformity widening: `Uniform<T> -> SubgroupUniform<T> -> Varying<T>` (runtime no-op).
-            // Narrowing (`Varying<T> -> Uniform<T>`) returns `None` so LUB can try the wider arm
-            // and direct coercion sites emit `DiagCode::UniformityNarrowing`.
-            (TyView::Adt(..), TyView::Adt(..)) => {
-                if let (Some((ua, inner_a)), Some((ub, inner_b))) =
-                    (self.uniformity_wrapper(a)?, self.uniformity_wrapper(b)?)
-                {
-                    if ua == ub {
-                        return self.unify_some(a, b);
-                    }
-                    if ua.can_widen_to(ub) && self.unify(inner_a, inner_b)? {
-                        self.adj_scratch.push((AdjustKind::UniformityWiden, b));
-                        return Ok(Some(()));
-                    }
-                    return Ok(None);
-                }
-                self.unify_some(a, b)
-            }
-            _ => self.unify_some(a, b),
+            self.adj_scratch.push((AdjustKind::ReifyFnPointer, b));
+            return Ok(Some(()));
         }
+        // `coerce_closure_to_fn`: the Reference, "Type coercions", "Coercion types": "Non
+        // capturing closures to `fn` pointers". The pointer is the closure's signature with
+        // the Rust ABI and the target's safety (rustc's `ClosureFnPointer(safety)`).
+        if let (TyView::Closure(c, sig), TyView::FnPtr(_, hb)) = pair {
+            let TyView::FnPtr(l, _) = self.view(sig) else { return Ok(None) };
+            if !self.can_reify_closure(c)? {
+                return Ok(None);
+            }
+            let ptr = self.mk(TyView::FnPtr(l, FnPtrHeader { safety: hb.safety, ..FnPtrHeader::RUST }))?;
+            if !self.unify(ptr, b)? {
+                return Ok(None);
+            }
+            self.adj_scratch.push((AdjustKind::ClosureFnPointer, b));
+            return Ok(Some(()));
+        }
+        // `coerce_from_safe_fn`: a safe fn pointer to the `unsafe` one of the same ABI.
+        if let (TyView::FnPtr(l, ha), TyView::FnPtr(_, hb)) = pair {
+            if ha.safety != Safety::Safe || hb.safety != Safety::Unsafe {
+                return self.unify_some(a, b);
+            }
+            let unsafe_ = self.mk(TyView::FnPtr(l, FnPtrHeader { safety: Safety::Unsafe, ..ha }))?;
+            if !self.unify(unsafe_, b)? {
+                return Ok(None);
+            }
+            self.adj_scratch.push((AdjustKind::UnsafeFnPointer, b));
+            return Ok(Some(()));
+        }
+        // Width-subtyping projection of closed structural records: `{ a, b } -> { a }`.
+        // Open row-polymorphic records fall through to `unify_some` -> `unify_records_row_poly`
+        // so the tail variable `..R` receives the residual fields and `Lacks` is checked.
+        if let (TyView::Record(src_schema, src_tys), TyView::Record(dst_schema, dst_tys)) = pair {
+            if src_schema != dst_schema
+                && !self.is_open_record(a)
+                && !self.is_open_record(b)
+                && self.ty.list_len(src_tys) > self.ty.list_len(dst_tys)
+            {
+                return self.coerce_record_project(b, src_schema, src_tys, dst_schema, dst_tys);
+            }
+        }
+        // GPU uniformity widening: `Uniform<T> -> SubgroupUniform<T> -> Varying<T>` (runtime no-op).
+        // Narrowing (`Varying<T> -> Uniform<T>`) returns `None` so LUB can try the wider arm
+        // and direct coercion sites emit `DiagCode::UniformityNarrowing`.
+        if let (TyView::Adt(..), TyView::Adt(..)) = pair {
+            if let (Some((ua, inner_a)), Some((ub, inner_b))) =
+                (self.uniformity_wrapper(a)?, self.uniformity_wrapper(b)?)
+            {
+                if ua == ub {
+                    return self.unify_some(a, b);
+                }
+                if ua.can_widen_to(ub) && self.unify(inner_a, inner_b)? {
+                    self.adj_scratch.push((AdjustKind::UniformityWiden, b));
+                    return Ok(Some(()));
+                }
+                return Ok(None);
+            }
+        }
+        self.unify_some(a, b)
     }
 
     /// `coerce_unsized` (the Reference, "Coercion types": "TyCtor(`T`) to TyCtor(`U`), where
@@ -296,24 +299,27 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
         if matches!(self.view(pointee_b), TyView::Alias { .. }) {
             pointee_b = self.try_structurally_resolve(pointee_b)?;
         }
-        let target_is_unsizable = match self.view(pointee_b) {
-            TyView::Slice(_) | TyView::Dynamic(_) => true,
-            TyView::Adt(_, lb) => self.target_reaches_unsized(lb),
-            _ => false,
+        let target = self.view(pointee_b);
+        let target_is_unsizable = if let TyView::Adt(_, lb) = target {
+            self.target_reaches_unsized(lb)
+        } else {
+            matches!(target, TyView::Slice(_) | TyView::Dynamic(_))
         };
         if target_is_unsizable && (self.is_ty_var(pointee_a) || matches!(self.view(pointee_a), TyView::Alias { .. })) {
             pointee_a = self.try_structurally_resolve(pointee_a)?;
         }
-        let unsizing = match (self.view(pointee_a), self.view(pointee_b)) {
-            (TyView::Array(elem_a, _), TyView::Slice(elem_b)) => {
-                if !self.unify(elem_a, elem_b)? {
-                    return Ok(None);
-                }
-                Some(Unsizing::Adjust)
+        let pair = (self.view(pointee_a), self.view(pointee_b));
+        let unsizing = if let (TyView::Array(elem_a, _), TyView::Slice(elem_b)) = pair {
+            if !self.unify(elem_a, elem_b)? {
+                return Ok(None);
             }
-            (_, TyView::Dynamic(_)) => self.unsize_to_dyn(pointee_a, pointee_b, cause)?,
-            (TyView::Infer(crate::ty::Var { kind: crate::ty::VarKind::Ty, .. }), _)
-            | (_, TyView::Infer(crate::ty::Var { kind: crate::ty::VarKind::Ty, .. })) => return Ok(None),
+            Some(Unsizing::Adjust)
+        } else if matches!(pair.1, TyView::Dynamic(_)) {
+            self.unsize_to_dyn(pointee_a, pointee_b, cause)?
+        } else if let (TyView::Adt(ka, _), TyView::Adt(kb, _)) = pair {
+            if ka != kb || !target_is_unsizable {
+                return Ok(None);
+            }
             // A struct whose tail field unsizes (the Reference, "Type coercions", "Unsized
             // Coercions": "`Foo<.., T, ..>` to `Foo<.., U, ..>`, when `Foo` is a struct, `T`
             // implements `Unsize<U>`, the last field of `Foo` has a type involving `T` ..";
@@ -322,11 +328,10 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
             // `Unsize` (blaze-solve `step_struct_unsize`) decides which parameters may change.
             // Asked only when the target's arguments reach a slice or `dyn`
             // (rules/coerce_nested.rs): `&S<?0>` to `&S<u8>` would register an ambiguous goal.
-            (TyView::Adt(ka, _), TyView::Adt(kb, _)) if ka == kb && target_is_unsizable => {
-                let skip_eq_probe = self.has_unresolved_to_dyn(pointee_a, pointee_b);
-                self.unsize_pointee(pointee_a, pointee_b, !skip_eq_probe, cause)?
-            }
-            _ => return Ok(None),
+            let skip_eq_probe = self.has_unresolved_to_dyn(pointee_a, pointee_b);
+            self.unsize_pointee(pointee_a, pointee_b, !skip_eq_probe, cause)?
+        } else {
+            return Ok(None);
         };
         if !matches!(unsizing, Some(Unsizing::Adjust)) {
             return Ok(unsizing);
@@ -577,7 +582,13 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
                 }
                 false
             }
-            _ => false,
+            TyView::Bool | TyView::Char | TyView::Int(..) | TyView::Uint(..) | TyView::Float(..) | TyView::Str
+            | TyView::Never | TyView::Tuple(..) | TyView::Record(..) | TyView::Union(..) | TyView::OutRef(..)
+            | TyView::Array(..) | TyView::Slice(..) | TyView::Pat(..) | TyView::FnDef(..) | TyView::FnPtr(..)
+            | TyView::Closure(..) | TyView::ClosureOf { .. } | TyView::CoroutineOf { .. } | TyView::Future(..)
+            | TyView::Param(..) | TyView::Alias { .. } | TyView::Opaque(..) | TyView::Infer(..) | TyView::Error
+            | TyView::ConstValue { .. } | TyView::ConstParam(..) | TyView::ConstInfer(..) | TyView::ExTrait(..)
+            | TyView::ExProj { .. } | TyView::ExAuto(..) | TyView::Foreign(..) => false,
         }
     }
 
@@ -681,9 +692,10 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
             // An absent implementation can also fail a projection. E0271 requires a
             // known associated type which disagrees with the requested term.
             if let Some(found) = self.projection_found(trait_, args, name)? {
-                let at = match self.view(source) {
-                    TyView::Future(block, ..) => At::Expr(block),
-                    _ => At::of(cause),
+                let at = if let TyView::Future(block, ..) = self.view(source) {
+                    At::Expr(block)
+                } else {
+                    At::of(cause)
                 };
                 let goal = PendingGoal::Projection { trait_, args, name, term };
                 let mut diag = PendingDiag::unmet(DiagCode::ProjectionMismatch, at, Some(found), goal, None);
@@ -711,25 +723,29 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
             if x == y {
                 continue;
             }
-            match (self.view(x), self.view(y)) {
-                (TyView::Dynamic(_) | TyView::Infer(_), _) => {}
-                (_, TyView::Dynamic(_)) => return Ok(Some((x, y))),
-                (TyView::Adt(kx, lx), TyView::Adt(ky, ly)) if kx == ky => {
-                    let n = self.ty.list_len(lx).min(self.ty.list_len(ly));
-                    // Last pushed is first popped: the first argument is looked at first.
-                    for i in (0..n).rev() {
-                        let (p, q) = (self.ty.list_get(lx, i), self.ty.list_get(ly, i));
-                        if p != q {
-                            remaining = remaining.checked_sub(1).ok_or(CheckError::Limit(Limit::Steps))?;
-                            work.push((p, q));
-                        }
+            let pair = (self.view(x), self.view(y));
+            if matches!(pair.0, TyView::Dynamic(_) | TyView::Infer(_)) {
+                continue;
+            }
+            if matches!(pair.1, TyView::Dynamic(_)) {
+                return Ok(Some((x, y)));
+            }
+            if let (TyView::Adt(kx, lx), TyView::Adt(ky, ly)) = pair {
+                if kx != ky {
+                    continue;
+                }
+                let n = self.ty.list_len(lx).min(self.ty.list_len(ly));
+                // Last pushed is first popped: the first argument is looked at first.
+                for i in (0..n).rev() {
+                    let (p, q) = (self.ty.list_get(lx, i), self.ty.list_get(ly, i));
+                    if p != q {
+                        remaining = remaining.checked_sub(1).ok_or(CheckError::Limit(Limit::Steps))?;
+                        work.push((p, q));
                     }
                 }
-                (TyView::Ref(_, px) | TyView::Ptr(_, px), TyView::Ref(_, py) | TyView::Ptr(_, py)) => {
-                    remaining = remaining.checked_sub(1).ok_or(CheckError::Limit(Limit::Steps))?;
-                    work.push((px, py));
-                }
-                _ => {}
+            } else if let (TyView::Ref(_, px) | TyView::Ptr(_, px), TyView::Ref(_, py) | TyView::Ptr(_, py)) = pair {
+                remaining = remaining.checked_sub(1).ok_or(CheckError::Limit(Limit::Steps))?;
+                work.push((px, py));
             }
         }
         Ok(None)
@@ -775,10 +791,13 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
 
     /// `coerce_raw_ptr`: `&T` or `*mut T` to `*const T` / `*mut T`.
     fn coerce_raw_ptr(&mut self, a: Ty, b: Ty, mb: Mutbl) -> Result<Option<()>, Stop> {
-        let (is_ref, ma, pointee) = match self.view(a) {
-            TyView::Ref(m, t) => (true, m, t),
-            TyView::Ptr(m, t) => (false, m, t),
-            _ => return self.unify_some(a, b),
+        let source = self.view(a);
+        let (is_ref, ma, pointee) = if let TyView::Ref(m, t) = source {
+            (true, m, t)
+        } else if let TyView::Ptr(m, t) = source {
+            (false, m, t)
+        } else {
+            return self.unify_some(a, b);
         };
         if ma == Mutbl::Not && mb == Mutbl::Mut {
             return Ok(None);

@@ -264,16 +264,16 @@ impl<'a> SoaLenEnv<'a> {
             *slot = root.0;
         }
         let child_min = self.min_lens.get(child_idx).copied().unwrap_or(0);
-        if let Some(slot) = self.min_lens.get_mut(root_idx)
-            && child_min > *slot
-        {
-            *slot = child_min;
+        if let Some(slot) = self.min_lens.get_mut(root_idx) {
+            if child_min > *slot {
+                *slot = child_min;
+            }
         }
         let child_exact = self.exact_lens.get(child_idx).copied().flatten();
-        if let (Some(exact), Some(slot)) = (child_exact, self.exact_lens.get_mut(root_idx))
-            && slot.is_none()
-        {
-            *slot = Some(exact);
+        if let (Some(exact), Some(slot)) = (child_exact, self.exact_lens.get_mut(root_idx)) {
+            if slot.is_none() {
+                *slot = Some(exact);
+            }
         }
         root
     }
@@ -359,7 +359,7 @@ impl<'a> SoaLenEnv<'a> {
     pub fn same_length(&self, a: ContainerRef, b: ContainerRef) -> bool {
         match (self.len_of(a), self.len_of(b)) {
             (Some(la), Some(lb)) => la == lb,
-            _ => false,
+            (None, _) | (Some(_), None) => false,
         }
     }
 
@@ -536,10 +536,10 @@ impl<'a> SoaLenEnv<'a> {
     pub fn set_min_len(&mut self, container: ContainerRef, min_len: u128) -> Option<SymLen> {
         let sym = self.len_of(container)?;
         let idx = Cast::<u32, usize>::widen(sym.0);
-        if let Some(slot) = self.min_lens.get_mut(idx)
-            && min_len > *slot
-        {
-            *slot = min_len;
+        if let Some(slot) = self.min_lens.get_mut(idx) {
+            if min_len > *slot {
+                *slot = min_len;
+            }
         }
         Some(sym)
     }
@@ -552,10 +552,10 @@ impl<'a> SoaLenEnv<'a> {
         if let Some(slot) = self.exact_lens.get_mut(idx) {
             *slot = Some(exact_len);
         }
-        if let Some(slot) = self.min_lens.get_mut(idx)
-            && exact_len > *slot
-        {
-            *slot = exact_len;
+        if let Some(slot) = self.min_lens.get_mut(idx) {
+            if exact_len > *slot {
+                *slot = exact_len;
+            }
         }
         Some(sym)
     }
@@ -802,14 +802,14 @@ impl SoaSplitBorrowCheck {
             return Err(SoaSplitBorrowError::SameFieldConflict { field_id: a.field_id });
         }
         if let (SoaColStorage::BitPacked(sa), SoaColStorage::BitPacked(sb)) =
-            (place_a.storage, place_b.storage)
-            && sa.word_col == sb.word_col
-        {
-            return Err(SoaSplitBorrowError::SharedBitPackWordConflict {
-                field_a: a.field_id,
-                field_b: b.field_id,
-                word_col: sa.word_col,
-            });
+            (place_a.storage, place_b.storage) {
+            if sa.word_col == sb.word_col {
+                return Err(SoaSplitBorrowError::SharedBitPackWordConflict {
+                    field_a: a.field_id,
+                    field_b: b.field_id,
+                    word_col: sa.word_col,
+                });
+            }
         }
         Err(SoaSplitBorrowError::SameFieldConflict { field_id: a.field_id })
     }
@@ -1119,10 +1119,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             return None;
         }
         let resolved_base = self.ty.shallow_resolve(base);
-        let base_int = match self.view(resolved_base) {
-            TyView::Uint(u) => idx_int_from_uint(u),
-            TyView::Int(i) => idx_int_from_int(i),
-            _ => return None,
+        let view = self.view(resolved_base);
+        let base_int = if let TyView::Uint(u) = view {
+            idx_int_from_uint(u)
+        } else if let TyView::Int(i) = view {
+            idx_int_from_int(i)
+        } else {
+            return None;
         };
         let sym = u32::try_from(bits).ok()?;
         Some(LenRefinedIdx::new(base_int, SymLen(sym)))
@@ -1140,10 +1143,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             return None;
         }
         let resolved_base = self.ty.shallow_resolve(base);
-        let base_int = match self.view(resolved_base) {
-            TyView::Uint(u) => idx_int_from_uint(u),
-            TyView::Int(i) => idx_int_from_int(i),
-            _ => return None,
+        let view = self.view(resolved_base);
+        let base_int = if let TyView::Uint(u) = view {
+            idx_int_from_uint(u)
+        } else if let TyView::Int(i) = view {
+            idx_int_from_int(i)
+        } else {
+            return None;
         };
         let bit_width = base_int.bit_width();
         let signed = base_int.is_signed();
@@ -1172,19 +1178,15 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     fn array_exact_len_of_ty(&mut self, ty: Ty) -> Option<u128> {
         let mut cur = self.ty.shallow_resolve(ty);
         for _ in 0..8 {
-            match self.view(cur) {
-                TyView::Ref(_, inner) => cur = self.ty.shallow_resolve(inner),
-                _ => break,
-            }
+            let TyView::Ref(_, inner) = self.view(cur) else { break };
+            cur = self.ty.shallow_resolve(inner);
         }
         let TyView::Array(_, len_ty) = self.view(cur) else {
             return None;
         };
         let resolved_len = self.ty.shallow_resolve(len_ty);
-        match self.view(resolved_len) {
-            TyView::ConstValue { bits, .. } => Some(bits),
-            _ => None,
-        }
+        let TyView::ConstValue { bits, .. } = self.view(resolved_len) else { return None };
+        Some(bits)
     }
 
     /// Lowers a primitive `blaze-typeck` [`Ty`] into a preset [`blaze_ty::Ty`] without arena
@@ -1204,25 +1206,31 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 FloatTy::F64 => blaze_ty::FloatTy::F64,
                 FloatTy::F128 => blaze_ty::FloatTy::F128,
             }),
-            _ => blaze_ty::Ty::UNIT,
+            TyView::Tuple(..) | TyView::Record(..) | TyView::Union(..) | TyView::Ref(..) | TyView::OutRef(..)
+            | TyView::Ptr(..) | TyView::Array(..) | TyView::Slice(..) | TyView::Pat(..) | TyView::Adt(..)
+            | TyView::FnDef(..) | TyView::FnPtr(..) | TyView::Closure(..) | TyView::ClosureOf { .. }
+            | TyView::CoroutineOf { .. } | TyView::Future(..) | TyView::Param(..) | TyView::Alias { .. }
+            | TyView::Opaque(..) | TyView::Infer(..) | TyView::Error | TyView::ConstValue { .. }
+            | TyView::ConstParam(..) | TyView::ConstInfer(..) | TyView::Dynamic(..) | TyView::ExTrait(..)
+            | TyView::ExProj { .. } | TyView::ExAuto(..) | TyView::Foreign(..) => blaze_ty::Ty::UNIT,
         }
     }
 
     /// Extracts the [`IdxIntTy`] of an integer or length-refined index type.
     pub(crate) fn idx_int_ty_of(&mut self, ty: Ty) -> Option<IdxIntTy> {
         let ty = self.ty.shallow_resolve(ty);
-        match self.view(ty) {
-            TyView::Uint(u) => Some(idx_int_from_uint(u)),
-            TyView::Int(i) => Some(idx_int_from_int(i)),
-            TyView::Pat(base, _) => {
-                let resolved_base = self.ty.shallow_resolve(base);
-                match self.view(resolved_base) {
-                    TyView::Uint(u) => Some(idx_int_from_uint(u)),
-                    TyView::Int(i) => Some(idx_int_from_int(i)),
-                    _ => None,
-                }
-            }
-            _ => None,
+        let base = if let TyView::Pat(base, _) = self.view(ty) {
+            self.ty.shallow_resolve(base)
+        } else {
+            ty
+        };
+        let view = self.view(base);
+        if let TyView::Uint(u) = view {
+            Some(idx_int_from_uint(u))
+        } else if let TyView::Int(i) = view {
+            Some(idx_int_from_int(i))
+        } else {
+            None
         }
     }
 
@@ -1232,10 +1240,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     pub(crate) fn soa_row_kind(&mut self, ty: Ty) -> Result<Option<SoaRowKind>, Stop> {
         let mut cur = self.ty.shallow_resolve(ty);
         for _ in 0..8 {
-            match self.view(cur) {
-                TyView::Ref(_, inner) => cur = self.ty.shallow_resolve(inner),
-                _ => break,
-            }
+            let TyView::Ref(_, inner) = self.view(cur) else { break };
+            cur = self.ty.shallow_resolve(inner);
         }
         let TyView::Adt(k, args) = self.view(cur) else {
             return Ok(None);
@@ -1245,10 +1251,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 return Ok(None);
             }
             let row_ty = self.ty.shallow_resolve(self.ty.list_get(args, 0));
-            return match self.view(row_ty) {
-                TyView::Adt(row_k, row_args) => Ok(Some(SoaRowKind::Adt(row_k, row_args))),
-                TyView::Record(schema, fields) => Ok(Some(SoaRowKind::Record(schema, fields))),
-                _ => Ok(None),
+            let row = self.view(row_ty);
+            return if let TyView::Adt(row_k, row_args) = row {
+                Ok(Some(SoaRowKind::Adt(row_k, row_args)))
+            } else if let TyView::Record(schema, fields) = row {
+                Ok(Some(SoaRowKind::Record(schema, fields)))
+            } else {
+                Ok(None)
             };
         }
         if self.reads.attrs(k)?.is_soa() {
@@ -1662,13 +1671,15 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             if let Some(&(_, soa, field, _, _)) = self.soa_col_exprs.iter().rev().find(|&&(id, ..)| id == e) {
                 return Ok(Some(ContainerRef::SoaField { soa, field }));
             }
-            match self.body.expr(e)? {
-                Expr::Paren(inner) | Expr::Ref { operand: inner, .. } | Expr::Unary { op: UnOp::Deref, operand: inner } => {
-                    e = inner;
-                }
-                Expr::Local(p) => return Ok(Some(ContainerRef::Local(p))),
-                _ => return Ok(None),
+            let expr = self.body.expr(e)?;
+            if let Expr::Local(p) = expr {
+                return Ok(Some(ContainerRef::Local(p)));
             }
+            let (Expr::Paren(inner) | Expr::Ref { operand: inner, .. }
+                | Expr::Unary { op: UnOp::Deref, operand: inner }) = expr else {
+                return Ok(None);
+            };
+            e = inner;
         }
         Ok(None)
     }
@@ -1683,20 +1694,20 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             {
                 return Ok(Some((soa, field, field_id, is_mut, None, Some(call_e))));
             }
-            match self.body.expr(e)? {
-                Expr::Paren(inner) | Expr::Ref { operand: inner, .. } | Expr::Unary { op: UnOp::Deref, operand: inner } => {
-                    e = inner;
+            let expr = self.body.expr(e)?;
+            if let Expr::Local(p) = expr {
+                if let Some(&(_, soa, field, field_id, is_mut)) =
+                    self.soa_slice_locals.iter().rev().find(|&&(lp, ..)| lp == p)
+                {
+                    return Ok(Some((soa, field, field_id, is_mut, Some(p), None)));
                 }
-                Expr::Local(p) => {
-                    if let Some(&(_, soa, field, field_id, is_mut)) =
-                        self.soa_slice_locals.iter().rev().find(|&&(lp, ..)| lp == p)
-                    {
-                        return Ok(Some((soa, field, field_id, is_mut, Some(p), None)));
-                    }
-                    return Ok(None);
-                }
-                _ => return Ok(None),
+                return Ok(None);
             }
+            let (Expr::Paren(inner) | Expr::Ref { operand: inner, .. }
+                | Expr::Unary { op: UnOp::Deref, operand: inner }) = expr else {
+                return Ok(None);
+            };
+            e = inner;
         }
         Ok(None)
     }
@@ -1706,10 +1717,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     fn is_trackable_container_ty(&mut self, ty: Ty) -> Result<bool, Stop> {
         let mut cur = self.ty.shallow_resolve(ty);
         for _ in 0..8 {
-            match self.view(cur) {
-                TyView::Ref(_, inner) => cur = self.ty.shallow_resolve(inner),
-                _ => break,
-            }
+            let TyView::Ref(_, inner) = self.view(cur) else { break };
+            cur = self.ty.shallow_resolve(inner);
         }
         Ok(matches!(self.view(cur), TyView::Slice(_) | TyView::Array(..) | TyView::Adt(..)))
     }
@@ -1723,14 +1732,14 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         if !self.soa_locals.iter().any(|&(p, _)| p == soa_pat) {
             self.soa_locals.push((soa_pat, row));
         }
-        if self.soa_len_env.len_of(ContainerRef::Local(soa_pat)).is_none()
-            && let Some((plan, fields)) = self.soa_layout_for_row(row)?
-        {
-            let mut names: Vec<Name, Alloc<'a>> = Vec::with_capacity_in(fields.len(), self.alloc);
-            for &(n, _) in fields.as_slice() {
-                names.push(n);
+        if self.soa_len_env.len_of(ContainerRef::Local(soa_pat)).is_none() {
+            if let Some((plan, fields)) = self.soa_layout_for_row(row)? {
+                let mut names: Vec<Name, Alloc<'a>> = Vec::with_capacity_in(fields.len(), self.alloc);
+                for &(n, _) in fields.as_slice() {
+                    names.push(n);
+                }
+                self.soa_len_env.register_soa_plan(soa_pat, &plan, names.as_slice());
             }
-            self.soa_len_env.register_soa_plan(soa_pat, &plan, names.as_slice());
         }
         Ok(())
     }
@@ -1923,9 +1932,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             let ret_ty = if let Some(range_k) = self.lang(LangItem::Range)? {
                 let args = self.mk_list(&[self.common.usize_])?;
                 self.mk(TyView::Adt(range_k, args))?
-            } else if let Some(soa_pat) = soa_local
-                && let Some(sym) = self.soa_len_env.len_of(ContainerRef::Local(soa_pat))
-            {
+            } else if let Some(sym) = soa_local.and_then(|p| self.soa_len_env.len_of(ContainerRef::Local(p))) {
                 self.intern_len_refined_idx(LenRefinedIdx::uint(blaze_ty::UintTy::Usize, sym))?
             } else {
                 self.common.usize_
@@ -1948,13 +1955,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 break;
             }
         }
-        if matched.is_none()
-            && let Some(base_name) = self.body.mut_method_base(e)
-        {
-            for (idx, &(fname, fty)) in fields.as_slice().iter().enumerate() {
-                if fname == base_name {
-                    matched = Some((idx as u16, fname, fty, true));
-                    break;
+        if matched.is_none() {
+            if let Some(base_name) = self.body.mut_method_base(e) {
+                for (idx, &(fname, fty)) in fields.as_slice().iter().enumerate() {
+                    if fname == base_name {
+                        matched = Some((idx as u16, fname, fty, true));
+                        break;
+                    }
                 }
             }
         }
@@ -2002,15 +2009,14 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// Parses `expr` as `container.len()`, returning its tracked [`ContainerRef`].
     fn parse_len_call(&self, mut e: ExprId) -> Result<Option<ContainerRef>, Stop> {
         for _ in 0..8 {
-            match self.body.expr(e)? {
-                Expr::Paren(inner) => e = inner,
-                Expr::MethodCall { receiver, name, args, .. }
-                    if name == Name::of("len") && args.len == 0 =>
-                {
+            let expr = self.body.expr(e)?;
+            if let Expr::MethodCall { receiver, name, args, .. } = expr {
+                if name == Name::of("len") && args.len == 0 {
                     return self.container_ref_of_expr(receiver);
                 }
-                _ => return Ok(None),
             }
+            let Expr::Paren(inner) = expr else { return Ok(None) };
+            e = inner;
         }
         Ok(None)
     }
@@ -2019,22 +2025,21 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// `(idx_local, container)`.
     fn parse_lt_len_cmp(&self, mut e: ExprId) -> Result<Option<(PatId, ContainerRef)>, Stop> {
         for _ in 0..8 {
-            match self.body.expr(e)? {
-                Expr::Paren(inner) => e = inner,
-                Expr::Binary { op: BinOp::Lt, lhs, rhs } => {
-                    if let (Some(idx), Some(cont)) = (self.local_of_expr(lhs)?, self.parse_len_call(rhs)?) {
-                        return Ok(Some((idx, cont)));
-                    }
-                    return Ok(None);
+            let expr = self.body.expr(e)?;
+            if let Expr::Binary { op: BinOp::Lt, lhs, rhs } = expr {
+                if let (Some(idx), Some(cont)) = (self.local_of_expr(lhs)?, self.parse_len_call(rhs)?) {
+                    return Ok(Some((idx, cont)));
                 }
-                Expr::Binary { op: BinOp::Gt, lhs, rhs } => {
-                    if let (Some(cont), Some(idx)) = (self.parse_len_call(lhs)?, self.local_of_expr(rhs)?) {
-                        return Ok(Some((idx, cont)));
-                    }
-                    return Ok(None);
-                }
-                _ => return Ok(None),
+                return Ok(None);
             }
+            if let Expr::Binary { op: BinOp::Gt, lhs, rhs } = expr {
+                if let (Some(cont), Some(idx)) = (self.parse_len_call(lhs)?, self.local_of_expr(rhs)?) {
+                    return Ok(Some((idx, cont)));
+                }
+                return Ok(None);
+            }
+            let Expr::Paren(inner) = expr else { return Ok(None) };
+            e = inner;
         }
         Ok(None)
     }
@@ -2043,35 +2048,32 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     fn parse_ge_zero_cmp(&self, mut e: ExprId) -> Result<Option<PatId>, Stop> {
         let is_zero_lit = |this: &Self, mut x: ExprId| -> Result<bool, Stop> {
             for _ in 0..8 {
-                match this.body.expr(x)? {
-                    Expr::Paren(inner) => x = inner,
-                    Expr::Lit(Lit::Int(_)) => {
-                        // In `if 0 <= idx`, any non-negative int literal establishes `idx >= 0`;
-                        // negative literals are wrapped in `Expr::Unary { op: UnOp::Neg, .. }`.
-                        return Ok(true);
-                    }
-                    _ => return Ok(false),
+                let expr = this.body.expr(x)?;
+                // A non-negative lower bound establishes idx >= 0. Negation is a unary expression.
+                if matches!(expr, Expr::Lit(Lit::Int(_))) {
+                    return Ok(true);
                 }
+                let Expr::Paren(inner) = expr else { return Ok(false) };
+                x = inner;
             }
             Ok(false)
         };
         for _ in 0..8 {
-            match self.body.expr(e)? {
-                Expr::Paren(inner) => e = inner,
-                Expr::Binary { op: BinOp::Le, lhs, rhs } => {
-                    if is_zero_lit(self, lhs)? {
-                        return self.local_of_expr(rhs);
-                    }
-                    return Ok(None);
+            let expr = self.body.expr(e)?;
+            if let Expr::Binary { op: BinOp::Le, lhs, rhs } = expr {
+                if is_zero_lit(self, lhs)? {
+                    return self.local_of_expr(rhs);
                 }
-                Expr::Binary { op: BinOp::Ge, lhs, rhs } => {
-                    if is_zero_lit(self, rhs)? {
-                        return self.local_of_expr(lhs);
-                    }
-                    return Ok(None);
-                }
-                _ => return Ok(None),
+                return Ok(None);
             }
+            if let Expr::Binary { op: BinOp::Ge, lhs, rhs } = expr {
+                if is_zero_lit(self, rhs)? {
+                    return self.local_of_expr(lhs);
+                }
+                return Ok(None);
+            }
+            let Expr::Paren(inner) = expr else { return Ok(None) };
+            e = inner;
         }
         Ok(None)
     }
@@ -2101,23 +2103,23 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             }
             if let Expr::Binary { op: BinOp::And, lhs, rhs } = self.body.expr(cond)? {
                 // `0 <= idx && idx < c.len()` or `idx < c.len() && 0 <= idx`
-                if let (Some(ge_pat), Some((lt_pat, cont))) = (self.parse_ge_zero_cmp(lhs)?, self.parse_lt_len_cmp(rhs)?)
-                    && ge_pat == lt_pat
-                {
-                    let idx_ty = self.local_ty.get(lt_pat.ix()).copied().unwrap_or(self.common.err);
-                    if let Some(base) = self.idx_int_ty_of(idx_ty) {
-                        let _ = self.soa_len_env.narrow_range_from_zero(lt_pat, base, cont);
+                if let (Some(ge_pat), Some((lt_pat, cont))) = (self.parse_ge_zero_cmp(lhs)?, self.parse_lt_len_cmp(rhs)?) {
+                    if ge_pat == lt_pat {
+                        let idx_ty = self.local_ty.get(lt_pat.ix()).copied().unwrap_or(self.common.err);
+                        if let Some(base) = self.idx_int_ty_of(idx_ty) {
+                            let _ = self.soa_len_env.narrow_range_from_zero(lt_pat, base, cont);
+                        }
+                        continue;
                     }
-                    continue;
                 }
-                if let (Some((lt_pat, cont)), Some(ge_pat)) = (self.parse_lt_len_cmp(lhs)?, self.parse_ge_zero_cmp(rhs)?)
-                    && ge_pat == lt_pat
-                {
-                    let idx_ty = self.local_ty.get(lt_pat.ix()).copied().unwrap_or(self.common.err);
-                    if let Some(base) = self.idx_int_ty_of(idx_ty) {
-                        let _ = self.soa_len_env.narrow_range_from_zero(lt_pat, base, cont);
+                if let (Some((lt_pat, cont)), Some(ge_pat)) = (self.parse_lt_len_cmp(lhs)?, self.parse_ge_zero_cmp(rhs)?) {
+                    if ge_pat == lt_pat {
+                        let idx_ty = self.local_ty.get(lt_pat.ix()).copied().unwrap_or(self.common.err);
+                        if let Some(base) = self.idx_int_ty_of(idx_ty) {
+                            let _ = self.soa_len_env.narrow_range_from_zero(lt_pat, base, cont);
+                        }
+                        continue;
                     }
-                    continue;
                 }
                 stack.push((rhs, depth + 1));
                 stack.push((lhs, depth + 1));
@@ -2146,10 +2148,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
     /// Exits a `for pat in col_root.indices()` loop scope (`rules/control.rs` `expr_loop`).
     pub(crate) fn exit_for_indices_loop(&mut self, loop_expr: ExprId) {
-        if self.body.for_indices_of(loop_expr).is_some()
-            && let Some(scope) = self.soa_loop_scopes.pop()
-        {
-            self.soa_len_env.pop_scope(scope);
+        if self.body.for_indices_of(loop_expr).is_some() {
+            if let Some(scope) = self.soa_loop_scopes.pop() {
+                self.soa_len_env.pop_scope(scope);
+            }
         }
     }
 
@@ -2195,12 +2197,16 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             };
             let mut col_specs: Vec<(&'static str, blaze_ty::Ty), Alloc<'a>> =
                 Vec::new_in(self.alloc);
-            let col_label = if let Some(&(_, row)) =
-                self.soa_locals.iter().rev().find(|&&(p, _)| p == soa_pat)
-                && let Some((_plan, fields)) = self.soa_layout_for_row(row)?
-                && let Some(target_label) = soa_col_label(usize::from(field_id))
-                && fields.len() <= MAX_SOA_COL_LABELS
-            {
+            let layout = if let Some(&(_, row)) = self.soa_locals.iter().rev().find(|&&(p, _)| p == soa_pat) {
+                self.soa_layout_for_row(row)?
+            } else {
+                None
+            };
+            let labeled = layout.and_then(|(_, fields)| {
+                let label = soa_col_label(usize::from(field_id))?;
+                (fields.len() <= MAX_SOA_COL_LABELS).then_some((fields, label))
+            });
+            let col_label = if let Some((fields, target_label)) = labeled {
                 for (i, &(_, fty)) in fields.as_slice().iter().enumerate() {
                     let Some(label) = soa_col_label(i) else {
                         break;
@@ -2260,15 +2266,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let mut peeled = self.ty.shallow_resolve(base_ty);
         let mut is_mut_ref = false;
         for _ in 0..8 {
-            match self.view(peeled) {
-                TyView::Ref(mutbl, inner) => {
-                    if mutbl == Mutbl::Mut {
-                        is_mut_ref = true;
-                    }
-                    peeled = self.ty.shallow_resolve(inner);
-                }
-                _ => break,
-            }
+            let TyView::Ref(mutbl, inner) = self.view(peeled) else { break };
+            is_mut_ref |= mutbl == Mutbl::Mut;
+            peeled = self.ty.shallow_resolve(inner);
         }
         let tracked_sym = target_opt.and_then(|t| self.soa_len_env.len_of(t));
         if matches!(arg, IndexRefinementArg::LenRefined(_)) && tracked_sym.is_none() {
@@ -2301,7 +2301,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 };
                 (AssocRefinement::vec(trait_def, recv_bty, sym_len), out_bty)
             }
-            _ => return Ok(false),
+            TyView::Bool | TyView::Char | TyView::Int(..) | TyView::Uint(..) | TyView::Float(..) | TyView::Str
+            | TyView::Never | TyView::Tuple(..) | TyView::Record(..) | TyView::Union(..) | TyView::Ref(..)
+            | TyView::OutRef(..) | TyView::Ptr(..) | TyView::Pat(..) | TyView::FnDef(..) | TyView::FnPtr(..)
+            | TyView::Closure(..) | TyView::ClosureOf { .. } | TyView::CoroutineOf { .. } | TyView::Future(..)
+            | TyView::Param(..) | TyView::Alias { .. } | TyView::Opaque(..) | TyView::Infer(..) | TyView::Error
+            | TyView::ConstValue { .. } | TyView::ConstParam(..) | TyView::ConstInfer(..) | TyView::Dynamic(..)
+            | TyView::ExTrait(..) | TyView::ExProj { .. } | TyView::ExAuto(..) | TyView::Foreign(..) => return Ok(false),
         };
 
         if let Some(target) = target_opt {
@@ -2366,9 +2372,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 return Ok(());
             }
             // Upgrade the receiver's `soa_stmt_borrows` entry (or push this indexed access).
-            if let Some(call_e) = src_call
-                && let Some(slot) = self.soa_stmt_borrows.iter_mut().find(|&&mut (sp, a)| sp == soa_pat && a.expr == call_e)
-            {
+            let previous = src_call.and_then(|call_e| {
+                self.soa_stmt_borrows.iter_mut().find(|&&mut (sp, a)| sp == soa_pat && a.expr == call_e)
+            });
+            if let Some(slot) = previous {
                 slot.1 = acc;
             } else {
                 self.soa_stmt_borrows.push((soa_pat, acc));
@@ -2381,25 +2388,26 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         // 1. Flow-sensitive local narrowing (`for i in col.indices()`, `if i < v.len()`,
         //    `if 0 <= i && i < v.len()`, or explicit `LenRefinedIdx` local) discharged through
         //    Flux `TraitIndexRefinement` (`discharge_len_refined` / `discharge_soa_column`).
-        if let Some(idx_pat) = idx_local
-            && let Some((refined, origin)) = self.soa_len_env.lookup_idx(idx_pat)
-            && self.try_discharge_flux_index_refinement(
-                e,
-                base_ty,
-                target_opt,
-                soa_col,
-                Some(idx_pat),
-                IndexRefinementArg::LenRefined(refined),
-                origin,
-            )?
-        {
-            return Ok(());
+        if let Some(idx_pat) = idx_local {
+            if let Some((refined, origin)) = self.soa_len_env.lookup_idx(idx_pat) {
+                if self.try_discharge_flux_index_refinement(
+                    e,
+                    base_ty,
+                    target_opt,
+                    soa_col,
+                    Some(idx_pat),
+                    IndexRefinementArg::LenRefined(refined),
+                    origin,
+                )? {
+                    return Ok(());
+                }
+            }
         }
 
         // 2. Direct `LenRefinedIdx` (`TyView::Pat(base, [sym_len])`) expression discharged through
         //    Flux `TraitIndexRefinement`.
-        if let Some(refined) = self.decode_len_refined_idx(idx_ty)
-            && self.try_discharge_flux_index_refinement(
+        if let Some(refined) = self.decode_len_refined_idx(idx_ty) {
+            if self.try_discharge_flux_index_refinement(
                 e,
                 base_ty,
                 target_opt,
@@ -2407,16 +2415,16 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 idx_local,
                 IndexRefinementArg::LenRefined(refined),
                 RefinementOrigin::TraitAssocRefinement,
-            )?
-        {
-            return Ok(());
+            )? {
+                return Ok(());
+            }
         }
 
         // 3. Direct `IntPatTy` (`TyView::Pat(base, [lo_0, hi_0, ...])`) expression discharged
         //    through Flux `TraitIndexRefinement::discharge_int_pat` / `discharge_soa_column_int_pat`
         //    against fixed-array lengths (`[T; N]`) or `SoaLenEnv` `known_min_len` bounds.
-        if let Some(int_pat) = self.decode_int_pat_ty(idx_ty)
-            && self.try_discharge_flux_index_refinement(
+        if let Some(int_pat) = self.decode_int_pat_ty(idx_ty) {
+            if self.try_discharge_flux_index_refinement(
                 e,
                 base_ty,
                 target_opt,
@@ -2424,9 +2432,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 idx_local,
                 IndexRefinementArg::IntPat(&int_pat),
                 RefinementOrigin::TraitAssocRefinement,
-            )?
-        {
-            return Ok(());
+            )? {
+                return Ok(());
+            }
         }
         Ok(())
     }

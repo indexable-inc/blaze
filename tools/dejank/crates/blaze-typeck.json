@@ -1,8 +1,8 @@
 {
   "crate": "blaze-typeck",
   "status": "dirty",
-  "wave": 1,
-  "last_pr": 3875,
+  "wave": 3,
+  "last_pr": 3930,
   "fixed": [
     {
       "pr": 3875,
@@ -20,35 +20,167 @@
         "crates/blaze-typeck/src/suite/mod.rs",
         "crates/blaze-typeck/src/zir.rs"
       ]
+    },
+    {
+      "pr": 3892,
+      "lane": "H25B",
+      "severity": "P0",
+      "summary": "Wave-2 struct privacy, foreign #[non_exhaustive], borrow-AIR, coercion, capture, smartcast, and portable soundness fixes across 45 files",
+      "mechanism": "Enforced struct/tuple-struct field visibility and foreign #[non_exhaustive] across construction/patterns/exhaustiveness (with additive defaulted World::supports_variant_attrs); bounded borrow-AIR walks and completed Copy/drop/loan analysis; fixed coercion unsizing/deref/reification/LUB/wide-cast holes, closure capture mutability/truncation/quadratic merging, smartcast invalidation, portable overlay/schema validation, and region/&out/asm caps.",
+      "files": [
+        "crates/blaze-typeck/src/asm.rs",
+        "crates/blaze-typeck/src/borrow_air/emit.rs",
+        "crates/blaze-typeck/src/borrow_air/facts.rs",
+        "crates/blaze-typeck/src/capture_places.rs",
+        "crates/blaze-typeck/src/checked_record.rs",
+        "crates/blaze-typeck/src/env_fields.rs",
+        "crates/blaze-typeck/src/fixture.rs",
+        "crates/blaze-typeck/src/fixture/pats.rs",
+        "crates/blaze-typeck/src/machine.rs",
+        "crates/blaze-typeck/src/portable.rs",
+        "crates/blaze-typeck/src/rules/adt.rs",
+        "crates/blaze-typeck/src/rules/args_inline.rs",
+        "crates/blaze-typeck/src/rules/call.rs",
+        "crates/blaze-typeck/src/rules/cast.rs",
+        "crates/blaze-typeck/src/rules/closure.rs",
+        "crates/blaze-typeck/src/rules/coerce.rs",
+        "crates/blaze-typeck/src/rules/coerce_lub.rs",
+        "crates/blaze-typeck/src/rules/coerce_nested.rs",
+        "crates/blaze-typeck/src/rules/control.rs",
+        "crates/blaze-typeck/src/rules/coroutine.rs",
+        "crates/blaze-typeck/src/rules/field.rs",
+        "crates/blaze-typeck/src/rules/immovable.rs",
+        "crates/blaze-typeck/src/rules/lit_path.rs",
+        "crates/blaze-typeck/src/rules/match_exhaust.rs",
+        "crates/blaze-typeck/src/rules/mod.rs",
+        "crates/blaze-typeck/src/rules/mut_places.rs",
+        "crates/blaze-typeck/src/rules/out_init.rs",
+        "crates/blaze-typeck/src/rules/pat.rs",
+        "crates/blaze-typeck/src/rules/smartcast.rs",
+        "crates/blaze-typeck/src/rules/unsafety.rs",
+        "crates/blaze-typeck/src/rules/using_regions.rs",
+        "crates/blaze-typeck/src/rules/wildcard_enum_match.rs",
+        "crates/blaze-typeck/src/suite/box_deref_capture.rs",
+        "crates/blaze-typeck/src/suite/checked_record.rs",
+        "crates/blaze-typeck/src/suite/coerce_many_lub.rs",
+        "crates/blaze-typeck/src/suite/dyn_objects.rs",
+        "crates/blaze-typeck/src/suite/field_privacy.rs",
+        "crates/blaze-typeck/src/suite/fn_lub_gates.rs",
+        "crates/blaze-typeck/src/suite/fn_ptr.rs",
+        "crates/blaze-typeck/src/suite/fn_ptr_fn_traits.rs",
+        "crates/blaze-typeck/src/suite/fru_capture.rs",
+        "crates/blaze-typeck/src/suite/pat_editions.rs",
+        "crates/blaze-typeck/src/suite/struct_tail_unsize.rs",
+        "crates/blaze-typeck/src/suite/wildcard_enum_match.rs",
+        "crates/blaze-typeck/src/world.rs"
+      ]
+    },
+    {
+      "pr": 3930,
+      "lane": "H59",
+      "severity": "P1",
+      "summary": "Separate type vs const placeholder/bound slots, preserve HRTB/dyn lifetimes, and finish Wave-3 de-jank across 71 files",
+      "mechanism": "Separated type and const placeholder/bound encodings in infer/terms.rs (CONST_SLOT + anti-aliased INDIRECT slots), preserved canonical sorts, rejected cross-sort unification, checked var_index/binder shifts, and interleaved region bindings into snapshot rollback and solver wakeups; preserved rigid early/late region identities (SCOPED_PARAM), FnPtr bound-var reconstruction, and Dynamic object lifetimes through additive defaulted TypeCtx::rebuild_view/same_region_header and shared impl header/clause region substitutions; cleared escaping probe vars, binder capture, constructor/transmute/layout/range/SoA edge cases, and all remaining let-chains and finite-enum wildcards in scope.",
+      "files": [
+        "crates/blaze-typeck/src/coroutine_id.rs",
+        "crates/blaze-typeck/src/diag/node.rs",
+        "crates/blaze-typeck/src/dyn_compat.rs",
+        "crates/blaze-typeck/src/env_fields.rs",
+        "crates/blaze-typeck/src/fixture.rs",
+        "crates/blaze-typeck/src/ids.rs",
+        "crates/blaze-typeck/src/infer/facts.rs",
+        "crates/blaze-typeck/src/infer/facts/item_bounds.rs",
+        "crates/blaze-typeck/src/infer/mod.rs",
+        "crates/blaze-typeck/src/infer/terms.rs",
+        "crates/blaze-typeck/src/instance.rs",
+        "crates/blaze-typeck/src/machine.rs",
+        "crates/blaze-typeck/src/region_facts.rs",
+        "crates/blaze-typeck/src/regions.rs",
+        "crates/blaze-typeck/src/rules/adt.rs",
+        "crates/blaze-typeck/src/rules/args_inline.rs",
+        "crates/blaze-typeck/src/rules/async_fn.rs",
+        "crates/blaze-typeck/src/rules/builtin_ops.rs",
+        "crates/blaze-typeck/src/rules/c_variadic.rs",
+        "crates/blaze-typeck/src/rules/clippy_lints.rs",
+        "crates/blaze-typeck/src/rules/closure.rs",
+        "crates/blaze-typeck/src/rules/coerce.rs",
+        "crates/blaze-typeck/src/rules/coerce_interior.rs",
+        "crates/blaze-typeck/src/rules/const_check.rs",
+        "crates/blaze-typeck/src/rules/control.rs",
+        "crates/blaze-typeck/src/rules/coroutine.rs",
+        "crates/blaze-typeck/src/rules/do_expr.rs",
+        "crates/blaze-typeck/src/rules/expect_inputs.rs",
+        "crates/blaze-typeck/src/rules/fallback.rs",
+        "crates/blaze-typeck/src/rules/field.rs",
+        "crates/blaze-typeck/src/rules/immovable.rs",
+        "crates/blaze-typeck/src/rules/impl_sig.rs",
+        "crates/blaze-typeck/src/rules/legacy_const.rs",
+        "crates/blaze-typeck/src/rules/lit_path.rs",
+        "crates/blaze-typeck/src/rules/mod.rs",
+        "crates/blaze-typeck/src/rules/mut_places.rs",
+        "crates/blaze-typeck/src/rules/obligation_site.rs",
+        "crates/blaze-typeck/src/rules/op.rs",
+        "crates/blaze-typeck/src/rules/opaque_def.rs",
+        "crates/blaze-typeck/src/rules/out_init.rs",
+        "crates/blaze-typeck/src/rules/pattern_domain.rs",
+        "crates/blaze-typeck/src/rules/pod_check.rs",
+        "crates/blaze-typeck/src/rules/promote.rs",
+        "crates/blaze-typeck/src/rules/pure_inline.rs",
+        "crates/blaze-typeck/src/rules/row_poly.rs",
+        "crates/blaze-typeck/src/rules/rustc_lints.rs",
+        "crates/blaze-typeck/src/rules/self_path.rs",
+        "crates/blaze-typeck/src/rules/soa_bounds.rs",
+        "crates/blaze-typeck/src/rules/suggest.rs",
+        "crates/blaze-typeck/src/rules/tail_call.rs",
+        "crates/blaze-typeck/src/rules/uniformity.rs",
+        "crates/blaze-typeck/src/rules/unsafety.rs",
+        "crates/blaze-typeck/src/rules/using_regions.rs",
+        "crates/blaze-typeck/src/rules/verified_by.rs",
+        "crates/blaze-typeck/src/rules/view_types.rs",
+        "crates/blaze-typeck/src/rules/wave2_lints.rs",
+        "crates/blaze-typeck/src/rules/writeback.rs",
+        "crates/blaze-typeck/src/rules/writeback/selected_rows.rs",
+        "crates/blaze-typeck/src/specialize.rs",
+        "crates/blaze-typeck/src/stalled.rs",
+        "crates/blaze-typeck/src/suite/await_impl.rs",
+        "crates/blaze-typeck/src/suite/blanket_beside_own_impl.rs",
+        "crates/blaze-typeck/src/suite/checked_record_props.rs",
+        "crates/blaze-typeck/src/suite/closure_identity.rs",
+        "crates/blaze-typeck/src/suite/dyn_objects.rs",
+        "crates/blaze-typeck/src/suite/mod.rs",
+        "crates/blaze-typeck/src/tests.rs",
+        "crates/blaze-typeck/src/ty.rs",
+        "crates/blaze-typeck/src/typed_body/mod.rs",
+        "crates/blaze-typeck/src/world.rs",
+        "crates/blaze-typeck/src/zir.rs"
+      ]
     }
   ],
   "open": [
     {
       "severity": "P1",
-      "summary": "Wave-2 blaze-typeck de-jank audit (H25B)",
-      "files": [
-        "crates/blaze-typeck/src/"
-      ],
-      "blocked_by": null
-    },
-    {
-      "severity": "P1",
       "summary": "Extract blaze-air (2,744 LOC) and blaze-regex-dfa (2,459 LOC) out of blaze-typeck",
       "files": [
-        "crates/blaze-typeck/src/"
+        "crates/blaze-typeck/src/air.rs",
+        "crates/blaze-typeck/src/regex_dfa.rs"
       ],
-      "blocked_by": "H14"
+      "blocked_by": "sub-crate extraction lane"
     }
   ],
   "placement": {
     "optimal": false,
     "split_candidates": [
-      "blaze-air",
-      "blaze-regex-dfa"
+      "crates/blaze-air (2,744 LOC)",
+      "crates/blaze-regex-dfa (2,459 LOC)"
     ],
-    "notes": "blaze-air (2,744 LOC) and blaze-regex-dfa (2,459 LOC) are queued for extraction once H13 (#3879, merged) and H14 merge; extracting blaze-air also severs blaze-effects -> blaze-typeck dependency."
+    "notes": "Zero in-crate P0/P1 findings remain in blaze-typeck (excluding air.rs and regex_dfa.rs, which are reserved for imminent sub-crate extraction; extracting crates/blaze-air also severs the blaze-effects -> blaze-typeck dependency). Status stays dirty solely because placement.optimal is false until extraction lands."
   },
   "conclusions": [
-    "Specialization, try_impl regions, TraitRow digest, collect_type_regions, and soa_field_layout P0s were closed in H4 (#3875)."
+    "Specialization, try_impl regions, TraitRow digest, collect_type_regions, and soa_field_layout P0s were closed in H4 (#3875).",
+    "Wave-2 struct privacy, foreign #[non_exhaustive], borrow-AIR, coercion, capture, smartcast, and portable soundness bugs across 45 files were closed in H25B (#3892).",
+    "Wave-3 type/const placeholder separation, HRTB/dyn lifetime preservation, and final in-crate de-jank sweep across 71 files were closed in H59 (#3930); ZERO in-crate P0/P1 findings remain outside the pending air.rs / regex_dfa.rs extractions.",
+    "Downstream blaze-ladder note #1: crates/blaze-ladder/src/front2/heads.rs:7396 and crates/blaze-ladder/src/world_items.rs:1451 still omit variant-level #[non_exhaustive] attributes.",
+    "Downstream blaze-ladder note #2: crates/blaze-ladder/src/world_items.rs:943 still performs a linear field scan for visibility checks.",
+    "Cross-crate blaze-solve follow-up: full support for opening const-bound slots in blaze-solve/src/fold.rs, portable ReParam instantiation, explicit unused FnPtr binder counts in canonical forms, and existential lifetime arguments requires edits in blaze-solve."
   ]
 }

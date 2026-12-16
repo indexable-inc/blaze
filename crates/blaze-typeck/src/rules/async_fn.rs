@@ -138,7 +138,13 @@ pub(crate) fn superset_record<'w, W: World>(
                 return Err(CheckError::Malformed(crate::error::Malformed::FutureOutsideOwner { block, reader: None }).into());
             }
             PNode::FnDef(..) | PNode::FnPtr(..) | PNode::Dynamic(_) if !importing => continue,
-            _ => {}
+            PNode::Bool | PNode::Char | PNode::Int(..) | PNode::Uint(..) | PNode::Float(..) | PNode::Str
+            | PNode::Never | PNode::Tuple(..) | PNode::Record(..) | PNode::Union(..) | PNode::Ref(..)
+            | PNode::OutRef(..) | PNode::Ptr(..) | PNode::Array(..) | PNode::Slice(..) | PNode::Pat(..)
+            | PNode::Adt(..) | PNode::FnDef(..) | PNode::FnPtr(..) | PNode::Future(..) | PNode::Param(..)
+            | PNode::Alias { .. } | PNode::Opaque(..) | PNode::Infer | PNode::Error | PNode::ConstValue { .. }
+            | PNode::ConstParam(..) | PNode::Dynamic(..) | PNode::ExTrait(..) | PNode::ExProj { .. }
+            | PNode::ExAuto(..) | PNode::Foreign(..) => {}
         }
         kids.clear();
         table.children_of(node, &mut kids)?;
@@ -223,7 +229,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             unresolved = Some((item, required));
                         }
                     }
-                    _ => {}
+                    TyView::Bool | TyView::Char | TyView::Int(..) | TyView::Uint(..) | TyView::Float(..)
+                    | TyView::Str | TyView::Never | TyView::Record(..) | TyView::Union(..) | TyView::OutRef(..)
+                    | TyView::Ptr(..) | TyView::Pat(..) | TyView::FnDef(..) | TyView::FnPtr(..) | TyView::Param(..)
+                    | TyView::Infer(..) | TyView::Error | TyView::ConstValue { .. } | TyView::ConstParam(..)
+                    | TyView::ConstInfer(..) | TyView::Dynamic(..) | TyView::ExTrait(..) | TyView::ExProj { .. }
+                    | TyView::ExAuto(..) | TyView::Foreign(..) => {}
                 }
             }
             Ok(CheckError::OpaqueAutoUndecided { opaque, trait_, at: range, constituent: unresolved })
@@ -242,11 +253,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// Whether the closure or async block `e` is written `move`: every place it names is then
     /// captured by value.
     pub(crate) fn captures_by_move(&self, e: ExprId) -> Result<bool, Stop> {
-        Ok(match self.body.expr(e)? {
-            Expr::Closure { is_move, .. } => is_move,
-            Expr::AsyncBlock { capture, .. } => capture == Capture::Move,
-            _ => false,
-        })
+        let expr = self.body.expr(e)?;
+        Ok(matches!(expr, Expr::Closure { is_move: true, .. } | Expr::AsyncBlock { capture: Capture::Move, .. }))
     }
 
     /// Record what the future holds before its first poll. Capture analysis has
@@ -290,12 +298,14 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 self.futures[i].interior = self.fresh()?;
                 // Discarding the result of a sole await adds no suspended state.
                 // Let the ordinary forwarding proof inspect its operand in either form.
-                if let Expr::Block { stmts, tail: None, .. } = self.body.expr(f.body)?
-                    && let &[stmt] = self.body.stmt_list(stmts)?
-                    && let crate::body::Stmt::Expr { expr, .. } = self.body.stmt(stmt)?
-                    && matches!(self.body.expr(expr)?, Expr::Await(_))
-                {
-                    self.futures[i].body = expr;
+                if let Expr::Block { stmts, tail: None, .. } = self.body.expr(f.body)? {
+                    if let &[stmt] = self.body.stmt_list(stmts)? {
+                        if let crate::body::Stmt::Expr { expr, .. } = self.body.stmt(stmt)? {
+                            if matches!(self.body.expr(expr)?, Expr::Await(_)) {
+                                self.futures[i].body = expr;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -361,11 +371,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         {
             return Ok(Witness::Fixed);
         }
-        if let TyView::Future(e, _, _) = self.view(this)
-            && (self.lang(LangItem::Send)? == Some(trait_) || self.lang(LangItem::Sync)? == Some(trait_))
-            && self.initial_state_fails(e, trait_)?
-        {
-            return Ok(Witness::FailedCapture);
+        if let TyView::Future(e, _, _) = self.view(this) {
+            if (self.lang(LangItem::Send)? == Some(trait_) || self.lang(LangItem::Sync)? == Some(trait_))
+                && self.initial_state_fails(e, trait_)?
+            {
+                return Ok(Witness::FailedCapture);
+            }
         }
         let witness = self.witness_source(this)?;
         if witness == Witness::External && !self.reaches_future(this)? {
@@ -395,10 +406,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     }
 
     pub(super) fn closure_witness(&self, view: TyView) -> Option<(Ty, Option<Ty>)> {
-        match view {
-            TyView::Closure(e, sig) => Some((sig, self.closure_kinds.iter().find(|r| r.0 == e).and_then(|r| r.2))),
-            TyView::ClosureOf { sig, upvars, .. } => Some((sig, upvars)),
-            _ => None,
+        if let TyView::Closure(e, sig) = view {
+            Some((sig, self.closure_kinds.iter().find(|r| r.0 == e).and_then(|r| r.2)))
+        } else if let TyView::ClosureOf { sig, upvars, .. } = view {
+            Some((sig, upvars))
+        } else {
+            None
         }
     }
 
@@ -432,11 +445,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 }
                 // Buffered<Map<_, F>> also stores F::Output. Replaying the
                 // entire failed ADT goal determines whether this future mattered.
-                if may_project && let TyView::FnPtr(io, _) = self.view(sig) {
-                    let last = self.ty.list_len(io).checked_sub(1).ok_or(CheckError::Malformed(
-                        crate::error::Malformed::Unreadable { node: sig.0, what: crate::error::Unreadable::ClosureArgs },
-                    ))?;
-                    work.push((self.ty.list_get(io, last), false));
+                if may_project {
+                    if let TyView::FnPtr(io, _) = self.view(sig) {
+                        let last = self.ty.list_len(io).checked_sub(1).ok_or(CheckError::Malformed(
+                            crate::error::Malformed::Unreadable { node: sig.0, what: crate::error::Unreadable::ClosureArgs },
+                        ))?;
+                        work.push((self.ty.list_get(io, last), false));
+                    }
                 }
                 continue;
             }
@@ -474,7 +489,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 witness = Witness::ForeignSuperset(owner, ordinal);
                             }
                         }
-                        _ => work.push((interior, false)),
+                        Some(_) | None => work.push((interior, false)),
                     }
                     continue;
                 }
@@ -488,7 +503,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     // Only stored values determine the coroutine's auto traits.
                     continue;
                 }
-                _ => {}
+                TyView::Bool | TyView::Char | TyView::Int(..) | TyView::Uint(..) | TyView::Float(..) | TyView::Str
+                | TyView::Never | TyView::Tuple(..) | TyView::Record(..) | TyView::Union(..) | TyView::Ref(..)
+                | TyView::OutRef(..) | TyView::Ptr(..) | TyView::Array(..) | TyView::Slice(..) | TyView::Pat(..)
+                | TyView::Adt(..) | TyView::Closure(..) | TyView::ClosureOf { .. } | TyView::Param(..)
+                | TyView::Alias { .. } | TyView::Infer(..) | TyView::Error | TyView::ConstValue { .. }
+                | TyView::ConstParam(..) | TyView::ConstInfer(..) | TyView::ExTrait(..) | TyView::ExProj { .. }
+                | TyView::ExAuto(..) | TyView::Foreign(..) => {}
             }
             children.clear();
             self.ty_children(view, &mut children);

@@ -133,7 +133,7 @@ fn sig_from_causes(inputs: Cause, output: Option<Cause>) -> SigFrom {
             nth,
             output: match output {
                 Some(Cause::Clause { expr: at, nth: k }) if at == expr && k != u32::MAX => Some(k),
-                _ => None,
+                Some(_) | None => None,
             },
             output_trait: None,
         },
@@ -603,7 +603,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                         Some(prev) if prev.inputs == inputs && kind < prev.kind => {
                                             found_fn = Some(cand);
                                         }
-                                        _ => {}
+                                        Some(_) => {}
                                     }
                                 }
                             }
@@ -747,7 +747,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         if let Some((inputs, kind)) = from_principal {
             let out = match from_proj {
                 Some((proj_in, proj_out)) if self.args_can_eq(proj_in, inputs)? => Some(proj_out),
-                _ => None,
+                Some(_) | None => None,
             };
             return Ok(Some(Expected { inputs, output: out, from: SigFrom::Object, kind: Some(kind) }));
         }
@@ -765,7 +765,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     Some(o) => (Some(o.ty), Some(o)),
                     None => match from_proj {
                         Some((proj_in, proj_out)) if self.args_can_eq(proj_in, sfn.inputs)? => (Some(proj_out), None),
-                        _ => (None, None),
+                        Some(_) | None => (None, None),
                     },
                 };
                 let from = self.supertrait_sig_from(sfn, out_prov, fn_once, output_name, SigFrom::Object)?;
@@ -888,7 +888,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         for i in 0..pats.len() {
             let exp = match expected {
                 Some((l, _)) if arity_ok => Some(self.ty.list_get(l, i as u32)),
-                _ => None,
+                Some(_) | None => None,
             };
             let t = match (written.get(i).copied().flatten(), exp) {
                 (Some(w), Some(x)) => {

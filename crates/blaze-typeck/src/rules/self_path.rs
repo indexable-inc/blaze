@@ -72,13 +72,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             self.diag(DiagCode::UnresolvedPath, at, About::path(self_name));
             return Ok(None);
         };
-        match self.view(self_ty) {
-            TyView::Adt(k, args) if k == adt => Ok(Some(args)),
-            _ => {
-                self.diag(DiagCode::UnresolvedPath, at, About::found_maybe_named(self_ty, self_name));
-                Ok(None)
+        if let TyView::Adt(k, args) = self.view(self_ty) {
+            if k == adt {
+                return Ok(Some(args));
             }
         }
+        self.diag(DiagCode::UnresolvedPath, at, About::found_maybe_named(self_ty, self_name));
+        Ok(None)
     }
 
     /// The type `P::Assoc` (or `P::Assoc::<A..>`) of the value path `P::Assoc::name` at `at`:
@@ -150,7 +150,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 self.diag(DiagCode::NoAssocTy, at, About::found_maybe_named(self_ty, name));
                 return Ok(None);
             }
-            _ => {
+            (_, Some(_)) => {
                 self.diag(DiagCode::AmbiguousAssocTyInBounds, at, About::found_maybe_named(self_ty, name));
                 return Ok(None);
             }
@@ -159,7 +159,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             Some((o, args)) if o == tr => args,
             // A bound's trait, or a supertrait of the impl's: its arguments after `Self` are
             // the solver's to find from the bound that holds.
-            _ => {
+            Some(_) | None => {
                 let rest = self.fresh_generic_args(tr, 1, generics.saturating_sub(1))?;
                 let self_list = self.mk_list(&[self_ty])?;
                 self.concat(self_list, rest)?
@@ -177,9 +177,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 let args = self.explicit_args(at, Some(assoc), decl_item, generics, own_len)?;
                 self.concat(trait_args, args)?
             }
-        } else if let Some(g) = self.reads.assoc_generics(tr, assoc.name)?
-            && g.own > 0
-        {
+        } else if let Some(g) = self.reads.assoc_generics(tr, assoc.name)?.filter(|g| g.own > 0) {
             let args = self.fresh_generic_args(decl_item, generics, g.own)?;
             self.concat(trait_args, args)?
         } else {

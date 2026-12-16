@@ -226,17 +226,14 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             },
         );
         for &e in call_ids.iter() {
-            match body.exprs[e.ix()] {
-                Expr::Call { args: list, .. } | Expr::MethodCall { args: list, .. } => {
-                    for &a in body.expr_list(list)? {
-                        let a = self.unparen(a)?;
-                        if let Some(slot) = is_arg.get_mut(a.ix()) {
-                            *slot = true;
-                        }
-                        args.push(a);
+            if let Expr::Call { args: list, .. } | Expr::MethodCall { args: list, .. } = body.exprs[e.ix()] {
+                for &a in body.expr_list(list)? {
+                    let a = self.unparen(a)?;
+                    if let Some(slot) = is_arg.get_mut(a.ix()) {
+                        *slot = true;
                     }
+                    args.push(a);
                 }
-                _ => {}
             }
         }
         for &e in self.expr_buckets.of(ExprArchetype::Closure) {

@@ -59,10 +59,11 @@ impl crate::columns::Checked<'_> {
             let PNode::FnPtr(io, _) = types.node(sig)? else { return Err(refused) };
             *types.list(io)?.last().ok_or(refused)?
         };
-        match types.node(ty)? {
-            PNode::Future(block, output, interior) if block == e => Ok(Some((ordinal, output, interior))),
-            _ => Err(refused),
+        let PNode::Future(block, output, interior) = types.node(ty)? else { return Err(refused) };
+        if block != e {
+            return Err(refused);
         }
+        Ok(Some((ordinal, output, interior)))
     }
 }
 
@@ -87,9 +88,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 }
             };
             #[cfg(test)]
-            let fut_out = match self.plant {
-                crate::machine::Plant::AsyncOutputFromFirst => self.fresh()?,
-                _ => output,
+            let fut_out = if self.plant == crate::machine::Plant::AsyncOutputFromFirst {
+                self.fresh()?
+            } else {
+                output
             };
             #[cfg(not(test))]
             let fut_out = output;
@@ -106,11 +108,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         self.async_sites.pop();
         let actual = self.coerce_many_complete(f.a)?;
         #[cfg(test)]
-        if self.plant == crate::machine::Plant::AsyncOutputFromFirst
-            && let TyView::Future(_, planted, _) = self.view(f.t)
-            && let Some(first) = self.first_stmt_ty(body)?
-        {
-            self.unify(planted, first)?;
+        if self.plant == crate::machine::Plant::AsyncOutputFromFirst {
+            if let TyView::Future(_, planted, _) = self.view(f.t) {
+                if let Some(first) = self.first_stmt_ty(body)? {
+                    self.unify(planted, first)?;
+                }
+            }
         }
         if !self.is_never(actual) && !self.is_err(actual) {
             self.demand_eq(At::Expr(body), f.u, actual)?;
@@ -128,13 +131,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let Some(future) = self.lang(LangItem::Future)? else { return Ok(None) };
         for i in 0..self.ty.list_len(bounds) {
             let predicate = self.ty.list_get(bounds, i);
-            if let TyView::ExProj { trait_, name, args_term } = self.view(predicate)
-                && trait_ == future && name == Name::of("Output")
-            {
-                if self.ty.list_len(args_term) != 1 {
-                    return Err(CheckError::Malformed(crate::error::Malformed::ObjectPreds { node: predicate.0 }).into());
+            if let TyView::ExProj { trait_, name, args_term } = self.view(predicate) {
+                if trait_ == future && name == Name::of("Output") {
+                    if self.ty.list_len(args_term) != 1 {
+                        return Err(CheckError::Malformed(crate::error::Malformed::ObjectPreds { node: predicate.0 }).into());
+                    }
+                    return Ok(Some(self.ty.list_get(args_term, 0)));
                 }
-                return Ok(Some(self.ty.list_get(args_term, 0)));
             }
         }
         Ok(None)
@@ -160,7 +163,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         Ok(match self.body.stmt(s)? {
             Stmt::Expr { expr, .. } => Some(self.expr_ty[expr.ix()]),
             Stmt::Let { init: Some(i), .. } => Some(self.expr_ty[i.ix()]),
-            _ => None,
+            Stmt::Let { init: None, .. } | Stmt::Item => None,
         })
     }
 
@@ -192,14 +195,14 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     held.push(self.ty.list_get(fields, i));
                 }
             }
-            if future.witness == crate::CoroutineWitness::NeedsSavedLocals
-                && let Some(pending) = self.forwarded_await(expr, body)?
-            {
-                held.push(pending);
-                let state = self.witness_tuple(&mut held)?;
-                self.demand_eq(At::Expr(expr), interior, state)?;
-                self.futures[fi].witness = crate::CoroutineWitness::Complete;
-                continue;
+            if future.witness == crate::CoroutineWitness::NeedsSavedLocals {
+                if let Some(pending) = self.forwarded_await(expr, body)? {
+                    held.push(pending);
+                    let state = self.witness_tuple(&mut held)?;
+                    self.demand_eq(At::Expr(expr), interior, state)?;
+                    self.futures[fi].witness = crate::CoroutineWitness::Complete;
+                    continue;
+                }
             }
             seen_expr.clear();
             seen_expr.resize(self.body.exprs.len(), false);
@@ -315,22 +318,42 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             }
                             self.body.expr_list(args)?
                         }
-                        _ => return Ok(None),
+                        Expr::Missing | Expr::Lit(..) | Expr::Path(..) | Expr::Paren(..) | Expr::Block { .. }
+                        | Expr::If { .. } | Expr::Let { .. } | Expr::Match { .. } | Expr::Loop { .. }
+                        | Expr::Break { .. } | Expr::Continue { .. } | Expr::Return { .. } | Expr::Become { .. }
+                        | Expr::MethodCall { .. } | Expr::Field { .. } | Expr::TupleField { .. }
+                        | Expr::Unary { .. } | Expr::Binary { .. } | Expr::Assign { .. } | Expr::AssignOp { .. }
+                        | Expr::Ref { .. } | Expr::Cast { .. } | Expr::Tuple { .. } | Expr::Array { .. }
+                        | Expr::Repeat { .. } | Expr::Struct { .. } | Expr::Record { .. } | Expr::Index { .. }
+                        | Expr::Closure { .. } | Expr::FormatArgs { .. } | Expr::Await(..) | Expr::Do(..)
+                        | Expr::Defer(..) | Expr::Underscore | Expr::OffsetOf { .. } | Expr::RawRef { .. }
+                        | Expr::OutRef { .. } | Expr::ConstBlock { .. } | Expr::Asm { .. } => return Ok(None),
                     };
                     for &arg in args {
                         if self.adjust.has(arg) {
                             return Ok(None);
                         }
-                        match self.body.expr(arg)? {
-                            Expr::Local(_) | Expr::Lit(_) | Expr::Path(_) => {}
-                            Expr::Ref { operand, .. }
-                                if matches!(self.body.expr(operand)?, Expr::Local(_)) && !self.adjust.has(operand) => {}
-                            _ => return Ok(None),
+                        let expr = self.body.expr(arg)?;
+                        if let Expr::Ref { operand, .. } = expr {
+                            if !matches!(self.body.expr(operand)?, Expr::Local(_)) || self.adjust.has(operand) {
+                                return Ok(None);
+                            }
+                        } else if !matches!(expr, Expr::Local(_) | Expr::Lit(_) | Expr::Path(_)) {
+                            return Ok(None);
                         }
                     }
                     return Ok(self.awaited.iter().find_map(|&(e, ty)| (e == at).then_some(ty)));
                 }
-                _ => return Ok(None),
+                Expr::Missing | Expr::Lit(..) | Expr::Local(..) | Expr::Path(..) | Expr::Block { .. }
+                | Expr::If { .. } | Expr::Let { .. } | Expr::Match { .. } | Expr::Loop { .. } | Expr::Break { .. }
+                | Expr::Continue { .. } | Expr::Return { .. } | Expr::Become { .. } | Expr::Call { .. }
+                | Expr::MethodCall { .. } | Expr::Field { .. } | Expr::TupleField { .. } | Expr::Unary { .. }
+                | Expr::Binary { .. } | Expr::Assign { .. } | Expr::AssignOp { .. } | Expr::Ref { .. }
+                | Expr::Cast { .. } | Expr::Tuple { .. } | Expr::Array { .. } | Expr::Repeat { .. }
+                | Expr::Struct { .. } | Expr::Record { .. } | Expr::Index { .. } | Expr::Closure { .. }
+                | Expr::FormatArgs { .. } | Expr::Do(..) | Expr::Defer(..) | Expr::AsyncBlock { .. }
+                | Expr::Underscore | Expr::OffsetOf { .. } | Expr::RawRef { .. } | Expr::OutRef { .. }
+                | Expr::ConstBlock { .. } | Expr::Asm { .. } => return Ok(None),
             }
         }
         Err(CheckError::Limit(Limit::Steps).into())
@@ -370,10 +393,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         if !rows.is_empty() {
             whole.clear();
             for &(p, mode) in inherited {
-                if let Ok(i) = self.captures[rows.clone()].binary_search_by_key(&p, |&(_, pat, _)| pat)
-                    && self.captures[rows.start + i].2 == mode
-                {
-                    whole.insert(p);
+                if let Ok(i) = self.captures[rows.clone()].binary_search_by_key(&p, |&(_, pat, _)| pat) {
+                    if self.captures[rows.start + i].2 == mode {
+                        whole.insert(p);
+                    }
                 }
             }
             self.mark_whole_capture(capture, rows, body, None, whole)?;
@@ -391,12 +414,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 continue;
             }
             let node = self.body.expr(e)?;
-            match node {
-                Expr::Await(_) | Expr::Do(_) => suspends = true,
-                Expr::Missing => return Ok(None),
+            if matches!(node, Expr::Await(_) | Expr::Do(_)) {
+                suspends = true;
+            } else if matches!(node, Expr::Missing) {
+                return Ok(None);
+            } else if matches!(node, Expr::AsyncBlock { .. } | Expr::Closure { .. } | Expr::ConstBlock { .. }) {
                 // Creating a nested coroutine or closure does not poll or call it.
-                Expr::AsyncBlock { .. } | Expr::Closure { .. } | Expr::ConstBlock { .. } => continue,
-                _ => {}
+                continue;
             }
             if needs_places {
                 if let Expr::Block { stmts, .. } = node {
@@ -413,7 +437,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             {
                                 self.mark_whole_capture(capture, rows, init, None, whole)?;
                             }
-                            _ => {}
+                            Stmt::Let { .. } | Stmt::Item => {}
                         }
                     }
                 }
@@ -473,7 +497,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     | Expr::Become { ref value }
                     | Expr::Await(ref value)
                     | Expr::Do(ref value) => core::slice::from_ref(value),
-                    _ => &[],
+                    Expr::Missing | Expr::Lit(..) | Expr::Local(..) | Expr::Path(..) | Expr::Paren(..)
+                    | Expr::Block { .. } | Expr::Let { .. } | Expr::Match { .. } | Expr::Loop { .. }
+                    | Expr::Break { .. } | Expr::Continue { .. } | Expr::Return { .. } | Expr::Field { .. }
+                    | Expr::TupleField { .. } | Expr::Unary { .. } | Expr::Cast { .. } | Expr::Repeat { .. }
+                    | Expr::Index { .. } | Expr::Closure { .. } | Expr::Defer(..) | Expr::AsyncBlock { .. }
+                    | Expr::Underscore | Expr::OffsetOf { .. } | Expr::RawRef { .. } | Expr::OutRef { .. }
+                    | Expr::ConstBlock { .. } | Expr::Asm { .. } => &[],
                 };
                 for &value in values {
                     self.mark_whole_capture(capture, rows, value, None, whole)?;
@@ -504,15 +534,18 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             // The use may be written through parentheses or explicit dereferences.
             // A field reached without dereferencing its base can be disjoint.
             for _ in 0..=self.body.exprs.len() {
-                place = match self.body.expr(place)? {
-                    Expr::Paren(inner) | Expr::Unary { op: crate::body::UnOp::Deref, operand: inner } => inner,
-                    Expr::Field { base, .. } | Expr::TupleField { base, .. }
-                        if {
-                            let kinds = self.adjust.column::<1>();
-                            self.adjust.rows_rev(base).any(|i| matches!(kinds[i], crate::columns::AdjustKind::Deref { .. }))
-                        } => base,
-                    _ => break,
-                };
+                let expr = self.body.expr(place)?;
+                if let Expr::Paren(inner) | Expr::Unary { op: crate::body::UnOp::Deref, operand: inner } = expr {
+                    place = inner;
+                } else if let Expr::Field { base, .. } | Expr::TupleField { base, .. } = expr {
+                    let kinds = self.adjust.column::<1>();
+                    if !self.adjust.rows_rev(base).any(|i| matches!(kinds[i], crate::columns::AdjustKind::Deref { .. })) {
+                        break;
+                    }
+                    place = base;
+                } else {
+                    break;
+                }
             }
         }
         let Expr::Local(p) = self.body.expr(place)? else { return Ok(()) };
@@ -538,11 +571,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         };
         if is_deref_borrow && borrow.is_none() {
             let ty = self.ty.shallow_resolve(self.local_ty[p.ix()]);
-            if let TyView::Adt(adt, _) = self.view(ty)
-                && self.lang(LangItem::OwnedBox)? != Some(adt)
-                && self.captures[rows.start + i].2 == CaptureKind::ByRef
-            {
-                whole.insert(p);
+            if let TyView::Adt(adt, _) = self.view(ty) {
+                if self.lang(LangItem::OwnedBox)? != Some(adt) && self.captures[rows.start + i].2 == CaptureKind::ByRef {
+                    whole.insert(p);
+                }
             }
             return Ok(());
         }
@@ -551,11 +583,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             let adjustment = kinds[idx];
             // Borrowing the unprojected receiver still uses the entire binding. An
             // autoderef, unsizing, or other coercion needs the adjusted place instead.
-            match adjustment {
-                crate::columns::AdjustKind::Borrow { mutbl, raw: false, .. }
-                    if borrow.is_none() || borrow == Some(mutbl) => borrow = Some(mutbl),
-                _ => return Ok(()),
+            let crate::columns::AdjustKind::Borrow { mutbl, raw: false, .. } = adjustment else { return Ok(()) };
+            if borrow.is_some() && borrow != Some(mutbl) {
+                return Ok(());
             }
+            borrow = Some(mutbl);
         }
         let mode = match (capture, borrow) {
             (Capture::Move, _) => CaptureKind::ByValue,

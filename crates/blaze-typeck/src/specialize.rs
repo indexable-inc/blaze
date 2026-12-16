@@ -19,12 +19,10 @@
 //! (a program whose specializing impl overrides a non-`default` item is refused there), not the
 //! instance's.
 
-use blaze_own::{Alloc, Vec};
-
 use crate::error::CheckError;
 use crate::ids::ItemKey;
 use crate::infer::InferCtxIn;
-use crate::instance::{ClauseRole, NoClosures, ResolveError, import, import_list, register_impl_clauses, unify_header};
+use crate::instance::{ClauseRole, NoClosures, ResolveError, header_args, import, import_list, register_impl_clauses, unify_header};
 use crate::portable::PTys;
 use crate::ty::{FulfillErrorKind, Goal, Ty, TypeCtx};
 use crate::world::{ImplHeader, PClause, Question, Reads, World};
@@ -92,20 +90,15 @@ fn specializes_in<W: World>(
 ) -> Result<bool, ResolveError> {
     // A's trait reference, self first, imported with an empty substitution: its parameters
     // stay rigid `Param(i)` (and `ConstParam(i)`), as in A's own definition check.
-    let rest = ha.types.list(ha.trait_args.list())?;
-    let mut a_args: Vec<Ty, Alloc<'_>> = Vec::with_capacity_in(rest.len() + 1, cx.alloc());
-    a_args.push(import(cx, &mut NoClosures, ha.types, ha.self_ty, &[], 0)?);
-    for &p in rest {
-        a_args.push(import(cx, &mut NoClosures, ha.types, p, &[], 0)?);
-    }
+    let a_args = header_args(cx, ha, &[], None)?;
     let a_ref = cx.mk_list(&a_args)?;
     // A's where-clauses (its implied sizedness included) are the param env.
     let wa = reads.predicates(a)?;
     register_impl_clauses(cx, a, &wa, ClauseRole::Assume)?;
     // B's header, its parameters fresh variables by kind, against A's trait reference.
-    let Some(fresh) = unify_header(cx, hb, a_ref)? else { return Ok(false) };
+    let Some((fresh, mut params)) = unify_header(cx, hb, a_ref)? else { return Ok(false) };
     let wb = reads.predicates(b)?;
-    register_impl_clauses(cx, b, &wb, ClauseRole::Prove(&fresh))?;
+    register_impl_clauses(cx, b, &wb, ClauseRole::Prove(&fresh, &mut params))?;
     impl_clauses_hold(cx, reads, b)
 }
 

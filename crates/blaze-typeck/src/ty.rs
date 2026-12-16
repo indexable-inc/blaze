@@ -84,7 +84,8 @@ pub enum TyView {
     Pat(Ty, TyList),
     Adt(ItemKey, TyList),
     FnDef(ItemKey, TyList),
-    /// Inputs, then the output last; its ABI and safety.
+    /// Inputs followed by output, with ABI and safety. Keep the original
+    /// list handle or use TypeCtx::rebuild_view to preserve its binder.
     FnPtr(TyList, FnPtrHeader),
     /// A closure of this body and its signature (a `FnPtr`).
     Closure(ExprId, Ty),
@@ -119,8 +120,8 @@ pub enum TyView {
     ConstParam(u32),
     /// A const variable (`kind` is `VarKind::Const`).
     ConstInfer(Var),
-    /// A trait object: `PNode::Dynamic`'s view, its predicates in that one order (made by
-    /// `TypeCtx::mk` from a `PNode::Dynamic`, never reordered here).
+    /// Trait object predicates in portable order. The list handle also
+    /// identifies the object lifetime when supplied by a region column.
     Dynamic(TyList),
     /// The predicate rows of a `Dynamic` (`PNode::ExTrait`, `ExProj`, `ExAuto`): not types.
     ExTrait(ItemKey, TyList),
@@ -222,6 +223,16 @@ pub trait TypeCtx {
 
     /// The interned type of `v`.
     fn mk(&mut self, v: TyView) -> Result<Ty, CheckError>;
+    /// Rebuild after replacing children, retaining any region metadata held
+    /// outside the public view.
+    fn rebuild_view(&mut self, _original: Ty, view: TyView) -> Result<Ty, CheckError> {
+        self.mk(view)
+    }
+    /// Structural retries must compare any lifetime information omitted by
+    /// the view. Contexts representing the entire header in TyView have none.
+    fn same_region_header(&self, _a: Ty, _b: Ty) -> bool {
+        true
+    }
     /// The flags of the interned node, including every child's flags.
     fn ty_flags(&self, t: Ty) -> TyFlags;
     /// A cached property of the interned type. Unknown leaves the decision to the caller.
@@ -259,7 +270,7 @@ pub trait TypeCtx {
     /// Whether a type of `l`, resolved, holds a type, integer, float or const variable made
     /// after `mark` was taken (rustc's `fudge_inference_if_ok`: a variable made inside a probe
     /// is gone after its rollback; one made before is the same variable after it). Region
-    /// variables are not counted, as `list_has_infer` does not count them.
+    /// variables have no counter in this mark, so reject hints retaining them.
     fn list_has_infer_since(&mut self, l: TyList, mark: VarMark) -> bool;
     /// Makes `a` and `b` equal, binding variables. `Ok(false)`: they cannot be, and nothing was
     /// bound (the context rolls back its own partial work).

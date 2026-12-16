@@ -317,15 +317,20 @@ fn apply_rows(ck: &Checked<'_>, x: ExprId, n: u32, path: &mut UsePath) -> Result
         let target = ck.adjusts.column::<2>()[r];
         match ck.adjusts.column::<1>()[r] {
             AdjustKind::Deref { overloaded: None } => {
-                match (tys.node(before).map_err(|_| PathError::Malformed(x))?, tys.node(target).map_err(|_| PathError::Malformed(x))?) {
-                    // The slice step of an array: the same place, unsized.
-                    (PNode::Array(..), PNode::Slice(_)) => {}
-                    (PNode::Ref(..) | PNode::Ptr(..), _) => path.push(Step::Deref)?,
-                    _ => return Err(PathError::Malformed(x)),
+                let source = tys.node(before).map_err(|_| PathError::Malformed(x))?;
+                let dest = tys.node(target).map_err(|_| PathError::Malformed(x))?;
+                if matches!(source, PNode::Ref(..) | PNode::Ptr(..)) {
+                    path.push(Step::Deref)?;
+                } else if !matches!((source, dest), (PNode::Array(..), PNode::Slice(_))) {
+                    // The slice step of an array keeps the same place, unsized.
+                    return Err(PathError::Malformed(x));
                 }
             }
             AdjustKind::Deref { overloaded: Some(_) } => path.push(Step::OverDeref)?,
-            _ => return Ok(false),
+            AdjustKind::NeverToAny | AdjustKind::Borrow { .. } | AdjustKind::ReifyFnPointer
+            | AdjustKind::ClosureFnPointer | AdjustKind::UnsafeFnPointer | AdjustKind::MutToConstPointer
+            | AdjustKind::Unsize | AdjustKind::UnionInject { .. } | AdjustKind::UnionWiden
+            | AdjustKind::RecordProject | AdjustKind::UniformityWiden => return Ok(false),
         }
         before = target;
     }
@@ -361,40 +366,40 @@ pub fn use_path(body: &BodyView<'_>, ck: &Checked<'_>, e: ExprId, adjusted: u32)
         }
         chain[n] = x;
         n += 1;
-        match *body.exprs.get(x.ix()).ok_or(PathError::Malformed(x))? {
-            Expr::Paren(i) => x = i,
-            Expr::Field { base, .. } | Expr::TupleField { base, .. } | Expr::Index { base, .. } => x = base,
-            Expr::Unary { op: UnOp::Deref, operand } => x = operand,
-            Expr::Local(p) => break p,
-            _ => return Ok(None),
+        let expr = *body.exprs.get(x.ix()).ok_or(PathError::Malformed(x))?;
+        if let Expr::Local(p) = expr {
+            break p;
         }
+        let (Expr::Paren(base) | Expr::Field { base, .. } | Expr::TupleField { base, .. }
+            | Expr::Index { base, .. } | Expr::Unary { op: UnOp::Deref, operand: base }) = expr
+        else {
+            return Ok(None);
+        };
+        x = base;
     };
     let mut path = UsePath { root, steps: [Step::Deref; MOST_PATH], len: 0 };
     for k in (0..n).rev() {
         let x = chain[k];
         if k + 1 < n {
             let child = chain[k + 1];
-            match *body.exprs.get(x.ix()).ok_or(PathError::Malformed(x))? {
-                Expr::Paren(_) => {}
-                Expr::Field { .. } | Expr::TupleField { .. } => {
-                    let (variant, field) = field_of(ck, x).ok_or(PathError::NoFieldRow(x))?;
-                    path.push(Step::Field { variant, field })?;
+            let expr = *body.exprs.get(x.ix()).ok_or(PathError::Malformed(x))?;
+            if matches!(expr, Expr::Field { .. } | Expr::TupleField { .. }) {
+                let (variant, field) = field_of(ck, x).ok_or(PathError::NoFieldRow(x))?;
+                path.push(Step::Field { variant, field })?;
+            } else if matches!(expr, Expr::Unary { .. }) {
+                // An overloaded `*` is its operand's last row, applied with the operand's.
+                let rows = rows_of(ck, child);
+                let overloaded = rows.end > rows.start && matches!(ck.adjusts.column::<1>()[rows.end - 1], AdjustKind::Deref { overloaded: Some(_) });
+                if !overloaded {
+                    path.push(Step::Deref)?;
                 }
-                Expr::Unary { .. } => {
-                    // An overloaded `*` is its operand's last row, applied with the operand's.
-                    let rows = rows_of(ck, child);
-                    let overloaded = rows.end > rows.start && matches!(ck.adjusts.column::<1>()[rows.end - 1], AdjustKind::Deref { overloaded: Some(_) });
-                    if !overloaded {
-                        path.push(Step::Deref)?;
-                    }
+            } else if let Expr::Index { index, .. } = expr {
+                if !index_is_builtin(ck, child, index)? {
+                    return Ok(None);
                 }
-                Expr::Index { index, .. } => {
-                    if !index_is_builtin(ck, child, index)? {
-                        return Ok(None);
-                    }
-                    path.push(Step::Index)?;
-                }
-                _ => return Err(PathError::Malformed(x)),
+                path.push(Step::Index)?;
+            } else if !matches!(expr, Expr::Paren(_)) {
+                return Err(PathError::Malformed(x));
             }
         }
         let n_rows = if k > 0 { u32::MAX } else { adjusted };
@@ -428,7 +433,9 @@ fn same(s: Step, p: CaptureProj) -> bool {
     match (s, p) {
         (Step::Deref | Step::OverDeref, CaptureProj::Deref) => true,
         (Step::Field { variant, field }, CaptureProj::Field { variant: v, field: f }) => variant == v && field == f,
-        _ => false,
+        (Step::Deref | Step::OverDeref, CaptureProj::Field { .. } | CaptureProj::Index)
+        | (Step::Field { .. }, CaptureProj::Deref | CaptureProj::Index)
+        | (Step::Index, CaptureProj::Deref | CaptureProj::Field { .. } | CaptureProj::Index) => false,
     }
 }
 
@@ -451,10 +458,10 @@ pub fn cover(ck: &Checked<'_>, fields: &[EnvField], path: &UsePath) -> Cover {
             if n == steps.len() + 1
                 && matches!(f.how, CaptureKind::ByRef | CaptureKind::ByMutRef)
                 && f.proj(ck, n as u32 - 1).is_some_and(|(p, _)| p == CaptureProj::Deref)
-                && f.ty_before(ck, n as u32 - 1).and_then(|t| ck.types.view().node(t).ok()).is_some_and(|t| match (t, f.how) {
-                    (PNode::Ref(Mutbl::Not, _), CaptureKind::ByRef)
-                    | (PNode::Ref(Mutbl::Mut, _), CaptureKind::ByMutRef | CaptureKind::ByRef) => true,
-                    _ => false,
+                && f.ty_before(ck, n as u32 - 1).and_then(|t| ck.types.view().node(t).ok()).is_some_and(|t| {
+                    matches!((t, f.how),
+                        (PNode::Ref(Mutbl::Not, _), CaptureKind::ByRef)
+                        | (PNode::Ref(Mutbl::Mut, _), CaptureKind::ByMutRef | CaptureKind::ByRef))
                 })
             {
                 return Cover::RefOf(j);
