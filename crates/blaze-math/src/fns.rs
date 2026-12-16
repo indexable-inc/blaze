@@ -68,7 +68,9 @@ pub fn trunc<R: Real>(x: R) -> R {
     let shift = R::select_bits(small | big, R::bits(0), R::bits_sub(R::bits(1075), e));
     let low = R::bits_sub(R::bits_shl_each(R::bits(1), shift), R::bits(1));
     let kept = b & not::<R>(low);
-    R::from_bits(R::select_bits(small, b & R::bits(SIGN), kept))
+    // floor, ceil and round also return this lane unchanged on unordered input.
+    let t = R::from_bits(R::select_bits(small, b & R::bits(SIGN), kept));
+    R::select(x.is_nan(), R::splat(QUIET_NAN), t)
 }
 
 /// The greatest integer not above `x` (exact).
@@ -98,7 +100,8 @@ pub fn round<R: Real>(x: R) -> R {
 pub fn round_ties_even<R: Real>(x: R) -> R {
     let two52 = R::splat(4_503_599_627_370_496.0);
     let a = x.abs();
-    R::select(a.lt(two52), ((a + two52) - two52).copysign(x), x)
+    let v = R::select(a.lt(two52), ((a + two52) - two52).copysign(x), x);
+    R::select(x.is_nan(), R::splat(QUIET_NAN), v)
 }
 
 /// `|x|`.
@@ -465,7 +468,7 @@ pub fn atan<R: Real>(x: R) -> R {
     let r = R::select(huge, (R::splat(ATANHI[3]) + R::splat(ATANLO[3])).copysign(x), r);
     // `x = -0`: `t - t * 0` is `-0 - -0 = +0`; musl returns `x` itself below 2^-27.
     let r = R::select(x.eq(R::splat(0.0)), x, r);
-    R::select(x.is_nan(), x, r)
+    R::select(x.is_nan(), R::splat(QUIET_NAN), r)
 }
 
 const PI: f64 = 3.141_592_653_589_793_116_0e+00;
@@ -626,7 +629,7 @@ pub fn exp<R: Real>(x: R) -> R {
     let r = exp_kernel(hi, lo, k);
     let r = R::select(R::splat(EXP_OVER).lt(x), R::splat(f64::INFINITY), r);
     let r = R::select(x.lt(R::splat(EXP_UNDER)), R::splat(0.0), r);
-    R::select(x.is_nan(), x, r)
+    R::select(x.is_nan(), R::splat(QUIET_NAN), r)
 }
 
 /// `2^x`: `x = k + r` exactly (`|r| <= 1/2`), `r ln2` as a sum of two by a fused multiply-add
@@ -643,7 +646,7 @@ pub fn exp2<R: Real>(x: R) -> R {
     let v = exp_kernel(hi, -tail, k);
     let v = R::select(R::splat(1024.0).le(x), R::splat(f64::INFINITY), v);
     let v = R::select(x.lt(R::splat(-1075.0)), R::splat(0.0), v);
-    R::select(x.is_nan(), x, v)
+    R::select(x.is_nan(), R::splat(QUIET_NAN), v)
 }
 
 // ---- ln, log2: fdlibm's e_log.c, musl's log2.c ------------------------------------------------

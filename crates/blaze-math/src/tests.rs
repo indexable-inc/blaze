@@ -111,6 +111,50 @@ fn sign_operations_preserve_payloads_and_arithmetic_nan_bits_match() {
 }
 
 #[test]
+fn arithmetic_quiets_nan_payloads_in_scalar_and_vector_rounding_and_transcendentals() {
+    let xs = [f64::from_bits(0xfff0_0000_0000_1234), f64::from_bits(0x7ff8_0000_0000_1234)];
+    let lanes = Simd::from_array(xs);
+    for values in [
+        xs.map(trunc), xs.map(floor), xs.map(ceil), xs.map(round), xs.map(round_ties_even),
+        xs.map(atan), xs.map(exp), xs.map(exp2),
+        trunc(lanes).to_array(), floor(lanes).to_array(), ceil(lanes).to_array(),
+        round(lanes).to_array(), round_ties_even(lanes).to_array(), atan(lanes).to_array(),
+        exp(lanes).to_array(), exp2(lanes).to_array(),
+    ] {
+        assert_eq!(values.map(f64::to_bits), [0x7ff8_0000_0000_0000; 2]);
+    }
+    for zero in [trunc(-0.25_f64), ceil(-0.25_f64), round(-0.25_f64), round_ties_even(-0.5_f64), atan(-0.0_f64)] {
+        assert_eq!(zero.to_bits(), (-0.0_f64).to_bits());
+    }
+}
+
+#[test]
+fn interval_singletons_and_signed_zero_endpoints() {
+    let tiny = Interval::hull_of(f64::from_bits(1), f64::from_bits(5));
+    assert_eq!(tiny.mid().to_bits(), 3);
+    let wide = Interval::hull_of(-f64::MAX, f64::MAX);
+    assert_eq!(wide.radius(), f64::MAX);
+    assert_eq!(Interval::ENTIRE.radius(), f64::INFINITY);
+    for x in [f64::NEG_INFINITY, f64::INFINITY, -0.0, 0.0] {
+        let point = Interval::point(x);
+        assert_eq!(point.mid().to_bits(), x.to_bits());
+        assert_eq!(point.radius(), 0.0);
+    }
+    let neg = Interval::point(-0.0);
+    let pos = Interval::point(0.0);
+    assert_eq!(neg.abs().lo().to_bits(), 0);
+    assert_eq!(Interval::hull_of(-1.0, 0.0).abs().lo().to_bits(), 0);
+    for hull in [neg.hull(pos), pos.hull(neg)] {
+        assert_eq!(hull.lo().to_bits(), (-0.0_f64).to_bits());
+        assert_eq!(hull.hi().to_bits(), 0);
+        assert_eq!(hull.div(neg), Interval::ENTIRE);
+    }
+    let fourth = Interval::hull_of(-3.0, 2.0).pow_const(4.0);
+    assert_eq!(fourth.lo(), 0.0);
+    assert!(fourth.contains(81.0));
+}
+
+#[test]
 fn cbrt_quiets_signaling_nans_and_preserves_other_special_values() {
     let xs = [f64::from_bits(0xfff0_0000_0000_1234), -0.0, f64::INFINITY, f64::NEG_INFINITY];
     let expected = [0x7ff8_0000_0000_0000, (-0.0_f64).to_bits(), f64::INFINITY.to_bits(), f64::NEG_INFINITY.to_bits()];

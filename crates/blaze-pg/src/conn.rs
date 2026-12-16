@@ -1751,6 +1751,7 @@ impl<A: Allocator + Copy> Connection<A> {
                     error @ (ValueError::Length { .. }
                     | ValueError::Boolean { .. }
                     | ValueError::NotUtf8 { .. }
+                    | ValueError::TextHasNul { .. }
                     | ValueError::NegativeLength { .. }
                     | ValueError::Dimensions { .. }
                     | ValueError::NullFlag { .. }

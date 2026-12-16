@@ -304,6 +304,10 @@ pub fn eval_dual<A: Allocator + Copy>(
         .get(u32_to_usize(root.0))
         .copied()
         .flatten()
+        .map(|d| Dual {
+            val: crate::canonical_f64(d.val),
+            deriv: crate::canonical_f64(d.deriv),
+        })
         .ok_or(AlgebraError::InvalidExpr { expr: root, node_count: n })
 }
 

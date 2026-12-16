@@ -330,8 +330,8 @@ impl core::error::Error for StateError {}
 /// blaze_state::state_schema! {
 ///     for AppStateV1, version = 1 {
 ///         tick: u64,
-///         score: u32, default = 0u32,
-///         label: u16, id = 7, renamed_from = "old_label", default = 1u16,
+///         score: u32 = 0u32,
+///         label: u16 { id = 7, renamed_from = "old_label", default = 1u16 },
 ///     }
 /// }
 /// ```
@@ -407,7 +407,7 @@ macro_rules! __state_schema_parse {
                         let field_id = $crate::__state_schema_parse!(@field_id_expr $fname [$($fid)?]);
                         let field_ty = <$fty as $crate::StateFieldType>::type_desc(alloc)?;
                         let field_default: ::core::option::Option<$crate::__private::Value<A>> =
-                            $crate::__state_schema_parse!(@opt_default alloc [$($fdef)?]);
+                            $crate::__state_schema_parse!(@opt_default alloc $fty, [$($fdef)?]);
                         let field_renamed: ::core::option::Option<$crate::__private::String<A>> =
                             $crate::__state_schema_parse!(@opt_renamed alloc [$($fren)?]);
                         fields
@@ -697,10 +697,10 @@ macro_rules! __state_schema_parse {
         $crate::FieldId::const_from_name(::core::stringify!($fname))
     };
 
-    (@opt_default $alloc:ident [$fdef:expr]) => {
-        ::core::option::Option::Some($crate::StateValueCodec::encode_state_value(&($fdef), $alloc)?)
+    (@opt_default $alloc:ident $fty:ty, [$fdef:expr]) => {
+        ::core::option::Option::Some(<$fty as $crate::StateValueCodec>::encode_state_value(&($fdef), $alloc)?)
     };
-    (@opt_default $alloc:ident []) => { ::core::option::Option::None };
+    (@opt_default $alloc:ident $fty:ty, []) => { ::core::option::Option::None };
 
     (@opt_renamed $alloc:ident [$fren:expr]) => {
         ::core::option::Option::Some($crate::__private::String::try_from_str_in($fren, $alloc)?)

@@ -576,6 +576,15 @@ fn codecs_refuse_by_name() {
         refused(header(1, 0, codec::TEXT, 1)),
         ValueError::ElementOid { expected: codec::INT8, got: codec::TEXT }
     );
+    // Scalar and array text have the same domain as their bind encoders.
+    let text = "é\0".as_bytes();
+    let nul = ValueError::TextHasNul { at: 2 };
+    assert_eq!(codec::decode(Storage::Text, Some(text)), Err(nul));
+    assert_eq!(codec::decode(Storage::Blob, Some(text)), Ok(ValueRef::Blob(text)));
+    assert_eq!(codec::decode(Storage::Text, None), Ok(ValueRef::Null));
+    let mut array = header(1, 0, codec::TEXT, 1);
+    codec::encode(ValueRef::Blob(text), &mut array).unwrap();
+    assert_eq!(codec::decode_array(Storage::Text, &array).unwrap().next(), Some(Err(nul)));
     // A null in an array whose flag says it has none.
     let mut bytes = header(1, 0, codec::INT8, 1);
     bytes.extend_from_slice(&(-1i32).to_be_bytes());

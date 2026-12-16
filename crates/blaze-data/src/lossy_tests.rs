@@ -54,6 +54,18 @@ fn strict_decode_rejects_nested_fields_skipped_by_permissive_readers() {
         assert_eq!(error.path.as_str(), path);
         assert_eq!(error.shape, Shape::UnknownFields { count: 1 });
         assert!(error.note.as_str().contains("other"));
+
+        // The plain child readers cannot return the unknowns to the parent.
+        let wrapped = value!(in heap(); {"child": value});
+        let parent = Cursor::root(&wrapped, heap());
+        for error in [
+            parent.fields_lossy(|f| f.req::<Permissive>("child")).unwrap_err(),
+            parent.fields_lossy(|f| f.opt::<Permissive>("child")).unwrap_err(),
+            parent.fields_lossy(|f| f.opt_or_default("child", || Permissive)).unwrap_err(),
+        ] {
+            assert_eq!(error.path.as_str().strip_prefix("child."), Some(path));
+            assert_eq!(error.shape, Shape::UnknownFields { count: 1 });
+        }
     }
 }
 

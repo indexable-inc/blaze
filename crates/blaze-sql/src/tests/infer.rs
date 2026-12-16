@@ -530,7 +530,15 @@ fn cast_gives_its_type_and_a_parameter_takes_it() {
 }
 
 #[test]
-fn only_a_boolean_or_a_parameter_casts_to_boolean() {
+fn typed_null_takes_the_nullable_boolean_type_on_both_engines() {
+    let text = "select cast(null as boolean) as b";
+    assert_eq!(rows(&describe(text)), [col("b", ty(Storage::Boolean, BOOL, true))]);
+    assert_eq!(text_of(text, Backend::Sqlite, &[]).0, r#"select cast(null as integer) as "b""#);
+    assert_eq!(text_of(text, Backend::Postgres, &[]).0, r#"select cast(null as boolean) as "b""#);
+}
+
+#[test]
+fn a_number_cannot_cast_to_boolean() {
     let error = refuse("select cast(age as boolean) as b from person");
     assert!(matches!(
         error.kind,
@@ -1033,6 +1041,47 @@ fn is_is_null_safe_equality_on_both_engines() {
     assert_eq!(
         postgres,
         r#"select "name" as "name" from "person" where ("city" is not distinct from $1) and ("city" is distinct from $1)"#
+    );
+}
+
+#[test]
+fn zero_divisors_give_null_without_duplicating_bindings() {
+    let text = "select age / $n as d, age % $n as m from person";
+    let (postgres, slots) = text_of(text, Backend::Postgres, &[]);
+    assert_eq!(
+        postgres,
+        r#"select "age" / nullif($1, 0) as "d", "age" % nullif($1, 0) as "m" from "person""#
+    );
+    assert_eq!(slots, [Slot::Scalar { param: 0 }]);
+    assert_eq!(
+        text_of(text, Backend::Sqlite, &[]).0,
+        r#"select "age" / ?1 as "d", "age" % ?1 as "m" from "person""#
+    );
+}
+
+#[test]
+fn postgres_text_blob_round_trip_preserves_literal_backslashes() {
+    let text = r"select cast(cast('\x41' as blob) as text) as t";
+    assert_eq!(
+        text_of(text, Backend::Postgres, &[]).0,
+        r#"select cast(pg_catalog.convert_from(pg_catalog.convert_to(cast(E'\\x41' as text), 'UTF8'), 'UTF8') as text) as "t""#
+    );
+    assert_eq!(
+        text_of(text, Backend::Sqlite, &[]).0,
+        r#"select cast(cast('\x41' as blob) as text) as "t""#
+    );
+}
+
+#[test]
+fn postgres_integer_casts_truncate_and_return_bigint() {
+    let text = "select cast(1.9 as integer) as n, cast(true as integer) as b";
+    assert_eq!(
+        text_of(text, Backend::Postgres, &[]).0,
+        r#"select cast(pg_catalog.trunc(1.9::double precision) as bigint) as "n", cast(cast(true as integer) as bigint) as "b""#
+    );
+    assert_eq!(
+        text_of(text, Backend::Sqlite, &[]).0,
+        r#"select cast(1.9 as integer) as "n", cast((1 = 1) as integer) as "b""#
     );
 }
 

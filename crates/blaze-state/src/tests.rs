@@ -743,6 +743,52 @@ fn reload_host_enforces_queue_cap_and_quiesce_timeout_rollback() {
 }
 
 #[test]
+fn reload_only_completes_the_active_transaction_once() {
+    let h = heap();
+    let alloc = h.alloc();
+    let current = mk_committed(2, 20);
+    let target = mk_committed(3, 21);
+    let schema = SimpleV1::schema_desc(alloc).expect("schema");
+    let mut host = ReloadHost::<u32, _>::new(current, schema.hash, ReloadLimits::SHIPPED, alloc);
+    let snapshot = StateRoot::with_committed(SimpleV1 { counter: 3, legacy: 1 }, current, alloc)
+        .snapshot_cbor(CborLimits::SHIPPED)
+        .expect("snapshot");
+    let _ = host
+        .step(ReloadEvent::VfsFlipped {
+            target,
+            plan: MigrationPlan::Trivial { schema_hash: schema.hash },
+            new_schema: schema,
+            synthesized_code: None,
+        })
+        .expect("vfs flip");
+    let staged = host.step(ReloadEvent::JitStaged { txn_id: 7 }).expect("jit staged");
+    let Some(ReloadEffect::ExecuteMigration { txn_id, .. }) = staged.first() else {
+        panic!("expected migration");
+    };
+    let txn_id = *txn_id;
+    assert_eq!(txn_id, 7);
+    let active = host.phase();
+    assert!(matches!(
+        host.step(ReloadEvent::MigrationDone { txn_id: 6, result: Ok(snapshot.clone()) }),
+        Err(ReloadError::State(StateError::InvalidPhase { .. }))
+    ));
+    assert_eq!(host.phase(), active);
+    assert_eq!(host.current(), current);
+    let effects = host
+        .step(ReloadEvent::MigrationDone { txn_id, result: Ok(snapshot.clone()) })
+        .expect("active completion");
+    let Some(ReloadEffect::CommitSwap { token, .. }) = effects.into_iter().next() else {
+        panic!("expected commit");
+    };
+    assert_eq!(token.commit(), (txn_id, target));
+    assert!(matches!(
+        host.step(ReloadEvent::MigrationDone { txn_id, result: Ok(snapshot) }),
+        Err(ReloadError::State(StateError::InvalidPhase { .. }))
+    ));
+    assert_eq!(host.current(), target);
+}
+
+#[test]
 fn reload_rejects_unrelated_uncommitted_snapshot() {
     let h = heap();
     let alloc = h.alloc();
@@ -763,7 +809,7 @@ fn reload_rejects_unrelated_uncommitted_snapshot() {
         .snapshot_cbor(CborLimits::SHIPPED)
         .expect("stale snapshot");
     let effects = host
-        .step(ReloadEvent::MigrationDone { result: Ok(stale) })
+        .step(ReloadEvent::MigrationDone { txn_id: 7, result: Ok(stale) })
         .expect("migration rollback");
     assert_eq!(effects.len(), 1);
     let Some(ReloadEffect::Rollback {
@@ -1144,7 +1190,7 @@ fn run_state_dst(tape: &Tape, plant: StatePlant) -> Result<(), Broken<StateBroke
     }
 
     // 5f. Drain all in-flight V1 turns cleanly -> triggers `ExecuteMigration` ONLY on the last one.
-    let mut saw_execute_migration = false;
+    let mut migration_txn = None;
     while let Some(permit) = active_permits.pop() {
         let remaining = active_permits.len();
         let effs = host
@@ -1152,11 +1198,11 @@ fn run_state_dst(tape: &Tape, plant: StatePlant) -> Result<(), Broken<StateBroke
             .map_err(|e| reload_harness_err("turn finished", e))?;
         let mut premature_migrate_on_drain = false;
         for eff in effs {
-            if matches!(eff, ReloadEffect::ExecuteMigration { .. }) {
+            if let ReloadEffect::ExecuteMigration { txn_id, .. } = &eff {
                 if remaining > 0 {
                     premature_migrate_on_drain = true;
                 }
-                saw_execute_migration = true;
+                migration_txn = Some(*txn_id);
             }
             eff.discard();
         }
@@ -1164,8 +1210,25 @@ fn run_state_dst(tape: &Tape, plant: StatePlant) -> Result<(), Broken<StateBroke
             return Err(Broken::Oracle(StateBroken::NoMigrationWithInFlightTurn));
         }
     }
-    if !saw_execute_migration {
+    let Some(txn_id) = migration_txn else {
         return Err(harness_msg("expected ExecuteMigration at quiescence"));
+    };
+
+    // A late failure cannot roll back this edit or flush its queue before the real result.
+    let active = host.phase();
+    let late = ReloadEvent::MigrationDone {
+        txn_id: 499,
+        result: Err(StateError::invariant("late migration failure")),
+    };
+    if txn_id != 500
+        || !matches!(
+            host.step_planted(late, plant),
+            Err(ReloadError::State(StateError::InvalidPhase { .. }))
+        )
+        || host.phase() != active
+        || host.current() != init_gen
+    {
+        return Err(Broken::Oracle(StateBroken::AtomicRollbackPreservesV1StateAndCode));
     }
 
     // 5g. Deliver MigrationDone (Ok or Err) and check rollback / provenance / zero-lost-events.
@@ -1176,7 +1239,7 @@ fn run_state_dst(tape: &Tape, plant: StatePlant) -> Result<(), Broken<StateBroke
     };
 
     let done_effs = host
-        .step_planted(ReloadEvent::MigrationDone { result: mig_result }, plant)
+        .step_planted(ReloadEvent::MigrationDone { txn_id, result: mig_result }, plant)
         .map_err(|e| reload_harness_err("migration done", e))?;
 
     let mut saw_commit = false;

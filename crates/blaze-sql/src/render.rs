@@ -291,7 +291,7 @@ struct Writer<'c, 's, B: Allocator + Copy> {
     slots: Vec<Slot, B>,
     /// How many placeholders `slots` holds, as their numbers count.
     placeholders: u32,
-    /// The typer, run again for the scope and a `sum`'s argument.
+    /// The typer, run again for scope, aggregate arguments and casts.
     cx: Cx<'s, B>,
     depth: u32,
 }
@@ -855,7 +855,15 @@ impl<'s, B: Allocator + Copy> Writer<'_, 's, B> {
                     self.put(" ");
                     self.put(infer::chain_text(link.op));
                     self.put(" ");
-                    self.operand(&link.operand)?;
+                    // SQLite returns NULL on a zero divisor. Preserve that nullable
+                    // result on Postgres without evaluating the divisor twice.
+                    if postgres && matches!(link.op, ast::ChainOp::Div | ast::ChainOp::Rem) {
+                        self.put("nullif(");
+                        self.expr(&link.operand)?;
+                        self.put(", 0)");
+                    } else {
+                        self.operand(&link.operand)?;
+                    }
                 }
             }
             ExprKind::Compare {
@@ -962,10 +970,42 @@ impl<'s, B: Allocator + Copy> Writer<'_, 's, B> {
                     | Storage::Text
                     | Storage::Blob),
             } => {
+                let source = if postgres {
+                    match self.cx.synth(operand)? {
+                        infer::Shape::Typed(ty) => ty.storage,
+                        infer::Shape::Param(_) | infer::Shape::Null => *to,
+                    }
+                } else {
+                    *to
+                };
+                // Postgres bytea casts interpret escapes or print a hex representation.
+                // SQLite's text/blob cast preserves the actual UTF-8 bytes.
+                let encode = source != Storage::Blob && *to == Storage::Blob;
+                if encode {
+                    self.put("pg_catalog.convert_to(");
+                }
                 self.put(CAST_OPEN);
-                self.expr(operand)?;
+                if source == Storage::Blob && *to != Storage::Blob {
+                    self.put("pg_catalog.convert_from(");
+                    self.expr(operand)?;
+                    self.put(", 'UTF8')");
+                } else if source == Storage::Real && *to == Storage::Integer {
+                    // Postgres rounds a float8 cast to bigint, SQLite truncates.
+                    self.put("pg_catalog.trunc(");
+                    self.expr(operand)?;
+                    self.put(")");
+                } else if source == Storage::Boolean && *to != Storage::Boolean {
+                    // Postgres has a boolean-to-int4 cast. The outer cast supplies
+                    // the described wire type, including bigint instead of int4.
+                    self.put(CAST_OPEN);
+                    self.expr(operand)?;
+                    self.put(" as integer)");
+                } else {
+                    self.expr(operand)?;
+                }
                 self.spaced(keyword::AS);
-                self.put(match (to, postgres) {
+                let target = if encode { Storage::Text } else { *to };
+                self.put(match (target, postgres) {
                     (Storage::Boolean, true) => engine_type::BOOLEAN,
                     (Storage::Integer, true) => engine_type::BIGINT,
                     (Storage::Real, true) => "double precision",
@@ -977,6 +1017,9 @@ impl<'s, B: Allocator + Copy> Writer<'_, 's, B> {
                     (Storage::Blob, false) => engine_type::BLOB,
                 });
                 self.put(")");
+                if encode {
+                    self.put(", 'UTF8')");
+                }
             }
             ExprKind::Call { function, args: args @ (CallArgs::Star | CallArgs::List { .. }) } => {
                 self.call(function, args, e.span)?

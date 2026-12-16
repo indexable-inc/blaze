@@ -230,11 +230,13 @@ pub enum ReloadEvent<E, A: Allocator> {
         synthesized_code: Option<ContentId>,
     },
     /// `blaze_launch::Launch::stage(together: true)` succeeded for `target`.
+    /// The driver must not reuse an ID while a result from its previous attempt can still arrive.
     JitStaged { txn_id: u64 },
     /// `blaze_launch::Launch::stage` failed before entering quiescence.
     JitStageFailed { reason: StateError },
     /// Driver finished snapshotting V1, running auto/synthesized migration, and verifying V2.
-    MigrationDone { result: Result<StateSnapshot<A>, StateError> },
+    /// Echo the transaction from `ExecuteMigration` on both success and failure.
+    MigrationDone { txn_id: u64, result: Result<StateSnapshot<A>, StateError> },
     /// Explicit monotonic clock tick (never ambient) enforcing `quiesce_timeout_ns`.
     Tick { now_ns: u64 },
 }
@@ -258,9 +260,11 @@ impl<E: fmt::Debug, A: Allocator> fmt::Debug for ReloadEvent<E, A> {
             ReloadEvent::JitStageFailed { reason } => {
                 f.debug_struct("JitStageFailed").field("reason", reason).finish()
             }
-            ReloadEvent::MigrationDone { result } => {
-                f.debug_struct("MigrationDone").field("result", result).finish()
-            }
+            ReloadEvent::MigrationDone { txn_id, result } => f
+                .debug_struct("MigrationDone")
+                .field("txn_id", txn_id)
+                .field("result", result)
+                .finish(),
             ReloadEvent::Tick { now_ns } => {
                 f.debug_struct("Tick").field("now_ns", now_ns).finish()
             }
@@ -765,10 +769,16 @@ impl<E, A: Allocator + Copy> ReloadHost<E, A> {
                     }
                 }
             }
-            ReloadEvent::MigrationDone { result } => {
-                if !matches!(self.state, HostState::Migrating { .. }) {
+            ReloadEvent::MigrationDone { txn_id: completed, result } => {
+                // Reject stale failures as well as successes before taking the staged edit.
+                let HostState::Migrating { txn_id: active, .. } = &self.state else {
                     return Err(ReloadError::State(StateError::invalid_phase(
                         "MigrationDone requires Migrating phase",
+                    )));
+                };
+                if completed != *active {
+                    return Err(ReloadError::State(StateError::invalid_phase(
+                        "MigrationDone transaction does not match active migration",
                     )));
                 }
                 let prev = core::mem::replace(&mut self.state, HostState::Running);

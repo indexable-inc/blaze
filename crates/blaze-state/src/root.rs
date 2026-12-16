@@ -20,6 +20,92 @@ use crate::vfs_tx::CommittedGen;
 /// BLAKE3 domain for content-addressing deterministic CBOR [`StateSnapshot`] payloads.
 pub const SNAPSHOT_DOMAIN: &str = "blaze state snapshot 1";
 
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+    use blaze_own::testing::heap;
+
+    struct Sample {
+        ratio: f32,
+    }
+
+    crate::state_schema! {
+        for Sample, version = 1 {
+            ratio: f32 = 0.1,
+        }
+    }
+
+    #[test]
+    fn default_uses_the_field_wire_type() {
+        let h = heap();
+        let alloc = h.alloc();
+        let schema = Sample::schema_desc(alloc).expect("schema");
+        let default = schema.fields[0].default.as_ref().expect("default");
+        assert!(matches!(default, Value::Float(x) if *x == f64::from(0.1_f32)));
+    }
+
+    #[test]
+    fn archive_matches_wire_nan_and_preserves_negative_zero() {
+        let h = heap();
+        let alloc = h.alloc();
+        let mut root = StateRoot::new(Sample { ratio: 0.0 }, 1, alloc);
+        let mut list = OwnVec::new_in(alloc);
+        let nan = f64::from_bits(0xfff0_0000_0000_0001);
+        list.push(Value::Float(nan));
+        list.push(Value::Float(-0.0));
+        let _ = root.preserved_unknown_mut().insert(
+            OwnString::from_str_in("old", alloc), Value::List(list),
+        );
+        let snap = root.snapshot_cbor(CborLimits::SHIPPED).expect("snapshot");
+        let restored = StateRoot::<Sample, _>::restore_cbor_verified(
+            snap.cbor.as_slice(), snap.digest, CborLimits::SHIPPED, alloc,
+        ).expect("restore");
+        assert_eq!(&snap.preserved_unknown, restored.preserved_unknown());
+        assert_ne!(&snap.preserved_unknown, root.preserved_unknown());
+    }
+
+    // Deliberately permissive reader exercising the restore boundary.
+    struct Reader(Sample);
+
+    impl StateSchema for Reader {
+        const SCHEMA_HASH: SchemaHash = Sample::SCHEMA_HASH;
+
+        fn schema_desc<A: Allocator + Copy>(alloc: A) -> Result<SchemaDesc<A>, StateError> {
+            Sample::schema_desc(alloc)
+        }
+
+        fn to_state_value<A: Allocator + Copy>(&self, alloc: A) -> Result<Value<A>, StateError> {
+            self.0.to_state_value(alloc)
+        }
+
+        fn from_state_value<A: Allocator + Copy>(
+            cursor: &Cursor<'_, '_, A>,
+        ) -> Result<Self, StateError> {
+            let (ratio, _) = cursor.fields_allowing_extra(|f| -> Result<f32, StateError> {
+                <f32 as crate::StateValueCodec>::decode_state_value(&f.cursor("ratio")?)
+            })?;
+            Ok(Self(Sample { ratio }))
+        }
+    }
+
+    #[test]
+    fn restore_forces_strict_fields_even_for_permissive_readers() {
+        let h = heap();
+        let alloc = h.alloc();
+        let mut value = Sample { ratio: 0.5 }.to_state_value(alloc).expect("encode");
+        let _ = value.as_map_mut().expect("map").insert(
+            OwnString::from_str_in("extra", alloc), Value::Null,
+        );
+        let snap = encode_snapshot_envelope(
+            Sample::SCHEMA_HASH, 1, None, value, &Map::new_in(alloc), CborLimits::SHIPPED, alloc,
+        ).expect("snapshot");
+        assert!(matches!(
+            StateRoot::<Reader, _>::restore_cbor(snap.cbor.as_slice(), CborLimits::SHIPPED, alloc),
+            Err(StateError::Shape { .. })
+        ));
+    }
+}
+
 /// Deterministic canonical CBOR snapshot of a [`StateRoot`], stamped with its [`SchemaHash`],
 /// generation counter, optional 1-to-1 [`CommittedGen`] Git provenance, and content [`ContentId`].
 pub struct StateSnapshot<A: Allocator> {
@@ -142,7 +228,7 @@ pub(crate) fn encode_snapshot_envelope<A: Allocator + Copy>(
 
     let _ = env.insert(OwnString::try_from_str_in("value", alloc)?, value);
 
-    let root_val = Value::Map(env);
+    let mut root_val = Value::Map(env);
     let cbor = blaze_cbor::to_vec_in(&root_val, alloc);
     if cbor.len() > limits.most_bytes {
         return Err(StateError::SnapshotTooLarge { len: cbor.len(), limit: limits.most_bytes });
@@ -151,13 +237,50 @@ pub(crate) fn encode_snapshot_envelope<A: Allocator + Copy>(
     blaze_cbor::check(cbor.as_slice(), limits, alloc)?;
     let digest = ContentId::of(SNAPSHOT_DOMAIN, cbor.as_slice());
 
+    // Reuse the envelope's archive copy. Value equality compares float bits,
+    // but canonical CBOR reads every NaN back as the same quiet NaN.
+    let preserved_unknown = if preserved_unknown.is_empty() {
+        Map::new_in(alloc)
+    } else {
+        let mut archive = root_val.as_map_mut()
+            .and_then(|map| map.remove("unknown"))
+            .and_then(Value::into_map)
+            .ok_or_else(|| StateError::invariant("missing snapshot archive"))?;
+        let mut pending = OwnVec::new_in(alloc);
+        for (_, value) in archive.values_mut() {
+            pending.try_push(value).map_err(|r| StateError::Alloc(r.why))?;
+        }
+        while let Some(value) = pending.pop() {
+            match value {
+                Value::Float(x) => {
+                    if x.is_nan() {
+                        *x = f64::NAN;
+                    }
+                }
+                Value::Map(map) => {
+                    for (_, child) in map.values_mut() {
+                        pending.try_push(child).map_err(|r| StateError::Alloc(r.why))?;
+                    }
+                }
+                Value::List(list) => {
+                    for child in list.as_mut_slice().iter_mut() {
+                        pending.try_push(child).map_err(|r| StateError::Alloc(r.why))?;
+                    }
+                }
+                Value::Null | Value::Bool(_) | Value::Int(_) | Value::Text(_) | Value::Bytes(_) => {}
+            }
+        }
+        drop(pending);
+        archive
+    };
+
     Ok(StateSnapshot {
         committed,
         schema_hash,
         generation,
         cbor,
         digest,
-        preserved_unknown: preserved_unknown.copy_in(alloc),
+        preserved_unknown,
     })
 }
 
@@ -427,7 +550,7 @@ impl<S: StateSchema, A: Allocator + Copy> StateRoot<S, A> {
                 wanted: S::SCHEMA_HASH,
             });
         }
-        let cursor = Cursor::root(&env.value, alloc);
+        let cursor = Cursor::root(&env.value, alloc).strict();
         let state = S::from_state_value(&cursor)?;
         state.check_invariants()?;
         Ok(Self {

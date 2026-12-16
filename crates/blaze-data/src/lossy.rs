@@ -286,17 +286,19 @@ impl<'f, 'v, 'p, A: Allocator + Clone> LossyFields<'f, 'v, 'p, A> {
         self.cursor.field_opt(key)
     }
 
+    /// Plain `FromValue` readers have no channel to return nested unknowns.
+    /// Reject extras there and use `req_lossy` for preservation.
     /// A required field read strictly as `T`; missing is refused with
     /// [`Shape::Missing`](crate::Shape::Missing).
     pub fn req<T: FromValue<A>>(&self, key: &'static str) -> Result<T, ShapeError<A>> {
-        self.cursor(key)?.get()
+        decode_strict(&self.cursor(key)?)
     }
 
     /// An optional field read as `Option<T>`; returns `Ok(None)` when missing or null without
     /// recording a default.
     pub fn opt<T: FromValue<A>>(&self, key: &'static str) -> Result<Option<T>, ShapeError<A>> {
         match self.cursor_opt(key)? {
-            Some(field) if !field.is_null() => field.get().map(Some),
+            Some(field) if !field.is_null() => decode_strict(&field).map(Some),
             Some(_) | None => Ok(None),
         }
     }
@@ -310,7 +312,7 @@ impl<'f, 'v, 'p, A: Allocator + Clone> LossyFields<'f, 'v, 'p, A> {
         default_fn: impl FnOnce() -> T,
     ) -> Result<T, ShapeError<A>> {
         match self.cursor_opt(key)? {
-            Some(field) if !field.is_null() => field.get(),
+            Some(field) if !field.is_null() => decode_strict(&field),
             Some(_) | None => {
                 self.record_defaulted(key);
                 Ok(default_fn())

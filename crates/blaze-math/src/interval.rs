@@ -71,12 +71,12 @@ fn widen_by(lo: f64, hi: f64, ulps: u32) -> Interval {
 
 #[inline]
 fn min2(a: f64, b: f64) -> f64 {
-    if b < a { b } else { a }
+    if b < a || (a == b && b.is_sign_negative()) { b } else { a }
 }
 
 #[inline]
 fn max2(a: f64, b: f64) -> f64 {
-    if b > a { b } else { a }
+    if b > a || (a == b && b.is_sign_positive()) { b } else { a }
 }
 
 /// `a * b` with `0 * inf = 0`.
@@ -120,10 +120,14 @@ impl Interval {
         self.hi
     }
 
-    /// The midpoint (finite ends), or a finite point inside.
+    /// The midpoint (finite ends), or a finite point inside if one exists.
     pub fn mid(self) -> f64 {
-        if self.lo.is_finite() && self.hi.is_finite() {
-            let m = self.lo * 0.5 + self.hi * 0.5;
+        if self.lo == self.hi {
+            self.lo
+        } else if self.lo.is_finite() && self.hi.is_finite() {
+            // Add before halving so subnormal endpoints round only once.
+            let sum = self.lo + self.hi;
+            let m = if sum.is_finite() { sum * 0.5 } else { self.lo * 0.5 + self.hi * 0.5 };
             max2(self.lo, min2(self.hi, m))
         } else if self.lo.is_finite() {
             self.lo
@@ -136,7 +140,15 @@ impl Interval {
 
     /// Half the width, rounded up.
     pub fn radius(self) -> f64 {
-        next_up((self.hi - self.lo) * 0.5)
+        if self.lo == self.hi {
+            return 0.0;
+        }
+        let width = self.hi - self.lo;
+        if width.is_infinite() && self.lo.is_finite() && self.hi.is_finite() {
+            // Finite endpoints bound the exact radius by MAX even when the width overflows.
+            return min2(next_up(self.hi * 0.5 - self.lo * 0.5), f64::MAX);
+        }
+        next_up(width * 0.5)
     }
 
     /// Whether `x` lies in the interval.
@@ -223,13 +235,10 @@ impl Interval {
 
     /// `|self|` (exact).
     pub fn abs(self) -> Interval {
-        if self.lo >= 0.0 {
-            self
-        } else if self.hi <= 0.0 {
-            self.neg()
-        } else {
-            Interval { lo: 0.0, hi: max2(-self.lo, self.hi) }
-        }
+        let a = self.lo.abs();
+        let b = self.hi.abs();
+        let lo = if self.contains(0.0) { 0.0 } else { min2(a, b) };
+        Interval { lo, hi: max2(a, b) }
     }
 
     /// `self^2`, which is never below zero.

@@ -14,7 +14,8 @@
 //! `Send` nor `Sync`, and every [`Statement`] borrows it, so a statement never outlives the
 //! connection it was prepared on and the connection always closes with none left open.
 //!
-//! Every connection turns on `pragma case_sensitive_like` before anything else runs on it, and
+//! Every connection disables double-quoted string literals so an unresolved quoted identifier
+//! fails instead of silently becoming text. It then turns on `pragma case_sensitive_like` and
 //! reads it back (`'A' like 'a'` is false), or the open fails naming the pragma. SQLite's
 //! `like` otherwise ignores ASCII case and Postgres's does not; with it on, a statement of the
 //! subset means the same on both engines, and the checker types `like` once for both.
@@ -697,6 +698,21 @@ impl Connection {
                 code_text: code_text(code),
                 message: connection.message(),
             });
+        }
+        // The renderer quotes identifiers with double quotes. SQLite's legacy string
+        // interpretation could turn a missing column in a predicate into a constant.
+        for (option, name) in [
+            (ffi::SQLITE_DBCONFIG_DQS_DML, "SQLITE_DBCONFIG_DQS_DML"),
+            (ffi::SQLITE_DBCONFIG_DQS_DDL, "SQLITE_DBCONFIG_DQS_DDL"),
+        ] {
+            // SAFETY: The connection owns the live handle. Both options take a C int
+            // (zero disables the option) and an optional int* for the resulting state.
+            let code = unsafe {
+                ffi::sqlite3_db_config(db.as_ptr(), option, 0_i32, ptr::null_mut::<c_int>())
+            };
+            if code != ffi::SQLITE_OK {
+                return Err(connection.failure("sqlite3_db_config", code, name));
+            }
         }
         connection.case_sensitive_like(shown)?;
         match target {

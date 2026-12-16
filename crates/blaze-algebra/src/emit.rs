@@ -285,6 +285,11 @@ fn emit_ssa_body<A: Allocator + Copy>(
         }
         out.push_str(";\n");
     }
+    // Match graph evaluation without adding a dependency to arithmetic-only output.
+    for &root in roots {
+        let i = root.0;
+        let _ = writeln!(out, "    let t{i} = if t{i}.is_nan() {{ f64::NAN }} else {{ t{i} }};");
+    }
     if as_array {
         out.push_str("    [");
         for (idx, &root) in roots.iter().enumerate() {

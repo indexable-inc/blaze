@@ -613,7 +613,7 @@ impl<const N: usize> ConstGraph<N> {
             }
             i += 1;
         }
-        get_f64(&vals, root_idx, f64::NAN)
+        crate::canonical_f64(get_f64(&vals, root_idx, f64::NAN))
     }
 
     /// Runtime deterministic evaluation (supports all transcendental ops via `blaze-math`).
@@ -668,7 +668,7 @@ impl<const N: usize> ConstGraph<N> {
             }
             i += 1;
         }
-        get_f64(&vals, root_idx, f64::NAN)
+        crate::canonical_f64(get_f64(&vals, root_idx, f64::NAN))
     }
 }
 
