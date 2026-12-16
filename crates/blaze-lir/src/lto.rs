@@ -36,8 +36,8 @@ use crate::{
         AegraphOpts, AllocRole, EscapeSummary, IndirectTarget, RegBudget, SimplifyError, SsaRegPlan,
         SuperoptOpts, aegraph_optimize, apply_semantic_proofs_auto, auto_vectorize_loops, dead,
         devirt::{
-            DirectTarget, direct_devirt, find_direct_func_addr_site, find_vtable_load_base,
-            sig_fingerprint,
+            DirectTarget, VtableMethodOffset, VtableSlotOffset, direct_devirt,
+            find_direct_func_addr_site, find_vtable_load_slot, sig_fingerprint,
         },
         HeapFwdCallRole, eliminate_redundant_checks, forward_readonly_heap_clones, fuse_streams,
         hoist_loop_invariants, if_convert, reduce_mod_ivs,
@@ -3578,7 +3578,7 @@ struct VtableSlotEntry {
     vtable_source_body: BodyId,
     vtable_source_ref: RefId,
     vtable_ref_kind: u32,
-    slot_offset: i32,
+    slot_offset: VtableSlotOffset,
     sig_fp: u64,
     callee_id: BodyId,
 }
@@ -3678,18 +3678,29 @@ fn ensure_cha_vtable_ref<A: Allocator>(
     Some(caller_ref)
 }
 
+/// Only dynamic method calls can use slot-based vtable guards and candidate sets.
+fn dynamic_method_offset(view: View<'_>, inst: usize) -> Option<VtableMethodOffset> {
+    let (None, VtableSlotOffset::Method(method_off), _) = find_vtable_load_slot(view, inst)? else {
+        return None;
+    };
+    Some(method_off)
+}
+
 /// Returns the unique [`VtableSlotEntry`] for `(slot_offset, sig_fp, callee_id)` iff exactly one
 /// vtable in `vtable_slots` maps that slot to `callee_id` (sound condition for emitting a fast
 /// `if vtable == EXPECTED_VTABLE` PIC guard).
 fn unique_vtable_for_callee(
     vtable_slots: &[VtableSlotEntry],
-    slot_offset: i32,
+    slot_offset: VtableMethodOffset,
     sig_fp: u64,
     callee_id: BodyId,
 ) -> Option<VtableSlotEntry> {
     let mut found: Option<VtableSlotEntry> = None;
     for &entry in vtable_slots {
-        if entry.slot_offset == slot_offset && entry.sig_fp == sig_fp && entry.callee_id == callee_id {
+        if entry.slot_offset == VtableSlotOffset::Method(slot_offset)
+            && entry.sig_fp == sig_fp
+            && entry.callee_id == callee_id
+        {
             if let Some(prev) = found {
                 if prev.vtable_id != entry.vtable_id {
                     return None;
@@ -3785,6 +3796,7 @@ fn devirt_module_cha_and_pgo<A: Allocator + Copy>(
 
     for mb in module.iter() {
         let view = mb.func.view();
+        let ptr_bits = u8::try_from(view.head.ptr_bits);
         for (ref_idx, r) in view.refs.iter().enumerate() {
             let is_vtable = match RefKind::from_word(r.kind) {
                 Some(RefKind::Vtable) => true,
@@ -3812,7 +3824,12 @@ fn devirt_module_cha_and_pgo<A: Allocator + Copy>(
                     if reloc.addend != 0 {
                         continue;
                     }
-                    let Ok(slot_offset) = i32::try_from(reloc.offset) else {
+                    let Ok(bits) = ptr_bits else {
+                        continue;
+                    };
+                    let Some(slot_offset) =
+                        VtableSlotOffset::from_u64_ptr_bits(bits, u64::from(reloc.offset))
+                    else {
                         continue;
                     };
                     vtable_slots.push(VtableSlotEntry {
@@ -3954,7 +3971,7 @@ fn devirt_module_cha_and_pgo<A: Allocator + Copy>(
                     direct_targets.push(DirectTarget::new(inst_u32, callee_ref, sig_id));
                     continue;
                 }
-                let Some((_, Some(vt_ref), byte_off, sig_id)) = find_vtable_load_base(view, inst)
+                let Some((Some(vt_ref), slot, sig_id)) = find_vtable_load_slot(view, inst)
                 else {
                     continue;
                 };
@@ -3965,7 +3982,7 @@ fn devirt_module_cha_and_pgo<A: Allocator + Copy>(
                     continue;
                 };
                 let mut callees = vtable_slots.iter()
-                    .filter(|ve| ve.vtable_id == vtable_id && ve.slot_offset == byte_off && ve.sig_fp == fp)
+                    .filter(|ve| ve.vtable_id == vtable_id && ve.slot_offset == slot && ve.sig_fp == fp)
                     .map(|ve| ve.callee_id);
                 let Some(cid) = callees.next() else {
                     continue;
@@ -4053,8 +4070,7 @@ fn devirt_module_cha_and_pgo<A: Allocator + Copy>(
                     else {
                         continue;
                     };
-                    let dyn_vt_off = find_vtable_load_base(view, inst)
-                        .and_then(|(_, known, off, _)| known.is_none().then_some(off));
+                    let dyn_vt_off = dynamic_method_offset(view, inst);
                     let vt1 = dyn_vt_off.and_then(|off| {
                         unique_vtable_for_callee(&vtable_slots, off, fp, t0.target)
                     });
@@ -4170,11 +4186,11 @@ fn devirt_module_cha_and_pgo<A: Allocator + Copy>(
                 };
 
                 // Prefer vtable-slot-filtered candidates when this is a dynamic vtable call.
-                if let Some((_, None, byte_off, _)) = find_vtable_load_base(view, inst) {
+                if let Some(method_off) = dynamic_method_offset(view, inst) {
                     let mut cands: [Option<BodyId>; 3] = [None; 3];
                     let mut ccount = 0usize;
                     for &ve in vtable_slots.iter() {
-                        if ve.slot_offset == byte_off && ve.sig_fp == fp {
+                        if ve.slot_offset == VtableSlotOffset::Method(method_off) && ve.sig_fp == fp {
                             if !cands[..ccount].contains(&Some(ve.callee_id)) {
                                 if ccount < 3 {
                                     cands[ccount] = Some(ve.callee_id);
@@ -4191,7 +4207,7 @@ fn devirt_module_cha_and_pgo<A: Allocator + Copy>(
                     }
                     let candidate = |cid| {
                         let entry = cha_entry_for_callee(&impls, id_to_index, &body_sig_fps, cid, fp)?;
-                        let vt = unique_vtable_for_callee(&vtable_slots, byte_off, fp, cid);
+                        let vt = unique_vtable_for_callee(&vtable_slots, method_off, fp, cid);
                         Some((entry, vt))
                     };
                     if let Some((e1, vt1)) = cands[0].and_then(candidate) {
@@ -4297,12 +4313,10 @@ fn devirt_module_cha_and_pgo<A: Allocator + Copy>(
 
                 let cand_start = pending_entries.len();
                 let mut overflowed = false;
-                let mut handled_vtable = false;
-                if let Some((_, None, byte_off, _)) = find_vtable_load_base(view, inst) {
-                    handled_vtable = true;
+                if let Some(method_off) = dynamic_method_offset(view, inst) {
                     let mut seen_ids: OwnVec<BodyId, A> = OwnVec::new_in(alloc);
                     for &ve in vtable_slots.iter() {
-                        if ve.slot_offset == byte_off && ve.sig_fp == fp {
+                        if ve.slot_offset == VtableSlotOffset::Method(method_off) && ve.sig_fp == fp {
                             if !seen_ids.contains(&ve.callee_id) {
                                 if seen_ids.len() >= MAX_WHOLE_PROG_DEFUNC_TARGETS {
                                     overflowed = true;
@@ -4323,8 +4337,7 @@ fn devirt_module_cha_and_pgo<A: Allocator + Copy>(
                             }
                         }
                     }
-                }
-                if !handled_vtable {
+                } else {
                     let start = impls.partition_point(|e| e.sig_fp < fp);
                     let mut end = start;
                     while impls.get(end).is_some_and(|e| e.sig_fp == fp) {

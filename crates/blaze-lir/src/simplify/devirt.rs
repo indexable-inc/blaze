@@ -128,14 +128,130 @@ pub fn find_direct_func_addr_site(view: View<'_>, call_inst: usize) -> Option<(R
     Some((callee, sig_id))
 }
 
+/// A word-aligned method byte offset after the target's vtable header.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct VtableMethodOffset(i32);
+
+impl VtableMethodOffset {
+    /// The header contains drop_in_place, size and alignment, in that order.
+    pub const HEADER_WORDS: i32 = 3;
+    pub const WORD_BYTES_64: i32 = 8;
+    pub const MIN_BYTES_64: i32 = Self::HEADER_WORDS * Self::WORD_BYTES_64;
+    pub const WORD_BYTES_32: i32 = 4;
+    pub const MIN_BYTES_32: i32 = Self::HEADER_WORDS * Self::WORD_BYTES_32;
+
+    pub const fn word_bytes(ptr_bits: u8) -> Option<i32> {
+        match ptr_bits {
+            32 => Some(Self::WORD_BYTES_32),
+            64 => Some(Self::WORD_BYTES_64),
+            _ => None,
+        }
+    }
+
+    pub const fn min_bytes(ptr_bits: u8) -> Option<i32> {
+        match Self::word_bytes(ptr_bits) {
+            Some(word) => Some(Self::HEADER_WORDS * word),
+            None => None,
+        }
+    }
+
+    pub const fn from_ptr_bits(ptr_bits: u8, byte_offset: i32) -> Option<Self> {
+        let Some(word) = Self::word_bytes(ptr_bits) else { return None };
+        if byte_offset >= Self::HEADER_WORDS * word && byte_offset % word == 0 {
+            Some(Self(byte_offset))
+        } else {
+            None
+        }
+    }
+
+    /// Relocations use u64 offsets, but a LIR load has a signed i32 displacement.
+    pub const fn from_u64_ptr_bits(ptr_bits: u8, byte_offset: u64) -> Option<Self> {
+        if byte_offset >> (i32::BITS - 1) != 0 {
+            return None;
+        }
+        Self::from_ptr_bits(ptr_bits, super::trunc_u32(byte_offset).cast_signed())
+    }
+
+    pub const fn new_64(byte_offset: i32) -> Option<Self> {
+        Self::from_ptr_bits(64, byte_offset)
+    }
+
+    /// Method zero immediately follows the header.
+    pub const fn from_slot_index(ptr_bits: u8, method_index: u32) -> Option<Self> {
+        let Some(word) = Self::word_bytes(ptr_bits) else { return None };
+        let max_index = i32::MAX / word - Self::HEADER_WORDS;
+        if method_index > max_index.cast_unsigned() {
+            return None;
+        }
+        Some(Self((Self::HEADER_WORDS + method_index.cast_signed()) * word))
+    }
+
+    pub const fn byte_offset(self) -> i32 {
+        self.0
+    }
+
+    /// Revalidate the offset because the witness stores only the byte displacement.
+    pub const fn method_index(self, ptr_bits: u8) -> Option<u32> {
+        let Some(word) = Self::word_bytes(ptr_bits) else { return None };
+        let Some(offset) = Self::from_ptr_bits(ptr_bits, self.0) else { return None };
+        Some((offset.0 / word - Self::HEADER_WORDS).cast_unsigned())
+    }
+}
+
+/// Callable vtable slots. The size and alignment words cannot be represented.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum VtableSlotOffset {
+    DropInPlace,
+    Method(VtableMethodOffset),
+}
+
+impl VtableSlotOffset {
+    pub const fn from_ptr_bits(ptr_bits: u8, byte_offset: i32) -> Option<Self> {
+        if byte_offset == 0 && VtableMethodOffset::word_bytes(ptr_bits).is_some() {
+            return Some(Self::DropInPlace);
+        }
+        match VtableMethodOffset::from_ptr_bits(ptr_bits, byte_offset) {
+            Some(method) => Some(Self::Method(method)),
+            None => None,
+        }
+    }
+
+    pub const fn from_u64_ptr_bits(ptr_bits: u8, byte_offset: u64) -> Option<Self> {
+        if byte_offset == 0 {
+            return Self::from_ptr_bits(ptr_bits, 0);
+        }
+        match VtableMethodOffset::from_u64_ptr_bits(ptr_bits, byte_offset) {
+            Some(method) => Some(Self::Method(method)),
+            None => None,
+        }
+    }
+
+    pub const fn byte_offset(self) -> i32 {
+        match self {
+            Self::DropInPlace => 0,
+            Self::Method(method) => method.byte_offset(),
+        }
+    }
+
+    pub const fn as_method(self) -> Option<VtableMethodOffset> {
+        match self {
+            Self::DropInPlace => None,
+            Self::Method(method) => Some(method),
+        }
+    }
+}
+
 /// If `call_inst` is an `Op::CallIndirect` whose callee pointer is loaded from a vtable slot
-/// (`Op::Load(vt_ptr, byte_off)`), returns `Some((vt_ptr_val, known_vtable_ref, byte_off, sig_id))`:
+/// (`Op::Load(vt_ptr, byte_off)`), returns `Some((vt_ptr_val, known_vtable_ref, slot, sig_id))`:
 /// - `vt_ptr_val` is the SSA value index of the base vtable pointer (unwrapped through `Freeze`),
 /// - `known_vtable_ref = Some(ref_id)` when `vt_ptr` is `Op::DataAddr(ref_id)` with
 ///   `RefKind::Vtable` (exact concrete vtable -> unconditionally devirtualizable!),
 /// - `known_vtable_ref = None` for a split fat-pointer forwarding thunk. This shape
 ///   alone is not a closed-world proof of the possible incoming metadata values.
-pub fn find_vtable_load_base(view: View<'_>, call_inst: usize) -> Option<(u32, Option<RefId>, i32, SigId)> {
+pub fn find_vtable_load_base(
+    view: View<'_>,
+    call_inst: usize,
+) -> Option<(u32, Option<RefId>, VtableSlotOffset, SigId)> {
     if call_inst >= view.len() || view.op(call_inst) != Op::CallIndirect {
         return None;
     }
@@ -149,16 +265,8 @@ pub fn find_vtable_load_base(view: View<'_>, call_inst: usize) -> Option<(u32, O
     let load = view.extra.get(to_idx(*view.data.get(fp_idx)?)..)?;
     let base_val = unwrap_freeze(view, *load.first()?);
     let byte_off = load.get(1)?.cast_signed();
-    let word = if view.head.ptr_bits == 64 {
-        8
-    } else if view.head.ptr_bits == 32 {
-        4
-    } else {
-        return None;
-    };
-    if byte_off < 0 || byte_off % word != 0 || (byte_off != 0 && byte_off < 3 * word) {
-        return None;
-    }
+    let Ok(ptr_bits) = u8::try_from(view.head.ptr_bits) else { return None };
+    let slot = VtableSlotOffset::from_ptr_bits(ptr_bits, byte_off)?;
     let base_idx = to_idx(base_val);
     if base_idx >= view.len() {
         return None;
@@ -167,15 +275,16 @@ pub fn find_vtable_load_base(view: View<'_>, call_inst: usize) -> Option<(u32, O
         let vt_ref = RefId(*view.data.get(base_idx)?);
         let rec = view.refs.get(vt_ref.index())?;
         return (RefKind::from_word(rec.kind) == Some(RefKind::Vtable))
-            .then_some((base_val, Some(vt_ref), byte_off, sig_id));
+            .then_some((base_val, Some(vt_ref), slot, sig_id));
     }
     // An aligned callback field is not evidence of a vtable. Recognize only
     // (data, metadata, args...) -> metadata[slot](data, args...), with the
     // two pointer halves adjacent at entry and metadata absent from the call.
+    let VtableSlotOffset::Method(_) = slot else { return None };
     let entry = view.sigs.get(to_idx(view.head.sig))?;
     let method = view.sigs.get(sig_id.index())?;
     let argc = to_idx(*call.get(2)?);
-    if byte_off < 3 * word || base_idx != 1 || argc == 0 || usize::from(method.params) != argc
+    if base_idx != 1 || argc == 0 || usize::from(method.params) != argc
         || usize::from(entry.params) != argc.checked_add(1)?
         || entry.conv != method.conv || entry.rets != method.rets || entry.bits != 0 || method.bits != 0
         || view.op(0) != Op::Param || view.op(1) != Op::Param
@@ -189,14 +298,23 @@ pub fn find_vtable_load_base(view: View<'_>, call_inst: usize) -> Option<(u32, O
             return None;
         }
     }
-    Some((base_val, None, byte_off, sig_id))
+    Some((base_val, None, slot, sig_id))
+}
+
+/// Returns the known vtable (if any), callable slot and signature of a vtable load.
+#[inline]
+pub fn find_vtable_load_slot(
+    view: View<'_>,
+    call_inst: usize,
+) -> Option<(Option<RefId>, VtableSlotOffset, SigId)> {
+    find_vtable_load_base(view, call_inst).map(|(_, vt, slot, sig)| (vt, slot, sig))
 }
 
 /// If `call_inst` is an `Op::CallIndirect` whose callee pointer is loaded from a vtable slot
 /// (`Op::Load(vt_ptr, byte_off)`), returns `Some((known_vtable_ref, byte_off, sig_id))`.
 #[inline]
 pub fn find_vtable_load_site(view: View<'_>, call_inst: usize) -> Option<(Option<RefId>, i32, SigId)> {
-    find_vtable_load_base(view, call_inst).map(|(_, known_vt, off, sig)| (known_vt, off, sig))
+    find_vtable_load_slot(view, call_inst).map(|(vt, slot, sig)| (vt, slot.byte_offset(), sig))
 }
 
 /// Unconditionally rewrites provably single-target `Op::CallIndirect` sites into direct `Op::Call`
@@ -594,6 +712,109 @@ mod tests {
     };
 
     #[test]
+    fn vtable_slot_layout_and_method_indices() {
+        use super::{VtableMethodOffset as Method, VtableSlotOffset as Slot};
+
+        assert_eq!(Method::new_64(12), None);
+        assert_eq!(Method::new_64(24), Method::from_slot_index(64, 0));
+        assert_eq!(Method::from_slot_index(32, 0).unwrap().method_index(64), None);
+        assert_eq!(Method::from_ptr_bits(32, 28).unwrap().method_index(64), None);
+        for (bits, word, first) in [(32, 4, 12), (64, 8, 24)] {
+            assert_eq!(Method::word_bytes(bits), Some(word));
+            assert_eq!(Method::min_bytes(bits), Some(first));
+            assert_eq!(Method::from_ptr_bits(bits, 0), None);
+            assert_eq!(Slot::from_ptr_bits(bits, 0), Some(Slot::DropInPlace));
+            assert_eq!(Slot::from_u64_ptr_bits(bits, 0), Some(Slot::DropInPlace));
+            assert_eq!(Slot::DropInPlace.byte_offset(), 0);
+            assert_eq!(Slot::DropInPlace.as_method(), None);
+            for offset in [i32::MIN, -word, 1, word, 2 * word, first - 1, first + 1, i32::MAX] {
+                assert_eq!(Method::from_ptr_bits(bits, offset), None);
+                assert_eq!(Slot::from_ptr_bits(bits, offset), None);
+                assert_eq!(Slot::from_u64_ptr_bits(bits, u64::from(offset.cast_unsigned())), None);
+            }
+            let last = (i32::MAX / word - 3).cast_unsigned();
+            for index in [0, 1, 17, last] {
+                let offset = first + word * index.cast_signed();
+                let wide = u64::from(offset.cast_unsigned());
+                let method = Method::from_slot_index(bits, index).unwrap();
+                assert_eq!(method.byte_offset(), offset);
+                assert_eq!(method.method_index(bits), Some(index));
+                assert_eq!(Method::from_ptr_bits(bits, offset), Some(method));
+                assert_eq!(Method::from_u64_ptr_bits(bits, wide), Some(method));
+                let slot = Slot::Method(method);
+                assert_eq!(slot.as_method(), Some(method));
+                assert_eq!(slot.byte_offset(), offset);
+                assert_eq!(Slot::from_ptr_bits(bits, offset), Some(slot));
+                assert_eq!(Slot::from_u64_ptr_bits(bits, wide), Some(slot));
+            }
+            assert_eq!(Method::from_slot_index(bits, last + 1), None);
+            assert_eq!(Method::from_slot_index(bits, u32::MAX), None);
+            for offset in [1 << 31, 1 << 32, (1 << 32) + 24, u64::MAX] {
+                assert_eq!(Method::from_u64_ptr_bits(bits, offset), None);
+                assert_eq!(Slot::from_u64_ptr_bits(bits, offset), None);
+            }
+        }
+        for bits in [0, 16, 128, u8::MAX] {
+            assert_eq!(Method::word_bytes(bits), None);
+            assert_eq!(Method::min_bytes(bits), None);
+            assert_eq!(Method::from_slot_index(bits, 0), None);
+            assert_eq!(Method::new_64(24).unwrap().method_index(bits), None);
+            assert_eq!(Slot::from_ptr_bits(bits, 0), None);
+            assert_eq!(Slot::from_u64_ptr_bits(bits, 24), None);
+        }
+    }
+
+    #[test]
+    fn only_known_vtables_can_dispatch_drop() {
+        for bits in [32u8, 64] {
+            let word = VtableMethodOffset::word_bytes(bits).unwrap();
+            let first = VtableMethodOffset::from_slot_index(bits, 0).unwrap();
+            for (offset, expected) in [
+                (0, Some(VtableSlotOffset::DropInPlace)),
+                (word, None),
+                (2 * word, None),
+                (first.byte_offset(), Some(VtableSlotOffset::Method(first))),
+                (first.byte_offset() + 1, None),
+            ] {
+                let mut b = Builder::<TestHeap, Full>::new_in(u32::from(bits), TestHeap);
+                let ptr = Param::of(Ty::PTR);
+                let sig = b.sig(Conv::C, Variadic::No, &[ptr], &[ptr]);
+                let thunk = b.sig(Conv::C, Variadic::No, &[ptr, ptr], &[ptr]);
+                b.set_signature(thunk);
+                let vt = b.reference(RefKind::Vtable, 0);
+                let entry = b.create_block(BlockKind::Normal);
+                b.begin(entry);
+                let data = b.param(Ty::PTR);
+                let metadata = b.param(Ty::PTR);
+                let known = b.data_addr(vt);
+                let fp = b.load(Ty::PTR, Flags::NONE, known, offset, MemAttrs::aligned(0));
+                let exact = b.call_indirect(Flags::NONE, fp, sig, &[data]);
+                let fp = b.load(Ty::PTR, Flags::NONE, metadata, offset, MemAttrs::aligned(0));
+                let dynamic = b.call_indirect(Flags::NONE, fp, sig, &[data]);
+                b.ret(&[dynamic]);
+                let f = b.finish_checked().unwrap();
+                assert_eq!(
+                    find_vtable_load_slot(f.view(), exact.index()),
+                    expected.map(|s| (Some(vt), s, sig)),
+                );
+                assert_eq!(
+                    find_vtable_load_site(f.view(), exact.index()),
+                    expected.map(|_| (Some(vt), offset, sig)),
+                );
+                let method = expected.filter(|s| matches!(s, VtableSlotOffset::Method(_)));
+                assert_eq!(
+                    find_vtable_load_slot(f.view(), dynamic.index()),
+                    method.map(|s| (None, s, sig)),
+                );
+                assert_eq!(
+                    find_vtable_load_site(f.view(), dynamic.index()),
+                    method.map(|_| (None, offset, sig)),
+                );
+            }
+        }
+    }
+
+    #[test]
     fn signature_hash_uses_members_not_local_row_numbers() {
         let fingerprint = |prefix: bool, last: Ty| {
             let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
@@ -618,7 +839,7 @@ mod tests {
         let entry = b.create_block(BlockKind::Normal);
         b.begin(entry);
         let obj = b.param(Ty::PTR);
-        let callback = b.load(Ty::PTR, Flags::NONE, obj, 24, MemAttrs::aligned(3));
+        let callback = b.load(Ty::PTR, Flags::NONE, obj, VtableMethodOffset::MIN_BYTES_64, MemAttrs::aligned(3));
         let first = b.call_indirect(Flags::PURE, callback, sig, &[obj]);
         let second = b.call_indirect(Flags::PURE, callback, sig, &[first]);
         b.ret(&[second]);

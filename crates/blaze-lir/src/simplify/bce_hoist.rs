@@ -27,7 +27,7 @@
 use core::alloc::Allocator;
 
 use blaze_hash::{FixedState, Map, MapOpts, Set, SetOpts};
-use blaze_own::{BrandedAlloc, LinearGuard, Vec, with_brand};
+use blaze_own::{BrandedAlloc, LinearGuard, Vec};
 
 use super::{
     counted::{
@@ -1577,9 +1577,8 @@ fn find_version_plan<A: Allocator + Copy>(
     if counted.is_empty() {
         return None;
     }
-    with_brand(|brand| {
-    let balloc = BrandedAlloc::new(alloc, brand);
-    let value_info = LinearGuard::new(ValueInfo::analyze(*view, &balloc), |v| v.free(&balloc));
+    BrandedAlloc::scope(alloc, |balloc| {
+    let value_info = LinearGuard::new(ValueInfo::analyze(*view, balloc), |v| v.free(balloc));
 
     // Order candidate loops outermost-first (descending block count, deterministic tie-break on header).
     let mut order = blaze_own::LinearGuard::new(

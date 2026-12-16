@@ -25,7 +25,7 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::{BrandedAlloc, LinearGuard, Vec, with_brand};
+use blaze_own::{BrandedAlloc, LinearGuard, Vec};
 
 use super::{
     SimplifyError,
@@ -1215,9 +1215,8 @@ fn fold_value_info_facts<A: Allocator + Copy>(
         return false;
     }
 
-    with_brand(|brand| {
-    let balloc = BrandedAlloc::new(alloc, brand);
-    let vi = LinearGuard::new(ValueInfo::analyze(*view, &balloc), |v| v.free(&balloc));
+    BrandedAlloc::scope(alloc, |balloc| {
+    let vi = LinearGuard::new(ValueInfo::analyze(*view, balloc), |v| v.free(balloc));
     #[cfg(test)]
     {
         *work = work.saturating_add(vi.analyze_work());

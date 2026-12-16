@@ -4015,7 +4015,7 @@ impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for ValueInfo<'id
 
 #[cfg(test)]
 mod tests {
-    use blaze_own::{BrandedAlloc, LinearGuard, testing::TestHeap, with_brand};
+    use blaze_own::{BrandedAlloc, LinearGuard, testing::TestHeap};
 
     use super::{ConstRange, KnownBits, ValFact, ValueInfo, eval_icmp_facts, eval_op_fact, width_mask};
     use crate::{
@@ -4065,9 +4065,8 @@ mod tests {
         b.ret(&[mret]);
 
         let func = b.finish_checked().expect("builds");
-        with_brand(|brand| {
-            let balloc = BrandedAlloc::new(TestHeap, brand);
-            let info = LinearGuard::new(ValueInfo::analyze(func.view(), &balloc), |v| v.free(&balloc));
+        BrandedAlloc::scope(TestHeap, |balloc| {
+            let info = LinearGuard::new(ValueInfo::analyze(func.view(), balloc), |v| v.free(balloc));
 
             assert!(info.is_nonzero(hit, a.index()));
             assert_ne!(info.known_bits(hit, a.index()).ones & 0x40_0000, 0);
@@ -4103,9 +4102,8 @@ mod tests {
         bn.ret(&[zn]);
 
         let func_n = bn.finish_checked().expect("builds");
-        with_brand(|brand| {
-            let balloc = BrandedAlloc::new(TestHeap, brand);
-            let info_n = LinearGuard::new(ValueInfo::analyze(func_n.view(), &balloc), |v| v.free(&balloc));
+        BrandedAlloc::scope(TestHeap, |balloc| {
+            let info_n = LinearGuard::new(ValueInfo::analyze(func_n.view(), balloc), |v| v.free(balloc));
             assert!(!info_n.is_nonzero(hn, an.index()));
             assert_eq!(info_n.eval_icmp(hn, IntCond::Eq, an.index(), zn.index()), None);
         });
@@ -4131,9 +4129,8 @@ mod tests {
         bl.ret(&[zl]);
 
         let func_l = bl.finish_checked().expect("builds");
-        with_brand(|brand| {
-            let balloc = BrandedAlloc::new(TestHeap, brand);
-            let info_l = LinearGuard::new(ValueInfo::analyze(func_l.view(), &balloc), |v| v.free(&balloc));
+        BrandedAlloc::scope(TestHeap, |balloc| {
+            let info_l = LinearGuard::new(ValueInfo::analyze(func_l.view(), balloc), |v| v.free(balloc));
             assert!(info_l.is_nonzero(hl, al.index()));
             assert_ne!(info_l.known_bits(hl, al.index()).ones & 0x40_0000, 0);
             assert!(!info_l.is_nonzero(ml, al.index()));
@@ -4177,9 +4174,8 @@ mod tests {
         b.ret(&[mret]);
 
         let func = b.finish_checked().expect("builds");
-        with_brand(|brand| {
-            let balloc = BrandedAlloc::new(TestHeap, brand);
-            let info = LinearGuard::new(ValueInfo::analyze(func.view(), &balloc), |v| v.free(&balloc));
+        BrandedAlloc::scope(TestHeap, |balloc| {
+            let info = LinearGuard::new(ValueInfo::analyze(func.view(), balloc), |v| v.free(balloc));
             assert!(info.is_nonzero(hit, prev_entry.index()));
             assert_ne!(info.known_bits(hit, prev_entry.index()).ones & 0x40_0000, 0);
             assert_eq!(info.eval_icmp(hit, IntCond::Eq, prev_entry.index(), zero.index()), Some(false));
@@ -4209,9 +4205,8 @@ mod tests {
         bn.ret(&[merged]);
 
         let func_n = bn.finish_checked().expect("builds");
-        with_brand(|brand| {
-            let balloc = BrandedAlloc::new(TestHeap, brand);
-            let info_n = LinearGuard::new(ValueInfo::analyze(func_n.view(), &balloc), |v| v.free(&balloc));
+        BrandedAlloc::scope(TestHeap, |balloc| {
+            let info_n = LinearGuard::new(ValueInfo::analyze(func_n.view(), balloc), |v| v.free(balloc));
             assert!(!info_n.is_nonzero(hn, merged.index()));
             assert_eq!(info_n.eval_icmp(hn, IntCond::Eq, merged.index(), zn.index()), None);
         });
@@ -4245,9 +4240,8 @@ mod tests {
         b.ret(&[sel]);
 
         let func = b.finish_checked().expect("builds");
-        with_brand(|brand| {
-            let balloc = BrandedAlloc::new(TestHeap, brand);
-            let info = LinearGuard::new(ValueInfo::analyze(func.view(), &balloc), |v| v.free(&balloc));
+        BrandedAlloc::scope(TestHeap, |balloc| {
+            let info = LinearGuard::new(ValueInfo::analyze(func.view(), balloc), |v| v.free(balloc));
 
             assert_eq!(info.max_u64(guarded, offset.index()), Some(7));
             assert_eq!(info.max_u64(guarded, shl.index()), Some(14));
@@ -4284,9 +4278,8 @@ mod tests {
         b.ret(&[c4]);
 
         let func = b.finish_checked().expect("builds");
-        with_brand(|brand| {
-            let balloc = BrandedAlloc::new(TestHeap, brand);
-            let info = LinearGuard::new(ValueInfo::analyze(func.view(), &balloc), |v| v.free(&balloc));
+        BrandedAlloc::scope(TestHeap, |balloc| {
+            let info = LinearGuard::new(ValueInfo::analyze(func.view(), balloc), |v| v.free(balloc));
             assert_eq!(info.range(in_range, x.index()), ConstRange { lo: 4, hi: 9 });
             assert!(info.is_nonzero(in_range, x.index()));
             assert_eq!(info.max_u64(in_range, x.index()), Some(9));
@@ -4330,9 +4323,8 @@ mod tests {
         b.ret(&[was_rep]);
 
         let func = b.finish_checked().expect("builds");
-        with_brand(|brand| {
-            let balloc = BrandedAlloc::new(TestHeap, brand);
-            let info = LinearGuard::new(ValueInfo::analyze(func.view(), &balloc), |v| v.free(&balloc));
+        BrandedAlloc::scope(TestHeap, |balloc| {
+            let info = LinearGuard::new(ValueInfo::analyze(func.view(), balloc), |v| v.free(balloc));
 
             assert!(info.is_bool_01(header, was_rep.index()));
             assert!(info.is_bool_01(body, was_rep.index()));
@@ -4374,9 +4366,8 @@ mod tests {
         bn.ret(&[rep_bad]);
 
         let func_n = bn.finish_checked().expect("builds");
-        with_brand(|brand| {
-            let balloc = BrandedAlloc::new(TestHeap, brand);
-            let info_n = LinearGuard::new(ValueInfo::analyze(func_n.view(), &balloc), |v| v.free(&balloc));
+        BrandedAlloc::scope(TestHeap, |balloc| {
+            let info_n = LinearGuard::new(ValueInfo::analyze(func_n.view(), balloc), |v| v.free(balloc));
             assert!(!info_n.is_bool_01(hn, rep_bad.index()));
             assert!(!info_n.is_bool_01_global(rep_bad.index()));
             assert_eq!(info_n.range(hn, rep_bad.index()), ConstRange { lo: 0, hi: 2 });
@@ -4578,9 +4569,8 @@ mod tests {
         let c = b.iconst(Ty::I32, 5);
         b.ret(&[c]);
         let f = b.finish_checked().expect("builds");
-        with_brand(|brand| {
-            let balloc = BrandedAlloc::new(TestHeap, brand);
-            let info = LinearGuard::new(ValueInfo::analyze(f.view(), &balloc), |v| v.free(&balloc));
+        BrandedAlloc::scope(TestHeap, |balloc| {
+            let info = LinearGuard::new(ValueInfo::analyze(f.view(), balloc), |v| v.free(balloc));
             assert!(info.dominates(Block(0), Block(0)));
             assert_eq!(info.max_u64(Block(0), c.index()), Some(5));
         });
@@ -4735,9 +4725,8 @@ mod tests {
 
         // Measure 64-way vs 256-way switch (4x scale).
         let (f_sw64, _, _, _, _, _) = build_switch_cfg(64);
-        let work_sw64 = with_brand(|brand| {
-            let balloc = BrandedAlloc::new(TestHeap, brand);
-            let vi_sw64 = LinearGuard::new(ValueInfo::analyze(f_sw64.view(), &balloc), |v| v.free(&balloc));
+        let work_sw64 = BrandedAlloc::scope(TestHeap, |balloc| {
+            let vi_sw64 = LinearGuard::new(ValueInfo::analyze(f_sw64.view(), balloc), |v| v.free(balloc));
             let mut q_sw64 = 0u64;
             for blk in 0..f_sw64.view().blocks() {
                 let block = Block(u32::try_from(blk).unwrap_or(0));
@@ -4749,9 +4738,8 @@ mod tests {
         });
 
         let (f_sw256, entry_sw, cases_sw, scrut_sw, d5_sw, _) = build_switch_cfg(256);
-        let work_sw256 = with_brand(|brand| {
-            let balloc = BrandedAlloc::new(TestHeap, brand);
-            let vi_sw256 = LinearGuard::new(ValueInfo::analyze(f_sw256.view(), &balloc), |v| v.free(&balloc));
+        let work_sw256 = BrandedAlloc::scope(TestHeap, |balloc| {
+            let vi_sw256 = LinearGuard::new(ValueInfo::analyze(f_sw256.view(), balloc), |v| v.free(balloc));
             let mut q_sw256 = 0u64;
             for blk in 0..f_sw256.view().blocks() {
                 let block = Block(u32::try_from(blk).unwrap_or(0));
@@ -4787,9 +4775,8 @@ mod tests {
 
         // Measure 64-deep vs 256-deep diamond CFG (4x scale; 256-deep has ~770 blocks, depth > 256).
         let (f_d64, _, _, _, _, _, _) = build_deep_diamond_cfg(64);
-        let work_d64 = with_brand(|brand| {
-            let balloc = BrandedAlloc::new(TestHeap, brand);
-            let vi_d64 = LinearGuard::new(ValueInfo::analyze(f_d64.view(), &balloc), |v| v.free(&balloc));
+        let work_d64 = BrandedAlloc::scope(TestHeap, |balloc| {
+            let vi_d64 = LinearGuard::new(ValueInfo::analyze(f_d64.view(), balloc), |v| v.free(balloc));
             let mut q_d64 = 0u64;
             for blk in 0..f_d64.view().blocks() {
                 let block = Block(u32::try_from(blk).unwrap_or(0));
@@ -4801,9 +4788,8 @@ mod tests {
         });
 
         let (f_d256, h0, l0, h256, x_d, c100_d, g3_d) = build_deep_diamond_cfg(256);
-        let work_d256 = with_brand(|brand| {
-            let balloc = BrandedAlloc::new(TestHeap, brand);
-            let vi_d256 = LinearGuard::new(ValueInfo::analyze(f_d256.view(), &balloc), |v| v.free(&balloc));
+        let work_d256 = BrandedAlloc::scope(TestHeap, |balloc| {
+            let vi_d256 = LinearGuard::new(ValueInfo::analyze(f_d256.view(), balloc), |v| v.free(balloc));
             let mut q_d256 = 0u64;
             for blk in 0..f_d256.view().blocks() {
                 let block = Block(u32::try_from(blk).unwrap_or(0));

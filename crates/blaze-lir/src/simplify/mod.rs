@@ -177,7 +177,10 @@ pub use coro_opt::{
     CoroFramePlan, CoroFrameSlot, CoroFrameStats, pack_coroutine_frame_colored,
 };
 pub use dce::{coalesce_cfg, dead, dead_strip_assumes};
-pub use devirt::{DevirtOutput, DevirtStats, IndirectTarget, speculative_devirt};
+pub use devirt::{
+    DevirtOutput, DevirtStats, IndirectTarget, VtableMethodOffset, VtableSlotOffset,
+    find_vtable_load_slot, speculative_devirt,
+};
 // LTO has its own interprocedural escape summaries and larger layout budget.
 pub use escape_analysis::{
     AllocRole, EscapeOutput, EscapeStats, EscapeSummary, promote_heap_to_stack, summarize_escape,

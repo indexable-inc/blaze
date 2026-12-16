@@ -5,7 +5,7 @@
 use core::fmt;
 
 use blaze_own::cap::Vec;
-use blaze_own::{Alloc, BrandedAlloc, DropWith, LinearGuard, with_brand};
+use blaze_own::{Alloc, BrandedAlloc, DropWith, LinearGuard};
 
 use super::{
     aegraph::{emit_int_const, is_commutative},
@@ -3840,9 +3840,8 @@ fn egraph_changes<'a, P: RulePlantPolicy>(
     let view = promoted.as_ref().map_or(view, |(func, _)| func.view());
     let promoted_cfg = promoted.as_ref().map(|_| CfgAnalysis::build(&view, alloc));
     let cfg = promoted_cfg.as_ref().unwrap_or(&initial_cfg);
-    let (replacement, stats) = with_brand(|brand| {
-        let branded = BrandedAlloc::new(alloc, brand);
-        let facts = LinearGuard::new(ValueInfo::analyze(view, &branded), |f| f.free(&branded));
+    let (replacement, stats) = BrandedAlloc::scope(alloc, |branded| {
+        let facts = LinearGuard::new(ValueInfo::analyze(view, branded), |f| f.free(branded));
         rewrite_with_facts::<P>(view, cfg, &facts, cpu, tagphi_promoted, fuel, alloc)
     })?;
     Ok((replacement.or_else(|| promoted.map(|(func, _)| func)), stats))

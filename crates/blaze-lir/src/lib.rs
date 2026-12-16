@@ -184,8 +184,9 @@ pub use simplify::{
     cert_validate, certified_opt, validate_pass_bv_lrat, verify_optimizer_rewrite_suite,
 };
 pub use simplify::{
-    ParamProof, SemProofOutput, SemProofStats, aegraph, amac, apply_semantic_proofs,
-    apply_semantic_proofs_auto, bce, bce_hoist, coldsplit, coro_opt, devirt, escape, gemm,
+    ParamProof, SemProofOutput, SemProofStats, VtableMethodOffset, VtableSlotOffset,
+    aegraph, amac, apply_semantic_proofs, apply_semantic_proofs_auto, bce, bce_hoist,
+    coldsplit, coro_opt, devirt, escape, find_vtable_load_slot, gemm,
     ifconv, jump_thread, licm, loopnest, mach_egraph, modulo_sched, prefetch, reg_budget,
     rvsdg, sched, semproof, simd_idioms, slp, soa, stream_fusion, superopt, taildup, thread_jumps,
     unroll, unswitch, vectorize,
