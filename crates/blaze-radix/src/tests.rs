@@ -151,7 +151,7 @@ fn sort_by_key_moves_owned_items_stably_and_keys_each_once() {
                 it.0
             });
             assert_eq!(got, want, "n {n}, shape {shape}");
-            assert_eq!(calls.into_inner(), if n < 2 { 0 } else { n }, "one key per item");
+            assert_eq!(calls.into_inner(), n, "one key per item");
         }
     }
 }

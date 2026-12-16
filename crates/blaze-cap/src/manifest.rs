@@ -335,7 +335,7 @@ pub fn decode_blzcap_planted<'id, A: Allocator>(
     let trailer = bytes.get(payload_len..).ok_or(ManifestError::Truncated)?;
 
     let computed = blaze_blake3::hash(payload);
-    if plant != CapPlant::SkipManifestTrailerVerify && trailer != computed {
+    if !plant.active(CapPlant::SkipManifestTrailerVerify) && trailer != computed {
         return Err(ManifestError::DigestMismatch);
     }
 

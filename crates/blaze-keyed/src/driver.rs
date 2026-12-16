@@ -137,7 +137,7 @@ use blaze_ids::ContentId;
 use crate::{
     Plant,
     exec::{Executor, LOCAL_TASKS},
-    front::FileItems,
+    front::{FileItems, table_route},
     kind::{
         Body, Certificate, CodeRecord, Key, Kind, Layout, Mark, MarkInputs, Namespace, PlanRecord, ProgramManifest, Shape, SpanTable, Steps,
         Surface, Tag, UnitChunk, UnitManifest,
@@ -1005,27 +1005,15 @@ fn memo_get<M: Memo>(memo: &M, arena: Arena, tag: Tag, key: ContentId) -> Option
     found.map(Aligned::copy_from)
 }
 
-fn memo_keep<M: Memo>(memo: &mut M, arena: Arena, holds: AnyHolds<'_>, bytes: &[u8]) {
-    if let Some(holds) = holds.get::<Mark>() {
-        memo.keep(arena, &holds, bytes);
-    } else if let Some(holds) = holds.get::<UnitManifest>() {
-        memo.keep(arena, &holds, bytes);
-    } else if let Some(holds) = holds.get::<UnitChunk>() {
-        memo.keep(arena, &holds, bytes);
-    } else if let Some(holds) = holds.get::<Body>() {
-        memo.keep(arena, &holds, bytes);
-    } else if let Some(holds) = holds.get::<Surface>() {
-        memo.keep(arena, &holds, bytes);
-    }
+fn memo_keep<'s, M: Memo, K: Kind>(memo: &mut M, arena: Arena, hit: proof::Hit<'s, '_, K>) -> AnyHolds<'s> {
+    memo.keep(arena, &hit);
+    hit.holds().into()
 }
 
 /// Reject invalid output before it can enter the store or resident memo.
 fn validate_rows(u: u32, owner: Owner, s: u32, item: StableId, facts: &[Fact]) -> Result<(), Failure> {
     let may_make = |fact: &Fact| {
-        if matches!(record::kind_of(&fact.id), Some(record::FactKind::Mir | record::FactKind::SpanFile)) {
-            return false;
-        }
-        match record::route(&fact.id) {
+        match table_route(&fact.id) {
             Ok(Route::Asker) => s == SURFACE,
             Ok(Route::Surface(table)) => s == SURFACE && table == owner,
             Ok(Route::Made(table)) => s != SURFACE && table == owner,
@@ -1039,18 +1027,35 @@ fn validate_rows(u: u32, owner: Owner, s: u32, item: StableId, facts: &[Fact]) -
     Ok(())
 }
 
-/// The checked record a slot found or made: its address and root.
-fn read_slot(slot: u32, key: ContentId, bytes: &[u8]) -> Result<(ContentId, &Traced), RecordError> {
-    match slot {
-        SURFACE => record::check_read::<Surface>(bytes, Key::from_id(key)).map(|(at, root)| (at.id(), root)),
-        _ => record::check_read::<Body>(bytes, Key::from_id(key)).map(|(at, root)| (at.id(), root)),
+/// A surface runs before its own table exists. Neither task can replay
+/// the driver's private MIR and span-file reads.
+fn slot_readable(slot: u32, id: &ContentId) -> bool {
+    match table_route(id) {
+        Ok(Route::Asker) => slot != SURFACE,
+        Ok(Route::Outside | Route::Surface(_) | Route::Made(_)) => true,
+        Err(_) => false,
     }
 }
 
-fn holds_slot<'s>(snap: Snapshot<'s>, slot: u32, address: ContentId, bytes: &[u8]) -> Result<AnyHolds<'s>, RecordError> {
+/// The checked record a slot found or made: its address and root.
+fn read_slot(slot: u32, key: ContentId, bytes: &[u8]) -> Result<(ContentId, &Traced), RecordError> {
+    let (address, root) = match slot {
+        SURFACE => record::check_read::<Surface>(bytes, Key::from_id(key)).map(|(at, root)| (at.id(), root)),
+        _ => record::check_read::<Body>(bytes, Key::from_id(key)).map(|(at, root)| (at.id(), root)),
+    }?;
+    let reads = root.reads.follow(bytes).map_err(RecordError::Format)?;
+    if let Some(at) = reads.iter().position(|read| !slot_readable(slot, &read.id)) {
+        return Err(malformed(at, "unit read"));
+    }
+    Ok((address, root))
+}
+
+fn keep_slot<'s, M: Memo>(
+    memo: &mut M, arena: Arena, snap: Snapshot<'s>, slot: u32, address: ContentId, bytes: &[u8],
+) -> Result<AnyHolds<'s>, RecordError> {
     match slot {
-        SURFACE => proof::hit::<Surface>(snap, Key::from_id(address), bytes).map(|hit| hit.holds().into()),
-        _ => proof::hit::<Body>(snap, Key::from_id(address), bytes).map(|hit| hit.holds().into()),
+        SURFACE => Ok(memo_keep(memo, arena, proof::hit::<Surface>(snap, Key::from_id(address), bytes)?)),
+        _ => Ok(memo_keep(memo, arena, proof::hit::<Body>(snap, Key::from_id(address), bytes)?)),
     }
 }
 
@@ -1406,11 +1411,11 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
 
     /// Unit `unit`'s universe digest, once settled.
     pub fn universe(&self, unit: u32) -> Option<ContentId> {
-        self.units.get(unit as usize).and_then(|unit| unit.universe)
+        self.units.get(unit as usize).filter(|unit| unit.state == UnitState::Complete).and_then(|unit| unit.universe)
     }
 
-    /// Every failure of the request, in the order of what failed (units by index, then their
-    /// items, then programs): the outcome's `why` is the first. Empty unless it failed.
+    /// A fatal driver error first, then task failures by unit, item and program.
+    /// The first cause is the failed outcome's `why`.
     pub fn failures(&self) -> impl Iterator<Item = &Failure> + '_ {
         self.failures.iter().map(|(_, why)| why)
     }
@@ -1475,6 +1480,11 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
     }
 
     fn fail(&mut self, why: Failure) {
+        if self.done() {
+            return;
+        }
+        self.failures.sort_by_key(|(at, _)| *at);
+        self.failures.insert(0, ((NO_UNIT, SURFACE), why.clone()));
         let ran = self.ran;
         self.finish(Outcome::Failed { ran, why });
     }
@@ -2150,7 +2160,7 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
             Err(why) => return self.fail(Failure::Record { tag: Mark::TAG, key: key.id(), why }),
         };
         let (holds, root) = (hit.holds(), *hit.root());
-        memo_keep(&mut *self.memo, u, holds.into(), bytes);
+        self.memo.keep(u, &hit);
         if M::AUDIT {
             self.ran.checks.audits += 1;
             self.units[u as usize].audit_mark = Some(Aligned::copy_from(bytes));
@@ -2197,13 +2207,14 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
         let Some(address) = self.units[u as usize].plan_last else {
             return self.fail(Failure::Misused("a last manifest read for a unit with none"));
         };
-        let last = match read_last(address, bytes, self.alloc) {
+        let hit = match proof::hit(self.snap, address, bytes) {
+            Ok(hit) => hit,
+            Err(why) => return self.fail(Failure::Record { tag: UnitManifest::TAG, key: address.id(), why }),
+        };
+        let last = match read_last(&hit, self.alloc) {
             Ok(last) => last,
             Err(why) => return self.fail(Failure::Record { tag: UnitManifest::TAG, key: address.id(), why }),
         };
-        if let Ok(hit) = proof::hit::<UnitManifest>(self.snap, address, bytes) {
-            memo_keep(&mut *self.memo, u, hit.holds().into(), bytes);
-        }
         let alloc = self.alloc;
         let unit = &mut self.units[u as usize];
         let rows = last.dictionary.len();
@@ -2218,7 +2229,7 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
         unit.asked_rows.clear();
         unit.asked_ids.clear();
         for (row, fact) in last.dictionary.iter().enumerate() {
-            let other = match record::route(&fact.id) {
+            let other = match table_route(&fact.id) {
                 Ok(Route::Outside) => true,
                 Ok(Route::Surface(owner) | Route::Made(owner)) => owner != unit.owner,
                 Ok(Route::Asker) => false,
@@ -2232,6 +2243,7 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
                 unit.asked_ids.push(fact.id);
             }
         }
+        self.memo.keep(u, &hit);
         unit.last = Some(last);
         // The made table starts as the last manifest's, before any item asks of it: a fact a
         // kept body makes is answered by its row, not as absent.
@@ -2410,14 +2422,17 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
         };
         let state = match record {
             None => ChunkState::Gone,
-            Some(bytes) => match read_chunk(Key::from_id(address), bytes, alloc) {
-                Ok(chunk) => {
-                    if let Ok(hit) = proof::hit::<UnitChunk>(self.snap, Key::from_id(address), bytes) {
-                        memo_keep(&mut *self.memo, u, hit.holds().into(), bytes);
-                    }
-                    ChunkState::Held(chunk)
-                }
-                Err(why) => return self.fail(Failure::Record { tag: UnitChunk::TAG, key: address, why }),
+            Some(bytes) => {
+                let hit = match proof::hit::<UnitChunk>(self.snap, Key::from_id(address), bytes) {
+                    Ok(hit) => hit,
+                    Err(why) => return self.fail(Failure::Record { tag: UnitChunk::TAG, key: address, why }),
+                };
+                let chunk = match read_chunk(&hit, alloc) {
+                    Ok(chunk) => chunk,
+                    Err(why) => return self.fail(Failure::Record { tag: UnitChunk::TAG, key: address, why }),
+                };
+                self.memo.keep(u, &hit);
+                ChunkState::Held(chunk)
             },
         };
         self.units[u as usize].chunks[o as usize] = state;
@@ -2746,9 +2761,8 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
         if let Err(why) = validate_rows(u, unit.owner, s, unit.slots[s as usize].item, facts) {
             return self.fail(why);
         }
-        match holds_slot(self.snap, s, address, bytes) {
+        match keep_slot(self.memo, u, self.snap, s, address, bytes) {
             Ok(holds) => {
-                memo_keep(&mut *self.memo, u, holds, bytes);
                 self.units[u as usize].slots[s as usize].holds = Some(holds);
             }
             Err(why) => return self.fail(Failure::Record { tag: slot_tag(s), key: address, why }),
@@ -2777,6 +2791,9 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
         };
         if let Err(why) = record::sorted_ids(ids) {
             return self.fail(Failure::Record { tag: Shape::TAG, key: node.id(), why });
+        }
+        if let Some(at) = ids.iter().position(|id| !slot_readable(s, id)) {
+            return self.fail(Failure::Record { tag: Shape::TAG, key: node.id(), why: malformed(at, "unit shape") });
         }
         if slot.depth > 0 {
             self.ran.walked += 1;
@@ -2880,7 +2897,6 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
     }
 
     fn ran_slot(&mut self, u: u32, s: u32, record: &[u8]) {
-        let snap = self.snap;
         let alloc = self.alloc;
         let owner = self.units[u as usize].owner;
         let slot = &mut self.units[u as usize].slots[s as usize];
@@ -2908,16 +2924,11 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
         if let Err(why) = validate_rows(u, owner, s, slot.item, facts) {
             return self.fail(why);
         }
-        let holds = match holds_slot(snap, s, address, record) {
-            Ok(holds) => holds,
-            Err(why) => return self.fail(Failure::Record { tag: slot_tag(s), key: address, why }),
-        };
         // The shape is filed at the node the walk ended at, unless it is the shape of the node
         // whose address missed (its record was gone; it is filed again now). The node goes
         // first: a record in the store is reachable from its key's root (a kill between the
         // two leaves a node whose address misses, which a walk passes).
         let same = slot.probing == Probing::Node && slot.probe.len() == reads.len() && slot.probe.iter().zip(reads).all(|(id, read)| *id == read.id);
-        slot.holds = Some(holds);
         slot.asked = address;
         slot.address = address;
         slot.bytes = Some(Aligned::copy_from(record));
@@ -2949,16 +2960,16 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
                 let address = slot.address;
                 return self.fail(Failure::TwoValues { tag: slot_tag(s), key: address });
             }
-            (_, Ok(_)) => {
-                if let (Some(holds), Some(bytes)) = (slot.holds, slot.bytes.as_deref()) {
-                    memo_keep(&mut *self.memo, u, holds, bytes);
-                }
-            }
+            (_, Ok(Put::Written | Put::Same)) => {}
         }
         let Some(bytes) = slot.bytes.take() else {
             return self.fail(Failure::Misused("a record put with no bytes held"));
         };
         let address = slot.address;
+        match keep_slot(self.memo, u, self.snap, s, address, &bytes) {
+            Ok(holds) => slot.holds = Some(holds),
+            Err(why) => return self.fail(Failure::Record { tag: slot_tag(s), key: address, why }),
+        }
         self.settle(u, s, address, &bytes);
     }
 
@@ -3314,9 +3325,9 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
             return self.fail(Failure::Store(StoreFault { what }));
         };
         let surface = self.units[d as usize].surface_key;
-        let facts = match record::check_read::<Surface>(bytes, surface).and_then(|(at, root)| {
-            if at.id() != address {
-                return Err(RecordError::Address { found: at.id(), wanted: address });
+        let facts = match read_slot(SURFACE, surface.id(), bytes).and_then(|(at, root)| {
+            if at != address {
+                return Err(RecordError::Address { found: at, wanted: address });
             }
             root.facts.follow(bytes).map_err(RecordError::Format)
         }) {
@@ -3624,10 +3635,6 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
         if unit.audit_mark.take().is_some_and(|found| *found != mark_bytes[..]) {
             return self.fail(Failure::Audit { tag: Mark::TAG, address: mark.id(), first: First::Payload });
         }
-        match proof::hit::<Mark>(self.snap, mark, &mark_bytes) {
-            Ok(hit) => unit.mark_holds = Some(hit.holds()),
-            Err(why) => return self.fail(Failure::Record { tag: Mark::TAG, key: mark.id(), why }),
-        }
         unit.manifest = Some(manifest);
         unit.universe = Some(universe);
         unit.surface_result = surface_result;
@@ -3697,9 +3704,15 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
         let unit = &mut self.units[u as usize];
         unit.puts -= 1;
         if work == Work::PutMark(u) {
-            if let (Some(holds), Some(bytes)) = (unit.mark_holds, unit.mark_out.take()) {
-                memo_keep(&mut *self.memo, u, holds.into(), &bytes);
-            }
+            let Some(bytes) = unit.mark_out.take() else {
+                return self.fail(Failure::Misused("a mark put with no bytes held"));
+            };
+            let hit = match proof::hit(self.snap, unit.mark, &bytes) {
+                Ok(hit) => hit,
+                Err(why) => return self.fail(Failure::Record { tag, key, why }),
+            };
+            self.memo.keep(u, &hit);
+            unit.mark_holds = Some(hit.holds());
             return self.unit_complete(u);
         }
         if unit.puts == 0 {
@@ -3921,8 +3934,10 @@ fn malformed(at: usize, what: &'static str) -> RecordError {
 }
 
 /// The last manifest's root, checked and copied out: every index in its bounds.
-fn read_last<A: Allocator + Copy>(address: Key<UnitManifest>, bytes: &[u8], alloc: A) -> Result<Last<A>, RecordError> {
-    let root: &ManifestRoot = record::open::<UnitManifest>(bytes, &address)?;
+fn read_last<A: Allocator + Copy>(hit: &proof::Hit<'_, '_, UnitManifest>, alloc: A) -> Result<Last<A>, RecordError> {
+    let root: &ManifestRoot = hit.root();
+    let bytes = hit.bytes();
+    let address = hit.holds().key();
     let follow = |error| RecordError::Format(error);
     let files = root.files.follow(bytes).map_err(follow)?;
     let dictionary = root.dictionary.follow(bytes).map_err(follow)?;
@@ -3959,8 +3974,10 @@ fn read_last<A: Allocator + Copy>(address: Key<UnitManifest>, bytes: &[u8], allo
         if chunks.is_empty() || chunks.windows(2).any(|pair| pair[0] >= pair[1]) {
             return Err(malformed(row, "readers"));
         }
-        if chunks.last().copied() == Some(files.len() as u32) && surface_rows.next() != Some(row as u32) {
-            return Err(malformed(row, "surface posting"));
+        if chunks.last().copied() == Some(files.len() as u32) {
+            if surface_rows.next() != Some(row as u32) || !slot_readable(SURFACE, &dictionary[row].id) {
+                return Err(malformed(row, "surface posting"));
+            }
         }
     }
     if surface_rows.next().is_some() {
@@ -3986,8 +4003,9 @@ fn read_last<A: Allocator + Copy>(address: Key<UnitManifest>, bytes: &[u8], allo
 }
 
 /// An old chunk, checked and copied out.
-fn read_chunk<A: Allocator + Copy>(address: Key<UnitChunk>, bytes: &[u8], alloc: A) -> Result<OldChunk<A>, RecordError> {
-    let root: &ChunkRoot = record::open::<UnitChunk>(bytes, &address)?;
+fn read_chunk<A: Allocator + Copy>(hit: &proof::Hit<'_, '_, UnitChunk>, alloc: A) -> Result<OldChunk<A>, RecordError> {
+    let root: &ChunkRoot = hit.root();
+    let bytes = hit.bytes();
     let follow = |error| RecordError::Format(error);
     let entries = root.entries.follow(bytes).map_err(follow)?;
     let shapes = root.shapes.follow(bytes).map_err(follow)?;
@@ -3995,6 +4013,9 @@ fn read_chunk<A: Allocator + Copy>(address: Key<UnitChunk>, bytes: &[u8], alloc:
     let postings = root.postings.follow(bytes).map_err(follow)?;
     let posting_at = root.posting_at.follow(bytes).map_err(follow)?;
     record::sorted_ids(dictionary)?;
+    if let Some(at) = dictionary.iter().position(|id| table_route(id).is_err()) {
+        return Err(malformed(at, "chunk dictionary"));
+    }
     if let Some(at) = entries.windows(2).position(|pair| pair[0].item >= pair[1].item) {
         return Err(RecordError::Unsorted { at: at as u32 + 1 });
     }
@@ -4289,9 +4310,15 @@ mod driver_tests {
             let mut driver = Driver::new(snap, &mut memo, Local { workers: 1 }, request, None, Global).unwrap();
             driver.keyed(0, Key::from_id(ZERO), Key::from_id(ZERO), &[], &[], &[]);
             driver.write(0);
-            assert!(driver.units[0].mark_holds.is_some());
+            driver.unit_put(0, Work::PutManifest(0), Ok(Put::Written));
+            assert!(driver.units[0].mark_holds.is_none());
             assert!(driver.manifest(0).is_none());
+            assert!(driver.universe(0).is_none());
             assert_eq!(driver.proofs(0).count(), 0);
+            let fault = StoreFault { what: "mark put failed" };
+            driver.unit_put(0, Work::PutMark(0), Err(fault));
+            assert_eq!(driver.failures().next(), Some(&Failure::Store(fault)));
+            assert!(driver.universe(0).is_none());
         });
     }
 
@@ -4310,7 +4337,9 @@ mod driver_tests {
             slot.holds = Some(proof::hit(snap, address, &bytes).unwrap().holds().into());
             slot.address = address.id();
             driver.write(0);
-            driver.unit_complete(0);
+            driver.unit_put(0, Work::PutManifest(0), Ok(Put::Written));
+            driver.unit_put(0, Work::PutMark(0), Ok(Put::Written));
+            assert!(driver.universe(0).is_some());
             let mut proofs = driver.proofs(0);
             let (item, proof) = proofs.next().unwrap();
             assert_eq!(item, SURFACE_ITEM);
@@ -4333,6 +4362,19 @@ mod driver_tests {
             assert_ne!(driver.units[0].mark, driver.units[1].mark);
             assert_ne!(driver.units[0].universe, driver.units[1].universe);
         });
+    }
+
+    #[test]
+    fn unit_records_must_have_replayable_reads() {
+        let mir = record::mir_id(&StableId(ContentId([1; 32])));
+        let file = record::span_file_id(Owner([1; 8]), &ZERO);
+        for id in [mir, file, ZERO, record::seen_id()] {
+            let reads = [Fact { id, digest: ZERO }];
+            let (_, bytes) = record::write_read::<Surface, _>(Key::from_id(ZERO), &reads, &[], &[], Global);
+            assert!(matches!(read_slot(SURFACE, ZERO, &Aligned::copy_from(&bytes)), Err(RecordError::Malformed { .. })));
+            let (_, bytes) = record::write_read::<Body, _>(Key::from_id(ZERO), &reads, &[], &[], Global);
+            assert_eq!(read_slot(1, ZERO, &Aligned::copy_from(&bytes)).is_ok(), id == record::seen_id());
+        }
     }
 
     #[test]
@@ -4388,7 +4430,11 @@ mod driver_tests {
             readers: &[0], reader_at: &[0, 1], surface_shape: &[], made: &[], makers: &[],
         };
         let (key, bytes) = record::write_manifest(&parts, Global);
-        assert!(matches!(read_last(key, &Aligned::copy_from(&bytes), Global), Err(RecordError::Malformed { .. })));
+        proof::scope(|snap| {
+            let bytes = Aligned::copy_from(&bytes);
+            let hit = proof::hit(snap, key, &bytes).unwrap();
+            assert!(matches!(read_last(&hit, Global), Err(RecordError::Malformed { .. })));
+        });
     }
 
     #[test]
@@ -4400,9 +4446,13 @@ mod driver_tests {
         for start in [0, u32::MAX] {
             entry.shape_at = start;
             let (key, bytes) = record::write_chunk(&ChunkParts {
-                unit: ZERO, file: ZERO, entries: &[entry], shapes: &[0], dictionary: &[ZERO], postings: &[], posting_at: &[0, 0],
+                unit: ZERO, file: ZERO, entries: &[entry], shapes: &[0], dictionary: &[record::seen_id()], postings: &[], posting_at: &[0, 0],
             }, Global);
-            assert!(matches!(read_chunk(key, &Aligned::copy_from(&bytes), Global), Err(RecordError::Malformed { .. })));
+            proof::scope(|snap| {
+                let bytes = Aligned::copy_from(&bytes);
+                let hit = proof::hit(snap, key, &bytes).unwrap();
+                assert!(matches!(read_chunk(&hit, Global), Err(RecordError::Malformed { .. })));
+            });
         }
     }
 

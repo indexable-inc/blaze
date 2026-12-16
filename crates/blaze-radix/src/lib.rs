@@ -253,6 +253,9 @@ impl Radix<'_> {
     pub fn sort_by_key<T, K: Key>(self, items: &mut [T], mut key: impl FnMut(&T) -> K) {
         let n = items.len();
         if n < 2 {
+            if let Some(item) = items.first() {
+                let _ = key(item);
+            }
             return;
         }
         assert!(u32::try_from(n - 1).is_ok(), "a radix sort by key of {n} items: at most 2^32");
