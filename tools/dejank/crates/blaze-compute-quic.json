@@ -1,0 +1,31 @@
+{
+  "crate": "blaze-compute-quic",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3957,
+  "fixed": [
+    {
+      "pr": 3913,
+      "lane": "H47",
+      "severity": "P0",
+      "summary": "Harden compute-over-QUIC wire bounds, constant-time tag checks, LPT scheduler rollback, quarantine, and bounded registries",
+      "mechanism": "Added checked aggregate wire lengths and exact trailing-byte validation, full-byte constant-time tag checks with duplicate and empty response rejection, indexed heap-based LPT scheduling with rollback on allocation failure, persistent peer quarantine, per-event deadlines, and bounded registries.",
+      "files": [
+        "crates/blaze-compute-quic/src/protocol.rs",
+        "crates/blaze-compute-quic/src/scheduler.rs",
+        "crates/blaze-compute-quic/src/sim_tests.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Self-contained #![no_std] #![blaze::sans_io] #![forbid(unsafe_code)] compute RPC framing and LPT work scheduler; hardened in #3913 (H47) and verified clean in #3957 (H79)."
+  },
+  "conclusions": [
+    "Wire framing enforces checked aggregate lengths, exact trailing-byte consumption, and constant-time tag validation (#3913).",
+    "Indexed heap-based LPT scheduler rolls back atomically on allocation failure and bounds registries/quarantine/deadlines (#3913).",
+    "Ledger recorded and verified clean with zero open P0/P1 findings (#3957)."
+  ]
+}

@@ -1,0 +1,32 @@
+{
+  "crate": "blaze-ssh",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3957,
+  "fixed": [
+    {
+      "pr": 3913,
+      "lane": "H47",
+      "severity": "P0",
+      "summary": "Harden SSH BSH1 wire framing, config Include traversal/expansion bounds, Unicode glob matching, and known_hosts parsing",
+      "mechanism": "Added incremental BSH1 header validation, bounded buffering, terminal codec errors, exact payload consumption, loader-owned Include depth/bounds and traversal rejection, scalar/port/proxy validation, bounded %h expansion, Unicode-safe linear-space glob_match, and bounded validated known_hosts parsing.",
+      "files": [
+        "crates/blaze-ssh/src/config.rs",
+        "crates/blaze-ssh/src/known_hosts.rs",
+        "crates/blaze-ssh/src/proto.rs",
+        "crates/blaze-ssh/src/tests.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Self-contained #![no_std] #![blaze::sans_io] #![forbid(unsafe_code)] SSH config, known_hosts, and BSH1 wire protocol crate; hardened in #3913 (H47) and verified clean in #3957 (H79)."
+  },
+  "conclusions": [
+    "BSH1 framing enforces incremental header validation, bounded buffering, exact payload consumption, and terminal codec errors (#3913).",
+    "SSH config and known_hosts parsers bound Include depth/traversal, %h expansion, and run Unicode-safe linear-space glob matching (#3913).",
+    "Ledger recorded and verified clean with zero open P0/P1 findings (#3957)."
+  ]
+}
