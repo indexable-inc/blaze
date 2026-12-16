@@ -4113,15 +4113,22 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                     with alloc = alloc { cap::String::from_str(name_range.of(self.text())) },
                     move |s: cap::String| with alloc = alloc { s.free() },
                 );
-                let value_owned = value.map(|v| {
+                let mut value_buf = LinearGuard::new(
+                    cap::String::new(),
+                    move |s: cap::String| with alloc = alloc { s.free() },
+                );
+                let mut has_value = false;
+                if let Some(v) = value {
                     let t = v.range.of(self.text());
-                    LinearGuard::new(
-                        with alloc = alloc { cap::String::from_str(lit::str_body(t).unwrap_or(t)) },
-                        move |s: cap::String| with alloc = alloc { s.free() },
-                    )
-                });
+                    if !lit::decode_str_lit(t, &mut *value_buf, alloc) {
+                        self.diag(DiagKind::Syntax, v.range);
+                        self.push(V::Pred(CfgAnswer::No), NONE, r);
+                        return;
+                    }
+                    has_value = true;
+                }
                 let name = name.as_str();
-                let value_text = value_owned.as_ref().map(|s| s.as_str());
+                let value_text = has_value.then(|| value_buf.as_str());
                 let Some(cfg) = self.cfg.as_deref_mut() else {
                     unreachable!("the cfg set is lent only while a call expands, and no step runs then")
                 };

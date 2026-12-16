@@ -1,6 +1,7 @@
 //! A literal token's form: its kind, its suffix's type, a byte string's length. The value
 //! itself stays the token's text, read by whoever needs it (const evaluation, codegen).
 
+use blaze_own::{Alloc, cap};
 use parser::SyntaxKind::{self, *};
 
 use crate::body::form::{FloatTy, IntSuffix, IntTy, Lit, UintTy};
@@ -112,12 +113,11 @@ fn float_suffix(text: &str) -> Option<Option<FloatTy>> {
 /// continuation as none, `\r\n` as one (rustc reads a file's `\r\n` as `\n`).
 fn byte_string_len(text: &str) -> Option<u64> {
     let body = text.strip_prefix('b')?;
-    if let Some(raw) = body.strip_prefix('r') {
-        let hashes = raw.len() - raw.trim_start_matches('#').len();
-        let inner = raw.get(hashes + 1..raw.len().checked_sub(hashes + 1)?)?;
+    let (start, end, raw) = str_contents(body)?;
+    let inner = &body[start..end];
+    if raw {
         return Some(crlf_len(inner));
     }
-    let inner = body.strip_prefix('"')?.strip_suffix('"')?;
     let bytes = inner.as_bytes();
     let mut len = 0u64;
     let mut i = 0;
@@ -146,15 +146,59 @@ fn crlf_len(s: &str) -> u64 {
     (s.len() - s.matches("\r\n").count()) as u64
 }
 
-/// Unquotes a `STRING` token (`"..."` or `r#"..."#`) without allocating; returns `None` for
-/// unclosed or suffixed string literals.
-pub(crate) fn str_body(text: &str) -> Option<&str> {
-    if let Some(raw) = text.strip_prefix('r') {
-        let hashes = raw.len() - raw.trim_start_matches('#').len();
-        let inner = raw.get(hashes..)?.strip_prefix('"')?;
-        let end = inner.len().checked_sub(hashes + 1)?;
-        let (body, tail) = inner.split_at(end);
-        return (tail.starts_with('"') && tail[1..].bytes().all(|b| b == b'#')).then_some(body);
+/// Byte range `(start, end)` of a quoted string literal's contents inside `text`, plus whether
+/// it is raw (`r"..."` / `r#"..."#`). Returns `None` for unclosed, suffixed, or malformed quotes.
+///
+/// Validates the opening `"` and closing `"` plus `#` delimiters at the byte level before
+/// returning offsets, so both endpoints are guaranteed UTF-8 char boundaries even on malformed
+/// literals with non-ASCII suffixes (such as `r""é`).
+pub(crate) fn str_contents(text: &str) -> Option<(usize, usize, bool)> {
+    let bytes = text.as_bytes();
+    if bytes.first() == Some(&b'r') {
+        let hashes = bytes[1..].iter().take_while(|&&b| b == b'#').count();
+        let open_quote = 1 + hashes;
+        if bytes.get(open_quote) != Some(&b'"') {
+            return None;
+        }
+        let start = open_quote + 1;
+        let close_quote = bytes.len().checked_sub(hashes + 1)?;
+        if start > close_quote || bytes.get(close_quote) != Some(&b'"') {
+            return None;
+        }
+        if !bytes[close_quote + 1..].iter().all(|&b| b == b'#') {
+            return None;
+        }
+        return Some((start, close_quote, true));
     }
-    text.strip_prefix('"')?.strip_suffix('"')
+    let end = bytes.len().checked_sub(1)?;
+    if bytes.first() == Some(&b'"') && end >= 1 && bytes[end] == b'"' {
+        return Some((1, end, false));
+    }
+    None
+}
+
+/// Decodes a `STRING` token (`"..."` or `r#"..."#`) into `out` via the canonical parser
+/// unescaper (`parser::unescape`). Returns `false` for unclosed, suffixed, or invalid-escape
+/// literals without panicking.
+pub(crate) fn decode_str_lit(text: &str, out: &mut cap::String, alloc: Alloc<'_>) -> bool {
+    let Some((start, end, raw)) = str_contents(text) else {
+        return false;
+    };
+    let contents = &text[start..end];
+    let mut ok = true;
+    let mut each = |_r: core::ops::Range<usize>, c: Result<char, parser::unescape::EscapeError>| match c {
+        Ok(c) => {
+            if ok {
+                with alloc = alloc { out.push(c) };
+            }
+        }
+        Err(e) if e.is_fatal() => ok = false,
+        Err(_) => {}
+    };
+    if raw {
+        parser::unescape::check_raw_str(contents, &mut each);
+    } else {
+        parser::unescape::unescape_str(contents, &mut each);
+    }
+    ok
 }

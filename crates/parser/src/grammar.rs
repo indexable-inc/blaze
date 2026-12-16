@@ -160,8 +160,8 @@ pub(crate) mod entry {
 
         pub(crate) fn type_<S: Sink>(p: &mut Parser<'_, S>) {
             let m = p.start();
-            types::type_(p);
-            if p.at(EOF) {
+            let parsed = types::type_checked(p);
+            if parsed && p.at(EOF) {
                 m.abandon(p);
                 return;
             }

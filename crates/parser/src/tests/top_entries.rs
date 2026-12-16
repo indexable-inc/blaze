@@ -283,6 +283,52 @@ fn type_() {
             error 0: expected type
         "#]],
     );
+    check(
+        TopEntryPoint::Type,
+        "builtin #",
+        &expect![[r#"
+            ERROR
+              BUILTIN_KW "builtin"
+              WHITESPACE " "
+              POUND "#"
+            error 9: expected `pattern_type`
+        "#]],
+    );
+    check(
+        TopEntryPoint::Type,
+        "builtin # foo",
+        &expect![[r#"
+            ERROR
+              ERROR
+                BUILTIN_KW "builtin"
+                WHITESPACE " "
+                POUND "#"
+              WHITESPACE " "
+              IDENT "foo"
+            error 9: expected `pattern_type`
+        "#]],
+    );
+    check(
+        TopEntryPoint::Type,
+        "unsafe",
+        &expect![[r#"
+            ERROR
+              UNSAFE_KW "unsafe"
+            error 6: expected `fn`
+        "#]],
+    );
+    check(
+        TopEntryPoint::Type,
+        "extern \"C\"",
+        &expect![[r#"
+            ERROR
+              ABI
+                EXTERN_KW "extern"
+                WHITESPACE " "
+                STRING "\"C\""
+            error 10: expected `fn`
+        "#]],
+    );
 }
 
 #[test]

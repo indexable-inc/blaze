@@ -1450,3 +1450,57 @@ fn input_mark_preserves_nested_call_order_and_ends() {
     }, alloc);
     assert_eq!(mark, Some(InputMark::Call(Range::new(6, 11))));
 }
+
+#[test]
+fn cfg_unescapes_string_values_and_refuses_malformed_raw_literals_without_panicking() {
+    struct MatchMacos {
+        saw_macos: bool,
+        calls: u32,
+    }
+    impl body::Cfg for MatchMacos {
+        fn atom(&mut self, name: &str, value: Option<&str>) -> body::CfgAnswer {
+            self.calls += 1;
+            if name == "target_os" && value == Some("macos") {
+                self.saw_macos = true;
+                body::CfgAnswer::Yes
+            } else {
+                body::CfgAnswer::No
+            }
+        }
+    }
+
+    let alloc = blaze_own::testing::heap().alloc();
+
+    // 1. Escaped string literal in #[cfg(target_os = "\x6dacos")] must decode to "macos"
+    //    and keep the guarded `return 1;` statement.
+    let mut cfg = MatchMacos { saw_macos: false, calls: 0 };
+    let escaped_src = "fn f() -> u8 { #[cfg(target_os = \"\\x6dacos\")] return 1; 2 }";
+    let escaped_body = body::lower_body(escaped_src, body::Edition::E2024, &mut cfg, &mut body::NoModule, alloc)
+        .expect("escaped cfg body lowers");
+    assert!(cfg.saw_macos, "cfg predicate must receive unescaped value \"macos\"");
+    let ev = escaped_body.view();
+    assert!(ev.diags.is_empty(), "escaped cfg diags: {:?}", ev.diags);
+    let has_return = (0..ev.exprs.len()).any(|i| {
+        matches!(ev.expr(body::ExprId(i as u32)), Ok(body::Expr::Return { .. }))
+    });
+    assert!(has_return, "guarded return statement must survive escaped cfg predicate");
+
+    // 2. Malformed raw string with non-ASCII suffix (`r""é`) must neither panic on UTF-8
+    //    boundary slicing nor query `cfg.atom` with bogus raw bytes.
+    let mut bad_cfg = MatchMacos { saw_macos: false, calls: 0 };
+    let bad_cfg_src = "fn f() { #[cfg(feature = r\"\"é)] let _ = 1; }";
+    let bad_cfg_body = body::lower_body(bad_cfg_src, body::Edition::E2024, &mut bad_cfg, &mut body::NoModule, alloc)
+        .expect("malformed raw cfg body lowers without panic");
+    assert_eq!(bad_cfg.calls, 0, "malformed raw cfg string must not invoke cfg.atom");
+    assert!(!bad_cfg_body.view().diags.is_empty(), "malformed raw cfg string must emit a syntax diagnostic");
+
+    // 3. Malformed raw string in `format_args!(r""é)` must also refuse without UTF-8 panic.
+    let bad_fmt_src = "fn f() { let _ = format_args!(r\"\"é); }";
+    let _bad_fmt_body = body::lower_body(bad_fmt_src, body::Edition::E2024, &mut TestCfg, &mut body::NoModule, alloc)
+        .expect("malformed raw format_args! lowers without panic");
+
+    // 4. Raw byte string length must reject suffixed raw literals instead of slicing unchecked.
+    assert_eq!(body::lit::lit_of(parser::SyntaxKind::BYTE_STRING, "br#\"ab\"#"), Some(body::Lit::ByteStr(2)));
+    assert_eq!(body::lit::lit_of(parser::SyntaxKind::BYTE_STRING, "br\"\"foo"), None);
+    assert_eq!(body::lit::lit_of(parser::SyntaxKind::BYTE_STRING, "br\"\"é"), None);
+}
