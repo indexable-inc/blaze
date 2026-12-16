@@ -13,6 +13,7 @@
 
 use core::alloc::Allocator;
 
+use blaze_int::idx;
 use blaze_own::Vec as OwnVec;
 
 use crate::error::UiError;
@@ -438,7 +439,7 @@ fn assign_bands<A: Allocator + Copy>(
             continue;
         }
         let (q_lo, q_hi) = q.span(axis);
-        let ci = u32::try_from(idx).unwrap_or(0);
+        let ci = u32::try_from(idx).map_err(|_| UiError::CapacityExceeded)?;
         for b in 0..n {
             let b_lo = lo + usize_to_f32(b) * thick - BAND_EPS;
             let b_hi = lo + usize_to_f32(b + 1) * thick + BAND_EPS;
@@ -449,29 +450,17 @@ fn assign_bands<A: Allocator + Copy>(
             }
         }
     }
-    // Sort each band descending by greatest coordinate on `other` axis (insertion sort, zero alloc).
+    // A band can contain every curve. Sort in place with the original
+    // curve index as tie-breaker to preserve order for equal extents.
+    let extent = |index: u32| {
+        curves.get(idx(index)).map_or(f32::MIN, |q| q.span(other).1)
+    };
     for list in bands.as_mut_slice() {
-        let s = list.as_mut_slice();
-        let mut i = 1usize;
-        while i < s.len() {
-            let mut j = i;
-            while j > 0 {
-                let (Some(&prev), Some(&cur)) = (s.get(j - 1), s.get(j)) else { break };
-                let prev_hi = curves
-                    .get(usize::try_from(prev).unwrap_or(0))
-                    .map_or(f32::MIN, |q| q.span(other).1);
-                let cur_hi = curves
-                    .get(usize::try_from(cur).unwrap_or(0))
-                    .map_or(f32::MIN, |q| q.span(other).1);
-                if prev_hi < cur_hi {
-                    s.swap(j - 1, j);
-                    j -= 1;
-                } else {
-                    break;
-                }
-            }
-            i += 1;
-        }
+        list.as_mut_slice().sort_unstable_by(|&a, &b| {
+            let x = extent(a);
+            let y = extent(b);
+            if x == y { a.cmp(&b) } else { y.total_cmp(&x).then(a.cmp(&b)) }
+        });
     }
     Ok(bands)
 }
@@ -582,6 +571,16 @@ impl<A: Allocator + Copy> SlugFontTable<A> {
             return Err(UiError::InvalidGlyphTable);
         }
 
+        // Bound all record counts by their source sections before allocating.
+        if inst_at < BZG1_HEADER_WORDS || inst_at > map_at || map_at > dir_at
+            || dir_at > curves_at || curves_at > bands_at || bands_at > total_words
+            || inst_count > (map_at - inst_at) / BZG1_INSTANCE_WORDS
+            || glyph_count > (curves_at - dir_at) / BZG1_DIR_WORDS
+        {
+            return Err(UiError::InvalidGlyphTable);
+        }
+        let band_halves = (total_words - bands_at) * 2;
+
         // 1. Read font instances
         let mut instances = OwnVec::try_with_capacity_in(inst_count, alloc)?;
         let mut max_map_end: usize = 0;
@@ -610,11 +609,17 @@ impl<A: Allocator + Copy> SlugFontTable<A> {
         }
 
         // 2. Read sorted character map entries
+        if max_map_end > (dir_at - map_at) / 2 {
+            return Err(UiError::InvalidGlyphTable);
+        }
         let mut cmap = OwnVec::try_with_capacity_in(max_map_end, alloc)?;
         for m in 0..max_map_end {
             let base = map_at.saturating_add(m.saturating_mul(2));
             let cp = read_u32(bytes, base)?;
             let g = read_u32(bytes, base + 1)?;
+            if g != BZG1_NO_OUTLINE && idx(g) >= glyph_count {
+                return Err(UiError::InvalidGlyphTable);
+            }
             cmap.try_push((cp, g)).map_err(|r| UiError::Alloc(r.why))?;
         }
 
@@ -622,7 +627,9 @@ impl<A: Allocator + Copy> SlugFontTable<A> {
         let mut glyphs = OwnVec::try_with_capacity_in(glyph_count, alloc)?;
         let mut curves = OwnVec::new_in(alloc);
         let mut bands = OwnVec::new_in(alloc);
-        let mut rel_to_slot: OwnVec<(u32, u32), A> = OwnVec::new_in(alloc);
+        // Index directly by the u16 relative texel. A glyph stamp avoids
+        // rescanning previous references or clearing the table per glyph.
+        let mut rel_to_slot: OwnVec<(usize, u32), A> = OwnVec::new_in(alloc);
 
         for g in 0..glyph_count {
             let d_base = dir_at.saturating_add(g.saturating_mul(BZG1_DIR_WORDS));
@@ -641,9 +648,15 @@ impl<A: Allocator + Copy> SlugFontTable<A> {
                 continue;
             }
 
-            let den_band_start = u32::try_from(bands.len()).unwrap_or(0);
+            if band_start >= band_halves || !(bx1 - bx0).is_finite() || !(by1 - by0).is_finite() {
+                return Err(UiError::InvalidGlyphTable);
+            }
+            let den_band_start = u32::try_from(bands.len()).map_err(|_| UiError::InvalidGlyphTable)?;
             let total_bands = nh.saturating_add(nv);
             let header_words = u32::try_from(total_bands.saturating_mul(2)).unwrap_or(0);
+            if total_bands > (band_halves - band_start) / 2 {
+                return Err(UiError::InvalidGlyphTable);
+            }
 
             // Emit den band headers first (`count`, `offset_from_den_band_start`), then curve slot lists.
             let mut list_cursor = header_words;
@@ -651,33 +664,45 @@ impl<A: Allocator + Copy> SlugFontTable<A> {
                 let cnt = u32::from(read_band_u16(bytes, bands_at, band_start + bi * 2)?);
                 bands.try_push(cnt).map_err(|r| UiError::Alloc(r.why))?;
                 bands.try_push(list_cursor).map_err(|r| UiError::Alloc(r.why))?;
-                list_cursor = list_cursor.saturating_add(cnt);
+                list_cursor = list_cursor.checked_add(cnt).ok_or(UiError::InvalidGlyphTable)?;
             }
 
-            rel_to_slot.clear();
+            // One output word per packed halfword. Reject aliased counts
+            // that would expand a tiny input into unbounded GPU buffers.
+            let end = den_band_start.checked_add(list_cursor).ok_or(UiError::InvalidGlyphTable)?;
+            if idx(end) > band_halves {
+                return Err(UiError::InvalidGlyphTable);
+            }
             for bi in 0..total_bands {
                 let cnt = usize::from(read_band_u16(bytes, bands_at, band_start + bi * 2)?);
                 let list_off = usize::from(read_band_u16(bytes, bands_at, band_start + bi * 2 + 1)?);
                 for k in 0..cnt {
-                    let rel_t = u32::from(read_band_u16(bytes, bands_at, band_start + list_off + k)?);
-                    let slot = match rel_to_slot.as_slice().iter().find(|&&(r, _)| r == rel_t) {
-                        Some(&(_, s)) => s,
-                        None => {
-                            let s = u32::try_from(curves.len()).unwrap_or(0);
-                            let t = curve_start.saturating_add(usize::try_from(rel_t).unwrap_or(0));
-                            let w0 = read_u32(bytes, curves_at.saturating_add(t.saturating_mul(2)))?;
-                            let w1 = read_u32(bytes, curves_at.saturating_add(t.saturating_mul(2) + 1))?;
-                            let w2 = read_u32(bytes, curves_at.saturating_add(t.saturating_mul(2) + 2))?;
-                            let (x1, y1) = unpack_2xf16(w0);
-                            let (x2, y2) = unpack_2xf16(w1);
-                            let (x3, y3) = unpack_2xf16(w2);
-                            curves.try_push([x1, y1, x2, y2]).map_err(|r| UiError::Alloc(r.why))?;
-                            curves.try_push([x3, y3, 0.0, 0.0]).map_err(|r| UiError::Alloc(r.why))?;
-                            rel_to_slot.try_push((rel_t, s)).map_err(|r| UiError::Alloc(r.why))?;
-                            s
+                    let rel_t = usize::from(read_band_u16(bytes, bands_at, band_start + list_off + k)?);
+                    while rel_to_slot.len() <= rel_t {
+                        rel_to_slot.try_push((usize::MAX, 0)).map_err(|r| UiError::Alloc(r.why))?;
+                    }
+                    let entry = rel_to_slot.get_mut(rel_t).ok_or(UiError::InvalidGlyphTable)?;
+                    if entry.0 != g {
+                        let s = u32::try_from(curves.len()).map_err(|_| UiError::InvalidGlyphTable)?;
+                        let t = curve_start.checked_add(rel_t).ok_or(UiError::InvalidGlyphTable)?;
+                        if t >= (bands_at - curves_at).saturating_sub(1) / 2 {
+                            return Err(UiError::InvalidGlyphTable);
                         }
-                    };
-                    bands.try_push(slot).map_err(|r| UiError::Alloc(r.why))?;
+                        let base = curves_at + t * 2;
+                        let w0 = read_u32(bytes, base)?;
+                        let w1 = read_u32(bytes, base + 1)?;
+                        let w2 = read_u32(bytes, base + 2)?;
+                        let (x1, y1) = unpack_2xf16(w0);
+                        let (x2, y2) = unpack_2xf16(w1);
+                        let (x3, y3) = unpack_2xf16(w2);
+                        if ![x1, y1, x2, y2, x3, y3].iter().all(|v| v.is_finite()) {
+                            return Err(UiError::InvalidGlyphTable);
+                        }
+                        curves.try_push([x1, y1, x2, y2]).map_err(|r| UiError::Alloc(r.why))?;
+                        curves.try_push([x3, y3, 0.0, 0.0]).map_err(|r| UiError::Alloc(r.why))?;
+                        *entry = (g, s);
+                    }
+                    bands.try_push(entry.1).map_err(|r| UiError::Alloc(r.why))?;
                 }
             }
 
@@ -686,6 +711,9 @@ impl<A: Allocator + Copy> SlugFontTable<A> {
             let nv_f = usize_to_f32(nv);
             let nh_f = usize_to_f32(nh);
             let band_tf = [nv_f / w, nh_f / h, -bx0 * nv_f / w, -by0 * nh_f / h];
+            if !band_tf.iter().all(|v| v.is_finite()) {
+                return Err(UiError::InvalidGlyphTable);
+            }
             glyphs
                 .try_push(SlugGlyphMeta {
                     bbox: [bx0, by0, bx1, by1],
@@ -816,6 +844,7 @@ pub fn slug_solve_vert_cpu(p12: [f32; 4], p3: [f32; 2]) -> [f32; 2] {
 }
 
 /// CPU reference implementation of `gpu::slug` rendering — evaluates exact coverage in `[0, 1]`.
+/// Missing or truncated band and curve records yield zero coverage.
 pub fn slug_render_cpu(
     curves: &[[f32; 4]],
     bands: &[u32],
@@ -831,17 +860,24 @@ pub fn slug_render_cpu(
     let by_f = gpu::math::floor(render[1] * band_tf[1] + band_tf[3]).clamp(0.0, f32::from(u16::try_from(max_h).unwrap_or(0)));
     let bx = f32_to_u32_small(bx_f);
     let by = f32_to_u32_small(by_f);
-    let at = usize::try_from(gdata[0]).unwrap_or(0);
+    let band = |index: u32| -> Option<&[u32]> {
+        let table = bands.get(idx(gdata[0])..)?;
+        let header = table.get(idx(index).checked_mul(2)?..)?;
+        let count = idx(*header.first()?);
+        let offset = idx(*header.get(1)?);
+        table.get(offset..)?.get(..count)
+    };
+    let Some(vertical) = max_h.checked_add(1).and_then(|n| n.checked_add(bx)) else { return 0.0 };
+    let (Some(hlist), Some(vlist)) = (band(by), band(vertical)) else { return 0.0 };
+    let curve = |slot: u32| -> Option<([f32; 4], [f32; 4])> {
+        let pair = curves.get(idx(slot)..)?;
+        Some((*pair.first()?, *pair.get(1)?))
+    };
 
     let mut xcov = 0.0f32;
     let mut xwgt = 0.0f32;
-    let hb = at + usize::try_from(2 * by).unwrap_or(0);
-    let hcount = usize::try_from(bands.get(hb).copied().unwrap_or(0)).unwrap_or(0);
-    let hlist = at + usize::try_from(bands.get(hb + 1).copied().unwrap_or(0)).unwrap_or(0);
-    for i in 0..hcount {
-        let slot = usize::try_from(bands.get(hlist + i).copied().unwrap_or(0)).unwrap_or(0);
-        let c0 = curves.get(slot).copied().unwrap_or([0.0; 4]);
-        let c1 = curves.get(slot + 1).copied().unwrap_or([0.0; 4]);
+    for &slot in hlist {
+        let Some((c0, c1)) = curve(slot) else { return 0.0 };
         let p12 = [c0[0] - render[0], c0[1] - render[1], c0[2] - render[0], c0[3] - render[1]];
         let p3 = [c1[0] - render[0], c1[1] - render[1]];
         if p12[0].max(p12[2]).max(p3[0]) * ppem[0] < -0.5 - embolden {
@@ -867,13 +903,8 @@ pub fn slug_render_cpu(
 
     let mut ycov = 0.0f32;
     let mut ywgt = 0.0f32;
-    let vb = at + usize::try_from(2 * (max_h + 1 + bx)).unwrap_or(0);
-    let vcount = usize::try_from(bands.get(vb).copied().unwrap_or(0)).unwrap_or(0);
-    let vlist = at + usize::try_from(bands.get(vb + 1).copied().unwrap_or(0)).unwrap_or(0);
-    for j in 0..vcount {
-        let slot = usize::try_from(bands.get(vlist + j).copied().unwrap_or(0)).unwrap_or(0);
-        let c0 = curves.get(slot).copied().unwrap_or([0.0; 4]);
-        let c1 = curves.get(slot + 1).copied().unwrap_or([0.0; 4]);
+    for &slot in vlist {
+        let Some((c0, c1)) = curve(slot) else { return 0.0 };
         let p12 = [c0[0] - render[0], c0[1] - render[1], c0[2] - render[0], c0[3] - render[1]];
         let p3 = [c1[0] - render[0], c1[1] - render[1]];
         if p12[1].max(p12[3]).max(p3[1]) * ppem[1] < -0.5 - embolden {

@@ -147,11 +147,11 @@ pub fn render_all<'a>(
 
     // 5. Emit `.gen/site.json` and `.gen/build.json`
     let mut site_json = OwnString::with_capacity_in(128, alloc);
-    let _ = write!(
-        site_json,
-        "{{\n\t\"origin\": \"{}\",\n\t\"base\": \"{}\"\n}}\n",
-        served.origin, served.base
-    );
+    site_json.push_str("{\n\t\"origin\": ");
+    push_json_str(&mut site_json, served.origin);
+    site_json.push_str(",\n\t\"base\": ");
+    push_json_str(&mut site_json, served.base);
+    site_json.push_str("\n}\n");
     push_text_file(&mut files, "site.json", site_json, true, alloc);
 
     let mut build_json = OwnString::with_capacity_in(64, alloc);
@@ -165,6 +165,7 @@ fn push_json_str<'a>(out: &mut OwnString<Alloc<'a>>, s: &str) {
     out.push('"');
     for ch in s.chars() {
         match ch {
+            '<' => out.push_str("\\u003c"),
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
             '\n' => out.push_str("\\n"),
@@ -232,7 +233,7 @@ fn append_search_entries<'a>(
     let mut full_url = OwnString::with_capacity_in(base.len() + url.len(), alloc);
     full_url.push_str(base);
     full_url.push_str(url);
-    push_json_str(out, full_url.as_str());
+    push_json_str(out, crate::href::safe_href(full_url.as_str()));
     out.push_str(",\"t\":");
     push_json_str(out, title);
     out.push_str(",\"h\":\"\",\"x\":");

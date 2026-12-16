@@ -109,24 +109,13 @@ impl<'a> EmbeddingStore<'a> {
 
     /// Inserts or replaces the embedding vector for `node_id`.
     pub fn insert(&mut self, node_id: &str, vec: &[f32]) -> Result<(), EmbedError> {
-        if vec.is_empty() {
-            return Err(EmbedError::EmptyVector);
-        }
-        if self.dim == 0 {
-            self.dim = vec.len();
-        } else if vec.len() != self.dim {
-            return Err(EmbedError::DimensionMismatch { expected: self.dim, found: vec.len() });
-        }
-        for (i, &v) in vec.iter().enumerate() {
-            if !v.is_finite() {
-                return Err(EmbedError::NonFiniteValue { index: i });
-            }
-        }
+        self.validate_query(vec)?;
         with alloc = self.alloc {
             let mut owned = Scratch::with_capacity(vec.len());
             owned.extend_from_slice(vec);
             self.vectors.insert(Text::from_str(node_id), owned);
         }
+        self.dim = vec.len();
         Ok(())
     }
 
@@ -195,16 +184,22 @@ impl<'a> EmbeddingStore<'a> {
             let Value::Bytes(raw) = v else {
                 return Err(EmbedError::MalformedCache);
             };
-            if raw.len() % 4 != 0 {
+            if raw.is_empty() {
+                return Err(EmbedError::EmptyVector);
+            }
+            if dim == 0 || raw.len() % 4 != 0 {
                 return Err(EmbedError::MalformedCache);
             }
+            let found = raw.len() / 4;
+            if found != dim {
+                return Err(EmbedError::DimensionMismatch { expected: dim, found });
+            }
             with alloc = alloc {
-                let mut floats = Scratch::with_capacity(raw.len() / 4);
+                let mut floats = Scratch::with_capacity(found);
                 for chunk in raw.as_slice().chunks_exact(4) {
                     floats.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
                 }
                 store.validate_query(floats.as_slice())?;
-                store.dim = floats.len();
                 store.vectors.insert(Text::from_str(k), floats);
             }
         }

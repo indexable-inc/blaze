@@ -32,6 +32,7 @@
 #[cfg(test)]
 extern crate std;
 
+mod href;
 pub mod state;
 
 use core::alloc::{AllocError, Allocator, Layout};
@@ -182,16 +183,18 @@ unsafe impl Allocator for WasmAlloc {
             }
         };
 
-        let base_addr = raw_block.addr();
+        // Deallocation recovers the header outside the caller's payload range.
+        // Expose the whole block before handing out the narrower user pointer.
+        let base_addr = raw_block.expose_provenance();
         let user_addr = align_up(base_addr.checked_add(HEADER_BYTES).ok_or(AllocError)?, align)
             .ok_or(AllocError)?;
-        let header_ptr: *mut usize = ptr::with_exposed_provenance_mut(user_addr - HEADER_BYTES);
+        let header_ptr = raw_block.with_addr(user_addr - HEADER_BYTES).cast::<usize>();
         // SAFETY: HEADER_BYTES precede user_addr inside the allocated block.
         unsafe {
             header_ptr.write(base_addr);
             header_ptr.add(1).write(cls);
         }
-        let user_ptr: *mut u8 = ptr::with_exposed_provenance_mut(user_addr);
+        let user_ptr = raw_block.with_addr(user_addr);
         let nn = NonNull::new(user_ptr).ok_or(AllocError)?;
         Ok(NonNull::slice_from_raw_parts(nn, size))
     }
@@ -204,13 +207,13 @@ unsafe impl Allocator for WasmAlloc {
         if user_addr < HEADER_BYTES {
             return;
         }
-        let header_ptr: *const usize = ptr::with_exposed_provenance(user_addr - HEADER_BYTES);
+        let header_ptr: *mut usize = ptr::with_exposed_provenance_mut(user_addr - HEADER_BYTES);
         // SAFETY: written by `allocate` right before `ptr`.
         let (base_addr, cls) = unsafe { (header_ptr.read(), header_ptr.add(1).read()) };
         // SAFETY: single-threaded wasm32 guest; raw block is >= 16 bytes aligned for FreeNode.
         let st = unsafe { &mut *self.0 };
         let Some(head_slot) = st.free_lists.get_mut(cls) else { return };
-        let node: *mut FreeNode = ptr::with_exposed_provenance_mut(base_addr);
+        let node = header_ptr.with_addr(base_addr).cast::<FreeNode>();
         // SAFETY: block is uniquely owned and >= 16 bytes.
         unsafe {
             node.write(FreeNode { next: *head_slot });
@@ -233,20 +236,40 @@ struct Handle {
     output: OwnString<Alloc<'static>>,
 }
 
+// Range checks cannot establish allocation ownership or liveness. Those remain
+// caller obligations. Compare page counts so a full 4 GiB memory fits in usize.
+fn host_address(raw: u32, len: usize, alignment: usize) -> Option<usize> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let addr = usize::try_from(raw).ok()?;
+        if addr == 0 || addr % alignment != 0 || isize::try_from(len).is_err() {
+            return None;
+        }
+        let end = addr.checked_add(len)?;
+        if end.div_ceil(WASM_PAGE_BYTES) > core::arch::wasm32::memory_size(0) {
+            return None;
+        }
+        Some(addr)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (raw, len, alignment);
+        None
+    }
+}
+
 /// # Safety
 /// `h` must be a live handle previously returned by [`site_wasm_new`] and not yet passed to
 /// [`site_wasm_free`].
 unsafe fn handle_from_u32(h: u32) -> Option<&'static mut Handle> {
-    if h == 0 {
-        return None;
-    }
-    let ptr: *mut Handle = ptr::with_exposed_provenance_mut(usize::try_from(h).ok()?);
+    let addr = host_address(h, core::mem::size_of::<Handle>(), core::mem::align_of::<Handle>())?;
+    let ptr: *mut Handle = ptr::with_exposed_provenance_mut(addr);
     // SAFETY: caller guarantees `h` came from `site_wasm_new` and is still live.
-    let handle = unsafe { &mut *ptr };
-    if handle.magic != HANDLE_MAGIC {
+    if unsafe { (*ptr).magic } != HANDLE_MAGIC {
         return None;
     }
-    Some(handle)
+    // SAFETY: the caller grants exclusive access during this ABI call.
+    Some(unsafe { &mut *ptr })
 }
 
 /// # Safety
@@ -257,10 +280,8 @@ unsafe fn slice_from_host<'a>(ptr_u32: u32, len_u32: u32) -> Option<&'a [u8]> {
     if len == 0 {
         return Some(&[]);
     }
-    if ptr_u32 == 0 {
-        return None;
-    }
-    let raw: *const u8 = ptr::with_exposed_provenance(usize::try_from(ptr_u32).ok()?);
+    let addr = host_address(ptr_u32, len, core::mem::align_of::<u8>())?;
+    let raw: *const u8 = ptr::with_exposed_provenance(addr);
     // SAFETY: host wrote `len` initialized bytes at an address from `site_wasm_alloc`.
     Some(unsafe { core::slice::from_raw_parts(raw, len) })
 }
@@ -287,7 +308,7 @@ pub extern "C" fn site_wasm_new() -> u32 {
         wasm_alloc,
     );
     let raw = OwnBox::into_raw_with_allocator(handle_box).0;
-    u32::try_from(raw.addr()).unwrap_or(0)
+    u32::try_from(raw.expose_provenance()).unwrap_or(0)
 }
 
 /// # Safety
@@ -297,16 +318,11 @@ pub unsafe extern "C" fn site_wasm_free(handle: u32) {
     if handle == 0 {
         return;
     }
-    let Ok(addr) = usize::try_from(handle) else { return };
-    let raw: *mut Handle = ptr::with_exposed_provenance_mut(addr);
-    // SAFETY: `raw` came from `OwnBox::into_raw_with_allocator` in `site_wasm_new`.
-    if unsafe { (*raw).magic } != HANDLE_MAGIC {
-        return;
-    }
-    // SAFETY: clear magic before freeing to catch accidental reuse.
-    unsafe { (*raw).magic = 0 };
-    // SAFETY: `raw` is live until reclaimed right below.
-    let wasm_alloc = unsafe { (*raw).wasm_alloc };
+    // SAFETY: the caller guarantees a live handle for nonzero values.
+    let Some(h) = (unsafe { handle_from_u32(handle) }) else { return };
+    h.magic = 0;
+    let wasm_alloc = h.wasm_alloc;
+    let raw = ptr::from_mut(h);
     // SAFETY: reclaim `Handle` allocated in `wasm_alloc` and unwrap before dropping fields.
     let Handle { erased, client, output, .. } =
         OwnBox::into_inner(unsafe { OwnBox::from_raw_in(raw, wasm_alloc) });
@@ -326,7 +342,7 @@ pub unsafe extern "C" fn site_wasm_alloc(handle: u32, len: u32) -> u32 {
     let Ok(size) = usize::try_from(len) else { return 0 };
     let Ok(layout) = Layout::from_size_align(size.max(1), 8) else { return 0 };
     match h.wasm_alloc.allocate(layout) {
-        Ok(nn) => u32::try_from(nn.as_ptr().cast::<u8>().addr()).unwrap_or(0),
+        Ok(nn) => u32::try_from(nn.as_ptr().cast::<u8>().expose_provenance()).unwrap_or(0),
         Err(_) => 0,
     }
 }
@@ -338,11 +354,11 @@ pub unsafe extern "C" fn site_wasm_dealloc(handle: u32, ptr_u32: u32, len: u32) 
     // SAFETY: upheld by caller contract.
     let Some(h) = (unsafe { handle_from_u32(handle) }) else { return };
     let Ok(size) = usize::try_from(len) else { return };
-    let Ok(addr) = usize::try_from(ptr_u32) else { return };
-    if addr == 0 || size == 0 {
+    let Ok(layout) = Layout::from_size_align(size.max(1), 8) else { return };
+    let Some(addr) = host_address(ptr_u32, layout.size(), HEADER_BYTES) else { return };
+    if addr <= HEADER_BYTES {
         return;
     }
-    let Ok(layout) = Layout::from_size_align(size, 8) else { return };
     if let Some(nn) = NonNull::new(ptr::with_exposed_provenance_mut::<u8>(addr)) {
         // SAFETY: pointer and size match a prior `site_wasm_alloc` call on `handle`.
         unsafe { h.wasm_alloc.deallocate(nn, layout) };
@@ -355,7 +371,7 @@ pub unsafe extern "C" fn site_wasm_dealloc(handle: u32, ptr_u32: u32, len: u32) 
 pub unsafe extern "C" fn site_wasm_out_ptr(handle: u32) -> u32 {
     // SAFETY: upheld by caller contract.
     let Some(h) = (unsafe { handle_from_u32(handle) }) else { return 0 };
-    u32::try_from(h.output.as_ptr().addr()).unwrap_or(0)
+    u32::try_from(h.output.as_ptr().expose_provenance()).unwrap_or(0)
 }
 
 /// # Safety

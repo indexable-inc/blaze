@@ -1127,7 +1127,7 @@ impl<A: Allocator + Copy + 'static> BlazeSite<A> {
                 if let Some(n) = &link.note {
                     note_id.try_push_str(n.as_str())?;
                 } else if !link.href.is_empty() {
-                    nav_href.try_push_str(link.href.as_str())?;
+                    nav_href.try_push_str(crate::href::safe_href(link.href.as_str()))?;
                 }
             }
             if !note_id.is_empty() {
@@ -1924,7 +1924,7 @@ impl<A: Allocator + Copy + 'static> BlazeSite<A> {
                     let cu = usize::try_from(ci).unwrap_or(usize::MAX);
                     cu >= cr.from && cu < cr.to
                 }
-                _ => false,
+                (None, None) | (None, Some(_)) | (Some(_), None) => false,
             };
             let scrambled_on_screen = self.emit_slug_glyph(
                 g, 0.0, 0.0, 1.0, page_scale, theme, hover_link, hover_button, is_copied, now_ms, &p2d_x, &p2d_y,
@@ -2065,7 +2065,6 @@ impl<A: Allocator + Copy + 'static> BlazeSite<A> {
         self.insts.try_push(inst).map_err(|r| SiteError::Alloc(r.why))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn emit_shape(
         &mut self,
         s: Shape,
@@ -2136,7 +2135,6 @@ impl<A: Allocator + Copy + 'static> BlazeSite<A> {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn emit_pic(
         &mut self,
         p: Pic,
@@ -2173,7 +2171,6 @@ impl<A: Allocator + Copy + 'static> BlazeSite<A> {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn emit_slug_glyph(
         &mut self,
         g: PlacedGlyph,

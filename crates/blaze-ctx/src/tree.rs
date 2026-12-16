@@ -20,6 +20,10 @@ use crate::graph::{EdgeKind, GraphEdge, build_edges};
 /// On-disk cache schema version. Incompatible versions are refused and rebuilt cleanly (Rule 26).
 pub const SCHEMA_VERSION: u32 = 2;
 
+// As in blaze-cbor, cap reservations until elements are validated. A list of nulls
+// costs one encoded byte per item but would reserve a full node for each.
+const MAX_CACHE_RESERVE: usize = 4096;
+
 /// Maximum exported items stored per crate entry file.
 const MAX_EXPORTS_PER_CRATE: usize = 64;
 /// Maximum excerpt bytes kept per heading slice.
@@ -268,10 +272,7 @@ impl<'a> DocNode<'a> {
     /// otherwise the plain status badge (`current`, `plan`, `record`, `superseded`, `unmarked`).
     pub fn effective_status<'b>(&self, alloc: Alloc<'b>) -> Text<'b> {
         with alloc = alloc {
-            if self.status == DocStatus::Plan
-                && let Some(phase) = &self.phase
-                && !phase.is_empty()
-            {
+            if let Some(phase) = self.phase.as_ref().filter(|p| self.status == DocStatus::Plan && !p.is_empty()) {
                 return Text::formatted(format_args!("plan:{}", phase.as_str()));
             }
             Text::from_str(self.status.as_str())
@@ -535,18 +536,21 @@ impl<'a> CtxIndex<'a> {
             let mut alive_paths: ABTreeSet<'a, Text<'a>> = ABTreeSet::new_in(alloc);
 
             // 1. Crates.
+            let mut excluded: ABTreeSet<'a, &str> = ABTreeSet::new_in(alloc);
+            for &path in snapshot.excluded_paths {
+                excluded.insert(path);
+            }
             let mut crates = Scratch::with_capacity(snapshot.crates.len());
             for snap in snapshot.crates {
                 alive_paths.insert(Text::from_str(snap.dir));
-                let hash = hash_crate_snapshot(snap, snapshot.excluded_paths);
-                if let Some(old) = existing
-                    && let Some(&idx) = prev_crates.get(snap.dir)
-                    && old.crates[idx].hash == hash
-                {
-                    crates.push(old.crates[idx].clone_in(alloc));
+                let is_excluded = excluded.contains(snap.dir);
+                let hash = hash_crate_snapshot(snap, is_excluded);
+                let previous = existing.and_then(|old| prev_crates.get(snap.dir).map(|&i| &old.crates[i]));
+                if let Some(node) = previous.filter(|node| node.hash == hash) {
+                    crates.push(node.clone_in(alloc));
                     reused += 1;
                 } else {
-                    crates.push(parse_crate(snap, snapshot.excluded_paths, hash));
+                    crates.push(parse_crate(snap, is_excluded, hash));
                     reindexed += 1;
                 }
             }
@@ -558,11 +562,9 @@ impl<'a> CtxIndex<'a> {
             for snap in snapshot.docs {
                 alive_paths.insert(Text::from_str(snap.path));
                 let hash = blaze_blake3::hash(snap.bytes);
-                if let Some(old) = existing
-                    && let Some(&idx) = prev_docs.get(snap.path)
-                    && old.docs[idx].hash == hash
-                {
-                    docs.push(old.docs[idx].clone_in(alloc));
+                let previous = existing.and_then(|old| prev_docs.get(snap.path).map(|&i| &old.docs[i]));
+                if let Some(node) = previous.filter(|node| node.hash == hash) {
+                    docs.push(node.clone_in(alloc));
                     reused += 1;
                 } else {
                     docs.push(parse_doc(snap, hash));
@@ -659,7 +661,7 @@ impl<'a> CtxIndex<'a> {
                     }
                     cloned
                 }
-                _ => build_edges(crates.as_slice(), docs.as_slice(), notes.as_slice(), alloc),
+                Some(_) | None => build_edges(crates.as_slice(), docs.as_slice(), notes.as_slice(), alloc),
             };
 
             // 5. Build Level-0 domain summaries.
@@ -673,7 +675,7 @@ impl<'a> CtxIndex<'a> {
             // 6. Preserve surviving embeddings if an existing index had any.
             let embeddings = match existing {
                 Some(old) if !old.embeddings.is_empty() => old.embeddings.clone_in(alloc),
-                _ => EmbeddingStore::new_in(alloc),
+                Some(_) | None => EmbeddingStore::new_in(alloc),
             };
 
             let stats = IndexStats {
@@ -742,25 +744,25 @@ impl<'a> CtxIndex<'a> {
             }
 
             let crates_raw = req_list(root, "crates")?;
-            let mut crates = Scratch::with_capacity(crates_raw.len());
+            let mut crates = Scratch::with_capacity(crates_raw.len().min(MAX_CACHE_RESERVE));
             for item in crates_raw {
                 crates.push(crate_from_value(item)?);
             }
 
             let docs_raw = req_list(root, "docs")?;
-            let mut docs = Scratch::with_capacity(docs_raw.len());
+            let mut docs = Scratch::with_capacity(docs_raw.len().min(MAX_CACHE_RESERVE));
             for item in docs_raw {
                 docs.push(doc_from_value(item)?);
             }
 
             let notes_raw = req_list(root, "notes")?;
-            let mut notes = Scratch::with_capacity(notes_raw.len());
+            let mut notes = Scratch::with_capacity(notes_raw.len().min(MAX_CACHE_RESERVE));
             for item in notes_raw {
                 notes.push(note_from_value(item)?);
             }
 
             let edges_raw = req_list(root, "edges")?;
-            let mut edges = Scratch::with_capacity(edges_raw.len());
+            let mut edges = Scratch::with_capacity(edges_raw.len().min(MAX_CACHE_RESERVE));
             for item in edges_raw {
                 let Value::Map(em) = item else {
                     return Err(CacheError::Malformed(Text::from_str("edge is not a map")));
@@ -1018,8 +1020,7 @@ pub fn classify_domain(hint: &str) -> &'static str {
 // Incremental Hashing & Parsers
 // ---------------------------------------------------------------------------
 
-fn hash_crate_snapshot(snap: &CrateSnapshot<'_>, excluded_paths: &[&str]) -> [u8; 32] {
-    let is_excluded = excluded_paths.iter().any(|&p| p == snap.dir);
+fn hash_crate_snapshot(snap: &CrateSnapshot<'_>, is_excluded: bool) -> [u8; 32] {
     let manifest_hash = blaze_blake3::hash(snap.cargo_toml);
     let entry_hash = match snap.entry_bytes {
         Some(b) => blaze_blake3::hash(b),
@@ -1034,7 +1035,7 @@ fn hash_crate_snapshot(snap: &CrateSnapshot<'_>, excluded_paths: &[&str]) -> [u8
 
 fn parse_crate<'a>(
     snap: &CrateSnapshot<'_>,
-    excluded_paths: &[&str],
+    is_excluded: bool,
     hash: [u8; 32],
 ) -> CrateNode<'a> using alloc: Alloc<'a> {
     let fallback_name = snap.dir.rsplit('/').next().unwrap_or(snap.dir);
@@ -1066,7 +1067,6 @@ fn parse_crate<'a>(
         });
     }
 
-    let is_excluded = excluded_paths.iter().any(|&p| p == snap.dir);
     let status = if contains_ascii_ci(description.as_bytes(), b"experimental")
         || contains_ascii_ci(name.as_bytes(), b"hvbox")
     {
@@ -1086,9 +1086,7 @@ fn parse_crate<'a>(
     let mut exports = Scratch::new();
     let mut entry_doc_summary = Text::new();
 
-    if let Some(bytes) = snap.entry_bytes
-        && let Ok(src) = core::str::from_utf8(bytes)
-    {
+    if let Some(Ok(src)) = snap.entry_bytes.map(core::str::from_utf8) {
         let mut line_num = 0u32;
         for line in src.lines() {
             line_num = line_num.saturating_add(1);
@@ -1100,14 +1098,14 @@ fn parse_crate<'a>(
                     entry_doc_summary = clean_single_line(cleaned, 220);
                 }
             }
-            if exports.len() < MAX_EXPORTS_PER_CRATE
-                && let Some((kind, item_name)) = extract_rust_pub_item(trimmed)
-            {
-                exports.push(ExportItem {
-                    kind: Text::from_str(kind),
-                    name: Text::from_str(item_name),
-                    line: line_num,
-                });
+            if exports.len() < MAX_EXPORTS_PER_CRATE {
+                if let Some((kind, item_name)) = extract_rust_pub_item(trimmed) {
+                    exports.push(ExportItem {
+                        kind: Text::from_str(kind),
+                        name: Text::from_str(item_name),
+                        line: line_num,
+                    });
+                }
             }
         }
         entry_lines = line_num.max(1);
@@ -1269,9 +1267,7 @@ fn parse_doc<'a>(snap: &FileSnapshot<'_>, hash: [u8; 32]) -> DocNode<'a> using a
                                 if nt == "---" {
                                     break;
                                 }
-                                if let Some(rest) = nt.strip_prefix('-')
-                                    && (rest.is_empty() || rest.starts_with(' '))
-                                {
+                                if let Some(rest) = nt.strip_prefix('-').filter(|r| r.is_empty() || r.starts_with(' ')) {
                                     if !rest.trim().is_empty() {
                                         unbuilt_count = unbuilt_count.saturating_add(1);
                                     }
@@ -1351,9 +1347,7 @@ fn parse_doc<'a>(snap: &FileSnapshot<'_>, hash: [u8; 32]) -> DocNode<'a> using a
             if first_para.is_empty() && !trimmed.starts_with('>') {
                 first_para = clean_single_line(trimmed, 240);
             }
-            if let Some(last_h) = headings.last_mut()
-                && last_h.excerpt.len() < MAX_HEADING_EXCERPT_BYTES
-            {
+            if let Some(last_h) = headings.last_mut().filter(|h| h.excerpt.len() < MAX_HEADING_EXCERPT_BYTES) {
                 append_cleaned_fragment(&mut last_h.excerpt, trimmed, MAX_HEADING_EXCERPT_BYTES);
             }
             if body_terms.len() < MAX_DOC_BODY_BYTES {
@@ -1389,10 +1383,10 @@ fn parse_doc<'a>(snap: &FileSnapshot<'_>, hash: [u8; 32]) -> DocNode<'a> using a
     if dom == "other" {
         dom = classify_domain(title.as_str());
     }
-    if dom == "other"
-        && let Some(first_c) = mentioned_crates.iter().next()
-    {
-        dom = classify_domain(first_c.as_str());
+    if dom == "other" {
+        if let Some(first_c) = mentioned_crates.iter().next() {
+            dom = classify_domain(first_c.as_str());
+        }
     }
 
     let mut crates_vec = Scratch::with_capacity(mentioned_crates.len());
@@ -1550,12 +1544,12 @@ pub fn collect_kb_anchor_paths<'a>(jsonl_files: &[&[u8]], alloc: Alloc<'a>) -> S
                     continue;
                 }
                 let parsed = blaze_json::read_in(trimmed.as_bytes(), blaze_json::Limits::SHIPPED, alloc);
-                if let Ok(Value::Map(ref map)) = parsed
-                    && let Some(Value::Map(ph)) = map.get("path_hashes")
-                {
-                    for (path, _) in ph.iter() {
-                        if !path.is_empty() {
-                            unique.insert(Text::from_str(path));
+                if let Ok(Value::Map(ref map)) = parsed {
+                    if let Some(Value::Map(ph)) = map.get("path_hashes") {
+                        for (path, _) in ph.iter() {
+                            if !path.is_empty() {
+                                unique.insert(Text::from_str(path));
+                            }
                         }
                     }
                 }
@@ -1636,14 +1630,12 @@ fn parse_kb_jsonl<'a>(
         let mut area = Text::new();
         if let Some(Value::List(crates_list)) = map.get("crates") {
             for item in crates_list.as_slice() {
-                if let Value::Text(s) = item
-                    && !s.is_empty()
-                {
-                    tags_set.insert(Text::from_str(s.as_str()));
+                if let Some(s) = item.as_str().filter(|s| !s.is_empty()) {
+                    tags_set.insert(Text::from_str(s));
                     let sep = if area.is_empty() { "" } else { ", " };
                     if area.len() + sep.len() + s.len() <= 160 {
                         area.push_str(sep);
-                        area.push_str(s.as_str());
+                        area.push_str(s);
                     }
                 }
             }
@@ -1652,10 +1644,8 @@ fn parse_kb_jsonl<'a>(
         let mut paths_set: ABTreeSet<'a, Text<'a>> = ABTreeSet::new_in(alloc);
         if let Some(Value::List(plist)) = map.get("paths") {
             for item in plist.as_slice() {
-                if let Value::Text(s) = item
-                    && !s.is_empty()
-                {
-                    paths_set.insert(Text::from_str(s.as_str()));
+                if let Some(s) = item.as_str().filter(|s| !s.is_empty()) {
+                    paths_set.insert(Text::from_str(s));
                 }
             }
         }
@@ -1670,10 +1660,8 @@ fn parse_kb_jsonl<'a>(
         let mut symbols_set: ABTreeSet<'a, Text<'a>> = ABTreeSet::new_in(alloc);
         if let Some(Value::List(slist)) = map.get("symbols") {
             for item in slist.as_slice() {
-                if let Value::Text(s) = item
-                    && !s.is_empty()
-                {
-                    symbols_set.insert(Text::from_str(s.as_str()));
+                if let Some(s) = item.as_str().filter(|s| !s.is_empty()) {
+                    symbols_set.insert(Text::from_str(s));
                 }
             }
         }
@@ -1687,9 +1675,7 @@ fn parse_kb_jsonl<'a>(
                     summary = clean_single_line(s, 220);
                 }
                 for field in ["detail", "summary"] {
-                    if let Some(val) = json_str(map, field)
-                        && detail.len() < MAX_NOTE_DETAIL_BYTES
-                    {
+                    if let Some(val) = json_str(map, field).filter(|_| detail.len() < MAX_NOTE_DETAIL_BYTES) {
                         append_cleaned_fragment(&mut detail, val, MAX_NOTE_DETAIL_BYTES);
                     }
                 }
@@ -1702,9 +1688,7 @@ fn parse_kb_jsonl<'a>(
                     summary = clean_single_line(s, 220);
                 }
                 for field in ["why", "root_cause", "measured_effect", "tried", "class", "detail"] {
-                    if let Some(val) = json_str(map, field)
-                        && detail.len() < MAX_NOTE_DETAIL_BYTES
-                    {
+                    if let Some(val) = json_str(map, field).filter(|_| detail.len() < MAX_NOTE_DETAIL_BYTES) {
                         append_cleaned_fragment(&mut detail, val, MAX_NOTE_DETAIL_BYTES);
                     }
                 }
@@ -1721,15 +1705,13 @@ fn parse_kb_jsonl<'a>(
                         (Some(w), Some(r), Some(n)) => Text::formatted(format_args!("{workload}: {w} ms, {r} MB — {n}")),
                         (Some(w), Some(r), None) => Text::formatted(format_args!("{workload}: {w} ms, {r} MB")),
                         (Some(w), None, Some(n)) => Text::formatted(format_args!("{workload}: {w} ms — {n}")),
-                        (_, _, Some(n)) => Text::formatted(format_args!("{workload}: {n}")),
-                        _ => Text::from_str(workload),
+                        (None, _, Some(n)) => Text::formatted(format_args!("{workload}: {n}")),
+                        (None, _, None) | (Some(_), None, None) => Text::from_str(workload),
                     };
                     summary = clean_single_line(raw_sum.as_str(), 220);
                 }
                 for field in ["detail", "floor_note", "workload", "machine", "commit"] {
-                    if let Some(val) = json_str(map, field)
-                        && detail.len() < MAX_NOTE_DETAIL_BYTES
-                    {
+                    if let Some(val) = json_str(map, field).filter(|_| detail.len() < MAX_NOTE_DETAIL_BYTES) {
                         append_cleaned_fragment(&mut detail, val, MAX_NOTE_DETAIL_BYTES);
                     }
                 }
@@ -1858,20 +1840,17 @@ fn hex_nibble(b: u8) -> Option<u8> {
 }
 
 fn json_str<'m, A: core::alloc::Allocator>(map: &'m Map<A>, key: &str) -> Option<&'m str> {
-    match map.get(key) {
-        Some(Value::Text(s)) if !s.is_empty() => Some(s.as_str()),
-        _ => None,
-    }
+    map.get(key)?.as_str().filter(|s| !s.is_empty())
 }
 
 fn json_num_string<'a, A: core::alloc::Allocator>(
     map: &Map<A>,
     key: &str,
 ) -> Option<Text<'a>> using alloc: Alloc<'a> {
-    match map.get(key) {
-        Some(Value::Float(f)) => Some(Text::formatted(format_args!("{f}"))),
-        Some(Value::Int(n)) => n.as_u64().map(|u| Text::formatted(format_args!("{u}"))),
-        _ => None,
+    match map.get(key)? {
+        Value::Float(f) => Some(Text::formatted(format_args!("{f}"))),
+        Value::Int(n) => n.as_u64().map(|u| Text::formatted(format_args!("{u}"))),
+        Value::Null | Value::Bool(_) | Value::Text(_) | Value::Bytes(_) | Value::List(_) | Value::Map(_) => None,
     }
 }
 
@@ -2040,9 +2019,7 @@ fn clean_single_line<'a>(s: &str, max_bytes: usize) -> Text<'a> using alloc: All
         let target_len = max_bytes.saturating_sub(3);
         let cut = out.as_str().floor_char_boundary(target_len);
         out.truncate(cut);
-        if let Some(last_sp) = out.as_str().rfind(' ')
-            && last_sp >= target_len / 2
-        {
+        if let Some(last_sp) = out.as_str().rfind(' ').filter(|&pos| pos >= target_len / 2) {
             out.truncate(last_sp);
         }
         let end = out.as_str().trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ':')).len();
@@ -2190,7 +2167,8 @@ fn extract_crate_mentions<'a>(text: &str, out: &mut ABTreeSet<'a, Text<'a>>) usi
         if end >= 2 {
             out.insert(Text::from_str(&after[..end]));
         }
-        rest = &after[end.max(1)..];
+        // The prefix already advanced the cursor, even for an empty or non-ASCII suffix.
+        rest = &after[end..];
     }
 
     // 2. Explicit `blaze-<name>` tokens (hyphenated crate names).
@@ -2340,33 +2318,24 @@ impl<'a> ToValue<Alloc<'a>> for AgentNoteNode<'_> {
 }
 
 fn req_bool<'a>(map: &Map<Alloc<'a>>, key: &str) -> Result<bool, CacheError<'a>> using alloc: Alloc<'a> {
-    match map.get(key) {
-        Some(Value::Bool(b)) => Ok(*b),
-        _ => Err(CacheError::Malformed(Text::formatted(format_args!("missing bool field '{key}'")))),
-    }
+    map.get(key).and_then(Value::as_bool)
+        .ok_or_else(|| CacheError::Malformed(Text::formatted(format_args!("missing bool field '{key}'"))))
 }
 
 fn req_text<'a>(map: &Map<Alloc<'a>>, key: &str) -> Result<Text<'a>, CacheError<'a>> using alloc: Alloc<'a> {
-    match map.get(key) {
-        Some(Value::Text(s)) => Ok(Text::from_str(s.as_str())),
-        _ => Err(CacheError::Malformed(Text::formatted(format_args!("missing text field '{key}'")))),
-    }
+    opt_text(map, key)
+        .ok_or_else(|| CacheError::Malformed(Text::formatted(format_args!("missing text field '{key}'"))))
 }
 
 fn opt_text<'a>(map: &Map<Alloc<'a>>, key: &str) -> Option<Text<'a>> using alloc: Alloc<'a> {
-    match map.get(key) {
-        Some(Value::Text(s)) => Some(Text::from_str(s.as_str())),
-        _ => None,
-    }
+    Some(Text::from_str(map.get(key)?.as_str()?))
 }
 
 fn req_u64<'a>(map: &Map<Alloc<'a>>, key: &str) -> Result<u64, CacheError<'a>> using alloc: Alloc<'a> {
-    match map.get(key) {
-        Some(Value::Int(n)) => n
-            .as_u64()
-            .ok_or_else(|| CacheError::Malformed(Text::formatted(format_args!("negative integer in '{key}'")))),
-        _ => Err(CacheError::Malformed(Text::formatted(format_args!("missing u64 field '{key}'")))),
-    }
+    let n = map.get(key).and_then(Value::as_int)
+        .ok_or_else(|| CacheError::Malformed(Text::formatted(format_args!("missing u64 field '{key}'"))))?;
+    n.as_u64()
+        .ok_or_else(|| CacheError::Malformed(Text::formatted(format_args!("negative integer in '{key}'"))))
 }
 
 fn req_u32<'a>(map: &Map<Alloc<'a>>, key: &str) -> Result<u32, CacheError<'a>> using alloc: Alloc<'a> {
@@ -2375,15 +2344,13 @@ fn req_u32<'a>(map: &Map<Alloc<'a>>, key: &str) -> Result<u32, CacheError<'a>> u
 }
 
 fn req_list<'m, 'a>(map: &'m Map<Alloc<'a>>, key: &str) -> Result<&'m [Value<Alloc<'a>>], CacheError<'a>> using alloc: Alloc<'a> {
-    match map.get(key) {
-        Some(Value::List(v)) => Ok(v.as_slice()),
-        _ => Err(CacheError::Malformed(Text::formatted(format_args!("missing list field '{key}'")))),
-    }
+    map.get(key).and_then(Value::as_list)
+        .ok_or_else(|| CacheError::Malformed(Text::formatted(format_args!("missing list field '{key}'"))))
 }
 
 fn req_str_list<'a>(map: &Map<Alloc<'a>>, key: &str) -> Result<Scratch<'a, Text<'a>>, CacheError<'a>> using alloc: Alloc<'a> {
     let slice = req_list(map, key)?;
-    let mut out = Scratch::with_capacity(slice.len());
+    let mut out = Scratch::with_capacity(slice.len().min(MAX_CACHE_RESERVE));
     for v in slice {
         let Value::Text(s) = v else {
             return Err(CacheError::Malformed(Text::formatted(format_args!("non-text entry in '{key}'"))));
@@ -2394,14 +2361,9 @@ fn req_str_list<'a>(map: &Map<Alloc<'a>>, key: &str) -> Result<Scratch<'a, Text<
 }
 
 fn req_hash<'a>(map: &Map<Alloc<'a>>, key: &str) -> Result<[u8; 32], CacheError<'a>> using alloc: Alloc<'a> {
-    match map.get(key) {
-        Some(Value::Bytes(b)) if b.len() == 32 => {
-            let mut out = [0u8; 32];
-            out.copy_from_slice(b.as_slice());
-            Ok(out)
-        }
-        _ => Err(CacheError::Malformed(Text::formatted(format_args!("missing 32-byte hash '{key}'")))),
-    }
+    let malformed = || CacheError::Malformed(Text::formatted(format_args!("missing 32-byte hash '{key}'")));
+    let bytes = map.get(key).and_then(Value::as_bytes).ok_or_else(malformed)?;
+    <[u8; 32]>::try_from(bytes).map_err(|_| malformed())
 }
 
 fn crate_from_value<'a>(v: &Value<Alloc<'a>>) -> Result<CrateNode<'a>, CacheError<'a>> using alloc: Alloc<'a> {
@@ -2412,7 +2374,7 @@ fn crate_from_value<'a>(v: &Value<Alloc<'a>>) -> Result<CrateNode<'a>, CacheErro
     let status = CrateStatus::from_label(status_s.as_str())
         .ok_or_else(|| CacheError::Malformed(Text::formatted(format_args!("bad crate status '{}'", status_s.as_str()))))?;
     let exps_raw = req_list(m, "exports")?;
-    let mut exports = Scratch::with_capacity(exps_raw.len());
+    let mut exports = Scratch::with_capacity(exps_raw.len().min(MAX_CACHE_RESERVE));
     for item in exps_raw {
         let Value::Map(em) = item else {
             return Err(CacheError::Malformed(Text::from_str("export entry is not a map")));
@@ -2447,7 +2409,7 @@ fn doc_from_value<'a>(v: &Value<Alloc<'a>>) -> Result<DocNode<'a>, CacheError<'a
     let status = DocStatus::from_label(status_s.as_str())
         .ok_or_else(|| CacheError::Malformed(Text::formatted(format_args!("bad doc status '{}'", status_s.as_str()))))?;
     let hs_raw = req_list(m, "headings")?;
-    let mut headings = Scratch::with_capacity(hs_raw.len());
+    let mut headings = Scratch::with_capacity(hs_raw.len().min(MAX_CACHE_RESERVE));
     for item in hs_raw {
         let Value::Map(hm) = item else {
             return Err(CacheError::Malformed(Text::from_str("heading entry is not a map")));

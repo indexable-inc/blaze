@@ -18,12 +18,13 @@
 use blaze_own::cap::{String, Vec};
 use blaze_own::{Alloc, LinearGuard};
 use blaze_text::{Put, Writes};
-use parser::SyntaxKind;
+use edition::Edition;
+use parser::{LexedStr, SyntaxKind};
 
 use crate::analysis::{FnInfo, ModuleInfo, ReturnWrapper, VariantPayload};
 use crate::cst::{Cst, NodeId};
 use crate::types::{
-    BoundedSink, last_path_segment, seg_ident_name, write_js_ident, write_js_string_escaped,
+    BoundedSink, last_path_segment, seg_ident_name, write_js_char, write_js_ident, write_js_string_escaped,
 };
 use crate::{EdgeBindingKind, JsCompileLimits, JsEmitError, TextSink, scoped};
 
@@ -368,55 +369,49 @@ fn emit_block_contents<'src>(
             return Ok(());
         }
 
-        match kind {
-            SyntaxKind::LET_STMT => {
-                emit_let_stmt(ctx, item, out, indent, depth + 1)?;
-            }
-            SyntaxKind::EXPR_STMT => {
-                if let Some(expr) = first_expr_child(ctx.cst, item) {
-                    let has_semi = ctx.cst.has_child_kind(item, SyntaxKind::SEMICOLON);
-                    if is_last && !has_semi {
-                        emit_expr_into_target(ctx, expr, out, indent, target, depth + 1)?;
-                        return Ok(());
-                    }
-                    emit_expr_into_target(ctx, expr, out, indent, Target::Discard, depth + 1)?;
+        if kind == SyntaxKind::LET_STMT {
+            emit_let_stmt(ctx, item, out, indent, depth + 1)?;
+        } else if kind == SyntaxKind::EXPR_STMT {
+            if let Some(expr) = first_expr_child(ctx.cst, item) {
+                let has_semi = ctx.cst.has_child_kind(item, SyntaxKind::SEMICOLON);
+                if is_last && !has_semi {
+                    emit_expr_into_target(ctx, expr, out, indent, target, depth + 1)?;
+                    return Ok(());
                 }
+                emit_expr_into_target(ctx, expr, out, indent, Target::Discard, depth + 1)?;
             }
-            SyntaxKind::CONST => {
-                // Local const inside block.
-                if let Some(name_node) = ctx.cst.child_of_kind(item, SyntaxKind::NAME) {
-                    let mut val_expr = None;
-                    let mut saw_eq = false;
-                    for c in ctx.cst.children(item) {
-                        if ctx.cst.kind(c) == SyntaxKind::EQ {
-                            saw_eq = true;
-                            continue;
-                        }
-                        if saw_eq && is_expr_node(ctx.cst.kind(c)) {
-                            val_expr = Some(c);
-                            break;
-                        }
+        } else if kind == SyntaxKind::CONST {
+            // Local const inside block.
+            if let Some(name_node) = ctx.cst.child_of_kind(item, SyntaxKind::NAME) {
+                let mut val_expr = None;
+                let mut saw_eq = false;
+                for c in ctx.cst.children(item) {
+                    if ctx.cst.kind(c) == SyntaxKind::EQ {
+                        saw_eq = true;
+                        continue;
                     }
-                    let mut prelude = scoped(String::new());
-                    let mut val_buf = scoped(String::new());
-                    if let Some(e) = val_expr {
-                        emit_expr(ctx, e, &mut val_buf, &mut prelude, indent, depth + 1)?;
-                    } else {
-                        val_buf.push_str("undefined");
+                    if saw_eq && is_expr_node(ctx.cst.kind(c)) {
+                        val_expr = Some(c);
+                        break;
                     }
-                    out.push_str(prelude.as_str());
-                    push_indent(out, indent);
-                    out.push_str("const ");
-                    write_js_ident(&mut TextSink(out, alloc), ctx.cst.trimmed_text(name_node));
-                    out.push_str(" = ");
-                    out.push_str(val_buf.as_str());
-                    out.push_str(";\n");
                 }
+                let mut prelude = scoped(String::new());
+                let mut val_buf = scoped(String::new());
+                if let Some(e) = val_expr {
+                    emit_expr(ctx, e, &mut val_buf, &mut prelude, indent, depth + 1)?;
+                } else {
+                    val_buf.push_str("undefined");
+                }
+                out.push_str(prelude.as_str());
+                push_indent(out, indent);
+                out.push_str("const ");
+                write_js_ident(&mut TextSink(out, alloc), ctx.cst.trimmed_text(name_node));
+                out.push_str(" = ");
+                out.push_str(val_buf.as_str());
+                out.push_str(";\n");
             }
-            _ if is_expr_node(kind) => {
-                emit_expr_into_target(ctx, item, out, indent, Target::Discard, depth + 1)?;
-            }
-            _ => {}
+        } else if is_expr_node(kind) {
+            emit_expr_into_target(ctx, item, out, indent, Target::Discard, depth + 1)?;
         }
         idx += 1;
     }
@@ -561,70 +556,60 @@ fn emit_expr_into_target<'src>(
         });
     }
 
-    match ctx.cst.kind(expr) {
-        SyntaxKind::IF_EXPR => {
-            emit_if_stmt(ctx, expr, out, indent, target, depth + 1)?;
-            return Ok(());
-        }
-        SyntaxKind::MATCH_EXPR => {
-            emit_match_stmt(ctx, expr, out, indent, target, depth + 1)?;
-            return Ok(());
-        }
-        SyntaxKind::BLOCK_EXPR => {
-            emit_block_contents(ctx, expr, out, indent, target, depth + 1)?;
-            return Ok(());
-        }
-        SyntaxKind::RETURN_EXPR => {
-            let inner = first_expr_child(ctx.cst, expr);
-            if let Some(e) = inner {
-                // Push `return` into `match` / `if` cleanly!
-                if matches!(ctx.cst.kind(e), SyntaxKind::MATCH_EXPR | SyntaxKind::IF_EXPR) {
-                    emit_expr_into_target(ctx, e, out, indent, Target::Return, depth + 1)?;
-                    return Ok(());
-                }
-                let mut prelude = scoped(String::new());
-                let mut buf = scoped(String::new());
-                emit_expr(ctx, e, &mut buf, &mut prelude, indent, depth + 1)?;
-                out.push_str(prelude.as_str());
-                push_indent(out, indent);
-                out.push_str("return ");
-                out.push_str(buf.as_str());
-                out.push_str(";\n");
-            } else {
-                push_indent(out, indent);
-                out.push_str("return;\n");
+    let kind = ctx.cst.kind(expr);
+    if kind == SyntaxKind::IF_EXPR {
+        emit_if_stmt(ctx, expr, out, indent, target, depth + 1)?;
+        return Ok(());
+    } else if kind == SyntaxKind::MATCH_EXPR {
+        emit_match_stmt(ctx, expr, out, indent, target, depth + 1)?;
+        return Ok(());
+    } else if kind == SyntaxKind::BLOCK_EXPR {
+        emit_block_contents(ctx, expr, out, indent, target, depth + 1)?;
+        return Ok(());
+    } else if kind == SyntaxKind::RETURN_EXPR {
+        let inner = first_expr_child(ctx.cst, expr);
+        if let Some(e) = inner {
+            // Push `return` into `match` / `if` cleanly!
+            if matches!(ctx.cst.kind(e), SyntaxKind::MATCH_EXPR | SyntaxKind::IF_EXPR) {
+                emit_expr_into_target(ctx, e, out, indent, Target::Return, depth + 1)?;
+                return Ok(());
             }
-            return Ok(());
-        }
-        SyntaxKind::FOR_EXPR => {
-            emit_for_stmt(ctx, expr, out, indent, depth + 1)?;
-            return Ok(());
-        }
-        SyntaxKind::WHILE_EXPR => {
-            emit_while_stmt(ctx, expr, out, indent, depth + 1)?;
-            return Ok(());
-        }
-        SyntaxKind::LOOP_EXPR => {
+            let mut prelude = scoped(String::new());
+            let mut buf = scoped(String::new());
+            emit_expr(ctx, e, &mut buf, &mut prelude, indent, depth + 1)?;
+            out.push_str(prelude.as_str());
             push_indent(out, indent);
-            out.push_str("while (true) {\n");
-            if let Some(blk) = ctx.cst.child_of_kind(expr, SyntaxKind::BLOCK_EXPR) {
-                emit_block_contents(ctx, blk, out, indent + 1, Target::Discard, depth + 1)?;
-            }
+            out.push_str("return ");
+            out.push_str(buf.as_str());
+            out.push_str(";\n");
+        } else {
             push_indent(out, indent);
-            out.push_str("}\n");
-            return Ok(());
+            out.push_str("return;\n");
         }
-        SyntaxKind::BREAK_EXPR => {
-            push_indent(out, indent);
-            out.push_str("break;\n");
-            return Ok(());
+        return Ok(());
+    } else if kind == SyntaxKind::FOR_EXPR {
+        emit_for_stmt(ctx, expr, out, indent, depth + 1)?;
+        return Ok(());
+    } else if kind == SyntaxKind::WHILE_EXPR {
+        emit_while_stmt(ctx, expr, out, indent, depth + 1)?;
+        return Ok(());
+    } else if kind == SyntaxKind::LOOP_EXPR {
+        push_indent(out, indent);
+        out.push_str("while (true) {\n");
+        if let Some(blk) = ctx.cst.child_of_kind(expr, SyntaxKind::BLOCK_EXPR) {
+            emit_block_contents(ctx, blk, out, indent + 1, Target::Discard, depth + 1)?;
         }
-        SyntaxKind::CONTINUE_EXPR => {
-            push_indent(out, indent);
-            out.push_str("continue;\n");
-            return Ok(());
-        }
-        _ => {}
+        push_indent(out, indent);
+        out.push_str("}\n");
+        return Ok(());
+    } else if kind == SyntaxKind::BREAK_EXPR {
+        push_indent(out, indent);
+        out.push_str("break;\n");
+        return Ok(());
+    } else if kind == SyntaxKind::CONTINUE_EXPR {
+        push_indent(out, indent);
+        out.push_str("continue;\n");
+        return Ok(());
     }
 
     let mut prelude = scoped(String::new());
@@ -946,7 +931,7 @@ fn emit_match_stmt<'src>(
                 for (i, &sp) in sub_pats.as_slice().iter().enumerate() {
                     push_indent(out, indent + 1);
                     out.push_str("case ");
-                    emit_literal_pat(ctx.cst, sp, out);
+                    emit_literal_pat(ctx.cst, sp, out)?;
                     if i == last_idx {
                         out.push_str(": {\n");
                     } else {
@@ -956,7 +941,7 @@ fn emit_match_stmt<'src>(
             } else {
                 push_indent(out, indent + 1);
                 out.push_str("case ");
-                emit_literal_pat(ctx.cst, pat, out);
+                emit_literal_pat(ctx.cst, pat, out)?;
                 out.push_str(": {\n");
             }
             emit_expr_into_target(
@@ -980,64 +965,51 @@ fn emit_match_stmt<'src>(
         return Ok(());
     }
 
-    // General pattern match chain (`if (...) { ... } else if (...) { ... } else { ... }`).
-    let mut first = true;
+    // Bind the pattern before evaluating its guard. A failed guard falls through to
+    // the next arm, while a successful arm leaves the labelled block.
+    push_indent(out, indent);
+    out.push_str(tmp.as_str());
+    out.push_str(": {\n");
     for &arm in arms.as_slice() {
         let (Some(pat), guard, Some(body_expr)) = split_match_arm(ctx.cst, arm) else {
-            continue;
+            return Err(JsEmitError::ParseError { byte_offset: ctx.cst.start_byte(arm) });
         };
-        let is_unconditional_wildcard = guard.is_none() && is_wildcard_or_catchall_pat(ctx, pat);
-
         let mut cond = scoped(String::new());
         let mut binds = scoped(String::new());
-        emit_pattern_match_check(ctx, pat, tmp.as_str(), &mut cond, &mut binds, indent + 1)?;
-
-        if let Some(g_node) = guard {
-            if let Some(g_expr) = first_expr_child(ctx.cst, g_node) {
-                let mut g_pre = scoped(String::new());
-                let mut g_buf = scoped(String::new());
-                emit_expr(ctx, g_expr, &mut g_buf, &mut g_pre, indent, depth + 1)?;
-                if cond.as_str() == "true" {
-                    cond.clear();
-                    cond.push_str(g_buf.as_str());
-                } else {
-                    cond.push_str(" && (");
-                    cond.push_str(g_buf.as_str());
-                    cond.push_str(")");
-                }
-            }
-        }
-
-        push_indent(out, indent);
-        if first {
-            if is_unconditional_wildcard {
-                out.push_str("{\n");
-            } else {
-                out.push_str("if (");
-                out.push_str(cond.as_str());
-                out.push_str(") {\n");
-            }
-            first = false;
-        } else if is_unconditional_wildcard {
-            out.push_str("else {\n");
-        } else {
-            out.push_str("else if (");
-            out.push_str(cond.as_str());
-            out.push_str(") {\n");
-        }
+        emit_pattern_match_check(ctx, pat, tmp.as_str(), &mut cond, &mut binds, indent + 2)?;
+        push_indent(out, indent + 1);
+        out.push_str("if (");
+        out.push_str(cond.as_str());
+        out.push_str(") {\n");
         out.push_str(binds.as_str());
-        emit_expr_into_target(
-            ctx,
-            body_expr,
-            out,
-            indent + 1,
-            target_copy(&target),
-            depth + 1,
-        )?;
-        push_indent(out, indent);
+
+        let mut body_indent = indent + 2;
+        if let Some(g_node) = guard {
+            let g_expr = first_expr_child(ctx.cst, g_node).ok_or(JsEmitError::ParseError {
+                byte_offset: ctx.cst.start_byte(g_node),
+            })?;
+            let mut g_buf = scoped(String::new());
+            emit_expr(ctx, g_expr, &mut g_buf, out, body_indent, depth + 1)?;
+            push_indent(out, body_indent);
+            out.push_str("if (");
+            out.push_str(g_buf.as_str());
+            out.push_str(") {\n");
+            body_indent += 1;
+        }
+        emit_expr_into_target(ctx, body_expr, out, body_indent, target_copy(&target), depth + 1)?;
+        push_indent(out, body_indent);
+        out.push_str("break ");
+        out.push_str(tmp.as_str());
+        out.push_str(";\n");
+        if guard.is_some() {
+            push_indent(out, indent + 2);
+            out.push_str("}\n");
+        }
+        push_indent(out, indent + 1);
         out.push_str("}\n");
     }
-
+    push_indent(out, indent);
+    out.push_str("}\n");
     Ok(())
 }
 
@@ -1108,68 +1080,68 @@ fn all_arms_switchable_literal(ctx: &FnCtx<'_, '_>, arms: &[NodeId]) -> bool {
 }
 
 fn is_literal_pat_or_or_lit(cst: &Cst<'_>, pat: NodeId) -> bool {
-    match cst.kind(pat) {
-        SyntaxKind::LITERAL_PAT => true,
-        SyntaxKind::OR_PAT => {
-            let mut any = false;
-            for c in cst.children(pat) {
-                if is_pat_node(cst.kind(c)) {
-                    any = true;
-                    if cst.kind(c) != SyntaxKind::LITERAL_PAT {
-                        return false;
-                    }
+    let kind = cst.kind(pat);
+    if kind == SyntaxKind::LITERAL_PAT {
+        true
+    } else if kind == SyntaxKind::OR_PAT {
+        let mut any = false;
+        for c in cst.children(pat) {
+            if is_pat_node(cst.kind(c)) {
+                any = true;
+                if cst.kind(c) != SyntaxKind::LITERAL_PAT {
+                    return false;
                 }
             }
-            any
         }
-        _ => false,
+        any
+    } else {
+        false
     }
 }
 
 fn is_wildcard_or_catchall_pat(ctx: &FnCtx<'_, '_>, pat: NodeId) -> bool {
-    match ctx.cst.kind(pat) {
-        SyntaxKind::WILDCARD_PAT => true,
-        SyntaxKind::IDENT_PAT => {
-            if let Some(name) = ident_pat_name(ctx.cst, pat) {
-                // `None` or a unit enum variant is NOT a catchall binding!
-                if name == "None" || ctx.module.find_variant(None, name).is_some() {
-                    return false;
-                }
-                return true;
+    let kind = ctx.cst.kind(pat);
+    if kind == SyntaxKind::WILDCARD_PAT {
+        true
+    } else if kind == SyntaxKind::IDENT_PAT {
+        if let Some(name) = ident_pat_name(ctx.cst, pat) {
+            // `None` or a unit enum variant is NOT a catchall binding!
+            if name == "None" || ctx.module.find_variant(None, name).is_some() {
+                return false;
             }
-            false
+            return true;
         }
-        _ => false,
+        false
+    } else {
+        false
     }
 }
 
 fn extract_variant_tag<'src>(ctx: &FnCtx<'_, 'src>, pat: NodeId) -> Option<&'src str> {
-    match ctx.cst.kind(pat) {
-        SyntaxKind::TUPLE_STRUCT_PAT | SyntaxKind::RECORD_PAT => {
-            let path = ctx.cst.child_of_kind(pat, SyntaxKind::PATH)?;
-            let seg = last_path_segment(ctx.cst, path)?;
-            Some(seg_ident_name(ctx.cst, seg))
+    let kind = ctx.cst.kind(pat);
+    if matches!(kind, SyntaxKind::TUPLE_STRUCT_PAT | SyntaxKind::RECORD_PAT) {
+        let path = ctx.cst.child_of_kind(pat, SyntaxKind::PATH)?;
+        let seg = last_path_segment(ctx.cst, path)?;
+        Some(seg_ident_name(ctx.cst, seg))
+    } else if kind == SyntaxKind::PATH_PAT {
+        let path = ctx.cst.child_of_kind(pat, SyntaxKind::PATH)?;
+        let seg = last_path_segment(ctx.cst, path)?;
+        let name = seg_ident_name(ctx.cst, seg);
+        if name == "None"
+            || ctx.module.find_variant(None, name).is_some()
+            || ctx.cst.trimmed_text(path).contains("::")
+        {
+            return Some(name);
         }
-        SyntaxKind::PATH_PAT => {
-            let path = ctx.cst.child_of_kind(pat, SyntaxKind::PATH)?;
-            let seg = last_path_segment(ctx.cst, path)?;
-            let name = seg_ident_name(ctx.cst, seg);
-            if name == "None"
-                || ctx.module.find_variant(None, name).is_some()
-                || ctx.cst.trimmed_text(path).contains("::")
-            {
-                return Some(name);
-            }
-            None
+        None
+    } else if kind == SyntaxKind::IDENT_PAT {
+        let name = ident_pat_name(ctx.cst, pat)?;
+        if name == "None" || ctx.module.find_variant(None, name).is_some() {
+            return Some(name);
         }
-        SyntaxKind::IDENT_PAT => {
-            let name = ident_pat_name(ctx.cst, pat)?;
-            if name == "None" || ctx.module.find_variant(None, name).is_some() {
-                return Some(name);
-            }
-            None
-        }
-        _ => None,
+        None
+    } else {
+        None
     }
 }
 
@@ -1180,80 +1152,77 @@ fn emit_variant_bindings<'src>(
     out: &mut String,
     indent: usize,
 ) using alloc: Alloc<'_> {
-    match ctx.cst.kind(pat) {
-        SyntaxKind::TUPLE_STRUCT_PAT => {
-            let tag = extract_variant_tag(ctx, pat).unwrap_or("");
-            let mut sub_pats = scoped(Vec::new());
-            for child in ctx.cst.children(pat) {
-                let k = ctx.cst.kind(child);
-                if k != SyntaxKind::PATH && is_pat_node(k) {
-                    sub_pats.push(child);
-                }
-            }
-            if sub_pats.len() == 1 {
-                let p = sub_pats[0];
-                if ctx.cst.kind(p) != SyntaxKind::WILDCARD_PAT {
-                    push_indent(out, indent);
-                    out.push_str("const ");
-                    emit_binding_pattern(ctx.cst, p, out);
-                    out.push_str(" = ");
-                    out.push_str(scrut);
-                    if tag == "Err" {
-                        out.push_str(".error;\n");
-                    } else {
-                        out.push_str(".value;\n");
-                    }
-                }
-            } else {
-                for (i, &p) in sub_pats.as_slice().iter().enumerate() {
-                    if ctx.cst.kind(p) == SyntaxKind::WILDCARD_PAT {
-                        continue;
-                    }
-                    push_indent(out, indent);
-                    out.push_str("const ");
-                    emit_binding_pattern(ctx.cst, p, out);
-                    out.push_str(" = ");
-                    out.push_str(scrut);
-                    out.push_str("._");
-                    let _ = Writes::int(&mut TextSink(out, alloc), i);
-                    out.push_str(";\n");
-                }
+    let kind = ctx.cst.kind(pat);
+    if kind == SyntaxKind::TUPLE_STRUCT_PAT {
+        let tag = extract_variant_tag(ctx, pat).unwrap_or("");
+        let mut sub_pats = scoped(Vec::new());
+        for child in ctx.cst.children(pat) {
+            let k = ctx.cst.kind(child);
+            if k != SyntaxKind::PATH && is_pat_node(k) {
+                sub_pats.push(child);
             }
         }
-        SyntaxKind::RECORD_PAT => {
-            if let Some(flist) = ctx.cst.child_of_kind(pat, SyntaxKind::RECORD_PAT_FIELD_LIST) {
-                let mut fields = scoped(Vec::new());
-                for f in ctx.cst.children(flist) {
-                    if ctx.cst.kind(f) == SyntaxKind::RECORD_PAT_FIELD {
-                        fields.push(f);
-                    }
+        if sub_pats.len() == 1 {
+            let p = sub_pats[0];
+            if ctx.cst.kind(p) != SyntaxKind::WILDCARD_PAT {
+                push_indent(out, indent);
+                out.push_str("const ");
+                emit_binding_pattern(ctx.cst, p, out);
+                out.push_str(" = ");
+                out.push_str(scrut);
+                if tag == "Err" {
+                    out.push_str(".error;\n");
+                } else {
+                    out.push_str(".value;\n");
                 }
-                if !fields.is_empty() {
-                    push_indent(out, indent);
-                    out.push_str("const { ");
-                    let mut first = true;
-                    for &f in fields.as_slice() {
-                        if !first {
-                            out.push_str(", ");
-                        }
-                        first = false;
-                        if let Some(nr) = ctx.cst.child_of_kind(f, SyntaxKind::NAME_REF) {
-                            write_js_ident(&mut TextSink(out, alloc), ctx.cst.trimmed_text(nr));
-                            if let Some(sub) = first_pat_child(ctx.cst, f) {
-                                out.push_str(": ");
-                                emit_binding_pattern(ctx.cst, sub, out);
-                            }
-                        } else if let Some(sub) = first_pat_child(ctx.cst, f) {
+            }
+        } else {
+            for (i, &p) in sub_pats.as_slice().iter().enumerate() {
+                if ctx.cst.kind(p) == SyntaxKind::WILDCARD_PAT {
+                    continue;
+                }
+                push_indent(out, indent);
+                out.push_str("const ");
+                emit_binding_pattern(ctx.cst, p, out);
+                out.push_str(" = ");
+                out.push_str(scrut);
+                out.push_str("._");
+                let _ = Writes::int(&mut TextSink(out, alloc), i);
+                out.push_str(";\n");
+            }
+        }
+    } else if kind == SyntaxKind::RECORD_PAT {
+        if let Some(flist) = ctx.cst.child_of_kind(pat, SyntaxKind::RECORD_PAT_FIELD_LIST) {
+            let mut fields = scoped(Vec::new());
+            for f in ctx.cst.children(flist) {
+                if ctx.cst.kind(f) == SyntaxKind::RECORD_PAT_FIELD {
+                    fields.push(f);
+                }
+            }
+            if !fields.is_empty() {
+                push_indent(out, indent);
+                out.push_str("const { ");
+                let mut first = true;
+                for &f in fields.as_slice() {
+                    if !first {
+                        out.push_str(", ");
+                    }
+                    first = false;
+                    if let Some(nr) = ctx.cst.child_of_kind(f, SyntaxKind::NAME_REF) {
+                        write_js_ident(&mut TextSink(out, alloc), ctx.cst.trimmed_text(nr));
+                        if let Some(sub) = first_pat_child(ctx.cst, f) {
+                            out.push_str(": ");
                             emit_binding_pattern(ctx.cst, sub, out);
                         }
+                    } else if let Some(sub) = first_pat_child(ctx.cst, f) {
+                        emit_binding_pattern(ctx.cst, sub, out);
                     }
-                    out.push_str(" } = ");
-                    out.push_str(scrut);
-                    out.push_str(";\n");
                 }
+                out.push_str(" } = ");
+                out.push_str(scrut);
+                out.push_str(";\n");
             }
         }
-        _ => {}
     }
 }
 
@@ -1265,105 +1234,106 @@ fn emit_pattern_match_check<'src>(
     binds_out: &mut String,
     indent: usize,
 ) -> Result<(), JsEmitError> using alloc: Alloc<'_> {
-    match ctx.cst.kind(pat) {
-        SyntaxKind::WILDCARD_PAT => {
-            cond_out.push_str("true");
-        }
-        SyntaxKind::IDENT_PAT => {
-            if let Some(tag) = extract_variant_tag(ctx, pat) {
-                cond_out.push_str(scrut);
-                cond_out.push_str(".tag === \"");
-                cond_out.push_str(tag);
-                cond_out.push_str("\"");
-            } else {
-                cond_out.push_str("true");
-                if let Some(name) = ident_pat_name(ctx.cst, pat) {
-                    push_indent(binds_out, indent);
-                    binds_out.push_str("const ");
-                    write_js_ident(&mut TextSink(binds_out, alloc), name);
-                    binds_out.push_str(" = ");
-                    binds_out.push_str(scrut);
-                    binds_out.push_str(";\n");
-                }
-            }
-        }
-        SyntaxKind::LITERAL_PAT => {
+    let kind = ctx.cst.kind(pat);
+    if kind == SyntaxKind::WILDCARD_PAT {
+        cond_out.push_str("true");
+    } else if kind == SyntaxKind::IDENT_PAT {
+        if let Some(tag) = extract_variant_tag(ctx, pat) {
             cond_out.push_str(scrut);
-            cond_out.push_str(" === ");
-            emit_literal_pat(ctx.cst, pat, cond_out);
-        }
-        SyntaxKind::OR_PAT => {
-            let mut first = true;
-            for c in ctx.cst.children(pat) {
-                if is_pat_node(ctx.cst.kind(c)) {
-                    if !first {
-                        cond_out.push_str(" || ");
-                    }
-                    first = false;
-                    let mut sub_cond = scoped(String::new());
-                    let mut sub_binds = scoped(String::new());
-                    emit_pattern_match_check(
-                        ctx,
-                        c,
-                        scrut,
-                        &mut sub_cond,
-                        &mut sub_binds,
-                        indent,
-                    )?;
-                    cond_out.push_str("(");
-                    cond_out.push_str(sub_cond.as_str());
-                    cond_out.push_str(")");
-                }
+            cond_out.push_str(".tag === \"");
+            cond_out.push_str(tag);
+            cond_out.push_str("\"");
+        } else {
+            cond_out.push_str("true");
+            if let Some(name) = ident_pat_name(ctx.cst, pat) {
+                push_indent(binds_out, indent);
+                binds_out.push_str("const ");
+                write_js_ident(&mut TextSink(binds_out, alloc), name);
+                binds_out.push_str(" = ");
+                binds_out.push_str(scrut);
+                binds_out.push_str(";\n");
             }
         }
-        SyntaxKind::TUPLE_PAT => {
-            let mut idx = 0usize;
-            let mut wrote = false;
-            for c in ctx.cst.children(pat) {
-                if !is_pat_node(ctx.cst.kind(c)) {
-                    continue;
+    } else if kind == SyntaxKind::LITERAL_PAT {
+        cond_out.push_str(scrut);
+        cond_out.push_str(" === ");
+        emit_literal_pat(ctx.cst, pat, cond_out)?;
+    } else if kind == SyntaxKind::OR_PAT {
+        cond_out.push_str("(");
+        let mut first = true;
+        for c in ctx.cst.children(pat) {
+            if is_pat_node(ctx.cst.kind(c)) {
+                if !first {
+                    cond_out.push_str(" || ");
                 }
-                let mut elem_scrut = scoped(String::new());
-                elem_scrut.push_str(scrut);
-                elem_scrut.push_str("[");
-                let _ = Writes::int(&mut TextSink(&mut elem_scrut, alloc), idx);
-                elem_scrut.push_str("]");
+                first = false;
                 let mut sub_cond = scoped(String::new());
+                let mut sub_binds = scoped(String::new());
                 emit_pattern_match_check(
                     ctx,
                     c,
-                    elem_scrut.as_str(),
+                    scrut,
                     &mut sub_cond,
-                    binds_out,
+                    &mut sub_binds,
                     indent,
                 )?;
-                if sub_cond.as_str() != "true" {
-                    if wrote {
-                        cond_out.push_str(" && ");
-                    }
-                    wrote = true;
-                    cond_out.push_str(sub_cond.as_str());
+                if !sub_binds.is_empty() {
+                    return Err(JsEmitError::UnsupportedSyntax {
+                        kind,
+                        byte_offset: ctx.cst.start_byte(c),
+                    });
                 }
-                idx += 1;
-            }
-            if !wrote {
-                cond_out.push_str("true");
-            }
-        }
-        SyntaxKind::TUPLE_STRUCT_PAT | SyntaxKind::RECORD_PAT | SyntaxKind::PATH_PAT => {
-            if let Some(tag) = extract_variant_tag(ctx, pat) {
-                cond_out.push_str(scrut);
-                cond_out.push_str(".tag === \"");
-                cond_out.push_str(tag);
-                cond_out.push_str("\"");
-                emit_variant_bindings(ctx, pat, scrut, binds_out, indent);
-            } else {
-                cond_out.push_str("true");
+                cond_out.push_str("(");
+                cond_out.push_str(sub_cond.as_str());
+                cond_out.push_str(")");
             }
         }
-        _ => {
+        cond_out.push_str(")");
+    } else if kind == SyntaxKind::TUPLE_PAT {
+        let mut idx = 0usize;
+        let mut wrote = false;
+        for c in ctx.cst.children(pat) {
+            if !is_pat_node(ctx.cst.kind(c)) {
+                continue;
+            }
+            let mut elem_scrut = scoped(String::new());
+            elem_scrut.push_str(scrut);
+            elem_scrut.push_str("[");
+            let _ = Writes::int(&mut TextSink(&mut elem_scrut, alloc), idx);
+            elem_scrut.push_str("]");
+            let mut sub_cond = scoped(String::new());
+            emit_pattern_match_check(
+                ctx,
+                c,
+                elem_scrut.as_str(),
+                &mut sub_cond,
+                binds_out,
+                indent,
+            )?;
+            if sub_cond.as_str() != "true" {
+                if wrote {
+                    cond_out.push_str(" && ");
+                }
+                wrote = true;
+                cond_out.push_str(sub_cond.as_str());
+            }
+            idx += 1;
+        }
+        if !wrote {
             cond_out.push_str("true");
         }
+    } else if matches!(kind, SyntaxKind::TUPLE_STRUCT_PAT | SyntaxKind::RECORD_PAT | SyntaxKind::PATH_PAT) {
+        if let Some(tag) = extract_variant_tag(ctx, pat) {
+            cond_out.push_str(scrut);
+            cond_out.push_str(".tag === \"");
+            cond_out.push_str(tag);
+            cond_out.push_str("\"");
+            emit_variant_bindings(ctx, pat, scrut, binds_out, indent);
+        } else {
+            return Err(JsEmitError::UnsupportedSyntax { kind, byte_offset: ctx.cst.start_byte(pat) });
+        }
+    } else {
+        return Err(JsEmitError::UnsupportedSyntax { kind, byte_offset: ctx.cst.start_byte(pat) });
     }
     Ok(())
 }
@@ -1499,13 +1469,21 @@ fn emit_while_stmt<'src>(
     };
     let mut prelude = scoped(String::new());
     let mut cond_buf = scoped(String::new());
-    emit_expr(ctx, cond_expr, &mut cond_buf, &mut prelude, indent, depth + 1)?;
-    out.push_str(prelude.as_str());
-
+    emit_expr(ctx, cond_expr, &mut cond_buf, &mut prelude, indent + 1, depth + 1)?;
     push_indent(out, indent);
-    out.push_str("while (");
-    out.push_str(cond_buf.as_str());
-    out.push_str(") {\n");
+    if prelude.is_empty() {
+        out.push_str("while (");
+        out.push_str(cond_buf.as_str());
+        out.push_str(") {\n");
+    } else {
+        // Recompute the entire condition on every iteration, including after continue.
+        out.push_str("while (true) {\n");
+        out.push_str(prelude.as_str());
+        push_indent(out, indent + 1);
+        out.push_str("if (!(");
+        out.push_str(cond_buf.as_str());
+        out.push_str(")) break;\n");
+    }
     if let Some(blk) = body {
         emit_block_contents(ctx, blk, out, indent + 1, Target::Discard, depth + 1)?;
     }
@@ -1531,10 +1509,10 @@ fn emit_expr<'src>(
 
     match ctx.cst.kind(expr) {
         SyntaxKind::LITERAL => {
-            emit_literal(ctx.cst, expr, out);
+            emit_literal(ctx.cst, expr, out)?;
         }
         SyntaxKind::PATH_EXPR => {
-            emit_path_expr(ctx, expr, out);
+            emit_path_expr(ctx, expr, out)?;
         }
         SyntaxKind::PAREN_EXPR => {
             out.push_str("(");
@@ -1679,20 +1657,13 @@ fn emit_expr<'src>(
                 }
             }
             if let Some(i) = inner {
-                match op {
-                    Some(SyntaxKind::BANG) => {
-                        out.push_str("!");
-                        emit_expr(ctx, i, out, prelude, indent, depth + 1)?;
-                    }
-                    Some(SyntaxKind::MINUS) => {
-                        out.push_str("-");
-                        emit_expr(ctx, i, out, prelude, indent, depth + 1)?;
-                    }
-                    _ => {
-                        // Safe deref `*x` is transparent in JS.
-                        emit_expr(ctx, i, out, prelude, indent, depth + 1)?;
-                    }
+                if op == Some(SyntaxKind::BANG) {
+                    out.push_str("!");
+                } else if op == Some(SyntaxKind::MINUS) {
+                    out.push_str("-");
                 }
+                // Safe deref `*x` is transparent in JS.
+                emit_expr(ctx, i, out, prelude, indent, depth + 1)?;
             }
         }
         SyntaxKind::REF_EXPR => {
@@ -1831,15 +1802,11 @@ fn try_emit_simple_ternary_if<'src>(
     ) else {
         return Ok(false);
     };
-    // Avoid ternary if either branch has nested control flow or `?`.
-    if matches!(
-        ctx.cst.kind(t_expr),
-        SyntaxKind::IF_EXPR | SyntaxKind::MATCH_EXPR | SyntaxKind::TRY_EXPR
-    ) || matches!(
-        ctx.cst.kind(e_expr),
-        SyntaxKind::IF_EXPR | SyntaxKind::MATCH_EXPR | SyntaxKind::TRY_EXPR
-    ) {
-        return Ok(false);
+    // Only leaves are guaranteed not to hoist statements from an untaken branch.
+    for branch in [t_expr, e_expr] {
+        if !matches!(ctx.cst.kind(branch), SyntaxKind::LITERAL | SyntaxKind::PATH_EXPR) {
+            return Ok(false);
+        }
     }
 
     let mut c_buf = scoped(String::new());
@@ -1994,7 +1961,11 @@ fn emit_record_expr<'src>(
                     emit_expr(ctx, ve, &mut vbuf, prelude, indent, depth + 1)?;
                     let mut escaped_fname = scoped(String::new());
                     write_js_ident(&mut TextSink(&mut escaped_fname, alloc), fname);
-                    if escaped_fname.as_str() == vbuf.as_str() {
+                    // A bare __proto__: value changes the object's prototype.
+                    if escaped_fname.as_str() == "__proto__" {
+                        out.push_str("[\"__proto__\"]: ");
+                        out.push_str(vbuf.as_str());
+                    } else if escaped_fname.as_str() == vbuf.as_str() {
                         out.push_str(escaped_fname.as_str());
                     } else {
                         out.push_str(escaped_fname.as_str());
@@ -2028,11 +1999,11 @@ fn emit_path_expr<'src>(
     ctx: &FnCtx<'_, 'src>,
     expr: NodeId,
     out: &mut String,
-) using alloc: Alloc<'_> {
+) -> Result<(), JsEmitError> using alloc: Alloc<'_> {
     let text = ctx.cst.trimmed_text(expr);
     if text == "None" || text == "Option::None" {
         out.push_str("{ tag: \"None\" }");
-        return;
+        return Ok(());
     }
     if let Some(path) = ctx.cst.child_of_kind(expr, SyntaxKind::PATH) {
         if let Some(seg) = last_path_segment(ctx.cst, path) {
@@ -2045,25 +2016,28 @@ fn emit_path_expr<'src>(
                     out.push_str("{ tag: \"");
                     out.push_str(last);
                     out.push_str("\" }");
-                    return;
+                    return Ok(());
                 }
             } else if let Some(v) = ctx.module.find_variant(None, last) {
                 if v.payload == VariantPayload::Unit {
                     out.push_str("{ tag: \"");
                     out.push_str(last);
                     out.push_str("\" }");
-                    return;
+                    return Ok(());
                 }
             }
             write_js_ident(&mut TextSink(out, alloc), last);
-            return;
+            return Ok(());
         }
     }
-    write_js_ident(&mut TextSink(out, alloc), text);
+    Err(JsEmitError::UnsupportedSyntax {
+        kind: SyntaxKind::PATH_EXPR,
+        byte_offset: ctx.cst.start_byte(expr),
+    })
 }
 
 /// Every item is a linear string. Keep the partially lowered list guarded through all exits.
-fn argument_buffers<'a>() -> LinearGuard<Vec<String>, impl FnOnce(Vec<String>) + use<'a>>
+fn argument_buffers<'a>() -> LinearGuard<Vec<String>, impl FnOnce(Vec<String>)>
 using alloc: Alloc<'a> {
     LinearGuard::new(Vec::<String>::new(), move |args| args.drop_with_alloc_elems(alloc))
 }
@@ -2278,7 +2252,14 @@ fn emit_call_expr<'src>(
             .map(|target_fn| !target_fn.using_params.is_empty())
             .unwrap_or(false);
 
-        write_js_ident(&mut TextSink(out, alloc), path_text);
+        let callee_name = ctx.cst.child_of_kind(callee_node, SyntaxKind::PATH)
+            .and_then(|path| last_path_segment(ctx.cst, path))
+            .and_then(|seg| ctx.cst.child_of_kind(seg, SyntaxKind::NAME_REF))
+            .ok_or(JsEmitError::UnsupportedSyntax {
+                kind: SyntaxKind::PATH_EXPR,
+                byte_offset: ctx.cst.start_byte(callee_node),
+            })?;
+        write_js_ident(&mut TextSink(out, alloc), ctx.cst.trimmed_text(callee_name));
         out.push_str("(");
         let mut first = true;
         for a in lowered_args.as_slice() {
@@ -2330,7 +2311,12 @@ fn is_nullable_edge_async_call(ctx: &FnCtx<'_, '_>, expr: NodeId) -> bool {
                 EdgeBindingKind::R2Bucket => matches!(method, "get" | "head"),
                 EdgeBindingKind::EdgeCache => matches!(method, "match" | "get"),
                 EdgeBindingKind::KvNamespace => method == "get",
-                _ => false,
+                EdgeBindingKind::EdgeSecret
+                | EdgeBindingKind::D1Database
+                | EdgeBindingKind::DurableObjectNamespace
+                | EdgeBindingKind::Fetcher
+                | EdgeBindingKind::Queue
+                | EdgeBindingKind::Custom => false,
             };
         }
     }
@@ -2633,16 +2619,55 @@ fn emit_bin_expr<'src>(
             } else if rhs.is_none() {
                 rhs = Some(c);
             }
-        } else if op.is_none() && is_bin_op_token(k) {
-            op = Some(k);
+        } else if op.is_none() {
+            op = js_bin_op(k);
         }
     }
-    let (Some(l), Some(op_kind), Some(r)) = (lhs, op, rhs) else {
-        return Ok(());
+    let (Some(l), Some(op_text), Some(r)) = (lhs, op, rhs) else {
+        return Err(JsEmitError::UnsupportedSyntax {
+            kind: SyntaxKind::BIN_EXPR,
+            byte_offset: ctx.cst.start_byte(expr),
+        });
     };
+    if matches!(op_text, "&&" | "||") {
+        let mut left = scoped(String::new());
+        let mut right = scoped(String::new());
+        let mut conditional = scoped(String::new());
+        emit_expr(ctx, l, &mut left, prelude, indent, depth + 1)?;
+        emit_expr(ctx, r, &mut right, &mut conditional, indent + 1, depth + 1)?;
+        if conditional.is_empty() {
+            out.push_str(left.as_str());
+            out.push_str(" ");
+            out.push_str(op_text);
+            out.push_str(" ");
+            out.push_str(right.as_str());
+        } else {
+            let tmp = scoped(ctx.next_temp("$condition_"));
+            push_indent(prelude, indent);
+            prelude.push_str("let ");
+            prelude.push_str(tmp.as_str());
+            prelude.push_str(" = ");
+            prelude.push_str(left.as_str());
+            prelude.push_str(";\n");
+            push_indent(prelude, indent);
+            prelude.push_str(if op_text == "&&" { "if (" } else { "if (!" });
+            prelude.push_str(tmp.as_str());
+            prelude.push_str(") {\n");
+            prelude.push_str(conditional.as_str());
+            push_indent(prelude, indent + 1);
+            prelude.push_str(tmp.as_str());
+            prelude.push_str(" = ");
+            prelude.push_str(right.as_str());
+            prelude.push_str(";\n");
+            push_indent(prelude, indent);
+            prelude.push_str("}\n");
+            out.push_str(tmp.as_str());
+        }
+        return Ok(());
+    }
     emit_expr(ctx, l, out, prelude, indent, depth + 1)?;
     out.push_str(" ");
-    out.push_str(js_bin_op(op_kind));
+    out.push_str(op_text);
     out.push_str(" ");
     emit_expr(ctx, r, out, prelude, indent, depth + 1)?;
     Ok(())
@@ -2730,43 +2755,28 @@ fn emit_macro_expr<'src>(
             byte_offset: ctx.cst.start_byte(call),
         });
     };
-    let macro_name = ctx.cst.trimmed_text(path);
-    let last_name = macro_name.rsplit("::").next().unwrap_or(macro_name).trim();
-    let tt = ctx.cst.child_of_kind(call, SyntaxKind::TOKEN_TREE);
+    let segment = last_path_segment(ctx.cst, path)
+        .ok_or(JsEmitError::ParseError { byte_offset: ctx.cst.start_byte(path) })?;
+    let name = seg_ident_name(ctx.cst, segment);
+    let last_name = name.strip_prefix("r#").unwrap_or(name);
+    let tt = ctx.cst.child_of_kind(call, SyntaxKind::TOKEN_TREE)
+        .ok_or(JsEmitError::ParseError { byte_offset: ctx.cst.start_byte(call) })?;
 
     match last_name {
-        "format" => {
-            if let Some(tt_node) = tt {
-                emit_format_template_literal(ctx, tt_node, out, prelude, indent, depth + 1)?;
-                return Ok(());
-            }
-            out.push_str("\"\"");
-            Ok(())
-        }
+        "format" => emit_format_template_literal(ctx, tt, out, prelude, indent, depth + 1),
         "vec" => {
-            if let Some(tt_node) = tt {
-                let raw = strip_outer_delims(ctx.cst.trimmed_text(tt_node));
-                out.push_str("[");
-                if !raw.is_empty() {
-                    emit_comma_separated_raw_exprs(ctx, raw, out, prelude, indent, depth + 1)?;
-                }
-                out.push_str("]");
-                return Ok(());
-            }
-            out.push_str("[]");
+            out.push_str("[");
+            emit_comma_separated_raw_exprs(ctx, tt, out, prelude, indent, depth + 1)?;
+            out.push_str("]");
             Ok(())
         }
         "panic" | "todo" | "unimplemented" => {
-            let msg = tt
-                .map(|n| strip_outer_delims(ctx.cst.trimmed_text(n)).trim())
-                .unwrap_or("\"panic\"");
+            let msg = strip_outer_delims(ctx.cst.trimmed_text(tt)).trim();
             out.push_str("(() => { throw new Error(");
             if msg.is_empty() {
                 out.push_str("\"panic\"");
-            } else if msg.starts_with('"') {
-                out.push_str(msg);
             } else {
-                write_js_string_escaped(&mut TextSink(out, alloc), msg);
+                emit_format_template_literal(ctx, tt, out, prelude, indent, depth + 1)?;
             }
             out.push_str("); })()");
             Ok(())
@@ -2790,20 +2800,17 @@ fn emit_format_template_literal<'src>(
 ) -> Result<(), JsEmitError> using alloc: Alloc<'_> {
     let raw = strip_outer_delims(ctx.cst.trimmed_text(tt_node)).trim();
     let mut parts = scoped(Vec::new());
-    split_top_level_commas(raw, &mut parts);
-    if parts.is_empty() {
-        out.push_str("``");
-        return Ok(());
+    split_top_level_commas(raw, &mut parts, ctx.cst.start_byte(tt_node))?;
+    let byte_offset = ctx.cst.start_byte(tt_node);
+    let fmt_str_raw = parts.first().ok_or(JsEmitError::ParseError { byte_offset })?.trim();
+    if !matches!(
+        LexedStr::single_token(Edition::Edition2024, fmt_str_raw),
+        Some((SyntaxKind::STRING, None))
+    ) {
+        return Err(JsEmitError::UnsupportedSyntax { kind: SyntaxKind::TOKEN_TREE, byte_offset });
     }
-
-    let fmt_str_raw = parts[0].trim();
-    let Some(fmt_inner) = unquote_rust_string(fmt_str_raw) else {
-        // Non-literal format string: pass through as String(...).
-        out.push_str("String(");
-        out.push_str(fmt_str_raw);
-        out.push_str(")");
-        return Ok(());
-    };
+    let decoded = scoped(decode_string(fmt_str_raw, byte_offset)?);
+    let fmt_inner = decoded.as_str();
 
     // Lower positional arguments as JS expressions by parsing each arg slice with Blaze's parser!
     let mut lowered_args = argument_buffers();
@@ -2838,9 +2845,13 @@ fn emit_format_template_literal<'src>(
             }
             if end < bytes.len() {
                 let spec = &fmt_inner[start..end];
-                let name_part = match spec.split(':').next() {
-                    Some(n) => n.trim(),
-                    None => "",
+                let name_part = match spec.split_once(':') {
+                    Some((name, "")) => name.trim(),
+                    Some(_) => return Err(JsEmitError::UnsupportedSyntax {
+                        kind: SyntaxKind::TOKEN_TREE,
+                        byte_offset,
+                    }),
+                    None => spec.trim(),
                 };
                 out.push_str("${");
                 if name_part.is_empty() {
@@ -2848,36 +2859,48 @@ fn emit_format_template_literal<'src>(
                         out.push_str(lowered_args[next_pos_arg].as_str());
                         next_pos_arg += 1;
                     } else {
-                        out.push_str("undefined");
+                        return Err(JsEmitError::ParseError { byte_offset });
                     }
-                } else {
+                } else if matches!(
+                    LexedStr::single_token(Edition::Edition2024, name_part),
+                    Some((SyntaxKind::IDENT, None))
+                ) {
                     write_js_ident(&mut TextSink(out, alloc), name_part);
+                } else {
+                    return Err(JsEmitError::UnsupportedSyntax {
+                        kind: SyntaxKind::TOKEN_TREE,
+                        byte_offset,
+                    });
                 }
                 out.push_str("}");
                 i = end + 1;
                 continue;
             }
+            return Err(JsEmitError::ParseError { byte_offset });
         } else if b == b'}' && i + 1 < bytes.len() && bytes[i + 1] == b'}' {
             out.push_str("}");
             i += 2;
             continue;
+        } else if b == b'}' {
+            return Err(JsEmitError::ParseError { byte_offset });
         } else if b == b'`' {
             out.push_str("\\`");
             i += 1;
             continue;
-        } else if b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+        } else if b == b'$' {
             out.push_str("\\$");
             i += 1;
             continue;
         }
-        // Copy UTF-8 char verbatim (already unescaped/escaped inside Rust string literal).
         if let Some(ch) = fmt_inner[i..].chars().next() {
-            let mut buf = [0u8; 4];
-            out.push_str(ch.encode_utf8(&mut buf));
+            write_js_char(&mut TextSink(out, alloc), ch);
             i += ch.len_utf8();
         } else {
             break;
         }
+    }
+    if next_pos_arg != lowered_args.len() {
+        return Err(JsEmitError::ParseError { byte_offset });
     }
     out.push_str("`");
     Ok(())
@@ -2885,14 +2908,15 @@ fn emit_format_template_literal<'src>(
 
 fn emit_comma_separated_raw_exprs<'src>(
     ctx: &mut FnCtx<'_, 'src>,
-    raw: &str,
+    tt: NodeId,
     out: &mut String,
     prelude: &mut String,
     indent: usize,
     depth: u32,
 ) -> Result<(), JsEmitError> using alloc: Alloc<'_> {
     let mut parts = scoped(Vec::new());
-    split_top_level_commas(raw, &mut parts);
+    let raw = strip_outer_delims(ctx.cst.trimmed_text(tt));
+    split_top_level_commas(raw, &mut parts, ctx.cst.start_byte(tt))?;
     let mut first = true;
     for part in parts.as_slice() {
         let trimmed = part.trim();
@@ -2946,45 +2970,47 @@ fn lower_inline_expr_fragment<'src>(
             }
         }
     }
-    result.push_str(frag);
-    Ok(LinearGuard::dismiss(result))
+    Err(JsEmitError::UnsupportedSyntax {
+        kind: SyntaxKind::TOKEN_TREE,
+        byte_offset: 0,
+    })
 }
 
-fn split_top_level_commas<'a>(raw: &'a str, out: &mut Vec<&'a str>) using alloc: Alloc<'_> {
-    let bytes = raw.as_bytes();
-    let mut start = 0usize;
+fn split_top_level_commas<'a>(
+    raw: &'a str,
+    out: &mut Vec<&'a str>,
+    byte_offset: u32,
+) -> Result<(), JsEmitError> using alloc: Alloc<'_> {
+    // A comma inside a comment, character or raw string is part of one lexer token.
+    let lexed = LexedStr::new(Edition::Edition2024, raw);
     let mut depth = 0usize;
-    let mut in_str = false;
-    let mut escaped = false;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_str {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_str = false;
-            }
-            i += 1;
+    let mut start = None;
+    let mut end = 0usize;
+    for i in 0..lexed.len() {
+        let kind = lexed.kind(i);
+        if kind.is_trivia() {
             continue;
         }
-        match b {
-            b'"' => in_str = true,
-            b'(' | b'[' | b'{' => depth += 1,
-            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
-            b',' if depth == 0 => {
-                out.push(&raw[start..i]);
-                start = i + 1;
-            }
-            _ => {}
+        if kind == SyntaxKind::COMMA && depth == 0 {
+            let first = start.take().ok_or(JsEmitError::ParseError { byte_offset })?;
+            out.push(&raw[first..end]);
+            continue;
         }
-        i += 1;
+        let range = lexed.text_range(i);
+        if start.is_none() {
+            start = Some(range.start);
+        }
+        end = range.end;
+        if matches!(kind, SyntaxKind::L_PAREN | SyntaxKind::L_BRACK | SyntaxKind::L_CURLY) {
+            depth += 1;
+        } else if matches!(kind, SyntaxKind::R_PAREN | SyntaxKind::R_BRACK | SyntaxKind::R_CURLY) {
+            depth = depth.saturating_sub(1);
+        }
     }
-    if start <= raw.len() {
-        out.push(&raw[start..]);
+    if let Some(first) = start {
+        out.push(&raw[first..end]);
     }
+    Ok(())
 }
 
 fn strip_outer_delims(s: &str) -> &str {
@@ -3027,43 +3053,57 @@ fn unquote_rust_string(s: &str) -> Option<&str> {
     None
 }
 
-fn emit_literal_pat(cst: &Cst<'_>, pat: NodeId, out: &mut String) using alloc: Alloc<'_> {
-    if let Some(lit) = cst.child_of_kind(pat, SyntaxKind::LITERAL) {
-        emit_literal(cst, lit, out);
-    } else {
-        out.push_str(cst.trimmed_text(pat));
+fn decode_string(raw: &str, byte_offset: u32) -> Result<String, JsEmitError> using alloc: Alloc<'_> {
+    let inner = unquote_rust_string(raw).ok_or(JsEmitError::ParseError { byte_offset })?;
+    if raw.starts_with('r') {
+        return Ok(String::from_str(inner));
     }
+    let mut decoded = scoped(String::with_capacity(inner.len()));
+    let mut invalid = false;
+    parser::unescape::unescape_str(inner, |_, value| match value {
+        Ok(ch) => decoded.push(ch),
+        Err(err) => invalid |= err.is_fatal(),
+    });
+    if invalid {
+        return Err(JsEmitError::ParseError { byte_offset });
+    }
+    Ok(LinearGuard::dismiss(decoded))
 }
 
-fn emit_literal(cst: &Cst<'_>, lit: NodeId, out: &mut String) using alloc: Alloc<'_> {
-    let raw = cst.trimmed_text(lit);
-    if raw == "true" || raw == "false" {
+fn emit_literal_pat(cst: &Cst<'_>, pat: NodeId, out: &mut String) -> Result<(), JsEmitError>
+using alloc: Alloc<'_> {
+    let lit = cst.child_of_kind(pat, SyntaxKind::LITERAL).ok_or(JsEmitError::ParseError {
+        byte_offset: cst.start_byte(pat),
+    })?;
+    if cst.has_child_kind(pat, SyntaxKind::MINUS) {
+        out.push_str("-");
+    }
+    emit_literal(cst, lit, out)
+}
+
+fn emit_literal(cst: &Cst<'_>, lit: NodeId, out: &mut String) -> Result<(), JsEmitError>
+using alloc: Alloc<'_> {
+    let byte_offset = cst.start_byte(lit);
+    let token = cst.children(lit).next().ok_or(JsEmitError::ParseError { byte_offset })?;
+    let raw = cst.text(token);
+    let kind = cst.kind(token);
+    if kind == SyntaxKind::STRING {
+        let decoded = scoped(decode_string(raw, byte_offset)?);
+        write_js_string_escaped(&mut TextSink(out, alloc), decoded.as_str());
+    } else if kind == SyntaxKind::CHAR {
+        let inner = raw.strip_prefix('\'').and_then(|s| s.strip_suffix('\''))
+            .ok_or(JsEmitError::ParseError { byte_offset })?;
+        let ch = parser::unescape::unescape_char(inner)
+            .map_err(|_| JsEmitError::ParseError { byte_offset })?;
+        write_js_string_escaped(&mut TextSink(out, alloc), ch.encode_utf8(&mut [0; 4]));
+    } else if raw == "true" || raw == "false" {
         out.push_str(raw);
-        return;
+    } else if matches!(kind, SyntaxKind::INT_NUMBER | SyntaxKind::FLOAT_NUMBER) {
+        out.push_str(strip_rust_num_suffix(raw));
+    } else {
+        return Err(JsEmitError::UnsupportedSyntax { kind, byte_offset });
     }
-    if let Some(inner) = unquote_rust_string(raw) {
-        if raw.starts_with('r') {
-            write_js_string_escaped(&mut TextSink(out, alloc), inner);
-        } else {
-            out.push_str(raw);
-        }
-        return;
-    }
-    // Char literal `'a'` -> `"a"`.
-    if raw.len() >= 2 && raw.starts_with('\'') && raw.ends_with('\'') {
-        let inner = &raw[1..raw.len() - 1];
-        out.push_str("\"");
-        if inner == "\"" {
-            out.push_str("\\\"");
-        } else {
-            out.push_str(inner);
-        }
-        out.push_str("\"");
-        return;
-    }
-    // Numeric literal: strip Rust integer/float type suffixes (`42u32`, `1.5f64`, `0xff_usize`).
-    let stripped = strip_rust_num_suffix(raw);
-    out.push_str(stripped);
+    Ok(())
 }
 
 fn strip_rust_num_suffix(raw: &str) -> &str {
@@ -3087,59 +3127,54 @@ fn strip_rust_num_suffix(raw: &str) -> &str {
 }
 
 fn emit_binding_pattern(cst: &Cst<'_>, pat: NodeId, out: &mut String) using alloc: Alloc<'_> {
-    match cst.kind(pat) {
-        SyntaxKind::IDENT_PAT => {
-            if let Some(name) = ident_pat_name(cst, pat) {
-                write_js_ident(&mut TextSink(out, alloc), name);
-            } else {
-                out.push_str("_");
-            }
-        }
-        SyntaxKind::WILDCARD_PAT => {
+    let kind = cst.kind(pat);
+    if kind == SyntaxKind::IDENT_PAT {
+        if let Some(name) = ident_pat_name(cst, pat) {
+            write_js_ident(&mut TextSink(out, alloc), name);
+        } else {
             out.push_str("_");
         }
-        SyntaxKind::TUPLE_PAT => {
-            out.push_str("[");
-            let mut first = true;
-            for c in cst.children(pat) {
-                if is_pat_node(cst.kind(c)) {
-                    if !first {
-                        out.push_str(", ");
-                    }
-                    first = false;
-                    emit_binding_pattern(cst, c, out);
+    } else if kind == SyntaxKind::WILDCARD_PAT {
+        out.push_str("_");
+    } else if kind == SyntaxKind::TUPLE_PAT {
+        out.push_str("[");
+        let mut first = true;
+        for c in cst.children(pat) {
+            if is_pat_node(cst.kind(c)) {
+                if !first {
+                    out.push_str(", ");
                 }
+                first = false;
+                emit_binding_pattern(cst, c, out);
             }
-            out.push_str("]");
         }
-        SyntaxKind::RECORD_PAT => {
-            out.push_str("{ ");
-            let mut first = true;
-            if let Some(flist) = cst.child_of_kind(pat, SyntaxKind::RECORD_PAT_FIELD_LIST) {
-                for f in cst.children(flist) {
-                    if cst.kind(f) != SyntaxKind::RECORD_PAT_FIELD {
-                        continue;
-                    }
-                    if !first {
-                        out.push_str(", ");
-                    }
-                    first = false;
-                    if let Some(nr) = cst.child_of_kind(f, SyntaxKind::NAME_REF) {
-                        write_js_ident(&mut TextSink(out, alloc), cst.trimmed_text(nr));
-                        if let Some(sub) = first_pat_child(cst, f) {
-                            out.push_str(": ");
-                            emit_binding_pattern(cst, sub, out);
-                        }
-                    } else if let Some(sub) = first_pat_child(cst, f) {
+        out.push_str("]");
+    } else if kind == SyntaxKind::RECORD_PAT {
+        out.push_str("{ ");
+        let mut first = true;
+        if let Some(flist) = cst.child_of_kind(pat, SyntaxKind::RECORD_PAT_FIELD_LIST) {
+            for f in cst.children(flist) {
+                if cst.kind(f) != SyntaxKind::RECORD_PAT_FIELD {
+                    continue;
+                }
+                if !first {
+                    out.push_str(", ");
+                }
+                first = false;
+                if let Some(nr) = cst.child_of_kind(f, SyntaxKind::NAME_REF) {
+                    write_js_ident(&mut TextSink(out, alloc), cst.trimmed_text(nr));
+                    if let Some(sub) = first_pat_child(cst, f) {
+                        out.push_str(": ");
                         emit_binding_pattern(cst, sub, out);
                     }
+                } else if let Some(sub) = first_pat_child(cst, f) {
+                    emit_binding_pattern(cst, sub, out);
                 }
             }
-            out.push_str(" }");
         }
-        _ => {
-            out.push_str("_");
-        }
+        out.push_str(" }");
+    } else {
+        out.push_str("_");
     }
 }
 
@@ -3261,12 +3296,14 @@ fn is_pat_node(kind: SyntaxKind) -> bool {
     )
 }
 
-fn is_bin_op_token(kind: SyntaxKind) -> bool {
-    matches!(
+fn js_bin_op(kind: SyntaxKind) -> Option<&'static str> {
+    if kind == SyntaxKind::EQ2 {
+        Some("===")
+    } else if kind == SyntaxKind::NEQ {
+        Some("!==")
+    } else if matches!(
         kind,
         SyntaxKind::EQ
-            | SyntaxKind::EQ2
-            | SyntaxKind::NEQ
             | SyntaxKind::L_ANGLE
             | SyntaxKind::LTEQ
             | SyntaxKind::R_ANGLE
@@ -3293,40 +3330,9 @@ fn is_bin_op_token(kind: SyntaxKind) -> bool {
             | SyntaxKind::CARETEQ
             | SyntaxKind::SHLEQ
             | SyntaxKind::SHREQ
-    )
-}
-
-const fn js_bin_op(kind: SyntaxKind) -> &'static str {
-    match kind {
-        SyntaxKind::EQ => "=",
-        SyntaxKind::EQ2 => "===",
-        SyntaxKind::NEQ => "!==",
-        SyntaxKind::L_ANGLE => "<",
-        SyntaxKind::LTEQ => "<=",
-        SyntaxKind::R_ANGLE => ">",
-        SyntaxKind::GTEQ => ">=",
-        SyntaxKind::AMP2 => "&&",
-        SyntaxKind::PIPE2 => "||",
-        SyntaxKind::PLUS => "+",
-        SyntaxKind::MINUS => "-",
-        SyntaxKind::STAR => "*",
-        SyntaxKind::SLASH => "/",
-        SyntaxKind::PERCENT => "%",
-        SyntaxKind::AMP => "&",
-        SyntaxKind::PIPE => "|",
-        SyntaxKind::CARET => "^",
-        SyntaxKind::SHL => "<<",
-        SyntaxKind::SHR => ">>",
-        SyntaxKind::PLUSEQ => "+=",
-        SyntaxKind::MINUSEQ => "-=",
-        SyntaxKind::STAREQ => "*=",
-        SyntaxKind::SLASHEQ => "/=",
-        SyntaxKind::PERCENTEQ => "%=",
-        SyntaxKind::AMPEQ => "&=",
-        SyntaxKind::PIPEEQ => "|=",
-        SyntaxKind::CARETEQ => "^=",
-        SyntaxKind::SHLEQ => "<<=",
-        SyntaxKind::SHREQ => ">>=",
-        _ => "+",
+    ) {
+        kind.fixed_text()
+    } else {
+        None
     }
 }

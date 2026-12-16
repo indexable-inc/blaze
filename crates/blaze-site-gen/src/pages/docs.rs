@@ -188,7 +188,7 @@ fn render_sidebar<'a>(
         for &link_ent in sw.world.parent_children_slice(group_ent) {
             if let Some(link) = sw.world.get::<NavLink>(link_ent)? {
                 out.push_str("<div class=\"rowwrap\"><a class=\"row\" href=\"");
-                write_escaped(out, link.href);
+                write_href(out, served, link.href);
                 out.push_str("\" target=\"_blank\" rel=\"noopener noreferrer\"><span class=\"label\">");
                 write_escaped(out, link.label);
                 out.push_str("</span></a></div>\n");
@@ -512,7 +512,7 @@ fn render_block<'a>(
                         out.push_str("<li id=\"ref-");
                         write_escaped(out, entry.key);
                         out.push_str("\"><a href=\"");
-                        write_escaped(out, entry.href);
+                        write_href(out, served, entry.href);
                         out.push_str("\" target=\"_blank\" rel=\"noopener noreferrer\">");
                         write_escaped(out, entry.label);
                         out.push_str("</a>");

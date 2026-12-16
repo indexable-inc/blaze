@@ -485,9 +485,11 @@ impl<'a> DropWith<Alloc<'a>> for FolderProcSummary {
 
 #[derive(Clone, Copy, Debug)]
 struct PrevProcCounters {
+    start_time_secs: u64,
     cpu_time_ns: u64,
     gpu_time_ns: u64,
-    disk_bytes: u64,
+    disk_read_bytes: u64,
+    disk_write_bytes: u64,
 }
 
 struct ComputedProc {
@@ -780,10 +782,10 @@ impl<'a> SysMonEngine<'a> {
             if !pane_by_pid.contains_key(&root.pid) {
                 pane_by_pid.insert(root.pid, root);
             }
-            if let Some(&idx) = pid_to_idx.get(&root.pid)
-                && path_is_within(self.state.computed_procs[idx].cwd.as_str(), folder)
-            {
-                panes_in_folder.insert(root.pane_id);
+            if let Some(&idx) = pid_to_idx.get(&root.pid) {
+                if path_is_within(self.state.computed_procs[idx].cwd.as_str(), folder) {
+                    panes_in_folder.insert(root.pane_id);
+                }
             }
         }
 
@@ -1173,28 +1175,36 @@ impl<'a> MonitorState<'a> {
         }
         while let Some(proc) = snap.processes.pop() {
             total_threads = total_threads.saturating_add(proc.threads);
-            let disk_total = proc.disk_read_bytes.saturating_add(proc.disk_write_bytes);
+            // Zero means unknown. Distinct known start times prove PID reuse.
             let (cpu_pct, gpu_pct, disk_bps) = match self.prev_procs.get(&proc.pid) {
-                Some(prev) if dt_ns > 0 => {
+                Some(prev)
+                    if dt_ns > 0
+                        && (prev.start_time_secs == 0
+                            || proc.start_time_secs == 0
+                            || prev.start_time_secs == proc.start_time_secs) =>
+                {
                     let d_cpu = proc.cpu_time_ns.saturating_sub(prev.cpu_time_ns);
                     let d_gpu = proc.gpu_time_ns.saturating_sub(prev.gpu_time_ns);
-                    let d_disk = disk_total.saturating_sub(prev.disk_bytes);
+                    // A reset in one direction must not cancel progress in the other.
+                    let reads = proc.disk_read_bytes.saturating_sub(prev.disk_read_bytes);
+                    let writes = proc.disk_write_bytes.saturating_sub(prev.disk_write_bytes);
+                    let d_disk = u128::from(reads) + u128::from(writes);
                     let cpu = ((d_cpu as f64 / dt_ns as f64) * 100.0) as f32;
                     let gpu = ((d_gpu as f64 / dt_ns as f64) * 100.0) as f32;
-                    let bps = ((u128::from(d_disk) * 1_000_000_000u128) / u128::from(dt_ns))
+                    let bps = ((d_disk * 1_000_000_000u128) / u128::from(dt_ns))
                         .min(u128::from(u64::MAX)) as u64;
                     (cpu, gpu, bps)
                 }
-                _ => (0.0, 0.0, 0),
+                Some(_) | None => (0.0, 0.0, 0),
             };
-            next_prev_procs.insert(
-                proc.pid,
-                PrevProcCounters {
-                    cpu_time_ns: proc.cpu_time_ns,
-                    gpu_time_ns: proc.gpu_time_ns,
-                    disk_bytes: disk_total,
-                },
-            );
+            // Keep the same first occurrence as the tree and folder PID indexes.
+            next_prev_procs.entry(proc.pid).or_insert(PrevProcCounters {
+                start_time_secs: proc.start_time_secs,
+                cpu_time_ns: proc.cpu_time_ns,
+                gpu_time_ns: proc.gpu_time_ns,
+                disk_read_bytes: proc.disk_read_bytes,
+                disk_write_bytes: proc.disk_write_bytes,
+            });
             let app_bundle_path = match proc.app_bundle_path {
                 Some(path) => Some(path),
                 None => extract_app_bundle_path(proc.exe_path.as_str())
@@ -1343,14 +1353,11 @@ impl<'a> MonitorState<'a> {
 
         // 2. Resolve parent index per node, treating ppid == 0 or self-parent as root.
         let mut parent_idx: Vec<Option<usize>> = Vec::with_capacity(n);
-        for (i, proc) in self.computed_procs.iter().enumerate() {
+        for proc in self.computed_procs.iter() {
             let parent = if proc.ppid == 0 || proc.ppid == proc.pid {
                 None
             } else {
-                match pid_to_idx.get(&proc.ppid).copied() {
-                    Some(pidx) if pidx != i => Some(pidx),
-                    _ => None,
-                }
+                pid_to_idx.get(&proc.ppid).copied()
             };
             parent_idx.push(parent);
         }
@@ -1378,7 +1385,7 @@ impl<'a> MonitorState<'a> {
                         parent_idx[cur] = None;
                         break;
                     }
-                    _ => break,
+                    Some(_) | None => break,
                 }
             }
             for &node in path.iter() {

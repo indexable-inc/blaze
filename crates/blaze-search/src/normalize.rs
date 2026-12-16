@@ -453,7 +453,12 @@ fn fold_char_into(raw: char, mut push: impl FnMut(char)) {
             push(ch);
             return;
         }
-        _ => {}
+        ScriptKind::Latin
+        | ScriptKind::Cyrillic
+        | ScriptKind::Arabic
+        | ScriptKind::Greek
+        | ScriptKind::Devanagari
+        | ScriptKind::Other => {}
     }
 
     // Special European ligatures and non-NFD-decomposing Latin/Greek letters.
@@ -779,6 +784,7 @@ where
 /// Emits folded single-char, bigram, and short-run tokens for a CJK / Kana / Hangul run.
 fn emit_cjk_run<F>(
     run_kind: RawRunKind,
+    run_start: usize,
     chars: &[(char, usize, usize)],
     emit: &mut F,
 ) where
@@ -826,7 +832,9 @@ fn emit_cjk_run<F>(
             tok.push_char(ch);
         }
         if let (Some(&(_, start, _)), Some(&(_, _, end))) = (chars.first(), chars.last()) {
-            emit(tok.as_str(), start, end, script);
+            if start == run_start {
+                emit(tok.as_str(), start, end, script);
+            }
         }
     }
 }
@@ -840,7 +848,7 @@ where
 {
     let mut cjk_buf: [(char, usize, usize); MAX_CJK_RUN_CHARS] = [('\0', 0, 0); MAX_CJK_RUN_CHARS];
     let mut cjk_len: usize = 0;
-    let mut active_cjk: Option<RawRunKind> = None;
+    let mut active_cjk: Option<(RawRunKind, usize)> = None;
 
     let mut word_start: Option<usize> = None;
     let mut word_end: usize = 0;
@@ -856,13 +864,13 @@ where
         }
     };
 
-    let flush_cjk = |active_cjk: &mut Option<RawRunKind>,
+    let flush_cjk = |active_cjk: &mut Option<(RawRunKind, usize)>,
                      cjk_buf: &[(char, usize, usize); MAX_CJK_RUN_CHARS],
                      cjk_len: &mut usize,
                      emit: &mut F| {
-        if let Some(kind) = active_cjk.take() {
+        if let Some((kind, start)) = active_cjk.take() {
             if let Some(slice) = cjk_buf.get(..*cjk_len) {
-                emit_cjk_run(kind, slice, emit);
+                emit_cjk_run(kind, start, slice, emit);
             }
             *cjk_len = 0;
         }
@@ -900,19 +908,25 @@ where
                     RawRunKind::Hangul => ch,
                     RawRunKind::Word => ch,
                 };
-                let same_run = active_cjk == Some(kind)
+                let active_kind = active_cjk.map(|(k, _)| k);
+                let same_run = active_kind == Some(kind)
                     || (ch == 'ー'
                         && matches!(
-                            active_cjk,
+                            active_kind,
                             Some(RawRunKind::Hiragana | RawRunKind::Katakana)
                         ));
                 if !same_run {
                     flush_cjk(&mut active_cjk, &cjk_buf, &mut cjk_len, &mut emit);
-                    active_cjk = Some(kind);
+                    active_cjk = Some((kind, off));
                 }
                 if cjk_len == MAX_CJK_RUN_CHARS {
-                    flush_cjk(&mut active_cjk, &cjk_buf, &mut cjk_len, &mut emit);
-                    active_cjk = Some(kind);
+                    // Carry one scalar across chunks so every adjacent pair appears once.
+                    // Keep the original run start so the tail isn't emitted as a short word.
+                    if let Some((run_kind, start)) = active_cjk {
+                        emit_cjk_run(run_kind, start, &cjk_buf, &mut emit);
+                    }
+                    cjk_buf[0] = cjk_buf[MAX_CJK_RUN_CHARS - 1];
+                    cjk_len = 1;
                 }
                 if let Some(slot) = cjk_buf.get_mut(cjk_len) {
                     *slot = (folded, off, ch_end);

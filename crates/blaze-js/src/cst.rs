@@ -83,6 +83,10 @@ impl<'src> Cst<'src> {
         }
 
         let lexed = LexedStr::new(Edition::Edition2024, source);
+        if let Some((token, _)) = lexed.errors().next() {
+            let byte_offset = u32::try_from(lexed.text_start(token)).unwrap_or(u32::MAX);
+            return Err(JsEmitError::ParseError { byte_offset });
+        }
         let input = lexed.to_input(Edition::Edition2024);
         let exts = Extensions::UNIQ
             .with(Extensions::ERROR_UNIONS)

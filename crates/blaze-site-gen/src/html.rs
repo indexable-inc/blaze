@@ -45,37 +45,28 @@ pub fn write_escaped<'a>(out: &mut OwnString<Alloc<'a>>, text: &str) {
 
 /// Escape XML text (`&`, `<`, `>`) into `out`.
 pub fn write_xml_escaped<'a>(out: &mut OwnString<Alloc<'a>>, text: &str) {
-    let bytes = text.as_bytes();
-    let mut start = 0usize;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let rep = match bytes[i] {
-            b'&' => "&amp;",
-            b'<' => "&lt;",
-            b'>' => "&gt;",
-            _ => {
-                i += 1;
-                continue;
-            }
-        };
-        if start < i {
-            out.push_str(&text[start..i]);
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '\0'..='\u{8}' | '\u{b}' | '\u{c}' | '\u{e}'..='\u{1f}'
+            | '\u{fffe}' | '\u{ffff}' => out.push('\u{fffd}'),
+            c => out.push(c),
         }
-        out.push_str(rep);
-        i += 1;
-        start = i;
-    }
-    if start < bytes.len() {
-        out.push_str(&text[start..]);
     }
 }
 
 /// Resolve a site-relative href against `Served.base` (`/rfcs/x` -> `/blaze/rfcs/x`).
 pub fn write_href<'a>(out: &mut OwnString<Alloc<'a>>, served: Served, path: &str) {
     if path.starts_with('/') && !path.starts_with("//") {
+        if crate::href::safe_href(served.base) != served.base {
+            out.push('#');
+            return;
+        }
         write_escaped(out, served.base);
     }
-    write_escaped(out, path);
+    write_escaped(out, crate::href::safe_href(path));
 }
 
 /// Typed zero-overhead HTML5 writer over an explicit-allocator `blaze_own::String`.
@@ -195,6 +186,38 @@ pub fn render_inline<'a>(
     cites: &mut Citations<'a>,
     out: &mut OwnString<Alloc<'a>>,
 ) {
+    render_inline_at(text, served, cites, out, 0);
+}
+
+const MAX_INLINE_DEPTH: usize = 32;
+
+// Searches for each delimiter start monotonically later. Cache hits as well as
+// misses because a closing bracket need not introduce a valid link.
+fn closing(text: &str, start: usize, delimiter: &str, next: &mut usize) -> Option<usize> {
+    if *next < start {
+        *next = match text[start..].find(delimiter) {
+            Some(offset) => start + offset,
+            None => text.len(),
+        };
+    }
+    if *next == text.len() { None } else { Some(*next - start) }
+}
+
+fn render_inline_at<'a>(
+    text: &str,
+    served: Served,
+    cites: &mut Citations<'a>,
+    out: &mut OwnString<Alloc<'a>>,
+    depth: usize,
+) {
+    if depth >= MAX_INLINE_DEPTH {
+        write_escaped(out, text);
+        return;
+    }
+    let mut next_double = 0;
+    let mut next_bracket = 0;
+    let mut next_paren = 0;
+    let mut next_ref = 0;
     let bytes = text.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
@@ -216,7 +239,7 @@ pub fn render_inline<'a>(
             if let Some(rel_end) = text[i + 2..].find("**") {
                 let inner = &text[i + 2..i + 2 + rel_end];
                 out.push_str("<strong>");
-                render_inline(inner, served, cites, out);
+                render_inline_at(inner, served, cites, out, depth + 1);
                 out.push_str("</strong>");
                 i += rel_end + 4;
                 continue;
@@ -227,7 +250,7 @@ pub fn render_inline<'a>(
             if let Some(rel_end) = text[i + 1..].find('*') {
                 let inner = &text[i + 1..i + 1 + rel_end];
                 out.push_str("<em>");
-                render_inline(inner, served, cites, out);
+                render_inline_at(inner, served, cites, out, depth + 1);
                 out.push_str("</em>");
                 i += rel_end + 2;
                 continue;
@@ -235,11 +258,11 @@ pub fn render_inline<'a>(
         }
         // Inline reference: [[key]]
         if bytes[i] == b'[' && i + 1 < len && bytes[i + 1] == b'[' {
-            if let Some(rel_end) = text[i + 2..].find("]]") {
+            if let Some(rel_end) = closing(text, i + 2, "]]", &mut next_double) {
                 let key = &text[i + 2..i + 2 + rel_end];
                 if let Some((num, entry)) = cites.cite_str(key) {
                     out.push_str("<a href=\"");
-                    write_escaped(out, entry.href);
+                    write_href(out, served, entry.href);
                     out.push_str("\" target=\"_blank\" rel=\"noopener noreferrer\">");
                     write_escaped(out, entry.label);
                     out.push_str("</a><sup class=\"cite\"><a href=\"#ref-");
@@ -256,11 +279,11 @@ pub fn render_inline<'a>(
         }
         // Link: [label](href) or [label][ref]
         if bytes[i] == b'[' {
-            if let Some(close_bracket) = text[i + 1..].find(']') {
+            if let Some(close_bracket) = closing(text, i + 1, "]", &mut next_bracket) {
                 let label = &text[i + 1..i + 1 + close_bracket];
                 let after = i + 2 + close_bracket;
                 if after < len && bytes[after] == b'(' {
-                    if let Some(close_paren) = text[after + 1..].find(')') {
+                    if let Some(close_paren) = closing(text, after + 1, ")", &mut next_paren) {
                         let href = &text[after + 1..after + 1 + close_paren];
                         let external = href.starts_with("https://") || href.starts_with("http://");
                         out.push_str("<a href=\"");
@@ -270,26 +293,26 @@ pub fn render_inline<'a>(
                             out.push_str(" target=\"_blank\" rel=\"noopener noreferrer\"");
                         }
                         out.push('>');
-                        render_inline(label, served, cites, out);
+                        render_inline_at(label, served, cites, out, depth + 1);
                         out.push_str("</a>");
                         i = after + 2 + close_paren;
                         continue;
                     }
                 } else if after < len && bytes[after] == b'[' {
-                    if let Some(close_ref) = text[after + 1..].find(']') {
+                    if let Some(close_ref) = closing(text, after + 1, "]", &mut next_ref) {
                         let key = &text[after + 1..after + 1 + close_ref];
                         if let Some((num, entry)) = cites.cite_str(key) {
                             out.push_str("<a href=\"");
-                            write_escaped(out, entry.href);
+                            write_href(out, served, entry.href);
                             out.push_str("\" target=\"_blank\" rel=\"noopener noreferrer\">");
-                            render_inline(label, served, cites, out);
+                            render_inline_at(label, served, cites, out, depth + 1);
                             out.push_str("</a><sup class=\"cite\"><a href=\"#ref-");
                             write_escaped(out, entry.key);
                             out.push_str("\">[");
                             let _ = write!(out, "{num}");
                             out.push_str("]</a></sup>");
                         } else {
-                            render_inline(label, served, cites, out);
+                            render_inline_at(label, served, cites, out, depth + 1);
                         }
                         i = after + 2 + close_ref;
                         continue;

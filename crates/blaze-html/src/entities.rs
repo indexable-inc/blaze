@@ -19,16 +19,14 @@ pub fn decode_entities_into(src: &str, out: &mut String) using alloc: Alloc<'_> 
     let mut i = 0usize;
 
     while i < len {
-        if bytes.get(i).copied() == Some(b'&')
-            && let Some((decoded, advance)) = try_decode_at(src, i)
-        {
-            out.push_str(decoded.as_str());
-            i = i.saturating_add(advance);
-            continue;
+        if bytes.get(i).copied() == Some(b'&') {
+            if let Some((decoded, advance)) = try_decode_at(src, i) {
+                out.push_str(decoded.as_str());
+                i = i.saturating_add(advance);
+                continue;
+            }
         }
-        if let Some(rest) = src.get(i..)
-            && let Some(ch) = rest.chars().next()
-        {
+        if let Some(ch) = src.get(i..).and_then(|rest| rest.chars().next()) {
             out.push(ch);
             i = i.saturating_add(ch.len_utf8());
         } else {

@@ -17,6 +17,7 @@ extern crate std;
 
 pub mod css;
 pub mod highlight;
+mod href;
 pub mod html;
 pub mod pages;
 pub mod schema;

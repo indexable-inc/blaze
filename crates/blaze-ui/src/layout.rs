@@ -20,6 +20,7 @@ use crate::draw::DrawList;
 use crate::error::UiError;
 use crate::style::{Align, Direction, Justify, LayoutStyle, PaintStyle, Sizing};
 use crate::types::{Rect, Vec2};
+use crate::virtual_list::usize_to_f32;
 
 /// Flattened, deterministically ordered node in the current frame's layout pass.
 #[derive(Clone, Copy, Debug)]
@@ -43,8 +44,8 @@ pub struct LayoutEngine<A: Allocator + Copy> {
     children_buf: OwnVec<usize, A>,
     /// Entities in deterministic paint order (base layer first, then overlay layer).
     pub paint_order: OwnVec<Entity, A>,
-    /// Map from node index -> slice range in `children_buf` populated during BFS build.
-    order_scratch: OwnVec<(u32, Entity), A>,
+    /// Preserve the original sibling order for equal ChildOrder values.
+    order_scratch: OwnVec<(u32, usize, Entity), A>,
 }
 
 impl<A: Allocator + Copy> LayoutEngine<A> {
@@ -84,12 +85,12 @@ impl<A: Allocator + Copy> LayoutEngine<A> {
         self.children_buf.clear();
         self.paint_order.clear();
 
-        if !world.is_alive(root) || is_hidden(world, root) {
+        if !world.is_alive(root) || world.has_tag_typed::<Hidden>(root)? {
             return Ok(0);
         }
 
         // Phase 0: BFS-style iterative tree flattening using O(1) `world.children_slice`.
-        let root_style = get_layout_style(world, root);
+        let root_style = get_layout_style(world, root)?;
         self.nodes
             .try_push(LayoutNode {
                 entity: root,
@@ -116,8 +117,8 @@ impl<A: Allocator + Copy> LayoutEngine<A> {
             self.order_scratch.clear();
             let mut needs_sort = false;
             let mut prev_ord: u32 = 0;
-            for &ch in world.children_slice(parent_entity) {
-                if !world.is_alive(ch) || is_hidden(world, ch) {
+            for (index, &ch) in world.children_slice(parent_entity).iter().enumerate() {
+                if !world.is_alive(ch) || world.has_tag_typed::<Hidden>(ch)? {
                     continue;
                 }
                 let ord = world.get::<ChildOrder>(ch)?.map_or(u32::MAX, |o| o.0);
@@ -125,17 +126,17 @@ impl<A: Allocator + Copy> LayoutEngine<A> {
                     needs_sort = true;
                 }
                 prev_ord = ord;
-                self.order_scratch.try_push((ord, ch)).map_err(|r| UiError::Alloc(r.why))?;
+                self.order_scratch.try_push((ord, index, ch)).map_err(|r| UiError::Alloc(r.why))?;
             }
             if needs_sort {
-                sort_order_pairs(self.order_scratch.as_mut_slice());
+                self.order_scratch.as_mut_slice().sort_unstable();
             }
 
             let first_child = self.children_buf.len();
             let count = self.order_scratch.len();
-            for &( _, ch ) in self.order_scratch.as_slice() {
+            for &(_, _, ch) in self.order_scratch.as_slice() {
                 let ch_idx = self.nodes.len();
-                let st = get_layout_style(world, ch);
+                let st = get_layout_style(world, ch)?;
                 let layer = if st.overlay || parent_layer > 0 { 1 } else { 0 };
                 self.nodes
                     .try_push(LayoutNode {
@@ -170,7 +171,7 @@ impl<A: Allocator + Copy> LayoutEngine<A> {
                 None => continue,
             };
 
-            let leaf_size = measure_leaf_intrinsic(world, entity, draw);
+            let leaf_size = measure_leaf_intrinsic(world, entity, draw)?;
             let mut content_w = leaf_size.x;
             let mut content_h = leaf_size.y;
 
@@ -195,7 +196,7 @@ impl<A: Allocator + Copy> LayoutEngine<A> {
                 }
 
                 let gaps = if flow_count > 1 {
-                    let g_cnt = u16::try_from(flow_count - 1).map_or(0.0, f32::from);
+                    let g_cnt = usize_to_f32(flow_count - 1);
                     style.gap * g_cnt
                 } else {
                     0.0
@@ -242,11 +243,23 @@ impl<A: Allocator + Copy> LayoutEngine<A> {
             };
 
             let content_rect = rect.inset(style.padding);
+            for bounds in [rect, content_rect] {
+                if !bounds.x.is_finite() || !bounds.y.is_finite()
+                    || !bounds.right().is_finite() || !bounds.bottom().is_finite()
+                {
+                    return Err(UiError::InvalidEntity(entity));
+                }
+            }
             let child_clip_id = if style.clip {
                 let rad = world
                     .get_inherited::<PaintStyle>(entity)?
                     .map_or(0.0, |p| p.radius);
-                draw.add_clip(clip_id, rect, rad)?
+                let previous = if draw.full_upload {
+                    None
+                } else {
+                    world.get::<ComputedRect>(entity)?.map(|cr| cr.child_clip_id)
+                };
+                draw.add_or_reuse_clip(clip_id, rect, rad, previous)?
             } else {
                 clip_id
             };
@@ -295,7 +308,7 @@ impl<A: Allocator + Copy> LayoutEngine<A> {
             }
 
             let gaps = if flow_count > 1 {
-                let g_cnt = u16::try_from(flow_count - 1).map_or(0.0, f32::from);
+                let g_cnt = usize_to_f32(flow_count - 1);
                 style.gap * g_cnt
             } else {
                 0.0
@@ -316,7 +329,7 @@ impl<A: Allocator + Copy> LayoutEngine<A> {
                 Justify::End => (extra_space, style.gap),
                 Justify::SpaceBetween => {
                     if flow_count > 1 {
-                        let denom = u16::try_from(flow_count - 1).map_or(1.0, f32::from);
+                        let denom = usize_to_f32(flow_count - 1);
                         (0.0, style.gap + extra_space / denom)
                     } else {
                         (0.0, style.gap)
@@ -489,6 +502,11 @@ impl<A: Allocator + Copy> LayoutEngine<A> {
             }
 
             if style.scrollable {
+                if !total_content_w.is_finite() || !total_content_h.is_finite()
+                    || !scroll.x.is_finite() || !scroll.y.is_finite()
+                {
+                    return Err(UiError::InvalidEntity(entity));
+                }
                 let mut updated = scroll;
                 updated.content_w = total_content_w;
                 updated.content_h = total_content_h;
@@ -550,50 +568,41 @@ pub const fn is_layout_boundary(style: LayoutStyle) -> bool {
         || style.clip
 }
 
-fn is_hidden<A: Allocator + Copy + 'static>(world: &World<A>, entity: Entity) -> bool {
-    world.has_tag_typed::<Hidden>(entity).unwrap_or(false)
-}
-
-fn get_layout_style<A: Allocator + Copy + 'static>(world: &World<A>, entity: Entity) -> LayoutStyle {
-    world
-        .get_inherited::<LayoutStyle>(entity)
-        .ok()
-        .flatten()
-        .copied()
-        .unwrap_or_default()
+fn get_layout_style<A: Allocator + Copy + 'static>(
+    world: &World<A>,
+    entity: Entity,
+) -> Result<LayoutStyle, UiError> {
+    let style = world.get_inherited::<LayoutStyle>(entity)?.copied().unwrap_or_default();
+    // Every sizing path uses these bounds in f32::clamp, including absolute children.
+    if !(style.min_w <= style.max_w && style.min_h <= style.max_h) {
+        return Err(UiError::InvalidEntity(entity));
+    }
+    Ok(style)
 }
 
 fn measure_leaf_intrinsic<A: Allocator + Copy + 'static>(
     world: &World<A>,
     entity: Entity,
     draw: &DrawList<A>,
-) -> Vec2 {
-    if let Ok(Some(intr)) = world.get::<IntrinsicSize>(entity) {
-        return intr.0;
+) -> Result<Vec2, UiError> {
+    if let Some(intr) = world.get::<IntrinsicSize>(entity)? {
+        return Ok(intr.0);
     }
     let kind = world
-        .get::<WidgetKind>(entity)
-        .ok()
-        .flatten()
+        .get::<WidgetKind>(entity)?
         .copied()
         .unwrap_or(WidgetKind::Container);
     let font_px = world
-        .get_inherited::<PaintStyle>(entity)
-        .ok()
-        .flatten()
+        .get_inherited::<PaintStyle>(entity)?
         .map_or(12.5, |p| p.text_size);
     let label_w = world
-        .get::<LabelText<A>>(entity)
-        .ok()
-        .flatten()
+        .get::<LabelText<A>>(entity)?
         .map_or(0.0, |l| draw.measure_text(l.0.as_str(), font_px));
     let sub_w = world
-        .get::<SubText<A>>(entity)
-        .ok()
-        .flatten()
+        .get::<SubText<A>>(entity)?
         .map_or(0.0, |s| draw.measure_text(s.0.as_str(), font_px * 0.92));
 
-    match kind {
+    Ok(match kind {
         WidgetKind::Label => Vec2::new(label_w, font_px * 1.35),
         WidgetKind::Button | WidgetKind::DockTab => {
             Vec2::new(label_w + sub_w + 18.0, (font_px * 1.4).max(24.0))
@@ -603,9 +612,7 @@ fn measure_leaf_intrinsic<A: Allocator + Copy + 'static>(
         WidgetKind::Slider => Vec2::new((label_w + 120.0).max(160.0), 26.0),
         WidgetKind::TextInput => {
             let txt_w = world
-                .get::<TextInputState<A>>(entity)
-                .ok()
-                .flatten()
+                .get::<TextInputState<A>>(entity)?
                 .map_or(80.0, |s| {
                     let display = if s.text.is_empty() { s.placeholder.as_str() } else { s.text.as_str() };
                     draw.measure_text(display, font_px).max(80.0)
@@ -615,25 +622,7 @@ fn measure_leaf_intrinsic<A: Allocator + Copy + 'static>(
         WidgetKind::TreeRow => Vec2::new(label_w + sub_w + 28.0, 22.0),
         WidgetKind::PropertyRow => Vec2::new(label_w + sub_w + 24.0, 24.0),
         WidgetKind::Tooltip => Vec2::new(label_w + 18.0, (font_px * 1.5).max(24.0)),
-        _ => Vec2::ZERO,
-    }
-}
-
-fn sort_order_pairs(items: &mut [(u32, Entity)]) {
-    let mut i = 1usize;
-    while i < items.len() {
-        let mut j = i;
-        while j > 0 {
-            let (prev_ord, curr_ord) = match (items.get(j - 1), items.get(j)) {
-                (Some(a), Some(b)) => (a.0, b.0),
-                _ => break,
-            };
-            if prev_ord <= curr_ord {
-                break;
-            }
-            items.swap(j - 1, j);
-            j -= 1;
-        }
-        i += 1;
-    }
+        WidgetKind::Container | WidgetKind::Panel | WidgetKind::Card | WidgetKind::Toolbar
+        | WidgetKind::Canvas | WidgetKind::DockSplit | WidgetKind::DockLeaf => Vec2::ZERO,
+    })
 }

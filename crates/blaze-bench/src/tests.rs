@@ -5,7 +5,7 @@
 use crate::clock::{ClockSource, NativeClock, NoisyVmClock, NoisyVmProfile, SyntheticClock};
 use crate::harness::{BenchConfig, BenchError, DEFAULT_SEED, InterleavedBench, PairSchedule};
 use crate::math::{
-    erfc, exp, f64_to_i64_round, fabs, ln, normal_two_sided_p, sort_f64, sqrt,
+    erfc, exp, f64_to_i64_round, fabs, ln, normal_two_sided_p, quantile_sorted, sort_f64, sqrt,
 };
 use crate::report::{BenchReportRow, format_blaze_tab, format_markdown_table};
 use crate::silicon::{MicroArch, OpKind, SiliconCost, SiliconError};
@@ -301,7 +301,27 @@ fn silicon_cost_model_and_code_size_regression_gate() {
 }
 
 #[test]
+fn exact_regression_threshold_uses_the_observed_ratio() {
+    // 1.0 + 0.14 rounds above 114 / 100 and would admit this exact boundary.
+    let samples = [PairedSample { baseline_ns: 100, candidate_ns: 114, order: PairOrder::Ab }; 32];
+    let mut policy = GatePolicy::strict();
+    policy.max_regression_bps = 1_400;
+    policy.bootstrap_resamples = 64;
+    let stats = match analyze_paired(&samples, DEFAULT_SEED, &policy, None) {
+        Ok(stats) => stats,
+        Err(e) => panic!("valid threshold refused: {e:?}"),
+    };
+    assert_eq!(stats.verdict, BenchVerdict::Slower);
+}
+
+#[test]
 fn math_and_hodges_lehmann_exactness() {
+    assert_eq!(quantile_sorted(&[1.0, f64::INFINITY], 0.0), 1.0);
+    assert_eq!(quantile_sorted(&[f64::INFINITY; 2], 0.25), f64::INFINITY);
+    assert_eq!(quantile_sorted(&[-f64::MAX, f64::MAX], 0.5), 0.0);
+    assert!(hodges_lehmann_sorted(&[1.0, f64::NAN]).is_nan());
+    assert!(hodges_lehmann_sorted(&[f64::NEG_INFINITY, f64::INFINITY]).is_nan());
+    assert_eq!(hodges_lehmann_sorted(&[-f64::MAX, f64::MAX]), 0.0);
     assert!(approx_eq(sqrt(0.0), 0.0, 1e-15));
     assert!(approx_eq(sqrt(2.0), core::f64::consts::SQRT_2, 1e-14));
     assert!(approx_eq(sqrt(1e-310), 1e-155, 1e-168));

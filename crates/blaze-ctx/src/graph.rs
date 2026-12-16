@@ -177,10 +177,10 @@ pub(crate) fn build_edges<'a, 'nodes>(
                 if let Some(&crate_id) = crate_ids.get(crate_name) {
                     add(n.id.as_str(), crate_id, EdgeKind::AppliesTo);
                 }
-            } else if p.starts_with("docs/")
-                && let Some(&doc_id) = doc_ids.get(p)
-            {
-                add(n.id.as_str(), doc_id, EdgeKind::AppliesTo);
+            } else if p.starts_with("docs/") {
+                if let Some(&doc_id) = doc_ids.get(p) {
+                    add(n.id.as_str(), doc_id, EdgeKind::AppliesTo);
+                }
             }
         }
     }
@@ -197,6 +197,7 @@ pub(crate) fn build_edges<'a, 'nodes>(
 /// Expands top seed hits by 1 hop across `edges` (both outgoing and incoming links).
 ///
 /// Nodes already present in `seed_ids` are excluded from the returned expansion list.
+/// Non-finite seed scores exclude their IDs but never contribute a path.
 /// When multiple seeds reach the same neighbor, the strongest path wins deterministically.
 pub fn expand_1hop<'a, 'edges>(
     edges: &'edges [GraphEdge<'_>],
@@ -208,10 +209,10 @@ pub fn expand_1hop<'a, 'edges>(
         return with alloc = alloc { Scratch::new() };
     }
 
-    let mut seed_scores = ABTreeMap::new_in(alloc);
+    let mut seed_scores: ABTreeMap<'a, &str, f64> = ABTreeMap::new_in(alloc);
     for &(id, score) in seeds {
         if let Some(prev) = seed_scores.get_mut(id) {
-            if score > *prev {
+            if score.is_finite() && (!prev.is_finite() || score > *prev) {
                 *prev = score;
             }
         } else {
@@ -223,7 +224,7 @@ pub fn expand_1hop<'a, 'edges>(
     let mut best: ABTreeMap<'a, &'edges str, (f64, EdgeKind, Text<'a>)> = ABTreeMap::new_in(alloc);
 
     let mut consider = |neighbor: &'edges str, seed_id: &str, seed_score: f64, kind: EdgeKind, dir_label: &str| {
-        if seed_scores.contains_key(neighbor) {
+        if !seed_score.is_finite() || seed_scores.contains_key(neighbor) {
             return;
         }
         let cand_score = seed_score * kind.expansion_weight();

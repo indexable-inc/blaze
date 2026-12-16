@@ -187,75 +187,69 @@ impl<'src> ModuleInfo<'src> {
 
         let root = cst.root();
         for item in cst.children(root) {
-            match cst.kind(item) {
-                SyntaxKind::STRUCT => {
-                    if let Some(name_node) = cst.child_of_kind(item, SyntaxKind::NAME) {
-                        info.structs.push(StructInfo {
-                            node: item,
-                            name: cst.trimmed_text(name_node),
-                            is_pub: cst.has_child_kind(item, SyntaxKind::VISIBILITY),
-                        });
-                    }
+            let kind = cst.kind(item);
+            if kind == SyntaxKind::STRUCT {
+                if let Some(name_node) = cst.child_of_kind(item, SyntaxKind::NAME) {
+                    info.structs.push(StructInfo {
+                        node: item,
+                        name: cst.trimmed_text(name_node),
+                        is_pub: cst.has_child_kind(item, SyntaxKind::VISIBILITY),
+                    });
                 }
-                SyntaxKind::ENUM => {
-                    if let Some(name_node) = cst.child_of_kind(item, SyntaxKind::NAME) {
-                        let enum_name = cst.trimmed_text(name_node);
-                        let variants_start = info.variants.len();
-                        info.enum_names.insert(enum_name);
-                        if let Some(vlist) = cst.child_of_kind(item, SyntaxKind::VARIANT_LIST) {
-                            for v in cst.children(vlist) {
-                                if cst.kind(v) != SyntaxKind::VARIANT {
-                                    continue;
-                                }
-                                if let Some(vname) = cst.child_of_kind(v, SyntaxKind::NAME) {
-                                    let payload = classify_variant_payload(cst, v);
-                                    info.variants.push(VariantInfo {
-                                        enum_name,
-                                        variant_name: cst.trimmed_text(vname),
-                                        payload,
-                                        node: v,
-                                    });
-                                }
+            } else if kind == SyntaxKind::ENUM {
+                if let Some(name_node) = cst.child_of_kind(item, SyntaxKind::NAME) {
+                    let enum_name = cst.trimmed_text(name_node);
+                    let variants_start = info.variants.len();
+                    info.enum_names.insert(enum_name);
+                    if let Some(vlist) = cst.child_of_kind(item, SyntaxKind::VARIANT_LIST) {
+                        for v in cst.children(vlist) {
+                            if cst.kind(v) != SyntaxKind::VARIANT {
+                                continue;
+                            }
+                            if let Some(vname) = cst.child_of_kind(v, SyntaxKind::NAME) {
+                                let payload = classify_variant_payload(cst, v);
+                                info.variants.push(VariantInfo {
+                                    enum_name,
+                                    variant_name: cst.trimmed_text(vname),
+                                    payload,
+                                    node: v,
+                                });
                             }
                         }
-                        info.enums.push(EnumInfo {
-                            name: enum_name,
-                            variants_start,
-                            variants_end: info.variants.len(),
-                            is_pub: cst.has_child_kind(item, SyntaxKind::VISIBILITY),
-                        });
                     }
+                    info.enums.push(EnumInfo {
+                        name: enum_name,
+                        variants_start,
+                        variants_end: info.variants.len(),
+                        is_pub: cst.has_child_kind(item, SyntaxKind::VISIBILITY),
+                    });
                 }
-                SyntaxKind::TYPE_ALIAS => {
-                    if let Some(name_node) = cst.child_of_kind(item, SyntaxKind::NAME) {
-                        info.type_aliases.push(TypeAliasInfo {
-                            node: item,
-                            name: cst.trimmed_text(name_node),
-                            is_pub: cst.has_child_kind(item, SyntaxKind::VISIBILITY),
-                            target_type: first_type_child(cst, item),
-                        });
-                    }
+            } else if kind == SyntaxKind::TYPE_ALIAS {
+                if let Some(name_node) = cst.child_of_kind(item, SyntaxKind::NAME) {
+                    info.type_aliases.push(TypeAliasInfo {
+                        node: item,
+                        name: cst.trimmed_text(name_node),
+                        is_pub: cst.has_child_kind(item, SyntaxKind::VISIBILITY),
+                        target_type: first_type_child(cst, item),
+                    });
                 }
-                SyntaxKind::CONST => {
-                    if let Some(name_node) = cst.child_of_kind(item, SyntaxKind::NAME) {
-                        let type_node = first_type_child(cst, item);
-                        let value_expr = find_const_value_expr(cst, item);
-                        info.consts.push(ConstInfo {
-                            node: item,
-                            name: cst.trimmed_text(name_node),
-                            is_pub: cst.has_child_kind(item, SyntaxKind::VISIBILITY),
-                            type_node,
-                            value_expr,
-                        });
-                    }
+            } else if kind == SyntaxKind::CONST {
+                if let Some(name_node) = cst.child_of_kind(item, SyntaxKind::NAME) {
+                    let type_node = first_type_child(cst, item);
+                    let value_expr = find_const_value_expr(cst, item);
+                    info.consts.push(ConstInfo {
+                        node: item,
+                        name: cst.trimmed_text(name_node),
+                        is_pub: cst.has_child_kind(item, SyntaxKind::VISIBILITY),
+                        type_node,
+                        value_expr,
+                    });
                 }
-                SyntaxKind::FN => {
-                    info.functions.reserve(1);
-                    if let Some(fn_info) = analyze_fn(cst, item) {
-                        info.functions.push(fn_info);
-                    }
+            } else if kind == SyntaxKind::FN {
+                info.functions.reserve(1);
+                if let Some(fn_info) = analyze_fn(cst, item) {
+                    info.functions.push(fn_info);
                 }
-                _ => {}
             }
         }
 
@@ -518,15 +512,14 @@ fn analyze_fn<'src>(
 
 fn extract_param_name<'src>(cst: &Cst<'src>, param: NodeId) -> Option<&'src str> {
     for child in cst.children(param) {
-        match cst.kind(child) {
-            SyntaxKind::IDENT_PAT => {
-                if let Some(n) = cst.child_of_kind(child, SyntaxKind::NAME) {
-                    return Some(cst.trimmed_text(n));
-                }
-                return Some(cst.trimmed_text(child));
+        let kind = cst.kind(child);
+        if kind == SyntaxKind::IDENT_PAT {
+            if let Some(n) = cst.child_of_kind(child, SyntaxKind::NAME) {
+                return Some(cst.trimmed_text(n));
             }
-            SyntaxKind::WILDCARD_PAT => return Some("_"),
-            _ => {}
+            return Some(cst.trimmed_text(child));
+        } else if kind == SyntaxKind::WILDCARD_PAT {
+            return Some("_");
         }
     }
     None

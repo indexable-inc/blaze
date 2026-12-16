@@ -253,7 +253,10 @@ impl InterleavedBench {
         B: FnMut(&mut C) -> OB,
     {
         let res_ns = clock.resolution_ns().max(1);
-        let target_sample_ns = res_ns.saturating_mul(self.config.min_resolution_multiple);
+        let target_sample_ns = res_ns.checked_mul(self.config.min_resolution_multiple)
+            .ok_or(BenchError::InvalidConfig {
+                reason: "minimum sample duration exceeds u64 nanoseconds",
+            })?;
 
         // Phase 1: Auto-batching calibration so every timed sample exceeds >= 50x timer resolution.
         let mut batch_iters = 1u64;
@@ -271,7 +274,10 @@ impl InterleavedBench {
                         clock_name: clock.name(),
                     });
                 }
-                break;
+                // Quantized timings below the requested floor can hide real regressions.
+                return Err(BenchError::InvalidConfig {
+                    reason: "max_batch_iters reached below the configured timer resolution multiple",
+                });
             }
             if min_dt == 0 {
                 batch_iters = batch_iters.saturating_mul(4).min(self.config.max_batch_iters);
@@ -336,7 +342,7 @@ impl InterleavedBench {
             (Some(base_s), Some(cand_s)) => {
                 Some(SiliconCost::diff(&base_s, &cand_s).map_err(BenchError::Silicon)?)
             }
-            _ => None,
+            (None, None) | (Some(_), None) | (None, Some(_)) => None,
         };
 
         let stats = analyze_paired_scaled(

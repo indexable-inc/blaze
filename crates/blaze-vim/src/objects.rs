@@ -320,7 +320,10 @@ fn pair_object(
     // If not inside a pair, look forward on the current line for the next `open` (standard Vim).
     let open_idx = match open_pos {
         Some(idx) if remaining == 0 => idx,
-        _ => {
+        // A missing outer level must not retarget a counted edit to a sibling.
+        Some(_) => return None,
+        None if count > 1 => return None,
+        None => {
             let lb = line_bounds(text, cur);
             let mut q = cur;
             let mut found = None;
@@ -385,7 +388,7 @@ fn paragraph_object(text: &str, cursor: usize, scope: ObjectScope, count: usize)
             groups += 1;
             let target_groups = match scope {
                 ObjectScope::Inner => count,
-                ObjectScope::Around => count * 2,
+                ObjectScope::Around => count.saturating_mul(2),
             };
             if groups >= target_groups {
                 break;
@@ -471,9 +474,9 @@ fn segment_around_delim(
     let rel_cur = cur.saturating_sub(lb.start);
     let d_len = delim.len_utf8();
 
-    // Find top-level (outside quotes) delimiter positions on the line.
-    let mut delims = [0usize; 64];
-    let mut nd = 0usize;
+    // Retain only the two surrounding unquoted delimiters, even on very long lines.
+    let mut left_delim = None;
+    let mut right_delim = None;
     let mut in_quote: Option<char> = None;
     let mut escaped = false;
     for (i, ch) in line.char_indices() {
@@ -493,31 +496,20 @@ fn segment_around_delim(
             in_quote = Some(ch);
             continue;
         }
-        if ch == delim && nd < delims.len() {
-            delims[nd] = i;
-            nd += 1;
+        if ch == delim {
+            if i + d_len <= rel_cur {
+                left_delim = Some(i);
+            } else {
+                right_delim = Some(i);
+                break;
+            }
         }
     }
-    if nd == 0 {
+    if left_delim.is_none() && right_delim.is_none() {
         return None;
     }
-
-    // Locate the segment `[seg_s, seg_e)` containing `rel_cur`.
-    let mut seg_s = 0usize;
-    let mut seg_e = line.len();
-    let mut left_delim: Option<usize> = None;
-    let mut right_delim: Option<usize> = None;
-
-    for &d in &delims[..nd] {
-        if d + d_len <= rel_cur {
-            seg_s = d + d_len;
-            left_delim = Some(d);
-        } else {
-            seg_e = d;
-            right_delim = Some(d);
-            break;
-        }
-    }
+    let seg_s = left_delim.map_or(0, |d| d + d_len);
+    let seg_e = right_delim.unwrap_or(line.len());
 
     match scope {
         ObjectScope::Inner => {

@@ -295,6 +295,57 @@ pub struct SiteEcsHandles<A: Allocator + Copy> {
     pub part_entities: OwnVec<Entity, A>,
 }
 
+impl<A: Allocator + Copy> PageModel<A> {
+    /// Parsed items always point forward. Hand-built models can use any acyclic order.
+    pub(crate) fn validate_items(&self, alloc: A) -> Result<(), SiteError> {
+        let arena = self.items_arena.as_slice();
+        for block in self.blocks.as_slice() {
+            if let Block::List { items } | Block::Soon { items, .. } = block {
+                if items.as_slice().iter().any(|&i| i >= arena.len()) {
+                    return Err(SiteError::InvalidModel);
+                }
+            }
+        }
+        if arena.iter().enumerate().all(|(i, node)| {
+            node.children.as_slice().iter().all(|&child| i < child && child < arena.len())
+        }) {
+            return Ok(());
+        }
+
+        enum Visit {
+            New,
+            Active,
+            Done,
+        }
+        let mut visits = OwnVec::try_with_capacity_in(arena.len(), alloc)?;
+        for _ in arena {
+            visits.try_push(Visit::New).map_err(|r| SiteError::Alloc(r.why))?;
+        }
+        let mut stack = OwnVec::new_in(alloc);
+        for root in 0..arena.len() {
+            stack.try_push((root, 0usize)).map_err(|r| SiteError::Alloc(r.why))?;
+            while let Some((idx, next)) = stack.pop() {
+                let visit = visits.get_mut(idx).ok_or(SiteError::InvalidModel)?;
+                if next == 0 {
+                    match visit {
+                        Visit::New => *visit = Visit::Active,
+                        Visit::Active => return Err(SiteError::InvalidModel),
+                        Visit::Done => continue,
+                    }
+                }
+                let node = arena.get(idx).ok_or(SiteError::InvalidModel)?;
+                if let Some(&child) = node.children.get(next) {
+                    stack.try_push((idx, next + 1)).map_err(|r| SiteError::Alloc(r.why))?;
+                    stack.try_push((child, 0)).map_err(|r| SiteError::Alloc(r.why))?;
+                } else {
+                    *visit = Visit::Done;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 impl<A: Allocator + Copy + 'static> PageModel<A> {
     pub fn empty_in(alloc: A) -> Self {
         Self {
@@ -321,7 +372,43 @@ impl<A: Allocator + Copy + 'static> PageModel<A> {
         match role {
             RoleName::Note => self.scramble_note.as_slice(),
             RoleName::Tip => self.scramble_tip.as_slice(),
-            _ => &[],
+            RoleName::Wordmark
+            | RoleName::Bar
+            | RoleName::Footer
+            | RoleName::Backed
+            | RoleName::Title
+            | RoleName::TitleMark
+            | RoleName::Label
+            | RoleName::Cmd
+            | RoleName::CmdDim
+            | RoleName::CmdFaint
+            | RoleName::CmdPrompt
+            | RoleName::Button
+            | RoleName::Item
+            | RoleName::Sub
+            | RoleName::SubHead
+            | RoleName::SubMark
+            | RoleName::Code
+            | RoleName::CodeArg
+            | RoleName::CodeProg
+            | RoleName::CodeMark
+            | RoleName::CodePrompt
+            | RoleName::Badge
+            | RoleName::RsText
+            | RoleName::RsKw
+            | RoleName::RsFn
+            | RoleName::RsTy
+            | RoleName::RsParam
+            | RoleName::RsMark
+            | RoleName::RaceWho
+            | RoleName::RaceWhoLead
+            | RoleName::RaceNum
+            | RoleName::RaceNumLead
+            | RoleName::RaceUnit
+            | RoleName::Sign
+            | RoleName::TipTitle
+            | RoleName::TipCode
+            | RoleName::TipPrompt => &[],
         }
     }
 
@@ -329,6 +416,7 @@ impl<A: Allocator + Copy + 'static> PageModel<A> {
     /// relational `blaze_ecs::World` (`ChildOf` + `OrderedChildren` + `EcsWords<A>` +
     /// Flecs 4.2 `DontFragment` interaction tags + `SiteMeta<A>` singleton).
     pub fn mount_into_ecs(&self, world: &mut World<A>, alloc: A) -> Result<SiteEcsHandles<A>, SiteError> {
+        self.validate_items(alloc)?;
         let _ = world.register_copy::<SiteNodeKind>()?;
         let _ = world.register_copy::<ChildOrder>()?;
         world.mark_tag_dont_fragment::<SiteHovered>()?;
@@ -505,7 +593,10 @@ impl<A: Allocator + Copy + 'static> PageModel<A> {
                         _ => skip_value(&mut r)?,
                     }
                 }
-                _ => return Err(SiteError::JsonParse),
+                Event::StartMap | Event::StartList | Event::EndList | Event::Null
+                | Event::Bool(_) | Event::Int(_) | Event::Float(_) | Event::Text(_) => {
+                    return Err(SiteError::JsonParse);
+                }
             }
         }
         Ok(model)
@@ -523,7 +614,7 @@ fn next_ev<'t, A: Allocator>(r: &mut Reader<'t, A>) -> Result<Option<Event<'t>>,
 fn expect_event<A: Allocator>(r: &mut Reader<'_, A>, expected: Event<'_>) -> Result<(), SiteError> {
     match next_ev(r)? {
         Some(ev) if ev == expected => Ok(()),
-        _ => Err(SiteError::JsonParse),
+        Some(_) | None => Err(SiteError::JsonParse),
     }
 }
 
@@ -540,16 +631,16 @@ fn decode_str_into<A: Allocator>(s: Str<'_>, out: &mut OwnString<A>) -> Result<(
 }
 
 fn read_string_into<A: Allocator>(r: &mut Reader<'_, A>, out: &mut OwnString<A>) -> Result<(), SiteError> {
-    match next_ev(r)? {
-        Some(Event::Text(s)) => decode_str_into(s, out),
-        _ => Err(SiteError::JsonParse),
-    }
+    let Some(Event::Text(s)) = next_ev(r)? else {
+        return Err(SiteError::JsonParse);
+    };
+    decode_str_into(s, out)
 }
 
 fn read_f32<A: Allocator>(r: &mut Reader<'_, A>) -> Result<f32, SiteError> {
-    match next_ev(r)? {
-        Some(Event::Float(f)) => Ok(f64_to_f32(f)),
-        Some(Event::Int(n)) => {
+    match next_ev(r)?.ok_or(SiteError::JsonParse)? {
+        Event::Float(f) => Ok(f64_to_f32(f)),
+        Event::Int(n) => {
             if let Some(u) = n.as_u64() {
                 Ok(u64_to_f32(u))
             } else if let Some(i) = n.as_i64() {
@@ -561,22 +652,23 @@ fn read_f32<A: Allocator>(r: &mut Reader<'_, A>) -> Result<f32, SiteError> {
                 Err(SiteError::JsonParse)
             }
         }
-        _ => Err(SiteError::JsonParse),
+        Event::StartMap | Event::Key(_) | Event::EndMap | Event::StartList | Event::EndList
+        | Event::Null | Event::Bool(_) | Event::Text(_) => Err(SiteError::JsonParse),
     }
 }
 
 fn read_u32<A: Allocator>(r: &mut Reader<'_, A>) -> Result<u32, SiteError> {
-    match next_ev(r)? {
-        Some(Event::Int(n)) => n.as_u64().and_then(|u| u32::try_from(u).ok()).ok_or(SiteError::JsonParse),
-        _ => Err(SiteError::JsonParse),
-    }
+    let Some(Event::Int(n)) = next_ev(r)? else {
+        return Err(SiteError::JsonParse);
+    };
+    n.as_u64().and_then(|u| u32::try_from(u).ok()).ok_or(SiteError::JsonParse)
 }
 
 fn read_bool<A: Allocator>(r: &mut Reader<'_, A>) -> Result<bool, SiteError> {
-    match next_ev(r)? {
-        Some(Event::Bool(b)) => Ok(b),
-        _ => Err(SiteError::JsonParse),
-    }
+    let Some(Event::Bool(b)) = next_ev(r)? else {
+        return Err(SiteError::JsonParse);
+    };
+    Ok(b)
 }
 
 /// Iteratively skip any single JSON value (scalar, list, or map).
@@ -640,7 +732,10 @@ fn parse_word_list<A: Allocator + Copy>(
                                                 let gi = n.as_i64().and_then(|i| i32::try_from(i).ok()).unwrap_or(-1);
                                                 w.glyphs.try_push(gi).map_err(|e| SiteError::Alloc(e.why))?;
                                             }
-                                            _ => return Err(SiteError::JsonParse),
+                                            Event::StartMap | Event::EndMap | Event::Key(_) | Event::StartList
+                                            | Event::Null | Event::Bool(_) | Event::Float(_) | Event::Text(_) => {
+                                                return Err(SiteError::JsonParse);
+                                            }
                                         }
                                     }
                                 }
@@ -656,7 +751,10 @@ fn parse_word_list<A: Allocator + Copy>(
                                                 let v = n.as_u64().map(u64_to_f32).unwrap_or(0.0);
                                                 w.xs.try_push(v).map_err(|e| SiteError::Alloc(e.why))?;
                                             }
-                                            _ => return Err(SiteError::JsonParse),
+                                            Event::StartMap | Event::EndMap | Event::Key(_) | Event::StartList
+                                            | Event::Null | Event::Bool(_) | Event::Text(_) => {
+                                                return Err(SiteError::JsonParse);
+                                            }
                                         }
                                     }
                                 }
@@ -686,19 +784,28 @@ fn parse_word_list<A: Allocator + Copy>(
                                                 let si = n.as_u64().and_then(|u| u32::try_from(u).ok()).unwrap_or(0);
                                                 w.scramble.try_push(si).map_err(|e| SiteError::Alloc(e.why))?;
                                             }
-                                            _ => return Err(SiteError::JsonParse),
+                                            Event::StartMap | Event::EndMap | Event::Key(_) | Event::StartList
+                                            | Event::Null | Event::Bool(_) | Event::Float(_) | Event::Text(_) => {
+                                                return Err(SiteError::JsonParse);
+                                            }
                                         }
                                     }
                                 }
                                 _ => skip_value(r)?,
                             }
                         }
-                        _ => return Err(SiteError::JsonParse),
+                        Event::StartMap | Event::StartList | Event::EndList | Event::Null
+                        | Event::Bool(_) | Event::Int(_) | Event::Float(_) | Event::Text(_) => {
+                            return Err(SiteError::JsonParse);
+                        }
                     }
                 }
                 out.try_push(w).map_err(|e| SiteError::Alloc(e.why))?;
             }
-            _ => return Err(SiteError::JsonParse),
+            Event::EndMap | Event::Key(_) | Event::StartList | Event::Null
+            | Event::Bool(_) | Event::Int(_) | Event::Float(_) | Event::Text(_) => {
+                return Err(SiteError::JsonParse);
+            }
         }
     }
     Ok(())
@@ -729,11 +836,11 @@ fn parse_item_tree<A: Allocator + Copy>(
                 if let Some(p_idx) = parent_opt {
                     let mut in_parent = Some(p_idx);
                     while let Some(cur_idx) = in_parent {
-                        match next_ev(r)? {
-                            Some(Event::EndMap) => {
+                        match next_ev(r)?.ok_or(SiteError::JsonParse)? {
+                            Event::EndMap => {
                                 in_parent = None;
                             }
-                            Some(Event::Key(k)) => {
+                            Event::Key(k) => {
                                 decode_str_into(k, &mut key)?;
                                 match key.as_str() {
                                     "words" => {
@@ -755,7 +862,10 @@ fn parse_item_tree<A: Allocator + Copy>(
                                     _ => skip_value(r)?,
                                 }
                             }
-                            _ => return Err(SiteError::JsonParse),
+                            Event::StartMap | Event::StartList | Event::EndList | Event::Null
+                            | Event::Bool(_) | Event::Int(_) | Event::Float(_) | Event::Text(_) => {
+                                return Err(SiteError::JsonParse);
+                            }
                         }
                     }
                 }
@@ -779,9 +889,9 @@ fn parse_item_tree<A: Allocator + Copy>(
                 }
                 // Read item map keys until EndMap or descending into `children`.
                 loop {
-                    match next_ev(r)? {
-                        Some(Event::EndMap) => break,
-                        Some(Event::Key(k)) => {
+                    match next_ev(r)?.ok_or(SiteError::JsonParse)? {
+                        Event::EndMap => break,
+                        Event::Key(k) => {
                             decode_str_into(k, &mut key)?;
                             match key.as_str() {
                                 "words" => {
@@ -803,11 +913,17 @@ fn parse_item_tree<A: Allocator + Copy>(
                                 _ => skip_value(r)?,
                             }
                         }
-                        _ => return Err(SiteError::JsonParse),
+                        Event::StartMap | Event::StartList | Event::EndList | Event::Null
+                        | Event::Bool(_) | Event::Int(_) | Event::Float(_) | Event::Text(_) => {
+                            return Err(SiteError::JsonParse);
+                        }
                     }
                 }
             }
-            _ => return Err(SiteError::JsonParse),
+            Event::EndMap | Event::Key(_) | Event::StartList | Event::Null
+            | Event::Bool(_) | Event::Int(_) | Event::Float(_) | Event::Text(_) => {
+                return Err(SiteError::JsonParse);
+            }
         }
     }
     Ok(())
@@ -850,19 +966,28 @@ fn parse_race<A: Allocator + Copy>(r: &mut Reader<'_, A>, alloc: A) -> Result<Ra
                                                     _ => skip_value(r)?,
                                                 }
                                             }
-                                            _ => return Err(SiteError::JsonParse),
+                                            Event::StartMap | Event::StartList | Event::EndList | Event::Null
+                                            | Event::Bool(_) | Event::Int(_) | Event::Float(_) | Event::Text(_) => {
+                                                return Err(SiteError::JsonParse);
+                                            }
                                         }
                                     }
                                     rows.try_push(row).map_err(|e| SiteError::Alloc(e.why))?;
                                 }
-                                _ => return Err(SiteError::JsonParse),
+                                Event::EndMap | Event::Key(_) | Event::StartList | Event::Null
+                                | Event::Bool(_) | Event::Int(_) | Event::Float(_) | Event::Text(_) => {
+                                    return Err(SiteError::JsonParse);
+                                }
                             }
                         }
                     }
                     _ => skip_value(r)?,
                 }
             }
-            _ => return Err(SiteError::JsonParse),
+            Event::StartMap | Event::StartList | Event::EndList | Event::Null
+            | Event::Bool(_) | Event::Int(_) | Event::Float(_) | Event::Text(_) => {
+                return Err(SiteError::JsonParse);
+            }
         }
     }
     Ok(Race { rows, title })
@@ -921,7 +1046,10 @@ fn parse_blocks<A: Allocator + Copy>(
                                                 decode_str_into(ps, &mut s)?;
                                                 parts.try_push(s).map_err(|e| SiteError::Alloc(e.why))?;
                                             }
-                                            _ => return Err(SiteError::JsonParse),
+                                            Event::StartMap | Event::EndMap | Event::Key(_) | Event::StartList
+                                            | Event::Null | Event::Bool(_) | Event::Int(_) | Event::Float(_) => {
+                                                return Err(SiteError::JsonParse);
+                                            }
                                         }
                                     }
                                 }
@@ -954,21 +1082,30 @@ fn parse_blocks<A: Allocator + Copy>(
                                                                 _ => skip_value(r)?,
                                                             }
                                                         }
-                                                        _ => return Err(SiteError::JsonParse),
+                                                        Event::StartMap | Event::StartList | Event::EndList | Event::Null
+                                                        | Event::Bool(_) | Event::Int(_) | Event::Float(_) | Event::Text(_) => {
+                                                            return Err(SiteError::JsonParse);
+                                                        }
                                                     }
                                                 }
                                                 notes
                                                     .try_push(NoteEntry { id: nid, words: nwords })
                                                     .map_err(|e| SiteError::Alloc(e.why))?;
                                             }
-                                            _ => return Err(SiteError::JsonParse),
+                                            Event::EndMap | Event::Key(_) | Event::StartList | Event::Null
+                                            | Event::Bool(_) | Event::Int(_) | Event::Float(_) | Event::Text(_) => {
+                                                return Err(SiteError::JsonParse);
+                                            }
                                         }
                                     }
                                 }
                                 _ => skip_value(r)?,
                             }
                         }
-                        _ => return Err(SiteError::JsonParse),
+                        Event::StartMap | Event::StartList | Event::EndList | Event::Null
+                        | Event::Bool(_) | Event::Int(_) | Event::Float(_) | Event::Text(_) => {
+                            return Err(SiteError::JsonParse);
+                        }
                     }
                 }
 
@@ -986,7 +1123,10 @@ fn parse_blocks<A: Allocator + Copy>(
                 };
                 blocks.try_push(blk).map_err(|e| SiteError::Alloc(e.why))?;
             }
-            _ => return Err(SiteError::JsonParse),
+            Event::EndMap | Event::Key(_) | Event::StartList | Event::Null
+            | Event::Bool(_) | Event::Int(_) | Event::Float(_) | Event::Text(_) => {
+                return Err(SiteError::JsonParse);
+            }
         }
     }
     Ok(())
@@ -1026,12 +1166,18 @@ fn parse_links<A: Allocator + Copy>(
                                 _ => skip_value(r)?,
                             }
                         }
-                        _ => return Err(SiteError::JsonParse),
+                        Event::StartMap | Event::StartList | Event::EndList | Event::Null
+                        | Event::Bool(_) | Event::Int(_) | Event::Float(_) | Event::Text(_) => {
+                            return Err(SiteError::JsonParse);
+                        }
                     }
                 }
                 out.try_push(Link { href, tip, note }).map_err(|e| SiteError::Alloc(e.why))?;
             }
-            _ => return Err(SiteError::JsonParse),
+            Event::EndMap | Event::Key(_) | Event::StartList | Event::Null
+            | Event::Bool(_) | Event::Int(_) | Event::Float(_) | Event::Text(_) => {
+                return Err(SiteError::JsonParse);
+            }
         }
     }
     Ok(())
@@ -1088,20 +1234,29 @@ fn parse_tips<A: Allocator + Copy>(
                                                                 _ => skip_value(r)?,
                                                             }
                                                         }
-                                                        _ => return Err(SiteError::JsonParse),
+                                                        Event::StartMap | Event::StartList | Event::EndList | Event::Null
+                                                        | Event::Bool(_) | Event::Int(_) | Event::Float(_) | Event::Text(_) => {
+                                                            return Err(SiteError::JsonParse);
+                                                        }
                                                     }
                                                 }
                                                 rows.try_push(TipRow { says, does })
                                                     .map_err(|e| SiteError::Alloc(e.why))?;
                                             }
-                                            _ => return Err(SiteError::JsonParse),
+                                            Event::EndMap | Event::Key(_) | Event::StartList | Event::Null
+                                            | Event::Bool(_) | Event::Int(_) | Event::Float(_) | Event::Text(_) => {
+                                                return Err(SiteError::JsonParse);
+                                            }
                                         }
                                     }
                                 }
                                 _ => skip_value(r)?,
                             }
                         }
-                        _ => return Err(SiteError::JsonParse),
+                        Event::StartMap | Event::StartList | Event::EndList | Event::Null
+                        | Event::Bool(_) | Event::Int(_) | Event::Float(_) | Event::Text(_) => {
+                            return Err(SiteError::JsonParse);
+                        }
                     }
                 }
                 let kind = if kind_s.as_str() == "rows" {
@@ -1111,7 +1266,10 @@ fn parse_tips<A: Allocator + Copy>(
                 };
                 out.try_push(TipEntry { key: entry_key, kind }).map_err(|e| SiteError::Alloc(e.why))?;
             }
-            _ => return Err(SiteError::JsonParse),
+            Event::StartMap | Event::StartList | Event::EndList | Event::Null
+            | Event::Bool(_) | Event::Int(_) | Event::Float(_) | Event::Text(_) => {
+                return Err(SiteError::JsonParse);
+            }
         }
     }
     Ok(())
@@ -1145,14 +1303,20 @@ fn parse_scramble<A: Allocator + Copy>(
                                     dst.try_push(u).map_err(|e| SiteError::Alloc(e.why))?;
                                 }
                             }
-                            _ => return Err(SiteError::JsonParse),
+                            Event::StartMap | Event::EndMap | Event::Key(_) | Event::StartList
+                            | Event::Null | Event::Bool(_) | Event::Float(_) | Event::Text(_) => {
+                                return Err(SiteError::JsonParse);
+                            }
                         }
                     }
                 } else {
                     skip_value(r)?;
                 }
             }
-            _ => return Err(SiteError::JsonParse),
+            Event::StartMap | Event::StartList | Event::EndList | Event::Null
+            | Event::Bool(_) | Event::Int(_) | Event::Float(_) | Event::Text(_) => {
+                return Err(SiteError::JsonParse);
+            }
         }
     }
     Ok(())

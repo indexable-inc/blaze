@@ -92,6 +92,7 @@ fn parses_html_tables_lists_code_and_skips_scripts_styles() {
   <ul><li>One</li><li>Two <kbd>Cmd+H</kbd></li></ul>
   <table>
     <thead><tr><th>Crate</th><th align="right">Time</th></tr></thead>
+    <template><tr><td>hidden row</td></tr></template>
     <tbody><tr><td><code>blaze</code></td><td align="right"><strong>20 ms</strong></td></tr></tbody>
   </table>
   <pre><code class="language-rust">fn main() {}</code></pre>
@@ -127,8 +128,12 @@ fn bounded_rendering_releases_nested_owners() {
         "<table><tr><th>head</th></tr><tr><td><a href='y'>cell</a></td></tr></table>",
         "<p>tail<img src='pic'></p><pre>\ncode\n</pre>",
     );
-    for max_nodes in [1, 3, HtmlLimits::SHIPPED.max_nodes] {
+    for max_nodes in [0, 1, 3, HtmlLimits::SHIPPED.max_nodes] {
         let limits = HtmlLimits { max_nodes, ..HtmlLimits::SHIPPED };
+        let doc = with alloc = a { parse_html(html, limits) };
+        let node_count = doc.nodes.len();
+        doc.drop_with(a);
+        assert!(node_count <= max_nodes);
         for max_blocks in [0, 1, 2, 3, 64] {
             let blocks = with alloc = a { render_html(html, ColorScheme::Dark, limits, max_blocks) };
             let len = blocks.len();
@@ -137,6 +142,12 @@ fn bounded_rendering_releases_nested_owners() {
             counting.assert_empty();
         }
     }
+    let limits = HtmlLimits { max_depth: 1, ..HtmlLimits::SHIPPED };
+    let doc = with alloc = a { parse_html("<p>visible<script src='x'>hidden</script>", limits) };
+    let result = (doc.truncated, doc.nodes.len());
+    doc.drop_with(a);
+    assert_eq!(result, (true, 3));
+    counting.assert_empty();
 }
 
 #[test]
@@ -170,7 +181,7 @@ fn sim_fuzz_never_panics_and_respects_bounds() {
         ];
         let count = usize::try_from(t.int_in(1..=48, "count")).unwrap_or(1);
         for _ in 0..count {
-            let idx = usize::try_from(t.below(tokens.len() as u64, "tok")).unwrap_or(0);
+            let idx = usize::try_from(t.below(u64::try_from(tokens.len()).expect("token count fits u64"), "tok")).unwrap_or(0);
             if let Some(piece) = tokens.get(idx) {
                 with alloc = a { s.push_str(piece); }
             }

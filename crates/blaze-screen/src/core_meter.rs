@@ -493,10 +493,10 @@ pub fn write_core_meter(
             }
             Ok(())
         };
-        if source == CoreSampleSource::OsCpu
-            && let Some(wpct) = util.worker_aggregate_pct()
-        {
-            chip("workers", wpct)?;
+        if source == CoreSampleSource::OsCpu {
+            if let Some(wpct) = util.worker_aggregate_pct() {
+                chip("workers", wpct)?;
+            }
         }
         chip("peak", peak)?;
     }

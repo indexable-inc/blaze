@@ -392,7 +392,7 @@ pub fn median_sorted(sorted: &[f64]) -> f64 {
     if n % 2 == 1 {
         sorted[mid]
     } else {
-        0.5 * (sorted[mid - 1] + sorted[mid])
+        sorted[mid - 1].midpoint(sorted[mid])
     }
 }
 
@@ -414,5 +414,17 @@ pub fn quantile_sorted(sorted: &[f64], p: f64) -> f64 {
     };
     let hi = (lo + 1).min(n - 1);
     let frac = pos - usize_to_f64(lo);
-    sorted[lo] + frac * (sorted[hi] - sorted[lo])
+    // At an exact rank the adjacent value has zero weight, even if infinite.
+    if frac == 0.0 {
+        return sorted[lo];
+    }
+    if frac == 0.5 {
+        return sorted[lo].midpoint(sorted[hi]);
+    }
+    let span = sorted[hi] - sorted[lo];
+    if !span.is_finite() {
+        (1.0 - frac) * sorted[lo] + frac * sorted[hi]
+    } else {
+        sorted[lo] + frac * span
+    }
 }

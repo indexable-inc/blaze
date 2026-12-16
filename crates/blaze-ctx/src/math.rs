@@ -92,12 +92,22 @@ pub(crate) fn round3(x: f64) -> f64 {
     if !x.is_finite() {
         return 0.0;
     }
+    // At 2^43 the spacing between adjacent doubles exceeds 0.001.
+    // Preserve large finite scores instead of saturating the scaled i64.
+    if x.abs() >= (1u64 << 43) as f64 {
+        return x;
+    }
     let scaled = x * 1000.0;
-    #[expect(clippy::cast_possible_truncation, reason = "scores are small bounded floats")]
-    let rounded = if scaled >= 0.0 {
-        (scaled + 0.5) as i64
+    #[expect(clippy::cast_possible_truncation, reason = "the scaled magnitude is below 2^53")]
+    let whole = (scaled as i64) as f64;
+    // Adding 0.5 directly would move odd integers above 2^52 to their even neighbor.
+    let fraction = scaled - whole;
+    let rounded = if fraction >= 0.5 {
+        whole + 1.0
+    } else if fraction <= -0.5 {
+        whole - 1.0
     } else {
-        (scaled - 0.5) as i64
+        whole
     };
-    (rounded as f64) / 1000.0
+    rounded / 1000.0
 }

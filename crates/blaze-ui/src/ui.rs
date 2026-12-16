@@ -5,7 +5,7 @@
 use core::alloc::Allocator;
 
 use blaze_ecs::{ChildOf, Entity, IsA, Memo, ReactiveGraph, ReadCx, Signal, World};
-use blaze_own::{Box as OwnBox, String as OwnString, Vec as OwnVec};
+use blaze_own::{BTreeSet, Box as OwnBox, String as OwnString, Vec as OwnVec};
 
 use crate::components::{
     ActionTag, BadgeTone, CanvasBatch, ChildOrder, ComputedRect, Focusable, FrameStats,
@@ -60,8 +60,9 @@ pub struct UiContext<A: Allocator + Copy + 'static> {
     pub draw: DrawList<A>,
     scratch_draw: OwnBox<DrawList<A>, A>,
     bindings: OwnVec<ReactiveBinding<A>, A>,
-    dirty_layout_roots: OwnVec<Entity, A>,
-    dirty_paint: OwnVec<Entity, A>,
+    // A single style change can dirty every widget. Deduplicate without scanning all prior marks.
+    dirty_layout_roots: BTreeSet<Entity, A>,
+    dirty_paint: BTreeSet<Entity, A>,
     full_layout_dirty: bool,
     full_extract_dirty: bool,
     extract_epoch: u64,
@@ -101,8 +102,8 @@ impl<A: Allocator + Copy + 'static> UiContext<A> {
             draw: DrawList::new_in(alloc),
             scratch_draw,
             bindings: OwnVec::new_in(alloc),
-            dirty_layout_roots: OwnVec::new_in(alloc),
-            dirty_paint: OwnVec::new_in(alloc),
+            dirty_layout_roots: BTreeSet::new_in(alloc),
+            dirty_paint: BTreeSet::new_in(alloc),
             full_layout_dirty: true,
             full_extract_dirty: true,
             extract_epoch: 0,
@@ -127,9 +128,7 @@ impl<A: Allocator + Copy + 'static> UiContext<A> {
 
     /// Mark a single entity's visuals dirty (`0` layout nodes will run — patches GPU slab in-place!).
     pub fn mark_paint_dirty(&mut self, entity: Entity) -> Result<(), UiError> {
-        if !self.dirty_paint.iter().any(|&e| e == entity) {
-            self.dirty_paint.try_push(entity).map_err(|r| UiError::Alloc(r.why))?;
-        }
+        self.dirty_paint.try_insert(entity).map_err(|r| UiError::Alloc(r.why))?;
         Ok(())
     }
 
@@ -137,9 +136,9 @@ impl<A: Allocator + Copy + 'static> UiContext<A> {
     /// boundary (`Sizing::Fixed`, `clip`, `scrollable`, or pane root)!
     pub fn mark_layout_dirty(&mut self, entity: Entity) -> Result<(), UiError> {
         let mut cur = entity;
-        let mut steps = 0usize;
-        while steps < 64 {
-            steps += 1;
+        let mut remaining = self.world.live_count();
+        loop {
+            remaining = remaining.checked_sub(1).ok_or(UiError::CapacityExceeded)?;
             let style = self
                 .world
                 .get_inherited::<LayoutStyle>(cur)?
@@ -156,8 +155,8 @@ impl<A: Allocator + Copy + 'static> UiContext<A> {
         if cur == self.root {
             self.full_layout_dirty = true;
             self.full_extract_dirty = true;
-        } else if !self.dirty_layout_roots.iter().any(|&e| e == cur) {
-            self.dirty_layout_roots.try_push(cur).map_err(|r| UiError::Alloc(r.why))?;
+        } else {
+            self.dirty_layout_roots.try_insert(cur).map_err(|r| UiError::Alloc(r.why))?;
         }
         Ok(())
     }
@@ -670,7 +669,6 @@ impl<A: Allocator + Copy + 'static> UiContext<A> {
     }
 
     /// Spawn an interactive drag-to-scrub numeric slider.
-    #[allow(clippy::too_many_arguments)]
     pub fn spawn_slider(
         &mut self,
         parent: Entity,
@@ -715,7 +713,6 @@ impl<A: Allocator + Copy + 'static> UiContext<A> {
     }
 
     /// Spawn a selectable tree-view row inheriting `Style::Row` via `IsA`.
-    #[allow(clippy::too_many_arguments)]
     pub fn spawn_tree_row(
         &mut self,
         parent: Entity,
@@ -790,14 +787,8 @@ impl<A: Allocator + Copy + 'static> UiContext<A> {
             &mut self.dock,
             ev,
         )?;
-        let mut idx = 0usize;
-        while idx < self.input.dirty_paint.len() {
-            if let Some(&e) = self.input.dirty_paint.get(idx) {
-                if !self.dirty_paint.as_slice().contains(&e) {
-                    self.dirty_paint.try_push(e).map_err(|r| UiError::Alloc(r.why))?;
-                }
-            }
-            idx += 1;
+        for &e in self.input.dirty_paint.as_slice() {
+            self.dirty_paint.try_insert(e).map_err(|r| UiError::Alloc(r.why))?;
         }
         self.input.dirty_paint.clear();
         if self.input.dirty_layout {
@@ -884,10 +875,8 @@ impl<A: Allocator + Copy + 'static> UiContext<A> {
             if !self.dirty_layout_roots.is_empty() {
                 let mut saved_paint = OwnVec::new_in(self.alloc);
                 core::mem::swap(&mut saved_paint, &mut self.layout.paint_order);
-                let mut roots = OwnVec::new_in(self.alloc);
-                core::mem::swap(&mut roots, &mut self.dirty_layout_roots);
-
-                for &boundary in roots.as_slice() {
+                let uploaded_clips = self.draw.clips.len();
+                for &boundary in self.dirty_layout_roots.iter() {
                     if !self.world.is_alive(boundary) {
                         continue;
                     }
@@ -896,6 +885,9 @@ impl<A: Allocator + Copy + 'static> UiContext<A> {
                         self.full_extract_dirty = true;
                         break;
                     };
+                    // A failed pass may already have appended clips. Keep the rebuild
+                    // pending until the localized pass is known to be patchable.
+                    self.full_layout_dirty = true;
                     let n = self.layout.compute_with_clip(
                         &mut self.world,
                         boundary,
@@ -903,23 +895,29 @@ impl<A: Allocator + Copy + 'static> UiContext<A> {
                         cr.clip_id,
                         &mut self.draw,
                     )?;
+                    // Incremental patches upload only instances. Rebuild before any instance
+                    // can reference an appended clip, reclaiming obsolete clips as well.
+                    if self.draw.clips.len() != uploaded_clips {
+                        self.full_extract_dirty = true;
+                        break;
+                    }
                     layout_visited = layout_visited.saturating_add(n);
                     for &e in self.layout.paint_order.as_slice() {
-                        if !self.dirty_paint.iter().any(|&d| d == e) {
-                            self.dirty_paint.try_push(e).map_err(|r| UiError::Alloc(r.why))?;
-                        }
+                        self.dirty_paint.try_insert(e).map_err(|r| UiError::Alloc(r.why))?;
                     }
+                    self.full_layout_dirty = false;
                 }
                 self.layout.paint_order = saved_paint;
+                self.dirty_layout_roots.clear();
             }
 
             if !self.full_layout_dirty && !self.full_extract_dirty {
                 let mut paint_visited: u32 = 0;
                 let mut overflowed = false;
-                let mut pending = OwnVec::new_in(self.alloc);
-                core::mem::swap(&mut pending, &mut self.dirty_paint);
-
-                for &ent in pending.as_slice() {
+                // A failed patch can leave CPU instances ahead of the GPU. A retry must
+                // upload the full frame because those instances now compare equal.
+                self.full_extract_dirty = true;
+                for &ent in self.dirty_paint.iter() {
                     let ok = patch_entity_gpu(
                         &mut self.world,
                         ent,
@@ -937,6 +935,8 @@ impl<A: Allocator + Copy + 'static> UiContext<A> {
                 }
 
                 if !overflowed {
+                    self.full_extract_dirty = false;
+                    self.dirty_paint.clear();
                     let r_p = u32::try_from(
                         self.draw.rect_patches.len().saturating_add(self.draw.ov_rect_patches.len()),
                     )
@@ -957,7 +957,6 @@ impl<A: Allocator + Copy + 'static> UiContext<A> {
                     };
                     return Ok(());
                 }
-                self.full_extract_dirty = true;
             }
         }
 

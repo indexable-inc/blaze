@@ -25,6 +25,7 @@ pub struct InlineStyle {
 pub struct RenderSpan {
     pub text: String,
     pub style: InlineStyle,
+    /// Owned per span. `javascript:` targets and URLs over 8 KiB remain in the DOM only.
     pub href: Option<String>,
 }
 
@@ -307,16 +308,16 @@ pub fn render_document(
                                 max_blocks,
                             );
                             let align = doc.element_align(id).unwrap_or(cur_align);
-                            if blocks.len() < max_blocks
-                                && let Some(choice) = doc.resolve_picture(id, scheme)
-                            {
-                                blocks.push(RenderBlock::Image {
-                                    src: choice.src,
-                                    alt: choice.alt,
-                                    width: choice.width,
-                                    height: choice.height,
-                                    align,
-                                });
+                            if blocks.len() < max_blocks {
+                                if let Some(choice) = doc.resolve_picture(id, scheme) {
+                                    blocks.push(RenderBlock::Image {
+                                        src: choice.src,
+                                        alt: choice.alt,
+                                        width: choice.width,
+                                        height: choice.height,
+                                        align,
+                                    });
+                                }
                             }
                             continue;
                         }
@@ -332,16 +333,16 @@ pub fn render_document(
                                 max_blocks,
                             );
                             let align = doc.element_align(id).unwrap_or(cur_align);
-                            if blocks.len() < max_blocks
-                                && let Some(choice) = doc.resolve_img(id)
-                            {
-                                blocks.push(RenderBlock::Image {
-                                    src: choice.src,
-                                    alt: choice.alt,
-                                    width: choice.width,
-                                    height: choice.height,
-                                    align,
-                                });
+                            if blocks.len() < max_blocks {
+                                if let Some(choice) = doc.resolve_img(id) {
+                                    blocks.push(RenderBlock::Image {
+                                        src: choice.src,
+                                        alt: choice.alt,
+                                        width: choice.width,
+                                        height: choice.height,
+                                        align,
+                                    });
+                                }
                             }
                             continue;
                         }
@@ -373,10 +374,10 @@ pub fn render_document(
                                 cur_align,
                                 max_blocks,
                             );
-                            if blocks.len() < max_blocks
-                                && let Some(tbl) = collect_table(doc, id)
-                            {
-                                blocks.push(RenderBlock::Table(tbl));
+                            if blocks.len() < max_blocks {
+                                if let Some(tbl) = collect_table(doc, id) {
+                                    blocks.push(RenderBlock::Table(tbl));
+                                }
                             }
                             continue;
                         }
@@ -542,7 +543,15 @@ pub fn render_document(
                                         had_href = true;
                                     }
                                 }
-                                _ => {}
+                                Tag::Html | Tag::Head | Tag::Title | Tag::Meta | Tag::Link | Tag::Style
+                                | Tag::Script | Tag::Noscript | Tag::Template | Tag::Body | Tag::Nav
+                                | Tag::Aside | Tag::Summary | Tag::Pre | Tag::Hr | Tag::Br | Tag::H1
+                                | Tag::H2 | Tag::H3 | Tag::H4 | Tag::H5 | Tag::H6 | Tag::Dd
+                                | Tag::Table | Tag::Thead | Tag::Tbody | Tag::Tfoot | Tag::Tr | Tag::Th
+                                | Tag::Td | Tag::Caption | Tag::Picture | Tag::Source | Tag::Img
+                                | Tag::Svg | Tag::Small | Tag::Sub | Tag::Sup | Tag::Span | Tag::Abbr
+                                | Tag::Time | Tag::Q | Tag::Area | Tag::Base | Tag::Col | Tag::Embed
+                                | Tag::Input | Tag::Param | Tag::Track | Tag::Wbr | Tag::Unknown => {}
                             }
                         }
 
@@ -657,13 +666,13 @@ fn trim_span_edges(spans: &mut Vec<RenderSpan>) using alloc: Alloc<'_> {
             spans.pop().drop_with(alloc);
         }
     }
-    if let Some(first) = spans.get_mut_at(0)
-        && !first.style.code && !first.style.kbd
-    {
-        let rest = first.text.as_str().trim_start();
-        if rest.len() < first.text.len() {
-            let shifted = String::from_str(rest);
-            blaze_own::replace_linear(&mut first.text, shifted).drop_with(alloc);
+    if let Some(first) = spans.get_mut_at(0) {
+        if !first.style.code && !first.style.kbd {
+            let rest = first.text.as_str().trim_start();
+            if rest.len() < first.text.len() {
+                let shifted = String::from_str(rest);
+                blaze_own::replace_linear(&mut first.text, shifted).drop_with(alloc);
+            }
         }
     }
     // Trim trailing spaces from last span (if not code/kbd).
@@ -688,10 +697,8 @@ fn push_children_rev<T>(
     frame: impl Fn(NodeId) -> T,
 ) using alloc: Alloc<'_> {
     let start = work.len();
-    let mut cur = doc.node(parent).and_then(|n| n.first_child);
-    while let Some(cid) = cur {
+    for (cid, _) in doc.children(parent) {
         work.push(frame(cid));
-        cur = doc.node(cid).and_then(|n| n.next_sibling);
     }
     if let Some(children) = work.as_mut_slice().get_mut(start..) {
         children.reverse();
@@ -704,6 +711,16 @@ fn append_collapsed_text(
     style: InlineStyle,
     href: Option<&str>,
 ) using alloc: Alloc<'_> {
+    // A single ancestor's URL can otherwise be compared and cloned for every styled run.
+    let href = href.filter(|url| {
+        // Entity decoding has already run. Ignore leading C0/space and embedded URL tabs/newlines.
+        url.len() <= 8 * 1024 && !url.bytes()
+            .skip_while(|b| *b <= b' ')
+            .filter(|b| !matches!(*b, b'\t' | b'\n' | b'\r'))
+            .take(b"javascript:".len())
+            .map(|b| b.to_ascii_lowercase())
+            .eq(b"javascript:".iter().copied())
+    });
     let mut buf = String::with_capacity(raw.len());
     let mut prev_ws = spans
         .last()
@@ -729,13 +746,12 @@ fn append_collapsed_text(
         buf.drop_with(alloc);
         return;
     }
-    if let Some(last) = spans.get_mut_at(spans.len().saturating_sub(1))
-        && last.style == style
-        && last.href.as_deref() == href
-    {
-        last.text.push_str(buf.as_str());
-        buf.drop_with(alloc);
-        return;
+    if let Some(last) = spans.get_mut_at(spans.len().saturating_sub(1)) {
+        if last.style == style && last.href.as_deref() == href {
+            last.text.push_str(buf.as_str());
+            buf.drop_with(alloc);
+            return;
+        }
     }
     spans.push(RenderSpan {
         text: buf,
@@ -757,10 +773,11 @@ fn collect_pre_code(doc: &Document, pre_id: NodeId) -> (String, String) using al
         match &node.kind {
             NodeKind::Text(t) => code.push_str(t.as_str()),
             NodeKind::Element { tag, .. } => {
-                if *tag == Tag::Code && lang.is_empty()
-                    && let Some(cls) = doc.attr(nid, "class")
-                {
-                    for word in cls.split_whitespace() {
+                if tag.is_non_visual() {
+                    continue;
+                }
+                if *tag == Tag::Code && lang.is_empty() {
+                    for word in doc.attr(nid, "class").unwrap_or("").split_whitespace() {
                         if let Some(rest) = word
                             .strip_prefix("language-")
                             .or_else(|| word.strip_prefix("lang-"))
@@ -772,7 +789,7 @@ fn collect_pre_code(doc: &Document, pre_id: NodeId) -> (String, String) using al
                 }
                 push_children_rev(doc, nid, &mut stack, |cid| cid);
             }
-            _ => {}
+            NodeKind::Document | NodeKind::Comment => {}
         }
     }
     stack.drop_with(alloc);
@@ -835,12 +852,23 @@ fn collect_inline_spans(doc: &Document, root: NodeId) -> Vec<RenderSpan> using a
                         append_collapsed_text(&mut spans, " ", style, None);
                         continue;
                     }
-                    _ => {}
+                    Tag::Html | Tag::Head | Tag::Title | Tag::Meta | Tag::Link | Tag::Style
+                    | Tag::Script | Tag::Noscript | Tag::Template | Tag::Body | Tag::Main
+                    | Tag::Article | Tag::Section | Tag::Header | Tag::Footer | Tag::Nav
+                    | Tag::Aside | Tag::Div | Tag::P | Tag::Center | Tag::Figure
+                    | Tag::Figcaption | Tag::Details | Tag::Summary | Tag::Blockquote
+                    | Tag::Pre | Tag::Hr | Tag::H1 | Tag::H2 | Tag::H3 | Tag::H4 | Tag::H5
+                    | Tag::H6 | Tag::Ul | Tag::Ol | Tag::Li | Tag::Dl | Tag::Dt | Tag::Dd
+                    | Tag::Table | Tag::Thead | Tag::Tbody | Tag::Tfoot | Tag::Tr | Tag::Th
+                    | Tag::Td | Tag::Caption | Tag::Picture | Tag::Source | Tag::Img
+                    | Tag::Svg | Tag::Small | Tag::Sub | Tag::Sup | Tag::Span | Tag::Abbr
+                    | Tag::Time | Tag::Q | Tag::Area | Tag::Base | Tag::Col | Tag::Embed
+                    | Tag::Input | Tag::Param | Tag::Track | Tag::Wbr | Tag::Unknown => {}
                 }
                 stack.push((nid, false, saved, pushed_href));
                 push_children_rev(doc, nid, &mut stack, |cid| (cid, true, style, false));
             }
-            _ => {}
+            NodeKind::Document | NodeKind::Comment => {}
         }
     }
     stack.drop_with(alloc);
@@ -862,15 +890,15 @@ fn collect_table(doc: &Document, table_id: NodeId) -> Option<RenderTable> using 
         let Some(node) = doc.node(nid) else {
             continue;
         };
-        if nid != table_id
-            && let NodeKind::Element { tag, .. } = node.kind
-        {
-            if tag == Tag::Tr {
-                tr_ids.push(nid);
-                continue;
-            }
-            if tag == Tag::Table {
-                continue; // Do not descend into nested tables.
+        if nid != table_id {
+            if let NodeKind::Element { tag, .. } = node.kind {
+                if tag == Tag::Tr {
+                    tr_ids.push(nid);
+                    continue;
+                }
+                if tag == Tag::Table || tag.is_non_visual() {
+                    continue; // Nested tables and hidden subtrees do not contribute rows.
+                }
             }
         }
         push_children_rev(doc, nid, &mut stack, |cid| cid);
@@ -887,11 +915,7 @@ fn collect_table(doc: &Document, table_id: NodeId) -> Option<RenderTable> using 
         let mut cell_aligns: Vec<TextAlign> = Vec::new();
         let mut saw_th = false;
 
-        let mut c = doc.node(tr_id).and_then(|n| n.first_child);
-        while let Some(cid) = c {
-            let Some(cell_node) = doc.node(cid) else {
-                break;
-            };
+        for (cid, cell_node) in doc.children(tr_id) {
             if let NodeKind::Element { tag: Tag::Th | Tag::Td, .. } = cell_node.kind {
                 if matches!(cell_node.kind, NodeKind::Element { tag: Tag::Th, .. }) {
                     saw_th = true;
@@ -899,7 +923,6 @@ fn collect_table(doc: &Document, table_id: NodeId) -> Option<RenderTable> using 
                 cells.push(collect_inline_spans(doc, cid));
                 cell_aligns.push(doc.element_align(cid).unwrap_or(TextAlign::Left));
             }
-            c = cell_node.next_sibling;
         }
         if cells.is_empty() {
             cells.drop_with_fn(alloc, |cell| cell.drop_with_alloc_elems(alloc));

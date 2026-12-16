@@ -258,7 +258,7 @@ impl SliderState {
     #[inline]
     pub fn normalized(self) -> f32 {
         let span = self.max - self.min;
-        if span <= 1e-6 {
+        if !span.is_finite() || span <= 1e-6 || !self.value.is_finite() {
             0.0
         } else {
             ((self.value - self.min) / span).clamp(0.0, 1.0)
@@ -267,13 +267,23 @@ impl SliderState {
 
     #[inline]
     pub fn set_normalized(&mut self, t: f32) -> bool {
+        let span = self.max - self.min;
+        if !span.is_finite() || span < 0.0 || !t.is_finite() || !self.step.is_finite() {
+            return false;
+        }
         let clamped = t.clamp(0.0, 1.0);
-        let mut v = self.min + (self.max - self.min) * clamped;
+        let mut v = self.min + span * clamped;
         if self.step > 0.0 {
             let steps = gpu::math::round((v - self.min) / self.step);
+            if !steps.is_finite() {
+                return false;
+            }
             v = (self.min + steps * self.step).clamp(self.min, self.max);
         }
-        let changed = (v - self.value).abs() > 1e-5;
+        if !v.is_finite() {
+            return false;
+        }
+        let changed = !self.value.is_finite() || (v - self.value).abs() > 1e-5;
         self.value = v;
         changed
     }

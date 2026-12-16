@@ -156,6 +156,7 @@ impl<A: Allocator + Copy + 'static> DockWorkspace<A> {
     }
 
     /// Spawn a `DockSplit` combining `first` and `second` with orientation `dir` and split `ratio`.
+    /// Ratios are clamped to 12–88%. A NaN ratio divides the available space equally.
     pub fn spawn_split(
         &mut self,
         world: &mut World<A>,
@@ -165,9 +166,12 @@ impl<A: Allocator + Copy + 'static> DockWorkspace<A> {
         first: Entity,
         second: Entity,
     ) -> Result<Entity, UiError> {
+        if first == second {
+            return Err(UiError::InvalidEntity(first));
+        }
         let split = self.spawn_unique(world, name)?;
         world.set_copy(split, WidgetKind::DockSplit)?;
-        world.set_copy(split, DockSplit { dir, ratio: ratio.clamp(0.12, 0.88), first, second })?;
+        world.set_copy(split, DockSplit { dir, ratio: split_ratio(ratio), first, second })?;
         world.relate::<ChildOf>(first, split)?;
         world.relate::<ChildOf>(second, split)?;
         Ok(split)
@@ -183,7 +187,8 @@ impl<A: Allocator + Copy + 'static> DockWorkspace<A> {
                 pairs.try_push((ord, e)).map_err(|r| UiError::Alloc(r.why))?;
             }
         }
-        sort_pairs(pairs.as_mut_slice());
+        // children_of returns entity order, so this preserves ties on ChildOrder.
+        pairs.as_mut_slice().sort_unstable();
         let mut out = OwnVec::new_in(world.alloc());
         for &(_, e) in pairs.as_slice() {
             out.try_push(e).map_err(|r| UiError::Alloc(r.why))?;
@@ -267,7 +272,17 @@ impl<A: Allocator + Copy + 'static> DockWorkspace<A> {
 
         while let Some((node, r)) = stack.pop() {
             if let Some(split) = world.get::<DockSplit>(node)?.copied() {
-                let ratio = split.ratio.clamp(0.12, 0.88);
+                // DockSplit links are independently writable. Distinct siblings and a
+                // single matching parent prevent shared subtrees and non-root cycles.
+                if split.first == split.second
+                    || split.first == root
+                    || split.second == root
+                    || world.parent_of(split.first)? != Some(node)
+                    || world.parent_of(split.second)? != Some(node)
+                {
+                    return Err(UiError::InvalidEntity(node));
+                }
+                let ratio = split_ratio(split.ratio);
                 let (ra, rb, srect) = match split.dir {
                     SplitDir::Horizontal => {
                         let avail = (r.w - DOCK_SPLIT_GAP).max(0.0);
@@ -342,7 +357,9 @@ impl<A: Allocator + Copy + 'static> DockWorkspace<A> {
         }
         .clamp(0.14, 0.86);
 
-        if (new_ratio - split.ratio).abs() > 0.001 {
+        if new_ratio.is_finite()
+            && (!split.ratio.is_finite() || (new_ratio - split.ratio).abs() > 0.001)
+        {
             split.ratio = new_ratio;
             world.set_copy(split_ent, split)?;
             return Ok(true);
@@ -499,21 +516,7 @@ impl<A: Allocator + Copy + 'static> DockWorkspace<A> {
     }
 }
 
-fn sort_pairs(items: &mut [(u32, Entity)]) {
-    let mut i = 1usize;
-    while i < items.len() {
-        let mut j = i;
-        while j > 0 {
-            let (a, b) = match (items.get(j - 1), items.get(j)) {
-                (Some(x), Some(y)) => (x.0, y.0),
-                _ => break,
-            };
-            if a <= b {
-                break;
-            }
-            items.swap(j - 1, j);
-            j -= 1;
-        }
-        i += 1;
-    }
+fn split_ratio(ratio: f32) -> f32 {
+    // A NaN survives clamp and makes both panes unreachable, including the divider.
+    if ratio.is_nan() { 0.5 } else { ratio.clamp(0.12, 0.88) }
 }
