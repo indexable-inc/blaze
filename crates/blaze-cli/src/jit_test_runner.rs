@@ -245,6 +245,9 @@ fn classify_sfi_error(error: SfiVerifyError) -> SfiTrapKind {
         | SfiVerifyError::UnknownInstruction { index, word }
         | SfiVerifyError::ForbiddenIndirectTransfer { index, word }
         | SfiVerifyError::UnverifiedHostcallTrampoline { index, word }
+        | SfiVerifyError::HostcallSlotOutOfBounds { index, word, .. }
+        | SfiVerifyError::InvalidSpUpdate { index, word }
+        | SfiVerifyError::FrameTooLarge { index, word }
         | SfiVerifyError::PinnedAbiRegModified { index, word, .. }
         | SfiVerifyError::BranchOutOfBounds { index, word, .. }
         | SfiVerifyError::BranchIntoGuardInterior { index, word, .. }
@@ -256,6 +259,7 @@ fn classify_sfi_error(error: SfiVerifyError) -> SfiTrapKind {
             SfiTrapKind::ForbiddenInstruction { word_index: 0, word }
         }
         SfiVerifyError::DisallowedMemoryBase { index, word }
+        | SfiVerifyError::StackAccessOutOfBounds { index, word }
         | SfiVerifyError::UnprotectedTenantMemory { index, word, .. }
         | SfiVerifyError::InvalidUxtwExtension { index, word, .. } => {
             SfiTrapKind::UnmaskedMemoryAccess { word_index: index, word }

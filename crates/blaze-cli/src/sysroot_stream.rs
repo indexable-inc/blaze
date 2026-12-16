@@ -1649,8 +1649,10 @@ fn commit_verified_sysroot<D: Driver>(
     let read_error = |why| SysrootError::WalkStore { root, why };
     for seg in &summary.cached_segments {
         for &(key, tag) in &seg.records {
-            let held = lent.get(&key).map_err(read_error)?
-                .ok_or(SysrootError::WalkMissing { root, key })?;
+            let held = match lent.get(&key).map_err(read_error)? {
+                Some(held) => held,
+                None => return Err(SysrootError::WalkMissing { root, key }),
+            };
             if held.tag != tag {
                 return Err(SysrootError::GlobalShard("cached sysroot record tag changed"));
             }
@@ -3529,6 +3531,15 @@ mod tests {
         std::fs::remove_dir_all(&tmp_base).expect("remove test directory");
     }
 
+    #[track_caller]
+    fn expect_global_shard<T>(result: Result<T, SysrootError>, expected: &str) {
+        match result {
+            Err(SysrootError::GlobalShard(message)) => assert_eq!(message, expected),
+            Err(error) => panic!("unexpected sysroot error: {error}"),
+            Ok(_) => panic!("expected global shard error: {expected}"),
+        }
+    }
+
     #[test]
     fn closed_bundle_checks_pointer_names_and_targets_across_every_cache_split() {
         let code = CasKey(ContentId([1; 32]));
@@ -3544,43 +3555,43 @@ mod tests {
         let duplicate = [segment(code), segment(code)];
         for split in 0..=duplicate.len() {
             let (cached, fresh) = duplicate.split_at(split);
-            assert!(matches!(
+            expect_global_shard(
                 ClosedBundle::verify(cached, fresh, None),
-                Err(SysrootError::GlobalShard("duplicate sysroot code pointer"))
-            ));
+                "duplicate sysroot code pointer",
+            );
         }
         let mut collision = segment(code);
         collision.records.push((name, ReservedTag::Code.tag()));
-        assert!(matches!(
+        expect_global_shard(
             ClosedBundle::verify(&[], &[collision], None),
-            Err(SysrootError::GlobalShard("duplicate sysroot code pointer"))
-        ));
+            "duplicate sysroot code pointer",
+        );
         for target in [receipt, bundle, name, non_code] {
             let segments = [segment(target)];
             for split in 0..=segments.len() {
                 let (cached, fresh) = segments.split_at(split);
-                assert!(matches!(
+                expect_global_shard(
                     ClosedBundle::verify(cached, fresh, Some(bundle)),
-                    Err(SysrootError::GlobalShard("code pointer target is outside the sysroot bundle"))
-                ));
+                    "code pointer target is outside the sysroot bundle",
+                );
             }
         }
         for colliding in [receipt, bundle] {
             let mut rec_collision = segment(code);
             rec_collision.records.push((colliding, ReservedTag::Drive.tag()));
-            assert!(matches!(
+            expect_global_shard(
                 ClosedBundle::verify(&[], &[rec_collision], Some(bundle)),
-                Err(SysrootError::GlobalShard("sysroot receipt key collides with bundle record or pointer"))
-            ));
+                "sysroot receipt key collides with bundle record or pointer",
+            );
             let ptr_collision = SegmentMembers {
                 records: std::vec![(code, ReservedTag::Code.tag())],
                 pointers: std::vec![(colliding, code)],
                 receipt: Some(receipt),
             };
-            assert!(matches!(
+            expect_global_shard(
                 ClosedBundle::verify(&[], &[ptr_collision], Some(bundle)),
-                Err(SysrootError::GlobalShard("sysroot receipt key collides with bundle record or pointer"))
-            ));
+                "sysroot receipt key collides with bundle record or pointer",
+            );
         }
         let closed = ClosedBundle::verify(&[segment(code)], &[], Some(bundle)).expect("closed");
         assert_eq!(closed.pin_count(), 5);
@@ -3676,10 +3687,10 @@ mod tests {
             let pending = lent.has_pending_roots();
             let puts = lent.counts().puts;
             let commits = lent.counts().commits;
-            assert!(matches!(
+            expect_global_shard(
                 pull(lent, segments, cached),
-                Err(SysrootError::GlobalShard("code pointer target is outside the sysroot bundle"))
-            ));
+                "code pointer target is outside the sysroot bundle",
+            );
             assert_eq!(lent.generation(), generation);
             assert_eq!(lent.roots(), roots);
             assert_eq!(lent.has_pending_roots(), pending);

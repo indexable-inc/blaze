@@ -561,7 +561,14 @@ impl<A: Allocator> FactView<'_, A> {
             if w == width { query(cond, c) } else { None }
         };
         let found = match self {
-            Self::Slice(s) => s.iter().copied().find_map(&mut visit),
+            Self::Slice(s) => {
+                for &f in s {
+                    if let Some(hit) = visit(f) {
+                        return Some(hit);
+                    }
+                }
+                None
+            }
             Self::Indexed(t) => {
                 let head = *t.const_head.get(to_idx(val))?;
                 t.visit_links(head, &t.const_links, &mut visit)
@@ -1364,21 +1371,43 @@ impl<A: Allocator> FactView<'_, A> {
         })
     }
 
-    fn for_each_incident<T>(self, v: u32, visit: impl FnMut(RelFact) -> Option<T>) -> Option<T> {
+    fn for_each_incident<T>(self, v: u32, mut visit: impl FnMut(RelFact) -> Option<T>) -> Option<T> {
         match self {
-            Self::Slice(s) => s.iter().copied().filter(|f| f.a == v || f.b == v).find_map(visit),
+            Self::Slice(s) => {
+                for &f in s {
+                    if f.a != v && f.b != v {
+                        continue;
+                    }
+                    if let Some(hit) = visit(f) {
+                        return Some(hit);
+                    }
+                }
+                None
+            }
             Self::Indexed(t) => t.visit_links(*t.head.get(to_idx(v))?, &t.links, visit),
         }
     }
 
     fn for_each_all<T>(self, mut visit: impl FnMut(RelFact) -> Option<T>) -> Option<T> {
         match self {
-            Self::Slice(s) => s.iter().copied().find_map(visit),
-            Self::Indexed(t) => t.facts.iter().copied().find_map(|f| {
-                #[cfg(test)]
-                t.work_ops.set(t.work_ops.get() + 1);
-                visit(f)
-            }),
+            Self::Slice(s) => {
+                for &f in s {
+                    if let Some(hit) = visit(f) {
+                        return Some(hit);
+                    }
+                }
+                None
+            }
+            Self::Indexed(t) => {
+                for &f in &t.facts {
+                    #[cfg(test)]
+                    t.work_ops.set(t.work_ops.get() + 1);
+                    if let Some(hit) = visit(f) {
+                        return Some(hit);
+                    }
+                }
+                None
+            }
         }
     }
 }

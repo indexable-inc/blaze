@@ -711,7 +711,8 @@ pub const SPECS: &[StageSpec] = &[
     },
 ];
 
-type Digest = [u8; 32];
+#[derive(Clone, Copy)]
+struct Digest([u8; 32]);
 type StageMap<'a, K, V> = blaze_own::BTreeMap<K, V, Bump<'a>>;
 
 /// Tokenize a logical assignment or header. Preserve quoted keys (especially
@@ -884,6 +885,31 @@ fn stage_components(path: &str) -> impl Iterator<Item = &str> {
     })
 }
 
+fn stage_components_cmp(a: &str, b: &str) -> core::cmp::Ordering {
+    use core::cmp::Ordering;
+    let mut a = stage_components(a);
+    let mut b = stage_components(b);
+    loop {
+        match (a.next(), b.next()) {
+            (Some(x), Some(y)) => {
+                if x < y {
+                    return Ordering::Less;
+                }
+                if x > y {
+                    return Ordering::Greater;
+                }
+            }
+            (Some(_), None) => return Ordering::Greater,
+            (None, Some(_)) => return Ordering::Less,
+            (None, None) => return Ordering::Equal,
+        }
+    }
+}
+
+fn stage_components_eq(a: &str, b: &str) -> bool {
+    stage_components_cmp(a, b) == core::cmp::Ordering::Equal
+}
+
 fn trim_dir(mut path: &str) -> &str {
     loop {
         path = path.trim_end_matches('/');
@@ -960,7 +986,7 @@ fn crate_digest<'a>(
         }
     }
     // PathBuf compares components: foo/bar sorts before foo.rs.
-    files.sort_unstable_by(|a, b| stage_components(a).cmp(stage_components(b)));
+    files.sort_unstable_by(|a, b| stage_components_cmp(a, b));
     files.dedup();
     for &file in files.iter() {
         if file.contains('\\') {
@@ -1000,7 +1026,7 @@ fn stage_crates<'a>(
             return Err(invalid_manifest("Cargo.toml", bump));
         }
         if indexed.insert(name, local)
-            .is_some_and(|other| stage_components(other).ne(stage_components(local)))
+            .is_some_and(|other| !stage_components_eq(other, local))
         {
             return Err(invalid_manifest("Cargo.toml", bump));
         }
@@ -1020,7 +1046,7 @@ fn stage_crates<'a>(
     let mut crates: StageMap<'a, &'a str, StageCrate<'a>> = StageMap::new_in(bump);
     while let Some((name, dir)) = pending.pop() {
         if let Some(previous) = crates.get(name) {
-            if stage_components(previous.dir).ne(stage_components(dir)) {
+            if !stage_components_eq(previous.dir, dir) {
                 return Err(invalid_manifest(joined(dir, "Cargo.toml", bump), bump));
             }
             continue;
@@ -1068,7 +1094,7 @@ pub fn compute_cli_stage_envs<'a>(
     vars.push(("BLAZE_STAGE_SCHEMA", "1"));
     for spec in SPECS {
         let mut hash = StageHasher::new();
-        hash.part(spec.domain_tag.as_bytes()).part(spec.name.as_bytes()).part(&manifest_digest);
+        hash.part(spec.domain_tag.as_bytes()).part(spec.name.as_bytes()).part(&manifest_digest.0);
         let mut closure: StageMap<'a, &'a str, Digest> = StageMap::new_in(bump);
         let mut pending: Vec<&'a str, Bump<'a>> = Vec::new_in(bump);
         pending.extend_from_slice(spec.root_crates);
@@ -1081,7 +1107,7 @@ pub fn compute_cli_stage_envs<'a>(
             }
         }
         for (&name, digest) in closure.iter() {
-            hash.part(b"crate").part(name.as_bytes()).part(digest);
+            hash.part(b"crate").part(name.as_bytes()).part(&digest.0);
         }
         for &file in spec.cli_driver_files {
             if !drivers.contains_key(file) {
@@ -1090,10 +1116,10 @@ pub fn compute_cli_stage_envs<'a>(
                 driver.part(b"blaze-cli driver source").part(&source);
                 drivers.insert(file, driver.finalize());
             }
-            hash.part(b"driver").part(file.as_bytes()).part(&drivers[file]);
+            hash.part(b"driver").part(file.as_bytes()).part(&drivers[file].0);
         }
         let mut hex = [0u8; 64];
-        let value = blaze_hex::encode_into(&hash.finalize(), &mut hex).expect("two digits per byte");
+        let value = blaze_hex::encode_into(&hash.finalize().0, &mut hex).expect("two digits per byte");
         vars.push((spec.env_var, bump.alloc_str(value)));
     }
     Ok(StageEnvTable { vars: vars.into_bump_slice() })
@@ -1225,7 +1251,7 @@ impl StageHasher {
             digest[base..base + 4].copy_from_slice(&bytes);
             lane += 1;
         }
-        digest
+        Digest(digest)
     }
 }
 
@@ -1236,7 +1262,7 @@ fn sha256_two_block_padding() {
     let mut hash = StageHasher::new();
     hash.push_bytes(b"abcdbcdecdefdefgefghfghighij");
     hash.push_bytes(b"hijkijkljklmklmnlmnomnopnopq");
-    assert_eq!(hash.finalize(), [
+    assert_eq!(hash.finalize().0, [
         0x24, 0x8d, 0x6a, 0x61, 0xd2, 0x06, 0x38, 0xb8,
         0xe5, 0xc0, 0x26, 0x93, 0x0c, 0x3e, 0x60, 0x39,
         0xa3, 0x3c, 0xe4, 0x59, 0x64, 0xff, 0x21, 0x67,

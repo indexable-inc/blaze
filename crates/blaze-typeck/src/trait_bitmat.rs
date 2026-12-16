@@ -333,7 +333,7 @@ mod tests {
         let c = fx.ty(PNode::Char);
         let param = fx.param(0);
         let owner = fx.strukt("Unit", 0, &[]);
-        let unit = fx.adt(owner, &[]);
+        let unit = Fx::adt(&mut fx, owner, &[]);
         let mut traits = [ItemKey(0); 9];
         for key in &mut traits {
             *key = fx.tr("Trait", 1, Default::default(), &[]);
@@ -441,7 +441,7 @@ mod tests {
         let mut keys = Vec::new_in(alloc);
         for _ in 0..96 {
             let item = fx.strukt("Leaf", 0, &[]);
-            let leaf = fx.adt(item, &[]);
+            let leaf = Fx::adt(&mut fx, item, &[]);
             let slice = fx.ty(PNode::Slice(leaf));
             let imp = fx.imp("slice", 0, slice, Some((tr, &[])), &[], Default::default());
             keys.push((slice, imp));

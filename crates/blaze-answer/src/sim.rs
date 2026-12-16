@@ -617,8 +617,11 @@ fn move_back(tape: &Tape, plant: Plant) -> Result<(), Broke> {
 
 /// Each step reopens the stored answer. Only a change in membership writes a reader run.
 fn reverse_index_lifecycle(tape: &Tape, plant: Plant) -> Result<(), Broke> {
-    let [a, b, c] = [(0, 0), (0, 1), (0, 2)];
-    let put = |reads: &[(usize, usize)]| Op::Put { task: 1, row: draft(StdVec::from(reads), StdVec::new()) };
+    let owner = tape.index(BODIES, "owner");
+    let reader = tape.index(BODIES, "reader");
+    let t0 = tape.index(TAGS, "first tag");
+    let [a, b, c] = [(owner, t0), (owner, (t0 + 1) % TAGS), (owner, (t0 + 2) % TAGS)];
+    let put = |reads: &[(usize, usize)]| Op::Put { task: reader, row: draft(StdVec::from(reads), StdVec::new()) };
     let mut store = Store::default();
     let mut model = Model::default();
     for (at, op, changed) in [
@@ -627,7 +630,7 @@ fn reverse_index_lifecycle(tape: &Tape, plant: Plant) -> Result<(), Broke> {
         ("remove one copy", put(&[a, b, c]), false),
         ("reorder", put(&[c, a, b]), false),
         ("remove last copy", put(&[c, b]), true),
-        ("retire", Op::Retire { task: 1 }, true),
+        ("retire", Op::Retire { task: reader }, true),
         ("reintroduce", put(&[a, b, c]), true),
     ] {
         tape.note(format_args!("{at}: {op:?}"));
@@ -648,7 +651,7 @@ fn reverse_index_lifecycle(tape: &Tape, plant: Plant) -> Result<(), Broke> {
 
 #[test]
 fn reverse_index_follows_row_membership() {
-    check(SimConfig::cases(1), |tape| reverse_index_lifecycle(tape, Plant::None));
+    check(SimConfig::cases(16), |tape| reverse_index_lifecycle(tape, Plant::None));
 }
 
 /// The refinement: after every simulated request, compaction, or crash between segments and root, the views over the stored bytes equal the in-memory model for rows, cells, readers, plans, findings, owed tasks, and owed cells.
@@ -722,7 +725,7 @@ fn control_cancelled_kept() {
 #[test]
 fn the_oracle_catches_a_missing_last_reader_removal() {
     control(SimConfig::cases(20), Plant::None, Plant::LastReaderRemovalDropped, "sole reader retired: readers of cell", move_back);
-    control(SimConfig::cases(1), Plant::None, Plant::LastReaderRemovalDropped, "remove last copy: readers of cell", reverse_index_lifecycle);
+    control(SimConfig::cases(8), Plant::None, Plant::LastReaderRemovalDropped, "remove last copy: readers of cell", reverse_index_lifecycle);
 }
 
 #[test]
