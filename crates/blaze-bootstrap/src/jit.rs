@@ -1,17 +1,18 @@
 //! Host side of the lazy bootstrap compiler. All mutations occur under the
 //! resolver lock. Published bodies and address-taking thunks never move.
 use blaze_bootstrap::cache::FnCodeCache;
-use blaze_bootstrap::codegen;
+use blaze_bootstrap::codegen::{self, LazyEmitKind};
 use blaze_bootstrap::error::{BootstrapError, fmt_msg};
-use blaze_bootstrap::front::{CompiledStatic, EntryKind, LazyFront};
+use blaze_bootstrap::front::{CompiledStatic, EntryKind, LazyBody, LazyFront};
 use blaze_bootstrap::guarded::Text;
 use blaze_bootstrap::target::TargetSpec;
 use blaze_code::image::ImageError;
 use blaze_code::place::{At, Words};
 use blaze_code::record::{Space, Symbol, Target};
 use blaze_code::tls;
+use blaze_export::Tier;
 use blaze_hash::{FixedState, Map, MapOpts};
-use blaze_own::{Alloc, HeapArena};
+use blaze_own::{Alloc, HeapArena, LinearGuard};
 use blaze_tier::record::{RelocKind, place, read};
 use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -295,7 +296,27 @@ pub(super) struct Stats {
     pub(super) resolutions: usize,
     pub(super) cache_hits: usize,
     pub(super) cache_misses: usize,
+    pub(super) fast_direct: usize,
+    pub(super) fast_emitted: usize,
+    pub(super) opt_fallback: usize,
+    pub(super) opt_requested: usize,
+    #[cfg(all(test, not(mblaze)))]
+    waiters: usize,
     external_syms: usize,
+}
+
+impl Stats {
+    // Disjoint outcomes for successfully installed functions, including cache hits.
+    fn record(&mut self, kind: LazyEmitKind) {
+        self.compiled_fns += 1;
+        match kind {
+            LazyEmitKind::CacheHit => self.cache_hits += 1,
+            LazyEmitKind::FastDirect => self.fast_direct += 1,
+            LazyEmitKind::FastEmit => self.fast_emitted += 1,
+            LazyEmitKind::OptFallback => self.opt_fallback += 1,
+            LazyEmitKind::OptRequested => self.opt_requested += 1,
+        }
+    }
 }
 
 #[cfg(all(test, not(mblaze)))]
@@ -343,17 +364,25 @@ impl Words for Imports<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum FnState {
+    Uncompiled,
+    Compiling,
+    Ready(usize),
+}
+
 struct Function {
     symbol: Symbol,
     stub: usize,
     slot: usize,
-    body: usize,
+    state: FnState,
 }
 
 struct JitSession<'s, 'a> {
     entry: EntryKind,
     front: &'s mut dyn LazyFront<'a>,
     cache: Option<&'s dyn FnCodeCache>,
+    tier: Tier,
     code: Slab,
     data: Slab,
     common: usize,
@@ -363,7 +392,7 @@ struct JitSession<'s, 'a> {
     tls: Option<Tls>,
 }
 
-impl JitSession<'_, '_> {
+impl<'s, 'a> JitSession<'s, 'a> {
     fn bind(&mut self, target: Target, value: usize, lazy: Option<usize>) -> Result<()> {
         let word = self.data.reserve(8, 8)?;
         self.data.store(word, value);
@@ -394,7 +423,7 @@ impl JitSession<'_, '_> {
                 let slot = self.data.reserve(8, 8)?;
                 self.data.store(slot, at + 16);
                 self.code.write(at, &stub(at, slot, self.common, id)?);
-                self.functions.push(Function { symbol, stub: at, slot, body: 0 });
+                self.functions.push(Function { symbol, stub: at, slot, state: FnState::Uncompiled });
                 self.bind(target, at, Some(slot))?;
                 self.stats.stub_allocs += 1;
                 Ok(at)
@@ -516,12 +545,7 @@ impl JitSession<'_, '_> {
         Ok(())
     }
 
-    fn resolve(&mut self, id: usize) -> Result<usize> {
-        self.stats.resolutions += 1;
-        let f = self.functions.get(id).ok_or_else(|| format!("unknown JIT function {id}"))?;
-        if f.body != 0 { return Ok(f.body); }
-        let symbol = f.symbol;
-        let start = self.code.next;
+    fn prepare(&mut self, id: usize, symbol: Symbol) -> Result<LazyBody<'a>> {
         let body = self.front.lower_one(symbol).map_err(|err| format!("{err}"))?;
         if body.function.symbol != symbol {
             return Err(format!("wrong instance lowered for {symbol}"));
@@ -541,14 +565,22 @@ impl JitSession<'_, '_> {
                 return Err("run requires fn main() or C main(i32, argv) -> i32".to_owned());
             }
         }
+        // A static initializer may create callable stubs or TLS helpers.
+        // Publish that batch before any other resolver can see the bindings.
+        let start = self.code.next;
         self.materialize(&body.statics)?;
-        let scratch = HeapArena::new();
-        let bytes = codegen::emit_one_record(&body, TargetSpec::host_default(), self.cache, scratch.alloc())
-            .map_err(|err| format!("{err}"))?;
-        let addr = self.install(symbol, bytes.as_slice())?;
+        self.code.publish(start)?;
+        self.functions[id].state = FnState::Compiling;
+        Ok(body)
+    }
+
+    fn complete(&mut self, id: usize, bytes: &[u8], kind: LazyEmitKind) -> Result<usize> {
+        let symbol = self.functions[id].symbol;
+        let start = self.code.next;
+        let addr = self.install(symbol, bytes)?;
         self.code.publish(start)?;
         let f = &mut self.functions[id];
-        f.body = addr;
+        f.state = FnState::Ready(addr);
         self.data.store(f.slot, addr);
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
@@ -570,12 +602,7 @@ impl JitSession<'_, '_> {
                 }
             }
         }
-        self.stats.compiled_fns += 1;
-        if let Some(cache) = self.cache {
-            let stats = cache.stats();
-            self.stats.cache_hits = stats.hits;
-            self.stats.cache_misses = stats.misses;
-        }
+        self.stats.record(kind);
         Ok(addr)
     }
 }
@@ -671,19 +698,104 @@ impl JitSession<'_, '_> {
 #[cfg(not(mblaze))]
 static RESOLVER: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-extern "C" fn resolve(ctx: *mut u8, id: u32) -> usize {
+// SAFETY: ctx must point to a live, stationary session accessed exclusively
+// through this function for the entire duration of guest execution.
+unsafe fn locked<'s, 'a, T>(
+    ctx: *mut JitSession<'s, 'a>, f: impl FnOnce(&mut JitSession<'s, 'a>) -> T,
+) -> T {
     #[cfg(not(mblaze))]
     let _guard = RESOLVER.lock().expect("poisoned bootstrap JIT resolver");
     #[cfg(mblaze)]
     // SAFETY: the shim provides the same mutual exclusion as RESOLVER.
     unsafe { mb_std_jit_lock() };
-    // SAFETY: ctx is embedded by run in the dispatcher. Guest execution
-    // owns the session exclusively until shutdown. The lock serializes
-    // callbacks, including simultaneous first calls for the same function.
-    let result = unsafe { (&mut *(ctx as *mut JitSession<'_, '_>)).resolve(id as usize) };
+    // SAFETY: no session borrow escapes the protected callback.
+    let result = f(unsafe { &mut *ctx });
     #[cfg(mblaze)]
     // SAFETY: the sole mutable borrow has ended.
     unsafe { mb_std_jit_unlock() };
+    result
+}
+
+enum Demand<'s, 'a> {
+    Ready(usize),
+    Wait,
+    Emit(LazyBody<'a>, Option<&'s dyn FnCodeCache>, Tier),
+}
+
+// SAFETY: same session lifetime and exclusive access contract as locked.
+unsafe fn resolve_one(ctx: *mut JitSession<'_, '_>, id: usize) -> Result<usize> {
+    let mut first = true;
+    let (body, cache, tier) = loop {
+        // SAFETY: only owned snapshots and the shared Sync cache leave the lock.
+        let demand = unsafe {
+            locked(ctx, |session| -> Result<Demand<'_, '_>> {
+                if first {
+                    session.stats.resolutions += 1;
+                }
+                let f = session.functions.get(id).ok_or_else(|| format!("unknown JIT function {id}"))?;
+                match f.state {
+                    FnState::Ready(addr) => Ok(Demand::Ready(addr)),
+                    FnState::Compiling => {
+                        #[cfg(all(test, not(mblaze)))]
+                        if first { session.stats.waiters += 1; }
+                        Ok(Demand::Wait)
+                    }
+                    FnState::Uncompiled => {
+                        let body = session.prepare(id, f.symbol)?;
+                        Ok(Demand::Emit(body, session.cache, session.tier))
+                    }
+                }
+            })
+        }?;
+        match demand {
+            Demand::Ready(addr) => return Ok(addr),
+            Demand::Emit(body, cache, tier) => break (body, cache, tier),
+            Demand::Wait => {
+                first = false;
+                #[cfg(not(mblaze))]
+                std::thread::yield_now();
+                #[cfg(mblaze)]
+                core::hint::spin_loop();
+            }
+        }
+    };
+
+    // The snapshot never crosses threads. Reading its frozen columns and
+    // directories touches no allocator, but destruction uses the front's bump.
+    // Stage-0 captures by pointer without disarming outer drop flags; take out
+    // of an Option inside each locked callback so neither path double-drops.
+    let mut pending = Some(LinearGuard::new(body, move |body| {
+        let mut body = Some(body);
+        // SAFETY: this resolver owns the Compiling state until commit or error.
+        unsafe {
+            locked(ctx, |session| {
+                drop(body.take());
+                session.functions[id].state = FnState::Uncompiled;
+            });
+        }
+    }));
+    let scratch = HeapArena::new();
+    let (bytes, kind) = codegen::emit_one_record(
+        &**pending.as_ref().expect("pending JIT body"), TargetSpec::host_default(), cache, tier, scratch.alloc(),
+    ).map_err(|err| format!("{err}"))?;
+    // SAFETY: reacquire before touching any session data or dropping the body.
+    // Other installs may have moved both the functions vector and code cursor.
+    unsafe {
+        locked(ctx, |session| {
+            drop(LinearGuard::dismiss(pending.take().expect("pending JIT body")));
+            let result = session.complete(id, bytes.as_slice(), kind);
+            if result.is_err() {
+                session.functions[id].state = FnState::Uncompiled;
+            }
+            result
+        })
+    }
+}
+
+extern "C" fn resolve(ctx: *mut u8, id: u32) -> usize {
+    // SAFETY: run embeds its live session pointer in the dispatcher and
+    // accesses it only under the resolver lock while the guest can run.
+    let result = unsafe { resolve_one(ctx as *mut JitSession<'_, '_>, id as usize) };
     match result {
         Ok(addr) => addr,
         Err(err) => {
@@ -706,11 +818,12 @@ fn finish(code: i32) -> ! {
 
 pub(super) fn run<'a>(
     front: &mut dyn LazyFront<'a>, entry: Symbol, kind: EntryKind, bin: &str,
-    args: &[Text<'_>], cache: Option<&dyn FnCodeCache>, alloc: Alloc<'a>,
+    args: &[Text<'_>], cache: Option<&dyn FnCodeCache>, opt: bool, trace: bool, alloc: Alloc<'a>,
 ) -> core::result::Result<i32, BootstrapError<'a>> {
     let start = move || -> Result<i32> {
         let mut session = JitSession {
             entry: kind,
+            tier: if opt { Tier::Optimized } else { Tier::Fast },
             front, cache, code: Slab::new(CODE_BYTES, true)?, data: Slab::new(DATA_BYTES, false)?,
             common: 0, functions: Vec::new(), stats: Stats::default(), tls: None,
             imports: Imports {
@@ -727,10 +840,16 @@ pub(super) fn run<'a>(
         let resolver = resolve as *const () as usize;
         session.common = session.code.reserve(160, 16)?;
         let main = session.address(Target { space: Space::Func, symbol: entry }, None)?;
-        let common = dispatch(&raw mut session as usize, resolver);
+        let ctx = &raw mut session;
+        let common = dispatch(ctx as usize, resolver);
         assert!(common.len() <= 160);
-        session.code.write(session.common, &common);
-        session.code.publish(session.common)?;
+        // SAFETY: initialize through the same pointer used by guest callbacks.
+        unsafe {
+            locked(ctx, |s| {
+                s.code.write(s.common, &common);
+                s.code.publish(s.common)
+            })
+        }?;
         let mut strings = Vec::with_capacity(args.len() + 1);
         for arg in core::iter::once(bin).chain(args.iter().map(|arg| arg.as_str())) {
             if arg.as_bytes().contains(&0) { return Err("NUL in guest argument".to_owned()); }
@@ -756,14 +875,28 @@ pub(super) fn run<'a>(
                 }
             }
         };
+        if trace || cfg!(test) {
+            // SAFETY: detached guest threads can still resolve during shutdown.
+            let mut stats = unsafe { locked(ctx, |s| s.stats) };
+            if let Some(cache) = cache {
+                stats.cache_misses = cache.stats().misses;
+            }
+            if trace {
+                drop(super::write_err(&format!(
+                    "blaze-bootstrap: jit compiled={} fast_direct={} fast_emitted={} opt_fallback={} opt_requested={} cache_hits={} cache_misses={}\n",
+                    stats.compiled_fns, stats.fast_direct, stats.fast_emitted, stats.opt_fallback,
+                    stats.opt_requested, stats.cache_hits, stats.cache_misses,
+                )));
+            }
+            #[cfg(all(test, not(mblaze)))]
+            { *LAST.lock().unwrap() = Some(stats); }
+        }
         // A detached guest thread or atexit callback may still enter a stub.
         // Keep the process-owned compiler world and mappings alive through exit.
         #[cfg(not(test))]
         finish(code);
         #[cfg(test)]
         {
-            #[cfg(not(mblaze))]
-            { *LAST.lock().unwrap() = Some(session.stats); }
             Ok(code)
         }
     };
@@ -773,6 +906,172 @@ pub(super) fn run<'a>(
 #[cfg(all(test, not(mblaze)))]
 mod tests {
     use super::*;
+    use blaze_bootstrap::cache::{FnCacheKey, FnCacheStats};
+    use blaze_bootstrap::front::CompiledFn;
+    use blaze_bootstrap::guarded::Buffer;
+    use blaze_lir::builder::Variadic;
+    use blaze_lir::func::Conv;
+    use blaze_lir::{BlockKind, Builder, Full};
+    use blaze_typeck::ItemKey;
+    use std::sync::{Mutex, mpsc};
+    use std::time::Duration;
+
+    struct TestFront<'a> {
+        alloc: Alloc<'a>,
+        lowered: usize,
+    }
+
+    impl<'a> LazyFront<'a> for TestFront<'a> {
+        fn lower_one(&mut self, symbol: Symbol) -> core::result::Result<LazyBody<'a>, BootstrapError<'a>> {
+            let alloc = self.alloc;
+            let mut b = Builder::<_, Full>::new_in(64, alloc);
+            let sig = b.sig(Conv::C, Variadic::No, &[], &[]);
+            b.set_signature(sig);
+            let block = b.create_block(BlockKind::Normal);
+            b.begin(block);
+            b.ret(&[]);
+            self.lowered += 1;
+            let mut items = Buffer::with_capacity_in(2, alloc);
+            if self.lowered == 1 {
+                // Fail inside emit_one_record before consulting the cache.
+                items.push((symbol, ItemKey(1)));
+                items.push((symbol, ItemKey(2)));
+            }
+            Ok(LazyBody {
+                function: CompiledFn {
+                    symbol, display_name: "entry", export_c_name: None,
+                    func: b.finish_verified().unwrap(), traps: &[], statics: &[],
+                    thread_locals: &[], vtables: &[], foreign: &[],
+                },
+                items,
+                functions: Buffer::with_capacity_in(0, alloc),
+                static_names: Buffer::with_capacity_in(0, alloc),
+                tls_names: Buffer::with_capacity_in(0, alloc),
+                vtable_names: Buffer::with_capacity_in(0, alloc),
+                statics: Buffer::with_capacity_in(0, alloc),
+                positions: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
+            })
+        }
+    }
+
+    struct PausedCache {
+        entered: mpsc::Sender<()>,
+        release: Mutex<mpsc::Receiver<()>>,
+        resumed: core::sync::atomic::AtomicBool,
+        misses: AtomicUsize,
+        stores: AtomicUsize,
+    }
+
+    impl FnCodeCache for PausedCache {
+        fn get<'a>(&self, _key: &FnCacheKey, _alloc: Alloc<'a>) -> Option<Buffer<'a, u8>> {
+            if self.misses.fetch_add(1, Ordering::Relaxed) == 0 {
+                self.entered.send(()).unwrap();
+                // Let a lock regression fail the waiter assertion instead of
+                // blocking the owner forever or panicking across the guest ABI.
+                let resumed = self.release.lock().unwrap().recv_timeout(Duration::from_secs(5)).is_ok();
+                self.resumed.store(resumed, Ordering::Relaxed);
+            }
+            None
+        }
+
+        fn put(&self, _key: &FnCacheKey, _bytes: &[u8]) {
+            self.stores.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn stats(&self) -> FnCacheStats {
+            FnCacheStats {
+                misses: self.misses.load(Ordering::Relaxed),
+                stores: self.stores.load(Ordering::Relaxed),
+                ..FnCacheStats::default()
+            }
+        }
+    }
+
+    #[test]
+    fn failed_emit_releases_claim_and_two_guest_calls_share_unlocked_emission() {
+        let arena = HeapArena::new();
+        let alloc = arena.alloc();
+        let mut front = TestFront { alloc, lowered: 0 };
+        let (entered, lookup) = mpsc::channel();
+        let (resume, release) = mpsc::channel();
+        let cache = PausedCache {
+            entered, release: Mutex::new(release),
+            resumed: core::sync::atomic::AtomicBool::new(false),
+            misses: AtomicUsize::new(0), stores: AtomicUsize::new(0),
+        };
+        let mut session = JitSession {
+            entry: EntryKind::RustMain, front: &mut front, cache: Some(&cache), tier: Tier::Fast,
+            code: Slab::new(1 << 20, true).unwrap(), data: Slab::new(1 << 20, false).unwrap(),
+            common: 0, functions: Vec::new(), stats: Stats::default(), tls: None,
+            imports: Imports {
+                bindings: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
+                branches: Vec::new(), ordinal: 0,
+            },
+        };
+        session.common = session.code.reserve(160, 16).unwrap();
+        let target = Target { space: Space::Func, symbol: Symbol([1; 32]) };
+        let entry = session.address(target, None).unwrap();
+        session.address(Target { space: Space::Func, symbol: Symbol([2; 32]) }, None).unwrap();
+        let ctx = &raw mut session;
+        let common = dispatch(ctx as usize, resolve as *const () as usize);
+        // SAFETY: no guest can run yet, and the session stays in place until join.
+        unsafe {
+            locked(ctx, |s| {
+                s.code.write(s.common, &common);
+                s.code.publish(s.common).unwrap();
+            });
+            let error = resolve_one(ctx, 0).unwrap_err();
+            assert!(error.contains("conflicting declarations"));
+            assert!(locked(ctx, |s| matches!(s.functions[0].state, FnState::Uncompiled)));
+        }
+
+        // SAFETY: TestFront lowers the entry with this exact ABI. All concurrent
+        // access to the session goes through the resolver lock until both return.
+        let call = unsafe { core::mem::transmute::<usize, extern "C" fn()>(entry) };
+        std::thread::scope(|scope| {
+            let first = scope.spawn(move || call());
+            lookup.recv_timeout(Duration::from_secs(5)).unwrap();
+            let second = scope.spawn(move || call());
+            // SAFETY: the locked resolver is the only access to the live session.
+            // A different function must be able to install and advance the code
+            // cursor while the owner of the entry is still inside cache.get.
+            unsafe { resolve_one(ctx, 1) }.unwrap();
+            loop {
+                // SAFETY: both guest callers use the same locked session.
+                let stats = unsafe { locked(ctx, |s| s.stats) };
+                if stats.waiters != 0 || stats.compiled_fns >= 2 { break; }
+                std::thread::yield_now();
+            }
+            resume.send(()).unwrap();
+            first.join().unwrap();
+            second.join().unwrap();
+        });
+        assert!(cache.resumed.load(Ordering::Relaxed));
+        assert_eq!(session.stats.waiters, 1);
+        assert_eq!(session.stats.compiled_fns, 2);
+        assert_eq!(session.stats.fast_emitted + session.stats.fast_direct, 2);
+        assert_eq!(session.stats.opt_fallback, 0);
+        assert_eq!(cache.stats().misses, 2);
+        assert_eq!(cache.stats().stores, 2);
+        drop(session);
+        assert_eq!(front.lowered, 3); // failed attempt, retry and independent symbol
+    }
+
+    #[test]
+    fn fast_and_optimized_emission_counts_are_disjoint() {
+        let mut stats = Stats::default();
+        stats.record(LazyEmitKind::FastEmit);
+        stats.record(LazyEmitKind::FastDirect);
+        stats.record(LazyEmitKind::OptFallback);
+        stats.record(LazyEmitKind::OptRequested);
+        stats.record(LazyEmitKind::CacheHit);
+        assert_eq!(stats.fast_emitted, 1);
+        assert_eq!(stats.fast_direct, 1);
+        assert_eq!(stats.opt_fallback, 1);
+        assert_eq!(stats.opt_requested, 1);
+        assert_eq!(stats.cache_hits, 1);
+        assert_eq!(stats.compiled_fns, 5);
+    }
 
     #[repr(C)]
     #[derive(Debug, PartialEq, Eq)]

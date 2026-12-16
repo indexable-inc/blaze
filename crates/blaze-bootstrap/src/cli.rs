@@ -25,6 +25,9 @@ OPTIONS:
   --sysroot <path>               Offline toolchain shelf directory (default: $HOME/.blaze/toolchain)
   -h, --help                     Print this help text
 
+RUN ONLY:
+  --opt                          Optimize on first call (default: fast JIT)
+
 BUILD ONLY:
   -o, --out <output-binary>      Explicit output executable path
   --out-dir <dir>                Output directory for binary and intermediate artifacts (default: target/blaze-bootstrap)
@@ -51,6 +54,7 @@ pub type RunCommand<'a> = Command<'a, RunArgs<'a>>;
 #[derive(Debug, PartialEq, Eq)]
 pub struct RunArgs<'a> {
     pub build: BuildArgs<'a>,
+    pub opt: bool,
     pub args: Buffer<'a, Text<'a>>,
 }
 
@@ -265,11 +269,16 @@ fn parse_action<'a>(args: &[&str]) -> Result<CliAction<'a>, BootstrapError<'a>> 
         }
     }
     let mut parsed = BuildArgs::empty();
+    let mut opt = false;
     let mut i = 0usize;
     while i < rest.len() {
         let arg = rest[i];
         match arg {
             "-h" | "--help" => return Ok(CliAction::Help),
+            "--opt" if run => {
+                opt = true;
+                i += 1;
+            }
             "--print-closure" if !run => {
                 parsed.print_closure = true;
                 i += 1;
@@ -351,7 +360,7 @@ fn parse_action<'a>(args: &[&str]) -> Result<CliAction<'a>, BootstrapError<'a>> 
         for &arg in guest {
             args.push(Text::from_str_in(arg, alloc));
         }
-        let command = Box::new(RunArgs { build: parsed, args });
+        let command = Box::new(RunArgs { build: parsed, opt, args });
         return Ok(CliAction::Run(Command(Some(command), alloc)));
     }
     if parsed.check_changes.is_some()
@@ -391,6 +400,31 @@ fn take_value<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opt_only_selects_optimized_jit_before_the_run_separator() {
+        use blaze_own::testing::{Counting, TestHeap};
+
+        let blocks = Counting::new(TestHeap);
+        let erased = blaze_own::Erased::new(&blocks);
+        let alloc = erased.handle();
+        let CliAction::Run(command) = parse_args(&["run", "--opt"], alloc).unwrap()
+            else { panic!("expected optimized run") };
+        assert!(command.opt);
+        drop(command);
+        blocks.assert_empty();
+
+        let CliAction::Run(command) = parse_args(&["run", "--", "--opt"], alloc).unwrap()
+            else { panic!("expected fast run") };
+        assert!(!command.opt);
+        assert_eq!(command.args[0].as_str(), "--opt");
+        drop(command);
+        blocks.assert_empty();
+
+        assert!(matches!(parse_args(&["build", "-p", "demo", "--opt"], alloc),
+            Err(BootstrapError::Cli(_))));
+        blocks.assert_empty();
+    }
 
     #[test]
     fn run_forwards_guest_arguments_verbatim_and_releases_storage() {

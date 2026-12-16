@@ -3317,9 +3317,10 @@ pub(crate) fn emit_opt_record_planted<'a>(
     emit_opt_record_planted_with_bpg2(func, names, routines, opts, profile, traps, plant, None, stack_protect::StackProtectorMode::None, alloc)
 }
 
-/// Streaming skips TrapColumns::bind. Validate against the original block
-/// terminators, including unreachable blocks omitted from the emitted RPO.
-fn finish_stream<'a>(
+/// Validate and attach source traps for selectors that number unreachable
+/// terminators in original LIR order, including blocks omitted from emitted
+/// code. Returns the checked byte length of the resulting code.
+pub fn finish_stream<'a>(
     view: View<'_>, record: &mut Emitted<'a>, traps: &[TrapSource], alloc: Alloc<'a>,
 ) -> Result<u32, RecordEmitError> {
     if !traps.is_empty() {

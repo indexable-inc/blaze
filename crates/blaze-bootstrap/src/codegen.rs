@@ -5,11 +5,15 @@ use core::cell::RefCell;
 
 use blaze_build::compiled_world::{CompiledWorldView, TableView, WorldFnId, WorldItemId};
 use blaze_build::shape_mono::{Refusal, ShapeDeduper, TargetAbi};
+use blaze_build::sink_bridge::{
+    SinkBridgeError, is_verified_lir_direct_eligible, select_stage_b_cold_direct_isel,
+};
 use blaze_build::tls::index;
 use blaze_build::{PositionGap, SiteGap};
 use blaze_code::record::{Space, Symbol, Target, TrapSource};
-use blaze_emit::opt::emit_opt_record_with_profile;
-use blaze_emit::{EmitProfile, RoutinePlaces};
+use blaze_emit::opt::{emit_opt_record_with_profile, finish_stream};
+use blaze_emit::opt::direct_isel::{DirectIselError, DirectIselOpts};
+use blaze_emit::{CallMode, EmitError, EmitProfile, RecordEmitError, RoutinePlaces};
 use blaze_export::{
     CExport, Data, DataPlace, Entry, Exported, ExportRunner, Panic, RecordFunction, RecordsProgramIn,
     ElfLinkMode, IncrementalLayoutConfig, SlotPadding, Tier, TlsRuntime, export_records_par_vec,
@@ -23,7 +27,7 @@ use blaze_lir::simplify::{TrapOrigin, bind_traps, restore_traps};
 use blaze_lir::{Op, Verified, View, verify_in};
 use blaze_own::{Alloc, Bump, DropWith, Heap, HeapArena, LinearGuard, cap};
 use blaze_tier::record::{Declare, DeclaredKind, Declares, FormError, RecordView, declare, encoded, read};
-use blaze_tier::{Named, Names, Outside};
+use blaze_tier::{Arch, Emitted, Named, Names, Outside, TierError};
 use blaze_typeck::ItemKey;
 
 use crate::cache::{COMPILER_CODEGEN_VERSION, FnCodeCache, compute_fn_cache_key};
@@ -616,18 +620,68 @@ fn can_inline(attrs: u32) -> bool {
     emission_tier(attrs) == Tier::Optimized
 }
 
-fn emit_record<'s, 'a>(
+/// A cache hit never counts as a new emission, even after a Fast refusal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LazyEmitKind {
+    CacheHit,
+    FastDirect,
+    FastEmit,
+    OptFallback,
+    OptRequested,
+}
+
+fn try_direct<'s, 'a>(
     func: Verified<'_>,
-    names: &impl Names,
-    declares: &dyn Declares,
-    tier: Tier,
+    names: &'s impl Names,
     traps: &[TrapSource],
     display_name: &str,
     target: TargetSpec,
     scratch: Alloc<'s>,
     alloc: Alloc<'a>,
-) -> Result<blaze_tier::record::Sealed<'s>, BootstrapError<'a>> {
-    let (mut emitted, _, _) = emit_opt_record_with_profile(
+) -> Result<Option<Emitted<'s>>, BootstrapError<'a>> {
+    let machine = target.machine();
+    // Match OptRecordAbiOpts::for_machine_fast (platform ABI, no private
+    // clobber promises). Calls must stay indirect through the JIT's slots.
+    let opts = DirectIselOpts::new(machine, CallMode::GotSlot);
+    if machine.arch != Arch::Arm64
+        || !is_verified_lir_direct_eligible(func, Some(machine.os), opts.internal_fast, scratch)
+    {
+        return Ok(None);
+    }
+    let mut emitted = match select_stage_b_cold_direct_isel(&func, names, opts, scratch) {
+        Ok(out) => out.emitted,
+        Err(SinkBridgeError::Direct(DirectIselError::UnsupportedOp { .. })) => return Ok(None),
+        Err(err) => return Err(BootstrapError::Emit(fmt_msg(
+            format_args!("direct selection failed for `{display_name}`: {err}"), alloc,
+        ))),
+    };
+    finish_stream(func.view(), &mut emitted, traps, scratch).map_err(|err| BootstrapError::Emit(fmt_msg(
+        format_args!("finishing direct record for `{display_name}`: {err}"), alloc,
+    )))?;
+    Ok(Some(emitted))
+}
+
+fn refused_op(err: &RecordEmitError) -> bool {
+    use blaze_lir::legalize::LegalizeError;
+    matches!(err,
+        RecordEmitError::Emit(EmitError::Unsupported { .. })
+        | RecordEmitError::Emit(EmitError::Selector {
+            op: Some(_), error: TierError::Refused { .. }, ..
+        })
+        | RecordEmitError::Emit(EmitError::Legalize(LegalizeError::Refused { .. }))
+        | RecordEmitError::Legalize(LegalizeError::Refused { .. })
+    )
+}
+
+fn emit_record<'s>(
+    func: Verified<'_>,
+    names: &impl Names,
+    tier: Tier,
+    traps: &[TrapSource],
+    target: TargetSpec,
+    scratch: Alloc<'s>,
+) -> Result<Emitted<'s>, RecordEmitError> {
+    let (emitted, _, _) = emit_opt_record_with_profile(
         func,
         names,
         &RoutinePlaces::NONE,
@@ -638,10 +692,17 @@ fn emit_record<'s, 'a>(
         },
         traps,
         scratch,
-    )
-    .map_err(|err| BootstrapError::Emit(fmt_msg(
-        format_args!("native emit failed for `{display_name}`: {err}"), alloc,
-    )))?;
+    )?;
+    Ok(emitted)
+}
+
+fn seal_record<'s, 'a>(
+    mut emitted: Emitted<'s>,
+    declares: &dyn Declares,
+    display_name: &str,
+    target: TargetSpec,
+    alloc: Alloc<'a>,
+) -> Result<blaze_tier::record::Sealed<'s>, BootstrapError<'a>> {
     declare(&mut emitted, declares).map_err(|err| BootstrapError::Record(fmt_msg(
         format_args!("declare failed for `{display_name}`: {err}"), alloc,
     )))?;
@@ -683,7 +744,11 @@ fn tls_record<'a>(
     alloc: Alloc<'a>,
 ) -> Result<Buffer<'a, u8>, BootstrapError<'a>> {
     let names = TlsNames(imports);
-    let sealed = emit_record(func, &names, &names, Tier::Optimized, &[], display_name, target, alloc, alloc)?;
+    let emitted = emit_record(func, &names, Tier::Optimized, &[], target, alloc)
+        .map_err(|err| BootstrapError::Emit(fmt_msg(
+            format_args!("native emit failed for `{display_name}`: {err}"), alloc,
+        )))?;
+    let sealed = seal_record(emitted, &names, display_name, target, alloc)?;
     let bytes = encoded(&sealed, alloc);
     Ok(Buffer::from_cap(bytes.into_vec(), alloc))
 }
@@ -1106,7 +1171,7 @@ fn emit_one<'a>(
         (original, compiled.traps)
     };
     let position = |item, site| source_position(view, &runtime.files, item, site);
-    let bytes = encode_function(
+    let (bytes, _) = encode_function(
         verified, &names, runtime, tier, traps, display_name, target, cache, position, scratch, alloc,
     )?;
     Ok((bytes, tier))
@@ -1114,33 +1179,61 @@ fn emit_one<'a>(
 
 /// Key the exact body and symbol directory consumed by the emitter, including
 /// any imports and source positions introduced by the AOT inliner.
-fn encode_function<'a>(
+fn encode_function<'s, 'a>(
     verified: Verified<'_>,
-    names: &impl Names,
+    names: &'s impl Names,
     declares: &dyn Declares,
-    tier: Tier,
+    requested: Tier,
     traps: &[TrapSource],
     display_name: &str,
     target: TargetSpec,
     cache: Option<&dyn FnCodeCache>,
     mut position: impl FnMut(u128, u32) -> Result<(u32, u32), SiteGap>,
-    scratch: Alloc<'_>,
+    scratch: Alloc<'s>,
     alloc: Alloc<'a>,
-) -> Result<Buffer<'a, u8>, BootstrapError<'a>> {
-    let pending = if let Some(cache) = cache {
-        let key = compute_fn_cache_key(
-            COMPILER_CODEGEN_VERSION, target, tier, verified, names, declares, traps, &mut position, scratch,
-        ).map_err(|err| BootstrapError::Record(fmt_msg(
-            format_args!("caller positions in `{display_name}`: {err:?}"), alloc,
-        )))?;
-        if let Some(hit) = cache.get(&key, alloc) {
-            return Ok(hit);
+) -> Result<(Buffer<'a, u8>, LazyEmitKind), BootstrapError<'a>> {
+    let mut tier = requested;
+    let (emitted, kind, pending) = loop {
+        let pending = if let Some(cache) = cache {
+            let key = compute_fn_cache_key(
+                COMPILER_CODEGEN_VERSION, target, tier, verified, names, declares, traps, &mut position, scratch,
+            ).map_err(|err| BootstrapError::Record(fmt_msg(
+                format_args!("caller positions in `{display_name}`: {err:?}"), alloc,
+            )))?;
+            if let Some(hit) = cache.get(&key, alloc) {
+                return Ok((hit, LazyEmitKind::CacheHit));
+            }
+            Some((cache, key))
+        } else {
+            None
+        };
+        // AOT requests Fast only for naked functions, which must stay on
+        // their dedicated route even if the selector refuses an operation.
+        let lazy_fast = tier == Tier::Fast && verified.view().head.attrs & FnAttrs::NAKED == 0;
+        if lazy_fast {
+            if let Some(record) = try_direct(verified, names, traps, display_name, target, scratch, alloc)? {
+                break (record, LazyEmitKind::FastDirect, pending);
+            }
         }
-        Some((cache, key))
-    } else {
-        None
+        // A direct subset miss still gets Fast streaming / fast allocation.
+        // Only an unsupported operation retries with MidOpt. Re-enter the
+        // cache lookup so only the actual emitting tier can own the bytes.
+        match emit_record(verified, names, tier, traps, target, scratch) {
+            Ok(record) => {
+                let kind = match (requested, tier) {
+                    (Tier::Fast, Tier::Optimized) => LazyEmitKind::OptFallback,
+                    (Tier::Optimized, Tier::Optimized) => LazyEmitKind::OptRequested,
+                    (Tier::Optimized | Tier::Fast, Tier::Fast) => LazyEmitKind::FastEmit,
+                };
+                break (record, kind, pending);
+            }
+            Err(err) if lazy_fast && refused_op(&err) => tier = Tier::Optimized,
+            Err(err) => return Err(BootstrapError::Emit(fmt_msg(
+                format_args!("native emit failed for `{display_name}` ({tier:?}): {err}"), alloc,
+            ))),
+        }
     };
-    let sealed = emit_record(verified, names, declares, tier, traps, display_name, target, scratch, alloc)?;
+    let sealed = seal_record(emitted, declares, display_name, target, alloc)?;
     // Resolve positions in the sealed storage before encoding. Sealing has
     // already proved that no slot overlaps a relocation.
     let sealed = blaze_export::materialize_sealed_record(sealed, position)
@@ -1153,7 +1246,7 @@ fn encode_function<'a>(
     if let Some((cache, key)) = pending {
         cache.put(&key, out.as_slice());
     }
-    Ok(out)
+    Ok((out, kind))
 }
 
 /// Only the current function's edges are needed. Place indices address these
@@ -1198,8 +1291,9 @@ pub fn emit_one_record<'a>(
     body: &LazyBody<'_>,
     target: TargetSpec,
     cache: Option<&dyn FnCodeCache>,
+    requested: Tier,
     alloc: Alloc<'a>,
-) -> Result<Buffer<'a, u8>, BootstrapError<'a>> {
+) -> Result<(Buffer<'a, u8>, LazyEmitKind), BootstrapError<'a>> {
     let arena = HeapArena::new();
     let scratch = arena.alloc();
     let mut items = Map::new(MapOpts {
@@ -1215,7 +1309,7 @@ pub fn emit_one_record<'a>(
     let dir = LazyDirectory { body, items, getter: tls_getter(), descriptor: tls_descriptor() };
     let f = &body.function;
     let verified = f.func.verified();
-    let tier = emission_tier(verified.view().head.attrs);
+    let tier = if verified.view().head.attrs & FnAttrs::NAKED != 0 { Tier::Fast } else { requested };
     let position = |item, site| body.source_position(item, site);
     encode_function(
         verified, &dir, &dir, tier, f.traps, f.display_name, target, cache, position, scratch, alloc,
@@ -1241,8 +1335,8 @@ mod cache_tests {
     }
 
     struct Entry {
-        frame: [u8; 4096],
-        len: usize,
+        frames: [[u8; 4096]; 2],
+        lengths: [usize; 2],
         stats: FnCacheStats,
         hit_address: usize,
     }
@@ -1252,7 +1346,9 @@ mod cache_tests {
     impl FnCodeCache for MemoryCache {
         fn get<'a>(&self, key: &FnCacheKey, alloc: Alloc<'a>) -> Option<Buffer<'a, u8>> {
             let mut entry = self.0.try_lock().unwrap();
-            let hit = decode_cache_entry(key, &entry.frame[..entry.len], alloc);
+            let hit = (0..2).find_map(|i| {
+                decode_cache_entry(key, &entry.frames[i][..entry.lengths[i]], alloc)
+            });
             if let Some(bytes) = &hit {
                 entry.hit_address = bytes.as_ptr().addr();
                 entry.stats.hits += 1;
@@ -1266,8 +1362,9 @@ mod cache_tests {
             let arena = HeapArena::new();
             let frame = encode_cache_entry(key, bytes, arena.alloc());
             let mut entry = self.0.try_lock().unwrap();
-            entry.frame[..frame.len()].copy_from_slice(frame.as_slice());
-            entry.len = frame.len();
+            let slot = entry.stats.stores as usize % 2;
+            entry.frames[slot][..frame.len()].copy_from_slice(frame.as_slice());
+            entry.lengths[slot] = frame.len();
             entry.stats.stores += 1;
         }
 
@@ -1326,15 +1423,13 @@ mod cache_tests {
     fn memory_cache() -> MemoryCache {
         MemoryCache(SpinMutex::new(SpinMutexOpts {
             name: "bootstrap.test.cache", yielder: Spin, rounds: 0,
-            value: Entry { frame: [0; 4096], len: 0, stats: FnCacheStats::default(), hit_address: 0 },
+            value: Entry {
+                frames: [[0; 4096]; 2], lengths: [0; 2], stats: FnCacheStats::default(), hit_address: 0,
+            },
         }))
     }
 
-    #[test]
-    fn lazy_record_needs_only_a_callee_symbol_and_invalidates_on_rebinding() {
-        let arena = HeapArena::new();
-        let alloc = arena.alloc();
-        let cache = memory_cache();
+    fn lazy_caller<'a>(first: Symbol, alloc: Alloc<'a>) -> LazyBody<'a> {
         let mut b = Builder::<_, Full>::new_in(64, alloc);
         let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::I64)]);
         b.set_signature(sig);
@@ -1343,9 +1438,7 @@ mod cache_tests {
         let callee = b.reference(RefKind::Func, 0);
         let value = b.call(Flags::NONE, callee, sig, &[]);
         b.ret(&[value]);
-        let first = Symbol([2; 32]);
-        let second = Symbol([3; 32]);
-        let mut body = LazyBody {
+        LazyBody {
             function: CompiledFn {
                 symbol: Symbol([1; 32]), display_name: "caller", export_c_name: None,
                 func: b.finish_verified().unwrap(), traps: &[], statics: &[],
@@ -1358,9 +1451,105 @@ mod cache_tests {
             tls_names: Buffer::new_in(alloc),
             vtable_names: Buffer::new_in(alloc),
             positions: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
-        };
+        }
+    }
+
+    #[test]
+    fn lazy_cache_keeps_fast_and_optimized_records_independently() {
+        let arena = HeapArena::new();
+        let alloc = arena.alloc();
+        let callee = Symbol([2; 32]);
+        let body = lazy_caller(callee, alloc);
+        for (target, expected) in [
+            (TargetSpec::LinuxArm64, LazyEmitKind::FastDirect),
+            (TargetSpec::LinuxX86_64, LazyEmitKind::FastEmit),
+        ] {
+            let cache = memory_cache();
+            let emit = |tier| emit_one_record(&body, target, Some(&cache), tier, alloc).unwrap();
+            let (fast, fast_kind) = emit(Tier::Fast);
+            let (opt, opt_kind) = emit(Tier::Optimized);
+            assert_eq!(fast_kind, expected);
+            assert_eq!(opt_kind, LazyEmitKind::OptRequested);
+            if fast_kind == LazyEmitKind::FastDirect {
+                let record = read(fast.as_slice()).unwrap();
+                assert!((0..record.relocs()).any(|i| record.reloc(i).kind == blaze_tier::RelocKind::GotPage21));
+            }
+            for (tier, bytes) in [(Tier::Fast, fast), (Tier::Optimized, opt)] {
+                let (warm, kind) = emit(tier);
+                assert_eq!(kind, LazyEmitKind::CacheHit);
+                assert_eq!(warm.as_slice(), bytes.as_slice());
+                assert_eq!(read(warm.as_slice()).unwrap().declared_of(callee).unwrap().item, 7);
+            }
+            assert_eq!(cache.stats(), FnCacheStats { hits: 2, misses: 2, stores: 2, corrupt: 0 });
+        }
+    }
+
+    #[test]
+    fn arm64_backedge_stays_fast_outside_direct_selection() {
+        let arena = HeapArena::new();
+        let alloc = arena.alloc();
+        let mut b = Builder::<_, Full>::new_in(64, alloc);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        let header = b.create_block(BlockKind::Normal);
+        let exit = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let count = b.param(Ty::I64);
+        b.jump((header, &[count]));
+        b.begin(header);
+        let remaining = b.param(Ty::I64);
+        let one = b.iconst(Ty::I64, 1);
+        let next = b.binary(Op::Sub, Flags::NONE, remaining, one);
+        let again = b.icmp(blaze_lir::IntCond::Ult, one, remaining);
+        b.br(Flags::NONE, again, (header, &[next]), (exit, &[]));
+        b.begin(exit);
+        b.ret(&[]);
+        let f = b.finish_verified().unwrap();
+        let names = TlsNames(&[]);
+        let (bytes, kind) = encode_function(
+            f.verified(), &names, &names, Tier::Fast, &[], "loop", TargetSpec::LinuxArm64,
+            None, |_, _| panic!("loop has no source positions"), alloc, alloc,
+        ).unwrap();
+        assert_eq!(kind, LazyEmitKind::FastEmit);
+        assert!(!read(bytes.as_slice()).unwrap().code().is_empty());
+    }
+
+    #[test]
+    fn direct_arm64_preserves_source_traps_and_rejects_bad_ordinals() {
+        use blaze_code::record::TrapKind;
+
+        let arena = HeapArena::new();
+        let alloc = arena.alloc();
+        let mut b = Builder::<_, Full>::new_in(64, alloc);
+        let sig = b.sig(Conv::C, Variadic::No, &[], &[]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        b.unreachable();
+        let f = b.finish_verified().unwrap();
+        let names = TlsNames(&[]);
+        let source = TrapSource { ordinal: 0, kind: TrapKind::BodyEnd, site: Some((11, 23)), subject: None };
+        let emit = |trap| try_direct(
+            f.verified(), &names, &[trap], "trap", TargetSpec::LinuxArm64, alloc, alloc,
+        );
+        let record = emit(source).unwrap().unwrap();
+        assert_eq!(record.traps.len(), 1);
+        assert_eq!(record.traps[0].site, source.site);
+        assert_eq!(record.traps[0].kind, source.kind);
+        assert!(emit(TrapSource { ordinal: 1, ..source }).is_err());
+    }
+
+    #[test]
+    fn lazy_record_needs_only_a_callee_symbol_and_invalidates_on_rebinding() {
+        let arena = HeapArena::new();
+        let alloc = arena.alloc();
+        let cache = memory_cache();
+        let first = Symbol([2; 32]);
+        let second = Symbol([3; 32]);
+        let mut body = lazy_caller(first, alloc);
         let emit = |body: &LazyBody<'_>| {
-            emit_one_record(body, TargetSpec::host_default(), Some(&cache), alloc).unwrap()
+            emit_one_record(body, TargetSpec::host_default(), Some(&cache), Tier::Fast, alloc).unwrap().0
         };
         let cold = emit(&body);
         let warm = emit(&body);

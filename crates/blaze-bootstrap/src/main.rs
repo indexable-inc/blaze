@@ -26,14 +26,14 @@ use std::process::ExitCode;
 use blaze_bootstrap::cache::{
     FnCacheKey, FnCacheStats, FnCodeCache, decode_cache_entry, encode_cache_entry,
 };
-use blaze_bootstrap::cli::{BuildArgs, CliAction, USAGE, parse_args, parse_changes};
+use blaze_bootstrap::cli::{BuildArgs, CliAction, RunArgs, USAGE, parse_args, parse_changes};
 use blaze_bootstrap::codegen::emit_and_link;
 use blaze_bootstrap::error::{BootstrapError, fmt_msg};
 use blaze_bootstrap::front::{CompiledProgram, compile_reachable};
 use blaze_bootstrap::graph::{
     bin_name_of, bootstrap_crates, build_ask, format_closure, format_missing_packages, select_target_bin, topo_sort,
 };
-use blaze_bootstrap::guarded::{Buffer, Text};
+use blaze_bootstrap::guarded::Buffer;
 use blaze_bootstrap::scope::{crate_index_of_unit, resolve_workspace, verify_workspace_scopes};
 use blaze_bootstrap::target::TargetSpec;
 use blaze_manifest::layout::{Entry as LayoutEntry, Layout, Need, Pass as LayoutPass, Units};
@@ -71,11 +71,11 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         CliAction::Build(args) => execute(&args, None, heap),
-        CliAction::Run(args) => execute(&args.build, Some(args.args.as_slice()), heap),
+        CliAction::Run(args) => execute(&args.build, Some(&args), heap),
     }
 }
 
-fn execute(args: &BuildArgs<'_>, guest: Option<&[Text<'_>]>, heap: &Heap) -> ExitCode {
+fn execute(args: &BuildArgs<'_>, guest: Option<&RunArgs<'_>>, heap: &Heap) -> ExitCode {
     let arena = HeapArena::new();
     match drive(args, guest, &arena, heap) {
         Ok(code) => ExitCode::from(code as u8),
@@ -87,7 +87,7 @@ fn execute(args: &BuildArgs<'_>, guest: Option<&[Text<'_>]>, heap: &Heap) -> Exi
 }
 
 fn drive<'a>(
-    args: &BuildArgs<'_>, guest: Option<&[Text<'_>]>, arena: &'a HeapArena, heap: &'a Heap,
+    args: &BuildArgs<'_>, guest: Option<&RunArgs<'_>>, arena: &'a HeapArena, heap: &'a Heap,
 ) -> Result<i32, BootstrapError<'a>> {
     let bump = arena.bump();
     let alloc = bump.alloc();
@@ -354,12 +354,15 @@ fn drive<'a>(
     let names: &'a blaze_scope::resolve::Names<'a> = bump.alloc_val(resolved?);
     let scope_summary = verify_workspace_scopes(names, crates, alloc)?;
     let bin_krate = crate_index_of_unit(crates, selected_unit, alloc)?;
-    if let Some(argv) = guest {
+    if let Some(run) = guest {
         phase("jit")?;
         let result = blaze_bootstrap::front::with_lazy_front(
             names, crates, &texts, bin_krate, arena, heap, &runner,
             |entry, kind, front| {
-                jit::run(front, entry, kind, bin_name, argv, fn_cache.as_ref().map(|c| c as &dyn FnCodeCache), alloc)
+                jit::run(
+                    front, entry, kind, bin_name, run.args.as_slice(),
+                    fn_cache.as_ref().map(|c| c as &dyn FnCodeCache), run.opt, trace, alloc,
+                )
             },
         );
         texts.check_reads()?;
@@ -606,7 +609,9 @@ fn resolve_sysroot_dir<'a>(
 }
 
 struct DiskFnCache {
-    root: PathBuf,
+    // The CLI supplies UTF-8. Keep a trailing separator so the first two
+    // hex digits after this prefix are always the shard directory.
+    root: String,
     hits: AtomicUsize,
     misses: AtomicUsize,
     stores: AtomicUsize,
@@ -615,10 +620,13 @@ struct DiskFnCache {
 
 impl DiskFnCache {
     fn open<'a>(dir: &str, alloc: Alloc<'a>) -> Result<Self, BootstrapError<'a>> {
-        let root = PathBuf::from(dir);
-        fs::create_dir_all(&root).map_err(|err| {
+        fs::create_dir_all(dir).map_err(|err| {
             BootstrapError::Io(fmt_msg(format_args!("create function cache {dir}: {err}"), alloc))
         })?;
+        let mut root = dir.to_owned();
+        if !dir.is_empty() && !dir.ends_with("/") {
+            root.push_str("/");
+        }
         Ok(Self {
             root,
             hits: AtomicUsize::new(0),
@@ -628,19 +636,21 @@ impl DiskFnCache {
         })
     }
 
-    fn path(&self, key: &FnCacheKey) -> PathBuf {
+    // Stage-0 PathBuf::join and parent allocate in the host's unsynchronized
+    // process-lifetime path list. Keep all per-request storage local instead.
+    fn path(&self, key: &FnCacheKey) -> String {
         let bytes = key.to_hex();
         let hex = core::str::from_utf8(&bytes).expect("lowercase hex is ASCII");
-        self.root.join(&hex[..2]).join(format!("{hex}.bzfn"))
+        format!("{}{}/{hex}.bzfn", self.root.as_str(), &hex[..2])
     }
 
     #[cfg(not(mblaze))]
-    fn publish(&self, path: &Path, frame: &[u8]) -> io::Result<()> {
+    fn publish(&self, path: &str, frame: &[u8]) -> io::Result<()> {
         // Exclusive creation keeps a stale file from an earlier process with a
         // recycled PID from being overwritten. Only unlink files we created.
         static TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
+        let tmp = Path::new(path).with_extension(format!("tmp.{}.{seq}", std::process::id()));
         let mut file = fs::File::create_new(&tmp)?;
         let written = file.write_all(frame);
         drop(file);
@@ -652,7 +662,7 @@ impl DiskFnCache {
     }
 
     #[cfg(mblaze)]
-    fn publish(&self, path: &Path, frame: &[u8]) -> io::Result<()> {
+    fn publish(&self, path: &str, frame: &[u8]) -> io::Result<()> {
         // Stage 0 lacks rename. Readers verify the complete frame before use,
         // so a racing read or interrupted write can only cost a cache miss.
         fs::write(path, frame)
@@ -661,7 +671,8 @@ impl DiskFnCache {
 
 impl FnCodeCache for DiskFnCache {
     fn get<'a>(&self, key: &FnCacheKey, alloc: Alloc<'a>) -> Option<Buffer<'a, u8>> {
-        if let Ok(raw) = fs::read(self.path(key)) {
+        let path = self.path(key);
+        if let Ok(raw) = fs::read(path.as_str()) {
             if let Some(record) = decode_cache_entry(key, &raw, alloc) {
                 self.hits.fetch_add(1, Ordering::Relaxed);
                 return Some(record);
@@ -674,11 +685,11 @@ impl FnCodeCache for DiskFnCache {
 
     fn put(&self, key: &FnCacheKey, record_bytes: &[u8]) {
         let path = self.path(key);
-        let shard = path.parent().expect("cache path includes shard");
+        let shard = &path.as_str()[..self.root.len() + 2];
         let arena = HeapArena::with_chunk(0);
         let frame = encode_cache_entry(key, record_bytes, arena.alloc());
         let result = match fs::create_dir_all(shard) {
-            Ok(()) => self.publish(&path, frame.as_slice()),
+            Ok(()) => self.publish(path.as_str(), frame.as_slice()),
             Err(err) => Err(err),
         };
         match result {
@@ -686,7 +697,7 @@ impl FnCodeCache for DiskFnCache {
                 self.stores.fetch_add(1, Ordering::Relaxed);
             }
             Err(err) => {
-                drop(write_err(&format!("blaze-bootstrap: cache write {}: {err}\n", path.display())));
+                drop(write_err(&format!("blaze-bootstrap: cache write {path}: {err}\n")));
             }
         }
     }
@@ -881,7 +892,7 @@ mod run_tests {
         let CliAction::Run(command) = parse_args(&[
             "run", "--manifest-path", "nonexistent/Cargo.toml", "--target", other.triple(),
         ], heap.alloc()).unwrap() else { panic!("expected run") };
-        let result = drive(&command.build, Some(&[]), &arena, heap);
+        let result = drive(&command.build, Some(&command), &arena, heap);
         assert!(matches!(result, Err(BootstrapError::Target(msg)) if msg.contains(host.triple())));
     }
 
@@ -939,7 +950,7 @@ pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
 
         for hits in [0, 3] {
             let arena = HeapArena::new();
-            let code = drive(&command.build, Some(command.args.as_slice()), &arena, heap).unwrap();
+            let code = drive(&command.build, Some(&command), &arena, heap).unwrap();
             assert_eq!(code, 42);
             let stats = jit::last_stats();
             // main, used_fn, leaf_fn and the cold branch each have a stub.
