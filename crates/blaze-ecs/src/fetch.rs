@@ -347,7 +347,8 @@ where
         let cids = checked_ids(ids, [A::WRITE])?;
         let (entities, slices, masks) = Self::split(table, cids)?;
         let rows = slices.into_iter();
-        visit_rows(entities, rows, masks, f);
+        // Bind the projected single-slot value here so the borrow checker sees a concrete callback.
+        visit_rows(entities, rows, masks, |row, entity, value| f(row, entity, value));
         Ok(())
     }
 }

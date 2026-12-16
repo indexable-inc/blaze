@@ -27,6 +27,9 @@ extern crate std;
 
 use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
 
+/// An owner releases a group of columns with one allocator, including on early return.
+type Buffers<T> = LinearGuard<T, fn(T)>;
+
 /// Work buffers never own linear elements. The guard covers early exits from field walks.
 fn work_vec<'a, T: Copy>(capacity: usize) -> LinearGuard<Vec<T>, impl FnOnce(Vec<T>) + use<'a, T>>
 using alloc: Alloc<'a> {

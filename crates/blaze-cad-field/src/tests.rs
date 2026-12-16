@@ -466,7 +466,7 @@ fn containment(t: &Draw, plant: impl Planted<CadPlant>) -> R {
     let tape = tape_of(&g, root, alloc())?;
     let b = cell(t);
     let mut s = Scratch::new(alloc());
-    let mut boxes: Vec<Interval> = vec![Interval::ENTIRE; tape.prog.len()];
+    let mut boxes: Vec<Interval> = vec![Interval::ENTIRE; tape.buffers.prog.len()];
     let _ = eval_box_each(&tape, &b, &mut s, plant, &mut |j, iv| boxes[j] = iv);
     for p in points_in(t, &b) {
         let mut escaped = None;
@@ -477,7 +477,7 @@ fn containment(t: &Draw, plant: impl Planted<CadPlant>) -> R {
         });
         if let Some((j, value)) = escaped {
             let iv = boxes[j];
-            return broken(CadBroken::Escapes { instr: j, op: tape.prog[j].op.name(), value, lo: iv.lo(), hi: iv.hi() });
+            return broken(CadBroken::Escapes { instr: j, op: tape.buffers.prog[j].op.name(), value, lo: iv.lo(), hi: iv.hi() });
         }
     }
     Ok(())

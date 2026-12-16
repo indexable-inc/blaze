@@ -46,6 +46,10 @@ pub struct Points<'p> {
 /// The registers the interpreters work in, kept between calls so a mesher's millions of
 /// calls allocate nothing.
 pub struct Scratch<'a> {
+    buffers: crate::Buffers<ScratchBuffers<'a>>,
+}
+
+struct ScratchBuffers<'a> {
     alloc: Alloc<'a>,
     one: Vec<f64>,
     four: Vec<Simd<f64, 4>>,
@@ -57,17 +61,17 @@ pub struct Scratch<'a> {
     grads_eight: Vec<[Simd<f64, 8>; 4]>,
 }
 
-impl Drop for Scratch<'_> {
-    fn drop(&mut self) {
+impl ScratchBuffers<'_> {
+    fn free(self) {
         with alloc = self.alloc {
-            self.one.clear_and_free();
-            self.four.clear_and_free();
-            self.eight.clear_and_free();
-            self.boxes.clear_and_free();
-            self.choices.clear_and_free();
-            self.grads.clear_and_free();
-            self.grads_four.clear_and_free();
-            self.grads_eight.clear_and_free();
+            self.one.free();
+            self.four.free();
+            self.eight.free();
+            self.boxes.free();
+            self.choices.free();
+            self.grads.free();
+            self.grads_four.free();
+            self.grads_eight.free();
         }
     }
 }
@@ -75,7 +79,7 @@ impl Drop for Scratch<'_> {
 impl<'a> Scratch<'a> {
     /// Empty registers in `alloc`.
     pub fn new(alloc: Alloc<'a>) -> Scratch<'a> {
-        Scratch {
+        let buffers = ScratchBuffers {
             alloc,
             one: Vec::new(),
             four: Vec::new(),
@@ -85,12 +89,15 @@ impl<'a> Scratch<'a> {
             grads: Vec::new(),
             grads_four: Vec::new(),
             grads_eight: Vec::new(),
+        };
+        Scratch {
+            buffers: blaze_own::LinearGuard::new(buffers, ScratchBuffers::free),
         }
     }
 
     /// The allocator the registers live in.
     pub fn alloc(&self) -> Alloc<'a> {
-        self.alloc
+        self.buffers.alloc
     }
 }
 
@@ -152,8 +159,8 @@ pub(crate) fn pure<R: Real>(op: Op, a: R, b: R, c: R, d: R, k: f64, recip: bool)
 
 /// The rows of a table.
 fn rows<'t>(t: &'t Tape<'_>, i: u32) -> (&'t Table, &'t [f64]) {
-    let tb = &t.tables[i as usize];
-    (tb, &t.data[tb.start as usize..(tb.start + tb.len) as usize])
+    let tb = &t.buffers.tables[i as usize];
+    (tb, &t.buffers.data[tb.start as usize..(tb.start + tb.len) as usize])
 }
 
 /// The grid field of table head `h` and values `v` at `p`, and its gradient: trilinear inside
@@ -207,20 +214,20 @@ pub(crate) fn grid_at(h: &[f64; 8], v: &[f64], p: [f64; 3]) -> (f64, [f64; 3]) {
 /// callers pass a closure that does nothing, which inlining removes).
 #[inline]
 fn run<R: Real>(t: &Tape<'_>, regs: &mut [R], x: R, y: R, z: R, recip: bool, seen: &mut impl FnMut(usize, R)) -> R {
-    for (j, ri) in t.prog.iter().enumerate() {
+    for (j, ri) in t.buffers.prog.iter().enumerate() {
         let [a, b, c, d] = ri.args.map(|r| regs[r as usize]);
         let e = ri.extra as usize;
         let v = match ri.op {
             Op::X => x,
             Op::Y => y,
             Op::Z => z,
-            Op::Const => R::splat(t.pool[e]),
+            Op::Const => R::splat(t.buffers.pool[e]),
             Op::Row => {
-                let k = &t.pool[e..e + 4];
+                let k = &t.buffers.pool[e..e + 4];
                 ((R::splat(k[0]) * a + R::splat(k[1]) * b) + R::splat(k[2]) * c) + R::splat(k[3])
             }
             Op::BoxBound => {
-                let k = &t.pool[e..e + 6];
+                let k = &t.buffers.pool[e..e + 6];
                 let bx = (a - R::splat(k[0])).abs() - R::splat(k[3]);
                 let by = (b - R::splat(k[1])).abs() - R::splat(k[4]);
                 let bz = (c - R::splat(k[2])).abs() - R::splat(k[5]);
@@ -234,7 +241,7 @@ fn run<R: Real>(t: &Tape<'_>, regs: &mut [R], x: R, y: R, z: R, recip: bool, see
                 let (tb, vals) = rows(t, ri.extra);
                 R::map3(a, b, c, |u, v, w| grid_at(&tb.head, vals, [u, v, w]).0)
             }
-            Op::PowConst => pure(Op::PowConst, a, b, c, d, t.pool[e], recip),
+            Op::PowConst => pure(Op::PowConst, a, b, c, d, t.buffers.pool[e], recip),
             op => pure(op, a, b, c, d, 0.0, recip),
         };
         regs[ri.out as usize] = v;
@@ -251,8 +258,8 @@ pub fn eval_point(t: &Tape<'_>, p: Vec3, s: &mut Scratch<'_>) -> f64 {
 /// [`eval_point`], telling `seen` the value of every instruction (the containment oracle
 /// checks each one, not only the root, where later widening could hide an inward end).
 pub(crate) fn eval_point_each(t: &Tape<'_>, p: Vec3, s: &mut Scratch<'_>, seen: &mut impl FnMut(usize, f64)) -> f64 {
-    with alloc = s.alloc { ensure(&mut s.one, t.regs, 0.0) };
-    run(t, &mut s.one, p.x, p.y, p.z, false, seen)
+    with alloc = s.buffers.alloc { ensure(&mut s.buffers.one, t.regs, 0.0) };
+    run(t, &mut s.buffers.one, p.x, p.y, p.z, false, seen)
 }
 
 /// The field at every point of `pts` into `out` (see the module's contract).
@@ -294,16 +301,16 @@ pub fn eval_points_with(t: &Tape<'_>, pts: Points<'_>, out: &mut [f64], lanes: L
     let recip = plant.has(CadPlant::VectorDivReciprocal);
     let (tail, rem_out) = match lanes {
         Lanes::One => (pts, out),
-        Lanes::Four => with alloc = s.alloc { point_vectors(t, pts, out, &mut s.four, recip) },
-        Lanes::Eight => with alloc = s.alloc { point_vectors(t, pts, out, &mut s.eight, recip) },
+        Lanes::Four => with alloc = s.buffers.alloc { point_vectors(t, pts, out, &mut s.buffers.four, recip) },
+        Lanes::Eight => with alloc = s.buffers.alloc { point_vectors(t, pts, out, &mut s.buffers.eight, recip) },
     };
     if !rem_out.is_empty() {
-        with alloc = s.alloc { ensure(&mut s.one, t.regs, 0.0) };
+        with alloc = s.buffers.alloc { ensure(&mut s.buffers.one, t.regs, 0.0) };
         for (o, (&x, (&y, &z))) in core::iter::zip(
             rem_out.iter_mut(),
             core::iter::zip(tail.x.iter(), core::iter::zip(tail.y.iter(), tail.z.iter())),
         ) {
-            *o = run(t, &mut s.one, x, y, z, false, &mut |_, _| {});
+            *o = run(t, &mut s.buffers.one, x, y, z, false, &mut |_, _| {});
         }
     }
     Ok(())
@@ -364,6 +371,7 @@ pub(crate) fn eval_box_each<'s>(
     plant: impl Planted<CadPlant>,
     seen: &mut impl FnMut(usize, Interval),
 ) -> (Interval, Choices<'s>) {
+    let s = &mut *s.buffers;
     let inward = plant.has(CadPlant::IntervalNotOutward);
     with alloc = s.alloc { ensure(&mut s.boxes, t.regs, Interval::point(0.0)) };
     s.choices.clear();
@@ -371,14 +379,14 @@ pub(crate) fn eval_box_each<'s>(
     let ch = &mut s.choices;
     let (bx, by, bz) = (Interval::hull_of(b.lo.x, b.hi.x), Interval::hull_of(b.lo.y, b.hi.y), Interval::hull_of(b.lo.z, b.hi.z));
     let regs = &mut s.boxes;
-    for (j, ri) in t.prog.iter().enumerate() {
+    for (j, ri) in t.buffers.prog.iter().enumerate() {
         let [a, bb, c, d] = ri.args.map(|r| regs[r as usize]);
         let e = ri.extra as usize;
         let v = match ri.op {
             Op::X => bx,
             Op::Y => by,
             Op::Z => bz,
-            Op::Const => Interval::point(t.pool[e]),
+            Op::Const => Interval::point(t.buffers.pool[e]),
             Op::Neg => a.neg(),
             Op::Abs => a.abs(),
             Op::Sqrt => a.sqrt(),
@@ -431,13 +439,13 @@ pub(crate) fn eval_box_each<'s>(
                 Interval::select_lt(a, bb, c, d)
             }
             Op::Atan2 => a.atan2(bb),
-            Op::PowConst => a.pow_const(t.pool[e]),
+            Op::PowConst => a.pow_const(t.buffers.pool[e]),
             Op::Row => {
-                let k = &t.pool[e..e + 4];
+                let k = &t.buffers.pool[e..e + 4];
                 a.scale(k[0]).add(bb.scale(k[1])).add(c.scale(k[2])).shift(k[3])
             }
             Op::BoxBound => {
-                let k = &t.pool[e..e + 6];
+                let k = &t.buffers.pool[e..e + 6];
                 let qx = a.shift(-k[0]).abs().shift(-k[3]);
                 let qy = bb.shift(-k[1]).abs().shift(-k[4]);
                 let qz = c.shift(-k[2]).abs().shift(-k[5]);
@@ -449,8 +457,8 @@ pub(crate) fn eval_box_each<'s>(
             }
             Op::Grid3 => {
                 let (tb, vals) = rows(t, ri.extra);
-                let sum = &t.grid_summaries[ri.extra as usize];
-                grid_box(&tb.head, vals, sum, &t.grid_blocks, [a, bb, c])
+                let sum = &t.buffers.grid_summaries[ri.extra as usize];
+                grid_box(&tb.head, vals, sum, &t.buffers.grid_blocks, [a, bb, c])
             }
         };
         regs[ri.out as usize] = v;
@@ -577,9 +585,9 @@ pub fn simplify_with<'a>(t: &Tape<'_>, choices: Choices<'_>, alloc: Alloc<'a>, p
     if choices.of.len() as u64 != u64::from(t.sites) {
         return Err(CompileError::WrongChoices { sites: u64::from(t.sites), given: choices.of.len() as u64 });
     }
-    let mut site = with alloc = alloc { crate::work_vec::<Choice>(t.instrs.len()) };
+    let mut site = with alloc = alloc { crate::work_vec::<Choice>(t.buffers.instrs.len()) };
     let mut choice_iter = choices.of.iter().copied();
-    for &Instr { op, .. } in t.instrs.iter() {
+    for &Instr { op, .. } in t.buffers.instrs.iter() {
         let value = if op.choice() {
             choice_iter.next().unwrap_or(Choice::Both)
         } else {
@@ -671,14 +679,14 @@ fn run_grad<R: GradLane>(t: &Tape<'_>, regs: &mut [[R; 4]], x: R, y: R, z: R, un
     let zero = R::splat(0.0);
     let one = R::splat(1.0);
     let z4 = [zero; 4];
-    for ri in t.prog.iter() {
+    for ri in t.buffers.prog.iter() {
         let [a, b, c, d] = ri.args.map(|r| regs[r as usize]);
         let e = ri.extra as usize;
         let mut g = match ri.op {
             Op::X => [x, one, zero, zero],
             Op::Y => [y, zero, one, zero],
             Op::Z => [z, zero, zero, one],
-            Op::Const => [R::splat(t.pool[e]), zero, zero, zero],
+            Op::Const => [R::splat(t.buffers.pool[e]), zero, zero, zero],
             Op::Neg => lin_r(-one, a, zero, z4),
             Op::Abs => {
                 let sgn = if unsigned_abs { one } else { R::select(a[0].lt(zero), -one, one) };
@@ -706,19 +714,19 @@ fn run_grad<R: GradLane>(t: &Tape<'_>, regs: &mut [[R; 4]], x: R, y: R, z: R, un
                 select4(m, lin_r(b[0] / q, a, -a[0] / q, b), z4)
             }
             Op::PowConst => {
-                let k = t.pool[e];
+                let k = t.buffers.pool[e];
                 let pos = zero.lt(a[0]);
                 let safe_a = R::select(pos, a[0], one);
                 let dp = R::select(pos, R::splat(k) * blaze_math::pow(safe_a, R::splat(k - 1.0)), zero);
                 lin_r(dp, a, zero, z4)
             }
             Op::Row => {
-                let k = &t.pool[e..e + 4];
+                let k = &t.buffers.pool[e..e + 4];
                 let ab = lin_r(R::splat(k[0]), a, R::splat(k[1]), b);
                 lin_r(one, ab, R::splat(k[2]), c)
             }
             Op::BoxBound => {
-                let k = &t.pool[e..e + 6];
+                let k = &t.buffers.pool[e..e + 6];
                 let mut best = [R::splat(f64::NEG_INFINITY), zero, zero, zero];
                 for (q, (ci, hi)) in core::iter::zip([a, b, c], [(k[0], k[3]), (k[1], k[4]), (k[2], k[5])]) {
                     let diff = q[0] - R::splat(ci);
@@ -751,10 +759,10 @@ fn run_grad<R: GradLane>(t: &Tape<'_>, regs: &mut [[R; 4]], x: R, y: R, z: R, un
         g[0] = match ri.op {
             Op::X | Op::Y | Op::Z | Op::Const | Op::Min | Op::Max | Op::Select | Op::BoxBound | Op::Path2 | Op::Grid3 => g[0],
             Op::Row => {
-                let k = &t.pool[e..e + 4];
+                let k = &t.buffers.pool[e..e + 4];
                 ((R::splat(k[0]) * a[0] + R::splat(k[1]) * b[0]) + R::splat(k[2]) * c[0]) + R::splat(k[3])
             }
-            op => pure(op, a[0], b[0], c[0], d[0], if op == Op::PowConst { t.pool[e] } else { 0.0 }, recip),
+            op => pure(op, a[0], b[0], c[0], d[0], if op == Op::PowConst { t.buffers.pool[e] } else { 0.0 }, recip),
         };
         regs[ri.out as usize] = g;
     }
@@ -769,8 +777,8 @@ pub fn eval_grad(t: &Tape<'_>, p: Vec3, s: &mut Scratch<'_>) -> (f64, Vec3) {
 /// [`eval_grad`] through the plant seam.
 pub fn eval_grad_with(t: &Tape<'_>, p: Vec3, s: &mut Scratch<'_>, plant: impl Planted<CadPlant>) -> (f64, Vec3) {
     let unsigned_abs = plant.has(CadPlant::GradAbsSignIgnored);
-    with alloc = s.alloc { ensure(&mut s.grads, t.regs, [0.0; 4]) };
-    let r = run_grad(t, &mut s.grads, p.x, p.y, p.z, unsigned_abs, false);
+    with alloc = s.buffers.alloc { ensure(&mut s.buffers.grads, t.regs, [0.0; 4]) };
+    let r = run_grad(t, &mut s.buffers.grads, p.x, p.y, p.z, unsigned_abs, false);
     (r[0], Vec3::new(r[1], r[2], r[3]))
 }
 
@@ -846,16 +854,16 @@ pub fn eval_grads_with(
     let recip = plant.has(CadPlant::VectorDivReciprocal);
     let (tail, rem_vals, rem_grads) = match lanes {
         Lanes::One => (pts, vals, grads),
-        Lanes::Four => with alloc = s.alloc { grad_vectors(t, pts, vals, grads, &mut s.grads_four, unsigned_abs, recip) },
-        Lanes::Eight => with alloc = s.alloc { grad_vectors(t, pts, vals, grads, &mut s.grads_eight, unsigned_abs, recip) },
+        Lanes::Four => with alloc = s.buffers.alloc { grad_vectors(t, pts, vals, grads, &mut s.buffers.grads_four, unsigned_abs, recip) },
+        Lanes::Eight => with alloc = s.buffers.alloc { grad_vectors(t, pts, vals, grads, &mut s.buffers.grads_eight, unsigned_abs, recip) },
     };
     if !rem_vals.is_empty() {
-        with alloc = s.alloc { ensure(&mut s.grads, t.regs, [0.0; 4]) };
+        with alloc = s.buffers.alloc { ensure(&mut s.buffers.grads, t.regs, [0.0; 4]) };
         for ((v_out, g_out), (&x, (&y, &z))) in core::iter::zip(
             core::iter::zip(rem_vals.iter_mut(), rem_grads.iter_mut()),
             core::iter::zip(tail.x.iter(), core::iter::zip(tail.y.iter(), tail.z.iter())),
         ) {
-            let r = run_grad(t, &mut s.grads, x, y, z, unsigned_abs, false);
+            let r = run_grad(t, &mut s.buffers.grads, x, y, z, unsigned_abs, false);
             *v_out = r[0];
             *g_out = Vec3::new(r[1], r[2], r[3]);
         }

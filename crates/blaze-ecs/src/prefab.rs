@@ -105,6 +105,13 @@ impl TreeInstance {
         self.slots.get(name).copied()
     }
 
+    /// Iterate the bindings resolved by [`Self::slot`] in ascending slot-name order.
+    /// Names borrow the instance metadata. Iteration allocates nothing and does not borrow the world.
+    #[inline]
+    pub fn slots(&self) -> impl ExactSizeIterator<Item = (&str, Entity)> + '_ {
+        self.slots.iter().map(|(name, entity)| (name.as_str(), *entity))
+    }
+
     /// Number of entities spawned in this tree (including the root).
     #[inline]
     pub fn len(&self) -> usize {
