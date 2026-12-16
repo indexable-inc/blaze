@@ -2222,7 +2222,7 @@ fn order_join_build_sides(plan: &mut LogicalPlan, id: PlanId, stats: &mut OptSta
             if chosen != prev {
                 stats.join_build_swaps += 1;
             }
-            if let Some(PlanOp::HashJoin { build_side, .. }) = plan.nodes.get_mut(id.0) {
+            if let Some(PlanOp::HashJoin { build_side, .. }) = plan.nodes.get_mut_at(id.0) {
                 *build_side = chosen;
             }
             est_l.min(est_r)

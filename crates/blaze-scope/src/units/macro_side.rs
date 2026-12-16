@@ -29,8 +29,10 @@
 
 #![blaze::sans_io]
 
+use blaze_expand::seen::SeenRoot;
+use blaze_hash::cap::Map;
 use blaze_id::{ContentId, CrateItemKey};
-use blaze_manifest::lock::Lock;
+use blaze_manifest::lock::{Lock, LockId};
 use blaze_own::cap::Vec;
 use blaze_own::Alloc;
 use blaze_toolchain::{Role, ToolchainView, UnitKind as ToolchainKind, UnitRow};
@@ -90,7 +92,7 @@ pub struct RefusedCrate<'a> {
 pub(super) fn add_macro_side<'a>(
     graph: &'a UnitGraph<'_>,
     lock: &'a Lock<'_>,
-    members: &[super::Member<'a>],
+    members: &Map<LockId, SeenRoot<'a>>,
     view: ToolchainView<'a>,
     at_of: &[usize],
     crates: &mut GuardedVec<'a, UnitCrate<'a>>,
@@ -101,7 +103,7 @@ pub(super) fn add_macro_side<'a>(
     let units = graph.units.as_slice();
     let mut macros = guard(Vec::new(), alloc);
     for (at, u) in units.iter().enumerate() {
-        if at_of[at] != usize::MAX && super::macro_crate::is_macro_crate(units, at) && members.iter().any(|m| m.id() == u.package) {
+        if at_of[at] != usize::MAX && super::macro_crate::is_macro_crate(units, at) && members.contains_key(&u.package) {
             macros.0.push(at);
         }
     }
@@ -192,7 +194,7 @@ pub(super) fn add_macro_side<'a>(
             implicit,
             root,
             shown_from: base,
-            seen: super::seen_of(members, u.package),
+            seen: members.get(&u.package).copied().unwrap_or(SeenRoot::Package),
             features,
             deps,
             cfg,

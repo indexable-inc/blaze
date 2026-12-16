@@ -14,6 +14,7 @@
 //! (`InvocationCollector::take_first_attr`). Which one is the cells' answer, so the item is sent
 //! as calls ([`CallRole`]) and lowered by its keep call when no name took it.
 
+use blaze_hash::cap::Set;
 use blaze_own::Alloc;
 use blaze_own::cap::Vec;
 use blaze_surface::{AttrKind, CallRole, CallShape, Item, ItemDetail, ItemIndex, MacroCallDecl};
@@ -105,12 +106,12 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
         self.derive_calls(idx, item, at, &attrs.derives[run..upto], whole);
         let place = self.call_in_text(idx, item, whole);
         let tokens = self.call_tokens(whole, crate::nested_input::InputCut::Whole);
-        let mut takers = guard(Vec::<&'t str>::new(), self.scratch);
+        let mut takers = guard(Set::<&'t str>::new(), self.scratch);
         for (&name, &derives_before) in attrs.others[answered..end].iter().zip(attrs.derives_before[answered..end].iter()) {
-            if takers.0.contains(&name) {
+            let first = with alloc = self.scratch { takers.0.insert(name) };
+            if !first {
                 continue;
             }
-            with alloc = self.scratch { takers.0.push(name); }
             let Some(parsed) = parse_path(name, self.krate, self.alloc) else {
                 self.note(LowerNoteKind::AttrMacroNotLowered { attr: name }, at, name);
                 continue;
@@ -145,7 +146,11 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
     /// place. A variant or a field a false `cfg` removes is passed over with what it holds (rustc
     /// strips it before the derive sees the item).
     fn member_checks(&mut self, idx: ItemIndex, item: &Item, sent: &[&'t str]) using alloc: Alloc<'_> {
-        // (name, the offset of the entry it is first written on): few per item, so a list.
+        let mut seen = guard(Set::new(), alloc);
+        for &name in sent {
+            seen.0.insert(name);
+        }
+        // Preserve first-use order independently of the membership index.
         let mut uses = guard(Vec::<(&'t str, u32)>::new(), alloc);
         let outline = self.outline;
         let end = item.end.at();
@@ -172,8 +177,8 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
             // One-segment names alone: a helper is one segment, and a path on a member is an
             // attribute macro in a field's place, not checked (the stated limit above).
             for &name in read.others.iter().filter(|name| !name.contains("::")) {
-                if !sent.contains(&name) {
-                    push_once(&mut uses.0, name, member.range.start);
+                if seen.0.insert(name) {
+                    uses.0.push((name, member.range.start));
                 }
             }
             at += 1;
@@ -208,12 +213,5 @@ pub(super) fn ran_before(attrs: &Attrs<'_, '_>, answered: usize) -> usize {
     match answered.checked_sub(1) {
         Some(last) => attrs.derives_before[last],
         None => 0,
-    }
-}
-
-/// `name` at `offset`, unless already listed (the first place is kept).
-fn push_once<'t>(uses: &mut Vec<(&'t str, u32)>, name: &'t str, offset: u32) using alloc: Alloc<'_> {
-    if !uses.iter().any(|&(listed, _)| listed == name) {
-        uses.push((name, offset));
     }
 }

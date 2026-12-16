@@ -273,7 +273,8 @@ pub(crate) fn unroot_checkout<D: Driver>(
     if unrooted == 0 {
         return Ok(0);
     }
-    let bases = match removed_pointer.map(|_| root_pointer(BASES_ROOT)).transpose()?.flatten() {
+    let bases_pointer = if removed_pointer.is_some() { root_pointer(BASES_ROOT)? } else { None };
+    let bases = match bases_pointer {
         Some(key) => lent.get(&blaze_cas::Key(key.0)).map_err(crate::store::PlaceError::from)?
             .and_then(|held| decode_bases(held.bytes, frame)),
         None => None,
@@ -7274,8 +7275,8 @@ mod reach_shard_tests {
                 .expect("publish after start");
             lent.commit().expect("commit deferred roots");
             assert_eq!(names.map(|name| lent.root_named(name).expect("deferred root")), immediate);
-            assert!(verified.verify(&lent, tc_old, rec_old).is_ok());
-            assert!(verified.verify(&lent, tc_old, rec_old).is_ok());
+            verified.verify(&lent, tc_old, rec_old).expect("verify the published scope");
+            verified.verify(&lent, tc_old, rec_old).expect("reuse the verified scope");
             assert_eq!(verified.held.len(), 1);
             // Unroot checkout + toolchain reach so ONLY `tc_root` + `tc_root.answer` survive.
             for (rname, _) in lent.roots() {
@@ -7297,8 +7298,10 @@ mod reach_shard_tests {
             lent.commit().expect("commit compact");
             assert!(lent.tag_of(&blaze_cas::Key(rec_old.0)).expect("probe").is_none(), "rec_old must be swept by compaction");
             assert_ne!(verified.generation, Some(lent.generation()));
-            assert!(matches!(verified.verify(&lent, tc_old, rec_old),
-                Err(crate::engine_answer_rows::PublishError::ScopeRecord { record, .. }) if record == rec_old));
+            match verified.verify(&lent, tc_old, rec_old).expect_err("the scope was swept") {
+                crate::engine_answer_rows::PublishError::ScopeRecord { record, .. } => assert_eq!(record, rec_old),
+                error => panic!("unexpected verification failure: {error:?}"),
+            }
             assert!(verified.held.is_empty());
             assert!(lent.has_root(tc_root.as_str()), "stale tool-base pointer root remains live");
             assert!(!lent.has_root(tc_reach.as_str()), "stale tool-base reach root was unrooted");

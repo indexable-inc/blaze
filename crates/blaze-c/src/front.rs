@@ -166,14 +166,15 @@ pub struct FrontError {
 
 /// A C front end, a machine on D170 C5's shape.
 pub trait CFrontEnd<'a> {
-    fn step(&mut self, now: u64, input: FrontInput<'_>) -> Result<(), FrontError>;
+    /// Advance in place. The caller retains the machine even on a failed step.
+    fn step(#[blaze::consumes] &mut self, now: u64, input: FrontInput<'_>) -> Result<(), FrontError>;
     /// The ask out, if any: borrowed from the front end, unchanged until it is stepped.
     fn next_effect(&self) -> Option<FrontEffect<'_>>;
     /// When it must next be stepped (with [`FrontInput::Tick`]) whatever happens.
     fn next_deadline(&self) -> Option<u64>;
     fn state(&self) -> FrontState;
-    /// The model, once [`FrontState::Done`].
-    fn finish(self) -> Result<DeclsBuilder<'a>, FrontError>;
+    /// Consume the machine, handing over its model once [`FrontState::Done`].
+    fn finish(#[blaze::consumes] self) -> Result<DeclsBuilder<'a>, FrontError>;
 }
 
 /// The target facts the record carries.

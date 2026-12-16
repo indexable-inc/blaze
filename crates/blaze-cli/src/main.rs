@@ -1709,9 +1709,15 @@ fn telemetry_level(args: &bstd::args::Args) -> bstd::telemetry::Level {
     }
 }
 
-/// Why main.rs drops an error on purpose ([`bstd::error::ignored`]): one variant per reason.
+/// Shared reasons for consuming a CLI error through [`bstd::error::ignored`].
 #[derive(Clone, Copy)]
 enum Ignore {
+    /// The next layer receives the full diagnostic in its own error format.
+    ReturnedAsText,
+    /// A malformed command must pass to the local parser for its diagnostic.
+    ParseLocally,
+    #[cfg(test)]
+    AssertedFailure,
     /// A command's error, written on stderr as its answer.
     SaidOnStderr,
     /// A command's error, written as a structured JSON-RPC error response as its answer.
@@ -1725,6 +1731,10 @@ enum Ignore {
 impl bstd::error::Why for Ignore {
     fn id(self) -> &'static str {
         match self {
+            Ignore::ReturnedAsText => "returned-as-text: the returned error includes the original diagnostic",
+            Ignore::ParseLocally => "parse-locally: routing refused the command and the local parser reports its error",
+            #[cfg(test)]
+            Ignore::AssertedFailure => "asserted-failure: the test verified the expected refusal",
             Ignore::SaidOnStderr => "said-on-stderr: the error is written whole on stderr (`error: ` and its words) and the command exits `program::NOT_RUN`, its answer",
             Ignore::SaidInRpc => "said-in-rpc: the error is written whole as a structured JSON-RPC error response and the command exits with its answer",
             Ignore::ErrorReturned => "error-returned: stderr refused the line naming the command's error; that error is returned to the exit path, which names it, and the refused write has nowhere else to be said",
@@ -4372,7 +4382,9 @@ mod tests {
     fn github_run_rejects_build_only_bundle_flags() {
         for option in ["--bundle=all", "--emit=bundle"] {
             let args = target_args(&["blaze", "run", option, "github:BurntSushi/ripgrep"]);
-            assert!(matches!(flags(&args), Err(CliError::Usage(_) | CliError::UsageText(_))), "{option}");
+            let Err(error) = flags(&args) else { panic!("accepted {option}") };
+            assert!(matches!(&error, CliError::Usage(_) | CliError::UsageText(_)), "{option}");
+            bstd::error::ignored(error, crate::Ignore::AssertedFailure);
         }
     }
 

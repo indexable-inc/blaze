@@ -47,7 +47,7 @@ use crate::{
     Alloc, Arena, Bump, DropWith, Heap4Plant, LenIdx, Pack,
     btree::{self, RawBTree},
     error::{AllocFailure, MOST_COUNT, abort_count_overflow, fail, fail_in},
-    indexed_vec::{PtrRepr, RawParts},
+    indexed_vec::RawParts,
     packed,
     planted::{NoPlant, Planted},
     raw_soa::RawSoa,
@@ -652,7 +652,7 @@ impl<T> VecIdx<T, usize> {
     #[blaze::consumes]
     pub fn into_raw_parts(self) -> (NonNull<T>, usize, usize) {
         let raw = self.into_raw();
-        (raw.ptr, raw.len, raw.cap)
+        (raw.ptr_non_null(), raw.len, raw.cap)
     }
 }
 
@@ -1294,7 +1294,7 @@ impl<T, I: LenIdx> VecIdx<MaybeUninit<T>, I> {
     #[blaze::consumes]
     pub unsafe fn assume_init(self) -> VecIdx<T, I> {
         let Self { raw } = self;
-        let ptr = I::Ptr::<T>::from_non_null(raw.ptr_non_null().cast());
+        let ptr = raw.ptr;
         VecIdx { raw: RawParts { ptr, len: raw.len, cap: raw.cap, _owns: PhantomData } }
     }
 }
@@ -5568,6 +5568,35 @@ mod tests {
         cap::{Box, CompactString, CompactVec, SmallString, SmallVec, String, Vec, VecIdx},
         testing::{Counting, every_failure, heap},
     };
+
+    #[test]
+    fn indexed_elements_shorten_and_dangling_pointers_keep_alignment() {
+        fn shorten<'s, 'l: 's, I: crate::LenIdx>(v: &'s VecIdx<&'l &'l u8, I>) -> &'s VecIdx<&'s &'s u8, I> {
+            v
+        }
+
+        #[repr(align(256))]
+        struct Aligned;
+
+        fn check<I: crate::LenIdx>() using alloc: Alloc<'_> {
+            let mut refs = VecIdx::<&'static &'static u8, I>::new();
+            refs.push(&&7);
+            assert_eq!(**shorten(&refs)[0], 7);
+            refs.free();
+
+            let mut aligned = VecIdx::<Aligned, I>::new();
+            assert!(aligned.as_ptr().is_aligned());
+            aligned.push(Aligned);
+            assert!(aligned.as_ptr().is_aligned());
+            aligned.free();
+        }
+
+        with alloc = heap().alloc() {
+            check::<u16>();
+            check::<u32>();
+            check::<usize>();
+        }
+    }
 
     #[test]
     fn cap_flat_map_and_set_roundtrip() {

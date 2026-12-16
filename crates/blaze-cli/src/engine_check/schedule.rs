@@ -611,7 +611,7 @@ mod stream_tests {
         assert!(stream.stage(ItemKey(2), check, &columns()).is_none());
         assert_eq!(stream.front.typed_len(), 1);
         let result = blaze_own::Box::into_inner(stream).finish(|_, _, _| panic!("cancelled front escaped"));
-        assert!(matches!(result, Ok(None)));
+        assert!(result.expect("finish cancelled stream").is_none());
     }
 
     #[test]
@@ -629,7 +629,7 @@ mod stream_tests {
                 pending.confirm(facts);
             }
             let result = blaze_own::Box::into_inner(stream).finish(|_, _, _| panic!("ambiguous item escaped"));
-            assert!(matches!(result, Ok(None)));
+            assert!(result.expect("finish duplicate stream").is_none());
         }
     }
 
@@ -639,7 +639,7 @@ mod stream_tests {
         let check = Name::new(Kind::BodyCheck, ContentId([3; 32]));
         assert!(stream.stage(ItemKey(1), check, &columns()).is_some());
         let result = blaze_own::Box::into_inner(stream).finish(|_, _, _| panic!("unwitnessed item escaped"));
-        assert!(matches!(result, Ok(None)));
+        assert!(result.expect("finish unwitnessed stream").is_none());
     }
 
     #[test]

@@ -122,11 +122,6 @@ impl<'a, T> GuardedVec<'a, T> {
         self.0.remove_swap(index)
     }
 
-    #[inline]
-    pub(crate) fn remove_shift(&mut self, index: usize) -> T {
-        self.0.remove_shift(index)
-    }
-
     pub(crate) fn retain(&mut self, mut keep: impl FnMut(&T) -> bool) {
         let mut kept = 0;
         for read in 0..self.len() {
@@ -445,9 +440,9 @@ mod tests {
         let mut values = GuardedVec::from_iter_in((0..8).map(|i| Counted(i, &drops)), Alloc::global());
         values.retain(|item| item.0 % 2 == 1);
         assert_eq!(drops.get(), 4);
-        let removed = values.remove_shift(1);
+        let removed = values.remove_swap(1);
         assert_eq!(removed.0, 3);
-        assert!(values.iter().map(|item| item.0).eq([1, 5, 7]));
+        assert!(values.iter().map(|item| item.0).eq([1, 7, 5]));
         drop(values);
         assert_eq!(drops.get(), 7);
         drop(removed);

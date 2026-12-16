@@ -525,6 +525,33 @@ fn get_flags<A: Allocator>(col: Column<'_>, dst: &mut Vec<u8, A>) -> Result<()> 
     Ok(())
 }
 
+// Sparse bitset over all u16 types. Only occupied words need storage, at
+// most one per palette entry plus the first type that forces raw encoding.
+struct PaletteSet {
+    word: [u16; 1024],
+    bits: [u64; 257],
+    used: usize,
+}
+
+impl PaletteSet {
+    fn new() -> Self {
+        Self { word: [u16::MAX; 1024], bits: [0; 257], used: 0 }
+    }
+
+    fn insert(&mut self, ty: u16) -> bool {
+        let id = &mut self.word[usize::from(ty >> 6)];
+        if *id == u16::MAX {
+            *id = self.used as u16;
+            self.used += 1;
+        }
+        let word = &mut self.bits[usize::from(*id)];
+        let bit = 1u64 << (ty & 63);
+        let fresh = *word & bit == 0;
+        *word |= bit;
+        fresh
+    }
+}
+
 // A nonempty column starts with the u16 palette size (0 means raw).
 // A singleton needs only the palette itself. Indices are low nibble first.
 fn put_types(out: &mut impl Output, tys: &[u16]) {
@@ -532,9 +559,10 @@ fn put_types(out: &mut impl Output, tys: &[u16]) {
         return;
     }
     let mut palette = [0u16; 256];
+    let mut seen = PaletteSet::new();
     let mut n = 0;
     for &ty in tys {
-        if !palette[..n].contains(&ty) {
+        if seen.insert(ty) {
             if n == 256 {
                 out.write_bytes(&0u16.to_le_bytes());
                 for &t in tys {
@@ -553,7 +581,25 @@ fn put_types(out: &mut impl Output, tys: &[u16]) {
     if n == 1 {
         return;
     }
-    let index = |ty| palette[..n].iter().position(|&p| p == ty).expect("collected type") as u8;
+    // Rank within occupied words gives a dense key. Map it back to
+    // first-use order so the wire encoding stays byte-for-byte stable.
+    let mut start = [0u8; 256];
+    let mut count = 0;
+    for (i, &bits) in seen.bits[..seen.used].iter().enumerate() {
+        // Each word is nonempty, so its first index is at most 255.
+        start[i] = count as u8;
+        count += bits.count_ones();
+    }
+    let rank = |ty: u16| {
+        let id = usize::from(seen.word[usize::from(ty >> 6)]);
+        let below = (1u64 << (ty & 63)) - 1;
+        usize::from(start[id]) + (seen.bits[id] & below).count_ones() as usize
+    };
+    let mut by_rank = [0u8; 256];
+    for (i, &ty) in palette[..n].iter().enumerate() {
+        by_rank[rank(ty)] = i as u8;
+    }
+    let index = |ty| by_rank[rank(ty)];
     if n <= 16 {
         for pair in tys.chunks(2) {
             let hi = if pair.len() == 2 { index(pair[1]) << 4 } else { 0 };
@@ -590,9 +636,10 @@ fn get_types<A: Allocator>(col: Column<'_>, dst: &mut Vec<u16, A>, compounds: us
         return Ok(());
     }
     let mut palette = [0u16; 256];
+    let mut seen = PaletteSet::new();
     for i in 0..n {
         let ty = read(take(&mut bytes, 2)?);
-        if !valid(Ty(ty)) || palette[..i].contains(&ty) {
+        if !valid(Ty(ty)) || !seen.insert(ty) {
             return Err(Error::InvalidType);
         }
         palette[i] = ty;
@@ -1354,6 +1401,36 @@ mod codec_tests {
         dst.clear();
         assert_eq!(get_flags(Column { n, bytes: &[0] }, &mut dst), Err(Error::Truncated));
         assert_eq!(get_flags(Column { n, bytes: &[0, 0] }, &mut dst), Err(Error::CorruptStream));
+    }
+
+    #[test]
+    fn palette_preserves_first_use_across_sparse_words_and_rejects_duplicates() {
+        let types = [0xffff, 0x8000, 0xffc0, 0xffff, 0x8000];
+        let mut bytes = Bytes::<u8, TestHeap>::new_in(TestHeap);
+        put_types(&mut bytes, &types);
+        assert_eq!(&bytes[..], &[3, 0, 255, 255, 0, 128, 192, 255, 0x10, 0x02, 0x01]);
+        bytes[6] = 255;
+        let mut decoded = Vec::new_in(TestHeap);
+        assert_eq!(
+            get_types(Column { n: types.len(), bytes: &bytes }, &mut decoded, 32768),
+            Err(Error::InvalidType)
+        );
+    }
+
+    #[test]
+    fn one_type_per_word_fills_palette_then_switches_to_raw() {
+        let mut types = Vec::new_in(TestHeap);
+        for i in 0..257 {
+            types.push(Ty::compound(i * 64).unwrap().0);
+        }
+        for n in [256, 257] {
+            let mut bytes = Bytes::<u8, TestHeap>::new_in(TestHeap);
+            put_types(&mut bytes, &types[..n]);
+            assert_eq!(&bytes[..2], if n == 256 { &[0, 1] } else { &[0, 0] });
+            let mut decoded = Vec::new_in(TestHeap);
+            get_types(Column { n, bytes: &bytes }, &mut decoded, 32768).unwrap();
+            assert_eq!(&decoded[..], &types[..n]);
+        }
     }
 
     #[test]

@@ -2920,7 +2920,11 @@ fn native_builder(producers: &Producers) -> Result<Builder, SelfCompileError> {
             producers.get::<CodeBuilder>(),
             isa,
         ))
-        .map_err(|e| SelfCompileError::Failed(std::format!("building native host code: {e}")))
+        .map_err(|e| {
+            let failure = SelfCompileError::Failed(std::format!("building native host code: {e}"));
+            bstd::error::ignored(e, crate::Ignore::ReturnedAsText);
+            failure
+        })
 }
 
 fn sorted_features_match(unit: &Unit<'_>, want_sorted: &[&str]) -> bool {

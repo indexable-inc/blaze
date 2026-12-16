@@ -3879,9 +3879,9 @@ fn fn_trait_with_nested_invariant_hrtb_dyn_allows_alpha_renaming() {
 }
 
 /// Regression test for covariant `ADT<'a>` inside `Ref::map`-style `for<'s> FnOnce(&'s T) -> &'s U`:
-/// `FnOnce<Args, Output = Ret>` is a trait bound, so `Args` and `Output` are equated (`Variance::In`)
-/// rather than one-way subtyped (`Variance::Co`). Without invariance on `Args`, a closure or `fn`
-/// pointer taking `&'e Cov<'c>` receives only `'T: 'c` (covariant), leaving its own well-formedness
+/// A closure's inferred tuple must match `Args` in `FnOnce<Args, Output = Ret>`.
+/// Without invariance on `Args`, a closure taking `&'e Cov<'c>` receives only
+/// `'T: 'c` (covariant), leaving its own well-formedness
 /// requirement `'c: '?e` undischarged by the goal's `'T: '!s`, which falsely forces `'a` to outlive
 /// the skolemized `for<'s>` placeholder (as hit on `Recorder::mod_blooms` and `recorded_prefix`).
 #[test]
@@ -3994,11 +3994,17 @@ fn hrtb_fn_trait_equates_covariant_arg_and_discharges_implied_bound() {
         )
     };
     assert_eq!(res, Ok(()), "POSITIVE (Closure): Ref::map-style closure over covariant Cov<'a> must lower cleanly: {res:?}");
+    assert!(!rec.placeholders.is_empty(), "the goal must introduce a rigid lifetime");
+    assert!(reach(&rec, 1).contains(&2) && reach(&rec, 2).contains(&1), "closure and goal must agree on T: {:?}", rec.subsets);
+    let from_item = reach(&rec, 0);
+    for &ph in rec.placeholders.iter() {
+        assert!(!from_item.contains(&ph), "the item lifetime must not reach the binder: {:?}", rec.subsets);
+    }
 
     // 2. NEGATIVE (unrelated lifetimes): `take(x: Cov<'0>, |c: &Cov<'1>| ...)` MUST still constrain
     // Origin(0) ('a) to outlive Origin(1) ('b) — sound rejection when `'a` and `'b` are unrelated.
     assert!(
-        reach(&rec, 0).contains(&1),
+        from_item.contains(&1) && rejects(&rec, &[], &[0, 1]),
         "NEGATIVE: passing Cov<'0> with callable expecting Cov<'1> must require '0: '1: subsets={:?}",
         rec.subsets,
     );

@@ -1,7 +1,7 @@
 //! Optimized code and lowered IR cache.
 
 use super::*;
-use blaze_cas::plain::{ExtentError, ExtentFamily, ExtentSpec};
+use blaze_cas::plain::{ExtentError, ExtentFamily, ExtentSpec, SnapshotError};
 use blaze_ids::extent::{ExtentRef, STORE_EXTENT_ALIGNMENT};
 
 fn target_bytes(isa: Isa) -> [u8; 3] {
@@ -485,7 +485,15 @@ fn extent_failure(error: ExtentError) -> LentError {
         ExtentError::Store(why) => return LentError::Store { doing, why },
         ExtentError::Snapshot(why) => {
             std::eprintln!("blaze: unexpected snapshot failure while {doing}: {why}");
-            "unexpected snapshot failure on a lent code extent"
+            match why {
+                SnapshotError::Lent { why, .. } => return why,
+                SnapshotError::LazyMap { why, .. } => return LentError::Store { doing, why },
+                SnapshotError::PointerTag { key } => return LentError::PointerTag { key },
+                SnapshotError::NotWhole { .. } => "incomplete snapshot of optimized code",
+                SnapshotError::TooManySegments { .. } => "too many snapshot segments for optimized code",
+                SnapshotError::Alloc { .. } => "snapshot segment allocation failed for optimized code",
+                SnapshotError::Unpublished { .. } => "unpublished optimized code in snapshot",
+            }
         }
         ExtentError::Misaligned => "misaligned optimized code extent",
         ExtentError::InvalidSpec => "invalid optimized code extent specification",
@@ -587,8 +595,12 @@ fn save_local_opt_record<D: Driver>(
     let tag = ReservedTag::Code.tag();
     let previous = match opt_target(lent, ptr) {
         Ok(previous) => previous,
-        Err(mismatch @ LentError::TargetTag { target, .. }) if !matches!(kind, OptPointer::Dependencies) => {
-            let held = local_code_extent(lent, ptr, target)?.ok_or(mismatch)?.bytes();
+        Err(LentError::TargetTag { name, target, want, found }) => {
+            let mismatch = || LentError::TargetTag { name, target, want, found };
+            if matches!(kind, OptPointer::Dependencies) {
+                return Err(mismatch());
+            }
+            let held = local_code_extent(lent, ptr, target)?.ok_or_else(mismatch)?.bytes();
             if held != bytes {
                 return Err(LentError::TwoValues {
                     namespace: Namespace::LOCAL, held_namespace: Namespace::LOCAL,
@@ -621,7 +633,7 @@ fn save_local_opt_record<D: Driver>(
             lent.flush_payloads_par(&blaze_cas::plain::Serial)?;
         }
         let target = lent.admit_extent(Namespace::LOCAL, spec, bytes).map_err(extent_failure)?.key();
-        let extent_tag = lent.tag_of(&target)?.ok_or(LentError::PointsAtNothing { name: ptr, target })?;
+        let extent_tag = lent.tag_of(&target)?.ok_or_else(|| LentError::PointsAtNothing { name: ptr, target })?;
         lent.point(extent_tag, &ptr, &target)?;
         return Ok((target, true));
     }
@@ -691,7 +703,7 @@ pub(super) fn resolve_image_opt_override<'f, 'r, 'a, 'm: 'f, F: Front, D: Driver
     while next < pending.len() {
         let symbol = pending[next];
         next += 1;
-        let row = *rows.get(&symbol).ok_or(ParentError::BootGroups { what: "opt probe without baseline" })?;
+        let row = *rows.get(&symbol).ok_or_else(|| ParentError::BootGroups { what: "opt probe without baseline" })?;
         selected.clear();
         let front = lazy.image_sources().0;
         let (ptr, rec, code_bytes) = match load_opt_cas_for_machine_with_deps(

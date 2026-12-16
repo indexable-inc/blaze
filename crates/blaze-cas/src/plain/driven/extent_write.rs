@@ -36,7 +36,7 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
         &mut self, temp: &FileName, len: usize, ns: Namespace, spec: ExtentSpec, data: &[u8],
     ) -> Result<(Key, Segment), ExtentError> {
         let total = len.widen_to::<u64>();
-        let range = spec.extent.checked_range(STORE_EXTENT_ALIGNMENT, total).ok_or(ExtentError::LengthOverflow)?;
+        let range = spec.extent.checked_range(STORE_EXTENT_ALIGNMENT, total).ok_or_else(|| ExtentError::LengthOverflow)?;
         let large = spec.extent.len >= STORE_EXTENT_ALIGNMENT;
         // Allocate never shrinks a stale inode. Reset before preallocation on
         // Linux, macOS and Sim. Otherwise size the file exactly for WriteAt.
@@ -175,7 +175,7 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
         if bytes.len().widen_to::<u64>() != len {
             return Err(ExtentError::CorruptEnvelope);
         }
-        let range = spec.extent.checked_range(STORE_EXTENT_ALIGNMENT, len).ok_or(ExtentError::LengthOverflow)?;
+        let range = spec.extent.checked_range(STORE_EXTENT_ALIGNMENT, len).ok_or_else(|| ExtentError::LengthOverflow)?;
         fill(&mut bytes[range.start..range.end])?;
         let (key, described) = seal_segment_in_place(ns, spec, bytes)?;
         let mut seg = Segment::of(&described, len);

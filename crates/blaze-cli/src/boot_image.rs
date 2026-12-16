@@ -74,12 +74,14 @@ use crate::store::plain_place::StoreAlloc;
 enum Ignore {
     /// A refusal met after the first one `BuildBinder::refused` already holds.
     AfterFirstRefusal,
+    AfterEarlierChunk,
 }
 
 impl bstd::error::Why for Ignore {
     fn id(self) -> &'static str {
         match self {
             Ignore::AfterFirstRefusal => "after-first-refusal: BuildBinder::refused already holds the first failure that the build returns; this later one was met on the way out",
+            Ignore::AfterEarlierChunk => "after-earlier-chunk: the build returns the placement failure at the earliest image offset",
         }
     }
 }
@@ -499,7 +501,7 @@ impl BootImageError {
     // Image workers return Send errors. ParentError also carries non-Send walk
     // state. Keep all admission causes typed. A custom Front can also return
     // arbitrary walk errors. Their text must outlive the caller's local scratch.
-    fn admission(error: ParentError) -> Self {
+    fn admission(#[blaze::consumes] error: ParentError) -> Self {
         if let ParentError::Store { why, .. } = error {
             Self::Store(why)
         } else if let ParentError::Entry { why, .. } = error {
@@ -921,7 +923,7 @@ fn build_image_with_cx(
             // depend on the chosen successor and are applied during placement.
             let footprint = view.code().len().checked_next_multiple_of(1usize << LEAST_CODE_ALIGN)
                 .and_then(|len| u32::try_from(len).ok())
-                .ok_or(BootImageError::Overflow { what: "code footprint" })?;
+                .ok_or_else(|| BootImageError::Overflow { what: "code footprint" })?;
             lengths.push(footprint);
             for_each_direct_call(view, |target| {
                 // BuildBinder also resolves outside calls to matching local slots.
@@ -1055,8 +1057,8 @@ fn build_image_with_cx(
         let offset = if len == 0 {
             NONE_U32
         } else {
-            let off = area_cursor.checked_next_multiple_of(8).ok_or(BootImageError::Overflow { what: "eh align" })?;
-            area_cursor = off.checked_add(len).ok_or(BootImageError::Overflow { what: "eh len" })?;
+            let off = area_cursor.checked_next_multiple_of(8).ok_or_else(|| BootImageError::Overflow { what: "eh align" })?;
+            area_cursor = off.checked_add(len).ok_or_else(|| BootImageError::Overflow { what: "eh len" })?;
             u32::try_from(off).map_err(|_| BootImageError::Overflow { what: "eh off" })?
         };
         with alloc = alloc {
@@ -1166,7 +1168,7 @@ fn build_image_with_cx(
         .map(|(_, d)| d.words());
     let group_counts = sizes.iter().map(|&(_, n)| n);
     let fix_count = datum_counts.chain(group_counts).try_fold(0usize, |total, count| {
-        let count = total.checked_add(count).ok_or(BootImageError::Overflow { what: "fix count" })?;
+        let count = total.checked_add(count).ok_or_else(|| BootImageError::Overflow { what: "fix count" })?;
         if count > MOST_FIXES {
             return Err(BootImageError::LimitExceeded { what: "fixes", count, cap: MOST_FIXES });
         }
@@ -1205,7 +1207,7 @@ fn build_image_with_cx(
         };
         let mut binder = binder_for_row();
         let filled = datum::fill(&dview, CodeSymbol(sym), base_at, &mut binder, dst);
-        if let Some(why) = binder.refused.take() {
+        if let Some(why) = blaze_own::take_option(&mut binder.refused) {
             return Err(why);
         }
         filled.map_err(|why| BootImageError::Fill { symbol: sym, why })?;
@@ -1280,7 +1282,7 @@ fn build_image_with_cx(
         let mut binder = binder_for_row();
         let mut entries = dst.fixes.iter_mut();
         let mut emit = |fix| {
-            *entries.next().ok_or(BootImageError::BadSection { what: "too many group fixes" })? = fix;
+            *entries.next().ok_or_else(|| BootImageError::BadSection { what: "too many group fixes" })? = fix;
             Ok::<(), BootImageError>(())
         };
         let placed = place_resolved(
@@ -1292,14 +1294,14 @@ fn build_image_with_cx(
             dst.relro,
             g.values,
         );
-        if let Some(why) = binder.refused.take() {
+        if let Some(why) = blaze_own::take_option(&mut binder.refused) {
             return Err(why);
         }
         placed.map_err(|why| BootImageError::Place { symbol: g.symbol, why })?;
 
         // Placement already included the addend. Rebase only the target base.
         for (at, target_index) in relro_sites(&view) {
-            let fix_off = relro_off.checked_add(at).ok_or(BootImageError::Overflow { what: "relro word off" })?;
+            let fix_off = relro_off.checked_add(at).ok_or_else(|| BootImageError::Overflow { what: "relro word off" })?;
             let (kind, index) = match target_index {
                 OWN_CODE | OWN_RELRO => (FixKind::CodeBase, 0),
                 t_idx => {
@@ -1558,17 +1560,18 @@ impl<'a> SlabCursor<'a> {
             return Ok(&mut []);
         }
         let off = usize::try_from(off).map_err(|_| BootImageError::Overflow { what: "slab offset" })?;
-        let gap = off.checked_sub(self.offset).ok_or(BootImageError::BadSection { what: "overlapping slab rows" })?;
+        let gap = off.checked_sub(self.offset).ok_or_else(|| BootImageError::BadSection { what: "overlapping slab rows" })?;
         let (row, rest) = core::mem::take(&mut self.rest).get_mut(gap..)
             .and_then(|tail| tail.split_at_mut_checked(len))
-            .ok_or(BootImageError::BadSection { what: "slab row out of range" })?;
+            .ok_or_else(|| BootImageError::BadSection { what: "slab row out of range" })?;
         self.offset = off + len;
         self.rest = rest;
         Ok(row)
     }
 }
 
-// The error slot belongs to the chunk, so failures are reported in image order.
+// Workers borrow disjoint output slots. Pop from the end so that the last
+// error retained is the first one in image order, independent of completion.
 fn place_rows<T: Send>(
     rows: &mut [T],
     alloc: Alloc<'_>,
@@ -1586,19 +1589,41 @@ fn place_rows<T: Send>(
         return run(0, rows, alloc);
     };
     let grain = rows.len().div_ceil(par.workers()).max(1);
-    let mut chunks = with alloc = alloc { Scratch::with_capacity(rows.len().div_ceil(grain)) };
-    for chunk in rows.chunks_mut(grain) {
-        with alloc = alloc { chunks.push((chunk, None)); }
+    let count = rows.len().div_ceil(grain);
+    let mut results = with alloc = alloc { Scratch::with_capacity(count) };
+    for _ in 0..count {
+        with alloc = alloc { results.push(None); }
     }
-    par.for_each_mut_chunks(chunks.as_mut_slice(), 1, |i, batch| {
-        for (chunk, result) in batch {
-            *result = Some(run(i * grain, chunk, heap.local()));
+    {
+        let mut jobs = with alloc = alloc { Scratch::with_capacity(count) };
+        let mut chunks = rows.chunks_mut(grain);
+        for slot in results.as_mut_slice() {
+            let chunk = chunks.next().expect("one output slot per placement chunk");
+            with alloc = alloc { jobs.push((chunk, slot)); }
         }
-    });
-    for (_, result) in chunks.iter_mut() {
-        result.take().ok_or(BootImageError::BadSection { what: "unfinished placement chunk" })??;
+        par.for_each_mut_chunks(jobs.as_mut_slice(), 1, |start, batch| {
+            for (i, (chunk, slot)) in batch.iter_mut().enumerate() {
+                let result = run((start + i) * grain, chunk, heap.local());
+                match **slot {
+                    None => **slot = Some(result),
+                    Some(_) => panic!("placement chunk ran twice"),
+                }
+            }
+        });
     }
-    Ok(())
+    let mut first = Ok(());
+    while let Some(result) = results.pop() {
+        let why = match result {
+            Some(Ok(())) => continue,
+            Some(Err(why)) => why,
+            None => BootImageError::BadSection { what: "unfinished placement chunk" },
+        };
+        if let Err(later) = first {
+            bstd::error::ignored(later, Ignore::AfterEarlierChunk);
+        }
+        first = Err(why);
+    }
+    first
 }
 
 struct GroupDest<'a> {
@@ -1643,7 +1668,7 @@ fn collect_outside(
         if let Some(&idx) = table.map.get(&sym) {
             if !weak {
                 let i = usize::try_from(idx).map_err(|_| BootImageError::Overflow { what: "outside index" })?;
-                let row = table.list.get_mut(i).ok_or(BootImageError::BadSection { what: "outside index out of range" })?;
+                let row = table.list.get_mut(i).ok_or_else(|| BootImageError::BadSection { what: "outside index out of range" })?;
                 row.weak = false;
             }
             return Ok(());
@@ -1712,7 +1737,7 @@ struct BuildBinder<'b> {
 
 impl BuildBinder<'_> {
     fn outside_index(&self, symbol: [u8; 32]) -> Result<u32, BootImageError> {
-        self.outside_map.get(&symbol).copied().ok_or(BootImageError::MissingOutsideName { symbol })
+        self.outside_map.get(&symbol).copied().ok_or_else(|| BootImageError::MissingOutsideName { symbol })
     }
 
     fn fix_for_value(&self, target: Target) -> Result<(FixKind, u32), BootImageError> {
@@ -2012,7 +2037,7 @@ where
             result.first_omission.get_or_insert(reason);
             continue;
         }
-        let (code_bytes, entry, proof) = baseline.ok_or(BootImageError::BadSection { what: "admitted code without entry" })?;
+        let (code_bytes, entry, proof) = baseline.ok_or_else(|| BootImageError::BadSection { what: "admitted code without entry" })?;
         for (symbol, _) in datums.iter() {
             available.insert(*symbol, ());
         }
@@ -2700,10 +2725,10 @@ mod tests {
         };
         let geom = Geometry::for_page_size(16_384).expect("16K geometry");
         let mut image = with alloc = alloc { Scratch::new() };
-        assert!(matches!(
-            build_image(head, &groups, geom, false, alloc, &mut image),
-            Err(BootImageError::DecodeDatum { symbol, .. }) if symbol == datums[0].symbol
-        ));
+        match bstd::test::expect_err(build_image(head, &groups, geom, false, alloc, &mut image)) {
+            BootImageError::DecodeDatum { symbol, .. } => assert_eq!(symbol, datums[0].symbol),
+            other => panic!("expected a bad datum, got {other:?}"),
+        }
         assert!(image.is_empty());
     }
 
@@ -2769,6 +2794,17 @@ mod tests {
         for width in [2, 4] {
             io.with_test_workers(core::num::NonZeroU32::new(width).expect("worker count"), |cx| {
                 assert_eq!(cx.workers(), width);
+                let workers = (crate::store::CxPar::new(cx), shared);
+                let mut attempted = [false; 4];
+                let failed = super::place_rows(&mut attempted, shared.local(), Some(&workers), |i, seen, _| {
+                    *seen = true;
+                    Err(BootImageError::MissingOutsideName { symbol: [u8::try_from(i).expect("row index"); 32] })
+                });
+                match bstd::test::expect_err(failed) {
+                    BootImageError::MissingOutsideName { symbol } => assert_eq!(symbol, [0; 32]),
+                    other => panic!("unexpected placement failure: {other:?}"),
+                }
+                assert_eq!(attempted, [true, width == 4, true, width == 4]);
                 let mut parallel = with alloc = shared.local() { Scratch::new() };
                 build_image_par(head, &groups, geom, false, shared, cx, &mut parallel).expect("parallel image");
                 assert_eq!(parallel.as_slice(), serial.as_slice(), "{width} workers");
@@ -2932,7 +2968,10 @@ mod tests {
         let last = corrupt.len() - 1;
         corrupt[last] ^= 0xff;
         let error = bstd::test::expect_err(ImageView::verify(corrupt));
-        assert!(matches!(error, BootImageError::DigestMismatch), "expected DigestMismatch, got {error:?}");
+        match error {
+            BootImageError::DigestMismatch => {}
+            error => panic!("expected DigestMismatch, got {error:?}"),
+        }
     }
 
     #[test]
@@ -3208,9 +3247,12 @@ mod tests {
             built: false, omitted: 0, first_omission: Some(BootImageMissReason::EmptyGroups),
         });
         let corrupt = Group::code(Row { key: live.key, ..stale });
-        assert!(matches!(build_from_groups_with_opt(
+        match bstd::test::expect_err(build_from_groups_with_opt(
             head, [corrupt, good].into_iter(), &DummyFront, &store, None, None, geom, false, alloc, &mut refused,
-        ), Err(BootImageError::Store(StoreError::Failed { .. }))));
+        )) {
+            BootImageError::Store(StoreError::Failed { .. }) => {}
+            other => panic!("expected a store failure, got {other:?}"),
+        }
         assert!(refused.is_empty());
         let check = |source: &dyn CodeStore, bad: Group<'_>, reason| {
             let mut image = with alloc = alloc { Scratch::new() };
@@ -3435,7 +3477,10 @@ mod tests {
         assert_ne!(selected.manifest, shared.manifest);
         lent.point(ReservedTag::Image.tag(), &shared.pointer, &selected.manifest).expect("swap manifest");
         let error = bstd::test::expect_err(load_cas(&lent, other));
-        assert!(matches!(error, BootImageError::DigestMismatch), "swapped manifest must fail authentication, got {error:?}");
+        match error {
+            BootImageError::DigestMismatch => {}
+            error => panic!("swapped manifest must fail authentication, got {error:?}"),
+        }
         for (name, image) in [(old_name, old_image), (new_name, new_image)] {
             let path = Path::new(core::str::from_utf8(&name).expect("ASCII filename")).expect("image path");
             assert_eq!(records.look(&cx, &path).expect("image mode").mode & 0o7777, 0o444);

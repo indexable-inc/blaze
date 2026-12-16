@@ -96,7 +96,7 @@ impl SizeReport {
 
     fn sort(&mut self) {
         for rows in [&mut self.sections, &mut self.symbols] {
-            rows.sort_unstable_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.key().cmp(&b.key())));
+            bstd::sort::sort_unstable_by(rows.as_mut_slice(), |a, b| b.bytes.cmp(&a.bytes).then_with(|| a.key().cmp(&b.key())));
         }
     }
 }
@@ -487,7 +487,7 @@ pub(crate) fn run(cx: &Cx, args: &Args, fs: &Fs, env: Option<&Env>, out: &Out, h
     let human_text;
     let rendered = {
         let change = if let Some(baseline) = &baseline {
-            Some(diff(baseline, &report, alloc).ok_or(CliError::Text {
+            Some(diff(baseline, &report, alloc).ok_or_else(|| CliError::Text {
                 what: "blaze size: aggregate size overflows the byte count",
             })?)
         } else {

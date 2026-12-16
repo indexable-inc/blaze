@@ -166,7 +166,9 @@ impl<'w> Walk<'_, '_, 'w> {
     /// Lend or return only the empty backing block. Each guard keeps its typed cleanup.
     fn swap_empty_nodes(&mut self) {
         self.reached.clear();
-        let stored = ptr::from_mut(&mut *self.scratch.reached).cast::<Vec<Reached<'w>>>();
+        let stored = with alloc = self.scratch.alloc {
+            ptr::from_mut(&mut *self.scratch.reached).cast::<Vec<Reached<'w>>>()
+        };
         // SAFETY: The stored list starts empty and only receives an empty list here.
         // Both use scratch.alloc, have identical layouts and are exclusively borrowed.
         // No reference to this walk's world can reach the 'static list.

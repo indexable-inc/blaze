@@ -259,15 +259,44 @@ pub fn constrain_field(
 ) -> Result<(), VarianceRefusal> using alloc: Alloc<'_> {
     use tc::PNode as N;
     ctx.clear();
+    // A concrete argument cannot constrain an owner's parameter. In particular, an
+    // unavailable variance for Wrapper<Header> must not make an unrelated &'a T
+    // invariant. In reverse pre-order mark each occurrence and its ancestors.
+    // Unmarked subtrees contribute no constraints (Bi) in the forward pass.
+    ctx.resize(laid.len(), Solving::Bi);
+    for (i, n) in laid.iter().enumerate().rev() {
+        let Some(slots) = col.get(n.start as usize..n.start as usize + n.own as usize) else {
+            return Err(VarianceRefusal::ParamPast { index: n.start, count: col.len() as u32 });
+        };
+        if matches!(n.node, N::Param(_) | N::ConstParam(_)) {
+            ctx[i] = Solving::Co;
+        }
+        for r in slots {
+            if matches!(r, Region::Param(_)) {
+                ctx[i] = Solving::Co;
+                break;
+            }
+        }
+        if n.parent != NO_PARENT {
+            if n.parent as usize >= i {
+                return Err(VarianceRefusal::ParamPast { index: n.parent, count: i as u32 });
+            }
+            if ctx[i] != Solving::Bi {
+                ctx[n.parent as usize] = Solving::Co;
+            }
+        }
+    }
     for (i, n) in laid.iter().enumerate() {
+        if ctx[i] == Solving::Bi {
+            continue;
+        }
         let v = if n.parent == NO_PARENT {
             Solving::Co
         } else {
-            let Some(&p) = laid.get(n.parent as usize) else { return Err(VarianceRefusal::ParamPast { index: n.parent, count: i as u32 }) };
-            let pv = ctx.as_slice().get(n.parent as usize).copied().unwrap_or(Solving::In);
-            child_variance(p, pv, n.nth, of)?
+            let parent = n.parent as usize;
+            child_variance(laid[parent], ctx[parent], n.nth, of)?
         };
-        ctx.push(v);
+        ctx[i] = v;
         if v == Solving::Bi {
             continue;
         }
@@ -362,4 +391,37 @@ pub enum AdtLang {
     Plain,
     PhantomData,
     UnsafeCell,
+}
+
+#[test]
+fn concrete_arguments_do_not_require_variance_but_owner_parameters_do() {
+    struct Missing;
+    impl VarianceOf for Missing {
+        fn variance(&self, adt: u128, index: u32) -> Result<Solving, VarianceRefusal> {
+            Err(VarianceRefusal::Unsolved { adt, index })
+        }
+    }
+    // &'a Wrapper<&'static bool> and &'a Wrapper<&'a bool>.
+    let base = LaidNode {
+        ty: tc::PTy(0), node: tc::PNode::Ref(tc::Mutbl::Not, tc::PTy(1)), start: 0, own: 1,
+        end: 2, parent: NO_PARENT, nth: 0, kids: 1, after: 4,
+    };
+    let wrapper = tc::PNode::Adt(tc::ItemKey(7), tc::List { start: 0, len: 1 });
+    let laid = [
+        base,
+        LaidNode { ty: tc::PTy(1), node: wrapper, parent: 0, start: 1, own: 0, ..base },
+        LaidNode { ty: tc::PTy(2), node: tc::PNode::Ref(tc::Mutbl::Not, tc::PTy(3)), parent: 1, start: 1, ..base },
+        LaidNode { ty: tc::PTy(3), node: tc::PNode::Bool, parent: 2, start: 2, own: 0, kids: 0, ..base },
+    ];
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut ctx = guard(Vec::new(), alloc);
+    let mut out = [Solving::Bi];
+    with alloc = alloc {
+        let concrete = [Region::Param(0), Region::Static];
+        assert_eq!(constrain_field(&laid, &concrete, 1, 0, &Missing, &mut ctx.0, &mut out), Ok(()));
+        assert_eq!(out, [Solving::Co]);
+        let tied = [Region::Param(0), Region::Param(0)];
+        assert_eq!(constrain_field(&laid, &tied, 1, 0, &Missing, &mut ctx.0, &mut out),
+            Err(VarianceRefusal::Unsolved { adt: 7, index: 0 }));
+    }
 }

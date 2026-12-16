@@ -40,6 +40,7 @@ use core::fmt::Write as _;
 #[cfg(feature = "build-script")]
 use blaze_build_script::OutputsRef;
 use blaze_expand::seen::{MemberDirError, SeenRoot};
+use blaze_hash::cap::Map;
 use blaze_id::{ContentId, CrateItemKey};
 use blaze_manifest::lock::{Lock, LockId};
 use blaze_own::cap::Vec;
@@ -117,11 +118,6 @@ impl<'m> Member<'m> {
     pub fn id(&self) -> LockId {
         self.id
     }
-}
-
-/// The root a unit of package `package` sees: its member's, else `/package` (D96).
-pub(crate) fn seen_of<'m>(members: &[Member<'m>], package: LockId) -> SeenRoot<'m> {
-    members.iter().find(|m| m.id == package).map_or(SeenRoot::Package, |m| m.seen)
 }
 
 /// One crate of the list.
@@ -347,6 +343,12 @@ fn unit_crates_in<'a>(
     triple: &'a str,
 ) -> Result<UnitCrates<'a>, UnitsError<'a>> using alloc: Alloc<'a> {
     let units = graph.units.as_slice();
+    // Both sides of the graph share the first directory declared for each package.
+    let mut member_roots = guard(Map::new(), alloc);
+    for member in members {
+        member_roots.0.entry(member.id).or_insert(member.seen);
+    }
+    let members = &member_roots.0;
     // The workspace's units, by a work list from the members' target-side libraries and binaries.
     let mut reached = guard(Vec::from_elem(false, units.len()), alloc);
     let mut todo = guard(Vec::new(), alloc);
@@ -360,7 +362,7 @@ fn unit_crates_in<'a>(
         // A member's test unit is a root too (the graph makes one only when tests are asked:
         // `Ask::tests`): left out, `--tests` solved no unit with `test` in its cfg. A member
         // proc macro's harness is one though it is a host unit.
-        if members.iter().any(|m| m.id == u.package) && ((!u.for_host && target_kind(u)) || (u.kind != UnitKind::ProcMacro && macro_code(at))) {
+        if members.contains_key(&u.package) && ((!u.for_host && target_kind(u)) || (u.kind != UnitKind::ProcMacro && macro_code(at))) {
             todo.0.push(at);
         }
     }
@@ -456,7 +458,7 @@ fn unit_crates_in<'a>(
             implicit: macro_crate::unit_implicit(units, at),
             root,
             shown_from: base,
-            seen: seen_of(members, u.package),
+            seen: members.get(&u.package).copied().unwrap_or(SeenRoot::Package),
             features,
             deps,
             cfg,

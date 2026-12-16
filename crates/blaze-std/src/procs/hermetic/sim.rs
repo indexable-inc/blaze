@@ -112,7 +112,7 @@ impl<'a> SimOs<'a> {
         for at in 0..self.files.len() {
             if !self.files[at].0.strip_prefix(folder).is_some_and(|rest| rest.first() == Some(&b'/')) {
                 if at != kept {
-                    self.files.swap(kept, at);
+                    with alloc = self.alloc { self.files.swap(kept, at); }
                 }
                 kept += 1;
             }
@@ -380,7 +380,7 @@ impl Port for SimPort<'_, '_, '_> {
         if let ReportSpec::Program { file, .. } = start.spec.report() {
             let output = start.spec.roots().output().ok_or(Fault::NoOutputRoot)?;
             let mount = start.spec.mount_of(output).ok_or(Fault::Unmounted { root: output })?;
-            let path = self.report.get_or_insert_with(Vec::new);
+            let path = with alloc = self.alloc { self.report.get_or_insert_with(Vec::new) };
             path.clear();
             for part in [mount, b"/", file.as_str().as_bytes()] {
                 with alloc = self.alloc { path.try_extend_from_slice(part) }.map_err(|_| Fault::OutOfMemory)?;

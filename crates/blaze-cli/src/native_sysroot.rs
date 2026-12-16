@@ -394,7 +394,7 @@ fn encode_expansions_v2_to_stage_names(
         let chunk_size = n_rec.div_ceil(par_workers).max(32);
         let scope = cx.scope();
         scope.narrow_workers(workers, bstd::task::Class::Foreground);
-        let mut jobs = with alloc = alloc {
+        let jobs = with alloc = alloc {
             let chunks = unique.as_slice().chunks(chunk_size);
             let mut jobs = crate::guarded::Scratch::with_capacity(chunks.len());
             for chunk in chunks {
@@ -407,8 +407,7 @@ fn encode_expansions_v2_to_stage_names(
             jobs
         };
         let mut ok = true;
-        jobs.as_mut_slice().reverse();
-        while let Some(job) = jobs.pop() {
+        for job in jobs {
             match job.join(cx) {
                 Ok(Some(part)) => flat.extend(part),
                 _ => ok = false,

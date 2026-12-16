@@ -17,7 +17,7 @@
 //! the summary's digest (rule 21).
 //!
 //! **Callees.** A callee is `Forgets` when it is `core::mem::forget`, `core::mem::drop`,
-//! `ManuallyDrop::new` or `Box::leak`; `Discriminates` for `Option::is_none` / `is_some`; or
+//! `ManuallyDrop::new` or `Box::leak`; `Discriminates` for Option and Result predicates; or
 //! `Generic { unmarked_input_params }` computed directly from `FnHead::{linear_type_params,
 //! consumes_params, qualifiers, inputs}` (zero hand-kept allow-tables: linear.md rule 4 / M5).
 //! Any generic callee taking an unmarked type parameter in an owned or `&mut`/`*mut` input
@@ -657,7 +657,6 @@ fn summaries<'n, 'a, S: NamesSource<'n>>(
         g.s.drop_with_impls.sort_unstable_by_key(|&(sh, _, _)| sh);
     }
     with alloc = reads.get().1 { file_reads(&g.s, reads) };
-    let some_variant = r.index.lang("Some").map(checker_of);
     let mut desugar_containers = Covariant::new(Vec::new(), alloc);
     for lang in [
         "Try",
@@ -692,7 +691,7 @@ fn summaries<'n, 'a, S: NamesSource<'n>>(
         if g.s.callees.iter().any(|&(x, _)| x == k) {
             continue;
         }
-        let c = callee_kind(r, langs, some_variant, desugar_containers.as_slice(), k, alloc)?;
+        let c = callee_kind(r, langs, desugar_containers.as_slice(), k, alloc)?;
         if c != Callee::Plain {
             g.s.callees.push((k, c));
         }
@@ -1069,7 +1068,7 @@ fn owned_or_mut_params(
 /// What callee `k` does to a marked value it is given by value or behind `&mut`, computed
 /// purely from its head record (zero hand-kept allow-tables; linear.md rule 4 / M5):
 /// - `Forgets` for `core::mem::forget`, `core::mem::drop`, `ManuallyDrop::new`, `Box::leak`;
-/// - `Discriminates` for `Option::is_none` / `Option::is_some` (control-flow narrowing);
+/// - `Discriminates` for Option and Result predicates (control-flow narrowing);
 /// - `Plain` for tuple constructors, syntax-desugaring lang trait methods (`?`, `.await`,
 ///   `Fn*`, `DerefMut`, `IndexMut`), `#[blaze::consumes]` functions, and non-generic functions;
 /// - `Generic { unmarked_input_params }` for any generic function whose non-`#[blaze::consumes]`
@@ -1078,7 +1077,6 @@ fn owned_or_mut_params(
 fn callee_kind<'n, 'a, S: NamesSource<'n>>(
     r: &mut Records<'_, 'n, S>,
     langs: BorrowLangs,
-    some_variant: Option<tc::ItemKey>,
     desugar_containers: &[tc::ItemKey],
     k: tc::ItemKey,
     alloc: Alloc<'a>,
@@ -1099,8 +1097,10 @@ fn callee_kind<'n, 'a, S: NamesSource<'n>>(
         let leak = name == "leak";
         let new = name == "new";
         let tests = match name {
-            "is_none" => Some(true),
-            "is_some" => Some(false),
+            "is_none" => Some("None"),
+            "is_some" => Some("Some"),
+            "is_ok" => Some("Ok"),
+            "is_err" => Some("Err"),
             _ => None,
         };
         if kind == MemberKind::Fn {
@@ -1127,21 +1127,19 @@ fn callee_kind<'n, 'a, S: NamesSource<'n>>(
                         if (leak && langs.owned_box == Some(self_adt)) || (new && langs.manually_drop == Some(self_adt)) {
                             return Ok(Callee::Forgets);
                         }
-                        if let (Some(none_if_true), Some(some)) = (tests, some_variant) {
+                        if let Some(variant) = tests {
                             if !r.store.adts.contains_key(&self_adt) {
                                 if let Some(lib) = r.keys.library_in(r.names, self_adt) {
                                     super::ensure_fact(r, self_adt, Want::Adt(lib), "the self type of a callee the linearity check classifies")?;
                                 }
                             }
-                            let pos = r.store.adts.get(&self_adt).filter(|row| row.variants.len() == 2)
-                                .and_then(|row| row.variants.iter().position(|x| x.key == some));
+                            let pos = r.index.lang(variant).map(checker_of).and_then(|v| {
+                                r.store.adts.get(&self_adt).filter(|row| row.variants.len() == 2)
+                                    .and_then(|row| row.variants.iter().position(|x| x.key == v))
+                            });
                             if let Some(s) = pos {
-                                let (s, n) = (s as u32, 1 - s as u32);
-                                return Ok(if none_if_true {
-                                    Callee::Discriminates { on_true: n, on_false: s }
-                                } else {
-                                    Callee::Discriminates { on_true: s, on_false: n }
-                                });
+                                let on_true = s as u32;
+                                return Ok(Callee::Discriminates { adt: self_adt, on_true, on_false: 1 - on_true });
                             }
                         }
                     }

@@ -124,12 +124,18 @@ pub fn ser(item: TokenStream) -> TokenStream { item }
 ";
 
 const PROC_USER: &str = "#![no_core]
+#![register_tool(xtool)]
 use macros::Ser;
+#[xtool::before]
 #[derive(Ser)]
+#[xtool::between]
+#[xtool::adjacent]
 #[serde(crate = \"x\")]
+#[xtool::after]
 pub struct Point {
     #[serde(rename = \"x\")]
     pub x: u8,
+    #[serdr]
     #[serdr]
     pub y: u8,
     #[cfg(any())]
@@ -160,6 +166,9 @@ fn a_proc_derive_s_helper_is_inert_on_its_item_fields_and_variants() {
     let crates = [input("user", "/user/lib.rs", &[("macros", 1)]), CrateInput { implicit, ..input("macros", "/macros/lib.rs", &[]) }];
     let names = resolved(&crates, &PROC_TEXTS);
     let user = names.krate(0);
+    for tool in ["xtool::before", "xtool::between", "xtool::adjacent", "xtool::after"] {
+        assert!(attr_calls(user, tool).is_empty(), "registered tool {tool} must remain inert");
+    }
     assert_eq!(attr_calls(user, "serde").len(), 2, "one `serde` check per derived item");
     assert_eq!(attr_calls(user, "serdr").len(), 1, "the undeclared name reaches the cells");
     assert!(attr_calls(user, "gone").is_empty(), "a field a false `cfg` removes is not read");

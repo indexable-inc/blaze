@@ -1013,7 +1013,7 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         // Parts may alias each other. Check the combined length before sizing
         // either arena, so a wrapped sum cannot under-reserve a borrowed chunk.
         let total = parts.iter().try_fold(0usize, |len, part| len.checked_add(part.len()))
-            .ok_or(LentError::Arena { bytes: usize::MAX })?;
+            .ok_or_else(|| LentError::Arena { bytes: usize::MAX })?;
         let len = u32::try_from(total).map_err(|_| LentError::Arena { bytes: total })?;
         let need = total.div_ceil(16).max(1);
         if let Visibility::InArena { shared } = self.visibility {

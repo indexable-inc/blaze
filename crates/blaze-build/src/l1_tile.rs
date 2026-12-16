@@ -61,10 +61,11 @@ pub struct L1TileArena {
 
 impl Default for L1TileArena {
     fn default() -> Self {
+        let heap = Erased::new(Global);
         Self {
             header: Header::of::<Self>(),
             primary: Slab::new(L1_TILE_BYTES, L1_TILE_ALIGN).expect("cannot allocate L1 tile"),
-            overflow: RefCell::new(Vec::new()),
+            overflow: with alloc = heap.handle() { RefCell::new(Vec::new()) },
         }
     }
 }
@@ -96,7 +97,10 @@ impl L1TileArena {
     #[inline]
     pub fn reset(&mut self) {
         self.primary.used.set(0);
-        self.overflow.get_mut().clear();
+        let heap = Erased::new(Global);
+        with alloc = heap.handle() {
+            self.overflow.get_mut().clear();
+        }
     }
 }
 

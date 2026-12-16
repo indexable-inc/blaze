@@ -258,9 +258,13 @@ pub(super) fn boot_image<D: blaze_core::Driver>(
     let mut datums = Vec::new_in(alloc);
     let mut has_tls = false;
     for chunk in decoded {
-        let (code, data, tls) = chunk.map_err(|(symbol, why)| refused(
-            blaze_text::show_with(|out| _ = out.str("decoding ").hex_bytes(&symbol.0).str(": ").put_display(&why)), frame, heap,
-        ))?;
+        let (code, data, tls) = chunk.map_err(|(symbol, why)| {
+            let failure = refused(
+                blaze_text::show_with(|out| _ = out.str("decoding ").hex_bytes(&symbol.0).str(": ").put_display(&why)), frame, heap,
+            );
+            bstd::error::ignored(why, crate::Ignore::ReturnedAsText);
+            failure
+        })?;
         records.extend_from_slice(code.as_slice());
         datums.extend_from_slice(data.as_slice());
         has_tls |= tls;

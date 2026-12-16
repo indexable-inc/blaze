@@ -36,9 +36,11 @@ struct AdvFacts {
     copy_adts: vec::Vec<ItemKey>,
     drop_adts: [Option<ItemKey>; 2],
     cell_adt: Option<ItemKey>,
+    covariant_adt: Option<ItemKey>,
     s_adt: Option<ItemKey>,
     pair_adt: Option<ItemKey>,
     solve_result: Option<ItemKey>,
+    error_slot: Option<ItemKey>,
     deref_mut_adt: Option<ItemKey>,
 }
 
@@ -110,7 +112,7 @@ impl Facts for AdvFacts {
             needs_drop: self.drop_adts.contains(&Some(k)),
             lifetimes: 0,
             union: false,
-            is_enum: self.solve_result == Some(k),
+            is_enum: self.solve_result == Some(k) || self.error_slot == Some(k),
             is_box: false,
         })
     }
@@ -142,11 +144,16 @@ impl Facts for AdvFacts {
     fn adt_variances(&self, k: ItemKey) -> Option<&[Variance]> {
         if self.cell_adt == Some(k) {
             Some(&[Variance::In])
+        } else if self.covariant_adt == Some(k) {
+            Some(&[Variance::Co])
         } else {
             Some(&[])
         }
     }
     fn field(&self, k: ItemKey, v: u32, name: Name) -> Option<u32> {
+        if self.error_slot == Some(k) {
+            return (v == 1 && name == Name::of_index(0)).then_some(0);
+        }
         if self.cell_adt == Some(k) && self.drop_adts.contains(&Some(k)) && name == Name::of_index(0) {
             return Some(0);
         }
@@ -168,6 +175,9 @@ impl Facts for AdvFacts {
         None
     }
     fn field_count(&self, k: ItemKey, v: u32) -> Option<u32> {
+        if self.error_slot == Some(k) {
+            return (v < 2).then_some(v);
+        }
         if self.cell_adt == Some(k) && self.drop_adts.contains(&Some(k)) {
             return Some(1);
         }
@@ -192,6 +202,42 @@ fn has_unproven_outlives(lines: &[String]) -> bool {
 // =================================================================================================
 // 1. Variance & Interior Mutability (`&mut T`, `UnsafeCell`/`Cell`, `fn(&'a T)`, `&out &'a T`)
 // =================================================================================================
+
+#[test]
+fn shared_container_view_shortens_elements_only_in_covariant_storage() {
+    let mut fx = Fx::new();
+    let t = fx.param(0);
+    let storage = fx.strukt("Storage", 1, &[("element", t)]);
+    let u = fx.u32();
+    let element = fx.r(Mutbl::Not, u);
+    let container = fx.adt(storage, &[element]);
+    let view = fx.r(Mutbl::Not, container);
+    let shorten = fx.func("shorten", 0, &[view], view, vec::Vec::new());
+    let extend = fx.func("extend", 0, &[view], view, vec::Vec::new());
+    fx.finish();
+
+    let mut decls = Decls::new();
+    decls.adt(storage, 0);
+    for (owner, slots) in [(shorten, [P0, P1, P0, P0]), (extend, [P0, P0, P0, P1])] {
+        decls.func(owner, FnHead {
+            lifetimes: 2, late: &[], outlives: &[(P1, P0)],
+            inputs: &[view], output: view, slots: &slots,
+        });
+    }
+    let mut b = Bb::new();
+    let x = b.param("x");
+    let value = b.local(x);
+    let root = b.block(&[], Some(value));
+    let check = |owner, facts: &AdvFacts| {
+        findings(&fx, &b, owner, root, facts, &decls, Plant::None).expect("storage view lowered")
+    };
+    let owned = AdvFacts { covariant_adt: Some(storage), ..Default::default() };
+    let cell = AdvFacts { cell_adt: Some(storage), ..Default::default() };
+    assert!(check(shorten, &owned).is_empty());
+    assert!(has_unproven_outlives(&check(extend, &owned)));
+    assert!(has_unproven_outlives(&check(shorten, &cell)));
+    assert!(has_unproven_outlives(&check(shorten, &AdvFacts::default())));
+}
 
 #[test]
 fn adversarial_variance_mut_ref_cell_fn_ptr_and_out_ref() {
@@ -1563,5 +1609,119 @@ fn linear_enum_temporary_requires_full_by_value_destructuring() {
         };
         let expected = (!bind_steps || !take_order).then_some(LinearKind::Dropped);
         assert!(fs.iter().map(|f| f.kind).eq(expected), "bind_steps={bind_steps}, take_order={take_order}: {fs:?}");
+    }
+}
+
+#[test]
+fn a_captured_empty_variant_stays_empty_only_across_unrelated_calls() {
+    use crate::lower::linear::HOLDS_MUST_HANDLE;
+
+    struct SlotFacts {
+        slot: ItemKey,
+        test: ItemKey,
+        on_true: u32,
+    }
+    impl LinearFacts for SlotFacts {
+        fn adt(&self, k: ItemKey) -> Option<LinearAdt> {
+            (k == self.slot).then_some(LinearAdt {
+                mark: Mark::None,
+                drop_boundary: false,
+                holds: Holds { fixed: HOLDS_MUST_HANDLE, ..Holds::default() },
+                is_enum: true,
+                variants: 2,
+                boxed: false,
+                holder: false,
+            })
+        }
+        fn field(&self, k: ItemKey, v: u32, f: u32) -> Option<Holds> {
+            (f < self.field_count(k, v)?).then_some(self.adt(k)?.holds)
+        }
+        fn field_count(&self, k: ItemKey, v: u32) -> Option<u32> {
+            (k == self.slot && v < 2).then_some(v)
+        }
+        fn callee(&self, k: ItemKey) -> LinCallee {
+            if k == self.test {
+                LinCallee::Discriminates { adt: self.slot, on_true: self.on_true, on_false: 1 - self.on_true }
+            } else {
+                LinCallee::Plain
+            }
+        }
+        fn owner_consumes(&self) -> bool {
+            false
+        }
+    }
+
+    let mut fx = Fx::new();
+    let copy = fx.tr("Copy", 1, vec::Vec::new(), &[]);
+    fx.lang(LangItem::Copy, copy);
+    let boolean = fx.ty(PNode::Bool);
+    fx.imp("impl Copy for bool", 0, boolean, Some((copy, &[])), &[], vec::Vec::new());
+    let error = fx.strukt("Error", 0, &[]);
+    let error_ty = fx.adt(error, &[]);
+    let (slot, _) = fx.enum_("Slot", 0, &[("Empty", &[]), ("Failed", &[error_ty])]);
+    let ty = fx.adt(slot, &[]);
+    let shared = fx.r(Mutbl::Not, ty);
+    let unique = fx.r(Mutbl::Mut, ty);
+    let test = fx.func("test", 0, &[shared], boolean, [].into());
+    let make = fx.func("make", 0, &[], ty, [].into());
+    let change = fx.func("change", 0, &[unique], ty, [].into());
+    let owner = fx.func("probe", 0, &[ty], ty, [].into());
+    fx.finish();
+    let mut decls = Decls::new();
+    decls.adt(slot, 0);
+    decls.adt(error, 0);
+    decls.field(slot, 1, 0, error_ty, &[]);
+    decls.func(test, FnHead { lifetimes: 1, late: &[0], outlives: &[], inputs: &[shared], output: boolean, slots: &[P0] });
+    decls.func(make, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[], output: ty, slots: &[] });
+    decls.func(change, FnHead { lifetimes: 1, late: &[0], outlives: &[], inputs: &[unique], output: ty, slots: &[P0] });
+    decls.func(owner, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[ty], output: ty, slots: &[] });
+    let facts = AdvFacts { error_slot: Some(slot), ..AdvFacts::default() };
+
+    // || if test(&slot) { slot = make() } versus change(&mut slot).
+    for (on_true, reaches) in [(0, false), (0, true), (1, false)] {
+        let mut b = Bb::new();
+        let s = b.param_mut("slot");
+        let predicate = b.path(&["test"]);
+        let arg = b.local(s);
+        let shared_arg = b.borrow(Mutbl::Not, arg);
+        let cond = b.call(predicate, &[shared_arg]);
+        let rhs = if reaches {
+            let f = b.path(&["change"]);
+            let arg = b.local(s);
+            let arg = b.borrow(Mutbl::Mut, arg);
+            b.call(f, &[arg])
+        } else {
+            let f = b.path(&["make"]);
+            b.call(f, &[])
+        };
+        let lhs = b.local(s);
+        let set = b.assign_expr(lhs, rhs);
+        let stmt = b.semi(set);
+        let then = b.block(&[stmt], None);
+        let body = b.if_(cond, then, None);
+        let closure = b.closure(&[], body);
+        let bind = b.bind_mut("run");
+        let def = b.let_(bind, None, closure);
+        let run = b.local(bind);
+        let call = b.call(run, &[]);
+        let invoke = b.semi(call);
+        let result = b.local(s);
+        let root = b.block(&[def, invoke], Some(result));
+        let heap = blaze_own::testing::heap().alloc();
+        let mut view = b.view(owner, root);
+        // Bb's default single-byte ranges do not express lexical containment.
+        let mut ranges = blaze_own::Vec::new_in(heap);
+        ranges.extend_from_slice(view.expr_ranges);
+        ranges[closure.ix()].start = ranges[predicate.ix()].start;
+        view.expr_ranges = ranges.as_slice();
+        let mut ck = checked(&fx, &view);
+        let regions = decls.lay(fx.t.view(), &mut ck.types);
+        let with = WithRegions { base: &facts, regions: &regions };
+        let lin = SlotFacts { slot, test, on_true };
+        let LinearOutcome::Checked(fs) = check_linear(&view, &ck, &with, &lin, None, heap).expect("check_linear") else {
+            panic!("marked slot was skipped");
+        };
+        let expected = (on_true != 0 || reaches).then_some(LinearKind::BehindRef);
+        assert!(fs.iter().map(|f| f.kind).eq(expected), "on_true={on_true}, reaches={reaches}: {fs:?}");
     }
 }

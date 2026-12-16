@@ -902,7 +902,7 @@ impl LintsStage {
                 }
                 for (task, slot) in tasks.iter().zip(slots.into_iter()) {
                     add_counts(&mut phase_counts, &slot.counts);
-                    let (ran, ns) = slot.out.ok_or(CliError::Text { what: "a lint worker did not return its file result (engine_lints.rs)" })?;
+                    let (ran, ns) = slot.out.ok_or_else(|| CliError::Text { what: "a lint worker did not return its file result (engine_lints.rs)" })?;
                     times.push(task.planned.name, ns);
                     match ran.and_then(|linted| file_done(task, linted, alloc)) {
                         Ok((done, one)) => {

@@ -53,9 +53,11 @@ pub(crate) fn lines(
     each: &mut dyn FnMut(&str) -> Result<(), CliError>,
 ) -> Result<(), CliError> {
     let erased = blaze_own::Erased::new(frame);
-    let groups = by_cause(failures, erased.handle()).map_err(|_| CliError::Text {
+    let alloc = erased.handle();
+    let groups = by_cause(failures, alloc).map_err(|_| CliError::Text {
         what: "the failed tasks wait on each other in a ring: no cause can be named (blaze-drive not_run.rs, rule 3)",
     })?;
+    let groups = blaze_own::LinearGuard::new(groups, move |groups| groups.drop_with_alloc_elems(alloc));
     for group in groups.iter() {
         let mut words = bstd::mem::String::new_in(frame);
         let write = |words: &mut bstd::mem::String<_>, args: core::fmt::Arguments<'_>| {
@@ -71,7 +73,7 @@ pub(crate) fn lines(
         }
         // The crates: each waited `CrateScope` the names step knows, by name and side, sorted
         // and without repeats; every other waited task counted.
-        let mut crates: blaze_own::Vec<(&str, bool), _> = blaze_own::Vec::with_capacity_in(group.waited.len(), erased.handle());
+        let mut crates: blaze_own::Vec<(&str, bool), _> = blaze_own::Vec::with_capacity_in(group.waited.len(), alloc);
         let mut others = 0usize;
         for &task in group.waited.iter() {
             match (task.kind, names.and_then(|names| names.crate_at(task.subject).map(|at| names.crate_label(at)))) {

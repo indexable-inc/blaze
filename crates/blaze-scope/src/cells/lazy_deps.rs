@@ -584,9 +584,16 @@ pub fn names_on_demand<'a, S: SourceTexts<'a>>(crates: &[CrateInput<'a>], sysroo
         demanded.push(Demanded::new(DemandedOpts { alloc }));
         none.push(None);
     }
+    let mut is_root = GuardedVec::with_capacity_in(crates.len(), alloc);
+    is_root.resize(crates.len(), false);
+    for &root in roots {
+        if let Some(slot) = is_root.get_mut(root) {
+            *slot = true;
+        }
+    }
     let mut order: GuardedVec<'a, usize> = GuardedVec::new_in(alloc);
     for wave in graph.waves() {
-        order.extend(wave.iter().map(|id| id.index()).filter(|i| roots.contains(i)));
+        order.extend(wave.iter().map(|id| id.index()).filter(|&i| is_root[i]));
     }
     let cx = Ctx { crates, graph, sources, held, roots: RefCell::new(none), by_prefix, prepares: Prepares::new_in(bump), counts: RefCell::new(OnDemandCounts::new_in(names, alloc)), alloc, bump };
     let mut root_solves = 0usize;

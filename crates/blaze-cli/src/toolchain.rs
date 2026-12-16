@@ -197,7 +197,8 @@ mod tests {
         let fs = io.need_fs().expect("files");
         // In the test's root frame, from its context: no allocator is reached for.
         let erased = blaze_own::Erased::new(frame);
-        let manifest = record::write(&[], &[], erased.handle()).expect("a record");
+        let alloc = erased.handle();
+        let manifest = record::write(&[], &[], alloc).expect("a record");
         let id = ToolchainView::id_of_bytes(&manifest);
         // The simulation keeps the home beneath its one root (`Fs::home`).
         let path = Path::new(&format!("u/me/{SHELF}/{id}")).expect("a path");

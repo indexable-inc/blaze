@@ -498,6 +498,8 @@ enum Ignore {
     PipelinedHeldScan,
     /// The current module walk never requested this speculative source identity.
     UnreachedOutline,
+    /// The global shard transport returns the failed operation as static text.
+    ShardRefusal,
 }
 
 impl bstd::error::Why for Ignore {
@@ -513,6 +515,7 @@ impl bstd::error::Why for Ignore {
             Ignore::DemandEvidence => "demand-evidence: unreadable input prevents pruning and leaves the work to the full check",
             Ignore::PipelinedHeldScan => "pipelined-held-scan: an unreadable snapshot or incomplete outline walk defers the member to the standard stage",
             Ignore::UnreachedOutline => "unreached-outline: last request's module or placement is absent from today's walk",
+            Ignore::ShardRefusal => "shard-refusal: the caller receives a refusal naming the failed shard operation",
         }
     }
 }
@@ -12588,6 +12591,14 @@ fn lint_priors(
         Snapshot(blaze_cas::plain::SnapshotError),
     }
 
+    fn publish(slot: &mut Option<PriorOut>, item: PriorOut) {
+        if slot.is_none() {
+            *slot = Some(item);
+        } else {
+            panic!("two lint prior results for one slot");
+        }
+    }
+
     let pairs_slice = pairs.as_slice();
     let snap_ref = &*snap;
     let span = cx.span("engine: decode lint priors");
@@ -12609,20 +12620,21 @@ fn lint_priors(
             let mut scratch = match Frame::with_reserve(OUTLINE_FRAME, bstd::mem::Tag::Other) {
                 Ok(frame) => frame,
                 Err(error) => {
-                    slice[0] = Some(PriorOut::Frame(error));
+                    publish(&mut slice[0], PriorOut::Frame(error));
                     return Ok(());
                 }
             };
-            for (offset, slot) in slice.iter_mut().enumerate() {
+            for offset in 0..slice.len() {
                 let (name, key) = pairs_slice[base + offset];
-                *slot = Some(match snap_ref.get(key) {
+                let item = match snap_ref.get(key) {
                     Err(error) => PriorOut::Snapshot(error),
                     Ok(None) => PriorOut::NeedStore(name, key),
                     Ok(Some(bytes)) => match crate::engine_store::outline_from(name, key, bytes, &scratch) {
                         Ok(record) => PriorOut::Decoded(name, crate::engine_lints::Prior::of(&record)),
                         Err(why) => PriorOut::OutlineBack(why),
                     },
-                });
+                };
+                publish(&mut slice[offset], item);
                 scratch.reset();
             }
             Ok(())
@@ -16395,7 +16407,7 @@ fn plan<'h, 'm>(
             let edition = match laid {
                 Some(_) => editions.get(path).copied(),
                 None => last_places.and_then(|places| places.get(&file)).map(|place| place.edition),
-            }.ok_or(CliError::Text { what: "checkout root has no source edition in the layout or stored file places (engine_check.rs `plan`)" })?;
+            }.ok_or_else(|| CliError::Text { what: "checkout root has no source edition in the layout or stored file places (engine_check.rs `plan`)" })?;
             let into = if external {
                 &mut pending_external
             } else {
@@ -16603,8 +16615,8 @@ fn plan<'h, 'm>(
         }
         let mut chunks = chunks.into_iter();
         for slice in wave.chunks(chunk) {
-            let mut results = match chunks.next().flatten() {
-                Some(handle) => match handle.join(cx) {
+            let mut results = match chunks.next() {
+                Some(Some(handle)) => match handle.join(cx) {
                     Ok(part) => Some(part.into_iter()),
                     Err(error) => {
                         // Preserve alignment for all later chunks, even after a pool failure.
@@ -16613,7 +16625,7 @@ fn plan<'h, 'm>(
                         continue;
                     }
                 },
-                None => None,
+                Some(None) | None => None,
             };
             for want in slice {
                 if let Some(result) = prefetched.remove(&identity(want)) {
@@ -16677,11 +16689,24 @@ fn plan<'h, 'm>(
                 Err(Some(back)) => Ok(back),
                 Err(None) => continue,
             };
-            match joined {
-                Ok(result) if at >= demanded => {
-                    assert!(prefetched.insert(identity(want), result).is_none(), "duplicate speculative slot");
+            let result = match joined {
+                Ok(result) => result,
+                Err(error) => {
+                    keep_first(&mut stopped, CliError::Pool(error));
+                    continue;
                 }
-                Ok(Ok((one, probed, extra))) => {
+            };
+            if at >= demanded {
+                match prefetched.entry(identity(want)) {
+                    blaze_own::btree::Entry::Vacant(slot) => {
+                        slot.insert(result);
+                    }
+                    blaze_own::btree::Entry::Occupied(_) => panic!("duplicate speculative slot"),
+                }
+                continue;
+            }
+            match result {
+                Ok((one, probed, extra)) => {
                     if let Some(text) = extra.lint_text {
                         lint_texts.push(text);
                     }
@@ -16702,12 +16727,7 @@ fn plan<'h, 'm>(
                     slot.extend_from_slice(want.slot);
                     probes.push((slot, probed));
                 }
-                Ok(Err(error)) => {
-                    keep_first(&mut stopped, error);
-                }
-                Err(error) => {
-                    keep_first(&mut stopped, CliError::Pool(error));
-                }
+                Err(error) => keep_first(&mut stopped, error),
             }
         }
         // The pool's own failure first, as before; the wave's stop is then a later one, ignored

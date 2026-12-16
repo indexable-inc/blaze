@@ -18,7 +18,7 @@ mod directory {
     use std::collections::BTreeMap;
 
     use blaze_cas::Key;
-    use blaze_cas::plain::{Lent, Namespace, ROOT_INDEXES_MOST, ROOT_LIFE_NS};
+    use blaze_cas::plain::{Lent, LentError, Namespace, ROOT_INDEXES_MOST, ROOT_LIFE_NS};
     use blaze_core::Driver;
     use blaze_ids::ContentId;
     use blaze_keyed::kind::ReservedTag;
@@ -95,10 +95,14 @@ mod directory {
         Ok(bytes)
     }
 
+    fn store_error(action: impl core::fmt::Display, #[blaze::consumes] why: LentError) -> Error {
+        Error::Local(format!("{action}: {why}"))
+    }
+
     fn root<'a, D: Driver>(lent: &'a Lent<D, StoreAlloc>, name: &str) -> Result<Option<&'a [u8]>, Error> {
         let Some(key) = lent.root_named(name) else { return Ok(None) };
         // Planning and export must not queue root-hit edits on a rejected batch.
-        let record = lent.get(&key).map_err(|why| Error::Local(format!("reading {name}: {why}")))?
+        let record = lent.get(&key).map_err(|why| store_error(format_args!("reading {name}"), why))?
             .ok_or_else(|| Error::Local(format!("missing root record for {name}")))?;
         if record.tag != ReservedTag::Root.tag() || ContentId::of("blaze plain store root 1", record.bytes) != key.0 {
             return Err(Error::Local(format!("wrong root tag or digest for {name}")));
@@ -109,7 +113,7 @@ mod directory {
     pub(super) fn read<D: Driver>(lent: &Lent<D, StoreAlloc>) -> Result<Directory, Error> {
         let Some(ptr) = root(lent, GLOBAL_SHARDS_DIR_ROOT)? else { return Ok(Directory::new()) };
         let key = Key(ContentId(ptr.try_into().map_err(|why| Error::Local(format!("invalid global directory pointer: {why}")))?));
-        let record = lent.get(&key).map_err(|why| Error::Local(format!("reading global directory: {why}")))?
+        let record = lent.get(&key).map_err(|why| store_error("reading global directory", why))?
             .ok_or_else(|| Error::Local("missing global directory".into()))?;
         if record.tag != ReservedTag::Drive.tag() || address(record.bytes) != key {
             return Err(Error::Local("wrong global directory tag or digest".into()));
@@ -139,15 +143,15 @@ mod directory {
             return Err(Error::Local("global API pins exceed CAS root limit".into()));
         }
         lent.refresh_parts(&key, Namespace::LOCAL, ReservedTag::Drive.tag(), &[&bytes])
-            .map_err(|why| Error::Local(format!("writing global directory: {why}")))?;
+            .map_err(|why| store_error("writing global directory", why))?;
         if !pins.is_empty() {
             lent.root_for(APIS, &pins, ROOT_LIFE_NS)
-                .map_err(|why| Error::Local(format!("pinning API extents: {why}")))?;
+                .map_err(|why| store_error("pinning API extents", why))?;
         }
         lent.root_for(DATA, &slots, ROOT_LIFE_NS)
-            .map_err(|why| Error::Local(format!("pinning global shards: {why}")))?;
+            .map_err(|why| store_error("pinning global shards", why))?;
         lent.root_for(GLOBAL_SHARDS_DIR_ROOT, &[key], ROOT_LIFE_NS)
-            .map_err(|why| Error::Local(format!("pinning global directory: {why}")))?;
+            .map_err(|why| store_error("pinning global directory", why))?;
         Ok(())
     }
 
@@ -1038,7 +1042,10 @@ fn registry_api_and_sysroot_publish_together_or_neither() {
         let result = super::commit_verified_sysroot(&staged, tc, None, None, &stage,
             ShardPolicy::Signed { clock: &clock, expires: Some(expires) });
         if attempt == 0 {
-            assert!(matches!(result, Err(super::SysrootError::RemoteShard(Error::Security(Security::Expired)))));
+            match bstd::test::expect_err(result) {
+                super::SysrootError::RemoteShard(Error::Security(Security::Expired)) => {}
+                other => panic!("expected expired signature, got {other:?}"),
+            }
             assert!(staged.roots().is_empty());
             continue;
         }

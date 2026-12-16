@@ -1,6 +1,7 @@
 //! Impl heads resolve where they were written, including private modules. Only
 //! the resulting definition key crosses the boundary, never the lookup scope.
 
+use blaze_hash::cap::Set;
 use blaze_id::ItemKey;
 use blaze_own::Alloc;
 use blaze_own::cap::Vec;
@@ -28,6 +29,10 @@ pub(super) fn head<'a>(
     params: &[&str],
     reachable: &impl Fn(ItemKey) -> bool,
 ) -> Head using alloc: Alloc<'_> {
+    let mut parameters = guard(Set::new(), alloc);
+    for &param in params {
+        parameters.0.insert(param);
+    }
     let mut stack = guard(Vec::new(), alloc);
     let pending = &mut stack.0;
     pending.push((ty, true));
@@ -44,7 +49,7 @@ pub(super) fn head<'a>(
             }
             continue;
         }
-        if params.contains(&part) {
+        if parameters.0.contains(&part) {
             parameter |= outer;
             continue;
         }

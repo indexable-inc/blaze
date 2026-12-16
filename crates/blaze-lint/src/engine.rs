@@ -1520,7 +1520,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         let run_module_stream = !top_level_imports && crate::rules::Stream::enabled(self.rules);
         let run_edition = !top_level_imports && self.scope.blaze_edition
             && self.rules.runs_any(RuleSet::BLAZE_EDITION_ONLY_MASK);
-        let mut module_stream = crate::rules::Stream::new(self.saw, run_module_stream);
+        let mut module_stream = crate::rules::Stream::new(self.saw, (run_module_stream && n != 0).then_some(self.rules));
         let run_mut_borrows = self.saw_let_mut && (self.saw & SAW_AMP) != 0
             && self.rules.runs(Rule::MutForUniqBorrow);
         let run_io_refs = (self.saw & SAW_IO) != 0 && self.rules.runs(Rule::IoRef);

@@ -221,6 +221,60 @@ fn run_world(fx: &Fx, b: &Bb, owner: ItemKey, root: blaze_typeck::ExprId, world:
     region_fixture::run(fx, &view, world, decls, Plant::None)
 }
 
+/// As in LowerCx and BodyTypes, the context borrows scratch and a collection
+/// for a common short lifetime. Only the collection's elements live for 'a.
+#[test]
+fn context_call_shortens_elements_without_returning_scratch() {
+    let mut fx = Fx::new();
+    let word = fx.u32();
+    let reference = fx.r(Mutbl::Not, word);
+    let element = fx.param(0);
+    let collection = fx.strukt("Collection", 1, &[("element", element)]);
+    let stored = fx.adt(collection, &[reference]);
+    let borrowed = fx.r(Mutbl::Not, stored);
+    let cx = fx.tuple(&[borrowed, reference]);
+    let lower = fx.func("lower", 0, &[cx], reference, Default::default());
+    let caller = fx.func("caller", 0, &[stored, word, reference], reference, Default::default());
+    fx.finish();
+
+    let mut decls = Decls::new();
+    decls.adt(collection, 0);
+    // lower<'c>((&'c Collection<&'c u32>, &'c u32)) -> &'c u32
+    decls.func(lower, FnHead { lifetimes: 1, late: &[0], outlives: &[], inputs: &[cx], output: reference, slots: &[P0, P0, P0, P0] });
+    decls.func(caller, FnHead { lifetimes: 1, late: &[0], outlives: &[], inputs: &[stored, word, reference], output: reference, slots: &[P0, P0, P0] });
+
+    let run = |variance: &'static [Variance], escape: bool| {
+        let mut world = Top100World::guarded();
+        with alloc = test_alloc() {
+            world.variances.push((collection, variance));
+        }
+        let mut b = Bb::new();
+        let cfg = b.param("cfg");
+        let scratch = b.param("scratch");
+        let long = b.param("long");
+        let callee = b.path(&["lower"]);
+        let cfg = b.local(cfg);
+        let cfg = b.borrow(Mutbl::Not, cfg);
+        let scratch = b.local(scratch);
+        let scratch = b.borrow(Mutbl::Not, scratch);
+        let context = b.tuple(&[cfg, scratch]);
+        let call = b.call(callee, &[context]);
+        let root = if escape {
+            b.block(&[], Some(call))
+        } else {
+            let statement = b.semi(call);
+            let result = b.local(long);
+            b.block(&[statement], Some(result))
+        };
+        run_world(&fx, &b, caller, root, &world, &decls).expect("context call lowers precisely")
+    };
+    let ok = run(&[Variance::Co], false);
+    assert!(ok.lines.is_empty() && ok.coarse.is_none(), "{ok:?}");
+    for bad in [run(&[Variance::In], false), run(&[Variance::Co], true)] {
+        assert!(bad.lines.iter().any(|line| line.contains("Invalidated")), "{bad:?}");
+    }
+}
+
 fn assign_expr(b: &mut Bb, dummy: blaze_typeck::PatId, lhs: blaze_typeck::ExprId, rhs: blaze_typeck::ExprId) -> blaze_typeck::ExprId {
     let at = b.local(dummy);
     b.exprs[at.ix()] = blaze_typeck::Expr::Assign { lhs, rhs };

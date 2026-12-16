@@ -2071,7 +2071,13 @@ mod renew_tests {
             slot.set(DependencyRead::Bad(HeadReadFault::Form(message))).expect("plant dependency error");
         }
         let result = table.merge(&cx, &mut store, root, &mut crate::engine_store::Ledger::new(), SeedTally::default());
-        assert!(matches!(result, Err(CliError::EngineCheck(crate::engine_check::EngineCheckError::HeadRecord(HeadReadFault::Form("first"))))));
+        match result {
+            Err(CliError::EngineCheck(crate::engine_check::EngineCheckError::HeadRecord(HeadReadFault::Form(message)))) => {
+                assert_eq!(message, "first");
+            }
+            Err(error) => panic!("unexpected merge failure: {error:?}"),
+            Ok(_) => panic!("accepted damaged dependency heads"),
+        }
     }
 
     /// When a warm edit freezes 0 new dependency heads, `RequestTable::merge` renews the existing

@@ -47,7 +47,7 @@ impl<'a, T: DropWith<Alloc<'a>>> Guarded<'a, T, true> {
     }
 
     // Never expose a mutable container independently of its teardown allocator.
-    pub(crate) fn freeze(mut self) -> crate::Guarded<'a, T> {
+    pub(crate) fn freeze(#[blaze::consumes] mut self) -> crate::Guarded<'a, T> {
         Guarded { value: blaze_own::take_option(&mut self.value), alloc: self.alloc }
     }
 }

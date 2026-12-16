@@ -1925,10 +1925,11 @@ mod tests {
 
         // OpenedHeldBodies::open_bytes + solve_body_scope solves via body_scope_from_records.
         let wrong_count = CrateD189Parts { held_count: 0, ..parsed };
-        assert!(matches!(
-            OpenedHeldBodies::open_bytes(wrong_count, &hb_bytes, c.tree_record, bump),
-            Err(HeldBodiesLoadError::HeldCount { listed: 0, actual, .. }) if actual == c.bodies.len()
-        ));
+        match OpenedHeldBodies::open_bytes(wrong_count, &hb_bytes, c.tree_record, bump) {
+            Err(HeldBodiesLoadError::HeldCount { listed, actual, .. }) => assert_eq!((listed, actual), (0, c.bodies.len())),
+            Err(error) => panic!("unexpected held bodies failure: {error}"),
+            Ok(_) => panic!("accepted an incorrect held count"),
+        }
         let opened = OpenedHeldBodies::open_bytes(parsed, &hb_bytes, c.tree_record, bump).expect("open_bytes");
         let names_bytes = encode_names(blaze_own::Arena::of(bump), c).expect("encode NamesRecord");
         let names_rec = NamesRecord::open(VerifiedNames::check(aligned(&names_bytes, bump)).expect("check NamesRecord"));
