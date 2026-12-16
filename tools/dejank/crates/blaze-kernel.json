@@ -1,8 +1,8 @@
 {
   "crate": "blaze-kernel",
   "status": "dirty",
-  "wave": 2,
-  "last_pr": 3914,
+  "wave": 3,
+  "last_pr": 3955,
   "fixed": [
     {
       "pr": 3914,
@@ -30,6 +30,16 @@
         "crates/blaze-kernel/src/kernel.rs",
         "crates/blaze-kernel/src/lib.rs",
         "crates/blaze-kernel/src/resource.rs",
+        "crates/blaze-kernel/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 3955,
+      "lane": "H83",
+      "severity": "P0",
+      "summary": "Migrate remaining BrandedAlloc::new sites in blaze-kernel to generative BrandedAlloc::scope",
+      "mechanism": "Replaced all BrandedAlloc::new calls in crates/blaze-kernel/src/tests.rs with BrandedAlloc::scope closures so brands are bound generatively to a single allocator.",
+      "files": [
         "crates/blaze-kernel/src/tests.rs"
       ]
     }

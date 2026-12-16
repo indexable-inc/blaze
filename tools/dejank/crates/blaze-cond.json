@@ -1,8 +1,8 @@
 {
   "crate": "blaze-cond",
   "status": "clean",
-  "wave": 2,
-  "last_pr": 3914,
+  "wave": 3,
+  "last_pr": 3955,
   "fixed": [
     {
       "pr": 3914,
@@ -19,15 +19,39 @@
         "crates/blaze-cond/src/tests/mod.rs",
         "crates/blaze-cond/src/tests/space.rs"
       ]
+    },
+    {
+      "pr": 3955,
+      "lane": "H83",
+      "severity": "P1",
+      "summary": "Decode escaped cfg(key = \"...\") string literals, CRLF normalization, and raw strings with lossless round-trip printing",
+      "mechanism": "Implemented full Rust/Blaze string literal decoding in cfg.rs (quotes, backslashes, \\n/\\r/\\t/\\0, ASCII \\xNN, \\u{...}, line continuations, CRLF normalization, and raw strings) with structured ParseError variants rejecting invalid escapes, bare CR, invalid delimiters, and unterminated literals; added arena-backed parse_cfg and updated parse_prefix/holds/lone_atom; preserved borrowable raw/quoted printing in isop.rs while falling back to Debug escaping for carriage returns and >255-hash raw strings.",
+      "files": [
+        "crates/blaze-cond/src/cfg.rs",
+        "crates/blaze-cond/src/error.rs",
+        "crates/blaze-cond/src/isop.rs",
+        "crates/blaze-cond/src/tests/mod.rs",
+        "crates/blaze-cond/src/tests/space.rs"
+      ]
     }
   ],
-  "open": [],
+  "open": [
+    {
+      "severity": "P2",
+      "summary": "Out-of-scope caller crates/blaze-unit-graph/src/cfg_matrix.rs still uses cfg::parse (source-borrowing) instead of cfg::parse_cfg for escaped cfg predicates",
+      "files": [
+        "crates/blaze-cond/src/cfg.rs"
+      ],
+      "blocked_by": "Follow-up caller migration in crates/blaze-unit-graph/src/cfg_matrix.rs"
+    }
+  ],
   "placement": {
     "optimal": true,
     "split_candidates": [],
     "notes": "Clean cfg/BDD condition algebra crate consumed by blaze-manifest and blaze-unit-graph."
   },
   "conclusions": [
-    "All 10 source files audited with zero remaining P0/P1 defects; finite VarKind matching is explicit and portable encoding is preserved (#3914)."
+    "All 10 source files audited with zero remaining P0/P1 defects; finite VarKind matching is explicit and portable encoding is preserved (#3914).",
+    "Escaped cfg string literal P1 from #3890 closed in blaze-cond (#3955); blaze-unit-graph/src/cfg_matrix.rs can migrate from cfg::parse to cfg::parse_cfg in a follow-up lane."
   ]
 }

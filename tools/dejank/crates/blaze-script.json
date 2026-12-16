@@ -1,8 +1,8 @@
 {
   "crate": "blaze-script",
   "status": "dirty",
-  "wave": 2,
-  "last_pr": 3914,
+  "wave": 3,
+  "last_pr": 3955,
   "fixed": [
     {
       "pr": 3914,
@@ -34,6 +34,18 @@
         "crates/blaze-script/src/regex.rs",
         "crates/blaze-script/src/regex/tests.rs",
         "crates/blaze-script/src/report.rs"
+      ]
+    },
+    {
+      "pr": 3955,
+      "lane": "H83",
+      "severity": "P1",
+      "summary": "Close remaining pipe-error backpressure loss, untimed run() error conflation, and surviving-leader timeout reap hang",
+      "mechanism": "Routed untimed run() through capture with GroupMode::Inherited so start/read/wait errors remain distinct without breaking terminal Ctrl-C/SIGTTIN process groups (lib.rs, engine.rs); recorded pipe read failures out-of-band in PipeFailure so bounded channel backpressure cannot hide errors at timeout (engine.rs); signaled the owned child leader directly after process-group signaling before reaping so a leader that switched groups cannot hang wait (child.rs).",
+      "files": [
+        "crates/blaze-script/src/child.rs",
+        "crates/blaze-script/src/engine.rs",
+        "crates/blaze-script/src/lib.rs"
       ]
     }
   ],

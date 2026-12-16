@@ -1,8 +1,8 @@
 {
   "crate": "blaze-machine",
   "status": "dirty",
-  "wave": 2,
-  "last_pr": 3914,
+  "wave": 3,
+  "last_pr": 3955,
   "fixed": [
     {
       "pr": 3914,
@@ -42,6 +42,16 @@
         "crates/blaze-machine/src/record.rs",
         "crates/blaze-machine/src/script.rs",
         "crates/blaze-machine/src/task_frame.rs",
+        "crates/blaze-machine/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 3955,
+      "lane": "H83",
+      "severity": "P0",
+      "summary": "Migrate remaining BrandedAlloc::new site in blaze-machine to generative BrandedAlloc::scope",
+      "mechanism": "Replaced BrandedAlloc::new in crates/blaze-machine/src/tests.rs with BrandedAlloc::scope while keeping crates/blaze-machine/src/race.rs untouched.",
+      "files": [
         "crates/blaze-machine/src/tests.rs"
       ]
     }

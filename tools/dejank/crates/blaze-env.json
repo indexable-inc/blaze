@@ -1,8 +1,8 @@
 {
   "crate": "blaze-env",
   "status": "dirty",
-  "wave": 2,
-  "last_pr": 3914,
+  "wave": 3,
+  "last_pr": 3955,
   "fixed": [
     {
       "pr": 3914,
@@ -19,6 +19,18 @@
         "crates/blaze-env/src/tests.rs",
         "crates/blaze-env/src/types.rs",
         "crates/blaze-env/src/update.rs"
+      ]
+    },
+    {
+      "pr": 3955,
+      "lane": "H83",
+      "severity": "P1",
+      "summary": "Authenticate SwitchPlan identity fields, bind lockfile rows to evaluated spec requirements, and enforce consistent per-layer package uniqueness",
+      "mechanism": "Stored private SwitchIdentity fields on SwitchPlan and verified all public identity/hash fields match before lock validation in VerifiedSwitch::verify (generation.rs); verified lockfile Blaze version, package rows, and env vars against evaluated spec requirements (generation.rs, lock.rs); rejected duplicate (name, target) requirements within a single layer regardless of embedded_home presence while deduplicating identical cross-layer requirements (generation.rs, tests.rs).",
+      "files": [
+        "crates/blaze-env/src/generation.rs",
+        "crates/blaze-env/src/lock.rs",
+        "crates/blaze-env/src/tests.rs"
       ]
     }
   ],
