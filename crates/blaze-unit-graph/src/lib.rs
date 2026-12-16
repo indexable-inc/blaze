@@ -117,6 +117,7 @@
 //! `-Z` features.
 
 #![no_std]
+#![deny(unsafe_code)]
 #![feature(allocator_api)]
 #![feature(register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
@@ -225,11 +226,15 @@ impl<'a, T> Scratch<'a, T> {
     }
 
     /// Hand the column's allocation to a consumer that owns its allocator handle.
+    #[expect(unsafe_code, reason = "transfer the CapVec buffer to Vec with its original grant")]
     pub fn into_vec(mut self) -> blaze_own::Vec<T, Alloc<'a>> {
         let values = blaze_own::take_option(&mut self.values).expect("a live graph column");
         let (ptr, len, cap) = values.into_raw_parts();
-        // SAFETY: only this column grows the buffer, always with self.alloc. Taking
-        // it disarms Drop and transfers the exact allocation and initialized prefix.
+        // SAFETY: Scratch allocates and grows only with self.alloc, using the same
+        // Layout::array::<T>(cap) as RawBuf. Both use aligned dangling pointers
+        // for zero capacity and ZSTs (RawBuf normalizes ZST capacity to usize::MAX).
+        // Taking values leaves Drop with None. into_raw_parts transfers the sole
+        // buffer and its initialized 0..len prefix (len <= cap) without freeing either.
         unsafe { blaze_own::Vec::from_raw_parts_in(ptr, len, cap, self.alloc) }
     }
 

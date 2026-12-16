@@ -850,7 +850,7 @@ impl<'b, 'a> Reader<'b, 'a> {
                 let written = self.str_ref()?;
                 match PackageEdition::of_manifest(written) {
                     Ok(edition) if edition.blaze.is_some() => Ok(edition),
-                    _ => Err(RecordRefused { at, why: "no such blaze edition" }),
+                    Ok(_) | Err(_) => Err(RecordRefused { at, why: "no such blaze edition" }),
                 }
             }
             _ => Err(RecordRefused { at, why: "an edition's tag" }),
@@ -904,7 +904,7 @@ impl<'b, 'a> Reader<'b, 'a> {
                 let written = self.text()?;
                 match PackageEdition::of_manifest(&written) {
                     Ok(edition) if edition.blaze.is_some() => Ok(edition),
-                    _ => Err(RecordRefused { at, why: "no such blaze edition" }),
+                    Ok(_) | Err(_) => Err(RecordRefused { at, why: "no such blaze edition" }),
                 }
             }
             _ => Err(RecordRefused { at, why: "an edition's tag" }),
