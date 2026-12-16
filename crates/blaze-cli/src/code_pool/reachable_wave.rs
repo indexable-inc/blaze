@@ -7,18 +7,16 @@ use core::hash::BuildHasher;
 use blaze_build::compiled_world::CompiledWorldView;
 use blaze_hash::cap::Map;
 use blaze_hash::FixedState;
-use blaze_ladder::body_ids::DeclaredList;
-use blaze_ladder::code_records::EntryError;
 use blaze_ladder::front2::program::{WorldImage, lazy::SharedLazyFrontHandle};
 use blaze_own::cap::VecDeque;
-use blaze_own::Alloc;
+use blaze_own::{Alloc, SharedAlloc, Vec};
 use blaze_run::first_call::Symbol;
 use blaze_run::jit_sched::{JitConfig, JitEffect, JitEvent, JitSchedError, JitScheduler, JitWorkerId, RunId};
 use blaze_run::Nanos;
 use blaze_typeck::ItemKey;
 
 use crate::guarded::{Guarded, Scratch, guard};
-use crate::run_parent::{PgoWeights, PooledJob, Start};
+use crate::run_parent::{COLD_SPEC_MAX_DEPTH, PgoWeights, PooledJob, Start};
 
 type Key = [u8; 32];
 
@@ -45,7 +43,8 @@ pub(crate) struct Locality {
 fn cold_path(path: &str) -> bool {
     let path = path.trim_start_matches("::");
     let (module, leaf) = path.rsplit_once("::").unwrap_or(("", path));
-    path.starts_with("core::panicking::")
+    matches!(leaf, "drop" | "drop_in_place" | "drop_glue" | "panic" | "panic_fmt" | "abort")
+        || path.starts_with("core::panicking::")
         || matches!(path, "blaze_panic" | "rust_begin_unwind" | "__rust_alloc_error_handler" | "__rdl_alloc_error_handler")
         || matches!((module, leaf),
             ("std::panicking" | "", "begin_panic" | "begin_panic_handler" | "rust_panic_with_hook" | "rust_panic")
@@ -54,7 +53,7 @@ fn cold_path(path: &str) -> bool {
             | ("alloc::raw_vec", "handle_error")
             | ("alloc::alloc" | "", "handle_alloc_error")
             | ("core::option" | "core::result" | "", "unwrap_failed" | "expect_failed")
-            | ("", "panic" | "panic_fmt" | "const_panic_fmt" | "panic_impl" | "panic_display"
+            | ("", "const_panic_fmt" | "panic_impl" | "panic_display"
                 | "panic_str_2015" | "panic_nounwind" | "panic_nounwind_fmt" | "panic_explicit"
                 | "panic_bounds_check" | "panic_misaligned_pointer_dereference" | "panic_cannot_unwind"
                 | "panic_in_cleanup" | "panic_null_pointer_dereference" | "panic_invalid_enum_construction"
@@ -196,25 +195,6 @@ impl PgoWeights for ReachableRoots {
     }
 }
 
-/// Walk's existing speculative admission interface uses a weight threshold
-/// for deep, large or wide edges. Apply that floor only to reachability.
-/// The actual profile and all opt decisions retain the measured weights.
-pub(crate) struct ReachableEdges<'a>(pub &'a dyn PgoWeights);
-
-impl PgoWeights for ReachableEdges<'_> {
-    fn is_empty(&self) -> bool {
-        false
-    }
-
-    fn weight(&self, sym: &Key) -> u64 {
-        self.0.weight(sym).max(crate::pgo_store::PGO_OPT_PROMOTE_THRESHOLD)
-    }
-
-    fn for_each(&self, f: &mut dyn FnMut(Key, u64)) {
-        self.0.for_each(&mut |sym, _| f(sym, self.weight(&sym)));
-    }
-}
-
 // Budget eight 12 KiB hot item slices, leaving 32 KiB of a 128 KiB L1D
 // for shared tables. This is a scheduling estimate, not a bound on body size.
 const CLUSTER_ITEMS: usize = 8;
@@ -238,8 +218,9 @@ impl Worker<'_> {
     }
 }
 
-const MAX_SPEC_DEPTH: u8 = 1;
-const MAX_SPEC_INFLIGHT: usize = 256;
+fn wave_capacity(workers: u32) -> usize {
+    (workers as usize).saturating_mul(128).max(1024)
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Phase {
@@ -265,9 +246,10 @@ pub(crate) struct ReachableWave<'a> {
     items: Guarded<'a, Map<Key, Item>>,
     staged: Scratch<'a, (u8, Locality, Key)>,
     workers: Scratch<'a, Worker<'a>>,
-    parents: Guarded<'a, VecDeque<Key>>,
-    // Unkeyed entries have no CodeStore record to consult on promotion.
-    unkeyed: Guarded<'a, Map<Key, Result<DeclaredList<'a>, EntryError>>>,
+    parents: Guarded<'a, VecDeque<(Key, u8)>>,
+    // Keep block evidence through promotion. A later trap can reopen an
+    // already published parent at depth zero without compiling it again.
+    calls: Guarded<'a, Map<Key, Vec<Key, SharedAlloc<'static>>>>,
     queued: usize,
     spec_inflight: usize,
     max_spec_inflight: usize,
@@ -281,26 +263,43 @@ impl<'a> ReachableWave<'a> {
             staged: with alloc = alloc { Scratch::new() },
             workers: with alloc = alloc { Scratch::new() },
             parents: guard(VecDeque::new(), alloc),
-            unkeyed: guard(Map::new(), alloc),
+            calls: guard(Map::new(), alloc),
             queued: 0,
             spec_inflight: 0,
-            max_spec_inflight: MAX_SPEC_INFLIGHT,
+            max_spec_inflight: wave_capacity(0),
             cancelled: false,
         })
     }
 
-    pub(crate) fn remember_unkeyed(&mut self, symbol: Key, declared: Result<DeclaredList<'a>, EntryError>) {
-        if !self.cancelled && !declared.as_ref().is_ok_and(|rows| rows.is_empty()) {
-            with alloc = self.unkeyed.1 { self.unkeyed.0.insert(symbol, declared); }
+    pub(crate) fn record_calls(&mut self, parent: Key, calls: Vec<Key, SharedAlloc<'static>>) {
+        if !self.cancelled {
+            with alloc = self.calls.1 { self.calls.0.insert(parent, calls); }
         }
     }
 
-    pub(crate) fn take_unkeyed(&mut self, symbol: Key) -> Option<Result<DeclaredList<'a>, EntryError>> {
-        self.unkeyed.0.remove(&symbol)
+    pub(crate) fn direct(&self, parent: Key, child: Key) -> bool {
+        // Older cached entries have only declarations, with no block kinds.
+        self.calls.0.get(&parent).is_none_or(|calls| calls.as_slice().binary_search(&child).is_ok())
     }
 
-    pub(crate) fn limit(&self, backlog: usize) -> usize {
-        backlog.min(self.max_spec_inflight)
+    // A trap can shorten a path through already stepped wrappers. Propagate
+    // that improvement without republishing them or starting a second flight.
+    pub(crate) fn shorten(&mut self, symbol: Key, depth: u8) {
+        let Some(item) = self.items.0.get_mut(&symbol) else { return };
+        if depth >= item.spec_depth {
+            return;
+        }
+        if item.phase == Phase::Ready {
+            self.ready(symbol, depth);
+        } else {
+            item.spec_depth = depth;
+        }
+    }
+
+    // The scheduler queue holds dispatched tickets. The wave owns a separate
+    // bounded backlog, sized from the actual pool after worker negotiation.
+    pub(crate) fn limit(&self, config: JitConfig) -> usize {
+        if config.max_speculative_queued == 0 { 0 } else { self.max_spec_inflight }
     }
 
     // Every transition pays for its new state and refunds the previous state
@@ -318,7 +317,7 @@ impl<'a> ReachableWave<'a> {
     }
 
     pub(crate) fn enqueue(&mut self, symbol: Key, spec_depth: u8, locality: Locality) -> bool {
-        if self.cancelled || spec_depth > MAX_SPEC_DEPTH || self.items.0.contains_key(&symbol)
+        if self.cancelled || spec_depth > COLD_SPEC_MAX_DEPTH || self.items.0.contains_key(&symbol)
             || (spec_depth != 0 && self.spec_inflight >= self.max_spec_inflight)
         {
             return false;
@@ -389,13 +388,13 @@ impl<'a> ReachableWave<'a> {
             return;
         }
         self.replace(symbol, Some(Item { phase: Phase::Ready, spec_depth }));
-        if spec_depth < MAX_SPEC_DEPTH {
-            with alloc = self.parents.1 { self.parents.0.push_back(symbol); }
+        if spec_depth < COLD_SPEC_MAX_DEPTH {
+            with alloc = self.parents.1 { self.parents.0.push_back((symbol, spec_depth)); }
         }
     }
 
     pub(crate) fn can_refill(&self, config: JitConfig, sched: &JitScheduler<'_>) -> bool {
-        self.can_expand(config.max_speculative_queued)
+        self.can_expand(self.limit(config))
             || (config.max_speculative_queued != 0 && self.queued != 0
                 && sched.compile_idle_count() > super::sched::demand_reserve(config)
                 && (!self.staged.is_empty() || self.workers.iter().any(|w| {
@@ -404,16 +403,20 @@ impl<'a> ReachableWave<'a> {
     }
 
     fn can_expand(&self, limit: usize) -> bool {
-        !self.cancelled && !self.parents.0.is_empty() && self.spec_inflight < self.limit(limit)
+        !self.cancelled && !self.parents.0.is_empty() && self.spec_inflight < limit.min(self.max_spec_inflight)
     }
 
     pub(crate) fn next_parent(&mut self, limit: usize) -> Option<(Key, u8)> {
         if !self.can_expand(limit) {
             return None;
         }
-        let symbol = self.parents.0.pop_front()?;
-        let item = self.items.0.get(&symbol).expect("ready parent");
-        Some((symbol, item.spec_depth + 1))
+        while let Some((symbol, depth)) = self.parents.0.pop_front() {
+            let item = self.items.0.get(&symbol).expect("ready parent");
+            if item.spec_depth == depth {
+                return Some((symbol, depth + 1));
+            }
+        }
+        None
     }
 
     fn home(&self, location: Locality, workers: u32) -> JitWorkerId {
@@ -423,7 +426,7 @@ impl<'a> ReachableWave<'a> {
 
     // One coordinator owns all deques. No worker waits on a peer or holds
     // a queue lock while compiling, sending a completion or asking for procs.
-    fn partition(&mut self, workers: u32) {
+    fn partition(&mut self, workers: u32, available: usize) {
         let alloc = self.items.1;
         with alloc = alloc {
             while self.workers.len() < workers as usize {
@@ -436,10 +439,13 @@ impl<'a> ReachableWave<'a> {
         }
         self.staged.as_mut_slice().sort_unstable();
         let mut rows = self.staged.as_slice();
+        // Small startup batches must fan out even when all callees share
+        // a source module. Keep full L1-sized chunks once the queue fills.
+        let width = (rows.len() / available.max(1)).clamp(1, CLUSTER_ITEMS);
         while let Some(&(depth, first, _)) = rows.first() {
             let owner = self.home(first, workers);
             let mut cluster = Cluster::default();
-            for &(level, location, key) in rows.iter().take(CLUSTER_ITEMS) {
+            for &(level, location, key) in rows.iter().take(width) {
                 if (level, location.krate, location.module) != (depth, first.krate, first.module) {
                     break;
                 }
@@ -482,11 +488,12 @@ impl<'a> ReachableWave<'a> {
         if self.cancelled || config.compile_workers == 0 {
             return Ok(());
         }
-        self.partition(config.compile_workers);
+        self.max_spec_inflight = wave_capacity(config.compile_workers);
+        let reserve = super::sched::demand_reserve(config);
+        self.partition(config.compile_workers, sched.compile_idle_count().saturating_sub(reserve));
         if config.max_speculative_queued == 0 {
             return Ok(());
         }
-        let reserve = super::sched::demand_reserve(config);
         // Resume private tails first, then local owners, then thieves. All
         // demand effects have been drained, so each affinity names an idle
         // scheduler slot and no speculative ticket enters its waiting queue.
@@ -524,8 +531,8 @@ impl<'a> ReachableWave<'a> {
         self.workers.clear();
         self.staged.clear();
         self.parents.0.clear();
+        self.calls.0.clear();
         self.items.0.clear();
-        self.unkeyed.0.clear();
         self.queued = 0;
         self.spec_inflight = 0;
     }
@@ -594,24 +601,32 @@ mod tests {
     }
 
     #[test]
-    fn deep_chain_advances_only_on_demand_even_after_completion() {
+    fn wave_capacity_tracks_actual_workers() {
+        assert_eq!(wave_capacity(1), 1024);
+        assert_eq!(wave_capacity(12), 1536);
+        assert_eq!(wave_capacity(32), 4096);
+    }
+
+    #[test]
+    fn four_hops_from_entry_then_demand_reopens_the_horizon() {
         let mut wave = cold();
-        wave.partition(1);
+        wave.partition(1, 1);
         wave.ready([0; 32], 0);
-        for id in 1u8..=64 {
-            let (parent, depth) = wave.next_parent(1).expect("one live anchor");
-            assert_eq!((parent, depth), ([id - 1; 32], 1));
+        for id in 1u8..=4 {
+            let (parent, depth) = wave.next_parent(1).expect("live anchor");
+            assert_eq!((parent, depth), ([id - 1; 32], id));
             let key = [id; 32];
-            assert!(!wave.enqueue(key, depth + 1, location(id)));
             assert!(wave.enqueue(key, depth, location(id)));
-            wave.partition(1);
+            wave.partition(1, 1);
             assert_eq!(wave.next(JitWorkerId(0)), Some(key));
             wave.finished(JitWorkerId(0), key, true);
-            assert_eq!(wave.next_parent(1), None);
-            wave.promote(key);
-            wave.promote(key);
-            assert_eq!(wave.parents.0.len(), 1);
         }
+        assert_eq!(wave.next_parent(1), None);
+        assert!(!wave.enqueue([5; 32], 5, location(5)));
+        wave.promote([4; 32]);
+        wave.promote([4; 32]);
+        assert_eq!(wave.next_parent(1), Some(([4; 32], 1)));
+        assert_eq!(wave.next_parent(1), None);
     }
 
     #[test]
@@ -623,7 +638,7 @@ mod tests {
             assert!(wave.enqueue([id; 32], 1, location(id)));
             assert!(!wave.enqueue([id; 32], 1, location(id)));
         }
-        wave.partition(1);
+        wave.partition(1, 1);
         assert_eq!(wave.next(worker), Some([1; 32]));
         wave.ready([9; 32], 0);
         assert_eq!(wave.next_parent(100), None);
@@ -642,7 +657,7 @@ mod tests {
         for id in [1, 2] {
             assert_eq!(wave.next_parent(100), Some(([id; 32], 1)));
         }
-        wave.partition(1);
+        wave.partition(1, 1);
         assert_eq!(wave.next(worker), Some([3; 32]));
         wave.finished(worker, [3; 32], false);
         wave.abandon_queued([3; 32]);
@@ -656,16 +671,16 @@ mod tests {
     }
 
     #[test]
-    fn waiting_on_an_unrelated_flight_does_not_make_it_live() {
+    fn waiting_on_an_unrelated_flight_does_not_reset_its_depth() {
         let mut wave = cold();
         wave.max_spec_inflight = 1;
-        wave.partition(1);
+        wave.partition(1, 1);
         assert!(wave.enqueue([1; 32], 1, location(1)));
         assert!(wave.claim([1; 32]));
         assert_eq!(wave.spec_inflight, 1);
         wave.finished(JitWorkerId(0), [1; 32], true);
         assert_eq!(wave.spec_inflight, 0);
-        assert_eq!(wave.next_parent(1), None);
+        assert_eq!(wave.next_parent(1), Some(([1; 32], 2)));
         assert!(wave.enqueue([2; 32], 1, location(2)));
     }
 
@@ -679,7 +694,7 @@ mod tests {
             "alloc::raw_vec::handle_error", "blaze_panic", "unwrap_failed", "expect_failed",
             "slice_index_order_fail", "capacity_overflow", "::core::str::slice_error_fail_rt",
             "panic_bounds_check", "const_panic_fmt", "panic_const_add_overflow", "__rust_alloc_error_handler",
-            "core::result::unwrap_failed"]
+            "core::result::unwrap_failed", "core::ptr::drop_in_place", "<impl Drop>::drop"]
         {
             assert!(Locality::cold(ItemKey(1), None, || crate::run_fault::Named::Path(path.into())));
         }
@@ -711,7 +726,7 @@ mod tests {
         let mut effects = Dispatches::default();
         let run = RunId(0);
         let waiter = Waiter { run, thread: ThreadId(1), slot: None, asked_at: Nanos(1) };
-        wave.partition(1);
+        wave.partition(1, 1);
         wave.promote([1; 32]);
         sched.step(JitEvent::DemandTrap { run, symbol: Symbol([1; 32]), waiter }, &mut effects).expect("trap");
         assert_eq!(effects.last, Some(JobClass::Demand));
@@ -737,7 +752,7 @@ mod tests {
             assert!(wave.enqueue([id; 32], 1, locality));
             assert!(!wave.enqueue([id; 32], 1, locality));
         }
-        wave.partition(4);
+        wave.partition(4, 3);
         let mut owners = [None; 3];
         for worker in [JitWorkerId(0), JitWorkerId(1), JitWorkerId(2)] {
             let first = wave.next(worker).expect("module head")[0];
@@ -762,7 +777,7 @@ mod tests {
         let owner = wave.home(source(1), 3);
         let thief = JitWorkerId((owner.0 + 1) % 3);
         let idle = JitWorkerId((owner.0 + 2) % 3);
-        wave.partition(3);
+        wave.partition(3, 3);
         for id in 1..=width {
             assert_eq!(wave.next(owner), Some([2 * width + id; 32]));
             assert_eq!(wave.next(thief), Some([id; 32]));
@@ -777,30 +792,19 @@ mod tests {
     }
 
     #[test]
-    fn busy_private_tail_waits_for_completion_even_with_idle_peers() {
+    fn short_startup_batch_shares_one_module_across_idle_workers() {
         let mut wave = cold();
         let config = JitConfig::new(4, 0, Nanos(100));
-        let run = RunId(0);
         let mut sched = JitScheduler::new(config, heap().alloc()).expect("scheduler");
         let mut effects = Dispatches::default();
         for id in 1u8..=2 {
-            let location = Locality::source(ItemKey(u128::from(id)), "lib::parse::fn", 1, u32::from(id));
-            assert!(wave.enqueue([id; 32], 0, location));
+            assert!(wave.enqueue([id; 32], 1, location(id)));
         }
-        wave.dispatch(config, &mut sched, run, Nanos(1), &mut effects).expect("dispatch");
-        assert_eq!(effects.count, 1);
-        assert_eq!(sched.compile_idle_count(), 3);
+        wave.dispatch(config, &mut sched, RunId(0), Nanos(1), &mut effects).expect("dispatch");
+        assert_eq!(effects.count, 2);
+        assert_ne!(effects.workers[0], effects.workers[1]);
+        assert_eq!(sched.compile_idle_count(), 2);
         assert!(!wave.can_refill(config, &sched));
-        let worker = JitWorkerId(effects.workers[0]);
-        wave.finished(worker, [1; 32], true);
-        sched.step(JitEvent::CompileFinished {
-            worker, run, symbol: Symbol([1; 32]), ok: true, now: Nanos(2),
-        }, &mut effects).expect("complete");
-        assert_eq!(wave.next_parent(2), Some(([1; 32], 1)));
-        assert!(wave.can_refill(config, &sched));
-        wave.dispatch(config, &mut sched, run, Nanos(3), &mut effects).expect("resume");
-        assert_eq!(effects.order, [1, 2, 0, 0]);
-        assert_eq!(effects.workers[1], worker.0);
     }
 
     #[test]

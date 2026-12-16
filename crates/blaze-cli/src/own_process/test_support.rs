@@ -282,7 +282,7 @@ impl<'r, 'a, 'm, 't, StoreD: Driver> TieredPool<'r, 'a, 'm, 't, SimFront, StoreD
                 return Ok(Some(CompileDone {
                     worker,
                     symbol: job.symbol,
-                    result: Ok(CompileResult::Made(CompileMade { entry, lir, poly_artifact: None, quotient_hits: 0, make_ns, sizes: None })),
+                    result: Ok(CompileResult::Made(CompileMade { entry, lir, wave_calls: None, poly_artifact: None, quotient_hits: 0, make_ns, sizes: None })),
                 }));
             }
         }

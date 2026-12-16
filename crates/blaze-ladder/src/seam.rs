@@ -127,6 +127,15 @@ impl FnFacts<'_> {
     }
 }
 
+/// Path taken inside the timed portion of a body check.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TypeRecordSource {
+    World,
+    Supplied,
+    Check,
+    InlineFor,
+}
+
 /// Per-subphase timings collected inside one [`FrontEnd::check_one`] call when a monotonic clock is
 /// attached via [`FrontEnd::set_clock`], drained by [`crate::run::make_one`] into `LowerBreakdown`.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
@@ -137,6 +146,8 @@ pub struct CheckTimings {
     /// filing closures and opaque witnesses. Excludes the typing adapter's
     /// earlier snapshot lookup, singleflight wait and later persistence.
     pub type_record_ns: u64,
+    /// Absent when no body reached the type phase.
+    pub type_record_source: Option<TypeRecordSource>,
     /// Owner and dependency heads, constants, statics, object and coroutine
     /// facts, and the lowering retained for future instances of this owner.
     pub table_facts_ns: u64,

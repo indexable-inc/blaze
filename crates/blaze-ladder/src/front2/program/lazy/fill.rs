@@ -13,6 +13,7 @@ use crate::front2::heads::Want;
 use crate::front2::keys::Origin;
 use crate::front2::lower_made::{LowerTarget, lower_made};
 use crate::run::make_one::LoweringCounts;
+use crate::seam::TypeRecordSource;
 use crate::front2::inline_for::SpecRow;
 
 type Filled<'n, R> = Result<Option<(R, Checked<'static>, Vec<ItemKey, Alloc<'n>>)>, LazyRefusal>;
@@ -117,6 +118,11 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
             },
         };
         let checked = if let Some(result) = record {
+            self.last_check_timings.type_record_source = Some(if world_id.is_some() {
+                TypeRecordSource::World
+            } else {
+                TypeRecordSource::Supplied
+            });
             let checked = match result {
                 Ok(checked) => checked,
                 Err(gap) => return Err(LazyRefusal::Typed { function, gap }),
@@ -137,6 +143,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
             checked
         } else {
             let checked = if made.typeck.inline_fors.is_empty() {
+                self.last_check_timings.type_record_source = Some(TypeRecordSource::Check);
                 let view = made.lowered.view();
                 let spell = match Spelling::of(&view) {
                     Ok(spell) => spell,
@@ -147,6 +154,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
                 let mut r = self.records(true);
                 check_body(&mut r, &made, &scope)
             } else {
+                self.last_check_timings.type_record_source = Some(TypeRecordSource::InlineFor);
                 let mut r = self.records(true);
                 crate::front2::inline_for::unroll_concrete_body(&mut r, prepared, &mut made)
             };

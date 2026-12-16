@@ -813,11 +813,22 @@ impl EntryLirCapture<'_> {
     }
 }
 
+/// Transient scheduling evidence. Never attached to a code record, an LTO
+/// stub or a polymorphization cache entry.
+struct WaveCapture {
+    shared: blaze_own::SharedAlloc<'static>,
+    calls: Option<blaze_own::Vec<[u8; 32], blaze_own::SharedAlloc<'static>>>,
+}
+
 /// Destination for one built instance inside [`run_instance_loop`]: either emit an encoded `CodeStore`
 /// entry (optionally also capturing encoded `BLZLIR03` bytes for release LTO), or hand back the
 /// verified LIR and resolved reference tables directly.
 enum BuildSink<'e, 'a, A: core::alloc::Allocator = Alloc<'a>> {
-    Entry { entry: &'e mut EntryBuffer<'a>, lir_capture: Option<EntryLirCapture<'e>> },
+    Entry {
+        entry: &'e mut EntryBuffer<'a>,
+        lir_capture: Option<EntryLirCapture<'e>>,
+        wave: Option<&'e mut WaveCapture>,
+    },
     Lir { alloc: A, out: &'e mut Option<BuiltLir<A>>, declared: Option<&'e mut crate::body_ids::DeclaredList<'a>> },
 }
 
@@ -925,12 +936,22 @@ pub struct SlotSum {
     pub bytes: u64,
 }
 
+/// A make can require several owners. Retain the single slowest type phase.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct TypeRecordPeak {
+    pub owner: ItemKey,
+    pub source: crate::seam::TypeRecordSource,
+    pub ns: u64,
+}
+
 /// Sub-phase breakdown of [`MakeSizes::lower`] collected when a [`MakeWatch`] clock is attached.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub struct LowerBreakdown {
     pub open_names: core::time::Duration,
     pub lower_body: core::time::Duration,
     pub type_record: core::time::Duration,
+    pub type_record_count: u64,
+    pub type_record_peak: Option<TypeRecordPeak>,
     pub table_facts: core::time::Duration,
     pub consts: core::time::Duration,
     pub coro_lay: core::time::Duration,
@@ -938,10 +959,16 @@ pub struct LowerBreakdown {
 }
 
 impl LowerBreakdown {
-    fn add_check(&mut self, t: crate::seam::CheckTimings) {
+    fn add_check(&mut self, owner: ItemKey, t: crate::seam::CheckTimings) {
         self.open_names += core::time::Duration::from_nanos(t.open_names_ns);
         self.lower_body += core::time::Duration::from_nanos(t.lower_body_ns);
         self.type_record += core::time::Duration::from_nanos(t.type_record_ns);
+        if let Some(source) = t.type_record_source {
+            self.type_record_count += 1;
+            if self.type_record_peak.is_none_or(|peak| t.type_record_ns > peak.ns) {
+                self.type_record_peak = Some(TypeRecordPeak { owner, source, ns: t.type_record_ns });
+            }
+        }
         self.table_facts += core::time::Duration::from_nanos(t.table_facts_ns);
     }
 }
@@ -2121,7 +2148,7 @@ impl MakerCore {
         // The body's checked columns by the typing seam: checked again, or read (`Typing`).
         let got = typing.check_one(program, key);
         if self.work.clock.is_some() {
-            self.work.times.lower_breakdown.add_check(program.take_check_timings());
+            self.work.times.lower_breakdown.add_check(key, program.take_check_timings());
         }
         let got = got?;
         let at = match got {
@@ -2277,7 +2304,7 @@ pub fn make_instance<P: FrontEnd, T: Typing<P>>(
     name: &[u8],
     entry: &mut EntryBuffer<'_>,
 ) -> Result<(), RunError> {
-    let sink = BuildSink::<Alloc<'_>>::Entry { entry, lir_capture: None };
+    let sink = BuildSink::<Alloc<'_>>::Entry { entry, lir_capture: None, wave: None };
     make_instance_timed(program, typing, state, checks, tabled, name, sink, None)
 }
 
@@ -2375,7 +2402,7 @@ fn run_instance_loop<'a, 'f, P: FrontEnd, T: Typing<P>, A: core::alloc::Allocato
                     .map_err(|error| RunError::Build { function: synthetic(), error, range: None })?;
                 **out = Some(session::leaf_in(built.func.verified(), out_alloc));
             }
-            BuildSink::Entry { entry, lir_capture } => {
+            BuildSink::Entry { entry, lir_capture, .. } => {
                 let built = tag.build(fn_alloc)
                     .map_err(|error| RunError::Build { function: synthetic(), error, range: None })?;
                 if let Some(cap) = lir_capture.as_mut() {
@@ -2470,7 +2497,7 @@ fn run_instance_loop<'a, 'f, P: FrontEnd, T: Typing<P>, A: core::alloc::Allocato
     };
     let (instance, pending_poly_cache, count_unique_after) = match poly_plan {
         PolyReusePlan::Hit { entry: hit, extra_reads } => {
-            let BuildSink::Entry { entry, lir_capture } = sink else {
+            let BuildSink::Entry { entry, lir_capture, .. } = sink else {
                 return Err(RunError::OneBody { key: tabled, why: "canonical entry reuse requires an entry sink" });
             };
             let start = entry.len();
@@ -2605,7 +2632,7 @@ fn run_instance_loop<'a, 'f, P: FrontEnd, T: Typing<P>, A: core::alloc::Allocato
         sink,
     )?;
     if let Some((cache_key, shape, shared_keys, extra_reads)) = pending_poly_cache {
-        let BuildSink::Entry { entry, lir_capture } = &mut *sink else {
+        let BuildSink::Entry { entry, lir_capture, .. } = &mut *sink else {
             return Err(RunError::OneBody { key: tabled, why: "canonical cache miss requires an entry sink" });
         };
         let prefix_len = core.work.last_entry_prefix_len.ok_or(RunError::OneBody {
@@ -4450,23 +4477,40 @@ fn address_uses<'a>(
     Ok(taken)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DirectCalls {
+    All,
+    Normal,
+}
+
 /// Extracts sorted, deduplicated direct `Space::Func` callee symbols from a verified LIR view
 /// (`Op::Call`, `Op::Invoke`, `Op::TailCall`), excluding `Op::FuncAddr` and C externs.
 fn extract_lir_direct_calls<'f>(
     view: blaze_lir::View<'_>,
     funcs: &[Callee<'_>],
+    selection: DirectCalls,
+    alloc: Alloc<'f>,
+) -> Covariant<'f, CapVec<[u8; 32]>> {
+    let places = (0..view.blocks())
+        .map(|index| blaze_lir::Block(index as u32))
+        .filter(|&block| selection == DirectCalls::All || view.block_kind(block) == blaze_lir::BlockKind::Normal)
+        .flat_map(|block| view.block(block))
+        .filter_map(|at| {
+            if !matches!(view.op(at), blaze_lir::Op::Call | blaze_lir::Op::Invoke | blaze_lir::Op::TailCall) {
+                return None;
+            }
+            session::func_place(&view, session::call_ref(&view, at)?)
+        });
+    resolve_direct_calls(places, funcs, alloc)
+}
+
+fn resolve_direct_calls<'f>(
+    places: impl Iterator<Item = usize>,
+    funcs: &[Callee<'_>],
     alloc: Alloc<'f>,
 ) -> Covariant<'f, CapVec<[u8; 32]>> {
     let mut out = Covariant::new(CapVec::new(), alloc);
-    for at in 0..view.len() {
-        if !matches!(
-            view.op(at),
-            blaze_lir::Op::Call | blaze_lir::Op::Invoke | blaze_lir::Op::TailCall
-        ) {
-            continue;
-        }
-        let Some(id) = session::call_ref(&view, at) else { continue };
-        let Some(place) = session::func_place(&view, id) else { continue };
+    for place in places {
         if let Some(&Callee::Symbol(sym)) = funcs.get(place) {
             with alloc = alloc { out.push(sym.0); }
         }
@@ -5314,7 +5358,16 @@ fn resolve_and_emit_phase<'a, 'f, P: FrontEnd, A: core::alloc::Allocator + Copy>
             let _ = built_slot.take();
             return Ok(Phase2::Done);
         }
-        BuildSink::Entry { entry, lir_capture } => {
+        BuildSink::Entry { entry, lir_capture, wave } => {
+            if let Some(capture) = wave.as_deref_mut() {
+                let calls = match built.body {
+                    CodeBody::Lir(func) => extract_lir_direct_calls(func.view(), &funcs, DirectCalls::Normal, fn_alloc),
+                    CodeBody::PreparedAir(air) => resolve_direct_calls(
+                        air.plan().normal_calls().iter().map(|&place| place as usize), &funcs, fn_alloc,
+                    ),
+                };
+                capture.calls = Some(blaze_own::Vec::from_slice_in(calls.as_slice(), capture.shared));
+            }
             let mut declared = with alloc = fn_alloc { Covariant::new(CapVec::with_capacity(reach.rows.len()), fn_alloc) };
             with alloc = fn_alloc { declared.extend_from_iter(reach.declarations()) };
             // The soft-float binding is fixed for the lifetime of this maker.
@@ -5335,7 +5388,7 @@ fn resolve_and_emit_phase<'a, 'f, P: FrontEnd, A: core::alloc::Allocator + Copy>
                 if let (Some(c), Some(from)) = (work.clock, emitted_from) {
                     work.times.emit += c.now().saturating_sub(from);
                 }
-                (cap.mode == EmitMode::LirOnly).then(|| extract_lir_direct_calls(func.view(), &funcs, fn_alloc))
+                (cap.mode == EmitMode::LirOnly).then(|| extract_lir_direct_calls(func.view(), &funcs, DirectCalls::All, fn_alloc))
             } else {
                 None
             };
@@ -8779,6 +8832,7 @@ macro_rules! define_maker_struct {
             report_slow_makes: bool,
             /// Most recently captured encoded `BLZLIR03` payload from [`Self::make_over`].
             captured_lir: Option<blaze_own::Vec<u8, blaze_own::SharedAlloc<'static>>>,
+            wave: Option<WaveCapture>,
             /// Cached `compiler_builtins` soft-float routine bindings usable even before `self.made` is
             /// constructed (e.g. warm export LTO runs with 100% `HomeCodeStore` hits).
             routines: core::cell::OnceCell<crate::front2::builtins_shim::Bound>,
@@ -8994,6 +9048,7 @@ impl<'n, G: Grant, T: Typing<RecordsProgram<'n>>> Maker<'n, G, T> {
             emit_mode: EmitMode::Full,
             report_slow_makes: false,
             captured_lir: None,
+            wave: None,
             routines: core::cell::OnceCell::new(),
             shared: None,
             export_override_crates: Covariant::new(CapVec::new(), alloc),
@@ -9077,6 +9132,16 @@ impl<'n, G: Grant, T: Typing<RecordsProgram<'n>>> Maker<'n, G, T> {
     /// post-LTO `extra_roots`).
     pub fn set_emit_mode(&mut self, mode: EmitMode) {
         self.emit_mode = mode;
+    }
+
+    /// Tier-0 workers can retain normal-block call targets without encoding a whole LIR body.
+    pub fn enable_wave_calls(&mut self, shared: blaze_own::SharedAlloc<'static>) {
+        self.wave = Some(WaveCapture { shared, calls: None });
+    }
+
+    /// No evidence for a make that reused an existing entry.
+    pub fn take_wave_calls(&mut self) -> Option<blaze_own::Vec<[u8; 32], blaze_own::SharedAlloc<'static>>> {
+        self.wave.as_mut()?.calls.take()
     }
 
     /// Takes the most recently captured `BLZLIR03` bytes produced during `Order::make`, if any.
@@ -9324,6 +9389,7 @@ impl<'n, G: Grant, T: Typing<RecordsProgram<'n>>> Maker<'n, G, T> {
         checked_body_digest: Option<ContentId>, tile: Option<Alloc<'_>>,
     ) -> Result<(), RunError> {
         self.captured_lir = None;
+        let _ = self.take_wave_calls();
         self.construct(tabled)?;
         let Some((program, state)) = self.made.as_mut() else {
             return Err(RunError::OneBody { key: tabled, why: "the maker's program was not made (make_one.rs `Maker::make`)" });
@@ -9335,7 +9401,7 @@ impl<'n, G: Grant, T: Typing<RecordsProgram<'n>>> Maker<'n, G, T> {
             out: &mut self.captured_lir,
         });
         state.core.work.checked_body_digest = checked_body_digest;
-        let sink = BuildSink::<Alloc<'_>>::Entry { entry, lir_capture };
+        let sink = BuildSink::<Alloc<'_>>::Entry { entry, lir_capture, wave: self.wave.as_mut() };
         let made = make_instance_timed(program, &mut self.typing, state, &mut self.checks, tabled, name, sink, tile);
         state.core.work.checked_body_digest = None;
         made?;
@@ -9970,6 +10036,28 @@ mod ask_progress_tests {
 
     const TEST_ISA: Isa = Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: Os::MacOs };
 
+    #[test]
+    fn type_record_peak_tracks_the_slowest_owner_and_excludes_declarations() {
+        use crate::seam::{CheckTimings, TypeRecordSource};
+        let mut times = super::LowerBreakdown::default();
+        for (owner, source, ns) in [
+            (1, TypeRecordSource::World, 3),
+            (2, TypeRecordSource::Check, 12),
+            (3, TypeRecordSource::Supplied, 4),
+            (4, TypeRecordSource::InlineFor, 1),
+        ] {
+            times.add_check(ItemKey(owner), CheckTimings {
+                type_record_source: Some(source), type_record_ns: ns, ..CheckTimings::default()
+            });
+        }
+        times.add_check(ItemKey(5), CheckTimings::default());
+        assert_eq!(times.type_record.as_nanos(), 20);
+        assert_eq!(times.type_record_count, 4);
+        assert_eq!(times.type_record_peak, Some(super::TypeRecordPeak {
+            owner: ItemKey(2), source: TypeRecordSource::Check, ns: 12,
+        }));
+    }
+
     struct CountingTyping {
         check_one_calls: usize,
     }
@@ -10386,7 +10474,7 @@ fn main() -> i32 {
         let r_c = b.reference(RefKind::Func, 4);
 
         let entry = b.create_block(BlockKind::Normal);
-        let cont = b.create_block(BlockKind::Normal);
+        let cont = b.create_block(BlockKind::Cold);
         let lpad = b.create_block(BlockKind::Cleanup);
         b.begin(entry);
         let x = b.param(Ty::I64);
@@ -10409,7 +10497,9 @@ fn main() -> i32 {
             Callee::Symbol(sym_fnptr),
             Callee::C("malloc"),
         ];
-        let extracted = extract_lir_direct_calls(func.view(), &funcs, alloc);
+        let extracted = extract_lir_direct_calls(func.view(), &funcs, super::DirectCalls::All, alloc);
+        let normal = extract_lir_direct_calls(func.view(), &funcs, super::DirectCalls::Normal, alloc);
+        assert_eq!(normal.as_slice(), &[sym_invoke.0, sym_call.0]);
         let identity = |targets: &[Callee<'_>]| {
             let names = super::InstanceNames { funcs: targets, statics: &[], c_statics: &[], vtables: &[], tls: &[] };
             super::post_lir_key(
@@ -10715,7 +10805,7 @@ pub extern "C" fn main() -> i32 {
         let mut lir_out: Option<BuiltLir<blaze_own::Alloc<'_>>> = None;
 
         {
-            let sink = BuildSink::<blaze_own::Alloc<'_>>::Entry { entry: &mut entry, lir_capture: None };
+            let sink = BuildSink::<blaze_own::Alloc<'_>>::Entry { entry: &mut entry, lir_capture: None, wave: None };
             assert_eq!(
                 interproc_poly_mode_for(&sink, false, true),
                 InterprocPolyMode::Full,
@@ -10740,6 +10830,7 @@ pub extern "C" fn main() -> i32 {
         {
             let sink = BuildSink::<blaze_own::Alloc<'_>>::Entry {
                 entry: &mut entry,
+                wave: None,
                 lir_capture: Some(EntryLirCapture {
                     machine,
                     shared,
@@ -10761,6 +10852,7 @@ pub extern "C" fn main() -> i32 {
         {
             let sink = BuildSink::<blaze_own::Alloc<'_>>::Entry {
                 entry: &mut entry,
+                wave: None,
                 lir_capture: Some(EntryLirCapture {
                     machine,
                     shared,
@@ -11294,6 +11386,7 @@ fn main() -> i32 { 0 }
             let mut captured = None;
             let sink = super::BuildSink::<Alloc<'_>>::Entry {
                 entry: &mut entry,
+                wave: None,
                 lir_capture: Some(super::EntryLirCapture {
                     machine: blaze_emit::opt::portable_machine(TEST_ISA),
                     shared: blaze_own::testing::heap().shared(),
