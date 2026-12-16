@@ -198,9 +198,9 @@ fn proof_kernel_accepts_all_five_witness_kinds_and_rejects_planted_bad_witnesses
             v.free(alloc);
         });
 
-        let base_proof = *v_base.proof().expect("base must prove");
-        let step_proof = *v_step.proof().expect("step must prove");
-        let exit_proof = *v_exit.proof().expect("exit must prove");
+        let base_proof = *v_base.proof().unwrap_or_else(|| panic!("base must prove"));
+        let step_proof = *v_step.proof().unwrap_or_else(|| panic!("step must prove"));
+        let exit_proof = *v_exit.proof().unwrap_or_else(|| panic!("exit must prove"));
 
         let pk1 = ProofKey::derive(
             BodyDigest::from_bytes(b"k1"),
@@ -456,7 +456,7 @@ fn proof_kernel_accepts_all_five_witness_kinds_and_rejects_planted_bad_witnesses
 
         // Planted bad: tampered commitment byte.
         let mut bad_commit = commitment;
-        bad_commit[0] ^= 0xFF;
+        *bad_commit.first_mut().unwrap() ^= 0xFF;
         let smt_tampered = ProofWitness::SmtUnsatCoreWitness(SmtUnsatCoreWitnessData {
             proof_key: pk1,
             query_digest: q_digest,
@@ -497,9 +497,7 @@ fn proof_db_bounded_capacity_conflict_refusal_and_round_trip_serialization() {
         });
 
         // Build 5 distinct valid certificates; SMALLEST allows 4.
-        let mut certs = [None; 5];
-        let mut i: u8 = 0;
-        while i < 5 {
+        let [c0, c1, c2, c3, c4] = [0_u8, 1, 2, 3, 4].map(|i| {
             let tag = [i];
             let key = ProofKey::derive(BodyDigest::from_bytes(&tag), SpecDigest::from_bytes(b"s"), &[], &[]);
             let ob = ProofObligation {
@@ -518,19 +516,11 @@ fn proof_db_bounded_capacity_conflict_refusal_and_round_trip_serialization() {
                 proven_len_min: i128::from(i) + 1,
                 solver_proof: None,
             });
-            let c = match ProofKernel::check_witness(&ob, &w) {
+            match ProofKernel::check_witness(&ob, &w) {
                 Ok(c) => c,
                 Err(_) => panic!("bounds witness must pass"),
-            };
-            certs[usize::from(i)] = Some(c);
-            i += 1;
-        }
-
-        let c0 = certs[0].unwrap();
-        let c1 = certs[1].unwrap();
-        let c2 = certs[2].unwrap();
-        let c3 = certs[3].unwrap();
-        let c4 = certs[4].unwrap();
+            }
+        });
 
         assert!(db.insert(c2, alloc) == Ok(InsertOutcome::Inserted));
         assert!(db.insert(c0, alloc) == Ok(InsertOutcome::Inserted));
@@ -609,7 +599,7 @@ fn proof_db_bounded_capacity_conflict_refusal_and_round_trip_serialization() {
             v.drop_with(*alloc.alloc());
         });
         with alloc = *alloc.alloc() { corrupted.extend_from_slice(encoded.as_slice()); }
-        corrupted.as_mut_slice()[20] ^= 0x01;
+        *corrupted.as_mut_slice().get_mut(20).unwrap() ^= 0x01;
         match ProofDb::decode(corrupted.as_slice(), ProofDbLimits::SMALLEST, alloc) {
             Ok(d) => {
                 d.free(alloc);
@@ -620,7 +610,7 @@ fn proof_db_bounded_capacity_conflict_refusal_and_round_trip_serialization() {
         }
 
         // Corrupting magic triggers InvalidMagic!
-        corrupted.as_mut_slice()[0] = b'X';
+        *corrupted.as_mut_slice().first_mut().unwrap() = b'X';
         match ProofDb::decode(corrupted.as_slice(), ProofDbLimits::SMALLEST, alloc) {
             Ok(d) => {
                 d.free(alloc);
@@ -685,7 +675,7 @@ fn refinement_checker_proves_equivalent_kernel_and_catches_buggy_divergence_with
                 |o: RefinementOutcome<'_>| o.free(alloc),
             );
             assert!(outcome.is_refined(), "equivalent imperative kernel must refine spec");
-            let cert = outcome.cert().expect("Refined outcome must carry ProofCert");
+            let cert = outcome.cert().unwrap_or_else(|| panic!("Refined outcome must carry ProofCert"));
             assert!(cert.proof_key() == pk);
             assert_eq!(
                 cert.checked_rules_mask(),
@@ -753,7 +743,7 @@ fn refinement_checker_proves_equivalent_kernel_and_catches_buggy_divergence_with
                 let x_val = counterexample
                     .model
                     .var_value(x)
-                    .expect("counterexample model must bind x");
+                    .unwrap_or_else(|| panic!("counterexample model must bind x"));
                 assert!(
                     (128..=255).contains(&x_val),
                     "counterexample x={x_val} must lie in buggy region 128..=255"
@@ -872,7 +862,7 @@ fn dogfood_blaze_subsystem_codedb_queries_proof_cache_and_unsafe_discharge() {
             check_refinement(&mut ir, &ref_spec, alloc).ok().unwrap(),
             |o: RefinementOutcome<'_>| o.free(alloc),
         );
-        let fast_cert = ref_out.cert().expect("fast_hash must refine spec_hash");
+        let fast_cert = ref_out.cert().unwrap_or_else(|| panic!("fast_hash must refine spec_hash"));
         assert!(proof_db.insert(fast_cert, alloc) == Ok(InsertOutcome::Inserted));
         assert!(code_db.attach_proof_cert(id_fast_hash, fast_cert, fast_pk).is_ok());
 
@@ -1010,7 +1000,7 @@ fn dogfood_blaze_subsystem_codedb_queries_proof_cache_and_unsafe_discharge() {
             LinearGuard::new(prove_pred(&ir, bounds_pre, alloc), |v: Verdict<'_>| v.free(alloc));
         let slice_solver_proof = *slice_bounds_verdict
             .proof()
-            .expect("0 <= idx <= 31 && 32 <= len must prove bounds");
+            .unwrap_or_else(|| panic!("0 <= idx <= 31 && 32 <= len must prove bounds"));
         let slice_proof_ob = ProofObligation {
             proof_key: slice_pk,
             kind: ObligationKind::Bounds {
@@ -1030,7 +1020,7 @@ fn dogfood_blaze_subsystem_codedb_queries_proof_cache_and_unsafe_discharge() {
 
         let slice_cert = {
             let obs = code_db.item_obligations_mut(id_slice_get).ok().unwrap();
-            obs[0]
+            obs.first_mut().unwrap()
                 .discharge_with_witness(&slice_proof_ob, &slice_witness)
                 .ok()
                 .unwrap()
@@ -1058,17 +1048,18 @@ fn dogfood_blaze_subsystem_codedb_queries_proof_cache_and_unsafe_discharge() {
             |r: UnprovenUnsafeResult<'_>| r.free(alloc),
         );
         assert_eq!(unproven.len(), 1);
-        assert!(unproven.hits()[0].item_id == id_ffi);
-        assert!(unproven.hits()[0].obligation.kind == UnsafeObligationKind::PtrNonNull);
+        let hit = unproven.hits().first().unwrap();
+        assert!(hit.item_id == id_ffi);
+        assert!(hit.obligation.kind == UnsafeObligationKind::PtrNonNull);
 
-        // Actionable diagnostic builder (zero core::fmt) emits exact guidance!
+        // Check the exact guidance for the outstanding obligation.
         let mut diag = LinearGuard::new(CompactVec::new(), |v: CompactVec<u8>| {
             v.drop_with(*alloc.alloc());
         });
         let ffi_rec = code_db.item(id_ffi).ok().unwrap();
         let emitted = with alloc = *alloc.alloc() {
             write_unproven_diagnostic(
-                &unproven.hits()[0].obligation,
+                &hit.obligation,
                 code_db.item_name(&ffi_rec),
                 &mut diag,
             )
@@ -1081,7 +1072,7 @@ fn dogfood_blaze_subsystem_codedb_queries_proof_cache_and_unsafe_discharge() {
         // Proved obligation emits NO diagnostic.
         let slice_obs = code_db.item_obligations(&code_db.item(id_slice_get).ok().unwrap());
         let emitted_proved = with alloc = *alloc.alloc() {
-            write_unproven_diagnostic(&slice_obs[0], "blaze_slice::get_unchecked", &mut diag)
+            write_unproven_diagnostic(slice_obs.first().unwrap(), "blaze_slice::get_unchecked", &mut diag)
         }.unwrap_or_else(|_| panic!("writing proof diagnostic failed"));
         assert!(!emitted_proved);
 
@@ -1169,14 +1160,16 @@ fn dogfood_blaze_subsystem_codedb_queries_proof_cache_and_unsafe_discharge() {
             code_db.query_hottest_unverified(3, alloc).ok().unwrap(),
             |r: HotUnverifiedResult<'_>| r.free(alloc),
         );
-        assert_eq!(hottest.len(), 3);
-        assert!(hottest.entries()[0].item_id == id_ffi);
-        assert_eq!(hottest.entries()[0].self_cpu_ns, 4_200_000);
-        assert_eq!(hottest.entries()[0].unproven_unsafe_count, 1);
-        assert!(hottest.entries()[1].item_id == id_pipeline);
-        assert_eq!(hottest.entries()[1].self_cpu_ns, 1_500_000);
-        assert!(hottest.entries()[2].item_id == id_fast_hash);
-        assert_eq!(hottest.entries()[2].self_cpu_ns, 850_000);
+        let [ffi, pipeline, fast_hash] = hottest.entries() else {
+            panic!("expected three hot entries");
+        };
+        assert!(ffi.item_id == id_ffi);
+        assert_eq!(ffi.self_cpu_ns, 4_200_000);
+        assert_eq!(ffi.unproven_unsafe_count, 1);
+        assert!(pipeline.item_id == id_pipeline);
+        assert_eq!(pipeline.self_cpu_ns, 1_500_000);
+        assert!(fast_hash.item_id == id_fast_hash);
+        assert_eq!(fast_hash.self_cpu_ns, 850_000);
 
         // A cycle and a second path to the same caller must not duplicate callers or the root.
         assert!(code_db.add_call_edge(id_fast_hash, id_cli, alloc).is_ok());
@@ -1235,6 +1228,62 @@ fn codedb_enforces_explicit_capacity_bounds() {
             ) == Err(CodeDbError::TooManyItems { count: 4, limit: 4 })
         );
     });
+}
+
+#[test]
+fn zero_offset_deref_requires_an_element_even_when_the_slice_is_live() {
+    use crate::{DerefAccess, EntryParamFacts, EntryParamKind, synthesize_valid_entry_assumptions};
+
+    let checked = run_leak_checked(|alloc| {
+        let mut ir = LinearGuard::new(VerifyIr::new(VerifyLimits::SHIPPED), |v: VerifyIr<'_>| {
+            v.free(alloc);
+        });
+        let live = ir.add_var("s_live", IntSort::Range { min: 0, max: 1 }, alloc)?;
+        let len = ir.add_var("s_len", IntSort::Nat, alloc)?;
+        let slice = EntryParamFacts {
+            kind: EntryParamKind::SharedSlice { elem_align: 1 },
+            live: Some(live),
+            slice_len: Some(len),
+            non_null: None,
+            aligned: None,
+            valid_bits: None,
+            no_mut_alias: None,
+        };
+        let entry = synthesize_valid_entry_assumptions(&mut ir, &[slice], alloc)?;
+        let access = DerefAccess::zero_offset_element(&mut ir, slice, alloc)?.unwrap();
+        let ob = access.into_obligation(ItemId(1), 12);
+        assert!(ob.kind == UnsafeObligationKind::PtrInBounds);
+        let goal = ir.implies(entry, ob.precondition, alloc)?;
+        let verdict = LinearGuard::new(prove_pred(&ir, goal, alloc), |v: Verdict<'_>| v.free(alloc));
+        let Verdict::Counterexample { model, .. } = &*verdict else {
+            panic!("a live slice may be empty");
+        };
+        assert_eq!(model.var_value(len), Some(0));
+
+        let zero = ir.const_int(0, alloc)?;
+        let length = ir.var(len, alloc)?;
+        let nonempty = ir.lt(zero, length, alloc)?;
+        let guarded = ir.and(entry, nonempty, alloc)?;
+        let goal = ir.implies(guarded, access.predicate(), alloc)?;
+        let verdict = LinearGuard::new(prove_pred(&ir, goal, alloc), |v: Verdict<'_>| v.free(alloc));
+        assert!(verdict.is_proved());
+
+        let reference = EntryParamFacts {
+            kind: EntryParamKind::SharedRef { align: 1, is_zst: false },
+            slice_len: None,
+            ..slice
+        };
+        let entry = synthesize_valid_entry_assumptions(&mut ir, &[reference], alloc)?;
+        let access = DerefAccess::zero_offset_element(&mut ir, reference, alloc)?.unwrap();
+        let goal = ir.implies(entry, access.predicate(), alloc)?;
+        let verdict = LinearGuard::new(prove_pred(&ir, goal, alloc), |v: Verdict<'_>| v.free(alloc));
+        assert!(verdict.is_proved());
+
+        let raw = EntryParamFacts { kind: EntryParamKind::RawPtr { is_mut: false }, ..reference };
+        assert!(DerefAccess::zero_offset_element(&mut ir, raw, alloc)?.is_none());
+        Ok::<(), VerifyError>(())
+    });
+    assert!(checked.is_ok());
 }
 
 #[test]

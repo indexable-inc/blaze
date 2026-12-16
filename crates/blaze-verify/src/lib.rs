@@ -90,7 +90,7 @@ pub use tv_cert::{
     verify_contract_and_lower_assumes,
 };
 pub use unsafe_prove::{
-    AxiomReasonDigest, EntryParamFacts, EntryParamKind, RefinementCounterexample,
+    AxiomReasonDigest, DerefAccess, EntryParamFacts, EntryParamKind, RefinementCounterexample,
     RefinementOutcome, RefinementSpec, UnsafeCachedDischarge, UnsafeDischargeOutcome,
     UnsafeObligation, UnsafeObligationKind, UnsafeProofStatus, UnsafeProveError, check_refinement,
     prove_or_reuse_unsafe_obligation, synthesize_valid_entry_assumptions,

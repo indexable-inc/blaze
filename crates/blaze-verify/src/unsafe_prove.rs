@@ -6,8 +6,7 @@
 //!   `NoMutableAlias`, `ValidBitPattern`, `CustomInvariant`), graduating from
 //!   [`UnsafeProofStatus::Unproven`] to [`UnsafeProofStatus::Proved`] via [`ProofKernel`] or
 //!   explicitly audited [`UnsafeProofStatus::TrustedAxiom`].
-//! - [`write_unproven_diagnostic`]: zero-`core::fmt`, zero-stored-allocator actionable diagnostic
-//!   builder emitting `"unproven unsafe obligation: ... — discharge with ProofWitness"`.
+//! - [`write_unproven_diagnostic`]: writes an actionable diagnostic without storing an allocator.
 //! - [`RefinementSpec`] & [`check_refinement`]: proves that an imperative / SIMD / `unsafe`
 //!   kernel matches a pure functional reference specification across bounded algebraic/interval
 //!   preconditions using `blaze-verify`'s existing unbounded inductive solver and [`ProofKernel`],
@@ -97,7 +96,9 @@ impl UnsafeObligationKind {
     #[inline]
     pub const fn guidance(self) -> &'static str {
         match self {
-            UnsafeObligationKind::PtrInBounds => "prove 0 <= offset < len for dereferenced pointer",
+            UnsafeObligationKind::PtrInBounds => {
+                "prove live && 0 <= offset && offset + width <= len for dereferenced pointer"
+            }
             UnsafeObligationKind::PtrAligned => "prove address is aligned to target layout",
             UnsafeObligationKind::PtrNonNull => "prove pointer address is strictly non-zero",
             UnsafeObligationKind::NoMutableAlias => "prove disjointness of mutable references",
@@ -314,7 +315,7 @@ impl<'id> DropWith<&BrandedAlloc<'id, Alloc<'_>>> for UnsafeDischargeOutcome<'id
 }
 
 /// Writes an actionable diagnostic message into `out` if `ob.status` is
-/// [`UnsafeProofStatus::Unproven`], using zero `core::fmt` and zero stored allocators.
+/// [`UnsafeProofStatus::Unproven`] without storing an allocator.
 ///
 /// Format:
 /// `"unproven unsafe obligation: <item_name> (+<span_offset>): <kind> (<guidance>) — discharge with ProofWitness"`
@@ -574,6 +575,124 @@ pub struct EntryParamFacts {
     pub valid_bits: Option<VarId>,
     pub no_mut_alias: Option<VarId>,
     pub slice_len: Option<VarId>,
+}
+
+/// An element range and its full bounds goal. A live allocation may be empty.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct DerefAccess {
+    base: EntryParamFacts,
+    offset: ExprId,
+    width: ExprId,
+    predicate: PredId,
+}
+
+impl DerefAccess {
+    fn build<'id>(
+        ir: &mut VerifyIr<'id>,
+        base: EntryParamFacts,
+        offset: ExprId,
+        width: ExprId,
+        alloc: &BrandedAlloc<'id, Alloc<'_>>,
+    ) -> Result<Option<Self>, VerifyError> {
+        let Some(live) = base.live else { return Ok(None) };
+        let len = match base.kind {
+            EntryParamKind::SharedRef { .. }
+            | EntryParamKind::MutRef { .. }
+            | EntryParamKind::UnsafeCellRef { .. }
+            | EntryParamKind::Zst => ir.const_int(1, alloc)?,
+            EntryParamKind::SharedSlice { .. }
+            | EntryParamKind::MutSlice { .. }
+            | EntryParamKind::RawPtr { .. }
+            | EntryParamKind::NonNullPtr { .. } => {
+                let Some(len) = base.slice_len else { return Ok(None) };
+                ir.var(len, alloc)?
+            }
+            EntryParamKind::Scalar => return Ok(None),
+        };
+        let live = ir.var(live, alloc)?;
+        let one = ir.const_int(1, alloc)?;
+        let zero = ir.const_int(0, alloc)?;
+        let is_live = ir.eq(live, one, alloc)?;
+        let offset_ok = ir.le(zero, offset, alloc)?;
+        let width_ok = ir.le(zero, width, alloc)?;
+        let end = ir.add(offset, width, alloc)?;
+        let end_ok = ir.le(end, len, alloc)?;
+        let start_ok = ir.and(is_live, offset_ok, alloc)?;
+        let extent_ok = ir.and(width_ok, end_ok, alloc)?;
+        let predicate = ir.and(start_ok, extent_ok, alloc)?;
+        Ok(Some(Self { base, offset, width, predicate }))
+    }
+
+    /// Returns no goal when either liveness or allocation length is unavailable.
+    pub fn new<'id>(
+        ir: &mut VerifyIr<'id>,
+        base: EntryParamFacts,
+        offset: ExprId,
+        width: ExprId,
+        alloc: &BrandedAlloc<'id, Alloc<'_>>,
+    ) -> Result<Option<Self>, VerifyError> {
+        Self::build(ir, base, offset, width, alloc)
+    }
+
+    pub fn single_element<'id>(
+        ir: &mut VerifyIr<'id>,
+        base: EntryParamFacts,
+        offset: ExprId,
+        alloc: &BrandedAlloc<'id, Alloc<'_>>,
+    ) -> Result<Option<Self>, VerifyError> {
+        let width = ir.const_int(1, alloc)?;
+        Self::build(ir, base, offset, width, alloc)
+    }
+
+    pub fn zero_offset_element<'id>(
+        ir: &mut VerifyIr<'id>,
+        base: EntryParamFacts,
+        alloc: &BrandedAlloc<'id, Alloc<'_>>,
+    ) -> Result<Option<Self>, VerifyError> {
+        let offset = ir.const_int(0, alloc)?;
+        Self::single_element(ir, base, offset, alloc)
+    }
+
+    pub fn extent<'id>(
+        ir: &mut VerifyIr<'id>,
+        base: EntryParamFacts,
+        extent: ExprId,
+        alloc: &BrandedAlloc<'id, Alloc<'_>>,
+    ) -> Result<Option<Self>, VerifyError> {
+        let offset = ir.const_int(0, alloc)?;
+        Self::build(ir, base, offset, extent, alloc)
+    }
+
+    /// Pointer arithmetic may reach the end only when no element is accessed.
+    pub fn one_past_end<'id>(
+        ir: &mut VerifyIr<'id>,
+        base: EntryParamFacts,
+        offset: ExprId,
+        alloc: &BrandedAlloc<'id, Alloc<'_>>,
+    ) -> Result<Option<Self>, VerifyError> {
+        let width = ir.const_int(0, alloc)?;
+        Self::build(ir, base, offset, width, alloc)
+    }
+
+    pub const fn base(&self) -> EntryParamFacts {
+        self.base
+    }
+
+    pub const fn offset(&self) -> ExprId {
+        self.offset
+    }
+
+    pub const fn width(&self) -> ExprId {
+        self.width
+    }
+
+    pub const fn predicate(&self) -> PredId {
+        self.predicate
+    }
+
+    pub const fn into_obligation(&self, item_id: ItemId, span_offset: u32) -> UnsafeObligation {
+        UnsafeObligation::new(item_id, span_offset, UnsafeObligationKind::PtrInBounds, self.predicate)
+    }
 }
 
 fn conjoin_var_eq_one<'id>(

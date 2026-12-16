@@ -7,7 +7,7 @@
 //! `#![forbid(unsafe_code)]` Native Bitvector CDCL+LRAT kernel (`blaze_cert::bv_lrat`),
 //! Coinductive Transition-System Verifier (1-step, k-induction, liveness rank) & Proof-Carrying
 //! CEGIS Synthesizer (`blaze_cert::coind_cegis`), Language Safety Metatheorems
-//! (`blaze_cert::lang_safety`), Canonical `BLAZE-PCC-V1` Load-Time Gate (`blaze_cert::pcc`),
+//! (`blaze_cert::lang_safety`), `BLAZE-PCC-V1` and `BLAZE-KIND-V1` load-time gate (`blaze_cert::pcc`),
 //! Lean 4 CIC kernel (`blaze-cert`), and proof-carrying symbolic LIR translation validator
 //! (`blaze-lir::simplify::cert_validate`), with zero external `lean` binary and zero `.lean`
 //! glue files.
@@ -38,8 +38,8 @@ use blaze_cert::flow_soundness_proofs::{FlowSoundnessKind, verify_flow_soundness
 use blaze_cert::lang_safety::{LangPropertyKind, verify_language_safety_suite};
 use blaze_cert::memory_and_array_proofs::{MemoryArrayKind, verify_memory_and_array_suite};
 use blaze_cert::pcc::{
-    EffectManifest, VerifiedArtifact, seal_bitvec_lrat, seal_cic_export, serialize_envelope,
-    verify_pcc_envelope, verify_pcc_wire,
+    EffectManifest, VerifiedArtifact, VerifiedKInduction, VerifiedWire, seal_bitvec_lrat,
+    seal_cic_export, serialize_envelope, verify_any_pcc_wire, verify_pcc_envelope,
 };
 use blaze_lir::builder::{Builder, Full, Param, Variadic};
 use blaze_lir::func::{BlockKind, Conv, Func};
@@ -57,7 +57,7 @@ use blaze_own::cap::{BTreeMap, String as CapString};
 use blaze_own::cap::Vec as CapVec;
 use blaze_own::{Alloc, BrandedAlloc, Erased, LinearGuard, TextHead, with_brand};
 use blaze_verify::{
-    BodyDigest, CmpOp, EntryParamFacts, EntryParamKind, ExprId as VerifyExprId, IntSort, ItemId,
+    BodyDigest, CmpOp, DerefAccess, EntryParamFacts, EntryParamKind, ExprId as VerifyExprId, IntSort, ItemId,
     Model, ModelKey, PredId as VerifyPredId, ProofDb, ProofDbLimits, ProofHint, ProofKey, ProveBudget, SpecDigest,
     UnsafeCachedDischarge, UnsafeObligation, UnsafeObligationKind, VarId, VerifyIr, VerifyLimits,
     prove_or_reuse_unsafe_obligation, synthesize_valid_entry_assumptions,
@@ -3778,12 +3778,7 @@ struct FnParamModel<'s> {
     name: &'s str,
     node: u32,
     val_var: Option<VarId>,
-    non_null: Option<VarId>,
-    aligned: Option<VarId>,
-    live: Option<VarId>,
-    valid_bits: Option<VarId>,
-    no_mut_alias: Option<VarId>,
-    slice_len: Option<VarId>,
+    entry_facts: Option<EntryParamFacts>,
 }
 
 /// Classifies a Rust parameter type string into its [`EntryParamKind`] and optional [`IntSort`].
@@ -3897,12 +3892,7 @@ fn build_fn_verify_params<'id, 's, 'a>(
                             name: pname,
                             node: c,
                             val_var: Some(val_var),
-                            non_null: None,
-                            aligned: None,
-                            live: None,
-                            valid_bits: None,
-                            no_mut_alias: None,
-                            slice_len: None,
+                            entry_facts: None,
                         })
                     };
                 }
@@ -3932,28 +3922,22 @@ fn build_fn_verify_params<'id, 's, 'a>(
                     } else {
                         None
                     };
-                    with alloc = alloc {
-                        facts.push(EntryParamFacts {
-                            kind,
-                            non_null: Some(nn),
-                            aligned: Some(al),
-                            live: Some(lv),
-                            valid_bits: Some(vb),
-                            no_mut_alias: Some(nma),
-                            slice_len: slen,
-                        })
+                    let entry_facts = EntryParamFacts {
+                        kind,
+                        non_null: Some(nn),
+                        aligned: Some(al),
+                        live: Some(lv),
+                        valid_bits: Some(vb),
+                        no_mut_alias: Some(nma),
+                        slice_len: slen,
                     };
                     with alloc = alloc {
+                        facts.push(entry_facts);
                         models.push(FnParamModel {
                             name: pname,
                             node: c,
                             val_var: None,
-                            non_null: Some(nn),
-                            aligned: Some(al),
-                            live: Some(lv),
-                            valid_bits: Some(vb),
-                            no_mut_alias: Some(nma),
-                            slice_len: slen,
+                            entry_facts: Some(entry_facts),
                         })
                     };
                 }
@@ -4011,8 +3995,11 @@ impl<'id, 'r, 's, 'a> VerifyLowerCtx<'id, 'r, 's, 'a> {
                 continue;
             }
             if let Some(pos) = s.rfind(" as ") {
-                s = s.get(..pos).unwrap_or(s).trim();
-                continue;
+                let target_ty = s.get(pos + 4..).unwrap_or("").trim();
+                if matches!(target_ty, "*const _" | "*mut _") {
+                    s = s.get(..pos).unwrap_or(s).trim();
+                    continue;
+                }
             }
             break;
         }
@@ -4130,7 +4117,7 @@ impl<'id, 'r, 's, 'a> VerifyLowerCtx<'id, 'r, 's, 'a> {
                     let recv_raw = node_source(tree, recv);
                     let resolved_recv = Self::argument(subst, recv_raw).unwrap_or(recv_raw);
                     if let Some(param) = self.resolve_ptr_param(resolved_recv, 0)
-                        && let Some(len_var) = param.slice_len
+                        && let Some(len_var) = param.entry_facts.and_then(|facts| facts.slice_len)
                     {
                         return self.ir.var(len_var, self.branded).ok();
                     }
@@ -4206,7 +4193,7 @@ impl<'id, 'r, 's, 'a> VerifyLowerCtx<'id, 'r, 's, 'a> {
                     .and_then(|nr| tree.find_token(nr, SyntaxKind::IDENT, 0))?;
                 let recv_raw = node_source(tree, recv);
                 let resolved_recv = Self::argument(subst, recv_raw).unwrap_or(recv_raw);
-                let param = self.resolve_ptr_param(resolved_recv, 0)?;
+                let param = self.resolve_ptr_param(resolved_recv, 0)?.entry_facts?;
                 match method {
                     "is_null" => {
                         let nn = param.non_null?;
@@ -4303,6 +4290,21 @@ fn format_verify_model<'a>(
     out
 }
 
+enum PointerFlagKind {
+    NonNull,
+    Aligned,
+    ValidBitPattern,
+    NoMutableAlias,
+}
+
+enum PointerAccess<'s> {
+    Element,
+    Indexed(&'s str),
+    Extent(&'s str),
+    OnePastEnd(&'s str),
+    Sub(&'s str),
+}
+
 struct PendingObligation<'a> {
     kind: UnsafeObligationKind,
     span_offset: u32,
@@ -4321,18 +4323,21 @@ impl<'id, 'r, 's, 'a> VerifyLowerCtx<'id, 'r, 's, 'a> {
     fn pointer_flag(
         &mut self,
         ptr: &str,
-        kind: UnsafeObligationKind,
+        kind: PointerFlagKind,
         description: &str,
         span_offset: u32,
     ) -> PendingObligation<'a> {
-        let flag = self.resolve_ptr_param(ptr, 0).and_then(|param| match kind {
-            UnsafeObligationKind::PtrNonNull => param.non_null,
-            UnsafeObligationKind::PtrAligned => param.aligned,
-            UnsafeObligationKind::PtrInBounds => param.live,
-            UnsafeObligationKind::ValidBitPattern => param.valid_bits,
-            UnsafeObligationKind::NoMutableAlias => param.no_mut_alias,
-            UnsafeObligationKind::CustomInvariant => None,
-        });
+        let facts = self.resolve_ptr_param(ptr, 0).and_then(|param| param.entry_facts);
+        let (kind, flag) = match kind {
+            PointerFlagKind::NonNull => (UnsafeObligationKind::PtrNonNull, facts.and_then(|p| p.non_null)),
+            PointerFlagKind::Aligned => (UnsafeObligationKind::PtrAligned, facts.and_then(|p| p.aligned)),
+            PointerFlagKind::ValidBitPattern => {
+                (UnsafeObligationKind::ValidBitPattern, facts.and_then(|p| p.valid_bits))
+            }
+            PointerFlagKind::NoMutableAlias => {
+                (UnsafeObligationKind::NoMutableAlias, facts.and_then(|p| p.no_mut_alias))
+            }
+        };
         PendingObligation {
             kind,
             span_offset,
@@ -4342,28 +4347,54 @@ impl<'id, 'r, 's, 'a> VerifyLowerCtx<'id, 'r, 's, 'a> {
         }
     }
 
-    fn slice_index_goal(&mut self, recv: &str, index: &'r str) -> Option<VerifyPredId> {
-        let len_var = self.resolve_ptr_param(recv, 0)?.slice_len?;
-        let idx_e = self.lower_expr_src(index, &[], 0)?;
-        let zero = self.ir.const_int(0, self.branded).ok()?;
-        let len_e = self.ir.var(len_var, self.branded).ok()?;
-        let ge_zero = self.ir.le(zero, idx_e, self.branded).ok()?;
-        let lt_len = self.ir.lt(idx_e, len_e, self.branded).ok()?;
-        self.ir.and(ge_zero, lt_len, self.branded).ok()
-    }
-
-    // Both raw slice lengths and pointer offsets allow the one-past-end boundary.
-    fn pointer_extent_goal(&mut self, ptr: &str, extent: &'r str) -> Option<VerifyPredId> {
-        let param = self.resolve_ptr_param(ptr, 0)?;
-        let live = self.flag_is_set(param.live?)?;
-        let amount = self.lower_expr_src(extent, &[], 0)?;
-        let zero = self.ir.const_int(0, self.branded).ok()?;
-        let nonneg = self.ir.le(zero, amount, self.branded).ok()?;
-        let base = self.ir.and(live, nonneg, self.branded).ok()?;
-        let Some(len) = param.slice_len else { return Some(base) };
-        let limit = self.ir.var(len, self.branded).ok()?;
-        let within = self.ir.le(amount, limit, self.branded).ok()?;
-        self.ir.and(base, within, self.branded).ok()
+    fn pointer_bounds(
+        &mut self,
+        ptr: &str,
+        access: PointerAccess<'r>,
+        description: &str,
+        span_offset: u32,
+    ) -> PendingObligation<'a> {
+        let facts = self.resolve_ptr_param(ptr, 0).and_then(|param| param.entry_facts);
+        let built = facts.and_then(|base| {
+            Some(match access {
+                PointerAccess::Element => DerefAccess::zero_offset_element(self.ir, base, self.branded),
+                PointerAccess::Indexed(index) => {
+                    let offset = self.lower_expr_src(index, &[], 0)?;
+                    DerefAccess::single_element(self.ir, base, offset, self.branded)
+                }
+                PointerAccess::Extent(count) => {
+                    let width = self.lower_expr_src(count, &[], 0)?;
+                    DerefAccess::extent(self.ir, base, width, self.branded)
+                }
+                PointerAccess::OnePastEnd(expr) => {
+                    let offset = self.lower_expr_src(expr, &[], 0)?;
+                    DerefAccess::one_past_end(self.ir, base, offset, self.branded)
+                }
+                PointerAccess::Sub(expr) => {
+                    // sub(n) displaces the pointer by -n from its allocation base.
+                    let amount = self.lower_expr_src(expr, &[], 0)?;
+                    self.ir.neg(amount, self.branded).and_then(|offset| {
+                        DerefAccess::one_past_end(self.ir, base, offset, self.branded)
+                    })
+                }
+            })
+        });
+        let mut label = format_scratch(self.alloc, format_args!("{description} in-bounds on `{ptr}`"));
+        let goal = match built {
+            Some(Ok(Some(access))) => Some(access.predicate()),
+            Some(Ok(None)) | None => None,
+            Some(Err(err)) => {
+                with alloc = label.1 { format_into(&mut label.0, format_args!(" ({err:?})")) };
+                None
+            }
+        };
+        PendingObligation {
+            kind: UnsafeObligationKind::PtrInBounds,
+            span_offset,
+            goal,
+            label,
+            callee_spec: None,
+        }
     }
 }
 
@@ -4490,9 +4521,8 @@ fn discharge_extracted_unsafe_ops<'id, 'a, 's>(
     }
 
     // 2. Keep insertion order stable: the obligation index participates in the proof key.
-    use UnsafeObligationKind::{
-        CustomInvariant, NoMutableAlias, PtrAligned, PtrInBounds, PtrNonNull, ValidBitPattern,
-    };
+    use PointerFlagKind::{Aligned, NoMutableAlias, NonNull, ValidBitPattern};
+    use UnsafeObligationKind::CustomInvariant;
     let mut pending: Scratch<'a, PendingObligation<'a>> = with alloc = alloc { Scratch::new() };
     let mut push = |obligation| {
         with alloc = alloc { pending.push(obligation) };
@@ -4560,32 +4590,19 @@ fn discharge_extracted_unsafe_ops<'id, 'a, 's>(
                 }
             }
             ExtractedUnsafeOp::SliceUnchecked { recv_expr, idx_expr, is_mut, span_offset } => {
-                let bounds_goal = lower.slice_index_goal(recv_expr, idx_expr);
-                push(PendingObligation {
-                    kind: PtrInBounds,
-                    span_offset: *span_offset,
-                    goal: bounds_goal,
-                    label: format_scratch(alloc, format_args!(
-                        "slice bounds `0 <= {idx_expr} < {recv_expr}.len()`",
-                    )),
-                    callee_spec: None,
-                });
+                push(lower.pointer_bounds(
+                    recv_expr, PointerAccess::Indexed(idx_expr), "slice index", *span_offset,
+                ));
                 if *is_mut {
                     push(lower.pointer_flag(recv_expr, NoMutableAlias, "no mutable alias", *span_offset));
                 }
             }
             ExtractedUnsafeOp::SliceFromRawParts { ptr_expr, len_expr, is_mut, span_offset } => {
-                push(lower.pointer_flag(ptr_expr, PtrNonNull, "from_raw_parts non-null", *span_offset));
-                push(lower.pointer_flag(ptr_expr, PtrAligned, "from_raw_parts aligned", *span_offset));
-                push(PendingObligation {
-                    kind: PtrInBounds,
-                    span_offset: *span_offset,
-                    goal: lower.pointer_extent_goal(ptr_expr, len_expr),
-                    label: format_scratch(alloc, format_args!(
-                        "from_raw_parts in-bounds `{ptr_expr}, {len_expr}`",
-                    )),
-                    callee_spec: None,
-                });
+                push(lower.pointer_flag(ptr_expr, NonNull, "from_raw_parts non-null", *span_offset));
+                push(lower.pointer_flag(ptr_expr, Aligned, "from_raw_parts aligned", *span_offset));
+                push(lower.pointer_bounds(
+                    ptr_expr, PointerAccess::Extent(len_expr), "from_raw_parts", *span_offset,
+                ));
                 if *is_mut {
                     push(lower.pointer_flag(
                         ptr_expr, NoMutableAlias, "from_raw_parts_mut no mutable alias", *span_offset,
@@ -4593,14 +4610,10 @@ fn discharge_extracted_unsafe_ops<'id, 'a, 's>(
                 }
             }
             ExtractedUnsafeOp::RawDeref { ptr_expr, span_offset } => {
-                for (kind, label) in [
-                    (PtrNonNull, "raw deref non-null"),
-                    (PtrAligned, "raw deref aligned"),
-                    (PtrInBounds, "raw deref live/in-bounds"),
-                    (ValidBitPattern, "raw deref valid bit pattern"),
-                ] {
-                    push(lower.pointer_flag(ptr_expr, kind, label, *span_offset));
-                }
+                push(lower.pointer_flag(ptr_expr, NonNull, "raw deref non-null", *span_offset));
+                push(lower.pointer_flag(ptr_expr, Aligned, "raw deref aligned", *span_offset));
+                push(lower.pointer_bounds(ptr_expr, PointerAccess::Element, "raw deref", *span_offset));
+                push(lower.pointer_flag(ptr_expr, ValidBitPattern, "raw deref valid bit pattern", *span_offset));
             }
             ExtractedUnsafeOp::PtrOp {
                 op_name,
@@ -4615,43 +4628,55 @@ fn discharge_extracted_unsafe_ops<'id, 'a, 's>(
                 span_offset,
             } => {
                 if *needs_non_null {
-                    push(lower.pointer_flag(ptr_expr, PtrNonNull, op_name, *span_offset));
+                    push(lower.pointer_flag(ptr_expr, NonNull, op_name, *span_offset));
                 }
                 if *needs_aligned {
-                    push(lower.pointer_flag(ptr_expr, PtrAligned, op_name, *span_offset));
+                    push(lower.pointer_flag(ptr_expr, Aligned, op_name, *span_offset));
                 }
                 if *needs_in_bounds {
-                    if let Some(off) = offset_expr {
-                        push(PendingObligation {
-                            kind: PtrInBounds,
-                            span_offset: *span_offset,
-                            goal: lower.pointer_extent_goal(ptr_expr, off),
-                            label: format_scratch(alloc, format_args!(
-                                "{op_name} offset in-bounds `{off}`",
-                            )),
-                            callee_spec: None,
-                        });
-                    } else {
-                        push(lower.pointer_flag(ptr_expr, PtrInBounds, op_name, *span_offset));
-                    }
+                    let access = match offset_expr {
+                        None => PointerAccess::Element,
+                        Some(off) => match *op_name {
+                            "add" | "offset" => PointerAccess::OnePastEnd(off),
+                            "sub" => PointerAccess::Sub(off),
+                            "copy" | "copy_nonoverlapping" | "copy_to" | "copy_to_nonoverlapping"
+                            | "copy_from" | "copy_from_nonoverlapping" => PointerAccess::Extent(off),
+                            _ => return report_refused(
+                                item_name,
+                                ObligationKind::UnsafeProof,
+                                format_scratch(alloc, format_args!("unknown pointer offset for `{op_name}`")),
+                                alloc,
+                            ),
+                        },
+                    };
+                    push(lower.pointer_bounds(ptr_expr, access, op_name, *span_offset));
                 }
                 if *needs_valid_bits {
                     push(lower.pointer_flag(ptr_expr, ValidBitPattern, op_name, *span_offset));
                 }
                 if *needs_no_mut_alias {
-                    let target = dst_expr.unwrap_or(ptr_expr);
+                    let target = if op_name.starts_with("copy_from") {
+                        ptr_expr
+                    } else {
+                        dst_expr.unwrap_or(ptr_expr)
+                    };
                     push(lower.pointer_flag(target, NoMutableAlias, op_name, *span_offset));
                 }
                 if let Some(dst) = dst_expr {
-                    for kind in [PtrNonNull, PtrAligned, PtrInBounds] {
+                    for kind in [NonNull, Aligned] {
                         push(lower.pointer_flag(dst, kind, op_name, *span_offset));
                     }
+                    let access = match offset_expr {
+                        Some(count) => PointerAccess::Extent(count),
+                        None => PointerAccess::Element,
+                    };
+                    push(lower.pointer_bounds(dst, access, op_name, *span_offset));
                 }
             }
             ExtractedUnsafeOp::Transmute { span_offset } => {
                 // `transmute` needs explicit proof or trust.
                 push(PendingObligation {
-                    kind: ValidBitPattern,
+                    kind: UnsafeObligationKind::ValidBitPattern,
                     span_offset: *span_offset,
                     goal: lower.ir.pred_false(branded).ok(),
                     label: copy_text("transmute requires proved bit-pattern validity or #[blaze::trust(unsafe, reason = \"..\")]", alloc),
@@ -5776,6 +5801,27 @@ fn report_from_coind_verdict<'a>(
     }
 }
 
+fn report_verified_k_induction<'a>(
+    item: &str,
+    kind: ObligationKind,
+    verified: &VerifiedKInduction<'a>,
+    alloc: Alloc<'a>,
+) -> ObligationReport<'a> {
+    ObligationReport {
+        round_trip_verified: true,
+        proof_steps: verified.checked_steps().max(1),
+        fuel_used: verified.checked_steps(),
+        cert_blake3: Some(bytes_to_hex(&verified.envelope_blake3(), alloc)),
+        export_text: Some(copy_text(verified.wire(), alloc)),
+        pcc_wire: Some(copy_text(verified.wire(), alloc)),
+        reason: Some(format_scratch(alloc, format_args!(
+            "k-induction proved at k={} ({} base proofs verified)",
+            verified.k(), verified.base_count(),
+        ))),
+        ..ObligationReport::new(item, kind, ProveStatus::Proved, alloc)
+    }
+}
+
 fn report_from_kind_verdict<'a>(
     item_name: &str,
     verdict: KIndVerdict<'a>,
@@ -5784,14 +5830,8 @@ fn report_from_kind_verdict<'a>(
 ) -> ObligationReport<'a> {
     let kind = ObligationKind::WorldMachine;
     match verdict {
-        KIndVerdict::Proved { name: _, k, base_certs, step_cert, envelope, verified } => {
-            let mut report = report_verified_lrat(
-                item_name, kind, &step_cert, base_certs.as_slice(), &envelope, &verified, alloc,
-            );
-            report.reason = Some(format_scratch(alloc, format_args!(
-                "k-induction proved at k={k} ({} base cert(s))", base_certs.len(),
-            )));
-            report
+        KIndVerdict::Proved { verified, .. } => {
+            report_verified_k_induction(item_name, kind, &verified, alloc)
         }
         KIndVerdict::ReachableViolation { violation_step, counterexample } => world_violation(
             item_name,
@@ -6115,8 +6155,7 @@ fn run_suites_with_conflict_limit<'a>(
     );
 }
 
-/// Audits a canonical `BLAZE-PCC-V1` proof-carrying code wire text through Blaze's zero-trust
-/// load-time verifier (`verify_pcc_wire`) against [`EffectManifest::pure_total`].
+/// Audits either proof-carrying wire format against [`EffectManifest::pure_total`].
 pub fn verify_pcc_file_text<'a>(
     label: &str,
     wire: &str,
@@ -6124,8 +6163,11 @@ pub fn verify_pcc_file_text<'a>(
     reports: &mut Scratch<'a, ObligationReport<'a>>,
 ) {
     let policy = EffectManifest::pure_total();
-    let report = match verify_pcc_wire(wire, &policy, alloc) {
-        Ok(verified) => ObligationReport {
+    let report = match verify_any_pcc_wire(wire, &policy, alloc) {
+        Ok(VerifiedWire::KInduction(verified)) => {
+            report_verified_k_induction(label, ObligationKind::PccAudit, &verified, alloc)
+        }
+        Ok(VerifiedWire::Pcc(verified)) => ObligationReport {
             round_trip_verified: true,
             proof_steps: verified.checked_steps().max(1),
             cert_blake3: Some(bytes_to_hex(&verified.envelope_blake3(), alloc)),
@@ -8389,11 +8431,12 @@ fn write_certificates(
             CertificateFormat::Pcc => (".pcc", rep.pcc_wire.as_ref()),
         };
         let Some(text) = payload.filter(|value| !value.0.is_empty()) else { continue };
-        if matches!(format, CertificateFormat::Pcc)
-            && verify_pcc_wire(text.0.as_str(), &policy, alloc).is_err()
-        {
+        // A .export can be a plain CIC export or a proof envelope.
+        let is_envelope = matches!(format, CertificateFormat::Pcc)
+            || text.0.as_str().starts_with("BLAZE-");
+        if is_envelope && verify_any_pcc_wire(text.0.as_str(), &policy, alloc).is_err() {
             return Err(CliError::Text {
-                what: "emitted BLAZE-PCC-V1 envelope failed load-time verification audit",
+                what: "emitted proof envelope failed load-time verification audit",
             });
         }
         let fname = sanitized_filename_with_ext(rep.item.0.as_str(), ext, frame);
@@ -9254,6 +9297,7 @@ pub(crate) fn run_verify_after_check_with_stats(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use blaze_cert::pcc::verify_pcc_wire;
     use bstd::io::{Io, Limits, SimWorld};
     use bstd::mem::TASK_FRAME;
     use bstd::test::BUDGET;
@@ -9519,9 +9563,29 @@ fn nested_return(x: bool) -> bool {
             let wire = rep
                 .pcc_wire
                 .as_ref()
-                .unwrap_or_else(|| panic!("expected BLAZE-PCC-V1 wire for `{expected}`"));
-            verify_pcc_wire(wire.0.as_str(), &EffectManifest::pure_total(), alloc)
+                .unwrap_or_else(|| panic!("expected proof wire for `{expected}`"));
+            let wire = wire.0.as_str();
+            let verified = verify_any_pcc_wire(wire, &EffectManifest::pure_total(), alloc)
                 .unwrap_or_else(|e| panic!("PCC wire audit failed for `{expected}`: {}", e.as_str()));
+            match verified {
+                VerifiedWire::Pcc(_) => assert_ne!(expected, "coind::pipeline_k2"),
+                VerifiedWire::KInduction(proof) => {
+                    assert_eq!(expected, "coind::pipeline_k2");
+                    assert!(wire.starts_with("BLAZE-KIND-V1\n"));
+                    assert_eq!(proof.k(), 2);
+                    assert_eq!(proof.base_count(), 2);
+                    assert_eq!(proof.wire(), wire);
+                    assert_eq!(rep.export_text.as_ref().map(|s| s.0.as_str()), Some(wire));
+                    assert_eq!(rep.proof_steps, proof.checked_steps().max(1));
+                    assert_eq!(rep.fuel_used, proof.checked_steps());
+                    let mut audits = with alloc = alloc { Scratch::new() };
+                    verify_pcc_file_text("pipeline.pcc", wire, alloc, &mut audits);
+                    let [audit] = audits.as_slice() else { panic!("expected a single audit") };
+                    assert_eq!(audit.kind, ObligationKind::PccAudit);
+                    assert_eq!(audit.status, ProveStatus::Proved);
+                    assert_eq!(audit.pcc_wire.as_ref().map(|s| s.0.as_str()), Some(wire));
+                }
+            }
         }
     }
 
@@ -10806,6 +10870,36 @@ fn caller() -> usize { unsafe { b::read(0) } }
         bstd::test::assert_eq!(reports.len(), 1);
         assert_eq!(reports[0].status, ProveStatus::Refused);
         assert!(reports[0].reason.as_ref().is_some_and(|s| s.0.as_str().contains("ambiguous unsafe callee `read`")));
+    }
+
+    #[test]
+    fn raw_slice_deref_requires_a_nonempty_slice() {
+        let reports = prove_fixture("raw_slice_deref.rs", r#"
+#![feature(blaze_verify)]
+fn first_unproven(s: &[u8]) -> u8 { unsafe { *s.as_ptr() } }
+fn first_proved(s: &[u8]) -> u8 requires(s.len() > 0) { unsafe { *s.as_ptr() } }
+"#);
+        bstd::test::assert_eq!(reports.len(), 2);
+        assert_eq!(reports[0].status, ProveStatus::Refuted);
+        assert!(reports[0].counterexample.as_ref().is_some_and(|ce| ce.0.as_str().contains("s_len=0")));
+        assert_eq!(reports[1].status, ProveStatus::Proved);
+    }
+
+    #[test]
+    fn pointer_bounds_distinguish_offsets_and_copy_extents() {
+        let reports = prove_fixture("pointer_bounds.rs", r#"
+#![feature(blaze_verify)]
+fn end(s: &[u8]) -> *const u8 { unsafe { s.as_ptr().add(s.len()) } }
+fn before(r: &u8) -> *const u8 { unsafe { core::ptr::from_ref(r).sub(1) } }
+fn copy_short(r: &u8, dst: &mut [u8]) {
+    unsafe { dst.as_mut_ptr().copy_from(r, 1) }
+}
+"#);
+        bstd::test::assert_eq!(reports.len(), 3);
+        assert_eq!(reports[0].status, ProveStatus::Proved);
+        assert_eq!(reports[1].status, ProveStatus::Refuted);
+        assert_eq!(reports[2].status, ProveStatus::Refuted);
+        assert!(reports[2].counterexample.as_ref().is_some_and(|ce| ce.0.as_str().contains("dst_len=0")));
     }
 
     #[test]
