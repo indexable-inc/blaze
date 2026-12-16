@@ -2114,38 +2114,53 @@ impl<'n> Records<'n> {
         id
     }
 
-    pub(super) fn code_macros(&'n self, krate: usize, mut visit: impl FnMut(&MacroSrc<'n>) -> Option<()>) -> Option<()> {
-        let record = self.items_of(krate)?;
+    pub(super) fn code_macros(
+        &'n self, krate: usize,
+        mut visit: impl FnMut(ItemKey, &MacroSrc<'n>) -> Result<(), super::code_id::DigestError>,
+    ) -> Result<(), super::code_id::DigestError> {
+        use super::code_id::DigestError::{At, Unit};
+        let record = self.items_of(krate).ok_or(Unit("code_id_of missing macro inventory"))?;
         for i in 0..record.macros() {
-            let row = self.read(krate, record.macro_at(i))??;
-            visit(&self.read(krate, self.items.macro_src(row.key))??)?;
+            let row = self.read(krate, record.macro_at(i)).flatten()
+                .ok_or(Unit("code_id_of unreadable macro row"))?;
+            let definition = self.read(krate, self.items.macro_src(row.key)).flatten()
+                .ok_or(At("code_id_of missing macro source", row.key))?;
+            visit(row.key, &definition)?;
         }
-        Some(())
+        Ok(())
     }
 
     /// Unlike each_member, a refused row must stop this walk immediately.
     pub(super) fn code_bodies(
-        &'n self, krate: usize, mut visit: impl FnMut(ItemKey, ItemKey, ItemKey, &'n str) -> Option<()>,
-    ) -> Option<()> {
-        let record = self.items_of(krate)?;
+        &'n self, krate: usize,
+        mut visit: impl FnMut(ItemKey, ItemKey, ItemKey, &'n str) -> Result<(), super::code_id::DigestError>,
+    ) -> Result<(), super::code_id::DigestError> {
+        use super::code_id::DigestError::{At, Unit};
+        let record = self.items_of(krate).ok_or(Unit("code_id_of missing body inventory"))?;
         let mut owner = 0;
         for i in 0..record.items() {
-            let row = self.read(krate, record.item_at(i))??;
-            if matches!(row.kind, ItemKind::Module | ItemKind::MacroRules | ItemKind::Macro2) {
+            let row = self.read(krate, record.item_at(i)).flatten()
+                .ok_or(Unit("code_id_of unreadable item row"))?;
+            if !super::code_id::scans_body(row.kind) {
                 continue;
             }
-            visit(row.key, row.module, row.key, self.span_now(krate, row.text?)?)?;
-            if let Some(members) = self.read(krate, record.members_for_item(&mut owner, row.key))? {
+            let span = row.text.ok_or(At("code_id_of item has no text span", row.key))?;
+            let text = self.span_now(krate, span).ok_or(At("code_id_of unavailable item text", row.key))?;
+            visit(row.key, row.module, row.key, text)?;
+            if let Some(members) = self.read(krate, record.members_for_item(&mut owner, row.key))
+                .ok_or(At("code_id_of unreadable member range", row.key))?
+            {
                 for member in members.iter() {
-                    let member = self.read(krate, member)?;
+                    let member = self.read(krate, member).ok_or(At("code_id_of unreadable member", row.key))?;
                     if member.written_by.is_some() {
-                        let (_, text) = self.member_now(krate, row.key, &member)?;
+                        let (_, text) = self.member_now(krate, row.key, &member)
+                            .ok_or(At("code_id_of unavailable generated member text", member.key))?;
                         visit(row.key, row.module, member.key, text)?;
                     }
                 }
             }
         }
-        Some(())
+        Ok(())
     }
 
     /// Crate `krate`'s verified `NamesRecord`, opened in O(1) from the loader's proof.

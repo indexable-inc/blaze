@@ -735,6 +735,55 @@ impl Par for BodiesPar {
 }
 
 #[test]
+fn code_inventory_covers_held_bodies_and_explicit_prelude_dependencies() {
+    const LIB: &str = "#![no_core]
+pub mod prelude { pub mod rust_2021 {} }
+#[macro_export] macro_rules! make { () => { struct Made; } }
+";
+    const APP: &str = "#![no_std]
+use core::make as outer;
+pub fn run() {
+    extern crate core as local;
+    use local::make as inner;
+    macro_rules! wrap { () => { inner!(); } }
+    wrap!();
+    fn nested() {}
+}
+";
+    let bump = super::SyncFrame::leaked();
+    let alloc = bump.alloc();
+    let lib = input("explicit_core", "/lib/lib.rs", &[]);
+    let app = input("app", "/app/lib.rs", &[("core", 0)]);
+    let texts = Texts(&[&[("/lib/lib.rs", LIB)], &[("/app/lib.rs", APP)]]);
+    let names = resolve_crates(&[lib, app], Sysroot::default(), &texts, &BodiesPar, bump).expect("resolve");
+    let c = names.krate(1);
+    assert!(c.bodies.iter().any(|body| body.src.text.contains("use local::make as inner")));
+    let solved = c.code_inventory(alloc).expect("held bodies are complete");
+    assert_eq!(solved.deps.as_slice(), &[("core", lib.key)]);
+    assert_eq!(solved.injected, solved.deps);
+    // Only the module alias belongs to the reusable items section.
+    assert_eq!(solved.aliases.as_slice(), &[("make", "outer")]);
+    let bytes = encode(c, alloc).expect("encode");
+    let record = ItemsRecord::open(aligned(&bytes, bump), alloc).expect("open");
+    let read = record.code_inventory(alloc).expect("record inventory");
+    assert_eq!(read.prelude, solved.prelude);
+    assert_eq!(read.deps, solved.deps);
+    assert_eq!(read.injected, solved.injected);
+    assert_eq!(read.aliases, solved.aliases);
+    assert_eq!(read.expansions, solved.expansions);
+
+    // An explicit std supplies the prelude, but cannot replace a missing core.
+    let missing = input("missing_core", "/missing/lib.rs", &[("std", 0)]);
+    let texts = Texts(&[&[("/lib/lib.rs", LIB)], &[("/missing/lib.rs", "pub fn run() {}")]]);
+    let names = resolve_crates(&[lib, missing], Sysroot::default(), &texts, &BodiesPar, bump).expect("resolve");
+    let c = names.krate(1);
+    assert!(c.code_inventory(alloc).is_none());
+    let bytes = encode(c, alloc).expect("ordinary item queries remain available");
+    let record = ItemsRecord::open(aligned(&bytes, bump), alloc).expect("open");
+    assert!(record.code_inventory(alloc).is_none());
+}
+
+#[test]
 fn d189_held_bodies_record_and_solve_from_records_match_in_memory() {
     use crate::body_scope::{body_scope, body_scope_from_records};
     use crate::prepares::Prepares;
@@ -778,6 +827,9 @@ write_body!();
         let Some(file) = c.files.get(index as usize) else { return Ok(None) };
         CurrentFile::from_outline(index, file.text, &file.outline, bump).map(Some)
     }).expect("open ItemsRecord");
+    let inventory = c.code_inventory(alloc).expect("held file and expansion bodies");
+    assert!(!inventory.expansions.is_empty());
+    assert_eq!(items_rec.code_inventory(alloc).expect("record inventory").expansions, inventory.expansions);
     let hb_bytes = write_held_bodies(c, alloc).expect("write BZHB v2");
     let hb_aligned = aligned(&hb_bytes, bump);
     let hb_rec = HeldBodiesRecord::open(VerifiedHeldBodies::check(hb_aligned).expect("check BZHB v2"));

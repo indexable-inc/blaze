@@ -2294,6 +2294,12 @@ impl super::body_host::BodySources for ViewSources<'_> {
         self.observed.set(true);
         self.inner.env(krate, name)
     }
+    fn code_environment(
+        &self, krate: usize, inputs: &mut blaze_consteval::code_id::CrateInputs,
+    ) -> Option<blaze_consteval::code_id::HashedEnvironment> {
+        self.observed.set(true);
+        self.inner.code_environment(krate, inputs)
+    }
     fn folder(&self, krate: usize) -> Option<&str> {
         self.inner.folder(krate)
     }

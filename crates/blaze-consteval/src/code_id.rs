@@ -186,7 +186,22 @@ impl<'a> DeferredReads<'a> {
         let mut tokens = tokens.peekable();
         let mut previous = "";
         let mut arguments = 0usize;
+        let mut in_use = false;
         while let Some(word) = next_code_token(&mut tokens)? {
+            // A held block has no crate-level decls. Read its imports from
+            // the current tokens, including grouped and chained renames.
+            // Keep scanning the entire tree: calls may precede the import.
+            match word {
+                "use" if tokens.peek() != Some(&"<") => in_use = true,
+                ";" => in_use = false,
+                "as" if in_use && previous != "self" => {
+                    let alias = tokens.peek().copied()?;
+                    if alias != "_" {
+                        self.alias(previous, alias)?;
+                    }
+                }
+                _ => {}
+            }
             let word = word.strip_prefix("r#").unwrap_or(word);
             let before = previous;
             previous = word;
@@ -521,6 +536,22 @@ mod tests {
         assert!(macro_inputs(["include", "!", "(", "\"a\"", "+", "suffix", ")"].into_iter(), alloc).is_none());
         assert!(macro_inputs(["include", "!", "(", "b\"a\"", ")"].into_iter(), alloc).is_none());
         assert!(macro_inputs(["option_env", "!", "(", "\"A\"", ",", "\"B\"", ")"].into_iter(), alloc).is_none());
+    }
+
+    #[test]
+    fn held_imports_propagate_host_reads_even_after_the_call() {
+        let alloc = blaze_own::testing::heap().alloc();
+        for original in ["r#include_str", "wrapper"] {
+            let mut reads = DeferredReads::new(alloc);
+            reads.template("wrapper", ["env", "!", "(", "\"NAME\"", ")"].into_iter()).unwrap();
+            reads.body(["fetch", "!", "(", ")", ";", "use", "m", ":", ":", "{",
+                original, "as", "r#load", "}", ";", "use", "load", "as", "fetch", ";"]
+                .into_iter()).unwrap();
+            assert!(reads.complete().is_none());
+        }
+        let mut unused = DeferredReads::new(alloc);
+        unused.body(["use", "env", "as", "load", ";"].into_iter()).unwrap();
+        assert!(unused.complete().is_some());
     }
 
     #[test]

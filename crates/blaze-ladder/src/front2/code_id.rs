@@ -87,13 +87,17 @@ pub(super) fn linked_code_id<'n, S: super::source::NamesSource<'n>>(
         names.crate_count(),
         roots.0.as_slice(),
         alloc,
-        |at, link| {
+        |at, link| -> Result<(), ()> {
             if !inputs.contains_key(&at) {
-                let Some(unit) = source_digest(names, sources, at, *inputs.allocator(), alloc) else {
-                    names.gap("code_id_of could not verify the linked crate's inventory or host reads", names.root_module(at));
-                    return Err(());
-                };
-                inputs.try_reserve(1).map_err(|_| ())?;
+                let unit = source_digest(names, sources, at, *inputs.allocator(), alloc).map_err(|error| {
+                    match error {
+                        DigestError::Unit(reason) => names.gap(reason, names.root_module(at)),
+                        DigestError::At(reason, key) => names.gap(reason, Some(key)),
+                    }
+                })?;
+                inputs.try_reserve(1).map_err(|_| {
+                    names.gap("code_id_of cannot allocate unit cache", names.root_module(at));
+                })?;
                 inputs.insert(at, unit);
             }
             for &dep in inputs.get(&at).ok_or(())?.deps.iter() {
@@ -119,6 +123,21 @@ pub(super) fn linked_code_id<'n, S: super::source::NamesSource<'n>>(
     blaze_consteval::code_id::closure(item, definition, names.crate_key(home)?.0, crates.0.as_mut_slice(), alloc)
 }
 
+/// Unit failures identify the crate root. For a bad edge or source row,
+/// retain the exact key even when no record exists for it.
+#[derive(Debug)]
+pub(super) enum DigestError {
+    Unit(&'static str),
+    At(&'static str, blaze_id::ItemKey),
+}
+
+/// Item calls have already expanded. Their outputs have their own rows,
+/// and their arguments are not deferred calls in the containing body.
+pub(super) fn scans_body(kind: blaze_surface::ItemKind) -> bool {
+    use blaze_surface::ItemKind;
+    !matches!(kind, ItemKind::Module | ItemKind::MacroRules | ItemKind::Macro2 | ItemKind::MacroCall | ItemKind::Use)
+}
+
 /// Hash one complete unit. Only the inventory readers differ. Both feed the
 /// same ordered fields, deferred macro graph and active body host queries.
 fn source_digest<'n, S: super::source::NamesSource<'n>>(
@@ -127,10 +146,13 @@ fn source_digest<'n, S: super::source::NamesSource<'n>>(
     krate: usize,
     kept: Alloc<'static>,
     alloc: Alloc<'_>,
-) -> Option<UnitInputs> {
-    let key = names.crate_key(krate)?;
-    let edition = names.edition_of(krate)?;
-    let mut inputs = blaze_consteval::code_id::CrateInputs::new(key.0, names.cfg_atoms(krate)?)?;
+) -> Result<UnitInputs, DigestError> {
+    use DigestError::{At, Unit};
+    let key = names.crate_key(krate).ok_or(Unit("code_id_of missing crate key"))?;
+    let edition = names.edition_of(krate).ok_or(Unit("code_id_of missing crate edition"))?;
+    let cfg = names.cfg_atoms(krate).ok_or(Unit("code_id_of unreadable crate cfg"))?;
+    let mut inputs = blaze_consteval::code_id::CrateInputs::new(key.0, cfg)
+        .ok_or(Unit("code_id_of zero crate key"))?;
     let mut deferred = DeferredReads::new(kept);
     let mut deps = blaze_own::Vec::new_in(kept);
     #[derive(Clone, Copy)]
@@ -141,28 +163,30 @@ fn source_digest<'n, S: super::source::NamesSource<'n>>(
     let (source, host_alloc, name, runner, mut inventory) = match names.solved() {
         Some(solved) => {
             let c = solved.krate(krate);
-            (Source::Solved(c), solved.alloc(), c.name, c.proc_key, c.code_inventory(alloc)?)
+            let inventory = c.code_inventory(alloc).ok_or(Unit("code_id_of incomplete solved inventory"))?;
+            (Source::Solved(c), solved.alloc(), c.name, c.proc_key, inventory)
         }
         None => {
-            let records = names.code_records(krate)?;
-            let record = records.items_record(krate)?;
+            let records = names.code_records(krate).ok_or(Unit("code_id_of missing records source"))?;
+            let record = records.items_record(krate).ok_or(Unit("code_id_of missing items record"))?;
             if record.key() != key {
-                return None;
+                return Err(Unit("code_id_of items record has the wrong crate key"));
             }
-            (
-                Source::Records(records, record), records.code_alloc(), record.name().ok()?,
-                record.proc_key(), record.code_inventory(alloc)?,
-            )
+            let name = record.name().map_err(|_| Unit("code_id_of unreadable crate name"))?;
+            let inventory = record.code_inventory(alloc)
+                .ok_or(Unit("code_id_of missing or invalid recorded code inventory"))?;
+            (Source::Records(records, record), records.code_alloc(), name, record.proc_key(), inventory)
         }
     };
     inputs.edition(edition.byte());
     inputs.environment("crate", name);
     inputs.environment("prelude", inventory.prelude);
+    let environment = sources.and_then(|s| s.code_environment(krate, &mut inputs));
     if let Some(runner) = runner {
         inputs.external("proc-macro runner", runner.0);
     }
     for &(original, alias) in inventory.aliases.iter() {
-        deferred.alias(original, alias)?;
+        deferred.alias(original, alias).ok_or(Unit("code_id_of cannot allocate macro alias"))?;
     }
     for &(name, dep) in inventory.injected.iter() {
         inputs.external(name, dep.0);
@@ -171,11 +195,12 @@ fn source_digest<'n, S: super::source::NamesSource<'n>>(
     for &(name, dep) in inventory.deps.iter() {
         // Item keys start with the crate prefix. Check the full key after
         // the prefix lookup, since graph indices are local to this run.
-        let index = names.crate_of(blaze_id::ItemKey(dep.0))?;
-        if names.crate_key(index)? != dep {
-            return None;
+        let target = blaze_id::ItemKey(dep.0);
+        let index = names.crate_of(target).ok_or(At("code_id_of missing dependency crate", target))?;
+        if names.crate_key(index) != Some(dep) {
+            return Err(At("code_id_of dependency crate key mismatch", target));
         }
-        deps.try_push(index).ok()?;
+        deps.try_push(index).map_err(|_| At("code_id_of cannot allocate dependency edge", target))?;
         inputs.external(name, dep.0);
     }
     match source {
@@ -186,39 +211,44 @@ fn source_digest<'n, S: super::source::NamesSource<'n>>(
         }
         Source::Records(records, record) => {
             for i in 0..record.files() {
-                let file = u32::try_from(i).ok()?;
-                let path = names.file_paths(krate, file)?.package;
+                let file = u32::try_from(i).map_err(|_| Unit("code_id_of file index overflow"))?;
+                let path = names.file_paths(krate, file).ok_or(Unit("code_id_of missing file path"))?.package;
                 // A body-only edit can reuse the items section. FileItems' id
                 // uses a different domain from SourceFile::id; memoize per snapshot slice.
-                let text = names.file_text(krate, file)?;
+                let text = names.file_text(krate, file).ok_or(Unit("code_id_of missing current file text"))?;
                 inputs.digested_file(path.as_str(), records.code_file_id(krate, file, text));
             }
         }
     }
-    inputs.expansions(&mut inventory.expansions[..], alloc)?;
-    let mut definition_read = |definition: &blaze_scope::task::MacroSrc<'n>| {
+    inputs.expansions(&mut inventory.expansions[..], alloc)
+        .ok_or(Unit("code_id_of invalid expansion digests or insufficient scratch"))?;
+    let syntax = blaze_zir::parser_edition(edition);
+    let mut definition_read = |key, definition: &blaze_scope::task::MacroSrc<'n>| {
         use blaze_scope::task::MacroBody;
         match definition.body {
             MacroBody::Rules(body) | MacroBody::Macro2 { body, .. } => {
                 if !definition.body.accepts_fn_like(edition, alloc) {
-                    return Some(());
+                    return Ok(());
                 }
-                let lexed = parser::LexedStr::new(parser::Edition::Edition2024, body);
+                let lexed = parser::LexedStr::new(syntax, body);
                 if lexed.errors().next().is_some() {
-                    return None;
+                    return Err(At("code_id_of lexical error in macro template", key));
                 }
-                deferred.template(definition.name, tokens(&lexed))?;
+                deferred.template(definition.name, tokens(&lexed))
+                    .ok_or(At("code_id_of cannot track macro template", key))?;
             }
-            MacroBody::Proc { kind: blaze_surface::ProcKind::FnLike, .. } => deferred.opaque(definition.name)?,
+            MacroBody::Proc { kind: blaze_surface::ProcKind::FnLike, .. } => {
+                deferred.opaque(definition.name).ok_or(At("code_id_of cannot track procedural macro", key))?;
+            }
             MacroBody::Proc { kind: blaze_surface::ProcKind::Attr | blaze_surface::ProcKind::Derive, .. }
             | MacroBody::BuiltinFn(_) | MacroBody::BuiltinOther(_) | MacroBody::BuiltinDerive { .. } => {}
         }
-        Some(())
+        Ok(())
     };
     match source {
         Source::Solved(c) => {
-            for definition in c.tables.macros.values() {
-                definition_read(definition)?;
+            for (&key, definition) in c.tables.macros.iter() {
+                definition_read(key, definition)?;
             }
         }
         Source::Records(records, _) => records.code_macros(krate, definition_read)?,
@@ -227,32 +257,37 @@ fn source_digest<'n, S: super::source::NamesSource<'n>>(
     // Expansion-written members use their container's call site, just like
     // the enclosing body's macro host.
     let mut rows = guard(Vec::new(), alloc);
-    let mut reads = |owner, module, key: blaze_id::ItemKey, text: &str| -> Option<()> {
+    let mut reads = |owner, module, key: blaze_id::ItemKey, text: &str| -> Result<(), DigestError> {
         use blaze_consteval::code_id::MacroInput;
         use blaze_expand::{ExpandCx, IncludeAs, Included};
-        if !text.contains('!') {
-            return Some(());
+        if !text.contains('!') && !(text.contains("use") && text.contains("as")) {
+            return Ok(());
         }
-        let requests = macro_inputs(text, &mut deferred, alloc)?;
+        let requests = macro_inputs(text, syntax, environment, key, &mut deferred, alloc)?;
         if requests.is_empty() {
-            return Some(());
+            return Ok(());
         }
         let host = super::body_host::BodyHost::of(names, sources, krate, owner, module, host_alloc);
         let mut digest = Hasher::new("blaze code identity body host reads 1");
         for request in requests.iter() {
             match request {
                 MacroInput::Env(name) => {
-                    digest.update(b"v").part(name.as_bytes()).opt_part(host.env(name).ok()?);
+                    let value = host.env(name).map_err(|_| At("code_id_of host refused environment lookup", key))?;
+                    digest.update(b"v").part(name.as_bytes()).opt_part(value);
                 }
                 MacroInput::Source(path) | MacroInput::Include(path) => {
-                    let bytes = match host.include(path, IncludeAs::Bytes).ok()? {
+                    let included = host.include(path, IncludeAs::Bytes)
+                        .map_err(|_| At("code_id_of host refused include", key))?;
+                    let bytes = match included {
                         Included::Bytes(bytes) | Included::At { bytes, .. } => bytes,
-                        Included::Missing | Included::Outside | Included::MissingAt { .. } => return None,
+                        Included::Missing | Included::MissingAt { .. } => return Err(At("code_id_of included file missing", key)),
+                        Included::Outside => return Err(At("code_id_of include outside source roots", key)),
                     };
                     if matches!(request, MacroInput::Source(_)) {
-                        let source = core::str::from_utf8(bytes).ok()?;
-                        if source.contains('!') && !macro_inputs(source, &mut deferred, alloc)?.is_empty() {
-                            return None;
+                        let source = core::str::from_utf8(bytes)
+                            .map_err(|_| At("code_id_of included source is not UTF-8", key))?;
+                        if !macro_inputs(source, syntax, environment, key, &mut deferred, alloc)?.is_empty() {
+                            return Err(At("code_id_of nested host read in included source", key));
                         }
                     }
                     digest.update(b"f").part(path.as_bytes()).part(bytes);
@@ -260,16 +295,16 @@ fn source_digest<'n, S: super::source::NamesSource<'n>>(
             }
         }
         with alloc = alloc {
-            rows.0.try_push((key.0, digest.finish())).ok()?;
+            rows.0.try_push((key.0, digest.finish())).map_err(|_| At("code_id_of cannot allocate host read", key))?;
         }
-        Some(())
+        Ok(())
     };
     match source {
         Source::Solved(c) => {
-            use blaze_surface::ItemKind;
             for (item, at) in c.tables.texts.values() {
-                let kind = c.outline_at(*at)?.1.items().get(item.item.at())?.detail.kind();
-                if matches!(kind, ItemKind::Module | ItemKind::MacroRules | ItemKind::Macro2) {
+                let (_, outline) = c.outline_at(*at).ok_or(At("code_id_of missing outline", item.key))?;
+                let row = outline.items().get(item.item.at()).ok_or(At("code_id_of missing outline item", item.key))?;
+                if !scans_body(row.detail.kind()) {
                     continue;
                 }
                 reads(item.key, item.module, item.key, item.text)?;
@@ -282,8 +317,10 @@ fn source_digest<'n, S: super::source::NamesSource<'n>>(
         }
         Source::Records(records, _) => records.code_bodies(krate, reads)?,
     }
-    inputs.expansions(rows.0.as_mut_slice(), alloc)?;
-    Some(UnitInputs { digest: inputs.finish()?, reads: deferred, deps })
+    inputs.expansions(rows.0.as_mut_slice(), alloc)
+        .ok_or(Unit("code_id_of invalid body read digests or insufficient scratch"))?;
+    let digest = inputs.finish().ok_or(Unit("code_id_of empty unit or zero input digest"))?;
+    Ok(UnitInputs { digest, reads: deferred, deps })
 }
 
 fn tokens<'t>(lexed: &'t parser::LexedStr<'t>) -> impl Iterator<Item = &'t str> {
@@ -292,15 +329,23 @@ fn tokens<'t>(lexed: &'t parser::LexedStr<'t>) -> impl Iterator<Item = &'t str> 
 
 fn macro_inputs<'a>(
     text: &str,
+    syntax: parser::Edition,
+    environment: Option<blaze_consteval::code_id::HashedEnvironment>,
+    key: blaze_id::ItemKey,
     deferred: &mut DeferredReads<'_>,
     alloc: Alloc<'a>,
-) -> Option<impl core::ops::Deref<Target = [blaze_consteval::code_id::MacroInput<'a>]> + use<'a>> {
-    let lexed = parser::LexedStr::new(parser::Edition::Edition2024, text);
+) -> Result<blaze_consteval::code_id::MacroInputs<'a>, DigestError> {
+    use DigestError::At;
+    let lexed = parser::LexedStr::new(syntax, text);
     if lexed.errors().next().is_some() {
-        return None;
+        return Err(At("code_id_of lexical error in item text", key));
     }
-    deferred.body(tokens(&lexed))?;
+    match environment {
+        Some(proof) => deferred.body_with_environment(tokens(&lexed), proof),
+        None => deferred.body(tokens(&lexed)),
+    }.ok_or(At("code_id_of cannot verify forwarded macro inputs", key))?;
     blaze_consteval::code_id::macro_inputs(tokens(&lexed), alloc)
+        .ok_or(At("code_id_of invalid or computed include path or environment name", key))
 }
 
 /// BLAKE3 domain for a function's transitive code-identity closure digest.

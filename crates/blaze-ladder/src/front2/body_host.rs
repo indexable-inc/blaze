@@ -34,6 +34,7 @@
 
 use core::cell::LazyCell;
 
+use blaze_consteval::code_id::{CrateInputs, HashedEnvironment};
 use blaze_expand::seen::SeenRoot;
 use blaze_expand::{ExpandCx, HostAsk, HostError, HostWhy, IncludeAs, Included, MacroDefinition, Place, PlaceOf, ProcCall, Produced, TokenStream};
 use blaze_id::ItemKey as LibKey;
@@ -61,6 +62,11 @@ pub trait BodySources {
     /// The variable `name` of the crate's environment: `Ok(None)` when it is unset; refused
     /// when the source has no environment for the crate or cargo sets it to a value not known.
     fn env(&self, krate: usize, name: &str) -> Result<Option<&str>, HostError>;
+    /// Cover even environment names supplied by a deferred macro expansion.
+    /// A point lookup alone cannot certify the complete environment.
+    fn code_environment(&self, _krate: usize, _inputs: &mut CrateInputs) -> Option<HashedEnvironment> {
+        None
+    }
     /// The crate's package folder with its trailing `/` (`/package/N/`): an include's bound.
     fn folder(&self, krate: usize) -> Option<&str>;
     /// The root the crate sees (D96: `/package`, `/workspace/<dir>`): an absolute include path
@@ -111,6 +117,11 @@ impl<'s, 'a: 's, S: SourceTexts<'a>> BodySources for Sourced<'s, S> {
     fn env(&self, krate: usize, name: &str) -> Result<Option<&str>, HostError> {
         let env = self.0.crate_env(krate).ok_or(refused(HostAsk::Env))?;
         env.get(name).map_err(|_| refused(HostAsk::Env))
+    }
+
+    fn code_environment(&self, krate: usize, inputs: &mut CrateInputs) -> Option<HashedEnvironment> {
+        let env = self.0.crate_env(krate)?;
+        Some(inputs.environment_inventory(env.vars(), env.unknown()))
     }
 
     fn folder(&self, krate: usize) -> Option<&str> {
