@@ -20,6 +20,8 @@ native = ["dep:blaze-native"]
 [dependencies]
 # The code record (`CodeView`, `Symbol`, `Target`) and the AArch64 site encoders (`a64`).
 blaze-code.workspace = true
+# Function ordering from code sizes, profile counts and weighted calls.
+blaze-exttsp.workspace = true
 # `Vec` and `Alloc`: every table in the allocator the caller names.
 blaze-own.workspace = true
 # O(1) symbol, data, and import index tables (`FixedState` SwissTable, `#![no_std]`).

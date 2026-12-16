@@ -39,7 +39,13 @@ pub mod eh_out;
 pub mod elf;
 pub mod error;
 pub mod export;
-pub mod exttsp;
+/// Function ordering and locality scoring shared by native exports and boot images.
+pub mod exttsp {
+    pub use blaze_exttsp::{
+        CallEdge, MAX_CHAIN_BYTES, exttsp_edge_score, exttsp_score, order_functions,
+    };
+    pub(crate) use blaze_exttsp::{MAX_CHAIN_LEN, order_functions_with_cap};
+}
 /// Headerless flat position-independent image exporter with caller-supplied function layout order.
 pub mod flat_pic;
 pub mod icf;

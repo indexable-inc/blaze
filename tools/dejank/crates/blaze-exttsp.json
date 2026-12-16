@@ -1,0 +1,29 @@
+{
+  "crate": "blaze-exttsp",
+  "status": "clean",
+  "wave": 3,
+  "last_pr": 3960,
+  "fixed": [
+    {
+      "pr": 3960,
+      "lane": "H99",
+      "severity": "P1",
+      "summary": "Extract ExtTSP function ordering and locality scoring from blaze-export",
+      "mechanism": "Move weighted call-graph canonicalization, ExtTSP locality scoring, and C3 function ordering into a no_std sans-IO crate depending only on blaze-own, hardening saturating arithmetic and degenerate-input bounds.",
+      "files": [
+        "crates/blaze-exttsp/Cargo.toml",
+        "crates/blaze-exttsp/src/lib.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "H99 extracted ExtTSP scoring and function ordering from blaze-export into a no_std crate that depends only on blaze-own for explicit allocation."
+  },
+  "conclusions": [
+    "Callers can score layouts and order functions without linking the exporter.",
+    "Scoring and ordering share a canonical call graph that discards invalid edges and saturates duplicate weights at u64::MAX."
+  ]
+}

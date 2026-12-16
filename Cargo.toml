@@ -236,6 +236,7 @@ blaze-engine.opt-level = 2
 blaze-drive.opt-level = 2
 blaze-code.opt-level = 2
 blaze-export.opt-level = 2
+blaze-exttsp.opt-level = 2
 blaze-native.opt-level = 2
 blaze-manifest.opt-level = 2
 blaze-unit-graph.opt-level = 2
@@ -396,6 +397,7 @@ blaze-engine = { path = "crates/blaze-engine" }
 blaze-env = { path = "crates/blaze-env", default-features = false }
 blaze-expand = { path = "crates/blaze-expand", features = ["mem", "pins"] }
 blaze-export = { path = "crates/blaze-export", features = ["native"] }
+blaze-exttsp = { path = "crates/blaze-exttsp" }
 blaze-fact-shim = { path = "crates/blaze-fact-shim" }
 blaze-fetch = { path = "crates/blaze-fetch" }
 blaze-fixed = { path = "crates/blaze-fixed" }
