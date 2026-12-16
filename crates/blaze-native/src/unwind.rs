@@ -249,12 +249,17 @@ pub fn write_unwind_info(rows: &[Row], mut put32: impl FnMut(u32)) -> Result<(),
 // ---- .eh_frame_hdr ----
 
 const DW_EH_PE_ABSPTR: u8 = 0x00;
+const DW_EH_PE_ULEB128: u8 = 0x01;
+const DW_EH_PE_UDATA2: u8 = 0x02;
 const DW_EH_PE_UDATA4: u8 = 0x03;
 const DW_EH_PE_UDATA8: u8 = 0x04;
+const DW_EH_PE_SLEB128: u8 = 0x09;
+const DW_EH_PE_SDATA2: u8 = 0x0a;
 const DW_EH_PE_SDATA4: u8 = 0x0b;
 const DW_EH_PE_SDATA8: u8 = 0x0c;
 const DW_EH_PE_PCREL: u8 = 0x10;
 const DW_EH_PE_DATAREL: u8 = 0x30;
+const DW_EH_PE_FUNCREL: u8 = 0x40;
 const DW_EH_PE_OMIT: u8 = 0xff;
 const HDR_LEN: usize = 12;
 
@@ -284,12 +289,48 @@ fn pointer_size(enc: u8) -> Option<usize> {
     }
 }
 
+/// Skips a DWARF-encoded pointer (such as CIE augmentation `P`) inside `b`.
+fn skip_encoded_pointer(b: &[u8], at: &mut usize, enc: u8) -> Option<()> {
+    if enc == DW_EH_PE_OMIT {
+        return Some(());
+    }
+    if (enc & 0x70) > DW_EH_PE_FUNCREL {
+        return None;
+    }
+    match enc & 0x0f {
+        DW_EH_PE_ULEB128 | DW_EH_PE_SLEB128 => {
+            blaze_leb128::skip(b, at).ok()?;
+            Some(())
+        }
+        DW_EH_PE_UDATA2 | DW_EH_PE_SDATA2 => {
+            let next = at.checked_add(2)?;
+            b.get(*at..next)?;
+            *at = next;
+            Some(())
+        }
+        DW_EH_PE_UDATA4 | DW_EH_PE_SDATA4 => {
+            let next = at.checked_add(4)?;
+            b.get(*at..next)?;
+            *at = next;
+            Some(())
+        }
+        DW_EH_PE_ABSPTR | DW_EH_PE_UDATA8 | DW_EH_PE_SDATA8 => {
+            let next = at.checked_add(8)?;
+            b.get(*at..next)?;
+            *at = next;
+            Some(())
+        }
+        _ => None,
+    }
+}
+
 /// The FDE pointer encoding (augmentation `R`) of the CIE at `cie` (LSB 5.0, "The Common
 /// Information Entry Format"); `DW_EH_PE_absptr` when the augmentation has no `R`.
 fn fde_encoding(b: &[u8], cie: usize) -> Option<u8> {
     let length = read32(b, cie)? as usize;
     let end = cie.checked_add(4)?.checked_add(length)?;
-    if read32(b, cie + 4)? != 0 || end > b.len() {
+    let b = b.get(..end)?;
+    if read32(b, cie + 4)? != 0 {
         return None;
     }
     let mut at = cie + 8;
@@ -304,6 +345,7 @@ fn fde_encoding(b: &[u8], cie: usize) -> Option<u8> {
     blaze_leb128::skip(b, &mut at).ok()?; // code alignment factor
     blaze_leb128::skip(b, &mut at).ok()?; // data alignment factor
     if version == 1 {
+        b.get(at)?;
         at += 1; // return address register, a byte in version 1
     } else {
         blaze_leb128::skip(b, &mut at).ok()?;
@@ -314,26 +356,29 @@ fn fde_encoding(b: &[u8], cie: usize) -> Option<u8> {
     if aug[0] != b'z' {
         return None;
     }
-    blaze_leb128::read_u64(b, &mut at).ok()?; // augmentation data length
+    let len = usize::try_from(blaze_leb128::read_u64(b, &mut at).ok()?).ok()?;
+    let b = b.get(..at.checked_add(len)?)?;
+    let mut encoding = DW_EH_PE_ABSPTR;
     let mut i = 1;
     while i < aug.len() {
         match aug[i] {
-            b'R' => return Some(*b.get(at)?),
+            b'R' => {
+                encoding = *b.get(at)?;
+                at += 1;
+            }
             b'P' => {
                 let enc = *b.get(at)?;
                 at += 1;
-                if enc & 0x70 > DW_EH_PE_PCREL {
-                    return None;
-                }
-                at += pointer_size(enc)?;
+                skip_encoded_pointer(b, &mut at, enc)?;
             }
             b'L' => at += 1,
-            b'S' | b'B' | b'G' => {}
+            b'S' | b'B' | b'G' | b'N' => {}
             _ => return None,
         }
         i += 1;
     }
-    Some(DW_EH_PE_ABSPTR)
+    b.get(at..)?;
+    Some(encoding)
 }
 
 /// The FDE's initial location, an image-relative address: its `pc_begin` read by `enc`.
@@ -363,17 +408,22 @@ fn each_fde(eh_frame: &[u8], eh_frame_at: u64, mut fde: impl FnMut(usize, u64) -
             return Err(bad(eh_frame_at, at)); // 64-bit DWARF is not written by any aarch64 compiler
         }
         let end = at + 4 + length as usize;
-        if end > eh_frame.len() {
+        if length < 4 || end > eh_frame.len() {
             return Err(bad(eh_frame_at, at));
         }
         let id = read32(eh_frame, at + 4).ok_or(bad(eh_frame_at, at))?;
         if id != 0 {
             let cie = (at + 4).checked_sub(id as usize).ok_or(bad(eh_frame_at, at))?;
-            let enc = fde_encoding(eh_frame, cie).ok_or(bad(eh_frame_at, at))?;
+            let enc = fde_encoding(&eh_frame[..at], cie).ok_or(bad(eh_frame_at, at))?;
+            // Both pc_begin and pc_range must fit before the next record.
             if enc == DW_EH_PE_OMIT {
                 return Err(bad(eh_frame_at, at));
             }
-            let initial = pc_begin(eh_frame, at + 8, enc, eh_frame_at).ok_or(bad(eh_frame_at, at))?;
+            let width = pointer_size(enc).ok_or(bad(eh_frame_at, at))?;
+            if end - at < 8 + 2 * width {
+                return Err(bad(eh_frame_at, at));
+            }
+            let initial = pc_begin(&eh_frame[..end], at + 8, enc, eh_frame_at).ok_or(bad(eh_frame_at, at))?;
             fde(at, initial)?;
         }
         at = end;
@@ -414,4 +464,50 @@ pub fn eh_frame_hdr(eh_frame: &[u8], eh_frame_at: u64, hdr_at: u64, out: &mut Ve
     let (table, _) = out[start + HDR_LEN..].as_chunks_mut::<8>();
     table.sort_unstable_by_key(|pair| (i32::from_le_bytes([pair[0], pair[1], pair[2], pair[3]]), i32::from_le_bytes([pair[4], pair[5], pair[6], pair[7]])));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{UnwindInfoError, eh_frame_hdr_len};
+
+    // Version 1 zR CIE with pcrel sdata4, one FDE and a zero terminator.
+    const FRAME: [u8; 41] = [
+        13, 0, 0, 0, 0, 0, 0, 0, 1, b'z', b'R', 0, 1, 0x78, 16, 1, 0x1b,
+        16, 0, 0, 0, 21, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0,
+    ];
+
+    #[test]
+    fn cie_encoding_stays_inside_augmentation() {
+        assert_eq!(eh_frame_hdr_len(&FRAME, 0), Ok(20));
+        for len in [0, 2] {
+            let mut bytes = FRAME;
+            bytes[15] = len;
+            assert_eq!(eh_frame_hdr_len(&bytes, 0), Err(UnwindInfoError::BadFde { at: 17 }));
+        }
+        // Valid AArch64 `zRN` CIE (no extra augmentation byte for `N`).
+        let zrn: [u8; 42] = [
+            14, 0, 0, 0, 0, 0, 0, 0, 1, b'z', b'R', b'N', 0, 1, 0x78, 16, 1, 0x1b,
+            16, 0, 0, 0, 22, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0,
+        ];
+        assert_eq!(eh_frame_hdr_len(&zrn, 0), Ok(20));
+        // Valid `zRP` CIE with 2-byte `DW_EH_PE_pcrel | DW_EH_PE_sdata2` personality encoding (0x1a).
+        let zrp: [u8; 45] = [
+            17, 0, 0, 0, 0, 0, 0, 0, 1, b'z', b'R', b'P', 0, 1, 0x78, 16, 4, 0x1b, 0x1a, 0, 0,
+            16, 0, 0, 0, 25, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0,
+        ];
+        assert_eq!(eh_frame_hdr_len(&zrp, 0), Ok(20));
+    }
+
+    #[test]
+    fn fde_cannot_borrow_next_records_bytes() {
+        for len in [4, 8] {
+            let mut bytes = FRAME;
+            bytes[17] = len;
+            bytes[29] = 0; // the next record is a terminator
+            assert_eq!(eh_frame_hdr_len(&bytes, 0x1000), Err(UnwindInfoError::BadFde { at: 0x1011 }));
+        }
+    }
 }

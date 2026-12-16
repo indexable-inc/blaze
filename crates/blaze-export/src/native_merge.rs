@@ -47,6 +47,7 @@
 use core::fmt;
 
 use blaze_code::record::Symbol;
+use blaze_hash::cap::Map;
 use blaze_native::Platform as NativePlatform;
 use blaze_native::image::{Addr56, FixTo as NativeFix, Image, Region, TlsReloc};
 use blaze_own::cap::{String, Vec};
@@ -409,6 +410,23 @@ fn resolve_words(
     strip_underscore: bool,
 ) -> Result<Vec<u64>, MergeError> using alloc: Alloc<'_> {
     let mut word_at = LinearGuard::new(Vec::with_capacity(image.words.len()), |v| v.free());
+    // Placement order is unrelated to export order. Index only exported symbols and
+    // keep their first placement, as in the single-word lookup.
+    let multiple = image.words.len() > 1;
+    let capacity = if multiple { exports.len() } else { 0 };
+    let mut homes = LinearGuard::new(Map::<Symbol, Option<u64>>::with_capacity(capacity), |m| m.free());
+    if multiple {
+        for export in exports {
+            homes.insert(export.symbol, None);
+        }
+        for p in laid.placed.iter() {
+            if let Some(slot) = homes.get_mut(&p.symbol) {
+                if slot.is_none() {
+                    *slot = Some(p.at);
+                }
+            }
+        }
+    }
     for (k, &word) in image.words.iter().enumerate() {
         let missing = MergeError::RustWordMissing { word: u32_of_usize(k, "a word index")? };
         let name = if strip_underscore { word.strip_prefix(b"_").ok_or(missing)? } else { word };
@@ -417,8 +435,12 @@ fn resolve_words(
             .ok()
             .and_then(|i| exports.get(i).map(|e| e.symbol))
             .ok_or(missing)?;
-        let at = laid.placed.iter().find(|p| p.symbol == symbol).map(|p| p.at).ok_or(missing)?;
-        word_at.push(at);
+        let at = if multiple {
+            homes.get(&symbol).copied().flatten()
+        } else {
+            laid.placed.iter().find(|p| p.symbol == symbol).map(|p| p.at)
+        };
+        word_at.push(at.ok_or(missing)?);
     }
     Ok(LinearGuard::dismiss(word_at))
 }
@@ -757,7 +779,7 @@ mod tests {
     use blaze_native::image::{EhPointer, FixTo, Fixup, Frame, Image, Import, Placed, Region};
     use blaze_native::libraries::{Library, LibraryKind, Linked, Source, source};
     use blaze_native::unwind::Row;
-    use blaze_own::{Alloc, LinearGuard, cap::Vec};
+    use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
 
     use super::{MergeError, merge};
     use crate::eh_out::{Outside, eh_sections_with};
@@ -820,17 +842,17 @@ mod tests {
             (Region::ThreadZero, 0xC040, 0, 0),
             (Region::Zero, 0xC040, 16, 3),
         ];
-        let mut regions = blaze_own::Vec::with_capacity_in(rows.len(), alloc);
+        let mut regions = Vec::with_capacity(rows.len());
         for (region, at, len, align_log2) in rows {
             regions.push(Placed { region, at, len, align_log2 });
         }
-        let mut bytes = blaze_own::Vec::from_elem_in(0, (0xC040 - START) as usize, alloc);
+        let mut bytes = Vec::from_elem(0, (0xC040 - START) as usize);
         put32(&mut bytes, 0x4000, RET);
         put32(&mut bytes, 0x4004, RET);
         put32(&mut bytes, 0x4010, 20); // the FDE's length
         put32(&mut bytes, 0x4018, (0x4004i64 - 0x4018) as i32 as u32); // pc_begin, as lay wrote it
         let first = if word_pointer { FixTo::Word { index: 0 } } else { FixTo::rebase(0x4000) };
-        let mut libraries = blaze_own::Vec::with_capacity_in(2, alloc);
+        let mut libraries = Vec::with_capacity(2);
         libraries.push(mac_dylib("c", b"--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64e-macos ]\ninstall-name: '/usr/lib/libSystem.B.dylib'\n...\n"));
         libraries.push(mac_dylib("c++", b"--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64e-macos ]\ninstall-name: '/usr/lib/libc++.1.dylib'\n...\n"));
         Image {
@@ -839,31 +861,31 @@ mod tests {
             bytes,
             file_start: START,
             end: 0xC050,
-            fixups: blaze_own::Vec::from_slice_in(&[
+            fixups: Vec::from_slice(&[
                 Fixup { at: 0x8000, to: FixTo::Import { index: 0, addend: 0 } },
                 Fixup { at: 0xC020, to: first },
                 Fixup { at: 0xC028, to: FixTo::Import { index: 1, addend: 8 } },
                 Fixup { at: 0xC038, to: FixTo::rebase(0x4004) },
-            ], alloc),
-            tls: blaze_own::Vec::new_in(alloc),
-            imports: blaze_own::Vec::from_slice_in(&[
+            ]),
+            tls: Vec::new(),
+            imports: Vec::from_slice(&[
                 Import { name: b"_puts", weak: false },
                 Import { name: b"_weak_hook", weak: true },
-            ], alloc),
-            exports: blaze_own::Vec::from_slice_in(&[
+            ]),
+            exports: Vec::from_slice(&[
                 (b"___blaze_native_v1".as_slice(), 0xC000),
                 (b"_c_entry".as_slice(), 0x4000),
-            ], alloc),
-            words: blaze_own::Vec::from_slice_in(&[b"_rust_six".as_slice()], alloc),
+            ]),
+            words: Vec::from_slice(&[b"_rust_six".as_slice()]),
             inits: 1,
             descriptor_at: 0xC000,
             libraries,
-            unwind: blaze_own::Vec::from_slice_in(&[
+            unwind: Vec::from_slice(&[
                 Row { start: 0x4000, length: 4, encoding: 0x0400_0000, personality: Some(0x8000), lsda: Some(0x4008) },
                 Row { start: 0x4004, length: 4, encoding: 0x0300_0000 | 8, personality: None, lsda: None },
-            ], alloc),
-            frames: blaze_own::Vec::from_slice_in(&[Frame { at: 0x4010, len: 24, start: 0x4004, range: 4 }], alloc),
-            eh_pointers: blaze_own::Vec::from_slice_in(&[EhPointer { at: 0x4018, width: 4, to: 0x4004, minus: 0x4018 }], alloc),
+            ]),
+            frames: Vec::from_slice(&[Frame { at: 0x4010, len: 24, start: 0x4004, range: 4 }]),
+            eh_pointers: Vec::from_slice(&[EhPointer { at: 0x4018, width: 4, to: 0x4004, minus: 0x4018 }]),
         }
     }
 
@@ -914,6 +936,24 @@ mod tests {
 
     fn exports() -> [CExport<'static>; 1] {
         [CExport { name: b"rust_six", symbol: Symbol::of_name("rust_six") }]
+    }
+
+    #[test]
+    fn native_words_follow_word_order_and_first_placement() {
+        let alloc = alloc();
+        with alloc = alloc {
+            let mut img = LinearGuard::new(image(false), |i| i.drop_with(alloc));
+            img.words.push(b"_rust_two");
+            let six = Symbol::of_name("rust_six");
+            let two = Symbol::of_name("rust_two");
+            let names = [CExport { name: b"rust_six", symbol: six }, CExport { name: b"rust_two", symbol: two }];
+            let program = LinearGuard::new(laid(&[(two, 0x4100), (six, 0x5000), (two, 0x5100)]), |v| v.free());
+            let words = LinearGuard::new(super::resolve_words(&program, &img, &names, true).unwrap(), |v| v.free());
+            assert_eq!(&words[..], &[0x5000, 0x4100]);
+            let partial = LinearGuard::new(laid(&[(six, 0x5000)]), |v| v.free());
+            assert_eq!(super::resolve_words(&partial, &img, &names, true).map(|v| v.free()).err(),
+                Some(MergeError::RustWordMissing { word: 1 }));
+        }
     }
 
     /// Prints `word_becomes_direct_address: word cell 0x18030 and C pointer 0x18020 rebase to 0x5000`.
