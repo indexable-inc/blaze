@@ -529,9 +529,8 @@ fn roots_asked(driver: &mut impl Driver) -> Result<usize, Vec<String>> {
 }
 
 /// The simulation's store answers what the test gave it, and counts each ask (so a client's
-/// "read once" is testable); a world never given roots answers by name that it has none. On
-/// macOS and Linux the native driver and the threads driver read the machine's store, on a
-/// thread of the host's, and find roots there.
+/// "read once" is testable). A world never given roots answers by name that it has none.
+/// On Linux, macOS and Windows both drivers must find the same nonzero number of roots.
 #[test]
 fn roots_are_the_worlds_and_each_ask_is_counted() {
     let mut sim = Sim::new(1, Faults::default());
@@ -543,7 +542,7 @@ fn roots_are_the_worlds_and_each_ask_is_counted() {
     sim.roots(roots);
     assert_eq!(roots_asked(&mut sim), Ok(2));
     assert_eq!(sim.roots_read(), 2);
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     {
         let root = dir("roots-native");
         let native = ok(roots_asked(&mut ok(crate::native(root.path(), 2))));
