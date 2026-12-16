@@ -18,11 +18,30 @@
 
 use crate::columns::AdjustKind;
 use crate::diag::{At, DiagCode, PendingDiag, PendingGoal};
-use crate::error::{CheckError, Malformed, Stop};
+use crate::error::{CheckError, Limit, Malformed, Stop};
 use crate::ids::{ExprId, FnPtrHeader, ItemKey, LangItem, Mutbl, Name, RecordSchema, Safety};
 use crate::machine::Machine;
 use crate::ty::{Cause, Goal, Ty, TyList, TyView, TypeCtx};
 use crate::world::World;
+
+const MAX_DYN_WALK: usize = 256;
+
+/// Deduplicate before enqueueing. A wide list of repeated arguments costs
+/// one queue slot, while distinct children cannot grow it past the walk limit.
+fn queue_dyn_node<T: Copy + Eq + core::hash::Hash>(
+    work: &mut blaze_own::Vec<T, blaze_own::Alloc<'_>>,
+    visited: &mut blaze_hash::HashSet<T, blaze_own::Alloc<'_>>,
+    node: T,
+) -> bool {
+    if !visited.insert(node) {
+        return true;
+    }
+    if work.len() >= MAX_DYN_WALK {
+        return false;
+    }
+    work.push(node);
+    true
+}
 
 #[derive(Clone, Copy)]
 enum Unsizing {
@@ -135,11 +154,20 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
         Ok(Some(()))
     }
 
+    /// Even with an empty environment an async closure uses the coroutine calling
+    /// convention. Both single-site coercions and branch joins need this gate.
+    pub(super) fn can_reify_closure(&mut self, c: ExprId) -> Result<bool, Stop> {
+        if !matches!(self.body.expr(c)?, crate::body::Expr::Closure { is_async: false, .. }) {
+            return Ok(false);
+        }
+        self.captures_nothing(c)
+    }
+
     fn coerce_without_unsizing(&mut self, a: Ty, b: Ty, two_phase: bool, cause: Cause) -> Result<Option<()>, Stop> {
         self.adj_scratch.clear();
         match self.view(b) {
             TyView::Ptr(mb, _) => return self.coerce_raw_ptr(a, b, mb),
-            TyView::Ref(mb, _) => return self.coerce_borrowed(a, b, mb, two_phase),
+            TyView::Ref(mb, _) => return self.coerce_borrowed(a, b, mb, two_phase, cause),
             TyView::Union(lb) => return self.coerce_to_union(a, b, lb),
             _ => {}
         }
@@ -188,7 +216,7 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
             // the Rust ABI and the target's safety (rustc's `ClosureFnPointer(safety)`).
             (TyView::Closure(c, sig), TyView::FnPtr(_, hb)) => {
                 let TyView::FnPtr(l, _) = self.view(sig) else { return Ok(None) };
-                if !self.captures_nothing(c)? {
+                if !self.can_reify_closure(c)? {
                     return Ok(None);
                 }
                 let ptr = self.mk(TyView::FnPtr(l, FnPtrHeader { safety: hb.safety, ..FnPtrHeader::RUST }))?;
@@ -294,7 +322,7 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
             // `Unsize` (blaze-solve `step_struct_unsize`) decides which parameters may change.
             // Asked only when the target's arguments reach a slice or `dyn`
             // (rules/coerce_nested.rs): `&S<?0>` to `&S<u8>` would register an ambiguous goal.
-            (TyView::Adt(ka, _), TyView::Adt(kb, lb)) if ka == kb && self.target_reaches_unsized(lb) => {
+            (TyView::Adt(ka, _), TyView::Adt(kb, _)) if ka == kb && target_is_unsizable => {
                 let skip_eq_probe = self.has_unresolved_to_dyn(pointee_a, pointee_b);
                 self.unsize_pointee(pointee_a, pointee_b, !skip_eq_probe, cause)?
             }
@@ -303,9 +331,13 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
         if !matches!(unsizing, Some(Unsizing::Adjust)) {
             return Ok(unsizing);
         }
-        let borrowed = if raw { self.mk(TyView::Ptr(mb, pointee_a))? } else { self.mk(TyView::Ref(mb, pointee_a))? };
-        self.adj_scratch.push((AdjustKind::Deref { overloaded: None }, pointee_a));
-        self.adj_scratch.push((AdjustKind::Borrow { mutbl: mb, two_phase: false, raw }, borrowed));
+        // A raw pointer can be null or dangling. Widen the pointer value directly,
+        // without introducing a fictitious dereference or loan of its pointee.
+        if matches!(self.view(a), TyView::Ref(..)) {
+            let borrowed = if raw { self.mk(TyView::Ptr(mb, pointee_a))? } else { self.mk(TyView::Ref(mb, pointee_a))? };
+            self.adj_scratch.push((AdjustKind::Deref { overloaded: None }, pointee_a));
+            self.adj_scratch.push((AdjustKind::Borrow { mutbl: mb, two_phase: false, raw }, borrowed));
+        }
         self.adj_scratch.push((AdjustKind::Unsize, b));
         Ok(unsizing)
     }
@@ -384,51 +416,10 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
     /// and diagnoses incompatible traits (`DynMetadata<dyn Other>` coerced to `&dyn Display`) with
     /// E0277 instead of ambiguity.
     pub(crate) fn resolve_dyn_metadata_unsized(&mut self) -> Result<bool, Stop> {
-        const MAX_PAIRS: u32 = 256;
-        let mut facing_dyn = blaze_hash::HashSet::new_in(self.alloc);
-        let mut work = blaze_own::Vec::with_capacity_in(16, self.alloc);
-        let mut visited = blaze_hash::HashSet::new_in(self.alloc);
-        for i in 0..self.deferred_dyn_unsizes.len() {
-            let Some(&(a, b)) = self.deferred_dyn_unsizes.get(i) else { break };
-            work.clear();
-            visited.clear();
-            work.push((a, b));
-            let mut head = 0usize;
-            let mut seen = 0u32;
-            while let Some(&(rx, ry)) = work.get(head) {
-                head += 1;
-                let (x, y) = (self.ty.shallow_resolve(rx), self.ty.shallow_resolve(ry));
-                if x == y || !visited.insert((x, y)) {
-                    continue;
-                }
-                seen += 1;
-                if seen > MAX_PAIRS {
-                    break;
-                }
-                match (self.view(x), self.view(y)) {
-                    (TyView::Infer(crate::ty::Var { kind: crate::ty::VarKind::Ty, .. }), TyView::Dynamic(_)) => {
-                        facing_dyn.insert(x);
-                    }
-                    (TyView::Adt(kx, lx), TyView::Adt(ky, ly)) if kx == ky => {
-                        let n = self.ty.list_len(lx).min(self.ty.list_len(ly));
-                        for j in 0..n {
-                            work.push((self.ty.list_get(lx, j), self.ty.list_get(ly, j)));
-                        }
-                    }
-                    (TyView::Tuple(lx), TyView::Tuple(ly)) => {
-                        let n = self.ty.list_len(lx).min(self.ty.list_len(ly));
-                        for j in 0..n {
-                            work.push((self.ty.list_get(lx, j), self.ty.list_get(ly, j)));
-                        }
-                    }
-                    (TyView::Ref(_, px) | TyView::Ptr(_, px), TyView::Ref(_, py) | TyView::Ptr(_, py)) => {
-                        work.push((px, py));
-                    }
-                    _ => {}
-                }
-            }
-        }
-        if facing_dyn.is_empty() {
+        let metadata_name = Name::of("Metadata");
+        let mut goals = blaze_own::Vec::new_in(self.alloc);
+        self.ty.pending_goals(&mut goals);
+        if !goals.iter().any(|g| matches!(*g, Goal::Projection { name, .. } if name == metadata_name)) {
             return Ok(false);
         }
         let Some(pointee) = self.lang(LangItem::Pointee)? else {
@@ -437,65 +428,122 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
         let Some(dyn_metadata) = self.lang(LangItem::DynMetadata)? else {
             return Ok(false);
         };
-        let metadata_name = Name::of("Metadata");
-        let mut goals = blaze_own::Vec::new_in(self.alloc);
-        self.ty.pending_goals(&mut goals);
-        let mut any = false;
+        let mut candidates = blaze_own::Vec::new_in(self.alloc);
         for &goal in goals.iter() {
             let Goal::Projection { trait_, args, name, term } = goal else { continue };
             if trait_ != pointee || name != metadata_name || self.ty.list_len(args) != 1 {
                 continue;
             }
-            let self_ty = self.ty.shallow_resolve(self.ty.list_get(args, 0));
-            if !facing_dyn.contains(&self_ty) {
-                continue;
-            }
-            let term_ty = self.ty.shallow_resolve(term);
-            let TyView::Adt(k, largs) = self.view(term_ty) else { continue };
+            let TyView::Adt(k, largs) = self.view(term) else { continue };
             if k != dyn_metadata || self.ty.list_len(largs) != 1 {
                 continue;
             }
             let dyn_ty = self.ty.shallow_resolve(self.ty.list_get(largs, 0));
-            if !matches!(self.view(dyn_ty), TyView::Dynamic(_)) {
-                continue;
+            let var = self.ty.shallow_resolve(self.ty.list_get(args, 0));
+            if self.is_ty_var(var) && matches!(self.view(dyn_ty), TyView::Dynamic(_)) {
+                candidates.push((var, dyn_ty));
             }
-            if self.unify(self_ty, dyn_ty)? {
+        }
+        if candidates.is_empty() {
+            return Ok(false);
+        }
+        let mut facing_dyn = blaze_hash::HashSet::new_in(self.alloc);
+        let mut work = blaze_own::Vec::with_capacity_in(16, self.alloc);
+        let mut visited = blaze_hash::HashSet::new_in(self.alloc);
+        for i in 0..self.deferred_dyn_unsizes.len() {
+            let (a, b) = self.deferred_dyn_unsizes[i];
+            work.clear();
+            visited.clear();
+            let root = (self.ty.shallow_resolve(a), self.ty.shallow_resolve(b));
+            work.push(root);
+            visited.insert(root);
+            let mut head = 0usize;
+            while let Some(&(x, y)) = work.get(head) {
+                head += 1;
+                if x == y {
+                    continue;
+                }
+                let pair = (self.view(x), self.view(y));
+                if matches!(pair, (TyView::Infer(crate::ty::Var { kind: crate::ty::VarKind::Ty, .. }), TyView::Dynamic(_))) {
+                    facing_dyn.insert(x);
+                } else if !self.queue_dyn_children(pair, true, &mut work, &mut visited) {
+                    return Err(CheckError::Limit(Limit::Steps).into());
+                }
+            }
+        }
+        if facing_dyn.is_empty() {
+            return Ok(false);
+        }
+        let mut any = false;
+        for &(var, dyn_ty) in candidates.iter() {
+            if facing_dyn.contains(&var) && self.is_ty_var(var) && self.unify(var, dyn_ty)? {
                 any = true;
             }
         }
         Ok(any)
     }
 
-    /// Whether `t` reaches a `dyn ..` trait object through ADT arguments, references, and raw
-    /// pointers (BFS bounded by `MAX_NODES`, rule 18, deduplicating DAG-shared nodes). Past the
-    /// bound, returns `true` conservatively so callers do not miss a nested `dyn` target.
-    fn ty_reaches_dyn(&mut self, t: Ty) -> bool {
-        const MAX_NODES: u32 = 256;
-        let mut work = blaze_own::Vec::with_capacity_in(16, self.alloc);
-        let mut visited = blaze_hash::HashSet::new_in(self.alloc);
-        work.push(t);
-        let mut head = 0usize;
-        let mut seen = 0u32;
-        while let Some(&raw) = work.get(head) {
-            head += 1;
-            let x = self.ty.shallow_resolve(raw);
-            if !visited.insert(x) {
-                continue;
-            }
-            seen += 1;
-            if seen > MAX_NODES {
+    /// Queue only distinct, unequal pairs. Metadata inference also follows tuples.
+    fn queue_dyn_children(
+        &mut self,
+        pair: (TyView, TyView),
+        tuples: bool,
+        work: &mut blaze_own::Vec<(Ty, Ty), blaze_own::Alloc<'_>>,
+        visited: &mut blaze_hash::HashSet<(Ty, Ty), blaze_own::Alloc<'_>>,
+    ) -> bool {
+        let (lx, ly) = if let (TyView::Adt(kx, lx), TyView::Adt(ky, ly)) = pair {
+            if kx != ky {
                 return true;
             }
-            match self.view(x) {
-                TyView::Dynamic(_) => return true,
-                TyView::Adt(_, args) => {
-                    let n = self.ty.list_len(args);
-                    for i in 0..n {
-                        work.push(self.ty.list_get(args, i));
+            (lx, ly)
+        } else if let (TyView::Tuple(lx), TyView::Tuple(ly)) = pair {
+            if !tuples {
+                return true;
+            }
+            (lx, ly)
+        } else if let (TyView::Ref(_, px) | TyView::Ptr(_, px), TyView::Ref(_, py) | TyView::Ptr(_, py)) = pair {
+            let child = (self.ty.shallow_resolve(px), self.ty.shallow_resolve(py));
+            return child.0 == child.1 || queue_dyn_node(work, visited, child);
+        } else {
+            return true;
+        };
+        let n = self.ty.list_len(lx).min(self.ty.list_len(ly));
+        for i in 0..n {
+            let (p, q) = (self.ty.list_get(lx, i), self.ty.list_get(ly, i));
+            let child = (self.ty.shallow_resolve(p), self.ty.shallow_resolve(q));
+            if child.0 != child.1 && !queue_dyn_node(work, visited, child) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Whether `t` reaches a `dyn ..` trait object through ADT arguments, references, and raw
+    /// pointers (BFS bounded by `MAX_DYN_WALK`, deduplicating DAG-shared nodes). Past the
+    /// bound, returns `true` conservatively so callers do not miss a nested `dyn` target.
+    fn ty_reaches_dyn(&mut self, t: Ty) -> bool {
+        let mut work = blaze_own::Vec::with_capacity_in(16, self.alloc);
+        let mut visited = blaze_hash::HashSet::new_in(self.alloc);
+        let t = self.ty.shallow_resolve(t);
+        work.push(t);
+        visited.insert(t);
+        let mut head = 0usize;
+        while let Some(&x) = work.get(head) {
+            head += 1;
+            let v = self.view(x);
+            if matches!(v, TyView::Dynamic(_)) {
+                return true;
+            } else if let TyView::Adt(_, args) = v {
+                for i in 0..self.ty.list_len(args) {
+                    let child = self.ty.list_get(args, i);
+                    if !queue_dyn_node(&mut work, &mut visited, self.ty.shallow_resolve(child)) {
+                        return true;
                     }
                 }
-                TyView::Ref(_, p) | TyView::Ptr(_, p) => work.push(p),
-                _ => {}
+            } else if let TyView::Ref(_, p) | TyView::Ptr(_, p) = v {
+                if !queue_dyn_node(&mut work, &mut visited, self.ty.shallow_resolve(p)) {
+                    return true;
+                }
             }
         }
         false
@@ -536,7 +584,7 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
     /// Whether `a` has an unresolved type variable, unnormalized alias, or opaque type at any
     /// position where `b` is a trait object `dyn ..` or a pointer one step above one
     /// ([`Self::faces_dyn`]), walking through matching ADTs, references, and raw pointers (BFS
-    /// bounded by `MAX_PAIRS`, rule 18).
+    /// bounded by `MAX_DYN_WALK`).
     ///
     /// Identical subtrees (`x == y`) are skipped in O(1) and visited `(x, y)` pairs are
     /// deduplicated so DAG-shared types never inflate the walk count. When `b` reaches no
@@ -544,7 +592,6 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
     /// conservatively (as `target_reaches_unsized` does) so the site asks the solver rather than
     /// prematurely equating `?E = dyn Tr` via `probe(unify)`.
     fn has_unresolved_to_dyn(&mut self, a: Ty, b: Ty) -> bool {
-        const MAX_PAIRS: u32 = 256;
         let (a, b) = (self.ty.shallow_resolve(a), self.ty.shallow_resolve(b));
         if a == b || !self.ty_reaches_dyn(b) {
             return false;
@@ -552,39 +599,19 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
         let mut work = blaze_own::Vec::with_capacity_in(16, self.alloc);
         let mut visited = blaze_hash::HashSet::new_in(self.alloc);
         work.push((a, b));
+        visited.insert((a, b));
         let mut head = 0usize;
-        let mut seen = 0u32;
-        while let Some(&(rx, ry)) = work.get(head) {
+        while let Some(&(x, y)) = work.get(head) {
             head += 1;
-            let (x, y) = (self.ty.shallow_resolve(rx), self.ty.shallow_resolve(ry));
-            if x == y || !visited.insert((x, y)) {
-                continue;
-            }
-            seen += 1;
-            if seen > MAX_PAIRS {
+            let pair = (self.view(x), self.view(y));
+            if matches!(pair.0, TyView::Infer(crate::ty::Var { kind: crate::ty::VarKind::Ty, .. })
+                | TyView::Opaque(..) | TyView::Alias { .. })
+            {
+                if self.faces_dyn(y) {
+                    return true;
+                }
+            } else if !self.queue_dyn_children(pair, false, &mut work, &mut visited) {
                 return true;
-            }
-            match (self.view(x), self.view(y)) {
-                (
-                    TyView::Infer(crate::ty::Var { kind: crate::ty::VarKind::Ty, .. })
-                    | TyView::Opaque(..)
-                    | TyView::Alias { .. },
-                    _,
-                ) => {
-                    if self.faces_dyn(y) {
-                        return true;
-                    }
-                }
-                (TyView::Adt(kx, lx), TyView::Adt(ky, ly)) if kx == ky => {
-                    let n = self.ty.list_len(lx).min(self.ty.list_len(ly));
-                    for i in 0..n {
-                        work.push((self.ty.list_get(lx, i), self.ty.list_get(ly, i)));
-                    }
-                }
-                (TyView::Ref(_, px) | TyView::Ptr(_, px), TyView::Ref(_, py) | TyView::Ptr(_, py)) => {
-                    work.push((px, py));
-                }
-                _ => {}
             }
         }
         false
@@ -674,18 +701,16 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
     /// when `T` implements `Unsize<U>` or `CoerceUnsized<Foo<U>>`") and `&`/`&mut`/raw
     /// pointers, where the target is an object and the source is a known non-object type
     /// (an object's upcast compares bounds, no projection of the source). A work list bounded
-    /// as `target_reaches_unsized` is (rule 18); `None` past it.
+    /// by `MAX_DYN_WALK`, charging distinct argument positions before pushing.
     fn unsize_pair(&mut self, a: Ty, b: Ty) -> Result<Option<(Ty, Ty)>, Stop> {
-        const MAX_PAIRS: u32 = 256;
         let mut work = blaze_own::Vec::with_capacity_in(16, self.alloc);
         work.push((a, b));
-        let mut seen = 0u32;
+        let mut remaining = MAX_DYN_WALK - 1;
         while let Some((x, y)) = work.pop() {
-            seen += 1;
-            if seen > MAX_PAIRS {
-                return Ok(None);
-            }
             let (x, y) = (self.ty.shallow_resolve(x), self.ty.shallow_resolve(y));
+            if x == y {
+                continue;
+            }
             match (self.view(x), self.view(y)) {
                 (TyView::Dynamic(_) | TyView::Infer(_), _) => {}
                 (_, TyView::Dynamic(_)) => return Ok(Some((x, y))),
@@ -694,10 +719,16 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
                     // Last pushed is first popped: the first argument is looked at first.
                     for i in (0..n).rev() {
                         let (p, q) = (self.ty.list_get(lx, i), self.ty.list_get(ly, i));
-                        work.push((p, q));
+                        if p != q {
+                            remaining = remaining.checked_sub(1).ok_or(CheckError::Limit(Limit::Steps))?;
+                            work.push((p, q));
+                        }
                     }
                 }
-                (TyView::Ref(_, px) | TyView::Ptr(_, px), TyView::Ref(_, py) | TyView::Ptr(_, py)) => work.push((px, py)),
+                (TyView::Ref(_, px) | TyView::Ptr(_, px), TyView::Ref(_, py) | TyView::Ptr(_, py)) => {
+                    remaining = remaining.checked_sub(1).ok_or(CheckError::Limit(Limit::Steps))?;
+                    work.push((px, py));
+                }
                 _ => {}
             }
         }
@@ -706,7 +737,7 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
 
     /// `coerce_borrowed_pointer`: autoderef the source, skipping its first step, until `&mb U`
     /// unifies with the target; then the derefs and a reborrow.
-    fn coerce_borrowed(&mut self, a: Ty, b: Ty, mb: Mutbl, two_phase: bool) -> Result<Option<()>, Stop> {
+    fn coerce_borrowed(&mut self, a: Ty, b: Ty, mb: Mutbl, two_phase: bool, cause: Cause) -> Result<Option<()>, Stop> {
         let TyView::Ref(ma, _) = self.view(a) else {
             return self.unify_some(a, b);
         };
@@ -714,22 +745,32 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
             return Ok(None);
         }
         let (steps, _limit) = self.autoderef(a, false)?;
-        let mut found = None;
         for (i, step) in steps.iter().enumerate().skip(1) {
+            // Each edge must support the requested loan. In particular &mut &T
+            // cannot yield &mut T, and an output place is not initialized for reads.
+            let source = steps[i - 1].ty;
+            if step.overloaded {
+                if mb == Mutbl::Mut {
+                    let Some(tr) = self.lang(LangItem::DerefMut)? else { return Ok(None) };
+                    let args = self.mk_list(&[source])?;
+                    if !self.ty.may_hold(Goal::Trait { trait_: tr, args }, &mut self.reads)? {
+                        return Ok(None);
+                    }
+                    self.register_trait(tr, args, cause)?;
+                }
+            } else if !matches!(self.view(source), TyView::Ref(m, _) if m == Mutbl::Mut || mb == Mutbl::Not) {
+                return Ok(None);
+            }
+            let kind = AdjustKind::Deref { overloaded: step.overloaded.then_some(mb) };
+            self.adj_scratch.push((kind, step.ty));
             let cand = self.mk(TyView::Ref(mb, step.ty))?;
             if self.commit_if(|m| m.unify_some(cand, b))?.is_some() {
-                found = Some(i);
-                break;
+                let two_phase = two_phase && mb == Mutbl::Mut;
+                self.adj_scratch.push((AdjustKind::Borrow { mutbl: mb, two_phase, raw: false }, b));
+                return Ok(Some(()));
             }
         }
-        let Some(i) = found else { return Ok(None) };
-        for s in steps.iter().take(i + 1).skip(1) {
-            let kind = AdjustKind::Deref { overloaded: if s.overloaded { Some(Mutbl::Not) } else { None } };
-            self.adj_scratch.push((kind, s.ty));
-        }
-        let two_phase = two_phase && mb == Mutbl::Mut;
-        self.adj_scratch.push((AdjustKind::Borrow { mutbl: mb, two_phase, raw: false }, b));
-        Ok(Some(()))
+        Ok(None)
     }
 
     /// `coerce_raw_ptr`: `&T` or `*mut T` to `*const T` / `*mut T`.
@@ -769,16 +810,34 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
                 return Ok(Some(()));
             }
             let widened = self.commit_if(|m| -> Result<Option<()>, Stop> {
+                // Error unions usually have distinct nominal heads. Index those once
+                // instead of speculatively unifying every source with every target.
+                // An open head or repeated constructor still needs ambiguity probes.
+                let mut nominal = blaze_hash::HashMap::new_in(m.alloc);
+                for j in 0..nb {
+                    let member = m.ty.list_get(lb, j);
+                    let TyView::Adt(key, _) = m.view(member) else { break };
+                    if nominal.insert(key, j).is_some() {
+                        break;
+                    }
+                }
                 for i in 0..na {
                     let ma = m.ty.list_get(la, i);
+                    let candidates = if nominal.len() == nb as usize {
+                        if let TyView::Adt(key, _) = m.view(ma) {
+                            let Some(&j) = nominal.get(&key) else { return Ok(None) };
+                            j..j + 1
+                        } else {
+                            0..nb
+                        }
+                    } else {
+                        0..nb
+                    };
                     let mut matched: Option<u32> = None;
-                    let mut count = 0u32;
-                    for j in 0..nb {
+                    for j in candidates {
                         let mb = m.ty.list_get(lb, j);
                         if m.probe(|m2| m2.unify(ma, mb))? {
-                            matched = Some(j);
-                            count += 1;
-                            if count > 1 {
+                            if matched.replace(j).is_some() {
                                 return Ok(None);
                             }
                         }
@@ -894,5 +953,89 @@ fn unsizing_only_skips_definitely_ineligible_heads() {
     ] {
         assert!(matches!(unsize_shape(head, shared), Some(UnsizeShape::Unresolved)));
         assert!(matches!(unsize_shape(shared, head), Some(UnsizeShape::Unresolved)));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn dyn_walks_bound_wide_lists_before_enqueue_and_reject_partial_inference() {
+    use crate::fixture::{Bb, Fx};
+    use crate::machine::Plant;
+    use crate::ty::Obligation;
+    use crate::world::Reads;
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut world = Fx::new();
+    let pointee = world.tr("Pointee", 1, Default::default(), &["Metadata"]);
+    let metadata = world.strukt("DynMetadata", 1, &[]);
+    world.lang(LangItem::Pointee, pointee);
+    world.lang(LangItem::DynMetadata, metadata);
+    world.finish();
+    let mut body = Bb::new();
+    let root = body.bool();
+    let mut cx = crate::InferCtx::new_in(alloc);
+    let reads = Reads::new_in(&world, alloc);
+    let mut m = Machine::new_in(body.view(ItemKey(42), root), reads, &mut cx, Plant::None, alloc).unwrap();
+    let bytes = [m.common.u8_; MAX_DYN_WALK + 1];
+    let mut distinct = bytes;
+    for (i, ty) in distinct.iter_mut().enumerate() {
+        *ty = m.mk(TyView::Param(i as u32)).unwrap();
+    }
+    let lhs = m.mk_list(&bytes).unwrap();
+    let rhs = m.mk_list(&distinct).unwrap();
+    let a = m.mk(TyView::Adt(ItemKey(43), lhs)).unwrap();
+    let b = m.mk(TyView::Adt(ItemKey(43), rhs)).unwrap();
+    assert!(!m.ty_reaches_dyn(a));
+    assert!(m.ty_reaches_dyn(b));
+    assert!(m.has_unresolved_to_dyn(a, b));
+    assert!(matches!(m.unsize_pair(a, b), Err(Stop::Error(CheckError::Limit(Limit::Steps)))));
+    m.deferred_dyn_unsizes.push((a, b));
+    assert!(!m.resolve_dyn_metadata_unsized().unwrap());
+
+    let var = m.fresh().unwrap();
+    let auto = m.mk(TyView::ExAuto(ItemKey(44))).unwrap();
+    let rows = m.mk_list(&[auto]).unwrap();
+    let object = m.mk(TyView::Dynamic(rows)).unwrap();
+    let inner = m.mk_list(&[object]).unwrap();
+    let term = m.mk(TyView::Adt(metadata, inner)).unwrap();
+    let args = m.mk_list(&[var]).unwrap();
+    let goal = Goal::Projection { trait_: pointee, name: Name::of("Metadata"), args, term };
+    m.ty.register(Obligation { goal, cause: Cause::Body }).unwrap();
+    m.deferred_dyn_unsizes.push((var, object));
+    assert!(matches!(m.resolve_dyn_metadata_unsized(), Err(Stop::Error(CheckError::Limit(Limit::Steps)))));
+    assert!(m.is_ty_var(var));
+    m.deferred_dyn_unsizes.clear();
+    m.deferred_dyn_unsizes.push((var, object));
+    assert!(m.resolve_dyn_metadata_unsized().unwrap());
+    assert_eq!(m.ty.shallow_resolve(var), object);
+}
+
+#[cfg(test)]
+#[test]
+fn nominal_union_widening_still_checks_type_arguments_and_repeated_heads() {
+    use crate::fixture::{Bb, Fx};
+    use crate::machine::Plant;
+    use crate::world::Reads;
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let world = Fx::new();
+    let mut body = Bb::new();
+    let root = body.bool();
+    let mut cx = crate::InferCtx::new_in(alloc);
+    let reads = Reads::new_in(&world, alloc);
+    let mut m = Machine::new_in(body.view(ItemKey(42), root), reads, &mut cx, Plant::None, alloc).unwrap();
+    let (byte, boolean) = (m.common.u8_, m.common.bool_);
+    let bytes = m.mk_list(&[byte]).unwrap();
+    let bools = m.mk_list(&[boolean]).unwrap();
+    let x = m.mk(TyView::Adt(ItemKey(1), bytes)).unwrap();
+    let other = m.mk(TyView::Adt(ItemKey(1), bools)).unwrap();
+    let y = m.mk(TyView::Adt(ItemKey(2), bytes)).unwrap();
+    let z = m.mk(TyView::Adt(ItemKey(3), bytes)).unwrap();
+    let src = m.mk_list(&[x, y]).unwrap();
+    let from = m.mk(TyView::Union(src)).unwrap();
+    for (members, expected) in [([y, z, x], true), ([y, z, other], false), ([y, other, x], true)] {
+        let list = m.mk_list(&members).unwrap();
+        let to = m.mk(TyView::Union(list)).unwrap();
+        assert_eq!(m.coerce(None, from, to, false).unwrap(), expected);
     }
 }

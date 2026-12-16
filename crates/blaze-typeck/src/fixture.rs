@@ -725,6 +725,12 @@ impl Fx {
         key
     }
 
+    pub fn union_(&mut self, name: &str, fields: &[(&str, PTy)]) -> ItemKey {
+        let key = self.strukt(name, 0, fields);
+        self.adts.last_mut().expect("just added the union").kind = AdtKind::Union;
+        key
+    }
+
     /// Replaces the fields of a previously created struct (enabling self-referential / recursive
     /// struct fixtures such as `struct Node<'a> { next: &'a Node<'a> }`).
     pub fn set_struct_fields(&mut self, key: ItemKey, fields: &[(&str, PTy)]) {
@@ -1348,6 +1354,10 @@ impl Fx {
 }
 
 impl World for Fx {
+    fn supports_variant_attrs(&self) -> bool {
+        true
+    }
+
     #[cfg(test)]
     fn obligation_cache(&self) -> Option<&crate::SharedObligationCache<'_>> {
         self.obligation_cache.as_ref()
@@ -1624,7 +1634,7 @@ pub struct Bb {
     call_arg_ints: Vec<(ExprId, u128)>,
     /// Every expression made, as `BodyView::unsafe_blocks`: a fixture body is checked as
     /// written inside `unsafe`, so its calls of `unsafe` fns (an intrinsic, a C fn) need no
-    /// block; the unsafety check's own tests are blaze-ladder's tests/front2_unsafety.rs.
+    /// block. Use `clear_unsafe_blocks` after constructing a body to exercise safe contexts.
     unsafe_blocks: Vec<ExprId>,
     /// The body's edition (`BodyView::edition`), 2021 unless [`Bb::body_edition`] says.
     edition: Edition,
@@ -1812,6 +1822,11 @@ impl Bb {
         self.exprs.push(x);
         self.ranges.push(Range { start: at, end: at + 1 });
         ExprId(at)
+    }
+
+    /// Remove the implicit unsafe context from all expressions built so far.
+    pub(crate) fn clear_unsafe_blocks(&mut self) {
+        self.unsafe_blocks.clear();
     }
 
     /// A binding pattern `name`.

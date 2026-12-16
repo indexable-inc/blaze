@@ -19,7 +19,7 @@
 //! - A `move` closure (and an `async move` block) captures every place by value, stopped at its
 //!   first deref; a by-value capture of any closure stops at its first deref.
 //! - A by-value capture of a non-`Copy` place stops at the first ADT with a destructor on its path
-//!   (`restrict_precision_for_drop_types`): the whole value moves, so its `Drop` runs once.
+//!   (`restrict_precision_for_drop_types`): the whole value moves, so its `Drop` or `DropWith` runs once.
 //! - A place captured with one of its ancestors merges into the ancestor, in the stronger mode; a
 //!   `&mut` deref cut off a mutable borrow leaves a unique immutable borrow
 //!   (`truncate_place_to_len_and_update_capture_kind`).
@@ -103,7 +103,7 @@ impl PlaceMode {
 
 /// One projection of a place. A slice pattern's elements and rest are `Index`: both stop the
 /// place there.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum ProjKind {
     Deref,
     Field { variant: u32, field: u32 },
@@ -199,7 +199,7 @@ impl fmt::Display for CaptureGap {
     }
 }
 
-/// Why one binding's captured places were widened to the whole binding ([`Machine::widen`]):
+/// Why one binding's captured places were widened to the whole binding ([`Machine::merge_and_widen`]):
 /// a precise place blaze-build does not lower (walk/moves/env_places.rs), captured whole
 /// instead, as before RFC 2229. A typed decision, logged per owner and binding
 /// ([`CapturePlaces::widened`]), never a refusal: the closure's kind, its environment, the
@@ -264,13 +264,11 @@ enum Task {
     Fru { expr: ExprId, base: ExprId },
 }
 
-/// A captured place being merged, with its mode and intrusive per-root singly-linked list edge.
+/// One capture before and after prefix merging.
 #[derive(Clone, Copy, Debug)]
 struct Cap {
     place: PlaceRef,
     mode: PlaceMode,
-    next: u32,
-    alive: bool,
 }
 
 
@@ -290,6 +288,8 @@ pub(crate) struct CapturePlaces<'a> {
     owned_box: Option<ItemKey>,
     copy_trait: Option<ItemKey>,
     drop_trait: Option<ItemKey>,
+    drop_with_trait: Option<ItemKey>,
+    destructors: Map<ItemKey, bool, FixedState, Alloc<'a>>,
     bound: crate::rules::closure::PatEpochSet<'a>,
     mentioned: crate::rules::closure::PatEpochSet<'a>,
     sweep: Vec<(ExprId, bool), Alloc<'a>>,
@@ -310,14 +310,10 @@ pub(crate) struct CapturePlaces<'a> {
     /// The owner's places a pattern binding borrows by `ref`/`ref mut` (could escape the match).
     pat_ref_borrows: Vec<PlaceRef, Alloc<'a>>,
     caps: Vec<Cap, Alloc<'a>>,
-    roots: Vec<PatId, Alloc<'a>>,
-    /// Generation-stamped `PatId -> index in roots` (`O(1)` root lookup & `O(1)` per-owner reset).
+    /// Generation-stamped `PatId -> first use` for root order.
     root_slot_epoch: Vec<u32, Alloc<'a>>,
     root_slot: Vec<u32, Alloc<'a>>,
     root_gen: u32,
-    /// Per-root intrusive singly-linked bucket heads and tails into `caps` (`u32::MAX` = empty).
-    root_head: Vec<u32, Alloc<'a>>,
-    root_tail: Vec<u32, Alloc<'a>>,
     /// Every widening of the body's owners, in the order made: owner, binding, why.
     widened: Vec<(ExprId, PatId, CaptureWiden), Alloc<'a>>,
     done_arena: Vec<Proj, Alloc<'a>>,
@@ -395,35 +391,26 @@ impl<'a> CapturePlaces<'a> {
     fn first(&self, place: PlaceRef, kind: ProjKind) -> Option<u32> {
         (0..place.len).find(|&i| self.proj(place, i).kind == kind)
     }
+}
 
-    /// How `a` relates to `b`: `Some(Ordering::Less)` an ancestor, `Equal` the same place,
-    /// `Greater` a descendant, `None` divergent.
-    fn relation(&self, a: PlaceRef, b: PlaceRef) -> Option<Ordering> {
-        if a.base != b.base {
-            return None;
-        }
-        let n = a.len.min(b.len);
-        if (0..n).any(|i| self.proj(a, i).kind != self.proj(b, i).kind) {
-            return None;
-        }
-        Some(a.len.cmp(&b.len))
-    }
+/// Lexicographic order puts each ancestor immediately before all descendants.
+/// Types do not distinguish two projections of the same place.
+fn place_order(arena: &[Proj], a: PlaceRef, b: PlaceRef) -> Ordering {
+    let kinds = |p: PlaceRef| {
+        arena[p.start as usize..(p.start + p.len) as usize].iter().map(|proj| proj.kind)
+    };
+    a.base.cmp(&b.base).then_with(|| kinds(a).cmp(kinds(b)))
+}
 
-    /// The finished places' order within one root: by field indices (upvar.rs's sort).
-    fn field_order(&self, a: CapturedPlace, b: CapturedPlace) -> Ordering {
-        let fields = |c: CapturedPlace| {
-            self.done_arena[c.start as usize..(c.start + c.len) as usize].iter().filter_map(|p| match p.kind {
-                ProjKind::Field { field, .. } => Some(field),
-                ProjKind::Deref | ProjKind::Index => None,
-            })
-        };
-        for (x, y) in fields(a).zip(fields(b)) {
-            if x != y {
-                return x.cmp(&y);
-            }
-        }
-        Ordering::Equal
-    }
+/// The contiguous subtree at `prefix` in a place-ordered column.
+fn subtree<'s, T>(arena: &[Proj], rows: &'s [T], prefix: PlaceRef, place: impl Fn(&T) -> PlaceRef) -> &'s [T] {
+    let start = rows.partition_point(|r| place_order(arena, place(r), prefix) == Ordering::Less);
+    let tail = &rows[start..];
+    let n = tail.partition_point(|r| {
+        let p = place(r);
+        p.len >= prefix.len && place_order(arena, PlaceRef { len: prefix.len, ..p }, prefix) == Ordering::Equal
+    });
+    &tail[..n]
 }
 
 /// rules/pat.rs `peeled_mode`: the default binding mode after peeling a reference (0 move,
@@ -441,7 +428,7 @@ fn peeled_mode(mode: u32, m: Mutbl) -> u32 {
 fn sub_index(i: usize, len: usize, rest: Option<u32>, n: usize) -> Option<usize> {
     match rest {
         Some(r) if i >= r as usize => n.checked_sub(len - i),
-        _ => Some(i),
+        Some(_) | None => Some(i),
     }
 }
 
@@ -449,6 +436,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     /// The indices the analysis reads, once per body, after selection.
     pub(crate) fn capture_places_new(&mut self) -> Result<CapturePlaces<'a>, Stop> {
         let alloc = self.alloc;
+        self.call_using_args.sort_unstable_by_key(|&(call, ordinal, ..)| (call, ordinal));
         let rows = self.adjust.column::<0>();
         let mut adjust_ix = Vec::with_capacity_in(rows.len(), alloc);
         for (row, &e) in rows.iter().enumerate() {
@@ -482,6 +470,8 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             owned_box: self.lang(LangItem::OwnedBox)?,
             copy_trait: self.lang(LangItem::Copy)?,
             drop_trait: self.lang(LangItem::Drop)?,
+            drop_with_trait: self.lang(LangItem::DropWith)?,
+            destructors: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
             bound: crate::rules::closure::PatEpochSet::new_in(self.body.pats.len(), alloc),
             mentioned: crate::rules::closure::PatEpochSet::new_in(self.body.pats.len(), alloc),
             sweep: Vec::new_in(alloc),
@@ -498,7 +488,6 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             pat_moves: Vec::new_in(alloc),
             pat_ref_borrows: Vec::new_in(alloc),
             caps: Vec::new_in(alloc),
-            roots: Vec::new_in(alloc),
             root_slot_epoch: {
                 let mut v = Vec::with_capacity_in(self.body.pats.len(), alloc);
                 v.resize(self.body.pats.len(), 0u32);
@@ -510,8 +499,6 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                 v
             },
             root_gen: 1,
-            root_head: Vec::new_in(alloc),
-            root_tail: Vec::new_in(alloc),
             widened: Vec::new_in(alloc),
             done_arena: Vec::new_in(alloc),
             done_places: Vec::new_in(alloc),
@@ -602,15 +589,20 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     pub(crate) fn places_tuple(&mut self, cp: &CapturePlaces<'a>, first: usize, p: Precise) -> Result<Ty, Stop> {
         let places = cp.places(p);
         let mut tys: Vec<Ty, Alloc<'a>> = Vec::with_capacity_in(places.len(), self.alloc);
-        tys.extend(places.iter().map(|c| c.stored));
+        let mut whole_moves: Set<PatId, FixedState, Alloc<'a>> =
+            Set::new(SetOpts { hasher: FixedState, alloc: self.alloc, capacity: None });
+        for c in places {
+            tys.push(c.stored);
+            if c.len == 0 && c.mode == PlaceMode::ByValue {
+                let _ = whole_moves.insert(c.base);
+            }
+        }
         for r in first..self.captures.len() {
             let (_, base, kind) = self.captures[r];
             if kind != CaptureKind::ByValue {
                 continue;
             }
-            let mut of = places.iter().filter(|c| c.base == base);
-            let exact = matches!((of.next(), of.next()), (Some(c), None) if c.len == 0 && c.mode == PlaceMode::ByValue);
-            if !exact {
+            if !whole_moves.contains(&base) {
                 tys.push(self.local_ty[base.ix()]);
             }
         }
@@ -639,12 +631,12 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     }
 
     fn places_of(&mut self, cp: &mut CapturePlaces<'a>, owner: ExprId, async_fn_root: bool) -> Result<Precise, Halt> {
-        let body = match self.body.expr(owner)? {
-            Expr::Closure { body, .. } | Expr::AsyncBlock { body, .. } => body,
-            _ => return Err(CheckError::Malformed(Malformed::Expr(owner)).into()),
+        let (Expr::Closure { body, .. } | Expr::AsyncBlock { body, .. }) = self.body.expr(owner)? else {
+            return Err(CheckError::Malformed(Malformed::Expr(owner)).into());
         };
         let is_move = self.captures_by_move(owner)?;
-        let suspends = self.mark_owner_bound(cp, owner)?;
+        let whole = self.body.expr_edition(owner) < Edition::E2021;
+        let suspends = self.mark_owner_bound(cp, owner, whole)?;
         cp.arena.clear();
         cp.pat_ctx = None;
         cp.uses.clear();
@@ -652,9 +644,6 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         cp.pat_moves.clear();
         cp.pat_ref_borrows.clear();
         cp.caps.clear();
-        cp.roots.clear();
-        cp.root_head.clear();
-        cp.root_tail.clear();
         if cp.root_gen == u32::MAX {
             cp.root_slot_epoch.fill(0);
             cp.root_gen = 1;
@@ -675,17 +664,18 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             cp.tasks.push(Task::Consume(body));
             self.run_tasks(cp)?;
             kind = self.settle_uses(cp, is_move)?;
-            if self.body.expr_edition(owner) < Edition::E2021 {
+            if whole {
                 self.whole_bindings(cp, owner, is_move)?;
             }
-            self.widen(cp, owner)?;
         }
+        self.merge_and_widen(cp, owner)?;
         self.finish(cp, kind, suspends)
     }
 
-    /// Marks every binding under `owner` (its parameters and nested owners' included) as its
-    /// own; answers whether `owner`'s own body awaits (not a nested owner's).
-    fn mark_owner_bound(&mut self, cp: &mut CapturePlaces<'a>, owner: ExprId) -> Result<bool, Halt> {
+    /// Only the pre-2021 whole-binding pass walks nested bodies. Precise capture
+    /// replays each child's free places, so revisiting its locals here would cost
+    /// quadratic work for deeply nested owners.
+    fn mark_owner_bound(&mut self, cp: &mut CapturePlaces<'a>, owner: ExprId, whole: bool) -> Result<bool, Halt> {
         cp.bound.clear();
         cp.sweep.clear();
         cp.sweep.push((owner, false));
@@ -701,6 +691,9 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                 suspends = true;
             }
             let inner = nested || (e != owner && matches!(node, Expr::AsyncBlock { .. } | Expr::Closure { .. } | Expr::ConstBlock { .. }));
+            if inner && !whole {
+                continue;
+            }
             cp.exprs.clear();
             cp.pats.clear();
             self.expr_children(e, &mut cp.exprs, &mut cp.pats)?;
@@ -726,14 +719,13 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             if steps > self.body.exprs.len() + 1 {
                 return Err(CheckError::Limit(Limit::Steps).into());
             }
-            if let Expr::Local(p) = self.body.expr(e)?
-                && !cp.bound.contains_or_oob(p)
-                && !cp.mentioned.contains(p)
-            {
-                cp.mentioned.insert(p);
-                let base_ty = self.ty.resolve(self.local_ty[p.ix()])?;
-                let place = PlaceRef { base: p, base_ty, start: cp.arena.len() as u32, len: 0 };
-                self.merge(cp, place, mode);
+            if let Expr::Local(p) = self.body.expr(e)? {
+                if !cp.bound.contains_or_oob(p) && !cp.mentioned.contains(p) {
+                    cp.mentioned.insert(p);
+                    let base_ty = self.ty.resolve(self.local_ty[p.ix()])?;
+                    let place = PlaceRef { base: p, base_ty, start: cp.arena.len() as u32, len: 0 };
+                    self.merge(cp, place, mode);
+                }
             }
             cp.exprs.clear();
             cp.pats.clear();
@@ -800,7 +792,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         if self.body.verification_block(e) {
             return Ok(());
         }
-        self.walk_adjustment(cp, e, need)?;
+        let need = self.walk_adjustment(cp, e, need)?;
         let b = self.body;
         match b.expr(e)? {
             Expr::Missing => return Err(gap(At::Expr(e), CaptureGapKind::Missing)),
@@ -809,7 +801,14 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             Expr::ConstBlock { .. } => {}
             Expr::Paren(i) => cp.tasks.push(Task::Walk(i, need)),
             Expr::Field { base, .. } | Expr::TupleField { base, .. } => cp.tasks.push(Task::Walk(base, need)),
-            Expr::Unary { op: UnOp::Deref, operand } => cp.tasks.push(Task::Walk(operand, need)),
+            Expr::Unary { op: UnOp::Deref, operand } => {
+                // Writing through a raw pointer only reads the pointer, including
+                // when the pointer is itself obtained by overloaded indexing.
+                let &operand_ty = self.expr_ty.get(operand.ix()).ok_or(CheckError::Malformed(Malformed::Expr(operand)))?;
+                let ty = self.try_structurally_resolve(operand_ty)?;
+                let operand_need = if matches!(self.view(ty), TyView::Ptr(..)) { Mutbl::Not } else { need };
+                cp.tasks.push(Task::Walk(operand, operand_need));
+            }
             Expr::Unary { operand, .. } | Expr::Cast { operand, .. } | Expr::Await(operand) | Expr::Do(operand) | Expr::Defer(operand) | Expr::Loop { body: operand } => {
                 cp.tasks.push(Task::Consume(operand));
             }
@@ -827,13 +826,14 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                     cp.tasks.push(Task::Consume(lhs));
                 }
             }
-            Expr::Assign { lhs, rhs } => match b.expr(lhs)? {
+            Expr::Assign { lhs, rhs } => {
                 // `_ = rhs` is `let _ = rhs;`: the right side is walked, not consumed.
-                Expr::Underscore => cp.tasks.push(Task::Walk(rhs, Mutbl::Not)),
-                Expr::Tuple { .. } | Expr::Array { .. } | Expr::Struct { .. } | Expr::Call { .. } => {
+                let dest = b.expr(lhs)?;
+                if matches!(dest, Expr::Underscore) {
+                    cp.tasks.push(Task::Walk(rhs, Mutbl::Not));
+                } else if matches!(dest, Expr::Tuple { .. } | Expr::Array { .. } | Expr::Struct { .. } | Expr::Record { .. } | Expr::Call { .. }) {
                     return Err(gap(At::Expr(e), CaptureGapKind::DestructuringAssign));
-                }
-                _ => {
+                } else {
                     cp.tasks.push(Task::Consume(rhs));
                     cp.tasks.push(Task::Borrow(lhs, PlaceMode::MutBorrow));
                 }
@@ -907,7 +907,8 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                         Stmt::Let { pat, init: Some(init), else_, .. } => {
                             cp.tasks.extend(else_.map(Task::Consume));
                             cp.tasks.push(Task::Pat { pat, init, guard: false, plain_let: true });
-                            cp.tasks.push(Task::Walk(init, Mutbl::Not));
+                            let need = if self.binds_ref_mut(pat, &mut cp.pats)? { Mutbl::Mut } else { Mutbl::Not };
+                            cp.tasks.push(Task::Walk(init, need));
                         }
                         Stmt::Let { init: None, .. } | Stmt::Item => {}
                         Stmt::Expr { expr, .. } => cp.tasks.push(Task::Consume(expr)),
@@ -921,15 +922,20 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             }
             Expr::Let { pat, init } => {
                 cp.tasks.push(Task::Pat { pat, init, guard: false, plain_let: false });
-                cp.tasks.push(Task::Walk(init, Mutbl::Not));
+                let need = if self.binds_ref_mut(pat, &mut cp.pats)? { Mutbl::Mut } else { Mutbl::Not };
+                cp.tasks.push(Task::Walk(init, need));
             }
             Expr::Match { scrutinee, arms } => {
+                let mut need = Mutbl::Not;
                 for arm in b.arm_list(arms)?.iter().rev() {
+                    if need == Mutbl::Not && self.binds_ref_mut(arm.pat, &mut cp.pats)? {
+                        need = Mutbl::Mut;
+                    }
                     cp.tasks.push(Task::Consume(arm.body));
                     cp.tasks.extend(arm.guard.map(Task::Consume));
                     cp.tasks.push(Task::Pat { pat: arm.pat, init: scrutinee, guard: arm.guard.is_some(), plain_let: false });
                 }
-                cp.tasks.push(Task::Walk(scrutinee, Mutbl::Not));
+                cp.tasks.push(Task::Walk(scrutinee, need));
             }
             // `format_args!` takes each argument by shared reference.
             Expr::FormatArgs { args, .. } => {
@@ -960,11 +966,11 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     /// Records RFC 2229 capture places for outer `using` capability bindings implicitly threaded
     /// into call or method-call expression `call`.
     fn capture_using_args_places(&mut self, cp: &mut CapturePlaces<'a>, call: ExprId) -> Result<(), Halt> {
-        let n = self.call_using_args.len();
-        for i in 0..n {
+        let first = self.call_using_args.partition_point(|row| row.0 < call);
+        for i in first..self.call_using_args.len() {
             let (c, _, binding, pass, _) = self.call_using_args[i];
             if c != call {
-                continue;
+                break;
             }
             if matches!(pass, crate::columns::UsingPassMode::CanonicalDefault { .. }) {
                 continue;
@@ -1044,20 +1050,21 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     fn cat(&mut self, cp: &mut CapturePlaces<'a>, e: ExprId, adjusted: bool) -> Result<Option<PlaceRef>, Halt> {
         cp.chain.clear();
         let mut x = e;
-        let leaf = loop {
+        let p = loop {
             if cp.chain.len() > self.body.exprs.len() {
                 return Err(CheckError::Limit(Limit::Steps).into());
             }
             cp.chain.push(x);
-            match self.body.expr(x)? {
-                Expr::Paren(i) => x = i,
-                Expr::Field { base, .. } | Expr::TupleField { base, .. } | Expr::Index { base, .. } => x = base,
-                Expr::Unary { op: UnOp::Deref, operand } => x = operand,
-                Expr::Local(p) => break Some(p),
-                _ => break None,
+            let node = self.body.expr(x)?;
+            if let Expr::Local(p) = node {
+                break p;
             }
+            let (Expr::Paren(base) | Expr::Field { base, .. } | Expr::TupleField { base, .. }
+                | Expr::Index { base, .. } | Expr::Unary { op: UnOp::Deref, operand: base }) = node else {
+                return Ok(None);
+            };
+            x = base;
         };
-        let Some(p) = leaf else { return Ok(None) };
         if cp.bound.contains_or_oob(p) {
             return Ok(None);
         }
@@ -1069,34 +1076,30 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             let x = cp.chain[k];
             if k + 1 < n {
                 let child = cp.chain[k + 1];
-                match self.body.expr(x)? {
-                    Expr::Paren(_) => {}
-                    Expr::Field { .. } | Expr::TupleField { .. } => {
-                        let Some((variant, field)) = cp.field(x) else {
-                            return Err(gap(At::Expr(x), CaptureGapKind::FieldRow));
-                        };
+                let node = self.body.expr(x)?;
+                if matches!(node, Expr::Field { .. } | Expr::TupleField { .. }) {
+                    let Some((variant, field)) = cp.field(x) else {
+                        return Err(gap(At::Expr(x), CaptureGapKind::FieldRow));
+                    };
+                    let ty = self.ty.resolve(self.expr_ty[x.ix()])?;
+                    place = cp.extend(place, ProjKind::Field { variant, field }, ty, limit)?;
+                } else if matches!(node, Expr::Unary { op: UnOp::Deref, .. }) {
+                    // An overloaded `*` is already applied as the operand's last row.
+                    let rows = cp.rows(child);
+                    let overloaded = rows.end > rows.start
+                        && matches!(self.adjust.column::<1>()[cp.adjust_ix[rows.end - 1].1 as usize], AdjustKind::Deref { overloaded: Some(_) });
+                    if !overloaded {
                         let ty = self.ty.resolve(self.expr_ty[x.ix()])?;
-                        place = cp.extend(place, ProjKind::Field { variant, field }, ty, limit)?;
+                        place = cp.extend(place, ProjKind::Deref, ty, limit)?;
                     }
-                    Expr::Unary { .. } => {
-                        // An overloaded `*` is its operand's last row (rules/op.rs), applied
-                        // with the operand's rows below.
-                        let rows = cp.rows(child);
-                        let overloaded = rows.end > rows.start
-                            && matches!(self.adjust.column::<1>()[cp.adjust_ix[rows.end - 1].1 as usize], AdjustKind::Deref { overloaded: Some(_) });
-                        if !overloaded {
-                            let ty = self.ty.resolve(self.expr_ty[x.ix()])?;
-                            place = cp.extend(place, ProjKind::Deref, ty, limit)?;
-                        }
+                } else if let Expr::Index { index, .. } = node {
+                    if !self.place_index_is_builtin(cp, child, index)? {
+                        return Ok(None);
                     }
-                    Expr::Index { index, .. } => {
-                        if !self.place_index_is_builtin(cp, child, index)? {
-                            return Ok(None);
-                        }
-                        let ty = self.ty.resolve(self.expr_ty[x.ix()])?;
-                        place = cp.extend(place, ProjKind::Index, ty, limit)?;
-                    }
-                    _ => return Err(CheckError::Malformed(Malformed::Expr(x)).into()),
+                    let ty = self.ty.resolve(self.expr_ty[x.ix()])?;
+                    place = cp.extend(place, ProjKind::Index, ty, limit)?;
+                } else if !matches!(node, Expr::Paren(_)) {
+                    return Err(CheckError::Malformed(Malformed::Expr(x)).into());
                 }
             }
             if k > 0 || adjusted {
@@ -1130,7 +1133,10 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                     (_, _, Some(_)) => return Ok(None),
                     (_, _, None) => return Err(CheckError::Malformed(Malformed::Expr(x)).into()),
                 },
-                _ => return Ok(None),
+                AdjustKind::Borrow { .. } | AdjustKind::NeverToAny | AdjustKind::ReifyFnPointer
+                | AdjustKind::ClosureFnPointer | AdjustKind::UnsafeFnPointer | AdjustKind::MutToConstPointer
+                | AdjustKind::Unsize | AdjustKind::UnionInject { .. } | AdjustKind::UnionWiden
+                | AdjustKind::RecordProject | AdjustKind::UniformityWiden => return Ok(None),
             }
             before = target;
         }
@@ -1140,10 +1146,14 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     /// `walk_adjustment`: the uses `e`'s adjustment rows make of its place. `need` is how the
     /// adjusted value's place is used; read backwards, a borrow row sets it for the rows before,
     /// a deref passes it on (rustc's `convert_place_derefs_to_mutable`), any other row clears it.
-    fn walk_adjustment(&mut self, cp: &mut CapturePlaces<'a>, e: ExprId, need: Mutbl) -> Result<(), Halt> {
+    /// Return the need on the unadjusted place so a method autoref reaches
+    /// overloaded projections on the receiver's base, not just this expression.
+    fn walk_adjustment(&mut self, cp: &mut CapturePlaces<'a>, e: ExprId, need: Mutbl) -> Result<Mutbl, Halt> {
         let rows = cp.rows(e);
-        if rows.is_empty() {
-            return Ok(());
+        // Pure built-in derefs have no implicit uses. Re-categorizing every
+        // prefix of a field chain here would duplicate the leaf's entire walk.
+        if rows.clone().all(|r| matches!(self.adjust.column::<1>()[cp.adjust_ix[r].1 as usize], AdjustKind::Deref { overloaded: None })) {
+            return Ok(need);
         }
         cp.needs.clear();
         let mut cur = need;
@@ -1152,7 +1162,10 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             cur = match self.adjust.column::<1>()[cp.adjust_ix[r].1 as usize] {
                 AdjustKind::Borrow { mutbl, .. } => mutbl,
                 AdjustKind::Deref { .. } => cur,
-                _ => Mutbl::Not,
+                AdjustKind::NeverToAny | AdjustKind::ReifyFnPointer | AdjustKind::ClosureFnPointer
+                | AdjustKind::UnsafeFnPointer | AdjustKind::MutToConstPointer | AdjustKind::Unsize
+                | AdjustKind::UnionInject { .. } | AdjustKind::UnionWiden | AdjustKind::RecordProject
+                | AdjustKind::UniformityWiden => Mutbl::Not,
             };
         }
         cp.needs.reverse();
@@ -1206,7 +1219,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             }
             before = target;
         }
-        Ok(())
+        Ok(cur)
     }
 
     /// `consume_or_copy`: a `Copy` place is read (a shared borrow), any other moved.
@@ -1324,7 +1337,9 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             Some(Def::Ctor { variant, .. }) => variant,
             Some(Def::Adt(_)) => 0,
             Some(Def::SelfTy | Def::Alias(_)) if adt.variants.len() == 1 => 0,
-            _ => return Err(gap(At::Pat(p), CaptureGapKind::PatternResolution)),
+            Some(Def::SelfTy | Def::Alias(_) | Def::Fn(_) | Def::Const(_) | Def::Static(..)
+                | Def::Trait(_) | Def::TyParam(_) | Def::Prim(_)) | None =>
+                return Err(gap(At::Pat(p), CaptureGapKind::PatternResolution)),
         };
         if variant as usize >= adt.variants.len() {
             return Err(gap(At::Pat(p), CaptureGapKind::PatternResolution));
@@ -1383,7 +1398,8 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                         None => match mode {
                             1 => Some(Mutbl::Not),
                             2 => Some(Mutbl::Mut),
-                            _ => None,
+                            0 => None,
+                            3..=u32::MAX => return Err(gap(At::Pat(p), CaptureGapKind::PatternType)),
                         },
                     };
                     match by_ref {
@@ -1444,16 +1460,12 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                         self.borrow(cp, place, PlaceMode::ImmBorrow);
                     }
                     let (adt, variant, args) = self.pat_variant(cp, p, t)?;
-                    let adt_key = match self.view(t) {
-                        TyView::Adt(k, _) => Some(k),
-                        _ => None,
+                    let TyView::Adt(k, _) = self.view(t) else {
+                        return Err(gap(At::Pat(p), CaptureGapKind::PatternType));
                     };
                     let declared = adt.fields.get(adt.variants[variant as usize].fields.range()).unwrap_or(&[]);
                     for fp in self.body.field_pat_list(fields)?.iter().rev() {
-                        let at = match adt_key {
-                            Some(k) => self.find_adt_field(k, variant, declared, fp.name).map(|i| i as usize),
-                            None => declared.iter().position(|d| d.name == fp.name),
-                        };
+                        let at = self.find_adt_field(k, variant, declared, fp.name).map(|i| i as usize);
                         let Some(at) = at else {
                             return Err(gap(At::Pat(fp.pat), CaptureGapKind::PatternField));
                         };
@@ -1483,11 +1495,11 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                 }
                 Pat::Slice { elems, rest } => {
                     let pats = self.body.pat_list(elems)?;
-                    let (elem, array) = match self.view(t) {
-                        TyView::Array(e, _) => (e, true),
-                        TyView::Slice(e) => (e, false),
-                        _ => return Err(gap(At::Pat(p), CaptureGapKind::PatternType)),
+                    let view = self.view(t);
+                    let (TyView::Array(elem, _) | TyView::Slice(elem)) = view else {
+                        return Err(gap(At::Pat(p), CaptureGapKind::PatternType));
                     };
+                    let array = matches!(view, TyView::Array(..));
                     // `[..]` and an array's length need no read.
                     if !(array || (pats.len() == 1 && rest == Some(0))) {
                         self.borrow(cp, place, PlaceMode::ImmBorrow);
@@ -1515,13 +1527,12 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         Ok(())
     }
 
-    /// Whether `t` is a raw pointer or a union: a place stops there.
+    /// Stop at raw pointers and unions. A missing ADT cannot prove disjoint fields.
     fn raw_or_union(&mut self, t: Ty) -> Result<bool, Stop> {
-        Ok(match self.view(t) {
-            TyView::Ptr(..) => true,
-            TyView::Adt(k, _) => self.reads.adt(k)?.is_some_and(|a| a.kind == AdtKind::Union),
-            _ => false,
-        })
+        if let TyView::Adt(k, _) = self.view(t) {
+            return Ok(self.reads.adt(k)?.is_none_or(|a| a.kind == AdtKind::Union));
+        }
+        Ok(matches!(self.view(t), TyView::Ptr(..)))
     }
 
     /// The first projection of `place` that is a field of a `repr(packed)` struct or union
@@ -1531,20 +1542,30 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             if !matches!(cp.proj(place, i).kind, ProjKind::Field { .. }) {
                 continue;
             }
-            if let TyView::Adt(k, _) = self.view(cp.ty_before(place, i))
-                && self.reads.attrs(k)?.0 & TypeAttrs::PACKED != 0
-            {
-                return Ok(Some(i));
+            if let TyView::Adt(k, _) = self.view(cp.ty_before(place, i)) {
+                if self.reads.attrs(k)?.0 & TypeAttrs::PACKED != 0 {
+                    return Ok(Some(i));
+                }
             }
         }
         Ok(None)
     }
 
-    /// Whether `t` is an ADT with a destructor (a `Drop` impl: one applies to every instance).
-    fn has_dtor(&mut self, cp: &CapturePlaces<'a>, t: Ty) -> Result<bool, Stop> {
-        let (TyView::Adt(..), Some(drop)) = (self.view(t), cp.drop_trait) else { return Ok(false) };
-        let args = self.mk_list(&[t])?;
-        self.ty.may_hold(Goal::Trait { trait_: drop, args }, &mut self.reads)
+    /// A `DropWith<C>` receiver must stay intact even before the elaborator selects C.
+    fn has_dtor(&mut self, cp: &mut CapturePlaces<'a>, t: Ty) -> Result<bool, Stop> {
+        let TyView::Adt(k, _) = self.view(t) else { return Ok(false) };
+        if let Some(&answer) = cp.destructors.get(&k) {
+            return Ok(answer);
+        }
+        let mut answer = false;
+        for tr in [cp.drop_trait, cp.drop_with_trait].into_iter().flatten() {
+            if crate::rules::has_capture_destructor(&mut self.reads, k, tr)? {
+                answer = true;
+                break;
+            }
+        }
+        let _ = cp.destructors.insert(k, answer);
+        Ok(answer)
     }
 
     /// `truncate_place_to_len_and_update_capture_kind`.
@@ -1576,20 +1597,16 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             // captures the struct; a by-value use keeps the field. Before the raw-pointer rule
             // here as there: `borrow` already made such a use `ImmBorrow`, which truncation
             // keeps.
-            if mode != PlaceMode::ByValue
-                && let Some(i) = self.packed_field(cp, place)?
-            {
-                (place, mode) = self.truncate(cp, place, mode, i);
+            if mode != PlaceMode::ByValue {
+                if let Some(i) = self.packed_field(cp, place)? {
+                    (place, mode) = self.truncate(cp, place, mode, i);
+                }
             }
             // `restrict_precision_for_unsafe`.
-            if self.raw_or_union(place.base_ty)? {
-                (place, mode) = self.truncate(cp, place, mode, 0);
-            } else {
-                for i in 0..place.len {
-                    if self.raw_or_union(cp.proj(place, i).ty)? {
-                        (place, mode) = self.truncate(cp, place, mode, i + 1);
-                        break;
-                    }
+            for i in 0..place.len {
+                if self.raw_or_union(cp.ty_before(place, i))? {
+                    (place, mode) = self.truncate(cp, place, mode, i);
+                    break;
                 }
             }
             // `restrict_capture_precision`: an index captures the whole indexed place.
@@ -1597,21 +1614,17 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                 (place, mode) = self.truncate(cp, place, mode, i);
             }
             // `truncate_capture_for_optimization`: through a shared reference, the reference.
-            if let Some(i) = (0..place.len).rev().find(|&i| cp.proj(place, i).kind == ProjKind::Deref)
-                && matches!(self.view(cp.ty_before(place, i)), TyView::Ref(Mutbl::Not, _))
-            {
-                (place, mode) = self.truncate(cp, place, PlaceMode::ImmBorrow, i + 1);
+            if let Some(i) = (0..place.len).rev().find(|&i| cp.proj(place, i).kind == ProjKind::Deref) {
+                if matches!(self.view(cp.ty_before(place, i)), TyView::Ref(Mutbl::Not, _)) {
+                    (place, mode) = self.truncate(cp, place, PlaceMode::ImmBorrow, i + 1);
+                }
             }
             kind = kind.max(mode.kind());
-            if is_move {
+            if is_move || mode == PlaceMode::ByValue {
                 if let Some(i) = cp.first(place, ProjKind::Deref) {
-                    (place, mode) = self.truncate(cp, place, mode, i);
+                    place.len = i;
                 }
                 mode = PlaceMode::ByValue;
-            } else if mode == PlaceMode::ByValue
-                && let Some(i) = cp.first(place, ProjKind::Deref)
-            {
-                (place, mode) = self.truncate(cp, place, mode, i);
             }
             // `restrict_precision_for_drop_types`.
             if mode == PlaceMode::ByValue && place.len > 0 {
@@ -1621,7 +1634,8 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                     Copyness::Undecided => return Err(gap(At::Pat(place.base), CaptureGapKind::CopyUndecided)),
                     Copyness::NotCopy => {
                         for i in 0..place.len {
-                            if self.has_dtor(cp, cp.ty_before(place, i))? {
+                            let before = cp.ty_before(place, i);
+                            if self.has_dtor(cp, before)? {
                                 (place, mode) = self.truncate(cp, place, mode, i);
                                 break;
                             }
@@ -1634,208 +1648,120 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         Ok(kind)
     }
 
-    /// `compute_min_captures` for one place: a captured descendant merges into it, or it merges
-    /// into a captured ancestor or the same place, each in the stronger mode; else it is added.
-    /// Uses `O(1)` generation-stamped `PatId -> root_slot` lookup and intrusive per-root linked
-    /// buckets (`root_head`/`root_tail`/`Cap::next`), turning `O(K^2)` capture merging into `O(K)`.
+    /// Record source order before sorting: the first use fixes a binding's drop order.
     fn merge(&mut self, cp: &mut CapturePlaces<'a>, place: PlaceRef, mode: PlaceMode) {
         let pix = place.base.ix();
-        let existing_root = if pix < cp.root_slot_epoch.len() && cp.root_slot_epoch[pix] == cp.root_gen {
-            Some(cp.root_slot[pix] as usize)
-        } else {
-            None
-        };
-        let Some(r) = existing_root else {
-            let r = cp.roots.len() as u32;
-            if pix < cp.root_slot_epoch.len() {
-                cp.root_slot_epoch[pix] = cp.root_gen;
-                cp.root_slot[pix] = r;
-            }
-            let ci = cp.caps.len() as u32;
-            cp.roots.push(place.base);
-            cp.caps.push(Cap { place, mode, next: u32::MAX, alive: true });
-            cp.root_head.push(ci);
-            cp.root_tail.push(ci);
-            return;
-        };
-        let mut place = place;
-        let mut mode = mode;
-        let mut descendant = false;
-        // Unlink dead descendants immediately during the walk so they never linger on future scans.
-        let mut prev: u32 = u32::MAX;
-        let mut cur = cp.root_head[r];
-        while cur != u32::MAX {
-            let i = cur as usize;
-            let c = cp.caps[i];
-            let next = c.next;
-            if !c.alive || cp.relation(place, c.place) == Some(Ordering::Less) {
-                if c.alive {
-                    let (_, cut) = self.truncate(cp, c.place, c.mode, place.len);
-                    mode = mode.max(cut);
-                    cp.caps[i].alive = false;
-                    descendant = true;
-                }
-                if prev == u32::MAX {
-                    cp.root_head[r] = next;
-                } else {
-                    cp.caps[prev as usize].next = next;
-                }
-                if next == u32::MAX {
-                    cp.root_tail[r] = prev;
-                }
-            } else {
-                prev = cur;
-            }
-            cur = next;
+        if cp.root_slot_epoch[pix] != cp.root_gen {
+            cp.root_slot_epoch[pix] = cp.root_gen;
+            cp.root_slot[pix] = cp.caps.len() as u32;
         }
-        if !descendant {
-            let mut cur = cp.root_head[r];
-            while cur != u32::MAX {
-                let i = cur as usize;
-                let c = cp.caps[i];
-                cur = c.next;
-                if !c.alive {
-                    continue;
-                }
-                match cp.relation(place, c.place) {
-                    Some(Ordering::Equal) => {
-                        cp.caps[i].mode = c.mode.max(mode);
-                        return;
-                    }
-                    Some(Ordering::Greater) => {
-                        (place, mode) = self.truncate(cp, place, mode, c.place.len);
-                        cp.caps[i].mode = c.mode.max(mode);
-                        return;
-                    }
-                    _ => {}
-                }
-            }
-        }
-        let ci = cp.caps.len() as u32;
-        cp.caps.push(Cap { place, mode, next: u32::MAX, alive: true });
-        let tail = cp.root_tail[r];
-        if tail == u32::MAX {
-            cp.root_head[r] = ci;
-            cp.root_tail[r] = ci;
-        } else {
-            cp.caps[tail as usize].next = ci;
-            cp.root_tail[r] = ci;
-        }
+        cp.caps.push(Cap { place, mode });
     }
 
-    /// Captures WHOLE each binding of `owner` one of whose merged places blaze-build does not
-    /// lower ([`CaptureWiden`], the first reason found): its places become the binding itself,
-    /// in the strongest mode any of them is captured by once cut to the binding (`truncate`:
-    /// a `&mut` place through a `&mut` is a unique borrow of the reference), as the
-    /// whole-binding rule captures it; logged in `cp.widened`. Before `finish`, so the parent's
-    /// replay (`replay_child`), the kind, the environment and the witness all read the widened
-    /// capture.
-    fn widen(&mut self, cp: &mut CapturePlaces<'a>, owner: ExprId) -> Result<(), Halt> {
-        for r in 0..cp.roots.len() {
-            let root = cp.roots[r];
-            let mut why = None;
-            let mut cur = cp.root_head[r];
-            while cur != u32::MAX {
-                let cap = cp.caps[cur as usize];
-                cur = cap.next;
-                if cap.alive && cap.place.len > 0 {
-                    why = self.widen_reason(cp, cap)?;
-                    if why.is_some() {
-                        break;
+    /// Sort once by first use of the binding, then by projection. Within a binding all
+    /// descendants follow their ancestor, so only the last retained place can overlap
+    /// the next one. This also gives declaration order without insertion sorting.
+    fn merge_and_widen(&mut self, cp: &mut CapturePlaces<'a>, owner: ExprId) -> Result<(), Halt> {
+        let slots = &cp.root_slot;
+        let arena = &cp.arena;
+        cp.caps.sort_unstable_by(|a, b| {
+            slots[a.place.base.ix()].cmp(&slots[b.place.base.ix()])
+                .then_with(|| place_order(arena, a.place, b.place))
+        });
+        cp.uses.sort_unstable_by(|a, b| place_order(arena, a.0, b.0));
+        cp.scrutinees.sort_unstable_by(|a, b| place_order(arena, *a, *b));
+        cp.pat_moves.sort_unstable_by(|a, b| place_order(arena, *a, *b));
+        cp.pat_ref_borrows.sort_unstable_by(|a, b| place_order(arena, *a, *b));
+
+        let mut written = 0usize;
+        let mut read = 0usize;
+        while read < cp.caps.len() {
+            let root = cp.caps[read].place.base;
+            let first = written;
+            while read < cp.caps.len() && cp.caps[read].place.base == root {
+                let cap = cp.caps[read];
+                read += 1;
+                if written > first {
+                    let prev = cp.caps[written - 1];
+                    let n = prev.place.len;
+                    if n <= cap.place.len && place_order(&cp.arena, prev.place, PlaceRef { len: n, ..cap.place }) == Ordering::Equal {
+                        let (_, mode) = self.truncate(cp, cap.place, cap.mode, n);
+                        cp.caps[written - 1].mode = prev.mode.max(mode);
+                        continue;
                     }
                 }
+                cp.caps[written] = cap;
+                written += 1;
             }
-            let Some(why) = why else { continue };
-            let mut whole: Option<Cap> = None;
-            let mut cur = cp.root_head[r];
-            while cur != u32::MAX {
-                let i = cur as usize;
+            // If lowering cannot represent a projection, fold this root to the binding
+            // before replay, environment layout and the auto-trait witness see it.
+            for i in first..written {
                 let cap = cp.caps[i];
-                cur = cap.next;
-                if !cap.alive {
-                    continue;
+                if cap.place.len == 0 {
+                    break;
                 }
-                let (place, mode) = self.truncate(cp, cap.place, cap.mode, 0);
-                whole = Some(match whole {
-                    Some(w) => Cap { place: w.place, mode: w.mode.max(mode), next: u32::MAX, alive: true },
-                    None => Cap { place, mode, next: u32::MAX, alive: true },
-                });
-                cp.caps[i].alive = false;
-            }
-            if let Some(w) = whole {
-                let ci = cp.caps.len() as u32;
-                cp.caps.push(w);
-                cp.root_head[r] = ci;
-                cp.root_tail[r] = ci;
-                cp.widened.push((owner, root, why));
+                if let Some(why) = self.widen_reason(cp, cap)? {
+                    let mut mode = PlaceMode::ImmBorrow;
+                    for c in &cp.caps[first..written] {
+                        mode = mode.max(self.truncate(cp, c.place, c.mode, 0).1);
+                    }
+                    cp.caps[first] = Cap { place: PlaceRef { len: 0, ..cap.place }, mode };
+                    written = first + 1;
+                    cp.widened.push((owner, root, why));
+                    break;
+                }
             }
         }
+        cp.caps.truncate(written);
         Ok(())
     }
 
-    /// Why captured place `cap` (below its binding) is not lowered, if it is not: a projection
-    /// blaze-build does not walk (an enum variant's field), a move below it, a pattern moving it
-    /// out, or a pattern or struct update over a place above it (not the reference whose shared
-    /// target it is: env_fields.rs `cover`'s `RefOf`).
+    /// The lowering restrictions still applying to a minimal captured place. All
+    /// uses and binding moves/borrows lie at or below their capture: settling,
+    /// merging and widening only ever truncate. Scrutinees can also be ancestors.
     fn widen_reason(&mut self, cp: &CapturePlaces<'a>, cap: Cap) -> Result<Option<CaptureWiden>, Halt> {
+        let mut ancestors = subtree(&cp.arena, &cp.scrutinees, PlaceRef { len: 0, ..cap.place }, |s| *s);
         for i in 0..cap.place.len {
             let p = cp.proj(cap.place, i);
             let before = cp.ty_before(cap.place, i);
-            match p.kind {
-                ProjKind::Field { .. } => {
-                    if let TyView::Adt(k, _) = self.view(before)
-                        && self.reads.adt(k)?.is_some_and(|a| a.kind == AdtKind::Enum)
-                    {
+            if matches!(p.kind, ProjKind::Field { .. }) {
+                if let TyView::Adt(k, _) = self.view(before) {
+                    if self.reads.adt(k)?.is_some_and(|a| a.kind == AdtKind::Enum) {
                         return Ok(Some(CaptureWiden::EnumField));
                     }
                 }
-                ProjKind::Deref | ProjKind::Index => {}
             }
+            // Narrow the sorted scrutinees one projection at a time. An exact
+            // prefix comes first, before all of its extensions.
+            if ancestors.first().is_some_and(|s| s.len == i) {
+                let ref_of = cap.place.len == i + 1
+                    && cap.mode == PlaceMode::ImmBorrow
+                    && p.kind == ProjKind::Deref
+                    && matches!(self.view(before), TyView::Ref(Mutbl::Not, _));
+                if !ref_of {
+                    return Ok(Some(CaptureWiden::Above));
+                }
+            }
+            let lo = ancestors.partition_point(|s| s.len == i || cp.proj(*s, i).kind < p.kind);
+            let tail = &ancestors[lo..];
+            ancestors = &tail[..tail.partition_point(|s| cp.proj(*s, i).kind == p.kind)];
         }
         if cap.mode == PlaceMode::ByValue {
-            // If every use of `cap.place` in this owner comes from one pattern match/let whose
-            // scrutinee is `cap.place` itself with no `ref`/`ref mut` bindings that could escape,
-            // `blaze-build` lowers that scrutinee by moving `cap.place` once into `Owner::Temp`
-            // (`Task::Eval` -> `env_moved`), so no widening to the whole binding is needed.
-            let mut single_init: Option<ExprId> = None;
-            let mut only_one_move_match = true;
-            for &(u, _, ctx) in cp.uses.iter() {
-                if cp.relation(cap.place, u).is_none() {
-                    continue;
-                }
-                match (ctx, single_init) {
-                    (Some(init), None) => single_init = Some(init),
-                    (Some(init), Some(prev)) if init == prev => {}
-                    _ => {
-                        only_one_move_match = false;
-                        break;
-                    }
-                }
-            }
-            let single_move_match = only_one_move_match
-                && single_init.is_some()
-                && cp.scrutinees.iter().all(|&s| cp.relation(cap.place, s).is_none_or(|o| o == Ordering::Equal))
-                && cp.pat_ref_borrows.iter().all(|&r| cp.relation(cap.place, r).is_none());
+            // A single non-escaping match can move its scrutinee into a temporary
+            // exactly once. Multiple matches or a separate use cannot.
+            let uses = subtree(&cp.arena, &cp.uses, cap.place, |u| u.0);
+            let single_move_match = uses.first().and_then(|u| u.2).is_some_and(|init| {
+                uses.iter().all(|u| u.2 == Some(init))
+                    && ancestors.iter().all(|s| s.len == cap.place.len)
+                    && subtree(&cp.arena, &cp.pat_ref_borrows, cap.place, |r| *r).is_empty()
+            });
             if !single_move_match {
-                if cp.uses.iter().any(|&(u, m, _)| m == PlaceMode::ByValue && cp.relation(cap.place, u) == Some(Ordering::Less)) {
+                if uses.iter().any(|&(u, m, _)| m == PlaceMode::ByValue && u.len > cap.place.len) {
                     return Ok(Some(CaptureWiden::MoveBelow));
                 }
-                if cp.pat_moves.iter().any(|&m| matches!(cp.relation(cap.place, m), Some(Ordering::Less | Ordering::Equal))) {
+                if !subtree(&cp.arena, &cp.pat_moves, cap.place, |m| *m).is_empty() {
                     return Ok(Some(CaptureWiden::PatternMove));
                 }
-            }
-        }
-        for &s in cp.scrutinees.iter() {
-            if cp.relation(s, cap.place) != Some(Ordering::Less) {
-                continue;
-            }
-            let last = cap.place.len - 1;
-            let ref_of = cap.place.len == s.len + 1
-                && cap.mode == PlaceMode::ImmBorrow
-                && cp.proj(cap.place, last).kind == ProjKind::Deref
-                && matches!(self.view(cp.ty_before(cap.place, last)), TyView::Ref(Mutbl::Not, _));
-            if !ref_of {
-                return Ok(Some(CaptureWiden::Above));
             }
         }
         Ok(None)
@@ -1844,44 +1770,26 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     /// The merged places, filed in capture order with their stored types.
     fn finish(&mut self, cp: &mut CapturePlaces<'a>, kind: ClosureKind, suspends: bool) -> Result<Precise, Halt> {
         let first = cp.done_places.len();
-        for r in 0..cp.roots.len() {
-            let root = cp.roots[r];
-            let from = cp.done_places.len();
-            let mut cur = cp.root_head[r];
-            while cur != u32::MAX {
-                let cap = cp.caps[cur as usize];
-                cur = cap.next;
-                if !cap.alive {
-                    continue;
-                }
-                let t = cp.place_ty(cap.place);
-                let stored = match cap.mode {
-                    PlaceMode::ByValue => t,
-                    PlaceMode::ImmBorrow => self.mk(TyView::Ref(Mutbl::Not, t))?,
-                    PlaceMode::UniqueImmBorrow | PlaceMode::MutBorrow => self.mk(TyView::Ref(Mutbl::Mut, t))?,
-                };
-                let start = cp.done_arena.len() as u32;
-                for j in 0..cap.place.len {
-                    let proj = cp.proj(cap.place, j);
-                    cp.done_arena.push(proj);
-                }
-                cp.done_places.push(CapturedPlace {
-                    base: root,
-                    base_ty: cap.place.base_ty,
-                    start,
-                    len: cap.place.len,
-                    mode: cap.mode,
-                    stored,
-                });
+        for cap in cp.caps.iter() {
+            let t = cp.place_ty(cap.place);
+            let stored = match cap.mode {
+                PlaceMode::ByValue => t,
+                PlaceMode::ImmBorrow => self.mk(TyView::Ref(Mutbl::Not, t))?,
+                PlaceMode::UniqueImmBorrow | PlaceMode::MutBorrow => self.mk(TyView::Ref(Mutbl::Mut, t))?,
+            };
+            let start = cp.done_arena.len() as u32;
+            for j in 0..cap.place.len {
+                let proj = cp.proj(cap.place, j);
+                cp.done_arena.push(proj);
             }
-            // A stable insertion sort by field indices: declaration order within the root.
-            for i in from + 1..cp.done_places.len() {
-                let mut j = i;
-                while j > from && cp.field_order(cp.done_places[j - 1], cp.done_places[j]) == Ordering::Greater {
-                    cp.done_places.swap(j - 1, j);
-                    j -= 1;
-                }
-            }
+            cp.done_places.push(CapturedPlace {
+                base: cap.place.base,
+                base_ty: cap.place.base_ty,
+                start,
+                len: cap.place.len,
+                mode: cap.mode,
+                stored,
+            });
         }
         Ok(Precise { first: first as u32, end: cp.done_places.len() as u32, kind, suspends })
     }

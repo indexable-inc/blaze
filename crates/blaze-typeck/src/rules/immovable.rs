@@ -153,59 +153,33 @@ impl<'a> ImmovableCache<'a> {
     }
 }
 
-/// Whether expression `e` (after peeling parentheses) is a place expression whose evaluation in
-/// value position moves an already-initialized value out of its home slot.
-fn is_place_expr(body: &crate::body::BodyView<'_>, mut e: ExprId) -> bool {
-    for _ in 0..64 {
-        match body.exprs.get(e.ix()) {
-            Some(&Expr::Paren(inner)) => e = inner,
-            Some(
-                Expr::Local(_)
+impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
+    /// Place scrutinees can be destructured in situ even through nested parentheses.
+    fn immovable_place_expr(&self, e: ExprId) -> Result<bool, Stop> {
+        Ok(matches!(
+            self.body.expr(self.unparen(e)?)?,
+            Expr::Local(_)
                 | Expr::Field { .. }
                 | Expr::TupleField { .. }
                 | Expr::Index { .. }
-                | Expr::Unary { op: UnOp::Deref, .. },
-            ) => return true,
-            _ => return false,
+                | Expr::Unary { op: UnOp::Deref, .. }
+        ))
+    }
+
+    /// Recognize a path ending in `mem::swap`, `mem::replace`, or `mem::take`.
+    fn is_mem_swap_or_replace_path(&self, e: ExprId) -> Result<bool, Stop> {
+        let Expr::Path(pidx) = self.body.expr(self.unparen(e)?)? else {
+            return Ok(false);
+        };
+        let segs = self.body.segment_list(self.body.path(pidx)?.segments)?;
+        if segs.len() < 2 {
+            return Ok(false);
         }
+        let prev = segs[segs.len() - 2].name;
+        let last = segs[segs.len() - 1].name;
+        Ok(prev == Name::of("mem")
+            && (last == Name::of("swap") || last == Name::of("replace") || last == Name::of("take")))
     }
-    false
-}
-
-/// Peels surrounding `Expr::Paren` wrappers (bounded).
-fn strip_parens(body: &crate::body::BodyView<'_>, mut e: ExprId) -> ExprId {
-    for _ in 0..64 {
-        match body.exprs.get(e.ix()) {
-            Some(&Expr::Paren(inner)) => e = inner,
-            _ => break,
-        }
-    }
-    e
-}
-
-/// Whether `e` is a path expression ending in `mem::swap`, `mem::replace`, or `mem::take`
-/// (2+ segments, e.g. `core::mem::swap`, `std::mem::replace`, `mem::take`).
-fn is_mem_swap_or_replace_path(body: &crate::body::BodyView<'_>, e: ExprId) -> bool {
-    let e = strip_parens(body, e);
-    let Some(&Expr::Path(pidx)) = body.exprs.get(e.ix()) else {
-        return false;
-    };
-    let Ok(bp) = body.path(pidx) else {
-        return false;
-    };
-    let Ok(segs) = body.segment_list(bp.segments) else {
-        return false;
-    };
-    if segs.len() < 2 {
-        return false;
-    }
-    let prev = segs[segs.len() - 2].name;
-    let last = segs[segs.len() - 1].name;
-    prev == Name::of("mem")
-        && (last == Name::of("swap") || last == Name::of("replace") || last == Name::of("take"))
-}
-
-impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
     /// Checks all `#[blaze::immovable]` invariants for this body:
     /// 1. No initialized immovable value (direct or transitively wrapped) is moved by value.
     /// 2. No `&mut T` of an immovable `T` is passed to `mem::swap` / `mem::replace` / `mem::take`.
@@ -349,7 +323,7 @@ impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
                                             tasks.push(AstTask::Expr(else_e, UseCtx::Move));
                                         }
                                         if let Some(init_e) = init {
-                                            if is_place_expr(&self.body, init_e) {
+                                            if self.immovable_place_expr(init_e)? {
                                                 tasks.push(AstTask::PatAgainstPlace {
                                                     pat,
                                                     scrutinee: init_e,
@@ -379,7 +353,7 @@ impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
                             tasks.push(AstTask::Expr(cond, UseCtx::Move));
                         }
                         Expr::Let { pat, init } => {
-                            if is_place_expr(&self.body, init) {
+                            if self.immovable_place_expr(init)? {
                                 tasks.push(AstTask::PatAgainstPlace {
                                     pat,
                                     scrutinee: init,
@@ -392,7 +366,7 @@ impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
                         }
                         Expr::Match { scrutinee, arms } => {
                             let arm_slice = self.body.arm_list(arms)?;
-                            let scrut_is_place = is_place_expr(&self.body, scrutinee);
+                            let scrut_is_place = self.immovable_place_expr(scrutinee)?;
                             for arm in arm_slice.iter().rev() {
                                 tasks.push(AstTask::Expr(arm.body, ctx));
                                 if let Some(g) = arm.guard {
@@ -613,7 +587,7 @@ impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
         arg_ids: &[ExprId],
         cache: &mut ImmovableCache<'a>,
     ) -> Result<(), Stop> {
-        let mut moves_mut = is_mem_swap_or_replace_path(&self.body, callee);
+        let mut moves_mut = self.is_mem_swap_or_replace_path(callee)?;
         let mut fn_args = None;
         if let Some(&raw_callee_ty) = self.expr_ty.get(callee.ix()) {
             let callee_ty = self.ty.shallow_resolve(raw_callee_ty);
@@ -1228,7 +1202,10 @@ mod tests {
             let s1 = b.let_(x, None, ctor);
             let val_pat = b.bind("val");
             let doc_pat = b.struct_pat(&["Doc"], &[("val", val_pat)], false);
-            let x_use = b.local(x);
+            let mut x_use = b.local(x);
+            for _ in 0..65 {
+                x_use = b.e(Expr::Paren(x_use));
+            }
             let s2 = b.let_(doc_pat, None, x_use);
             let tail = b.local(val_pat);
             let root = b.block(&[s1, s2], Some(tail));

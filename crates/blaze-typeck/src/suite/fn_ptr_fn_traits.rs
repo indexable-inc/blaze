@@ -31,7 +31,7 @@ struct Items {
     main: ItemKey,
 }
 
-fn world() -> (Fx, Items) {
+fn callable_world() -> (Fx, ItemKey, ItemKey) {
     let mut fx = Fx::new();
     let sized = fx.tr("Sized", 1, Vec::new(), &[]);
     fx.lang(LangItem::Sized, sized);
@@ -57,7 +57,12 @@ fn world() -> (Fx, Items) {
     let r_self = fx.r(Mutbl::Not, p0);
     let call = fx.trait_fn(fn_, "call", true, &[r_self, p1], out);
     fx.set_header(call, rust_call);
+    (fx, fn_once, fn_)
+}
 
+fn world() -> (Fx, Items) {
+    let (mut fx, fn_once, fn_) = callable_world();
+    let p0 = fx.param(0);
     let (u8_, u16_) = (fx.ty(PNode::Uint(UintTy::U8)), fx.ty(PNode::Uint(UintTy::U16)));
     let unit = fx.unit();
     let args = fx.tuple(&[u8_]);
@@ -127,6 +132,41 @@ fn only_rust_abi_fn_items_are_fn() {
         let c = check_body(&fx, &b, it.main, root, Plant::None, InferPlant::None);
         let unsatisfied = c.diags.iter().filter(|d| d.code == DiagCode::Unsatisfied).count();
         assert_eq!((unsatisfied > 0, c.diags.len() == unsatisfied), (refused, true), "apply({name}): {:?}", c.diags);
+    }
+}
+
+/// Calling `f()` through `&Wrapper` uses both built-in and overloaded autoderef.
+/// The selected function pointer determines whether the call needs an unsafe block.
+#[test]
+fn deref_target_controls_pointer_call_safety() {
+    for safety in [Safety::Safe, Safety::Unsafe] {
+        let (mut fx, _, _) = callable_world();
+        let deref = fx.tr("Deref", 1, Vec::new(), &["Target"]);
+        fx.lang(LangItem::Deref, deref);
+        let unit = fx.unit();
+        let io = fx.list(&[unit]);
+        let ptr = fx.ty(PNode::FnPtr(io, FnPtrHeader { abi: Abi::Rust, safety, c_variadic: false }));
+        let wrapper = fx.strukt("Wrapper", 0, &[]);
+        let ty = fx.adt(wrapper, &[]);
+        fx.imp("impl Deref for Wrapper", 0, ty, Some((deref, &[])), &[("Target", ptr)], Vec::new());
+        let borrowed = fx.r(Mutbl::Not, ty);
+        let owner = fx.func("invoke", 0, &[borrowed], unit, Vec::new());
+        fx.finish();
+
+        let mut b = Bb::new();
+        let p = b.param("f");
+        let f = b.local(p);
+        let call = b.call(f, &[]);
+        b.clear_unsafe_blocks();
+        let c = check_body(&fx, &b, owner, call, Plant::None, InferPlant::None);
+        match safety {
+            Safety::Safe => assert!(c.diags.is_empty(), "{:?}", c.diags),
+            Safety::Unsafe => {
+                assert_eq!(c.diags.len(), 1, "{:?}", c.diags);
+                assert_eq!(c.diags[0].code, DiagCode::RequiresUnsafe);
+                assert_eq!(c.diags[0].node, Some(crate::diag::Node::Expr(call)));
+            }
+        }
     }
 }
 

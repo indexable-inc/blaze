@@ -233,11 +233,29 @@ impl<'s, 'a, T: HasFieldName> FieldNameSet<'s, 'a, T> {
         if items.len() <= NAME_HASH_THRESHOLD {
             FieldNameSet::Linear(items)
         } else {
+            Self::with_duplicate(items, alloc).0
+        }
+    }
+
+    /// Keep the first repeated name in source order. Membership alone would erase
+    /// a second occurrence, including a second mutable binding to the same field.
+    pub(crate) fn with_duplicate(items: &'s [T], alloc: Alloc<'a>) -> (Self, Option<Name>) {
+        if items.len() <= NAME_HASH_THRESHOLD {
+            let duplicate = items.iter().enumerate().find_map(|(i, item)| {
+                let name = item.field_name();
+                items[..i].iter().any(|prior| prior.field_name() == name).then_some(name)
+            });
+            (FieldNameSet::Linear(items), duplicate)
+        } else {
             let mut set = Set::new(SetOpts { hasher: FixedState, alloc, capacity: Some(items.len()) });
+            let mut duplicate = None;
             for item in items {
-                set.insert(item.field_name());
+                let name = item.field_name();
+                if !set.insert(name) && duplicate.is_none() {
+                    duplicate = Some(name);
+                }
             }
-            FieldNameSet::Hashed(set)
+            (FieldNameSet::Hashed(set), duplicate)
         }
     }
 
@@ -693,6 +711,9 @@ pub(crate) struct Machine<'b, 'w, 'c, 'a, W: World, C: TypeCtx> {
     pub const_args: Vec<(At, TyList), Alloc<'a>>,
     pub fields: Vec<(ExprId, u32, u32), Alloc<'a>>,
     pub captures: Vec<(ExprId, PatId, CaptureKind), Alloc<'a>>,
+    /// Scratch shared by closure coercion probes and final capture analysis.
+    /// Every walk starts a new epoch, so snapshots need not save it.
+    pub capture_bound: Option<crate::rules::closure::PatEpochSet<'a>>,
     /// The captured places of each closure the place analysis decided, in field order
     /// (capture_places.rs `CapturePlaces::file_places`): the closure, the root binding, the run
     /// of `capture_proj_rows`, how, and the stored type. Written back as
@@ -761,9 +782,9 @@ pub(crate) struct Machine<'b, 'w, 'c, 'a, W: World, C: TypeCtx> {
     /// Resolved implicit `using` arguments at call/method sites `(call, ordinal, binding, pass, target_ty)`.
     /// Written back sorted as `Checked::call_using_args`.
     pub call_using_args: Vec<(ExprId, u32, PatId, crate::columns::UsingPassMode, Ty), Alloc<'a>>,
-    /// Call/method sites whose callee declared trailing `using` parameters: `(call, callee, using_tys)`.
+    /// Call/method sites whose callee declared trailing `using` parameters, keyed by call.
     /// Resolved in `rules/using_regions.rs` after `select_all()`.
-    pub pending_using_calls: Vec<(ExprId, ItemKey, TyList), Alloc<'a>>,
+    pub pending_using_calls: HashMap<ExprId, (ItemKey, TyList), Alloc<'a>>,
     /// Local binding -> owning region/allocator binding `(value_pat, region_pat)` from explicit
     /// `T in r` annotations and unique-region inference. Written back sorted as
     /// `Checked::local_region_owners`.
@@ -976,6 +997,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             const_args: Vec::new_in(alloc),
             fields: Vec::new_in(alloc),
             captures: Vec::new_in(alloc),
+            capture_bound: None,
             capture_place_rows: Vec::new_in(alloc),
             capture_proj_rows: Vec::new_in(alloc),
             diags: Vec::new_in(alloc),
@@ -1004,7 +1026,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             default_fields: Vec::new_in(alloc),
             index_mut: Vec::new_in(alloc),
             call_using_args: Vec::new_in(alloc),
-            pending_using_calls: Vec::new_in(alloc),
+            pending_using_calls: HashMap::new_in(alloc),
             local_region_owners: Vec::new_in(alloc),
             typed_findings: Vec::new_in(alloc),
             union_fields: Vec::new_in(alloc),

@@ -32,8 +32,7 @@
 //!   LLVM as a base pointer", `x29`/`fp` the frame pointer, `sp`, `xzr`; x86-64: `bx`'s family
 //!   "used internally by LLVM", `bp`'s family the frame pointer, `sp`'s, `ip`'s); AArch64
 //!   `x18` is reserved only on some operating systems, which the record has not read: refused
-//!   by name. "It is a compile-time error to use the same explicit register for two input
-//!   operands or two output operands."
+//!   by name. Two distinct operands may share a register only for an input and late output.
 //! - The type is `!` with `noreturn`, else `()`.
 //!
 //! Template modifiers are not checked here (blaze-zir kept them; the builder, P10, maps
@@ -42,7 +41,7 @@
 use crate::body::{BodyView, Expr};
 use crate::diag::{About, At, DiagCode};
 use crate::error::{CheckError, Stop};
-use crate::ids::{ExprId, FloatTy, IntTy, List, Name, UintTy};
+use crate::ids::{ExprId, FloatTy, List, Name};
 use crate::machine::{Expectation, Flow, Frame, Lower, Machine, Then};
 use crate::ty::{Cause, Ty, TyView, TypeCtx};
 use crate::world::{Def, TypeAttrs, World};
@@ -148,15 +147,15 @@ impl AsmClass {
             (AsmClass::A64Reg, AsmTy::Scalar(s)) => matches!(s, I8 | I16 | I32 | I64 | F32 | F64),
             (AsmClass::A64Vreg, AsmTy::Scalar(s)) => matches!(s, I8 | I16 | I32 | I64 | F32 | F64),
             (AsmClass::A64Vreg, AsmTy::Vector { elem, lanes }) => {
-                matches!(elem, I8 | I16 | I32 | I64 | F32 | F64) && matches!(elem.bits() * lanes, 64 | 128)
+                matches!(elem, I8 | I16 | I32 | I64 | F32 | F64) && matches!(elem.bits().checked_mul(lanes), Some(64 | 128))
             }
             (AsmClass::X86Reg, AsmTy::Scalar(s)) => matches!(s, I16 | I32 | I64 | F32 | F64),
             (AsmClass::X86RegByte, AsmTy::Scalar(s)) => s == I8,
             (AsmClass::X86Xmm, AsmTy::Scalar(s)) => matches!(s, I32 | I64 | F32 | F64),
             (AsmClass::X86Xmm, AsmTy::Vector { elem, lanes }) => {
-                matches!(elem, I8 | I16 | I32 | I64 | F32 | F64) && elem.bits() * lanes == 128
+                matches!(elem, I8 | I16 | I32 | I64 | F32 | F64) && elem.bits().checked_mul(lanes) == Some(128)
             }
-            _ => false,
+            (AsmClass::A64Reg | AsmClass::X86Reg | AsmClass::X86RegByte, AsmTy::Vector { .. }) => false,
         }
     }
 }
@@ -344,7 +343,7 @@ impl<'b, 'w, 'c, W: World, C: TypeCtx> Machine<'b, 'w, 'c, '_, W, C> {
             let class = match o.reg {
                 Some(reg) => match lookup(&self.body, arch, reg)? {
                     RegLookup::Class(c, _) => Some(c),
-                    _ => None,
+                    RegLookup::Unknown | RegLookup::Reserved | RegLookup::Unported(_) => None,
                 },
                 None => None,
             };
@@ -401,7 +400,7 @@ impl<'b, 'w, 'c, W: World, C: TypeCtx> Machine<'b, 'w, 'c, '_, W, C> {
                 f.a += 1;
                 continue;
             }
-            if matches!(o.kind, AsmKind::Out | AsmKind::LateOut) {
+            if o.kind.is_output() && o.out_expr.is_none() {
                 self.check_place_code(o.expr, DiagCode::InvalidLhs)?;
             }
             self.resume(f, 1)?;
@@ -427,25 +426,29 @@ impl<'b, 'w, 'c, W: World, C: TypeCtx> Machine<'b, 'w, 'c, '_, W, C> {
         }
     }
 
-    /// Each register named: a class or register of `arch`, not reserved, and no explicit
-    /// register twice among the inputs or among the outputs.
+    /// Each explicit register has two slots in time. An early output reserves both,
+    /// so only a late output can share a register with a separate input.
     fn asm_registers(&mut self, ops: &[AsmOperand], arch: AsmArch) -> Result<(), Stop> {
-        for (i, o) in ops.iter().enumerate() {
+        let mut occupied = [[0u8; 32]; 2];
+        for o in ops {
+            if o.reg.is_some() != (o.kind.is_input() || o.kind.is_output())
+                || (o.out_expr.is_some() && !matches!(o.kind, AsmKind::InOut | AsmKind::InLateOut))
+            {
+                return Err(CheckError::Malformed(crate::error::Malformed::Expr(o.expr)).into());
+            }
             let Some(reg) = o.reg else { continue };
             let at = At::Expr(o.expr);
             match lookup(&self.body, arch, reg)? {
                 RegLookup::Class(_, None) => {}
-                RegLookup::Class(_, Some(slot)) => {
-                    for p in &ops[..i] {
-                        let Some(prev) = p.reg else { continue };
-                        let RegLookup::Class(_, Some(other)) = lookup(&self.body, arch, prev)? else { continue };
-                        let both_in = p.kind.is_input() && o.kind.is_input();
-                        let both_out = p.kind.is_output() && o.kind.is_output();
-                        if other == slot && (both_in || both_out) {
-                            let name = reg_name(&self.body, reg)?;
-                            self.diag(DiagCode::AsmRegister, at, About::name(name));
-                        }
+                RegLookup::Class(_, Some((bank, number))) => {
+                    let slot = &mut occupied[usize::from(bank)][usize::from(number)];
+                    let early = o.kind.is_input() || o.kind == AsmKind::Out;
+                    let phases = u8::from(early) | (u8::from(o.kind.is_output()) << 1);
+                    if *slot & phases != 0 {
+                        let name = reg_name(&self.body, reg)?;
+                        self.diag(DiagCode::AsmRegister, at, About::name(name));
                     }
+                    *slot |= phases;
                 }
                 RegLookup::Unknown | RegLookup::Reserved => {
                     let name = reg_name(&self.body, reg)?;
@@ -549,16 +552,104 @@ impl<'b, 'w, 'c, W: World, C: TypeCtx> Machine<'b, 'w, 'c, '_, W, C> {
             TyView::FnPtr(..) => Scalar::I64,
             TyView::Ptr(_, pointee) => {
                 let pointee = self.ty.resolve(pointee)?;
-                match self.view(pointee) {
-                    TyView::Slice(_) | TyView::Str | TyView::Dynamic(_) => return Ok(None),
-                    // Thin only when sized; a parameter's sizedness is not asked here yet.
-                    TyView::Param(_) | TyView::Alias { .. } | TyView::Opaque(..) => {
-                        return Err(CheckError::Unported("a raw pointer to a generic type as an `asm!` operand (its sizedness is not asked yet)").into());
-                    }
-                    _ => Scalar::I64,
+                if !self.pointer_is_thin(pointee)? {
+                    return Ok(None);
                 }
+                Scalar::I64
             }
-            _ => return Ok(None),
+            TyView::Bool | TyView::Char | TyView::Str | TyView::Never | TyView::Tuple(_)
+            | TyView::Record(..) | TyView::Union(_) | TyView::Ref(..) | TyView::OutRef(_)
+            | TyView::Array(..) | TyView::Slice(_) | TyView::Pat(..) | TyView::Adt(..)
+            | TyView::FnDef(..) | TyView::Closure(..) | TyView::ClosureOf { .. }
+            | TyView::CoroutineOf { .. } | TyView::Future(..) | TyView::Param(_)
+            | TyView::Alias { .. } | TyView::Opaque(..) | TyView::Infer(_) | TyView::Error
+            | TyView::ConstValue { .. } | TyView::ConstParam(_) | TyView::ConstInfer(_)
+            | TyView::Dynamic(_) | TyView::ExTrait(..) | TyView::ExProj { .. }
+            | TyView::ExAuto(_) | TyView::Foreign(_) => return Ok(None),
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::body::IntSuffix;
+    use crate::fixture::{Bb, Fx};
+    use crate::ids::{Mutbl, UintTy};
+    use crate::portable::PNode;
+
+    #[test]
+    fn vector_width_must_fit_without_wrapping() {
+        for class in [AsmClass::A64Vreg, AsmClass::X86Xmm] {
+            assert!(class.allows(AsmTy::Vector { elem: Scalar::I32, lanes: 4 }));
+            assert!(!class.allows(AsmTy::Vector { elem: Scalar::I32, lanes: (1 << 27) + 4 }));
+        }
+    }
+
+    #[test]
+    fn asm_respects_aliases_places_and_tail_metadata() {
+        let mut fx = Fx::new();
+        let byte = fx.u8();
+        let slice = fx.ty(PNode::Slice(byte));
+        let tail = fx.param(0);
+        let wrapper = fx.strukt("Wrapper", 1, &[("tail", tail)]);
+        let wrapped = fx.adt(wrapper, &[slice]);
+        let wide = fx.ty(PNode::Ptr(Mutbl::Not, wrapped));
+        let thin = fx.ty(PNode::Ptr(Mutbl::Not, byte));
+        let unit = fx.unit();
+        let owner = fx.func("operands", 0, &[wide, thin], unit, Default::default());
+        fx.finish();
+        let mut b = Bb::new();
+        let wide_arg = b.param("wide");
+        let thin_arg = b.param("thin");
+        let wide_input = b.local(wide_arg);
+        let thin_input = b.local(thin_arg);
+        let early = b.e(Expr::Underscore);
+        let late = b.e(Expr::Underscore);
+        let suffix = Some(IntSuffix::Uint(UintTy::U32));
+        let literal = b.int(suffix);
+        let op = |kind, first, expr| AsmOperand {
+            kind, reg: Some(AsmReg::Explicit { first, len: 2 }), expr, out_expr: None,
+        };
+        let ops = [
+            op(AsmKind::In, 0, b.int(suffix)),
+            op(AsmKind::Out, 2, early),
+            op(AsmKind::LateOut, 4, late),
+            op(AsmKind::In, 6, b.int(suffix)),
+            op(AsmKind::InLateOut, 8, literal),
+            op(AsmKind::In, 10, wide_input),
+            op(AsmKind::In, 12, thin_input),
+        ];
+        let root = b.e(Expr::Asm {
+            pieces: List::EMPTY,
+            operands: List { start: 0, len: 7 },
+            options: 0,
+            clobber_abis: List::EMPTY,
+            arch: AsmArch::Aarch64,
+        });
+        let mut body = b.view(owner, root);
+        body.asm_text = "x0w0w1x1x2x3x4";
+        body.asm_operands = &ops;
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut cx = crate::InferCtx::new_in(alloc);
+        let result = crate::check(&body, &fx, &mut cx, &crate::Needs::new_in(alloc), alloc).expect("asm check");
+        let crate::Outcome::Done(c) = result else { panic!("unexpected missing asm facts") };
+        assert_eq!(c.diags.len(), 3, "{:?}", c.diags);
+        for (code, at) in [
+            (DiagCode::AsmRegister, early),
+            (DiagCode::InvalidLhs, literal),
+            (DiagCode::AsmOperandType, wide_input),
+        ] {
+            assert!(c.diags.iter().any(|d| d.code == code && d.at.start == at.0), "{:?}", c.diags);
+        }
+
+        let mut malformed = ops;
+        malformed[5].reg = None;
+        body.asm_operands = &malformed;
+        let mut cx = crate::InferCtx::new_in(alloc);
+        assert!(matches!(
+            crate::check(&body, &fx, &mut cx, &crate::Needs::new_in(alloc), alloc),
+            Err(CheckError::Malformed(crate::error::Malformed::Expr(e))) if e == wide_input
+        ));
     }
 }

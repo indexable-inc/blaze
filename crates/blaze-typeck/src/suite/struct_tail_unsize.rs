@@ -81,6 +81,53 @@ fn codes(c: &Checked<'_>) -> Vec<DiagCode> {
     c.diags.iter().map(|d| d.code).collect()
 }
 
+#[test]
+fn reborrows_preserve_access_at_every_deref() {
+    let mut fx = Fx::new();
+    let sized = fx.tr("Sized", 1, Vec::new(), &[]);
+    fx.lang(LangItem::Sized, sized);
+    let u8_ = fx.u8();
+    let shared = fx.r(Mutbl::Not, u8_);
+    let unique = fx.r(Mutbl::Mut, u8_);
+    let out = fx.ty(PNode::OutRef(u8_));
+    let inner_shared = fx.r(Mutbl::Mut, shared);
+    let inner_unique = fx.r(Mutbl::Mut, unique);
+    let inner_out = fx.r(Mutbl::Mut, out);
+    fx.func("upgrade", 0, &[inner_shared], unique, Vec::new());
+    fx.func("read_out", 0, &[inner_out], shared, Vec::new());
+    fx.func("mutable", 0, &[inner_unique], unique, Vec::new());
+    fx.func("downgrade", 0, &[inner_shared], shared, Vec::new());
+    let deref = fx.tr("Deref", 1, Vec::new(), &["Target"]);
+    fx.lang(LangItem::Deref, deref);
+    let deref_mut = fx.tr("DerefMut", 1, Vec::new(), &[]);
+    fx.lang(LangItem::DerefMut, deref_mut);
+    for (name, mutable) in [("Read", false), ("Write", true)] {
+        let key = fx.tuple_strukt(name, 0, &[u8_]);
+        let wrapper = fx.adt(key, &[]);
+        let from = fx.r(Mutbl::Mut, wrapper);
+        let imp = if mutable { "impl Deref for Write" } else { "impl Deref for Read" };
+        fx.imp(imp, 0, wrapper, Some((deref, &[])), &[("Target", u8_)], Vec::new());
+        if mutable {
+            fx.imp("impl DerefMut for Write", 0, wrapper, Some((deref_mut, &[])), &[], Vec::new());
+        }
+        let owner = if mutable { "deref_mut" } else { "deref_only" };
+        fx.func(owner, 0, &[from], unique, Vec::new());
+    }
+    fx.finish();
+    for name in ["upgrade", "read_out", "deref_only"] {
+        let (e, c) = param_case(&fx, name);
+        assert_eq!(codes(&c), std::vec![DiagCode::Mismatch], "{name}");
+        assert_eq!(adjusts(&fx, &c, e), "", "{name}");
+    }
+    for name in ["mutable", "downgrade", "deref_mut"] {
+        let (e, c) = param_case(&fx, name);
+        assert!(c.diags.is_empty(), "{name}: {:?}", c.diags);
+        if name == "deref_mut" {
+            assert!(adjusts(&fx, &c, e).contains("*DerefMut"));
+        }
+    }
+}
+
 /// (a) `&mut Poly<[u8; 3]>` to `&mut Poly<[u8]>`: `Poly`'s parameter is only in its tail
 /// field, and `[u8; 3]: Unsize<[u8]>`, so the coercion is taken with its unsize last. Fails
 /// without the fix (E0308, no adjustment).

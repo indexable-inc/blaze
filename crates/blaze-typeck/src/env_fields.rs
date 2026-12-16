@@ -118,10 +118,9 @@ pub type ActiveEnv = WholeBindings;
 #[derive(Clone, Debug)]
 pub struct EnvFields<'c, 'a> {
     ck: &'c Checked<'a>,
-    owner: ExprId,
     /// Place rows still to give, when the owner's fields are its places.
     places: core::ops::Range<usize>,
-    /// Whole-binding rows still to scan, when they are not.
+    /// Whole-binding rows still to give, when they are not.
     whole: core::ops::Range<usize>,
 }
 
@@ -140,25 +139,28 @@ impl Iterator for EnvFields<'_, '_> {
                 stored: Some(r.column::<5>()[i]),
             });
         }
+        let i = self.whole.next()?;
         let caps = &ck.captures;
-        for i in self.whole.by_ref() {
-            if caps.column::<0>()[i] == self.owner {
-                return Some(EnvField { base: caps.column::<1>()[i], start: 0, len: 0, how: caps.column::<2>()[i], stored: None });
-            }
-        }
-        None
+        Some(EnvField { base: caps.column::<1>()[i], start: 0, len: 0, how: caps.column::<2>()[i], stored: None })
     }
 }
 
 impl<'a> Checked<'a> {
+    /// Closure analysis sorts whole bindings by (owner, binding). Projecting a
+    /// body preserves owner order and record decoding checks it before lookup.
+    fn whole_captures_of(&self, e: ExprId) -> core::ops::Range<usize> {
+        let owners = self.captures.column::<0>();
+        owners.partition_point(|&x| x < e)..owners.partition_point(|&x| x <= e)
+    }
+
     /// The fields of closure or `async` block `e`'s environment under strategy `R`, in field
     /// order. Under [`Places`], an owner with place rows has exactly those; any other owner has
     /// its whole-binding rows (the stage-2 switch makes a decided owner's whole-binding rows the
     /// bindings of its places, so a decided owner capturing nothing has neither).
     pub fn env_fields_by<R: EnvRule>(&self, e: ExprId) -> EnvFields<'_, 'a> {
         let places = if R::PLACES { self.capture_places_of(e) } else { 0..0 };
-        let whole = if places.is_empty() { 0..self.captures.len() } else { 0..0 };
-        EnvFields { ck: self, owner: e, places, whole }
+        let whole = if places.is_empty() { self.whole_captures_of(e) } else { 0..0 };
+        EnvFields { ck: self, places, whole }
     }
 
     /// The fields of `e`'s environment under [`ActiveEnv`].
@@ -175,16 +177,32 @@ impl<'a> Checked<'a> {
     /// [`Places`], whose layout holds the places alone: the stage-2 switch empties it.
     pub fn moved_whole_beside_places(&self, e: ExprId) -> impl Iterator<Item = PatId> + '_ {
         let places = self.capture_places_of(e);
-        let rows = if places.is_empty() || <ActiveEnv as EnvRule>::PLACES { 0..0 } else { 0..self.captures.len() };
+        let rows = if places.is_empty() || <ActiveEnv as EnvRule>::PLACES { 0..0 } else { self.whole_captures_of(e) };
         let caps = &self.captures;
         let pl = &self.capture_places;
+        // Places follow first use, not binding order. Index only large joins,
+        // retaining None for any repeated root, even two identical whole moves.
+        let threshold = crate::machine::NAME_HASH_THRESHOLD;
+        let unique = (rows.len() > threshold && places.len() > threshold).then(|| {
+            let mut index = blaze_hash::HashMap::with_capacity_in(places.len(), self.types.alloc());
+            for j in places.clone() {
+                index.entry(pl.column::<1>()[j]).and_modify(|slot| *slot = None).or_insert(Some(j));
+            }
+            index
+        });
         rows.filter_map(move |i| {
-            if caps.column::<0>()[i] != e || caps.column::<2>()[i] != CaptureKind::ByValue {
+            if caps.column::<2>()[i] != CaptureKind::ByValue {
                 return None;
             }
             let base = caps.column::<1>()[i];
-            let mut of = places.clone().filter(|&j| pl.column::<1>()[j] == base);
-            let exact = matches!((of.next(), of.next()), (Some(j), None) if pl.column::<3>()[j] == 0 && pl.column::<4>()[j] == CaptureKind::ByValue);
+            let sole = match &unique {
+                Some(index) => index.get(&base).copied().flatten(),
+                None => {
+                    let mut of = places.clone().filter(|&j| pl.column::<1>()[j] == base);
+                    of.next().filter(|_| of.next().is_none())
+                }
+            };
+            let exact = sole.is_some_and(|j| pl.column::<3>()[j] == 0 && pl.column::<4>()[j] == CaptureKind::ByValue);
             (!exact).then_some(base)
         })
     }

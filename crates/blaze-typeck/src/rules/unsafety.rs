@@ -46,7 +46,7 @@ use blaze_ty::unsafe_cap::UnsafeCapSet;
 
 use crate::body::{BodyView, Expr, Pat, Stmt, UnOp};
 use crate::diag::{About, At, DiagCode, UnsafeOp};
-use crate::error::{CheckError, Limit, Stop};
+use crate::error::{CheckError, Limit, Malformed, Stop};
 use crate::ids::{Edition, ExprId, ItemKey, Mutbl, PatId, Range, Safety};
 use crate::machine::Machine;
 use crate::rules::args_inline::TypedFinding;
@@ -348,16 +348,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     Ctx::UnsafeFn
                 }
             }
-            _ => Ctx::Safe,
+            Some(_) | None => Ctx::Safe,
         };
         // The settled facts, each sorted by expression for a binary search.
         let mut union_fields: Vec<ExprId, Alloc<'a>> = Vec::with_capacity_in(self.union_fields.len(), alloc);
         union_fields.extend_from_slice(&self.union_fields);
         union_fields.sort_unstable();
         union_fields.dedup();
-        let mut callees: Vec<(ExprId, ItemKey), Alloc<'a>> = Vec::with_capacity_in(self.callees.len(), alloc);
-        callees.extend(self.callees.iter().map(|&(e, k, _)| (e, k)));
-        callees.sort_unstable_by_key(|c| c.0);
         let mut statics: Vec<(ExprId, ItemKey, Mutbl), Alloc<'a>> = Vec::new_in(alloc);
         for &(at, def) in self.defs.iter() {
             if let (At::Expr(e), Def::Static(k, m)) = (at, def) {
@@ -404,39 +401,40 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             let open = ctx != Ctx::Block(UnsafeCapSet::ALL);
             let raw = raw_places.binary_search(&e).is_ok();
             match x {
-                Expr::Call { callee, .. } => match callees.binary_search_by_key(&e, |c| c.0) {
-                    Ok(i) => {
-                        if let Some((_, k)) = callees.get(i).copied() {
-                            self.unsafe_call(e, k, ctx)?;
+                Expr::Call { callee, .. } => match self.last_callee(e) {
+                    Some((k, _)) => self.unsafe_call(e, k, ctx)?,
+                    None if open => {
+                        // expr_call commits the selected autoderef step on the callee.
+                        // Its source can be an arbitrary Deref<Target = unsafe fn()>.
+                        let mut ty = self.adjust.last_ty(callee)
+                            .or_else(|| self.expr_ty.get(callee.ix()).copied())
+                            .ok_or(CheckError::Malformed(Malformed::Expr(callee)))?;
+                        if matches!(self.view(ty), TyView::Alias { .. }) {
+                            ty = self.try_structurally_resolve(ty)?;
                         }
-                    }
-                    Err(_) => {
-                        if open
-                            && let Some(ty) = self.expr_ty.get(callee.ix()).copied()
-                            && self.unsafe_fn_ptr(ty)?
-                        {
+                        if matches!(self.view(ty), TyView::FnPtr(_, h) if h.safety == Safety::Unsafe) {
                             self.refuse(ctx, At::Expr(e), UnsafeOp::Call(None));
                         }
                     }
+                    None => {}
                 },
                 Expr::MethodCall { .. } => {
-                    if let Ok(i) = callees.binary_search_by_key(&e, |c| c.0)
-                        && let Some((_, k)) = callees.get(i).copied()
-                    {
+                    if let Some((k, _)) = self.last_callee(e) {
                         self.unsafe_call(e, k, ctx)?;
                     }
                 }
                 Expr::Unary { op: UnOp::Deref, operand } if open && !raw => {
-                    if let Some(ty) = self.expr_ty.get(operand.ix()).copied()
-                        && let TyView::Ptr(..) = self.view(ty)
-                    {
+                    let mut ty = *self.expr_ty.get(operand.ix()).ok_or(CheckError::Malformed(Malformed::Expr(operand)))?;
+                    if matches!(self.view(ty), TyView::Alias { .. }) {
+                        ty = self.try_structurally_resolve(ty)?;
+                    }
+                    if matches!(self.view(ty), TyView::Ptr(..)) {
                         self.refuse(ctx, At::Expr(e), UnsafeOp::RawDeref);
                     }
                 }
                 Expr::Path(_) if open && !raw => {
-                    if let Ok(i) = statics.binary_search_by_key(&e, |s| s.0)
-                        && let Some((_, k, m)) = statics.get(i).copied()
-                    {
+                    if let Ok(i) = statics.binary_search_by_key(&e, |s| s.0) {
+                        let (_, k, m) = statics[i];
                         let op = if m == Mutbl::Mut {
                             Some(UnsafeOp::MutStatic(k))
                         } else if self.reads.fn_sig(k)?.is_some_and(|s| s.header.safety == Safety::Unsafe) {
@@ -554,19 +552,6 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             }
         }
         Ok(())
-    }
-
-    /// Whether a callee of type `t` is an `unsafe fn` pointer, through references (a call
-    /// autoderefs its callee: rules/call.rs).
-    fn unsafe_fn_ptr(&mut self, mut t: Ty) -> Result<bool, Stop> {
-        for _ in 0..MOST_PEELS {
-            match self.view(t) {
-                TyView::FnPtr(_, h) => return Ok(h.safety == Safety::Unsafe),
-                TyView::Ref(_, inner) | TyView::OutRef(inner) => t = inner,
-                _ => return Ok(false),
-            }
-        }
-        Err(CheckError::Limit(Limit::Table).into())
     }
 
     /// The nodes of the place under `&raw` whose operation is no read, pushed onto `out`:

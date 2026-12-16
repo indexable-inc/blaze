@@ -111,6 +111,16 @@ enum HeaderPolicy {
     Pod,
 }
 
+/// A by-value capture must keep the receiver of either destructor intact. Use
+/// the conservative nominal lookup, including blanket contextual destructors.
+pub(crate) fn has_capture_destructor<W: World>(
+    reads: &mut Reads<'_, '_, W>,
+    adt: ItemKey,
+    tr: ItemKey,
+) -> Result<bool, Stop> {
+    has_adt_marker(reads, adt, AdtMarker::Drop(tr), HeaderPolicy::Promotion)
+}
+
 /// Explicit impls only. Drop glue in a field says nothing about the ADT's own destructor.
 /// Promotion rejects missing headers and blanket candidates, and propagates malformed
 /// self types. Pod counts only readable, exact nominal matches. Both propagate cold reads.
@@ -159,7 +169,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 says: "Specifications cannot mutate places. Proofs may mutate only logical storage. Neither may execute assembly.",
             });
         }
-        match expr {
+        let track = self.body.blaze_edition.is_some() && self.mode == FnMode::Exec;
+        let deferred = matches!(expr, Expr::Closure { .. } | Expr::AsyncBlock { .. } | Expr::Defer(_));
+        // Deferred code may run much later or repeatedly, with different captures.
+        if track && deferred && f.state == 0 {
+            self.smartcast_env.invalidate_aliases();
+        }
+        let flow = match expr {
             Expr::Missing => Ok(Flow::Done(self.common.err)),
             Expr::Lit(lit) => self.expr_lit(f, e, lit),
             Expr::Local(p) => {
@@ -212,7 +228,24 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             Expr::OutRef { operand } => self.expr_out_ref(f, e, operand),
             Expr::ConstBlock { stmts, tail, scope: _ } => self.expr_block(f, e, stmts, tail),
             Expr::Asm { operands, options, arch, .. } => self.expr_asm(f, operands, arch, options),
+        }?;
+        if track && matches!(flow, Flow::Done(_)) {
+            // An argument or RHS may have re-established facts after the initial kill.
+            // Calls can mutate captures or escaped pointers, even without a visible &mut.
+            // Overloaded operators and indexing are calls too.
+            if deferred || self.has_callee(e) || matches!(expr, Expr::Call { .. } | Expr::MethodCall { .. }
+                | Expr::Asm { .. } | Expr::Await(_))
+            {
+                self.smartcast_env.invalidate_aliases();
+            } else if let Expr::Assign { lhs, .. } | Expr::AssignOp { lhs, .. } = expr {
+                self.smartcast_on_assign(lhs)?;
+            } else if let Expr::Ref { mutbl: Mutbl::Mut, operand }
+                | Expr::RawRef { mutbl: Mutbl::Mut, operand } | Expr::OutRef { operand } = expr
+            {
+                self.smartcast_on_borrow(Mutbl::Mut, operand)?;
+            }
         }
+        Ok(flow)
     }
 
     /// Whether `t`'s struct tail is an unsized built-in (`str`, `[T]`, `dyn ..`, or `extern type`).

@@ -10,7 +10,7 @@
 
 #![forbid(unsafe_code)]
 
-use blaze_hash::HashMap;
+use blaze_hash::{FixedState, HashMap, Set, SetOpts};
 use blaze_own::{Alloc, Vec};
 
 use crate::body::{Arm, Expr, Lit, Pat};
@@ -22,12 +22,15 @@ use crate::machine::{Lower, Machine};
 #[cfg(feature = "regex")]
 use crate::regex_dfa::{RegexArm, RegexDfaErrorKind, RegexDfaLimits, check_regex_match};
 use crate::ty::{Cause, Ty, TyList, TyView, TypeCtx};
-use crate::world::{AdtKind, Def, World};
+use crate::world::{Adt, AdtKind, Def, Field, TypeAttrs, Variant, World};
 
 /// Maximum matrix recursion depth (Rule 18).
 const MAX_DEPTH: usize = 16;
 /// Maximum total matrix usefulness steps per `match` expression (Rule 18).
 const MAX_STEPS: usize = 4096;
+/// A single specialization may duplicate every wildcard row into every
+/// branch before the next DFS step. Bound total materialized cells too.
+const MAX_CELLS: usize = MAX_STEPS * MAX_DEPTH * MAX_DEPTH;
 /// Largest slice length enumerated during matrix specialization.
 const MAX_SLICE_LEN_CHECK: usize = 16;
 /// Maximum depth when checking whether a type is uninhabited (Rule 18).
@@ -137,8 +140,58 @@ type Matrix<'a> = Vec<Row<'a>, Alloc<'a>>;
 type Columns<'a> = Vec<Ty, Alloc<'a>>;
 type MatrixTask<'a> = (Matrix<'a>, Columns<'a>, usize, Option<Ty>);
 
+/// Index each constructor row once. The last bucket holds the defaults
+/// shared by all constructors, including structural union members.
+fn group_rows<'a>(
+    rows: &[Row<'a>],
+    count: usize,
+    alloc: Alloc<'a>,
+    variant: impl Fn(PatId) -> Option<usize>,
+) -> Result<Vec<Vec<usize, Alloc<'a>>, Alloc<'a>>, Stop> {
+    if count > MAX_STEPS {
+        return Err(CheckError::Limit(Limit::Steps).into());
+    }
+    let mut groups = Vec::with_capacity_in(count + 1, alloc);
+    for _ in 0..=count {
+        groups.push(Vec::new_in(alloc));
+    }
+    for (i, row) in rows.iter().enumerate() {
+        match row.first() {
+            Some(Cell::Wild) => groups[count].push(i),
+            Some(&Cell::Pat(p)) => {
+                if let Some(v) = variant(p).filter(|&v| v < count) {
+                    groups[v].push(i);
+                }
+            }
+            None => {}
+        }
+    }
+    Ok(groups)
+}
+
+fn match_variants<'w>(adt: Adt<'w>) -> Result<&'w [Variant], CheckError> {
+    match adt.kind {
+        AdtKind::Enum => Ok(adt.variants),
+        AdtKind::Struct => {
+            if adt.variants.len() != 1 {
+                return Err(CheckError::Malformed(crate::Malformed::List {
+                    column: "struct variants", start: 0, len: adt.variants.len() as u32,
+                }));
+            }
+            Ok(adt.variants)
+        }
+        AdtKind::Union => Ok(&[]),
+    }
+}
+
 /// Pending siblings own their buffers. Only completed tasks return storage here.
 struct MatrixScratch<'a> {
+    remaining_cells: usize,
+    // Sparse columns in the machine are in evaluation order. Index once per
+    // body, retaining the last resolution just like a reverse lookup.
+    defs: HashMap<PatId, Def, Alloc<'a>>,
+    generic_consts: Set<PatId, FixedState, Alloc<'a>>,
+    union_pats: HashMap<PatId, UnionPat, Alloc<'a>>,
     work: Vec<MatrixTask<'a>, Alloc<'a>>,
     matrices: Vec<Matrix<'a>, Alloc<'a>>,
     rows: Vec<Row<'a>, Alloc<'a>>,
@@ -150,6 +203,10 @@ struct MatrixScratch<'a> {
 impl<'a> MatrixScratch<'a> {
     fn new(alloc: Alloc<'a>) -> Self {
         Self {
+            remaining_cells: MAX_CELLS,
+            defs: HashMap::new_in(alloc),
+            generic_consts: Set::new(SetOpts { hasher: FixedState, alloc, capacity: None }),
+            union_pats: HashMap::new_in(alloc),
             work: Vec::new_in(alloc),
             matrices: Vec::new_in(alloc),
             rows: Vec::new_in(alloc),
@@ -159,6 +216,18 @@ impl<'a> MatrixScratch<'a> {
         }
     }
 
+    fn pat_ctor_def(&self, p: PatId) -> Option<(ItemKey, u32)> {
+        let &Def::Ctor { adt, variant, .. } = self.defs.get(&p)? else { return None };
+        Some((adt, variant))
+    }
+
+    // Outside a union a binding annotation is an equality check, not a discriminant.
+    fn is_catch_all(&self, p: PatId, pat: Pat) -> bool {
+        matches!(pat, Pat::Wild)
+            || matches!(pat, Pat::Bind { sub: None, .. })
+                && !matches!(self.union_pats.get(&p), Some(UnionPat::Variant(_)))
+    }
+
     fn recycle(&mut self, mut matrix: Matrix<'a>) {
         while let Some(row) = matrix.pop() {
             self.rows.push(row);
@@ -166,22 +235,30 @@ impl<'a> MatrixScratch<'a> {
         self.matrices.push(matrix);
     }
 
-    fn row(&mut self, len: usize, alloc: Alloc<'a>) -> Row<'a> {
+    fn charge(&mut self, len: usize) -> Result<(), Stop> {
+        self.remaining_cells = self.remaining_cells.checked_sub(len.max(1))
+            .ok_or(CheckError::Limit(Limit::Steps))?;
+        Ok(())
+    }
+
+    fn row(&mut self, len: usize, alloc: Alloc<'a>) -> Result<Row<'a>, Stop> {
+        self.charge(len)?;
         let mut row = self.rows.pop().unwrap_or_else(|| Vec::new_in(alloc));
         row.clear();
         row.reserve(len);
-        row
+        Ok(row)
     }
 
     fn matrix(&mut self, alloc: Alloc<'a>) -> Matrix<'a> {
         self.matrices.pop().unwrap_or_else(|| Vec::new_in(alloc))
     }
 
-    fn types(&mut self, len: usize, alloc: Alloc<'a>) -> Columns<'a> {
+    fn types(&mut self, len: usize, alloc: Alloc<'a>) -> Result<Columns<'a>, Stop> {
+        self.charge(len)?;
         let mut types = self.columns.pop().unwrap_or_else(|| Vec::new_in(alloc));
         types.clear();
         types.reserve(len);
-        types
+        Ok(types)
     }
 }
 
@@ -199,16 +276,31 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             return Ok(());
         }
 
+        let mut scratch = MatrixScratch::new(self.alloc);
+        for &(site, def) in self.defs.iter() {
+            if let At::Pat(p) = site {
+                scratch.defs.insert(p, def);
+            }
+        }
+        for &(site, _) in self.const_args.iter() {
+            if let At::Pat(p) = site {
+                scratch.generic_consts.insert(p);
+            }
+        }
+        for &(p, kind) in self.union_pats.iter() {
+            scratch.union_pats.insert(p, kind);
+        }
+        let mut errors = Set::new(SetOpts { hasher: FixedState, alloc: self.alloc, capacity: None });
+        let mut indexed = 0;
         let mut pending: Vec<PatId, Alloc<'a>> = Vec::new_in(self.alloc);
         for (match_expr, scrutinee, arms_list) in matches {
             // Skip if an error was already reported on this match expression or its scrutinee
             // (avoids cascading E0004 on type-broken code).
-            if self.diags.iter().any(|d| {
-                d.at == At::Expr(match_expr)
-                    || d.at == At::Expr(scrutinee)
-                    || d.code == DiagCode::NonExhaustiveMatch
-                        && d.at == At::Expr(match_expr)
-            }) {
+            for diag in &self.diags[indexed..] {
+                errors.insert(diag.at);
+            }
+            indexed = self.diags.len();
+            if errors.contains(&At::Expr(match_expr)) || errors.contains(&At::Expr(scrutinee)) {
                 continue;
             }
             let Some(&raw_ty) = self.expr_ty.get(scrutinee.ix()) else { continue };
@@ -224,11 +316,14 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             }
             let mut has_error_pat = false;
             for arm in arms {
-                if self.diags.iter().any(|d| d.at == At::Pat(arm.pat))
-                    || self.pat_contains_missing(arm.pat, &mut pending, |_: PatId| false)?
-                {
+                if errors.contains(&At::Pat(arm.pat)) {
                     has_error_pat = true;
                     break;
+                }
+                // ZIR's spare rest nodes are never reachable through an arm.
+                // A reachable hole must not disable the whole proof.
+                if self.pat_contains_missing(arm.pat, &mut pending, |_: PatId| false)? {
+                    return Err(CheckError::Malformed(crate::Malformed::Pat(arm.pat)).into());
                 }
             }
             if has_error_pat {
@@ -244,27 +339,19 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 continue;
             }
 
-            if self.trivially_covered(peeled, arms)? {
+            if self.trivially_covered(peeled, arms, &scratch)? {
                 continue;
             }
-            if let Some(uncovered) = self.matrix_has_uncovered(arms, scr_ty)? {
+            if let Some(uncovered) = self.matrix_has_uncovered(arms, scr_ty, &mut scratch)? {
                 self.diag(DiagCode::NonExhaustiveMatch, At::Expr(match_expr), About::expected(uncovered));
             }
         }
         Ok(())
     }
 
-    // Outside a union, a binding's type annotation is an equality check, not a
-    // discriminant (pat_rule). Union member bindings carry an explicit Variant.
-    fn is_catch_all(&self, p: PatId, pat: Pat) -> bool {
-        matches!(pat, Pat::Wild)
-            || matches!(pat, Pat::Bind { sub: None, .. })
-                && !matches!(self.union_pat_of(p), Some(UnionPat::Variant(_)))
-    }
-
     /// Sufficient proofs only. Partial coverage still uses the original DFS order
     /// and budget, including when the omitted variants might be uninhabited.
-    fn trivially_covered(&mut self, ty: Ty, arms: &[Arm]) -> Result<bool, Stop> {
+    fn trivially_covered(&mut self, ty: Ty, arms: &[Arm], scratch: &MatrixScratch<'a>) -> Result<bool, Stop> {
         let mut bools = [false; 2];
         for arm in arms {
             if arm.guard.is_some() {
@@ -276,7 +363,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             if matches!(pat, Pat::Range { .. } | Pat::Or { .. } | Pat::Ref { .. } | Pat::Bind { sub: Some(_), .. }) {
                 return Ok(false);
             }
-            if self.is_catch_all(arm.pat, pat) {
+            if scratch.is_catch_all(arm.pat, pat) {
                 return Ok(true);
             }
             if let Pat::Lit(Lit::Bool(b)) = pat {
@@ -289,7 +376,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         Ok(false)
     }
 
-    fn covers_all_variants(&self, key: ItemKey, variants: usize, norm: &[Row<'a>]) -> Result<bool, Stop> {
+    fn covers_all_variants(&self, key: ItemKey, variants: usize, norm: &[Row<'a>], scratch: &MatrixScratch<'a>) -> Result<bool, Stop> {
         if norm.len() < variants {
             return Ok(false);
         }
@@ -301,7 +388,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 Some(Cell::Wild) => return Ok(true),
                 None => continue,
             };
-            let Some((owner, variant)) = self.pat_ctor_def(pat) else { continue };
+            let Some((owner, variant)) = scratch.pat_ctor_def(pat) else { continue };
             if owner != key {
                 continue;
             }
@@ -309,14 +396,14 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 Pat::Path(_) => {}
                 Pat::TupleStruct { elems, .. } => {
                     for &p in self.body.pat_list(elems)? {
-                        if !self.is_catch_all(p, self.body.pat(p)?) {
+                        if !scratch.is_catch_all(p, self.body.pat(p)?) {
                             continue 'arm;
                         }
                     }
                 }
                 Pat::Struct { fields, .. } => {
                     for field in self.body.field_pat_list(fields)? {
-                        if !self.is_catch_all(field.pat, self.body.pat(field.pat)?) {
+                        if !scratch.is_catch_all(field.pat, self.body.pat(field.pat)?) {
                             continue 'arm;
                         }
                     }
@@ -654,6 +741,22 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         Some(answer)
     }
 
+    /// A future variant is always a possible inhabitant, even when today's
+    /// definition has no variants. Both matrix paths must record this dependency.
+    pub(super) fn open_enum(&mut self, key: ItemKey) -> Result<bool, Stop> {
+        Ok(self.reads.attrs(key)?.0 & TypeAttrs::NON_EXHAUSTIVE != 0
+            && !self.reads.same_crate(self.body.owner, key)?)
+    }
+
+    fn match_field_ty(&mut self, key: ItemKey, adt: Adt<'_>, args: TyList, field: &Field) -> Result<Ty, Stop> {
+        // An inaccessible field can only be omitted. Model it as one opaque
+        // possibility, preserving positional indices without leaking emptiness.
+        if adt.kind == AdtKind::Struct && !self.reads.member_visible(key, field.name)? {
+            return Ok(self.common.unit);
+        }
+        self.lower(adt.types, field.ty, Lower::Args(args), Cause::Body)
+    }
+
     /// Conservatively checks whether `ty` is proven uninhabited (`!`, 0-variant enum, or a
     /// tuple/record/struct/non-empty array with an uninhabited field — e.g. `Result<T, Infallible>`'s
     /// `Err` payload).
@@ -719,22 +822,18 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     }
                     TyView::Adt(k, args) => {
                         if let Some(adt) = self.reads.adt(k)? {
-                            let cases = match adt.kind {
-                                AdtKind::Enum => adt.variants,
-                                AdtKind::Struct => &adt.variants[..adt.variants.len().min(1)],
-                                AdtKind::Union => &[],
-                            };
+                            let cases = match_variants(adt)?;
                             // A unit variant proves inhabitation without reading any payloads.
-                            if (cases.is_empty() && !matches!(adt.kind, AdtKind::Enum))
-                                || cases.iter().any(|v| v.fields.range().is_empty())
+                            if (adt.kind == AdtKind::Enum && self.open_enum(k)?)
+                                || adt.kind == AdtKind::Union
+                                || cases.iter().any(|v| v.fields.len == 0)
                             {
                                 variants.push(fields.len());
                             } else {
                                 for v in cases.iter().rev() {
                                     variants.push(fields.len());
-                                    for fi in v.fields.range().rev() {
-                                        let Some(f) = adt.fields.get(fi) else { break };
-                                        fields.push(self.lower(adt.types, f.ty, Lower::Args(args), Cause::Body)?);
+                                    for f in adt.checked_fields(v)?.iter().rev() {
+                                        fields.push(self.match_field_ty(k, adt, args, f)?);
                                     }
                                 }
                             }
@@ -813,27 +912,6 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         Ok(false)
     }
 
-    /// Resolves a `PatId` to its recorded `Def::Ctor { adt, variant }` if it is a constructor.
-    fn pat_ctor_def(&self, p: PatId) -> Option<(ItemKey, u32)> {
-        self.defs.iter().rev().find(|&&(at, _)| at == At::Pat(p)).and_then(|&(_, d)| match d {
-            Def::Ctor { adt, variant, .. } => Some((adt, variant)),
-            Def::Fn(_)
-            | Def::Const(_)
-            | Def::Static(_, _)
-            | Def::Adt(_)
-            | Def::Trait(_)
-            | Def::TyParam(_)
-            | Def::Prim(_)
-            | Def::SelfTy
-            | Def::Alias(_) => None,
-        })
-    }
-
-    /// Resolves a `PatId` to its recorded structural union pattern classification, if any.
-    fn union_pat_of(&self, p: PatId) -> Option<UnionPat> {
-        self.union_pats.iter().rev().find(|&&(q, _)| q == p).map(|&(_, kind)| kind)
-    }
-
     /// Expands column 0 of `rows` by peeling `Pat::Ref`, `Pat::Bind { sub: Some(..) }`, and
     /// flattening `Pat::Or { alts }`, converting unguarded `Pat::Wild` / `Pat::Bind { sub: None }`
     /// into `Cell::Wild`.
@@ -857,10 +935,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 let head = match cell {
                     Cell::Wild => Cell::Wild,
                     Cell::Pat(pid) => match self.body.pat(pid)? {
-                        pat if self.is_catch_all(pid, pat) => Cell::Wild,
+                        pat if scratch.is_catch_all(pid, pat) => Cell::Wild,
                         Pat::Range { lo: None, hi: None, .. } => Cell::Wild,
                         Pat::Bind { sub: Some(inner), .. }
-                            if self.union_pat_of(pid).is_none() =>
+                            if scratch.union_pats.get(&pid).is_none() =>
                         {
                             scratch.expand.push(Cell::Pat(inner));
                             continue;
@@ -870,7 +948,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             continue;
                         }
                         Pat::Or { alts } => {
-                            for &a in self.body.pat_list(alts)?.iter().rev() {
+                            let alternatives = self.body.pat_list(alts)?;
+                            if alternatives.len() + scratch.expand.len() > 256 - expand_steps {
+                                return Err(CheckError::Limit(Limit::Steps).into());
+                            }
+                            for &a in alternatives.iter().rev() {
                                 scratch.expand.push(Cell::Pat(a));
                             }
                             continue;
@@ -896,7 +978,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     out.push(row);
                     break;
                 }
-                let mut copy = scratch.row(row.len(), self.alloc);
+                let mut copy = scratch.row(row.len(), self.alloc)?;
                 copy.extend_from_slice(&row);
                 out.push(copy);
             }
@@ -910,17 +992,20 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// structural union scrutinee, `witness_ty` is the exact first missing union member; otherwise
     /// it is the scrutinee type.
     /// Uses an explicit iterative DFS worklist (zero direct recursion per Rule 18).
-    fn matrix_has_uncovered(&mut self, arms: &[Arm], root_ty: Ty) -> Result<Option<Ty>, Stop> {
-        let mut scratch = MatrixScratch::new(self.alloc);
-        let mut rows: Matrix<'a> = Vec::with_capacity_in(arms.len(), self.alloc);
+    fn matrix_has_uncovered(&mut self, arms: &[Arm], root_ty: Ty, scratch: &mut MatrixScratch<'a>) -> Result<Option<Ty>, Stop> {
+        // A witness ends the previous search before its siblings are popped.
+        scratch.work.clear();
+        scratch.remaining_cells = MAX_CELLS;
+        scratch.inhabitation.roots.clear();
+        let mut rows = scratch.matrix(self.alloc);
         for arm in arms {
             if arm.guard.is_none() {
-                let mut row: Row<'a> = Vec::with_capacity_in(1, self.alloc);
+                let mut row = scratch.row(1, self.alloc)?;
                 row.push(Cell::Pat(arm.pat));
                 rows.push(row);
             }
         }
-        let mut types: Columns<'a> = Vec::with_capacity_in(1, self.alloc);
+        let mut types = scratch.types(1, self.alloc)?;
         types.push(root_ty);
         scratch.work.push((rows, types, 0, None));
 
@@ -967,11 +1052,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 continue;
             }
 
-            let norm = self.normalize_col0(rows, &mut scratch)?;
+            let norm = self.normalize_col0(rows, scratch)?;
             // Reference, @ and or-patterns can expose a catch-all only after expansion.
             let covered = col_tys.len() == 1 && norm.iter().any(|row| row.first() == Some(&Cell::Wild));
             if !covered {
-                self.specialize(&norm, &col_tys, depth, witness, &mut scratch)?;
+                self.specialize(&norm, &col_tys, depth, witness, scratch)?;
             }
             scratch.recycle(norm);
             scratch.columns.push(col_tys);
@@ -990,9 +1075,21 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let ty0 = self.peel_refs_resolved(col_tys[0]);
         let rest_tys = &col_tys[1..];
 
+        // An unconstrained column has the same continuation for every
+        // constructor. Splitting here doubles work per ignored boolean and
+        // can exhaust the entire budget before reaching the tested suffix.
+        if norm.iter().all(|r| r.first() == Some(&Cell::Wild)) {
+            if !self.is_uninhabited(ty0, &mut scratch.inhabitation)? {
+                self.push_wildcards_only_col0(norm, rest_tys, depth, witness, scratch)?;
+            }
+            return Ok(());
+        }
         let view = self.view(ty0);
         match view {
-            TyView::Error | TyView::Infer(_) | TyView::Never => {}
+            TyView::Never => {}
+            TyView::Error | TyView::Infer(_) => {
+                self.push_wildcards_only_col0(norm, rest_tys, depth, witness, scratch)?;
+            }
 
             TyView::Union(members) => {
                 self.push_union_col0(norm, members, rest_tys, depth, witness, scratch)?;
@@ -1009,17 +1106,17 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 let pat = self.body.pat(p)?;
                                 matches!(pat, Pat::Lit(Lit::Bool(b)) if b == want)
                                     || (matches!(pat, Pat::Path(_))
-                                        && self.const_rank(p, boolean)? == Some(u128::from(want)))
+                                        && self.const_rank(p, boolean, scratch)? == Some(u128::from(want)))
                             }
                             None => false,
                         };
                         if matched {
-                            let mut nr = scratch.row(rest_tys.len(), self.alloc);
+                            let mut nr = scratch.row(rest_tys.len(), self.alloc)?;
                             nr.extend_from_slice(r.get(1..).unwrap_or(&[]));
                             sub_bool.push(nr);
                         }
                     }
-                    let mut next_tys = scratch.types(rest_tys.len(), self.alloc);
+                    let mut next_tys = scratch.types(rest_tys.len(), self.alloc)?;
                     next_tys.extend_from_slice(rest_tys);
                     scratch.work.push((sub_bool, next_tys, depth + 1, witness));
                 }
@@ -1027,7 +1124,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
             TyView::Tuple(elems) => {
                 let arity = usize::try_from(self.ty.list_len(elems)).unwrap_or(0);
-                let mut next_tys_tup = scratch.types(arity + rest_tys.len(), self.alloc);
+                let mut next_tys_tup = scratch.types(arity + rest_tys.len(), self.alloc)?;
                 for i in 0..arity {
                     next_tys_tup.push(self.ty.list_get(elems, i as u32));
                 }
@@ -1035,7 +1132,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
                 let mut sub_tup = scratch.matrix(self.alloc);
                 for r in norm {
-                    let mut nr_tup = scratch.row(arity + rest_tys.len(), self.alloc);
+                    let mut nr_tup = scratch.row(arity + rest_tys.len(), self.alloc)?;
                     match r.first().copied() {
                         Some(Cell::Wild) => {
                             for _ in 0..arity {
@@ -1077,7 +1174,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             TyView::Record(_, _) => {
                 let mut fields: Vec<(Name, Ty), Alloc<'a>> = Vec::with_capacity_in(8, self.alloc);
                 let Some(flat) = self.flatten_record(ty0, &mut fields) else {
-                    self.push_wildcards_only_col0(norm, rest_tys, depth, witness, scratch);
+                    self.push_wildcards_only_col0(norm, rest_tys, depth, witness, scratch)?;
                     return Ok(());
                 };
                 if let Some(tail_ty) = flat.tail {
@@ -1086,7 +1183,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     }
                 }
                 let arity = fields.len();
-                let mut next_tys_rec = scratch.types(arity + rest_tys.len(), self.alloc);
+                let mut next_tys_rec = scratch.types(arity + rest_tys.len(), self.alloc)?;
                 let mut positions = blaze_hash::HashMap::new_in(self.alloc);
                 for (pos, &(name, fty)) in fields.iter().enumerate() {
                     positions.insert(name, pos);
@@ -1096,7 +1193,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
                 let mut sub_rec = scratch.matrix(self.alloc);
                 for r in norm {
-                    let mut nr_rec = scratch.row(arity + rest_tys.len(), self.alloc);
+                    let mut nr_rec = scratch.row(arity + rest_tys.len(), self.alloc)?;
                     match r.first().copied() {
                         Some(Cell::Wild) => {
                             for _ in 0..arity {
@@ -1158,11 +1255,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 self.push_open_domain_col0(norm, Some(Domain::CHAR), rest_tys, depth, witness, scratch)?;
             }
             TyView::Float(_) => {
-                self.push_wildcards_only_col0(norm, rest_tys, depth, witness, scratch);
+                self.push_wildcards_only_col0(norm, rest_tys, depth, witness, scratch)?;
             }
             #[cfg(not(feature = "regex"))]
             TyView::Str => {
-                self.push_wildcards_only_col0(norm, rest_tys, depth, witness, scratch);
+                self.push_wildcards_only_col0(norm, rest_tys, depth, witness, scratch)?;
             }
             #[cfg(feature = "regex")]
             TyView::Str => {
@@ -1206,16 +1303,16 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             None => false,
                         };
                         if is_universal {
-                            let mut nr = scratch.row(rest_tys.len(), self.alloc);
+                            let mut nr = scratch.row(rest_tys.len(), self.alloc)?;
                             nr.extend_from_slice(r.get(1..).unwrap_or(&[]));
                             sub.push(nr);
                         }
                     }
-                    let mut next_tys = scratch.types(rest_tys.len(), self.alloc);
+                    let mut next_tys = scratch.types(rest_tys.len(), self.alloc)?;
                     next_tys.extend_from_slice(rest_tys);
                     scratch.work.push((sub, next_tys, depth + 1, witness));
                 } else {
-                    self.push_wildcards_only_col0(norm, rest_tys, depth, witness, scratch);
+                    self.push_wildcards_only_col0(norm, rest_tys, depth, witness, scratch)?;
                 }
             }
             TyView::Slice(elem_ty) | TyView::Array(elem_ty, _) => {
@@ -1243,11 +1340,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 // longest prefix and suffix (possibly from different arms) are disjoint.
                 let (lower, upper) = if let TyView::Array(_, length) = view {
                     if !has_slice {
-                        self.push_wildcards_only_col0(norm, rest_tys, depth, witness, scratch);
+                        self.push_wildcards_only_col0(norm, rest_tys, depth, witness, scratch)?;
                         return Ok(());
                     }
                     let Some(n) = self.len_of(length) else {
-                        self.push_wildcards_only_col0(norm, rest_tys, depth, witness, scratch);
+                        self.push_wildcards_only_col0(norm, rest_tys, depth, witness, scratch)?;
                         return Ok(());
                     };
                     if n > 0 && self.is_uninhabited(elem_ty, &mut scratch.inhabitation)? {
@@ -1264,7 +1361,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     return Err(CheckError::Limit(Limit::Steps).into());
                 }
                 for len in (lower..=upper).rev() {
-                    let mut sub_tys = scratch.types(len + rest_tys.len(), self.alloc);
+                    let mut sub_tys = scratch.types(len + rest_tys.len(), self.alloc)?;
                     for _ in 0..len {
                         sub_tys.push(elem_ty);
                     }
@@ -1275,7 +1372,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         let tail = r.get(1..).unwrap_or(&[]);
                         match r.first().copied() {
                             Some(Cell::Wild) => {
-                                let mut nr = scratch.row(len + tail.len(), self.alloc);
+                                let mut nr = scratch.row(len + tail.len(), self.alloc)?;
                                 for _ in 0..len {
                                     nr.push(Cell::Wild);
                                 }
@@ -1286,7 +1383,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 Pat::Slice { elems, rest: None } => {
                                     let list = self.body.pat_list(elems)?;
                                     if list.len() == len {
-                                        let mut nr = scratch.row(len + tail.len(), self.alloc);
+                                        let mut nr = scratch.row(len + tail.len(), self.alloc)?;
                                         for &ep in list {
                                             nr.push(Cell::Pat(ep));
                                         }
@@ -1303,7 +1400,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                         let prefix = &list[..rpos_u];
                                         let suffix = &list[rpos_u + 1..];
                                         let gap = len.saturating_sub(prefix.len() + suffix.len());
-                                        let mut nr = scratch.row(len + tail.len(), self.alloc);
+                                        let mut nr = scratch.row(len + tail.len(), self.alloc)?;
                                         for &ep in prefix {
                                             nr.push(Cell::Pat(ep));
                                         }
@@ -1353,7 +1450,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             | TyView::ExProj { .. }
             | TyView::ExAuto(_)
             | TyView::Foreign(_) => {
-                self.push_wildcards_only_col0(norm, rest_tys, depth, witness, scratch);
+                self.push_wildcards_only_col0(norm, rest_tys, depth, witness, scratch)?;
             }
         }
         Ok(())
@@ -1369,36 +1466,36 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         scratch: &mut MatrixScratch<'a>,
     ) -> Result<(), Stop> {
         let count = self.ty.list_len(members);
+        let groups = group_rows(norm, count as usize, self.alloc, |p| {
+            match scratch.union_pats.get(&p) {
+                Some(UnionPat::Variant(v)) => Some(*v as usize),
+                Some(UnionPat::Residual) | None => None,
+            }
+        })?;
         for vi in (0..count).rev() {
             let member_ty = self.ty.list_get(members, vi);
             if self.is_uninhabited(member_ty, &mut scratch.inhabitation)? {
                 continue;
             }
-            let mut next_tys = scratch.types(1 + rest_tys.len(), self.alloc);
+            let mut next_tys = scratch.types(1 + rest_tys.len(), self.alloc)?;
             next_tys.push(member_ty);
             next_tys.extend_from_slice(rest_tys);
 
             let mut sub = scratch.matrix(self.alloc);
-            for r in norm {
+            for &i in groups[vi as usize].iter().chain(groups[count as usize].iter()) {
+                let r = &norm[i];
                 let payload_cell = match r.first().copied() {
                     Some(Cell::Wild) => Cell::Wild,
-                    Some(Cell::Pat(p)) => match self.union_pat_of(p) {
-                        Some(UnionPat::Variant(v)) if v == vi => {
-                            if let Pat::Bind { sub: Some(inner), .. } = self.body.pat(p)? {
-                                Cell::Pat(inner)
-                            } else {
-                                Cell::Wild
-                            }
-                        }
-                        Some(UnionPat::Residual) => {
-                            let Pat::Bind { sub: None, .. } = self.body.pat(p)? else { continue };
+                    Some(Cell::Pat(p)) => {
+                        if let Pat::Bind { sub: Some(inner), .. } = self.body.pat(p)? {
+                            Cell::Pat(inner)
+                        } else {
                             Cell::Wild
                         }
-                        Some(UnionPat::Variant(_)) | None => continue,
                     },
                     None => continue,
                 };
-                let mut nr = scratch.row(1 + rest_tys.len(), self.alloc);
+                let mut nr = scratch.row(1 + rest_tys.len(), self.alloc)?;
                 nr.push(payload_cell);
                 nr.extend_from_slice(r.get(1..).unwrap_or(&[]));
                 sub.push(nr);
@@ -1409,13 +1506,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         Ok(())
     }
 
-    fn const_rank(&mut self, p: PatId, domain: Domain) -> Result<Option<u128>, Stop> {
-        let at = At::Pat(p);
-        let Some(&(_, Def::Const(key))) = self.defs.iter().rev().find(|&&(site, _)| site == at) else {
+    fn const_rank(&mut self, p: PatId, domain: Domain, scratch: &MatrixScratch<'a>) -> Result<Option<u128>, Stop> {
+        let Some(&Def::Const(key)) = scratch.defs.get(&p) else {
             return Ok(None);
         };
         // const_value is keyed by item alone. It cannot evaluate a generic instance.
-        if self.const_args.iter().any(|&(site, _)| site == at) {
+        if scratch.generic_consts.contains(&p) {
             return Ok(None);
         }
         Ok(self.reads.const_value(key)?.and_then(|bits| domain.rank(bits)))
@@ -1443,12 +1539,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 match self.body.pat(p)? {
                     Pat::Range { lo, hi, inclusive } => {
                         let start = match lo {
-                            Some(id) => self.const_rank(id, domain)?,
+                            Some(id) => self.const_rank(id, domain, scratch)?,
                             None => Some(0),
                         };
                         let end = match hi {
-                            Some(id) if !inclusive => self.const_rank(id, domain)?.and_then(|n| n.checked_sub(1)),
-                            Some(id) => self.const_rank(id, domain)?,
+                            Some(id) if !inclusive => self.const_rank(id, domain, scratch)?.and_then(|n| n.checked_sub(1)),
+                            Some(id) => self.const_rank(id, domain, scratch)?,
                             None => Some(domain.last),
                         };
                         if let (Some(a), Some(b)) = (start, end) {
@@ -1458,7 +1554,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         }
                     }
                     Pat::Path(_) => {
-                        if let Some(n) = self.const_rank(p, domain)? {
+                        if let Some(n) = self.const_rank(p, domain, scratch)? {
                             intervals.push((n, n));
                         }
                     }
@@ -1473,7 +1569,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 return Ok(());
             }
         }
-        self.push_wildcards_only_col0(norm, rest_tys, depth, witness, scratch);
+        self.push_wildcards_only_col0(norm, rest_tys, depth, witness, scratch)?;
         Ok(())
     }
 
@@ -1484,18 +1580,19 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         depth: usize,
         witness: Option<Ty>,
         scratch: &mut MatrixScratch<'a>,
-    ) {
+    ) -> Result<(), Stop> {
         let mut sub = scratch.matrix(self.alloc);
         for r in norm {
             if matches!(r.first(), Some(Cell::Wild)) {
-                let mut nr = scratch.row(rest_tys.len(), self.alloc);
+                let mut nr = scratch.row(rest_tys.len(), self.alloc)?;
                 nr.extend_from_slice(r.get(1..).unwrap_or(&[]));
                 sub.push(nr);
             }
         }
-        let mut next_tys = scratch.types(rest_tys.len(), self.alloc);
+        let mut next_tys = scratch.types(rest_tys.len(), self.alloc)?;
         next_tys.extend_from_slice(rest_tys);
         scratch.work.push((sub, next_tys, depth + 1, witness));
+        Ok(())
     }
 
     fn push_positional_subpats(
@@ -1543,7 +1640,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         scratch: &mut MatrixScratch<'a>,
     ) -> Result<(), Stop> {
         let Some(adt) = self.reads.adt(adt_key)? else {
-            self.push_wildcards_only_col0(norm, rest_tys, depth, witness, scratch);
+            self.push_wildcards_only_col0(norm, rest_tys, depth, witness, scratch)?;
             return Ok(());
         };
         if adt.kind == AdtKind::Union {
@@ -1556,7 +1653,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         let Pat::Struct { fields, .. } = self.body.pat(p)? else { continue };
                         let mut all = true;
                         for field in self.body.field_pat_list(fields)? {
-                            if !self.is_catch_all(field.pat, self.body.pat(field.pat)?) {
+                            if !scratch.is_catch_all(field.pat, self.body.pat(field.pat)?) {
                                 all = false;
                                 break;
                             }
@@ -1566,30 +1663,43 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     None => false,
                 };
                 if ok {
-                    let mut nr = scratch.row(rest_tys.len(), self.alloc);
+                    let mut nr = scratch.row(rest_tys.len(), self.alloc)?;
                     nr.extend_from_slice(r.get(1..).unwrap_or(&[]));
                     sub.push(nr);
                 }
             }
-            let mut next_tys = scratch.types(rest_tys.len(), self.alloc);
+            let mut next_tys = scratch.types(rest_tys.len(), self.alloc)?;
             next_tys.extend_from_slice(rest_tys);
             scratch.work.push((sub, next_tys, depth + 1, witness));
             return Ok(());
         }
 
         let is_enum = adt.kind == AdtKind::Enum;
-        let count = if is_enum { adt.variants.len() } else { 1 };
-        if is_enum && depth == 0 && self.covers_all_variants(adt_key, count, norm)? {
+        let cases = match_variants(adt)?;
+        let count = cases.len();
+        if is_enum && self.open_enum(adt_key)? {
+            // Only default rows cover a future variant. If their tails cover
+            // every remaining column they already cover all known variants too.
+            self.push_wildcards_only_col0(norm, rest_tys, depth, witness, scratch)?;
             return Ok(());
         }
-        'variant: for vi in (0..count).rev() {
-            let variant = u32::try_from(vi).unwrap_or(u32::MAX);
-            let range = adt.variants.get(vi).map_or(0..0, |v| v.fields.range());
-            let start = range.start;
-            let mut next_tys = scratch.types(range.len() + rest_tys.len(), self.alloc);
-            for fi in range {
-                let Some(f) = adt.fields.get(fi) else { break };
-                let ft = self.lower(adt.types, f.ty, Lower::Args(adt_args), Cause::Body)?;
+        if is_enum && depth == 0 && self.covers_all_variants(adt_key, count, norm, scratch)? {
+            return Ok(());
+        }
+        let groups = group_rows(norm, count, self.alloc, |p| {
+            if is_enum {
+                let (owner, v) = scratch.pat_ctor_def(p)?;
+                (owner == adt_key).then_some(v as usize)
+            } else {
+                Some(0)
+            }
+        })?;
+        'variant: for (vi, case) in cases.iter().enumerate().rev() {
+            let variant = vi as u32;
+            let declared = adt.checked_fields(case)?;
+            let mut next_tys = scratch.types(declared.len() + rest_tys.len(), self.alloc)?;
+            for f in declared {
+                let ft = self.match_field_ty(adt_key, adt, adt_args, f)?;
                 if self.is_uninhabited(ft, &mut scratch.inhabitation)? {
                     scratch.columns.push(next_tys);
                     continue 'variant;
@@ -1599,21 +1709,21 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             let arity = next_tys.len();
             next_tys.extend_from_slice(rest_tys);
             let mut sub = scratch.matrix(self.alloc);
-            for r in norm {
+            for &i in groups[vi].iter().chain(groups[count].iter()) {
+                let r = &norm[i];
                 let Some((&cell, tail)) = r.split_first() else { continue };
                 if let Cell::Pat(p) = cell {
                     // A constant of the ADT is not its constructor.
-                    if (is_enum || matches!(self.body.pat(p)?, Pat::Path(_)))
-                        && self.pat_ctor_def(p) != Some((adt_key, variant))
+                    if !is_enum && matches!(self.body.pat(p)?, Pat::Path(_))
+                        && scratch.pat_ctor_def(p) != Some((adt_key, variant))
                     {
                         continue;
                     }
                 }
-                let mut nr = scratch.row(next_tys.len(), self.alloc);
+                let mut nr = scratch.row(next_tys.len(), self.alloc)?;
                 match cell {
                     Cell::Wild => nr.resize(arity, Cell::Wild),
                     Cell::Pat(p) => {
-                        let declared = adt.fields.get(start..start + arity).unwrap_or(&[]);
                         if !self.push_ctor_subpats(p, adt_key, variant, declared, arity, &mut nr)? {
                             scratch.rows.push(nr);
                             continue;
@@ -1796,6 +1906,37 @@ mod tests {
     }
 
     #[test]
+    fn missing_struct_variant_is_not_a_unit_constructor() {
+        let adt = Adt { kind: super::AdtKind::Struct, generics: 0, variants: &[], fields: &[], types: PTys::EMPTY };
+        assert!(matches!(super::match_variants(adt), Err(CheckError::Malformed(crate::Malformed::List { .. }))));
+        let empty = Adt { kind: super::AdtKind::Enum, ..adt };
+        assert!(super::match_variants(empty).unwrap().is_empty());
+    }
+
+    #[test]
+    fn branch_expansion_charges_rows_and_types_before_allocating() {
+        let alloc = heap().alloc();
+        let mut scratch = super::MatrixScratch::new(alloc);
+        scratch.remaining_cells = 3;
+        assert!(scratch.types(2, alloc).is_ok());
+        assert!(scratch.row(0, alloc).is_ok());
+        assert!(matches!(scratch.row(1, alloc), Err(super::Stop::Error(CheckError::Limit(Limit::Steps)))));
+        assert!(matches!(scratch.types(0, alloc), Err(super::Stop::Error(CheckError::Limit(Limit::Steps)))));
+    }
+
+    #[test]
+    fn reachable_missing_pattern_never_suppresses_exhaustiveness() {
+        let mut fx = Fx::new();
+        let ty = fx.ty(PNode::Bool);
+        let mut b = Bb::new();
+        let pat = b.wild();
+        assert_eq!(
+            check_match(fx, ty, b, &[pat], &[(pat, Pat::Missing)]),
+            Err(CheckError::Malformed(crate::Malformed::Pat(pat))),
+        );
+    }
+
+    #[test]
     fn incomplete_matrix_walks_never_prove_coverage() {
         let mut fx = Fx::new();
         let mut ty = fx.ty(PNode::Bool);
@@ -1808,18 +1949,32 @@ mod tests {
         let limit = Err(CheckError::Limit(Limit::Steps));
         assert_eq!(check_match(fx, ty, b, &[pat], &[]), limit);
 
-        // Thirteen boolean columns expand to more than 4096 branches
-        // before the depth cap. Both alternatives cover the last column.
-        let mut fx = Fx::new();
-        let boolean = fx.ty(PNode::Bool);
-        let ty = fx.tuple(&[boolean; 13]);
-        let mut b = Bb::new();
-        let pats = [false, true].map(|value| {
-            let mut fields: Vec<_> = (0..12).map(|_| b.wild()).collect();
-            fields.push(b.lit_pat(Lit::Bool(value)));
-            b.tuple_pat(&fields)
-        });
-        assert_eq!(check_match(fx, ty, b, &pats, &[]), limit);
+        // Explicit alternatives reach the step cap before the depth cap.
+        // The same tuple with wildcard columns only branches on its suffix.
+        for split in [false, true] {
+            let mut fx = Fx::new();
+            let boolean = fx.ty(PNode::Bool);
+            let ty = fx.tuple(&[boolean; 13]);
+            let mut b = Bb::new();
+            let pats = [false, true].map(|value| {
+                let mut fields: Vec<_> = (0..12).map(|_| {
+                    if split {
+                        let alts = [b.lit_pat(Lit::Bool(false)), b.lit_pat(Lit::Bool(true))];
+                        b.or_pat(&alts)
+                    } else {
+                        b.wild()
+                    }
+                }).collect();
+                fields.push(b.lit_pat(Lit::Bool(value)));
+                b.tuple_pat(&fields)
+            });
+            let result = check_match(fx, ty, b, &pats, &[]);
+            if split {
+                assert_eq!(result, limit);
+            } else {
+                assert!(result.unwrap().is_empty());
+            }
+        }
 
         let mut fx = Fx::new();
         let ty = fx.ty(PNode::Bool);

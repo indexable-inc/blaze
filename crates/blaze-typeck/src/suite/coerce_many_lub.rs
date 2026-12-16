@@ -26,6 +26,44 @@ struct World {
     owner: ItemKey,
 }
 
+/// A bare break has no expression on which to record a union injection.
+#[test]
+fn a_forced_unit_blocks_partial_union_injection() {
+    let mut fx = Fx::new();
+    let unit = fx.unit();
+    let flag = fx.ty(PNode::Bool);
+    let members = fx.list(&[unit, flag]);
+    let union = fx.ty(PNode::Union(members));
+    let owner = fx.func("main", 0, &[union], unit, Vec::new());
+    fx.finish();
+    for bare in [false, true] {
+        let mut b = Bb::new();
+        let x = b.param("x");
+        let value = b.local(x);
+        let lp = b.loop_with_cost(value, crate::body::LoopCost::Bounded);
+        let mut stmts = Vec::new();
+        for implicit in [bare, false] {
+            let cond = b.bool();
+            let value = if implicit { None } else { Some(b.tuple(&[])) };
+            let then = b.e(Expr::Break { value, target: lp });
+            let branch = b.e(Expr::If { cond, then, else_: None });
+            stmts.push(b.semi(branch));
+        }
+        let last = b.e(Expr::Break { value: Some(value), target: lp });
+        stmts.push(b.semi(last));
+        let body = b.block(&stmts, None);
+        b.exprs[lp.ix()] = Expr::Loop { body };
+        let stmt = b.semi(lp);
+        let root = b.block(&[stmt], None);
+        let c = check_body(&fx, &b, owner, root, Plant::None, InferPlant::None);
+        if bare {
+            assert!(c.diags.iter().any(|d| d.code == DiagCode::IncompatibleArms), "{:?}", c.diags);
+        } else {
+            assert!(c.diags.is_empty(), "{:?}", c.diags);
+        }
+    }
+}
+
 fn world() -> World {
     let mut fx = Fx::new();
     let sized = fx.tr("Sized", 1, Vec::new(), &[]);

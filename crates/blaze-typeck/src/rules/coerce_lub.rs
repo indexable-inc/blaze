@@ -93,6 +93,11 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
     /// The fn-item case of the lub of `merged` (the site's type so far) and `ty` (source `e`'s
     /// type) at site `site`; the module doc says the order.
     pub(crate) fn fn_lub(&mut self, site: u32, e: ExprId, merged: Ty, ty: Ty) -> Result<FnLub, Stop> {
+        // Repeated uses of the same closure keep its type even when it captures.
+        // Avoid a body-sized capture walk per arm before discovering that identity.
+        if merged == ty && matches!(self.view(merged), TyView::Closure(..) | TyView::FnDef(..)) {
+            return Ok(FnLub::Merged(merged));
+        }
         let Some(a) = self.fn_side(merged)? else { return Ok(FnLub::NotFns) };
         let Some(b) = self.fn_side(ty)? else { return Ok(FnLub::NotFns) };
         if self.commit_if(|m| Ok::<_, Stop>(if m.unify(merged, ty)? { Some(()) } else { None }))?.is_some() {
@@ -141,17 +146,13 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
 
     /// `t` as a side of the lub: a fn item, or a closure that captures nothing; else `None`.
     fn fn_side(&mut self, t: Ty) -> Result<Option<Side>, Stop> {
-        match self.view(t) {
-            TyView::FnDef(k, args) => Ok(Some(Side::Item(k, args))),
-            TyView::Closure(c, sig) => {
-                let TyView::FnPtr(l, _) = self.view(sig) else { return Ok(None) };
-                if !self.captures_nothing(c)? {
-                    return Ok(None);
-                }
-                Ok(Some(Side::Closure(l)))
-            }
-            _ => Ok(None),
+        let head = self.view(t);
+        if let TyView::FnDef(k, args) = head {
+            return Ok(Some(Side::Item(k, args)));
         }
+        let TyView::Closure(c, sig) = head else { return Ok(None) };
+        let TyView::FnPtr(l, _) = self.view(sig) else { return Ok(None) };
+        Ok(self.can_reify_closure(c)?.then_some(Side::Closure(l)))
     }
 
     /// The fn pointer `side` (of type `t`) reifies to beside `other`: a fn item by the one rule
@@ -223,9 +224,10 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
         let AdjustKind::Deref { overloaded: None } = k0 else { return Ok(Earlier::Other) };
         let AdjustKind::Borrow { mutbl, raw: false, .. } = k1 else { return Ok(Earlier::Other) };
         let own = self.ty.shallow_resolve(self.expr_ty[src.ix()]);
-        Ok(match self.view(own) {
-            TyView::Ref(m, _) if m == mutbl => Earlier::Reborrow(r0, r1),
-            _ => Earlier::Other,
+        Ok(if matches!(self.view(own), TyView::Ref(m, _) if m == mutbl) {
+            Earlier::Reborrow(r0, r1)
+        } else {
+            Earlier::Other
         })
     }
 
@@ -244,9 +246,12 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
         let reborrow_on = true;
         let mut first = None;
         let mut reborrows = false;
-        let mut cur = self.coerce_many[site as usize].first_source;
+        let cm = self.coerce_many[site as usize];
+        let mut cur = cm.first_source;
+        let mut expressions = 0;
         while cur != u32::MAX {
             let (src, next) = self.coerce_sources[cur as usize];
+            expressions += 1;
             match self.earlier_adjust(src)? {
                 Earlier::Plain => {}
                 Earlier::Reborrow(..) if reborrow_on => reborrows = true,
@@ -256,6 +261,12 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
                 first = Some(src);
             }
             cur = next;
+        }
+        // A bare break/return contributes a forced unit but has no value expression
+        // to adjust. Never widen only the explicit sources (e.g. () to () | bool).
+        // Diverging sources are absent from both counts.
+        if expressions != cm.pushed {
+            return Ok(None);
         }
         let Some(first) = first else { return Ok(None) };
         if self.is_err(merged) || self.is_never(merged) || self.is_ty_var(merged) || self.is_ty_var(ty) {

@@ -589,6 +589,16 @@ pub struct Adt<'w> {
     pub types: PTys<'w>,
 }
 
+impl<'w> Adt<'w> {
+    /// A corrupt declaration must never appear to describe an empty constructor.
+    pub(crate) fn checked_fields(self, v: &Variant) -> Result<&'w [Field], CheckError> {
+        let List { start, len } = v.fields;
+        let malformed = CheckError::Malformed(Malformed::List { column: "variant fields", start, len });
+        let end = start.checked_add(len).ok_or(malformed)?;
+        self.fields.get(start as usize..end as usize).ok_or(malformed)
+    }
+}
+
 /// Variant names of an enum's [`AdtHeader`], borrowed either from declaration-only names or
 /// from full [`Variant`] rows.
 #[derive(Clone, Copy, Debug)]
@@ -1467,6 +1477,13 @@ pub trait World {
         false
     }
     fn attrs(&self, seal: Seal, item: ItemKey) -> Fetch<TypeAttrs>;
+    /// Whether enum variant keys have their own `Attrs` records, including unit and
+    /// braced variants. This is a property of the world's schema, fixed across all
+    /// snapshots sharing a cache. Worlds supporting variant attributes must return
+    /// true even for unannotated variants so adding an attribute invalidates reads.
+    fn supports_variant_attrs(&self) -> bool {
+        false
+    }
     /// The definition of trait `trait_` (`None`: not a trait).
     fn trait_def(&self, seal: Seal, trait_: ItemKey) -> Fetch<Option<TraitDef<'_>>>;
     /// The container and name of an associated item (`None`: not an associated item).
@@ -2865,6 +2882,10 @@ impl<'w, 'a, W: World> Reads<'w, 'a, W> {
         let asked_at = self.ask(Question::Attrs(item));
                 let got = self.world.attrs(Self::seal(), item);
         self.record(Question::Attrs(item), got, asked_at)
+    }
+
+    pub(crate) fn supports_variant_attrs(&self) -> bool {
+        self.world.supports_variant_attrs()
     }
 
     pub fn trait_def(&mut self, trait_: ItemKey) -> Result<Option<TraitDef<'w>>, Stop> {

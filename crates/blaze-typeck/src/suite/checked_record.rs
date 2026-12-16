@@ -200,6 +200,60 @@ fn captured_places_round_trip_and_refuse_by_name() {
     }
 }
 
+#[test]
+fn capture_lookups_are_owner_local_and_decode_refuses_descending_owners() {
+    use crate::columns::CaptureKind;
+    use crate::ids::PatId;
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut c = a_call();
+    for (owner, binding) in [(0, 0), (2, 1), (2, 2)] {
+        c.captures.push((ExprId(owner), PatId(binding), CaptureKind::ByValue));
+    }
+    // Place order follows first use, which need not be binding order.
+    for (owner, binding) in [(0, 0), (2, 2), (2, 1)] {
+        c.capture_places.push((ExprId(owner), PatId(binding), 0, 0, CaptureKind::ByRef, PTy(0)));
+    }
+    let bytes = bytes_of(&c);
+    let back = decode(&bytes, alloc).expect("ordered captures");
+    assert_eq!(bytes[..], bytes_of(&back)[..]);
+    assert!(back.env_fields_by::<crate::WholeBindings>(ExprId(1)).next().is_none());
+    assert!(back.env_fields_by::<crate::WholeBindings>(ExprId(2)).map(|f| f.base).eq([PatId(1), PatId(2)]));
+    assert!(back.env_fields_by::<crate::Places>(ExprId(2)).map(|f| f.base).eq([PatId(2), PatId(1)]));
+    assert!(back.moved_whole_beside_places(ExprId(2)).eq([PatId(1), PatId(2)]));
+
+    let record = CheckedRecord::open(&bytes).expect("open");
+    for (col, column) in [(Col::Captures, "captures"), (Col::CapturePlaces, "capture_places")] {
+        let at = record.col_bytes(col).as_ptr() as usize - bytes.as_ptr() as usize;
+        let mut bad = bytes[..].to_vec();
+        bad[at..at + 4].copy_from_slice(&3u32.to_le_bytes());
+        assert_eq!(decode(&bad, alloc).map(drop), Err(CheckedRecordError::NotCanonical { column, row: 1 }));
+    }
+}
+
+#[test]
+fn moved_whole_requires_a_unique_exact_place_in_small_and_large_environments() {
+    use crate::columns::CaptureKind;
+    use crate::ids::PatId;
+
+    let owner = ExprId(0);
+    for count in [5, crate::machine::NAME_HASH_THRESHOLD + 1] {
+        let mut c = a_call();
+        c.capture_projs.push((1, 0, 0, PTy(0)));
+        let count = u32::try_from(count).expect("small fixture");
+        for i in 0..count {
+            c.captures.push((owner, PatId(i), CaptureKind::ByValue));
+        }
+        // Root 0 is absent, 1 is borrowed, 2 projected, 3 repeated, the rest exact.
+        for i in (1..count).rev() {
+            let kind = if i == 1 { CaptureKind::ByRef } else { CaptureKind::ByValue };
+            c.capture_places.push((owner, PatId(i), 0, u32::from(i == 2), kind, PTy(0)));
+        }
+        c.capture_places.push((owner, PatId(3), 0, 0, CaptureKind::ByValue, PTy(0)));
+        assert!(c.moved_whole_beside_places(owner).eq([PatId(0), PatId(1), PatId(2), PatId(3)]));
+    }
+}
+
 /// The record is read in place: each expression's type and the call's callee from the bytes,
 /// equal to the check's.
 #[test]

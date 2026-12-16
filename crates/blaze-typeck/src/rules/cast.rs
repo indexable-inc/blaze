@@ -94,6 +94,11 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
         matches!(target, TyView::Dynamic(_))
     }
 
+    /// Inline assembly can pass a raw pointer in a scalar register only with a proved thin tail.
+    pub(crate) fn pointer_is_thin(&mut self, inner: Ty) -> Result<bool, Stop> {
+        Ok(matches!(self.cast_metadata(inner)?, Metadata::Thin))
+    }
+
     fn cast_metadata(&mut self, inner: Ty) -> Result<Metadata, Stop> {
         let tail = self.struct_tail(inner)?;
         if self.ty.prop_state(tail, blaze_ty::Prop::IS_SIZED) == blaze_ty::PropState::True {
@@ -222,7 +227,7 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
                 (Kind::Int(false), Kind::Char) => Err(DiagCode::CharCast),
                 (Kind::FnPtr, Kind::Int(_)) => Ok(()),
                 (Kind::Ptr(_, inner), Kind::Int(_)) | (Kind::Int(_) | Kind::FnPtr, Kind::Ptr(_, inner)) => {
-                    (self.cast_metadata(inner)? == Metadata::Thin).then_some(()).ok_or(DiagCode::InvalidCast)
+                    self.pointer_is_thin(inner)?.then_some(()).ok_or(DiagCode::InvalidCast)
                 }
                 (Kind::Ptr(_, src), Kind::Ptr(_, dst)) => {
                     let target = self.cast_metadata(dst)?;

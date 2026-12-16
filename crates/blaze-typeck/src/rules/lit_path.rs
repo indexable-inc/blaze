@@ -194,7 +194,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let Some((k, variant, vkey, ctor, args)) = self.resolve_inferred_variant_info(at, seg.name, expect)? else {
             return Ok(self.common.err);
         };
-        let t = self.ctor_ty(at, k, Some(vkey), ctor, args, Some(seg.name))?;
+        let t = self.ctor_ty(at, k, vkey, ctor, args, Some(seg.name))?;
         if !self.is_err(t) {
             self.defs.push((at, Def::Ctor { adt: k, variant, kind: ctor }));
         }
@@ -525,7 +525,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             let def = Def::Ctor { adt: k, variant: i as u32, kind: ctor };
                             // `E::A::<T>`: the arguments on the variant's segment.
                             let args = self.explicit_args(at, Some(seg), k, 0, adt.generics)?;
-                            let t = self.ctor_ty(at, k, Some(vkey), ctor, args, Some(seg.name))?;
+                            let t = self.ctor_ty(at, k, vkey, ctor, args, Some(seg.name))?;
                             if !self.is_err(t) {
                                 self.defs.push((at, def));
                             }
@@ -776,7 +776,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 return Ok(self.common.err);
             }
         };
-        let t = self.ctor_ty(at, adt, Some(vkey), ctor, args, name)?;
+        let t = self.ctor_ty(at, adt, vkey, ctor, args, name)?;
         if !self.is_err(t) {
             self.defs.push((at, Def::Ctor { adt, variant: 0, kind: ctor }));
         }
@@ -884,8 +884,14 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 // `E::V::<T>`): the last segment that has them.
                 let written = segs.iter().rev().find(|s| s.has_args).copied();
                 let args = self.explicit_args(at, written, adt, 0, info.generics)?;
-                let vkey = info.variants.get(variant as usize).map(|v| v.key);
-                self.ctor_ty(at, adt, vkey, kind, args, name)
+                // A stale resolution must not turn a tuple or braced constructor into
+                // a unit value, bypassing initialization of its fields.
+                let Some(v) = info.variants.get(variant as usize).filter(|v| v.ctor == kind) else {
+                    self.diag(DiagCode::UnresolvedPath, at, About::path(name));
+                    return Ok(self.common.err);
+                };
+                info.checked_fields(v)?;
+                self.ctor_ty(at, adt, v.key, kind, args, name)
             }
             // A const parameter is a value of its declared type (the Reference, "Const
             // generics": "const parameters may be used ... as a standalone expression").
@@ -912,20 +918,26 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         &mut self,
         at: At,
         adt: ItemKey,
-        variant: Option<ItemKey>,
+        v: ItemKey,
         kind: CtorKind,
         args: TyList,
         name: Option<Name>,
     ) -> Result<Ty, Stop> {
-        match kind {
-            CtorKind::Unit => self.mk(TyView::Adt(adt, args)),
-            CtorKind::Tuple => {
-                let Some(v) = variant else {
+        // Taking a constructor as a fn item must not bypass access checks by
+        // deferring the call. Patterns have their own rest/visibility rules.
+        let ty = self.mk(TyView::Adt(adt, args))?;
+        if let At::Expr(e) = at {
+            if kind != CtorKind::Braces {
+                let Some(info) = self.reads.adt(adt)? else {
                     self.diag(DiagCode::UnresolvedPath, at, About::path(name));
                     return Ok(self.common.err);
                 };
-                self.mk(TyView::FnDef(v, args))
+                self.check_ctor_access(e, ty, adt, info, v)?;
             }
+        }
+        match kind {
+            CtorKind::Unit => Ok(ty),
+            CtorKind::Tuple => self.mk(TyView::FnDef(v, args)),
             CtorKind::Braces => {
                 self.diag(DiagCode::NotAValue, at, About::path(name));
                 Ok(self.common.err)
@@ -1141,7 +1153,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         }
         let (vkey, ctor) = (v.key, v.ctor);
         let def = Def::Ctor { adt: k, variant: i as u32, kind: ctor };
-        let t = self.ctor_ty(at, k, Some(vkey), ctor, args, Some(seg.name))?;
+        let t = self.ctor_ty(at, k, vkey, ctor, args, Some(seg.name))?;
         if !self.is_err(t) {
             self.defs.push((at, def));
         }

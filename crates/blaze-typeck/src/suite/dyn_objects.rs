@@ -237,7 +237,9 @@ type Coercion = (&'static str, fn(&mut Fx, &Objs) -> PTy, fn(&mut Fx, &Objs) -> 
 const COERCIONS: &[Coercion] = &[
     ("d_ref", |fx, o| fx.r(Mutbl::Not, o.foo), |fx, o| fx.r(Mutbl::Not, o.dyn_tr), "* -> Foo, & -> &Foo, unsize -> &dyn Tr"),
     ("d_mut", |fx, o| fx.r(Mutbl::Mut, o.foo), |fx, o| fx.r(Mutbl::Mut, o.dyn_tr), "* -> Foo, &mut -> &mut Foo, unsize -> &mut dyn Tr"),
-    ("d_raw", |fx, o| fx.ty(PNode::Ptr(Mutbl::Not, o.foo)), |fx, o| fx.ty(PNode::Ptr(Mutbl::Not, o.dyn_tr)), "* -> Foo, & -> *const Foo, unsize -> *const dyn Tr"),
+    ("d_raw", |fx, o| fx.ty(PNode::Ptr(Mutbl::Not, o.foo)), |fx, o| fx.ty(PNode::Ptr(Mutbl::Not, o.dyn_tr)), "unsize -> *const dyn Tr"),
+    ("d_raw_drop_mut", |fx, o| fx.ty(PNode::Ptr(Mutbl::Mut, o.foo)), |fx, o| fx.ty(PNode::Ptr(Mutbl::Not, o.dyn_tr)), "unsize -> *const dyn Tr"),
+    ("d_raw_add_mut", |fx, o| fx.ty(PNode::Ptr(Mutbl::Not, o.foo)), |fx, o| fx.ty(PNode::Ptr(Mutbl::Mut, o.dyn_tr)), ""),
     ("d_box", |fx, o| fx.adt(o.box_k, &[o.foo]), |fx, o| fx.adt(o.box_k, &[o.dyn_tr]), "unsize -> Box<dyn Tr>"),
     ("d_upcast", |fx, o| fx.r(Mutbl::Not, o.dyn_sub), |fx, o| fx.r(Mutbl::Not, o.dyn_tr), "* -> dyn Sub, & -> &dyn Sub, unsize -> &dyn Tr"),
     ("d_drop_auto", |fx, o| fx.r(Mutbl::Not, o.dyn_tr_send), |fx, o| fx.r(Mutbl::Not, o.dyn_tr), "* -> dyn Tr + Send, & -> &dyn Tr + Send, unsize -> &dyn Tr"),

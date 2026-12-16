@@ -620,7 +620,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                         .map(|&(_, kind)| kind);
                                     match m {
                                         Some(UnionPat::Variant(v)) => matched_vs.push(v),
-                                        _ => all_typed = false,
+                                        Some(UnionPat::Residual) | None => all_typed = false,
                                     }
                                 } else {
                                     all_typed = false;
@@ -671,7 +671,19 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 }
                             }
                         }
-                        _ => {}
+                        Pat::Missing
+                        | Pat::Bind { sub: Some(_), .. }
+                        | Pat::Tuple { .. }
+                        | Pat::Ref { .. }
+                        | Pat::Lit(_)
+                        | Pat::NegLit(_)
+                        | Pat::Path(_)
+                        | Pat::TupleStruct { .. }
+                        | Pat::Struct { .. }
+                        | Pat::Record { .. }
+                        | Pat::Slice { .. }
+                        | Pat::Range { .. }
+                        | Pat::Regex { .. } => {}
                     }
                 }
                 self.match_pats(f, e, arm_list)
@@ -685,6 +697,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 Ok(Flow::Wait)
             }
             _ => {
+                // A failed pattern skips both guard and body. Retain kills from either,
+                // but never facts established only along this arm.
+                self.smartcast_exit_block(true);
                 if !self.diverges {
                     f.c &= !2;
                 }
@@ -788,6 +803,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             self.diverges = f.c != 0;
             return Ok(Flow::Done(self.coerce_many_complete(f.b)?));
         };
+        self.smartcast_enter_block();
         self.resume(f, 3)?;
         if let Some(g) = arm.guard {
             self.diverges = false;
