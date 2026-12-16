@@ -2,7 +2,7 @@
   "crate": "blaze-sfi-verify",
   "status": "clean",
   "wave": 2,
-  "last_pr": 3885,
+  "last_pr": 3968,
   "fixed": [
     {
       "pr": 3839,
@@ -13,15 +13,26 @@
       "files": [
         "crates/blaze-sfi-verify/src/lib.rs"
       ]
+    },
+    {
+      "pr": 3968,
+      "lane": "H100",
+      "severity": "P0",
+      "summary": "Align Basic/Slh/Strict bit-for-bit with BinaryVerifier.lean, forbid SP LDUR/STUR across all policies, and enforce checked arithmetic and Stage-0 compatibility",
+      "mechanism": "Rejected unmodeled LDUR/STUR on SP across all 5 policies and all extended/unscaled forms under Basic/Slh/Strict, preserved policy-scoped Uxtw4GiB and narrow AndMaskPht tenant-slice rules for blaze-emit compatibility, replaced saturating proof counters and metered charges with checked arithmetic, and removed Stage-0 mblaze let-chains.",
+      "files": [
+        "crates/blaze-sfi-verify/src/lib.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Minimal zero-TCB AArch64 SFI verifier; bit-for-bit verified against ARMv8-A ISA and BinaryVerifier.lean in H22 (#3885)."
+    "notes": "Minimal zero-TCB AArch64 SFI verifier. Basic, Slh, and Strict mirror Armv8Isa.decode and BinaryVerifier.lean bit-for-bit (LDUR/STUR on SP rejected across all policies). Uxtw4GiB and narrow AndMaskPht remain policy-scoped tenant-slice extensions for blaze-emit outside Lean's current ISA subset; instruction metering has a separate executable specification."
   },
   "conclusions": [
-    "Full bit-by-bit ARMv8-A ISA and Lean-4 BinaryVerifier.lean conformance audit in H22 (#3885) found zero remaining P0/P1 defects."
+    "H100 formal-parity audit aligned Basic, Slh, and Strict bit-for-bit with lean/BlazeAarch64/BinaryVerifier.lean by rejecting unmodeled LDUR/STUR on SP across all five policies, enforcing checked arithmetic on proof counters and metered charges, and removing Stage-0 mblaze let-chains.",
+    "Uxtw4GiB ([x26, wN, uxtw] + [x26, #0..=255] LDUR/STUR) and narrow AndMaskPht ([x26, xN] LSL guarded by and x25) remain explicitly scoped to those two non-default policies to preserve blaze-emit SFI test compatibility until Armv8Isa.lean models those addressing modes."
   ]
 }

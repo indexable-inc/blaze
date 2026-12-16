@@ -27,8 +27,12 @@ impl fmt::Display for WeakSharedSecret {
 
 impl core::error::Error for WeakSharedSecret {}
 
-const MASK51: u64 = (1u64 << 51) - 1;
+const RADIX: u64 = 1u64 << 51;
+const MASK51: u64 = RADIX - 1;
 
+// BlazeCrypto.Curve25519.Limb5: decoded limbs are Tight (< 2^51).
+// Arithmetic returns Weak (< 2^52) except add_loose, whose result satisfies
+// AddBound (< 2^54) and goes directly to a product or a carry pass.
 #[derive(Clone, Copy)]
 pub(crate) struct Fe([u64; 5]);
 
@@ -71,6 +75,9 @@ impl Fe {
         ])
     }
 
+    // carryPass: input limbs < 2^63 let carry_no_u64_overflow bound
+    // both passes' unmasked sums below 2^64. Each carry is at most
+    // 4096, so even the folded limb is < RADIX + 4096 * 19 (Weak).
     #[inline]
     const fn reduce_weak(mut self) -> Self {
         let c0 = self.0[0] >> 51;
@@ -92,36 +99,45 @@ impl Fe {
     }
 
     // Edwards formulas chain additions and need weak reduction between them.
-    // The Montgomery ladder consumes the loose results directly in products.
+    // The Montgomery ladder consumes loose sums directly in products.
     pub(crate) const fn add(self, rhs: Self) -> Self {
         self.add_loose(rhs).reduce_weak()
     }
 
-    pub(crate) const fn sub(self, rhs: Self) -> Self {
-        self.sub_loose(rhs).reduce_weak()
-    }
-
+    // add5_bounds_weak: two Weak inputs sum to < 2^53 per limb.
     const fn add_loose(self, rhs: Self) -> Self {
         let [a0, a1, a2, a3, a4] = self.0;
         let [b0, b1, b2, b3, b4] = rhs.0;
         Self([a0 + b0, a1 + b1, a2 + b2, a3 + b3, a4 + b4])
     }
 
-    const fn sub_loose(self, rhs: Self) -> Self {
-        // Add 2*p to prevent underflow (inputs bounded < 2^52).
-        const TWO_P0: u64 = 0x000f_ffff_ffff_ffda;
-        const TWO_P1234: u64 = 0x000f_ffff_ffff_fffe;
+    pub(crate) const fn sub(self, rhs: Self) -> Self {
+        // sub5: bias by 16p. Both inputs satisfy AddBound (< 8R per limb,
+        // R = RADIX), so each bias limb exceeds b and a + bias < 24R.
+        // Thus subtraction cannot borrow and carries are at most 23.
+        const P16_0: u64 = 16 * (RADIX - 19);
+        const P16_REST: u64 = 16 * MASK51;
         let [a0, a1, a2, a3, a4] = self.0;
         let [b0, b1, b2, b3, b4] = rhs.0;
+        let d0 = a0 + P16_0 - b0;
+        let d1 = a1 + P16_REST - b1;
+        let d2 = a2 + P16_REST - b2;
+        let d3 = a3 + P16_REST - b3;
+        let d4 = a4 + P16_REST - b4;
+        // carriedParallel uses the original differences for all five
+        // carries. Even the folded limb is < R + 23 * 19 (sub5_bounds).
         Self([
-            (a0 + TWO_P0) - b0,
-            (a1 + TWO_P1234) - b1,
-            (a2 + TWO_P1234) - b2,
-            (a3 + TWO_P1234) - b3,
-            (a4 + TWO_P1234) - b4,
+            (d0 & MASK51) + (d4 >> 51) * 19,
+            (d1 & MASK51) + (d0 >> 51),
+            (d2 & MASK51) + (d1 >> 51),
+            (d3 & MASK51) + (d2 >> 51),
+            (d4 & MASK51) + (d3 >> 51),
         ])
     }
 
+    // mul5Raw on AddBound inputs has coefficient sums 77, 59, 41, 23, 5.
+    // Each product before weighting is < 2^108, so raw limbs are < 2^115
+    // (FitsU121), and carryStep returns Weak by mul5_bounds.
     pub(crate) fn mul(self, rhs: Self) -> Self {
         let [s0, s1, s2, s3, s4] = self.0;
         let [o0, o1, o2, o3, o4] = rhs.0;
@@ -156,6 +172,8 @@ impl Fe {
         let r2 = u128_low51(t2);
         t4 += t3 >> 51;
         let r3 = u128_low51(t3);
+        // Incoming carries are < 2^64, so t4 < 6 * 2^108. Its carry
+        // fits u64 and the fold is < RADIX + 19 * 6 * 2^57 < 2^64.
         let carry = u128_lo(t4 >> 51);
         let r4 = u128_low51(t4);
 
@@ -170,6 +188,8 @@ impl Fe {
         self.mul(self)
     }
 
+    // mulA24: AddBound times A24 is < 2^71. Even including the incoming
+    // carry each sum is < 2^72, so the fold adds < 19 * 2^21 to limb 0.
     fn mul_a24(self) -> Self {
         const A24: u128 = 121_665;
         let [s0, s1, s2, s3, s4] = self.0;
@@ -213,6 +233,8 @@ impl Fe {
 
     /// Canonical little-endian encoding modulo `2^255 - 19`.
     pub(crate) fn to_bytes(self) -> [u8; 32] {
+        // carry_bounds gives Tight limbs after two sequential passes.
+        // Thus reduceTight's final q is a bit and one subtraction suffices.
         let [mut h0, mut h1, mut h2, mut h3, mut h4] = self.reduce_weak().reduce_weak().0;
 
         // Subtract p if h >= p (constant-time with optimization barrier).
@@ -306,15 +328,15 @@ fn ladder(scalar: &mut [u8; 32], u_coord: [u8; 32]) -> [u8; 32] {
 
         let a = x_2.add_loose(z_2);
         let aa = a.sq();
-        let b = x_2.sub_loose(z_2);
+        let b = x_2.sub(z_2);
         let bb = b.sq();
-        let e = aa.sub_loose(bb);
+        let e = aa.sub(bb);
         let c = x_3.add_loose(z_3);
-        let d = x_3.sub_loose(z_3);
+        let d = x_3.sub(z_3);
         let da = d.mul(a);
         let cb = c.mul(b);
         x_3 = da.add_loose(cb).sq();
-        z_3 = x_1.mul(da.sub_loose(cb).sq());
+        z_3 = x_1.mul(da.sub(cb).sq());
         x_2 = aa.mul(bb);
         z_2 = e.mul(aa.add_loose(e.mul_a24()));
     }
@@ -356,6 +378,45 @@ pub fn x25519_checked(
 mod tests {
     use super::*;
     use crate::decode_hex;
+
+    #[test]
+    fn sub5_carries_in_parallel_at_add_bound() {
+        const M: u64 = (1u64 << 54) - 1;
+        let a = Fe([0, M, 0, M, 0]);
+        let b = Fe([M, 0, M, 0, M]);
+        // Alternating differences carry 7 and 23. A sequential pass would
+        // propagate the overflow of the receiving limb a second time.
+        let ab = a.sub(b);
+        let ba = b.sub(a);
+        assert_eq!(ab.0, [RADIX - 170, RADIX - 10, RADIX + 8, RADIX - 10, RADIX + 8]);
+        assert_eq!(ba.0, [RADIX + 132, RADIX + 8, RADIX - 10, RADIX + 8, RADIX - 10]);
+        assert_eq!(ab.add(ba).to_bytes(), [0; 32]);
+
+        let weak = Fe([(1u64 << 52) - 1; 5]);
+        assert_eq!(weak.add_loose(weak).0, [(1u64 << 53) - 2; 5]);
+        let max = Fe([M; 5]);
+        for result in [max.sq(), max.mul_a24()] {
+            assert!(result.0.iter().all(|&limb| limb < 1u64 << 52));
+        }
+    }
+
+    #[test]
+    fn sequential_carry_and_canonical_reduction_boundaries() {
+        let max = Fe([(1u64 << 63) - 1; 5]);
+        let first = max.reduce_weak();
+        assert_eq!(first.0, [MASK51 + 4096 * 19, 4094, 4095, 4095, 4095]);
+        assert_eq!(first.reduce_weak().0, [4096 * 19 - 1, 4095, 4095, 4095, 4095]);
+
+        let p = Fe([RADIX - 19, MASK51, MASK51, MASK51, MASK51]);
+        assert_eq!(p.to_bytes(), [0; 32]);
+        let mut below = [0xff; 32];
+        below[0] = 0xec;
+        below[31] = 0x7f;
+        assert_eq!(p.sub(Fe::ONE).to_bytes(), below);
+        let mut eighteen = [0; 32];
+        eighteen[0] = 18;
+        assert_eq!(Fe([MASK51; 5]).to_bytes(), eighteen);
+    }
 
     #[test]
     fn ladder_wipes_scalar_before_peer_validation() {

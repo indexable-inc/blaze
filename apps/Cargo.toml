@@ -132,8 +132,8 @@ std-allow-rust = [
     "syntax-tree",
 ]
 
-# The CEF binary distribution harness-browser links: fetched, verified against the pin and
-# mounted read-only for cef-dll-sys's build script (docs/plan/design/native-inputs.md, D232).
+# Native pins must be local to this workspace (D232). The CEF tree digest is
+# still PENDING, so the native input cannot be mounted yet.
 [workspace.metadata.blaze.native.cef]
 pin = "pins/cef.json"
 env = "CEF_PATH"
@@ -349,7 +349,6 @@ dispatch2 = "0.3.1"
 edit-applier = { path = "../tools/astlog/edit-applier" }
 edition = { path = "../crates/edition", version = "0.0.0" }
 error-chain = { path = "../tools/astlog/error-chain" }
-flecs-snapshot = { git = "https://github.com/indexable-inc/flecs-opinionated", rev = "959ccd42741ec72d075563b0161945fae80cdb88" }
 gpu = { path = "../crates/gpu" }
 gpu-macros = { path = "../crates/gpu-macros" }
 harfrust = "=0.14.0"
