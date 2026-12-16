@@ -2,7 +2,6 @@
 
 use blaze_lir::{Op, Scalar, Ty, View, flags::{FloatCond, IntCond}, func::{Conv, ParamKind, SigId, SigRec}, legalize::SoftFloat};
 use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
-use crate::pass::scratch_vec;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FpAbiTarget {
@@ -83,6 +82,22 @@ impl FpAbiTarget {
     }
 }
 
+/// A value's natural size in bytes, which is also its alignment: every scalar LIR type a
+/// signature takes; `None` for any other.
+pub(crate) const fn natural(ty: Ty) -> Option<u32> {
+    if !ty.is_scalar() {
+        return None;
+    }
+    match ty.elem() {
+        Scalar::I1 | Scalar::I8 => Some(1),
+        Scalar::I16 | Scalar::F16 => Some(2),
+        Scalar::I32 | Scalar::F32 => Some(4),
+        Scalar::I64 | Scalar::Ptr | Scalar::F64 => Some(8),
+        Scalar::I128 | Scalar::F128 => Some(16),
+        Scalar::None | Scalar::Tex2d | Scalar::Sampler | Scalar::Tlas => None,
+    }
+}
+
 pub(crate) const fn fp_width(ty: Ty) -> Option<RegWidth> {
     if !ty.is_scalar() {
         return None;
@@ -133,16 +148,16 @@ pub fn classify_fp_sig(target: FpAbiTarget, params: &[Ty], returns: &[Ty]) -> Op
     if returns.len() > 1 {
         return None;
     }
-    let mut args = scratch_vec(Vec::with_capacity(params.len()));
-    let mut rets = scratch_vec(Vec::with_capacity(returns.len()));
+    let mut args = LinearGuard::new(Vec::with_capacity(params.len()), |v| v.drop_with(alloc));
+    let mut rets = LinearGuard::new(Vec::with_capacity(returns.len()), |v| v.drop_with(alloc));
     let mut stack_bytes = 0u32;
     let (mut gpr, mut fp) = (0, 0);
     for &ty in params {
-        let natural = crate::pass::stack::natural(ty)?;
+        let size = natural(ty)?;
         let loc = if let Some(reg) = next_reg(ty, target, target.arg_gprs(), 8, &mut gpr, &mut fp) {
             reg
         } else {
-            let bytes = target.stack_slot(natural);
+            let bytes = target.stack_slot(size);
             let offset = stack_bytes.checked_add(bytes - 1)? & !(bytes - 1);
             stack_bytes = offset.checked_add(bytes)?;
             AbiLocation::Stack { offset, bytes, align: bytes }
@@ -151,13 +166,13 @@ pub fn classify_fp_sig(target: FpAbiTarget, params: &[Ty], returns: &[Ty]) -> Op
     }
     let (mut gpr, mut fp) = (0, 0);
     for &ty in returns {
-        crate::pass::stack::natural(ty)?;
+        natural(ty)?;
         // AAPCS64 HFAs are aggregates and go through the enclosing ABI.
         rets.push(next_reg(ty, target, target.ret_gprs(), 1, &mut gpr, &mut fp)?);
     }
     Some(FpSignature {
-        params: args.into_vec(),
-        returns: rets.into_vec(),
+        params: LinearGuard::dismiss(args),
+        returns: LinearGuard::dismiss(rets),
         stack_bytes,
     })
 }
@@ -418,11 +433,11 @@ pub fn plan_soft_fp_function(view: &View<'_>, target: FpAbiTarget, has_native_fp
     let signature = if compatible && sig.bits & SigRec::VARIADIC == 0
         && sig.params.iter().chain(sig.rets).all(|p| ParamKind::from_byte(p.kind) == Some(ParamKind::Value))
     {
-        let mut params = scratch_vec(Vec::with_capacity(sig.params.len()));
-        let mut rets = scratch_vec(Vec::with_capacity(sig.rets.len()));
+        let mut params = LinearGuard::new(Vec::<Ty>::with_capacity(sig.params.len()), |v| v.drop_with(alloc));
+        let mut rets = LinearGuard::new(Vec::<Ty>::with_capacity(sig.rets.len()), |v| v.drop_with(alloc));
         params.extend_from_iter(sig.params.iter().map(|p| Ty(p.ty)));
         rets.extend_from_iter(sig.rets.iter().map(|p| Ty(p.ty)));
-        classify_fp_sig(target, &params, &rets)
+        classify_fp_sig(target, params.as_slice(), rets.as_slice())
     } else {
         None
     };

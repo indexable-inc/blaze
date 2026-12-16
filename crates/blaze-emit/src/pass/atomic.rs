@@ -61,12 +61,18 @@ impl<A: Allocator> Pass<'_, '_, A> {
                     true => enc::ldar(size, X9, X9),
                     false => enc::ldr(size, X9, X9, 0),
                 });
+                if self.view.ty(Value(inst as u32)) == blaze_lir::Ty::I1 {
+                    self.narrow(X9, 1);
+                }
                 self.st(X9, inst);
             }
             Op::AtomicStore => {
                 let (value, ptr) = (o.value(), o.value());
                 let size = self.atomic_size(inst, op, value)?;
                 self.ld(X9, value);
+                if self.view.ty(value) == blaze_lir::Ty::I1 {
+                    self.narrow(X9, 1);
+                }
                 self.ld(X10, ptr);
                 self.put(match rel {
                     true => enc::stlr(size, X9, X10),
@@ -79,7 +85,8 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 let width = self.width_of(inst, op, value)?;
                 self.ld(X9, ptr);
                 self.ld(X10, value);
-                match (self.isa.lse, lse_of(rmw)) {
+                // A byte LSE operation would interpret and update the padding bits.
+                match (self.isa.lse && width != 1, lse_of(rmw)) {
                     (true, Some(form)) => {
                         // `sub` adds the negation, `and` clears the complement's bits.
                         match rmw {
@@ -91,7 +98,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
                         }
                         self.put(enc::lse(form, size, acq, rel, X10, X11, X9));
                     }
-                    (false, _) | (true, None) => self.rmw_loop(rmw, size, width, acq, rel)?,
+                    (false, Some(_)) | (true, None) | (false, None) => self.rmw_loop(rmw, size, width, acq, rel)?,
                 }
                 self.st(X11, inst);
             }
@@ -107,7 +114,12 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 self.ld(X9, ptr);
                 self.ld(X10, expected);
                 self.ld(X11, new);
-                match self.isa.lse {
+                let boolean = self.view.ty(expected) == blaze_lir::Ty::I1;
+                if boolean {
+                    self.narrow(X10, 1);
+                    self.narrow(X11, 1);
+                }
+                match self.isa.lse && !boolean {
                     true => {
                         self.put(enc::mov(X12, X10));
                         self.put(enc::cas(size, acq, rel, X12, X11, X9));
@@ -117,6 +129,9 @@ impl<A: Allocator> Pass<'_, '_, A> {
                         //    cbnz w13, 0; b done; fail: clrex; done:
                         let top = self.here();
                         self.put(enc::ldxr(size, acq, X12, X9));
+                        if boolean {
+                            self.narrow(X12, 1);
+                        }
                         self.put(enc::cmp(X12, X10));
                         let fail = self.here();
                         self.put(enc::b_cond(Cond::Ne, 0));
@@ -313,16 +328,18 @@ impl<A: Allocator> Pass<'_, '_, A> {
         (X4, X5)
     }
 
-    /// The access size of an atomic of `value`'s type: 8, 16, 32 or 64 bits.
+    /// An i1 occupies the low bit of a byte, with zero padding on writes.
     fn atomic_size(&self, inst: usize, op: Op, value: Value) -> Result<Size, EmitError> {
         let width = self.width_of(inst, op, value)?;
+        if width == 1 {
+            return Ok(Size::B);
+        }
         size_of_width(width).ok_or(unsupported(
             inst,
             op,
             match width {
-                1 => "an atomic of an `i1` (memory holds whole bytes)",
                 128 => "an atomic of 128 bits that is not an `i128` (`atomic_wide` takes `i128` alone)",
-                _ => "an atomic of a width that is not 8, 16, 32 or 64 bits",
+                _ => "an atomic of a width that is not 1, 8, 16, 32 or 64 bits",
             },
         ))
     }
@@ -336,6 +353,9 @@ impl<A: Allocator> Pass<'_, '_, A> {
         }
         let top = self.here();
         self.put(enc::ldxr(size, acq, X11, X9));
+        if width == 1 {
+            self.narrow(X11, 1);
+        }
         let stored = match rmw {
             AtomicRmw::Xchg => X10,
             AtomicRmw::Add => {
@@ -383,6 +403,9 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 X12
             }
         };
+        if width == 1 {
+            self.narrow(stored, 1);
+        }
         self.put(enc::stxr(size, rel, X13, stored, X9));
         self.back(enc::cbnz(X13, 0), top)
     }

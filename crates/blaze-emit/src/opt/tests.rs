@@ -25,7 +25,7 @@ use blaze_tier::{
 use super::Optimizer;
 use super::direct_isel::direct_op_admission;
 use super::mfunc::FpAluOp;
-use super::plans::{
+use super::misel::{
     BitcastMove, ConversionAction, ConversionOp, ConversionPlan, ConversionReject, ConversionShape, InputClean,
 };
 use crate::POLL_PAGE;
@@ -209,6 +209,123 @@ const MAC_ARM64: Machine = Machine { arch: Arch::Arm64, os: Os::MacOs, features:
 
 fn test_alloc() -> Alloc<'static> {
     Alloc::global()
+}
+
+mod split_cold_variant {
+    use super::test_alloc;
+    use blaze_lir::{
+        Ty,
+        builder::{Builder, Full, Param, Variadic},
+        func::{BlockKind, Conv, Func},
+    };
+    use blaze_own::{Alloc, Vec};
+    use blaze_tier::RegSet;
+    use crate::opt::abi::{
+        AbiFnInput, ArgSlot, CallConvKind, SplitColdVariantAbi, ZeroAbiOpts, plan_module_abi,
+    };
+
+    fn split_cold_variant_leaf(conv: Conv, lanes: usize, tag_ty: Ty, lo_ty: Ty) -> Func<Alloc<'static>> {
+        let mut b = Builder::<Alloc<'static>, Full>::new_in(64, test_alloc());
+        let rets = [Param::of(tag_ty), Param::of(lo_ty), Param::of(Ty::I64)];
+        let sig = b.sig(conv, Variadic::No, &[Param::of(Ty::PTR)], &rets[..lanes]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let _cold_out_ptr = b.param(Ty::PTR);
+        let tag = b.iconst(tag_ty, if tag_ty == Ty::I8 { 2 } else { 256 });
+        let lo = if lo_ty == Ty::PTR { b.null() } else { b.iconst(Ty::I64, 42) };
+        let values = [tag, lo, b.iconst(Ty::I64, 43)];
+        b.ret(&values[..lanes]);
+        b.finish_checked().expect("valid split cold variant signature")
+    }
+
+    #[test]
+    fn aarch64_internal_split_cold_variant_uses_x0_through_x2() {
+        use crate::opt::direct_isel::{direct_call_admission, direct_entry_admission};
+        use blaze_lir::func::SigId;
+
+        let fast = SplitColdVariantAbi::Aarch64Fast;
+        for (bytes, count) in [(0, 1), (1, 2), (8, 2), (9, 3), (16, 3)] {
+            assert_eq!(fast.return_count(bytes), Some(count));
+        }
+        assert_eq!(fast.return_count(17), None);
+        let slots = [ArgSlot::Gpr(0), ArgSlot::Gpr(1), ArgSlot::Gpr(2)];
+        for (lanes, tag_ty, lo_ty) in [
+            (1, Ty::I8, Ty::I64),
+            (2, Ty::I8, Ty::I64),
+            (3, Ty::I8, Ty::PTR),
+            (3, Ty::I32, Ty::I64),
+        ] {
+            let f = split_cold_variant_leaf(Conv::C, lanes, tag_ty, lo_ty);
+            let view = f.view();
+            let inputs = [AbiFnInput {
+                view,
+                is_exported: false,
+                address_taken: false,
+                is_cold: false,
+                direct_callees: &[],
+                caller_live_pressure_gprs: RegSet::EMPTY,
+                caller_live_pressure_fps: RegSet::EMPTY,
+            }];
+            let out = plan_module_abi(&inputs, ZeroAbiOpts::arm64_export(), test_alloc());
+            let plan = &out.plans[0];
+            assert_eq!(plan.conv, CallConvKind::InternalFast);
+            assert_eq!(&plan.param_slots[..], &[ArgSlot::Gpr(0)]);
+            assert_eq!(&plan.return_slots[..], &slots[..lanes]);
+            assert_eq!(out.stats.sret_eliminated, usize::from(lanes == 3));
+            let sig = view.sig(SigId(view.head.sig));
+            assert_eq!(direct_entry_admission(sig, &view.tables(), true), Ok(((1u32 << lanes) - 1, 0)));
+            assert_eq!(direct_call_admission(sig, false, &view.tables(), None), Ok(()));
+        }
+    }
+
+    #[test]
+    fn x86_64_split_cold_variant_uses_rax_rdx_and_rejects_a_third_word() {
+        use crate::opt::{CallMode, enc_x64, x86_64::emit_opt_x64};
+        use blaze_tier::{Named, Names, Outside, RoutinePlaces, TierError};
+
+        struct Leaf;
+        impl Names for Leaf {
+            fn name(&self, _: Outside) -> Option<Named<'_>> {
+                panic!("leaf has no references")
+            }
+
+            fn routines(&self) -> RoutinePlaces {
+                RoutinePlaces::NONE
+            }
+        }
+
+        let shared = SplitColdVariantAbi::NativePair;
+        assert_eq!(shared.return_count(0), Some(1));
+        assert_eq!(shared.return_count(8), Some(2));
+        assert_eq!(shared.return_count(9), None);
+        assert_eq!(shared.return_count(16), None);
+        for (conv, limit) in [(Conv::C, 2), (Conv::SysV64, 2), (Conv::Win64, 1)] {
+            for (lanes, tag_ty, lo_ty, tag, lo) in [
+                (1, Ty::I8, Ty::I64, 2, 42),
+                (2, Ty::I8, Ty::I64, 2, 42),
+                (2, Ty::I32, Ty::PTR, 256, 0),
+                (3, Ty::I8, Ty::PTR, 2, 0),
+                (3, Ty::I32, Ty::I64, 256, 42),
+            ] {
+                let f = split_cold_variant_leaf(conv, lanes, tag_ty, lo_ty);
+                let result = emit_opt_x64(f.view(), &Leaf, CallMode::DirectBl, 0, false, test_alloc());
+                if lanes > limit {
+                    assert!(matches!(
+                        result,
+                        Err(TierError::Refused { what: "too many x86-64 return values", .. })
+                    ));
+                    continue;
+                }
+                let emitted = result.expect("supported x86-64 return lanes");
+                for (reg, value) in [(enc_x64::RAX, tag), (enc_x64::RDX, lo)].into_iter().take(lanes) {
+                    let mut expected = Vec::new_in(test_alloc());
+                    enc_x64::mov_imm64(&mut expected, reg, value);
+                    assert!(emitted.code.windows(expected.len()).any(|w| w == &expected[..]));
+                }
+            }
+        }
+    }
 }
 
 fn check_tail_sites(view: blaze_lir::View<'_>, sites: &[(blaze_lir::Value, bool)]) {
@@ -5756,7 +5873,6 @@ mod argument_tests {
     use blaze_lir::{Ty, func::{ParamFactsRec, ParamKind, ParamRec}};
     use blaze_tier::Os;
 
-    use super::super::mfunc::MemSize;
     use super::super::plans::{AbiLoc, AbiWalk, ArgumentPlan, ArgumentReject, ByvalSpec};
 
     #[test]
@@ -5811,11 +5927,31 @@ mod argument_tests {
             assert_eq!(walk.next_param(&value, &[]), Ok(ArgumentPlan::Value(AbiLoc::Gpr(r))));
         }
         let stack = walk.next_param(&value, &[]).expect("stack parameter");
-        assert_eq!(stack, ArgumentPlan::Value(AbiLoc::Stack { off: 0, size: MemSize::X64 }));
+        assert_eq!(stack, ArgumentPlan::Value(AbiLoc::Stack { off: 0, access: Ty::I64 }));
         assert_eq!(stack.tail_loc(), Err(ArgumentReject::TailStack));
-        assert_eq!(walk.next_param(&p, &[row]).expect("stacked copy").loc(), AbiLoc::Stack { off: 8, size: MemSize::X64 });
+        assert_eq!(walk.next_param(&p, &[row]).expect("stacked copy").loc(), AbiLoc::Stack { off: 8, access: Ty::I64 });
         let fp = ParamRec { ty: Ty::F64.0, ..value };
         assert_eq!(walk.next_param(&fp, &[]), Ok(ArgumentPlan::Value(AbiLoc::Fp(0))));
+    }
+
+    #[test]
+    fn wide_spill_exhausts_gprs_and_respects_target_slot_widths() {
+        let param = |ty: Ty| ParamRec { ty: ty.0, kind: ParamKind::Value as u8, ..ParamRec::default() };
+        for (os, byte, half, next) in [
+            (Os::MacOs, Ty::I8, Ty::I16, 18),
+            (Os::Linux, Ty::I64, Ty::I64, 24),
+        ] {
+            let mut walk = AbiWalk::new(os, false);
+            let mut place = |ty| walk.next_param(&param(ty), &[]).expect("valid argument").loc();
+            for r in 0..7 {
+                assert_eq!(place(Ty::I64), AbiLoc::Gpr(r));
+            }
+            assert_eq!(place(Ty::I128), AbiLoc::Stack128 { off: 0 });
+            assert_eq!(place(Ty::I8), AbiLoc::Stack { off: 16, access: byte });
+            assert_eq!(place(Ty::I16), AbiLoc::Stack { off: next, access: half });
+            assert_eq!(place(Ty::I128), AbiLoc::Stack128 { off: 32 });
+            assert_eq!(walk.stack.aligned16(), Some(48));
+        }
     }
 
     #[test]

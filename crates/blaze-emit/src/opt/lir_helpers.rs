@@ -258,6 +258,9 @@ pub(super) fn resolve_outside_emitted<'a>(
             Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "C name for non-func/static" })
         }
         Some(Named::C(name)) => Ok(out.outside(name)),
+        Some(Named::WeakC(_)) if matches!(of, Outside::TlsDesc | Outside::TlsGetter) => {
+            Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "weak indexed TLS runtime symbol" })
+        }
         Some(Named::WeakC(name)) => Ok(out.weak_outside(name)),
         None => Err(TierError::NoName { tier: TIER, of }),
     }

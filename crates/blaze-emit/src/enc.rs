@@ -2121,7 +2121,7 @@ mod tests {
     };
 
     #[test]
-    fn neon_long_and_dot_words() {
+    fn neon_long_words() {
         // Literal words for V3, V5[, V7], in source B/H/S order.
         for (signed, high, accumulate, words) in [
             (true, false, false, [0x0e27_c0a3, 0x0e67_c0a3, 0x0ea7_c0a3]),
@@ -2143,8 +2143,6 @@ mod tests {
         ] {
             assert_eq!([0, 1, 2].map(|sz| super::addlp_v(sz, signed, accumulate, 3, 5)), words);
         }
-        assert_eq!(crate::opt::sme2::sdot_4s(3, 5, 7), 0x4e87_94a3);
-        assert_eq!(crate::opt::sme2::udot_4s(3, 5, 7), 0x6e87_94a3);
     }
 
     #[test]

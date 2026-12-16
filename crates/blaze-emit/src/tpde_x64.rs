@@ -11,7 +11,7 @@ use crate::opt::CallMode;
 use crate::opt::enc_x64::{self as x64, Cc, RAX, RBP, RCX, RDX, RSP, R10, R11, XReg};
 use crate::opt::x86_64::{
     X64Abi, X64ArgLoc, X64EmitCtx, cc_of, emit_scalar_count, emit_scalar_div, emit_scalar_fcmp, emit_scalar_round,
-    emit_x64_intrinsic_trap, extract_const_u64, mem_bytes_of,
+    emit_scalar_minmax, emit_x64_intrinsic_trap, extract_const_u64, mem_bytes_of,
     next_x64_arg, patch_rel32, resolve_x64_func,
 };
 use crate::scalar::{to_idx, u32_or_max as u32_of};
@@ -732,33 +732,9 @@ fn scalar<'a>(
         Op::Fmul => fp_binary(code, 0x59),
         Op::Fdiv => fp_binary(code, 0x5e),
         Op::FminNum | Op::FmaxNum | Op::Fminimum | Op::Fmaximum => {
-            let min = matches!(op, Op::FminNum | Op::Fminimum);
-            let opcode = if min { 0x5d } else { 0x5f };
             x64::load_fp_disp(code, wide, 0, RBP, home(arg(0)));
             x64::load_fp_disp(code, wide, 1, RBP, home(arg(1)));
-            if matches!(op, Op::FminNum | Op::FmaxNum) {
-                // SSE selects its second input on unordered comparisons.
-                x64::ucomis(code, wide, 1, 1);
-                let keep_first = x64::jcc_rel32(code, Cc::P);
-                x64::fp_bin(code, wide, opcode, 0, 1);
-                let end = code.len();
-                patch_rel32(code, keep_first, end);
-            } else {
-                x64::ucomis(code, wide, 0, 1);
-                let unordered = x64::jcc_rel32(code, Cc::P);
-                // SSE takes the second operand on ties, so combine both
-                // orders to choose -0 for minimum and +0 for maximum.
-                x64::movfp_rr(code, wide, 2, 0);
-                x64::fp_bin(code, wide, opcode, 0, 1);
-                x64::fp_bin(code, wide, opcode, 1, 2);
-                x64::fp_bitwise(code, wide, if min { 0x56 } else { 0x54 }, 0, 1);
-                let done = x64::jmp_rel32(code);
-                let propagate = code.len();
-                patch_rel32(code, unordered, propagate);
-                x64::fp_bin(code, wide, 0x58, 0, 1);
-                let end = code.len();
-                patch_rel32(code, done, end);
-            }
+            emit_scalar_minmax(code, op, wide, 0, 0, 1);
             x64::mov_xmm_to_gpr(code, wide, R10, 0);
         }
         Op::Fma | Op::Fmuladd => {

@@ -15,11 +15,9 @@ use blaze_lir::{
 };
 
 use crate::{
-    Isa, Os,
-    tests::{emitted_for, mask, run},
+    Isa,
+    tests::{WIDTHS, emitted_for, mask, run},
 };
-
-const SIZES: [Ty; 4] = [Ty::I8, Ty::I16, Ty::I32, Ty::I64];
 
 fn isa(lse: bool) -> Isa {
     Isa { arch: crate::Arch::Arm64, lse, os: crate::tests::HOST_OS }
@@ -71,7 +69,7 @@ fn function(
 }
 
 fn attrs(ty: Ty) -> MemAttrs {
-    MemAttrs::aligned((ty.bits(64) / 8).trailing_zeros() as u8)
+    MemAttrs::aligned(ty.bits(64).div_ceil(8).trailing_zeros() as u8)
 }
 
 /// What `rmw` stores, of `old` and `v` at `width` bits (both zero-extended).
@@ -98,13 +96,14 @@ fn apply(rmw: AtomicRmw, width: u32, old: u64, v: u64) -> u64 {
 #[test]
 fn every_rmw_kind_stores_what_rust_computes() {
     for lse in [true, false] {
-        for ty in SIZES {
+        for ty in WIDTHS {
             let width = ty.bits(64);
             let values = crate::tests::edges(width);
             for rmw in AtomicRmw::ALL {
                 for ordering in Ordering::ALL {
-                    let func = function(&[Ty::PTR, ty], &[ty], |b, v| {
-                        vec![b.atomic_rmw(rmw, Flags::NONE.with_ordering(ordering), v[0], v[1], attrs(ty))]
+                    let func = function(&[Ty::PTR, ty], &[Ty::I64], |b, v| {
+                        let old = b.atomic_rmw(rmw, Flags::NONE.with_ordering(ordering), v[0], v[1], attrs(ty));
+                        vec![if width < 64 { b.convert(Op::Zext, Flags::NONE, Ty::I64, old) } else { old }]
                     });
                     let code = emitted_for(func.view(), &[], isa(lse)).expect("emits");
                     if lse && !host_lse() {
@@ -117,11 +116,11 @@ fn every_rmw_kind_stores_what_rust_computes() {
                             let sentinel = 0xa5a5_a5a5_a5a5_a5a5 & !mask(width);
                             let mut cell = Box::new(old | sentinel);
                             let at = &mut *cell as *mut u64 as u64;
-                            let got = run::call(&exec, [at, v, 0, 0]) & mask(width);
+                            let got = run::call(&exec, [at, v, 0, 0]);
                             let what = format!("{rmw:?} {ordering:?} i{width} lse {lse}: old {old:#x}, operand {v:#x}");
                             assert_eq!(got, old, "{what}: the returned old value");
                             assert_eq!(*cell & mask(width), apply(rmw, width, old, v), "{what}: the stored value");
-                            assert_eq!(*cell & !mask(width), sentinel, "{what}: the bytes past the access");
+                            assert_eq!(*cell & !mask(width), sentinel & !mask(width.max(8)), "{what}: padding and adjacent bytes");
                         }
                     }
                 }
@@ -142,7 +141,7 @@ fn cmpxchg_succeeds_and_fails() {
         (Ordering::Relaxed, Ordering::SeqCst),
     ];
     for lse in [true, false] {
-        for ty in SIZES {
+        for ty in WIDTHS {
             let width = ty.bits(64);
             for (success, failure) in pairs {
                 for weak in [false, true] {
@@ -151,9 +150,12 @@ fn cmpxchg_succeeds_and_fails() {
                         true => flags.union(Flags::WEAK),
                         false => flags,
                     };
-                    let func = function(&[Ty::PTR, ty, ty], &[ty, Ty::I1], |b, v| {
+                    let func = function(&[Ty::PTR, ty, ty], &[Ty::I64, Ty::I64], |b, v| {
                         let pair = b.cmpxchg(flags, v[0], v[1], v[2], attrs(ty));
-                        vec![b.project(pair, 0), b.project(pair, 1)]
+                        let old = b.project(pair, 0);
+                        let ok = b.project(pair, 1);
+                        let old = if width < 64 { b.convert(Op::Zext, Flags::NONE, Ty::I64, old) } else { old };
+                        vec![old, b.convert(Op::Zext, Flags::NONE, Ty::I64, ok)]
                     });
                     let code = emitted_for(func.view(), &[], isa(lse)).expect("emits");
                     if lse && !host_lse() {
@@ -167,18 +169,19 @@ fn cmpxchg_succeeds_and_fails() {
                     };
                     let top = mask(width);
                     for (old, expected, new) in [(5u64, 5u64, 9u64), (5, 6, 9), (top, top, 0), (top, top - 1, 1), (0, 0, top)] {
+                        let (old, expected, new) = (old & top, expected & top, new & top);
                         let sentinel = 0x5a5a_5a5a_5a5a_5a5a & !top;
                         let mut cell = Box::new(old | sentinel);
                         let at = &mut *cell as *mut u64 as u64;
                         let Two(got, ok) = f(at, expected, new);
                         let what = format!("{success:?}/{failure:?} weak {weak} i{width} lse {lse}: {old:#x} {expected:#x} {new:#x}");
-                        assert_eq!(got & top, old, "{what}: the old value");
-                        assert_eq!(ok & 1 == 1, old == expected, "{what}: the flag");
+                        assert_eq!(got, old, "{what}: the old value");
+                        assert_eq!(ok, u64::from(old == expected), "{what}: the flag");
                         let want = match old == expected {
-                            true => new,
-                            false => old,
+                            true => new | (sentinel & !mask(width.max(8))),
+                            false => old | sentinel,
                         };
-                        assert_eq!(*cell, want | sentinel, "{what}: the cell");
+                        assert_eq!(*cell, want, "{what}: the cell");
                     }
                 }
             }
@@ -231,15 +234,16 @@ struct Two(u64, u64);
 #[test]
 fn ordered_loads_stores_and_fences_run() {
     let lse = host_lse();
-    for ty in SIZES {
+    for ty in WIDTHS {
         let width = ty.bits(64);
         for ordering in [Ordering::Relaxed, Ordering::Acquire, Ordering::SeqCst] {
-            let load = function(&[Ty::PTR], &[ty], |b, v| {
-                vec![b.atomic_load(ty, Flags::NONE.with_ordering(ordering), v[0], attrs(ty))]
+            let load = function(&[Ty::PTR], &[Ty::I64], |b, v| {
+                let value = b.atomic_load(ty, Flags::NONE.with_ordering(ordering), v[0], attrs(ty));
+                vec![if width < 64 { b.convert(Op::Zext, Flags::NONE, Ty::I64, value) } else { value }]
             });
             let exec = run::place(&emitted_for(load.view(), &[], isa(lse)).expect("emits"), |_| unreachable!());
             let cell = Box::new(0x0102_0304_0506_0708u64);
-            let got = run::call(&exec, [&*cell as *const u64 as u64, 0, 0, 0]) & mask(width);
+            let got = run::call(&exec, [&*cell as *const u64 as u64, 0, 0, 0]);
             assert_eq!(got, *cell & mask(width), "a {ordering:?} load of i{width}");
         }
         for ordering in [Ordering::Relaxed, Ordering::Release, Ordering::SeqCst] {
@@ -250,7 +254,7 @@ fn ordered_loads_stores_and_fences_run() {
             let exec = run::place(&emitted_for(store.view(), &[], isa(lse)).expect("emits"), |_| unreachable!());
             let mut cell = Box::new(u64::MAX);
             run::call(&exec, [&mut *cell as *mut u64 as u64, 0x1122_3344_5566_7788, 0, 0]);
-            assert_eq!(*cell, (0x1122_3344_5566_7788 & mask(width)) | !mask(width), "a {ordering:?} store of i{width}");
+            assert_eq!(*cell, (0x1122_3344_5566_7788 & mask(width)) | !mask(width.max(8)), "a {ordering:?} store of i{width}");
         }
     }
     for single in [false, true] {

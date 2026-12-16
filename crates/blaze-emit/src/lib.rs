@@ -106,7 +106,8 @@
 //! strengthening). A single-thread fence (`compiler_fence`) is no instruction: this tier
 //! keeps every memory access in program order (each is its own instruction, nothing is
 //! cached in a register across one), so there is nothing for it to order. Sizes 8, 16, 32
-//! and 64 bits (and `ptr`); an atomic of an `i1` is refused.
+//! and 64 bits (and `ptr`) use the table above. An `i1` occupies the low bit of a byte,
+//! reads ignore padding and writes clear it. Its RMW and cmpxchg always use exclusive loops.
 //!
 //! An atomic of an `i128` (pass/atomic.rs `atomic_wide`) is one exclusive-pair loop
 //! (`ld{a}xp; ..; st{l}xp; cbnz`) for `atomic_load` (the pair stored back: Armv8.0's
@@ -227,9 +228,112 @@ fn guard_scratch<'a, T>(
     ScratchVecGuard(vec, alloc)
 }
 
-/// The `asm!` template reader and its mnemonic table (pass/asm.rs lowers the block).
+#[path = "aarch64_spectre.rs"]
+mod spectre_encoding;
+
 /// Opt-in AArch64 Spectre mitigation encoders (`CSDB`, `SB`, `BTI c`, `MSR SSBS #0/#1`).
-pub mod aarch64_spectre;
+pub mod aarch64_spectre {
+    use core::alloc::Allocator;
+
+    use blaze_lir::tenant_cert::SpectrePolicy;
+    use blaze_own::Vec;
+
+    pub use super::spectre_encoding::{
+        BTI_C, BTI_J, BTI_JC, COND_HS, COND_LO, CSDB, MSR_SSBS_0, MSR_SSBS_1, SB,
+        SFI_SLICE_BASE_REG, SFI_SLICE_LEN_REG, SFI_SLICE_MASK_REG, SpectreMitigationMode,
+        UxtwAccessWidth, emit_and_mask_pht_load, emit_and_mask_pht_store, emit_tenant_load,
+        emit_tenant_store, emit_uxtw_load, emit_uxtw_store, encode_and_mask_pht_load,
+        encode_and_mask_pht_store, encode_and_mask_x, encode_b_cond, encode_cmp_slice_len,
+        encode_csel_x, encode_ldr_reg64_base, encode_ldr_uxtw_base, encode_ldr_uxtw_base_sized,
+        encode_ldur_base, encode_str_reg64_base, encode_str_uxtw_base, encode_str_uxtw_base_sized,
+        encode_stur_base, push_word,
+    };
+
+    /// Emits the indirect-call landing pad for slot-table targets under `policy`.
+    ///
+    /// - `Off`: 0 bytes.
+    /// - `Slh` / `Strict`: `BTI c` (`0xD503_245F`).
+    pub fn emit_indirect_target_pad<A: Allocator>(code: &mut Vec<u8, A>, policy: SpectrePolicy) -> usize {
+        match policy {
+            SpectrePolicy::Off => 0,
+            SpectrePolicy::Slh | SpectrePolicy::Strict => {
+                push_word(code, BTI_C);
+                4
+            }
+        }
+    }
+
+    /// Emits the tenant entry speculation barrier sequence under `policy`.
+    ///
+    /// - `Off`: 0 bytes (100% zero overhead).
+    /// - `Slh`: `BTI c; SB` (8 bytes).
+    /// - `Strict`: `BTI c; MSR SSBS, #0; SB` (12 bytes).
+    pub fn emit_tenant_entry_barrier<A: Allocator>(code: &mut Vec<u8, A>, policy: SpectrePolicy) -> usize {
+        match policy {
+            SpectrePolicy::Off => 0,
+            SpectrePolicy::Slh => {
+                push_word(code, BTI_C);
+                push_word(code, SB);
+                8
+            }
+            SpectrePolicy::Strict => {
+                push_word(code, BTI_C);
+                push_word(code, MSR_SSBS_0);
+                push_word(code, SB);
+                12
+            }
+        }
+    }
+
+    /// Emits the tenant exit speculation barrier sequence under `policy`.
+    ///
+    /// - `Off` / `Slh`: 0 bytes.
+    /// - `Strict`: `MSR SSBS, #1; SB` (8 bytes).
+    pub fn emit_tenant_exit_barrier<A: Allocator>(code: &mut Vec<u8, A>, policy: SpectrePolicy) -> usize {
+        match policy {
+            SpectrePolicy::Off | SpectrePolicy::Slh => 0,
+            SpectrePolicy::Strict => {
+                push_word(code, MSR_SSBS_1);
+                push_word(code, SB);
+                8
+            }
+        }
+    }
+
+    /// Emits a Spectre v1 Speculative Load Hardening branchless clamp (`CSEL Xd, Xn, Xm, cond; CSDB`)
+    /// under `policy`.
+    ///
+    /// - `Off`: emits plain `CSEL` only (4 bytes, zero barrier cost) or 0 barrier bytes.
+    /// - `Slh` / `Strict`: emits `CSEL Xd, Xn, Xm, cond` immediately followed by `CSDB` (8 bytes),
+    ///   guaranteeing speculative execution cannot consume an unclamped out-of-bounds index/pointer.
+    pub fn emit_slh_csel_barrier<A: Allocator>(
+        code: &mut Vec<u8, A>,
+        policy: SpectrePolicy,
+        rd: u8,
+        rn: u8,
+        rm: u8,
+        cond: u8,
+    ) -> usize {
+        push_word(code, encode_csel_x(rd, rn, rm, cond));
+        4 + emit_csdb_if_enabled(code, policy)
+    }
+
+    /// Emits a standalone `CSDB` barrier after an already-emitted `CSEL` instruction under `policy`.
+    ///
+    /// - `Off`: 0 bytes (100% zero overhead).
+    /// - `Slh` / `Strict`: `CSDB` (`0xD503_229F`, 4 bytes).
+    pub fn emit_csdb_if_enabled<A: Allocator>(code: &mut Vec<u8, A>, policy: SpectrePolicy) -> usize {
+        match policy {
+            SpectrePolicy::Off => 0,
+            SpectrePolicy::Slh | SpectrePolicy::Strict => {
+                push_word(code, CSDB);
+                4
+            }
+        }
+    }
+}
+
+/// The `asm!` template reader and its mnemonic table (pass/asm.rs lowers the block).
 mod asm;
 mod enc;
 mod enc_probe;
@@ -289,6 +393,8 @@ mod reloc_tests;
 
 #[cfg(test)]
 mod enc_tests;
+#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+mod sme2_exec_tests;
 
 #[cfg(test)]
 mod int_tests;
