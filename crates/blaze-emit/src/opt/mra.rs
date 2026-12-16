@@ -24,6 +24,8 @@
 //!    - Under `opts.block_weights`, values defined outside hot blocks (`weight >= 8`) that cross
 //!      hot blocks with zero hot uses and only cold-exit uses (`weight <= 1`) split before the
 //!      hot loop (rematerialized or spilled once before the loop, reloaded only in the cold exit).
+//!    - Keep hot GPRs resident across cold returning calls. Only the registers actually
+//!      clobbered on that path get a store and a reload immediately around the call.
 //! 4. **Chordal Graph Coloring with Decoupled Spilling**:
 //!    - Caps pressure by next use, then checks whether dominance order is simplicial.
 //!      Multi-def graphs can require LexBFS and additional palette spills before coloring.
@@ -702,6 +704,31 @@ const fn class_spill_size(class: VRegClass) -> MemSize {
 struct CallSite {
     def_pt: u32,
     clobbers: CallClobbers,
+    cold: bool,
+}
+
+/// A local restore cannot reach an exceptional successor. Only ordinary returning calls
+/// qualify, and a malformed note chain must never be mistaken for an ordinary call.
+fn can_save_around_call(func: &MFunc<'_>, orig: usize) -> bool {
+    if !matches!(func.ops[orig], MOp::Bl | MOp::Blr { .. })
+        || slice_at(&func.flags, orig, MInstFlags::NONE).contains(MInstFlags::TERMINATOR)
+    {
+        return false;
+    }
+    let mut head = slice_at(&func.note_idx, orig, NO_NOTE);
+    for _ in 0..func.notes.len() {
+        if head == NO_NOTE {
+            return true;
+        }
+        let Some(note) = func.notes.get(to_idx(head)) else {
+            return false;
+        };
+        if matches!(note.kind, super::mfunc::MNoteKind::Unwind { .. }) {
+            return false;
+        }
+        head = note.next;
+    }
+    head == NO_NOTE
 }
 
 /// Bucket inclusive segments by their final half-point. At point t, an explicit
@@ -734,6 +761,7 @@ fn exclude_physical(
     }
 
     let mut through = [0u32; 64];
+    let mut cold_through = [0u32; 16];
     let mut touched = 0u64;
     let mut last_call = 0;
     let mut sites = calls.iter().peekable();
@@ -742,7 +770,19 @@ fn exclude_physical(
         let mut clobbers = 0;
         if sites.peek().is_some_and(|site| site.def_pt == point) {
             last_call = point;
-            clobbers = sites.next().expect("peeked call").clobbers.clobbered.0;
+            let site = sites.next().expect("peeked call");
+            clobbers = site.clobbers.clobbered.0;
+            if site.cold {
+                // Separate only X0..X15 call clobbers. Argument setup, live results,
+                // and every explicit use/def still constrain the normal busy sweep.
+                let mut bits = clobbers & 0xffff;
+                touched |= bits;
+                clobbers &= !bits;
+                while bits != 0 {
+                    cold_through[to_idx(bits.trailing_zeros())] = point;
+                    bits &= bits - 1;
+                }
+            }
         }
         touched |= mask | clobbers;
         for (mut bits, limit) in [(clobbers, point), (mask, point + 1)] {
@@ -764,7 +804,9 @@ fn exclude_physical(
             while candidates != 0 {
                 let bit = candidates.trailing_zeros();
                 candidates &= candidates - 1;
-                if start < through[to_idx(bit)] {
+                if start < through[to_idx(bit)]
+                    || (bit < 16 && !m.has(VRegMeta::USED_IN_HOT) && start < cold_through[to_idx(bit)])
+                {
                     m.forbidden_phys.0 |= 1u64 << bit;
                 }
             }
@@ -2501,6 +2543,7 @@ struct BlockRaFlags(u8);
 impl BlockRaFlags {
     const NONE: Self = Self(0);
     const HAS_BACKEDGE: u8 = 1 << 0;
+    const HOT_BACKEDGE: u8 = 1 << 3;
     const IN_WORKLIST: u8 = 1 << 1;
     const IN_ORDER: u8 = 1 << 2;
 
@@ -2718,16 +2761,31 @@ pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
             *rank = 0;
         }
         for &root in func.block_order.iter() {
-            stack.push(root);
-            while let Some(block) = stack.pop() {
+            stack.push((root, false));
+            while let Some((block, leaving)) = stack.pop() {
                 let rank = block_ord_pos.get_mut(to_idx(block.0)).ok_or(MRaError::FunctionTooLarge)?;
+                if leaving {
+                    *rank = 2;
+                    continue;
+                }
                 if *rank != 0 {
                     continue;
                 }
                 *rank = 1;
                 preorder.push(block);
+                stack.push((block, true));
                 for &succ in func.block_succs(block).iter().rev() {
-                    stack.push(succ);
+                    // An edge to a completed sibling in a diamond is not a loop.
+                    if slice_at(block_ord_pos, to_idx(succ.0), NONE_U32) == 1 {
+                        block_flags[to_idx(block.0)].set(BlockRaFlags::HAS_BACKEDGE);
+                        if block_raw_weight(opts.block_weights, block) > COLD_EXIT_WEIGHT_MAX
+                            && block_raw_weight(opts.block_weights, succ) >= HOT_BLOCK_WEIGHT_MIN
+                        {
+                            block_flags[to_idx(block.0)].set(BlockRaFlags::HOT_BACKEDGE);
+                        }
+                    } else {
+                        stack.push((succ, false));
+                    }
                 }
             }
         }
@@ -2762,7 +2820,12 @@ pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
                     .checked_mul(2)
                     .and_then(|x| x.checked_add(1))
                     .ok_or(MRaError::FunctionTooLarge)?;
-                call_sites.push(CallSite { def_pt, clobbers: clob });
+                let cold = opts.block_weights.get(b).is_some_and(|&w| w <= COLD_EXIT_WEIGHT_MAX)
+                    && clob.clobbered.0 & 0xffff != 0
+                    && clob.clobbered.0 & preg_mask(opts.spill_base_reg) == 0
+                    && opts.reserved_gprs & (1 << 17) == 0
+                    && can_save_around_call(func, orig);
+                call_sites.push(CallSite { def_pt, clobbers: clob, cold });
             } else if matches!(*op, MOp::Ret) {
                 n_returns += 1;
             }
@@ -2790,23 +2853,6 @@ pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
         slice_set(block_lin_range, b, (lin_s, lin_e));
         slice_set(phys_reach_out, b, phys_gen);
         slice_set(block_phys_kill, b, kill);
-    }
-
-    for &blk in func.block_order.iter() {
-        let b = to_idx(blk.0);
-        let pos = slice_at(block_ord_pos, b, NONE_U32);
-        if pos == NONE_U32 {
-            continue;
-        }
-        for &succ in func.block_succs(blk) {
-            let sp = slice_at(block_ord_pos, to_idx(succ.0), NONE_U32);
-            if sp != NONE_U32 && sp <= pos {
-                if let Some(f) = block_flags.get_mut(b) {
-                    f.set(BlockRaFlags::HAS_BACKEDGE);
-                }
-                break;
-            }
-        }
     }
 
     let max_half_pt = lin_to_orig.len()
@@ -3045,7 +3091,7 @@ pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
         let blk_end_pt = (le - 1).saturating_mul(2).saturating_add(1);
         let raw_w = block_raw_weight(opts.block_weights, blk);
         let eff_w = u64::from(raw_w.max(1));
-        let is_backedge = slice_at(block_flags, b, BlockRaFlags::NONE).has(BlockRaFlags::HAS_BACKEDGE);
+        let edge = slice_at(block_flags, b, BlockRaFlags::NONE);
 
         // Seed `[blk_start_pt, blk_end_pt]` for every `VReg` that is both `live_out[b]` AND
         // defined in `b` so `range_list_shorten_def` shortens it accurately. Pass-through
@@ -3143,7 +3189,7 @@ pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
                 op,
                 &func.copy_pairs,
                 eff_w,
-                is_backedge,
+                edge,
                 vreg_meta,
                 &mut raw_copy_edges,
             );
@@ -3292,6 +3338,11 @@ pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
             }
         }
     }
+    for site in call_sites.iter_mut() {
+        // Reserve X17 for far stores/loads. GotSlot calls hold their target in X16.
+        let pt = to_idx(site.def_pt);
+        site.cold &= has_hot_cold_weights && (busy[pt - 1] | busy[pt]) & (1 << 17) == 0;
+    }
     exclude_physical(vreg_meta, &vreg_ranges, &busy, &call_sites, alloc)?;
     drop(busy);
     drop(sp_epoch);
@@ -3347,7 +3398,6 @@ pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
 
     // The compact ranges and exclusions carry the liveness facts into coloring.
     drop(vreg_range_nodes);
-    drop(call_sites);
     drop(sparse_liveness);
 
     // -------------------------------------------------------------------------
@@ -3357,7 +3407,6 @@ pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
     drop(global_defs);
     drop(upward_uses);
     drop(global_to_vreg);
-    drop(lin_to_orig);
     let (use_offsets, use_points) = build_u32_csr(n_vregs, &uses, alloc)?;
     drop(uses);
     super::mra_chordal::allocate::<PLANT_SKIP_CONFLICT_EDGE>(
@@ -3377,6 +3426,40 @@ pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
     drop(use_offsets);
     drop(use_points);
     drop(raw_copy_edges);
+
+    // Split at the clobber itself. The same register is valid on every incoming
+    // edge and restored before every outgoing edge, including joins and latches.
+    // Query only colored ranges: at most 16 such X registers cross any call.
+    let mut cold_saves = Vec::new_in(alloc);
+    let mut save_slots = Vec::new_in(alloc);
+    if call_sites.iter().any(|site| site.cold) {
+        cold_saves.resize(func.ops.len(), 0u16);
+        for (&meta, &loc) in vreg_meta.iter().zip(alloc_loc.iter()) {
+            let AllocLoc::Reg(PReg::Gpr(hw)) = loc else { continue };
+            if hw >= 16 || !meta.has(VRegMeta::USED_IN_HOT) {
+                continue;
+            }
+            let bit = 1u16 << hw;
+            for &(start, end) in meta_ranges(&vreg_ranges, meta) {
+                let first = call_sites.partition_point(|site| site.def_pt <= start);
+                for site in &call_sites[first..] {
+                    if site.def_pt > end {
+                        break;
+                    }
+                    if site.cold && site.clobbers.clobbered.0 & u64::from(bit) != 0 {
+                        let orig = to_idx(lin_to_orig[to_idx(site.def_pt / 2)]);
+                        cold_saves[orig] |= bit;
+                        // No two calls' local saves overlap. Reuse slots by register rank.
+                        if to_idx(cold_saves[orig].count_ones()) > save_slots.len() {
+                            save_slots.push(spills.alloc_slot(MemSize::X64)?);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    drop(call_sites);
+    drop(lin_to_orig);
     drop(vreg_ranges);
 
     // Tally final per-`VReg` allocation stats, including cold splits.
@@ -3444,6 +3527,15 @@ pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
                 )?;
                 stats.parallel_copies_lowered = stats.parallel_copies_lowered.saturating_add(1);
             } else {
+                let mut bits = slice_at(&cold_saves, orig, 0);
+                let saved = save_slots.iter().take(to_idx(bits.count_ones())).map(move |&off| {
+                    let reg = PReg::Gpr(u8::try_from(bits.trailing_zeros()).expect("caller GPR"));
+                    bits &= bits - 1;
+                    (reg, off)
+                });
+                for (reg, off) in saved.clone() {
+                    out.emit_spill_store(reg, off, MemSize::X64, PReg::X17)?;
+                }
                 rewrite_single_inst(
                     orig,
                     op,
@@ -3459,6 +3551,9 @@ pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
                     live_through[orig],
                     opts.reserved_gprs,
                 )?;
+                for (reg, off) in saved {
+                    out.emit_spill_load(reg, off, MemSize::X64, PReg::X17)?;
+                }
             }
         }
 
@@ -3499,7 +3594,7 @@ fn collect_copy_hints(
     op: &MOp,
     copy_pairs: &[(MReg, MReg)],
     eff_w: u64,
-    is_backedge: bool,
+    edge: BlockRaFlags,
     vreg_meta: &mut [VRegMeta],
     raw_copy_edges: &mut Vec<(u32, u32, u64), Alloc<'_>>,
 ) {
@@ -3539,9 +3634,24 @@ fn collect_copy_hints(
     } else if let MOp::ParallelCopy { start, len } = *op {
         let s = to_idx(start);
         let e = s.saturating_add(usize::from(len)).min(copy_pairs.len());
-        let pw = eff_w.saturating_mul(if is_backedge { 8 } else { 4 });
+        let pw = eff_w.saturating_mul(if edge.has(BlockRaFlags::HAS_BACKEDGE) { 8 } else { 4 });
         for &(dst, src) in subslice(copy_pairs, s, e) {
             record_pair(dst, src, pw, pw);
+        }
+        if edge.has(BlockRaFlags::HOT_BACKEDGE) {
+            // A spilled block argument pays on *every* trip, even when its only
+            // use is another edge copy. Use the latch frequency (already scaled
+            // by loop depth in misel), with a floor for synthetic edge blocks.
+            let cost = eff_w.max(u64::from(HOT_BLOCK_WEIGHT_MIN)).saturating_mul(4);
+            for &(dst, src) in subslice(copy_pairs, s, e) {
+                if let (MReg::V(d), MReg::V(s)) = (dst, src) {
+                    for v in [d, s] {
+                        let meta = &mut vreg_meta[to_idx(v.0)];
+                        meta.weight = meta.weight.saturating_add(cost);
+                        meta.flags |= VRegMeta::USED_IN_HOT;
+                    }
+                }
+            }
         }
     }
 }
@@ -4073,6 +4183,131 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn hot_loop_copy_only_state_survives_cold_call_pressure() {
+        let alloc = test_alloc();
+        let mut f = new_ssa(Os::MacOs);
+        let entry = f.new_block(false);
+        let header = f.new_block(false);
+        let cold = f.new_block(false);
+        let latch = f.new_block(false);
+        let exit = f.new_block(false);
+        let cursor = MReg::V(f.alloc_vreg(VRegClass::Gpr64));
+        let len = MReg::V(f.alloc_vreg(VRegClass::Gpr64));
+        let callee = MReg::V(f.alloc_vreg(VRegClass::Gpr64));
+        let carried = MReg::V(f.alloc_vreg(VRegClass::Gpr64));
+        let next = MReg::V(f.alloc_vreg(VRegClass::Gpr64));
+        f.begin_block(entry);
+        f.push_parallel_copy(&[
+            (cursor, MReg::gpr(0)), (callee, MReg::gpr(1)), (len, MReg::gpr(2)),
+        ], MInstFlags::NONE);
+        f.push_inst(MOp::B { target: header }, MInstFlags::TERMINATOR);
+        f.end_block(entry);
+        f.begin_block(header);
+        f.push_parallel_copy(&[(carried, len)], MInstFlags::NONE);
+        f.push_inst(MOp::Cbz { rt: callee, target: latch, wide: true }, MInstFlags::TERMINATOR);
+        f.end_block(header);
+        f.begin_block(cold);
+        let call = f.push_inst(MOp::Blr { target: callee }, MInstFlags::CALL);
+        f.push_inst(MOp::B { target: latch }, MInstFlags::TERMINATOR);
+        f.end_block(cold);
+        f.begin_block(latch);
+        f.push_inst(MOp::SubImm {
+            dst: next, rn: cursor, imm12: 1, shift12: false, wide: true, sets_flags: false,
+        }, MInstFlags::NONE);
+        f.push_parallel_copy(&[(cursor, next), (len, carried)], MInstFlags::NONE);
+        f.push_inst(MOp::Cbnz { rt: cursor, target: header, wide: true }, MInstFlags::TERMINATOR);
+        f.end_block(latch);
+        f.begin_block(exit);
+        f.push_inst(MOp::Mov { dst: MReg::gpr(0), src: len, wide: true }, MInstFlags::NONE);
+        f.push_inst(MOp::Ret, MInstFlags::TERMINATOR);
+        f.end_block(exit);
+        f.rebuild_cfg(alloc);
+        // No callee registers are free, but cursor, callee and the copy-only length
+        // all cross it. The synthetic latch has a lower weight than the header.
+        let calls = [(call.0, CallClobbers::C_ABI_ARM64)];
+        let opts = MRaOpts {
+            block_weights: &[2, 64, 1, 2, 1], call_clobbers: &calls,
+            reserved_gprs: super::CALLEE_SAVED_GPR_MASK,
+            ..MRaOpts::default()
+        };
+        let out = allocate_mfunc(&mut f, opts, alloc).unwrap();
+        assert_eq!(out.stats.spill_slots_used, 3);
+        for block in [entry, header, latch, exit] {
+            for i in f.block_inst_range(block) {
+                assert!(!matches!(f.ops[i], MOp::Str { .. } | MOp::Ldr { .. }), "{:?}", f.ops[i]);
+            }
+        }
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        {
+            let junk = junk_callee(alloc);
+            let frame = MRaOut { used_callee_saved_gprs: out.used_callee_saved_gprs | (1 << 30), ..out };
+            let code = compile_executable(&f, &frame, alloc);
+            // SAFETY: AAPCS64 (iterations, optional live callee, length), with LR saved.
+            let run: extern "C" fn(u64, u64, u64) -> u64 = unsafe { code.as_fn() };
+            for ptr in [0, junk.code_address()] {
+                assert_eq!(run(5, ptr, 0x1234_5678_9abc_def0), 0x1234_5678_9abc_def0);
+            }
+        }
+    }
+
+    #[test]
+    fn hot_diamond_saves_the_selected_argument_only_at_the_cold_call() {
+        let alloc = test_alloc();
+        let mut f = new_ssa(Os::MacOs);
+        let entry = f.new_block(false);
+        let left = f.new_block(false);
+        let right = f.new_block(false);
+        let join = f.new_block(false);
+        let cold = f.new_block(false);
+        let exit = f.new_block(false);
+        let chosen = MReg::V(f.alloc_vreg(VRegClass::Gpr64));
+        f.begin_block(entry);
+        f.push_inst(MOp::Cbz { rt: MReg::gpr(0), target: right, wide: true }, MInstFlags::TERMINATOR);
+        f.end_block(entry);
+        for (block, input) in [(left, 2), (right, 3)] {
+            f.begin_block(block);
+            f.push_parallel_copy(&[(chosen, MReg::gpr(input))], MInstFlags::NONE);
+            f.push_inst(MOp::B { target: join }, MInstFlags::TERMINATOR);
+            f.end_block(block);
+        }
+        f.begin_block(join);
+        f.push_inst(MOp::Cbz { rt: MReg::gpr(1), target: exit, wide: true }, MInstFlags::TERMINATOR);
+        f.end_block(join);
+        f.begin_block(cold);
+        let call = f.push_inst(MOp::Blr { target: MReg::gpr(1) }, MInstFlags::CALL);
+        f.push_inst(MOp::B { target: exit }, MInstFlags::TERMINATOR);
+        f.end_block(cold);
+        f.begin_block(exit);
+        f.push_inst(MOp::Mov { dst: MReg::gpr(0), src: chosen, wide: true }, MInstFlags::NONE);
+        f.push_inst(MOp::Ret, MInstFlags::TERMINATOR);
+        f.end_block(exit);
+        f.rebuild_cfg(alloc);
+        let calls = [(call.0, CallClobbers::C_ABI_ARM64)];
+        let out = allocate_mfunc(&mut f, MRaOpts {
+            block_weights: &[64, 32, 32, 64, 1, 64], call_clobbers: &calls,
+            reserved_gprs: super::CALLEE_SAVED_GPR_MASK,
+            ..MRaOpts::default()
+        }, alloc).unwrap();
+        assert_eq!(out.stats.spill_slots_used, 1);
+        assert_eq!(f.ops.iter().filter(|op| matches!(op, MOp::Ldr { .. } | MOp::Str { .. })).count(), 2);
+        assert!(matches!(&f.ops[f.block_inst_range(cold)],
+            [MOp::Str { src, addr: a, .. }, MOp::Blr { .. }, MOp::Ldr { dst, addr: b, .. }, MOp::B { .. }]
+            if src == dst && a == b));
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        {
+            let junk = junk_callee(alloc);
+            let frame = MRaOut { used_callee_saved_gprs: 1 << 30, ..out };
+            let code = compile_executable(&f, &frame, alloc);
+            // SAFETY: AAPCS64 (selector, optional live callee, left, right), with LR saved.
+            let run: extern "C" fn(u64, u64, u64, u64) -> u64 = unsafe { code.as_fn() };
+            for ptr in [0, junk.code_address()] {
+                assert_eq!(run(1, ptr, 17, 23), 17);
+                assert_eq!(run(0, ptr, 17, 23), 23);
+            }
+        }
+    }
+
+    #[test]
     fn mra_cold_exit_splitting_keeps_hot_loop_spill_free() {
         let alloc = test_alloc();
         let mut func = new_ssa(Os::MacOs);
@@ -4534,7 +4769,7 @@ pub(super) mod tests {
             let call = f.push_inst(MOp::Bl, MInstFlags::CALL);
             let clobbers = CallClobbers { clobbered: RegSet(1u64 << i) };
             rows.push((call.0, clobbers));
-            sites.push(CallSite { def_pt: 2 * i + 1, clobbers });
+            sites.push(CallSite { def_pt: 2 * i + 1, clobbers, cold: false });
         }
         f.push_inst(MOp::Ret, MInstFlags::TERMINATOR);
         f.end_block(block);
@@ -4578,7 +4813,7 @@ pub(super) mod tests {
         let mut scalar = VRegMeta::new(VRegClass::Fp64);
         scalar.range_len = 1;
         let mut values = [wide, scalar];
-        let call = CallSite { def_pt: 3, clobbers: CallClobbers::EMPTY };
+        let call = CallSite { def_pt: 3, clobbers: CallClobbers::EMPTY, cold: false };
         exclude_physical(&mut values, &[(1, 3)], &[0; 4], &[call], alloc).unwrap();
         assert_eq!(values[0].forbidden_phys.0, 0xffu64 << 40);
         assert_eq!(values[1].forbidden_phys.0, 0);
@@ -6012,7 +6247,7 @@ pub(super) mod tests {
             busy[10 * i..10 * i + 4].fill(1);
         }
         busy[10] |= 2;
-        let call = CallSite { def_pt: 15, clobbers: CallClobbers { clobbered: RegSet(4) } };
+        let call = CallSite { def_pt: 15, clobbers: CallClobbers { clobbered: RegSet(4) }, cold: false };
         busy[15] |= 4;
         let probes: [&[(u32, u32)]; 10] = [
             &[],

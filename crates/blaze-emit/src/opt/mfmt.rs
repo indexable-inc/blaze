@@ -1676,9 +1676,13 @@ fn format_vec_alu<W: fmt::Write>(
             out.write_str(", ")?;
             write_vec_reg(func, rn, "16b", out)
         }
-        VecAluOp::Uaddlp => {
-            out.write_str("uaddlp ")?;
-            write_vec_reg(func, dst, arr, out)?;
+        VecAluOp::Addlp { signed, accumulate } => {
+            if elem_size > 2 {
+                return Err(fmt::Error);
+            }
+            out.write_str(if signed { "s" } else { "u" })?;
+            out.write_str(if accumulate { "adalp " } else { "addlp " })?;
+            write_vec_reg(func, dst, vec_arr_str(elem_size + 1), out)?;
             out.write_str(", ")?;
             write_vec_reg(func, rn, arr, out)
         }
@@ -1688,8 +1692,20 @@ fn format_vec_alu<W: fmt::Write>(
             out.write_str(", ")?;
             write_vec_reg(func, rn, "2d", out)
         }
-        VecAluOp::Umull2d => format_vec_bin(func, "umull", dst, rn, rm, "2s", out),
-        VecAluOp::Umull2_2d => format_vec_bin(func, "umull2", dst, rn, rm, "4s", out),
+        VecAluOp::Mull { signed, high, accumulate } => {
+            if elem_size > 2 {
+                return Err(fmt::Error);
+            }
+            out.write_str(if signed { "s" } else { "u" })?;
+            out.write_str(if accumulate { "mlal" } else { "mull" })?;
+            out.write_str(if high { "2 " } else { " " })?;
+            let src = if high { arr } else { ["8b", "4h", "2s"][usize::from(elem_size)] };
+            write_vec_reg(func, dst, vec_arr_str(elem_size + 1), out)?;
+            out.write_str(", ")?;
+            write_vec_reg(func, rn, src, out)?;
+            out.write_str(", ")?;
+            write_opt_vec_reg(func, rm, src, out)
+        }
         VecAluOp::Uzp2_4s => format_vec_bin(func, "uzp2", dst, rn, rm, "4s", out),
     }
 }

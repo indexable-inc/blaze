@@ -814,20 +814,18 @@ pub enum VecAluOp {
     MoviImm { imm8: u8 },
     /// `cnt vd.16b, vn.16b` (per-byte population count).
     Cnt16b,
-    /// `uaddlp vd.T, vn.T` (`elem_size`: `0=16b->8h, 1=8h->4s, 2=4s->2d`).
-    Uaddlp,
+    /// Pairwise widening add `[SU]ADDLP`, or `[SU]ADALP` into `dst`. Size is the source lane (B/H/S).
+    Addlp { signed: bool, accumulate: bool },
     /// `xtn vd.2s, vn.2d`.
     Xtn2s,
-    /// `umull vd.2d, vn.2s, vm.2s`.
-    Umull2d,
-    /// `umull2 vd.2d, vn.4s, vm.4s`.
-    Umull2_2d,
+    /// `[SU]MULL{2}`, or `[SU]MLAL{2}` into `dst`. Size is the source lane (B/H/S).
+    Mull { signed: bool, high: bool, accumulate: bool },
     /// `uzp2 vd.4s, vn.4s, vm.4s`.
     Uzp2_4s,
 }
 
 impl VecAluOp {
-    /// True if this NEON op reads `dst` in addition to writing it (`bsl`/`bit`/`bif`/`mla`/`mls`/`fmla`/`fmls`/`ins`/`sdot`/`udot`).
+    /// True if this NEON op reads `dst` in addition to writing it.
     #[inline]
     pub const fn is_rmw(self) -> bool {
         matches!(
@@ -843,6 +841,8 @@ impl VecAluOp {
                 | Self::InsElem0 { .. }
                 | Self::Sdot
                 | Self::Udot
+                | Self::Mull { accumulate: true, .. }
+                | Self::Addlp { accumulate: true, .. }
         )
     }
 }
@@ -1740,6 +1740,8 @@ pub enum OperandRole {
     Fp64,
     /// Physical `V(0..=31)`; virtual `Vec128`.
     Vec128,
+    /// Low 64 bits of a SIMD register, virtual `Fp64 | Vec128`.
+    Fp64OrVec,
     /// Physical `V(0..=31)`; virtual `Fp32 | Fp64 | Vec128` (scalar reduction output in `V`).
     FpOrVec,
 }
@@ -2007,6 +2009,7 @@ fn verify_reg(func: &MFunc<'_>, inst: MInst, reg: MReg, role: OperandRole) -> Re
                 OperandRole::Fp32 => actual == VRegClass::Fp32,
                 OperandRole::Fp64 => actual == VRegClass::Fp64,
                 OperandRole::Vec128 => actual == VRegClass::Vec128,
+                OperandRole::Fp64OrVec => matches!(actual, VRegClass::Fp64 | VRegClass::Vec128),
                 OperandRole::FpOrVec => actual.is_fp_or_vec(),
             };
             if !ok {
@@ -2029,7 +2032,8 @@ fn verify_reg(func: &MFunc<'_>, inst: MInst, reg: MReg, role: OperandRole) -> Re
             let ok = match role {
                 OperandRole::GprOrZr => preg.gpr_or_zr_enc().is_some(),
                 OperandRole::GprOrSp => preg.gpr_or_sp_enc().is_some(),
-                OperandRole::Fp32 | OperandRole::Fp64 | OperandRole::Vec128 | OperandRole::FpOrVec => {
+                OperandRole::Fp32 | OperandRole::Fp64 | OperandRole::Vec128
+                | OperandRole::Fp64OrVec | OperandRole::FpOrVec => {
                     preg.vec_enc().is_some()
                 }
             };
@@ -2747,7 +2751,7 @@ fn verify_vec_alu(
             verify_reg(func, inst, dst, OperandRole::Vec128)?;
             verify_reg(func, inst, rn, OperandRole::FpOrVec)?;
         }
-        VecAluOp::Sdot | VecAluOp::Udot | VecAluOp::Umull2d | VecAluOp::Umull2_2d | VecAluOp::Uzp2_4s => {
+        VecAluOp::Sdot | VecAluOp::Udot | VecAluOp::Uzp2_4s => {
             verify_reg(func, inst, dst, OperandRole::Vec128)?;
             verify_reg(func, inst, rn, OperandRole::Vec128)?;
             let Some(m) = rm else {
@@ -2766,8 +2770,18 @@ fn verify_vec_alu(
             verify_reg(func, inst, dst, OperandRole::Vec128)?;
             verify_reg(func, inst, rn, OperandRole::Vec128)?;
         }
-        VecAluOp::Uaddlp => {
+        VecAluOp::Mull { high, .. } => {
             if elem_size > 2 {
+                return Err(MVerifyError::InvalidEncodingOperand { inst });
+            }
+            let m = rm.ok_or(MVerifyError::InvalidEncodingOperand { inst })?;
+            let src = if high { OperandRole::Vec128 } else { OperandRole::Fp64OrVec };
+            verify_reg(func, inst, dst, OperandRole::Vec128)?;
+            verify_reg(func, inst, rn, src)?;
+            verify_reg(func, inst, m, src)?;
+        }
+        VecAluOp::Addlp { .. } => {
+            if elem_size > 2 || rm.is_some() {
                 return Err(MVerifyError::InvalidEncodingOperand { inst });
             }
             verify_reg(func, inst, dst, OperandRole::Vec128)?;
@@ -4028,19 +4042,13 @@ fn encode_vec_alu(
             let n = req_vec(inst, rn)?;
             Ok(0x4e20_5800 | (n << 5) | rd)
         }
-        VecAluOp::Uaddlp => {
-            let rd = req_vec(inst, dst)?;
-            let n = req_vec(inst, rn)?;
-            Ok(0x6e20_2800 | (sz << 22) | (n << 5) | rd)
+        VecAluOp::Addlp { signed, accumulate } => {
+            Ok(enc::addlp_v(sz, signed, accumulate, req_vec(inst, dst)?, req_vec(inst, rn)?))
         }
         VecAluOp::Xtn2s => Ok(enc::xtn_2s(req_vec(inst, dst)?, req_vec(inst, rn)?)),
-        VecAluOp::Umull2d => {
+        VecAluOp::Mull { signed, high, accumulate } => {
             let m = req_vec(inst, rm.ok_or(MEncodeError::InvalidOperand { inst })?)?;
-            Ok(enc::umull_2d(req_vec(inst, dst)?, req_vec(inst, rn)?, m))
-        }
-        VecAluOp::Umull2_2d => {
-            let m = req_vec(inst, rm.ok_or(MEncodeError::InvalidOperand { inst })?)?;
-            Ok(enc::umull2_2d(req_vec(inst, dst)?, req_vec(inst, rn)?, m))
+            Ok(enc::mull_v(sz, signed, high, accumulate, req_vec(inst, dst)?, req_vec(inst, rn)?, m))
         }
         VecAluOp::Uzp2_4s => {
             let m = req_vec(inst, rm.ok_or(MEncodeError::InvalidOperand { inst })?)?;
