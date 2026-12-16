@@ -82,6 +82,7 @@ mod impl_const_params;
 mod impl_sig;
 mod index_arg_coerce;
 mod instance_holes;
+mod instance_regions;
 mod infer_const_arg;
 mod legacy_const;
 mod lower_forms;

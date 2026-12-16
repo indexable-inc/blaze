@@ -7,11 +7,10 @@
 //! `Def` is the item's 128-bit key; blaze-ty's item column holds it in bytes 0..16 of its
 //! `ItemKey`, the rest zero ([`item_key`], [`def_of`]).
 //!
-//! Sorts: the solver's terms are one sort, blaze-ty's three. Regions are `ReStatic`,
-//! `ReParam`, `ReErased` and region variables; consts are `ConstValue`, `ConstParam`, const
-//! variables and `Alias(_, Const, ..)`. A placeholder, a bound variable and an error are made
-//! as types: the solver binds and instantiates only type variables (regions are erased:
-//! solve.md "Not ported"), so it never makes a region or const of those. A child of the wrong
+//! Sorts: the solver's terms are one sort, blaze-ty's three. Higher-ranked lifetimes
+//! instantiate as rigid region placeholders in goals and region variables in candidates.
+//! Invariant relations emit outlives edges, which we solve as equalities under the same
+//! snapshot as the arena's type and const bindings. A child of the wrong
 //! sort (a type as a reference's region) is `Malformed::Sort`, never coerced (rule 3).
 //!
 //! Variables: the solver's variable index is unique across kinds: blaze-ty's index times 8
@@ -30,13 +29,93 @@ use blaze_ty::{
     Region, RegionKind, Ty, TyCx, TyKind, UintTy, Universe, VarId, VarKind,
 };
 
+impl super::InferCtxIn<'_, '_> {
+    /// Retain the binder so each use of a higher-ranked assumption gets fresh regions.
+    pub(crate) fn assume_bound(&mut self, goal: crate::ty::Goal, binders: u32) {
+        let pred = self.pred(goal);
+        self.env_clauses.push(blaze_solve::assembly::Clause { pred, bound: binders });
+        self.env = None;
+    }
+}
+
 /// The solver's view of one task's blaze-ty context.
 pub struct Terms<'a> {
-    pub cx: TyCx<'a>,
+    pub cx: TermCx<'a>,
     /// List interning scratch shared with typeck. Each writer clears it before use.
     pub(super) args: Vec<Arg, Alloc<'a>>,
     /// Scratch: the goals relating emitted.
     goals: Vec<blaze_ty::Pred, Alloc<'a>>,
+}
+
+/// Typeck probes snapshot the arena directly, outside the solver's own snapshots.
+/// Keep their region marks here so a probe also undoes changes to preexisting roots.
+pub struct TermCx<'a> {
+    arena: TyCx<'a>,
+    probes: Vec<TermsSnapshot, Alloc<'a>>,
+    re_binds: Vec<Option<Region>, Alloc<'a>>,
+    /// Only unbound roots are assigned, so undo always restores an empty slot.
+    re_log: Vec<u32, Alloc<'a>>,
+}
+
+#[derive(Clone, Copy)]
+pub struct TermsSnapshot {
+    ty: blaze_ty::Snapshot,
+    re_log: usize,
+    probes: usize,
+}
+
+impl<'a> core::ops::Deref for TermCx<'a> {
+    type Target = TyCx<'a>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.arena
+    }
+}
+
+impl<'a> core::ops::DerefMut for TermCx<'a> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.arena
+    }
+}
+
+impl TermCx<'_> {
+    fn mark(&mut self) -> TermsSnapshot {
+        TermsSnapshot { ty: self.arena.snapshot(), re_log: self.re_log.len(), probes: self.probes.len() }
+    }
+
+    fn rewind(&mut self, s: TermsSnapshot) {
+        self.arena.rollback_to(s.ty);
+        self.probes.truncate(s.probes);
+        for &v in &self.re_log[s.re_log..] {
+            self.re_binds[v as usize] = None;
+        }
+        self.re_log.truncate(s.re_log);
+    }
+
+    fn keep(&mut self, s: TermsSnapshot) {
+        self.arena.commit(s.ty);
+        if !self.arena.vars.in_snapshot() {
+            self.re_log.clear();
+        }
+    }
+
+    pub fn snapshot(&mut self) -> blaze_ty::Snapshot {
+        let s = self.mark();
+        self.probes.push(s);
+        s.ty
+    }
+
+    pub fn rollback_to(&mut self, ty: blaze_ty::Snapshot) {
+        let at = self.probes.iter().rposition(|s| s.ty == ty).expect("open typeck probe");
+        let s = self.probes[at];
+        self.rewind(s);
+    }
+
+    pub fn commit(&mut self, ty: blaze_ty::Snapshot) {
+        let s = self.probes.pop().expect("open typeck probe");
+        assert_eq!(s.ty, ty, "typeck probes commit innermost first");
+        self.keep(s);
+    }
 }
 
 /// The arena key of a solver def.
@@ -263,11 +342,22 @@ fn met(n: Node) -> Met {
 
 impl<'a> Terms<'a> {
     pub fn new_in(alloc: Alloc<'a>) -> Terms<'a> {
-        Terms { cx: TyCx::new_in(alloc), args: Vec::new_in(alloc), goals: Vec::new_in(alloc) }
+        Terms {
+            cx: TermCx {
+                arena: TyCx::new_in(alloc),
+                probes: Vec::new_in(alloc),
+                re_binds: Vec::new_in(alloc),
+                re_log: Vec::new_in(alloc),
+            },
+            args: Vec::new_in(alloc),
+            goals: Vec::new_in(alloc),
+        }
     }
 
     pub(super) fn oversized(&self, max_bytes: usize, max_rows: usize) -> bool {
         self.cx.bytes() > max_bytes || self.args.capacity() > max_rows || self.goals.capacity() > max_rows
+            || self.cx.re_binds.capacity() > max_rows || self.cx.re_log.capacity() > max_rows
+            || self.cx.probes.capacity() > max_rows
     }
 
     /// Only the variable tables have a public rewind. Recreate the interner so even
@@ -276,9 +366,12 @@ impl<'a> Terms<'a> {
         self.cx.vars.rollback_to(root);
         let mut fresh = TyCx::new_in(alloc);
         core::mem::swap(&mut fresh.vars, &mut self.cx.vars);
-        self.cx = fresh;
+        self.cx.arena = fresh;
         self.args.clear();
         self.goals.clear();
+        self.cx.probes.clear();
+        self.cx.re_binds.clear();
+        self.cx.re_log.clear();
     }
 
     #[track_caller]
@@ -420,6 +513,62 @@ impl<'a> Terms<'a> {
         }
     }
 
+    fn resolve_region(&self, mut r: Region) -> Region {
+        // Links always join distinct roots. No path compression across snapshots.
+        for _ in 0..self.cx.re_binds.len() {
+            let RegionKind::Var(v) = self.cx.tys.region_kind(r) else { break };
+            let Some(&Some(next)) = self.cx.re_binds.get(v as usize) else { break };
+            r = next;
+        }
+        r
+    }
+
+    fn equate_regions(&mut self, a: Region, b: Region) -> bool {
+        use RegionKind::{Bound, Canonical, EarlyParam, Erased, Error, LateParam, Placeholder, Static, Var};
+
+        let a = self.resolve_region(a);
+        let b = self.resolve_region(b);
+        if a == b {
+            return true;
+        }
+        let (v, value) = match (self.cx.tys.region_kind(a), self.cx.tys.region_kind(b)) {
+            (Erased | EarlyParam(_) | LateParam(..) | Error, _)
+            | (_, Erased | EarlyParam(_) | LateParam(..) | Error) => return true,
+            (Bound(..) | Canonical(_), _) | (_, Bound(..) | Canonical(_)) => return false,
+            (Placeholder(..), Placeholder(..) | Static) | (Static, Placeholder(..)) => return false,
+            (Static, Static) => return true,
+            (Var(x), Var(y)) => {
+                // The representative must have the more restrictive universe.
+                if self.cx.vars.region_universe(x) < self.cx.vars.region_universe(y) {
+                    (y, a)
+                } else {
+                    (x, b)
+                }
+            }
+            (Var(x), Placeholder(u, _)) => {
+                if !self.cx.vars.region_universe(x).can_name(u) {
+                    return false;
+                }
+                (x, b)
+            }
+            (Placeholder(u, _), Var(y)) => {
+                if !self.cx.vars.region_universe(y).can_name(u) {
+                    return false;
+                }
+                (y, a)
+            }
+            (Var(v), Static) | (Static, Var(v)) => (v, Region::STATIC),
+        };
+        let i = v as usize;
+        if self.cx.re_binds.len() <= i {
+            self.cx.re_binds.resize(i + 1, None);
+        }
+        debug_assert!(self.cx.re_binds[i].is_none());
+        self.cx.re_log.push(v);
+        self.cx.re_binds[i] = Some(value);
+        true
+    }
+
     /// Relates and hands back the alias pairs relating deferred.
     fn relate(
         &mut self,
@@ -431,27 +580,27 @@ impl<'a> Terms<'a> {
         let (Some(x), Some(y)) = (self.node(a)?.arg(), self.node(b)?.arg()) else {
             return Err(sort(a.0, Met::List));
         };
-        let snap = self.cx.snapshot();
+        use blaze_solve::Tys as _;
+
+        let snap = self.snapshot();
         let got = match how {
             Relate::Lazy => self.cx.eq(x, y, &mut AllInvariant),
             Relate::Structural => self.cx.unify_structurally(x, y, &mut AllInvariant),
         };
-        let region_conflict = got.is_ok()
-            && self.cx.outlives().iter().any(|o| {
-                matches!(
-                    (self.cx.tys.region_kind(o.longer), self.cx.tys.region_kind(o.shorter)),
-                    (RegionKind::Placeholder(..), RegionKind::Static)
-                )
-            });
+        if got.is_ok() {
+            for i in 0..self.cx.outlives().len() {
+                let edge = self.cx.outlives()[i];
+                if !self.equate_regions(edge.longer, edge.shorter) {
+                    self.rollback_to(snap);
+                    self.goals.clear();
+                    return Ok(false);
+                }
+            }
+        }
         self.goals.clear();
         self.cx.take_goals(&mut self.goals);
         self.cx.clear_outlives();
-        if region_conflict {
-            self.goals.clear();
-            self.cx.rollback_to(snap);
-            return Ok(false);
-        }
-        self.cx.commit(snap);
+        self.commit(snap);
         match got {
             Ok(_) => {
                 for &g in self.goals.iter() {
@@ -472,8 +621,8 @@ impl<'a> Terms<'a> {
 }
 
 impl<'a> blaze_solve::Tys for Terms<'a> {
-    type Snapshot = blaze_ty::Snapshot;
-    const REGIONS_BIND: bool = false;
+    type Snapshot = TermsSnapshot;
+    const REGIONS_BIND: bool = true;
 
     fn kind(&self, t: STy) -> K {
         let Some(n) = self.cx.tys.node_at(t.0) else { panic!("blaze-typeck: term {} is not in the arena", t.0) };
@@ -487,7 +636,6 @@ impl<'a> blaze_solve::Tys for Terms<'a> {
                 RegionKind::Static => K::ReStatic,
                 RegionKind::Var(v) => svar(VarKind::Region, v),
                 RegionKind::Placeholder(u, v) => K::RePlaceholder(u.0, v),
-                // Regions are erased in the solver (solve.md, "Not ported").
                 RegionKind::LateParam(..) | RegionKind::Erased => K::ReErased,
                 RegionKind::Error => K::Error,
                 RegionKind::Canonical(v) => K::Canonical(v),
@@ -759,7 +907,10 @@ impl<'a> blaze_solve::Tys for Terms<'a> {
             Some(n) => match (n.as_ty(), n.as_const()) {
                 (Some(ty), _) => STy(self.cx.probe(ty).node().bits()),
                 (_, Some(c)) => STy(self.cx.probe_const(c).node().bits()),
-                (None, None) => t,
+                (None, None) => match n.as_region() {
+                    Some(r) => STy(self.resolve_region(r).node().bits()),
+                    None => t,
+                },
             },
             None => t,
         }
@@ -769,16 +920,16 @@ impl<'a> blaze_solve::Tys for Terms<'a> {
         self.relate(a, b, how, deferred)
     }
 
-    fn snapshot(&mut self) -> blaze_ty::Snapshot {
-        self.cx.snapshot()
+    fn snapshot(&mut self) -> TermsSnapshot {
+        self.cx.mark()
     }
 
-    fn rollback_to(&mut self, s: blaze_ty::Snapshot) {
-        self.cx.rollback_to(s);
+    fn rollback_to(&mut self, s: TermsSnapshot) {
+        self.cx.rewind(s);
     }
 
-    fn commit(&mut self, s: blaze_ty::Snapshot) {
-        self.cx.commit(s);
+    fn commit(&mut self, s: TermsSnapshot) {
+        self.cx.keep(s);
     }
 
     fn bindings_len(&self) -> u32 {
@@ -797,6 +948,63 @@ impl<'a> blaze_solve::Tys for Terms<'a> {
             .unwrap_or(0);
         (most as u32) * 8
     }
+}
+
+#[cfg(test)]
+#[test]
+fn repeated_region_is_one_binding_across_relations_and_probes() -> Result<(), SolveError> {
+    use blaze_solve::Tys as _;
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut terms = Terms::new_in(alloc);
+    let mut deferred = Vec::new_in(alloc);
+    let a = terms.mk(K::RePlaceholder(1, 0))?;
+    let b = terms.mk(K::RePlaceholder(1, 1))?;
+    let r = terms.fresh(SVarKind::Region)?;
+    let repeated = terms.mk_list(&[r, r])?;
+    let distinct = terms.mk_list(&[a, b])?;
+    let lhs = terms.mk(K::Adt(SDef(1), repeated))?;
+    let rhs = terms.mk(K::Adt(SDef(1), distinct))?;
+    assert!(!terms.relate(lhs, rhs, Relate::Lazy, &mut deferred)?);
+    assert_eq!(terms.shallow_resolve(r), r);
+
+    let snap = terms.snapshot();
+    assert!(terms.relate(r, a, Relate::Lazy, &mut deferred)?);
+    assert!(!terms.relate(b, r, Relate::Lazy, &mut deferred)?);
+    assert_eq!(terms.shallow_resolve(r), a);
+    terms.rollback_to(snap);
+    assert_eq!(terms.shallow_resolve(r), r);
+
+    let probe = terms.cx.snapshot();
+    let snap = terms.snapshot();
+    assert!(terms.relate(b, r, Relate::Structural, &mut deferred)?);
+    terms.commit(snap);
+    assert_eq!(terms.shallow_resolve(r), b);
+    terms.cx.rollback_to(probe);
+    assert_eq!(terms.shallow_resolve(r), r);
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn region_union_cannot_leak_a_newer_placeholder() -> Result<(), SolveError> {
+    use blaze_solve::Tys as _;
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut terms = Terms::new_in(alloc);
+    let mut deferred = Vec::new_in(alloc);
+    let outer = terms.fresh(SVarKind::Region)?;
+    let a = terms.mk(K::RePlaceholder(1, 0))?;
+    let inner = terms.fresh(SVarKind::Region)?;
+    let erased = terms.mk(K::ReErased)?;
+    let static_r = terms.mk(K::ReStatic)?;
+    assert!(terms.relate(outer, inner, Relate::Lazy, &mut deferred)?);
+    assert!(terms.relate(inner, erased, Relate::Lazy, &mut deferred)?);
+    assert!(!terms.relate(inner, a, Relate::Lazy, &mut deferred)?);
+    assert!(terms.relate(static_r, inner, Relate::Lazy, &mut deferred)?);
+    assert_eq!(terms.shallow_resolve(outer), static_r);
+    assert!(!terms.relate(a, inner, Relate::Lazy, &mut deferred)?);
+    Ok(())
 }
 
 #[cfg(test)]

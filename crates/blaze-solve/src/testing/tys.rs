@@ -315,14 +315,23 @@ impl Tys for TestTys {
                 continue;
             }
             let (kx, ky) = (self.nodes[x.0 as usize], self.nodes[y.0 as usize]);
-            if matches!(
-                (kx, ky),
-                (TyKind::RePlaceholder(..), TyKind::ReStatic) | (TyKind::ReStatic, TyKind::RePlaceholder(..))
-            ) {
-                fail(self, deferred);
-                return Ok(false);
-            }
             if is_region(kx) || is_region(ky) {
+                // Erased and parametric regions impose no equality, even on fresh slots.
+                let rigid = |k| matches!(k, TyKind::RePlaceholder(..) | TyKind::ReStatic);
+                let slot = |k| matches!(k, TyKind::Infer(Var { kind: VarKind::Region, .. }));
+                if rigid(kx) && rigid(ky) && kx != ky {
+                    fail(self, deferred);
+                    return Ok(false);
+                }
+                if let TyKind::Infer(v) = kx {
+                    if v.kind == VarKind::Region && (rigid(ky) || slot(ky)) {
+                        self.bind(v, y);
+                    }
+                } else if let TyKind::Infer(v) = ky {
+                    if v.kind == VarKind::Region && rigid(kx) {
+                        self.bind(v, x);
+                    }
+                }
                 continue;
             }
             // `Error` relates to anything, but a variable still binds to it.

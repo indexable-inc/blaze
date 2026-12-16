@@ -1259,7 +1259,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
     /// Computes `(size, align, is_bool, needs_drop)` for a field type when building a
     /// [`SoaLayoutPlan`] inside `blaze-typeck` (explicit worklist stack, bounded depth, zero recursion).
-    fn soa_field_layout(&mut self, root_ty: Ty) -> Result<(u32, u32, bool, bool), Stop> {
+    /// A missing layout disqualifies the entire row from layout-based elision.
+    fn soa_field_layout(&mut self, root_ty: Ty) -> Result<Option<(u32, u32, bool, bool)>, Stop> {
+        fn aligned(offset: u32, align: u32) -> Option<u32> {
+            let rem = offset % align;
+            offset.checked_add(if rem == 0 { 0 } else { align - rem })
+        }
+
         enum Frame {
             Array { count: u32 },
             Agg { start: usize, end: usize, next: usize, child_depth: u32, offset: u32, max_align: u32, any_drop: bool },
@@ -1273,18 +1279,17 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         loop {
             if let Some(val) = resolved.take() {
                 let Some(top) = stack.last_mut() else {
-                    return Ok(val);
+                    return Ok(Some(val));
                 };
                 match top {
                     Frame::Array { count } => {
                         let count = *count;
                         stack.pop();
                         let (es, ea, _, ed) = val;
-                        resolved = Some(if es == 0 || count == 0 {
-                            (0, ea, false, ed)
-                        } else {
-                            (es.saturating_mul(count), ea, false, ed)
-                        });
+                        let Some(size) = es.checked_mul(count) else {
+                            return Ok(None);
+                        };
+                        resolved = Some((size, ea, false, ed));
                     }
                     Frame::Agg { start, end, next, child_depth, offset, max_align, any_drop } => {
                         let (sz, al, _, dr) = val;
@@ -1295,28 +1300,24 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             *any_drop = true;
                         }
                         if sz > 0 {
-                            let rem = *offset % al;
-                            if rem != 0 {
-                                *offset = offset.saturating_add(al - rem);
-                            }
-                            *offset = offset.saturating_add(sz);
+                            let Some(end_offset) = aligned(*offset, al).and_then(|off| off.checked_add(sz)) else {
+                                return Ok(None);
+                            };
+                            *offset = end_offset;
                         }
-                        if let Some(&child_ty) = (*next < *end).then(|| pending.get(*next)).flatten() {
+                        if *next < *end {
+                            let child_ty = pending[*next];
                             *next += 1;
                             cur = (child_ty, *child_depth);
                         } else {
-                            let mut off = *offset;
                             let ma = *max_align;
+                            let Some(off) = aligned(*offset, ma) else {
+                                return Ok(None);
+                            };
                             let drop_flag = *any_drop;
                             let base = *start;
                             stack.pop();
                             pending.truncate(base);
-                            if off > 0 {
-                                let rem = off % ma;
-                                if rem != 0 {
-                                    off = off.saturating_add(ma - rem);
-                                }
-                            }
                             resolved = Some((off, ma, false, drop_flag));
                         }
                     }
@@ -1324,25 +1325,15 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 continue;
             }
 
-            let (mut ty, mut depth) = cur;
-            loop {
-                if depth >= 16 {
-                    resolved = Some((8, 8, false, true));
-                    break;
-                }
-                ty = self.ty.shallow_resolve(ty);
-                if let TyView::Pat(base, _) = self.view(ty) {
-                    ty = base;
-                    depth += 1;
-                    continue;
-                }
-                break;
-            }
-            if resolved.is_some() {
-                continue;
+            let (ty, depth) = cur;
+            if depth >= 16 {
+                return Ok(None);
             }
 
-            match self.view(ty) {
+            let start = pending.len();
+            let view = self.view(ty);
+            match view {
+                TyView::Pat(base, _) => cur = (base, depth + 1),
                 TyView::Bool => resolved = Some((1, 1, true, false)),
                 TyView::Char => resolved = Some((4, 4, false, false)),
                 TyView::Int(IntTy::I8) | TyView::Uint(UintTy::U8) => resolved = Some((1, 1, false, false)),
@@ -1358,34 +1349,32 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 TyView::Int(IntTy::I128) | TyView::Uint(UintTy::U128) | TyView::Float(FloatTy::F128) => {
                     resolved = Some((16, 16, false, false));
                 }
+                TyView::Int(IntTy::Bits(_)) | TyView::Uint(UintTy::Bits(_)) => return Ok(None),
                 TyView::Never => resolved = Some((0, 1, false, false)),
                 TyView::Ref(_, inner) | TyView::Ptr(_, inner) => {
-                    resolved = Some(if self.is_unsized_tail(inner)? { (16, 8, false, false) } else { (8, 8, false, false) });
+                    // An unresolved tail may still require pointer metadata.
+                    let tail = self.struct_tail(inner)?;
+                    if self.ty.prop_state(tail, blaze_ty::Prop::IS_SIZED) == blaze_ty::PropState::True {
+                        resolved = Some((8, 8, false, false));
+                    } else if matches!(self.view(tail), TyView::Str | TyView::Slice(_) | TyView::Dynamic(_)) {
+                        resolved = Some((16, 8, false, false));
+                    } else {
+                        return Ok(None);
+                    }
                 }
                 TyView::FnPtr(..) => resolved = Some((8, 8, false, false)),
                 TyView::Tuple(l) | TyView::Record(_, l) => {
-                    let n = self.ty.list_len(l);
-                    if n == 0 {
-                        resolved = Some((0, 1, false, false));
-                    } else {
-                        let start = pending.len();
-                        for i in 0..n {
-                            pending.push(self.ty.list_get(l, i));
-                        }
-                        let end = pending.len();
-                        if let Some(&first) = pending.get(start) {
-                            stack.push(Frame::Agg { start, end, next: start + 1, child_depth: depth + 1, offset: 0, max_align: 1, any_drop: false });
-                            cur = (first, depth + 1);
-                        } else {
-                            resolved = Some((0, 1, false, false));
-                        }
+                    for i in 0..self.ty.list_len(l) {
+                        pending.push(self.ty.list_get(l, i));
                     }
                 }
                 TyView::Array(elem, len_ty) => {
                     let resolved_len = self.ty.shallow_resolve(len_ty);
-                    let count = match self.view(resolved_len) {
-                        TyView::ConstValue { bits, .. } => u32::try_from(bits).unwrap_or(1),
-                        _ => 1,
+                    let TyView::ConstValue { bits, .. } = self.view(resolved_len) else {
+                        return Ok(None);
+                    };
+                    let Ok(count) = u32::try_from(bits) else {
+                        return Ok(None);
                     };
                     stack.push(Frame::Array { count });
                     cur = (elem, depth + 1);
@@ -1396,35 +1385,52 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         continue;
                     }
                     let Some(adt) = self.reads.adt(k)? else {
-                        resolved = Some((8, 8, false, true));
-                        continue;
+                        return Ok(None);
                     };
                     if adt.kind != AdtKind::Struct {
-                        resolved = Some((8, 8, false, true));
-                        continue;
+                        return Ok(None);
                     }
                     let Some(v) = adt.variants.first() else {
-                        resolved = Some((0, 1, false, false));
-                        continue;
+                        return Ok(None);
                     };
-                    let fields = adt.fields.get(v.fields.range()).unwrap_or(&[]);
-                    if fields.is_empty() {
-                        resolved = Some((0, 1, false, false));
-                        continue;
-                    }
-                    let start = pending.len();
+                    let Some(fields) = adt.fields.get(v.fields.range()) else {
+                        return Ok(None);
+                    };
                     for &field in fields {
                         pending.push(self.lower(adt.types, field.ty, Lower::Args(args), Cause::Body)?);
                     }
-                    let end = pending.len();
-                    if let Some(&first) = pending.get(start) {
-                        stack.push(Frame::Agg { start, end, next: start + 1, child_depth: depth + 1, offset: 0, max_align: 1, any_drop: false });
-                        cur = (first, depth + 1);
-                    } else {
-                        resolved = Some((0, 1, false, false));
-                    }
                 }
-                _ => resolved = Some((8, 8, false, false)),
+                TyView::Str
+                | TyView::Union(_)
+                | TyView::OutRef(_)
+                | TyView::Slice(_)
+                | TyView::FnDef(..)
+                | TyView::Closure(..)
+                | TyView::ClosureOf { .. }
+                | TyView::CoroutineOf { .. }
+                | TyView::Future(..)
+                | TyView::Param(_)
+                | TyView::Alias { .. }
+                | TyView::Opaque(..)
+                | TyView::Infer(_)
+                | TyView::Error
+                | TyView::ConstValue { .. }
+                | TyView::ConstParam(_)
+                | TyView::ConstInfer(_)
+                | TyView::Dynamic(_)
+                | TyView::ExTrait(..)
+                | TyView::ExProj { .. }
+                | TyView::ExAuto(_)
+                | TyView::Foreign(_) => return Ok(None),
+            }
+            if let Some(&first) = pending.get(start) {
+                stack.push(Frame::Agg {
+                    start, end: pending.len(), next: start + 1, child_depth: depth + 1,
+                    offset: 0, max_align: 1, any_drop: false,
+                });
+                cur = (first, depth + 1);
+            } else if matches!(view, TyView::Tuple(_) | TyView::Record(..) | TyView::Adt(..)) {
+                resolved = Some((0, 1, false, false));
             }
         }
     }
@@ -1457,7 +1463,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 return Ok(None);
             };
             let fty = self.lower(adt.types, field.ty, Lower::Args(args), Cause::Body)?;
-            let (size, align, is_bool, needs_drop) = self.soa_field_layout(fty)?;
+            let Some((size, align, is_bool, needs_drop)) = self.soa_field_layout(fty)? else {
+                return Ok(None);
+            };
             descs.push(SoaFieldDesc::new(field_id, size, align, is_bool, needs_drop));
             info.push((field.name, fty));
         }
@@ -1502,7 +1510,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 return Ok(None);
             };
             let fty = self.ty.list_get(field_tys, idx_u32);
-            let (size, align, is_bool, needs_drop) = self.soa_field_layout(fty)?;
+            let Some((size, align, is_bool, needs_drop)) = self.soa_field_layout(fty)? else {
+                return Ok(None);
+            };
             descs.push(SoaFieldDesc::new(field_id, size, align, is_bool, needs_drop));
             info.push((name, fty));
         }
@@ -2429,6 +2439,59 @@ mod tests {
     use blaze_ty::pat_ty::{IdxIntTy, LenRefinedIdx, SoaColumnLayout, SymLen};
 
     use super::*;
+
+    #[test]
+    fn soa_layout_requires_complete_representable_fields() {
+        use crate::fixture::{Bb, Fx};
+        use crate::infer::InferCtx;
+        use crate::machine::Plant;
+        use crate::world::Reads;
+
+        let h = heap();
+        let alloc = h.alloc();
+        let mut body = Bb::new();
+        let root = body.bool();
+        let mut world = Fx::new();
+        let param = world.param(0);
+        let row = world.strukt("Row", 1, &[("field", param)]);
+        world.finish();
+        let mut cx = InferCtx::new_in(alloc);
+        let reads = Reads::new_in(&world, alloc);
+        let mut m = Machine::new_in(body.view(ItemKey(42), root), reads, &mut cx, Plant::None, alloc)
+            .expect("checker");
+
+        let byte = m.common.u8_;
+        let one = m.len_value(1).expect("length");
+        let mut nested = byte;
+        for _ in 0..15 {
+            nested = m.mk(TyView::Array(nested, one)).expect("nested array");
+        }
+        assert_eq!(m.soa_field_layout(nested), Ok(Some((1, 1, false, false))));
+        let args = m.mk_list(&[nested]).expect("row arguments");
+        assert!(matches!(m.soa_layout_for_adt(row, args), Ok(Some(_))));
+        let too_deep = m.mk(TyView::Array(nested, one)).expect("depth 16");
+        let n = m.mk(TyView::ConstParam(0)).expect("const parameter");
+        let unknown = m.mk(TyView::Array(byte, n)).expect("symbolic array");
+        let generic = m.mk(TyView::Param(0)).expect("generic type");
+        let pointer = m.mk(TyView::Ptr(Mutbl::Not, generic)).expect("unknown pointer width");
+        let large = m.len_value(u64::from(u32::MAX) + 1).expect("oversized length");
+        let too_many = m.mk(TyView::Array(byte, large)).expect("oversized array");
+        let max = m.len_value(u64::from(u32::MAX)).expect("maximum length");
+        let full = m.mk(TyView::Array(byte, max)).expect("maximum array");
+        assert_eq!(m.soa_field_layout(full), Ok(Some((u32::MAX, 1, false, false))));
+        let two = m.len_value(2).expect("length");
+        let product = m.mk(TyView::Array(full, two)).expect("size overflow");
+        let fields = m.mk_list(&[full, byte]).expect("fields");
+        let sum = m.mk(TyView::Tuple(fields)).expect("aggregate overflow");
+        let fields = m.mk_list(&[full, m.common.usize_]).expect("fields");
+        let padding = m.mk(TyView::Tuple(fields)).expect("padding overflow");
+
+        for field in [too_deep, unknown, pointer, too_many, product, sum, padding] {
+            assert_eq!(m.soa_field_layout(field), Ok(None));
+            let args = m.mk_list(&[field]).expect("row arguments");
+            assert!(matches!(m.soa_layout_for_adt(row, args), Ok(None)));
+        }
+    }
 
     #[test]
     fn for_range_over_soa_elides_bounds_checks_across_all_sibling_columns() {
