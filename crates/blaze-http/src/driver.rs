@@ -85,7 +85,7 @@ use blaze_core::{
     dgram::{Batch, DgramError, Ecn, Options as DgramOptions, Slots},
     sockopt::{Ask as SockAsk, UdpOptions},
 };
-use blaze_own::{Arc, BTreeMap, CollectIn, SharedAlloc, String, Vec, VecDeque};
+use blaze_own::{Arc, BTreeMap, BTreeSet, CollectIn, SharedAlloc, String, Vec, VecDeque};
 
 use crate::{
     Client, Completion, ConnId, Error, Event, Io, Kind, Request, RequestId,
@@ -181,7 +181,7 @@ pub struct Loop<'a> {
     client: Client<'a>,
     /// The client's: every table of the loop's, and every text it tells the client.
     alloc: SharedAlloc<'a>,
-    /// Its tags are `base..base + TAGS`.
+    /// Its tags are `base..base + TAGS`, wrapping at u64::MAX.
     base: u64,
     /// The next tag, from `base`.
     next: u64,
@@ -196,6 +196,7 @@ pub struct Loop<'a> {
     running: BTreeMap<RequestId, Option<Duration>, SharedAlloc<'a>>,
     /// The requests past `most`, in the order asked.
     queued: VecDeque<(RequestId, Request<'a>, Option<Duration>), SharedAlloc<'a>>,
+    queued_ids: BTreeSet<RequestId, SharedAlloc<'a>>,
     /// The deadline of the timer in flight, if one is.
     armed: Option<Duration>,
     now: Duration,
@@ -223,6 +224,7 @@ impl<'a> Loop<'a> {
             most: most.max(1),
             running: BTreeMap::new_in(alloc),
             queued: VecDeque::new_in(alloc),
+            queued_ids: BTreeSet::new_in(alloc),
             armed: None,
             now: Duration::ZERO,
             #[cfg(test)]
@@ -239,7 +241,7 @@ impl<'a> Loop<'a> {
 
     /// Whether `tag` is one of this loop's: its completion goes to [`Loop::complete`].
     pub fn owns(&self, tag: Tag) -> bool {
-        tag.0 >= self.base && tag.0 - self.base < TAGS
+        tag.0.wrapping_sub(self.base) < TAGS
     }
 
     /// The client, for what it says (its pool, its config).
@@ -264,7 +266,7 @@ impl<'a> Loop<'a> {
             "blaze-http's driver named {TAGS} effects from base {}: its tags are spent",
             self.base
         );
-        let tag = self.base + self.next;
+        let tag = self.base.wrapping_add(self.next);
         self.next += 1;
         self.flying.insert(tag, op);
         Tag(tag)
@@ -293,7 +295,7 @@ impl<'a> Loop<'a> {
     /// until an asker woke it) would start the request already late by that wait, its timeout
     /// spent before it asked anything.
     pub fn ask(&mut self, id: RequestId, request: Request<'a>, until: Option<Duration>) {
-        if self.running.contains_key(&id) || self.queued.iter().any(|(it, ..)| *it == id) {
+        if self.running.contains_key(&id) || self.queued_ids.contains(&id) {
             let error = Error { url: request.url, kind: Kind::InUse };
             self.told.push_back(Told::Event(Event::Failed { request: id, error }));
             return;
@@ -306,6 +308,7 @@ impl<'a> Loop<'a> {
             }
             return;
         }
+        self.queued_ids.insert(id);
         self.queued.push_back((id, request, until));
     }
 
@@ -317,7 +320,9 @@ impl<'a> Loop<'a> {
     /// The asker of `id` went away: it tells nothing more. A queued request that takes its
     /// place starts at the next [`Loop::step`] ([`Loop::ask`]).
     pub fn cancel(&mut self, id: RequestId) {
-        self.queued.retain(|(it, ..)| *it != id);
+        if self.queued_ids.remove(&id) {
+            self.queued.retain(|(it, ..)| *it != id);
+        }
         if self.running.remove(&id).is_some() {
             self.client.cancel(id);
         }
@@ -335,6 +340,7 @@ impl<'a> Loop<'a> {
         let mut any = false;
         while self.running.len() < self.most {
             let Some((id, request, until)) = self.queued.pop_front() else { break };
+            self.queued_ids.remove(&id);
             any = true;
             match self.client.request(id, request) {
                 Ok(()) => {
@@ -367,6 +373,7 @@ impl<'a> Loop<'a> {
         self.queued.retain(|(id, _, until)| {
             let over = until.is_some_and(|at| at <= now);
             if over {
+                self.queued_ids.remove(id);
                 self.told.push_back(Told::TimedOut(*id));
             }
             !over
@@ -378,6 +385,10 @@ impl<'a> Loop<'a> {
     /// into effects and moved to `out` (with this loop's own), and its deadline is armed. `out`
     /// is a `std` vector: [`Driver::submit`] takes one.
     pub fn step(&mut self, now: Duration, out: &mut std::vec::Vec<Effect>) {
+        self.step_with(now, out, |_| {});
+    }
+
+    fn step_with(&mut self, now: Duration, out: &mut std::vec::Vec<Effect>, mut report: impl FnMut(&mut Self)) {
         self.advance(now);
         // Each pass drains what the client asked; doing it may tell the client more (a send on
         // a connection not open is broken at once), and an end lets a queued request start.
@@ -393,6 +404,11 @@ impl<'a> Loop<'a> {
                     self.running.remove(&event.request());
                 }
                 self.told.push_back(Told::Event(event));
+            }
+            // A collector acknowledging a body can reopen its receive window.
+            // Drain those asks before arming the timer and going to sleep.
+            if !self.told.is_empty() {
+                report(self);
             }
             if !self.fill() && !any {
                 break;
@@ -454,7 +470,7 @@ impl<'a> Loop<'a> {
     fn open(&self, conn: ConnId) -> Option<Conn> {
         match self.conns.get(&conn) {
             Some(Slot::Open { socket, .. }) => Some(*socket),
-            _ => None,
+            Some(Slot::Opening) | None => None,
         }
     }
 
@@ -462,7 +478,7 @@ impl<'a> Loop<'a> {
     fn take_recv(&mut self, conn: ConnId) -> Option<(Conn, std::vec::Vec<u8>)> {
         match self.conns.get_mut(&conn) {
             Some(Slot::Open { socket, recv, .. }) => Some((*socket, mem::take(recv))),
-            _ => None,
+            Some(Slot::Opening) | None => None,
         }
     }
 
@@ -470,7 +486,7 @@ impl<'a> Loop<'a> {
     fn take_send(&mut self, conn: ConnId) -> Option<(Conn, std::vec::Vec<u8>)> {
         match self.conns.get_mut(&conn) {
             Some(Slot::Open { socket, send, .. }) => Some((*socket, mem::take(send))),
-            _ => None,
+            Some(Slot::Opening) | None => None,
         }
     }
 
@@ -1243,14 +1259,14 @@ fn serve_with_peer(driver: &mut impl Driver, mut core: Loop<'static>, mut peer: 
                     core.cancel(id);
                 }
                 Message::CancelKey { key } => {
-                    if let Some(ps) = peer.as_mut()
-                        && let Some((is_peer, id)) = ps.key_to_req.remove(&key)
-                    {
-                        askers.remove(&id);
-                        if is_peer {
-                            ps.peer_loop.cancel(id);
-                        } else {
-                            core.cancel(id);
+                    if let Some(ps) = peer.as_mut() {
+                        if let Some((is_peer, id)) = ps.key_to_req.remove(&key) {
+                            askers.remove(&id);
+                            if is_peer {
+                                ps.peer_loop.cancel(id);
+                            } else {
+                                core.cancel(id);
+                            }
                         }
                     }
                 }
@@ -1267,31 +1283,33 @@ fn serve_with_peer(driver: &mut impl Driver, mut core: Loop<'static>, mut peer: 
                     next_sleep += 1;
                 }
                 Message::Stop => {
-                    if let Some(ps) = peer.as_ref()
-                        && let UdpState::Ready { sock } | UdpState::Stopped { sock } = ps.udp
-                    {
-                        effects.push(Effect::Unbind { sock, tag: Tag(ps.next_send_tag) });
-                        driver.submit(&mut effects);
+                    if let Some(ps) = peer.as_ref() {
+                        if let UdpState::Ready { sock } | UdpState::Stopped { sock } = ps.udp {
+                            effects.push(Effect::Unbind { sock, tag: Tag(ps.next_send_tag) });
+                            driver.submit(&mut effects);
+                        }
                     }
                     return;
                 }
             }
         }
         let now = driver.now();
-        core.step(now, &mut effects);
-        while let Some(told) = core.next_told() {
-            let (unified, keys) = match peer.as_mut() {
-                Some(ps) => (Some(&ps.events), Some(&mut ps.key_to_req)),
-                None => (None, None),
-            };
-            tell(&mut core, &mut askers, &mut sleeps, unified, keys, told);
-        }
+        core.step_with(now, &mut effects, |core| {
+            while let Some(told) = core.next_told() {
+                let (unified, keys) = match peer.as_mut() {
+                    Some(ps) => (Some(&ps.events), Some(&mut ps.key_to_req)),
+                    None => (None, None),
+                };
+                tell(core, &mut askers, &mut sleeps, unified, keys, told);
+            }
+        });
         let mut retries = core.retries().idempotent;
         if let Some(ps) = peer.as_mut() {
-            ps.peer_loop.step(now, &mut effects);
-            while let Some(told) = ps.peer_loop.next_told() {
-                tell(&mut ps.peer_loop, &mut askers, &mut sleeps, Some(&ps.events), Some(&mut ps.key_to_req), told);
-            }
+            ps.peer_loop.step_with(now, &mut effects, |core| {
+                while let Some(told) = core.next_told() {
+                    tell(core, &mut askers, &mut sleeps, Some(&ps.events), Some(&mut ps.key_to_req), told);
+                }
+            });
             retries = retries.saturating_add(ps.peer_loop.retries().idempotent);
         }
         shared.retries.store(retries, Ordering::Relaxed);
@@ -1322,7 +1340,7 @@ fn serve_with_peer(driver: &mut impl Driver, mut core: Loop<'static>, mut peer: 
             match peer.as_mut() {
                 Some(ps) if ps.peer_loop.owns(completion.tag) => ps.peer_loop.complete(completion),
                 Some(ps) if completion.tag.0 >= UDP_BASE => ps.udp_done(completion, &mut effects),
-                _ => panic!("blaze-http's driver thread: {completion:?} names no effect it asked"),
+                Some(_) | None => panic!("blaze-http's driver thread: {completion:?} names no effect it asked"),
             }
         }
     }
@@ -1356,7 +1374,7 @@ fn tell(
     match (asker, told) {
         // An asker that went away has posted its cancel, which the loop reads next.
         (Asker::Events(events), Told::Event(event)) => _ = events.send(event),
-        (Asker::Events(_), _) => {}
+        (Asker::Events(_), Told::TimedOut(_) | Told::Woke(_)) => {}
         (Asker::Collect { key, to, head, body }, told) => {
             let fetched = match told {
                 Told::Event(Event::Head { url, status, headers, .. }) => {
@@ -1396,7 +1414,7 @@ fn tell(
                     }
                 }
             }
-            if ends {
+            if ends && matches!(to, CollectTo::Unified) {
                 ended_key = Some(*key);
             }
         }
@@ -1404,7 +1422,9 @@ fn tell(
     if ends {
         askers.remove(&id);
         if let (Some(key), Some(map)) = (ended_key, key_to_req) {
-            map.remove(&key);
+            if map.get(&key).is_some_and(|(_, current)| *current == id) {
+                map.remove(&key);
+            }
         }
     }
 }

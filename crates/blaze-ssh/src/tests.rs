@@ -70,6 +70,100 @@ Host bastion
 }
 
 #[test]
+fn host_globs_and_match_boundaries() {
+    assert!(glob_match("**Api-?*.EXAMPLE", "api-a.example"));
+    assert!(!glob_match("**Api-?*.EXAMPLE", "api-.example"));
+    assert!(glob_match("caf?", "café"));
+    assert!(!glob_match("caf??", "café"));
+    assert!(glob_match("*-?", "café-β"));
+    let alloc = heap().alloc();
+    let cfg = parse_config(
+        "Host api\n Port 0\nMatch user other\n User hidden\nHost db\n User deploy\n",
+        ConfigLimits::SHIPPED,
+        alloc,
+    );
+    let api = with alloc = alloc { cfg.resolve("api") };
+    assert_eq!(api.port, None);
+    assert!(api.user.is_none());
+    let db = with alloc = alloc { cfg.resolve("db") };
+    assert_eq!(db.user.as_ref().map(|s| s.as_str()), Some("deploy"));
+}
+
+#[test]
+fn proxy_jump_and_command_share_first_match_precedence() {
+    let alloc = heap().alloc();
+    let cfg = parse_config(
+        "Host jump\n ProxyJump relay\n ProxyCommand ignored\n\
+         Host command\n ProxyCommand nc %h %p\nHost *\n ProxyJump fallback\n",
+        ConfigLimits::SHIPPED,
+        alloc,
+    );
+    let jump = with alloc = alloc { cfg.resolve("jump") };
+    assert_eq!(jump.proxy_jump.as_ref().map(|s| s.as_str()), Some("relay"));
+    assert!(jump.proxy_command.is_none());
+    let command = with alloc = alloc { cfg.resolve("command") };
+    assert_eq!(command.proxy_command.as_ref().map(|s| s.as_str()), Some("nc %h %p"));
+    assert!(command.proxy_jump.is_none());
+}
+
+#[test]
+fn include_depth_and_request_are_owned_by_the_loader() {
+    let alloc = heap().alloc();
+    let limits = ConfigLimits { max_include_depth: 1, ..ConfigLimits::SHIPPED };
+    let mut loader = ConfigLoader::new("Include child\nInclude ../outside", limits, alloc);
+    loader.feed_files(&["Host unsolicited"], 0);
+    for _ in 0..2 {
+        let LoadStep::NeedInclude(path) = loader.poll() else { panic!("missing request") };
+        assert_eq!(path.as_str(), "child");
+    }
+    loader.feed_files(&["Include grandchild\nHost accepted"], 0);
+    let LoadStep::Done(cfg) = loader.poll() else { panic!("unexpected nested request") };
+    let hosts = cfg.list_hosts(8, alloc);
+    assert_eq!(hosts.len(), 1);
+    assert_eq!(hosts[0].alias.as_str(), "accepted");
+}
+
+#[test]
+fn includes_skip_oversized_files_without_applying_a_prefix() {
+    let alloc = heap().alloc();
+    let limits = ConfigLimits { max_file_bytes: 16, ..ConfigLimits::SHIPPED };
+    let mut loader = ConfigLoader::new("Include parts/*", limits, alloc);
+    let LoadStep::NeedInclude(path) = loader.poll() else { panic!("missing request") };
+    assert_eq!(path.as_str(), "parts/*");
+    loader.feed_files(&["Host bad\n User deploy", "Host ok"], 2);
+    let LoadStep::Done(cfg) = loader.poll() else { panic!("unexpected request") };
+    let hosts = cfg.list_hosts(8, alloc);
+    assert_eq!(hosts.len(), 1);
+    assert_eq!(hosts[0].alias.as_str(), "ok");
+}
+
+#[test]
+fn conditional_includes_are_never_loaded_globally() {
+    let alloc = heap().alloc();
+    let mut loader = ConfigLoader::new(
+        "Host api\n Include api.conf\nMatch user ops\n Include ops.conf\n",
+        ConfigLimits::SHIPPED,
+        alloc,
+    );
+    let LoadStep::Done(cfg) = loader.poll() else { panic!("conditional include requested") };
+    assert!(cfg.includes.is_empty());
+}
+
+#[test]
+fn user_and_hostname_require_one_word() {
+    let alloc = heap().alloc();
+    let cfg = parse_config(
+        "Host api\n User ops extra\n HostName api.example extra\n Port 2222\n",
+        ConfigLimits::SHIPPED,
+        alloc,
+    );
+    let api = with alloc = alloc { cfg.resolve("api") };
+    assert!(api.user.is_none());
+    assert!(api.hostname.is_none());
+    assert_eq!(api.port, Some(2222));
+}
+
+#[test]
 fn bounded_includes_preserve_order_and_release_unread_paths() {
     let counting = Counting::new(heap().alloc());
     let erased = Erased::new(&counting);
@@ -79,7 +173,7 @@ fn bounded_includes_preserve_order_and_release_unread_paths() {
         let mut loader = ConfigLoader::new("Include first second", limits, alloc);
         let LoadStep::NeedInclude(path) = loader.poll() else { panic!("missing include") };
         assert_eq!(path.as_str(), "second");
-        loader.feed_files(&["Host a\nHost b\nHost c\nInclude child1 child2"], 2);
+        loader.feed_files(&["Include child1 child2\nHost a\nHost b\nHost c"], 2);
         let LoadStep::NeedInclude(path) = loader.poll() else { panic!("missing nested include") };
         assert_eq!(path.as_str(), "child2");
         // Abandon this loader while the root and nested paths are both pending.
@@ -92,10 +186,11 @@ fn parse_known_hosts_skips_hashed_and_extracts_ports() {
     let alloc = heap().alloc();
     let raw = "\
 # comment
-|1|hashed== ssh-ed25519 AAAA
-github.com,140.82.121.3 ssh-ed25519 AAAA
-[blaze-vm.local]:2222 ssh-ed25519 AAAA
-@revoked old.example.com ssh-rsa AAAA
+|1|hashed== ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+github.com,140.82.121.3 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+[blaze-vm.local]:2222 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+@revoked old.example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+@cert-authority ca.example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
 ";
     let hosts = parse_known_hosts(raw, 32, alloc);
     assert_eq!(hosts.len(), 3);
@@ -103,6 +198,140 @@ github.com,140.82.121.3 ssh-ed25519 AAAA
     assert_eq!(hosts[0].port, None);
     assert_eq!(hosts[2].host.as_str(), "blaze-vm.local");
     assert_eq!(hosts[2].port, Some(2222));
+}
+
+#[test]
+fn known_hosts_excludes_invalid_ports_and_hashes_in_lists() {
+    let raw = "\
+[bad]:abc ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+[zero]:0 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+[overflow]:65536 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+mixed,|1|salt|hash ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+excluded,!excluded ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+*.example,api? ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+mismatch ssh-rsa AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+malformed ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA!
+short ssh-ed25519 AAAA
+example,example ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+";
+    let hosts = parse_known_hosts(raw, 32, heap().alloc());
+    assert_eq!(hosts.len(), 1);
+    assert_eq!(hosts[0].host.as_str(), "example");
+}
+
+#[test]
+fn bsh1_rejects_invalid_headers_and_trailing_payload() {
+    with alloc = heap().alloc() {
+        let mut bad_magic = FrameCodec::new(FrameLimits::SHIPPED);
+        bad_magic.push_bytes(b"BSH2\0\0\0\0\x0b");
+        assert_eq!(bad_magic.next_message(), Err(FrameError::BadMagic));
+
+        let mut oversized = FrameCodec::new(FrameLimits { max_payload_bytes: 8 });
+        oversized.push_bytes(b"BSH1\x09\0\0\0");
+        assert_eq!(
+            oversized.next_message(),
+            Err(FrameError::PayloadTooLarge { len: 9, max: 8 })
+        );
+
+        let mut trailing = FrameCodec::new(FrameLimits::SHIPPED);
+        trailing.push_bytes(b"BSH1\x09\0\0\0\x0b");
+        trailing.push_bytes(&1_u64.to_le_bytes());
+        trailing.push_bytes(&[0]);
+        assert!(trailing.next_message().is_err());
+    };
+}
+
+#[test]
+fn bsh1_requires_version_one_canonical_flags_and_utf8_cursor_boundaries() {
+    with alloc = heap().alloc() {
+        let mut hello = FrameCodec::new(FrameLimits::SHIPPED);
+        hello.push_bytes(b"BSH1\x07\0\0\0\x01\x02\0\x01\0\0\0a");
+        assert!(hello.next_message().is_err());
+
+        let mut output = FrameCodec::new(FrameLimits::SHIPPED);
+        output.push_bytes(b"BSH1\x0e\0\0\0\x04");
+        output.push_bytes(&1_u64.to_le_bytes());
+        output.push_bytes(b"\x02\x01\0\0\0a");
+        assert!(output.next_message().is_err());
+
+        let mut request = FrameCodec::new(FrameLimits::SHIPPED);
+        request.push_bytes(b"BSH1\x12\0\0\0\x07");
+        request.push_bytes(&1_u64.to_le_bytes());
+        request.push_bytes(b"\x02\0\0\0\xc3\xa9\x01\0\0\0");
+        assert!(request.next_message().is_err());
+    };
+}
+
+#[test]
+fn bsh1_invalid_outbound_messages_leave_existing_bytes_unchanged() {
+    with alloc = heap().alloc() {
+        let mut wire = List::new();
+        wire.data_mut().extend_from_slice(b"prefix");
+        let hello = Message::Hello { version: 2, client_id: Text::from_str("client") };
+        FrameCodec::encode(&hello, wire.data_mut());
+        assert_eq!(&wire[..], b"prefix");
+
+        let request = Message::CompleteReq { req_id: 1, line: Text::from_str("é"), cursor: 1 };
+        FrameCodec::encode(&request, wire.data_mut());
+        assert_eq!(&wire[..], b"prefix");
+    };
+}
+
+#[test]
+fn bsh1_rejects_unknown_tags_invalid_utf8_and_impossible_lengths() {
+    with alloc = heap().alloc() {
+        let mut unknown = FrameCodec::new(FrameLimits::SHIPPED);
+        unknown.push_bytes(b"BSH1\0\0\0\0\xff");
+        assert_eq!(unknown.next_message(), Err(FrameError::UnknownTag(255)));
+
+        let mut invalid = FrameCodec::new(FrameLimits::SHIPPED);
+        invalid.push_bytes(b"BSH1\x07\0\0\0\x01\x01\0\x01\0\0\0\xff");
+        assert_eq!(invalid.next_message(), Err(FrameError::InvalidUtf8));
+
+        let mut truncated = FrameCodec::new(FrameLimits::SHIPPED);
+        truncated.push_bytes(b"BSH1\x06\0\0\0\x01\x01\0");
+        truncated.push_bytes(&u32::MAX.to_le_bytes());
+        assert_eq!(truncated.next_message(), Err(FrameError::Truncated));
+    };
+}
+
+#[test]
+fn bsh1_completion_count_must_not_be_clamped() {
+    let mut codec = with alloc = heap().alloc() { FrameCodec::new(FrameLimits::SHIPPED) };
+    // 4096 encoded items, each with two empty strings and a false flag.
+    codec.push_bytes(b"BSH1");
+    codec.push_bytes(&(12_u32 + 4096 * 9).to_le_bytes());
+    codec.push_bytes(&[8]);
+    codec.push_bytes(&1_u64.to_le_bytes());
+    codec.push_bytes(&4097_u32.to_le_bytes());
+    codec.push_bytes(&[0; 4096 * 9]);
+    assert!(codec.next_message().is_err());
+}
+
+#[test]
+fn bsh1_drains_valid_prefix_before_header_error() {
+    let mut codec = with alloc = heap().alloc() { FrameCodec::new(FrameLimits::SHIPPED) };
+    codec.push_bytes(b"BSH1\x08\0\0\0\x0b\x01\0\0\0\0\0\0\0BSH2\0\0\0\0\x0b");
+    assert_eq!(codec.next_message(), Ok(Some(Message::Ping { seq: 1 })));
+    assert_eq!(codec.next_message(), Err(FrameError::BadMagic));
+}
+
+#[test]
+fn bsh1_receive_limit_failure_is_sticky() {
+    let mut wire = [0_u8; 3 * 17];
+    // Each Ping fits individually, but the batch exceeds the receive limit.
+    for frame in wire.chunks_exact_mut(17) {
+        frame[..9].copy_from_slice(b"BSH1\x08\0\0\0\x0b");
+    }
+    let mut codec = with alloc = heap().alloc() {
+        FrameCodec::new(FrameLimits { max_payload_bytes: 16 })
+    };
+    codec.push_bytes(&wire);
+    assert_eq!(codec.next_message(), Ok(Some(Message::Ping { seq: 0 })));
+    assert_eq!(codec.next_message(), Ok(Some(Message::Ping { seq: 0 })));
+    let error = codec.next_message().expect_err("receive limit");
+    codec.push_bytes(&wire[..17]);
+    assert_eq!(codec.next_message(), Err(error));
 }
 
 #[test]

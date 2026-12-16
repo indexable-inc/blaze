@@ -131,7 +131,9 @@ impl<M> Inbox<M> {
 
     /// Moves everything posted so far into `into`, in `into`'s allocator.
     pub fn take<A: core::alloc::Allocator>(&self, into: &mut blaze_own::Vec<M, A>) {
-        into.extend(self.from.try_iter());
+        // Concurrent producers must not keep a single driver turn running forever.
+        let posted = self.from.len();
+        into.extend(self.from.try_iter().take(posted));
     }
 }
 

@@ -24,12 +24,12 @@ pub(crate) fn len(value: u64) -> usize {
 /// Appends `value`, which is at most [`MAX`]: every value the core writes is a `u32`, a stream
 /// ID or a length, all below it.
 pub(crate) fn put<A: Allocator>(out: &mut Vec<u8, A>, value: u64) {
-    debug_assert!(value <= MAX, "{value} is past QUIC's variable-length integers");
+    assert!(value <= MAX, "{value} is past QUIC's variable-length integers");
     match len(value) {
         1 => out.push(value as u8),
         2 => out.extend_from_slice(&(0x4000 | value as u16).to_be_bytes()),
         4 => out.extend_from_slice(&(0x8000_0000 | value as u32).to_be_bytes()),
-        _ => out.extend_from_slice(&(0xc000_0000_0000_0000 | (value & MAX)).to_be_bytes()),
+        _ => out.extend_from_slice(&(0xc000_0000_0000_0000 | value).to_be_bytes()),
     }
 }
 
@@ -55,7 +55,8 @@ mod tests {
     /// RFC 9000, appendix A.1's examples.
     #[test]
     fn the_rfc_examples_round_trip() {
-        let cases: [(&[u8], u64); 4] = [
+        let cases: [(&[u8], u64); 5] = [
+            (&[0xff; 8], MAX),
             (&[0xc2, 0x19, 0x7c, 0x5e, 0xff, 0x14, 0xe8, 0x8c], 151_288_809_941_952_652),
             (&[0x9d, 0x7f, 0x3e, 0x7d], 494_878_333),
             (&[0x7b, 0xbd], 15_293),

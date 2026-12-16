@@ -212,6 +212,15 @@ impl<'a> Tickets<'a> {
                 ),
             )
         })?;
+        if value.alpn() != ALPN
+            || value.issued_unix_s != ticket.issued_unix_s
+            || value.lifetime_s != ticket.lifetime_s
+        {
+            return Err(config_error(
+                alloc,
+                format_args!("ticket for {} has inconsistent times or a non-h3 ALPN", ticket.server_name),
+            ));
+        }
         self.keep(ticket.server_name.as_str(), OwnBox::new_in(value, alloc), alloc);
         Ok(())
     }
@@ -257,7 +266,9 @@ pub fn server_tls<'a>(
     let mut tls = TlsServerConfig::new(&identity.cert_der, &identity.key_der).map_err(|why| {
         config_error(alloc, format_args!("blaze-tls did not take the certificate and key: {why}"))
     })?;
-    let _ = tls.alpn.push(ALPN);
+    if !tls.alpn.push(ALPN) {
+        return Err(config_error(alloc, format_args!("server TLS refused the h3 ALPN")));
+    }
     let ticket_key = crate::roots::os_random_32().map_err(|()| {
         config_error(alloc, format_args!("OS random for server ticket key failed"))
     })?;
@@ -282,7 +293,9 @@ pub(crate) fn client<'a>(
     alloc: SharedAlloc<'a>,
 ) -> Result<Client<'a>, Error<'a>> {
     let mut tls = TlsClientConfig::new();
-    let _ = tls.alpn.push(ALPN);
+    if !tls.alpn.push(ALPN) {
+        return Err(config_error(alloc, format_args!("client TLS refused the h3 ALPN")));
+    }
     let verifier: Arc<dyn CertVerifier + Send + Sync, SharedAlloc<'a>> = match &config.trust {
         Trust::Pinned(pins) => Arc::new_in(PinnedVerifier { pins: pins.clone() }, alloc),
         Trust::Roots(roots) => Arc::new_in(RootsVerifier { roots: StdArc::clone(roots) }, alloc),
@@ -506,7 +519,7 @@ mod der {
             (usize::from(first), rest)
         } else {
             let n = usize::from(first & 0x7f);
-            if n == 0 || n > 4 || rest.len() < n {
+            if n == 0 || n > 4 || rest.len() < n || rest[0] == 0 || (n == 1 && rest[0] < 128) {
                 return Err(DerWhy::LengthForm);
             }
             (rest[..n].iter().fold(0usize, |acc, it| (acc << 8) | usize::from(*it)), &rest[n..])
@@ -526,7 +539,10 @@ mod der {
     }
 
     pub(super) fn read(cert: &[u8]) -> Result<Facts, DerWhy> {
-        let (cert, _) = expect(cert, SEQUENCE, DerPart::Certificate)?;
+        let (cert, trailing) = expect(cert, SEQUENCE, DerPart::Certificate)?;
+        if !trailing.is_empty() {
+            return Err(DerWhy::NotA(DerPart::Certificate));
+        }
         let (tbs, _) = expect(cert, SEQUENCE, DerPart::TbsCertificate)?;
         let mut rest = tbs;
         if rest.first() == Some(&VERSION) {
@@ -538,7 +554,10 @@ mod der {
         }
         let (validity, rest) = expect(rest, SEQUENCE, DerPart::Validity)?;
         let (before_tag, before, validity) = element(validity)?;
-        let (after_tag, after, _) = element(validity)?;
+        let (after_tag, after, trailing) = element(validity)?;
+        if !trailing.is_empty() {
+            return Err(DerWhy::NotA(DerPart::Validity));
+        }
         let not_before_s = time(before_tag, before)?;
         let not_after_s = time(after_tag, after)?;
         // The subject, then the subject's public key info.
@@ -546,8 +565,12 @@ mod der {
         let (spki, _) = expect(rest, SEQUENCE, DerPart::SubjectPublicKeyInfo)?;
         let (algorithm, _) = expect(spki, SEQUENCE, DerPart::KeyAlgorithm)?;
         let (oid, params) = expect(algorithm, OID, DerPart::KeyAlgorithmOid)?;
-        let p256 =
-            oid == EC_PUBLIC_KEY && matches!(element(params), Ok((OID, curve, _)) if curve == P256);
+        let p256 = if oid == EC_PUBLIC_KEY {
+            let (curve, trailing) = expect(params, OID, DerPart::KeyAlgorithmOid)?;
+            curve == P256 && trailing.is_empty()
+        } else {
+            false
+        };
         Ok(Facts { not_before_s, not_after_s, p256 })
     }
 
@@ -577,12 +600,15 @@ mod der {
         let (month, day) = (digits(at..at + 2)?, digits(at + 2..at + 4)?);
         let (hour, minute, second) =
             (digits(at + 4..at + 6)?, digits(at + 6..at + 8)?, digits(at + 8..at + 10)?);
-        if !(1..=12).contains(&month)
-            || !(1..=31).contains(&day)
-            || hour > 23
-            || minute > 59
-            || second > 60
-        {
+        let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+        let days = match month {
+            2 if leap => 29,
+            2 => 28,
+            4 | 6 | 9 | 11 => 30,
+            1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+            _ => return Err(DerWhy::TimeRange),
+        };
+        if !(1..=days).contains(&day) || hour > 23 || minute > 59 || second > 59 {
             return Err(DerWhy::TimeRange);
         }
         if year < 1970 {
@@ -607,6 +633,12 @@ mod der {
         use super::*;
 
         #[test]
+        fn lengths_use_the_shortest_der_form() {
+            assert_eq!(element(&[SEQUENCE, 0x81, 0]), Err(DerWhy::LengthForm));
+            assert_eq!(element(&[SEQUENCE, 0x82, 0, 128]), Err(DerWhy::LengthForm));
+        }
+
+        #[test]
         fn times_read_as_unix_seconds() {
             assert_eq!(time(UTC_TIME, b"700101000000Z"), Ok(0));
             assert_eq!(time(UTC_TIME, b"261031180000Z"), Ok(1_793_469_600));
@@ -614,6 +646,9 @@ mod der {
             assert_eq!(time(GENERALIZED_TIME, b"20000229000000Z"), Ok(951_782_400));
             assert_eq!(time(UTC_TIME, b"261031180000+0100"), Err(DerWhy::TimeForm));
             assert_eq!(time(UTC_TIME, b"261331180000Z"), Err(DerWhy::TimeRange));
+            assert_eq!(time(UTC_TIME, b"260229000000Z"), Err(DerWhy::TimeRange));
+            assert_eq!(time(UTC_TIME, b"260431000000Z"), Err(DerWhy::TimeRange));
+            assert_eq!(time(GENERALIZED_TIME, b"21000229000000Z"), Err(DerWhy::TimeRange));
         }
     }
 }

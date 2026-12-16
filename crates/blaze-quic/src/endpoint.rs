@@ -5,8 +5,8 @@
 use core::net::SocketAddr;
 use core::time::Duration;
 
-use blaze_own::{BTreeMap, SharedAlloc, Vec, VecDeque};
-use blaze_tls::{QuicTicketData, derive_initial_keys};
+use blaze_own::{BTreeMap, BTreeSet, SharedAlloc, Vec};
+use blaze_tls::{HandshakeError, QuicTicketData, TlsError, derive_initial_keys};
 
 use crate::config::{ClientConfig, EndpointConfig, ServerConfig};
 use crate::conn::{ClientOpen, Connection, ServerOpen};
@@ -31,7 +31,7 @@ pub struct Endpoint<'a> {
     next_handle: usize,
     cid_map: BTreeMap<ConnectionId, ConnectionHandle, SharedAlloc<'a>>,
     handle_cids: BTreeMap<usize, (ConnectionId, Option<ConnectionId>), SharedAlloc<'a>>,
-    seen_ticket_nonces: VecDeque<[u8; 8], SharedAlloc<'a>>,
+    seen_ticket_nonces: BTreeSet<[u8; 8], SharedAlloc<'a>>,
     alloc: SharedAlloc<'a>,
 }
 
@@ -52,7 +52,7 @@ impl<'a> Endpoint<'a> {
             next_handle: 0,
             cid_map: BTreeMap::new_in(alloc),
             handle_cids: BTreeMap::new_in(alloc),
-            seen_ticket_nonces: VecDeque::new_in(alloc),
+            seen_ticket_nonces: BTreeSet::new_in(alloc),
             alloc,
         }
     }
@@ -64,13 +64,19 @@ impl<'a> Endpoint<'a> {
 
     fn next_cid(&mut self, tag: u8) -> ConnectionId {
         let seq = self.next_cid_seq;
-        self.next_cid_seq = self.next_cid_seq.wrapping_add(1);
         let mut h = blaze_sha256::Sha256::new();
         h.update(b"blaze-quic-cid-v1:");
         h.update(&[tag]);
         h.update(&self.cid_seed);
         h.update(&seq.to_le_bytes());
         let digest = h.finish();
+        // Start a fresh sequence under a new seed rather than repeating generated CIDs.
+        if let Some(next) = seq.checked_add(1) {
+            self.next_cid_seq = next;
+        } else {
+            self.cid_seed = digest;
+            self.next_cid_seq = 0;
+        }
         ConnectionId::from_slice(&digest[..DEFAULT_CID_LEN]).expect("8 <= 20")
     }
 
@@ -78,29 +84,28 @@ impl<'a> Endpoint<'a> {
         &mut self,
         local_cid: ConnectionId,
         orig_dcid: Option<ConnectionId>,
-    ) -> ConnectionHandle {
-        let handle = ConnectionHandle(self.next_handle);
-        self.next_handle = self.next_handle.wrapping_add(1);
-        self.cid_map.insert(local_cid, handle);
-        if let Some(orig) = orig_dcid
-            && orig != local_cid
+    ) -> Option<ConnectionHandle> {
+        if self.cid_map.contains_key(&local_cid)
+            || orig_dcid.is_some_and(|orig| orig == local_cid || self.cid_map.contains_key(&orig))
         {
+            return None;
+        }
+        let handle = ConnectionHandle(self.next_handle);
+        self.next_handle = self.next_handle.checked_add(1)?;
+        self.cid_map.insert(local_cid, handle);
+        if let Some(orig) = orig_dcid {
             self.cid_map.insert(orig, handle);
         }
         self.handle_cids.insert(handle.0, (local_cid, orig_dcid));
-        handle
+        Some(handle)
     }
 
     fn try_consume_ticket_nonce(&mut self, nonce: [u8; 8]) -> bool {
-        if self.seen_ticket_nonces.iter().any(|n| *n == nonce) {
-            return false;
-        }
         if self.seen_ticket_nonces.len() >= MAX_REPLAY_NONCES {
             // Replay filter full: fail closed (reject 0-RTT rather than evicting active nonces).
             return false;
         }
-        self.seen_ticket_nonces.push_back(nonce);
-        true
+        self.seen_ticket_nonces.insert(nonce)
     }
 
     /// Initiate a new outbound client QUIC connection to `remote`.
@@ -114,6 +119,12 @@ impl<'a> Endpoint<'a> {
         conn_seed: [u8; 64],
         now_unix_secs: u64,
     ) -> Result<(ConnectionHandle, Connection<'a>), ConnectError> {
+        let mut config = config;
+        config.transport.normalize_timers().map_err(|()| {
+            ConnectError::Tls(TlsError::Handshake(HandshakeError::PolicyViolation(
+                "QUIC idle timeout exceeds the wire limit",
+            )))
+        })?;
         let local_cid = self.next_cid(b'C');
         let remote_cid = self.next_cid(b'D');
         let conn = Connection::new_client(
@@ -131,7 +142,7 @@ impl<'a> Endpoint<'a> {
             ticket,
             self.alloc,
         )?;
-        let handle = self.alloc_handle(local_cid, None);
+        let handle = self.alloc_handle(local_cid, None).ok_or(ConnectError::TooManyConnections)?;
         Ok((handle, conn))
     }
 
@@ -143,7 +154,11 @@ impl<'a> Endpoint<'a> {
         remote: SocketAddr,
         datagram: &[u8],
     ) -> Option<DatagramEvent<'a>> {
-        let hdr = inspect_packet(datagram, DEFAULT_CID_LEN).ok()?;
+        // Discard malformed and oversized UDP datagrams before allocating routed copies.
+        if datagram.len() > 65_527 {
+            return None;
+        }
+        let Ok(hdr) = inspect_packet(datagram, DEFAULT_CID_LEN) else { return None };
         let dcid = match hdr {
             PacketHeader::Long { dcid, .. } | PacketHeader::Short { dcid, .. } => dcid,
         };
@@ -158,20 +173,21 @@ impl<'a> Endpoint<'a> {
             ));
         }
         // RFC 9000 §7.2 + §14.1: New connection requires QUIC v1 Initial, DCID >= 8 bytes, datagram >= 1200 bytes.
-        if let PacketHeader::Long { ty: LongPacketType::Initial, version, dcid, scid, .. } = hdr
-            && version == QUIC_VERSION_1
-            && dcid.len() >= 8
-            && datagram.len() >= 1200
-        {
-            return Some(DatagramEvent::NewConnection(Incoming {
-                now,
-                remote,
-                dcid,
-                scid,
-                bytes: Vec::from_slice_in(datagram, self.alloc),
-            }));
+        let PacketHeader::Long {
+            ty: LongPacketType::Initial, version: QUIC_VERSION_1, scid, ..
+        } = hdr else {
+            return None;
+        };
+        if dcid.len() < 8 || datagram.len() < 1200 {
+            return None;
         }
-        None
+        Some(DatagramEvent::NewConnection(Incoming {
+            now,
+            remote,
+            dcid,
+            scid,
+            bytes: Vec::from_slice_in(datagram, self.alloc),
+        }))
     }
 
     /// Accept an [`Incoming`] connection using this endpoint's [`ServerConfig`].
@@ -183,7 +199,17 @@ impl<'a> Endpoint<'a> {
         now_unix_secs: u64,
         response_out: &mut Vec<u8, A>,
     ) -> Result<(ConnectionHandle, Connection<'a>), ConnectionRefused> {
-        if self.server_config.is_none() {
+        // An earlier Incoming with the same original DCID may already have been accepted.
+        if self.cid_map.contains_key(&incoming.dcid) {
+            return Err(ConnectionRefused {
+                cause: ConnectionError::TransportError(TransportError {
+                    code: TransportErrorCode::CONNECTION_REFUSED,
+                    reason: CloseReason::from_bytes(b"original connection ID already routed"),
+                }),
+                response: None,
+            });
+        }
+        let Some(server_cfg) = self.server_config.as_mut() else {
             let tx = self.refuse(&incoming, response_out);
             return Err(ConnectionRefused {
                 cause: ConnectionError::TransportError(TransportError {
@@ -192,34 +218,41 @@ impl<'a> Endpoint<'a> {
                 }),
                 response: Some(tx),
             });
-        }
+        };
+        server_cfg.transport.normalize_timers().map_err(|()| ConnectionRefused {
+            cause: ConnectionError::TransportError(TransportError {
+                code: TransportErrorCode::INTERNAL_ERROR,
+                reason: CloseReason::from_bytes(b"QUIC idle timeout exceeds the wire limit"),
+            }),
+            response: None,
+        })?;
+        // A refusal has its own CID. Only advance the server sequence for an open.
         let local_cid = self.next_cid(b'S');
         let max_udp_payload = self.config.max_udp_payload_size.clamp(1200, 1452);
-        let conn_res = {
-            let server_cfg = self.server_config.as_ref().expect("checked server_config");
-            Connection::new_server(
-                ServerOpen {
-                    now,
-                    remote: incoming.remote,
-                    local_cid,
-                    orig_dcid: incoming.dcid,
-                    remote_cid: incoming.scid,
-                    max_udp_payload,
-                    seed: conn_seed,
-                    now_unix_secs,
-                },
-                server_cfg,
-                self.alloc,
-            )
-        };
+        let conn_res = Connection::new_server(
+            ServerOpen {
+                now,
+                remote: incoming.remote,
+                local_cid,
+                orig_dcid: incoming.dcid,
+                remote_cid: incoming.scid,
+                max_udp_payload,
+                seed: conn_seed,
+                now_unix_secs,
+            },
+            self.server_config.as_ref().expect("validated server config"),
+            self.alloc,
+        );
         let mut conn = match conn_res {
             Ok(c) => c,
-            Err(_) => {
+            Err(err) => {
+                let mut reason = [0u8; crate::types::MAX_CLOSE_REASON_LEN];
+                let len = crate::conn::write_error_summary(&err, &mut reason);
                 let tx = self.refuse(&incoming, response_out);
                 return Err(ConnectionRefused {
                     cause: ConnectionError::TransportError(TransportError {
                         code: TransportErrorCode::INTERNAL_ERROR,
-                        reason: CloseReason::from_bytes(b"failed to initialize QUIC TLS server"),
+                        reason: CloseReason::from_bytes(&reason[..len]),
                     }),
                     response: Some(tx),
                 });
@@ -233,7 +266,7 @@ impl<'a> Endpoint<'a> {
             incoming.bytes.as_slice(),
             &|nonce| {
                 self.seen_ticket_nonces.len() >= MAX_REPLAY_NONCES
-                    || self.seen_ticket_nonces.iter().any(|n| n == nonce)
+                    || self.seen_ticket_nonces.contains(nonce)
             },
         );
         if !conn.has_received_authenticated_packet() {
@@ -246,10 +279,26 @@ impl<'a> Endpoint<'a> {
             });
         }
         if let Some(nonce) = consumed_nonce {
-            let _ = self.try_consume_ticket_nonce(nonce);
+            if !self.try_consume_ticket_nonce(nonce) {
+                return Err(ConnectionRefused {
+                    cause: ConnectionError::TransportError(TransportError {
+                        code: TransportErrorCode::CONNECTION_REFUSED,
+                        reason: CloseReason::from_bytes(b"ticket nonce reservation failed"),
+                    }),
+                    response: None,
+                });
+            }
         }
 
-        let handle = self.alloc_handle(local_cid, Some(incoming.dcid));
+        let handle = self.alloc_handle(local_cid, Some(incoming.dcid)).ok_or_else(|| {
+            ConnectionRefused {
+                cause: ConnectionError::TransportError(TransportError {
+                    code: TransportErrorCode::CONNECTION_REFUSED,
+                    reason: CloseReason::from_bytes(b"connection ID or handle unavailable"),
+                }),
+                response: None,
+            }
+        })?;
         Ok((handle, conn))
     }
 
@@ -298,7 +347,8 @@ impl<'a> Endpoint<'a> {
                 None
             }
             EndpointEvent::CheckTicketNonce(nonce) => {
-                let accepted = self.try_consume_ticket_nonce(nonce);
+                let accepted = self.handle_cids.contains_key(&handle.0)
+                    && self.try_consume_ticket_nonce(nonce);
                 Some(ConnectionEvent::TicketNonceResult { accepted })
             }
         }

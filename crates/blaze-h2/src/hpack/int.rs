@@ -30,7 +30,11 @@ fn low_byte(v: u32) -> u8 {
 /// Appends `value` with an `n`-bit prefix (`n` in 1..=8) to `out`, the bits above the prefix in
 /// the first byte taken from `flags`.
 pub fn put_int(out: &mut Vec<u8>, flags: u8, n: u8, value: u32) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
+    if !(1..=8).contains(&n) {
+        return Err(AllocFailure::CapacityOverflow { what: "HPACK prefix width", len: 0, additional: usize::from(n) });
+    }
     let mask = mask(n);
+    let flags = flags & !low_byte(mask);
     if value < mask {
         return out.try_extend_from_slice(&[flags | low_byte(value)]);
     }
@@ -50,6 +54,9 @@ pub fn put_int(out: &mut Vec<u8>, flags: u8, n: u8, value: u32) -> Result<(), Al
 
 /// The integer with an `n`-bit prefix starting at `input[*at]`, `*at` moved past it.
 pub fn get_int(input: &[u8], at: &mut usize, n: u8) -> Result<u32, HpackFault> {
+    if !(1..=8).contains(&n) {
+        return Err(HpackFault::IntegerOverflow);
+    }
     let mask = mask(n);
     let Some(&first) = input.get(*at) else {
         return Err(HpackFault::Truncated);
@@ -68,6 +75,7 @@ pub fn get_int(input: &[u8], at: &mut usize, n: u8) -> Result<u32, HpackFault> {
         *at += 1;
         value += u64::from(byte & 0x7f) << shift;
         if byte & 0x80 == 0 {
+            // Section 5.1 permits zero groups within the encoded length limit.
             break;
         }
         shift += 7;

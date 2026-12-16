@@ -109,6 +109,8 @@ fn refused_by_peer(errno: Option<i32>) -> bool {
 pub const RECV_SLOTS: usize = 16;
 /// The most datagrams held for a session whose reader is behind.
 pub const DATAGRAMS_HELD: usize = 256;
+/// Completed streams and expired CONNECTs can outlive their QUIC credit in a queue.
+const ACCEPT_BACKLOG: usize = 256;
 /// How many tags one [`Loop`] names its effects with, from its base.
 pub const TAGS: u64 = 1 << 40;
 /// How long [`Driver::spawn`] waits for its thread to make its driver and bind its socket:
@@ -218,15 +220,19 @@ impl<'a> Loop<'a> {
     }
 
     pub fn owns(&self, tag: Tag) -> bool {
-        tag.0 >= self.base && tag.0 - self.base < TAGS
+        tag.0.wrapping_sub(self.base) < TAGS
     }
 
     fn tag(&mut self, op: Op) -> Tag {
-        assert!(self.next < TAGS, "blaze-http's HTTP/3 driver named {TAGS} effects from base {}: its tags are spent", self.base);
-        let tag = self.base + self.next;
-        self.next += 1;
-        self.flying.insert(tag, op);
-        Tag(tag)
+        // A long-running loop can wrap its range while an older timer is still live.
+        loop {
+            let tag = self.base.wrapping_add(self.next);
+            self.next = (self.next + 1) % TAGS;
+            if !self.flying.contains_key(&tag) {
+                self.flying.insert(tag, op);
+                return Tag(tag);
+            }
+        }
     }
 
     /// The time is `now` on the driver's clock: the endpoint is told, its transmits go out, a
@@ -236,10 +242,8 @@ impl<'a> Loop<'a> {
         self.now = self.now.max(now);
         self.endpoint.advance_clock(self.now);
         self.transmit();
-        if let Some((sock, _)) = self.sock
-            && !self.receiving
-            && self.failed.is_none()
-        {
+        let can_receive = !self.receiving && self.failed.is_none();
+        if let Some((sock, _)) = self.sock.filter(|_| can_receive) {
             let into = self.spare.pop().unwrap_or_else(|| Batch::with_capacity(RECV_SLOTS, RECV_SLOTS * RUN_MOST));
             let slots = Slots { most: RECV_SLOTS as u16, size: RUN_MOST as u32 };
             let tag = self.tag(Op::Recv);
@@ -300,12 +304,12 @@ impl<'a> Loop<'a> {
 /// when that run is to the same peer, its datagrams are all whole and no shorter than this
 /// one, and the run stays within [`RUN_MOST`] bytes and [`SEGMENTS_MOST`] datagrams; else as a
 /// run of its own. Whether the batch is now full ([`BATCH_MOST`] runs). An empty datagram is
-/// no packet, and is not put.
+/// no packet, and a datagram larger than a run cannot be sent over UDP.
 fn pack(batch: &mut Batch, to: SocketAddr, bytes: &[u8]) -> bool {
-    let len = bytes.len() as u32;
-    if len == 0 {
+    if bytes.is_empty() || bytes.len() > RUN_MOST {
         return false;
     }
+    let len = bytes.len() as u32;
     let joins = batch.heads.last().is_some_and(|run| {
         run.peer == to
             && run.len % run.segment == 0
@@ -580,7 +584,7 @@ impl Driver {
     /// Starts the loop on a thread of its own, its socket bound at `at` (port 0: one the system
     /// picks, [`Driver::local_addr`]), serving with `server`, connecting with `client`, or
     /// both. The receiver gets each session a peer asks for; a request it does not take (the
-    /// receiver gone) is refused with 503. A server that takes plain requests
+    /// receiver gone or 256 requests queued) is refused with 503. A server that takes plain requests
     /// ([`ServerConfig::requests`]) is refused: these handles serve WebTransport only.
     ///
     /// `epoch` is the instant the loop's clock counts from (quinn-proto's clock is an
@@ -604,9 +608,7 @@ impl Driver {
             ));
         }
         let (ready_to, ready) = reply::<Result<(Arc<Inbox, Shared>, SocketAddr), Error<'static>>>();
-        // Unbounded: the loop never waits to hand a request over; each is a peer's CONNECT,
-        // bounded by the endpoint's own limits.
-        let (incoming, requests) = chan::unbounded();
+        let (incoming, requests) = chan::bounded(ACCEPT_BACKLOG);
         crate::driver_thread("blaze-http h3")
             .spawn(move || {
                 // No file effect is asked: the root is never read. Driver: blaze-core's native
@@ -650,7 +652,7 @@ impl Driver {
                         _ = ready_to.send(Err(error.clone()));
                         return;
                     }
-                    if driver.now() > START_WAIT {
+                    if driver.now() >= START_WAIT {
                         _ = ready_to.send(Err(config_error(
                             alloc,
                             format_args!(
@@ -661,7 +663,7 @@ impl Driver {
                     }
                     core.step(driver.now(), &mut effects);
                     driver.submit(&mut effects);
-                    driver.poll(&mut done, effects::wait::Deadline::after(driver.now(), START_WAIT));
+                    driver.poll(&mut done, effects::wait::Deadline::at(START_WAIT));
                     for completion in done.drain(..) {
                         core.complete(completion);
                     }
@@ -795,8 +797,12 @@ impl Request {
         })
     }
 
-    /// Refuses the session with `status` (300 to 599).
+    /// Refuses the session with `status` (300 to 599). Invalid statuses get 500.
     pub fn refuse(mut self, status: u16) {
+        // Invalid refusals leave the request unanswered. Let Drop issue its 500.
+        if !(300..=599).contains(&status) {
+            return;
+        }
         self.answered = true;
         self.inbox.post(Message::Refuse { session: self.session, status });
     }
@@ -866,6 +872,7 @@ impl Session {
     }
 
     /// The next bidirectional stream the peer opens, waiting at most `within`.
+    /// With 256 waiting for acceptance, new bidirectional streams are reset and stopped.
     pub fn accept_bi(
         &self,
         within: Duration,
@@ -874,6 +881,7 @@ impl Session {
     }
 
     /// The next unidirectional stream the peer opens, waiting at most `within`.
+    /// With 256 waiting for acceptance, new unidirectional streams are stopped.
     pub fn accept_uni(&self, within: Duration) -> Result<RecvStream, AskError<Closed<'static>>> {
         self.next("the peer to open a unidirectional stream", &self.inner.uni, within)
     }
@@ -950,6 +958,9 @@ impl SendStream {
 
     /// Sends `bytes`, returning once QUIC took all of them, waiting at most `within`.
     pub fn write_all(&mut self, bytes: &[u8], within: Duration) -> Result<(), StreamError> {
+        if self.done {
+            return Err(StreamError::Gone);
+        }
         if bytes.is_empty() {
             return Ok(());
         }
@@ -1052,6 +1063,8 @@ impl RecvStream {
     /// Asks the peer to stop sending, with `code`.
     pub fn stop(&mut self, code: u32) {
         if !core::mem::replace(&mut self.ended, true) {
+            self.piece.clear();
+            self.at = 0;
             self.inbox.post(Message::Stop { stream: self.stream, code });
         }
     }
@@ -1208,12 +1221,19 @@ impl Routes {
                 Some(tx) => tx.opening.push_back(open),
                 None => open.fail(gone_session(self.alloc, endpoint, session)),
             },
-            Message::Send { stream, bytes, reply } => match endpoint.send(stream, &bytes) {
-                Ok(()) => match self.streams.get_mut(&stream) {
-                    Some(tx) => tx.sent = Some(reply),
-                    None => _ = reply.send(Err(StreamError::Gone)),
+            Message::Send { stream, bytes, reply } => match self.streams.get_mut(&stream) {
+                None => _ = reply.send(Err(StreamError::Gone)),
+                // A timed-out write can still have a StreamSent event pending.
+                Some(tx) if tx.sent.is_some() => {
+                    _ = reply.send(Err(StreamError::Refused(error_in(
+                        self.alloc, endpoint.peer(stream.conn), Step::Stream,
+                        format_args!("a previous write on stream {} is still pending", stream.stream),
+                    ))));
+                }
+                Some(tx) => match endpoint.send(stream, &bytes) {
+                    Ok(()) => tx.sent = Some(reply),
+                    Err(error) => _ = reply.send(Err(StreamError::Refused(error))),
                 },
-                Err(error) => _ = reply.send(Err(StreamError::Refused(error))),
             },
             Message::Finish { stream } => {
                 // A stream already reset, stopped or gone has nothing to finish.
@@ -1251,10 +1271,8 @@ impl Routes {
     fn session(&mut self, endpoint: &Endpoint<'static>, id: SessionId) -> Option<Session> {
         let alloc = self.alloc;
         let peer = endpoint.peer(id.conn)?;
-        // Streams are bounded by the peer's stream limits; datagrams by DATAGRAMS_HELD, the
-        // loop's `try_send` dropping one the reader is behind on.
-        let (bi, bi_rx) = chan::unbounded();
-        let (uni, uni_rx) = chan::unbounded();
+        let (bi, bi_rx) = chan::bounded(ACCEPT_BACKLOG);
+        let (uni, uni_rx) = chan::bounded(ACCEPT_BACKLOG);
         let (datagrams, datagrams_rx) = chan::bounded(DATAGRAMS_HELD);
         let (closed, closed_rx) = mailbox::latch(alloc);
         let opening = VecDeque::new_in(alloc);
@@ -1276,7 +1294,7 @@ impl Routes {
     /// peer's unidirectional one, a [`RecvStream`] unless it is this side's.
     fn stream(&mut self, stream: StreamRef, opener: Opener) -> (Option<SendStream>, Option<RecvStream>) {
         let (sends, receives) = match (stream.direction(), opener) {
-            (Direction::Bi, _) => (true, true),
+            (Direction::Bi, Opener::Here | Opener::Peer) => (true, true),
             (Direction::Uni, Opener::Here) => (true, false),
             (Direction::Uni, Opener::Peer) => (false, true),
         };
@@ -1346,7 +1364,8 @@ impl Routes {
                     let inbox = Arc::clone(&self.inbox);
                     let request =
                         Request { session, request, inbox, answered: false, alloc: self.alloc };
-                    if let Err(chan::SendError(mut unsent)) = self.incoming.send(request) {
+                    if let Err(error) = self.incoming.try_send(request) {
+                        let mut unsent = error.into_inner();
                         unsent.answered = true;
                         _ = endpoint.refuse(session, 503);
                     }
@@ -1381,9 +1400,19 @@ impl Routes {
                     let handles = self.stream(stream, Opener::Peer);
                     let Some(tx) = self.sessions.get(&session) else { continue };
                     match handles {
-                        (Some(send), Some(recv)) => _ = tx.bi.send((send, recv)),
-                        (None, Some(recv)) => _ = tx.uni.send(recv),
-                        _ => {}
+                        (Some(send), Some(recv)) => {
+                            if let Err(error) = tx.bi.try_send((send, recv)) {
+                                let (mut send, mut recv) = error.into_inner();
+                                send.reset(0);
+                                recv.stop(0);
+                            }
+                        }
+                        (None, Some(recv)) => {
+                            if let Err(error) = tx.uni.try_send(recv) {
+                                error.into_inner().stop(0);
+                            }
+                        }
+                        (Some(_), None) | (None, None) => unreachable!("peer streams always receive"),
                     }
                 }
                 Event::StreamData { stream, bytes } => {
@@ -1440,9 +1469,7 @@ impl Routes {
     }
 
     fn recv_end(&mut self, stream: StreamRef, piece: Piece) {
-        if let Some(tx) = self.streams.get_mut(&stream)
-            && let Some(pieces) = tx.pieces.take()
-        {
+        if let Some(pieces) = self.streams.get_mut(&stream).and_then(|tx| tx.pieces.take()) {
             _ = pieces.send(piece);
         }
         self.forget(stream);
@@ -1580,8 +1607,11 @@ impl<'a, D: effects::Driver> Wired<'a, D> {
     }
 
     fn tag(&mut self, op: WireOp) -> Tag {
+        while self.flying.contains_key(&self.next) {
+            self.next = self.next.wrapping_add(1);
+        }
         let tag = self.next;
-        self.next += 1;
+        self.next = self.next.wrapping_add(1);
         self.flying.insert(tag, op);
         Tag(tag)
     }

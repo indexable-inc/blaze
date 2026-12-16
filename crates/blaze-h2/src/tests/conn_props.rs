@@ -121,10 +121,10 @@ fn windows_ok(conn: &Connection<'_>, limits: &Limits, who: &str) -> Result<(), B
         return Err(Broke::Oracle(format!("exchange broke: {who}'s connection windows {w:?}")));
     }
     for id in conn.streams() {
-        if let Some((send, recv)) = conn.stream_windows(id)
-            && (!range.contains(&send) || !range.contains(&recv))
-        {
-            return Err(Broke::Oracle(format!("exchange broke: {who}'s stream {} windows {send}, {recv}", id.0)));
+        if let Some((send, recv)) = conn.stream_windows(id) {
+            if !range.contains(&send) || !range.contains(&recv) {
+                return Err(Broke::Oracle(format!("exchange broke: {who}'s stream {} windows {send}, {recv}", id.0)));
+            }
         }
     }
     if conn.buffered() > usize::try_from(limits.conn_window).unwrap_or(usize::MAX) {
@@ -179,9 +179,7 @@ fn exchange(tape: &Tape) -> Result<(), Broke> {
                 c.id = Some(client.request(&head, req.body.is_empty()).map_err(|e| broke("request", e))?);
                 progress = true;
             }
-            if let Some(id) = c.id
-                && c.sent < req.body.len()
-            {
+            if let Some(id) = c.id.filter(|_| c.sent < req.body.len()) {
                 let n = client.send_body(id, &req.body[c.sent..], true).map_err(|e| broke("client send_body", e))?;
                 c.sent += n;
                 progress |= n > 0;
@@ -207,7 +205,8 @@ fn exchange(tape: &Tape) -> Result<(), Broke> {
                 Event::Reset { stream, code, by } => {
                     return Err(Broke::Oracle(format!("exchange broke: the server saw stream {} reset {code:?} by {by:?}", stream.0)));
                 }
-                _ => {}
+                Event::Settings(_) | Event::SettingsAcked | Event::Data { .. }
+                | Event::Writable { .. } | Event::GoAway { .. } | Event::Pong { .. } => {}
             }
         }
         for s in &mut ss {
@@ -246,7 +245,8 @@ fn exchange(tape: &Tape) -> Result<(), Broke> {
                 Event::Reset { stream, code, by } => {
                     return Err(Broke::Oracle(format!("exchange broke: the client saw stream {} reset {code:?} by {by:?}", stream.0)));
                 }
-                _ => {}
+                Event::Settings(_) | Event::SettingsAcked | Event::Data { .. }
+                | Event::Writable { .. } | Event::GoAway { .. } | Event::Pong { .. } => {}
             }
         }
         for c in &mut cs {

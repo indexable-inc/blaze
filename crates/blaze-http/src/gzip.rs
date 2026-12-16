@@ -8,14 +8,10 @@
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
 
-use blaze_deflate::{Error, Format, GzipDecoder, Limits, Why};
+use blaze_deflate::{Error, Format, GzipDecoder, Limits, MAX_RATIO, Why};
 use blaze_own::{SharedAlloc, Vec};
 
 use crate::client::Kind;
-
-/// DEFLATE's largest ratio of output to input is about 1032 to 1 (blaze-deflate's `inflate`
-/// module): a bound of it refuses no valid stream.
-const DEFLATE_MOST_RATIO: u64 = 1032;
 
 pub(crate) struct Gunzip<'a> {
     decoder: GzipDecoder<SharedAlloc<'a>>,
@@ -28,9 +24,12 @@ impl<'a> Gunzip<'a> {
     /// A decoder of a body that may be at most `most` bytes, as sent and once decoded, its
     /// window and output in `alloc` (the client's).
     pub(crate) fn new(most: u64, alloc: SharedAlloc<'a>) -> Gunzip<'a> {
+        // Inflate adds the next run before comparing with most_out. Leave room for
+        // the largest such addition, a stored block with a 16-bit length.
+        let most = most.min(u64::MAX - u64::from(u16::MAX));
         let limits = Limits {
             most_out: most,
-            most_ratio: DEFLATE_MOST_RATIO,
+            most_ratio: MAX_RATIO,
             // The header is part of the body as sent, already held to `most`: saturated at the
             // most a `u32` says.
             most_header: u32::try_from(most).unwrap_or(u32::MAX),
@@ -66,9 +65,10 @@ impl<'a> Gunzip<'a> {
 
     /// `error` as the request's failure: past the bound is [`Kind::TooBig`], as for a plain body.
     fn refused(&self, error: Error) -> Kind<'a> {
-        match error.why {
-            Why::OutputOver { .. } => Kind::TooBig { most: self.most, said: None, decoded: true },
-            _ => Kind::Gzip(error),
+        if let Why::OutputOver { .. } = error.why {
+            Kind::TooBig { most: self.most, said: None, decoded: true }
+        } else {
+            Kind::Gzip(error)
         }
     }
 }

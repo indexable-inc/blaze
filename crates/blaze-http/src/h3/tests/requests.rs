@@ -175,6 +175,7 @@ struct World {
     rng: Rng,
     objects: BTreeMap<String<Shared>, Vec<u8, Shared>, Shared>,
     serving: Serving,
+    held: Option<RequestId>,
     /// The current client process: 0 for the first, one more for each [`World::new_client`].
     process: u32,
     asked: BTreeMap<Key, Asked, Shared>,
@@ -227,6 +228,7 @@ impl World {
             rng,
             objects,
             serving: Serving::Honest,
+            held: None,
             process: 0,
             asked: BTreeMap::new_in(alloc()),
             heard: BTreeMap::new_in(alloc()),
@@ -251,6 +253,7 @@ impl World {
         self.heard_server = false;
         self.client_sent.clear();
         self.served.clear();
+        self.held = None;
     }
 
     /// Moves every datagram each side has to send onto the network, and hands each side's
@@ -289,7 +292,20 @@ impl World {
                 Event::Ticket { ticket } => self.tickets.push(ticket),
                 // Plain requests open no WebTransport stream to be acknowledged.
                 Event::StreamAcked { .. } => unreachable!("a plain request's client was told a WebTransport stream's acknowledgement"),
-                _ => {}
+                Event::SessionRequest { .. }
+                | Event::SessionOpened { .. }
+                | Event::SessionClosed { .. }
+                | Event::StreamOpened { .. }
+                | Event::StreamData { .. }
+                | Event::StreamFinished { .. }
+                | Event::StreamReset { .. }
+                | Event::StreamStopped { .. }
+                | Event::StreamSent { .. }
+                | Event::StreamsAvailable { .. }
+                | Event::Datagram { .. }
+                | Event::Refused { .. }
+                | Event::ConnectionClosed { .. }
+                | Event::Request { .. } => {}
             }
         }
     }
@@ -298,6 +314,7 @@ impl World {
     /// on, so a failed `respond` is not the test's error.
     fn answer(&mut self, request: RequestId, method: &str, path: &str, range: Option<&str>) {
         if self.serving == Serving::Hold {
+            self.held = Some(request);
             return;
         }
         let Some(object) = self.objects.get(path) else {
@@ -522,6 +539,64 @@ fn run(seed: u64, lossy: bool, serving: Serving, plant: Plant) -> World {
     let until = world.now + DEADLINE + AFTER;
     world.run(until, World::all_ended);
     world
+}
+
+#[test]
+fn closed_ranges_require_digits_and_a_representable_length() {
+    for invalid in ["bytes=2-1", "bytes=+1-2", "bytes=1-+2", "bytes=0-18446744073709551615"] {
+        assert_eq!(Range::parse(invalid), None, "{invalid}");
+    }
+    let last = Range { at: u64::MAX, len: 1 };
+    assert_eq!(last.header().as_str(), "bytes=18446744073709551615-18446744073709551615");
+    assert_eq!(Range::parse(last.header().as_str()), Some(last));
+}
+
+#[test]
+fn invalid_request_fields_are_refused_before_queueing() {
+    let (_, pin) = identity();
+    let mut client = client(Instant::now(), pin);
+    let conn = client.connect_requests(SERVER, NAME).unwrap();
+    for bad in ["a\rb", "a\nb", "a\0b"] {
+        let authority = Early::head(text(bad), text("/"), DEADLINE);
+        let path = Early::head(text(AUTHORITY), format_in!(alloc(), "/{bad}"), DEADLINE);
+        assert!(client.request_early(conn, authority).is_err());
+        assert!(client.request(conn, path.request().clone()).is_err());
+    }
+    let get = |len| Early::get(
+        text(AUTHORITY), text("/"), Some(Range { at: u64::MAX, len }), Length::Exactly(len), DEADLINE,
+    );
+    assert!(client.request_early(conn, get(2)).is_err());
+    assert_eq!(client.request_early(conn, get(1)).unwrap().n, 0);
+}
+
+#[test]
+fn refusing_a_malformed_answer_leaves_the_request_answerable() {
+    let mut world = World::new(6, false);
+    world.serving = Serving::Hold;
+    let conn = world.client.connect_requests(SERVER, NAME).unwrap();
+    let get = Early::get(text(AUTHORITY), text("/"), None, Length::Exactly(1), DEADLINE);
+    let id = world.client.request(conn, get.request().clone()).unwrap();
+    world.note(id, text("/"), None, false);
+    world.run(DEADLINE, |it| it.held.is_some());
+    let request = world.held.expect("the server received the request");
+    for status in [101, 600] {
+        assert!(world.server.respond(request, status, &[], b"x").is_err());
+    }
+    for field in [
+        (":status", "200"), ("X-Test", "x"), ("x-test", "a\rb"), ("connection", "close"),
+        ("content-length", "+1"), ("content-length", "2"),
+    ] {
+        assert!(world.server.respond(request, 200, &[field], b"x").is_err(), "{field:?}");
+    }
+    let conflicting = [("content-length", "1"), ("content-length", "2")];
+    assert!(world.server.respond(request, 200, &conflicting, b"x").is_err());
+    world.server.respond(request, 200, &[("content-length", "1")], b"x").unwrap();
+    world.run(DEADLINE, World::all_ended);
+    let heard = &world.heard[&world.key(id)];
+    assert_eq!(heard.status, Some(200));
+    assert_eq!(heard.body.as_slice(), b"x");
+    assert_eq!(heard.ends.len(), 1);
+    assert_eq!(heard.ends[0].1, RequestEnd::Done);
 }
 
 /// The invariant: every completed read returns exactly the asked bytes of the asked object,

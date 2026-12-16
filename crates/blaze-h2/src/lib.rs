@@ -24,6 +24,7 @@
 //! digest by the caller.
 
 #![no_std]
+#![forbid(unsafe_code)]
 #![cfg_attr(test, feature(allocator_api))]
 // `#![blaze::sans_io]` in the modules names blaze's tool; inert under rustc.
 #![feature(register_tool, custom_inner_attributes)]

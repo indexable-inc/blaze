@@ -72,9 +72,9 @@ impl Settings {
         match entry.id {
             setting::HEADER_TABLE_SIZE => self.header_table_size = entry.value,
             setting::ENABLE_PUSH => match (entry.value, receiver) {
-                (0, _) => self.enable_push = false,
+                (0, Role::Client | Role::Server) => self.enable_push = false,
                 (1, Role::Server) => self.enable_push = true,
-                _ => return Err(bad(ErrorCode::PROTOCOL_ERROR)),
+                (1, Role::Client) | (2.., Role::Client | Role::Server) => return Err(bad(ErrorCode::PROTOCOL_ERROR)),
             },
             setting::MAX_CONCURRENT_STREAMS => self.max_concurrent_streams = Some(entry.value),
             setting::INITIAL_WINDOW_SIZE => {

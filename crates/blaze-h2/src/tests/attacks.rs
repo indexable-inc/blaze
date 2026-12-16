@@ -11,7 +11,7 @@
 //! - and the refusals: PUSH_PROMISE, ENABLE_PUSH to a client, an oversized frame, malformed
 //!   fields going out and coming in.
 //!
-//! Each test prints cargo's `test tests::attacks::<name> ... ok`.
+//! The message and stream tests also check what remains usable after an error.
 
 use core::time::Duration;
 use std::{vec, vec::Vec as StdVec};
@@ -22,7 +22,7 @@ use super::{alloc, bytes, cat, hex};
 use crate::{
     Connection, ErrorCode, Event, H2Error, HeadFault, HeadWhy, Instant, Limits, Refusal, ResetBy, Rule, StreamId,
     frame::{self, FrameKind, PREFACE, flags},
-    head::{Field, RequestHead},
+    head::{Field, Pseudo, RequestHead, ResponseHead},
 };
 
 /// The connection error a call ended in, as (code, rule); anything else fails the test.
@@ -342,4 +342,256 @@ fn a_malformed_response_resets_its_stream() {
     assert_eq!(resets(&mut client), [(id, ErrorCode::PROTOCOL_ERROR, by)]);
     assert!(!client.is_closed());
     assert_eq!(drain(&mut client), hex("000004 03 00 00000001 00000001"));
+}
+
+#[test]
+fn data_requires_a_final_response_even_after_continue() {
+    let mut client = client_ready(Limits::DEFAULT);
+    let first = client.request(&get(b"/"), true).unwrap();
+    let second = client.request(&get(b"/"), true).unwrap();
+    // Literal :status 100 on the second stream only.
+    client.received(&hex("000005 01 04 00000003 08 03 313030"), Instant::ZERO).unwrap();
+    client.received(&hex("000001 00 00 00000001 61 000001 00 01 00000003 62"), Instant::ZERO).unwrap();
+    let rule = Rule::Malformed(HeadWhy::PseudoMissing { which: Pseudo::Status });
+    let by = ResetBy::Us { frame: Some(FrameKind::Data), rule };
+    assert_eq!(resets(&mut client), [(first, ErrorCode::PROTOCOL_ERROR, by), (second, ErrorCode::PROTOCOL_ERROR, by)]);
+    assert_eq!(client.buffered(), 0);
+    assert!(!client.is_closed());
+}
+
+#[test]
+fn opening_stream_three_closes_skipped_stream_one() {
+    let mut server = server_ready(Limits::DEFAULT);
+    server.received(&hex("000006 01 05 00000003 828784 01 01 61"), Instant::ZERO).unwrap();
+    assert_eq!(server.stream_state(StreamId(3)), Some(crate::State::HalfClosedRemote));
+    let result = server.received(&hex("000006 01 05 00000001 828784 01 01 61"), Instant::ZERO);
+    assert_eq!(fault_of(result), (ErrorCode::PROTOCOL_ERROR, Rule::StreamIdOrder { id: 1, highest: 3 }));
+}
+
+#[test]
+fn self_dependent_headers_consume_the_stream_id() {
+    let mut server = server_ready(Limits::DEFAULT);
+    drain(&mut server);
+    server.received(&hex("00000b 01 25 00000001 00000001 00 828784 01 01 61"), Instant::ZERO).unwrap();
+    assert_eq!(drain(&mut server), hex("000004 03 00 00000001 00000001"));
+    let result = server.received(&hex("000006 01 05 00000001 828784 01 01 61"), Instant::ZERO);
+    assert_eq!(fault_of(result), (ErrorCode::PROTOCOL_ERROR, Rule::StreamIdOrder { id: 1, highest: 1 }));
+}
+
+#[test]
+fn unread_closed_requests_do_not_consume_concurrency() {
+    let mut server = server_ready(Limits { concurrent_streams: 1, ..Limits::DEFAULT });
+    server.received(&hex("000006 01 04 00000001 828784 01 01 61 000001 00 01 00000001 78"), Instant::ZERO).unwrap();
+    server.respond(StreamId(1), &ResponseHead { status: 200, fields: &[] }, true).unwrap();
+    assert_eq!(server.stream_state(StreamId(1)), Some(crate::State::Closed));
+    server.received(&hex("000006 01 05 00000003 828784 01 01 61"), Instant::ZERO).unwrap();
+    assert_eq!(server.stream_state(StreamId(3)), Some(crate::State::HalfClosedRemote));
+    let mut byte = [0];
+    assert_eq!(server.read(StreamId(1), &mut byte), Ok(1));
+    assert_eq!(&byte, b"x");
+}
+
+#[test]
+fn in_flight_trailers_after_refusal_or_goaway_still_update_hpack() {
+    for goaway in [false, true] {
+        let mut server = server_ready(Limits { concurrent_streams: 1, ..Limits::DEFAULT });
+        server.received(&hex("000006 01 04 00000001 828784 01 01 61"), Instant::ZERO).unwrap();
+        if goaway {
+            server.go_away(ErrorCode::NO_ERROR).unwrap();
+        }
+        drain(&mut server);
+        server.received(&hex("000006 01 04 00000003 828784 01 01 61"), Instant::ZERO).unwrap();
+        if goaway {
+            assert_eq!(server.pending_out(), 0);
+        } else {
+            assert_eq!(drain(&mut server), hex("000004 03 00 00000003 00000007"));
+        }
+        // Insert x: y on ignored stream 3, then reference it in stream 1's trailers.
+        server.received(&hex("000005 01 05 00000003 40 01 78 01 79 000001 01 05 00000001 be"), Instant::ZERO).unwrap();
+        assert_eq!(server.stream_state(StreamId(3)), None);
+        assert_eq!(server.stream_state(StreamId(1)), Some(crate::State::HalfClosedRemote));
+        assert_eq!(server.pending_out(), 0);
+    }
+}
+
+#[test]
+fn a_late_reset_preserves_the_completed_response() {
+    let mut client = client_ready(Limits::DEFAULT);
+    let id = client.request(&get(b"/"), true).unwrap();
+    client.received(&hex("000001 01 04 00000001 88 000002 00 01 00000001 6162"), Instant::ZERO).unwrap();
+    assert_eq!(client.stream_state(id), Some(crate::State::Closed));
+    client.received(&hex("000004 03 00 00000001 00000008"), Instant::ZERO).unwrap();
+    assert!(resets(&mut client).is_empty());
+    let mut body = [0; 2];
+    assert_eq!(client.read(id, &mut body).unwrap(), 2);
+    assert_eq!(&body, b"ab");
+    assert_eq!(client.stream_state(id), None);
+}
+
+#[test]
+fn each_initial_window_setting_must_fit_in_order() {
+    let mut client = client_ready(Limits::DEFAULT);
+    let id = client.request(&get(b"/"), false).unwrap();
+    client.received(&hex("000004 08 00 00000001 7fff0000"), Instant::ZERO).unwrap();
+    assert_eq!(client.stream_windows(id).unwrap().0, 0x7fff_ffff);
+    // Raise the initial window by one, then restore it in the same SETTINGS frame.
+    let result = client.received(&hex("00000c 04 00 00000000 0004 00010000 0004 0000ffff"), Instant::ZERO);
+    assert_eq!(fault_of(result), (ErrorCode::FLOW_CONTROL_ERROR, Rule::WindowOverflow));
+}
+
+#[test]
+fn a_reduced_window_must_recover_past_zero_to_wake_a_writer() {
+    let mut client = client_ready(Limits::DEFAULT);
+    let id = client.request(&get(b"/"), false).unwrap();
+    assert_eq!(client.send_body(id, b"ab", false), Ok(2));
+    client.received(&hex("000006 04 00 00000000 0004 00000000"), Instant::ZERO).unwrap();
+    assert_eq!(client.stream_windows(id).unwrap().0, -2);
+    assert_eq!(client.send_body(id, b"c", true), Ok(0));
+    assert!(matches!(client.poll_event(), Some(Event::Settings(_))));
+    client.received(&hex("000004 08 00 00000001 00000002"), Instant::ZERO).unwrap();
+    assert_eq!(client.stream_windows(id).unwrap().0, 0);
+    assert!(client.poll_event().is_none());
+    client.received(&hex("000004 08 00 00000001 00000001"), Instant::ZERO).unwrap();
+    assert!(matches!(client.poll_event(), Some(Event::Writable { stream }) if stream == id));
+    assert_eq!(client.send_body(id, b"c", true), Ok(1));
+    assert_eq!(client.stream_state(id), Some(crate::State::HalfClosedLocal));
+}
+
+#[test]
+fn refused_body_and_trailers_leave_the_declared_length_recoverable() {
+    let mut client = client_ready(Limits::DEFAULT);
+    let fields = [Field::new(b"content-length", b"2")];
+    let head = RequestHead { method: b"POST", fields: &fields, ..get(b"/") };
+    let error = H2Error::Refused(Refusal::Head(HeadFault { index: None, why: HeadWhy::ContentLength }));
+    assert_eq!(client.request(&head, true), Err(error));
+    assert_eq!(client.pending_out(), 0);
+    let id = client.request(&head, false).unwrap();
+    assert_eq!(id, StreamId(1));
+    assert_eq!(client.send_body(id, b"a", false), Ok(1));
+    drain(&mut client);
+    let windows = client.stream_windows(id);
+    assert_eq!(client.send_body(id, b"bc", false), Err(error));
+    assert_eq!(client.send_body(id, b"", true), Err(error));
+    assert_eq!(client.send_trailers(id, &[]), Err(error));
+    assert_eq!(client.stream_windows(id), windows);
+    assert_eq!(client.pending_out(), 0);
+    assert_eq!(client.send_body(id, b"b", false), Ok(1));
+    client.send_trailers(id, &[]).unwrap();
+    assert_eq!(client.stream_state(id), Some(crate::State::HalfClosedLocal));
+}
+
+#[test]
+fn a_response_must_send_the_length_it_declares() {
+    let mut server = server_ready(Limits::DEFAULT);
+    server.received(&hex("000006 01 05 00000001 828784 01 01 61"), Instant::ZERO).unwrap();
+    let id = StreamId(1);
+    let fields = [Field::new(b"content-length", b"2")];
+    let head = ResponseHead { status: 200, fields: &fields };
+    server.respond(id, &head, false).unwrap();
+    let error = H2Error::Refused(Refusal::Head(HeadFault { index: None, why: HeadWhy::ContentLength }));
+    assert_eq!(server.send_body(id, b"a", true), Err(error));
+    assert_eq!(server.send_body(id, b"ab", true), Ok(2));
+    assert_eq!(server.stream_state(id), None);
+}
+
+#[test]
+fn informational_responses_cannot_end_the_stream_or_start_the_body() {
+    let mut server = server_ready(Limits::DEFAULT);
+    server.received(&hex("000006 01 05 00000001 828784 01 01 61"), Instant::ZERO).unwrap();
+    let id = StreamId(1);
+    let hints = ResponseHead { status: 103, fields: &[] };
+    let error = H2Error::Refused(Refusal::Head(HeadFault { index: None, why: HeadWhy::InformationalEnd }));
+    assert_eq!(server.respond(id, &hints, true), Err(error));
+    server.respond(id, &hints, false).unwrap();
+    let before = H2Error::Refused(Refusal::HeadFirst { stream: id });
+    assert_eq!(server.send_body(id, b"x", true), Err(before));
+    assert_eq!(server.send_trailers(id, &[]), Err(before));
+    server.respond(id, &ResponseHead { status: 200, fields: &[] }, false).unwrap();
+    assert_eq!(server.send_body(id, b"x", true), Ok(1));
+    assert_eq!(server.stream_state(id), None);
+}
+
+#[test]
+fn successful_connect_stops_applying_request_length_to_tunnel_bytes() {
+    let mut client = Connection::client(Limits::DEFAULT, Instant::ZERO, alloc()).unwrap();
+    let mut server = Connection::server(Limits::DEFAULT, Instant::ZERO, alloc()).unwrap();
+    let request_fields = [Field::new(b"content-length", b"0")];
+    let request = RequestHead {
+        method: b"CONNECT",
+        scheme: None,
+        authority: Some(b"cache.example:443"),
+        path: None,
+        fields: &request_fields,
+    };
+    let id = client.request(&request, false).unwrap();
+    server.received(&drain(&mut client), Instant::ZERO).unwrap();
+    let fields = [Field::new(b"content-length", b"1")];
+    let head = ResponseHead { status: 200, fields: &fields };
+    let error = H2Error::Refused(Refusal::Head(HeadFault { index: None, why: HeadWhy::ContentLength }));
+    assert_eq!(server.respond(id, &head, false), Err(error));
+    server.respond(id, &ResponseHead { status: 200, fields: &[] }, false).unwrap();
+    assert_eq!(server.send_body(id, b"x", true), Ok(1));
+    client.received(&drain(&mut server), Instant::ZERO).unwrap();
+    let mut byte = [0];
+    assert_eq!(client.read(id, &mut byte), Ok(1));
+    assert_eq!(&byte, b"x");
+    assert_eq!(client.send_body(id, b"y", true), Ok(1));
+    server.received(&drain(&mut client), Instant::ZERO).unwrap();
+    assert_eq!(server.read(id, &mut byte), Ok(1));
+    assert_eq!(&byte, b"y");
+    assert_eq!(server.stream_state(id), None);
+    assert_eq!(client.stream_state(id), None);
+}
+
+#[test]
+fn partial_transmission_releases_each_completed_ack_and_reset() {
+    let mut server = server_ready(Limits { pending_acks: 1, pending_resets: 1, ..Limits::DEFAULT });
+    drain(&mut server);
+    let settings = hex("000000 04 00 00000000");
+    server.received(&settings, Instant::ZERO).unwrap();
+    server.received(&hex("000000 01 05 00000001"), Instant::ZERO).unwrap();
+    let mut ack = [0; 9];
+    assert_eq!(server.transmit(&mut ack), 9);
+    assert_eq!(&ack[..], hex("000000 04 01 00000000").as_slice());
+    server.received(&settings, Instant::ZERO).unwrap();
+    let mut reset = [0; 13];
+    assert_eq!(server.transmit(&mut reset), 13);
+    assert_eq!(&reset[..], hex("000004 03 00 00000001 00000001").as_slice());
+    server.received(&hex("000000 01 05 00000003"), Instant::ZERO).unwrap();
+    assert_eq!(drain(&mut server), hex("000000 04 01 00000000 000004 03 00 00000003 00000001"));
+}
+
+#[test]
+fn pending_reset_capacity_returns_after_transmission() {
+    let mut server = server_ready(Limits { pending_resets: 1, ..Limits::DEFAULT });
+    // Each empty request head lacks :method and earns one RST_STREAM.
+    server.received(&hex("000000 01 05 00000001"), Instant::ZERO).unwrap();
+    assert!(drain(&mut server).ends_with(&hex("000004 03 00 00000001 00000001")));
+    server.received(&hex("000000 01 05 00000003"), Instant::ZERO).unwrap();
+    let result = server.received(&hex("000000 01 05 00000005"), Instant::ZERO);
+    assert_eq!(fault_of(result), (ErrorCode::ENHANCE_YOUR_CALM, Rule::ResetsOverCap { most: 1 }));
+}
+
+#[test]
+fn polling_a_head_releases_its_decoded_queue_space() {
+    // :status 200 costs 42, each static accept-encoding field costs 60.
+    let most = 2 * (42 + 546 * 60);
+    let mut client = client_ready(Limits { header_list: most, conn_window: 65_535, ..Limits::DEFAULT });
+    assert!(matches!(client.poll_event(), Some(Event::Settings(_))));
+    let mut block = [0x90; 547];
+    block[0] = 0x88;
+    for response in 1..=4 {
+        let id = client.request(&get(b"/"), true).unwrap();
+        let mut out = Buffer::new_in(alloc());
+        with alloc = out.alloc() { frame::write_headers(&mut out, id, &block, true, 16_384).unwrap(); }
+        let result = client.received(&bytes(&out), Instant::ZERO);
+        if response == 4 {
+            assert_eq!(fault_of(result), (ErrorCode::ENHANCE_YOUR_CALM, Rule::HeaderListOverCap { most }));
+        } else {
+            result.unwrap();
+        }
+        if response == 2 {
+            assert!(matches!(client.poll_event(), Some(Event::Headers { stream: StreamId(1), .. })));
+        }
+    }
 }

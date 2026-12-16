@@ -119,7 +119,21 @@ impl Served {
                         return Err(why(format_args!("the server was asked for stream {i} twice")));
                     }
                 }
-                _ => {}
+                Event::SessionOpened { .. }
+                | Event::SessionClosed { .. }
+                | Event::StreamReset { .. }
+                | Event::StreamStopped { .. }
+                | Event::StreamSent { .. }
+                | Event::StreamAcked { .. }
+                | Event::StreamsAvailable { .. }
+                | Event::Datagram { .. }
+                | Event::Refused { .. }
+                | Event::ConnectionClosed { .. }
+                | Event::Request { .. }
+                | Event::ResponseHead { .. }
+                | Event::ResponseData { .. }
+                | Event::RequestEnded { .. }
+                | Event::Ticket { .. } => {}
             }
         }
         Ok(())
@@ -189,8 +203,22 @@ impl Asker {
                     }
                 }
                 // The page's own sends need no acknowledgement for the oracle.
-                Event::StreamAcked { .. } => {}
-                _ => {}
+                Event::StreamAcked { .. }
+                | Event::SessionRequest { .. }
+                | Event::SessionOpened { .. }
+                | Event::SessionClosed { .. }
+                | Event::StreamsAvailable { .. }
+                | Event::StreamOpened { .. }
+                | Event::StreamStopped { .. }
+                | Event::StreamSent { .. }
+                | Event::Datagram { .. }
+                | Event::Refused { .. }
+                | Event::ConnectionClosed { .. }
+                | Event::Request { .. }
+                | Event::ResponseHead { .. }
+                | Event::ResponseData { .. }
+                | Event::RequestEnded { .. }
+                | Event::Ticket { .. } => {}
             }
         }
         Ok(())
@@ -285,7 +313,7 @@ fn run(seed: u64, net: Datagrams, plant: Plant) -> Result<(), Why> {
         }
         match served.sent.get(&i) {
             Some(sent) if *sent == seen.body => {}
-            sent => {
+            sent @ (Some(_) | None) => {
                 return Err(why(format_args!(
                     "seed {seed}: stream {i} ({len} bytes asked) finished with {} bytes; the server sent {:?}",
                     seen.body.len(),
@@ -295,6 +323,32 @@ fn run(seed: u64, net: Datagrams, plant: Plant) -> Result<(), Why> {
         }
     }
     Ok(())
+}
+
+#[test]
+fn tags_wrap_within_the_loops_range_and_skip_live_effects() {
+    let (_, pin) = identity();
+    let config = ClientConfig { trust: pinned(pin), transport: Transport::default() };
+    let endpoint = Endpoint::new(Instant::now(), None, Some(config), alloc()).unwrap();
+    let mut driver = Loop::new(endpoint, u64::MAX, server_at(), alloc());
+    // The bind still owns u64::MAX.
+    driver.next = TAGS - 1;
+    let last = driver.tag(super::Op::Send);
+    assert!(driver.owns(last));
+    assert!(!driver.owns(super::Tag(TAGS - 1)));
+    let next = driver.tag(super::Op::Recv);
+    assert_eq!(next.0, 0);
+    assert!(driver.owns(next));
+}
+
+#[test]
+fn oversized_datagrams_do_not_extend_the_batch() {
+    let mut batch = super::Batch::new();
+    assert!(!super::pack(&mut batch, server_at(), b"one"));
+    let oversized = Vec::from_iter_in((0..=super::RUN_MOST).map(|_| 0u8), alloc());
+    assert!(!super::pack(&mut batch, server_at(), &oversized));
+    assert_eq!(batch.datagrams(), 1);
+    assert_eq!(batch.bytes.as_slice(), b"one");
 }
 
 /// The invariant: every stream the client opens ends exactly once, within its bound on the

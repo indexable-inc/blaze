@@ -60,14 +60,16 @@ fn round_trip(tape: &Tape) -> Result<(), Broke> {
     let allowed = *tape.pick(&sizes, "decoder table").unwrap_or(&4096);
     let own = *tape.pick(&sizes, "encoder cap").unwrap_or(&4096);
     let strings = *tape.pick(&[Strings::Raw, Strings::Huffman, Strings::Shorter], "strings").unwrap_or(&Strings::Raw);
-    let mut decoder = Decoder::new(allowed, alloc());
+    let mut decoder = Decoder::new(4096, alloc());
     let mut encoder = Encoder::new(own, strings, alloc());
+    decoder.set_allowed(allowed);
     encoder.peer_allows(allowed);
     let blocks = tape.int_in(1usize..=12, "blocks");
     for k in 0..blocks {
-        if tape.one_in(5, "peer changes its maximum") {
+        for _ in 0..tape.int_in(0usize..=2, "settings before block") {
             let to = *tape.pick(&sizes, "new maximum").unwrap_or(&0);
-            encoder.peer_allows(to.min(allowed));
+            decoder.set_allowed(to);
+            encoder.peer_allows(to);
         }
         let drawn = tape.vec(0..=20, "fields", draw_field);
         let fields: StdVec<Field<'_>> =
@@ -85,7 +87,7 @@ fn round_trip(tape: &Tape) -> Result<(), Broke> {
         }
         let enc: StdVec<_> = encoder.table().iter().collect();
         let dec: StdVec<_> = decoder.table().iter().collect();
-        if enc != dec || encoder.table().size() != decoder.table().size() {
+        if enc != dec || encoder.table().max() != decoder.table().max() || encoder.table().size() != decoder.table().size() {
             return Err(Broke::Oracle(format!(
                 "tables differ after block {k}: encoder {} entries ({} bytes), decoder {} ({} bytes)",
                 enc.len(),

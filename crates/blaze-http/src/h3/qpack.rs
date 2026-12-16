@@ -9,6 +9,7 @@ use core::{alloc::Allocator, fmt, str};
 
 use blaze_own::{String, Vec};
 
+use super::frame::MOST_FRAME;
 use super::huffman::{self, HuffmanError};
 
 /// The most fields one section may hold.
@@ -150,6 +151,10 @@ pub(crate) enum QpackError {
     Dynamic(DynamicRef),
     /// The section has more than [`MOST_FIELDS`] fields.
     TooManyFields,
+    /// The encoded or uncompressed section exceeds the local byte limit.
+    SectionTooLarge,
+    /// A signed Delta Base would put Base below zero.
+    NegativeBase,
     /// A static table index past its 99 entries.
     StaticIndex { index: u64 },
     /// The section ends inside an integer.
@@ -198,6 +203,10 @@ impl fmt::Display for QpackError {
             QpackError::TooManyFields => {
                 write!(f, "the field section has more than {MOST_FIELDS} fields")
             }
+            QpackError::SectionTooLarge => {
+                write!(f, "the field section exceeds {MOST_FRAME} bytes")
+            }
+            QpackError::NegativeBase => f.write_str("the field section has a negative Base"),
             QpackError::StaticIndex { index } => {
                 write!(f, "static table index {index} is past its 99 entries")
             }
@@ -276,13 +285,20 @@ pub(crate) fn decode<'b, A: Allocator + Clone>(
     block: &'b [u8],
     alloc: A,
 ) -> Result<Section<'b, A>, QpackError> {
+    if block.len() as u64 > MOST_FRAME {
+        return Err(QpackError::SectionTooLarge);
+    }
     let mut at = 0;
     let (_, required) = get_int(block, &mut at, 8)?;
     if required != 0 {
         return Err(QpackError::Dynamic(DynamicRef::RequiredInsertCount));
     }
-    // The Base: its sign and delta mean nothing with no table.
-    get_int(block, &mut at, 7)?;
+    // With Required Insert Count zero, subtracting Delta Base + 1 always underflows.
+    let (sign, _) = get_int(block, &mut at, 7)?;
+    if sign != 0 {
+        return Err(QpackError::NegativeBase);
+    }
+    let mut remaining = MOST_FRAME;
     let mut strings = Strings {
         block,
         // A Huffman string's bytes before they are checked as UTF-8: reused for each.
@@ -321,16 +337,21 @@ pub(crate) fn decode<'b, A: Allocator + Clone>(
         } else {
             return Err(QpackError::Dynamic(DynamicRef::PostBase));
         };
+        // RFC 9114 §4.2.2 counts both decoded strings and 32 bytes per field.
+        // String sizes are bounded by the frame and Huffman's 8/5 expansion.
+        let name_len = field.0.of(&strings.decoded).len() as u64;
+        let value_len = field.1.of(&strings.decoded).len() as u64;
+        remaining = remaining
+            .checked_sub(32 + name_len + value_len)
+            .ok_or(QpackError::SectionTooLarge)?;
         lines.push(field);
     }
     Ok(Section { lines, decoded: strings.decoded })
 }
 
 fn entry(index: u64) -> Result<(&'static str, &'static str), QpackError> {
-    usize::try_from(index)
-        .ok()
-        .and_then(|it| STATIC.get(it).copied())
-        .ok_or(QpackError::StaticIndex { index })
+    let at = usize::try_from(index).map_err(|_| QpackError::StaticIndex { index })?;
+    STATIC.get(at).copied().ok_or(QpackError::StaticIndex { index })
 }
 
 /// Appends `value` as an integer with an `n`-bit prefix (RFC 7541, 5.1), `flags` in the
@@ -370,7 +391,8 @@ fn get_int(block: &[u8], at: &mut usize, n: u32) -> Result<(u8, u64), QpackError
     loop {
         let byte = *block.get(*at).ok_or(QpackError::CutInteger)?;
         *at += 1;
-        if shift > 56 {
+        // The tenth group has room for one payload bit and no continuation.
+        if shift == 63 && byte > 1 {
             return Err(QpackError::IntegerPast64Bits);
         }
         value = value
@@ -398,9 +420,8 @@ impl<'b, A: Allocator> Strings<'b, A> {
     fn get(&mut self, at: &mut usize, n: u32, line: usize) -> Result<Text<'b>, QpackError> {
         let block = self.block;
         let (flags, len) = get_int(block, at, n)?;
-        let end = usize::try_from(len)
-            .ok()
-            .and_then(|it| at.checked_add(it))
+        let size = usize::try_from(len).map_err(|_| QpackError::StringPastSection { len })?;
+        let end = at.checked_add(size)
             .filter(|&it| it <= block.len())
             .ok_or(QpackError::StringPastSection { len })?;
         let raw = &block[*at..end];
@@ -425,6 +446,39 @@ mod tests {
     use blaze_own::testing;
 
     use super::*;
+
+    #[test]
+    fn integer_high_bit_and_base_underflow() {
+        let alloc = testing::heap().alloc();
+        let mut block = Vec::new_in(alloc);
+        put_int(&mut block, 6, 0, u64::MAX);
+        let mut at = 0;
+        assert_eq!(get_int(&block, &mut at, 6), Ok((0, u64::MAX)));
+        assert_eq!(at, block.len());
+        block[at - 1] = 2;
+        at = 0;
+        assert_eq!(get_int(&block, &mut at, 6), Err(QpackError::IntegerPast64Bits));
+        assert_eq!(decode(&[0, 0x80], alloc).unwrap_err(), QpackError::NegativeBase);
+    }
+
+    #[test]
+    fn section_limit_includes_per_field_overhead() {
+        let alloc = testing::heap().alloc();
+        let mut block = Vec::new_in(alloc);
+        for extra in [0usize, 1] {
+            block.clear();
+            block.extend_from_slice(&[0, 0, 0x21, b'x']);
+            let len = MOST_FRAME as usize - 33 + extra;
+            put_int(&mut block, 7, 0, len as u64);
+            block.resize(block.len() + len, b'a');
+            let result = decode(&block, alloc);
+            if extra == 0 {
+                assert_eq!(result.unwrap().get("x").unwrap().len(), len);
+            } else {
+                assert_eq!(result.unwrap_err(), QpackError::SectionTooLarge);
+            }
+        }
+    }
 
     #[test]
     fn a_connect_and_its_answer_round_trip() {

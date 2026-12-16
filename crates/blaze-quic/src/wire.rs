@@ -3,11 +3,11 @@
 #![blaze::sans_io]
 
 use blaze_own::{SharedAlloc, Vec};
-use blaze_tls::{AEAD_TAG_LEN, QuicPacketKeys};
+use blaze_tls::{AEAD_TAG_LEN, MAX_QUIC_TRANSPORT_PARAMS_LEN, QuicPacketKeys};
 
 use crate::config::TransportConfig;
-use crate::types::{ConnectionId, Dir, Side, StreamId, TransportErrorCode};
-use crate::varint::VarInt;
+use crate::types::{ConnectionId, Dir, MAX_CID_LEN, Side, StreamId, TransportErrorCode};
+use crate::varint::{VARINT_MAX, VarInt};
 
 /// QUIC version 1 wire identifier (RFC 9000 §15).
 pub const QUIC_VERSION_1: u32 = 0x0000_0001;
@@ -54,7 +54,7 @@ pub enum PacketHeader {
 }
 
 /// Maximum valid QUIC packet number (`2^62 - 1`, RFC 9000 §12.3).
-pub const MAX_PACKET_NUMBER: u64 = (1u64 << 62) - 1;
+pub const MAX_PACKET_NUMBER: u64 = VARINT_MAX;
 
 /// Maximum valid QUIC stream count (`2^60`, RFC 9000 §4.6 / §19.11).
 pub const MAX_STREAM_COUNT: u64 = 1u64 << 60;
@@ -70,8 +70,8 @@ pub fn inspect_packet(datagram: &[u8], local_cid_len: usize) -> Result<PacketHea
             return Err(());
         }
         let version = u32::from_be_bytes([datagram[1], datagram[2], datagram[3], datagram[4]]);
-        // RFC 9000 §17.2: Fixed bit (0x40) MUST be 1 for QUIC v1 Long headers (version != 0).
-        if version != 0 && (first & 0x40) == 0 {
+        // Only interpret version-specific bits for QUIC v1.
+        if version == QUIC_VERSION_1 && (first & 0x40) == 0 {
             return Err(());
         }
         let ty = LongPacketType::from_bits((first >> 4) & 0x03);
@@ -89,7 +89,15 @@ pub fn inspect_packet(datagram: &[u8], local_cid_len: usize) -> Result<PacketHea
         let scid = ConnectionId::from_slice(scid_slice).ok_or(())?;
         pos += scid_len;
 
-        if version == 0 || ty == LongPacketType::Retry {
+        if version != QUIC_VERSION_1 || ty == LongPacketType::Retry {
+            let remaining = datagram.len() - pos;
+            // Version Negotiation lists one or more versions. A v1 Retry has
+            // a nonempty token followed by its 16-byte integrity tag.
+            if (version == 0 && (remaining == 0 || remaining % 4 != 0))
+                || (version == QUIC_VERSION_1 && remaining <= 16)
+            {
+                return Err(());
+            }
             return Ok(PacketHeader::Long {
                 ty,
                 version,
@@ -101,20 +109,15 @@ pub fn inspect_packet(datagram: &[u8], local_cid_len: usize) -> Result<PacketHea
         }
 
         if ty == LongPacketType::Initial {
-            let (tok_len, n) = VarInt::decode(datagram.get(pos..).ok_or(())?).ok_or(())?;
-            pos = pos.checked_add(n).ok_or(())?;
-            let tok_usize = usize::try_from(tok_len.into_inner()).map_err(|_| ())?;
-            pos = pos.checked_add(tok_usize).ok_or(())?;
-            if pos > datagram.len() {
-                return Err(());
-            }
+            let (_, end) = read_token(datagram, pos)?;
+            pos = end;
         }
 
         let (pkt_len, n) = VarInt::decode(datagram.get(pos..).ok_or(())?).ok_or(())?;
         pos = pos.checked_add(n).ok_or(())?;
         let payload_len = usize::try_from(pkt_len.into_inner()).map_err(|_| ())?;
         let packet_end = pos.checked_add(payload_len).ok_or(())?;
-        if packet_end > datagram.len() {
+        if payload_len < 4 + 16 || packet_end > datagram.len() {
             return Err(());
         }
         Ok(PacketHeader::Long { ty, version, dcid, scid, pn_offset: pos, packet_end })
@@ -124,7 +127,7 @@ pub fn inspect_packet(datagram: &[u8], local_cid_len: usize) -> Result<PacketHea
             return Err(());
         }
         let pn_offset = 1usize.checked_add(local_cid_len).ok_or(())?;
-        if datagram.len() < pn_offset + 4 + AEAD_TAG_LEN {
+        if datagram.len() < pn_offset.checked_add(4 + 16).ok_or(())? {
             return Err(());
         }
         let dcid = ConnectionId::from_slice(&datagram[1..pn_offset]).ok_or(())?;
@@ -132,14 +135,37 @@ pub fn inspect_packet(datagram: &[u8], local_cid_len: usize) -> Result<PacketHea
     }
 }
 
+fn read_token(packet: &[u8], pos: usize) -> Result<(&[u8], usize), ()> {
+    let (len, n) = VarInt::decode(packet.get(pos..).ok_or(())?).ok_or(())?;
+    let start = pos.checked_add(n).ok_or(())?;
+    let end = start.checked_add(usize::try_from(len.into_inner()).map_err(|_| ())?).ok_or(())?;
+    Ok((packet.get(start..end).ok_or(())?, end))
+}
+
+/// Read the token from a v1 Initial identified by `inspect_packet`.
+pub(crate) fn initial_token(packet: &[u8]) -> Result<&[u8], ()> {
+    let scid_pos = 6 + usize::from(*packet.get(5).ok_or(())?);
+    let pos = scid_pos + 1 + usize::from(*packet.get(scid_pos).ok_or(())?);
+    let (token, _) = read_token(packet, pos)?;
+    Ok(token)
+}
+
 /// RFC 9000 Appendix A.3 packet number reconstruction from truncated wire packet number.
+/// Invalid inputs or an out-of-space candidate return the first invalid number (2^62).
 #[must_use]
 pub fn decode_packet_number(largest_pn: Option<u64>, truncated_pn: u64, pn_nbits: u32) -> u64 {
+    if !matches!(pn_nbits, 8 | 16 | 24 | 32) {
+        return MAX_PACKET_NUMBER + 1;
+    }
     let expected_pn = match largest_pn {
-        Some(largest) => largest.saturating_add(1),
+        Some(largest) if largest > MAX_PACKET_NUMBER => return MAX_PACKET_NUMBER + 1,
+        Some(largest) => largest + 1,
         None => 0,
     };
     let pn_win = 1u64 << pn_nbits;
+    if truncated_pn >= pn_win {
+        return MAX_PACKET_NUMBER + 1;
+    }
     let pn_hwin = pn_win / 2;
     let pn_mask = pn_win - 1;
     let candidate = (expected_pn & !pn_mask) | truncated_pn;
@@ -148,7 +174,7 @@ pub fn decode_packet_number(largest_pn: Option<u64>, truncated_pn: u64, pn_nbits
     } else if candidate > expected_pn + pn_hwin && candidate >= pn_win {
         candidate - pn_win
     } else {
-        candidate
+        candidate.min(MAX_PACKET_NUMBER + 1)
     }
 }
 
@@ -157,7 +183,7 @@ pub fn decode_packet_number(largest_pn: Option<u64>, truncated_pn: u64, pn_nbits
 pub enum OpenPacketError {
     /// AEAD tag or truncation failure (packet is silently ignored per RFC 9001 §5.5).
     DecryptFailed,
-    /// Authenticated header violated RFC 9000 §17.2/§17.3 (non-zero reserved bits or PN overflow).
+    /// Authenticated header violated RFC 9000 §17.2/§17.3 (non-zero reserved bits).
     ProtocolViolation,
 }
 
@@ -183,7 +209,7 @@ pub fn unprotect_and_open(
 ) -> Result<OpenedPacket, OpenPacketError> {
     let sample_start = pn_offset.checked_add(4).ok_or(OpenPacketError::DecryptFailed)?;
     let sample_end = sample_start.checked_add(16).ok_or(OpenPacketError::DecryptFailed)?;
-    if sample_end > packet.len() {
+    if pn_offset == 0 || sample_end > packet.len() {
         return Err(OpenPacketError::DecryptFailed);
     }
     let mut sample = [0u8; 16];
@@ -198,7 +224,7 @@ pub fn unprotect_and_open(
     }
     let pn_len = usize::from(packet[0] & 0x03) + 1;
     let payload_start = pn_offset.checked_add(pn_len).ok_or(OpenPacketError::DecryptFailed)?;
-    if payload_start + AEAD_TAG_LEN > packet.len() {
+    if payload_start > packet.len() - AEAD_TAG_LEN {
         return Err(OpenPacketError::DecryptFailed);
     }
 
@@ -210,7 +236,8 @@ pub fn unprotect_and_open(
     }
     let pn = decode_packet_number(largest_pn, trunc_pn, (pn_len * 8) as u32);
     if pn > MAX_PACKET_NUMBER {
-        return Err(OpenPacketError::ProtocolViolation);
+        // No valid AEAD nonce exists. Unauthenticated input must not close the connection.
+        return Err(OpenPacketError::DecryptFailed);
     }
 
     // Split header (AAD) and ciphertext + tag.
@@ -221,6 +248,10 @@ pub fn unprotect_and_open(
     let plain_len = ct_end - payload_start;
     keys.open_in_place(pn, aad, &mut rest[..plain_len], &tag)
         .map_err(|_| OpenPacketError::DecryptFailed)?;
+
+    if plain_len == 0 {
+        return Err(OpenPacketError::ProtocolViolation);
+    }
 
     // RFC 9000 §17.2 / §17.3: Reserved bits MUST be zero (checked AFTER AEAD succeeds!).
     let reserved_mask = if is_long { 0x0c } else { 0x18 };
@@ -233,6 +264,8 @@ pub fn unprotect_and_open(
 
 /// Seal a Long Header QUIC packet (Initial / 0-RTT / Handshake) with 4-byte packet number,
 /// AEAD encryption, and RFC 9001 §5.4 header protection, appending it to `out`.
+/// An empty payload gets one PADDING frame to satisfy RFC 9000 §12.4.
+/// Invalid packet numbers, Retry, and lengths beyond the UDP limit leave `out` unchanged.
 pub fn write_long_packet<A: core::alloc::Allocator>(
     ty: LongPacketType,
     dcid: &ConnectionId,
@@ -243,6 +276,31 @@ pub fn write_long_packet<A: core::alloc::Allocator>(
     keys: &QuicPacketKeys,
     out: &mut Vec<u8, A>,
 ) {
+    if ty == LongPacketType::Retry || pn > MAX_PACKET_NUMBER || pad_to_min_total > 65_527 {
+        return;
+    }
+    let header_so_far = 7 + dcid.len() + scid.len() + usize::from(ty == LongPacketType::Initial);
+    let unpadded = 4 + payload.len() + AEAD_TAG_LEN;
+    // Find the smallest legal length including padding. At a varint width
+    // transition reducing padding by the full width delta can undershoot.
+    if unpadded > 65_527 {
+        return;
+    }
+    let mut field_val = unpadded + usize::from(payload.is_empty());
+    let length = loop {
+        let vi = VarInt::from_u32(field_val as u32);
+        let total = header_so_far + vi.encoded_len() + field_val;
+        if total >= pad_to_min_total {
+            if total > 65_527 {
+                return;
+            }
+            break vi;
+        }
+        let target = field_val + (pad_to_min_total - total);
+        let wider = VarInt::from_u32(target as u32).encoded_len() - vi.encoded_len();
+        field_val = target.saturating_sub(wider).max(field_val + 1);
+    };
+    let pad_len = field_val - unpadded;
     let start = out.len();
     // Byte 0: Form(1) | Fixed(1) | Type(2) | Reserved(00) | PNLen(11 = 4 bytes)
     let first = 0xC0 | ((ty as u8) << 4) | 0x03;
@@ -256,26 +314,8 @@ pub fn write_long_packet<A: core::alloc::Allocator>(
         out.push(0); // token length = 0
     }
 
-    // Determine padding needed to meet `pad_to_min_total` (e.g. 1200B for client Initial).
-    let header_so_far = out.len() - start;
-    let unpadded_len_field = 4 + payload.len() + AEAD_TAG_LEN;
-    let len_varint_bytes = VarInt::from_u64(unpadded_len_field as u64)
-        .map_or(2, VarInt::encoded_len);
-    let unpadded_total = header_so_far + len_varint_bytes + unpadded_len_field;
-    let mut pad_len = pad_to_min_total.saturating_sub(unpadded_total);
-    // Re-check if adding `pad_len` bumped length varint size from 1->2 bytes.
-    let mut field_val = 4 + payload.len() + pad_len + AEAD_TAG_LEN;
-    let actual_len_bytes = VarInt::from_u64(field_val as u64).map_or(2, VarInt::encoded_len);
-    if actual_len_bytes > len_varint_bytes && pad_len >= actual_len_bytes - len_varint_bytes {
-        pad_len -= actual_len_bytes - len_varint_bytes;
-        field_val = 4 + payload.len() + pad_len + AEAD_TAG_LEN;
-    }
-
     let mut len_buf = [0u8; 8];
-    let lb_n = VarInt::from_u64(field_val as u64)
-        .expect("packet length fits VarInt")
-        .encode(&mut len_buf)
-        .expect("8 bytes hold VarInt");
+    let lb_n = length.encode(&mut len_buf).expect("8 bytes hold VarInt");
     out.extend_from_slice(&len_buf[..lb_n]);
 
     let pn_offset = out.len() - start;
@@ -307,6 +347,8 @@ pub fn write_long_packet<A: core::alloc::Allocator>(
 
 /// Seal a Short Header (1-RTT) QUIC packet with 4-byte packet number, AEAD encryption,
 /// and RFC 9001 §5.4 header protection, appending it to `out`.
+/// An empty payload gets one PADDING frame to satisfy RFC 9000 §12.4.
+/// Invalid packet numbers and lengths beyond the UDP limit leave `out` unchanged.
 pub fn write_short_packet<A: core::alloc::Allocator>(
     dcid: &ConnectionId,
     pn: u64,
@@ -315,6 +357,10 @@ pub fn write_short_packet<A: core::alloc::Allocator>(
     keys: &QuicPacketKeys,
     out: &mut Vec<u8, A>,
 ) {
+    let payload: &[u8] = if payload.is_empty() { &[0] } else { payload };
+    if pn > MAX_PACKET_NUMBER || 1 + dcid.len() + 4 + payload.len() + AEAD_TAG_LEN > 65_527 {
+        return;
+    }
     let start = out.len();
     // Byte 0: Form(0) | Fixed(1) | Spin(0) | Reserved(00) | KeyPhase | PNLen(11 = 4 bytes)
     let first = 0x43 | if key_phase { 0x04 } else { 0x00 };
@@ -349,6 +395,7 @@ pub fn write_short_packet<A: core::alloc::Allocator>(
 
 const TP_ORIG_DCID: u64 = 0x00;
 const TP_MAX_IDLE_TIMEOUT: u64 = 0x01;
+const TP_STATELESS_RESET_TOKEN: u64 = 0x02;
 const TP_MAX_UDP_PAYLOAD: u64 = 0x03;
 const TP_INITIAL_MAX_DATA: u64 = 0x04;
 const TP_INITIAL_MAX_STREAM_DATA_BIDI_LOCAL: u64 = 0x05;
@@ -358,7 +405,11 @@ const TP_INITIAL_MAX_STREAMS_BIDI: u64 = 0x08;
 const TP_INITIAL_MAX_STREAMS_UNI: u64 = 0x09;
 const TP_ACK_DELAY_EXPONENT: u64 = 0x0a;
 const TP_MAX_ACK_DELAY: u64 = 0x0b;
+const TP_DISABLE_ACTIVE_MIGRATION: u64 = 0x0c;
+const TP_PREFERRED_ADDRESS: u64 = 0x0d;
+const TP_ACTIVE_CID_LIMIT: u64 = 0x0e;
 const TP_INITIAL_SCID: u64 = 0x0f;
+const TP_RETRY_SCID: u64 = 0x10;
 const TP_MAX_DATAGRAM_FRAME_SIZE: u64 = 0x20;
 
 /// Decoded QUIC transport parameters (RFC 9000 §18.2).
@@ -411,7 +462,10 @@ impl TransportParams {
         Self {
             orig_dcid,
             initial_scid: Some(initial_scid),
-            max_idle_timeout_ms: cfg.max_idle_timeout.map_or(0, |d| d.as_millis() as u64),
+            // Preserve an out-of-range sentinel for encode() instead of wrapping to zero.
+            max_idle_timeout_ms: cfg.max_idle_timeout.map_or(0, |d| {
+                d.as_millis().min(u128::from(VARINT_MAX + 1)) as u64
+            }),
             max_udp_payload_size: max_udp_payload as u64,
             initial_max_data: cfg.initial_max_data,
             initial_max_stream_data_bidi_local: cfg.initial_max_stream_data,
@@ -428,15 +482,23 @@ impl TransportParams {
     /// Encode into `out`, returning bytes written.
     #[must_use]
     pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        if self.max_udp_payload_size < 1200
+            || self.initial_max_streams_bidi > MAX_STREAM_COUNT
+            || self.initial_max_streams_uni > MAX_STREAM_COUNT
+            || self.ack_delay_exponent > 20
+            || self.max_ack_delay_ms >= 1 << 14
+        {
+            return None;
+        }
         let mut pos = 0usize;
         let put_varint = |out: &mut [u8], pos: &mut usize, v: u64| -> Option<()> {
-            let vi = VarInt::from_u64(v).ok()?;
+            let Ok(vi) = VarInt::from_u64(v) else { return None };
             let n = vi.encode(out.get_mut(*pos..)?)?;
             *pos += n;
             Some(())
         };
         let put_param_varint = |out: &mut [u8], pos: &mut usize, id: u64, val: u64| -> Option<()> {
-            let vi = VarInt::from_u64(val).ok()?;
+            let Ok(vi) = VarInt::from_u64(val) else { return None };
             put_varint(out, pos, id)?;
             put_varint(out, pos, vi.encoded_len() as u64)?;
             put_varint(out, pos, val)
@@ -444,9 +506,10 @@ impl TransportParams {
         let put_param_bytes = |out: &mut [u8], pos: &mut usize, id: u64, data: &[u8]| -> Option<()> {
             put_varint(out, pos, id)?;
             put_varint(out, pos, data.len() as u64)?;
-            let dst = out.get_mut(*pos..*pos + data.len())?;
+            let end = pos.checked_add(data.len())?;
+            let dst = out.get_mut(*pos..end)?;
             dst.copy_from_slice(data);
-            *pos += data.len();
+            *pos = end;
             Some(())
         };
 
@@ -491,24 +554,41 @@ impl TransportParams {
 
     /// Decode transport parameters from TLS extension `0x0039` payload, enforcing RFC 9000 §18
     /// duplicate-ID rejection and value range bounds.
-    pub fn decode(mut bytes: &[u8]) -> Result<Self, TransportErrorCode> {
+    pub fn decode(bytes: &[u8]) -> Result<Self, TransportErrorCode> {
+        Self::decode_inner(bytes, None)
+    }
+
+    pub(crate) fn decode_for_peer(
+        bytes: &[u8],
+        local_side: Side,
+    ) -> Result<Self, TransportErrorCode> {
+        Self::decode_inner(bytes, Some(local_side))
+    }
+
+    fn decode_inner(mut bytes: &[u8], local_side: Option<Side>) -> Result<Self, TransportErrorCode> {
         let mut tp = Self::default();
-        // Bounded 256-byte TP payload holds at most 128 distinct parameter entries (min 2B each).
-        let mut seen_ids = [0u64; 128];
+        // TLS bounds the extension. Each ID and length require at least one byte each.
+        if bytes.len() > MAX_QUIC_TRANSPORT_PARAMS_LEN {
+            return Err(TransportErrorCode::TRANSPORT_PARAMETER_ERROR);
+        }
+        let mut seen_ids = [0u64; MAX_QUIC_TRANSPORT_PARAMS_LEN / 2];
         let mut seen_count = 0usize;
         while !bytes.is_empty() {
             let (id, n1) = VarInt::decode(bytes).ok_or(TransportErrorCode::TRANSPORT_PARAMETER_ERROR)?;
             bytes = &bytes[n1..];
             let id_val = id.into_inner();
-            if seen_ids[..seen_count].contains(&id_val) {
+            // This endpoint never sends or accepts Retry.
+            if (local_side == Some(Side::Server)
+                && matches!(id_val, TP_ORIG_DCID | TP_STATELESS_RESET_TOKEN | TP_PREFERRED_ADDRESS))
+                || (local_side.is_some() && id_val == TP_RETRY_SCID)
+            {
                 return Err(TransportErrorCode::TRANSPORT_PARAMETER_ERROR);
-            }
-            if seen_count < seen_ids.len() {
-                seen_ids[seen_count] = id_val;
-                seen_count += 1;
             }
             let (len, n2) = VarInt::decode(bytes).ok_or(TransportErrorCode::TRANSPORT_PARAMETER_ERROR)?;
             bytes = &bytes[n2..];
+            // Both varints have been consumed, so the two-byte minimum holds.
+            seen_ids[seen_count] = id_val;
+            seen_count += 1;
             let len_u = usize::try_from(len.into_inner())
                 .map_err(|_| TransportErrorCode::TRANSPORT_PARAMETER_ERROR)?;
             if bytes.len() < len_u {
@@ -534,6 +614,34 @@ impl TransportParams {
                     );
                 }
                 TP_MAX_IDLE_TIMEOUT => tp.max_idle_timeout_ms = read_vi(val)?,
+                TP_STATELESS_RESET_TOKEN => {
+                    if val.len() != 16 {
+                        return Err(TransportErrorCode::TRANSPORT_PARAMETER_ERROR);
+                    }
+                }
+                TP_DISABLE_ACTIVE_MIGRATION => {
+                    if !val.is_empty() {
+                        return Err(TransportErrorCode::TRANSPORT_PARAMETER_ERROR);
+                    }
+                }
+                TP_ACTIVE_CID_LIMIT => {
+                    if read_vi(val)? < 2 {
+                        return Err(TransportErrorCode::TRANSPORT_PARAMETER_ERROR);
+                    }
+                }
+                TP_PREFERRED_ADDRESS => {
+                    // IPv4 + port, IPv6 + port, CID length and CID, reset token.
+                    let cid_len = usize::from(*val.get(24)
+                        .ok_or(TransportErrorCode::TRANSPORT_PARAMETER_ERROR)?);
+                    if !(1..=MAX_CID_LEN).contains(&cid_len) || val.len() != 25 + cid_len + 16 {
+                        return Err(TransportErrorCode::TRANSPORT_PARAMETER_ERROR);
+                    }
+                }
+                TP_RETRY_SCID => {
+                    if ConnectionId::from_slice(val).is_none() {
+                        return Err(TransportErrorCode::TRANSPORT_PARAMETER_ERROR);
+                    }
+                }
                 TP_MAX_UDP_PAYLOAD => {
                     let v = read_vi(val)?;
                     if v < 1200 {
@@ -588,6 +696,11 @@ impl TransportParams {
                     // Ignore unknown transport parameters per RFC 9000 §18.1.
                 }
             }
+        }
+        let ids = &mut seen_ids[..seen_count];
+        ids.sort_unstable();
+        if ids.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err(TransportErrorCode::TRANSPORT_PARAMETER_ERROR);
         }
         Ok(tp)
     }
@@ -720,7 +833,12 @@ pub fn decode_frame<'a, 'alloc>(
         Ok(slice)
     };
 
-    let ty = take_vi(&mut pos)?.into_inner();
+    // RFC 9000 §12.4 requires the shortest encoding only for the frame type.
+    let frame_type = take_vi(&mut pos)?;
+    if pos != frame_type.encoded_len() {
+        return Err(TransportErrorCode::FRAME_ENCODING_ERROR);
+    }
+    let ty = frame_type.into_inner();
     match ty {
         FRAME_PADDING => {
             while bytes.get(pos) == Some(&0x00) {
@@ -734,7 +852,12 @@ pub fn decode_frame<'a, 'alloc>(
             let delay = take_vi(&mut pos)?.into_inner();
             let range_count = take_vi(&mut pos)?.into_inner();
             let first_range = take_vi(&mut pos)?.into_inner();
-            if first_range > largest {
+            // Each additional range consumes a gap and length, and starts at
+            // least two packet numbers below the preceding range's start.
+            if first_range > largest
+                || range_count > (largest - first_range) / 2
+                || range_count > ((bytes.len() - pos) / 2) as u64
+            {
                 return Err(TransportErrorCode::FRAME_ENCODING_ERROR);
             }
             let mut ranges = Vec::new_in(alloc);
@@ -774,6 +897,9 @@ pub fn decode_frame<'a, 'alloc>(
             let len = usize::try_from(take_vi(&mut pos)?.into_inner())
                 .map_err(|_| TransportErrorCode::FRAME_ENCODING_ERROR)?;
             let data = take_bytes(&mut pos, len)?;
+            if data.len() as u64 > VARINT_MAX - offset {
+                return Err(TransportErrorCode::FRAME_ENCODING_ERROR);
+            }
             Ok((Frame::Crypto { offset, data }, pos))
         }
         FRAME_NEW_TOKEN => {
@@ -799,6 +925,9 @@ pub fn decode_frame<'a, 'alloc>(
                 let rem = bytes.len() - pos;
                 take_bytes(&mut pos, rem)?
             };
+            if data.len() as u64 > VARINT_MAX - offset {
+                return Err(TransportErrorCode::FRAME_ENCODING_ERROR);
+            }
             Ok((Frame::Stream { id, offset, fin, data }, pos))
         }
         FRAME_MAX_DATA => Ok((Frame::MaxData(take_vi(&mut pos)?.into_inner()), pos)),
@@ -847,8 +976,8 @@ pub fn decode_frame<'a, 'alloc>(
             if retire_prior_to > seq {
                 return Err(TransportErrorCode::FRAME_ENCODING_ERROR);
             }
-            let cid_len = usize::from(*take_bytes(&mut pos, 1)?.first().unwrap_or(&0));
-            if !(1..=20).contains(&cid_len) {
+            let cid_len = usize::from(take_bytes(&mut pos, 1)?[0]);
+            if !(1..=MAX_CID_LEN).contains(&cid_len) {
                 return Err(TransportErrorCode::FRAME_ENCODING_ERROR);
             }
             let cid_bytes = take_bytes(&mut pos, cid_len)?;
@@ -906,23 +1035,32 @@ pub fn decode_frame<'a, 'alloc>(
 // Frame Encoders
 // ---------------------------------------------------------------------------
 
+/// Append a QUIC integer. Out-of-domain inputs leave the output unchanged.
 pub fn put_varint<A: core::alloc::Allocator>(out: &mut Vec<u8, A>, v: u64) {
     let mut buf = [0u8; 8];
-    let vi = VarInt::from_u64(v).unwrap_or(VarInt::MAX);
+    let Ok(vi) = VarInt::from_u64(v) else { return };
     let n = vi.encode(&mut buf).expect("8 bytes hold VarInt");
     out.extend_from_slice(&buf[..n]);
 }
 
+/// Append an ACK for sorted, disjoint, nonadjacent ranges. An invalid range
+/// in the emitted subset leaves the output unchanged.
 pub fn put_ack<A: core::alloc::Allocator>(
     out: &mut Vec<u8, A>,
     ranges_asc: &[(u64, u64)],
     delay: u64,
 ) {
-    if ranges_asc.is_empty() {
+    if ranges_asc.is_empty() || delay > VARINT_MAX {
         return;
     }
     // Emit up to 32 highest ACK ranges in descending order (RFC 9000 §19.3).
     let count = ranges_asc.len().min(32);
+    let selected = &ranges_asc[ranges_asc.len() - count..];
+    if selected.iter().any(|&(start, end)| start > end || end > MAX_PACKET_NUMBER)
+        || selected.windows(2).any(|pair| pair[0].1 + 1 >= pair[1].0)
+    {
+        return;
+    }
     let top_idx = ranges_asc.len() - 1;
     let (first_start, largest) = ranges_asc[top_idx];
     let first_range = largest - first_start;
@@ -937,7 +1075,7 @@ pub fn put_ack<A: core::alloc::Allocator>(
     let mut prev_smallest = first_start;
     for i in 1..count {
         let (r_start, r_end) = ranges_asc[top_idx - i];
-        let gap = prev_smallest.saturating_sub(r_end).saturating_sub(2);
+        let gap = prev_smallest - r_end - 2;
         let r_len = r_end - r_start;
         put_varint(out, gap);
         put_varint(out, r_len);
@@ -946,6 +1084,9 @@ pub fn put_ack<A: core::alloc::Allocator>(
 }
 
 pub fn put_crypto<A: core::alloc::Allocator>(out: &mut Vec<u8, A>, offset: u64, data: &[u8]) {
+    if offset > VARINT_MAX || data.len() as u64 > VARINT_MAX - offset {
+        return;
+    }
     put_varint(out, FRAME_CRYPTO);
     put_varint(out, offset);
     put_varint(out, data.len() as u64);
@@ -959,6 +1100,9 @@ pub fn put_stream<A: core::alloc::Allocator>(
     fin: bool,
     data: &[u8],
 ) {
+    if offset > VARINT_MAX || data.len() as u64 > VARINT_MAX - offset {
+        return;
+    }
     // Always include OFF (when > 0) and LEN bit so multiple frames can share one packet.
     let mut ty = FRAME_STREAM_BASE | 0x02;
     if offset > 0 {
@@ -982,6 +1126,9 @@ pub fn put_reset_stream<A: core::alloc::Allocator>(
     error_code: VarInt,
     final_size: u64,
 ) {
+    if final_size > VARINT_MAX {
+        return;
+    }
     put_varint(out, FRAME_RESET_STREAM);
     put_varint(out, u64::from(id));
     put_varint(out, error_code.into_inner());
@@ -999,6 +1146,9 @@ pub fn put_stop_sending<A: core::alloc::Allocator>(
 }
 
 pub fn put_max_data<A: core::alloc::Allocator>(out: &mut Vec<u8, A>, limit: u64) {
+    if limit > VARINT_MAX {
+        return;
+    }
     put_varint(out, FRAME_MAX_DATA);
     put_varint(out, limit);
 }
@@ -1008,12 +1158,18 @@ pub fn put_max_stream_data<A: core::alloc::Allocator>(
     id: StreamId,
     limit: u64,
 ) {
+    if limit > VARINT_MAX {
+        return;
+    }
     put_varint(out, FRAME_MAX_STREAM_DATA);
     put_varint(out, u64::from(id));
     put_varint(out, limit);
 }
 
 pub fn put_max_streams<A: core::alloc::Allocator>(out: &mut Vec<u8, A>, dir: Dir, limit: u64) {
+    if limit > MAX_STREAM_COUNT {
+        return;
+    }
     let ty = match dir {
         Dir::Bi => FRAME_MAX_STREAMS_BIDI,
         Dir::Uni => FRAME_MAX_STREAMS_UNI,
@@ -1027,6 +1183,9 @@ pub fn put_connection_close_transport<A: core::alloc::Allocator>(
     code: TransportErrorCode,
     reason: &[u8],
 ) {
+    if code.into_inner() > VARINT_MAX || reason.len() as u64 > VARINT_MAX {
+        return;
+    }
     put_varint(out, FRAME_CONNECTION_CLOSE_TRANSPORT);
     put_varint(out, code.into_inner());
     put_varint(out, 0); // frame type = unknown
@@ -1039,6 +1198,9 @@ pub fn put_connection_close_app<A: core::alloc::Allocator>(
     code: VarInt,
     reason: &[u8],
 ) {
+    if reason.len() as u64 > VARINT_MAX {
+        return;
+    }
     put_varint(out, FRAME_CONNECTION_CLOSE_APP);
     put_varint(out, code.into_inner());
     put_varint(out, reason.len() as u64);
@@ -1046,6 +1208,9 @@ pub fn put_connection_close_app<A: core::alloc::Allocator>(
 }
 
 pub fn put_datagram<A: core::alloc::Allocator>(out: &mut Vec<u8, A>, data: &[u8]) {
+    if data.len() as u64 > VARINT_MAX {
+        return;
+    }
     put_varint(out, FRAME_DATAGRAM_LEN);
     put_varint(out, data.len() as u64);
     out.extend_from_slice(data);

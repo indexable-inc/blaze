@@ -100,9 +100,7 @@ impl<'a> Encoder<'a> {
         out: &mut Vec<u8>,
     ) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
         if let Some(last) = self.pending_final.take() {
-            if let Some(min) = self.pending_min.take()
-                && min < last
-            {
+            if let Some(min) = self.pending_min.take().filter(|&min| min < last) {
                 put_int(out, 0x20, 5, min)?;
             }
             put_int(out, 0x20, 5, last)?;
@@ -156,11 +154,14 @@ impl<'a> Encoder<'a> {
             Strings::Huffman => true,
             Strings::Shorter => coded <= bytes.len(),
         };
+        let len = if use_huffman { coded } else { bytes.len() };
+        let length = u32::try_from(len).map_err(|_| AllocFailure::CapacityOverflow {
+            what: "HPACK string length", len: 0, additional: len,
+        })?;
+        put_int(out, if use_huffman { 0x80 } else { 0 }, 7, length)?;
         if use_huffman {
-            put_int(out, 0x80, 7, u32::try_from(coded).unwrap_or(u32::MAX))?;
             huffman::encode(bytes, out)
         } else {
-            put_int(out, 0x00, 7, u32::try_from(bytes.len()).unwrap_or(u32::MAX))?;
             out.try_extend_from_slice(bytes)
         }
     }

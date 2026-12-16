@@ -137,8 +137,8 @@ fn low_byte(v: u64) -> u8 {
 
 /// How many bytes `input` takes Huffman-coded.
 pub fn encoded_len(input: &[u8]) -> usize {
-    let bits: usize = input.iter().map(|&b| usize::from(LENS[usize::from(b)])).sum();
-    bits.div_ceil(8)
+    let bits: u128 = input.iter().map(|&b| u128::from(LENS[usize::from(b)])).sum();
+    usize::try_from(bits.div_ceil(8)).unwrap_or(usize::MAX)
 }
 
 /// Appends `input` Huffman-coded to `out`, padded with the leading ones of EOS.
@@ -164,6 +164,17 @@ pub fn encode(input: &[u8], out: &mut Vec<u8>) -> Result<(), AllocFailure> using
 
 /// Appends the decoding of `input` to `out`, or says why it is no Huffman string.
 pub fn decode(input: &[u8], out: &mut Vec<u8>) -> Result<(), super::Halt> using alloc: Alloc<'_> {
+    decode_bounded(input, out, u64::MAX)?;
+    Ok(())
+}
+
+/// Count and validate every symbol, retaining only the prefix within the caller's budget.
+pub(super) fn decode_bounded(
+    input: &[u8],
+    out: &mut Vec<u8>,
+    budget: u64,
+) -> Result<u64, super::Halt> using alloc: Alloc<'_> {
+    let mut decoded = 0u64;
     let mut acc: u64 = 0;
     let mut bits: u32 = 0;
     let mut at = 0;
@@ -189,7 +200,10 @@ pub fn decode(input: &[u8], out: &mut Vec<u8>) -> Result<(), super::Halt> using 
         match found {
             Some((EOS, _)) => return Err(HpackFault::HuffmanEos.into()),
             Some((symbol, len)) => {
-                out.try_extend_from_slice(&[low_byte(u64::from(symbol))])?;
+                if decoded < budget {
+                    out.try_extend_from_slice(&[low_byte(u64::from(symbol))])?;
+                }
+                decoded += 1;
                 bits -= len;
                 acc &= (1u64 << bits) - 1;
             }
@@ -203,7 +217,7 @@ pub fn decode(input: &[u8], out: &mut Vec<u8>) -> Result<(), super::Halt> using 
                 if acc & ones != ones {
                     return Err(HpackFault::HuffmanPadding.into());
                 }
-                return Ok(());
+                return Ok(decoded);
             }
         }
     }

@@ -137,8 +137,8 @@ impl<'a> Config<'a> {
     }
 }
 
-/// One request: `method` of `url` with `headers` and `body`, after its redirects (each asked
-/// with the same method, headers and body, as blaze-registry's client always asked them).
+/// A request and its redirects. Credentials stay on the original origin. A 303 retrieves
+/// the new resource without replaying the request body.
 #[derive(Clone)]
 pub struct Request<'a> {
     pub method: Method,
@@ -161,14 +161,18 @@ pub struct Request<'a> {
     pub https_only: bool,
 }
 
+fn sensitive(name: &str) -> bool {
+    name.eq_ignore_ascii_case("authorization")
+        || name.eq_ignore_ascii_case("proxy-authorization")
+        || name.eq_ignore_ascii_case("cookie")
+        || name.eq_ignore_ascii_case("cookie2")
+}
+
 impl fmt::Debug for Request<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut request = f.debug_struct("Request");
         request.field("method", &self.method);
-        if self.headers.iter().any(|(name, _)| {
-            name.as_str().eq_ignore_ascii_case("authorization")
-                || name.as_str().eq_ignore_ascii_case("proxy-authorization")
-        }) {
+        if self.headers.iter().any(|(name, _)| sensitive(name)) {
             return request.finish_non_exhaustive();
         }
         request
@@ -770,9 +774,10 @@ impl<'a> Client<'a> {
             Err(e) => {
                 let kind = Kind::Url(UrlRefused::Parse(e.why));
                 // A user part may hold a password: the error never quotes such a URL.
-                let url = match e.why {
-                    UrlWhy::UserInfo => String::from_str_in("(a URL naming a user, not quoted)", alloc),
-                    _ => request.url,
+                let url = if e.why == UrlWhy::UserInfo {
+                    String::from_str_in("(a URL naming a user, not quoted)", alloc)
+                } else {
+                    request.url
                 };
                 self.events.push_back(Event::Failed { request: id, error: Error { url, kind } });
                 return Ok(());
@@ -819,7 +824,7 @@ impl<'a> Client<'a> {
         let Some(conn) = exchange.conn else { return };
         if held && exchange.unconsumed < WINDOW {
             // The stall's clock starts again: the time held back was the asker's.
-            exchange.deadline = Some(now + timeout);
+            exchange.deadline = Some(now.saturating_add(timeout));
             self.advance(conn);
             self.pump(conn);
         }
@@ -927,7 +932,14 @@ impl<'a> Client<'a> {
         if exchange.request.gzip {
             headers.push(("accept-encoding", "gzip"));
         }
-        headers.extend(exchange.request.headers.iter().map(|(name, value)| (name.as_str(), value.as_str())));
+        for (name, value) in exchange.request.headers.iter() {
+            // Only a forward proxy can receive caller-supplied proxy credentials.
+            if !name.as_str().eq_ignore_ascii_case("proxy-authorization")
+                || (forward.is_some() && proxy_authorization.is_none())
+            {
+                headers.push((name.as_str(), value.as_str()));
+            }
+        }
         let body = exchange.request.body.len() as u64;
         let head = blaze_h1::Request {
             method: method.as_str(),
@@ -1003,7 +1015,7 @@ impl<'a> Client<'a> {
                 conn
             }
         };
-        let deadline = self.now + self.config.timeout;
+        let deadline = self.now.saturating_add(self.config.timeout);
         if let Some(exchange) = self.exchanges.get_mut(&id) {
             exchange.conn = Some(conn);
             exchange.origin = Some(origin);
@@ -1096,16 +1108,25 @@ impl<'a> Client<'a> {
         }
         let bytes = after.as_deref().unwrap_or(bytes);
         if bytes.is_empty() {
+            // A transport EOF cannot authenticate the end of a close-delimited TLS
+            // response. A clean close_notify arrives through Session::received below.
+            if matches!(conn.session, Session::Tls(_)) && matches!(conn.work, Work::Body { .. }) {
+                let why = IoWhy::Tls(TlsError::Tls(blaze_tls::TlsError::ConnectionClosed));
+                return self.conn_failed(id, Step::Body, why);
+            }
             conn.eof = true;
         } else {
             let before = conn.plain.len();
             match conn.session.received(bytes, &mut conn.plain) {
                 Ok(closed) => conn.eof |= closed,
                 Err(why) => {
-                    let step = match conn.work {
-                        _ if conn.session.handshaking() => Step::Tls,
-                        Work::Body { .. } => Step::Body,
-                        Work::Idle | Work::Head { .. } | Work::Draining { .. } => Step::Head,
+                    let step = if conn.session.handshaking() {
+                        Step::Tls
+                    } else {
+                        match conn.work {
+                            Work::Body { .. } => Step::Body,
+                            Work::Idle | Work::Head { .. } | Work::Draining { .. } => Step::Head,
+                        }
                     };
                     return self.conn_failed(id, step, IoWhy::Tls(why));
                 }
@@ -1124,7 +1145,7 @@ impl<'a> Client<'a> {
             match &mut conn.work {
                 Work::Idle => {
                     // An idle connection is sent nothing: bytes or a close end it.
-                    if conn.eof || !conn.plain.is_empty() {
+                    if conn.eof || !conn.plain.is_empty() || !conn.session.reusable() {
                         self.close(id);
                     }
                     return;
@@ -1185,7 +1206,7 @@ impl<'a> Client<'a> {
                     };
                     conn.plain.drain(..fed.consumed);
                     if fed.consumed > 0 {
-                        exchange.deadline = Some(self.now + self.config.timeout);
+                        exchange.deadline = Some(self.now.saturating_add(self.config.timeout));
                     }
                     if let Err(kind) = deliver(exchange, data, &mut self.events, request) {
                         return self.fail(request, kind);
@@ -1215,9 +1236,16 @@ impl<'a> Client<'a> {
         fn text(value: &[u8]) -> Option<&str> {
             value.iter().all(|&b| (32..127).contains(&b) || b == b'\t').then(|| core::str::from_utf8(value).unwrap_or_default())
         }
-        // One per redirect, where it leads.
-        let location = answer.header("location").and_then(text).map(|it| String::from_str_in(it, alloc));
-        let gzip = answer.header("content-encoding").and_then(text).is_some_and(|it| it.eq_ignore_ascii_case("gzip"));
+        // Location is a singleton. Never choose between conflicting redirect targets.
+        let (location, repeated_location) = {
+            let mut fields = answer.headers().filter(|(name, _)| name.eq_ignore_ascii_case(b"location"));
+            let first = fields.next().and_then(|(_, value)| text(value));
+            (first.map(|it| String::from_str_in(it, alloc)), fields.next().is_some())
+        };
+        let gzip = {
+            let mut fields = answer.headers().filter(|(name, _)| name.eq_ignore_ascii_case(b"content-encoding"));
+            fields.next().is_some_and(|(_, value)| value.eq_ignore_ascii_case(b"gzip")) && fields.next().is_none()
+        };
         let length = answer.content_length();
         // One per answer, its headers handed to the asker: each whose value is visible ASCII
         // (as hyper's `to_str` takes them), its name in lower case, in the order sent. A name
@@ -1232,11 +1260,16 @@ impl<'a> Client<'a> {
         // The connection is the request's until this says otherwise, so a failure closes it.
         let Some(it) = self.conns.get_mut(&conn) else { return };
         it.work = Work::Body { request, answer };
+        let follow = blaze_h1::is_redirect(status) || (status == 300 && (location.is_some() || repeated_location));
+        if follow && repeated_location {
+            let error = blaze_h1::Error { at: 0, why: blaze_h1::Why::Location };
+            return self.conn_failed(conn, Step::Head, IoWhy::Answer(error));
+        }
         let now = self.now;
         let timeout = self.config.timeout;
         let redirects = self.config.redirects;
         let Some(exchange) = self.exchanges.get_mut(&request) else { return self.close(conn) };
-        if (300..400).contains(&status) && status != 304 {
+        if follow {
             let Some(location) = location else {
                 return self.fail(request, Kind::RedirectsNowhere { status });
             };
@@ -1244,16 +1277,35 @@ impl<'a> Client<'a> {
                 Ok(next) => next,
                 Err(kind) => return self.fail(request, kind),
             };
-            exchange.hops += 1;
-            if exchange.hops > redirects {
+            if exchange.hops >= redirects {
                 return self.fail(request, Kind::Redirects { most: redirects });
+            }
+            exchange.hops += 1;
+            let same_origin = exchange.url.origin().zip(next.origin()).is_some_and(|(a, b)| {
+                a.scheme() == b.scheme()
+                    && a.at().port() == b.at().port()
+                    && a.at().host().eq_ignore_ascii_case(b.at().host())
+            });
+            if !same_origin {
+                exchange.request.headers.retain(|(name, _)| !sensitive(name));
+            }
+            if status == 303 {
+                if exchange.request.method != Method::Head {
+                    exchange.request.method = Method::Get;
+                }
+                exchange.request.body.clear();
+                exchange.request.headers.retain(|(name, _)| {
+                    !["content-type", "content-encoding", "content-language", "content-location",
+                      "content-range", "content-digest", "repr-digest", "digest", "content-md5",
+                      "expect", "trailer"]
+                        .iter()
+                        .any(|field| name.as_str().eq_ignore_ascii_case(field))
+                });
             }
             exchange.url = next;
             exchange.conn = None;
-            if let Some(it) = self.conns.get_mut(&conn)
-                && let Work::Body { answer, .. } = core::mem::replace(&mut it.work, Work::Idle)
-            {
-                it.work = Work::Draining { answer, left: DRAIN_MOST, until: now + timeout };
+            if let Work::Body { answer, .. } = core::mem::replace(&mut it.work, Work::Idle) {
+                it.work = Work::Draining { answer, left: DRAIN_MOST, until: now.saturating_add(timeout) };
             }
             // The redirect's body first: when it is all here already (a short or empty one),
             // its connection is back in the pool for the next exchange to take, if that goes to
@@ -1265,11 +1317,11 @@ impl<'a> Client<'a> {
         if let Some(length) = length.filter(|it| *it > most) {
             return self.fail(request, Kind::TooBig { most, said: Some(length), decoded: false });
         }
-        if gzip && exchange.request.gzip {
+        if gzip && exchange.request.gzip && exchange.request.method != Method::Head && !matches!(status, 204 | 304) {
             exchange.gzip = Some(Gunzip::new(most, alloc));
         }
         exchange.answered = true;
-        exchange.deadline = Some(now + timeout);
+        exchange.deadline = Some(now.saturating_add(timeout));
         // One per answer, the address that answered, for the asker.
         let url = String::from_str_in(exchange.url.as_str(), alloc);
         self.events.push_back(Event::Head { request, url, status, headers });
@@ -1296,6 +1348,10 @@ impl<'a> Client<'a> {
     fn idle(&mut self, id: ConnId) {
         let now = self.now;
         let Some(conn) = self.conns.get_mut(&id) else { return };
+        // A response may arrive before the driver has finished sending its request.
+        if conn.sending || !conn.out.is_empty() || !conn.held.is_empty() || !conn.session.reusable() {
+            return self.close(id);
+        }
         conn.work = Work::Idle;
         // One per connection kept, its key in the pool.
         let origin = conn.origin.clone();
@@ -1331,7 +1387,8 @@ impl<'a> Client<'a> {
         let request = conn.request();
         // The connection came from the pool and closed before any byte of the answer came:
         // the server closed it as it was taken, so the request was never read.
-        let closed_as_taken = matches!(conn.work, Work::Head { .. }) && conn.reused && !conn.got;
+        let closed_as_taken = matches!(conn.work, Work::Head { .. }) && conn.reused && !conn.got
+            && matches!(&why, IoWhy::ClosedBeforeAnswer | IoWhy::System(_));
         let (host, port) = (conn.origin.host.clone(), conn.origin.port);
         self.close(id);
         let Some(request) = request else { return };
@@ -1377,10 +1434,11 @@ fn deliver<'a>(
         return Ok(());
     }
     let most = exchange.request.most;
-    exchange.raw += data.len() as u64;
-    if exchange.raw > most {
+    let count = data.len() as u64;
+    if count > most - exchange.raw {
         return Err(Kind::TooBig { most, said: None, decoded: false });
     }
+    exchange.raw += count;
     let bytes = match exchange.gzip.as_mut() {
         Some(gzip) => gzip.feed(&data)?,
         None => data,
@@ -1401,10 +1459,11 @@ fn give<'a>(
     }
     if exchange.gzip.is_some() {
         let most = exchange.request.most;
-        exchange.decoded += bytes.len() as u64;
-        if exchange.decoded > most {
+        let count = bytes.len() as u64;
+        if count > most - exchange.decoded {
             return Err(Kind::TooBig { most, said: None, decoded: true });
         }
+        exchange.decoded += count;
     }
     exchange.unconsumed += bytes.len();
     if exchange.unconsumed >= WINDOW {

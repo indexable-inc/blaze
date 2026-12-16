@@ -8,7 +8,7 @@
 use core::fmt;
 
 use blaze_own::Alloc;
-use blaze_tls::{RootStore, TlsClientConfig, TrustAnchor, X509Error, parse_trust_anchor};
+use blaze_tls::{PublicKey, RootStore, TlsClientConfig, TrustAnchor, X509Error, parse_trust_anchor};
 
 use crate::tls::{Tls, TlsInner};
 
@@ -16,52 +16,103 @@ use crate::tls::{Tls, TlsInner};
 pub use blaze_core::trust::Places;
 pub use blaze_tls::TlsPolicy;
 
-/// Heap-backed flat-slab root certificate store holding validated X.509 DER trust anchors
-/// (handles 200+ OS system CAs in a single contiguous byte slab).
+/// Parsed X.509 trust anchors with subject names and keys in one contiguous byte slab.
 #[derive(Clone, Debug)]
 pub struct RootCertStore {
-    der_bytes: std::vec::Vec<u8>,
-    ranges: std::vec::Vec<(usize, usize)>,
+    bytes: std::vec::Vec<u8>,
+    anchors: std::vec::Vec<StoredAnchor>,
+}
+
+#[derive(Clone, Debug)]
+struct StoredAnchor {
+    subject: core::ops::Range<usize>,
+    public_key: StoredKey,
+    not_before: u64,
+    not_after: u64,
+    cert_sha256: [u8; 32],
+}
+
+#[derive(Clone, Debug)]
+enum StoredKey {
+    Ed25519([u8; 32]),
+    EcdsaP256(core::ops::Range<usize>),
+    EcdsaP384(core::ops::Range<usize>),
+    Rsa(core::ops::Range<usize>),
 }
 
 impl RootCertStore {
     /// Create an empty root store that refuses every TLS server certificate.
     #[must_use]
     pub fn empty() -> Self {
-        Self { der_bytes: std::vec::Vec::new(), ranges: std::vec::Vec::new() }
+        Self { bytes: std::vec::Vec::new(), anchors: std::vec::Vec::new() }
     }
 
     /// Validate and append a single DER-encoded X.509 root certificate.
     pub fn add_der(&mut self, der: &[u8]) -> Result<(), X509Error> {
-        let _validated = parse_trust_anchor(der)?;
-        let start = self.der_bytes.len();
-        self.der_bytes.extend_from_slice(der);
-        let end = self.der_bytes.len();
-        self.ranges.push((start, end));
+        let anchor = parse_trust_anchor(der)?;
+        // The leaf verifier's fixed-size RSA buffer is narrower than parse_trust_anchor.
+        // Keep the parsed bytes so adding a root preserves the parser's acceptance set.
+        let key = match anchor.public_key {
+            PublicKey::Ed25519(_) => &[][..],
+            PublicKey::EcdsaP256(k) | PublicKey::EcdsaP384(k) | PublicKey::Rsa(k) => k,
+        };
+        let extra = anchor.subject_raw.len().checked_add(key.len()).ok_or(X509Error::RootStoreFull)?;
+        self.anchors.try_reserve(1).map_err(|_| X509Error::RootStoreFull)?;
+        self.bytes.try_reserve(extra).map_err(|_| X509Error::RootStoreFull)?;
+        let start = self.bytes.len();
+        self.bytes.extend_from_slice(anchor.subject_raw);
+        let subject = start..self.bytes.len();
+        let key_start = self.bytes.len();
+        self.bytes.extend_from_slice(key);
+        let range = key_start..self.bytes.len();
+        let public_key = match anchor.public_key {
+            PublicKey::Ed25519(k) => StoredKey::Ed25519(k),
+            PublicKey::EcdsaP256(_) => StoredKey::EcdsaP256(range),
+            PublicKey::EcdsaP384(_) => StoredKey::EcdsaP384(range),
+            PublicKey::Rsa(_) => StoredKey::Rsa(range),
+        };
+        self.anchors.push(StoredAnchor {
+            subject,
+            public_key,
+            not_before: anchor.not_before,
+            not_after: anchor.not_after,
+            cert_sha256: anchor.cert_sha256,
+        });
         Ok(())
     }
 
     /// Number of stored root certificates.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.ranges.len()
+        self.anchors.len()
     }
 
     /// Whether the store has no roots.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.ranges.is_empty()
+        self.anchors.is_empty()
     }
 }
 
 impl RootStore for RootCertStore {
     fn anchor_count(&self) -> usize {
-        self.ranges.len()
+        self.anchors.len()
     }
 
     fn anchor(&self, index: usize) -> Option<TrustAnchor<'_>> {
-        let &(start, end) = self.ranges.get(index)?;
-        parse_trust_anchor(&self.der_bytes[start..end]).ok()
+        let anchor = self.anchors.get(index)?;
+        Some(TrustAnchor {
+            subject_raw: self.bytes.get(anchor.subject.clone())?,
+            public_key: match &anchor.public_key {
+                StoredKey::Ed25519(k) => PublicKey::Ed25519(*k),
+                StoredKey::EcdsaP256(r) => PublicKey::EcdsaP256(self.bytes.get(r.clone())?),
+                StoredKey::EcdsaP384(r) => PublicKey::EcdsaP384(self.bytes.get(r.clone())?),
+                StoredKey::Rsa(r) => PublicKey::Rsa(self.bytes.get(r.clone())?),
+            },
+            not_before: anchor.not_before,
+            not_after: anchor.not_after,
+            cert_sha256: anchor.cert_sha256,
+        })
     }
 }
 
@@ -97,13 +148,17 @@ pub fn system(places: blaze_core::trust::Places<'_>, alloc: Alloc<'_>) -> Result
     let roots = blaze_core::trust::system(places, alloc).map_err(TlsSetup::Untrusted)?;
     // System stores on macOS/Linux occasionally include legacy SHA-1 or unsupported-curve
     // roots alongside modern SHA-256/384/512 RSA/ECDSA/Ed25519 roots; accept all valid modern
-    // roots and refuse only if zero valid roots were loaded.
+    // roots. Report malformed DER and storage failures even in a mixed bundle.
     let mut store = RootCertStore::empty();
     let mut last_err: Option<(usize, X509Error)> = None;
     for (at, der) in roots.each().enumerate() {
         match store.add_der(der) {
             Ok(()) => {}
-            Err(why) => last_err = Some((at, why)),
+            Err(why @ (X509Error::UnsupportedSignatureAlgorithm
+                | X509Error::UnsupportedPublicKey
+                | X509Error::UnsupportedVersion(_)
+                | X509Error::UnsupportedCriticalExtension)) => last_err = Some((at, why)),
+            Err(why) => return Err(TlsSetup::BadRoot { at, why }),
         }
     }
     if store.is_empty() {
