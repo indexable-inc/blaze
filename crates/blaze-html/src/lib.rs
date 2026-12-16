@@ -20,6 +20,7 @@
 
 pub mod dom;
 pub mod entities;
+mod href;
 pub mod render;
 pub mod tokenizer;
 

@@ -595,6 +595,7 @@ fn role_css_class(role: RoleName) -> Option<&'static str> {
 
 fn push_escaped_char<A: Allocator>(ch: char, out: &mut OwnString<A>) -> Result<(), SiteError> {
     match ch {
+        '\0' => out.try_push('\u{fffd}')?,
         '&' => out.try_push_str("&amp;")?,
         '<' => out.try_push_str("&lt;")?,
         '>' => out.try_push_str("&gt;")?,

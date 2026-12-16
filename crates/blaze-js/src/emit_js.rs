@@ -3099,31 +3099,82 @@ using alloc: Alloc<'_> {
     } else if raw == "true" || raw == "false" {
         out.push_str(raw);
     } else if matches!(kind, SyntaxKind::INT_NUMBER | SyntaxKind::FLOAT_NUMBER) {
-        out.push_str(strip_rust_num_suffix(raw));
+        emit_number(raw, kind, byte_offset, out)?;
     } else {
         return Err(JsEmitError::UnsupportedSyntax { kind, byte_offset });
     }
     Ok(())
 }
 
-fn strip_rust_num_suffix(raw: &str) -> &str {
+fn emit_number(
+    raw: &str,
+    kind: SyntaxKind,
+    byte_offset: u32,
+    out: &mut String,
+) -> Result<(), JsEmitError> using alloc: Alloc<'_> {
     const SUFFIXES: [&str; 14] = [
         "usize", "isize", "u128", "i128", "u64", "i64", "u32", "i32", "u16", "i16", "u8", "i8",
         "f64", "f32",
     ];
+    let mut number = raw;
+    let mut bigint = false;
+    let mut float = kind == SyntaxKind::FLOAT_NUMBER;
+    let unsupported = JsEmitError::UnsupportedSyntax { kind, byte_offset };
     let is_hex = raw.starts_with("0x") || raw.starts_with("0X");
     for suf in SUFFIXES {
-        if is_hex && (suf == "f32" || suf == "f64") {
+        if is_hex && matches!(suf, "f32" | "f64") {
             continue;
         }
         if let Some(base) = raw.strip_suffix(suf) {
-            let trimmed = base.trim_end_matches('_');
-            if !trimmed.is_empty() {
-                return trimmed;
+            number = base;
+            bigint = matches!(suf, "u128" | "i128");
+            let float_suffix = matches!(suf, "f32" | "f64");
+            if float && !float_suffix {
+                return Err(unsupported);
             }
+            float |= float_suffix;
+            break;
         }
     }
-    raw
+    // Rust permits repeated and trailing separators and leading decimal zeros.
+    // ES modules reject these spellings, even when the value is unambiguous.
+    let (digits, radix) = if is_hex {
+        out.push_str("0x");
+        (&number[2..], 16)
+    } else if let Some(octal) = number.strip_prefix("0o") {
+        out.push_str("0o");
+        (octal, 8)
+    } else if let Some(binary) = number.strip_prefix("0b") {
+        out.push_str("0b");
+        (binary, 2)
+    } else {
+        (number.trim_start_matches(|c| c == '0' || c == '_'), 10)
+    };
+    let start = out.len();
+    if radix == 10 && matches!(digits.chars().next(), None | Some('.' | 'e' | 'E')) {
+        out.push('0');
+    }
+    for ch in digits.chars().filter(|&c| c != '_') {
+        out.push(ch);
+    }
+    let normalized = &out.as_str()[start..];
+    if float {
+        // The lexer can include an arbitrary identifier suffix in a float token.
+        if radix != 10 || !normalized.parse::<f64>().is_ok_and(|n| n.is_finite()) {
+            return Err(unsupported);
+        }
+        return Ok(());
+    }
+    // A Number can carry at most 53 significant bits. Never silently round an
+    // integer or change a Number binding into a BigInt behind the caller's back.
+    let value = u128::from_str_radix(normalized, radix).map_err(|_| unsupported)?;
+    if !bigint && value.leading_zeros() + value.trailing_zeros() < 128 - 53 {
+        return Err(unsupported);
+    }
+    if bigint {
+        out.push('n');
+    }
+    Ok(())
 }
 
 fn emit_binding_pattern(cst: &Cst<'_>, pat: NodeId, out: &mut String) using alloc: Alloc<'_> {

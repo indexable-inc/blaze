@@ -599,6 +599,10 @@ impl<A: Allocator + Copy + 'static> PageModel<A> {
                 }
             }
         }
+        // Reader checks trailing input on the call after the root EndMap.
+        if next_ev(&mut r)?.is_some() {
+            return Err(SiteError::JsonParse);
+        }
         Ok(model)
     }
 }
@@ -638,8 +642,18 @@ fn read_string_into<A: Allocator>(r: &mut Reader<'_, A>, out: &mut OwnString<A>)
 }
 
 fn read_f32<A: Allocator>(r: &mut Reader<'_, A>) -> Result<f32, SiteError> {
-    match next_ev(r)?.ok_or(SiteError::JsonParse)? {
-        Event::Float(f) => Ok(f64_to_f32(f)),
+    model_number(next_ev(r)?.ok_or(SiteError::JsonParse)?)
+}
+
+fn model_number(event: Event<'_>) -> Result<f32, SiteError> {
+    match event {
+        Event::Float(f) => {
+            let value = f64_to_f32(f);
+            if !value.is_finite() {
+                return Err(SiteError::InvalidModel);
+            }
+            Ok(value)
+        }
         Event::Int(n) => {
             if let Some(u) = n.as_u64() {
                 Ok(u64_to_f32(u))
@@ -742,20 +756,10 @@ fn parse_word_list<A: Allocator + Copy>(
                                 "xs" => {
                                     expect_event(r, Event::StartList)?;
                                     while let Some(xev) = next_ev(r)? {
-                                        match xev {
-                                            Event::EndList => break,
-                                            Event::Float(f) => {
-                                                w.xs.try_push(f64_to_f32(f)).map_err(|e| SiteError::Alloc(e.why))?;
-                                            }
-                                            Event::Int(n) => {
-                                                let v = n.as_u64().map(u64_to_f32).unwrap_or(0.0);
-                                                w.xs.try_push(v).map_err(|e| SiteError::Alloc(e.why))?;
-                                            }
-                                            Event::StartMap | Event::EndMap | Event::Key(_) | Event::StartList
-                                            | Event::Null | Event::Bool(_) | Event::Text(_) => {
-                                                return Err(SiteError::JsonParse);
-                                            }
+                                        if matches!(xev, Event::EndList) {
+                                            break;
                                         }
+                                        w.xs.try_push(model_number(xev)?).map_err(|e| SiteError::Alloc(e.why))?;
                                     }
                                 }
                                 "adv" => w.adv = read_f32(r)?,

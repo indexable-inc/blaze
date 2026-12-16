@@ -19,7 +19,7 @@ use core::fmt;
 use std::alloc::Global;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 
@@ -604,6 +604,24 @@ pub fn new(
     check_path(path, shell);
     let is_bin = opts.kind.is_bin();
     check_name(name, opts.name.is_none(), is_bin, shell)?;
+    // A rejected explicit edition must leave the destination available for a retry.
+    if let Some(edition) = opts.edition.as_deref() {
+        edition::PackageEdition::of_manifest(edition).map_err(|error| {
+            io_error(Doing::Write, &path.join("Cargo.toml"))(std::io::Error::new(ErrorKind::InvalidInput, error))
+        })?;
+    }
+    // Claim the leaf exclusively. A concurrent creator must not turn `new`
+    // into an implicit `init` of a directory (or symlink) it supplied.
+    if let Some(parent) = path.parent() {
+        create_dir_all(parent)?;
+    }
+    match std::fs::create_dir(path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+            return Err(NewError::Exists { path: path.clone() });
+        }
+        Err(err) => return Err(io_error(Doing::CreateDir, path)(err)),
+    }
     shell.status("Creating", &format!("{} `{name}` package", opts.kind));
 
     let mkopts = MkOptions {
@@ -682,13 +700,8 @@ pub fn init(
     let mut version_control = opts.version_control;
     if version_control.is_none() {
         let mut num_detected_vcses = 0;
-        for (dir, vcs) in [
-            (".git", VersionControl::Git),
-            (".hg", VersionControl::Hg),
-            (".pijul", VersionControl::Pijul),
-            (".fossil", VersionControl::Fossil),
-        ] {
-            if path.join(dir).exists() {
+        for vcs in [VersionControl::Git, VersionControl::Hg, VersionControl::Pijul, VersionControl::Fossil] {
+            if has_repository(path, vcs)? {
                 version_control = Some(vcs);
                 num_detected_vcses += 1;
             }
@@ -807,13 +820,8 @@ fn write_ignore_file(
     };
     for fp_ignore in files {
         let exists = regular_entry(&fp_ignore, false)?;
-        let ignore = if exists {
-            let existing = std::fs::read(&fp_ignore).map_err(io_error(Doing::Open, &fp_ignore))?;
-            list.format_existing(&existing, vcs)?
-        } else {
-            list.format_new(vcs)
-        };
         let mut file = std::fs::OpenOptions::new()
+            .read(exists)
             .append(true)
             .create_new(!exists)
             .open(&fp_ignore)
@@ -822,12 +830,23 @@ fn write_ignore_file(
         {
             use std::os::unix::fs::MetadataExt;
             let metadata = file.metadata().map_err(io_error(Doing::Read, &fp_ignore))?;
-            if metadata.nlink() != 1 {
+            let entry = std::fs::symlink_metadata(&fp_ignore).map_err(io_error(Doing::Read, &fp_ignore))?;
+            if !entry.is_file() || entry.dev() != metadata.dev() || entry.ino() != metadata.ino()
+                || metadata.nlink() != 1
+            {
                 return Err(io_error(Doing::Append, &fp_ignore)(std::io::Error::new(
-                    ErrorKind::InvalidInput, "ignore file must have exactly one hard link",
+                    ErrorKind::InvalidInput, "ignore file changed or has multiple links",
                 )));
             }
         }
+        // Inspect the same file to which we will append, even across renames.
+        let ignore = if exists {
+            let mut existing = Vec::new();
+            file.read_to_end(&mut existing).map_err(io_error(Doing::Read, &fp_ignore))?;
+            list.format_existing(&existing, vcs)?
+        } else {
+            list.format_new(vcs)
+        };
         file.write_all(ignore.as_bytes()).map_err(io_error(Doing::Append, &fp_ignore))?;
     }
     Ok(())
@@ -912,58 +931,67 @@ fn existing_vcs_repo(path: &Path, cwd: &Path) -> bool {
     in_git_repo() || in_hg_repo()
 }
 
+/// Git worktrees use a regular file in place of the repository directory.
+/// A dangling symlink must never be treated as a place to initialize a VCS.
+fn has_repository(path: &Path, vcs: VersionControl) -> Result<bool, NewError> {
+    let (marker, directory) = match vcs {
+        VersionControl::Git => (".git", None),
+        VersionControl::Hg => (".hg", Some(true)),
+        VersionControl::Pijul => (".pijul", Some(true)),
+        VersionControl::Fossil => (".fossil", Some(false)),
+        VersionControl::NoVcs => return Ok(false),
+    };
+    let entry = path.join(marker);
+    if let Some(directory) = directory {
+        return regular_entry(&entry, directory);
+    }
+    match std::fs::symlink_metadata(&entry) {
+        Ok(meta) if meta.is_file() || meta.is_dir() => Ok(true),
+        Ok(_) => Err(io_error(Doing::Open, &entry)(std::io::Error::new(
+            ErrorKind::InvalidInput, "unexpected repository entry type or symbolic link",
+        ))),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(io_error(Doing::Read, &entry)(err)),
+    }
+}
+
 /// Makes the repository of `vcs` at `path`, unless there is one.
 fn init_vcs(path: &Path, vcs: VersionControl, cwd: &Path) -> Result<(), NewError> {
+    if has_repository(path, vcs)? {
+        return Ok(());
+    }
     let os = |it: &Path| it.as_os_str().to_owned();
     match vcs {
         VersionControl::Git => {
-            if !path.join(".git").exists() {
-                create_dir_all(path)?;
-                let done = command("git", path)
-                    .env_remove("GIT_DIR")
-                    .env_remove("GIT_WORK_TREE")
-                    .args(["init", "--quiet"])
-                    .stdin(Stdio::null())
-                    .output()
-                    .map_err(|error| NewError::Spawn { program: "git", error })?;
-                if !done.status.success() {
-                    let stderr = String::from_utf8_lossy(&done.stderr).trim().to_owned();
-                    return Err(NewError::GitInit { path: path.to_path_buf(), stderr });
-                }
+            create_dir_all(path)?;
+            let done = command("git", path)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .args(["init", "--quiet"])
+                .stdin(Stdio::null())
+                .output()
+                .map_err(|error| NewError::Spawn { program: "git", error })?;
+            if !done.status.success() {
+                let stderr = String::from_utf8_lossy(&done.stderr).trim().to_owned();
+                return Err(NewError::GitInit { path: path.to_path_buf(), stderr });
             }
         }
         VersionControl::Hg => {
-            if !path.join(".hg").exists() {
-                exec("hg", cwd, &["init".as_ref(), "--".as_ref(), &os(path)])?;
-            }
+            exec("hg", cwd, &["init".as_ref(), "--".as_ref(), &os(path)])?;
         }
         VersionControl::Pijul => {
-            if !path.join(".pijul").exists() {
-                exec("pijul", cwd, &["init".as_ref(), "--".as_ref(), &os(path)])?;
-            }
+            exec("pijul", cwd, &["init".as_ref(), "--".as_ref(), &os(path)])?;
         }
         VersionControl::Fossil => {
-            if !path.join(".fossil").exists() {
-                // fossil doesn't create the directory.
-                create_dir_all(path)?;
-                let db_path = path.join(".fossil");
-                exec("fossil", cwd, &["init".as_ref(), "--".as_ref(), &os(&db_path)])?;
-                exec("fossil", path, &["open".as_ref(), "--".as_ref(), ".fossil".as_ref()])?;
-            }
+            // fossil doesn't create the directory.
+            create_dir_all(path)?;
+            let db_path = path.join(".fossil");
+            exec("fossil", cwd, &["init".as_ref(), "--".as_ref(), &os(&db_path)])?;
+            exec("fossil", path, &["open".as_ref(), "--".as_ref(), ".fossil".as_ref()])?;
         }
         VersionControl::NoVcs => create_dir_all(path)?,
     }
     Ok(())
-}
-
-fn find_root_manifest_for_wd(path: &Path) -> Result<Option<PathBuf>, NewError> {
-    for dir in path.ancestors().skip(1) {
-        let manifest = dir.join("Cargo.toml");
-        if regular_entry(&manifest, false)? {
-            return Ok(Some(manifest));
-        }
-    }
-    Ok(None)
 }
 
 fn mk(settings: &Settings<'_>, shell: &mut impl Shell, opts: &MkOptions<'_>) -> Result<(), NewError> {
@@ -1005,20 +1033,27 @@ fn mk(settings: &Settings<'_>, shell: &mut impl Shell, opts: &MkOptions<'_>) -> 
     let path = canonical.as_path();
     let manifest_path = path.join("Cargo.toml");
     let mut pending = None;
-    if let Some(root_manifest_path) = find_root_manifest_for_wd(path)? {
+    // An intermediate package manifest need not be the workspace root.
+    for dir in path.ancestors().skip(1) {
+        let root_manifest_path = dir.join("Cargo.toml");
+        if !regular_entry(&root_manifest_path, false)? {
+            continue;
+        }
         let root_manifest =
             std::fs::read_to_string(&root_manifest_path).map_err(io_error(Doing::Read, &root_manifest_path))?;
         // The root manifest may not be valid; inheriting its workspace's keys is a best effort
         // that blocks nothing, and `check_workspace` below says why it does not read.
-        if let Ok(result) = Document::with_parsed(&root_manifest, Limits::CARGO, Global, |workspace_document| -> Result<(), NewError> {
+        let parsed = Document::with_parsed(&root_manifest, Limits::CARGO, Global, |workspace_document| -> Result<bool, NewError> {
+            let Some(workspace) = workspace_document.root().get("workspace") else {
+                return Ok(false);
+            };
             let display_path = get_display_path(&root_manifest_path, path)?;
-            let workspace = workspace_document.root().get("workspace");
-            let can_be_a_member = can_be_workspace_member(&display_path, workspace_document)?;
+            let can_be_a_member = can_be_workspace_member(&display_path, workspace_document, workspace)?;
             if can_be_a_member {
                 // toml_edit's `as_table`: a `[workspace.package]` or dotted table, not an
                 // inline one.
                 if let Some(workspace_package_keys) = workspace
-                    .and_then(|workspace| workspace.get("package"))
+                    .get("package")
                     .filter(|package| package.is_table() && package.origin() != Origin::Inline)
                 {
                     if opts.edition.is_none() {
@@ -1028,22 +1063,25 @@ fn mk(settings: &Settings<'_>, shell: &mut impl Shell, opts: &MkOptions<'_>) -> 
                     }
                     manifest.inherit(opts, workspace_package_keys);
                 }
-                if workspace.and_then(|workspace| workspace.get("lints")).is_some() {
+                if workspace.get("lints").is_some() {
                     manifest.lints = true;
                 }
                 if let Some(text) = plan_member(&root_manifest_path, workspace_document, &display_path)? {
                     pending = Some((root_manifest_path.clone(), text, root_manifest.clone(), display_path));
                 }
             }
-            Ok(())
-        }) {
-            result?;
+            Ok(can_be_a_member)
+        });
+        match parsed {
+            Ok(Ok(false)) => {}
+            Ok(Ok(true)) | Err(_) => break,
+            Ok(Err(error)) => return Err(error),
         }
     }
 
-    let blaze = edition::BlazeEdition::of_manifest(&effective_edition)
+    let package_edition = edition::PackageEdition::of_manifest(&effective_edition)
         .map_err(|error| io_error(Doing::Write, &manifest_path)(std::io::Error::new(ErrorKind::InvalidInput, error)))?;
-    if blaze.is_some() {
+    if package_edition.is_blaze() {
         if !BSTD_SHIPS && opts.bstd.is_none() {
             return Err(NewError::NeedsBstd { edition: effective_edition });
         }
@@ -1059,7 +1097,7 @@ fn mk(settings: &Settings<'_>, shell: &mut impl Shell, opts: &MkOptions<'_>) -> 
                 std::fs::create_dir(src_dir).map_err(io_error(Doing::CreateDir, src_dir))?;
             }
         }
-        let default_file_content: &[u8] = if blaze.is_some() {
+        let default_file_content: &[u8] = if package_edition.is_blaze() {
             match i.bin {
                 true => BLAZE_MAIN.as_bytes(),
                 false => BLAZE_LIB.as_bytes(),
@@ -1260,9 +1298,21 @@ fn plan_member(
                 let Some(pat) = member.as_str() else {
                     return Err(NewError::NotAString { exclude: false, written: written(workspace_document, member) });
                 };
-                let pattern = blaze_glob::Pattern::new_in(pat, Global)
-                    .map_err(|error| NewError::Pattern { pattern: pat.to_owned(), error })?;
-                if pattern.matches(display_path) {
+                // Layout expands one directory at a time. A '*' in "crates/*"
+                // cannot cover the grandchild "crates/group/pkg".
+                if pat.starts_with('/') || pat.split('/').any(|part| part == "**") {
+                    return Err(io_error(Doing::Read, root_manifest_path)(std::io::Error::new(
+                        ErrorKind::InvalidInput, format!("unsupported workspace member pattern {pat:?}"),
+                    )));
+                }
+                let mut names = display_path.split('/');
+                let mut covered = true;
+                for part in pat.split('/').filter(|part| !part.is_empty() && *part != ".") {
+                    let pattern = blaze_glob::Pattern::new_in(part, Global)
+                        .map_err(|error| NewError::Pattern { pattern: pat.to_owned(), error })?;
+                    covered &= names.next().is_some_and(|name| pattern.matches(name));
+                }
+                if covered && names.next().is_none() {
                     return Ok(None);
                 }
                 pats.push(pat);
@@ -1391,19 +1441,48 @@ fn diff_paths(path: &Path, base: &Path) -> Option<PathBuf> {
 }
 
 /// Whether `[workspace.exclude]` leaves the package out.
-fn can_be_workspace_member(display_path: &str, workspace_document: &Document<'_, '_>) -> Result<bool, NewError> {
+fn can_be_workspace_member(
+    display_path: &str,
+    workspace_document: &Document<'_, '_>,
+    workspace: Item<'_, '_, '_>,
+) -> Result<bool, NewError> {
+    // Layout normalizes literal prefixes and gives an explicit member
+    // precedence over exclusions before looking for an outer workspace.
+    let covers = |pat: &str| {
+        let mut prefix = Vec::new();
+        for part in pat.split('/') {
+            match part {
+                "" | "." => {}
+                ".." => {
+                    if prefix.pop().is_none() {
+                        return false;
+                    }
+                }
+                name => prefix.push(name),
+            }
+        }
+        !pat.starts_with('/') && display_path.split('/').take(prefix.len()).eq(prefix)
+    };
     // toml_edit's `as_array`: an array written `[ ]`, not one of tables.
-    if let Some(exclude) = workspace_document
-        .root()
-        .get("workspace")
-        .and_then(|workspace| workspace.get("exclude"))
-        .filter(|exclude| exclude.is_array() && exclude.origin() == Origin::Value)
-    {
+    if let Some(exclude) = workspace.get("exclude") {
+        if !exclude.is_array() || exclude.origin() != Origin::Value {
+            return Err(NewError::NotAString { exclude: true, written: written(workspace_document, exclude) });
+        }
         for member in exclude.children() {
             let Some(pat) = member.as_str() else {
                 return Err(NewError::NotAString { exclude: true, written: written(workspace_document, member) });
             };
-            if Path::new(display_path).starts_with(Path::new(pat)) {
+            if covers(pat) {
+                if let Some(members) = workspace.get("members") {
+                    for entry in members.children() {
+                        let Some(member) = entry.as_str() else {
+                            return Err(NewError::NotAString { exclude: false, written: written(workspace_document, entry) });
+                        };
+                        if covers(member) {
+                            return Ok(true);
+                        }
+                    }
+                }
                 return Ok(false);
             }
         }
@@ -1571,6 +1650,32 @@ mod tests {
                 assert_eq!(second, "src/main.rs");
             }
             other => panic!("expected TwoBinaries for dual main.bl + main.rs, got {other:?}"),
+        }
+
+        // A member package can itself contain a new package. Its own manifest
+        // must not hide the workspace, and the parent's '*' covers one level.
+        let root = base.join("workspace");
+        let parent = root.join("crates/group");
+        std::fs::create_dir_all(&parent).expect("mkdir workspace member");
+        std::fs::write(root.join("Cargo.toml"), "[workspace]\nmembers = [\"crates/*\"]\n").expect("workspace");
+        std::fs::write(parent.join("Cargo.toml"), "[package]\nname = \"group\"\n").expect("parent");
+        let mut nested = bin_opts;
+        nested.path = parent.join("nested");
+        super::new(&nested, &settings, &mut shell).expect("nested package");
+        let members = std::fs::read_to_string(root.join("Cargo.toml")).expect("read workspace");
+        assert!(members.contains("crates/group/nested"), "{members}");
+
+        nested.path = parent.join("invalid_edition");
+        nested.edition = Some("2023".to_owned());
+        assert!(super::new(&nested, &settings, &mut shell).is_err());
+        assert!(!nested.path.exists());
+        assert_eq!(std::fs::read_to_string(root.join("Cargo.toml")).expect("reread workspace"), members);
+
+        #[cfg(unix)]
+        {
+            let marker = parent.join(".git");
+            std::os::unix::fs::symlink("missing", &marker).expect("dangling git marker");
+            assert!(super::has_repository(&parent, super::VersionControl::Git).is_err());
         }
 
         let _ = std::fs::remove_dir_all(&base);

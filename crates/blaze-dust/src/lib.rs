@@ -215,7 +215,12 @@ impl DustMachine {
                     || entry.name == ".."
                     || entry.name.contains('/')
                     || entry.name.contains('\0')
-                    || (cfg!(windows) && (entry.name.contains('\\') || entry.name.contains(':')))
+                    // Win32 may strip trailing dots and spaces, opening a different entry.
+                    || (cfg!(windows)
+                        && (entry.name.contains('\\')
+                            || entry.name.contains(':')
+                            || entry.name.ends_with('.')
+                            || entry.name.ends_with(' ')))
                 {
                     self.progress.capped = true;
                     return true;
@@ -535,9 +540,15 @@ mod tests {
     }
 
     #[test]
-    fn skipped_directories_mark_partial_results() {
+    fn directory_limits_and_platform_component_rules() {
         with alloc = blaze_own::testing::heap().alloc() {
-            for (name, max_depth, max_queued_dirs) in [("../outside", 1, 1), ("a", 0, 1), ("a", 1, 0)] {
+            for (name, max_depth, max_queued_dirs, skipped) in [
+                ("../outside", 1, 1, true),
+                ("a", 0, 1, true),
+                ("a", 1, 0, true),
+                (".. ", 1, 1, cfg!(windows)),
+                ("alias.", 1, 1, cfg!(windows)),
+            ] {
                 let mut m = DustMachine::new_in(".", DustLimits {
                     max_entries: 8,
                     max_depth,
@@ -553,7 +564,8 @@ mod tests {
                     mtime_ns: 0,
                 }));
                 m.finish_dir();
-                assert!(m.progress().done && m.progress().capped);
+                assert_eq!(m.progress().done, skipped);
+                assert_eq!(m.progress().capped, skipped);
             }
         }
     }

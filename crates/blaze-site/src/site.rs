@@ -333,12 +333,33 @@ impl<A: Allocator + Copy + 'static> BlazeSite<A> {
     /// Parse `page.<hash>.json` and mount its entities + `ChildOf` + `DontFragment` tags into ECS.
     pub fn load_page_json(&mut self, bytes: &[u8]) -> Result<(), SiteError> {
         let model = PageModel::parse_json(bytes, self.alloc)?;
-        self.world = World::new_in(self.alloc)?;
-        let handles = model.mount_into_ecs(&mut self.world, self.alloc)?;
+        // Keep the published handles paired with their world if mounting fails.
+        let mut world = World::new_in(self.alloc)?;
+        let handles = model.mount_into_ecs(&mut world, self.alloc)?;
+        if self.find_open() {
+            world.add_tag_typed::<SiteFocused>(handles.find_bar)?;
+        }
+        self.set_hover_link(None)?;
+        self.set_hover_part(None)?;
+        self.set_hover_button(false)?;
+        self.world = world;
         self.model = model;
         self.handles = Some(handles);
         self.model_loaded = true;
+        // Neither hit targets nor a pending press may cross page generations.
+        self.pending_nav.clear();
+        self.pending_copy.clear();
+        self.layout = PageLayout::empty_in(self.alloc);
         self.layout_dirty = true;
+        self.press_button = false;
+        self.dragging = false;
+        self.click_count = 0;
+        self.focus_link = None;
+        self.flash = None;
+        self.copied_range = None;
+        self.copied_label_until_ms = -10_000.0;
+        self.sel_copied_until_ms = -10_000.0;
+        self.cursor = CursorKind::Default;
         self.active_tip = None;
         self.selection = None;
         self.touch_selection = false;
@@ -349,6 +370,7 @@ impl<A: Allocator + Copy + 'static> BlazeSite<A> {
         self.pinch_active = false;
         self.stop_touch_momentum();
         self.find_matches.clear();
+        self.find_current = 0;
         Ok(())
     }
 

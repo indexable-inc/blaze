@@ -1,7 +1,7 @@
 {
   "crate": "blaze-site",
   "status": "clean",
-  "wave": 1,
+  "wave": 2,
   "last_pr": 3894,
   "fixed": [
     {
@@ -49,6 +49,7 @@
     "notes": "Appropriate sans-IO site model/layout/projection crate boundary."
   },
   "conclusions": [
+    "H111 source review. The four crate-local src/href.rs files implement an identical URL policy. Page decoding checks complete JSON and finite model numbers. Reload mounts the next world before replacing handles and clears stale interaction targets.",
     "Preserves #![no_std], #![forbid(unsafe_code)], explicit allocators, public APIs, and Stage-0 compatibility (#3894).",
     "Termination, cycle rejection, index bounds, and URL scheme filtering verified by static diff review (#3894)."
   ]

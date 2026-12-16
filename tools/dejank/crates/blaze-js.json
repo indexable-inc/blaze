@@ -1,7 +1,7 @@
 {
   "crate": "blaze-js",
   "status": "clean",
-  "wave": 1,
+  "wave": 2,
   "last_pr": 3894,
   "fixed": [
     {
@@ -50,6 +50,7 @@
     "notes": "Appropriate ES2024/DTS backend crate boundary; internal module extraction of emit_js.rs can be done in a separate maintenance pass."
   },
   "conclusions": [
+    "H111 source review. Strings and templates escape angle-open, control and line-separator characters. Numeric emission normalizes Rust separators and leading zeros, rejects invalid float suffixes, nonfinite floats and inexact integer Number literals and emits explicit 128-bit integers as BigInt. No URL rendering sink.",
     "Deterministic declaration ordering and indexed symbol lookup verified clean (#3894).",
     "Preserves #![no_std], #![forbid(unsafe_code)], #![blaze::sans_io], explicit allocators, zero as casts, and Stage-0 compatibility (#3894)."
   ]

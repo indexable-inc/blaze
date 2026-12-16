@@ -1,7 +1,7 @@
 {
   "crate": "blaze-site-wasm",
   "status": "clean",
-  "wave": 1,
+  "wave": 2,
   "last_pr": 3894,
   "fixed": [
     {
@@ -44,6 +44,7 @@
     "notes": "Appropriate separation between wasm32 C-ABI boundary (lib.rs) and sans-IO client state machine (state.rs)."
   },
   "conclusions": [
+    "H111 source review. Search links use the identical crate-local src/href.rs policy. Invalid index loads retain the live index and return -4. Search and event output allocation failures return -5. Host buffers remain caller-owned until deallocation.",
     "UTF-8 preview boundaries, exhaustive event matching, deterministic search tie-breaking, and provenance-safe WASM ABI verified statically (#3894).",
     "Raw handle ownership and liveness across the C ABI remain caller obligations documented in safety comments (#3894)."
   ]
