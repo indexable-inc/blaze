@@ -1489,7 +1489,7 @@ fn verify_order(order: &[u32], len: usize, scratch: Option<Alloc<'_>>) -> Result
     }
     const WORDS: usize = 128;
     let words = len.div_ceil(64);
-    let valid = if words > WORDS && let Some(alloc) = scratch {
+    let valid = if let Some(alloc) = scratch.filter(|_| words > WORDS) {
         let mut seen = with alloc = alloc { Vec::from_elem(0u64, words) };
         let prefix = valid_order_prefix(order, len, 0, &mut seen);
         seen.drop_with(alloc);

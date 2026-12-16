@@ -118,9 +118,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             for i in 0..n {
                 let formal = m.ty.list_get(inputs, i);
                 let resolved = m.ty.resolve(formal)?;
-                if let Some(ev) = outer_ev
-                    && m.ty.shallow_resolve(ev) == resolved
-                {
+                if let Some(ev) = outer_ev.filter(|&ev| m.ty.shallow_resolve(ev) == resolved) {
                     hints.push(Some(Expectation::HasType(ev)));
                     continue;
                 }

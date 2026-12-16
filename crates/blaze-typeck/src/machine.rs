@@ -1106,10 +1106,10 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     #[inline]
     pub(crate) fn record_closure(&mut self, pending: PendingClosure) {
         let row_idx = self.closures.len() as u32;
-        if let Some(slot) = self.closure_first_row.get_mut(pending.expr.ix())
-            && *slot == u32::MAX
-        {
-            *slot = row_idx;
+        if let Some(slot) = self.closure_first_row.get_mut(pending.expr.ix()) {
+            if *slot == u32::MAX {
+                *slot = row_idx;
+            }
         }
         self.closures.push(pending);
     }
@@ -1127,10 +1127,10 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     /// Appends a settled closure kind row and populates the `O(1)` `closure_kind_by_expr` index.
     #[inline]
     pub(crate) fn record_closure_kind(&mut self, owner: ExprId, kind: crate::ty::ClosureKind, upvars: Option<Ty>) {
-        if let Some(slot) = self.closure_kind_by_expr.get_mut(owner.ix())
-            && *slot == 0
-        {
-            *slot = encode_closure_kind(kind);
+        if let Some(slot) = self.closure_kind_by_expr.get_mut(owner.ix()) {
+            if *slot == 0 {
+                *slot = encode_closure_kind(kind);
+            }
         }
         self.closure_kinds.push((owner, kind, upvars));
     }
@@ -1501,7 +1501,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         }
         match cm.final_ty {
             Some(t) if !self.is_err(t) => t,
-            _ => expected,
+            Some(_) | None => expected,
         }
     }
 
@@ -1520,15 +1520,15 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         // A diverging source (`!`) does not constrain the site's type yet; its `NeverToAny`
         // adjustment is recorded once the site's final merged type is settled in
         // `coerce_many_complete`.
-        if let Some(e) = e
-            && self.is_never(ty)
-        {
-            let idx = u32::try_from(self.coerce_sources.len())
-                .map_err(|_| CheckError::Limit(Limit::Table))?;
-            let prev = self.coerce_many[site as usize].first_never;
-            self.coerce_sources.push((e, prev));
-            self.coerce_many[site as usize].first_never = idx;
-            return Ok(());
+        if let Some(e) = e {
+            if self.is_never(ty) {
+                let idx = u32::try_from(self.coerce_sources.len())
+                    .map_err(|_| CheckError::Limit(Limit::Table))?;
+                let prev = self.coerce_many[site as usize].first_never;
+                self.coerce_sources.push((e, prev));
+                self.coerce_many[site as usize].first_never = idx;
+                return Ok(());
+            }
         }
         // When `expected` is an unconstrained general type variable (e.g. `?V` from `&[?V]`),
         // do not eagerly unify it on source 0: later sources may widen the LUB (e.g. `&String`
@@ -1612,8 +1612,10 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         let earlier_on = self.plant != Plant::LubEarlierOff;
         #[cfg(not(test))]
         let earlier_on = true;
-        if earlier_on && let Some(t) = self.lub_earlier_to_new(site, merged, ty)? {
-            return Ok(Some(t));
+        if earlier_on {
+            if let Some(t) = self.lub_earlier_to_new(site, merged, ty)? {
+                return Ok(Some(t));
+            }
         }
         if self.unify(merged, ty)? {
             return Ok(Some(merged));
@@ -1821,24 +1823,20 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     /// is tainted by errors from now on.
     pub(crate) fn diag(&mut self, code: DiagCode, at: At, about: About) {
         self.errors += 1;
-        let (code, about) = match (code, about) {
-            (DiagCode::Mismatch, About::Types { expected: Some(e), found: f, .. })
-                if self.pattern_over(e, f) || self.pattern_over(f, e) =>
-            {
-                (DiagCode::PatternNotBase, about)
-            }
-            (DiagCode::Mismatch, About::Types { expected, found, name: None })
-                if self.last_row_error.is_some()
-                    && (self.ty_involves_record(found) || expected.is_some_and(|e| self.ty_involves_record(e))) =>
+        let mut code = code;
+        let mut about = about;
+        if let (DiagCode::Mismatch, About::Types { expected, found, name }) = (code, about) {
+            if expected.is_some_and(|e| self.pattern_over(e, found) || self.pattern_over(found, e)) {
+                code = DiagCode::PatternNotBase;
+            } else if name.is_none() && self.last_row_error.is_some()
+                && (self.ty_involves_record(found) || expected.is_some_and(|e| self.ty_involves_record(e)))
             {
                 if let Some((row_code, field_name)) = self.last_row_error.take() {
-                    (row_code, About::Types { expected, found, name: Some(field_name) })
-                } else {
-                    (code, About::Types { expected, found, name: None })
+                    code = row_code;
+                    about = About::Types { expected, found, name: Some(field_name) };
                 }
             }
-            _ => (code, about),
-        };
+        }
         self.diags.push(PendingDiag::new(code, at, about));
     }
 
@@ -1943,17 +1941,17 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         for read in first..len {
             let d = self.diags[read];
             let mut implied = false;
-            if let (DiagCode::Unsatisfied, Some((PendingGoal::Projection { trait_, args, .. }, _))) = (d.code, d.unmet)
-                && let Some(&head) = trait_head.get(&(d.at, trait_))
-            {
-                let mut cur = head;
-                while cur != usize::MAX {
-                    let (a2, next) = trait_entries[cur];
-                    if self.same_args(args, a2)? {
-                        implied = true;
-                        break;
+            if let (DiagCode::Unsatisfied, Some((PendingGoal::Projection { trait_, args, .. }, _))) = (d.code, d.unmet) {
+                if let Some(&head) = trait_head.get(&(d.at, trait_)) {
+                    let mut cur = head;
+                    while cur != usize::MAX {
+                        let (a2, next) = trait_entries[cur];
+                        if self.same_args(args, a2)? {
+                            implied = true;
+                            break;
+                        }
+                        cur = next;
                     }
-                    cur = next;
                 }
             }
             if !implied {
@@ -2000,17 +1998,15 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             // The solver's own cause first: the opaque its evaluation stalled on, at any depth
             // (through a local async block's interior, a closure's capture, an impl's
             // where-clause), so the check loop reveals it and asks again (W3).
-            if ambiguity && ambiguous && self.errors == 0 && !matches!(unsizing, Witness::ForeignSuperset(..))
-                && let Some(gap) = self.hidden_stall(err.obligation.goal)?
-            {
-                return Err(self.remaining_opaque_witness(gap, err.obligation, at)?.into());
-            }
-            if ambiguity && ambiguous && self.errors == 0 && !matches!(unsizing, Witness::ForeignSuperset(..))
-                && let Some(gap) = self.opaque_ambiguity_gap(err.obligation.goal)?
-            {
-                // Let the producer supply its hidden type before deciding what
-                // is still waiting on this body's suspension points.
-                return Err(self.remaining_opaque_witness(gap, err.obligation, at)?.into());
+            if ambiguity && ambiguous && self.errors == 0 && !matches!(unsizing, Witness::ForeignSuperset(..)) {
+                if let Some(gap) = self.hidden_stall(err.obligation.goal)? {
+                    return Err(self.remaining_opaque_witness(gap, err.obligation, at)?.into());
+                }
+                if let Some(gap) = self.opaque_ambiguity_gap(err.obligation.goal)? {
+                    // Let the producer supply its hidden type before deciding what
+                    // is still waiting on this body's suspension points.
+                    return Err(self.remaining_opaque_witness(gap, err.obligation, at)?.into());
+                }
             }
             if matches!(unsizing, Witness::LocalFlow | Witness::ForeignSuperset(..)) || (!ambiguous && unsizing == Witness::External) {
                 if unsizing == Witness::LocalFlow && self.defer_local_unsizing(err, at) {
@@ -2035,28 +2031,31 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             if witness == Witness::Fixed
                 && (err.kind == crate::ty::FulfillErrorKind::Unsatisfied || (ambiguity && ambiguous))
                 && err.because.is_none()
-                && let Some((trait_, args, proj)) = match err.obligation.goal {
+            {
+                let candidate = match err.obligation.goal {
                     crate::ty::Goal::Trait { trait_, args } => Some((trait_, args, None)),
                     crate::ty::Goal::Projection { trait_, args, name, term } => {
                         let resolved = self.ty.shallow_resolve(term);
                         (!matches!(self.ty.view(resolved), TyView::Infer(_))).then_some((trait_, args, Some((name, term))))
                     }
                     Goal::WellFormed(_) | Goal::ForFields { .. } | Goal::ConstHolds { .. } => None,
-                }
-                && let Some((w, leaf)) = self.interior_candidate(trait_, args, proj)?
-            {
-                // Several suspect clauses (or one naming the probe's variables): no one clause
-                // can be re-asked on the exact interior, so the gap.
-                let Some(leaf) = leaf else {
-                    return Err(self.witness_gap_of(w, at).into());
                 };
-                witness = w;
-                nested = Some(leaf);
-                // The goal now stands or falls by that one clause: an ambiguous goal (the
-                // clause undecided on the superset interior: `async { .. }: Job`, which gave
-                // E0283) is classified as an unmet one is, so an `External` witness is the gap
-                // and a stalled row's finding, should the exact interior fail it, is E0277.
-                err.kind = crate::ty::FulfillErrorKind::Unsatisfied;
+                if let Some((trait_, args, proj)) = candidate {
+                    if let Some((w, leaf)) = self.interior_candidate(trait_, args, proj)? {
+                        // Several suspect clauses (or one naming the probe's variables): no one clause
+                        // can be re-asked on the exact interior, so the gap.
+                        let Some(leaf) = leaf else {
+                            return Err(self.witness_gap_of(w, at).into());
+                        };
+                        witness = w;
+                        nested = Some(leaf);
+                        // The goal now stands or falls by that one clause: an ambiguous goal (the
+                        // clause undecided on the superset interior: `async { .. }: Job`, which gave
+                        // E0283) is classified as an unmet one is, so an `External` witness is the gap
+                        // and a stalled row's finding, should the exact interior fail it, is E0277.
+                        err.kind = crate::ty::FulfillErrorKind::Unsatisfied;
+                    }
+                }
             }
             if witness == Witness::FailedCapture {
                 err.kind = crate::ty::FulfillErrorKind::Unsatisfied;
@@ -2129,16 +2128,20 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                         Goal::Trait { .. } | Goal::Projection { .. } | Goal::WellFormed(_)
                         | Goal::ForFields { .. } | Goal::ConstHolds { .. } => None,
                     }
-                } else if err.kind == crate::ty::FulfillErrorKind::Mismatch
-                    && let crate::ty::Goal::Projection { trait_, args, name, term } = err.obligation.goal
-                    && self.ty.list_len(args) > 0
-                    && !matches!(self.view(term), TyView::Infer(_))
-                    && self.projection_found(trait_, args, name)?.is_none()
-                {
-                    // A projection whose term disagreed before its trait/where-clauses could
-                    // decide a local async block's interior: defer to replay so exact interiors
-                    // decide between E0271 (`ProjectionMismatch`) and E0277 (`Unsatisfied`).
-                    Some((PendingGoal::Projection { trait_, args, name, term }, crate::ty::Goal::Trait { trait_, args }))
+                } else if err.kind == crate::ty::FulfillErrorKind::Mismatch {
+                    match err.obligation.goal {
+                        Goal::Projection { trait_, args, name, term } if self.ty.list_len(args) > 0
+                            && !matches!(self.view(term), TyView::Infer(_))
+                            && self.projection_found(trait_, args, name)?.is_none() =>
+                        {
+                            // A projection whose term disagreed before its trait/where-clauses could
+                            // decide a local async block's interior: defer to replay so exact interiors
+                            // decide between E0271 (`ProjectionMismatch`) and E0277 (`Unsatisfied`).
+                            Some((PendingGoal::Projection { trait_, args, name, term }, crate::ty::Goal::Trait { trait_, args }))
+                        }
+                        Goal::Trait { .. } | Goal::Projection { .. } | Goal::WellFormed(_)
+                        | Goal::ForFields { .. } | Goal::ConstHolds { .. } => None,
+                    }
                 } else {
                     None
                 };
@@ -2149,21 +2152,21 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                     let mut steps: Vec<crate::diag::PendingWhyStep, Alloc<'a>> = Vec::new_in(self.alloc);
                     if let Some(crate::diag::WhyLeaf::InteriorUnknown {
                         coroutine: crate::diag::WhyDef::Expr(block),
-                    }) = self.ty.why_maybe_chain(ask, &mut steps, &mut self.reads)?
-                        && self.futures.iter().any(|f| f.expr == block && f.witness != crate::CoroutineWitness::Complete)
-                    {
-                        match self.interior {
-                            crate::stalled::Interior::Gap => return Err(self.witness_gap_of(Witness::LocalFlow, at).into()),
-                            crate::stalled::Interior::Defer => {
-                                let (PendingGoal::Trait { trait_, args } | PendingGoal::Projection { trait_, args, .. }) = goal;
-                                let ty = self.ty.list_get(args, 0);
-                                let site = match err.obligation.cause {
-                                    Cause::Clause { expr, nth } => self.clause_at(expr, nth)?,
-                                    cause => At::of(cause),
-                                };
-                                let diag = PendingDiag::unmet(DiagCode::Unsatisfied, site, Some(ty), goal, None);
-                                self.stalled.push(crate::stalled::PendingStalled { trait_, ty, diag });
-                                continue;
+                    }) = self.ty.why_maybe_chain(ask, &mut steps, &mut self.reads)? {
+                        if self.futures.iter().any(|f| f.expr == block && f.witness != crate::CoroutineWitness::Complete) {
+                            match self.interior {
+                                crate::stalled::Interior::Gap => return Err(self.witness_gap_of(Witness::LocalFlow, at).into()),
+                                crate::stalled::Interior::Defer => {
+                                    let (PendingGoal::Trait { trait_, args } | PendingGoal::Projection { trait_, args, .. }) = goal;
+                                    let ty = self.ty.list_get(args, 0);
+                                    let site = match err.obligation.cause {
+                                        Cause::Clause { expr, nth } => self.clause_at(expr, nth)?,
+                                        cause => At::of(cause),
+                                    };
+                                    let diag = PendingDiag::unmet(DiagCode::Unsatisfied, site, Some(ty), goal, None);
+                                    self.stalled.push(crate::stalled::PendingStalled { trait_, ty, diag });
+                                    continue;
+                                }
                             }
                         }
                     }
@@ -2237,7 +2240,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                                     self.errors += 1;
                                     self.diags.push(diag);
                                 }
-                                _ => self.push_goal_finding(DiagCode::Unsatisfied, at, goal, true)?,
+                                Some(_) | None => self.push_goal_finding(DiagCode::Unsatisfied, at, goal, true)?,
                             }
                         }
                         // `ty` is not well formed: the type is what the finding is about.
@@ -2508,10 +2511,10 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             root = resolved;
         }
 
-        if let TyView::Alias { trait_, name, args } = self.ty.view(root)
-            && self.ty.list_flags(args).is_empty()
-        {
-            return self.projection_for_use(root, trait_, args, name, usage);
+        if let TyView::Alias { trait_, name, args } = self.ty.view(root) {
+            if self.ty.list_flags(args).is_empty() {
+                return self.projection_for_use(root, trait_, args, name, usage);
+            }
         }
         // Check out the buffers so a recursive walk entered by selection has its own state.
         let mut work = core::mem::replace(&mut self.alias_work, Vec::new_in(self.alloc));
@@ -2614,7 +2617,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                     // Fulfillment owns any bindings needed to reduce it to another type.
                     Ok(match m.ty.normalize(trait_, args, name, &mut m.reads)? {
                         Some(Normalized::Certain(value)) if m.ty.view(value) == projection => value,
-                        _ => lazy,
+                        Some(_) | None => lazy,
                     })
                 })
             }
@@ -2887,10 +2890,10 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         if s.closures < self.closures.len() {
             let cut = s.closures as u32;
             for c in &self.closures[s.closures..] {
-                if let Some(slot) = self.closure_first_row.get_mut(c.expr.ix())
-                    && *slot >= cut
-                {
-                    *slot = u32::MAX;
+                if let Some(slot) = self.closure_first_row.get_mut(c.expr.ix()) {
+                    if *slot >= cut {
+                        *slot = u32::MAX;
+                    }
                 }
             }
             self.closures.truncate(s.closures);
@@ -3058,10 +3061,10 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             reached.extend(holey.iter().copied());
             reached.sort_unstable();
             for &i in reached.iter() {
-                if let PNode::Dynamic(l) = types.node(PTy(i))?
-                    && let Some(principal) = crate::portable::object_principal(types, l)
-                {
-                    self.check_dyn(principal, at)?;
+                if let PNode::Dynamic(l) = types.node(PTy(i))? {
+                    if let Some(principal) = crate::portable::object_principal(types, l) {
+                        self.check_dyn(principal, at)?;
+                    }
                 }
             }
         }
@@ -3105,10 +3108,10 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             // An array's `_` length is made by the array's own arm (a const variable), which
             // never reads the node: no occurrence is lowered for it.
             // In `[_; _]` both slots share the interned Infer node. Skip only the length slot.
-            if let (PNode::Array(_, len), Lower::Body) = (node, mode)
-                && matches!(types.node(len)?, PNode::Infer)
-            {
-                kids.truncate(1);
+            if let (PNode::Array(_, len), Lower::Body) = (node, mode) {
+                if matches!(types.node(len)?, PNode::Infer) {
+                    kids.truncate(1);
+                }
             }
             for &c in kids.iter() {
                 // `lower_at` checked the order of every node reached here.
@@ -3170,10 +3173,10 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             if !self.demand_eq(use_site, d, found)? {
                 let fresh = self.ty.fresh(VarKind::Const)?;
                 let list = replaced.get_or_insert_with(|| self.list(args));
-                if let Ok(idx) = usize::try_from(i)
-                    && let Some(slot) = list.get_mut(idx)
-                {
-                    *slot = fresh;
+                if let Ok(idx) = usize::try_from(i) {
+                    if let Some(slot) = list.get_mut(idx) {
+                        *slot = fresh;
+                    }
                 }
             }
         }
@@ -3187,11 +3190,11 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         // A trait fn's `impl Trait` at a concrete `Self` (rules/rpitit_use.rs): the projection
         // it is in Rust (RFC 3425; the Reference, "Impl trait"), which the impl's row
         // normalizes to the type the impl's fn returns.
-        if let PNode::Opaque(k, l) = node
-            && let Some(&(_, trait_, name)) = self.rpitit.iter().find(|r| r.0 == k)
-        {
-            let args = self.lowered_list(memo, types, l)?;
-            return self.lowered_projection(trait_, name, args, mode, cause);
+        if let PNode::Opaque(k, l) = node {
+            if let Some(&(_, trait_, name)) = self.rpitit.iter().find(|r| r.0 == k) {
+                let args = self.lowered_list(memo, types, l)?;
+                return self.lowered_projection(trait_, name, args, mode, cause);
+            }
         }
         let view = match node {
             PNode::Bool => TyView::Bool,
@@ -3502,11 +3505,14 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         if self.dyn_seen.contains(&principal) {
             return Ok(());
         }
-        let plant = match self.plant {
-            #[cfg(test)]
-            Plant::DynAllCompatible => crate::dyn_compat::DynPlant::AllCompatible,
-            _ => crate::dyn_compat::DynPlant::None,
+        #[cfg(test)]
+        let plant = if self.plant == Plant::DynAllCompatible {
+            crate::dyn_compat::DynPlant::AllCompatible
+        } else {
+            crate::dyn_compat::DynPlant::None
         };
+        #[cfg(not(test))]
+        let plant = crate::dyn_compat::DynPlant::None;
         match crate::dyn_compat::verdict_planted(&mut self.reads, principal, plant)? {
             crate::dyn_compat::Verdict::Compatible => {}
             crate::dyn_compat::Verdict::Not { trait_, by, member, rule } => {

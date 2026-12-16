@@ -139,7 +139,7 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
     pub(crate) fn written_cause(&self, r: Range, cause: Cause) -> Cause {
         match known(r) {
             Some(r) if !self.whole_planted() => Cause::Written(r),
-            _ => cause,
+            Some(_) | None => cause,
         }
     }
 
@@ -193,45 +193,44 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
     /// The pieces of text the use `expr` wrote, or `None` for an expression that names no item
     /// whose where-clauses were registered at it (and for a desugaring's lang-item path).
     fn clause_use(&self, expr: ExprId) -> Result<Option<ClauseUse>, Stop> {
-        match self.body.expr(expr)? {
-            Expr::Path(p) => {
-                let bp = self.body.path(p)?;
-                if bp.lang.is_some() {
-                    return Ok(None);
-                }
-                let item = self.defs.iter().rev().find_map(|&(at, d)| match (at, d) {
-                    (At::Expr(x), Def::Fn(k) | Def::Const(k) | Def::Static(k, _)) if x == expr => Some(k),
-                    _ => None,
-                });
-                let Some(item) = item else { return Ok(None) };
-                let segs = self.body.segment_list(bp.segments)?;
-                let last = segs.last().copied().map(|s| (bp.segments.start + bp.segments.len - 1, s));
-                let written = last.and_then(|(_, s)| s.has_args.then_some(s.generic_args));
-                let naming = last.and_then(|(ix, _)| self.body.segment_range(ix));
-                let anchor = bp.anchor.filter(|a| a.trait_.is_some()).and_then(|a| known(a.ty_range));
-                let args = self.call_args_of(expr).map(|rest| CallArgs { receiver: None, rest });
-                Ok(Some(ClauseUse { item, written, anchor, args, naming }))
+        let node = self.body.expr(expr)?;
+        if let Expr::Path(p) = node {
+            let bp = self.body.path(p)?;
+            if bp.lang.is_some() {
+                return Ok(None);
             }
-            Expr::MethodCall { receiver, generic_args, args, .. } => {
-                let Some(item) = self.callees.iter().rev().find(|c| c.0 == expr).map(|c| c.1) else { return Ok(None) };
-                Ok(Some(ClauseUse {
-                    item,
-                    written: (generic_args.len > 0).then_some(generic_args),
-                    anchor: None,
-                    args: Some(CallArgs { receiver: Some(receiver), rest: args }),
-                    naming: self.body.method_name_range(expr),
-                }))
-            }
-            _ => Ok(None),
+            let item = self.defs.iter().rev().find_map(|&(at, d)| {
+                let (At::Expr(x), Def::Fn(k) | Def::Const(k) | Def::Static(k, _)) = (at, d) else { return None };
+                (x == expr).then_some(k)
+            });
+            let Some(item) = item else { return Ok(None) };
+            let segs = self.body.segment_list(bp.segments)?;
+            let last = segs.last().copied().map(|s| (bp.segments.start + bp.segments.len - 1, s));
+            let written = last.and_then(|(_, s)| s.has_args.then_some(s.generic_args));
+            let naming = last.and_then(|(ix, _)| self.body.segment_range(ix));
+            let anchor = bp.anchor.filter(|a| a.trait_.is_some()).and_then(|a| known(a.ty_range));
+            let args = self.call_args_of(expr).map(|rest| CallArgs { receiver: None, rest });
+            Ok(Some(ClauseUse { item, written, anchor, args, naming }))
+        } else if let Expr::MethodCall { receiver, generic_args, args, .. } = node {
+            let Some(item) = self.callees.iter().rev().find(|c| c.0 == expr).map(|c| c.1) else { return Ok(None) };
+            Ok(Some(ClauseUse {
+                item,
+                written: (generic_args.len > 0).then_some(generic_args),
+                anchor: None,
+                args: Some(CallArgs { receiver: Some(receiver), rest: args }),
+                naming: self.body.method_name_range(expr),
+            }))
+        } else {
+            Ok(None)
         }
     }
 
     /// The arguments of the call whose callee is `callee` itself (`f(a, b)` for the path `f`).
     /// A scan of the body's expressions: it runs only for an unmet obligation.
     fn call_args_of(&self, callee: ExprId) -> Option<List> {
-        self.body.exprs.iter().find_map(|x| match *x {
-            Expr::Call { callee: c, args } if c == callee => Some(args),
-            _ => None,
+        self.body.exprs.iter().find_map(|x| {
+            let Expr::Call { callee: c, args } = *x else { return None };
+            (c == callee).then_some(args)
         })
     }
 

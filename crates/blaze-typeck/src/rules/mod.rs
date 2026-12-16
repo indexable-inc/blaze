@@ -281,21 +281,22 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     pub(crate) fn struct_tail(&mut self, t: Ty) -> Result<Ty, Stop> {
         let mut t = self.ty.shallow_resolve(t);
         for _ in 0..Self::TAIL_DEPTH {
-            let next = match self.ty.view(t) {
-                TyView::Tuple(l) | TyView::Record(_, l) => match self.ty.list_len(l) {
+            let view = self.ty.view(t);
+            let next = if let TyView::Tuple(l) | TyView::Record(_, l) = view {
+                match self.ty.list_len(l) {
                     0 => return Ok(t),
                     n => self.ty.list_get(l, n - 1),
-                },
-                TyView::Adt(k, args) => {
-                    let Some(adt) = self.reads.adt(k)? else { return Ok(t) };
-                    if adt.kind != crate::world::AdtKind::Struct {
-                        return Ok(t);
-                    }
-                    let Some(v) = adt.variants.first() else { return Ok(t) };
-                    let Some(last) = adt.fields.get(v.fields.range()).and_then(|f| f.last()).copied() else { return Ok(t) };
-                    self.lower(adt.types, last.ty, crate::machine::Lower::Args(args), crate::ty::Cause::Body)?
                 }
-                _ => return Ok(t),
+            } else if let TyView::Adt(k, args) = view {
+                let Some(adt) = self.reads.adt(k)? else { return Ok(t) };
+                if adt.kind != crate::world::AdtKind::Struct {
+                    return Ok(t);
+                }
+                let Some(v) = adt.variants.first() else { return Ok(t) };
+                let Some(last) = adt.fields.get(v.fields.range()).and_then(|f| f.last()).copied() else { return Ok(t) };
+                self.lower(adt.types, last.ty, crate::machine::Lower::Args(args), crate::ty::Cause::Body)?
+            } else {
+                return Ok(t);
             };
             t = self.ty.shallow_resolve(next);
         }

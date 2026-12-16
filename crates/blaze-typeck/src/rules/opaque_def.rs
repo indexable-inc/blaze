@@ -166,11 +166,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 return Err(crate::error::CheckError::Limit(crate::error::Limit::Steps).into());
             }
             let v = self.view(t);
-            if let crate::ty::TyView::Opaque(opaque, _) = v
-                && !self.defining.iter().any(|&(d, _)| d == opaque)
-                && self.reads.opaque_hidden(opaque)?.is_none()
-            {
-                return Ok(Some(crate::error::CheckError::OpaqueHiddenUnknown { opaque, trait_ }));
+            if let crate::ty::TyView::Opaque(opaque, _) = v {
+                if !self.defining.iter().any(|&(d, _)| d == opaque) && self.reads.opaque_hidden(opaque)?.is_none() {
+                    return Ok(Some(crate::error::CheckError::OpaqueHiddenUnknown { opaque, trait_ }));
+                }
             }
             kids.clear();
             self.ty_children(v, &mut kids);

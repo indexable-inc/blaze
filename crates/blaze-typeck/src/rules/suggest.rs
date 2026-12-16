@@ -185,7 +185,7 @@ pub fn pick(s: &Suggests<'_>, hole: &Hole, text: &dyn NameText, rules: Rules, al
                     second = Some((rank, c));
                 }
             }
-            _ => {
+            Some(_) | None => {
                 second = best;
                 best = Some((rank, c));
             }
@@ -282,10 +282,7 @@ fn operand_type(f: &Facts<'_, '_>, parent: &[u32], e: ExprId) -> Result<Option<P
     }
     let other = if lhs == e { rhs } else { lhs };
     let Some(&t) = f.expr_ty.get(other.ix()) else { return Ok(None) };
-    Ok(match f.types.node(t)? {
-        PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_) => Some(t),
-        _ => None,
-    })
+    Ok(matches!(f.types.node(t)?, PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_)).then_some(t))
 }
 
 /// Whether a candidate of type `t` fits `expected`: equal, or either side unknown.
@@ -300,8 +297,16 @@ fn fits(types: PTys<'_>, t: PTy, expected: Option<PTy>) -> Result<bool, CheckErr
 pub(crate) fn collect<'a>(f: &Facts<'_, 'a>) -> Result<Suggests<'a>, CheckError> {
     let mut out = Suggests::new_in(f.alloc);
     // Only holes whose E0425 survived (a probe rolled back may have noted one).
-    let live = |at: Range| f.diags.iter().any(|d| d.code == DiagCode::UnresolvedPath && d.at == at);
-    if !f.holes.iter().any(|&(e, _)| live(f.body.expr_range(e))) {
+    if f.holes.is_empty() {
+        return Ok(out);
+    }
+    let mut live = blaze_hash::HashSet::new_in(f.alloc);
+    for d in f.diags {
+        if d.code == DiagCode::UnresolvedPath {
+            live.insert(d.at);
+        }
+    }
+    if !f.holes.iter().any(|&(e, _)| live.contains(&f.body.expr_range(e))) {
         return Ok(out);
     }
     let n = f.body.exprs.len();
@@ -314,10 +319,10 @@ pub(crate) fn collect<'a>(f: &Facts<'_, 'a>) -> Result<Suggests<'a>, CheckError>
     let mut kids: Vec<ExprId, Alloc<'_>> = Vec::new_in(f.alloc);
     for (i, &e) in f.body.exprs.iter().enumerate() {
         steps += 1;
-        if let Expr::Local(p) = e
-            && let Some(u) = used.get_mut(p.ix())
-        {
-            *u = true;
+        if let Expr::Local(p) = e {
+            if let Some(u) = used.get_mut(p.ix()) {
+                *u = true;
+            }
         }
         kids.clear();
         f.body.children(e, &mut kids)?;
@@ -331,15 +336,16 @@ pub(crate) fn collect<'a>(f: &Facts<'_, 'a>) -> Result<Suggests<'a>, CheckError>
     let mut seen: Seen<'_> = Seen::new_in(f.alloc);
     let mut pats: Vec<PatId, Alloc<'_>> = Vec::new_in(f.alloc);
     let mut lets: Vec<ExprId, Alloc<'_>> = Vec::new_in(f.alloc);
-    for (hi, &(hole, expected)) in f.holes.iter().enumerate() {
+    let mut visited = blaze_hash::HashSet::new_in(f.alloc);
+    for &(hole, expected) in f.holes {
         let at = f.body.expr_range(hole);
         // Once per place: a hole noted twice (a re-walk) is one.
-        if !live(at) || f.holes[..hi].iter().any(|&(h, _)| h == hole) {
+        if !live.contains(&at) || !visited.insert(hole) {
             continue;
         }
         let expected = match expected {
             Some(t) if !unknown(f.types, t)? => Some(t),
-            _ => operand_type(f, &parent, hole)?,
+            Some(_) | None => operand_type(f, &parent, hole)?,
         };
         let first = out.cands.len() as u32;
         seen.clear();
@@ -390,7 +396,16 @@ pub(crate) fn collect<'a>(f: &Facts<'_, 'a>) -> Result<Suggests<'a>, CheckError>
                 }
                 Expr::If { cond, then, .. } if then == child => lets.push(cond),
                 Expr::Binary { op: BinOp::And, lhs, rhs } if rhs == child => lets.push(lhs),
-                _ => {}
+                Expr::Missing | Expr::Lit(..) | Expr::Local(..) | Expr::Path(..) | Expr::Paren(..)
+                | Expr::If { .. } | Expr::Let { .. } | Expr::Loop { .. } | Expr::Break { .. }
+                | Expr::Continue { .. } | Expr::Return { .. } | Expr::Become { .. } | Expr::Call { .. }
+                | Expr::MethodCall { .. } | Expr::Field { .. } | Expr::TupleField { .. } | Expr::Unary { .. }
+                | Expr::Binary { .. } | Expr::Assign { .. } | Expr::AssignOp { .. } | Expr::Ref { .. }
+                | Expr::Cast { .. } | Expr::Tuple { .. } | Expr::Array { .. } | Expr::Repeat { .. }
+                | Expr::Struct { .. } | Expr::Record { .. } | Expr::Index { .. } | Expr::Closure { .. }
+                | Expr::FormatArgs { .. } | Expr::Await(..) | Expr::Do(..) | Expr::Defer(..)
+                | Expr::AsyncBlock { .. } | Expr::Underscore | Expr::OffsetOf { .. } | Expr::RawRef { .. }
+                | Expr::OutRef { .. } | Expr::Asm { .. } => {}
             }
             // `let` operands of a condition (a let chain): their patterns.
             while let Some(c) = lets.pop() {
@@ -399,7 +414,16 @@ pub(crate) fn collect<'a>(f: &Facts<'_, 'a>) -> Result<Suggests<'a>, CheckError>
                     Expr::Let { pat, .. } => pats.push(pat),
                     Expr::Binary { op: BinOp::And, lhs, rhs } => lets.extend([rhs, lhs]),
                     Expr::Paren(x) => lets.push(x),
-                    _ => {}
+                    Expr::Missing | Expr::Lit(..) | Expr::Local(..) | Expr::Path(..) | Expr::Block { .. }
+                    | Expr::If { .. } | Expr::Match { .. } | Expr::Loop { .. } | Expr::Break { .. }
+                    | Expr::Continue { .. } | Expr::Return { .. } | Expr::Become { .. } | Expr::Call { .. }
+                    | Expr::MethodCall { .. } | Expr::Field { .. } | Expr::TupleField { .. } | Expr::Unary { .. }
+                    | Expr::Binary { .. } | Expr::Assign { .. } | Expr::AssignOp { .. } | Expr::Ref { .. }
+                    | Expr::Cast { .. } | Expr::Tuple { .. } | Expr::Array { .. } | Expr::Repeat { .. }
+                    | Expr::Struct { .. } | Expr::Record { .. } | Expr::Index { .. } | Expr::Closure { .. }
+                    | Expr::FormatArgs { .. } | Expr::Await(..) | Expr::Do(..) | Expr::Defer(..)
+                    | Expr::AsyncBlock { .. } | Expr::Underscore | Expr::OffsetOf { .. } | Expr::RawRef { .. }
+                    | Expr::OutRef { .. } | Expr::ConstBlock { .. } | Expr::Asm { .. } => {}
                 }
             }
             if !pats.is_empty() {

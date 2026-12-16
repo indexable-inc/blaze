@@ -38,10 +38,11 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
         }
         for i in 0..self.numeric.len() {
             let t = self.ty.shallow_resolve(self.numeric[i]);
-            let to = match self.ty.view(t) {
-                TyView::Infer(Var { kind: VarKind::Int, .. }) => self.common.i32_,
-                TyView::Infer(Var { kind: VarKind::Float, .. }) => self.common.f64_,
-                _ => continue,
+            let TyView::Infer(var) = self.ty.view(t) else { continue };
+            let to = match var.kind {
+                VarKind::Int => self.common.i32_,
+                VarKind::Float => self.common.f64_,
+                VarKind::Ty | VarKind::Const => continue,
             };
             self.unify(t, to)?;
             any = true;

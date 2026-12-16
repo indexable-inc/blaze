@@ -265,7 +265,7 @@ fn flip_case(tape: &Tape, plant: ReadPlant) -> Result<(), Broken<RecordBroken>> 
         let again = encode(&d, alloc).map_err(|error| RecordBroken::ReEncodeRefused { bit, error })?;
         match decode(&again, alloc) {
             Ok(back) if back.same_result(&d) => Ok(()),
-            _ => Err(RecordBroken::Unstable { bit }),
+            Ok(_) | Err(_) => Err(RecordBroken::Unstable { bit }),
         }
     }));
     match read {

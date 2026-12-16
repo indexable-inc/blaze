@@ -81,9 +81,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// The element type an expectation of an array or slice gives.
     fn expected_elem(&mut self, ex: Expectation) -> Option<Ty> {
         let t = ex.to_option()?;
-        match self.view(t) {
-            TyView::Array(e, _) | TyView::Slice(e) => Some(e),
-            _ => None,
+        if let TyView::Array(e, _) | TyView::Slice(e) = self.view(t) {
+            Some(e)
+        } else {
+            None
         }
     }
 
@@ -136,9 +137,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             }
             return Ok(Flow::Wait);
         }
-        if f.state == 1
-            && let Some(c) = count
-        {
+        if let (1, Some(c)) = (f.state, count) {
             let usize_ = self.common.usize_;
             self.resume(f, 2)?;
             self.push_has_type(c, usize_)?;
@@ -206,11 +205,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     fn repeat_operand_is_const(&self, mut x: ExprId) -> Result<bool, Stop> {
         // Each step goes to a child: a body of `n` expressions has at most `n` of them.
         for _ in 0..=self.body.exprs.len() {
-            match self.body.expr(x)? {
-                Expr::Paren(inner) => x = inner,
-                Expr::ConstBlock { .. } => return Ok(true),
-                Expr::Path(_) => return Ok(matches!(self.expr_def(x), Some(Def::Const(_)))),
-                _ => return Ok(false),
+            let expr = self.body.expr(x)?;
+            if let Expr::Paren(inner) = expr {
+                x = inner;
+            } else {
+                return Ok(matches!(expr, Expr::ConstBlock { .. })
+                    || (matches!(expr, Expr::Path(_)) && matches!(self.expr_def(x), Some(Def::Const(_)))));
             }
         }
         Err(CheckError::Malformed(crate::error::Malformed::Expr(x)).into())
@@ -403,7 +403,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 Some(found) => found,
                 None => return Ok(None),
             },
-            _ => {
+            (Some(_), AdtKind::Struct | AdtKind::Union) | (None, AdtKind::Enum) => {
                 self.diag(DiagCode::NotAStruct, at, About::path(last));
                 return Ok(None);
             }
@@ -472,7 +472,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 self.defs.push((at, Def::Adt(k)));
                 Ok(Some((k, 0, args)))
             }
-            _ => {
+            Some(_) | None => {
                 self.diag(DiagCode::NotAStruct, at, About::path(last));
                 Ok(None)
             }
@@ -519,13 +519,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         };
         let self_ty = self.lower(h.types, h.self_ty, Lower::Body, at.cause())?;
         let self_ty = self.try_structurally_resolve(self_ty)?;
-        match self.view(self_ty) {
-            TyView::Adt(k, args) if k == adt => Ok(Some(args)),
-            _ => {
-                self.diag(DiagCode::NotAStruct, at, About::found_named(self_ty, SELF_NAME));
-                Ok(None)
+        if let TyView::Adt(k, args) = self.view(self_ty) {
+            if k == adt {
+                return Ok(Some(args));
             }
         }
+        self.diag(DiagCode::NotAStruct, at, About::found_named(self_ty, SELF_NAME));
+        Ok(None)
     }
 
     /// `check_expr_struct`. `f.t` is the struct's type, `f.l` its arguments, `f.c` the variant,
@@ -777,26 +777,25 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             return Err(CheckError::Malformed(Malformed::Expr(e)).into());
         }
         if f.state == 0 {
-            if let Some(base_expr) = base.expr()
-                && crate::zir::multi_spread_bases(&self.body, e, base).is_some()
-            {
-                f.a = 0;
-                self.resume(f, 8)?;
-                self.push_expr(base_expr, Expectation::None, Then::Nothing)?;
-                return Ok(Flow::Wait);
+            if let Some(base_expr) = base.expr() {
+                if crate::zir::multi_spread_bases(&self.body, e, base).is_some() {
+                    f.a = 0;
+                    self.resume(f, 8)?;
+                    self.push_expr(base_expr, Expectation::None, Then::Nothing)?;
+                    return Ok(Flow::Wait);
+                }
             }
             let mut exp_rec = None;
             let mut exp_nominal = None;
             if let Some(t) = f.expect.only_has_type() {
                 let r = self.try_structurally_resolve(t)?;
-                match self.view(r) {
-                    TyView::Record(_, l) => exp_rec = Some((r, l)),
-                    TyView::Adt(k, args) => {
-                        if self.is_braced_struct(k)? {
-                            exp_nominal = Some((k, r, args));
-                        }
+                let view = self.view(r);
+                if let TyView::Record(_, l) = view {
+                    exp_rec = Some((r, l));
+                } else if let TyView::Adt(k, args) = view {
+                    if self.is_braced_struct(k)? {
+                        exp_nominal = Some((k, r, args));
                     }
-                    _ => {}
                 }
             }
             if let Some((k, adt_ty, args)) = exp_nominal {
@@ -816,7 +815,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     // when `exp_rec` is closed and covers every written init field.
                     let base_expect = match exp_rec {
                         Some((r, _)) if !self.is_open_record(r) => Expectation::HasType(r),
-                        _ => Expectation::None,
+                        Some(_) | None => Expectation::None,
                     };
                     self.resume(f, 1)?;
                     self.push_expr(base_expr, base_expect, Then::Nothing)?;
@@ -828,15 +827,14 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         let is_open_exp = self.is_open_record(rec_ty);
                         let is_wider = base == StructBase::None
                             && (is_open_exp
-                                || if let TyView::Record(exp_schema, _) = self.view(rec_ty)
-                                    && let Some(exp_names) = self.record_names(exp_schema)
-                                {
-                                    if inits.len() > exp_names.len() {
+                                || if let TyView::Record(exp_schema, _) = self.view(rec_ty) {
+                                    self.record_names(exp_schema).is_some_and(|exp_names| {
+                                        if inits.len() <= exp_names.len() {
+                                            return false;
+                                        }
                                         let init_set = FieldNameSet::new(inits, self.alloc);
                                         exp_names.iter().all(|&en| init_set.contains(en))
-                                    } else {
-                                        false
-                                    }
+                                    })
                                 } else {
                                     false
                                 });
@@ -890,12 +888,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 TyView::Record(base_schema, field_tys) => {
                     let is_extending = self.is_open_record(base_ty)
                         && inits.iter().any(|init| self.record_field_index(base_schema, init.name).is_none());
-                    if !is_extending
-                        && let Some(hint) = f.expect.only_has_type()
-                    {
-                        self.commit_if(|m| -> Result<Option<()>, Stop> {
-                            Ok(if m.unify(base_ty, hint)? { Some(()) } else { None })
-                        })?;
+                    if !is_extending {
+                        if let Some(hint) = f.expect.only_has_type() {
+                            self.commit_if(|m| -> Result<Option<()>, Stop> {
+                                Ok(if m.unify(base_ty, hint)? { Some(()) } else { None })
+                            })?;
+                        }
                     }
                     f.t = base_ty;
                     f.l = field_tys;
@@ -925,7 +923,14 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     f.t = self.common.err;
                     f.b = 1;
                 }
-                _ => {
+                TyView::Bool | TyView::Char | TyView::Int(..) | TyView::Uint(..) | TyView::Float(..) | TyView::Str
+                | TyView::Never | TyView::Tuple(..) | TyView::Union(..) | TyView::Ref(..) | TyView::OutRef(..)
+                | TyView::Ptr(..) | TyView::Array(..) | TyView::Slice(..) | TyView::Pat(..) | TyView::FnDef(..)
+                | TyView::FnPtr(..) | TyView::Closure(..) | TyView::ClosureOf { .. } | TyView::CoroutineOf { .. }
+                | TyView::Future(..) | TyView::Param(..) | TyView::Alias { .. } | TyView::Opaque(..)
+                | TyView::Infer(..) | TyView::ConstValue { .. } | TyView::ConstParam(..) | TyView::ConstInfer(..)
+                | TyView::Dynamic(..) | TyView::ExTrait(..) | TyView::ExProj { .. } | TyView::ExAuto(..)
+                | TyView::Foreign(..) => {
                     self.diag(DiagCode::Mismatch, At::Expr(base_expr), About::found(base_ty));
                     f.t = self.common.err;
                     f.b = 1;
@@ -938,9 +943,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             let cur_state = f.state;
             if let Some(init) = usize::try_from(f.a).ok().and_then(|i| inits.get(i)).copied() {
                 f.a += 1;
-                let (to, open_tail) = if f.b == 0
-                    && let TyView::Record(schema, field_tys) = self.view(f.t)
-                {
+                let (to, open_tail) = if let Some(TyView::Record(schema, field_tys)) = (f.b == 0).then(|| self.view(f.t)) {
                     let explicit_n = match self.record_names(schema) {
                         Some(ns) => match blaze_own::blaze_int::len32(ns.len()) {
                             Ok(n) => n,
@@ -974,14 +977,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             self.required_row_lacks.push((tail_ty, init.name, Cause::Expr(init.expr)));
                             let hint = if let Some(exp) = f.expect.only_has_type() {
                                 let exp_r = self.try_structurally_resolve(exp)?;
-                                if let TyView::Record(es, el) = self.view(exp_r)
-                                    && let Some(idx) = self.record_field_index(es, init.name)
-                                    && idx < self.ty.list_len(el)
-                                {
-                                    Expectation::HasType(self.ty.list_get(el, idx))
-                                } else {
-                                    Expectation::None
-                                }
+                                self.record_init_hint(exp_r, init.name)
                             } else {
                                 Expectation::None
                             };
@@ -996,9 +992,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 }
                 return Ok(Flow::Wait);
             }
-            if f.b == 0
-                && let TyView::Record(schema, field_tys) = self.view(f.t)
-            {
+            if let Some(TyView::Record(schema, field_tys)) = (f.b == 0).then(|| self.view(f.t)) {
                 if cur_state == 2 {
                     let n = self.ty.list_len(field_tys);
                     let mut unwritten: blaze_own::Vec<u32, Alloc<'a>> = blaze_own::Vec::new_in(self.alloc);
@@ -1095,12 +1089,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         // literal coerced via width-subtyping when `f.b == 3`).
         if let Some(init) = usize::try_from(f.a).ok().and_then(|i| inits.get(i)).copied() {
             f.a += 1;
-            let hint = if f.b == 3
-                && let TyView::Record(exp_schema, field_tys) = self.view(f.t)
-                && let Some(idx) = self.record_field_index(exp_schema, init.name)
-                && idx < self.ty.list_len(field_tys)
-            {
-                Expectation::HasType(self.ty.list_get(field_tys, idx))
+            let hint = if f.b == 3 {
+                self.record_init_hint(f.t, init.name)
             } else {
                 Expectation::None
             };
@@ -1128,6 +1118,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         Ok(Flow::Done(self.mk(TyView::Record(schema, list))?))
     }
 
+    fn record_init_hint(&mut self, ty: Ty, name: Name) -> Expectation {
+        let TyView::Record(schema, fields) = self.view(ty) else { return Expectation::None };
+        self.record_field_index(schema, name)
+            .filter(|&index| index < self.ty.list_len(fields))
+            .map_or(Expectation::None, |index| Expectation::HasType(self.ty.list_get(fields, index)))
+    }
+
     /// Multi-spread structural record literal (`.{ ..a, ..b }` / `.{ ..a, ..b, c: 3 }`):
     /// checks explicit `inits` in source order (forwarding field-type expectations when the
     /// enclosing expectation is a record), merges spread fields left-to-right (later spread
@@ -1144,14 +1141,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             f.a += 1;
             let hint = if let Some(exp) = f.expect.only_has_type() {
                 let exp_r = self.try_structurally_resolve(exp)?;
-                if let TyView::Record(exp_schema, exp_tys) = self.view(exp_r)
-                    && let Some(idx) = self.record_field_index(exp_schema, init.name)
-                    && idx < self.ty.list_len(exp_tys)
-                {
-                    Expectation::HasType(self.ty.list_get(exp_tys, idx))
-                } else {
-                    Expectation::None
-                }
+                self.record_init_hint(exp_r, init.name)
             } else {
                 Expectation::None
             };
@@ -1196,10 +1186,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         blaze_own::Vec::with_capacity_in(explicit_n, self.alloc);
                     if let Some(names) = self.record_names(schema) {
                         for (i, &nm) in names.iter().enumerate() {
-                            if let Ok(idx) = blaze_own::blaze_int::len32(i)
-                                && idx < self.ty.list_len(field_tys)
-                            {
-                                pairs.push((nm, self.ty.list_get(field_tys, idx)));
+                            if let Ok(idx) = blaze_own::blaze_int::len32(i) {
+                                if idx < self.ty.list_len(field_tys) {
+                                    pairs.push((nm, self.ty.list_get(field_tys, idx)));
+                                }
                             }
                         }
                     }
@@ -1215,7 +1205,14 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 TyView::Error => {
                     had_error = true;
                 }
-                _ => {
+                TyView::Bool | TyView::Char | TyView::Int(..) | TyView::Uint(..) | TyView::Float(..) | TyView::Str
+                | TyView::Never | TyView::Tuple(..) | TyView::Union(..) | TyView::Ref(..) | TyView::OutRef(..)
+                | TyView::Ptr(..) | TyView::Array(..) | TyView::Slice(..) | TyView::Pat(..) | TyView::Adt(..)
+                | TyView::FnDef(..) | TyView::FnPtr(..) | TyView::Closure(..) | TyView::ClosureOf { .. }
+                | TyView::CoroutineOf { .. } | TyView::Future(..) | TyView::Param(..) | TyView::Alias { .. }
+                | TyView::Opaque(..) | TyView::Infer(..) | TyView::ConstValue { .. } | TyView::ConstParam(..)
+                | TyView::ConstInfer(..) | TyView::Dynamic(..) | TyView::ExTrait(..) | TyView::ExProj { .. }
+                | TyView::ExAuto(..) | TyView::Foreign(..) => {
                     self.diag(DiagCode::Mismatch, At::Expr(spread_expr), About::found(spread_ty));
                     had_error = true;
                 }
@@ -1635,12 +1632,13 @@ mod tests {
                 t: blaze_zir::body::form::TypeId,
                 tys: &mut PortableTys<'_>,
             ) -> Result<crate::portable::PTy, crate::zir::Refused> {
+                use blaze_zir::body::form::TypeRef;
                 let range = view.site(view.type_range(t)?)?;
                 match view.ty(t)? {
-                    blaze_zir::body::form::TypeRef::Record(fields) => {
+                    TypeRef::Record(fields) => {
                         crate::zir::lower_record_type_ref(view, fields, range, self, tys)
                     }
-                    blaze_zir::body::form::TypeRef::Union(members) => {
+                    TypeRef::Union(members) => {
                         let ids = view.ids(members)?;
                         let mut out = blaze_own::Vec::with_capacity_in(ids.len(), self.alloc);
                         for &id in ids {
@@ -1649,7 +1647,7 @@ mod tests {
                         let list = tys.intern_list(&out)?;
                         Ok(tys.intern(PNode::Union(list))?)
                     }
-                    blaze_zir::body::form::TypeRef::Path(p) => {
+                    TypeRef::Path(p) => {
                         let raw = view.text_at(view.path_range(p)?)?.trim();
                         Ok(match raw {
                             "i32" => tys.intern(PNode::Int(IntTy::I32))?,
@@ -1666,7 +1664,11 @@ mod tests {
                             }
                         })
                     }
-                    _ => Err(crate::zir::Refused::Form { what: "unsupported type", range }),
+                    TypeRef::Ref { .. } | TypeRef::OutRef { .. } | TypeRef::Ptr { .. } | TypeRef::Tuple(..)
+                    | TypeRef::Array { .. } | TypeRef::Slice(..) | TypeRef::FnPtr { .. } | TypeRef::Dyn(..)
+                    | TypeRef::Impl(..) | TypeRef::Never | TypeRef::Infer | TypeRef::Macro(..)
+                    | TypeRef::For { .. } | TypeRef::Pat { .. } | TypeRef::InRegion { .. }
+                    | TypeRef::Refined { .. } | TypeRef::Error => Err(crate::zir::Refused::Form { what: "unsupported type", range }),
                 }
             }
 

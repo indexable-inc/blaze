@@ -96,7 +96,20 @@ impl crate::stalled::Stalled {
                 let args = cx.mk_list(&[ty])?;
                 Ok(Goal::Trait { trait_: self.trait_, args })
             }
-            _ => Err(CheckError::Malformed(crate::error::Malformed::StalledGoal {
+            None | Some(
+                Because::Dyn { .. }
+                | Because::NoLangItem(..)
+                | Because::Unmet { .. }
+                | Because::ArgCount { .. }
+                | Because::Reference { .. }
+                | Because::Path(..)
+                | Because::Count { .. }
+                | Because::NoSegment
+                | Because::Unsafe(..)
+                | Because::DivergentBranch { .. }
+                | Because::ConstCall(..)
+                | Because::AmbiguousScoped { .. }
+            ) => Err(CheckError::Malformed(crate::error::Malformed::StalledGoal {
                 trait_: self.trait_, at: self.diag.at,
             }).into()),
         }
@@ -216,7 +229,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             } else {
                                 dropped = true;
                                 let l = self.mk_list(&kept)?;
-                                let y = self.mk(TyView::Dynamic(l))?;
+                                let y = self.ty.rebuild_view(x, TyView::Dynamic(l))?;
                                 done.push(y);
                             }
                         }
@@ -233,7 +246,14 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             work.push(Step::Exit(x));
                             work.push(Step::Enter(pointee));
                         }
-                        _ => done.push(x),
+                        TyView::Bool | TyView::Char | TyView::Int(..) | TyView::Uint(..) | TyView::Float(..)
+                        | TyView::Str | TyView::Never | TyView::Tuple(..) | TyView::Record(..) | TyView::Union(..)
+                        | TyView::OutRef(..) | TyView::Array(..) | TyView::Slice(..) | TyView::Pat(..)
+                        | TyView::FnDef(..) | TyView::FnPtr(..) | TyView::Closure(..) | TyView::ClosureOf { .. }
+                        | TyView::CoroutineOf { .. } | TyView::Future(..) | TyView::Param(..)
+                        | TyView::Alias { .. } | TyView::Opaque(..) | TyView::Infer(..) | TyView::Error
+                        | TyView::ConstValue { .. } | TyView::ConstParam(..) | TyView::ConstInfer(..)
+                        | TyView::ExTrait(..) | TyView::ExProj { .. } | TyView::ExAuto(..) | TyView::Foreign(..) => done.push(x),
                     }
                 }
                 Step::Exit(x) => {
@@ -258,13 +278,21 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             if new == pointee {
                                 x
                             } else if matches!(self.view(x), TyView::Ref(..)) {
-                                self.mk(TyView::Ref(m, new))?
+                                self.ty.rebuild_view(x, TyView::Ref(m, new))?
                             } else {
                                 self.mk(TyView::Ptr(m, new))?
                             }
                         }
                         // Only the three shapes above push an `Exit`.
-                        _ => x,
+                        TyView::Bool | TyView::Char | TyView::Int(..) | TyView::Uint(..) | TyView::Float(..)
+                        | TyView::Str | TyView::Never | TyView::Tuple(..) | TyView::Record(..) | TyView::Union(..)
+                        | TyView::OutRef(..) | TyView::Array(..) | TyView::Slice(..) | TyView::Pat(..)
+                        | TyView::FnDef(..) | TyView::FnPtr(..) | TyView::Closure(..) | TyView::ClosureOf { .. }
+                        | TyView::CoroutineOf { .. } | TyView::Future(..) | TyView::Param(..)
+                        | TyView::Alias { .. } | TyView::Opaque(..) | TyView::Infer(..) | TyView::Error
+                        | TyView::ConstValue { .. } | TyView::ConstParam(..) | TyView::ConstInfer(..)
+                        | TyView::Dynamic(..) | TyView::ExTrait(..) | TyView::ExProj { .. } | TyView::ExAuto(..)
+                        | TyView::Foreign(..) => x,
                     };
                     done.push(y);
                 }

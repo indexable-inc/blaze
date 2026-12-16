@@ -1070,8 +1070,3 @@ fn solver_cases_over_terms() {
     std::eprintln!("{summary}");
     assert!(only_real.is_empty(), "{summary}\n{kinds:#?}\nfirst: {:#?}", only_real.iter().take(3).collect::<Vec<_>>());
 }
-
-/// Every control's plant is off in the cases above: each case passes with `Plant::None`, and
-/// the planted run of the same body differs. The clause type is used by the world's builder.
-#[allow(dead_code)]
-fn _uses(_: PClause) {}

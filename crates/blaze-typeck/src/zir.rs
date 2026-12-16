@@ -1085,7 +1085,7 @@ fn int_literal(lit: &str) -> Option<(u128, Option<IntSuffix>)> {
         Some("0x" | "0X") => (&lit[2..], 16),
         Some("0o" | "0O") => (&lit[2..], 8),
         Some("0b" | "0B") => (&lit[2..], 2),
-        _ => (lit, 10),
+        Some(_) | None => (lit, 10),
     };
     let mut value: u128 = 0;
     let mut any = false;
@@ -1463,7 +1463,8 @@ impl Conv<'_, '_, '_, '_, '_> {
                         kind: tc::WrittenRegion::Inferred,
                     });
                 }
-                _ => {}
+                TypeRef::Dyn(..) | TypeRef::Impl(..) | TypeRef::Never | TypeRef::Macro(..) | TypeRef::Record(..)
+                | TypeRef::Union(..) | TypeRef::InRegion { .. } | TypeRef::Error => {}
             }
         }
         Ok(())
@@ -1479,13 +1480,17 @@ impl Conv<'_, '_, '_, '_, '_> {
             let mut x = ExprId(a);
             let mut negated = false;
             loop {
-                match self.v.expr(x)? {
-                    Expr::Paren(inner) => x = inner,
-                    Expr::Unary { op: UnOp::Neg, operand } if !negated => {
-                        negated = true;
-                        x = operand;
+                let expr = self.v.expr(x)?;
+                if let Expr::Paren(inner) = expr {
+                    x = inner;
+                } else if let Expr::Unary { op: UnOp::Neg, operand } = expr {
+                    if negated {
+                        break;
                     }
-                    _ => break,
+                    negated = true;
+                    x = operand;
+                } else {
+                    break;
                 }
             }
             let Expr::Lit(Lit::Int(_)) = self.v.expr(x)? else { continue };
@@ -1512,10 +1517,11 @@ impl Conv<'_, '_, '_, '_, '_> {
             while let Expr::Paren(inner) = self.v.expr(x)? {
                 x = inner;
             }
-            let own = match self.v.expr(x)? {
-                Expr::Lit(_) | Expr::Path(_) | Expr::Local { .. } | Expr::Missing => true,
-                Expr::Unary { op: UnOp::Neg, operand } => matches!(self.v.expr(operand)?, Expr::Lit(_) | Expr::Paren(_)),
-                _ => false,
+            let expr = self.v.expr(x)?;
+            let own = if let Expr::Unary { op: UnOp::Neg, operand } = expr {
+                matches!(self.v.expr(operand)?, Expr::Lit(_) | Expr::Paren(_))
+            } else {
+                matches!(expr, Expr::Lit(_) | Expr::Path(_) | Expr::Local { .. } | Expr::Missing)
             };
             if own {
                 continue;
@@ -1585,7 +1591,7 @@ impl Conv<'_, '_, '_, '_, '_> {
                     ranges.push(range(self.v.site(self.v.const_range(c)?)?));
                     at.push(self.const_arg(c, on, index)?);
                 }
-                _ => return self.refuse("an associated item constraint", r),
+                GenericArg::AssocType { .. } | GenericArg::AssocConst { .. } | GenericArg::AssocBound { .. } => return self.refuse("an associated item constraint", r),
             }
         }
         let start = len(self.out.type_lists.len());
@@ -1599,7 +1605,7 @@ impl Conv<'_, '_, '_, '_, '_> {
                     GenericArg::Lifetime(_) => continue,
                     GenericArg::Const(c) => self.types.const_arg_slot(c, slot),
                     GenericArg::Type(_) => {}
-                    _ => return self.refuse("an associated item constraint", r),
+                    GenericArg::AssocType { .. } | GenericArg::AssocConst { .. } | GenericArg::AssocBound { .. } => return self.refuse("an associated item constraint", r),
                 }
                 slot += 1;
             }
@@ -1712,10 +1718,12 @@ impl Conv<'_, '_, '_, '_, '_> {
             let ty = self.ty(t)?;
             let trait_ = match s.trait_ {
                 None => None,
-                Some(tt) => match self.v.ty(tt)? {
-                    TypeRef::Path(tp) => Some(self.trait_path(tp, scope)?),
-                    _ => return self.refuse("a path anchor whose trait is not a path", r),
-                },
+                Some(tt) => {
+                    let TypeRef::Path(tp) = self.v.ty(tt)? else {
+                        return self.refuse("a path anchor whose trait is not a path", r);
+                    };
+                    Some(self.trait_path(tp, scope)?)
+                }
             };
             let ty_range = range(self.v.site(self.v.type_range(t)?)?);
             anchor = Some(tc::Anchor { ty, trait_, ty_range });
@@ -1834,9 +1842,10 @@ impl Conv<'_, '_, '_, '_, '_> {
         for (k, &n) in rows.iter().enumerate() {
             let segment = len(skip + k);
             let s = Segment::decode(n)?;
-            let written = match (s.kind, s.name) {
-                (SegKind::Ident, Some(n)) => range(self.v.site(self.v.name_range(n)?)?),
-                _ => tc::Range::default(),
+            let written = if let (SegKind::Ident, Some(n)) = (s.kind, s.name) {
+                range(self.v.site(self.v.name_range(n)?)?)
+            } else {
+                tc::Range::default()
             };
             let name = match (s.kind, s.name) {
                 (SegKind::Ident, Some(n)) => self.name(n)?,
@@ -2342,11 +2351,9 @@ impl Conv<'_, '_, '_, '_, '_> {
             }
             let Some(&(tid, mut eid, peel)) = stack.get(top) else { break };
             for _ in 0..16 {
-                match self.v.expr(eid)? {
-                    Expr::Paren(inner) => eid = inner,
-                    Expr::Block { tail: Some(inner), kind: BlockKind::Plain | BlockKind::Unsafe, .. } => eid = inner,
-                    _ => break,
-                }
+                let (Expr::Paren(inner) | Expr::Block { tail: Some(inner), kind: BlockKind::Plain | BlockKind::Unsafe, .. }) =
+                    self.v.expr(eid)? else { break };
+                eid = inner;
             }
             match self.v.expr(eid)? {
                 Expr::Closure { .. } => {
@@ -2359,11 +2366,10 @@ impl Conv<'_, '_, '_, '_, '_> {
                     }
                 }
                 Expr::Ref { operand, raw: false, .. } | Expr::OutRef { operand } => {
-                    let next = match self.v.ty(tid)? {
-                        TypeRef::Ref { inner, .. } | TypeRef::OutRef { inner, .. } if peel.is_empty() => {
-                            Some((inner, LetPeel::NONE))
-                        }
-                        _ => peel.then(LetLayer::Ref).map(|p| (tid, p)),
+                    let next = if let (TypeRef::Ref { inner, .. } | TypeRef::OutRef { inner, .. }, true) = (self.v.ty(tid)?, peel.is_empty()) {
+                        Some((inner, LetPeel::NONE))
+                    } else {
+                        peel.then(LetLayer::Ref).map(|p| (tid, p))
                     };
                     if let Some((t, p)) = next {
                         if let Some(slot) = stack.get_mut(sp) {
@@ -2384,11 +2390,7 @@ impl Conv<'_, '_, '_, '_, '_> {
                 }
                 Expr::Array { .. } | Expr::Tuple { .. } if !peel.is_empty() => {}
                 Expr::Array { elems } => {
-                    let elem_ty = match self.v.ty(tid)? {
-                        TypeRef::Array { elem, .. } | TypeRef::Slice(elem) => Some(elem),
-                        _ => None,
-                    };
-                    if let Some(et) = elem_ty {
+                    if let TypeRef::Array { elem: et, .. } | TypeRef::Slice(et) = self.v.ty(tid)? {
                         for &id in self.v.ids(elems)? {
                             if let Some(slot) = stack.get_mut(sp) {
                                 *slot = (et, ExprId(id), LetPeel::NONE);
@@ -2432,7 +2434,15 @@ impl Conv<'_, '_, '_, '_, '_> {
                         }
                     }
                 }
-                _ => {}
+                Expr::Missing | Expr::Lit(..) | Expr::Local { .. } | Expr::Path(..) | Expr::Paren(..) | Expr::Block { .. }
+                | Expr::Let { .. } | Expr::Loop { .. } | Expr::Break { .. } | Expr::Continue { .. } | Expr::Return { .. }
+                | Expr::Become { .. } | Expr::Yield { .. } | Expr::Call { .. } | Expr::MethodCall { .. }
+                | Expr::Field { .. } | Expr::TupleField { .. } | Expr::Unary { .. } | Expr::Binary { .. }
+                | Expr::Assign { .. } | Expr::AssignOp { .. } | Expr::Ref { .. } | Expr::Cast { .. } | Expr::Repeat { .. }
+                | Expr::Struct { .. } | Expr::Index { .. } | Expr::ReflectedField { .. } | Expr::FormatArgs { .. }
+                | Expr::MacroCall { .. } | Expr::Asm { .. } | Expr::OffsetOf { .. } | Expr::Underscore | Expr::Await(..)
+                | Expr::Do(..) | Expr::Defer(..) | Expr::Record { .. } | Expr::InlineFor { .. }
+                | Expr::InferredVariant { .. } => {}
             }
         }
         Ok(())
@@ -2446,10 +2456,8 @@ impl Conv<'_, '_, '_, '_, '_> {
     fn is_box_new(&self, callee: ExprId) -> Result<bool, Refused> {
         let mut callee = callee;
         for _ in 0..16 {
-            match self.v.expr(callee)? {
-                Expr::Paren(inner) => callee = inner,
-                _ => break,
-            }
+            let Expr::Paren(inner) = self.v.expr(callee)? else { break };
+            callee = inner;
         }
         let Expr::Path(path_idx) = self.v.expr(callee)? else { return Ok(false) };
         let p = self.v.path(path_idx)?;
@@ -2776,9 +2784,10 @@ pub fn to_typeck<'a>(
         let Some(&id) = view.ids(elems)?.get(at as usize) else {
             return Err(Refused::Form { what: "a slice pattern's `..` past its list", range: view.site(view.pat_range(PatId(len(i)))?)? });
         };
-        let under = match view.pat(PatId(id))? {
-            Pat::Bind { sub: Some(s), .. } => Some(s.0 as usize),
-            _ => None,
+        let under = if let Pat::Bind { sub: Some(s), .. } = view.pat(PatId(id))? {
+            Some(s.0 as usize)
+        } else {
+            None
         };
         for k in [Some(id as usize), under].into_iter().flatten() {
             if let Some(b) = slice_rest.get_mut(k) {
@@ -3477,7 +3486,7 @@ fn int_value(text: &str) -> Option<u128> {
         Some("0x") => (16, &text[2..]),
         Some("0o") => (8, &text[2..]),
         Some("0b") => (2, &text[2..]),
-        _ => (10, text),
+        Some(_) | None => (10, text),
     };
     let mut value: u128 = 0;
     let mut any = false;
@@ -3542,7 +3551,7 @@ pub fn pattern_type(
         (Some(IntTy::I64), _) | (_, Some(UintTy::U64)) => 64,
         (Some(IntTy::I128), _) | (_, Some(UintTy::U128)) => 128,
         (Some(IntTy::Bits(w)), _) | (_, Some(UintTy::Bits(w))) => u32::from(w.get()),
-        _ => pointer_bits,
+        (Some(IntTy::Isize) | None, Some(UintTy::Usize) | None) => pointer_bits,
     };
     if text.in_const.is_some() {
         return Err(refuse(
@@ -3551,9 +3560,8 @@ pub fn pattern_type(
     }
     if text.not_null {
         // `!null` is every address but zero (pat.rs, non_null.rs `NonNull::pointer`).
-        match tys.view().node(base)? {
-            PNode::Ptr(..) | PNode::Param(_) => {}
-            _ => return Err(refuse("`!null` on a type that is not a raw pointer")),
+        if !matches!(tys.view().node(base)?, PNode::Ptr(..) | PNode::Param(_)) {
+            return Err(refuse("`!null` on a type that is not a raw pointer"));
         }
         let usize_ = tys.intern(PNode::Uint(UintTy::Usize))?;
         let max = if pointer_bits >= 128 { u128::MAX } else { (1u128 << pointer_bits) - 1 };
@@ -3571,7 +3579,13 @@ pub fn pattern_type(
             (w, false, 0, if w >= 128 { u128::MAX } else { (1u128 << w) - 1 })
         }
         PNode::Char => (32, false, 0, 0x10_FFFF),
-        _ => return Err(refuse("a range pattern type over a type that is not an integer or `char`")),
+        PNode::Bool | PNode::Float(..) | PNode::Str | PNode::Never | PNode::Tuple(..) | PNode::Record(..)
+        | PNode::Union(..) | PNode::Ref(..) | PNode::OutRef(..) | PNode::Ptr(..) | PNode::Array(..)
+        | PNode::Slice(..) | PNode::Pat(..) | PNode::Adt(..) | PNode::FnDef(..) | PNode::FnPtr(..)
+        | PNode::Closure { .. } | PNode::Future(..) | PNode::Coroutine { .. } | PNode::Param(..)
+        | PNode::Alias { .. } | PNode::Opaque(..) | PNode::Infer | PNode::Error | PNode::ConstValue { .. }
+        | PNode::ConstParam(..) | PNode::Dynamic(..) | PNode::ExTrait(..) | PNode::ExProj { .. }
+        | PNode::ExAuto(..) | PNode::Foreign(..) => return Err(refuse("a range pattern type over a type that is not an integer or `char`")),
     };
     let mask = if bits >= 128 { u128::MAX } else { (1u128 << bits) - 1 };
     // Numeric order of two values' bits: a signed value's sign bit flipped.
@@ -4008,7 +4022,10 @@ mod record_ops_tests {
                     };
                     Ok(pty)
                 }
-                _ => Err(Refused::Form { what: "unsupported test type ref", range }),
+                TypeRef::Ref { .. } | TypeRef::OutRef { .. } | TypeRef::Ptr { .. } | TypeRef::Tuple(..)
+                | TypeRef::Array { .. } | TypeRef::Slice(..) | TypeRef::FnPtr { .. } | TypeRef::Dyn(..) | TypeRef::Impl(..)
+                | TypeRef::Never | TypeRef::Infer | TypeRef::Macro(..) | TypeRef::For { .. } | TypeRef::Pat { .. }
+                | TypeRef::InRegion { .. } | TypeRef::Refined { .. } | TypeRef::Error => Err(Refused::Form { what: "unsupported test type ref", range }),
             }
         }
 

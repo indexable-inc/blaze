@@ -405,20 +405,19 @@ impl<'b, 'w, 'c, W: World, C: TypeCtx> Machine<'b, 'w, 'c, '_, W, C> {
     /// `builtin_index`: an array or slice by `usize`, an integer variable, or a `LenRefinedIdx`
     /// (`usize is 0..LEN` interned as `TyView::Pat`).
     fn builtin_index(&mut self, base: Ty, idx: Ty) -> Result<Option<Ty>, Stop> {
-        let elem = match self.view(base) {
-            TyView::Array(t, _) | TyView::Slice(t) => t,
-            _ => return Ok(None),
-        };
+        let (TyView::Array(elem, _) | TyView::Slice(elem)) = self.view(base) else { return Ok(None) };
         let usize_ = self.common.usize_;
-        let ok = match self.view(idx) {
-            TyView::Uint(crate::ids::UintTy::Usize) => true,
-            TyView::Infer(Var { kind: VarKind::Int, .. }) => self.unify(idx, usize_)?,
-            TyView::Pat(pat_base, _) => {
-                let resolved = self.ty.shallow_resolve(pat_base);
-                self.decode_len_refined_idx(idx).is_some()
-                    && matches!(self.view(resolved), TyView::Uint(crate::ids::UintTy::Usize))
-            }
-            _ => false,
+        let index = self.view(idx);
+        let ok = if let TyView::Uint(crate::ids::UintTy::Usize) = index {
+            true
+        } else if let TyView::Infer(Var { kind: VarKind::Int, .. }) = index {
+            self.unify(idx, usize_)?
+        } else if let TyView::Pat(pat_base, _) = index {
+            let resolved = self.ty.shallow_resolve(pat_base);
+            self.decode_len_refined_idx(idx).is_some()
+                && matches!(self.view(resolved), TyView::Uint(crate::ids::UintTy::Usize))
+        } else {
+            false
         };
         Ok(if ok { Some(elem) } else { None })
     }

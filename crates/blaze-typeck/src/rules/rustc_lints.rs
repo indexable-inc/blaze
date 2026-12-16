@@ -23,11 +23,12 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
         }
         let lhs = self.view(lhs);
         let rhs = self.view(rhs);
-        if enabled(mask, Rule::AmbiguousWidePointerComparisons)
-            && let (TyView::Ptr(_, pointee), TyView::Ptr(..)) = (lhs, rhs)
-            && matches!(self.machine.view(pointee), TyView::Str | TyView::Slice(_) | TyView::Dynamic(_))
-        {
-            self.report_expr(Rule::AmbiguousWidePointerComparisons, expr);
+        if enabled(mask, Rule::AmbiguousWidePointerComparisons) {
+            if let (TyView::Ptr(_, pointee), TyView::Ptr(..)) = (lhs, rhs) {
+                if matches!(self.machine.view(pointee), TyView::Str | TyView::Slice(_) | TyView::Dynamic(_)) {
+                    self.report_expr(Rule::AmbiguousWidePointerComparisons, expr);
+                }
+            }
         }
         if enabled(mask, Rule::UnpredictableFunctionPointerComparisons)
             && matches!((lhs, rhs), (TyView::FnPtr(..), TyView::FnPtr(..)))
@@ -43,12 +44,12 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
         if wave2 != 0 {
             self.wave2_stmt(stmt, wave2)?;
         }
-        if enabled(mask, Rule::PathStatements)
-            && let Stmt::Expr { expr, semi: true } = stmt
-            && matches!(self.machine.body.expr(expr)?, Expr::Local(_) | Expr::Path(_))
-            && !matches!(self.view(expr), TyView::Error | TyView::Never)
-        {
-            self.report_expr(Rule::PathStatements, expr);
+        if enabled(mask, Rule::PathStatements) {
+            if let Stmt::Expr { expr, semi: true } = stmt {
+                if matches!(self.machine.body.expr(expr)?, Expr::Local(_) | Expr::Path(_)) && !matches!(self.view(expr), TyView::Error | TyView::Never) {
+                    self.report_expr(Rule::PathStatements, expr);
+                }
+            }
         }
         Ok(())
     }
@@ -65,11 +66,10 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
         let name = name.strip_prefix("r#").unwrap_or(name);
         // The range can also cover an annotation or a subpattern. Require the exact binding
         // token and verify it against the lowered name before consulting its spelling.
-        if let Pat::Bind { name: lowered, .. } = pat
-            && !name.starts_with('_')
-            && crate::ids::Name::of(name) == lowered
-        {
-            self.report(Rule::UnusedVariables, at);
+        if let Pat::Bind { name: lowered, .. } = pat {
+            if !name.starts_with('_') && crate::ids::Name::of(name) == lowered {
+                self.report(Rule::UnusedVariables, at);
+            }
         }
     }
 
@@ -96,20 +96,20 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
             }
             if enabled(mask, Rule::UnusedAssignments) {
                 let current = if assignment { self.plain_write(expr)? } else { None };
-                if let (Some((previous, old)), Some((_, new))) = (previous_assignment, current)
-                    && old == new
-                {
-                    self.report_expr(Rule::UnusedAssignments, previous);
+                if let (Some((previous, old)), Some((_, new))) = (previous_assignment, current) {
+                    if old == new {
+                        self.report_expr(Rule::UnusedAssignments, previous);
+                    }
                 }
                 previous_assignment = current;
             }
             diverged = matches!(body.expr(expr)?, Expr::Return { .. } | Expr::Break { .. } | Expr::Continue { .. } | Expr::Become { .. })
                 || matches!(self.view(expr), TyView::Never);
         }
-        if diverged && !reported && enabled(mask, Rule::UnreachableCode)
-            && let Some(expr) = tail
-        {
-            self.report_expr(Rule::UnreachableCode, expr);
+        if diverged && !reported && enabled(mask, Rule::UnreachableCode) {
+            if let Some(expr) = tail {
+                self.report_expr(Rule::UnreachableCode, expr);
+            }
         }
         Ok(())
     }
@@ -118,12 +118,12 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
     // invoke Drop, or transfer control before the second write.
     fn plain_write(&mut self, expr: ExprId) -> Result<Option<(ExprId, PatId)>, Stop> {
         let body = self.machine.body;
-        if let Expr::Assign { lhs, rhs } = body.expr(expr)?
-            && let Expr::Local(binding) = body.expr(lhs)?
-            && matches!(body.expr(rhs)?, Expr::Lit(_))
-            && matches!(self.view(lhs), TyView::Bool | TyView::Char | TyView::Int(_) | TyView::Uint(_) | TyView::Float(_))
-        {
-            return Ok(Some((expr, binding)));
+        if let Expr::Assign { lhs, rhs } = body.expr(expr)? {
+            if let Expr::Local(binding) = body.expr(lhs)? {
+                if matches!(body.expr(rhs)?, Expr::Lit(_)) && matches!(self.view(lhs), TyView::Bool | TyView::Char | TyView::Int(_) | TyView::Uint(_) | TyView::Float(_)) {
+                    return Ok(Some((expr, binding)));
+                }
+            }
         }
         Ok(None)
     }

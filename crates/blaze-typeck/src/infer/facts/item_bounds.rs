@@ -82,7 +82,10 @@ impl<'a> FactCache<'a> {
                         self.preds[i] = Pred::Projection { alias, term };
                     }
                 }
-                _ => {}
+                Pred::NormalizesTo { .. } | Pred::TypeOutlives { .. } | Pred::RegionOutlives { .. }
+                | Pred::WellFormed(_) | Pred::ConstEvaluatable(_) | Pred::Subtype { .. } | Pred::Coerce { .. }
+                | Pred::DynCompatible(_) | Pred::ConstHolds { .. } | Pred::ForFields { .. }
+                | Pred::ConstArgHasType { .. } | Pred::Eq { .. } => {}
             }
         }
         Ok(())
@@ -172,7 +175,11 @@ impl<'a> FactCache<'a> {
                     && a2.len == args.len
                     && (0..args.len).all(|j| self.lists.get((args.start + j) as usize) == self.lists.get((a2.start + j) as usize))
             }
-            _ => false,
+            Pred::HostEffect { .. } | Pred::Projection { .. }
+            | Pred::NormalizesTo { .. } | Pred::TypeOutlives { .. } | Pred::RegionOutlives { .. }
+            | Pred::WellFormed(_) | Pred::ConstEvaluatable(_) | Pred::Subtype { .. } | Pred::Coerce { .. }
+            | Pred::DynCompatible(_) | Pred::ConstHolds { .. } | Pred::ForFields { .. }
+            | Pred::ConstArgHasType { .. } | Pred::Eq { .. } => false,
         };
         if listed.len() > crate::machine::NAME_HASH_THRESHOLD {
             // Index only appended predicates, including non-traits so ids stay relative to
@@ -183,8 +190,10 @@ impl<'a> FactCache<'a> {
                 seen.push(hash)?;
                 *indexed += 1;
             }
-            if *indexed == self.preds.len() && let Some(hash) = self.bound_hash(p) {
-                return Ok(seen.find(hash, |id| same(&listed[id as usize])).is_some());
+            if *indexed == self.preds.len() {
+                if let Some(hash) = self.bound_hash(p) {
+                    return Ok(seen.find(hash, |id| same(&listed[id as usize])).is_some());
+                }
             }
         }
         Ok(listed.iter().any(same))

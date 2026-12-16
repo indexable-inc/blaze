@@ -35,7 +35,7 @@ use crate::ids::{FloatTy, IntTy, ItemKey, LangItem, Mutbl, Name, UintTy};
 use crate::impl_tree::ImplTree;
 use crate::portable::{PNode, PTy, PTys};
 use crate::region_facts::HeadRegionRead;
-use crate::regions::{Arity, MOST_REGION_STEPS, Region, region_arity};
+use crate::regions::{Arity, BinderPath, MOST_REGION_STEPS, Region, region_arity};
 use crate::world::{AdtKind, AssocItem, PClause, Question, Reads, Shape, World};
 
 mod item_bounds;
@@ -308,6 +308,13 @@ struct Converted {
     converted: u64,
     reached: u64,
     offered: u64,
+}
+
+/// The binder numbering of one whole column, shared by all its children.
+struct RegionScope<'a> {
+    path: BinderPath<'a>,
+    clause_vars: u32,
+    used_clause: bool,
 }
 
 /// A record's table being converted: the question it answered (named by errors), its number
@@ -1531,7 +1538,7 @@ impl<'a> FactCache<'a> {
                                 }
                                 match assoc {
                                     Some(a) if a.kind == crate::world::AssocKind::Type => Some(ItemKey(assoc_def(t, name))),
-                                    _ => {
+                                    Some(_) | None => {
                                         return Err(CheckError::Malformed(Malformed::NoRecord(Question::AssocItem(t, name))).into());
                                     }
                                 }
@@ -1752,57 +1759,41 @@ impl<'a> FactCache<'a> {
         Ok(())
     }
 
-    /// Whether a slot slice carries any region the trait solver distinguishes from erased
-    /// (`'static`, or a clause-bound `for<'a>` lifetime).
-    fn has_solver_region(slots: &[Region], binders: u32) -> bool {
-        slots.iter().any(|&r| {
-            r == Region::Static || (binders > 0 && matches!(r, Region::Late { binder: 0, var } if var < binders))
-        })
+    /// Resolve absolute binder identities before the solver shifts or opens them.
+    fn region_term(&mut self, r: Region, depth: u32, scope: &mut RegionScope<'_>) -> Option<STy> {
+        let k = match r {
+            Region::Static => K::ReStatic,
+            Region::Param(i) => K::ReParam(i),
+            Region::Late { binder: 0, var } if scope.clause_vars != 0 => {
+                if var >= scope.clause_vars {
+                    return None;
+                }
+                scope.used_clause = true;
+                K::ReBound(depth, var)
+            }
+            Region::Late { binder, var } => K::ReBound(scope.path.distance(depth, binder)?, var),
+        };
+        let s = STy(self.nodes.len() as u32);
+        self.nodes.push(k);
+        Some(s)
     }
 
-    /// Converts one region slot to a solver region term at binder depth `depth`.
-    fn region_term(&mut self, r: Region, binders: u32, depth: u32, used_bound: &mut bool) -> STy {
-        match r {
-            Region::Static => {
-                let s = STy(self.nodes.len() as u32);
-                self.nodes.push(K::ReStatic);
-                s
-            }
-            Region::Late { binder: 0, var } if binders > 0 && var < binders => {
-                *used_bound = true;
-                let s = STy(self.nodes.len() as u32);
-                self.nodes.push(K::ReBound(depth, var));
-                s
-            }
-            Region::Param(_) | Region::Late { .. } => self.erased(),
-        }
-    }
-
-    /// Converts `root` with its pre-order region column `slots`, preserving `'static` and
-    /// `for<'a>` (`Late { binder: 0, var }`) on `Ref` and `Dynamic` nodes. With no
-    /// solver-relevant region in the column it is `self.ty(c, root)`; a column that does not
-    /// walk with `root` is `Malformed::RegionColumn`, a walk past its bound `Limit::RegionWalk`,
-    /// never a conversion with the regions erased.
+    /// Convert a child of a region column. Even a child with zero slots can
+    /// contribute binder numbers that are used by a later sibling.
     fn ty_with_regions(
         &mut self,
         c: Conv<'_>,
         root: PTy,
         slots: &[Region],
         arity: &dyn Arity,
-        binders: u32,
-        used_bound: &mut bool,
+        scope: &mut RegionScope<'_>,
     ) -> Result<STy, Stop> {
-        if !Self::has_solver_region(slots, binders) {
-            return self.ty(c, root);
-        }
-        let mut local_bound = false;
-        let (s, pos) = self.ty_regions_iter(c, root, slots, arity, binders, &mut local_bound)?;
+        let (s, pos) = self.ty_regions_iter(c, root, slots, arity, scope)?;
         if pos != slots.len() {
             let walked = u32::try_from(pos).unwrap_or(u32::MAX);
             let len = u32::try_from(slots.len()).unwrap_or(u32::MAX);
             return Err(CheckError::Malformed(Malformed::RegionColumn { root, why: RegionColumnWhy::Long { walked, len } }).into());
         }
-        *used_bound |= local_bound;
         Ok(s)
     }
 
@@ -1815,8 +1806,7 @@ impl<'a> FactCache<'a> {
         root: PTy,
         slots: &[Region],
         arity: &dyn Arity,
-        binders: u32,
-        used_bound: &mut bool,
+        scope: &mut RegionScope<'_>,
     ) -> Result<(STy, usize), Stop> {
         let mut pos = 0usize;
         let mut budget = MOST_REGION_STEPS;
@@ -1881,19 +1871,21 @@ impl<'a> FactCache<'a> {
                         PNode::Ref(m, p) => {
                             // `region_arity` counts one slot of a reference's own.
                             let Some(&r) = own_slots.first() else { return Err(unbalanced()) };
-                            let r = self.region_term(r, binders, depth, used_bound);
+                            let r = self.region_term(r, depth, scope).ok_or_else(unbalanced)?;
                             work.push(RegWork::Build(RegBuild::Ref(r, m)));
                             work.push(RegWork::Visit { t: p, depth });
                         }
                         PNode::OutRef(p) => {
                             let Some(&r) = own_slots.first() else { return Err(unbalanced()) };
-                            let r = self.region_term(r, binders, depth, used_bound);
+                            let r = self.region_term(r, depth, scope).ok_or_else(unbalanced)?;
                             work.push(RegWork::Build(RegBuild::OutRef(r)));
                             work.push(RegWork::Visit { t: p, depth });
                         }
                         PNode::Dynamic(l) => {
                             let Some(&r) = own_slots.first() else { return Err(unbalanced()) };
-                            let r = self.region_term(r, binders, depth, used_bound);
+                            let r = self.region_term(r, depth, scope).ok_or_else(unbalanced)?;
+                            // The object lifetime is outside the existential predicates' binder.
+                            scope.path.enter(depth);
                             work.push(RegWork::Build(RegBuild::Dynamic(r, l.len)));
                             push_list(&mut work, l, depth)?;
                         }
@@ -1936,6 +1928,7 @@ impl<'a> FactCache<'a> {
                             push_list(&mut work, l, depth)?;
                         }
                         PNode::FnPtr(l, h) => {
+                            scope.path.enter(depth);
                             work.push(RegWork::Build(RegBuild::FnPtr(h, l.len)));
                             push_list(&mut work, l, depth + 1)?;
                         }
@@ -2087,14 +2080,7 @@ impl<'a> FactCache<'a> {
             return Ok(Span::default());
         };
         let n_reg = hr.clause_count();
-        let mut any_interesting = false;
-        for i in 0..n_reg {
-            if hr.clause(i).is_some_and(|(_, binders, col)| Self::has_solver_region(col.as_slice(), binders)) {
-                any_interesting = true;
-                break;
-            }
-        }
-        if !any_interesting {
+        if n_reg == 0 {
             self.clauses(cs, c)?;
             return Ok(Span::default());
         }
@@ -2102,93 +2088,74 @@ impl<'a> FactCache<'a> {
         let bounds_start = self.where_bounds.len();
         let mut any_bound = false;
         let mut reg_idx = 0usize;
-        for (nth, cl) in cs.iter().enumerate() {
-            let nth32 = nth as u32;
-            while reg_idx < n_reg {
-                match hr.clause(reg_idx) {
-                    Some((r_nth, _, _)) if r_nth < nth32 => reg_idx += 1,
-                    _ => break,
+        let missing = || CheckError::Malformed(Malformed::NoRecord(c.q));
+        for (nth, &clause) in cs.iter().enumerate() {
+            let mut column = None;
+            if reg_idx < n_reg {
+                let (index, binders, col) = hr.clause(reg_idx).ok_or_else(missing)?;
+                let nth = u32::try_from(nth).map_err(|_| CheckError::Limit(Limit::Table))?;
+                if index < nth {
+                    return Err(CheckError::Malformed(Malformed::RegionColumn {
+                        root: col.ty(), why: RegionColumnWhy::Unbalanced,
+                    }).into());
+                }
+                if index == nth {
+                    reg_idx += 1;
+                    column = Some((binders, col));
                 }
             }
-            let clause_reg = match hr.clause(reg_idx) {
-                Some((r_nth, binders, col)) if r_nth == nth32 => Some((binders, col)),
-                _ => None,
-            };
-            let mut used_bound = false;
-            let mut bound = 0u32;
-            let p = match *cl {
-                PClause::Trait { trait_, args } => {
-                    let sargs = match clause_reg {
-                        Some((binders, col)) if Self::has_solver_region(col.as_slice(), binders) => {
-                            let mut terms: Vec<STy, Alloc<'a>> = Vec::with_capacity_in(args.len as usize, self.alloc);
-                            for (k, i) in args.range().enumerate() {
-                                let p = c.t.list_slot(i as usize).ok_or(CheckError::Malformed(Malformed::NoRecord(c.q)))?;
-                                let st = match col.child(k as u32) {
-                                    Some(sl) => self.ty_with_regions(c, p, sl, arity, binders, &mut used_bound)?,
-                                    None => self.ty(c, p)?,
-                                };
-                                terms.push(st);
-                            }
-                            if used_bound {
-                                bound = binders;
-                                any_bound = true;
-                            }
-                            let start = self.lists.len() as u32;
-                            self.lists.extend_from_slice(&terms);
-                            SList { start, len: args.len }
-                        }
-                        _ => self.list(c, args)?,
-                    };
-                    Pred::Trait { trait_: SDef(trait_.0), args: sargs, polarity: Polarity::Positive }
+            let Some((binders, col)) = column else {
+                let before = self.preds.len();
+                self.clauses(core::slice::from_ref(&clause), c)?;
+                if self.preds.len() != before {
+                    self.where_bounds.push(0);
                 }
-                PClause::Projection { trait_, args, name, term } => {
+                continue;
+            };
+            let malformed = |why| CheckError::Malformed(Malformed::RegionColumn { root: col.ty(), why });
+            let unbalanced = || malformed(RegionColumnWhy::Unbalanced);
+            let Some((trait_, args, projection)) = crate::regions::clause_shape(c.t, clause, col, arity)? else { continue };
+            if col.as_slice().is_empty() {
+                self.clauses(core::slice::from_ref(&clause), c)?;
+                self.where_bounds.push(0);
+                continue;
+            }
+            // Even clauses without explicit higher-ranked variables reserve binder zero.
+            let mut scope = RegionScope {
+                path: BinderPath::new(1, self.alloc),
+                clause_vars: binders,
+                used_clause: false,
+            };
+            let items = c.t.list(args)?;
+            let mut terms = Vec::with_capacity_in(items.len(), self.alloc);
+            for (k, &p) in items.iter().enumerate() {
+                let slots = col.child(k as u32).ok_or_else(unbalanced)?;
+                terms.push(self.ty_with_regions(c, p, slots, arity, &mut scope)?);
+            }
+            let start = self.lists.len() as u32;
+            self.lists.extend_from_slice(&terms);
+            let sargs = SList { start, len: args.len };
+            let pred = match projection {
+                None => Pred::Trait { trait_: SDef(trait_.0), args: sargs, polarity: Polarity::Positive },
+                Some((name, term)) => {
                     let d = assoc_def(trait_, name);
                     self.record_name(d, trait_, name);
-                    let (sargs, sterm) = match clause_reg {
-                        Some((binders, col)) if Self::has_solver_region(col.as_slice(), binders) => {
-                            let mut terms: Vec<STy, Alloc<'a>> = Vec::with_capacity_in(args.len as usize, self.alloc);
-                            for (k, i) in args.range().enumerate() {
-                                let p = c.t.list_slot(i as usize).ok_or(CheckError::Malformed(Malformed::NoRecord(c.q)))?;
-                                let st = match col.child(k as u32) {
-                                    Some(sl) => self.ty_with_regions(c, p, sl, arity, binders, &mut used_bound)?,
-                                    None => self.ty(c, p)?,
-                                };
-                                terms.push(st);
-                            }
-                            let sterm = match col.child(args.len) {
-                                Some(sl) => self.ty_with_regions(c, term, sl, arity, binders, &mut used_bound)?,
-                                None => self.ty(c, term)?,
-                            };
-                            if used_bound {
-                                bound = binders;
-                                any_bound = true;
-                            }
-                            let start = self.lists.len() as u32;
-                            self.lists.extend_from_slice(&terms);
-                            (SList { start, len: args.len }, sterm)
-                        }
-                        _ => (self.list(c, args)?, self.ty(c, term)?),
-                    };
-                    let alias = self.nodes.len() as u32;
+                    let slots = col.child(args.len).ok_or_else(unbalanced)?;
+                    let term = self.ty_with_regions(c, term, slots, arity, &mut scope)?;
+                    let alias = STy(self.nodes.len() as u32);
                     self.nodes.push(K::Alias(Rigid::No, SAlias::Projection, SDef(d), sargs));
-                    Pred::Projection { alias: STy(alias), term: sterm }
+                    Pred::Projection { alias, term }
                 }
-                PClause::Const { cond, args } => {
-                    #[cfg(test)]
-                    if self.drop_const_clauses {
-                        continue;
-                    }
-                    Pred::ConstHolds { cond: SDef(cond.0), args: self.list(c, args)? }
-                }
-                PClause::ForFields { container, trait_, args } => Pred::ForFields {
-                    container: self.ty(c, container)?,
-                    trait_: SDef(trait_.0),
-                    args_after_self: self.list(c, args)?,
-                },
-                PClause::TypeOutlives { .. } | PClause::RegionOutlives { .. } | PClause::RowLacks { .. } => continue,
             };
-            self.preds.push(p);
-            self.where_bounds.push(bound);
+            self.preds.push(pred);
+            self.where_bounds.push(if scope.used_clause { binders } else { 0 });
+            any_bound |= scope.used_clause;
+        }
+        if reg_idx < n_reg {
+            let (_, _, col) = hr.clause(reg_idx).ok_or_else(missing)?;
+            return Err(CheckError::Malformed(Malformed::RegionColumn {
+                root: col.ty(), why: RegionColumnWhy::Unbalanced,
+            }).into());
         }
         if !any_bound {
             self.where_bounds.truncate(bounds_start);
@@ -2447,21 +2414,15 @@ impl<'a> FactCache<'a> {
         let c = self.table(q, h.types);
         // The trait's arguments, self first: a list of its own. Preserve `'static` slots from the
         // impl's head regions so `impl From<&'static str> for T` never satisfies `for<'s> From<&'s str>`.
-        let hdr_regions = h.regions.and_then(|hr| hr.impl_header().map(|cols| (hr.arity(), cols)));
-        let mut dummy_bound = false;
-        let self_ty = match hdr_regions {
-            Some((arity, (self_col, _))) => {
-                self.ty_with_regions(c, h.self_ty, self_col.as_slice(), arity, 0, &mut dummy_bound)?
-            }
-            None => self.ty(c, h.self_ty)?,
-        };
+        let columns = crate::regions::HeaderRegions::read(&h)?;
+        let mut scope = RegionScope { path: BinderPath::new(0, self.alloc), clause_vars: 0, used_clause: false };
+        let rest = h.types.list(h.trait_args.list())?;
         self.impl_arg_scratch.clear();
-        self.impl_arg_scratch.reserve(h.trait_args.list().len as usize + 1);
-        self.impl_arg_scratch.push(self_ty);
-        for (idx, i) in h.trait_args.list().range().enumerate() {
-            let p = h.types.list_slot(i).ok_or(CheckError::Malformed(Malformed::NoRecord(q)))?;
-            let st = match hdr_regions.and_then(|(arity, (_, tc))| tc.and_then(|tc| tc.child(idx as u32 + 1)).map(|sl| (arity, sl))) {
-                Some((arity, sl)) => self.ty_with_regions(c, p, sl, arity, 0, &mut dummy_bound)?,
+        self.impl_arg_scratch.reserve(rest.len() + 1);
+        for (idx, p) in core::iter::once(h.self_ty).chain(rest.iter().copied()).enumerate() {
+            let st = match &columns {
+                Some(cols) if cols.repeats_self(idx as u32, p)? => self.impl_arg_scratch[0],
+                Some(cols) => self.ty_with_regions(c, p, cols.slots(idx as u32)?, cols.arity, &mut scope)?,
                 None => self.ty(c, p)?,
             };
             self.impl_arg_scratch.push(st);
@@ -3338,7 +3299,7 @@ impl Facts for FactCache<'_> {
         match self.holds.get(&(cond.0, args_key(args))) {
             Some(&(span, v)) if span.get(&self.cond_args) == args => Ok(v),
             // Absent, or other arguments under the key: the fill refuses the second.
-            _ => Err(Missing),
+            Some(_) | None => Err(Missing),
         }
     }
 
@@ -3353,6 +3314,55 @@ mod fingerprint_tests {
     use crate::ids::{FnPtrHeader, IntTy, ItemKey, List, Mutbl, Name, RecordSchema, UintTy};
     use crate::portable::{PNode, PTy, PortableTys};
     use crate::world::Question;
+
+    #[test]
+    fn region_columns_distinguish_sibling_and_enclosing_binders() -> Result<(), super::Stop> {
+        use super::{BinderPath, K, Region, RegionScope};
+        use crate::regions::{Arity, Count};
+
+        struct NoNominals;
+        impl Arity for NoNominals {
+            fn adt_lifetimes(&self, _: ItemKey) -> Count { Count::NotKnown }
+            fn trait_lifetimes(&self, _: ItemKey) -> Count { Count::Known(0) }
+            fn opaque_captures(&self, _: ItemKey) -> Count { Count::NotKnown }
+            fn alias_lifetimes(&self, _: ItemKey, _: Name) -> Count { Count::NotKnown }
+        }
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut t = PortableTys::new_in(alloc);
+        let scalar = t.intern(PNode::Bool)?;
+        let no_slots = t.intern_list(&[scalar])?;
+        let first = t.intern(PNode::FnPtr(no_slots, FnPtrHeader::RUST))?;
+        let reference = t.intern(PNode::Ref(Mutbl::Not, scalar))?;
+        let args = t.intern_list(&[reference, reference, reference])?;
+        let principal = t.intern(PNode::ExTrait(ItemKey(4), args))?;
+        let preds = t.intern_list(&[principal])?;
+        let object = t.intern(PNode::Dynamic(preds))?;
+        let sig = t.intern_list(&[reference, object])?;
+        let second = t.intern(PNode::FnPtr(sig, FnPtrHeader::RUST))?;
+        let mut facts = FactCache::new_in(alloc);
+        let c = facts.table(Question::Predicates(ItemKey(8)), t.view());
+        let mut scope = RegionScope { path: BinderPath::new(1, alloc), clause_vars: 1, used_clause: false };
+        facts.ty_with_regions(c, first, &[], &NoNominals, &mut scope)?;
+        let late = |binder| Region::Late { binder, var: 0 };
+        let slots = [Region::Static, Region::Param(7), late(3), late(2), late(0)];
+        let root = facts.ty_with_regions(c, second, &slots, &NoNominals, &mut scope)?;
+        assert!(scope.used_clause);
+        let node = |t: super::STy| facts.nodes[t.0 as usize];
+        let child = |l: SList, i: u32| node(facts.lists[(l.start + i) as usize]);
+        let K::FnPtr(io, _) = node(root) else { panic!("missing fn pointer") };
+        let K::Ref(r, ..) = child(io, 0) else { panic!("missing input") };
+        assert_eq!(node(r), K::ReStatic);
+        let K::Dynamic(l, r) = child(io, 1) else { panic!("missing object") };
+        assert_eq!(node(r), K::ReParam(7));
+        let K::ExTrait(_, args) = child(l, 0) else { panic!("missing principal") };
+        for depth in 0..3 {
+            let K::Ref(r, ..) = child(args, depth) else { panic!("missing argument") };
+            assert_eq!(node(r), K::ReBound(depth, 0));
+        }
+        assert_eq!(facts.region_term(late(1), 2, &mut scope), None);
+        Ok(())
+    }
 
     #[test]
     fn cached_portable_prefix_excludes_later_conversions() -> Result<(), super::CheckError> {

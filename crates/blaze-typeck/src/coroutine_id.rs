@@ -46,16 +46,15 @@ pub const CLOSURE_BASE: u32 = 1 << 31;
 /// form's range (a caller refuses it by name, as for `async_ordinal`).
 pub fn coroutine_ordinal(body: &BodyView<'_>, e: ExprId) -> Option<u32> {
     let at = e.0 as usize;
-    match body.exprs.get(at)? {
-        Expr::AsyncBlock { .. } => async_ordinal(body, e).filter(|&o| o < CLOSURE_BASE),
-        Expr::Closure { is_async: true, .. } => {
-            let before = body.exprs.get(..at)?;
-            // A body's expression count fits a `u32` (an `ExprId` is one), so the count does too.
-            let n = before.iter().filter(|x| matches!(x, Expr::Closure { .. })).count() as u32;
-            if n >= CLOSURE_BASE { None } else { Some(CLOSURE_BASE + n) }
-        }
-        _ => None,
+    let expression = body.exprs.get(at)?;
+    if matches!(expression, Expr::AsyncBlock { .. }) {
+        return async_ordinal(body, e).filter(|&o| o < CLOSURE_BASE);
     }
+    let Expr::Closure { is_async: true, .. } = expression else { return None };
+    let before = body.exprs.get(..at)?;
+    // A body's expression count fits a `u32` (an `ExprId` is one), so the count does too.
+    let n = before.iter().filter(|x| matches!(x, Expr::Closure { .. })).count() as u32;
+    if n >= CLOSURE_BASE { None } else { Some(CLOSURE_BASE + n) }
 }
 
 /// The solver's def of coroutine `ordinal` of `owner`: a hash of the identity alone, so two

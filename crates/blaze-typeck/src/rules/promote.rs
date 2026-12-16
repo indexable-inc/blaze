@@ -142,22 +142,22 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         // own rvalue, and is promoted by the same rule as `&operand`.
         let mut ctx = PromoteCtx::new(expr_count, self.alloc);
         for (&e, &k) in self.adjust.column::<0>().iter().zip(self.adjust.column::<1>().iter()) {
-            if let Some(slot) = ctx.first_adjust.get_mut(e.ix())
-                && slot.is_none()
-            {
-                *slot = Some(k);
+            if let Some(slot) = ctx.first_adjust.get_mut(e.ix()) {
+                if slot.is_none() {
+                    *slot = Some(k);
+                }
             }
-            if matches!(k, AdjustKind::Deref { .. })
-                && let Some(slot) = ctx.expr_flags.get_mut(e.ix())
-            {
-                *slot |= FLAG_HAS_DEREF;
+            if matches!(k, AdjustKind::Deref { .. }) {
+                if let Some(slot) = ctx.expr_flags.get_mut(e.ix()) {
+                    *slot |= FLAG_HAS_DEREF;
+                }
             }
         }
         for &(at, def) in self.defs.iter() {
-            if let At::Expr(e) = at
-                && let Some(slot) = ctx.expr_def.get_mut(e.ix())
-            {
-                *slot = Some(def);
+            if let At::Expr(e) = at {
+                if let Some(slot) = ctx.expr_def.get_mut(e.ix()) {
+                    *slot = Some(def);
+                }
             }
         }
         for &(c, _, _) in self.captures.iter() {
@@ -190,10 +190,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             while let Expr::Paren(p) = self.body.expr(inner)? {
                                 inner = p;
                             }
-                            if let Expr::Index { base, .. } = self.body.expr(inner)?
-                                && self.promotable_index_base(inner, base, &mut ctx)?
-                            {
-                                found.push(inner);
+                            if let Expr::Index { base, .. } = self.body.expr(inner)? {
+                                if self.promotable_index_base(inner, base, &mut ctx)? {
+                                    found.push(inner);
+                                }
                             }
                         }
                     }
@@ -205,10 +205,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             while let Expr::Paren(p) = self.body.expr(inner)? {
                                 inner = p;
                             }
-                            if let Expr::Index { base, .. } = self.body.expr(inner)?
-                                && self.promotable_mut_empty_array(base, &mut ctx)?
-                            {
-                                found.push(inner);
+                            if let Expr::Index { base, .. } = self.body.expr(inner)? {
+                                if self.promotable_mut_empty_array(base, &mut ctx)? {
+                                    found.push(inner);
+                                }
                             }
                         }
                     }
@@ -223,9 +223,23 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         {
                             found.push(x);
                         }
-                        _ => {}
+                        None | Some(AdjustKind::Borrow { .. } | AdjustKind::Deref { .. }
+                            | AdjustKind::NeverToAny | AdjustKind::ReifyFnPointer
+                                | AdjustKind::ClosureFnPointer | AdjustKind::UnsafeFnPointer
+                                | AdjustKind::MutToConstPointer | AdjustKind::Unsize
+                                | AdjustKind::UnionInject { .. } | AdjustKind::UnionWiden
+                                | AdjustKind::RecordProject | AdjustKind::UniformityWiden) => {}
                     },
-                    _ => match ctx.first_adjust.get(x.ix()).copied().flatten() {
+                    Expr::Missing | Expr::Lit(..) | Expr::Local(..) | Expr::Path(..) | Expr::Paren(..)
+                    | Expr::Block { .. } | Expr::If { .. } | Expr::Let { .. } | Expr::Match { .. }
+                    | Expr::Loop { .. } | Expr::Break { .. } | Expr::Continue { .. } | Expr::Return { .. }
+                    | Expr::Become { .. } | Expr::Call { .. } | Expr::MethodCall { .. } | Expr::Field { .. }
+                    | Expr::TupleField { .. } | Expr::Unary { .. } | Expr::Binary { .. } | Expr::Assign { .. }
+                    | Expr::AssignOp { .. } | Expr::Cast { .. } | Expr::Tuple { .. } | Expr::Array { .. }
+                    | Expr::Repeat { .. } | Expr::Struct { .. } | Expr::Record { .. } | Expr::Closure { .. }
+                    | Expr::FormatArgs { .. } | Expr::Await(..) | Expr::Do(..) | Expr::Defer(..)
+                    | Expr::AsyncBlock { .. } | Expr::Underscore | Expr::OffsetOf { .. } | Expr::RawRef { .. }
+                    | Expr::OutRef { .. } | Expr::ConstBlock { .. } | Expr::Asm { .. } => match ctx.first_adjust.get(x.ix()).copied().flatten() {
                         Some(AdjustKind::Borrow { mutbl: Mutbl::Not, raw: false, .. }) => {
                             if self.expr_ty.get(x.ix()).is_some() && self.promotable_value(x, &mut ctx)? {
                                 found.push(x);
@@ -245,7 +259,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 }
                             }
                         }
-                        _ => {}
+                        None | Some(AdjustKind::Borrow { raw: true, .. }
+                            | AdjustKind::Deref { overloaded: None | Some(Mutbl::Mut) }
+                            | AdjustKind::NeverToAny | AdjustKind::ReifyFnPointer
+                                | AdjustKind::ClosureFnPointer | AdjustKind::UnsafeFnPointer
+                                | AdjustKind::MutToConstPointer | AdjustKind::Unsize
+                                | AdjustKind::UnionInject { .. } | AdjustKind::UnionWiden
+                                | AdjustKind::RecordProject | AdjustKind::UniformityWiden) => {}
                     },
                 }
             }
@@ -398,7 +418,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             return Ok(false);
                         }
                     }
-                    _ => return Ok(false),
+                    None | Some(Def::Ctor { kind: CtorKind::Braces, .. }
+                        | Def::Static(..) | Def::Adt(..) | Def::Trait(..) | Def::TyParam(..) | Def::Prim(..)
+                        | Def::SelfTy | Def::Alias(..)) => return Ok(false),
                 },
                 Expr::Field { base, .. } | Expr::TupleField { base, .. } => {
                     if ctx.has_deref(base) {
@@ -408,10 +430,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         return Ok(false);
                     };
                     let bt_res = self.ty.resolve(bt)?;
-                    if let TyView::Adt(k, _) = self.view(bt_res)
-                        && self.reads.adt(k)?.is_none_or(|adt| adt.kind == AdtKind::Union)
-                    {
-                        return Ok(false);
+                    if let TyView::Adt(k, _) = self.view(bt_res) {
+                        if self.reads.adt(k)?.is_none_or(|adt| adt.kind == AdtKind::Union) {
+                            return Ok(false);
+                        }
                     }
                     if !self.freeze_without_drop(bt_res, ctx)? {
                         return Ok(false);
@@ -470,10 +492,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 let variant = if adt.kind == AdtKind::Struct {
                                     0u32
                                 } else {
-                                    match ctx.def_of(x) {
-                                        Some(Def::Ctor { adt: ak, variant, .. }) if ak == k => variant,
-                                        _ => return Ok(false),
+                                    let Some(Def::Ctor { adt: ak, variant, .. }) = ctx.def_of(x) else {
+                                        return Ok(false);
+                                    };
+                                    if ak != k {
+                                        return Ok(false);
                                     }
+                                    variant
                                 };
                                 let Some(v) = adt.variants.get(variant as usize) else {
                                     return Ok(false);
@@ -528,7 +553,16 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     }
                     work.extend_from_slice(self.body.expr_list(args)?);
                 }
-                _ => return Ok(false),
+                Expr::Ref { mutbl: Mutbl::Mut, .. } | Expr::Closure { is_async: true, .. }
+                | Expr::Record { base: crate::body::StructBase::Expr(_) | crate::body::StructBase::Defaults, .. }
+                | Expr::Struct { base: crate::body::StructBase::Expr(_) | crate::body::StructBase::Defaults, .. }
+                | Expr::Missing | Expr::Local(..) | Expr::Block { .. } | Expr::If { .. } | Expr::Let { .. }
+                | Expr::Match { .. } | Expr::Loop { .. } | Expr::Break { .. } | Expr::Continue { .. }
+                | Expr::Return { .. } | Expr::Become { .. } | Expr::MethodCall { .. } | Expr::Unary { .. }
+                | Expr::Binary { .. } | Expr::Assign { .. } | Expr::AssignOp { .. } | Expr::Cast { .. }
+                | Expr::Index { .. } | Expr::FormatArgs { .. } | Expr::Await(..) | Expr::Do(..) | Expr::Defer(..)
+                | Expr::AsyncBlock { .. } | Expr::Underscore | Expr::RawRef { .. } | Expr::OutRef { .. }
+                | Expr::Asm { .. } => return Ok(false),
             }
         }
         Ok(true)
@@ -687,10 +721,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     let Some(adt) = self.reads.adt(k)? else {
                         return fail(&mut ctx.freeze_memo, &active, t);
                     };
-                    if let Some(d) = drop_trait
-                        && self.ty.may_hold(Goal::Trait { trait_: d, args: one }, &mut self.reads)?
-                    {
-                        return fail(&mut ctx.freeze_memo, &active, t);
+                    if let Some(d) = drop_trait {
+                        if self.ty.may_hold(Goal::Trait { trait_: d, args: one }, &mut self.reads)? {
+                            return fail(&mut ctx.freeze_memo, &active, t);
+                        }
                     }
                     // The Reference, "Unions": "Unions have no notion of an active field ... no
                     // drop glue"; a union's fields are `Copy` or `ManuallyDrop` (an explicit
@@ -710,7 +744,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 }
                 // `&mut T`, parameters, projections, opaques, closures, futures, trait
                 // objects, variables and the error type: not decided here, so not promoted.
-                _ => {
+                TyView::Ref(Mutbl::Mut, _) | TyView::OutRef(..) | TyView::Closure(..)
+                | TyView::ClosureOf { .. } | TyView::CoroutineOf { .. } | TyView::Future(..) | TyView::Param(..)
+                | TyView::Alias { .. } | TyView::Opaque(..) | TyView::Infer(..) | TyView::Error
+                | TyView::ConstValue { .. } | TyView::ConstParam(..) | TyView::ConstInfer(..)
+                | TyView::Dynamic(..) | TyView::ExTrait(..) | TyView::ExProj { .. } | TyView::ExAuto(..)
+                | TyView::Foreign(..) => {
                     ctx.freeze_memo.insert(t, false);
                     for &anc in active.iter() {
                         ctx.freeze_memo.insert(anc, false);

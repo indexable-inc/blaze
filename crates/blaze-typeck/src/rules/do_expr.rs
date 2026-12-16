@@ -178,10 +178,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let mut local_names: Vec<Option<Name>, Alloc<'a>> = Vec::with_capacity_in(pat_count, alloc);
         local_names.resize(pat_count, None);
         for (i, pat) in self.body.pats.iter().enumerate() {
-            if let Pat::Bind { name, .. } = *pat
-                && let Some(slot) = local_names.get_mut(i)
-            {
-                *slot = Some(name);
+            if let Pat::Bind { name, .. } = *pat {
+                local_names[i] = Some(name);
             }
         }
 
@@ -193,9 +191,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             ExprArchetype::Closure,
             ExprArchetype::AsyncBlock,
             |e| -> Result<(), core::convert::Infallible> {
-                match self.body.exprs[e.ix()] {
-                    Expr::Closure { body, .. } | Expr::AsyncBlock { body, .. } => roots.push(body),
-                    _ => {}
+                if let Expr::Closure { body, .. } | Expr::AsyncBlock { body, .. } = self.body.exprs[e.ix()] {
+                    roots.push(body);
                 }
                 Ok(())
             },
@@ -255,12 +252,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     let base_idx = val_marks.len().saturating_sub(count);
                     let base = val_marks.get(base_idx).copied().unwrap_or(val_pool.len());
                     val_marks.truncate(base_idx + 1);
-                    if check_ty
-                        && let Some(&ty) = self.expr_ty.get(expr.ix())
-                        && !self.ty_may_borrow(ty)?
-                    {
-                        val_pool.truncate(base);
-                        continue;
+                    if check_ty {
+                        if let Some(&ty) = self.expr_ty.get(expr.ix()) {
+                            if !self.ty_may_borrow(ty)? {
+                                val_pool.truncate(base);
+                                continue;
+                            }
+                        }
                     }
                     dedup_tail(&mut val_pool, base);
                 }
@@ -340,11 +338,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     }
                     if let Some(p) = self.plain_local(lhs)? {
                         state.retain(|edge| edge.holder != p);
-                        if let Some(&ty) = self.local_ty.get(p.ix())
-                            && self.ty_may_borrow(ty)?
-                        {
-                            for &local in rhs_locals.iter() {
-                                push_edge(&mut state, BorrowEdge { holder: p, local, crossed_do: false });
+                        if let Some(&ty) = self.local_ty.get(p.ix()) {
+                            if self.ty_may_borrow(ty)? {
+                                for &local in rhs_locals.iter() {
+                                    push_edge(&mut state, BorrowEdge { holder: p, local, crossed_do: false });
+                                }
                             }
                         }
                     }
@@ -419,10 +417,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     }
                     let base = val_pool.len();
                     val_marks.push(base);
-                    if let Some(&ty) = self.expr_ty.get(expr.ix())
-                        && self.ty_may_borrow(ty)?
-                    {
-                        val_pool.extend_from_slice(&j.result_locals);
+                    if let Some(&ty) = self.expr_ty.get(expr.ix()) {
+                        if self.ty_may_borrow(ty)? {
+                            val_pool.extend_from_slice(&j.result_locals);
+                        }
                     }
                 }
                 Step::LoopAfter { body, saved_idx, do_count_before, pass } => {
@@ -482,7 +480,6 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn step_eval(
         &mut self,
         e: ExprId,
@@ -809,11 +806,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             push_edge(state, BorrowEdge { holder: p, local, crossed_do: false });
                         }
                     }
-                    if let Some(&ty) = self.local_ty.get(p.ix())
-                        && self.ty_may_borrow(ty)?
-                    {
-                        for &local in init_locals {
-                            push_edge(state, BorrowEdge { holder: p, local, crossed_do: false });
+                    if let Some(&ty) = self.local_ty.get(p.ix()) {
+                        if self.ty_may_borrow(ty)? {
+                            for &local in init_locals {
+                                push_edge(state, BorrowEdge { holder: p, local, crossed_do: false });
+                            }
                         }
                     }
                     if let Some(s) = sub {
@@ -850,10 +847,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// If `e` (peeling parentheses) is a plain local variable `Expr::Local(p)`, returns `Some(p)`.
     fn plain_local(&self, mut e: ExprId) -> Result<Option<PatId>, Stop> {
         for _ in 0..MOST_PEELS {
-            match self.body.expr(e)? {
-                Expr::Paren(inner) => e = inner,
-                Expr::Local(p) => return Ok(Some(p)),
-                _ => return Ok(None),
+            let node = self.body.expr(e)?;
+            if let Expr::Paren(inner) = node {
+                e = inner;
+            } else if let Expr::Local(p) = node {
+                return Ok(Some(p));
+            } else {
+                return Ok(None);
             }
         }
         Ok(None)
@@ -863,18 +863,18 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// any explicit or implicit dereference (since dereferencing leaves the local's stack slot).
     fn place_root_local(&self, mut e: ExprId) -> Result<Option<PatId>, Stop> {
         for _ in 0..MOST_PEELS {
-            match self.body.expr(e)? {
-                Expr::Paren(inner) => e = inner,
-                Expr::Local(p) => return Ok(Some(p)),
-                Expr::Field { base, .. }
-                | Expr::TupleField { base, .. }
-                | Expr::Index { base, .. } => {
-                    if self.has_deref_adjust(base) {
-                        return Ok(None);
-                    }
-                    e = base;
+            let node = self.body.expr(e)?;
+            if let Expr::Paren(inner) = node {
+                e = inner;
+            } else if let Expr::Local(p) = node {
+                return Ok(Some(p));
+            } else if let Expr::Field { base, .. } | Expr::TupleField { base, .. } | Expr::Index { base, .. } = node {
+                if self.has_deref_adjust(base) {
+                    return Ok(None);
                 }
-                _ => return Ok(None),
+                e = base;
+            } else {
+                return Ok(None);
             }
         }
         Ok(None)
@@ -1019,7 +1019,10 @@ fn adt_fields_may_borrow(
             // Note: `PNode::Param` is already checked via the ADT's instantiated `args` in
             // `ty_may_borrow`, so a generic `struct Boxed<T>(T)` instantiated at `u32` is pure!
             PNode::Param(_) => {}
-            _ => return true,
+            PNode::Str | PNode::Ref(..) | PNode::OutRef(_) | PNode::Ptr(..) | PNode::Adt(..)
+            | PNode::Closure { .. } | PNode::Future(..) | PNode::Coroutine { .. } | PNode::Alias { .. }
+            | PNode::Opaque(..) | PNode::Infer | PNode::Error | PNode::Dynamic(_) | PNode::ExTrait(..)
+            | PNode::ExProj { .. } | PNode::ExAuto(_) | PNode::Foreign(_) => return true,
         }
     }
     false

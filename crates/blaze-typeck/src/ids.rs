@@ -362,7 +362,30 @@ impl LangItem {
             LangItem::CallRefFuture => Some((LangItem::AsyncFnMut, "CallRefFuture")),
             LangItem::Discriminant => Some((LangItem::DiscriminantKind, "Discriminant")),
             LangItem::Metadata => Some((LangItem::Pointee, "Metadata")),
-            _ => None,
+            LangItem::Sized | LangItem::Copy | LangItem::Deref | LangItem::DerefMut | LangItem::Add | LangItem::Sub
+            | LangItem::Mul | LangItem::Div | LangItem::Rem | LangItem::BitAnd | LangItem::BitOr | LangItem::BitXor
+            | LangItem::Shl | LangItem::Shr | LangItem::AddAssign | LangItem::SubAssign | LangItem::MulAssign
+            | LangItem::DivAssign | LangItem::RemAssign | LangItem::BitAndAssign | LangItem::BitOrAssign
+            | LangItem::BitXorAssign | LangItem::ShlAssign | LangItem::ShrAssign | LangItem::Neg | LangItem::Not
+            | LangItem::PartialEq | LangItem::PartialOrd | LangItem::Index | LangItem::IndexMut | LangItem::FnOnce
+            | LangItem::FnMut | LangItem::Fn | LangItem::MetaSized | LangItem::PointeeSized | LangItem::Clone
+            | LangItem::Send | LangItem::Sync | LangItem::Unpin | LangItem::Drop | LangItem::Destruct | LangItem::Tuple
+            | LangItem::Unsize | LangItem::CoerceUnsized | LangItem::DispatchFromDyn | LangItem::FnPtrTrait
+            | LangItem::Pointee | LangItem::DynMetadata | LangItem::DiscriminantKind | LangItem::PhantomData
+            | LangItem::OwnedBox | LangItem::CStr | LangItem::ManuallyDrop | LangItem::Future | LangItem::IntoFuture
+            | LangItem::FormatArguments | LangItem::FmtDisplay | LangItem::FmtDebug | LangItem::FmtLowerHex
+            | LangItem::FmtUpperHex | LangItem::FmtOctal | LangItem::FmtBinary | LangItem::FmtLowerExp
+            | LangItem::FmtUpperExp | LangItem::FmtPointer | LangItem::PanicBoundsCheck | LangItem::IntoIterIntoIter
+            | LangItem::IteratorNext | LangItem::OptionSome | LangItem::OptionNone | LangItem::TryTraitBranch
+            | LangItem::TryTraitFromResidual | LangItem::ControlFlowContinue | LangItem::ControlFlowBreak
+            | LangItem::Range | LangItem::RangeFrom | LangItem::RangeTo | LangItem::RangeFull
+            | LangItem::RangeInclusiveNew | LangItem::RangeToInclusive | LangItem::IntoFutureIntoFuture
+            | LangItem::FuturePoll | LangItem::PinNewUnchecked | LangItem::GetContext | LangItem::PollReady
+            | LangItem::PollPending | LangItem::TryTraitFromOutput | LangItem::Freeze | LangItem::AsyncFn
+            | LangItem::AsyncFnMut | LangItem::AsyncFnOnce | LangItem::From | LangItem::Enum | LangItem::UnitEnum
+            | LangItem::TryAsDyn | LangItem::VaList | LangItem::Request | LangItem::GpuUniform
+            | LangItem::GpuSubgroupUniform | LangItem::GpuVarying | LangItem::Soa | LangItem::DropWith
+            | LangItem::Provide | LangItem::MemForget | LangItem::Eq | LangItem::Hash => None,
         }
     }
 }

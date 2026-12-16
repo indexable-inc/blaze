@@ -54,7 +54,14 @@ pub(crate) fn promotion_refusal(t: TyView) -> Option<Promote> {
         TyView::Int(IntTy::I8 | IntTy::I16) | TyView::Bool => Some(Promote::ToCInt),
         TyView::Uint(UintTy::U8 | UintTy::U16) => Some(Promote::ToCUint),
         TyView::FnDef(..) => Some(Promote::ToFnPtr),
-        _ => None,
+        TyView::Char | TyView::Int(..) | TyView::Uint(..) | TyView::Float(..) | TyView::Str | TyView::Never
+        | TyView::Tuple(..) | TyView::Record(..) | TyView::Union(..) | TyView::Ref(..) | TyView::OutRef(..)
+        | TyView::Ptr(..) | TyView::Array(..) | TyView::Slice(..) | TyView::Pat(..) | TyView::Adt(..)
+        | TyView::FnPtr(..) | TyView::Closure(..) | TyView::ClosureOf { .. } | TyView::CoroutineOf { .. }
+        | TyView::Future(..) | TyView::Param(..) | TyView::Alias { .. } | TyView::Opaque(..) | TyView::Infer(..)
+        | TyView::Error | TyView::ConstValue { .. } | TyView::ConstParam(..) | TyView::ConstInfer(..)
+        | TyView::Dynamic(..) | TyView::ExTrait(..) | TyView::ExProj { .. } | TyView::ExAuto(..)
+        | TyView::Foreign(..) => None,
     }
 }
 
@@ -101,7 +108,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let declared = if let Some((k, _)) = self.last_callee(e) {
             match self.reads.fn_sig(k)? {
                 Some(sig) if sig.c_variadic => sig.inputs.len(),
-                _ => return Ok(()),
+                Some(_) | None => return Ok(()),
             }
         } else {
             let Some(ct) = self
@@ -112,10 +119,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 return Ok(());
             };
             let ct = self.try_structurally_resolve(ct)?;
-            match self.view(ct) {
-                TyView::FnPtr(l, h) if h.c_variadic => usize::try_from(self.ty.list_len(l)).ok().unwrap_or(0).saturating_sub(1),
-                _ => return Ok(()),
+            let TyView::FnPtr(l, h) = self.view(ct) else { return Ok(()) };
+            if !h.c_variadic {
+                return Ok(());
             }
+            usize::try_from(self.ty.list_len(l)).ok().unwrap_or(0).saturating_sub(1)
         };
         for &arg in args.iter().skip(declared) {
             let t = self.expr_ty[arg.ix()];

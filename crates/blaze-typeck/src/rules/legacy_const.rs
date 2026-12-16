@@ -83,7 +83,7 @@ impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
         let segs = self.body.segment_list(path.segments)?;
         match segs.last() {
             Some(last) if !last.has_args => {}
-            _ => return Ok(None),
+            Some(_) | None => return Ok(None),
         }
         // The path itself names `k` (not a value whose type derefs to it).
         if !self.defs.iter().any(|(at, def)| matches!(at, At::Expr(y) if *y == callee) && *def == Def::Fn(k)) {
@@ -172,55 +172,55 @@ impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
         while let Expr::Paren(inner) = self.body.expr(x)? {
             x = inner;
         }
-        match self.body.expr(x)? {
-            Expr::Lit(Lit::Int(_)) => {
-                let Some(v) = self.body.call_arg_int(x) else {
-                    return Err(CheckError::Unported("an integer literal passed as a legacy const generic whose value the lowering did not give (BodyView::call_arg_ints)").into());
-                };
-                self.mk(TyView::ConstValue { ty: d, bits: v })
+        let node = self.body.expr(x)?;
+        if let Expr::Lit(Lit::Int(_)) = node {
+            let Some(v) = self.body.call_arg_int(x) else {
+                return Err(CheckError::Unported("an integer literal passed as a legacy const generic whose value the lowering did not give (BodyView::call_arg_ints)").into());
+            };
+            self.mk(TyView::ConstValue { ty: d, bits: v })
+        } else if let Expr::Lit(Lit::Bool(b)) = node {
+            self.mk(TyView::ConstValue { ty: d, bits: u128::from(b) })
+        } else if let Expr::Unary { op: UnOp::Neg, operand } = node {
+            let mut o = operand;
+            while let Expr::Paren(inner) = self.body.expr(o)? {
+                o = inner;
             }
-            Expr::Lit(Lit::Bool(b)) => self.mk(TyView::ConstValue { ty: d, bits: u128::from(b) }),
-            Expr::Unary { op: UnOp::Neg, operand } => {
-                let mut o = operand;
-                while let Expr::Paren(inner) = self.body.expr(o)? {
-                    o = inner;
-                }
-                let (Expr::Lit(Lit::Int(_)), Some(v)) = (self.body.expr(o)?, self.body.call_arg_int(o)) else {
-                    return Err(CheckError::Unported("a negated legacy const generic argument that is no integer literal (an anonymous constant in a body)").into());
-                };
-                let TyView::Int(t) = self.view(d) else {
-                    // `-` of an unsigned (or any non-integer) value was refused where the `-` was
-                    // checked (rules/op.rs `expr_unary`, suite/neg_unsigned.rs).
-                    return Ok(self.common.err);
-                };
-                let Some(bits) = negated_bits(t, v) else {
-                    return Err(CheckError::Unported("a negative `isize` legacy const generic argument (its width is the target's)").into());
-                };
-                self.mk(TyView::ConstValue { ty: d, bits })
+            let (Expr::Lit(Lit::Int(_)), Some(v)) = (self.body.expr(o)?, self.body.call_arg_int(o)) else {
+                return Err(CheckError::Unported("a negated legacy const generic argument that is no integer literal (an anonymous constant in a body)").into());
+            };
+            let TyView::Int(t) = self.view(d) else {
+                // `-` of an unsigned (or any non-integer) value was refused where the `-` was
+                // checked (rules/op.rs `expr_unary`, suite/neg_unsigned.rs).
+                return Ok(self.common.err);
+            };
+            let Some(bits) = negated_bits(t, v) else {
+                return Err(CheckError::Unported("a negative `isize` legacy const generic argument (its width is the target's)").into());
+            };
+            self.mk(TyView::ConstValue { ty: d, bits })
+        } else if let Expr::Path(_) = node {
+            match self.expr_def(x) {
+                Some(Def::TyParam(j)) => self.mk(TyView::ConstParam(j)),
+                Some(Def::Const(item)) if !self.const_args.iter().any(|c| c.0 == At::Expr(x)) => match self.reads.const_value(item)? {
+                    Some(v) => self.mk(TyView::ConstValue { ty: d, bits: u128::from(v) }),
+                    None => Err(CheckError::Unported("a constant passed as a legacy const generic whose value the world does not give").into()),
+                },
+                // A path that did not resolve as a value is reported where it is written.
+                None => Ok(self.common.err),
+                Some(_) => Err(CheckError::Unported("a legacy const generic argument naming a generic constant or no constant (rustc: E0435 or an anonymous constant)").into()),
             }
-            Expr::Path(_) => {
-                match self.expr_def(x) {
-                    Some(Def::TyParam(j)) => self.mk(TyView::ConstParam(j)),
-                    Some(Def::Const(item)) if !self.const_args.iter().any(|c| c.0 == At::Expr(x)) => match self.reads.const_value(item)? {
-                        Some(v) => self.mk(TyView::ConstValue { ty: d, bits: u128::from(v) }),
-                        None => Err(CheckError::Unported("a constant passed as a legacy const generic whose value the world does not give").into()),
-                    },
-                    // A path that did not resolve as a value is reported where it is written.
-                    None => Ok(self.common.err),
-                    Some(_) => Err(CheckError::Unported("a legacy const generic argument naming a generic constant or no constant (rustc: E0435 or an anonymous constant)").into()),
-                }
-            }
-            Expr::Missing => Ok(self.common.err),
+        } else if let Expr::Missing = node {
+            Ok(self.common.err)
+        } else {
             // An anonymous constant (rustc's `lower_legacy_const_generics`: `f(a, 32 - 12)` is
             // `f::<{ 32 - 12 }>(a)`; chacha20's neon `rotate_left!`), valued by the lowering's
             // caller at the parameter's type (`crate::zir` `Types::legacy_term`), keyed by the
             // argument as written. `lower_len` reads any lowered const term: a hole (a gap the
             // caller listed in `const_gaps`) is a fresh const variable. The caller unifies it
             // with the parameter (`bind_legacy_consts`).
-            _ => match self.body.legacy_arg(arg) {
+            match self.body.legacy_arg(arg) {
                 Some(t) => self.lower_len(t, At::Expr(arg)),
                 None => Err(CheckError::Unported("a legacy const generic argument that is no literal, const parameter or constant (an anonymous constant in a body the lowering's caller did not value)").into()),
-            },
+            }
         }
     }
 }

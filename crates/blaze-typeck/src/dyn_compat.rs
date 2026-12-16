@@ -168,11 +168,20 @@ pub(crate) fn member_verdict_planted(m: &MemberFacts, plant: impl Planted<DynPla
     let broken = match f.receiver {
         Receiver::Absent => Some(DynRule::NoReceiver),
         Receiver::Other => Some(DynRule::Receiver),
-        _ if f.own_non_lifetime_params != 0 => Some(DynRule::TypeParams),
-        _ if f.self_outside_receiver => Some(DynRule::SelfOutsideReceiver),
-        _ if f.is_async => Some(DynRule::AsyncFn),
-        _ if f.opaque_return => Some(DynRule::OpaqueReturn),
-        _ => None,
+        Receiver::Value | Receiver::Ref | Receiver::RefMut | Receiver::Box
+        | Receiver::Rc | Receiver::Arc | Receiver::PinOfPointer => {
+            if f.own_non_lifetime_params != 0 {
+                Some(DynRule::TypeParams)
+            } else if f.self_outside_receiver {
+                Some(DynRule::SelfOutsideReceiver)
+            } else if f.is_async {
+                Some(DynRule::AsyncFn)
+            } else if f.opaque_return {
+                Some(DynRule::OpaqueReturn)
+            } else {
+                None
+            }
+        }
     };
     match broken {
         Some(r) => MemberVerdict::Not(r),

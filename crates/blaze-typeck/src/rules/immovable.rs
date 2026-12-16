@@ -639,23 +639,23 @@ impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
         let Some(copy_trait) = cache.copy_trait else {
             return Ok(());
         };
+        let mut anchors = None;
         for &adt_key in cache.checked_copy_adts.iter() {
             let impls = self.reads.impls_of(copy_trait, Shape::Adt(adt_key))?;
             for &imp in impls {
-                if let Some(h) = self.reads.impl_header(imp)?
-                    && matches!(h.polarity, ImplPolarity::Positive)
-                {
-                    // Find an expression referencing `adt_key` to anchor the diagnostic,
-                    // falling back to the body root.
-                    let mut anchor = None;
-                    for ix in 0..self.expr_ty.len() {
-                        let t = self.ty.shallow_resolve(self.expr_ty[ix]);
-                        if matches!(self.view(t), TyView::Adt(k, _) if k == adt_key) {
-                            anchor = Some((ExprId(ix as u32), t));
-                            break;
+                if self.reads.impl_header(imp)?.is_some_and(|h| matches!(h.polarity, ImplPolarity::Positive)) {
+                    // Build once on the diagnostic path, keeping the first expression for each ADT.
+                    let index = anchors.get_or_insert_with(|| {
+                        let mut index = blaze_hash::HashMap::new_in(self.alloc);
+                        for ix in 0..self.expr_ty.len() {
+                            let t = self.ty.shallow_resolve(self.expr_ty[ix]);
+                            if let TyView::Adt(k, _) = self.view(t) {
+                                index.entry(k).or_insert((ExprId(ix as u32), t));
+                            }
                         }
-                    }
-                    if let Some((expr, ty)) = anchor {
+                        index
+                    });
+                    if let Some(&(expr, ty)) = index.get(&adt_key) {
                         self.diag(DiagCode::ImmovableMove, At::Expr(expr), About::found(ty));
                     } else {
                         let root_ty = self.expr_ty.get(self.body.root.ix()).copied().unwrap_or(self.common.unit);
@@ -860,11 +860,10 @@ impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
                     let node = tys.node(ty)?;
                     match node {
                         PNode::Param(ix) => {
-                            if let Some(eid) = env
-                                && let Some(&(start, len)) = env_ranges.get(eid as usize)
-                                && ix < len
-                                && let Some(&entry) = envs.get((start + ix) as usize)
-                            {
+                            let entry = env.and_then(|eid| env_ranges.get(eid as usize))
+                                .filter(|&&(_, len)| ix < len)
+                                .and_then(|&(start, _)| envs.get((start + ix) as usize));
+                            if let Some(&entry) = entry {
                                 match entry {
                                     EnvEntry::Live(t) => work.push(TyWork::Live(t, depth)),
                                     EnvEntry::Portable { owner: powner, tys: ptys, ty: pty, env: penv } => {

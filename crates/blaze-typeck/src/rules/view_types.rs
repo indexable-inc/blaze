@@ -327,14 +327,16 @@ const MUT_DIRECT: u8 = 2;
 fn peel_local_for_field(body: &BodyView<'_>, mut e: ExprId) -> Option<PatId> {
     let mut derefed = false;
     for _ in 0..16 {
-        match body.exprs.get(e.ix()).copied()? {
-            Expr::Paren(inner) => e = inner,
-            Expr::Unary { op: UnOp::Deref, operand } if !derefed => {
-                derefed = true;
-                e = operand;
-            }
-            Expr::Local(pat) => return Some(pat),
-            _ => return None,
+        let node = body.exprs.get(e.ix()).copied()?;
+        if let Expr::Paren(inner) = node {
+            e = inner;
+        } else if let Expr::Unary { op: UnOp::Deref, operand } = node {
+            if derefed { return None; }
+            derefed = true;
+            e = operand;
+        } else {
+            let Expr::Local(pat) = node else { return None };
+            return Some(pat);
         }
     }
     None
@@ -346,17 +348,15 @@ fn peel_local_for_field(body: &BodyView<'_>, mut e: ExprId) -> Option<PatId> {
 fn peel_local_for_arg(body: &BodyView<'_>, mut e: ExprId) -> Option<(PatId, bool)> {
     let mut forced_shared = false;
     for _ in 0..16 {
-        match body.exprs.get(e.ix()).copied()? {
-            Expr::Paren(inner) => e = inner,
-            Expr::Ref { mutbl, operand } => {
-                if mutbl == Mutbl::Not {
-                    forced_shared = true;
-                }
-                e = operand;
-            }
-            Expr::Unary { op: UnOp::Deref, operand } => e = operand,
-            Expr::Local(pat) => return Some((pat, forced_shared)),
-            _ => return None,
+        let node = body.exprs.get(e.ix()).copied()?;
+        if let Expr::Paren(inner) | Expr::Unary { op: UnOp::Deref, operand: inner } = node {
+            e = inner;
+        } else if let Expr::Ref { mutbl, operand } = node {
+            forced_shared |= mutbl == Mutbl::Not;
+            e = operand;
+        } else {
+            let Expr::Local(pat) = node else { return None };
+            return Some((pat, forced_shared));
         }
     }
     None
@@ -364,10 +364,7 @@ fn peel_local_for_arg(body: &BodyView<'_>, mut e: ExprId) -> Option<(PatId, bool
 
 /// Extract a simple binding `PatId` from a parameter pattern (`self`, `x`, `mut x`).
 fn simple_bind_pat(body: &BodyView<'_>, p: PatId) -> Option<PatId> {
-    match body.pats.get(p.ix()).copied()? {
-        Pat::Bind { .. } => Some(p),
-        _ => None,
-    }
+    matches!(body.pats.get(p.ix()), Some(Pat::Bind { .. })).then_some(p)
 }
 
 /// A simple local alias, with the initializer consumed by the reborrow.
@@ -384,28 +381,34 @@ fn adt_field_name<W: World, C: TypeCtx>(
     adt_key: ItemKey,
     field_idx: u16,
 ) -> Result<Name, Stop> {
-    if let Some(adt) = machine.reads.adt(adt_key)?
-        && let Some(v) = adt.variants.first()
-        && let Some(field) = adt.fields.get(v.fields.range()).and_then(|fs| fs.get(field_idx as usize))
-    {
-        return Ok(field.name);
-    }
-    Ok(Name::of_index(u32::from(field_idx)))
+    let field = machine.reads.adt(adt_key)?.and_then(|adt| {
+        let v = adt.variants.first()?;
+        adt.fields.get(v.fields.range())?.get(field_idx as usize).map(|f| f.name)
+    });
+    Ok(field.unwrap_or_else(|| Name::of_index(u32::from(field_idx))))
 }
 
 /// Look up the resolved callee `ItemKey` for a call or method-call expression inside `Machine`.
-fn machine_callee<W: World, C: TypeCtx>(machine: &Machine<'_, '_, '_, '_, W, C>, call: ExprId) -> Option<ItemKey> {
+fn machine_callee<'a, W: World, C: TypeCtx>(
+    machine: &Machine<'_, '_, '_, 'a, W, C>,
+    call: ExprId,
+    defs: &mut Option<HashMap<ExprId, Def, Alloc<'a>>>,
+) -> Option<ItemKey> {
     if let Some((k, _)) = machine.last_callee(call) {
         return Some(k);
     }
-    if let Some(Expr::Call { callee, .. }) = machine.body.exprs.get(call.ix()).copied() {
-        if let Some(&(_, def)) = machine.defs.iter().rev().find(|&&(at, _)| at == At::Expr(callee)) {
-            if let Def::Fn(k) = def {
-                return Some(k);
+    let Expr::Call { callee, .. } = machine.body.exprs.get(call.ix()).copied()? else { return None };
+    let index = defs.get_or_insert_with(|| {
+        let mut index = HashMap::new_in(machine.alloc);
+        for &(at, def) in &machine.defs {
+            if let At::Expr(e) = at {
+                index.insert(e, def);
             }
         }
-    }
-    None
+        index
+    });
+    let Def::Fn(k) = index.get(&callee).copied()? else { return None };
+    Some(k)
 }
 
 impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
@@ -431,17 +434,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             let Some(bind) = simple_bind_pat(&self.body, param_pat) else { continue };
             let pty = self.pat_ty.get(bind.ix()).copied().unwrap_or(self.common.err);
             let resolved = self.try_structurally_resolve(pty)?;
-            let (adt_key, struct_ty) = match self.view(resolved) {
-                TyView::Ref(_, inner) => {
-                    let inner = self.try_structurally_resolve(inner)?;
-                    match self.view(inner) {
-                        TyView::Adt(k, _) => (Some(k), inner),
-                        _ => (None, inner),
-                    }
-                }
-                TyView::Adt(k, _) => (Some(k), resolved),
-                _ => (None, resolved),
+            let struct_ty = if let TyView::Ref(_, inner) = self.view(resolved) {
+                self.try_structurally_resolve(inner)?
+            } else {
+                resolved
             };
+            let adt_key = if let TyView::Adt(k, _) = self.view(struct_ty) { Some(k) } else { None };
             bindings.entry(bind).or_insert((view, adt_key, struct_ty));
         }
 
@@ -449,13 +447,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         // holding whole `&mut S` / `&S` are STILL checked for view narrowing and pairwise
         // overlapping view conflicts (`&S.{a}` + `&S.{mut a}` on the same base place).
         let mut any_view_callee = false;
+        let mut defs = None;
         if bindings.is_empty() {
             for (ix, &node) in self.body.exprs.iter().enumerate() {
-                if matches!(node, Expr::MethodCall { .. } | Expr::Call { .. })
-                    && let Some(k) = machine_callee(self, ExprId(ix as u32))
-                    && let Some(sig) = self.reads.fn_sig(k)?
-                    && !sig.param_views.is_empty()
-                {
+                if !matches!(node, Expr::MethodCall { .. } | Expr::Call { .. }) { continue; }
+                let Some(k) = machine_callee(self, ExprId(ix as u32), &mut defs) else { continue };
+                if self.reads.fn_sig(k)?.is_some_and(|sig| !sig.param_views.is_empty()) {
                     any_view_callee = true;
                     break;
                 }
@@ -499,12 +496,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 if let Some(slot) = flags.get_mut(cur.ix()) {
                     *slot = true;
                 }
-                match body.exprs.get(cur.ix()).copied() {
-                    Some(Expr::Paren(i) | Expr::Ref { operand: i, .. } | Expr::Unary { op: UnOp::Deref, operand: i }) => {
-                        cur = i;
-                    }
-                    _ => break,
-                }
+                let Some(Expr::Paren(i) | Expr::Ref { operand: i, .. } | Expr::Unary { op: UnOp::Deref, operand: i })
+                    = body.exprs.get(cur.ix()).copied() else { break };
+                cur = i;
             }
         };
 
@@ -528,23 +522,22 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         break;
                     }
                     *slot = how;
-                    match node {
-                        Expr::Paren(base)
-                        | Expr::Field { base, .. }
-                        | Expr::TupleField { base, .. }
-                        | Expr::Index { base, .. } => x = base,
-                        Expr::Unary { op: UnOp::Deref, operand } => {
-                            let &op_ty = self
-                                .expr_ty
-                                .get(operand.ix())
-                                .ok_or(Stop::Error(CheckError::Malformed(Malformed::Expr(operand))))?;
-                            let t = self.try_structurally_resolve(op_ty)?;
-                            if matches!(self.view(t), TyView::Ptr(..)) {
-                                how = MUT_THROUGH_RAW;
-                            }
-                            x = operand;
+                    if let Expr::Paren(base) | Expr::Field { base, .. } | Expr::TupleField { base, .. }
+                        | Expr::Index { base, .. } = node
+                    {
+                        x = base;
+                    } else if let Expr::Unary { op: UnOp::Deref, operand } = node {
+                        let &op_ty = self
+                            .expr_ty
+                            .get(operand.ix())
+                            .ok_or(Stop::Error(CheckError::Malformed(Malformed::Expr(operand))))?;
+                        let t = self.try_structurally_resolve(op_ty)?;
+                        if matches!(self.view(t), TyView::Ptr(..)) {
+                            how = MUT_THROUGH_RAW;
                         }
-                        _ => break,
+                        x = operand;
+                    } else {
+                        break;
                     }
                 }
             }
@@ -557,12 +550,18 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 }
             }
 
-            // Pass 1: check every field access `base.f` / `base.0` through a view-bound local.
+            // Pass 1: keep the last projection per expression.
+            let mut field_indices = HashMap::with_capacity_in(self.fields.len(), self.alloc);
+            for &(e, _, index) in &self.fields {
+                field_indices.insert(e, index);
+            }
             for (ix, &node) in self.body.exprs.iter().enumerate() {
-                let (base, field_name) = match node {
-                    Expr::Field { base, name } => (base, Some(name)),
-                    Expr::TupleField { base, index } => (base, Some(Name::of_index(index))),
-                    _ => continue,
+                let (base, field_name) = if let Expr::Field { base, name } = node {
+                    (base, Some(name))
+                } else if let Expr::TupleField { base, index } = node {
+                    (base, Some(Name::of_index(index)))
+                } else {
+                    continue;
                 };
                 let Some(pat) = peel_local_for_field(&self.body, base) else { continue };
                 let Some(&(view, adt_key, struct_ty)) = bindings.get(&pat) else {
@@ -570,9 +569,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 };
                 mark_chain(&self.body, base, &mut consumed_local_use);
                 let e = ExprId(ix as u32);
-                let Some(&(_, _, field_idx)) = self.fields.iter().rev().find(|&&(fe, _, _)| fe == e) else {
-                    continue;
-                };
+                let Some(&field_idx) = field_indices.get(&e) else { continue };
                 let Ok(f16) = u16::try_from(field_idx) else {
                     let name = match field_name {
                         Some(nm) => nm,
@@ -615,12 +612,14 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         // view-typed callee, verifying BOTH narrowing AND pairwise non-conflict on shared bases!
         for (ix, &node) in self.body.exprs.iter().enumerate() {
             let e = ExprId(ix as u32);
-            let (recv_opt, args_list) = match node {
-                Expr::MethodCall { receiver, args, .. } => (Some(receiver), args),
-                Expr::Call { args, .. } => (None, args),
-                _ => continue,
+            let (recv_opt, args_list) = if let Expr::MethodCall { receiver, args, .. } = node {
+                (Some(receiver), args)
+            } else if let Expr::Call { args, .. } = node {
+                (None, args)
+            } else {
+                continue;
             };
-            let callee_key = machine_callee(self, e);
+            let callee_key = machine_callee(self, e, &mut defs);
             let callee_sig = match callee_key {
                 Some(k) => self.reads.fn_sig(k)?,
                 None => None,
@@ -685,34 +684,18 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     } else if want_explicit.is_some() || !want_views.is_empty() {
                         let pty = self.pat_ty.get(pat.ix()).copied().unwrap_or(self.common.err);
                         let resolved = self.try_structurally_resolve(pty)?;
-                        let (rh, ak, sty) = match self.view(resolved) {
-                            TyView::Ref(mutbl, inner) => {
-                                let inner = self.try_structurally_resolve(inner)?;
-                                let ak = match self.view(inner) {
-                                    TyView::Adt(k, _) => Some(k),
-                                    _ => None,
-                                };
-                                let rh = if mutbl == Mutbl::Mut {
-                                    FieldView::WHOLE_MUT
-                                } else {
-                                    FieldView::WHOLE_SHARED
-                                };
-                                (rh, ak, inner)
-                            }
-                            TyView::Adt(k, _) => {
-                                let pat_mut = matches!(
-                                    self.body.pats.get(pat.ix()),
-                                    Some(Pat::Bind { ann, .. }) if ann.mutable
-                                );
-                                let rh = if pat_mut {
-                                    FieldView::WHOLE_MUT
-                                } else {
-                                    FieldView::WHOLE_SHARED
-                                };
-                                (rh, Some(k), resolved)
-                            }
-                            _ => continue,
+                        let resolved_view = self.view(resolved);
+                        let (mutable, ak, sty) = if let TyView::Ref(mutbl, inner) = resolved_view {
+                            let inner = self.try_structurally_resolve(inner)?;
+                            let ak = if let TyView::Adt(k, _) = self.view(inner) { Some(k) } else { None };
+                            (mutbl == Mutbl::Mut, ak, inner)
+                        } else if let TyView::Adt(k, _) = resolved_view {
+                            let mutable = matches!(self.body.pats.get(pat.ix()), Some(Pat::Bind { ann, .. }) if ann.mutable);
+                            (mutable, Some(k), resolved)
+                        } else {
+                            continue;
                         };
+                        let rh = if mutable { FieldView::WHOLE_MUT } else { FieldView::WHOLE_SHARED };
                         (rh, ak, sty, false)
                     } else {
                         continue;
@@ -858,12 +841,10 @@ pub fn infer_private_method_view<'a>(
     }
     let mut lhs_work: Vec<ExprId, Alloc<'a>> = Vec::new_in(alloc);
     for &node in body.exprs {
-        match node {
-            Expr::Ref { mutbl: Mutbl::Mut, operand } | Expr::RawRef { mutbl: Mutbl::Mut, operand } => {
-                roots.push(operand);
-            }
-            Expr::Assign { lhs, .. } | Expr::AssignOp { lhs, .. } => lhs_work.push(lhs),
-            _ => {}
+        if let Expr::Ref { mutbl: Mutbl::Mut, operand } | Expr::RawRef { mutbl: Mutbl::Mut, operand } = node {
+            roots.push(operand);
+        } else if let Expr::Assign { lhs, .. } | Expr::AssignOp { lhs, .. } = node {
+            lhs_work.push(lhs);
         }
     }
     while let Some(l) = lhs_work.pop() {
@@ -888,20 +869,19 @@ pub fn infer_private_method_view<'a>(
                 break;
             }
             *slot = how;
-            match node {
-                Expr::Paren(base)
-                | Expr::Field { base, .. }
-                | Expr::TupleField { base, .. }
-                | Expr::Index { base, .. } => x = base,
-                Expr::Unary { op: UnOp::Deref, operand } => {
-                    if let Some(&pty) = checked.expr_ty.get(operand.ix())
-                        && matches!(checked.types.view().node(pty), Ok(PNode::Ptr(..)))
-                    {
+            if let Expr::Paren(base) | Expr::Field { base, .. } | Expr::TupleField { base, .. }
+                | Expr::Index { base, .. } = node
+            {
+                x = base;
+            } else if let Expr::Unary { op: UnOp::Deref, operand } = node {
+                if let Some(&pty) = checked.expr_ty.get(operand.ix()) {
+                    if matches!(checked.types.view().node(pty), Ok(PNode::Ptr(..))) {
                         how = MUT_THROUGH_RAW;
                     }
-                    x = operand;
                 }
-                _ => break,
+                x = operand;
+            } else {
+                break;
             }
         }
     }
@@ -916,12 +896,9 @@ pub fn infer_private_method_view<'a>(
             if let Some(slot) = flags.get_mut(cur.ix()) {
                 *slot = true;
             }
-            match body.exprs.get(cur.ix()).copied() {
-                Some(Expr::Paren(i) | Expr::Ref { operand: i, .. } | Expr::Unary { op: UnOp::Deref, operand: i }) => {
-                    cur = i;
-                }
-                _ => break,
-            }
+            let Some(Expr::Paren(i) | Expr::Ref { operand: i, .. } | Expr::Unary { op: UnOp::Deref, operand: i })
+                = body.exprs.get(cur.ix()).copied() else { break };
+            cur = i;
         }
     };
 
@@ -949,10 +926,10 @@ pub fn infer_private_method_view<'a>(
         }
         if let Some(Expr::Call { callee, .. }) = body.exprs.get(e.ix()).copied() {
             let (des, defs) = (checked.expr_defs.column::<0>(), checked.expr_defs.column::<1>());
-            if let Ok(idx) = des.binary_search(&callee)
-                && let Def::Fn(k) = defs[idx]
-            {
-                return Some(k);
+            if let Ok(idx) = des.binary_search(&callee) {
+                if let Def::Fn(k) = defs[idx] {
+                    return Some(k);
+                }
             }
         }
         None
@@ -960,10 +937,7 @@ pub fn infer_private_method_view<'a>(
 
     // 1. Direct field reads/writes on `self`.
     for (ix, &node) in body.exprs.iter().enumerate() {
-        let base = match node {
-            Expr::Field { base, .. } | Expr::TupleField { base, .. } => base,
-            _ => continue,
-        };
+        let (Expr::Field { base, .. } | Expr::TupleField { base, .. }) = node else { continue };
         let Some(pat) = peel_local_for_field(body, base) else { continue };
         if !self_pats.contains(&pat) {
             continue;
@@ -989,10 +963,12 @@ pub fn infer_private_method_view<'a>(
     let mut seen_uses: HashSet<(ItemKey, u16), Alloc<'a>> = HashSet::new_in(alloc);
     for (ix, &node) in body.exprs.iter().enumerate() {
         let e = ExprId(ix as u32);
-        let (recv_opt, args_list) = match node {
-            Expr::MethodCall { receiver, args, .. } => (Some(receiver), args),
-            Expr::Call { args, .. } => (None, args),
-            _ => continue,
+        let (recv_opt, args_list) = if let Expr::MethodCall { receiver, args, .. } = node {
+            (Some(receiver), args)
+        } else if let Expr::Call { args, .. } = node {
+            (None, args)
+        } else {
+            continue;
         };
         let args = body.expr_lists.get(args_list.range()).unwrap_or(&[]);
         let mut check_arg = |param_idx: u16, arg_expr: ExprId| {

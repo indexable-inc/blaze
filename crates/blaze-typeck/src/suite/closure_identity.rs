@@ -148,10 +148,8 @@ fn world(with_facts: bool) -> (Fx, Items) {
 }
 
 fn closure_of(c: &crate::Checked<'_>, t: PTy) -> Option<(ItemKey, u32, Vec<PTy>)> {
-    match c.types.view().node(t).ok()? {
-        PNode::Closure { owner, ordinal, args } => Some((owner, ordinal, c.types.view().list(args).ok()?.to_vec())),
-        _ => None,
-    }
+    let PNode::Closure { owner, ordinal, args } = c.types.view().node(t).ok()? else { return None };
+    Some((owner, ordinal, c.types.view().list(args).ok()?.to_vec()))
 }
 
 /// ```text

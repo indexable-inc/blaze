@@ -146,7 +146,16 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         operand = OPERAND_METHOD;
                         f.c = x.0;
                     }
-                    _ => self.diag(
+                    Expr::Missing | Expr::Lit(..) | Expr::Local(..) | Expr::Path(..) | Expr::Paren(..)
+                    | Expr::Block { .. } | Expr::If { .. } | Expr::Let { .. } | Expr::Match { .. }
+                    | Expr::Loop { .. } | Expr::Break { .. } | Expr::Continue { .. } | Expr::Return { .. }
+                    | Expr::Become { .. } | Expr::Field { .. } | Expr::TupleField { .. } | Expr::Unary { .. }
+                    | Expr::Binary { .. } | Expr::Assign { .. } | Expr::AssignOp { .. } | Expr::Ref { .. }
+                    | Expr::Cast { .. } | Expr::Tuple { .. } | Expr::Array { .. } | Expr::Repeat { .. }
+                    | Expr::Struct { .. } | Expr::Record { .. } | Expr::Index { .. } | Expr::Closure { .. }
+                    | Expr::FormatArgs { .. } | Expr::Await(..) | Expr::Do(..) | Expr::Defer(..)
+                    | Expr::AsyncBlock { .. } | Expr::Underscore | Expr::OffsetOf { .. } | Expr::RawRef { .. }
+                    | Expr::OutRef { .. } | Expr::ConstBlock { .. } | Expr::Asm { .. } => self.diag(
                         DiagCode::BecomeNotACall,
                         At::Expr(value),
                         About::Rule { rule: "rfc3407.operand-is-a-call", says: "`become` requires a function call." },
@@ -184,7 +193,15 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         let (inputs, output) = self.fn_ptr_sig(l)?;
                         Some((inputs, output, h.abi))
                     }
-                    _ => {
+                    TyView::Bool | TyView::Char | TyView::Int(..) | TyView::Uint(..) | TyView::Float(..)
+                    | TyView::Str | TyView::Never | TyView::Tuple(..) | TyView::Record(..) | TyView::Union(..)
+                    | TyView::Ref(..) | TyView::OutRef(..) | TyView::Ptr(..) | TyView::Array(..)
+                    | TyView::Slice(..) | TyView::Pat(..) | TyView::Adt(..) | TyView::Closure(..)
+                    | TyView::ClosureOf { .. } | TyView::CoroutineOf { .. } | TyView::Future(..)
+                    | TyView::Param(..) | TyView::Alias { .. } | TyView::Opaque(..) | TyView::Infer(..)
+                    | TyView::Error | TyView::ConstValue { .. } | TyView::ConstParam(..) | TyView::ConstInfer(..)
+                    | TyView::Dynamic(..) | TyView::ExTrait(..) | TyView::ExProj { .. } | TyView::ExAuto(..)
+                    | TyView::Foreign(..) => {
                         self.diag(DiagCode::BecomeCallee, At::Expr(c), About::found(t));
                         None
                     }

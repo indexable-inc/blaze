@@ -83,17 +83,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             let x = body.expr(e)?;
             let ctx = in_const || matches!(x, Expr::ConstBlock { .. });
             if ctx {
-                match x {
-                    Expr::Call { callee, .. } => {
-                        if ctor_exprs.binary_search(&callee).is_ok() {
-                            // Tuple struct and tuple variant constructors are always const.
-                        } else if let Ok(i) = callees.binary_search_by_key(&e, |c| c.0)
-                            && let Some(&(_, k, _)) = callees.get(i)
-                        {
-                            self.check_const_callee(e, k)?;
-                        } else if let Some(ty) = self.expr_ty.get(callee.ix()).copied()
-                            && self.is_non_const_indirect_callee(ty)?
-                        {
+                if let Expr::Call { callee, .. } = x {
+                    if ctor_exprs.binary_search(&callee).is_ok() {
+                        // Tuple struct and tuple variant constructors are always const.
+                    } else if let Ok(i) = callees.binary_search_by_key(&e, |c| c.0) {
+                        self.check_const_callee(e, callees[i].1)?;
+                    } else if let Some(ty) = self.expr_ty.get(callee.ix()).copied() {
+                        if self.is_non_const_indirect_callee(ty)? {
                             self.diag(
                                 DiagCode::NonConstCall,
                                 At::Expr(e),
@@ -101,44 +97,31 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             );
                         }
                     }
-                    Expr::MethodCall { .. } => {
-                        if let Ok(i) = callees.binary_search_by_key(&e, |c| c.0)
-                            && let Some(&(_, k, _)) = callees.get(i)
-                        {
+                } else if matches!(x, Expr::MethodCall { .. } | Expr::Binary { .. } | Expr::Unary { .. } | Expr::AssignOp { .. }) {
+                    if let Ok(i) = callees.binary_search_by_key(&e, |c| c.0) {
+                        let (_, k, args) = callees[i];
+                        if matches!(x, Expr::MethodCall { .. }) || !self.operator_settled_builtin(e, args)? {
                             self.check_const_callee(e, k)?;
                         }
                     }
-                    Expr::Binary { .. } | Expr::Unary { .. } | Expr::AssignOp { .. } => {
-                        if let Ok(i) = callees.binary_search_by_key(&e, |c| c.0)
-                            && let Some(&(_, k, args)) = callees.get(i)
-                            && !self.operator_settled_builtin(e, args)?
-                        {
-                            self.check_const_callee(e, k)?;
-                        }
-                    }
-                    _ => {}
                 }
             }
 
             // Push child expressions in reverse order so diagnostics emit in source order.
-            match x {
-                // Defining a closure or async block inside a const context does not execute its
-                // body at compile time; only nested `const { ... }` re-enters const context.
-                Expr::Closure { body: inner, .. } | Expr::AsyncBlock { body: inner, .. } => {
-                    stack.push((inner, false));
+            // Defining a closure or async block does not execute its body at compile time.
+            // Only nested `const { ... }` re-enters const context.
+            if let Expr::Closure { body: inner, .. } | Expr::AsyncBlock { body: inner, .. } = x {
+                stack.push((inner, false));
+            } else if let Expr::Repeat { elem, count, .. } = x {
+                if let Some(c) = count {
+                    stack.push((c, true));
                 }
-                Expr::Repeat { elem, count, .. } => {
-                    if let Some(c) = count {
-                        stack.push((c, true));
-                    }
-                    stack.push((elem, ctx));
-                }
-                _ => {
-                    kids.clear();
-                    body.children(x, &mut kids)?;
-                    for &k in kids.iter().rev() {
-                        stack.push((k, ctx));
-                    }
+                stack.push((elem, ctx));
+            } else {
+                kids.clear();
+                body.children(x, &mut kids)?;
+                for &k in kids.iter().rev() {
+                    stack.push((k, ctx));
                 }
             }
         }
@@ -173,10 +156,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// peeling references with an explicit bound (rule 18).
     fn is_non_const_indirect_callee(&mut self, mut ty: Ty) -> Result<bool, Stop> {
         for _ in 0..MOST_PEELS {
-            match self.view(ty) {
-                TyView::FnPtr(..) | TyView::Closure(..) | TyView::ClosureOf { .. } => return Ok(true),
-                TyView::Ref(_, inner) | TyView::OutRef(inner) => ty = inner,
-                _ => return Ok(false),
+            let view = self.view(ty);
+            if let TyView::Ref(_, inner) | TyView::OutRef(inner) = view {
+                ty = inner;
+            } else {
+                return Ok(matches!(view, TyView::FnPtr(..) | TyView::Closure(..) | TyView::ClosureOf { .. }));
             }
         }
         Err(CheckError::Limit(Limit::Table).into())

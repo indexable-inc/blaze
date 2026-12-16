@@ -189,7 +189,7 @@ fn draw_case(tape: &Tape) -> Case {
     body.stmt_lists.extend_from_slice(&stmt_ids);
     let tail = match last {
         Some(p) if tape.coin("tail is the last let") => Some(body.expr(Expr::Local(p))),
-        _ => Some(body.expr(Expr::Lit(Lit::Int(None)))),
+        Some(_) | None => Some(body.expr(Expr::Lit(Lit::Int(None)))),
     };
     let root = body.expr(Expr::Block {
         stmts: List { start, len: stmt_ids.len() as u32 },
@@ -224,7 +224,7 @@ fn draw_expr(
                 at = at.and_then(|i| {
                     structs[i as usize].fields.iter().find(|(n, _)| *n == field_name(j)).and_then(|(_, t)| match *t {
                         FieldTy::Struct(k) => Some(k),
-                        _ => None,
+                        FieldTy::I32 | FieldTy::U8 | FieldTy::Bool => None,
                     })
                 });
             }
@@ -413,7 +413,7 @@ fn restarts_property(tape: &Tape, hints_mode: Hints) -> Result<(), Broke> {
     };
     match o {
         Outcome::Done(c) if c == full => {}
-        _ => return Err(Broke::Oracle(String::from("the logged run's outcome differs from the unlogged one"))),
+        Outcome::Done(_) | Outcome::Need(_) => return Err(Broke::Oracle(String::from("the logged run's outcome differs from the unlogged one"))),
     }
     if log.asks.iter().any(|a| a.missing) {
         return Err(Broke::Oracle(String::from("a full world's log has a missing ask")));

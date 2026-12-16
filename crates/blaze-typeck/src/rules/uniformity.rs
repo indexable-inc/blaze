@@ -455,7 +455,11 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
                     u = u.join(self.uniformity.expr_uniformity(b));
                 }
             }
-            _ => {}
+            Expr::Block { tail: None, .. } | Expr::ConstBlock { tail: None, .. }
+            | Expr::Let { .. } | Expr::Loop { .. } | Expr::Break { .. } | Expr::Continue { .. }
+            | Expr::Return { .. } | Expr::Become { .. } | Expr::Closure { .. } | Expr::FormatArgs { .. }
+            | Expr::Await(..) | Expr::Do(..) | Expr::Defer(..) | Expr::AsyncBlock { .. }
+            | Expr::OutRef { .. } | Expr::Asm { .. } => {}
         }
         // Any expression evaluated inside divergent control flow is at least as divergent as its
         // enclosing branch unless explicitly wrapped as `Uniform<T>`.

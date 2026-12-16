@@ -42,6 +42,111 @@ pub enum Region {
     Late { binder: u32, var: u32 },
 }
 
+/// Translate a column's absolute pre-order binder numbers to de Bruijn distances.
+/// The clause itself reserves number zero. An impl header starts numbering at zero.
+/// Siblings share the counter but only the current path can bind a region.
+pub(crate) struct BinderPath<'a> {
+    next: u32,
+    open: Vec<u32, blaze_own::Alloc<'a>>,
+}
+
+impl<'a> BinderPath<'a> {
+    pub(crate) fn new(next: u32, alloc: blaze_own::Alloc<'a>) -> Self {
+        Self { next, open: Vec::new_in(alloc) }
+    }
+
+    /// Called once per fn pointer or trait object, including those without slots.
+    pub(crate) fn enter(&mut self, depth: u32) {
+        self.open.truncate(depth as usize);
+        self.open.push(self.next);
+        // The column walk is bounded by MOST_REGION_STEPS.
+        self.next += 1;
+    }
+
+    pub(crate) fn distance(&self, depth: u32, binder: u32) -> Option<u32> {
+        let active = self.open.get(..depth as usize)?;
+        let Ok(index) = active.binary_search(&binder) else { return None };
+        Some(depth - 1 - index as u32)
+    }
+}
+
+/// One checked split for the solver and instance selection. Child zero
+/// of a trait reference repeats Self, so count its binders only once.
+pub(crate) struct HeaderRegions<'a> {
+    pub(crate) arity: &'a dyn Arity,
+    self_col: crate::region_facts::ColView<'a>,
+    trait_col: Option<crate::region_facts::ColView<'a>>,
+}
+
+impl<'a> HeaderRegions<'a> {
+    pub(crate) fn read(h: &crate::world::ImplHeader<'a>) -> Result<Option<Self>, CheckError> {
+        let Some(hr) = h.regions else { return Ok(None) };
+        let Some((self_col, trait_col)) = hr.impl_header() else { return Ok(None) };
+        let rest = h.trait_args.list().len;
+        let valid = match trait_col {
+            None => rest == 0,
+            Some(col) => rest.checked_add(1) == Some(col.children()) && col.child(0) == Some(self_col.as_slice()),
+        };
+        if self_col.ty() != h.self_ty || !valid {
+            return Err(CheckError::Malformed(Malformed::RegionColumn {
+                root: h.self_ty, why: crate::error::RegionColumnWhy::Unbalanced,
+            }));
+        }
+        if self_col.is_empty() && !trait_col.is_some_and(|col| !col.is_empty()) {
+            return Ok(None);
+        }
+        Ok(Some(Self { arity: hr.arity(), self_col, trait_col }))
+    }
+
+    /// A default argument equal to Self copies Self's slots verbatim.
+    /// A second written binder would have fresh absolute binder numbers.
+    pub(crate) fn repeats_self(&self, i: u32, p: PTy) -> Result<bool, CheckError> {
+        Ok(i != 0 && p == self.self_col.ty() && self.slots(i)? == self.self_col.as_slice()
+            && self.self_col.as_slice().iter().any(|r| matches!(r, Region::Late { .. })))
+    }
+
+    pub(crate) fn slots(&self, i: u32) -> Result<&'a [Region], CheckError> {
+        if i == 0 {
+            return Ok(self.self_col.as_slice());
+        }
+        self.trait_col.and_then(|c| c.child(i)).ok_or(CheckError::Malformed(Malformed::RegionColumn {
+            root: self.self_col.ty(), why: crate::error::RegionColumnWhy::Unbalanced,
+        }))
+    }
+}
+
+/// Both instance selection and solver import consume the same clause column.
+/// Check its root, own slots and child split before interpreting any lifetimes.
+pub(crate) fn clause_shape(
+    types: PTys<'_>,
+    clause: crate::world::PClause,
+    col: crate::region_facts::ColView<'_>,
+    arity: &dyn Arity,
+) -> Result<Option<(ItemKey, List, Option<(Name, PTy)>)>, CheckError> {
+    use crate::error::RegionColumnWhy;
+    use crate::world::PClause;
+    let malformed = |why| CheckError::Malformed(Malformed::RegionColumn { root: col.ty(), why });
+    let unbalanced = || malformed(RegionColumnWhy::Unbalanced);
+    let (trait_, args, projection, root) = match clause {
+        PClause::Trait { trait_, args } => (trait_, args, None, PNode::ExTrait(trait_, args)),
+        PClause::Projection { trait_, args, name, term } => {
+            (trait_, args, Some((name, term)), PNode::ExProj { trait_, args, name, term })
+        }
+        PClause::TypeOutlives { .. } => return Ok(None),
+        PClause::RegionOutlives { .. } | PClause::RowLacks { .. }
+        | PClause::Const { .. } | PClause::ForFields { .. } => return Err(unbalanced()),
+    };
+    let own = region_arity(col.ty(), root, arity).map_err(|n| malformed(RegionColumnWhy::NotKnown(n)))?;
+    let children = args.len.checked_add(u32::from(projection.is_some()));
+    if types.get(col.ty()) != Some(&root)
+        || usize::try_from(own) != Ok(col.own().len())
+        || children != Some(col.children())
+    {
+        return Err(unbalanced());
+    }
+    Ok(Some((trait_, args, projection)))
+}
+
 /// An answer of [`Arity`]: a count, or a typed "not known".
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Count {

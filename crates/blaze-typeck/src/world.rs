@@ -2106,37 +2106,76 @@ impl Tabled for FnSig<'_> {
     }
 }
 
+// Portable nodes omit lifetimes. Read keys and full answer hashes must
+// distinguish the same regions as the solver, including binder identity.
+fn hash_region_slots(slots: &[Region], h: &mut StableHasher) {
+    h.u64(slots.len() as u64);
+    for &r in slots {
+        match r {
+            Region::Static => h.tag(1),
+            Region::Param(index) => {
+                h.tag(2);
+                h.u32(index);
+            }
+            Region::Late { binder, var } => {
+                h.tag(3);
+                h.u32(binder);
+                h.u32(var);
+            }
+        }
+    }
+}
+
 fn hash_pred_regions(regions: Option<&dyn crate::region_facts::HeadRegionRead>, h: &mut StableHasher) {
     let Some(hr) = regions else { return };
     let n = hr.clause_count();
-    let mut any = false;
-    for i in 0..n {
-        if let Some((_, binders, col)) = hr.clause(i)
-            && (binders > 0 || col.as_slice().contains(&Region::Static))
-        {
-            any = true;
-            break;
-        }
+    if n == 0 {
+        return;
     }
-    if any {
-        h.tag(1);
-        for i in 0..n {
-            if let Some((nth, binders, col)) = hr.clause(i)
-                && (binders > 0 || col.as_slice().contains(&Region::Static))
-            {
+    h.tag(1);
+    h.u64(n as u64);
+    for i in 0..n {
+        match hr.clause(i) {
+            None => h.tag(0),
+            Some((nth, binders, col)) => {
+                h.tag(1);
                 h.u32(nth);
                 h.u32(binders);
-                for &r in col.as_slice() {
-                    match r {
-                        Region::Static => h.tag(1),
-                        Region::Late { binder: 0, var } if binders > 0 => {
-                            h.tag(2);
-                            h.u32(var);
-                        }
-                        Region::Param(_) | Region::Late { .. } => h.tag(0),
-                    }
-                }
+                hash_region_slots(col.as_slice(), h);
             }
+        }
+    }
+}
+
+fn hash_impl_regions(regions: Option<&dyn crate::region_facts::HeadRegionRead>, h: &mut StableHasher) {
+    let Some((self_col, trait_col)) = regions.and_then(|hr| hr.impl_header()) else { return };
+    h.tag(1);
+    hash_region_slots(self_col.as_slice(), h);
+    h.tag(u8::from(trait_col.is_some()));
+    if let Some(col) = trait_col {
+        hash_region_slots(col.as_slice(), h);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn region_hash_tracks_slot_and_binder_identity() {
+    let digest = |r| {
+        let mut h = StableHasher::new("typeck-region-slots");
+        hash_region_slots(&[r], &mut h);
+        h.finish()
+    };
+    let cases = [
+        Region::Static,
+        Region::Param(0),
+        Region::Param(1),
+        Region::Late { binder: 0, var: 0 },
+        Region::Late { binder: 1, var: 0 },
+        Region::Late { binder: 0, var: 1 },
+    ];
+    for (i, &a) in cases.iter().enumerate() {
+        for &b in &cases[..i] {
+            assert_ne!(digest(a), digest(b));
         }
     }
 }
@@ -2187,24 +2226,7 @@ impl Tabled for ImplHeader<'_> {
             ImplPolarity::Negative => 1,
             ImplPolarity::Reservation => 2,
         });
-        if let Some(hr) = self.regions
-            && let Some((self_col, trait_col)) = hr.impl_header()
-        {
-            let has_static = self_col.as_slice().contains(&Region::Static)
-                || trait_col.is_some_and(|c| c.as_slice().contains(&Region::Static));
-            if has_static {
-                h.tag(1);
-                for &r in self_col.as_slice() {
-                    h.tag(u8::from(r == Region::Static));
-                }
-                if let Some(tc) = trait_col {
-                    h.tag(2);
-                    for &r in tc.as_slice() {
-                        h.tag(u8::from(r == Region::Static));
-                    }
-                }
-            }
-        }
+        hash_impl_regions(self.regions, h);
     }
 }
 
@@ -3135,39 +3157,7 @@ impl ContentHash for Predicates<'_> {
     fn hash_into(&self, h: &mut StableHasher) {
         self.clauses.hash_into(h);
         self.types.hash_into(h);
-        if let Some(hr) = self.regions {
-            let n = hr.clause_count();
-            let mut any = false;
-            for i in 0..n {
-                if let Some((_, binders, col)) = hr.clause(i)
-                    && (binders > 0 || col.as_slice().contains(&Region::Static))
-                {
-                    any = true;
-                    break;
-                }
-            }
-            if any {
-                h.tag(1);
-                for i in 0..n {
-                    if let Some((nth, binders, col)) = hr.clause(i)
-                        && (binders > 0 || col.as_slice().contains(&Region::Static))
-                    {
-                        h.u32(nth);
-                        h.u32(binders);
-                        for &r in col.as_slice() {
-                            match r {
-                                Region::Static => h.tag(1),
-                                Region::Late { binder: 0, var } if binders > 0 => {
-                                    h.tag(2);
-                                    h.u32(var);
-                                }
-                                Region::Param(_) | Region::Late { .. } => h.tag(0),
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        hash_pred_regions(self.regions, h);
     }
 }
 
@@ -3262,24 +3252,7 @@ impl ContentHash for ImplHeader<'_> {
             ImplPolarity::Negative => 1,
             ImplPolarity::Reservation => 2,
         });
-        if let Some(hr) = self.regions
-            && let Some((self_col, trait_col)) = hr.impl_header()
-        {
-            let has_static = self_col.as_slice().contains(&Region::Static)
-                || trait_col.is_some_and(|c| c.as_slice().contains(&Region::Static));
-            if has_static {
-                h.tag(1);
-                for &r in self_col.as_slice() {
-                    h.tag(u8::from(r == Region::Static));
-                }
-                if let Some(tc) = trait_col {
-                    h.tag(2);
-                    for &r in tc.as_slice() {
-                        h.tag(u8::from(r == Region::Static));
-                    }
-                }
-            }
-        }
+        hash_impl_regions(self.regions, h);
     }
 }
 

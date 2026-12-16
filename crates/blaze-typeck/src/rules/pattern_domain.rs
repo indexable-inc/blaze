@@ -769,7 +769,7 @@ fn parse_semver_pat(src: &str) -> Result<SemPat, DomainSyntaxError> {
                         let hi = a.hi.min(b.hi);
                         if lo <= hi { Some(SemIv { lo, hi }) } else { None }
                     }
-                    _ => None,
+                    (None, _) | (Some(_), None) => None,
                 };
             }
             if let Some(iv) = acc {
