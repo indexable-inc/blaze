@@ -38,6 +38,7 @@ use core::{
     any::type_name,
     cell::Cell,
     marker::PhantomData,
+    mem::DropGuard,
     ptr::{self, NonNull},
 };
 
@@ -155,12 +156,14 @@ unsafe fn share<A>(block: *mut Block<A>) {
 
 /// A fresh block of `words` with `count` bits set and one reference, in a clone of `alloc`.
 fn new_block<A: AllocatorClone>(alloc: &A, words: [u64; WORDS], count: u32) -> Result<*mut Block<A>, AllocFailure> {
+    // Clone before allocating so a panicking clone cannot strand an unowned block.
+    let alloc = alloc.clone();
     let layout = Layout::new::<Block<A>>();
     let block = alloc.allocate(layout).map_err(|_| refused(type_name::<Block<A>>(), layout))?;
     let block = block.cast::<Block<A>>().as_ptr();
     // SAFETY: the block is fresh, of `Block<A>`'s layout.
     unsafe {
-        block.write(Block { refs: Cell::new(1), count, next: ptr::null_mut(), alloc: alloc.clone(), words });
+        block.write(Block { refs: Cell::new(1), count, next: ptr::null_mut(), alloc, words });
     }
     Ok(block)
 }
@@ -197,15 +200,22 @@ impl<A: AllocatorClone> Spares<A> {
         }
         block
     }
-}
 
-impl<A: AllocatorClone> Drop for Spares<A> {
-    fn drop(&mut self) {
+    fn drain(&mut self) {
         while !self.head.is_null() {
             let block = self.take();
             // SAFETY: a spare block is live with one reference, the list's, given up here.
             unsafe { release(block) };
         }
+    }
+}
+
+impl<A: AllocatorClone> Drop for Spares<A> {
+    fn drop(&mut self) {
+        // take() detaches each spare first. Finish the list if an allocator drops badly.
+        let mut guard = DropGuard::new(self, |rest| rest.drain());
+        guard.drain();
+        let _ = DropGuard::dismiss(guard);
     }
 }
 
@@ -295,10 +305,9 @@ impl<I: Id, A: AllocatorClone> ChunkedBitSet<I, A> {
             return Ok(block);
         }
         let copy = new_block(self.chunks.allocator(), words, count)?;
-        // SAFETY: this chunk word gives up its reference to the shared block (`refs > 1`, so it
-        // stays live for the others).
-        unsafe { release(block) };
         self.chunks[k] = copy;
+        // SAFETY: this chunk word has given up its reference to the live block.
+        unsafe { release(block) };
         Ok(copy)
     }
 
@@ -333,9 +342,9 @@ impl<I: Id, A: AllocatorClone> ChunkedBitSet<I, A> {
                     (*block).count
                 };
                 if blaze_int::idx(count) == bits {
+                    self.chunks[k] = ones();
                     // SAFETY: the chunk word gives up its block for the ones word.
                     unsafe { release(block) };
-                    self.chunks[k] = ones();
                 }
                 Ok(true)
             }
@@ -384,9 +393,9 @@ impl<I: Id, A: AllocatorClone> ChunkedBitSet<I, A> {
                     (*block).count
                 };
                 if count == 0 {
+                    self.chunks[k] = ptr::null_mut();
                     // SAFETY: the chunk word gives up its block for the zeros word.
                     unsafe { release(block) };
-                    self.chunks[k] = ptr::null_mut();
                 }
                 Ok(true)
             }
@@ -405,11 +414,11 @@ impl<I: Id, A: AllocatorClone> ChunkedBitSet<I, A> {
     /// Sets every chunk to `word`, giving up every block.
     fn fill(&mut self, word: *mut Block<A>) {
         for slot in self.chunks.iter_mut() {
-            if let Chunk::Mixed(block) = chunk(*slot) {
+            // Detach before releasing. The block's allocator can panic in Drop.
+            if let Chunk::Mixed(block) = chunk(core::mem::replace(slot, word)) {
                 // SAFETY: the chunk word gives up its live block.
                 unsafe { release(block) };
             }
-            *slot = word;
         }
     }
 
@@ -450,16 +459,17 @@ impl<I: Id, A: AllocatorClone> ChunkedBitSet<I, A> {
     pub fn iter(&self) -> impl Iterator<Item = I> + '_ {
         self.chunks.iter().enumerate().flat_map(move |(k, &word)| {
             let base = k * CHUNK_BITS;
-            let (range, words): (core::ops::Range<usize>, Option<&[u64; WORDS]>) = match chunk(word) {
+            let (range, mixed) = match chunk(word) {
                 Chunk::Zeros => (0..0, None),
                 Chunk::Ones => (base..base + self.bits(k), None),
-                // SAFETY: a mixed chunk word points at a live block, kept live by `&self`.
-                Chunk::Mixed(block) => (0..0, Some(unsafe { &(*block).words })),
+                Chunk::Mixed(block) => (0..0, Some(block)),
             };
             let ones = range.map(|at| I::from_u32(at.truncate_to::<u32>()));
-            let mixed = words.into_iter().flat_map(move |words| {
-                words.iter().enumerate().flat_map(move |(w, &bits)| {
-                    let mut left = bits;
+            let mixed = mixed.into_iter().flat_map(move |block| {
+                (0..WORDS).flat_map(move |w| {
+                    // SAFETY: &self keeps this block live. Copy each word before yielding
+                    // so even the shared-write test plant cannot invalidate a borrowed word.
+                    let mut left = unsafe { (*block).words[w] };
                     core::iter::from_fn(move || {
                         if left == 0 {
                             return None;
@@ -524,7 +534,7 @@ impl<I: Id, A: AllocatorClone> ChunkedBitSet<I, A> {
             need += usize::from(match (chunk(s), chunk(o)) {
                 (Chunk::Ones, Chunk::Mixed(_)) => op == Op::Subtract,
                 (Chunk::Mixed(a), Chunk::Mixed(b)) => a != b && ChunkedBitSet::<I, A>::shared(a),
-                _ => false,
+                (Chunk::Zeros, _) | (Chunk::Ones | Chunk::Mixed(_), Chunk::Zeros | Chunk::Ones) => false,
             });
         }
         let mut spares = Spares::try_new(self.chunks.allocator(), need)?;
@@ -603,11 +613,11 @@ impl<I: Id, A: AllocatorClone> ChunkedBitSet<I, A> {
                 }
             };
             if next != s {
+                self.chunks[k] = next;
                 if let Chunk::Mixed(block) = chunk(s) {
                     // SAFETY: the chunk word gives up its live block for `next`.
                     unsafe { release(block) };
                 }
-                self.chunks[k] = next;
                 changed = true;
             }
         }
@@ -616,15 +626,17 @@ impl<I: Id, A: AllocatorClone> ChunkedBitSet<I, A> {
 
     /// A copy in a clone of the allocator, its mixed chunks shared; refused with nothing made.
     pub fn try_clone(&self) -> Result<ChunkedBitSet<I, A>, AllocFailure> {
-        let mut chunks = Vec::try_with_capacity_in(self.chunks.len(), self.chunks.allocator().clone())?;
+        let chunks = Vec::try_with_capacity_in(self.chunks.len(), self.chunks.allocator().clone())?;
+        // Own the prefix immediately so a reference count overflow unwinds earlier shares.
+        let mut copy = ChunkedBitSet { chunks, domain: self.domain, _id: PhantomData };
         for &word in self.chunks.iter() {
             if let Chunk::Mixed(block) = chunk(word) {
                 // SAFETY: `block` is live; the copy's chunk word takes a reference.
                 unsafe { share(block) };
             }
-            chunks.push(word);
+            copy.chunks.push(word);
         }
-        Ok(ChunkedBitSet { chunks, domain: self.domain, _id: PhantomData })
+        Ok(copy)
     }
 }
 
@@ -644,7 +656,9 @@ impl<I: Id, A: AllocatorClone> PartialEq for ChunkedBitSet<I, A> {
                 (Chunk::Zeros, Chunk::Zeros) | (Chunk::Ones, Chunk::Ones) => true,
                 // SAFETY: mixed chunk words point at live blocks.
                 (Chunk::Mixed(a), Chunk::Mixed(b)) => a == b || unsafe { (*a).words == (*b).words },
-                _ => false,
+                (Chunk::Zeros, Chunk::Ones | Chunk::Mixed(_))
+                | (Chunk::Ones, Chunk::Zeros | Chunk::Mixed(_))
+                | (Chunk::Mixed(_), Chunk::Zeros | Chunk::Ones) => false,
             })
     }
 }
@@ -653,6 +667,9 @@ impl<I: Id, A: AllocatorClone> Eq for ChunkedBitSet<I, A> {}
 
 impl<I: Id, A: AllocatorClone> Drop for ChunkedBitSet<I, A> {
     fn drop(&mut self) {
-        self.clear();
+        // A released slot is already empty. Finish the remaining slots on unwind.
+        let mut guard = DropGuard::new(self, |rest| rest.clear());
+        guard.clear();
+        let _ = DropGuard::dismiss(guard);
     }
 }

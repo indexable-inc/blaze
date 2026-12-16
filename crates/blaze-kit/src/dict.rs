@@ -106,7 +106,10 @@ impl<C: Id, K: Hash + Eq, A: Allocator + Clone> Dict<C, K, A> {
 
     /// The code of `value`, when it was pushed.
     pub fn code_of(&self, value: &K) -> Option<C> {
-        self.find(hash32(value), value).ok().map(|slot| C::from_u32((self.slots[slot] & 0xffff_ffff).truncate_to::<u32>()))
+        match self.find(hash32(value), value) {
+            Ok(slot) => Some(C::from_u32((self.slots[slot] & 0xffff_ffff).truncate_to::<u32>())),
+            Err(_) => None,
+        }
     }
 
     /// The slot holding `value` (`Ok`), or the empty slot it would go in (`Err`); with no
@@ -166,13 +169,13 @@ impl<C: Id, K: Hash + Eq, A: Allocator + Clone> Dict<C, K, A> {
         let len = self.values.len();
         let raw = match len.narrow::<u32>() {
             Ok(raw) if raw < MOST => raw,
-            _ => return Err(Refused { value, why: overflow(type_name::<Self>(), len, 1) }),
+            Ok(_) | Err(_) => return Err(Refused { value, why: overflow(type_name::<Self>(), len, 1) }),
         };
         if let Err(why) = self.values.try_reserve(1) {
             return Err(Refused { value, why });
         }
         // Grow past a load of 3/4.
-        if (len + 1) * 4 > self.slots.len() * 3 {
+        if len >= self.slots.len() / 4 * 3 {
             let slots = (self.slots.len() * 2).max(MIN_SLOTS);
             match self.try_rehash(slots) {
                 Ok(table) => self.slots = table,
@@ -184,11 +187,11 @@ impl<C: Id, K: Hash + Eq, A: Allocator + Clone> Dict<C, K, A> {
             Ok(_) => unreachable!("the value was not in the table"),
         };
         let raw = if plant::on(Plant::DictReusesCode) && raw > 0 { raw - 1 } else { raw };
+        let code = C::from_u32(raw);
         self.slots[at] = (u64::from(hash) << 32) | u64::from(raw);
         if blaze_int::idx(raw) == len {
             self.values.push(value);
         }
-        let code = C::from_u32(raw);
         self.codes.push(code);
         Ok(code)
     }
@@ -196,6 +199,7 @@ impl<C: Id, K: Hash + Eq, A: Allocator + Clone> Dict<C, K, A> {
     /// Pushes a row of the value `key` names, made by `own` only when it is new: a text
     /// column's `&str` against `String` values, with nothing made for a row already seen. `K`'s
     /// hash and equality are `Q`'s (what `Borrow` promises). Refused with nothing changed.
+    /// Panics before publishing a code if `own` returns a different key.
     pub fn try_push_by<Q: Hash + Eq + ?Sized>(
         &mut self,
         key: &Q,
@@ -214,21 +218,22 @@ impl<C: Id, K: Hash + Eq, A: Allocator + Clone> Dict<C, K, A> {
         let len = self.values.len();
         let raw = match len.narrow::<u32>() {
             Ok(raw) if raw < MOST => raw,
-            _ => return Err(overflow(type_name::<Self>(), len, 1)),
+            Ok(_) | Err(_) => return Err(overflow(type_name::<Self>(), len, 1)),
         };
         self.values.try_reserve(1)?;
-        if (len + 1) * 4 > self.slots.len() * 3 {
+        if len >= self.slots.len() / 4 * 3 {
             let slots = (self.slots.len() * 2).max(MIN_SLOTS);
             self.slots = self.try_rehash(slots)?;
         }
         let value = own(key)?;
+        assert!(<K as core::borrow::Borrow<Q>>::borrow(&value) == key, "blaze_kit: Dict::try_push_by constructed a different key");
+        let code = C::from_u32(raw);
         let at = match self.find(hash, key) {
             Err(at) => at,
             Ok(_) => unreachable!("the value was not in the table"),
         };
         self.slots[at] = (u64::from(hash) << 32) | u64::from(raw);
         self.values.push(value);
-        let code = C::from_u32(raw);
         self.codes.push(code);
         Ok(code)
     }
@@ -243,8 +248,9 @@ impl<C: Id, K: Hash + Eq, A: Allocator + Clone> Dict<C, K, A> {
 
     /// Empties the dictionary, keeping its room.
     pub fn clear(&mut self) {
-        self.values.clear();
         self.codes.clear();
         self.slots.iter_mut().for_each(|slot| *slot = EMPTY);
+        // Even a panicking destructor must not leave a slot pointing into cleared storage.
+        self.values.clear();
     }
 }

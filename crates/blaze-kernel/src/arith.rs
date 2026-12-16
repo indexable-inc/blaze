@@ -22,6 +22,11 @@ pub const MAX_ARITH_VARS: usize = 32;
 /// Maximum difference constraints `x - y <= c` tracked in one [`ArithOracle`].
 pub const MAX_ARITH_EDGES: usize = 64;
 
+/// Strict intersection of half-open byte spans, including zero-length frames.
+pub(crate) fn spans_overlap(a_lo: i128, a_hi: i128, b_lo: i128, b_hi: i128) -> bool {
+    a_lo.max(b_lo) < a_hi.min(b_hi)
+}
+
 /// Closed exact `i128` interval `[lo, hi]`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Interval {
@@ -191,7 +196,7 @@ impl ArithOracle {
         let a_hi = a_end.hi;
         let b_lo = b_base.lo;
         let b_hi = b_end.hi;
-        if a_hi > b_lo && b_hi > a_lo && a_lo != a_hi && b_lo != b_hi {
+        if spans_overlap(a_lo, a_hi, b_lo, b_hi) {
             return Err(ArithError::NotProvable);
         }
         let claim = ArithClaim::DisjointByteRanges { a_lo, a_hi, b_lo, b_hi };

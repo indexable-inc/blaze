@@ -88,12 +88,29 @@ impl Tests {
         let mut out = FileTests { test: vec![false; lines.len()], ..FileTests::default() };
         // The byte where line `at` starts.
         let mut start = 0;
+        let mut cursor = 0;
+        let bytes = text.as_bytes();
         for (at, line) in lines.iter().enumerate() {
             let trimmed = line.trim_start();
+            // A marker inside a multiline literal or comment is data, not an attribute.
+            while cursor < start {
+                cursor = match bytes[cursor] {
+                    b'/' if bytes.get(cursor + 1) == Some(&b'/') => text[cursor..].find('\n').map_or(bytes.len(), |n| cursor + n),
+                    b'/' if bytes.get(cursor + 1) == Some(&b'*') => comment_end(bytes, cursor),
+                    b'"' => string_end(bytes, cursor + 1),
+                    b'\'' => quote_end(text, cursor),
+                    b'_' | b'a'..=b'z' | b'A'..=b'Z' => word_end(text, cursor),
+                    _ => cursor + 1,
+                };
+            }
+            if cursor > start {
+                start += line.len() + 1;
+                continue;
+            }
             if trimmed.starts_with("#![cfg(") && trimmed.contains("test") && self.inner_cfg_test.is_match(line) {
                 out.whole = true;
             }
-            if trimmed.starts_with("#[") && trimmed.contains("test") {
+            if !out.test[at] && trimmed.starts_with("#[") && trimmed.contains("test") {
                 let found = if trimmed.starts_with("#[cfg(") { self.cfg_test.find(line) } else { None }
                     .or_else(|| self.test_fn.as_ref().and_then(|re| re.find(line)));
                 if let Some(found) = found {
@@ -110,9 +127,10 @@ impl Tests {
             if (trimmed.starts_with("mod") || trimmed.starts_with("pub") || trimmed.starts_with("#["))
                 && trimmed.contains("mod")
                 && trimmed.contains(';')
-                && let Some(found) = self.module.captures(line)
             {
-                out.mods.push((found[1].to_owned(), out.test[at]));
+                if let Some(found) = self.module.captures(line) {
+                    out.mods.push((found[1].to_owned(), out.test[at]));
+                }
             }
             start += line.len() + 1;
         }
@@ -185,13 +203,7 @@ pub fn walk_with<T>(
         // `apps/Cargo.toml`): a directory under crates/ neither workspace holds (its own
         // workspace, or a parked crate) is not built and not counted.
         CrateScope::Members => {
-            let manifest = root.join("Cargo.toml");
-            let Ok(text) = std::fs::read_to_string(&manifest) else { fail(script, &format!("{} could not be read", manifest.display())) };
-            let apps_manifest = root.join(APPS_MANIFEST);
-            let apps = apps_manifest.is_file().then(|| {
-                crate::read_text(&apps_manifest).unwrap_or_else(|| fail(script, "apps/Cargo.toml could not be read"))
-            });
-            let members = Workspaces::of(&text, apps.as_deref());
+            let members = Workspaces::load(script, root);
             rust_files(root).into_iter().filter(|parts| parts.len() < 2 || members.holds_file(parts)).collect()
         }
         CrateScope::AllDirs => rust_files(root),
@@ -226,7 +238,10 @@ pub fn walk_with<T>(
         let mut sites = Vec::new();
         if !is_skipped {
             scan(&file, &mut |line, what| {
-                if !found.test.get(line - 1).copied().unwrap_or(false) {
+                let Some(is_test) = line.checked_sub(1).and_then(|index| found.test.get(index)) else {
+                    fail(script, &format!("{path}: scanner emitted an invalid line number {line}"))
+                };
+                if !*is_test {
                     sites.push((line, what));
                 }
             });
@@ -333,7 +348,7 @@ pub fn close_of(text: &str, open: usize) -> Option<usize> {
 pub fn comment_end(bytes: &[u8], from: usize) -> usize {
     let mut depth: usize = 0;
     let mut at = from;
-    while at + 1 < bytes.len() {
+    while at < bytes.len().saturating_sub(1) {
         match (bytes[at], bytes[at + 1]) {
             (b'/', b'*') => {
                 depth += 1;
@@ -368,6 +383,9 @@ pub fn string_end(bytes: &[u8], from: usize) -> usize {
 /// The byte after the character literal at the `'` at `at`, or after the `'` alone when it opens
 /// a lifetime or a label.
 pub fn quote_end(text: &str, at: usize) -> usize {
+    if text.as_bytes().get(at) != Some(&b'\'') {
+        return text.len();
+    }
     let rest = &text[at + 1..];
     if rest.starts_with('\\') {
         // An escape (`'\n'`, `'\''`, `'\u{7f}'`): closed by the next quote after the escaped one.
@@ -375,7 +393,7 @@ pub fn quote_end(text: &str, at: usize) -> usize {
     }
     match rest.chars().next() {
         Some(c) if rest[c.len_utf8()..].starts_with('\'') => at + 1 + c.len_utf8() + 1,
-        _ => at + 1,
+        Some(_) | None => at + 1,
     }
 }
 
@@ -389,11 +407,15 @@ pub fn ident_len(bytes: &[u8]) -> usize {
 /// that its word is no keyword).
 pub fn word_end(text: &str, at: usize) -> usize {
     let bytes = text.as_bytes();
+    if !text.is_char_boundary(at) {
+        return text.len();
+    }
     let end = at + ident_len(&bytes[at..]);
-    match (&text[at..end], bytes.get(end).copied()) {
-        ("r" | "br" | "cr", Some(b'#' | b'"')) => raw_end(bytes, end),
-        ("b" | "c", Some(b'"')) => string_end(bytes, end + 1),
-        ("b", Some(b'\'')) => quote_end(text, end),
+    let Some(&next) = bytes.get(end) else { return end };
+    match (&text[at..end], next) {
+        ("r" | "br" | "cr", b'#' | b'"') => raw_end(bytes, end),
+        ("b" | "c", b'"') => string_end(bytes, end + 1),
+        ("b", b'\'') => quote_end(text, end),
         _ => end,
     }
 }
@@ -401,14 +423,15 @@ pub fn word_end(text: &str, at: usize) -> usize {
 /// The byte after the raw string whose `#`s or `"` start at `from`; for a raw identifier
 /// (`r#as`), the byte after its identifier.
 pub fn raw_end(bytes: &[u8], from: usize) -> usize {
-    let hashes = bytes[from..].iter().take_while(|b| **b == b'#').count();
+    let Some(rest) = bytes.get(from..) else { return bytes.len() };
+    let hashes = rest.iter().take_while(|b| **b == b'#').count();
     let open = from + hashes;
     if bytes.get(open) != Some(&b'"') {
         return open + ident_len(&bytes[open..]);
     }
     let mut at = open + 1;
     while at < bytes.len() {
-        if bytes[at] == b'"' && bytes[at + 1..].iter().take(hashes).filter(|b| **b == b'#').count() == hashes {
+        if bytes[at] == b'"' && bytes[at + 1..].iter().take_while(|b| **b == b'#').take(hashes).count() == hashes {
             return at + 1 + hashes;
         }
         at += 1;
@@ -454,7 +477,7 @@ pub fn glob_matches(pattern: &str, dir: &str) -> bool {
                 }
             }
             (None, None) => return true,
-            _ => return false,
+            (None, Some(_)) | (Some(_), None) => return false,
         }
     }
 }
@@ -480,69 +503,35 @@ impl Members {
     /// `apps/Cargo.toml`), normalizing every path relative to the checkout root.
     pub fn of_in(ws_dir: &str, manifest: &str) -> Members {
         let mut out = Members::default();
-        // Which array the lines are in: none, `members` (true) or `exclude`; only under `[workspace]`.
-        let (mut in_workspace, mut array): (bool, Option<bool>) = (false, None);
-        for line in manifest.split('\n') {
-            let code = line.split('#').next().unwrap_or("").trim();
-            if code.starts_with('[') && array.is_none() {
-                in_workspace = code == "[workspace]";
-                continue;
-            }
-            if !in_workspace {
-                continue;
-            }
-            let rest = match array {
-                Some(_) => code,
-                None => match code.split_once('=') {
-                    Some((key, value)) if matches!(key.trim(), "members" | "exclude") => {
-                        array = Some(key.trim() == "members");
-                        value.trim()
-                    }
-                    _ => continue,
-                },
-            };
-            let Some(members) = array else { continue };
-            for (at, quoted) in rest.split('"').enumerate() {
-                if at % 2 == 1 {
-                    if quoted.starts_with('/') {
-                        continue;
-                    }
-                    let mut norm = ws_dir.trim_matches('/').to_owned();
-                    let mut escaped = false;
-                    for part in quoted.split('/') {
-                        match part {
-                            "" | "." => {}
-                            ".." => {
-                                if norm.is_empty() {
-                                    escaped = true;
-                                    break;
-                                }
-                                match norm.rfind('/') {
-                                    Some(slash) => norm.truncate(slash),
-                                    None => norm.clear(),
-                                }
-                            }
-                            other => {
-                                if !norm.is_empty() {
-                                    norm.push('/');
-                                }
-                                norm.push_str(other);
+        let table = crate::toml::parse(manifest)
+            .unwrap_or_else(|e| fail("ratchet", &format!("{ws_dir}/Cargo.toml: {}", e.display(manifest))));
+        let Some(workspace) = table.get("workspace") else { return out };
+        for key in ["members", "exclude"] {
+            let Some(array) = workspace.get(key) else { continue };
+            let paths = array.as_list().unwrap_or_else(|| fail("ratchet", &format!("workspace.{key} must be an array")));
+            'path: for value in paths {
+                let quoted = value.as_str().unwrap_or_else(|| fail("ratchet", &format!("workspace.{key} requires string paths")));
+                if quoted.starts_with('/') {
+                    continue;
+                }
+                let mut parts: Vec<&str> = ws_dir.split('/').filter(|s| !s.is_empty()).collect();
+                for part in quoted.split('/') {
+                    match part {
+                        "" | "." => {}
+                        ".." => {
+                            if parts.pop().is_none() {
+                                continue 'path;
                             }
                         }
-                    }
-                    if escaped {
-                        continue;
-                    }
-                    match members {
-                        true => out.globs.push(norm),
-                        false => {
-                            out.exclude.insert(norm);
-                        }
+                        other => parts.push(other),
                     }
                 }
-            }
-            if rest.contains(']') {
-                array = None;
+                let norm = parts.join("/");
+                if key == "members" {
+                    out.globs.push(norm);
+                } else {
+                    out.exclude.insert(norm);
+                }
             }
         }
         out
@@ -612,10 +601,12 @@ impl Members {
                         };
                         for entry in entries {
                             let entry = entry?;
-                            if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                            if !entry.file_type()?.is_dir() {
                                 continue;
                             }
-                            let name = entry.file_name().to_string_lossy().into_owned();
+                            let name = entry.file_name().into_string().map_err(|s| {
+                                std::io::Error::new(std::io::ErrorKind::InvalidData, format!("non-UTF-8 filename {s:?}"))
+                            })?;
                             if name.starts_with('.') && !seg.starts_with('.') {
                                 continue;
                             }
@@ -663,9 +654,11 @@ impl Workspaces {
             fail(script, &format!("{} could not be read", manifest.display()))
         };
         let apps_manifest = root.join(APPS_MANIFEST);
-        let apps = apps_manifest.is_file().then(|| {
-            crate::read_text(&apps_manifest).unwrap_or_else(|| fail(script, "apps/Cargo.toml could not be read"))
-        });
+        let apps = match std::fs::read_to_string(&apps_manifest) {
+            Ok(text) => Some(text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => fail(script, &format!("{}: {e}", apps_manifest.display())),
+        };
         Workspaces::of(&text, apps.as_deref())
     }
 
@@ -695,15 +688,25 @@ pub fn rust_files(root: &Path) -> Vec<Vec<String>> {
     // Bounded: each directory is listed once, and links to directories are not followed.
     while let Some(dir) = todo.pop() {
         let full: PathBuf = dir.iter().fold(root.to_path_buf(), |path, part| path.join(part));
-        let Ok(listed) = std::fs::read_dir(&full) else { continue };
-        for entry in listed.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
+        let error = |e: std::io::Error| format!("{}: {e}", full.display());
+        let metadata = std::fs::symlink_metadata(&full).unwrap_or_else(|e| fail("ratchet", &error(e)));
+        if !metadata.is_dir() {
+            fail("ratchet", &format!("{} is not a directory", full.display()));
+        }
+        let listed = std::fs::read_dir(&full).unwrap_or_else(|e| fail("ratchet", &error(e)));
+        for entry in listed {
+            let entry = entry.unwrap_or_else(|e| fail("ratchet", &error(e)));
+            let name = entry.file_name().into_string()
+                .unwrap_or_else(|s| fail("ratchet", &format!("{}: non-UTF-8 filename {s:?}", full.display())));
             let mut parts = dir.clone();
             parts.push(name.clone());
-            let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
-            if is_dir && name != "target" {
+            let kind = entry.file_type().unwrap_or_else(|e| fail("ratchet", &error(e)));
+            if kind.is_dir() && name != "target" {
                 todo.push(parts);
-            } else if !is_dir && name.ends_with(".rs") {
+            } else if !kind.is_dir() && name.ends_with(".rs") {
+                if !kind.is_file() {
+                    fail("ratchet", &format!("{} is not a regular source file", entry.path().display()));
+                }
                 out.push(parts);
             }
         }
@@ -740,20 +743,14 @@ pub fn package_name_of_manifest(text: &str) -> Option<String> {
         if !in_package {
             continue;
         }
-        if let Some((key, val)) = code.split_once('=')
-            && key.trim() == "name"
-        {
+        let Some((key, val)) = code.split_once('=') else { continue };
+        if key.trim() == "name" {
             let val = val.trim();
-            if let Some(quoted) = val.strip_prefix('"').and_then(|s| s.split('"').next())
-                && !quoted.is_empty()
-            {
-                return Some(quoted.to_owned());
+            let quote = val.chars().next()?;
+            if matches!(quote, '"' | '\'') {
+                return val.strip_prefix(quote)?.strip_suffix(quote).filter(|s| !s.is_empty()).map(str::to_owned);
             }
-            if let Some(quoted) = val.strip_prefix('\'').and_then(|s| s.split('\'').next())
-                && !quoted.is_empty()
-            {
-                return Some(quoted.to_owned());
-            }
+            return None;
         }
     }
     None
@@ -928,12 +925,8 @@ pub fn since_of(diff: &str) -> Result<Since, BaseError> {
         if path.starts_with('"') { Err(BaseError::Quoted { text: path.to_owned() }) } else { Ok(path.to_owned()) }
     };
     // The lines of the hunk being read, which are text, never a header (`+++ x` is a line `++ x`).
-    let mut skip: usize = 0;
-    for line in diff.split('\n') {
-        if skip > 0 {
-            skip -= 1;
-            continue;
-        }
+    let mut lines = diff.lines();
+    while let Some(line) = lines.next() {
         if line.starts_with("diff --git ") {
             from = None;
             file = None;
@@ -950,37 +943,63 @@ pub fn since_of(diff: &str) -> Result<Since, BaseError> {
         }
         if let Some(path) = line.strip_prefix("+++ ") {
             // `/dev/null` for a file deleted: no line of it is in the tree.
+            let path = path.strip_suffix('\t').unwrap_or(path);
             file = match path.strip_prefix("b/") {
                 Some(path) => Some(bare(path)?),
-                None => None,
+                None if path == "/dev/null" => None,
+                None => return Err(BaseError::Quoted { text: path.to_owned() }),
             };
             continue;
         }
         let Some(hunk) = line.strip_prefix("@@ ") else { continue };
-        let range = |sign: char| -> Option<(usize, usize)> {
-            let it = hunk.split(' ').find_map(|it| it.strip_prefix(sign))?;
+        let bad = || BaseError::Hunk { text: line.to_owned() };
+        let mut fields = hunk.split_whitespace();
+        let mut range = |sign: char| -> Option<(usize, usize)> {
+            let it = fields.next()?.strip_prefix(sign)?;
             let (from, len) = it.split_once(',').unwrap_or((it, "1"));
             Some((from.parse().ok()?, len.parse().ok()?))
         };
-        let (Some((_, removed)), Some((at, len))) = (range('-'), range('+')) else {
-            return Err(BaseError::Hunk { text: line.to_owned() });
-        };
-        skip = removed + len;
+        let (old_at, mut removed) = range('-').ok_or_else(bad)?;
+        let (at, len) = range('+').ok_or_else(bad)?;
+        if fields.next() != Some("@@") || (removed > 0 && old_at == 0) || (len > 0 && at == 0) {
+            return Err(bad());
+        }
+        old_at.checked_add(removed).ok_or_else(bad)?;
+        let end = at.checked_add(len).ok_or_else(bad)?;
+        // Validate the body before allocating anything based on declared counts.
+        let mut added = len;
+        while removed > 0 || added > 0 {
+            let body = lines.next().ok_or_else(bad)?;
+            match body.as_bytes().first() {
+                Some(b'-') => removed = removed.checked_sub(1).ok_or_else(bad)?,
+                Some(b'+') => added = added.checked_sub(1).ok_or_else(bad)?,
+                Some(b'\\') => {}
+                Some(_) | None => return Err(bad()),
+            }
+        }
         if let Some(path) = &file {
-            out.added.entry(path.clone()).or_default().extend(at..at + len);
+            out.added.entry(path.clone()).or_default().extend(at..end);
         }
     }
     Ok(out)
+}
+
+// Pass only a resolved commit to Git subcommands, never an option or revision range.
+fn commit_id(root: &Path, base: &str) -> Result<String, BaseError> {
+    let spec = format!("{base}^{{commit}}");
+    let id = git(root, &["rev-parse", "--verify", "--end-of-options", &spec])
+        .map_err(|why| BaseError::NoCommit { base: base.to_owned(), why })?;
+    Ok(id.trim().to_owned())
 }
 
 /// [`Since`] the commit `base`, for the files under crates/ (git's rename limit lifted, so a
 /// crate split into many files is still read as renames). Break rewrites so a file
 /// moved over an existing re-export is eligible for the same similarity check.
 pub fn since(root: &Path, base: &str) -> Result<Since, BaseError> {
-    let root_arg = root.to_string_lossy();
-    let dir = root_arg.as_ref();
+    let id = commit_id(root, base)?;
     let diff = git(root, &[
-        "-C", dir, "diff", "--no-color", "--no-ext-diff", "--break-rewrites", "--find-renames", "-l0", "--unified=0", base, "--", "crates",
+        "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/",
+        "--break-rewrites", "--find-renames", "-l0", "--unified=0", "--inter-hunk-context=0", &id, "--", "crates",
     ])
         .map_err(|why| BaseError::Git { base: base.to_owned(), what: "diff the tree", why })?;
     since_of(&diff)
@@ -1031,7 +1050,35 @@ pub struct Moves<const N: usize> {
     pub files: Vec<MovedCount<N>>,
 }
 
+#[derive(Clone, Copy, Default)]
+struct Transfer {
+    incoming: usize,
+    outgoing: usize,
+}
+
+impl Transfer {
+    fn allowed(self, then: usize) -> Option<usize> {
+        then.checked_add(self.incoming)?.checked_sub(self.outgoing)
+    }
+}
+
 impl<const N: usize> Moves<N> {
+    // Bulk comparisons visit each file once, including when every move crosses a different crate.
+    fn transfers(&self) -> BTreeMap<&str, [Transfer; N]> {
+        let mut totals = BTreeMap::new();
+        for it in &self.files {
+            let incoming = totals.entry(it.moved.to_crate.as_str()).or_insert([Transfer::default(); N]);
+            for (slot, count) in incoming.iter_mut().zip(it.then) {
+                slot.incoming = slot.incoming.checked_add(count).expect("incoming site count overflow");
+            }
+            let outgoing = totals.entry(it.moved.from_crate.as_str()).or_insert([Transfer::default(); N]);
+            for (slot, count) in outgoing.iter_mut().zip(it.then) {
+                slot.outgoing = slot.outgoing.checked_add(count).expect("outgoing site count overflow");
+            }
+        }
+        totals
+    }
+
     /// No file moved (no base given, or none crossed a crate).
     pub fn none() -> Moves<N> {
         Moves { files: Vec::new() }
@@ -1055,12 +1102,14 @@ impl<const N: usize> Moves<N> {
 
     /// What the files moved into `krate` held in `column` at the base.
     pub fn into(&self, krate: &str, column: usize) -> usize {
-        self.files.iter().filter(|it| it.moved.to_crate == krate).map(|it| it.then[column]).sum()
+        self.files.iter().filter(|it| it.moved.to_crate == krate).map(|it| it.then[column])
+            .try_fold(0usize, usize::checked_add).expect("moved site count overflow")
     }
 
     /// What the files moved out of `krate` held in `column` at the base.
     pub fn out_of(&self, krate: &str, column: usize) -> usize {
-        self.files.iter().filter(|it| it.moved.from_crate == krate).map(|it| it.then[column]).sum()
+        self.files.iter().filter(|it| it.moved.from_crate == krate).map(|it| it.then[column])
+            .try_fold(0usize, usize::checked_add).expect("moved site count overflow")
     }
 
     /// Every crate a move left or reached.
@@ -1073,14 +1122,19 @@ impl<const N: usize> Moves<N> {
     /// moves in hold (the moved sites were not counted in it at the base: test code then, or a
     /// crate not counted), which no row satisfies.
     pub fn allowed(&self, krate: &str, column: usize, then: usize) -> Option<usize> {
-        (then + self.into(krate, column)).checked_sub(self.out_of(krate, column))
+        Transfer { incoming: self.into(krate, column), outgoing: self.out_of(krate, column) }.allowed(then)
     }
 
     /// The refusal of the row of `krate` (`now` in `column`, named `name` for a list of more
     /// than one column) over what its base's row `then` and the moves allow, or none: a line of
     /// `list`, the rule `rule` named.
     pub fn rise(&self, list: &str, krate: &str, column: usize, name: Option<&str>, now: usize, then: usize, rule: &str) -> Option<String> {
-        let allowed = self.allowed(krate, column, then);
+        let transfer = Transfer { incoming: self.into(krate, column), outgoing: self.out_of(krate, column) };
+        Self::rise_with(transfer, list, krate, name, now, then, rule)
+    }
+
+    fn rise_with(transfer: Transfer, list: &str, krate: &str, name: Option<&str>, now: usize, then: usize, rule: &str) -> Option<String> {
+        let allowed = transfer.allowed(then);
         if allowed.is_some_and(|most| now <= most) {
             return None;
         }
@@ -1088,12 +1142,13 @@ impl<const N: usize> Moves<N> {
             Some(name) => format!("the row `{krate}`'s `{name}`"),
             None => format!("the row `{krate}`"),
         };
-        let (into, out) = (self.into(krate, column), self.out_of(krate, column));
+        let Transfer { incoming: into, outgoing: out } = transfer;
         let moved = match allowed {
-            _ if into == 0 && out == 0 => String::new(),
+            Some(_) if into == 0 && out == 0 => String::new(),
             Some(most) => format!(
                 ", {into} moved in and {out} moved out with whole files between crates (as each stood at the base), so it may be {most}"
             ),
+            None if then.checked_add(into).is_none() => format!(", and adding {into} incoming sites overflows the base count"),
             None => format!(
                 ", and files moved out of it held {out} at the base, more than its {then} and the {into} moved in: their sites were \
                  not counted in it there (test code then, or a crate not counted)"
@@ -1131,12 +1186,13 @@ impl<const N: usize> Moves<N> {
     /// of its row in `rows` and what the base's row in `base_rows` and the moves allow it, so
     /// the write keeps the lower of that and its count.
     pub fn raise_rows(&self, rows: &mut BTreeMap<String, [usize; N]>, base_rows: &BTreeMap<String, [usize; N]>) {
+        let transfers = self.transfers();
         let into: BTreeSet<&str> = self.files.iter().map(|it| it.moved.to_crate.as_str()).collect();
         for krate in into {
             let then = base_rows.get(krate).copied().unwrap_or([0; N]);
             let row = rows.entry(krate.to_owned()).or_insert([0; N]);
             for (column, slot) in row.iter_mut().enumerate() {
-                if let Some(most) = self.allowed(krate, column, then[column]) {
+                if let Some(most) = transfers[krate][column].allowed(then[column]) {
                     *slot = (*slot).max(most);
                 }
             }
@@ -1148,32 +1204,52 @@ impl<const N: usize> Moves<N> {
 /// The base's tree as files, for a ratchet to count it: `crates/`, the root manifest and
 /// `tools/` of the commit, from `git archive`, in a temporary directory removed when this is.
 pub struct BaseTree {
-    dir: crate::TempDir,
+    dir: PathBuf,
+}
+
+impl Drop for BaseTree {
+    fn drop(&mut self) {
+        if let Err(e) = std::fs::remove_dir_all(&self.dir) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                eprintln!("ratchet: cannot remove {}: {e}", self.dir.display());
+            }
+        }
+    }
 }
 
 impl BaseTree {
+    fn new() -> std::io::Result<Self> {
+        let parent = std::fs::canonicalize(blaze_core::temp::base())?;
+        let dir = parent.join(crate::engine::unique("blaze-ratchet-base-"));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        // Only successful, exclusive creation grants permission to remove the directory.
+        builder.create(&dir)?;
+        Ok(Self { dir })
+    }
+
     /// The base's checkout root.
     pub fn root(&self) -> PathBuf {
-        self.dir.path().join("tree")
+        self.dir.join("tree")
     }
 }
 
 /// [`BaseTree`] of the commit `base` of the checkout at `root`.
 pub fn base_tree(root: &Path, base: &str) -> Result<BaseTree, BaseError> {
     let failed = |what: &'static str| move |why: String| BaseError::Git { base: base.to_owned(), what, why };
-    let dir = crate::TempDir::new("blaze-ratchet-base-").map_err(|e| failed("make a directory for its tree")(e.to_string()))?;
-    let tar = dir.path().join("base.tar");
-    let tar_arg = tar.to_string_lossy().into_owned();
-    let root_arg = root.to_string_lossy();
-    let has_apps = !git(root, &["-C", root_arg.as_ref(), "ls-tree", "--name-only", base, "--", APPS_MANIFEST])
+    let tree = BaseTree::new().map_err(|e| failed("make a directory for its tree")(e.to_string()))?;
+    let tar = tree.dir.join("base.tar");
+    let tar_arg = tar.to_str().ok_or_else(|| failed("archive its tree")("non-UTF-8 archive path".to_owned()))?;
+    let id = commit_id(root, base)?;
+    let has_apps = !git(root, &["ls-tree", "--name-only", &id, "--", APPS_MANIFEST])
         .map_err(failed("list its tree"))?
         .trim()
         .is_empty();
-    let with_apps = ["-C", root_arg.as_ref(), "archive", "--format=tar", "-o", tar_arg.as_str(), base, "--", "Cargo.toml", APPS_MANIFEST, "crates", "tools"];
-    let without_apps = ["-C", root_arg.as_ref(), "archive", "--format=tar", "-o", tar_arg.as_str(), base, "--", "Cargo.toml", "crates", "tools"];
+    let with_apps = ["archive", "--format=tar", "-o", tar_arg, id.as_str(), "--", "Cargo.toml", APPS_MANIFEST, "crates", "tools"];
+    let without_apps = ["archive", "--format=tar", "-o", tar_arg, id.as_str(), "--", "Cargo.toml", "crates", "tools"];
     let args: &[&str] = if has_apps { &with_apps } else { &without_apps };
     git(root, args).map_err(failed("archive its tree"))?;
-    let tree = BaseTree { dir };
     untar(&tar, &tree.root()).map_err(|why| BaseError::Archive { base: base.to_owned(), why })?;
     Ok(tree)
 }
@@ -1194,44 +1270,53 @@ fn untar(tar: &Path, into: &Path) -> Result<(), String> {
         if header.iter().all(|b| *b == 0) {
             return Ok(());
         }
-        let field = |from: usize, len: usize| -> String {
+        let field = |from: usize, len: usize| -> Result<String, String> {
             let raw = &header[from..from + len];
             let end = raw.iter().position(|b| *b == 0).unwrap_or(len);
-            String::from_utf8_lossy(&raw[..end]).into_owned()
+            std::str::from_utf8(&raw[..end]).map(str::to_owned).map_err(|e| format!("tar field at {from}: {e}"))
         };
-        let name = field(0, 100);
-        let size = u64::from_str_radix(field(124, 12).trim(), 8).map_err(|err| format!("{name:?}: its size is not octal: {err}"))?;
-        let size = usize::try_from(size).map_err(|err| format!("{name:?}: its size {size} does not fit: {err}"))?;
-        let mut data = vec![0u8; size];
-        reader.read_exact(&mut data).map_err(|e| format!("{name:?}: its {size} bytes: {e}"))?;
-        let mut pad = vec![0u8; (512 - size % 512) % 512];
-        reader.read_exact(&mut pad).map_err(|e| format!("{name:?}: its padding: {e}"))?;
+        let name = field(0, 100)?;
+        let size = u64::from_str_radix(field(124, 12)?.trim(), 8).map_err(|err| format!("{name:?}: its size is not octal: {err}"))?;
         let kind = header[156];
-        match kind {
-            b'x' => {
-                long = pax_path(&data).map_err(|why| format!("{name:?}: {why}"))?;
-                continue;
+        let mut payload = (&mut reader).take(size);
+        let mut data = Vec::new();
+        let mut file = None;
+        if matches!(kind, b'0' | 0 | b'5') {
+            let path = match long.take() {
+                Some(path) => path,
+                None if &header[257..262] == b"ustar" && header[345] != 0 => format!("{}/{name}", field(345, 155)?),
+                None => name.clone(),
+            };
+            let parts: Vec<&str> = path.split('/').filter(|it| !it.is_empty() && *it != ".").collect();
+            if path.starts_with('/') || parts.is_empty() || parts.iter().any(|part| {
+                !matches!(Path::new(part).components().next(), Some(std::path::Component::Normal(name)) if name == std::ffi::OsStr::new(part))
+            }) {
+                return Err(format!("{path:?} leaves the directory it is written into"));
             }
-            b'g' => continue,
-            _ => {}
-        }
-        let path = match long.take() {
-            Some(path) => path,
-            None if &header[257..262] == b"ustar" && header[345] != 0 => format!("{}/{name}", field(345, 155)),
-            None => name,
-        };
-        let parts: Vec<&str> = path.split('/').filter(|it| !it.is_empty() && *it != ".").collect();
-        if path.starts_with('/') || parts.contains(&"..") {
-            return Err(format!("{path:?} leaves the directory it is written into"));
-        }
-        let full = parts.iter().fold(into.to_path_buf(), |at, part| at.join(part));
-        match kind {
-            b'0' | 0 => {
-                let made = full.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&full, &data));
-                made.map_err(|e| format!("{}: {e}", full.display()))?;
+            let full = parts.iter().fold(into.to_path_buf(), |at, part| at.join(part));
+            if kind == b'5' {
+                std::fs::create_dir_all(&full).map_err(|e| format!("{}: {e}", full.display()))?;
+            } else {
+                let made = full.parent().map_or(Ok(()), std::fs::create_dir_all)
+                    .and_then(|()| std::fs::OpenOptions::new().write(true).create_new(true).open(&full));
+                file = Some(made.map_err(|e| format!("{}: {e}", full.display()))?);
             }
-            b'5' => std::fs::create_dir_all(&full).map_err(|e| format!("{}: {e}", full.display()))?,
-            _ => {}
+        } else if !matches!(kind, b'x' | b'g') {
+            // A link consumes its own pax header just like a file.
+            long = None;
+        }
+        let copied = match file {
+            Some(mut out) => std::io::copy(&mut payload, &mut out),
+            None if kind == b'x' => std::io::copy(&mut payload, &mut data),
+            None => std::io::copy(&mut payload, &mut std::io::sink()),
+        }.map_err(|e| format!("{name:?}: {e}"))?;
+        if copied != size {
+            return Err(format!("{name:?}: expected {size} bytes, read {copied}"));
+        }
+        let pad = usize::try_from((512 - size % 512) % 512).map_err(|e| e.to_string())?;
+        reader.read_exact(&mut header[..pad]).map_err(|e| format!("{name:?}: its padding: {e}"))?;
+        if kind == b'x' {
+            long = pax_path(&data).map_err(|why| format!("{name:?}: {why}"))?;
         }
     }
 }
@@ -1244,13 +1329,13 @@ fn pax_path(data: &[u8]) -> Result<Option<String>, String> {
     while at < data.len() {
         let space = data[at..].iter().position(|b| *b == b' ').ok_or("a pax record with no length")?;
         let len: usize = std::str::from_utf8(&data[at..at + space]).ok().and_then(|it| it.parse().ok()).ok_or("a pax record's length")?;
-        if len <= space || at + len > data.len() {
+        if len <= space || len > data.len() - at {
             return Err("a pax record's length runs past its header".to_owned());
         }
         let record = &data[at + space + 1..at + len];
         let record = record.strip_suffix(b"\n").unwrap_or(record);
         if let Some(value) = record.strip_prefix(b"path=") {
-            out = Some(String::from_utf8_lossy(value).into_owned());
+            out = Some(std::str::from_utf8(value).map_err(|e| format!("pax path: {e}"))?.to_owned());
         }
         at += len;
     }
@@ -1412,11 +1497,11 @@ pub fn move_cases<T: Clone>(policy: &Policy<'_>, what: T) -> Vec<String> {
     tar.extend(header("lib.rs", "crates/b/src", b'0', 3));
     tar.extend(padded(b"two"));
     tar.extend(vec![0u8; 1024]);
-    let read = crate::TempDir::new("blaze-ratchet-untar-").map_err(|e| e.to_string()).and_then(|dir| {
-        let path = dir.path().join("t.tar");
+    let read = BaseTree::new().map_err(|e| e.to_string()).and_then(|tree| {
+        let path = tree.dir.join("t.tar");
         std::fs::write(&path, &tar).map_err(|e| e.to_string())?;
-        untar(&path, &dir.path().join("out"))?;
-        let text = |at: &str| std::fs::read_to_string(dir.path().join("out").join(at)).map_err(|e| format!("{at}: {e}"));
+        untar(&path, &tree.dir.join("out"))?;
+        let text = |at: &str| std::fs::read_to_string(tree.dir.join("out").join(at)).map_err(|e| format!("{at}: {e}"));
         Ok((text("crates/long/src/lib.rs")?, text("crates/b/src/lib.rs")?))
     });
     if read != Ok(("one".to_owned(), "two".to_owned())) {
@@ -1428,21 +1513,17 @@ pub fn move_cases<T: Clone>(policy: &Policy<'_>, what: T) -> Vec<String> {
 /// What `base` says of the list `list`: its rows (none when it has no list, before the ratchet
 /// began), and the tree against it under crates/ ([`Since`]).
 pub fn at_base(root: &Path, base: &str, list: &str) -> Result<(Option<BTreeMap<String, usize>>, Since), BaseError> {
-    let root_arg = root.to_string_lossy();
-    let dir = root_arg.as_ref();
-    let commit = format!("{base}^{{commit}}");
-    git(root, &["-C", dir, "rev-parse", "--verify", "--quiet", commit.as_str()])
-        .map_err(|why| BaseError::NoCommit { base: base.to_owned(), why })?;
+    let id = commit_id(root, base)?;
     let failed = |what: &'static str| move |why: String| BaseError::Git { base: base.to_owned(), what, why };
-    let listed = git(root, &["-C", dir, "ls-tree", "--name-only", base, "--", list]).map_err(failed("list its tree"))?;
+    let listed = git(root, &["--literal-pathspecs", "ls-tree", "--name-only", &id, "--", list]).map_err(failed("list its tree"))?;
     let rows = if listed.trim().is_empty() {
         None
     } else {
-        let spec = format!("{base}:{list}");
-        let text = git(root, &["-C", dir, "show", spec.as_str()]).map_err(failed("show the list"))?;
+        let spec = format!("{id}:{list}");
+        let text = git(root, &["cat-file", "blob", spec.as_str()]).map_err(failed("show the list"))?;
         Some(parse_rows(list, &text).map_err(|error| BaseError::List { base: base.to_owned(), error })?)
     };
-    Ok((rows, since(root, base)?))
+    Ok((rows, since(root, &id)?))
 }
 
 /// How a ratchet's list is held: the list's path, what a site is (plural, for a message), what
@@ -1511,11 +1592,13 @@ pub fn problems<T>(
         }
     }
     if let Some(base) = base_rows {
+        let transfers = moves.transfers();
         let crates: BTreeSet<String> = rows.keys().cloned().chain(moves.crates()).filter(|it| !at_zero.contains(&it.as_str())).collect();
         for krate in &crates {
             let now = rows.get(krate).copied().unwrap_or(0);
             let then = base.get(krate).copied().unwrap_or(0);
-            out.extend(moves.rise(list, krate, 0, None, now, then, rule));
+            let transfer = transfers.get(krate.as_str()).map_or(Transfer::default(), |columns| columns[0]);
+            out.extend(Moves::<1>::rise_with(transfer, list, krate, None, now, then, rule));
         }
         out.extend(moves.grown(list, &[], rule));
     }
@@ -1593,6 +1676,29 @@ mod tests {
 
     fn parts(path: &str) -> Vec<String> {
         path.split('/').map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn ignores_test_markers_inside_comments_and_raw_literals() {
+        let text = "/*\n#![cfg(test)]\n*/\nconst S: &str = r#\"\n#[cfg(test)]\nmod hidden;\n\"#;\nmod live;";
+        let found = Tests::new("ratchet").of(text);
+        assert!(!found.whole);
+        assert_eq!(found.mods, vec![("live".to_owned(), false)]);
+    }
+
+    #[test]
+    fn rejects_missing_and_overflowing_diff_bodies() {
+        assert!(since_of("+++ b/a\n@@ -0,0 +1,2 @@\n+only one\n").is_err());
+        assert!(since_of("+++ b/a\n@@ -0 +1 @@\n-x\n+y\n").is_err());
+        assert!(since_of(&format!("+++ b/a\n@@ -{},2 +0,0 @@\n-x\n-y\n", usize::MAX)).is_err());
+        assert!(since_of(&format!("+++ b/a\n@@ -0,0 +{},2 @@\n+x\n+y\n", usize::MAX)).is_err());
+        assert!(since_of("+++ \"b/quoted\"\n").is_err());
+    }
+
+    #[test]
+    fn workspace_strings_are_toml_values() {
+        let members = Members::of("[workspace]\nmembers = ['crates/[ab]', # comment\n'crates/c#d']\n");
+        assert_eq!(members.globs, ["crates/[ab]", "crates/c#d"]);
     }
 
     #[test]
@@ -1688,9 +1794,10 @@ exclude = [
 
     #[test]
     fn expand_dirs_and_package_of_resolve_nested_crates() {
-        let tmp = crate::TempDir::new("blaze-ratchet-nested-").unwrap();
+        let tree = BaseTree::new().unwrap();
+        let root = tree.dir.as_path();
         let put = |rel: &str, text: &str| {
-            let full = tmp.path().join(rel);
+            let full = root.join(rel);
             std::fs::create_dir_all(full.parent().unwrap()).unwrap();
             std::fs::write(&full, text).unwrap();
         };
@@ -1724,11 +1831,11 @@ exclude = ["../crates/apps/harness/vendor"]
         // A rewritten source still present in the checkout earns no move credit.
         let mut since = Since::default();
         since.renamed.push(("crates/flat-one/src/lib.rs".to_owned(), "crates/poc/blaze-cad/src/lib.rs".to_owned()));
-        let moves = moves_since(tmp.path(), "unused", &since, &FileCounts::<1>::new(), |_| unreachable!()).unwrap();
+        let moves = moves_since(root, "unused", &since, &FileCounts::<1>::new(), |_| unreachable!()).unwrap();
         assert!(moves.files.is_empty());
 
         let ws = Workspaces::of(w1, Some(w2));
-        let expanded = ws.expand_dirs(tmp.path()).unwrap();
+        let expanded = ws.expand_dirs(root).unwrap();
         assert_eq!(
             expanded,
             BTreeSet::from([
@@ -1742,19 +1849,19 @@ exclude = ["../crates/apps/harness/vendor"]
         );
 
         let mut pkg_cache = BTreeMap::new();
-        assert_eq!(package_of(tmp.path(), &parts("crates/flat-one/src/lib.rs"), &mut pkg_cache), "flat-one");
-        assert_eq!(package_of(tmp.path(), &parts("crates/std/blaze-std/src/lib.rs"), &mut pkg_cache), "bstd");
-        assert_eq!(package_of(tmp.path(), &parts("crates/blaze/front/blaze-scope/src/lib.rs"), &mut pkg_cache), "blaze-scope");
-        assert_eq!(package_of(tmp.path(), &parts("crates/apps/harness/harness/src/main.rs"), &mut pkg_cache), "harness");
-        assert_eq!(package_of(tmp.path(), &parts("crates/poc/blaze-cad/src/lib.rs"), &mut pkg_cache), "blaze-cad");
+        assert_eq!(package_of(root, &parts("crates/flat-one/src/lib.rs"), &mut pkg_cache), "flat-one");
+        assert_eq!(package_of(root, &parts("crates/std/blaze-std/src/lib.rs"), &mut pkg_cache), "bstd");
+        assert_eq!(package_of(root, &parts("crates/blaze/front/blaze-scope/src/lib.rs"), &mut pkg_cache), "blaze-scope");
+        assert_eq!(package_of(root, &parts("crates/apps/harness/harness/src/main.rs"), &mut pkg_cache), "harness");
+        assert_eq!(package_of(root, &parts("crates/poc/blaze-cad/src/lib.rs"), &mut pkg_cache), "blaze-cad");
 
         let mut dir_cache = BTreeMap::new();
         assert_eq!(
-            crate_dir_of(tmp.path(), &parts("crates/blaze/front/blaze-scope/src/lib.rs"), &mut dir_cache).as_deref(),
+            crate_dir_of(root, &parts("crates/blaze/front/blaze-scope/src/lib.rs"), &mut dir_cache).as_deref(),
             Some("crates/blaze/front/blaze-scope")
         );
         assert_eq!(
-            crate_dir_of(tmp.path(), &parts("crates/std/blaze-std/src/lib.rs"), &mut dir_cache).as_deref(),
+            crate_dir_of(root, &parts("crates/std/blaze-std/src/lib.rs"), &mut dir_cache).as_deref(),
             Some("crates/std/blaze-std")
         );
     }

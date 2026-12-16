@@ -107,7 +107,8 @@ impl<'a> Cover<'a> {
     }
 
     /// Finds an irredundant cover between `lower` and `upper` (cleared first), in at most `most`
-    /// steps and cubes; returns the cover's function.
+    /// steps and cubes; returns the cover's function. Inconsistent bounds
+    /// have no cover within any budget and immediately exhaust that branch.
     pub fn compute(
         &mut self,
         arena: Arena<'a>,
@@ -125,15 +126,19 @@ impl<'a> Cover<'a> {
         while let Some(frame) = self.frames.pop() {
             match frame {
                 Frame::Call { l, u } => {
-                    steps += 1;
-                    if steps > most || self.cubes.len() >= idx(most) {
+                    if steps == most || self.cubes.len() >= idx(most) {
                         return Err(CondError::CoverCap { most });
                     }
+                    steps += 1;
                     if l.is_false() {
                         spush(arena, &mut self.results, Cond::FALSE)?;
                     } else if u.is_true() {
                         spush(arena, &mut self.cubes, NONE)?;
                         spush(arena, &mut self.results, Cond::TRUE)?;
+                    } else if l.is_true() || u.is_false() {
+                        // In particular (TRUE, FALSE) has no splitting
+                        // variable and would recur unchanged forever.
+                        return Err(CondError::CoverCap { most });
                     } else {
                         let x = bdd.level_of(l).min(bdd.level_of(u));
                         let (l0, l1) = bdd.cofactors(l, x);
@@ -221,15 +226,48 @@ impl<'a> Cover<'a> {
 
 /// A variable as a cfg atom.
 pub fn write_atom(space: &Space<'_>, var: Var, home: &str, out: &mut impl fmt::Write) -> fmt::Result {
+    if usize::from(var.index()) >= space.len() {
+        return Err(fmt::Error);
+    }
     let name = space.name(var);
     if space.kind(var) == VarKind::Feature {
-        let full = name.trim_start_matches("feature:");
+        let full = name.strip_prefix("feature:").ok_or(fmt::Error)?;
         let short = full.strip_prefix(home).and_then(|r| r.strip_prefix('/')).unwrap_or(full);
-        return write!(out, "feature = \"{short}\"");
+        return write_pair("feature", short, out);
     }
-    let atom = name.trim_start_matches("cfg:");
+    let atom = name.strip_prefix("cfg:").ok_or(fmt::Error)?;
     match atom.split_once('=') {
-        Some((key, value)) => write!(out, "{key} = {value}"),
+        Some((key, value)) => {
+            let inner = value.strip_prefix('"').and_then(|s| s.strip_suffix('"')).ok_or(fmt::Error)?;
+            write_pair(key, inner, out)
+        }
         None => out.write_str(atom),
     }
+}
+
+fn write_pair(key: &str, value: &str, out: &mut impl fmt::Write) -> fmt::Result {
+    if value.contains('\r') {
+        return Err(fmt::Error);
+    }
+    if !value.contains('"') && !value.contains('\\') {
+        return write!(out, "{key} = \"{value}\"");
+    }
+    // Choose a delimiter longer than every run of hashes after a quote.
+    let mut hashes = 0;
+    for tail in value.split('"').skip(1) {
+        let run = tail.bytes().take_while(|&b| b == b'#').count();
+        hashes = hashes.max(run + 1);
+    }
+    if hashes > 255 {
+        return Err(fmt::Error);
+    }
+    write!(out, "{key} = r")?;
+    for _ in 0..hashes {
+        out.write_str("#")?;
+    }
+    write!(out, "\"{value}\"")?;
+    for _ in 0..hashes {
+        out.write_str("#")?;
+    }
+    Ok(())
 }

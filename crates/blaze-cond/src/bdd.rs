@@ -394,9 +394,6 @@ impl<'a, P: Planted<CondPlant>> PlantedBdd<'a, P> {
 
     /// The variable `var`'s condition: true where it is set.
     pub fn var(&mut self, arena: Arena<'a>, var: Var) -> Result<Cond, CondError> {
-        if var.0 >= self.vars {
-            return Err(CondError::UnknownVar { var: var.0, vars: self.vars });
-        }
         self.mk(arena, var.0, Cond::FALSE, Cond::TRUE)
     }
 
@@ -424,6 +421,11 @@ impl<'a, P: Planted<CondPlant>> PlantedBdd<'a, P> {
 
     /// The node `(var, low, high)`, made or found: reduced, its high edge regular.
     pub(crate) fn mk(&mut self, arena: Arena<'a>, var: u16, low: Cond, high: Cond) -> Result<Cond, CondError> {
+        // Imports and target cubes construct nodes directly. Every node must
+        // fit this diagram's support bitmap and model-counting domain.
+        if var >= self.vars {
+            return Err(CondError::UnknownVar { var, vars: self.vars });
+        }
         if low == high {
             return Ok(low);
         }
@@ -699,10 +701,24 @@ impl<'a, P: Planted<CondPlant>> PlantedBdd<'a, P> {
 
     /// The conjunction of `vars`, each positive: what [`exists`](Bdd::exists) quantifies by.
     pub fn cube(&mut self, arena: Arena<'a>, vars: &[Var]) -> Result<Cond, CondError> {
-        let mut acc = Cond::TRUE;
+        // Reuse the traversal scratch. Conjoining ascending variables one
+        // at a time would intern every prefix of the final chain.
+        self.order.clear();
         for &v in vars {
-            let x = self.var(arena, v)?;
-            acc = self.and(arena, acc, x)?;
+            if v.0 >= self.vars {
+                return Err(CondError::UnknownVar { var: v.0, vars: self.vars });
+            }
+            spush(arena, &mut self.order, u32::from(v.0))?;
+        }
+        self.order.as_mut_slice().sort_unstable();
+        let mut acc = Cond::TRUE;
+        let mut previous = TERMINAL;
+        while let Some(index) = self.order.pop() {
+            let var = index.narrow_or_stop::<u16>();
+            if var != previous {
+                acc = self.mk(arena, var, Cond::FALSE, acc)?;
+                previous = var;
+            }
         }
         Ok(acc)
     }

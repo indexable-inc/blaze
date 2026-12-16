@@ -9,6 +9,8 @@ use blaze_text::{Put, Writes};
 use crate::{ArenaGuard, Encoded};
 #[cfg(any(feature = "commands", test))]
 use crate::dsl::RepoEnv;
+#[cfg(any(feature = "commands", test))]
+use crate::types::CapProfile;
 use crate::types::{
     ArtifactBlake3, ArtifactSha256, CapManifestDigest, EnvError, HostPlatform, LayerKind,
     LockDigest, ManifestDigest, SlsaAttestationDigest,
@@ -30,6 +32,49 @@ pub struct EnvVar<'a> {
     pub value: &'a str,
 }
 
+/// Shared by the wire codec and shell renderer. Reserve hook state, shell
+/// evaluation controls, and loader search paths even for hand-built locks.
+/// Apply only trusted configurations. Arbitrary tools can interpret their
+/// own environment variables as commands.
+pub fn is_valid_env_key(key: &str) -> bool {
+    let Some(&first) = key.as_bytes().first() else { return false };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && !key.starts_with("_blaze_")
+        && !key.starts_with("DYLD_")
+        && !key.starts_with("LD_")
+        && !matches!(key,
+            "PATH" | "path" | "fish_user_paths" | "fish_function_path" | "fish_complete_path"
+            | "BLAZE_ENV_CACHE" | "_BLAZE_ENV_STATE" | "BLAZE_HOME" | "PROMPT_COMMAND"
+            | "BASH_ENV" | "ENV" | "BASHOPTS" | "SHELLOPTS" | "PS0" | "PS1" | "PS2"
+            | "PS3" | "PS4" | "PROMPT" | "RPROMPT" | "IFS" | "ZDOTDIR" | "CDPATH"
+            | "FPATH" | "fpath" | "cdpath" | "GLOBIGNORE" | "BASH_XTRACEFD"
+            | "HOME" | "PWD" | "OLDPWD" | "RANDOM" | "SRANDOM" | "SECONDS" | "LINENO"
+            | "HISTSIZE" | "HISTFILE" | "HISTFILESIZE" | "MAILCHECK" | "TMOUT" | "OPTIND"
+            | "COLUMNS" | "LINES" | "SHLVL" | "UID" | "EUID" | "PPID" | "BASHPID"
+            | "prev_exit" | "_idx" | "chpwd_functions" | "precmd_functions" | "preexec_functions"
+        )
+}
+
+impl EnvVar<'_> {
+    pub(crate) fn validate(&self) -> Result<(), EnvError> {
+        if !is_valid_env_key(self.key) || self.value.contains('\0') {
+            return Err(EnvError::MalformedWireLine {
+                line: 0,
+                what: "invalid or reserved environment key, or NUL in value",
+            });
+        }
+        Ok(())
+    }
+}
+
+#[cfg(any(feature = "commands", test))]
+pub(crate) fn is_safe_relative_path(path: &str) -> bool {
+    !path.contains(['\\', ':'])
+        && !path.chars().any(char::is_control)
+        && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
+}
+
 /// A single pinned, cryptographically verified binary/package entry in a `BLZENV01` lockfile.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct LockedPkg<'a> {
@@ -47,10 +92,12 @@ impl<'a> LockedPkg<'a> {
     /// Checks Rule-74 attestation/digest invariants for a locked entry (no all-zero hashes,
     /// non-empty canonical identifiers, relative store path with no `..` traversal).
     pub fn validate(&self) -> Result<(), EnvError> {
-        if self.name.is_empty() || self.exact_version.is_empty() {
+        if [self.name, self.exact_version].iter().any(|field| {
+            field.is_empty() || field.contains('|') || field.chars().any(char::is_control)
+        }) {
             return Err(EnvError::MalformedWireLine {
                 line: 0,
-                what: "locked package name or exact_version is empty",
+                what: "empty or invalid package name or exact_version",
             });
         }
         if self.blake3_digest.is_zero() || self.sha256_digest.is_zero() {
@@ -62,13 +109,16 @@ impl<'a> LockedPkg<'a> {
         if self.cap_manifest_digest.is_zero() {
             return Err(EnvError::MissingAttestation { what: ".blzcap capability manifest digest" });
         }
-        if self.store_rel_path.is_empty()
-            || self.store_rel_path.starts_with('/')
-            || self.store_rel_path.contains("..")
-        {
+        // Older BLZENV01 writers used the first 16 digits. Accept only the
+        // exact digest-derived directory in either layout, never a free path.
+        let mut buf = [0u8; 64];
+        let digest = self.blake3_digest.0.encode_hex_into(&mut buf);
+        let directory = self.store_rel_path.strip_prefix("store/env/")
+            .and_then(|rest| rest.strip_suffix("/bin"));
+        if directory != Some(digest) && directory != digest.get(..16) {
             return Err(EnvError::MalformedWireLine {
                 line: 0,
-                what: "store_rel_path must be a safe relative path",
+                what: "store_rel_path does not identify this artifact's store bin directory",
             });
         }
         Ok(())
@@ -126,6 +176,55 @@ pub struct VerifiedEnvLock<'a> {
 }
 
 impl<'a> VerifiedEnvLock<'a> {
+    #[cfg(any(feature = "commands", test))]
+    pub(crate) fn validate_manifest(&self, manifest: &RepoEnv<'_>) -> Result<(), EnvError> {
+        if (!manifest.blaze_version.is_empty() && manifest.blaze_version != self.lock.blaze_pin.exact_version)
+            || self.lock.blaze_pin.cap_manifest_digest != CapProfile::Workspace.default_manifest_digest()
+        {
+            return Err(EnvError::MalformedWireLine { line: 5, what: "unexpected Blaze version or capability profile" });
+        }
+        // The manifest may come from the public builder in insertion order.
+        // The sealed rows are sorted and unique. Count each match only once.
+        if self.lock.packages.len() != manifest.packages.len() || self.lock.vars.len() != manifest.vars.len() {
+            return Err(EnvError::MalformedWireLine { line: 0, what: "manifest and lock row counts differ" });
+        }
+        let mut matched = [0u64; MAX_LOCK_PACKAGES / 64];
+        for spec in manifest.packages.as_slice() {
+            let rows = self.lock.packages.as_slice();
+            let index = rows.binary_search_by(|pkg| {
+                (pkg.name, pkg.target).cmp(&(spec.name, spec.target))
+            }).map_err(|_| EnvError::MissingAttestation { what: "manifest package and target" })?;
+            let bit = 1u64 << (index % 64);
+            let word = &mut matched[index / 64];
+            let digest = rows[index].cap_manifest_digest;
+            let profile_matches = match spec.cap_profile {
+                // Sealing already rejected zero. Custom has no default digest.
+                CapProfile::Custom => [
+                    CapProfile::ReadOnly, CapProfile::Workspace, CapProfile::Net, CapProfile::Full,
+                ].iter().all(|profile| digest != profile.default_manifest_digest()),
+                CapProfile::ReadOnly | CapProfile::Workspace | CapProfile::Net | CapProfile::Full => {
+                    digest == spec.cap_profile.default_manifest_digest()
+                }
+            };
+            if *word & bit != 0 || rows[index].exact_version != spec.version_req
+                || !profile_matches
+            {
+                return Err(EnvError::MalformedWireLine {
+                    line: 0,
+                    what: "duplicate package or unexpected package version or capability profile",
+                });
+            }
+            *word |= bit;
+        }
+        // RepoEnv::with_var upserts by key and the lock has unique keys.
+        for var in manifest.vars.as_slice() {
+            if self.lock.vars.as_slice().binary_search(var).is_err() {
+                return Err(EnvError::MalformedWireLine { line: 0, what: "environment differs from manifest" });
+            }
+        }
+        Ok(())
+    }
+
     /// Validates, canonicalizes, and seals `lock` into a Rule-74 [`VerifiedEnvLock`] proof.
     pub fn seal(mut lock: EnvLock<'a>, arena: Arena<'a>) -> Result<VerifiedEnvLock<'a>, EnvError> {
         // Keep the CLI's arena argument. Streaming the body needs no scratch allocation.
@@ -143,10 +242,24 @@ impl<'a> VerifiedEnvLock<'a> {
             });
         }
         lock.blaze_pin.validate()?;
+        if lock.blaze_pin.name != "blaze" {
+            return Err(EnvError::MalformedWireLine { line: 5, what: "invalid Blaze pin name" });
+        }
         for pkg in lock.packages.as_slice() {
             pkg.validate()?;
         }
+        for var in lock.vars.as_slice() {
+            var.validate()?;
+        }
         lock.canonicalize();
+        if lock.packages.as_slice().windows(2).any(|pair| {
+            pair[0].name == pair[1].name && pair[0].target == pair[1].target
+        }) {
+            return Err(EnvError::MalformedWireLine { line: 0, what: "duplicate package and target" });
+        }
+        if lock.vars.as_slice().windows(2).any(|pair| pair[0].key == pair[1].key) {
+            return Err(EnvError::MalformedWireLine { line: 0, what: "duplicate environment key" });
+        }
         let digest = compute_lock_body_digest(|out| write_lock_body(&lock, out));
         Ok(VerifiedEnvLock { lock, digest })
     }
@@ -240,33 +353,27 @@ fn unescape_field<'a>(raw: &'a str, line: u32, arena: Arena<'a>) -> Result<&'a s
         return Ok(raw);
     }
     let mut out = LinearGuard::new(String::new(), String::drop_in_bump);
-    let bytes = raw.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' {
-            i += 1;
-            let Some(&esc) = bytes.get(i) else {
+    let mut chars = raw.chars();
+    while let Some(next) = chars.next() {
+        let ch = if next == '\\' {
+            let Some(esc) = chars.next() else {
                 return Err(EnvError::MalformedWireLine { line, what: "trailing escape in var value" });
             };
-            let ch = match esc {
-                b'\\' => '\\',
-                b'n' => '\n',
-                b'r' => '\r',
+            match esc {
+                '\\' => '\\',
+                'n' => '\n',
+                'r' => '\r',
                 _ => {
                     return Err(EnvError::MalformedWireLine {
                         line,
                         what: "unknown escape in var value",
                     });
                 }
-            };
-            with alloc = arena.alloc() { out.try_push(ch) }.map_err(|_| EnvError::AllocFailed)?;
-            i += 1;
+            }
         } else {
-            let tail = raw.get(i..).unwrap_or("");
-            let Some(ch) = tail.chars().next() else { break };
-            with alloc = arena.alloc() { out.try_push(ch) }.map_err(|_| EnvError::AllocFailed)?;
-            i += ch.len_utf8();
-        }
+            next
+        };
+        with alloc = arena.alloc() { out.try_push(ch) }.map_err(|_| EnvError::AllocFailed)?;
     }
     arena.try_put_str(out.as_str()).map_err(|_| EnvError::AllocFailed)
 }
@@ -295,7 +402,8 @@ pub fn verify_and_decode_lock<'a>(
         return Err(EnvError::MalformedWireLine { line: 0, what: "missing trailing `lock_digest=` seal" });
     };
     let body = &text[..split_idx + 1];
-    let seal_line = text[split_idx + marker.len()..].trim_end_matches(['\r', '\n']);
+    let tail = &text[split_idx + marker.len()..];
+    let seal_line = tail.strip_suffix('\n').unwrap_or(tail);
     let expected_digest = LockDigest::decode_hex(seal_line).ok_or(EnvError::MalformedWireLine {
         line: 0,
         what: "invalid 64-hex `lock_digest` seal",
@@ -327,9 +435,6 @@ pub fn verify_and_decode_lock<'a>(
 
     for (idx, raw_line) in lines {
         let line_no = u32::try_from(idx.saturating_add(1)).unwrap_or(u32::MAX);
-        if raw_line.is_empty() {
-            continue;
-        }
         if let Some(v) = raw_line.strip_prefix("version=") {
             let parsed = parse_u32_decimal(v).ok_or(EnvError::MalformedWireLine {
                 line: line_no,
@@ -352,9 +457,7 @@ pub fn verify_and_decode_lock<'a>(
                 },
             )?);
         } else if let Some(row) = raw_line.strip_prefix("blaze=") {
-            let pkg = parse_pkg_row(row, line_no)?;
-            pkg.validate()?;
-            blaze_pin = Some(pkg);
+            blaze_pin = Some(parse_pkg_row(row, line_no)?);
         } else if let Some(row) = raw_line.strip_prefix("pkg=") {
             if packages.len() >= MAX_LOCK_PACKAGES {
                 return Err(EnvError::BoundsExceeded {
@@ -363,7 +466,6 @@ pub fn verify_and_decode_lock<'a>(
                 });
             }
             let pkg = parse_pkg_row(row, line_no)?;
-            pkg.validate()?;
             with alloc = arena.alloc() { packages.append(pkg) }?;
         } else if let Some(rest) = raw_line.strip_prefix("var=") {
             if vars.len() >= MAX_LOCK_VARS {
@@ -401,9 +503,14 @@ pub fn verify_and_decode_lock<'a>(
         what: "missing `blaze=` pin",
     })?;
 
-    let mut lock = EnvLock { layer, manifest_digest, blaze_pin, packages, vars };
-    lock.canonicalize();
-    Ok(VerifiedEnvLock { lock, digest: actual_digest })
+    // A seal over the input alone cannot certify the normalized structure:
+    // duplicate headers, alias spellings, or reordered rows change its bytes.
+    let lock = EnvLock { layer, manifest_digest, blaze_pin, packages, vars };
+    let verified = VerifiedEnvLock::seal(lock, arena)?;
+    if verified.lock_digest() != actual_digest {
+        return Err(EnvError::MalformedWireLine { line: 0, what: "noncanonical lockfile body" });
+    }
+    Ok(verified)
 }
 
 fn parse_pkg_row<'a>(row: &'a str, line: u32) -> Result<LockedPkg<'a>, EnvError> {
@@ -528,11 +635,15 @@ pub fn validate_repo_env<'r, 'a>(
     let expected = manifest.manifest_digest();
     match (repo_kind, lock) {
         (RepoKind::GitRepo, None) => Err(EnvError::MissingRepoLockfile),
-        (_, Some(verified)) => {
+        (RepoKind::GitRepo | RepoKind::NonGitDir, Some(verified)) => {
             let found = verified.lock().manifest_digest;
             if found != expected {
                 return Err(EnvError::StaleRepoLockfile { expected, found });
             }
+            if verified.lock().layer != LayerKind::Repo {
+                return Err(EnvError::MalformedWireLine { line: 3, what: "expected repository layer" });
+            }
+            verified.validate_manifest(manifest)?;
             Ok(RepoValidation::Locked(verified))
         }
         (RepoKind::NonGitDir, None) => Ok(RepoValidation::UnlockedLocal),

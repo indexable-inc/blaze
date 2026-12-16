@@ -36,7 +36,7 @@ use core::{
     any::type_name,
     fmt,
     hash::{Hash, Hasher},
-    mem::{ManuallyDrop, MaybeUninit, size_of},
+    mem::{DropGuard, ManuallyDrop, MaybeUninit, size_of},
     ops::{Deref, DerefMut, Range},
     ptr::{self, NonNull},
     slice,
@@ -445,8 +445,7 @@ impl<T, const N: usize, A: Allocator> InlineVec<T, N, A> {
         value
     }
 
-    /// Keeps the first `len` values, dropping the rest. A panicking drop leaks the values after
-    /// it; nothing is dropped twice.
+    /// Keeps the first `len` values, dropping the rest through slice drop glue.
     pub fn truncate(&mut self, len: usize) {
         let (first, count) = self.parts_mut();
         let old = *count;
@@ -463,7 +462,7 @@ impl<T, const N: usize, A: Allocator> InlineVec<T, N, A> {
     }
 
     /// Drops the values in `range` and shifts the rest left. A range past the length panics;
-    /// a panicking drop leaks the values after the range.
+    /// the tail is restored even if a drop panics.
     #[track_caller]
     pub fn remove_range(&mut self, range: Range<usize>) {
         let len = self.len();
@@ -472,40 +471,48 @@ impl<T, const N: usize, A: Allocator> InlineVec<T, N, A> {
         }
         let (first, count) = self.parts_mut();
         *count = range.start;
-        // SAFETY: slots `range` held values and are outside the count now: dropped once. Then
-        // the `len - range.end` values after them move left to `range.start`, within the
-        // storage, and the count takes them back.
+        let _restore = DropGuard::new((), |()| {
+            // SAFETY: the live tail moves into the gap after slice drop, including on unwind.
+            unsafe { ptr::copy(first.add(range.end), first.add(range.start), len - range.end) };
+            *count = len - (range.end - range.start);
+        });
+        // SAFETY: slots in the range are initialized and excluded from the count.
         unsafe {
             ptr::drop_in_place(ptr::slice_from_raw_parts_mut(first.add(range.start), range.end - range.start));
-            ptr::copy(first.add(range.end), first.add(range.start), len - range.end);
         }
-        *count = len - (range.end - range.start);
     }
 
-    /// Keeps the values `keep` says to, in order. A panic in `keep` or in a drop leaks the
-    /// values not yet visited; nothing is dropped twice.
+    /// Keeps the values `keep` says to, in order. Unvisited values survive a panic.
     pub fn retain(&mut self, mut keep: impl FnMut(&mut T) -> bool) {
         let (first, count) = self.parts_mut();
         let len = *count;
         *count = 0;
-        let mut kept = 0;
+        let mut progress = DropGuard::new((0usize, 0usize), |(read, kept)| {
+            // SAFETY: the kept prefix ends at or before the untouched tail. On a predicate
+            // panic the current value still belongs to the tail, on a drop panic it does not.
+            if kept < read && read < len {
+                unsafe { ptr::copy(first.add(read), first.add(kept), len - read) };
+            }
+            *count = kept + (len - read);
+        });
         for at in 0..len {
+            let kept = progress.1;
             // SAFETY: slot `at` holds a value not yet visited (`kept <= at`); a kept one moves to
             // slot `kept`, which holds none (moved or dropped before), a removed one is dropped
-            // once. The count is 0 meanwhile, so a panic leaks rather than drops twice.
+            // once. Record each removal before calling user drop code.
             unsafe {
                 let slot = first.add(at);
                 if keep(&mut *slot) {
                     if kept != at {
                         ptr::copy_nonoverlapping(slot, first.add(kept), 1);
                     }
-                    kept += 1;
+                    *progress = (at + 1, kept + 1);
                 } else {
+                    *progress = (at + 1, kept);
                     ptr::drop_in_place(slot);
                 }
             }
         }
-        *count = kept;
     }
 
     /// Appends clones of `values`; refused with nothing changed. A panicking clone keeps those
@@ -545,7 +552,11 @@ impl<T, const N: usize, A: Allocator> Drop for InlineVec<T, N, A> {
         let len = self.len();
         let first = self.as_mut_ptr();
         let _free = if self.spilled() {
-            Layout::array::<T>(self.capacity).ok().map(|layout| FreeBlock {
+            let layout = match Layout::array::<T>(self.capacity) {
+                Ok(layout) => layout,
+                Err(_) => fail(overflow(type_name::<Self>(), 0, self.capacity)),
+            };
+            Some(FreeBlock {
                 alloc: &self.alloc,
                 // SAFETY: spilled, so `first` is the heap block's pointer, non-null.
                 block: unsafe { NonNull::new_unchecked(first.cast::<u8>()) },

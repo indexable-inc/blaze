@@ -723,6 +723,7 @@ fn m5_max_neural_accelerator_and_l2_swizzle_synthesis() {
     };
     let sched_fp32 =
         synthesize_schedule(fp32_large, &m5_max).expect("M5 Max FP32 4096^3 schedule");
+    assert!(!sched_fp32.use_neural_accelerator);
     assert_eq!(sched_fp32.l2_swizzle_group_m, 8);
     assert_eq!((sched_fp32.tile_m, sched_fp32.tile_n), (64, 64));
     assert!(sched_fp32.bank_conflict_free);
@@ -740,4 +741,24 @@ fn m5_max_neural_accelerator_and_l2_swizzle_synthesis() {
     assert_eq!(sched_small.l2_swizzle_group_m, 0);
     assert!(!sched_small.use_neural_accelerator);
     assert!(sched_small.bank_conflict_free);
+}
+
+#[test]
+fn swizzle_handles_large_offsets_and_vectors() {
+    assert_eq!(verify_tile_swizzle(8, 1 << 31, 16, 32, 4, 3, 4), 1);
+    assert_eq!(verify_tile_swizzle(8, 1 << 31, 1 << 31, 32, 4, 0, 0), u16::MAX);
+    assert_eq!(verify_tile_swizzle(8, 16, 16, 0, 4, 0, 0), u16::MAX);
+}
+
+#[test]
+fn full_profile_retains_all_levels_on_accelerator_error() {
+    let mut profile = calibrate_cpu_sme_neon_like();
+    let level = *profile.main_mem().expect("CPU memory");
+    while usize::from(profile.level_count) < MAX_MEM_LEVELS {
+        profile.push_level(level).expect("free slot");
+    }
+    let before = profile;
+    let na = calibrate_apple_m5_max_gpu_like().neural_accelerator().expect("accelerator");
+    assert!(profile.try_set_neural_accelerator(na).is_err());
+    assert_eq!(profile, before);
 }

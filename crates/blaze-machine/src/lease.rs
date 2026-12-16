@@ -4,20 +4,27 @@
 //!
 //! - [`Brand<'id>`] + [`with_brand`]: zero-sized invariant lifetime brand tying leases to one ring.
 //! - [`LeasedBuf<'io>`]: compact (`<= 12` bytes), `#[blaze::handle]`, `#[blaze::linear]`, NO `Drop`,
-//!   branded by invariant [`Brand<'io>`] so a lease can never be forged, dropped silently, or
-//!   returned to the wrong ring.
+//!   branded by invariant [`Brand<'io>`] to prevent returns across fresh brand scopes.
 //! - [`ReturnBuf<'io>`]: linear [`Request`] returning a [`LeasedBuf`] to the ring.
 //! - [`BufferRing<'io, WORDS>`]: fixed-capacity inline bitset ring (`WORDS * 64` max slots,
 //!   default `8` words = `512` slots) with O(1) slot tracking, double-return detection, drain
 //!   verification, and [`LeasePlant`] planted-bug controls (rules 43 & 53).
 
-use core::convert::Infallible;
 use core::fmt;
 use core::mem::size_of;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 pub use blaze_fixed::{Brand, with_brand};
 use crate::planted::{NoPlant, Planted, Plants};
 use crate::{Handler, Perform, Request};
+
+static NEXT_RING_ID: AtomicU32 = AtomicU32::new(1);
+
+fn next_ring_id() -> u32 {
+    NEXT_RING_ID
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| cur.checked_add(1))
+        .expect("BufferRing id counter exhausted")
+}
 
 /// Default number of 64-bit bitset words in [`BufferRing`] (`8 * 64 = 512` Rx buffer slots).
 pub const DEFAULT_RING_WORDS: usize = 8;
@@ -32,12 +39,13 @@ pub struct RingBufId(pub u16);
 
 /// Zero-copy Rx buffer lease acquired from a [`BufferRing`].
 ///
-/// Compact (`8` bytes), `#[blaze::handle]`, `#[blaze::linear]`, with NO `Drop`: must be returned
+/// Compact (`12` bytes), `#[blaze::handle]`, `#[blaze::linear]`, with NO `Drop`: must be returned
 /// to its originating ring via [`ReturnBuf`].
 #[blaze::handle]
 #[blaze::linear]
 #[derive(Debug, PartialEq, Eq)]
 pub struct LeasedBuf<'io> {
+    ring_id: u32,
     group: RingGroupId,
     buf_id: RingBufId,
     len: u32,
@@ -78,22 +86,23 @@ impl<'io> LeasedBuf<'io> {
     }
 
     /// Consumes this lease when returning it to its originating [`BufferRing`],
-    /// yielding its `(group, buf_id)` coordinates.
+    /// yielding its `(ring_id, group, buf_id)` coordinates.
     #[blaze::consumes]
     #[inline]
-    fn into_parts(self) -> (RingGroupId, RingBufId) {
-        (self.group, self.buf_id)
+    fn into_parts(self) -> (u32, RingGroupId, RingBufId) {
+        (self.ring_id, self.group, self.buf_id)
     }
 
     #[cfg(test)]
     #[inline]
     pub(crate) const fn new_for_ring(
+        ring_id: u32,
         group: RingGroupId,
         buf_id: RingBufId,
         len: u32,
         brand: Brand<'io>,
     ) -> Self {
-        Self { group, buf_id, len, _brand: brand }
+        Self { ring_id, group, buf_id, len, _brand: brand }
     }
 }
 
@@ -177,9 +186,11 @@ impl Plants for LeasePlant {}
 /// Fixed-capacity inline bitset-tracked kernel provided-buffer ring (`IORING_REGISTER_PBUF_RING`).
 ///
 /// Tracks up to `WORDS * 64` Rx buffer slots in a zero-allocation inline bitset, branded with
-/// invariant [`Brand<'io>`].
+/// invariant [`Brand<'io>`] and a unique runtime `ring_id` so leases cannot be returned across
+/// rings even if a brand and group id are shared.
 #[derive(Debug)]
 pub struct BufferRing<'io, const WORDS: usize = DEFAULT_RING_WORDS> {
+    ring_id: u32,
     group: RingGroupId,
     count: u16,
     outstanding: u16,
@@ -214,6 +225,7 @@ impl<'io, const WORDS: usize> BufferRing<'io, WORDS> {
             return Err(LeaseError::CapacityExceeded { requested: count, max });
         }
         Ok(Self {
+            ring_id: next_ring_id(),
             group,
             count,
             outstanding: 0,
@@ -221,6 +233,12 @@ impl<'io, const WORDS: usize> BufferRing<'io, WORDS> {
             brand,
             in_flight_bits: [0u64; WORDS],
         })
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) const fn ring_id(&self) -> u32 {
+        self.ring_id
     }
 
     /// Buffer group identifier (`bgid`) of this ring.
@@ -244,7 +262,7 @@ impl<'io, const WORDS: usize> BufferRing<'io, WORDS> {
     /// Number of Rx buffer slots currently free in the ring.
     #[inline]
     pub const fn available(&self) -> u16 {
-        self.count.saturating_sub(self.outstanding)
+        self.count - self.outstanding
     }
 
     /// Reports whether `buf_id` is currently leased out.
@@ -265,37 +283,28 @@ impl<'io, const WORDS: usize> BufferRing<'io, WORDS> {
             return Err(LeaseError::RingEmpty);
         }
         let total = usize::from(self.count);
-        let words = total.div_ceil(64).min(WORDS);
-        if words == 0 {
-            return Err(LeaseError::RingEmpty);
-        }
+        // A nonempty ring has 1..=1024 active words, bounded by with_words.
+        let words = total.div_ceil(64);
         let start = usize::from(self.next_word) % words;
         for offset in 0..words {
             let w = (start + offset) % words;
             let base = w * 64;
-            let valid_mask = if base + 64 <= total {
+            let valid_mask = if total - base >= 64 {
                 u64::MAX
             } else {
                 let rem = total - base;
                 (1u64 << rem) - 1
             };
-            let Some(slot) = self.in_flight_bits.get_mut(w) else {
-                continue;
-            };
+            let slot = &mut self.in_flight_bits[w];
             let free_mask = valid_mask & !*slot;
             if free_mask != 0 {
-                let Ok(bit) = usize::try_from(free_mask.trailing_zeros()) else {
-                    continue;
-                };
-                let Ok(id) = u16::try_from(base + bit) else {
-                    return Err(LeaseError::RingEmpty);
-                };
+                let bit = usize::try_from(free_mask.trailing_zeros()).expect("bit below 64");
+                let id = u16::try_from(base + bit).expect("slot below ring capacity");
                 *slot |= 1u64 << bit;
                 self.outstanding += 1;
-                if let Ok(next_w) = u16::try_from(w) {
-                    self.next_word = next_w;
-                }
+                self.next_word = id / 64;
                 return Ok(LeasedBuf {
+                    ring_id: self.ring_id,
                     group: self.group,
                     buf_id: RingBufId(id),
                     len,
@@ -303,7 +312,7 @@ impl<'io, const WORDS: usize> BufferRing<'io, WORDS> {
                 });
             }
         }
-        Err(LeaseError::RingEmpty)
+        unreachable!("provided-buffer count disagrees with occupied slots")
     }
 
     /// Returns a leased Rx buffer to the ring, consuming the linear [`ReturnBuf`] request.
@@ -320,8 +329,8 @@ impl<'io, const WORDS: usize> BufferRing<'io, WORDS> {
         req: ReturnBuf<'io>,
         plant: P,
     ) -> Result<(), LeaseError> {
-        let (group, buf_id) = req.into_lease().into_parts();
-        if group != self.group || buf_id.0 >= self.count {
+        let (ring_id, group, buf_id) = req.into_lease().into_parts();
+        if ring_id != self.ring_id || group != self.group || buf_id.0 >= self.count {
             return Err(LeaseError::InvalidBufId { buf_id });
         }
         let idx = usize::from(buf_id.0);
@@ -338,7 +347,9 @@ impl<'io, const WORDS: usize> BufferRing<'io, WORDS> {
             return Ok(());
         }
         *slot &= !bit;
-        self.outstanding = self.outstanding.saturating_sub(1);
+        self.outstanding = self.outstanding.checked_sub(1).expect("occupied slot counted");
+        // A nearly full ring can immediately reuse the returned slot without scanning.
+        self.next_word = buf_id.0 / 64;
         Ok(())
     }
 
@@ -359,7 +370,12 @@ impl<'io, const WORDS: usize> BufferRing<'io, WORDS> {
 }
 
 impl<'io, const WORDS: usize> Handler<ReturnBuf<'io>> for BufferRing<'io, WORDS> {
-    type Error = Infallible;
+    type Error = LeaseError;
+
+    fn discard(&mut self, #[blaze::consumes] request: ReturnBuf<'io>) -> Result<(), Self::Error> {
+        // Unlike perform, discard has no answer channel for a rejected return.
+        self.release(request)
+    }
 
     fn perform<Out>(
         &mut self,

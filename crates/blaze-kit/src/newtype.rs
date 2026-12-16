@@ -111,33 +111,56 @@ macro_rules! newtype {
                 usize::try_from(self.0).ok()
             }
 
+            // Compare distances before narrowing. Subtracting ordered endpoints
+            // modulo 2^128 gives their exact distance even across signed zero.
+            #[inline(always)]
+            const fn shifted(self, len: $delta, subtract: bool) -> ::core::option::Option<Self> {
+                let negative = (<$dty>::MIN as i128) < 0 && (len.0 as i128) < 0;
+                let amount = if negative { (len.0 as u128).wrapping_neg() } else { len.0 as u128 };
+                let base = self.0 as u128;
+                if negative != subtract {
+                    if amount > base.wrapping_sub(<$pty>::MIN as u128) {
+                        return ::core::option::Option::None;
+                    }
+                    ::core::option::Option::Some(Self(base.wrapping_sub(amount) as $pty))
+                } else {
+                    if amount > (<$pty>::MAX as u128).wrapping_sub(base) {
+                        return ::core::option::Option::None;
+                    }
+                    ::core::option::Option::Some(Self(base.wrapping_add(amount) as $pty))
+                }
+            }
+
             #[inline(always)]
             pub const fn checked_add(self, len: $delta) -> ::core::option::Option<Self> {
-                match self.0.checked_add(len.0 as $pty) {
-                    ::core::option::Option::Some(v) => ::core::option::Option::Some(Self(v)),
-                    ::core::option::Option::None => ::core::option::Option::None,
-                }
+                self.shifted(len, false)
             }
 
             #[inline(always)]
             pub const fn saturating_add(self, len: $delta) -> Self {
-                Self(self.0.saturating_add(len.0 as $pty))
+                match self.checked_add(len) {
+                    ::core::option::Option::Some(v) => v,
+                    ::core::option::Option::None if (<$dty>::MIN as i128) < 0 && (len.0 as i128) < 0 => Self(<$pty>::MIN),
+                    ::core::option::Option::None => Self(<$pty>::MAX),
+                }
             }
 
             #[inline(always)]
             pub const fn checked_sub(self, len: $delta) -> ::core::option::Option<Self> {
-                match self.0.checked_sub(len.0 as $pty) {
-                    ::core::option::Option::Some(v) => ::core::option::Option::Some(Self(v)),
-                    ::core::option::Option::None => ::core::option::Option::None,
-                }
+                self.shifted(len, true)
             }
 
             #[inline(always)]
             pub const fn checked_diff(self, earlier: Self) -> ::core::option::Option<$delta> {
-                match self.0.checked_sub(earlier.0) {
-                    ::core::option::Option::Some(v) => ::core::option::Option::Some($delta(v as $dty)),
-                    ::core::option::Option::None => ::core::option::Option::None,
+                let diff = (self.0 as u128).wrapping_sub(earlier.0 as u128);
+                if self.0 < earlier.0 {
+                    if diff.wrapping_neg() > (<$dty>::MIN as u128).wrapping_neg() {
+                        return ::core::option::Option::None;
+                    }
+                } else if diff > <$dty>::MAX as u128 {
+                    return ::core::option::Option::None;
                 }
+                ::core::option::Option::Some($delta(diff as $dty))
             }
 
             #[inline(always)]
@@ -729,6 +752,37 @@ mod tests {
 
     newtype! {
         view struct ReadOnlyTag(&'static str);
+    }
+
+    newtype! {
+        affine {
+            struct TinyOffset(u8);
+            struct WideDelta(i16);
+            struct TinySpan;
+        }
+    }
+
+    newtype! {
+        affine {
+            struct WideOffset(i16);
+            struct TinyDelta(u8);
+            struct WideSpan;
+        }
+    }
+
+    #[test]
+    fn mixed_width_affine_arithmetic_never_truncates() {
+        let p = TinyOffset::new(1);
+        let large = WideDelta::new(256);
+        assert_eq!(p.checked_add(large), None);
+        assert_eq!(p.checked_sub(large), None);
+        assert_eq!(p.saturating_add(large), TinyOffset::new(255));
+        assert_eq!(p.checked_add(WideDelta::new(-1)), Some(TinyOffset::ZERO));
+        assert_eq!(p.saturating_add(WideDelta::new(i16::MIN)), TinyOffset::ZERO);
+        assert_eq!(p.span(large).slice(b"abc"), None);
+        let low = WideOffset::new(-1);
+        assert_eq!(WideOffset::new(254).checked_diff(low), Some(TinyDelta::new(255)));
+        assert_eq!(WideSpan::between(low, WideOffset::new(255)), None);
     }
 
     #[test]

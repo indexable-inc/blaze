@@ -1,0 +1,51 @@
+{
+  "crate": "blaze-sim",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3885,
+  "fixed": [
+    {
+      "pr": 3885,
+      "lane": "H22",
+      "severity": "P0",
+      "summary": "Harden DPOR/quorum soundness, full-trace replay determinism, storage fault oracles, signed tiny_cap v4 bump, and scaling/publication bounds",
+      "mechanism": "Fixed DPOR disabled-competitor, sleep-blocked race, invalid reversal, and terminal checks (formal/dpor.rs); enforced quorum cardinality preflight and verified timing bounds (formal/quorum.rs); added full-trace replay verification (search.rs, shrink.rs); fixed storage fault coverage and durability oracles (storage.rs); bumped PRIMITIVES replay format to v4 with signed tiny_cap scaling and wide weight/product checks (limits.rs, kept.rs, any_in.rs, draw.rs, tape.rs, scaling.rs); hardened publication ordering and bounds (board.rs, check.rs, guided.rs, differ.rs).",
+      "files": [
+        "crates/blaze-sim/src/any_in.rs",
+        "crates/blaze-sim/src/board.rs",
+        "crates/blaze-sim/src/check.rs",
+        "crates/blaze-sim/src/differ.rs",
+        "crates/blaze-sim/src/draw.rs",
+        "crates/blaze-sim/src/formal/dpor.rs",
+        "crates/blaze-sim/src/formal/quorum.rs",
+        "crates/blaze-sim/src/guided.rs",
+        "crates/blaze-sim/src/kept.rs",
+        "crates/blaze-sim/src/limits.rs",
+        "crates/blaze-sim/src/scaling.rs",
+        "crates/blaze-sim/src/search.rs",
+        "crates/blaze-sim/src/shrink.rs",
+        "crates/blaze-sim/src/storage.rs",
+        "crates/blaze-sim/src/tape.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P2",
+      "summary": "Refresh 2 legacy v1 sim-kept.tapes fixtures in blaze-engine and blaze-glob after blaze-sim v4 PRIMITIVES bump",
+      "files": [
+        "crates/blaze-sim/src/kept.rs"
+      ],
+      "blocked_by": "Unified test sweep updating blaze-engine and blaze-glob sim-kept.tapes fixtures"
+    }
+  ],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Clean deterministic simulation engine; Wave-2 H22 audit complete (#3885)."
+  },
+  "conclusions": [
+    "Wave-2 H22 audit cleared all P0/P1 DPOR, quorum, replay, storage fault, scaling, and ordering defects (#3885).",
+    "v4 PRIMITIVES replay bump requires refreshing 2 v1 sim-kept.tapes fixtures in blaze-engine and blaze-glob during the unified test sweep."
+  ]
+}

@@ -16,20 +16,21 @@ use alloc::{
 use core::fmt::Write as _;
 
 use syntax::{
-    AstNode, Edition, SourceFile, SyntaxKind,
+    AstNode, Edition, LexedStr, SourceFile, SyntaxKind,
     ast::{self, HasArgList, HasLoopBody, HasName, HasVisibility},
 };
 
 use crate::{
     analyze::{
         CInteropInfo, NewtypeCandidate, NewtypeKind, ProcMacroEntry, ProcMacroPattern,
-        StructSmCandidate, line_of_offset,
+        StructSmCandidate, LineIndex,
     },
     catalog::{EffectKind, classify_call_effect, classify_macro_effect},
 };
 
-/// Upper bound on dataflow fixpoint iterations (`bounded-progress`).
-const MAX_DATAFLOW_ITERS: usize = 64;
+// A block index cannot reach usize::MAX in a Vec<BasicBlock>. Keep the public
+// exhaustive refusal enum compatible while distinguishing unsupported lifts.
+const UNSUPPORTED_BLOCK: usize = usize::MAX;
 
 /// A basic block identifier in [`SmCfg`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -167,8 +168,21 @@ pub enum SmRefusalKind {
     NoReturn { block: usize, return_type: String },
 }
 
+impl SmRefusal {
+    fn unsupported(fn_name: String, return_type: String) -> Self {
+        Self { fn_name, kind: SmRefusalKind::NoReturn { block: UNSUPPORTED_BLOCK, return_type } }
+    }
+
+    pub fn is_unsupported(&self) -> bool {
+        matches!(self.kind, SmRefusalKind::NoReturn { block: UNSUPPORTED_BLOCK, .. })
+    }
+}
+
 impl core::fmt::Display for SmRefusal {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        if self.is_unsupported() {
+            return write!(f, "`{}` is not lifted: no faithful state machine for this source", self.fn_name);
+        }
         match &self.kind {
             SmRefusalKind::NoReturn { block, return_type } => write!(
                 f,
@@ -221,6 +235,11 @@ pub fn compile_file_functions_opts(
     alloc_mode: SmAllocMode,
 ) -> Result<Vec<CompiledStateMachine>, SmRefusal> {
     let parse = SourceFile::parse(source, Edition::CURRENT);
+    if !parse.errors().is_empty() {
+        return Err(SmRefusal::unsupported(only_fn.unwrap_or("<file>").to_owned(), String::new()));
+    }
+    let lines = LineIndex::new(source);
+    let mut names = BTreeSet::new();
     let root = parse.tree();
 
     // Pre-scan every function signature in the file so local return types (`let deps = deps_of(...)`)
@@ -238,7 +257,11 @@ pub fn compile_file_functions_opts(
                     continue;
                 }
             }
-            if let Some(compiled) = compile_fn_with_context(source, &func, &fn_sigs, name_prefix, alloc_mode)? {
+            if let Some(compiled) = compile_fn_with_context(&lines, &func, &fn_sigs, name_prefix, alloc_mode)? {
+                if !names.insert(compiled.machine_name.clone()) {
+                    return Err(SmRefusal::unsupported(name, func.ret_type().and_then(|t| t.ty())
+                        .map(|t| t.syntax().text().to_string()).unwrap_or_else(|| "()".to_owned())));
+                }
                 out.push(compiled);
             }
         }
@@ -250,12 +273,18 @@ pub fn compile_file_functions_opts(
 /// `Ok(None)` for a function with no effect to lift.
 pub fn compile_fn(source: &str, func: &ast::Fn) -> Result<Option<CompiledStateMachine>, SmRefusal> {
     let parse = SourceFile::parse(source, Edition::CURRENT);
+    let range = func.syntax().text_range();
+    if !parse.errors().is_empty() ||
+        source.get(usize::from(range.start())..usize::from(range.end())) != Some(func.syntax().text().to_string().as_str())
+    {
+        return Err(SmRefusal::unsupported(func.name().map(|n| n.text().to_string()).unwrap_or_default(), String::new()));
+    }
     let fn_sigs = collect_file_fn_signatures(&parse.tree());
-    compile_fn_with_context(source, func, &fn_sigs, None, SmAllocMode::PlainAlloc)
+    compile_fn_with_context(&LineIndex::new(source), func, &fn_sigs, None, SmAllocMode::PlainAlloc)
 }
 
 fn compile_fn_with_context(
-    source: &str,
+    source: &LineIndex,
     func: &ast::Fn,
     fn_sigs: &BTreeMap<String, String>,
     name_prefix: Option<&str>,
@@ -266,9 +295,20 @@ fn compile_fn_with_context(
         return Ok(None);
     }
 
+    // Bound recursive lowering before descending, including malformed or
+    // extremely deep expression trees.
+    if body.syntax().descendants().any(|node| node.ancestors().nth(128).is_some()) {
+        return Err(SmRefusal::unsupported(
+            func.name().map(|n| n.text().to_string()).unwrap_or_default(),
+            func.ret_type().and_then(|t| t.ty()).map(|t| t.syntax().text().to_string()).unwrap_or_else(|| "()".to_owned()),
+        ));
+    }
     let Some(cfg) = lower_fn_to_cfg(source, func, &body, fn_sigs, name_prefix) else { return Ok(None) };
-    if cfg.suspend_count == 0 {
-        return Ok(None);
+    let unsupported_params = func.param_list().is_some_and(|p| {
+        p.self_param().is_some() || p.params().count() != cfg.params.len()
+    });
+    if unsupported_params || !supported_effects(&body, &cfg) {
+        return Err(SmRefusal::unsupported(cfg.fn_name, cfg.return_type));
     }
     if let Some(open) = open_block_reached(&cfg) {
         return Err(SmRefusal {
@@ -277,7 +317,13 @@ fn compile_fn_with_context(
         });
     }
 
+    let Some(loops) = emission_plan(&cfg) else {
+        return Err(SmRefusal::unsupported(cfg.fn_name, cfg.return_type));
+    };
     let liveness = compute_liveness(&cfg);
+    if liveness.saved_at_suspend.values().flatten().any(|name| !cfg.local_types.contains_key(name)) {
+        return Err(SmRefusal::unsupported(cfg.fn_name, cfg.return_type));
+    }
     let mut effect_kinds = BTreeSet::new();
     for bb in &cfg.blocks {
         if let Terminator::Suspend { effect, .. } = &bb.term {
@@ -285,7 +331,7 @@ fn compile_fn_with_context(
         }
     }
 
-    let sans_io_code = emit_sans_io_machine(&cfg, &liveness, &effect_kinds, alloc_mode);
+    let sans_io_code = emit_sans_io_machine(&cfg, &liveness, &effect_kinds, alloc_mode, &loops);
     let bstd_driver_code = emit_bstd_driver(&cfg, &effect_kinds, alloc_mode);
     let sim_test_code = emit_sim_test(&cfg, &effect_kinds, alloc_mode);
 
@@ -321,7 +367,7 @@ fn collect_file_fn_signatures(root: &SourceFile) -> BTreeMap<String, String> {
 // -----------------------------------------------------------------------------
 
 struct CfgBuilder<'a> {
-    source: &'a str,
+    source: &'a LineIndex,
     fn_sigs: &'a BTreeMap<String, String>,
     blocks: Vec<BasicBlock>,
     cur: BlockId,
@@ -333,7 +379,7 @@ struct CfgBuilder<'a> {
 }
 
 impl<'a> CfgBuilder<'a> {
-    fn new(source: &'a str, fn_sigs: &'a BTreeMap<String, String>) -> Self {
+    fn new(source: &'a LineIndex, fn_sigs: &'a BTreeMap<String, String>) -> Self {
         let entry = BasicBlock { id: BlockId(0), stmts: Vec::new(), term: Terminator::Open };
         Self {
             source,
@@ -419,38 +465,6 @@ impl<'a> CfgBuilder<'a> {
                 let explicit_ty = let_stmt.ty().map(|t| t.syntax().text().to_string().trim().to_owned());
 
                 if let Some(init) = let_stmt.initializer() {
-                    // Handle `let pat = <effect_expr> else { diverge };` cleanly!
-                    if let Some(let_else) = let_stmt.let_else() {
-                        if let Some((effect, unwrap_mode)) = extract_effect_expr(self.source, &init) {
-                            let tmp = format!("__letelse_{}", self.suspend_count);
-                            let tmp_ty = match unwrap_mode {
-                                UnwrapMode::Raw => effect.kind.event_payload_type().to_owned(),
-                                _ => effect.kind.ok_payload_type().to_owned(),
-                            };
-                            let else_blk = let_else
-                                .block_expr()
-                                .map(|b| b.syntax().text().to_string())
-                                .unwrap_or_else(|| "{ return; }".to_owned());
-                            let code = format!("let {pat_txt} = {tmp} else {else_blk};");
-                            let resume = self.new_block();
-                            let sidx = self.suspend_count;
-                            self.suspend_count += 1;
-                            self.finish_with(Terminator::Suspend {
-                                suspend_index: sidx,
-                                effect,
-                                bind: Some(tmp),
-                                bind_mut: false,
-                                bind_type: Some(tmp_ty),
-                                unwrap_mode,
-                                resume,
-                            });
-                            self.cur = resume;
-                            let ty = explicit_ty.or_else(|| Some(effect_ok_inner_type(&pat_txt)));
-                            self.push_stmt(PureStmt { code, defined_var: simple_var, is_mut, var_type: ty });
-                            return;
-                        }
-                    }
-
                     if let Some((effect, unwrap_mode)) = extract_effect_expr(self.source, &init) {
                         let inferred_ty = explicit_ty.unwrap_or_else(|| match unwrap_mode {
                             UnwrapMode::Raw => effect.kind.event_payload_type().to_owned(),
@@ -595,7 +609,7 @@ impl<'a> CfgBuilder<'a> {
                                 let tmp = format!("__iflet_{}", self.suspend_count);
                                 let tmp_ty = match unwrap_mode {
                                     UnwrapMode::Raw => effect.kind.event_payload_type().to_owned(),
-                                    _ => effect.kind.ok_payload_type().to_owned(),
+                                    UnwrapMode::TryPropagate | UnwrapMode::UnwrapOrPanic | UnwrapMode::UnwrapOrDefault => effect.kind.ok_payload_type().to_owned(),
                                 };
                                 let pat = let_expr
                                     .pat()
@@ -668,7 +682,7 @@ impl<'a> CfgBuilder<'a> {
                         let tmp = format!("__match_{}", self.suspend_count);
                         let tmp_ty = match unwrap_mode {
                             UnwrapMode::Raw => effect.kind.event_payload_type().to_owned(),
-                            _ => effect.kind.ok_payload_type().to_owned(),
+                            UnwrapMode::TryPropagate | UnwrapMode::UnwrapOrPanic | UnwrapMode::UnwrapOrDefault => effect.kind.ok_payload_type().to_owned(),
                         };
                         let resume = self.new_block();
                         let sidx = self.suspend_count;
@@ -852,13 +866,45 @@ impl<'a> CfgBuilder<'a> {
             ast::Expr::BlockExpr(blk) => {
                 self.lower_unit_block(blk);
             }
-            _ => {
+            ast::Expr::ClosureExpr(_)
+            | ast::Expr::BreakExpr(_)
+            | ast::Expr::BecomeExpr(_)
+            | ast::Expr::ReturnExpr(_)
+            | ast::Expr::YeetExpr(_)
+            | ast::Expr::YieldExpr(_)
+            | ast::Expr::ContinueExpr(_)
+            | ast::Expr::RangeExpr(_)
+            | ast::Expr::BinExpr(_)
+            | ast::Expr::CastExpr(_)
+            | ast::Expr::LetExpr(_)
+            | ast::Expr::PrefixExpr(_)
+            | ast::Expr::RefExpr(_)
+            | ast::Expr::AwaitExpr(_)
+            | ast::Expr::CallExpr(_)
+            | ast::Expr::FieldExpr(_)
+            | ast::Expr::IndexExpr(_)
+            | ast::Expr::MethodCallExpr(_)
+            | ast::Expr::TryExpr(_)
+            | ast::Expr::ArrayExpr(_)
+            | ast::Expr::AsmExpr(_)
+            | ast::Expr::FormatArgsExpr(_)
+            | ast::Expr::Literal(_)
+            | ast::Expr::MacroExpr(_)
+            | ast::Expr::OffsetOfExpr(_)
+            | ast::Expr::ParenExpr(_)
+            | ast::Expr::PathExpr(_)
+            | ast::Expr::RecordExpr(_)
+            | ast::Expr::TupleExpr(_)
+            | ast::Expr::UnderscoreExpr(_)
+            | ast::Expr::IncludeBytesExpr(_)
+            | ast::Expr::CfgPredExpr(_)
+            | ast::Expr::UnsafeBinderCastExpr(_) => {
                 // Sub-expression hoist any nested effect inside an expression statement (e.g. `foo(fs::read_to_string(p)?)`).
                 if let Some((inner_range, effect, unwrap_mode)) = find_nested_effect(self.source, expr) {
                     let tmp = format!("__eff_{}", self.suspend_count);
                     let tmp_ty = match unwrap_mode {
                         UnwrapMode::Raw => effect.kind.event_payload_type().to_owned(),
-                        _ => effect.kind.ok_payload_type().to_owned(),
+                        UnwrapMode::TryPropagate | UnwrapMode::UnwrapOrPanic | UnwrapMode::UnwrapOrDefault => effect.kind.ok_payload_type().to_owned(),
                     };
                     let erange = expr.syntax().text_range();
                     let es: usize = erange.start().into();
@@ -900,7 +946,7 @@ impl<'a> CfgBuilder<'a> {
             let tmp = format!("__tail_{}", self.suspend_count);
             let ty = match unwrap_mode {
                 UnwrapMode::Raw => effect.kind.event_payload_type().to_owned(),
-                _ => effect.kind.ok_payload_type().to_owned(),
+                UnwrapMode::TryPropagate | UnwrapMode::UnwrapOrPanic | UnwrapMode::UnwrapOrDefault => effect.kind.ok_payload_type().to_owned(),
             };
             let resume = self.new_block();
             let sidx = self.suspend_count;
@@ -935,14 +981,6 @@ impl<'a> CfgBuilder<'a> {
 
 fn block_has_explicit_exit(bb: &BasicBlock) -> bool {
     !matches!(bb.term, Terminator::Open)
-}
-
-fn effect_ok_inner_type(pat: &str) -> String {
-    if pat.contains("Some(") || pat.contains("Ok(") {
-        "String".to_owned()
-    } else {
-        "String".to_owned()
-    }
 }
 
 fn detect_mutations_in_code(code: &str, mut_vars: &mut BTreeSet<String>) {
@@ -988,7 +1026,7 @@ fn detect_mutations_in_code(code: &str, mut_vars: &mut BTreeSet<String>) {
 }
 
 fn lower_fn_to_cfg(
-    source: &str,
+    source: &LineIndex,
     func: &ast::Fn,
     body: &ast::BlockExpr,
     fn_sigs: &BTreeMap<String, String>,
@@ -997,7 +1035,7 @@ fn lower_fn_to_cfg(
     let fn_name = func.name()?.text().to_string();
     let pascal_name = match name_prefix {
         Some(pfx) if !pfx.is_empty() => format!("{}{}", to_pascal_case(pfx), to_pascal_case(&fn_name)),
-        _ => to_pascal_case(&fn_name),
+        None | Some(_) => to_pascal_case(&fn_name),
     };
     let is_pub = func.visibility().is_some();
     let is_async = func.async_token().is_some();
@@ -1114,46 +1152,117 @@ fn own_param_type(ty: &str) -> String {
     t.to_owned()
 }
 
-fn contains_effect(node: &syntax::SyntaxNode) -> bool {
-    for d in node.descendants() {
-        // Ignore effects inside nested closures (executed lazily when invoked, not inline).
-        if d.ancestors().any(|a| a.kind() == SyntaxKind::CLOSURE_EXPR && a != *node) {
-            continue;
-        }
-        match d.kind() {
-            SyntaxKind::AWAIT_EXPR => return true,
-            SyntaxKind::CALL_EXPR => {
-                if let Some(call) = ast::CallExpr::cast(d) {
-                    if let Some(callee) = call.expr() {
-                        let txt: String = callee
-                            .syntax()
-                            .text()
-                            .to_string()
-                            .chars()
-                            .filter(|c| !c.is_whitespace())
-                            .collect();
-                        if classify_call_effect(&txt).is_some() {
-                            return true;
-                        }
-                    }
-                }
-            }
-            SyntaxKind::MACRO_CALL => {
-                if let Some(mc) = ast::MacroCall::cast(d) {
-                    let mname = mc.path().map(|p| p.syntax().text().to_string()).unwrap_or_default();
-                    let leaf = mname.rsplit("::").next().unwrap_or(&mname).trim();
-                    if classify_macro_effect(leaf).is_some() {
-                        return true;
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    false
+fn effect_path(node: &syntax::SyntaxNode) -> Option<String> {
+    let call = ast::CallExpr::cast(node.clone())?;
+    let ast::Expr::PathExpr(path) = call.expr()? else { return None };
+    let path = path.syntax().text().to_string();
+    let compact: String = path.chars().filter(|c| !c.is_whitespace()).collect();
+    let normalized = compact.strip_prefix("::std::").map_or(compact.as_str(), |_| &compact[2..]);
+    classify_call_effect(normalized)?;
+    Some(normalized.strip_prefix("std::").unwrap_or(normalized).to_owned())
 }
 
-fn extract_effect_expr(source: &str, expr: &ast::Expr) -> Option<(EffectCall, UnwrapMode)> {
+fn macro_effect(node: &syntax::SyntaxNode) -> Option<String> {
+    let path = ast::MacroCall::cast(node.clone())?.path()?.syntax().text().to_string();
+    let leaf = path.rsplit("::").next()?.trim();
+    classify_macro_effect(leaf)?;
+    Some(leaf.to_owned())
+}
+
+fn contains_effect(node: &syntax::SyntaxNode) -> bool {
+    node.descendants().any(|d| d.kind() == SyntaxKind::AWAIT_EXPR
+        || effect_path(&d).is_some() || macro_effect(&d).is_some())
+}
+
+/// Broad catalog classifications are useful for analysis but cannot license
+/// execution. In particular, never turn copy/create into a write or a deferred
+/// closure into an unconditional effect. Account for every recognized site.
+fn supported_effects(body: &ast::BlockExpr, cfg: &SmCfg) -> bool {
+    let mut count = 0usize;
+    for node in body.syntax().descendants() {
+        if matches!(node.kind(), SyntaxKind::AWAIT_EXPR | SyntaxKind::BREAK_EXPR | SyntaxKind::CONTINUE_EXPR) {
+            // Labeled jumps, value breaks and jumps embedded in a pure
+            // statement cannot be forwarded into a generated loop.
+            return false;
+        }
+        if let Some(stmt) = ast::LetStmt::cast(node.clone()) {
+            let pat = stmt.pat().map(|p| p.syntax().text().to_string()).unwrap_or_default();
+            if stmt.let_else().is_some() || (pat != "_" && extract_simple_ident(&pat).is_none()) {
+                return false;
+            }
+        }
+        if let Some(for_expr) = ast::ForExpr::cast(node.clone()) {
+            if contains_effect(&node) {
+                // This lowering materializes a Vec<String>. Never eagerly
+                // collect an arbitrary (possibly infinite) iterator.
+                let iter = for_expr.iterable().map(|e| e.syntax().text().to_string()).unwrap_or_default();
+                if cfg.local_types.get(&iter).map(String::as_str) != Some("Vec<String>") {
+                    return false;
+                }
+            }
+        }
+        if let Some(path) = effect_path(&node) {
+            let arity = match path.as_str() {
+                "fs::read_to_string" | "fs::read" | "env::var" | "thread::sleep" => 1,
+                "fs::write" => 2,
+                "time::Instant::now" | "Instant::now" | "time::SystemTime::now" | "SystemTime::now" => 0,
+                _ => return false,
+            };
+            if ast::CallExpr::cast(node).and_then(|call| call.arg_list()).map(|a| a.args().count()) != Some(arity) {
+                return false;
+            }
+            count += 1;
+        } else if let Some(name) = macro_effect(&node) {
+            if name != "println" && name != "eprintln" {
+                return false;
+            }
+            count += 1;
+        }
+    }
+    if count == 0 || cfg.suspend_count != count {
+        return false;
+    }
+    let mut names: BTreeSet<&str> = cfg.params.iter().map(|(name, _)| name.as_str()).collect();
+    // A return or ? left inside copied text would exit step() with the
+    // source function's value, bypassing Step::Done.
+    let has_exit = |text: &str| {
+        let lex = LexedStr::new(Edition::CURRENT, text);
+        (0..lex.len()).any(|idx| matches!(lex.text(idx), "return" | "?"))
+    };
+    for bb in &cfg.blocks {
+        if bb.stmts.iter().any(|stmt| has_exit(&stmt.code)) {
+            return false;
+        }
+        let residual_exit = match &bb.term {
+            Terminator::Branch { cond, .. } => has_exit(cond),
+            Terminator::Match { scrutinee, arms } => has_exit(scrutinee) || arms.iter().any(|(pat, _)| has_exit(pat)),
+            Terminator::Suspend { effect, .. } => effect.args.iter().any(|arg| has_exit(arg)),
+            Terminator::Return(value) => has_exit(value),
+            Terminator::Goto(_) | Terminator::Open => false,
+        };
+        if residual_exit {
+            return false;
+        }
+        for name in bb.stmts.iter().filter_map(|s| s.defined_var.as_deref()) {
+            if !names.insert(name) {
+                return false;
+            }
+        }
+        if let Terminator::Suspend { bind, unwrap_mode, .. } = &bb.term {
+            if *unwrap_mode == UnwrapMode::TryPropagate && !cfg.returns_result {
+                return false;
+            }
+            if let Some(name) = bind {
+                if !names.insert(name.as_str()) {
+                    return false;
+                }
+            }
+        }
+    }
+    !names.contains("__effect") && !names.contains("__res")
+}
+
+fn extract_effect_expr(source: &LineIndex, expr: &ast::Expr) -> Option<(EffectCall, UnwrapMode)> {
     let mut mode = UnwrapMode::Raw;
     let mut owned: Option<ast::Expr> = None;
 
@@ -1161,6 +1270,9 @@ fn extract_effect_expr(source: &str, expr: &ast::Expr) -> Option<(EffectCall, Un
         let cur = owned.as_ref().unwrap_or(expr);
         match cur {
             ast::Expr::TryExpr(t) => {
+                if mode != UnwrapMode::Raw {
+                    return None;
+                }
                 mode = UnwrapMode::TryPropagate;
                 owned = Some(t.expr()?);
             }
@@ -1175,7 +1287,7 @@ fn extract_effect_expr(source: &str, expr: &ast::Expr) -> Option<(EffectCall, Un
                         kind: EffectKind::AwaitFuture,
                         args: vec![inner_txt],
                         raw_expr: expr.syntax().text().to_string().trim().to_owned(),
-                        line: line_of_offset(source, off),
+                        line: source.at(off),
                     },
                     mode,
                 ));
@@ -1183,19 +1295,12 @@ fn extract_effect_expr(source: &str, expr: &ast::Expr) -> Option<(EffectCall, Un
             ast::Expr::MethodCallExpr(mc) => {
                 let mname = mc.name_ref().map(|n| n.text().to_string()).unwrap_or_default();
                 match mname.as_str() {
-                    "unwrap" | "expect" | "unwrap_or_else" => {
-                        if mode == UnwrapMode::Raw {
-                            mode = UnwrapMode::UnwrapOrPanic;
-                        }
+                    "unwrap" if mode == UnwrapMode::Raw => {
+                        mode = UnwrapMode::UnwrapOrPanic;
                         owned = Some(mc.receiver()?);
                     }
-                    "unwrap_or_default" => {
-                        if mode == UnwrapMode::Raw {
-                            mode = UnwrapMode::UnwrapOrDefault;
-                        }
-                        owned = Some(mc.receiver()?);
-                    }
-                    "map_err" | "context" | "with_context" | "ok" | "send_json" | "call" | "output" => {
+                    "unwrap_or_default" if mode == UnwrapMode::Raw => {
+                        mode = UnwrapMode::UnwrapOrDefault;
                         owned = Some(mc.receiver()?);
                     }
                     _ => break,
@@ -1225,7 +1330,7 @@ fn extract_effect_expr(source: &str, expr: &ast::Expr) -> Option<(EffectCall, Un
                                 kind,
                                 args,
                                 raw_expr: expr.syntax().text().to_string().trim().to_owned(),
-                                line: line_of_offset(source, off),
+                                line: source.at(off),
                             },
                             mode,
                         ));
@@ -1236,7 +1341,7 @@ fn extract_effect_expr(source: &str, expr: &ast::Expr) -> Option<(EffectCall, Un
             ast::Expr::MacroExpr(me) => {
                 if let Some(mc) = me.macro_call() {
                     let mname = mc.path().map(|p| p.syntax().text().to_string()).unwrap_or_default();
-                    let leaf = mname.rsplit("::").next().unwrap_or(&mname).trim();
+                    let leaf = mname.strip_prefix("::std::").or_else(|| mname.strip_prefix("std::")).unwrap_or(&mname);
                     if let Some(kind) = classify_macro_effect(leaf) {
                         let args_txt = mc
                             .token_tree()
@@ -1259,9 +1364,13 @@ fn extract_effect_expr(source: &str, expr: &ast::Expr) -> Option<(EffectCall, Un
                         return Some((
                             EffectCall {
                                 kind,
-                                args: vec![format!("format!({args_txt})")],
+                                args: vec![if args_txt.is_empty() {
+                                    "format!(\"\")".to_owned()
+                                } else {
+                                    format!("format!({args_txt}\n)")
+                                }],
                                 raw_expr: expr.syntax().text().to_string().trim().to_owned(),
-                                line: line_of_offset(source, off),
+                                line: source.at(off),
                             },
                             mode,
                         ));
@@ -1272,30 +1381,55 @@ fn extract_effect_expr(source: &str, expr: &ast::Expr) -> Option<(EffectCall, Un
             ast::Expr::ParenExpr(p) => {
                 owned = Some(p.expr()?);
             }
-            _ => break,
+            ast::Expr::ClosureExpr(_)
+            | ast::Expr::BreakExpr(_)
+            | ast::Expr::BecomeExpr(_)
+            | ast::Expr::ReturnExpr(_)
+            | ast::Expr::YeetExpr(_)
+            | ast::Expr::YieldExpr(_)
+            | ast::Expr::ContinueExpr(_)
+            | ast::Expr::RangeExpr(_)
+            | ast::Expr::BinExpr(_)
+            | ast::Expr::CastExpr(_)
+            | ast::Expr::LetExpr(_)
+            | ast::Expr::PrefixExpr(_)
+            | ast::Expr::RefExpr(_)
+            | ast::Expr::FieldExpr(_)
+            | ast::Expr::IndexExpr(_)
+            | ast::Expr::ArrayExpr(_)
+            | ast::Expr::AsmExpr(_)
+            | ast::Expr::BlockExpr(_)
+            | ast::Expr::ForExpr(_)
+            | ast::Expr::FormatArgsExpr(_)
+            | ast::Expr::IfExpr(_)
+            | ast::Expr::Literal(_)
+            | ast::Expr::LoopExpr(_)
+            | ast::Expr::MatchExpr(_)
+            | ast::Expr::OffsetOfExpr(_)
+            | ast::Expr::PathExpr(_)
+            | ast::Expr::RecordExpr(_)
+            | ast::Expr::TupleExpr(_)
+            | ast::Expr::UnderscoreExpr(_)
+            | ast::Expr::WhileExpr(_)
+            | ast::Expr::IncludeBytesExpr(_)
+            | ast::Expr::CfgPredExpr(_)
+            | ast::Expr::UnsafeBinderCastExpr(_) => break,
         }
     }
     None
 }
 
 fn find_nested_effect(
-    source: &str,
+    source: &LineIndex,
     root: &ast::Expr,
 ) -> Option<(syntax::TextRange, EffectCall, UnwrapMode)> {
-    if root.syntax().kind() == SyntaxKind::CLOSURE_EXPR {
-        return None;
-    }
-    for node in root.syntax().descendants().skip(1) {
-        if node.ancestors().any(|a| a.kind() == SyntaxKind::CLOSURE_EXPR) {
-            continue;
-        }
-        if let Some(sub) = ast::Expr::cast(node) {
-            if let Some((eff, mode)) = extract_effect_expr(source, &sub) {
-                return Some((sub.syntax().text_range(), eff, mode));
-            }
-        }
-    }
-    None
+    // Only a direct argument to a path call can move here without crossing
+    // a conditional, short circuit, deferred closure or earlier argument.
+    let ast::Expr::CallExpr(call) = root else { return None };
+    let ast::Expr::PathExpr(_) = call.expr()? else { return None };
+    let arg = call.arg_list()?.args().next()?;
+    let (effect, mode) = extract_effect_expr(source, &arg)?;
+    Some((arg.syntax().text_range(), effect, mode))
 }
 
 fn extract_simple_ident(pat: &str) -> Option<String> {
@@ -1482,7 +1616,7 @@ pub fn compute_liveness(cfg: &SmCfg) -> LivenessInfo {
         for stmt in &bb.stmts {
             let rhs = match stmt.code.split_once('=') {
                 Some((_, r)) if stmt.defined_var.is_some() => r,
-                _ => stmt.code.as_str(),
+                Some(_) | None => stmt.code.as_str(),
             };
             for ident in scan_identifiers(rhs) {
                 if let Some(&loc) = all_locals.get(ident.as_str()) {
@@ -1525,8 +1659,15 @@ pub fn compute_liveness(cfg: &SmCfg) -> LivenessInfo {
                 }
             }
             Terminator::Match { scrutinee, arms } => {
-                for (_, target) in arms {
+                for (pattern_and_guard, target) in arms {
                     preds[target.0].push(idx);
+                    for ident in scan_identifiers(pattern_and_guard) {
+                        if let Some(&loc) = all_locals.get(ident.as_str()) {
+                            if !defined_so_far.contains(loc) {
+                                block_uses[idx].insert(loc);
+                            }
+                        }
+                    }
                 }
                 for ident in scan_identifiers(scrutinee) {
                     if let Some(&loc) = all_locals.get(ident.as_str()) {
@@ -1558,9 +1699,9 @@ pub fn compute_liveness(cfg: &SmCfg) -> LivenessInfo {
     let mut avail_out: Vec<NameSet<'_>> = (0..n).map(|_| all_locals.iter().copied().collect()).collect();
     avail_in[cfg.entry.0] = entry_params;
 
-    let mut iter = 0;
-    while iter < MAX_DATAFLOW_ITERS {
-        iter += 1;
+    // Availability descends from the finite universe, liveness ascends from
+    // empty. Only convergence certifies either result, even for long back edges.
+    loop {
         let mut changed = false;
         for idx in 0..n {
             if idx != cfg.entry.0 {
@@ -1597,9 +1738,7 @@ pub fn compute_liveness(cfg: &SmCfg) -> LivenessInfo {
     let mut live_in = vec![NameSet::new(); n];
     let mut live_out = vec![NameSet::new(); n];
 
-    iter = 0;
-    while iter < MAX_DATAFLOW_ITERS {
-        iter += 1;
+    loop {
         let mut changed = false;
         for idx in (0..n).rev() {
             let mut out = NameSet::new();
@@ -1679,59 +1818,48 @@ pub fn compute_liveness(cfg: &SmCfg) -> LivenessInfo {
 }
 
 fn scan_identifiers(code: &str) -> Vec<String> {
+    let lex = LexedStr::new(Edition::CURRENT, code);
     let mut out = Vec::new();
-    let bytes = code.as_bytes();
-    let mut i = 0;
-    let mut in_str = false;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'"' {
-            in_str = !in_str;
-            i += 1;
+    let mut dot = false;
+    for i in 0..lex.len() {
+        let kind = lex.kind(i);
+        if kind.is_trivia() {
             continue;
         }
-        if in_str {
-            if b == b'\\' && i + 1 < bytes.len() {
-                i += 2;
-                continue;
-            }
-            // Rust 2021+ format-string captures: `"{ident}"` or `"{ident:?}"`.
-            if b == b'{' {
-                if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
-                    i += 2;
+        let text = lex.text(i);
+        if kind == SyntaxKind::IDENT && !dot {
+            out.push(text.to_owned());
+        } else if kind == SyntaxKind::STRING {
+            // Capture names and dynamic width/precision arguments inside a single
+            // string token. Quotes inside raw strings cannot affect later tokens.
+            let mut chars = text.char_indices().peekable();
+            while let Some((_, ch)) = chars.next() {
+                if ch != '{' {
                     continue;
                 }
-                let start = i + 1;
-                if start < bytes.len() && (bytes[start].is_ascii_alphabetic() || bytes[start] == b'_') {
-                    let mut end = start + 1;
-                    while end < bytes.len()
-                        && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
-                    {
-                        end += 1;
+                if matches!(chars.peek(), Some((_, '{'))) {
+                    chars.next();
+                    continue;
+                }
+                let mut first = true;
+                while let Some((start, c)) = chars.next() {
+                    if c == '}' {
+                        break;
                     }
-                    if end < bytes.len() && (bytes[end] == b'}' || bytes[end] == b':') {
-                        out.push(code[start..end].to_owned());
-                        i = end;
-                        continue;
+                    if c == '_' || c.is_alphabetic() {
+                        while chars.peek().is_some_and(|(_, c)| *c == '_' || c.is_alphanumeric()) {
+                            chars.next();
+                        }
+                        let end = chars.peek().map_or(text.len(), |(i, _)| *i);
+                        if first || text[end..].starts_with('$') {
+                            out.push(text[start..end].to_owned());
+                        }
                     }
+                    first = false;
                 }
             }
-            i += 1;
-            continue;
         }
-        if b.is_ascii_alphabetic() || b == b'_' {
-            let start = i;
-            i += 1;
-            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
-            }
-            let preceded_by_dot = start > 0 && bytes[start - 1] == b'.';
-            if !preceded_by_dot {
-                out.push(code[start..i].to_owned());
-            }
-        } else {
-            i += 1;
-        }
+        dot = text == "." && !dot;
     }
     out
 }
@@ -1774,6 +1902,7 @@ fn emit_sans_io_machine(
     liveness: &LivenessInfo,
     effect_kinds: &BTreeSet<EffectKind>,
     alloc_mode: SmAllocMode,
+    loops: &BTreeSet<BlockId>,
 ) -> String {
     let vis = if cfg.is_pub { "pub " } else { "" };
     let p = &cfg.pascal_name;
@@ -1912,7 +2041,7 @@ fn emit_sans_io_machine(
                         .local_types
                         .get(var)
                         .map(String::as_str)
-                        .unwrap_or("String");
+                        .expect("saved types verified before emission");
                     let mapped = alloc_type(raw_ty, alloc_mode);
                     let _ = write!(out, "{var}: {mapped}, ");
                 }
@@ -2001,7 +2130,7 @@ fn emit_sans_io_machine(
         let _ = writeln!(out, "}}, {p}Event::Start) => {{");
     }
     let mut visited = BTreeSet::new();
-    emit_block_transition(&mut out, cfg, liveness, cfg.entry, 4, &mut visited, alloc_mode);
+    emit_block_transition(&mut out, cfg, liveness, cfg.entry, 4, &mut visited, alloc_mode, loops);
     let _ = writeln!(out, "            }}");
 
     // One arm per suspension state!
@@ -2045,12 +2174,16 @@ fn emit_sans_io_machine(
                 let _ = writeln!(out, "{p}Event::{ev_name}(__res)) => {{");
             }
 
-            if !payload_is_unit {
-                let mkw = if *bind_mut || bind.as_ref().is_some_and(|b| cfg.mut_vars.contains(b)) {
-                    "mut "
-                } else {
-                    ""
-                };
+            let mkw = if *bind_mut || bind.as_ref().is_some_and(|b| cfg.mut_vars.contains(b)) {
+                "mut "
+            } else {
+                ""
+            };
+            if payload_is_unit {
+                if let Some(name) = bind {
+                    let _ = writeln!(out, "                let {mkw}{name} = ();");
+                }
+            } else {
                 match (bind, unwrap_mode) {
                     (Some(b), UnwrapMode::TryPropagate) if cfg.returns_result => {
                         let _ = writeln!(
@@ -2064,7 +2197,7 @@ fn emit_sans_io_machine(
                     (Some(b), UnwrapMode::UnwrapOrDefault) => {
                         let _ = writeln!(out, "                let {mkw}{b} = __res.unwrap_or_default();");
                     }
-                    (Some(b), _) => {
+                    (Some(b), UnwrapMode::Raw) => {
                         let _ = writeln!(out, "                let {mkw}{b} = __res;");
                     }
                     (None, UnwrapMode::TryPropagate) if cfg.returns_result => {
@@ -2073,14 +2206,23 @@ fn emit_sans_io_machine(
                             "                if let Err(e) = __res {{ return {p}Step::Done(Err(e.into())); }}"
                         );
                     }
-                    (None, _) => {
+                    (None, UnwrapMode::UnwrapOrPanic) => {
+                        let _ = writeln!(out, "                __res.expect(\"effect failed\");");
+                    }
+                    (None, UnwrapMode::UnwrapOrDefault) => {
+                        let _ = writeln!(out, "                let _ = __res.unwrap_or_default();");
+                    }
+                    (Some(_) | None, UnwrapMode::TryPropagate) => {
+                        unreachable!("non-Result propagation refused before emission")
+                    }
+                    (None, UnwrapMode::Raw) => {
                         let _ = writeln!(out, "                let _ = __res;");
                     }
                 }
             }
 
             let mut arm_visited = BTreeSet::new();
-            emit_block_transition(&mut out, cfg, liveness, *resume, 4, &mut arm_visited, alloc_mode);
+            emit_block_transition(&mut out, cfg, liveness, *resume, 4, &mut arm_visited, alloc_mode, loops);
             let _ = writeln!(out, "            }}");
         }
     }
@@ -2096,22 +2238,36 @@ fn emit_sans_io_machine(
     out
 }
 
-/// Detect whether `header` is reachable from itself without crossing a `Suspend` (a synchronous
-/// loop back-edge). If so, we wrap it in a real Rust `loop { ... }` with `continue;` instead of
-/// unrolling!
-fn is_sync_loop_header(cfg: &SmCfg, target: BlockId) -> bool {
-    let mut stack = Vec::new();
-    let mut seen = BTreeSet::new();
-    push_sync_succs(&cfg.blocks[target.0].term, &mut stack);
-    while let Some(cur) = stack.pop() {
-        if cur == target {
-            return true;
-        }
-        if seen.insert(cur) {
-            push_sync_succs(&cfg.blocks[cur.0].term, &mut stack);
+/// Follow exactly the paths the inlining emitter will visit, stopping at
+/// back-edges. Refuse unbounded recursion depth and superlinear duplication
+/// before allocating output. A repeated node on the active path needs a label.
+fn emission_plan(cfg: &SmCfg) -> Option<BTreeSet<BlockId>> {
+    let mut loops = BTreeSet::new();
+    let mut active = BTreeSet::new();
+    let mut pending = vec![(cfg.entry, false)];
+    for bb in &cfg.blocks {
+        if let Terminator::Suspend { resume, .. } = &bb.term {
+            pending.push((*resume, false));
         }
     }
-    false
+    let mut copies = vec![0usize; cfg.blocks.len()];
+    let mut next = Vec::new();
+    while let Some((id, exiting)) = pending.pop() {
+        if exiting {
+            active.remove(&id);
+        } else if !active.insert(id) {
+            loops.insert(id);
+        } else {
+            copies[id.0] += 1;
+            if copies[id.0] > 32 || active.len() > 128 {
+                return None;
+            }
+            pending.push((id, true));
+            push_sync_succs(&cfg.blocks[id.0].term, &mut next);
+            pending.extend(next.drain(..).map(|to| (to, false)));
+        }
+    }
+    Some(loops)
 }
 
 fn push_sync_succs(term: &Terminator, stack: &mut Vec<BlockId>) {
@@ -2130,6 +2286,33 @@ fn push_sync_succs(term: &Terminator, stack: &mut Vec<BlockId>) {
     }
 }
 
+// Parse a statement in block context. Only complete, unqualified expressions
+// own replacements. Macro token trees, comments and literals are opaque.
+fn explicit_alloc_stmt(code: &str) -> String {
+    let prefix = "fn __stmt(){";
+    let text = format!("{prefix}{code}\n}}");
+    let parse = SourceFile::parse(&text, Edition::CURRENT);
+    let mut edits = Vec::new();
+    for node in parse.tree().syntax().descendants() {
+        let range = node.text_range();
+        let start = usize::from(range.start());
+        let end = usize::from(range.end());
+        let original = &text[start..end];
+        let (len, replacement) = if node.kind() == SyntaxKind::MACRO_CALL && original.starts_with("format!(") {
+            ("format!(".len(), "bstd::mem::format_in!(alloc, ")
+        } else if node.kind() == SyntaxKind::CALL_EXPR && original == "Vec::new()" {
+            (original.len(), "bstd::vec::Vec::new_in(alloc)")
+        } else if node.kind() == SyntaxKind::CALL_EXPR && original == "String::new()" {
+            (original.len(), "bstd::mem::String::new_in(alloc)")
+        } else {
+            continue;
+        };
+        let offset = start - prefix.len();
+        edits.push(crate::rewrite::SpanEdit { start: offset, end: offset + len, replacement: replacement.to_owned() });
+    }
+    crate::rewrite::apply_span_edits(code, edits)
+}
+
 /// Emit the synchronous body of basic block `bb_id` up to its next suspension or return.
 /// Synchronous loop headers emit a genuine Rust `loop { ... }` with labelled `continue 'bb_<id>;`
 /// so cyclic CFGs NEVER blow a recursion depth limit!
@@ -2141,6 +2324,7 @@ fn emit_block_transition(
     indent: usize,
     active_loops: &mut BTreeSet<BlockId>,
     alloc_mode: SmAllocMode,
+    loops: &BTreeSet<BlockId>,
 ) {
     let pad = " ".repeat(indent * 4);
     let p = &cfg.pascal_name;
@@ -2151,7 +2335,7 @@ fn emit_block_transition(
         return;
     }
 
-    let is_loop = is_sync_loop_header(cfg, bb_id);
+    let is_loop = loops.contains(&bb_id);
     let inner_indent = if is_loop {
         active_loops.insert(bb_id);
         let _ = writeln!(out, "{pad}'bb_{}: loop {{", bb_id.0);
@@ -2164,10 +2348,7 @@ fn emit_block_transition(
     let bb = &cfg.blocks[bb_id.0];
     for stmt in &bb.stmts {
         let code = if alloc_mode == SmAllocMode::BstdExplicitAlloc {
-            stmt.code
-                .replace("format!(", "bstd::mem::format_in!(alloc, ")
-                .replace("Vec::new()", "bstd::vec::Vec::new_in(alloc)")
-                .replace("String::new()", "bstd::mem::String::new_in(alloc)")
+            explicit_alloc_stmt(&stmt.code)
         } else {
             stmt.code.clone()
         };
@@ -2203,22 +2384,22 @@ fn emit_block_transition(
         }
         Terminator::Branch { cond, then_bb, else_bb } => {
             let _ = writeln!(out, "{ipad}if {cond} {{");
-            emit_block_transition(out, cfg, liveness, *then_bb, inner_indent + 1, active_loops, alloc_mode);
+            emit_block_transition(out, cfg, liveness, *then_bb, inner_indent + 1, active_loops, alloc_mode, loops);
             let _ = writeln!(out, "{ipad}}} else {{");
-            emit_block_transition(out, cfg, liveness, *else_bb, inner_indent + 1, active_loops, alloc_mode);
+            emit_block_transition(out, cfg, liveness, *else_bb, inner_indent + 1, active_loops, alloc_mode, loops);
             let _ = writeln!(out, "{ipad}}}");
         }
         Terminator::Match { scrutinee, arms } => {
             let _ = writeln!(out, "{ipad}match {scrutinee} {{");
             for (pat, arm_bb) in arms {
                 let _ = writeln!(out, "{ipad}    {pat} => {{");
-                emit_block_transition(out, cfg, liveness, *arm_bb, inner_indent + 2, active_loops, alloc_mode);
+                emit_block_transition(out, cfg, liveness, *arm_bb, inner_indent + 2, active_loops, alloc_mode, loops);
                 let _ = writeln!(out, "{ipad}    }}");
             }
             let _ = writeln!(out, "{ipad}}}");
         }
         Terminator::Goto(target) => {
-            emit_block_transition(out, cfg, liveness, *target, inner_indent, active_loops, alloc_mode);
+            emit_block_transition(out, cfg, liveness, *target, inner_indent, active_loops, alloc_mode, loops);
         }
         Terminator::Return(expr) => {
             let _ = writeln!(out, "{ipad}self.state = {done_val};");
@@ -2240,11 +2421,25 @@ fn emit_block_transition(
 
 fn format_path_arg(arg: &str, local_types: &BTreeMap<String, String>, alloc_mode: SmAllocMode) -> String {
     let bare = arg.trim().trim_start_matches('&').trim();
-    let is_pathbuf = local_types
-        .get(bare)
-        .is_some_and(|t| t == "PathBuf" || t.ends_with("::PathBuf"))
-        || arg.contains("PathBuf")
-        || arg.contains(".join(");
+    let is_path = |name: &str| {
+        local_types.get(name).is_some_and(|t| t == "PathBuf" || t.ends_with("::PathBuf"))
+            || name.starts_with("PathBuf::")
+            || name.starts_with("std::path::PathBuf::")
+            || name.starts_with("Path::new(")
+            || name.starts_with("std::path::Path::new(")
+    };
+    let is_pathbuf = is_path(bare) || (bare.contains("join") && {
+        let parsed = ast::Expr::parse(bare, Edition::CURRENT);
+        let mut receiver = parsed.syntax_node();
+        while let Some(call) = ast::MethodCallExpr::cast(receiver.clone()) {
+            if !call.name_ref().is_some_and(|name| name.text() == "join") {
+                break;
+            }
+            let Some(base) = call.receiver() else { break };
+            receiver = base.syntax().clone();
+        }
+        is_path(&receiver.text().to_string())
+    });
     match (is_pathbuf, alloc_mode) {
         (true, SmAllocMode::BstdExplicitAlloc) => {
             format!("bstd::mem::format_in!(alloc, \"{{}}\", ({arg}).display())")
@@ -2317,7 +2512,7 @@ fn format_effect_ctor(
             format!("{pascal}Effect::{stem}")
         }
         EffectKind::Sleep => {
-            format!("{pascal}Effect::Sleep {{ duration_ms: ({arg0}).as_millis() as u64 }}")
+            format!("{pascal}Effect::Sleep {{ duration_ms: u64::try_from(({arg0}).as_millis()).expect(\"sleep duration exceeds u64 milliseconds\") }}")
         }
         EffectKind::NetConnect | EffectKind::NetListen => {
             let a = format_str_arg(arg0, alloc_mode);
@@ -2495,7 +2690,7 @@ fn emit_bstd_driver(
             EffectKind::ReadWallClock => {
                 let _ = writeln!(
                     out,
-                    "                    {p}Effect::ReadWallClock => {p}Event::ReadWallClockDone(clock.wall(cx).map(|w| w.as_ns()).unwrap_or(0)),"
+                    "                    {p}Effect::ReadWallClock => {p}Event::ReadWallClockDone(clock.wall(cx).expect(\"read wall clock\").as_ns()),"
                 );
             }
             EffectKind::Sleep => {
@@ -2533,7 +2728,11 @@ fn emit_bstd_driver(
                     "                    {p}Effect::HttpPost {{ url, body }} => {{ let _ = (cx, http, &url, &body); {p}Event::HttpPostDone(Err({ue})) }}"
                 );
             }
-            other => {
+            other @ (EffectKind::ReadArgs | EffectKind::CreateDir | EffectKind::RemoveFile
+                | EffectKind::RenameFile | EffectKind::ReadDir | EffectKind::StatFile
+                | EffectKind::Random | EffectKind::NetConnect | EffectKind::NetListen
+                | EffectKind::NetRead | EffectKind::NetWrite | EffectKind::RunProcess
+                | EffectKind::SpawnThread | EffectKind::AwaitFuture) => {
                 let stem = other.variant_stem();
                 let payload = other.event_payload_type();
                 if payload == "()" {
@@ -2580,12 +2779,12 @@ fn emit_sim_test(
         let _ = write!(out, "alloc");
         first = false;
     }
-    for (_, ty) in &cfg.params {
+    for _ in &cfg.params {
         if !first {
             let _ = write!(out, ", ");
         }
         first = false;
-        let _ = write!(out, "Default::default() /* {ty} */");
+        let _ = write!(out, "Default::default()");
     }
     let _ = writeln!(out, ");");
     let _ = writeln!(out, "    let mut step = m.step({p}Event::Start);");
@@ -2629,7 +2828,12 @@ fn emit_sim_test(
             | EffectKind::SpawnThread => {
                 format!("{p}Effect::{stem}")
             }
-            _ => format!("{p}Effect::{stem} {{ .. }}"),
+            EffectKind::ReadFileString | EffectKind::ReadFileBytes | EffectKind::WriteFile
+            | EffectKind::CreateDir | EffectKind::RemoveFile | EffectKind::RenameFile
+            | EffectKind::ReadDir | EffectKind::StatFile | EffectKind::ReadEnv | EffectKind::Sleep
+            | EffectKind::NetConnect | EffectKind::NetListen | EffectKind::NetRead | EffectKind::NetWrite
+            | EffectKind::HttpGet | EffectKind::HttpPost | EffectKind::RunProcess
+            | EffectKind::WriteOut | EffectKind::WriteErr | EffectKind::AwaitFuture => format!("{p}Effect::{stem} {{ .. }}"),
         };
         let _ = writeln!(out, "                    {pattern} => {sample},");
     }
@@ -2646,6 +2850,11 @@ fn emit_sim_test(
 // 4. Implicit-State Struct Splitter
 // -----------------------------------------------------------------------------
 
+/// Keep untrusted source fragments inside the single generated comment line.
+fn comment_text(text: &str) -> String {
+    text.replace(['\r', '\n'], " ")
+}
+
 pub fn compile_struct_sm(cand: &StructSmCandidate) -> String {
     let name = &cand.name;
     let mut out = String::new();
@@ -2653,7 +2862,7 @@ pub fn compile_struct_sm(cand: &StructSmCandidate) -> String {
         out,
         "// Generated by blaze-bstd-convert from `{}` ({}:{}): {}",
         name,
-        cand.file,
+        comment_text(&cand.file),
         cand.line,
         cand.reason()
     );
@@ -2662,7 +2871,7 @@ pub fn compile_struct_sm(cand: &StructSmCandidate) -> String {
     let _ = writeln!(out, "#[derive(Debug, Clone, PartialEq)]");
     let _ = writeln!(out, "pub enum {name}State {{");
     let _ = writeln!(out, "    Init,");
-    if !cand.phase_fields.is_empty() || !cand.bool_flag_fields.is_empty() {
+    if !cand.phase_fields.is_empty() || !cand.bool_flag_fields.is_empty() || !cand.option_fields.is_empty() {
         let _ = writeln!(out, "    Active {{");
         for (fname, fty) in &cand.phase_fields {
             let _ = writeln!(out, "        {fname}: {fty},");
@@ -2682,7 +2891,7 @@ pub fn compile_struct_sm(cand: &StructSmCandidate) -> String {
     let _ = writeln!(out, "#[derive(Debug)]");
     let _ = writeln!(out, "pub enum {name}Effect {{");
     for (fname, fty) in &cand.io_fields {
-        let _ = writeln!(out, "    /// Driven by `{fname}: {fty}` in the thin bstd driver.");
+        let _ = writeln!(out, "    /// Driven by `{fname}: {}` in the thin bstd driver.", comment_text(fty));
         let _ = writeln!(out, "    Io_{}(Vec<u8>),", to_pascal_case(fname));
     }
     let _ = writeln!(out, "    ScheduleTimer {{ at_ns: u64 }},");
@@ -2726,7 +2935,7 @@ pub fn compile_struct_sm(cand: &StructSmCandidate) -> String {
         let _ = writeln!(out, "pub struct {name}Driver {{");
         let _ = writeln!(out, "    pub core: {name}Core,");
         for (fname, fty) in &cand.io_fields {
-            let _ = writeln!(out, "    // Migrate `{fty}` to its `bstd` handle (`bstd::net::Conn`, `bstd::clock::Instant`, `bstd::fs::File`).");
+            let _ = writeln!(out, "    // Migrate `{}` to its `bstd` handle (`bstd::net::Conn`, `bstd::clock::Instant`, `bstd::fs::File`).", comment_text(fty));
             let _ = writeln!(out, "    pub {fname}: {fty},");
         }
         let _ = writeln!(out, "}}");
@@ -2740,6 +2949,7 @@ pub fn compile_struct_sm(cand: &StructSmCandidate) -> String {
 // -----------------------------------------------------------------------------
 
 pub fn generate_comptime_scaffold(crate_name: &str, entries: &[ProcMacroEntry]) -> String {
+    let crate_name = comment_text(crate_name);
     let mut out = String::new();
     let _ = writeln!(
         out,
@@ -2767,21 +2977,22 @@ pub fn generate_comptime_scaffold(crate_name: &str, entries: &[ProcMacroEntry]) 
 
     let _ = writeln!(out, "/// Compile-time field count of any struct `T` with zero proc macros.");
     let _ = writeln!(out, "pub const fn field_count<T: 'static>() -> usize {{");
-    let _ = writeln!(out, "    match Type::of::<T>().kind {{");
-    let _ = writeln!(out, "        TypeKind::Struct(s) => s.fields.len(),");
-    let _ = writeln!(out, "        _ => panic!(\"expected a struct type for comptime reflection\"),");
-    let _ = writeln!(out, "    }}");
+    let _ = writeln!(out, "    let TypeKind::Struct(s) = Type::of::<T>().kind else {{");
+    let _ = writeln!(out, "        panic!(\"expected a struct type for comptime reflection\")");
+    let _ = writeln!(out, "    }};");
+    let _ = writeln!(out, "    s.fields.len()");
     let _ = writeln!(out, "}}\n");
 
     for entry in entries {
         let label = entry.derive_name.as_deref().unwrap_or(&entry.fn_name);
         let pascal = to_pascal_case(label);
+        let label = comment_text(label);
         let _ = writeln!(
             out,
             "// Replaces `#[{}({})]` from {}:{} ({})",
             entry.kind.as_str(),
             label,
-            entry.file,
+            comment_text(&entry.file),
             entry.line,
             entry.pattern.comptime_recommendation()
         );
@@ -2816,9 +3027,10 @@ pub fn generate_comptime_scaffold(crate_name: &str, entries: &[ProcMacroEntry]) 
 /// `build.rs` (`cc`, `cmake`, `cxx-build`, `bindgen`, `pkg-config`).
 pub fn generate_blaze_c_toml_section(info: &CInteropInfo) -> String {
     let mut out = String::new();
+    use crate::rewrite::toml_string;
     let _ = writeln!(out, "[package.metadata.blaze.c]");
     if !info.source_files.is_empty() {
-        let items: Vec<String> = info.source_files.iter().map(|s| format!("\"{s}\"")).collect();
+        let items: Vec<String> = info.source_files.iter().map(|s| toml_string(s)).collect();
         let _ = writeln!(out, "sources = [{}]", items.join(", "));
     } else if info.is_cpp {
         let _ = writeln!(out, "# sources = [\"vendor/**/*.cc\"]");
@@ -2826,7 +3038,7 @@ pub fn generate_blaze_c_toml_section(info: &CInteropInfo) -> String {
         let _ = writeln!(out, "# sources = [\"vendor/**/*.c\"]");
     }
     if !info.include_dirs.is_empty() {
-        let items: Vec<String> = info.include_dirs.iter().map(|s| format!("\"{s}\"")).collect();
+        let items: Vec<String> = info.include_dirs.iter().map(|s| toml_string(s)).collect();
         let _ = writeln!(out, "include = [{}]", items.join(", "));
     }
     if !info.defines.is_empty() {
@@ -2835,13 +3047,13 @@ pub fn generate_blaze_c_toml_section(info: &CInteropInfo) -> String {
             .iter()
             .map(|(k, v)| {
                 let val = v.as_deref().unwrap_or("1");
-                format!("{k} = \"{val}\"")
+                format!("{} = {}", toml_string(k), toml_string(val))
             })
             .collect();
         let _ = writeln!(out, "define = {{ {} }}", pairs.join(", "));
     }
     if let Some(std_flag) = &info.std_flag {
-        let _ = writeln!(out, "std = \"{std_flag}\"");
+        let _ = writeln!(out, "std = {}", toml_string(std_flag));
     } else if info.is_cpp {
         let _ = writeln!(out, "std = \"c++20\"");
     }
@@ -2852,7 +3064,8 @@ pub fn generate_blaze_c_toml_section(info: &CInteropInfo) -> String {
 /// `cc`, `cmake`, `cxx`, `autocxx`, and `pkg-config` `build.rs` scripts (decisions D174 & D176).
 pub fn generate_c_interop_scaffold(crate_name: &str, info: &CInteropInfo) -> String {
     let mut out = String::new();
-    let tools: Vec<&str> = info.tools.iter().map(String::as_str).collect();
+    let tools: Vec<String> = info.tools.iter().map(|tool| comment_text(tool)).collect();
+    let crate_name = comment_text(crate_name);
     let macro_name = info.import_macro();
     let lang = if info.is_cpp { "C++" } else { "C" };
     let mod_name: String = crate_name
@@ -2861,7 +3074,13 @@ pub fn generate_c_interop_scaffold(crate_name: &str, info: &CInteropInfo) -> Str
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' })
         .collect();
-    let mod_ident = if mod_name.is_empty() { "ffi".to_owned() } else { mod_name };
+    let mod_ident = if mod_name.is_empty() || mod_name == "_" || mod_name.starts_with(|c: char| c.is_ascii_digit())
+        || SyntaxKind::from_keyword(&mod_name, Edition::CURRENT).is_some()
+    {
+        format!("ffi_{mod_name}")
+    } else {
+        mod_name
+    };
 
     let _ = writeln!(
         out,
@@ -2891,7 +3110,7 @@ pub fn generate_c_interop_scaffold(crate_name: &str, info: &CInteropInfo) -> Str
             "//! Replace these `include!(concat!(env!(\"OUT_DIR\"), ...))` bindgen sites with `use crate::c_interop_migration::{mod_ident}::*;`:"
         );
         for site in &info.out_dir_includes {
-            let _ = writeln!(out, "//!   - `{site}`");
+            let _ = writeln!(out, "//!   - `{}`", comment_text(site));
         }
     }
     let _ = writeln!(out, "#![no_std]\n");
@@ -2903,21 +3122,26 @@ pub fn generate_c_interop_scaffold(crate_name: &str, info: &CInteropInfo) -> Str
         let _ = writeln!(out, "    header \"{mod_ident}.{ext}\";");
     } else {
         for h in &info.headers {
-            let _ = writeln!(out, "    header \"{h}\";");
+            let _ = writeln!(out, "    header {h:?};");
         }
     }
     for dir in &info.include_dirs {
-        let _ = writeln!(out, "    include \"{dir}\";");
+        let _ = writeln!(out, "    include {dir:?};");
     }
     for (k, v) in &info.defines {
+        if k.is_empty() || k.starts_with(|ch: char| ch.is_ascii_digit()) || !k.bytes().all(|b| b == b'_' || b.is_ascii_alphanumeric()) {
+            let message = format!("invalid C define identifier: {k}");
+            let _ = writeln!(out, "}}\ncompile_error!({message:?});");
+            return out;
+        }
         if let Some(val) = v {
-            let _ = writeln!(out, "    define {k} = \"{val}\";");
+            let _ = writeln!(out, "    define {k} = {val:?};");
         } else {
             let _ = writeln!(out, "    define {k};");
         }
     }
     if let Some(std_flag) = &info.std_flag {
-        let _ = writeln!(out, "    std \"{std_flag}\";");
+        let _ = writeln!(out, "    std {std_flag:?};");
     } else if info.is_cpp {
         let _ = writeln!(out, "    std \"c++20\";");
     }
@@ -2934,6 +3158,7 @@ pub fn write_newtypes_scaffold(
     candidates: &[NewtypeCandidate],
     out: &mut impl core::fmt::Write,
 ) {
+    let crate_name = comment_text(crate_name);
     let _ = writeln!(
         out,
         "//! Explicit zero-cost domain newtypes for `{crate_name}` (`bstd::newtype!`, rules 76 & 85)."
@@ -3009,7 +3234,8 @@ pub fn write_newtypes_scaffold(
         let _ = writeln!(
             out,
             "// - {}:{} ({}) `{}: {}` -> `{}`",
-            c.file, c.line, c.owner, c.name, c.raw_type, c.suggestion
+            comment_text(&c.file), c.line, comment_text(&c.owner), comment_text(&c.name),
+            comment_text(&c.raw_type), comment_text(&c.suggestion)
         );
     }
 }

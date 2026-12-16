@@ -66,6 +66,7 @@ pub use crate::lock::EnvVar;
 
 impl<'a> ArenaGuard<'a, EnvVar<'a>> {
     pub(crate) fn upsert(&mut self, var: EnvVar<'a>) -> Result<(), EnvError> using alloc: Alloc<'a> {
+        var.validate()?;
         for existing in self.as_mut_slice() {
             if existing.key == var.key {
                 existing.value = var.value;
@@ -85,6 +86,22 @@ pub struct PkgSpec<'a> {
     pub bin: &'a str,
     pub target: HostPlatform,
     pub cap_profile: CapProfile,
+}
+
+impl<'a> ArenaGuard<'a, PkgSpec<'a>> {
+    fn append_package(&mut self, pkg: PkgSpec<'a>) -> Result<(), EnvError> using alloc: Alloc<'a> {
+        if !pkg.bin.is_empty() && !crate::lock::is_safe_relative_path(pkg.bin) {
+            return Err(EnvError::MalformedWireLine { line: 0, what: "invalid package binary path" });
+        }
+        self.append(pkg)
+    }
+
+    fn sort_packages(&mut self) {
+        self.as_mut_slice().sort_unstable_by(|a, b| {
+            (a.name, a.target, a.version_req, a.source, a.bin, a.cap_profile)
+                .cmp(&(b.name, b.target, b.version_req, b.source, b.bin, b.cap_profile))
+        });
+    }
 }
 
 impl<'a> PkgSpec<'a> {
@@ -143,7 +160,7 @@ impl<'a> PkgSpec<'a> {
 }
 
 /// Pure deterministic build action (Buck2-style rule action, statically typed in Blaze).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub struct RuleAction<'a> {
     pub program: &'a str,
     pub args: &'a [&'a str],
@@ -151,7 +168,7 @@ pub struct RuleAction<'a> {
 }
 
 /// Declarative pure build rule (`BuildRule` in `blaze.rs`).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub struct BuildRule<'a> {
     pub name: &'a str,
     pub inputs: &'a [&'a str],
@@ -190,7 +207,7 @@ impl<'a> RepoEnv<'a> {
 
     /// Appends a package specification.
     pub fn with_pkg(mut self, arena: Arena<'a>, pkg: PkgSpec<'a>) -> Result<RepoEnv<'a>, EnvError> {
-        with alloc = arena.alloc() { self.packages.append(pkg) }?;
+        with alloc = arena.alloc() { self.packages.append_package(pkg) }?;
         Ok(self)
     }
 
@@ -217,11 +234,9 @@ impl<'a> RepoEnv<'a> {
 
     /// Sorts packages, vars, and rules into canonical order (Rule 25).
     pub fn canonicalize(&mut self) {
-        self.packages
-            .as_mut_slice()
-            .sort_unstable_by(|a, b| (a.name, a.target, a.version_req).cmp(&(b.name, b.target, b.version_req)));
+        self.packages.sort_packages();
         self.vars.as_mut_slice().sort_unstable_by(|a, b| a.key.cmp(b.key));
-        self.rules.as_mut_slice().sort_unstable_by(|a, b| a.name.cmp(b.name));
+        self.rules.as_mut_slice().sort_unstable();
     }
 
     /// Computes the canonical domain-separated BLAKE3 digest of this `RepoEnv`.
@@ -284,6 +299,19 @@ pub struct ServiceSpec<'a> {
     pub auto_start: bool,
 }
 
+impl ServiceSpec<'_> {
+    fn validate(&self) -> Result<(), EnvError> {
+        if self.name.contains('/') || !crate::lock::is_safe_relative_path(self.name) {
+            return Err(EnvError::MalformedWireLine { line: 0, what: "invalid service name" });
+        }
+        let path = self.exec_path.strip_prefix('/').unwrap_or(self.exec_path);
+        if !crate::lock::is_safe_relative_path(path) {
+            return Err(EnvError::MalformedWireLine { line: 0, what: "invalid service executable path" });
+        }
+        Ok(())
+    }
+}
+
 /// Layer 2: User home environment specification (`~/.blaze/home.rs`, replaces Home Manager).
 ///
 /// Works **standalone** on macOS or any Linux distro (`blaze home switch`) AND can be embedded
@@ -320,7 +348,7 @@ impl<'a> HomeSpec<'a> {
 
     /// Adds a user package (attested `BZBT01` + `.blzcap` profile).
     pub fn with_pkg(mut self, arena: Arena<'a>, pkg: PkgSpec<'a>) -> Result<HomeSpec<'a>, EnvError> {
-        with alloc = arena.alloc() { self.packages.append(pkg) }?;
+        with alloc = arena.alloc() { self.packages.append_package(pkg) }?;
         Ok(self)
     }
 
@@ -330,6 +358,9 @@ impl<'a> HomeSpec<'a> {
         arena: Arena<'a>,
         dot: DotfileSpec<'a>,
     ) -> Result<HomeSpec<'a>, EnvError> {
+        if !crate::lock::is_safe_relative_path(dot.rel_path) {
+            return Err(EnvError::MalformedWireLine { line: 0, what: "invalid home-relative dotfile path" });
+        }
         for existing in self.dotfiles.as_mut_slice() {
             if existing.rel_path == dot.rel_path {
                 *existing = dot;
@@ -365,6 +396,7 @@ impl<'a> HomeSpec<'a> {
         arena: Arena<'a>,
         service: ServiceSpec<'a>,
     ) -> Result<HomeSpec<'a>, EnvError> {
+        service.validate()?;
         for existing in self.services.as_mut_slice() {
             if existing.name == service.name {
                 *existing = service;
@@ -377,9 +409,7 @@ impl<'a> HomeSpec<'a> {
 
     /// Sorts all collections into canonical order.
     pub fn canonicalize(&mut self) {
-        self.packages
-            .as_mut_slice()
-            .sort_unstable_by(|a, b| (a.name, a.target, a.version_req).cmp(&(b.name, b.target, b.version_req)));
+        self.packages.sort_packages();
         self.dotfiles.as_mut_slice().sort_unstable_by(|a, b| a.rel_path.cmp(b.rel_path));
         self.vars.as_mut_slice().sort_unstable_by(|a, b| a.key.cmp(b.key));
         self.shells.as_mut_slice().sort_unstable();
@@ -510,7 +540,7 @@ impl<'a> SystemSpec<'a> {
 
     /// Adds a system-wide attested package.
     pub fn with_pkg(mut self, arena: Arena<'a>, pkg: PkgSpec<'a>) -> Result<SystemSpec<'a>, EnvError> {
-        with alloc = arena.alloc() { self.packages.append(pkg) }?;
+        with alloc = arena.alloc() { self.packages.append_package(pkg) }?;
         Ok(self)
     }
 
@@ -520,6 +550,7 @@ impl<'a> SystemSpec<'a> {
         arena: Arena<'a>,
         service: ServiceSpec<'a>,
     ) -> Result<SystemSpec<'a>, EnvError> {
+        service.validate()?;
         for existing in self.services.as_mut_slice() {
             if existing.name == service.name {
                 *existing = service;
@@ -590,9 +621,7 @@ impl<'a> SystemSpec<'a> {
 
     /// Canonicalizes all sorted tables across system and embedded home layers.
     pub fn canonicalize(&mut self) {
-        self.packages
-            .as_mut_slice()
-            .sort_unstable_by(|a, b| (a.name, a.target, a.version_req).cmp(&(b.name, b.target, b.version_req)));
+        self.packages.sort_packages();
         self.services.as_mut_slice().sort_unstable_by(|a, b| a.name.cmp(b.name));
         self.darwin_defaults
             .as_mut_slice()
@@ -782,6 +811,13 @@ struct StrBinding<'a> {
     value: &'a str,
 }
 
+#[derive(Clone, Copy)]
+struct EvalScope<'a> {
+    bindings: usize,
+    builder: Option<&'a str>,
+    skip_else: bool,
+}
+
 /// Forbidden ambient/impure identifiers inside `#[blaze::pure]` configs (`EffectSet::EMPTY`).
 const FORBIDDEN_EFFECT_IDENTS: &[&str] = &[
     "unsafe",
@@ -825,10 +861,18 @@ impl<'a> PureBlazeEval<'a> {
         let mut offset: usize = 0;
         let mut line: u32 = 1;
 
+        // The lexer stores byte lengths in u32. Reject unrepresentable input before lexing.
+        if u32::try_from(source.len()).is_err() {
+            return Err(EnvError::BoundsExceeded {
+                what: "pure config source bytes",
+                limit: usize::try_from(u32::MAX).unwrap_or(usize::MAX),
+            });
+        }
         for tok in tokenize(source, FrontmatterAllowed::No, Cpu::BASELINE) {
-            let tok_len = usize::try_from(tok.len).unwrap_or(0);
-            let end = offset.saturating_add(tok_len).min(source.len());
-            let slice = source.get(offset..end).unwrap_or("");
+            let bad_span = EnvError::PureEvalSyntax { line, what: "invalid token byte range" };
+            let tok_len = usize::try_from(tok.len).map_err(|_| bad_span)?;
+            let end = offset.checked_add(tok_len).ok_or(bad_span)?;
+            let slice = source.get(offset..end).ok_or(bad_span)?;
             let tok_line = line;
 
             for &b in slice.as_bytes() {
@@ -838,21 +882,27 @@ impl<'a> PureBlazeEval<'a> {
             }
             offset = end;
 
-            match tok.kind {
-                TokenKind::Whitespace
-                | TokenKind::LineComment { .. }
-                | TokenKind::BlockComment { .. } => continue,
-                TokenKind::Ident => {
-                    for &banned in FORBIDDEN_EFFECT_IDENTS {
-                        if slice == banned {
-                            return Err(EnvError::PureEvalDisallowedEffect {
-                                line: tok_line,
-                                token: banned,
-                            });
-                        }
+            if matches!(tok.kind, TokenKind::BlockComment { terminated: false, .. }) {
+                return Err(EnvError::PureEvalSyntax { line: tok_line, what: "unclosed block comment" });
+            }
+            if matches!(
+                tok.kind,
+                TokenKind::Whitespace | TokenKind::LineComment { .. } | TokenKind::BlockComment { .. }
+            ) {
+                continue;
+            }
+            if tok.kind == TokenKind::RawIdent {
+                return Err(EnvError::PureEvalSyntax { line: tok_line, what: "unsupported raw identifier" });
+            }
+            if tok.kind == TokenKind::Ident {
+                for &banned in FORBIDDEN_EFFECT_IDENTS {
+                    if slice == banned {
+                        return Err(EnvError::PureEvalDisallowedEffect {
+                            line: tok_line,
+                            token: banned,
+                        });
                     }
                 }
-                _ => {}
             }
 
             if tokens.len() >= budget.max_tokens {
@@ -914,21 +964,16 @@ impl<'a> PureBlazeEval<'a> {
 
     #[inline]
     fn tick(&mut self) -> Result<(), EnvError> {
-        self.steps = self.steps.saturating_add(1);
-        if self.steps > self.budget.max_steps {
+        if self.steps >= self.budget.max_steps {
             return Err(EnvError::PureEvalStepBudgetExceeded { max_steps: self.budget.max_steps });
         }
+        self.steps += 1;
         Ok(())
     }
 
     #[inline]
     fn peek(&self) -> Option<LexTok<'a>> {
         self.tokens.as_slice().get(self.pos).copied()
-    }
-
-    #[inline]
-    fn peek_at(&self, delta: usize) -> Option<LexTok<'a>> {
-        self.tokens.as_slice().get(self.pos.saturating_add(delta)).copied()
     }
 
     #[inline]
@@ -947,12 +992,7 @@ impl<'a> PureBlazeEval<'a> {
     }
 
     fn bind_str(&mut self, arena: Arena<'a>, name: &'a str, value: &'a str) -> Result<(), EnvError> {
-        for existing in self.bindings.as_mut_slice() {
-            if existing.name == name {
-                existing.value = value;
-                return Ok(());
-            }
-        }
+        // Append shadowing bindings so a completed branch can restore the outer scope.
         if self.bindings.len() >= self.budget.max_bindings {
             return Err(EnvError::BoundsExceeded {
                 what: "pure config bindings",
@@ -963,7 +1003,7 @@ impl<'a> PureBlazeEval<'a> {
     }
 
     fn lookup_str(&self, name: &str) -> Option<&'a str> {
-        for b in self.bindings.as_slice() {
+        for b in self.bindings.as_slice().iter().rev() {
             if b.name == name {
                 return Some(b.value);
             }
@@ -979,9 +1019,7 @@ impl<'a> PureBlazeEval<'a> {
                 if self.peek().is_some_and(|t| t.kind == TokenKind::Bang) {
                     self.bump();
                 }
-                if self.peek().is_some_and(|t| t.kind == TokenKind::OpenBracket) {
-                    self.skip_balanced(TokenKind::OpenBracket, TokenKind::CloseBracket)?;
-                }
+                self.skip_balanced(TokenKind::OpenBracket, TokenKind::CloseBracket)?;
             } else {
                 break;
             }
@@ -1020,7 +1058,7 @@ impl<'a> PureBlazeEval<'a> {
         let line = self.current_line();
         match self.bump() {
             Some(tok) if tok.kind == kind => Ok(tok),
-            _ => Err(EnvError::PureEvalSyntax { line, what }),
+            Some(_) | None => Err(EnvError::PureEvalSyntax { line, what }),
         }
     }
 
@@ -1028,7 +1066,7 @@ impl<'a> PureBlazeEval<'a> {
         let line = self.current_line();
         match self.bump() {
             Some(tok) if tok.kind == TokenKind::Ident && tok.text == expected => Ok(()),
-            _ => Err(EnvError::PureEvalSyntax { line, what: expected }),
+            Some(_) | None => Err(EnvError::PureEvalSyntax { line, what: expected }),
         }
     }
 
@@ -1037,33 +1075,27 @@ impl<'a> PureBlazeEval<'a> {
         let Some(tok) = self.bump() else {
             return Err(EnvError::PureEvalSyntax { line, what: "expected string literal or binding" });
         };
-        match tok.kind {
-            TokenKind::Literal { kind: LiteralKind::Str { terminated: true }, .. } => {
-                unescape_str_literal(tok.text, tok.line, arena)
-            }
-            TokenKind::Ident => {
-                // Support `host.arch`, `host.os`, `host.triple()` or frozen `const`/`let` binding.
-                if self.peek().is_some_and(|t| t.kind == TokenKind::Dot) {
-                    self.bump();
-                    let field = self.expect_kind(TokenKind::Ident, "expected field or method name")?;
-                    if self.peek().is_some_and(|t| t.kind == TokenKind::OpenParen) {
-                        self.skip_balanced(TokenKind::OpenParen, TokenKind::CloseParen)?;
-                    }
-                    if tok.text == "host" {
-                        return match field.text {
-                            "arch" => Ok(self.host.arch),
-                            "os" => Ok(self.host.os),
-                            "triple" => Ok(self.host.platform.triple()),
-                            _ => Err(EnvError::PureEvalUnknownBinding { line: field.line }),
-                        };
-                    }
-                    return Err(EnvError::PureEvalUnknownBinding { line: tok.line });
-                }
-                self.lookup_str(tok.text)
-                    .ok_or(EnvError::PureEvalUnknownBinding { line: tok.line })
-            }
-            _ => Err(EnvError::PureEvalSyntax { line, what: "expected string expression" }),
+        if matches!(tok.kind, TokenKind::Literal { kind: LiteralKind::Str { terminated: true }, .. }) {
+            return unescape_str_literal(tok.text, tok.line, arena);
         }
+        if tok.kind != TokenKind::Ident {
+            return Err(EnvError::PureEvalSyntax { line, what: "expected string expression" });
+        }
+        if tok.text == "host" && self.peek().is_some_and(|t| t.kind == TokenKind::Dot) {
+            self.bump();
+            let field = self.expect_kind(TokenKind::Ident, "expected field or method name")?;
+            if self.peek().is_some_and(|t| t.kind == TokenKind::OpenParen) {
+                self.bump();
+                self.expect_kind(TokenKind::CloseParen, "target methods take no arguments")?;
+            }
+            return match field.text {
+                "arch" => Ok(self.host.arch),
+                "os" => Ok(self.host.os),
+                "triple" => Ok(self.host.platform.triple()),
+                _ => Err(EnvError::PureEvalUnknownBinding { line: field.line }),
+            };
+        }
+        self.lookup_str(tok.text).ok_or(EnvError::PureEvalUnknownBinding { line: tok.line })
     }
 
     fn parse_u16_value(&mut self) -> Result<u16, EnvError> {
@@ -1071,15 +1103,13 @@ impl<'a> PureBlazeEval<'a> {
         let Some(tok) = self.bump() else {
             return Err(EnvError::PureEvalSyntax { line, what: "expected u16 integer literal" });
         };
-        match tok.kind {
-            TokenKind::Literal { kind: LiteralKind::Int { .. }, .. } => {
-                parse_u16_literal(tok.text).ok_or(EnvError::PureEvalSyntax {
-                    line,
-                    what: "integer literal out of u16 range",
-                })
-            }
-            _ => Err(EnvError::PureEvalSyntax { line, what: "expected u16 integer literal" }),
+        if !matches!(tok.kind, TokenKind::Literal { kind: LiteralKind::Int { .. }, .. }) {
+            return Err(EnvError::PureEvalSyntax { line, what: "expected u16 integer literal" });
         }
+        parse_u16_literal(tok.text).ok_or(EnvError::PureEvalSyntax {
+            line,
+            what: "integer literal out of u16 range",
+        })
     }
 
     fn parse_bool_expr(&mut self) -> Result<bool, EnvError> {
@@ -1099,12 +1129,14 @@ impl<'a> PureBlazeEval<'a> {
         } else if tok.kind == TokenKind::Ident && tok.text == "false" {
             false
         } else if tok.kind == TokenKind::Ident
+            && tok.text == "host"
             && self.peek().is_some_and(|t| t.kind == TokenKind::Dot)
         {
             self.bump();
             let method = self.expect_kind(TokenKind::Ident, "expected target predicate method")?;
             if self.peek().is_some_and(|t| t.kind == TokenKind::OpenParen) {
-                self.skip_balanced(TokenKind::OpenParen, TokenKind::CloseParen)?;
+                self.bump();
+                self.expect_kind(TokenKind::CloseParen, "target predicates take no arguments")?;
             }
             match method.text {
                 "is_darwin" => self.host.is_darwin(),
@@ -1123,94 +1155,101 @@ impl<'a> PureBlazeEval<'a> {
         Ok(if neg { !base } else { base })
     }
 
-    fn parse_const_or_let_binding(&mut self, arena: Arena<'a>) -> Result<bool, EnvError> {
-        let Some(tok) = self.peek() else {
-            return Ok(false);
-        };
-        if tok.kind != TokenKind::Ident || (tok.text != "const" && tok.text != "let") {
-            return Ok(false);
-        }
-        self.bump();
-        if self.peek().is_some_and(|t| t.kind == TokenKind::Ident && t.text == "mut") {
+    fn binding_name(&mut self) -> Result<&'a str, EnvError> {
+        self.bump(); // const or let
+        if self.peek().is_some_and(|t| t.text == "mut") {
             self.bump();
         }
         let name = self.expect_kind(TokenKind::Ident, "expected binding name")?;
-        // Skip optional `: Type` annotation up to `=`.
-        while let Some(next) = self.peek() {
-            self.tick()?;
-            if next.kind == TokenKind::Eq {
-                self.bump();
-                break;
-            }
-            if next.kind == TokenKind::Semi {
-                return Err(EnvError::PureEvalSyntax {
-                    line: next.line,
-                    what: "expected `=` in binding",
-                });
-            }
+        if self.peek().is_some_and(|t| t.kind == TokenKind::Colon) {
             self.bump();
+            if self.peek().is_some_and(|t| t.kind == TokenKind::And) {
+                self.bump();
+                if self.peek().is_some_and(|t| t.text == "'static") {
+                    self.bump();
+                }
+            }
+            self.expect_kind(TokenKind::Ident, "expected binding type")?;
         }
-        // Only capture string bindings here; builder-typed `let` is handled in body statements.
-        let save = self.pos;
-        if let Ok(val) = self.parse_str_value(arena) {
-            self.expect_kind(TokenKind::Semi, "expected `;` after string binding")?;
-            self.bind_str(arena, name.text, val)?;
-            return Ok(true);
-        }
-        // Restore so caller can handle builder `let env = Env::new()...;`.
-        self.pos = save.saturating_sub(2);
-        Ok(false)
+        self.expect_kind(TokenKind::Eq, "expected `=` in binding")?;
+        Ok(name.text)
     }
 
-    /// Scans top-level `const` bindings and enters `fn <fn_name>(...) -> ... { ... }`.
-    fn seek_entry_fn(&mut self, fn_name: &'static str, arena: Arena<'a>) -> Result<(), EnvError> {
+    fn bind_value(&mut self, arena: Arena<'a>, name: &'a str) -> Result<(), EnvError> {
+        let value = self.parse_str_value(arena)?;
+        self.expect_kind(TokenKind::Semi, "expected `;` after string binding")?;
+        self.bind_str(arena, name, value)
+    }
+
+    /// Consume every top-level item. A second entrypoint or malformed trailing
+    /// source must not silently change which configuration is selected.
+    fn eval_entry_fn(
+        &mut self,
+        fn_name: &'static str,
+        arena: Arena<'a>,
+        mut evaluate: impl FnMut(&mut Self) -> Result<(), EnvError>,
+    ) -> Result<(), EnvError> {
+        let mut found = false;
         while self.peek().is_some() {
             self.tick()?;
             self.skip_attributes()?;
-            let Some(tok) = self.peek() else { break };
-
-            if tok.kind == TokenKind::Ident && tok.text == "use" {
-                while let Some(t) = self.bump() {
+            if self.peek().is_some_and(|t| t.text == "pub") {
+                self.bump();
+            }
+            let tok = self.peek().ok_or(EnvError::PureEvalSyntax {
+                line: self.current_line(),
+                what: "expected top-level item",
+            })?;
+            if tok.text == "use" {
+                self.bump();
+                loop {
                     self.tick()?;
-                    if t.kind == TokenKind::Semi {
+                    let part = self.bump().ok_or(EnvError::PureEvalSyntax {
+                        line: tok.line,
+                        what: "missing `;` after import",
+                    })?;
+                    if part.kind == TokenKind::Semi {
                         break;
+                    }
+                    if part.text == "fn" || part.text == "const" || part.text == "pub" {
+                        return Err(EnvError::PureEvalSyntax { line: part.line, what: "unterminated import" });
                     }
                 }
                 continue;
             }
-            if tok.kind == TokenKind::Ident && tok.text == "pub" {
-                self.bump();
+            if tok.text == "const" {
+                let name = self.binding_name()?;
+                self.bind_value(arena, name)?;
                 continue;
             }
-            if tok.kind == TokenKind::Ident && tok.text == "const" {
-                if self.parse_const_or_let_binding(arena)? {
-                    continue;
-                }
-            }
-            if tok.kind == TokenKind::Ident && tok.text == "fn" {
+            self.expect_ident("fn")?;
+            let name = self.expect_kind(TokenKind::Ident, "expected function name")?;
+            self.skip_balanced(TokenKind::OpenParen, TokenKind::CloseParen)?;
+            if self.peek().is_some_and(|t| t.kind == TokenKind::Minus) {
                 self.bump();
-                let name = self.expect_kind(TokenKind::Ident, "expected function name")?;
-                // Skip `(params)` and optional `-> RetType` up to `{`.
-                while let Some(next) = self.peek() {
-                    self.tick()?;
-                    if next.kind == TokenKind::OpenBrace {
-                        break;
-                    }
-                    self.bump();
+                self.expect_kind(TokenKind::Gt, "expected `->`")?;
+                self.expect_kind(TokenKind::Ident, "expected function return type")?;
+            }
+            if name.text == fn_name {
+                if found {
+                    return Err(EnvError::PureEvalSyntax { line: name.line, what: "duplicate entrypoint" });
                 }
-                if name.text == fn_name {
-                    self.expect_kind(TokenKind::OpenBrace, "expected `{` opening function body")?;
-                    return Ok(());
-                }
+                found = true;
+                self.expect_kind(TokenKind::OpenBrace, "expected `{` opening function body")?;
+                let outer = self.bindings.len();
+                evaluate(self)?;
+                self.bindings.rows.as_mut().expect("live bindings").truncate(outer);
+            } else {
                 self.skip_balanced(TokenKind::OpenBrace, TokenKind::CloseBrace)?;
-                continue;
             }
-            self.bump();
         }
-        Err(EnvError::PureEvalSyntax {
-            line: 1,
-            what: "missing required `#[blaze::pure]` entrypoint function",
-        })
+        if !found {
+            return Err(EnvError::PureEvalSyntax {
+                line: 1,
+                what: "missing required `#[blaze::pure]` entrypoint function",
+            });
+        }
+        Ok(())
     }
 
     fn parse_pkg_arg(&mut self, arena: Arena<'a>) -> Result<PkgSpec<'a>, EnvError> {
@@ -1228,25 +1267,25 @@ impl<'a> PureBlazeEval<'a> {
         }
         self.expect_kind(TokenKind::CloseParen, "expected `)` closing `Pkg` constructor")?;
 
-        let source = match ctor.text {
-            "attested" => PkgSource::Attested,
-            "release" => PkgSource::Release,
-            "registry" => PkgSource::Registry,
-            "repo" => PkgSource::Repo,
+        let target = self.host.platform;
+        let mut pkg = match ctor.text {
+            "attested" => PkgSpec::attested(name, version, target),
+            "release" => PkgSpec::release(name, version, target),
+            "registry" => PkgSpec::registry(name, version, target),
+            "repo" => PkgSpec {
+                name,
+                source: PkgSource::Repo,
+                version_req: version,
+                bin: "",
+                target,
+                cap_profile: CapProfile::Workspace,
+            },
             _ => {
                 return Err(EnvError::PureEvalSyntax {
                     line,
                     what: "unknown `Pkg` constructor (expected attested, release, registry, or repo)",
                 });
             }
-        };
-        let mut pkg = PkgSpec {
-            name,
-            source,
-            version_req: version,
-            bin: "",
-            target: self.host.platform,
-            cap_profile: CapProfile::Workspace,
         };
 
         // Optional fluent `.bin("...")` / `.cap("...")` modifiers on `Pkg`.
@@ -1300,7 +1339,7 @@ impl<'a> PureBlazeEval<'a> {
                 }
                 "pkg" => {
                     let pkg = self.parse_pkg_arg(arena)?;
-                    with alloc = arena.alloc() { env.packages.append(pkg) }?;
+                    with alloc = arena.alloc() { env.packages.append_package(pkg) }?;
                 }
                 "var" => {
                     let key = self.parse_str_value(arena)?;
@@ -1340,101 +1379,119 @@ impl<'a> PureBlazeEval<'a> {
         Ok(())
     }
 
-    fn eval_env_block(&mut self, env: &mut RepoEnv<'a>, arena: Arena<'a>) -> Result<(), EnvError> {
+    /// Process active blocks iteratively. Each frame saves the enclosing lexical scope
+    /// and whether closing this block also needs to skip the remaining alternatives.
+    fn eval_block<T>(
+        &mut self,
+        spec: &mut T,
+        arena: Arena<'a>,
+        ctor: &'static str,
+        apply: fn(&mut Self, &mut T, Arena<'a>) -> Result<(), EnvError>,
+    ) -> Result<(), EnvError> {
+        let mut scopes: ArenaGuard<'a, EvalScope<'a>> = ArenaGuard::new();
+        let mut builder: Option<&'a str> = None;
+        let mut initialized = false;
         while let Some(tok) = self.peek() {
             self.tick()?;
             if tok.kind == TokenKind::CloseBrace {
                 self.bump();
-                return Ok(());
+                let Some(scope) = scopes.rows.as_mut().expect("live scopes").pop() else {
+                    if !initialized {
+                        return Err(EnvError::PureEvalSyntax { line: tok.line, what: "missing builder constructor" });
+                    }
+                    return Ok(());
+                };
+                self.bindings.rows.as_mut().expect("live bindings").truncate(scope.bindings);
+                builder = scope.builder;
+                if scope.skip_else && self.peek().is_some_and(|t| t.text == "else") {
+                    self.bump();
+                    self.skip_else_if_chain()?;
+                }
+                continue;
             }
             if tok.kind == TokenKind::Semi {
                 self.bump();
                 continue;
             }
-            if tok.kind == TokenKind::Ident && tok.text == "if" {
+            if tok.text == "if" {
                 self.bump();
                 let cond = self.parse_bool_expr()?;
-                self.expect_kind(TokenKind::OpenBrace, "expected `{` after `if` condition")?;
-                if cond {
-                    self.eval_env_block(env, arena)?;
-                } else {
-                    self.pos = self.pos.saturating_sub(1);
+                if !cond {
                     self.skip_balanced(TokenKind::OpenBrace, TokenKind::CloseBrace)?;
-                }
-                if self.peek().is_some_and(|t| t.kind == TokenKind::Ident && t.text == "else") {
-                    self.bump();
-                    if self.peek().is_some_and(|t| t.kind == TokenKind::OpenBrace) {
-                        if cond {
-                            self.skip_balanced(TokenKind::OpenBrace, TokenKind::CloseBrace)?;
-                        } else {
-                            self.bump();
-                            self.eval_env_block(env, arena)?;
-                        }
-                    } else if self.peek().is_some_and(|t| t.kind == TokenKind::Ident && t.text == "if") {
-                        if cond {
-                            // Skip trailing `else if ... { ... }` chain.
-                            self.skip_else_if_chain()?;
-                        }
+                    if !self.peek().is_some_and(|t| t.text == "else") {
+                        continue;
                     }
-                }
-                continue;
-            }
-            if tok.kind == TokenKind::Ident && (tok.text == "const" || tok.text == "let") {
-                let save = self.pos;
-                if self.peek_at(1).is_some_and(|t| t.kind == TokenKind::Ident && t.text != "mut")
-                    && self.peek_at(2).is_some_and(|t| t.kind == TokenKind::Eq)
-                    && self.peek_at(3).is_some_and(|t| {
-                        matches!(
-                            t.kind,
-                            TokenKind::Literal { kind: LiteralKind::Str { .. }, .. }
-                        )
-                    })
-                {
-                    if self.parse_const_or_let_binding(arena)? {
+                    self.bump();
+                    if self.peek().is_some_and(|t| t.text == "if") {
                         continue;
                     }
                 }
-                // `let mut e = Env::new()...;`
-                self.pos = save;
+                self.expect_kind(TokenKind::OpenBrace, "expected conditional block")?;
+                let scope = EvalScope { bindings: self.bindings.len(), builder, skip_else: cond };
+                with alloc = arena.alloc() { scopes.append(scope) }?;
+                continue;
+            }
+            let returning = tok.text == "return";
+            let tok = if returning {
                 self.bump();
-                if self.peek().is_some_and(|t| t.kind == TokenKind::Ident && t.text == "mut") {
-                    self.bump();
+                self.peek().ok_or(EnvError::PureEvalSyntax {
+                    line: tok.line,
+                    what: "expected builder after return",
+                })?
+            } else {
+                tok
+            };
+            if !returning && (tok.text == "let" || tok.text == "const") {
+                let name = self.binding_name()?;
+                if Some(name) == builder || name == "host" {
+                    return Err(EnvError::PureEvalSyntax { line: tok.line, what: "shadowed builder or target" });
                 }
-                self.expect_kind(TokenKind::Ident, "expected local variable name")?;
-                self.expect_kind(TokenKind::Eq, "expected `=`")?;
-                continue;
-            }
-            if tok.kind == TokenKind::Ident && tok.text == "Env" {
-                self.bump();
-                self.expect_kind(TokenKind::Colon, "expected `::` after `Env`")?;
-                self.expect_kind(TokenKind::Colon, "expected `::` after `Env`")?;
-                self.expect_ident("new")?;
-                self.expect_kind(TokenKind::OpenParen, "expected `(`")?;
-                self.expect_kind(TokenKind::CloseParen, "expected `)`")?;
-                self.apply_env_chain(env, arena)?;
-                continue;
-            }
-            if tok.kind == TokenKind::Ident {
-                // Local builder variable mutation (`e = e.var(...)` or `e.var(...)` or final `e`).
-                self.bump();
-                if self.peek().is_some_and(|t| t.kind == TokenKind::Eq) {
-                    self.bump();
+                if !self.peek().is_some_and(|t| t.text == ctor) {
+                    self.bind_value(arena, name)?;
                     continue;
                 }
-                if self.peek().is_some_and(|t| t.kind == TokenKind::Dot) {
-                    self.apply_env_chain(env, arena)?;
-                }
-                continue;
+                builder = Some(name);
             }
-            return Err(EnvError::PureEvalSyntax {
-                line: tok.line,
-                what: "unexpected token in `env(host: Target) -> Env` body",
-            });
+            if self.peek().is_some_and(|t| t.text == ctor) {
+                if initialized {
+                    return Err(EnvError::PureEvalSyntax { line: tok.line, what: "multiple builders in one configuration" });
+                }
+                self.bump();
+                self.expect_kind(TokenKind::Colon, "expected `::`")?;
+                self.expect_kind(TokenKind::Colon, "expected `::`")?;
+                self.expect_ident("new")?;
+                self.expect_kind(TokenKind::OpenParen, "expected `(`")?;
+                if ctor == "System" && self.peek().is_some_and(|t| t.text == "host") {
+                    self.bump();
+                }
+                self.expect_kind(TokenKind::CloseParen, "expected `)`")?;
+                initialized = true;
+            } else if Some(tok.text) == builder {
+                self.bump();
+                if !returning && self.peek().is_some_and(|t| t.kind == TokenKind::Eq) {
+                    self.bump();
+                    let rhs = self.expect_kind(TokenKind::Ident, "expected builder name")?;
+                    if Some(rhs.text) != builder {
+                        return Err(EnvError::PureEvalUnknownBinding { line: rhs.line });
+                    }
+                }
+            } else {
+                return Err(EnvError::PureEvalSyntax { line: tok.line, what: "expected builder expression" });
+            }
+            apply(self, spec, arena)?;
+            if returning {
+                if self.peek().is_some_and(|t| t.kind == TokenKind::Semi) {
+                    self.bump();
+                }
+                if !scopes.is_empty() || !self.peek().is_some_and(|t| t.kind == TokenKind::CloseBrace) {
+                    return Err(EnvError::PureEvalSyntax { line: tok.line, what: "expected terminal return" });
+                }
+            }
+            if !self.peek().is_some_and(|t| matches!(t.kind, TokenKind::Semi | TokenKind::CloseBrace)) {
+                return Err(EnvError::PureEvalSyntax { line: self.current_line(), what: "expected `;` or `}`" });
+            }
         }
-        Err(EnvError::PureEvalSyntax {
-            line: self.current_line(),
-            what: "unclosed `{` in `env` function",
-        })
+        Err(EnvError::PureEvalSyntax { line: self.current_line(), what: "unclosed builder block" })
     }
 
     fn skip_else_if_chain(&mut self) -> Result<(), EnvError> {
@@ -1453,7 +1510,7 @@ impl<'a> PureBlazeEval<'a> {
                 self.skip_balanced(TokenKind::OpenBrace, TokenKind::CloseBrace)?;
                 break;
             } else {
-                break;
+                return Err(EnvError::PureEvalSyntax { line: self.current_line(), what: "expected block or if after else" });
             }
         }
         Ok(())
@@ -1471,7 +1528,7 @@ impl<'a> PureBlazeEval<'a> {
                 }
                 "pkg" => {
                     let pkg = self.parse_pkg_arg(arena)?;
-                    with alloc = arena.alloc() { home.packages.append(pkg) }?;
+                    with alloc = arena.alloc() { home.packages.append_package(pkg) }?;
                 }
                 "var" => {
                     let key = self.parse_str_value(arena)?;
@@ -1540,86 +1597,6 @@ impl<'a> PureBlazeEval<'a> {
         Ok(())
     }
 
-    fn eval_home_block(&mut self, home: &mut HomeSpec<'a>, arena: Arena<'a>) -> Result<(), EnvError> {
-        while let Some(tok) = self.peek() {
-            self.tick()?;
-            if tok.kind == TokenKind::CloseBrace {
-                self.bump();
-                return Ok(());
-            }
-            if tok.kind == TokenKind::Semi {
-                self.bump();
-                continue;
-            }
-            if tok.kind == TokenKind::Ident && tok.text == "if" {
-                self.bump();
-                let cond = self.parse_bool_expr()?;
-                self.expect_kind(TokenKind::OpenBrace, "expected `{` after `if`")?;
-                if cond {
-                    self.eval_home_block(home, arena)?;
-                } else {
-                    self.pos = self.pos.saturating_sub(1);
-                    self.skip_balanced(TokenKind::OpenBrace, TokenKind::CloseBrace)?;
-                }
-                if self.peek().is_some_and(|t| t.kind == TokenKind::Ident && t.text == "else") {
-                    self.bump();
-                    if self.peek().is_some_and(|t| t.kind == TokenKind::OpenBrace) {
-                        if cond {
-                            self.skip_balanced(TokenKind::OpenBrace, TokenKind::CloseBrace)?;
-                        } else {
-                            self.bump();
-                            self.eval_home_block(home, arena)?;
-                        }
-                    } else if cond {
-                        self.skip_else_if_chain()?;
-                    }
-                }
-                continue;
-            }
-            if tok.kind == TokenKind::Ident && tok.text == "Home" {
-                self.bump();
-                self.expect_kind(TokenKind::Colon, "expected `::`")?;
-                self.expect_kind(TokenKind::Colon, "expected `::`")?;
-                self.expect_ident("new")?;
-                self.expect_kind(TokenKind::OpenParen, "expected `(`")?;
-                self.expect_kind(TokenKind::CloseParen, "expected `)`")?;
-                self.apply_home_chain(home, arena)?;
-                continue;
-            }
-            if tok.kind == TokenKind::Ident && (tok.text == "const" || tok.text == "let") {
-                if self.parse_const_or_let_binding(arena)? {
-                    continue;
-                }
-                self.bump();
-                if self.peek().is_some_and(|t| t.kind == TokenKind::Ident && t.text == "mut") {
-                    self.bump();
-                }
-                self.expect_kind(TokenKind::Ident, "expected local name")?;
-                self.expect_kind(TokenKind::Eq, "expected `=`")?;
-                continue;
-            }
-            if tok.kind == TokenKind::Ident {
-                self.bump();
-                if self.peek().is_some_and(|t| t.kind == TokenKind::Eq) {
-                    self.bump();
-                    continue;
-                }
-                if self.peek().is_some_and(|t| t.kind == TokenKind::Dot) {
-                    self.apply_home_chain(home, arena)?;
-                }
-                continue;
-            }
-            return Err(EnvError::PureEvalSyntax {
-                line: tok.line,
-                what: "unexpected token in `home` body",
-            });
-        }
-        Err(EnvError::PureEvalSyntax {
-            line: self.current_line(),
-            what: "unclosed `{` in `home` function",
-        })
-    }
-
     fn apply_system_chain(
         &mut self,
         sys: &mut SystemSpec<'a>,
@@ -1639,7 +1616,7 @@ impl<'a> PureBlazeEval<'a> {
                 }
                 "pkg" => {
                     let pkg = self.parse_pkg_arg(arena)?;
-                    with alloc = arena.alloc() { sys.packages.append(pkg) }?;
+                    with alloc = arena.alloc() { sys.packages.append_package(pkg) }?;
                 }
                 "service" => {
                     let name = self.parse_str_value(arena)?;
@@ -1736,89 +1713,6 @@ impl<'a> PureBlazeEval<'a> {
         }
         Ok(())
     }
-
-    fn eval_system_block(
-        &mut self,
-        sys: &mut SystemSpec<'a>,
-        arena: Arena<'a>,
-    ) -> Result<(), EnvError> {
-        while let Some(tok) = self.peek() {
-            self.tick()?;
-            if tok.kind == TokenKind::CloseBrace {
-                self.bump();
-                return Ok(());
-            }
-            if tok.kind == TokenKind::Semi {
-                self.bump();
-                continue;
-            }
-            if tok.kind == TokenKind::Ident && tok.text == "if" {
-                self.bump();
-                let cond = self.parse_bool_expr()?;
-                self.expect_kind(TokenKind::OpenBrace, "expected `{` after `if`")?;
-                if cond {
-                    self.eval_system_block(sys, arena)?;
-                } else {
-                    self.pos = self.pos.saturating_sub(1);
-                    self.skip_balanced(TokenKind::OpenBrace, TokenKind::CloseBrace)?;
-                }
-                if self.peek().is_some_and(|t| t.kind == TokenKind::Ident && t.text == "else") {
-                    self.bump();
-                    if self.peek().is_some_and(|t| t.kind == TokenKind::OpenBrace) {
-                        if cond {
-                            self.skip_balanced(TokenKind::OpenBrace, TokenKind::CloseBrace)?;
-                        } else {
-                            self.bump();
-                            self.eval_system_block(sys, arena)?;
-                        }
-                    } else if cond {
-                        self.skip_else_if_chain()?;
-                    }
-                }
-                continue;
-            }
-            if tok.kind == TokenKind::Ident && tok.text == "System" {
-                self.bump();
-                self.expect_kind(TokenKind::Colon, "expected `::`")?;
-                self.expect_kind(TokenKind::Colon, "expected `::`")?;
-                self.expect_ident("new")?;
-                self.skip_balanced(TokenKind::OpenParen, TokenKind::CloseParen)?;
-                self.apply_system_chain(sys, arena)?;
-                continue;
-            }
-            if tok.kind == TokenKind::Ident && (tok.text == "const" || tok.text == "let") {
-                if self.parse_const_or_let_binding(arena)? {
-                    continue;
-                }
-                self.bump();
-                if self.peek().is_some_and(|t| t.kind == TokenKind::Ident && t.text == "mut") {
-                    self.bump();
-                }
-                self.expect_kind(TokenKind::Ident, "expected local name")?;
-                self.expect_kind(TokenKind::Eq, "expected `=`")?;
-                continue;
-            }
-            if tok.kind == TokenKind::Ident {
-                self.bump();
-                if self.peek().is_some_and(|t| t.kind == TokenKind::Eq) {
-                    self.bump();
-                    continue;
-                }
-                if self.peek().is_some_and(|t| t.kind == TokenKind::Dot) {
-                    self.apply_system_chain(sys, arena)?;
-                }
-                continue;
-            }
-            return Err(EnvError::PureEvalSyntax {
-                line: tok.line,
-                what: "unexpected token in `system` body",
-            });
-        }
-        Err(EnvError::PureEvalSyntax {
-            line: self.current_line(),
-            what: "unclosed `{` in `system` function",
-        })
-    }
 }
 
 /// Evaluates a pure deterministic `<repo>/blaze.rs` file into a canonical [`RepoEnv`].
@@ -1829,9 +1723,10 @@ pub fn eval_env_source<'a>(
     arena: Arena<'a>,
 ) -> Result<RepoEnv<'a>, EnvError> {
     let mut eval = PureBlazeEval::new(source, host, budget, arena)?;
-    eval.seek_entry_fn("env", arena)?;
     let mut env = RepoEnv::new();
-    eval.eval_env_block(&mut env, arena)?;
+    eval.eval_entry_fn("env", arena, |parser| {
+        parser.eval_block(&mut env, arena, "Env", PureBlazeEval::apply_env_chain)
+    })?;
     env.canonicalize();
     Ok(env)
 }
@@ -1844,9 +1739,10 @@ pub fn eval_home_source<'a>(
     arena: Arena<'a>,
 ) -> Result<HomeSpec<'a>, EnvError> {
     let mut eval = PureBlazeEval::new(source, host, budget, arena)?;
-    eval.seek_entry_fn("home", arena)?;
     let mut home = HomeSpec::new();
-    eval.eval_home_block(&mut home, arena)?;
+    eval.eval_entry_fn("home", arena, |parser| {
+        parser.eval_block(&mut home, arena, "Home", PureBlazeEval::apply_home_chain)
+    })?;
     home.canonicalize();
     Ok(home)
 }
@@ -1859,9 +1755,10 @@ pub fn eval_system_source<'a>(
     arena: Arena<'a>,
 ) -> Result<SystemSpec<'a>, EnvError> {
     let mut eval = PureBlazeEval::new(source, host, budget, arena)?;
-    eval.seek_entry_fn("system", arena)?;
     let mut sys = SystemSpec::new(host.platform);
-    eval.eval_system_block(&mut sys, arena)?;
+    eval.eval_entry_fn("system", arena, |parser| {
+        parser.eval_block(&mut sys, arena, "System", PureBlazeEval::apply_system_chain)
+    })?;
     sys.canonicalize();
     Ok(sys)
 }
@@ -1905,8 +1802,8 @@ fn unescape_str_literal<'a>(
             with alloc = arena.alloc() { out.try_push(ch) }.map_err(|_| EnvError::AllocFailed)?;
             i += 1;
         } else {
-            let tail = inner.get(i..).unwrap_or("");
-            let Some(ch) = tail.chars().next() else { break };
+            let ch = inner.get(i..).and_then(|tail| tail.chars().next())
+                .ok_or(EnvError::PureEvalSyntax { line, what: "invalid string character boundary" })?;
             with alloc = arena.alloc() { out.try_push(ch) }.map_err(|_| EnvError::AllocFailed)?;
             i += ch.len_utf8();
         }
@@ -1944,4 +1841,37 @@ fn parse_u16_literal(raw: &str) -> Option<u16> {
         val = val.checked_mul(10)?.checked_add(u16::from(b - b'0'))?;
     }
     if saw_digit { Some(val) } else { None }
+}
+
+#[cfg(test)]
+#[test]
+fn config_scope_and_package_defaults() {
+    let frame = blaze_mem::Frame::with_reserve(2 << 20, blaze_mem::Tag::Other).expect("test frame");
+    let arena = frame.arena();
+    let source = r#"
+        #[blaze::pure]
+        pub fn home(host: Target) -> Home {
+            let version = "outer";
+            let mut h = Home::new();
+            if true {
+                let version = "inner";
+                h = h.pkg(Pkg::registry("pkg", version));
+            } else {
+                h = h.blaze("skipped");
+            }
+            return h.blaze(version);
+        }
+    "#;
+    let home = eval_home_source(source, Target::DARWIN_AARCH64, PureEvalBudget::SHIPPED, arena)
+        .expect("evaluate scoped home");
+    assert_eq!(home.blaze_version, "outer");
+    assert_eq!(home.packages.as_slice(), &[PkgSpec::registry("pkg", "inner", HostPlatform::DarwinAarch64)]);
+    for invalid in [
+        r#"#[blaze::pure] fn home(host: Target) -> Home { Home::new().dotfile("../x", "x") }"#,
+        r#"#[blaze::pure] fn home(host: Target) -> Home { Home::new().pkg(Pkg::registry("x", "1"), "x") }"#,
+        r#"#[blaze::pure] fn home(host: Target) -> Home { Home::new() }
+           #[blaze::pure] fn home(host: Target) -> Home { Home::new() }"#,
+    ] {
+        assert!(eval_home_source(invalid, Target::DARWIN_AARCH64, PureEvalBudget::SHIPPED, arena).is_err());
+    }
 }

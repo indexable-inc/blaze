@@ -35,6 +35,22 @@
 mod lang;
 mod lookup;
 
+/// Graph views check matrix dimensions, but padding bits must never become crate indices.
+fn checked_closure<'a>(
+    graph: &CrateGraphView<'a>,
+    from: CrateIndex,
+) -> Result<&'a [u64], blaze_format::FormatError> {
+    let row = graph.closure_row(from);
+    let used = graph.len() % 64;
+    if used != 0 && row.last().is_some_and(|word| *word >> used != 0) {
+        return Err(blaze_format::FormatError::Invalid {
+            at: 0,
+            what: "crate closure names a crate outside the graph",
+        });
+    }
+    Ok(row)
+}
+
 // The records themselves, and their builders and views, are blaze-surface's (one home per
 // record, rule 30): re-exported so a lookup's caller names one crate.
 pub use blaze_surface::{

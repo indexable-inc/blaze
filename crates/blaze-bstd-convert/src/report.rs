@@ -37,8 +37,8 @@ pub fn render_analysis_markdown(analysis: &WorkspaceAnalysis) -> String {
     let _ = writeln!(out, "# blaze-bstd-convert Analysis Report\n");
     let _ = writeln!(out, "- **Workspace crates**: {total_crates} ({} `.rs` files, {} functions)", analysis.total_rs_files, analysis.total_functions);
     let _ = writeln!(out, "- **Crates already at 0 external normal deps**: {zero_already} / {total_crates}");
-    let _ = writeln!(out, "- **Crates reaching 0 external deps automatically (`DirectBstd`)**: {zero_direct} / {total_crates}");
-    let _ = writeln!(out, "- **Crates reaching 0 external deps with user decisions**: {zero_with_decisions} / {total_crates}");
+    let _ = writeln!(out, "- **Crates with direct catalog targets for every external normal dependency**: {zero_direct} / {total_crates}");
+    let _ = writeln!(out, "- **Crates covered when including targets requiring decisions**: {zero_with_decisions} / {total_crates}");
     let _ = writeln!(out, "- **Direct ambient IO / effect sites**: {}", analysis.total_effect_sites);
     let _ = writeln!(out, "- **Multi-step IO / async functions to compile into sans-IO state machines**: {}", analysis.total_sm_fn_candidates);
     let _ = writeln!(out, "- **Implicit-state / mixed-IO structs to split**: {}", analysis.total_sm_struct_candidates);
@@ -147,7 +147,7 @@ pub fn render_analysis_markdown(analysis: &WorkspaceAnalysis) -> String {
             let tools: Vec<&str> = info.tools.iter().map(String::as_str).collect();
             let _ = writeln!(
                 out,
-                "- **`{}`** (`{}`): tools `{}` -> replace with `{}` + `[package.metadata.blaze.c]`",
+                "- **`{}`** (`{}`): tools `{}` -> migration scaffold for `{}` + `[package.metadata.blaze.c]`",
                 c.name,
                 c.manifest_path,
                 tools.join(", "),
@@ -269,6 +269,10 @@ pub fn render_conversion_markdown(res: &ConversionResult) -> String {
                 || !s.refactored_structs.is_empty()
                 || s.comptime_scaffold_generated
                 || s.c_interop_scaffold_generated
+                || s.newtype_scaffold_generated
+                || s.graduated_no_std
+                || s.added_bstd
+                || !s.added_blaze_crates.is_empty()
                 || s.ast_edits_applied > 0
         })
         .collect();
@@ -277,7 +281,7 @@ pub fn render_conversion_markdown(res: &ConversionResult) -> String {
         let _ = writeln!(out, "## Per-Crate Results ({} touched)\n", changed.len());
         let _ = writeln!(out, "| Crate | Ext Deps | Removed | Kept | AST Edits | Sans-IO SMs | Struct Splits | `no_std` |");
         let _ = writeln!(out, "|---|---|---|---|---:|---:|---:|---|");
-        for s in changed.into_iter().take(60) {
+        for s in changed {
             let _ = writeln!(
                 out,
                 "| `{}` | {} -> {} | {} | {} | {} | {} | {} | {} |",

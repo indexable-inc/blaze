@@ -12,8 +12,7 @@
 //!   a small unsigned number.
 //! - LEB128 writes 7 bits a byte, least significant first, the high bit set on every byte but
 //!   the last: 1 byte below 128, at most 10 for a `u64`. A reader refuses an 11th byte and a
-//!   10th byte with more than its one meaningful bit (an overlong or overflowing value), so one
-//!   value has one encoding.
+//!   10th byte with more than its one meaningful bit, and requires the shortest spelling.
 //! - A delta column writes each value's difference from the one before (the first's from 0),
 //!   wrapping, zigzagged, as LEB128. The count is the caller's (a page header holds it).
 //!
@@ -40,7 +39,7 @@ use crate::plant::{self, Plant};
 pub enum CodecError {
     /// The bytes ended inside a value: the value at byte `at`, the `index`th asked for.
     Truncated { at: usize, index: usize },
-    /// The value at byte `at` has more bytes or bits than a `u64` holds.
+    /// The value at byte `at` exceeds a `u64` or uses more bytes than necessary.
     Overlong { at: usize },
     /// Room for the encoding could not be had; nothing was written.
     Alloc(AllocFailure),
@@ -56,7 +55,7 @@ impl fmt::Display for CodecError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             CodecError::Truncated { at, index } => write!(f, "blaze_kit::codec: bytes end in value {index}, at byte {at}"),
-            CodecError::Overlong { at } => write!(f, "blaze_kit::codec: the LEB128 value at byte {at} overflows a u64"),
+            CodecError::Overlong { at } => write!(f, "blaze_kit::codec: overlong or overflowing LEB128 at byte {at}"),
             CodecError::Alloc(failure) => write!(f, "blaze_kit::codec: {failure}"),
         }
     }
@@ -97,10 +96,9 @@ pub fn write_uleb128<A: core::alloc::Allocator>(value: u64, out: &mut Vec<u8, A>
 #[inline]
 pub fn read_uleb128(bytes: &[u8], at: &mut usize, index: usize) -> Result<u64, CodecError> {
     let start = *at;
-    blaze_leb128::read_u64(bytes, at).map_err(|error| match error {
-        blaze_leb128::LebError::Overflow => CodecError::Overlong { at: start },
+    blaze_leb128::read_u64_shortest(bytes, at).map_err(|error| match error {
+        blaze_leb128::LebError::Overflow | blaze_leb128::LebError::NotShortest { .. } => CodecError::Overlong { at: start },
         blaze_leb128::LebError::Truncated
-        | blaze_leb128::LebError::NotShortest { .. }
         | blaze_leb128::LebError::PlaceTooSmall { .. } => CodecError::Truncated { at: start, index },
     })
 }

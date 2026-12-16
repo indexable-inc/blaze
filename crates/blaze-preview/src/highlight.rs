@@ -131,7 +131,7 @@ pub fn highlight_code(
 ) -> Vec<CodeLine> using alloc: Alloc<'_> {
     let style = lang_style(lang);
     let mut out = Vec::new();
-    for (idx, raw_line) in src.lines().take(max_lines).enumerate() {
+    for (idx, raw_line) in src.lines().take(max_lines.min(u32::MAX as usize)).enumerate() {
         let mut spans = Vec::new();
         tokenize_line(raw_line, lang, style, &mut spans);
         out.push(CodeLine { line_no: (idx + 1) as u32, spans });
@@ -143,11 +143,11 @@ fn push_span(spans: &mut Vec<CodeSpan>, text: &str, kind: TokenKind) using alloc
     if text.is_empty() {
         return;
     }
-    if let Some(last) = spans.get_mut_at(spans.len().saturating_sub(1))
-        && last.kind == kind
-    {
-        last.text.push_str(text);
-        return;
+    if let Some(last) = spans.get_mut_at(spans.len().saturating_sub(1)) {
+        if last.kind == kind {
+            last.text.push_str(text);
+            return;
+        }
     }
     spans.push(CodeSpan { text: String::from_str(text), kind });
 }

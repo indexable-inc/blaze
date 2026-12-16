@@ -18,7 +18,7 @@ use blaze_own::{Alloc, DropWith, LinearGuard};
 use crate::{
     guard,
     machine::{FromMachine, MachineOs, SdkId},
-    pins::{self, Answers, PinsError, PinsFile, Pinned, Platform, Row},
+    pins::{self, Answers, PinsError, PinsFile, PinsWhy, Pinned, Platform, Row},
     sandbox::{GUEST_BIN, HostRoot},
 };
 
@@ -105,11 +105,12 @@ pub struct NotInSet<'n> {
 impl fmt::Display for NotInSet<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let NotInSet { name, at, platform } = self;
+        let name = name.escape_debug();
         write!(
             f,
             "sh: {name}: command not found (package `{}`, step `{}`: the base tool set for {platform} has no `{name}`, {}; D192)",
-            at.package,
-            at.step,
+            at.package.escape_debug(),
+            at.step.escape_debug(),
             pins::PATH
         )
     }
@@ -149,7 +150,6 @@ impl core::error::Error for WrongMachine<'_> {}
 
 fn concat(parts: &[&str]) -> String using alloc: Alloc<'_> {
     let mut out = guard(String::from_str(""), alloc);
-    out.reserve(parts.iter().map(|part| part.len()).sum());
     for part in parts {
         out.push_str(part);
     }
@@ -160,9 +160,32 @@ impl<'t> BaseSet<'t> {
     /// The set of `row`, held in `alloc`: refused by name while its digest is `PENDING`.
     pub fn from_row(row: &Row<'t, '_>) -> Result<Self, BaseSetError<'t>> using alloc: Alloc<'_> {
         let platform = row.platform;
-        let (Pinned::Is(digest), Pinned::Is(size)) = (row.digest, row.size) else {
-            return Err(BaseSetError::NotBuilt { platform });
+        // Rows are publicly constructible and mutable after parsing. Validate path
+        // components before they reach Program or an archive consumer.
+        let invalid = |found: &'t str, why| BaseSetError::Pins(PinsError { line: 1, column: 1, found, why });
+        let (digest, size) = match (row.digest, row.size) {
+            (Pinned::Pending, Pinned::Pending) => return Err(BaseSetError::NotBuilt { platform }),
+            (Pinned::Pending, Pinned::Is(_)) | (Pinned::Is(_), Pinned::Pending) => return Err(invalid("", PinsWhy::HalfPinned)),
+            (Pinned::Is(_), Pinned::Is(0)) => return Err(invalid("", PinsWhy::Shape("a size of at least one byte"))),
+            (Pinned::Is(digest), Pinned::Is(size)) => (digest, size),
         };
+        if !pins::name_ok(row.archive) {
+            return Err(invalid(row.archive, PinsWhy::BadName));
+        }
+        let mut remaining = pins::MOST_PROGRAMS;
+        for group in row.groups.iter() {
+            for &program in group.programs.iter() {
+                if !pins::name_ok(program) {
+                    return Err(invalid(program, PinsWhy::BadName));
+                }
+                remaining = remaining.checked_sub(1).ok_or_else(|| invalid(program, PinsWhy::TooMany))?;
+            }
+        }
+        for (_, value) in row.answers.lines() {
+            if !pins::answer_ok(value) {
+                return Err(invalid(value, PinsWhy::BadName));
+            }
+        }
         let programs = guard(row.programs(), alloc);
         if let Some(pair) = programs.windows(2).find(|pair| pair[0] == pair[1]) {
             return Err(BaseSetError::TwoPrograms { platform, program: pair[0] });
@@ -186,7 +209,7 @@ impl<'t> BaseSet<'t> {
     /// The program named `name`, if the set holds it. Crate-private: a step reaches a program
     /// only through [`StepTools::program`], which marks the set used.
     fn lookup(&self, name: &str) -> Option<&'t str> {
-        let at = self.programs.binary_search_by(|have| str::cmp(have, name)).ok()?;
+        let Ok(at) = self.programs.binary_search_by(|have| str::cmp(have, name)) else { return None };
         Some(self.programs[at])
     }
 
@@ -235,7 +258,7 @@ impl<'t> BaseSet<'t> {
         let platform = self.platform;
         match (platform.is_apple(), os) {
             (true, MachineOs::Apple(_)) | (false, MachineOs::Linux) => Ok(StepTools { set: self, os, ran: false, sdk: None }),
-            _ => Err(WrongMachine::Kind { platform }),
+            (true, MachineOs::Linux) | (false, MachineOs::Apple(_)) => Err(WrongMachine::Kind { platform }),
         }
     }
 }
@@ -308,7 +331,7 @@ impl<'s> StepTools<'s, '_> {
         }
         match self.sdk {
             Some(first) if first != sdk => Err(WrongMachine::TwoSdks { first, second: sdk }),
-            _ => {
+            Some(_) | None => {
                 self.sdk = Some(sdk);
                 Ok(())
             }

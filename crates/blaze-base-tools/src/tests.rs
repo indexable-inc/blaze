@@ -175,6 +175,8 @@ fn a_program_not_in_the_set_says_command_not_found() {
     let set = apple_set(&file);
     let mut tools = set.step(os("26A434")).expect("an Apple machine");
     let missing = tools.program("cmake", AT).expect_err("no cmake in the fake set");
+    let unsafe_name = tools.program("tool\x1b[0m\n", AT).expect_err("invalid name");
+    assert!(!unsafe_name.to_string().chars().any(char::is_control));
     assert_eq!(missing, NotInSet { name: "cmake", at: AT, platform: Platform::Aarch64AppleDarwin });
     assert_eq!(
         missing.to_string(),
@@ -246,6 +248,28 @@ fn the_profile_grants_the_set_and_no_os_tool() {
     }
     assert_eq!(HostRoot::new("/a/\"b"), Err(HostRootError::Unsayable { path: "/a/\"b" }));
     assert_eq!(root.guest_pair(), ("/tools", "/w/shelf/base-tools-aa"));
+    for path in ["/private", "/USR/BIN", "/a:/b"] {
+        assert!(HostRoot::new(path).is_err());
+    }
+    for path in ["/", "/usr", "/PRIVATE/var", "/Bin", "/w/shelf/base-tools-aa/../bin"] {
+        let profile = ["(allow process-exec (subpath \"", path, "\"))"].concat();
+        assert_eq!(os_tool_in_profile(&profile, ProfileAllows { set_root: &root, sdk_root: None }), Err(OsToolGrant { line: 1, path }));
+    }
+}
+
+#[test]
+fn modified_rows_cannot_supply_paths() {
+    let alloc = alloc();
+    let text = fake(&FAKE_A);
+    let mut file = PinsFile::parse(&text, alloc).expect("valid row");
+    let row = &mut file.rows[0];
+    row.archive = "../archive";
+    let rejected = guard(with alloc = alloc { BaseSet::from_row(row) }, alloc);
+    assert!(matches!(rejected.as_ref(), Err(BaseSetError::Pins(error)) if error.why == PinsWhy::BadName));
+    row.archive = FAKE_A.archive;
+    row.groups[0].programs.push("../tool");
+    let rejected = guard(with alloc = alloc { BaseSet::from_row(row) }, alloc);
+    assert!(matches!(rejected.as_ref(), Err(BaseSetError::Pins(error)) if error.why == PinsWhy::BadName));
 }
 
 /// `key_part` is the digest: it moves with the digest and with nothing else of the file (size,

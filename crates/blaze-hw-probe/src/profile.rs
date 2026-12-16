@@ -150,10 +150,18 @@ impl HardwareProfile {
     }
 
     /// Attaches a dedicated per-core GPU [`NeuralAccelerator`] capability to this profile.
+    ///
+    /// Panics if all slots hold memory levels. Use [`Self::try_set_neural_accelerator`]
+    /// when the number of levels is unknown.
     #[inline]
     pub fn set_neural_accelerator(&mut self, na: NeuralAccelerator) {
+        self.try_set_neural_accelerator(na).expect("no free slot for neural accelerator");
+    }
+
+    /// Reserve the metadata slot without evicting a measured memory level.
+    pub fn try_set_neural_accelerator(&mut self, na: NeuralAccelerator) -> Result<(), ProfileFullError> {
         if usize::from(self.level_count) >= MAX_MEM_LEVELS {
-            self.level_count = (MAX_MEM_LEVELS - 1) as u8;
+            return Err(ProfileFullError { max_levels: MAX_MEM_LEVELS });
         }
         self.levels[MAX_MEM_LEVELS - 1] = Some(MemLevel {
             kind: MemKind::NeuralAccelerator,
@@ -164,6 +172,7 @@ impl HardwareProfile {
             word_bytes: 0,
             coalescing_bytes: 0,
         });
+        Ok(())
     }
 
     /// Builder helper returning `self` with `na` attached.

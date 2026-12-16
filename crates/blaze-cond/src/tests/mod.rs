@@ -546,6 +546,41 @@ fn a_cfg_predicate_lowers_to_its_value_under_every_assignment() {
 }
 
 #[test]
+fn printed_pairs_round_trip_without_interpreting_source_escapes() {
+    let arena = blaze_own::testing::arena();
+    let atom = Atom::pair("path", "α\\β\"##, unix");
+    let mut builder = SpaceBuilder::new();
+    builder.switch(arena, atom).unwrap();
+    let space = builder.build(arena).unwrap();
+    let mut text = String::new();
+    crate::isop::write_atom(&space, Var::new(0), "pkg", &mut text).unwrap();
+    assert_eq!(cfg::lone_atom(&text), Ok(Some(atom)));
+    assert_eq!(cfg::holds(&text, |a| a == atom), Ok(true));
+    for bad in [r#"x = "\x61""#, "x = r##\"a\"#", "x = r#\"a\"##"] {
+        assert!(cfg::parse(arena, bad).is_err());
+        assert!(cfg::holds(bad, |_| true).is_err());
+    }
+    assert_eq!(cfg::holds("not(false,)", |_| false), Ok(true));
+}
+
+#[test]
+fn descending_literals_fit_a_linear_node_budget() {
+    let arena = blaze_own::testing::arena();
+    let space = switches(arena, 10);
+    let alloc = arena.alloc();
+    for fun in ["all", "any"] {
+        let mut bdd = Bdd::new_in(arena, 10, Limits { nodes: 20, cache_bits: 4 }).unwrap();
+        let text = format!("{fun}(v09,v08,v07,v06,v05,v04,v03,v02,v01,v00)");
+        let expr = cfg::parse(arena, &text).unwrap();
+        let mut absent = output::<VarKey>(alloc);
+        let result = with alloc = alloc {
+            cfg::lower(arena, &expr, &space, "pkg", &mut bdd, &mut absent).unwrap()
+        };
+        assert_eq!(bdd.eval(result, |v| v.index() == 0), fun == "any");
+    }
+}
+
+#[test]
 fn output_allocation_refusals_release_scratch_and_partial_results() {
     use blaze_own::Erased;
     use blaze_own::testing::{every_failure, heap};

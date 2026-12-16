@@ -17,6 +17,7 @@
 
 #![blaze::sans_io]
 
+use blaze_hash::cap::{Map, Set};
 use blaze_own::{Alloc, DropWith, LinearGuard, cap::CompactVec};
 use blaze_qtt::Qty;
 
@@ -231,6 +232,7 @@ impl RustTraitGame {
             });
         };
         let tree_guard = LinearGuard::new(tree, |t| t.drop_with(alloc));
+        base_facts.as_mut_slice().sort_unstable();
         let verified =
             ProofKernel::verify_proof_tree(engine.rules(), base_facts.as_slice(), &tree_guard)?;
         Ok(verified)
@@ -316,7 +318,7 @@ pub struct BorrowProgram<'a> {
     pub mut_loans: &'a [(u32, u32, u32, u32)],
     /// `(place_id, move_pt)` move events.
     pub moves: &'a [(u32, u32)],
-    /// `(place_id, use_pt)` use events.
+    /// `(place_id, use_pt)` use events, including accesses through a loan.
     pub uses: &'a [(u32, u32)],
     /// Boundary resource slots exported by this function.
     pub boundary_slots: &'a [ResourceSlot],
@@ -407,6 +409,17 @@ impl BorrowGame {
                 Atom::new2(USED_AT, v0, v2),
             ),
         )?;
+        // A second move needs the value too. A back edge to the original
+        // move counts, but a single move without a cycle is valid.
+        engine.add_rule(
+            HornClause::rule3(
+                RuleId(2012),
+                Atom::new2(USE_AFTER_MOVE, v0, v2),
+                Atom::new2(MOVED_AT, v0, v1),
+                Atom::new2(CFG_REACH, v1, v2),
+                Atom::new2(MOVED_AT, v0, v2),
+            ),
+        )?;
         // Same-point move + use: USE_AFTER_MOVE(Place, P) :- MOVED_AT(Place, P), USED_AT(Place, P).
         engine.add_rule(
             HornClause::rule2(
@@ -460,78 +473,82 @@ impl BorrowGame {
         let mut base_facts =
             LinearGuard::new(CompactVec::<Fact>::new(), |v| v.drop_with(alloc));
 
-        // Reject duplicate loan IDs across shared and mutable loans so `L1 != L2` cannot be bypassed.
-        for (i, &(loan_a, _, _, _)) in prog.shared_loans.iter().enumerate() {
-            for &(loan_b, _, _, _) in &prog.shared_loans[i + 1..] {
-                if loan_a == loan_b {
-                    return Err(GameError::BorrowAliasConflict);
-                }
-            }
-            for &(loan_b, _, _, _) in prog.mut_loans {
-                if loan_a == loan_b {
-                    return Err(GameError::BorrowAliasConflict);
-                }
-            }
+        if prog.boundary_slots.len() > crate::kernel::MAX_BOUNDARY_SLOTS {
+            return Err(ResourceError::CapacityExceeded.into());
         }
-        for (i, &(loan_a, _, _, _)) in prog.mut_loans.iter().enumerate() {
-            for &(loan_b, _, _, _) in &prog.mut_loans[i + 1..] {
-                if loan_a == loan_b {
-                    return Err(GameError::BorrowAliasConflict);
-                }
-            }
-        }
-
-        let mut max_pt = 0u32;
+        // Only CFG destinations can match the propagation rule. Index them once,
+        // so a sparse u32 range never expands into billions of ground facts.
+        let mut targets = LinearGuard::new(CompactVec::<u32>::new(), |v| v.drop_with(alloc));
         for &(u, v) in prog.cfg_edges {
-            if u > max_pt {
-                max_pt = u;
-            }
-            if v > max_pt {
-                max_pt = v;
-            }
             let f = Fact::new2(CFG_EDGE, u, v);
-            let _ = engine.add_base_fact(f)?;
-            base_facts.try_push(f).map_err(|_| EgglogError::AllocFailed)?;
-        }
-        for &(loan, place, start_pt, end_pt) in prog.shared_loans {
-            let f_org = Fact::new2(LOAN_ORIGIN_SHARED, loan, place);
-            let f_live = Fact::new2(LOAN_LIVE, loan, start_pt);
-            let _ = engine.add_base_fact(f_org)?;
-            let _ = engine.add_base_fact(f_live)?;
-            base_facts.try_push(f_org).map_err(|_| EgglogError::AllocFailed)?;
-            base_facts.try_push(f_live).map_err(|_| EgglogError::AllocFailed)?;
-            let mut pt = start_pt;
-            while pt < end_pt {
-                let f_nk = Fact::new2(NOT_KILLED, loan, pt);
-                let _ = engine.add_base_fact(f_nk)?;
-                base_facts.try_push(f_nk).map_err(|_| EgglogError::AllocFailed)?;
-                pt += 1;
+            if engine.add_base_fact(f)? {
+                base_facts.try_push(f).map_err(|_| EgglogError::AllocFailed)?;
+                targets.try_push(v).map_err(|_| EgglogError::AllocFailed)?;
             }
         }
-        for &(loan, place, start_pt, end_pt) in prog.mut_loans {
-            let f_org = Fact::new2(LOAN_ORIGIN_MUT, loan, place);
-            let f_live = Fact::new2(LOAN_LIVE, loan, start_pt);
-            let _ = engine.add_base_fact(f_org)?;
-            let _ = engine.add_base_fact(f_live)?;
-            base_facts.try_push(f_org).map_err(|_| EgglogError::AllocFailed)?;
-            base_facts.try_push(f_live).map_err(|_| EgglogError::AllocFailed)?;
-            let mut pt = start_pt;
-            while pt < end_pt {
-                let f_nk = Fact::new2(NOT_KILLED, loan, pt);
-                let _ = engine.add_base_fact(f_nk)?;
-                base_facts.try_push(f_nk).map_err(|_| EgglogError::AllocFailed)?;
-                pt += 1;
+        targets.as_mut_slice().sort_unstable();
+        let points = targets.as_slice();
+        let mut ids = LinearGuard::new(Set::<u32>::new(), |s| s.drop_with(alloc));
+        for (origin, loans) in [
+            (LOAN_ORIGIN_SHARED, prog.shared_loans),
+            (LOAN_ORIGIN_MUT, prog.mut_loans),
+        ] {
+            for &(loan, place, start, end) in loans {
+                if start >= end || !ids.try_insert(loan).map_err(|_| EgglogError::AllocFailed)? {
+                    return Err(GameError::BorrowAliasConflict);
+                }
+                // Creating a loan reads its place, even without an explicit use.
+                for f in [
+                    Fact::new2(origin, loan, place),
+                    Fact::new2(LOAN_LIVE, loan, start),
+                    Fact::new2(USED_AT, place, start),
+                ] {
+                    if engine.add_base_fact(f)? {
+                        base_facts.try_push(f).map_err(|_| EgglogError::AllocFailed)?;
+                    }
+                }
+                let mut pos = points.partition_point(|&pt| pt < start);
+                while let Some(&pt) = points.get(pos) {
+                    if pt >= end {
+                        break;
+                    }
+                    let facts = u32::try_from(engine.facts().len())
+                        .map_err(|_| EgglogError::AllocFailed)?;
+                    if facts >= FuelBudget::DEFAULT.max_facts {
+                        return Err(EgglogError::FuelExhausted {
+                            iterations: 0,
+                            facts,
+                            merges: 0,
+                            join_steps: 0,
+                        }.into());
+                    }
+                    let f = Fact::new2(NOT_KILLED, loan, pt);
+                    let _ = engine.add_base_fact(f)?;
+                    base_facts.try_push(f).map_err(|_| EgglogError::AllocFailed)?;
+                    pos += points[pos..].partition_point(|&other| other == pt);
+                }
             }
         }
         for &(place, pt) in prog.moves {
             let f = Fact::new2(MOVED_AT, place, pt);
-            let _ = engine.add_base_fact(f)?;
+            if prog.boundary_slots.iter().any(|slot| {
+                slot.res == ResourceId(place)
+                    && (slot.mode != AccessMode::OwnedConsume || slot.qty == Qty::Zero)
+            }) || !engine.add_base_fact(f)? {
+                return Err(GameError::BorrowUseAfterMove);
+            }
             base_facts.try_push(f).map_err(|_| EgglogError::AllocFailed)?;
         }
         for &(place, pt) in prog.uses {
+            if prog.boundary_slots.iter().any(|slot| {
+                slot.res == ResourceId(place) && slot.qty == Qty::Zero
+            }) {
+                return Err(ResourceError::UnknownResource(ResourceId(place)).into());
+            }
             let f = Fact::new2(USED_AT, place, pt);
-            let _ = engine.add_base_fact(f)?;
-            base_facts.try_push(f).map_err(|_| EgglogError::AllocFailed)?;
+            if engine.add_base_fact(f)? {
+                base_facts.try_push(f).map_err(|_| EgglogError::AllocFailed)?;
+            }
         }
 
         let wf_fact = Fact::new1(BORROW_WELL_FORMED, prog.fn_id);
@@ -639,7 +656,6 @@ impl BorrowGame {
             &res_proof,
             None,
         )?;
-        let _ = max_pt;
         Ok(verified)
     }
 }
@@ -791,7 +807,7 @@ impl RegionGame {
     ) -> Result<VerifiedMemSafety, GameError> using alloc: Alloc<'_> {
         use region_rel::{
             ALLOC_IN, MEM_SAFE, REGION_DECL, REGION_ENDED, REGION_ESCAPE, REGION_PARENT,
-            REGION_VALID_USE, REGION_WELL_FORMED, USED_AFTER_POINT, USED_IN, USE_AFTER_REGION_END,
+            REGION_VALID_USE, REGION_WELL_FORMED, USED_IN,
         };
 
         let mut engine = LinearGuard::new(EgglogEngine::new(), |e| e.drop_with(alloc));
@@ -801,19 +817,26 @@ impl RegionGame {
 
         for &r in prog.regions {
             let f = Fact::new1(REGION_DECL, r.0);
-            let _ = engine.add_base_fact(f)?;
+            if !engine.add_base_fact(f)? {
+                return Err(GameError::RegionEscapeViolation);
+            }
             base_facts.try_push(f).map_err(|_| EgglogError::AllocFailed)?;
         }
         for &(outer, inner) in prog.parents {
-            if !prog.regions.contains(&outer) || !prog.regions.contains(&inner) {
+            if !engine.contains_fact(&Fact::new1(REGION_DECL, outer.0))
+                || !engine.contains_fact(&Fact::new1(REGION_DECL, inner.0))
+            {
                 return Err(GameError::RegionEscapeViolation);
             }
             let f = Fact::new2(REGION_PARENT, outer.0, inner.0);
             let _ = engine.add_base_fact(f)?;
             base_facts.try_push(f).map_err(|_| EgglogError::AllocFailed)?;
         }
+        let mut owners = LinearGuard::new(Map::<u32, ScopeId>::new(), |m| m.drop_with(alloc));
         for &(val, r) in prog.allocs {
-            if !prog.regions.contains(&r) {
+            if !engine.contains_fact(&Fact::new1(REGION_DECL, r.0))
+                || owners.try_insert(val, r).map_err(|_| EgglogError::AllocFailed)?.is_some()
+            {
                 return Err(GameError::RegionEscapeViolation);
             }
             let f = Fact::new2(ALLOC_IN, val, r.0);
@@ -825,21 +848,22 @@ impl RegionGame {
             let _ = engine.add_base_fact(f)?;
             base_facts.try_push(f).map_err(|_| EgglogError::AllocFailed)?;
         }
-        for &(r, end_pt) in prog.region_ends {
-            let f = Fact::new2(REGION_ENDED, r.0, end_pt);
-            let _ = engine.add_base_fact(f)?;
-            base_facts.try_push(f).map_err(|_| EgglogError::AllocFailed)?;
-            // Any use at `use_pt >= end_pt` of a value allocated in `r` triggers `USE_AFTER_REGION_END`.
-            for &(val, use_pt) in prog.uses_at_pt {
-                if use_pt >= end_pt {
-                    let f_use = Fact::new2(USED_AFTER_POINT, val, end_pt);
-                    let _ = engine.add_base_fact(f_use)?;
-                    base_facts.try_push(f_use).map_err(|_| EgglogError::AllocFailed)?;
-                }
+        let mut closed = LinearGuard::new(Set::<ScopeId>::new(), |s| s.drop_with(alloc));
+        for &r in prog.closed_scopes {
+            if !engine.contains_fact(&Fact::new1(REGION_DECL, r.0))
+                || !closed.try_insert(r).map_err(|_| EgglogError::AllocFailed)?
+            {
+                return Err(GameError::RegionEscapeViolation);
             }
         }
-        for &(val, pt) in prog.uses_at_pt {
-            let f = Fact::new2(USED_AFTER_POINT, val, pt);
+        let mut ends = LinearGuard::new(Map::<ScopeId, u32>::new(), |m| m.drop_with(alloc));
+        for &(r, end_pt) in prog.region_ends {
+            if !engine.contains_fact(&Fact::new1(REGION_DECL, r.0))
+                || ends.try_insert(r, end_pt).map_err(|_| EgglogError::AllocFailed)?.is_some()
+            {
+                return Err(GameError::RegionEscapeViolation);
+            }
+            let f = Fact::new2(REGION_ENDED, r.0, end_pt);
             let _ = engine.add_base_fact(f)?;
             base_facts.try_push(f).map_err(|_| EgglogError::AllocFailed)?;
         }
@@ -849,16 +873,31 @@ impl RegionGame {
 
         let _stats = engine.saturate(FuelBudget::DEFAULT)?;
 
-        // Reject cyclic region hierarchies (`R` strictly outlives `R`).
-        for &r in prog.regions {
-            if engine.contains_fact(&Fact::new2(region_rel::REGION_STRICTLY_OUTLIVES, r.0, r.0)) {
+        // The saturated relation contains every ancestor pair. One pass
+        // propagates the earliest end, independent of fact insertion order.
+        for fact in engine.facts() {
+            if fact.rel == region_rel::REGION_STRICTLY_OUTLIVES {
+                let outer = ScopeId(fact.args[0]);
+                let inner = ScopeId(fact.args[1]);
+                if outer == inner {
+                    return Err(GameError::RegionEscapeViolation);
+                }
+                if closed.contains(&outer) {
+                    let _ = closed.try_insert(inner).map_err(|_| EgglogError::AllocFailed)?;
+                }
+                if let Some(end) = ends.get(&outer).copied() {
+                    let limit = ends.get(&inner).copied().map_or(end, |p| p.min(end));
+                    let _ = ends.try_insert(inner, limit).map_err(|_| EgglogError::AllocFailed)?;
+                }
+            }
+        }
+        for &(val, pt) in prog.uses_at_pt {
+            let owner = owners.get(&val).ok_or(GameError::RegionEscapeViolation)?;
+            if ends.get(owner).is_some_and(|&end| pt >= end) {
                 return Err(GameError::RegionEscapeViolation);
             }
         }
-
-        if engine.has_any_in_relation(REGION_ESCAPE)
-            || engine.has_any_in_relation(USE_AFTER_REGION_END)
-        {
+        if engine.has_any_in_relation(REGION_ESCAPE) {
             return Err(GameError::RegionEscapeViolation);
         }
         // Every recorded use MUST be positively witnessed by `REGION_VALID_USE`.
@@ -882,7 +921,10 @@ impl RegionGame {
         let _ = qtt.ops.push(QttCheckOp::EraseGhost { binding: 0 });
 
         for (i, &slot) in prog.boundary_slots.iter().enumerate() {
-            if prog.closed_scopes.contains(&slot.scope) {
+            if !engine.contains_fact(&Fact::new1(REGION_DECL, slot.scope.0))
+                || closed.contains(&slot.scope)
+                || ends.contains_key(&slot.scope)
+            {
                 return Err(GameError::RegionEscapeViolation);
             }
             let lo = stride;
@@ -916,9 +958,18 @@ impl RegionGame {
         }
 
         // Local scratch allocations inside closed regions are bulk-reclaimed on `end_scope`.
-        for &(val, r) in prog.allocs {
-            if prog.closed_scopes.contains(&r) {
-                let raw_id = 10_000u32.checked_add(val).ok_or(ResourceError::CapacityExceeded)?;
+        let mut next_local = 0u32;
+        for &(_, r) in prog.allocs {
+            if closed.contains(&r) || ends.contains_key(&r) {
+                // Local witness IDs share a namespace with arbitrary boundary IDs.
+                // The resource and boundary limits bound this cursor well below u32::MAX.
+                while prog.boundary_slots.iter().any(|slot| {
+                    slot.res == ResourceId(next_local) || slot.disjoint_group == DisjointClass(next_local)
+                }) {
+                    next_local += 1;
+                }
+                let raw_id = next_local;
+                next_local += 1;
                 let res = ResourceId(raw_id);
                 let lo = stride;
                 let hi = stride.checked_add(32).ok_or(ArithError::ArithmeticOverflow)?;
@@ -934,8 +985,10 @@ impl RegionGame {
                 )?;
             }
         }
-        for &scope in prog.closed_scopes {
-            solver.end_scope(scope)?;
+        for &scope in prog.regions {
+            if closed.contains(&scope) || ends.contains_key(&scope) {
+                solver.end_scope(scope)?;
+            }
         }
 
         let res_proof = LinearGuard::new(solver.emit_proof(&boundary)?, |p| p.drop_with(alloc));

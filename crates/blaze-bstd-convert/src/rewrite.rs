@@ -1,7 +1,7 @@
 //! Lossless manifest (`Cargo.toml`) and Rust AST (`syntax`) rewriter.
 //!
 //! Every Rust source edit is computed from exact `syntax::TextRange` byte spans, validated to be
-//! non-overlapping, and applied back-to-front so untouched code, comments, and formatting are
+//! non-overlapping, and emitted in source order so untouched code, comments, and formatting are
 //! preserved byte-for-byte. Every `Cargo.toml` edit uses `blaze-toml::Document` + `Edit`.
 //!
 //! Features:
@@ -33,11 +33,11 @@ use syntax::{
 
 use crate::{
     analyze::{CrateAnalysis, DepSection, WorkspaceAnalysis, WorkspaceSnapshot},
-    catalog::{BstdFeature, is_c_interop_crate, is_std_core_leaf, lookup_crate},
+    catalog::{BstdFeature, is_std_core_leaf, lookup_crate},
     questions::{AllocStrategy, CInteropChoice, ComptimeChoice, Decisions, DepChoice, SmLiftMode},
     sm_compiler::{
         SmAllocMode, SmRefusal, compile_file_functions_opts, compile_struct_sm, generate_blaze_c_toml_section,
-        generate_c_interop_scaffold, generate_comptime_scaffold, write_newtypes_scaffold,
+        generate_c_interop_scaffold, generate_comptime_scaffold, to_pascal_case, write_newtypes_scaffold,
     },
 };
 
@@ -49,28 +49,25 @@ pub struct SpanEdit {
     pub replacement: String,
 }
 
-/// Apply non-overlapping [`SpanEdit`]s to `src` back-to-front.
-/// Inner edits contained within an already-selected outer edit are skipped deterministically.
-pub fn apply_span_edits(src: &str, mut edits: Vec<SpanEdit>) -> String {
-    if edits.is_empty() {
-        return src.to_owned();
-    }
-    edits.sort_by(|a, b| a.start.cmp(&b.start).then_with(|| b.end.cmp(&a.end)));
+/// Apply an entire batch or preserve the original if any range is invalid or overlaps.
+/// Same-position insertions keep caller order and precede a replacement starting there.
+pub fn apply_span_edits(src: &str, edits: Vec<SpanEdit>) -> String {
+    try_apply_span_edits(src, edits).unwrap_or_else(|| src.to_owned())
+}
 
-    let mut filtered: Vec<SpanEdit> = Vec::with_capacity(edits.len());
-    let mut last_end = 0usize;
-    for e in edits {
-        if e.start <= e.end && e.end <= src.len() && e.start >= last_end {
-            last_end = e.end;
-            filtered.push(e);
-        }
+fn try_apply_span_edits(src: &str, mut edits: Vec<SpanEdit>) -> Option<String> {
+    edits.sort_by_key(|edit| (edit.start, edit.end));
+    let mut cursor = 0;
+    let mut out = String::with_capacity(src.len());
+    for edit in edits {
+        // Both slices must exist, including for empty edits inside a multibyte character.
+        out.push_str(src.get(cursor..edit.start)?);
+        src.get(edit.start..edit.end)?;
+        out.push_str(&edit.replacement);
+        cursor = edit.end;
     }
-
-    let mut out = src.to_owned();
-    for e in filtered.into_iter().rev() {
-        out.replace_range(e.start..e.end, &e.replacement);
-    }
-    out
+    out.push_str(src.get(cursor..)?);
+    Some(out)
 }
 
 /// A file whose state-machine candidates were left as written: `refusal` names the function.
@@ -103,7 +100,7 @@ pub struct CrateConversionSummary {
 }
 
 /// Output of converting a workspace (pure sans-IO: caller writes `files` to disk).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ConversionResult {
     pub files: BTreeMap<String, String>,
     pub crate_summaries: Vec<CrateConversionSummary>,
@@ -121,6 +118,8 @@ pub struct ConversionResult {
 }
 
 /// Convert the whole workspace (or only crates matching `only_crates`) using `decisions`.
+/// Unsupported policies leave the snapshot untouched with no converted crates.
+/// Call [`Decisions::validate_conversion`] to obtain the policy diagnostic.
 /// `alloc` is the scratch each manifest is parsed and edited in ([`rewrite_manifest`]).
 pub fn convert_workspace(
     snapshot: &WorkspaceSnapshot,
@@ -129,8 +128,12 @@ pub fn convert_workspace(
     only_crates: Option<&BTreeSet<String>>,
     alloc: Alloc<'_>,
 ) -> ConversionResult {
+    if decisions.validate_conversion().is_err() {
+        return ConversionResult { files: snapshot.files.clone(), ..ConversionResult::default() };
+    }
     let mut out_files = snapshot.files.clone();
     let mut crate_summaries = Vec::new();
+    let mut manifests = Vec::new();
     let mut crates_at_zero_before = 0usize;
     let mut crates_at_zero_after = 0usize;
     let mut total_external_edges_before = 0usize;
@@ -149,9 +152,13 @@ pub fn convert_workspace(
             }
         }
         let summary_idx = crate_summaries.len();
+        manifests.push(krate.manifest_path.as_str());
         let summary = convert_one_crate(krate, decisions, &mut out_files, alloc);
         let crate_ident = krate.name.replace('-', "_");
         for rs_path in &krate.rs_files {
+            if is_build_script(krate, rs_path) {
+                continue;
+            }
             if let Some(src) = out_files.get(rs_path).cloned() {
                 ws_files.push(WorkspaceFile {
                     summary_idx,
@@ -187,14 +194,13 @@ pub fn convert_workspace(
     // fields + update matching `impl<'a>` blocks when enabled.
     let alloc_strategy = decisions.alloc_strategy();
     let mut total_parameterized_structs = 0usize;
+    let mut late_bstd = BTreeSet::new();
     if alloc_strategy == AllocStrategy::ExplicitAllocHandle && decisions.parameterize_struct_fields() {
         for wf in &mut ws_files {
-            if wf.path == "build.rs" || wf.path.ends_with("/build.rs") {
-                continue;
-            }
             let mut updated = String::new();
             let stats = rewrite_struct_alloc_fields_into(&wf.src, &mut updated);
             if stats.structs_changed > 0 {
+                late_bstd.insert(wf.summary_idx);
                 wf.src = updated;
                 total_parameterized_structs += stats.structs_changed;
                 if let Some(summary) = crate_summaries.get_mut(wf.summary_idx) {
@@ -211,6 +217,9 @@ pub fn convert_workspace(
         &mut ws_files,
         alloc_strategy,
         &mut |summary_idx, edits| {
+            if edits != 0 {
+                late_bstd.insert(summary_idx);
+            }
             if let Some(summary) = crate_summaries.get_mut(summary_idx) {
                 summary.ast_edits_applied += edits;
             }
@@ -218,6 +227,20 @@ pub fn convert_workspace(
     );
     for wf in ws_files {
         out_files.insert(wf.path, wf.src);
+    }
+    // A caller may first mention bstd when it forwards a capability to a
+    // different crate. The original per-crate pass cannot see that edge.
+    for index in late_bstd {
+        let summary = &mut crate_summaries[index];
+        if !summary.added_bstd {
+            if let Some(manifest) = out_files.get_mut(manifests[index]) {
+                let updated = rewrite_manifest(
+                    manifest, &[], &[], true, decisions.bstd_path.as_deref(), &[], &[], None, alloc,
+                );
+                summary.added_bstd = *manifest != updated;
+                *manifest = updated;
+            }
+        }
     }
 
     ConversionResult {
@@ -237,6 +260,53 @@ pub fn convert_workspace(
     }
 }
 
+fn is_build_script(krate: &CrateAnalysis, path: &str) -> bool {
+    path.strip_suffix("build.rs").is_some_and(|prefix| {
+        if krate.dir.is_empty() { prefix.is_empty() } else { prefix.strip_suffix('/') == Some(krate.dir.as_str()) }
+    })
+}
+
+/// Aliases and optional dependencies have independent local names and feature
+/// edges. A package-level path mapping cannot discharge those obligations.
+fn protected_packages(src: &str, alloc: Alloc<'_>) -> Result<BTreeSet<String>, blaze_toml::Error> {
+    Document::with_parsed(src, Limits::CARGO, alloc, |doc| {
+        let mut protected = BTreeSet::new();
+        let mut feature_deps = BTreeSet::new();
+        if let Some(features) = doc.root().get("features") {
+            for feature in features.children() {
+                for entry in feature.children() {
+                    if let Some(value) = entry.as_str() {
+                        let dep = value.split('/').next().unwrap_or(value).trim_end_matches('?');
+                        feature_deps.insert(dep.strip_prefix("dep:").unwrap_or(dep).to_owned());
+                    }
+                }
+            }
+        }
+        if let Some(targets) = doc.root().get("target") {
+            for target in targets.children() {
+                if let Some(deps) = target.get("dependencies") {
+                    for item in deps.children() {
+                        let package = item.get("package").and_then(|p| p.as_str()).unwrap_or(item.key());
+                        protected.insert(package.to_owned());
+                    }
+                }
+            }
+        }
+        if let Some(deps) = doc.root().get("dependencies") {
+            for item in deps.children() {
+                let package = item.get("package").and_then(|p| p.as_str()).unwrap_or(item.key());
+                if package != item.key() || feature_deps.contains(item.key())
+                    || item.get("workspace").and_then(|p| p.as_bool()) == Some(true)
+                    || item.get("optional").and_then(|p| p.as_bool()) == Some(true)
+                {
+                    protected.insert(package.to_owned());
+                }
+            }
+        }
+        protected
+    })
+}
+
 fn convert_one_crate(
     krate: &CrateAnalysis,
     decisions: &Decisions,
@@ -251,25 +321,24 @@ fn convert_one_crate(
         .collect();
     let external_deps_before = ext_normal.len();
 
-    let mut removed_deps = Vec::new();
+    let mut replacements = Vec::new();
     let mut kept_deps = Vec::new();
-    let mut bstd_features: BTreeSet<BstdFeature> = BTreeSet::new();
-    let mut extra_blaze_crates: BTreeSet<String> = BTreeSet::new();
     let mut active_crate_rewrites: Vec<(&'static str, &'static str)> = Vec::new();
 
+    let protected = out_files.get(&krate.manifest_path).map(|text| protected_packages(text, alloc));
     for pkg in &ext_normal {
+        if !matches!(&protected, Some(Ok(packages)) if !packages.contains(*pkg)) {
+            kept_deps.push((*pkg).to_owned());
+            continue;
+        }
+        let Some(mapping) = lookup_crate(pkg) else {
+            kept_deps.push((*pkg).to_owned());
+            continue;
+        };
         match decisions.dep_choice(pkg) {
             DepChoice::ReplaceBstd => {
-                removed_deps.push((*pkg).to_owned());
-                if let Some(m) = lookup_crate(pkg) {
-                    if m.bstd_feature != BstdFeature::Core {
-                        bstd_features.insert(m.bstd_feature);
-                    }
-                    if let Some(extra) = m.extra_blaze_crate {
-                        extra_blaze_crates.insert(extra.to_owned());
-                    }
-                    active_crate_rewrites.extend_from_slice(m.path_rewrites);
-                }
+                active_crate_rewrites.extend_from_slice(mapping.path_rewrites);
+                replacements.push((*pkg, mapping));
             }
             DepChoice::WrapSansIoTrait | DepChoice::KeepExternal => {
                 kept_deps.push((*pkg).to_owned());
@@ -287,7 +356,10 @@ fn convert_one_crate(
 
     let lift_mode = decisions.sm_lift_mode();
     let alloc_strategy = decisions.alloc_strategy();
-    let split_structs = decisions.get("struct:split_mixed_io") != Some("report_only");
+    let split_structs = matches!(
+        decisions.get("struct:split_mixed_io"),
+        None | Some("split_into_core_and_driver")
+    );
     let sm_alloc_mode = match alloc_strategy {
         AllocStrategy::KeepAllocForNow => SmAllocMode::PlainAlloc,
         AllocStrategy::ExplicitAllocHandle | AllocStrategy::CxFrameScratch => SmAllocMode::BstdExplicitAlloc,
@@ -295,17 +367,26 @@ fn convert_one_crate(
 
     // Count how many candidate functions share the same bare name in this crate so we only
     // prefix colliding names (keeping single-occurrence names crisp like `EmitMachine`).
-    let mut cand_fn_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut per_file: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    let mut cand_fn_counts: BTreeMap<String, usize> = BTreeMap::new();
     for f in &krate.functions {
         if f.is_sm_candidate() {
-            *cand_fn_counts.entry(f.name.as_str()).or_default() += 1;
+            per_file.entry(f.file.as_str()).or_default().insert(f.name.as_str());
+            *cand_fn_counts.entry(to_pascal_case(&f.name)).or_default() += 1;
         }
     }
 
+    let mut remaining_names = BTreeSet::new();
+    let mut complete = krate.rs_files.iter().any(|path| !is_build_script(krate, path))
+        && !krate.walls.iter().any(|wall| wall.kind == crate::analyze::WallKind::ParseError);
     // Pass A: per-file path, grouped-use, direct implicit-alloc, and direct capability rewrites.
     // (Pass B whole-workspace capability/allocator propagation runs in `convert_workspace`.)
     for (file_idx, rs_path) in krate.rs_files.iter().enumerate() {
+        if is_build_script(krate, rs_path) {
+            continue;
+        }
         let Some(slot) = out_files.get_mut(rs_path) else {
+            complete = false;
             continue;
         };
         let (rewritten, edit_count, has_remaining_std) =
@@ -315,21 +396,43 @@ fn convert_one_crate(
             still_uses_std = true;
         }
         let src = core::mem::replace(slot, rewritten);
+        // Include unresolved paths in attributes, macro input and extern crate
+        // declarations. A mapped item name at the end of a path is not a root.
+        let parsed = SourceFile::parse(slot, Edition::CURRENT);
+        if !parsed.errors_with_bodies().is_empty() {
+            complete = false;
+            *slot = src;
+            ast_edits_applied -= edit_count;
+            continue;
+        }
+        let mut previous = None;
+        let mut before_previous = None;
+        let mut after_include = false;
+        for token in parsed.tree().syntax().descendants_with_tokens().filter_map(|item| item.into_token()) {
+            let kind = token.kind();
+            if matches!(kind, SyntaxKind::WHITESPACE | SyntaxKind::COMMENT) {
+                continue;
+            }
+            // An included file can refer to any dependency outside the scanned sources.
+            if after_include && token.text() == "!" {
+                complete = false;
+            }
+            after_include = kind == SyntaxKind::IDENT && matches!(token.text(), "include" | "r#include");
+            if kind == SyntaxKind::IDENT
+                && !(previous == Some(SyntaxKind::COLON2) && before_previous == Some(SyntaxKind::IDENT))
+            {
+                remaining_names.insert(token.text().trim_start_matches("r#").to_owned());
+            }
+            before_previous = previous;
+            previous = Some(kind);
+        }
 
         if lift_mode == SmLiftMode::LiftAllCandidates {
             let file_stem = file_disambiguator(rs_path, file_idx);
-            let candidates_in_file: Vec<&str> = krate
-                .functions
-                .iter()
-                .filter(|f| f.file == *rs_path && f.is_sm_candidate())
-                .map(|f| f.name.as_str())
-                .collect();
-            if candidates_in_file.is_empty() {
-                continue;
-            }
+            let Some(candidates_in_file) = per_file.get(rs_path.as_str()) else { continue };
             let any_collision = candidates_in_file
                 .iter()
-                .any(|name| cand_fn_counts.get(name).copied().unwrap_or(0) > 1);
+                .any(|name| cand_fn_counts.get(&to_pascal_case(name)).copied().unwrap_or(0) > 1);
             let prefix = if any_collision { Some(file_stem.as_str()) } else { None };
             // A function that cannot be lifted faithfully leaves its file's functions as written
             // and is reported by name in the summary, never lifted with an invented return.
@@ -344,19 +447,26 @@ fn convert_one_crate(
                 if !candidates_in_file.contains(&sm.fn_name.as_str()) {
                     continue;
                 }
-                if !used_machine_names.insert(sm.machine_name.clone()) {
-                    // Two functions with identical name inside the same file (e.g. `impl A::run` and `impl B::run`):
-                    // skip duplicate emission rather than producing a colliding struct definition.
-                    continue;
+                // Contain any residual collision (a user name can itself match
+                // a generated file prefix) without dropping a machine.
+                let collision = !used_machine_names.insert(sm.machine_name.clone());
+                if collision {
+                    let module = format!("lift_{}", lifted_machines.len());
+                    let _ = writeln!(lifted_machines_code, "pub mod {module} {{");
+                    lifted_machines.push(format!("{module}::{}", sm.machine_name));
+                } else {
+                    lifted_machines.push(sm.machine_name);
                 }
-                lifted_machines.push(sm.machine_name);
-                let _ = writeln!(lifted_machines_code, "// --- Source: {rs_path} ---");
+                let _ = writeln!(lifted_machines_code, "// --- Source: {} ---", rs_path.replace(['\r', '\n'], " "));
                 lifted_machines_code.push_str(&sm.sans_io_code);
                 lifted_machines_code.push('\n');
                 lifted_machines_code.push_str(&sm.bstd_driver_code);
                 lifted_machines_code.push('\n');
                 lifted_machines_code.push_str(&sm.sim_test_code);
                 lifted_machines_code.push('\n');
+                if collision {
+                    lifted_machines_code.push_str("}\n");
+                }
             }
         }
     }
@@ -364,12 +474,20 @@ fn convert_one_crate(
     if split_structs {
         let mut used_struct_names: BTreeSet<&str> = BTreeSet::new();
         for cand in &krate.struct_sm_candidates {
-            if !used_struct_names.insert(cand.name.as_str()) {
-                continue;
+            let collision = !used_struct_names.insert(cand.name.as_str())
+                || used_machine_names.contains(&format!("{}Machine", cand.name));
+            if collision {
+                let module = format!("split_{}", refactored_structs.len());
+                let _ = writeln!(lifted_machines_code, "pub mod {module} {{");
+                refactored_structs.push(format!("{module}::{}Core", cand.name));
+            } else {
+                refactored_structs.push(format!("{}Core", cand.name));
             }
-            refactored_structs.push(format!("{}Core", cand.name));
             lifted_machines_code.push_str(&compile_struct_sm(cand));
             lifted_machines_code.push('\n');
+            if collision {
+                lifted_machines_code.push_str("}\n");
+            }
         }
     }
 
@@ -385,7 +503,12 @@ fn convert_one_crate(
         } else {
             format!("{}/src/sans_io_machines.rs", krate.dir)
         };
-        out_files.insert(sm_path, header);
+        if let alloc::collections::btree_map::Entry::Vacant(entry) = out_files.entry(sm_path) {
+            entry.insert(header);
+        } else {
+            lifted_machines.clear();
+            refactored_structs.clear();
+        }
     }
 
     let mut comptime_scaffold_generated = false;
@@ -398,12 +521,14 @@ fn convert_one_crate(
         } else {
             format!("{}/src/comptime_migration.rs", krate.dir)
         };
-        out_files.insert(path, scaffold);
-        comptime_scaffold_generated = true;
+        if let alloc::collections::btree_map::Entry::Vacant(entry) = out_files.entry(path) {
+            entry.insert(scaffold);
+            comptime_scaffold_generated = true;
+        }
     }
 
     let mut c_interop_scaffold_generated = false;
-    let mut remove_build_deps: Vec<String> = Vec::new();
+
     let mut blaze_c_toml_section: Option<String> = None;
     if let Some(cinfo) = &krate.c_interop {
         if decisions.c_interop_choice(&krate.name) == CInteropChoice::BlazeCImport {
@@ -413,15 +538,12 @@ fn convert_one_crate(
             } else {
                 format!("{}/src/c_interop_migration.rs", krate.dir)
             };
-            out_files.insert(path, scaffold);
-            c_interop_scaffold_generated = true;
-            for dep in &krate.deps {
-                if dep.section == DepSection::Build && is_c_interop_crate(&dep.package) {
-                    remove_build_deps.push(dep.package.clone());
+            if let alloc::collections::btree_map::Entry::Vacant(entry) = out_files.entry(path) {
+                entry.insert(scaffold);
+                c_interop_scaffold_generated = true;
+                if !cinfo.source_files.is_empty() || !cinfo.include_dirs.is_empty() || cinfo.is_cpp {
+                    blaze_c_toml_section = Some(generate_blaze_c_toml_section(cinfo));
                 }
-            }
-            if !cinfo.source_files.is_empty() || !cinfo.include_dirs.is_empty() || cinfo.is_cpp {
-                blaze_c_toml_section = Some(generate_blaze_c_toml_section(cinfo));
             }
         }
     }
@@ -441,21 +563,47 @@ fn convert_one_crate(
         }
     }
 
-    let needs_bstd = !removed_deps.is_empty()
+    let mut bstd_features: BTreeSet<BstdFeature> = BTreeSet::new();
+    let mut extra_blaze_crates: BTreeSet<String> = BTreeSet::new();
+    let mut removed_deps = Vec::new();
+    for (pkg, mapping) in replacements {
+        let remove = complete && !remaining_names.contains(&pkg.replace('-', "_"));
+        if remove {
+            removed_deps.push(pkg.to_owned());
+        } else {
+            kept_deps.push(pkg.to_owned());
+            // A partial rewrite may need both crates. With no path mapping,
+            // retaining the original dependency requires no replacement at all.
+            if mapping.path_rewrites.is_empty() {
+                continue;
+            }
+        }
+        if mapping.bstd_feature != BstdFeature::Core {
+            bstd_features.insert(mapping.bstd_feature);
+        }
+        if let Some(extra) = mapping.extra_blaze_crate {
+            extra_blaze_crates.insert(extra.to_owned());
+        }
+    }
+    let needs_bstd = remaining_names.contains("bstd") || !removed_deps.is_empty()
         || krate.bstd_std_sites > 0
         || !lifted_machines.is_empty()
-        || !refactored_structs.is_empty();
+        || !refactored_structs.is_empty()
+        || newtype_scaffold_generated
+        || comptime_scaffold_generated;
     let feat_names: Vec<String> = bstd_features
         .iter()
         .filter_map(|f| f.as_cargo_feature().map(str::to_owned))
         .collect();
     let extra_list: Vec<String> = extra_blaze_crates.into_iter().collect();
 
+    let mut added_bstd = false;
     if let Some(manifest_src) = out_files.get_mut(&krate.manifest_path) {
-        *manifest_src = rewrite_manifest(
+        let updated = rewrite_manifest(
             manifest_src,
             &removed_deps,
-            &remove_build_deps,
+            // A scaffold does not replace build.rs or its dependency edges.
+            &[],
             needs_bstd,
             decisions.bstd_path.as_deref(),
             &feat_names,
@@ -463,20 +611,33 @@ fn convert_one_crate(
             blaze_c_toml_section.as_deref(),
             alloc,
         );
+        if updated == *manifest_src && !removed_deps.is_empty() {
+            // An uneditable manifest cannot count towards zero external edges.
+            kept_deps.append(&mut removed_deps);
+            complete = false;
+        }
+        added_bstd = needs_bstd && updated != *manifest_src
+            && !krate.deps.iter().any(|dep| dep.section == DepSection::Normal
+                && matches!(dep.package.as_str(), "blaze-std" | "bstd"));
+        *manifest_src = updated;
     }
 
     let mut graduated_no_std = false;
-    if !still_uses_std && kept_deps.is_empty() && !krate.is_proc_macro {
+    // Losing the std prelude can break an otherwise unchanged library. An
+    // unresolved prelude name or opaque include blocks automatic graduation.
+    let prelude_needed = ["std", "Vec", "Box", "String", "ToString", "ToOwned", "to_string", "to_owned",
+        "print", "println", "eprint", "eprintln", "dbg", "format", "vec"]
+        .iter().any(|name| remaining_names.contains(*name));
+    if complete && !prelude_needed && !still_uses_std && kept_deps.is_empty() && !krate.is_proc_macro {
         let lib_path = if krate.dir.is_empty() {
             "src/lib.rs".to_owned()
         } else {
             format!("{}/src/lib.rs", krate.dir)
         };
         if let Some(lib_src) = out_files.get_mut(&lib_path) {
-            if !lib_src.contains("#![no_std]") && !lib_src.contains("#![cfg_attr(not(test), no_std)]") {
-                *lib_src = format!("#![cfg_attr(not(test), no_std)]\n{lib_src}");
-                graduated_no_std = true;
-            }
+            let updated = insert_no_std_header(lib_src, false);
+            graduated_no_std = updated != *lib_src;
+            *lib_src = updated;
         }
     }
 
@@ -486,7 +647,7 @@ fn convert_one_crate(
         external_deps_after: kept_deps.len(),
         removed_deps,
         kept_deps,
-        added_bstd: needs_bstd,
+        added_bstd,
         bstd_features: feat_names,
         added_blaze_crates: extra_list,
         ast_edits_applied,
@@ -508,24 +669,26 @@ fn file_disambiguator(rs_path: &str, file_idx: usize) -> String {
         .nth(1)
         .filter(|p| !matches!(*p, "src" | "crates"))
         .unwrap_or("");
-    if parent.is_empty() {
-        format!("{stem}_{file_idx}")
-    } else {
-        format!("{parent}_{stem}")
+    // Each generated prefix must remain a valid identifier even for files
+    // loaded via #[path] whose stems contain punctuation or start with digits.
+    let mut prefix = format!("File{file_idx}_");
+    for ch in parent.chars().chain(core::iter::once('_')).chain(stem.chars()) {
+        prefix.push(if ch.is_ascii_alphanumeric() { ch } else { '_' });
     }
+    prefix
 }
 
 /// Map a single leaf path under `std::` for `#![no_std]` foundation crates (`core` + `alloc`,
 /// without pulling in `bstd` so crates below `bstd` never create circular dependencies).
 pub fn map_std_leaf_no_std_core(rest: &str) -> (&'static str, String) {
     let mod_name = rest.split("::").next().unwrap_or("");
-    if rest.starts_with("borrow::Cow") || rest.starts_with("borrow::ToOwned") {
+    if path_under(rest, "borrow::Cow") || path_under(rest, "borrow::ToOwned") {
         return ("alloc", rest.to_owned());
     }
     if is_std_core_leaf(mod_name, rest) {
         return ("core", rest.to_owned());
     }
-    if rest.starts_with("sync::atomic") || rest.starts_with("time::Duration") {
+    if path_under(rest, "sync::atomic") || path_under(rest, "time::Duration") {
         return ("core", rest.to_owned());
     }
     if rest.starts_with("alloc::")
@@ -534,20 +697,165 @@ pub fn map_std_leaf_no_std_core(rest: &str) -> (&'static str, String) {
         || rest.starts_with("string::")
         || rest.starts_with("vec::")
         || rest.starts_with("rc::")
-        || rest.starts_with("sync::Arc")
-        || rest.starts_with("sync::Weak")
-        || rest.starts_with("collections::BTreeMap")
-        || rest.starts_with("collections::BTreeSet")
-        || rest.starts_with("collections::VecDeque")
-        || rest.starts_with("collections::BinaryHeap")
-        || rest.starts_with("collections::btree_map")
-        || rest.starts_with("collections::btree_set")
-        || rest.starts_with("collections::vec_deque")
+        || path_under(rest, "sync::Arc")
+        || path_under(rest, "sync::Weak")
+        || path_under(rest, "collections::BTreeMap")
+        || path_under(rest, "collections::BTreeSet")
+        || path_under(rest, "collections::VecDeque")
+        || path_under(rest, "collections::BinaryHeap")
+        || path_under(rest, "collections::btree_map")
+        || path_under(rest, "collections::btree_set")
+        || path_under(rest, "collections::vec_deque")
         || rest == "format"
     {
         return ("alloc", rest.to_owned());
     }
     ("std", rest.to_owned())
+}
+
+/// Only match complete path components. A longer identifier sharing a prefix
+/// with a known type does not necessarily live in the same target module.
+fn path_under(path: &str, prefix: &str) -> bool {
+    path == prefix || path.strip_prefix(prefix).is_some_and(|tail| tail.starts_with("::"))
+}
+
+fn map_path(path: &str, core_only: bool, rewrites: &[(&str, &str)]) -> (String, bool, bool) {
+    let absolute = if path.starts_with("::") { "::" } else { "" };
+    let bare = &path[absolute.len()..];
+    if let Some(rest) = bare.strip_prefix("std::") {
+        let (target, mapped) = if core_only { map_std_leaf_no_std_core(rest) } else { map_std_leaf(rest) };
+        return (format!("{absolute}{target}::{mapped}"), target == "std", target == "alloc");
+    }
+    for &(old, new) in rewrites {
+        if !old.is_empty() && (path_under(bare, old) || (old.ends_with("::") && bare.starts_with(old))) {
+            return (format!("{absolute}{new}{}", &bare[old.len()..]), false, false);
+        }
+    }
+    (path.to_owned(), bare == "std", false)
+}
+
+/// Own the entire use tree, including the non-std siblings. A child path
+/// in a use tree is relative to its parent and must never be edited alone.
+fn rewrite_use(
+    item: &ast::Use,
+    core_only: bool,
+    rewrites: &[(&str, &str)],
+    edits: &mut Vec<SpanEdit>,
+) -> (bool, bool) {
+    let Some(tree) = item.use_tree() else { return (true, false) };
+    let raw = tree.syntax().text().to_string();
+    // Splitting cannot preserve the attachment of comments or the type-only
+    // namespace of a grouped self import. Leave these imports intact.
+    if raw.contains("/*") || raw.contains("//")
+        || tree.syntax().descendants().any(|n| n.kind() == SyntaxKind::NAME_REF && n.text().to_string() == "self")
+        || tree.syntax().descendants().filter_map(ast::UseTreeList::cast).any(|l| l.use_trees().next().is_none())
+    {
+        return (raw.contains("std"), false);
+    }
+    let mut leaves = Vec::new();
+    flatten_use_tree("", &tree, &mut leaves);
+    let mut remaining = false;
+    let mut alloc = false;
+    let mut changed = false;
+    let mut groups: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    let mut targets = Vec::new();
+    for leaf in &leaves {
+        let (path, alias) = match leaf.split_once(" as ") {
+            Some((p, a)) => (p, Some(a)),
+            None => (leaf.as_str(), None),
+        };
+        let (mut mapped, std, needs_alloc) = map_path(path, core_only, rewrites);
+        remaining |= std;
+        alloc |= needs_alloc;
+        changed |= mapped != path;
+        let old_name = path.rsplit("::").next().unwrap_or(path);
+        if let Some(name) = alias {
+            let _ = write!(mapped, " as {name}");
+        } else if mapped.rsplit("::").next() != Some(old_name) {
+            let _ = write!(mapped, " as {old_name}");
+        }
+        targets.push(mapped);
+    }
+    if changed {
+        // Only split plain private imports. Attributes, docs and visibility
+        // belong to the original item and must cover all its branches.
+        let replacement = if targets.len() == 1 {
+            targets.remove(0)
+        } else if item.syntax().text().to_string() == format!("use {raw};")
+            && targets.iter().all(|t| !t.starts_with("::") && t.contains("::"))
+        {
+            for target in &targets {
+                let Some((root, tail)) = target.split_once("::") else { return (true, false) };
+                groups.entry(root).or_default().push(tail.to_owned());
+            }
+            groups.into_iter().map(|(root, items)| {
+                if items.len() == 1 { format!("{root}::{}", items[0]) }
+                else { format!("{root}::{{{}}}", items.join(", ")) }
+            }).collect::<Vec<_>>().join(";\nuse ")
+        } else {
+            format!("{{{}}}", targets.join(", "))
+        };
+        let range = tree.syntax().text_range();
+        edits.push(SpanEdit { start: range.start().into(), end: range.end().into(), replacement });
+    }
+    (remaining, alloc)
+}
+
+fn is_editable_path(node: &syntax::SyntaxNode) -> bool {
+    !node.parent().is_some_and(|p| p.kind() == SyntaxKind::PATH)
+        && !node.ancestors().any(|a| matches!(a.kind(), SyntaxKind::USE | SyntaxKind::ATTR | SyntaxKind::MACRO_CALL))
+}
+
+/// Replace only the matched names. Generic arguments have their own paths,
+/// and are visited independently with disjoint ranges.
+fn rewrite_path(
+    path: &ast::Path,
+    src: &str,
+    core_only: bool,
+    rewrites: &[(&str, &str)],
+    edits: &mut Vec<SpanEdit>,
+) -> (bool, bool) {
+    let mut names = Vec::new();
+    for seg in path.segments() {
+        let Some(name) = seg.name_ref() else { break };
+        names.push(name);
+        if seg.generic_arg_list().is_some() || seg.parenthesized_arg_list().is_some() {
+            break;
+        }
+    }
+    let Some(first) = names.first() else { return (false, false) };
+    let parts: Vec<_> = names.iter().map(|n| n.text().to_string()).collect();
+    let head = parts.join("::");
+    let (mapped, remaining, alloc) = map_path(&head, core_only, rewrites);
+    if head != mapped {
+        let mut target: Vec<_> = mapped.split("::").collect();
+        let mut len = names.len();
+        while len > 1 && target.len() > 1 && target.last().copied() == Some(parts[len - 1].as_str()) {
+            len -= 1;
+            target.pop();
+        }
+        let start: usize = first.syntax().text_range().start().into();
+        let end: usize = names[len - 1].syntax().text_range().end().into();
+        if src[start..end].contains('/') {
+            return (true, false);
+        }
+        edits.push(SpanEdit { start, end, replacement: target.join("::") });
+    }
+    (remaining, alloc)
+}
+
+/// Inspect identifier tokens in the final text, including opaque macro
+/// arguments and attributes. A string or comment spelling std is harmless.
+fn has_std_tokens(src: &str) -> bool {
+    let parse = SourceFile::parse(src, Edition::CURRENT);
+    if !parse.errors_with_bodies().is_empty() {
+        return true;
+    }
+    let root = parse.tree();
+    root.syntax().descendants_with_tokens().filter_map(|e| e.into_token()).any(|t| {
+        t.kind() == SyntaxKind::IDENT && matches!(t.text(), "std" | "r#std")
+            && !t.parent().is_some_and(|p| p.ancestors().any(|a| is_cfg_test_item(&a)))
+    })
 }
 
 /// Rewrite one Rust source file to `#![no_std]` (`core::` + `alloc::`), preserving whitespace
@@ -559,220 +867,103 @@ pub fn rewrite_rust_no_std_core(src: &str) -> (String, usize, bool, bool) {
     let mut edits = Vec::new();
     let mut has_remaining_std = false;
     let mut needs_alloc = false;
-    let mut grouped_use_ranges: Vec<(usize, usize)> = Vec::new();
+    if !parse.errors_with_bodies().is_empty() {
+        return (src.to_owned(), 0, true, false);
+    }
     let mut alloc_prelude_needed: BTreeSet<&'static str> = BTreeSet::new();
     let mut existing_imports: BTreeSet<String> = BTreeSet::new();
-    let mut local_defs: BTreeSet<String> = BTreeSet::new();
+    let local_defs = shadowed_names(&root);
+    if local_defs.contains("std") || local_defs.contains("*") {
+        return (src.to_owned(), 0, true, false);
+    }
 
     for node in root.syntax().descendants() {
         if node.ancestors().any(|a| is_cfg_test_item(&a)) {
             continue;
         }
-        match node.kind() {
-            SyntaxKind::STRUCT | SyntaxKind::ENUM | SyntaxKind::TYPE_ALIAS | SyntaxKind::TRAIT => {
-                if let Some(name) = node.children().find(|c| c.kind() == SyntaxKind::NAME) {
-                    local_defs.insert(name.text().to_string());
+        if let Some(tree) = ast::Use::cast(node).and_then(|u| u.use_tree()) {
+            let mut leaves = Vec::new();
+            flatten_use_tree("", &tree, &mut leaves);
+            for leaf in leaves {
+                if let Some(id) = leaf.rsplit("::").next().and_then(|p| p.split(" as ").last()) {
+                    existing_imports.insert(id.trim().to_owned());
                 }
             }
-            SyntaxKind::USE => {
-                if let Some(use_item) = ast::Use::cast(node) {
-                    if let Some(tree) = use_item.use_tree() {
-                        let mut leaves = Vec::new();
-                        flatten_use_tree("", &tree, &mut leaves);
-                        for l in &leaves {
-                            let bare = l.split(" as ").last().unwrap_or(l);
-                            if let Some(id) = bare.rsplit("::").next() {
-                                existing_imports.insert(id.trim().to_owned());
-                            }
-                        }
-                    }
-                }
-            }
-            _ => {}
         }
     }
 
     for node in root.syntax().descendants() {
-        // Never rewrite code inside `#[cfg(test)]` modules/functions (tests keep `std`).
         if node.ancestors().any(|a| is_cfg_test_item(&a)) {
             continue;
         }
-        match node.kind() {
-            SyntaxKind::ATTR => {
-                // `#[path = "../..."]` shims include files outside this crate's `src/`: treat as
-                // non-automatic so we don't mark external `std` code `#![no_std]` blindly.
-                let txt = node.text().to_string();
-                if txt.contains("path =") && txt.contains("..") {
+        if node.kind() == SyntaxKind::ATTR {
+            let txt = node.text().to_string();
+            has_remaining_std |= txt.contains("path") && txt.contains("..");
+        } else if let Some(item) = ast::Use::cast(node.clone()) {
+            let (remaining, alloc) = rewrite_use(&item, true, &[], &mut edits);
+            has_remaining_std |= remaining;
+            needs_alloc |= alloc;
+        } else if let Some(path) = ast::Path::cast(node.clone()) {
+            if !is_editable_path(&node) {
+                continue;
+            }
+            let (remaining, alloc) = rewrite_path(&path, src, true, &[], &mut edits);
+            has_remaining_std |= remaining;
+            needs_alloc |= alloc;
+            if let Some(name) = path.first_segment().and_then(|s| s.name_ref()) {
+                let name = name.text().to_string();
+                let first_seg = name.as_str();
+                if !existing_imports.contains(first_seg) && !local_defs.contains(first_seg) {
+                    let import = match first_seg {
+                        "Vec" => "vec::Vec",
+                        "String" => "string::String",
+                        "Box" => "boxed::Box",
+                        "ToOwned" => "borrow::ToOwned",
+                        "ToString" => "string::ToString",
+                        _ => continue,
+                    };
+                    needs_alloc = true;
+                    alloc_prelude_needed.insert(import);
+                }
+            }
+        } else if let Some(mc) = ast::MethodCallExpr::cast(node.clone()) {
+            let m = mc.name_ref().map(|n| n.text().to_string()).unwrap_or_default();
+            if m == "to_owned" && !existing_imports.contains("ToOwned") {
+                needs_alloc = true;
+                alloc_prelude_needed.insert("borrow::ToOwned");
+            } else if m == "to_string" && !existing_imports.contains("ToString") {
+                needs_alloc = true;
+                alloc_prelude_needed.insert("string::ToString");
+            }
+        } else if let Some(mc) = ast::MacroCall::cast(node.clone()) {
+            let mname = mc.path().map(|p| p.syntax().text().to_string()).unwrap_or_default();
+            let leaf = mname.trim();
+            if !existing_imports.contains(leaf) && !local_defs.contains(leaf) {
+                if matches!(leaf, "format" | "vec") {
+                    needs_alloc = true;
+                    alloc_prelude_needed.insert(if leaf == "format" { "format" } else { "vec" });
+                } else if matches!(leaf, "println" | "eprintln" | "print" | "eprint" | "thread_local") {
                     has_remaining_std = true;
                 }
             }
-            SyntaxKind::USE => {
-                if let Some(use_item) = ast::Use::cast(node) {
-                    let Some(tree) = use_item.use_tree() else { continue };
-                    let raw = use_item.syntax().text().to_string();
-                    if !raw.contains('{') {
-                        continue;
-                    }
-                    let mut leaves = Vec::new();
-                    flatten_use_tree("", &tree, &mut leaves);
-                    if !leaves.iter().any(|l| l.starts_with("std::") || l.starts_with("::std::")) {
-                        continue;
-                    }
-                    let mut core_leaves = Vec::new();
-                    let mut alloc_leaves = Vec::new();
-                    let mut std_leaves = Vec::new();
-                    for leaf in leaves {
-                        let (path_part, alias_part) = match leaf.split_once(" as ") {
-                            Some((p, a)) => (p, Some(a)),
-                            None => (leaf.as_str(), None),
-                        };
-                        if let Some(rest) = path_part.strip_prefix("std::").or_else(|| path_part.strip_prefix("::std::")) {
-                            let (root_krate, mapped) = map_std_leaf_no_std_core(rest);
-                            let full = match alias_part {
-                                Some(a) => format!("{mapped} as {a}"),
-                                None => mapped,
-                            };
-                            match root_krate {
-                                "core" => core_leaves.push(full),
-                                "alloc" => {
-                                    needs_alloc = true;
-                                    alloc_leaves.push(full);
-                                }
-                                _ => {
-                                    has_remaining_std = true;
-                                    std_leaves.push(full);
-                                }
-                            }
-                        } else {
-                            std_leaves.push(leaf);
-                        }
-                    }
-                    if core_leaves.is_empty() && alloc_leaves.is_empty() {
-                        continue;
-                    }
-                    let vis_prefix = raw.split("use ").next().unwrap_or("").to_owned();
-                    let mut rebuilt = Vec::new();
-                    if !core_leaves.is_empty() {
-                        if core_leaves.len() == 1 {
-                            rebuilt.push(format!("{vis_prefix}use core::{};", core_leaves[0]));
-                        } else {
-                            rebuilt.push(format!("{vis_prefix}use core::{{{}}};", core_leaves.join(", ")));
-                        }
-                    }
-                    if !alloc_leaves.is_empty() {
-                        if alloc_leaves.len() == 1 {
-                            rebuilt.push(format!("{vis_prefix}use alloc::{};", alloc_leaves[0]));
-                        } else {
-                            rebuilt.push(format!("{vis_prefix}use alloc::{{{}}};", alloc_leaves.join(", ")));
-                        }
-                    }
-                    if !std_leaves.is_empty() {
-                        if std_leaves.len() == 1 {
-                            rebuilt.push(format!("{vis_prefix}use std::{};", std_leaves[0]));
-                        } else {
-                            rebuilt.push(format!("{vis_prefix}use std::{{{}}};", std_leaves.join(", ")));
-                        }
-                    }
-                    let range = use_item.syntax().text_range();
-                    let start: usize = range.start().into();
-                    let end: usize = range.end().into();
-                    grouped_use_ranges.push((start, end));
-                    edits.push(SpanEdit { start, end, replacement: rebuilt.join("\n") });
-                }
-            }
-            SyntaxKind::PATH => {
-                if node.parent().is_some_and(|p| p.kind() == SyntaxKind::PATH) {
-                    continue;
-                }
-                let range = node.text_range();
-                let start: usize = range.start().into();
-                let end: usize = range.end().into();
-                if grouped_use_ranges.iter().any(|&(gs, ge)| start >= gs && end <= ge) {
-                    continue;
-                }
-                let raw = node.text().to_string();
-                let (raw_head, raw_tail) = match raw.find('<') {
-                    Some(idx) => (&raw[..idx], &raw[idx..]),
-                    None => (raw.as_str(), ""),
-                };
-                let compact_head: String = raw_head.chars().filter(|c| !c.is_whitespace()).collect();
-                if let Some(rest) = compact_head.strip_prefix("std::") {
-                    let (root_krate, mapped) = map_std_leaf_no_std_core(rest);
-                    if root_krate == "std" {
-                        has_remaining_std = true;
-                    } else {
-                        if root_krate == "alloc" {
-                            needs_alloc = true;
-                        }
-                        edits.push(SpanEdit {
-                            start,
-                            end,
-                            replacement: format!("{root_krate}::{mapped}{raw_tail}"),
-                        });
-                    }
-                } else {
-                    let first_seg = compact_head.split("::").next().unwrap_or("");
-                    if !existing_imports.contains(first_seg) && !local_defs.contains(first_seg) {
-                        match first_seg {
-                            "Vec" => {
-                                needs_alloc = true;
-                                alloc_prelude_needed.insert("vec::Vec");
-                            }
-                            "String" => {
-                                needs_alloc = true;
-                                alloc_prelude_needed.insert("string::String");
-                            }
-                            "Box" => {
-                                needs_alloc = true;
-                                alloc_prelude_needed.insert("boxed::Box");
-                            }
-                            "ToOwned" => {
-                                needs_alloc = true;
-                                alloc_prelude_needed.insert("borrow::ToOwned");
-                            }
-                            "ToString" => {
-                                needs_alloc = true;
-                                alloc_prelude_needed.insert("string::ToString");
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            }
-            SyntaxKind::METHOD_CALL_EXPR => {
-                if let Some(mc) = ast::MethodCallExpr::cast(node) {
-                    let m = mc.name_ref().map(|n| n.text().to_string()).unwrap_or_default();
-                    if m == "to_owned" && !existing_imports.contains("ToOwned") {
-                        needs_alloc = true;
-                        alloc_prelude_needed.insert("borrow::ToOwned");
-                    } else if m == "to_string" && !existing_imports.contains("ToString") {
-                        needs_alloc = true;
-                        alloc_prelude_needed.insert("string::ToString");
-                    }
-                }
-            }
-            SyntaxKind::MACRO_CALL => {
-                if let Some(mc) = ast::MacroCall::cast(node) {
-                    let mname = mc.path().map(|p| p.syntax().text().to_string()).unwrap_or_default();
-                    let leaf = mname.rsplit("::").next().unwrap_or(&mname).trim();
-                    if leaf == "format" && !existing_imports.contains("format") {
-                        needs_alloc = true;
-                        alloc_prelude_needed.insert("format");
-                    } else if leaf == "vec" && !existing_imports.contains("vec") {
-                        needs_alloc = true;
-                        alloc_prelude_needed.insert("vec");
-                    } else if matches!(leaf, "println" | "eprintln" | "print" | "eprint" | "thread_local") {
-                        has_remaining_std = true;
-                    }
-                }
-            }
-            _ => {}
+        } else if let Some(e) = ast::ExternCrate::cast(node) {
+            has_remaining_std |= e.name_ref().is_some_and(|n| n.text().to_string() == "std");
         }
     }
 
     let mut count = edits.len();
-    let mut rewritten = apply_span_edits(src, edits);
+    let Some(mut rewritten) = try_apply_span_edits(src, edits) else {
+        return (src.to_owned(), 0, true, false);
+    };
 
+    has_remaining_std |= has_std_tokens(&rewritten);
+    // Imports in the file root are not visible inside inline modules.
+    if !alloc_prelude_needed.is_empty()
+        && root.syntax().descendants().filter_map(ast::Module::cast)
+            .any(|m| m.item_list().is_some() && !is_cfg_test_item(m.syntax()))
+    {
+        has_remaining_std = true;
+    }
     // Inject missing `alloc` prelude imports cleanly right after inner attributes / doc comments!
     if !has_remaining_std && !alloc_prelude_needed.is_empty() {
         let items: Vec<&str> = alloc_prelude_needed.into_iter().collect();
@@ -784,6 +975,9 @@ pub fn rewrite_rust_no_std_core(src: &str) -> (String, usize, bool, bool) {
         let pos = after_header_insert_pos(&rewritten);
         let mut with_use = String::with_capacity(rewritten.len() + use_line.len() + 1);
         with_use.push_str(&rewritten[..pos]);
+        if pos != 0 && !with_use.ends_with('\n') {
+            with_use.push('\n');
+        }
         with_use.push_str(&use_line);
         with_use.push_str(&rewritten[pos..]);
         rewritten = with_use;
@@ -794,35 +988,23 @@ pub fn rewrite_rust_no_std_core(src: &str) -> (String, usize, bool, bool) {
 }
 
 fn after_header_insert_pos(src: &str) -> usize {
-    let mut pos = 0usize;
-    let mut in_attr = false;
-    for line in src.split_inclusive('\n') {
-        let t = line.trim();
-        if in_attr {
-            pos += line.len();
-            if t.ends_with(")]") || t.ends_with(']') {
-                in_attr = false;
-            }
+    let root = SourceFile::parse(src, Edition::CURRENT).tree();
+    for node in root.syntax().children() {
+        if ast::Attr::cast(node.clone()).is_some_and(|a| a.excl_token().is_some())
+            || ast::DocComment::cast(node.clone()).is_some_and(|d| d.kind().is_inner())
+        {
             continue;
         }
-        if t.starts_with("//!") || t.starts_with("//") || t.is_empty() || t.starts_with("extern crate ") {
-            pos += line.len();
-        } else if t.starts_with("#![") {
-            pos += line.len();
-            if !(t.ends_with(")]") || t.ends_with(']')) {
-                in_attr = true;
-            }
-        } else {
-            break;
-        }
+        return node.text_range().start().into();
     }
-    pos
+    src.len()
 }
 
 fn is_cfg_test_item(node: &syntax::SyntaxNode) -> bool {
     if !matches!(
         node.kind(),
         SyntaxKind::MODULE
+            | SyntaxKind::USE
             | SyntaxKind::FN
             | SyntaxKind::IMPL
             | SyntaxKind::MACRO_CALL
@@ -833,12 +1015,12 @@ fn is_cfg_test_item(node: &syntax::SyntaxNode) -> bool {
     ) {
         return false;
     }
-    for child in node.children() {
-        if child.kind() == SyntaxKind::ATTR {
-            let t = child.text().to_string();
-            if t.contains("cfg(test)") || t.contains("#[test]") || t.contains("::test]") {
-                return true;
-            }
+    for attr in node.children().filter_map(ast::Attr::cast) {
+        if attr.path().and_then(|path| path.segment()).and_then(|seg| seg.name_ref())
+            .is_some_and(|name| name.text() == "test")
+            || attr.syntax().text().to_string().split_whitespace().collect::<String>() == "#[cfg(test)]"
+        {
+            return true;
         }
     }
     false
@@ -847,63 +1029,33 @@ fn is_cfg_test_item(node: &syntax::SyntaxNode) -> bool {
 /// Insert `#![cfg_attr(not(test), no_std)]` (and optional `extern crate alloc;`) cleanly after
 /// leading crate doc comments (`//!`) and inner attributes (`#![...]`).
 pub fn insert_no_std_header(lib_src: &str, add_extern_alloc: bool) -> String {
-    let already_no_std = lib_src.contains("#![no_std]") || lib_src.contains("#![cfg_attr(not(test), no_std)]");
-    let already_alloc = lib_src.contains("extern crate alloc;");
+    let parse = SourceFile::parse(lib_src, Edition::CURRENT);
+    if !parse.errors_with_bodies().is_empty() {
+        return lib_src.to_owned();
+    }
+    let root = parse.tree();
+    let already_no_std = root.syntax().children().filter_map(ast::Attr::cast).any(|a| {
+        let text: String = a.syntax().text().to_string().split_whitespace().collect();
+        matches!(text.as_str(), "#![no_std]" | "#![cfg_attr(not(test),no_std)]")
+    });
+    let already_alloc = root.syntax().children().filter_map(ast::ExternCrate::cast).any(|e| {
+        e.rename().is_none() && e.name_ref().is_some_and(|name| name.text().to_string() == "alloc")
+    });
     if already_no_std && (!add_extern_alloc || already_alloc) {
         return lib_src.to_owned();
     }
-
-    // Find the byte offset right after leading `//!` doc comments and blank lines.
-    let mut insert_pos = 0usize;
-    for line in lib_src.split_inclusive('\n') {
-        let t = line.trim();
-        if t.starts_with("//!") || t.starts_with("//") || t.is_empty() {
-            insert_pos += line.len();
-        } else {
-            break;
-        }
+    let pos = after_header_insert_pos(lib_src);
+    let mut out = lib_src[..pos].to_owned();
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
     }
-
-    let mut header = String::new();
     if !already_no_std {
-        header.push_str("#![cfg_attr(not(test), no_std)]\n");
+        out.push_str("#![cfg_attr(not(test), no_std)]\n");
     }
-    let mut out = String::with_capacity(lib_src.len() + 64);
-    out.push_str(&lib_src[..insert_pos]);
-    out.push_str(&header);
-    out.push_str(&lib_src[insert_pos..]);
-
     if add_extern_alloc && !already_alloc {
-        // Place `extern crate alloc;` after all `#![...]` inner attributes.
-        let mut alloc_pos = 0usize;
-        let mut in_attr = false;
-        for line in out.split_inclusive('\n') {
-            let t = line.trim();
-            if in_attr {
-                alloc_pos += line.len();
-                if t.ends_with(")]") || t.ends_with(']') {
-                    in_attr = false;
-                }
-                continue;
-            }
-            if t.starts_with("//!") || t.starts_with("//") || t.is_empty() {
-                alloc_pos += line.len();
-            } else if t.starts_with("#![") {
-                alloc_pos += line.len();
-                if !(t.ends_with(")]") || t.ends_with(']')) {
-                    in_attr = true;
-                }
-            } else {
-                break;
-            }
-        }
-        let mut final_out = String::with_capacity(out.len() + 32);
-        final_out.push_str(&out[..alloc_pos]);
-        final_out.push_str("\nextern crate alloc;\n");
-        final_out.push_str(&out[alloc_pos..]);
-        return final_out;
+        out.push_str("extern crate alloc;\n");
     }
-
+    out.push_str(&lib_src[pos..]);
     out
 }
 
@@ -914,7 +1066,7 @@ fn map_std_leaf(rest: &str) -> (&'static str, String) {
     if is_std_core_leaf(mod_name, rest) {
         return ("core", rest.to_owned());
     }
-    if rest.starts_with("sync::atomic") {
+    if path_under(rest, "sync::atomic") {
         return ("core", rest.to_owned());
     }
     match rest {
@@ -961,9 +1113,8 @@ fn flatten_use_tree(prefix: &str, tree: &ast::UseTree, out: &mut Vec<String>) {
             }
         }
         if let Some(rename) = tree.rename() {
-            let rtxt = rename.syntax().text().to_string();
-            leaf.push(' ');
-            leaf.push_str(rtxt.trim());
+            let alias = rename.name().map(|n| n.text().to_string()).unwrap_or_else(|| "_".to_owned());
+            let _ = write!(leaf, " as {alias}");
         }
         if !leaf.is_empty() {
             out.push(leaf);
@@ -975,7 +1126,7 @@ fn flatten_use_tree(prefix: &str, tree: &ast::UseTree, out: &mut Vec<String>) {
 /// - Pass A: splits & rewrites grouped `use std::{...}`, third-party crate paths, `std::` paths,
 ///   implicit-heap calls (`Vec::new`, `Vec::with_capacity`, `String::new`, `String::with_capacity`,
 ///   `String::from`, `Box::new`, `Arc::new`, `Rc::new`, `BTreeMap::new`, `BTreeSet::new`,
-///   `HashMap::new`, `HashMap::with_capacity`, `HashSet::new`, `"lit".to_string()`, `.to_vec()`,
+///   `HashMap::new`, `HashMap::with_capacity`, `HashSet::new`, `"lit".to_string()`, array literal `.to_vec()`,
 ///   `format!`, `vec!`), and ambient capability calls (`Instant::now()`, `SystemTime::now()`,
 ///   `env::var("K")`, `rand::thread_rng()`).
 /// - Pass B: propagates explicit `alloc` / `cx` / `clock` / `env` / `rng` parameters across the
@@ -1006,6 +1157,37 @@ pub fn rewrite_rust_source(
     (file.src, count_a + count_b, has_remaining_std)
 }
 
+/// File-wide conservative guard. A local definition, alias or foreign glob
+/// prevents us proving the meaning of an otherwise familiar bare name.
+fn shadowed_names(root: &SourceFile) -> BTreeSet<String> {
+    let mut shadowed = BTreeSet::new();
+    for node in root.syntax().descendants() {
+        if node.ancestors().any(|a| is_cfg_test_item(&a)) {
+            continue;
+        }
+        if node.kind() == SyntaxKind::NAME {
+            shadowed.insert(node.text().to_string().trim_start_matches("r#").to_owned());
+        } else if let Some(tree) = ast::Use::cast(node).and_then(|u| u.use_tree()) {
+            let mut leaves = Vec::new();
+            flatten_use_tree("", &tree, &mut leaves);
+            for leaf in leaves {
+                let path = leaf.trim_start_matches("::");
+                if let Some((_, alias)) = path.split_once(" as ") {
+                    shadowed.insert(alias.trim_start_matches("r#").to_owned());
+                } else if !path.starts_with("std::") && !path.starts_with("alloc::") && !path.starts_with("rand::")
+                    && !matches!(path, "bstd::map::HashMap" | "bstd::set::HashSet" | "bstd::map::BTreeMap"
+                        | "bstd::set::BTreeSet" | "bstd::boxed::Arc" | "bstd::boxed::Rc")
+                {
+                    if let Some(name) = path.rsplit("::").next() {
+                        shadowed.insert(name.trim_start_matches("r#").to_owned());
+                    }
+                }
+            }
+        }
+    }
+    shadowed
+}
+
 /// Pass A: rewrite paths, grouped `use`, direct implicit-alloc expressions, and direct capability
 /// calls inside threadable functions without modifying function signatures yet.
 fn rewrite_rust_source_expressions(
@@ -1018,388 +1200,195 @@ fn rewrite_rust_source_expressions(
     let mut edits = Vec::new();
     let mut has_remaining_std = false;
 
-    // Pre-collect `use` statements with grouped `std::{...}` trees so we rewrite the whole `use`
-    // statement cleanly without inner `PATH` edits conflicting.
-    let mut grouped_use_ranges: Vec<(usize, usize)> = Vec::new();
-    let mut needs_collect_in_import = false;
-
+    if !parse.errors_with_bodies().is_empty() {
+        return (src.to_owned(), 0, true);
+    }
+    let mut collect_imports = BTreeSet::new();
+    let shadowed = shadowed_names(&root);
+    if shadowed.contains("std") || shadowed.contains("*") {
+        return (src.to_owned(), 0, true);
+    }
+    let alloc_arg = match alloc_strategy {
+        AllocStrategy::ExplicitAllocHandle => Some("alloc"),
+        AllocStrategy::CxFrameScratch => Some("cx.frame().alloc()"),
+        AllocStrategy::KeepAllocForNow => None,
+    };
+    // Descendants are in source order. Once an expression is replaced,
+    // its callee must not receive an independent path edit.
+    let mut covered_until = 0usize;
     for node in root.syntax().descendants() {
-        match node.kind() {
-            SyntaxKind::ATTR => {
-                // `#[path = "../..."]` shims include files outside this crate's `src/`: treat as
-                // non-automatic so we don't mark external `std` code `#![no_std]` blindly.
-                let txt = node.text().to_string();
-                if txt.contains("path =") && txt.contains("..") {
-                    has_remaining_std = true;
+        let range = node.text_range();
+        let start: usize = range.start().into();
+        let end: usize = range.end().into();
+        if start < covered_until || node.ancestors().any(|a| is_cfg_test_item(&a)) {
+            continue;
+        }
+        if node.kind() == SyntaxKind::ATTR {
+            let txt = node.text().to_string();
+            has_remaining_std |= txt.contains("path") && txt.contains("..");
+            covered_until = end;
+        } else if let Some(item) = ast::Use::cast(node.clone()) {
+            has_remaining_std |= rewrite_use(&item, false, crate_rewrites, &mut edits).0;
+        } else if let Some(path) = ast::Path::cast(node.clone()) {
+            // A qualified macro invocation can name a replaced dependency
+            // (e.g. log::info!). Its token tree remains opaque.
+            if is_editable_path(&node) || node.parent().is_some_and(|p| p.kind() == SyntaxKind::MACRO_CALL) {
+                if let Some(name) = path.first_segment().and_then(|s| s.name_ref()) {
+                    if shadowed.contains(&name.text().to_string()) {
+                        continue;
+                    }
                 }
+                has_remaining_std |= rewrite_path(&path, src, false, crate_rewrites, &mut edits).0;
             }
-            SyntaxKind::USE => {
-                if let Some(use_item) = ast::Use::cast(node) {
-                    let Some(tree) = use_item.use_tree() else { continue };
-                    let raw = use_item.syntax().text().to_string();
-                    if !raw.contains('{') {
-                        continue;
-                    }
-                    let mut leaves = Vec::new();
-                    flatten_use_tree("", &tree, &mut leaves);
-                    let any_std = leaves.iter().any(|l| l.starts_with("std::") || l.starts_with("::std::"));
-                    if !any_std {
-                        continue;
-                    }
-                    let mut core_leaves = Vec::new();
-                    let mut bstd_leaves = Vec::new();
-                    let mut std_leaves = Vec::new();
-                    for leaf in leaves {
-                        let (path_part, alias_part) = match leaf.split_once(" as ") {
-                            Some((p, a)) => (p, Some(a)),
-                            None => (leaf.as_str(), None),
+        } else if let Some(call) = ast::CallExpr::cast(node.clone()) {
+            if enclosing_threadable_fn(&node).is_none() {
+                continue;
+            }
+            let Some(ast::Expr::PathExpr(callee)) = call.expr() else { continue };
+            let Some(args) = call.arg_list() else { continue };
+            let callee_text = callee.syntax().text().to_string();
+            let path: String = callee_text.split_whitespace().collect();
+            let head = path.split("::").next().unwrap_or("");
+            if shadowed.contains(head) || start != usize::from(callee.syntax().text_range().start()) {
+                continue;
+            }
+            let mut iter = args.args();
+            let Some(arg) = iter.next() else {
+                if src[start..end].contains('/') {
+                    continue;
+                }
+                let replacement = match (path.as_str(), alloc_arg) {
+                    ("Instant::now" | "std::time::Instant::now", _) => "clock.now()".to_owned(),
+                    ("SystemTime::now" | "std::time::SystemTime::now", _) => "clock.wall()".to_owned(),
+                    ("rand::thread_rng" | "rand::rng" | "thread_rng", _) => "rng".to_owned(),
+                    ("Vec::new", Some(a)) => format!("bstd::vec::Vec::new_in({a})"),
+                    ("String::new", Some(a)) => format!("bstd::mem::String::new_in({a})"),
+                    ("BTreeMap::new", Some(a)) => format!("bstd::map::BTreeMap::new_in({a})"),
+                    ("BTreeSet::new", Some(a)) => format!("bstd::set::BTreeSet::new_in({a})"),
+                    ("HashMap::new" | "FxHashMap::default", Some(a)) => format!(
+                        "bstd::map::Map::new(bstd::map::MapOpts {{ hasher: bstd::hash::FixedState, alloc: {a}, capacity: None }})"
+                    ),
+                    ("HashSet::new" | "FxHashSet::default", Some(a)) => format!(
+                        "bstd::set::Set::new(bstd::set::SetOpts {{ hasher: bstd::hash::FixedState, alloc: {a}, capacity: None }})"
+                    ),
+                    _ => continue,
+                };
+                edits.push(SpanEdit { start, end, replacement });
+                covered_until = end;
+                continue;
+            };
+            if iter.next().is_some() {
+                continue;
+            }
+            let arg_start: usize = arg.syntax().text_range().start().into();
+            let arg_end: usize = arg.syntax().text_range().end().into();
+            if src[start..arg_start].contains('/') || src[arg_end..end].contains('/') {
+                continue;
+            }
+            let string = arg.syntax().kind() == SyntaxKind::LITERAL && src[arg_start..arg_end].starts_with('"');
+            let (prefix, suffix) = match (path.as_str(), alloc_arg) {
+                ("env::var" | "std::env::var", _) if string => ("env.get(&bstd::var!(".to_owned(), "))".to_owned()),
+                ("Vec::with_capacity", Some(a)) => ("bstd::vec::Vec::with_capacity_in(".to_owned(), format!(", {a})")),
+                ("String::with_capacity", Some(a)) => ("bstd::mem::String::with_capacity_in(".to_owned(), format!(", {a})")),
+                ("String::from", Some(a)) if string => ("bstd::mem::String::from_str_in(".to_owned(), format!(", {a})")),
+                ("Box::new", Some(a)) => ("bstd::boxed::Box::new_in(".to_owned(), format!(", {a})")),
+                ("Arc::new", Some(a)) => ("bstd::boxed::Arc::new_in(".to_owned(), format!(", {a})")),
+                ("Rc::new", Some(a)) => ("bstd::boxed::Rc::new_in(".to_owned(), format!(", {a})")),
+                ("HashMap::with_capacity", Some(a)) => (
+                    format!("bstd::map::Map::new(bstd::map::MapOpts {{ hasher: bstd::hash::FixedState, alloc: {a}, capacity: Some("),
+                    ") })".to_owned(),
+                ),
+                ("HashSet::with_capacity", Some(a)) => (
+                    format!("bstd::set::Set::new(bstd::set::SetOpts {{ hasher: bstd::hash::FixedState, alloc: {a}, capacity: Some("),
+                    ") })".to_owned(),
+                ),
+                _ => continue,
+            };
+            edits.push(SpanEdit { start, end: arg_start, replacement: prefix });
+            edits.push(SpanEdit { start: arg_end, end, replacement: suffix });
+            covered_until = arg_start;
+        } else if let Some(mc) = ast::MethodCallExpr::cast(node.clone()) {
+            let Some(a) = alloc_arg else { continue };
+            if enclosing_threadable_fn(&node).is_none() || mc.arg_list().is_none_or(|al| al.args().next().is_some()) {
+                continue;
+            }
+            let Some(name) = mc.name_ref() else { continue };
+            let Some(recv) = mc.receiver() else { continue };
+            let recv_end: usize = recv.syntax().text_range().end().into();
+            if src[recv_end..end].contains('/') || start != usize::from(recv.syntax().text_range().start()) {
+                continue;
+            }
+            let method = name.text().to_string();
+            if method == "collect" && !shadowed.contains("Vec") {
+                if let Some(generic) = mc.generic_arg_list() {
+                    let ty: String = generic.syntax().text().to_string().split_whitespace().collect();
+                    if matches!(ty.as_str(), "::<Vec<_>>" | "::<std::vec::Vec<_>>" | "::<alloc::vec::Vec<_>>") {
+                        edits.push(SpanEdit {
+                            start: name.syntax().text_range().start().into(),
+                            end,
+                            replacement: format!("collect_in({a})"),
+                        });
+                        // A root import is invisible inside inline modules.
+                        // Insert once per scope, after its inner attributes.
+                        let Some(scope) = node.ancestors().find(|ancestor| {
+                            matches!(ancestor.kind(), SyntaxKind::ITEM_LIST | SyntaxKind::SOURCE_FILE)
+                        }) else { return (src.to_owned(), 0, true) };
+                        let Some(first) = scope.children().find_map(ast::Item::cast) else {
+                            return (src.to_owned(), 0, true);
                         };
-                        if let Some(rest) = path_part.strip_prefix("std::").or_else(|| path_part.strip_prefix("::std::")) {
-                            let (root_krate, mapped) = map_std_leaf(rest);
-                            let full = match alias_part {
-                                Some(a) => format!("{mapped} as {a}"),
-                                None => mapped,
-                            };
-                            match root_krate {
-                                "core" => core_leaves.push(full),
-                                "bstd" => bstd_leaves.push(full),
-                                _ => {
-                                    has_remaining_std = true;
-                                    std_leaves.push(full);
-                                }
-                            }
-                        } else {
-                            std_leaves.push(leaf);
-                        }
+                        collect_imports.insert(usize::from(first.syntax().text_range().start()));
                     }
-
-                    if core_leaves.is_empty() && bstd_leaves.is_empty() {
-                        continue;
-                    }
-
-                    let vis_prefix = raw
-                        .split("use ")
-                        .next()
-                        .unwrap_or("")
-                        .to_owned();
-                    let mut rebuilt = Vec::new();
-                    if !core_leaves.is_empty() {
-                        if core_leaves.len() == 1 {
-                            rebuilt.push(format!("{vis_prefix}use core::{};", core_leaves[0]));
-                        } else {
-                            rebuilt.push(format!("{vis_prefix}use core::{{{}}};", core_leaves.join(", ")));
-                        }
-                    }
-                    if !bstd_leaves.is_empty() {
-                        if bstd_leaves.len() == 1 {
-                            rebuilt.push(format!("{vis_prefix}use bstd::{};", bstd_leaves[0]));
-                        } else {
-                            rebuilt.push(format!("{vis_prefix}use bstd::{{{}}};", bstd_leaves.join(", ")));
-                        }
-                    }
-                    if !std_leaves.is_empty() {
-                        if std_leaves.len() == 1 {
-                            rebuilt.push(format!("{vis_prefix}use std::{};", std_leaves[0]));
-                        } else {
-                            rebuilt.push(format!("{vis_prefix}use std::{{{}}};", std_leaves.join(", ")));
-                        }
-                    }
-                    let range = use_item.syntax().text_range();
-                    let start: usize = range.start().into();
-                    let end: usize = range.end().into();
-                    grouped_use_ranges.push((start, end));
-                    edits.push(SpanEdit { start, end, replacement: rebuilt.join("\n") });
+                }
+            } else if mc.generic_arg_list().is_none() {
+                if matches!(method.as_str(), "to_string" | "to_owned")
+                    && recv.syntax().kind() == SyntaxKind::LITERAL && src[start..recv_end].starts_with('"')
+                {
+                    edits.push(SpanEdit { start, end, replacement: format!("bstd::mem::String::from_str_in({}, {a})", &src[start..recv_end]) });
+                    covered_until = end;
+                } else if method == "to_vec" && ast::ArrayExpr::cast(recv.syntax().clone()).is_some() {
+                    edits.push(SpanEdit { start, end: start, replacement: "bstd::vec::Vec::from_slice_in(&(".to_owned() });
+                    edits.push(SpanEdit { start: recv_end, end, replacement: format!("), {a})") });
                 }
             }
-            SyntaxKind::PATH => {
-                if node.parent().is_some_and(|p| p.kind() == SyntaxKind::PATH) {
-                    continue;
-                }
-                let range = node.text_range();
-                let start: usize = range.start().into();
-                let end: usize = range.end().into();
-                if grouped_use_ranges.iter().any(|&(gs, ge)| start >= gs && end <= ge) {
-                    continue;
-                }
-                let raw = node.text().to_string();
-                // Keep generic arguments (`<...>`) untouched with their original whitespace so
-                // types like `RefCell<Vec<(String, &'static str, *const Sampler)>>` stay intact!
-                let (raw_head, raw_tail) = match raw.find('<') {
-                    Some(idx) => (&raw[..idx], &raw[idx..]),
-                    None => (raw.as_str(), ""),
-                };
-                let compact_head: String = raw_head.chars().filter(|c| !c.is_whitespace()).collect();
-
-                let mut matched_third_party = false;
-                for &(old_pfx, new_pfx) in crate_rewrites {
-                    if compact_head == old_pfx {
-                        edits.push(SpanEdit {
-                            start,
-                            end,
-                            replacement: format!("{new_pfx}{raw_tail}"),
-                        });
-                        matched_third_party = true;
-                        break;
-                    } else if let Some(rest) = compact_head.strip_prefix(old_pfx) {
-                        if old_pfx.ends_with("::") || rest.starts_with("::") {
-                            edits.push(SpanEdit {
-                                start,
-                                end,
-                                replacement: format!("{new_pfx}{rest}{raw_tail}"),
-                            });
-                            matched_third_party = true;
-                            break;
-                        }
-                    }
-                }
-                if matched_third_party {
-                    continue;
-                }
-
-                if let Some(rest) = compact_head.strip_prefix("std::") {
-                    let (root_krate, mapped) = map_std_leaf(rest);
-                    if root_krate == "std" {
-                        has_remaining_std = true;
-                    } else {
-                        edits.push(SpanEdit {
-                            start,
-                            end,
-                            replacement: format!("{root_krate}::{mapped}{raw_tail}"),
-                        });
-                    }
-                }
+        } else if let Some(mc) = ast::MacroCall::cast(node.clone()) {
+            let Some(a) = alloc_arg else { continue };
+            if enclosing_threadable_fn(&node).is_none() {
+                continue;
             }
-            SyntaxKind::CALL_EXPR => {
-                let inside_threadable = enclosing_threadable_fn(&node).is_some();
-                if !inside_threadable {
-                    continue;
-                }
-                let Some(call) = ast::CallExpr::cast(node) else { continue };
-                let txt = call.syntax().text().to_string();
-                let compact: String = txt.chars().filter(|c| !c.is_whitespace()).collect();
-
-                // 1. Direct capability call rewrites (`Instant::now()`, `SystemTime::now()`,
-                //    `env::var("K")`, `rand::thread_rng()`, `rand::rng()`).
-                if compact == "Instant::now()" || compact == "std::time::Instant::now()" {
-                    let range = call.syntax().text_range();
-                    edits.push(SpanEdit {
-                        start: range.start().into(),
-                        end: range.end().into(),
-                        replacement: "clock.now()".to_owned(),
-                    });
-                    continue;
-                }
-                if compact == "SystemTime::now()" || compact == "std::time::SystemTime::now()" {
-                    let range = call.syntax().text_range();
-                    edits.push(SpanEdit {
-                        start: range.start().into(),
-                        end: range.end().into(),
-                        replacement: "clock.wall()".to_owned(),
-                    });
-                    continue;
-                }
-                if compact == "rand::thread_rng()" || compact == "rand::rng()" || compact == "thread_rng()" {
-                    let range = call.syntax().text_range();
-                    edits.push(SpanEdit {
-                        start: range.start().into(),
-                        end: range.end().into(),
-                        replacement: "rng".to_owned(),
-                    });
-                    continue;
-                }
-                if compact.starts_with("env::var(") || compact.starts_with("std::env::var(") {
-                    if let Some(arg) = call.arg_list().and_then(|al| al.args().next()) {
-                        let a_txt = arg.syntax().text().to_string();
-                        let a_trim = a_txt.trim();
-                        if a_trim.starts_with('"') && a_trim.ends_with('"') && a_trim.len() >= 2 {
-                            let range = call.syntax().text_range();
-                            edits.push(SpanEdit {
-                                start: range.start().into(),
-                                end: range.end().into(),
-                                replacement: format!("env.get(&bstd::var!({a_trim}))"),
-                            });
-                            continue;
-                        }
-                    }
-                }
-
-                // 2. Explicit allocator call rewrites (`Vec`, `String`, `Box`, `Arc`, `Rc`,
-                //    `BTreeMap`, `BTreeSet`, `HashMap`, `HashSet`).
-                if alloc_strategy == AllocStrategy::KeepAllocForNow {
-                    continue;
-                }
-                let alloc_arg = match alloc_strategy {
-                    AllocStrategy::ExplicitAllocHandle => "alloc",
-                    AllocStrategy::CxFrameScratch => "cx.frame().alloc()",
-                    AllocStrategy::KeepAllocForNow => unreachable!(),
-                };
-                let first_arg = || {
-                    call.arg_list()
-                        .and_then(|al| al.args().next())
-                        .map(|a| a.syntax().text().to_string().trim().to_owned())
-                };
-                let replacement = match compact.as_str() {
-                    "Vec::new()" => Some(format!("bstd::vec::Vec::new_in({alloc_arg})")),
-                    "String::new()" => Some(format!("bstd::mem::String::new_in({alloc_arg})")),
-                    "BTreeMap::new()" => Some(format!("bstd::map::BTreeMap::new_in({alloc_arg})")),
-                    "BTreeSet::new()" => Some(format!("bstd::set::BTreeSet::new_in({alloc_arg})")),
-                    "HashMap::new()" | "FxHashMap::default()" => Some(format!(
-                        "bstd::map::Map::new(bstd::map::MapOpts {{ hasher: bstd::hash::FixedState, alloc: {alloc_arg}, capacity: None }})"
-                    )),
-                    "HashSet::new()" | "FxHashSet::default()" => Some(format!(
-                        "bstd::set::Set::new(bstd::set::SetOpts {{ hasher: bstd::hash::FixedState, alloc: {alloc_arg}, capacity: None }})"
-                    )),
-                    _ if compact.starts_with("Vec::with_capacity(") => first_arg()
-                        .map(|a| format!("bstd::vec::Vec::with_capacity_in({a}, {alloc_arg})")),
-                    _ if compact.starts_with("String::with_capacity(") => first_arg()
-                        .map(|a| format!("bstd::mem::String::with_capacity_in({a}, {alloc_arg})")),
-                    _ if compact.starts_with("String::from(") => first_arg()
-                        .map(|a| format!("bstd::mem::String::from_str_in({a}, {alloc_arg})")),
-                    _ if compact.starts_with("Box::new(") => first_arg()
-                        .map(|a| format!("bstd::boxed::Box::new_in({a}, {alloc_arg})")),
-                    _ if compact.starts_with("Arc::new(") => first_arg()
-                        .map(|a| format!("bstd::boxed::Arc::new_in({a}, {alloc_arg})")),
-                    _ if compact.starts_with("Rc::new(") => first_arg()
-                        .map(|a| format!("bstd::boxed::Rc::new_in({a}, {alloc_arg})")),
-                    _ if compact.starts_with("HashMap::with_capacity(") => first_arg().map(|a| {
-                        format!(
-                            "bstd::map::Map::new(bstd::map::MapOpts {{ hasher: bstd::hash::FixedState, alloc: {alloc_arg}, capacity: Some({a}) }})"
-                        )
-                    }),
-                    _ if compact.starts_with("HashSet::with_capacity(") => first_arg().map(|a| {
-                        format!(
-                            "bstd::set::Set::new(bstd::set::SetOpts {{ hasher: bstd::hash::FixedState, alloc: {alloc_arg}, capacity: Some({a}) }})"
-                        )
-                    }),
-                    _ => None,
-                };
-                if let Some(rep) = replacement {
-                    let range = call.syntax().text_range();
-                    edits.push(SpanEdit {
-                        start: range.start().into(),
-                        end: range.end().into(),
-                        replacement: rep,
-                    });
-                }
+            let Some(path) = mc.path() else { continue };
+            let name = path.syntax().text().to_string();
+            let Some(tt) = mc.token_tree() else { continue };
+            let start: usize = path.syntax().text_range().start().into();
+            let open: usize = tt.syntax().text_range().start().into();
+            let end: usize = tt.syntax().text_range().end().into();
+            if shadowed.contains(name.split("::").next().unwrap_or(""))
+                || src[start..open].contains('/') || end.saturating_sub(open) < 2
+            {
+                continue;
             }
-            SyntaxKind::METHOD_CALL_EXPR => {
-                if alloc_strategy == AllocStrategy::KeepAllocForNow {
-                    continue;
-                }
-                if enclosing_threadable_fn(&node).is_none() {
-                    continue;
-                }
-                let Some(mc) = ast::MethodCallExpr::cast(node) else { continue };
-                let Some(mname_ref) = mc.name_ref() else { continue };
-                let mname = mname_ref.text().to_string();
-                let has_args = mc.arg_list().is_some_and(|al| al.args().next().is_some());
-                if has_args {
-                    continue;
-                }
-                let Some(recv) = mc.receiver() else { continue };
-                let recv_txt = recv.syntax().text().to_string();
-                let recv_trim = recv_txt.trim();
-                let alloc_arg = match alloc_strategy {
-                    AllocStrategy::ExplicitAllocHandle => "alloc",
-                    AllocStrategy::CxFrameScratch => "cx.frame().alloc()",
-                    AllocStrategy::KeepAllocForNow => unreachable!(),
-                };
-                // SOTA 3: `.collect::<Vec<_>>()` / `.collect::<Vec<T>>()` -> `.collect_in(alloc)`.
-                if mname == "collect" {
-                    if let Some(gal) = mc.generic_arg_list() {
-                        let gtxt: String = gal.syntax().text().to_string().chars().filter(|c| !c.is_whitespace()).collect();
-                        let is_std_vec = (gtxt.starts_with("::<Vec<")
-                            || gtxt.starts_with("::<std::vec::Vec<")
-                            || gtxt.starts_with("::<alloc::vec::Vec<"))
-                            && !gtxt.contains(',');
-                        if is_std_vec {
-                            let start: usize = mname_ref.syntax().text_range().start().into();
-                            let end: usize = mc.syntax().text_range().end().into();
-                            edits.push(SpanEdit {
-                                start,
-                                end,
-                                replacement: format!("collect_in({alloc_arg})"),
-                            });
-                            needs_collect_in_import = true;
-                            continue;
-                        }
-                    }
-                }
-                let replacement = match mname.as_str() {
-                    "to_string" | "to_owned"
-                        if recv_trim.starts_with('"') && recv_trim.ends_with('"') && recv_trim.len() >= 2 =>
-                    {
-                        Some(format!("bstd::mem::String::from_str_in({recv_trim}, {alloc_arg})"))
-                    }
-                    "to_vec" => Some(format!("bstd::vec::Vec::from_slice_in(&({recv_trim}), {alloc_arg})")),
-                    _ => None,
-                };
-                if let Some(rep) = replacement {
-                    let range = mc.syntax().text_range();
-                    edits.push(SpanEdit {
-                        start: range.start().into(),
-                        end: range.end().into(),
-                        replacement: rep,
-                    });
-                }
-            }
-            SyntaxKind::MACRO_CALL => {
-                if alloc_strategy == AllocStrategy::KeepAllocForNow {
-                    continue;
-                }
-                if enclosing_threadable_fn(&node).is_none() {
-                    continue;
-                }
-                let Some(mc) = ast::MacroCall::cast(node) else { continue };
-                let mname = mc.path().map(|p| p.syntax().text().to_string()).unwrap_or_default();
-                let leaf = mname.rsplit("::").next().unwrap_or(&mname).trim();
-                let alloc_arg = match alloc_strategy {
-                    AllocStrategy::ExplicitAllocHandle => "alloc",
-                    AllocStrategy::CxFrameScratch => "cx.frame().alloc()",
-                    AllocStrategy::KeepAllocForNow => unreachable!(),
-                };
-                let replacement = match leaf {
-                    "format" => mc.token_tree().map(|tt| {
-                        let raw = tt.syntax().text().to_string();
-                        let inner = strip_outer_delim(&raw);
-                        format!("bstd::mem::format_in!({alloc_arg}, {inner})")
-                    }),
-                    "vec" => mc.token_tree().map(|tt| {
-                        let raw = tt.syntax().text().to_string();
-                        let inner = strip_outer_delim(&raw);
-                        if inner.is_empty() {
-                            format!("bstd::vec::Vec::new_in({alloc_arg})")
-                        } else {
-                            format!("bstd::vec::vec_in![{alloc_arg}; {inner}]")
-                        }
-                    }),
-                    _ => None,
-                };
-                if let Some(rep) = replacement {
-                    let range = mc.syntax().text_range();
-                    edits.push(SpanEdit {
-                        start: range.start().into(),
-                        end: range.end().into(),
-                        replacement: rep,
-                    });
-                }
-            }
-            _ => {}
+            // Keep the complete token payload including a possible newline
+            // terminating a // comment. The item's semicolon is outside tt.
+            let inner = &src[open + 1..end - 1];
+            let replacement = match name.as_str() {
+                "format" | "std::format" | "alloc::format" => format!("bstd::mem::format_in!({a}, {inner})"),
+                "vec" | "std::vec" | "alloc::vec" if inner.trim().is_empty() => format!("bstd::vec::Vec::new_in({a})"),
+                "vec" | "std::vec" | "alloc::vec" => format!("bstd::vec::vec_in![{a}; {inner}]"),
+                _ => continue,
+            };
+            edits.push(SpanEdit { start, end, replacement });
+            covered_until = end;
         }
     }
 
-    if needs_collect_in_import && !src.contains("bstd::vec::CollectIn") {
-        let pos = after_header_insert_pos(src);
-        edits.push(SpanEdit {
-            start: pos,
-            end: pos,
-            replacement: "use bstd::vec::CollectIn as _;\n".to_owned(),
-        });
+    for pos in collect_imports {
+        edits.push(SpanEdit { start: pos, end: pos, replacement: "use bstd::vec::CollectIn as _;\n".to_owned() });
     }
-
     let count = edits.len();
-    let rewritten = apply_span_edits(src, edits);
-    (rewritten, count, has_remaining_std)
+    let Some(rewritten) = try_apply_span_edits(src, edits) else {
+        return (src.to_owned(), 0, true);
+    };
+    let remaining = has_remaining_std || has_std_tokens(&rewritten);
+    (rewritten, count, remaining)
 }
 
 /// Capability or explicit allocator parameter threaded across a crate's call graph.
@@ -1437,9 +1426,6 @@ impl CapParam {
     }
 }
 
-/// Upper bound on call-graph capability propagation iterations (`bounded-progress`).
-const MAX_CAP_PROP_ITERS: usize = 32;
-
 #[derive(Debug, Clone)]
 struct FnCapInfo {
     file_idx: usize,
@@ -1476,7 +1462,7 @@ pub struct StructAllocStats {
 /// Extract `use other_crate::...::item [as alias];` imports in a file for cross-crate call resolution.
 fn collect_cross_crate_imports(
     root: &ast::SourceFile,
-    known_crates: &[&str],
+    known_crates: &BTreeSet<String>,
     own_crate: &str,
     emit: &mut impl FnMut(&str, &str, &str),
 ) {
@@ -1496,7 +1482,7 @@ fn collect_cross_crate_imports(
             let cleaned = path_part.strip_prefix("::").unwrap_or(path_part);
             let mut segs = cleaned.split("::");
             let Some(first) = segs.next() else { continue };
-            if first == own_crate || !known_crates.contains(&first) {
+            if first == own_crate || !known_crates.contains(first) {
                 continue;
             }
             let Some(last) = cleaned.rsplit("::").next() else { continue };
@@ -1527,27 +1513,31 @@ fn propagate_and_rewrite_workspace_capabilities(
     on_crate_edit: &mut impl FnMut(usize, usize),
 ) -> usize {
     let known_crates: BTreeSet<String> = files.iter().map(|wf| wf.crate_ident.clone()).collect();
-    let known_crates_slice: Vec<&str> = known_crates.iter().map(String::as_str).collect();
 
     // 1. Collect all threadable functions & per-file cross-crate imports across the workspace.
+    let mut modules = BTreeSet::new();
     let mut fns: Vec<FnCapInfo> = Vec::new();
     let mut file_imports: Vec<BTreeMap<String, (String, String)>> = Vec::with_capacity(files.len());
 
     for (file_idx, wf) in files.iter().enumerate() {
         let summary_idx = &wf.summary_idx;
         let crate_ident = &wf.crate_ident;
-        let path = &wf.path;
         let src = &wf.src;
-        if path == "build.rs" || path.ends_with("/build.rs") {
+        let parse = SourceFile::parse(src, Edition::CURRENT);
+        if !parse.errors_with_bodies().is_empty() {
             file_imports.push(BTreeMap::new());
             continue;
         }
-        let parse = SourceFile::parse(src, Edition::CURRENT);
         let root = parse.tree();
+        for module in root.syntax().descendants().filter_map(ast::Module::cast) {
+            if let Some(name) = module.name() {
+                modules.insert((*summary_idx, name.text().to_string()));
+            }
+        }
         let mut imports: BTreeMap<String, (String, String)> = BTreeMap::new();
         collect_cross_crate_imports(
             &root,
-            &known_crates_slice,
+            &known_crates,
             crate_ident,
             &mut |local, krate, item| {
                 imports.insert(local.to_owned(), (krate.to_owned(), item.to_owned()));
@@ -1635,42 +1625,44 @@ fn propagate_and_rewrite_workspace_capabilities(
         }
     }
 
-    // 2. Bounded workspace-wide call-graph fixpoint: propagate callee capabilities to callers.
-    let mut needed_per_fn: Vec<BTreeSet<CapParam>> =
-        fns.iter().map(|f| f.needed.iter().copied().collect()).collect();
-    for _ in 0..MAX_CAP_PROP_ITERS {
-        let mut changed = false;
-        let snapshot: BTreeMap<usize, BTreeSet<CapParam>> =
-            needed_per_fn.iter().enumerate().map(|(i, s)| (i, s.iter().copied().collect())).collect();
-        for (needed, f) in needed_per_fn.iter_mut().zip(&fns) {
-            let before = needed.len();
-            for callee in &f.free_callees {
-                if let Some(&Some(cidx)) = free_fn_idx.get(&(f.summary_idx, callee.as_str()))
-                    && let Some(caps) = snapshot.get(&cidx)
+    // Propagate only newly required parameters. An existing parameter satisfies
+    // the demand locally and must never change that function's callers.
+    let mut callers = vec![Vec::new(); fns.len()];
+    let mut needed_per_fn = vec![BTreeSet::new(); fns.len()];
+    let mut work = Vec::new();
+    for (idx, f) in fns.iter().enumerate() {
+        for &cap in f.needed.difference(&f.already_has) {
+            work.push((idx, cap));
+        }
+        for name in &f.free_callees {
+            let leaf = if let Some((module, _)) = name.split_once("::") {
+                if !matches!(module, "crate" | "self" | "super")
+                    && !modules.contains(&(f.summary_idx, module.to_owned()))
                 {
-                    needed.extend(caps.iter().copied());
+                    continue;
                 }
-            }
-            for (target_crate, callee) in &f.cross_crate_callees {
-                if let Some(&Some(cidx)) = ws_pub_fn_idx.get(&(target_crate.as_str(), callee.as_str()))
-                    && let Some(caps) = snapshot.get(&cidx)
-                {
-                    needed.extend(caps.iter().copied());
-                }
-            }
-            for callee in &f.method_callees {
-                if let Some(&Some(cidx)) = method_idx.get(&(f.summary_idx, callee.as_str()))
-                    && let Some(caps) = snapshot.get(&cidx)
-                {
-                    needed.extend(caps.iter().copied());
-                }
-            }
-            if needed.len() > before {
-                changed = true;
+                name.rsplit("::").next().unwrap_or(name)
+            } else {
+                name.as_str()
+            };
+            if let Some(&Some(target)) = free_fn_idx.get(&(f.summary_idx, leaf)) {
+                callers[target].push(idx);
             }
         }
-        if !changed {
-            break;
+        for (krate, name) in &f.cross_crate_callees {
+            if let Some(&Some(target)) = ws_pub_fn_idx.get(&(krate.as_str(), name.as_str())) {
+                callers[target].push(idx);
+            }
+        }
+        for name in &f.method_callees {
+            if let Some(&Some(target)) = method_idx.get(&(f.summary_idx, name.as_str())) {
+                callers[target].push(idx);
+            }
+        }
+    }
+    while let Some((idx, cap)) = work.pop() {
+        if !fns[idx].already_has.contains(&cap) && needed_per_fn[idx].insert(cap) {
+            work.extend(callers[idx].iter().map(|&caller| (caller, cap)));
         }
     }
 
@@ -1704,175 +1696,173 @@ fn propagate_and_rewrite_workspace_capabilities(
 
     // 3. Emit signature edits + intra-crate & cross-crate call-site argument forwarding.
     let mut cross_crate_rewrites = 0usize;
+    let mut staged = Vec::new();
 
     for (file_idx, (wf, imports)) in files.iter_mut().zip(&file_imports).enumerate() {
         let summary_idx = &wf.summary_idx;
         let crate_ident = &wf.crate_ident;
-        let path = &wf.path;
         let src = &mut wf.src;
-        if path == "build.rs" || path.ends_with("/build.rs") {
-            continue;
-        }
         let parse = SourceFile::parse(src, Edition::CURRENT);
         let root = parse.tree();
+        if !parse.errors_with_bodies().is_empty() {
+            continue;
+        }
         let mut edits: Vec<SpanEdit> = Vec::new();
+        let shadowed = shadowed_names(&root);
 
         for node in root.syntax().descendants() {
-            match node.kind() {
-                SyntaxKind::FN => {
-                    let Some(func) = ast::Fn::cast(node) else { continue };
-                    let fn_start: usize = func.syntax().text_range().start().into();
-                    let Some(added) = added_by_fn.get(&(file_idx, fn_start)) else { continue };
-                    let Some(plist) = func.param_list() else { continue };
-                    let Some(rparen) = plist.r_paren_token() else { continue };
+            if node.kind() == SyntaxKind::FN {
+                let Some(func) = ast::Fn::cast(node) else { continue };
+                let fn_start: usize = func.syntax().text_range().start().into();
+                let Some(added) = added_by_fn.get(&(file_idx, fn_start)) else { continue };
+                let Some(plist) = func.param_list() else { continue };
+                let Some(rparen) = plist.r_paren_token() else { continue };
 
-                    let mut alloc_lt: Option<&'static str> = None;
-                    if added.contains(&CapParam::Alloc) {
-                        if let Some(ret_ty) = func.ret_type().and_then(|r| r.ty()) {
-                            let raw_ret = ret_ty.syntax().text().to_string();
-                            let chosen_lt = pick_fresh_alloc_lifetime(&func);
-                            if let Some(rewritten_ret) = rewrite_return_type_with_alloc(&raw_ret, chosen_lt) {
-                                alloc_lt = Some(chosen_lt);
-                                if !fn_declares_lifetime(&func, chosen_lt) {
-                                    if let Some(gpl) = func.generic_param_list() {
-                                        if let Some(langle) = gpl.l_angle_token() {
-                                            let pos: usize = langle.text_range().end().into();
-                                            let has_any = gpl.generic_params().next().is_some();
-                                            let rep = if has_any {
-                                                format!("{chosen_lt}, ")
-                                            } else {
-                                                chosen_lt.to_owned()
-                                            };
-                                            edits.push(SpanEdit { start: pos, end: pos, replacement: rep });
-                                        }
-                                    } else if let Some(name_tok) = func.name() {
-                                        let pos: usize = name_tok.syntax().text_range().end().into();
-                                        edits.push(SpanEdit {
-                                            start: pos,
-                                            end: pos,
-                                            replacement: format!("<{chosen_lt}>"),
-                                        });
-                                    }
+                let mut alloc_lt: Option<String> = None;
+                if added.contains(&CapParam::Alloc) {
+                    if let Some(ret_ty) = func.ret_type().and_then(|r| r.ty()) {
+                        let raw_ret = ret_ty.syntax().text().to_string();
+                        let chosen_lt = pick_fresh_alloc_lifetime(&func);
+                        if let Some(rewritten_ret) = rewrite_owned_type(&raw_ret, &chosen_lt, &shadowed) {
+                            if let Some(gpl) = func.generic_param_list() {
+                                if let Some(langle) = gpl.l_angle_token() {
+                                    let pos: usize = langle.text_range().end().into();
+                                    let has_any = gpl.generic_params().next().is_some();
+                                    let rep = if has_any {
+                                        format!("{chosen_lt}, ")
+                                    } else {
+                                        chosen_lt.to_owned()
+                                    };
+                                    edits.push(SpanEdit { start: pos, end: pos, replacement: rep });
                                 }
-                                let rrange = ret_ty.syntax().text_range();
+                            } else if let Some(name_tok) = func.name() {
+                                let pos: usize = name_tok.syntax().text_range().end().into();
                                 edits.push(SpanEdit {
-                                    start: rrange.start().into(),
-                                    end: rrange.end().into(),
-                                    replacement: rewritten_ret,
+                                    start: pos,
+                                    end: pos,
+                                    replacement: format!("<{chosen_lt}>"),
                                 });
                             }
+                            alloc_lt = Some(chosen_lt);
+                            let rrange = ret_ty.syntax().text_range();
+                            edits.push(SpanEdit {
+                                start: rrange.start().into(),
+                                end: rrange.end().into(),
+                                replacement: rewritten_ret,
+                            });
                         }
                     }
-
-                    let ins_pos: usize = rparen.text_range().start().into();
-                    let has_existing = plist.self_param().is_some() || plist.params().next().is_some();
-                    let decls: Vec<String> = added.iter().map(|c| c.param_decl(alloc_lt)).collect();
-                    let before = src[..ins_pos.min(src.len())].trim_end();
-                    let has_trailing_comma = before.ends_with(',');
-                    let text = if !has_existing {
-                        decls.join(", ")
-                    } else if has_trailing_comma {
-                        format!(" {}, ", decls.join(", "))
-                    } else {
-                        format!(", {}", decls.join(", "))
-                    };
-                    edits.push(SpanEdit { start: ins_pos, end: ins_pos, replacement: text });
                 }
-                SyntaxKind::CALL_EXPR => {
-                    let Some(call) = ast::CallExpr::cast(node) else { continue };
-                    let Some(expr) = call.expr() else { continue };
-                    let raw_callee = expr.syntax().text().to_string();
-                    let compact: String = raw_callee.chars().filter(|c| !c.is_whitespace()).collect();
-                    let cleaned = compact.strip_prefix("::").unwrap_or(&compact);
-                    let leaf = cleaned.rsplit("::").next().unwrap_or(cleaned);
-                    if let Some((prefix, _)) = cleaned.rsplit_once("::") {
-                        let parent_seg = prefix.rsplit("::").next().unwrap_or(prefix);
-                        if parent_seg.starts_with(|c: char| c.is_ascii_uppercase()) {
-                            continue;
-                        }
-                    }
 
-                    // Resolve either cross-crate (`other_crate::...::fn` or imported `use other_crate::fn`)
-                    // or intra-crate (`fn` / `mod::fn`).
-                    let first_seg = cleaned.split("::").next().unwrap_or("");
-                    let (callee_added, is_cross_crate) = if cleaned.contains("::")
-                        && first_seg != crate_ident.as_str()
-                        && known_crates.contains(first_seg)
-                    {
-                        match added_by_ws_pub_fn.get(&(first_seg, leaf)) {
+                let ins_pos: usize = rparen.text_range().start().into();
+                let has_existing = plist.self_param().is_some() || plist.params().next().is_some();
+                let decls: Vec<String> = added.iter().map(|c| c.param_decl(alloc_lt.as_deref())).collect();
+                let has_trailing_comma = follows_comma(&rparen);
+                let text = if !has_existing {
+                    decls.join(", ")
+                } else if has_trailing_comma {
+                    format!(" {}, ", decls.join(", "))
+                } else {
+                    format!(", {}", decls.join(", "))
+                };
+                edits.push(SpanEdit { start: ins_pos, end: ins_pos, replacement: text });
+            } else if node.kind() == SyntaxKind::CALL_EXPR {
+                let Some(call) = ast::CallExpr::cast(node) else { continue };
+                let Some(compact) = called_path(&call) else { continue };
+                let cleaned = compact.strip_prefix("::").unwrap_or(&compact);
+                let leaf = cleaned.rsplit("::").next().unwrap_or(cleaned);
+                if let Some((prefix, _)) = cleaned.rsplit_once("::") {
+                    let parent_seg = prefix.rsplit("::").next().unwrap_or(prefix);
+                    if parent_seg.starts_with(|c: char| c.is_ascii_uppercase()) {
+                        continue;
+                    }
+                }
+
+                // Resolve either cross-crate (`other_crate::...::fn` or imported `use other_crate::fn`)
+                // or intra-crate (`fn` / `mod::fn`).
+                let first_seg = cleaned.split("::").next().unwrap_or("");
+                let (callee_added, is_cross_crate) = if cleaned.contains("::")
+                    && first_seg != crate_ident.as_str()
+                    && known_crates.contains(first_seg)
+                {
+                    match added_by_ws_pub_fn.get(&(first_seg, leaf)) {
+                        Some(a) => (Some(a), true),
+                        None => (None, false),
+                    }
+                } else if !cleaned.contains("::") {
+                    if let Some((target_crate, orig_fn)) = imports.get(leaf) {
+                        match added_by_ws_pub_fn.get(&(target_crate.as_str(), orig_fn.as_str())) {
                             Some(a) => (Some(a), true),
                             None => (None, false),
                         }
-                    } else if !cleaned.contains("::") {
-                        if let Some((target_crate, orig_fn)) = imports.get(leaf) {
-                            match added_by_ws_pub_fn.get(&(target_crate.as_str(), orig_fn.as_str())) {
-                                Some(a) => (Some(a), true),
-                                None => (added_by_free_name.get(&(*summary_idx, leaf)), false),
-                            }
-                        } else {
-                            (added_by_free_name.get(&(*summary_idx, leaf)), false)
-                        }
                     } else {
                         (added_by_free_name.get(&(*summary_idx, leaf)), false)
-                    };
+                    }
+                } else if matches!(first_seg, "crate" | "self" | "super")
+                    || modules.contains(&(*summary_idx, first_seg.to_owned()))
+                {
+                    (added_by_free_name.get(&(*summary_idx, leaf)), false)
+                } else {
+                    (None, false)
+                };
 
-                    let Some(callee_added) = callee_added else { continue };
-                    let Some(arg_list) = call.arg_list() else { continue };
-                    let Some(rparen) = arg_list.r_paren_token() else { continue };
-                    if let Some(args_str) =
-                        format_forwarded_args(call.syntax(), callee_added, file_idx, &added_by_fn)
-                    {
-                        let ins_pos: usize = rparen.text_range().start().into();
-                        let has_args = arg_list.args().next().is_some();
-                        let before = src[..ins_pos.min(src.len())].trim_end();
-                        let has_trailing_comma = before.ends_with(',');
-                        let text = if !has_args {
-                            args_str
-                        } else if has_trailing_comma {
-                            format!(" {args_str}, ")
-                        } else {
-                            format!(", {args_str}")
-                        };
-                        edits.push(SpanEdit { start: ins_pos, end: ins_pos, replacement: text });
-                        if is_cross_crate {
-                            cross_crate_rewrites += 1;
-                        }
+                let Some(callee_added) = callee_added else { continue };
+                let Some(arg_list) = call.arg_list() else { continue };
+                let Some(rparen) = arg_list.r_paren_token() else { continue };
+                if let Some(args_str) =
+                    format_forwarded_args(call.syntax(), callee_added, file_idx, &added_by_fn)
+                {
+                    let ins_pos: usize = rparen.text_range().start().into();
+                    let has_args = arg_list.args().next().is_some();
+                    let has_trailing_comma = follows_comma(&rparen);
+                    let text = if !has_args {
+                        args_str
+                    } else if has_trailing_comma {
+                        format!(" {args_str}, ")
+                    } else {
+                        format!(", {args_str}")
+                    };
+                    edits.push(SpanEdit { start: ins_pos, end: ins_pos, replacement: text });
+                    if is_cross_crate {
+                        cross_crate_rewrites += 1;
                     }
                 }
-                SyntaxKind::METHOD_CALL_EXPR => {
-                    let Some(mc) = ast::MethodCallExpr::cast(node) else { continue };
-                    let Some(mname_ref) = mc.name_ref() else { continue };
-                    let mname = mname_ref.text().to_string();
-                    let Some(callee_added) = added_by_method_name.get(&(*summary_idx, mname.as_str())) else { continue };
-                    let Some(arg_list) = mc.arg_list() else { continue };
-                    let Some(rparen) = arg_list.r_paren_token() else { continue };
-                    if let Some(args_str) =
-                        format_forwarded_args(mc.syntax(), callee_added, file_idx, &added_by_fn)
-                    {
-                        let ins_pos: usize = rparen.text_range().start().into();
-                        let has_args = arg_list.args().next().is_some();
-                        let before = src[..ins_pos.min(src.len())].trim_end();
-                        let has_trailing_comma = before.ends_with(',');
-                        let text = if !has_args {
-                            args_str
-                        } else if has_trailing_comma {
-                            format!(" {args_str}, ")
-                        } else {
-                            format!(", {args_str}")
-                        };
-                        edits.push(SpanEdit { start: ins_pos, end: ins_pos, replacement: text });
-                    }
+            } else if node.kind() == SyntaxKind::METHOD_CALL_EXPR {
+                let Some(mc) = ast::MethodCallExpr::cast(node) else { continue };
+                let Some(mname_ref) = mc.name_ref() else { continue };
+                let mname = mname_ref.text().to_string();
+                let Some(callee_added) = added_by_method_name.get(&(*summary_idx, mname.as_str())) else { continue };
+                let Some(arg_list) = mc.arg_list() else { continue };
+                let Some(rparen) = arg_list.r_paren_token() else { continue };
+                if let Some(args_str) =
+                    format_forwarded_args(mc.syntax(), callee_added, file_idx, &added_by_fn)
+                {
+                    let ins_pos: usize = rparen.text_range().start().into();
+                    let has_args = arg_list.args().next().is_some();
+                    let has_trailing_comma = follows_comma(&rparen);
+                    let text = if !has_args {
+                        args_str
+                    } else if has_trailing_comma {
+                        format!(" {args_str}, ")
+                    } else {
+                        format!(", {args_str}")
+                    };
+                    edits.push(SpanEdit { start: ins_pos, end: ins_pos, replacement: text });
                 }
-                _ => {}
             }
         }
 
         if !edits.is_empty() {
-            on_crate_edit(*summary_idx, edits.len());
-            *src = apply_span_edits(src, edits);
+            let count = edits.len();
+            let Some(rewritten) = try_apply_span_edits(src, edits) else { return 0 };
+            staged.push((file_idx, count, rewritten));
         }
     }
 
+    for (idx, count, rewritten) in staged {
+        files[idx].src = rewritten;
+        on_crate_edit(files[idx].summary_idx, count);
+    }
     cross_crate_rewrites
 }
 
@@ -1888,9 +1878,14 @@ pub fn rewrite_struct_alloc_fields_into(
     out: &mut impl core::fmt::Write,
 ) -> StructAllocStats {
     let parse = SourceFile::parse(src, Edition::CURRENT);
+    if !parse.errors_with_bodies().is_empty() {
+        let _ = out.write_str(src);
+        return StructAllocStats::default();
+    }
     let root = parse.tree();
     let mut edits: Vec<SpanEdit> = Vec::new();
-    let mut parameterized_structs: BTreeSet<String> = BTreeSet::new();
+    let shadowed = shadowed_names(&root);
+    let mut parameterized_structs = BTreeSet::new();
 
     // 1. Inspect structs and rewrite owned-heap fields + add `'a` lifetime param.
     for node in root.syntax().descendants() {
@@ -1912,8 +1907,8 @@ pub fn rewrite_struct_alloc_fields_into(
             .filter(|c| c.kind() == SyntaxKind::ATTR)
             .map(|c| c.text().to_string())
             .collect();
-        if attr_txt.contains("repr(C")
-            || attr_txt.contains("repr(transparent")
+        let attr_txt: String = attr_txt.chars().filter(|c| !c.is_whitespace()).collect();
+        if attr_txt.contains("repr(")
             || attr_txt.contains("Serialize")
             || attr_txt.contains("Deserialize")
             || attr_txt.contains("Copy")
@@ -1932,11 +1927,12 @@ pub fn rewrite_struct_alloc_fields_into(
             continue;
         };
 
+        let lt = fresh_alloc_lifetime(core::iter::once(st_syn));
         let mut field_edits: Vec<SpanEdit> = Vec::new();
         for field in rfl.fields() {
             if let Some(ty) = field.ty() {
                 let raw = ty.syntax().text().to_string();
-                if let Some(rewritten) = rewrite_return_type_with_alloc(&raw, "'a") {
+                if let Some(rewritten) = rewrite_owned_type(&raw, &lt, &shadowed) {
                     let r = ty.syntax().text_range();
                     field_edits.push(SpanEdit {
                         start: r.start().into(),
@@ -1955,15 +1951,15 @@ pub fn rewrite_struct_alloc_fields_into(
             if let Some(langle) = gpl.l_angle_token() {
                 let pos: usize = langle.text_range().end().into();
                 let has_any = gpl.generic_params().next().is_some();
-                let rep = if has_any { "'a, ".to_owned() } else { "'a".to_owned() };
+                let rep = if has_any { format!("{lt}, ") } else { lt.clone() };
                 edits.push(SpanEdit { start: pos, end: pos, replacement: rep });
             }
         } else {
             let pos: usize = name_tok.syntax().text_range().end().into();
-            edits.push(SpanEdit { start: pos, end: pos, replacement: "<'a>".to_owned() });
+            edits.push(SpanEdit { start: pos, end: pos, replacement: format!("<{lt}>") });
         }
         edits.extend(field_edits);
-        parameterized_structs.insert(sname);
+        parameterized_structs.insert((st_syn.parent().map(|p| p.text_range().start()), sname));
     }
 
     if parameterized_structs.is_empty() {
@@ -1977,51 +1973,65 @@ pub fn rewrite_struct_alloc_fields_into(
         if imp.trait_().is_some() || imp.syntax().ancestors().any(|a| is_cfg_test_item(&a)) {
             continue;
         }
-        let Some(self_ty) = imp.self_ty() else { continue };
-        let stxt = self_ty.syntax().text().to_string();
-        let st_trim = stxt.trim();
-        let head = st_trim.split('<').next().unwrap_or(st_trim).trim();
-        if !parameterized_structs.contains(head) {
+        let Some(ast::Type::PathType(self_ty)) = imp.self_ty() else { continue };
+        let Some(path) = self_ty.path() else { continue };
+        let Some(segment) = path.segment() else { continue };
+        if path.qualifier().is_some() || segment.coloncolon_token().is_some() {
             continue;
         }
-        if st_trim.contains("'a") {
+        let Some(name) = segment.name_ref() else { continue };
+        let scope = imp.syntax().parent().map(|p| p.text_range().start());
+        if !parameterized_structs.contains(&(scope, name.text().to_owned())) {
             continue;
         }
-
-        // Insert `'a` on `impl` generics.
+        let lt = fresh_alloc_lifetime(core::iter::once(imp.syntax()));
         if let Some(gpl) = imp.generic_param_list() {
-            if !gpl.syntax().text().to_string().contains("'a") {
-                if let Some(langle) = gpl.l_angle_token() {
-                    let pos: usize = langle.text_range().end().into();
-                    let has_any = gpl.generic_params().next().is_some();
-                    let rep = if has_any { "'a, ".to_owned() } else { "'a".to_owned() };
-                    edits.push(SpanEdit { start: pos, end: pos, replacement: rep });
-                }
+            if let Some(langle) = gpl.l_angle_token() {
+                let pos: usize = langle.text_range().end().into();
+                let replacement = if gpl.generic_params().next().is_some() { format!("{lt}, ") } else { lt.clone() };
+                edits.push(SpanEdit { start: pos, end: pos, replacement });
             }
         } else if let Some(impl_tok) = imp.impl_token() {
             let pos: usize = impl_tok.text_range().end().into();
-            edits.push(SpanEdit { start: pos, end: pos, replacement: "<'a>".to_owned() });
+            edits.push(SpanEdit { start: pos, end: pos, replacement: format!("<{lt}>") });
         }
-
-        // Insert `'a` on `SelfTy` (`Foo` -> `Foo<'a>`, `Foo<T>` -> `Foo<'a, T>`).
-        let srange = self_ty.syntax().text_range();
-        let new_self_ty = if let Some(open) = st_trim.find('<') {
-            format!("{}<'a, {}", &st_trim[..open], &st_trim[open + 1..])
+        if let Some(list) = segment.generic_arg_list() {
+            if let Some(open) = list.l_angle_token() {
+                let pos: usize = open.text_range().end().into();
+                edits.push(SpanEdit { start: pos, end: pos, replacement: format!("{lt}, ") });
+            }
         } else {
-            format!("{st_trim}<'a>")
-        };
-        edits.push(SpanEdit {
-            start: srange.start().into(),
-            end: srange.end().into(),
-            replacement: new_self_ty,
-        });
+            let pos: usize = name.syntax().text_range().end().into();
+            edits.push(SpanEdit { start: pos, end: pos, replacement: format!("<{lt}>") });
+        }
     }
 
     let edits_applied = edits.len();
     let structs_changed = parameterized_structs.len();
-    let rewritten = apply_span_edits(src, edits);
-    let _ = out.write_str(&rewritten);
+    let Some(rewritten) = try_apply_span_edits(src, edits) else {
+        let _ = out.write_str(src);
+        return StructAllocStats::default();
+    };
+    if out.write_str(&rewritten).is_err() {
+        return StructAllocStats::default();
+    }
     StructAllocStats { structs_changed, edits_applied }
+}
+
+fn called_path(call: &ast::CallExpr) -> Option<String> {
+    let ast::Expr::PathExpr(expr) = call.expr()? else { return None };
+    let path = expr.path()?;
+    let mut names = Vec::new();
+    for segment in path.segments() {
+        names.push(segment.name_ref()?.text().to_string());
+    }
+    Some(names.join("::"))
+}
+
+fn follows_comma(close: &syntax::SyntaxToken) -> bool {
+    core::iter::successors(close.prev_sibling_or_token(), |e| e.prev_sibling_or_token())
+        .find(|e| !e.kind().is_trivia())
+        .is_some_and(|e| e.kind() == SyntaxKind::COMMA)
 }
 
 fn format_forwarded_args(
@@ -2062,6 +2072,14 @@ fn format_forwarded_args(
     Some(args.join(", "))
 }
 
+fn record_alloc_arg(arg: &ast::Expr, needed: &mut BTreeSet<CapParam>) {
+    if arg.syntax().text() == "alloc" {
+        needed.insert(CapParam::Alloc);
+    } else if arg.syntax().text() == "cx.frame().alloc()" {
+        needed.insert(CapParam::Cx);
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "single-pass body scanner recording direct capability uses and intra/cross-crate callees"
@@ -2077,6 +2095,9 @@ fn scan_body_caps_and_callees(
     cross_crate_callees: &mut BTreeSet<(String, String)>,
     method_callees: &mut BTreeSet<String>,
 ) {
+    // A plain local named rng, env or clock is not evidence for adding a
+    // parameter. A let binding takes effect only after its initializer.
+    let mut locals = BTreeMap::new();
     for node in body.descendants() {
         // Don't bleed nested `fn` bodies into the outer function.
         if node.kind() == SyntaxKind::FN {
@@ -2085,100 +2106,127 @@ fn scan_body_caps_and_callees(
         if node.ancestors().skip(1).take_while(|a| *a != *body).any(|a| a.kind() == SyntaxKind::FN) {
             continue;
         }
-        match node.kind() {
-            SyntaxKind::CALL_EXPR => {
-                let Some(call) = ast::CallExpr::cast(node) else { continue };
-                let Some(expr) = call.expr() else { continue };
-                let raw = expr.syntax().text().to_string();
-                let compact: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
-                let cleaned = compact.strip_prefix("::").unwrap_or(&compact);
-                if cleaned.starts_with("bstd::vec::Vec::")
-                    || cleaned.starts_with("bstd::mem::String::")
-                    || cleaned.starts_with("bstd::boxed::Box::new_in")
-                    || cleaned.starts_with("bstd::boxed::Arc::new_in")
-                    || cleaned.starts_with("bstd::boxed::Rc::new_in")
-                    || cleaned.starts_with("bstd::map::BTreeMap::new_in")
-                    || cleaned.starts_with("bstd::set::BTreeSet::new_in")
-                    || cleaned.starts_with("bstd::map::Map::new")
-                    || cleaned.starts_with("bstd::set::Set::new")
-                {
-                    let body_txt = call.syntax().text().to_string();
-                    if body_txt.contains("cx.frame().alloc()") {
-                        needed.insert(CapParam::Cx);
-                    } else if body_txt.contains("alloc") && alloc_strategy != AllocStrategy::KeepAllocForNow {
-                        needed.insert(CapParam::Alloc);
-                    }
-                    continue;
-                }
-                let leaf = cleaned.rsplit("::").next().unwrap_or(cleaned);
-                let is_type_assoc = cleaned
-                    .rsplit_once("::")
-                    .is_some_and(|(pfx, _)| pfx.rsplit("::").next().unwrap_or(pfx).starts_with(|c: char| c.is_ascii_uppercase()));
-                if !is_type_assoc && !leaf.is_empty() && leaf.starts_with(|c: char| c.is_ascii_lowercase()) {
-                    let first_seg = cleaned.split("::").next().unwrap_or("");
-                    if cleaned.contains("::") && first_seg != own_crate && known_crates.contains(first_seg) {
-                        cross_crate_callees.insert((first_seg.to_owned(), leaf.to_owned()));
-                    } else if !cleaned.contains("::") {
-                        if let Some((target_crate, orig_fn)) = imports.get(leaf) {
-                            cross_crate_callees.insert((target_crate.clone(), orig_fn.clone()));
-                        } else {
-                            free_callees.insert(leaf.to_owned());
+        if let Some(stmt) = ast::LetStmt::cast(node.clone()) {
+            if let (Some(pat), Some(scope)) = (stmt.pat(), node.parent()) {
+                for binding in pat.syntax().descendants().filter_map(ast::IdentPat::cast) {
+                    if let Some(name) = binding.name() {
+                        if matches!(name.text(), "rng" | "env" | "clock") {
+                            locals.entry((scope.text_range().start(), name.text().to_owned()))
+                                .or_insert(node.text_range().end());
                         }
+                    }
+                }
+            }
+            continue;
+        }
+        let is_local = |name: &str| {
+            node.ancestors().filter(|scope| scope.kind() == SyntaxKind::STMT_LIST).any(|scope| {
+                locals.get(&(scope.text_range().start(), name.to_owned()))
+                    .is_some_and(|&end| end <= node.text_range().start())
+            })
+        };
+        if node.kind() == SyntaxKind::CALL_EXPR {
+            let Some(call) = ast::CallExpr::cast(node.clone()) else { continue };
+            let Some(compact) = called_path(&call) else { continue };
+            let cleaned = compact.strip_prefix("::").unwrap_or(&compact);
+            if cleaned.starts_with("bstd::vec::Vec::")
+                || cleaned.starts_with("bstd::mem::String::")
+                || cleaned.starts_with("bstd::boxed::Box::new_in")
+                || cleaned.starts_with("bstd::boxed::Arc::new_in")
+                || cleaned.starts_with("bstd::boxed::Rc::new_in")
+                || cleaned.starts_with("bstd::map::BTreeMap::new_in")
+                || cleaned.starts_with("bstd::set::BTreeSet::new_in")
+                || cleaned.starts_with("bstd::map::Map::new")
+                || cleaned.starts_with("bstd::set::Set::new")
+            {
+                if alloc_strategy != AllocStrategy::KeepAllocForNow {
+                    if let Some(arg) = call.arg_list().and_then(|al| al.args().last()) {
+                        if let ast::Expr::RecordExpr(record) = &arg {
+                            if let Some(fields) = record.record_expr_field_list() {
+                                for field in fields.fields() {
+                                    if field.name_ref().is_some_and(|name| name.text() == "alloc") {
+                                        if let Some(value) = field.expr() {
+                                            record_alloc_arg(&value, needed);
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            record_alloc_arg(&arg, needed);
+                        }
+                    }
+                }
+                continue;
+            }
+            let leaf = cleaned.rsplit("::").next().unwrap_or(cleaned);
+            let is_type_assoc = cleaned
+                .rsplit_once("::")
+                .is_some_and(|(pfx, _)| pfx.rsplit("::").next().unwrap_or(pfx).starts_with(|c: char| c.is_ascii_uppercase()));
+            if !is_type_assoc && !leaf.is_empty() {
+                let first_seg = cleaned.split("::").next().unwrap_or("");
+                if cleaned.contains("::") && first_seg != own_crate && known_crates.contains(first_seg) {
+                    cross_crate_callees.insert((first_seg.to_owned(), leaf.to_owned()));
+                } else if !cleaned.contains("::") {
+                    if let Some((target_crate, orig_fn)) = imports.get(leaf) {
+                        cross_crate_callees.insert((target_crate.clone(), orig_fn.clone()));
                     } else {
                         free_callees.insert(leaf.to_owned());
                     }
+                } else {
+                    free_callees.insert(cleaned.to_owned());
                 }
             }
-            SyntaxKind::METHOD_CALL_EXPR => {
-                let Some(mc) = ast::MethodCallExpr::cast(node) else { continue };
-                let Some(mname_ref) = mc.name_ref() else { continue };
-                let mname = mname_ref.text().to_string();
-                if mname == "collect_in" {
-                    let mtxt = mc.syntax().text().to_string();
-                    if mtxt.contains("cx.frame().alloc()") {
-                        needed.insert(CapParam::Cx);
-                    } else if alloc_strategy != AllocStrategy::KeepAllocForNow {
-                        needed.insert(CapParam::Alloc);
+        } else if node.kind() == SyntaxKind::METHOD_CALL_EXPR {
+            let Some(mc) = ast::MethodCallExpr::cast(node.clone()) else { continue };
+            let Some(mname_ref) = mc.name_ref() else { continue };
+            let mname = mname_ref.text().to_string();
+            if mname == "collect_in" {
+                if alloc_strategy != AllocStrategy::KeepAllocForNow {
+                    if let Some(arg) = mc.arg_list().and_then(|al| al.args().next()) {
+                        record_alloc_arg(&arg, needed);
                     }
+                }
+                continue;
+            }
+            if let Some(ast::Expr::PathExpr(recv)) = mc.receiver() {
+                let rtxt = recv.syntax().text().to_string();
+                let rtrim = rtxt.trim();
+                if matches!(rtrim, "clock" | "rng" | "env") && is_local(rtrim) {
                     continue;
                 }
-                if let Some(recv) = mc.receiver() {
-                    let rtxt = recv.syntax().text().to_string();
-                    let rtrim = rtxt.trim();
-                    if rtrim == "clock" && matches!(mname.as_str(), "now" | "wall" | "after" | "sleep") {
-                        needed.insert(CapParam::Clock);
-                        continue;
-                    }
-                    if rtrim == "env" && matches!(mname.as_str(), "get" | "may_read" | "each") {
-                        needed.insert(CapParam::Env);
-                        continue;
-                    }
-                    if rtrim == "rng" {
-                        needed.insert(CapParam::Rng);
-                        continue;
-                    }
+                if rtrim == "clock" && matches!(mname.as_str(), "now" | "wall" | "after" | "sleep") {
+                    needed.insert(CapParam::Clock);
+                    continue;
                 }
-                method_callees.insert(mname);
+                if rtrim == "env" && matches!(mname.as_str(), "get" | "may_read" | "each") {
+                    needed.insert(CapParam::Env);
+                    continue;
+                }
+                if rtrim == "rng" {
+                    needed.insert(CapParam::Rng);
+                    continue;
+                }
             }
-            SyntaxKind::MACRO_CALL => {
-                let Some(mc) = ast::MacroCall::cast(node) else { continue };
-                let mpath = mc.path().map(|p| p.syntax().text().to_string()).unwrap_or_default();
-                let compact: String = mpath.chars().filter(|c| !c.is_whitespace()).collect();
-                if compact == "bstd::mem::format_in" || compact == "bstd::vec::vec_in" {
-                    let txt = mc.syntax().text().to_string();
-                    if txt.contains("cx.frame().alloc()") {
+            method_callees.insert(mname);
+        } else if node.kind() == SyntaxKind::MACRO_CALL {
+            let Some(mc) = ast::MacroCall::cast(node) else { continue };
+            let mpath = mc.path().map(|p| p.syntax().text().to_string()).unwrap_or_default();
+            let compact: String = mpath.chars().filter(|c| !c.is_whitespace()).collect();
+            if compact == "bstd::mem::format_in" || compact == "bstd::vec::vec_in" {
+                if let Some(tree) = mc.token_tree() {
+                    let raw = tree.syntax().text().to_string();
+                    let args = raw.get(1..).unwrap_or("").trim_start();
+                    if args.starts_with("cx.frame().alloc(),") || args.starts_with("cx.frame().alloc();") {
                         needed.insert(CapParam::Cx);
-                    } else {
+                    } else if args.starts_with("alloc,") || args.starts_with("alloc;") {
                         needed.insert(CapParam::Alloc);
                     }
                 }
             }
-            SyntaxKind::PATH_EXPR => {
-                if node.text().to_string().trim() == "rng" {
-                    needed.insert(CapParam::Rng);
-                }
+        } else if node.kind() == SyntaxKind::PATH_EXPR {
+            if node.text().to_string().trim() == "rng" && !is_local("rng") {
+                needed.insert(CapParam::Rng);
             }
-            _ => {}
         }
     }
 }
@@ -2230,22 +2278,31 @@ fn is_common_std_method(name: &str) -> bool {
     )
 }
 
-fn fn_declares_lifetime(func: &ast::Fn, lt: &str) -> bool {
-    func.generic_param_list()
-        .is_some_and(|g| g.syntax().text().to_string().contains(lt))
+fn pick_fresh_alloc_lifetime(func: &ast::Fn) -> String {
+    let outer = func.syntax().ancestors().find_map(ast::Impl::cast)
+        .and_then(|imp| imp.generic_param_list());
+    fresh_alloc_lifetime(core::iter::once(func.syntax()).chain(outer.iter().map(|g| g.syntax())))
 }
 
-fn pick_fresh_alloc_lifetime(func: &ast::Fn) -> &'static str {
-    let fn_has_a = fn_declares_lifetime(func, "'a");
-    let impl_has_a = func.syntax().ancestors().skip(1).find_map(ast::Impl::cast).is_some_and(|imp| {
-        imp.generic_param_list()
-            .is_some_and(|g| g.syntax().text().to_string().contains("'a"))
-    });
-    if fn_has_a || impl_has_a {
-        "'alloc"
-    } else {
-        "'a"
+fn fresh_alloc_lifetime<'a>(scopes: impl Iterator<Item = &'a syntax::SyntaxNode>) -> String {
+    let mut taken = BTreeSet::new();
+    for scope in scopes {
+        for token in scope.descendants_with_tokens().filter_map(|e| e.into_token()) {
+            if token.kind() == SyntaxKind::LIFETIME_IDENT {
+                taken.insert(token.text().to_string());
+            }
+        }
     }
+    let mut candidate = "'a".to_owned();
+    if taken.contains(&candidate) {
+        candidate = "'alloc".to_owned();
+        let mut index = 0usize;
+        while taken.contains(&candidate) {
+            index += 1;
+            candidate = format!("'alloc{index}");
+        }
+    }
+    candidate
 }
 
 /// Recursively rewrite an owned-heap return type (`String`, `Vec<T>`, `Box<T>`, `Arc<T>`, `Rc<T>`,
@@ -2253,144 +2310,84 @@ fn pick_fresh_alloc_lifetime(func: &ast::Fn) -> &'static str {
 /// `Option`, tuples, etc.) into explicit-allocator `bstd` types parameterized by `bstd::mem::Alloc<lt>`.
 /// Returns `None` if no heap container was rewritten.
 pub fn rewrite_return_type_with_alloc(ty_text: &str, lt: &str) -> Option<String> {
-    let (rewritten, changed) = rewrite_type_rec(ty_text.trim(), lt);
-    if changed { Some(rewritten) } else { None }
+    rewrite_owned_type(ty_text, lt, &BTreeSet::new())
 }
 
-fn rewrite_type_rec(t: &str, lt: &str) -> (String, bool) {
-    let t = t.trim();
-    if t.is_empty()
-        || t.starts_with('&')
-        || t.starts_with("impl ")
-        || t.starts_with("dyn ")
-        || t == "Self"
-        || t.contains("bstd::mem::Alloc")
-    {
-        return (t.to_owned(), false);
+fn rewrite_owned_type(ty_text: &str, lt: &str, shadowed: &BTreeSet<String>) -> Option<String> {
+    // Parse a single type and walk only its owned type arguments. In particular,
+    // commas inside const expressions, token trees and comments are never separators.
+    const PREFIX: &str = "type Output = ";
+    let source = format!("{PREFIX}{ty_text};");
+    let parse = SourceFile::parse(&source, Edition::CURRENT);
+    if !parse.errors().is_empty() {
+        return None;
     }
-    // Tuple `(A, B, ...)`
-    if t.starts_with('(') && t.ends_with(')') {
-        let inner = &t[1..t.len() - 1];
-        let parts = split_top_level_commas(inner);
-        let mut any = false;
-        let mut out = Vec::with_capacity(parts.len());
-        for p in parts {
-            let (rp, ch) = rewrite_type_rec(p, lt);
-            any |= ch;
-            out.push(rp);
+    let root = parse.tree();
+    let alias = root.syntax().children().find_map(ast::TypeAlias::cast)?;
+    let ty = alias.ty()?;
+    if ty.syntax().text().to_string() != ty_text.trim() {
+        return None;
+    }
+    let mut pending = vec![ty];
+    let mut edits = Vec::new();
+    while let Some(ty) = pending.pop() {
+        if matches!(ty.syntax().kind(), SyntaxKind::TUPLE_TYPE | SyntaxKind::PAREN_TYPE) {
+            pending.extend(ty.syntax().children().filter_map(ast::Type::cast));
+            continue;
         }
-        return if any {
-            (format!("({})", out.join(", ")), true)
-        } else {
-            (t.to_owned(), false)
+        let ast::Type::PathType(pt) = ty else { continue };
+        let path = pt.path()?;
+        let segment = path.segment()?;
+        let Some(name) = segment.name_ref() else { continue };
+        let start = usize::from(path.syntax().text_range().start()) - PREFIX.len();
+        let end = usize::from(name.syntax().text_range().end()) - PREFIX.len();
+        let head = ty_text.get(start..end)?;
+        if !head.contains("::") && (shadowed.contains(head) || shadowed.contains("*")) {
+            continue;
+        }
+        let Some(list) = segment.generic_arg_list() else {
+            if matches!(head, "String" | "std::string::String" | "alloc::string::String") {
+                edits.push(SpanEdit {
+                    start,
+                    end,
+                    replacement: format!("bstd::mem::String<bstd::mem::Alloc<{lt}>>"),
+                });
+            }
+            continue;
         };
-    }
-
-    // Bare `String` / `std::string::String` / `alloc::string::String`
-    if matches!(t, "String" | "std::string::String" | "alloc::string::String") {
-        return (format!("bstd::mem::String<bstd::mem::Alloc<{lt}>>"), true);
-    }
-
-    // Generic path `Head<Arg1, Arg2, ...>`
-    if let Some(open) = t.find('<') {
-        if t.ends_with('>') {
-            let head = t[..open].trim();
-            let args_raw = &t[open + 1..t.len() - 1];
-            let raw_args = split_top_level_commas(args_raw);
-            let mut new_args = Vec::with_capacity(raw_args.len());
-            let mut inner_changed = false;
-            for a in &raw_args {
-                let (ra, ch) = rewrite_type_rec(a, lt);
-                inner_changed |= ch;
-                new_args.push(ra);
-            }
-            let alloc_ty = format!("bstd::mem::Alloc<{lt}>");
-            match (head, new_args.len()) {
-                ("Vec" | "std::vec::Vec" | "alloc::vec::Vec", 1) => {
-                    return (format!("bstd::vec::Vec<{}, {alloc_ty}>", new_args[0]), true);
-                }
-                ("Box" | "std::boxed::Box" | "alloc::boxed::Box", 1) => {
-                    return (format!("bstd::boxed::Box<{}, {alloc_ty}>", new_args[0]), true);
-                }
-                ("Arc" | "std::sync::Arc" | "alloc::sync::Arc", 1) => {
-                    return (format!("bstd::boxed::Arc<{}, {alloc_ty}>", new_args[0]), true);
-                }
-                ("Rc" | "std::rc::Rc" | "alloc::rc::Rc", 1) => {
-                    return (format!("bstd::boxed::Rc<{}, {alloc_ty}>", new_args[0]), true);
-                }
-                ("BTreeMap" | "std::collections::BTreeMap" | "alloc::collections::BTreeMap", 2) => {
-                    return (format!("bstd::map::BTreeMap<{}, {}, {alloc_ty}>", new_args[0], new_args[1]), true);
-                }
-                ("BTreeSet" | "std::collections::BTreeSet" | "alloc::collections::BTreeSet", 1) => {
-                    return (format!("bstd::set::BTreeSet<{}, {alloc_ty}>", new_args[0]), true);
-                }
-                ("HashMap" | "std::collections::HashMap" | "FxHashMap" | "bstd::map::HashMap", 2) => {
-                    return (
-                        format!(
-                            "bstd::map::Map<{}, {}, bstd::hash::FixedState, {alloc_ty}>",
-                            new_args[0], new_args[1]
-                        ),
-                        true,
-                    );
-                }
-                ("HashSet" | "std::collections::HashSet" | "FxHashSet" | "bstd::set::HashSet", 1) => {
-                    return (
-                        format!("bstd::set::Set<{}, bstd::hash::FixedState, {alloc_ty}>", new_args[0]),
-                        true,
-                    );
-                }
-                _ => {
-                    if inner_changed {
-                        return (format!("{head}<{}>", new_args.join(", ")), true);
-                    }
-                }
+        let mut arity = 0;
+        for arg in list.generic_args() {
+            arity += 1;
+            if let ast::GenericArg::TypeArg(arg) = arg {
+                pending.push(arg.ty()?);
             }
         }
-    }
-
-    (t.to_owned(), false)
-}
-
-fn split_top_level_commas(s: &str) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let mut depth_angle = 0usize;
-    let mut depth_paren = 0usize;
-    let mut depth_bracket = 0usize;
-    let mut start = 0usize;
-    for (i, b) in s.bytes().enumerate() {
-        match b {
-            b'<' => depth_angle += 1,
-            b'>' => depth_angle = depth_angle.saturating_sub(1),
-            b'(' => depth_paren += 1,
-            b')' => depth_paren = depth_paren.saturating_sub(1),
-            b'[' => depth_bracket += 1,
-            b']' => depth_bracket = depth_bracket.saturating_sub(1),
-            b',' if depth_angle == 0 && depth_paren == 0 && depth_bracket == 0 => {
-                parts.push(s[start..i].trim());
-                start = i + 1;
+        let (target, hash) = match (head, arity) {
+            ("Vec" | "std::vec::Vec" | "alloc::vec::Vec", 1) => ("bstd::vec::Vec", ""),
+            ("Box" | "std::boxed::Box" | "alloc::boxed::Box", 1) => ("bstd::boxed::Box", ""),
+            ("Arc" | "std::sync::Arc" | "alloc::sync::Arc", 1) => ("bstd::boxed::Arc", ""),
+            ("Rc" | "std::rc::Rc" | "alloc::rc::Rc", 1) => ("bstd::boxed::Rc", ""),
+            ("BTreeMap" | "std::collections::BTreeMap" | "alloc::collections::BTreeMap", 2) => ("bstd::map::BTreeMap", ""),
+            ("BTreeSet" | "std::collections::BTreeSet" | "alloc::collections::BTreeSet", 1) => ("bstd::set::BTreeSet", ""),
+            ("HashMap" | "std::collections::HashMap" | "FxHashMap" | "bstd::map::HashMap", 2) => {
+                ("bstd::map::Map", "bstd::hash::FixedState, ")
             }
-            _ => {}
-        }
+            ("HashSet" | "std::collections::HashSet" | "FxHashSet" | "bstd::set::HashSet", 1) => {
+                ("bstd::set::Set", "bstd::hash::FixedState, ")
+            }
+            _ => continue,
+        };
+        let close = list.r_angle_token()?;
+        let pos = usize::from(close.text_range().start()) - PREFIX.len();
+        let separator = if follows_comma(&close) { " " } else { ", " };
+        edits.push(SpanEdit { start, end, replacement: target.to_owned() });
+        edits.push(SpanEdit {
+            start: pos,
+            end: pos,
+            replacement: format!("{separator}{hash}bstd::mem::Alloc<{lt}>"),
+        });
     }
-    let tail = s[start..].trim();
-    if !tail.is_empty() {
-        parts.push(tail);
-    }
-    parts
-}
-
-fn strip_outer_delim(t: &str) -> &str {
-    let trimmed = t.trim();
-    if trimmed.len() >= 2
-        && matches!(
-            (trimmed.as_bytes()[0], trimmed.as_bytes()[trimmed.len() - 1]),
-            (b'(', b')') | (b'[', b']') | (b'{', b'}')
-        )
-    {
-        trimmed[1..trimmed.len() - 1].trim()
-    } else {
-        trimmed
-    }
+    if edits.is_empty() { None } else { try_apply_span_edits(ty_text, edits) }
 }
 
 fn is_threadable_fn(func: &ast::Fn) -> bool {
@@ -2398,7 +2395,7 @@ fn is_threadable_fn(func: &ast::Fn) -> bool {
     if fname == "main" || fname.is_empty() {
         return false;
     }
-    if func.body().is_none() || func.abi().is_some() {
+    if func.body().is_none() || func.abi().is_some() || func.const_token().is_some() {
         return false;
     }
     // Skip trait impl methods (trait fixes signature).
@@ -2414,10 +2411,6 @@ fn is_threadable_fn(func: &ast::Fn) -> bool {
         }
     }
     // Skip `#[test]` or `#[cfg(test)]` functions.
-    let fn_txt = func.syntax().text().to_string();
-    if fn_txt.contains("#[test]") || fn_txt.contains("::test]") {
-        return false;
-    }
     if func.syntax().ancestors().any(|a| is_cfg_test_item(&a)) {
         return false;
     }
@@ -2451,128 +2444,198 @@ pub fn rewrite_manifest(
     blaze_c_section: Option<&str>,
     alloc: Alloc<'_>,
 ) -> String {
-    let Ok((mut current, additions)) = Document::with_parsed(src, Limits::CARGO, alloc, |doc| {
-        let mut current = src.to_owned();
+    // Finish removals first. Their spans belong to the original document only.
+    let Ok(Some(mut current)) = Document::with_parsed(src, Limits::CARGO, alloc, |doc| {
         let mut edit = Edit::new_in(doc, alloc);
-        let mut any_removed = false;
-        if let Some(deps_table) = doc.root().get("dependencies") {
-            for item in deps_table.children() {
-                let pkg_name = item
-                    .get("package")
-                    .and_then(|p| p.as_str())
-                    .unwrap_or(item.key());
-                if remove_deps.iter().any(|r| r == pkg_name || r == item.key()) {
-                    if edit.remove(item).is_ok() {
-                        any_removed = true;
-                    }
+        for (section, names) in [("dependencies", remove_deps), ("build-dependencies", remove_build_deps)] {
+            let Some(table) = doc.root().get(section) else { continue };
+            let packages: BTreeSet<&str> = names.iter().map(String::as_str).collect();
+            for item in table.children() {
+                // Decisions are keyed by package. An unrelated package can reuse a
+                // removed package's name as its local alias.
+                let package = item.get("package").and_then(|p| p.as_str()).unwrap_or(item.key());
+                if packages.contains(package) && edit.remove(item).is_err() {
+                    return None;
                 }
             }
         }
-        if !remove_build_deps.is_empty() {
-            if let Some(bdeps_table) = doc.root().get("build-dependencies") {
-                for item in bdeps_table.children() {
-                    let pkg_name = item
-                        .get("package")
-                        .and_then(|p| p.as_str())
-                        .unwrap_or(item.key());
-                    if remove_build_deps.iter().any(|r| r == pkg_name || r == item.key()) {
-                        if edit.remove(item).is_ok() {
-                            any_removed = true;
-                        }
-                    }
-                }
-            }
+        match edit.finish() {
+            Ok(text) => Some(text.as_str().to_owned()),
+            Err(_) => None,
         }
-        if any_removed {
-            if let Ok(next) = edit.finish() {
-                current = next.as_str().to_owned();
-            }
-        }
-
-        let has_bstd = doc
-            .root()
-            .get("dependencies")
-            .is_some_and(|t| t.get("bstd").is_some() || t.get("blaze-std").is_some());
-
-        let mut additions = String::new();
-        if add_bstd && !has_bstd {
-            let base_spec = match bstd_path {
-                Some(path) => format!("package = \"blaze-std\", path = \"{path}\""),
-                None => "package = \"blaze-std\", workspace = true".to_owned(),
-            };
-            if bstd_features.is_empty() {
-                let _ = writeln!(additions, "bstd = {{ {base_spec} }}");
-            } else {
-                let _ = write!(additions, "bstd = {{ {base_spec}, features = [");
-                for (i, f) in bstd_features.iter().enumerate() {
-                    if i > 0 {
-                        additions.push_str(", ");
-                    }
-                    let _ = write!(additions, "\"{f}\"");
-                }
-                additions.push_str("] }\n");
-            }
-        }
-        for extra in extra_blaze_crates {
-            let already = doc
-                .root()
-                .get("dependencies")
-                .is_some_and(|t| t.get(extra.as_str()).is_some());
-            if !already {
-                let _ = writeln!(additions, "{extra} = {{ workspace = true }}");
-            }
-        }
-        (current, additions)
     }) else {
         return src.to_owned();
     };
 
-    if !additions.is_empty() {
-        if let Some(pos) = find_dependencies_insert_pos(&current) {
-            let mut out = String::with_capacity(current.len() + additions.len() + 2);
-            out.push_str(&current[..pos]);
-            if !out.ends_with('\n') {
-                out.push('\n');
+    let Ok((has_c, features)) = Document::with_parsed(&current, Limits::CARGO, alloc, |doc| {
+        let features = doc.root().get("dependencies")
+            .and_then(|table| table.get("bstd").or_else(|| table.get("blaze-std")))
+            .map(|dep| {
+                let mut present = BTreeSet::new();
+                let array = dep.get("features").map(|items| {
+                    for item in items.children() {
+                        if let Some(name) = item.as_str() {
+                            present.insert(name.to_owned());
+                        }
+                    }
+                    (items.is_array(), items.span(), items.is_empty())
+                });
+                (dep.origin(), dep.span(), dep.is_empty(), array, present)
+            });
+        let has_c = doc.root().get("package")
+            .and_then(|item| item.get("metadata"))
+            .and_then(|item| item.get("blaze"))
+            .and_then(|item| item.get("c"))
+            .is_some();
+        (has_c, features)
+    }) else {
+        return src.to_owned();
+    };
+
+    // Add only missing features, retaining comments and the spelling of
+    // existing entries. Subtables can precede their parent's header.
+    if let Some((kind, range, empty, array, mut present)) = features {
+        let missing: Vec<String> = bstd_features.iter()
+            .filter(|name| add_bstd && present.insert((*name).clone()))
+            .map(|name| toml_string(name))
+            .collect();
+        if !missing.is_empty() {
+            use blaze_toml::Origin;
+            let values = missing.join(", ");
+            if let Some((is_array, span, empty)) = array {
+                if !is_array {
+                    return src.to_owned();
+                }
+                let comma = if empty { "" } else { ", " };
+                current.insert_str(span.start + 1, &format!("{values}{comma}"));
+            } else {
+                let entry = format!("features = [{values}]");
+                match kind {
+                    Origin::Inline => {
+                        let comma = if empty { "" } else { ", " };
+                        current.insert_str(range.start + 1, &format!("{entry}{comma}"));
+                    }
+                    Origin::Header => insert_after_header(&mut current, range.end, &entry),
+                    Origin::Dotted => {
+                        let line = current[..range.start].rfind('\n').map_or(0, |at| at + 1);
+                        let key = current[line..range.end].trim_start_matches('\u{feff}').to_owned();
+                        let pos = range.end - key.len();
+                        current.insert_str(pos, &format!("{key}.{entry}\n"));
+                    }
+                    Origin::Value => {
+                        let version = &current[range.clone()];
+                        let spec = format!("{{ version = {version}, {entry} }}");
+                        current.replace_range(range, &spec);
+                    }
+                    Origin::Implicit => return src.to_owned(),
+                }
             }
-            out.push_str(&additions);
-            out.push_str(&current[pos..]);
-            current = out;
+        }
+    }
+
+    let Ok((origin, span, mut keys)) = Document::with_parsed(&current, Limits::CARGO, alloc, |doc| {
+        if let Some(table) = doc.root().get("dependencies") {
+            let keys: BTreeSet<String> = table.children().map(|item| item.key().to_owned()).collect();
+            (table.origin(), table.span(), keys)
         } else {
-            if !current.ends_with('\n') {
+            (blaze_toml::Origin::Implicit, 0..0, BTreeSet::new())
+        }
+    }) else {
+        return src.to_owned();
+    };
+    let had_entries = !keys.is_empty();
+    let mut additions = Vec::new();
+    if add_bstd && !keys.contains("blaze-std") && keys.insert("bstd".to_owned()) {
+        let mut spec = match bstd_path {
+            Some(path) => format!("package = \"blaze-std\", path = {}", toml_string(path)),
+            None => "workspace = true".to_owned(),
+        };
+        if !bstd_features.is_empty() {
+            let features: Vec<String> = bstd_features.iter().map(|name| toml_string(name)).collect();
+            let _ = write!(spec, ", features = [{}]", features.join(", "));
+        }
+        additions.push(format!("bstd = {{ {spec} }}"));
+    }
+    for extra in extra_blaze_crates {
+        if keys.insert(extra.clone()) {
+            let mut key = blaze_own::String::new_in(alloc);
+            blaze_toml::write_key(extra, &mut key);
+            additions.push(format!("{} = {{ workspace = true }}", key.as_str()));
+        }
+    }
+    if !additions.is_empty() {
+        use blaze_toml::Origin;
+        match origin {
+            Origin::Header => {
+                // Only the parser can tell a header from text in a multiline value.
+                // Insert immediately after its physical line, including any comment.
+                insert_after_header(&mut current, span.end, &additions.join("\n"));
+            }
+            Origin::Implicit => {
+                current.push_str("\n[dependencies]\n");
+                current.push_str(&additions.join("\n"));
                 current.push('\n');
             }
-            current.push_str("\n[dependencies]\n");
-            current.push_str(&additions);
+            Origin::Dotted => {
+                let mut entries = String::new();
+                for entry in additions {
+                    let _ = writeln!(entries, "dependencies.{entry}");
+                }
+                let pos = current.strip_prefix('\u{feff}').map_or(0, |_| '\u{feff}'.len_utf8());
+                current.insert_str(pos, &entries);
+            }
+            Origin::Inline => {
+                let mut entries = additions.join(", ");
+                if had_entries {
+                    entries.push_str(", ");
+                }
+                current.insert_str(span.start + 1, &entries);
+            }
+            Origin::Value => return src.to_owned(),
         }
     }
 
-    if let Some(c_sec) = blaze_c_section {
-        if !current.contains("[package.metadata.blaze.c]") {
-            if !current.ends_with('\n') {
-                current.push('\n');
-            }
-            current.push('\n');
-            current.push_str(c_sec);
+    if let Some(section) = blaze_c_section {
+        if !has_c {
+            current.push_str("\n\n");
+            current.push_str(section);
         }
     }
-
-    current
+    // Never publish half a transaction if the final combination is invalid.
+    match Document::with_parsed(&current, Limits::CARGO, alloc, |_| ()) {
+        Ok(()) => current,
+        Err(_) => src.to_owned(),
+    }
 }
 
-fn find_dependencies_insert_pos(toml_src: &str) -> Option<usize> {
-    let mut offset = 0usize;
-    let mut in_deps = false;
-    for line in toml_src.split_inclusive('\n') {
-        let trimmed = line.trim();
-        if trimmed == "[dependencies]" {
-            in_deps = true;
-            offset += line.len();
-            continue;
+fn insert_after_header(text: &mut String, end: usize, entries: &str) {
+    let pos = match text[end..].find('\n') {
+        Some(offset) => end + offset + 1,
+        None => {
+            text.push('\n');
+            text.len()
         }
-        if in_deps && trimmed.starts_with('[') && !trimmed.starts_with("[[") {
-            return Some(offset);
+    };
+    text.insert_str(pos, &format!("{entries}\n"));
+}
+
+/// A single TOML basic string, also usable as a quoted key. Rust's debug
+/// escaping uses \xNN and \u{...}, which TOML does not accept.
+pub(crate) fn toml_string(value: &str) -> String {
+    let mut quoted = String::from("\"");
+    for ch in value.chars() {
+        match ch {
+            '"' => quoted.push_str("\\\""),
+            '\\' => quoted.push_str("\\\\"),
+            '\n' => quoted.push_str("\\n"),
+            '\r' => quoted.push_str("\\r"),
+            '\t' => quoted.push_str("\\t"),
+            '\0'..='\u{8}' | '\u{b}' | '\u{c}' | '\u{e}'..='\u{1f}' | '\u{7f}' => {
+                let _ = write!(quoted, "\\u{:04X}", ch as u32);
+            }
+            other => quoted.push(other),
         }
-        offset += line.len();
     }
-    if in_deps { Some(toml_src.len()) } else { None }
+    quoted.push('"');
+    quoted
 }

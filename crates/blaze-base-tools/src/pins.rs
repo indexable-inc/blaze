@@ -206,7 +206,7 @@ pub enum PinsWhy {
 impl fmt::Display for PinsError<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{PATH}:{}:{}: ", self.line, self.column)?;
-        let found = self.found;
+        let found = self.found.escape_debug();
         match self.why {
             PinsWhy::Json(what) => write!(f, "{what}")?,
             PinsWhy::Form => write!(f, "`form` is not {FORM}")?,
@@ -308,7 +308,7 @@ fn put(w: &mut Writer<'_, Alloc<'_>, Alloc<'_>>, events: &[Event<'_>]) -> Result
 
 /// A program's, group's or archive's name: `[A-Za-z0-9._+-]`, not `.` or `..`, at most
 /// [`MOST_NAME`] bytes. A group's is lower-case words (`[a-z_]`).
-fn name_ok(name: &str) -> bool {
+pub(crate) fn name_ok(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= MOST_NAME
         && name != "."
@@ -321,8 +321,8 @@ fn group_ok(name: &str) -> bool {
 }
 
 /// An answer: printable ASCII, a line of `etc/answers`.
-fn answer_ok(text: &str) -> bool {
-    !text.is_empty() && text.len() <= MOST_NAME && text.bytes().all(|b| (0x20..0x7f).contains(&b))
+pub(crate) fn answer_ok(text: &str) -> bool {
+    !text.is_empty() && text.len() <= MOST_NAME && !text.ends_with(' ') && text.bytes().all(|b| (0x20..0x7f).contains(&b))
 }
 
 fn error_at<'t>(text: &'t str, at: usize, found: &'t str, why: PinsWhy) -> PinsError<'t> {
@@ -375,10 +375,8 @@ impl<'t, 'a> Parse<'t, 'a> {
     }
 
     fn want_map(&mut self) -> Result<(), PinsError<'t>> {
-        match self.next()? {
-            Event::StartMap => Ok(()),
-            _ => Err(self.shape("an object")),
-        }
+        let Event::StartMap = self.next()? else { return Err(self.shape("an object")) };
+        Ok(())
     }
 
     /// The next key of the open map, or `None` at its end. Keys are written without escapes.
@@ -386,7 +384,8 @@ impl<'t, 'a> Parse<'t, 'a> {
         match self.next()? {
             Event::Key(key) => key.as_plain().map(Some).ok_or_else(|| self.shape("a key without escapes")),
             Event::EndMap => Ok(None),
-            _ => Err(self.shape("a key")),
+            Event::Null | Event::Bool(_) | Event::Int(_) | Event::Float(_) | Event::Text(_)
+            | Event::StartList | Event::EndList | Event::StartMap => Err(self.shape("a key")),
         }
     }
 
@@ -411,10 +410,8 @@ impl<'t, 'a> Parse<'t, 'a> {
 
     /// A string written without escapes.
     fn plain(&mut self, wanted: &'static str) -> Result<&'t str, PinsError<'t>> {
-        match self.next()? {
-            Event::Text(text) => text.as_plain().ok_or_else(|| self.shape(wanted)),
-            _ => Err(self.shape(wanted)),
-        }
+        let Event::Text(text) = self.next()? else { return Err(self.shape(wanted)) };
+        text.as_plain().ok_or_else(|| self.shape(wanted))
     }
 
     fn file(&mut self) -> Result<PinsFile<'t, 'a>, PinsError<'t>> using alloc: Alloc<'a> {
@@ -426,14 +423,15 @@ impl<'t, 'a> Parse<'t, 'a> {
         let mut rows = blaze_own::Vec::new_in(alloc);
         while let Some(key) = self.schema_key(&mut seen)? {
             match key {
-                "comment" => match self.next()? {
-                    Event::Text(text) => comment = text,
-                    _ => return Err(self.shape("a string")),
-                },
-                "form" => match self.next()? {
-                    Event::Int(n) if n.as_u64() == Some(FORM) => {}
-                    _ => return Err(self.error("", PinsWhy::Form)),
-                },
+                "comment" => {
+                    let Event::Text(text) = self.next()? else { return Err(self.shape("a string")) };
+                    comment = text;
+                }
+                "form" => {
+                    if !matches!(self.next()?, Event::Int(n) if n.as_u64() == Some(FORM)) {
+                        return Err(self.error("", PinsWhy::Form));
+                    }
+                }
                 "release" => {
                     let url = self.plain("a URL or PENDING")?;
                     release = match url {
@@ -480,7 +478,7 @@ impl<'t, 'a> Parse<'t, 'a> {
                     digest_at = self.at;
                     digest = match text {
                         PENDING => Pinned::Pending,
-                        hex => Pinned::Is(blaze_hex::decode_lower_array::<32>(hex.as_bytes()).ok().ok_or_else(|| self.error(hex, PinsWhy::Digest))?),
+                        hex => Pinned::Is(blaze_hex::decode_lower_array::<32>(hex.as_bytes()).map_err(|_| self.error(hex, PinsWhy::Digest))?),
                     };
                 }
                 "size" => {
@@ -488,9 +486,10 @@ impl<'t, 'a> Parse<'t, 'a> {
                         Event::Text(text) if text.as_plain() == Some(PENDING) => Pinned::Pending,
                         Event::Int(n) => match n.as_u64() {
                             Some(bytes) if bytes > 0 => Pinned::Is(bytes),
-                            _ => return Err(self.shape("a size of at least one byte")),
+                            Some(_) | None => return Err(self.shape("a size of at least one byte")),
                         },
-                        _ => return Err(self.shape("a size in bytes or PENDING")),
+                        Event::Null | Event::Bool(_) | Event::Float(_) | Event::Text(_) | Event::Key(_)
+                        | Event::StartList | Event::EndList | Event::StartMap | Event::EndMap => return Err(self.shape("a size in bytes or PENDING")),
                     };
                 }
                 "programs" => self.groups(&mut groups)?,
@@ -515,16 +514,14 @@ impl<'t, 'a> Parse<'t, 'a> {
             if !group_names.insert(name) {
                 return Err(self.error(name, PinsWhy::TwoKeys));
             }
-            match self.next()? {
-                Event::StartList => {}
-                _ => return Err(self.shape("a list of program names")),
-            }
+            let Event::StartList = self.next()? else { return Err(self.shape("a list of program names")) };
             let mut programs = blaze_own::Vec::new_in(alloc);
             loop {
                 let program = match self.next()? {
                     Event::EndList => break,
                     Event::Text(text) => text.as_plain().ok_or_else(|| self.shape("a program name without escapes"))?,
-                    _ => return Err(self.shape("a program name")),
+                    Event::Null | Event::Bool(_) | Event::Int(_) | Event::Float(_) | Event::Key(_)
+                    | Event::StartList | Event::StartMap | Event::EndMap => return Err(self.shape("a program name")),
                 };
                 if !name_ok(program) {
                     return Err(self.error(program, PinsWhy::BadName));

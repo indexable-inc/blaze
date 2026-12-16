@@ -8,8 +8,41 @@ use blaze_own::Arena;
 use super::output;
 use crate::cfg;
 use crate::isop::Cover;
-use crate::portable::export;
-use crate::{Atom, Bdd, Cond, Limits, ParseError, Space, SpaceBuilder, VarKey};
+use crate::portable::{export, import};
+use crate::{Atom, Bdd, Cond, CondError, ImportError, Limits, ParseError, Space, SpaceBuilder, Var, VarKey};
+
+#[test]
+fn cubes_intern_only_their_distinct_suffixes() {
+    let arena = blaze_own::testing::arena();
+    let mut bdd = Bdd::new_in(arena, 3, Limits { nodes: 4, cache_bits: 0 }).unwrap();
+    let vars = [Var::new(0), Var::new(1), Var::new(0), Var::new(2)];
+    let cube = bdd.cube(arena, &vars).unwrap();
+    assert_eq!(bdd.nodes(), 4);
+    assert_eq!(bdd.models(arena, cube), Ok(1));
+    assert!(bdd.eval(cube, |_| true));
+    assert_eq!(Cover::new().compute(arena, &mut bdd, Cond::TRUE, Cond::FALSE, u32::MAX),
+        Err(CondError::CoverCap { most: u32::MAX }));
+}
+
+#[test]
+fn a_space_cannot_intern_an_out_of_domain_variable() {
+    let arena = blaze_own::testing::arena();
+    let mut builder = SpaceBuilder::new();
+    builder.target(arena, "host", &[Atom::flag("unix")]).unwrap();
+    let space = builder.build(arena).unwrap();
+    let mut empty = Bdd::new_in(arena, 0, Limits::SHIPPED).unwrap();
+    let error = CondError::UnknownVar { var: 0, vars: 0 };
+    assert_eq!(space.valid_in(arena, &mut empty), Err(error));
+    let mut bdd = Bdd::new_in(arena, 1, Limits::SHIPPED).unwrap();
+    let unix = space.valid_in(arena, &mut bdd).unwrap();
+    let alloc = arena.alloc();
+    let mut bytes = output::<u8>(alloc);
+    with alloc = alloc { export(arena, &mut bdd, &space, unix, &mut bytes).unwrap() };
+    assert_eq!(import(arena, &mut empty, &space, &bytes), Err(ImportError::Cond(error)));
+    assert_eq!(empty.nodes(), 1);
+    assert_eq!(space.target_of(&[(Var::new(0), true), (Var::new(0), true)]), Some("host"));
+    assert!(space.describe(&[(Var::new(1), true)], &mut String::new()).is_err());
+}
 
 const LINUX: &[Atom<'static>] = &[
     Atom::flag("unix"),

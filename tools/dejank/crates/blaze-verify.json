@@ -1,8 +1,8 @@
 {
   "crate": "blaze-verify",
-  "status": "dirty",
-  "wave": 1,
-  "last_pr": 3870,
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3885,
   "fixed": [
     {
       "pr": 3870,
@@ -15,15 +15,32 @@
         "crates/blaze-verify/src/tests_2040.rs",
         "crates/blaze-verify/src/unsafe_prove.rs"
       ]
+    },
+    {
+      "pr": 3885,
+      "lane": "H22",
+      "severity": "P0",
+      "summary": "Harden SMT 65-bit mixed/unsigned encoding, loop-havoc soundness, termination fuel, pattern budget fail-closed, and deterministic callee digests",
+      "mechanism": "Encoded mixed/unsigned comparisons and equality/inequality in 65-bit SMT bitvectors (smtlib2.rs), stripped unjustified entry bounds across loop havoc (vc.rs, ir.rs), propagated caller fuel on empty termination walks (solver.rs, spec.rs), failed closed on pattern-budget exhaustion (laws.rs), and made callee digests registration-order independent (codedb.rs).",
+      "files": [
+        "crates/blaze-verify/src/codedb.rs",
+        "crates/blaze-verify/src/ir.rs",
+        "crates/blaze-verify/src/laws.rs",
+        "crates/blaze-verify/src/smtlib2.rs",
+        "crates/blaze-verify/src/solver.rs",
+        "crates/blaze-verify/src/spec.rs",
+        "crates/blaze-verify/src/vc.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Pending Wave-2 formal/check audit (H35)."
+    "notes": "Clean core formal verification crate; Wave-2 H22 audit complete (#3885)."
   },
   "conclusions": [
-    "Unsafe deref proofs require DerefAccess bounds and k-induction seals all base LRAT certs 0..k (#3870)."
+    "Unsafe deref proofs require DerefAccess bounds and k-induction seals all base LRAT certs 0..k (#3870).",
+    "Wave-2 H22 audit cleared all P0/P1 SMT encoding, loop-havoc, termination-fuel, pattern-budget, and callee-digest issues (#3885)."
   ]
 }

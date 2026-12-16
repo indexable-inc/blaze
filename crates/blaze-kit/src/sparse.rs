@@ -137,7 +137,7 @@ impl<I: Id, A: Allocator> SparseSet<I, A> {
 
     #[inline]
     pub fn contains(&self, id: I) -> bool {
-        self.bit(id.index())
+        self.bit(blaze_int::idx(id.to_u32()))
     }
 
     /// Adds `id`; whether it was new. An id outside the domain is a bug and panics; refused
@@ -145,7 +145,8 @@ impl<I: Id, A: Allocator> SparseSet<I, A> {
     #[inline]
     #[track_caller]
     pub fn try_insert(&mut self, id: I) -> Result<bool, AllocFailure> {
-        let at = id.index();
+        let raw = id.to_u32();
+        let at = blaze_int::idx(raw);
         if at >= self.pos.len() {
             panic!("blaze_kit: id {at} is outside the domain of `{}`, {}", type_name::<Self>(), self.pos.len());
         }
@@ -158,9 +159,10 @@ impl<I: Id, A: Allocator> SparseSet<I, A> {
         }
         self.dense.try_reserve(1)?;
         self.set_bit(at, true);
-        // `dense` stays below `2 * MOST_DOMAIN + COMPACT_FROM`, which fits 32 bits.
+        // One id is absent, so live < 2^31. After compaction tombs <= live
+        // or tombs < 32. Either way the insertion position fits in 32 bits.
         self.pos[at] = self.dense.len().truncate_to::<u32>();
-        self.dense.push(id.to_u32());
+        self.dense.push(raw);
         self.live += 1;
         Ok(true)
     }
@@ -178,7 +180,7 @@ impl<I: Id, A: Allocator> SparseSet<I, A> {
     /// Takes `id` out, the order of the rest kept; whether it was in.
     #[inline]
     pub fn remove(&mut self, id: I) -> bool {
-        let at = id.index();
+        let at = blaze_int::idx(id.to_u32());
         if !self.bit(at) {
             return false;
         }

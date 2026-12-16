@@ -1,8 +1,8 @@
 //! Universal Tiny Linear-Time Trusted Proof Kernel (`ProofKernel`).
 //!
 //! This module is the **immutable narrow waist** of `blaze-kernel`:
-//! - **Zero search, zero backtracking:** every verifier executes in strict linear time
-//!   `O(|proof|)` over flat, topologically ordered certificates.
+//! - **Zero proof search, zero backtracking:** one pass over flat, topologically
+//!   ordered certificates plus trusted table lookups.
 //! - **Reuses `blaze_qtt::Qty` directly:** zero multiplicity duplication (`Zero` erased at
 //!   runtime, `One` linear exact-once, `Many` unrestricted).
 //! - **4 Universal Checking Primitives:**
@@ -24,6 +24,7 @@ use blaze_blake3::{Engine, Hasher as Blake3Hasher, Mode};
 use blaze_own::{Alloc, AllocFailure, DropWith, FixedVec, cap::CompactVec};
 pub use blaze_qtt::Qty;
 
+use crate::arith::spans_overlap;
 use crate::graph::{DefHash, qty_tag};
 
 /// Maximum tuple arity for Horn-clause facts and atoms.
@@ -106,6 +107,11 @@ pub struct Fact {
 }
 
 impl Fact {
+    pub(crate) fn is_canonical(&self) -> bool {
+        let n = usize::from(self.arity);
+        n <= MAX_ARITY && self.args[n..].iter().all(|&arg| arg == 0)
+    }
+
     #[inline]
     #[must_use]
     pub const fn new1(rel: RelationId, a: u32) -> Self {
@@ -241,6 +247,10 @@ impl HornClause {
         if idx < MAX_NEQ_CONSTRAINTS {
             self.neq[idx] = (var_a, var_b);
             self.neq_len += 1;
+        } else {
+            // Preserve the infallible builder API, but make the clause invalid
+            // instead of silently weakening it by discarding a guard.
+            self.neq_len = u8::MAX;
         }
         self
     }
@@ -1135,8 +1145,8 @@ pub struct VerifiedResource {
     pub digest: DefHash,
 }
 
-/// Stateless, zero-allocation (except O(|terms|) scratch for equality hashing), linear-time
-/// trusted proof kernel.
+/// Stateless trusted proof kernel. Equality allocates scratch for the term
+/// hashes, proven pairs and trusted axiom index.
 pub struct ProofKernel;
 
 impl ProofKernel {
@@ -1178,6 +1188,9 @@ impl ProofKernel {
                     };
                     if sink_is_runtime && decl_qtys[slot].is_erased() {
                         return Err(KernelError::GhostLeakToRuntime { binding });
+                    }
+                    if sink_is_runtime != ctx_qty.is_runtime() {
+                        return Err(KernelError::InvalidQttCert);
                     }
                     let delta = ctx_qty.mul(Qty::One);
                     let next = used[slot].add(delta);
@@ -1275,8 +1288,8 @@ impl ProofKernel {
         Ok(VerifiedQtt { erased_ghosts, linear_consumed, ghost_nodes_remaining })
     }
 
-    /// Verifies a topologically ordered Horn-clause [`ProofTree`] in strict linear time
-    /// `O(|steps| * MAX_BODY_ATOMS)`.
+    /// Verifies a topologically ordered Horn-clause [`ProofTree`]. Sorted trusted
+    /// tables allow logarithmic lookups. Arbitrary input order requires scans.
     pub fn verify_proof_tree(
         rules: &[HornClause],
         base_facts: &[Fact],
@@ -1297,6 +1310,8 @@ impl ProofKernel {
             return Err(KernelError::GoalMismatch);
         }
 
+        let sorted_facts = base_facts.is_sorted();
+        let sorted_rules = rules.windows(2).all(|pair| pair[0].id < pair[1].id);
         for (idx, step) in steps.iter().enumerate() {
             let step_u32 = u32::try_from(idx).map_err(|_| KernelError::InvalidRuleApplication {
                 step: u32::MAX,
@@ -1304,12 +1319,22 @@ impl ProofKernel {
             })?;
             match step.derivation {
                 StepDerivation::Base => {
-                    if !base_facts.contains(&step.fact) {
+                    let trusted = if sorted_facts {
+                        base_facts.binary_search(&step.fact).is_ok()
+                    } else {
+                        base_facts.contains(&step.fact)
+                    };
+                    if !trusted || !step.fact.is_canonical() {
                         return Err(KernelError::UntrustedBaseFact(step.fact));
                     }
                 }
                 StepDerivation::Derived { rule, premise_len, premises } => {
-                    let Some(clause) = rules.iter().find(|r| r.id == rule) else {
+                    let clause = if sorted_rules {
+                        rules.binary_search_by_key(&rule, |r| r.id)
+                            .map(|i| &rules[i]).map_err(|_| KernelError::UnknownRule(rule))?
+                    } else if let Some(clause) = rules.iter().find(|r| r.id == rule) {
+                        clause
+                    } else {
                         return Err(KernelError::UnknownRule(rule));
                     };
                     let body_n = usize::from(clause.body_len);
@@ -1354,14 +1379,11 @@ impl ProofKernel {
                         let (va, vb) = clause.neq[g];
                         let a_val = env.get(usize::from(va)).and_then(|v| *v);
                         let b_val = env.get(usize::from(vb)).and_then(|v| *v);
-                        match (a_val, b_val) {
-                            (Some(x), Some(y)) if x != y => {}
-                            _ => {
-                                return Err(KernelError::NeqGuardViolated {
-                                    step: step_u32,
-                                    rule,
-                                });
-                            }
+                        if !matches!((a_val, b_val), (Some(x), Some(y)) if x != y) {
+                            return Err(KernelError::NeqGuardViolated {
+                                step: step_u32,
+                                rule,
+                            });
                         }
                         g += 1;
                     }
@@ -1379,8 +1401,8 @@ impl ProofKernel {
         Ok(VerifiedDerivation { goal: tree.goal, steps_checked, digest: tree.digest })
     }
 
-    /// Verifies a definitional / congruence [`EqualityProof`] in strict linear time
-    /// `O(|terms| + |steps|)`.
+    /// Verifies a definitional / congruence [`EqualityProof`] in expected
+    /// `O(|terms| + |steps| + |axioms|)` time.
     pub fn verify_equality(
         axioms: &[DeclaredEqAxiom],
         proof: &EqualityProof,
@@ -1426,6 +1448,14 @@ impl ProofKernel {
             if guard_hashes.try_push(h).is_err() {
                 return Err(KernelError::AllocFailed);
             }
+        }
+
+        // Index complete directed pairs once. A rule can have multiple instances.
+        let keys = blaze_hash::cap::Set::<(RuleId, DefHash, DefHash)>::new();
+        let mut trusted = blaze_own::LinearGuard::new(keys, |v| v.drop_with(alloc));
+        for ax in axioms {
+            let _ = trusted.try_insert((ax.rule_id, ax.lhs_hash, ax.rhs_hash))
+                .map_err(|_| KernelError::AllocFailed)?;
         }
 
         // Single linear pass over steps recording each step's proven `(lhs, rhs)` pair.
@@ -1514,12 +1544,9 @@ impl ProofKernel {
                     }
                     let lh = guard_hashes.as_slice()[l_usize];
                     let rh = guard_hashes.as_slice()[r_usize];
-                    let ok = axioms.iter().any(|ax| {
-                        ax.rule_id == rule_id
-                            && ((ax.lhs_hash == lh && ax.rhs_hash == rh)
-                                || (ax.lhs_hash == rh && ax.rhs_hash == lh))
-                    });
-                    if !ok {
+                    if !trusted.contains(&(rule_id, lh, rh))
+                        && !trusted.contains(&(rule_id, rh, lh))
+                    {
                         return Err(KernelError::InvalidEqStep { step: idx_u32 });
                     }
                     (lhs, rhs)
@@ -1569,10 +1596,7 @@ impl ProofKernel {
                 if a_lo > a_hi || b_lo > b_hi {
                     return Err(KernelError::InvalidArithProof);
                 }
-                let empty_a = a_lo == a_hi;
-                let empty_b = b_lo == b_hi;
-                let disjoint = empty_a || empty_b || a_hi <= b_lo || b_hi <= a_lo;
-                if !disjoint {
+                if spans_overlap(a_lo, a_hi, b_lo, b_hi) {
                     return Err(KernelError::InvalidArithProof);
                 }
             }
@@ -1623,6 +1647,9 @@ impl ProofKernel {
         boundary: &BoundaryContract,
     ) -> Result<VerifiedResource, KernelError> {
         let ops = proof.ops.as_slice();
+        if conflicting_slot(boundary).is_some() {
+            return Err(KernelError::InvalidBoundaryContract);
+        }
         let expected = compute_resource_proof_digest(ops);
         if proof.digest != expected {
             return Err(KernelError::DigestMismatch);
@@ -1723,8 +1750,7 @@ impl ProofKernel {
                     {
                         return Err(KernelError::ResourceViolation { op_index });
                     }
-                    // Reject duplicate live resource IDs or overlapping byte ranges inside the
-                    // same exclusive scope.
+                    // Overlapping shared reads must belong to the same alias class.
                     let mut i = 0usize;
                     while i < res_len {
                         let r = &resources[i];
@@ -1732,8 +1758,10 @@ impl ProofKernel {
                             if r.id == res {
                                 return Err(KernelError::ResourceViolation { op_index });
                             }
-                            let overlap = byte_lo < r.byte_hi && r.byte_lo < byte_hi;
-                            if overlap && (mode.is_exclusive() || r.mode.is_exclusive()) {
+                            if spans_overlap(byte_lo, byte_hi, r.byte_lo, r.byte_hi)
+                                && (mode.is_exclusive() || r.mode.is_exclusive()
+                                    || r.group != disjoint_group)
+                            {
                                 return Err(KernelError::ResourceViolation { op_index });
                             }
                         }
@@ -1761,7 +1789,9 @@ impl ProofKernel {
                     let Some(r_idx) = find_live_res(&resources[..res_len], src) else {
                         return Err(KernelError::ResourceViolation { op_index });
                     };
-                    if resources[r_idx].consumed || resources[r_idx].active_mut {
+                    if resources[r_idx].consumed || resources[r_idx].active_mut
+                        || resources[r_idx].qty.is_erased()
+                    {
                         return Err(KernelError::ResourceViolation { op_index });
                     }
                     if loan_len >= MAX_TRACKED_LOANS || find_active_loan(&loans[..loan_len], loan).is_some() {
@@ -1785,6 +1815,7 @@ impl ProofKernel {
                         return Err(KernelError::ResourceViolation { op_index });
                     };
                     if resources[r_idx].consumed
+                        || resources[r_idx].qty.is_erased()
                         || !resources[r_idx].mode.is_exclusive()
                         || resources[r_idx].active_mut
                         || resources[r_idx].active_shared > 0
@@ -1906,6 +1937,14 @@ impl ProofKernel {
                     {
                         return Err(KernelError::ResourceViolation { op_index });
                     }
+                    for other in &resources[..res_len] {
+                        if other.live && other.id != left && other.id != right
+                            && other.group != whole_group
+                            && spans_overlap(l.byte_lo, r.byte_hi, other.byte_lo, other.byte_hi)
+                        {
+                            return Err(KernelError::ResourceViolation { op_index });
+                        }
+                    }
                     resources[l_idx].live = false;
                     resources[l_idx].consumed = true;
                     resources[r_idx].live = false;
@@ -2013,7 +2052,9 @@ impl ProofKernel {
         Ok(VerifiedResource { ops_checked: end_idx, digest: proof.digest })
     }
 
-    /// Certifies a canonical narrow-waist [`MemSafetyProof`] in linear time, verifying:
+    /// Certifies a [`MemSafetyProof`] relative to the supplied rules and facts.
+    /// The caller must establish that these assumptions, the goal, and the
+    /// traces describe the function identified by `fn_hash`. Verification checks:
     /// 1. Zero runtime overhead (`runtime_tag_bytes == 0`) & valid BLAKE3 digest.
     /// 2. Sound [`BoundaryContract`] (unique resource IDs, disjoint exclusive classes).
     /// 3. Valid QTT multiplicity & ghost erasure certificate (`ghost_nodes_remaining == 0`).
@@ -2038,7 +2079,6 @@ impl ProofKernel {
         if proof.proof_digest != expected_digest {
             return Err(KernelError::DigestMismatch);
         }
-        verify_boundary_contract(&proof.abi_boundary)?;
 
         let qtt = Self::verify_qtt(qtt_cert)?;
         if qtt.ghost_nodes_remaining != 0
@@ -2075,7 +2115,8 @@ impl ProofKernel {
     }
 
     /// Verifies cross-game composition across the canonical [`VerifiedMemSafety`] waist in
-    /// linear time with **0 wrapper allocations and 0 runtime tag bytes**.
+    /// one pass with **0 wrapper allocations and 0 runtime tag bytes**. Sorted
+    /// outlives pairs allow logarithmic lookup per cross-scope binding.
     ///
     /// Proves that a caller (e.g. `BorrowGame`) can safely invoke any sequence of callees (e.g.
     /// `RegionGame` helper + `SepLogicGame` kernel) while preserving:
@@ -2105,7 +2146,9 @@ impl ProofKernel {
         let mut h = Blake3Hasher::on(Engine::SCALAR, Mode::Hash);
         h.update(DOMAIN_COMPOSITION);
         h.update(caller.proof.proof_digest.as_bytes());
-        let callee_count = u32::try_from(calls.len()).unwrap_or(u32::MAX);
+        let callee_count = u32::try_from(calls.len())
+            .map_err(|_| KernelError::InvalidBoundaryContract)?;
+        let sorted_outlives = verified_outlives.is_sorted();
         h.update(&callee_count.to_le_bytes());
 
         for call in calls {
@@ -2120,6 +2163,7 @@ impl ProofKernel {
             let mut used_in_call_shared = [false; MAX_BOUNDARY_SLOTS];
             let mut used_in_call_excl = [false; MAX_BOUNDARY_SLOTS];
             let mut callee_slot_bound = [false; MAX_BOUNDARY_SLOTS];
+            let mut caller_groups = [None; MAX_BOUNDARY_SLOTS];
 
             for &binding in call.bindings {
                 let c_idx = usize::from(binding.caller_slot);
@@ -2145,8 +2189,12 @@ impl ProofKernel {
                 callee_slot_bound[k_idx] = true;
 
                 // 1. Verified scope / liveness outlives check.
-                let outlives = c_slot.scope == k_slot.scope
-                    || verified_outlives.contains(&(c_slot.scope, k_slot.scope));
+                let pair = (c_slot.scope, k_slot.scope);
+                let outlives = c_slot.scope == k_slot.scope || if sorted_outlives {
+                    verified_outlives.binary_search(&pair).is_ok()
+                } else {
+                    verified_outlives.contains(&pair)
+                };
                 if !outlives {
                     return Err(KernelError::ScopeOutlivesViolation {
                         caller_scope: c_slot.scope,
@@ -2180,6 +2228,15 @@ impl ProofKernel {
                 }
 
                 // 4. Simultaneous aliasing check inside this call's argument list.
+                // Shared aliases cannot establish distinct disjoint classes either.
+                for (other, group) in callee_slots.iter().zip(caller_groups.iter()) {
+                    if *group == Some(c_slot.disjoint_group)
+                        && other.disjoint_group != k_slot.disjoint_group
+                    {
+                        return Err(KernelError::CrossGameAliasViolation { res: c_slot.res });
+                    }
+                }
+                caller_groups[k_idx] = Some(c_slot.disjoint_group);
                 if k_slot.mode.is_exclusive() {
                     if used_in_call_excl[c_idx] || used_in_call_shared[c_idx] {
                         return Err(KernelError::CrossGameAliasViolation { res: c_slot.res });
@@ -2199,11 +2256,19 @@ impl ProofKernel {
                     });
                 }
                 if k_slot.mode == AccessMode::OwnedConsume {
+                    // A move cannot discard or duplicate a linear obligation.
+                    if c_slot.qty == Qty::One && k_slot.qty != Qty::One {
+                        return Err(KernelError::InvalidCallSlot {
+                            caller_slot: binding.caller_slot,
+                            callee_slot: binding.callee_slot,
+                        });
+                    }
                     caller_consumed[c_idx] = true;
                 }
 
                 h.update(&[binding.caller_slot, binding.callee_slot]);
-                total_bindings += 1;
+                total_bindings = total_bindings.checked_add(1)
+                    .ok_or(KernelError::InvalidBoundaryContract)?;
             }
 
             // Every callee boundary slot MUST be supplied by the caller.
@@ -2247,25 +2312,25 @@ fn find_binding(ids: &[u16], target: u16) -> Option<usize> {
 
 /// Checks boundary contract well-formedness: unique `ResourceId`s and pairwise distinct
 /// `DisjointClass` across all exclusive/owned slots.
-fn verify_boundary_contract(boundary: &BoundaryContract) -> Result<(), KernelError> {
+pub(crate) fn conflicting_slot(boundary: &BoundaryContract) -> Option<ResourceId> {
     let slots = boundary.slots.as_slice();
     let mut i = 0usize;
     while i < slots.len() {
         let mut j = i + 1;
         while j < slots.len() {
             if slots[i].res == slots[j].res {
-                return Err(KernelError::InvalidBoundaryContract);
+                return Some(slots[j].res);
             }
             if (slots[i].mode.is_exclusive() || slots[j].mode.is_exclusive())
                 && slots[i].disjoint_group == slots[j].disjoint_group
             {
-                return Err(KernelError::InvalidBoundaryContract);
+                return Some(slots[j].res);
             }
             j += 1;
         }
         i += 1;
     }
-    Ok(())
+    None
 }
 
 /// Deterministically unifies `atom` against ground `fact`, binding rule variables in `env`.
@@ -2274,10 +2339,10 @@ pub(crate) fn unify_atom(
     fact: &Fact,
     env: &mut [Option<u32>; MAX_RULE_VARS],
 ) -> bool {
-    if atom.rel != fact.rel || atom.arity != fact.arity {
+    if atom.rel != fact.rel || atom.arity != fact.arity || !fact.is_canonical() {
         return false;
     }
-    let n = usize::from(atom.arity).min(MAX_ARITY);
+    let n = usize::from(atom.arity);
     let mut i = 0usize;
     while i < n {
         match atom.args[i] {
@@ -2314,7 +2379,10 @@ pub(crate) fn instantiate_atom(
     env: &[Option<u32>; MAX_RULE_VARS],
 ) -> Option<Fact> {
     let mut args = [0u32; MAX_ARITY];
-    let n = usize::from(atom.arity).min(MAX_ARITY);
+    let n = usize::from(atom.arity);
+    if n > MAX_ARITY {
+        return None;
+    }
     let mut i = 0usize;
     while i < n {
         match atom.args[i] {

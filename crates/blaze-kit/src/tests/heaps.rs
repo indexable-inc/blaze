@@ -79,6 +79,25 @@ fn timer_wheel_matches_a_list_of_deadlines() {
 }
 
 #[test]
+fn due_and_cascaded_ties_keep_fifo_order_after_cancellation() {
+    let alloc = counted();
+    let mut wheel = TimerWheel::new_in(0, &alloc);
+    for deadline in [0, 1, 65, 4096, u64::MAX] {
+        let first = wheel.insert(deadline, 1);
+        let middle = wheel.insert(deadline, 2);
+        let third = wheel.insert(deadline, 3);
+        let tail = wheel.insert(deadline, 4);
+        assert_eq!(wheel.cancel(tail), Some(4));
+        assert_eq!(wheel.cancel(middle), Some(2));
+        let last = wheel.insert(deadline, 5);
+        assert_eq!(wheel.poll(deadline), Some((first, 1)));
+        assert_eq!(wheel.poll(deadline), Some((third, 3)));
+        assert_eq!(wheel.poll(deadline), Some((last, 5)));
+        assert_eq!(wheel.poll(deadline), None);
+    }
+}
+
+#[test]
 fn the_oracle_catches_a_cascade_that_skips_slots() {
     blaze_sim::control(Config::cases(800), Plant::Clean, Plant::WheelCascadesLate, "still waits", |tape, p| {
         planted(p, tape, wheel_case)

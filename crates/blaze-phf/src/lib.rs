@@ -47,6 +47,9 @@ const LARGEST: usize = 32;
 
 /// The slots of a table of `keys` keys: twice as many, rounded up to a power of two.
 pub const fn slots(keys: usize) -> usize {
+    // The highest representable power of two can hold at most half as many keys.
+    // Guard both the doubling and the rounding, even with overflow checks off.
+    assert!(keys <= (1usize << (usize::BITS - 2)), "perfect hash slot count overflows usize");
     (2 * keys).next_power_of_two()
 }
 
@@ -173,8 +176,8 @@ pub struct Phf<const SLOTS: usize, const BUCKETS: usize, const BY_NAME: bool = f
     slots: [u16; SLOTS],
 }
 
-/// A [`name_hash`] mixed with a table's seed: a bijection of the hash for each seed, so two
-/// keys of one `name_hash` are in one slot under every seed, and the set is refused.
+/// A [`name_hash`] mixed with a table's seed. A collision in the mix may separate on
+/// another seed, but equal input hashes coincide under every seed.
 #[inline(always)]
 const fn seeded(name_hash: u64, seed: u64) -> u64 {
     fold(name_hash ^ seed ^ K0, K1)
@@ -255,6 +258,10 @@ impl<const SLOTS: usize, const BUCKETS: usize, const BY_NAME: bool> Phf<SLOTS, B
                     if hashes[p] == hashes[q] {
                         if bytes_eq(keys[p].as_bytes(), keys[q].as_bytes()) {
                             panic!("a key of the perfect hash is named twice");
+                        }
+                        if BY_NAME && name_hash(keys[p].as_bytes()) == name_hash(keys[q].as_bytes())
+                        {
+                            panic!("distinct keys of the perfect hash have the same name_hash");
                         }
                         return None;
                     }
@@ -460,6 +467,18 @@ mod tests {
         others.extend(names.iter().map(|it| it.to_uppercase()));
         let others: Vec<&str> = others.iter().map(String::as_str).collect();
         check(&table, &others);
+    }
+
+    #[test]
+    #[should_panic(expected = "slot count overflows")]
+    fn rounding_past_the_largest_power_of_two_is_refused() {
+        let _ = slots((1usize << (usize::BITS - 2)) + 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "slot count overflows")]
+    fn doubling_past_usize_is_refused() {
+        let _ = slots(usize::MAX);
     }
 
     #[test]

@@ -74,3 +74,15 @@ pub fn say(path: &str) {
     let driver = &machines[0].bstd_driver_code;
     assert!(driver.contains("panic!(\"Say driver: write to out: {e}\");"), "{driver}");
 }
+
+#[test]
+fn analysis_labels_do_not_authorize_different_effects() {
+    for source in [
+        r#"fn copy() { let _ = std::fs::copy("a", "b"); }"#,
+        r#"fn deferred() { let _read = || std::fs::read("a"); }"#,
+        r#"fn guarded(flag: bool) { let _ = flag && std::fs::read("a").is_ok(); }"#,
+    ] {
+        let refusal = compile_file_functions(source, None).expect_err("non-equivalent lift");
+        assert!(refusal.is_unsupported(), "{refusal}");
+    }
+}

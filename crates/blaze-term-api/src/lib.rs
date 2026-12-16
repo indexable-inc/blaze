@@ -531,7 +531,21 @@ pub fn format_hex_color(rgba: [u8; 4]) -> String using alloc: Alloc<'_> {
 pub fn encode_osc_7770_json(json: &str) -> String using alloc: Alloc<'_> {
     let mut out = String::with_capacity(json.len().saturating_add(12));
     out.push_str("\x1b]7770;");
-    out.push_str(json);
+    // Keep the body ASCII so even a byte-oriented terminal cannot see a
+    // UTF-8 continuation byte as an 8-bit ST. JSON escapes use UTF-16 units.
+    let hex = b"0123456789abcdef";
+    for unit in json.encode_utf16() {
+        match unit {
+            9 | 10 | 13 => out.push(' '), // JSON whitespace outside strings
+            32..=126 => out.push(char::from(unit.to_le_bytes()[0])),
+            _ => {
+                out.push_str("\\u");
+                for shift in [12, 8, 4, 0] {
+                    out.push(char::from(hex[usize::from((unit >> shift) & 15)]));
+                }
+            }
+        }
+    }
     out.push_str("\x1b\\");
     out
 }
@@ -589,7 +603,7 @@ fn write_u64_decimal(mut n: u64, buf: &mut [u8; 48], start: usize) -> usize {
     let mut tmp = [0u8; 20];
     let mut len = 0usize;
     while n > 0 {
-        let digit = u8::try_from(n % 10).unwrap_or(0);
+        let digit = (n % 10).to_le_bytes()[0];
         tmp[len] = b'0' + digit;
         n /= 10;
         len += 1;

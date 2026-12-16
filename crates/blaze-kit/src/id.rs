@@ -11,8 +11,12 @@ use core::{cmp::Ordering, fmt, hash, num::NonZeroU32};
 /// A typed 32-bit id: a dense index, `0..u32::MAX` (the top value is not an id, so an
 /// `Option` of an [`id!`] type costs nothing).
 pub trait Id: Copy + Eq {
-    /// The id of index `raw`. `raw` is below `u32::MAX`; `u32::MAX` is a bug and panics at the
-    /// caller, naming the type.
+    /// Whether `from_u32(u32::MAX)` is supported as an exclusive range end.
+    /// This sentinel is never a valid element index.
+    const RANGE_END_MAX: bool = false;
+
+    /// The id of index `raw`. Only types with `RANGE_END_MAX` may accept
+    /// `u32::MAX` as an exclusive end. Generated ids panic on that value.
     fn from_u32(raw: u32) -> Self;
 
     /// The index this id names.
@@ -26,6 +30,8 @@ pub trait Id: Copy + Eq {
 }
 
 impl Id for u32 {
+    const RANGE_END_MAX: bool = true;
+
     #[inline(always)]
     fn from_u32(raw: u32) -> u32 {
         raw

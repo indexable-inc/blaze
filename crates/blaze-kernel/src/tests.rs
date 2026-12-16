@@ -353,6 +353,23 @@ fn egglog_seminaive_fixpoint_provenance_fuel_and_tampering_rejection() {
             tight.saturate(tiny_budget),
             Err(EgglogError::FuelExhausted { .. })
         ));
+        // Interrupt a join mid-round, then retry with the same engine.
+        assert!(matches!(
+            tight.saturate(FuelBudget { max_join_steps: 1, ..tiny_budget }),
+            Err(EgglogError::FuelExhausted { .. })
+        ));
+        let _ = tight.saturate(FuelBudget::DEFAULT).expect("resume");
+        assert!(tight.contains_fact(&Fact::new2(reach, 0, 8)));
+        let inverse = RelationId(3);
+        tight
+            .add_rule(HornClause::rule1(
+                RuleId(3),
+                Atom::new2(inverse, v1, v0),
+                Atom::new2(reach, v0, v1),
+            ))
+            .expect("late rule");
+        let _ = tight.saturate(FuelBudget::DEFAULT).expect("revisit old facts");
+        assert!(tight.contains_fact(&Fact::new2(inverse, 8, 0)));
     }
     counting.assert_empty();
 }
@@ -514,6 +531,15 @@ fn qtt_zero_one_many_enforcement_and_branch_agreement() {
         Err(KernelError::GhostLeakToRuntime { binding: 9 })
     );
 
+    // A runtime use cannot evade linear counting by claiming an erased context.
+    let mut hidden = QttTermCert::new();
+    hidden.bindings.push(QttBindingDecl { id: 2, qty: Qty::One, node: h }).expect("binding");
+    for ctx_qty in [Qty::Zero, Qty::One] {
+        hidden.ops.push(QttCheckOp::Use { binding: 2, ctx_qty, sink_is_runtime: true })
+            .expect("use");
+    }
+    assert_eq!(ProofKernel::verify_qtt(&hidden), Err(KernelError::InvalidQttCert));
+
     // 6. Ghost erased in only one branch arm MUST still leave 1 ghost remaining.
     let mut half_ghost = QttTermCert::new();
     let _ = half_ghost.bindings.push(QttBindingDecl { id: 12, qty: Qty::Zero, node: h });
@@ -551,6 +577,22 @@ fn resource_solver_non_monotonic_transitions_and_rejection() {
                 128,
             )
             .expect("alloc");
+
+        // A single live linear frame cannot back two exported obligations.
+        let mut duplicate = solver.current_boundary().expect("live frame");
+        let live = LinearGuard::new(solver.emit_proof(&duplicate).expect("emit"), |p| {
+            p.drop_with(handle)
+        });
+        let slot = duplicate.slots.as_slice()[0];
+        duplicate.slots.push(slot).expect("duplicate slot");
+        assert!(ProofKernel::verify_resource(&live, &duplicate).is_err());
+        match solver.emit_proof(&duplicate) {
+            Err(error) => assert_eq!(error, ResourceError::BoundaryMismatch(slot.res)),
+            Ok(proof) => {
+                proof.drop_with(handle);
+                panic!("duplicate linear export accepted");
+            }
+        }
 
         // Non-monotonic borrow & release cycle: `&mut` -> release -> two `&` -> release!
         solver.borrow_mut(ResourceId(10), LoanId(1), inner).expect("mut loan");
@@ -661,6 +703,9 @@ fn arith_oracle_bounds_disjoint_slices_diff_chains_and_rejection() {
     // Overlapping slices rejected: [100, 140) vs [132, 196).
     oracle.set_bound(6, Interval::const_val(40)).expect("overlap_len");
     assert_eq!(oracle.prove_disjoint_slices(2, 6, 4, 5), Err(ArithError::NotProvable));
+    oracle.set_bound(7, Interval::const_val(0)).expect("empty length");
+    let empty = oracle.prove_disjoint_slices(2, 6, 4, 7).expect("empty interior slice");
+    let _ = ProofKernel::verify_arith(&empty).expect("kernel verifies empty slice");
 
     // Difference-logic chain: v10 - v11 <= 2, v11 - v12 <= 3 => v10 - v12 <= 5.
     oracle.add_diff(10, 11, 2).expect("e1");
@@ -790,6 +835,22 @@ fn four_games_positive_and_planted_bug_rejection() {
                     boundary_slots: &borrow_slots,
                 },
             ),
+            Err(GameError::BorrowUseAfterMove)
+        );
+
+        // A loan is itself a use. Only the two CFG points matter across this wide span.
+        assert_eq!(
+            BorrowGame::check_and_certify(&BorrowProgram {
+                fn_id: 4,
+                fn_hash: DefHash::hash_domain(b"fn", b"loan_after_move"),
+                scope: ScopeId(1),
+                cfg_edges: &[(0, 1), (1, u32::MAX - 1)],
+                shared_loans: &[(10, 1, 1, u32::MAX)],
+                mut_loans: &[],
+                moves: &[(1, 0)],
+                uses: &[],
+                boundary_slots: &[],
+            }),
             Err(GameError::BorrowUseAfterMove)
         );
 

@@ -437,6 +437,9 @@ impl<'id> KernelGraph<'id> {
         }
 
         let raw_idx = u32::try_from(self.nodes.len()).map_err(|_| GraphError::NodeIndexOverflow)?;
+        if raw_idx == u32::MAX {
+            return Err(GraphError::NodeIndexOverflow);
+        }
         let idx = NodeIdx::new(raw_idx, alloc.brand());
 
         // Use the graph's branded allocator for the SoA as well as the CSR buffers.

@@ -182,52 +182,60 @@ pub fn build_preview(
         };
     }
 
-    let Ok(text) = core::str::from_utf8(bytes) else {
-        let mut pairs = Vec::new();
-        pairs.push((
-            String::from_str("format"),
-            String::from_str("Non-UTF-8 binary"),
-        ));
-        return PreviewDoc {
-            sniff,
-            file_size: total_file_size,
-            body: PreviewBody::Summary { pairs },
-        };
+    let truncated = (bytes.len() as u64) < total_file_size;
+    let text = match core::str::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(error) if truncated && error.error_len().is_none() => {
+            // The reader may have stopped in the middle of a scalar.
+            core::str::from_utf8(&bytes[..error.valid_up_to()]).expect("validated UTF-8 prefix")
+        }
+        Err(_) => {
+            let mut pairs = Vec::new();
+            pairs.push((
+                String::from_str("format"),
+                String::from_str("Non-UTF-8 binary"),
+            ));
+            return PreviewDoc {
+                sniff,
+                file_size: total_file_size,
+                body: PreviewBody::Summary { pairs },
+            };
+        }
     };
 
-    let truncated = (bytes.len() as u64) < total_file_size;
-
-    // 2. Rendered Markdown (`README.md`, `AGENTS.md`, `*.md`) & standalone HTML (`*.html`, `*.htm`).
-    if sniff.label == "Markdown" {
-        let blocks = parse_markdown(text, limits.max_lines);
-        return PreviewDoc {
-            sniff,
-            file_size: total_file_size,
-            body: PreviewBody::Markdown { blocks, truncated },
+    // Probe one extra rendered block so the document reports omitted content.
+    if matches!(sniff.label, "Markdown" | "HTML") {
+        let probe = limits.max_lines.saturating_add(1);
+        let mut blocks = if sniff.label == "HTML" {
+            parse_html_document(text, ColorScheme::Dark, probe)
+        } else {
+            parse_markdown(text, probe)
         };
-    }
-    if sniff.label == "HTML" {
-        let blocks = parse_html_document(text, ColorScheme::Dark, limits.max_lines);
+        let more = blocks.len() > limits.max_lines;
+        if more {
+            blocks.pop().drop_with(alloc);
+        }
         return PreviewDoc {
             sniff,
             file_size: total_file_size,
-            body: PreviewBody::Markdown { blocks, truncated },
+            body: PreviewBody::Markdown { blocks, truncated: truncated || more },
         };
     }
 
     // 3. Lockfiles (`uv.lock`, `Cargo.lock`, `blaze.lock`) -> crisp package table!
-    if matches!(sniff.label, "Cargo lock" | "uv lock" | "Blaze lock")
-        && let Some(tbl) = preview_lockfile_packages(sniff.label, text, limits)
-    {
-        return PreviewDoc {
-            sniff,
-            file_size: total_file_size,
-            body: PreviewBody::Table(tbl),
-        };
+    if matches!(sniff.label, "Cargo lock" | "uv lock" | "Blaze lock") {
+        if let Some(tbl) = preview_lockfile_packages(sniff.label, text, limits) {
+            return PreviewDoc {
+                sniff,
+                file_size: total_file_size,
+                body: PreviewBody::Table(tbl),
+            };
+        }
     }
 
     // 4. CSV / TSV -> crisp tabular preview!
-    if matches!(sniff.label, "CSV" | "TSV") {
+    // A prefix can end inside the last field even when the row width matches.
+    if matches!(sniff.label, "CSV" | "TSV") && !truncated {
         let sep = if sniff.label == "TSV" { b'\t' } else { b',' };
         if let Some(tbl) = preview_delimited(sniff.label, text, sep, limits) {
             return PreviewDoc {
@@ -242,34 +250,34 @@ pub fn build_preview(
     if matches!(
         sniff.label,
         "Cargo manifest" | "Python proj" | "TOML" | "Clippy config" | "Rustfmt config"
-    ) && !truncated
-        && let Some(body) = preview_toml(sniff.label, text, limits)
-    {
-        return PreviewDoc { sniff, file_size: total_file_size, body };
+    ) && !truncated {
+        if let Some(body) = preview_toml(sniff.label, text, limits) {
+            return PreviewDoc { sniff, file_size: total_file_size, body };
+        }
     }
 
     // 6. JSON / `package.json` / `flake.lock` -> structured table or key-value view!
     if matches!(sniff.label, "JSON" | "Node manifest" | "TS config" | "Nix lock")
-        && !truncated
-        && let Some(body) = preview_json(sniff.label, text, limits)
-    {
-        return PreviewDoc { sniff, file_size: total_file_size, body };
+        && !truncated {
+        if let Some(body) = preview_json(sniff.label, text, limits) {
+            return PreviewDoc { sniff, file_size: total_file_size, body };
+        }
     }
 
     // 7. JSONL -> tabular rows if objects share keys!
-    if sniff.label == "JSONL"
-        && let Some(tbl) = preview_jsonl(text, limits)
-    {
-        return PreviewDoc {
-            sniff,
-            file_size: total_file_size,
-            body: PreviewBody::Table(tbl),
-        };
+    if sniff.label == "JSONL" && !truncated {
+        if let Some(tbl) = preview_jsonl(text, limits) {
+            return PreviewDoc {
+                sniff,
+                file_size: total_file_size,
+                body: PreviewBody::Table(tbl),
+            };
+        }
     }
 
     // 8. Syntax-highlighted code / config / text fallback!
     let lines = highlight_code(text, sniff.label, limits.max_lines);
-    let more_lines = text.lines().nth(limits.max_lines).is_some();
+    let more_lines = text.lines().nth(lines.len()).is_some();
     PreviewDoc {
         sniff,
         file_size: total_file_size,
@@ -288,6 +296,9 @@ fn preview_lockfile_packages(
     text: &str,
     limits: PreviewLimits,
 ) -> Option<PreviewTable> using alloc: Alloc<'_> {
+    if limits.max_cols == 0 {
+        return None;
+    }
     let mut rows: Vec<Vec<String>> = Vec::new();
     let mut in_pkg = false;
     let mut cur_name: Option<&str> = None;
@@ -303,10 +314,10 @@ fn preview_lockfile_packages(
             total += 1;
             if rows.len() < limits.max_rows {
                 let mut row = Vec::with_capacity(3);
-                row.push(String::from_str(n));
-                row.push(String::from_str(ver.unwrap_or("—")));
                 let src_short = short_source(src.unwrap_or("workspace"));
-                row.push(String::from_str(src_short));
+                for cell in [n, ver.unwrap_or("—"), src_short].iter().take(limits.max_cols) {
+                    row.push(display_cell(cell, limits.max_cell_chars));
+                }
                 rows.push(row);
             }
         }
@@ -359,9 +370,9 @@ fn preview_lockfile_packages(
     }
 
     let mut headers = Vec::with_capacity(3);
-    headers.push(String::from_str("package"));
-    headers.push(String::from_str("version"));
-    headers.push(String::from_str("source"));
+    for name in ["package", "version", "source"].iter().take(limits.max_cols) {
+        headers.push(String::from_str(name));
+    }
     let sub = formatted(|out| write!(out, "{total} packages"));
     Some(PreviewTable {
         title: String::from_str(label),
@@ -391,38 +402,99 @@ fn extract_toml_str_field<'b>(line: &'b str, key: &str) -> Option<&'b str> {
     Some(&rest[..end])
 }
 
+// Consume exactly one field. Only ASCII separators outside quotes end a field.
+// An invalid record sends the whole document to the source viewer.
+fn delimited_field(text: &str, sep: u8) -> Option<(&str, &str, bool, bool)> {
+    let quoted = text.starts_with('"');
+    let (cell, tail) = if quoted {
+        let inner = &text[1..];
+        let mut remaining = inner;
+        loop {
+            let (_, after) = remaining.split_once('"')?;
+            if let Some(next) = after.strip_prefix('"') {
+                remaining = next;
+            } else {
+                break (&inner[..inner.len() - after.len() - 1], after);
+            }
+        }
+    } else {
+        let end = text.bytes().position(|b| b == sep || matches!(b, b'\r' | b'\n' | b'"'))
+            .unwrap_or(text.len());
+        (text[..end].trim(), &text[end..])
+    };
+    if let Some(next) = tail.strip_prefix(sep as char) {
+        return Some((cell, next, false, quoted));
+    }
+    let next = if tail.is_empty() {
+        tail
+    } else {
+        tail.strip_prefix("\r\n").or_else(|| tail.strip_prefix('\n')).or_else(|| tail.strip_prefix('\r'))?
+    };
+    Some((cell, next, true, quoted))
+}
+
 fn preview_delimited(
     label: &str,
-    text: &str,
+    mut text: &str,
     sep: u8,
     limits: PreviewLimits,
 ) -> Option<PreviewTable> using alloc: Alloc<'_> {
-    let mut lines = text.lines().filter(|l| !l.trim().is_empty());
-    let first = lines.next()?;
-    let mut headers = Vec::new();
-    for col in first.split(sep as char).take(limits.max_cols) {
-        headers.push(String::from_str(col.trim().trim_matches('"')));
-    }
-    if headers.len() < 2 {
-        headers.drop_with_alloc_elems(alloc);
-        return None;
-    }
-    let ncols = headers.len();
-    let mut rows = Vec::new();
+    let mut headers = LinearGuard::new(Vec::<String>::new(), |v| v.drop_with_alloc_elems(alloc));
+    let mut rows = LinearGuard::new(Vec::<Vec<String>>::new(), |v| {
+        v.drop_with_fn(alloc, |row| row.drop_with_alloc_elems(alloc));
+    });
     let mut total = 0usize;
-    for line in lines {
-        total += 1;
-        if rows.len() < limits.max_rows {
-            let mut row = Vec::with_capacity(ncols);
-            for cell in line.split(sep as char).take(ncols) {
-                row.push(String::from_str(cell.trim().trim_matches('"')));
+    let mut width = 0usize;
+    while !text.is_empty() {
+        text = text.trim_start_matches(|c| c == '\r' || c == '\n');
+        if text.is_empty() {
+            break;
+        }
+        let mut row = LinearGuard::new(Vec::<String>::new(), |v| v.drop_with_alloc_elems(alloc));
+        let mut columns = 0usize;
+        loop {
+            let (cell, next, end_row, quoted) = delimited_field(text, sep)?;
+            if columns < limits.max_cols && (width == 0 || total < limits.max_rows) {
+                let mut value = String::new();
+                let mut chars = cell.chars();
+                for _ in 0..=limits.max_cell_chars {
+                    let Some(ch) = chars.next() else { break };
+                    value.push(ch);
+                    if quoted && ch == '"' {
+                        let _ = chars.next();
+                    }
+                }
+                clip_cell(&mut value, limits.max_cell_chars);
+                row.push(value);
             }
-            while row.len() < ncols {
-                row.push(String::new());
+            columns += 1;
+            text = next;
+            if end_row {
+                break;
             }
-            rows.push(row);
+        }
+        if width == 0 {
+            width = columns;
+            if row.len() < 2 {
+                return None;
+            }
+            blaze_own::swap_linear(&mut *headers, &mut *row);
+        } else {
+            if columns != width {
+                return None;
+            }
+            if total < limits.max_rows {
+                rows.push(LinearGuard::dismiss(row));
+            }
+            total += 1;
         }
     }
+    if width == 0 {
+        return None;
+    }
+    let headers = LinearGuard::dismiss(headers);
+    let rows = LinearGuard::dismiss(rows);
+    let ncols = headers.len();
     let sub = formatted(|out| write!(out, "{total} rows · {ncols} cols"));
     Some(PreviewTable {
         title: String::from_str(label),
@@ -466,7 +538,10 @@ fn preview_jsonl(
         let Ok(DataValue::Map(ref map)) =
             blaze_json::read_in(t.as_bytes(), blaze_json::Limits::SHIPPED, alloc)
         else {
-            continue;
+            // Preserve the complete source when a line isn't a JSON object.
+            headers.drop_with_alloc_elems(alloc);
+            rows.drop_with_fn(alloc, |row| row.drop_with_alloc_elems(alloc));
+            return None;
         };
         total += 1;
         if headers.is_empty() {
@@ -474,14 +549,17 @@ fn preview_jsonl(
                 headers.push(String::from_str(k));
             }
         }
-        if rows.len() < limits.max_rows && !headers.is_empty() {
+        if headers.is_empty() || map.len() < headers.len()
+            || !headers.iter().all(|h| map.contains_key(h.as_str())) {
+            headers.drop_with_alloc_elems(alloc);
+            rows.drop_with_fn(alloc, |row| row.drop_with_alloc_elems(alloc));
+            return None;
+        }
+        if rows.len() < limits.max_rows {
             let mut row = Vec::with_capacity(headers.len());
             for h in headers.iter() {
-                let cell = match map.get(h.as_str()) {
-                    Some(v) => format_compact_value(v, limits.max_cell_chars),
-                    None => String::from_str("—"),
-                };
-                row.push(cell);
+                let value = map.get(h.as_str()).expect("validated JSONL column");
+                row.push(format_compact_value(value, limits.max_cell_chars));
             }
             rows.push(row);
         }
@@ -509,10 +587,10 @@ fn preview_data_value(
     match val {
         DataValue::List(items) => {
             // Array of objects -> crisp tabular view!
-            let first_map = match items.first()? {
-                DataValue::Map(m) => m,
-                _ => return None,
-            };
+            let DataValue::Map(first_map) = items.first()? else { return None };
+            if !items.iter().all(|item| matches!(item, DataValue::Map(_))) {
+                return None;
+            }
             let mut headers = Vec::new();
             for (k, _) in first_map.iter().take(limits.max_cols) {
                 headers.push(String::from_str(k));
@@ -521,16 +599,18 @@ fn preview_data_value(
                 headers.drop_with_alloc_elems(alloc);
                 return None;
             }
-            let mut rows = Vec::new();
+            let mut rows: Vec<Vec<String>> = Vec::new();
             for item in items.iter().take(limits.max_rows) {
                 if let DataValue::Map(m) = item {
+                    if m.len() < headers.len() || !headers.iter().all(|h| m.contains_key(h.as_str())) {
+                        headers.drop_with_alloc_elems(alloc);
+                        rows.drop_with_fn(alloc, |row| row.drop_with_alloc_elems(alloc));
+                        return None;
+                    }
                     let mut row = Vec::with_capacity(headers.len());
                     for h in headers.iter() {
-                        let cell = match m.get(h.as_str()) {
-                            Some(v) => format_compact_value(v, limits.max_cell_chars),
-                            None => String::from_str("—"),
-                        };
-                        row.push(cell);
+                        let value = m.get(h.as_str()).expect("validated object column");
+                        row.push(format_compact_value(value, limits.max_cell_chars));
                     }
                     rows.push(row);
                 }
@@ -560,7 +640,7 @@ fn preview_data_value(
                         }
                     }
                     ("dependencies" | "dev-dependencies" | "nodes", DataValue::Map(deps))
-                        if table.is_none() =>
+                        if table.is_none() && limits.max_cols >= 2 =>
                     {
                         let mut headers = Vec::with_capacity(2);
                         headers.push(String::from_str(if k == "nodes" { "input" } else { "dependency" }));
@@ -568,7 +648,7 @@ fn preview_data_value(
                         let mut rows = Vec::new();
                         for (dk, dv) in deps.iter().take(limits.max_rows) {
                             let mut row = Vec::with_capacity(2);
-                            row.push(String::from_str(dk));
+                            row.push(display_cell(dk, limits.max_cell_chars));
                             row.push(format_compact_value(dv, limits.max_cell_chars));
                             rows.push(row);
                         }
@@ -582,7 +662,9 @@ fn preview_data_value(
                         };
                         replace_linear(&mut table, Some(next)).drop_with(alloc);
                     }
-                    _ => {
+                    (_, DataValue::Null | DataValue::Bool(_) | DataValue::Int(_)
+                        | DataValue::Float(_) | DataValue::Text(_) | DataValue::Bytes(_)
+                        | DataValue::List(_) | DataValue::Map(_)) => {
                         if pairs.len() < 16 {
                             pairs.push((
                                 String::from_str(k),
@@ -605,7 +687,8 @@ fn preview_data_value(
                 table,
             }))
         }
-        _ => None,
+        DataValue::Null | DataValue::Bool(_) | DataValue::Int(_)
+        | DataValue::Float(_) | DataValue::Text(_) | DataValue::Bytes(_) => None,
     }
 }
 
@@ -613,16 +696,16 @@ fn format_compact_value(val: &DataValue<Alloc<'_>>, max_chars: usize) -> String 
     let mut s = match val {
         DataValue::Null => String::from_str("null"),
         DataValue::Bool(b) => String::from_str(if *b { "true" } else { "false" }),
-        DataValue::Int(n) => formatted(|out| write!(out, "{}", n.as_i64().unwrap_or(0))),
+        DataValue::Int(n) => formatted(|out| write!(out, "{n}")),
         DataValue::Float(f) => formatted(|out| write!(out, "{f}")),
-        DataValue::Text(t) => String::from_str(t.as_str()),
+        DataValue::Text(t) => return display_cell(t.as_str(), max_chars),
         DataValue::Bytes(b) => formatted(|out| write!(out, "<{} bytes>", b.len())),
         DataValue::List(xs) => formatted(|out| write!(out, "[{} items]", xs.len())),
         DataValue::Map(m) => {
             if let Some(DataValue::Text(p)) = m.get("path") {
                 formatted(|out| write!(out, "path: {}", p.as_str()))
             } else if let Some(DataValue::Text(v)) = m.get("version") {
-                String::from_str(v.as_str())
+                return display_cell(v.as_str(), max_chars);
             } else if let Some(DataValue::Bool(true)) = m.get("workspace") {
                 String::from_str("workspace")
             } else {
@@ -630,12 +713,32 @@ fn format_compact_value(val: &DataValue<Alloc<'_>>, max_chars: usize) -> String 
             }
         }
     };
-    if s.chars().count() > max_chars {
+    clip_cell(&mut s, max_chars);
+    s
+}
+
+fn display_cell(text: &str, max_chars: usize) -> String using alloc: Alloc<'_> {
+    if max_chars == 0 {
+        return String::new();
+    }
+    if let Some((end, _)) = text.char_indices().nth(max_chars - 1) {
+        if text[end..].chars().nth(1).is_some() {
+            let mut s = String::from_str(&text[..end]);
+            s.push('…');
+            return s;
+        }
+    }
+    String::from_str(text)
+}
+
+fn clip_cell(s: &mut String, max_chars: usize) using alloc: Alloc<'_> {
+    if max_chars == 0 {
+        s.truncate(0);
+    } else if s.char_indices().nth(max_chars).is_some() {
         let end = s.char_indices().nth(max_chars.saturating_sub(1)).map_or(0, |(i, _)| i);
         s.truncate(end);
         s.push('…');
     }
-    s
 }
 
 #[cfg(test)]

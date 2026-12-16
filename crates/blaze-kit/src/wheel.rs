@@ -61,7 +61,7 @@ const NONE: u32 = u32::MAX;
 
 /// A timer in the wheel, to cancel it: an entry and the generation it had when made, so a
 /// handle to a timer that fired or was cancelled names nothing even after its entry is reused
-/// (until that one entry is reused 2^32 times, when the generation wraps).
+/// in this wheel. An entry with no generation left retires permanently.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Timer {
     index: u32,
@@ -134,20 +134,23 @@ impl<T, A: Allocator> TimerWheel<T, A> {
         blaze_int::idx(level) * SLOTS + slot.truncate_to::<usize>()
     }
 
-    /// Puts entry `at` at the head of `list`.
+    /// Append in FIFO order, including during cascades. The head's prev stores the tail.
     #[inline]
     fn link(&mut self, at: u32, list: usize) {
         let head = self.heads[list];
-        {
-            let entry = &mut self.entries[blaze_int::idx(at)];
-            entry.prev = NONE;
-            entry.next = head;
-            entry.list = list.truncate_to::<u32>();
-        }
-        if head != NONE {
+        let prev = if head == NONE {
+            self.heads[list] = at;
+            at
+        } else {
+            let tail = self.entries[blaze_int::idx(head)].prev;
+            self.entries[blaze_int::idx(tail)].next = at;
             self.entries[blaze_int::idx(head)].prev = at;
-        }
-        self.heads[list] = at;
+            tail
+        };
+        let entry = &mut self.entries[blaze_int::idx(at)];
+        entry.prev = prev;
+        entry.next = NONE;
+        entry.list = list.truncate_to::<u32>();
         if list < DUE {
             self.occupied[list / SLOTS] |= 1 << (list % SLOTS);
         }
@@ -160,13 +163,17 @@ impl<T, A: Allocator> TimerWheel<T, A> {
             let entry = &self.entries[blaze_int::idx(at)];
             (entry.prev, entry.next, blaze_int::idx(entry.list))
         };
-        if prev == NONE {
+        let head = self.heads[list];
+        if at == head {
             self.heads[list] = next;
             if next == NONE && list < DUE {
                 self.occupied[list / SLOTS] &= !(1 << (list % SLOTS));
             }
         } else {
             self.entries[blaze_int::idx(prev)].next = next;
+            if next == NONE {
+                self.entries[blaze_int::idx(head)].prev = prev;
+            }
         }
         if next != NONE {
             self.entries[blaze_int::idx(next)].prev = prev;
@@ -187,7 +194,7 @@ impl<T, A: Allocator> TimerWheel<T, A> {
             let len = self.entries.len();
             let raw = match len.narrow::<u32>() {
                 Ok(raw) if raw < MOST => raw,
-                _ => return Err(Refused { value, why: overflow(type_name::<Self>(), len, 1) }),
+                Ok(_) | Err(_) => return Err(Refused { value, why: overflow(type_name::<Self>(), len, 1) }),
             };
             let entry = Entry { deadline, prev: NONE, next: NONE, generation: 0, list: 0, value: Some(value) };
             if let Err(refused) = self.entries.try_push(entry) {
@@ -217,9 +224,11 @@ impl<T, A: Allocator> TimerWheel<T, A> {
     fn release(&mut self, at: u32) -> T {
         let free = self.free;
         let entry = &mut self.entries[blaze_int::idx(at)];
-        entry.generation = entry.generation.wrapping_add(1);
-        entry.next = free;
-        self.free = at;
+        if let Some(next_generation) = entry.generation.checked_add(1) {
+            entry.generation = next_generation;
+            entry.next = free;
+            self.free = at;
+        }
         self.len -= 1;
         match entry.value.take() {
             Some(value) => value,
@@ -319,17 +328,13 @@ impl<T, A: Allocator> TimerWheel<T, A> {
     /// Drops every timer, the room kept; their handles name nothing after (the entries stay,
     /// free, with their generations raised).
     pub fn clear(&mut self) {
-        self.heads = [NONE; DUE + 1];
-        self.occupied = [0; LEVELS];
-        self.free = NONE;
-        self.len = 0;
-        for (at, entry) in self.entries.iter_mut().enumerate().rev() {
-            if entry.value.take().is_some() {
-                entry.generation = entry.generation.wrapping_add(1);
+        // Complete each transition before dropping T, even if its destructor unwinds.
+        for list in 0..=DUE {
+            while self.heads[list] != NONE {
+                let at = self.heads[list];
+                self.unlink(at);
+                drop(self.release(at));
             }
-            entry.next = self.free;
-            // Entries number below `MOST`.
-            self.free = at.truncate_to::<u32>();
         }
     }
 }

@@ -1,0 +1,27 @@
+{
+  "crate": "blaze-sfi-verify",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3885,
+  "fixed": [
+    {
+      "pr": 3839,
+      "lane": "prior",
+      "severity": "P0",
+      "summary": "Confine SP frames, bound hostcall slots, and totalize Lean memTrace",
+      "mechanism": "Confined stack-pointer frames within SFI slice bounds, bounded hostcall slots, and totalized Lean BinaryVerifier memTrace semantics.",
+      "files": [
+        "crates/blaze-sfi-verify/src/lib.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Minimal zero-TCB AArch64 SFI verifier; bit-for-bit verified against ARMv8-A ISA and BinaryVerifier.lean in H22 (#3885)."
+  },
+  "conclusions": [
+    "Full bit-by-bit ARMv8-A ISA and Lean-4 BinaryVerifier.lean conformance audit in H22 (#3885) found zero remaining P0/P1 defects."
+  ]
+}

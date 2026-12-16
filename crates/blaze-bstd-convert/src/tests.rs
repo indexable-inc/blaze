@@ -6,7 +6,7 @@ use crate::{
     Decisions, WorkspaceSnapshot, analyze_workspace, build_questions, compile_file_functions,
     compile_struct_sm, convert_workspace, generate_comptime_scaffold,
     questions::AllocStrategy,
-    rewrite::{rewrite_manifest, rewrite_rust_source},
+    rewrite::{SpanEdit, apply_span_edits, rewrite_manifest, rewrite_rust_source},
 };
 
 /// A test's root allocator (D102): the process heap's handle, through `blaze_own::testing`.
@@ -221,6 +221,51 @@ pub fn derive_component(input: TokenStream) -> TokenStream {
 }
 
 #[test]
+fn conflicting_or_invalid_spans_leave_the_entire_source_unchanged() {
+    let src = "éabcd";
+    let valid = SpanEdit { start: 2, end: 5, replacement: "X".to_owned() };
+    for (start, end) in [(0, 1), (1, 2), (3, 6), (3, 4), (4, 4), (6, 5), (5, usize::MAX)] {
+        let bad = SpanEdit { start, end, replacement: "Y".to_owned() };
+        assert_eq!(apply_span_edits(src, vec![valid.clone(), bad]), src, "{start}..{end}");
+    }
+}
+
+#[test]
+fn colocated_inserts_preserve_input_order() {
+    let edits = vec![
+        SpanEdit { start: 2, end: 2, replacement: "first".to_owned() },
+        SpanEdit { start: 0, end: 2, replacement: "λ".to_owned() },
+        SpanEdit { start: 2, end: 2, replacement: "second".to_owned() },
+    ];
+    assert_eq!(apply_span_edits("é!", edits), "λfirstsecond!");
+}
+
+#[test]
+fn manifest_insert_uses_the_real_table_and_preserves_multiline_text() {
+    let package = r#"[package]
+name = "sample"
+description = """
+[dependencies]
+sample = "unchanged"
+[example]
+"""
+# [dependencies]
+"#;
+    let bin = "[[bin]]\nname = \"demo\"\n";
+    let src = format!("{package}[dependencies] # keep this comment\nrsa = \"1\"\n{bin}");
+    let out = rewrite_manifest(&src, &[], &[], true, None, &[], &[], None, heap());
+    assert!(out.starts_with(package), "{out}");
+    assert!(out.contains("# keep this comment"), "{out}");
+    assert!(out.ends_with(bin), "{out}");
+    let added = blaze_toml::Document::with_parsed(&out, blaze_toml::Limits::CARGO, heap(), |doc| {
+        doc.root().get("dependencies").is_some_and(|deps| {
+            deps.get("bstd").is_some() && deps.get("rsa").is_some()
+        })
+    }).expect("rewritten manifest parses");
+    assert!(added, "{out}");
+}
+
+#[test]
 fn rewrites_manifest_and_rust_paths_cleanly() {
     let manifest = r#"[package]
 name = "sample"
@@ -279,20 +324,21 @@ fn f(alloc: bstd::mem::Alloc<'_>) {
 }
 
 fn compile_and_run_generated(tag: &str, harness: &str) {
-    let tmp_dir = std::env::temp_dir().join(format!("blaze_bstd_convert_{tag}_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp_dir);
+    // A reused PID can point at a directory this invocation does not own.
+    let root = std::env::temp_dir();
+    let pid = std::process::id();
+    let mut suffix = 0_u64;
+    let tmp_dir = loop {
+        let path = root.join(format!("blaze_bstd_convert_{tag}_{pid}_{suffix}"));
+        match std::fs::create_dir(&path) {
+            Ok(()) => break path,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => suffix += 1,
+            Err(error) => panic!("create harness directory {}: {error}", path.display()),
+        }
+    };
     let project_dir = tmp_dir.join("project");
     let src_dir = project_dir.join("src");
-    let home_dir = tmp_dir.join("home");
     std::fs::create_dir_all(&src_dir).expect("mkdir project");
-    std::fs::create_dir_all(home_dir.join(".blaze")).expect("mkdir home/.blaze");
-    if let Some(real_home) = std::env::var_os("HOME") {
-        let real_tc = std::path::PathBuf::from(real_home).join(".blaze").join("toolchain");
-        if real_tc.exists() {
-            #[cfg(unix)]
-            let _ = std::os::unix::fs::symlink(&real_tc, home_dir.join(".blaze").join("toolchain"));
-        }
-    }
     std::fs::write(
         project_dir.join("Cargo.toml"),
         format!("[workspace]\n[package]\nname = \"{tag}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
@@ -309,11 +355,9 @@ fn compile_and_run_generated(tag: &str, harness: &str) {
     let run = std::process::Command::new(&blaze)
         .arg("run")
         .current_dir(&project_dir)
-        .env("HOME", &home_dir)
-        .env("CARGO_HOME", home_dir.join(".cargo"))
         .output()
         .expect("run blaze");
-    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::remove_dir_all(&tmp_dir).expect("remove harness directory");
     assert!(
         run.status.success(),
         "generated sans-IO state machine failed under blaze!\nstdout:\n{}\nstderr:\n{}\n---\nsource:\n{harness}",
@@ -480,7 +524,7 @@ pub fn count_lines(paths: Vec<String>) -> Result<usize, String> {
 }
 
 #[test]
-fn c_and_cpp_interop_recommends_blaze_c_import_and_strips_build_deps() {
+fn c_and_cpp_interop_preserves_dependencies_of_live_build_scripts() {
     let mut files = BTreeMap::new();
     // 1. A C FFI crate using `bindgen` + `cc` in `build.rs`.
     files.insert(
@@ -579,6 +623,9 @@ mod ffi {
     let decisions = Decisions::from_recommended(&questions);
     let converted = convert_workspace(&snap, &analysis, &decisions, None, heap());
     assert_eq!(converted.total_c_interop_scaffolds, 2);
+    for path in ["crates/zstd-wrapper/build.rs", "crates/rocks-cpp/build.rs"] {
+        assert_eq!(converted.files[path], snap.files[path]);
+    }
 
     // Check C migration scaffold & Cargo.toml.
     let c_mig = converted
@@ -594,8 +641,8 @@ mod ffi {
     assert!(c_parse.errors().is_empty(), "C scaffold parse errors: {:?}\n{c_mig}", c_parse.errors());
 
     let c_toml = converted.files.get("crates/zstd-wrapper/Cargo.toml").unwrap();
-    assert!(!c_toml.contains("bindgen ="), "bindgen stripped:\n{c_toml}");
-    assert!(!c_toml.contains("cc ="), "cc stripped:\n{c_toml}");
+    assert!(c_toml.contains("bindgen ="), "bindgen needed by build.rs:\n{c_toml}");
+    assert!(c_toml.contains("cc ="), "cc needed by build.rs:\n{c_toml}");
     assert!(c_toml.contains("[package.metadata.blaze.c]"), "blaze.c table added:\n{c_toml}");
     assert!(c_toml.contains("sources = [\"vendor/zstd/zstd.c\"]"), "sources added:\n{c_toml}");
     assert!(
@@ -615,7 +662,7 @@ mod ffi {
     assert!(cpp_parse.errors().is_empty(), "C++ scaffold parse errors: {:?}\n{cpp_mig}", cpp_parse.errors());
 
     let cpp_toml = converted.files.get("crates/rocks-cpp/Cargo.toml").unwrap();
-    assert!(!cpp_toml.contains("cxx-build ="), "cxx-build stripped:\n{cpp_toml}");
+    assert!(cpp_toml.contains("cxx-build ="), "cxx-build needed by build.rs:\n{cpp_toml}");
     assert!(cpp_toml.contains("[package.metadata.blaze.c]"), "blaze.c table added:\n{cpp_toml}");
     assert!(cpp_toml.contains("std = \"c++20\""), "std = c++20 in toml:\n{cpp_toml}");
     assert!(
@@ -910,4 +957,131 @@ edition = "2024"
     assert!(nt_rs.contains("opaque pub struct SessionId(u64);"), "u64 session_id -> opaque newtype:\n{nt_rs}");
     let p = SourceFile::parse(nt_rs, Edition::CURRENT);
     assert!(p.errors().is_empty(), "newtypes.rs parse errors: {:?}\n{nt_rs}", p.errors());
+}
+
+#[test]
+fn conversion_respects_existing_modules_and_unresolved_dependencies() {
+    let mut snap = WorkspaceSnapshot::default();
+    snap.files.insert("Cargo.toml".to_owned(), r#"[package]
+name = "demo"
+[dependencies]
+renamed = { package = "bytes", version = "1" }
+serde_json = { version = "1", optional = true }
+blake3 = "1"
+[features]
+json = ["dep:serde_json"]
+"#.to_owned());
+    snap.files.insert("src/lib.rs".to_owned(), r#"
+pub struct Connection {
+    socket: std::net::TcpStream,
+    joined: bool,
+}
+macro_rules! hash { () => { blake3::hash(b"data") } }
+"#.to_owned());
+    let existing = "src/sans_io_machines.rs";
+    snap.files.insert(existing.to_owned(), "// handwritten\n".to_owned());
+    let analysis = analyze_workspace(&snap, heap());
+    let decisions = Decisions::from_recommended(&build_questions(&analysis));
+    let result = convert_workspace(&snap, &analysis, &decisions, None, heap());
+    assert_eq!(result.files[existing], snap.files[existing]);
+    assert_eq!(result.total_refactored_structs, 0);
+    assert_eq!(result.total_external_edges_after, 3);
+    for entry in ["renamed =", "serde_json =", "blake3 ="] {
+        assert!(result.files["Cargo.toml"].contains(entry));
+    }
+}
+
+#[test]
+fn manifest_features_and_paths_round_trip_without_reinterpreting_text() {
+    let src = "[dependencies.bstd]\nworkspace = true\nfeatures = [\"old\"] # keep\n[dependencies]\n";
+    let out = rewrite_manifest(src, &[], &[], true, None, &["new".to_owned()], &["extra".to_owned()], None, heap());
+    assert!(out.contains("features = [\"new\", \"old\"] # keep"), "{out}");
+    assert!(out.contains("[dependencies]\nextra ="), "{out}");
+
+    let path = "C:\\source\\\"quoted\"\n[package]";
+    let out = rewrite_manifest("[dependencies]", &[], &[], true, Some(path), &[], &[], None, heap());
+    let decoded = blaze_toml::Document::with_parsed(&out, blaze_toml::Limits::CARGO, heap(), |doc| {
+        doc.root().get("dependencies")?.get("bstd")?.get("path")?.as_str().map(str::to_owned)
+    }).expect("escaped manifest");
+    assert_eq!(decoded.as_deref(), Some(path));
+}
+
+#[test]
+fn decision_schema_errors_cannot_trigger_recommended_edits() {
+    for input in [r#"{"answers":[]}"#, r#"{"version":2,"answers":{}}"#, r#"{"answers":{"dep:x":false}}"#] {
+        assert!(Decisions::from_json(input, heap()).is_err(), "{input}");
+    }
+}
+
+#[test]
+fn long_effect_chain_and_nested_manifest_boundary() {
+    let mut snap = WorkspaceSnapshot::default();
+    snap.files.insert("Cargo.toml".to_owned(), "[package]\nname = 'demo'\n".to_owned());
+    snap.files.insert("nested/Cargo.toml".to_owned(), "[workspace]\n".to_owned());
+    snap.files.insert("nested/src/lib.rs".to_owned(), "fn unrelated() {}".to_owned());
+    let mut src = String::new();
+    for n in 0..90 {
+        src.push_str(&format!("fn f{n}() {{ f{}(); }}\n", n + 1));
+    }
+    src.push_str("fn f90() { let _ = std::fs::read_to_string(\"é\"); }");
+    snap.files.insert("src/lib.rs".to_owned(), src);
+    let analysis = analyze_workspace(&snap, heap());
+    assert_eq!(analysis.total_rs_files, 1);
+    let entry = analysis.crates[0].functions.iter().find(|f| f.name == "f0").unwrap();
+    assert!(entry.transitive_effects.contains(&crate::catalog::EffectKind::ReadFileString));
+}
+
+#[test]
+fn return_type_edits_ignore_foreign_paths_and_const_token_trees() {
+    use crate::rewrite::rewrite_return_type_with_alloc;
+    assert_eq!(rewrite_return_type_with_alloc("other::Vec<u8>", "'a"), None);
+    let input = "(Vec<u8,>, Wrap<{ f(1, 2) }>, items!(String, Vec<u8>))";
+    let output = rewrite_return_type_with_alloc(input, "'a").expect("standard Vec");
+    assert!(output.contains("bstd::vec::Vec<u8, bstd::mem::Alloc<'a>>"), "{output}");
+    assert!(output.ends_with("Wrap<{ f(1, 2) }>, items!(String, Vec<u8>))"), "{output}");
+}
+
+#[test]
+fn only_rust_paths_are_rewritten() {
+    let input = r####"// std::mem::swap
+const TEXT: &str = r###"std::mem::swap "Vec::new()" "###;
+macro_rules! example { () => { std::mem::swap(a, b) } }
+fn sample() { other::vec![1]; std::mem::drop(0); }
+"####;
+    let (output, _, _) = rewrite_rust_source(input, &[], AllocStrategy::ExplicitAllocHandle);
+    assert_eq!(output, input.replace("std::mem::drop", "core::mem::drop"));
+}
+
+#[test]
+fn comments_and_strings_are_not_crate_attributes() {
+    let src = "//! #![no_std]\n#![doc = \"extern crate alloc;\"]\n/// attached\npub struct Item;";
+    let output = crate::rewrite::insert_no_std_header(src, true);
+    assert!(output.contains("#![cfg_attr(not(test), no_std)]\nextern crate alloc;\n/// attached"), "{output}");
+    assert_eq!(crate::rewrite::insert_no_std_header(&output, true), output);
+}
+
+#[test]
+fn custom_container_and_local_rng_do_not_authorize_capability_edits() {
+    let src = "struct Vec<T>(T); struct Data { field: Vec<u8> } fn f(custom: Custom) { let rng = 1; consume(rng); custom.to_vec(); }";
+    let (rewritten, count, _) = rewrite_rust_source(src, &[], AllocStrategy::ExplicitAllocHandle);
+    assert_eq!(count, 0);
+    assert_eq!(rewritten, src);
+    let mut out = String::new();
+    let stats = crate::rewrite::rewrite_struct_alloc_fields_into(src, &mut out);
+    assert_eq!(stats.structs_changed, 0);
+    assert_eq!(out, src);
+}
+
+#[test]
+fn an_unsupported_policy_never_selects_a_different_hasher() {
+    let mut decisions = Decisions::default();
+    decisions.answers.insert("map:hasher".to_owned(), "sip_key".to_owned());
+    assert!(decisions.validate_conversion().is_err());
+    let mut snapshot = WorkspaceSnapshot::default();
+    snapshot.files.insert("Cargo.toml".to_owned(), "[package]\nname='demo'\n".to_owned());
+    snapshot.files.insert("src/lib.rs".to_owned(), "fn f() { let _ = HashMap::new(); }".to_owned());
+    let analysis = analyze_workspace(&snapshot, heap());
+    let result = convert_workspace(&snapshot, &analysis, &decisions, None, heap());
+    assert_eq!(result.files, snapshot.files);
+    assert!(result.crate_summaries.is_empty());
 }

@@ -740,3 +740,48 @@ fn binding_deduplicates_before_replacement_and_snapshot_failure() {
         error.drop_with(alloc);
     }
 }
+
+#[test]
+fn framing_conflicts_and_opaque_ids() {
+    let alloc = test_alloc();
+    with alloc = alloc {
+        let mut reg = TermRegistry::new_in(alloc);
+        let frame = encode_osc_7770_json("\"\u{9c}🔥\x07\x1b\"");
+        assert_eq!(frame.as_str(), "\x1b]7770;\"\\u009c\\ud83d\\udd25\\u0007\\u001b\"\x1b\\");
+        frame.free();
+        let out = reg.apply_osc_7770(
+            b"op=entity.bind;kind=file;id=01:2;name=a;display_name=b", TEST_META, alloc,
+        );
+        assert!(!out.mutated);
+        out.drop_with(alloc);
+        reg.bind_entity(EntityMeta::new(EntityId::new(EntityKind::File, "01:2"))).unwrap();
+        let snap = reg.encode_snapshot(alloc);
+        let restored = TermRegistry::decode_snapshot(snap.as_bytes(), alloc).unwrap();
+        assert_eq!(reg, restored);
+        snap.free();
+
+        let bad = br#"{"version":1,"revision":0,"symbols":[],"entities":[{"kind":"host","id":"h","revision":1}]}"#;
+        let error = TermRegistry::decode_snapshot(bad, alloc).unwrap_err();
+        assert_eq!(error.code(), "invalid_field");
+        error.drop_with(alloc);
+    }
+}
+
+#[test]
+fn aggregate_snapshot_limit_is_atomic() {
+    let alloc = test_alloc();
+    with alloc = alloc {
+        let mut reg = TermRegistry::new_in(alloc);
+        let mut half = String::with_capacity(MAX_MESSAGE_BYTES / 2);
+        for _ in 0..MAX_MESSAGE_BYTES / 2 {
+            half.push('a');
+        }
+        reg.register_symbol("a", None, 1, SymbolSource::Text { text: String::from_str(half.as_str()) }).unwrap();
+        let err = reg.register_symbol("b", None, 1, SymbolSource::Text { text: String::from_str(half.as_str()) }).unwrap_err();
+        assert_eq!(err.code(), "too_large");
+        err.drop_with(alloc);
+        assert_eq!(reg.revision(), 1);
+        assert!(reg.unregister_symbol("a"));
+        reg.register_symbol("b", None, 1, SymbolSource::Text { text: half }).unwrap();
+    }
+}

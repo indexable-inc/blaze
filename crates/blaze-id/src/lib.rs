@@ -172,7 +172,7 @@ unsafe impl<
 ///
 /// It has rustc's `DefPathHash` shape: bytes 0..8 are the first 8 of its crate's key
 /// ([`ItemKey::crate_prefix`]), the top bit of byte 8 says whether it is of something inside a
-/// body ([`ItemKey::is_inner`]), and the other 247 bits are the hash.
+/// body ([`ItemKey::is_inner`]), and the other 191 bits are the item hash.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
 #[repr(transparent)]
 pub struct ItemKey(pub ContentId);

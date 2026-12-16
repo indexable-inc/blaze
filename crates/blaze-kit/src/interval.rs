@@ -31,7 +31,7 @@ use core::{marker::PhantomData, ops::Range};
 use blaze_own::AllocFailure;
 
 use crate::{
-    error::fail,
+    error::{fail, overflow},
     id::Id,
     inline_vec::InlineVec,
     plant::{self, Plant},
@@ -86,10 +86,14 @@ impl<I: Id, A: Allocator> IntervalSet<I, A> {
         self.runs.get(at).is_some_and(|r| r.start <= start && end <= r.end)
     }
 
-    /// Adds `id`; whether it was new.
+    /// Adds `id`; whether it was new. Refuse a singleton whose exclusive end
+    /// cannot be represented by the public `Range<I>` iterator.
     pub fn try_insert(&mut self, id: I) -> Result<bool, AllocFailure> {
         let x = id.to_u32();
-        self.try_insert_raw(x, x + 1)
+        match x.checked_add(1) {
+            Some(end) if end != u32::MAX || I::RANGE_END_MAX => self.try_insert_raw(x, end),
+            Some(_) | None => Err(overflow("blaze_kit::IntervalSet endpoint", blaze_int::idx(x), 1)),
+        }
     }
 
     /// Adds every id of `range`; whether any was new. Refused with nothing changed.
@@ -140,7 +144,10 @@ impl<I: Id, A: Allocator> IntervalSet<I, A> {
     /// Takes `id` out; whether it was in.
     pub fn try_remove(&mut self, id: I) -> Result<bool, AllocFailure> {
         let x = id.to_u32();
-        self.try_remove_raw(x, x + 1)
+        match x.checked_add(1) {
+            Some(end) => self.try_remove_raw(x, end),
+            None => Ok(false),
+        }
     }
 
     /// Takes every id of `range` out; whether any was in. Cutting a range in two may need room
@@ -188,14 +195,48 @@ impl<I: Id, A: Allocator> IntervalSet<I, A> {
         Ok(true)
     }
 
-    /// Adds every id of `other`; whether any was new. Refused part way, it holds a subset of
-    /// the union that includes what it held.
+    /// Adds every id of `other` in time linear in the two run counts.
+    /// Returns whether any was new. A refusal leaves the set unchanged.
     pub fn try_union<B: Allocator>(&mut self, other: &IntervalSet<I, B>) -> Result<bool, AllocFailure> {
-        let mut grew = false;
-        for run in other.runs.iter() {
-            grew |= self.try_insert_raw(run.start, run.end)?;
+        if other.runs.is_empty() {
+            return Ok(false);
         }
-        Ok(grew)
+        if other.runs.len() == 1 {
+            let run = other.runs[0];
+            return self.try_insert_raw(run.start, run.end);
+        }
+        if self.runs.last().is_none_or(|tail| tail.end < other.runs[0].start) {
+            self.runs.try_extend_from_slice(other.runs.as_slice())?;
+            return Ok(true);
+        }
+        let old_count = self.count();
+        let mut left = other.runs.len();
+        self.runs.try_extend_from_slice(other.runs.as_slice())?;
+        // Put the original runs after a gap as large as the right input. Each
+        // output consumes at least one input, so it never overwrites unread runs.
+        self.runs.as_mut_slice().rotate_right(left);
+        let mut right = 0;
+        let mut written = 0;
+        while left < self.runs.len() || right < other.runs.len() {
+            let run = if right == other.runs.len()
+                || (left < self.runs.len() && self.runs[left].start <= other.runs[right].start)
+            {
+                left += 1;
+                self.runs[left - 1]
+            } else {
+                right += 1;
+                other.runs[right - 1]
+            };
+            if written > 0 && self.runs[written - 1].end >= run.start {
+                let last = &mut self.runs[written - 1];
+                last.end = last.end.max(run.end);
+            } else {
+                self.runs[written] = run;
+                written += 1;
+            }
+        }
+        self.runs.truncate(written);
+        Ok(self.count() != old_count)
     }
 
     /// Empties the set, keeping its room.

@@ -53,7 +53,9 @@ fn previews_markdown_as_rendered_blocks_with_inline_formatting() {
     assert!(blocks.iter().any(|b| matches!(b, MdBlock::CodeFence { .. })));
     let para = blocks.iter().find_map(|b| match b {
         MdBlock::Paragraph { spans, .. } => Some(spans),
-        _ => None,
+        MdBlock::Heading { .. } | MdBlock::Image { .. } | MdBlock::Bullet { .. }
+        | MdBlock::Quote { .. } | MdBlock::Alert { .. } | MdBlock::CodeFence { .. }
+        | MdBlock::Table(_) | MdBlock::Details { .. } | MdBlock::Rule | MdBlock::Blank => None,
     }).expect("paragraph");
     assert!(para.iter().any(|s| s.style == MdStyle::Bold && s.text.as_str() == "incremental"));
     assert!(para.iter().any(|s| s.style == MdStyle::Code && s.text.as_str() == "zero"));
@@ -220,4 +222,26 @@ fn sim_preview_never_panics_on_arbitrary_inputs() {
         drop(preview(name, &buf));
         Ok::<(), std::string::String>(())
     });
+}
+
+#[test]
+fn table_previews_preserve_record_boundaries_and_integers() {
+    let csv = preview("rows.csv", b"name,note\r\n\"a,b\",\"one\n\"\"two\"\"\"\r\n");
+    let PreviewBody::Table(table) = &csv.body else { panic!("expected CSV table") };
+    assert_eq!(table.total_rows, 1);
+    assert_eq!(table.rows[0][0].as_str(), "a,b");
+    assert_eq!(table.rows[0][1].as_str(), "one\n\"two\"");
+
+    let json = preview("rows.json", br#"[{"id":18446744073709551615}]"#);
+    let PreviewBody::Table(table) = &json.body else { panic!("expected JSON table") };
+    assert_eq!(table.rows[0][0].as_str(), "18446744073709551615");
+
+    for (name, input) in [
+        ("rows.json", "[{\"id\":1},false]"),
+        ("rows.jsonl", "{\"id\":1}\ninvalid\n{\"id\":2}"),
+        ("rows.csv", "a,b\n1,\"unfinished"),
+    ] {
+        let doc = preview(name, input.as_bytes());
+        assert!(matches!(&doc.body, PreviewBody::Code { .. }));
+    }
 }

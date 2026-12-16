@@ -142,6 +142,21 @@ fn union_find_matches_a_parent_array() {
 }
 
 #[test]
+fn equal_depth_does_not_authorize_rollback_of_another_table() {
+    let alloc = counted();
+    let mut first = UnionFind::<Var, u64, _>::new_in(&alloc);
+    let mut second = UnionFind::<Var, u64, _>::new_in(&alloc);
+    let foreign = first.snapshot();
+    let local = second.snapshot();
+    let key = second.new_key(42);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| second.rollback_to(foreign)));
+    assert!(result.is_err());
+    assert_eq!(*second.value_of(key), 42);
+    second.rollback_to(local);
+    assert!(second.is_empty());
+}
+
+#[test]
 fn the_oracle_catches_halving_left_out_of_the_log() {
     blaze_sim::control(Config::cases(600), Plant::Clean, Plant::HalvingUnlogged, "differs from the model", |tape, p| {
         planted(p, tape, case)

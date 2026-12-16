@@ -1,5 +1,6 @@
 //! Regular expressions for the scripts and tools: a Pike VM over a parsed pattern, linear in
-//! the text, with the subset of the `regex` crate's interface the tree uses (`Regex`,
+//! the text per search (iteration can revisit suffixes), with the subset of the `regex`
+//! crate's interface the tree uses (`Regex`,
 //! `Captures`, `Match`, `escape`, `replace_all` with `$1`, `$name`, `${name}` and `$$`).
 //!
 //! Syntax: literals and escapes (`\n \t \r \f \v \a`, `\xHH`, `\x{H..}`, any escaped ASCII
@@ -29,6 +30,7 @@
 
 use std::{
     borrow::Cow,
+    collections::BTreeMap,
     fmt,
     ops::{Index, Range},
     sync::Arc,
@@ -39,6 +41,10 @@ mod tests;
 
 /// The instructions [`Regex::new`] allows a program.
 pub const DEFAULT_LIMIT: usize = 1 << 16;
+
+// Two banks of up to 2^21 slots each (64 MiB total at 16 bytes per slot).
+// Use the same acceptance boundary on every host.
+const MAX_BANK_SLOTS: usize = 1 << 21;
 
 /// The deepest nesting of groups and repetitions a pattern may have.
 pub const MAX_NEST: u32 = 250;
@@ -116,7 +122,7 @@ impl fmt::Display for ErrorKind {
             ErrorKind::DuplicateName(name) => write!(f, "two groups are named `{name}`"),
             ErrorKind::UnicodeClass => f.write_str("Unicode classes (`\\p`, `\\P`) are not supported"),
             ErrorKind::TooDeep => write!(f, "groups and repetitions nest deeper than {MAX_NEST}"),
-            ErrorKind::TooBig { limit } => write!(f, "the compiled pattern is past its limit of {limit} instructions"),
+            ErrorKind::TooBig { limit } => write!(f, "the pattern exceeds {limit} instructions or {MAX_BANK_SLOTS} capture slots per bank"),
         }
     }
 }
@@ -145,7 +151,7 @@ pub fn fold(c: char) -> char {
     let mut lower = up.to_lowercase();
     match (lower.next(), lower.next()) {
         (Some(low), None) => low,
-        _ => c,
+        (None, _) | (Some(_), Some(_)) => c,
     }
 }
 
@@ -154,7 +160,7 @@ fn variants(c: char) -> [char; 3] {
     fn single(mut it: impl Iterator<Item = char>, c: char) -> char {
         match (it.next(), it.next()) {
             (Some(x), None) => x,
-            _ => c,
+            (None, _) | (Some(_), Some(_)) => c,
         }
     }
     [single(c.to_lowercase(), c), single(c.to_uppercase(), c), fold(c)]
@@ -280,6 +286,41 @@ enum Node {
 }
 
 impl Node {
+    /// After validating nesting, remove zero-instruction subtrees once so no counted
+    /// repetition can multiply work that the instruction budget never sees.
+    fn prune_empty(&mut self) {
+        match self {
+            Node::Group(index, inner) => {
+                inner.prune_empty();
+                if index.is_none() && matches!(**inner, Node::Empty) {
+                    *self = Node::Empty;
+                }
+            }
+            Node::Repeat { node, max, .. } => {
+                node.prune_empty();
+                if *max == Some(0) || matches!(**node, Node::Empty) {
+                    *self = Node::Empty;
+                }
+            }
+            Node::Concat(nodes) => {
+                for node in nodes.iter_mut() {
+                    node.prune_empty();
+                }
+                nodes.retain(|node| !matches!(node, Node::Empty));
+                if nodes.is_empty() {
+                    *self = Node::Empty;
+                }
+            }
+            Node::Alt(branches) => {
+                // Even empty alternatives have priority.
+                for branch in branches {
+                    branch.prune_empty();
+                }
+            }
+            Node::Empty | Node::Char(_) | Node::Fold(_) | Node::Any { .. } | Node::Class(_) | Node::Look(_) => {}
+        }
+    }
+
     /// How deep the node nests; every node the parser builds is at most [`MAX_NEST`] + 1 deep,
     /// so this recursion is bounded.
     fn height(&self) -> u32 {
@@ -287,7 +328,7 @@ impl Node {
             Node::Group(_, inner) => inner.height() + 1,
             Node::Repeat { node, .. } => node.height() + 1,
             Node::Concat(nodes) | Node::Alt(nodes) => nodes.iter().map(Node::height).max().unwrap_or(0) + 1,
-            _ => 0,
+            Node::Empty | Node::Char(_) | Node::Fold(_) | Node::Any { .. } | Node::Class(_) | Node::Look(_) => 0,
         }
     }
 }
@@ -315,7 +356,8 @@ enum ClassAtom {
 struct Parser<'p> {
     pattern: &'p str,
     at: usize,
-    names: Vec<Option<String>>,
+    names: Vec<Option<Arc<str>>>,
+    named: BTreeMap<Arc<str>, usize>,
     classes: Vec<Class>,
 }
 
@@ -431,7 +473,7 @@ impl<'p> Parser<'p> {
             Some('*') => Ok((0, None)),
             Some('+') => Ok((1, None)),
             Some('?') => Ok((0, Some(1))),
-            _ => {
+            Some(_) => {
                 let min = self.number(start)?;
                 let max = if self.eat(",") {
                     if self.peek() == Some('}') { None } else { Some(self.number(start)?) }
@@ -441,13 +483,14 @@ impl<'p> Parser<'p> {
                 if !self.eat("}") {
                     return Err(self.error(start, ErrorKind::BadRepetition));
                 }
-                if let Some(max) = max
-                    && max < min
-                {
-                    return Err(self.error(start, ErrorKind::RepetitionRange { min, max }));
+                if let Some(max) = max {
+                    if max < min {
+                        return Err(self.error(start, ErrorKind::RepetitionRange { min, max }));
+                    }
                 }
                 Ok((min, max))
             }
+            None => Err(self.error(start, ErrorKind::BadRepetition)),
         }
     }
 
@@ -473,11 +516,12 @@ impl<'p> Parser<'p> {
                 if !good {
                     return Err(self.error(start, ErrorKind::BadGroupName));
                 }
-                if self.names.iter().any(|it| it.as_deref() == Some(text)) {
+                let key = Arc::<str>::from(text);
+                if self.named.insert(Arc::clone(&key), self.names.len()).is_some() {
                     return Err(self.error(start, ErrorKind::DuplicateName(text.to_owned())));
                 }
                 self.at += end + 1;
-                name = Some(text.to_owned());
+                name = Some(key);
             } else {
                 let mut new = *flags;
                 let mut negate = false;
@@ -576,8 +620,14 @@ impl<'p> Parser<'p> {
                     digits
                 };
                 let good = !digits.is_empty() && digits.len() <= 8 && digits.bytes().all(|b| b.is_ascii_hexdigit());
-                let value = if good { u32::from_str_radix(digits, 16).ok() } else { None };
-                match value.and_then(char::from_u32) {
+                if !good {
+                    return Err(self.error(start, ErrorKind::BadHex));
+                }
+                let value = u32::from_str_radix(digits, 16).map_err(|err| Error {
+                    number_error: Some(err),
+                    ..self.error(start, ErrorKind::BadHex)
+                })?;
+                match char::from_u32(value) {
                     Some(c) => c,
                     None => return Err(self.error(start, ErrorKind::BadHex)),
                 }
@@ -590,6 +640,13 @@ impl<'p> Parser<'p> {
 
     fn class_atom(&mut self, start: usize) -> Result<ClassAtom, Error> {
         let escape_at = self.at;
+        let rest = self.rest();
+        if rest.starts_with('[') {
+            return Err(self.error(escape_at, ErrorKind::NestedClass));
+        }
+        if rest.starts_with("&&") || rest.starts_with("~~") || rest.starts_with("--") {
+            return Err(self.error(escape_at, ErrorKind::ClassSetOperation));
+        }
         match self.bump() {
             None => Err(self.error(start, ErrorKind::UnclosedClass)),
             Some('\\') => {
@@ -625,15 +682,13 @@ impl<'p> Parser<'p> {
                 break;
             }
             first = false;
-            if c == '[' {
-                return Err(self.error(item_at, ErrorKind::NestedClass));
-            }
-            let rest = self.rest();
-            if rest.starts_with("&&") || rest.starts_with("~~") || rest.starts_with("--") {
-                return Err(self.error(item_at, ErrorKind::ClassSetOperation));
-            }
             match self.class_atom(start)? {
-                ClassAtom::Perl(perl, negated) => perls.push((perl, negated)),
+                ClassAtom::Perl(perl, negated) => {
+                    // Only six distinct predicates can occur, regardless of class length.
+                    if !perls.contains(&(perl, negated)) {
+                        perls.push((perl, negated));
+                    }
+                }
                 ClassAtom::Char(lo) => {
                     let rest = self.rest();
                     if rest.starts_with('-') && !rest.starts_with("-]") && !rest.starts_with("--") {
@@ -657,7 +712,7 @@ impl<'p> Parser<'p> {
         for (lo, hi) in ranges {
             match merged.last_mut() {
                 Some(last) if u32::from(lo) <= u32::from(last.1).saturating_add(1) => last.1 = last.1.max(hi),
-                _ => merged.push((lo, hi)),
+                Some(_) | None => merged.push((lo, hi)),
             }
         }
         Ok(Class { ranges: merged, perls, negated, fold: flags.fold })
@@ -683,7 +738,8 @@ struct Program {
     insts: Vec<Inst>,
     classes: Vec<Class>,
     /// Each group's name, group 0 the whole match.
-    names: Vec<Option<String>>,
+    names: Vec<Option<Arc<str>>>,
+    named: BTreeMap<Arc<str>, usize>,
     /// Every match starts at the text's start.
     anchored: bool,
 }
@@ -692,11 +748,12 @@ struct Compiler<'p> {
     pattern: &'p str,
     insts: Vec<Inst>,
     limit: usize,
+    bank_rows: usize,
 }
 
 impl Compiler<'_> {
     fn push(&mut self, inst: Inst) -> Result<usize, Error> {
-        if self.insts.len() >= self.limit {
+        if self.insts.len() >= self.limit || self.insts.len() >= self.bank_rows {
             return Err(Error {
                 pattern: self.pattern.to_owned(),
                 at: 0,
@@ -742,7 +799,7 @@ impl Compiler<'_> {
                 }
             }
             Node::Alt(branches) => {
-                let mut jumps = Vec::with_capacity(branches.len());
+                let mut jumps = Vec::new();
                 for (at, branch) in branches.iter().enumerate() {
                     if at + 1 < branches.len() {
                         let split = self.push(Inst::Split(0, 0))?;
@@ -960,24 +1017,33 @@ impl Regex {
     }
 
     /// `pattern` compiled within `limit` instructions: what one match holds is that many
-    /// threads, each with its slots.
+    /// threads, each with its slots. Each of the two banks may hold at most 2^21 slots.
     ///
     /// # Errors
     ///
     /// An [`Error`] naming what is wrong and where, [`ErrorKind::TooBig`] past the limit.
     pub fn with_limit(pattern: &str, limit: usize) -> Result<Regex, Error> {
-        let mut parser = Parser { pattern, at: 0, names: vec![None], classes: Vec::new() };
-        let node = parser.alternation(Flags::default(), 0)?;
+        let mut parser = Parser { pattern, at: 0, names: vec![None], named: BTreeMap::new(), classes: Vec::new() };
+        let mut node = parser.alternation(Flags::default(), 0)?;
         if parser.at < pattern.len() {
             return Err(parser.error(parser.at, ErrorKind::UnopenedGroup));
         }
-        let mut compiler = Compiler { pattern, insts: Vec::new(), limit };
+        node.prune_empty();
+        // Each capture needs two slots per row, including the whole match.
+        let bank_rows = MAX_BANK_SLOTS / parser.names.len() / 2;
+        let mut compiler = Compiler { pattern, insts: Vec::new(), limit, bank_rows };
         compiler.push(Inst::Save(0))?;
         compiler.node(&node)?;
         compiler.push(Inst::Save(1))?;
         compiler.push(Inst::Match)?;
         let anchored = matches!(compiler.insts.get(1), Some(Inst::Look(Look::StartText)));
-        let program = Program { insts: compiler.insts, classes: parser.classes, names: parser.names, anchored };
+        let program = Program {
+            insts: compiler.insts,
+            classes: parser.classes,
+            names: parser.names,
+            named: parser.named,
+            anchored,
+        };
         Ok(Regex { pattern: Arc::from(pattern), program: Arc::new(program) })
     }
 
@@ -1190,15 +1256,15 @@ impl<'h> Captures<'h> {
 
     /// Group `index`, when it took part in the match.
     pub fn get(&self, index: usize) -> Option<Match<'h>> {
-        let start = (*self.slots.get(2 * index)?)?;
-        let end = (*self.slots.get(2 * index + 1)?)?;
+        let slot = index.checked_mul(2)?;
+        let start = (*self.slots.get(slot)?)?;
+        let end = (*self.slots.get(slot + 1)?)?;
         Some(Match { haystack: self.haystack, start, end })
     }
 
     /// The group named `name`, when it took part in the match.
     pub fn name(&self, name: &str) -> Option<Match<'h>> {
-        let index = self.program.names.iter().position(|it| it.as_deref() == Some(name))?;
-        self.get(index)
+        self.get(*self.program.named.get(name)?)
     }
 
     /// The groups, group 0 included.
@@ -1217,6 +1283,7 @@ impl<'h> Captures<'h> {
     /// that took no part, or does not exist, writes nothing; a `$` that names nothing is itself.
     pub fn expand(&self, replacement: &str, dst: &mut String) {
         let mut rest = replacement;
+        let mut no_closing_brace = false;
         while let Some(at) = rest.find('$') {
             dst.push_str(&rest[..at]);
             let after = &rest[at + 1..];
@@ -1226,9 +1293,13 @@ impl<'h> Captures<'h> {
                 continue;
             }
             let (name, tail) = match after.strip_prefix('{') {
+                Some(_) if no_closing_brace => ("", after),
                 Some(inner) => match inner.find('}') {
                     Some(end) => (&inner[..end], &inner[end + 1..]),
-                    None => ("", after),
+                    None => {
+                        no_closing_brace = true;
+                        ("", after)
+                    }
                 },
                 None => {
                     let end = after.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(after.len());
