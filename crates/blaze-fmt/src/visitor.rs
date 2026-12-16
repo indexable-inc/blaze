@@ -49,7 +49,7 @@ impl SnippetProvider {
     pub(crate) fn span_to_snippet(&self, span: Span) -> Option<&str> {
         let start_index = span.lo().to_usize().checked_sub(self.start_pos)?;
         let end_index = span.hi().to_usize().checked_sub(self.start_pos)?;
-        Some(&self.big_snippet[start_index..end_index])
+        self.big_snippet.get(start_index..end_index)
     }
 
     pub(crate) fn new(start_pos: BytePos, end_pos: BytePos, big_snippet: Arc<String>) -> Self {
@@ -288,6 +288,9 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
         };
 
         for (kind, offset, sub_slice) in CommentCodeSlices::new(comment_snippet) {
+            // Coverage replaces each non-whitespace scalar with one ASCII byte.
+            // Compute source positions before that changes the byte length.
+            let source_end = offset + sub_slice.len();
             let sub_slice = transform_missing_snippet(config, sub_slice);
 
             debug!("close_block: {:?} {:?} {:?}", kind, offset, sub_slice);
@@ -373,7 +376,7 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
             }
             prev_ends_with_newline = sub_slice.ends_with('\n');
             extra_newline = false;
-            last_hi = span.lo() + BytePos::from_usize(offset + sub_slice.len());
+            last_hi = span.lo() + BytePos::from_usize(source_end);
         }
         if unindented {
             self.block_indent = self.block_indent.block_indent(self.config);
@@ -826,7 +829,7 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
         FmtVisitor {
             parent_context: None,
             psess,
-            buffer: String::with_capacity(snippet_provider.big_snippet.len() * 2),
+            buffer: String::new(),
             last_pos: BytePos(0),
             block_indent: Indent::empty(),
             config,
@@ -913,51 +916,28 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
         self.visit_items_with_reordering(&ptr_vec_to_ref_vec(items));
     }
 
-    fn walk_stmts(&mut self, stmts: &[Stmt<'_>], include_current_empty_semi: bool) {
-        if stmts.is_empty() {
-            return;
-        }
-
-        // Extract leading `use ...;`.
-        let items: Vec<_> = stmts
-            .iter()
-            .take_while(|stmt| stmt.to_item().map_or(false, is_use_item))
-            .filter_map(|stmt| stmt.to_item())
-            .collect();
-
-        if items.is_empty() {
-            self.visit_stmt(&stmts[0], include_current_empty_semi);
-
-            // FIXME(calebcartwright 2021-01-03) - This exists strictly to maintain legacy
-            // formatting where rustfmt would preserve redundant semicolons on Items in a
-            // statement position.
-            //
-            // Starting in rustc-ap-* v692 (~2020-12-01) the rustc parser now parses this as
-            // two separate statements (Item and Empty kinds), whereas before it was parsed as
-            // a single statement with the statement's span including the redundant semicolon.
-            //
-            // rustfmt typically tosses unnecessary/redundant semicolons, and eventually we
-            // should toss these as well, but doing so at this time would
-            // break the Stability Guarantee
-            // N.B. This could be updated to utilize the version gates.
-            let include_next_empty = if stmts.len() > 1 {
-                matches!(
-                    (&stmts[0].as_ast_node().kind, &stmts[1].as_ast_node().kind),
-                    (ast::StmtKind::Item(_), ast::StmtKind::Empty)
-                )
+    fn walk_stmts(&mut self, mut stmts: &[Stmt<'_>]) {
+        let mut include_empty_semi = false;
+        while let Some((stmt, rest)) = stmts.split_first() {
+            let items: Vec<_> = stmts
+                .iter()
+                .map_while(|stmt| stmt.to_item().filter(|item| is_use_item(item)))
+                .collect();
+            if items.is_empty() {
+                self.visit_stmt(stmt, include_empty_semi);
+                // Preserve the legacy redundant semicolon immediately following an item.
+                include_empty_semi = matches!(stmt.as_ast_node().kind, ast::StmtKind::Item(_));
+                stmts = rest;
             } else {
-                false
-            };
-
-            self.walk_stmts(&stmts[1..], include_next_empty);
-        } else {
-            self.visit_items_with_reordering(&items);
-            self.walk_stmts(&stmts[items.len()..], false);
+                self.visit_items_with_reordering(&items);
+                include_empty_semi = false;
+                stmts = &stmts[items.len()..];
+            }
         }
     }
 
     fn walk_block_stmts(&mut self, b: &ast::Block) {
-        self.walk_stmts(&Stmt::from_ast_nodes(b.stmts.iter()), false)
+        self.walk_stmts(&Stmt::from_ast_nodes(b.stmts.iter()))
     }
 
     fn format_mod(

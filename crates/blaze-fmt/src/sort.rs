@@ -41,8 +41,10 @@ impl<'a> VersionChunkIter<'a> {
             value
         };
 
-        let zeros = source.chars().take_while(|c| *c == '0').count();
-        let value = source.parse::<usize>().ok()?;
+        // An identifier's digit run is unbounded. Overflow must not end the iterator
+        // early and make the remainder of the identifier disappear from the ordering.
+        let value = source.trim_start_matches('0');
+        let zeros = source.len() - value.len();
 
         Some(VersionChunk::Number {
             value,
@@ -117,7 +119,7 @@ enum VersionChunk<'a> {
     Str(&'a str),
     /// A numeric chunk in the version sort. Keeps track of the numeric value and leading zeros.
     Number {
-        value: usize,
+        value: &'a str,
         zeros: usize,
         source: &'a str,
     },
@@ -156,7 +158,7 @@ pub(crate) fn version_sort(a: &str, b: &str) -> core::cmp::Ordering {
                         core::cmp::Ordering::Equal => {
                             continue;
                         }
-                        order @ _ => return order,
+                        order @ (core::cmp::Ordering::Less | core::cmp::Ordering::Greater) => return order,
                     }
                 }
                 (
@@ -170,7 +172,7 @@ pub(crate) fn version_sort(a: &str, b: &str) -> core::cmp::Ordering {
                         zeros: lzb,
                         ..
                     },
-                ) => match va.cmp(&vb) {
+                ) => match va.len().cmp(&vb.len()).then_with(|| va.cmp(vb)) {
                     core::cmp::Ordering::Equal => {
                         if lza == lzb {
                             continue;
@@ -183,7 +185,7 @@ pub(crate) fn version_sort(a: &str, b: &str) -> core::cmp::Ordering {
                         }
                         continue;
                     }
-                    order @ _ => return order,
+                    order @ (core::cmp::Ordering::Less | core::cmp::Ordering::Greater) => return order,
                 },
             },
         }

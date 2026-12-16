@@ -41,7 +41,7 @@ use blaze_pins::{COMMIT_HASH, RUSTC_V};
 use crate::guarded::{GuardedString, GuardedVec};
 use crate::probe_ask::{self, Ask, Compile, Snippet, classify};
 
-const QUESTION_DOMAIN: &str = "blaze build-script probe question";
+const QUESTION_DOMAIN: &str = "blaze build-script probe question 2";
 const PROBE_CHECK_DOMAIN: &str = "blaze build-script probe checker";
 
 /// The most names in quotes a snippet may hold (the variables its key holds): a table's cap
@@ -96,7 +96,6 @@ pub const DROPPED: &[(&str, &str)] = &[
     ("-g", "debug info"),
     ("-L", "a search path: a probe's crates are the toolchain's; one found only by a path is `Cause::ExternCrate`"),
     ("-l", "a native library to link: a probe that links is refused (`Why::Links`)"),
-    ("--emit", "the kinds beyond whether code is generated (`Compile::codegen`, keyed) change what is written, never whether it compiles"),
 ];
 
 /// The crate types whose `link` output runs a linker (rlib, lib and staticlib are archives).
@@ -206,7 +205,15 @@ fn at_of(args: &[&str], value: &str) -> usize {
 /// Reads a spawn of `rustc` as a [`Line`]: probe_ask's reader, then every flag held to what
 /// blaze models (module docs).
 pub fn read_line<'a, 's>(args: &[&'s str], alloc: Alloc<'a>) -> Result<Line<'a, 's>, Refused> {
-    let ask = classify(args, alloc).map_err(|refused| Refused { at: refused.at, why: Why::Line(refused.why) })?;
+    let ask = classify(args, alloc).map_err(|refused| {
+        let at = refused.at;
+        let why = if refused.why == probe_ask::Why::Repeated && args.get(at).is_some_and(|arg| *arg == "--print" || arg.starts_with("--print=")) {
+            Why::PrintTwice
+        } else {
+            Why::Line(refused.why)
+        };
+        Refused { at, why }
+    })?;
     match ask {
         Ask::Version { verbose } => Ok(Line::Version { verbose }),
         Ask::Print { what, target } => {
@@ -259,7 +266,6 @@ fn keep_flag(args: &[&str], (letter, value): (u8, &str)) -> Result<bool, Refused
 /// A `--print` line may hold only `--print` (once), `--target` and how errors are printed.
 fn print_words(args: &[&str]) -> Result<(), Refused> {
     const TAKES: &[&str] = &["--print", "--target", "--color", "--error-format", "--diagnostic-width"];
-    let mut prints = 0;
     let mut at = 0;
     while at < args.len() {
         let arg = args[at];
@@ -269,12 +275,6 @@ fn print_words(args: &[&str]) -> Result<(), Refused> {
         };
         if !TAKES.contains(&name) {
             return Err(Refused { at, why: Why::PrintFlag });
-        }
-        if name == "--print" {
-            prints += 1;
-            if prints > 1 {
-                return Err(Refused { at, why: Why::PrintTwice });
-            }
         }
         at += if joined { 1 } else { 2 };
     }
@@ -402,13 +402,17 @@ pub fn needed_env_names<'a, 's>(source: &'s [u8]) -> Option<GuardedVec<'a, &'s s
             end += 1;
         }
         if end > start && source.get(end) == Some(&b'"') && !source[start].is_ascii_digit() {
-            let name = core::str::from_utf8(&source[start..end]).expect("ASCII identifier bytes");
-            names.push(name);
+            let Ok(name) = core::str::from_utf8(&source[start..end]) else { return None };
+            if !names.contains(&name) {
+                if names.len() == MOST_NAMES {
+                    return None;
+                }
+                names.push(name);
+            }
         }
     }
     names.sort_unstable();
-    names.dedup();
-    (names.len() <= MOST_NAMES).then_some(names)
+    Some(names)
 }
 
 /// The line made a [`Probe`] with what its child sees and the snippet's bytes (`source`: empty
@@ -636,7 +640,7 @@ pub struct Malformed {
 }
 
 /// A record: the kind (0 accepted, 1 rejected, 2 printed), then for 1 and 2 the text's length
-/// (u32 little-endian) and its UTF-8 bytes. Nothing else: the key names the question.
+/// (u64 little-endian) and its UTF-8 bytes. Nothing else: the key names the question.
 pub fn encode<'a>(stored: &Stored<'_>, alloc: Alloc<'a>) -> GuardedVec<'a, u8> {
     with alloc = alloc { encode_record(stored) }
 }
@@ -647,10 +651,10 @@ fn encode_record<'a>(stored: &Stored<'_>) -> GuardedVec<'a, u8> using alloc: All
         Stored::Rejected { first } => (1, Some(*first)),
         Stored::Printed { text } => (2, Some(*text)),
     };
-    let mut out = GuardedVec::with_capacity(5 + text.map_or(0, str::len));
+    let mut out = GuardedVec::with_capacity(9 + text.map_or(0, str::len));
     out.push(kind);
     if let Some(text) = text {
-        out.extend_from_slice(&(text.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(text.len() as u64).to_le_bytes());
         out.extend_from_slice(text.as_bytes());
     }
     out
@@ -665,12 +669,12 @@ pub fn decode(bytes: &[u8]) -> Result<Stored<'_>, Malformed> {
     if kind > 2 {
         return Err(Malformed { at: 0 });
     }
-    let len: [u8; 4] = rest.get(..4).and_then(|len| len.try_into().ok()).ok_or(Malformed { at: 1 })?;
-    let text = &rest[4..];
-    if text.len() != u32::from_le_bytes(len) as usize {
-        return Err(Malformed { at: 5 });
+    let len: [u8; 8] = rest.get(..8).ok_or(Malformed { at: 1 })?.try_into().map_err(|_| Malformed { at: 1 })?;
+    let text = &rest[8..];
+    if text.len() as u64 != u64::from_le_bytes(len) {
+        return Err(Malformed { at: 9 });
     }
-    let text = core::str::from_utf8(text).map_err(|e| Malformed { at: 5 + e.valid_up_to() })?;
+    let text = core::str::from_utf8(text).map_err(|e| Malformed { at: 9 + e.valid_up_to() })?;
     Ok(if kind == 1 { Stored::Rejected { first: text } } else { Stored::Printed { text } })
 }
 
@@ -743,7 +747,12 @@ pub fn answer<'a, C: ProbeChecker + ?Sized, R: ProbeRecords + ?Sized>(probe: &Pr
     let key = question.key(&checker.id());
     if let Some(bytes) = records.get(&key, alloc).map_err(|why| Stop::Read { key, why })? {
         let stored = decode(&bytes).map_err(|bad| Stop::Malformed { key, at: bad.at })?;
-        return Ok(stored.exit(alloc));
+        return match (question, stored) {
+            (Question::Compile(_), Stored::Accepted | Stored::Rejected { .. })
+            | (Question::Print(_), Stored::Printed { .. }) => Ok(stored.exit(alloc)),
+            (Question::Compile(_), Stored::Printed { .. })
+            | (Question::Print(_), Stored::Accepted | Stored::Rejected { .. }) => Err(Stop::Malformed { key, at: 0 }),
+        };
     }
     let stored_text;
     let stored = match (question, checker.check(question, alloc)) {

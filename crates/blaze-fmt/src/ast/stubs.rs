@@ -16,9 +16,20 @@ impl ErrorGuaranteed {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct ByteSymbol(pub &'static [u8]);
 
+impl intern::SliceInternable for ByteSymbol {
+    type Header = ();
+    type SliceType = u8;
+
+    fn storage() -> &'static intern::InternSliceStorage<Self> {
+        static STORAGE: intern::InternSliceStorage<ByteSymbol> = intern::InternSliceStorage::new();
+        &STORAGE
+    }
+}
+
 impl ByteSymbol {
     pub fn intern(bytes: &[u8]) -> ByteSymbol {
-        ByteSymbol(Box::leak(bytes.to_vec().into_boxed_slice()))
+        let value = intern::InternedSlice::<Self>::from_header_and_slice((), bytes);
+        ByteSymbol(&value.get().slice)
     }
 
     pub fn as_byte_str(&self) -> &[u8] {

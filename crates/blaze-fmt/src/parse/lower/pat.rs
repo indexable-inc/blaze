@@ -15,6 +15,11 @@ impl Lower<'_> {
 
     pub(crate) fn pat_val(&self, pat: ra::Pat<'_>) -> ast::Pat {
         let span = self.nsp(pat.syntax());
+        if matches!(pat, ra::Pat::IdentPat(_) | ra::Pat::WildcardPat(_))
+            && pat.syntax().child_token(T![:]).is_some()
+        {
+            self.unsupported(span, "a typed binding pattern");
+        }
         let kind = match pat {
             ra::Pat::IdentPat(p) => {
                 let mutbl = super::mutability(p.mut_token());
@@ -52,10 +57,12 @@ impl Lower<'_> {
                 let Some(op) = super::expr::range_op(p.syntax()) else {
                     return self.pat_err(span);
                 };
-                let end = match op.kind() {
-                    T![..=] => ast::RangeEnd::Included(ast::RangeSyntax::DotDotEq),
-                    T![...] => ast::RangeEnd::Included(ast::RangeSyntax::DotDotDot),
-                    _ => ast::RangeEnd::Excluded,
+                let end = if op.kind() == T![..=] {
+                    ast::RangeEnd::Included(ast::RangeSyntax::DotDotEq)
+                } else if op.kind() == T![...] {
+                    ast::RangeEnd::Included(ast::RangeSyntax::DotDotDot)
+                } else {
+                    ast::RangeEnd::Excluded
                 };
                 let re = Spanned {
                     node: end,
@@ -69,12 +76,24 @@ impl Lower<'_> {
                 let (qself, path) = self.opt_path(p.path(), span);
                 let mut fields = ThinVec::new();
                 let mut rest = ast::PatFieldsRest::None;
-                if let Some(list) = p.record_pat_field_list() {
-                    for f in list.fields() {
-                        fields.push(self.pat_field(f));
+                let Some(list) = p.record_pat_field_list() else {
+                    return self.pat_err(span);
+                };
+                // PatFieldsRest can represent only a single, unannotated trailing `..`.
+                for child in list.syntax().children() {
+                    if matches!(rest, ast::PatFieldsRest::Rest(_)) {
+                        self.unsupported(self.nsp(child), "a field after a rest pattern");
+                        return self.pat_err(span);
                     }
-                    if let Some(r) = list.rest_pat() {
-                        rest = ast::PatFieldsRest::Rest(self.nsp(r.syntax()));
+                    if let Some(f) = ra::RecordPatField::cast(child) {
+                        fields.push(self.pat_field(f));
+                    } else if ra::RestPat::cast(child).is_some() {
+                        if child.children().any(|n| ra::AnyAttr::cast(n).is_some()) {
+                            self.unsupported(self.nsp_with_attrs(child), "an attributed rest pattern");
+                        }
+                        rest = ast::PatFieldsRest::Rest(self.nsp(child));
+                    } else {
+                        return self.pat_err(span);
                     }
                 }
                 ast::PatKind::Struct(qself, path, fields, rest)
@@ -114,8 +133,12 @@ impl Lower<'_> {
             }
             ra::Pat::RefPat(p) => {
                 let mutbl = super::mutability(p.mut_token());
+                let pinnedness = match p.pin_token() {
+                    Some(_) => ast::Pinnedness::Pinned,
+                    None => ast::Pinnedness::Not,
+                };
                 match p.pat() {
-                    Some(inner) => ast::PatKind::Ref(self.pat(inner), ast::Pinnedness::Not, mutbl),
+                    Some(inner) => ast::PatKind::Ref(self.pat(inner), pinnedness, mutbl),
                     None => self.pat_kind_err(span),
                 }
             }
@@ -124,7 +147,7 @@ impl Lower<'_> {
                 (Some(inner), Some(guard)) => {
                     ast::PatKind::Guard(self.pat(inner), self.guard(guard, span))
                 }
-                _ => self.pat_kind_err(span),
+                (None, _) | (Some(_), None) => self.pat_kind_err(span),
             },
             ra::Pat::MacroPat(p) => match p.macro_call() {
                 Some(mc) => ast::PatKind::MacCall(self.mac_call(mc)),
@@ -197,7 +220,10 @@ impl Lower<'_> {
                 None => return self.expr_err(span),
             },
             ra::Pat::IdentPat(p)
-                if p.ref_token().is_none() && p.mut_token().is_none() && p.pat().is_none() =>
+                if p.ref_token().is_none()
+                    && p.mut_token().is_none()
+                    && p.pat().is_none()
+                    && p.syntax().child_token(T![:]).is_none() =>
             {
                 // `X..=Y` with plain names: rust-analyzer keeps them as bindings.
                 match p.name() {
@@ -205,7 +231,23 @@ impl Lower<'_> {
                     None => return self.expr_err(span),
                 }
             }
-            _ => {
+            ra::Pat::IdentPat(_)
+            | ra::Pat::WildcardPat(_)
+            | ra::Pat::RestPat(_)
+            | ra::Pat::RangePat(_)
+            | ra::Pat::RecordPat(_)
+            | ra::Pat::TupleStructPat(_)
+            | ra::Pat::TuplePat(_)
+            | ra::Pat::ParenPat(_)
+            | ra::Pat::SlicePat(_)
+            | ra::Pat::RefPat(_)
+            | ra::Pat::OrPat(_)
+            | ra::Pat::GuardPat(_)
+            | ra::Pat::MacroPat(_)
+            | ra::Pat::BoxPat(_)
+            | ra::Pat::DerefPat(_)
+            | ra::Pat::CfgPredPat(_)
+            | ra::Pat::NotNull(_) => {
                 self.unsupported(span, "a range pattern bound rustc would reject");
                 return self.expr_err(span);
             }
@@ -224,16 +266,15 @@ impl Lower<'_> {
             }
             (_, Some(pat)) => {
                 let pat = self.pat(pat);
-                let ident = match &pat.kind {
-                    ast::PatKind::Ident(_, ident, None) => *ident,
-                    _ => {
-                        self.unsupported(span, "a shorthand field pattern rustc would reject");
-                        Ident::new(sym::empty, span)
-                    }
+                let ident = if let ast::PatKind::Ident(_, ident, None) = &pat.kind {
+                    *ident
+                } else {
+                    self.unsupported(span, "a shorthand field pattern rustc would reject");
+                    Ident::new(sym::empty, span)
                 };
                 (ident, pat, true)
             }
-            _ => {
+            (_, None) => {
                 self.unsupported(span, "a field pattern rust-analyzer did not parse");
                 (
                     Ident::new(sym::empty, span),

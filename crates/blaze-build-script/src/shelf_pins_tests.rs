@@ -12,6 +12,22 @@ use blaze_pins::CLANG_JSON as PIN;
 const MAC: &str = "aarch64-apple-darwin";
 const NM_MEMBER: &str = "LLVM-23.1.4-macOS-ARM64/bin/llvm-nm";
 
+#[test]
+fn every_shelf_lookup_binds_a_unique_name_to_its_member() {
+    for member in ["../bin/llvm-nm", "./bin/llvm-nm", "L/bin/llvm-ar", "L:other/bin/llvm-nm"] {
+        let text = PIN.replace(NM_MEMBER, member);
+        assert!(matches!(shelf_program(&text, MAC, "llvm-nm"), Err(ShelfPinError::Malformed { field: "member", .. })));
+    }
+    let duplicate = PIN.replace("lld llvm-ar llvm-nm", "lld llvm-ar llvm-nm llvm-nm");
+    assert!(matches!(shelf_program(&duplicate, MAC, "llvm-nm"), Err(ShelfPinError::Malformed { field: "names", .. })));
+    let mut row = shelf_program(PIN, MAC, "llvm-nm").expect("pinned member");
+    row.shelf_path = "bin/lld";
+    assert!(matches!(
+        crate::shelf_pins::check_member(MAC, row, row.sha256),
+        Err(ShelfPinError::Malformed { field: "member", .. })
+    ));
+}
+
 /// A placer over an extraction holding one member whose digest is `digest`; it records what it
 /// put.
 struct Fake {

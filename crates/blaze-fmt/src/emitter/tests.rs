@@ -40,7 +40,7 @@ fn files_with_backup_unchanged_writes_nothing() {
     let mut config = config(EmitMode::Files);
     config.set().make_backup(true);
     let mut emitter = Emitter::new(&config, blaze_own::testing::heap().alloc());
-    assert!(matches!(emitter, Emitter::FilesWithBackup));
+    assert!(matches!(emitter, Emitter::Files { backup: true, .. }));
     let (result, out) = emit(&mut emitter, "fn f() {}\n", "fn f() {}\n");
     assert!(!result.has_diff);
     assert_eq!(out, "");
@@ -106,12 +106,39 @@ fn checkstyle_wraps_in_header_and_footer() {
 }
 
 #[test]
+fn checkstyle_escapes_both_attributes() {
+    let filename = FileName::Real(PathBuf::from("a\"&<\t\n.rs"));
+    let mut out = Vec::new();
+    checkstyle::output_checkstyle_file(&mut out, &filename, make_diff("", "x>\0\u{ffff}\n", 0))
+        .unwrap();
+    let out = String::from_utf8(out).unwrap();
+    assert!(out.contains(r#"name="a&quot;&amp;&lt;&#9;&#10;.rs""#));
+    assert!(out.contains("x&gt;\u{fffd}\u{fffd}"));
+}
+
+#[test]
+fn diff_propagates_session_write_failure() {
+    let mut emitter = Emitter::new(&config(EmitMode::Diff), blaze_own::testing::heap().alloc());
+    let mut out: &mut [u8] = &mut [];
+    let file = FormattedFile {
+        filename: &FileName::Stdin,
+        original_text: "a\n",
+        formatted_text: "b\n",
+    };
+    assert_eq!(emitter.emit_formatted_file(&mut out, file).unwrap_err().kind(), io::ErrorKind::WriteZero);
+}
+
+#[test]
 fn diff_names_the_misformatted_file() {
     let mut config = config(EmitMode::Diff);
     config.set().print_misformatted_file_names(true);
     let mut emitter = Emitter::new(&config, blaze_own::testing::heap().alloc());
     assert!(matches!(emitter, Emitter::Diff(_)));
     let (result, out) = emit(&mut emitter, "fn f(){}\n", "fn f() {}\n");
+    assert!(result.has_diff);
+    assert_eq!(out, "/blaze-fmt-emitter-test/a.rs\n");
+
+    let (result, out) = emit(&mut emitter, "fn f() {}\r\n", "fn f() {}\n");
     assert!(result.has_diff);
     assert_eq!(out, "/blaze-fmt-emitter-test/a.rs\n");
 

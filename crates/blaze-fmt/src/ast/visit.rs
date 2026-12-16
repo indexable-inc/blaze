@@ -57,7 +57,7 @@ impl<'a> FnKind<'a> {
     pub fn ident(&self) -> Option<&'a Ident> {
         match self {
             FnKind::Fn(_, _, Fn { ident, .. }) => Some(ident),
-            _ => None,
+            FnKind::Closure(..) => None,
         }
     }
 

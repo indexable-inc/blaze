@@ -8,7 +8,7 @@ use crate::ast;
 use crate::span::{BytePos, Span};
 use crate::iter::IterExt;
 
-use crate::comment::combine_strs_with_missing_comments;
+use crate::comment::{combine_strs_with_missing_comments, find_comment_end};
 use crate::config::lists::*;
 use crate::expr::rewrite_field;
 use crate::items::{rewrite_struct_field, rewrite_struct_field_prefix};
@@ -79,81 +79,54 @@ aligned_field!(ast::ExprField, rewrite_field, |field, cx, attrs| {
 });
 
 pub(crate) fn rewrite_with_alignment<T: AlignedItem>(
-    fields: &[T],
+    mut fields: &[T],
     context: &RewriteContext<'_>,
     shape: Shape,
-    span: Span,
-    one_line_width: usize,
+    mut span: Span,
+    mut one_line_width: usize,
 ) -> Option<String> {
-    let (spaces, group_index) = if context.config.struct_field_align_threshold() > 0 {
-        group_aligned_items(context, fields)
-    } else {
-        ("", fields.len() - 1)
-    };
-    let init = &fields[0..=group_index];
-    let rest = &fields[group_index + 1..];
-    let init_last_pos = if rest.is_empty() {
-        span.hi()
-    } else {
-        // Decide whether the missing comments should stick to init or rest.
-        let init_hi = init[init.len() - 1].get_span().hi();
-        let rest_lo = rest[0].get_span().lo();
-        let missing_span = mk_sp(init_hi, rest_lo);
-        let missing_span = mk_sp(
-            context.snippet_provider.span_after(missing_span, ","),
-            missing_span.hi(),
-        );
-
-        let snippet = context.snippet(missing_span);
-        if snippet.trim_start().starts_with("//") {
-            let offset = snippet.lines().next().map_or(0, str::len);
-            // 2 = "," + "\n"
-            init_hi + BytePos(offset as u32 + 2)
-        } else if snippet.trim_start().starts_with("/*") {
-            let comment_lines = snippet
-                .lines()
-                .position(|line| line.trim_end().ends_with("*/"))
-                .unwrap_or(0);
-
-            let offset = snippet
-                .lines()
-                .take(comment_lines + 1)
-                .collect::<Vec<_>>()
-                .join("\n")
-                .len();
-
-            init_hi + BytePos(offset as u32 + 2)
+    // Append each group once. Recursing on the suffix copied it once per blank line.
+    let mut result = String::new();
+    while !fields.is_empty() {
+        let (spaces, group_index) = if context.config.struct_field_align_threshold() > 0 {
+            group_aligned_items(context, fields)
         } else {
-            missing_span.lo()
+            ("", fields.len() - 1)
+        };
+        let (group, rest) = fields.split_at(group_index + 1);
+        let end = if let Some(next) = rest.first() {
+            one_line_width = 0;
+            let gap = mk_sp(group.last()?.get_span().hi(), next.get_span().lo());
+            let after_comma = context.snippet_provider.opt_span_after(gap, ",")?;
+            let snippet = context.snippet(mk_sp(after_comma, gap.hi()));
+            let comment = snippet.trim_start_matches(&[' ', '\t'][..]);
+            // Use original byte offsets. Joining lines drops CR bytes and assuming the
+            // comma immediately follows a field can split a UTF-8 comment.
+            if comment.starts_with("//") || comment.starts_with("/*") {
+                let leading = snippet.len() - comment.len();
+                after_comma + BytePos((leading + find_comment_end(comment)?) as u32)
+            } else {
+                after_comma
+            }
+        } else {
+            span.hi()
+        };
+        result.push_str(&rewrite_aligned_items_inner(
+            context,
+            group,
+            mk_sp(span.lo(), end),
+            shape.indent,
+            one_line_width,
+            !rest.is_empty(),
+        )?);
+        result.push_str(spaces);
+        if !rest.is_empty() {
+            result.push_str(&shape.indent.to_string_with_newline(context.config));
         }
-    };
-    let init_span = mk_sp(span.lo(), init_last_pos);
-    let one_line_width = if rest.is_empty() { one_line_width } else { 0 };
-
-    // if another group follows, we must force a separator
-    let force_separator = !rest.is_empty();
-
-    let result = rewrite_aligned_items_inner(
-        context,
-        init,
-        init_span,
-        shape.indent,
-        one_line_width,
-        force_separator,
-    )?;
-    if rest.is_empty() {
-        Some(result + spaces)
-    } else {
-        let rest_span = mk_sp(init_last_pos, span.hi());
-        let rest_str = rewrite_with_alignment(rest, context, shape, rest_span, one_line_width)?;
-        Some(format!(
-            "{}{}\n{}{}",
-            result,
-            spaces,
-            shape.indent.to_string(context.config),
-            rest_str
-        ))
+        fields = rest;
+        span = mk_sp(end, span.hi());
     }
+    Some(result)
 }
 
 fn struct_field_prefix_max_min_width<T: AlignedItem>(

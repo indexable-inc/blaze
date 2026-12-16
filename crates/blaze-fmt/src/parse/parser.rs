@@ -61,7 +61,11 @@ impl<'a> ParserBuilder<'a> {
             Input::File(ref path) => load_file(psess, path, None)?,
             Input::Text(text) => psess
                 .source_map()
-                .new_source_file(crate::span::FileName::Custom("stdin".to_owned()), text),
+                .try_new_source_file(crate::span::FileName::Custom("stdin".to_owned()), text)
+                .map_err(|e| {
+                    psess.emit_error(Span::default(), format!("couldn't load stdin: {e}"));
+                    ParserError::ParserCreationError
+                })?,
         };
         Ok(Parser { psess, file })
     }
@@ -115,7 +119,10 @@ fn parse_mod(psess: &ParseSess, file: &SourceFile) -> Option<ast::Crate> {
             return None;
         }
     };
-    let tree = ra::SourceFile::cast(parse.root()).expect("a source file parses to one");
+    let Some(tree) = ra::SourceFile::cast(parse.root()) else {
+        psess.emit_error(Span::with_root_ctxt(base, base), "expected a source file");
+        return None;
+    };
     let lower = Lower::new(base, edition, &delims);
     let krate = lower.krate(tree);
     match lower.finish() {

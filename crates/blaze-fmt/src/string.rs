@@ -5,6 +5,7 @@
 use crate::config::Config;
 use crate::shape::Shape;
 use crate::utils::{unicode_str_width, wrap_str};
+use core::ops::Range;
 
 const MIN_STRING: usize = 10;
 
@@ -88,10 +89,16 @@ pub(crate) fn rewrite_string<'a>(
     // Snip a line at a time from `stripped_str` until it is used up. Push the snippet
     // onto result.
     let mut cur_max_width = max_width_with_indent;
+    let mut remaining_width = graphemes_width(&graphemes);
+    let urls = if remaining_width > cur_max_width && contains_url_scheme(&stripped_str) {
+        url_ranges(&graphemes)
+    } else {
+        Vec::new()
+    };
     let is_bareline_ok = fmt.line_start.is_empty() || is_whitespace(fmt.line_start);
     loop {
         // All the input starting at cur_start fits on the current line
-        if graphemes_width(&graphemes[cur_start..]) <= cur_max_width {
+        if remaining_width <= cur_max_width {
             for (i, grapheme) in graphemes[cur_start..].iter().enumerate() {
                 if is_new_line(grapheme) {
                     // take care of blank lines
@@ -110,11 +117,13 @@ pub(crate) fn rewrite_string<'a>(
         }
 
         // The input starting at cur_start needs to be broken
-        match break_string(
+        let consumed = match break_string(
             cur_max_width,
             fmt.trim_end,
             fmt.line_end,
             &graphemes[cur_start..],
+            cur_start,
+            &urls,
         ) {
             SnippetState::LineEnd(line, len) => {
                 result.push_str(&line);
@@ -122,13 +131,16 @@ pub(crate) fn rewrite_string<'a>(
                 result.push_str(&indent_with_newline);
                 result.push_str(fmt.line_start);
                 cur_max_width = newline_max_chars;
-                cur_start += len;
+                len
             }
             SnippetState::EndWithLineFeed(line, len) => {
                 if line == "\n" && fmt.trim_end {
-                    result = result.trim_end().to_string();
+                    result = trim_end_but_line_feed(true, result);
                 }
                 result.push_str(&line);
+                if cur_start + len == graphemes.len() {
+                    break;
+                }
                 if is_bareline_ok {
                     // the next line can benefit from the full width
                     cur_max_width = max_width_without_indent;
@@ -137,13 +149,16 @@ pub(crate) fn rewrite_string<'a>(
                     result.push_str(fmt.line_start);
                     cur_max_width = max_width_with_indent;
                 }
-                cur_start += len;
+                len
             }
             SnippetState::EndOfInput(line) => {
                 result.push_str(&line);
                 break;
             }
-        }
+        };
+        let next = cur_start + consumed;
+        remaining_width -= graphemes_width(&graphemes[cur_start..next]);
+        cur_start = next;
     }
 
     result.push_str(fmt.closer);
@@ -155,42 +170,32 @@ pub(crate) fn rewrite_string<'a>(
     )
 }
 
-/// Returns the index to the end of the URL if the split at index of the given string includes a
-/// URL or alike. Otherwise, returns `None`.
-fn detect_url(s: &[&str], index: usize) -> Option<usize> {
-    let start = match s[..=index].iter().rposition(|g| is_whitespace(g)) {
-        Some(pos) => pos + 1,
-        None => 0,
-    };
-    // 8 = minimum length for a string to contain a URL
-    if s.len() < start + 8 {
-        return None;
-    }
-    let split = s[start..].concat();
-    if split.contains("https://")
-        || split.contains("http://")
-        || split.contains("ftp://")
-        || split.contains("file://")
-    {
-        match s[index..].iter().position(|g| is_whitespace(g)) {
-            Some(pos) => Some(index + pos - 1),
-            None => Some(s.len() - 1),
+pub(crate) fn contains_url_scheme(s: &str) -> bool {
+    s.contains("https://") || s.contains("http://") || s.contains("ftp://") || s.contains("file://")
+}
+
+/// Index URL words once, in graphemes. A long punctuation-heavy word can
+/// otherwise be scanned and concatenated again for every break inside it.
+fn url_ranges(graphemes: &[&str]) -> Vec<Range<usize>> {
+    let mut urls = Vec::new();
+    let mut start = 0;
+    for word in graphemes.split(|g| is_whitespace(g)) {
+        let end = start + word.len();
+        if word.contains(&":") && contains_url_scheme(&word.concat()) {
+            urls.push(start..end);
         }
-    } else {
-        None
+        start = end + 1;
     }
+    urls
 }
 
 /// Trims whitespaces to the right except for the line feed character.
-fn trim_end_but_line_feed(trim_end: bool, result: String) -> String {
+fn trim_end_but_line_feed(trim_end: bool, mut result: String) -> String {
     let whitespace_except_line_feed = |c: char| c.is_whitespace() && c != '\n';
-    if trim_end && result.ends_with(whitespace_except_line_feed) {
-        result
-            .trim_end_matches(whitespace_except_line_feed)
-            .to_string()
-    } else {
-        result
+    if trim_end {
+        result.truncate(result.trim_end_matches(whitespace_except_line_feed).len());
     }
+    result
 }
 
 /// Result of breaking a string so it fits in a line and the state it ended in.
@@ -223,7 +228,14 @@ fn not_whitespace_except_line_feed(g: &str) -> bool {
 /// Break the input string at a boundary character around the offset `max_width`. A boundary
 /// character is either a punctuation or a whitespace.
 /// FIXME(issue#3281): We must follow UAX#14 algorithm instead of this.
-fn break_string(max_width: usize, trim_end: bool, line_end: &str, input: &[&str]) -> SnippetState {
+fn break_string(
+    max_width: usize,
+    trim_end: bool,
+    line_end: &str,
+    input: &[&str],
+    start: usize,
+    urls: &[Range<usize>],
+) -> SnippetState {
     let break_at = |index /* grapheme at index is included */| {
         // Take in any whitespaces to the left/right of `input[index]` while
         // preserving line feeds
@@ -247,23 +259,26 @@ fn break_string(max_width: usize, trim_end: bool, line_end: &str, input: &[&str]
             }
         }
 
-        let mut index_plus_ws = index;
+        let mut index_plus_ws = input.len() - 1;
         for (i, grapheme) in input[index + 1..].iter().enumerate() {
-            if !trim_end && is_new_line(grapheme) {
-                return SnippetState::EndWithLineFeed(
-                    input[0..=index + 1 + i].concat(),
-                    index + 2 + i,
-                );
+            if is_new_line(grapheme) {
+                let end = index + 1 + i;
+                let mut line = trim_end_but_line_feed(trim_end, input[..end].concat());
+                line.push('\n');
+                return SnippetState::EndWithLineFeed(line, end + 1);
             } else if not_whitespace_except_line_feed(grapheme) {
                 index_plus_ws = index + i;
                 break;
             }
         }
 
-        if trim_end {
-            SnippetState::LineEnd(input[0..=index_minus_ws].concat(), index_plus_ws + 1)
+        let last = if trim_end { index_minus_ws } else { index_plus_ws };
+        let line = input[..=last].concat();
+        if index_plus_ws + 1 == input.len() {
+            // A URL or trailing whitespace can consume the entire remaining input.
+            SnippetState::EndOfInput(trim_end_but_line_feed(trim_end, line))
         } else {
-            SnippetState::LineEnd(input[0..=index_plus_ws].concat(), index_plus_ws + 1)
+            SnippetState::LineEnd(line, index_plus_ws + 1)
         }
     };
 
@@ -272,6 +287,9 @@ fn break_string(max_width: usize, trim_end: bool, line_end: &str, input: &[&str]
         let mut cur_width = 0;
         let mut cur_index = 0;
         for (i, grapheme) in input.iter().enumerate() {
+            if is_new_line(grapheme) {
+                return break_at(i);
+            }
             cur_width += unicode_str_width(grapheme);
             cur_index = i;
             if cur_width > max_width {
@@ -296,18 +314,10 @@ fn break_string(max_width: usize, trim_end: bool, line_end: &str, input: &[&str]
         // - extra whitespaces to the right can be trimmed
         return break_at(max_width_index_in_input - 1);
     }
-    if let Some(url_index_end) = detect_url(input, max_width_index_in_input) {
-        let index_plus_ws = url_index_end
-            + input[url_index_end..]
-                .iter()
-                .skip(1)
-                .position(|grapheme| not_whitespace_except_line_feed(grapheme))
-                .unwrap_or(0);
-        return if trim_end {
-            SnippetState::LineEnd(input[..=url_index_end].concat(), index_plus_ws + 1)
-        } else {
-            SnippetState::LineEnd(input[..=index_plus_ws].concat(), index_plus_ws + 1)
-        };
+    let split = start + max_width_index_in_input;
+    let next_url = urls.partition_point(|url| url.end <= split);
+    if let Some(url) = urls.get(next_url).filter(|url| url.contains(&split)) {
+        return break_at(url.end - start - 1);
     }
 
     match input[0..max_width_index_in_input]
@@ -317,7 +327,7 @@ fn break_string(max_width: usize, trim_end: bool, line_end: &str, input: &[&str]
         // Found a whitespace and what is on its left side is big enough.
         Some(index) if index >= MIN_STRING => break_at(index),
         // No whitespace found, try looking for a punctuation instead
-        _ => match (0..max_width_index_in_input)
+        Some(_) | None => match (0..max_width_index_in_input)
             .rev()
             .skip_while(|pos| !is_valid_linebreak(input, *pos))
             .next()
@@ -326,7 +336,7 @@ fn break_string(max_width: usize, trim_end: bool, line_end: &str, input: &[&str]
             Some(index) if index >= MIN_STRING => break_at(index),
             // Either no boundary character was found to the left of `input[max_chars]`, or the line
             // got too small. We try searching for a boundary character to the right.
-            _ => match (max_width_index_in_input..input.len())
+            Some(_) | None => match (max_width_index_in_input..input.len())
                 .skip_while(|pos| !is_valid_linebreak(input, *pos))
                 .next()
             {

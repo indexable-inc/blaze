@@ -487,16 +487,8 @@ pub(crate) fn rewrite_macro_def(
         ";",
         |branch| branch.span.lo(),
         |branch| branch.span.hi(),
-        |branch| match branch.rewrite(context, arm_shape, multi_branch_style) {
-            Ok(v) => Ok(v),
-            // if the rewrite returned None because a macro could not be rewritten, then return the
-            // original body
-            // TODO(ding-young) report rewrite error even if we return Ok with original snippet
-            Err(_) if context.macro_rewrite_failure.get() => {
-                Ok(context.snippet(branch.body).trim().to_string())
-            }
-            Err(e) => Err(e),
-        },
+        // A failed arm must preserve the whole definition, including matcher and delimiters.
+        |branch| branch.rewrite(context, arm_shape, multi_branch_style),
         context.snippet_provider.span_after(span, "{"),
         span.hi(),
         false,
@@ -526,62 +518,57 @@ pub(crate) fn rewrite_macro_def(
     Ok(result)
 }
 
-fn register_metavariable(
-    map: &mut HashMap<String, String>,
-    result: &mut String,
-    name: &str,
-    dollar_count: usize,
-) {
-    let mut new_name = "$".repeat(dollar_count - 1);
-    let mut old_name = "$".repeat(dollar_count);
-
-    new_name.push('z');
-    new_name.push_str(name);
-    old_name.push_str(name);
-
-    result.push_str(&new_name);
-    map.insert(old_name, new_name);
-}
-
-// Replaces `$foo` with `zfoo`. We must check for name overlap to ensure we
-// aren't causing problems.
-// This should also work for escaped `$` variables, where we leave earlier `$`s.
-fn replace_names(input: &str) -> Option<(String, HashMap<String, String>)> {
-    // Each substitution will require five or six extra bytes.
-    let mut result = String::with_capacity(input.len() + 64);
-    let mut substs = HashMap::new();
-    let mut dollar_count = 0;
-    let mut cur_name = String::new();
-
-    for (kind, c) in CharClasses::new(input.chars()) {
-        if kind != FullCodeCharKind::Normal {
+// Substitute only complete, contiguous metavariables. Repetitions, escaped dollars and
+// intervening trivia need token-level handling, so leave those definitions intact.
+fn replace_names(input: &str) -> Option<(String, HashMap<&str, usize>)> {
+    let mut result = String::with_capacity(input.len());
+    let mut names = HashMap::new();
+    for (kind, (i, c)) in CharClasses::new(input.char_indices()) {
+        if kind == FullCodeCharKind::Normal && c == '$' {
+            let rest = &input[i + 1..];
+            let first = rest.chars().next()?;
+            if first != '_' && !blaze_unicode::is_xid_start(first) {
+                return None;
+            }
+            let name = rest.split(|c| !blaze_unicode::is_xid_continue(c)).next()?;
+            *names.entry(name).or_insert(0) += 1;
+            result.push('z');
+        } else {
             result.push(c);
-        } else if c == '$' {
-            dollar_count += 1;
-        } else if dollar_count == 0 {
-            result.push(c);
-        } else if !c.is_alphanumeric() && !cur_name.is_empty() {
-            // Terminates a name following one or more dollars.
-            register_metavariable(&mut substs, &mut result, &cur_name, dollar_count);
-
-            result.push(c);
-            dollar_count = 0;
-            cur_name.clear();
-        } else if c == '(' && cur_name.is_empty() {
-            // FIXME: Support macro def with repeat.
-            return None;
-        } else if c.is_alphanumeric() || c == '_' {
-            cur_name.push(c);
         }
     }
 
-    if !cur_name.is_empty() {
-        register_metavariable(&mut substs, &mut result, &cur_name, dollar_count);
+    // A real identifier must never be mistaken for a placeholder.
+    if !names.is_empty() {
+        for word in input.split(|c| !blaze_unicode::is_xid_continue(c)) {
+            if let Some(name) = word.strip_prefix('z') {
+                if names.contains_key(name) {
+                    return None;
+                }
+            }
+        }
     }
+    Some((result, names))
+}
 
-    debug!("replace_names `{}` {:?}", result, substs);
-
-    Some((result, substs))
+fn restore_names(body: String, mut names: HashMap<&str, usize>) -> Option<String> {
+    if names.is_empty() {
+        return Some(body);
+    }
+    let mut restored = String::with_capacity(body.len());
+    let separator = |c| !blaze_unicode::is_xid_continue(c);
+    for part in body.split_inclusive(separator) {
+        if let Some(rest) = part.strip_prefix('z') {
+            if let Some(count) = names.get_mut(rest.trim_end_matches(separator)) {
+                *count = count.checked_sub(1)?;
+                restored.push('$');
+                restored.push_str(rest);
+                continue;
+            }
+        }
+        restored.push_str(part);
+    }
+    names.values().all(|&n| n == 0).then_some(restored)
 }
 
 /// The column a macro branch's body is indented from in the source, the source's twin of the
@@ -751,10 +738,10 @@ impl MacroArgKind {
             MacroArgKind::MetaVariable(ty, ref name) => Ok(format!("${name}:{ty}")),
             MacroArgKind::Repeat(delim_tok, ref args, ref another, ref tok) => {
                 let (lhs, inner, rhs) = rewrite_delimited_inner(delim_tok, args)?;
-                let another = another
-                    .as_ref()
-                    .and_then(|a| a.rewrite(context, shape, use_multiple_lines).ok())
-                    .unwrap_or_else(|| "".to_owned());
+                let another = match another {
+                    Some(arg) => arg.rewrite(context, shape, use_multiple_lines)?,
+                    None => String::new(),
+                };
                 let repeat_tok = pprust::token_to_string(tok);
 
                 Ok(format!("${lhs}{inner}{rhs}{another}{repeat_tok}"))
@@ -1397,7 +1384,7 @@ impl MacroBranch {
         // A line left unformatted (a macro call the formatter could not parse, a skipped item)
         // goes back to the column it had in the source: what `dedent_macro_body` took off.
         let source_indent_str = " ".repeat(source_indent);
-        let mut new_body = LineClasses::new(new_body_snippet.snippet.trim_end())
+        let new_body = LineClasses::new(new_body_snippet.snippet.trim_end())
             .enumerate()
             .fold(
                 (String::new(), true),
@@ -1414,18 +1401,8 @@ impl MacroBranch {
             )
             .0;
 
-        // Undo our replacement of macro variables.
-        // FIXME: this could be *much* more efficient.
-        for (old, new) in &substs {
-            if old_body.contains(new) {
-                debug!("rewrite_macro_def: bailing matching variable: `{}`", new);
-                return Err(RewriteError::MacroFailure {
-                    kind: MacroErrorKind::ReplaceMacroVariable,
-                    span: self.span,
-                });
-            }
-            new_body = new_body.replace(new, old);
-        }
+        let new_body = restore_names(new_body, substs)
+            .macro_error(MacroErrorKind::ReplaceMacroVariable, self.span)?;
 
         if has_block_body {
             result += new_body.trim();

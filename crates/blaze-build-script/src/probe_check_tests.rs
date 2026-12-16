@@ -349,3 +349,16 @@ fn probe_check_records_round_trip() {
     assert_eq!(records.writes, 1);
     println!("probe_check: records round-trip");
 }
+
+#[test]
+fn stored_answer_must_match_the_question_kind() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let checker = FakeChecker { id: id(), rows: &[], calls: Cell::new(0) };
+    let mut records = MemRecords::new(alloc);
+    let args = ["--print=cfg"];
+    let key = key_of(&args, "", &QUIET, &checker.id, alloc);
+    records.put(&key, &encode(&Stored::Accepted, alloc)).expect("planted compile record");
+    let print = asked(&args, "", &QUIET, alloc).expect("print probe");
+    assert!(matches!(answer(&print, &checker, &mut records, alloc), Err(Stop::Malformed { at: 0, .. })));
+    assert_eq!(checker.calls.get(), 0);
+}

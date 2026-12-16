@@ -29,14 +29,53 @@ pub const MOST_PACKS: usize = 1024;
 pub const MOST_ALTERNATES: usize = 16;
 /// The most index entries, and the most worktree entries walked for untracked files.
 pub const MOST_ENTRIES: u32 = 4 << 20;
+pub(crate) const MOST_WORKTREE_DEPTH: usize = 128;
+/// Bound prefix expansion in v4 before copying or retaining the path.
+const MOST_INDEX_PATH: usize = 4096;
 
 /// The object folders: the repository's, then each alternate's.
 pub(crate) struct Store<'a> {
     dirs: Scratch<'a, Guarded<'a, CapString>>,
+    packs: Option<Scratch<'a, Pack<'a>>>,
 }
 
 fn hex_str(oid: &Oid) -> [u8; 40] {
     oid.hex()
+}
+
+/// One snapshot per store. Only open packs reached by a lookup, and share their
+/// verified bytes and reverse index across every blob compared by status.
+struct Pack<'a> {
+    id: Oid,
+    index_path: Guarded<'a, CapString>,
+    path: Guarded<'a, CapString>,
+    index: Option<Scratch<'a, u8>>,
+    offsets: Option<ReverseIndex<'a>>,
+}
+
+struct ReverseIndex<'a> {
+    end: u64,
+    starts: Scratch<'a, u64>,
+}
+
+impl<'a> Pack<'a> {
+    fn index(&mut self, files: &mut impl GitFiles) -> Result<(Idx<'_>, &str, &mut Option<ReverseIndex<'a>>), Refused> using alloc: Alloc<'a> {
+        let file = StoreFile::Idx(self.id);
+        let refuse = |(at, why)| Refused::Store { file, at, why };
+        if self.index.is_none() {
+            let mut bytes = Scratch::new();
+            if !files.read(&self.index_path.0, &mut bytes) {
+                return Err(refuse((0, store::StoreWhy::IdxShort)));
+            }
+            let idx = Idx::parse(&bytes, MOST_IDX_OBJECTS).map_err(refuse)?;
+            idx.verify_checksum().map_err(refuse)?;
+            idx.verify_ordering().map_err(refuse)?;
+            self.index = Some(bytes);
+        }
+        let bytes = self.index.as_ref().ok_or(refuse((0, store::StoreWhy::IdxShort)))?;
+        let idx = Idx::parse(bytes, MOST_IDX_OBJECTS).map_err(refuse)?;
+        Ok((idx, self.path.0.as_str(), &mut self.offsets))
+    }
 }
 
 impl<'a> Store<'a> {
@@ -73,11 +112,14 @@ impl<'a> Store<'a> {
                 return Err(Refused::MultiPackIndex);
             }
         }
-        Ok(Store { dirs })
+        Ok(Store { dirs, packs: None })
     }
 
     /// The `pack-<id>` names under each folder, sorted.
-    fn packs(&self, files: &mut impl GitFiles) -> Result<Scratch<'a, (usize, Oid)>, Refused> using alloc: Alloc<'a> {
+    fn packs(&mut self, files: &mut impl GitFiles) -> Result<&mut [Pack<'a>], Refused> using alloc: Alloc<'a> {
+        if let Some(ref mut packs) = self.packs {
+            return Ok(packs.as_mut_slice());
+        }
         let mut out = Scratch::new();
         for (at, dir) in self.dirs.iter().enumerate() {
             let mut names = Scratch::new();
@@ -88,10 +130,16 @@ impl<'a> Store<'a> {
                 if out.len() == MOST_PACKS {
                     return Err(Refused::TooManyPacks);
                 }
-                out.push((at, id));
+                out.push(Pack {
+                    id,
+                    index_path: self.pack_path(at, &id, ".idx"),
+                    path: self.pack_path(at, &id, ".pack"),
+                    index: None,
+                    offsets: None,
+                });
             }
         }
-        Ok(out)
+        Ok(self.packs.insert(out).as_mut_slice())
     }
 
     fn pack_path(&self, dir: usize, id: &Oid, ext: &str) -> Guarded<'a, CapString> using alloc: Alloc<'a> {
@@ -104,12 +152,13 @@ impl<'a> Store<'a> {
     /// Borrow the verified body while the decoder's output is live. The git fetch
     /// decoder owns its output format, so neither loose nor packed bytes need a copy.
     pub(crate) fn read<R>(
-        &self, oid: &Oid, files: &mut impl GitFiles, inspect: impl FnOnce(Kind, &[u8]) -> R,
+        &mut self, oid: &Oid, files: &mut impl GitFiles, inspect: impl FnOnce(Kind, &[u8]) -> R,
     ) -> Result<R, Refused> using alloc: Alloc<'a> {
         let hex = hex_str(oid);
         let hex = core::str::from_utf8(&hex).expect("hex");
         let mut file = Scratch::new();
         for dir in self.dirs.iter() {
+            file.clear();
             let mut path = crate::git::join(&dir.0, &hex[..2]);
             path.0.push('/');
             path.0.push_str(&hex[2..]);
@@ -121,16 +170,11 @@ impl<'a> Store<'a> {
             }
         }
         let packs = self.packs(files)?;
-        for (dir, pack) in packs.iter() {
-            file.clear();
-            let idx_path = self.pack_path(*dir, pack, ".idx");
-            if !files.read(&idx_path.0, &mut file) {
-                return Err(Refused::Store { file: StoreFile::Idx(*pack), at: 0, why: store::StoreWhy::IdxShort });
-            }
-            let idx = Idx::parse(&file, MOST_IDX_OBJECTS).map_err(|(at, why)| Refused::Store { file: StoreFile::Idx(*pack), at, why })?;
+        for pack in packs.iter_mut() {
+            let id = pack.id;
+            let (idx, path, offsets) = pack.index(files)?;
             let Ok(found) = idx.search(oid) else { continue };
-            let pack_path = self.pack_path(*dir, pack, ".pack");
-            return read_packed(&idx, found, *pack, &pack_path.0, oid, files, inspect);
+            return read_packed(&idx, found, id, path, oid, files, inspect, offsets);
         }
         Err(Refused::ObjectMissing(*oid))
     }
@@ -138,25 +182,19 @@ impl<'a> Store<'a> {
     /// git's abbreviation of `oid` (`find_unique_abbrev` in git 2.51's object-name.c): at least
     /// `ceil((msb(n) + 1) / 2)` and at least 7 hex digits, `n` the objects of every pack index,
     /// then lengthened until no other object (packed or loose) shares the prefix.
-    pub(crate) fn abbrev(&self, oid: &Oid, files: &mut impl GitFiles) -> Result<usize, Refused> using alloc: Alloc<'a> {
+    pub(crate) fn abbrev(&mut self, oid: &Oid, files: &mut impl GitFiles) -> Result<usize, Refused> using alloc: Alloc<'a> {
         self.abbrev_min(oid, None, files)
     }
 
     /// git's abbreviation of `oid` with an optional explicit minimum length (`--short=N` clamps
     /// `N` to `4..=40`; `None` uses git's auto length `max(7, ceil((msb(n) + 1) / 2))`), lengthened
     /// until unique across every pack index and loose object in the object store.
-    pub(crate) fn abbrev_min(&self, oid: &Oid, min_len: Option<usize>, files: &mut impl GitFiles) -> Result<usize, Refused> using alloc: Alloc<'a> {
+    pub(crate) fn abbrev_min(&mut self, oid: &Oid, min_len: Option<usize>, files: &mut impl GitFiles) -> Result<usize, Refused> using alloc: Alloc<'a> {
         let mut count: u64 = 0;
         let mut shared = 0;
-        let mut file = Scratch::new();
         let packs = self.packs(files)?;
-        for (dir, pack) in packs.iter() {
-            file.clear();
-            let idx_path = self.pack_path(*dir, pack, ".idx");
-            if !files.read(&idx_path.0, &mut file) {
-                return Err(Refused::Store { file: StoreFile::Idx(*pack), at: 0, why: store::StoreWhy::IdxShort });
-            }
-            let idx = Idx::parse(&file, MOST_IDX_OBJECTS).map_err(|(at, why)| Refused::Store { file: StoreFile::Idx(*pack), at, why })?;
+        for pack in packs.iter_mut() {
+            let (idx, _, _) = pack.index(files)?;
             count += u64::from(idx.len());
             shared = shared.max(idx.shared_hex(oid));
         }
@@ -167,8 +205,8 @@ impl<'a> Store<'a> {
             let path = crate::git::join(&dir.0, &hex_text[..2]);
             files.list(&path.0, &mut names);
             for name in names.iter() {
-                if name.len() == 38 && name.as_bytes() != &hex[2..] {
-                    let same = name.bytes().zip(hex[2..].iter()).take_while(|(a, b)| a == *b).count();
+                if name.len() == 38 && name.bytes().all(|b| b.is_ascii_hexdigit()) && !name.as_bytes().eq_ignore_ascii_case(&hex[2..]) {
+                    let same = name.bytes().zip(hex[2..].iter()).take_while(|(a, b)| a.eq_ignore_ascii_case(*b)).count();
                     shared = shared.max(2 + same);
                 }
             }
@@ -187,36 +225,73 @@ impl<'a> Store<'a> {
 /// The packed object at `found` in `idx`: its chain of deltas walked back to a whole object
 /// (each step a ranged read of the entry), then applied forward. Iterative, capped at
 /// [`MOST_DEPTH`].
-fn read_packed<R>(
+fn read_packed<'a, R>(
     idx: &Idx<'_>, found: u32, pack: Oid, path: &str, oid: &Oid,
     files: &mut impl GitFiles, inspect: impl FnOnce(Kind, &[u8]) -> R,
-) -> Result<R, Refused> using alloc: Alloc<'_> {
+    reverse: &mut Option<ReverseIndex<'a>>,
+) -> Result<R, Refused> using alloc: Alloc<'a> {
     let mut out = blaze_own::Vec::new_in(alloc);
     let refuse = |at: u64, why| Refused::Store { file: StoreFile::Pack(pack), at, why };
     let idx_refuse = |(at, why)| Refused::Store { file: StoreFile::Idx(pack), at, why };
     let size = match files.stat(path) {
         Some(stat) if stat.kind == FileKind::File && stat.size >= 32 => stat.size,
-        _ => return Err(refuse(0, store::StoreWhy::Entry(blaze_git_fetch::PackWhy::Short))),
+        Some(_) | None => return Err(refuse(0, store::StoreWhy::Entry(blaze_git_fetch::PackWhy::Short))),
     };
     let pack_end = size - 20;
     let mut window = Scratch::new();
+    use blaze_git_fetch::PackWhy;
+    if !files.read_range(path, 0, 12, &mut window) || window.len() != 12 {
+        return Err(refuse(0, store::StoreWhy::Entry(PackWhy::Short)));
+    }
+    if &window[..4] != b"PACK" {
+        return Err(refuse(0, store::StoreWhy::Entry(PackWhy::Magic)));
+    }
+    let version = be(&window, 4).ok_or(refuse(4, store::StoreWhy::Entry(PackWhy::Short)))?;
+    if !matches!(version, 2 | 3) {
+        return Err(refuse(4, store::StoreWhy::Entry(PackWhy::Version { version })));
+    }
+    if be(&window, 8) != Some(idx.len()) {
+        return Err(refuse(8, store::StoreWhy::Entry(PackWhy::Header)));
+    }
+    // Build the reverse index once. Every OFS base must land on a real boundary.
+    let offsets = match reverse {
+        Some(table) if table.end == pack_end => &table.starts,
+        Some(_) => return Err(refuse(0, store::StoreWhy::Entry(PackWhy::Header))),
+        None => {
+            let mut offsets = Scratch::new();
+            offsets.try_reserve_exact(idx.len() as usize).map_err(|why| refuse(0, store::StoreWhy::Entry(PackWhy::Alloc(why))))?;
+            for entry in 0..idx.len() {
+                offsets.push(idx.offset(entry, pack_end).map_err(idx_refuse)?);
+            }
+            offsets.sort_unstable();
+            if offsets.first() != Some(&12) || offsets.windows(2).any(|pair| pair[0] == pair[1]) {
+                return Err(refuse(12, store::StoreWhy::Entry(PackWhy::Header)));
+            }
+            &reverse.insert(ReverseIndex { end: pack_end, starts: offsets }).starts
+        }
+    };
     let mut read_entry = |at: u64, window: &mut Vec<u8>| -> Result<store::EntryHead, Refused> {
-        let end = idx.entry_end(at, pack_end).map_err(idx_refuse)?;
+        let slot = offsets.binary_search(&at).map_err(|_| refuse(at, store::StoreWhy::Entry(PackWhy::Header)))?;
+        let end = offsets.get(slot + 1).copied().unwrap_or(pack_end);
         if end - at > MOST_OBJECT * 2 + 64 {
             return Err(refuse(at, store::StoreWhy::Entry(blaze_git_fetch::PackWhy::ObjectOver { size: end - at, most: MOST_OBJECT * 2 + 64 })));
         }
         window.clear();
         let read = with alloc = alloc { files.read_range(path, at, end - at, window) };
-        if !read {
+        if !read || window.len() as u64 != end - at {
             return Err(refuse(at, store::StoreWhy::Entry(blaze_git_fetch::PackWhy::Header)));
         }
         store::entry_head(window).map_err(|why| refuse(at, why))
     };
     let mut chain = Scratch::new();
+    let mut seen = blaze_own::BTreeSet::new_in(alloc);
     let mut at = idx.offset(found, pack_end).map_err(idx_refuse)?;
     let kind = loop {
         if chain.len() > MOST_DEPTH {
             return Err(Refused::DepthOver { pack });
+        }
+        if !seen.try_insert(at).map_err(|e| refuse(at, store::StoreWhy::Entry(PackWhy::Alloc(e.why))))? {
+            return Err(refuse(at, store::StoreWhy::Entry(PackWhy::Header)));
         }
         let head = read_entry(at, &mut window)?;
         match head.base {
@@ -227,8 +302,8 @@ fn read_packed<R>(
             Base::Ofs { back } => {
                 chain.push(at);
                 at = match at.checked_sub(back) {
-                    Some(base) if base >= 12 => base,
-                    _ => return Err(refuse(at, store::StoreWhy::Entry(blaze_git_fetch::PackWhy::BaseOffset { back }))),
+                    Some(base) if back != 0 && offsets.binary_search(&base).is_ok() => base,
+                    Some(_) | None => return Err(refuse(at, store::StoreWhy::Entry(blaze_git_fetch::PackWhy::BaseOffset { back }))),
                 };
             }
             Base::Ref { base } => {
@@ -253,7 +328,7 @@ fn read_packed<R>(
 }
 
 pub(crate) fn read_commit<'a, R>(
-    store: &Store<'a>, oid: &Oid, files: &mut impl GitFiles,
+    store: &mut Store<'a>, oid: &Oid, files: &mut impl GitFiles,
     inspect: impl FnOnce(&Commit<'_>) -> Result<R, Refused>,
 ) -> Result<R, Refused> using alloc: Alloc<'a> {
     store.read(oid, files, |kind, body| {
@@ -526,7 +601,8 @@ pub(crate) struct Index<'i> {
 }
 
 fn be(bytes: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
+    let [a, b, c, d, ..] = bytes.get(at..)? else { return None };
+    Some(u32::from_be_bytes([*a, *b, *c, *d]))
 }
 
 /// `.git/index`, versions 2 to 4 (git's index-format documentation): the header `DIRC`, the
@@ -534,8 +610,8 @@ fn be(bytes: &[u8], at: usize) -> Option<u32> {
 /// when bit 14 is set, version 3 on); its path NUL-terminated and padded to 8 bytes (2, 3), or
 /// in version 4 a varint of bytes to drop from the previous path then the rest NUL-terminated.
 /// Extensions follow, each a 4-byte signature and a 4-byte size; `TREE` gives the cache tree's
-/// root, the others are skipped by their size, except `link` (a split index) and `sdir` (a
-/// sparse index), refused. The trailing checksum is not verified per read: git verifies it
+/// root. Unknown optional extensions start with an uppercase letter and can be skipped.
+/// Mandatory extensions are refused. The trailing checksum is not verified per read: git verifies it
 /// itself only on `fsck`, and a hostile index can lie in its entries just as well.
 pub(crate) fn parse_index<'i>(bytes: &[u8]) -> Result<Index<'i>, Refused> using alloc: Alloc<'i> {
     let bad = |at: usize| Refused::IndexMalformed { at: at as u64 };
@@ -551,7 +627,7 @@ pub(crate) fn parse_index<'i>(bytes: &[u8]) -> Result<Index<'i>, Refused> using 
         return Err(Refused::TooManyEntries);
     }
     let end = bytes.len() - 20;
-    let mut entries = Scratch::new();
+    let mut entries: Scratch<'i, Entry<'i>> = Scratch::new();
     let mut at = 12;
     let mut previous = Scratch::new();
     for _ in 0..count {
@@ -570,6 +646,10 @@ pub(crate) fn parse_index<'i>(bytes: &[u8]) -> Result<Index<'i>, Refused> using 
             let extended = u16::from_be_bytes([bytes[at], bytes[at + 1]]);
             if extended & 0x4000 != 0 {
                 return Err(Refused::SparseCheckout);
+            }
+            if extended != 0 {
+                // Intent-to-add cannot certify a clean cache tree; other bits are reserved.
+                return Err(bad(at));
             }
             at += 2;
         }
@@ -593,10 +673,16 @@ pub(crate) fn parse_index<'i>(bytes: &[u8]) -> Result<Index<'i>, Refused> using 
             let kept = previous.len() - drop as usize;
             previous.truncate(kept);
             let nul = bytes[pos..end].iter().position(|b| *b == 0).ok_or(bad(pos))?;
+            if nul > MOST_INDEX_PATH - kept {
+                return Err(bad(start));
+            }
             previous.extend_from_slice(&bytes[pos..pos + nul]);
             at = pos + nul + 1;
         } else {
             let nul = bytes[at..end].iter().position(|b| *b == 0).ok_or(bad(at))?;
+            if nul > MOST_INDEX_PATH {
+                return Err(bad(start));
+            }
             previous.clear();
             previous.extend_from_slice(&bytes[at..at + nul]);
             let length = at + nul - start;
@@ -606,8 +692,16 @@ pub(crate) fn parse_index<'i>(bytes: &[u8]) -> Result<Index<'i>, Refused> using 
             }
         }
         let path = core::str::from_utf8(&previous).map_err(|_| Refused::QuotedPath)?;
+        if path.bytes().filter(|&b| b == b'/').count() > MOST_WORKTREE_DEPTH {
+            return Err(Refused::WorktreeDepth);
+        }
         if !index_path_ok(path) {
             return Err(Refused::IndexPath { at: start as u64 });
+        }
+        if usize::from(flags & 0xfff) != path.len().min(0xfff)
+            || entries.last().is_some_and(|entry| entry.path.as_bytes() >= path.as_bytes())
+        {
+            return Err(bad(start));
         }
         entries.push(Entry {
             path: GuardedString::from_str(path),
@@ -623,28 +717,40 @@ pub(crate) fn parse_index<'i>(bytes: &[u8]) -> Result<Index<'i>, Refused> using 
         });
     }
     let mut root_tree = None;
+    let mut saw_tree = false;
     while at < end {
         if at + 8 > end {
             return Err(bad(at));
         }
         let signature = &bytes[at..at + 4];
         let size = be(bytes, at + 4).ok_or(bad(at))? as usize;
-        let data = bytes.get(at + 8..at + 8 + size).filter(|_| at + 8 + size <= end).ok_or(bad(at))?;
+        let data = bytes[at + 8..end].get(..size).ok_or(bad(at))?;
         match signature {
             b"link" | b"sdir" => return Err(Refused::SparseCheckout),
             b"TREE" => {
+                if saw_tree {
+                    return Err(bad(at));
+                }
+                saw_tree = true;
                 // The root: an empty path, its entry count (-1 when invalid), a space, its
                 // subtree count, a newline, then its id when valid.
                 let line_end = data.iter().position(|b| *b == b'\n').ok_or(bad(at + 8))?;
                 let head = core::str::from_utf8(&data[..line_end]).map_err(|_| bad(at + 8))?;
                 let counts = head.strip_prefix('\0').ok_or(bad(at + 8))?;
-                let (entry_count, _) = counts.split_once(' ').ok_or(bad(at + 8))?;
-                if !entry_count.starts_with('-') {
+                let (entry_count, subtrees) = counts.split_once(' ').ok_or(bad(at + 8))?;
+                if subtrees.parse::<u32>().is_err() {
+                    return Err(bad(at + 8));
+                }
+                if entry_count != "-1" {
+                    if entry_count.parse::<u32>() != Ok(count) {
+                        return Err(bad(at + 8));
+                    }
                     let id = data.get(line_end + 1..line_end + 21).ok_or(bad(at + 8))?;
                     root_tree = Some(Oid(id.try_into().expect("20 bytes")));
                 }
             }
-            _ => {}
+            _ if signature[0].is_ascii_uppercase() => {}
+            _ => return Err(bad(at)),
         }
         at += 8 + size;
     }
@@ -674,7 +780,9 @@ fn config_changes_status(config: &[u8]) -> bool {
 /// `verify_path`): relative, no empty, `.` or `..` component, and no `.git` component in any
 /// case. Anything else would make `status` stat a file outside the worktree or inside `.git`.
 fn index_path_ok(path: &str) -> bool {
-    !path.is_empty() && path.split('/').all(|part| !part.is_empty() && part != "." && part != ".." && !part.eq_ignore_ascii_case(".git"))
+    !path.is_empty()
+        && !path.bytes().any(|b| matches!(b, 0 | b'\\' | b':'))
+        && path.split('/').all(|part| !part.is_empty() && part != "." && part != ".." && !part.eq_ignore_ascii_case(".git"))
 }
 
 /// A path as `status --porcelain` prints it, when git would print it unquoted (no control
@@ -712,7 +820,7 @@ pub(crate) fn whole<'a>(gitdir: &str, common: &str, work: &str, untracked: bool,
         tracked_line(entry, work, common, &prepared, files, &mut store, &mut out.0)?;
     }
     if untracked {
-        let walk = Walk { work, gitdir, index: &prepared.index, all };
+        let walk = Walk { work, common, index: &prepared.index, all };
         let mut ignores = crate::git_ignore::Ignores::new();
         let mut found = Scratch::new();
         let mut seen = 0u32;
@@ -764,31 +872,7 @@ fn prepare<'a>(gitdir: &str, common: &str, work: &str, head_tree: Oid, files: &m
     if files.read(&crate::git::join(common, "config").0, &mut config) && config_changes_status(&config) {
         return Err(Refused::ConfigNotRead);
     }
-    // Every attributes file is read; any byte-changing form but `* text=auto` at the top is
-    // refused by name, so `text_auto` is the one rule in force, on every path or on none.
-    let mut attributes = Scratch::new();
-    // The top files first, so that a nested file is read knowing whether `text=auto` is already
-    // on every path. (The index's byte order puts `.config/.gitattributes` before the top
-    // `.gitattributes`, so one pass would not do.)
-    use crate::git_attributes::{AttributesFile, sets_text_auto};
-    let mut text_auto = false;
-    if index.entries.iter().any(|entry| entry.path.as_str() == ".gitattributes") && files.read(&crate::git::join(work, ".gitattributes").0, &mut attributes) {
-        text_auto |= sets_text_auto(&attributes, AttributesFile::Top)?;
-    }
-    attributes.clear();
-    if files.read(&crate::git::join(common, "info/attributes").0, &mut attributes) {
-        text_auto |= sets_text_auto(&attributes, AttributesFile::Top)?;
-    }
-    let nested = AttributesFile::Nested { top_sets_auto: text_auto };
-    for entry in index.entries.iter() {
-        if entry.path.ends_with("/.gitattributes") {
-            attributes.clear();
-            if files.read(&crate::git::join(work, &entry.path).0, &mut attributes) {
-                // A nested file adds no path the top rule does not already cover.
-                sets_text_auto(&attributes, nested)?;
-            }
-        }
-    }
+    let text_auto = crate::git_attributes::checkout_text_auto(&index, work, common, files)?;
     Ok(Prepared { index, index_time, text_auto })
 }
 
@@ -853,7 +937,7 @@ fn tracked_line<'a>(entry: &Entry<'_>, work: &str, common: &str, prepared: &Prep
                 // git convert.c `crlf_to_git` under CRLF_AUTO: a text file with CR LF pairs is
                 // converted unless its index blob is text holding CR LF already.
                 if crate::git_attributes::auto_may_convert(&content) {
-                    let opened = match store.take() {
+                    let mut opened = match store.take() {
                         Some(opened) => opened,
                         None => Store::open(common, files)?,
                     };
@@ -896,7 +980,7 @@ fn within(region: &str, path: &str) -> bool {
 /// `info/exclude`), the index and the mode (`all`: every file; else git's default collapse).
 struct Walk<'w, 'a> {
     work: &'w str,
-    gitdir: &'w str,
+    common: &'w str,
     index: &'w Index<'a>,
     all: bool,
 }
@@ -912,6 +996,10 @@ impl<'a> Walk<'_, 'a> {
         if dir.is_empty() {
             return !self.index.entries.is_empty();
         }
+        self.below(dir).first().is_some_and(|entry| within(dir, &entry.path))
+    }
+
+    fn below(&self, dir: &str) -> &[Entry<'a>] {
         // The paths under `dir/` are together in byte order: the first path not before `dir/`
         // (compared without making it) is under it, or none is.
         let d = dir.as_bytes();
@@ -926,7 +1014,7 @@ impl<'a> Walk<'_, 'a> {
                 core::cmp::Ordering::Equal => path[d.len()] < b'/',
             }
         });
-        self.index.entries.get(at).is_some_and(|entry| within(dir, &entry.path) && entry.path.len() > dir.len())
+        &self.index.entries[at..]
     }
 
     /// The untracked files under `rel` (`""`: the root), in porcelain form, pushed to `found` in
@@ -936,6 +1024,9 @@ impl<'a> Walk<'_, 'a> {
     /// the walk ends at the first such file: whether there is one. Bounded by [`MOST_ENTRIES`]
     /// names; ignore files are read once each per walk (`ignores`).
     fn untracked(&self, rel: &str, first: bool, files: &mut impl GitFiles, ignores: &mut crate::git_ignore::Ignores<'a>, found: &mut Scratch<'a, Guarded<'a, CapString>>, seen: &mut u32) -> Result<bool, Refused> using alloc: Alloc<'a> {
+        if rel.bytes().filter(|&b| b == b'/').count() >= MOST_WORKTREE_DEPTH {
+            return Err(Refused::WorktreeDepth);
+        }
         let mut names = Scratch::new();
         files.list(&crate::git::join(self.work, rel).0, &mut names);
         let mut any = false;
@@ -946,6 +1037,9 @@ impl<'a> Walk<'_, 'a> {
             }
             if rel.is_empty() && name.as_str() == ".git" {
                 continue;
+            }
+            if name.contains('/') || !index_path_ok(name) {
+                return Err(Refused::QuotedPath);
             }
             let child = crate::git::join(rel, name);
             if self.tracked(&child.0) {
@@ -966,7 +1060,7 @@ impl<'a> Walk<'_, 'a> {
     fn one(&self, child: &str, first: bool, files: &mut impl GitFiles, ignores: &mut crate::git_ignore::Ignores<'a>, found: &mut Scratch<'a, Guarded<'a, CapString>>, seen: &mut u32) -> Result<bool, Refused> using alloc: Alloc<'a> {
         match files.stat(&crate::git::join(self.work, child).0).map(|stat| stat.kind) {
             Some(FileKind::Dir) => {
-                let ignored = ignores.ignored(self.work, self.gitdir, child, true, files);
+                let ignored = ignores.ignored(self.work, self.common, child, true, files)?;
                 if ignored {
                     return Ok(false);
                 }
@@ -984,8 +1078,8 @@ impl<'a> Walk<'_, 'a> {
                 }
                 self.untracked(child, false, files, ignores, found, seen)
             }
-            Some(_) => {
-                let ignored = ignores.ignored(self.work, self.gitdir, child, false, files);
+            Some(FileKind::File | FileKind::Symlink | FileKind::Other) => {
+                let ignored = ignores.ignored(self.work, self.common, child, false, files)?;
                 if ignored {
                     return Ok(false);
                 }
@@ -1197,8 +1291,11 @@ fn decide<'a>(
         if rel.is_empty() {
             return Err(WholeWhy::WorkNamed);
         }
+        if rel.bytes().filter(|&b| b == b'/').count() > MOST_WORKTREE_DEPTH {
+            return Err(WholeWhy::NotCovered);
+        }
         let full = crate::git::join(work, rel);
-        if within(gitdir, &full.0) || within(common, &full.0) || rel.split('/').any(|part| part == ".git") {
+        if within(gitdir, &full.0) || within(common, &full.0) || !index_path_ok(rel) {
             return Err(WholeWhy::GitFolder);
         }
         let name = rel.rsplit('/').next().unwrap_or(rel);
@@ -1216,11 +1313,19 @@ fn outermost<'a>(mut paths: Scratch<'a, Guarded<'a, CapString>>) -> Scratch<'a, 
     paths.sort_unstable_by(|a, b| b.0.as_bytes().cmp(a.0.as_bytes()));
     let mut kept: Scratch<'a, Guarded<'a, CapString>> = Scratch::new();
     while let Some(path) = paths.pop() {
-        if !kept.iter().any(|outer| within(&outer.0, &path.0)) {
+        if !covered_path(&kept, &path.0) {
             kept.push(path);
         }
     }
     kept
+}
+
+/// Only exact component prefixes can cover a path. Names like a-b sort between
+/// a and a/c, so checking the immediate predecessor would lose coverage.
+fn covered_path(regions: &[Guarded<'_, CapString>], path: &str) -> bool {
+    path.match_indices('/').map(|(end, _)| end).chain(core::iter::once(path.len())).any(|end| {
+        regions.binary_search_by(|region| region.0.as_bytes().cmp(&path.as_bytes()[..end])).is_ok()
+    })
 }
 
 /// The path of a porcelain line (`XY path`, a collapsed folder with its `/`).
@@ -1286,7 +1391,7 @@ pub(crate) fn status_after<'a, F: GitFiles>(
         return Err(Refused::StagedUnproven);
     }
     let prepared = Prepared { index, index_time, text_auto: previous.text_auto };
-    let walk = Walk { work, gitdir, index: &prepared.index, all };
+    let walk = Walk { work, common, index: &prepared.index, all };
     // Each region's untracked unit: itself in `-uall`; else the highest folder on its way the
     // index tracks nothing under (the whole's collapse), or itself.
     let mut units = Scratch::new();
@@ -1313,10 +1418,10 @@ pub(crate) fn status_after<'a, F: GitFiles>(
         let path = line_path(line);
         let bare = path.strip_suffix('/').unwrap_or(path);
         if line.starts_with("?? ") {
-            if !units.iter().any(|unit| within(&unit.0, bare)) {
+            if !covered_path(&units, bare) {
                 kept_untracked.push(line);
             }
-        } else if !regions.iter().any(|region| within(&region.0, path)) || keep_stale {
+        } else if !covered_path(&regions, path) || keep_stale {
             let mut kept = guard(CapString::from_str(line), alloc);
             kept.0.push('\n');
             let at = tracked.len();
@@ -1327,8 +1432,10 @@ pub(crate) fn status_after<'a, F: GitFiles>(
     let mut store: Option<Store<'a>> = None;
     for region in regions.iter() {
         let region = &region.0;
-        let from = prepared.index.entries.partition_point(|entry| entry.path.as_bytes() < region.as_bytes());
-        for entry in prepared.index.entries[from..].iter().take_while(|entry| within(region, &entry.path)) {
+        let entries = &prepared.index.entries;
+        let exact = entries.binary_search_by(|entry| entry.path.as_bytes().cmp(region.as_bytes()));
+        let children = walk.below(region).iter().take_while(|entry| within(region, &entry.path));
+        for entry in exact.into_iter().map(|at| &entries[at]).chain(children) {
             let mut line = guard(CapString::new(), alloc);
             tracked_line(entry, work, common, &prepared, files, &mut store, &mut line.0)?;
             // With the line kept above (a planted bug), the region's own is not added twice.
@@ -1362,9 +1469,13 @@ pub(crate) fn status_after<'a, F: GitFiles>(
             if walk.tracked(unit) {
                 continue;
             }
-            let hidden = unit.match_indices('/').any(|(end, _)| {
-                with alloc = alloc { ignores.ignored(work, gitdir, &unit[..end], true, files) }
-            });
+            let mut hidden = false;
+            for (end, _) in unit.match_indices('/') {
+                if ignores.ignored(work, common, &unit[..end], true, files)? {
+                    hidden = true;
+                    break;
+                }
+            }
             if hidden {
                 continue;
             }
@@ -1420,8 +1531,7 @@ pub(crate) fn has_tags(common: &str, files: &mut impl GitFiles) -> Result<bool, 
     }
     let mut packed = Scratch::new();
     if files.read(&crate::git::join(common, "packed-refs").0, &mut packed) {
-        let text = core::str::from_utf8(&packed).map_err(|_| Refused::Malformed(GitFile::PackedRefs))?;
-        return Ok(text.lines().any(|line| line.split_once(' ').is_some_and(|(_, name)| name.starts_with("refs/tags/"))));
+        return crate::git::packed_has_tags(&packed);
     }
     Ok(false)
 }

@@ -261,7 +261,7 @@ fn install(mem: &mut Mem, pack: &[u8], idx: &[u8], sum: [u8; 20]) {
 
 fn read(mem: &mut Mem, oid: &Oid) -> Result<(Kind, std::vec::Vec<u8>), Refused> {
     with alloc = blaze_own::testing::heap().alloc() {
-        let store = Store::open(".git", mem)?;
+        let mut store = Store::open(".git", mem)?;
         store.read(oid, mem, |kind, body| (kind, body.to_vec()))
     }
 }
@@ -270,6 +270,59 @@ fn ask(mem: &mut Mem, folder: &str, args: &[&str]) -> Result<std::string::String
     with alloc = blaze_own::testing::heap().alloc() {
         answer(question(args), folder, Vcs::Served, mem).map(|a| a.stdout.as_str().to_string())
     }
+}
+
+#[test]
+fn git_log_format_prefixes_and_presets_are_not_literal_text() {
+    let args = |format: &str| question(&["show", "-s", format]);
+    assert_eq!(args("--format=format:%H"), args("--pretty=format:%H"));
+    assert_eq!(args("--format=tformat:%H"), args("--format=%H"));
+    assert_eq!(args("--format=oneline"), crate::git::Question::Other);
+    assert_eq!(args("--format=%H\0%ct"), crate::git::Question::Other);
+}
+
+#[test]
+fn hostile_symbolic_names_are_refused_at_every_hop() {
+    let mut mem = Mem::default();
+    for name in ["refs/../HEAD", "refs/heads/../main", "refs//main", "refs/heads/a.lock", "refs/a\\b", "refs/a\0b", "refs/a\nb", "refs/a ", "/head"] {
+        let bad = format!("ref: {name}\n");
+        mem.put(".git/HEAD", bad.as_bytes());
+        assert_eq!(ask(&mut mem, "", &["symbolic-ref", "HEAD"]), Err(Refused::Malformed(GitFile::Head)), "{name:?}");
+        mem.put(".git/HEAD", b"ref: refs/heads/alias\n");
+        mem.put(".git/refs/heads/alias", bad.as_bytes());
+        assert_eq!(ask(&mut mem, "", &["rev-parse", "HEAD"]), Err(Refused::Malformed(GitFile::LooseRef)), "{name:?}");
+    }
+    mem.put(".git/refs/heads/alias", b"ref: refs/heads/alias\n");
+    assert_eq!(ask(&mut mem, "", &["branch", "--show-current"]), Err(Refused::Malformed(GitFile::LooseRef)));
+}
+
+#[test]
+fn terminal_symbolic_name_and_complete_packed_refs() {
+    let mut mem = Mem::default();
+    mem.put(".git/HEAD", b"ref: refs/heads/alias\r\n");
+    mem.put(".git/refs/heads/alias", "ref: refs/heads/é\r\n".as_bytes());
+    assert_eq!(ask(&mut mem, "", &["branch", "--show-current"]).unwrap(), "é\n");
+    assert_eq!(ask(&mut mem, "", &["rev-parse", "HEAD"]), Err(Refused::NoCommit));
+    let id = "1234567890123456789012345678901234567890";
+    let row = format!("{id} refs/heads/é\n");
+    mem.put(".git/packed-refs", row.as_bytes());
+    assert_eq!(ask(&mut mem, "", &["rev-parse", "HEAD"]).unwrap(), format!("{id}\n"));
+    for tail in [row.as_str(), "bad refs/heads/other\n", "^bad\n"] {
+        mem.put(".git/packed-refs", format!("{row}{tail}").as_bytes());
+        assert_eq!(ask(&mut mem, "", &["rev-parse", "HEAD"]), Err(Refused::Malformed(GitFile::PackedRefs)));
+    }
+}
+
+#[test]
+fn repository_lookup_requires_a_served_path_and_one_gitdir_line() {
+    let mut mem = Mem::default();
+    for folder in ["../repo", "/repo", "dir/../repo", "dir\\repo", "dir\0repo", "C:/repo"] {
+        assert_eq!(ask(&mut mem, folder, &["rev-parse", "HEAD"]), Err(Refused::Outside(GitFile::Gitdir)));
+    }
+    mem.put(".git", b"gitdir: linked\nother\n");
+    assert_eq!(ask(&mut mem, "", &["rev-parse", "--git-dir"]), Err(Refused::Malformed(GitFile::Gitdir)));
+    mem.put(".git", b"gitdir: linked\n");
+    assert_eq!(ask(&mut mem, "", &["rev-parse", "--git-dir"]), Err(Refused::Malformed(GitFile::Head)));
 }
 
 /// A pack holding a whole commit, an `OFS_DELTA` and a `REF_DELTA` on it; the three ids.
@@ -331,20 +384,35 @@ fn describe_always_without_tags_prints_seven_digits() {
     mem.put(".git/HEAD", format!("{}\n", hex(&ids[1].0)).as_bytes());
     mem.put(".git/refs/heads/.keep", b"");
     assert_eq!(ask(&mut mem, "", &["describe", "--always"]).unwrap().trim_end(), &hex(&ids[1].0)[..7]);
+
+    // Loose names represent hex digits even when the directory lists uppercase letters.
+    let mut mem = Mem::default();
+    let head = "ababcdef00000000000000000000000000000000";
+    mem.put(".git/HEAD", head.as_bytes());
+    mem.put(".git/objects/ab/ABCDEF00000000000000000000000000000000", b"");
+    assert_eq!(ask(&mut mem, "", &["describe", "--always"]).unwrap(), "ababcde\n");
+    mem.put(".git/objects/ab/ABCDEF10000000000000000000000000000000", b"");
+    assert_eq!(ask(&mut mem, "", &["describe", "--always"]).unwrap(), "ababcdef0\n");
 }
 
 fn chain(depth: usize) -> (Mem, Oid) {
-    let base = commit("1700000000", "+0000", "chain");
-    let id = oid_of(Kind::Commit, &base);
+    let mut base = commit("1700000000", "+0000", "chain00000000");
     let mut pack = Pack::new();
     let mut at = pack.whole(1, &base);
-    let copy = delta(base.len() as u64, base.len() as u64, 0, base.len() as u32, b"");
-    for _ in 0..depth {
-        at = pack.ofs_delta(at, &copy);
+    let keep = base.len() - 9;
+    let mut entries = std::vec::Vec::new();
+    for step in 1..=depth {
+        entries.push((oid_of(Kind::Commit, &base), at));
+        let tail = format!("{step:08}\n");
+        base[keep..].copy_from_slice(tail.as_bytes());
+        let edit = delta(base.len() as u64, base.len() as u64, 0, keep as u32, tail.as_bytes());
+        at = pack.ofs_delta(at, &edit);
     }
+    let id = oid_of(Kind::Commit, &base);
+    entries.push((id, at));
     let (bytes, sum) = pack.finish();
     let mut mem = Mem::default();
-    install(&mut mem, &bytes, &idx(&[(id, at)], false, sum), sum);
+    install(&mut mem, &bytes, &idx(&entries, false, sum), sum);
     (mem, id)
 }
 
@@ -526,20 +594,53 @@ fn hostile_a_fanout_that_is_not_monotonic() {
 /// An offset at or past the pack's trailer.
 #[test]
 fn hostile_an_offset_past_the_packs_end() {
-    let (pack, sum, ids) = three();
-    let mut bytes = idx(&[(ids[0].0, pack.len() as u64 + 100)], false, sum);
+    let (pack, sum, mut ids) = three();
+    ids[0].1 = pack.len() as u64 + 100;
+    let mut bytes = idx(&ids, false, sum);
     let mut mem = Mem::default();
     install(&mut mem, &pack, &bytes, sum);
     assert!(matches!(refused_why(read(&mut mem, &ids[0].0)), (StoreFile::Idx(_), StoreWhy::IdxOffset { .. })));
     // The same through the 8-byte table, and an 8-byte index past the table.
-    bytes = idx(&[(ids[0].0, u64::MAX)], true, sum);
+    ids[0].1 = u64::MAX;
+    bytes = idx(&ids, true, sum);
     install(&mut mem, &pack, &bytes, sum);
     assert!(matches!(refused_why(read(&mut mem, &ids[0].0)), (StoreFile::Idx(_), StoreWhy::IdxOffset { .. })));
-    bytes = idx(&[(ids[0].0, 12)], true, sum);
-    let small = 8 + 1024 + 20 + 4;
+    ids[0].1 = 12;
+    bytes = idx(&ids, true, sum);
+    let small = 8 + 1024 + ids.len() * 24;
     bytes[small..small + 4].copy_from_slice(&0x8000_0005u32.to_be_bytes());
+    let trailer = bytes.len() - 20;
+    let checksum = blaze_sha1::digest(&bytes[..trailer]);
+    bytes[trailer..].copy_from_slice(&checksum);
     install(&mut mem, &pack, &bytes, sum);
     assert!(matches!(refused_why(read(&mut mem, &ids[0].0)), (StoreFile::Idx(_), StoreWhy::IdxOffset { .. })));
+}
+
+#[test]
+fn corrupt_pack_index_cannot_answer_a_lookup_or_abbreviation() {
+    let (pack, sum, ids) = three();
+    let mut bytes = idx(&ids, false, sum);
+    let last = bytes.len() - 1;
+    bytes[last] ^= 1;
+    let mut mem = Mem::default();
+    install(&mut mem, &pack, &bytes, sum);
+    assert!(matches!(refused_why(read(&mut mem, &ids[0].0)), (StoreFile::Idx(_), StoreWhy::Id { .. })));
+    with alloc = blaze_own::testing::heap().alloc() {
+        let mut store = Store::open(".git", &mut mem).unwrap();
+        assert!(matches!(store.abbrev(&ids[0].0, &mut mem), Err(Refused::Store { file: StoreFile::Idx(_), .. })));
+    }
+}
+
+#[test]
+fn delta_base_must_be_an_indexed_entry() {
+    let mut pack = Pack::new();
+    let base = pack.whole(3, b"abc");
+    let top = pack.ofs_delta(base + 1, b"");
+    let (bytes, sum) = pack.finish();
+    let id = Oid([7; 20]);
+    let mut mem = Mem::default();
+    install(&mut mem, &bytes, &idx(&[(oid_of(Kind::Blob, b"abc"), base), (id, top)], false, sum), sum);
+    assert!(matches!(refused_why(read(&mut mem, &id)).1, StoreWhy::Entry(PackWhy::BaseOffset { .. })));
 }
 
 fn one_delta(delta_bytes: &[u8]) -> (Mem, Oid) {
@@ -550,7 +651,7 @@ fn one_delta(delta_bytes: &[u8]) -> (Mem, Oid) {
     let (bytes, sum) = pack.finish();
     let id = Oid([7; 20]);
     let mut mem = Mem::default();
-    install(&mut mem, &bytes, &idx(&[(id, top)], false, sum), sum);
+    install(&mut mem, &bytes, &idx(&[(oid_of(Kind::Commit, &base), at), (id, top)], false, sum), sum);
     (mem, id)
 }
 
@@ -603,7 +704,7 @@ fn hostile_an_object_that_does_not_hash_to_its_id() {
     let (pack, sum, ids) = three();
     let mut mem = Mem::default();
     let wrong = Oid([0x42; 20]);
-    install(&mut mem, &pack, &idx(&[(wrong, ids[0].1)], false, sum), sum);
+    install(&mut mem, &pack, &idx(&[(wrong, ids[0].1), ids[1], ids[2]], false, sum), sum);
     assert!(matches!(refused_why(read(&mut mem, &wrong)), (StoreFile::Pack(_), StoreWhy::Id { .. })));
     let mut mem = Mem::default();
     mem.put(&loose_path(&wrong), &loose("commit", b"tree x\n"));
@@ -643,7 +744,7 @@ fn index(version: u32, entries: &[(&str, &[u8], i64)]) -> std::vec::Vec<u8> {
         }
         previous = path;
     }
-    let mut tree = b"\x002 0\n".to_vec();
+    let mut tree = format!("\0{} 0\n", entries.len()).into_bytes();
     tree.extend_from_slice(&TREE.0);
     out.extend_from_slice(b"TREE");
     out.extend_from_slice(&(tree.len() as u32).to_be_bytes());
@@ -680,6 +781,9 @@ fn write_index(mem: &mut Mem, version: u32, entries: &[(&str, &[u8], i64)], at_t
         at += if version == 4 { 62 + ofs((previous.len() - shared) as u64).len() + (path.len() - shared) + 1 } else { (62 + path.len() + 8) / 8 * 8 };
         previous = path;
     }
+    let end = bytes.len() - 20;
+    let sum = blaze_sha1::digest(&bytes[..end]);
+    bytes[end..].copy_from_slice(&sum);
     mem.put_at(".git/index", &bytes, at_time);
 }
 
@@ -855,10 +959,10 @@ fn mutated_reads(tape: &Tape) -> Result<(), Oid> {
         let mut mem = Mem::default();
         install(&mut mem, &files[0], &files[1], sum);
         for (id, _) in ids {
-            if let Ok((kind, body)) = read(&mut mem, &id)
-                && oid_of(kind, &body) != id
-            {
-                return Err(id);
+            if let Ok((kind, body)) = read(&mut mem, &id) {
+                if oid_of(kind, &body) != id {
+                    return Err(id);
+                }
             }
         }
         let alloc = Alloc::global();
@@ -1124,10 +1228,11 @@ mod after {
                 4 => {
                     let from = tape.pick(&self.files(), "a file to rename").cloned();
                     let to = tape.pick(&CREATE, "its new name").copied();
-                    if let (Some(from), Some(to)) = (from, to)
-                        && from != to
-                        && let Some((bytes, _)) = self.mem.files.remove(&from)
-                    {
+                    if let (Some(from), Some(to)) = (from, to) {
+                        if from == to {
+                            return;
+                        }
+                        let Some((bytes, _)) = self.mem.files.remove(&from) else { return };
                         let at = self.tick();
                         self.mem.put_at(to, &bytes, at);
                         self.change(&from);
@@ -1220,9 +1325,7 @@ mod after {
             if path.starts_with(".git/") || path == ".gitignore" {
                 return true;
             }
-            if let Some(folder) = path.strip_suffix("/.gitignore")
-                && near(folder)
-            {
+            if path.strip_suffix("/.gitignore").is_some_and(near) {
                 return true;
             }
             near(path)
@@ -1269,15 +1372,15 @@ mod after {
             match after.made {
                 Made::Whole(why) if !expected.contains(&why) => return Err(Broken::Oracle(StatusBroken::WholeWithoutReason { why })),
                 Made::Incremental { .. } if !expected.is_empty() => return Err(Broken::Oracle(StatusBroken::ReasonIgnored { expected: format!("{expected:?}") })),
-                _ => {}
+                Made::Whole(_) | Made::Incremental { .. } => {}
             }
             if after.answer.text.as_str() != whole.text.0.as_str() {
                 return Err(Broken::Oracle(StatusBroken::Differs { after: after.answer.text.as_str().to_owned(), whole: whole.text.0.as_str().to_owned() }));
             }
-            if let Made::Incremental { .. } = after.made
-                && let Some((_, path)) = asked.iter().find(|(_, path)| !self.reached(path, all))
-            {
-                return Err(Broken::Oracle(StatusBroken::Untouched { path: path.clone() }));
+            if let Made::Incremental { .. } = after.made {
+                if let Some((_, path)) = asked.iter().find(|(_, path)| !self.reached(path, all)) {
+                    return Err(Broken::Oracle(StatusBroken::Untouched { path: path.clone() }));
+                }
             }
             self.previous = Some(after.answer);
             self.changed.clear();

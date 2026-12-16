@@ -57,8 +57,14 @@ fn parse_cfg_if_inner<'a>(
             break;
         }
 
+        if !process_if_cfg {
+            return Err("Unexpected tokens after the final branch");
+        }
         if !parser.eat_keyword(exp!(Else)) {
             return Err("Expected `else`");
+        }
+        if parser.token.kind == TokenKind::Eof {
+            return Err("Expected a branch after `else`");
         }
 
         process_if_cfg = parser.token.is_keyword(kw::If);

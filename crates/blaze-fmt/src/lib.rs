@@ -37,7 +37,7 @@ use crate::span::symbol;
 
 use crate::comment::LineClasses;
 use crate::emitter::Emitter;
-use crate::formatting::{FormatErrorMap, FormattingError, ReportedErrors, SourceFile};
+use crate::formatting::{FormatErrorMap, FormattingError, ReportedErrors};
 use crate::modules::ModuleResolutionErrors;
 use crate::parse::parser::DirectoryOwnership;
 use crate::shape::Indent;
@@ -166,7 +166,15 @@ impl core::error::Error for ErrorKind {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             ErrorKind::ModuleResolutionError(e) => Some(e),
-            _ => None,
+            ErrorKind::IoError(e) => Some(e),
+            ErrorKind::LineOverflow(..)
+            | ErrorKind::TrailingWhitespace
+            | ErrorKind::DeprecatedAttr
+            | ErrorKind::BadAttr
+            | ErrorKind::ParseError
+            | ErrorKind::VersionMismatch
+            | ErrorKind::LostComment
+            | ErrorKind::InvalidGlobPattern(_) => None,
         }
     }
 }
@@ -308,7 +316,10 @@ impl FormatReport {
                 ErrorKind::DeprecatedAttr | ErrorKind::BadAttr | ErrorKind::VersionMismatch => {
                     errs.has_check_errors = true;
                 }
-                _ => {}
+                ErrorKind::IoError(_)
+                | ErrorKind::ModuleResolutionError(_)
+                | ErrorKind::ParseError
+                | ErrorKind::InvalidGlobPattern(_) => {}
             }
         }
     }
@@ -504,8 +515,9 @@ pub struct Session<'b, T: Write> {
     pub config: Config,
     pub out: Option<&'b mut T>,
     pub(crate) errors: ReportedErrors,
-    source_file: SourceFile,
+    minimal_config_target: Option<PathBuf>,
     emitter: Emitter<'b>,
+    header_error: Option<io::Error>,
 }
 
 impl<'b, T: Write + 'b> Session<'b, T> {
@@ -527,26 +539,49 @@ impl<'b, T: Write + 'b> Session<'b, T> {
         mut out: Option<&'b mut T>,
         emitter: Emitter<'b>,
     ) -> Session<'b, T> {
-        if let Some(ref mut out) = out {
-            let _ = emitter.emit_header(out);
+        // Keep the public constructor infallible. Every format reports a failed
+        // header before any body, and finish returns the original error.
+        let header_error = out.as_mut().and_then(|out| emitter.emit_header(out).err());
+        if header_error.is_some() {
+            out = None;
         }
 
         Session {
             config,
             out,
             emitter,
+            header_error,
             errors: ReportedErrors::default(),
-            source_file: SourceFile::new(),
+            minimal_config_target: None,
         }
     }
 
     /// The main entry point for Rustfmt. Formats the given input according to the
     /// session's config, after checking its `required_version` (read in `alloc`).
     pub fn format(&mut self, input: Input, alloc: Alloc<'_>) -> Result<FormatReport, ErrorKind> {
+        if let Some(error) = &self.header_error {
+            self.errors.has_operational_errors = true;
+            return Err(io::Error::new(error.kind(), error.to_string()).into());
+        }
         if !self.config.version_meets_requirement(alloc) {
             return Err(ErrorKind::VersionMismatch);
         }
         self.format_input_inner(input, false)
+    }
+
+    /// Complete framed output, including JSON serialization, before reporting success.
+    pub fn finish(mut self) -> io::Result<()> {
+        self.finish_output()
+    }
+
+    fn finish_output(&mut self) -> io::Result<()> {
+        if let Some(error) = self.header_error.take() {
+            return Err(error);
+        }
+        if let Some(out) = self.out.take() {
+            self.emitter.emit_footer(out)?;
+        }
+        Ok(())
     }
 
     pub fn override_config<F, U>(&mut self, mut config: Config, f: F) -> U
@@ -600,8 +635,13 @@ impl<'b, T: Write + 'b> Session<'b, T> {
 
 impl<'b, T: Write + 'b> Drop for Session<'b, T> {
     fn drop(&mut self) {
-        if let Some(ref mut out) = self.out {
-            let _ = self.emitter.emit_footer(out);
+        // Legacy callers may rely on automatic finalization. Never retry a
+        // partially written footer after an explicit finish.
+        if self.header_error.is_some() && self.has_operational_errors() {
+            return; // format already reported the header failure
+        }
+        if let Err(error) = self.finish_output() {
+            let _ = writeln!(io::stderr(), "Error finishing formatter output: {error}");
         }
     }
 }
@@ -634,7 +674,7 @@ impl Input {
                     None
                 }
             }
-            _ => None,
+            Input::Text(_) => None,
         }
     }
 }

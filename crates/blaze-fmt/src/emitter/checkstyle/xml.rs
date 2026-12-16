@@ -15,6 +15,10 @@ impl<'a> Display for XmlEscaped<'a> {
                 '"' => write!(formatter, "&quot;"),
                 '\'' => write!(formatter, "&apos;"),
                 '&' => write!(formatter, "&amp;"),
+                // XML normalizes literal attribute whitespace to spaces.
+                '\t' | '\n' | '\r' => write!(formatter, "&#{};", char as u32),
+                // XML 1.0 forbids these scalars even in character references.
+                '\0'..='\u{1f}' | '\u{fffe}' | '\u{ffff}' => formatter.write_str("\u{fffd}"),
                 _ => write!(formatter, "{char}"),
             }?;
         }

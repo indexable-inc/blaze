@@ -445,8 +445,8 @@ fn the_archive_is_deterministic_and_reads_as_bsd() {
     let (one, two) = with alloc = alloc {
         let mut one = Scratch::new();
         let mut two = Scratch::new();
-        write_archive(&members, &mut one);
-        write_archive(&members, &mut two);
+        write_archive(&members, &mut one).expect("representable archive");
+        write_archive(&members, &mut two).expect("representable archive");
         (one, two)
     };
     assert_eq!(one.as_slice(), two.as_slice());
@@ -916,9 +916,24 @@ fn object_keys_preserve_driver_flags_search_order_and_toolchain() {
     assert_ne!(base, key("cc", &reordered, &tc));
     let relative = ["cc", "-Irelative", "-o", obj.as_str(), "-c", "/package/src/a.c"].join("\0");
     assert_eq!(read(0, 0, &relative, &roots(), alloc).expect_err("unrooted include").why, RequestWhy::HostPath);
-    for flag in ["-Wp,-I/other", "-march=native", "-mcpu=native", "@response"] {
+    for flag in [
+        "-Wp,-I/other", "-march=native", "-mcpu=native", "@response",
+        "-DROOT=/package", "-D\0ROOT=/package", "-D\0-MF",
+        "-gsplit-dwarf", "-fno-integrated-as", "-ftest-coverage", "-fmodule-output", "-fdeps-file", "-E\0@response",
+    ] {
         let text = ["cc", flag, "-o", obj.as_str(), "-c", "/package/src/a.c"].join("\0");
         assert!(read(0, 0, &text, &roots(), alloc).is_err(), "admitted {flag}");
+    }
+    let depfile = ["cc", "-MD", "-MF", "/package/deps.d", "-MTtarget", "-o", &obj, "-c", "/package/src/a.c"].join("\0");
+    assert!(matches!(read(0, 0, &depfile, &roots(), alloc), Ok(Request::Object(_))));
+    for alias in ["/a.o", "./a.o", "dir/./a.o", "a.o/"] {
+        let path = format!("{OUT}/{alias}");
+        let cc = ["cc", "-o", &path, "-c", "/package/src/a.c"].join("\0");
+        let ar = ["ar", "cq", &path, &obj].join("\0");
+        let member = ["ar", "cq", &obj, &path].join("\0");
+        for text in [cc, ar, member] {
+            assert!(read(0, 0, &text, &roots(), alloc).is_err(), "accepted {text:?}");
+        }
     }
 }
 
@@ -1042,4 +1057,45 @@ fn snapshots_require_a_single_sorted_relative_spelling_for_each_file() {
     let mut broken = GuardedVec::new_in(alloc);
     record.encode_into(&mut broken);
     assert!(matches!(OutputsRef::open(&broken), Err(RecordError::OutDir { .. })));
+}
+
+#[test]
+fn directive_boundaries_survive_recording() {
+    use crate::instr::{Line, Malformed, OutputError, OutputLimits, flags, parse};
+    use crate::outputs::RecordError;
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let limits = OutputLimits::DEFAULT;
+    let printed = b"cargo:rustc-env=KEY=a=b\r\ncargo::rustc-flags=-L native=/foo -lz\r\n";
+    let mut out = Outputs::read(printed, OUT, limits, alloc).expect("CRLF and embedded equals");
+    let mut bytes = GuardedVec::new_in(alloc);
+    out.encode_into(&mut bytes);
+    let opened = OutputsRef::open(&bytes).expect("clean directives");
+    assert!(opened.env().eq([("KEY", "a=b")]));
+    assert!(opened.link_search().eq([(SearchKind::Native, "/foo")]));
+    assert!(opened.link_libs().eq(["z"]));
+
+    for line in ["cargo:rustc-env=A=x\0B=y", "cargo::rustc-flags=-lz\r-L/x", "cargo::error=bad\0"] {
+        assert!(matches!(parse(line.as_bytes()), Line::Malformed { why: Malformed::Control, .. }));
+        assert_eq!(Outputs::read(line.as_bytes(), OUT, limits, alloc).err(), Some(OutputError::Control { line: 1 }));
+    }
+    assert_eq!(flags("-l -L").next(), Some(Err(Malformed::Flags)));
+    assert_eq!(flags("-lz\0other").next(), Some(Err(Malformed::Control)));
+    let failed = Outputs::read(b"cargo::rustc-flags=-lz -O -lother", OUT, limits, alloc).expect("diagnostic record");
+    assert_eq!(failed.errors.len(), 1);
+    assert_eq!(failed.link_libs.len(), 1);
+    assert_eq!(Outputs::read(b"\xff\ncargo::error=\xff", OUT, limits, alloc).err(), Some(OutputError::NotUtf8 { line: 2 }));
+    assert!(matches!(parse(br#"cargo:rustc-cfg=k="x\""#), Line::Malformed { why: Malformed::Cfg, .. }));
+    assert!(matches!(parse(br#"cargo:rustc-cfg=k="x\\""#), Line::Instr(_, _)));
+
+    // A producer bypassing stdout cannot smuggle delimiters into the record either.
+    out.env[0].1 = GuardedString::from_str_in("x\0B=y", alloc);
+    let mut broken = GuardedVec::new_in(alloc);
+    out.encode_into(&mut broken);
+    assert!(matches!(OutputsRef::open(&broken), Err(RecordError::Kind { .. })));
+    for path in ["/target/../out", "//target/out", "/target/./out", "/target/out/"] {
+        let mut bytes = GuardedVec::new_in(alloc);
+        Outputs::new_in(path, alloc).encode_into(&mut bytes);
+        assert!(matches!(OutputsRef::open(&bytes), Err(RecordError::OutDir { .. })));
+    }
 }

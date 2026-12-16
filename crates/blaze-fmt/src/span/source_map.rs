@@ -3,6 +3,7 @@
 //! them out, and the lookups rustfmt makes from a position or span to a file, line or text.
 
 use core::cell::RefCell;
+use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -14,10 +15,14 @@ pub struct SourceFile {
     pub name: FileName,
     /// The text, with a UTF-8 BOM removed and `\r\n` made `\n`, as rustc keeps it.
     pub src: Option<Arc<String>>,
+    /// Retain the input for emission only when normalization changed it.
+    original: Option<Arc<String>>,
     pub start_pos: BytePos,
     pub source_len: u32,
     /// The start of each line, relative to `start_pos`.
     lines: Vec<u32>,
+    /// Cumulative UTF-8 continuation bytes at each block boundary.
+    continuations: Vec<u32>,
 }
 
 impl core::fmt::Debug for SourceFile {
@@ -27,22 +32,59 @@ impl core::fmt::Debug for SourceFile {
 }
 
 impl SourceFile {
-    fn new(name: FileName, mut src: String, start_pos: BytePos) -> SourceFile {
-        normalize_src(&mut src);
+    const BLOCK: usize = 256;
+
+    fn unavailable(name: FileName) -> Arc<Self> {
+        Arc::new(Self {
+            name,
+            src: None,
+            original: None,
+            source_len: 0,
+            start_pos: BytePos(0),
+            lines: vec![0],
+            continuations: vec![0],
+        })
+    }
+
+    fn new(name: FileName, src: String, original: Option<Arc<String>>, start_pos: BytePos) -> SourceFile {
         let mut lines = vec![0];
-        lines.extend(
-            src.bytes()
-                .enumerate()
-                .filter(|&(_, b)| b == b'\n')
-                .map(|(i, _)| i as u32 + 1),
-        );
+        let mut continuations = vec![0];
+        let mut extra = 0;
+        for (i, b) in src.bytes().enumerate() {
+            if b == b'\n' {
+                lines.push(i as u32 + 1);
+            }
+            extra += u32::from(b & 0xc0 == 0x80);
+            if (i + 1) % Self::BLOCK == 0 {
+                continuations.push(extra);
+            }
+        }
         SourceFile {
             name,
             source_len: src.len() as u32,
             src: Some(Arc::new(src)),
+            original,
             start_pos,
             lines,
+            continuations,
         }
+    }
+
+    pub(crate) fn original_src(&self) -> Option<Arc<String>> {
+        self.original.as_ref().or(self.src.as_ref()).cloned()
+    }
+
+    pub(crate) fn snippet(&self, span: Span) -> Result<&str, SpanSnippetError> {
+        let src = self.src.as_ref().ok_or(SpanSnippetError::SourceNotAvailable)?;
+        if !self.contains(span.lo()) {
+            return Err(SpanSnippetError::MalformedForSourcemap);
+        }
+        if !self.contains(span.hi()) {
+            return Err(SpanSnippetError::DistinctSources);
+        }
+        let lo = (span.lo().0 - self.start_pos.0) as usize;
+        let hi = (span.hi().0 - self.start_pos.0) as usize;
+        src.get(lo..hi).ok_or(SpanSnippetError::MalformedForSourcemap)
     }
 
     pub fn end_position(&self) -> BytePos {
@@ -50,7 +92,7 @@ impl SourceFile {
     }
 
     pub fn contains(&self, pos: BytePos) -> bool {
-        self.start_pos <= pos && pos <= self.end_position()
+        self.src.is_some() && self.start_pos <= pos && pos <= self.end_position()
     }
 
     pub fn count_lines(&self) -> usize {
@@ -59,12 +101,17 @@ impl SourceFile {
 
     /// The 0-based line `pos` is on, if it is in this file.
     pub fn lookup_line(&self, pos: BytePos) -> Option<usize> {
-        let rel = pos.0.checked_sub(self.start_pos.0)?;
+        if !self.contains(pos) {
+            return None;
+        }
+        let rel = pos.0 - self.start_pos.0;
         Some(self.lines.partition_point(|&start| start <= rel) - 1)
     }
 
     pub fn line_bounds(&self, line_index: usize) -> core::ops::Range<BytePos> {
-        let start = self.lines[line_index];
+        let Some(&start) = self.lines.get(line_index) else {
+            return self.end_position()..self.end_position();
+        };
         let end = self
             .lines
             .get(line_index + 1)
@@ -77,26 +124,38 @@ impl SourceFile {
     pub fn get_line(&self, line_number: usize) -> Option<std::borrow::Cow<'_, str>> {
         let src = self.src.as_ref()?;
         let start = *self.lines.get(line_number)? as usize;
-        let rest = &src[start..];
-        let end = rest.find('\n').unwrap_or(rest.len());
-        Some(std::borrow::Cow::Borrowed(&rest[..end]))
+        let end = self.lines.get(line_number + 1)
+            .map_or(src.len(), |&next| next as usize - 1);
+        src.get(start..end).map(std::borrow::Cow::Borrowed)
     }
 
     fn char_col(&self, pos: BytePos, line: usize) -> CharPos {
-        let src = self.src.as_ref().unwrap();
+        let Some(src) = &self.src else {
+            return CharPos(0);
+        };
         let start = self.lines[line] as usize;
-        let rel = (pos.0 - self.start_pos.0) as usize;
-        CharPos(src[start..rel.min(src.len())].chars().count())
+        let mut rel = (pos.0 - self.start_pos.0) as usize;
+        // Diagnostics can point into a scalar. Report its starting column.
+        while !src.is_char_boundary(rel) {
+            rel -= 1;
+        }
+        let char_index = |offset: usize| {
+            let block = offset / Self::BLOCK;
+            let tail = &src.as_bytes()[block * Self::BLOCK..offset];
+            offset - self.continuations[block] as usize
+                - tail.iter().filter(|&&b| b & 0xc0 == 0x80).count()
+        };
+        CharPos(char_index(rel) - char_index(start))
     }
 }
 
 /// rustc's `normalize_src`: drops a UTF-8 BOM and makes each `\r\n` a `\n`, leaving a lone `\r`.
-fn normalize_src(src: &mut String) {
-    if src.starts_with('\u{feff}') {
-        src.drain(..3);
-    }
-    if src.contains("\r\n") {
-        *src = src.replace("\r\n", "\n");
+fn normalize_src(src: String) -> (String, Option<Arc<String>>) {
+    if src.starts_with('\u{feff}') || src.contains("\r\n") {
+        let normalized = src.strip_prefix('\u{feff}').unwrap_or(&src).replace("\r\n", "\n");
+        (normalized, Some(Arc::new(src)))
+    } else {
+        (src, None)
     }
 }
 
@@ -139,6 +198,7 @@ pub enum SpanSnippetError {
 #[derive(Default)]
 pub struct SourceMap {
     files: RefCell<Vec<Arc<SourceFile>>>,
+    by_name: RefCell<HashMap<FileName, Arc<SourceFile>>>,
     used_address_space: core::cell::Cell<u32>,
 }
 
@@ -156,28 +216,46 @@ impl SourceMap {
     pub fn load_file(&self, path: &Path) -> io::Result<Arc<SourceFile>> {
         let src = fs::read_to_string(path)?;
         let name = FileName::Real(super::RealFileName::from_path(path));
-        Ok(self.new_source_file(name, src))
+        self.try_new_source_file(name, src)
     }
 
-    /// Adds a file, or gives back the one of that name already added, as rustc does.
+    /// Returns an unregistered file with no source if registration fails.
+    /// Parsers use `try_new_source_file` to propagate the error instead.
     pub fn new_source_file(&self, name: FileName, src: String) -> Arc<SourceFile> {
-        if let Some(file) = self.get_source_file(&name) {
-            return file;
+        match self.try_new_source_file(name, src) {
+            Ok(file) => file,
+            Err(error) => SourceFile::unavailable(FileName::Custom(error.to_string())),
         }
-        let size = src.len() as u32;
+    }
+
+    pub fn try_new_source_file(&self, name: FileName, src: String) -> io::Result<Arc<SourceFile>> {
+        if let Some(file) = self.get_source_file(&name) {
+            return Ok(file);
+        }
+        let (src, original) = normalize_src(src);
         let start_pos = BytePos(self.used_address_space.get());
-        self.used_address_space.set(start_pos.0 + size + 1);
-        let file = Arc::new(SourceFile::new(name, src, start_pos));
-        self.files.borrow_mut().push(share_arc(&file));
-        file
+        let exhausted = || {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("source map address space exhausted adding {name}"),
+            )
+        };
+        let size = u32::try_from(src.len()).map_err(|_| exhausted())?;
+        let next = start_pos.0.checked_add(size)
+            .and_then(|end| end.checked_add(1))
+            .ok_or_else(exhausted)?;
+        let mut files = self.files.try_borrow_mut().map_err(|err| {
+            io::Error::other(format!("cannot register {name} while source files are borrowed: {err}"))
+        })?;
+        let file = Arc::new(SourceFile::new(name, src, original, start_pos));
+        files.push(share_arc(&file));
+        self.by_name.borrow_mut().insert(file.name.clone(), share_arc(&file));
+        self.used_address_space.set(next);
+        Ok(file)
     }
 
     pub fn get_source_file(&self, name: &FileName) -> Option<Arc<SourceFile>> {
-        self.files
-            .borrow()
-            .iter()
-            .find(|f| f.name == *name)
-            .cloned()
+        self.by_name.borrow().get(name).cloned()
     }
 
     pub fn lookup_source_file(&self, pos: BytePos) -> Arc<SourceFile> {
@@ -185,11 +263,17 @@ impl SourceMap {
         let i = files
             .partition_point(|f| f.start_pos <= pos)
             .saturating_sub(1);
-        share_arc(&files[i])
+        match files.get(i) {
+            Some(file) => share_arc(file),
+            None => SourceFile::unavailable(FileName::Real(
+                super::RealFileName::from_path("<no source loaded>"),
+            )),
+        }
     }
 
     pub fn lookup_char_pos(&self, pos: BytePos) -> Loc {
         let file = self.lookup_source_file(pos);
+        let pos = pos.clamp(file.start_pos, file.end_position());
         let line = file.lookup_line(pos).unwrap_or(0);
         let col = file.char_col(pos, line);
         Loc {
@@ -212,19 +296,7 @@ impl SourceMap {
     }
 
     pub fn span_to_snippet(&self, span: Span) -> Result<String, SpanSnippetError> {
-        let file = self.lookup_source_file(span.lo());
-        if !file.contains(span.hi()) {
-            return Err(SpanSnippetError::DistinctSources);
-        }
-        let src = file
-            .src
-            .as_ref()
-            .ok_or(SpanSnippetError::SourceNotAvailable)?;
-        let lo = (span.lo().0 - file.start_pos.0) as usize;
-        let hi = (span.hi().0 - file.start_pos.0) as usize;
-        src.get(lo..hi)
-            .map(str::to_owned)
-            .ok_or(SpanSnippetError::MalformedForSourcemap)
+        self.lookup_source_file(span.lo()).snippet(span).map(str::to_owned)
     }
 
     pub fn span_to_lines(&self, span: Span) -> Result<FileLines, SpanSnippetError> {
@@ -233,17 +305,15 @@ impl SourceMap {
         if !Arc::ptr_eq(&lo.file, &hi.file) {
             return Err(SpanSnippetError::DistinctSources);
         }
+        lo.file.snippet(span)?;
         let mut lines = Vec::new();
         let mut start_col = lo.col;
         for line_index in lo.line - 1..hi.line - 1 {
-            let line_len = lo
-                .file
-                .get_line(line_index)
-                .map_or(0, |s| s.chars().count());
+            let end = lo.file.line_bounds(line_index).end - BytePos(1);
             lines.push(LineInfo {
                 line_index,
                 start_col,
-                end_col: CharPos::from_usize(line_len),
+                end_col: lo.file.char_col(end, line_index),
             });
             start_col = CharPos(0);
         }

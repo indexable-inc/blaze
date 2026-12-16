@@ -247,7 +247,7 @@ pub(crate) fn is_header_search_flag(arg: &str) -> bool {
 /// Whether `arg` causes the compiler to write additional output files (depfiles, serialized
 /// diagnostics, temporary intermediates, trace/stats/optimization records, module outputs, or
 /// coverage notes) that a probe runner does not return to the build script.
-fn is_extra_output_flag(arg: &str) -> bool {
+pub(crate) fn is_extra_output_flag(arg: &str) -> bool {
     matches!(
         arg,
         "-M" | "-MM"
@@ -422,7 +422,7 @@ pub fn is_probe(program: &str, args: &[&str]) -> bool {
     // Path-qualified compiler paths (e.g. `/opt/gcc/bin/gcc`, `/missing/cc`) may refer to a
     // distinct or absent binary and must stay on the normal compiler route instead of being
     // redirected by basename to the pinned clang-23 probe answerer.
-    if program.contains('/') || !COMPILERS.contains(&program) {
+    if program.contains('/') || !COMPILERS.contains(&program) || args.iter().any(|arg| arg.starts_with('@')) {
         return false;
     }
     args == ["-?"] || is_flag_check_probe(args) || is_family_probe(args)
@@ -962,19 +962,28 @@ fn disallowed_probe_source(bytes: &[u8]) -> Option<ProbeWhy> using alloc: Alloc<
     if raw_text.contains("??=") || raw_text.contains("??/") {
         return Some(ProbeWhy::PackageInput);
     }
-    // Phase 2: remove `\\\n` and `\\\r\n` line splices.
+    // Clang skips an initial UTF-8 BOM, recognizes CR and LF (including paired
+    // endings) and splices even when horizontal whitespace follows the slash.
+    let bytes = raw_text.strip_prefix('\u{feff}').unwrap_or(raw_text).as_bytes();
     let mut spliced = Scratch::with_capacity(bytes.len());
     let mut i = 0usize;
     while let Some(&b) = bytes.get(i) {
+        let mut end = i;
         if b == b'\\' {
-            if bytes.get(i + 1) == Some(&b'\n') {
-                i += 2;
-                continue;
+            end += 1;
+            while matches!(bytes.get(end), Some(b' ' | b'\t' | 11 | 12)) {
+                end += 1;
             }
-            if bytes.get(i + 1) == Some(&b'\r') && bytes.get(i + 2) == Some(&b'\n') {
-                i += 3;
-                continue;
+        }
+        if let Some(newline @ (b'\r' | b'\n')) = bytes.get(end).copied() {
+            i = end + 1;
+            if matches!(bytes.get(i), Some(b'\r' | b'\n')) && bytes[i] != newline {
+                i += 1;
             }
+            if b != b'\\' {
+                spliced.push(b'\n');
+            }
+            continue;
         }
         spliced.push(b);
         i += 1;
@@ -1130,10 +1139,16 @@ pub fn canonicalize<'b, 's>(
         .iter()
         .any(|(k, v)| is_unmodeled_clang_control_env(k) && !v.is_empty());
     let mut prev_flag: Option<&str> = None;
+    let mut saw_output = false;
     for (idx, &arg) in spawn.args.iter().enumerate() {
         let next = spawn.args.get(idx + 1).copied();
         if is_host_dependent_flag(arg, next) {
             has_host_dep_arg = true;
+            break;
+        }
+        // Response expansion precedes option parsing, including separate -D values.
+        if arg.starts_with('@') || arg.contains(['\0', '\r', '\n']) {
+            has_arg_package_input = true;
             break;
         }
         if let Some(prev) = prev_flag.take() {
@@ -1155,16 +1170,17 @@ pub fn canonicalize<'b, 's>(
             // selection (`-x assembler`). Only `-o` may carry an `OUT_DIR` path; any other flag
             // taking a separate value with a path separator (e.g. `-L /host/lib`) is refused as
             // an unkeyed external input.
-            if arg.starts_with('@') || is_assembler_input_or_lang(arg, Some(prev)) {
+            if is_assembler_input_or_lang(arg, Some(prev)) {
                 has_arg_package_input = true;
                 break;
             }
             if prev == "-o" {
                 let segments = asked.exec_args.get(idx).map(|arg| arg.as_slice());
-                if arg != "/dev/null" && !matches!(segments, Some([Segment::Placeholder(_)])) {
+                if saw_output || (arg != "/dev/null" && !matches!(segments, Some([Segment::Placeholder(_)]))) {
                     has_arg_package_input = true;
                     break;
                 }
+                saw_output = true;
             } else if arg.contains('/') || arg.contains('\\') {
                 has_arg_package_input = true;
                 break;
@@ -1183,7 +1199,9 @@ pub fn canonicalize<'b, 's>(
             }
         }
         if is_header_search_flag(arg)
-            || arg.starts_with('@')
+            || is_extra_output_flag(arg)
+            || (arg.starts_with("-o") && arg.len() > 2)
+            || arg == "--"
             || is_assembler_input_or_lang(arg, None)
             || (!spawn.mount.is_empty() && arg.contains(spawn.mount) && !is_prefix_map_flag(arg))
         {
@@ -1453,10 +1471,18 @@ impl<'a> Table<'a> {
                 4 => {
                     parse.want(Event::StartList, "a list of rows")?;
                     while let Some(row) = (with alloc = alloc { parse.row() })? {
-                        if rows.iter().any(|it| same_key(it, &row)) {
-                            return Err(parse.error(TableWhy::TwoRows { row: rows.len() }));
-                        }
                         with alloc = alloc { rows.push(row); }
+                    }
+                    // Sort indices so rows() retains source order and diagnostics
+                    // still identify the first repeated row in the input.
+                    let mut order = with alloc = alloc { GuardedVec::from_iter(0..rows.len()) };
+                    order.sort_unstable_by(|&i, &j| compare_keys(&rows[i], &rows[j]).then(i.cmp(&j)));
+                    if let Some(row) = order.windows(2)
+                        .filter(|pair| compare_keys(&rows[pair[0]], &rows[pair[1]]).is_eq())
+                        .map(|pair| pair[1])
+                        .min()
+                    {
+                        return Err(parse.error(TableWhy::TwoRows { row }));
                     }
                 }
                 _ => {
@@ -1505,7 +1531,7 @@ impl<'a> Table<'a> {
         if ambiguous {
             return Err(ProbeRefused { why: ProbeWhy::NoRow, row: with alloc = alloc { row_json(&asked.row) } });
         }
-        let mut row = self.rows.iter().find(|row| same_key(row, &asked.row));
+        let mut row = self.rows.iter().find(|row| compare_keys(row, &asked.row).is_eq());
         // The shipped table records the original /package spelling. Only substitute
         // structural mount segments, and always prefer an exact row regardless of order.
         if row.is_none() && asked.exec_args.iter().flatten().any(|s| matches!(s, Segment::Mount)) {
@@ -1514,7 +1540,7 @@ impl<'a> Table<'a> {
                     *arg = with alloc = alloc { replaced(arg.as_str(), &[(MOUNT, "/package")]) };
                 }
             }
-            row = self.rows.iter().find(|row| same_key(row, &asked.row));
+            row = self.rows.iter().find(|row| compare_keys(row, &asked.row).is_eq());
         }
         let Some(row) = row else {
             return Err(ProbeRefused { why: ProbeWhy::NoRow, row: with alloc = alloc { row_json(&asked.row) } });
@@ -1666,17 +1692,13 @@ fn push_decimal(out: &mut GuardedString<'_>, value: u32) {
     }
 }
 
-/// Whether two rows have one key: everything but the answer, `env` and `files` as sets.
-fn same_key(a: &Row<'_>, b: &Row<'_>) -> bool {
-    let same_set = |x: &[(GuardedString<'_>, GuardedString<'_>)], y: &[(GuardedString<'_>, GuardedString<'_>)]| {
-        x.len() == y.len() && x.iter().all(|(k, v)| y.iter().any(|(k2, v2)| k.as_str() == k2.as_str() && v.as_str() == v2.as_str()))
-    };
-    a.clang.as_str() == b.clang.as_str()
-        && a.program.as_str() == b.program.as_str()
-        && a.args.len() == b.args.len()
-        && a.args.iter().zip(b.args.iter()).all(|(x, y)| x.as_str() == y.as_str())
-        && same_set(&a.env, &b.env)
-        && same_set(&a.files, &b.files)
+/// Compare all inputs except the answer. The parser and `asked` emit both maps in key order.
+fn compare_keys(a: &Row<'_>, b: &Row<'_>) -> core::cmp::Ordering {
+    a.clang.as_str().cmp(b.clang.as_str())
+        .then_with(|| a.program.as_str().cmp(b.program.as_str()))
+        .then_with(|| a.args.iter().map(|s| s.as_str()).cmp(b.args.iter().map(|s| s.as_str())))
+        .then_with(|| a.env.iter().map(|(k, v)| (k.as_str(), v.as_str())).cmp(b.env.iter().map(|(k, v)| (k.as_str(), v.as_str()))))
+        .then_with(|| a.files.iter().map(|(k, v)| (k.as_str(), v.as_str())).cmp(b.files.iter().map(|(k, v)| (k.as_str(), v.as_str()))))
 }
 
 /// Whether `prev` is a genuine path start boundary immediately before a substituted root directory
@@ -1905,13 +1927,14 @@ impl<'t, 'a> Parse<'t, 'a> {
         loop {
             let event = self.next()?;
             if event == Event::EndMap {
+                pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+                if pairs.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+                    return Err(self.error(TableWhy::TwoKeys));
+                }
                 return Ok(pairs);
             }
             let Event::Key(key) = event else { return Err(self.shape("a key")) };
             let key = self.own(key);
-            if pairs.iter().any(|(have, _)| have.as_str() == key.as_str()) {
-                return Err(self.error(TableWhy::TwoKeys));
-            }
             let value = self.text()?;
             pairs.push((key, value));
         }

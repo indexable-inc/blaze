@@ -52,10 +52,7 @@ pub fn built_key(script_out: ContentId, toolchain: &Toolchain<'_>, pinned: Pinne
     hasher
         .part(b"built")
         .id(&script_out)
-        .update(&[toolchain.kind as u8])
-        .part(&toolchain.compiler)
-        .part(toolchain.sdk)
-        .part(toolchain.target.as_bytes())
+        .id(&crate::c_tasks::compiler_key(toolchain, blaze_own::planted::NoPlant))
         .part(&pinned.source)
         .part(&pinned.files)
         .update(&(demand.len() as u64).to_le_bytes());
@@ -68,7 +65,7 @@ pub fn built_key(script_out: ContentId, toolchain: &Toolchain<'_>, pinned: Pinne
         hasher.part(guest.as_bytes()).part(digest);
     }
     if let Some(tree) = tree {
-        hasher.part(b"tree").part(&tree);
+        hasher.part(b"tree").part(&tree).id(&crate::key::host_tool_policy());
     }
     hasher.finish()
 }

@@ -1,8 +1,8 @@
 {
   "crate": "blaze-codemod",
-  "status": "dirty",
-  "wave": 2,
-  "last_pr": 3881,
+  "status": "clean",
+  "wave": 3,
+  "last_pr": 3941,
   "fixed": [
     {
       "pr": 3881,
@@ -13,15 +13,27 @@
       "files": [
         "crates/blaze-codemod/src/lib.rs"
       ]
+    },
+    {
+      "pr": 3941,
+      "lane": "H73",
+      "severity": "P1",
+      "summary": "Eliminate recursive backtracking, delimiter/index hazards, token fusion, unsafe $rest escaping, and malformed import/migration rewrites",
+      "mechanism": "Replaced recursive TokenPattern backtracking and repeated suffix scans with iterative bounded matching, precompiled capture slots, validated delimiter pairing, and explicit work-limit errors; enforced lexical path boundaries without fusing adjacent tokens while preserving comments/trivia; added lexer-aware $rest escaping and template validation; separated script headers from rule fragments, validated use paths, deduplicated nested grouped/self imports, and removed forbidden integer casts.",
+      "files": [
+        "crates/blaze-codemod/src/lib.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "H18 landed cleanly; pending final clean sign-off."
+    "notes": "Clean single-file #![no_std] zero-unsafe sans-IO lexical codemod engine over blaze-lex."
   },
   "conclusions": [
-    "Span edit application is single-pass O(L + K log K) with explicit overlap errors (#3881)."
+    "Span edit application is single-pass O(L + K log K) with explicit overlap errors (#3881).",
+    "Full line-by-line audit of lib.rs completed with zero remaining in-crate P0/P1 findings; preserves #![no_std], explicit allocators, and Stage-0 compatibility (#3941).",
+    "Semantic name resolution and type-driven allocator inference remain intentionally outside this lexical codemod engine (#3941)."
   ]
 }

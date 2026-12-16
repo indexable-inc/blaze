@@ -73,7 +73,9 @@ pub(crate) fn float_lit_ends_in_dot(
         FloatLiteralTrailingZero::Preserve => symbol.ends_with('.') && suffix.is_none(),
         FloatLiteralTrailingZero::IfNoPostfix | FloatLiteralTrailingZero::Always => false,
         FloatLiteralTrailingZero::Never => {
-            let float_parts = parse_float_symbol(symbol).unwrap();
+            let Ok(float_parts) = parse_float_symbol(symbol) else {
+                return symbol.ends_with('.') && suffix.is_none();
+            };
             let has_postfix = float_parts.exponent.is_some() || suffix.is_some();
             let fractional_part_zero = float_parts.is_fractional_part_zero();
             !has_postfix && fractional_part_zero
@@ -515,7 +517,7 @@ fn block_prefix(context: &RewriteContext<'_>, block: &ast::Block, shape: Shape) 
             let snippet = context.snippet(block.span);
             let open_pos = snippet.find_uncommented("{").unknown_error()?;
             // Extract comment between unsafe and block start.
-            let trimmed = &snippet[6..open_pos].trim();
+            let trimmed = snippet[..open_pos].strip_prefix("unsafe").unknown_error()?.trim();
 
             if !trimmed.is_empty() {
                 // 9 = "unsafe  {".len(), 7 = "unsafe ".len()
@@ -1276,10 +1278,19 @@ pub(crate) fn rewrite_literal(
     shape: Shape,
 ) -> RewriteResult {
     match token_lit.kind {
-        token::LitKind::Str => rewrite_string_lit(context, span, shape),
+        token::LitKind::Str if token_lit.suffix.is_none() => rewrite_string_lit(context, span, shape),
         token::LitKind::Integer => rewrite_int_lit(context, token_lit, span, shape),
         token::LitKind::Float => rewrite_float_lit(context, token_lit, span, shape),
-        _ => wrap_str(
+        token::LitKind::Bool
+        | token::LitKind::Byte
+        | token::LitKind::Char
+        | token::LitKind::Str
+        | token::LitKind::StrRaw(_)
+        | token::LitKind::ByteStr
+        | token::LitKind::ByteStrRaw(_)
+        | token::LitKind::CStr
+        | token::LitKind::CStrRaw(_)
+        | token::LitKind::Err(_) => wrap_str(
             context.snippet(span).to_owned(),
             context.config.max_width(),
             context.config.tab_spaces(),
@@ -1312,7 +1323,10 @@ fn rewrite_string_lit(context: &RewriteContext<'_>, span: Span, shape: Shape) ->
     }
 
     // Remove the quote characters.
-    let str_lit = &string_lit[1..string_lit.len() - 1];
+    let str_lit = string_lit
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unknown_error()?;
 
     rewrite_string(
         str_lit,
@@ -1386,7 +1400,7 @@ fn rewrite_float_lit(
     let symbol = token_lit.symbol.as_str();
     let suffix = token_lit.suffix.as_ref().map(|s| s.as_str());
 
-    let float_parts = parse_float_symbol(symbol).unwrap();
+    let float_parts = parse_float_symbol(symbol).map_err(|_| RewriteError::Unknown)?;
     let FloatSymbolParts {
         integer_part,
         fractional_part,
@@ -1728,7 +1742,7 @@ fn rewrite_struct_lit<'a>(
 
     enum StructLitField<'a> {
         Regular(&'a ast::ExprField),
-        Base(&'a ast::Expr),
+        Base(&'a ast::Expr, BytePos),
         Rest(Span),
     }
 
@@ -1742,7 +1756,7 @@ fn rewrite_struct_lit<'a>(
             return Ok(format!("{path_str} {{ .. }}"));
         }
         ast::StructRest::Rest(_) | ast::StructRest::Base(_) => true,
-        _ => false,
+        ast::StructRest::None | ast::StructRest::NoneWithError(_) => false,
     };
 
     // Foo { a: Foo } - indent is +3, width is -5.
@@ -1764,7 +1778,18 @@ fn rewrite_struct_lit<'a>(
     } else {
         let field_iter = fields.iter().map(StructLitField::Regular).chain(
             match struct_rest {
-                ast::StructRest::Base(expr) => Some(StructLitField::Base(&**expr)),
+                ast::StructRest::Base(expr) => {
+                    let start = fields.last().map_or(body_lo, |field| field.span.hi());
+                    let snippet = context.snippet_provider
+                        .span_to_snippet(mk_sp(start, expr.span.lo()))
+                        .unknown_error()?;
+                    let pos = snippet.find_last_uncommented("..").unknown_error()?;
+                    // Reconstructing `..expr` would erase comments following the dots.
+                    if !snippet[pos + 2..].trim().is_empty() {
+                        return Err(RewriteError::Unknown);
+                    }
+                    Some(StructLitField::Base(expr, start + BytePos(pos as u32)))
+                }
                 ast::StructRest::Rest(span) => Some(StructLitField::Rest(*span)),
                 ast::StructRest::None | ast::StructRest::NoneWithError(_) => None,
             }
@@ -1773,17 +1798,12 @@ fn rewrite_struct_lit<'a>(
 
         let span_lo = |item: &StructLitField<'_>| match *item {
             StructLitField::Regular(field) => field.span().lo(),
-            StructLitField::Base(expr) => {
-                let last_field_hi = fields.last().map_or(span.lo(), |field| field.span.hi());
-                let snippet = context.snippet(mk_sp(last_field_hi, expr.span.lo()));
-                let pos = snippet.find_uncommented("..").unwrap();
-                last_field_hi + BytePos(pos as u32)
-            }
+            StructLitField::Base(_, lo) => lo,
             StructLitField::Rest(span) => span.lo(),
         };
         let span_hi = |item: &StructLitField<'_>| match *item {
             StructLitField::Regular(field) => field.span().hi(),
-            StructLitField::Base(expr) => expr.span.hi(),
+            StructLitField::Base(expr, _) => expr.span.hi(),
             StructLitField::Rest(span) => span.hi(),
         };
         let rewrite = |item: &StructLitField<'_>| match *item {
@@ -1791,7 +1811,7 @@ fn rewrite_struct_lit<'a>(
                 // The 1 taken from the v_budget is for the comma.
                 rewrite_field(context, field, v_shape.sub_width(1, span)?, 0)
             }
-            StructLitField::Base(expr) => {
+            StructLitField::Base(expr, _) => {
                 // 2 = ..
                 expr.rewrite_result(context, v_shape.offset_left(2, span)?)
                     .map(|s| format!("..{}", s))
@@ -2379,8 +2399,7 @@ impl FloatSymbolParts<'_> {
     }
 }
 
-/// Parses a float literal. The `symbol` must be a valid floating point literal without a type
-/// suffix. Otherwise the function may panic or return wrong result.
+/// Parses a decimal float symbol without its type suffix.
 fn parse_float_symbol(symbol: &str) -> Result<FloatSymbolParts<'_>, &'static str> {
     // This regex may accept invalid float literals (such as `1`, `_` or `2.e3`). That's ok.
     // We only use it to parse literals whose validity has already been established.

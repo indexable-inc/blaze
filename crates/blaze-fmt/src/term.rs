@@ -54,9 +54,12 @@ fn colour_allowed() -> bool {
     std::env::var_os("TERM").is_some_and(|term| term != "dumb")
 }
 
-pub(crate) fn stdout() -> Option<AnsiTerminal<io::Stdout>> {
-    let out = io::stdout();
-    (colour_allowed() && out.is_terminal()).then(|| AnsiTerminal { out })
+pub(crate) fn stdout_supports_color() -> bool {
+    colour_allowed() && io::stdout().is_terminal()
+}
+
+pub(crate) fn terminal<T: Write>(out: T) -> AnsiTerminal<T> {
+    AnsiTerminal { out }
 }
 
 pub(crate) fn stderr() -> Option<AnsiTerminal<io::Stderr>> {

@@ -11,7 +11,7 @@
 
 use blaze_ids::{ContentId, Hasher, git_oid::Oid};
 use blaze_manifest::lock::{Checksum, Lock, LockId, LockSource};
-use blaze_own::{Alloc, Brand, BrandedAlloc, DropWith, Int as _, LinearGuard, String, Vec, cap};
+use blaze_own::{Alloc, BTreeMap, BTreeSet, Brand, BrandedAlloc, DropWith, Int as _, LinearGuard, String, Vec, cap};
 use blaze_text::{Put, PutDisplay as _, Show, Writes as _};
 
 /// The record key's domain of a registry crate's files. A change to the record's form
@@ -119,7 +119,7 @@ impl Show for PlanRefused<'_> {
             PlanRefused::Name { line, name } => (line, name, "a crate name that is not [A-Za-z0-9_-]{1,64}"),
             PlanRefused::Version { line, name } => (line, name, "a version that is not [0-9A-Za-z.+-]{1,64}"),
             PlanRefused::Checksum { line, name } => (line, name, "a checksum that is not 64 lowercase hex digits"),
-            PlanRefused::Repo { line, name } => (line, name, "a git repository URL with a character, `..`, `@` or `?` refused"),
+            PlanRefused::Repo { line, name } => (line, name, "a git repository URL with an invalid host, port, path or character"),
             PlanRefused::Commit { line, name } => (line, name, "a git commit that is not 40 lowercase hex digits"),
         };
         out.str("Cargo.lock line ").int(line).str(", package ").str(name).str(": ").str(what);
@@ -179,7 +179,13 @@ pub fn plan_with_registries<'l, 'a, 'id>(
     let mut unit_registries = LinearGuard::new(cap::Vec::new(), |v| v.drop_with(registry_alloc));
     let mut skipped = Vec::new_in(alloc);
     let mut paths = 0u32;
-    // Git units by commit, to count each commit's packages once: few, so searched in turn.
+    // Index inputs once. Unit order and the repository chosen for a shared commit
+    // still follow the first occurrence in the lock, independent of index order.
+    let mut git_units = BTreeMap::new_in(alloc);
+    let mut registries = BTreeSet::new_in(alloc);
+    for allowed in allowed_sparse_registries {
+        registries.insert(normalize(allowed));
+    }
     for (at, package) in lock.packages.iter().enumerate() {
         let name = package.name.as_str();
         let line = package.line;
@@ -188,7 +194,7 @@ pub fn plan_with_registries<'l, 'a, 'id>(
             LockSource::Registry { url, sparse } => {
                 let registry_url = if package.source.is_crates_io() {
                     None
-                } else if *sparse && allowed_sparse_registries.iter().any(|allowed| normalize(allowed) == normalize(url.as_str())) {
+                } else if *sparse && registries.contains(normalize(url.as_str())) {
                     Some(url.as_str())
                 } else {
                     skipped.push(Skip::OtherRegistry { name, index: url.as_str() });
@@ -223,16 +229,15 @@ pub fn plan_with_registries<'l, 'a, 'id>(
                     return Err(PlanRefused::Repo { line, name });
                 }
                 let commit = commit_id(commit.as_str()).ok_or(PlanRefused::Commit { line, name })?;
-                let held = units.iter_mut().find_map(|unit| match unit {
-                    Unit::Git { commit: c, packages, .. } if *c == commit => Some(packages),
-                    _ => None,
-                });
-                match held {
-                    Some(packages) => *packages += 1,
-                    None => {
-                        units.push(Unit::Git { repo, commit, packages: 1 });
-                        with alloc = registry_alloc { unit_registries.push(None); }
-                    }
+                let index = *git_units.get_or_insert_with(&commit, |key| (*key, units.len()));
+                if index == units.len() {
+                    units.push(Unit::Git { repo, commit, packages: 1 });
+                    with alloc = registry_alloc { unit_registries.push(None); }
+                } else {
+                    let Unit::Git { packages, .. } = &mut units[index] else {
+                        unreachable!("only Git units are indexed by commit");
+                    };
+                    *packages += 1;
                 }
             }
         }
@@ -257,11 +262,25 @@ fn version_text(version: &str) -> bool {
 /// credentials (`@`), no query and no fragment: one that names a repository and nothing else.
 pub fn repo_url(url: &str) -> bool {
     let Some(rest) = url.strip_prefix("https://") else { return false };
-    (1..=512).contains(&rest.len())
-        && !rest.starts_with('/')
-        && !rest.contains("..")
-        && !rest.contains("//")
-        && rest.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'/' | b':' | b'-'))
+    if !(1..=512).contains(&rest.len())
+        || rest.contains("..")
+        || rest.contains("//")
+        || !rest.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'/' | b':' | b'-'))
+    {
+        return false;
+    }
+    // A colon is legal in a path, but in the authority it must introduce a port.
+    let authority = rest.split_once('/').map_or(rest, |(host, _)| host);
+    let host = match authority.split_once(':') {
+        None => authority,
+        Some((host, port)) => {
+            if !port.bytes().all(|b| b.is_ascii_digit()) || !matches!(port.parse::<u16>(), Ok(1..=u16::MAX)) {
+                return false;
+            }
+            host
+        }
+    };
+    !host.is_empty() && !host.starts_with('.')
 }
 
 fn commit_id(hex: &str) -> Option<Oid> {

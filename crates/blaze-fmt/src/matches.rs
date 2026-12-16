@@ -8,7 +8,7 @@ use crate::ast::{self, MatchKind};
 use crate::span::{BytePos, Span};
 use blaze_trace::debug;
 
-use crate::comment::{FindUncommented, combine_strs_with_missing_comments, rewrite_comment};
+use crate::comment::{combine_strs_with_missing_comments, rewrite_comment};
 use crate::config::lists::*;
 use crate::config::{Config, ControlBraceStyle, IndentStyle, MatchArmLeadingPipe, StyleEdition};
 use crate::expr::{
@@ -314,7 +314,7 @@ fn rewrite_match_arm(
     )?;
 
     let arrow_span = mk_sp(
-        arm.pat.span.hi(),
+        arm.guard.as_ref().map_or(arm.pat.span.hi(), |guard| guard.span().hi()),
         arm.body.as_ref().unknown_error()?.span().lo(),
     );
     rewrite_match_body(
@@ -436,15 +436,8 @@ pub(crate) fn rewrite_match_body(
     // Look for comments between `=>` and the start of the body.
     let arrow_comment = {
         let arrow_snippet = context.snippet(arrow_span).trim();
-        // search for the arrow starting from the end of the snippet since there may be a match
-        // expression within the guard
-        let arrow_index = if context.config.style_edition() <= StyleEdition::Edition2021 {
-            arrow_snippet.rfind("=>").unwrap()
-        } else {
-            arrow_snippet.find_last_uncommented("=>").unwrap()
-        };
-        // 2 = `=>`
-        let comment_str = arrow_snippet[arrow_index + 2..].trim();
+        // Preserve the original arm if a comment precedes the separator.
+        let comment_str = arrow_snippet.strip_prefix("=>").unknown_error()?.trim();
         if comment_str.is_empty() {
             String::new()
         } else {

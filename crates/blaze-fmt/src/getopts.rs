@@ -175,7 +175,9 @@ impl Options {
                         Val::Given
                     }
                     (HasArg::Yes | HasArg::Maybe, None) => {
-                        let Some(value) = args.next() else {
+                        // In particular, never consume --check as a config path.
+                        // A path beginning with '-' can use --config-path=PATH.
+                        let Some(value) = args.next_if(|word| !is_opt(word)) else {
                             return Err(Fail::ArgumentMissing(name));
                         };
                         Val::Arg(value)

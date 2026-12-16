@@ -317,19 +317,25 @@ impl<'a> FnSig<'a> {
 
 impl<'a> FmtVisitor<'a> {
     pub(crate) fn format_foreign_mod(&mut self, fm: &ast::ForeignMod, span: Span) {
-        self.buffer.push_str(format_safety(fm.safety));
-        self.buffer.push_str(&format_extern(
-            ast::Extern::from_abi(fm.abi, DUMMY_SP),
-            self.config.force_explicit_abi(),
-        ));
-
         let snippet = self.snippet(span);
-        let brace_pos = snippet.find_uncommented("{").unwrap();
+        let Some(brace_pos) = snippet.find_uncommented("{") else {
+            self.push_str(snippet);
+            self.last_pos = span.hi();
+            return;
+        };
+        let header = &snippet[..brace_pos];
+        if contains_comment(header) {
+            self.push_str(header);
+        } else {
+            self.buffer.push_str(format_safety(fm.safety));
+            self.buffer.push_str(&format_extern(
+                ast::Extern::from_abi(fm.abi, DUMMY_SP),
+                self.config.force_explicit_abi(),
+            ));
+        }
 
         self.push_str("{");
         if !fm.items.is_empty() || contains_comment(&snippet[brace_pos..]) {
-            // FIXME: this skips comments between the extern keyword and the opening
-            // brace.
             self.last_pos = span.lo() + BytePos(brace_pos as u32 + 1);
             self.block_indent = self.block_indent.block_indent(self.config);
 
@@ -479,7 +485,7 @@ impl<'a> FmtVisitor<'a> {
             format_header(&self.get_context(), "enum ", ident, vis, self.block_indent);
 
         let enum_snippet = self.snippet(span);
-        let brace_pos = enum_snippet.find_uncommented("{").unwrap();
+        let brace_pos = enum_snippet.find_uncommented("{")?;
         let body_start = span.lo() + BytePos(brace_pos as u32 + 1);
 
         let generics_str = format_generics(
@@ -3120,7 +3126,11 @@ fn rewrite_where_clause(
     // FIXME: if indent_style != Visual, then the budgets below might
     // be out by a char or two.
 
-    let budget = context.config.max_width() - offset.width();
+    let budget = context
+        .config
+        .max_width()
+        .checked_sub(offset.width())
+        .max_width_error(context.config.max_width(), where_span)?;
     let span_start = predicates[0].span().lo();
     // If we don't have the start of the next span, then use the end of the
     // predicates, but that means we miss comments.

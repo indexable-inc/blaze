@@ -34,7 +34,8 @@ impl TokenTree {
                     && tts.len() == tts2.len()
                     && tts.iter().zip(tts2.iter()).all(|(a, b)| a.eq_unspanned(b))
             }
-            _ => false,
+            (TokenTree::Token(..), TokenTree::Delimited(..))
+            | (TokenTree::Delimited(..), TokenTree::Token(..)) => false,
         }
     }
 
@@ -67,7 +68,7 @@ impl TokenTree {
                 Cow::Owned(token) => Cow::Owned(TokenTree::Token(token, *spacing)),
                 Cow::Borrowed(_) => Cow::Borrowed(self),
             },
-            _ => Cow::Borrowed(self),
+            TokenTree::Delimited(..) => Cow::Borrowed(self),
         }
     }
 }
@@ -183,16 +184,17 @@ impl TokenStream {
     // If `vec` is not empty, try to glue `tt` onto its last token. The return
     // value indicates if gluing took place.
     fn try_glue_to_last(vec: &mut [TokenTree], tt: &TokenTree) -> bool {
-        if let Some(TokenTree::Token(last_tok, Spacing::Joint | Spacing::JointHidden)) = vec.last()
-            && let TokenTree::Token(tok, spacing) = tt
-            && let Some(glued_tok) = last_tok.glue(tok)
-        {
-            // ...then overwrite the last token tree in `vec` with the glued token.
-            *vec.last_mut().unwrap() = TokenTree::Token(glued_tok, *spacing);
-            true
-        } else {
-            false
+        let Some(TokenTree::Token(last_tok, last_spacing)) = vec.last_mut() else {
+            return false;
+        };
+        if *last_spacing == Spacing::Alone {
+            return false;
         }
+        let TokenTree::Token(tok, spacing) = tt else { return false };
+        let Some(glued_tok) = last_tok.glue(tok) else { return false };
+        *last_tok = glued_tok;
+        *last_spacing = *spacing;
+        true
     }
 
     /// Push `tt` onto the end of the stream, possibly gluing it to the last
@@ -223,9 +225,7 @@ impl TokenStream {
 
         let stream_iter = stream.0.iter().cloned();
 
-        if let Some(first) = stream.0.first()
-            && Self::try_glue_to_last(vec_mut, first)
-        {
+        if stream.0.first().is_some_and(|first| Self::try_glue_to_last(vec_mut, first)) {
             // Now skip the first token tree from `stream`.
             vec_mut.extend(stream_iter.skip(1));
         } else {
@@ -264,7 +264,7 @@ impl TokenStream {
                         token_left.span
                     }
                     (TokenTree::Delimited(sp, ..), _) => sp.entire(),
-                    _ => continue,
+                    (TokenTree::Token(..), _) => continue,
                 };
                 let sp = sp.shrink_to_hi();
                 let comma = TokenTree::token_alone(token::Comma, sp);
@@ -443,13 +443,10 @@ impl TokenCursor {
     /// Returns details about the parent delimited sequence, if there is one.
     #[inline]
     pub fn parent_delim_and_span(&self) -> Option<(Delimiter, DelimSpan)> {
-        if let Some(last) = self.stack.last()
-            && let Some(TokenTree::Delimited(span, _, delim, _)) = last.curr()
-        {
-            Some((*delim, *span))
-        } else {
-            None
-        }
+        let TokenTree::Delimited(span, _, delim, _) = self.stack.last()?.curr()? else {
+            return None;
+        };
+        Some((*delim, *span))
     }
 
     /// This always-inlined version should only be used on hot code paths.

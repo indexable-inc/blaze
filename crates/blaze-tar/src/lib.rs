@@ -3,8 +3,9 @@
 //! refuses whatever would escape its destination, and a deterministic writer. `no_std`, no IO:
 //! bytes in, events out ([`Reader`]); entries in, bytes out ([`Writer`]).
 //!
-//! The reader checks the format and the paths; what to do with an entry (which names to keep,
-//! case folding, modes, times, writing files) is its caller's, as in blaze-fetch's `unpack`. A
+//! The reader checks the format and the paths, including ASCII case aliases of symlinks.
+//! Hard links require exact names. Callers must check destination-specific aliases
+//! (including Unicode folding and normalization) before writing files. A
 //! `.crate` file is a gzip member: `blaze_deflate::GzipDecoder` feeds this reader.
 
 #![no_std]

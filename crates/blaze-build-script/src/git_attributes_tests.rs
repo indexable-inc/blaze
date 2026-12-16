@@ -28,6 +28,38 @@ const TREE: Oid = Oid([0x33; 20]);
 const INDEX_TIME: i64 = 2000;
 const NODE_TIME: i64 = 1000;
 
+#[test]
+fn invalid_attribute_lines_cannot_enable_clean_conversion() {
+    assert_eq!(sets_text_auto(b"\xef\xbb\xbf* text=auto\r\n", AttributesFile::Top), Ok(true));
+    let oversized = std::format!("* text=auto {}", "a".repeat(2048));
+    for line in [&b"* text=auto # comment"[..], &b"* text=auto\0"[..], oversized.as_bytes()] {
+        assert_eq!(sets_text_auto(line, AttributesFile::Top), Err(Refused::AttributeNotBuilt(Attribute::Malformed)));
+    }
+}
+
+#[test]
+fn checkout_ignores_use_bytes_and_the_current_basename() {
+    use crate::git_ignore::last;
+    assert_eq!(last(b"dir", "dir", "dir/file", false), None);
+    assert_eq!(last(b"\xef\xbb\xbfname\\   \r\n", "", "name ", false), Some(true));
+    assert_eq!(last(b"\xc3?", "", "é", false), Some(true));
+    assert_eq!(last(b"[[:digit:]][]x]", "", "3]", false), Some(true));
+    assert_eq!(last(b"**/a/**/b", "", "x/a/a/y/b", false), Some(true));
+    let prefix = "a/".repeat(70);
+    let pattern = std::format!("{prefix}last");
+    assert_eq!(last(pattern.as_bytes(), "", &std::format!("{prefix}other"), false), None);
+    assert_eq!(last(pattern.as_bytes(), "", &pattern, false), Some(true));
+}
+
+#[test]
+fn repeated_ignore_near_matches_refuse_instead_of_guessing() {
+    let run = "a".repeat(256);
+    let path = "a".repeat(1024);
+    for pattern in [std::format!("*{run}z"), std::format!("*[[:{run}")] {
+        assert_eq!(crate::git_ignore::matches(pattern.as_bytes(), "", &path), Err(Refused::IgnoreMatchLimit));
+    }
+}
+
 /// tempo's top `.gitattributes`, byte for byte.
 const TEMPO_ATTRIBUTES: &[u8] = b"* text=auto\n.gitattributes !filter !diff\n\n.env.example linguist-language=Dotenv\nDockerfile.* linguist-language=Dockerfile\nbiome.json linguist-language=JSON-with-Comments\n";
 
@@ -157,6 +189,20 @@ fn porcelain(nodes: [Node; 3], alloc: Alloc<'_>) -> Result<std::string::String, 
     let mut served = with alloc = alloc { Served::new(nodes) };
     let text = with alloc = alloc { status(".git", ".git", "", false, false, TREE, &mut served) }?;
     Ok(text.0.as_str().to_owned())
+}
+
+#[test]
+fn untracked_and_deleted_attributes_change_the_status_inputs() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut nodes = tree(TEMPO_ATTRIBUTES, b"a\n", b"a\n");
+    nodes[2].path = "sub/header.png";
+    let mut served = with alloc = alloc { Served::new(nodes) };
+    served.nodes[2] = Node { path: "sub/.gitattributes", work: b"* -text\n", blob: PNG };
+    let nested = with alloc = alloc { status(".git", ".git", "", false, false, TREE, &mut served) };
+    assert_eq!(nested.err(), Some(Refused::AttributeNotBuilt(Attribute::Text)));
+    served.nodes[0].path = "removed";
+    let missing = with alloc = alloc { status(".git", ".git", "", false, false, TREE, &mut served) };
+    assert_eq!(missing.err(), Some(Refused::AttributeNotBuilt(Attribute::IndexFallback)));
 }
 
 /// header.png holds CRs and NULs; under `text=auto` it is binary (a NUL, and a lone CR), so its

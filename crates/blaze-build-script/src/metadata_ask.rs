@@ -81,7 +81,7 @@ pub enum Why {
     /// A flag `cargo metadata` may take that this reader does not, or one it reads and does
     /// not model (`--config`, `-Z`, `-C`, `--lockfile-path`): its answer is not known to hold.
     UnknownFlag,
-    /// A flag that takes a value, last on the line.
+    /// A flag whose value is missing.
     NoValue,
     /// A `--format-version` other than [`FORMAT_VERSION`].
     FormatVersion,
@@ -128,6 +128,7 @@ enum Flag {
     Platform,
     ManifestPath,
     Format,
+    Color,
     /// Where or how cargo prints, or whether it may touch the network or the lock: no part of
     /// the answer blaze writes.
     Quiet,
@@ -144,7 +145,7 @@ const LONG: &[(&str, Flag, bool)] = &[
     ("--format-version", Flag::Format, true),
     ("--quiet", Flag::Quiet, false),
     ("--verbose", Flag::Quiet, false),
-    ("--color", Flag::Quiet, true),
+    ("--color", Flag::Color, true),
     ("--offline", Flag::Quiet, false),
     ("--locked", Flag::Quiet, false),
     ("--frozen", Flag::Quiet, false),
@@ -158,7 +159,7 @@ fn read<'s>(args: &[&'s str], at: usize) -> Result<(Flag, &'s str, usize), Refus
     let arg = args[at];
     let valued = |flag: Flag, joined: Option<&'s str>| match joined {
         Some(value) => Ok((flag, value, 1)),
-        None => args.get(at + 1).map(|value| (flag, *value, 2)).ok_or(Refused { at, why: Why::NoValue }),
+        None => args.get(at + 1).filter(|value| !value.starts_with('-')).map(|value| (flag, *value, 2)).ok_or(Refused { at, why: Why::NoValue }),
     };
     if !arg.starts_with('-') || arg == "-" {
         return Err(Refused { at, why: Why::Positional });
@@ -182,7 +183,7 @@ fn read<'s>(args: &[&'s str], at: usize) -> Result<(Flag, &'s str, usize), Refus
         return Err(Refused { at, why: Why::UnknownFlag });
     };
     match *takes {
-        true => valued(*flag, (arg.len() > 2).then(|| &arg[2..])),
+        true => valued(*flag, (arg.len() > 2).then(|| arg.strip_prefix("-F=").unwrap_or(&arg[2..]))),
         // `-qv` and `-vv`: letters without values, each one of them.
         false if bytes[1..].iter().all(|letter| SHORT.iter().any(|(short, _, takes)| short == letter && !takes)) => Ok((*flag, "", 1)),
         false => Err(Refused { at, why: Why::UnknownFlag }),
@@ -200,6 +201,9 @@ fn classify_args<'a, 's>(program: &str, args: &[&'s str]) -> Result<MetadataAsk<
     if !is_cargo_metadata(program, args) {
         return Err(Refused { at: 0, why: Why::NotMetadata });
     }
+    if let Some(at) = args.iter().position(|arg| arg.contains('\0')) {
+        return Err(Refused { at, why: Why::UnknownFlag });
+    }
     let mut manifest_path = None;
     let (mut all, mut no_default, mut no_deps, mut format_given) = (false, false, false, false);
     let mut listed = GuardedVec::new();
@@ -211,15 +215,17 @@ fn classify_args<'a, 's>(program: &str, args: &[&'s str]) -> Result<MetadataAsk<
             Flag::AllFeatures => all = true,
             Flag::NoDefault => no_default = true,
             // Cargo's `--features`: "space or comma separated list of features".
-            Flag::Features => listed.extend_from_iter(value.split([',', ' ']).filter(|one| !one.is_empty())),
+            Flag::Features => listed.extend_from_iter(value.split(|c: char| c == ',' || c.is_whitespace()).filter(|one| !one.is_empty())),
             Flag::NoDeps => no_deps = true,
+            Flag::Platform | Flag::ManifestPath | Flag::Color if value.is_empty() => return Err(Refused { at, why: Why::NoValue }),
             Flag::Platform => platforms.push(value),
             Flag::ManifestPath if manifest_path.is_some() => return Err(Refused { at, why: Why::Repeated }),
             Flag::ManifestPath => manifest_path = Some(value),
             Flag::Format if format_given => return Err(Refused { at, why: Why::Repeated }),
             Flag::Format if value != FORMAT_VERSION => return Err(Refused { at, why: Why::FormatVersion }),
             Flag::Format => format_given = true,
-            Flag::Quiet => {}
+            Flag::Color if !matches!(value, "auto" | "always" | "never") => return Err(Refused { at, why: Why::UnknownFlag }),
+            Flag::Color | Flag::Quiet => {}
         }
         at += took;
     }

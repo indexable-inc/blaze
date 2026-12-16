@@ -3,6 +3,7 @@
 use core::cmp::Ordering;
 use core::fmt;
 use std::borrow::Cow;
+use std::collections::{HashMap, hash_map::Entry};
 
 use core::hash::{Hash, Hasher};
 
@@ -24,7 +25,7 @@ use crate::shape::Shape;
 use crate::sort::version_sort;
 use crate::source_map::SpanUtils;
 use crate::spanned::Spanned;
-use crate::utils::{is_same_visibility, mk_sp, rewrite_ident};
+use crate::utils::{format_visibility, mk_sp, rewrite_ident};
 use crate::visitor::FmtVisitor;
 
 /// Returns a name imported by a `use` declaration.
@@ -154,24 +155,11 @@ impl UseSegment {
             UseSegmentKind::Slf(_) => UseSegmentKind::Slf(None),
             UseSegmentKind::Super(_) => UseSegmentKind::Super(None),
             UseSegmentKind::Crate(_) => UseSegmentKind::Crate(None),
-            _ => return self.clone(),
+            UseSegmentKind::Glob | UseSegmentKind::List(_) => return self.clone(),
         };
         UseSegment {
             kind,
             style_edition: self.style_edition,
-        }
-    }
-
-    // Check if self == other with their aliases removed.
-    fn equal_except_alias(&self, other: &Self) -> bool {
-        match (&self.kind, &other.kind) {
-            (UseSegmentKind::Ident(s1, _), UseSegmentKind::Ident(s2, _)) => s1 == s2,
-            (UseSegmentKind::Slf(_), UseSegmentKind::Slf(_))
-            | (UseSegmentKind::Super(_), UseSegmentKind::Super(_))
-            | (UseSegmentKind::Crate(_), UseSegmentKind::Crate(_))
-            | (UseSegmentKind::Glob, UseSegmentKind::Glob) => true,
-            (UseSegmentKind::List(list1), UseSegmentKind::List(list2)) => list1 == list2,
-            _ => false,
         }
     }
 
@@ -181,7 +169,7 @@ impl UseSegment {
             | UseSegmentKind::Slf(a)
             | UseSegmentKind::Super(a)
             | UseSegmentKind::Crate(a) => a.as_deref(),
-            _ => None,
+            UseSegmentKind::Glob | UseSegmentKind::List(_) => None,
         }
     }
 
@@ -220,43 +208,68 @@ impl UseSegment {
 }
 
 pub(crate) fn normalize_use_trees_with_granularity(
+    context: &RewriteContext<'_>,
     use_trees: Vec<UseTree>,
     import_granularity: ImportGranularity,
 ) -> Vec<UseTree> {
     let merge_by = match import_granularity {
-        ImportGranularity::Item => return flatten_use_trees(use_trees, ImportGranularity::Item),
+        ImportGranularity::Item => return flatten_use_trees(context, use_trees, import_granularity),
         ImportGranularity::Preserve => return use_trees,
         ImportGranularity::Crate => SharedPrefix::Crate,
         ImportGranularity::Module => SharedPrefix::Module,
         ImportGranularity::One => SharedPrefix::One,
     };
 
-    let mut result = Vec::with_capacity(use_trees.len());
+    // Group before merging. The output order is that of the first occurrence, and
+    // neither the prefix nor the visibility depends on a growing merged tree.
+    let mut index: HashMap<_, usize> = HashMap::new();
+    let mut groups: Vec<(UseTree, Vec<UseTree>)> = Vec::with_capacity(use_trees.len());
     for use_tree in use_trees {
-        if use_tree.contains_comment() || use_tree.attrs.is_some() {
-            result.push(use_tree);
+        if use_tree.contains_comment() || use_tree.attrs.is_some() || use_tree.path.is_empty() {
+            groups.push((use_tree, Vec::new()));
             continue;
         }
 
-        for mut flattened in use_tree.flatten(import_granularity) {
-            if let Some(tree) = result
-                .iter_mut()
-                .find(|tree| tree.share_prefix(&flattened, merge_by))
-            {
-                tree.merge(&flattened, merge_by);
-            } else {
-                // If this is the first tree with this prefix, handle potential trailing ::self
-                if merge_by == SharedPrefix::Module {
-                    flattened = flattened.nest_trailing_self();
+        let visibility = use_tree.visibility.as_ref().map(|v| format_visibility(context, v));
+        for flattened in use_tree.flatten(import_granularity) {
+            if flattened.path.is_empty() {
+                groups.push((flattened, Vec::new()));
+                continue;
+            }
+            let prefix = match merge_by {
+                SharedPrefix::Crate => &flattened.path[..1],
+                SharedPrefix::Module => module_prefix(&flattened.path),
+                SharedPrefix::One => &[],
+            };
+            let key = (visibility.clone(), prefix.to_vec());
+            match index.entry(key) {
+                Entry::Occupied(entry) => {
+                    groups[*entry.get()].1.push(flattened);
                 }
-                result.push(flattened);
+                Entry::Vacant(entry) => {
+                    entry.insert(groups.len());
+                    groups.push((flattened, Vec::new()));
+                }
             }
         }
     }
-    result
+    groups
+        .into_iter()
+        .map(|(mut first, rest)| {
+            if rest.is_empty() {
+                if first.attrs.is_none() && !first.contains_comment() {
+                    first = first.nest_trailing_self();
+                }
+            } else {
+                first.merge_group(rest);
+            }
+            first
+        })
+        .collect()
 }
 
 fn flatten_use_trees(
+    context: &RewriteContext<'_>,
     use_trees: Vec<UseTree>,
     import_granularity: ImportGranularity,
 ) -> Vec<UseTree> {
@@ -268,7 +281,16 @@ fn flatten_use_trees(
         .map(UseTree::nest_trailing_self)
         .collect::<Vec<_>>();
     let mut seen = std::collections::HashSet::with_capacity(all.len());
-    let keep = all.iter().map(|tree| seen.insert(tree)).collect::<Vec<_>>();
+    // UseTree equality considers only the path. A cfg-gated import must never
+    // suppress a different branch, and comments belong to their own occurrence.
+    let keep = all
+        .iter()
+        .map(|tree| {
+            tree.attrs.is_some()
+                || tree.contains_comment()
+                || seen.insert((tree.visibility.as_ref().map(|v| format_visibility(context, v)), tree))
+        })
+        .collect::<Vec<_>>();
     drop(seen);
     all.into_iter()
         .zip(keep)
@@ -383,7 +405,7 @@ impl UseTree {
                     allow_extend,
                 )
             }
-            _ => Ok(use_str),
+            Some(_) | None => Ok(use_str),
         }
     }
 
@@ -406,24 +428,24 @@ impl UseTree {
         context: &RewriteContext<'_>,
         item: &ast::Item,
     ) -> Option<UseTree> {
-        match item.kind {
-            ast::ItemKind::Use(ref use_tree) => Some(
-                UseTree::from_ast(
-                    context,
-                    use_tree,
-                    None,
-                    Some(item.vis.clone()),
-                    Some(item.span.lo()),
-                    if item.attrs.is_empty() {
-                        None
-                    } else {
-                        Some(item.attrs.clone())
-                    },
-                )
-                .normalize(),
-            ),
-            _ => None,
-        }
+        let ast::ItemKind::Use(use_tree) = &item.kind else {
+            return None;
+        };
+        Some(
+            UseTree::from_ast(
+                context,
+                use_tree,
+                None,
+                Some(item.vis.clone()),
+                Some(item.span.lo()),
+                if item.attrs.is_empty() {
+                    None
+                } else {
+                    Some(item.attrs.clone())
+                },
+            )
+            .normalize(),
+        )
     }
 
     fn from_ast(
@@ -540,82 +562,25 @@ impl UseTree {
     // Do the adjustments that rustfmt does elsewhere to use paths.
     pub(crate) fn normalize(mut self) -> UseTree {
         let mut last = self.path.pop().expect("Empty use tree?");
-        // Hack around borrow checker.
-        let mut normalize_sole_list = false;
-        let mut aliased_self = false;
-
-        // Remove foo::{} or self without attributes.
-        match last.kind {
-            _ if self.attrs.is_some() => (),
-            UseSegmentKind::List(ref list) if list.is_empty() => {
-                self.path = vec![];
-                return self;
-            }
-            UseSegmentKind::Slf(None) if self.path.is_empty() && self.visibility.is_some() => {
-                self.path = vec![];
-                return self;
-            }
-            _ => (),
-        }
-
-        // Normalise foo::self -> foo.
-        if let UseSegmentKind::Slf(None) = last.kind {
-            if let Some(second_last) = self.path.pop() {
-                if matches!(second_last.kind, UseSegmentKind::Slf(_)) {
-                    self.path.push(second_last);
-                } else {
-                    self.path.push(second_last);
-                    return self;
-                }
-            }
-        }
-
-        // Normalise foo::self as bar -> foo as bar.
-        if let UseSegmentKind::Slf(_) = last.kind {
-            if let Some(UseSegment {
-                kind: UseSegmentKind::Ident(_, None),
-                ..
-            }) = self.path.last()
+        if self.attrs.is_none() && self.visibility.is_some() {
+            if matches!(&last.kind, UseSegmentKind::List(list) if list.is_empty())
+                || (self.path.is_empty() && matches!(last.kind, UseSegmentKind::Slf(None)))
             {
-                aliased_self = true;
+                self.path.clear();
+                return self;
             }
         }
 
-        let mut done = false;
-        if aliased_self {
-            match self.path.last_mut() {
-                Some(UseSegment {
-                    kind: UseSegmentKind::Ident(_, old_rename),
-                    ..
-                }) => {
-                    assert!(old_rename.is_none());
-                    if let UseSegmentKind::Slf(Some(ref mut rename)) = last.kind {
-                        *old_rename = Some(core::mem::take(rename));
-                        done = true;
-                    }
-                }
-                _ => unreachable!(),
-            }
-        }
-
-        if done {
-            return self;
-        }
-
-        // Normalise foo::{bar} -> foo::bar
-        if let UseSegmentKind::List(ref list) = last.kind {
-            if list.len() == 1 && list[0].to_string() != "self" && !list[0].has_comment() {
-                normalize_sole_list = true;
-            }
-        }
-
-        if normalize_sole_list {
-            match last.kind {
-                UseSegmentKind::List(mut list) => {
-                    self.path.append(&mut list[0].path);
+        // A braced self imports only the type namespace, even with an alias.
+        // Keep empty groups nested: dropping their suffix would import the prefix.
+        if let UseSegmentKind::List(list) = &mut last.kind {
+            if let [only] = list.as_mut_slice() {
+                if !only.has_comment()
+                    && !matches!(only.path.as_slice(), [UseSegment { kind: UseSegmentKind::Slf(_), .. }])
+                {
+                    self.path.append(&mut only.path);
                     return self.normalize();
                 }
-                _ => unreachable!(),
             }
         }
 
@@ -623,7 +588,7 @@ impl UseTree {
         if let UseSegmentKind::List(list) = last.kind {
             let mut list = list.into_iter().map(UseTree::normalize).collect::<Vec<_>>();
             list.sort();
-            list.dedup();
+            list.dedup_by(|a, b| a == b && !a.contains_comment() && !b.contains_comment());
             last = UseSegment {
                 kind: UseSegmentKind::List(list),
                 style_edition: last.style_edition,
@@ -640,45 +605,6 @@ impl UseTree {
 
     fn contains_comment(&self) -> bool {
         self.has_comment() || self.path.iter().any(|path| path.contains_comment())
-    }
-
-    fn same_visibility(&self, other: &UseTree) -> bool {
-        match (&self.visibility, &other.visibility) {
-            (
-                Some(ast::Visibility {
-                    kind: ast::VisibilityKind::Inherited,
-                    ..
-                }),
-                None,
-            )
-            | (
-                None,
-                Some(ast::Visibility {
-                    kind: ast::VisibilityKind::Inherited,
-                    ..
-                }),
-            )
-            | (None, None) => true,
-            (Some(a), Some(b)) => is_same_visibility(a, b),
-            _ => false,
-        }
-    }
-
-    fn share_prefix(&self, other: &UseTree, shared_prefix: SharedPrefix) -> bool {
-        if self.path.is_empty()
-            || other.path.is_empty()
-            || self.attrs.is_some()
-            || self.contains_comment()
-            || !self.same_visibility(other)
-        {
-            false
-        } else {
-            match shared_prefix {
-                SharedPrefix::Crate => self.path[0] == other.path[0],
-                SharedPrefix::Module => module_prefix(&self.path) == module_prefix(&other.path),
-                SharedPrefix::One => true,
-            }
-        }
     }
 
     fn flatten(mut self, import_granularity: ImportGranularity) -> Vec<UseTree> {
@@ -711,7 +637,10 @@ impl UseTree {
                             // only retain attributes for `ImportGranularity::Item`
                             attrs: match import_granularity {
                                 ImportGranularity::Item => self.attrs.clone(),
-                                _ => None,
+                                ImportGranularity::Crate
+                                | ImportGranularity::Module
+                                | ImportGranularity::One
+                                | ImportGranularity::Preserve => None,
                             },
                         });
                     }
@@ -719,27 +648,99 @@ impl UseTree {
 
                 result
             }
-            _ => {
+            UseSegmentKind::Ident(..)
+            | UseSegmentKind::Slf(_)
+            | UseSegmentKind::Super(_)
+            | UseSegmentKind::Crate(_)
+            | UseSegmentKind::Glob => {
                 self.path.push(last);
                 vec![self]
             }
         }
     }
 
-    fn merge(&mut self, other: &UseTree, merge_by: SharedPrefix) {
-        let mut prefix = 0;
-        for (a, b) in self.path.iter().zip(other.path.iter()) {
-            // only discard the alias at the root of the tree
-            if (prefix == 0 && a.equal_except_alias(b)) || a == b {
-                prefix += 1;
-            } else {
-                break;
+    // The caller has already partitioned by visibility and the requested prefix.
+    // Insert each remaining path once. A terminal node can also have descendants
+    // (e.g. `a::b` and `a::b::c`), so it must retain both bindings.
+    fn merge_group(&mut self, rest: Vec<UseTree>) {
+        #[derive(Default)]
+        struct Node {
+            terminal: bool,
+            children: Vec<(UseSegment, usize)>,
+            // Kept leaf-first until a branch, so extending a chain is a push.
+            suffix: Vec<UseSegment>,
+        }
+
+        let Some(first) = self.path.first() else { return };
+        let style_edition = first.style_edition;
+        let mut nodes = vec![Node::default()];
+        let mut edges: HashMap<(usize, &UseSegment), usize> = HashMap::new();
+        for tree in core::iter::once(&*self).chain(&rest) {
+            let mut parent = 0usize;
+            for segment in &tree.path {
+                // flatten preserves a singleton `{self as alias}`. In a merged
+                // list it is a sibling, and a unary branch restores its braces.
+                let segment = match &segment.kind {
+                    UseSegmentKind::List(list) if list.len() == 1 && list[0].path.len() == 1 => {
+                        &list[0].path[0]
+                    }
+                    UseSegmentKind::Ident(..)
+                    | UseSegmentKind::Slf(_)
+                    | UseSegmentKind::Super(_)
+                    | UseSegmentKind::Crate(_)
+                    | UseSegmentKind::Glob
+                    | UseSegmentKind::List(_) => segment,
+                };
+                parent = *edges.entry((parent, segment)).or_insert_with(|| {
+                    let child = nodes.len();
+                    nodes.push(Node::default());
+                    nodes[parent].children.push((segment.clone(), child));
+                    child
+                });
             }
+            nodes[parent].terminal = true;
         }
-        if let Some(new_path) = merge_rest(&self.path, &other.path, prefix, merge_by) {
-            self.path = new_path;
-            self.span = self.span.to(other.span);
+        drop(edges);
+        for tree in rest {
+            self.span = self.span.to(tree.span);
         }
+
+        // Preserve both a terminal path and its descendants, even at the root.
+        // Rewriting `a` as `a::{self}` can lose value and macro bindings.
+        // Children always have larger indices. Fold once per node, sorting each
+        // sibling list only after all its descendants are complete.
+        for parent in (0..nodes.len()).rev() {
+            let mut list = Vec::new();
+            for (segment, child) in core::mem::take(&mut nodes[parent].children) {
+                let mut path = core::mem::take(&mut nodes[child].suffix);
+                if nodes[child].terminal && !path.is_empty() {
+                    list.push(UseTree::from_path(vec![segment.clone()], DUMMY_SP));
+                }
+                path.push(segment);
+                list.push(UseTree::from_path(path, DUMMY_SP));
+            }
+            if list.is_empty() {
+                continue;
+            }
+            if let [only] = list.as_mut_slice() {
+                let bare_self = matches!(
+                    only.path.as_slice(),
+                    [UseSegment { kind: UseSegmentKind::Slf(_), .. }]
+                );
+                if !bare_self || parent == 0 {
+                    nodes[parent].suffix = core::mem::take(&mut only.path);
+                    continue;
+                }
+            }
+            for tree in &mut list {
+                tree.path.reverse();
+            }
+            list.sort();
+            list.dedup();
+            nodes[parent].suffix.push(UseSegment { kind: UseSegmentKind::List(list), style_edition });
+        }
+        self.path = core::mem::take(&mut nodes[0].suffix);
+        self.path.reverse();
     }
 
     /// If this tree ends in `::self`, rewrite it to `::{self}`.
@@ -759,139 +760,6 @@ impl UseTree {
         }
         self
     }
-}
-
-fn merge_rest(
-    a: &[UseSegment],
-    b: &[UseSegment],
-    mut len: usize,
-    merge_by: SharedPrefix,
-) -> Option<Vec<UseSegment>> {
-    if a.len() == len && b.len() == len {
-        return None;
-    }
-    if a.len() != len && b.len() != len {
-        let style_edition = a[len].style_edition;
-        if let UseSegmentKind::List(ref list) = a[len].kind {
-            let mut list = list.clone();
-            merge_use_trees_inner(
-                &mut list,
-                UseTree::from_path(b[len..].to_vec(), DUMMY_SP),
-                merge_by,
-            );
-            let mut new_path = b[..len].to_vec();
-            let kind = UseSegmentKind::List(list);
-            new_path.push(UseSegment {
-                kind,
-                style_edition,
-            });
-            return Some(new_path);
-        }
-    } else if len == 1 {
-        let (common, rest) = if a.len() == len {
-            (&a[0], &b[1..])
-        } else {
-            (&b[0], &a[1..])
-        };
-        let kind = UseSegmentKind::Slf(common.get_alias().map(ToString::to_string));
-        let style_edition = a[0].style_edition;
-        let mut list = vec![UseTree::from_path(
-            vec![UseSegment {
-                kind,
-                style_edition,
-            }],
-            DUMMY_SP,
-        )];
-        match rest {
-            [
-                UseSegment {
-                    kind: UseSegmentKind::List(rest_list),
-                    ..
-                },
-            ] => list.extend_from_slice(rest_list),
-            _ => list.push(UseTree::from_path(rest.to_vec(), DUMMY_SP)),
-        }
-        return Some(vec![
-            b[0].clone(),
-            UseSegment {
-                kind: UseSegmentKind::List(list),
-                style_edition,
-            },
-        ]);
-    } else {
-        len -= 1;
-    }
-    let mut list = vec![
-        UseTree::from_path(a[len..].to_vec(), DUMMY_SP),
-        UseTree::from_path(b[len..].to_vec(), DUMMY_SP),
-    ];
-    list.sort();
-    list.dedup();
-    let mut new_path = b[..len].to_vec();
-    let kind = UseSegmentKind::List(list);
-    let style_edition = a[0].style_edition;
-    new_path.push(UseSegment {
-        kind,
-        style_edition,
-    });
-    Some(new_path)
-}
-
-fn merge_use_trees_inner(trees: &mut Vec<UseTree>, use_tree: UseTree, merge_by: SharedPrefix) {
-    struct SimilarTree<'a> {
-        similarity: usize,
-        path_len: usize,
-        tree: &'a mut UseTree,
-    }
-
-    let similar_trees = trees.iter_mut().filter_map(|tree| {
-        if tree.share_prefix(&use_tree, merge_by) {
-            // In the case of `SharedPrefix::One`, `similarity` is used for deciding with which
-            // tree `use_tree` should be merge.
-            // In other cases `similarity` won't be used, so set it to `0` as a dummy value.
-            let similarity = if merge_by == SharedPrefix::One {
-                tree.path
-                    .iter()
-                    .zip(&use_tree.path)
-                    .take_while(|(a, b)| a.equal_except_alias(b))
-                    .count()
-            } else {
-                0
-            };
-
-            let path_len = tree.path.len();
-            Some(SimilarTree {
-                similarity,
-                tree,
-                path_len,
-            })
-        } else {
-            None
-        }
-    });
-
-    if use_tree.path.len() == 1 && merge_by == SharedPrefix::Crate {
-        if let Some(tree) = similar_trees.min_by_key(|tree| tree.path_len) {
-            if tree.path_len == 1 {
-                return;
-            }
-        }
-    } else if merge_by == SharedPrefix::One {
-        if let Some(sim_tree) = similar_trees.max_by_key(|tree| tree.similarity) {
-            if sim_tree.similarity > 0 {
-                sim_tree.tree.merge(&use_tree, merge_by);
-                return;
-            }
-        }
-    } else if let Some(sim_tree) = similar_trees.max_by_key(|tree| tree.path_len) {
-        if sim_tree.path_len > 1 {
-            sim_tree.tree.merge(&use_tree, merge_by);
-            return;
-        }
-    }
-    trees.push(use_tree);
-    trees.sort();
-    trees.dedup();
 }
 
 impl Hash for UseTree {
@@ -923,7 +791,7 @@ impl Ord for UseSegment {
             (Some(sa), Some(sb)) if self.style_edition >= StyleEdition::Edition2024 => {
                 version_sort(sa.trim_start_matches("r#"), sb.trim_start_matches("r#"))
             }
-            _ => a.cmp(b),
+            (Some(_), Some(_)) | (None, _) | (_, None) => a.cmp(b),
         };
         match (&self.kind, &other.kind) {
             (Slf(a), Slf(b)) | (Super(a), Super(b)) | (Crate(a), Crate(b)) => compare_aliases(a, b),
@@ -968,18 +836,22 @@ impl Ord for UseSegment {
 }
 impl Ord for UseTree {
     fn cmp(&self, other: &UseTree) -> Ordering {
+        let mut alias_order = Ordering::Equal;
         for (a, b) in self.path.iter().zip(other.path.iter()) {
             let ord = a.cmp(b);
             // The comparison without aliases is a hack to avoid situations like
             // comparing `a::b` to `a as c` - where the latter should be ordered
             // first since it is shorter.
-            if ord != Ordering::Equal && a.remove_alias().cmp(&b.remove_alias()) != Ordering::Equal
+            if ord != Ordering::Equal
+                && ((a.get_alias().is_none() && b.get_alias().is_none())
+                    || a.remove_alias().cmp(&b.remove_alias()) != Ordering::Equal)
             {
                 return ord;
             }
+            alias_order = alias_order.then(ord);
         }
 
-        self.path.len().cmp(&other.path.len())
+        self.path.len().cmp(&other.path.len()).then(alias_order)
     }
 }
 

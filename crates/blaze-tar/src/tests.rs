@@ -334,6 +334,104 @@ fn every_escape_is_refused() {
 }
 
 #[test]
+fn symlink_aliases_guard_both_header_orders_without_lending_hard_link_identity() {
+    let link = || raw(b'2', b"Pkg/Dir/L", b"..", b"");
+    let file = |path: &[u8]| raw(b'0', path, b"", b"");
+    for path in [b"pkg/dir/l/file".as_slice(), b"PKG/DIR/l", b"pkg/dir/L"] {
+        assert_eq!(refused(&[link(), file(path)], LIMITS), Why::ThroughLink);
+        assert_eq!(refused(&[file(path), link()], LIMITS), Why::PathConflict);
+    }
+    let target = || raw(b'2', b"source", b"pkg/DIR/l/../file", b"");
+    assert_eq!(refused(&[target(), link()], LIMITS), Why::UnderTarget);
+    assert_eq!(refused(&[link(), target()], LIMITS), Why::ThroughLink);
+    let hard = || raw(b'1', b"h", b"pkg/file", b"");
+    assert_eq!(refused(&[file(b"Pkg/File"), hard()], LIMITS), Why::HardLinkTarget);
+    let valid = archive(&[file(b"Pkg/File"), file(b"pkg/file"), hard()]);
+    assert_eq!(read_all(&valid, LIMITS, &[], NoPlant).expect("exact spellings").len(), 3);
+}
+
+#[test]
+fn resolved_link_must_fit_and_stay_under_any_shared_top_folder() {
+    let link = |target: &[u8]| raw(b'2', b"pkg/l", target, b"");
+    for target in [b"../pkg/x".as_slice(), b"../PKG/x", b"sub/../.././pkg", b"../a/../pkg/x"] {
+        assert_eq!(refused(&[link(target)], LIMITS), Why::TargetEscapes);
+    }
+    let short = Limits { most_path: 5, ..LIMITS };
+    assert_eq!(refused(&[link(b"xx")], short), Why::Target(PathWhy::TooLong { len: 6, most: 5 }));
+    let got = read_all(&archive(&[link(b"../pkg2/x")]), LIMITS, &[], NoPlant).expect("different top folder");
+    assert_eq!(got[0].what, "symlink pkg2/x");
+}
+
+#[test]
+fn writer_refuses_to_discard_data_and_keeps_pax_base_fields_valid() {
+    let mut writer = crate::Writer::new();
+    let mut out = Vec::new_in(heap());
+    for make in [Make::Dir, Make::Symlink { target: "x" }] {
+        let err = writer.entry("p", make, b"x", &mut out).expect_err("non-file data");
+        assert_eq!(err.why, crate::WriteWhy::Size { declared: 0, written: 1 });
+        assert!(out.is_empty());
+    }
+    let path = format!("{}é", "p".repeat(99));
+    let target = format!("{}é", "t".repeat(99));
+    writer.entry(&path, Make::Symlink { target: &target }, &[], &mut out).expect("long link");
+    writer.finish(&mut out).expect("end");
+    let base = &out[1024..1536];
+    assert!(core::str::from_utf8(&base[..100]).is_ok());
+    assert!(core::str::from_utf8(&base[157..257]).is_ok());
+    let got = read_all(&out, LIMITS, &[1, 512, 513], NoPlant).expect("pax overrides both");
+    assert_eq!(got[0].path, path);
+    assert_eq!(got[0].what, format!("symlink {target}"));
+}
+
+#[test]
+fn metadata_must_have_one_unambiguous_consumer() {
+    let pax = |data: &[u8]| raw(b'x', b"pax", b"", data);
+    let file = || raw(b'0', b"f", b"", b"");
+    for data in [b"9 path=x\n".as_slice(), b"14 linkpath=x\n", b"9 size=1\n", b"0 a=b\n"] {
+        assert_eq!(refused(&[raw(b'g', b"global", b"", data), file()], LIMITS), Why::PaxRecord);
+    }
+    let long = raw(b'L', b"long", b"", b"y\0");
+    assert_eq!(refused(&[long, pax(b"9 path=x\n"), file()], LIMITS), Why::PaxRecord);
+    assert_eq!(refused(&[pax(b"9 size=0\n9 size=1\n"), file()], LIMITS), Why::PaxRecord);
+    assert_eq!(refused(&[pax(b"9 path=x\n")], LIMITS), Why::Truncated);
+    assert_eq!(refused(&[pax(b"21 GNU.sparse.size=1\n"), file()], LIMITS), Why::Kind(b'S'));
+    assert_eq!(refused(&[raw(b'5', b"d/", b"", b"x")], LIMITS), Why::Number(Field::Size));
+    assert_eq!(refused(&[pax(b"18446744073709551616 path=x\n"), file()], LIMITS), Why::PaxRecord);
+    let valid = archive(&[
+        raw(b'g', b"global", b"", b"13 comment=x\n"),
+        pax(b"9 path=x\n9 size=1\n"),
+        raw(b'0', b"f", b"", b"ab"),
+        file(),
+    ]);
+    let got = read_all(&valid, LIMITS, &[511, 1, 2], NoPlant).expect("global comment and local overrides");
+    assert_eq!(got[0].path, "x");
+    assert_eq!(got[0].bytes, b"a");
+    assert_eq!(got[1].path, "f");
+    assert!(got[1].bytes.is_empty());
+}
+
+#[test]
+fn binary_size_preserves_the_full_unsigned_range_and_rejects_negative_or_wide_values() {
+    let mut field = [0xff; 12];
+    let size = |bytes: &[u8]| crate::read::number(bytes, Field::Size);
+    assert_eq!(size(&field), Err(Why::Number(Field::Size)));
+    field[..4].copy_from_slice(&[0x80, 0, 0, 1]);
+    assert_eq!(size(&field), Err(Why::Number(Field::Size)));
+    field[3] = 0;
+    assert_eq!(size(&field), Ok(u64::MAX));
+}
+
+#[test]
+fn signed_legacy_checksum_counts_non_ascii_bytes_as_i8() {
+    let mut file = raw(b'0', "é".as_bytes(), b"", b"x");
+    file[148..156].fill(b' ');
+    let sum: i32 = file[..512].iter().map(|&b| i32::from(b as i8)).sum();
+    file[148..155].copy_from_slice(format!("{sum:06o}\0").as_bytes());
+    let got = read_all(&archive(&[file]), LIMITS, &[], NoPlant).expect("signed legacy checksum");
+    assert_eq!(got[0].path, "é");
+}
+
+#[test]
 fn directory_obligations_survive_parent_steps_and_header_order() {
     let pivot = || raw(b'2', b"d/x", b"..", b"");
     for target in [b"d/x/../../file".as_slice(), b"d/x/", b"d/x/.", b"d/x/y"] {

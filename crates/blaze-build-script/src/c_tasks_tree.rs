@@ -275,15 +275,11 @@ pub fn state_digest<'b>(outputs: &OutputsRef<'b>, state: u32) -> Result<[u8; 32]
 
 /// The tree's key (module doc, THE KEY).
 pub fn tree_key(job: &TreeJob<'_, '_>, outputs: &OutputsRef<'_>, inputs: &TreeInputs<'_>, state: [u8; 32]) -> ContentId {
-    let t = inputs.toolchain;
     let mut hasher = Hasher::new(FORM);
     hasher
         .part(b"tree")
         .part(TREE_MAGIC)
-        .update(&[t.kind as u8])
-        .part(&t.compiler)
-        .part(t.sdk)
-        .part(t.target.as_bytes())
+        .id(&crate::c_tasks::compiler_key(inputs.toolchain, blaze_own::planted::NoPlant))
         .part(inputs.os_build.as_bytes())
         .part(inputs.runner.as_bytes())
         .part(outputs.out_dir().as_bytes())
@@ -298,17 +294,10 @@ pub fn tree_key(job: &TreeJob<'_, '_>, outputs: &OutputsRef<'_>, inputs: &TreeIn
     for lib in outputs.link_libs() {
         hasher.part(lib.as_bytes());
     }
-    hasher.update(&(inputs.tools.len() as u64).to_le_bytes());
-    for tool in inputs.tools {
-        hasher.part(tool.name.as_bytes()).part(&tool.digest).update(&[u8::from(tool.runs_out_dir)]);
-    }
+    crate::key::hash_host_tools(&mut hasher, inputs.tools);
     hasher.update(&(inputs.sources.len() as u64).to_le_bytes());
     for (guest, digest) in inputs.sources {
         hasher.part(guest.as_bytes()).part(digest);
-    }
-    hasher.update(&(FIXED_ENV.len() as u64).to_le_bytes());
-    for (name, value) in FIXED_ENV {
-        hasher.part(name.as_bytes()).part(value.as_bytes());
     }
     hasher.update(&(job.steps.len() as u64).to_le_bytes());
     for step in job.steps.iter() {
@@ -351,7 +340,8 @@ fn decode_record<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Option<TreeRecord<'a>> {
     let mut cur = bytes.strip_prefix(TREE_MAGIC.as_slice())?;
     let left_out = word(take(&mut cur, 4)?)?;
     let n = word(take(&mut cur, 4)?)? as usize;
-    if n > MOST_TREE_FILES {
+    // Four bytes of name length, at least one name byte, size, mode and SHA-256.
+    if n > MOST_TREE_FILES || n > cur.len() / (4 + 1 + 8 + 4 + 32) {
         return None;
     }
     let mut files: GuardedVec<'a, StoredFile<'a>> = GuardedVec::with_capacity_in(n, alloc);
@@ -388,7 +378,11 @@ pub fn check_files<'f>(files: &'f mut [StoredFile<'_>]) -> Result<(), &'f str> {
     let mut fault: Option<usize> = None;
     for at in 0..files.len() {
         let name = files[at].name.as_str();
-        if !crate::outputs::valid_output_name(name) || at >= MOST_TREE_FILES || (at > 0 && files[at - 1].name.as_str() == name) {
+        if !crate::outputs::valid_output_name(name)
+            || u32::try_from(name.len()).is_err()
+            || at >= MOST_TREE_FILES
+            || (at > 0 && files[at - 1].name.as_str() == name)
+        {
             fault = Some(at);
             break;
         }
@@ -440,11 +434,12 @@ pub fn run_tree<'a, 'b>(
     let job = tree_job(package, outputs, roots, trees, alloc)?;
     let state = state_digest(outputs, job.state).map_err(|why| TreeError::State { package, why })?;
     let key = tree_key(&job, outputs, inputs, state);
+    let present = |file: &StoredFile<'_>| area.verify(FileRef { sha256: file.sha256, len: file.len }).is_some();
     with alloc = alloc {
         let mut held = Scratch::new();
         if store.get(key, &mut held).map_err(|_| TreeError::Store { package })? {
             let TreeRecord { files, left_out } = decode_record(&held, alloc).ok_or(TreeError::Damaged { package, key })?;
-            if files.iter().all(|f| area.verify(FileRef { sha256: f.sha256, len: f.len }).is_some()) {
+            if files.iter().all(present) {
                 return Ok(TreeDone { key, files, ran: false, left_out });
             }
         }
@@ -460,6 +455,11 @@ pub fn run_tree<'a, 'b>(
     };
     if let Err(name) = check_files(&mut files) {
         return Err(TreeError::BadFile { package, name: GuardedString::from_str_in(name, alloc) });
+    }
+    if let Some(file) = files.iter().find(|file| !present(file)) {
+        let mut words = GuardedString::from_str_in("missing or invalid stored tree file: ", alloc);
+        words.push_str(file.name.as_str());
+        return Err(TreeError::Refused { package, words });
     }
     let bytes = with alloc = alloc {
         let mut bytes = Scratch::new();

@@ -6,14 +6,15 @@
 //!
 //! - [`RuleKind::TokenPattern`]: token-stream pattern matching with `$x` / `$ident` (identifier,
 //!   simple path, balanced delimiter group, or literal), `$lit` (single literal token), and
-//!   `$...args` (zero or more balanced tokens up to the next pattern token/delimiter), binding
+//!   `$...args` (zero or more balanced tokens with a required following pattern element), binding
 //!   exact original source slices into the replacement template while preserving all surrounding
 //!   formatting and comments verbatim.
 //! - [`RuleKind::RenamePath`]: token-exact Rust path renamer (`a::b::C` -> `x::y::Z`), immune to
 //!   whitespace/comments around `::`, partial identifiers (`my_a::b::C2`), comments, and strings.
 //! - [`RuleKind::StringLiteral`]: exact or prefix string literal migration (with optional `$rest`
 //!   capture in `replace_expr`), skipping comments and (by default) outer/inner attributes such as
-//!   `#[doc = "..."]`, `#[expect(..., reason = "...")]`, and `#[cfg(...)]`.
+//!   `#[doc = "..."]`, `#[expect(..., reason = "...")]`, and `#[cfg(...)]`. A bare `$rest`
+//!   expands to a quoted Rust string literal. Inside a string it contributes string content.
 //! - Optional idempotent `add_use` insertion cleanly placed after leading module docs (`//!`) and
 //!   inner attributes (`#![...]`), or appended to an existing top-level `use` block.
 
@@ -222,11 +223,17 @@ impl<A: Allocator> Eq for FilePlan<A> {}
 pub enum CodemodError {
     /// Pattern or string prefix/exact input was empty or had no significant tokens.
     EmptyPattern,
-    /// A `$` metavariable in `TokenPattern::pattern` had a missing or invalid identifier.
+    /// A pattern or replacement metavariable was invalid or lacked a required binding.
     InvalidMetavar { byte_offset: usize },
+    /// A pattern exceeded a matcher bound before completion.
+    PatternLimit { token_index: usize },
+    /// The built-in migration exceeded its nesting or scan budget.
+    MigrationLimit,
+    /// A source or rule exceeds the lexer's 32-bit token length domain.
+    InputTooLong { bytes: usize },
     /// Two `$...name` variadic metavariables appeared immediately adjacent in a pattern.
     AdjacentVariadicMetavar { byte_offset: usize },
-    /// `TokenPattern::pattern` contained unbalanced `()`, `[]`, or `{}` delimiters.
+    /// A pattern or replacement contained unbalanced delimiters or an open comment or literal.
     UnbalancedPatternDelimiters,
     /// `RenamePath::from` is not a valid Rust path (`[::]ident(::ident)*`).
     InvalidPath,
@@ -255,14 +262,23 @@ impl fmt::Display for CodemodError {
         match self {
             Self::EmptyPattern => f.write_str("codemod pattern is empty"),
             Self::InvalidMetavar { byte_offset } => {
-                write!(f, "invalid metavariable at pattern byte offset {byte_offset}")
+                write!(f, "invalid pattern or replacement metavariable at byte offset {byte_offset}")
+            }
+            Self::PatternLimit { token_index } => {
+                write!(f, "pattern matching limit reached at token {token_index}")
+            }
+            Self::MigrationLimit => {
+                f.write_str("allocator migration exceeded its nesting or scan limit")
+            }
+            Self::InputTooLong { bytes } => {
+                write!(f, "codemod input of {bytes} bytes exceeds the lexer limit")
             }
             Self::AdjacentVariadicMetavar { byte_offset } => write!(
                 f,
                 "adjacent variadic metavariables at pattern byte offset {byte_offset} are ambiguous"
             ),
             Self::UnbalancedPatternDelimiters => {
-                f.write_str("codemod pattern has unbalanced delimiters")
+                f.write_str("codemod pattern or replacement has unbalanced delimiters, comment or literal")
             }
             Self::InvalidPath => {
                 f.write_str("`--rename-path` must be a valid Rust path (`[::]ident(::ident)*`)")
@@ -295,27 +311,21 @@ pub fn validate_rule<A: Allocator + Copy>(
     alloc: A,
 ) -> Result<(), CodemodError> {
     if let Some(raw_use) = add_use {
-        let normalized = normalize_use_path(raw_use)?;
-        let use_toks = tokenize_significant(normalized, alloc)?;
-        if use_toks.is_empty() {
-            return Err(CodemodError::InvalidUsePath);
-        }
+        normalize_use_path(raw_use)?;
     }
     match *rule {
-        RuleKind::TokenPattern { pattern, .. } => {
-            let _compiled = compile_pattern(pattern, alloc)?;
+        RuleKind::TokenPattern { pattern, replace } => {
+            let _compiled = compile_pattern(pattern, replace, alloc)?;
         }
         RuleKind::RenamePath { from, to } => {
             let _parsed = parse_path_pattern(from, to, alloc)?;
         }
-        RuleKind::StringLiteral { match_kind, .. } => match match_kind {
-            StringMatch::Exact(_) => {}
-            StringMatch::Prefix(p) => {
-                if p.is_empty() {
-                    return Err(CodemodError::EmptyPattern);
-                }
+        RuleKind::StringLiteral { match_kind, replace_expr, .. } => {
+            if matches!(match_kind, StringMatch::Prefix("")) {
+                return Err(CodemodError::EmptyPattern);
             }
-        },
+            let _validated = rule_tokens(replace_expr, true, alloc)?;
+        }
         RuleKind::Builtin(BuiltinRule::MigrateUsingAlloc) => {}
     }
     Ok(())
@@ -340,14 +350,7 @@ pub fn apply_rule_to_file_in<A: Allocator + Copy>(
     alloc: A,
 ) -> Result<Option<FilePlan<A>>, CodemodError> {
     let normalized_use = match add_use {
-        Some(raw) => {
-            let norm = normalize_use_path(raw)?;
-            let use_toks = tokenize_significant(norm, alloc)?;
-            if use_toks.is_empty() {
-                return Err(CodemodError::InvalidUsePath);
-            }
-            Some(norm)
-        }
+        Some(raw) => Some(normalize_use_path(raw)?),
         None => None,
     };
 
@@ -357,24 +360,25 @@ pub fn apply_rule_to_file_in<A: Allocator + Copy>(
     let scratch = Erased::new(alloc);
     match *rule {
         RuleKind::TokenPattern { pattern, replace } => {
-            let compiled = compile_pattern(pattern, alloc)?;
-            let tokens = tokenize_significant(src, alloc)?;
+            let compiled = compile_pattern(pattern, replace, alloc)?;
+            let tokens = tokenize_source(src, alloc)?;
             with alloc = scratch.handle() {
                 find_token_pattern_edits(
-                    src, tokens.as_slice(), compiled.as_slice(), replace, &mut edits, output,
+                    src, tokens.as_slice(), &compiled, &mut edits, output,
                 )
             }?;
         }
         RuleKind::RenamePath { from, to } => {
             let path_pat = parse_path_pattern(from, to, alloc)?;
-            let tokens = tokenize_significant(src, alloc)?;
+            let tokens = tokenize_source(src, alloc)?;
             find_rename_path_edits(src, tokens.as_slice(), &path_pat, to.trim(), &mut edits, alloc)?;
         }
         RuleKind::StringLiteral { match_kind, replace_expr, skip_attrs } => {
             if matches!(match_kind, StringMatch::Prefix("")) {
                 return Err(CodemodError::EmptyPattern);
             }
-            let tokens = tokenize_significant(src, alloc)?;
+            let _validated = rule_tokens(replace_expr, true, alloc)?;
+            let tokens = tokenize_source(src, alloc)?;
             with alloc = scratch.handle() {
                 find_string_literal_edits(
                     src,
@@ -388,7 +392,7 @@ pub fn apply_rule_to_file_in<A: Allocator + Copy>(
             }?;
         }
         RuleKind::Builtin(BuiltinRule::MigrateUsingAlloc) => {
-            let tokens = tokenize_significant(src, alloc)?;
+            let tokens = tokenize_source(src, alloc)?;
             find_migrate_using_alloc_edits(src, tokens.as_slice(), 0, tokens.len(), &mut edits, alloc)?;
         }
     }
@@ -397,6 +401,7 @@ pub fn apply_rule_to_file_in<A: Allocator + Copy>(
         return Ok(None);
     }
 
+    separate_token_edges(src, edits.as_mut_slice(), alloc)?;
     let SpliceOutcome { mut rewritten, hunks } = splice_span_edits(src, edits.as_slice(), alloc)?;
 
     let mut added_use = false;
@@ -740,14 +745,27 @@ pub fn split_delimited_args<A: Allocator + Copy>(
     let Some(&open_tok) = tokens.get(open_delim_idx) else {
         return Err(CodemodError::UnbalancedDelimiters { token_index: open_delim_idx });
     };
-    if close_for_open(open_tok.kind).is_none()
-        || !open_tok.has_matching_close()
-        || open_tok.matching_close >= tokens.len()
-        || open_tok.matching_close <= open_delim_idx
-    {
-        return Err(CodemodError::UnbalancedDelimiters { token_index: open_delim_idx });
+    let close = checked_close(tokens, open_delim_idx, open_tok, tokens.len())?;
+    split_top_level_commas(tokens, open_delim_idx + 1, close, false, alloc)
+}
+
+// Public callers can supply their own tokens, including indices into a different slice.
+// A group skip must always move forward and land inside the requested range.
+fn checked_close(
+    tokens: &[SignificantToken],
+    index: usize,
+    open: SignificantToken,
+    end: usize,
+) -> Result<usize, CodemodError> {
+    let close = open.matching_close;
+    if close <= index || close >= end || close_for_open(open.kind) != Some(tokens[close].kind) {
+        return Err(CodemodError::UnbalancedDelimiters { token_index: index });
     }
-    split_top_level_commas(tokens, open_delim_idx + 1, open_tok.matching_close, false, alloc)
+    Ok(close)
+}
+
+fn is_return_arrow(tokens: &[SignificantToken], i: usize) -> bool {
+    i > 0 && tokens[i - 1].kind == TokenKind::Minus && tokens[i - 1].end == tokens[i].start
 }
 
 /// Splits `tokens[start_idx..end_idx]` by top-level `,` tokens, skipping nested `()`, `[]`, `{}`
@@ -772,12 +790,12 @@ pub fn split_top_level_commas<A: Allocator + Copy>(
 
     while i < clamped_end {
         let tok = tokens[i];
-        if close_for_open(tok.kind).is_some()
-            && tok.has_matching_close()
-            && tok.matching_close < clamped_end
-        {
-            i = tok.matching_close + 1;
+        if close_for_open(tok.kind).is_some() {
+            i = checked_close(tokens, i, tok, clamped_end)? + 1;
             continue;
+        }
+        if is_close_delim(tok.kind) {
+            return Err(CodemodError::UnbalancedDelimiters { token_index: i });
         }
         if track_angles {
             if tok.kind == TokenKind::Lt {
@@ -785,7 +803,7 @@ pub fn split_top_level_commas<A: Allocator + Copy>(
                 i += 1;
                 continue;
             }
-            if tok.kind == TokenKind::Gt && angle_depth > 0 {
+            if tok.kind == TokenKind::Gt && angle_depth > 0 && !is_return_arrow(tokens, i) {
                 angle_depth -= 1;
                 i += 1;
                 continue;
@@ -834,10 +852,6 @@ pub fn has_top_level_use<A: Allocator + Copy>(
     alloc: A,
 ) -> Result<bool, CodemodError> {
     let normalized = normalize_use_path(use_path)?;
-    let use_toks = tokenize_significant(normalized, alloc)?;
-    if use_toks.is_empty() {
-        return Err(CodemodError::InvalidUsePath);
-    }
     contains_top_level_use(src, normalized, alloc)
 }
 
@@ -851,10 +865,6 @@ pub fn add_use_idempotent<A: Allocator + Copy>(
     alloc: A,
 ) -> Result<(String<A>, bool), CodemodError> {
     let normalized = normalize_use_path(use_path)?;
-    let use_toks = tokenize_significant(normalized, alloc)?;
-    if use_toks.is_empty() {
-        return Err(CodemodError::InvalidUsePath);
-    }
     if contains_top_level_use(src, normalized, alloc)? {
         return Ok((String::try_from_str_in(src, alloc)?, false));
     }
@@ -892,21 +902,65 @@ fn is_close_delim(kind: TokenKind) -> bool {
     )
 }
 
-/// Tokenizes `src` via [`blaze_lex::tokenize`], dropping trivia (whitespace, comments, EOF),
+// A file's executable header and manifest are outside Rust syntax. Rule fragments,
+// on the other hand, must never lose initial punctuation to file-header detection.
+fn source_body_offset(src: &str) -> usize {
+    if u32::try_from(src.len()).is_err() {
+        return src.len();
+    }
+    let text = src.strip_prefix('\u{feff}').unwrap_or(src);
+    let mut offset = src.len() - text.len();
+    if let Some(rest) = text.strip_prefix("#!") {
+        let first = tokenize(rest, FrontmatterAllowed::No, Cpu::BASELINE)
+            .find(|tok| !is_trivia(tok.kind));
+        if !first.is_some_and(|tok| tok.kind == TokenKind::OpenBracket) {
+            offset += text.find('\n').map_or(text.len(), |i| i + 1);
+        }
+    }
+    let mut pos = offset;
+    for tok in tokenize(&src[offset..], FrontmatterAllowed::Yes, Cpu::BASELINE) {
+        pos += usize::try_from(tok.len).expect("token length fits in its source slice");
+        if matches!(tok.kind, TokenKind::Frontmatter { .. }) {
+            return pos;
+        }
+        if tok.kind != TokenKind::Whitespace {
+            break;
+        }
+    }
+    offset
+}
+
+fn tokenize_source<A: Allocator + Copy>(
+    src: &str,
+    alloc: A,
+) -> Result<Vec<SignificantToken, A>, CodemodError> {
+    tokenize_at(src, source_body_offset(src), alloc)
+}
+
+/// Tokenizes a Rust fragment via [`blaze_lex::tokenize`], dropping trivia (whitespace, comments, EOF),
 /// pairing balanced `()`/`[]`/`{}` delimiters (`matching_close`), and flagging tokens inside
 /// `#[...]` / `#![...]` attributes (`in_attr`).
 pub fn tokenize_significant<A: Allocator + Copy>(
     src: &str,
     alloc: A,
 ) -> Result<Vec<SignificantToken, A>, CodemodError> {
+    tokenize_at(src, 0, alloc)
+}
+
+fn tokenize_at<A: Allocator + Copy>(
+    src: &str,
+    mut offset: usize,
+    alloc: A,
+) -> Result<Vec<SignificantToken, A>, CodemodError> {
+    if u32::try_from(src.len()).is_err() {
+        return Err(CodemodError::InputTooLong { bytes: src.len() });
+    }
     let mut out: Vec<LexTok, A> = Vec::new_in(alloc);
     let mut open_stack: Vec<(usize, TokenKind), A> = Vec::new_in(alloc);
-    let mut offset = 0usize;
 
-    for tok in tokenize(src, FrontmatterAllowed::No, Cpu::BASELINE) {
-        let len = usize::try_from(tok.len).expect("token length fits in usize");
+    for tok in tokenize(&src[offset..], FrontmatterAllowed::No, Cpu::BASELINE) {
         let start = offset;
-        let end = offset.saturating_add(len);
+        let end = offset + usize::try_from(tok.len).expect("token length fits in its source slice");
         offset = end;
 
         if is_trivia(tok.kind) {
@@ -925,9 +979,14 @@ pub fn tokenize_significant<A: Allocator + Copy>(
 
         if let Some(expected_close) = close_for_open(tok.kind) {
             open_stack.try_push((idx, expected_close)).map_err(|r| r.why)?;
-        } else if open_stack.as_slice().last().is_some_and(|&(_, expected)| expected == tok.kind) {
-            let (open_idx, _) = open_stack.pop().expect("matched open delimiter");
-            out[open_idx].matching_close = idx;
+        } else if is_close_delim(tok.kind) {
+            match open_stack.pop() {
+                Some((open_idx, expected)) if expected == tok.kind => {
+                    out[open_idx].matching_close = idx;
+                }
+                // No enclosing group can span a mismatched closer, e.g. `(])`.
+                Some(_) | None => open_stack.clear(),
+            }
         }
     }
 
@@ -986,10 +1045,11 @@ fn is_double_colon(tokens: &[LexTok], idx: usize) -> bool {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SingleKind {
+enum CaptureKind {
     Any,
     IdentOrGroup,
     Literal,
+    Variadic,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -999,13 +1059,20 @@ enum PatElem<'a> {
         text: &'a str,
         joint_with_prev: bool,
     },
-    Single {
-        name: &'a str,
-        kind: SingleKind,
+    Capture {
+        slot: usize,
+        kind: CaptureKind,
     },
-    Variadic {
-        name: &'a str,
-    },
+}
+
+enum TemplatePart<'a> {
+    Text(&'a str),
+    Binding(usize),
+}
+
+struct CompiledPattern<'a, A: Allocator> {
+    elems: Vec<PatElem<'a>, A>,
+    template: Vec<TemplatePart<'a>, A>,
 }
 
 fn is_joint_punct_pair(prev: TokenKind, curr: TokenKind) -> bool {
@@ -1016,7 +1083,7 @@ fn is_joint_punct_pair(prev: TokenKind, curr: TokenKind) -> bool {
             | (TokenKind::Eq, TokenKind::Gt | TokenKind::Eq)
             | (TokenKind::Bang, TokenKind::Eq)
             | (TokenKind::Lt, TokenKind::Eq | TokenKind::Lt)
-            | (TokenKind::Gt, TokenKind::Eq)
+            | (TokenKind::Gt, TokenKind::Eq | TokenKind::Gt)
             | (TokenKind::And, TokenKind::And | TokenKind::Eq)
             | (TokenKind::Or, TokenKind::Or | TokenKind::Eq)
             | (
@@ -1032,31 +1099,110 @@ fn is_joint_punct_pair(prev: TokenKind, curr: TokenKind) -> bool {
     )
 }
 
+fn joint_at(tokens: &[LexTok], index: usize) -> bool {
+    let Some((&prev, &curr)) = index.checked_sub(1).and_then(|i| tokens.get(i)).zip(tokens.get(index)) else {
+        return false;
+    };
+    curr.start == prev.end && is_joint_punct_pair(prev.kind, curr.kind)
+}
+
+// Both sides use lexer boundaries so Unicode names agree, and dollars in comments
+// and literals never become placeholders. None denotes an escaped dollar.
+fn placeholder<'a>(
+    text: &'a str,
+    tokens: &[LexTok],
+    i: &mut usize,
+) -> Result<Option<(&'a str, CaptureKind)>, CodemodError> {
+    let dollar = tokens[*i];
+    *i += 1;
+    let invalid = CodemodError::InvalidMetavar { byte_offset: dollar.start };
+    let next = tokens.get(*i).filter(|t| t.start == dollar.end).ok_or(invalid)?;
+    if next.kind == TokenKind::Dollar {
+        *i += 1;
+        return Ok(None);
+    }
+    let variadic = next.kind == TokenKind::Dot;
+    if variadic {
+        *i += 3;
+        if !tokens.get(*i).is_some_and(|t| text.get(dollar.end..t.start) == Some("...")) {
+            return Err(invalid);
+        }
+    }
+    let ident = tokens.get(*i).filter(|t| t.kind == TokenKind::Ident).ok_or(invalid)?;
+    *i += 1;
+    let name = tok_str(text, *ident);
+    let kind = if variadic {
+        CaptureKind::Variadic
+    } else if name == "lit" {
+        CaptureKind::Literal
+    } else if name == "ident" {
+        CaptureKind::IdentOrGroup
+    } else {
+        CaptureKind::Any
+    };
+    Ok(Some((name, kind)))
+}
+
+// The significant stream omits comments. Inspect them before splicing so an
+// open comment in the template cannot consume the untouched source suffix.
+fn rule_tokens<A: Allocator + Copy>(
+    text: &str,
+    replacement: bool,
+    alloc: A,
+) -> Result<Vec<LexTok, A>, CodemodError> {
+    let tokens = tokenize_significant(text, alloc)?;
+    let bad = CodemodError::UnbalancedPatternDelimiters;
+    let mut end = 0usize;
+    for tok in tokenize(text, FrontmatterAllowed::No, Cpu::BASELINE) {
+        end += usize::try_from(tok.len).expect("token length fits in its source slice");
+        if replacement && end == text.len() && matches!(tok.kind, TokenKind::LineComment { .. }) {
+            return Err(bad);
+        }
+        if matches!(tok.kind, TokenKind::BlockComment { terminated: false, .. }
+            | TokenKind::Literal {
+                kind: LiteralKind::Char { terminated: false }
+                    | LiteralKind::Byte { terminated: false }
+                    | LiteralKind::Str { terminated: false }
+                    | LiteralKind::ByteStr { terminated: false }
+                    | LiteralKind::CStr { terminated: false }
+                    | LiteralKind::RawStr { n_hashes: None }
+                    | LiteralKind::RawByteStr { n_hashes: None }
+                    | LiteralKind::RawCStr { n_hashes: None },
+                ..
+            })
+        {
+            return Err(bad);
+        }
+    }
+    let mut depth = 0usize;
+    for tok in tokens.as_slice() {
+        if close_for_open(tok.kind).is_some() {
+            if tok.matching_close == usize::MAX {
+                return Err(bad);
+            }
+            depth += 1;
+        } else if is_close_delim(tok.kind) {
+            depth = depth.checked_sub(1).ok_or(bad)?;
+        }
+    }
+    if depth != 0 {
+        return Err(bad);
+    }
+    Ok(tokens)
+}
+
 fn compile_pattern<'p, A: Allocator + Copy>(
     pattern: &'p str,
+    replace: &'p str,
     alloc: A,
-) -> Result<Vec<PatElem<'p>, A>, CodemodError> {
-    let ptoks = tokenize_significant(pattern, alloc)?;
+) -> Result<CompiledPattern<'p, A>, CodemodError> {
+    let ptoks = rule_tokens(pattern, false, alloc)?;
     if ptoks.is_empty() {
         return Err(CodemodError::EmptyPattern);
     }
 
-    // Validate balanced delimiters in the pattern itself.
-    let mut delim_stack: Vec<TokenKind, A> = Vec::new_in(alloc);
-    for &t in ptoks.as_slice() {
-        if let Some(expected) = close_for_open(t.kind) {
-            delim_stack.try_push(expected).map_err(|r| r.why)?;
-        } else if is_close_delim(t.kind)
-            && delim_stack.pop() != Some(t.kind)
-        {
-            return Err(CodemodError::UnbalancedPatternDelimiters);
-        }
-    }
-    if !delim_stack.is_empty() {
-        return Err(CodemodError::UnbalancedPatternDelimiters);
-    }
-
-    let mut out: Vec<PatElem<'p>, A> = Vec::new_in(alloc);
+    let mut elems: Vec<PatElem<'p>, A> = Vec::new_in(alloc);
+    let mut names: Vec<(&str, usize), A> = Vec::new_in(alloc);
     let slice = ptoks.as_slice();
     let mut i = 0usize;
     let mut prev_lit_tok: Option<LexTok> = None;
@@ -1064,363 +1210,392 @@ fn compile_pattern<'p, A: Allocator + Copy>(
     while i < slice.len() {
         let cur = slice[i];
         if cur.kind == TokenKind::Dollar {
-            // Escaped literal `$$`.
-            if let Some(&next) = slice.get(i + 1)
-                .filter(|t| t.kind == TokenKind::Dollar && t.start == cur.end)
-            {
-                out.try_push(PatElem::Literal {
-                    kind: TokenKind::Dollar,
-                    text: "$",
-                    joint_with_prev: false,
-                })
-                .map_err(|r| r.why)?;
-                prev_lit_tok = Some(next);
-                i += 2;
-                continue;
-            }
-
-            // Variadic `$...name`.
-            if let Some(&ident) = slice.get(i + 4).filter(|ident| {
-                ident.kind == TokenKind::Ident
-                    && pattern.get(cur.end..ident.start) == Some("...")
-                    && slice[i + 1..i + 4].iter().all(|t| t.kind == TokenKind::Dot)
-            }) {
-                if matches!(out.as_slice().last(), Some(PatElem::Variadic { .. })) {
-                    return Err(CodemodError::AdjacentVariadicMetavar { byte_offset: cur.start });
+            if let Some((name, kind)) = placeholder(pattern, slice, &mut i)? {
+                if kind == CaptureKind::Variadic {
+                    if matches!(elems.as_slice().last(), Some(PatElem::Capture { kind: CaptureKind::Variadic, .. })) {
+                        return Err(CodemodError::AdjacentVariadicMetavar { byte_offset: cur.start });
+                    }
+                    // A shortest-first capture with no stop token can only bind "".
+                    if i == slice.len() {
+                        return Err(CodemodError::InvalidMetavar { byte_offset: cur.start });
+                    }
                 }
-                let name = tok_str(pattern, ident);
-                out.try_push(PatElem::Variadic { name }).map_err(|r| r.why)?;
+                names.try_push((name, elems.len())).map_err(|r| r.why)?;
+                elems.try_push(PatElem::Capture { slot: 0, kind }).map_err(|r| r.why)?;
                 prev_lit_tok = None;
-                i += 5;
                 continue;
             }
-
-            // Single metavar `$name`.
-            if let Some(&ident) = slice.get(i + 1)
-                .filter(|t| t.kind == TokenKind::Ident && t.start == cur.end)
-            {
-                let name = tok_str(pattern, ident);
-                let kind = if name == "lit" {
-                    SingleKind::Literal
-                } else if name == "ident" {
-                    SingleKind::IdentOrGroup
-                } else {
-                    SingleKind::Any
-                };
-                out.try_push(PatElem::Single { name, kind }).map_err(|r| r.why)?;
-                prev_lit_tok = None;
-                i += 2;
-                continue;
-            }
-
-            return Err(CodemodError::InvalidMetavar { byte_offset: cur.start });
+        } else {
+            i += 1;
         }
-
         let joint_with_prev = prev_lit_tok.is_some_and(|prev| {
             cur.start == prev.end && is_joint_punct_pair(prev.kind, cur.kind)
         });
-        out.try_push(PatElem::Literal {
+        elems.try_push(PatElem::Literal {
             kind: cur.kind,
             text: tok_str(pattern, cur),
             joint_with_prev,
         })
         .map_err(|r| r.why)?;
         prev_lit_tok = Some(cur);
-        i += 1;
+    }
+    // Assign slots in first-occurrence order, resolving repeated names and all
+    // template references once. Backtracking can then undo bindings by truncation.
+    names.as_mut_slice().sort_unstable();
+    let names = names.as_slice();
+    for &(name, index) in names {
+        let first = names.partition_point(|&(n, _)| n < name);
+        if let PatElem::Capture { slot, .. } = &mut elems[index] {
+            *slot = names[first].1;
+        }
+    }
+    let mut slots = 0usize;
+    for index in 0..elems.len() {
+        if let PatElem::Capture { slot: first, kind } = elems[index] {
+            let slot = if first == index {
+                slots += 1;
+                slots - 1
+            } else {
+                let PatElem::Capture { slot, .. } = elems[first] else {
+                    return Err(CodemodError::InvalidMetavar { byte_offset: 0 });
+                };
+                slot
+            };
+            elems[index] = PatElem::Capture { slot, kind };
+        }
     }
 
-    Ok(out)
+    let rtoks = rule_tokens(replace, true, alloc)?;
+    let mut template = Vec::new_in(alloc);
+    let mut pos = 0usize;
+    let mut j = 0usize;
+    while j < rtoks.len() {
+        let cur = rtoks[j];
+        if cur.kind != TokenKind::Dollar {
+            j += 1;
+            continue;
+        }
+        if pos < cur.start {
+            template.try_push(TemplatePart::Text(&replace[pos..cur.start])).map_err(|r| r.why)?;
+        }
+        let part = if let Some((name, _)) = placeholder(replace, rtoks.as_slice(), &mut j)? {
+            let invalid = CodemodError::InvalidMetavar { byte_offset: cur.start };
+            let k = names.binary_search_by(|&(n, _)| n.cmp(name)).map_err(|_| invalid)?;
+            let PatElem::Capture { slot, .. } = elems[names[k].1] else {
+                return Err(invalid);
+            };
+            TemplatePart::Binding(slot)
+        } else {
+            TemplatePart::Text("$")
+        };
+        template.try_push(part).map_err(|r| r.why)?;
+        pos = rtoks[j - 1].end;
+    }
+    if pos < replace.len() {
+        template.try_push(TemplatePart::Text(&replace[pos..])).map_err(|r| r.why)?;
+    }
+    Ok(CompiledPattern { elems, template })
 }
 
-fn find_token_pattern_edits<'p, 's, A: Allocator + Copy>(
-    src: &'s str,
+// Only alternatives consume stack space. A retry restores the exact binding
+// prefix that was live before the capture. The stack never uses native recursion.
+#[derive(Clone, Copy)]
+struct Choice {
+    pat: usize,
+    start: usize,
+    end: usize,
+    units: usize,
+    bound: usize,
+}
+
+#[derive(Clone, Copy)]
+struct Binding {
+    start: usize,
+    end: usize,
+    used: bool,
+}
+
+fn needs_separator(left: &str, right: &str) -> bool {
+    let (Some(a), Some(b)) = (left.chars().next_back(), right.chars().next()) else {
+        return false;
+    };
+    let word = |ch: char| ch == '_' || ch.is_alphanumeric() || (!ch.is_ascii() && !ch.is_whitespace());
+    // Identifiers, literal prefixes and suffixes also fuse across a splice.
+    (word(a) && (word(b) || matches!(b, '"' | '\'' | '#')))
+        || (matches!(a, '"' | '\'') && word(b))
+        || (a == '/' && matches!(b, '/' | '*'))
+        || (a == '#' && (b == '"' || (left.ends_with("r#") && word(b))))
+}
+
+// Check boundaries in the actual output order. Adjacent edits share a boundary
+// and a run of deletions can expose a slash from arbitrarily far to the left.
+fn separate_token_edges<A: Allocator + Copy>(
+    src: &str,
+    edits: &mut [Edit<A>],
+    alloc: A,
+) -> Result<(), CodemodError> {
+    let mut edits = edits.iter_mut().peekable();
+    let mut left = "";
+    let mut cursor = 0usize;
+    while let Some(edit) = edits.next() {
+        let invalid = CodemodError::InvalidSpanEdit {
+            byte_start: edit.byte_start,
+            byte_end: edit.byte_end,
+        };
+        let gap = src.get(cursor..edit.byte_start).ok_or(invalid)?;
+        if !gap.is_empty() {
+            left = gap;
+        }
+        if needs_separator(left, edit.replacement.as_str()) {
+            let mut separated = String::try_from_str_in(" ", alloc)?;
+            separated.try_push_str(edit.replacement.as_str())?;
+            edit.replacement = separated;
+        }
+        cursor = edit.byte_end;
+        if !edits.peek().is_some_and(|next| next.byte_start == cursor) {
+            let right = src.get(cursor..).ok_or(invalid)?;
+            let last = if edit.replacement.as_str().is_empty() { left } else { edit.replacement.as_str() };
+            if needs_separator(last, right) {
+                edit.replacement.try_push(' ')?;
+            }
+        }
+        if !edit.replacement.as_str().is_empty() {
+            left = edit.replacement.as_str();
+        }
+    }
+    Ok(())
+}
+
+// Once the match is committed, walk trivia gaps and used bindings in source
+// order. Attach edge comments to their capture, even if empty. Keep comments
+// between fixed tokens or in discarded captures just before the replacement.
+// Include the whole gap so a line comment retains its terminating newline.
+fn preserve_comments<A: Allocator>(
+    src: &str,
+    matched: &[LexTok],
+    bindings: &mut [Binding],
+    replacement: &mut String<A>,
+) -> Result<(), CodemodError> {
+    let mut used = bindings.iter_mut().filter(|b| b.used);
+    let mut current = used.next();
+    for pair in matched.windows(2) {
+        let start = pair[0].end;
+        let end = pair[1].start;
+        let gap = &src[start..end];
+        if !gap.contains('/') {
+            continue;
+        }
+        while current.as_ref().is_some_and(|b| b.end < start) {
+            current = used.next();
+        }
+        if let Some(binding) = current.as_mut() {
+            if binding.start <= end {
+                binding.start = binding.start.min(start);
+                binding.end = binding.end.max(end);
+                continue;
+            }
+        }
+        replacement.try_push_str(gap)?;
+    }
+    Ok(())
+}
+
+fn find_token_pattern_edits<A: Allocator + Copy>(
+    src: &str,
     tokens: &[LexTok],
-    pat: &[PatElem<'p>],
-    replace: &str,
+    compiled: &CompiledPattern<'_, A>,
     edits: &mut Vec<Edit<A>, A>,
     output: A,
 ) -> Result<(), CodemodError> using alloc: Alloc<'_> {
+    let pat = compiled.elems.as_slice();
     let mut bindings = LinearGuard::new(cap::Vec::new(), move |v| v.drop_with(alloc));
+    let mut choices = LinearGuard::new(cap::Vec::new(), move |v| v.drop_with(alloc));
+    // Also bound cumulative work across starts. In particular, a leading
+    // variadic cannot rescan every suffix of a long nonmatching file.
+    let mut fuel = src.len().saturating_mul(64).saturating_add(MAX_MATCH_STEPS);
     let mut i = 0usize;
-
     while i < tokens.len() {
-        // Fast reject on leading literal token.
         if matches!(pat.first(), Some(&PatElem::Literal { kind, text, .. })
             if tokens[i].kind != kind || tok_str(src, tokens[i]) != text) {
             i += 1;
             continue;
         }
-
         bindings.clear();
-        let mut steps = 0usize;
-        if let Some(end_tok) = match_pattern_at(src, tokens, pat, 0, i, &mut bindings, &mut steps)?
-            .filter(|&end| end > i)
-        {
-            let byte_start = tokens[i].start;
-            let byte_end = tokens[end_tok - 1].end;
-            let replacement = expand_template(replace, bindings.as_slice(), output)?;
-            if src.get(byte_start..byte_end) != Some(replacement.as_str()) {
-                edits
-                    .try_push(Edit { byte_start, byte_end, replacement })
-                    .map_err(|r| r.why)?;
-            }
-            i = end_tok;
-        } else {
+        choices.clear();
+        let Some(end_tok) = match_pattern_at(
+            src, tokens, pat, i, &mut bindings, &mut choices, &mut fuel,
+        )? else {
             i += 1;
+            continue;
+        };
+        let byte_start = tokens[i].start;
+        let byte_end = tokens[end_tok - 1].end;
+        for part in compiled.template.as_slice() {
+            // Repeating an empty capture still consumes work despite producing no bytes.
+            fuel = fuel.checked_sub(1).ok_or(CodemodError::PatternLimit { token_index: i })?;
+            if let TemplatePart::Binding(slot) = *part {
+                bindings.as_mut_slice()[slot].used = true;
+            }
         }
+        let mut replacement = String::new_in(output);
+        preserve_comments(src, &tokens[i..end_tok], bindings.as_mut_slice(), &mut replacement)?;
+        for part in compiled.template.as_slice() {
+            let text = match *part {
+                TemplatePart::Text(text) => text,
+                TemplatePart::Binding(slot) => {
+                    let binding = &bindings.as_slice()[slot];
+                    &src[binding.start..binding.end]
+                }
+            };
+            // A division next to a substituted dereference or another slash
+            // must not start a block or line comment.
+            if needs_separator(replacement.as_str(), text) {
+                replacement.try_push(' ')?;
+            }
+            replacement.try_push_str(text)?;
+        }
+        if src.get(byte_start..byte_end) != Some(replacement.as_str()) {
+            edits.try_push(Edit { byte_start, byte_end, replacement }).map_err(|r| r.why)?;
+        }
+        i = end_tok;
     }
-
     Ok(())
 }
 
-fn lookup_binding<'s>(bindings: &[(&str, &'s str)], name: &str) -> Option<&'s str> {
-    for &(k, v) in bindings {
-        if k == name {
-            return Some(v);
-        }
-    }
-    None
-}
-
-fn collect_simple_path_ends(tokens: &[LexTok], start: usize) -> ([usize; MAX_PATH_SEGMENTS], usize) {
-    let mut ends = [0usize; MAX_PATH_SEGMENTS];
-    let mut count = 0usize;
-    let mut pos = start;
-
-    // Optional leading `::`.
-    if is_double_colon(tokens, pos) {
-        pos += 2;
-    }
-    if !tokens.get(pos).is_some_and(|t| is_ident_tok(t.kind)) {
-        return (ends, 0);
-    }
-    pos += 1;
-    ends[count] = pos;
-    count += 1;
-
-    while count < MAX_PATH_SEGMENTS && is_double_colon(tokens, pos) {
-        if tokens.get(pos + 2).is_some_and(|t| is_ident_tok(t.kind)) {
-            pos += 3;
-            ends[count] = pos;
-            count += 1;
-        } else {
-            break;
-        }
-    }
-
-    (ends, count)
-}
-
-fn match_pattern_at<'p, 's>(
-    src: &'s str,
+fn match_pattern_at(
+    src: &str,
     tokens: &[LexTok],
-    pat: &[PatElem<'p>],
-    pat_idx: usize,
-    tok_idx: usize,
-    bindings: &mut cap::Vec<(&'p str, &'s str)>,
-    steps: &mut usize,
+    pat: &[PatElem<'_>],
+    start: usize,
+    bindings: &mut cap::Vec<Binding>,
+    choices: &mut cap::Vec<Choice>,
+    fuel: &mut usize,
 ) -> Result<Option<usize>, CodemodError> using alloc: Alloc<'_> {
-    let Some(&elem) = pat.get(pat_idx) else {
-        return Ok(Some(tok_idx));
-    };
-    if *steps >= MAX_MATCH_STEPS {
-        return Ok(None);
-    }
-    *steps += 1;
-
-    match elem {
-        PatElem::Literal { kind, text, joint_with_prev } => {
-            let Some(&tok) = tokens.get(tok_idx) else {
-                return Ok(None);
-            };
-            if tok.kind != kind || tok_str(src, tok) != text {
-                return Ok(None);
-            }
-            if joint_with_prev {
-                let Some(&prev) = tok_idx.checked_sub(1).and_then(|p| tokens.get(p)) else {
-                    return Ok(None);
-                };
-                if tok.start != prev.end {
-                    return Ok(None);
-                }
-            }
-            match_pattern_at(src, tokens, pat, pat_idx + 1, tok_idx + 1, bindings, steps)
-        }
-        PatElem::Single { name, kind } => {
-            let Some(&tok) = tokens.get(tok_idx) else {
-                return Ok(None);
-            };
-            match kind {
-                SingleKind::Literal => {
-                    if !matches!(tok.kind, TokenKind::Literal { .. }) {
-                        return Ok(None);
-                    }
-                    let slice = tok_str(src, tok);
-                    try_bind_and_continue(src, tokens, pat, pat_idx, tok_idx + 1, name, slice, bindings, steps)
-                }
-                SingleKind::IdentOrGroup | SingleKind::Any => {
-                    // Balanced delimiter group `(...)`, `[...]`, `{...}`.
-                    if close_for_open(tok.kind).is_some() {
-                        if tok.matching_close == usize::MAX {
-                            return Ok(None);
-                        }
-                        let end_tok = tok.matching_close + 1;
-                        let slice = src.get(tok.start..tokens[tok.matching_close].end).unwrap_or("");
-                        return try_bind_and_continue(src, tokens, pat, pat_idx, end_tok, name, slice, bindings, steps);
-                    }
-                    // Bare literal (permitted for `$x`, excluded for `$ident`).
-                    if kind == SingleKind::Any && matches!(tok.kind, TokenKind::Literal { .. }) {
-                        let slice = tok_str(src, tok);
-                        return try_bind_and_continue(src, tokens, pat, pat_idx, tok_idx + 1, name, slice, bindings, steps);
-                    }
-                    // Identifier or simple path (`[::]ident(::ident)*`), trying longest first.
-                    let (ends, count) = collect_simple_path_ends(tokens, tok_idx);
-                    for k in (0..count).rev() {
-                        let end_tok = ends[k];
-                        let slice = src.get(tok.start..tokens[end_tok - 1].end).unwrap_or("");
-                        if let Some(final_end) = try_bind_and_continue(
-                            src, tokens, pat, pat_idx, end_tok, name, slice, bindings, steps,
-                        )? {
-                            return Ok(Some(final_end));
+    let limit = CodemodError::PatternLimit { token_index: start };
+    let mut p = 0usize;
+    let mut t = start;
+    let mut retry = None;
+    let mut steps = MAX_MATCH_STEPS;
+    while let Some(&elem) = pat.get(p) {
+        steps = steps.checked_sub(1).ok_or(limit)?;
+        *fuel = fuel.checked_sub(1).ok_or(limit)?;
+        match elem {
+            PatElem::Literal { kind, text, joint_with_prev } => {
+                if let Some(tok) = tokens.get(t).filter(|tok| tok.kind == kind) {
+                    if text.len() == tok.end - tok.start {
+                        *fuel = fuel.checked_sub(text.len()).ok_or(limit)?;
+                        // Match whole operators. A bare `=` cannot rewrite half
+                        // of `==`, `!=` or `=>`, including at a capture boundary.
+                        let joint_with_next = matches!(pat.get(p + 1),
+                            Some(PatElem::Literal { joint_with_prev: true, .. }));
+                        if tok_str(src, *tok) == text
+                            && joint_with_prev == joint_at(tokens, t)
+                            && joint_with_next == joint_at(tokens, t + 1)
+                        {
+                            p += 1;
+                            t += 1;
+                            continue;
                         }
                     }
-                    Ok(None)
                 }
             }
-        }
-        PatElem::Variadic { name } => {
-            let mut cur = tok_idx;
-            let mut units = 0usize;
-            loop {
-                let slice = if cur == tok_idx {
-                    ""
-                } else {
-                    src.get(tokens[tok_idx].start..tokens[cur - 1].end).unwrap_or("")
-                };
-                if let Some(final_end) =
-                    try_bind_and_continue(src, tokens, pat, pat_idx, cur, name, slice, bindings, steps)?
-                {
-                    return Ok(Some(final_end));
-                }
-
-                if units >= MAX_VARIADIC_TOKENS || cur >= tokens.len() {
-                    break;
-                }
-                let t = tokens[cur];
-                if is_close_delim(t.kind) {
-                    // Never cross an enclosing closing delimiter.
-                    break;
-                }
-                if close_for_open(t.kind).is_some() {
-                    if t.matching_close == usize::MAX {
-                        break;
+            PatElem::Capture { slot, kind } => {
+                let candidate = Choice { pat: p, start: t, end: t, units: 0, bound: bindings.len() };
+                if let Some(end) = capture_end(tokens, kind, retry.take().unwrap_or(candidate), choices)? {
+                    let lo = tokens.get(t).map_or(src.len(), |tok| tok.start);
+                    let hi = if end == t {
+                        lo
+                    } else {
+                        tokens[end - 1].end
+                    };
+                    let matched = if let Some(existing) = bindings.as_slice().get(slot) {
+                        if existing.end - existing.start == hi - lo {
+                            *fuel = fuel.checked_sub(hi - lo).ok_or(limit)?;
+                            src[existing.start..existing.end] == src[lo..hi]
+                        } else {
+                            false
+                        }
+                    } else {
+                        bindings.try_push(Binding { start: lo, end: hi, used: false }).map_err(|r| r.why)?;
+                        true
+                    };
+                    if matched {
+                        p += 1;
+                        t = end;
+                        continue;
                     }
-                    cur = t.matching_close + 1;
-                } else {
-                    cur += 1;
                 }
-                units += 1;
             }
-            Ok(None)
         }
+        let Some(choice) = choices.pop() else {
+            return Ok(None);
+        };
+        bindings.truncate(choice.bound);
+        p = choice.pat;
+        t = choice.start;
+        retry = Some(choice);
     }
+    Ok(Some(t))
 }
 
-fn try_bind_and_continue<'p, 's>(
-    src: &'s str,
+fn capture_end(
     tokens: &[LexTok],
-    pat: &[PatElem<'p>],
-    pat_idx: usize,
-    next_tok: usize,
-    name: &'p str,
-    slice: &'s str,
-    bindings: &mut cap::Vec<(&'p str, &'s str)>,
-    steps: &mut usize,
+    kind: CaptureKind,
+    choice: Choice,
+    choices: &mut cap::Vec<Choice>,
 ) -> Result<Option<usize>, CodemodError> using alloc: Alloc<'_> {
-    if let Some(existing) = lookup_binding(bindings.as_slice(), name) {
-        if existing != slice {
+    let Choice { start, mut end, mut units, .. } = choice;
+    let limit = CodemodError::PatternLimit { token_index: start };
+    if kind == CaptureKind::Variadic {
+        if units > MAX_VARIADIC_TOKENS {
+            return Err(limit);
+        }
+        // Try empty first. The next alternative consumes exactly one balanced unit.
+        if let Some(tok) = tokens.get(end).filter(|t| !is_close_delim(t.kind)) {
+            let next = if close_for_open(tok.kind).is_some() {
+                tok.matching_close.checked_add(1)
+            } else {
+                Some(end + 1)
+            };
+            if let Some(next) = next {
+                choices.try_push(Choice { end: next, units: units + 1, ..choice }).map_err(|r| r.why)?;
+            }
+        }
+        return Ok(Some(end));
+    }
+    if units == 0 {
+        let Some(tok) = tokens.get(start) else {
+            return Ok(None);
+        };
+        if matches!(tok.kind, TokenKind::Literal { .. }) {
+            return Ok((kind != CaptureKind::IdentOrGroup).then_some(start + 1));
+        }
+        if kind == CaptureKind::Literal {
             return Ok(None);
         }
-        return match_pattern_at(src, tokens, pat, pat_idx + 1, next_tok, bindings, steps);
-    }
-
-    let saved_len = bindings.len();
-    bindings.try_push((name, slice)).map_err(|r| r.why)?;
-    let res = match_pattern_at(src, tokens, pat, pat_idx + 1, next_tok, bindings, steps)?;
-    if res.is_none() {
-        bindings.truncate(saved_len);
-    }
-    Ok(res)
-}
-
-fn expand_template<A: Allocator + Copy>(
-    template: &str,
-    bindings: &[(&str, &str)],
-    alloc: A,
-) -> Result<String<A>, CodemodError> {
-    let bytes = template.as_bytes();
-    let mut out = String::try_with_capacity_in(template.len(), alloc)?;
-    let mut i = 0usize;
-
-    while i < bytes.len() {
-        if bytes[i] == b'$' {
-            if bytes.get(i + 1) == Some(&b'$') {
-                out.try_push('$')?;
-                i += 2;
-                continue;
-            }
-
-            // Check `$...name`.
-            if let Some(ident_end) = bytes.get(i + 1..i + 4)
-                .filter(|prefix| *prefix == b"...")
-                .and_then(|_| scan_ascii_ident(bytes, i + 4))
-            {
-                let name = template.get(i + 4..ident_end).unwrap_or("");
-                if let Some(val) = lookup_binding(bindings, name) {
-                    out.try_push_str(val)?;
-                    i = ident_end;
-                    continue;
-                }
-            }
-
-            // Check `$name`.
-            if let Some(ident_end) = scan_ascii_ident(bytes, i + 1) {
-                let name = template.get(i + 1..ident_end).unwrap_or("");
-                if let Some(val) = lookup_binding(bindings, name) {
-                    out.try_push_str(val)?;
-                    i = ident_end;
-                    continue;
-                }
-            }
+        if close_for_open(tok.kind).is_some() {
+            return Ok(tok.matching_close.checked_add(1));
         }
-
-        let Some(rest) = template.get(i..) else {
-            break;
-        };
-        let Some(ch) = rest.chars().next() else {
-            break;
-        };
-        out.try_push(ch)?;
-        i += ch.len_utf8();
-    }
-
-    Ok(out)
-}
-
-fn scan_ascii_ident(bytes: &[u8], start: usize) -> Option<usize> {
-    let &first = bytes.get(start)?;
-    if !(first == b'_' || first.is_ascii_alphabetic()) {
-        return None;
-    }
-    let mut end = start + 1;
-    while let Some(&b) = bytes.get(end) {
-        if b == b'_' || b.is_ascii_alphanumeric() {
-            end += 1;
-        } else {
-            break;
+        if is_double_colon(tokens, end) {
+            end += 2;
+        }
+        if !tokens.get(end).is_some_and(|t| is_ident_tok(t.kind)) {
+            return Ok(None);
+        }
+        end += 1;
+        units = 1;
+        while is_double_colon(tokens, end) && tokens.get(end + 2).is_some_and(|t| is_ident_tok(t.kind)) {
+            if units == MAX_PATH_SEGMENTS {
+                return Err(limit);
+            }
+            end += 3;
+            units += 1;
         }
     }
-    Some(end)
+    if units > 1 {
+        choices.try_push(Choice { end: end - 3, units: units - 1, ..choice }).map_err(|r| r.why)?;
+    }
+    Ok(Some(end))
 }
 
 // ---------------------------------------------------------------------------
@@ -1430,6 +1605,7 @@ fn scan_ascii_ident(bytes: &[u8], start: usize) -> Option<usize> {
 struct PathPattern<'a, A: Allocator> {
     leading_colons: bool,
     segments: Vec<&'a str, A>,
+    replacement: Vec<LexTok, A>,
 }
 
 fn parse_path_pattern<'a, A: Allocator + Copy>(
@@ -1440,21 +1616,26 @@ fn parse_path_pattern<'a, A: Allocator + Copy>(
     if to.trim().is_empty() {
         return Err(CodemodError::EmptyReplacementPath);
     }
-    let toks = tokenize_significant(from, alloc)?;
-    let slice = toks.as_slice();
-    if slice.is_empty() {
+    let replacement = tokenize_significant(to.trim(), alloc)?;
+    path_start(replacement.as_slice())?;
+    // Replacement spelling comes from these tokens. Never drop comments or
+    // let an unterminated comment swallow the source following the path.
+    if to.contains('/') {
         return Err(CodemodError::InvalidPath);
     }
-
-    let mut pos = 0usize;
-    let leading_colons = if is_double_colon(slice, 0) {
-        pos = 2;
-        true
-    } else {
-        false
-    };
-
+    let toks = tokenize_significant(from, alloc)?;
+    let slice = toks.as_slice();
+    let start = path_start(slice)?;
     let mut segments: Vec<&'a str, A> = Vec::new_in(alloc);
+    for &seg in slice[start..].iter().step_by(3) {
+        segments.try_push(tok_str(from, seg)).map_err(|r| r.why)?;
+    }
+    Ok(PathPattern { leading_colons: start != 0, segments, replacement })
+}
+
+fn path_start(slice: &[LexTok]) -> Result<usize, CodemodError> {
+    let start = if is_double_colon(slice, 0) { 2 } else { 0 };
+    let mut pos = start;
     loop {
         let Some(&seg) = slice.get(pos) else {
             return Err(CodemodError::InvalidPath);
@@ -1462,7 +1643,6 @@ fn parse_path_pattern<'a, A: Allocator + Copy>(
         if !is_ident_tok(seg.kind) {
             return Err(CodemodError::InvalidPath);
         }
-        segments.try_push(tok_str(from, seg)).map_err(|r| r.why)?;
         pos += 1;
         if pos == slice.len() {
             break;
@@ -1473,7 +1653,7 @@ fn parse_path_pattern<'a, A: Allocator + Copy>(
         pos += 2;
     }
 
-    Ok(PathPattern { leading_colons, segments })
+    Ok(start)
 }
 
 fn find_rename_path_edits<A: Allocator + Copy>(
@@ -1491,16 +1671,41 @@ fn find_rename_path_edits<A: Allocator + Copy>(
 
     let mut i = 0usize;
     while i < tokens.len() {
-        // Never match after a field/method dot (`foo.bar`).
-        let preceded_by_dot = i > 0 && tokens[i - 1].kind == TokenKind::Dot;
-        if preceded_by_dot {
+        // Match a path prefix, never the tail of another path or a field.
+        // A range's second dot, unlike a field dot, can precede a path.
+        let prev = i.checked_sub(1).map(|p| tokens[p]);
+        let field = prev.is_some_and(|p| p.kind == TokenKind::Dot)
+            && !(i >= 2 && tokens[i - 2].kind == TokenKind::Dot
+                && tokens[i - 2].end == tokens[i - 1].start);
+        // In a macro matcher, `$name:ty` names a fragment kind, not a path.
+        let fragment = i >= 3
+            && tokens[i - 1].kind == TokenKind::Colon
+            && is_ident_tok(tokens[i - 2].kind)
+            && tokens[i - 3].kind == TokenKind::Dollar
+            && !is_double_colon(tokens, i + 1)
+            && matches!(tok_str(src, tokens[i]),
+                "block" | "expr" | "expr_2021" | "ident" | "item" | "lifetime" | "literal"
+                | "meta" | "pat" | "pat_param" | "path" | "stmt" | "tt" | "ty" | "vis");
+        if field || fragment || (i >= 2 && is_double_colon(tokens, i - 2))
+            || prev.is_some_and(|p| p.kind == TokenKind::Dollar)
+        {
             i += 1;
             continue;
         }
 
         let mut pos = i;
         if pat.leading_colons {
-            if !is_double_colon(tokens, pos) {
+            // A separator after a path segment or generic argument list
+            // is not an absolute root. Keywords can introduce a fresh path.
+            let separator = prev.is_some_and(|p| {
+                p.kind == TokenKind::Gt && !(i >= 2
+                    && matches!(tokens[i - 2].kind, TokenKind::Minus | TokenKind::Eq)
+                    && tokens[i - 2].end == p.start)
+                    || is_ident_tok(p.kind) && !matches!(tok_str(src, p),
+                        "use" | "as" | "return" | "break" | "yield" | "if" | "while"
+                        | "match" | "in" | "for" | "impl" | "dyn" | "let" | "type")
+            });
+            if separator || !is_double_colon(tokens, pos) {
                 i += 1;
                 continue;
             }
@@ -1537,8 +1742,40 @@ fn find_rename_path_edits<A: Allocator + Copy>(
         if matched {
             let byte_start = tokens[i].start;
             let byte_end = tokens[pos - 1].end;
-            if src.get(byte_start..byte_end) != Some(to) {
-                let replacement = String::try_from_str_in(to, alloc)?;
+            // Preserve every source gap (including line comments and their
+            // newlines). Align segments independently of the leading root.
+            let target = pat.replacement.as_slice();
+            let mut replacement = String::new_in(alloc);
+            let absolute = is_double_colon(target, 0);
+            // Keep `use::old` and `v:old` token boundaries when the root changes.
+            if prev.is_some_and(|p| p.end == byte_start
+                && ((pat.leading_colons && !absolute && is_ident_tok(p.kind))
+                    || (!pat.leading_colons && absolute && p.kind == TokenKind::Colon))) {
+                replacement.try_push(' ')?;
+            }
+            if absolute {
+                replacement.try_push_str("::")?;
+            }
+            let target_start = if absolute { 2 } else { 0 };
+            let mut dest = target[target_start..].iter().step_by(3).peekable();
+            let source_start = if pat.leading_colons { 2 } else { 0 };
+            let mut cursor = byte_start;
+            for (index, &token) in tokens[i..pos].iter().enumerate() {
+                replacement.try_push_str(&src[cursor..token.start])?;
+                if is_ident_tok(token.kind) {
+                    if let Some(&next) = dest.next() {
+                        replacement.try_push_str(tok_str(to, next))?;
+                    }
+                } else if index >= source_start && dest.peek().is_some() {
+                    replacement.try_push(':')?;
+                }
+                cursor = token.end;
+            }
+            for &extra in dest {
+                replacement.try_push_str("::")?;
+                replacement.try_push_str(tok_str(to, extra))?;
+            }
+            if src.get(byte_start..byte_end) != Some(replacement.as_str()) {
                 edits
                     .try_push(Edit { byte_start, byte_end, replacement })
                     .map_err(|r| r.why)?;
@@ -1575,7 +1812,7 @@ fn find_string_literal_edits<A: Allocator + Copy>(
             continue;
         };
         let raw = tok_str(src, tok);
-        if usize::try_from(suffix_start).expect("literal suffix offset fits in usize") != raw.len() {
+        if usize::try_from(suffix_start) != Ok(raw.len()) {
             continue;
         }
         decoded.clear();
@@ -1625,17 +1862,38 @@ fn decode_rust_string_literal(
             if raw.len() < prefix_len.saturating_add(suffix_len) {
                 return Ok(false);
             }
-            let inner = raw.get(prefix_len..raw.len() - suffix_len).unwrap_or("");
-            out.try_push_str(inner)?;
+            let Some(inner) = raw.get(prefix_len..raw.len() - suffix_len) else {
+                return Ok(false);
+            };
+            let mut chars = inner.chars();
+            while let Some(ch) = chars.next() {
+                if ch == '\r' {
+                    if chars.next() != Some('\n') {
+                        return Ok(false);
+                    }
+                    out.try_push('\n')?;
+                } else {
+                    out.try_push(ch)?;
+                }
+            }
             Ok(true)
         }
         LiteralKind::Str { terminated: true } => {
             if raw.len() < 2 || !raw.starts_with('"') || !raw.ends_with('"') {
                 return Ok(false);
             }
-            let inner = raw.get(1..raw.len() - 1).unwrap_or("");
+            let Some(inner) = raw.get(1..raw.len() - 1) else {
+                return Ok(false);
+            };
             let mut chars = inner.chars();
             while let Some(ch) = chars.next() {
+                if ch == '\r' {
+                    if chars.next() != Some('\n') {
+                        return Ok(false);
+                    }
+                    out.try_push('\n')?;
+                    continue;
+                }
                 if ch != '\\' {
                     out.try_push(ch)?;
                     continue;
@@ -1652,9 +1910,17 @@ fn decode_rust_string_literal(
                     '"' => out.try_push('"')?,
                     '0' => out.try_push('\0')?,
                     '\n' | '\r' => {
+                        if esc == '\r' && chars.next() != Some('\n') {
+                            return Ok(false);
+                        }
                         // Line continuation: skip following whitespace.
                         while let Some(next) = chars.clone().next() {
-                            if matches!(next, ' ' | '\t' | '\n' | '\r') {
+                            if next == '\r' {
+                                chars.next();
+                                if chars.next() != Some('\n') {
+                                    return Ok(false);
+                                }
+                            } else if matches!(next, ' ' | '\t' | '\n') {
                                 chars.next();
                             } else {
                                 break;
@@ -1689,6 +1955,9 @@ fn decode_rust_string_literal(
                                 break;
                             }
                             if c == '_' {
+                                if digits == 0 {
+                                    return Ok(false);
+                                }
                                 continue;
                             }
                             let Some(d) = c.to_digit(16) else {
@@ -1731,54 +2000,107 @@ fn expand_string_rest_template<A: Allocator + Copy>(
     rest: &str,
     alloc: A,
 ) -> Result<String<A>, CodemodError> {
-    let bytes = template.as_bytes();
-    let mut out = String::try_with_capacity_in(template.len().saturating_add(rest.len()), alloc)?;
-    let mut i = 0usize;
-    let mut in_quotes = false;
-    let mut escaped = false;
-
-    while i < bytes.len() {
-        if !escaped && bytes[i] == b'$' {
-            if bytes.get(i + 1) == Some(&b'$') {
-                out.try_push('$')?;
-                i += 2;
-                continue;
-            }
-            if bytes.get(i + 1..i + 5) == Some(b"rest")
-                && !bytes.get(i + 5).is_some_and(|&b| b == b'_' || b.is_ascii_alphanumeric())
-            {
-                if in_quotes {
-                    push_rust_escaped_str(&mut out, rest)?;
-                } else {
-                    out.try_push_str(rest)?;
-                }
-                i += 5;
-                continue;
-            }
-        }
-
-        let Some(tail) = template.get(i..) else {
-            break;
-        };
-        let Some(ch) = tail.chars().next() else {
-            break;
-        };
-        if in_quotes {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_quotes = false;
-            }
-        } else if ch == '"' {
-            in_quotes = true;
-        }
-        out.try_push(ch)?;
-        i += ch.len_utf8();
+    // Lex the template so quotes in comments, chars and byte strings cannot
+    // affect interpolation. A standalone capture is itself a string literal.
+    if u32::try_from(template.len()).is_err() {
+        return Err(CodemodError::InputTooLong { bytes: template.len() });
     }
-
+    let mut out = String::try_with_capacity_in(template.len(), alloc)?;
+    let mut tokens = tokenize(template, FrontmatterAllowed::No, Cpu::BASELINE).peekable();
+    let mut offset = 0usize;
+    while let Some(token) = tokens.next() {
+        let bad = CodemodError::InvalidMetavar { byte_offset: offset };
+        let end = offset.checked_add(usize::try_from(token.len).map_err(|_| bad)?).ok_or(bad)?;
+        let text = template.get(offset..end).ok_or(bad)?;
+        offset = end;
+        if token.kind == TokenKind::Dollar {
+            if tokens.peek().is_some_and(|t| t.kind == TokenKind::Dollar) {
+                tokens.next();
+                offset += 1;
+                out.try_push('$')?;
+                continue;
+            }
+            if tokens.peek().is_some_and(|t| t.kind == TokenKind::Ident && t.len == 4)
+                && template[offset..].starts_with("rest")
+            {
+                tokens.next();
+                offset += 4;
+                if needs_separator(out.as_str(), "\"") {
+                    out.try_push(' ')?;
+                }
+                out.try_push('"')?;
+                push_rust_escaped_str(&mut out, rest)?;
+                out.try_push('"')?;
+                continue;
+            }
+        }
+        if let TokenKind::Literal { kind, suffix_start } = token.kind {
+            if usize::try_from(suffix_start) == Ok(text.len()) && text.contains('$') {
+                if let LiteralKind::RawStr { n_hashes: Some(n) } = kind {
+                    let tail = usize::from(n) + 1;
+                    let inner = text.get(tail + 1..text.len().checked_sub(tail).ok_or(bad)?).ok_or(bad)?;
+                    // Emit cooked syntax so even a suffix containing the raw
+                    // terminator cannot close the replacement prematurely.
+                    out.try_push('"')?;
+                    interpolate_string(&mut out, inner, rest, true)?;
+                    out.try_push('"')?;
+                    continue;
+                }
+                if matches!(kind, LiteralKind::Str { terminated: true }) {
+                    interpolate_string(&mut out, text, rest, false)?;
+                    continue;
+                }
+            }
+        }
+        out.try_push_str(text)?;
+    }
     Ok(out)
+}
+
+fn interpolate_string<A: Allocator>(
+    out: &mut String<A>,
+    mut text: &str,
+    rest: &str,
+    raw: bool,
+) -> Result<(), CodemodError> {
+    while let Some(ch) = text.chars().next() {
+        if let Some(tail) = text.strip_prefix("$$") {
+            out.try_push('$')?;
+            text = tail;
+            continue;
+        }
+        if let Some(tail) = text.strip_prefix("$rest") {
+            // Reuse the lexer's identifier boundary, including Unicode
+            // continuations, without treating all non-ASCII punctuation as text.
+            if tokenize(&text[1..], FrontmatterAllowed::No, Cpu::BASELINE)
+                .next().is_some_and(|token| token.len == 4)
+            {
+                push_rust_escaped_str(out, rest)?;
+                text = tail;
+                continue;
+            }
+        }
+        if raw {
+            if let Some(tail) = text.strip_prefix("\r\n") {
+                out.try_push_str("\\n")?;
+                text = tail;
+                continue;
+            }
+            push_rust_escaped_str(out, &text[..ch.len_utf8()])?;
+        } else {
+            out.try_push(ch)?;
+        }
+        text = &text[ch.len_utf8()..];
+        if !raw && ch == '\\' {
+            // Preserve escaped pairs. In particular, a lone backslash must
+            // never bind to the first byte of an interpolated value.
+            if let Some(escaped) = text.chars().next() {
+                out.try_push(escaped)?;
+                text = &text[escaped.len_utf8()..];
+            }
+        }
+    }
+    Ok(())
 }
 
 fn push_rust_escaped_str<A: Allocator>(out: &mut String<A>, text: &str) -> Result<(), CodemodError> {
@@ -1807,7 +2129,61 @@ fn normalize_use_path(raw: &str) -> Result<&str, CodemodError> {
         .filter(|rest| rest.starts_with(char::is_whitespace))
         .map_or(trimmed, str::trim_start);
     let cleaned = without_kw.trim_end_matches(';').trim();
-    if cleaned.is_empty() {
+    if u32::try_from(cleaned.len()).is_err() {
+        return Err(CodemodError::InvalidUsePath);
+    }
+    // Validate the import grammar before splicing it verbatim. Depth is
+    // sufficient because every group finishes one branch of its parent.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Position {
+        Start,
+        AfterSeparator,
+        Path,
+        Alias,
+        Complete,
+    }
+    let mut position = Position::Start;
+    let mut depth = 0usize;
+    let mut offset = 0usize;
+    let mut tokens = tokenize(cleaned, FrontmatterAllowed::No, Cpu::BASELINE);
+    while let Some(token) = tokens.next() {
+        let start = offset;
+        offset += usize::try_from(token.len).expect("token length fits in its source slice");
+        let kind = token.kind;
+        if matches!(kind, TokenKind::Whitespace
+            | TokenKind::BlockComment { doc_style: None, terminated: true })
+        {
+            continue;
+        }
+        let beginning = matches!(position, Position::Start | Position::AfterSeparator);
+        let finished = matches!(position, Position::Path | Position::Complete);
+        if kind == TokenKind::Colon && matches!(position, Position::Start | Position::Path) {
+            if !tokens.next().is_some_and(|next| next.kind == TokenKind::Colon) {
+                return Err(CodemodError::InvalidUsePath);
+            }
+            offset += 1;
+            position = Position::AfterSeparator;
+        } else if kind == TokenKind::OpenBrace && beginning {
+            depth += 1;
+            position = Position::Start;
+        } else if kind == TokenKind::CloseBrace && (finished || position == Position::Start) {
+            depth = depth.checked_sub(1).ok_or(CodemodError::InvalidUsePath)?;
+            position = Position::Complete;
+        } else if kind == TokenKind::Comma && depth > 0 && finished {
+            position = Position::Start;
+        } else if kind == TokenKind::Star && beginning {
+            position = Position::Complete;
+        } else if kind == TokenKind::Ident && &cleaned[start..offset] == "as" && position == Position::Path {
+            position = Position::Alias;
+        } else if is_ident_tok(kind) && position == Position::Alias {
+            position = Position::Complete;
+        } else if is_ident_tok(kind) && beginning {
+            position = Position::Path;
+        } else {
+            return Err(CodemodError::InvalidUsePath);
+        }
+    }
+    if depth != 0 || !matches!(position, Position::Path | Position::Complete) {
         return Err(CodemodError::InvalidUsePath);
     }
     Ok(cleaned)
@@ -1824,9 +2200,8 @@ fn contains_top_level_use<A: Allocator + Copy>(
         return Ok(false);
     }
 
-    let tokens = tokenize_significant(src, alloc)?;
+    let tokens = tokenize_source(src, alloc)?;
     let slice = tokens.as_slice();
-    let mut brace_depth = 0usize;
     let mut i = 0usize;
 
     while i < slice.len() {
@@ -1835,19 +2210,16 @@ fn contains_top_level_use<A: Allocator + Copy>(
             i += 1;
             continue;
         }
-        if tok.kind == TokenKind::OpenBrace {
-            brace_depth += 1;
-            i += 1;
-            continue;
-        }
-        if tok.kind == TokenKind::CloseBrace {
-            brace_depth = brace_depth.saturating_sub(1);
-            i += 1;
+        // Macro arguments in `(...)` and `[...]` are no more top-level than a block.
+        if close_for_open(tok.kind).is_some() {
+            if !tok.has_matching_close() {
+                return Err(CodemodError::UnbalancedDelimiters { token_index: i });
+            }
+            i = tok.matching_close + 1;
             continue;
         }
 
-        if brace_depth == 0
-            && tok.kind == TokenKind::Ident
+        if tok.kind == TokenKind::Ident
             && tok_str(src, tok) == "use"
             && !(i > 0 && matches!(slice[i - 1].kind, TokenKind::Colon | TokenKind::Dot))
         {
@@ -1865,8 +2237,8 @@ fn contains_top_level_use<A: Allocator + Copy>(
                 }
                 j += 1;
             }
-            if slice.get(tree_start..j)
-                .is_some_and(|tree| use_tree_imports(src, tree, use_path, target_slice))
+            if j < slice.len()
+                && use_tree_imports(src, &slice[tree_start..j], use_path, target_slice, alloc)?
             {
                 return Ok(true);
             }
@@ -1880,92 +2252,94 @@ fn contains_top_level_use<A: Allocator + Copy>(
     Ok(false)
 }
 
-fn use_tree_imports(src: &str, tree: &[LexTok], target_src: &str, target: &[LexTok]) -> bool {
-    // 1. Exact `use <target>;` match.
-    if tree.len() == target.len()
-        && tree.iter().zip(target.iter()).all(|(&a, &b)| {
-            a.kind == b.kind && tok_str(src, a) == tok_str(target_src, b)
+fn use_tree_imports<A: Allocator + Copy>(
+    src: &str,
+    tree: &[LexTok],
+    target_src: &str,
+    target: &[LexTok],
+    alloc: A,
+) -> Result<bool, CodemodError> {
+    let same = |a: &[LexTok], b: &[LexTok]| {
+        a.len() == b.len() && a.iter().zip(b).all(|(&x, &y)| {
+            x.kind == y.kind && tok_str(src, x) == tok_str(target_src, y)
         })
-    {
-        return true;
+    };
+    if same(tree, target) {
+        return Ok(true);
     }
 
-    // 2. Grouped `use <prefix>::{..., <leaf>, ...};` match when target ends with `::<leaf>`.
-    if target.len() >= 3
-        && is_double_colon(target, target.len() - 3)
-        && is_ident_tok(target[target.len() - 1].kind)
-    {
-        let prefix_len = target.len() - 3;
-        let leaf_text = tok_str(target_src, target[target.len() - 1]);
-
-        if tree.len() > prefix_len + 3
-            && tree[..prefix_len].iter().zip(target[..prefix_len].iter()).all(|(&a, &b)| {
-                a.kind == b.kind && tok_str(src, a) == tok_str(target_src, b)
-            })
-            && is_double_colon(tree, prefix_len)
-            && tree.get(prefix_len + 2).is_some_and(|t| t.kind == TokenKind::OpenBrace)
-            && tree.last().is_some_and(|t| t.kind == TokenKind::CloseBrace)
-        {
-            let inner = &tree[prefix_len + 3..tree.len() - 1];
-            if group_contains_direct_ident(src, inner, leaf_text) {
-                return true;
-            }
+    // Each group remembers how many target tokens its parent matched. A
+    // mismatched prefix disables its entire subtree, but not later siblings.
+    let mut parents: Vec<Option<usize>, A> = Vec::new_in(alloc);
+    let mut start = 0usize;
+    for (i, tok) in tree.iter().enumerate() {
+        if !matches!(tok.kind, TokenKind::OpenBrace | TokenKind::CloseBrace | TokenKind::Comma) {
+            continue;
         }
-    }
-
-    false
-}
-
-fn group_contains_direct_ident(src: &str, inner: &[LexTok], leaf_text: &str) -> bool {
-    let mut depth = 0usize;
-    let mut seg_start = 0usize;
-
-    for idx in 0..=inner.len() {
-        let at_split = if idx == inner.len() {
-            true
+        let prefix = parents.as_slice().last().copied().unwrap_or(Some(0));
+        let branch = &tree[start..i];
+        start = i + 1;
+        if tok.kind == TokenKind::OpenBrace {
+            let matched = prefix.and_then(|pos| {
+                if branch.is_empty() {
+                    return Some(pos);
+                }
+                // Count the separator even when it is absent from the
+                // target. In a::{self, b}, self names a and b names a::b.
+                let len = branch.len().checked_sub(2)?;
+                if !is_double_colon(branch, len) || pos > target.len() {
+                    return None;
+                }
+                let end = pos + len;
+                if same(&branch[..len], target.get(pos..end)?)
+                    && (end == target.len() || is_double_colon(target, end))
+                {
+                    Some(end + 2)
+                } else {
+                    None
+                }
+            });
+            parents.try_push(matched).map_err(|r| r.why)?;
         } else {
-            let kind = inner[idx].kind;
-            if close_for_open(kind).is_some() {
-                depth += 1;
-            } else if is_close_delim(kind) {
-                depth = depth.saturating_sub(1);
+            if let Some(pos) = prefix {
+                if pos == target.len() + 2
+                    && matches!(branch, [leaf] if tok_str(src, *leaf) == "self")
+                {
+                    return Ok(true);
+                }
+                if target.get(pos..).is_some_and(|tail| same(branch, tail)) {
+                    return Ok(true);
+                }
             }
-            kind == TokenKind::Comma && depth == 0
-        };
-
-        if at_split {
-            if matches!(inner.get(seg_start..idx), Some([single])
-                if is_ident_tok(single.kind) && tok_str(src, *single) == leaf_text)
-            {
-                return true;
+            if tok.kind == TokenKind::CloseBrace {
+                let _parent = parents.pop();
             }
-            seg_start = idx + 1;
         }
     }
-
-    false
+    Ok(false)
 }
 
 fn find_use_insertion(src: &str) -> UseInsertion {
     let bytes = src.as_bytes();
-    let mut raw_tokens_offset = 0usize;
-    let mut after_header = 0usize;
+    let mut raw_tokens_offset = source_body_offset(src);
+    let mut after_header = raw_tokens_offset;
 
     // Collect raw tokens on the fly via a lightweight two-phase scan over `blaze_lex::tokenize`.
-    let mut iter = tokenize(src, FrontmatterAllowed::Yes, Cpu::BASELINE);
+    let mut iter = tokenize_from(src, raw_tokens_offset);
     let mut pending: Option<(TokenKind, usize, usize)> = None;
 
     // Helper closure to pull the next raw token with byte offsets.
     let next_raw = |iter: &mut blaze_lex::Tokens<'_>, offset: &mut usize| -> Option<(TokenKind, usize, usize)> {
         let tok = iter.next()?;
         let start = *offset;
-        let len = usize::try_from(tok.len).expect("token length fits in usize");
-        let end = start.saturating_add(len);
+        // Token lengths are bounded by the length of the source slice.
+        let len = usize::try_from(tok.len).expect("token length fits in its source slice");
+        let end = start.checked_add(len)?;
         *offset = end;
         Some((tok.kind, start, end))
     };
 
-    // Phase 1: walk leading frontmatter, `//!` / `/*!` module docs, and `#![...]` inner attrs.
+    // Phase 1: walk `//!` / `/*!` module docs and `#![...]` inner attrs after frontmatter.
     loop {
         let cur = match pending.take() {
             Some(t) => t,
@@ -1986,8 +2360,7 @@ fn find_use_insertion(src: &str) -> UseInsertion {
         }
         if matches!(
             kind,
-            TokenKind::Frontmatter { .. }
-                | TokenKind::LineComment { doc_style: Some(DocStyle::Inner) }
+            TokenKind::LineComment { doc_style: Some(DocStyle::Inner) }
                 | TokenKind::BlockComment { doc_style: Some(DocStyle::Inner), .. }
         ) {
             after_header = advance_past_line_end(bytes, end);
@@ -2176,7 +2549,8 @@ fn find_use_insertion(src: &str) -> UseInsertion {
                 trailing_newline: after_header + 2 < bytes.len(),
             };
         }
-        let leading_newline = bytes.get(after_header - 1) != Some(&b'\n');
+        let leading_newline = bytes.get(after_header - 1) != Some(&b'\n')
+            && src.get(..after_header) != Some("\u{feff}");
         return UseInsertion {
             offset: after_header,
             leading_newline,
@@ -2193,14 +2567,17 @@ fn tokenize_from(src: &str, byte_offset: usize) -> blaze_lex::Tokens<'_> {
 }
 
 fn advance_past_line_end(bytes: &[u8], from: usize) -> usize {
+    // A following item, attribute, or multiline comment may begin on this
+    // same line. Crossing its first newline would insert inside that token
+    // or item (and rescanning the line for every `use` would be quadratic).
     let mut pos = from;
-    while let Some(&b) = bytes.get(pos) {
+    while matches!(bytes.get(pos), Some(b' ' | b'\t' | b'\r')) {
         pos += 1;
-        if b == b'\n' {
-            break;
-        }
     }
-    pos
+    if bytes.get(pos) == Some(&b'\n') {
+        return pos + 1;
+    }
+    from
 }
 
 fn insert_use_line<A: Allocator + Copy>(
@@ -2212,9 +2589,11 @@ fn insert_use_line<A: Allocator + Copy>(
     let extra = use_path.len().saturating_add(10);
     let mut out = String::try_with_capacity_in(src.len().saturating_add(extra), alloc)?;
 
-    if let Some(head) = src.get(..plan.offset) {
-        out.try_push_str(head)?;
-    }
+    let (head, tail) = src.split_at_checked(plan.offset).ok_or(CodemodError::InvalidSpanEdit {
+        byte_start: plan.offset,
+        byte_end: plan.offset,
+    })?;
+    out.try_push_str(head)?;
     if plan.leading_newline {
         out.try_push('\n')?;
     }
@@ -2224,9 +2603,7 @@ fn insert_use_line<A: Allocator + Copy>(
     if plan.trailing_newline {
         out.try_push('\n')?;
     }
-    if let Some(tail) = src.get(plan.offset..) {
-        out.try_push_str(tail)?;
-    }
+    out.try_push_str(tail)?;
     Ok(out)
 }
 
@@ -2388,14 +2765,20 @@ fn is_decl_keyword(word: &str) -> bool {
 
 /// Finds the matching `>` for an opening `<` at `lt_idx` within `tokens[..end_idx]`.
 /// Returns `None` if a statement terminator `;` or block delimiter `{`/`}` is met at angle depth 0.
-fn find_matching_gt(tokens: &[SignificantToken], lt_idx: usize, end_idx: usize) -> Option<usize> {
+fn find_matching_gt(
+    tokens: &[SignificantToken],
+    lt_idx: usize,
+    end_idx: usize,
+    fuel: &mut usize,
+) -> Result<Option<usize>, CodemodError> {
     let clamped = end_idx.min(tokens.len());
     if tokens.get(lt_idx).is_none_or(|t| t.kind != TokenKind::Lt) {
-        return None;
+        return Ok(None);
     }
     let mut depth = 1usize;
     let mut i = lt_idx + 1;
     while i < clamped {
+        *fuel = fuel.checked_sub(1).ok_or(CodemodError::MigrationLimit)?;
         let tok = tokens[i];
         if close_for_open(tok.kind).is_some()
             && tok.has_matching_close()
@@ -2406,17 +2789,17 @@ fn find_matching_gt(tokens: &[SignificantToken], lt_idx: usize, end_idx: usize) 
         }
         if tok.kind == TokenKind::Lt {
             depth += 1;
-        } else if tok.kind == TokenKind::Gt {
+        } else if tok.kind == TokenKind::Gt && !is_return_arrow(tokens, i) {
             depth -= 1;
             if depth == 0 {
-                return Some(i);
+                return Ok(Some(i));
             }
         } else if matches!(tok.kind, TokenKind::Semi | TokenKind::OpenBrace | TokenKind::CloseBrace) {
-            return None;
+            return Ok(None);
         }
         i += 1;
     }
-    None
+    Ok(None)
 }
 
 /// Rewrites `src[byte_start..byte_end]` covering `tokens[tok_start..tok_end]` by recursively
@@ -2432,17 +2815,18 @@ fn rewrite_migrate_subrange<A: Allocator + Copy>(
     alloc: A,
 ) -> Result<String<A>, CodemodError> {
     let mut sub_edits: Vec<SpanEdit<A>, A> = Vec::new_in(alloc);
-    if depth < MAX_MIGRATE_DEPTH {
-        find_migrate_using_alloc_edits_depth(
-            src,
-            tokens,
-            tok_start,
-            tok_end,
-            depth + 1,
-            &mut sub_edits,
-            alloc,
-        )?;
+    if depth >= MAX_MIGRATE_DEPTH {
+        return Err(CodemodError::MigrationLimit);
     }
+    find_migrate_using_alloc_edits_depth(
+        src,
+        tokens,
+        tok_start,
+        tok_end,
+        depth + 1,
+        &mut sub_edits,
+        alloc,
+    )?;
     splice_range(
         src,
         byte_start..byte_end,
@@ -2464,6 +2848,25 @@ fn find_migrate_using_alloc_edits<A: Allocator + Copy>(
     find_migrate_using_alloc_edits_depth(src, tokens, start_idx, end_idx, 0, edits, alloc)
 }
 
+/// Preserve comments between removed tokens, including the newline after `//`.
+/// The first and last tokens bound the gaps and may themselves be retained.
+fn append_migration_comments<A: Allocator>(
+    src: &str,
+    tokens: &[SignificantToken],
+    out: &mut String<A>,
+) -> Result<(), CodemodError> {
+    for pair in tokens.windows(2) {
+        let byte_start = pair[0].end;
+        let byte_end = pair[1].start;
+        let gap = src.get(byte_start..byte_end)
+            .ok_or(CodemodError::InvalidSpanEdit { byte_start, byte_end })?;
+        if !gap.trim().is_empty() {
+            out.try_push_str(gap)?;
+        }
+    }
+    Ok(())
+}
+
 fn find_migrate_using_alloc_edits_depth<A: Allocator + Copy>(
     src: &str,
     tokens: &[SignificantToken],
@@ -2475,22 +2878,31 @@ fn find_migrate_using_alloc_edits_depth<A: Allocator + Copy>(
 ) -> Result<(), CodemodError> {
     let clamped_end = end_idx.min(tokens.len());
     let mut i = start_idx;
+    // Successful generic matches advance past the entire range. Bound repeated
+    // failed searches on `CapVec < CapVec < ...` to linear work at each depth.
+    let mut angle_fuel = clamped_end.saturating_sub(start_idx).saturating_mul(2);
+    let mut in_use = false;
     while i < clamped_end {
         let tok = tokens[i];
         if tok.in_attr {
             i += 1;
             continue;
         }
+        if tok.kind == TokenKind::Semi {
+            in_use = false;
+        } else if tok.kind == TokenKind::Ident && tok.text(src) == "use" {
+            in_use = true;
+        }
 
         // Associated calls and method calls both drop their trailing allocator argument.
         let call = if i + 3 < clamped_end && is_double_colon(tokens, i) {
-            Some((i + 3, "::", ASSOC_IN_REWRITES))
+            Some((i + 3, ASSOC_IN_REWRITES))
         } else if i + 2 < clamped_end && tok.kind == TokenKind::Dot {
-            Some((i + 2, ".", METHOD_IN_REWRITES))
+            Some((i + 2, METHOD_IN_REWRITES))
         } else {
             None
         };
-        let rewrite = call.and_then(|(open_idx, separator, table)| {
+        let rewrite = call.and_then(|(open_idx, table)| {
             let name = tokens[open_idx - 1];
             let open = tokens[open_idx];
             if !is_ident_tok(name.kind)
@@ -2501,37 +2913,34 @@ fn find_migrate_using_alloc_edits_depth<A: Allocator + Copy>(
                 return None;
             }
             let rule = lookup_call_in(table, name.text(src))?;
-            Some((open_idx, open.matching_close, separator, rule))
+            Some((open_idx, open.matching_close, rule))
         });
-        if let Some((open_idx, close_idx, separator, rule)) = rewrite {
+        if let Some((open_idx, close_idx, rule)) = rewrite {
             let args = split_delimited_args(tokens, open_idx, alloc)?;
-            if args.len() >= rule.min_args {
+            // Never erase an expression with possible side effects. Only the
+            // final, bare allocator binding is eligible for this migration.
+            if let Some(last) = args.as_slice().last().filter(|arg| {
+                args.len() >= rule.min_args
+                    && arg.tok_end == arg.tok_start + 1
+                    && is_ident_tok(tokens[arg.tok_start].kind)
+            }) {
                 let mut repl = String::new_in(alloc);
-                repl.try_push_str(separator)?;
                 repl.try_push_str(rule.canonical)?;
-                repl.try_push('(')?;
-                let kept_count = args.len() - 1;
-                for (arg_i, arg) in args.as_slice()[..kept_count].iter().enumerate() {
-                    if arg_i > 0 {
-                        repl.try_push_str(", ")?;
-                    }
-                    let rewritten = rewrite_migrate_subrange(
-                        src,
-                        tokens,
-                        arg.tok_start,
-                        arg.tok_end,
-                        arg.byte_start,
-                        arg.byte_end,
-                        depth,
-                        alloc,
-                    )?;
-                    repl.try_push_str(rewritten.as_str())?;
-                }
-                repl.try_push(')')?;
+                let name = tokens[open_idx - 1];
+                let separator_idx = last.tok_start - 1;
+                let kept_end = if separator_idx == open_idx { open_idx + 1 } else { separator_idx };
+                // Keep one contiguous argument list. Internal commas in
+                // closures and turbofish syntax are not argument boundaries.
+                let kept = rewrite_migrate_subrange(
+                    src, tokens, open_idx + 1, kept_end, name.end,
+                    tokens[kept_end].start, depth, alloc,
+                )?;
+                repl.try_push_str(kept.as_str())?;
+                append_migration_comments(src, &tokens[kept_end..=close_idx], &mut repl)?;
                 edits
                     .try_push(SpanEdit {
-                        byte_start: tokens[i].start,
-                        byte_end: tokens[close_idx].end,
+                        byte_start: name.start,
+                        byte_end: tokens[close_idx].start,
                         replacement: repl,
                     })
                     .map_err(|r| r.why)?;
@@ -2546,6 +2955,7 @@ fn find_migrate_using_alloc_edits_depth<A: Allocator + Copy>(
         });
         let alias_preceded_by_dot = i > start_idx && tokens[i - 1].kind == TokenKind::Dot;
         if i + 2 < clamped_end
+            && in_use
             && !alias_preceded_by_dot
             && alias_followed_by_use_end
             && is_ident_tok(tok.kind)
@@ -2555,11 +2965,13 @@ fn find_migrate_using_alloc_edits_depth<A: Allocator + Copy>(
             && lookup_legacy_type(tokens[i + 2].text(src))
                 .is_some_and(|spec| spec.canonical == tok.text(src))
         {
+            let mut replacement = String::try_from_str_in(tok.text(src), alloc)?;
+            append_migration_comments(src, &tokens[i..=i + 2], &mut replacement)?;
             edits
                 .try_push(SpanEdit {
                     byte_start: tok.start,
                     byte_end: tokens[i + 2].end,
-                    replacement: String::try_from_str_in(tok.text(src), alloc)?,
+                    replacement,
                 })
                 .map_err(|r| r.why)?;
             i += 3;
@@ -2586,9 +2998,12 @@ fn find_migrate_using_alloc_edits_depth<A: Allocator + Copy>(
                     (false, None)
                 };
 
-                if let Some((lt_idx, gt_idx)) = lt_opt.and_then(|lt| {
-                    find_matching_gt(tokens, lt, clamped_end).map(|gt| (lt, gt))
-                }) {
+                let angles = match lt_opt {
+                    Some(lt) => find_matching_gt(tokens, lt, clamped_end, &mut angle_fuel)?
+                        .map(|gt| (lt, gt)),
+                    None => None,
+                };
+                if let Some((lt_idx, gt_idx)) = angles {
                     let gen_args =
                         split_top_level_commas(tokens, lt_idx + 1, gt_idx, true, alloc)?;
                     // Strip leading lifetime parameters (`'a`, `'_`, `'id`), preserving the
@@ -2612,6 +3027,7 @@ fn find_migrate_using_alloc_edits_depth<A: Allocator + Copy>(
 
                     let mut repl = String::new_in(alloc);
                     repl.try_push_str(spec.canonical)?;
+                    let mut last_kept = i;
                     if kept_lifetime.is_some() || keep_len > 0 {
                         if turbofish {
                             repl.try_push_str("::")?;
@@ -2619,13 +3035,22 @@ fn find_migrate_using_alloc_edits_depth<A: Allocator + Copy>(
                         repl.try_push('<')?;
                         let mut wrote = 0usize;
                         if let Some(lf) = kept_lifetime {
-                            repl.try_push_str(src.get(lf.byte_start..lf.byte_end).unwrap_or(""))?;
+                            append_migration_comments(src, &tokens[last_kept..=lf.tok_start], &mut repl)?;
+                            last_kept = lf.tok_end - 1;
+                            repl.try_push_str(src.get(lf.byte_start..lf.byte_end).ok_or(
+                                CodemodError::InvalidSpanEdit {
+                                    byte_start: lf.byte_start,
+                                    byte_end: lf.byte_end,
+                                },
+                            )?)?;
                             wrote += 1;
                         }
                         for arg in &remaining[..keep_len] {
                             if wrote > 0 {
                                 repl.try_push_str(", ")?;
                             }
+                            append_migration_comments(src, &tokens[last_kept..=arg.tok_start], &mut repl)?;
+                            last_kept = arg.tok_end - 1;
                             let rewritten = rewrite_migrate_subrange(
                                 src,
                                 tokens,
@@ -2641,6 +3066,7 @@ fn find_migrate_using_alloc_edits_depth<A: Allocator + Copy>(
                         }
                         repl.try_push('>')?;
                     }
+                    append_migration_comments(src, &tokens[last_kept..=gt_idx], &mut repl)?;
                     edits
                         .try_push(SpanEdit {
                             byte_start: tok.start,
@@ -2721,6 +3147,79 @@ mod tests {
 
     fn heap() -> Alloc<'static> {
         blaze_own::testing::heap().alloc()
+    }
+
+    #[test]
+    fn comma_split_rejects_invalid_groups_and_skips_return_arrows() {
+        let a = heap();
+        let malformed = tokenize_significant("([)])", a).expect("tokens");
+        assert!(!malformed[0].has_matching_close());
+        assert!(!malformed[1].has_matching_close());
+
+        let mut forged = tokenize_significant("(())", a).expect("tokens");
+        forged[1].matching_close = 0;
+        assert_eq!(
+            split_delimited_args(forged.as_slice(), 0, a),
+            Err(CodemodError::UnbalancedDelimiters { token_index: 1 })
+        );
+        forged[3].kind = TokenKind::CloseBrace;
+        assert_eq!(
+            split_delimited_args(forged.as_slice(), 0, a),
+            Err(CodemodError::UnbalancedDelimiters { token_index: 0 })
+        );
+
+        let src = "Map<fn() -> A, B>, C";
+        let tokens = tokenize_significant(src, a).expect("tokens");
+        let args = split_top_level_commas(tokens.as_slice(), 0, tokens.len(), true, a)
+            .expect("split generic arguments");
+        assert_eq!(args.len(), 2);
+        assert_eq!(args[0].text(src), "Map<fn() -> A, B>");
+    }
+
+    #[test]
+    fn string_matches_exclude_script_headers_and_nested_attributes() {
+        let a = heap();
+        let header = concat!(
+            "\u{feff}#!/bin/run \"β\"\n",
+            "---\nname = \"β\"\n---\n",
+            "#! /* inner */ [cfg_attr(feature = \"β\", doc = \"β\")]\n",
+            "/// \"β\"\n",
+            "#[cfg_attr(any(test, feature = \"β\"), doc = \"β\")]\n",
+        );
+        let mut src = String::try_from_str_in(header, a).expect("header");
+        src.try_push_str("const V: &str = \"β\";").expect("body");
+        let rule = RuleKind::StringLiteral {
+            match_kind: StringMatch::Exact("β"),
+            replace_expr: "VALUE",
+            skip_attrs: true,
+        };
+        let plan = apply_rule_to_file_in("script.rs", src.as_str(), &rule, None, a)
+            .expect("rewrite").expect("one match");
+        assert_eq!(plan.matches.len(), 1);
+        assert_eq!(plan.rewritten.as_str().strip_prefix(header), Some("const V: &str = VALUE;"));
+    }
+
+    #[test]
+    fn pattern_captures_respect_token_boundaries_and_repeated_bindings() {
+        let a = heap();
+        for (src, pattern, replace, expected) in [
+            ("f(α)", "f($x)", "return$x", "return α"),
+            ("f(β)as T", "f($x)", "$x", "β as T"),
+            ("f(*x)", "f($...x)", "1/$...x", "1/ *x"),
+            ("f(r#type, r#type); f(x, y)", "f($π, $π)", r#"g("$π", $π)"#,
+             r#"g("$π", r#type); f(x, y)"#),
+            ("f!([] ; []); f!(;)", "f!($...xs ; $...xs)", "g!($...xs)", "g!([]); g!()"),
+            ("f!('a, b'x'); f!('b, 'β')", "f!('a, $lit)", "g!($lit)", "g!(b'x'); f!('b, 'β')"),
+        ] {
+            let rule = RuleKind::TokenPattern { pattern, replace };
+            let plan = apply_rule_to_file_in("demo.rs", src, &rule, None, a)
+                .expect("rewrite").expect("match");
+            assert_eq!(plan.rewritten.as_str(), expected);
+        }
+        for (pattern, replace) in [("f($x)", "$y"), ("f $...xs", "g")] {
+            let rule = RuleKind::TokenPattern { pattern, replace };
+            assert!(matches!(validate_rule(&rule, None, a), Err(CodemodError::InvalidMetavar { .. })));
+        }
     }
 
     #[test]
@@ -2815,10 +3314,45 @@ fn f() {
         assert!(out.contains("use blaze_own::Lists;"));
         assert!(out.contains("\"blaze_own::Csr\""));
         assert!(out.contains("let a = blaze_own::Lists::new();"));
-        assert!(out.contains("let b = blaze_own::Lists::with_cap();"));
+        assert!(out.contains("let b = blaze_own :: /* keep */ Lists::with_cap();"));
         assert!(out.contains("let c = blaze_own::MyCsr::new();"));
         assert!(out.contains("let d = my_blaze_own::Csr::new();"));
         assert!(out.contains("let e = blaze_own::Csr2::new();"));
+    }
+
+    #[test]
+    fn rename_path_preserves_root_boundaries_and_macro_fragments() {
+        let a = heap();
+        for (src, from, to, expected) in [
+            ("let v:old::T = old::<T>();", "old", "::new", "let v: ::new::T = ::new::<T>();"),
+            ("use::old::T; use x::old::T;", "::old", "new", "use new::T; use x::old::T;"),
+            ("m!($x:ty, $ty, ty::T);", "ty", "new", "m!($x:ty, $ty, new::T);"),
+            ("f(x.old, ::old, crate::old, self::old, super::old, old);", "old", "new",
+             "f(x.old, ::old, crate::old, self::old, super::old, new);"),
+        ] {
+            let rule = RuleKind::RenamePath { from, to };
+            let plan = apply_rule_to_file_in("path.rs", src, &rule, None, a)
+                .expect("rename succeeds").expect("path found");
+            assert_eq!(plan.rewritten.as_str(), expected);
+        }
+    }
+
+    #[test]
+    fn string_rest_is_escaped_once_even_in_raw_templates() {
+        let a = heap();
+        let src = r###"f(r##"dir/β"#\end"##, b"dir/x", "dir/y"suffix)"###;
+        let rule = RuleKind::StringLiteral {
+            match_kind: StringMatch::Prefix("dir/"),
+            replace_expr: r##"g($rest, r#"$rest"#, "$rest_more")"##,
+            skip_attrs: true,
+        };
+        let plan = apply_rule_to_file_in("demo.rs", src, &rule, None, a)
+            .expect("rewrite").expect("match");
+        assert_eq!(plan.matches.len(), 1);
+        assert_eq!(
+            plan.rewritten.as_str(),
+            r##"f(g("β\"#\\end", "β\"#\\end", "$rest_more"), b"dir/x", "dir/y"suffix)"##
+        );
     }
 
     #[test]
@@ -2872,6 +3406,16 @@ fn paths() {
     #[test]
     fn add_use_inserts_after_header_and_is_idempotent() {
         let a = heap();
+        for malformed in ["a:b", "a b", "a::", "a::{b,,c}", "a as", "/* only */"] {
+            assert_eq!(has_top_level_use("", malformed, a), Err(CodemodError::InvalidUsePath));
+        }
+        let grouped = "use a::{z::{C}, b::{self, C, D as Other}};";
+        for path in ["a::b", "a::b::C", "a::z::C"] {
+            assert!(has_top_level_use(grouped, path, a).expect("nested group"));
+        }
+        for path in ["a", "a::z", "a::b::D", "a::C"] {
+            assert!(!has_top_level_use(grouped, path, a).expect("distinct import"));
+        }
         let src = "//! Module doc.\n#![no_std]\n\nfn run() {\n    let _ = Csr::new(a);\n}\n";
         let rule = RuleKind::TokenPattern {
             pattern: "Csr::new($x)",
