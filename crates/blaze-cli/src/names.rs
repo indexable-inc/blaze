@@ -2683,7 +2683,7 @@ enum ScriptDigestIgnore {
 impl bstd::error::Why for ScriptDigestIgnore {
     fn id(self) -> &'static str {
         match self {
-            Self::KeptAsWords => "kept-as-words: the CliError is formatted into NamesError::World and returned",
+            Self::KeptAsWords => "kept-as-words: the digest error is formatted into NamesError::World and returned",
         }
     }
 }
@@ -2882,7 +2882,14 @@ fn make_world<'f>(
                         return Err(NamesError::World(msg));
                     }
                 },
-                None => None,
+                None => match crate::native_module_compile::fetched_script_digest(lock, script) {
+                    Ok(pin) => Some(&*frame.alloc_str(pin.as_str())),
+                    Err(error) => {
+                        let msg = std::format!("pinning build script of {}: {error}", script.name.as_str());
+                        bstd::error::ignored(error, ScriptDigestIgnore::KeptAsWords);
+                        return Err(NamesError::World(msg));
+                    }
+                },
             };
             io_scratch.reset();
             let deps = match blaze_proc_macro::script_unit::script_deps_digest_with(

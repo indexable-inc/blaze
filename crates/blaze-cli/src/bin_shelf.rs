@@ -136,7 +136,11 @@ impl core::error::Error for BinShelfError {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Io { source, .. } => Some(source),
-            _ => None,
+            Self::InvalidSnapshotTarget { .. } | Self::MissingSnapshotDir(_) | Self::SnapshotConflict(_)
+            | Self::InvalidHistory { .. } | Self::Json(_) | Self::GenerationNotFound(_) | Self::AmbiguousSelector { .. }
+            | Self::NoRollbackTarget | Self::GenerationIdExhausted => None,
+            #[cfg(not(unix))]
+            Self::UnsupportedPlatform => None,
         }
     }
 }
@@ -249,10 +253,11 @@ impl GenerationRecord {
         let binary_blake3 = text("binary_blake3")
             .filter(|s| is_digest(s) && s.starts_with(hash_str(&short_hash)))
             .ok_or("invalid binary_blake3 or short_hash prefix")?;
-        let launcher_blake3 = match get("launcher_blake3") {
-            Some(Value::Null) => None,
-            Some(Value::Text(s)) if is_digest(s.as_str()) => Some(String::from(s.as_str())),
-            _ => return Err("invalid launcher_blake3"),
+        let launcher = get("launcher_blake3").ok_or("invalid launcher_blake3")?;
+        let launcher_blake3 = if matches!(launcher, Value::Null) {
+            None
+        } else {
+            Some(String::from(launcher.as_str().filter(|s| is_digest(s)).ok_or("invalid launcher_blake3")?))
         };
         Ok(Self {
             gen_id: number("gen_id").filter(|id| *id != 0).ok_or("invalid gen_id")?,
@@ -304,7 +309,8 @@ pub(crate) fn doctor_history<'a>(
 ) -> Result<(usize, usize, usize), BinShelfError> {
     let generations = decode_generations(Path::new(BINS_GENERATIONS), bytes, alloc)?;
     let broken = generations.iter().filter(|generation| !snapshot_exists(generation.hash())).count();
-    let plan = plan_gc_retention(&generations, current, DEFAULT_KEEP_RECENT);
+    let current = current.and_then(parse_hash_name);
+    let plan = plan_gc_retention(&generations, current.as_ref(), None, DEFAULT_KEEP_RECENT);
     let evictable = snapshots.filter(|hash| plan.retained_hashes.binary_search_by(|name| name.as_str().cmp(hash)).is_err()).count();
     Ok((generations.len(), broken, evictable))
 }
@@ -320,10 +326,10 @@ fn resolve_selector<'a>(gens: &'a [GenerationRecord], selector: &str) -> Result<
         let id = explicit.parse::<core::num::NonZeroU64>().map_err(|_| missing())?;
         return gens.iter().find(|generation| generation.gen_id == id.get()).ok_or_else(missing);
     }
-    if let Ok(id) = selector.parse::<core::num::NonZeroU64>()
-        && let Some(found) = gens.iter().find(|generation| generation.gen_id == id.get())
-    {
-        return Ok(found);
+    if let Ok(id) = selector.parse::<core::num::NonZeroU64>() {
+        if let Some(found) = gens.iter().find(|generation| generation.gen_id == id.get()) {
+            return Ok(found);
+        }
     }
     if selector.is_empty() {
         return Err(missing());
@@ -350,11 +356,11 @@ fn latest_for_hash<'a>(gens: &'a [GenerationRecord], hash: &ShortHash) -> Option
 fn select_rollback_target<'a>(
     gens: &'a [GenerationRecord],
     current_hash: Option<&ShortHash>,
-) -> Result<&'a GenerationRecord, BinShelfError> {
+) -> Option<&'a GenerationRecord> {
     let active = current_hash.and_then(|hash| latest_for_hash(gens, hash));
     gens.iter().filter(|generation| {
         generation.verified && Some(&generation.short_hash) != current_hash && active.is_none_or(|a| generation.gen_id < a.gen_id)
-    }).max_by_key(|generation| generation.gen_id).ok_or(BinShelfError::NoRollbackTarget)
+    }).max_by_key(|generation| generation.gen_id)
 }
 
 struct GcPlan<'a> {
@@ -363,15 +369,24 @@ struct GcPlan<'a> {
     evicted_gens: Vec<&'a GenerationRecord>,
 }
 
-fn plan_gc_retention<'a>(gens: &'a [GenerationRecord], current_hash: Option<&'a str>, keep_verified: usize) -> GcPlan<'a> {
+fn plan_gc_retention<'a>(
+    gens: &'a [GenerationRecord],
+    current: Option<&ShortHash>,
+    previous: Option<&ShortHash>,
+    keep_verified: usize,
+) -> GcPlan<'a> {
     let mut verified: Vec<_> = gens.iter().filter(|generation| generation.verified).collect();
     // Only the newest verified generation of a hash can occupy a retention slot.
     verified.sort_unstable_by_key(|generation| (generation.short_hash, core::cmp::Reverse(generation.gen_id)));
     verified.dedup_by_key(|generation| generation.short_hash);
     verified.sort_unstable_by_key(|generation| core::cmp::Reverse(generation.gen_id));
-    let mut retained: Vec<&'a str> = verified.into_iter().take(keep_verified).map(GenerationRecord::hash).collect();
-    if let Some(cur) = current_hash {
-        retained.push(cur);
+    let mut retained: Vec<&str> = verified.into_iter().take(keep_verified).map(GenerationRecord::hash).collect();
+    for hash in [current, previous].into_iter().flatten() {
+        retained.push(hash_str(hash));
+    }
+    // After `self use`, the previous activation and the prior verified ID can differ.
+    if let Some(target) = select_rollback_target(gens, current) {
+        retained.push(target.hash());
     }
     retained.extend(gens.iter().filter(|generation| generation.pinned).map(GenerationRecord::hash));
     retained.sort_unstable();
@@ -418,15 +433,6 @@ fn legacy_retention(root: &ShelfRoot, keep_recent: usize, current: Option<&Short
     retained.sort_unstable();
     retained.dedup();
     Ok(retained)
-}
-
-pub(crate) fn list_retained_hashes(home_dir: &Path, keep_recent: usize, alloc: Alloc<'_>) -> Result<Vec<String>, BinShelfError> {
-    let root = ShelfRoot::from_user_home(home_dir);
-    let current = root.current()?;
-    match read_generations(&root, alloc)? {
-        Some(gens) => Ok(plan_gc_retention(&gens, current.as_ref().map(|hash| hash_str(hash)), keep_recent).retained_hashes),
-        None => legacy_retention(&root, keep_recent, current.as_ref()),
-    }
 }
 
 
@@ -638,12 +644,12 @@ fn promote_generation(root: &ShelfRoot, opts: PromoteOpts<'_>, alloc: Alloc<'_>)
         Err(e) if e.kind() == io::ErrorKind::NotFound => false,
         Err(e) => return Err(io_err("checking snapshot", &snapshot, e)),
     };
-    if exists && current == Some(short_hash)
-        && let Some(index) = gens.iter().rposition(|generation| generation.short_hash == short_hash)
-        && gens[index].verified == opts.verified && gens[index].pinned == opts.pinned
-    {
-        activate(root, &short_hash, current.as_ref(), SwitchFault::None)?;
-        return Ok(PromoteOutcome { generation: gens.remove(index), already_present: true });
+    if exists && current == Some(short_hash) {
+        let latest = gens.iter().rposition(|generation| generation.short_hash == short_hash);
+        if let Some(index) = latest.filter(|&i| gens[i].verified == opts.verified && gens[i].pinned == opts.pinned) {
+            activate(root, &short_hash, current.as_ref(), SwitchFault::None)?;
+            return Ok(PromoteOutcome { generation: gens.remove(index), already_present: true });
+        }
     }
 
     let launcher_blake3 = if exists {
@@ -686,7 +692,7 @@ fn switch_generation(root: &ShelfRoot, selector: Option<&str>, fault: SwitchFaul
     let (mut gens, current) = list_generations(root, alloc)?;
     let generation = match selector {
         Some(selector) => resolve_selector(&gens, selector)?,
-        None => select_rollback_target(&gens, current.as_ref())?,
+        None => select_rollback_target(&gens, current.as_ref()).ok_or(BinShelfError::NoRollbackTarget)?,
     };
     let index = gens.binary_search_by_key(&generation.gen_id, |entry| entry.gen_id).expect("selected generation is in history");
     activate(root, &generation.short_hash, current.as_ref(), fault)?;
@@ -699,35 +705,47 @@ struct GcOutcome {
     evicted_generations: usize,
 }
 
-fn gc_generations(root: &ShelfRoot, keep_verified: usize, dry_run: bool, alloc: Alloc<'_>) -> Result<GcOutcome, BinShelfError> {
-    // A dry run must not create either the shelf or a writer lock.
-    let _lock = if dry_run { None } else { Some(root.lock()?) };
-    let current = root.current()?;
-    let history = read_generations(root, alloc)?;
-    let plan = plan_gc_retention(history.as_deref().unwrap_or(&[]), current.as_ref().map(|hash| hash_str(hash)), keep_verified);
-    let retained_hashes = if history.is_some() {
-        plan.retained_hashes
-    } else {
-        legacy_retention(root, keep_verified, current.as_ref())?
-    };
+/// Both GC commands keep the writer lock alive until the last snapshot removal.
+pub(crate) struct ShelfGc {
+    _lock: Option<fs::File>,
+    retained_hashes: Vec<String>,
+    evicted_generations: usize,
+}
 
-    let bins = root.bins_dir();
-    let mut evicted_hashes: Vec<_> = snapshot_dirs(&bins)?.into_iter().map(|(name, _)| name)
-        .filter(|name| retained_hashes.binary_search(name).is_err()).collect();
-    evicted_hashes.sort_unstable();
-    if !dry_run {
-        let previous = read_link_hash(&bins, BINS_PREVIOUS)?;
-        // Commit the pruned history before unlinking snapshots. A retry can still find any
-        // unreferenced directories if the sweep was interrupted.
-        if !plan.evicted_gens.is_empty() {
+impl ShelfGc {
+    pub(crate) fn for_home(home: crate::store::HomeRoot<'_>, dry_run: bool, alloc: Alloc<'_>) -> Result<Self, BinShelfError> {
+        Self::prepare(&ShelfRoot::from_blaze_dir(home.store_dir()), DEFAULT_KEEP_RECENT, dry_run, alloc)
+    }
+
+    fn prepare(root: &ShelfRoot, keep_verified: usize, dry_run: bool, alloc: Alloc<'_>) -> Result<Self, BinShelfError> {
+        // A dry run must not create either the shelf or a writer lock.
+        let lock = if dry_run { None } else { Some(root.lock()?) };
+        let current = root.current()?;
+        let Some(history) = read_generations(root, alloc)? else {
+            let retained_hashes = legacy_retention(root, keep_verified, current.as_ref())?;
+            return Ok(Self { _lock: lock, retained_hashes, evicted_generations: 0 });
+        };
+        let previous = read_link_hash(&root.bins_dir(), BINS_PREVIOUS)?;
+        let plan = plan_gc_retention(&history, current.as_ref(), previous.as_ref(), keep_verified);
+        // Commit history first. An interrupted sweep leaves only unreferenced directories.
+        if !dry_run && !plan.evicted_gens.is_empty() {
             write_generations(root, plan.kept_gens, alloc)?;
         }
-        if let Some(hash) = previous.as_ref().map(|hash| hash_str(hash))
-            && retained_hashes.binary_search_by(|name| name.as_str().cmp(hash)).is_err()
-        {
-            let path = bins.join(BINS_PREVIOUS);
-            fs::remove_file(&path).map_err(|e| io_err("removing evicted previous symlink", &path, e))?;
-        }
+        Ok(Self { _lock: lock, retained_hashes: plan.retained_hashes, evicted_generations: plan.evicted_gens.len() })
+    }
+
+    pub(crate) fn retains(&self, hash: &str) -> bool {
+        self.retained_hashes.binary_search_by(|name| name.as_str().cmp(hash)).is_ok()
+    }
+}
+
+fn gc_generations(root: &ShelfRoot, keep_verified: usize, dry_run: bool, alloc: Alloc<'_>) -> Result<GcOutcome, BinShelfError> {
+    let gc = ShelfGc::prepare(root, keep_verified, dry_run, alloc)?;
+    let bins = root.bins_dir();
+    let mut evicted_hashes: Vec<_> = snapshot_dirs(&bins)?.into_iter().map(|(name, _)| name)
+        .filter(|name| !gc.retains(name)).collect();
+    evicted_hashes.sort_unstable();
+    if !dry_run {
         for hash in &evicted_hashes {
             let path = root.snapshot(hash);
             match fs::remove_dir_all(&path) {
@@ -738,7 +756,7 @@ fn gc_generations(root: &ShelfRoot, keep_verified: usize, dry_run: bool, alloc: 
         }
         sync_dir(&bins)?;
     }
-    Ok(GcOutcome { retained_hashes, evicted_hashes, evicted_generations: plan.evicted_gens.len() })
+    Ok(GcOutcome { retained_hashes: gc.retained_hashes, evicted_hashes, evicted_generations: gc.evicted_generations })
 }
 
 /// Resolves `blaze_exe` to its canonical immutable CAS shelf binary path whenever available:
@@ -768,11 +786,12 @@ fn resolve_canonical_blaze<'a>(
         let mut comps = rel.components();
         if let (Some(std::path::Component::Normal(hash_os)), Some(std::path::Component::Normal(leaf_os)), None) =
             (comps.next(), comps.next(), comps.next())
-            && hash_os.to_str().is_some_and(is_snapshot_hash_name)
-            && leaf_os == BLAZE_BIN
-            && let Some(s) = active_path.to_str()
         {
-            return copy(s);
+            if hash_os.to_str().is_some_and(is_snapshot_hash_name) && leaf_os == BLAZE_BIN {
+                if let Some(s) = active_path.to_str() {
+                    return copy(s);
+                }
+            }
         }
     }
 
@@ -782,16 +801,14 @@ fn resolve_canonical_blaze<'a>(
         let hash = snapshot_hash_of_bytes(&bytes);
         let hash_str = core::str::from_utf8(&hash).expect("ASCII hex");
         let cas_bin = canonical_bins.join(hash_str).join(BLAZE_BIN);
-        if cas_bin.is_file()
-            && let Some(s) = cas_bin.to_str()
-        {
-            return copy(s);
+        if cas_bin.is_file() {
+            if let Some(s) = cas_bin.to_str() {
+                return copy(s);
+            }
         }
     }
 
-    if let Some(ref canon) = canonical
-        && let Some(s) = canon.to_str()
-    {
+    if let Some(s) = canonical.as_deref().and_then(Path::to_str) {
         return copy(s);
     }
     copy(blaze_exe)
@@ -1352,12 +1369,38 @@ mod tests {
         assert!(root.snapshot(&hashes[3]).is_dir(), "last-2 verified #4 must remain");
         assert!(root.snapshot(&hashes[4]).is_dir(), "current #5 must remain");
 
-        let retained = list_retained_hashes(&home, 2, alloc).expect("list_retained_hashes");
+        let retained = gc_generations(&root, 2, true, alloc).expect("retention after gc").retained_hashes;
         assert!(retained.contains(&hashes[0]));
         assert!(retained.contains(&hashes[2]));
         assert!(retained.contains(&hashes[3]));
         assert!(retained.contains(&hashes[4]));
         assert!(!retained.contains(&hashes[1]));
+    }
+
+    #[test]
+    fn custom_home_gc_keeps_previous_activation_and_distinct_rollback_target() {
+        let alloc = test_alloc();
+        let base = blaze_core::temp::TempDir::for_test("blaze-bin-shelf-previous-");
+        let dir = base.join("custom");
+        let home = crate::store::HomeRoot::BlazeHome(dir.to_str().expect("utf8 home"));
+        let root = ShelfRoot::from_blaze_dir(dir.clone());
+        let stage = base.join("stage");
+        fs::create_dir_all(&stage).expect("mkdir stage");
+        for i in 1u8..=9 {
+            let bin = write_bin(&stage, "blaze", &[i]);
+            promote_test(&root, &bin, None, "dev", "src", u64::from(i), true, false);
+        }
+        let previous = use_generation(&root, "#1", alloc).expect("previous");
+        let current = use_generation(&root, "#3", alloc).expect("current");
+        let gc = ShelfGc::for_home(home, false, alloc).expect("prepare gc");
+        assert!(gc.retains(previous.hash()));
+        assert!(gc.retains(current.hash()));
+        assert_eq!(gc.evicted_generations, 1); // Only #4 is unreferenced.
+        drop(gc);
+        gc_generations(&root, DEFAULT_KEEP_RECENT, false, alloc).expect("sweep snapshots");
+        assert!(root.snapshot(previous.hash()).is_dir());
+        assert_eq!(read_link_hash(&root.bins_dir(), BINS_PREVIOUS).expect("link"), Some(previous.short_hash));
+        assert_eq!(rollback_generation(&root, alloc).expect("rollback").gen_id, 2);
     }
 
     #[test]

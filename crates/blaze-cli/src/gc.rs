@@ -103,10 +103,10 @@ impl SessionLease {
             return;
         }
         self.released = true;
-        if let Ok(path) = Path::new(self.rel_path.as_str())
-            && let Err(error) = blaze_dir.remove(cx, &path, bstd::fs::Durable::No)
-        {
-            bstd::error::ignored(error, Ignore::SessionLeaseCleanup);
+        if let Ok(path) = Path::new(self.rel_path.as_str()) {
+            if let Err(error) = blaze_dir.remove(cx, &path, bstd::fs::Durable::No) {
+                bstd::error::ignored(error, Ignore::SessionLeaseCleanup);
+            }
         }
         self.host_path_nul = None;
     }
@@ -124,15 +124,15 @@ impl Drop for SessionLease {
         }
         self.released = true;
         #[cfg(unix)]
-        if let Some(path) = self.host_path_nul.take()
-            && let Some(sys_path) = blaze_sys::Path::from_bytes_with_nul(path.as_bytes())
-            && let Err(error) = blaze_sys::posix::proc::unlink_at(
+        if let Some(path) = self.host_path_nul.take() {
+            let Some(sys_path) = blaze_sys::Path::from_bytes_with_nul(path.as_bytes()) else { return };
+            if let Err(error) = blaze_sys::posix::proc::unlink_at(
                 blaze_sys::posix::io::CWD,
                 sys_path,
                 blaze_sys::posix::proc::Unlink::File,
-            )
-        {
-            bstd::error::ignored(error, Ignore::SessionLeaseCleanup);
+            ) {
+                bstd::error::ignored(error, Ignore::SessionLeaseCleanup);
+            }
         }
     }
 }
@@ -234,31 +234,38 @@ pub(crate) fn scan_session_leases(
         Ok(None) => return out,
         Err(_) => return out.incomplete(),
     };
-    if entries.len() > AUX_SWEEP_MOST {
-        return out.incomplete();
+    // An incomplete scan pins all records, but a dead PID proves its own lease stale.
+    let limit = entries.len().min(AUX_SWEEP_MOST);
+    if limit < entries.len() {
+        out = out.incomplete();
     }
     let frame = cx.frame();
     let mut buf = bstd::mem::Bytes::new_in(frame, "gc session lease read");
-    for i in 0..entries.len() {
+    for i in 0..limit {
         let name = entries.name(i);
         if !name.starts_with("session-") || !name.ends_with(".lease") {
             continue;
         }
         if entries.kind(i) != EntryKind::File || entries.len_of(i) > SESSION_LEASE_READ_MOST {
-            return out.incomplete();
+            out = out.incomplete();
+            continue;
         }
         let Ok(path) = entries.path(i) else {
-            return out.incomplete();
+            out = out.incomplete();
+            continue;
         };
         buf.clear();
         let Ok(_) = blaze_dir.read_all(cx, &path, &mut buf) else {
-            return out.incomplete();
+            out = out.incomplete();
+            continue;
         };
         let Some((pid, opened)) = parse_session_lease(buf.as_slice()) else {
-            return out.incomplete();
+            out = out.incomplete();
+            continue;
         };
         if parse_session_lease_name_pid(name) != Some(pid) {
-            return out.incomplete();
+            out = out.incomplete();
+            continue;
         }
         if Some(pid) == self_pid {
             continue;
@@ -270,14 +277,15 @@ pub(crate) fn scan_session_leases(
                 out.oldest_opened_ns = Some(out.oldest_opened_ns.map_or(opened_ns, |cur| cur.min(opened_ns)));
             }
             PidState::Dead => {
-                if !dry_run
-                    && let Err(error) = blaze_dir.remove(cx, &path, bstd::fs::Durable::No)
-                {
-                    bstd::error::ignored(error, Ignore::SessionLeaseCleanup);
+                if !dry_run {
+                    if let Err(error) = blaze_dir.remove(cx, &path, bstd::fs::Durable::No) {
+                        bstd::error::ignored(error, Ignore::SessionLeaseCleanup);
+                        continue;
+                    }
                 }
                 out.stale_reaped = out.stale_reaped.saturating_add(1);
             }
-            PidState::Unknown => return out.incomplete(),
+            PidState::Unknown => out = out.incomplete(),
         }
     }
     out
@@ -652,9 +660,8 @@ pub(crate) fn run_with_probe(
 
     let pid = host.pid();
     let self_pid = (!cx.is_simulated() && pid > 0).then_some(pid);
-    let user_home_str = home_root.and_then(crate::store::HomeRoot::user_home_dir);
     if opts.dry_run {
-        return run_dry(cx, &home, user_home_str, &settings, facts, store_exists, now_ns, self_pid, opts.all_formats, probe, out, heap);
+        return run_dry(cx, &home, home_root, &settings, facts, store_exists, now_ns, self_pid, opts.all_formats, probe, out, heap);
     }
 
     let mut summary = GcSummary { cap_bytes, ..GcSummary::default() };
@@ -802,7 +809,7 @@ pub(crate) fn run_with_probe(
     // budget is unlimited (`BLAZE_STORE_MAX_GB=0` / `--max-gb 0`), auxiliary caches are swept by
     // age only (no byte-cap eviction of live `build-script/files` outputs).
     let aux_now_ns = clock.wall().as_ns();
-    let aux = sweep_aux_for_budget_in_home(cx, home.dir(), user_home_str, aux_now_ns, summary.cap_bytes, probe, false, AuxSweepPlant::None);
+    let aux = sweep_aux_for_budget_in_home(cx, home.dir(), home_root, aux_now_ns, summary.cap_bytes, probe, false, AuxSweepPlant::None);
     summary.aux_files_removed = aux.files;
     summary.aux_bytes_freed = aux.bytes;
     summary.aux_unread = aux.unread;
@@ -861,7 +868,7 @@ pub(crate) fn run_with_probe(
 fn run_dry(
     cx: &Cx,
     home: &Home,
-    home_str: Option<&str>,
+    home_root: Option<crate::store::HomeRoot<'_>>,
     settings: &Settings,
     facts: Facts,
     store_exists: bool,
@@ -943,7 +950,7 @@ fn run_dry(
         }
     }
 
-    let aux = sweep_aux_for_budget_in_home(cx, home.dir(), home_str, now_ns, summary.cap_bytes, probe, true, AuxSweepPlant::None);
+    let aux = sweep_aux_for_budget_in_home(cx, home.dir(), home_root, now_ns, summary.cap_bytes, probe, true, AuxSweepPlant::None);
     summary.aux_files_removed = aux.files;
     summary.aux_bytes_freed = aux.bytes;
     summary.aux_unread = aux.unread;
@@ -1211,15 +1218,12 @@ pub(crate) fn parse_pid_prefix(name: &str) -> Option<u32> {
 /// Returns `None` for legacy key-only names without a PID (e.g. `oldkey`).
 pub(crate) fn parse_native_work_pid(name: &str) -> Option<u32> {
     let stem = name.strip_suffix(".lock").unwrap_or(name);
-    if let Some(prefix) = stem.get(..64)
-        && stem.as_bytes().get(64) == Some(&b'-')
-        && blaze_hex::decode_lower_array::<32>(prefix.as_bytes()).is_ok()
-        && let Some(rest) = stem.get(65..)
-        && let Some((pid_str, seq_str)) = rest.split_once('-')
-        && seq_str.parse::<u64>().is_ok()
-    {
-        let pid = pid_str.parse::<u32>().ok()?;
-        return (pid > 0).then_some(pid);
+    if stem.as_bytes().get(64) == Some(&b'-') && blaze_hex::decode_lower_array::<32>(&stem.as_bytes()[..64]).is_ok() {
+        let parts = stem.get(65..).and_then(|rest| rest.split_once('-'));
+        if let Some((pid_str, _)) = parts.filter(|(_, seq)| seq.parse::<u64>().is_ok()) {
+            let pid = pid_str.parse::<u32>().ok()?;
+            return (pid > 0).then_some(pid);
+        }
     }
     parse_pid_prefix(stem)
 }
@@ -1233,20 +1237,10 @@ pub(crate) fn parse_scratch_pid(name: &str) -> Option<u32> {
     }
     let stem = name.strip_suffix(".lock").unwrap_or(name);
     let (head, _tail) = stem.rsplit_once('-')?;
-    if let Some((_, pid_str)) = head.rsplit_once('-')
-        && let Ok(pid) = pid_str.parse::<u32>()
-        && pid > 0
-    {
-        return Some(pid);
-    }
-    if let Some((_, rest)) = stem.split_once('-')
-        && let Some((pid_str, _)) = rest.split_once('-')
-        && let Ok(pid) = pid_str.parse::<u32>()
-        && pid > 0
-    {
-        return Some(pid);
-    }
-    None
+    head.rsplit_once('-')
+        .and_then(|(_, pid)| pid.parse::<u32>().ok())
+        .filter(|&pid| pid > 0)
+        .or_else(|| stem.split_once('-').and_then(|(_, rest)| parse_pid_prefix(rest)))
 }
 
 fn effective_pid_state(pid_state: Option<PidState>, plant: AuxSweepPlant) -> Option<PidState> {
@@ -1541,10 +1535,10 @@ fn measure_tree_bytes(cx: &Cx, root: &Dir<ReadWrite>, start: &Path, visit_budget
             }
             match entries.kind(i) {
                 EntryKind::Dir => {
-                    if depth < TREE_DEPTH_MOST
-                        && let Ok(child) = entries.path(i)
-                    {
-                        stack.push((bstd::mem::format_in!(frame, "{}", child.as_str()), depth + 1));
+                    if depth < TREE_DEPTH_MOST {
+                        if let Ok(child) = entries.path(i) {
+                            stack.push((bstd::mem::format_in!(frame, "{}", child.as_str()), depth + 1));
+                        }
                     }
                 }
                 EntryKind::File | EntryKind::Link | EntryKind::Other | EntryKind::Unknown => {
@@ -1611,7 +1605,7 @@ pub(crate) fn sweep_aux_with(
 pub(crate) fn sweep_aux_for_budget_in_home(
     cx: &Cx,
     blaze_dir: &Dir<ReadWrite>,
-    home_abs: Option<&str>,
+    home_root: Option<crate::store::HomeRoot<'_>>,
     now_ns: u64,
     cap_bytes: u64,
     probe: &impl PidProbe,
@@ -1622,7 +1616,7 @@ pub(crate) fn sweep_aux_for_budget_in_home(
         sweep_aux_inner_in_home(
             cx,
             blaze_dir,
-            home_abs,
+            home_root,
             now_ns,
             AuxLimits { caps: AuxCaps::UNBOUNDED, ..AuxLimits::DEFAULT },
             0,
@@ -1635,7 +1629,7 @@ pub(crate) fn sweep_aux_for_budget_in_home(
         sweep_aux_inner_in_home(
             cx,
             blaze_dir,
-            home_abs,
+            home_root,
             now_ns,
             AuxLimits::DEFAULT,
             SOURCES_MAX_BYTES,
@@ -1692,7 +1686,7 @@ fn sweep_aux_inner(
 fn sweep_aux_inner_in_home(
     cx: &Cx,
     blaze_dir: &Dir<ReadWrite>,
-    home_abs: Option<&str>,
+    home_root: Option<crate::store::HomeRoot<'_>>,
     now_ns: u64,
     limits: AuxLimits,
     sources_cap: u64,
@@ -1743,14 +1737,12 @@ fn sweep_aux_inner_in_home(
         sweep_expired_dirs_shared_cap(cx, blaze_dir, &[dir], CACHE_EXPIRY_NS, cap, &mut ctx);
     }
     sweep_toolchain_packs_ctx(cx, blaze_dir, blaze_toolchain::PINNED, &mut ctx);
-    sweep_bin_shelf(cx, blaze_dir, home_abs, &mut ctx);
+    sweep_bin_shelf(cx, blaze_dir, home_root, &mut ctx);
     ctx.summary
 }
 
-/// Sweeps evicted CAS binary snapshots under `<HOME>/.blaze/bins/`, ALWAYS preserving `current`,
-/// `previous`, and the `DEFAULT_KEEP_RECENT` (5) most recent snapshots as GC roots so rollback
-/// targets are never evicted (`bin_shelf::list_retained_hashes`).
-fn sweep_bin_shelf(cx: &Cx, blaze_dir: &Dir<ReadWrite>, home_abs: Option<&str>, ctx: &mut AuxSweepCtx) {
+/// Real shelves use the same locked retention plan as `blaze self gc`.
+fn sweep_bin_shelf(cx: &Cx, blaze_dir: &Dir<ReadWrite>, home_root: Option<crate::store::HomeRoot<'_>>, ctx: &mut AuxSweepCtx) {
     use bstd::fs::EntryKind;
     if ctx.exhausted() {
         return;
@@ -1758,19 +1750,24 @@ fn sweep_bin_shelf(cx: &Cx, blaze_dir: &Dir<ReadWrite>, home_abs: Option<&str>, 
     let Ok(bins_root) = Path::new(BINS_DIR) else {
         return;
     };
-    let Ok(Some(entries)) = blaze_dir.entries(cx, &bins_root) else {
-        return;
+    let entries = match blaze_dir.entries(cx, &bins_root) {
+        Ok(Some(entries)) => entries,
+        Ok(None) => return,
+        Err(_) => {
+            ctx.summary.unread_one();
+            return;
+        }
     };
     let limit = entries.len().min(AUX_SWEEP_MOST.min(ctx.limits.max_visits));
-    if !cx.is_simulated()
-        && let Some(home_str) = home_abs
-    {
-        let retained = match crate::bin_shelf::list_retained_hashes(
-            std::path::Path::new(home_str),
-            crate::bin_shelf::DEFAULT_KEEP_RECENT,
-            cx.frame().arena().alloc(),
-        ) {
-            Ok(list) => list,
+    if !cx.is_simulated() {
+        let Some(home) = home_root else {
+            ctx.summary.unread_one();
+            return;
+        };
+        // Entries above are candidates only. Read the roots under the writer lock
+        // and keep the guard through every budgeted removal.
+        let gc = match crate::bin_shelf::ShelfGc::for_home(home, ctx.dry_run, cx.frame().arena().alloc()) {
+            Ok(gc) => gc,
             Err(_) => {
                 ctx.summary.unread_one();
                 return;
@@ -1787,7 +1784,7 @@ fn sweep_bin_shelf(cx: &Cx, blaze_dir: &Dir<ReadWrite>, home_abs: Option<&str>, 
             if !crate::bin_shelf::is_snapshot_hash_name(name) {
                 continue;
             }
-            if retained.binary_search_by(|h| h.as_str().cmp(name)).is_ok() {
+            if gc.retains(name) {
                 continue;
             }
             let Ok(path) = entries.path(i) else {
@@ -1922,10 +1919,8 @@ impl RunsFolder for RunsOnDisk<'_> {
 
     fn stamp(&self, name: &str) -> Seen<Stamp> {
         use bstd::fs::EntryKind;
-        if let Some(entries) = self.listed.borrow().as_ref()
-            && let Some(i) = entries.find(name)
-        {
-            let look = entries.look(i);
+        let listed = self.listed.borrow();
+        if let Some(look) = listed.as_ref().and_then(|entries| entries.find(name).map(|i| entries.look(i))) {
             match look.kind {
                 EntryKind::File | EntryKind::Dir | EntryKind::Link | EntryKind::Other => {
                     return Seen::Got(Stamp { modified_ns: look.modified_ns, len: look.len });
@@ -2403,7 +2398,7 @@ fn sweep_native_work(cx: &Cx, blaze_dir: &Dir<ReadWrite>, probe: &impl PidProbe,
                         EntryKind::File | EntryKind::Link => {
                             ctx.remove_file(cx, blaze_dir, &item_path, items.len_of(i));
                         }
-                        _ => {}
+                        EntryKind::Gone | EntryKind::Other | EntryKind::Unknown => {}
                     }
                 }
             } else {
@@ -2436,11 +2431,11 @@ fn sweep_native_work(cx: &Cx, blaze_dir: &Dir<ReadWrite>, probe: &impl PidProbe,
                         EntryKind::Dir => {
                             if remove_now {
                                 let _ = ctx.remove_tree(cx, blaze_dir, &item_path);
-                            } else if cap_bytes > 0
-                                && let Some(bytes) = measure_tree_bytes(cx, blaze_dir, &item_path, &mut visit_budget)
-                            {
-                                total_bytes = total_bytes.saturating_add(bytes);
-                                kept.push(AuxEntry { mtime_ns, bytes, is_dir: true, path: item_path });
+                            } else if cap_bytes > 0 {
+                                if let Some(bytes) = measure_tree_bytes(cx, blaze_dir, &item_path, &mut visit_budget) {
+                                    total_bytes = total_bytes.saturating_add(bytes);
+                                    kept.push(AuxEntry { mtime_ns, bytes, is_dir: true, path: item_path });
+                                }
                             }
                         }
                         EntryKind::File | EntryKind::Link => {
@@ -2452,7 +2447,7 @@ fn sweep_native_work(cx: &Cx, blaze_dir: &Dir<ReadWrite>, probe: &impl PidProbe,
                                 kept.push(AuxEntry { mtime_ns, bytes: len, is_dir: false, path: item_path });
                             }
                         }
-                        _ => {}
+                        EntryKind::Gone | EntryKind::Other | EntryKind::Unknown => {}
                     }
                 }
             }
@@ -2513,11 +2508,11 @@ fn sweep_expired_dirs_shared_cap(
                 EntryKind::Dir => {
                     if expired {
                         let _ = ctx.remove_tree(cx, blaze_dir, &path);
-                    } else if cap_bytes > 0
-                        && let Some(bytes) = measure_tree_bytes(cx, blaze_dir, &path, &mut visit_budget)
-                    {
-                        total_bytes = total_bytes.saturating_add(bytes);
-                        kept.push(AuxEntry { mtime_ns, bytes, is_dir: true, path });
+                    } else if cap_bytes > 0 {
+                        if let Some(bytes) = measure_tree_bytes(cx, blaze_dir, &path, &mut visit_budget) {
+                            total_bytes = total_bytes.saturating_add(bytes);
+                            kept.push(AuxEntry { mtime_ns, bytes, is_dir: true, path });
+                        }
                     }
                 }
                 EntryKind::File | EntryKind::Link => {
@@ -2529,7 +2524,7 @@ fn sweep_expired_dirs_shared_cap(
                         kept.push(AuxEntry { mtime_ns, bytes: len, is_dir: false, path });
                     }
                 }
-                _ => {}
+                EntryKind::Gone | EntryKind::Other | EntryKind::Unknown => {}
             }
         }
     }

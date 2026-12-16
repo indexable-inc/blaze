@@ -273,19 +273,14 @@ pub(super) fn scan_format_captures<'a>(lit: &'a str, emit: &mut impl FnMut(&'a s
             while end < bytes.len() && bytes[end] != b'}' {
                 end += 1;
             }
-            if end < bytes.len()
-                && let Some(inner) = lit.get(inner_start..end)
-            {
+            if let Some(inner) = lit.get(inner_start..end).filter(|_| end < bytes.len()) {
                 let (arg_part, spec_part) = match inner.find(':') {
                     Some(colon) => (&inner[..colon], Some(&inner[colon + 1..])),
                     None => (inner, None),
                 };
                 // Format captures spell raw identifiers without their r# prefix.
                 let mut arg_chars = arg_part.chars();
-                if let Some(first) = arg_chars.next()
-                    && is_ident_start_char(first)
-                    && arg_chars.all(is_ident_continue_char)
-                {
+                if arg_chars.next().is_some_and(is_ident_start_char) && arg_chars.all(is_ident_continue_char) {
                     emit(arg_part);
                 }
                 if let Some(spec) = spec_part {
@@ -302,10 +297,10 @@ pub(super) fn scan_format_captures<'a>(lit: &'a str, emit: &mut impl FnMut(&'a s
                                     break;
                                 }
                             }
-                            if matches!(chars.peek(), Some(&(_, '$')))
-                                && let Some(ident) = spec.get(start_idx..stop_idx)
-                            {
-                                emit(ident);
+                            if matches!(chars.peek(), Some(&(_, '$'))) {
+                                if let Some(ident) = spec.get(start_idx..stop_idx) {
+                                    emit(ident);
+                                }
                             }
                         }
                     }
@@ -379,7 +374,7 @@ fn extract_use_aliases<'a>(
             let ident = blaze_scope::task::unraw(word);
             imported(ident);
             if saw_as {
-                if let Some(orig) = prev_ident.take() && word != "_" {
+                if let Some(orig) = prev_ident.take().filter(|_| word != "_") {
                     aliases.push((ident, orig));
                 }
                 saw_as = false;
@@ -626,6 +621,7 @@ pub(super) fn compute_reachable_body_names<'a, 'f>(
     entry_items: &[&str],
     frame: &'f Frame,
 ) -> Option<ReachablePlan<'f>> {
+    use blaze_hash::{HashMap, HashSet};
     use blaze_surface::{Item, ItemIndex, ItemKind};
 
     struct Node<'a> {
@@ -647,10 +643,10 @@ pub(super) fn compute_reachable_body_names<'a, 'f>(
     let total_entries: usize = files.iter().map(|f| f.view.len()).sum();
     let mut nodes: blaze_own::Vec<Node<'a>, &'f Frame> = blaze_own::Vec::with_capacity_in(total_entries, frame);
     let mut by_ident: blaze_own::Vec<(&'a str, usize), &'f Frame> = blaze_own::Vec::with_capacity_in(total_entries, frame);
-    let mut defined_types: blaze_own::BTreeSet<&'a str, &'f Frame> = blaze_own::BTreeSet::new_in(frame);
+    let mut defined_types: HashSet<&'a str, &'f Frame> = HashSet::new_in(frame);
     let mut defined_traits = blaze_own::BTreeSet::new_in(frame);
     let mut imported = blaze_own::BTreeSet::new_in(frame);
-    let mut type_aliases = blaze_own::Vec::new_in(frame);
+    let mut aliases_by_target: HashMap<&'a str, blaze_own::Vec<&'a str, &'f Frame>, &'f Frame> = HashMap::new_in(frame);
     let mut use_aliases: blaze_own::Vec<(&'a str, &'a str), &'f Frame> = blaze_own::Vec::new_in(frame);
     let mut impl_nodes: blaze_own::Vec<usize, &'f Frame> = blaze_own::Vec::with_capacity_in(total_entries, frame);
     let mut mapped_bases: blaze_own::Vec<Name, &'f Frame> = blaze_own::Vec::with_capacity_in(total_entries, frame);
@@ -706,25 +702,23 @@ pub(super) fn compute_reachable_body_names<'a, 'f>(
                         continue;
                     }
                     by_ident.push((unraw, node_id));
-                    match item.kind() {
-                        ItemKind::Struct | ItemKind::Enum | ItemKind::Union => {
-                            defined_types.insert(unraw);
+                    if matches!(item.kind(), ItemKind::Struct | ItemKind::Enum | ItemKind::Union) {
+                        defined_types.insert(unraw);
+                    } else if matches!(item.kind(), ItemKind::Trait | ItemKind::TraitAlias) {
+                        defined_traits.insert(unraw);
+                    } else if item.kind() == ItemKind::TypeAlias
+                        && parent.is_none_or(|p| nodes[p].item.kind() == ItemKind::Module)
+                    {
+                        // Keep every possible target of an ambiguous spelling.
+                        if let Some(full) = item.range.get(file.text) {
+                            scan_idents_in_slice(full, &mut |name| {
+                                if name != unraw {
+                                    aliases_by_target.entry(name)
+                                        .or_insert_with(|| blaze_own::Vec::new_in(frame))
+                                        .push(unraw);
+                                }
+                            });
                         }
-                        ItemKind::Trait | ItemKind::TraitAlias => {
-                            defined_traits.insert(unraw);
-                        }
-                        ItemKind::TypeAlias if parent.is_none_or(|p| nodes[p].item.kind() == ItemKind::Module) => {
-                            // A type alias is not itself a concrete type. Index its
-                            // targets for impls written against the alias.
-                            if let Some(full) = item.range.get(file.text) {
-                                scan_idents_in_slice(full, &mut |name| {
-                                    if name != unraw {
-                                        type_aliases.push((unraw, name));
-                                    }
-                                });
-                            }
-                        }
-                        _ => {}
                     }
                 }
                 ItemKind::Variant => {
@@ -744,7 +738,8 @@ pub(super) fn compute_reachable_body_names<'a, 'f>(
                         });
                     }
                 }
-                _ => {}
+                ItemKind::Module | ItemKind::ExternCrate | ItemKind::Field | ItemKind::ExternBlock
+                | ItemKind::MacroCall | ItemKind::Error | ItemKind::Unhandled => {}
             }
         }
     }
@@ -762,14 +757,28 @@ pub(super) fn compute_reachable_body_names<'a, 'f>(
     by_ident.dedup();
     use_aliases.sort_unstable();
     use_aliases.dedup();
-    type_aliases.sort_unstable();
-    type_aliases.dedup();
+    for &(alias, target) in &use_aliases {
+        aliases_by_target.entry(target).or_insert_with(|| blaze_own::Vec::new_in(frame)).push(alias);
+    }
+
+    // A header can wait for a type event iff it names a concrete local type
+    // or an alias leading to one. Compute this once, even for cyclic renames.
+    let mut pending_types: blaze_own::Vec<&'a str, &'f Frame> = blaze_own::Vec::new_in(frame);
+    pending_types.extend(defined_types.iter().copied());
+    let mut local_types = HashSet::new_in(frame);
+    while let Some(name) = pending_types.pop() {
+        if local_types.insert(name) {
+            if let Some(aliases) = aliases_by_target.get(name) {
+                pending_types.extend_from_slice(aliases.as_slice());
+            }
+        }
+    }
 
     // Index `impl` blocks by header type/trait names (lexing ONLY the tiny impl signature!),
     // resolving trait aliases through `use_aliases` so `use core::ops::Drop as Cleanup; impl Cleanup for Guard`
     // is still classified as an implicit trait.
     let mut impl_infos: blaze_own::Vec<ImplInfo, &'f Frame> = blaze_own::Vec::with_capacity_in(impl_nodes.len(), frame);
-    let mut impls_by_type: blaze_own::Vec<(&'a str, usize), &'f Frame> = blaze_own::Vec::new_in(frame);
+    let mut impls_by_type: HashMap<&'a str, blaze_own::Vec<usize, &'f Frame>, &'f Frame> = HashMap::new_in(frame);
     let mut impls_by_trait: blaze_own::Vec<(&'a str, usize), &'f Frame> = blaze_own::Vec::with_capacity_in(impl_nodes.len(), frame);
     let mut header_types: blaze_own::Vec<&'a str, &'f Frame> = blaze_own::Vec::new_in(frame);
     let mut alias_stack: blaze_own::Vec<&'a str, &'f Frame> = blaze_own::Vec::with_capacity_in(use_aliases.len() + 1, frame);
@@ -803,24 +812,12 @@ pub(super) fn compute_reachable_body_names<'a, 'f>(
         }
         let has_member_macro = (node_id + 1..node.end_node.min(nodes.len()))
             .any(|child| nodes[child].item.kind() == ItemKind::MacroCall && nodes[child].base_body_name.is_some());
-        // Follow renames in the header too: reaching StructA need not mention
-        // AliasA in `impl Trait for AliasA`. Cycles and ambiguous names are possible.
+        // Store only direct edges. Many impls can share the same alias.
         let mut has_local_type = false;
-        alias_seen.clear();
-        alias_stack.extend_from_slice(header_types.as_slice());
-        while let Some(ident) = alias_stack.pop() {
-            if !alias_seen.insert(ident) {
-                continue;
-            }
-            if defined_types.contains(ident) {
+        for &ident in &header_types {
+            if local_types.contains(ident) {
                 has_local_type = true;
-                impls_by_type.push((ident, impl_idx));
-            }
-            for &(_, orig) in range_in_sorted_by_key(use_aliases.as_slice(), ident) {
-                alias_stack.push(orig);
-            }
-            for &(_, orig) in range_in_sorted_by_key(type_aliases.as_slice(), ident) {
-                alias_stack.push(orig);
+                impls_by_type.entry(ident).or_insert_with(|| blaze_own::Vec::new_in(frame)).push(impl_idx);
             }
         }
         impl_infos.push(ImplInfo {
@@ -830,14 +827,14 @@ pub(super) fn compute_reachable_body_names<'a, 'f>(
         });
     }
 
-    impls_by_type.sort_unstable();
-    impls_by_type.dedup();
     impls_by_trait.sort_unstable();
     impls_by_trait.dedup();
 
     // Step B: Seed Wave 0 (entry points + linker/runtime soundness roots).
     let mut visited_nodes = blaze_own::Vec::from_elem_in(false, nodes.len(), frame);
     let mut visited_idents: blaze_own::BTreeSet<&'a str, &'f Frame> = blaze_own::BTreeSet::new_in(frame);
+    // Now the local closure doubles as the set of type events still to fire.
+    let mut unreached_types = local_types;
     let mut frontier: blaze_own::Vec<usize, &'f Frame> = blaze_own::Vec::with_capacity_in(nodes.len(), frame);
     let mut next_frontier: blaze_own::Vec<usize, &'f Frame> = blaze_own::Vec::with_capacity_in(nodes.len(), frame);
     let mut pending_idents: blaze_own::Vec<&'a str, &'f Frame> = blaze_own::Vec::new_in(frame);
@@ -938,9 +935,9 @@ pub(super) fn compute_reachable_body_names<'a, 'f>(
             let node = &nodes[node_id];
             let file = &files[node.file_idx];
 
-            if let Some(parent_id) = node.parent
-                && matches!(nodes[parent_id].item.kind(), ItemKind::Impl | ItemKind::Trait)
-            {
+            if let Some(parent_id) = node.parent.filter(|&id| {
+                matches!(nodes[id].item.kind(), ItemKind::Impl | ItemKind::Trait)
+            }) {
                 seed_node(parent_id, visited_nodes.as_mut_slice(), &mut next_frontier);
             }
 
@@ -969,7 +966,8 @@ pub(super) fn compute_reachable_body_names<'a, 'f>(
                         scan_idents_in_slice(full, &mut |ident| pending_idents.push(ident));
                     }
                 }
-                _ => {}
+                ItemKind::Module | ItemKind::Use | ItemKind::ExternCrate | ItemKind::Variant
+                | ItemKind::Field | ItemKind::ExternBlock | ItemKind::Error | ItemKind::Unhandled => {}
             }
         }
 
@@ -993,7 +991,23 @@ pub(super) fn compute_reachable_body_names<'a, 'f>(
                         activate_impl(info, visited_nodes.as_mut_slice(), &mut next_frontier);
                     }
                 }
-                for &(_, idx) in range_in_sorted_by_key(impls_by_type.as_slice(), ident) {
+                if defined_types.contains(ident) {
+                    pending_types.push(ident);
+                }
+            }
+        }
+
+        // Reverse aliases unlock impls only. Treating them as lexical uses
+        // would also pull in unrelated functions and traits of the same name.
+        while let Some(name) = pending_types.pop() {
+            if !unreached_types.remove(name) {
+                continue;
+            }
+            if let Some(aliases) = aliases_by_target.get(name) {
+                pending_types.extend_from_slice(aliases.as_slice());
+            }
+            if let Some(indices) = impls_by_type.get(name) {
+                for &idx in indices {
                     let info = &mut impl_infos[idx];
                     if !info.type_ready {
                         info.type_ready = true;

@@ -40,7 +40,7 @@ use blaze_own::{Alloc, Arc as OwnArc, Bump, Erased, Heap, SharedAlloc, Vec as Ow
 use blaze_scope::crate_env::{BinNames, CrateEnv, EnvFacts, SeenRoot};
 use blaze_scope::crate_scope::{EXPORTS_DOMAIN, Kept, resolve_crate_verified_with};
 use blaze_scope::expansion_records::{
-    DIRECTORY_FORM, DIRECTORY_ROW, Directory, ExpansionRecord, compress_chunk, key_of,
+    DIRECTORY_FORM, DIRECTORY_ROW, Directory, ExpansionRecord, compress_chunk, key_of, record_key,
 };
 use blaze_scope::graph::{CrateId, Sysroot};
 use blaze_scope::items_record::{self, VerifiedItems};
@@ -90,8 +90,7 @@ const EXPANSIONS_V2_ROW: usize = 48;
 
 /// Binary magic for pre-compressed `Stage::Names` expansion records (`stage_names_exp.bin`),
 /// eliminating zstd re-compression on cold checks when reusing disk-cached sysroot crates.
-const STAGE_NAMES_EXP_MAGIC: [u8; 8] = *b"BZNEXP3N";
-const STAGE_NAMES_EXP_DOMAIN_TAG: &str = "blaze-cli stage names exp domain 1";
+const STAGE_NAMES_EXP_MAGIC: [u8; 8] = *b"BZNEXP4N";
 const STAGE_NAMES_EXP_HEADER: usize = 84;
 const STAGE_NAMES_EXP_FILE: &str = "stage_names_exp.bin";
 
@@ -169,7 +168,7 @@ fn bounded_deadline(cx: &Cx, clock: &WaitClock<'_>, limit: Duration) -> Deadline
     let cap = Deadline::after(WaitClockTrait::now(clock), limit);
     match cx.deadline().finite() {
         Some(cx_dl) if cx_dl.get() < cap.get() => cx_dl,
-        _ => cap,
+        Some(_) | None => cap,
     }
 }
 
@@ -349,9 +348,8 @@ fn encode_expansions_v2_to_stage_names(
     for &(dedup_key, i) in by_key.iter() {
         let ci = calls.get(i)?;
         if let Some((_, first, uid)) = last.filter(|(held, _, _)| *held == dedup_key) {
-            if let Some(a) = calls.get(first)
-                && (a.text != ci.text || a.column != ci.column)
-            {
+            let a = calls.get(first)?;
+            if a.text != ci.text || a.column != ci.column {
                 return None;
             }
             if let Some(slot) = call_to_unique.get_mut(i) {
@@ -410,7 +408,7 @@ fn encode_expansions_v2_to_stage_names(
         for job in jobs {
             match job.join(cx) {
                 Ok(Some(part)) => flat.extend(part),
-                _ => ok = false,
+                Ok(None) | Err(_) => ok = false,
             }
         }
         if scope.join(cx).is_err() || !ok {
@@ -488,19 +486,38 @@ fn encode_expansions_v2_to_stage_names(
     drop(flat);
 
     let dir = Directory::open(dir_bytes.as_slice()).ok()?;
-    let calls_u32 = u32::try_from(dir.len()).ok()?;
-    let mut expansions_hash = blaze_ids::Hasher::new(expansions_out_domain);
-    expansions_hash.update(&u64::from(calls_u32).to_le_bytes());
-    for i in 0..dir.len() {
-        let entry = dir.entry_at(i).ok()?;
-        expansions_hash.id(&entry.call.0).id(&entry.record);
-    }
-    let expansions_out = expansions_hash.finish();
-    let extras = crate::work::Extras { records, calls: calls_u32, released: None };
+    let expansions_out = stage_names_exp_digest(dir, expansions_out_domain, |_| Some(()))?;
+    let extras = crate::work::Extras { records, calls: call_count, released: None };
     Some((dir_bytes, extras, expansions_out))
 }
 
-/// Encodes `(dir_bytes, extras, expansions_out)` into the compact flat `BZNEXP3N` blob persisted
+/// Match names::encode_expansions_section. Check each referenced key in the same directory walk.
+fn stage_names_exp_digest(
+    dir: Directory<'_>,
+    domain: &'static str,
+    mut visit: impl FnMut(ContentId) -> Option<()>,
+) -> Option<ContentId> {
+    let calls = u32::try_from(dir.len()).ok()?;
+    let mut hash = blaze_ids::Hasher::new(domain);
+    hash.update(&u64::from(calls).to_le_bytes());
+    for i in 0..dir.len() {
+        let entry = dir.entry_at(i).ok()?;
+        visit(entry.record)?;
+        hash.id(&entry.call.0).id(&entry.record);
+    }
+    Some(hash.finish())
+}
+
+/// Bind the entire directory to the requested domain. The Stage::Names output identity
+/// covers only call and record keys, so lengths, offsets and call data need this separate check.
+fn stage_names_directory_digest(domain: &str, directory: &[u8]) -> ContentId {
+    blaze_ids::Hasher::new("blaze-cli stage names exp directory 1")
+        .part(domain.as_bytes())
+        .part(directory)
+        .finish()
+}
+
+/// Encodes `(dir_bytes, extras, expansions_out)` into the compact flat `BZNEXP4N` blob persisted
 /// as `stage_names_exp.bin` alongside `expansions.bin` (Rule 21: domain-tagged).
 fn encode_stage_names_exp_blob(
     dir_bytes: &[u8],
@@ -515,10 +532,10 @@ fn encode_stage_names_exp_blob(
         let _ = u32::try_from(bytes.len()).ok()?;
         total = total.checked_add(36)?.checked_add(bytes.len())?;
     }
-    let domain_digest = ContentId::of(STAGE_NAMES_EXP_DOMAIN_TAG, expansions_out_domain.as_bytes());
+    let directory_digest = stage_names_directory_digest(expansions_out_domain, dir_bytes);
     let mut out: OwnVec<u8, Global> = OwnVec::with_capacity_in(total, Global);
     out.extend_from_slice(&STAGE_NAMES_EXP_MAGIC);
-    out.extend_from_slice(&domain_digest.0);
+    out.extend_from_slice(&directory_digest.0);
     out.extend_from_slice(&expansions_out.0);
     out.extend_from_slice(&extras.calls.to_le_bytes());
     out.extend_from_slice(&dir_len.to_le_bytes());
@@ -533,17 +550,12 @@ fn encode_stage_names_exp_blob(
     Some(out)
 }
 
-/// Decodes a verified `BZNEXP3N` blob back into `(dir_bytes, Extras, expansions_out)` in O(bytes)
-/// with zero zstd re-compression, rejecting domain mismatches cleanly (Rule 21).
+/// Verify the stored bytes and exact directory coverage before constructing CAS extras.
 fn decode_stage_names_exp_blob(
     bytes: &[u8],
     expansions_out_domain: &'static str,
 ) -> Option<(OwnVec<u8, Global>, crate::work::Extras, ContentId)> {
     if bytes.len() < STAGE_NAMES_EXP_HEADER || bytes.get(..8) != Some(STAGE_NAMES_EXP_MAGIC.as_slice()) {
-        return None;
-    }
-    let want_domain = ContentId::of(STAGE_NAMES_EXP_DOMAIN_TAG, expansions_out_domain.as_bytes());
-    if bytes.get(8..40) != Some(want_domain.0.as_slice()) {
         return None;
     }
     let mut out_id = [0u8; 32];
@@ -554,30 +566,61 @@ fn decode_stage_names_exp_blob(
     let rec_count = usize::try_from(u32::from_le_bytes([bytes[80], bytes[81], bytes[82], bytes[83]])).ok()?;
     let dir_end = STAGE_NAMES_EXP_HEADER.checked_add(dir_len)?;
     let dir_slice = bytes.get(STAGE_NAMES_EXP_HEADER..dir_end)?;
-    let _ = Directory::open(dir_slice).ok()?;
+    if rec_count > bytes.len().checked_sub(dir_end)? / 36 {
+        return None;
+    }
     let mut dir_bytes: OwnVec<u8, Global> = OwnVec::with_capacity_in(dir_len, Global);
     dir_bytes.extend_from_slice(dir_slice);
+    let directory_digest = stage_names_directory_digest(expansions_out_domain, dir_bytes.as_slice());
+    if bytes.get(8..40)? != directory_digest.0.as_slice() {
+        return None;
+    }
+    let dir = Directory::open(dir_bytes.as_slice()).ok()?;
+    if calls != u32::try_from(dir.len()).ok()?
+        || rec_count != usize::try_from(dir.records()).ok()?
+        || rec_count > dir.len()
+    {
+        return None;
+    }
 
     let mut cursor = dir_end;
     let mut records: OwnVec<(ContentId, OwnVec<u8, Global>), Global> = OwnVec::with_capacity_in(rec_count, Global);
     for _ in 0..rec_count {
-        let mut key_bytes = [0u8; 32];
-        key_bytes.copy_from_slice(bytes.get(cursor..cursor + 32)?);
-        let len_slice = bytes.get(cursor + 32..cursor + 36)?;
-        let len = usize::try_from(u32::from_le_bytes([len_slice[0], len_slice[1], len_slice[2], len_slice[3]])).ok()?;
         let data_start = cursor.checked_add(36)?;
+        let header = bytes.get(cursor..data_start)?;
+        let len = usize::try_from(u32::from_le_bytes(header.get(32..)?.try_into().ok()?)).ok()?;
         let data_end = data_start.checked_add(len)?;
         let data = bytes.get(data_start..data_end)?;
         let mut rec: OwnVec<u8, Global> = OwnVec::with_capacity_in(len, Global);
         rec.extend_from_slice(data);
-        records.push((ContentId(key_bytes), rec));
+        let key = record_key(rec.as_slice());
+        if header.get(..32)? != key.0.as_slice() {
+            return None;
+        }
+        if let Some((previous, _)) = records.as_slice().last() {
+            if *previous >= key {
+                return None;
+            }
+        }
+        records.push((key, rec));
         cursor = data_end;
     }
     if cursor != bytes.len() {
         return None;
     }
+    // Several calls can share one record. Every call must resolve and every record must be used.
+    let mut seen = OwnVec::with_capacity_in(rec_count, Global);
+    seen.resize(rec_count, false);
+    let digest = stage_names_exp_digest(dir, expansions_out_domain, |key| {
+        let pos = records.as_slice().binary_search_by_key(&key, |(k, _)| *k).ok()?;
+        *seen.get_mut(pos)? = true;
+        Some(())
+    })?;
+    if digest != expansions_out || seen.iter().any(|used| !*used) {
+        return None;
+    }
     let extras = crate::work::Extras { records, calls, released: None };
-    Some((dir_bytes, extras, expansions_out))
+    Some((dir_bytes, extras, digest))
 }
 
 /// Atomically writes `stage_names_exp.bin` inside an already-published `<sysroot_dir>/<key_hex>/`.
@@ -591,16 +634,19 @@ fn persist_stage_names_exp_to_disk(sysroot_dir: &Path, key: CrateItemKey, blob: 
         return;
     }
     let dest = final_dir.join(STAGE_NAMES_EXP_FILE);
-    if dest.is_file() {
-        return;
-    }
-    let seq = next_sysroot_stage_seq();
-    let tmp = final_dir.join(std::format!(".{STAGE_NAMES_EXP_FILE}.{}.{seq}.tmp", std::process::id()));
-    if std::fs::write(&tmp, blob).is_ok() {
-        if std::fs::rename(&tmp, &dest).is_err() {
-            let _ = std::fs::remove_file(&tmp);
+    // Replace a rejected sidecar without modifying any reader's existing mapping.
+    let (tmp, mut file) = loop {
+        let seq = next_sysroot_stage_seq();
+        let tmp = final_dir.join(std::format!(".{STAGE_NAMES_EXP_FILE}.{}.{seq}.tmp", std::process::id()));
+        match std::fs::File::create_new(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return,
         }
-    } else {
+    };
+    let written = std::io::Write::write_all(&mut file, blob);
+    drop(file);
+    if written.and_then(|()| std::fs::rename(&tmp, &dest)).is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
 }
@@ -914,9 +960,7 @@ pub(crate) struct HostSysrootLease(Arc<HostSysrootBridge>);
 /// Acquires or creates the active command's [`HostSysrootLease`].
 pub(crate) fn acquire_command_lease() -> HostSysrootLease {
     let mut guard = ACTIVE_HOST_SYSROOT.lock();
-    if let Some(weak) = guard.as_ref()
-        && let Some(existing) = weak.upgrade()
-    {
+    if let Some(existing) = guard.as_ref().and_then(|weak| weak.upgrade()) {
         return HostSysrootLease(existing);
     }
     let created = Arc::new(HostSysrootBridge::new());
@@ -1113,9 +1157,7 @@ fn bridge_claim_or_wait(
     require_registered: bool,
 ) -> CrateClaim {
     let Some(bridge) = active_bridge() else {
-        if let Some(dir) = disk_dir_override
-            && let Some(on_disk) = load_sysroot_crate_from_disk(dir, key)
-        {
+        if let Some(on_disk) = disk_dir_override.and_then(|dir| load_sysroot_crate_from_disk(dir, key)) {
             return CrateClaim::Ready(on_disk);
         }
         return CrateClaim::Bypass;
@@ -1136,23 +1178,23 @@ fn build_stage_names_resolution_from_shared(
         return None;
     }
     let _span = cx.span("crate scope: reuse resolved host sysroot crate");
-    let (dir_bytes, extras, expansions_out) = if let Some(cached_blob) = entry.stage_names_exp.as_ref()
-        && let Some(decoded) = decode_stage_names_exp_blob(cached_blob.bytes(), expansions_out_domain)
-    {
+    let cached = entry.stage_names_exp.as_ref()
+        .and_then(|blob| decode_stage_names_exp_blob(blob.bytes(), expansions_out_domain));
+    let (dir_bytes, extras, expansions_out) = if let Some(decoded) = cached {
         decoded
     } else {
         let v2 = entry.expansions_v2()?;
         let (dir_bytes, extras, expansions_out) =
             encode_expansions_v2_to_stage_names(cx, job.workers, v2, expansions_out_domain)?;
-        if let Some(dir) = bridge_sysroot_dir()
-            && let Some(blob) = encode_stage_names_exp_blob(
+        if let Some(dir) = bridge_sysroot_dir() {
+            if let Some(blob) = encode_stage_names_exp_blob(
                 dir_bytes.as_slice(),
                 &extras,
                 expansions_out,
                 expansions_out_domain,
-            )
-        {
-            persist_stage_names_exp_to_disk(&dir, entry.key, blob.as_slice());
+            ) {
+                persist_stage_names_exp_to_disk(&dir, entry.key, blob.as_slice());
+            }
         }
         (dir_bytes, extras, expansions_out)
     };
@@ -1344,14 +1386,7 @@ pub(crate) fn publish_from_stage_names(
     extras_copied.sort_unstable_by_key(|(k, _)| *k);
 
     let stage_names_exp = Directory::open(secs.expansions).ok().and_then(|d| {
-        let calls_u32 = u32::try_from(d.len()).ok()?;
-        let mut h = blaze_ids::Hasher::new(expansions_out_domain);
-        h.update(&u64::from(calls_u32).to_le_bytes());
-        for i in 0..d.len() {
-            let e = d.entry_at(i).ok()?;
-            h.id(&e.call.0).id(&e.record);
-        }
-        let expansions_out = h.finish();
+        let expansions_out = stage_names_exp_digest(d, expansions_out_domain, |_| Some(()))?;
         let blob = encode_stage_names_exp_blob(secs.expansions, extras_src, expansions_out, expansions_out_domain)?;
         Some(Mapping::copy(blob.as_slice()))
     });
@@ -1380,11 +1415,11 @@ pub(crate) fn publish_from_stage_names(
     }
     // Persist the freshly resolved sysroot crate (and its pre-compressed `stage_names_exp.bin`)
     // to `<store>/native-sysroot-v1/<dir>/` so future cold checks hit disk at `t = 0.0 s`.
-    if let Some(sysroot_dir) = disk_dir
-        && let Ok(meta_frame) = Frame::with_reserve(256 << 10, Tag::Other)
-    {
-        let meta_erased = Erased::new(&meta_frame);
-        let _ = publish_sysroot_crate_to_disk(&sysroot_dir, &entry, meta_erased.handle());
+    if let Some(sysroot_dir) = disk_dir {
+        if let Ok(meta_frame) = Frame::with_reserve(256 << 10, Tag::Other) {
+            let meta_erased = Erased::new(&meta_frame);
+            let _ = publish_sysroot_crate_to_disk(&sysroot_dir, &entry, meta_erased.handle());
+        }
     }
 }
 
@@ -1653,8 +1688,14 @@ fn publish_sysroot_crate_to_disk(
     let key_hex = core::str::from_utf8(&key_hex_buf).unwrap_or("");
     let final_dir = sysroot_dir.join(key_hex);
     if final_dir.join("expansions.bin").is_file() {
-        if let Some(ref blob) = entry.stage_names_exp {
-            persist_stage_names_exp_to_disk(sysroot_dir, entry.key, blob.bytes());
+        // Only populate a missing sidecar here; never overwrite an existing snapshot's sidecar
+        // with bytes from a separate fresh Names resolution.
+        if !final_dir.join(STAGE_NAMES_EXP_FILE).exists() {
+            if let SharedExpansions::LazyFromNames { .. } = &entry.expansions {
+                if let Some(ref blob) = entry.stage_names_exp {
+                    persist_stage_names_exp_to_disk(sysroot_dir, entry.key, blob.bytes());
+                }
+            }
         }
         return Ok(());
     }
@@ -2284,7 +2325,7 @@ fn resolve_missing_sysroot_crates<'tc>(
         let mut seen_deps: std::vec::Vec<usize> = c.deps.iter().map(|&(_, d)| d).collect();
         let given = crate::names::sysroot_given(true, at, all_sysroot, c.deps);
         for (id, give) in all_sysroot.into_iter().zip(given) {
-            if give && let Some(id) = id {
+            if let Some(id) = id.filter(|_| give) {
                 seen_deps.push(id);
             }
         }
@@ -2945,11 +2986,11 @@ mod tests {
             encode_expansions_v2_to_stage_names(&cx, workers, v2.as_slice(), domain)
                 .expect("encode stage names exp");
         let blob = encode_stage_names_exp_blob(dir_bytes.as_slice(), &extras, exp_out, domain)
-            .expect("encode BZNEXP3N blob");
+            .expect("encode BZNEXP4N blob");
 
-        // Verify BZNEXP3N round-trip and domain rejection (Rule 21).
+        // Verify BZNEXP4N round-trip and domain rejection (Rule 21).
         let (dec_dir, dec_extras, dec_out) =
-            decode_stage_names_exp_blob(blob.as_slice(), domain).expect("decode BZNEXP3N");
+            decode_stage_names_exp_blob(blob.as_slice(), domain).expect("decode BZNEXP4N");
         assert_eq!(dec_dir.as_slice(), dir_bytes.as_slice());
         assert_eq!(dec_extras.calls, extras.calls);
         assert_eq!(dec_extras.records.len(), extras.records.len());
@@ -2958,6 +2999,21 @@ mod tests {
             decode_stage_names_exp_blob(blob.as_slice(), "wrong domain").is_none(),
             "mismatched expansions_out_domain must miss cleanly"
         );
+        // This single-call directory has a 16-byte header and one 32-byte record key.
+        let key_start = super::STAGE_NAMES_EXP_HEADER + 16;
+        let text_len = key_start + 32 + 32 + 4;
+        let record_start = super::STAGE_NAMES_EXP_HEADER + dir_bytes.len();
+        let mut damaged = blob.as_slice().to_vec();
+        for at in [
+            8, 40, 72, key_start, text_len, text_len + 4, text_len + 8, text_len + 12,
+            record_start, blob.len() - 1,
+        ] {
+            damaged[at] ^= 1;
+            assert!(decode_stage_names_exp_blob(&damaged, domain).is_none(), "byte {at}");
+            damaged[at] ^= 1;
+        }
+        damaged[80..84].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(decode_stage_names_exp_blob(&damaged, domain).is_none());
 
         // Publish minimal valid headers to a temp sysroot_dir and confirm a fresh bridge hits
         // disk at t = 0.0 s without `resolve_or_load_host_sysroot` ever running.
@@ -2988,10 +3044,16 @@ mod tests {
 
         let key_hex_buf = super::hex_bytes_buf(&core_key.0.0);
         let key_hex = core::str::from_utf8(&key_hex_buf).expect("hex");
-        assert!(
-            sysroot_dir.join(key_hex).join(super::STAGE_NAMES_EXP_FILE).is_file(),
-            "stage_names_exp.bin must be persisted atomically beside expansions.bin"
-        );
+        let sidecar = sysroot_dir.join(key_hex).join(super::STAGE_NAMES_EXP_FILE);
+        assert_eq!(std::fs::read(&sidecar).expect("published sidecar").as_slice(), blob.as_slice());
+        std::fs::write(&sidecar, &damaged).expect("corrupt sidecar");
+        super::persist_stage_names_exp_to_disk(&sysroot_dir, core_key, blob.as_slice());
+        let stale = SharedSysrootCrate {
+            stage_names_exp: Some(Mapping::copy(&damaged)),
+            ..dummy
+        };
+        publish_sysroot_crate_to_disk(&sysroot_dir, &stale, alloc).expect("reuse old mapping");
+        assert_eq!(std::fs::read(&sidecar).expect("repaired sidecar").as_slice(), blob.as_slice());
 
         // Fresh bridge with `sysroot_dir` configured, invalid headers rejected -> claims Leader (never corrupts).
         let bridge = Arc::new(HostSysrootBridge::new());

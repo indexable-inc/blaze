@@ -53,7 +53,7 @@ use core::fmt;
 use core::marker::PhantomData;
 
 use blaze_cas::Key as CasKey;
-use blaze_cas::plain::{IndexedRootUnion, Lent, LentError, ROOT_LIFE_NS, Sliced, beside_key};
+use blaze_cas::plain::{INDEX_KEYS_MOST, IndexedRootUnion, Lent, LentError, ROOT_LIFE_NS, Sliced, beside_key};
 use blaze_keyed::kind::{ReservedTag, Tag, TagReach, reach_of};
 use blaze_core::Driver;
 use blaze_hash::cap::Set;
@@ -289,7 +289,6 @@ pub(crate) fn keep_program<D: Driver>(lent: &Lent<D, StoreAlloc>, today: &start_
 /// Pins a `RunIds` delta anchor (`ptr`, `anchor`, `table` manifest) plus the manifest's
 /// `beside_key(table)` shard index (when present) under `rida.<ptr>` for [`ROOT_LIFE_NS`], so
 /// reused `BZRC` radix shards survive `Liveness::Reached` GC sweeps across checkouts and edits.
-#[cfg_attr(not(test), allow(dead_code, reason = "wired from engine_start.rs save_last_body_ids_if_moved by Coordinator"))]
 pub(crate) fn keep_run_ids_anchor<D: Driver>(
     lent: &Lent<D, StoreAlloc>,
     ptr: CasKey,
@@ -410,8 +409,7 @@ pub(crate) fn keep_warm_boot_image_with_placed<D: Driver>(
 /// record of its class (decided 2026-11-17).
 pub(crate) const TOOLCHAIN_LIFE_NS: u64 = 2 * ROOT_LIFE_NS;
 
-/// The most index records a toolchain root names before they are folded into one: each command
-/// that makes toolchain code adds one, so the root stays one record of at most this many keys.
+/// Above this many indexes, compact the partial indexes and retain full ones intact.
 pub(crate) const TOOLCHAIN_INDEXES_FOLD: usize = 64;
 
 /// One decoder for the root and its indexes. Missing records are distinct
@@ -511,7 +509,7 @@ pub(crate) fn register_toolchain_targets<D: Driver>(lent: &Lent<D, StoreAlloc>) 
             targets.extend(missing.0.iter().map(|&raw| CasKey(blaze_ids::ContentId(raw))));
             targets.sort_unstable();
             let mut added = std::vec::Vec::new_in(*lent.alloc());
-            for chunk in targets.chunks(blaze_cas::plain::INDEX_KEYS_MOST) {
+            for chunk in targets.chunks(INDEX_KEYS_MOST) {
                 let idx = lent.index(chunk).map_err(store)?;
                 indexes.push(idx);
                 added.push(idx);
@@ -528,8 +526,8 @@ pub(crate) fn register_toolchain_targets<D: Driver>(lent: &Lent<D, StoreAlloc>) 
 /// The toolchain's code kept for every later command on `toolchain`, whichever program or
 /// project: the root `tool.<id>` ([`RootName::toolchain`]) names the index records it named
 /// before (an expired root names nothing: its records are gone or going) and, when this
-/// command made toolchain code (`made`, the code store's toolchain-class writes), one more
-/// index of those keys; past [`TOOLCHAIN_INDEXES_FOLD`] indexes they are folded into one.
+/// command made toolchain code (`made`, the code store's toolchain-class writes), bounded
+/// indexes of those keys. Past [`TOOLCHAIN_INDEXES_FOLD`] indexes, repack partial indexes.
 /// Set again for [`TOOLCHAIN_LIFE_NS`] by every command that calls it (every `blaze run`: a run
 /// reaches the toolchain's getter and ender at the least): equal bytes within a day of
 /// the last renewal write nothing (blaze-cas `set_root`). Answers `None` when there is nothing
@@ -555,6 +553,16 @@ pub(crate) fn keep_toolchain<D: Driver>(lent: &Lent<D, StoreAlloc>, toolchain: T
         let held = toolchain_keys(lent, root, key, TagReach::Indexes)?.ok_or_else(|| missing_record(key))?;
         indexes.extend(held.iter().map(|&raw| CasKey(blaze_ids::ContentId(raw))));
     }
+    // Partition only after deduplication so repeated keys cannot spill into another index.
+    let append_indexes = |keys: &mut std::vec::Vec<CasKey, StoreAlloc>,
+                          out: &mut blaze_own::Vec<CasKey, StoreAlloc>| -> Result<(), RootError> {
+        keys.sort_unstable();
+        keys.dedup();
+        for chunk in keys.chunks(INDEX_KEYS_MOST) {
+            out.push(lent.index(chunk).map_err(store)?);
+        }
+        Ok(())
+    };
     let mut added = blaze_own::Vec::with_capacity_in(usize::from(!made.is_empty()).saturating_add(beside.len()), *lent.alloc());
     if !made.is_empty() {
         // A caller may have written only a new pointer to previously committed code.
@@ -566,38 +574,37 @@ pub(crate) fn keep_toolchain<D: Driver>(lent: &Lent<D, StoreAlloc>, toolchain: T
                 keys.push(target);
             }
         }
-        let idx = lent.index(&keys).map_err(store)?;
-        indexes.push(idx);
-        added.push(idx);
+        append_indexes(&mut keys, &mut added)?;
     }
-    indexes.extend_from_slice(beside);
     added.extend_from_slice(beside);
+    indexes.extend_from_slice(&added);
     // An equal index made again (the same keys, the same key) is one index (rule 25).
     indexes.sort_unstable();
     indexes.dedup();
-    added.sort_unstable();
-    added.dedup();
     if indexes.is_empty() {
         return Ok(None);
     }
-    if indexes.len() > TOOLCHAIN_INDEXES_FOLD {
-        // One index of every key the indexes hold: its cap is the store's refusal.
-        let mut keys: std::vec::Vec<CasKey, StoreAlloc> = std::vec::Vec::new_in(*lent.alloc());
-        for index in &indexes {
-            let held = toolchain_keys(lent, root, *index, TagReach::IndexKeys)?.ok_or_else(|| missing_record(*index))?;
-            keys.extend(held.iter().map(|&raw| CasKey(blaze_ids::ContentId(raw))));
-        }
-        let folded = lent.index(&keys).map_err(store)?;
-        indexes.clear();
-        indexes.push(folded);
-        // If another process updated `tool.<id>` concurrently before our commit flips,
-        // `root_through_union` unions the concurrent root's indexes with `folded` (which already
-        // covers every key we observed + added), so neither process loses any key.
+    let fold = indexes.len() > TOOLCHAIN_INDEXES_FOLD;
+    if fold {
+        // A concurrent commit merges only `added` into its refreshed root. Carry the
+        // complete replacement there, including full indexes supplied by this command.
         added.clear();
-        added.push(folded);
+        let mut keys: std::vec::Vec<CasKey, StoreAlloc> = std::vec::Vec::new_in(*lent.alloc());
+        for &index in &indexes {
+            let held = toolchain_keys(lent, root, index, TagReach::IndexKeys)?.ok_or_else(|| missing_record(index))?;
+            if held.len() >= INDEX_KEYS_MOST {
+                added.push(index);
+            } else {
+                keys.extend(held.iter().map(|&raw| CasKey(blaze_ids::ContentId(raw))));
+            }
+        }
+        append_indexes(&mut keys, &mut added)?;
     }
+    added.sort_unstable();
+    added.dedup();
+    let candidate = if fold { added.as_slice() } else { indexes.as_slice() };
     let at = lent
-        .root_through_union(root.as_str(), IndexedRootUnion { indexes: &indexes, added: &added, expected_base }, TOOLCHAIN_LIFE_NS)
+        .root_through_union(root.as_str(), IndexedRootUnion { indexes: candidate, added: &added, expected_base }, TOOLCHAIN_LIFE_NS)
         .map_err(store)?;
     Ok(Some(Rooted::new(at)))
 }
@@ -655,7 +662,7 @@ impl CleanupLine {
         let named = lent.named();
         let (swept_bytes, slices) = match slice {
             Some(slice) if slice.segments > 0 && !slice.aborted => (slice.bytes_in.saturating_sub(slice.bytes_out), 1),
-            _ => (0, 0),
+            Some(_) | None => (0, 0),
         };
         CleanupLine {
             roots: named.roots,

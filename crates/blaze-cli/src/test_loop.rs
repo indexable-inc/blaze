@@ -320,9 +320,21 @@ struct Change {
     asks: Option<(usize, usize)>,
 }
 
+impl Change {
+    fn unsettle(suite: SuiteId, row: head::RowRef) -> Option<Self> {
+        let kept = row.kept;
+        let last = head::unsettle(kept.last);
+        (last != kept.last).then_some(Self {
+            suite, test: kept.test, last: Some(last), micros: kept.micros, asks: None,
+        })
+    }
+}
+
 /// The suite being run.
 struct Current<'a, 'r> {
     suite: SuiteId,
+    /// Reports before this offset belong to earlier plans.
+    first_entry: usize,
     /// A live request shares one pool across all suites. Its flat dispatch rows
     /// retain their actual suite for filing results and writing suite heads.
     owners: Option<&'r [SuiteId]>,
@@ -368,6 +380,11 @@ impl<'r> Current<'_, 'r> {
     fn head_row(&self, test: TestId) -> Result<Option<head::RowRef>, LoopError> {
         let suite = self.owner(test)?;
         Ok(self.head_of(suite).row(test))
+    }
+
+    fn unsettle(&self, test: TestId) -> Result<Option<Change>, LoopError> {
+        let owner = self.owner(test)?;
+        Ok(self.head_of(owner).row(test).and_then(|row| Change::unsettle(owner, row)))
     }
 
     /// The run's asks and reads, kept for the new head.
@@ -588,6 +605,7 @@ impl<'a, 'r> TestLoop<'a, 'r> {
         }
         self.filtered = filtered;
         self.current = Some(Current {
+            first_entry: self.entries.len(),
             suite: pool, owners: Some(owners), suite_heads: Some(suite_heads), asked, by_id,
             plan: Plan::new(config, self.alloc)?, head: Head::EMPTY, postings,
             changes: with alloc = self.alloc { Scratch::new() },
@@ -721,6 +739,7 @@ impl<'a, 'r> TestLoop<'a, 'r> {
         let has_head = !head.is_empty();
         self.current = Some(Current {
             suite,
+            first_entry: self.entries.len(),
             owners: None,
             suite_heads: None,
             asked,
@@ -827,16 +846,8 @@ impl<'a, 'r> TestLoop<'a, 'r> {
                     current.suite
                 };
                 let mut invalidate = |row: head::RowRef| {
-                    if matches!(row.kept.last, Last::Passed { .. }) {
-                        with alloc = alloc {
-                            current.changes.push(Change {
-                                suite: owner,
-                                test: row.kept.test,
-                                last: Some(head::unsettle(row.kept.last)),
-                                micros: row.kept.micros,
-                                asks: None,
-                            });
-                        }
+                    if let Some(change) = Change::unsettle(owner, row) {
+                        with alloc = alloc { current.changes.push(change); }
                     }
                 };
                 if unasked.len() < head.len() {
@@ -932,11 +943,8 @@ impl<'a, 'r> TestLoop<'a, 'r> {
             }
             plan::Effect::Kill { test } => with alloc = self.alloc { out.push(Effect::Kill { suite, test }); },
             plan::Effect::Unsettle { test } => {
-                if let Some(row) = current.head_row(test)? {
-                    let owner = current.owner(test)?;
-                    with alloc = alloc {
-                        current.changes.push(Change { suite: owner, test, last: Some(head::unsettle(row.kept.last)), micros: row.kept.micros, asks: None });
-                    }
+                if let Some(change) = current.unsettle(test)? {
+                    with alloc = alloc { current.changes.push(change); }
                 }
             }
             plan::Effect::File { test } => {
@@ -961,11 +969,11 @@ impl<'a, 'r> TestLoop<'a, 'r> {
             plan::Effect::Report { test, outcome } => {
                 let path = current.path_of(test)?;
                 let ended = ended.filter(|ended| ended.test == test);
-                if self.config.output != crate::test_args::OutputMode::Quiet
-                    && matches!(outcome, Outcome::Passed { .. })
-                    && let Some(ended) = ended
-                    && ended.output.total != 0
-                {
+                if let Some(ended) = ended.filter(|end| {
+                    self.config.output != crate::test_args::OutputMode::Quiet
+                        && matches!(outcome, Outcome::Passed { .. })
+                        && end.output.total != 0
+                }) {
                     let mut text = with alloc = alloc { Scratch::new() };
                     report::passed_output(&mut Text(&mut text, self.alloc), style.format, path, ended.output).map_err(ReportError::from)?;
                     with alloc = self.alloc { out.push(Effect::Print { text }); }
@@ -999,9 +1007,7 @@ impl<'a, 'r> TestLoop<'a, 'r> {
                         with alloc = alloc {
                             current.changes.push(Change { suite: owner, test, last: Some(Last::NotKept(why)), micros: ended.ran.micros, asks: Some(asks) });
                         }
-                        if let Some(detail) = ended.detail.not_kept_detail
-                            && !detail.is_empty()
-                        {
+                        if let Some(detail) = ended.detail.not_kept_detail.filter(|detail| !detail.is_empty()) {
                             with alloc = self.alloc { self.not_kept_details.push((self.entries.len(), guard(String::from_str(detail), alloc))); }
                         }
                     }
@@ -1022,7 +1028,30 @@ impl<'a, 'r> TestLoop<'a, 'r> {
         }
         let Some(mut current) = self.current.take() else { return Ok(()) };
         self.filtered += current.plan.filtered_out();
-        self.fail_fast_skipped = self.fail_fast_skipped.saturating_add(current.plan.fail_fast_skipped());
+        let skipped = current.plan.fail_fast_skipped();
+        self.fail_fast_skipped = self.fail_fast_skipped.saturating_add(skipped);
+        if skipped != 0 {
+            // Fail-fast drops queued rows and late lookup misses without a report.
+            // A cache hit has a report but no change, and a refusal can have a
+            // change but no report. Preserve both before grouping by owner so
+            // even a suite with only abandoned passes gets a replacement head.
+            let mut decided = with alloc = self.alloc {
+                let mut ids = Scratch::new();
+                ids.extend_from_iter(self.entries[current.first_entry..].iter().map(|entry| entry.test));
+                ids.extend_from_iter(current.changes.iter().map(|change| change.test));
+                ids
+            };
+            decided.sort_unstable();
+            for one in current.asked.iter() {
+                let test = one.test;
+                if !current.plan.lets_through(one) || decided.binary_search(&test).is_ok() {
+                    continue;
+                }
+                if let Some(change) = current.unsettle(test)? {
+                    with alloc = self.alloc { current.changes.push(change); }
+                }
+            }
+        }
         if current.owners.is_some() {
             let mut changes = with alloc = self.alloc {
                 let mut changes = Scratch::with_capacity(current.changes.len());
@@ -1697,6 +1726,67 @@ mod filtered_cache_tests {
         }
     }
 
+    #[test]
+    fn fail_fast_unsettles_queued_and_late_misses_in_a_skipped_suite() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let failing = mk_asked(1, "a::fails");
+        let queued = mk_asked(2, "b::queued");
+        let late = mk_asked(3, "b::late");
+        let hit = mk_asked(4, "b::hit");
+        let moved = [Ask::Fn(FnName([1; 32]))];
+        let stable = [Ask::Fn(FnName([2; 32]))];
+        let address = Address([3; 32]);
+        let last = Last::Passed { address };
+        let old = head::encode(&[
+            HeadRow { test: queued.test, last, micros: 2, asks: &moved },
+            HeadRow { test: late.test, last, micros: 3, asks: &moved },
+            HeadRow { test: hit.test, last, micros: 4, asks: &stable },
+        ], &[], alloc).expect("encode head");
+        let pairs = [(moved[0], queued.test), (moved[0], late.test), (stable[0], hit.test)];
+        let posts = postings::encode(&pairs, alloc).expect("encode postings");
+        let heads = [Head::EMPTY, Head::open(old.as_slice()).expect("open head")];
+        let owners = [SuiteId(0), SuiteId(1), SuiteId(1), SuiteId(1)];
+        let mut cfg = mk_config();
+        cfg.suites = 2;
+        cfg.plan.width = 1;
+        cfg.plan.fail_fast = plan::FailFast::On;
+        let mut asked = with alloc = alloc { Scratch::new() };
+        with alloc = alloc { asked.extend_from_slice(&[failing, queued, late, hit]); }
+        let mut out = with alloc = alloc { Scratch::new() };
+        let mut machine = TestLoop::new(cfg, alloc).expect("new loop");
+        let postings = Postings::open(posts.as_slice()).expect("open postings");
+        machine.begin_inventory(asked, &owners, &heads, postings, &moved, 0, Nanos(0), &mut out).expect("begin");
+        machine.step(Event::Looked { test: queued.test, found: false }, Nanos(1), &mut out).expect("queue miss");
+        let ended = TestEnded {
+            test: failing.test,
+            ran: Ran { exit: Exit::Panicked { text: "boom" }, keep: Ok(()), micros: 1 },
+            detail: Detail::NONE,
+            asks: &moved,
+            reads: &[],
+            address: Some(Address([4; 32])),
+            held: AtAddress::EMPTY,
+            output: Captured::NONE,
+        };
+        machine.step(Event::Ended(ended), Nanos(2), &mut out).expect("fail fast");
+        machine.step(Event::Looked { test: late.test, found: false }, Nanos(3), &mut out).expect("late miss");
+        machine.step(Event::Checked { errors: 0 }, Nanos(4), &mut out).expect("checked");
+        assert_eq!(machine.fail_fast_skipped(), 2);
+        let mut written = false;
+        for effect in out.iter() {
+            if let Effect::WriteHead { suite: SuiteId(1), bytes } = effect {
+                let head = Head::open(bytes.as_slice()).expect("updated head");
+                for test in [queued.test, late.test] {
+                    let row = head.row(test).expect("abandoned row");
+                    assert_eq!(row.kept.last, Last::Unsettled { address });
+                    assert!(head.asks(row).eq(moved.iter().copied()));
+                }
+                assert_eq!(head.row(hit.test).expect("cached row").kept.last, last);
+                written = true;
+            }
+        }
+        assert!(written, "abandoned passes alone require a new suite head");
+    }
+
     /// Regression for the P0 filtered-test cache corruption bug (rule 21):
     /// 1. Unfiltered run passes `test_a` (calls `helper`) and `test_b` (calls `helper`).
     /// 2. Edit `helper()` (`v1 -> v2`), then run filtered `test_a` (so `test_b` is excluded
@@ -1779,7 +1869,8 @@ mod filtered_cache_tests {
                                 assert_eq!(status.failed, 0);
                                 done = true;
                             }
-                            _ => {}
+                            Effect::Open { .. } | Effect::Moved { .. } | Effect::Look { .. } | Effect::Run { .. }
+                            | Effect::Kill { .. } | Effect::File { .. } | Effect::Flaky { .. } | Effect::Print { .. } => {}
                         }
                     }
                 }
@@ -1843,7 +1934,8 @@ mod filtered_cache_tests {
                                 assert_eq!(status.failed, 0);
                                 done = true;
                             }
-                            _ => {}
+                            Effect::Open { .. } | Effect::Moved { .. } | Effect::Kill { .. } | Effect::File { .. }
+                            | Effect::Flaky { .. } | Effect::Print { .. } => {}
                         }
                     }
                 }
@@ -1913,7 +2005,8 @@ mod filtered_cache_tests {
                                 assert_eq!(status.failed, 0);
                                 done = true;
                             }
-                            _ => {}
+                            Effect::Open { .. } | Effect::Moved { .. } | Effect::Kill { .. } | Effect::File { .. }
+                            | Effect::Flaky { .. } | Effect::Print { .. } | Effect::WriteHead { .. } | Effect::WritePostings { .. } => {}
                         }
                     }
                 }
@@ -1975,7 +2068,8 @@ mod filtered_cache_tests {
                         assert_eq!(status.passed, 1);
                         done = true;
                     }
-                    _ => {}
+                    Effect::Open { .. } | Effect::Moved { .. } | Effect::Look { .. } | Effect::Kill { .. }
+                    | Effect::File { .. } | Effect::Flaky { .. } | Effect::Print { .. } | Effect::WritePostings { .. } => {}
                 }
             }
             assert!(!ran_any && done, "test_a should hit Cached(Unchanged) with zero runs");
@@ -2032,7 +2126,9 @@ mod filtered_cache_tests {
                         Effect::Print { text } => {
                             printed.push_str(core::str::from_utf8(text.as_slice()).expect("utf8"));
                         }
-                        _ => {}
+                        Effect::Open { .. } | Effect::Moved { .. } | Effect::Look { .. } | Effect::Kill { .. }
+                        | Effect::File { .. } | Effect::Flaky { .. } | Effect::WriteHead { .. } | Effect::WritePostings { .. }
+                        | Effect::Done { .. } => {}
                     }
                 }
             }
@@ -2242,7 +2338,9 @@ mod filtered_cache_tests {
                             assert_eq!(status.failed, 0);
                             done = true;
                         }
-                        _ => {}
+                        Effect::Open { .. } | Effect::Moved { .. } | Effect::Look { .. } | Effect::Run { .. }
+                        | Effect::Kill { .. } | Effect::File { .. } | Effect::Flaky { .. } | Effect::WriteHead { .. }
+                        | Effect::WritePostings { .. } => {}
                     }
                 }
             }
@@ -2310,7 +2408,8 @@ mod filtered_cache_tests {
                             printed.push_str(core::str::from_utf8(text.as_slice()).expect("utf8"));
                         }
                         Effect::Done { status } => done = Some(status),
-                        _ => {}
+                        Effect::Open { .. } | Effect::Moved { .. } | Effect::Look { .. } | Effect::Kill { .. }
+                        | Effect::File { .. } | Effect::Flaky { .. } | Effect::WriteHead { .. } | Effect::WritePostings { .. } => {}
                     }
                 }
             }

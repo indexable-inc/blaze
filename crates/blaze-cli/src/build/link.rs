@@ -376,11 +376,9 @@ impl ExportRunner for CliExportRunner<'_> {
 }
 
 /// Published executable telemetry and the optional sidecar that still needs to be published.
-pub(super) struct LinkedExport {
+pub(super) struct LinkedExport<'a> {
     // The caller can publish the sidecar on a worker while this guard stays alive.
-    #[cfg(unix)]
-    _output_lock: Option<OutputLock>,
-    pub(super) slot_path: crate::guarded::Guarded<'static, blaze_own::cap::String>,
+    pub(super) output: LockedOutput<'a>,
     pub(super) next_slot_table_bytes: Option<blaze_ladder::Covariant<'static, blaze_own::cap::Vec<u8>>>,
     pub(super) exported: Exported,
     pub(super) link_times: ExportLinkTimes,
@@ -390,13 +388,13 @@ pub(super) struct LinkedExport {
 /// Links and publishes an executable and prepares any updated BLZSLT01 sidecar.
 #[inline(never)]
 #[expect(clippy::too_many_arguments, reason = "link phase joins platform, fs, output path, ProgramIn, worker budget, progress, and allocators")]
-pub(super) fn link_export_program(
+pub(super) fn link_export_program<'a>(
     cx: &Cx,
     fs: &Fs,
     workers: core::num::NonZeroU32,
     clock: &bstd::clock::Clock,
     platform: Platform,
-    output_path: &str,
+    output_path: &'a str,
     program_in: &RecordsProgramIn<'_>,
     incremental_layout: IncrementalLayoutConfig,
     export_workers: usize,
@@ -406,7 +404,7 @@ pub(super) fn link_export_program(
     watch: &(dyn blaze_screen::Watch + Sync),
     frame: &Frame,
     heap: &'static blaze_own::Heap,
-) -> Result<LinkedExport, CliError> {
+) -> Result<LinkedExport<'a>, CliError> {
     watch.see(blaze_screen::Step::Began(blaze_screen::Stage::Linking));
     let link_progress = LinkProgress::new(watch, clock, phases.now(), platform);
     link_progress.maybe_emit("layout", 0, program_in.functions.len().max(1), export_workers.max(1), true);
@@ -418,22 +416,17 @@ pub(super) fn link_export_program(
         began: link_began,
         progress: Some(link_progress),
     };
-    let slot_path = crate::guarded::format_scratch(heap.alloc(), format_args!("{output_path}{SLOTS_SIDECAR_SUFFIX}"));
-    #[cfg(unix)]
-    let output_lock = if cx.is_simulated() || !incremental_layout.enabled {
-        None
-    } else {
-        ensure_output_parent_dir(cx, fs, output_path, heap)?;
-        Some(OutputLock::acquire(slot_path.0.as_str(), heap.shared()).map_err(|err| err.into_cli_error(heap))?)
-    };
+    let output = LockedOutput::acquire(cx, fs, output_path, heap)?;
     let delta_runner = CliExportRunner { progress: None, ..export_runner };
     let patch_attempt = match (link_mode, incremental_layout.enabled) {
-        (_, false) => IncrementalPatchAttempt::NeedFullLink { reason: DeltaSkipNote::CompactRelease },
+        (blaze_api::LinkMode::Full | blaze_api::LinkMode::Incremental, false) => {
+            IncrementalPatchAttempt::NeedFullLink { reason: DeltaSkipNote::CompactRelease }
+        }
         (blaze_api::LinkMode::Full, true) => {
             IncrementalPatchAttempt::NeedFullLink { reason: DeltaSkipNote::RequestedFullLink }
         }
         (blaze_api::LinkMode::Incremental, true) => try_incremental_patch_link(
-            cx, fs, platform, output_path, slot_path.0.as_str(), program_in, frame, heap, &delta_runner,
+            cx, fs, platform, output_path, output.slot_path(), program_in, frame, heap, &delta_runner,
         )?,
     };
     let (exported, link_times, delta_report, next_slot_table_bytes) = match patch_attempt {
@@ -447,9 +440,6 @@ pub(super) fn link_export_program(
         ),
         IncrementalPatchAttempt::NeedFullLink { reason } => {
             let _link_span = cx.span("export: parallel slice output");
-            if !cfg!(unix) || cx.is_simulated() || !incremental_layout.enabled {
-                ensure_output_parent_dir(cx, fs, output_path, heap)?;
-            }
             let alloc = heap.alloc();
             let export = |sink: &mut HostSliceOutputSink<'_>| {
                 blaze_export::export_records_par_into_slices_with_slots(
@@ -490,10 +480,62 @@ pub(super) fn link_export_program(
         }
     };
     Ok(LinkedExport {
-        #[cfg(unix)]
-        _output_lock: output_lock,
-        slot_path, next_slot_table_bytes, exported, link_times, delta_report,
+        output,
+        next_slot_table_bytes, exported, link_times, delta_report,
     })
+}
+
+/// Bind the lock and snapshot to the same destination, including fast launcher clones.
+pub(super) struct LockedOutput<'a> {
+    path: &'a str,
+    sidecar: crate::guarded::Guarded<'static, blaze_own::cap::String>,
+    _lock: Option<OutputLock>,
+}
+
+impl<'a> LockedOutput<'a> {
+    pub(super) fn acquire(
+        cx: &Cx, fs: &Fs, path: &'a str, heap: &'static blaze_own::Heap,
+    ) -> Result<Self, CliError> {
+        ensure_output_parent_dir(cx, fs, path, heap)?;
+        let sidecar = crate::guarded::format_scratch(heap.alloc(), format_args!("{path}{SLOTS_SIDECAR_SUFFIX}"));
+        let lock = if cx.is_simulated() {
+            None
+        } else {
+            Some(OutputLock::acquire(sidecar.0.as_str(), heap.shared()).map_err(|err| err.into_cli_error(heap))?)
+        };
+        Ok(Self { path, sidecar, _lock: lock })
+    }
+
+    pub(super) fn slot_path(&self) -> &str {
+        self.sidecar.0.as_str()
+    }
+
+    pub(super) fn path(&self) -> &'a str {
+        self.path
+    }
+
+    pub(super) fn snapshot<'f>(
+        &self, cx: &Cx, fs: &Fs, frame: &'f Frame, heap: &'static blaze_own::Heap,
+    ) -> Result<bstd::mem::Bytes<'f>, CliError> {
+        read_existing_output_file(cx, fs, self.path, frame, "built artifact for BZST01 stream bundle", heap)?
+            .ok_or_else(|| crate::prebuilt_run::stream_error_to_cli(&crate::prebuilt_run::StreamDriverError::BundleIoFailed))
+    }
+}
+
+#[cfg(windows)]
+struct OutputLock {
+    _file: std::fs::File,
+}
+
+#[cfg(windows)]
+impl OutputLock {
+    fn acquire(sidecar_path: &str, shared: SharedAlloc<'static>) -> Result<Self, OutputIoWorkerError> {
+        let path = crate::guarded::format_scratch(shared.local(), format_args!("{sidecar_path}.lock"));
+        let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
+            .open(path.0.as_str()).map_err(|error| windows_output_error("open output lock", error))?;
+        file.lock().map_err(|error| windows_output_error("lock output", error))?;
+        Ok(Self { _file: file })
+    }
 }
 
 #[cfg(unix)]
@@ -1062,12 +1104,12 @@ pub(super) fn write_export_outputs_slices_send(
 pub(super) fn write_export_outputs(
     cx: &Cx,
     fs: &Fs,
-    linked: &LinkedExport,
+    linked: &LinkedExport<'_>,
     phases: &Phases,
     heap: &'static blaze_own::Heap,
 ) -> Result<u64, CliError> {
     let Some(bytes) = linked.next_slot_table_bytes.as_deref() else { return Ok(0) };
-    write_export_outputs_slices_send(cx, fs, (linked.slot_path.0.as_str(), bytes), phases, heap.shared())
+    write_export_outputs_slices_send(cx, fs, (linked.output.slot_path(), bytes), phases, heap.shared())
         .map_err(|err| err.into_cli_error(heap))
 }
 
@@ -1126,57 +1168,9 @@ pub(super) fn ensure_output_parent_dir(cx: &Cx, fs: &Fs, output_path: &str, heap
         .map_err(|err| err.into_cli_error(heap))
 }
 
-pub(super) fn with_output_lock(
-    cx: &Cx,
-    fs: &Fs,
-    output_path: &str,
-    heap: &'static blaze_own::Heap,
-    publish: impl FnOnce() -> bool,
-) -> bool {
-    #[cfg(unix)]
-    {
-        match ensure_output_parent_dir(cx, fs, output_path, heap) {
-            Ok(()) => {}
-            Err(err) => {
-                #[derive(Clone, Copy)]
-                struct ReplayLockPrepFailed;
-
-                impl bstd::error::Why for ReplayLockPrepFailed {
-                    fn id(self) -> &'static str {
-                        "replay-lock-prep-failed: returning false skips replay and falls through to the full build path which surfaces the output-path error"
-                    }
-                }
-
-                bstd::error::ignored(err, ReplayLockPrepFailed);
-                return false;
-            }
-        }
-        let sidecar = crate::guarded::format_scratch(
-            heap.alloc(),
-            format_args!("{output_path}{SLOTS_SIDECAR_SUFFIX}"),
-        );
-        let Ok(_lock) = OutputLock::acquire(sidecar.0.as_str(), heap.shared()) else {
-            return false;
-        };
-        publish()
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (cx, fs, output_path, heap, publish);
-        false
-    }
-}
-
-/// Atomically publishes a JIT or bundle executable and sets its executable mode on Unix.
+/// The JIT driver holds LockedOutput across both this publisher and direct launcher cloning.
+/// Reacquiring here would deadlock on a second descriptor for the same lock file.
 pub(super) fn write_executable(cx: &Cx, fs: &Fs, output_path: &str, bytes: &[u8], heap: &'static blaze_own::Heap) -> Result<(), CliError> {
-    #[cfg(unix)]
-    let _output_lock = if !cx.is_simulated() {
-        ensure_output_parent_dir(cx, fs, output_path, heap)?;
-        let sidecar = crate::guarded::format_scratch(heap.alloc(), format_args!("{output_path}{SLOTS_SIDECAR_SUFFIX}"));
-        Some(OutputLock::acquire(sidecar.0.as_str(), heap.shared()).map_err(|err| err.into_cli_error(heap))?)
-    } else {
-        None
-    };
     let (dir, path) = output_location(cx, fs, output_path, heap.shared())
         .map_err(|err| err.into_cli_error(heap))?;
     dir.publish(cx, &path, Content::bytes(bytes), Durable::No)
