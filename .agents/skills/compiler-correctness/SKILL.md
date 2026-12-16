@@ -1,6 +1,6 @@
 ---
 name: compiler-correctness
-description: "What blaze must compile and how: never rustc, every program the pinned nightly builds behaves the same (except rustc soundness holes), usefulness over parity with rustc and cargo, semantics in the front end's crates (asking for items through `Items` and `Source`), keys that cover every input and are computed from text before the work, checks done once with a proof type later code takes, positions item-relative in every key and record, deterministic output, **4 orthogonal PL unifications** — (1) one `using` capability lowering (`using caller: Location` for `#[track_caller]`, `using alloc: Alloc<'_>`, trait witnesses — zero ad-hoc side channels), (2) exhaustive pattern-typed IR subsets (`Expr`/`Pat`/`Def`/`Op`/`PNode`, `wildcard-enum-match` denied — zero `_ =>` classifier drift), (3) lossless union errors (`ErrA | ErrB` / attached causes — never lossy `map_err(|_| Generic)`), and (4) one `LinearObligation` (`Drop`/`DropWith`/`#[blaze::linear]`) + one `machine` (`async`/actors/generators) — the 3-layer Author/Lints vs Optimizer contract (author + types/lints own layout `#[repr(soa)]`, effects `#[blaze::pure]`/`using`, explicit allocation & complexity via check-time lints + PGO diagnostics rather than heuristic heroics; functional composition `.iter().map/filter/fold`/`zip_exact`/associative `reduce`/`machine`/`#[repr(wire)]` deterministically erased via `defunc`/inlining/SROA/`PURE`/`stream_fusion`/`bce_hoist`/TCO; optimizer alone owns silicon lowering — regalloc, `NEON`/`SVE`/`SME2`/`AVX`/GPU width, unrolling, scheduling, keeping auto-SoA/heap-to-stack cheap only as a crates.io safety net), and Blaze's 3-tier native execution & confinement model: Tier 0 (`#[blaze::reflect]` + `inline for` + `#[blaze::soa]`, zero proc macros for Blaze/`bstd` code), Tier 1 (pure-Rust proc macros, `build.rs`, and generic Rust `std` compiled to Lean-4-verified base-relative AArch64 SFI via `blaze-sfi-verify`, zero `SVC`, `x26` base + in-slice shadow stack + `x23` `std::sys::pal::ix` / deterministic `host_comptime_frame`, 100% sandboxed, deterministic, and relocatable/live-migratable across nodes at native speed without WASM), and Tier 2 (`Command::new` `build.rs` and explicit opt-in `unsafe`/C/FFI confined in Blaze's cross-OS deterministic hypervisor `hvbox`/KVM/WHPX driving one sans-IO `DeterministicSentry`, never silently falling back to unconfined execution). A cache of a function's results keyed by code identity, and what the store holds, are the `memory-and-data` skill. Load before changing the front end, optimizer/passes, codegen, the linker, caching or store keys, diagnostics, proc-macro or build-script execution, or the sandbox."
+description: "Load before changing the front end, optimizer, LIR, codegen, linker, cache keys, diagnostics, proc macros, build scripts or sandbox. Default to Blaze type proofs for bounds, verified inputs (`#[blaze::verified_by(fn)]`), linear transitions, region roles, capabilities and lossless errors. Pair native `requires`/`ensures`/`invariant` contracts checked by `blaze-prove` (`blaze check --verify`: `blaze-verify::solver` + `blaze_cert::bv_lrat`) with runtime tests under 5 seconds and `blaze-sim` differential oracles. Covers Rust semantics, deterministic item keys, optimizer responsibilities and native confinement. See memory-and-data for stored records and function-result caching."
 ---
 
 # Compiler correctness
@@ -54,14 +54,16 @@ Rust's semantics, except one that only builds through a rustc soundness bug.
 
 ## blaze-uses-its-extensions (rule 6)
 
-Core compiler crates (`blaze-cli`, `blaze-launcher`, `scripts`, and core libraries) stay cleanly
-buildable on our pinned nightly `rustc` (`pins/toolchain`, `blaze-builds-blaze`) so compiler
-iteration and testing run in seconds: they express Blaze annotations as tool attributes
-(`#![register_tool(blaze)]`: `#[blaze::pure]`, `#[blaze::linear]`, `#[blaze::sans_io]`,
-`#[blaze::consumes]`), and gate Blaze-only syntax (such as `inline for`) under `#[cfg(blaze)]` so
-`blaze` enforces them while pinned nightly `rustc` builds the core cleanly. Non-core Blaze-edition
-crates (`edition = "blaze-2026.11"`), apps, demos, and language extension tests use Blaze's full
-syntax directly and are built and tested by `blaze`.
+Default to Blaze proof primitives in compiler crates, libraries, tools and tests. Start with the
+signature that rules out an invalid call. Check that Blaze rejects a raw input at a verified sink,
+a lost linear obligation on early return and an ambient effect in a pure function.
+
+Keep core crates (`blaze-cli`, `blaze-launcher`, `scripts` and core libraries) source-compatible
+with the pinned nightly (`pins/toolchain`, `blaze-builds-blaze`). Register tool attributes with
+`#![register_tool(blaze)]` (`#[blaze::pure]`, `#[blaze::linear]`, `#[blaze::sans_io]`,
+`#[blaze::consumes]`, `#[blaze::verified_by(fn)]`). Gate Blaze-only syntax with `#[cfg(blaze)]` while preserving the same
+invariant through private constructors and typed interfaces. Use full syntax directly in
+`edition = "blaze-2026.11"` crates, apps, demos and extension tests. Build and test with `blaze`.
 
 ## sandbox-everything (rule 9)
 
@@ -156,50 +158,35 @@ See [docs/contributing.md#where-new-code-goes](../../../docs/contributing.md#whe
 
 ## own-the-language (rule 55)
 
-blaze vertically owns and may freely modify **ANY layer of the stack** — language, type system,
-pinned nightly (`std`/`core`/`alloc`), `bstd`, MIR/LIR, ABI, JIT/opt optimizer, runtime, builder,
-and CLI/REPL/MCP — specifically to **hit the speed-of-light & hardware floor and make the old/slow
-way impossible**: the limits of stable Rust, upstream `std`, legacy protocols, and rustc's
-unfinished features are NEVER blaze's limits. **Enforce Blaze's 4 Orthogonal PL Unifications
-(`one-concept-one-home`):** (1) **One `using` capability mechanism:** unify `#[track_caller]`
-(`using caller: Location`), `alloc` (`using alloc: Alloc<'_>`), and trait witnesses under ONE
-`using` capability lowering — zero ad-hoc special-case side channels. (2) **Exhaustive IR subsets
-(no wildcard drift):** classify IR nodes (`Expr`, `Pat`, `Def`, `Op`, `PNode`) via pattern-typed
-subsets / exhaustive enums (`wildcard-enum-match` denied on IR enums — zero duplicated hand-written
-`_ =>` classifiers). (3) **Lossless union errors (`ErrA | ErrB`):** never swallow underlying causes
-via lossy `map_err(|_| Generic)` — preserve causal error provenance via structural union errors /
-attached causes. (4) **One `LinearObligation` + one `machine`:** unify `Drop`, `DropWith`, and
-`#[blaze::linear]` into one linear-obligation lowering, and `async`/actors/generators into
-`machine`. Never ship band-aid or incremental workarounds (and NEVER Python,
-`no-python-dogfood-blaze`) when the end-design is cleaner, and never default to heavy external-world
-runtime indirections — second ISAs (Wasm/LFI), extra JITs (Wasmtime/Cranelift), child-process IPC,
-fragile `libc` interposition, or stored allocator fields in `#![blaze::sans_io]` ADTs — when the
-compiler, pinned `std` overlay, `bstd`, linear typestates (`Boot`, `#[blaze::linear]`),
-protocol/layout primitives (`machine`, `#[repr(wire)]`, `#[repr(soa)]`), contextual teardown
-(`DropWith<Alloc<'_>>` + `region` + unified `using alloc` containers), or capability/effect types
-(`using`, `#[blaze::capability]`, `SyscallSet`, `blaze::process_static`) we own can solve it
-directly in-process at compile time at the hardware/wire floor. **Dogfood & grow `bstd` as a mega
-standard library (`one-concept-one-home`):** whatever you build — tools, apps, demos, compiler
-passes, harnesses, or PoCs — MUST actively dogfood `bstd`, and whenever you build ANY reusable
-primitive (storage, concurrency, actors, alloc-brand, containers, telemetry, codecs, parsers,
-protocols, crypto, UI/GPU, math, testing) that could help other programs, ALWAYS add/graduate it
-directly into `bstd` rather than siloing it inside one app or crate, and port callers in one
-`whole-ports` sweep (zero backward compatibility; break `bstd` freely whenever a cleaner 2040
-abstraction emerges). Whenever code gets ugly, janky, slow, or duplicated because Rust, `std`, or
-`bstd` lacks a primitive, DO NOT write a clunky workaround: extend the language, modify pinned
-`std`/`core`/`alloc` or `bstd`, and delete the jank/boilerplate completely (`one-concept-one-home`,
-`whole-ports`). Use opt-in extensions that change no plain Rust program that does not use them
-(`superset-of-rust`), and dogfood them across blaze's own crates (`blaze-uses-its-extensions`). Any
-abstraction paying runtime cost (`dyn`, clone, heap box, lock, copy hop, duplicate solver/IR) or
-manual boilerplate solely because the language or stdlib cannot express it statically is a bug to
-fix at the language/stdlib layer (`guard-the-cause`). The same holds for the whole tree: a design
-that says "this would use X, but X is not in the tree" is not finished. The missing piece is part of
-the work: specify it, build it in its right home and use it, in the same lane or one started at
-once, with a decision row so it is tracked. An interim form is allowed only while the piece is being
-built: it is marked at the spot (`// when <piece> lands: <what changes>`), listed in the lane's
-report and its decision row, and removed when the piece lands. Never leave the weaker design
-standing with a note that the tree lacked something. If the piece is large, say so
-(`flag-jank-or-monumentous-in-all-caps`) and start it; do not quietly scope it out.
+Use Blaze's type system first across the stack. Put reusable abstractions in `bstd` and port all
+callers together. When a guarantee needs compiler support, extend the smallest general primitive
+(rule 32). Keep extensions opt-in for plain Rust. Use the same four mechanisms throughout.
+
+1. **Capabilities.** Lower `#[track_caller]` (`using caller: Location`), trait witnesses and
+   `using alloc` through one `using` mechanism. Distinguish `Scratch` and `Stretch` by region type
+   so temporary storage cannot escape. Use `region` and `DropWith<Alloc<'_>>` for teardown.
+   Keep `using fs` and `using env` in drivers. Check `#[blaze::pure]` transforms and sans-IO cores
+   at compile time so daemon and test runs depend only on supplied inputs.
+2. **Refinements.** Express bounds and IR subsets as `T is P` (e.g. `u16 is 0..64`). Share
+   pattern types for `Expr`, `Pat`, `Def`, `Op` and `PNode`. Deny `wildcard-enum-match` globally
+   (#3828). Never match finite enums with `_ =>`. Require proof of semantic checks at sinks (rule 74).
+3. **Lossless errors.** Propagate `ErrA | ErrB` and attach context without losing the cause.
+   Never swallow a failed check with `.ok()`, `continue` or `map_err(|_| Generic)`.
+4. **Linear typestate.** Lower `Drop`, `DropWith` and `#[blaze::linear]` through one
+   `LinearObligation`, and async, actors and generators through one `machine`. Require each
+   irreversible transition to consume the prior state. Across `?`, retain the obligation in an
+   owner variant (`TxState::Publishing`) or return a progress token (`ReadProgress`). Every path
+   must discharge or transfer it. A bare `bool` cannot enforce recovery.
+
+Change pinned `std`/`core`/`alloc`, MIR/LIR, ABI, JIT, runtime, builder or CLI as needed to
+eliminate workarounds. Remove copies, boxing, locks, duplicate IRs and runtime indirection
+introduced solely to express a static fact. Prefer in-process primitives over extra ISAs, JITs,
+child processes or libc interposition. Use `bstd` in tools, apps, demos, passes and harnesses.
+
+Build a missing primitive in its canonical home in this lane or start its lane immediately.
+Track it in a decision row. Allow an interim form only while that work runs. Mark it in place
+(`// when <piece> lands: <what changes>`), list it in the report and decision row, and remove
+it when the primitive lands. Flag large work explicitly (`flag-jank-or-monumentous-in-all-caps`).
 
 See [docs/plan/design/edition.md](../../../docs/plan/design/edition.md).
 
@@ -272,35 +259,38 @@ it, or is an input of that one record's key; it is never left out of the key
 
 ## verify-once (rule 74)
 
-Every check has one place where it happens and a value that proves it happened; code that needs the
-checked thing takes the proof, so checking twice cannot be written and skipping the check cannot
-either. (1) A proof is a type only its checker can make (`Verified<Segment>`, `Certified`,
-`Holds<K>`), branded with what it is valid for (the snapshot, the boot, the generation) so it cannot
-outlive it. Checking consumes the unchecked value and returns the proof; there is no way to ask for
-a check of something already proved. (2) A proof at a coarse level is the proof for everything under
-it: a certified request checks nothing below it; an unchanged crate surface means no dependent is
-looked at; a unit manifest that holds settles every body it names without a lookup each; only under
-a parent that moved is the next level compared. (3) An equal key is followed by no other check
-(`keys-cover-every-input` is what makes that sound). A read list is verified at most once per item
-and snapshot, and its result is filed under the new key so the next request hits by key. (4) Bytes
-are verified once per boot or fetch, never on each read: a segment this process wrote is trusted; a
-segment from an earlier boot is checked in full once and the result recorded in the manifest; a
-fetched segment's signature and digest are checked once at fetch and recorded; a read of a record in
-a verified segment checks nothing. (5) A file is hashed again only when its stat stamp moved (the
-racy-stamp rule decides the edge case); with a watcher journal, only the paths the journal names are
-looked at. (6) A put of bytes the store already holds writes nothing, and nothing syncs on the edit
-path. The counters that show it are checks per kind per request; a second check of one thing in one
-snapshot is a bug the simulation's oracle catches. This is `type-then-lint-then-rule` applied to
-verification: the type makes the second check impossible to write. The same holds for all work: it
-is done once, or not at all. Never compute at request time what a key computed before the work can
-skip (`granular-caching`): an equal key is a hit, with no other check. Never rebuild what a record
-already holds (`outputs-are-records`), never hold in memory what a fresh process could rebuild from
-records (`no-state-between-requests`), and never write what the store already holds. How: for each
-step on a hot path, ask what makes it necessary on this request; if the answer is "it might have
-changed", find the key, stamp or proof that says whether it did and skip on that. Count checks and
-recomputes per kind per request in the profile; a second of one thing in one snapshot is an
-invariant the simulation's oracle checks.
-Bounded proof searches must fail closed (`Limit`) on depth/step exhaustion and never synthesize or memoize a negative proof from an incomplete traversal.
+**Make the checker the sole constructor.** Consume unchecked input and return a proof bound to
+the exact value and its snapshot, boot or generation. Use `#[blaze::verified_by(fn)]` or a private
+constructor. The checker accepts only unchecked input and the sink accepts only the proof.
+
+- Require `ClosedBundle` before publishing, `CheckedValue` before using a validated constant,
+  `CodeUnit` for a complete code digest and `CompleteListing` for a directory digest.
+- Only a fully drained search may produce `ExhaustedWorklist` for a negative inference or cache
+  entry. Depth or step exhaustion returns typed `Limit`. Never treat incomplete work as absence.
+
+**Prove the transformation once.** Use native `requires`, `ensures`, `recommends`, `decreases`
+and `invariant` clauses (with named return `-> (r: T)`) checked by `blaze-prove`
+(`blaze check --verify`), backed by `#![no_std]` `blaze-verify::solver` (QF_IDL, congruence
+closure and intervals) and `blaze_cert::bv_lrat` (native bitvector CDCL+LRAT for LIR translation
+validation, never Z3), for pure LIR/codegen algebraic and bitwidth rewrites and small
+state-machine protocols. Check equivalence at the target width, including signedness, overflow
+and shift bounds. For protocols, prove the initial `invariant` and its preservation on each
+transition, including failure. An inconclusive result proves nothing. Pair each proof with
+`< 5 s` runtime boundary tests and `blaze-sim` differential oracles comparing the production path
+with reference results or allowed transition traces.
+
+**Reuse verified work.** Count checks and recomputations by kind per request. Have the simulation
+oracle reject a second check of the same fact in one snapshot.
+
+- An equal, complete key ends the lookup. Descend only through changed parents. A certified
+  request, unchanged crate surface or valid unit manifest covers its children. Verify a read
+  list once per item and snapshot and file the result under the new key.
+- Trust segments written by this process. Verify prior-boot segments in full once per boot and
+  fetched signatures and digests once at fetch. Record the result in the manifest. Reads within
+  a verified segment need no further check.
+- Rehash files only on changed stamps (apply the racy-stamp rule). With a watcher journal,
+  inspect only named paths. Reuse records across requests without retaining reconstructible
+  state. Skip duplicate writes and keep syncs off the edit path.
 
 See [docs/plan/design/bottom.md](../../../docs/plan/design/bottom.md).
 
