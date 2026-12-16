@@ -374,6 +374,48 @@ pub fn lower_async_fn<A: Allocator + Copy, F: LowerFacts>(
 }
 
 impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'_, '_, F, A, R> {
+    /// A parameter's column and its captured value must have the same pre-order slot layout.
+    /// Compare the entire tree before publishing any equality. In particular a projection
+    /// can normalize to a reference with the same slot count but unrelated lifetimes.
+    fn capture_input_matches(&self, declared: PTy, value: PTy, e: ExprId) -> Result<bool, Refusal> {
+        let heads = self.facts.region_tys().unwrap_or(self.tys);
+        let mut left = Vec::new_in(self.alloc);
+        let mut right = Vec::new_in(self.alloc);
+        left.push(declared);
+        right.push(value);
+        // Every descent spends a step, bounding depth and total work without recursion.
+        let mut remaining = MOST_POSITIONS - 1;
+        while let Some(d) = left.pop() {
+            let Some(b) = right.pop() else { return Ok(false) };
+            let dn = self.head_node(d, e)?;
+            let bn = self.node(b, e)?;
+            // Handles (including array lengths and pattern ranges) refer to different
+            // tables. Compare only the constructor here, then all children in lockstep.
+            if blaze_typeck::node_shape(dn) != blaze_typeck::node_shape(bn) {
+                return Ok(false);
+            }
+            let children = match dn {
+                PNode::Alias { .. } | PNode::Opaque(..) | PNode::Dynamic(..) | PNode::ExTrait(..)
+                | PNode::ExProj { .. } | PNode::ExAuto(..) | PNode::FnDef(..) | PNode::Closure { .. }
+                | PNode::Future(..) | PNode::Coroutine { .. } | PNode::Infer | PNode::Error => return Ok(false),
+                PNode::Bool | PNode::Char | PNode::Int(..) | PNode::Uint(..) | PNode::Float(..)
+                | PNode::Str | PNode::Never | PNode::Foreign(..) | PNode::Param(..) | PNode::ConstParam(..) => 0,
+                PNode::ConstValue { .. } | PNode::Ref(..) | PNode::OutRef(..) | PNode::Ptr(..) | PNode::Slice(..) => 1,
+                PNode::Array(..) => 2,
+                PNode::Pat(_, l) => l.len.saturating_add(1),
+                PNode::Tuple(l) | PNode::Union(l) | PNode::Record(_, l) | PNode::Adt(_, l) | PNode::FnPtr(l, _) => l.len,
+            };
+            let Some(next) = remaining.checked_sub(children) else { return self.refuse(Form::Bound, e) };
+            remaining = next;
+            heads.children_of(dn, &mut left).map_err(|_| Refusal { form: Form::SigColumnType, range: range_of(self.body, e) })?;
+            self.tys.children_of(bn, &mut right).map_err(|_| Refusal { form: Form::TypeNode, range: range_of(self.body, e) })?;
+            if left.len() != right.len() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// The walk of closure `closure`'s body `inner`: as `run`, with the captures then the
     /// parameters as the arguments and the signature's output as the return place.
     /// `row`: the closure's row of `Checked::closures`; `sig`: the parameters' types and the
@@ -429,20 +471,24 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
             // equate its capture origin slots to the owner signature's universal regions so
             // region-aware `Copy` checks (`InstCopy::IfOutlives`) inside the closure body see
             // the owner's proven outlives bounds (e.g. `T: 'a` on `OutlivesToken<'a, T>`).
-            let val_start = first + u32::from(env);
-            let val_len = made.saturating_sub(val_start);
-            if f.is_whole()
+            // Every borrowed access wraps T. Even when the wrapper is a Capture rather
+            // than Env it belongs to the closure, never to the owner's input type.
+            let val_start = first + u32::from(through.is_some());
+            let val_len = made - val_start;
+            let t = self.local_ty[1 + k].ty;
+            if val_len != 0 && f.is_whole()
                 && self.local_is_immutable(f.base)
                 && let Some(param_ix) = self.owner_param(f.base)
                 && let Ok(param32) = u32::try_from(param_ix)
                 && let Ok(own_sig) = self.facts.sig(self.body.owner)
                 && let Some(in_slots) = own_sig.input(param32)
                 && in_slots.len() == to_usize(val_len)
+                && self.npos(t, closure)? == val_len
+                && self.capture_input_matches(self.sig_declared(own_sig, param32, closure)?, t, closure)?
             {
                 for (j, &reg) in in_slots.iter().enumerate() {
-                    if matches!(reg, Region::Static | Region::Param(_))
-                        && let Some(&cap_o) = self.origs.get(to_usize(val_start).saturating_add(j))
-                    {
+                    if matches!(reg, Region::Static | Region::Param(_)) {
+                        let cap_o = self.origs[to_usize(val_start) + j];
                         let u = self.universal(reg);
                         self.b.known(cap_o, u);
                         self.b.known(u, cap_o);

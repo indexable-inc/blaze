@@ -495,6 +495,7 @@ pub struct BorrowLangs {
     pub copy: Option<tc::ItemKey>,
     pub drop: Option<tc::ItemKey>,
     pub owned_box: Option<tc::ItemKey>,
+    pub pin: Option<tc::ItemKey>,
     pub manually_drop: Option<tc::ItemKey>,
     pub phantom_data: Option<tc::ItemKey>,
     /// `Clone`: a `Copy` impl's `T: Clone` bound beside `T: Copy` asks nothing more of `T`
@@ -535,6 +536,7 @@ impl BorrowLangs {
             copy: lang("copy"),
             drop: lang("drop"),
             owned_box: lang("owned_box"),
+            pin: lang("pin"),
             manually_drop: lang("manually_drop"),
             phantom_data: lang("phantom_data"),
             clone: lang("clone"),
@@ -682,6 +684,7 @@ pub struct BorrowFacts<'a> {
     relates_nothing: [Option<tc::ItemKey>; 4],
     fn_traits: [Option<tc::ItemKey>; 3],
     future_trait: Option<tc::ItemKey>,
+    pin: Option<tc::ItemKey>,
     into_future_trait: Option<tc::ItemKey>,
     from_trait: Option<tc::ItemKey>,
     discriminant_kind: Option<tc::ItemKey>,
@@ -780,6 +783,7 @@ impl<'a> BorrowFacts<'a> {
             relates_nothing: [None; 4],
             fn_traits: [None; 3],
             future_trait: None,
+            pin: None,
             into_future_trait: None,
             from_trait: None,
             discriminant_kind: None,
@@ -993,6 +997,9 @@ impl Facts for ReadBy<'_, '_> {
     }
     fn is_future_trait(&self, trait_: tc::ItemKey) -> bool {
         Some(trait_) == self.facts.future_trait
+    }
+    fn is_pin_adt(&self, adt: tc::ItemKey) -> bool {
+        Some(adt) == self.facts.pin
     }
     fn is_into_future_trait(&self, trait_: tc::ItemKey) -> bool {
         Some(trait_) == self.facts.into_future_trait
@@ -1685,6 +1692,7 @@ fn gather_facts_in<'n, 'a, S: NamesSource<'n>>(
     g.relates_nothing = langs.relates_nothing;
     g.fn_traits = langs.fn_traits;
     g.future_trait = langs.future;
+    g.pin = langs.pin;
     g.into_future_trait = super::langs::find(r.index, crate::resolve::Paths { names: r.names }, tc::LangItem::IntoFuture).ok().flatten().map(checker_of);
     g.from_trait = super::langs::find(r.index, crate::resolve::Paths { names: r.names }, tc::LangItem::From).ok().flatten().map(checker_of);
     g.discriminant_kind = langs.discriminant_kind;

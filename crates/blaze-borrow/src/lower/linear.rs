@@ -12,8 +12,8 @@
 //! **Flow.** Otherwise the body is lowered once more with the lowering's [`Hooks`] on (each place
 //! row's type, each aggregate's expression, each switch's arms), and a forward may-analysis runs
 //! over the flow's place rows with four bits a row (`OWN_*`: the row is itself a marked value,
-//! live and whole; `REST_*`: a part of it no row covers may hold one). A move clears the moved
-//! rows and the `OWN` of every row above them (a destructured value is consumed, rule 2); a
+//! live; `REST_*`: a part of it no row covers may hold one). A move clears the moved
+//! rows. Only a full by-value destructure consumes the enclosing linear mark. A
 //! write sets the written rows from the value (a call's result: everything its type holds; a
 //! move: the moved rows' bits; a constant: only its own mark; an aggregate: each operand into
 //! its field); a switch edge applies what its arm's pattern proves ([`Pass::narrow`], the whole
@@ -259,6 +259,28 @@ pub trait LinearFacts {
     ) -> Option<Result<(), LinearKind>> {
         None
     }
+    /// Report each selected binding and whether teardown takes its value.
+    /// A conversion supplies its result by value without consuming the provider.
+    /// Single-context resolvers that report only success must conservatively
+    /// treat a matching owned binding as moved. Composite and borrowing
+    /// resolvers report the selected passing mode for each leaf directly.
+    fn resolve_drop_with_tracking(
+        &self,
+        tys: PTys<'_>,
+        self_ty: PTy,
+        candidates: &[DropWithCandidate],
+        used: &mut dyn FnMut(u32, bool) -> Result<(), LinearKind>,
+    ) -> Option<Result<(), LinearKind>> {
+        if let Err(kind) = self.resolve_drop_with(tys, self_ty, candidates)? {
+            return Some(Err(kind));
+        }
+        for binding in candidates {
+            if self.resolve_drop_with(tys, self_ty, core::slice::from_ref(binding)) == Some(Ok(())) {
+                return Some(used(binding.local, !binding.converted && binding.form == BindingForm::Owned));
+            }
+        }
+        Some(Err(LinearKind::DropWithMissing))
+    }
 }
 
 /// Why a value is reported.
@@ -397,6 +419,39 @@ impl<A: Allocator + Copy> Hooks<A> {
     pub(crate) fn or_branch(&mut self, s: Stmt, pat: PatId) {
         self.ors.push((s, pat));
     }
+
+    /// Polarity of a two-way bool switch. Hooks are appended in statement order.
+    /// Only BranchOn switches on bool without a pattern hook. Negation swaps
+    /// the destination blocks, preserving the true-then-false convention.
+    fn bool_edges(&self, body: &BodyView<'_>, s: Stmt) -> Option<[bool; 2]> {
+        if self.lets.binary_search_by_key(&s, |&(stmt, _)| stmt).is_ok()
+            || self.ors.binary_search_by_key(&s, |&(stmt, _)| stmt).is_ok()
+        {
+            return None;
+        }
+        let Ok(i) = self.arms.binary_search_by_key(&s, |&(stmt, _)| stmt) else { return Some([true, false]) };
+        let Expr::Match { arms, .. } = body.exprs.get(self.arms[i].1.ix())? else { return None };
+        let [a, b] = body.arms.get(arms.range())? else { return None };
+        if a.guard.is_some() || b.guard.is_some() {
+            return None;
+        }
+        let Pat::Lit(blaze_typeck::Lit::Bool(first)) = body.pats.get(strip(body, a.pat).ix())? else { return None };
+        let second = body.pats.get(strip(body, b.pat).ix())?;
+        if matches!(second, Pat::Wild | Pat::Bind { sub: None, .. }) {
+            return Some([*first, !*first]);
+        }
+        let Pat::Lit(blaze_typeck::Lit::Bool(last)) = second else { return None };
+        Some([*first, *last])
+    }
+}
+
+/// `pat` with its `x @` bindings taken off.
+fn strip(body: &BodyView<'_>, mut pat: PatId) -> PatId {
+    for _ in 0..MOST_PATH {
+        let Some(Pat::Bind { sub: Some(s), .. }) = body.pats.get(pat.ix()) else { break };
+        pat = *s;
+    }
+    pat
 }
 
 /// The most nested type steps one `holds` question takes (rule 18).
@@ -416,8 +471,8 @@ struct Types<'t, 'l, A: Allocator + Copy> {
     lin: &'l dyn LinearFacts,
     /// Dense memo indexed by `PTy::0` (`MEMO_UNSET` = uncomputed), eliminating O(N^2) linear scans.
     memo: Vec<u8, A>,
-    /// The first ADT asked and not answered, and where.
-    unread: Option<(ItemKey, MetAt)>,
+    /// The first type summary we cannot read or represent.
+    unread: Option<NotChecked>,
     /// Where the check is now (what an unread ADT is met at).
     here: MetAt,
     bound: bool,
@@ -425,8 +480,7 @@ struct Types<'t, 'l, A: Allocator + Copy> {
     /// by-value captures hold.
     owner: ItemKey,
     /// Per closure of the body, by ordinal (`Checked::closures` row), each by-value capture's
-    /// type: `(ordinal, type)`, sorted. A closure of another item (reached through a call's
-    /// result) holds nothing here, as before (its captures are not this body's facts).
+    /// type: `(ordinal, type)`, sorted. For a foreign closure we only have its substitutions.
     caps: Vec<(u32, PTy), A>,
     /// Per `async` block of the body (not an `async fn`'s root), each by-value capture's type:
     /// `(block, coroutine ordinal, type)`. Its future (`PNode::Future(block, ..)`, or
@@ -441,14 +495,19 @@ struct Types<'t, 'l, A: Allocator + Copy> {
 
 impl<A: Allocator + Copy> Types<'_, '_, A> {
     fn note_unread(&mut self, k: ItemKey) {
-        if self.unread.is_none() {
-            self.unread = Some((k, self.here));
-        }
+        self.unread.get_or_insert(NotChecked::Fact { adt: k, at: self.here });
     }
 
-    /// The refusal for the first unread ADT, if any.
-    fn unread_refusal(&self) -> Option<NotChecked> {
-        self.unread.map(|(adt, at)| NotChecked::Fact { adt, at })
+    fn malformed_type(&mut self) -> u8 {
+        let (start, end) = match self.here {
+            MetAt::Range { lo, hi } => (lo, hi),
+            MetAt::Row { .. } => (0, 0),
+        };
+        self.unread.get_or_insert(NotChecked::Lowering(Refusal {
+            form: Form::Malformed,
+            range: blaze_typeck::Range { start, end },
+        }));
+        L
     }
 
     fn adt(&mut self, k: ItemKey) -> Option<LinearAdt> {
@@ -492,37 +551,48 @@ impl<A: Allocator + Copy> Types<'_, '_, A> {
         bits
     }
 
+    fn held_list(&mut self, list: blaze_typeck::List, depth: u32) -> u8 {
+        let Ok(children) = self.tys.list(list) else { return self.malformed_type() };
+        let mut bits = 0;
+        for &child in children {
+            bits |= self.holds_at(child, depth + 1);
+        }
+        bits
+    }
+
     fn holds_at(&mut self, t: PTy, depth: u32) -> u8 {
+        if self.unread.is_some() {
+            return L;
+        }
+        if self.bound || depth > MOST_TY_DEPTH {
+            self.bound = true;
+            return L;
+        }
         let idx = t.0 as usize;
         if let Some(b) = self.memo.get(idx).copied().filter(|&bits| bits != MEMO_UNSET) {
             return b;
-        }
-        if depth > MOST_TY_DEPTH {
-            self.bound = true;
-            return 0;
         }
         let tys = self.tys;
         let bits = match tys.node(t) {
             Ok(PNode::Adt(k, args)) => match self.adt(k) {
                 Some(a) => {
-                    let args = tys.list(args).unwrap_or(&[]);
+                    let Ok(args) = tys.list(args) else { return self.malformed_type() };
                     Self::mark_bits(a.mark) | self.apply_at(a.holds, args, depth)
                 }
-                None => 0,
+                None => L,
             },
             Ok(PNode::Param(i)) => if self.param_bits(i) != 0 { L | LINEAR_PARAM } else { 0 },
-            Ok(PNode::Tuple(l) | PNode::Record(_, l) | PNode::Union(l)) => {
-                let mut b = 0;
-                for &e in tys.list(l).unwrap_or(&[]) {
-                    b |= self.holds_at(e, depth + 1);
-                }
-                b
+            Ok(PNode::Tuple(l) | PNode::Record(_, l) | PNode::Union(l)
+                | PNode::Alias { args: l, .. } | PNode::Opaque(_, l)
+                | PNode::Dynamic(l) | PNode::ExTrait(_, l)) => self.held_list(l, depth),
+            Ok(PNode::ExProj { args, term, .. }) => {
+                self.held_list(args, depth) | self.holds_at(term, depth + 1)
             }
             Ok(PNode::Array(e, _) | PNode::Slice(e) | PNode::Pat(e, _)) => self.holds_at(e, depth + 1),
             // A closure of this body: what its by-value captures hold (rule 1, "captures of a
             // closure"), must-handle errors included (a closure is not a struct the error is
             // moved into: it hands the error to its body, which must handle it).
-            Ok(PNode::Closure { owner, ordinal, .. }) => {
+            Ok(PNode::Closure { owner, ordinal, args }) => {
                 if owner == self.owner {
                     let mut b = 0;
                     let mut i = self.caps.partition_point(|&(o, _)| o < ordinal);
@@ -535,16 +605,20 @@ impl<A: Allocator + Copy> Types<'_, '_, A> {
                     }
                     if b & L != 0 { b | LINEAR_CAPTURE } else { b }
                 } else {
-                    0
+                    self.held_list(args, depth)
                 }
             }
-            // An `async` block's future of this body: what its by-value captures hold.
-            Ok(PNode::Future(block, _, _)) => self.future_holds(block.0, true, depth),
-            Ok(PNode::Coroutine { owner, ordinal, .. }) => {
+            // The third field is the stored interior. Output belongs to the caller
+            // only once the poll completes, not to an unpolled future.
+            Ok(PNode::Future(block, _, interior)) => {
+                self.future_holds(block.0, true, depth) | self.holds_at(interior, depth + 1)
+            }
+            Ok(PNode::Coroutine { owner, ordinal, args }) => {
+                let substitutions = self.held_list(args, depth);
                 if owner == self.owner {
-                    self.future_holds(ordinal, false, depth)
+                    substitutions | self.future_holds(ordinal, false, depth)
                 } else {
-                    0
+                    substitutions
                 }
             }
             Ok(
@@ -560,20 +634,19 @@ impl<A: Allocator + Copy> Types<'_, '_, A> {
                 | PNode::Ptr(_, _)
                 | PNode::FnDef(_, _)
                 | PNode::FnPtr(_, _)
-                | PNode::Alias { .. }
-                | PNode::Opaque(_, _)
                 | PNode::Infer
                 | PNode::Error
                 | PNode::ConstValue { .. }
                 | PNode::ConstParam(_)
-                | PNode::Dynamic(_)
-                | PNode::ExTrait(_, _)
-                | PNode::ExProj { .. }
                 | PNode::ExAuto(_)
                 | PNode::Foreign(_),
-            )
-            | Err(_) => 0,
+            ) => 0,
+            Err(_) => return self.malformed_type(),
         };
+        // A truncated child is not a summary of any of its parents.
+        if self.bound || self.unread.is_some() {
+            return bits | L;
+        }
         if idx >= self.memo.len() {
             self.memo.resize(idx + 1, MEMO_UNSET);
         }
@@ -587,6 +660,13 @@ impl<A: Allocator + Copy> Types<'_, '_, A> {
     }
 
     fn apply_at(&mut self, h: Holds, args: &[PTy], depth: u32) -> u8 {
+        if args.len() > 64 && (h.args | h.args_m) != 0 {
+            self.unread.get_or_insert(NotChecked::Bound {
+                what: "the linearity check's held argument mask",
+                limit: 64,
+            });
+            return L;
+        }
         let mut b = h.fixed;
         for (i, &a) in args.iter().enumerate().take(64) {
             let bit = 1u64 << i;
@@ -819,7 +899,7 @@ pub fn check_linear<A: Allocator + Copy, F: Facts>(
             out.push(at(LinearKind::FromConst));
         }
     }
-    if let Some(why) = types.unread_refusal() {
+    if let Some(why) = types.unread {
         return Err(why);
     }
     if types.bound {
@@ -953,7 +1033,7 @@ pub fn check_linear<A: Allocator + Copy, F: Facts>(
         let mut pass = Pass::new(&c.flow, &c.hooks, &c.lower, &mut types, alloc)?;
         pass.run(args_live, consumes_params, &mut out, show.as_deref_mut(), of)?;
     }
-    if let Some(why) = types.unread_refusal() {
+    if let Some(why) = types.unread {
         return Err(why);
     }
     if types.bound {
@@ -1121,6 +1201,11 @@ pub(crate) struct DropWithFlowEnv<'p, A: Allocator> {
 
 impl<'p, A: Allocator + Copy> DropWithFlowEnv<'p, A> {
     pub(crate) fn build(flow: &'p Flow<A>, identity: &[Identity], alloc: A) -> Option<Self> {
+        let max_steps = flow.blocks.len().saturating_mul((flow.locals as usize).saturating_add(4)).saturating_add(16);
+        Self::build_with_limit(flow, identity, alloc, max_steps)
+    }
+
+    pub(super) fn build_with_limit(flow: &'p Flow<A>, identity: &[Identity], alloc: A, max_steps: usize) -> Option<Self> {
         let loan_facts = blaze_flow::loans::facts(flow, alloc).ok()?;
         let brands = Brands::new(flow, alloc);
         let nb = flow.blocks.len();
@@ -1161,12 +1246,11 @@ impl<'p, A: Allocator + Copy> DropWithFlowEnv<'p, A> {
         }
         let mut cur = Vec::with_capacity_in(words, alloc);
         cur.resize(words, 0u64);
-        let max_steps = nb.saturating_mul(n_locals.saturating_add(4)).saturating_add(16);
         let mut steps = 0usize;
         while let Some(b) = work.pop() {
             steps += 1;
             if steps > max_steps {
-                break;
+                return None;
             }
             cur.copy_from_slice(live_in[b].as_slice());
             let range = flow.blocks[b];
@@ -1234,7 +1318,7 @@ impl<'p, A: Allocator + Copy> DropWithFlowEnv<'p, A> {
         }
         let start = match self.live_position {
             Some((block, prev)) if block == blk && prev.0 <= s.0 => prev.0,
-            _ => {
+            Some(_) | None => {
                 self.live_bits.copy_from_slice(self.live_in[b].as_slice());
                 flow.blocks[b].start
             }
@@ -1265,16 +1349,19 @@ struct Pass<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> {
     children: Vec<Place, A>,
     /// Per switch statement and target index, its facts: `(stmt, target, fact)`, sorted.
     edges: Vec<(Stmt, u32, EdgeFact), A>,
+    /// The last binding of a complete by-value constructor pattern and its source.
+    destructures: Vec<(Stmt, Place), A>,
     /// Per aggregate statement: its variant (an enum's) and each operand's field.
     aggs: Vec<(Stmt, Option<u32>, Vec<u32, A>), A>,
     /// Per lowered call statement, in flow order. Source ranges can be shared.
     calls: Vec<(Stmt, Callee), A>,
     /// Keep each unmarked input substitution until its call's live contexts are known.
     generic_sinks: Vec<(Stmt, PTy, u8), A>,
-    /// Per `&mut` borrow into a whole local (`l = &mut q`, two-phase included): `(l, q)`,
-    /// sorted. A call given `l` may store into `q` anything `q`'s type holds
-    /// (`first.get_or_insert(e)`, `v.push(e)` through an autoref), so `q` is filled after it.
+    /// Sorted (local, target) may-loans, including references carried in projections.
     lends: Vec<(u32, Place), A>,
+    /// Only a single-write borrow temporary proves a specific target for a
+    /// generic sink. Absence of other may-loans is not such proof.
+    fresh_mut: Vec<(Local, Place), A>,
     /// What a row of reference type refers to, when the flow says so for its whole life: the
     /// local is assigned once, a shared borrow `l = &q` (or a copy of such a local, or a tuple
     /// field built from one: `(&due, ..)`): `(row, None, q)`, or `(tuple row, Some(j), q)` for
@@ -1331,6 +1418,9 @@ struct Row {
     bits: u8,
     open: u8,
     origin: Option<blaze_flow::flow::Span>,
+    /// An implicit by-value context move on any incoming path. Ordinary
+    /// flow move facts cannot see the destructor arguments selected here.
+    consumed_at: Option<Stmt>,
 }
 
 impl Row {
@@ -1338,6 +1428,7 @@ impl Row {
         self.bits |= other.bits;
         self.open |= other.open;
         self.origin = self.origin.or(other.origin);
+        self.consumed_at = self.consumed_at.or(other.consumed_at);
     }
 }
 
@@ -1348,6 +1439,13 @@ struct State<A: Allocator> {
     rows: Vec<Row, A>,
     dirty: Vec<Place, A>,
     listed: Vec<bool, A>,
+}
+
+/// A structural query may fail partway through, then try projected
+/// destructors. Commit its moves only after the entire query succeeds.
+struct ContextUses<'a, A: Allocator> {
+    state: &'a State<A>,
+    pending: Vec<Place, A>,
 }
 
 impl<A: Allocator> core::ops::Index<usize> for State<A> {
@@ -1446,10 +1544,12 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
             rows: Vec::new_in(alloc),
             children: Vec::new_in(alloc),
             edges: Vec::new_in(alloc),
+            destructures: Vec::new_in(alloc),
             aggs: Vec::new_in(alloc),
             calls: Vec::new_in(alloc),
             generic_sinks: Vec::new_in(alloc),
             lends: Vec::new_in(alloc),
+            fresh_mut: Vec::new_in(alloc),
             direct_ref: {
                 let mut v = Vec::with_capacity_in(m, alloc);
                 v.resize(m, None);
@@ -1563,6 +1663,7 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
         }
         p.open_rows.sort_unstable();
         p.open_rows.dedup();
+        p.find_destructures();
         for &(s, e, fmt) in hooks.aggs.iter() {
             p.at_stmt(s);
             p.agg_row(s, e, fmt);
@@ -1636,37 +1737,54 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
                 c @ (Callee::Forgets | Callee::Discriminates { .. }) => p.calls.push((s, c)),
             }
         }
-        p.find_refs();
+        p.find_refs()?;
         p.find_reach();
-        // Each `bool` switch on a variant test's result (`x.is_none()`, `!x.is_some()`: the
-        // `!` swaps the targets, not the switched value): edge 0 is `true` (lib.rs `BranchOn`,
-        // `switch(p, &[t, f])`), so the receiver is `on_true` there and `on_false` on edge 1.
         for (i, row) in flow.stmts.iter().enumerate() {
-            let StmtKind::Switch { on, .. } = row.kind else { continue };
+            let StmtKind::Switch { on, targets } = row.kind else { continue };
+            if targets.end.checked_sub(targets.start) != Some(2)
+                || !matches!(p.ty[on.index()].map(|ty| p.types.tys.node(ty)), Some(Ok(PNode::Bool)))
+            {
+                continue;
+            }
             let s = Stmt(i as u32);
+            let Some(polarity) = hooks.bool_edges(lower.body, s) else { continue };
             let Some((call, arg)) = p.tested(s, on) else { continue };
             let Some(Callee::Discriminates { adt, on_true, on_false }) = p.callee_at(call) else { continue };
             let Some(q) = p.referent(arg) else { continue };
-            if !matches!(p.adt_of(q), Some((k, _)) if k == adt) {
+            if !p.exact[q.index()] || !matches!(p.adt_of(q), Some((k, _)) if k == adt) {
                 continue;
             }
-            // Nothing between the test and the switch writes the receiver's local.
+            // tested excluded indirect effects. Check direct writes and lifetime
+            // changes too, now that the receiver is known.
             let ql = flow.places[q.index()].local;
-            let written = (call.0 + 1..s.0).any(|j| matches!(flow.stmt(Stmt(j)).kind, StmtKind::Assign { dest, .. } if flow.places[dest.index()].local == ql));
+            let written = (call.0 + 1..s.0).any(|j| {
+                let kind = flow.stmt(Stmt(j)).kind;
+                matches!(kind, StmtKind::Assign { dest, .. } | StmtKind::Call { dest, .. } if flow.places[dest.index()].local == ql)
+                    || matches!(kind, StmtKind::StorageLive(l) | StmtKind::StorageDead(l) if l == ql)
+            });
             if written {
                 continue;
             }
-            p.edges.push((s, 0, EdgeFact::Variant { at: q, v: on_true }));
-            p.edges.push((s, 1, EdgeFact::Variant { at: q, v: on_false }));
+            for (edge, truth) in polarity.into_iter().enumerate() {
+                let v = if truth { on_true } else { on_false };
+                p.edges.push((s, edge as u32, EdgeFact::Variant { at: q, v }));
+            }
         }
         p.edges.sort_unstable_by_key(|&(s, k, _)| (s, k));
         Ok(p)
     }
 
-    /// Resolve shared referents and mutable loans through the same reborrow chain.
-    fn find_refs(&mut self) {
+    /// Shared narrowing needs an exact referent. Refilling through mutable
+    /// arguments needs every possible target, regardless of statement order.
+    fn find_refs(&mut self) -> Result<(), NotChecked> {
         let flow = self.flow;
         let mut writes: Vec<(u32, Option<Place>), A> = Vec::new_in(self.alloc);
+        let mut seeds: Vec<(Place, u32), A> = Vec::new_in(self.alloc);
+        let mut forwards: Vec<(u32, u32), A> = Vec::new_in(self.alloc);
+        let mut indirect = Vec::new_in(self.alloc);
+        let bound = NotChecked::Bound {
+            what: "the linearity check's mutable loan propagation", limit: MOST_TOUCHED as u64,
+        };
         writes.resize(flow.locals as usize, (0, None));
         for row in flow.stmts.iter() {
             let (StmtKind::Assign { dest, .. } | StmtKind::Call { dest, .. }) = row.kind else { continue };
@@ -1677,17 +1795,37 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
         for row in flow.stmts.iter() {
             let StmtKind::Assign { dest, value } = row.kind else { continue };
             let d = flow.places[dest.index()];
-            if d.parent.is_some() {
-                continue;
-            }
-            let single = writes[d.local.index()].0 == 1;
+            let single = d.parent.is_none() && writes[d.local.index()].0 == 1;
+            // A store through p writes the RHS into p's targets, not p.
+            // Keep the RHS in its own graph node until those targets are known.
+            let to = if self.deref[dest.index()] {
+                let slot = flow.locals.checked_add(u32::try_from(indirect.len()).map_err(|_| bound)?).ok_or(bound)?;
+                indirect.push(d.local);
+                slot
+            } else {
+                d.local.0
+            };
+            let mut forward = |src: Place| {
+                let from = flow.places[src.index()].local;
+                if from.0 != to {
+                    forwards.push((from.0, to));
+                }
+            };
             match value {
-                Value::Borrow { kind: kind @ (BorrowKind::Shared | BorrowKind::Mut | BorrowKind::TwoPhase), place, .. } => {
+                Value::Borrow { kind: kind @ (BorrowKind::Shared | BorrowKind::Mut | BorrowKind::TwoPhase | BorrowKind::Out), place, .. } => {
                     // A partial-borrow view still lends the owning struct.
                     let mut target = place;
                     while let Some(Proj::Fields(_)) = flow.places[target.index()].proj {
                         let Some(up) = flow.places[target.index()].parent else { break };
                         target = up;
+                    }
+                    if kind != BorrowKind::Shared {
+                        // &mut *r also lends every target r may name. A target
+                        // behind a dereference itself is handled through OPEN.
+                        forward(target);
+                        if !self.untracked(target) {
+                            seeds.push((target, to));
+                        }
                     }
                     // coerce_borrowed inserts &*tmp or &mut *tmp. Only a
                     // single-write borrow temporary proves the original place.
@@ -1701,17 +1839,19 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
                     }
                     if single && matches!(self.lower.identity.get(d.local.index()), Some(Identity::Temp(..))) {
                         writes[d.local.index()].1 = Some(target);
-                    }
-                    if kind == BorrowKind::Shared {
-                        if single {
-                            self.direct_ref[dest.index()] = Some(target);
+                        if matches!(kind, BorrowKind::Mut | BorrowKind::TwoPhase) {
+                            self.fresh_mut.push((d.local, target));
                         }
-                    } else {
-                        self.lends.push((d.local.0, target));
+                    }
+                    if kind == BorrowKind::Shared && single {
+                        self.direct_ref[dest.index()] = Some(target);
                     }
                 }
-                Value::Use(..) | Value::Aggregate(..) if !single => continue,
                 Value::Use(Operand::Copy(src) | Operand::Move(src)) => {
+                    forward(src);
+                    if !single {
+                        continue;
+                    }
                     if matches!(value, Value::Use(Operand::Move(_)))
                         && matches!(self.lower.identity.get(d.local.index()), Some(Identity::Temp(..)))
                     {
@@ -1727,6 +1867,14 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
                 }
                 // A tuple built in place (`(&due, self.exited)`): its field `j` is operand `j`.
                 Value::Aggregate(ops) => {
+                    for &o in flow.ops(ops) {
+                        if let Operand::Copy(src) | Operand::Move(src) = o {
+                            forward(src);
+                        }
+                    }
+                    if !single {
+                        continue;
+                    }
                     let Some(t) = self.ty.get(dest.index()).copied().flatten() else { continue };
                     if !matches!(self.types.tys.node(t), Ok(PNode::Tuple(_))) {
                         continue;
@@ -1746,12 +1894,66 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
                         }
                     }
                 }
-                Value::Borrow { kind: BorrowKind::Shallow | BorrowKind::Out, .. }
+                Value::Borrow { kind: BorrowKind::Shallow, .. }
                 | Value::Use(Operand::Const) => {}
             }
         }
-        self.lends.sort_unstable_by_key(|&(l, q)| (l, q.index()));
+        self.fresh_mut.sort_unstable_by_key(|&(l, _)| l);
         self.field_refs.sort_stable_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)), self.alloc);
+        if seeds.is_empty() {
+            return Ok(());
+        }
+        // One visit per (target, local) per round, even for loops and multiple writes.
+        // Projections share the local's union, so no field row is required to
+        // forward a reference through an aggregate or a whole-local move.
+        seeds.sort_unstable();
+        seeds.dedup();
+        forwards.sort_unstable();
+        forwards.dedup();
+        let mut seen: Vec<Option<Place>, A> = Vec::new_in(self.alloc);
+        seen.resize(flow.locals as usize + indirect.len(), None);
+        let mut stack = Vec::new_in(self.alloc);
+        let mut budget = MOST_TOUCHED;
+        loop {
+            for &(target, start) in seeds.iter() {
+                stack.push(start);
+                while let Some(l) = stack.pop() {
+                    if seen[l as usize] == Some(target) {
+                        continue;
+                    }
+                    seen[l as usize] = Some(target);
+                    let lo = forwards.partition_point(|&(a, _)| a < l);
+                    let hi = forwards.partition_point(|&(a, _)| a <= l);
+                    budget = budget.checked_sub(1 + hi - lo).ok_or(bound)?;
+                    if l < flow.locals {
+                        self.lends.push((l, target));
+                    }
+                    stack.extend(forwards[lo..hi].iter().map(|&(_, to)| to));
+                }
+            }
+            self.lends.sort_unstable();
+            // New aliases from one store can expose another store's targets.
+            // Add edges monotonically, sharing the work bound across rounds.
+            let previous = forwards.len();
+            for (i, &pointer) in indirect.iter().enumerate() {
+                let targets = self.mutable_loans_into(pointer);
+                budget = budget.checked_sub(1 + targets.len()).ok_or(bound)?;
+                let slot = flow.locals + i as u32;
+                forwards.extend(targets.iter().map(|&(_, q)| (slot, flow.places[q.index()].local.0)));
+            }
+            if forwards.len() == previous {
+                break;
+            }
+            forwards.sort_unstable();
+            forwards.dedup();
+            if forwards.len() == previous {
+                break;
+            }
+            budget = budget.checked_sub(seen.len()).ok_or(bound)?;
+            self.lends.clear();
+            seen.fill(None);
+        }
+        Ok(())
     }
 
     /// [`Pass::touched`]. Over the whole flow (in no order, so sound for any path): local `a`
@@ -1876,7 +2078,7 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
         &self.lends[lo..hi]
     }
 
-    fn generic_sink_at(&mut self, s: Stmt, args: blaze_flow::flow::Ops) -> u8 {
+    fn generic_sink_at(&mut self, st: &State<A>, s: Stmt, args: blaze_flow::flow::Ops) -> u8 {
         let flow = self.flow;
         let start = self.generic_sinks.partition_point(|&(stmt, ..)| stmt < s);
         let mut bad = 0;
@@ -1913,7 +2115,8 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
                     {
                         continue;
                     }
-                    let &[(_, q)] = self.mutable_loans_into(row.local) else { continue };
+                    let Ok(index) = self.fresh_mut.binary_search_by_key(&row.local, |&(l, _)| l) else { continue };
+                    let q = self.fresh_mut[index].1;
                     if self.ty[q.index()] != Some(ty) || self.untracked(q) {
                         continue;
                     }
@@ -1921,7 +2124,7 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
                     q
                 };
                 let local = flow.places[source.index()].local;
-                if self.resolve_at(ty, Some(local), s) != Some(Ok(())) {
+                if self.resolve_at(&mut ContextUses { state: st, pending: Vec::new_in(self.alloc) }, ty, Some(local), s) != Some(Ok(())) {
                     bad |= bits;
                     break;
                 }
@@ -1930,7 +2133,7 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
             // cannot discharge an unresolved &mut T. Loans alone suffice
             // only when each input has its own proven source.
             let ambient = loans != mutable_inputs || (!direct && (loans == 0 || loans != flow.ops(args).len()));
-            if ambient && self.resolve_at(ty, None, s) != Some(Ok(())) {
+            if ambient && self.resolve_at(&mut ContextUses { state: st, pending: Vec::new_in(self.alloc) }, ty, None, s) != Some(Ok(())) {
                 bad |= bits;
             }
         }
@@ -1938,13 +2141,16 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
     }
 
     /// The call whose `bool` result switch `s` switches on, in the same block with nothing
-    /// between them but copies of it, storage markers, mentions, activations and writes to
+    /// between them but copies of it, storage markers, mentions and writes to
     /// places not behind a reference (a call, a drop or a write through a reference may change
     /// the tested place): the call and its first argument's place.
     fn tested(&self, s: Stmt, on: Place) -> Option<(Stmt, Place)> {
         let flow = self.flow;
         let b = flow.stmt_block[s.index()];
         let start = flow.blocks[b.index()].start;
+        if flow.places[on.index()].parent.is_some() {
+            return None;
+        }
         let mut want = on;
         let mut j = s.0;
         while j > start {
@@ -1955,8 +2161,10 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
                     let (Operand::Copy(a) | Operand::Move(a)) = *flow.ops(args).first()? else { return None };
                     return Some((Stmt(j), a));
                 }
-                StmtKind::Assign { dest, .. } if dest == want || self.deref[dest.index()] => return None,
-                StmtKind::Assign { .. } | StmtKind::StorageLive(_) | StmtKind::StorageDead(_) | StmtKind::Mention(_) | StmtKind::Activate(_) => {}
+                StmtKind::Assign { value: Value::Borrow { kind: BorrowKind::Mut | BorrowKind::TwoPhase | BorrowKind::Out, .. }, .. }
+                | StmtKind::Activate(_) => return None,
+                StmtKind::Assign { dest, .. } if flow.places[dest.index()].local == flow.places[want.index()].local || self.deref[dest.index()] => return None,
+                StmtKind::Assign { .. } | StmtKind::StorageLive(_) | StmtKind::StorageDead(_) | StmtKind::Mention(_) => {}
                 StmtKind::Call { .. } | StmtKind::Drop(_) | StmtKind::Goto(_) | StmtKind::Switch { .. }
                 | StmtKind::Suspend { .. } | StmtKind::Return | StmtKind::Unreachable => return None,
             }
@@ -2040,7 +2248,7 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
         }
         let Some((k, args)) = self.adt_of(at) else { return false };
         let body = self.lower.body;
-        let p = self.strip(pat);
+        let p = strip(self.lower.body, pat);
         match narrowing(body, p) {
             Narrow::Or(alts) => {
                 let alts = body.pat_lists.get(alts.range()).unwrap_or(&[]);
@@ -2168,7 +2376,9 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
             Ok(PNode::Array(e, _) | PNode::Slice(e) | PNode::Pat(e, _)) => (0, self.types.holds(e)),
             // A closure value: its captures are parts no row covers (`Types::holds`).
             // So is an `async` block's future (`Types::futs`).
-            Ok(PNode::Closure { .. } | PNode::Future(..) | PNode::Coroutine { .. }) => (0, self.types.holds(t)),
+            Ok(PNode::Closure { .. } | PNode::Future(..) | PNode::Coroutine { .. }
+                | PNode::Alias { .. } | PNode::Opaque(..) | PNode::Dynamic(_)
+                | PNode::ExTrait(..) | PNode::ExProj { .. }) => (0, self.types.holds(t)),
             Ok(
                 PNode::Bool
                 | PNode::Char
@@ -2182,15 +2392,10 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
                 | PNode::Ptr(_, _)
                 | PNode::FnDef(_, _)
                 | PNode::FnPtr(_, _)
-                | PNode::Alias { .. }
-                | PNode::Opaque(_, _)
                 | PNode::Infer
                 | PNode::Error
                 | PNode::ConstValue { .. }
                 | PNode::ConstParam(_)
-                | PNode::Dynamic(_)
-                | PNode::ExTrait(_, _)
-                | PNode::ExProj { .. }
                 | PNode::ExAuto(_)
                 | PNode::Foreign(_),
             )
@@ -2222,25 +2427,14 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
         }
     }
 
-    /// `pat` with its `x @` bindings taken off.
-    fn strip(&self, pat: PatId) -> PatId {
-        let body = self.lower.body;
-        let mut p = pat;
-        for _ in 0..MOST_PATH {
-            let Some(Pat::Bind { sub: Some(s), .. }) = body.pats.get(p.ix()) else { break };
-            p = *s;
-        }
-        p
-    }
-
-    /// The constructor pattern `p` (already [`Pass::strip`]ped): its ADT, variant and each
+    /// The constructor pattern `p` (already [`strip`]ped): its ADT, variant and each
     /// subpattern with the field it matches. `None`: not a constructor's pattern (a constant's
     /// path, a literal), more subpatterns than fields, or a field the facts do not name: no
     /// narrowing by it (stricter).
     fn ctor_fields(&mut self, p: PatId) -> Option<(ItemKey, u32, Vec<(u32, PatId), A>)> {
         let body = self.lower.body;
         let shape = *body.pats.get(p.ix())?;
-        let Some(Def::Ctor { adt, variant: v, .. }) = self.lower.pat_def(p) else { return None };
+        let Ok((adt, v)) = self.lower.variant_of(p) else { return None };
         let list = if let Pat::TupleStruct { elems, rest, .. } = shape {
             let n = self.types.field_count(adt, v);
             self.tuple_fields(elems, rest, n as usize)?
@@ -2279,7 +2473,7 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
     /// must-handle mark of an error an unguarded variant test consumes. Unknown: everything.
     fn residual(&mut self, pat: PatId, unguarded: bool, depth: u32) -> u8 {
         let body = self.lower.body;
-        let p = self.strip(pat);
+        let p = strip(self.lower.body, pat);
         let Some(&t) = self.lower.ck.pat_ty.get(p.ix()) else { return L | M };
         if depth > MOST_PATH as u32 {
             return self.types.holds(t);
@@ -2339,7 +2533,7 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
             return;
         }
         let body = self.lower.body;
-        let p = self.strip(pat);
+        let p = strip(self.lower.body, pat);
         match narrowing(body, p) {
             Narrow::Or(alts) => {
                 for &a in body.pat_lists.get(alts.range()).unwrap_or(&[]) {
@@ -2427,11 +2621,11 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
         }
     }
 
-    /// Every row of `p` set as a value of its type it knows nothing of (a call's result).
+    /// A call may store anything of the target's type or leave it untouched.
+    /// Its result, unlike a loan target, is cleared first by the caller.
     fn fill(&self, st: &mut State<A>, p: Place) {
         for q in self.subtree(p) {
-            st[q].bits = self.own[q] | (self.rest[q] << REST_SHIFT);
-            st[q].origin = None;
+            st[q].bits |= self.own[q] | (self.rest[q] << REST_SHIFT);
         }
     }
 
@@ -2468,10 +2662,9 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
     /// `dest` (already zeroed) written from the snapshot `src` (rows of the source with their
     /// bits, as paths from it).
     ///
-    /// A row with a counterpart keeps its `OWN` bits, and of its `REST` bits only those its own
-    /// uncovered parts can hold (its `rest` column): the source's `REST` speaks of the parts no
-    /// SOURCE row covers, and a part a `dest` row covers is that row's to carry (the `else`
-    /// arm below gives it what its type holds). Copied whole, a `REST` bit of a part `dest`
+    /// A matched row initially keeps *all* the source bits, even when the target's
+    /// type erases its payload. Only an actual expansion into child rows of the same
+    /// composite can discharge a parent's `REST`. Copied whole, a `REST` bit of a part `dest`
     /// covers stays on the parent after each covering row is moved out: `let (l, n, c) = r?;`,
     /// where `r?`'s value is a move from the `Continue` field (no rows under it) into a
     /// temporary the pattern splits into `.0`, `.1`, `.2` (blaze-cli peer.rs `run`, check-13).
@@ -2479,7 +2672,11 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
     /// second loop), so nothing the source may hold is lost.
     fn write_from(&self, st: &mut State<A>, dest: Place, src: Place, snap: &[SavedRow]) {
         for q in self.subtree(dest) {
-            let Some((path, n)) = self.path(dest, Place(q as u32)) else { continue };
+            let Some((path, n)) = self.path(dest, Place(q as u32)) else {
+                // The reverse walk below also retains any erased source payload.
+                st[q].bits = self.own[q] | (self.rest[q] << REST_SHIFT);
+                continue;
+            };
             let (r, whole) = self.descend(src, &path[..n]);
             // Per-local rows are built in place index order. Filtering to a subtree
             // preserves that order and each place appears in the snapshot at most once.
@@ -2487,13 +2684,28 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
                 let (_, b, o) = snap[i];
                 (b, o)
             });
-            st[q].bits = if whole {
-                (bits & OWN) | (bits & (self.rest[q] << REST_SHIFT))
-            } else if bits >> REST_SHIFT != 0 {
-                self.own[q] | (self.rest[q] << REST_SHIFT)
+            let rest = bits >> REST_SHIFT;
+            if whole {
+                st[q].bits = bits;
             } else {
-                0
-            };
+                let expanded = rest & (self.own[q] | self.rest[q]);
+                st[q].bits = (rest & self.own[q]) | ((rest & self.rest[q]) << REST_SHIFT);
+                if expanded != 0 {
+                    // Rows are parent-first. The matched prefix was already copied
+                    // and can lose only kinds this child just took responsibility for.
+                    let prefix = self.flow.place(r).depth - self.flow.place(src).depth;
+                    let d = self.flow.ancestor(Place(q as u32), self.flow.place(dest).depth + prefix).index();
+                    if self.ty[d] == self.ty[r.index()]
+                        && matches!(self.ty[d].map(|t| self.types.tys.node(t)),
+                            Some(Ok(PNode::Tuple(_) | PNode::Record(..) | PNode::Union(_) | PNode::Adt(..))))
+                    {
+                        st[d].bits &= !((expanded & !self.rest[d]) << REST_SHIFT);
+                        if st[d].bits == 0 {
+                            st[d].origin = None;
+                        }
+                    }
+                }
+            }
             st[q].origin = if st[q].bits != 0 { orig } else { None };
         }
         // A source row with no counterpart under `dest`: its bits go into the deepest one.
@@ -2501,8 +2713,10 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
             if bits == 0 {
                 continue;
             }
-            let Some((path, n)) = self.path(src, Place(r as u32)) else { continue };
-            let (d, whole) = self.descend(dest, &path[..n]);
+            let (d, whole) = match self.path(src, Place(r as u32)) {
+                Some((path, n)) => self.descend(dest, &path[..n]),
+                None => (dest, false),
+            };
             if !whole {
                 st[d.index()].bits |= ((bits & OWN) | (bits >> REST_SHIFT)) << REST_SHIFT;
                 if st[d.index()].origin.is_none() {
@@ -2530,12 +2744,90 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
         }
     }
 
-    /// The moved place's rows cleared, and every row above it no longer whole.
+    /// Plain `let` patterns do not switch. Use the binding initializers emitted by
+    /// `bind_walk` for both lets and arms, after any guard has succeeded. A field
+    /// access outside the pattern, or a later reassignment of a binding, cannot
+    /// complete a destructure. Each field must come from the same owned place.
+    fn find_destructures(&mut self) {
+        let lower = self.lower;
+        if lower.ck.pat_defs.column::<0>().is_empty() || !self.own.iter().any(|&bits| bits & L != 0) {
+            return;
+        }
+        let flow = self.flow;
+        let mut initializers = Vec::new_in(self.alloc);
+        initializers.resize(flow.locals as usize, (0u32, None));
+        for (i, pair) in flow.stmts.windows(2).enumerate() {
+            let StmtKind::StorageLive(local) = pair[0].kind else { continue };
+            let (count, init) = &mut initializers[local.index()];
+            *count += 1;
+            if let StmtKind::Assign { dest, value: Value::Use(op) } = pair[1].kind
+                && dest == flow.local_place(local)
+                && let (Operand::Move(src) | Operand::Copy(src)) = op
+            {
+                *init = Some((Stmt(i as u32 + 1), src, matches!(op, Operand::Move(_))));
+            }
+        }
+        'pattern: for &p in lower.ck.pat_defs.column::<0>() {
+            let Some(Pat::Struct { .. } | Pat::TupleStruct { .. }) = lower.body.pats.get(p.ix()) else { continue };
+            let Ok((k, v)) = lower.variant_of(p) else { continue };
+            let Some(a) = self.types.lin.adt(k) else { continue };
+            if a.mark != Mark::Linear || a.holder || a.boxed || lower.facts.adt(k).is_none_or(|adt| adt.drop_impl) {
+                continue;
+            }
+            let Some((_, _, fields)) = self.ctor_fields(p) else { continue };
+            if fields.is_empty() || self.types.lin.field_count(k, v) != Some(fields.len() as u32) {
+                continue;
+            }
+            let mut base = None;
+            let mut last = Stmt(0);
+            let mut moved = false;
+            for (i, &(f, pat)) in fields.iter().enumerate() {
+                if f as usize != i || !matches!(lower.body.pats.get(pat.ix()),
+                    Some(Pat::Bind { ann, sub: None, .. }) if ann.by_ref.is_none())
+                {
+                    continue 'pattern;
+                }
+                let Some(l) = lower.get_pat_local(pat) else { continue 'pattern };
+                if !matches!(lower.identity.get(l as usize), Some(Identity::Binding(binding)) if *binding == pat) {
+                    continue 'pattern;
+                }
+                // An or-pattern can initialize the same local in multiple blocks.
+                // A single initializer cannot stand for the other alternatives.
+                let Some(&(1, Some((s, src, by_move)))) = initializers.get(l as usize) else { continue 'pattern };
+                let row = flow.places[src.index()];
+                let Some(parent) = row.parent else { continue 'pattern };
+                if row.proj != Some(Proj::Field(f)) || self.deref[src.index()]
+                    || base.is_some_and(|b| b != parent || flow.stmt_block[last.index()] != flow.stmt_block[s.index()])
+                {
+                    continue 'pattern;
+                }
+                base = Some(parent);
+                last = last.max(s);
+                moved |= by_move;
+            }
+            let Some(mut at) = base else { continue };
+            if a.is_enum {
+                let row = flow.places[at.index()];
+                let Some(parent) = row.parent else { continue };
+                if row.proj != Some(Proj::Downcast(v)) || !moved {
+                    continue;
+                }
+                at = parent;
+            }
+            if self.adt_of(at).is_some_and(|(adt, _)| adt == k) {
+                self.destructures.push((last, at));
+            }
+        }
+        self.destructures.sort_unstable();
+    }
+
+    /// A projection move does not discharge its enclosing linear obligations.
+    /// Must-handle values retain their existing payload-consumption rule.
     fn moved(&self, st: &mut State<A>, p: Place) {
         self.zero(st, p);
         let mut cur = self.flow.places[p.index()].parent;
         while let Some(a) = cur {
-            st[a.index()].bits &= !OWN;
+            st[a.index()].bits &= !M;
             cur = self.flow.places[a.index()].parent;
         }
     }
@@ -2547,7 +2839,7 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
     /// Resolve the old value at a drop or overwrite. A partially moved aggregate may
     /// have only projected rows left. Never excuse a live own mark or uncovered field
     /// on the strength of a different field's destructor.
-    fn drop_finding(&mut self, st: &State<A>, p: Place, s: Stmt, bits: u8, ordinary: LinearKind) -> Option<LinearKind> {
+    fn drop_finding(&mut self, st: &mut State<A>, p: Place, s: Stmt, bits: u8, ordinary: LinearKind) -> Option<LinearKind> {
         if bits == 0 {
             return None;
         }
@@ -2556,20 +2848,40 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
         }
         let local = self.flow.places[p.index()].local;
         let Some(ty) = self.ty[p.index()] else { return Some(ordinary) };
-        let whole = self.resolve_at(ty, Some(local), s);
+        let mut uses = ContextUses { state: st, pending: Vec::new_in(self.alloc) };
+        let finding = self.drop_error(&mut uses, p, ty, local, s, ordinary);
+        let ContextUses { pending, .. } = uses;
+        if finding.is_none() && ordinary != LinearKind::HeldByFnClosure {
+            // A joined row proves only that the destructor MAY run. Its
+            // implicit argument move cannot discharge another obligation on
+            // paths where the value was already moved or the variant empty.
+            if pending.iter().any(|&lp| self.content(st, lp) != 0) {
+                return Some(LinearKind::DropWithMissing);
+            }
+            for &lp in pending.iter() {
+                st[lp.index()].consumed_at = Some(s);
+            }
+        }
+        finding
+    }
+
+    fn drop_error(&mut self, uses: &mut ContextUses<'_, A>, p: Place, ty: PTy, local: Local, s: Stmt, ordinary: LinearKind) -> Option<LinearKind> {
+        let whole = self.resolve_at(uses, ty, Some(local), s);
+        let st = uses.state;
         if whole == Some(Ok(())) {
             return None;
         }
         if self.guarded_field(p.index()) || self.deref[p.index()] || st[p.index()].bits != 0 {
             return Some(whole.and_then(Result::err).unwrap_or(ordinary));
         }
+        uses.pending.clear();
         for i in 0..self.rows[local.index()].len() {
             let q = self.rows[local.index()][i] as usize;
             if st[q].bits == 0 || !self.flow.is_prefix(p, Place(q as u32)) {
                 continue;
             }
             let Some(ty) = self.ty[q] else { return Some(ordinary) };
-            match self.resolve_at(ty, Some(local), s) {
+            match self.resolve_at(uses, ty, Some(local), s) {
                 Some(Ok(())) => {}
                 Some(Err(kind)) => return Some(kind),
                 None => return Some(ordinary),
@@ -2578,22 +2890,24 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
         None
     }
 
-    fn resolve_at(&mut self, ty: PTy, source: Option<Local>, s: Stmt) -> Option<Result<(), LinearKind>> {
-        self.resolve_captures(ty, source, s, 0)
+    fn resolve_at(&mut self, uses: &mut ContextUses<'_, A>, ty: PTy, source: Option<Local>, s: Stmt) -> Option<Result<(), LinearKind>> {
+        self.resolve_captures(uses, ty, source, s, 0)
     }
 
     // Closure environments have no nominal ADT head. Discharge every owned capture
     // in the enclosing flow, without lending its capabilities to the closure body.
-    fn resolve_captures(&mut self, ty: PTy, source: Option<Local>, s: Stmt, depth: u32) -> Option<Result<(), LinearKind>> {
+    fn resolve_captures(&mut self, uses: &mut ContextUses<'_, A>, ty: PTy, source: Option<Local>, s: Stmt, depth: u32) -> Option<Result<(), LinearKind>> {
         if depth >= MOST_TY_DEPTH {
             return None;
         }
         let bits = self.types.holds_at(ty, 0);
-        if bits & (M | LINEAR_PARAM) != 0 {
+        // A move may have preserved an obligation erased from the destination
+        // type. Resolving that type alone cannot prove teardown of the payload.
+        if bits & L == 0 || bits & (M | LINEAR_PARAM) != 0 {
             return None;
         }
         if bits & LINEAR_CAPTURE == 0 {
-            return self.resolve_binding(ty, source, s);
+            return self.resolve_binding(uses, ty, source, s);
         }
         let tys = self.types.tys;
         let node = tys.node(ty).ok()?;
@@ -2603,22 +2917,32 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
         if let PNode::Adt(k, list) = node {
             let a = self.types.adt(k)?;
             if a.mark != Mark::None || a.holder || a.boxed || a.holds.fixed != 0 {
-                match self.resolve_binding(ty, source, s)? {
+                match self.resolve_binding(uses, ty, source, s)? {
                     Ok(()) => {}
                     Err(kind) => return Some(Err(kind)),
                 }
             }
-            return self.resolve_elements(tys.list(list).ok()?, a.holds.args, source, s, depth);
+            return self.resolve_elements(uses, tys.list(list).ok()?, a.holds.args, source, s, depth);
         }
         if let PNode::Tuple(list) | PNode::Record(_, list) | PNode::Union(list) = node {
             let elems = tys.list(list).ok()?;
-            if elems.len() > 64 {
-                return None;
-            }
-            return self.resolve_elements(elems, u64::MAX, source, s, depth);
+            return self.resolve_elements(uses, elems, u64::MAX, source, s, depth);
         }
-        if let PNode::Array(elem, _) = node {
-            return self.resolve_captures(elem, source, s, depth + 1);
+        if let PNode::Array(elem, len) = node {
+            let count = tys.value_u64(len);
+            if count == Some(0) {
+                return Some(Ok(()));
+            }
+            let before = uses.pending.len();
+            if let Err(kind) = self.resolve_captures(uses, elem, source, s, depth + 1)? {
+                return Some(Err(kind));
+            }
+            // Only non-Copy moves change the next element's available contexts.
+            // Avoid exponential work for nested arrays of reusable contexts.
+            if count == Some(1) || uses.pending.len() == before {
+                return Some(Ok(()));
+            }
+            return self.resolve_captures(uses, elem, source, s, depth + 1);
         }
         let PNode::Closure { owner, ordinal, .. } = node else { return None };
         if owner != self.types.owner {
@@ -2635,7 +2959,7 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
             if bits == 0 {
                 continue;
             }
-            match self.resolve_captures(capture, source, s, depth + 1)? {
+            match self.resolve_captures(uses, capture, source, s, depth + 1)? {
                 Ok(()) => resolved = true,
                 Err(kind) => return Some(Err(kind)),
             }
@@ -2643,19 +2967,22 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
         resolved.then_some(Ok(()))
     }
 
-    fn resolve_elements(&mut self, elems: &[PTy], held: u64, source: Option<Local>, s: Stmt, depth: u32) -> Option<Result<(), LinearKind>> {
-        for (i, &elem) in elems.iter().take(64).enumerate() {
+    fn resolve_elements(&mut self, uses: &mut ContextUses<'_, A>, elems: &[PTy], held: u64, source: Option<Local>, s: Stmt, depth: u32) -> Option<Result<(), LinearKind>> {
+        if elems.len() > 64 {
+            return None;
+        }
+        for (i, &elem) in elems.iter().enumerate() {
             if held & (1u64 << i) == 0 || self.types.holds(elem) == 0 {
                 continue;
             }
-            if let Err(kind) = self.resolve_captures(elem, source, s, depth + 1)? {
+            if let Err(kind) = self.resolve_captures(uses, elem, source, s, depth + 1)? {
                 return Some(Err(kind));
             }
         }
         Some(Ok(()))
     }
 
-    fn resolve_binding(&mut self, p_ty: PTy, source: Option<Local>, s: Stmt) -> Option<Result<(), LinearKind>> {
+    fn resolve_binding(&mut self, uses: &mut ContextUses<'_, A>, p_ty: PTy, source: Option<Local>, s: Stmt) -> Option<Result<(), LinearKind>> {
         if !self.types.lin.may_have_drop_with(self.types.tys, p_ty) {
             return None;
         }
@@ -2760,8 +3087,11 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
                 };
                 (base, form, shared)
             };
-            let (init, uninit) = env.loan_facts.init.place_state_at(flow, blk, s, lp);
-            let initialized = init && !uninit;
+            // Static is the flow proof of definite initialization at the
+            // root and no possibly moved descendant (Open is insufficient).
+            let initialized = uses.state[lp.index()].consumed_at.is_none()
+                && !uses.pending.contains(&lp)
+                && blaze_flow::moves::drop_kind(flow, &env.loan_facts.init, s, lp) == blaze_flow::DropKind::Static;
             let borrow = if flow.loans.is_empty() {
                 BorrowState::Unborrowed
             } else {
@@ -2864,7 +3194,26 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
             env.candidates.push(DropWithCandidate { base_ty, form, converted: true, ..provider });
         }
         env.candidates.sort_unstable_by_key(|c| (core::cmp::Reverse(c.depth), c.converted, c.local));
-        lin.resolve_drop_with(tys, p_ty, &env.candidates)
+        lin.resolve_drop_with_tracking(tys, p_ty, &env.candidates, &mut |local, by_value| {
+            let binding = env.candidates.iter().find(|c| c.local == local && !c.converted)
+                .ok_or(LinearKind::DropWithMissing)?;
+            let lp = flow.local_place(Local(local));
+            if !binding.initialized || uses.pending.contains(&lp) {
+                return Err(LinearKind::DropWithUninitialized);
+            }
+            if by_value {
+                if binding.form != BindingForm::Owned {
+                    return Err(LinearKind::DropWithMissing);
+                }
+                if !matches!(lower.is_copy_pty_ans(binding.base_ty, lower.body.root), Ok(crate::lower::CopyAns::Copy)) {
+                    if binding.borrow != BorrowState::Unborrowed {
+                        return Err(LinearKind::DropWithBlockedByBorrow);
+                    }
+                    uses.pending.push(lp);
+                }
+            }
+            Ok(())
+        })
     }
 
     /// A drop point: what `p` still holds is reported (when `out` is given) and cleared.
@@ -2877,9 +3226,9 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
             }
             return;
         }
-        if let Some(out) = out {
-            let bits = self.ending_content(st, p);
-            if let Some(kind) = self.drop_finding(st, p, s, bits, LinearKind::Dropped) {
+        let bits = self.ending_content(st, p);
+        if let Some(kind) = self.drop_finding(st, p, s, bits, LinearKind::Dropped) {
+            if let Some(out) = out {
                 let span = self.subtree(p).filter(|&q| st[q].bits != 0)
                     .find_map(|q| st[q].origin).unwrap_or(self.flow.stmt(s).span);
                 Self::found(out, span, kind, bits);
@@ -2888,14 +3237,15 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
         self.zero(st, p);
     }
 
-    fn check_referent(&mut self, st: &State<A>, p: Place, s: Stmt, out: Option<&mut Vec<LinearFinding, A>>) {
-        let Some(out) = out else { return };
+    fn check_referent(&mut self, st: &mut State<A>, p: Place, s: Stmt, out: Option<&mut Vec<LinearFinding, A>>) {
         if st[p.index()].open == 0 {
             return;
         }
         let bits = self.type_holds(p);
         if let Some(kind) = self.drop_finding(st, p, s, bits, LinearKind::BehindRef) {
-            Self::found(out, self.flow.stmt(s).span, kind, bits);
+            if let Some(out) = out {
+                Self::found(out, self.flow.stmt(s).span, kind, bits);
+            }
         }
     }
 
@@ -2903,6 +3253,21 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
     fn step(&mut self, s: Stmt, st: &mut State<A>, mut out: Option<&mut Vec<LinearFinding, A>>) {
         self.at_stmt(s);
         let row = self.flow.stmt(s);
+        // Replay from the fixed point sees every use reachable from a
+        // move, including uses on a back edge. A shallow whole-local write
+        // (including StorageDead) does not read the old value.
+        if let Some(out) = out.as_deref_mut().filter(|_| self.drop_with_env.is_some()) {
+            blaze_flow::loans::for_each_access(self.flow, s, |access| {
+                let place = self.flow.places[access.place.index()];
+                if access.write && !access.deep && place.parent.is_none() {
+                    return;
+                }
+                let root = self.flow.local_place(place.local);
+                if let Some(at) = st[root.index()].consumed_at {
+                    Self::found(out, self.flow.stmt(at).span, LinearKind::DropWithUninitialized, L);
+                }
+            });
+        }
         match row.kind {
             StmtKind::Assign { dest, value } => {
                 match value {
@@ -2911,6 +3276,9 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
                         self.snapshot(st, src, &mut snap);
                         if matches!(value, Value::Use(Operand::Move(_))) {
                             self.moved(st, src);
+                        }
+                        if let Ok(i) = self.destructures.binary_search_by_key(&s, |&(stmt, _)| stmt) {
+                            st[self.destructures[i].1.index()].bits &= !L;
                         }
                         self.write_dest(st, dest, s, out.as_deref_mut());
                         if !self.untracked(dest) {
@@ -2937,38 +3305,37 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
             StmtKind::Call { args, dest } => {
                 let kind = self.callee_at(s);
                 if let Some(out) = out.as_deref_mut() {
-                    let bits = self.generic_sink_at(s, args);
+                    let bits = self.generic_sink_at(st, s, args);
                     if bits != 0 {
                         Self::found(out, row.span, LinearKind::GenericSink, bits);
                     }
                 }
-                let mut given = 0u8;
                 for &o in self.flow.ops(args).iter() {
                     let Operand::Move(p) = o else { continue };
-                    let c = self.content(st, p);
-                    if kind == Some(Callee::Forgets) && c != 0 {
-                        if let Some(out) = out.as_deref_mut() {
+                    if kind == Some(Callee::Forgets) {
+                        let c = self.content(st, p);
+                        if let Some(out) = out.as_deref_mut().filter(|_| c != 0) {
                             Self::found(out, row.span, LinearKind::Forgotten, c);
                         }
                     }
-                    given |= c;
                     self.moved(st, p);
                 }
-                // A marked value given by value to a call that is also lent `&mut q` may now be
-                // held by `q` (`first.get_or_insert(e)`, `v.push(e)`): `q` holds what its type
-                // can, so its drop is the finding (linear.md rule 4). A call given no marked value
-                // stores none.
-                if given != 0 && kind != Some(Callee::Forgets) {
+                // The callee can construct a fresh marked value even if none
+                // of its arguments carried one by value.
+                if kind != Some(Callee::Forgets) {
                     for &o in self.flow.ops(args).iter() {
                         let (Operand::Move(a) | Operand::Copy(a)) = o else { continue };
-                        let ar = self.flow.places[a.index()];
-                        if ar.parent.is_some() {
+                        // Aggregate projections share their root's loan set. A
+                        // scalar field cannot carry its sibling's reference.
+                        if let Some(ty) = self.ty[a.index()]
+                            && matches!(self.types.tys.node(ty), Ok(PNode::Bool | PNode::Char | PNode::Int(_)
+                                | PNode::Uint(_) | PNode::Float(_) | PNode::Str | PNode::Never))
+                        {
                             continue;
                         }
+                        let ar = self.flow.places[a.index()];
                         for &(_, q) in self.mutable_loans_into(ar.local) {
-                            if !self.untracked(q) {
-                                self.fill(st, q);
-                            }
+                            self.fill(st, q);
                         }
                     }
                 }
@@ -2983,6 +3350,7 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
             StmtKind::StorageLive(l) => {
                 let p = self.flow.local_place(l);
                 self.zero(st, p);
+                st[p.index()].consumed_at = None;
             }
             StmtKind::StorageDead(l) => {
                 if l != Local(0) {
@@ -3044,11 +3412,22 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
             self.reopen_all(st);
             return;
         }
-        if let Some(out) = out {
-            let bits = self.ending_content(st, dest);
-            if let Some(kind) = self.drop_finding(st, dest, s, bits, LinearKind::Overwritten) {
+        // Reassembling a destructured value makes its own mark live again.
+        let mut cur = self.flow.places[dest.index()].parent;
+        while let Some(a) = cur {
+            if self.own[a.index()] & L != 0 {
+                st[a.index()].bits |= L;
+            }
+            cur = self.flow.places[a.index()].parent;
+        }
+        let bits = self.ending_content(st, dest);
+        if let Some(kind) = self.drop_finding(st, dest, s, bits, LinearKind::Overwritten) {
+            if let Some(out) = out {
                 Self::found(out, self.flow.stmt(s).span, kind, bits);
             }
+        }
+        if self.flow.places[dest.index()].parent.is_none() {
+            st[dest.index()].consumed_at = None;
         }
         self.reopen_under(st, dest);
     }
@@ -3261,7 +3640,7 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
             return;
         }
         let body = self.lower.body;
-        let p = self.strip(pat);
+        let p = strip(self.lower.body, pat);
         let pat_span = body.pat_ranges.get(p.ix()).map(|r| blaze_flow::flow::Span { lo: r.start, hi: r.end });
         match narrowing(body, p) {
             // The whole state is saved and joined, not only `at`'s rows: an alternative may
@@ -3515,8 +3894,8 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
         dirty_words[start.index() / 64] |= 1u64 << (start.index() % 64);
         let mut edge = State::new_in(m, self.alloc);
         let mut targets: Vec<(Block, Option<(Stmt, u32)>), A> = Vec::new_in(self.alloc);
-        // Each row's bits only grow: four row bits, one open bit, and one rest-origin slot.
-        let limit = (nb as u64).saturating_mul(m as u64).saturating_mul(6).saturating_add(nb as u64 + 1);
+        // Each row's bits only grow: four row bits, OPEN, origin and context move.
+        let limit = (nb as u64).saturating_mul(m as u64).saturating_mul(7).saturating_add(nb as u64 + 1);
         let mut pops = 0u64;
         // Word-parallel 64-block bitset pop preserving exact lowest-block-index order.
         let mut min_dirty_word = start.index() / 64;

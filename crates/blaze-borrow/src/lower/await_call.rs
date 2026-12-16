@@ -150,10 +150,9 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
     /// child must begin with the signature's own slots of the opaque (its captures). Else why
     /// not, by name.
     ///
-    /// UNSURE: the clause's trait is not compared with `Future` (no lang item in the facts):
-    /// exactly one `Output` binding on the opaque is required instead, and the caller lays `T`
-    /// over the `.await`'s type, which refuses a type that does not fit.
-    fn opaque_output(&self, life: SigLife<'b>, e: ExprId) -> Result<Result<(PTy, &'b [Region]), AwaitUnrelated>, Refusal> {
+    /// Only the lang trait's projection names the awaited value. Other bounds can also
+    /// declare an `Output`, even one with the same erased type and different regions.
+    pub(super) fn opaque_output(&self, life: SigLife<'b>, e: ExprId) -> Result<Result<(PTy, &'b [Region]), AwaitUnrelated>, Refusal> {
         let facts: &'b F = self.facts;
         let out_ty = self.sig_declared(life, life.inputs(), e)?;
         let PNode::Opaque(k, _) = self.head_node(out_ty, e)? else {
@@ -168,8 +167,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
         };
         let mut found: Option<(PTy, &'b [Region])> = None;
         for cv in clauses.iter() {
-            let PNode::ExProj { name, args, term, .. } = self.head_node(cv.col.ty(), e)? else { continue };
-            if name != Name::of("Output") {
+            let PNode::ExProj { trait_, name, args, term } = self.head_node(cv.col.ty(), e)? else { continue };
+            if !facts.is_future_trait(trait_) || name != Name::of("Output") {
                 continue;
             }
             let args = self.head_list(args, e)?;
@@ -222,11 +221,19 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                             return Ok(Err(AwaitUnrelated::NoWrittenReturn));
                         };
                         rest = next_rest;
-                        if let PNode::ExProj { name, args, term, .. } = self.head_node(pred, e)?
+                        let predicate = self.head_node(pred, e)?;
+                        // A subtrait can be the principal. The projection identifies Future::Output.
+                        if let PNode::ExTrait(_, args) = predicate
+                            && (pc != SlotCount::ZERO || !self.head_list(args, e)?.is_empty())
+                        {
+                            return Ok(Err(AwaitUnrelated::NoWrittenReturn));
+                        }
+                        if let PNode::ExProj { trait_, name, args, term } = predicate
+                            && facts.is_future_trait(trait_)
                             && name == Name::of("Output")
                         {
                             if !self.head_list(args, e)?.is_empty()
-                                || heads.own(pred).ok() != Some(SlotCount::ZERO)
+                                || !matches!(heads.own(pred), Ok(SlotCount::ZERO))
                                 || found.is_some()
                             {
                                 return Ok(Err(AwaitUnrelated::NoWrittenReturn));
@@ -237,6 +244,9 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                             }
                             found = Some((term, pslots));
                         }
+                    }
+                    if !rest.is_empty() {
+                        return Ok(Err(AwaitUnrelated::NoWrittenReturn));
                     }
                     return Ok(found.ok_or(AwaitUnrelated::NoWrittenReturn));
                 }
@@ -255,7 +265,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                     let is_box = facts.adt(k).is_some_and(|a| a.is_box);
                     // Only peel `Pin<P>` (single-param zero-lifetime wrapper) or `Box<T, A>`
                     // (`is_box`); `call_one` still checks `term` against the `.await` expr's type.
-                    if (is_box && !list.is_empty()) || list.len() == 1 {
+                    if (is_box && !list.is_empty()) || (facts.is_pin_adt(k) && list.len() == 1) {
                         let inner = list[0];
                         let Ok(ic) = heads.count(inner) else { return Ok(Err(AwaitUnrelated::NoWrittenReturn)) };
                         let Some(next) = cur_slots.get(..ic.len()) else { return Ok(Err(AwaitUnrelated::NoWrittenReturn)) };

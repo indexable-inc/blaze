@@ -436,4 +436,4 @@ mod state_recipe;
 
 /// The value of an `.await` of an `async fn`'s call, by its written return type (await_call.rs
 /// `awaited_shadow`).
-mod await_value;
+pub(super) mod await_value;
