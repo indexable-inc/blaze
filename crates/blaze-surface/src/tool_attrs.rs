@@ -70,16 +70,8 @@ const fn known(name: &'static str, planned: Stage) -> KnownAttr {
     KnownAttr { name, state: State::Unchecked, planned }
 }
 
-/// Every `blaze::` attribute this build knows, sorted by name: the extensions ledger's section 3
-/// (2026-11-16), every one known and unchecked today but `args` (rule 83, 2026-11-17),
-/// `capability` and `handle` (two-tier sans-IO firewall, 2026-11-27), `cost` (checked complexity
-/// contracts, 2026-11-27), `linear`, `consumes`, `holds`, `must_handle` (the linearity pass,
-/// 2026-11-27), `hot_state` (comptime-safe hot-reload state root, 2026-12-02), `immovable`
-/// (immovable self-referential types, 2026-12-02), `pod` and `zeroable` (compiler-verified
-/// plain-old-data, 2026-12-02), `max_state_bytes` and `syscalls` (sans-IO machine state budget
-/// and syscall policy, 2026-11-28), and `coarse_key`, `item_query`, and `pure` (item-grained key
-/// boundary and effect checking, 2026-11-29). A stage that starts to check one, or the verdict
-/// that removes one, changes its `state` here and nowhere else.
+/// Every `blaze::` attribute this build knows, sorted by name. When a stage starts
+/// checking an attribute or removes it, update its `state` here.
 pub const KNOWN: [KnownAttr; 76] = {
     use Stage::*;
     [
@@ -127,14 +119,14 @@ pub const KNOWN: [KnownAttr; 76] = {
         // does the IO the core asks for (D170 C5; blaze-lint `RootMarks`, `sans-io-core`).
         known("driver", Effects),
         known("drop", Ownership),
-        // `#[blaze::drop_with]` on blaze-own's `DropWith` trait (drop-with.md): the trait the
-        // implicit teardown elaborates; that elaboration is not built, so no stage reads it.
-        known("drop_with", Ownership),
+        // TraitFlags::DROP_WITH identifies the trait for contextual teardown.
+        KnownAttr { name: "drop_with", state: State::Checked(Ownership), planned: Ownership },
         known("early_drop", Ownership),
         known("edition", Syntax),
         known("effects", Effects),
         known("error_unions", Syntax),
-        known("expect", Effects),
+        // MarksReader reads exact rows and bounds on functions and type parameters.
+        KnownAttr { name: "expect", state: State::Checked(Effects), planned: Effects },
         // Inert generational handle token (`#[blaze::handle]` on ADTs): allowed inside
         // `#![blaze::sans_io]` ADTs and checked by `capability-in-sans-io` to store no
         // `#[blaze::capability]` fields (blaze-typeck rules/capability.rs, `AdtRow::handle`).
@@ -175,9 +167,9 @@ pub const KNOWN: [KnownAttr; 76] = {
         // Suppresses automatic structural trait impls (`Debug`, `PartialEq`, `Eq`, `Hash`, `Clone`,
         // `Copy`) on Blaze-edition all-`pub` structs (`#[blaze::no_auto(Copy, Hash)]`).
         KnownAttr { name: "no_auto", state: State::Checked(Traits), planned: Traits },
-        known("noalloc", Effects),
-        known("nonblocking", Effects),
-        known("nopanic", Effects),
+        KnownAttr { name: "noalloc", state: State::Checked(Effects), planned: Effects },
+        KnownAttr { name: "nonblocking", state: State::Checked(Effects), planned: Effects },
+        KnownAttr { name: "nopanic", state: State::Checked(Effects), planned: Effects },
         known("norefcount", Ownership),
         known("pairs_with", Effects),
         known("pattern_types", Syntax),
@@ -312,10 +304,17 @@ mod tests {
     }
 
     #[test]
-    fn coarse_key_item_query_and_pure_are_checked_attrs() {
+    fn ownership_effect_and_proof_marks_report_their_checking_stage() {
         let cases = [
             ("coarse_key", Stage::Ownership),
+            ("consumes", Stage::Ownership),
+            ("drop_with", Stage::Ownership),
+            ("expect", Stage::Effects),
             ("item_query", Stage::Effects),
+            ("linear", Stage::Ownership),
+            ("noalloc", Stage::Effects),
+            ("nonblocking", Stage::Effects),
+            ("nopanic", Stage::Effects),
             ("pod", Stage::Proofs),
             ("pure", Stage::Effects),
             ("zeroable", Stage::Proofs),

@@ -62,23 +62,24 @@ mod tool_attrs {
         assert!(TOOLS.windows(2).all(|w| w[0] < w[1]), "TOOLS sorted, no name twice");
         assert!(TOOLS.contains(&BLAZE), "blaze is a registered tool");
         assert!(KNOWN.windows(2).all(|w| w[0].name < w[1].name), "KNOWN sorted, no name twice");
-        // `args` (rule 83), `capability` and `handle` (two-tier sans-IO firewall), `cost` (complexity
-        // contracts), the linearity marks (`linear`, `consumes`, `holds`, `must_handle`: linear.md),
-        // and `max_state_bytes` / `syscalls` (machine state budget & syscall effects) are checked by a stage.
         assert!(
             KNOWN.iter().all(|k| {
                 k.state == State::Unchecked
                     || (k.name == "args" && k.state == State::Checked(crate::tool_attrs::Stage::Syntax))
-                    || (matches!(k.name, "capability" | "coarse_key" | "handle" | "immovable" | "linear" | "consumes" | "holds" | "must_handle" | "provide")
+                    || (matches!(k.name, "auto_pub_struct" | "coherent" | "no_auto" | "scoped_impl")
+                        && k.state == State::Checked(crate::tool_attrs::Stage::Traits))
+                    || (matches!(k.name, "capability" | "coarse_key" | "consumes" | "drop_with" | "handle"
+                        | "holds" | "immovable" | "linear" | "must_handle" | "provide")
                         && k.state == State::Checked(crate::tool_attrs::Stage::Ownership))
                     || (matches!(k.name, "cost" | "pod" | "zeroable")
                         && k.state == State::Checked(crate::tool_attrs::Stage::Proofs))
                     || (matches!(k.name, "hot_state" | "reflect" | "soa")
                         && k.state == State::Checked(crate::tool_attrs::Stage::Comptime))
-                    || (matches!(k.name, "item_query" | "max_state_bytes" | "pure" | "syscalls")
+                    || (matches!(k.name, "expect" | "item_query" | "max_state_bytes" | "noalloc"
+                        | "nonblocking" | "nopanic" | "pure" | "syscalls")
                         && k.state == State::Checked(crate::tool_attrs::Stage::Effects))
             }),
-            "no stage checks a blaze attribute in this build yet but `args`, `capability`, `handle`, `cost`, the linearity marks, `max_state_bytes` and `syscalls`"
+            "a blaze attribute reports an unexpected checking stage"
         );
     }
 

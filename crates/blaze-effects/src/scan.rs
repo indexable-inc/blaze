@@ -34,9 +34,9 @@
 #![blaze::sans_io]
 
 use blaze_typeck::typed_body::{
-    AirBodyView, AirTy, BinOp, Block, BlockKind, Callee, CalleeId, CastKind, ConstKind, Local,
+    AggregateKind, AirBodyView, AirTy, BinOp, Block, Callee, CalleeId, CastKind, ConstKind, Local,
     LocalKind, Operand, PlaceId, PortableTy, Proj, Range, Span, StmtKind, SuspendKind, UnOp,
-    Unwind, Value, VerifiedAirBody,
+    Value, VerifiedAirBody, air_stmt_succs,
 };
 use blaze_ids::Fingerprint;
 use blaze_int::Cast;
@@ -770,7 +770,7 @@ fn assignment(body: AirBodyView<'_>, stmt: StmtKind) -> Option<(PlaceId, Value)>
         StmtKind::MakeClosure { dest, captures, .. } => Some((
             dest,
             Value::Aggregate {
-                kind: blaze_typeck::typed_body::AggregateKind::Closure,
+                kind: AggregateKind::Closure,
                 ty: body.places[dest.index()].ty,
                 operands: captures,
             },
@@ -1371,62 +1371,6 @@ fn value_events<F: EffectFacts>(
     Ok(())
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Edge {
-    Normal,
-    Unwind,
-}
-
-fn for_each_edge(body: AirBodyView<'_>, term: StmtKind, mut visit: impl FnMut(Block, Edge)) {
-    let (next, unwind) = match term {
-        StmtKind::Goto(next) => (Some(next), Unwind::Continue),
-        StmtKind::SwitchInt { cases, otherwise, .. } => {
-            for case in &body.cases[cases.range()] {
-                visit(case.target, Edge::Normal);
-            }
-            (Some(otherwise), Unwind::Continue)
-        }
-        StmtKind::Suspend { resume, drop, .. } => {
-            visit(resume, Edge::Normal);
-            (Some(drop), Unwind::Continue)
-        }
-        StmtKind::CallPoly { next, unwind, .. }
-        | StmtKind::Intrinsic { next, unwind, .. }
-        | StmtKind::InlineAsm { next, unwind, .. } => (next, unwind),
-        StmtKind::DropPlace { next, unwind, .. }
-        | StmtKind::DropWith { next, unwind, .. }
-        | StmtKind::Assert { next, unwind, .. }
-        | StmtKind::RefineCheck { next, unwind, .. } => (Some(next), unwind),
-        StmtKind::Nop
-        | StmtKind::Assign { .. }
-        | StmtKind::BorrowPlace { .. }
-        | StmtKind::TwoPhaseActivate(_)
-        | StmtKind::LoadPlace { .. }
-        | StmtKind::StorePlace { .. }
-        | StmtKind::MovePlace { .. }
-        | StmtKind::StorageLive(_)
-        | StmtKind::StorageDead(_)
-        | StmtKind::MakeClosure { .. }
-        | StmtKind::Return
-        | StmtKind::Resume
-        | StmtKind::Unreachable
-        | StmtKind::Assume(_)
-        | StmtKind::SetDiscriminant { .. }
-        | StmtKind::Cancelled
-        | StmtKind::Terminate
-        | StmtKind::FakeRead(_)
-        | StmtKind::Deinit(_)
-        | StmtKind::Defer(_)
-        | StmtKind::TailCall { .. } => return,
-    };
-    if let Some(next) = next {
-        visit(next, Edge::Normal);
-    }
-    if let Unwind::Cleanup(cleanup) = unwind {
-        visit(cleanup, Edge::Unwind);
-    }
-}
-
 fn terminator(body: AirBodyView<'_>, block: Block) -> StmtKind {
     body.statements[idx(body.blocks[block.index()].stmts.end) - 1].kind
 }
@@ -1447,7 +1391,8 @@ struct Reachable {
 
 /// Computes blocks reachable from `Block(0)`, pruning statically dead arms of `StmtKind::SwitchInt`
 /// whose discriminant folds to a compile-time constant (`debug_assert!(CONST_TRUE)`,
-/// `if EMULATE_ATOMIC_BOOL`, `if cfg!(feature = ...)`).
+/// `if EMULATE_ATOMIC_BOOL`, `if cfg!(feature = ...)`) and unwind edges of `StmtKind::Assert` /
+/// `StmtKind::RefineCheck` statically proven to succeed.
 fn compute_reachable<F: EffectFacts>(
     body: AirBodyView<'_>,
     facts: &F,
@@ -1466,38 +1411,80 @@ fn compute_reachable<F: EffectFacts>(
     work.push(Block(0));
     while let Some(block) = work.pop() {
         let term = terminator(body, block);
-        let selected = if let StmtKind::SwitchInt { on, cases, otherwise } = term {
-            eval_const_scalar(body, facts, ssa, on, 0)?.map(|val| {
-                let cases = &body.cases[cases.range()];
-                cases.binary_search_by_key(&val, |case| case.value)
-                    .map_or(otherwise, |index| cases[index].target)
-            })
-        } else {
-            None
+        let selected = match term {
+            StmtKind::SwitchInt { on, cases, otherwise } => {
+                eval_const_scalar(body, facts, ssa, on, 0)?.map(|val| {
+                    let cases = &body.cases[cases.range()];
+                    cases.binary_search_by_key(&val, |case| case.value)
+                        .map_or(otherwise, |index| cases[index].target)
+                })
+            }
+            StmtKind::Assert { cond, expected, next, .. } => {
+                if eval_const_bool(body, facts, ssa, cond, 0)?.is_some_and(|v| v == expected) {
+                    Some(next)
+                } else {
+                    None
+                }
+            }
+            StmtKind::RefineCheck { cond, next, .. } => {
+                if eval_const_bool(body, facts, ssa, cond, 0)? == Some(true) {
+                    Some(next)
+                } else {
+                    None
+                }
+            }
+            StmtKind::Nop
+            | StmtKind::Assign { .. }
+            | StmtKind::BorrowPlace { .. }
+            | StmtKind::TwoPhaseActivate(_)
+            | StmtKind::LoadPlace { .. }
+            | StmtKind::StorePlace { .. }
+            | StmtKind::MovePlace { .. }
+            | StmtKind::DropPlace { .. }
+            | StmtKind::DropWith { .. }
+            | StmtKind::StorageLive(_)
+            | StmtKind::StorageDead(_)
+            | StmtKind::CallPoly { .. }
+            | StmtKind::MakeClosure { .. }
+            | StmtKind::Suspend { .. }
+            | StmtKind::Goto(_)
+            | StmtKind::Return
+            | StmtKind::Resume
+            | StmtKind::Unreachable
+            | StmtKind::InlineAsm { .. }
+            | StmtKind::Intrinsic { .. }
+            | StmtKind::Assume(_)
+            | StmtKind::SetDiscriminant { .. }
+            | StmtKind::Cancelled
+            | StmtKind::Terminate
+            | StmtKind::FakeRead(_)
+            | StmtKind::Deinit(_)
+            | StmtKind::Defer(_)
+            | StmtKind::TailCall { .. } => None,
         };
         cfg.selected[block.index()] = selected;
-        let mut visit = |to: Block, _| {
+        let mut visit = |to: Block| {
             if !cfg.reachable[to.index()] {
                 cfg.reachable[to.index()] = true;
                 work.push(to);
             }
         };
         if let Some(chosen) = selected {
-            visit(chosen, Edge::Normal);
+            visit(chosen);
         } else {
-            for_each_edge(body, term, &mut visit);
+            air_stmt_succs(body.cases, term, |id, _| visit(Block(id)));
         }
         for row in &body.statements[body.blocks[block.index()].stmts.range()] {
             if let StmtKind::Defer(target) = row.kind {
-                visit(target, Edge::Normal);
+                visit(target);
             }
         }
     }
     Ok(LinearGuard::dismiss(cfg))
 }
 
-/// The span of a block on a cycle of the control-flow graph (normal edges, ordinary blocks),
-/// if there is one: the first statement of the block a back edge returns to.
+/// The first statement of the block a reachable back edge returns to.
+/// Unwinding can loop in cleanup or return through a catch to retry the operation.
 fn first_cycle(body: AirBodyView<'_>, cfg: &Reachable) -> Option<Span> using alloc: Alloc<'_> {
     // Iterative depth-first search: 0 unseen, 1 on the path, 2 done.
     let blocks = body.blocks.len();
@@ -1507,17 +1494,12 @@ fn first_cycle(body: AirBodyView<'_>, cfg: &Reachable) -> Option<Span> using all
     });
     for (b, row) in body.blocks.iter().enumerate() {
         let mut next = Vec::new();
-        if cfg.reachable[b] && row.kind == BlockKind::Normal {
-            let mut visit = |to: Block, edge| {
-                if edge == Edge::Normal && body.blocks[to.index()].kind == BlockKind::Normal {
-                    next.push(to.index());
-                }
-            };
+        if cfg.reachable[b] {
             if let Some(chosen) = cfg.selected[b] {
-                visit(chosen, Edge::Normal);
+                next.push(chosen.index());
             } else {
                 let term = body.statements[idx(row.stmts.end) - 1].kind;
-                for_each_edge(body, term, visit);
+                air_stmt_succs(body.cases, term, |id, _| next.push(idx(id)));
             }
         }
         succs.push(next);

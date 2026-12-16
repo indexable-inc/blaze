@@ -1574,7 +1574,8 @@ pub fn move_out<A: Allocator>(flow: &Flow<A>, mut p: Place) -> Option<MoveOut> {
             // An element or a subslice of an unsized `[T]` (the lowering marks the row
             // `of_slice`; an array's is moved out of freely): E0508.
             Some(Proj::ConstantIndex { .. } | Proj::Subslice { .. }) if row.of_slice => return Some(MoveOut::Index),
-            Some(Proj::Field(_)) if row.of_drop_type => return Some(MoveOut::DropField),
+            // Structural borrow AIR encodes overlapping union fields as subslices.
+            Some(Proj::Field(_) | Proj::Subslice { .. }) if row.of_drop_type => return Some(MoveOut::DropField),
             Some(Proj::Field(_) | Proj::Fields(_) | Proj::ConstantIndex { .. }
                 | Proj::Subslice { .. } | Proj::DerefBox | Proj::Downcast(_)) | None => {}
         }

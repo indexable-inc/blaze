@@ -432,6 +432,30 @@ fn fixture(inst: u128) -> AirBody using alloc: Alloc<'_> {
             );
             f.call(0x50, &[], (2, 3));
         }
+        0x88 | 0x89 | 0x8a | 0x8b => {
+            let cond = if inst == 0x8b {
+                f.constant(BOOL, ConstKind::Scalar { bits: 1 })
+            } else {
+                Operand::Copy(f.local(BOOL, LocalKind::Param(0)))
+            };
+            f.stmt(StmtKind::Assert {
+                cond,
+                expected: true,
+                kind: AssertKind::User,
+                msg: Range::EMPTY,
+                next: Block(2),
+                unwind: Unwind::Cleanup(Block(1)),
+            }, (1, 2));
+            let (kind, term) = if inst == 0x88 {
+                (BlockKind::Cleanup, StmtKind::Goto(Block(1)))
+            } else if inst == 0x89 || inst == 0x8b {
+                (BlockKind::Catch, StmtKind::Goto(Block(0)))
+            } else {
+                (BlockKind::Cleanup, StmtKind::Resume)
+            };
+            f.stmt(term, (2, 3));
+            f.body.blocks[1].kind = kind;
+        }
         _ => panic!("no body k{inst:x}"),
     }
     if !matches!(inst, 0x75 | 0x82) {
@@ -886,6 +910,15 @@ fn a_closure_capturing_a_cell_fails_a_pure_bound() {
 }
 
 #[test]
+fn unwind_diverges_only_for_a_cleanup_loop_or_catch_retry() {
+    let looping = EffectSet::PANIC.union(EffectSet::DIVERGE);
+    assert_eq!(judged(0x88).row, looping);
+    assert_eq!(judged(0x89).row, looping);
+    assert_eq!(judged(0x8a).row, EffectSet::PANIC);
+    assert_eq!(judged(0x8b).row, EffectSet::PURE);
+}
+
+#[test]
 fn mutual_recursion_one_impure_rejects_both() {
     // The pure pair: recursion is `diverge`, which `pure` allows.
     for k in [0x18, 0x19] {
@@ -1192,8 +1225,7 @@ fn pure_and_nested_policy_limits_never_widen() {
     use crate::EffectCapBridge;
 
     let heap = blaze_own::testing::heap();
-    blaze_own::with_brand(|brand| {
-        let alloc = blaze_own::BrandedAlloc::new(heap.alloc(), brand);
+    blaze_own::BrandedAlloc::scope(heap.alloc(), |alloc| {
         let pure = ResourceLimits::pure_dependency();
         for limits in [
             ResourceLimits { max_memory_bytes: 0, max_fuel: 0, max_open_fds: 0 },
@@ -1204,22 +1236,22 @@ fn pure_and_nested_policy_limits_never_widen() {
         ] {
             let mut parent = CapabilityPolicy::remote_run_default();
             parent.limits = limits;
-            let Ok(child) = EffectCapBridge::attenuate_policy(EffectSet::PURE, &parent, &alloc) else {
+            let Ok(child) = EffectCapBridge::attenuate_policy(EffectSet::PURE, &parent, alloc) else {
                 panic!("attenuating pure policy");
             };
             assert_eq!(child.limits.max_memory_bytes, limits.max_memory_bytes.min(pure.max_memory_bytes));
             assert_eq!(child.limits.max_fuel, limits.max_fuel.min(pure.max_fuel));
             assert_eq!(child.limits.max_open_fds, 0);
             for row in [EffectSet::PURE, EffectSet::HOST_ALL] {
-                let Ok(nested) = EffectCapBridge::attenuate_policy(row, &child, &alloc) else {
+                let Ok(nested) = EffectCapBridge::attenuate_policy(row, &child, alloc) else {
                     panic!("attenuating nested policy");
                 };
                 assert!(nested.limits == child.limits);
                 assert!(!nested.allow_stdio && !nested.allow_monotonic_clock);
-                nested.free(&alloc);
+                nested.free(alloc);
             }
-            child.free(&alloc);
-            parent.free(&alloc);
+            child.free(alloc);
+            parent.free(alloc);
         }
     });
 }
