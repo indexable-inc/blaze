@@ -30,9 +30,9 @@ use blaze_ty::out_ref_ty::{
     transition_write_full, transition_write_slice_prefix,
 };
 
-use crate::body::{Expr, Pat, Stmt, UnOp};
+use crate::body::{Expr, Pat, RhsEvaluation, Stmt, UnOp};
 use crate::diag::{About, At, DiagCode};
-use crate::error::Stop;
+use crate::error::{CheckError, Limit, Stop};
 use crate::ids::{ExprId, Name, PatId};
 use crate::machine::Machine;
 use crate::ty::{TyView, TypeCtx};
@@ -1739,8 +1739,32 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 tasks.push(LowerTask::Expr { block, expr: receiver });
                             }
                         }
-                        Expr::Binary { lhs, rhs, .. } => {
-                            tasks.push(LowerTask::Expr { block, expr: rhs });
+                        Expr::Binary { op, lhs, rhs } => {
+                            match crate::body::rhs_evaluation(op) {
+                                RhsEvaluation::Always => {
+                                    tasks.push(LowerTask::Expr { block, expr: rhs });
+                                }
+                                when @ (RhsEvaluation::WhenTrue | RhsEvaluation::WhenFalse) => {
+                                    let mut new_block = || -> Result<OutBlockId, CheckError> {
+                                        let id = u32::try_from(block_ops.len())
+                                            .map_err(|_| CheckError::Limit(Limit::Table))?;
+                                        block_ops.push(Vec::new_in(self.alloc));
+                                        Ok(OutBlockId(id))
+                                    };
+                                    let eval_blk = new_block()?;
+                                    let skip_blk = new_block()?;
+                                    let (then_block, else_block) = if when == RhsEvaluation::WhenTrue {
+                                        (eval_blk, skip_blk)
+                                    } else {
+                                        (skip_blk, eval_blk)
+                                    };
+                                    tasks.push(LowerTask::Op {
+                                        block,
+                                        op: OutFlowOp::Branch { expr, then_block, else_block },
+                                    });
+                                    tasks.push(LowerTask::Expr { block: eval_blk, expr: rhs });
+                                }
+                            }
                             tasks.push(LowerTask::Expr { block, expr: lhs });
                         }
                         Expr::Tuple { elems } | Expr::Array { elems } => {
@@ -2167,6 +2191,61 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn out_ref_init_requires_the_rhs_to_run() {
+        use crate::body::{BinOp, Expr, IntSuffix, UnOp};
+        use crate::diag::DiagCode;
+        use crate::fixture::{Bb, Fx};
+        use crate::ids::UintTy;
+        use crate::infer::InferCtx;
+        use crate::portable::PNode;
+        use crate::{Needs, Outcome, check};
+
+        let mut fx = Fx::new();
+        let u64_t = fx.ty(PNode::Uint(UintTy::U64));
+        let out = fx.ty(PNode::OutRef(u64_t));
+        let flag = fx.ty(PNode::Bool);
+        let f = fx.func("init", 0, &[out, flag], flag, Default::default());
+        fx.finish();
+
+        for (op, may_skip) in [
+            (Some(BinOp::And), true),
+            (Some(BinOp::Or), true),
+            (Some(BinOp::BitAnd), false),
+            (None, false),
+        ] {
+            let mut b = Bb::new();
+            let dst = b.param("dst");
+            let cond = b.param("b");
+            let cond = b.local(cond);
+            let operand = b.local(dst);
+            let lhs = b.e(Expr::Unary { op: UnOp::Deref, operand });
+            let rhs = b.int_valued(Some(IntSuffix::Uint(UintTy::U64)), 1);
+            let assign = b.e(Expr::Assign { lhs, rhs });
+            let stmt = b.semi(assign);
+            let root = if let Some(op) = op {
+                let tail = b.bool();
+                let rhs = b.block(&[stmt], Some(tail));
+                b.bin(op, cond, rhs)
+            } else {
+                b.block(&[stmt], Some(cond))
+            };
+
+            let h = heap();
+            let mut cx = InferCtx::new_in(h.alloc());
+            let ck = match check(&b.view(f, root), &fx, &mut cx, &Needs::new_in(h.alloc()), h.alloc()) {
+                Ok(Outcome::Done(ck)) => ck,
+                Ok(Outcome::Need(n)) => panic!("unexpected world miss: {:?}", n.questions),
+                Err(e) => panic!("unexpected check error: {e:?}"),
+            };
+            if may_skip {
+                assert!(ck.diags.iter().any(|d| d.code == DiagCode::OutRefInit), "{op:?}");
+            } else {
+                assert!(ck.diags.is_empty(), "{op:?}: {:?}", ck.diags);
+            }
+        }
     }
 
     #[test]

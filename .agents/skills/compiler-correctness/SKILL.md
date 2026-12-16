@@ -300,6 +300,7 @@ step on a hot path, ask what makes it necessary on this request; if the answer i
 changed", find the key, stamp or proof that says whether it did and skip on that. Count checks and
 recomputes per kind per request in the profile; a second of one thing in one snapshot is an
 invariant the simulation's oracle checks.
+Bounded proof searches must fail closed (`Limit`) on depth/step exhaustion and never synthesize or memoize a negative proof from an incomplete traversal.
 
 See [docs/plan/design/bottom.md](../../../docs/plan/design/bottom.md).
 

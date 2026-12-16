@@ -31,12 +31,12 @@ use blaze_own::{Alloc, Vec};
 use crate::body::{Expr, Pat, Stmt, UnOp};
 use crate::columns::{AdjustKind, CaptureKind};
 use crate::diag::{About, At, DiagCode};
-use crate::error::Stop;
+use crate::error::{CheckError, Limit, Malformed, Stop};
 use crate::ids::{ExprId, ItemKey, LangItem, Mutbl, Name, PatId};
 use crate::machine::Machine;
 use crate::portable::{PNode, PTy, PTys};
 use crate::ty::{Ty, TyView, TypeCtx};
-use crate::world::{ImplPolarity, Shape, World};
+use crate::world::{Adt, ImplPolarity, Shape, World};
 
 /// Maximum nesting depth for transitive immovability type walks (Rule 18).
 const MAX_WALK_DEPTH: u8 = 32;
@@ -72,6 +72,28 @@ enum TyWork<'w> {
     Portable { tys: PTys<'w>, ty: PTy, env: Option<u32>, depth: u8 },
 }
 
+fn push_adt_fields<'w>(
+    work: &mut Vec<TyWork<'w>, Alloc<'_>>,
+    adt: Adt<'w>,
+    env: Option<u32>,
+    depth: u8,
+) -> Result<(), CheckError> {
+    for v in adt.variants {
+        let fields = adt.fields.get(v.fields.range()).ok_or(CheckError::Malformed(Malformed::List {
+            column: "adt.fields",
+            start: v.fields.start,
+            len: v.fields.len,
+        }))?;
+        for f in fields {
+            work.push(TyWork::Portable { tys: adt.types, ty: f.ty, env, depth });
+        }
+    }
+    Ok(())
+}
+
+/// Only a fully drained walk can justify caching the absence of an immovable field.
+struct ExhaustedWorklist(());
+
 /// Explicit AST worklist task for [`Machine::check_immovable`].
 #[derive(Clone, Copy)]
 enum AstTask {
@@ -103,6 +125,21 @@ impl<'a> ImmovableCache<'a> {
             copy_trait: None,
             langs_loaded: false,
         }
+    }
+
+    fn record_immovable(&mut self, root_ty: Ty, root: TyView) -> bool {
+        if let TyView::Adt(root_k, _) = root {
+            self.checked_copy_adts.insert(root_k);
+        }
+        self.ty_memo.insert(root_ty, true);
+        true
+    }
+
+    fn record_movable(&mut self, root_ty: Ty, no_args: Option<ItemKey>, _: ExhaustedWorklist) {
+        if let Some(root_k) = no_args {
+            self.adt_no_args_memo.entry(root_k).or_insert(false);
+        }
+        self.ty_memo.insert(root_ty, false);
     }
 }
 
@@ -230,7 +267,7 @@ impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
         while let Some(task) = tasks.pop() {
             steps += 1;
             if steps > MAX_BODY_STEPS {
-                break;
+                return Err(Stop::Error(CheckError::Limit(Limit::Steps)));
             }
             match task {
                 AstTask::PatAgainstPlace { pat, scrutinee, top_level } => {
@@ -670,8 +707,10 @@ impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
         if let Some(&cached) = cache.ty_memo.get(&root_ty) {
             return Ok(cached);
         }
-        // Quick exit for scalar / pointer / reference types before loading lang items.
-        match self.view(root_ty) {
+        // Leaf roots have an empty worklist and need neither allocation nor lang items.
+        let mut work: Vec<TyWork<'w>, Alloc<'a>> = Vec::new_in(self.alloc);
+        let root = self.view(root_ty);
+        match root {
             TyView::Bool
             | TyView::Char
             | TyView::Int(_)
@@ -688,33 +727,50 @@ impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
             | TyView::Foreign(_)
             | TyView::Param(_)
             | TyView::Infer(_)
-            | TyView::Error => return Ok(false),
-            _ => {}
+            | TyView::Closure(..)
+            | TyView::ClosureOf { .. }
+            | TyView::CoroutineOf { .. }
+            | TyView::Future(..)
+            | TyView::Alias { .. }
+            | TyView::Opaque(..)
+            | TyView::ConstValue { .. }
+            | TyView::ConstParam(_)
+            | TyView::ConstInfer(_)
+            | TyView::ExTrait(..)
+            | TyView::ExProj { .. }
+            | TyView::ExAuto(_)
+            | TyView::Error => {}
+            TyView::Adt(..)
+            | TyView::Tuple(_)
+            | TyView::Record(..)
+            | TyView::Union(_)
+            | TyView::Array(..)
+            | TyView::Slice(_)
+            | TyView::Pat(..) => {
+                self.ensure_immovable_langs(cache)?;
+                work.push(TyWork::Live(root_ty, 0));
+            }
         }
 
-        self.ensure_immovable_langs(cache)?;
         let phantom_data = cache.phantom_data;
         let owned_box = cache.owned_box;
 
-        let mut work: Vec<TyWork<'w>, Alloc<'a>> = Vec::with_capacity_in(16, self.alloc);
         let mut envs: Vec<EnvEntry<'w>, Alloc<'a>> = Vec::new_in(self.alloc);
         let mut env_ranges: Vec<(u32, u32), Alloc<'a>> = Vec::new_in(self.alloc);
+        let env_index = |len: usize| u32::try_from(len).map_err(|_| CheckError::Limit(Limit::Steps));
         let mut visited_no_args = blaze_hash::HashSet::new_in(self.alloc);
 
-        work.push(TyWork::Live(root_ty, 0));
-
         let mut steps = 0usize;
-        let mut result = false;
 
         while let Some(item) = work.pop() {
             steps += 1;
             if steps > MAX_WALK_STEPS {
-                break;
+                return Err(Stop::Error(CheckError::Limit(Limit::Steps)));
             }
             match item {
                 TyWork::Live(t, depth) => {
                     if depth >= MAX_WALK_DEPTH {
-                        continue;
+                        return Err(Stop::Error(CheckError::Limit(Limit::Steps)));
                     }
                     let t = self.ty.shallow_resolve(t);
                     match self.view(t) {
@@ -726,8 +782,7 @@ impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
                             if n_args == 0 {
                                 if let Some(&ans) = cache.adt_no_args_memo.get(&k) {
                                     if ans {
-                                        result = true;
-                                        break;
+                                        return Ok(cache.record_immovable(root_ty, root));
                                     }
                                     continue;
                                 }
@@ -740,35 +795,24 @@ impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
                                 if n_args == 0 {
                                     cache.adt_no_args_memo.insert(k, true);
                                 }
-                                result = true;
-                                break;
+                                return Ok(cache.record_immovable(root_ty, root));
                             }
                             let Some(adt) = self.reads.adt(k)? else {
                                 continue;
                             };
                             let env_id = if n_args > 0 {
-                                let start = u32::try_from(envs.len()).unwrap_or(u32::MAX);
+                                let start = env_index(envs.len())?;
+                                let id = env_index(env_ranges.len())?;
+                                start.checked_add(n_args).ok_or(CheckError::Limit(Limit::Steps))?;
                                 for i in 0..n_args {
                                     envs.push(EnvEntry::Live(self.ty.list_get(args, i)));
                                 }
-                                let id = u32::try_from(env_ranges.len()).unwrap_or(u32::MAX);
-                                env_ranges.push((start, n_args as u32));
+                                env_ranges.push((start, n_args));
                                 Some(id)
                             } else {
                                 None
                             };
-                            for v in adt.variants {
-                                if let Some(fields) = adt.fields.get(v.fields.range()) {
-                                    for f in fields {
-                                        work.push(TyWork::Portable {
-                                            tys: adt.types,
-                                            ty: f.ty,
-                                            env: env_id,
-                                            depth: depth + 1,
-                                        });
-                                    }
-                                }
-                            }
+                            push_adt_fields(&mut work, adt, env_id, depth + 1)?;
                         }
                         TyView::Tuple(l) | TyView::Record(_, l) | TyView::Union(l) => {
                             let n = self.ty.list_len(l);
@@ -779,16 +823,42 @@ impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
                         TyView::Array(e, _) | TyView::Slice(e) | TyView::Pat(e, _) => {
                             work.push(TyWork::Live(e, depth + 1));
                         }
-                        _ => {}
+                        TyView::Bool
+                        | TyView::Char
+                        | TyView::Int(_)
+                        | TyView::Uint(_)
+                        | TyView::Float(_)
+                        | TyView::Str
+                        | TyView::Never
+                        | TyView::Ref(..)
+                        | TyView::OutRef(_)
+                        | TyView::Ptr(..)
+                        | TyView::FnDef(..)
+                        | TyView::FnPtr(..)
+                        | TyView::Closure(..)
+                        | TyView::ClosureOf { .. }
+                        | TyView::CoroutineOf { .. }
+                        | TyView::Future(..)
+                        | TyView::Param(_)
+                        | TyView::Alias { .. }
+                        | TyView::Opaque(..)
+                        | TyView::Infer(_)
+                        | TyView::Error
+                        | TyView::ConstValue { .. }
+                        | TyView::ConstParam(_)
+                        | TyView::ConstInfer(_)
+                        | TyView::Dynamic(_)
+                        | TyView::ExTrait(..)
+                        | TyView::ExProj { .. }
+                        | TyView::ExAuto(_)
+                        | TyView::Foreign(_) => {}
                     }
                 }
                 TyWork::Portable { tys, ty, env, depth } => {
                     if depth >= MAX_WALK_DEPTH {
-                        continue;
+                        return Err(Stop::Error(CheckError::Limit(Limit::Steps)));
                     }
-                    let Ok(node) = tys.node(ty) else {
-                        continue;
-                    };
+                    let node = tys.node(ty)?;
                     match node {
                         PNode::Param(ix) => {
                             if let Some(eid) = env
@@ -813,12 +883,11 @@ impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
                             if Some(k) == phantom_data || Some(k) == owned_box {
                                 continue;
                             }
-                            let arg_slice = tys.list(args).unwrap_or(&[]);
+                            let arg_slice = tys.list(args)?;
                             if arg_slice.is_empty() {
                                 if let Some(&ans) = cache.adt_no_args_memo.get(&k) {
                                     if ans {
-                                        result = true;
-                                        break;
+                                        return Ok(cache.record_immovable(root_ty, root));
                                     }
                                     continue;
                                 }
@@ -831,46 +900,29 @@ impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
                                 if arg_slice.is_empty() {
                                     cache.adt_no_args_memo.insert(k, true);
                                 }
-                                result = true;
-                                break;
+                                return Ok(cache.record_immovable(root_ty, root));
                             }
                             let Some(adt) = self.reads.adt(k)? else {
                                 continue;
                             };
                             let child_env = if !arg_slice.is_empty() {
-                                let start = u32::try_from(envs.len()).unwrap_or(u32::MAX);
+                                let start = env_index(envs.len())?;
+                                let id = env_index(env_ranges.len())?;
+                                start.checked_add(args.len).ok_or(CheckError::Limit(Limit::Steps))?;
                                 for &a in arg_slice {
                                     envs.push(EnvEntry::Portable { tys, ty: a, env });
                                 }
-                                let id = u32::try_from(env_ranges.len()).unwrap_or(u32::MAX);
-                                env_ranges.push((start, arg_slice.len() as u32));
+                                env_ranges.push((start, args.len));
                                 Some(id)
                             } else {
                                 None
                             };
-                            for v in adt.variants {
-                                if let Some(fields) = adt.fields.get(v.fields.range()) {
-                                    for f in fields {
-                                        work.push(TyWork::Portable {
-                                            tys: adt.types,
-                                            ty: f.ty,
-                                            env: child_env,
-                                            depth: depth + 1,
-                                        });
-                                    }
-                                }
-                            }
+                            push_adt_fields(&mut work, adt, child_env, depth + 1)?;
                         }
                         PNode::Tuple(l) | PNode::Record(_, l) | PNode::Union(l) => {
-                            if let Ok(elems) = tys.list(l) {
-                                for &el in elems {
-                                    work.push(TyWork::Portable {
-                                        tys,
-                                        ty: el,
-                                        env,
-                                        depth: depth + 1,
-                                    });
-                                }
+                            let elems = tys.list(l)?;
+                            for &el in elems {
+                                work.push(TyWork::Portable { tys, ty: el, env, depth: depth + 1 });
                             }
                         }
                         PNode::Array(e, _) | PNode::Slice(e) | PNode::Pat(e, _) => {
@@ -881,22 +933,46 @@ impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
                                 depth: depth + 1,
                             });
                         }
-                        // References, raw pointers, `&out T`, fn pointers, and scalars are movable.
-                        _ => {}
+                        PNode::Bool
+                        | PNode::Char
+                        | PNode::Int(_)
+                        | PNode::Uint(_)
+                        | PNode::Float(_)
+                        | PNode::Str
+                        | PNode::Never
+                        | PNode::Ref(..)
+                        | PNode::OutRef(_)
+                        | PNode::Ptr(..)
+                        | PNode::FnDef(..)
+                        | PNode::FnPtr(..)
+                        | PNode::Closure { .. }
+                        | PNode::Future(..)
+                        | PNode::Coroutine { .. }
+                        | PNode::Alias { .. }
+                        | PNode::Opaque(..)
+                        | PNode::Infer
+                        | PNode::Error
+                        | PNode::ConstValue { .. }
+                        | PNode::ConstParam(_)
+                        | PNode::Dynamic(_)
+                        | PNode::ExTrait(..)
+                        | PNode::ExProj { .. }
+                        | PNode::ExAuto(_)
+                        | PNode::Foreign(_) => {}
                     }
                 }
             }
         }
 
-        if let TyView::Adt(root_k, args) = self.view(root_ty) {
-            if result {
-                cache.checked_copy_adts.insert(root_k);
-            } else if self.ty.list_len(args) == 0 {
-                cache.adt_no_args_memo.entry(root_k).or_insert(false);
-            }
+        if steps != 0 {
+            let no_args = if let TyView::Adt(root_k, args) = root {
+                (self.ty.list_len(args) == 0).then_some(root_k)
+            } else {
+                None
+            };
+            cache.record_movable(root_ty, no_args, ExhaustedWorklist(()));
         }
-        cache.ty_memo.insert(root_ty, result);
-        Ok(result)
+        Ok(false)
     }
 }
 
@@ -911,7 +987,7 @@ mod tests {
     use crate::infer::InferCtx;
     use crate::portable::PNode;
     use crate::world::{Needs, TypeAttrs};
-    use crate::{Outcome, check};
+    use crate::{CheckError, Limit, Outcome, check};
 
     fn check_diags(fx: &Fx, bv: &crate::body::BodyView<'_>) -> std::vec::Vec<DiagCode> {
         let mut cx = InferCtx::new_in(heap().alloc());
@@ -1132,6 +1208,65 @@ mod tests {
             let diags = check_diags(&fx, &b.view(f_ok_destructure, root));
             assert!(diags.is_empty(), "destructuring immovable into movable fields must pass, got: {diags:?}");
         }
+    }
+
+    #[test]
+    fn moving_wrapper_at_immovable_depth_limit_fails_closed() {
+        let alloc = heap().alloc();
+        let mut fx = Fx::new();
+        let doc = fx.strukt("Doc", 0, &[]);
+        fx.set_attrs(doc, TypeAttrs(TypeAttrs::IMMOVABLE));
+        let mut outer_key = doc;
+        let mut outer = fx.ty(PNode::Adt(doc, List::EMPTY));
+        // The outermost wrapper starts at depth zero, placing Doc exactly at the limit.
+        for i in 0..32 {
+            let name = blaze_own::format_in!(alloc, "Wrapper{i}");
+            let wrapper = fx.strukt(&name, 0, &[("inner", outer)]);
+            outer_key = wrapper;
+            outer = fx.ty(PNode::Adt(wrapper, List::EMPTY));
+        }
+        let owner = fx.func("move_outer", 0, &[outer], outer, Default::default());
+        fx.finish();
+
+        let mut b = Bb::new();
+        let x = b.param("x");
+        let root = b.local(x);
+        let mut cx = InferCtx::new_in(alloc);
+        let result = check(&b.view(owner, root), &fx, &mut cx, &Needs::new_in(alloc), alloc);
+        assert!(matches!(result, Err(CheckError::Limit(Limit::Steps))));
+
+        // Also verify directly that a depth-exhausted query fails closed without poisoning
+        // `ty_memo` or `adt_no_args_memo` with `false`.
+        let mut cx2 = InferCtx::new_in(alloc);
+        let reads = crate::world::Reads::new_in(&fx, alloc);
+        let mut m = crate::machine::Machine::new_in(
+            b.view(owner, root),
+            reads,
+            &mut cx2,
+            crate::machine::Plant::None,
+            alloc,
+        )
+        .expect("machine");
+        let empty = m.common.empty;
+        let outer_ty = m.mk(crate::ty::TyView::Adt(outer_key, empty)).expect("outer ty");
+        let mut cache = super::ImmovableCache::new_in(alloc);
+        assert_eq!(
+            m.is_ty_immovable(outer_ty, &mut cache),
+            Err(crate::error::Stop::Error(CheckError::Limit(Limit::Steps))),
+        );
+        assert!(
+            !cache.ty_memo.contains_key(&outer_ty),
+            "depth-limited query must not poison ty_memo with false"
+        );
+        assert!(
+            !cache.adt_no_args_memo.contains_key(&outer_key),
+            "depth-limited query must not poison adt_no_args_memo with false"
+        );
+        // Repeating the query against the same cache must still fail closed.
+        assert_eq!(
+            m.is_ty_immovable(outer_ty, &mut cache),
+            Err(crate::error::Stop::Error(CheckError::Limit(Limit::Steps))),
+        );
     }
 
     #[test]
