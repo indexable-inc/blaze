@@ -10,7 +10,7 @@ use core::{
     ops::{BitAnd, BitOr, BitXor, Sub},
 };
 
-use blaze_own::AllocFailure;
+use blaze_own::{AllocFailure, Refused};
 
 use crate::{
     Equivalent, KeyHash,
@@ -189,9 +189,28 @@ impl<T: Eq, S: KeyHash<T>, A: Allocator> Set<T, S, A> {
     /// Adds `value`, putting it in place of an equal element held, which it returns.
     #[inline]
     pub fn replace(&mut self, value: T) -> Option<T> {
-        let old = self.take(&value);
-        self.0.insert(value, ());
-        old
+        match self.try_replace(value) {
+            Ok(old) => old,
+            Err(refused) => crate::raw::fail(refused.why),
+        }
+    }
+
+    /// Like [`Self::replace`], returning the uninserted value if a vacant slot needs
+    /// growth and the allocator refuses. An occupied slot never needs growth.
+    #[inline]
+    pub fn try_replace(&mut self, value: T) -> Result<Option<T>, Refused<T>> {
+        let hash = self.0.hasher.hash_for::<T>(&value);
+        match self.0.try_slot_for(hash, &value) {
+            Ok(Ok(index)) => {
+                let slot = self.0.table.get_mut(index);
+                Ok(Some(blaze_own::replace_linear(&mut slot.0, value)))
+            }
+            Ok(Err(at)) => {
+                self.0.table.insert_at(at, hash, (value, ()));
+                Ok(None)
+            }
+            Err(why) => Err(Refused { value, why }),
+        }
     }
 
     /// The held element equal to `value`, which is added if none is.

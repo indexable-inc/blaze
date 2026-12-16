@@ -325,7 +325,7 @@ macro_rules! compact_lookup {
     () => {
         #[inline]
         fn hash_of(&self, key: &K) -> u64 {
-            <S as KeyHash<K>>::hash_key(&self.hasher, key)
+            self.hasher.hash_for::<K>(key)
         }
 
         /// The live slot of `key`.
@@ -334,7 +334,7 @@ macro_rules! compact_lookup {
         where
             S: KeyHash<Q>,
         {
-            let hash = <S as KeyHash<Q>>::hash_key(&self.hasher, key);
+            let hash = self.hasher.hash_for::<K>(key);
             self.find(hash, key)
         }
 
@@ -774,7 +774,7 @@ impl<K: Eq, V, S: KeyHash<K>> Map<K, V, S> {
     where
         S: KeyHash<Q>,
     {
-        let hash = <S as KeyHash<Q>>::hash_key(&self.hasher, key);
+        let hash = self.hasher.hash_for::<K>(key);
         if self.growth_left == 0 {
             if let Some(index) = self.find(hash, key) {
                 return Ok(&mut self.slot_entry_mut(index).1);
@@ -1179,10 +1179,17 @@ impl<T: Eq, S: KeyHash<T>> Set<T, S> {
     pub fn try_replace(&mut self, value: T) -> Result<Option<T>, Refused<T>>
     using alloc: Alloc<'_>
     {
-        let old = self.take(&value);
-        match self.map.try_insert(value, ()) {
-            Ok(_) => Ok(old),
-            Err(Refused { value: (v, ()), why }) => Err(Refused { value: v, why }),
+        let hash = self.map.hash_of(&value);
+        match self.map.slot_for(hash, &value) {
+            Ok(Ok(index)) => {
+                let slot = self.map.slot_entry_mut(index);
+                Ok(Some(blaze_own::replace_linear(&mut slot.0, value)))
+            }
+            Ok(Err(at)) => {
+                self.map.put(at, hash, (value, ()));
+                Ok(None)
+            }
+            Err(why) => Err(Refused { value, why }),
         }
     }
 
@@ -1859,7 +1866,7 @@ impl<K: Eq, V, S: KeyHash<K>> OrderMap<K, V, S> {
     where
         S: KeyHash<Q>,
     {
-        let hash = <S as KeyHash<Q>>::hash_key(&self.hasher, key);
+        let hash = self.hasher.hash_for::<K>(key);
         let entries = self.entries.as_slice();
         let found = self
             .idx_find_slot(hash, |at| key.equivalent(&entries[u32_usize(at)].key))
@@ -2644,7 +2651,7 @@ pub mod shared {
         where
             S: KeyHash<Q>,
         {
-            <S as KeyHash<Q>>::hash_key(&self.hasher, key)
+            self.hasher.hash_for::<K>(key)
         }
 
         pub fn try_insert(&self, key: K, value: V) -> Result<Option<V>, Refused<(K, V)>>
@@ -2913,7 +2920,7 @@ mod tests {
 
     use blaze_own::{
         Alloc, AllocFailure, DropWith, Erased, Inline, Provide,
-        testing::{Counting, every_failure, heap},
+        testing::{Counting, FailAt, every_failure, heap},
     };
 
     use crate::{
@@ -2996,6 +3003,52 @@ mod tests {
         let n = map.len();
         map.free();
         Ok(n)
+    }
+
+    #[test]
+    fn occupied_set_replacement_needs_no_growth() {
+        #[derive(Debug, Eq)]
+        struct Key(usize, bool);
+
+        impl PartialEq for Key {
+            fn eq(&self, other: &Self) -> bool {
+                self.0 == other.0
+            }
+        }
+
+        // Pack the first probe group. Removing key 0 would leave a tombstone
+        // and require growth to put the replacement back.
+        impl core::hash::Hash for Key {
+            fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+                state.write_u8(0);
+            }
+        }
+
+        let failing = FailAt::never(heap().alloc());
+        let erased = Erased::new(&failing);
+        with alloc = erased.provide() {
+            let mut cap: Set<Key> = Set::with_capacity(14);
+            let mut owned: crate::HashSet<Key, _> = crate::Set::with_capacity_in(14, &failing);
+            let n = cap.capacity();
+            assert_eq!(n, owned.capacity());
+            for i in 0..n {
+                assert!(cap.insert(Key(i, false)));
+                assert!(owned.insert(Key(i, false)));
+            }
+            let next = failing.seen();
+            failing.fail_at(next);
+            assert!(!cap.try_replace(Key(0, true)).unwrap().unwrap().1);
+            assert!(!owned.replace(Key(0, true)).unwrap().1);
+            assert_eq!(failing.seen(), next);
+            assert!(cap.try_replace(Key(n, true)).is_err());
+            failing.fail_at(failing.seen());
+            assert!(owned.try_replace(Key(n, true)).is_err());
+            assert!(cap.get(&Key(0, false)).unwrap().1);
+            assert!(owned.get(&Key(0, false)).unwrap().1);
+            assert_eq!(cap.len(), n);
+            assert_eq!(owned.len(), n);
+            cap.free();
+        }
     }
 
     #[test]

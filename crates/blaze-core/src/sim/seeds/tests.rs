@@ -20,6 +20,22 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use super::*;
 use crate::{Done, Driver, FileName, Tag, sim::Faults, wait::Deadline};
 
+#[test]
+fn capped_hash_ignores_formatter_boundaries() {
+    fn render(parts: &[&str]) -> (String, usize, u64) {
+        let mut text = String::new();
+        let mut line = Capped { out: &mut text, room: 2, more: 0, hash: Fnv1a64::new() };
+        for part in parts {
+            fmt::Write::write_str(&mut line, part).unwrap();
+        }
+        let (more, hash) = (line.more, line.hash.get());
+        (text, more, hash)
+    }
+    let whole = render(&["aλ0123456789"]);
+    assert_eq!(whole, render(&["a", "λ01", "", "234567", "89"]));
+    assert_eq!(whole, (String::from("a"), 12, blaze_hash::fnv1a_64("λ0123456789".as_bytes())));
+}
+
 const RECORD: usize = 8;
 
 /// Records a start of the ledger adds.

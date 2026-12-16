@@ -1,7 +1,7 @@
 {
   "crate": "blaze-reclaim",
   "status": "clean",
-  "wave": 2,
+  "wave": 3,
   "last_pr": 3890,
   "fixed": [
     {
@@ -14,17 +14,37 @@
         "crates/blaze-reclaim/src/lib.rs",
         "crates/blaze-reclaim/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H74",
+      "severity": "P2",
+      "summary": "Full internal + cross-crate epoch audit and regression test coverage for cross-thread park/resume, destructor unwind during Limbo::collect, and isolated overflow-slot scanning",
+      "mechanism": "Audited all 6 files (1,185 LOC) of blaze-reclaim and every consumer seam across blaze-mem, blaze-hash[shared], and blaze-std; added regression tests for cross-thread park/resume epoch preservation, destructor panic recovery with MinSync restoration and zero double-drop, and isolated overflow-slot epoch pinning (using Arc::clone per workspace clippy rules).",
+      "files": [
+        "crates/blaze-reclaim/src/tests.rs"
+      ]
     }
   ],
-  "open": [],
+  "open": [
+    {
+      "severity": "P2",
+      "summary": "Process-wide shared epoch/registration domain can retain retired objects during long-lived executor pins and relies on hosted std TLS/statics",
+      "files": [
+        "crates/blaze-reclaim/src/lib.rs"
+      ],
+      "blocked_by": "Requires domain-isolation and no_std host-adapter architecture decision across blaze-reclaim, blaze-mem, blaze-hash[shared], and blaze-std executor."
+    }
+  ],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Focused task-boundary epoch memory reclamation crate with optional blaze-check model checking; clean after H17 (#3890) and ledger sync in H57 (#3911)."
+    "notes": "Focused task-boundary epoch memory reclamation crate with optional blaze-check model checking; zero open P0/P1 soundness defects after H17 (#3890), H57 (#3911), and Wave-3 cross-crate audit (H74). Architectural follow-up tracked as P2 for per-domain isolation and no_std separation."
   },
   "conclusions": [
     "O(N^2) limbo list scan was eliminated in #3838.",
     "park/unpark/end_parked safety contract, Guard TLS-teardown retention, reentrancy-safe pinned callbacks, nesting-depth checks, and non-wrapping epoch reuse are enforced (#3890).",
-    "Zero open P0/P1 issues remain after Wave-2 audit (#3890, synced in #3911)."
+    "Epoch protocol ordering is internally consistent: Acquire CAS slot claim, AcqRel CAS overflow-block link, Acquire epoch load + Release pin publish + SeqCst fence on reader entry, SeqCst fence + checked RMW on grace start, SeqCst fence + scan, Release leave, and SeqCst horizon capture (H74).",
+    "Epoch ABA is prevented by checked saturation at u64::MAX (strict comparison holds exhausted graces safely rather than wrapping through OUT); overflow blocks preserve stable slot addresses (H74).",
+    "Nested pins preserve original epoch, Guard is !Send, TLS teardown transfers active depth to slot.parked safely, hold uses ManuallyDrop to avoid reader-visible destruction on retirement OOM, and MinSync restores cached min-grace on unwind (H74)."
   ]
 }

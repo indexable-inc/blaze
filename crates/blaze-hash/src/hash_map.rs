@@ -25,7 +25,7 @@ use blaze_own::AllocFailure;
 
 use crate::{
     Equivalent, KeyHash,
-    raw::{self, RawTable},
+    raw::{self, RawTable, SLOTS},
 };
 
 /// A map on the hasher `S`, in the allocator `A`; it hashes through [`KeyHash`], a
@@ -40,7 +40,7 @@ pub struct Map<K, V, S, A: Allocator> {
 /// What hashes a held entry when the table is made again: its key, by `hasher`.
 #[inline]
 fn by_key<K, V, S: KeyHash<K>>(hasher: &S) -> impl Fn(&(K, V)) -> u64 + '_ {
-    move |entry| hasher.hash_key(&entry.0)
+    move |entry| hasher.hash_for::<K>(&entry.0)
 }
 /// What a [`Map`] is made from ([`Map::new`], rule 83 options-struct): every field is written at
 /// every use, the hasher too (D125): `Map::new(MapOpts { hasher: FixedState, alloc: frame,
@@ -249,7 +249,7 @@ impl<K: Eq, V, S: KeyHash<K>, A: Allocator> Map<K, V, S, A> {
         S: KeyHash<Q>,
     {
         // Named, as `S` is `KeyHash` of both `K` and `Q` here.
-        let hash = <S as KeyHash<Q>>::hash_key(&self.hasher, key);
+        let hash = <S as KeyHash<Q>>::hash_for::<K>(&self.hasher, key);
         self.table.find(hash, |(held, _)| key.equivalent(held))
     }
 
@@ -271,7 +271,7 @@ impl<K: Eq, V, S: KeyHash<K>, A: Allocator> Map<K, V, S, A> {
     where
         S: KeyHash<Q>,
     {
-        self.table.prefetch(<S as KeyHash<Q>>::hash_key(&self.hasher, key));
+        self.table.prefetch(<S as KeyHash<Q>>::hash_for::<K>(&self.hasher, key));
     }
 
     /// The slots of `keys`, by group prefetching: every key hashed and its home group's load
@@ -285,7 +285,7 @@ impl<K: Eq, V, S: KeyHash<K>, A: Allocator> Map<K, V, S, A> {
     where
         S: KeyHash<Q>,
     {
-        let hashes = keys.map(|key| <S as KeyHash<Q>>::hash_key(&self.hasher, key));
+        let hashes = keys.map(|key| <S as KeyHash<Q>>::hash_for::<K>(&self.hasher, key));
         self.table.prefetch_all(&hashes);
         core::array::from_fn(|at| {
             self.table.find(hashes[at], |(held, _)| keys[at].equivalent(held))
@@ -303,7 +303,7 @@ impl<K: Eq, V, S: KeyHash<K>, A: Allocator> Map<K, V, S, A> {
     ) where
         S: KeyHash<Q>,
     {
-        let hash = |key: &Q| <S as KeyHash<Q>>::hash_key(&self.hasher, key);
+        let hash = |key: &Q| <S as KeyHash<Q>>::hash_for::<K>(&self.hasher, key);
         // `ring[at % BATCH]` is key `at`'s hash, from its prefetch to its probe.
         let mut ring = [0u64; raw::BATCH];
         for (at, key) in keys.iter().take(raw::BATCH).enumerate() {
@@ -413,6 +413,22 @@ impl<K: Eq, V, S: KeyHash<K>, A: Allocator> Map<K, V, S, A> {
         Some(self.table.remove(index))
     }
 
+    /// An occupied slot or a vacancy ready for insertion. Only a miss can require growth.
+    #[inline]
+    pub(crate) fn try_slot_for<Q: ?Sized + Equivalent<K>>(
+        &mut self,
+        hash: u64,
+        key: &Q,
+    ) -> Result<Result<usize, blaze_swiss::At<SLOTS>>, AllocFailure> {
+        if self.table.growth_left() == 0 {
+            if let Some(index) = self.table.find(hash, |(held, _)| key.equivalent(held)) {
+                return Ok(Ok(index));
+            }
+            self.table.try_reserve(1, by_key(&self.hasher))?;
+        }
+        Ok(self.table.find_or_vacant(hash, |(held, _)| key.equivalent(held)))
+    }
+
     /// The slot of `key`, or else of the entry `make(key)` builds, put now: one hash and one
     /// probe either way (a probe that misses ends at the slot the entry takes), and the owned
     /// key and value made only on a miss. Allocates only on a miss into a full table.
@@ -425,22 +441,14 @@ impl<K: Eq, V, S: KeyHash<K>, A: Allocator> Map<K, V, S, A> {
     where
         S: KeyHash<Q>,
     {
-        let hash = <S as KeyHash<Q>>::hash_key(&self.hasher, key);
-        if self.table.growth_left() == 0 {
-            // A miss grows the table, after which its vacancy is another: find first, so a
-            // hit allocates nothing, and probe the grown table once on a miss.
-            if let Some(index) = self.table.find(hash, |(held, _)| key.equivalent(held)) {
-                return Ok(index);
-            }
-            self.table.try_reserve(1, by_key(&self.hasher))?;
-        }
-        match self.table.find_or_vacant(hash, |(held, _)| key.equivalent(held)) {
+        let hash = <S as KeyHash<Q>>::hash_for::<K>(&self.hasher, key);
+        match self.try_slot_for(hash, key)? {
             Ok(index) => Ok(index),
             Err(vacancy) => {
                 let entry = make(key);
                 debug_assert!(
                     key.equivalent(&entry.0)
-                        && <S as KeyHash<K>>::hash_key(&self.hasher, &entry.0) == hash,
+                        && <S as KeyHash<K>>::hash_for::<K>(&self.hasher, &entry.0) == hash,
                     "get_or_insert_with: `make` built a key that is not equal to the one asked"
                 );
                 Ok(self.table.insert_at(vacancy, hash, entry))
@@ -485,7 +493,7 @@ impl<K: Eq, V, S: KeyHash<K>, A: Allocator> Map<K, V, S, A> {
     /// The entry of `key`, to read, fill or change in place.
     #[inline]
     pub fn entry(&mut self, key: K) -> Entry<'_, K, V, S, A> {
-        let hash = self.hasher.hash_key(&key);
+        let hash = self.hasher.hash_for::<K>(&key);
         match self.table.find(hash, |(held, _)| *held == key) {
             Some(index) => Entry::Occupied(OccupiedEntry { map: self, index }),
             None => Entry::Vacant(VacantEntry { map: self, hash, key }),

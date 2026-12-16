@@ -8,7 +8,7 @@
 //! - **Through a link.** On Unix `Effect::Mode` is `chmod`, which follows a symbolic link at
 //!   the path to the file it points to (std's `set_permissions` does too).
 //! - **Durability by name.** [`Dir::set_mode_synced`] waits for the file to reach the device
-//!   (`Effect::Sync` of its name: the inode's change goes with its bytes);
+//!   (`Effect::SyncExisting` of its name: the inode's change goes with its bytes);
 //!   [`Dir::set_mode_unsynced`] asks nothing of it, and [`Unsynced::Started`] begins the
 //!   file's write-back, which a file system may or may not take the inode's change with
 //!   (Linux's `sync_file_range` writes bytes only): it promises nothing a crash keeps.
@@ -139,7 +139,7 @@ impl Dir<ReadWrite> {
         }
     }
 
-    /// `path`'s permission bits set to `mode`, then the file synced (`Effect::Sync` of its
+    /// `path`'s permission bits set to `mode`, then the file synced (`Effect::SyncExisting` of its
     /// name), waited for: a crash keeps the change. Refused as [`Dir::set_mode_unsynced`] is,
     /// and a sync's failure is its own error, after the bits were set.
     pub fn set_mode_synced(&self, cx: &Cx, path: &Path, mode: FileMode) -> Result<(), FsError> {

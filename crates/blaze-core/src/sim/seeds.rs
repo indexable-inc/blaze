@@ -38,7 +38,7 @@ use core::{
     time::Duration,
 };
 
-use blaze_hash::FixedHasher;
+use blaze_hash::Fnv1a64;
 
 use super::{Rng, Sim};
 use crate::{Completion, Effect};
@@ -255,7 +255,7 @@ struct Capped<'a> {
     out: &'a mut String,
     room: usize,
     more: usize,
-    hash: FixedHasher,
+    hash: Fnv1a64,
 }
 
 impl fmt::Write for Capped<'_> {
@@ -278,7 +278,7 @@ impl Trace {
         // Writing into a `String` does not fail, and no `Debug` here does.
         _ = write!(self.text, "{:>14} ", now.as_nanos());
         let mut line =
-            Capped { out: &mut self.text, room: LINE_MOST, more: 0, hash: FixedHasher::default() };
+            Capped { out: &mut self.text, room: LINE_MOST, more: 0, hash: Fnv1a64::new() };
         _ = line.write_fmt(what);
         let (more, hash) = (line.more, line.hash.finish());
         if more > 0 {

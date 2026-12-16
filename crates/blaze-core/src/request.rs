@@ -1111,7 +1111,7 @@ macro_rules! fs_chain_methods {
                     Ok(ChainOutcome::Both(Ok(buf), flushed))
                 }
                 Err(buf_err) => {
-                    // Short-circuit without running `Effect::Sync`; release the moved `File` slot if
+                    // Short-circuit without running `Effect::SyncExisting`; release the moved `File` slot if
                     // still live so the caller cannot leak a handle it no longer owns.
                     let Flush { file } = second;
                     let _ = self.files.remove(file.into_id(), self.task);

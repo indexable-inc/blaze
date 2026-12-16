@@ -1,7 +1,7 @@
 {
   "crate": "blaze-std",
   "status": "clean",
-  "wave": 2,
+  "wave": 3,
   "last_pr": 3893,
   "fixed": [
     {
@@ -43,19 +43,44 @@
         "crates/blaze-std/src/sync/sharded_flight.rs",
         "crates/blaze-std/src/tests/flight.rs"
       ]
+    },
+    {
+      "lane": "H74",
+      "severity": "P0",
+      "summary": "Fix alloc_stacks nested-mark aliasing and initialized-slice uninit-leak P0s, route existing-only truncate/sync across fs/txn/io/layers, fix linked-proc false deadline on interrupt wake, harden UUID/cache/replay BLAKE3 domain framing, and add fallible Arena copy helpers",
+      "mechanism": "Bound ScratchMark::scratch() to the mark's creation depth instead of current scratch_depth (closing nested-mark mutable aliasing UB) and removed safe &mut [u8] from_bytes constructors in favor of &mut [MaybeUninit<u8>] from_uninit (preventing uninitialized Copy padding/MaybeUninit bytes from escaping into initialized slices); routed File::set_len, materialized staging flushes, txn commits, and effect routers through TruncateExisting/SyncExisting with positional offset validation; preserved distinct interrupt-wake handling in procs/linked/run.rs; added versioned length-prefixed/role-tagged BLAKE3 framing in uuid.rs, cli/cache.rs, and replay_trace.rs; and added Arena::try_alloc_str and Arena::try_alloc_slice_copy.",
+      "files": [
+        "crates/blaze-std/src/alloc_stacks.rs",
+        "crates/blaze-std/src/cli/cache.rs",
+        "crates/blaze-std/src/disk.rs",
+        "crates/blaze-std/src/fs.rs",
+        "crates/blaze-std/src/fs/mode.rs",
+        "crates/blaze-std/src/fs/reserve.rs",
+        "crates/blaze-std/src/fs/txn.rs",
+        "crates/blaze-std/src/io.rs",
+        "crates/blaze-std/src/io/lend.rs",
+        "crates/blaze-std/src/layers.rs",
+        "crates/blaze-std/src/mem.rs",
+        "crates/blaze-std/src/procs/linked/run.rs",
+        "crates/blaze-std/src/replay_trace.rs",
+        "crates/blaze-std/src/tests/syncs.rs",
+        "crates/blaze-std/src/uuid.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Wave-2 Queue::try_pop and rt/flight/io/net concurrency fixes landed in #3893 (H28, 56 files across blaze-core/blaze-std/blaze-sys). Paired architectural note tracked in blaze-core: request/handler.rs Effect::Truncate TOCTOU needs an existing-only driver effect."
+    "notes": "Wave-3 cross-crate tuple audit (H74) closed all in-scope P0/P1 findings across blaze-std. Out-of-scope cross-crate note for blaze-own / blaze-typeck lane: crates/blaze-own/src/cap.rs safe explicit teardown (drop_with_fn / Box::drop_with_inner) accepts an arbitrary caller-supplied allocator without provenance binding when bypassing using/region syntax."
   },
   "conclusions": [
     "ct_eq_u64 and ct_mask_from_bool were audited and verified constant-time/sound (do not re-investigate).",
     "cpu.rs movemask_* and dot_* SIMD helpers were audited and verified sound (do not re-investigate).",
     "PollWake Dekker wakeup, Secret unwind zeroize, direct_io CQE/STATX_WRITE_ATOMIC, and git STAMP_MOST are fixed (#3877).",
     "Queue::try_pop uses typed Take::Pending to prevent unbounded spin, and rt/flight/sharded_flight/io/net cancellation and socket-leak races are fixed (#3893).",
-    "Cross-crate architectural note from #3893: crates/blaze-core/src/request/handler.rs Effect::Truncate TOCTOU requires an existing-only driver effect."
+    "alloc_stacks.rs binds ScratchMark::scratch() to mark depth and requires &mut [MaybeUninit<u8>] via from_uninit, closing both P0 soundness holes (H74).",
+    "Materialized staging flushes, txn commits, and File::set_len use existing-only SyncExisting/TruncateExisting, and linked process waits distinguish transient interrupt wakes from deadline expiry (H74).",
+    "bstd::Heap layout forwarding, sync::Swap AllocatorClone + pin-bounded borrows + outside-lock retirement, VirtualStackAlloc commit-before-advance, Shared ownership Eq/Hash delegation, and eval/uuid/cache/replay_trace domain framing were verified clean (H74)."
   ]
 }

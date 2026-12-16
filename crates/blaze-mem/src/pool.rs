@@ -681,14 +681,14 @@ struct Retired {
 
 /// Objects of one pool that were unlinked while readers may still hold them, each kept in its
 /// slot until its grace has passed (docs/plan/design/end-state.md D179: task boundaries
-/// reclaim memory), then dropped and its slot returned through the limbo's own cache. For
+/// reclaim memory), then dropped and its slot returned directly to the pool. For
 /// one owner (a writer of the table they were unlinked from).
 ///
 /// Graces are held in start order, so the passed ones are a prefix and [`Limbo::collect`]
-/// finds it with a binary search. Its list sits in a reserved column as long as the pool, so
-/// it never allocates; a drained prefix is reused in place.
+/// finds it with a binary search. Its column reserves one record per possible pool slot,
+/// commits pages on demand and reuses a drained prefix in place.
 pub struct Limbo<'p, T> {
-    cache: Cache<'p, T>,
+    pool: &'p Pool<T>,
     held: RegionVec<Retired>,
     /// Live entries start at head, wrapping only once the reservation fills.
     head: usize,
@@ -696,18 +696,14 @@ pub struct Limbo<'p, T> {
 }
 
 impl<'p, T> Limbo<'p, T> {
-    /// A limbo for `pool`, with room for every slot it can make.
+    /// Reserves the column without committing pages for unused slots.
     pub fn new(pool: &'p Pool<T>) -> Result<Limbo<'p, T>, MemError> {
-        Ok(Limbo {
-            cache: pool.cache(),
-            held: RegionVec::new(pool.max() as usize, pool.tag())?,
-            head: 0,
-            len: 0,
-        })
+        let held = RegionVec::new(pool.max() as usize, pool.tag())?;
+        Ok(Limbo { pool, held, head: 0, len: 0 })
     }
 
     pub fn pool(&self) -> &'p Pool<T> {
-        self.cache.pool
+        self.pool
     }
 
     /// Objects held, not yet collected.
@@ -729,8 +725,7 @@ impl<'p, T> Limbo<'p, T> {
     /// batch). A grace older than one held already is held as the newer one: later, never
     /// sooner.
     pub fn hold(&mut self, grace: Grace, pooled: Pooled<'p, T>) {
-        assert!(core::ptr::eq(pooled.pool, self.cache.pool), "a Pooled of another pool");
-        let pooled = mem::ManuallyDrop::new(pooled);
+        assert!(core::ptr::eq(pooled.pool, self.pool), "a Pooled of another pool");
         // Compact only after at least as many removals as entries moved. Once full,
         // reuse the drained prefix as a ring so collecting and retiring one object
         // repeatedly never shifts the entire live queue.
@@ -746,6 +741,10 @@ impl<'p, T> Limbo<'p, T> {
         };
         let at = self.position(self.len);
         let entry = Retired { grace, index: pooled.index };
+        // Transfer ownership BEFORE the potentially-committing push: the caller has already
+        // unlinked `pooled`, so dropping it on commit refusal would recycle the slot before
+        // `grace` passes (reader UAF). Leaking on commit OOM preserves reader soundness.
+        let _disarmed = mem::ManuallyDrop::new(pooled);
         if at == self.held.len() {
             self.held.push(entry);
         } else {
@@ -777,19 +776,18 @@ impl<'p, T> Limbo<'p, T> {
         index
     }
 
-    /// Drops every object whose grace has passed and keeps its slot for the pool. Returns how
+    /// Drops every object whose grace has passed and returns its slot to the pool. Returns how
     /// many it freed.
     pub fn collect(&mut self) -> usize {
         let passed = self.passed(Horizon::now());
         for _ in 0..passed {
             let index = self.pop_index();
-            let pool = self.cache.pool;
-            let _return_slot = ReturnSlot { cache: &mut self.cache, index };
+            let _return_slot = ReturnToPool { pool: self.pool, index };
             // SAFETY: the slot holds the value its `Pooled` owned when it was retired (the
             // `Pooled` was forgotten), no reader can reach it once its grace has passed, and
             // `self.head` moved past it above so even if `T::drop` panics it is never dropped
             // twice; `_return_slot` returns the slot index on normal return and unwind alike.
-            unsafe { pool.slot(index).drop_in_place() };
+            unsafe { self.pool.slot(index).drop_in_place() };
         }
         passed
     }
@@ -803,7 +801,7 @@ impl<'p, T> Limbo<'p, T> {
     /// search of the held graces. [`Limbo::collect`] is for an owner no other thread waits on.
     pub fn take_passed<const N: usize>(&mut self, horizon: Horizon) -> Passed<'p, T, N> {
         let passed = self.passed(horizon).min(N);
-        let mut taken = Passed { pool: self.cache.pool, indices: [0; N], len: 0, dropped: 0 };
+        let mut taken = Passed { pool: self.pool, indices: [0; N], len: 0, dropped: 0 };
         for _ in 0..passed {
             taken.indices[taken.len] = self.pop_index();
             taken.len += 1;
@@ -856,11 +854,10 @@ impl<T> Drop for Limbo<'_, T> {
         drain_on_drop(|| {
             while !self.is_empty() {
                 let index = self.pop_index();
-                let pool = self.cache.pool;
-                let _return_slot = ReturnSlot { cache: &mut self.cache, index };
+                let _return_slot = ReturnToPool { pool: self.pool, index };
                 // SAFETY: the slot holds the value retired into it, dropped once: `self.head` moved
                 // past it above, the limbo is going away and its owner says no reader is left.
-                unsafe { pool.slot(index).drop_in_place() };
+                unsafe { self.pool.slot(index).drop_in_place() };
             }
         });
     }
@@ -890,18 +887,6 @@ struct ReturnToPool<'p, T> {
 impl<T> Drop for ReturnToPool<'_, T> {
     fn drop(&mut self) {
         self.pool.give_one(self.index);
-    }
-}
-
-/// Returns a retired slot's index to its cache even if `T::drop` unwinds.
-struct ReturnSlot<'a, 'p, T> {
-    cache: &'a mut Cache<'p, T>,
-    index: u32,
-}
-
-impl<T> Drop for ReturnSlot<'_, '_, T> {
-    fn drop(&mut self) {
-        self.cache.keep(self.index);
     }
 }
 
@@ -970,7 +955,7 @@ fn claim_prepared<E>(
 impl<T> fmt::Debug for Limbo<'_, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Limbo")
-            .field("tag", &self.cache.pool.tag)
+            .field("tag", &self.pool.tag)
             .field("held", &self.len())
             .finish()
     }

@@ -5,7 +5,7 @@ use super::ShardLock;
 
 /// The tests' shard lock (D64): std's on real threads, blaze-check's under the model, as
 /// blaze-core (above this crate) gives the build its named lock.
-pub(super) enum TestLock {}
+pub(crate) enum TestLock {}
 
 #[cfg(not(blaze_check))]
 #[expect(
@@ -48,7 +48,8 @@ type SharedSet<K, A> = crate::SharedSet<K, A, TestLock>;
 #[cfg(not(blaze_check))]
 mod threads {
     use std::{
-        alloc::Global,
+        alloc::{AllocError, Allocator, Global, Layout},
+        ptr::NonNull,
         sync::{
             Arc,
             atomic::{AtomicUsize, Ordering},
@@ -75,6 +76,109 @@ mod threads {
     impl Drop for Counted {
         fn drop(&mut self) {
             self.1.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    // Each clone has its own balance. Forwarding to Global keeps even a mismatched
+    // deallocation safe while the test records the offending allocator's drop.
+    struct Pool {
+        live: AtomicUsize,
+        unbalanced: Arc<AtomicUsize>,
+    }
+
+    impl Clone for Pool {
+        fn clone(&self) -> Self {
+            Self { live: AtomicUsize::new(0), unbalanced: Arc::clone(&self.unbalanced) }
+        }
+    }
+
+    // SAFETY: all blocks come from Global and go back unchanged.
+    unsafe impl Allocator for Pool {
+        fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+            let block = Global.allocate(layout)?;
+            self.live.fetch_add(1, Ordering::Relaxed);
+            Ok(block)
+        }
+
+        unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+            self.live.fetch_sub(1, Ordering::Relaxed);
+            // SAFETY: the caller returns the block with its original layout.
+            unsafe { Global.deallocate(ptr, layout) }
+        }
+    }
+
+    impl Drop for Pool {
+        fn drop(&mut self) {
+            if self.live.load(Ordering::Relaxed) != 0 {
+                self.unbalanced.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    #[test]
+    fn clear_keeps_pinned_entries_and_their_allocators_alive() {
+        let unbalanced = Arc::new(AtomicUsize::new(0));
+        let drops = Arc::new(AtomicUsize::new(0));
+        {
+            let map: crate::SharedByHash<u64, Counted, Pool, super::TestLock> =
+                crate::SharedByHash::new(crate::SharedMapOpts {
+                    name: "test.pool",
+                    hasher: crate::BuildKeyHasher::default(),
+                    alloc: Pool { live: AtomicUsize::new(0), unbalanced: Arc::clone(&unbalanced) },
+                    capacity: Some(1),
+                });
+            let pin = map.pin();
+            // Identical high bits force several growths of the same preallocated shard.
+            for key in 0..32 {
+                pin.insert(key, Counted(1, Arc::clone(&drops)));
+            }
+            pin.insert(0, Counted(2, Arc::clone(&drops)));
+            pin.remove(&1u64);
+            let held = pin.get(&0u64).unwrap();
+            pin.clear();
+            assert!(pin.is_empty());
+            assert_eq!(pin.approx_len(), 0);
+            assert!(pin.get(&0u64).is_none());
+            pin.insert(0, Counted(3, Arc::clone(&drops)));
+            assert_eq!(held.0, 2);
+            assert_eq!(drops.load(Ordering::Relaxed), 0);
+        }
+        assert_eq!(drops.load(Ordering::Relaxed), 34);
+        assert_eq!(unbalanced.load(Ordering::Relaxed), 0);
+        assert_eq!(Arc::strong_count(&unbalanced), 1);
+    }
+
+    #[cfg(panic = "unwind")]
+    #[test]
+    fn a_panicking_drop_drains_live_and_detached_tables() {
+        struct PanicOnce(Arc<AtomicUsize>);
+
+        impl Drop for PanicOnce {
+            fn drop(&mut self) {
+                assert_ne!(self.0.fetch_add(1, Ordering::Relaxed), 0, "first value dropped");
+            }
+        }
+
+        for detached in [false, true] {
+            let drops = Arc::new(AtomicUsize::new(0));
+            let unbalanced = Arc::new(AtomicUsize::new(0));
+            let alloc = Pool { live: AtomicUsize::new(0), unbalanced: Arc::clone(&unbalanced) };
+            let map: crate::SharedByHash<u64, PanicOnce, Pool, super::TestLock> =
+                crate::SharedByHash::new_in("test.unwind", alloc);
+            {
+                let pin = map.pin();
+                for key in [0, 1, 2, u64::MAX] {
+                    pin.insert(key, PanicOnce(Arc::clone(&drops)));
+                }
+                if detached {
+                    pin.clear();
+                }
+            }
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(map)));
+            assert!(result.is_err());
+            assert_eq!(drops.load(Ordering::Relaxed), 4);
+            assert_eq!(unbalanced.load(Ordering::Relaxed), 0);
+            assert_eq!(Arc::strong_count(&unbalanced), 1);
         }
     }
 
@@ -284,6 +388,27 @@ mod checked {
 
     use super::SharedMap;
     use crate::shared::Plant;
+
+    /// The model isolates the epoch domain. Once the first pin ends, even an
+    /// empty clear must collect the detached table below the usual threshold.
+    #[test]
+    fn model_clear_collects_a_previous_detachment() {
+        model(|| {
+            let map: SharedMap<u32, u32, Global> = SharedMap::new_in("test.clear", Global);
+            let shard = map.shard_of(map.hash_of(&1u32));
+            {
+                let pin = map.pin();
+                pin.insert(1, 10);
+                pin.insert(2, 20);
+                let value = pin.get(&1u32).unwrap();
+                pin.clear();
+                assert_eq!(*value, 10);
+                assert_eq!(crate::shared::lock(shard).limbo.len(), 1);
+            }
+            map.pin().clear();
+            assert!(crate::shared::lock(shard).limbo.is_empty());
+        });
+    }
 
     /// A writer replaces a key a reader reads: the reader meets the old value or the new,
     /// whole. Relaxed publish: the reader's read of the new entry is unordered with its write.

@@ -21,7 +21,9 @@ fn retag(effect: Effect, tag: Tag) -> Effect {
     match effect {
         Effect::MapWrite { file, len, .. } => Effect::MapWrite { file, len, tag },
         Effect::Truncate { file, len, .. } => Effect::Truncate { file, len, tag },
+        Effect::TruncateExisting { file, len, .. } => Effect::TruncateExisting { file, len, tag },
         Effect::Sync { file, .. } => Effect::Sync { file, tag },
+        Effect::SyncExisting { file, .. } => Effect::SyncExisting { file, tag },
         Effect::Rename { from, to, .. } => Effect::Rename { from, to, tag },
         Effect::Remove { file, .. } => Effect::Remove { file, tag },
         other => other,
@@ -51,7 +53,7 @@ enum SubmitStop {
 /// settled stop (safe to remove the scratch file) from an unsettled stop (must not race cleanup
 /// against an in-flight effect).
 fn submit_and_settle(io: &Io, cx: &Cx, key: &FileName, effect: Effect) -> Result<Done, SubmitStop> {
-    if matches!(effect, Effect::Sync { .. }) && io.plant() == super::Plant::SyncSkipped {
+    if matches!(effect, Effect::Sync { .. } | Effect::SyncExisting { .. }) && io.plant() == super::Plant::SyncSkipped {
         return Ok(Done::Synced);
     }
     let began = io.now();
@@ -433,7 +435,7 @@ mod tests {
     }
 
     fn ask_sim(sim: &mut blaze_core::sim::Sim, effect: Effect, plant: Plant) -> Done {
-        if matches!(effect, Effect::Sync { .. }) && plant == Plant::SyncSkipped {
+        if matches!(effect, Effect::Sync { .. } | Effect::SyncExisting { .. }) && plant == Plant::SyncSkipped {
             return Done::Synced;
         }
         let mut effects = alloc::vec![effect];

@@ -60,9 +60,9 @@ pub enum Step {
     /// The mapping is the caller's, to write and then [`Reserve::finish`] or
     /// [`Reserve::abandon`].
     Mapped,
-    /// Cut to the written length ([`Effect::Truncate`]).
+    /// Cut to the written length ([`Effect::TruncateExisting`]).
     Cutting,
-    /// The bytes synced ([`Effect::Sync`]).
+    /// The bytes synced ([`Effect::SyncExisting`]).
     Syncing,
     /// Renamed to the key, its directory synced ([`Effect::Rename`]).
     Renaming,
@@ -198,7 +198,7 @@ impl Reserve {
             (Step::Renaming, Done::Renamed) if planted => {
                 self.step = Step::Syncing;
                 // clone: a refcount, the name the effect carries.
-                Ok(Next::Ask(Effect::Sync { file: self.key.share(), tag: self.tag }))
+                Ok(Next::Ask(Effect::SyncExisting { file: self.key.share(), tag: self.tag }))
             }
             (Step::Syncing, Done::Synced) if planted => {
                 self.step = Step::Stored;
@@ -207,7 +207,7 @@ impl Reserve {
             (Step::Cutting, Done::Truncated) => {
                 self.step = Step::Syncing;
                 // clone: a refcount, the name the effect carries.
-                Ok(Next::Ask(Effect::Sync { file: self.tmp.share(), tag: self.tag }))
+                Ok(Next::Ask(Effect::SyncExisting { file: self.tmp.share(), tag: self.tag }))
             }
             (Step::Syncing, Done::Synced) => {
                 self.step = Step::Renaming;
@@ -251,7 +251,7 @@ impl Reserve {
         drop(mapping);
         self.step = Step::Cutting;
         // clone: a refcount, the name the effect carries.
-        Ok(Effect::Truncate { file: self.tmp.share(), len, tag: self.tag })
+        Ok(Effect::TruncateExisting { file: self.tmp.share(), len, tag: self.tag })
     }
 
     /// Undo the reservation, at any step before the record is stored: the mapping (if the

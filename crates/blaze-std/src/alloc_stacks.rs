@@ -11,6 +11,10 @@
 //! | [`DualStackAlloc`] | single contiguous buffer, bottom `output` grows up, top `scratch` grows down | 1-instruction [`DualStackAlloc::with_scratch`] / [`ScratchMark`] rewind of top only | `out_cursor <= scratch_cursor` collision guard; surviving output stays intact with zero copies |
 //! | [`VirtualStackAlloc`] | VA-reserved contiguous range (`OsVirtualDriver` over [`Region`] / `blaze-sys`, or [`SimVirtualDriver`] for deterministic tests) | [`VirtualStackAlloc::rewind`] + [`VirtualStackAlloc::decommit_tail`] | demand-committed pages, zero `realloc` copies, stable pointer addresses across growth |
 //!
+//! Borrowed backing requires `&mut [MaybeUninit<u8>]`. Copying a `Copy` value can leave
+//! uninitialized bytes in padding or in a `MaybeUninit<u8>` field. Returning those bytes
+//! as `&mut [u8]` would be unsound, and callers can forget the allocator without running Drop.
+//!
 //! All OS virtual memory operations flow exclusively through [`blaze_mem::Region`] (which invokes
 //! `blaze-sys` `mmap`/`mprotect`/`madvise`/`munmap` on Unix and `VirtualAlloc`/`VirtualFree` on
 //! Windows), with zero raw OS FFI and zero ambient global heap allocation.
@@ -212,13 +216,6 @@ impl<'buf> Backing<'buf> {
         Backing::Borrowed { base, len, _marker: PhantomData }
     }
 
-    #[inline]
-    fn from_bytes(buf: &'buf mut [u8]) -> Self {
-        let len = buf.len();
-        let base = NonNull::from(buf).cast::<u8>();
-        Backing::Borrowed { base, len, _marker: PhantomData }
-    }
-
     fn from_region(bytes: usize, tag: Tag) -> Result<Backing<'static>, AllocStackError> {
         if bytes == 0 {
             return Err(AllocStackError::ZeroCapacity);
@@ -369,15 +366,8 @@ impl<'s> SliceOversize<'s> {
     /// Creates an oversize bump slab backed by `buf`.
     #[inline]
     #[must_use]
-    pub fn from_slice(buf: &'s mut [MaybeUninit<u8>]) -> Self {
+    pub fn from_uninit(buf: &'s mut [MaybeUninit<u8>]) -> Self {
         Self { backing: Backing::from_uninit(buf), cursor: Cell::new(0) }
-    }
-
-    /// Creates an oversize bump slab backed by initialized byte slice `buf`.
-    #[inline]
-    #[must_use]
-    pub fn from_bytes(buf: &'s mut [u8]) -> Self {
-        Self { backing: Backing::from_bytes(buf), cursor: Cell::new(0) }
     }
 
     /// Bytes currently consumed in this oversize slab.
@@ -671,16 +661,8 @@ impl<'buf> SizeClassAlloc<'buf, RefuseOversize> {
     /// [`RefuseOversize`] (clean `AllocError` for `> 4 KiB`).
     #[inline]
     #[must_use]
-    pub fn from_slice(buf: &'buf mut [MaybeUninit<u8>]) -> Self {
-        Self::from_slice_with_oversize(buf, RefuseOversize)
-    }
-
-    /// Creates a [`SizeClassAlloc`] backed by caller-provided byte slice `buf` with
-    /// [`RefuseOversize`].
-    #[inline]
-    #[must_use]
-    pub fn from_bytes(buf: &'buf mut [u8]) -> Self {
-        Self::from_bytes_with_oversize(buf, RefuseOversize)
+    pub fn from_uninit(buf: &'buf mut [MaybeUninit<u8>]) -> Self {
+        Self::from_uninit_with_oversize(buf, RefuseOversize)
     }
 
     /// Creates a [`SizeClassAlloc`] backed by an owned OS virtual-memory [`Region`] of `bytes`
@@ -694,16 +676,8 @@ impl<'buf, O: OversizePolicy> SizeClassAlloc<'buf, O> {
     /// Creates a [`SizeClassAlloc`] backed by `buf` with an explicit [`OversizePolicy`].
     #[inline]
     #[must_use]
-    pub fn from_slice_with_oversize(buf: &'buf mut [MaybeUninit<u8>], oversize: O) -> Self {
+    pub fn from_uninit_with_oversize(buf: &'buf mut [MaybeUninit<u8>], oversize: O) -> Self {
         Self::from_backing(Backing::from_uninit(buf), oversize)
-    }
-
-    /// Creates a [`SizeClassAlloc`] backed by initialized slice `buf` with an explicit
-    /// [`OversizePolicy`].
-    #[inline]
-    #[must_use]
-    pub fn from_bytes_with_oversize(buf: &'buf mut [u8], oversize: O) -> Self {
-        Self::from_backing(Backing::from_bytes(buf), oversize)
     }
 
     /// Creates a [`SizeClassAlloc`] backed by an owned OS [`Region`] of `bytes` and an explicit
@@ -1042,18 +1016,15 @@ unsafe impl<O: OversizePolicy> Allocator for SizeClassAlloc<'_, O> {
         }
         let old_bin = size_class_index(old_layout);
         let new_bin = size_class_index(new_layout);
-        if let (Some(ob), Some(nb)) = (old_bin, new_bin)
-            && ob == nb
-        {
+        if let Some(ob) = old_bin.filter(|&bin| Some(bin) == new_bin) {
             // Zero-copy in-place resize: every slot in bin `ob` already holds
             // `SIZE_CLASS_BYTES[ob] >= new_layout.size()` bytes aligned to `>= new_layout.align()`.
             // Re-derive from `self.backing.base()` so provenance spans all `new_layout.size()` bytes.
             let base_addr = self.backing.base().addr().get();
-            if let Some(offset) = ptr.addr().get().checked_sub(base_addr)
-                && offset
-                    .checked_add(SIZE_CLASS_BYTES[ob])
-                    .is_some_and(|end| end <= self.backing.len())
-            {
+            let offset = ptr.addr().get().checked_sub(base_addr);
+            if let Some(offset) = offset.filter(|&start| {
+                start.checked_add(SIZE_CLASS_BYTES[ob]).is_some_and(|end| end <= self.backing.len())
+            }) {
                 // SAFETY: `offset + new_layout.size() <= offset + SIZE_CLASS_BYTES[ob] <= backing.len()`.
                 let grown = unsafe { self.backing.base().add(offset) };
                 return Ok(NonNull::slice_from_raw_parts(grown, new_layout.size()));
@@ -1084,9 +1055,7 @@ unsafe impl<O: OversizePolicy> Allocator for SizeClassAlloc<'_, O> {
         }
         let old_bin = size_class_index(old_layout);
         let new_bin = size_class_index(new_layout);
-        if let (Some(ob), Some(nb)) = (old_bin, new_bin)
-            && ob == nb
-        {
+        if old_bin.is_some() && old_bin == new_bin {
             return Ok(NonNull::slice_from_raw_parts(ptr, new_layout.size()));
         }
         let fresh = self.allocate(new_layout)?;
@@ -1140,15 +1109,8 @@ impl<'buf> DualStackAlloc<'buf> {
     /// Creates a [`DualStackAlloc`] over caller-provided uninitialized slice `buf`.
     #[inline]
     #[must_use]
-    pub fn from_slice(buf: &'buf mut [MaybeUninit<u8>]) -> Self {
+    pub fn from_uninit(buf: &'buf mut [MaybeUninit<u8>]) -> Self {
         Self::from_backing(Backing::from_uninit(buf))
-    }
-
-    /// Creates a [`DualStackAlloc`] over caller-provided byte slice `buf`.
-    #[inline]
-    #[must_use]
-    pub fn from_bytes(buf: &'buf mut [u8]) -> Self {
-        Self::from_backing(Backing::from_bytes(buf))
     }
 
     /// Creates a [`DualStackAlloc`] over an owned OS virtual-memory [`Region`] of `bytes`.
@@ -1219,13 +1181,13 @@ impl<'buf> DualStackAlloc<'buf> {
         DualOutput { alloc: self }
     }
 
-    /// Returns a handle for the top **scratch** stack (bumps downward from top) at the current
-    /// scratch scope depth. Prefer [`with_scratch`](Self::with_scratch) or
+    /// Returns a root scratch handle. Allocations through it fail inside a nested scope.
+    /// Prefer [`with_scratch`](Self::with_scratch) or
     /// [`scratch_mark`](Self::scratch_mark) for automatic scoped 1-instruction rewind.
     #[inline]
     #[must_use]
     pub fn scratch(&self) -> DualScratch<'_, 'buf> {
-        DualScratch::new(self, self.scratch_depth.get(), self.backing.len())
+        DualScratch::new(self, 0, self.backing.len())
     }
 
     /// One-word erased [`Alloc`] handle for the bottom output stack.
@@ -1459,9 +1421,10 @@ unsafe impl Allocator for DualStackAlloc<'_> {
         if layout.size() == 0 {
             return;
         }
-        if let Some(start) = self.checked_output_offset(ptr)
-            && start.checked_add(layout.size()) == Some(self.out_cursor.get())
-        {
+        let offset = self.checked_output_offset(ptr);
+        if let Some(start) = offset.filter(|&start| {
+            start.checked_add(layout.size()) == Some(self.out_cursor.get())
+        }) {
             self.out_cursor.set(start);
         }
     }
@@ -1476,10 +1439,11 @@ unsafe impl Allocator for DualStackAlloc<'_> {
         if old_layout.size() == 0 {
             return self.alloc_output_raw(new_layout);
         }
-        if let Some(start) = self.checked_output_offset(ptr)
-            && start.checked_add(old_layout.size()) == Some(self.out_cursor.get())
-            && ptr.addr().get().is_multiple_of(new_layout.align())
-        {
+        let offset = self.checked_output_offset(ptr);
+        if let Some(start) = offset.filter(|&start| {
+            start.checked_add(old_layout.size()) == Some(self.out_cursor.get())
+                && ptr.addr().get().is_multiple_of(new_layout.align())
+        }) {
             let end = start.checked_add(new_layout.size()).ok_or(AllocError)?;
             if end > self.scratch_cursor.get() {
                 return Err(AllocError);
@@ -1519,9 +1483,10 @@ unsafe impl Allocator for DualStackAlloc<'_> {
             unsafe { ptr::copy_nonoverlapping(ptr.as_ptr(), fresh.cast::<u8>().as_ptr(), copy_len) };
             return Ok(fresh);
         }
-        if let Some(start) = self.checked_output_offset(ptr)
-            && start.checked_add(old_layout.size()) == Some(self.out_cursor.get())
-        {
+        let offset = self.checked_output_offset(ptr);
+        if let Some(start) = offset.filter(|&start| {
+            start.checked_add(old_layout.size()) == Some(self.out_cursor.get())
+        }) {
             self.out_cursor.set(start + new_layout.size());
         }
         Ok(NonNull::slice_from_raw_parts(ptr, new_layout.size()))
@@ -1804,11 +1769,13 @@ unsafe impl Allocator for DualScratch<'_, '_> {
         {
             return;
         }
-        if let Some(start) = self.alloc.checked_scratch_offset(ptr)
-            && start == self.alloc.scratch_cursor.get()
-            && let Some(end) = start.checked_add(layout.size())
-            && end <= self.scope_ceiling
-        {
+        let Some(start) = self.alloc.checked_scratch_offset(ptr) else {
+            return;
+        };
+        if start != self.alloc.scratch_cursor.get() {
+            return;
+        }
+        if let Some(end) = start.checked_add(layout.size()).filter(|&end| end <= self.scope_ceiling) {
             self.alloc.scratch_cursor.set(end);
         }
     }
@@ -1875,7 +1842,8 @@ impl<'buf> ScratchMark<'_, 'buf> {
     #[inline]
     #[must_use]
     pub fn scratch(&self) -> DualScratch<'_, 'buf> {
-        DualScratch::new(self.alloc, self.alloc.scratch_depth.get(), self.saved_top)
+        // A nested closure can borrow this mark, but its rewind must never reclaim our writes.
+        DualScratch::new(self.alloc, self.saved_depth.saturating_add(1), self.saved_top)
     }
 
     /// Opens a nested RAII [`ScratchMark`] strictly inside this mark (compile-time LIFO order).
@@ -2109,18 +2077,8 @@ impl<'buf> SimVirtualDriver<'buf> {
     /// Creates a [`SimVirtualDriver`] over uninitialized slice `buf` using `config`.
     ///
     /// The usable reserved capacity is `buf.len()` rounded down to a multiple of `config.page_size`.
-    pub fn from_slice(
+    pub fn from_uninit(
         buf: &'buf mut [MaybeUninit<u8>],
-        config: SimVirtualConfig,
-    ) -> Result<Self, VirtualMemError> {
-        let len = buf.len();
-        let base = NonNull::from(buf).cast::<u8>();
-        Self::init(base, len, config)
-    }
-
-    /// Creates a [`SimVirtualDriver`] over initialized byte slice `buf` using `config`.
-    pub fn from_bytes(
-        buf: &'buf mut [u8],
         config: SimVirtualConfig,
     ) -> Result<Self, VirtualMemError> {
         let len = buf.len();
@@ -2557,9 +2515,10 @@ unsafe impl<D: VirtualPageDriver> Allocator for VirtualStackAlloc<D> {
         if layout.size() == 0 {
             return;
         }
-        if let Some(start) = self.checked_offset(ptr)
-            && start.checked_add(layout.size()) == Some(self.cursor.get())
-        {
+        let offset = self.checked_offset(ptr);
+        if let Some(start) = offset.filter(|&start| {
+            start.checked_add(layout.size()) == Some(self.cursor.get())
+        }) {
             self.cursor.set(start);
         }
     }
@@ -2574,10 +2533,11 @@ unsafe impl<D: VirtualPageDriver> Allocator for VirtualStackAlloc<D> {
         if old_layout.size() == 0 {
             return self.alloc_raw(new_layout);
         }
-        if let Some(start) = self.checked_offset(ptr)
-            && start.checked_add(old_layout.size()) == Some(self.cursor.get())
-            && ptr.addr().get().is_multiple_of(new_layout.align())
-        {
+        let offset = self.checked_offset(ptr);
+        if let Some(start) = offset.filter(|&start| {
+            start.checked_add(old_layout.size()) == Some(self.cursor.get())
+                && ptr.addr().get().is_multiple_of(new_layout.align())
+        }) {
             let end = start.checked_add(new_layout.size()).ok_or(AllocError)?;
             self.driver.commit_to(end).map_err(|_| AllocError)?;
             if end > self.driver.committed_bytes() {
@@ -2618,9 +2578,10 @@ unsafe impl<D: VirtualPageDriver> Allocator for VirtualStackAlloc<D> {
             unsafe { ptr::copy_nonoverlapping(ptr.as_ptr(), fresh.cast::<u8>().as_ptr(), copy_len) };
             return Ok(fresh);
         }
-        if let Some(start) = self.checked_offset(ptr)
-            && start.checked_add(old_layout.size()) == Some(self.cursor.get())
-        {
+        let offset = self.checked_offset(ptr);
+        if let Some(start) = offset.filter(|&start| {
+            start.checked_add(old_layout.size()) == Some(self.cursor.get())
+        }) {
             self.cursor.set(start + new_layout.size());
         }
         Ok(NonNull::slice_from_raw_parts(ptr, new_layout.size()))
@@ -2641,8 +2602,8 @@ mod tests {
 
     use super::{
         DualStackAlloc, MAX_SIZE_CLASS, SIZE_CLASS_BYTES, SIZE_CLASS_COUNT, SimVirtualConfig,
-        SimVirtualDriver, SizeClassAlloc, SliceOversize, VirtualMemError, VirtualStackAlloc,
-        size_class_index,
+        SimVirtualDriver, SizeClassAlloc, SliceOversize, VirtualMemError, VirtualPageDriver,
+        VirtualStackAlloc, size_class_index,
     };
 
     #[repr(align(4096))]
@@ -2678,7 +2639,7 @@ mod tests {
     fn size_class_alloc_10k_mixed_churn_lifo_reuse_and_zero_slab_growth() {
         // 128 KiB aligned backing: ample room for initial slabs across all 9 bins.
         let mut storage = AlignedBuf::<{ 128 * 1024 }>::uninit();
-        let mut alloc = SizeClassAlloc::from_slice(storage.as_mut_slice());
+        let mut alloc = SizeClassAlloc::from_uninit(storage.as_mut_slice());
 
         // Maintain a live window of 2 slots per bin across all 9 bins (18 live slots total).
         let mut live: [[Option<(NonNull<u8>, Layout, u8)>; 2]; SIZE_CLASS_COUNT] =
@@ -2804,7 +2765,7 @@ mod tests {
     #[test]
     fn size_class_oversize_refusal_and_slice_delegation() {
         let mut small_buf = AlignedBuf::<{ 16 * 1024 }>::uninit();
-        let alloc = SizeClassAlloc::from_slice(small_buf.as_mut_slice());
+        let alloc = SizeClassAlloc::from_uninit(small_buf.as_mut_slice());
         let big_layout = Layout::from_size_align(8192, 16).expect("valid big layout");
         assert!(alloc.allocate(big_layout).is_err(), "RefuseOversize must refuse > 4 KiB");
         assert_eq!(alloc.stats().oversize_refusals, 1);
@@ -2826,9 +2787,9 @@ mod tests {
         // Explicit `SliceOversize` handles > 4 KiB without touching any global heap.
         let mut main_buf = AlignedBuf::<{ 16 * 1024 }>::uninit();
         let mut over_buf = AlignedBuf::<{ 32 * 1024 }>::uninit();
-        let mut with_over = SizeClassAlloc::from_slice_with_oversize(
+        let mut with_over = SizeClassAlloc::from_uninit_with_oversize(
             main_buf.as_mut_slice(),
-            SliceOversize::from_slice(over_buf.as_mut_slice()),
+            SliceOversize::from_uninit(over_buf.as_mut_slice()),
         );
         let big = with_over.allocate(big_layout).expect("SliceOversize handles 8 KiB");
         assert_eq!(big.len(), 8192);
@@ -2839,9 +2800,28 @@ mod tests {
     }
 
     #[test]
+    fn scratch_handles_cannot_borrow_a_nested_scopes_depth() {
+        let mut storage = [MaybeUninit::uninit(); 64];
+        let mut dual = DualStackAlloc::from_uninit(&mut storage);
+        assert!(dual.with_scratch(|_| dual.scratch().alloc_copy(1u8)).is_err());
+        {
+            let mark = dual.scratch_mark();
+            let first = mark.scratch().alloc_copy(2u8).expect("outer allocation");
+            assert!(mark.with_scratch(|_| mark.scratch().alloc_copy(3u8)).is_err());
+            mark.with_scratch(|inner| {
+                assert_eq!(*inner.alloc_copy(4u8).expect("inner allocation"), 4);
+            });
+            let second = mark.scratch().alloc_copy(5u8).expect("outer allocation after rewind");
+            assert_eq!((*first, *second), (2, 5));
+        }
+        assert_eq!(dual.scratch_used(), 0);
+        assert_eq!(*dual.scratch().alloc_copy(6u8).expect("root allocation"), 6);
+    }
+
+    #[test]
     fn dual_stack_1000_nested_scratch_loops_preserve_output_and_guard_collision() {
         let mut storage = AlignedBuf::<{ 64 * 1024 }>::uninit();
-        let mut dual = DualStackAlloc::from_slice(storage.as_mut_slice());
+        let mut dual = DualStackAlloc::from_uninit(storage.as_mut_slice());
 
         // Allocate surviving output anchor before scratch loops.
         let header_slice = dual
@@ -2934,7 +2914,7 @@ mod tests {
 
         // Verify collision boundary (`out_cursor` vs `scratch_cursor`): clean Err, zero overlap!
         let mut small = AlignedBuf::<256>::uninit();
-        let tight = DualStackAlloc::from_slice(small.as_mut_slice());
+        let tight = DualStackAlloc::from_uninit(small.as_mut_slice());
         let out_block = tight
             .output()
             .alloc_slice_copy(&[0xAAu8; 160])
@@ -2971,7 +2951,7 @@ mod tests {
         // 32 KiB simulated VA reservation, 256 B pages, 8 KiB physical commit ceiling initially.
         let mut sim_mem = AlignedBuf::<{ 32 * 1024 }>::uninit();
         let cfg = SimVirtualConfig::new(256).with_commit_limit(8 * 1024);
-        let driver = SimVirtualDriver::from_slice(sim_mem.as_mut_slice(), cfg).expect("valid sim");
+        let driver = SimVirtualDriver::from_uninit(sim_mem.as_mut_slice(), cfg).expect("valid sim");
         let mut vstack = VirtualStackAlloc::with_driver(driver);
 
         // 0 physical pages committed immediately after reserve!
@@ -3065,7 +3045,7 @@ mod tests {
         // Verify VA reservation exhaustion boundary with no separate physical cap.
         let mut tiny_va = AlignedBuf::<1024>::uninit();
         let tiny_driver =
-            SimVirtualDriver::from_slice(tiny_va.as_mut_slice(), SimVirtualConfig::new(256))
+            SimVirtualDriver::from_uninit(tiny_va.as_mut_slice(), SimVirtualConfig::new(256))
                 .expect("valid tiny sim");
         let tiny_stack = VirtualStackAlloc::with_driver(tiny_driver);
         assert!(tiny_stack.alloc_slice_copy(&[1u8; 1024]).is_ok());

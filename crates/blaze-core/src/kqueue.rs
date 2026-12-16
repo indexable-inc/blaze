@@ -250,7 +250,7 @@ impl Tell for Watched {
 }
 
 type Id = blaze_mem::Handle<Owner>;
-type SpawnId = blaze_mem::Handle<Spawned>;
+type SpawnId = blaze_mem::Handle<Option<Spawned>>;
 type ListenId = blaze_mem::Handle<Listening>;
 type ConnectId = blaze_mem::Handle<Connecting>;
 type ConnId = blaze_mem::Handle<Connection>;
@@ -281,8 +281,8 @@ impl Owners {
         Ok(Owners { slab: LazySlab::new() })
     }
 
-    fn own(&mut self, owner: Owner) -> u64 {
-        self.slab.insert(owner).to_bits()
+    fn own(&mut self, owner: Owner) -> io::Result<u64> {
+        Ok(self.slab.try_insert(owner).map_err(no_slab)?.to_bits())
     }
 
     fn get(&self, id: u64) -> Option<Owner> {
@@ -295,20 +295,36 @@ impl Owners {
 }
 
 /// A process's registrations: its output, its error, its input and its end.
-#[derive(Default)]
 struct Ids {
-    ids: [u64; 4],
-    len: usize,
+    stdout: u64,
+    stderr: u64,
+    stdin: Option<u64>,
+    exit: u64,
 }
 
 impl Ids {
-    fn push(&mut self, id: u64) {
-        self.ids[self.len] = id;
-        self.len += 1;
+    fn reserve(owners: &mut Owners, spawn: SpawnId, input: bool) -> io::Result<Self> {
+        let stdout = owners.own(Owner::Output { spawn, err: false })?;
+        let stderr = owners.own(Owner::Output { spawn, err: true }).inspect_err(|_| {
+            owners.disown(stdout);
+        })?;
+        let exit = owners.own(Owner::Exit(spawn)).inspect_err(|_| {
+            owners.disown(stdout);
+            owners.disown(stderr);
+        })?;
+        let mut ids = Self { stdout, stderr, stdin: None, exit };
+        if input {
+            ids.stdin = Some(owners.own(Owner::Input(spawn)).inspect_err(|_| {
+                for id in ids.iter() {
+                    owners.disown(id);
+                }
+            })?);
+        }
+        Ok(ids)
     }
 
-    fn as_slice(&self) -> &[u64] {
-        &self.ids[..self.len]
+    fn iter(&self) -> impl Iterator<Item = u64> {
+        [self.stdout, self.stderr, self.exit].into_iter().chain(self.stdin)
     }
 }
 
@@ -388,15 +404,6 @@ impl<T> LazySlab<T> {
 
     fn try_insert(&mut self, value: T) -> Result<blaze_mem::Handle<T>, MemError> {
         self.made()?.try_insert(value)
-    }
-
-    /// As [`Slab::insert`]: a refusal of its region or its room panics, naming the tag.
-    #[track_caller]
-    fn insert(&mut self, value: T) -> blaze_mem::Handle<T> {
-        match self.made() {
-            Ok(slab) => slab.insert(value),
-            Err(error) => panic!("the kqueue driver's slab of {}: {error}", core::any::type_name::<T>()),
-        }
     }
 
     fn get(&self, handle: blaze_mem::Handle<T>) -> Option<&T> {
@@ -500,7 +507,7 @@ pub struct Kqueue<S: Split = lanes::TwoLanes, O: Opening = opening::Kept> {
     spare: Vec<fsevents::Watch<Watched>>,
     /// The flushes a stopping watch had not told.
     untold: Vec<Tag>,
-    spawns: LazySlab<Spawned>,
+    spawns: LazySlab<Option<Spawned>>,
     spawn_tags: Map<Tag, SpawnId, FixedState, Global>,
     listens: LazySlab<Listening>,
     listen_tags: Map<Tag, ListenId, FixedState, Global>,
@@ -701,10 +708,10 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
         filter: i16,
         flags: u16,
         fflags: u32,
-    ) -> u64 {
-        let id = self.owners.own(owner);
+    ) -> io::Result<u64> {
+        let id = self.owners.own(owner)?;
         self.change(ident, filter, flags, fflags, 0, id);
-        id
+        Ok(id)
     }
 
     /// `id` ends: no event of it is acted on, and a change of it not yet made is dropped, so it
@@ -729,10 +736,12 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
             | Effect::ReadLink { .. }
             | Effect::Append { .. }
             | Effect::Sync { .. }
+            | Effect::SyncExisting { .. }
             | Effect::Barrier { .. }
             | Effect::WriteBack { .. }
             | Effect::SyncDir { .. }
             | Effect::Truncate { .. }
+            | Effect::TruncateExisting { .. }
             | Effect::Write { .. }
             | Effect::WriteUnsynced { .. }
             | Effect::WriteAt { .. }
@@ -786,7 +795,7 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
                 if self.timers.is_none() {
                     self.timers = Some(Wheel::try_new(wheel::MAX_TIMERS).map_err(no_slab)?);
                 }
-                self.timers.as_mut().expect("made just above").insert(due, tag);
+                self.timers.as_mut().expect("made just above").try_insert(due, tag).map_err(no_slab)?;
                 Ok(())
             }
             Effect::Watch { dir, tag } => self.watch(DirName::Named(dir), None, tag),
@@ -839,7 +848,7 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
                     EVFILT_MEMORYSTATUS,
                     (KeventFlags::ADD | KeventFlags::CLEAR).bits(),
                     NOTE_MEMORYSTATUS_PRESSURE_WARN | NOTE_MEMORYSTATUS_PRESSURE_CRITICAL,
-                );
+                )?;
                 self.pressure = Some((tag, id));
                 Ok(())
             }
@@ -943,7 +952,7 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
             // clone: one count per watch made, only when no spare one is left; never per event.
             None => fsevents::Watch::new(Watched(Arc::clone(&self.notify)), &self.root)?,
         };
-        let id = self.watches.insert(watch);
+        let id = self.watches.try_insert(watch).map_err(no_slab)?;
         let watch = self.watches.get_mut(id).expect("inserted above");
         let mut first = None;
         let started = match since {
@@ -1007,11 +1016,26 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
         if self.spawn_dirs.is_relative() {
             self.spawn_dirs = std::path::absolute(&self.spawn_dirs)?; // alloc: once per driver.
         }
+        // Reserve every watch before the child can run. As in process::start, only a
+        // command with input gets a stdin pipe.
+        let spawn = self.spawns.try_insert(None).map_err(no_slab)?;
+        let ids = Ids::reserve(&mut self.owners, spawn, !command.stdin.is_empty()).inspect_err(|_| {
+            self.spawns.remove(spawn);
+        })?;
         let process::Started { pid, stdin, stdout, stderr, finish } =
-            process::start(&self.spawn_dirs, command, self.confine.as_ref())?;
+            match process::start(&self.spawn_dirs, command, self.confine.as_ref()) {
+                Ok(started) => started,
+                Err(error) => {
+                    for id in ids.iter() {
+                        self.owners.disown(id);
+                    }
+                    self.spawns.remove(spawn);
+                    return Err(error);
+                }
+            };
         // Reaped only as this driver's loop polls its exit: a stall report names the tag.
         finish.waited_by(tag);
-        let spawn = self.spawns.insert(Spawned {
+        let spawned = Spawned {
             tag,
             pid,
             stdin,
@@ -1023,60 +1047,45 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
             exited: false,
             failed: None,
             finish,
-            ids: Ids::default(),
-        });
-        match self.follow(spawn) {
-            Ok(()) => {
-                // A spawn of `tag` already runs on, followed by its own handle.
-                first_use(&mut self.spawn_tags).insert(tag, spawn);
-                Ok(())
+            ids,
+        };
+        if let Err(error) = self.follow(&spawned) {
+            for id in spawned.ids.iter() {
+                self.owners.disown(id);
             }
-            Err(error) => {
-                let spawned = self.spawns.remove(spawn).expect("inserted above");
-                for &id in spawned.ids.as_slice() {
-                    self.disown(id);
-                }
-                // alloc: an error path.
-                let program = spawned.finish.command.program.display().to_string();
-                abandon(spawned);
-                // alloc: an error path.
-                Err(io::Error::new(error.kind(), format!("following {program}: {error}")))
-            }
+            self.spawns.remove(spawn);
+            abandon(spawned);
+            return Err(error);
         }
+        *self.spawns.get_mut(spawn).expect("reserved above") = Some(spawned);
+        // A spawn of `tag` already runs on, followed by its own handle.
+        first_use(&mut self.spawn_tags).insert(tag, spawn);
+        Ok(())
     }
 
     /// The process's pipes and its end registered on the kqueue.
-    fn follow(&mut self, spawn: SpawnId) -> io::Result<()> {
-        let spawned = self.spawns.get(spawn).expect("followed as it is made");
+    fn follow(&mut self, spawned: &Spawned) -> io::Result<()> {
         let pipe = |it: &Option<OwnedFd>| it.as_ref().expect("a pipe just made").as_raw_fd();
-        let outputs = [(pipe(&spawned.stdout), false), (pipe(&spawned.stderr), true)];
-        let stdin = spawned.stdin.as_ref().map(|it| it.as_raw_fd());
-        let pid = spawned.pid;
-        for (fd, err) in outputs {
+        let ids = &spawned.ids;
+        let outputs = [(pipe(&spawned.stdout), ids.stdout), (pipe(&spawned.stderr), ids.stderr)];
+        let stdin = ids.stdin.map(|id| (pipe(&spawned.stdin), id));
+        // Finish all fallible setup before queuing any changes.
+        for (fd, _) in outputs.into_iter().chain(stdin) {
             set_nonblocking(fd)?;
-            let owner = Owner::Output { spawn, err };
-            let id = self.register(owner, fd as usize, Filter::READ.0, KeventFlags::ADD.bits(), 0);
-            self.spawns.get_mut(spawn).expect("followed as it is made").ids.push(id);
         }
-        if let Some(fd) = stdin {
-            set_nonblocking(fd)?;
-            let id = self.register(
-                Owner::Input(spawn),
-                fd as usize,
-                Filter::WRITE.0,
-                KeventFlags::ADD.bits(),
-                0,
-            );
-            self.spawns.get_mut(spawn).expect("followed as it is made").ids.push(id);
+        for (fd, id) in outputs {
+            self.change(fd as usize, Filter::READ.0, KeventFlags::ADD.bits(), 0, 0, id);
         }
-        let (pid, flags) = (pid as usize, (KeventFlags::ADD | KeventFlags::ONESHOT).bits());
-        let id = self.register(Owner::Exit(spawn), pid, Filter::PROC.0, flags, NoteFlags::EXIT.bits());
-        self.spawns.get_mut(spawn).expect("followed as it is made").ids.push(id);
+        if let Some((fd, id)) = stdin {
+            self.change(fd as usize, Filter::WRITE.0, KeventFlags::ADD.bits(), 0, 0, id);
+        }
+        let flags = (KeventFlags::ADD | KeventFlags::ONESHOT).bits();
+        self.change(spawned.pid as usize, Filter::PROC.0, flags, NoteFlags::EXIT.bits(), 0, ids.exit);
         Ok(())
     }
 
     fn read_output(&mut self, spawn: SpawnId, err: bool) {
-        let Some(spawned) = self.spawns.get_mut(spawn) else { return };
+        let Some(Some(spawned)) = self.spawns.get_mut(spawn) else { return };
         let (pipe, into) = match err {
             true => (&mut spawned.stderr, &mut spawned.err),
             false => (&mut spawned.stdout, &mut spawned.out),
@@ -1111,7 +1120,7 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
     }
 
     fn write_input(&mut self, spawn: SpawnId) {
-        let Some(spawned) = self.spawns.get_mut(spawn) else { return };
+        let Some(Some(spawned)) = self.spawns.get_mut(spawn) else { return };
         let Some(fd) = spawned.stdin.as_ref().map(|it| it.as_raw_fd()) else { return };
         let input = &spawned.finish.command.stdin;
         while spawned.written < input.len() {
@@ -1144,15 +1153,15 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
 
     /// Ends the spawn once it has exited and its output has ended.
     fn finish_spawn(&mut self, spawn: SpawnId) {
-        match self.spawns.get(spawn) {
-            Some(it) if it.exited && it.stdout.is_none() && it.stderr.is_none() => {}
-            _ => return,
+        let Some(Some(it)) = self.spawns.get(spawn) else { return };
+        if !it.exited || it.stdout.is_some() || it.stderr.is_some() {
+            return;
         }
-        let spawned = self.spawns.remove(spawn).expect("looked up above");
+        let spawned = self.spawns.remove(spawn).flatten().expect("looked up above");
         if self.spawn_tags.get(&spawned.tag) == Some(&spawn) {
             self.spawn_tags.remove(&spawned.tag);
         }
-        for &id in spawned.ids.as_slice() {
+        for id in spawned.ids.iter() {
             self.disown(id);
         }
         let Spawned { tag, pid, out, err, failed, finish, .. } = spawned;
@@ -1176,12 +1185,15 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
         let listener = net::listen(&self.root, at, options).map_err(context)?;
         listener.set_nonblocking(true).map_err(context)?;
         let fd = listener.fd() as usize;
-        let listen = self.listens.insert(Listening { tag, listener, id: TRIGGER });
-        let id = self.register(Owner::Listen(listen), fd, Filter::READ.0, KeventFlags::ADD.bits(), 0);
+        let listen = self.listens.try_insert(Listening { tag, listener, id: TRIGGER }).map_err(no_slab)?;
+        let id = self.register(Owner::Listen(listen), fd, Filter::READ.0, KeventFlags::ADD.bits(), 0)
+            .inspect_err(|_| {
+                self.listens.remove(listen);
+            })?;
         self.listens.get_mut(listen).expect("inserted above").id = id;
         // A listen of `tag` already ends, as the one it is replaced by begins.
         if let Some(old) = first_use(&mut self.listen_tags).insert(tag, listen)
-            && let Some(old) = self.listens.remove(old)
+            .and_then(|old| self.listens.remove(old))
         {
             self.disown(old.id);
         }
@@ -1211,7 +1223,13 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
                     };
                     match setup {
                         Ok(()) => {
-                            let conn = self.adopt(socket);
+                            let conn = match self.adopt(socket) {
+                                Ok(conn) => conn,
+                                Err(error) => {
+                                    fail(self, tag, error);
+                                    return;
+                                }
+                            };
                             self.ready.push(Completion { tag, done: Done::Accepted { conn } });
                         }
                         Err((error, allow_einval)) if accept_setup_peer_gone(&error, allow_einval) => {}
@@ -1247,20 +1265,25 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
         Some(listening)
     }
 
-    fn adopt(&mut self, socket: net::Socket) -> Conn {
-        let conn = self.conns.insert(Connection {
+    fn adopt(&mut self, socket: net::Socket) -> io::Result<Conn> {
+        let conn = self.conns.try_insert(Connection {
             socket,
             recvs: VecDeque::new(),
             sends: VecDeque::new(),
             read: TRIGGER,
             write: TRIGGER,
-        });
-        let read = self.owners.own(Owner::Read(conn));
-        let write = self.owners.own(Owner::Write(conn));
+        }).map_err(no_slab)?;
+        let read = self.owners.own(Owner::Read(conn)).inspect_err(|_| {
+            self.conns.remove(conn);
+        })?;
+        let write = self.owners.own(Owner::Write(conn)).inspect_err(|_| {
+            self.owners.disown(read);
+            self.conns.remove(conn);
+        })?;
         let connection = self.conns.get_mut(conn).expect("inserted above");
         connection.read = read;
         connection.write = write;
-        Conn(conn.to_bits())
+        Ok(Conn(conn.to_bits()))
     }
 
     fn connect(&mut self, at: Address, options: &crate::sockopt::Tcp, tag: Tag) -> io::Result<()> {
@@ -1281,8 +1304,11 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
         }
         let ident = fd.as_raw_fd() as usize;
         let flags = (KeventFlags::ADD | KeventFlags::ONESHOT).bits();
-        let connecting = self.connecting.insert(Connecting { tag, fd, at, unix });
-        self.register(Owner::Connecting(connecting), ident, Filter::WRITE.0, flags, 0);
+        let connecting = self.connecting.try_insert(Connecting { tag, fd, at, unix }).map_err(no_slab)?;
+        self.register(Owner::Connecting(connecting), ident, Filter::WRITE.0, flags, 0)
+            .inspect_err(|_| {
+                self.connecting.remove(connecting);
+            })?;
         Ok(())
     }
 
@@ -1303,7 +1329,7 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
         // Its options were set before it connected (`connect`): setting no-delay here would
         // undo a caller's `no_delay: Must(false)`.
         let socket = net::Socket::from_fd(fd, unix);
-        let conn = self.adopt(socket);
+        let conn = self.adopt(socket)?;
         self.ready.push(Completion { tag, done: Done::Connected { conn } });
         Ok(())
     }
@@ -1465,7 +1491,7 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
         match owner {
             Owner::Exit(spawn) => {
                 self.disown(id);
-                if let Some(spawned) = self.spawns.get_mut(spawn) {
+                if let Some(Some(spawned)) = self.spawns.get_mut(spawn) {
                     spawned.exited = true;
                     spawned.stdin = None;
                 }
@@ -1492,7 +1518,7 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
         match owner {
             Owner::Exit(spawn) => {
                 self.disown(id);
-                let Some(spawned) = self.spawns.get_mut(spawn) else { return };
+                let Some(Some(spawned)) = self.spawns.get_mut(spawn) else { return };
                 // `ESRCH`: exited already, a child not reaped, which the kernel no longer
                 // follows. Anything else: its end cannot be heard, so it does not run on.
                 if error.raw_os_error() != Some(i32::from(Errno::Srch.raw())) {
@@ -1508,7 +1534,7 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
             }
             // Its output or input cannot be moved: it does not run on.
             Owner::Output { spawn, err } => {
-                let Some(spawned) = self.spawns.get_mut(spawn) else { return };
+                let Some(Some(spawned)) = self.spawns.get_mut(spawn) else { return };
                 process::kill(spawned.pid);
                 spawned.failed.get_or_insert(error);
                 match err {
@@ -1518,7 +1544,7 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
                 self.finish_spawn(spawn);
             }
             Owner::Input(spawn) => {
-                let Some(spawned) = self.spawns.get_mut(spawn) else { return };
+                let Some(Some(spawned)) = self.spawns.get_mut(spawn) else { return };
                 process::kill(spawned.pid);
                 spawned.failed.get_or_insert(error);
                 spawned.stdin = None;
@@ -1600,7 +1626,7 @@ impl<S: Split, O: Opening> Drop for Kqueue<S, O> {
             watch.stop(|_| {});
         }
         for (_, spawn) in self.spawn_tags.drain() {
-            if let Some(spawned) = self.spawns.remove(spawn) {
+            if let Some(spawned) = self.spawns.remove(spawn).flatten() {
                 abandon(spawned);
             }
         }
@@ -1608,8 +1634,9 @@ impl<S: Split, O: Opening> Drop for Kqueue<S, O> {
         loop {
             let next = self.spawns.iter().next().map(|(spawn, _)| spawn);
             let Some(spawn) = next else { break };
-            let spawned = self.spawns.remove(spawn).expect("listed above");
-            abandon(spawned);
+            if let Some(spawned) = self.spawns.remove(spawn).expect("listed above") {
+                abandon(spawned);
+            }
         }
         self.work = None;
         for worker in self.workers.drain(..) {
@@ -1625,7 +1652,7 @@ impl<S: Split, O: Opening> Driver for Kqueue<S, O> {
             match effect {
                 Effect::Kill { tag } => {
                     let spawn = self.spawn_tags.get(&tag).and_then(|&it| self.spawns.get(it));
-                    if let Some(spawned) = spawn {
+                    if let Some(Some(spawned)) = spawn {
                         process::kill(spawned.pid);
                     }
                 }
@@ -1944,6 +1971,39 @@ mod tests {
             sandbox: Sandbox::Off,
             memory: None,
         })
+    }
+
+    #[test]
+    fn full_spawn_slab_fails_before_attempting_the_program() {
+        let root = dir("spawn-full");
+        let mut driver = Kqueue::new(&root, 1).unwrap();
+        driver.spawns.slab = Some(Slab::new(1, MemTag::Io).unwrap());
+        let reserved = driver.spawns.try_insert(None).unwrap();
+        // Starting this program first would instead yield a missing executable error.
+        let error = driver.spawn(command("/no/such/program", &[], &[]), Tag(1)).unwrap_err();
+        assert!(error.get_ref().is_some_and(|cause| cause.is::<MemError>()));
+        assert!(driver.spawn_tags.is_empty());
+        assert!(driver.spawns.remove(reserved).is_some());
+    }
+
+    #[test]
+    fn spawn_reserves_exactly_its_watches_before_attempting_the_program() {
+        let root = dir("spawn-owners");
+        let mut driver = Kqueue::new(&root, 1).unwrap();
+        for (input, needed) in [(&b""[..], 3_u32), (&b"x"[..], 4)] {
+            for capacity in 1..=needed {
+                driver.owners.slab.slab = Some(Slab::new(capacity, MemTag::Io).unwrap());
+                let error = driver.spawn(command("/no/such/program", &[], input), Tag(1)).unwrap_err();
+                if capacity < needed {
+                    assert!(error.get_ref().is_some_and(|cause| cause.is::<MemError>()));
+                } else {
+                    assert_eq!(error.kind(), io::ErrorKind::NotFound);
+                }
+                assert!(driver.owners.slab.is_empty());
+                assert!(driver.spawns.is_empty());
+                assert!(driver.spawn_tags.is_empty());
+            }
+        }
     }
 
     /// Polls until `out` holds `n` completions, or the deadline.
@@ -2873,7 +2933,7 @@ mod tests {
                 match rng.below(8) {
                     0..=2 => {
                         let owner = any_owner(&mut rng);
-                        let (id, old_id) = (owners.own(owner), old.own(owner));
+                        let (id, old_id) = (owners.own(owner).unwrap(), old.own(owner));
                         assert_ne!(id, TRIGGER, "seed {seed}");
                         assert!(
                             made.iter().all(|it| it.0 != id),
@@ -2920,19 +2980,19 @@ mod tests {
         let mut driver = Kqueue::new(&root, 1).unwrap();
         let connecting = |driver: &mut Kqueue, tag| {
             let fd = net::stream_socket(sys_net::AF_UNIX).unwrap();
-            driver.connecting.insert(Connecting {
+            driver.connecting.try_insert(Connecting {
                 tag,
                 fd,
                 at: Address::Unix(name("x")),
                 unix: true,
-            })
+            }).unwrap()
         };
         let first = connecting(&mut driver, Tag(1));
-        let ended = driver.owners.own(Owner::Connecting(first));
+        let ended = driver.owners.own(Owner::Connecting(first)).unwrap();
         driver.disown(ended);
         drop(driver.connecting.remove(first));
         let second = connecting(&mut driver, Tag(2));
-        let live = driver.owners.own(Owner::Connecting(second));
+        let live = driver.owners.own(Owner::Connecting(second)).unwrap();
         assert_eq!(Id::from_bits(ended).index(), Id::from_bits(live).index(), "the slot is reused");
         assert_eq!(first.index(), second.index(), "the connect's slot is reused");
         assert_ne!(ended, live);

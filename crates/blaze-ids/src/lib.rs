@@ -617,6 +617,31 @@ impl<T: Send + Sync, A: Allocator + Clone> Sharded<T, A> {
     }
 }
 
+impl<A: Allocator + Clone> Shard<A> {
+    /// Outside the writer lock, do one round before retrying the insertion.
+    fn on_full(
+        &self,
+        full: blaze_swiss::Full<'_, A>,
+        hash_of: impl Fn(u32) -> u64,
+        wait: &mut Backoff,
+    ) {
+        match full.grow {
+            Some(grow) => {
+                let built = grow.build(&hash_of);
+                let _claimed = self.lock.0.lock();
+                built.publish(hash_of);
+            }
+            None => {
+                // An unpublished Grow clears the claim without advancing the level.
+                // Only vacancy under the lock can observe and reclaim it.
+                if self.index.level() <= full.level {
+                    wait.snooze();
+                }
+            }
+        }
+    }
+}
+
 impl<T: Send + Sync, A: Allocator + Clone + Send + Sync> Interner<T> for Sharded<T, A> {
     fn intern(&self, id: ContentId, value: impl FnOnce() -> T) -> Idx<T> {
         if let Some(found) = self.find(&id) {
@@ -639,19 +664,7 @@ impl<T: Send + Sync, A: Allocator + Clone + Send + Sync> Interner<T> for Sharded
                 Ok(vacancy) => vacancy,
                 Err(full) => {
                     drop(claimed);
-                    match full.grow {
-                        // The writer that held it panicked: this one builds it instead.
-                        Some(grow) => {
-                            let built = grow.build(hash_of);
-                            let _claimed = shard.lock.0.lock();
-                            built.publish(hash_of);
-                        }
-                        None => {
-                            while shard.index.level() <= full.level {
-                                grown.snooze();
-                            }
-                        }
-                    }
+                    shard.on_full(full, hash_of, &mut grown);
                     continue;
                 }
             };
@@ -1075,6 +1088,47 @@ mod tests {
             }
         }
         assert!(chunk_of(u32::MAX).0 < CHUNKS);
+    }
+
+    #[cfg(not(blaze_check))]
+    #[test]
+    fn a_waiter_reclaims_abandoned_growth_without_a_level_change() {
+        use blaze_swiss::sync::BackoffLimits;
+
+        let interner = sharded::<u32>();
+        let shard = &interner.shards[0];
+        let mut wait = Backoff::limited(
+            "ids.sharded.growth",
+            BackoffLimits { spin_steps: 0, most_rounds: 2 },
+        );
+        // Stop the owner at the first growth, when five of six slots are full.
+        let (owner, waiting) = {
+            let _claimed = shard.lock.0.lock();
+            for raw in 0..4u32 {
+                let room = shard.index.vacancy(raw as usize).expect("initial room");
+                assert!(room.fill(u64::from(raw), raw).is_none());
+            }
+            let fifth = shard.index.vacancy(4).expect("last room");
+            let owner = fifth.fill(4, 4).expect("starts growth");
+            let waiting = shard.index.vacancy(5).expect_err("another writer owns growth");
+            assert!(waiting.grow.is_none());
+            (owner, waiting)
+        };
+        let level = waiting.level;
+        drop(owner);
+        // A level-only wait would exhaust the two-round budget here.
+        shard.on_full(waiting, u64::from, &mut wait);
+        assert_eq!(shard.index.level(), level);
+        let takeover = {
+            let _claimed = shard.lock.0.lock();
+            shard.index.vacancy(5).expect_err("still full")
+        };
+        assert!(takeover.grow.is_some());
+        shard.on_full(takeover, u64::from, &mut wait);
+        assert_eq!(shard.index.level(), level + 1);
+        for raw in 0..5u32 {
+            assert_eq!(shard.index.find(u64::from(raw), |at| at == raw), Some(raw));
+        }
     }
 
     #[cfg(not(blaze_check))]

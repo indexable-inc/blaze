@@ -448,7 +448,8 @@ pub(crate) fn read_run(
 }
 
 /// `span` of the effect `what` of `file` at `at`, through `cache`, as a driver reaches it, or
-/// why it is refused: its region not registered now, the span past the region's end, or, to
+/// why it is refused: the file range out of bounds, its region not registered now,
+/// the span past the region's end, or, to
 /// bypass the page cache, an offset, address or length that is not a whole number of
 /// [`DIRECT_ALIGN`]. Every driver asks this before anything else, so each refuses the same.
 pub(crate) fn resolve(
@@ -458,6 +459,9 @@ pub(crate) fn resolve(
     cache: Cache,
     what: &str,
 ) -> Result<Resolved, IoError> {
+    if !crate::valid_positional_span(at, span.len as usize) {
+        return Err(refusal(span, file, at, what, format_args!("file range exceeds i64::MAX")));
+    }
     let Some(slot) = slot_at(span.region.slot) else {
         return Err(refusal(span, file, at, what, format_args!("no such region")));
     };
@@ -645,6 +649,17 @@ mod tests {
 
     fn name(it: &str) -> FileName {
         FileName::new(it).unwrap()
+    }
+
+    #[test]
+    fn positional_ranges_include_the_exclusive_end() {
+        let max = i64::MAX as u64;
+        assert!(crate::valid_positional_span(max, 0));
+        assert!(crate::valid_positional_span(max - 1, 1));
+        assert!(!crate::valid_positional_span(max, 1));
+        assert!(!crate::valid_positional_span(u64::MAX, 0));
+        assert!(!crate::valid_positional_span(u64::MAX, 1));
+        assert!(!crate::valid_write_many(max - 1, &[vec![1], vec![2]]));
     }
 
     #[test]

@@ -1149,6 +1149,30 @@ effects! {
     /// writing past its end extends it, as [`Effect::WriteAt`] does. Unsynced until a later
     /// [`Effect::Sync`]. Completes with [`Done::WrittenMany`].
     WriteMany { file: FileName, at: u64, chunks: Vec<Vec<u8>> } => Call::Write,
+    /// Set the length of the file currently at this name. A missing file fails.
+    /// Completes with [`Done::Truncated`].
+    TruncateExisting { file: FileName, len: u64 } => Call::Write,
+    /// Sync the file currently at this name. A missing file fails.
+    /// Completes with [`Done::Synced`].
+    SyncExisting { file: FileName } => Call::Fsync,
+}
+
+/// Both ends of a positional transfer must fit a signed file offset. In particular,
+/// an empty transfer must never pass the kernel's append or current-position sentinel.
+#[inline]
+pub fn valid_positional_span(at: u64, len: usize) -> bool {
+    u64::try_from(len)
+        .ok()
+        .and_then(|n| at.checked_add(n))
+        .is_some_and(|end| end <= i64::MAX.cast_unsigned())
+}
+
+/// Validate the entire gather write before any prefix reaches the file.
+pub(crate) fn valid_write_many(at: u64, chunks: &[Vec<u8>]) -> bool {
+    chunks
+        .iter()
+        .try_fold(0usize, |total, chunk| total.checked_add(chunk.len()))
+        .is_some_and(|len| valid_positional_span(at, len))
 }
 
 /// What an [`Effect::Above`] reads.

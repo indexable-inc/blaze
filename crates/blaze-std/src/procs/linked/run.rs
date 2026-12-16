@@ -505,6 +505,17 @@ impl Spawner {
 }
 
 #[cfg(any(unix, windows))]
+fn channel_fault(error: ChannelError) -> RunFault {
+    #[cfg(unix)]
+    if let ChannelError::Os { op: channel::ChannelOp::Wait, os } = error {
+        if os == i32::from(blaze_sys::Errno::Canceled.raw()) {
+            return RunFault::Stopped(Stopped::Cancelled { span: RUN_SPAN });
+        }
+    }
+    RunFault::Channel(error)
+}
+
+#[cfg(any(unix, windows))]
 impl Rest {
     fn error(&self, step: RunStep, fault: RunFault) -> RunError {
         RunError { step, proc: Some(self.proc), fault }
@@ -525,9 +536,9 @@ impl Rest {
     fn recv<A: Allocator>(&self, channel: &mut Channel, into: &mut blaze_own::Vec<u8, A>, most: u32, deadline: Deadline) -> Result<Message, RunError> {
         let (until, task_first) = self.capped(deadline);
         match channel.recv_message(into, most, until, &DriverClock(&self.io)) {
-            Ok(Message::Deadline) if task_first => Err(self.stopped(RunStep::Recv, until)),
+            Ok(Message::Deadline) if task_first && until.passed(self.io.now()) => Err(self.stopped(RunStep::Recv, until)),
             Ok(message) => Ok(message),
-            Err(error) => Err(self.error(RunStep::Recv, RunFault::Channel(error))),
+            Err(error) => Err(self.error(RunStep::Recv, channel_fault(error))),
         }
     }
 }
@@ -617,8 +628,10 @@ impl RunChild for Served {
         let (until, task_first) = rest.capped(deadline);
         match self.channel.send(bytes, until, &DriverClock(&rest.io)) {
             Ok(()) => Ok(()),
-            Err(ChannelError::WriteDeadline { .. }) if task_first => Err(rest.stopped(RunStep::Send, until)),
-            Err(error) => Err(rest.error(RunStep::Send, RunFault::Channel(error))),
+            Err(ChannelError::WriteDeadline { .. }) if task_first && until.passed(rest.io.now()) => {
+                Err(rest.stopped(RunStep::Send, until))
+            }
+            Err(error) => Err(rest.error(RunStep::Send, channel_fault(error))),
         }
     }
 
@@ -626,14 +639,21 @@ impl RunChild for Served {
         let rest = &self.run.rest;
         let (until, task_first) = rest.capped(deadline);
         match self.channel.send_some(bytes, until, &DriverClock(&rest.io)) {
-            Ok(Write::Deadline) if task_first => Err(rest.stopped(RunStep::Send, until)),
+            Ok(Write::Deadline) if task_first && until.passed(rest.io.now()) => Err(rest.stopped(RunStep::Send, until)),
             Ok(write) => Ok(write),
-            Err(error) => Err(rest.error(RunStep::Send, RunFault::Channel(error))),
+            Err(error) => Err(rest.error(RunStep::Send, channel_fault(error))),
         }
     }
 
     fn wait_ready(&mut self, want_read: bool, want_write: bool, deadline: Deadline) -> Result<ChannelReady, RunError> {
-        self.wait_ready_or_wake(want_read, want_write, None, deadline).map(|(ready, _)| ready)
+        let rest = &self.run.rest;
+        let (until, task_first) = rest.capped(deadline);
+        let ready = self.channel.wait_ready(want_read, want_write, until, &DriverClock(&rest.io))
+            .map_err(|error| rest.error(RunStep::Recv, channel_fault(error)))?;
+        if !ready.readable && !ready.writable && task_first && until.passed(rest.io.now()) {
+            return Err(rest.stopped(RunStep::Recv, until));
+        }
+        Ok(ready)
     }
 
     fn wait_ready_or_wake(
@@ -658,11 +678,11 @@ impl RunChild for Served {
         let rest = &self.run.rest;
         let (until, task_first) = rest.capped(deadline);
         match self.channel.wait_ready_or_wake_fd(want_read, want_write, wake, extra_read, until, &DriverClock(&rest.io)) {
-            Ok(res) if !res.channel.readable && !res.channel.writable && !res.woken && !res.extra_readable && task_first => {
+            Ok(res) if !res.channel.readable && !res.channel.writable && !res.woken && !res.extra_readable && task_first && until.passed(rest.io.now()) => {
                 Err(rest.stopped(RunStep::Recv, until))
             }
             Ok(res) => Ok(res),
-            Err(error) => Err(rest.error(RunStep::Recv, RunFault::Channel(error))),
+            Err(error) => Err(rest.error(RunStep::Recv, channel_fault(error))),
         }
     }
 
@@ -712,11 +732,11 @@ impl OutPipe {
         let until = deadline.min(self.task);
         let error = |fault| RunError { step: RunStep::ReadOutput, proc: Some(self.proc), fault };
         match self.fd.read_some(into, until, &DriverClock(&self.io)) {
-            Ok(Read::Deadline) if until < deadline => {
+            Ok(Read::Deadline) if until < deadline && until.passed(self.io.now()) => {
                 Err(error(RunFault::Stopped(Stopped::Deadline { span: RUN_SPAN, at: until.get() })))
             }
             Ok(read) => Ok(read),
-            Err(fault) => Err(error(RunFault::Channel(fault))),
+            Err(fault) => Err(error(channel_fault(fault))),
         }
     }
 }

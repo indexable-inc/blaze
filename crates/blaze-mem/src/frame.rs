@@ -289,6 +289,13 @@ pub struct Frame {
     /// The thread whose task stack the task's end put back (its [`STACK`]'s address), 0 until it
     /// ends: whether a dropped frame a thread still names was ended on that thread or another.
     ended_on: Cell<usize>,
+    /// The original address for zero-offset marks, even if the frame moves or trims.
+    origin: Cell<usize>,
+    reset_epoch: u64,
+    mark_seq: Cell<u64>,
+    /// Active cuts increase strictly in both offset and sequence number.
+    cuts: [Cell<Cut>; CUT_HISTORY],
+    cuts_len: Cell<usize>,
 }
 
 /// The high half of a live frame's seal, its id the low half.
@@ -311,7 +318,18 @@ unsafe impl Send for Frame {}
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Marker {
     frame: u32,
-    at: usize,
+    base: usize,
+    used: usize,
+    reset_epoch: u64,
+    seq: u64,
+}
+
+const CUT_HISTORY: usize = 16;
+
+#[derive(Clone, Copy)]
+struct Cut {
+    used: usize,
+    seq: u64,
 }
 
 /// RAII guard that resets a reusable [`Frame`] and trims excess committed bytes down to
@@ -487,6 +505,11 @@ impl Frame {
             seal: Cell::new(sealed(id)),
             opened_at: Location::caller(),
             ended_on: Cell::new(0),
+            origin: Cell::new(0),
+            reset_epoch: 0,
+            mark_seq: Cell::new(0),
+            cuts: [const { Cell::new(Cut { used: 0, seq: 0 }) }; CUT_HISTORY],
+            cuts_len: Cell::new(0),
         }
     }
 
@@ -1040,45 +1063,102 @@ impl Frame {
 
     /// The point to roll back to.
     pub fn mark(&self) -> Marker {
-        Marker { frame: self.id, at: self.cursor.get().addr() }
+        let seq = self.mark_seq.get().checked_add(1).expect("frame marker sequence exhausted");
+        self.mark_seq.set(seq);
+        let used = self.used();
+        // At offset zero the frame may have no backing yet, or lose it to trim.
+        if used == 0 && self.origin.get() == 0 {
+            self.origin.set(ptr::from_ref(self).addr());
+        }
+        Marker { frame: self.id, base: self.mark_base(used), used, reset_epoch: self.reset_epoch, seq }
+    }
+
+    fn mark_base(&self, used: usize) -> usize {
+        if used == 0 {
+            self.origin.get()
+        } else if self.window.1 != 0 {
+            self.window.0
+        } else {
+            self.first.get().addr()
+        }
     }
 
     /// Frees everything allocated since `marker` was taken; the blocks taken since stay the
-    /// frame's, for what comes next. Stops when the marker is another frame's or from after a
-    /// rollback past it.
+    /// frame's, for what comes next. A full reset invalidates every marker. Moving the
+    /// cursor back invalidates deeper markers even after reuse. More than 16 independent
+    /// cuts can conservatively invalidate older markers between the two shallowest cuts.
     #[track_caller]
     pub fn reset_to(&mut self, marker: Marker) {
         assert_eq!(marker.frame, self.id, "a marker of another frame");
+        assert_eq!(marker.base, self.mark_base(marker.used), "a marker of another frame");
+        let valid = marker.reset_epoch == self.reset_epoch
+            && marker.seq <= self.mark_seq.get()
+            && self.cuts[..self.cuts_len.get()].iter().all(|slot| {
+                let cut = slot.get();
+                marker.used <= cut.used || marker.seq > cut.seq
+            });
         assert!(
-            self.roll_back(marker.at),
+            valid && self.roll_back(marker.used),
             "a marker taken after a point the frame was already rolled back past"
         );
     }
 
-    /// Moves the cursor back to address `at`, in the current block or one before it. Whether
-    /// `at` was such a point.
-    fn roll_back(&self, at: usize) -> bool {
-        self.fold_peak();
-        let cursor = self.cursor.get();
-        if (self.floor.get()..=cursor.addr()).contains(&at) {
-            self.cursor.set(cursor.with_addr(at));
-            return true;
+    /// A cut invalidates all markers already issued strictly above its target.
+    fn record_cut(&self, used: usize) {
+        let seq = self.mark_seq.get();
+        if seq == 0 || used >= self.used() {
+            return;
         }
-        if at == EMPTY {
+        let mut len = self.cuts_len.get();
+        while len != 0 {
+            let last = self.cuts[len - 1].get();
+            if last.used < used {
+                if last.seq == seq {
+                    return;
+                }
+                break;
+            }
+            // The newer, shallower cut covers every marker the old cut rejected.
+            len -= 1;
+        }
+        if len == CUT_HISTORY {
+            // Extend the oldest cut through the second cut's sequence, never
+            // forgetting an invalidation. Ordinary nested rollbacks only pop.
+            self.cuts[0].set(Cut { used: self.cuts[0].get().used, seq: self.cuts[1].get().seq });
+            len -= 1;
+            for i in 1..len {
+                self.cuts[i].set(self.cuts[i + 1].get());
+            }
+        }
+        self.cuts[len].set(Cut { used, seq });
+        self.cuts_len.set(len + 1);
+    }
+
+    /// Block addresses need not increase. Walk backwards in logical byte offsets,
+    /// preferring the end of the preceding block at an exact boundary.
+    fn roll_back(&mut self, used: usize) -> bool {
+        if used > self.used() {
+            return false;
+        }
+        self.record_cut(used);
+        self.fold_peak();
+        if used == 0 {
             self.rewind();
             return true;
         }
-        let current = self.current.get();
-        if current.is_null() {
-            return false;
+        let at = used.wrapping_sub(self.bias.get());
+        let cursor = self.cursor.get();
+        if self.floor.get() < at && at <= cursor.addr() {
+            self.cursor.set(cursor.with_addr(at));
+            return true;
         }
-        let mut rolled_spans = usize::from(header(current).span.is_some());
-        let mut block = header(current).prev;
+        let mut rolled_spans = 0;
+        let mut block = self.current.get();
         while !block.is_null() {
             let head = header(block);
-            if (data(block).addr()..=head.end).contains(&at) {
+            if head.before < used {
                 self.spans_ahead.set(self.spans_ahead.get() + rolled_spans);
-                self.place(block, head.before, data(block).with_addr(at));
+                self.place(block, head.before, data(block).wrapping_add(used - head.before));
                 return true;
             }
             rolled_spans += usize::from(head.span.is_some());
@@ -1106,6 +1186,8 @@ impl Frame {
     /// Frees everything, keeping its blocks for the next task. Counts the task's peak to its
     /// tag ([`tag::task_ended`]).
     pub fn reset(&mut self) {
+        self.reset_epoch = self.reset_epoch.checked_add(1).expect("frame reset epoch exhausted");
+        self.cuts_len.set(0);
         let tag = self.tag.get();
         tag::task_ended(tag, self.peak(), self.copied());
         grow::report(tag, self.abandoned());
@@ -1139,17 +1221,17 @@ impl Frame {
     /// cannot borrow the frame, so nothing it allocated outlives the rollback.
     pub fn scope<R>(&mut self, f: impl FnOnce(&Frame) -> R) -> R {
         struct Back<'f> {
-            frame: &'f Frame,
-            at: usize,
+            frame: &'f mut Frame,
+            used: usize,
         }
         impl Drop for Back<'_> {
             fn drop(&mut self) {
-                let back = self.frame.roll_back(self.at);
+                let back = self.frame.roll_back(self.used);
                 debug_assert!(back, "a scope's own mark is a point of its frame");
             }
         }
-        let back = Back { frame: self, at: self.cursor.get().addr() };
-        f(back.frame)
+        let back = Back { used: self.used(), frame: self };
+        f(&*back.frame)
     }
 
     /// Releases the blocks ahead of the cursor and discards the current span's pages past it,
@@ -1371,6 +1453,7 @@ unsafe impl Allocator for Frame {
     #[inline]
     unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
         if self.is_top(ptr, layout.size()) {
+            self.record_cut(self.used() - layout.size());
             self.fold_peak();
             self.cursor.set(self.cursor.get().with_addr(ptr.addr().get()));
         }
@@ -1438,6 +1521,7 @@ unsafe impl Allocator for Frame {
             return Ok(NonNull::slice_from_raw_parts(to, new.size()));
         }
         if self.is_top(ptr, old.size()) {
+            self.record_cut(self.used() - (old.size() - new.size()));
             self.fold_peak();
             self.cursor.set(self.cursor.get().with_addr(ptr.addr().get() + new.size()));
         }
@@ -2809,7 +2893,8 @@ pub fn os_string<'f>(
     crate::text::OsString::from_os_str_in(text, frame)
 }
 
-const _: () = assert!(mem::size_of::<Marker>() == 2 * mem::size_of::<usize>());
+// Base and offset, two full counters and the frame id (including alignment padding).
+const _: () = assert!(mem::size_of::<Marker>() <= 2 * mem::size_of::<usize>() + 3 * mem::size_of::<u64>());
 
 #[cfg(test)]
 mod tests {
@@ -2844,8 +2929,7 @@ mod tests {
 
     #[test]
     fn a_task_inside_memory_that_never_was_a_frame_panics_naming_it() {
-        let junk = [0u64; 64];
-        assert!(mem::size_of::<Frame>() <= mem::size_of_val(&junk));
+        let junk = [0u64; mem::size_of::<Frame>().div_ceil(mem::size_of::<u64>())];
         let stale = junk.as_ptr().cast::<Frame>();
         let text = started_inside(stale);
         assert!(text.contains("it is not a frame, or overwritten: its seal is 0x0"), "{text}");

@@ -1106,6 +1106,109 @@ fn frame_marker_rolls_back_and_reset_frees_all() {
     assert_eq!(text, "frame");
 }
 
+fn assert_stale_marker(frame: &mut Frame, stale: crate::Marker) {
+    let used = frame.used();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| frame.reset_to(stale)));
+    assert!(result.is_err(), "accepted stale marker {stale:?}");
+    assert_eq!(frame.used(), used, "rejecting a marker must leave the cursor alone");
+}
+
+#[test]
+fn frame_reset_invalidates_even_the_origin_and_reused_addresses() {
+    let mut frame = Frame::new(Tag::Parse).expect("reserve");
+    let origin = frame.mark();
+    let first = frame.alloc_slice_copy(&[1u8; 8]).as_ptr();
+    let middle = frame.mark();
+    frame.reset();
+    assert_eq!(frame.alloc_slice_copy(&[2u8; 16]).as_ptr(), first);
+    assert_stale_marker(&mut frame, middle);
+    assert_stale_marker(&mut frame, origin);
+}
+
+#[test]
+fn frame_cut_history_stays_inline_and_rejects_old_discarded_marks() {
+    let mut frame = Frame::new(Tag::Parse).expect("reserve");
+    frame.alloc([0u8; 512]);
+    frame.reset();
+    let origin = frame.mark();
+    let (first, used) = measure(|| {
+        let mut first = None;
+        for _ in 0..32 {
+            frame.alloc([1u8; 8]);
+            let kept = frame.mark();
+            frame.alloc([2u8; 8]);
+            first.get_or_insert(frame.mark());
+            frame.reset_to(kept);
+        }
+        first
+    });
+    assert_eq!(used.allocations, 0, "coalescing cuts must stay inside the frame");
+    assert_eq!(frame.used(), 32 * 8);
+    assert_stale_marker(&mut frame, first.expect("first discarded mark"));
+    frame.reset_to(origin);
+    assert_eq!(frame.used(), 0);
+}
+
+#[test]
+fn frame_top_deallocation_invalidates_marks_even_after_reuse() {
+    use std::alloc::Allocator;
+
+    let mut frame = Frame::new(Tag::Parse).expect("reserve");
+    let outer = frame.mark();
+    let layout = Layout::new::<[u8; 8]>();
+    let ptr = frame.allocate(layout).expect("allocate").cast::<u8>();
+    let stale = frame.mark();
+    // SAFETY: the block is live, has this layout and is returned once.
+    unsafe { frame.deallocate(ptr, layout) };
+    assert_eq!(frame.used(), 0);
+    assert_eq!(frame.allocate(layout).expect("reuse").cast::<u8>(), ptr);
+    assert_stale_marker(&mut frame, stale);
+    frame.reset_to(outer);
+    assert_eq!(frame.used(), 0);
+}
+
+#[test]
+fn frame_top_shrink_invalidates_marks_even_after_regrowth() {
+    use std::alloc::Allocator;
+
+    let mut frame = Frame::new(Tag::Parse).expect("reserve");
+    let old = Layout::new::<[u8; 16]>();
+    let new = Layout::new::<[u8; 8]>();
+    let ptr = frame.allocate(old).expect("allocate").cast::<u8>();
+    let stale = frame.mark();
+    // SAFETY: the block is live with layout `old` and `new` is smaller with the same alignment.
+    let shrunk = unsafe { frame.shrink(ptr, old, new) }.expect("shrink").cast::<u8>();
+    assert_eq!(frame.used(), 8);
+    // SAFETY: the returned block has layout `new` and grows back to its original size.
+    let grown = unsafe { frame.grow(shrunk, new, old) }.expect("grow").cast::<u8>();
+    assert_eq!(grown, ptr);
+    assert_eq!(frame.used(), 16);
+    assert_stale_marker(&mut frame, stale);
+}
+
+#[test]
+fn frame_rollback_preserves_outer_marks_without_reviving_discarded_branches() {
+    let mut frame = Frame::new(Tag::Parse).expect("reserve");
+    frame.alloc([0u8; 8]);
+    let outer = frame.mark();
+    frame.alloc([1u8; 8]);
+    let discarded = frame.mark();
+    frame.reset_to(outer);
+    frame.alloc([2u8; 8]);
+    let inner = frame.mark();
+    let escaped = frame.scope(|f| {
+        f.alloc([3u8; 8]);
+        f.mark()
+    });
+    frame.alloc([4u8; 16]);
+    assert_stale_marker(&mut frame, discarded);
+    assert_stale_marker(&mut frame, escaped);
+    frame.reset_to(inner);
+    assert_eq!(frame.used(), 16);
+    frame.reset_to(outer);
+    assert_eq!(frame.used(), 8);
+}
+
 #[test]
 #[should_panic(expected = "a marker of another frame")]
 fn frame_marker_of_another_frame_stops() {
@@ -1996,8 +2099,23 @@ fn graces_revisions_publish_read_wait_for_readers_and_drop_once_and_limbo_waits(
     wait_for_a_task_that_may_read_the_old_one();
     drop_each_value_once();
     limbo_keeps_a_retired_object_until_its_readers_end();
+    limbo_returns_the_only_slot_while_still_live();
     limbo_matches_a_model_and_allocates_nothing_once_warm();
     limbo_collect_panic_drops_each_object_once_and_returns_slots();
+}
+
+fn limbo_returns_the_only_slot_while_still_live() {
+    let pool = Pool::<u64>::new(1, Tag::Infer).expect("reserve");
+    let mut cache = pool.cache();
+    let mut limbo = pool::Limbo::new(&pool).expect("reserve retirement");
+    let first = cache.alloc(1);
+    let index = first.index();
+    limbo.retire(first);
+    assert_eq!(limbo.collect(), 1);
+    let second = cache.try_alloc(2).expect("the collected slot is available immediately");
+    assert_eq!(second.index(), index);
+    limbo.retire(second);
+    assert_eq!(limbo.collect(), 1);
 }
 
 fn limbo_collect_panic_drops_each_object_once_and_returns_slots() {
@@ -2034,6 +2152,14 @@ fn limbo_collect_panic_drops_each_object_once_and_returns_slots() {
         assert_eq!(drops[0].load(Ordering::Relaxed), 1, "first object dropped once before panic");
         assert_eq!(drops[1].load(Ordering::Relaxed), 1, "panicking object dropped once");
         assert_eq!(drops[2].load(Ordering::Relaxed), 0, "third object still pending in limbo");
+
+        let fresh = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0)]);
+        let replacement = || PanicOnDrop { slot_id: 0, panic_on_drop: false, drops: Arc::clone(&fresh) };
+        let first = cache.try_alloc(replacement()).expect("normally dropped slot returned");
+        let second = cache.try_alloc(replacement()).expect("unwound slot returned");
+        assert_ne!(first.index(), second.index());
+        assert_eq!(limbo.len(), 1);
+        drop((first, second));
 
         // Dropping the limbo must drop ONLY the remaining third object and never re-drop [0] or [1].
         drop(limbo);
