@@ -1794,52 +1794,110 @@ impl<'n, S: NamesSource<'n>> ProjectEffectProvider<'_, '_, 'n, S> {
         }
     }
 
-    fn ty_has_unsafe_cell(&self, ty: blaze_typeck::PTy, args_env: &[blaze_typeck::PTy], depth: usize) -> bool {
-        if depth >= MAX_STATIC_CELL_DEPTH {
-            return true;
+    fn ty_has_unsafe_cell(&self, ty: blaze_typeck::PTy) -> bool {
+        ty_has_unsafe_cell_in(
+            self.r.store.tys.view(),
+            self.unsafe_cell,
+            &|adt, check| self.r.store.adts.get(&adt).map(|row| row.fields.iter().any(|f| check(f.ty))),
+            ty,
+            &StaticSubstEnv::Empty,
+            0,
+        )
+    }
+}
+
+/// Stack-linked generic argument frames for [`ty_has_unsafe_cell_in`], preserving enclosing
+/// bindings across arbitrarily nested generic ADTs (e.g. `Outer<AtomicUsize>` -> `Inner<T>`)
+/// with zero heap allocation.
+#[derive(Clone, Copy)]
+enum StaticSubstEnv<'a> {
+    Empty,
+    Frame {
+        args: &'a [blaze_typeck::PTy],
+        parent: &'a StaticSubstEnv<'a>,
+    },
+}
+
+fn ty_has_unsafe_cell_in<'a, F>(
+    tys: blaze_typeck::PTys<'a>,
+    unsafe_cell: Option<blaze_typeck::ItemKey>,
+    adt_fields: &F,
+    ty: blaze_typeck::PTy,
+    env: &StaticSubstEnv<'a>,
+    depth: usize,
+) -> bool
+where
+    F: Fn(blaze_typeck::ItemKey, &mut dyn FnMut(blaze_typeck::PTy) -> bool) -> Option<bool>,
+{
+    if depth >= MAX_STATIC_CELL_DEPTH {
+        return true;
+    }
+    let Some(node) = tys.get(ty).copied() else {
+        return true;
+    };
+    match node {
+        blaze_typeck::PNode::Ref(..)
+        | blaze_typeck::PNode::OutRef(_)
+        | blaze_typeck::PNode::Ptr(..)
+        | blaze_typeck::PNode::FnPtr(..)
+        | blaze_typeck::PNode::FnDef(..)
+        | blaze_typeck::PNode::Bool
+        | blaze_typeck::PNode::Char
+        | blaze_typeck::PNode::Int(_)
+        | blaze_typeck::PNode::Uint(_)
+        | blaze_typeck::PNode::Float(_)
+        | blaze_typeck::PNode::Str
+        | blaze_typeck::PNode::Never
+        | blaze_typeck::PNode::ConstValue { .. }
+        | blaze_typeck::PNode::ConstParam(_)
+        | blaze_typeck::PNode::Foreign(_) => false,
+        blaze_typeck::PNode::Param(ix) => match env {
+            StaticSubstEnv::Frame { args, parent } => match usize::try_from(ix).ok().and_then(|i| args.get(i)) {
+                // Popping a substitution frame resolves an already-entered generic argument in its
+                // enclosing scope; `parent` depth is bounded by `MAX_STATIC_CELL_DEPTH` ADT pushes,
+                // so resolving `Param` does not burn extra structural depth.
+                Some(&arg) => ty_has_unsafe_cell_in(tys, unsafe_cell, adt_fields, arg, parent, depth),
+                None => true,
+            },
+            StaticSubstEnv::Empty => true,
+        },
+        blaze_typeck::PNode::Pat(inner, _)
+        | blaze_typeck::PNode::Array(inner, _)
+        | blaze_typeck::PNode::Slice(inner) => {
+            ty_has_unsafe_cell_in(tys, unsafe_cell, adt_fields, inner, env, depth + 1)
         }
-        let tys = self.r.store.tys.view();
-        let Some(node) = tys.get(ty).copied() else {
-            return false;
-        };
-        match node {
-            blaze_typeck::PNode::Ref(..)
-            | blaze_typeck::PNode::Ptr(..)
-            | blaze_typeck::PNode::FnPtr(..)
-            | blaze_typeck::PNode::FnDef(..)
-            | blaze_typeck::PNode::Bool
-            | blaze_typeck::PNode::Char
-            | blaze_typeck::PNode::Int(_)
-            | blaze_typeck::PNode::Uint(_)
-            | blaze_typeck::PNode::Float(_)
-            | blaze_typeck::PNode::Str
-            | blaze_typeck::PNode::Never
-            | blaze_typeck::PNode::ConstValue { .. }
-            | blaze_typeck::PNode::ConstParam(_)
-            | blaze_typeck::PNode::Foreign(_) => false,
-            blaze_typeck::PNode::Param(ix) => {
-                usize::try_from(ix).ok().and_then(|i| args_env.get(i)).is_some_and(|&arg| self.ty_has_unsafe_cell(arg, &[], depth + 1))
+        blaze_typeck::PNode::Tuple(list)
+        | blaze_typeck::PNode::Record(_, list)
+        | blaze_typeck::PNode::Union(list) => tys.list(list).map_or(true, |elems| {
+            elems.iter().any(|&e| ty_has_unsafe_cell_in(tys, unsafe_cell, adt_fields, e, env, depth + 1))
+        }),
+        blaze_typeck::PNode::Adt(adt, list) => {
+            if Some(adt) == unsafe_cell {
+                return true;
             }
-            blaze_typeck::PNode::Pat(inner, _)
-            | blaze_typeck::PNode::Array(inner, _)
-            | blaze_typeck::PNode::Slice(inner) => self.ty_has_unsafe_cell(inner, args_env, depth + 1),
-            blaze_typeck::PNode::Tuple(list) => tys
-                .list(list)
-                .ok()
-                .is_some_and(|elems| elems.iter().any(|&e| self.ty_has_unsafe_cell(e, args_env, depth + 1))),
-            blaze_typeck::PNode::Adt(adt, list) => {
-                if Some(adt) == self.unsafe_cell {
-                    return true;
-                }
-                let adt_args = tys.list(list).ok().unwrap_or(&[]);
-                if let Some(row) = self.r.store.adts.get(&adt) {
-                    row.fields.iter().any(|f| self.ty_has_unsafe_cell(f.ty, adt_args, depth + 1))
-                } else {
-                    adt_args.iter().any(|&a| self.ty_has_unsafe_cell(a, args_env, depth + 1))
-                }
+            let Ok(adt_args) = tys.list(list) else {
+                return true;
+            };
+            let child_env = StaticSubstEnv::Frame { args: adt_args, parent: env };
+            if let Some(found) = adt_fields(adt, &mut |field_ty| {
+                ty_has_unsafe_cell_in(tys, unsafe_cell, adt_fields, field_ty, &child_env, depth + 1)
+            }) {
+                found
+            } else {
+                adt_args.iter().any(|&a| ty_has_unsafe_cell_in(tys, unsafe_cell, adt_fields, a, env, depth + 1))
             }
-            _ => false,
         }
+        blaze_typeck::PNode::Opaque(..)
+        | blaze_typeck::PNode::Alias { .. }
+        | blaze_typeck::PNode::Closure { .. }
+        | blaze_typeck::PNode::Coroutine { .. }
+        | blaze_typeck::PNode::Future(..)
+        | blaze_typeck::PNode::Dynamic(_)
+        | blaze_typeck::PNode::ExTrait(..)
+        | blaze_typeck::PNode::ExAuto(_)
+        | blaze_typeck::PNode::ExProj { .. }
+        | blaze_typeck::PNode::Infer
+        | blaze_typeck::PNode::Error => true,
     }
 }
 
@@ -1888,7 +1946,7 @@ impl<'n, S: NamesSource<'n>> super::effects_driver::EffectProvider for ProjectEf
                 .store
                 .fns
                 .get(&key)
-                .is_some_and(|head| self.ty_has_unsafe_cell(head.output, &[], 0));
+                .is_some_and(|head| self.ty_has_unsafe_cell(head.output));
             return Ok(Answer::Have(if interior { StaticKind::Interior } else { StaticKind::Frozen }));
         }
         if self.failed_statics.contains(&key) {
@@ -3435,6 +3493,78 @@ fn run_effect_check_inner<'n, 'a, S: NamesSource<'n>>(
         end: 0,
         notes: Covariant::new(Vec::new(), alloc),
     });
+}
+
+#[cfg(test)]
+mod static_cell_tests {
+    use super::{StaticSubstEnv, ty_has_unsafe_cell_in};
+    use blaze_own::Alloc;
+    use blaze_typeck::{ItemKey, PNode, PortableTys, RecordSchema, UintTy};
+
+    #[test]
+    fn nested_generic_statics_preserve_unsafe_cell_through_outer_env() {
+        let mut tys = PortableTys::new_in(Alloc::global());
+        let cell_key = ItemKey(0x1001);
+        let atomic_key = ItemKey(0x1002);
+        let inner_key = ItemKey(0x1003);
+        let outer_key = ItemKey(0x1004);
+
+        let u8_ty = tys.intern(PNode::Uint(UintTy::U8)).expect("u8");
+        let p0 = tys.intern(PNode::Param(0)).expect("Param(0)");
+
+        let cell_u8_args = tys.intern_list(&[u8_ty]).expect("cell args");
+        let cell_u8 = tys.intern(PNode::Adt(cell_key, cell_u8_args)).expect("UnsafeCell<u8>");
+
+        let empty = tys.intern_list(&[]).expect("empty");
+        let atomic = tys.intern(PNode::Adt(atomic_key, empty)).expect("AtomicUsize");
+
+        let inner_p0_args = tys.intern_list(&[p0]).expect("inner<T> args");
+        let inner_p0 = tys.intern(PNode::Adt(inner_key, inner_p0_args)).expect("Inner<T>");
+
+        let outer_atomic_args = tys.intern_list(&[atomic]).expect("outer<Atomic> args");
+        let outer_atomic = tys.intern(PNode::Adt(outer_key, outer_atomic_args)).expect("Outer<Atomic>");
+
+        let outer_u8_args = tys.intern_list(&[u8_ty]).expect("outer<u8> args");
+        let outer_u8 = tys.intern(PNode::Adt(outer_key, outer_u8_args)).expect("Outer<u8>");
+
+        let rec_fields = tys.intern_list(&[u8_ty, outer_atomic]).expect("record fields");
+        let rec_with_cell = tys.intern(PNode::Record(RecordSchema(1), rec_fields)).expect("record");
+        let union_fields = tys.intern_list(&[u8_ty, outer_atomic]).expect("union fields");
+        let union_with_cell = tys.intern(PNode::Union(union_fields)).expect("union");
+        let frozen_rec_fields = tys.intern_list(&[u8_ty, outer_u8]).expect("frozen rec fields");
+        let frozen_rec = tys.intern(PNode::Record(RecordSchema(2), frozen_rec_fields)).expect("frozen rec");
+
+        let mut deep_u8 = u8_ty;
+        let mut deep_atomic = atomic;
+        for _ in 0..4 {
+            let args_u8 = tys.intern_list(&[deep_u8]).expect("deep u8 args");
+            deep_u8 = tys.intern(PNode::Adt(outer_key, args_u8)).expect("deep outer u8");
+            let args_at = tys.intern_list(&[deep_atomic]).expect("deep atomic args");
+            deep_atomic = tys.intern(PNode::Adt(outer_key, args_at)).expect("deep outer atomic");
+        }
+
+        let fields = |adt: ItemKey, check: &mut dyn FnMut(blaze_typeck::PTy) -> bool| -> Option<bool> {
+            if adt == atomic_key {
+                Some(check(cell_u8))
+            } else if adt == inner_key {
+                Some(check(p0))
+            } else if adt == outer_key {
+                Some(check(inner_p0))
+            } else {
+                None
+            }
+        };
+
+        let view = tys.view();
+        assert!(ty_has_unsafe_cell_in(view, Some(cell_key), &fields, atomic, &StaticSubstEnv::Empty, 0));
+        assert!(ty_has_unsafe_cell_in(view, Some(cell_key), &fields, outer_atomic, &StaticSubstEnv::Empty, 0));
+        assert!(ty_has_unsafe_cell_in(view, Some(cell_key), &fields, deep_atomic, &StaticSubstEnv::Empty, 0));
+        assert!(ty_has_unsafe_cell_in(view, Some(cell_key), &fields, rec_with_cell, &StaticSubstEnv::Empty, 0));
+        assert!(ty_has_unsafe_cell_in(view, Some(cell_key), &fields, union_with_cell, &StaticSubstEnv::Empty, 0));
+        assert!(!ty_has_unsafe_cell_in(view, Some(cell_key), &fields, outer_u8, &StaticSubstEnv::Empty, 0));
+        assert!(!ty_has_unsafe_cell_in(view, Some(cell_key), &fields, deep_u8, &StaticSubstEnv::Empty, 0));
+        assert!(!ty_has_unsafe_cell_in(view, Some(cell_key), &fields, frozen_rec, &StaticSubstEnv::Empty, 0));
+    }
 }
 
 

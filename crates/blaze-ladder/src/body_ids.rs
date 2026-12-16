@@ -71,7 +71,7 @@ use core::fmt;
 
 use blaze_code::datum::DatumView;
 use blaze_code::record::Symbol;
-use blaze_tier::record::{FormError, MAGIC};
+use blaze_tier::record::FormError;
 use blaze_hash::cap::Map;
 use blaze_ids::producer::{CodeBuilder, ProducerId};
 use blaze_ids::{ContentId, Hasher};
@@ -84,7 +84,7 @@ pub use blaze_build::synthetic_item::{FIXED_KEYS as SYNTHETIC_FIXED_KEYS, is_syn
 use crate::code_records::reads::{ReadList, Verdict};
 use crate::code_records::statics::{STATIC_ENTRY_MAGIC, StaticEntryView};
 pub use crate::code_records::PolyCanonicalArtifact;
-use crate::code_records::{Builder, CodeClass, CodeKey, CodeRecordError, CodeStore, Declared, ENTRY_FORM, EntryError, EntryView, PanicStrategy, ReadRows, StoreError, VtableDatum, triple};
+use crate::code_records::{Builder, CodeClass, CodeKey, CodeRecordError, CodeStore, Declared, ENTRY_FORM, EntryError, EntryView, KeyPlant, ReadRows, StoreError, VtableDatum, hash_builder_with_producer};
 use crate::guarded::{Covariant, dedup_sorted, unique_prefix_by};
 use crate::symbols::{fn_symbol_of_name, static_symbol, tls_symbol};
 
@@ -873,11 +873,10 @@ impl<'a> WalkEdgeCache<'a> {
     }
 }
 
-/// Version 3 (F20): an entry found under its key is taken only when its read list holds today,
-/// and a key names its entry through a pointer to the entry's content key. Every key of version
-/// 2 named an entry that carried no read list (run/make_one.rs passed `ReadList::empty()`), so
-/// none of them is read again.
-const KEY_DOMAIN: &str = "blaze-ladder code record key 3";
+/// Version 4: delegates builder hashing to `code_records::hash_builder_with_producer` so
+/// `builder.edition` and `blaze_lir::legalize::hash_version` are hashed identically to
+/// `code_records::code_key` (previously version 3 omitted both).
+const KEY_DOMAIN: &str = "blaze-ladder code record key 4";
 
 /// One fn's BodyCheck identity, as the command read it.
 #[derive(Clone, Copy, Debug)]
@@ -924,19 +923,7 @@ pub fn record_key(symbol: Symbol, body: &BodyId<'_>, facts: &[Read], builder: &B
             h.update(&read.digest);
         }
     }
-    h.part(triple(builder.isa).as_bytes());
-    h.part(&[u8::from(builder.isa.lse)]);
-    h.part(&[builder.tier as u8]);
-    let s = builder.settings;
-    let panic: u8 = match s.panic {
-        PanicStrategy::Unwind => 0,
-        PanicStrategy::Abort => 1,
-    };
-    h.part(&[u8::from(s.overflow_checks.on()), u8::from(s.debug_assertions), panic]);
-    h.part(&builder.toolchain.0);
-    h.part(&ENTRY_FORM.to_le_bytes());
-    h.part(&MAGIC);
-    h.id(producer.id());
+    hash_builder_with_producer(&mut h, builder, producer, KeyPlant::None);
     CodeKey(h.finish())
 }
 
@@ -4389,5 +4376,20 @@ mod tests {
             assert_eq!(outcome, PlacedStep::Stepped(Stepped::Found(main_content_key)));
             assert_eq!(walk.placed_evictions(), 0);
         }
+    }
+
+    #[test]
+    fn record_key_distinguishes_package_edition() {
+        let sym = Symbol([0x3au8; 32]);
+        let body = BodyId { key: ContentId([0x4bu8; 32]), reads: &[] };
+        let producer = blaze_ids::producer::Producers::for_tests(b"edition key test").get::<CodeBuilder>();
+        let mut b2021 = builder();
+        b2021.edition = edition::PackageEdition::of_manifest("2021").expect("2021 is an edition");
+        let mut b2024 = builder();
+        b2024.edition = edition::PackageEdition::of_manifest("2024").expect("2024 is an edition");
+        let k2021 = record_key(sym, &body, &[], &b2021, &producer);
+        let k2024 = record_key(sym, &body, &[], &b2024, &producer);
+        assert_ne!(k2021, k2024, "changing package edition must move body_ids::record_key");
+        assert_eq!(k2024, record_key(sym, &body, &[], &b2024, &producer), "identical inputs must produce identical keys");
     }
 }

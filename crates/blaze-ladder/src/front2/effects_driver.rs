@@ -98,7 +98,7 @@ impl<'a> FnEffectSummary<'a> {
         let Some(&input_ty) = self.inputs.get(arg_ix) else {
             return Ok(None);
         };
-        let Some(param_ix) = resolve_param_index(self.input_tys, input_ty) else {
+        let Some(param_ix) = resolve_param_index(self.input_tys, input_ty)? else {
             return Ok(None);
         };
         match self.param_row(param_ix) {
@@ -1485,15 +1485,48 @@ where
 
 /// Peels `PNode::Ref` and `PNode::Pat` wrappers (bounded by [`MAX_TYPE_UNWRAP_DEPTH`]) to check
 /// whether `ty` names a generic type parameter `PNode::Param(ix)`.
-fn resolve_param_index(tys: PTys<'_>, mut ty: PTy) -> Option<u32> {
+/// Fails closed on missing nodes or wrapper-depth exhaustion so parameter effect bounds can never
+/// be silently erased.
+fn resolve_param_index(tys: PTys<'_>, mut ty: PTy) -> Result<Option<u32>, EffectDriverError> {
     for _ in 0..MAX_TYPE_UNWRAP_DEPTH {
-        match *tys.get(ty)? {
-            PNode::Param(ix) => return Some(ix),
+        let node = *tys.get(ty).ok_or(EffectDriverError::MissingType(ty))?;
+        match node {
+            PNode::Param(ix) => return Ok(Some(ix)),
             PNode::Ref(_, inner) | PNode::Pat(inner, _) => ty = inner,
-            _ => return None,
+            PNode::Bool
+            | PNode::Char
+            | PNode::Int(_)
+            | PNode::Uint(_)
+            | PNode::Float(_)
+            | PNode::Str
+            | PNode::Never
+            | PNode::Tuple(_)
+            | PNode::Record(_, _)
+            | PNode::Union(_)
+            | PNode::OutRef(_)
+            | PNode::Ptr(_, _)
+            | PNode::Array(_, _)
+            | PNode::Slice(_)
+            | PNode::Adt(_, _)
+            | PNode::FnDef(_, _)
+            | PNode::FnPtr(_, _)
+            | PNode::ConstValue { .. }
+            | PNode::ConstParam(_)
+            | PNode::Opaque(_, _)
+            | PNode::ExAuto(_)
+            | PNode::Foreign(_)
+            | PNode::ExTrait(_, _)
+            | PNode::Closure { .. }
+            | PNode::Coroutine { .. }
+            | PNode::Alias { .. }
+            | PNode::ExProj { .. }
+            | PNode::Dynamic(_)
+            | PNode::Future(_, _, _)
+            | PNode::Infer
+            | PNode::Error => return Ok(None),
         }
     }
-    None
+    Err(EffectDriverError::TypeCycle(ty))
 }
 
 /// Checks whether any callee in `checked.callees` carries generic type-parameter effect bounds.
@@ -1755,4 +1788,52 @@ fn format_row_from(from: RowFrom, out: &mut Covariant<'_, String>) using alloc: 
         RowFrom::Bound => "generic parameter effect bound",
         RowFrom::Trusted => "trusted effect row",
     });
+}
+
+#[cfg(test)]
+mod param_unwrap_tests {
+    use super::{EffectDriverError, FnEffectSummary, MAX_TYPE_UNWRAP_DEPTH};
+    use blaze_effects::EffectSet;
+    use blaze_effects::check::Declared;
+    use blaze_effects::marks::ItemRow;
+    use blaze_own::Alloc;
+    use blaze_typeck::{ItemKey, Mutbl, PNode, PTy, PortableTys};
+
+    #[test]
+    fn arg_bound_fails_closed_at_unwrap_cap_and_on_missing_node() {
+        let mut tys = PortableTys::new_in(Alloc::global());
+        let p0 = tys.intern(PNode::Param(0)).expect("Param(0)");
+        let bool_ty = tys.intern(PNode::Bool).expect("bool");
+
+        let mut wrapped = p0;
+        let mut depth15 = p0;
+        let mut depth16 = p0;
+        for depth in 1..=MAX_TYPE_UNWRAP_DEPTH {
+            wrapped = tys.intern(PNode::Ref(Mutbl::Not, wrapped)).expect("ref");
+            if depth == MAX_TYPE_UNWRAP_DEPTH - 1 {
+                depth15 = wrapped;
+            }
+            if depth == MAX_TYPE_UNWRAP_DEPTH {
+                depth16 = wrapped;
+            }
+        }
+        let depth17 = tys.intern(PNode::Ref(Mutbl::Not, depth16)).expect("ref 17");
+        let missing = PTy(u32::MAX - 1);
+
+        let inputs = [depth15, depth16, depth17, bool_ty, missing];
+        let bounds = [(0u32, ItemRow::Declared(Declared::Bound(EffectSet::PURE)))];
+        let summary = FnEffectSummary {
+            declared: ItemRow::Unmarked,
+            param_effects: &bounds,
+            inputs: &inputs,
+            input_tys: tys.view(),
+        };
+        let callee = ItemKey(0x9999);
+
+        assert_eq!(summary.arg_bound(0, callee), Ok(Some(EffectSet::PURE)));
+        assert!(matches!(summary.arg_bound(1, callee), Err(EffectDriverError::TypeCycle(_))));
+        assert!(matches!(summary.arg_bound(2, callee), Err(EffectDriverError::TypeCycle(_))));
+        assert_eq!(summary.arg_bound(3, callee), Ok(None));
+        assert_eq!(summary.arg_bound(4, callee), Err(EffectDriverError::MissingType(missing)));
+    }
 }

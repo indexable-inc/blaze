@@ -4314,12 +4314,21 @@ fn check_enum_generic_bodies<'n, S: NamesSource<'n>>(
 }
 
 /// Deterministic synthetic checker key for a monomorphized `inline for` specialization.
-fn synth_spec_key(orig: ItemKey, args: &[PTy], tys: PTys<'_>, alloc: Alloc<'_>) -> ItemKey {
+/// Fails closed if any type node/list is missing or the walk exceeds [`MAX_TY_WALK`], so
+/// truncated traversals can never collide on a valid `ItemKey`.
+fn synth_spec_key(orig: ItemKey, args: &[PTy], tys: PTys<'_>, alloc: Alloc<'_>) -> Result<ItemKey, CheckFail> {
+    let fail = |why: &'static str| CheckFail::InlineFor {
+        owner: orig,
+        at: tc::Range { start: 0, end: 0 },
+        why,
+    };
+    if args.len() > MAX_TY_WALK {
+        return Err(fail("inline for specialization type arguments exceeded traversal bound"));
+    }
     with alloc = alloc {
-        let mut h = Hasher::new("blaze-ladder inline-for specialization 1");
+        let mut h = Hasher::new("blaze-ladder inline-for specialization 2");
         h.update(&orig.0.to_le_bytes());
-        let arg_len = u64::try_from(args.len()).unwrap_or(0);
-        h.update(&arg_len.to_le_bytes());
+        h.update(&(args.len() as u64).to_le_bytes());
         let mut stack = Covariant::new(Vec::with_capacity(args.len()), alloc);
         let mut kids = Covariant::new(Vec::new(), alloc);
         for &a in args.iter().rev() {
@@ -4329,9 +4338,9 @@ fn synth_spec_key(orig: ItemKey, args: &[PTy], tys: PTys<'_>, alloc: Alloc<'_>) 
         while let Some(at) = stack.pop() {
             steps += 1;
             if steps > MAX_TY_WALK {
-                break;
+                return Err(fail("inline for specialization type arguments exceeded traversal bound"));
             }
-            let Ok(node) = tys.node(at) else { break };
+            let node = tys.node(at).map_err(|_| fail("missing type node while keying inline for specialization"))?;
             match node {
                 PNode::Bool => { h.update(&[1]); }
                 PNode::Char => { h.update(&[2]); }
@@ -4365,9 +4374,20 @@ fn synth_spec_key(orig: ItemKey, args: &[PTy], tys: PTys<'_>, alloc: Alloc<'_>) 
                     h.update(&[10]);
                     h.update(&l.len.to_le_bytes());
                 }
-                PNode::Ref(m, _) => { h.update(&[11, u8::from(matches!(m, Mutbl::Mut))]); }
-                PNode::OutRef(_) => { h.update(&[28]); }
-                PNode::Ptr(m, _) => { h.update(&[12, u8::from(matches!(m, Mutbl::Mut))]); }
+                PNode::Ref(m, _) => {
+                    let tag = match m {
+                        Mutbl::Not => 0u8,
+                        Mutbl::Mut => 1,
+                    };
+                    h.update(&[11, tag]);
+                }
+                PNode::Ptr(m, _) => {
+                    let tag = match m {
+                        Mutbl::Not => 0u8,
+                        Mutbl::Mut => 1,
+                    };
+                    h.update(&[12, tag]);
+                }
                 PNode::Array(_, _) => { h.update(&[13]); }
                 PNode::Slice(_) => { h.update(&[14]); }
                 PNode::Adt(k, l) => {
@@ -4380,44 +4400,94 @@ fn synth_spec_key(orig: ItemKey, args: &[PTy], tys: PTys<'_>, alloc: Alloc<'_>) 
                     h.update(&k.0.to_le_bytes());
                     h.update(&l.len.to_le_bytes());
                 }
-                PNode::FnPtr(l, _) => {
-                    h.update(&[17]);
+                PNode::FnPtr(l, header) => {
+                    h.update(&[17, header.bits()]);
                     h.update(&l.len.to_le_bytes());
                 }
                 PNode::ConstValue { bits, .. } => {
                     h.update(&[18]);
                     h.update(&bits.to_le_bytes());
                 }
-                PNode::Opaque(k, _) | PNode::ExAuto(k) | PNode::Foreign(k) | PNode::ExTrait(k, _) => {
+                PNode::Opaque(k, l) => {
                     h.update(&[19]);
                     h.update(&k.0.to_le_bytes());
+                    h.update(&l.len.to_le_bytes());
                 }
-                PNode::Closure { owner, ordinal, .. } | PNode::Coroutine { owner, ordinal, .. } => {
+                PNode::Closure { owner, ordinal, args } => {
                     h.update(&[20]);
                     h.update(&owner.0.to_le_bytes());
                     h.update(&ordinal.to_le_bytes());
+                    h.update(&args.len.to_le_bytes());
                 }
-                PNode::Alias { trait_, name, .. } | PNode::ExProj { trait_, name, .. } => {
+                PNode::Alias { trait_, name, args } => {
                     h.update(&[21]);
                     h.update(&trait_.0.to_le_bytes());
                     h.update(&name.0.to_le_bytes());
+                    h.update(&args.len.to_le_bytes());
                 }
-                PNode::Pat(_, _) | PNode::Dynamic(_) | PNode::Param(_) | PNode::ConstParam(_)
-                | PNode::Infer | PNode::Error | PNode::Future(..) => {
-                    h.update(&[22]);
+                PNode::OutRef(_) => { h.update(&[22]); }
+                PNode::Pat(_, ranges) => {
+                    h.update(&[23]);
+                    h.update(&ranges.len.to_le_bytes());
                 }
+                PNode::Future(expr, _, _) => {
+                    h.update(&[24]);
+                    h.update(&expr.0.to_le_bytes());
+                }
+                PNode::Coroutine { owner, ordinal, args } => {
+                    h.update(&[25]);
+                    h.update(&owner.0.to_le_bytes());
+                    h.update(&ordinal.to_le_bytes());
+                    h.update(&args.len.to_le_bytes());
+                }
+                PNode::Param(ix) => {
+                    h.update(&[26]);
+                    h.update(&ix.to_le_bytes());
+                }
+                PNode::ConstParam(ix) => {
+                    h.update(&[27]);
+                    h.update(&ix.to_le_bytes());
+                }
+                PNode::Dynamic(l) => {
+                    h.update(&[28]);
+                    h.update(&l.len.to_le_bytes());
+                }
+                PNode::ExTrait(k, l) => {
+                    h.update(&[29]);
+                    h.update(&k.0.to_le_bytes());
+                    h.update(&l.len.to_le_bytes());
+                }
+                PNode::ExProj { trait_, name, args, .. } => {
+                    h.update(&[30]);
+                    h.update(&trait_.0.to_le_bytes());
+                    h.update(&name.0.to_le_bytes());
+                    h.update(&args.len.to_le_bytes());
+                }
+                PNode::ExAuto(k) => {
+                    h.update(&[31]);
+                    h.update(&k.0.to_le_bytes());
+                }
+                PNode::Foreign(k) => {
+                    h.update(&[32]);
+                    h.update(&k.0.to_le_bytes());
+                }
+                PNode::Infer => { h.update(&[33]); }
+                PNode::Error => { h.update(&[34]); }
             }
             kids.clear();
-            if tys.children_of(node, &mut TypeChildren { out: &mut kids, alloc }).is_ok() {
-                for &c in kids.iter().rev() {
-                    stack.push(c);
-                }
+            tys.children_of(node, &mut TypeChildren { out: &mut kids, alloc })
+                .map_err(|_| fail("missing type list while keying inline for specialization"))?;
+            if steps.saturating_add(stack.len()).saturating_add(kids.len()) > MAX_TY_WALK {
+                return Err(fail("inline for specialization type arguments exceeded traversal bound"));
+            }
+            for &c in kids.iter().rev() {
+                stack.push(c);
             }
         }
         let id = h.finish();
         let mut bytes = [0u8; 16];
         bytes.copy_from_slice(&id.0[..16]);
-        ItemKey(u128::from_le_bytes(bytes))
+        Ok(ItemKey(u128::from_le_bytes(bytes)))
     }
 }
 
@@ -4577,7 +4647,7 @@ fn specialize_one_imported<'n, S: NamesSource<'n>>(
     args: &[PTy],
 ) -> Result<SpecializedBody<'n>, CheckFail> {
     let alloc = r.store.work_alloc();
-    let spec_key = synth_spec_key(orig_key, args, r.store.tys.view(), alloc);
+    let spec_key = synth_spec_key(orig_key, args, r.store.tys.view(), alloc)?;
     let lib = install_spec_head(r, orig_key, spec_key, args, None)?;
     let orig_text = r
         .store
@@ -6490,5 +6560,55 @@ pub extern \"C\" fn main() -> i32 {
 ",
         );
         assert!(matches!(got, Ok(127)), "unexpected result: {got:?}");
+    }
+
+    #[test]
+    fn synth_spec_key_distinguishes_fn_ptr_headers_and_fails_closed_on_walk_cap() {
+        let alloc = Alloc::global();
+        let mut tys = tc::PortableTys::new_in(alloc);
+        let u8_ty = tys.intern(PNode::Uint(tc::UintTy::U8)).expect("u8");
+        let bool_ty = tys.intern(PNode::Bool).expect("bool");
+        let unit_list = tys.intern_list(&[]).expect("unit list");
+        let unit_ty = tys.intern(PNode::Tuple(unit_list)).expect("unit");
+        let io = tys.intern_list(&[u8_ty, unit_ty]).expect("io");
+
+        let safe_rust = tys
+            .intern(PNode::FnPtr(io, tc::FnPtrHeader { abi: tc::Abi::Rust, safety: tc::Safety::Safe, c_variadic: false }))
+            .expect("fn(u8)");
+        let unsafe_rust = tys
+            .intern(PNode::FnPtr(io, tc::FnPtrHeader { abi: tc::Abi::Rust, safety: tc::Safety::Unsafe, c_variadic: false }))
+            .expect("unsafe fn(u8)");
+        let safe_c = tys
+            .intern(PNode::FnPtr(io, tc::FnPtrHeader { abi: tc::Abi::C, safety: tc::Safety::Safe, c_variadic: false }))
+            .expect("extern C fn(u8)");
+        let variadic_c = tys
+            .intern(PNode::FnPtr(io, tc::FnPtrHeader { abi: tc::Abi::C, safety: tc::Safety::Safe, c_variadic: true }))
+            .expect("extern C fn(u8, ...)");
+
+        let orig = ItemKey(0x5555);
+        let k_safe_rust = synth_spec_key(orig, &[safe_rust], tys.view(), alloc).expect("safe rust key");
+        let k_unsafe_rust = synth_spec_key(orig, &[unsafe_rust], tys.view(), alloc).expect("unsafe rust key");
+        let k_safe_c = synth_spec_key(orig, &[safe_c], tys.view(), alloc).expect("safe C key");
+        let k_variadic_c = synth_spec_key(orig, &[variadic_c], tys.view(), alloc).expect("variadic C key");
+
+        assert_ne!(k_safe_rust, k_unsafe_rust);
+        assert_ne!(k_safe_rust, k_safe_c);
+        assert_ne!(k_unsafe_rust, k_safe_c);
+        assert_ne!(k_safe_c, k_variadic_c);
+
+        // Two 2047-element tuples consume 2048 visits each = 4096 = MAX_TY_WALK; adding a 3rd arg
+        // exceeds MAX_TY_WALK and MUST refuse rather than colliding on a truncated hash.
+        let elems = std::vec![u8_ty; 2047];
+        let big_list = tys.intern_list(&elems).expect("big tuple list");
+        let big_tuple = tys.intern(PNode::Tuple(big_list)).expect("big tuple");
+        assert!(synth_spec_key(orig, &[big_tuple, big_tuple], tys.view(), alloc).is_ok());
+        assert!(
+            synth_spec_key(orig, &[big_tuple, big_tuple, u8_ty], tys.view(), alloc).is_err(),
+            "exceeding MAX_TY_WALK must fail closed instead of dropping trailing arguments"
+        );
+        assert!(
+            synth_spec_key(orig, &[big_tuple, big_tuple, bool_ty], tys.view(), alloc).is_err(),
+            "exceeding MAX_TY_WALK must fail closed instead of colliding with distinct trailing arguments"
+        );
     }
 }

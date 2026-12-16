@@ -318,6 +318,18 @@ pub fn code_key_planted(parts: &KeyParts, builder: &Builder, plant: KeyPlant) ->
 }
 
 fn hash_builder(h: &mut Hasher, builder: &Builder, plant: KeyPlant) {
+    hash_builder_with_producer(h, builder, &builder.producer, plant);
+}
+
+/// Hashes every code-changing [`Builder`] input together with `producer` (shared by
+/// [`code_key`], [`poly_code_key`], and `body_ids::record_key` so builder inputs such as
+/// `edition` and LIR legalizer version cannot drift across key paths).
+pub(crate) fn hash_builder_with_producer(
+    h: &mut Hasher,
+    builder: &Builder,
+    producer: &ProducerId<CodeBuilder>,
+    plant: KeyPlant,
+) {
     h.part(triple(builder.isa).as_bytes());
     h.part(&[u8::from(builder.isa.lse)]);
     if plant != KeyPlant::WithoutTier {
@@ -332,7 +344,7 @@ fn hash_builder(h: &mut Hasher, builder: &Builder, plant: KeyPlant) {
     h.part(&[u8::from(overflow), u8::from(s.debug_assertions), panic]);
     h.part(&builder.toolchain.0);
     if plant != KeyPlant::WithoutProducer {
-        h.id(builder.producer.id());
+        h.id(producer.id());
     }
     if plant != KeyPlant::WithoutEdition {
         let blaze = match builder.edition.blaze {
