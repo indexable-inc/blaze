@@ -152,6 +152,9 @@ pub(super) const BLAZE_GROUPS: &[(&str, &[&str])] = &[
             "blaze::lossy_map_err",
             "blaze::eager_ok_or_construct",
             "blaze::large_result_err",
+            "blaze::unchecked_align_round",
+            "blaze::branded_alloc_new",
+            "blaze::unchecked_slice_copy_cast",
         ],
     ),
     (

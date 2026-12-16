@@ -758,4 +758,10 @@ pub(super) const BLAZE: &[Lint] = &[
         .externally_loaded(),
     l("blaze::large_result_err", Warn, "detects large or nested inline error payloads in results")
         .externally_loaded(),
+    l("blaze::unchecked_align_round", Deny, "detects alignment rounding that can overflow before masking")
+        .externally_loaded(),
+    l("blaze::branded_alloc_new", Deny, "detects direct construction of a branded allocator outside blaze-own without a fresh scope")
+        .externally_loaded(),
+    l("blaze::unchecked_slice_copy_cast", Deny, "detects reinterpreting bytes as a generic slice with only a Copy bound and no byte-validity proof")
+        .externally_loaded(),
 ];

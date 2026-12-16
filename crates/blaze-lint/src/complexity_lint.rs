@@ -2099,16 +2099,26 @@ fn is_small_const_iter(
     config: ComplexityConfig,
     locals: &Locals<'_>,
 ) -> bool {
-    // Peel only adapters that cannot increase the trip count.
+    // Walk the chain once. Only trust take/zip after reaching an iterator
+    // constructor, so unrelated methods with those names cannot hide a scan.
+    let mut pending_cap = None;
     while start < end {
         if toks[start].kind == TokenKind::OpenParen && match_delim(match_pos, start) == Some(end - 1) {
             start += 1;
             end -= 1;
         } else if end >= start + 4 && toks[end - 4].kind == TokenKind::Dot
-            && matches!(tok_str(text, toks[end - 3]), "iter" | "iter_mut" | "into_iter" | "rev" | "copied" | "cloned" | "enumerate")
             && toks[end - 2].kind == TokenKind::OpenParen
             && toks[end - 1].kind == TokenKind::CloseParen
         {
+            let method = tok_str(text, toks[end - 3]);
+            if matches!(method, "iter" | "iter_mut" | "into_iter") {
+                if pending_cap == Some(true) {
+                    return true;
+                }
+                pending_cap = None;
+            } else if !matches!(method, "rev" | "copied" | "cloned" | "enumerate") {
+                break;
+            }
             end -= 4;
         } else if end >= start + 5 && toks[end - 1].kind == TokenKind::CloseParen {
             let Some(open) = match_delim(match_pos, end - 1) else { break };
@@ -2116,33 +2126,41 @@ fn is_small_const_iter(
                 break;
             }
             let adapter = tok_str(text, toks[open - 1]);
-            if !matches!(adapter, "take" | "zip")
-                || preceding_iter_chain_dot(text, toks, match_pos, open - 2, false).is_none()
-            {
+            if !matches!(adapter, "take" | "zip") {
                 break;
             }
-            if adapter == "take" && open + 3 == end
-                && small_count(text, toks[open + 1], config.small_const_loop_bound, locals)
-            {
-                return true;
+            // Both adapters cap the left input. A dynamic take count (or
+            // unbounded zip partner) cannot enlarge a fixed-size receiver.
+            let mut arg = &toks[open + 1..end - 1];
+            if arg.last().is_some_and(|t| t.kind == TokenKind::Comma) {
+                arg = &arg[..arg.len() - 1];
             }
-            if adapter != "zip" {
+            if arg.is_empty() {
                 break;
             }
-            // A zip ends when either input ends. An arbitrary right hand
-            // side cannot increase a known bound on the left hand side.
-            if open + 3 == end && toks[open + 1].kind == TokenKind::Ident
-                && locals.lookup(tok_str(text, toks[open + 1]))
-                    .is_some_and(|idx| sequence_kind(text, toks, locals.stack[idx].kind, locals) == LocalKind::Bounded)
-            {
-                return true;
+            if adapter == "zip" && arg[0].kind == TokenKind::And {
+                arg = &arg[1..];
+                if arg.first().is_some_and(|t| is_ident(text, *t, "mut")) {
+                    arg = &arg[1..];
+                }
             }
+            let bounded_arg = if let [value] = arg {
+                if adapter == "take" {
+                    small_count(text, *value, config.small_const_loop_bound, locals)
+                } else {
+                    value.kind == TokenKind::Ident && locals.lookup(tok_str(text, *value))
+                        .is_some_and(|idx| sequence_kind(text, toks, locals.stack[idx].kind, locals) == LocalKind::Bounded)
+                }
+            } else {
+                false
+            };
+            pending_cap = Some(bounded_arg || pending_cap == Some(true));
             end = open - 2;
         } else {
             break;
         }
     }
-    if start >= end {
+    if pending_cap.is_some() || start >= end {
         return false;
     }
     let mut arr_start = if toks[start].kind == TokenKind::And { start + 1 } else { start };
@@ -3499,6 +3517,37 @@ mod tests {
         assert_eq!(found.len(), 2, "{found:?}");
         assert_eq!(found[0].kind, ComplexityLintKind::InterleavedBumpVecPush);
         assert_eq!(found[1].kind, ComplexityLintKind::QuadraticLoopOp);
+    }
+
+    #[test]
+    fn chained_adapters_preserve_any_small_bound() {
+        let src = "fn f(xs: &[u32], fixed: [u32; 5], n: usize) {
+            for (_, x) in fixed.iter().take(n).zip(xs) { xs.contains(x); }
+            for (x, _) in xs.iter().take(4).zip(xs).take(n) { xs.contains(x); }
+            for (x, _) in xs.iter().zip(&fixed).take(n) { xs.contains(x); }
+            for (x, _) in xs.iter().take(n).zip(xs) { xs.contains(x); }
+        }";
+        let found = run(src);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].kind, ComplexityLintKind::QuadraticLoopOp);
+        assert!(Span::new(0, found[0].range.start).of(src).ends_with("xs.iter().take(n).zip(xs) { xs."));
+    }
+
+    #[test]
+    fn take_and_zip_keep_the_smaller_bound_with_borrows_and_trailing_commas() {
+        let src = "fn f(xs: &[u32], fixed: [u32; 5], n: usize) {
+            for x in fixed.iter().take(n / 2) { xs.contains(x); }
+            for x in xs.iter().take(64,) { xs.contains(x); }
+            for (x, _) in xs.iter().zip(&fixed,) { xs.contains(x); }
+            for x in xs.iter().take(n) { xs.contains(x); }
+            for (x, _) in xs.iter().zip(xs,) { xs.contains(x); }
+        }";
+        let found = run(src);
+        assert_eq!(found.len(), 2, "{found:?}");
+        for (finding, prefix) in found.iter().zip(["take(n) { xs.", "zip(xs,) { xs."]) {
+            assert_eq!(finding.kind, ComplexityLintKind::QuadraticLoopOp);
+            assert!(Span::new(0, finding.range.start).of(src).ends_with(prefix));
+        }
     }
 
     #[test]

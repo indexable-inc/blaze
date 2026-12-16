@@ -38,7 +38,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::PreferBstdBattery,
     name: "prefer-bstd-battery",
     lint: "prefer_bstd_battery",
-    version: 3,
+    version: 4,
     exempt: TestBits::ANY,
     kinds: &[Kind {
         name: "prefer-bstd-battery",
@@ -296,22 +296,14 @@ fn next_top_level_comma(view: &View<'_, '_>, mut i: usize, limit: usize) -> usiz
 /// matches a battery crate (e.g. `use bstd::url;`, `use bstd::url::{self, Url};`,
 /// `use my_crate::{tar, hex};`, `use bstd::digest as blake3;`).
 fn record_local_use_leaves(view: &View<'_, '_>, start: usize, end: usize, bound: &mut u128) {
-    let bstd = view.path_ident(start) == Some("bstd") && view.colons(start + 1);
-    let mut depth = 0usize;
+    if view.path_ident(start) == Some("bstd") && view.colons(start + 1)
+        && has_direct_entry(view, start + 3, end, |at| view.punct(at, b'*'))
+    {
+        *bound |= BSTD_GLOB;
+    }
     let mut k = start;
     // Bounded: `k` strictly advances to `end`.
     while k < end {
-        if bstd {
-            if view.punct(k, b'{') {
-                depth += 1;
-            } else if view.punct(k, b'}') {
-                depth = depth.saturating_sub(1);
-            } else if view.punct(k, b'*') && (k == start + 3
-                || (depth == 1 && view.punct(start + 3, b'{') && !view.colons(k - 2)))
-            {
-                *bound |= BSTD_GLOB;
-            }
-        }
         if let Some(name) = view.path_ident(k) {
             let word = view.tok(k).map_or(crate::sequences::NO_WORD, |t| t.word());
             if word == W_AS {
@@ -334,7 +326,11 @@ fn record_local_use_leaves(view: &View<'_, '_>, start: usize, end: usize, bound:
                     // `foo::{self, ...}` binds `foo` itself.
                     if next + 2 < end
                         && view.punct(next + 2, b'{')
-                        && view.closing(next + 2).is_some_and(|close| group_has_bare_self(view, next + 3, close.min(end)))
+                        && view.closing(next + 2).is_some_and(|close| {
+                            has_direct_entry(view, next + 3, close.min(end), |at| {
+                                view.tok(at).is_some_and(|t| t.word() == W_SELF)
+                            })
+                        })
                     {
                         *bound |= 1u128 << idx;
                     }
@@ -352,15 +348,16 @@ fn record_local_use_leaves(view: &View<'_, '_>, start: usize, end: usize, bound:
     }
 }
 
-/// True when `start..end` (the interior of `{ ... }`) contains a top-level bare `self` entry
-/// (not `self as alias`).
-fn group_has_bare_self(view: &View<'_, '_>, mut i: usize, end: usize) -> bool {
-    // Bounded: `i` strictly advances toward `end`.
+/// Anonymous braces preserve the parent path. Jump over named subtrees so
+/// their `self` and glob entries bind only within their own parent.
+fn has_direct_entry(view: &View<'_, '_>, mut i: usize, end: usize, matches: impl Fn(usize) -> bool) -> bool {
     while i < end {
+        if view.punct(i, b'{') || view.punct(i, b'}') || view.punct(i, b',') {
+            i += 1;
+            continue;
+        }
         let entry_end = next_top_level_comma(view, i, end);
-        if view.tok(i).is_some_and(|t| t.word() == W_SELF)
-            && !view.tok(i + 1).is_some_and(|t| t.word() == W_AS)
-        {
+        if entry_end == i + 1 && matches(i) {
             return true;
         }
         i = if entry_end < end { entry_end + 1 } else { end };
@@ -629,13 +626,18 @@ impl crate::Scope {
 
 /// Non-recursive, zero-alloc scanner for the body of one `use ...;` statement starting
 /// immediately after the `use` keyword. Consumes tokens up through `;` (or EOF).
-fn scan_use_after_keyword(sig: &mut Peekable<Sig<'_>>, imports: &mut ScopeImports) -> u128 {
+fn scan_use_after_keyword(
+    sig: &mut Peekable<Sig<'_>>,
+    imports: &mut ScopeImports,
+) -> u128 {
     let mut root = "";
-    let mut module = "";
-    // Match blaze_zir::body_paths::MAX_TREE_DEPTH when restoring the
-    // enclosing module after a sibling. The current module is independent
-    // of the stack, including on deeper first-child descents.
-    let mut group_modules = [""; 16];
+    // The last path segment applies only to the current entry. Anonymous
+    // braces inherit their parent without occupying a slot.
+    let mut segment = None;
+    let mut segments = 0usize;
+    let mut parents = [(0usize, 0usize, ""); 64];
+    let mut saved = 0;
+    let mut overflow = None;
     let mut bound = 0u128;
     let mut depth = 0usize;
     let mut root_depth = 0usize;
@@ -662,7 +664,8 @@ fn scan_use_after_keyword(sig: &mut Peekable<Sig<'_>>, imports: &mut ScopeImport
             }
             at_root = false;
             root = word;
-            module = "";
+            segment = None;
+            segments = 0;
             let external = if matches!(kind, TokenKind::Ident | TokenKind::RawIdent) && matches!(
                     sig.peek(),
                     None | Some(&(
@@ -684,26 +687,51 @@ fn scan_use_after_keyword(sig: &mut Peekable<Sig<'_>>, imports: &mut ScopeImport
             }
         }
         if kind == TokenKind::OpenBrace {
-            if depth < group_modules.len() {
-                group_modules[depth] = module;
-            }
             depth += 1;
-        } else if kind == TokenKind::CloseBrace {
+            if let Some(name) = segment.take() {
+                let total_named = (if saved > 0 { parents[saved - 1].1 } else { 0 }) + segments;
+                if saved < parents.len() {
+                    parents[saved] = (depth, total_named, name);
+                    saved += 1;
+                } else if overflow.is_none() {
+                    // Never attribute an untracked group's self/glob to an
+                    // outer module. Resume at the first untracked close.
+                    overflow = Some(depth);
+                }
+                segments = 0;
+            }
+            continue;
+        }
+        if kind == TokenKind::CloseBrace {
+            if overflow == Some(depth) {
+                overflow = None;
+            } else if saved > 0 && parents[saved - 1].0 == depth {
+                saved -= 1;
+            }
             depth = depth.saturating_sub(1);
             root_depth = root_depth.min(depth);
-        } else if kind == TokenKind::Comma {
-            module = depth.checked_sub(1).and_then(|d| group_modules.get(d)).copied().unwrap_or("");
-            if depth <= root_depth {
-                at_root = true;
-            }
-        } else if kind == TokenKind::Star {
+            segment = None;
+            segments = 0;
+            continue;
+        }
+        if kind == TokenKind::Comma {
+            at_root = depth <= root_depth;
+            segment = None;
+            segments = 0;
+            continue;
+        }
+        let parent = if overflow.is_none() && saved > 0 { parents[saved - 1].2 } else { "" };
+        let module = segment.unwrap_or(parent);
+        if kind == TokenKind::Star {
             imports.parse_glob(root, module);
-            if root == "bstd" && module == "bstd" {
+            let total_named = (if saved > 0 { parents[saved - 1].1 } else { 0 }) + segments;
+            if overflow.is_none() && root == "bstd" && module == "bstd" && total_named == 1 {
                 bound |= BSTD_GLOB;
             }
         } else if matches!(kind, TokenKind::Ident | TokenKind::RawIdent) {
             if matches!(sig.peek(), Some(&(TokenKind::Colon, _, _))) {
-                module = word;
+                segment = Some(word);
+                segments += 1;
             }
             if kind == TokenKind::Ident && word == "as" {
                 if matches!(sig.peek(), Some(&(TokenKind::Ident, _, "use"))) {
@@ -734,13 +762,6 @@ fn scan_use_after_keyword(sig: &mut Peekable<Sig<'_>>, imports: &mut ScopeImport
                     sig.next();
                     if matches!(sig.peek(), Some(&(TokenKind::Colon, _, _))) {
                         sig.next();
-                        if matches!(sig.peek(), Some(&(TokenKind::OpenBrace, _, _))) {
-                            sig.next();
-                            if depth < group_modules.len() {
-                                group_modules[depth] = word;
-                            }
-                            depth += 1;
-                        }
                     }
                 } else if matches!(
                     sig.peek(),
@@ -977,6 +998,51 @@ mod tests {
         );
         let deep = "use a::{b::{c::{d::{e::{f::{g::{h::{i::{j::{k::{l::{m::{n::{o::{p::{url::{self}}}}}}}}}}}}}}}}};";
         assert_eq!(super::top_level_battery_bound(deep), super::top_level_battery_bound("mod url;"));
+        let sibling = "use a::{b::{c::{d::{e::{f::{g::{h::{i::{j::{k::{l::{m::{n::{o::{p::{url::{x::{y}, self}}}}}}}}}}}}}}}}};";
+        assert_eq!(super::top_level_battery_bound(sibling), super::top_level_battery_bound("mod url;"));
+    }
+
+    #[test]
+    fn anonymous_groups_preserve_the_owner_of_self_and_globs() {
+        for (source, local) in [
+            ("use bstd::url::{{self}, Url}; fn f() { url::parse(); }", true),
+            ("use bstd::{{*}}; fn f() { url::parse(); }", true),
+            ("use bstd::url::{{self as u}}; fn f() { url::parse(); }", false),
+            ("use bstd::{{json::{*}}}; fn f() { url::parse(); }", false),
+            ("use bstd::other::bstd::*; fn f() { url::parse(); }", false),
+            ("use bstd::other::bstd::{*}; fn f() { url::parse(); }", false),
+        ] {
+            assert_eq!(found(R, source, FILE).is_empty(), local, "{source}");
+            let url = super::top_level_battery_bound("mod url;");
+            assert_eq!(super::top_level_battery_bound(source) & url != 0, local, "{source}");
+        }
+    }
+
+    #[test]
+    fn deep_sibling_glob_restores_its_named_parent() {
+        let url = super::top_level_battery_bound("mod url;");
+        for (source, local) in [
+            ("use bstd::{{{{{{{{{{{{{{{{{{json, *}}}}}}}}}}}}}}}}}}; fn f() { url::parse(); }", true),
+            ("use bstd::{{{{{{{{{{{{{{{{{{json::{Value}, *}}}}}}}}}}}}}}}}}}; fn f() { url::parse(); }", true),
+            ("use bstd::json::{{{{{{{{{{{{{{{{{{a::{b}, *}}}}}}}}}}}}}}}}}}; fn f() { url::parse(); }", false),
+        ] {
+            assert_eq!(found(R, source, FILE).is_empty(), local, "{source}");
+            assert_eq!(super::top_level_battery_bound(source) & url != 0, local, "{source}");
+        }
+    }
+
+    #[test]
+    fn anonymous_wrappers_and_named_siblings_restore_the_same_owner() {
+        let source = concat!(
+            "use a::{b::{c::{d::{e::{f::{g::{h::{i::{j::{",
+            "k::{l::{m::{n::{o::{p::{q::{r::{s::{url::{",
+            "{{{{{{{{{{{{{{{{{{{{{{{{",
+            "one::{A}, two::{B}, three::{C}, four::{D}, self",
+            "}}}}}}}}}}}}}}}}}}}}}}}}",
+            "}}}}}}}}}}}}}}}}}}}}; fn f() { url::parse(); }",
+        );
+        assert!(found(R, source, FILE).is_empty());
+        assert_eq!(super::top_level_battery_bound(source), super::top_level_battery_bound("mod url;"));
     }
 
     #[test]

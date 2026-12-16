@@ -2,7 +2,7 @@
   "crate": "blaze-lint",
   "status": "clean",
   "wave": 2,
-  "last_pr": 3885,
+  "last_pr": 3985,
   "fixed": [
     {
       "pr": 3885,
@@ -33,6 +33,25 @@
         "crates/blaze-lint/src/units.rs",
         "crates/blaze-lint/src/wave2_correctness.rs"
       ]
+    },
+    {
+      "pr": 3985,
+      "lane": "H101",
+      "severity": "P0",
+      "summary": "Add 3 deny-by-default Horde P0 prevention rules (unchecked_align_round, branded_alloc_new, unchecked_slice_copy_cast), fix Stream::new compile mismatch, and tighten complexity/battery P2 edge cases",
+      "mechanism": "Added streaming rules UncheckedAlignRound (122), BrandedAllocNew (123, with BLAZE_OWN path ownership in Scope::statics bit 14 across Unix/Windows separators), and UncheckedSliceCopyCast (124, with partition-invariant impl_copy_params in ScopeKey bits 101..126 and strict byte-validity proof bounds); fixed pre-existing Stream::new bool mismatch in engine.rs; preserved chained take/zip bounds in complexity_lint.rs; and replaced deep parent tracking in prefer_bstd_battery.rs with O(N) zero-alloc 64-slot named-parent stack and root-only bstd glob check.",
+      "files": [
+        "crates/blaze-lint/src/allowed.rs",
+        "crates/blaze-lint/src/complexity_lint.rs",
+        "crates/blaze-lint/src/engine.rs",
+        "crates/blaze-lint/src/lib.rs",
+        "crates/blaze-lint/src/rules.rs",
+        "crates/blaze-lint/src/rules/branded_alloc_new.rs",
+        "crates/blaze-lint/src/rules/prefer_bstd_battery.rs",
+        "crates/blaze-lint/src/rules/unchecked_align_round.rs",
+        "crates/blaze-lint/src/rules/unchecked_slice_copy_cast.rs",
+        "crates/blaze-lint/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -42,6 +61,7 @@
     "notes": "Clean lint engine and rule crate; Wave-2 H22 audit complete (#3885)."
   },
   "conclusions": [
-    "Wave-2 H22 audit cleared all P0/P1 panic guards, anti-bypass mark verification, rule soundness, finite-enum wildcards, and Theta(N^2) complexity cliffs (#3885)."
+    "Wave-2 H22 audit cleared all P0/P1 panic guards, anti-bypass mark verification, rule soundness, finite-enum wildcards, and Theta(N^2) complexity cliffs (#3885).",
+    "H101 added 3 permanent deny-by-default Horde P0 prevention rules (124 dense Rule IDs, 30 STREAM_TEMPLATES, 54 Step::EDITION rules, RuleSet cache v5), fixed the engine.rs Stream::new compile mismatch, and tightened complexity/battery P2 edge cases (#3985)."
   ]
 }

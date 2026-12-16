@@ -227,6 +227,7 @@ struct Frame {
     saved_battery_bound: u128,
     saved_cap_types: u16,
     saved_digest_context: bool,
+    saved_impl_copy_params: u32,
     /// True when this `{` opened a `where const { ... }` or `using { ... }` group inside a `fn` signature (so its
     /// matching `}` decrements `Sig::depth` rather than ending a function body).
     in_sig: bool,
@@ -1504,9 +1505,12 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         let run_fmt_idiom = !self.scope.in_fmt_impl && self.rules.runs(Rule::FmtIdiom);
         let run_battery = self.rules.runs(Rule::PreferBstdBattery);
         let run_module_stream = !top_level_imports && crate::rules::Stream::enabled(self.rules);
+        let read_impl_bounds = !top_level_imports && (self.has_holes || self.rules.runs(Rule::UncheckedSliceCopyCast));
         let run_edition = !top_level_imports && self.scope.blaze_edition
             && self.rules.runs_any(RuleSet::BLAZE_EDITION_ONLY_MASK);
-        let mut module_stream = crate::rules::Stream::new(self.saw, (run_module_stream && n != 0).then_some(self.rules));
+        let mut module_stream = crate::rules::Stream::new(self.saw, run_module_stream && n != 0);
+        // A const argument before an impl body can itself contain another impl.
+        let mut pending_impls = Vec::new();
         let run_mut_borrows = self.saw_let_mut && (self.saw & SAW_AMP) != 0
             && self.rules.runs(Rule::MutForUniqBorrow);
         let run_io_refs = (self.saw & SAW_IO) != 0 && self.rules.runs(Rule::IoRef);
@@ -1611,7 +1615,10 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             let err_arm = error_class & WC_MOD_SWALLOWED_ERROR != 0 && !t.in_attr()
                 && (t.k == K::Raw || t.word() == crate::sequences::W_ERR)
                 && self.rules.runs(Rule::SwallowedErrorCause);
-            if store_word || err_arm || map_call || map_errors.active() || run_module_stream || run_edition {
+            let generic_impl = read_impl_bounds && t.k == K::Ident && t.word() == W_IMPL
+                && !t.in_attr() && !t.after_dot() && !t.after_colons()
+                && self.tok(i + 1).is_some_and(|next| next.k == K::P(b'<'));
+            if store_word || err_arm || map_call || map_errors.active() || generic_impl || run_module_stream || run_edition {
                 let view = crate::rules::View {
                     text: self.text,
                     toks: &self.toks[..],
@@ -1634,6 +1641,15 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     }
                     if err_arm {
                         crate::rules::swallowed_error_cause::err_arm(&view, i, brace, &mut map_errors);
+                    }
+                }
+                if generic_impl {
+                    let end = crate::rules::item_terminator(&view, i + 1, false);
+                    if let Some(body) = end.filter(|&j| view.punct(j, b'{')) {
+                        let mask = crate::rules::unchecked_slice_copy_cast::impl_copy_params(&view, i, body);
+                        if mask != 0 {
+                            pending_impls.push((body, mask));
+                        }
                     }
                 }
                 if run_module_stream {
@@ -1685,12 +1701,22 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     self.hole(t);
                     self.defining = false;
                 }
-                K::P(b'{') => self.open_brace(i),
+                K::P(b'{') => {
+                    self.open_brace(i);
+                    // Only direct methods inherit impl bounds. Nested items start fresh.
+                    self.scope.impl_copy_params = 0;
+                    if pending_impls.last().is_some_and(|&(body, _)| body == i) {
+                        if let Some((_, mask)) = pending_impls.pop() {
+                            self.scope.impl_copy_params = mask;
+                        }
+                    }
+                }
                 K::P(b'}') => {
                     if let Some(frame) = self.frames.pop() {
                         self.const_depth = frame.saved_const_depth;
                         self.cap_types = frame.saved_cap_types;
                         self.scope.has_digest_context = frame.saved_digest_context;
+                        self.scope.impl_copy_params = frame.saved_impl_copy_params;
                         if frame.in_sig {
                             if let Some(sig) = &mut self.sig {
                                 sig.depth = sig.depth.saturating_sub(1);
@@ -1861,6 +1887,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         if let Some(index) = mutations {
             index.free();
         }
+        pending_impls.free();
         mut_borrows.active.free();
         mut_borrows.names.free();
         handles.fields.free();
@@ -1958,6 +1985,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                         saved_battery_bound: self.battery_bound,
                         saved_cap_types: self.cap_types,
                         saved_digest_context: self.scope.has_digest_context,
+                        saved_impl_copy_params: self.scope.impl_copy_params,
                         in_sig: true,
                     });
                     return;
@@ -1997,6 +2025,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             saved_battery_bound: self.battery_bound,
             saved_cap_types: self.cap_types,
             saved_digest_context: self.scope.has_digest_context,
+            saved_impl_copy_params: self.scope.impl_copy_params,
             in_sig: false,
         });
         // Split modules have already resolved direct use items in their keyed scope.
@@ -2146,6 +2175,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             battery_bound: self.battery_bound,
             cap_types: self.cap_types,
             has_digest_context: self.scope.has_digest_context,
+            impl_copy_params: self.scope.impl_copy_params,
             context,
         };
         self.children.push(scope);
