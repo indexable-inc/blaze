@@ -15,7 +15,10 @@ use std::os::fd::OwnedFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
+use blaze_launch::wire::run::{COMPLETION_FRAME_MAX, COMPLETION_PREFIX, PANIC_PAYLOAD_MAX, PanicPayload, TestCompletion};
+use blaze_launch_rt::run_mode::{Bind, BindError, Dlsym, End, STOPPED};
 use blaze_sys::posix::io::{ClockId, clock_gettime, close_on_exec, nanosleep, set_close_on_exec, write};
 use blaze_sys::posix::signal::exit_now;
 use blaze_sys::{Errno, Fd, Timespec};
@@ -105,6 +108,10 @@ fn stop(status: i32, why: &str) -> ! {
 fn stop_now(status: i32, why: &str) -> ! {
     // The process ends below whether or not its last words could be written.
     report_error(why);
+    finish_now(status)
+}
+
+fn finish_now(status: i32) -> ! {
     // SAFETY: flushes every C stdio stream; it takes no memory of ours.
     unsafe {
         blaze_sys::posix::io::fflush(core::ptr::null_mut());
@@ -515,6 +522,267 @@ const EXCHANGE: usize = 4096;
 /// wire carries no file effect yet (run.md, "The hosted world": `Timer` and `Random` alone).
 const HOSTED_FILE_THREADS: usize = 1;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MarkerMode {
+    Disabled,
+    Unwind,
+    Completion,
+}
+
+impl MarkerMode {
+    fn end(self) -> End {
+        match self {
+            Self::Disabled => End::Exit,
+            // End::Return drops the entry mutator and joins the JIT control
+            // thread before returning. Only run_mode can safely run C exit
+            // with that thread serving guest TLS destructors and atexit.
+            Self::Unwind | Self::Completion => End::ExitOrReturnUnwound,
+        }
+    }
+}
+
+fn marker_target(raw: &OsStr) -> (&OsStr, MarkerMode) {
+    match raw.as_bytes().strip_prefix(COMPLETION_PREFIX.as_bytes()) {
+        Some(target) => (OsStr::from_bytes(target), MarkerMode::Completion),
+        None => (raw, MarkerMode::Unwind),
+    }
+}
+
+enum MarkerSink {
+    File(OwnedFd),
+    Fd(OwnedFd),
+}
+
+impl MarkerSink {
+    fn open_file(path: &Path) -> std::io::Result<Self> {
+        use blaze_sys::posix::io::{OpenFlags, ftruncate, open};
+        use blaze_sys::posix::proc;
+        use std::os::fd::FromRawFd as _;
+
+        let name = CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| std::io::ErrorKind::InvalidInput)?;
+        let path = blaze_sys::Path::new(&name);
+        let flags = OpenFlags::WRITE | OpenFlags::CLOSE_ON_EXEC | OpenFlags::NO_FOLLOW
+            | OpenFlags::NONBLOCK | OpenFlags::NO_CONTROLLING_TTY;
+        let error = |why: Errno| std::io::Error::from_raw_os_error(i32::from(why.raw()));
+        // test_drive normally supplies an absent path. A retried row can leave a
+        // marker behind. Verify that inode before truncating it, even on a retry.
+        let fd = match retry_intr(|| open(path, flags | OpenFlags::CREATE | OpenFlags::EXCLUSIVE, 0o600)) {
+            Ok(fd) => fd,
+            Err(Errno::Exist) => {
+                let fd = retry_intr(|| open(path, flags, 0)).map_err(error)?;
+                let status = retry_intr(|| proc::stat_fd(fd.fd())).map_err(error)?;
+                if status.st_mode & proc::S_IFMT != proc::S_IFREG || status.st_nlink != 1 {
+                    return Err(std::io::ErrorKind::InvalidData.into());
+                }
+                retry_intr(|| ftruncate(fd.fd(), 0)).map_err(error)?;
+                fd
+            }
+            Err(why) => return Err(error(why)),
+        };
+        // SAFETY: into_raw transfers the newly opened descriptor to its sole owner.
+        Ok(Self::File(unsafe { OwnedFd::from_raw_fd(fd.into_raw()) }))
+    }
+
+    fn send(&self, completion: TestCompletion<'_>) -> Result<(), String> {
+        use std::os::fd::AsRawFd;
+        let mut bytes = [0; COMPLETION_FRAME_MAX];
+        let frame = completion.encode(&mut bytes);
+        let (fd, mut rest) = match self {
+            Self::File(fd) => (fd, &frame[4..]),
+            Self::Fd(fd) => (fd, frame),
+        };
+        let raw = fd.as_raw_fd();
+        while !rest.is_empty() {
+            match retry_intr(|| write(Fd::new(raw), rest)) {
+                Ok(0) => return Err(format!("test marker write on descriptor {raw} made no progress")),
+                Ok(n) => rest = &rest[n..],
+                Err(why) => return Err(format!("test marker write on descriptor {raw} failed: {why}")),
+            }
+        }
+        Ok(())
+    }
+}
+
+// One test per process. The guest owns its own std, panic hook and exception object.
+// Its outer catch reports the message just before resuming the escaping unwind. Only
+// RunModeError::Unwound commits this text to the parent.
+static MARKER: OnceLock<MarkerSink> = OnceLock::new();
+static MARKER_SENT: OnceLock<()> = OnceLock::new();
+static PANIC_MESSAGE: OnceLock<String> = OnceLock::new();
+
+fn commit_marker(completion: TestCompletion<'_>) {
+    let Some(sink) = MARKER.get() else {
+        stop_now(STOPPED, "missing test completion channel");
+    };
+    if MARKER_SENT.set(()).is_err() {
+        stop_now(STOPPED, "test entry reported completion twice");
+    }
+    if let Err(why) = sink.send(completion) {
+        stop_now(STOPPED, &why);
+    }
+}
+
+// An atexit callback would also run on a premature exit(0). Only the
+// outermost guest wrapper can attest that the test actually returned.
+extern "C" fn report_test_return() {
+    if PANIC_MESSAGE.get().is_some() {
+        stop_now(STOPPED, "test entry returned after reporting an escaping panic");
+    }
+    commit_marker(TestCompletion::NormalReturn);
+}
+
+fn capture_message(slot: &OnceLock<String>, bytes: &[u8], len: usize) -> Result<(), &'static str> {
+    let text = match core::str::from_utf8(bytes) {
+        Ok(text) => text,
+        // The bounded read can end inside a scalar. Four extra bytes ensure that the
+        // valid prefix still exceeds the wire limit and PanicPayload records the cut.
+        Err(why) if bytes.len() < len && why.error_len().is_none() => {
+            core::str::from_utf8(&bytes[..why.valid_up_to()]).map_err(|_| "invalid test panic prefix")?
+        }
+        Err(_) => return Err("test panic message was not UTF-8"),
+    };
+    slot.set(text.to_owned()).map_err(|_| "test entry reported its panic twice")
+}
+
+/// # Safety
+/// The guest wrapper lends a non-null readable UTF-8 string for this call only.
+unsafe extern "C" fn report_test_panic(ptr: *const u8, len: usize) {
+    if ptr.is_null() {
+        stop_now(STOPPED, "null test panic message");
+    }
+    // SAFETY: the wrapper's live string covers this bounded prefix.
+    let bytes = unsafe { core::slice::from_raw_parts(ptr, len.min(PANIC_PAYLOAD_MAX + 4)) };
+    if let Err(why) = capture_message(&PANIC_MESSAGE, bytes, len) {
+        stop_now(STOPPED, why);
+    }
+}
+
+struct TestBind(MarkerMode);
+
+impl Bind for TestBind {
+    fn intercept(&mut self, name: &str) -> Option<u64> {
+        if self.0 == MarkerMode::Completion {
+            if name == "__blaze_test_panic_v1" {
+                return Some(report_test_panic as *const () as u64);
+            }
+            if name == "__blaze_test_return_v1" {
+                return Some(report_test_return as *const () as u64);
+            }
+        }
+        Dlsym.intercept(name)
+    }
+
+    fn address(&mut self, name: &str, cname: &CStr) -> Result<u64, BindError> {
+        Dlsym.address(name, cname)
+    }
+}
+
+#[cfg(test)]
+mod completion_tests {
+    use super::{
+        Bind, End, MarkerMode, MarkerSink, OnceLock, OsStr, OsStrExt, PANIC_MESSAGE, PANIC_PAYLOAD_MAX,
+        PanicPayload, TestBind, TestCompletion, UnixStream, capture_message, marker_target,
+        report_test_panic, report_test_return,
+    };
+    use std::io::Read as _;
+
+    #[test]
+    fn only_opted_in_tests_bind_callbacks_and_both_modes_keep_c_exit() {
+        let (fd, old) = marker_target(OsStr::new("fd:4"));
+        assert_eq!(old.end(), End::ExitOrReturnUnwound);
+        let (new_fd, new) = marker_target(OsStr::new("completion-v1:fd:4"));
+        assert_eq!(new_fd, fd);
+        assert_eq!(new.end(), End::ExitOrReturnUnwound);
+        for (symbol, address) in [
+            ("__blaze_test_panic_v1", report_test_panic as *const () as u64),
+            ("__blaze_test_return_v1", report_test_return as *const () as u64),
+        ] {
+            assert_eq!(TestBind(old).intercept(symbol), None);
+            assert_eq!(TestBind(MarkerMode::Disabled).intercept(symbol), None);
+            assert_eq!(TestBind(new).intercept(symbol), Some(address));
+        }
+        let path = OsStr::from_bytes(b"completion-v1:/tmp/\xff");
+        assert_eq!(marker_target(path), (OsStr::from_bytes(b"/tmp/\xff"), MarkerMode::Completion));
+    }
+
+    #[test]
+    fn guest_text_survives_the_unwind_with_a_bounded_utf8_prefix() {
+        let slot = OnceLock::new();
+        assert!(capture_message(&slot, b"\xff", 1).is_err());
+        let message = format!("{}\u{10000}\u{10000}", "a".repeat(PANIC_PAYLOAD_MAX - 1));
+        capture_message(&slot, &message.as_bytes()[..PANIC_PAYLOAD_MAX + 4], message.len()).unwrap();
+        drop(message);
+        let payload = PanicPayload::new(slot.get().unwrap());
+        assert!(payload.truncated());
+        assert_eq!(payload.message().len(), PANIC_PAYLOAD_MAX - 1);
+        assert!(capture_message(&slot, b"duplicate", 9).is_err());
+    }
+
+    #[test]
+    fn only_the_escaping_guest_panic_reaches_the_launcher() {
+        let report = |text: &str| {
+            // SAFETY: text is live during the synchronous copy, exactly as in a guest.
+            unsafe { report_test_panic(text.as_ptr(), text.len()) }
+        };
+        blaze_launch::blaze_test_entry!(|| {
+            assert!(std::panic::catch_unwind(|| panic!("handled")).is_err());
+        }, report);
+        assert!(PANIC_MESSAGE.get().is_none());
+        let escaped = std::panic::catch_unwind(|| {
+            blaze_launch::blaze_test_entry!(|| panic!("outer {}", 42), report);
+        });
+        assert!(escaped.is_err());
+        assert_eq!(PANIC_MESSAGE.get().map(String::as_str), Some("outer 42"));
+    }
+
+    #[test]
+    fn file_marker_clears_stale_bytes_and_never_follows_a_replacement() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!("blaze-marker-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("marker");
+        let original = dir.join("original");
+        drop(MarkerSink::open_file(&path).unwrap());
+        fs::write(&path, b"1stale").unwrap();
+        let sink = MarkerSink::open_file(&path).unwrap();
+        assert!(fs::read(&path).unwrap().is_empty());
+        fs::rename(&path, &original).unwrap();
+        fs::write(dir.join("other"), b"untouched").unwrap();
+        symlink("other", &path).unwrap();
+        assert!(MarkerSink::open_file(&path).is_err());
+        sink.send(TestCompletion::NormalReturn).unwrap();
+        drop(sink);
+        assert_eq!(fs::read(&path).unwrap(), b"untouched");
+        let bytes = fs::read(&original).unwrap();
+        assert_eq!(TestCompletion::decode_marker(&bytes), Ok(TestCompletion::NormalReturn));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn premature_exit_leaves_no_bytes_and_legacy_unwind_is_exact() {
+        let read = |completion: Option<TestCompletion<'_>>| {
+            let (mut parent, child) = UnixStream::pair().unwrap();
+            let sink = MarkerSink::Fd(child.into());
+            if let Some(value) = completion {
+                sink.send(value).unwrap();
+            }
+            drop(sink);
+            let mut bytes = Vec::new();
+            parent.read_to_end(&mut bytes).unwrap();
+            bytes
+        };
+        assert!(read(None).is_empty());
+        assert_eq!(read(Some(TestCompletion::Panicked(None))), [0, 0, 0, 1, b'1']);
+        for value in [TestCompletion::NormalReturn, TestCompletion::Panicked(Some(PanicPayload::new("nested: λ")))] {
+            let bytes = read(Some(value));
+            assert_eq!(TestCompletion::decode_frame(&bytes), Ok(value));
+        }
+    }
+}
+
 /// The run path's mode (docs/plan/design/run.md, piece 5): the parent, `blaze run`, set
 /// `BLAZE_LAUNCH_FD=3` (its socket pair's end), `BLAZE_LAUNCH_STORE` (the folder of code records)
 /// and `BLAZE_LAUNCH_ENTRY` (`<unit|c-main|hosted|comptime>:<symbol>`), and for a hosted entry
@@ -531,7 +799,7 @@ fn run_mode(
     shared: blaze_own::SharedAlloc<'static>,
 ) -> ! {
     use blaze_launch::{grants, telemetry};
-    use blaze_launch_rt::run_mode::{self, Dlsym, End, EntryForm, Folder, Handed, LauncherOwn, ObservedBind, STOPPED, Start};
+    use blaze_launch_rt::run_mode::{self, EntryForm, Folder, Handed, LauncherOwn, ObservedBind, Start};
     use blaze_sys::posix::net::{SOCK_STREAM, SOL_SOCKET, SO_TYPE, getsockopt_int};
     use std::os::fd::FromRawFd;
 
@@ -609,22 +877,18 @@ fn run_mode(
         ),
         (Some(path), EntryForm::Unit | EntryForm::CMain | EntryForm::Hosted) => Some(path),
     };
-    // Optional unwind marker path (`BLAZE_LAUNCH_UNWOUND_FILE`, set only by `blaze test` for
-    // harnessed tests): runs the entry with `End::Return` so an uncaught Rust panic unwinding
-    // out of the test entry writes the marker and exits 101 instead of aborting with SIGABRT,
-    // keeping genuine SIGABRTs (C `abort()`, double-panic, allocator abort) distinct.
-    enum UnwoundSink {
-        File(PathBuf),
-        Fd(OwnedFd),
-    }
-    let unwound_sink = match (take("BLAZE_LAUNCH_UNWOUND_FILE"), start.form) {
-        (None, EntryForm::Unit | EntryForm::CMain | EntryForm::Hosted | EntryForm::Comptime) => None,
+    let marker = match (take("BLAZE_LAUNCH_UNWOUND_FILE"), start.form) {
+        (None, EntryForm::Unit | EntryForm::CMain | EntryForm::Hosted | EntryForm::Comptime) => MarkerMode::Disabled,
         (Some(_), EntryForm::Comptime | EntryForm::Hosted) => stop(
             CANNOT_RUN,
             "BLAZE_LAUNCH_UNWOUND_FILE is set for a non-test entry",
         ),
         (Some(raw), EntryForm::Unit | EntryForm::CMain) => {
-            if let Some(fd_str) = raw.to_str().and_then(|s| s.strip_prefix("fd:")) {
+            let (target, mode) = marker_target(&raw);
+            if target.is_empty() {
+                stop(CANNOT_RUN, "BLAZE_LAUNCH_UNWOUND_FILE target is empty");
+            }
+            let sink = if let Some(fd_str) = target.to_str().and_then(|s| s.strip_prefix("fd:")) {
                 let fd: i32 = match fd_str.parse() {
                     Ok(n) if n > 3 => n,
                     Ok(_) | Err(_) => stop(CANNOT_RUN, "BLAZE_LAUNCH_UNWOUND_FILE fd target is invalid"),
@@ -638,10 +902,16 @@ fn run_mode(
                     stop(CANNOT_RUN, &format!("BLAZE_LAUNCH_UNWOUND_FILE fd {fd} could not be marked close-on-exec: {why}"));
                 }
                 // SAFETY: `fd` was inherited from `blaze test` exclusively for this launcher.
-                Some(UnwoundSink::Fd(unsafe { OwnedFd::from_raw_fd(fd) }))
+                MarkerSink::Fd(unsafe { OwnedFd::from_raw_fd(fd) })
             } else {
-                Some(UnwoundSink::File(PathBuf::from(raw)))
+                MarkerSink::open_file(Path::new(target)).unwrap_or_else(|why| {
+                    stop(CANNOT_RUN, &format!("could not open test marker {target:?}: {why}"))
+                })
+            };
+            if MARKER.set(sink).is_err() {
+                stop(CANNOT_RUN, "test marker already installed");
             }
+            mode
         }
     };
     #[cfg(not(target_os = "linux"))]
@@ -854,13 +1124,11 @@ fn run_mode(
     };
     let store = store.into_vec();
     let folder = Folder::new(&store);
-    // An ordinary run always goes through `LauncherOwn<Dlsym>` (so `pthread_create` registers
-    // every user thread with the sampler/epoch table and `_Unwind_RaiseException` restores
-    // span_exit frames). When `BLAZE_LAUNCH_TELEMETRY` is set, `ObservedBind` layers zero-touch
-    // alloc/IO/mutex telemetry on top; otherwise plain `LauncherOwn<Dlsym>` pays zero overhead.
+    // LauncherOwn retains its thread, unwind and bin-remap intercepts with or without telemetry.
     let ordinary = |socket, handed| {
         let boot_image = boot_image.map(|(path, digest)| (open_boot_image(path), digest));
-        let end = if unwound_sink.is_some() { End::ExitOrReturnUnwound } else { End::Exit };
+        let bind = LauncherOwn::with_bin_remap(TestBind(marker), remap_bins);
+        let end = marker.end();
         let ran = if telemetry_on {
             run_mode::run(
                 socket,
@@ -869,7 +1137,7 @@ fn run_mode(
                 native,
                 boot_image,
                 handed,
-                ObservedBind::new(LauncherOwn::with_bin_remap(Dlsym, remap_bins)),
+                ObservedBind::new(bind),
                 end,
                 shared,
             )
@@ -881,57 +1149,21 @@ fn run_mode(
                 native,
                 boot_image,
                 handed,
-                LauncherOwn::with_bin_remap(Dlsym, remap_bins),
+                bind,
                 end,
                 shared,
             )
         };
         match ran {
-            Ok(status) => stop(STOPPED, &format!("the run returned status {status} where it ends the process")),
+            Ok(status) => stop_now(STOPPED, &format!("unexpected return of status {status} from C exit mode")),
             Err(run_mode::RunModeError::Unwound) => {
-                if let Some(sink) = unwound_sink.as_ref() {
-                    // The marker is how the parent learns the entry unwound: a marker not written
-                    // ends the run with blaze's own status and says where, never a bare 101.
-                    match sink {
-                        UnwoundSink::File(path) => {
-                            if let Err(why) = std::fs::write(path, b"1") {
-                                stop_now(STOPPED, &format!(
-                                    "the program's entry unwound, and the unwind marker {} could not be written: {why}",
-                                    path.display(),
-                                ));
-                            }
-                        }
-                        UnwoundSink::Fd(fd) => {
-                            use std::os::fd::AsRawFd;
-                            // One 5-byte length-prefixed sentinel frame on the open launcher-owned
-                            // unwind socket, before exiting 101.
-                            let frame: [u8; 5] = [0, 0, 0, 1, b'1'];
-                            let mut rest = frame.as_slice();
-                            while !rest.is_empty() {
-                                match retry_intr(|| write(Fd::new(fd.as_raw_fd()), rest)) {
-                                    Ok(0) => stop_now(STOPPED, &format!(
-                                        "unwind marker write on descriptor {} made no progress ({} bytes left)",
-                                        fd.as_raw_fd(), rest.len(),
-                                    )),
-                                    Ok(n) => rest = &rest[n..],
-                                    Err(why) => stop_now(STOPPED, &format!(
-                                        "unwind marker write on descriptor {} failed: {why}",
-                                        fd.as_raw_fd(),
-                                    )),
-                                }
-                            }
-                        }
-                    }
-                    // Flush stdio buffers and exit directly with `_exit(101)` so dyld TLS
-                    // destructors cannot attempt JIT stub resolution after the control thread
-                    // stopped.
-                    // SAFETY: flushes every C stdio stream; it takes no memory of ours.
-                    unsafe {
-                        blaze_sys::posix::io::fflush(core::ptr::null_mut());
-                    }
-                    exit_now(101);
+                if marker == MarkerMode::Disabled {
+                    stop_now(STOPPED, "an uncaught panic unwound out of the program's entry");
                 }
-                stop(STOPPED, "an uncaught panic unwound out of the program's entry")
+                let payload = PANIC_MESSAGE.get().map(|text| PanicPayload::new(text));
+                commit_marker(TestCompletion::Panicked(payload));
+                // Only the unwind path has already stopped the control thread.
+                finish_now(101)
             }
             Err(why) => why.to_string(),
         }

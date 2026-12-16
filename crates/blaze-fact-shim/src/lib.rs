@@ -14,6 +14,8 @@
 #![blaze::host_glue]
 #![forbid(unsafe_code)]
 
+mod print_cfg;
+
 #[cfg(unix)]
 use core::time::Duration;
 #[cfg(unix)]
@@ -612,6 +614,9 @@ pub fn shim_main(heap: &Heap) -> i32 {
                     }
                 }
             }
+            // The parent only knows its installed targets and restricts print flags.
+            // Always use the script's pinned cfg projection, even with a live checker.
+            Ok(Ask::Print { what: "cfg", target }) => print_cfg::answer(&folder, &args, target, alloc),
             Ok(Ask::Print { .. }) => match load_rpc_ready(&folder) {
                 Ok(Some(ready)) => rpc_ask_rustc_probe(&folder, &ready, &args, b"", alloc),
                 Ok(None) => fact_shim::ask(argv0, &args, pins.as_ref(), alloc),
