@@ -170,16 +170,12 @@ impl<'a> LexedStr<'a> {
             names.reserve(text.len() / 9);
             conv.res.names = Some(names);
         }
-        if let Ok(script) = crate::frontmatter::ScriptSource::parse(text) {
-            if let Some(shebang) = script.shebang_span() {
-                conv.push(SHEBANG, shebang.end - shebang.start);
-            }
-            if script.frontmatter().is_some() {
-                conv.push(FRONTMATTER, script.content_span().start - conv.offset);
-            }
-        } else if let Some(shebang_len) = rustc_lexer::strip_shebang(text) {
-            // Leave error reporting to `rustc_lexer`
-            conv.push(SHEBANG, shebang_len);
+        let (shebang_end, content_start) = script_prefix(text);
+        if shebang_end != 0 {
+            conv.push(SHEBANG, shebang_end);
+        }
+        if content_start > shebang_end {
+            conv.push(FRONTMATTER, content_start - shebang_end);
         }
 
         if FAST {
@@ -328,6 +324,18 @@ impl<'a> LexedStr<'a> {
 
 fn source_len_fits(len: usize) -> bool {
     len <= u32::MAX as usize
+}
+
+/// The full lexer and the structural scan start Rust tokens at the same offset.
+/// On an invalid fence only the shebang is opaque, leaving the fence for recovery.
+pub(crate) fn script_prefix(text: &str) -> (usize, usize) {
+    match crate::frontmatter::ScriptSource::parse_prefix(text) {
+        Ok(script) => (script.shebang_span().map_or(0, |s| s.end), script.content_span().start),
+        Err(()) => {
+            let end = rustc_lexer::strip_shebang(text).unwrap_or(0);
+            (end, end)
+        }
+    }
 }
 
 /// Before 2021 only the identifier belongs to this token. Looking for a raw terminator
@@ -585,8 +593,8 @@ impl<'a> Converter<'a> {
                     POUND
                 }
 
-                rustc_lexer::TokenKind::Literal { kind, .. } => {
-                    self.extend_literal(token_text.len(), kind);
+                rustc_lexer::TokenKind::Literal { kind, suffix_start } => {
+                    self.extend_literal(token_text.len(), kind, &token_text[..*suffix_start as usize]);
                     return;
                 }
 
@@ -665,42 +673,61 @@ impl<'a> Converter<'a> {
         self.push(syntax_kind, token_text.len());
     }
 
-    /// A raw string's errors: an invalid opening, or a bare CR in it (its CR LFs are line
-    /// breaks, crate::line_break). The quotes and `#`s hold no CR, so the whole token is read.
-    fn raw_errors(&mut self, n_hashes: Option<u8>, len: usize) {
-        if n_hashes.is_none() {
+    /// The suffix may itself be Unicode, so validate only the delimited contents.
+    fn raw_errors(&mut self, n_hashes: Option<u8>, literal: &str, mode: Mode) {
+        let Some(hashes) = n_hashes else {
             self.error("Invalid raw string literal");
-        } else if self.bare_cr(len) {
-            self.error(err_to_msg(&EscapeError::BareCarriageReturnInRawString, Mode::RawStr));
+            return;
+        };
+        if mode == Mode::RawStr {
+            if self.bare_cr(literal.len()) {
+                self.error(err_to_msg(&EscapeError::BareCarriageReturnInRawString, mode));
+            }
+            return;
         }
+        let delimiter = 1 + usize::from(hashes);
+        let content = &literal[2 + delimiter..literal.len() - delimiter];
+        crate::unescape::check_for_errors(content, mode, |_, error| {
+            self.error(err_to_msg(&error, mode));
+        });
     }
 
-    fn extend_literal(&mut self, len: usize, kind: &rustc_lexer::LiteralKind) {
-        let source: &'a str = self.res.text;
+    fn extend_literal(&mut self, len: usize, kind: &rustc_lexer::LiteralKind, literal: &str) {
         let no_end_quote = |this: &mut Self, c: char, kind: &str| {
             // alloc: the error path (an unterminated literal).
             this.error(format!("Missing trailing `{c}` symbol to terminate the {kind} literal"));
         };
 
         let syntax_kind = match *kind {
-            rustc_lexer::LiteralKind::Int { empty_int, base: _ } => {
-                if empty_int {
-                    self.error("Missing digits after the integer base prefix");
-                }
+            rustc_lexer::LiteralKind::Int { empty_int: true, .. } => {
+                self.error("Missing digits after the integer base prefix");
                 INT_NUMBER
             }
-            rustc_lexer::LiteralKind::Float { empty_exponent, base: _ } => {
-                if empty_exponent {
-                    self.error("Missing digits after the exponent symbol");
-                }
+            rustc_lexer::LiteralKind::Float { empty_exponent: true, .. } => {
+                self.error("Missing digits after the exponent symbol");
                 FLOAT_NUMBER
+            }
+            rustc_lexer::LiteralKind::Int { .. } | rustc_lexer::LiteralKind::Float { .. } => {
+                // Tokenization accepts decimal digits even in binary and octal literals.
+                // Use the cooker's radix and float diagnostics, excluding the suffix.
+                let source = self.res.text;
+                let rest = &source[self.offset..];
+                if let Err(error) = crate::cook::cook_lexer_literal(
+                    rest, len as u32, literal.len() as u32, *kind, |error| self.error(error.message),
+                ) {
+                    self.error(error.message);
+                }
+                if matches!(kind, rustc_lexer::LiteralKind::Int { .. }) {
+                    INT_NUMBER
+                } else {
+                    FLOAT_NUMBER
+                }
             }
             rustc_lexer::LiteralKind::Char { terminated } => {
                 if !terminated {
                     no_end_quote(self, '\'', "character");
                 } else {
-                    let text = &source[self.offset + 1..][..len - 1];
-                    let text = &text[..text.rfind('\'').unwrap()];
+                    let text = &literal[1..literal.len() - 1];
                     if let Err(e) = unescape_char(text) {
                         self.error(err_to_msg(&e, Mode::Char));
                     }
@@ -711,8 +738,7 @@ impl<'a> Converter<'a> {
                 if !terminated {
                     no_end_quote(self, '\'', "byte");
                 } else {
-                    let text = &source[self.offset + 2..][..len - 2];
-                    let text = &text[..text.rfind('\'').unwrap()];
+                    let text = &literal[2..literal.len() - 1];
                     if let Err(e) = unescape_byte(text) {
                         self.error(err_to_msg(&e, Mode::Byte));
                     }
@@ -723,8 +749,7 @@ impl<'a> Converter<'a> {
                 if !terminated {
                     no_end_quote(self, '"', "string");
                 } else {
-                    let text = &source[self.offset + 1..][..len - 1];
-                    let text = &text[..text.rfind('"').unwrap()];
+                    let text = &literal[1..literal.len() - 1];
                     unescape_str(text, |_, res| {
                         if let Err(e) = res {
                             self.error(err_to_msg(&e, Mode::Str));
@@ -737,8 +762,7 @@ impl<'a> Converter<'a> {
                 if !terminated {
                     no_end_quote(self, '"', "byte string");
                 } else {
-                    let text = &source[self.offset + 2..][..len - 2];
-                    let text = &text[..text.rfind('"').unwrap()];
+                    let text = &literal[2..literal.len() - 1];
                     unescape_byte_str(text, |_, res| {
                         if let Err(e) = res {
                             self.error(err_to_msg(&e, Mode::ByteStr));
@@ -751,8 +775,7 @@ impl<'a> Converter<'a> {
                 if !terminated {
                     no_end_quote(self, '"', "C string")
                 } else {
-                    let text = &source[self.offset + 2..][..len - 2];
-                    let text = &text[..text.rfind('"').unwrap()];
+                    let text = &literal[2..literal.len() - 1];
                     unescape_c_str(text, |_, res| {
                         if let Err(e) = res {
                             self.error(err_to_msg(&e, Mode::CStr));
@@ -762,15 +785,15 @@ impl<'a> Converter<'a> {
                 C_STRING
             }
             rustc_lexer::LiteralKind::RawStr { n_hashes } => {
-                self.raw_errors(n_hashes, len);
+                self.raw_errors(n_hashes, literal, Mode::RawStr);
                 STRING
             }
             rustc_lexer::LiteralKind::RawByteStr { n_hashes } => {
-                self.raw_errors(n_hashes, len);
+                self.raw_errors(n_hashes, literal, Mode::RawByteStr);
                 BYTE_STRING
             }
             rustc_lexer::LiteralKind::RawCStr { n_hashes } => {
-                self.raw_errors(n_hashes, len);
+                self.raw_errors(n_hashes, literal, Mode::RawCStr);
                 C_STRING
             }
         };
@@ -841,6 +864,45 @@ fn err_to_msg(error: &EscapeError, mode: Mode) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raw_and_numeric_errors_survive_fast_and_outline_lexing() {
+        for (literal, kind, message) in [
+            ("br#\"é\"#u8", BYTE_STRING, "non-ASCII character in raw byte string literal"),
+            ("cr##\"a\0b\"##", C_STRING, "null character in C string literal"),
+            ("0b10_2u8", INT_NUMBER, "invalid digit for a base 2 literal"),
+            ("0o78usize", INT_NUMBER, "invalid digit for a base 8 literal"),
+            ("0x1.0f32", FLOAT_NUMBER, "hexadecimal float literal is not supported"),
+            ("0o7e1", FLOAT_NUMBER, "octal float literal is not supported"),
+            ("0b1.0", FLOAT_NUMBER, "binary float literal is not supported"),
+        ] {
+            let edition = Edition::CURRENT;
+            assert_eq!(
+                LexedStr::single_token(edition, literal),
+                Some((kind, Some(message.to_owned()))),
+            );
+            let source = format!("fn a() {{ {literal}; }} fn b() {{}}");
+            for lexed in [LexedStr::new(edition, &source), LexedStr::new_outline(edition, &source)] {
+                let (index, error) = lexed.errors().next().expect("invalid literal");
+                assert_eq!(error, message, "{source}");
+                assert_eq!(lexed.text(index), literal);
+                assert_eq!(lexed.kind(index), kind);
+            }
+        }
+    }
+
+    #[test]
+    fn suffixes_and_line_continuation_warnings_do_not_invalidate_literals() {
+        for literal in [
+            "br#\"a\"#名", "cr\"é\"名", "0b1_0u8", "0o7u32", "0x1e1usize",
+            "\"a\\\n\nb\"", "b\"a\\\r\n\r\nb\"", "c\"a\\\n\u{a0}b\"",
+        ] {
+            let lexed = LexedStr::new(Edition::CURRENT, literal);
+            assert_eq!(lexed.len(), 1, "{literal}");
+            assert_eq!(lexed.error(0), None, "{literal}");
+            assert_eq!(LexedStr::single_token(Edition::CURRENT, literal), Some((lexed.kind(0), None)));
+        }
+    }
 
     #[test]
     fn interpolated_comments_and_raw_strings_end_before_the_next_item() {

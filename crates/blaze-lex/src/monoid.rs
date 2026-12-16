@@ -444,7 +444,7 @@ pub fn scan_brackets_checked(cpu: Cpu, text: &str) -> CheckedBracketScan {
 mod tests {
     use super::*;
     use crate::classify::{Structure, select_at};
-    use crate::{SkipError, SkipOptions, skip_body, skip_body_with};
+    use crate::{SkipError, skip_body};
     use rustc_lexer::FrontmatterAllowed as ReferenceFrontmatter;
 
     #[test]
@@ -675,8 +675,8 @@ mod tests {
         let fast_chunks = actual.fast_chunks;
         actual.fast_chunks = 0;
         assert_eq!(actual, expected, "{text:?}");
-        let options = SkipOptions { c_strings: true, ..SkipOptions::RUST_2015 };
-        assert_eq!(skip_body_with(Cpu::SCALAR, text, options), skip, "{text:?}");
+        // The token oracle keeps guarded prefixes, C strings and raw lifetimes whole.
+        assert_eq!(skip_body(Cpu::SCALAR, text), skip, "{text:?}");
         fast_chunks
     }
 

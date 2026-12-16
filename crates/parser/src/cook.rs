@@ -172,7 +172,9 @@ fn cook_quoted<'s>(
     // An error keeps the quotes in the symbol, as rustc's does.
     match kind {
         LitKind::Err => (kind, &rest[..end as usize]),
-        _ => (kind, content),
+        LitKind::Byte | LitKind::Char | LitKind::Integer | LitKind::Float | LitKind::Str
+        | LitKind::StrRaw(_) | LitKind::ByteStr | LitKind::ByteStrRaw(_) | LitKind::CStr
+        | LitKind::CStrRaw(_) => (kind, content),
     }
 }
 
@@ -247,7 +249,8 @@ pub fn escape_message(
         EscapeError::MoreThanOneChar => ("character literal may only contain one codepoint", None),
         EscapeError::EscapeOnlyChar => match mode {
             Mode::Byte => ("byte constant must be escaped: ", Some(last_char())),
-            _ => ("character constant must be escaped: ", Some(last_char())),
+            Mode::Char | Mode::Str | Mode::RawStr | Mode::ByteStr | Mode::RawByteStr
+            | Mode::CStr | Mode::RawCStr => ("character constant must be escaped: ", Some(last_char())),
         },
         EscapeError::BareCarriageReturn => match mode.in_double_quotes() {
             true => ("bare CR not allowed in string, use `\\r` instead", None),
@@ -256,7 +259,8 @@ pub fn escape_message(
         EscapeError::BareCarriageReturnInRawString => ("bare CR not allowed in raw string", None),
         EscapeError::InvalidEscape => match mode {
             Mode::Byte | Mode::ByteStr => ("unknown byte escape: ", Some(last_char())),
-            _ => ("unknown character escape: ", Some(last_char())),
+            Mode::Char | Mode::Str | Mode::RawStr | Mode::RawByteStr | Mode::CStr
+            | Mode::RawCStr => ("unknown character escape: ", Some(last_char())),
         },
         EscapeError::TooShortHexEscape => ("numeric character escape is too short", None),
         EscapeError::InvalidCharInHexEscape => {
@@ -269,7 +273,9 @@ pub fn escape_message(
             Mode::Byte => ("non-ASCII character in byte literal", None),
             Mode::ByteStr => ("non-ASCII character in byte string literal", None),
             Mode::RawByteStr => ("non-ASCII character in raw byte string literal", None),
-            _ => panic!("non-is_byte literal paired with NonAsciiCharInByte"),
+            Mode::Char | Mode::Str | Mode::RawStr | Mode::CStr | Mode::RawCStr => {
+                panic!("non-is_byte literal paired with NonAsciiCharInByte")
+            }
         },
         EscapeError::OutOfRangeHexEscape => ("out of range hex escape", None),
         EscapeError::LeadingUnderscoreUnicodeEscape => {

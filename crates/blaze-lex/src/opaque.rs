@@ -111,8 +111,11 @@ pub(crate) fn scan(text: &str, regex: bool, mut token_len: impl FnMut(&str) -> u
                     frames[top] = if depth == 1 { Frame::Text } else { Frame::Expression(depth - 1) };
                     at += 1;
                 }
-                // Leave the following quote to start its own string.
-                b'#' => at += 1,
+                // Match outer token recovery. The parser splits k#ident even
+                // when it diagnoses the forced keyword. Only before 2024
+                // (the regex gate) does it also split a guarded prefix.
+                b'k' if bytes.get(at + 1) == Some(&b'#') => at += 1,
+                b'#' if !regex => at += 1,
                 b'f' if bytes.get(at + 1) == Some(&b'"') => {
                     if top + 1 == MAX_STRINGS {
                         return incomplete(Error::DepthLimit);
@@ -145,6 +148,26 @@ pub(crate) fn scan(text: &str, regex: bool, mut token_len: impl FnMut(&str) -> u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expression_prefixes_follow_outer_token_recovery() {
+        let token_len = |rest: &str| {
+            let mut cursor = rustc_lexer::Cursor::new(rest, rustc_lexer::FrontmatterAllowed::No);
+            cursor.advance_token();
+            rest.len() - cursor.as_str().len()
+        };
+        let forced = r##"f"{k#re#"x"}"#}""##;
+        let guarded = r##"f"{#"}"}""##;
+        for (text, regex, end) in [
+            (forced, true, forced.len()),
+            (guarded, false, guarded.len()),
+            (guarded, true, guarded.len() - 2),
+        ] {
+            let literal = scan(text, regex, token_len).unwrap();
+            assert_eq!(literal.error, None);
+            assert_eq!(literal.len, end);
+        }
+    }
 
     #[test]
     fn interpolation_rejects_invalid_cursor_progress() {

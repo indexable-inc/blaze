@@ -1,0 +1,18 @@
+{
+  "crate": "rustc_lexer",
+  "status": "clean",
+  "wave": 3,
+  "last_pr": 3952,
+  "fixed": [],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Vendored pinned-nightly upstream rustc_lexer (#![no_std] sans-IO with minimal blaze-unicode and zero-alloc frontmatter markers) kept verbatim as the ground-truth lexer for parser and proc_macro TokenStream::from_str."
+  },
+  "conclusions": [
+    "Audited in Wave-2 (#3927 H32) and Wave-3 cross-crate tuple (#3952 H93): zero concrete P0/P1 defects or cross-crate tokenization divergences found against blaze-lex and parser within representable u32 token lengths.",
+    "Token kinds, literal kinds, raw delimiter counting, guarded strings, c-strings, raw lifetimes, nested block comments, doc comments, frontmatter fences, and Unicode XID/whitespace rules align 100% across rustc_lexer, blaze-lex, and parser (#3952).",
+    "Downstream follow-ups noted during tuple audit (outside H93 scope): crates/blaze-cli/src/print.rs (FileTokens::item_range + edition slot table), crates/blaze-zir/src/{split,chunk_split}.rs (edition-aware skip_body_with), and crates/blaze-zir/src/body/fmt.rs (nested f-string/raw-regex interpolation scanning)."
+  ]
+}

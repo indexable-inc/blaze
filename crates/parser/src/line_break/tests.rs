@@ -96,49 +96,49 @@ fn value(text: &str, start: usize, token: &str, kind: SyntaxKind, map: &[usize],
         return out;
     };
     use rustc_lexer::LiteralKind as L;
-    match lit.kind {
-        rustc_lexer::TokenKind::Literal { kind: lk, suffix_start } => {
-            let quoted = &token[..suffix_start as usize];
-            let hashes = |n: Option<u8>| usize::from(n.unwrap_or(0));
-            let (open, close) = match lk {
-                L::Str { .. } | L::Char { .. } => (1, 1),
-                L::ByteStr { .. } | L::CStr { .. } | L::Byte { .. } => (2, 1),
-                L::RawStr { n_hashes } => (2 + hashes(n_hashes), 1 + hashes(n_hashes)),
-                L::RawByteStr { n_hashes } | L::RawCStr { n_hashes } => {
-                    (3 + hashes(n_hashes), 1 + hashes(n_hashes))
-                }
-                L::Int { .. } | L::Float { .. } => return out,
-            };
-            let Some(inside) = quoted.get(open..quoted.len().saturating_sub(close)) else { return out };
-            let mut push = |r: core::ops::Range<usize>, v: Result<String, EscapeError>| {
-                out.push(format!("{:?} {v:?}", at(r, open)));
-            };
-            match lk {
-                L::Str { .. } => {
-                    let line_break = match rule {
-                        Rule::Clean | Rule::BlockDocRaw => line_break_len,
-                        Rule::ContinuationLfOnly => lf_only,
-                    };
-                    unescape_str_breaking(inside, line_break, |r, v| push(r, v.map(String::from)));
-                }
-                L::ByteStr { .. } => unescape_byte_str(inside, |r, v| push(r, v.map(|b| format!("{b}")))),
-                L::CStr { .. } => unescape_c_str(inside, |r, v| push(r, v.map(|u| format!("{u:?}")))),
-                L::RawStr { .. } => check_raw_str(inside, |r, v| push(r, v.map(String::from))),
-                L::RawByteStr { .. } => check_raw_byte_str(inside, |r, v| push(r, v.map(|b| format!("{b}")))),
-                L::RawCStr { .. } => check_raw_c_str(inside, |r, v| push(r, v.map(|c| format!("{c:?}")))),
-                L::Char { .. } => push(0..inside.len(), unescape_char(inside).map(String::from)),
-                L::Byte { .. } => push(0..inside.len(), unescape_byte(inside).map(|b| format!("{b}"))),
-                L::Int { .. } | L::Float { .. } => {}
+    if let rustc_lexer::TokenKind::Literal { kind: lk, suffix_start } = lit.kind {
+        let quoted = &token[..suffix_start as usize];
+        let hashes = |n: Option<u8>| usize::from(n.unwrap_or(0));
+        let (open, close) = match lk {
+            L::Str { .. } | L::Char { .. } => (1, 1),
+            L::ByteStr { .. } | L::CStr { .. } | L::Byte { .. } => (2, 1),
+            L::RawStr { n_hashes } => (2 + hashes(n_hashes), 1 + hashes(n_hashes)),
+            L::RawByteStr { n_hashes } | L::RawCStr { n_hashes } => {
+                (3 + hashes(n_hashes), 1 + hashes(n_hashes))
+            }
+            L::Int { .. } | L::Float { .. } => return out,
+        };
+        let Some(inside) = quoted.get(open..quoted.len().saturating_sub(close)) else { return out };
+        let mut push = |r: core::ops::Range<usize>, v: Result<String, EscapeError>| {
+            out.push(format!("{:?} {v:?}", at(r, open)));
+        };
+        match lk {
+            L::Str { .. } => {
+                let line_break = match rule {
+                    Rule::Clean | Rule::BlockDocRaw => line_break_len,
+                    Rule::ContinuationLfOnly => lf_only,
+                };
+                unescape_str_breaking(inside, line_break, |r, v| push(r, v.map(String::from)));
+            }
+            L::ByteStr { .. } => unescape_byte_str(inside, |r, v| push(r, v.map(|b| format!("{b}")))),
+            L::CStr { .. } => unescape_c_str(inside, |r, v| push(r, v.map(|u| format!("{u:?}")))),
+            L::RawStr { .. } => check_raw_str(inside, |r, v| push(r, v.map(String::from))),
+            L::RawByteStr { .. } => check_raw_byte_str(inside, |r, v| push(r, v.map(|b| format!("{b}")))),
+            L::RawCStr { .. } => check_raw_c_str(inside, |r, v| push(r, v.map(|c| format!("{c:?}")))),
+            L::Char { .. } => push(0..inside.len(), unescape_char(inside).map(String::from)),
+            L::Byte { .. } => push(0..inside.len(), unescape_byte(inside).map(|b| format!("{b}"))),
+            L::Int { .. } | L::Float { .. } => {}
+        }
+    } else if matches!(kind, SyntaxKind::INNER_DOC_COMMENT | SyntaxKind::OUTER_DOC_COMMENT) {
+        let followed_by_lf = text.as_bytes().get(start + token.len()) == Some(&b'\n');
+        match rule {
+            Rule::BlockDocRaw if token.starts_with("/*") => {
+                out.push(token[3..token.len() - 2].to_owned());
+            }
+            Rule::Clean | Rule::ContinuationLfOnly | Rule::BlockDocRaw => {
+                out.push(doc_comment_value(token, followed_by_lf).expect("a doc comment").collect());
             }
         }
-        _ if kind == SyntaxKind::INNER_DOC_COMMENT || kind == SyntaxKind::OUTER_DOC_COMMENT => {
-            let followed_by_lf = text.as_bytes().get(start + token.len()) == Some(&b'\n');
-            match rule {
-                Rule::BlockDocRaw if token.starts_with("/*") => out.push(token[3..token.len() - 2].to_owned()),
-                _ => out.push(doc_comment_value(token, followed_by_lf).expect("a doc comment").collect()),
-            }
-        }
-        _ => {}
     }
     out
 }

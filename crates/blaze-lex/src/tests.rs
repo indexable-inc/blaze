@@ -38,6 +38,16 @@ fn cpus() -> Vec<Cpu> {
     widest().and_narrower().collect()
 }
 
+#[test]
+fn cpu_paths_include_each_narrower_path_once() {
+    assert!(Cpu::SCALAR.and_narrower().eq([Cpu::SCALAR]));
+    assert!(Cpu::BASELINE.and_narrower().eq([Cpu::BASELINE, Cpu::SCALAR]));
+    let cpu = widest();
+    if cpu != Cpu::BASELINE {
+        assert!(cpu.and_narrower().eq([cpu, Cpu::BASELINE, Cpu::SCALAR]));
+    }
+}
+
 // ---- The reference lexer, in this crate's types.
 
 fn doc(style: rustc_lexer::DocStyle) -> DocStyle {
@@ -171,8 +181,10 @@ fn counted(text: &str) -> Result<usize, SkipError> {
             continue;
         }
         let token = rustc_lexer::Cursor::new(rest, rustc_lexer::FrontmatterAllowed::No).advance_token();
-        if token.kind == rustc_lexer::TokenKind::GuardedStrPrefix {
+        if matches!(token.kind, rustc_lexer::TokenKind::GuardedStrPrefix | rustc_lexer::TokenKind::ForcedKeywordIdent) {
             at += 1;
+        } else if token.kind == rustc_lexer::TokenKind::RawLifetime {
+            at += 2;
         } else {
             if token.kind == rustc_lexer::TokenKind::OpenBrace {
                 depth += 1;
@@ -277,23 +289,38 @@ fn broke(e: Broke) -> String {
 
 /// The `{` offsets of every fn body in `text`: the first `{` or `;` token after each `fn`.
 fn fn_bodies(text: &str) -> Vec<usize> {
+    use rustc_lexer::TokenKind as R;
+
     let mut bodies = Vec::new();
     let mut at = 0usize;
     let mut after_fn = false;
     for token in rustc_lexer::tokenize(text, rustc_lexer::FrontmatterAllowed::No) {
         let len = token.len.widen_to::<usize>();
         match token.kind {
-            rustc_lexer::TokenKind::Ident if &text[at..at + len] == "fn" => after_fn = true,
-            rustc_lexer::TokenKind::OpenBrace if after_fn => {
+            R::Ident if &text[at..at + len] == "fn" => after_fn = true,
+            R::OpenBrace if after_fn => {
                 bodies.push(at);
                 after_fn = false;
             }
-            rustc_lexer::TokenKind::Semi => after_fn = false,
-            _ => {}
+            R::Semi => after_fn = false,
+            R::Ident | R::OpenBrace | R::LineComment { .. } | R::BlockComment { .. }
+            | R::Whitespace | R::Frontmatter { .. } | R::InvalidIdent | R::RawIdent
+            | R::ForcedKeywordIdent | R::UnknownPrefix | R::UnknownPrefixLifetime
+            | R::RawLifetime | R::GuardedStrPrefix | R::Literal { .. } | R::Lifetime { .. }
+            | R::Comma | R::Dot | R::OpenParen | R::CloseParen | R::CloseBrace | R::OpenBracket
+            | R::CloseBracket | R::At | R::Pound | R::Tilde | R::Question | R::Colon | R::Dollar
+            | R::Eq | R::Bang | R::Lt | R::Gt | R::Minus | R::And | R::Or | R::Plus | R::Star
+            | R::Slash | R::Caret | R::Percent | R::Unknown | R::Eof => {}
         }
         at += len;
     }
     bodies
+}
+
+#[test]
+fn body_fixtures_ignore_raw_names_declarations_and_quoted_braces() {
+    let text = r#"r#fn {} fn f(); {} fn g(#[doc = "{"] x: u8 /* { */) {}"#;
+    assert_eq!(fn_bodies(text), vec![text.rfind('{').unwrap()]);
 }
 
 /// The refinement: every lexer, skipper, UTF-8 validator, and byte classifier SIMD/scalar path agrees with `rustc_lexer::tokenize`, `core::str::from_utf8`, and the scalar predicates across all boundaries.

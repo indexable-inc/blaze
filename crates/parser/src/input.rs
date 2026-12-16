@@ -80,14 +80,19 @@ fn extensions_of(word: u32) -> Extensions {
     }
 }
 
-/// Validates every word's kind fields and ORs all words in one pass so extension marks and kind
-/// validity never scan the token buffer twice.
+/// Validate the fields of every word while collecting extension marks in one pass.
 #[inline]
 #[blaze::max_complexity(O(N))]
-fn validate_and_or(words: &[u32]) -> (bool, u32) {
-    words
-        .iter()
-        .fold((true, 0u32), |(valid, all), &word| (valid & has_valid_kinds(word), all | word))
+fn validate_and_or(words: &[u32]) -> u32 {
+    let (kinds, editions, all) = words.iter().fold(
+        (true, true, 0u32),
+        |(kinds, editions, all), &word| {
+            (kinds & has_valid_kinds(word), editions & has_valid_edition(word), all | word)
+        },
+    );
+    assert!(kinds, "a parser word holds a kind that is no SyntaxKind");
+    assert!(editions, "a parser word holds an invalid edition");
+    all
 }
 
 /// The word of a token of `kind` and `contextual_kind` in `edition`, neither joint nor a
@@ -128,7 +133,7 @@ pub const fn token_word(word: u32) -> Result<u32, WordRefused> {
     if !has_valid_kinds(word) {
         return Err(WordRefused::Kind);
     }
-    if (word >> EDITION_SHIFT) & EDITION_MASK > Edition::LATEST as u32 {
+    if !has_valid_edition(word) {
         return Err(WordRefused::Edition);
     }
     if (word >> EXTENSIONS_SHIFT) & EXTENSIONS_MASK != 0 {
@@ -139,6 +144,11 @@ pub const fn token_word(word: u32) -> Result<u32, WordRefused> {
 
 /// The word of the `EOF` tokens past the end.
 const EOF_WORD: u32 = word(SyntaxKind::EOF, SyntaxKind::EOF, Edition::LATEST);
+
+#[inline]
+const fn has_valid_edition(word: u32) -> bool {
+    ((word >> EDITION_SHIFT) & EDITION_MASK) <= Edition::LATEST as u32
+}
 
 /// Whether both kind fields of `word` are a `SyntaxKind`.
 #[inline]
@@ -191,11 +201,10 @@ impl Input {
 
     /// Appends tokens by their words, as a [`Tokens`] holds them: a token tree's view that ends
     /// before its tree does, so is not followed by the pad. Panics when a word has a kind field
-    /// that is no `SyntaxKind`, as [`Tokens::new`] does.
+    /// that is no `SyntaxKind` or an invalid edition, as [`Tokens::new`] does.
     #[inline]
     pub fn extend_from_words(&mut self, words: &[u32]) {
-        let (valid, all) = validate_and_or(words);
-        assert!(valid, "a parser word holds a kind that is no SyntaxKind");
+        let all = validate_and_or(words);
         self.marked = self.marked.with(extensions_of(all));
         let len = self.len();
         self.words.truncate(len);
@@ -340,7 +349,7 @@ impl<'t> Tokens<'t> {
 
     /// The tokens of `words`, which end in [`Tokens::PAD`] words [`Tokens::EOF_WORD`] that are
     /// no token. Panics when they don't, or when a word has a kind field that is no
-    /// `SyntaxKind`: one pass over the words, a compare of each, at memory bandwidth.
+    /// `SyntaxKind` or an invalid edition. Checks all fields in one pass.
     #[inline]
     pub fn new(words: &'t [u32], fragments: bool) -> Tokens<'t> {
         let tokens = words.len().checked_sub(PAD).expect("the parser's words end in 4 EOF words");
@@ -349,8 +358,7 @@ impl<'t> Tokens<'t> {
             "the parser's words end in 4 EOF words"
         );
         // The 4 pad words above are already verified equal to `EOF_WORD` (valid kinds, 0 extensions).
-        let (valid, all) = validate_and_or(&words[..tokens]);
-        assert!(valid, "a parser word holds a kind that is no SyntaxKind");
+        let all = validate_and_or(&words[..tokens]);
         let (extensions, marked) = (Extensions::NONE, extensions_of(all));
         let verification = VerificationEnabled::Disabled;
         Tokens { words, fragments, first_fragment: true, extensions, marked, verification }
@@ -671,6 +679,25 @@ mod tests {
         let mut words = vec![KIND_MASK];
         words.extend([EOF_WORD; PAD]);
         Tokens::new(&words, false);
+    }
+
+    #[test]
+    #[should_panic(expected = "a parser word holds an invalid edition")]
+    fn borrowed_words_refuse_invalid_editions() {
+        let mut words = [EOF_WORD; PAD + 1];
+        words[0] = word(SyntaxKind::IDENT, SyntaxKind::IDENT, Edition::Edition2015)
+            | ((Edition::LATEST as u32 + 1) << EDITION_SHIFT);
+        assert_eq!(token_word(words[0]), Err(WordRefused::Edition));
+        Tokens::new(&words, false);
+    }
+
+    #[test]
+    #[should_panic(expected = "a parser word holds an invalid edition")]
+    fn copied_words_refuse_invalid_editions() {
+        let invalid = word(SyntaxKind::IDENT, SyntaxKind::IDENT, Edition::CURRENT)
+            | (EDITION_MASK << EDITION_SHIFT);
+        assert_eq!(token_word(invalid), Err(WordRefused::Edition));
+        Input::with_capacity(0).extend_from_words(&[invalid]);
     }
 
     #[test]

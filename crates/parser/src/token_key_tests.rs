@@ -144,6 +144,17 @@ fn crate_sources() -> Vec<String> {
     out
 }
 
+#[test]
+fn recovery_does_not_share_a_key_with_valid_tokens() {
+    for edition in Edition::iter() {
+        let key = |text: &str| token_digest(text, edition).expect("short item");
+        assert_eq!(key("foo\"x\"") != key("foo \"x\""), edition.at_least_2021());
+        assert_eq!(key("'foo#x") != key("'foo #x"), edition.at_least_2021());
+        assert_ne!(key("a /*"), key("a"));
+        assert_eq!(key("a /* */"), key("a"));
+    }
+}
+
 /// The spec's table of twelve edits, each moving the token digest or not as the table says.
 #[test]
 fn the_twelve_edits_move_as_the_table_says() {
@@ -321,6 +332,22 @@ fn item_ranges_require_two_file_token_boundaries() {
     assert_eq!(keyword.to_bytes_in(item, &text[2..10]), keyword.to_bytes(&text[2..10], EDITION));
     assert_eq!(item.keys, &[(8, 2)]);
     assert!(file.item_range(8..8).expect("empty range").keys.is_empty());
+}
+
+#[test]
+fn places_refuse_partial_characters_in_both_directions() {
+    let text = "fn café";
+    for (lo, hi) in [(0, 4), (4, 4), (4, 5)] {
+        let place = TokenPlace { first: 1, last: 1, inside: Some((lo, hi)) };
+        let range = 3 + lo as usize..3 + hi as usize;
+        let error = PlaceError::NotCharBoundary { token: 1, at: 4 };
+        assert_eq!(TokenPlace::from_bytes(text, EDITION, range), Err(error));
+        assert_eq!(place.to_bytes(text, EDITION), Err(error));
+    }
+    for range in [6..6, 6..8, 8..8] {
+        let place = TokenPlace::from_bytes(text, EDITION, range.clone()).expect("whole characters");
+        assert_eq!(place.to_bytes(text, EDITION), Ok(range));
+    }
 }
 
 #[test]

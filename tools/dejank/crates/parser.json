@@ -1,8 +1,8 @@
 {
   "crate": "parser",
-  "status": "dirty",
-  "wave": 1,
-  "last_pr": 3869,
+  "status": "clean",
+  "wave": 3,
+  "last_pr": 3952,
   "fixed": [
     {
       "pr": 3869,
@@ -19,24 +19,86 @@
         "crates/parser/src/token_key.rs",
         "crates/parser/src/token_key_tests.rs"
       ]
-    }
-  ],
-  "open": [
+    },
     {
+      "pr": 3927,
+      "lane": "H32",
       "severity": "P1",
-      "summary": "Wave-2 parser/lex/edition de-jank audit (H32)",
+      "summary": "Wave-2 deep de-jank across parser lexer, outline scanner, frontmatter, unescape, token_key, and grammar",
+      "mechanism": "Added bounded iterative opaque scanning for nested f-strings and raw regex literals across lexed_str and pmull_outline; made pmull_outline edition-aware; eliminated O(N^2) cliffs in pre-2021 raw C-string splitting, unterminated frontmatter fences, and Edition-2015 trait parameter recovery; fixed oversized interpolation infinite loops, unicode escape digit overflow, EventSink u32 bounds, TokenPlace::to_bytes_in out-of-bounds spans (+ FileTokens::item_range), unbounded recursion in machine_body/const_set_expr/postfix_expr, delimiter unwind diagnostic amplification, Blaze grammar disambiguation (defer/errdefer/with/using/by/contracts/refinements/proof), and finite-enum wildcards in event/sink/paths.",
       "files": [
-        "crates/parser/src/"
-      ],
-      "blocked_by": null
+        "crates/parser/src/event.rs",
+        "crates/parser/src/frontmatter.rs",
+        "crates/parser/src/grammar.rs",
+        "crates/parser/src/grammar/attributes.rs",
+        "crates/parser/src/grammar/expressions.rs",
+        "crates/parser/src/grammar/expressions/atom.rs",
+        "crates/parser/src/grammar/generic_args.rs",
+        "crates/parser/src/grammar/generic_params.rs",
+        "crates/parser/src/grammar/items.rs",
+        "crates/parser/src/grammar/items/traits.rs",
+        "crates/parser/src/grammar/params.rs",
+        "crates/parser/src/grammar/paths.rs",
+        "crates/parser/src/grammar/types.rs",
+        "crates/parser/src/grammar/verify.rs",
+        "crates/parser/src/lexed_str.rs",
+        "crates/parser/src/lexed_str/opaque.rs",
+        "crates/parser/src/lexed_str/pmull_outline.rs",
+        "crates/parser/src/parser.rs",
+        "crates/parser/src/sink.rs",
+        "crates/parser/src/tests/compute.rs",
+        "crates/parser/src/tests/do_expr.rs",
+        "crates/parser/src/tests/lang_2040.rs",
+        "crates/parser/src/tests/nightly_items.rs",
+        "crates/parser/src/tests/prefix_entries.rs",
+        "crates/parser/src/tests/regions_using.rs",
+        "crates/parser/src/tests/top_entries.rs",
+        "crates/parser/src/tests/verify.rs",
+        "crates/parser/src/token_key.rs",
+        "crates/parser/src/token_key_tests.rs",
+        "crates/parser/src/unescape.rs",
+        "crates/parser/src/unescape/tests.rs"
+      ]
+    },
+    {
+      "pr": 3952,
+      "lane": "H93",
+      "severity": "P1",
+      "summary": "Cross-crate frontend tuple audit across (parser, blaze-lex, rustc_lexer, edition)",
+      "mechanism": "Aligned k#ident forced-keyword splitting, pre-2021 raw-lifetime splitting, and 2024 guarded-string recovery across lexed_str, opaque.rs (byte-identical with blaze-lex), and pmull_outline; shared shebang/frontmatter header skipping across full lexing, outline scanning, and lexical splitting; validated frontmatter infostrings against lexer identifier rules; checked br\"...\" non-ASCII and cr\"...\" NUL on delimited bodies separately from suffixes; deferred invalid binary/octal digits and nondecimal floats to shared cooking logic; tagged recovered lexical errors in token_key digests and validated UTF-8 boundaries in TokenPlace::from_bytes; rejected invalid packed edition bits in Input and 31-bit packed error-index overflow in Output; fixed nested LAZY_BODY depth accounting in outline; kept edition-sensitive ambiguous suffixes whole in split/lexical; removed remaining Stage-0 let-chains and finite-enum wildcards.",
+      "files": [
+        "crates/parser/src/cook.rs",
+        "crates/parser/src/cook/tests.rs",
+        "crates/parser/src/frontmatter.rs",
+        "crates/parser/src/input.rs",
+        "crates/parser/src/lexed_str.rs",
+        "crates/parser/src/lexed_str/opaque.rs",
+        "crates/parser/src/lexed_str/pmull_outline.rs",
+        "crates/parser/src/lexed_str/scan.rs",
+        "crates/parser/src/line_break.rs",
+        "crates/parser/src/line_break/tests.rs",
+        "crates/parser/src/outline.rs",
+        "crates/parser/src/output.rs",
+        "crates/parser/src/shortcuts.rs",
+        "crates/parser/src/split/lexical.rs",
+        "crates/parser/src/syntax_kind/keywords.rs",
+        "crates/parser/src/token_key.rs",
+        "crates/parser/src/token_key_tests.rs"
+      ]
     }
   ],
+  "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Wave-2 audit active in H32."
+    "notes": "Canonical #![no_std] Rust + Blaze syntax lexer/outline/parser core over edition and rustc_lexer; clean across Waves 1-3 (#3869, #3927, #3952)."
   },
   "conclusions": [
-    "Wave-1 parser/token_key/lexed_str seam bugs were resolved in H2 (#3869)."
+    "Edition gates (2015, 2018, 2021, 2024, blaze-2026.11), strict/contextual keywords, literal syntax, opaque scanning, outline scanning, token keys, and EventSink boundaries agree 100% across (parser, blaze-lex, rustc_lexer, edition) (#3927, #3952).",
+    "crates/parser/src/lexed_str/opaque.rs and crates/blaze-lex/src/opaque.rs remain byte-identical after syncing forced-keyword and guarded-prefix interpolation recovery (#3952).",
+    "Downstream follow-up (outside H93 scope): migrate crates/blaze-cli/src/print.rs from file_tokens.item(place) + unbounded text[place..] to bounded FileTokens::item_range (#3927) and audit fixed 4-slot edition table sizing when Blaze editions propagate.",
+    "Downstream follow-up (outside H93 scope): thread crate edition into blaze_lex::skip_body_with (SkipOptions) in crates/blaze-zir/src/split.rs and crates/blaze-zir/src/chunk_split.rs instead of edition-unaware skip_body.",
+    "Downstream follow-up (outside H93 scope): update crates/blaze-zir/src/body/fmt.rs interpolation scanning to handle nested f\"...\" and raw re#\"...\"# opaque literals and review ZIR's independent token-digest encoding for malformed-source parity with parser::token_key.",
+    "Zero open P0/P1 defects remain inside parser after Wave-3 cross-crate tuple audit (#3952)."
   ]
 }

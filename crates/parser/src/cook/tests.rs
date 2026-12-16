@@ -13,10 +13,8 @@ use super::*;
 /// The first token of `src` if it is a literal: its kind, length and suffix start.
 fn literal(src: &str) -> Option<(LiteralKind, u32, u32)> {
     let token = Cursor::new(src, FrontmatterAllowed::No).advance_token();
-    match token.kind {
-        TokenKind::Literal { kind, suffix_start } => Some((kind, token.len, suffix_start)),
-        _ => None,
-    }
+    let TokenKind::Literal { kind, suffix_start } = token.kind else { return None };
+    Some((kind, token.len, suffix_start))
 }
 
 fn cook(src: &str) -> Option<(Result<(LitKind, String), CookError>, Vec<CookError>)> {
@@ -180,7 +178,9 @@ mod macro_eval {
         });
         match kind {
             LitKind::Err => (kind, src[..end as usize].to_owned()),
-            _ => (kind, lit_content.to_owned()),
+            LitKind::Byte | LitKind::Char | LitKind::Integer | LitKind::Float | LitKind::Str
+            | LitKind::StrRaw(_) | LitKind::ByteStr | LitKind::ByteStrRaw(_) | LitKind::CStr
+            | LitKind::CStrRaw(_) => (kind, lit_content.to_owned()),
         }
     }
 }
@@ -205,7 +205,7 @@ fn fmt_reference(src: &str, end: u32, kind: LiteralKind) -> (LitKind, String, bo
             LitKind::StrRaw(_) => Mode::RawStr,
             LitKind::ByteStrRaw(_) => Mode::RawByteStr,
             LitKind::CStrRaw(_) => Mode::RawCStr,
-            _ => unreachable!(),
+            LitKind::Integer | LitKind::Float | LitKind::Err => unreachable!(),
         };
         let mut bad = false;
         check_for_errors(content, mode, |_, err| bad |= err.is_fatal());

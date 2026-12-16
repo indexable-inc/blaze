@@ -237,10 +237,24 @@ impl Output {
         self.event.push(n_input_tokens);
     }
 
+    /// The low bit distinguishes error indices from other events.
+    fn error_word(index: usize) -> Option<u32> {
+        if index > (u32::MAX >> Self::ERROR_SHIFT) as usize {
+            return None;
+        }
+        Some((index as u32) << Self::ERROR_SHIFT)
+    }
+
     pub(crate) fn error(&mut self, error: Message) {
-        let idx = self.error.len();
+        let e = Self::error_word(self.error.len()).expect("parser error index exceeds packed output");
         self.error.push(error);
-        let e = (idx as u32) << Self::ERROR_SHIFT;
         self.event.push(e);
     }
+}
+
+#[test]
+fn error_indices_cannot_wrap_to_an_earlier_message() {
+    let last = (u32::MAX >> Output::ERROR_SHIFT) as usize;
+    assert_eq!(Output::error_word(last), Some(!Output::EVENT_MASK));
+    assert_eq!(Output::error_word(last + 1), None);
 }
