@@ -909,6 +909,48 @@ fn const_rhs_int(view: &View<'_>, rhs_inst: u32) -> Option<(u128, u32)> {
     }
 }
 
+/// The whole observable result of a direct call. The constant index belongs to the callee.
+pub(crate) enum EmptyReturn {
+    Void,
+    Constant(usize),
+}
+
+/// Recognize only verified entry parameters, an optional literal and a return of that
+/// literal. Even an unused byval argument implies a memory copy at the call boundary.
+pub(crate) fn empty_return(view: View<'_>) -> Option<EmptyReturn> {
+    use crate::func::{Conv, FnAttrs, ParamKind, SigId};
+
+    if view.blocks() != 1
+        || view.head.attrs & (FnAttrs::NAKED | FnAttrs::NORETURN | FnAttrs::GPU_CONVERGENT) != 0
+    {
+        return None;
+    }
+    let sig = view.sig(SigId(view.head.sig));
+    let first = sig.params.len();
+    if sig.bits != 0
+        || !matches!(
+            Conv::from_byte(sig.conv),
+            Some(Conv::C | Conv::SysV64 | Conv::Win64 | Conv::Aapcs | Conv::PreserveMost)
+        )
+        || sig.rets.len() > 1
+        || view.len() != first + sig.rets.len() + 1
+        || view.op(view.len() - 1) != Op::Return
+        || sig.params.iter().chain(sig.rets).any(|p| p.kind != ParamKind::Value.to_byte())
+    {
+        return None;
+    }
+    let ret = view.data[view.len() - 1] as usize;
+    if sig.rets.is_empty() {
+        return (view.extra[ret] == 0).then_some(EmptyReturn::Void);
+    }
+    let literal = matches!(
+        view.op(first),
+        Op::Iconst | Op::IconstWide | Op::Fconst | Op::FconstWide | Op::Vconst | Op::Null
+    );
+    (literal && view.extra[ret] == 1 && view.extra[ret + 1] as usize == first)
+        .then_some(EmptyReturn::Constant(first))
+}
+
 /// Whether `inst` is a verified `#[blaze::pure]` direct `Op::Call` (`Flags::PURE`) with no `sret`
 /// output parameter: total, non-trapping, zero side effects, and safe to drop when unused.
 fn is_pure_removable_call(view: &View<'_>, inst: usize) -> bool {

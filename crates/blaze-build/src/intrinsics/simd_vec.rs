@@ -1,10 +1,10 @@
-//! The `simd_*` intrinsics built as LIR vector operations: one operation each
+//! The `simd_*` intrinsics built as LIR vector operations
 //! (port27/tempo-run/INTRINSICS.md 3.2 and P6).
 //!
 //! A vector argument reaches [`build`] as an address ([`Arg::Place`], intrinsics/simd.rs); it
-//! is loaded whole as the LIR vector `<count x lane>`, the one operation the intrinsic names is
-//! applied, and a vector result is stored whole into a temporary the walk copies out
-//! ([`Out::At`]). The Optimized tier keeps the vector for LLVM; the Reference and Fast tiers
+//! is normally loaded as the LIR vector `<count x lane>`, and a vector result is stored into
+//! a temporary the walk copies out ([`Out::At`]). Wide shuffles can use 128-bit chunks with
+//! up to four source chunks per output. The Optimized tier keeps the vector for LLVM; the Reference and Fast tiers
 //! take the function after blaze-lir's legalize (`legalize/vector.rs`), which makes every one
 //! of these operations scalar, lane by lane.
 //!
@@ -161,7 +161,146 @@ fn shuffle_indices<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
     Ok(())
 }
 
-/// Builds `simd_*` call `c` of `op` as one LIR vector operation, its arguments already built.
+/// One native output chunk. Its mask indexes the concatenation of the distinct
+/// source chunks, in order of first use. Duplicate the first source for a unary shuffle.
+#[derive(Clone, Copy, Default)]
+struct ShuffleChunk {
+    sources: [u32; 4],
+    count: usize,
+    lanes: usize,
+    mask: [u32; 16],
+}
+
+impl ShuffleChunk {
+    fn plan(indices: &[u32]) -> Option<Self> {
+        let lanes = indices.len() as u32;
+        let mut plan = Self { sources: [*indices.first()? / lanes; 4], lanes: indices.len(), ..Self::default() };
+        for (&index, dest) in indices.iter().zip(plan.mask.get_mut(..indices.len())?) {
+            let chunk = index / lanes;
+            let source = match plan.sources[..plan.count].iter().position(|&c| c == chunk) {
+                Some(i) => i,
+                None => {
+                    let i = plan.count;
+                    *plan.sources.get_mut(i)? = chunk;
+                    plan.count += 1;
+                    i
+                }
+            };
+            *dest = source as u32 * lanes + index % lanes;
+        }
+        Some(plan)
+    }
+
+    fn emit<V: Copy>(&self, [a, b, c, d]: [V; 4], mut shuffle: impl FnMut(V, V, &[u32]) -> V) -> V {
+        let lanes = self.lanes;
+        if self.count <= 2 {
+            return shuffle(a, b, &self.mask[..lanes]);
+        }
+        // Each destination consumes one packed lane, so neither pair can
+        // overflow. For three sources, C passes straight through to the root.
+        let mut packed = [[0; 16]; 2];
+        let mut used = [0usize; 2];
+        let mut root = [0; 16];
+        let width = lanes as u32;
+        for (&src, dst) in self.mask[..lanes].iter().zip(&mut root) {
+            let pair = (src / (2 * width)) as usize;
+            let local = src % (2 * width);
+            if pair == 1 && self.count == 3 {
+                *dst = width + local;
+            } else {
+                packed[pair][used[pair]] = local;
+                *dst = pair as u32 * width + used[pair] as u32;
+                used[pair] += 1;
+            }
+        }
+        let left = shuffle(a, b, &packed[0][..lanes]);
+        let right = if self.count == 3 { c } else { shuffle(c, d, &packed[1][..lanes]) };
+        shuffle(left, right, &root[..lanes])
+    }
+}
+
+/// Check all chunks before emitting any IR. The caller has already checked
+/// every index against the concatenated inputs, each at most four chunks.
+fn chunked_shuffle<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
+    s: &mut B<'_, '_, '_, '_, LA, S, A>,
+    l: &Lanes,
+    r: &Lanes,
+    x: Value,
+    y: Value,
+    mask: &[u32],
+) -> Option<Value> {
+    let (vt, in_chunks) = super::simd::native_vec128_chunks(l)?;
+    let (rt, out_chunks) = super::simd::native_vec128_chunks(r)?;
+    if vt != rt || (in_chunks == 1 && out_chunks == 1) {
+        return None;
+    }
+    let lanes = rt.lanes() as usize;
+    debug_assert_eq!(mask.len(), lanes * out_chunks as usize);
+    let mut plan = [ShuffleChunk::default(); 4];
+    let outputs = plan.get_mut(..out_chunks as usize)?;
+    for (chunk, indices) in outputs.iter_mut().zip(mask.chunks_exact(lanes)) {
+        *chunk = ShuffleChunk::plan(indices)?;
+    }
+    let out = super::simd::temp_vec(s, r);
+    let mut loaded = [None; 8];
+    for (oc, chunk) in outputs.iter().enumerate() {
+        let inputs = chunk.sources.map(|sc| {
+            *loaded[sc as usize].get_or_insert_with(|| {
+                let sc = u64::from(sc);
+                let (base, offset) = if sc < in_chunks { (x, sc) } else { (y, sc - in_chunks) };
+                super::simd::load_vec128_at(s, l, vt, base, super::simd::chunk_off(offset))
+            })
+        });
+        let v = chunk.emit(inputs, |a, b, sub| s.b.shuffle(rt, a, b, sub));
+        super::simd::store_vec128_at(s, r, v, out, super::simd::chunk_off(oc as u64));
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod shuffle_tests {
+    use super::ShuffleChunk;
+
+    // Label each input lane with its absolute index in xy. Interpret only
+    // binary native shuffles so a wide or scalar operation cannot pass.
+    fn check<const N: usize>(indices: [u32; N], expected: usize) {
+        let chunk = ShuffleChunk::plan(&indices).expect("native shuffle tree");
+        let inputs: [[u32; N]; 4] = chunk.sources.map(|s| core::array::from_fn(|i| s * N as u32 + i as u32));
+        let mut shuffles = 0;
+        let result = chunk.emit(inputs, |left, right, mask| {
+            shuffles += 1;
+            assert_eq!(mask.len(), N);
+            core::array::from_fn(|i| {
+                let j = mask[i] as usize;
+                if j < N { left[j] } else { right[j - N] }
+            })
+        });
+        assert_eq!(result, indices);
+        assert_eq!(shuffles, expected);
+    }
+
+    #[test]
+    fn three_sources_pass_the_last_chunk_through() {
+        check([31, 2, 17, 17], 2);
+        check([15, 1, 63, 12, 56, 3, 0, 57], 2);
+    }
+
+    #[test]
+    fn four_sources_pack_both_pairs() {
+        check([0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60], 3);
+        check([31, 0, 15, 20], 3);
+        check([63, 0, 30, 6, 34, 27, 60, 32], 3);
+    }
+
+    #[test]
+    fn one_level_and_overflow() {
+        check([1, 0], 1);
+        check([15, 0], 1);
+        assert!(ShuffleChunk::plan(&[0, 8, 16, 24, 32, 40, 48, 56]).is_none());
+    }
+}
+
+/// Builds `simd_*` call `c` of `op` as LIR vector operations, its arguments already built.
 /// The table's lane-by-lane rows (intrinsics/simd.rs) never reach here.
 pub(super) fn build<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
     s: &mut B<'_, '_, '_, '_, LA, S, A>,
@@ -387,92 +526,8 @@ pub(super) fn build<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
             let (x, y, idx) = (place(0)?, place(1)?, place(2)?);
             let mut mask = [0u32; MOST_LANES];
             shuffle_indices(s, idx, count, 2 * l.count as u32, &mut mask)?;
-            // Split 256-bit / 512-bit shuffles into native 128-bit `Op::Shuffle` chunks whenever
-            // each 16-byte output chunk reads from at most 2 distinct 16-byte source chunks
-            // (covering BLAKE3's `ByBytes` byte-rotations and `transpose` interleave shuffles).
-            if let (Some((vt, in_chunks)), Some((rt, out_chunks))) =
-                (super::simd::native_vec128_chunks(&l), super::simd::native_vec128_chunks(&r))
-                && (in_chunks > 1 || out_chunks > 1)
-                && vt == rt
-                && let (Ok(chunk_lanes_usize), Ok(out_chunks_usize), Ok(in_c)) =
-                    (usize::try_from(rt.lanes()), usize::try_from(out_chunks), u32::try_from(in_chunks))
-            {
-                let chunk_lanes = rt.lanes();
-                let mut plan: [(u32, u32, [u32; 16]); 4] = [(0, 0, [0; 16]); 4];
-                let mut can_chunk = out_chunks_usize <= 4 && chunk_lanes_usize <= 16;
-                if can_chunk {
-                    for oc in 0..out_chunks_usize {
-                        let mut c0: Option<u32> = None;
-                        let mut c1: Option<u32> = None;
-                        let mut sub = [0u32; 16];
-                        for k in 0..chunk_lanes_usize {
-                            let Some(&src_lane) = mask.get(oc * chunk_lanes_usize + k) else {
-                                can_chunk = false;
-                                break;
-                            };
-                            let sc = src_lane / chunk_lanes;
-                            let sl = src_lane % chunk_lanes;
-                            let mapped = if c0 == Some(sc) {
-                                sl
-                            } else if c0.is_none() {
-                                c0 = Some(sc);
-                                sl
-                            } else if c1 == Some(sc) {
-                                chunk_lanes + sl
-                            } else if c1.is_none() {
-                                c1 = Some(sc);
-                                chunk_lanes + sl
-                            } else {
-                                can_chunk = false;
-                                break;
-                            };
-                            if let Some(slot) = sub.get_mut(k) {
-                                *slot = mapped;
-                            }
-                        }
-                        if !can_chunk {
-                            break;
-                        }
-                        let a_chunk = c0.unwrap_or(0);
-                        let b_chunk = c1.unwrap_or(a_chunk);
-                        if let Some(slot) = plan.get_mut(oc) {
-                            *slot = (a_chunk, b_chunk, sub);
-                        }
-                    }
-                }
-                if can_chunk {
-                    let out = super::simd::temp_vec(s, &r);
-                    let mut loaded: [Option<Value>; 8] = [None; 8];
-                    let load_src_chunk = |s: &mut B<'_, '_, '_, '_, LA, S, A>,
-                                          loaded: &mut [Option<Value>; 8],
-                                          sc: u32|
-                     -> Value {
-                        let sc_ix = usize::try_from(sc).ok();
-                        if let Some(Some(v)) = sc_ix.and_then(|i| loaded.get(i).copied()) {
-                            return v;
-                        }
-                        let (base, off) = if sc < in_c {
-                            (x, super::simd::chunk_off(u64::from(sc)))
-                        } else {
-                            (y, super::simd::chunk_off(u64::from(sc - in_c)))
-                        };
-                        let v = super::simd::load_vec128_at(s, &l, vt, base, off);
-                        if let Some(slot) = sc_ix.and_then(|i| loaded.get_mut(i)) {
-                            *slot = Some(v);
-                        }
-                        v
-                    };
-                    for (oc, &(a_chunk, b_chunk, sub)) in plan.iter().take(out_chunks_usize).enumerate() {
-                        let va = load_src_chunk(s, &mut loaded, a_chunk);
-                        let vb = load_src_chunk(s, &mut loaded, b_chunk);
-                        if let Some(sub_slice) = sub.get(..chunk_lanes_usize) {
-                            let v = s.b.shuffle(rt, va, vb, sub_slice);
-                            let off = u64::try_from(oc).map_or(0, super::simd::chunk_off);
-                            super::simd::store_vec128_at(s, &r, v, out, off);
-                        }
-                    }
-                    return Ok(Out::At(out));
-                }
+            if let Some(out) = chunked_shuffle(s, &l, &r, x, y, &mask[..count]) {
+                return Ok(Out::At(out));
             }
             let (vt, rt) = (vector_ty(which, &l)?, vector_ty(which, &r)?);
             let a = load_vector(s, &l, vt, x);

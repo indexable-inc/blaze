@@ -29,7 +29,7 @@
 //!      `SlotAddr` hoisting/GVN (`blaze-lir/src/simplify/egraph.rs`): a slot becomes live at
 //!      `SlotLive` and at every non-address-arithmetic instruction that consumes a pointer
 //!      derived from `SlotAddr(slot)` (`PtrAdd`/`Freeze`/`PtrWithAddr` propagate provenance), and
-//!      becomes dead at `SlotDead(slot)` unless its pointer entered a block `Param` or `Select`.
+//!      becomes dead at `SlotDead(slot)` unless its pointer escaped or a join lost provenance.
 //!    - Slots in disjoint `if/else` or `match` arms never conflict even without `SlotDead`, and
 //!      sequential temporaries bounded by `SlotDead` share stack bytes.
 //!    - Greedy placement in deterministic `(Reverse(size), Reverse(align), slot_idx)` order.
@@ -672,40 +672,228 @@ using alloc: Alloc<'_> {
     rpo.into_vec()
 }
 
-/// Whether consuming a `SlotAddr`-derived value as the `value_operand_index`-th
-/// `Word::Value` operand of `op` can leak/escape the slot's address outside direct
-/// SSA provenance tracking (e.g. stored into memory, passed to a call/invoke/asm,
-/// converted to an integer or vector, selected, or forwarded across a CFG edge).
-///
-/// Sound by construction: only the closed set of pure non-escaping address-dereference
-/// and comparison positions return `false`; every other op conservatively escapes and
-/// pins the slot (`never_kill = true`) so `SlotDead` cannot recycle its stack bytes
-/// while a hidden or derived pointer may still alias them.
-#[inline]
-pub(crate) const fn slot_value_operand_escapes(op: Op, value_operand_index: usize) -> bool {
-    match op {
-        // Pure memory reads through address operand 0 only.
-        Op::Load | Op::AtomicLoad => value_operand_index != 0,
-        // `Store(val, addr, off)` / `AtomicStore(val, addr)`:
-        // operand 0 is the stored value (ESCAPES), operand 1 is the destination address.
-        Op::Store | Op::AtomicStore => value_operand_index != 1,
-        // `AtomicRmw(rmw, addr, val)` / `Cmpxchg(addr, expected, new)`:
-        // operand 0 is the address; stored/compared operand values escape.
-        Op::AtomicRmw | Op::Cmpxchg => value_operand_index != 0,
-        // Bulk memory ops dereference their address operands without leaking the pointer values.
-        Op::Memcpy | Op::Memmove | Op::Memset | Op::Memcmp => false,
-        // `MaskedLoad(addr, mask, passthru)` / `Gather(addrs, mask, passthru)`:
-        // operand 0 is address(es), operand 1 is mask, operand 2 (`passthru`) may escape.
-        Op::MaskedLoad | Op::Gather => value_operand_index != 0 && value_operand_index != 1,
-        // `MaskedStore(val, addr, mask)` / `Scatter(vals, addrs, mask)`:
-        // operand 0 is stored value(s) (ESCAPES), operands 1..=2 are address(es)/mask.
-        Op::MaskedStore | Op::Scatter => value_operand_index == 0,
-        // Pure comparisons/assumptions produce `i1` / void without leaking pointer provenance.
-        Op::Icmp | Op::Assume => false,
-        // Every other op (`Call*`, `Invoke*`, `TailCall*`, `TargetIntrinsic`, `Asm*`, `Select`,
-        // `Expose`, `PtrAddr`, `Bitcast`, `Splat`, `Insert`, `Shuffle`, `Swizzle`, terminators,
-        // and any future op) conservatively escapes the slot address.
-        _ => true,
+/// At most four distinct local origins. Once a foreign pointer or a fifth
+/// origin reaches a join, pin all current and future local contributors.
+#[derive(Clone, Copy)]
+enum SlotSet {
+    Local([u32; 4]),
+    Unknown,
+}
+
+impl SlotSet {
+    const EMPTY: Self = Self::Local([NONE; 4]);
+
+    fn each(self, mut visit: impl FnMut(u32)) {
+        if let Self::Local(slots) = self {
+            for slot in slots {
+                if slot == NONE {
+                    break;
+                }
+                visit(slot);
+            }
+        }
+    }
+
+    fn merge(&mut self, incoming: Self, pinned: &mut [bool]) -> bool {
+        let mut pin = |slot| {
+            if let Some(flag) = pinned.get_mut(idx(slot)) {
+                *flag = true;
+            }
+        };
+        let Self::Local(mut slots) = *self else {
+            incoming.each(pin);
+            return false;
+        };
+        if let Self::Local(src) = incoming {
+            let mut changed = false;
+            for slot in src {
+                if slot == NONE {
+                    break;
+                }
+                if slots.contains(&slot) {
+                    continue;
+                }
+                let Some(empty) = slots.iter_mut().find(|s| **s == NONE) else {
+                    self.each(&mut pin);
+                    incoming.each(pin);
+                    *self = Self::Unknown;
+                    return true;
+                };
+                *empty = slot;
+                changed = true;
+            }
+            *self = Self::Local(slots);
+            return changed;
+        }
+        self.each(pin);
+        *self = Self::Unknown;
+        true
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SlotEvent {
+    Marker(u32),
+    Use { value: u32, escapes: bool },
+}
+
+/// Resolve pointer copies after the last edge is known. Both LIR and the streaming
+/// sink can see a loop header (including its escaping uses) before the back edge.
+/// Only slot addresses, derived addresses and joins need a node.
+pub(crate) struct SlotFlow<'a> {
+    node: Vec<u32, Alloc<'a>>,
+    sets: Vec<SlotSet, Alloc<'a>>,
+    copies: Vec<(u32, u32), Alloc<'a>>,
+    edges: Vec<(u32, u32, u32), Alloc<'a>>,
+    events: Vec<(u32, SlotEvent), Alloc<'a>>,
+}
+
+impl<'a> SlotFlow<'a> {
+    pub(crate) fn new(alloc: Alloc<'a>) -> Self {
+        Self {
+            node: Vec::new_in(alloc),
+            sets: Vec::new_in(alloc),
+            copies: Vec::new_in(alloc),
+            edges: Vec::new_in(alloc),
+            events: Vec::new_in(alloc),
+        }
+    }
+
+    pub(crate) fn edge(&mut self, block: u32, source: u32, target: u32, param: u32) {
+        self.edges.push((source, target, param));
+        self.events.push((block, SlotEvent::Use { value: source, escapes: false }));
+    }
+
+    /// Record a pointer-producing instruction or an explicit lifetime marker.
+    /// Returns true when all its operands have been handled.
+    pub(crate) fn define(
+        &mut self, block: u32, value: u32, op: Op, ty: Ty, words: &[u32],
+    ) -> bool {
+        if matches!(op, Op::SlotLive | Op::SlotDead) {
+            let marker = (words[0] << 1) | u32::from(op == Op::SlotDead);
+            self.events.push((block, SlotEvent::Marker(marker)));
+            return true;
+        }
+        if !ty.is_ptr() {
+            return false;
+        }
+        let set = if op == Op::SlotAddr {
+            SlotSet::Local([words[0], NONE, NONE, NONE])
+        } else if op == Op::Param {
+            SlotSet::EMPTY
+        } else if op == Op::Select {
+            for &source in &words[1..3] {
+                self.copies.push((source, value));
+                self.events.push((block, SlotEvent::Use { value: source, escapes: false }));
+            }
+            SlotSet::EMPTY
+        } else if matches!(op, Op::PtrAdd | Op::Freeze | Op::PtrWithAddr | Op::AddrSpaceCast) {
+            self.copies.push((words[0], value));
+            SlotSet::EMPTY
+        } else {
+            return false;
+        };
+        if self.node.len() <= idx(value) {
+            self.node.resize(idx(value) + 1, NONE);
+        }
+        self.node[idx(value)] = u32_of(self.sets.len());
+        self.sets.push(set);
+        true
+    }
+
+    pub(crate) fn operand(
+        &mut self, block: u32, value: u32, op: Op, ordinal: usize, words: &[u32],
+        tables: &blaze_lir::LirTablesView<'_>,
+    ) {
+        // Only dereferences, comparisons and explicitly noncapturing arguments
+        // preserve a finite lifetime. Never infer this from a callee name.
+        let local = matches!(op, Op::Memcpy | Op::Memmove | Op::Memset | Op::Memcmp
+            | Op::Icmp | Op::Assume)
+            || (matches!(op, Op::Load | Op::AtomicLoad | Op::AtomicRmw | Op::Cmpxchg)
+                && ordinal == 0)
+            || (matches!(op, Op::Store | Op::AtomicStore | Op::MaskedStore | Op::Scatter)
+                && ordinal == 1)
+            || (matches!(op, Op::MaskedLoad | Op::Gather) && ordinal == 0)
+            || (matches!(op, Op::Call | Op::Invoke | Op::CallIndirect | Op::InvokeIndirect)
+                && ordinal.checked_sub(usize::from(matches!(op, Op::CallIndirect | Op::InvokeIndirect)))
+                    .and_then(|i| tables.sig(blaze_lir::func::SigId(words[1])).params.get(i))
+                    .and_then(|p| tables.facts(p))
+                    .is_some_and(|f| f.bits & blaze_lir::func::ParamFactsRec::CAPTURES_NONE != 0));
+        self.events.push((block, SlotEvent::Use { value, escapes: !local }));
+    }
+
+    pub(crate) fn resolve(
+        mut self,
+        first_param: impl Fn(u32) -> u32,
+        pinned: &mut [bool],
+        mut emit: impl FnMut(u32, u32),
+    ) {
+        let alloc = *self.sets.allocator();
+        let escape_sink = self.sets.len();
+        self.sets.push(SlotSet::Unknown);
+        for &(source, target, param) in self.edges.iter() {
+            let start = first_param(target);
+            let dst = if start != NONE && param != NONE { start.checked_add(param) } else { None };
+            self.copies.push((source, dst.unwrap_or(NONE)));
+        }
+        // Build outgoing adjacency lists. Unknown inputs include entry parameters,
+        // globals and loaded pointers. A block parameter with incoming edges starts
+        // at bottom so loop-carried copies can converge to a finite set.
+        let mut head = filled_output(self.sets.len(), NONE, alloc);
+        let mut incoming = filled_output(self.sets.len(), false, alloc);
+        for (i, copy) in self.copies.iter_mut().enumerate() {
+            let src = get_u32(&self.node, idx(copy.0));
+            let dst_raw = if copy.1 == NONE { NONE } else { get_u32(&self.node, idx(copy.1)) };
+            let dst = if dst_raw == NONE { escape_sink } else { idx(dst_raw) };
+            incoming[dst] = true;
+            if src == NONE {
+                self.sets[dst] = SlotSet::Unknown;
+            } else {
+                *copy = (head[idx(src)], u32_of(dst));
+                head[idx(src)] = u32_of(i);
+            }
+        }
+        let mut work = Vec::new_in(alloc);
+        for (i, set) in self.sets.iter_mut().enumerate() {
+            if let SlotSet::Local(slots) = set {
+                if slots[0] == NONE {
+                    if incoming[i] {
+                        continue;
+                    }
+                    *set = SlotSet::Unknown;
+                }
+            }
+            work.push(i);
+        }
+        // At most four insertions and one transition to Unknown per node.
+        while let Some(src) = work.pop() {
+            let set = self.sets[src];
+            let mut link = head[src];
+            while link != NONE {
+                let (next, dst) = self.copies[idx(link)];
+                if self.sets[idx(dst)].merge(set, pinned) {
+                    work.push(idx(dst));
+                }
+                link = next;
+            }
+        }
+        for &(block, event) in self.events.iter() {
+            match event {
+                SlotEvent::Marker(marker) => emit(block, marker),
+                SlotEvent::Use { value, escapes } => {
+                    if let Some(&set) = self.sets.get(idx(get_u32(&self.node, idx(value)))) {
+                        set.each(|slot| {
+                            emit(block, slot << 1);
+                            if escapes {
+                                if let Some(flag) = pinned.get_mut(idx(slot)) {
+                                    *flag = true;
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -718,7 +906,7 @@ pub(crate) const fn slot_value_operand_escapes(op: Op, value_operand_index: usiz
 /// Each entry in `events[event_start[b]..event_start[b + 1]]` encodes `(slot_idx << 1)` for a
 /// `Live` event or `(slot_idx << 1) | 1` for a `Dead` event. `never_kill[slot_idx]` disables
 /// `Dead` kills for slots whose address escaped outside direct SSA provenance tracking
-/// ([`slot_value_operand_escapes`]).
+/// ([`SlotFlow`]).
 #[expect(clippy::too_many_arguments, reason = "shared slot coloring core parameterized by slots, CFG, events, and layout bounds")]
 pub(crate) fn pack_slots_from_events<A: Allocator + Copy>(
     slots: &[blaze_lir::func::SlotRec],
@@ -1043,7 +1231,6 @@ pub(crate) fn pack_slots<A: Allocator + Copy>(
     let scratch = erased.handle();
     let slot_count = view.slots.len();
     let blocks = view.blocks();
-    let n = view.len();
 
     if slot_count <= 1 || blocks == 0 {
         return pack_slots_from_events(
@@ -1060,90 +1247,67 @@ pub(crate) fn pack_slots<A: Allocator + Copy>(
         );
     }
 
-    // 1. Compute RPO, then propagate single-slot pointer provenance
-    //    (`SlotAddr` -> `PtrAdd` / `Freeze` / `PtrWithAddr`) in RPO order.
     let rpo = with alloc = scratch { super::scratch_vec(block_rpo(view, output_alloc)) };
-    let mut val_slot = with alloc = scratch { filled(n, NONE) };
-
-    for &b_u32 in rpo.iter() {
-        let range = view.block(Block(b_u32));
-        for inst in range.start..range.end {
+    let mut flow = SlotFlow::new(scratch);
+    let tables = view.tables();
+    for b in 0..blocks {
+        let block = u32_of(b);
+        for inst in view.block(Block(block)) {
             let op = view.op(inst);
-            match op {
-                Op::SlotAddr => {
-                    if let Some(&s_raw) = view.data.get(inst) {
-                        if idx(s_raw) < slot_count {
-                            set_u32(&mut val_slot, inst, s_raw);
+            let words = match op.info().layout {
+                Layout::None => &[][..],
+                Layout::Data(_) => core::slice::from_ref(&view.data[inst]),
+                Layout::Extra(_) => &view.extra[idx(view.data[inst])..],
+            };
+            if flow.define(block, u32_of(inst), op, Ty(view.tys[inst]), words) {
+                continue;
+            }
+            let mut ordinal = 0;
+            let mut target = None;
+            walk_operands(view, inst, &mut |word| {
+                match word {
+                    Word::Block(to) => {
+                        if matches!(op, Op::Jump | Op::Br | Op::Switch) {
+                            target = Some(to);
+                            ordinal = 0;
                         }
                     }
-                }
-                Op::PtrAdd | Op::Freeze | Op::PtrWithAddr | Op::AddrSpaceCast => {
-                    let mut first_val = NONE;
-                    walk_operands(view, inst, &mut |w| {
-                        if first_val == NONE {
-                            if let Word::Value(v) = w {
-                                first_val = v;
+                    Word::Value(v) => {
+                        if view.ty(Value(v)).is_ptr() {
+                            if let Some(to) = target {
+                                flow.edge(block, v, to, u32_of(ordinal));
+                            } else {
+                                flow.operand(block, v, op, ordinal, words, &tables);
                             }
                         }
-                    });
-                    let fv = idx(first_val);
-                    if fv < n {
-                        let inherited = get_u32(&val_slot, fv);
-                        set_u32(&mut val_slot, inst, inherited);
+                        ordinal += 1;
                     }
+                    Word::Of(..) => {}
                 }
-                _ => {}
-            }
+            });
         }
     }
 
-    // 2. Collect per-block slot live/dead events in block index order.
     let mut never_kill = with alloc = scratch { filled(slot_count, false) };
     let mut event_start = with alloc = scratch {
         super::scratch_vec(cap::Vec::with_capacity(blocks + 1))
     };
     let mut events = with alloc = scratch { super::scratch_vec(cap::Vec::<u32>::new()) };
-
-    for b in 0..blocks {
-        with alloc = scratch { event_start.push(u32_of(events.len())); }
-        let range = view.block(Block(u32_of(b)));
-        for inst in range.start..range.end {
-            let op = view.op(inst);
-            match op {
-                Op::SlotLive | Op::SlotDead => {
-                    if let Some(&s_raw) = view.data.get(inst) {
-                        if idx(s_raw) < slot_count {
-                            let dead = u32::from(op == Op::SlotDead);
-                            with alloc = scratch { events.push((s_raw << 1) | dead); }
-                        }
-                    }
+    flow.resolve(
+        |b| view.block_starts[idx(b)],
+        &mut never_kill,
+        |block, event| {
+            with alloc = scratch {
+                while event_start.len() <= idx(block) {
+                    event_start.push(u32_of(events.len()));
                 }
-                Op::SlotAddr | Op::PtrAdd | Op::Freeze | Op::PtrWithAddr | Op::AddrSpaceCast => {}
-                _ => {
-                    let mut val_ord: usize = 0;
-                    walk_operands(view, inst, &mut |w| {
-                        if let Word::Value(v) = w {
-                            let escapes = slot_value_operand_escapes(op, val_ord);
-                            val_ord += 1;
-                            let vi = idx(v);
-                            if vi < n {
-                                let s_raw = get_u32(&val_slot, vi);
-                                if s_raw != NONE {
-                                    with alloc = scratch { events.push(s_raw << 1); }
-                                    if escapes {
-                                        if let Some(nk) = never_kill.get_mut(idx(s_raw)) {
-                                            *nk = true;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    });
-                }
+                events.push(event);
             }
-        }
+        },
+    );
+    while event_start.len() <= blocks {
+        with alloc = scratch { event_start.push(u32_of(events.len())); }
     }
-    with alloc = scratch { event_start.push(u32_of(events.len())); }
 
     pack_slots_from_events(
         view.slots,
@@ -1223,6 +1387,98 @@ mod slot_escape_tests {
         func::{BlockKind, Conv, RefKind, SlotKind},
     };
     use blaze_own::Alloc;
+
+    #[test]
+    fn selected_slots_reuse_only_with_bounded_provenance_and_nocapture() {
+        let alloc = blaze_own::testing::heap().alloc();
+        for (count, captures, foreign, reuse) in [
+            (2, false, false, true),
+            (4, false, false, true),
+            (5, false, false, false),
+            (2, true, false, false),
+            (2, false, true, false),
+        ] {
+            let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I1), Param::of(Ty::PTR)], &[]);
+            b.set_signature(sig);
+            let mut arg = Param::of(Ty::PTR);
+            if !captures {
+                arg.facts.bits = blaze_lir::func::ParamFactsRec::CAPTURES_NONE;
+            }
+            let callee_sig = b.sig(Conv::C, Variadic::No, &[arg], &[]);
+            let callee = b.reference(RefKind::Func, 0);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let cond = b.param(Ty::I1);
+            let external = b.param(Ty::PTR);
+            let first = b.slot(1024, 3, SlotKind::Named);
+            let mut slots = [first; 5];
+            b.slot_live(first);
+            let mut picked = b.slot_addr(first);
+            for slot in &mut slots[1..count] {
+                *slot = b.slot(1024, 3, SlotKind::Named);
+                b.slot_live(*slot);
+                let next = b.slot_addr(*slot);
+                picked = b.select(Flags::NONE, cond, picked, next);
+            }
+            if foreign {
+                picked = b.select(Flags::NONE, cond, picked, external);
+            }
+            b.call(Flags::NONE, callee, callee_sig, &[picked]);
+            for &slot in &slots[..count] {
+                b.slot_dead(slot);
+            }
+            let later = b.slot(1024, 3, SlotKind::Named);
+            b.slot_live(later);
+            b.slot_dead(later);
+            b.ret(&[]);
+            let func = b.finish_checked().unwrap();
+            let packed = pack_slots(func.view(), 0, crate::pass::FRAME_LIMIT, alloc).unwrap();
+            assert_eq!(packed.slot_at[..count].contains(&packed.slot_at[count]), reuse);
+            for i in 0..count {
+                assert!(!packed.slot_at[..i].contains(&packed.slot_at[i]));
+            }
+        }
+    }
+
+    #[test]
+    fn back_edge_origin_reaches_escaping_header_use() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I1)], &[]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        let header = b.create_block(BlockKind::Normal);
+        let exit = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let cond = b.param(Ty::I1);
+        let a = b.slot(1024, 3, SlotKind::Named);
+        let c = b.slot(1024, 3, SlotKind::Named);
+        let later = b.slot(1024, 3, SlotKind::Named);
+        let holder = b.slot(8, 3, SlotKind::Named);
+        b.slot_live(a);
+        b.slot_live(c);
+        b.slot_live(holder);
+        let pa = b.slot_addr(a);
+        let ph = b.slot_addr(holder);
+        b.jump((header, &[pa]));
+        b.begin(header);
+        let joined = b.param(Ty::PTR);
+        b.store(Flags::NONE, joined, ph, 0, MemAttrs::aligned(3));
+        let pc = b.slot_addr(c);
+        let next = b.select(Flags::NONE, cond, pc, joined);
+        b.br(Flags::NONE, cond, (header, &[next]), (exit, &[]));
+        b.begin(exit);
+        b.slot_dead(a);
+        b.slot_dead(c);
+        b.slot_live(later);
+        b.slot_dead(later);
+        b.slot_dead(holder);
+        b.ret(&[]);
+        let func = b.finish_checked().unwrap();
+        let packed = pack_slots(func.view(), 0, crate::pass::FRAME_LIMIT, alloc).unwrap();
+        assert!(!packed.slot_at[..2].contains(&packed.slot_at[2]));
+    }
 
     /// Regression test (Wave 26B): `pack_slots` must treat a `SlotAddr`-derived pointer
     /// consumed in any escaping position (`Store` value operand, `Call` argument, `Expose`)

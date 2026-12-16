@@ -12,7 +12,8 @@
 //! - the base of a `ptr_add` by an `iconst`, whose result is used only so in turn,
 //!
 //! every use is in a block reached from the entry, the accesses lie within the slot, and two
-//! accesses either name the same bytes with the same type (one field) or bytes apart. An
+//! accesses either name the same bytes with the same type (one field) or bytes apart after
+//! splitting private overlapping accesses at their byte boundaries. An
 //! escaping use keeps memory from its block forward. For independent scalar fields initialized
 //! on every exit from the remaining region, edge blocks materialize the reaching definitions.
 //! A field live into a block that only an unwind, return,
@@ -81,12 +82,20 @@ pub fn scalar_replace_planted<A: Allocator + Copy>(
         None => view,
     };
     let cfg = Cfg::of(&work_view, &alloc)?;
-    let mut found = find(&work_view, &cfg, &alloc)?;
+    let scanned = scan(work_view, &cfg, &alloc)?;
+    let split = split_accesses(&scanned, &cfg, alloc)?;
+    // Splitting leaves the block graph intact. Only the instruction indices change.
+    let scanned = match split.as_ref() {
+        Some(func) => scan(func.view(), &cfg, &alloc)?,
+        None => scanned,
+    };
+    let work_view = scanned.view;
+    let mut found = find(scanned, &cfg, &alloc)?;
     if found.kept.iter().all(|&k| k) {
         if cfg!(debug_assertions) {
             verify::verify_in(work_view, alloc).map_err(SimplifyError::Verify)?;
         }
-        return Ok(match promoted {
+        return Ok(match split.or(promoted) {
             Some(func) => func,
             None => view.to_func_in(alloc),
         });
@@ -96,7 +105,7 @@ pub fn scalar_replace_planted<A: Allocator + Copy>(
         if cfg!(debug_assertions) {
             verify::verify_in(work_view, alloc).map_err(SimplifyError::Verify)?;
         }
-        return Ok(match promoted {
+        return Ok(match split.or(promoted) {
             Some(func) => func,
             None => view.to_func_in(alloc),
         });
@@ -1325,17 +1334,7 @@ fn promote_slot_addr_phis_round<A: Allocator + Copy>(
     // Rewrite the function: drop promoted `ptr_phi` params and their `PtrAdd`/`Load` trees,
     // append the new scalar `Op::Param`s to each target block, and emit the corresponding
     // `Op::Load`s right before each incoming predecessor's terminator.
-    let mut func = view.to_func_in(alloc);
-    func.ops.clear();
-    func.flags.clear();
-    func.tys.clear();
-    func.data.clear();
-    func.extra.clear();
-    func.attrs.clear();
-    func.locs.clear();
-    func.block_starts.clear();
-    func.block_kinds.clear();
-    let mut out = Out { func, fixups: Vec::new_in(alloc) };
+    let mut out = Out::rewrite(view, alloc);
     let mut map = filled(n + plan_fields.len(), NONE, &alloc);
     let mut edge_loads = blaze_own::LinearGuard::new(
         with alloc = wave_alloc { blaze_own::cap::Vec::new() },
@@ -1414,33 +1413,7 @@ fn promote_slot_addr_phis_round<A: Allocator + Copy>(
         }
     }
 
-    let Out { mut func, fixups } = out;
-    for &(place, in_data, inst) in fixups.iter() {
-        let word_opt = match in_data {
-            true => func.data.get_mut(to_idx(place)),
-            false => func.extra.get_mut(to_idx(place)),
-        };
-        let Some(word) = word_opt else {
-            return Err(SimplifyError::Refused { inst: to_idx(inst), what: "fixup out of bounds" });
-        };
-        let mut id = *word;
-        if to_idx(id) < n {
-            let redir = at_none(&load_to_new_param, to_idx(id));
-            if redir != NONE {
-                id = redir;
-            }
-        }
-        let to = at_none(&map, to_idx(id));
-        if to == NONE {
-            return Err(SimplifyError::Refused { inst: to_idx(inst), what: "a use of a value the rewrite removed" });
-        }
-        *word = to;
-    }
-    if u32::try_from(func.ops.len()).is_err() || u32::try_from(func.extra.len()).is_err() {
-        return Err(SimplifyError::Refused { inst: 0, what: "an output past LIR's columns" });
-    }
-    verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
-    Ok(Some(func))
+    out.finish_rewrite(&map, &load_to_new_param).map(Some)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1528,6 +1501,7 @@ struct Walk<'v, A: Allocator> {
     ptrs: Vec<(u32, i128), A>,
     accesses: Vec<Access, A>,
     access_of: Vec<u32, A>,
+    block_acc: Vec<(u32, u32), A>,
 }
 
 impl<A: Allocator + Copy> Walk<'_, A> {
@@ -1776,17 +1750,14 @@ fn find_field_compat(
     None
 }
 
-/// The first walk: every reachable block in reverse postorder (a value's definition before
-/// its uses), then the unreachable ones; then the fields of the slots not kept.
 const MAX_COPY_PROP_ROUNDS: usize = 64;
 const MAX_PROP_FIELDS: usize = 16_384;
 
-fn find<A: Allocator + Copy>(view: &View<'_>, cfg: &Cfg<A>, alloc: &A) -> Result<Found<A>, SimplifyError> {
-    let wave_allocator = blaze_own::Erased::new(*alloc);
-    let wave_alloc = wave_allocator.handle();
+/// Walk reachable blocks in reverse postorder (definitions before uses), then unreachable ones.
+fn scan<'v, A: Allocator + Copy>(view: View<'v>, cfg: &Cfg<A>, alloc: &A) -> Result<Walk<'v, A>, SimplifyError> {
     let (n, blocks, slots) = (view.len(), view.blocks(), view.slots.len());
     let mut w = Walk {
-        view: *view,
+        view,
         block: NONE,
         escapes: Vec::new_in(*alloc),
         kept: filled(slots, false, alloc),
@@ -1794,22 +1765,213 @@ fn find<A: Allocator + Copy>(view: &View<'_>, cfg: &Cfg<A>, alloc: &A) -> Result
         ptrs: Vec::new_in(*alloc),
         accesses: Vec::new_in(*alloc),
         access_of: filled(n, NONE, alloc),
+        block_acc: filled(blocks, (0u32, 0u32), alloc),
     };
-    let mut block_acc = filled(blocks, (0u32, 0u32), alloc);
     for &b in cfg.inner.rpo.iter() {
         w.block = b;
         let start = w.accesses.len() as u32;
         for at in view.block(Block(b)) {
             w.inst(at, true)?;
         }
-        block_acc[b as usize] = (start, w.accesses.len() as u32);
+        w.block_acc[b as usize] = (start, w.accesses.len() as u32);
     }
     for b in (0..blocks as u32).filter(|&b| !cfg.reachable(b)) {
         for at in view.block(Block(b)) {
             w.inst(at, false)?;
         }
     }
-    let Walk { mut kept, mut accesses, access_of, escapes, ptr_at: mut ptr_slot, ptrs, .. } = w;
+    Ok(w)
+}
+
+/// Byte boundaries within a private slot. Cutting at *every* access endpoint makes the
+/// existing per-field definition stamps a cumulative byte mask: each store stamps exactly
+/// its pieces, each load uses only pieces still unstamped at that point. A later store
+/// cannot retract an earlier upward-exposed read. No partial store reads the other pieces.
+#[derive(Clone, Copy, Default)]
+struct Cuts {
+    boundaries: u128,
+    store_or_word: u128,
+    floats: u128,
+    skip: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Split {
+    Keep,
+    Integer(u8),
+    FloatPair,
+}
+
+fn split_accesses<A: Allocator + Copy>(
+    scan: &Walk<'_, A>,
+    cfg: &Cfg<A>,
+    alloc: A,
+) -> Result<Option<Func<A>>, SimplifyError> {
+    let view = scan.view;
+    let mut cuts = filled(view.slots.len(), Cuts::default(), &alloc);
+    for a in scan.accesses.iter() {
+        let s = to_idx(a.slot);
+        let layout = &mut cuts[s];
+        match a.kind {
+            Kind::Reset => continue,
+            Kind::Copy { src_slot, .. } => {
+                layout.skip = true;
+                cuts[to_idx(src_slot)].skip = true;
+                continue;
+            }
+            Kind::ZeroSet { .. } => {
+                layout.skip = true;
+                continue;
+            }
+            Kind::Load | Kind::Store { .. } => {}
+        }
+        let size = i128::from(view.slots[s].size);
+        let width = bytes(a.ty, view.head.ptr_bits);
+        if scan.kept[s] || size > 128 || a.offset < 0 || a.offset > size - width
+            || !matches!(a.ty, Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64 | Ty::F32)
+        {
+            layout.skip = true;
+            continue;
+        }
+        let start = 1u128 << a.offset;
+        let end = a.offset + width;
+        let edges = start | if end < size { 1u128 << end } else { 0 };
+        layout.boundaries |= edges;
+        if matches!(a.kind, Kind::Store { .. }) || a.ty == Ty::I64 {
+            layout.store_or_word |= edges;
+        }
+        if a.ty == Ty::F32 {
+            layout.floats |= start;
+        }
+    }
+    let interior = |a: &Access, mask: u128| {
+        let width = bytes(a.ty, view.head.ptr_bits);
+        ((mask >> a.offset) & ((1u128 << width) - 2)) as u8
+    };
+    if !scan.accesses.iter().any(|a| {
+        let layout = cuts[to_idx(a.slot)];
+        !layout.skip && a.ty != Ty::NONE && interior(a, layout.boundaries) != 0
+    }) {
+        return Ok(None);
+    }
+    let loops = cfg.inner.loops(alloc);
+    if loops.has_irreducible() {
+        return Ok(None);
+    }
+    // Do not expand just the cold half of a layout which a loop-wide access
+    // would still keep in memory. Narrow accesses in loops need no rewriting.
+    for &b in cfg.inner.rpo.iter() {
+        if loops.depth(b) == 0 {
+            continue;
+        }
+        let (start, end) = scan.block_acc[to_idx(b)];
+        for a in &scan.accesses[to_idx(start)..to_idx(end)] {
+            let layout = &mut cuts[to_idx(a.slot)];
+            if !layout.skip && a.ty != Ty::NONE && (a.ty == Ty::I64 || interior(a, layout.boundaries) != 0) {
+                layout.skip = true;
+            }
+        }
+    }
+    let n = view.len();
+    let mut plan = filled(n, Split::Keep, &alloc);
+    let mut uses = Vec::new_in(alloc);
+    let mut outside = Vec::new_in(alloc);
+    if cuts.iter().any(|c| !c.skip && c.floats != 0) {
+        uses = filled(n, 0u8, &alloc);
+        outside = filled(n, false, &alloc);
+        for b in 0..view.blocks() {
+            let cold = cfg.reachable(to_u32(b)) && loops.depth(to_u32(b)) == 0;
+            for at in view.block(Block(to_u32(b))) {
+                outside[at] = cold;
+                each_value(&view, at, |_, v| {
+                    let count = &mut uses[to_idx(v)];
+                    *count = count.saturating_add(1);
+                })?;
+            }
+        }
+    }
+    // An endpoint may be external memory. A known slot must be private, in bounds
+    // and free of bulk operations. The two loads remain at the original load site.
+    let endpoint = |at: usize| -> Option<(Option<u32>, bool)> {
+        let mut o = view.operands(at);
+        if view.op(at) == Op::Store {
+            o.value();
+        }
+        let ptr = o.value().0;
+        o.offset().checked_add(4)?;
+        let Some(a) = scan.accesses.get(to_idx(scan.access_of[at])) else {
+            return root(&view, ptr).is_none().then_some((None, false));
+        };
+        let layout = cuts[to_idx(a.slot)];
+        if layout.skip {
+            return None;
+        }
+        let floats = (layout.floats >> a.offset) & 0xff;
+        let pair = floats == 0x11;
+        if (floats != 0 && !pair) || interior(a, layout.boundaries) & !0x10 != 0 {
+            return None;
+        }
+        Some((Some(a.slot), pair))
+    };
+    for &b in cfg.inner.rpo.iter() {
+        if loops.depth(b) != 0 {
+            continue;
+        }
+        for at in view.block(Block(b)) {
+            if view.op(at) == Op::Store && !outside.is_empty() && !view.flags(at).contains(Flags::VOLATILE) {
+                let load = to_idx(view.operands(at).value().0);
+                if view.op(load) == Op::Load && Ty(view.tys[load]) == Ty::I64
+                    && outside[load] && uses[load] == 1 && !view.flags(load).contains(Flags::VOLATILE)
+                {
+                    if let (Some((src, src_pair)), Some((dst, dst_pair))) = (endpoint(load), endpoint(at)) {
+                        if src != dst && (src_pair || dst_pair) {
+                            plan[load] = Split::FloatPair;
+                            plan[at] = Split::FloatPair;
+                            continue;
+                        }
+                    }
+                }
+            }
+            let Some(a) = scan.accesses.get(to_idx(scan.access_of[at])) else { continue };
+            let layout = cuts[to_idx(a.slot)];
+            if layout.skip || layout.floats != 0 || plan[at] != Split::Keep {
+                continue;
+            }
+            let mask = interior(a, layout.boundaries);
+            if mask == 0 {
+                continue;
+            }
+            let mut o = view.operands(at);
+            if view.op(at) == Op::Store {
+                let value = o.value().0;
+                // An offset-four enum payload can have only narrower readers. Also
+                // split aligned words at crossing wide reads, but leave an isolated
+                // narrow projection of a variable aligned word alone.
+                let payload = a.ty == Ty::I64 && a.offset % 8 == 4;
+                if !payload && interior(a, layout.store_or_word) == 0 && constant(&view, value).is_none() {
+                    continue;
+                }
+            }
+            o.value();
+            let last = bytes(a.ty, view.head.ptr_bits) as i32 - 1;
+            if o.offset().checked_add(last).is_some() {
+                plan[at] = Split::Integer(mask);
+            }
+        }
+    }
+    if plan.iter().all(|&p| p == Split::Keep) {
+        return Ok(None);
+    }
+    emit_splits(&view, &plan, alloc).map(Some)
+}
+
+fn find<A: Allocator + Copy>(w: Walk<'_, A>, cfg: &Cfg<A>, alloc: &A) -> Result<Found<A>, SimplifyError> {
+    let wave_allocator = blaze_own::Erased::new(*alloc);
+    let wave_alloc = wave_allocator.handle();
+    let input = w.view;
+    let view = &input;
+    let slots = view.slots.len();
+    let Walk { mut kept, mut accesses, access_of, escapes, ptr_at: mut ptr_slot, ptrs, block_acc, .. } = w;
     for row in ptr_slot.iter_mut() {
         if *row != NONE {
             *row = ptrs[to_idx(*row)].0;
@@ -2633,6 +2795,108 @@ fn rename<A: Allocator + Copy>(
     Ok(Renamed { load_def, edge_args, edge_at, writebacks })
 }
 
+/// Emit pieces in place, without moving a load across a possibly aliasing store.
+/// LIR targets are little-endian. Discard the original range/alignment promises,
+/// which need not hold for a sub-access. Atomic and volatile ops never enter the plan.
+fn emit_splits<A: Allocator + Copy>(
+    view: &View<'_>,
+    plan: &[Split],
+    alloc: A,
+) -> Result<Func<A>, SimplifyError> {
+    let n = view.len();
+    // Reserve a second ID for the high f32 of each copy. A store block may come
+    // before its dominating load in layout order, so both halves use normal fixups.
+    let ids = if plan.contains(&Split::FloatPair) { n.saturating_mul(2) } else { n };
+    if ids >= to_idx(NONE) {
+        return Err(SimplifyError::Refused { inst: 0, what: "more split values than LIR numbers" });
+    }
+    let mut map = filled(ids, NONE, &alloc);
+    let mut out = Out::rewrite(view, alloc);
+    for b in 0..view.blocks() {
+        out.func.block_starts.push(to_u32(out.func.ops.len()));
+        out.func.block_kinds.push(view.block_kinds[b]);
+        for at in view.block(Block(to_u32(b))) {
+            let mask = match plan[at] {
+                Split::Keep => {
+                    map[at] = out.copy_for_phi_promo(view, at, &[], &[], &[])?;
+                    continue;
+                }
+                Split::FloatPair => 1 << 4,
+                Split::Integer(mask) => u32::from(mask),
+            };
+            let pair = plan[at] == Split::FloatPair;
+            let loc = view.locs[at];
+            let mut operands = view.operands(at);
+            let store = view.op(at) == Op::Store;
+            let value = if store { operands.value().0 } else { to_u32(at) };
+            let ty = Ty(view.tys[to_idx(value)]);
+            let ptr = operands.value().0;
+            let offset = operands.offset();
+            let width = ty.bits(view.head.ptr_bits) / 8;
+            let mut pos = 0u32;
+            while pos < width {
+                let remaining = ((mask | (1 << width)) >> pos) & !1;
+                let until_cut = remaining.trailing_zeros();
+                let (size, piece) = if pair {
+                    (4, Ty::F32)
+                } else if until_cut >= 4 {
+                    (4, Ty::I32)
+                } else if until_cut >= 2 {
+                    (2, Ty::I16)
+                } else {
+                    (1, Ty::I8)
+                };
+                let off = (offset + pos as i32) as u32;
+                if store {
+                    if pair {
+                        out.value(if pos == 0 { value } else { to_u32(n) + value }, at);
+                    } else {
+                        let part = if let Some(bits) = constant(view, value) {
+                            let word = (bits >> (8 * pos)) as u32 & (u32::MAX >> (32 - 8 * size));
+                            out.raw(Op::Iconst, 0, piece.0, word, 0, loc)
+                        } else if pos == 0 {
+                            let low = out.raw(Op::Trunc, 0, piece.0, value, 0, loc);
+                            out.fixups.push((low, true, to_u32(at)));
+                            low
+                        } else {
+                            let shift = out.raw(Op::Iconst, 0, ty.0, pos * 8, 0, loc);
+                            let data = to_u32(out.func.extra.len());
+                            out.value(value, at);
+                            out.func.extra.push(shift);
+                            let high = out.raw(Op::Lshr, 0, ty.0, data, 0, loc);
+                            out.raw(Op::Trunc, 0, piece.0, high, 0, loc)
+                        };
+                        out.func.extra.push(part);
+                    }
+                    let data = to_u32(out.func.extra.len() - 1);
+                    out.value(ptr, at);
+                    out.func.extra.push(off);
+                    out.raw(Op::Store, 0, Ty::NONE.0, data, 0, loc);
+                } else {
+                    let data = to_u32(out.func.extra.len());
+                    out.value(ptr, at);
+                    out.func.extra.push(off);
+                    let part = out.raw(Op::Load, 0, piece.0, data, 0, loc);
+                    if pair {
+                        map[if pos == 0 { at } else { n + at }] = part;
+                    } else {
+                        let extended = out.raw(Op::Zext, 0, ty.0, part, 0, loc);
+                        if pos == 0 {
+                            map[at] = extended;
+                        } else {
+                            let shift = out.raw(Op::Iconst, 0, ty.0, pos * 8, 0, loc);
+                            let high = out.binary(Op::Shl, ty, extended, shift, loc);
+                            map[at] = out.binary(Op::Or, ty, map[at], high, loc);
+                        }
+                    }
+                }
+                pos += size;
+            }
+        }
+    }
+    out.finish_rewrite(&map, &[])
+}
+
 /// The output being written.
 struct Out<A: Allocator> {
     func: Func<A>,
@@ -2643,6 +2907,51 @@ struct Out<A: Allocator> {
 }
 
 impl<A: Allocator + Copy> Out<A> {
+    fn rewrite(view: &View<'_>, alloc: A) -> Self {
+        let mut func = view.to_func_in(alloc);
+        func.ops.clear();
+        func.flags.clear();
+        func.tys.clear();
+        func.data.clear();
+        func.extra.clear();
+        func.attrs.clear();
+        func.locs.clear();
+        func.block_starts.clear();
+        func.block_kinds.clear();
+        Self { func, fixups: Vec::new_in(alloc) }
+    }
+
+    fn finish_rewrite(mut self, map: &[u32], redirect: &[u32]) -> Result<Func<A>, SimplifyError> {
+        for &(place, in_data, inst) in self.fixups.iter() {
+            let word = if in_data {
+                self.func.data.get_mut(to_idx(place))
+            } else {
+                self.func.extra.get_mut(to_idx(place))
+            };
+            let Some(word) = word else {
+                return Err(SimplifyError::Refused { inst: to_idx(inst), what: "fixup out of bounds" });
+            };
+            let redir = at_none(redirect, to_idx(*word));
+            let to = at_none(map, to_idx(if redir == NONE { *word } else { redir }));
+            if to == NONE {
+                return Err(SimplifyError::Refused { inst: to_idx(inst), what: "a use of a value the rewrite removed" });
+            }
+            *word = to;
+        }
+        let func = self.func;
+        if u32::try_from(func.ops.len()).is_err() || u32::try_from(func.extra.len()).is_err() {
+            return Err(SimplifyError::Refused { inst: 0, what: "an output past LIR's columns" });
+        }
+        verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
+        Ok(func)
+    }
+
+    fn binary(&mut self, op: Op, ty: Ty, left: u32, right: u32, loc: u32) -> u32 {
+        let data = to_u32(self.func.extra.len());
+        self.func.extra.extend_from_slice(&[left, right]);
+        self.raw(op, 0, ty.0, data, 0, loc)
+    }
+
     /// Split only edges crossing a slot's escape frontier. Each new block has just one
     /// predecessor, so the values reaching the end of the source dominate its stores.
     /// Keep the source's original argument list (including any new SROA arguments)
@@ -3090,16 +3399,8 @@ fn emit<A: Allocator + Copy>(
     let wave_allocator = blaze_own::Erased::new(alloc);
     let wave_alloc = wave_allocator.handle();
     let (n, blocks) = (view.len(), view.blocks());
-    let mut func = view.to_func_in(alloc);
-    func.ops.clear();
-    func.flags.clear();
-    func.tys.clear();
-    func.data.clear();
-    func.extra.clear();
-    func.attrs.clear();
-    func.locs.clear();
-    func.block_starts.clear();
-    func.block_kinds.clear();
+    let mut out = Out::rewrite(view, alloc);
+    let func = &mut out.func;
     func.slots.clear();
     func.variables.clear();
     let mut slot_row = filled(view.slots.len(), NONE, &alloc);
@@ -3118,7 +3419,6 @@ fn emit<A: Allocator + Copy>(
         }
     }
     let replaced = |slot: u32| slot_row[slot as usize] == NONE;
-    let mut out = Out { func, fixups: Vec::new_in(alloc) };
     // Per input value (and `n + k` for new parameter `k`): its number here.
     let mut map = filled(n + phis.field.len(), NONE, &alloc);
     // Per input value: the value a replaced load stands for, to follow before `map`.

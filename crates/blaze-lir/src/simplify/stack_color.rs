@@ -11,6 +11,9 @@ use super::{
 use crate::{Block, Func, Op, VerifyError, View, cfg::for_each_succ, func::SlotKind, guard_vec, verify_in};
 
 const WIDTH: usize = u64::BITS as usize;
+// At most 512 KiB of conflict bits and 32 MiB of block inputs.
+const MAX_WORDS: usize = 2048 / WIDTH;
+const MAX_SCOPES: usize = (32 << 20) / core::mem::size_of::<Scopes>();
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct Scopes {
@@ -18,7 +21,7 @@ struct Scopes {
     closed: u64,
 }
 
-/// Color up to one machine word of candidates in verified LIR. A slot must
+/// Color explicitly scoped candidates in verified LIR. A slot must
 /// be open on every path to an access. A conflict on any path forbids reuse.
 /// Each block input can gain at most two bits per candidate, including on
 /// back edges. Only changes enqueue work, independent of CFG layout.
@@ -29,113 +32,155 @@ pub fn color_stack<'a>(
     if view.slots.len() < 2 || !view.ops.contains(&(Op::SlotLive as u8)) {
         return Ok(None);
     }
+    let limit = WIDTH * MAX_WORDS.min(MAX_SCOPES / view.blocks().max(1));
+    if limit == 0 {
+        return Ok(None);
+    }
     let alias = AliasAnalysis::analyze(&view, alloc);
-    let mut bits = guard_vec(with alloc = alloc { Vec::from_elem(0u64, view.slots.len()) }, alloc);
-    let mut selected = 0u64;
+    let mut ids = guard_vec(with alloc = alloc { Vec::from_elem(NONE, view.slots.len()) }, alloc);
+    let mut selected = 0usize;
     for inst in 0..view.len() {
         if view.op(inst) != Op::SlotLive {
             continue;
         }
         let slot = view.data[inst];
         let row = view.slots[slot as usize];
-        if bits[slot as usize] == 0 && row.size != 0 && alias.is_non_escaping(slot)
+        if ids[slot as usize] == NONE && row.size != 0 && alias.is_non_escaping(slot)
             && matches!(SlotKind::from_byte(row.kind), Some(SlotKind::Named | SlotKind::Temp))
         {
-            let bit = 1u64 << selected.count_ones();
-            bits[slot as usize] = bit;
-            selected |= bit;
-            if selected == u64::MAX {
+            ids[slot as usize] = selected as u32;
+            selected += 1;
+            if selected == limit {
                 break;
             }
         }
     }
-    if selected.count_ones() < 2 {
+    if selected < 2 {
         return Ok(None);
     }
 
-    let mut conflicts = [0u64; WIDTH];
-    let mut rejected = 0u64;
-    let mut incoming = guard_vec(with alloc = alloc { Vec::from_elem(Scopes::default(), view.blocks()) }, alloc);
-    incoming[0].closed = selected;
+    let words = selected.div_ceil(WIDTH);
+    let bit = |id: usize| 1u64 << (id % WIDTH);
+    let mut conflicts = guard_vec(with alloc = alloc { Vec::from_elem(0u64, selected * words) }, alloc);
+    let mut rejected = [0u64; MAX_WORDS];
+    let mut incoming = guard_vec(
+        with alloc = alloc { Vec::from_elem(Scopes::default(), view.blocks() * words) },
+        alloc,
+    );
+    for scope in &mut incoming[..words] {
+        scope.closed = u64::MAX;
+    }
+    incoming[words - 1].closed >>= words * WIDTH - selected;
+    let mut scratch = [Scopes::default(); MAX_WORDS];
+    let state = &mut scratch[..words];
     let mut work = guard_vec(with alloc = alloc { Vec::with_capacity(view.blocks()) }, alloc);
     with alloc = alloc { work.push(0u32); }
     while let Some(block) = work.pop() {
-        let mut state = incoming[block as usize];
+        let start = block as usize * words;
+        state.copy_from_slice(&incoming[start..start + words]);
         for inst in view.block(Block(block)) {
             let op = view.op(inst);
             if matches!(op, Op::SlotLive | Op::SlotDead) {
-                let bit = bits[view.data[inst] as usize];
-                if bit != 0 {
-                    conflicts[bit.trailing_zeros() as usize] |= state.open & !bit;
+                let id = ids[view.data[inst] as usize];
+                if id != NONE {
+                    let id = id as usize;
+                    let row = &mut conflicts[id * words..(id + 1) * words];
+                    for (mask, scope) in row.iter_mut().zip(state.iter()) {
+                        *mask |= scope.open;
+                    }
+                    row[id / WIDTH] &= !bit(id);
+                    let scope = &mut state[id / WIDTH];
                     if op == Op::SlotLive {
-                        state.open |= bit;
-                        state.closed &= !bit;
+                        scope.open |= bit(id);
+                        scope.closed &= !bit(id);
                     } else {
-                        state.closed |= bit;
-                        state.open &= !bit;
+                        scope.closed |= bit(id);
+                        scope.open &= !bit(id);
                     }
                 }
             } else {
                 for_each_use(&view, inst, |value| {
                     let slot = alias.slot_of_val(value);
                     if slot != NONE {
-                        rejected |= state.closed & bits[slot as usize];
+                        let id = ids[slot as usize];
+                        if id != NONE {
+                            let id = id as usize;
+                            rejected[id / WIDTH] |= state[id / WIDTH].closed & bit(id);
+                        }
                     }
                 });
             }
         }
         for_each_succ(&view, block, |succ| {
-            let row = &mut incoming[succ as usize];
-            let old = *row;
-            row.open |= state.open;
-            row.closed |= state.closed;
-            if *row != old {
+            let start = succ as usize * words;
+            let mut changed = false;
+            for (dst, src) in incoming[start..start + words].iter_mut().zip(state.iter()) {
+                let old = *dst;
+                dst.open |= src.open;
+                dst.closed |= src.closed;
+                changed |= *dst != old;
+            }
+            if changed {
                 with alloc = alloc { work.push(succ); }
             }
         });
     }
 
-    // Symmetrize once per distinct conflict. A color's bit names its first
-    // slot. Keep the largest member in place: growing an earlier slot could
-    // push an intervening aligned slot across a padding boundary.
-    let mut neighbors = conflicts;
-    for (id, &mask) in conflicts.iter().enumerate() {
-        let mut rest = mask;
-        while rest != 0 {
-            neighbors[rest.trailing_zeros() as usize] |= 1u64 << id;
-            rest &= rest - 1;
-        }
-    }
+    // A color's bit names its first slot. Keep the largest member in place
+    // since growing an earlier slot could push an intervening aligned slot
+    // across a padding boundary.
     // Verified slot alignments are exponents in 0..32.
-    let mut colors = [0u64; u32::BITS as usize];
-    let mut forbidden = [0u64; WIDTH];
-    let mut color_of = [0usize; WIDTH];
-    let mut owner = [0usize; WIDTH];
+    let mut colors = guard_vec(
+        with alloc = alloc { Vec::from_elem(0u64, u32::BITS as usize * words) },
+        alloc,
+    );
+    let mut color_of = guard_vec(with alloc = alloc { Vec::from_elem(NONE, selected) }, alloc);
+    let mut owner = guard_vec(with alloc = alloc { Vec::from_elem(0usize, selected) }, alloc);
     let mut merged = false;
-    for (slot, &bit) in bits.iter().enumerate() {
-        if bit == 0 || rejected & bit != 0 {
+    for (slot, &id) in ids.iter().enumerate() {
+        if id == NONE {
             continue;
         }
-        let id = bit.trailing_zeros() as usize;
-        let pool = &mut colors[view.slots[slot].align as usize];
-        let free = *pool & !forbidden[id];
-        let color = if free == 0 {
-            *pool |= bit;
+        let id = id as usize;
+        if rejected[id / WIDTH] & bit(id) != 0 {
+            continue;
+        }
+        // Markers record conflicts in just one direction. Read earlier
+        // neighbors' colors and mirror this edge into each still uncolored
+        // neighbor's row so it will see our color when its turn comes.
+        let mut forbidden = [0u64; MAX_WORDS];
+        for word in 0..words {
+            let mut rest = conflicts[id * words + word];
+            while rest != 0 {
+                let other = word * WIDTH + rest.trailing_zeros() as usize;
+                let color = color_of[other];
+                if color == NONE {
+                    conflicts[other * words + id / WIDTH] |= bit(id);
+                } else {
+                    forbidden[color as usize / WIDTH] |= bit(color as usize);
+                }
+                rest &= rest - 1;
+            }
+        }
+        let start = view.slots[slot].align as usize * words;
+        let pool = &mut colors[start..start + words];
+        let mut group = id;
+        for word in 0..words {
+            let free = pool[word] & !forbidden[word];
+            if free != 0 {
+                group = word * WIDTH + free.trailing_zeros() as usize;
+                break;
+            }
+        }
+        if group == id {
+            pool[id / WIDTH] |= bit(id);
             owner[id] = slot;
-            bit
         } else {
             merged = true;
-            free & free.wrapping_neg()
-        };
-        let group = color.trailing_zeros() as usize;
-        color_of[id] = group;
+        }
+        color_of[id] = group as u32;
         if view.slots[slot].size > view.slots[owner[group]].size {
             owner[group] = slot;
-        }
-        let mut rest = neighbors[id];
-        while rest != 0 {
-            forbidden[rest.trailing_zeros() as usize] |= color;
-            rest &= rest - 1;
         }
     }
     if !merged {
@@ -148,9 +193,12 @@ pub fn color_stack<'a>(
     out.slots.clear();
     let mut remap = guard_vec(with alloc = alloc { Vec::from_elem(NONE, view.slots.len()) }, alloc);
     for (slot, &row) in view.slots.iter().enumerate() {
-        let bit = bits[slot];
-        if bit != 0 && rejected & bit == 0 && owner[color_of[bit.trailing_zeros() as usize]] != slot {
-            continue;
+        let id = ids[slot];
+        if id != NONE {
+            let group = color_of[id as usize];
+            if group != NONE && owner[group as usize] != slot {
+                continue;
+            }
         }
         remap[slot] = out.slots.len() as u32;
         out.slots.push(row);
@@ -159,7 +207,7 @@ pub fn color_stack<'a>(
     // survivors have their final indices.
     for (slot, &row) in view.slots.iter().enumerate() {
         if remap[slot] == NONE {
-            let backing = owner[color_of[bits[slot].trailing_zeros() as usize]];
+            let backing = owner[color_of[ids[slot] as usize] as usize];
             remap[slot] = remap[backing];
             if row.kind == SlotKind::Named as u8 {
                 out.slots[remap[slot] as usize].kind = row.kind;
@@ -187,6 +235,78 @@ mod tests {
         eval::{Outcome, Val, run_in},
         func::{Conv, VarRec},
     };
+
+    #[test]
+    fn reuse_across_words_respects_live_in_conflicts() {
+        let alloc = blaze_own::testing::heap().alloc();
+        // Exercise a partial final word, an exact word boundary, and a
+        // reusable color whose own index lies beyond the first word.
+        for (held, disjoint) in [(0u32, 80u32), (64, 64), (65, 128)] {
+            let mut b = Builder::<_, Full>::new_in(64, alloc);
+            let sig = b.sig(Conv::C, Variadic::No, &[], &[]);
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            let next = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            for _ in 0..held {
+                let slot = b.slot(8, 3, SlotKind::Temp);
+                b.slot_live(slot);
+            }
+            b.jump((next, &[]));
+            b.begin(next);
+            for _ in 0..disjoint {
+                let slot = b.slot(8, 3, SlotKind::Temp);
+                b.slot_live(slot);
+                b.slot_dead(slot);
+            }
+            b.ret(&[]);
+            let input = b.finish_checked().expect("valid multiword scopes");
+            let output = color_stack(input.view(), alloc)
+                .expect("verified coloring")
+                .expect("reuse disjoint slots");
+            assert_eq!(output.slots.len(), held as usize + 1);
+            let before = input.view();
+            let after = output.view();
+            for inst in 0..before.len() {
+                if matches!(before.op(inst), Op::SlotLive | Op::SlotDead) {
+                    assert_eq!(after.data[inst], before.data[inst].min(held));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn marker_order_can_reverse_slot_order_across_words() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut b = Builder::<_, Full>::new_in(64, alloc);
+        let sig = b.sig(Conv::C, Variadic::No, &[], &[]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let first = b.slot(8, 3, SlotKind::Temp);
+        let second = b.slot(8, 3, SlotKind::Temp);
+        b.slot_live(second);
+        for _ in 0..63 {
+            let slot = b.slot(8, 3, SlotKind::Temp);
+            b.slot_live(slot);
+            b.slot_dead(slot);
+        }
+        // Only this marker records their conflict. The greedy visit sees
+        // first (candidate 64) before second (candidate 0).
+        b.slot_live(first);
+        b.ret(&[]);
+        let input = b.finish_checked().expect("valid reversed marker order");
+        let output = color_stack(input.view(), alloc)
+            .expect("verified coloring")
+            .expect("reuse temporary storage");
+        assert_eq!(output.slots.len(), 2);
+        let after = output.view();
+        let mut lives = (0..after.len())
+            .filter(|&inst| after.op(inst) == Op::SlotLive)
+            .map(|inst| after.data[inst]);
+        assert_eq!(lives.next(), Some(1));
+        assert!(lives.all(|slot| slot == 0));
+    }
 
     #[test]
     fn reuse_requires_disjoint_explicit_lifetimes() {

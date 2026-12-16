@@ -375,6 +375,177 @@ fn a_cell_written_on_two_arms_meets_in_a_parameter() {
     }
 }
 
+/// Check the actual byte layout against the evaluator before and after promotion.
+fn check_split(b: Builder<TestHeap, Full>, cases: &[[u128; 2]]) -> Func<TestHeap> {
+    let input = b.finish_checked().expect("slot accesses verify");
+    let out = scalar_replace(input.view(), TestHeap).expect("split and promote");
+    verify(out.view()).expect("split fields verify");
+    assert!(out.slots.is_empty(), "{}", print(out.view()));
+    for op in [Op::Load, Op::Store] {
+        assert_eq!(count(&out, op), 0, "{}", print(out.view()));
+    }
+    for &case in cases {
+        let args = case.map(Val::Int);
+        let before = run_in(input.view(), &args, FUEL, TestHeap).expect("input runs");
+        assert!(matches!(&before, Outcome::Returned(..)), "{before:?}");
+        let after = run_in(out.view(), &args, FUEL, TestHeap).expect("output runs");
+        assert_eq!(before, after, "{}", print(out.view()));
+    }
+    out
+}
+
+#[test]
+fn both_halves_kill_the_incoming_word_unless_read_between_stores() {
+    for early in [false, true] {
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        signature(&mut b);
+        let [entry, left, right, join] = [(); 4].map(|_| b.create_block(BlockKind::Normal));
+        b.begin(entry);
+        let (x, y) = (b.param(Ty::I64), b.param(Ty::I64));
+        let slot = b.slot(8, 3, SlotKind::Temp);
+        let ptr = b.slot_addr(slot);
+        let cond = b.icmp(IntCond::Slt, x, y);
+        b.br(Flags::NONE, cond, (left, &[]), (right, &[]));
+        for (arm, value) in [(left, x), (right, y)] {
+            b.begin(arm);
+            b.store(Flags::NONE, value, ptr, 0, MemAttrs::default());
+            b.jump((join, &[]));
+        }
+        b.begin(join);
+        let lo = b.iconst(Ty::I32, 0x7654_3210);
+        let hi = b.iconst(Ty::I32, 0xfedc_ba98);
+        b.store(Flags::NONE, lo, ptr, 0, MemAttrs::default());
+        let prior = early.then(|| b.load(Ty::I64, Flags::NONE, ptr, 0, MemAttrs::default()));
+        b.store(Flags::NONE, hi, ptr, 4, MemAttrs::default());
+        let full = b.load(Ty::I64, Flags::NONE, ptr, 0, MemAttrs::default());
+        let result = prior.map_or(full, |old| b.binary(Op::Xor, Flags::NONE, old, full));
+        b.ret(&[result]);
+        let out = check_split(b, &[[1 << 32, 2 << 32], [9 << 32, 4 << 32]]);
+        assert_eq!(out.view().params(join).len(), usize::from(early), "{}", print(out.view()));
+    }
+}
+
+#[test]
+fn mixed_width_stores_cover_every_byte_before_the_wide_read() {
+    let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+    signature(&mut b);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let (x, y) = (b.param(Ty::I64), b.param(Ty::I64));
+    let slot = b.slot(8, 3, SlotKind::Temp);
+    let ptr = b.slot_addr(slot);
+    for (off, ty, value) in [(4, Ty::I32, y), (0, Ty::I16, x), (3, Ty::I8, y), (2, Ty::I8, x)] {
+        let part = b.convert(Op::Trunc, Flags::NONE, ty, value);
+        b.store(Flags::NONE, part, ptr, off, MemAttrs::default());
+    }
+    let word = b.load(Ty::I64, Flags::NONE, ptr, 0, MemAttrs::default());
+    b.ret(&[word]);
+    check_split(b, &[[0x1234, 0x89ab_cdef]]);
+}
+
+#[test]
+fn point_copy_keeps_float_fields_and_snapshots_both_at_load() {
+    let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+    let pair = [Param::of(Ty::F32); 2];
+    let sig = b.sig(Conv::C, Variadic::No, &pair, &pair);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let (x, y) = (b.param(Ty::F32), b.param(Ty::F32));
+    let [src, dst] = [(); 2].map(|_| {
+        let slot = b.slot(8, 2, SlotKind::Temp);
+        b.slot_addr(slot)
+    });
+    b.store(Flags::NONE, x, src, 0, MemAttrs::default());
+    b.store(Flags::NONE, y, src, 4, MemAttrs::default());
+    let packed = b.load(Ty::I64, Flags::NONE, src, 0, MemAttrs::default());
+    b.store(Flags::NONE, y, src, 0, MemAttrs::default());
+    b.store(Flags::NONE, packed, dst, 0, MemAttrs::default());
+    let coords = [0, 4].map(|off| b.load(Ty::F32, Flags::NONE, dst, off, MemAttrs::default()));
+    b.ret(&coords);
+    // Preserve a NaN payload and negative zero bit for bit.
+    let out = check_split(b, &[[0x7fc0_1234, 0x8000_0000]]);
+    for op in [Op::Bitcast, Op::Shl, Op::Lshr, Op::Or] {
+        assert_eq!(count(&out, op), 0, "{}", print(out.view()));
+    }
+}
+
+#[test]
+fn external_point_copy_splits_only_for_a_plain_single_use_outside_loops() {
+    for (flags, in_loop, reused) in [
+        (Flags::NONE, false, false),
+        (Flags::VOLATILE, false, false),
+        (Flags::NONE, true, false),
+        (Flags::NONE, false, true),
+    ] {
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let params = [Param::of(Ty::PTR), Param::of(Ty::I1)];
+        let results = [Param::of(Ty::F32), Param::of(Ty::F32), Param::of(Ty::I64)];
+        let sig = b.sig(Conv::C, Variadic::No, &params, &results);
+        b.set_signature(sig);
+        let [entry, body, exit] = [(); 3].map(|_| b.create_block(BlockKind::Normal));
+        b.begin(entry);
+        let (src, again) = (b.param(Ty::PTR), b.param(Ty::I1));
+        let slot = b.slot(8, 2, SlotKind::Temp);
+        let dst = b.slot_addr(slot);
+        b.jump((body, &[]));
+        b.begin(body);
+        let packed = b.load(Ty::I64, flags, src, 0, MemAttrs::default());
+        b.store(Flags::NONE, packed, dst, 0, MemAttrs::default());
+        if in_loop {
+            b.br(Flags::NONE, again, (body, &[]), (exit, &[]));
+        } else {
+            b.jump((exit, &[]));
+        }
+        b.begin(exit);
+        let [x, y] = [0, 4].map(|off| b.load(Ty::F32, Flags::NONE, dst, off, MemAttrs::default()));
+        let extra = if reused { packed } else { b.iconst(Ty::I64, 0) };
+        b.ret(&[x, y, extra]);
+        let input = b.finish_checked().expect("point import builds");
+        let out = scalar_replace(input.view(), TestHeap).expect("point import promotes");
+        let v = out.view();
+        verify(v).expect("point import verifies");
+        let loads = |ty| (0..v.len()).filter(|&i| v.op(i) == Op::Load && v.ty(Value(i as u32)) == ty).count();
+        if in_loop || reused || flags.contains(Flags::VOLATILE) {
+            assert_eq!(loads(Ty::I64), 1, "{}", print(v));
+        } else {
+            assert!(out.slots.is_empty(), "{}", print(v));
+            assert_eq!(loads(Ty::I64), 0, "{}", print(v));
+            assert_eq!(loads(Ty::F32), 2, "{}", print(v));
+        }
+    }
+}
+
+#[test]
+fn overlapping_equal_width_constants_and_offset_four_enum_payload_promote() {
+    for constants in [true, false] {
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64); 2], &[Param::of(Ty::I64); 3]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let (x, y) = (b.param(Ty::I64), b.param(Ty::I64));
+        let slot = b.slot(16, 3, SlotKind::Temp);
+        let ptr = b.slot_addr(slot);
+        // Only the equal-width load at offset four cuts the constant stores.
+        let words = if constants {
+            [0xfe12_3456_789a_bcde, 0x1122_3344_5566_7788].map(|bits| b.iconst(Ty::I64, bits))
+        } else {
+            [x, y]
+        };
+        for (offset, word) in [0, 8].into_iter().zip(words) {
+            b.store(Flags::NONE, word, ptr, offset, MemAttrs::default());
+        }
+        if !constants {
+            let payload = b.binary(Op::Xor, Flags::NONE, x, y);
+            b.store(Flags::NONE, payload, ptr, 4, MemAttrs::default());
+        }
+        let views = [0, 4, 8].map(|off| b.load(Ty::I64, Flags::NONE, ptr, off, MemAttrs::default()));
+        b.ret(&views);
+        check_split(b, &[[0x1234_5678_9abc_def0, 0x8765_4321_fedc_ba98]]);
+    }
+}
+
 /// A slot reached through a `ptr_add` by a parameter, and one read as `i32` inside an `i64`
 /// cell, stay in memory as they were. Prints "test
 /// simplify::sroa_tests::a_slot_offset_by_a_value_or_read_across_types_stays ... ok".
