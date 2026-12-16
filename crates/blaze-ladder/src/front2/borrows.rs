@@ -2208,11 +2208,14 @@ struct MethodSummary {
 fn direct_view<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, method: Method, alloc: ViewAlloc, scratch: Alloc<'_>) -> Result<MethodSummary, FactUnread> {
     use super::body::BodyError;
     use super::check::CheckFail;
+    use super::lower_made::{LowerTarget, lower_made};
     let item = method.key;
     let mut summary = MethodSummary { direct: method.whole, uses: blaze_own::Vec::new_in(alloc), reads: blaze_own::Vec::new_in(alloc) };
     let failed = |what| FactUnread::Malformed { item, what };
     let prepared = r.prepared().ok_or_else(|| failed("private receiver inference needs prepared macros"))?;
-    let body = match super::body::lower_member(r.names, prepared, r.keys, r.store, item) {
+    // A fresh probe may lack a head or named array length already made by
+    // the caller. Resolve those needs and record their reads in this probe.
+    let body = match lower_made(r, prepared, LowerTarget::Member(item)) {
         Ok(body) => body,
         // The callee's task owns its diagnostics. An unsuccessful inference
         // never grants a split borrow, exactly as for a whole receiver.
@@ -7999,7 +8002,7 @@ fn crc_for_loop_ok() -> u32 {
     }
 
     #[test]
-    fn independent_record_readers_replay_the_private_method_definition() {
+    fn independent_record_readers_replay_the_private_method_and_its_array_length() {
         use crate::front2::source::NamesSource;
         use crate::front2::tables::head_tests::{a, cells, world_of};
         use crate::front2::tables::recorder::{Recorder, RecorderOpts, TableRead};
@@ -8011,8 +8014,12 @@ fn crc_for_loop_ok() -> u32 {
         let views = VIEWS.get_or_init(|| super::MethodViews::new(blaze_own::testing::heap().shared()));
         let worker = || {
             let (records, _, frame) = world_of("#![no_std]
+                const WIDTH: usize = 1;
                 pub struct Pair { a: u32, b: u32 }
-                impl Pair { fn leaf(&self) -> u32 { self.b } }");
+                impl Pair { fn leaf(&self) -> u32 {
+                    let _row: [u32; WIDTH] = [0];
+                    self.b
+                } }");
             records.share_method_views(views);
             let mut world = ProjectWorld::from_records(records, frame, &[0, 1], a()).expect("front");
             let (lib, key) = cells(records).iter().find_map(|&w| {
@@ -8021,6 +8028,10 @@ fn crc_for_loop_ok() -> u32 {
             let mut member = None;
             assert!(records.each_member(lib, &mut |m| {
                 if m.name == Some("leaf") { member = Some(m.key); }
+            }));
+            let mut width = None;
+            assert!(records.each_item(records.crate_of(lib).expect("app"), &mut |item, _| {
+                if records.name_of(item) == Some("WIDTH") { width = Some(item); }
             }));
             let keys = &mut world.front.keys;
             world.store.ensure(records, keys, Want::Impl(lib)).expect("impl");
@@ -8039,6 +8050,7 @@ fn crc_for_loop_ok() -> u32 {
             assert!(!summary.direct.is_whole());
             let inputs = reads.finish().expect("recorded inputs");
             assert!(inputs.contains(&TableRead::Text { key: member.expect("leaf text") }));
+            assert!(inputs.contains(&TableRead::Text { key: width.expect("array length text") }));
             (summary, inputs)
         };
         let (cold, first) = worker();

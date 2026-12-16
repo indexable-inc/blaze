@@ -3843,7 +3843,7 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
 
                 // Finish reading the pin before installing any vtable pointers.
                 let entry = store.get(under).map_err(|why| ParentError::Store { symbol: sym.0, why })?
-                    .ok_or(ParentError::NotStored { symbol: sym.0 })?;
+                    .ok_or_else(|| ParentError::NotStored { symbol: sym.0 })?;
                 let unread = |why| ParentError::Entry { symbol: sym.0, why };
                 let decoded = DecodedEntry::read(front, &**store, under, entry).map_err(unread)?;
                 let record = decoded.record(front).map_err(unread)?;
@@ -3943,7 +3943,7 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
                         }
                     };
                     let sentry = store.get(sunder).map_err(|why| ParentError::Store { symbol: ssym, why })?
-                        .ok_or(ParentError::NotStored { symbol: ssym })?;
+                        .ok_or_else(|| ParentError::NotStored { symbol: ssym })?;
                     let unread = |why| ParentError::Entry { symbol: ssym, why };
                     let sdatum = front.record_of(sentry).map_err(unread)?;
                     let srec = RecordId(blaze_blake3::hash(sdatum));
@@ -6742,9 +6742,9 @@ fn positioned_groups_are_listed_with_their_values_and_replayed_under_todays_cert
     let erased = blaze_own::Erased::new(&frame);
     let alloc = erased.handle();
     let mut record = Emitted::new_in(alloc);
+    let line = PositionRow { part: PositionPart::Relro, at: 0, item: 91, site: 17, field: PositionField::Line };
     with alloc = alloc {
         record.relro.resize(8, 0);
-        let line = PositionRow { part: PositionPart::Relro, at: 0, item: 91, site: 17, field: PositionField::Line };
         record.position_slots.push(line);
         record.position_slots.push(PositionRow { at: 4, field: PositionField::Col, ..line });
     }
