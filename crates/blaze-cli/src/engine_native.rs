@@ -18,7 +18,7 @@
 //! native-contributing closure crate in link order its
 //! package, its `Links` name, the digest of its table's bytes (`table_digest`) and, when it has a
 //! script, that run's name and out; on macOS the SDK's identity (blaze-apple-sdk `Sdk::identity`,
-//! its version and build, never its folder) and the digest of every resolved SDK stub.
+//! its version and build, never its folder), its content tree and every resolved SDK stub.
 //!
 //! THE LIBRARIES' INSTALL NAMES (macOS), before lookup: each library the link line asks for
 //! (native_links.rs `program_libraries`) is named by its SDK stub, `<SDK>/usr/lib/lib<N>.tbd`
@@ -143,6 +143,8 @@ fn check_image_payload_header<'w>(key: Key, payload: &[u8]) -> Result<usize, Nat
 /// What the image needs beyond the check's records, handed down from the command's edge (R1 puts
 /// it in `Standing::native`).
 pub(crate) struct NativeAsk<'r> {
+    /// All deferred C requests and images in this command use one Darwin SDK snapshot.
+    pub(crate) sdk_tree: std::sync::OnceLock<std::io::Result<ContentId>>,
     /// The native linker producer's id (D105): `producers.get::<Native>()`.
     pub(crate) producer: ProducerId<Native>,
     /// `HOME`, read at the edge (needed by `blaze-proc-macro` clang shelf setup and run records).
@@ -352,6 +354,9 @@ fn elf_holds_native(file: &[u8]) -> Result<bool, ElfNativeRead> {
     let shnum = usize::from(u16_at(60)?);
     let shstrndx = usize::from(u16_at(62)?);
     if shoff > 0 && shnum > 0 && shentsize == 64 && shstrndx < shnum {
+        if file.get(shoff..).is_none_or(|tail| shnum > tail.len() / 64) {
+            return Err(ElfNativeRead::Bounds("section headers"));
+        }
         let shstr_hdr = shoff + shstrndx * 64;
         let shstr_off = usize::try_from(u64_at(shstr_hdr + 24)?).map_err(|_| ElfNativeRead::Bounds(".shstrtab offset"))?;
         let shstr_len = usize::try_from(u64_at(shstr_hdr + 32)?).map_err(|_| ElfNativeRead::Bounds(".shstrtab size"))?;
@@ -374,6 +379,9 @@ fn elf_holds_native(file: &[u8]) -> Result<bool, ElfNativeRead> {
     if phentsize != 56 {
         return Err(ElfNativeRead::BadPhEntSize);
     }
+    if file.get(phoff..).is_none_or(|tail| phnum > tail.len() / 56) {
+        return Err(ElfNativeRead::Bounds("program headers"));
+    }
     let mut dynamic: Option<(usize, usize)> = None;
     for k in 0..phnum {
         let p = phoff + k * 56;
@@ -385,6 +393,11 @@ fn elf_holds_native(file: &[u8]) -> Result<bool, ElfNativeRead> {
         }
     }
     let Some((dyn_off, dyn_len)) = dynamic else { return Ok(false) };
+    // descriptor::read bounds the program headers, not the PT_DYNAMIC bytes
+    // they describe. Bound both passes before adding entry offsets.
+    if file.get(dyn_off..).is_none_or(|tail| dyn_len > tail.len()) {
+        return Err(ElfNativeRead::Bounds("PT_DYNAMIC"));
+    }
     let (mut strtab_va, mut strsz) = (None, None);
     let mut off = 0usize;
     while off + 16 <= dyn_len {
@@ -406,8 +419,9 @@ fn elf_holds_native(file: &[u8]) -> Result<bool, ElfNativeRead> {
             let p_off = u64_at(p + 8)?;
             let p_vaddr = u64_at(p + 16)?;
             let p_filesz = u64_at(p + 32)?;
-            if strtab_va >= p_vaddr && strtab_va.saturating_add(strsz) <= p_vaddr.saturating_add(p_filesz) {
-                strtab_off = Some(usize::try_from(p_off + (strtab_va - p_vaddr)).map_err(|_| ElfNativeRead::Bounds("DT_STRTAB offset"))?);
+            if strtab_va >= p_vaddr && strsz <= p_filesz && strtab_va - p_vaddr <= p_filesz - strsz {
+                let offset = p_off.checked_add(strtab_va - p_vaddr).ok_or(ElfNativeRead::Bounds("DT_STRTAB offset"))?;
+                strtab_off = Some(usize::try_from(offset).map_err(|_| ElfNativeRead::Bounds("DT_STRTAB offset"))?);
                 break;
             }
         }
@@ -425,7 +439,8 @@ fn elf_holds_native(file: &[u8]) -> Result<bool, ElfNativeRead> {
         if tag == 1 {
             let name_off = usize::try_from(val).map_err(|_| ElfNativeRead::Bounds("DT_NEEDED offset"))?;
             let rest = strtab.get(name_off..).ok_or(ElfNativeRead::Bounds("DT_NEEDED"))?;
-            let name = rest.split(|b| *b == 0).next().unwrap_or(rest);
+            let end = rest.iter().position(|&byte| byte == 0).ok_or(ElfNativeRead::Bounds("DT_NEEDED terminator"))?;
+            let name = &rest[..end];
             if name != LIBC_LINUX && name != LIBM_LINUX {
                 return Ok(true);
             }
@@ -731,7 +746,7 @@ impl fmt::Display for NativeError<'_> {
     }
 }
 
-/// What [`image_in`] did.
+/// What [`image_in_with_payload`] did.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Image {
     /// Where the record is: the key a start hands the parent (`Down::Native`).
@@ -790,7 +805,7 @@ impl StubFreePlatform {
 
 enum ImageTarget {
     StubFree(StubFreePlatform),
-    Darwin { sdk: blaze_apple_sdk::SdkId, stubs: ContentId },
+    Darwin { sdk: blaze_apple_sdk::SdkId, tree: ContentId, stubs: ContentId },
 }
 
 /// The store key of the native image linking `crates` (content-addressed by native link inputs
@@ -827,9 +842,9 @@ fn image_key(target: ImageTarget, producer: &ProducerId<Native>, crates: &[Crate
         ImageTarget::StubFree(_) => {
             h.update(&[0]);
         }
-        ImageTarget::Darwin { sdk, stubs } => {
-            // Tag 1 was the SDK build alone. Keep Linux keys unchanged.
-            h.update(&[2]).update(&sdk.key()).id(&stubs);
+        ImageTarget::Darwin { sdk, tree, stubs } => {
+            // Tag 2 covered the SDK build and resolved stubs only. Keep Linux keys unchanged.
+            h.update(&[3]).update(&sdk.key()).id(&tree).id(&stubs);
         }
     }
     Key(h.finish())
@@ -896,9 +911,9 @@ fn prepare_crates<'r, 'm: 's, 's>(
         Platform::MacosArm64 => match standing.resolve_sdk(cx) {
             Ok(sdk) => {
                 let c_sdk = if use_pinned_darwin {
-                    crate::native_runner_c::TargetSdk::PinnedDarwin(sdk)
+                    crate::native_runner_c::TargetSdk::PinnedDarwin(sdk, &standing.native.sdk_tree)
                 } else {
-                    crate::native_runner_c::TargetSdk::Macos(sdk)
+                    crate::native_runner_c::TargetSdk::Macos(sdk, &standing.native.sdk_tree)
                 };
                 (Some(sdk), c_sdk)
             }
@@ -1105,7 +1120,16 @@ pub(crate) fn image_for_mode<'r>(
     let prepared = prepare_crates(&cx, standing, closure, watch, &scratch)?;
     let ask = &standing.native;
     let store: &mut dyn Store<'_> = &mut *standing.store;
-    let (image, payload) = image_in_with_payload(&cx, &mut OnStore(store), &prepared.crates, prepared.platform, prepared.sdk, ask, need_send, need_send, &scratch)?;
+    let sdk = match prepared.sdk {
+        Some(sdk) => {
+            let tree = ask.sdk_tree.get_or_init(|| crate::sdk::darwin_tree_digest(sdk.folder())).as_ref().map_err(|error| NativeError::Sdk {
+                words: held(bstd::mem::format_in!(&scratch, "hashing Darwin SDK {}: {error}", sdk.folder()).as_str(), ask),
+            })?;
+            Some((sdk, *tree))
+        }
+        None => None,
+    };
+    let (image, payload) = image_in_with_payload(&cx, &mut OnStore(store), &prepared.crates, prepared.platform, sdk, ask, need_send, need_send, &scratch)?;
     let send = match payload {
         Some(decoded) => send_of(&cx, image.key, decoded, &prepared.crates, prepared.platform, ask, &scratch)?,
         None => None,
@@ -1425,15 +1449,15 @@ fn table_of<'m, 'w>(cx: &Cx, store: &mut dyn Store<'m>, scope: &Input, package: 
 /// The native image linking `crates` (link order, the program's crate first): found at
 /// [`image_key`] in `store`, else made in `scratch` and put there. Content-addressed by native
 /// link inputs only (never the program name), so binaries and tests sharing a native closure
-/// share one record and one dylib file. `sdk`: the macOS SDK whose stubs name the libraries
+/// share one record and one dylib file. `sdk`: the macOS SDK and its tree digest
 /// (`None` on Linux).
-#[expect(clippy::too_many_arguments, reason = "each is one input of the image or of its key, named at the call")]
+#[cfg(test)]
 pub(crate) fn image_in<'w>(
     cx: &Cx,
     store: &mut dyn ImageStore<'_>,
     crates: &[CrateIn<'_>],
     platform: Platform,
-    sdk: Option<blaze_apple_sdk::Sdk<'_>>,
+    sdk: Option<(blaze_apple_sdk::Sdk<'_>, ContentId)>,
     ask: &NativeAsk<'w>,
     scratch: &Frame,
 ) -> Result<Image, NativeError<'w>> {
@@ -1446,7 +1470,7 @@ fn image_in_with_payload<'s, 'w>(
     store: &mut dyn ImageStore<'_>,
     crates: &[CrateIn<'_>],
     platform: Platform,
-    sdk: Option<blaze_apple_sdk::Sdk<'_>>,
+    sdk: Option<(blaze_apple_sdk::Sdk<'_>, ContentId)>,
     ask: &NativeAsk<'w>,
     need_payload: bool,
     validate_payload: bool,
@@ -1458,7 +1482,7 @@ fn image_in_with_payload<'s, 'w>(
     }
     enum Lookup<'a> {
         Miss(Key),
-        Pending(blaze_apple_sdk::Sdk<'a>),
+        Pending((blaze_apple_sdk::Sdk<'a>, ContentId)),
     }
     let lookup = match StubFreePlatform::of(platform) {
         Some(target) => {
@@ -1472,7 +1496,7 @@ fn image_in_with_payload<'s, 'w>(
     };
     let sdk = match &lookup {
         Lookup::Miss(_) => None,
-        Lookup::Pending(sdk) => Some(*sdk),
+        Lookup::Pending((sdk, _)) => Some(*sdk),
     };
     // Darwin needs the link line even for a hit. Reuse these same inputs on a miss.
     let erased = blaze_own::Erased::new(scratch);
@@ -1507,8 +1531,8 @@ fn image_in_with_payload<'s, 'w>(
     };
     let key = match lookup {
         Lookup::Miss(key) => key,
-        Lookup::Pending(sdk) => {
-            let target = ImageTarget::Darwin { sdk: sdk.identity(), stubs: resolved.digest };
+        Lookup::Pending((sdk, tree)) => {
+            let target = ImageTarget::Darwin { sdk: sdk.identity(), tree, stubs: resolved.digest };
             let key = image_key(target, &ask.producer, crates);
             if let Some(hit) = cached_image(&cx, store, key, need_payload, validate_payload, scratch)? {
                 return Ok(hit);
@@ -1822,6 +1846,7 @@ mod tests {
     fn try_image<'f>(f: &'f Fixture, store: &mut Model, crates: &[CrateIn<'_>]) -> Result<Image, NativeError<'f>> {
         let cx = f.io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("a root context");
         let ask = NativeAsk {
+            sdk_tree: std::sync::OnceLock::new(),
             producer: f.producer,
             home: None,
             home_root: None,
@@ -1830,7 +1855,7 @@ mod tests {
             shelf_mode: blaze_proc_macro::clang_shelf::ShelfMode::Offline,
             tls: blaze_proc_macro::clang_shelf::TlsCertPlaces::default(),
         };
-        image_in(&cx, store, crates, f.platform, Some(f.sdk), &ask, &f.scratch)
+        image_in(&cx, store, crates, f.platform, Some((f.sdk, ContentId([1; 32]))), &ask, &f.scratch)
     }
 
     fn image(f: &Fixture, store: &mut Model, crates: &[CrateIn<'_>]) -> Image {
@@ -1994,6 +2019,40 @@ mod tests {
     }
 
     #[test]
+    fn darwin_image_key_tracks_the_tree_under_an_unchanged_build() {
+        use std::fs;
+        let base = blaze_core::temp::TempDir::for_test("darwin-image-key-");
+        let producer = Producers::for_tests(b"Darwin SDK tree").get::<Native>();
+        let settings = r#"{"Version":"27.2"}"#;
+        let id = sdk_at("/sdk", settings, BUILD_26B118).identity();
+        let files = ["usr/include/z.h", "usr/lib/libz.tbd", "usr/lib/libz.a"];
+        let key = |folder: &std::path::Path| {
+            let tree = crate::sdk::darwin_tree_digest(folder.to_str().expect("SDK path")).expect("complete SDK");
+            image_key(ImageTarget::Darwin { sdk: id, tree, stubs: ContentId([42; 32]) }, &producer, &[])
+        };
+        let first = base.join("first");
+        let second = base.join("second");
+        for folder in [&first, &second] {
+            for dir in ["System/Library/CoreServices", "usr/include", "usr/lib"] {
+                fs::create_dir_all(folder.join(dir)).expect("SDK directories");
+            }
+            fs::write(folder.join(blaze_apple_sdk::SETTINGS), settings).expect("version");
+            fs::write(folder.join(blaze_apple_sdk::SYSTEM_VERSION), BUILD_26B118).expect("build");
+            for file in files {
+                fs::write(folder.join(file), b"old").expect("SDK input");
+            }
+        }
+        let original = key(&first);
+        assert_eq!(original, key(&second), "relocated SDK");
+        for file in files {
+            fs::write(first.join(file), b"new").expect("same-size edit");
+            assert_ne!(original, key(&first), "unkeyed SDK input {file}");
+            fs::write(first.join(file), b"old").expect("restore");
+            assert_eq!(original, key(&first));
+        }
+    }
+
+    #[test]
     fn darwin_requires_resolved_stub_contents_even_on_a_cache_hit() {
         assert!(StubFreePlatform::of(Platform::MacosArm64).is_none());
         let f = fixture(b"Darwin stub contents");
@@ -2001,7 +2060,7 @@ mod tests {
         let mut store = Model::default();
         let first = image(&f, &mut store, &crates);
 
-        // Unrelated SDK files must not invalidate this image.
+        // Hold the simulated tree digest fixed to isolate the resolved-stub input.
         put(&f.io, SDK_STUBS[3].0, "unread by this program");
         let hit = image(&f, &mut store, &crates);
         assert_eq!((first.key, false), (hit.key, hit.made));
@@ -2061,7 +2120,7 @@ mod tests {
             other => panic!("a stub of no form was not refused: {:?}", other.map(|image| image.key)),
         }
         let key = |sdk: blaze_apple_sdk::Sdk<'static>| {
-            let target = ImageTarget::Darwin { sdk: sdk.identity(), stubs: ContentId([42; 32]) };
+            let target = ImageTarget::Darwin { sdk: sdk.identity(), tree: ContentId([1; 32]), stubs: ContentId([42; 32]) };
             image_key(target, &f.producer, &crates)
         };
         let tools = sdk_at("/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk", r#"{"Version":"27.2"}"#, BUILD_26B118);
@@ -2081,6 +2140,7 @@ mod tests {
         let f = fixture(b"engine_native elf holds");
         let cx = f.io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("a root context");
         let ask = NativeAsk {
+            sdk_tree: std::sync::OnceLock::new(),
             producer: f.producer,
             home: None,
             home_root: None,
@@ -2104,6 +2164,19 @@ mod tests {
         )
         .expect("bare linux image");
         assert_eq!(elf_holds_native(store.image(bare.key)), Ok(false), "empty .text + libc.so.6/libm.so.6 alone holds no native code");
+        let mut damaged = store.image(bare.key).to_vec();
+        for field in [40usize, 32] {
+            damaged[field..field + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+            assert!(matches!(elf_holds_native(&damaged), Err(ElfNativeRead::Bounds(_))));
+            damaged.copy_from_slice(store.image(bare.key));
+        }
+        let phoff = usize::try_from(u64::from_le_bytes(damaged[32..40].try_into().expect("e_phoff"))).expect("offset");
+        let phnum = usize::from(u16::from_le_bytes(damaged[56..58].try_into().expect("e_phnum")));
+        let dynamic = damaged[phoff..].chunks_exact_mut(56).take(phnum)
+            .find(|header| header.starts_with(&2u32.to_le_bytes())).expect("PT_DYNAMIC");
+        dynamic[8..16].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(blaze_native::descriptor::read(&damaged, Platform::LinuxArm64).is_ok());
+        assert!(matches!(elf_holds_native(&damaged), Err(ElfNativeRead::Bounds("PT_DYNAMIC" | "PT_DYNAMIC offset"))));
         let linked_m = image_in(
             &cx,
             &mut store,

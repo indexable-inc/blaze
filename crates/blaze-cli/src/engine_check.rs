@@ -1401,21 +1401,17 @@ impl<'f> LazySdk<'f> {
         })
     }
 
-    fn sdk_digest(&self, cx: &Cx, blaze_home: Option<&Dir<ReadWrite>>, wall_ns: u64) -> Result<[u8; 32], CliError> {
+    fn sdk_digest(
+        &self,
+        cx: &Cx,
+        blaze_home: Option<&Dir<ReadWrite>>,
+        wall_ns: u64,
+        probes: &crate::scripts::SharedCommandProbes,
+    ) -> Result<[u8; 32], CliError> {
         match self.resolve_on_demand(cx, blaze_home, wall_ns) {
             Ok(sdk) => {
-                let mut hex = [0u8; blaze_apple_sdk::SdkId::KEY_LEN * 2];
-                for (i, byte) in sdk.identity().key().iter().enumerate() {
-                    let hi = byte >> 4;
-                    let lo = byte & 15;
-                    if let Some(slot) = hex.get_mut(2 * i) {
-                        *slot = if hi < 10 { b'0' + hi } else { b'a' + (hi - 10) };
-                    }
-                    if let Some(slot) = hex.get_mut(2 * i + 1) {
-                        *slot = if lo < 10 { b'0' + lo } else { b'a' + (lo - 10) };
-                    }
-                }
-                Ok(blaze_build_script::facts::sdk_id_digest(core::str::from_utf8(&hex).unwrap_or("")))
+                let hex = probes.encode_sdk_hex(cx, sdk, self.heap.shared()).map_err(|why| CliError::Sdk(why.detail))?;
+                Ok(blaze_build_script::facts::sdk_id_digest(hex))
             }
             Err(blaze_apple_sdk::SdkRefused::Neither { xcrun: blaze_apple_sdk::XcrunFailed::NotMacos }) => {
                 Ok(blaze_build_script::facts::sdk_id_digest(""))
@@ -2913,7 +2909,7 @@ fn preserve_standing_sibling_names<'a, 'f, 's, 'r>(
     start: &Answer<'r>,
     last_lines: Option<&crate::engine_lines::Last<'_, '_>>,
     tools: &blaze_engine::Tools,
-    env: &FetchEnv<'_>,
+    script_parts: &[(Name, blaze_ids::ContentId)],
     script_module_probe_tags: &[(blaze_ids::ContentId, crate::engine_scripts::PlannedProbe)],
     alloc: SharedAlloc<'a>,
     heap_alloc: blaze_own::Alloc<'static>,
@@ -2978,7 +2974,7 @@ fn preserve_standing_sibling_names<'a, 'f, 's, 'r>(
         crate_sources.insert(name, source);
     }
     let mut script_sources: SMap<'_, Name, blaze_ids::ContentId> = SMap::new_in(alloc);
-    for (name, source) in crate::scripts::parts(world.script_keys(), crate::scripts::sdk_identity(env)) {
+    for &(name, source) in script_parts {
         script_sources.insert(name, source);
     }
     let mut module_sources: SMap<'_, Name, blaze_ids::ContentId> = SMap::new_in(alloc);
@@ -3935,6 +3931,7 @@ pub(crate) fn open_pinned_standing<R>(
         heap,
         frame,
         native: crate::engine_native::NativeAsk {
+            sdk_tree: std::sync::OnceLock::new(),
             producer: producers.get::<blaze_ids::producer::Native>(),
             home: place.home,
             home_root: place.home_root(),
@@ -5231,6 +5228,7 @@ fn check_and_open<R>(
                         heap,
                         frame,
                         native: crate::engine_native::NativeAsk {
+                            sdk_tree: std::sync::OnceLock::new(),
                             producer: producers.get::<blaze_ids::producer::Native>(),
                             home: place.home,
                             home_root: place.home_root(),
@@ -6944,7 +6942,7 @@ fn checking<'f, 's: 'f>(
                          scripts: Option<&mut crate::engine_script_reads::CheckoutSweep<'_, '_>>,
                          parallel: bool, clock: &bstd::clock::Clock| -> Result<_, CliError> {
         let sdk = || match lazy_sdk {
-            Some(lazy) => lazy.sdk_digest(cx, Some(opened.home.dir()), wall_ns),
+            Some(lazy) => lazy.sdk_digest(cx, Some(opened.home.dir()), wall_ns, command_probes),
             None => Ok(blaze_build_script::facts::sdk_id_digest("")),
         };
         let probes = || resolve_dep_probes(&env);
@@ -8039,6 +8037,12 @@ fn checking<'f, 's: 'f>(
                     command_probes.clear_checked_dep_probe_hex();
                 }
                 let _cx = cx.span(STAGES_PLAN_SPAN);
+                // Preservation and planning must see the same script sources.
+                let graph_ready = discovered.get(Name::unit_graph()).is_some_and(|graph| graph.made.is_ok());
+                let script_parts = match stage.names.as_ref().filter(|_| graph_ready) {
+                    Some(world) => crate::scripts::command_parts(world.script_keys(), &env, cx, command_probes)?,
+                    None => std::vec::Vec::new_in(std::alloc::Global),
+                };
                 let preserved_names = match (scoped.as_ref(), stored.as_ref()) {
                     (Some(strict), Some(last_stored)) => preserve_standing_sibling_names(
                         strict,
@@ -8050,7 +8054,7 @@ fn checking<'f, 's: 'f>(
                         &start,
                         last_lines.as_ref(),
                         &tools,
-                        &env,
+                        &script_parts,
                         planned_dep_probes.script_modules.as_slice(),
                         alloc,
                         heap.alloc(),
@@ -8058,7 +8062,7 @@ fn checking<'f, 's: 'f>(
                     _ => None,
                 };
                 let names_scoped = preserved_names.as_ref().or(scoped.as_ref());
-                planned.extend(scripts.plan(stage, &discovered, tools, &env, names_scoped, planned_dep_probes, alloc, frame)?);
+                planned.extend(scripts.plan(stage, &discovered, tools, &env, &script_parts, names_scoped, planned_dep_probes, alloc, frame)?);
                 let no_reads = Rows::new_in(frame);
                 planned.extend(scripts.plan_reads(followed_kept.as_ref().map_or(&no_reads, |followed: &sweep::Followed<'_>| &followed.now), alloc));
                 planned.extend(stage.plan(names_scoped, alloc, frame)?);

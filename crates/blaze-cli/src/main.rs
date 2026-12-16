@@ -3187,6 +3187,22 @@ mod tests {
     const SCRATCH: usize = 2 << 20;
     const MODULES: usize = 40;
 
+    /// Run both page job sets in order for fixtures with no previous root.
+    pub(crate) fn try_encode_fixture<'a>(
+        kept: &blaze_engine::pages::Kept<'_>,
+        alloc: blaze_own::SharedAlloc<'a>,
+    ) -> Result<blaze_engine::pages::Encoded<'a>, blaze_engine::pages::PagesError> {
+        let built = blaze_engine::pages::try_encode_par(
+            kept,
+            None,
+            |_| None,
+            alloc,
+            |jobs| blaze_own::Vec::from_iter_in(jobs.iter().map(|job| job.run(alloc)), alloc),
+            |jobs| blaze_own::Vec::from_iter_in(jobs.iter().map(|job| job.run(alloc)), alloc),
+        )?;
+        Ok(built.encoded)
+    }
+
     /// `n` functions, about 16 bytes of text each.
     fn functions(n: usize) -> std::string::String {
         let mut text = std::string::String::new();

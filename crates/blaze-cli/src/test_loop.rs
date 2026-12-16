@@ -580,6 +580,9 @@ impl<'a, 'r> TestLoop<'a, 'r> {
         now: Nanos,
         out: &mut Scratch<'a, Effect<'a>>,
     ) -> Result<(), LoopError> {
+        if self.phase != Phase::Idle {
+            return Err(LoopError::OutOfTurn { got: "`begin_inventory`", waiting: self.phase.says() });
+        }
         let pool = SuiteId(u32::MAX);
         if asked.len() != owners.len() {
             return Err(LoopError::Ids { suite: pool, ids: owners.len(), rows: asked.len() });
@@ -620,7 +623,7 @@ impl<'a, 'r> TestLoop<'a, 'r> {
     }
 
     /// When the driver must step [`Event::Tick`]: the earliest deadline of a run not yet killed.
-    /// `None` while no run is out; every other wait is the driver's, each with its own deadline.
+    /// A killed run still occupies its slot until reaped, even when this returns `None`.
     pub(crate) fn next_deadline(&self) -> Option<Nanos> {
         self.current.as_ref().and_then(|current| current.plan.next_deadline())
     }
@@ -802,9 +805,19 @@ impl<'a, 'r> TestLoop<'a, 'r> {
         }
         // A remote receipt can carry the head alone for a local output-bearing pass.
         // An output request needs the result record before the plan can serve a hit.
-        if self.config.output != crate::test_args::OutputMode::Quiet {
-            for row in kept.iter_mut() {
-                row.last = head::unsettle(row.last);
+        // Only force lookups for runnable rows. Plan needs the original Passed state
+        // to emit Unsettle for a moved pass it filters, ignores or skips as a bench.
+        if self.config.output != crate::test_args::OutputMode::Quiet && !self.config.plan.run_all {
+            for one in current.asked.iter() {
+                if current.plan.lets_through(one)
+                    && (!one.bench || self.config.plan.benches)
+                    && (one.ignore.is_none() || self.config.plan.ignored != plan::Ignored::Skip)
+                {
+                    if let Ok(at) = kept.binary_search_by_key(&one.test, |row| row.test) {
+                        let row = &mut kept[at];
+                        row.last = head::unsettle(row.last);
+                    }
+                }
             }
         }
         if plant == Plant::KeepFailures {
@@ -1229,7 +1242,7 @@ impl<'a, 'r> TestLoop<'a, 'r> {
         Ok(())
     }
 
-    fn ordinal(&self, test: TestId) -> Result<u32, LoopError> {
+    pub(crate) fn ordinal(&self, test: TestId) -> Result<u32, LoopError> {
         let Some(rows) = &self.inventory_rows else { return Ok(0) };
         rows.binary_search_by_key(&test, |&(id, _)| id)
             .map(|index| rows[index].1)
@@ -1727,6 +1740,89 @@ mod filtered_cache_tests {
     }
 
     #[test]
+    fn killing_keeps_the_slot_until_reaped_and_reentry_cannot_orphan_it() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let one = mk_asked(1, "hang");
+        let owners = [SuiteId(0)];
+        let heads = [Head::EMPTY];
+        let mut asked = with alloc = alloc { Scratch::new() };
+        with alloc = alloc { asked.push(one); }
+        let mut out = with alloc = alloc { Scratch::new() };
+        let cfg = mk_config();
+        let deadline = cfg.plan.deadline;
+        let mut machine = TestLoop::new(cfg, alloc).expect("new loop");
+        machine.begin_inventory(asked, &owners, &heads, Postings::EMPTY, &[], 0, Nanos(0), &mut out).expect("begin");
+        machine.step(Event::Checked { errors: 1 }, Nanos(0), &mut out).expect("checked");
+        let ended = TestEnded {
+            test: one.test,
+            ran: Ran { exit: Exit::Killed, keep: Ok(()), micros: deadline.0 / 1_000 },
+            detail: Detail::NONE,
+            asks: &[],
+            reads: &[],
+            address: None,
+            held: AtAddress::EMPTY,
+            output: Captured::NONE,
+        };
+        assert_eq!(
+            machine.step(Event::Ended(ended), Nanos(1), &mut out),
+            Err(LoopError::Plan(PlanError::KilledUnasked { test: one.test })),
+        );
+        assert_eq!(machine.next_deadline(), Some(deadline));
+        out.clear();
+        machine.step(Event::Tick, deadline, &mut out).expect("deadline");
+        assert!(matches!(out.as_slice(), [Effect::Kill { test, .. }] if *test == one.test));
+        assert_eq!(machine.next_deadline(), None);
+        let empty = with alloc = alloc { Scratch::new() };
+        assert!(matches!(
+            machine.begin_inventory(empty, &[], &heads, Postings::EMPTY, &[], 0, deadline, &mut out),
+            Err(LoopError::OutOfTurn { .. })
+        ));
+        assert!(!machine.finished());
+        machine.step(Event::Ended(ended), deadline, &mut out).expect("reaped");
+        assert!(machine.finished());
+        assert!(matches!(out.last(), Some(Effect::Done { status }) if status.failed == 1 && status.check_errors == 1 && !status.passed()));
+    }
+
+    #[test]
+    fn output_replay_still_invalidates_moved_ignored_and_bench_passes() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let ignored = Asked { ignore: Some(""), ..mk_asked(1, "ignored") };
+        let bench = Asked { bench: true, ..mk_asked(2, "bench") };
+        let moved = [Ask::Fn(FnName([1; 32]))];
+        let address = Address([2; 32]);
+        let last = Last::Passed { address };
+        let old = head::encode(&[
+            HeadRow { test: ignored.test, last, micros: 1, asks: &moved },
+            HeadRow { test: bench.test, last, micros: 2, asks: &moved },
+        ], &[], alloc).expect("encode head");
+        let posts = postings::encode(&[(moved[0], ignored.test), (moved[0], bench.test)], alloc).expect("encode postings");
+        let heads = [Head::open(old.as_slice()).expect("open head")];
+        let owners = [SuiteId(0), SuiteId(0)];
+        let mut cfg = mk_config();
+        cfg.output = crate::test_args::OutputMode::Show;
+        let mut asked = with alloc = alloc { Scratch::new() };
+        with alloc = alloc { asked.extend_from_slice(&[ignored, bench]); }
+        let mut out = with alloc = alloc { Scratch::new() };
+        let mut machine = TestLoop::new(cfg, alloc).expect("new loop");
+        let postings = Postings::open(posts.as_slice()).expect("open postings");
+        machine.begin_inventory(asked, &owners, &heads, postings, &moved, 0, Nanos(0), &mut out).expect("begin");
+        assert!(!machine.finished());
+        machine.step(Event::Checked { errors: 0 }, Nanos(1), &mut out).expect("checked");
+        assert!(machine.finished());
+        let mut written = false;
+        for effect in out.iter() {
+            if let Effect::WriteHead { suite: SuiteId(0), bytes } = effect {
+                let head = Head::open(bytes.as_slice()).expect("updated head");
+                for test in [ignored.test, bench.test] {
+                    assert_eq!(head.row(test).expect("skipped row").kept.last, Last::Unsettled { address });
+                }
+                written = true;
+            }
+        }
+        assert!(written, "the next run must revalidate the skipped passes");
+    }
+
+    #[test]
     fn fail_fast_unsettles_queued_and_late_misses_in_a_skipped_suite() {
         let alloc = blaze_own::testing::heap().alloc();
         let failing = mk_asked(1, "a::fails");
@@ -1768,8 +1864,11 @@ mod filtered_cache_tests {
             output: Captured::NONE,
         };
         machine.step(Event::Ended(ended), Nanos(2), &mut out).expect("fail fast");
-        machine.step(Event::Looked { test: late.test, found: false }, Nanos(3), &mut out).expect("late miss");
-        machine.step(Event::Checked { errors: 0 }, Nanos(4), &mut out).expect("checked");
+        machine.step(Event::Checked { errors: 0 }, Nanos(3), &mut out).expect("checked");
+        assert_eq!(machine.next_deadline(), None);
+        assert!(!machine.finished(), "the late lookup is still owed");
+        machine.step(Event::Looked { test: late.test, found: false }, Nanos(4), &mut out).expect("late miss");
+        assert!(machine.finished());
         assert_eq!(machine.fail_fast_skipped(), 2);
         let mut written = false;
         for effect in out.iter() {

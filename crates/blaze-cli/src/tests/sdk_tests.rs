@@ -24,6 +24,49 @@ use bstd::test::BUDGET;
 
 use super::*;
 
+#[cfg(unix)]
+#[test]
+fn darwin_tree_requires_complete_metadata_and_internal_relative_links() {
+    use std::fs;
+    use std::os::unix::{fs::symlink, net::UnixListener};
+
+    let base = blaze_core::temp::TempDir::for_test_socket("sdk-tree-");
+    let root = base.join("sdk");
+    let digest = || darwin_tree_digest(root.to_str().expect("SDK path"));
+    assert!(digest().is_err());
+    fs::create_dir_all(root.join("System/Library/CoreServices")).expect("SDK metadata folder");
+    fs::write(root.join(SETTINGS), br#"{"Version":"27.2"}"#).expect("settings");
+    assert!(digest().is_err());
+    fs::write(root.join(SYSTEM_VERSION), b"<key>ProductBuildVersion</key><string>26B118</string>").expect("build");
+    let original = digest().expect("complete SDK");
+    let link = root.join("alias");
+    symlink(SETTINGS, &link).expect("relative link");
+    assert_ne!(original, digest().expect("internal relative link"));
+    fs::remove_file(&link).expect("unlink");
+    fs::write(base.join("outside"), b"outside").expect("external file");
+    for target in [root.join(SETTINGS), std::path::PathBuf::from("../outside"), std::path::PathBuf::from("missing")] {
+        symlink(target, &link).expect("link");
+        assert!(digest().is_err());
+        fs::remove_file(&link).expect("unlink");
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let invalid = root.join(std::ffi::OsStr::from_bytes(b"bad-\xff"));
+        fs::write(&invalid, b"header").expect("non-UTF-8 filename");
+        assert_eq!(digest().expect_err("invalid SDK name").kind(), std::io::ErrorKind::InvalidData);
+        fs::remove_file(invalid).expect("remove invalid name");
+    }
+    let redirect = base.join("redirect");
+    symlink("../redirect", &link).expect("alias through parent");
+    symlink(root.join(SETTINGS), &redirect).expect("redirect to settings");
+    assert!(digest().is_err());
+    fs::remove_file(&link).expect("unlink alias");
+    assert_eq!(original, digest().expect("restored tree"));
+    let _socket = UnixListener::bind(root.join("special")).expect("socket");
+    assert!(digest().is_err());
+}
+
 const BETA: &str = "/Applications/Xcode-beta.app/Contents/Developer";
 const XCODE_SDKS: &str = "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs";
 const XCODE_SDK: &str = "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk";

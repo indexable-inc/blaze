@@ -147,7 +147,7 @@ impl bstd::error::Why for Ignore {
             Ignore::SecondStop => "second-stop: the pool already stopped on its first cause, which is kept and said; a cause met after it is not the stop's",
             Ignore::CaptureAfterFailure => "capture-after-failure: the test's run already failed and that error is returned; its spilled stderr file is in the command's own temp folder, removed whole at the command's end (`MineCleanup`)",
             Ignore::StopAfterFailure => "stop-after-failure: the test already failed in blaze and that error is returned; a child whose explicit stop was refused is still killed and reaped when its run is dropped",
-            Ignore::SecondClose => "second-close: a closing step of a run that did not stop (saying a stop, its summary, saving verified binary pairs) already failed and that error is returned; a later step's failure comes after the command already fails",
+            Ignore::SecondClose => "second-close: the command already returns the first failure from running or closing the test suite",
         }
     }
 }
@@ -1142,7 +1142,7 @@ fn look_test_pass<D: blaze_core::Driver>(
     let pass = cache.look_pass(suite, test)?;
     if let Some(digest) = pass.and_then(|pass| pass.output) {
         let Some(format) = machine.pass_output_format() else { return Ok(true) };
-        let Some(path) = machine.path_of_row(row) else { return Ok(true) };
+        let path = machine.path_of_row(row).ok_or_else(|| DriveError::One(OneError::NoRow { row }))?;
         let mut text = Covariant::new(cap::String::new(), alloc);
         blaze_run::report::passed_output(&mut text, format, path, cache.pass_output(digest)?).map_err(|_| DriveError::Print)?;
         print(text.as_bytes())?;
@@ -1732,6 +1732,11 @@ impl<R: RunOne, C: Fn() -> Nanos> Zygotes for OneEach<'_, R, C> {
             }
         }
         if self.batch.is_empty() && self.running.is_empty() {
+            // HybridJitZygotes polls for OS events before returning a local result.
+            // After Ready, a pure JIT batch can have no OS children at all.
+            if until <= (self.now)() {
+                return Ok(());
+            }
             return Err(RunError::Seam { call: "waiting on an empty test pool", errno: 0, suite: Some(self.suite) });
         }
         let mut context = Context::from_waker(Waker::noop());
@@ -1983,6 +1988,41 @@ mod pool_tests {
             self.live.set(self.live.get() - 1);
             Ok(RunOutcome::untraced(How::Reported(Said::Returned)))
         }
+    }
+
+    #[test]
+    fn second_jit_batch_completes_without_an_os_child() {
+        use crate::jit_test_runner::{HybridJitZygotes, IsolationRoute, RowSfiProbe, TestExecOutcome};
+
+        struct Local;
+        impl RowSfiProbe for Local {
+            fn classify_row(&self, _: u32) -> IsolationRoute {
+                IsolationRoute::InProcessJitSfi
+            }
+
+            fn run_in_process_row<'a>(&self, _: u32, _: Nanos, _: Alloc<'a>) -> Option<TestExecOutcome<'a>> {
+                Some(TestExecOutcome::Returned)
+            }
+        }
+
+        let heap = blaze_own::testing::heap().alloc();
+        let signals = Signals::default();
+        let children = Children { started: Cell::new(0), live: Cell::new(0), peak: Cell::new(0) };
+        let inner = OneEach::new(&children, &signals, || Nanos(1), heap, heap).expect("process heap");
+        let mut pool = HybridJitZygotes::new(inner, &Local, 1, heap);
+        pool.start(SuiteId(0), 1).expect("start");
+        for (row, test) in [(0, TestId([1; 32])), (1, TestId([2; 32]))] {
+            pool.ask(row, test, Nanos(100)).expect("ask");
+            pool.wait(Nanos(100)).expect("local completion");
+            if row == 0 {
+                assert!(matches!(pool.heard(0), Some(Heard::Ready)));
+            }
+            let at = if row == 0 { 1 } else { 0 };
+            assert!(matches!(pool.heard(at), Some(Heard::Ended(end)) if end.row == row && end.test == test));
+            pool.clear();
+        }
+        assert_eq!(children.started.get(), 0);
+        assert!(matches!(pool.wait(Nanos(100)), Err(RunError::Seam { .. })));
     }
 
     /// Each child's first turn occurs before any child's second. A serial adapter, an
@@ -5376,7 +5416,7 @@ impl<'a, 'm> DirtySuites<'a, 'm, bstd::io::LentDriver> {
         let status = match CODES {
             Codes::Pooled if want_workers > 1 && cx.workers() > 1 => {
                 let sync_typed = typed.sync_over(*ids);
-                pooled(cx, clock, rng, suites, bins, fronts.as_slice(), sync_typed, want_workers, root, procs, heap, make_watch, |pool, bin_suite_base, bin_child_base, prefetch_child_base, prefetch_slots| {
+                pooled(cx, err, clock, rng, suites, bins, fronts.as_slice(), sync_typed, want_workers, root, procs, heap, make_watch, |pool, bin_suite_base, bin_child_base, prefetch_child_base, prefetch_slots| {
                     run_dirty(
                         &sel_cx, fs, env, host, clock, err, suites, fronts.as_slice(), backing_heads, heap.shared(), bins, ids, typed, certificate, config, args, lent,
                         tables, watch, make_watch, frame, self.alloc, Some((pool, bin_suite_base, bin_child_base, prefetch_child_base, prefetch_slots)), &mut self.machine, self.pending_runs,
@@ -5394,37 +5434,56 @@ impl<'a, 'm> DirtySuites<'a, 'm, bstd::io::LentDriver> {
             }
         }?;
         self.cache.commit(ids)?;
+        // The command status aggregates all suites. Only a row's own verdict
+        // can authorize reuse, and filtered or refused rows have no verdict.
+        use crate::affected_tests::TestPassState;
+        use blaze_run::plan::Outcome;
+        let mut outcomes = with alloc = self.alloc { Scratch::with_capacity(self.machine.entries().len()) };
+        for entry in self.machine.entries() {
+            let flat = self.machine.ordinal(entry.test)?;
+            let missing = || DriveError::One(OneError::NoRow { row: flat });
+            let at = usize::try_from(flat).map_err(|_| missing())?;
+            let location = self.locations.get(at).ok_or_else(missing)?;
+            with alloc = self.alloc { outcomes.push(((location.suite.0, location.row), entry.outcome)); }
+        }
+        outcomes.sort_unstable_by_key(|&(key, _)| key);
         for (index, suite) in suites.iter().enumerate() {
             let Some(suite) = suite.as_ref() else { continue };
             let Some(&Some((cas_suite_id, cfg_digest))) = self.suite_cone_meta.get(index) else { continue };
             let mut cone_builder = crate::affected_tests::TestConeBuilder::new(self.alloc);
-            let suite_u32 = u32::try_from(index).unwrap_or(u32::MAX);
+            let suite_u32 = u32::try_from(index).map_err(|_| DriveError::TooManyRows { count: suites.len() })?;
             let suite_anchor = lib_key_to_item_key(LibKey(suite.unit.key.0));
-            cone_builder.add_item(suite_anchor, crate::affected_tests::ItemDigest(suite.unit.key.0.0));
+            let suite_digest = crate::affected_tests::ItemDigest(suite.unit.key.0.0);
+            cone_builder.add_item(suite_anchor, suite_digest);
             for row_idx in 0..suite.unit.tests.len() {
-                if let Ok(Some(row)) = suite.unit.tests.row(row_idx) {
-                    let test_item = lib_key_to_item_key(row.key);
-                    let item_digest = crate::affected_tests::ItemDigest(row.key.0.0);
-                    cone_builder.add_item(test_item, item_digest);
-                    cone_builder.add_edge(test_item, suite_anchor);
-                    let pass_digest = crate::affected_tests::compute_test_pass_digest(
-                        test_item,
-                        cfg_digest,
-                        &[(test_item, item_digest)],
-                    );
-                    let last_state = if status.passed() {
-                        crate::affected_tests::TestPassState::Passed { pass_digest }
-                    } else {
-                        crate::affected_tests::TestPassState::Failed
-                    };
-                    cone_builder.add_test(crate::affected_tests::TestConeEntry {
-                        test_item,
-                        test_id: TestId(row.key.0.0),
-                        suite_idx: suite_u32,
-                        row_idx: u32::try_from(row_idx).unwrap_or(u32::MAX),
-                        last_state,
-                    });
-                }
+                let row = record_row(suite.unit.tests, row_idx)?;
+                let row_idx = u32::try_from(row_idx).map_err(|_| DriveError::TooManyRows { count: suite.unit.tests.len() })?;
+                let test_item = lib_key_to_item_key(row.key);
+                let item_digest = crate::affected_tests::ItemDigest(row.key.0.0);
+                cone_builder.add_item(test_item, item_digest);
+                cone_builder.add_edge(test_item, suite_anchor);
+                let verdict = outcomes.binary_search_by_key(&(suite_u32, row_idx), |&(key, _)| key);
+                let last_state = match verdict.map(|at| outcomes[at].1) {
+                    Ok(Outcome::Cached(_) | Outcome::Passed { kept: Ok(()), .. }) => {
+                        // Hash the same sorted, distinct nodes as the edge recorded above.
+                        let mut cone = [(test_item, item_digest), (suite_anchor, suite_digest)];
+                        cone.sort_unstable_by_key(|&(item, _)| item);
+                        let count = if test_item == suite_anchor { 1 } else { 2 };
+                        TestPassState::Passed {
+                            pass_digest: crate::affected_tests::compute_test_pass_digest(test_item, cfg_digest, &cone[..count]),
+                        }
+                    }
+                    Ok(Outcome::Passed { kept: Err(_), .. }) => TestPassState::NotKept,
+                    Ok(Outcome::Failed { .. }) => TestPassState::Failed,
+                    Ok(Outcome::Ignored | Outcome::Bench) | Err(_) => TestPassState::Unverified,
+                };
+                cone_builder.add_test(crate::affected_tests::TestConeEntry {
+                    test_item,
+                    test_id: TestId(row.key.0.0),
+                    suite_idx: suite_u32,
+                    row_idx,
+                    last_state,
+                });
             }
             let cone_map = cone_builder.build(cfg_digest, self.alloc);
             crate::affected_tests::save_suite_cone(lent, cas_suite_id, self.checkout, &cone_map, self.alloc)
@@ -5444,6 +5503,7 @@ impl<'a, 'm> DirtySuites<'a, 'm, bstd::io::LentDriver> {
 #[expect(clippy::too_many_arguments, reason = "the command supplies the suites, helper binaries, workers' inputs, and the run")]
 fn pooled<'h, 'id: 'h, 'p>(
     cx: &Cx,
+    err: &bstd::out::Out,
     clock: &bstd::clock::Clock,
     rng: &mut bstd::rng::Rng,
     suites: &[Option<Suite<'_, 'h>>],
@@ -5526,17 +5586,32 @@ fn pooled<'h, 'id: 'h, 'p>(
         }
     };
     let ending = pool_cx.until(Deadline::after(clock.now().since_start(), END_WAIT));
-    let joined = scope.join(&ending);
-    let ran = started.map_err(multi_suite_drive_error)?;
-    let status = ran?;
-    if let Some((ended, fault)) = ended {
-        let _dropped = ended.map_err(DriveError::CodeWorkers)?;
-        if let Some(fault) = fault {
-            return Err(multi_suite_drive_error(MultiSuiteError::Relay(fault)));
+    let joined = scope.join(&ending).map_err(DriveError::CodeWorkers);
+    let mut result = started.map_err(multi_suite_drive_error).and_then(|ran| ran);
+    let (workers, relay) = match ended {
+        Some((workers, fault)) => (
+            workers.map(|_| ()).map_err(DriveError::CodeWorkers),
+            match fault {
+                Some(error) => Err(DriveError::Relay(error)),
+                None => Ok(()),
+            },
+        ),
+        None => (Ok(()), Ok(())),
+    };
+    // Keep the original error (especially Interrupted, which controls the exit
+    // status) and report every additional failure at its own shutdown step.
+    for (step, close) in [("joining code workers", workers), ("closing the code relay", relay), ("joining the worker scope", joined)] {
+        if let Err(error) = close {
+            if result.is_err() {
+                if let Err(write_error) = err.line(cx, format_args!("additional failure while {step}: {error}")) {
+                    bstd::error::ignored(write_error, Ignore::SecondClose);
+                }
+            } else {
+                result = Err(error);
+            }
         }
     }
-    joined.map_err(DriveError::CodeWorkers)?;
-    Ok(status)
+    result
 }
 
 /// Before the first run of a suite's test (row `flat`), loads that suite's verified pairs into

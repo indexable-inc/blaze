@@ -367,31 +367,31 @@ struct OfEdition<'o, 'v> {
     /// The file's outline in this edition; none when it is `fix::ITEM_GRAMMAR`'s and the file
     /// has its `grammar`, which is that outline.
     outline: Option<blaze_zir::file_items::Outline<'o>>,
-    /// Each item's (chain, order in the outline, start), sorted: made when the file holds more
+    /// Each item's (chain, order in the outline), sorted: made when the file holds more
     /// than one finding, so an item's chain is hashed once a file, not once a finding. The first
     /// of a chain in the outline's order is what `work::item_by_chain` finds.
-    chains: Option<Vec<(u64, u32, u32), &'v Frame>>,
+    chains: Option<Vec<(u64, usize), &'v Frame>>,
     /// The file's tokens in this edition (parser `file_tokens`): each key token's and each plain
     /// comment's (start, length) from the file's start.
     tokens: Option<(Vec<(u32, u32), &'v Frame>, Vec<(u32, u32), &'v Frame>)>,
 }
 
-/// The start today of the item whose chain is `chain` in `outline` (`work::item_by_chain`),
+/// The range today of the item whose chain is `chain` in `outline` (`work::item_by_chain`),
 /// from the file's chain table when `many` findings ask, made once.
-fn item_start<'v>(outline: &blaze_zir::file_items::Outline<'_>, chains: &mut Option<Vec<(u64, u32, u32), &'v Frame>>, text: &str, chain: u64, many: bool, file: &'v Frame) -> Option<u32> {
+fn item_range<'v>(outline: &blaze_zir::file_items::Outline<'_>, chains: &mut Option<Vec<(u64, usize), &'v Frame>>, text: &str, chain: u64, many: bool, file: &'v Frame) -> Option<blaze_surface::Range> {
     if !many {
         return crate::work::item_by_chain(outline, text, chain);
     }
     let table = chains.get_or_insert_with(|| {
         let items = outline.items();
         let mut table = Vec::with_capacity_in(items.len(), file);
-        // An outline's items are counted in u32 (blaze-surface `ItemIndex`).
-        table.extend(items.iter().enumerate().map(|(order, item)| (crate::work::item_chain(outline, item, text), order as u32, item.range.start)));
+        table.extend(items.iter().enumerate().map(|(order, item)| (crate::work::item_chain(outline, item, text), order)));
         table.sort_unstable();
         table
     });
-    let at = table.partition_point(|&(of, _, _)| of < chain);
-    table.get(at).filter(|&&(of, _, _)| of == chain).map(|&(_, _, start)| start)
+    let at = table.partition_point(|&(of, _)| of < chain);
+    let &(_, order) = table.get(at).filter(|&&(of, _)| of == chain)?;
+    Some(outline.items().get(order)?.range)
 }
 
 /// A scratch frame emptied for the next file or finding: the one place the print path lets go.
@@ -664,10 +664,9 @@ pub(crate) fn place_listed<'f>(cx: &Cx, root: &Dir<ReadWrite>, prints: &[Print<'
                         });
                         let OfEdition { outline, chains, tokens } = slot;
                         let outline = outline.as_ref().or(grammar.as_ref()).expect("an outline of the edition: the file's grammar, or the edition's own made above");
-                        // The item whose chain is `chain` in the outline of `edition`: its start today.
-                        match (item_start(outline, chains, text, chain, many, file), wanted[i].place) {
-                            (None, _) => None,
-                            (Some(place), Place::Tokens(_, _, at)) => {
+                        match item_range(outline, chains, text, chain, many, file) {
+                            None => None,
+                            Some(range) => if let Place::Tokens(_, _, at) = wanted[i].place {
                                 fn not_in_item() -> CliError {
                                     CliError::Text { what: "a body finding's token place is not in its item's text today (rule 71)" }
                                 }
@@ -675,7 +674,7 @@ pub(crate) fn place_listed<'f>(cx: &Cx, root: &Dir<ReadWrite>, prints: &[Print<'
                                     CliError::Text { what: "a file holding a body finding's token place is longer than token places count (u32::MAX bytes; rule 71)" }
                                 }
                                 fn not_at_token() -> CliError {
-                                    CliError::Text { what: "a body finding's item does not start at a token of its file's lex in its edition (print.rs `list_observing`, rule 71)" }
+                                    CliError::Text { what: "a body finding's item cuts a token or comment in its file's lex in its edition (print.rs `list_observing`, rule 71)" }
                                 }
                                 // The planted control (`with_a_lex_a_place`): a lex a place again.
                                 if lex_each_place() {
@@ -691,14 +690,15 @@ pub(crate) fn place_listed<'f>(cx: &Cx, root: &Dir<ReadWrite>, prints: &[Print<'
                                 }
                                 let (keys, comments) = tokens.as_ref().expect("the file's tokens in this edition, made above");
                                 let file_tokens = parser::token_key::FileTokens { keys: keys.as_slice(), comments: comments.as_slice() };
-                                let item_tokens = file_tokens.item(place).ok_or_else(not_at_token)?;
-                                let item = text.get(place as usize..).ok_or_else(not_in_item)?;
+                                let item = range.get(text).ok_or_else(not_in_item)?;
+                                let item_tokens = file_tokens.item_range(range.start..range.end).ok_or_else(not_at_token)?;
                                 let bytes = at.to_bytes_in(item_tokens, item).map_err(|_| not_in_item())?;
                                 let start = u32::try_from(bytes.start).map_err(|_| not_in_item())?;
                                 let end = u32::try_from(bytes.end).map_err(|_| not_in_item())?;
-                                Some((place, (start, end)))
-                            }
-                            (Some(place), _) => Some((place, own)),
+                                Some((range.start, (start, end)))
+                            } else {
+                                Some((range.start, own))
+                            },
                         }
                     }
                     // A lint unit's own range, given its children's lengths from today's outline.
@@ -711,7 +711,7 @@ pub(crate) fn place_listed<'f>(cx: &Cx, root: &Dir<ReadWrite>, prints: &[Print<'
                         let OfEdition { outline, chains, .. } = slot;
                         let outline = outline.as_ref().or(grammar.as_ref()).expect("an outline of the edition: the file's grammar, or the edition's own made above");
                         match chain {
-                            Some(chain) => item_start(outline, chains, text, chain, many, file).and_then(|start| crate::lints::own_to_item(outline, Some(start), own)),
+                            Some(chain) => item_range(outline, chains, text, chain, many, file).and_then(|range| crate::lints::own_to_item(outline, Some(range.start), own)),
                             None => crate::lints::own_to_item(outline, None, own),
                         }
                     }

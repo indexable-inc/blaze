@@ -33,8 +33,8 @@ const B_RS: &str = "/// The one.\npub fn only() -> u8 {\n    'c'\n}\n";
 /// as a body check makes it (engine_bodies.rs `FoundAt::Tokens`), and the item's chain.
 fn place_of(text: &str, needle: &str, frame: &Frame) -> (TokenPlace, u64) {
     let at = text.find(needle).expect("the needle is in the text");
-    let (item, _, chain) = crate::fix::item_of(text, at as u32, Some(EDITION), frame);
-    let item_text = &text[item as usize..];
+    let (item, end, chain) = crate::fix::item_of(text, at as u32, Some(EDITION), frame);
+    let item_text = &text[item as usize..end as usize];
     let from = at - item as usize;
     let place = TokenPlace::from_bytes(item_text, PARSER_EDITION, from..from + needle.len()).expect("the needle is whole tokens");
     (place, chain)
@@ -50,7 +50,7 @@ fn line_col(path: &str, text: &str, needle: &str) -> std::string::String {
 
 /// What one request prints of `findings` (path, the text its place was made in, needle) over
 /// the files `now` (path, text as it is today), in the agent's view: its stdout and its tally.
-fn printed(now: &[(&str, &str)], findings: &[(&str, &str, &str)]) -> (std::vec::Vec<u8>, Tally) {
+fn printed(now: &[(&str, &str)], findings: &[(&str, &str, &str)]) -> Result<(std::vec::Vec<u8>, Tally), CliError> {
     let io = Io::simulated(SimWorld::new(23, Limits::USUAL));
     let cx = io.cx(BUDGET, TASK_FRAME).expect("request context");
     let root = io.need_fs().expect("filesystem").root();
@@ -67,8 +67,21 @@ fn printed(now: &[(&str, &str)], findings: &[(&str, &str, &str)]) -> (std::vec::
         lines.placed_tokens(name, crate::work::SYNTAX, at, path.as_bytes(), chain, EDITION, b"expected an expression");
     }
     let mut shown = print::Shown::new(Caps::LINES, View::Agent, "/ws", frame);
-    let tally = print_all(&cx, &root, lines.blocks(), &mut shown, alloc, frame, &out).unwrap();
-    (io.script(|host| host.out.clone()).expect("simulated stdout"), tally)
+    let tally = print_all(&cx, &root, lines.blocks(), &mut shown, alloc, frame, &out)?;
+    Ok((io.script(|host| host.out.clone()).expect("simulated stdout"), tally))
+}
+
+#[test]
+fn a_stale_token_place_cannot_land_in_the_next_item() {
+    // Token seven of first used to be y. In an unbounded suffix it now names second.
+    let before = "fn prior() {} fn first() { x; y; } fn second() {}";
+    let now = [("a.rs", "fn prior() {} fn first() {} fn second() {}")];
+    let rows = [("a.rs", before, "y"), ("a.rs", before, "second")];
+    for findings in [&rows[..1], &rows[..]] {
+        assert!(matches!(printed(&now, findings), Err(CliError::Text {
+            what: "a body finding's token place is not in its item's text today (rule 71)"
+        })));
+    }
 }
 
 /// ONE LEX A FILE: three token places in two files are made bytes from two lexes, one a file,
@@ -79,7 +92,7 @@ fn printed(now: &[(&str, &str)], findings: &[(&str, &str, &str)]) -> (std::vec::
 fn a_file_is_lexed_once_however_many_places_it_holds() {
     let files = [("a.rs", A_RS), ("b.rs", B_RS)];
     let findings = [("a.rs", A_RS, "true"), ("a.rs", A_RS, "\"no\""), ("b.rs", B_RS, "'c'")];
-    let (bytes, tally) = printed(&files, &findings);
+    let (bytes, tally) = printed(&files, &findings).unwrap();
     let said = core::str::from_utf8(&bytes).unwrap();
     for (path, text, needle) in findings {
         let at = line_col(path, text, needle);
@@ -90,7 +103,7 @@ fn a_file_is_lexed_once_however_many_places_it_holds() {
     assert_eq!(placing.lexed, 2, "IL2: one lex a file, not one a place: {placing:?}");
     assert!(placing.lexed <= placing.placed, "IL2: L <= R: {placing:?}");
     println!("lines: placed {}, lexed {} for {} token place(s)", placing.placed, placing.lexed, findings.len());
-    let (again, control) = print::with_a_lex_a_place(|| printed(&files, &findings));
+    let (again, control) = print::with_a_lex_a_place(|| printed(&files, &findings)).unwrap();
     assert_eq!(control.tail.placing.lexed, 3, "IL2 CONTROL: a lex a place counts one a place: {:?}", control.tail.placing);
     assert_eq!(again, bytes, "IL2 CONTROL: the table and a lex a place print the same bytes");
     let profile = tally.tail.line(tally.listed, &Frame::with_reserve(1 << 16, bstd::mem::Tag::Other).unwrap()).as_str().to_owned();
@@ -106,8 +119,8 @@ fn a_stored_place_prints_at_its_line_in_todays_text() {
     let stored = [("a.rs", A_RS, "true"), ("b.rs", B_RS, "'c'")];
     let fresh = [("a.rs", A_RS_GROWN, "true"), ("b.rs", B_RS, "'c'")];
     let now = [("a.rs", A_RS_GROWN), ("b.rs", B_RS)];
-    let (edited, tally) = printed(&now, &stored);
-    let (oracle, _) = printed(&now, &fresh);
+    let (edited, tally) = printed(&now, &stored).unwrap();
+    let (oracle, _) = printed(&now, &fresh).unwrap();
     assert_eq!(edited, oracle, "IL2: the stored places print as a fresh request's");
     let said = core::str::from_utf8(&edited).unwrap();
     let (before, after) = (line_col("a.rs", A_RS, "true"), line_col("a.rs", A_RS_GROWN, "true"));
@@ -142,13 +155,13 @@ fn every_place_from_the_table_is_the_items_own_lex() {
     assert!(outline.items().len() >= 6, "the text's items: {}", outline.items().len());
     for item in outline.items() {
         let start = item.range.start;
-        let text = &TEXT[start as usize..];
+        let text = item.range.get(TEXT).expect("an item is a whole slice of its file");
         let count = match (TokenPlace { first: u32::MAX, last: u32::MAX, inside: None }).to_bytes(text, PARSER_EDITION) {
             Err(parser::token_key::PlaceError::PastEnd { tokens, .. }) => tokens,
             other => panic!("a place past every token is refused as past the end: {other:?}"),
         };
-        let own = tokens.item(start).expect("an item starts at a token of its file's lex");
-        let other = shifted.item(start);
+        let own = tokens.item_range(start..item.range.end).expect("an item contains whole tokens of its file's lex");
+        let other = shifted.item_range(start..item.range.end);
         for first in 0..count.min(40) {
             for last in first..(first + 4).min(count + 1) {
                 for inside in [None, Some((0, 1))] {

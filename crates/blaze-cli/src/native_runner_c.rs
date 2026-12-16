@@ -189,8 +189,8 @@ pub(crate) type LinuxSysrootResolver<'e> = &'e (dyn Fn() -> Result<Option<crate:
 /// non-Darwin cross-sysroot (`BLAZE_SYSROOT_<TRIPLE>` / `~/.blaze/sysroots/<triple>`).
 #[derive(Clone, Copy)]
 pub(crate) enum TargetSdk<'e> {
-    Macos(blaze_apple_sdk::Sdk<'e>),
-    PinnedDarwin(blaze_apple_sdk::Sdk<'e>),
+    Macos(blaze_apple_sdk::Sdk<'e>, &'e std::sync::OnceLock<std::io::Result<ContentId>>),
+    PinnedDarwin(blaze_apple_sdk::Sdk<'e>, &'e std::sync::OnceLock<std::io::Result<ContentId>>),
     LinuxHost(LinuxSysrootResolver<'e>),
     PinnedCross { env_override: Option<&'e str> },
 }
@@ -198,17 +198,27 @@ pub(crate) enum TargetSdk<'e> {
 /// Target sysroot identity bytes hashed into `Toolchain::sdk` and `Setup::sdk_digest`.
 #[derive(Clone, Copy)]
 enum SdkKey {
-    Macos([u8; blaze_apple_sdk::SdkId::KEY_LEN]),
-    LinuxHost([u8; 32]),
-    Pinned([u8; 32]),
+    Digest([u8; 32]),
+    // run_tasks verifies the version/build pin before independently hashing the tree.
+    // A built-record hit skips run_tasks, so it must already bind the tree here.
+    PinnedDarwin { digest: [u8; 32], identity: [u8; blaze_apple_sdk::SdkId::KEY_LEN] },
 }
 
 impl SdkKey {
+    fn darwin_digest<'s>(
+        folder: &str,
+        snapshot: &std::sync::OnceLock<std::io::Result<ContentId>>,
+        identity: &[u8; blaze_apple_sdk::SdkId::KEY_LEN],
+        scratch: &'s Frame,
+    ) -> Result<[u8; 32], CTaskWhy<'s>> {
+        let tree = snapshot.get_or_init(|| crate::sdk::darwin_tree_digest(folder)).as_ref()
+            .map_err(|e| CTaskWhy::Setup { words: kept_display(scratch, Some(folder), e) })?;
+        Ok(Hasher::new("blaze-cli Darwin C task SDK 1").part(identity).id(tree).finish().0)
+    }
+
     fn as_bytes(&self) -> &[u8] {
         match self {
-            SdkKey::Macos(bytes) => bytes,
-            SdkKey::LinuxHost(bytes) => bytes,
-            SdkKey::Pinned(bytes) => bytes,
+            SdkKey::Digest(bytes) | SdkKey::PinnedDarwin { digest: bytes, .. } => bytes,
         }
     }
 }
@@ -366,7 +376,7 @@ fn set_up<'e, 'w>(
     )
     .map_err(|e| CTaskWhy::Setup { words: kept_display(scratch, None, &e) })?;
     let (setting, sdk_key, linux_pin) = match sdk {
-        TargetSdk::Macos(apple_sdk) => {
+        TargetSdk::Macos(apple_sdk, snapshot) => {
             let setting = command_native_setting_with_link(
                 home,
                 apple_sdk.folder(),
@@ -376,9 +386,10 @@ fn set_up<'e, 'w>(
                 alloc,
             )
             .map_err(|e| CTaskWhy::Setup { words: kept_display(scratch, None, &e) })?;
-            (setting, SdkKey::Macos(apple_sdk.identity().key()), None)
+            let digest = SdkKey::darwin_digest(setting.sdk.as_str(), snapshot, &apple_sdk.identity().key(), scratch)?;
+            (setting, SdkKey::Digest(digest), None)
         }
-        TargetSdk::PinnedDarwin(apple_sdk) => {
+        TargetSdk::PinnedDarwin(apple_sdk, snapshot) => {
             let id_key = apple_sdk.identity().key();
             let sha256 = blaze_sha256::digest(&id_key);
             let verified = blaze_build_script::toolchain::verify_pinned_sysroot(
@@ -397,7 +408,8 @@ fn set_up<'e, 'w>(
                 alloc,
             )
             .map_err(|e| CTaskWhy::Setup { words: kept_display(scratch, None, &e) })?;
-            (setting, SdkKey::Macos(id_key), None)
+            let digest = SdkKey::darwin_digest(setting.sdk.as_str(), snapshot, &id_key, scratch)?;
+            (setting, SdkKey::PinnedDarwin { digest, identity: id_key }, None)
         }
         TargetSdk::LinuxHost(resolve) => {
             let (sdk_folder, link) = match resolve().map_err(|e| CTaskWhy::Setup { words: kept_display(scratch, None, &e) })? {
@@ -419,7 +431,7 @@ fn set_up<'e, 'w>(
                     words: kept_parts(scratch, &["Linux host sysroot digest is malformed: ", setting.sdk_version.as_str()]),
                 })?;
             let pin = LinuxSysrootPin { dir: sdk_folder, link, expected_digest: bytes };
-            (setting, SdkKey::LinuxHost(bytes), Some(pin))
+            (setting, SdkKey::Digest(bytes), Some(pin))
         }
         TargetSdk::PinnedCross { env_override } => {
             if env_override.is_none_or(|v| v.trim_end_matches('/').is_empty())
@@ -460,7 +472,7 @@ fn set_up<'e, 'w>(
                 alloc,
             )
             .map_err(|e| CTaskWhy::Setup { words: kept_display(scratch, None, &e) })?;
-            (setting, SdkKey::Pinned(sha256), None)
+            (setting, SdkKey::Digest(sha256), None)
         }
     };
     let mut clang = Covariant::new(String::new(), alloc);
@@ -929,6 +941,10 @@ pub(crate) fn built_for<'s, 'm: 's>(
     let cc_cache = cc_cache_for(c.home_root, &outputs, roots);
     let mut on = OnCStore::new(store, &cx, cc_cache, setup.linux_pin.is_some(), alloc);
     let trees = trees.unwrap_or(native_c_tasks::TreeTools { tools: &[], keys: &[], os_build: "" });
+    let toolchain = match &sdk_key {
+        SdkKey::Digest(_) => toolchain,
+        SdkKey::PinnedDarwin { identity, .. } => Toolchain { sdk: identity, ..toolchain },
+    };
     let ran_tasks = native_c_tasks::run_tasks(&setting, package, &outputs, &sources, roots, demand_text.as_slice(), &toolchain, &trees, &mut on, alloc);
     let run = match ran_tasks {
         Ok(run) => run,
@@ -1882,6 +1898,35 @@ mod checkout_tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn darwin_built_key_tracks_headers_before_task_lookup() {
+        let sdk = TempDir::new("darwin");
+        let settings = r#"{"Version":"26.5"}"#;
+        let version = "<key>ProductBuildVersion</key><string>25F70</string>";
+        sdk.write(blaze_apple_sdk::SETTINGS, settings.as_bytes());
+        sdk.write(blaze_apple_sdk::SYSTEM_VERSION, version.as_bytes());
+        let (_, id) = blaze_apple_sdk::identity_of(settings, version).expect("SDK identity");
+        let scratch = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("scratch frame");
+        let built = |key: SdkKey| {
+            let toolchain = Toolchain {
+                kind: CompilerKind::ShelfClang, compiler: [1; 32], sdk: key.as_bytes(), target: "aarch64-apple-darwin",
+            };
+            let pinned = Pinned { source: [2; 32], files: [3; 32] };
+            c_tasks_built::built_key(ContentId([4; 32]), &toolchain, pinned, &[], &[], None)
+        };
+        let keys = || {
+            let identity = id.key();
+            let digest = SdkKey::darwin_digest(sdk.path_str(), &std::sync::OnceLock::new(), &identity, &scratch).expect("SDK tree");
+            (built(SdkKey::Digest(digest)), built(SdkKey::PinnedDarwin { digest, identity }))
+        };
+        sdk.write("usr/include/api.h", b"#define API 1");
+        let first = keys();
+        sdk.write("usr/include/api.h", b"#define API 2");
+        let second = keys();
+        assert_ne!(first.0, second.0);
+        assert_ne!(first.1, second.1);
     }
 
     #[test]

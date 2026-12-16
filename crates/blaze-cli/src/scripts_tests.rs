@@ -199,6 +199,29 @@ fn scripts_a_native_runs_key_holds_the_sdks_version_not_its_folder() {
     println!("sdk keyed by version");
 }
 
+#[test]
+fn script_sources_change_with_the_darwin_tree_for_the_same_sdk_build() {
+    use blaze_ids::ContentId;
+    use super::{RanAs, darwin_parts};
+
+    let (_, id) = blaze_apple_sdk::identity_of(
+        r#"{"Version":"27.2"}"#,
+        "<key>ProductBuildVersion</key><string>26B118</string>",
+    ).expect("SDK metadata");
+    let keys = [
+        (ContentId([1; 32]), ContentId([2; 32]), RanAs::Native),
+        (ContentId([3; 32]), ContentId([4; 32]), RanAs::Native),
+    ];
+    let before = darwin_parts(keys.into_iter(), id, &"05".repeat(32));
+    let after = darwin_parts(keys.into_iter(), id, &"06".repeat(32));
+    assert_eq!(before.len(), keys.len());
+    assert_eq!(after.len(), keys.len());
+    for ((name, source), (next_name, next_source)) in before.iter().zip(after.iter()) {
+        assert_eq!(name, next_name);
+        assert_ne!(source, next_source);
+    }
+}
+
 /// Linux `NativeSysrootId::LinuxHost` keys native `Script` tasks by the 32-byte sysroot content
 /// digest (Rule 21), moves when `sdk_version` changes, distinguishes missing Linux sysroot
 /// (`None`) cleanly, ignores macOS `SDKROOT` on Linux hosts, and refuses deferred `Ok(None)`

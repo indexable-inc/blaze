@@ -2,7 +2,7 @@
   "crate": "blaze-cli",
   "status": "dirty",
   "wave": 3,
-  "last_pr": 3931,
+  "last_pr": 3962,
   "fixed": [
     {
       "pr": 3871,
@@ -132,6 +132,32 @@
         "crates/blaze-cli/src/toolchain/ensure.rs",
         "crates/blaze-cli/src/unused_deps.rs"
       ]
+    },
+    {
+      "pr": 3962,
+      "lane": "H98",
+      "severity": "P1",
+      "summary": "Wire #3927 print.rs item bounds, #3926 Darwin SDK tree digest, #3929 try_encode_par fixtures, and #3921 Plan::done() completion/error contracts, plus test_cache/test_drive/ELF hardening",
+      "mechanism": "Bounded print.rs diagnostic token lookups to FileTokens::item_range instead of unbounded &text[place..] (#3927); folded a deterministic, command-cached Darwin SDK tree digest (rejecting absolute/escaping/dangling symlinks and special files without leaking host paths) into native image, C-task, script, and probe keys while preserving pinned Darwin SDK identity verification (#3926); migrated 5 non-excluded test/probe fixtures to fallible pages::try_encode_par and confirmed excluded engine_answer.rs is the sole remaining encode_par caller (#3929); hardened test_loop.rs, test_drive.rs, and test_cache.rs against Plan::done() inventory re-entry, skipped-pass invalidation, suite-dependency pass digests, missing output-replay rows, deadline/reap handling, idle JIT polling, shutdown errors, and per-row affected-test recording (#3921); bounded ELF PT_DYNAMIC arithmetic and rejected invalid/unterminated DT_NEEDED strings in engine_native.rs.",
+      "files": [
+        "crates/blaze-cli/src/engine_check.rs",
+        "crates/blaze-cli/src/engine_native.rs",
+        "crates/blaze-cli/src/engine_scripts.rs",
+        "crates/blaze-cli/src/main.rs",
+        "crates/blaze-cli/src/native_runner_c.rs",
+        "crates/blaze-cli/src/print.rs",
+        "crates/blaze-cli/src/scripts.rs",
+        "crates/blaze-cli/src/scripts_tests.rs",
+        "crates/blaze-cli/src/sdk.rs",
+        "crates/blaze-cli/src/test_cache.rs",
+        "crates/blaze-cli/src/test_drive.rs",
+        "crates/blaze-cli/src/test_loop.rs",
+        "crates/blaze-cli/src/tests/engine_bases_worktrees_tests.rs",
+        "crates/blaze-cli/src/tests/engine_check_tests.rs",
+        "crates/blaze-cli/src/tests/engine_lines_replay_tests.rs",
+        "crates/blaze-cli/src/tests/sdk_tests.rs",
+        "crates/blaze-cli/src/work.rs"
+      ]
     }
   ],
   "open": [
@@ -162,23 +188,24 @@
     },
     {
       "severity": "P1",
-      "summary": "Propagate Plan::done() completion/error contract cleanly from blaze-run into CLI scheduling",
+      "summary": "Switch crates/blaze-cli/src/engine_answer.rs caller of blaze_engine::pages::encode_par to fallible pages::try_encode_par",
       "files": [
-        "crates/blaze-cli/src/test_loop.rs"
+        "crates/blaze-cli/src/engine_answer.rs"
       ],
-      "blocked_by": "blaze-run"
+      "blocked_by": "HC12 (crates/blaze-cli/src/engine_answer.rs)"
     }
   ],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "blaze-lazy-demand has been extracted out of blaze-cli (#3871); all in-crate Wave-2/3 P0/P1 findings outside the HC12/H71 scope and the ExportRunner cross-crate P1 are resolved (#3891, #3904, #3931), leaving 4 cross-crate P1s blocked on companion crates."
+    "notes": "blaze-lazy-demand has been extracted out of blaze-cli (#3871); Wave-2/3 in-crate findings and newly-landed #3927/#3926/#3929/#3921 upstream wirings outside HC12/H94 scope are resolved (#3891, #3904, #3931, #3962), leaving 3 cross-crate P1s blocked on companion crates plus the engine_answer.rs try_encode_par migration owned by HC12."
   },
   "conclusions": [
     "Today::out propagates failures explicitly and blaze live tracks PendingEdit/HotPatchAck (#3871).",
     "Demand scheduling core now lives in blaze-lazy-demand (#3871).",
     "H19 (#3891) fixed 18 P0/P1 test-cache, build-lock, sysroot, GC, store, and demand bugs by construction.",
     "H58 (#3904) fixed all 8 remaining in-crate Wave-2 P1 findings (sysroot section digests, Darwin .tbd image_key digests, atomic signed stdlib envelopes, singleflight CommandLent refresh handoff, structured compile_fail,E#### checks, daemon cancellation and backpressured output, JIT launcher digest+exec checks, and O(1) child lifecycle + ModuleOrigin).",
-    "H72 (#3931) closed the ExportRunner cross-crate Result propagation P1, migrated all 60 permitted BrandedAlloc::new sites to BrandedAlloc::scope, and hardened remaining CLI subcommands and build/store helpers."
+    "H72 (#3931) closed the ExportRunner cross-crate Result propagation P1, migrated all 60 permitted BrandedAlloc::new sites to BrandedAlloc::scope, and hardened remaining CLI subcommands and build/store helpers.",
+    "H98 (#3962) wired #3927 bounded print.rs token lookups, #3926 command-cached Darwin SDK tree digests into outer native/C-task/script/probe keys, #3929 try_encode_par in all non-excluded fixtures (confirming engine_answer.rs is the sole remaining encode_par caller), #3921 Plan::done() completion/error contracts across test_loop/test_drive/test_cache (closing the blaze-run open item), and ELF PT_DYNAMIC/DT_NEEDED bounds in engine_native.rs."
   ]
 }
