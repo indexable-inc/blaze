@@ -35,9 +35,9 @@ pub(crate) struct Pool<'a> {
 }
 
 impl<'a> Pool<'a> {
-    /// The client's idle list, made once in `alloc` and never grown past `most`.
+    /// Grow only for actual idle sockets. The configured ceiling may be usize::MAX.
     pub(crate) fn new(most: usize, keep: Duration, alloc: SharedAlloc<'a>) -> Pool<'a> {
-        Pool { idle: VecDeque::with_capacity_in(most, alloc), most, keep }
+        Pool { idle: VecDeque::new_in(alloc), most, keep }
     }
 
     /// The connection to `origin` idle the shortest, taken out.
@@ -49,7 +49,7 @@ impl<'a> Pool<'a> {
     /// Keeps `conn`, idle from `now`: the connection that goes for it (the one idle longest,
     /// when the pool is full; `conn` itself, when it keeps none), for the client to close.
     pub(crate) fn put(&mut self, origin: Origin<'a>, conn: ConnId, now: Duration) -> Option<ConnId> {
-        if self.most == 0 {
+        if self.most == 0 || self.keep.is_zero() || now == Duration::MAX {
             return Some(conn);
         }
         let gone = if self.idle.len() >= self.most {
@@ -68,10 +68,7 @@ impl<'a> Pool<'a> {
 
     /// The connections idle for `keep` or longer at `now`, taken out, idle longest first.
     pub(crate) fn expire(&mut self, now: Duration, gone: &mut Vec<ConnId, SharedAlloc<'a>>) {
-        while let Some(first) = self.idle.front() {
-            if now.saturating_sub(first.since) < self.keep {
-                break;
-            }
+        while self.next_expiry().is_some_and(|due| due <= now) {
             if let Some(it) = self.idle.pop_front() {
                 gone.push(it.conn);
             }

@@ -384,3 +384,66 @@ fn size_updates_are_checked() {
     assert_eq!(decode(&mut d, &hex("80")), Some(Halt::Fault(HpackFault::IndexZero)));
     assert_eq!(decode(&mut d, &hex("be")), Some(Halt::Fault(HpackFault::IndexOutOfRange { index: 62, entries: 61 })));
 }
+
+#[test]
+fn integer_boundaries_and_redundant_groups() {
+    for n in 1..=8 {
+        let mut out = Buffer::new_in(alloc());
+        with alloc = out.alloc() { put_int(&mut out, 0, n, u32::MAX).expect("maximum"); }
+        assert_eq!(get_int(out.as_slice(), &mut 0, n), Ok(u32::MAX));
+        let mut flagged = Buffer::new_in(alloc());
+        with alloc = flagged.alloc() { put_int(&mut flagged, 0xff, n, 0).expect("flagged zero"); }
+        assert_eq!(flagged.as_slice(), &[!(u8::MAX >> (8 - n))]);
+        assert_eq!(get_int(flagged.as_slice(), &mut 0, n), Ok(0));
+    }
+    for n in [0, 9, 32, 255] {
+        let mut out = Buffer::new_in(alloc());
+        with alloc = out.alloc() { assert!(put_int(&mut out, 0, n, 1).is_err()); }
+        assert_eq!(get_int(&[1], &mut 0, n), Err(HpackFault::IntegerOverflow));
+    }
+    assert_eq!(get_int(&[31, 0], &mut 0, 5), Ok(31));
+    let mut at = 0;
+    assert_eq!(get_int(&[31, 128, 0, 1], &mut at, 5), Ok(31));
+    assert_eq!(at, 3);
+    assert_eq!(get_int(&[31, 129, 128, 128, 128, 0], &mut 0, 5), Ok(32));
+    assert_eq!(get_int(&[31, 128, 128, 128, 128, 128], &mut 0, 5), Err(HpackFault::IntegerOverflow));
+}
+
+#[test]
+fn acknowledged_shrink_survives_a_raise_before_the_next_block() {
+    use crate::hpack::Halt;
+    let mut decoder = Decoder::new(100, alloc());
+    let mut fields = Fields::new_in(alloc());
+    decoder.decode(&hex("40 01 61 01 62"), &mut fields, 34).expect("seed table");
+    decoder.set_allowed(0);
+    decoder.set_allowed(100);
+    assert_eq!(
+        decoder.decode(&hex("3f 45"), &mut fields, 0),
+        Err(Halt::Fault(HpackFault::SizeOverMax { size: 100, most: 0 }))
+    );
+    decoder.decode(&hex("20 3f 45"), &mut fields, 0).expect("minimum then final");
+    assert_eq!(decoder.table().max(), 100);
+    assert_eq!(decoder.table().size(), 0);
+}
+
+#[test]
+fn discarded_literals_still_validate_and_update_the_table() {
+    use crate::hpack::Halt;
+    let mut d = Decoder::new(34, alloc());
+    let mut fields = Fields::new_in(alloc());
+    // "a: b" fits the table. "a: 00" uses its indexed name and exceeds it by one.
+    let block = hex("40 01 61 01 62 7e 82 00 3f");
+    let decoded = d.decode(&block, &mut fields, 0).expect("count discarded literals");
+    assert_eq!(decoded.list_size, 69);
+    assert!(decoded.over);
+    assert_eq!(fields.iter().count(), 0);
+    assert_eq!(d.table().size(), 0);
+    assert_eq!(
+        d.decode(&hex("01 81 00"), &mut fields, 0),
+        Err(Halt::Fault(HpackFault::HuffmanPadding))
+    );
+    assert_eq!(
+        d.decode(&hex("01 84 ff ff ff ff"), &mut fields, 0),
+        Err(Halt::Fault(HpackFault::HuffmanEos))
+    );
+}

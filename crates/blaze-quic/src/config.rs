@@ -52,19 +52,25 @@ impl Default for TransportConfig {
 impl TransportConfig {
     /// Set `max_idle_timeout`, validating that its milliseconds fit in a QUIC `VarInt`.
     pub fn max_idle_timeout(&mut self, timeout: Option<Duration>) -> Result<&mut Self, ()> {
-        if let Some(d) = timeout
-            && d.as_millis() > u128::from(VARINT_MAX)
-        {
+        if timeout.is_some_and(|d| d.as_millis() > u128::from(VARINT_MAX)) {
             return Err(());
         }
-        self.max_idle_timeout = timeout;
+        self.max_idle_timeout = timeout.filter(|d| d.as_millis() != 0);
         Ok(self)
     }
 
     /// Set periodic keep-alive `PING` interval.
     pub fn keep_alive_interval(&mut self, interval: Option<Duration>) -> &mut Self {
-        self.keep_alive_interval = interval;
+        self.keep_alive_interval = interval.filter(|d| !d.is_zero());
         self
+    }
+
+    // Public fields can bypass the setters. Interpret zero as disabled, matching the
+    // millisecond wire value for idle timeout and avoiding a perpetual PING deadline.
+    pub(crate) fn normalize_timers(&mut self) -> Result<(), ()> {
+        self.max_idle_timeout(self.max_idle_timeout)?;
+        self.keep_alive_interval(self.keep_alive_interval);
+        Ok(())
     }
 }
 

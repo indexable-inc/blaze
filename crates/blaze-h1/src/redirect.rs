@@ -17,9 +17,10 @@ use crate::error::Why;
 pub struct Redirects {
     /// The most redirects followed for one request.
     pub most: u8,
-    /// Whether a redirect may change the scheme.
+    /// Whether HTTP may redirect to HTTPS. HTTPS may never downgrade to HTTP.
     pub cross_scheme: bool,
-    /// Whether a redirect may change the host or port.
+    /// Whether a redirect may change scheme, host or effective port. A scheme change
+    /// also requires `cross_scheme`.
     pub cross_origin: bool,
 }
 
@@ -62,6 +63,8 @@ impl Follow {
 
     /// Where a response of `status` with `location` sends a request sent to `from`: `None` if it
     /// is no redirect, else the next hop, or why it is not followed.
+    /// The caller must check its permissions for each destination and drop credentials
+    /// (including Authorization and Cookie) on an origin change. A hop carries no headers.
     pub fn next<'a>(&mut self, from: Origin<'a>, status: u16, location: Option<&'a [u8]>) -> Result<Option<Hop<'a>>, Why> {
         if !is_redirect(status) {
             return Ok(None);
@@ -70,11 +73,14 @@ impl Follow {
         if self.hops >= self.policy.most {
             return Err(Why::RedirectsOver { most: self.policy.most });
         }
+        let source = endpoint(from).ok_or(Why::Location)?;
         let hop = parse(from, location)?;
-        if !hop.origin.scheme.eq_ignore_ascii_case(from.scheme) && !self.policy.cross_scheme {
+        let destination = endpoint(hop.origin).ok_or(Why::Location)?;
+        let change = !hop.origin.scheme.eq_ignore_ascii_case(from.scheme);
+        if change && (!self.policy.cross_scheme || from.scheme.eq_ignore_ascii_case("https")) {
             return Err(Why::RedirectScheme);
         }
-        if !same_authority(hop.origin, from) && !self.policy.cross_origin {
+        if !self.policy.cross_origin && (change || !source.same(destination)) {
             return Err(Why::RedirectOrigin);
         }
         self.hops += 1;
@@ -84,23 +90,17 @@ impl Follow {
 
 fn parse<'a>(from: Origin<'a>, location: &'a [u8]) -> Result<Hop<'a>, Why> {
     let text = core::str::from_utf8(location).map_err(|_| Why::Location)?;
-    if text.bytes().any(|b| b <= b' ' || b == 0x7f) {
+    if !text.bytes().all(|b| b.is_ascii_graphic() && b != b'\\') {
         return Err(Why::Location);
     }
-    let text = text.split('#').next().unwrap_or("");
-    let (scheme, rest) = match text.find("://") {
-        Some(i) if is_scheme(&text[..i]) => (&text[..i], &text[i + 3..]),
-        _ => match text.strip_prefix("//") {
-            Some(rest) => (from.scheme, rest),
-            None if text.starts_with('/') => return Ok(Hop { origin: from, target: text }),
-            None => return Err(Why::Location),
-        },
+    let text = text.split_once('#').map_or(text, |(url, _)| url);
+    let (scheme, rest) = match text.strip_prefix("//") {
+        Some(rest) => (from.scheme, rest),
+        None if text.starts_with('/') => return Ok(Hop { origin: from, target: text }),
+        None => text.split_once("://").ok_or(Why::Location)?,
     };
     let end = rest.find(['/', '?']).unwrap_or(rest.len());
     let authority = &rest[..end];
-    if authority.is_empty() || authority.contains('@') {
-        return Err(Why::Location);
-    }
     let target = match &rest[end..] {
         "" => "/",
         t if t.starts_with('?') => return Err(Why::Location),
@@ -109,21 +109,66 @@ fn parse<'a>(from: Origin<'a>, location: &'a [u8]) -> Result<Hop<'a>, Why> {
     Ok(Hop { origin: Origin { scheme, authority }, target })
 }
 
-fn is_scheme(s: &str) -> bool {
-    let mut bytes = s.bytes();
-    bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
-        && bytes.all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b))
+enum Host<'a> {
+    Name(&'a str),
+    V6(core::net::Ipv6Addr),
 }
 
-/// Whether two authorities name one host and port, each scheme's default port written or not.
-fn same_authority(a: Origin<'_>, b: Origin<'_>) -> bool {
-    fn bare(o: Origin<'_>) -> &str {
-        let default = match () {
-            () if o.scheme.eq_ignore_ascii_case("http") => ":80",
-            () if o.scheme.eq_ignore_ascii_case("https") => ":443",
-            () => return o.authority,
-        };
-        o.authority.strip_suffix(default).unwrap_or(o.authority)
+pub(crate) struct Endpoint<'a> {
+    host: Host<'a>,
+    port: u16,
+}
+
+impl Endpoint<'_> {
+    pub(crate) fn same(&self, other: Endpoint<'_>) -> bool {
+        self.port == other.port && match (&self.host, &other.host) {
+            (Host::Name(a), Host::Name(b)) => a.eq_ignore_ascii_case(b),
+            (Host::V6(a), Host::V6(b)) => a == b,
+            (Host::Name(_), Host::V6(_)) | (Host::V6(_), Host::Name(_)) => false,
+        }
     }
-    bare(a).eq_ignore_ascii_case(bare(b))
+}
+
+/// The Host field and URL authorities accept the same host and optional decimal port.
+/// Userinfo and encoded delimiters are outside that grammar.
+pub(crate) fn endpoint<'a>(origin: Origin<'a>) -> Option<Endpoint<'a>> {
+    let default = if origin.scheme.eq_ignore_ascii_case("https") {
+        443
+    } else if origin.scheme.eq_ignore_ascii_case("http") {
+        80
+    } else {
+        return None;
+    };
+    let authority = origin.authority;
+    let (host, suffix) = if let Some(rest) = authority.strip_prefix('[') {
+        let (literal, suffix) = rest.split_once(']')?;
+        let address = match literal.parse::<core::net::Ipv6Addr>() {
+            Ok(address) => address,
+            Err(_) => return None,
+        };
+        (Host::V6(address), suffix)
+    } else {
+        let (host, suffix) = authority.split_at(authority.find(':').unwrap_or(authority.len()));
+        let name = host.strip_suffix('.').unwrap_or(host);
+        if name.split('.').any(|label| {
+            label.is_empty() || label.starts_with('-') || label.ends_with('-')
+                || !label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        }) {
+            return None;
+        }
+        (Host::Name(host), suffix)
+    };
+    let port = if suffix.is_empty() {
+        default
+    } else {
+        let digits = suffix.strip_prefix(':')?;
+        if !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        match digits.parse::<u16>() {
+            Ok(port) if port != 0 => port,
+            Ok(_) | Err(_) => return None,
+        }
+    };
+    Some(Endpoint { host, port })
 }

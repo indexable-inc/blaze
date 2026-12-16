@@ -302,11 +302,60 @@ fn varint_roundtrip_all_widths() {
         let mut buf = [0u8; 8];
         let written = vi.encode(&mut buf).unwrap();
         assert_eq!(written, expected_len);
+        for end in 0..written {
+            assert!(VarInt::decode(&buf[..end]).is_none());
+            assert!(vi.encode(&mut buf[..end]).is_none());
+        }
         let (decoded, used) = VarInt::decode(&buf[..written]).unwrap();
         assert_eq!(decoded.into_inner(), val);
         assert_eq!(used, expected_len);
     }
     assert!(VarInt::from_u64(VARINT_MAX + 1).is_err());
+}
+
+#[test]
+fn packet_number_window_and_exhaustion() {
+    use crate::wire::decode_packet_number;
+
+    assert_eq!(decode_packet_number(None, 255, 8), 255);
+    assert_eq!(decode_packet_number(Some(127), 0, 8), 256);
+    assert_eq!(decode_packet_number(Some(255), 128, 8), 384);
+    assert_eq!(decode_packet_number(Some(255), 129, 8), 129);
+    assert_eq!(decode_packet_number(Some(VARINT_MAX), 255, 8), VARINT_MAX);
+    assert_eq!(decode_packet_number(Some(VARINT_MAX), 0, 8), VARINT_MAX + 1);
+    assert_eq!(decode_packet_number(None, 256, 8), VARINT_MAX + 1);
+    assert_eq!(decode_packet_number(None, 0, 64), VARINT_MAX + 1);
+}
+
+#[test]
+fn frame_bounds_and_ack_underflow() {
+    use crate::wire::{decode_frame, inspect_packet};
+
+    assert!(inspect_packet(&[0x40], usize::MAX - 1).is_err());
+    assert!(decode_frame(&[0x40, 1], alloc()).is_err());
+    assert!(decode_frame(&[0x10, 0x40, 1], alloc()).is_ok());
+    assert!(decode_frame(&[2, 0, 0, 0, 1], alloc()).is_err());
+    assert!(decode_frame(&[2, 2, 0, 1, 0, 1, 0], alloc()).is_err());
+    assert!(decode_frame(&[2, 2, 0, 1, 0, 0, 1], alloc()).is_err());
+    assert!(decode_frame(&[2, 2, 0, 1, 0, 0, 0], alloc()).is_ok());
+    let mut crypto = [0xff; 11];
+    crypto[0] = 6;
+    crypto[9] = 1;
+    assert!(decode_frame(&crypto, alloc()).is_err());
+    let mut stream = [0xff; 11];
+    stream[0] = 0x0c;
+    stream[1] = 0;
+    assert!(decode_frame(&stream, alloc()).is_err());
+}
+
+#[test]
+fn transport_parameters_reject_duplicate_ids_and_invalid_limits() {
+    assert!(TransportParams::decode(&[4, 1, 0, 4, 1, 1]).is_err());
+    assert!(TransportParams::decode(&[0x21, 0, 0x40, 0x21, 0]).is_err());
+    assert!(TransportParams::decode(&[0x0e, 1, 1]).is_err());
+    assert!(TransportParams::decode(&[0x0e, 1, 2]).is_ok());
+    assert!(TransportParams::decode_for_peer(&[0, 0], crate::Side::Server).is_err());
+    assert!(TransportParams::decode_for_peer(&[0x10, 0], crate::Side::Client).is_err());
 }
 
 #[test]
@@ -323,6 +372,34 @@ fn transport_params_roundtrip() {
     assert_eq!(decoded.initial_max_data, cfg.initial_max_data);
     assert_eq!(decoded.initial_max_streams_bidi, cfg.initial_max_streams_bidi);
     assert_eq!(decoded.max_datagram_frame_size, cfg.max_datagram_frame_size);
+}
+
+#[test]
+fn failed_authentication_does_not_consume_datagram_packet_number() {
+    let mut pair = LoopbackPair::new();
+    pair.pump();
+    pair.client_conn.datagrams().send(b"once").unwrap();
+    let mut packet = Vec::new_in(alloc());
+    let tx = pair.client_conn.poll_transmit(pair.now, 1, &mut packet).unwrap();
+    packet.truncate(tx.size);
+    let server = pair.server_conn.as_mut().unwrap();
+    // Corrupt the tag, restore it, then replay the authenticated packet.
+    for (mask, deliver) in [(1u8, false), (1, true), (0, false)] {
+        *packet.last_mut().unwrap() ^= mask;
+        let Some(DatagramEvent::ConnectionEvent(_, event)) =
+            pair.server_ep.handle(pair.now, CLIENT_ADDR, &packet)
+        else {
+            panic!("expected routed short packet");
+        };
+        server.handle_event(event);
+        let received = server.datagrams().pop_received();
+        if deliver {
+            assert_eq!(received.unwrap().as_slice(), b"once");
+        } else {
+            assert!(received.is_none());
+        }
+    }
+    assert!(server.datagrams().pop_received().is_none());
 }
 
 #[test]
@@ -414,7 +491,12 @@ fn zero_rtt_ticket_acceptance_and_fresh_server_refusal() {
         .iter()
         .find_map(|e| match e {
             Event::Ticket(t) => Some(t.clone_ticket()),
-            _ => None,
+            Event::HandshakeDataReady
+            | Event::Connected
+            | Event::ConnectionLost { .. }
+            | Event::Stream(_)
+            | Event::DatagramReceived
+            | Event::DatagramsUnblocked => None,
         })
         .expect("server emitted NewSessionTicket");
 
@@ -521,4 +603,67 @@ fn unused_alpn_import_check() {
     let mut alpn = AlpnList::empty();
     assert!(alpn.push(b"h3"));
     assert_eq!(alpn.get(0), Some(b"h3".as_slice()));
+}
+
+#[test]
+fn initial_padding_and_exhausted_clock() {
+    let mut pair = LoopbackPair::new();
+    let mut packet = Vec::new_in(alloc());
+    assert!(pair.client_conn.poll_transmit(pair.now, 0, &mut packet).is_none());
+    assert!(packet.is_empty());
+    let tx = pair.client_conn.poll_transmit(pair.now, 1, &mut packet).unwrap();
+    assert_eq!(tx.size, 1200);
+    assert!(pair.server_ep.handle(pair.now, CLIENT_ADDR, &packet[..1199]).is_none());
+    pair.client_conn.close(Duration::MAX, VarInt::ZERO, b"done");
+    assert_eq!(pair.client_conn.poll_timeout(), Some(Duration::MAX));
+    pair.client_conn.handle_timeout(Duration::MAX);
+    assert!(pair.client_conn.is_drained());
+}
+
+#[test]
+fn retry_requires_token_and_integrity_tag() {
+    let mut retry = [0u8; 24];
+    retry[0] = 0xf0;
+    retry[4] = 1;
+    assert!(crate::wire::inspect_packet(&retry[..23], 0).is_err());
+    assert!(crate::wire::inspect_packet(&retry, 0).is_ok());
+}
+
+#[test]
+fn sparse_bidi_stream_opens_lower_ids_in_order() {
+    let mut pair = LoopbackPair::new();
+    pair.pump();
+    let first = pair.client_conn.streams().open(Dir::Bi).unwrap();
+    let second = pair.client_conn.streams().open(Dir::Bi).unwrap();
+    pair.client_conn.send_stream(second).finish().unwrap();
+    pair.pump();
+    let server = pair.server_conn.as_mut().unwrap();
+    assert_eq!(server.streams().accept(Dir::Bi), Some(first));
+    assert_eq!(server.streams().accept(Dir::Bi), Some(second));
+    assert_eq!(server.streams().accept(Dir::Bi), None);
+    assert_eq!(server.send_stream(first).write(b"x").unwrap(), 1);
+    pair.pump();
+    let mut stream = pair.client_conn.recv_stream(first);
+    let mut chunks = stream.read(true).unwrap();
+    assert_eq!(chunks.next(1).unwrap().unwrap().bytes.as_slice(), b"x");
+    let _ = chunks.finalize();
+}
+
+#[test]
+fn small_ordered_reads_preserve_partial_stream_and_fin() {
+    let mut pair = LoopbackPair::new();
+    pair.pump();
+    let id = pair.client_conn.streams().open(Dir::Uni).unwrap();
+    assert_eq!(pair.client_conn.send_stream(id).write(b"abc").unwrap(), 3);
+    pair.client_conn.send_stream(id).finish().unwrap();
+    pair.pump();
+    let server = pair.server_conn.as_mut().unwrap();
+    assert_eq!(server.streams().accept(Dir::Uni), Some(id));
+    let mut stream = server.recv_stream(id);
+    let mut chunks = stream.read(true).unwrap();
+    for byte in b"abc" {
+        assert_eq!(chunks.next(1).unwrap().unwrap().bytes.as_slice(), &[*byte]);
+    }
+    assert!(chunks.next(1).unwrap().is_none());
+    let _ = chunks.finalize();
 }

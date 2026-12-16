@@ -59,9 +59,13 @@ pub struct StreamId(u64);
 
 impl StreamId {
     /// Construct the `index`-th stream opened by `initiator` with direction `dir`.
+    ///
+    /// # Panics
+    /// Panics if `index` cannot be represented in the 60-bit stream index field.
     #[inline]
     #[must_use]
     pub const fn new(initiator: Side, dir: Dir, index: u64) -> Self {
+        assert!(index < crate::wire::MAX_STREAM_COUNT);
         let side_bit = match initiator {
             Side::Client => 0u64,
             Side::Server => 1u64,

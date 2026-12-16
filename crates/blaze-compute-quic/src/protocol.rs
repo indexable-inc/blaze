@@ -22,7 +22,7 @@ use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard};
 
 use crate::scheduler::ClusterPlant;
 use crate::unmanaged::{
-    sorted_map_get, sorted_map_remove, sorted_map_try_insert, try_push_linear,
+    retain_copy, sorted_map_get, sorted_map_remove, sorted_map_try_insert, try_push_linear,
 };
 
 /// Canonical 8-byte wire protocol magic identifying Blaze QUIC Compute v1 frames.
@@ -82,14 +82,11 @@ pub type AuthTag = [u8; AUTH_TAG_LEN];
 #[inline]
 pub fn ct_eq_32(a: &Digest, b: &Digest) -> bool {
     let mut diff = 0u8;
-    let mut idx = 0usize;
-    while idx < DIGEST_LEN {
-        if let (Some(&x), Some(&y)) = (a.get(idx), b.get(idx)) {
-            diff |= x ^ y;
-        }
-        idx += 1;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
     }
-    diff == 0
+    // Keep the full reduction observable before testing equality.
+    core::hint::black_box(diff) == 0
 }
 
 /// Deterministic compilation phase represented by a shipped compute task.
@@ -341,13 +338,40 @@ pub struct SignedSliceResponse {
 }
 
 impl SignedSliceResponse {
-    /// Computes the canonical BLAKE3 signing digest over all fields except `auth_tag`.
-    pub fn signing_digest(&self) -> Result<Digest, ProtocolError> {
+    fn encoded_payload_len(&self) -> Result<usize, ProtocolError> {
         if self.records.len() > MAX_SLICE_TASKS {
             return Err(ProtocolError::TooManyTasks {
                 count: self.records.len(),
                 limit: MAX_SLICE_TASKS,
             });
+        }
+        let mut total = 8usize
+            .checked_add(WORKER_KEY_ID_LEN)
+            .and_then(|n| n.checked_add(AUTH_TAG_LEN))
+            .and_then(|n| n.checked_add(4))
+            .ok_or(ProtocolError::LengthOverflow)?;
+        for rec in self.records.as_slice() {
+            if rec.output_bytes.len() > MAX_BLOB_BYTES {
+                return Err(ProtocolError::BlobTooLarge {
+                    len: rec.output_bytes.len(),
+                    limit: MAX_BLOB_BYTES,
+                });
+            }
+            total = total
+                .checked_add(RESULT_RECORD_MIN_WIRE_LEN)
+                .and_then(|n| n.checked_add(rec.output_bytes.len()))
+                .ok_or(ProtocolError::LengthOverflow)?;
+        }
+        Ok(total)
+    }
+
+    /// Computes the canonical BLAKE3 signing digest over all fields except `auth_tag`.
+    pub fn signing_digest(&self) -> Result<Digest, ProtocolError> {
+        let len = FRAME_HEADER_LEN
+            .checked_add(self.encoded_payload_len()?)
+            .ok_or(ProtocolError::LengthOverflow)?;
+        if len > MAX_FRAME_BYTES {
+            return Err(ProtocolError::FrameTooLarge { len, limit: MAX_FRAME_BYTES });
         }
         let count_u32 =
             u32::try_from(self.records.len()).map_err(|_| ProtocolError::LengthOverflow)?;
@@ -357,12 +381,6 @@ impl SignedSliceResponse {
         hasher.update(&self.worker_key_id);
         hasher.update(&count_u32.to_le_bytes());
         for record in self.records.as_slice() {
-            if record.output_bytes.len() > MAX_BLOB_BYTES {
-                return Err(ProtocolError::BlobTooLarge {
-                    len: record.output_bytes.len(),
-                    limit: MAX_BLOB_BYTES,
-                });
-            }
             let out_len_u32 = u32::try_from(record.output_bytes.len())
                 .map_err(|_| ProtocolError::LengthOverflow)?;
             hasher.update(&record.task_id);
@@ -551,12 +569,40 @@ pub(crate) fn verify_slice_response_planted<
         verifier.verify(&response, &signing_digest)?;
     }
 
+    // A signature authenticates the sequence, but each task must bind to exactly
+    // one record. The scheduler checks membership against the outstanding slice.
+    let count = response.records.len();
+    if count == 0 {
+        return Err(VerifyError::MalformedResponse(ProtocolError::Truncated {
+            needed: RESULT_RECORD_MIN_WIRE_LEN,
+            remaining: 0,
+        }));
+    }
+    if count > 1 {
+        let ids = Vec::<Digest>::try_with_capacity(count)
+            .map_err(|err| VerifyError::MalformedResponse(ProtocolError::AllocFailed(err)))?;
+        let mut ids = LinearGuard::new(ids, |v| v.drop_with(alloc));
+        for record in response.records.as_slice() {
+            ids.push(record.task_id);
+        }
+        ids.sort_unstable();
+        let mut last = None;
+        retain_copy(&mut ids, |&id| last.replace(id) != Some(id));
+        if ids.len() != count {
+            return Err(VerifyError::MalformedResponse(ProtocolError::TooManyTasks {
+                count,
+                limit: ids.len(),
+            }));
+        }
+    }
+
     if !plant.has(ClusterPlant::SkipOutputDigestVerify) {
         for record in response.records.as_slice() {
-            if let Err(ProtocolError::OutputDigestMismatch { task_id, expected, actual }) =
-                record.verify_output_digest()
-            {
-                return Err(VerifyError::OutputDigestMismatch { task_id, expected, actual });
+            if let Err(err) = record.verify_output_digest() {
+                if let ProtocolError::OutputDigestMismatch { task_id, expected, actual } = err {
+                    return Err(VerifyError::OutputDigestMismatch { task_id, expected, actual });
+                }
+                return Err(VerifyError::MalformedResponse(err));
             }
         }
     }
@@ -626,6 +672,7 @@ impl WireFrame {
             u32::try_from(payload_len).map_err(|_| ProtocolError::LengthOverflow)?;
 
         let start = out.len();
+        start.checked_add(total_len).ok_or(ProtocolError::LengthOverflow)?;
         if let Err(err) = out.try_reserve_exact(total_len) {
             return Err(ProtocolError::AllocFailed(err));
         }
@@ -667,13 +714,7 @@ impl WireFrame {
             });
         }
 
-        let remaining = reader.remaining();
-        if declared_payload > remaining {
-            return Err(ProtocolError::Truncated { needed: declared_payload, remaining });
-        }
-        if declared_payload < remaining {
-            return Err(ProtocolError::TrailingBytes { count: remaining - declared_payload });
-        }
+        reader.require_remaining(declared_payload)?;
 
         let frame = match tag {
             FRAME_TAG_HAVE_BLOBS_OFFER => {
@@ -691,6 +732,7 @@ impl WireFrame {
                 if len > MAX_BLOB_BYTES {
                     return Err(ProtocolError::BlobTooLarge { len, limit: MAX_BLOB_BYTES });
                 }
+                reader.require_remaining(len)?;
                 let payload_slice = reader.read_slice(len)?;
                 let payload = Vec::try_from_slice(payload_slice)?;
                 let chunk = BlobChunk { digest, bytes: payload };
@@ -711,12 +753,7 @@ impl WireFrame {
                 let needed_bytes = count
                     .checked_mul(TASK_SPEC_WIRE_LEN)
                     .ok_or(ProtocolError::LengthOverflow)?;
-                if needed_bytes > reader.remaining() {
-                    return Err(ProtocolError::Truncated {
-                        needed: needed_bytes,
-                        remaining: reader.remaining(),
-                    });
-                }
+                reader.require_remaining(needed_bytes)?;
                 let tasks = Vec::<TaskSpec>::try_with_capacity(count)?;
                 let mut tasks = LinearGuard::new(tasks, |v| v.drop_with(alloc));
                 for _ in 0..count {
@@ -763,7 +800,7 @@ impl WireFrame {
             _ => return Err(ProtocolError::UnknownFrameTag { tag }),
         };
 
-        if let Err(err) = reader.ensure_eof() {
+        if let Err(err) = reader.require_remaining(0) {
             frame.drop_with(alloc);
             return Err(err);
         }
@@ -813,32 +850,7 @@ impl WireFrame {
                     .and_then(|n| n.checked_add(tasks_bytes))
                     .ok_or(ProtocolError::LengthOverflow)
             }
-            WireFrame::SignedSliceResponse(resp) => {
-                if resp.records.len() > MAX_SLICE_TASKS {
-                    return Err(ProtocolError::TooManyTasks {
-                        count: resp.records.len(),
-                        limit: MAX_SLICE_TASKS,
-                    });
-                }
-                let mut total = 8usize
-                    .checked_add(WORKER_KEY_ID_LEN)
-                    .and_then(|n| n.checked_add(AUTH_TAG_LEN))
-                    .and_then(|n| n.checked_add(4))
-                    .ok_or(ProtocolError::LengthOverflow)?;
-                for rec in resp.records.as_slice() {
-                    if rec.output_bytes.len() > MAX_BLOB_BYTES {
-                        return Err(ProtocolError::BlobTooLarge {
-                            len: rec.output_bytes.len(),
-                            limit: MAX_BLOB_BYTES,
-                        });
-                    }
-                    total = total
-                        .checked_add(RESULT_RECORD_MIN_WIRE_LEN)
-                        .and_then(|n| n.checked_add(rec.output_bytes.len()))
-                        .ok_or(ProtocolError::LengthOverflow)?;
-                }
-                Ok(total)
-            }
+            WireFrame::SignedSliceResponse(resp) => resp.encoded_payload_len(),
         }
     }
 
@@ -967,9 +979,7 @@ fn read_digest_list(
     let needed = count
         .checked_mul(DIGEST_LEN)
         .ok_or(ProtocolError::LengthOverflow)?;
-    if needed > reader.remaining() {
-        return Err(ProtocolError::Truncated { needed, remaining: reader.remaining() });
-    }
+    reader.require_remaining(needed)?;
     let digests = Vec::<Digest>::try_with_capacity(count)?;
     let mut digests = LinearGuard::new(digests, |v| v.drop_with(alloc));
     for _ in 0..count {
@@ -1020,10 +1030,7 @@ impl<'a> ByteReader<'a> {
 
     #[inline]
     fn read_u8(&mut self) -> Result<u8, ProtocolError> {
-        let Some(&byte) = self.bytes.get(self.pos) else {
-            return Err(ProtocolError::Truncated { needed: 1, remaining: 0 });
-        };
-        self.pos += 1;
+        let [byte] = self.read_array::<1>()?;
         Ok(byte)
     }
 
@@ -1051,13 +1058,15 @@ impl<'a> ByteReader<'a> {
     }
 
     #[inline]
-    fn ensure_eof(&self) -> Result<(), ProtocolError> {
-        let trailing = self.remaining();
-        if trailing == 0 {
-            Ok(())
-        } else {
-            Err(ProtocolError::TrailingBytes { count: trailing })
+    fn require_remaining(&self, needed: usize) -> Result<(), ProtocolError> {
+        let remaining = self.remaining();
+        if needed > remaining {
+            return Err(ProtocolError::Truncated { needed, remaining });
         }
+        if needed < remaining {
+            return Err(ProtocolError::TrailingBytes { count: remaining - needed });
+        }
+        Ok(())
     }
 }
 

@@ -280,7 +280,7 @@ impl<'a> NoProxy<'a> {
                     return Err(ProxyError { var, why: ProxyWhy::RangeBits { nth, most } });
                 }
                 Bypass::Range { net, bits }
-            } else if let Ok(address) = bare.parse::<IpAddr>() {
+            } else if let Ok(address) = bare.trim_end_matches('.').parse::<IpAddr>() {
                 Bypass::Range { net: address, bits: if address.is_ipv4() { 32 } else { 128 } }
             } else {
                 let name =
@@ -304,11 +304,11 @@ impl<'a> NoProxy<'a> {
             return true;
         }
         let host = host.trim_end_matches('.');
-        let address = host.parse::<IpAddr>().ok();
-        self.entries.iter().any(|entry| match (entry, address) {
-            (Bypass::Range { net, bits }, Some(address)) => within(address, *net, *bits),
-            (Bypass::Range { .. }, None) => false,
-            (Bypass::Name(name), _) => {
+        let address = host.parse::<IpAddr>();
+        self.entries.iter().any(|entry| match (entry, &address) {
+            (Bypass::Range { net, bits }, Ok(address)) => within(*address, *net, *bits),
+            (Bypass::Range { .. }, Err(_)) | (Bypass::Name(_), Ok(_)) => false,
+            (Bypass::Name(name), Err(_)) => {
                 host.eq_ignore_ascii_case(name)
                     || (host.len() > name.len()
                         && host.as_bytes()[host.len() - name.len() - 1] == b'.'
@@ -443,7 +443,7 @@ fn parse_proxy<'a>(var: &'static str, value: &str, alloc: SharedAlloc<'a>) -> Re
     let bare = checked.host().strip_prefix('[').and_then(|it| it.strip_suffix(']')).unwrap_or(checked.host());
     let host = String::from_str_in(bare, alloc);
     let port = checked.port();
-    let decode = |part: &str| percent_decoded(part, alloc).ok_or(refuse(ProxyWhy::NotUtf8));
+    let decode = |part: &str| percent_decoded(part, alloc).map_err(refuse);
     let (user, password) = match userinfo.map(|it| it.split_once(':').map_or((it, None), |(user, password)| (user, Some(password)))) {
         Some((user, None)) => (decode(user)?, None),
         Some((user, Some(password))) => (decode(user)?, Some(decode(password)?)),
@@ -471,8 +471,8 @@ fn parse_proxy<'a>(var: &'static str, value: &str, alloc: SharedAlloc<'a>) -> Re
 }
 
 /// `part` with each `%XX` (two hex digits) made the byte it names, a `%` not so followed kept
-/// as it is (as the WHATWG URL standard decodes), in `alloc`; none once it is not UTF-8.
-fn percent_decoded<'a>(part: &str, alloc: SharedAlloc<'a>) -> Option<String<SharedAlloc<'a>>> {
+/// as it is (as the WHATWG URL standard decodes), in `alloc`; an error for invalid UTF-8.
+fn percent_decoded<'a>(part: &str, alloc: SharedAlloc<'a>) -> Result<String<SharedAlloc<'a>>, ProxyWhy> {
     let bytes = part.as_bytes();
     // One per proxy credential, read once as a client is made.
     let mut out = Vec::with_capacity_in(bytes.len(), alloc);
@@ -490,7 +490,7 @@ fn percent_decoded<'a>(part: &str, alloc: SharedAlloc<'a>) -> Option<String<Shar
             }
         }
     }
-    String::from_utf8(out).ok()
+    String::from_utf8(out).map_err(|_| ProxyWhy::NotUtf8)
 }
 
 /// `host:port`, an IPv6 host in brackets, in `alloc`.
@@ -552,6 +552,9 @@ impl fmt::Display for TunnelWhy {
                 )
             }
             TunnelWhy::EarlyBytes => f.write_str("it sent bytes before it was asked anything"),
+            TunnelWhy::ConnectAnswer(why) if why.why == blaze_h1::Why::Host => {
+                f.write_str("the tunnel destination has an invalid host or port")
+            }
             TunnelWhy::ConnectAnswer(why) => write!(f, "it answered CONNECT with {why}"),
             TunnelWhy::ConnectRefused { status } => {
                 let hint = match status {
@@ -559,6 +562,12 @@ impl fmt::Display for TunnelWhy {
                     _ => "",
                 };
                 write!(f, "it refused to tunnel to the origin: {status}{hint}")
+            }
+            TunnelWhy::NotSocks { expected: 0, version } => {
+                write!(f, "its SOCKS5 reserved byte is {version:#04x}, expected zero")
+            }
+            TunnelWhy::NotSocks { expected: 1, version } => {
+                write!(f, "its SOCKS5 authentication version is {version:#04x}, expected one")
             }
             TunnelWhy::NotSocks { expected, version } => {
                 write!(f, "it is not a SOCKS{expected} proxy: its reply's version is {version:#04x}")
@@ -615,7 +624,7 @@ enum State {
     /// `socks5://`).
     Resolving,
     /// `CONNECT` sent, its answer's head awaited.
-    Connect,
+    Connect { taken: u32 },
     /// SOCKS5's greeting sent, the method the proxy picks awaited.
     Socks5Method,
     /// RFC 1929's user and password sent, their verdict awaited.
@@ -626,6 +635,7 @@ enum State {
     Socks4Reply,
     /// The tunnel is open: what follows is the origin's.
     Done,
+    Failed(TunnelWhy),
 }
 
 /// A tunnel being opened through a proxy to an origin: bytes for the proxy come out
@@ -652,7 +662,17 @@ impl<'a> Handshake<'a> {
     /// its state in `alloc`. What to send first is ready at once, unless the origin's name
     /// must be resolved first ([`Handshake::resolving`], then [`Handshake::resolved`]).
     pub fn new(proxy: &Proxy<'a>, host: &str, port: u16, alloc: SharedAlloc<'a>) -> Result<Handshake<'a>, TunnelWhy> {
-        let address = host.parse::<IpAddr>().ok();
+        if host.len() > 255 && matches!(proxy.kind, ProxyKind::Socks5 { remote_dns: true }) {
+            return Err(TunnelWhy::Socks5NameTooLong);
+        }
+        let address = match host.parse::<IpAddr>() {
+            Ok(ip) if port != 0 => Some(ip),
+            Err(_) if !host.contains(['[', ']'])
+                && HostPort::new(host.strip_suffix('.').unwrap_or(host), port).is_ok() => None,
+            Ok(_) | Err(_) => {
+                return Err(TunnelWhy::ConnectAnswer(blaze_h1::Error { at: 0, why: blaze_h1::Why::Host }));
+            }
+        };
         let mut it = Handshake {
             // One per connection through a proxy, the proxy it goes through.
             proxy: proxy.clone(),
@@ -687,6 +707,9 @@ impl<'a> Handshake<'a> {
     /// The origin's name resolved to `addresses`: it is named to the proxy by the first (the
     /// first IPv4 one, for SOCKS4).
     pub fn resolved(&mut self, addresses: &[IpAddr]) -> Result<(), TunnelWhy> {
+        if !self.resolving() {
+            return Err(TunnelWhy::EarlyBytes);
+        }
         let socks4 = matches!(self.proxy.kind, ProxyKind::Socks4 { .. });
         let picked =
             if socks4 { addresses.iter().find(|it| it.is_ipv4()) } else { addresses.first() };
@@ -705,29 +728,93 @@ impl<'a> Handshake<'a> {
     /// Takes `bytes` from the proxy: `Some` with what came after the handshake (the origin's
     /// first bytes, usually none) once the tunnel is open, `None` while it waits for more.
     pub fn received(&mut self, bytes: &[u8]) -> Result<Option<Vec<u8, SharedAlloc<'a>>>, TunnelWhy> {
-        self.input.extend_from_slice(bytes);
-        // Each turn reads one message whole and moves on, or returns for more: bounded by the
-        // messages a handshake has.
+        let result = self.advance(bytes);
+        if let Err(why) = &result {
+            self.output.clear();
+            self.state = State::Failed(*why);
+        }
+        result
+    }
+
+    fn advance(&mut self, bytes: &[u8]) -> Result<Option<Vec<u8, SharedAlloc<'a>>>, TunnelWhy> {
+        if !self.output.is_empty() && !bytes.is_empty() {
+            return Err(TunnelWhy::EarlyBytes);
+        }
+        let mut rest = bytes;
+        match self.state {
+            State::Failed(why) => return Err(why),
+            State::Resolving => return Err(TunnelWhy::EarlyBytes),
+            State::Socks5Method | State::Socks5Auth => {
+                if bytes.len() > 2 - self.input.len() {
+                    return Err(TunnelWhy::EarlyBytes);
+                }
+                self.input.extend_from_slice(bytes);
+                rest = &[];
+            }
+            State::Socks5Reply | State::Socks4Reply => {
+                // Longest reply: domain length, 255 bytes and port after four octets.
+                let take = bytes.len().min(262 - self.input.len());
+                self.input.extend_from_slice(&bytes[..take]);
+                rest = &bytes[take..];
+            }
+            State::Connect { .. } | State::Done => {}
+        }
         loop {
             match self.state {
+                State::Failed(why) => return Err(why),
                 State::Resolving => return Err(TunnelWhy::EarlyBytes),
                 State::Done => {
+                    self.input.extend_from_slice(rest);
                     let rest = core::mem::replace(&mut self.input, Vec::new_in(self.alloc));
                     return Ok(Some(rest));
                 }
-                State::Connect => {
-                    // The head is read from the start each time more comes, at most
-                    // `ANSWER.most_head` bytes: a parser kept between calls would save little.
+                State::Connect { mut taken } => {
+                    // Count interim and final heads together. Each byte enters the buffer once.
+                    let most = crate::client::ANSWER.most_head;
+                    while !self.input.ends_with(b"\r\n\r\n") {
+                        if taken == most {
+                            return Err(TunnelWhy::ConnectAnswer(blaze_h1::Error {
+                                at: u64::from(taken),
+                                why: blaze_h1::Why::HeadOver { most },
+                            }));
+                        }
+                        let Some((&byte, tail)) = rest.split_first() else {
+                            self.state = State::Connect { taken };
+                            return Ok(None);
+                        };
+                        if (byte == b'\n') != (self.input.last() == Some(&b'\r')) {
+                            return Err(TunnelWhy::ConnectAnswer(blaze_h1::Error {
+                                at: u64::from(taken),
+                                why: blaze_h1::Why::HeaderLine,
+                            }));
+                        }
+                        self.input.push(byte);
+                        rest = tail;
+                        taken += 1;
+                    }
+                    // RFC 9112 §6.3: successful CONNECT ignores both framing fields. Keep
+                    // their syntax and size subject to the normal parser's validation.
+                    if self.input.get(9) == Some(&b'2') {
+                        for line in self.input.split_mut(|&b| b == b'\n').skip(1) {
+                            let name = line.split(|&b| b == b':').next().unwrap_or_default();
+                            if name.eq_ignore_ascii_case(b"content-length")
+                                || name.eq_ignore_ascii_case(b"transfer-encoding")
+                            {
+                                line[0] = b'x';
+                            }
+                        }
+                    }
                     let mut head = blaze_h1::Response::new_in(crate::client::ANSWER, false, self.alloc);
-                    let fed = head.feed_head(&self.input).map_err(TunnelWhy::ConnectAnswer)?;
+                    head.feed_head(&self.input).map_err(TunnelWhy::ConnectAnswer)?;
+                    self.input.clear();
                     if !head.has_head() {
-                        return Ok(None);
+                        self.state = State::Connect { taken };
+                        continue;
                     }
                     let status = head.status();
                     if !(200..300).contains(&status) {
                         return Err(TunnelWhy::ConnectRefused { status });
                     }
-                    self.input.drain(..fed.consumed);
                     self.state = State::Done;
                 }
                 State::Socks5Method => {
@@ -742,17 +829,22 @@ impl<'a> Handshake<'a> {
                         0xff => return Err(TunnelWhy::Socks5NoWayIn { with_user: self.proxy.auth.is_some() }),
                         other => return Err(TunnelWhy::Socks5Unasked { method: other }),
                     }
+                    return Ok(None);
                 }
                 State::Socks5Auth => {
-                    let &[_, status, ..] = &self.input[..] else { return Ok(None) };
+                    let &[version, status, ..] = &self.input[..] else { return Ok(None) };
+                    if version != 1 {
+                        return Err(TunnelWhy::NotSocks { expected: 1, version });
+                    }
                     self.input.drain(..2);
                     if status != 0 {
                         return Err(TunnelWhy::Socks5UserRefused { status });
                     }
                     self.socks5_connect()?;
+                    return Ok(None);
                 }
                 State::Socks5Reply => {
-                    let &[version, reply, _, kind, first, ..] = &self.input[..] else {
+                    let &[version, reply, reserved, kind, first, ..] = &self.input[..] else {
                         return Ok(None);
                     };
                     if version != 5 {
@@ -761,12 +853,15 @@ impl<'a> Handshake<'a> {
                     if reply != 0 {
                         return Err(TunnelWhy::Socks5Refused { reply });
                     }
+                    if reserved != 0 {
+                        return Err(TunnelWhy::NotSocks { expected: 0, version: reserved });
+                    }
                     // Its version, reply, a reserved byte and the address's kind, then the
                     // address it bound and that address's port.
                     let len = match kind {
                         1 => 4 + 4 + 2,
                         4 => 4 + 16 + 2,
-                        3 => 4 + 1 + usize::from(first) + 2,
+                        3 if first != 0 => 4 + 1 + usize::from(first) + 2,
                         other => return Err(TunnelWhy::Socks5AddressKind { kind: other }),
                     };
                     if self.input.len() < len {
@@ -814,7 +909,7 @@ impl<'a> Handshake<'a> {
                     self.output.extend_from_slice(b"\r\n");
                 }
                 self.output.extend_from_slice(b"\r\n");
-                self.state = State::Connect;
+                self.state = State::Connect { taken: 0 };
             }
             ProxyKind::Socks5 { .. } => {
                 // Version 5, then the ways in offered: none, and a user and password when there

@@ -32,6 +32,7 @@ use blaze_own::cap::Vec;
 use blaze_own::{Alloc, AllocFailure};
 
 use crate::error::{ErrorCode, Rule};
+use crate::settings::MOST_FRAME;
 
 /// The client's connection preface (section 3.4): "the string PRI *
 /// HTTP/2.0\r\n\r\nSM\r\n\r\n", 24 octets, then a SETTINGS frame.
@@ -155,7 +156,7 @@ pub fn parse_header(bytes: &[u8; HEADER_LEN]) -> Header {
     Header { len, kind: FrameKind::from_code(bytes[3]), flags: bytes[4], stream: StreamId(stream) }
 }
 
-/// Appends a frame header.
+/// Appends a frame header. A length outside the 24-bit field returns CapacityOverflow.
 pub fn write_header(
     out: &mut Vec<u8>,
     len: u32,
@@ -163,6 +164,11 @@ pub fn write_header(
     flags: u8,
     stream: StreamId,
 ) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
+    if len > MOST_FRAME {
+        return Err(AllocFailure::CapacityOverflow {
+            what: "HTTP/2 frame payload", len: 0, additional: usize::try_from(len).unwrap_or(usize::MAX),
+        });
+    }
     let l = len.to_be_bytes();
     let s = (stream.0 & MAX_31).to_be_bytes();
     out.try_extend_from_slice(&[l[1], l[2], l[3], kind.code(), flags, s[0], s[1], s[2], s[3]])
@@ -174,17 +180,17 @@ pub fn write_header(
 /// connection error of type PROTOCOL_ERROR." Returns the bytes after the pad length byte and
 /// before the padding.
 pub fn unpad(header: Header, payload: &[u8]) -> Result<&[u8], Rule> {
+    if header.len > MOST_FRAME || usize::try_from(header.len) != Ok(payload.len()) {
+        return Err(Rule::Length { len: header.len });
+    }
     if !header.has(flags::PADDED) {
         return Ok(payload);
     }
     let Some((&pad, rest)) = payload.split_first() else {
-        return Err(Rule::Padding { pad: 0, len: header.len });
+        return Err(Rule::Length { len: header.len });
     };
-    let pad_len = usize::from(pad);
-    if pad_len >= payload.len() {
-        return Err(Rule::Padding { pad, len: header.len });
-    }
-    Ok(&rest[..rest.len() - pad_len])
+    let end = rest.len().checked_sub(usize::from(pad)).ok_or(Rule::Padding { pad, len: header.len })?;
+    Ok(&rest[..end])
 }
 
 /// A priority signal (section 6.3; parsed and then ignored, as section 5.3.2 allows: "the
@@ -205,12 +211,16 @@ pub fn parse_priority(bytes: [u8; 5]) -> Priority {
 /// A HEADERS payload (section 6.2): padding off, the priority (when the PRIORITY flag says)
 /// taken off the front, the field block fragment left.
 pub fn headers_payload(header: Header, payload: &[u8]) -> Result<(Option<Priority>, &[u8]), Rule> {
-    let rest = unpad(header, payload)?;
     if !header.has(flags::PRIORITY) {
-        return Ok((None, rest));
+        return Ok((None, unpad(header, payload)?));
     }
-    let Some((five, fragment)) = rest.split_first_chunk::<5>() else {
+    if payload.len() < 5 + usize::from(header.has(flags::PADDED)) {
         return Err(Rule::Length { len: header.len });
+    }
+    let rest = unpad(header, payload)?;
+    let Some((five, fragment)) = rest.split_first_chunk::<5>() else {
+        // The mandatory fields fit before removing padding, so the padding overlaps priority.
+        return Err(Rule::Padding { pad: payload[0], len: header.len });
     };
     Ok((Some(parse_priority(*five)), fragment))
 }
@@ -235,12 +245,32 @@ pub fn be32(payload: &[u8], at: usize) -> u32 {
     u32::from_be_bytes([payload[at], payload[at + 1], payload[at + 2], payload[at + 3]])
 }
 
+/// Bytes to reserve before writing a whole block, including its initial frame even when empty.
+pub(crate) fn framed_len(payload: usize, max_frame: usize) -> Result<usize, AllocFailure> {
+    let overflow = AllocFailure::CapacityOverflow { what: "HTTP/2 framed bytes", len: payload, additional: HEADER_LEN };
+    if max_frame == 0 {
+        return Err(overflow);
+    }
+    let pieces = payload.div_ceil(max_frame).max(1);
+    pieces.checked_mul(HEADER_LEN).and_then(|headers| payload.checked_add(headers)).ok_or(overflow)
+}
+
+fn payload_len(bytes: usize) -> Result<u32, AllocFailure> {
+    let overflow = AllocFailure::CapacityOverflow { what: "HTTP/2 frame payload", len: 0, additional: bytes };
+    let len = u32::try_from(bytes).map_err(|_| overflow)?;
+    if len > MOST_FRAME {
+        return Err(overflow);
+    }
+    Ok(len)
+}
+
 /// Appends a DATA frame.
 pub fn write_data(out: &mut Vec<u8>, stream: StreamId, bytes: &[u8], end: bool) -> Result<(), AllocFailure>
 using alloc: Alloc<'_> {
-    out.try_reserve(HEADER_LEN + bytes.len())?;
+    let len = payload_len(bytes.len())?;
+    out.try_reserve(framed_len(bytes.len(), usize::MAX)?)?;
     let flags = if end { flags::END_STREAM } else { 0 };
-    write_header(out, u32::try_from(bytes.len()).unwrap_or(u32::MAX), FrameKind::Data, flags, stream)?;
+    write_header(out, len, FrameKind::Data, flags, stream)?;
     out.try_extend_from_slice(bytes)
 }
 
@@ -254,9 +284,8 @@ pub fn write_headers(
     end_stream: bool,
     max_frame: u32,
 ) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
-    let max = usize::try_from(max_frame).unwrap_or(usize::MAX).max(1);
-    let pieces = block.len().div_ceil(max).max(1);
-    out.try_reserve(block.len() + pieces * HEADER_LEN)?;
+    let max = usize::try_from(max_frame.min(MOST_FRAME)).unwrap_or(usize::MAX);
+    out.try_reserve(framed_len(block.len(), max)?)?;
     let mut rest = block;
     let mut first = true;
     loop {
@@ -272,7 +301,7 @@ pub fn write_headers(
         } else {
             FrameKind::Continuation
         };
-        write_header(out, u32::try_from(take).unwrap_or(u32::MAX), kind, f, stream)?;
+        write_header(out, payload_len(take)?, kind, f, stream)?;
         out.try_extend_from_slice(piece)?;
         if last {
             return Ok(());
@@ -284,8 +313,12 @@ pub fn write_headers(
 
 /// Appends a SETTINGS frame of `entries`.
 pub fn write_settings(out: &mut Vec<u8>, entries: &[SettingEntry]) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
-    out.try_reserve(HEADER_LEN + entries.len() * 6)?;
-    write_header(out, u32::try_from(entries.len() * 6).unwrap_or(u32::MAX), FrameKind::Settings, 0, StreamId::ZERO)?;
+    let bytes = entries.len().checked_mul(6).ok_or(AllocFailure::CapacityOverflow {
+        what: "HTTP/2 SETTINGS entries", len: 0, additional: entries.len(),
+    })?;
+    let len = payload_len(bytes)?;
+    out.try_reserve(framed_len(bytes, usize::MAX)?)?;
+    write_header(out, len, FrameKind::Settings, 0, StreamId::ZERO)?;
     for entry in entries {
         out.try_extend_from_slice(&entry.id.to_be_bytes())?;
         out.try_extend_from_slice(&entry.value.to_be_bytes())?;
@@ -300,6 +333,7 @@ pub fn write_settings_ack(out: &mut Vec<u8>) -> Result<(), AllocFailure> using a
 
 /// Appends a PING (section 6.7: 8 octets of opaque data).
 pub fn write_ping(out: &mut Vec<u8>, data: [u8; 8], ack: bool) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
+    out.try_reserve(HEADER_LEN + 8)?;
     write_header(out, 8, FrameKind::Ping, if ack { flags::ACK } else { 0 }, StreamId::ZERO)?;
     out.try_extend_from_slice(&data)
 }
@@ -307,6 +341,7 @@ pub fn write_ping(out: &mut Vec<u8>, data: [u8; 8], ack: bool) -> Result<(), All
 /// Appends a GOAWAY with no debug data (section 6.8).
 pub fn write_goaway(out: &mut Vec<u8>, last: StreamId, code: ErrorCode) -> Result<(), AllocFailure>
 using alloc: Alloc<'_> {
+    out.try_reserve(HEADER_LEN + 8)?;
     write_header(out, 8, FrameKind::GoAway, 0, StreamId::ZERO)?;
     out.try_extend_from_slice(&(last.0 & MAX_31).to_be_bytes())?;
     out.try_extend_from_slice(&code.0.to_be_bytes())
@@ -315,6 +350,7 @@ using alloc: Alloc<'_> {
 /// Appends a RST_STREAM (section 6.4).
 pub fn write_rst(out: &mut Vec<u8>, stream: StreamId, code: ErrorCode) -> Result<(), AllocFailure>
 using alloc: Alloc<'_> {
+    out.try_reserve(HEADER_LEN + 4)?;
     write_header(out, 4, FrameKind::RstStream, 0, stream)?;
     out.try_extend_from_slice(&code.0.to_be_bytes())
 }
@@ -322,6 +358,7 @@ using alloc: Alloc<'_> {
 /// Appends a WINDOW_UPDATE (section 6.9).
 pub fn write_window_update(out: &mut Vec<u8>, stream: StreamId, increment: u32) -> Result<(), AllocFailure>
 using alloc: Alloc<'_> {
+    out.try_reserve(HEADER_LEN + 4)?;
     write_header(out, 4, FrameKind::WindowUpdate, 0, stream)?;
     out.try_extend_from_slice(&(increment & MAX_31).to_be_bytes())
 }
@@ -329,6 +366,7 @@ using alloc: Alloc<'_> {
 /// Appends a PRIORITY frame (section 6.3); only tests send one.
 pub fn write_priority(out: &mut Vec<u8>, stream: StreamId, priority: Priority) -> Result<(), AllocFailure>
 using alloc: Alloc<'_> {
+    out.try_reserve(HEADER_LEN + 5)?;
     write_header(out, 5, FrameKind::Priority, 0, stream)?;
     let word = (priority.depends_on.0 & MAX_31) | if priority.exclusive { 1 << 31 } else { 0 };
     out.try_extend_from_slice(&word.to_be_bytes())?;

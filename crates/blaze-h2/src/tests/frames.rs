@@ -82,8 +82,50 @@ fn a_long_block_is_split_into_continuations() {
 fn padding_is_stripped_and_checked() {
     let h = |len| Header { len, kind: FrameKind::Data, flags: flags::PADDED, stream: StreamId(1) };
     assert_eq!(frame::unpad(h(6), &[2, b'a', b'b', b'c', 0, 0]), Ok(&b"abc"[..]));
-    assert!(frame::unpad(h(3), &[3, 0, 0]).is_err());
-    assert!(frame::unpad(h(0), &[]).is_err());
+    assert_eq!(frame::unpad(h(1), &[0]), Ok(&b""[..]));
+    assert_eq!(frame::unpad(h(3), &[2, 0, 0]), Ok(&b""[..]));
+    assert_eq!(frame::unpad(h(3), &[3, 0, 0]), Err(crate::Rule::Padding { pad: 3, len: 3 }));
+    assert_eq!(frame::unpad(h(0), &[]), Err(crate::Rule::Length { len: 0 }));
+    assert_eq!(frame::unpad(h(2), &[0]), Err(crate::Rule::Length { len: 2 }));
+}
+
+#[test]
+fn headers_padding_cannot_cover_priority() {
+    let h = |len| Header {
+        len, kind: FrameKind::Headers, flags: flags::PADDED | flags::PRIORITY, stream: StreamId(3),
+    };
+    let p = Priority { exclusive: true, depends_on: StreamId(1), weight: 15 };
+    assert_eq!(frame::headers_payload(h(7), &[1, 128, 0, 0, 1, 15, 0]), Ok((Some(p), &b""[..])));
+    assert_eq!(frame::headers_payload(h(5), &[0; 5]), Err(crate::Rule::Length { len: 5 }));
+    assert_eq!(frame::headers_payload(h(6), &[1, 0, 0, 0, 0, 0]), Err(crate::Rule::Padding { pad: 1, len: 6 }));
+}
+
+#[test]
+fn frame_sizes_are_checked_before_output() {
+    assert_eq!(frame::framed_len(0, 16), Ok(frame::HEADER_LEN));
+    assert_eq!(frame::framed_len(40, 16), Ok(40 + 3 * frame::HEADER_LEN));
+    assert!(frame::framed_len(usize::MAX, 1).is_err());
+    assert!(frame::framed_len(usize::MAX, usize::MAX).is_err());
+    let mut out = Buffer::new_in(alloc());
+    with alloc = out.alloc() {
+        frame::write_header(&mut out, 0xff_ffff, FrameKind::Data, 0, StreamId(1)).unwrap();
+        assert!(frame::write_header(&mut out, 0x100_0000, FrameKind::Data, 0, StreamId(1)).is_err());
+        assert!(frame::write_headers(&mut out, StreamId(1), b"x", false, 0).is_err());
+    }
+    assert_eq!(bytes(&out), hex("ffffff 00 00 00000001"));
+}
+
+#[test]
+fn enable_push_depends_on_the_receiver() {
+    let push = |value| frame::SettingEntry { id: frame::setting::ENABLE_PUSH, value };
+    for role in [crate::Role::Client, crate::Role::Server] {
+        let mut peer = crate::Settings::INITIAL;
+        assert_eq!(peer.apply(push(0), role), Ok(()));
+        assert!(!peer.enable_push);
+        assert!(peer.apply(push(2), role).is_err());
+        assert_eq!(peer.apply(push(1), role).is_ok(), role == crate::Role::Server);
+        assert_eq!(peer.enable_push, role == crate::Role::Server);
+    }
 }
 
 /// The client's first bytes, exactly: the preface, SETTINGS from `Limits::DEFAULT` (header

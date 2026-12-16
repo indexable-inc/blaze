@@ -10,7 +10,7 @@
 use core::{alloc::Allocator, fmt};
 
 use blaze_own::{Box, SharedAlloc, Vec};
-use blaze_tls::{ClientEntropy, ServerName, TlsClientConfig, TlsClientConnection};
+use blaze_tls::{ClientEntropy, RECORD_HEADER_LEN, ServerName, TlsClientConfig, TlsClientConnection};
 
 use crate::roots::RootCertStore;
 
@@ -71,10 +71,41 @@ pub(crate) enum TlsStart {
 pub(crate) struct TlsSession<'a> {
     conn: TlsClientConnection,
     tls: Tls,
+    incoming: RecordProgress,
     /// Application plaintext queued before the TLS 1.3 handshake completes (or when `out_wire`
     /// is temporarily full), encrypted and drained in [`Session::outgoing`].
     pending_send: Vec<u8, SharedAlloc<'a>>,
     pending_offset: usize,
+}
+
+// blaze-tls drains complete records but does not expose the length left in its
+// wire buffer. Track only record boundaries, skipping the ciphertext in bulk.
+#[derive(Default)]
+struct RecordProgress {
+    header: [u8; RECORD_HEADER_LEN],
+    filled: usize,
+    remaining: usize,
+}
+
+impl RecordProgress {
+    fn accept(&mut self, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            if self.remaining != 0 {
+                let n = self.remaining.min(bytes.len());
+                self.remaining -= n;
+                bytes = &bytes[n..];
+            } else {
+                let n = (RECORD_HEADER_LEN - self.filled).min(bytes.len());
+                self.header[self.filled..self.filled + n].copy_from_slice(&bytes[..n]);
+                self.filled += n;
+                bytes = &bytes[n..];
+                if self.filled == RECORD_HEADER_LEN {
+                    self.remaining = usize::from(u16::from_be_bytes([self.header[3], self.header[4]]));
+                    self.filled = 0;
+                }
+            }
+        }
+    }
 }
 
 pub(crate) enum Session<'a> {
@@ -97,15 +128,32 @@ impl<'a> Session<'a> {
             now_unix_secs,
         )
         .map_err(|e| TlsStart::Failed(TlsError::Tls(e)))?;
-        Ok(Session::Tls(Box::new_in(
+        let session = Box::try_new_in(
             TlsSession {
                 conn,
                 tls: tls.clone(),
+                incoming: RecordProgress::default(),
                 pending_send: Vec::new_in(alloc),
                 pending_offset: 0,
             },
             alloc,
-        )))
+        )
+        .map_err(|_| TlsStart::Failed(TlsError::OutOfMemory))?;
+        Ok(Session::Tls(session))
+    }
+
+    pub(crate) fn reusable(&self) -> bool {
+        match self {
+            Session::Plain => true,
+            Session::Tls(s) => {
+                !s.conn.is_handshaking()
+                    && !s.conn.wants_write()
+                    && s.pending_send.is_empty()
+                    && s.conn.plaintext_bytes_available() == 0
+                    && s.incoming.filled == 0
+                    && s.incoming.remaining == 0
+            }
+        }
     }
 
     /// Whether its TLS handshake is still going: a failure now is the handshake's.
@@ -146,7 +194,7 @@ impl<'a> Session<'a> {
             if !conn.is_handshaking() && *pending_offset < pending_send.len() {
                 let written = conn.write_plaintext(&pending_send[*pending_offset..])?;
                 if written == 0 {
-                    break;
+                    return Err(TlsError::Tls(blaze_tls::TlsError::BufferFull));
                 }
                 *pending_offset += written;
                 if *pending_offset == pending_send.len() {
@@ -170,19 +218,21 @@ impl<'a> Session<'a> {
             }
             Session::Tls(s) => s,
         };
-        let TlsSession { conn, tls, .. } = &mut **s;
+        let TlsSession { conn, tls, incoming, .. } = &mut **s;
         let mut input = bytes;
         let mut closed = false;
         while !input.is_empty() {
             let taken = conn.read_tls(input)?;
+            incoming.accept(&input[..taken]);
             input = &input[taken..];
             loop {
                 let state = conn.process_new_packets(&tls.0.roots)?;
                 let ready = state.plaintext_bytes_to_read();
                 if ready > 0 {
                     let at = plain.len();
+                    let end = at.checked_add(ready).ok_or(TlsError::OutOfMemory)?;
                     plain.try_reserve(ready).map_err(|_| TlsError::OutOfMemory)?;
-                    plain.resize(at + ready, 0);
+                    plain.resize(end, 0);
                     let got = conn.read_plaintext(&mut plain[at..]);
                     plain.truncate(at + got);
                 }
@@ -191,6 +241,10 @@ impl<'a> Session<'a> {
                 if ready == 0 || closed {
                     break;
                 }
+            }
+            if closed {
+                // RFC 8446 §6.1 requires ignoring all data after close_notify.
+                break;
             }
             if taken == 0 {
                 // Should not happen because we drained `in_plain`, fail closed rather than spin.

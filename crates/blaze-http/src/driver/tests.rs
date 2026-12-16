@@ -215,11 +215,11 @@ impl Server {
                     }
                 }
                 for path in answers {
-                    if let Some((bytes, cut)) = self.answer(&path)
-                        && let Some(peer) = self.peers.get_mut(&conn)
-                    {
-                        peer.queue.push_back(bytes);
-                        peer.hang |= cut;
+                    if let Some((bytes, cut)) = self.answer(&path) {
+                        if let Some(peer) = self.peers.get_mut(&conn) {
+                            peer.queue.push_back(bytes);
+                            peer.hang |= cut;
+                        }
                     }
                 }
                 self.pump(conn, effects);
@@ -798,6 +798,54 @@ fn silent_run(seed: u64, plant: Plant) -> Option<(Duration, Fetched<'static>)> {
     serve(&mut timed, core, &shared);
     timed.stamp();
     timed.ended.remove(&0)
+}
+
+#[test]
+fn collecting_a_full_window_resumes_reads_before_poll() {
+    let mut core = Loop::new(client(), 0, 1);
+    let mut effects = std::vec::Vec::new();
+    core.ask(RequestId(0), Request::get("http://127.0.0.1/", a()), None);
+    core.step(Duration::ZERO, &mut effects);
+    let [Effect::Connect { tag, .. }, ..] = &effects[..] else { panic!("no connect") };
+    core.complete(Finished { tag: *tag, done: Done::Connected { conn: Conn(1) } });
+    effects.clear();
+    core.step(Duration::ZERO, &mut effects);
+    let [Effect::Send { .. }, Effect::Recv { tag, .. }, ..] = &effects[..] else { panic!("no receive") };
+    // A single receive can deliver a window of decoded bytes before the last
+    // chunk. The next receive depends on the collector's acknowledgement.
+    let mut zipped = Vec::new_in(a());
+    blaze_deflate::gzip(&body_of(crate::WINDOW), blaze_deflate::Level::Default, a(), &mut zipped).unwrap();
+    let head = format_in!(a(), "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n", zipped.len());
+    let mut wire = std::vec::Vec::new();
+    wire.extend_from_slice(head.as_bytes());
+    wire.extend_from_slice(&zipped);
+    wire.extend_from_slice(b"\r\n");
+    assert!(wire.len() <= super::RECV_MOST);
+    core.complete(Finished { tag: *tag, done: Done::Read(wire) });
+    effects.clear();
+    let mut collected = 0;
+    core.step_with(Duration::ZERO, &mut effects, |core| {
+        while let Some(told) = core.next_told() {
+            if let Told::Event(Event::Body { request, bytes }) = told {
+                collected += bytes.len();
+                core.consumed(request, bytes.len());
+            }
+        }
+    });
+    assert_eq!(collected, crate::WINDOW);
+    assert!(matches!(&effects[..], [Effect::Recv { .. }, ..]));
+}
+
+#[test]
+fn tags_wrap_inside_the_loops_range() {
+    let mut core = Loop::new(client(), u64::MAX, 1);
+    core.sleep(1, TIMEOUT);
+    core.sleep(2, TIMEOUT);
+    assert!(core.owns(Tag(u64::MAX)));
+    assert!(core.owns(Tag(0)));
+    assert!(!core.owns(Tag(u64::MAX - 1)));
+    core.complete(Finished { tag: Tag(0), done: Done::Fired });
+    assert!(matches!(core.next_told(), Some(Told::Woke(2))));
 }
 
 /// A request through the stepped driver (`serve` on the simulation, the scripted server its

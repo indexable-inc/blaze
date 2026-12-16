@@ -106,8 +106,12 @@ pub const ENTRY_OVERHEAD: u32 = 32;
 
 /// The size of an entry of `name` and `value` (section 4.1), saturating.
 pub fn entry_size(name: &[u8], value: &[u8]) -> u64 {
+    size_from_lengths(name.len(), value.len())
+}
+
+fn size_from_lengths(name: usize, value: usize) -> u64 {
     // usize to u64 cannot lose bits on any target blaze builds for.
-    u64::try_from(name.len()).unwrap_or(u64::MAX).saturating_add(u64::try_from(value.len()).unwrap_or(u64::MAX))
+    u64::try_from(name).unwrap_or(u64::MAX).saturating_add(u64::try_from(value).unwrap_or(u64::MAX))
         .saturating_add(u64::from(ENTRY_OVERHEAD))
 }
 
@@ -122,9 +126,9 @@ pub enum Side {
 /// One live entry: where its bytes start in the logical byte stream, and its lengths.
 #[derive(Clone, Copy, Debug)]
 struct Entry {
-    at: u64,
-    name: u32,
-    value: u32,
+    at: usize,
+    name: usize,
+    value: usize,
 }
 
 /// A dynamic table.
@@ -133,9 +137,9 @@ pub struct Table<'a> {
     /// Live bytes, oldest entry first, from `bytes[start]`. `bytes[0]` is logical offset
     /// `origin`.
     bytes: Buffer<'a, u8>,
-    origin: u64,
+    origin: usize,
     /// The logical offset one past the newest entry's bytes.
-    end: u64,
+    end: usize,
     /// Oldest first.
     entries: ADeque<'a, Entry>,
     /// The sum of the entries' sizes (section 4.1).
@@ -176,15 +180,16 @@ impl<'a> Table<'a> {
     /// The entry at dynamic index `i` (1 is the newest), as (name, value).
     pub fn get(&self, i: u32) -> Option<(&[u8], &[u8])> {
         let len = self.entries.len();
-        let i = usize::try_from(i).ok()?;
+        let Ok(i) = usize::try_from(i) else { return None };
         if i == 0 || i > len {
             return None;
         }
         let entry = *self.entries.get(len - i)?;
-        let start = usize::try_from(entry.at - self.origin).ok()?;
-        let name_end = start + usize::try_from(entry.name).ok()?;
-        let value_end = name_end + usize::try_from(entry.value).ok()?;
-        Some((&self.bytes.as_slice()[start..name_end], &self.bytes.as_slice()[name_end..value_end]))
+        let start = entry.at.wrapping_sub(self.origin);
+        let name_end = start.checked_add(entry.name)?;
+        let value_end = name_end.checked_add(entry.value)?;
+        let bytes = self.bytes.as_slice();
+        Some((bytes.get(start..name_end)?, bytes.get(name_end..value_end)?))
     }
 
     /// The entries newest first, as (name, value).
@@ -194,12 +199,18 @@ impl<'a> Table<'a> {
 
     fn evict_oldest(&mut self) {
         if let Some(entry) = self.entries.pop_front() {
-            self.size -= u64::from(entry.name) + u64::from(entry.value) + u64::from(ENTRY_OVERHEAD);
+            self.size -= size_from_lengths(entry.name, entry.value);
         }
         if self.entries.is_empty() {
             // Nothing live: the whole buffer is dead.
             self.bytes.clear();
             self.origin = self.end;
+        }
+    }
+
+    pub(super) fn clear(&mut self) {
+        while !self.entries.is_empty() {
+            self.evict_oldest();
         }
     }
 
@@ -209,6 +220,7 @@ impl<'a> Table<'a> {
         while self.size > u64::from(self.max) {
             self.evict_oldest();
         }
+        self.compact();
     }
 
     /// Adds an entry of `name` and `value` as section 4.4 says. `name` and `value` must not
@@ -217,17 +229,16 @@ impl<'a> Table<'a> {
     pub fn insert(&mut self, name: &[u8], value: &[u8]) -> Result<(), AllocFailure> {
         let new = entry_size(name, value);
         if new > u64::from(self.max) {
-            while !self.entries.is_empty() {
-                self.evict_oldest();
-            }
+            self.clear();
             return Ok(());
         }
         // How many of the oldest entries must go so that size <= max - new.
         let mut evict = 0usize;
         let mut size = self.size;
-        while size + new > u64::from(self.max) {
+        let remaining = u64::from(self.max) - new;
+        while size > remaining {
             let Some(entry) = self.entries.get(evict) else { break };
-            size -= u64::from(entry.name) + u64::from(entry.value) + u64::from(ENTRY_OVERHEAD);
+            size -= size_from_lengths(entry.name, entry.value);
             evict += 1;
         }
         if evict > 0 && self.side == Side::Decoder && plant::on(Plant::EvictOneTooFew) {
@@ -243,15 +254,14 @@ impl<'a> Table<'a> {
             self.bytes.try_extend_from_slice(name)?;
             self.bytes.try_extend_from_slice(value)?;
         }
-        let name_len = u32::try_from(name.len()).unwrap_or(u32::MAX);
-        let value_len = u32::try_from(value.len()).unwrap_or(u32::MAX);
-        if let Err(refused) = self.entries.try_push_back(Entry { at, name: name_len, value: value_len }) {
+        if let Err(refused) = self.entries.try_push_back(Entry { at, name: name.len(), value: value.len() }) {
             // Take the bytes back so the table stays as it was before the call.
             let keep = self.bytes.len() - name.len() - value.len();
             self.bytes.truncate(keep);
             return Err(refused.why);
         }
-        self.end += new - u64::from(ENTRY_OVERHEAD);
+        // Offsets are modular. The distance to origin is bounded by the byte buffer.
+        self.end = self.end.wrapping_add(name.len() + value.len());
         self.size += new;
         Ok(())
     }
@@ -263,7 +273,7 @@ impl<'a> Table<'a> {
             self.origin = self.end;
             return;
         };
-        let dead = usize::try_from(oldest.at - self.origin).unwrap_or(0);
+        let dead = oldest.at.wrapping_sub(self.origin);
         let live = self.bytes.len() - dead;
         if dead > live && dead > 0 {
             self.bytes.discard_prefix(dead);

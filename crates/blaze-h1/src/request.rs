@@ -8,6 +8,7 @@
 use crate::{
     error::{Error, Why},
     out::Out,
+    redirect::{Origin, endpoint},
 };
 
 /// Bytes `first..=last` of a resource, or from `first` to its end.
@@ -60,7 +61,7 @@ pub fn check_header(name: &str, value: &str) -> Result<(), HeaderFault> {
     if OWN.iter().any(|own| own.eq_ignore_ascii_case(name)) {
         return Err(HeaderFault::Owned);
     }
-    if value.bytes().any(|b| (b < b' ' && b != b'\t') || b == 0x7f) {
+    if !value.bytes().all(crate::response::field_byte) {
         return Err(HeaderFault::ControlByte);
     }
     Ok(())
@@ -73,39 +74,62 @@ pub fn write_request<O: Out + ?Sized>(request: &Request<'_>, out: &mut O) -> Res
         return Err(fail(Why::Method));
     }
     let t = request.target.as_bytes();
-    if !(t.first() == Some(&b'/') || t.starts_with(b"http://")) || t.iter().any(|&b| b <= b' ' || b == 0x7f) {
+    if !t.iter().all(|&b| b.is_ascii_graphic() && b != b'#' && b != b'\\') {
         return Err(fail(Why::Target));
     }
     let h = request.host.as_bytes();
-    if h.is_empty() || !h.iter().all(|&b| b.is_ascii_alphanumeric() || b"-.:[]_".contains(&b)) {
-        return Err(fail(Why::Host));
+    let host = endpoint(Origin { scheme: "http", authority: request.host }).ok_or(fail(Why::Host))?;
+    if !t.starts_with(b"/") {
+        // Only a plain HTTP proxy gets absolute form. Its routing authority must
+        // agree with Host even when one spelling omits the default port.
+        let (scheme, rest) = request.target.split_once("://").ok_or(fail(Why::Target))?;
+        if !scheme.eq_ignore_ascii_case("http") {
+            return Err(fail(Why::Target));
+        }
+        let authority = &rest[..rest.find(['/', '?']).unwrap_or(rest.len())];
+        let proxy = endpoint(Origin { scheme: "http", authority }).ok_or(fail(Why::Target))?;
+        if !host.same(proxy) {
+            return Err(fail(Why::Target));
+        }
     }
     for (i, &(name, value)) in request.headers.iter().enumerate() {
-        let index = i.min(usize::from(u16::MAX)) as u16;
+        let index = u16::try_from(i).unwrap_or(u16::MAX);
         match check_header(name, value) {
             Ok(()) => {}
             Err(HeaderFault::NotToken | HeaderFault::Owned) => return Err(fail(Why::HeaderName { index })),
             Err(HeaderFault::ControlByte) => return Err(fail(Why::HeaderValue { index })),
         }
     }
-    if let Some(Range { first, last: Some(last) }) = request.range
-        && last < first
-    {
-        return Err(fail(Why::RangeOrder { first, last }));
+    if let Some(Range { first, last: Some(last) }) = request.range {
+        if last < first {
+            return Err(fail(Why::RangeOrder { first, last }));
+        }
     }
-    let mut len = request.method.len() + request.target.len() + request.host.len() + 64;
+    // Reserve only the emitted bytes so a bounded Out can accept an exact fit.
+    let mut len = request.method.len().saturating_add(t.len()).saturating_add(h.len())
+        .saturating_add(b"  HTTP/1.1\r\nHost: \r\n\r\n".len());
+    let digit_count = |n: u64| n.max(1).ilog10() as usize + 1;
+    if let Some(range) = request.range {
+        len = len.saturating_add(b"Range: bytes=-\r\n".len() + digit_count(range.first) + range.last.map_or(0, digit_count));
+    }
+    if let Some(n) = request.body_len {
+        len = len.saturating_add(b"Content-Length: \r\n".len() + digit_count(n));
+    }
+    if request.close {
+        len = len.saturating_add(b"Connection: close\r\n".len());
+    }
     for (name, value) in request.headers {
-        len += name.len() + value.len() + 4;
+        len = len.saturating_add(name.len()).saturating_add(value.len()).saturating_add(4);
     }
     out.try_reserve_more(len).map_err(|e| fail(Why::Alloc(e)))?;
     // Within the room just reserved: a failure here is the allocator's after all, and the head
     // is cut short; the caller sees the error of the first.
     let mut failed = None;
     let mut put = |bytes: &[u8]| {
-        if failed.is_none()
-            && let Err(e) = out.try_put(bytes)
-        {
-            failed = Some(e);
+        if failed.is_none() {
+            if let Err(e) = out.try_put(bytes) {
+                failed = Some(e);
+            }
         }
     };
     put(request.method.as_bytes());

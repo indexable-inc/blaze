@@ -8,7 +8,7 @@ use core::fmt;
 
 use blaze_id::ContentId;
 use blaze_own::cap::Vec;
-use blaze_own::testing::{Counting, TestHeap, heap};
+use blaze_own::testing::{Counting, FailAt, TestHeap, heap};
 use blaze_own::{Alloc, AllocFailure, DropWith, Erased, LinearGuard};
 use blaze_sim::{Broken, Config, Tape, check, controls};
 
@@ -1992,4 +1992,205 @@ fn dst_planted_bug_controls_catch_disabled_verification() {
     controls(Config::cases(64), |tape, plant: ClusterPlant| {
         run_cluster_dst(tape, plant, false).map_err(Broken::Oracle)
     });
+}
+
+#[test]
+fn signed_duplicate_task_results_are_rejected() {
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    let alloc = erased.handle();
+    with alloc = alloc {
+        let peer = PeerId(9);
+        let key_id = make_key_id(peer);
+        let key = make_worker_key(peer);
+        let mut verifier = LinearGuard::new(KeyedBlake3Verifier::new(), |v| v.drop_with(alloc));
+        assert_eq!(verifier.try_insert_key(key_id, key), Ok(None));
+        let mut records = Vec::with_capacity(2);
+        for byte in [1u8, 2] {
+            records.push(TaskResultRecord {
+                task_id: make_digest(7),
+                output_digest: blaze_blake3::hash(&[byte]),
+                output_bytes: Vec::from_slice(&[byte]),
+                worker_cpu_ns: 1,
+                worker_cores: 1,
+            });
+        }
+        let mut response = LinearGuard::new(SignedSliceResponse {
+            slice_id: 1,
+            records,
+            worker_key_id: key_id,
+            auth_tag: [0; AUTH_TAG_LEN],
+        }, |v| v.drop_with(alloc));
+        let tag = match sign_slice_response_keyed_blake3(&key, &response) {
+            Ok(tag) => tag,
+            Err(err) => {
+                assert_eq!(Ok(()), Err(err));
+                return;
+            }
+        };
+        response.auth_tag = tag;
+        let rejection = match verify_slice_response(LinearGuard::dismiss(response), &*verifier) {
+            Ok(verified) => {
+                verified.drop_with(alloc);
+                None
+            }
+            Err(err) => Some(err),
+        };
+        assert_eq!(rejection, Some(VerifyError::MalformedResponse(
+            ProtocolError::TooManyTasks { count: 2, limit: 1 }
+        )));
+    }
+    assert_eq!(counting.live(), 0);
+    assert_eq!(counting.live_bytes(), 0);
+}
+
+#[test]
+fn tick_delivers_committed_dispatches_once_after_allocation_failure() {
+    // Sweep the join's allocations so this does not rely on a particular
+    // growth policy or number of allocations per dispatch.
+    let mut recovered = false;
+    let mut offset = 0;
+    loop {
+        let failing = FailAt::never(Counting::new(TestHeap));
+        let erased = Erased::new(&failing);
+        let alloc = erased.handle();
+        let mut clean = false;
+        with alloc = alloc {
+            let mut cluster = LinearGuard::new(ComputeCluster::new(ClusterConfig::DEFAULT), |v| {
+                v.drop_with(alloc);
+            });
+            let verifier = LinearGuard::new(KeyedBlake3Verifier::new(), |v| v.drop_with(alloc));
+            let mut batch = Vec::with_capacity(2);
+            for seed in [1u8, 2] {
+                let spec = make_task_spec(TaskKind::Bzir01, 1, make_digest(seed), make_digest(3));
+                batch.push(TaskSubmission { spec, required_blobs: Vec::new() });
+            }
+            match cluster.step(0, ClusterEvent::SubmitTasks(batch), &*verifier) {
+                Ok(actions) => actions.drop_with_alloc_elems(alloc),
+                Err(err) => assert_eq!(Ok(()), Err(err)),
+            }
+            let join = ClusterEvent::PeerJoined(PeerDescriptor {
+                peer_id: PeerId(1), kind: PeerKind::Local, max_in_flight: 2,
+            });
+            let refusal = failing.seen() + offset;
+            failing.fail_at(refusal);
+            match cluster.step(1, join, &*verifier) {
+                Ok(actions) => {
+                    actions.drop_with_alloc_elems(alloc);
+                    clean = true;
+                }
+                Err(err) => {
+                    assert!(failing.seen() > refusal, "unexpected error before refusal: {err:?}");
+                    if cluster.stats().slices_dispatched == 1 {
+                        for expected in [2usize, 0] {
+                            match cluster.step(1, ClusterEvent::Tick, &*verifier) {
+                                Ok(actions) => {
+                                    let actions = LinearGuard::new(actions, |v| v.drop_with_alloc_elems(alloc));
+                                    assert_eq!(actions.len(), expected);
+                                    for (pos, action) in actions.iter().enumerate() {
+                                        assert!(matches!(action, ClusterAction::SendFrame {
+                                            frame: WireFrame::TaskSliceRequest(req), ..
+                                        } if usize::try_from(req.slice_id) == Ok(pos + 1)));
+                                    }
+                                }
+                                Err(err) => assert_eq!(Ok(()), Err(err)),
+                            }
+                        }
+                        recovered = true;
+                    }
+                }
+            }
+        }
+        assert_eq!(failing.inner().live(), 0);
+        assert_eq!(failing.inner().live_bytes(), 0);
+        if clean {
+            break;
+        }
+        offset += 1;
+    }
+    assert!(recovered);
+}
+
+#[test]
+fn deadline_precedes_disconnect_without_tick() {
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    let alloc = erased.handle();
+    with alloc = alloc {
+        let cfg = ClusterConfig { deadline_ms: 10, ..ClusterConfig::DEFAULT };
+        let mut cluster = LinearGuard::new(ComputeCluster::new(cfg), |v| v.drop_with(alloc));
+        let verifier = LinearGuard::new(KeyedBlake3Verifier::new(), |v| v.drop_with(alloc));
+        let peer_id = PeerId(3);
+        let joined = ClusterEvent::PeerJoined(PeerDescriptor {
+            peer_id, kind: PeerKind::Local, max_in_flight: 1,
+        });
+        match cluster.step(0, joined, &*verifier) {
+            Ok(actions) => actions.drop_with_alloc_elems(alloc),
+            Err(err) => assert_eq!(Ok(()), Err(err)),
+        }
+        let spec = make_task_spec(TaskKind::Bzir01, 1, make_digest(2), make_digest(3));
+        let mut batch = Vec::with_capacity(1);
+        batch.push(TaskSubmission { spec, required_blobs: Vec::new() });
+        match cluster.step(u64::MAX - 10, ClusterEvent::SubmitTasks(batch), &*verifier) {
+            Ok(actions) => actions.drop_with_alloc_elems(alloc),
+            Err(err) => assert_eq!(Ok(()), Err(err)),
+        }
+        match cluster.step(u64::MAX, ClusterEvent::PeerDisconnected { peer_id }, &*verifier) {
+            Ok(actions) => actions.drop_with_alloc_elems(alloc),
+            Err(err) => assert_eq!(Ok(()), Err(err)),
+        }
+        assert_eq!(cluster.outcome(), ClusterOutcome::Failed(ClusterError::DeadlineExceeded {
+            task_id: spec.task_id, peer_id: Some(peer_id), elapsed_ms: 10, deadline_ms: 10,
+        }));
+    }
+    assert_eq!(counting.live(), 0);
+    assert_eq!(counting.live_bytes(), 0);
+}
+
+#[test]
+fn duplicate_blob_request_quarantines_peer_across_rejoin() {
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    let alloc = erased.handle();
+    with alloc = alloc {
+        let mut cluster = LinearGuard::new(ComputeCluster::new(ClusterConfig::DEFAULT), |v| {
+            v.drop_with(alloc);
+        });
+        let verifier = LinearGuard::new(KeyedBlake3Verifier::new(), |v| v.drop_with(alloc));
+        let peer_id = PeerId(1);
+        let peer = PeerDescriptor { peer_id, kind: PeerKind::Local, max_in_flight: 1 };
+        let other = PeerDescriptor { peer_id: PeerId(2), ..peer };
+        for desc in [peer, other] {
+            match cluster.step(0, ClusterEvent::PeerJoined(desc), &*verifier) {
+                Ok(actions) => actions.drop_with_alloc_elems(alloc),
+                Err(err) => assert_eq!(Ok(()), Err(err)),
+            }
+        }
+        let digest = make_digest(4);
+        let spec = make_task_spec(TaskKind::Bzir01, 1, digest, make_digest(5));
+        let mut batch = Vec::with_capacity(1);
+        batch.push(TaskSubmission { spec, required_blobs: Vec::from_slice(&[digest]) });
+        match cluster.step(1, ClusterEvent::SubmitTasks(batch), &*verifier) {
+            Ok(actions) => actions.drop_with_alloc_elems(alloc),
+            Err(err) => assert_eq!(Ok(()), Err(err)),
+        }
+        let frame = WireFrame::WantBlobsReply(WantBlobsReply {
+            slice_id: 1,
+            missing_digests: Vec::from_slice(&[digest, digest]),
+        });
+        match cluster.step(2, ClusterEvent::FrameReceived { peer_id, frame }, &*verifier) {
+            Ok(actions) => actions.drop_with_alloc_elems(alloc),
+            Err(err) => assert_eq!(Ok(()), Err(err)),
+        }
+        match cluster.step(3, ClusterEvent::PeerJoined(peer), &*verifier) {
+            Ok(actions) => actions.drop_with_alloc_elems(alloc),
+            Err(err) => assert_eq!(Ok(()), Err(err)),
+        }
+        assert_eq!(cluster.peer_state(peer_id), Some(PeerState::Quarantined));
+        assert!(!cluster.peer_knows_blob(peer_id, &digest));
+        assert_eq!(cluster.stats().peers_quarantined, 1);
+        assert_eq!(cluster.stats().slices_dispatched, 2);
+    }
+    assert_eq!(counting.live(), 0);
+    assert_eq!(counting.live_bytes(), 0);
 }

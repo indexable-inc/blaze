@@ -9,7 +9,7 @@ use blaze_own::{SharedAlloc, String, Vec, format_in, testing::heap};
 use crate::{
     Client, Completion, Config, ConfigOpts, ConnId, Error, Event, IDLE_FOR, Io, IoWhy, Kind,
     Method, Proxies, Proxy, ProxyKind, Request, RequestId, Step, Tls, Var, client::redirect_to,
-    proxy::Credentials,
+    proxy::{Credentials, Handshake},
 };
 
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -210,6 +210,60 @@ fn a_kept_alive_connection_is_reused_until_it_idles_out() {
     assert_eq!(client.next_deadline(), None);
 }
 
+#[test]
+fn surplus_bytes_close_and_an_unfinished_chunk_never_reenters_the_pool() {
+    for response in [
+        &b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nxextra"[..],
+        &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n0\r\n\r"[..],
+        &b"HTTP/1.1 200 OK\r\nConnection: keep-alive, CLOSE\r\nContent-Length: 1\r\n\r\nx"[..],
+    ] {
+        let mut client = client();
+        let (conn, _) = open(&mut client, 1, get("http://example.test/a"));
+        received(&mut client, conn, response);
+        let asked = ios(&mut client);
+        if response.ends_with(b"\r") {
+            assert!(!asked.contains(&Io::Close { conn }));
+            received(&mut client, conn, b"");
+            let got = events(&mut client);
+            assert!(matches!(failed(&got).kind, Kind::Io { step: Step::Body, .. }));
+            assert!(ios(&mut client).contains(&Io::Close { conn }));
+        } else {
+            assert!(asked.contains(&Io::Close { conn }));
+        }
+        client.request(RequestId(2), get("http://example.test/b")).unwrap();
+        assert!(any_connect(&ios(&mut client)));
+    }
+}
+
+#[test]
+fn a_response_before_send_completion_cannot_release_the_socket_for_reuse() {
+    let mut client = client();
+    let mut post = Request { method: Method::Post, ..get("http://example.test/a") };
+    post.body.extend_from_slice(b"still sending");
+    client.request(RequestId(1), post).unwrap();
+    let Some(Io::Connect { conn, .. }) = client.next_io() else { panic!("no connect asked") };
+    client.complete(Completion::Connected { conn });
+    let asked = ios(&mut client);
+    assert!(asked.iter().any(|it| matches!(it, Io::Send { conn: on, .. } if *on == conn)));
+    assert!(asked.contains(&Io::Recv { conn }));
+    received(&mut client, conn, b"HTTP/1.1 413 Content Too Large\r\nContent-Length: 0\r\n\r\n");
+    assert_answer(&events(&mut client), 413, b"");
+    assert!(ios(&mut client).contains(&Io::Close { conn }));
+    client.complete(Completion::Sent { conn });
+    client.request(RequestId(2), get("http://example.test/b")).unwrap();
+    assert!(any_connect(&ios(&mut client)));
+}
+
+#[test]
+fn zero_idle_time_closes_on_completion() {
+    let mut client = Client::new(Config { idle_for: Duration::ZERO, ..config(no_roots()) });
+    let (conn, _) = open(&mut client, 1, get("http://example.test/a"));
+    received(&mut client, conn, b"HTTP/1.1 204 No Content\r\n\r\n");
+    assert_answer(&events(&mut client), 204, b"");
+    assert!(ios(&mut client).contains(&Io::Close { conn }));
+    assert_eq!(client.next_deadline(), None);
+}
+
 /// A client with one request answered on `first`, kept, and `request` sent on it (taken from
 /// the pool), its bytes as written.
 fn on_a_pooled_connection(request: Request<'static>) -> (Client<'static>, ConnId, Vec<u8, A>) {
@@ -317,6 +371,59 @@ fn a_redirect_is_followed_and_its_connection_kept() {
     let asked = ios(&mut client);
     assert!(asked.iter().any(|it| matches!(it, Io::Send { conn, .. } if *conn == one)), "{asked:?}");
     assert!(!any_connect(&asked), "{asked:?}");
+}
+
+#[test]
+fn conflicting_locations_fail_without_following_either_target() {
+    let mut client = client();
+    let (conn, _) = open(&mut client, 1, get("http://example.test/a"));
+    received(&mut client, conn, b"HTTP/1.1 302 Found\r\nLocation: /b\r\nlOcAtIoN: /c\r\nContent-Length: 0\r\n\r\n");
+    let got = events(&mut client);
+    assert!(matches!(
+        &failed(&got).kind,
+        Kind::Io { step: Step::Head, why: IoWhy::Answer(blaze_h1::Error { why: blaze_h1::Why::Location, .. }), .. }
+    ));
+    let asked = ios(&mut client);
+    assert!(asked.contains(&Io::Close { conn }));
+    assert!(!asked.iter().any(|it| matches!(it, Io::Connect { .. } | Io::Send { .. })));
+}
+
+#[test]
+fn a_port_change_strips_credentials_and_see_other_drops_the_post_body() {
+    let mut client = client();
+    let mut post = Request { method: Method::Post, ..get("http://example.test/a") };
+    post.body.extend_from_slice(b"private-data");
+    for name in ["AuThOrIzAtIoN", "Cookie", "PROXY-Authorization", "Content-Type",
+                 "Content-Digest", "Digest", "Content-MD5", "Repr-Digest"] {
+        post.headers.push((s(name), s("private-value")));
+    }
+    post.headers.push((s("x-test"), s("keep")));
+    let (one, first) = open(&mut client, 1, post);
+    assert!(first.ends_with(b"private-data"));
+    received(&mut client, one, b"HTTP/1.1 303 See Other\r\nLocation: http://example.test:8080/b\r\nContent-Length: 0\r\n\r\n");
+    let asked = ios(&mut client);
+    let Some(Io::Connect { conn, port: 8080, .. }) = asked.iter().find(|it| matches!(it, Io::Connect { .. })).cloned() else {
+        panic!("{asked:?}")
+    };
+    client.complete(Completion::Connected { conn });
+    let second = sent(&mut client, conn);
+    assert!(second.starts_with(b"GET /b HTTP/1.1\r\nHost: example.test:8080\r\n"));
+    assert!(second.ends_with(b"\r\n\r\n"));
+    assert!(text(&second).contains("x-test: keep\r\n"));
+    assert!(!text(&second).contains("private-"));
+    assert!(!text(&second).contains("Content-Length:"));
+}
+
+#[test]
+fn bodyless_answers_do_not_decode_or_bound_the_selected_representation() {
+    for (method, status) in [(Method::Head, 200), (Method::Get, 304)] {
+        let mut client = client();
+        let request = Request { method, most: 0, ..get("http://example.test/a") };
+        let (conn, _) = open(&mut client, 1, request);
+        let head = format_in!(alloc(), "HTTP/1.1 {status} OK\r\nContent-Encoding: gzip\r\nContent-Length: 900\r\n\r\n");
+        received(&mut client, conn, head.as_bytes());
+        assert_answer(&events(&mut client), status, b"");
+    }
 }
 
 /// More redirects than the client follows fail the request, naming how many.
@@ -450,6 +557,31 @@ fn gzip_is_decoded_where_asked_and_bodies_are_held_to_their_bound() {
     received(&mut client, conn, b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n");
     let got = events(&mut client);
     assert_eq!(failed(&got).kind, Kind::TooBig { most: 3, said: Some(4), decoded: false });
+}
+
+#[test]
+fn gzip_requires_an_exact_and_valid_trailer_before_reuse() {
+    let mut zipped = Vec::new_in(alloc());
+    blaze_deflate::gzip(b"payload", blaze_deflate::Level::Default, alloc(), &mut zipped).unwrap();
+    let end = zipped.len();
+    let mut bad_crc = zipped.clone();
+    bad_crc[end - 8] ^= 1;
+    let mut bad_size = zipped.clone();
+    bad_size[end - 4] ^= 1;
+    let mut extra = zipped.clone();
+    extra.push(0);
+    for body in [bad_crc.as_slice(), bad_size.as_slice(), &zipped[..end - 1], extra.as_slice()] {
+        let mut client = client();
+        let (conn, _) = open(&mut client, 1, get("http://example.test/a"));
+        let head = format_in!(alloc(), "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n", body.len());
+        received(&mut client, conn, head.as_bytes());
+        for piece in body.chunks(1) {
+            received(&mut client, conn, piece);
+        }
+        let got = events(&mut client);
+        assert!(matches!(&failed(&got).kind, Kind::Gzip(_)), "{got:?}");
+        assert!(ios(&mut client).contains(&Io::Close { conn }));
+    }
 }
 
 /// A body read ahead of its asker stops being asked for at `WINDOW` bytes, and its stall's
@@ -652,6 +784,34 @@ fn an_address_the_client_does_not_ask_fails_by_name_before_any_io() {
     assert_eq!(error.kind, Kind::NotHttps);
 }
 
+#[test]
+fn control_bytes_are_refused_before_a_request_or_tunnel_is_written() {
+    let through = proxy(ProxyKind::Http, "proxy.test", 3128, None);
+    for invalid in ["a\rb", "a\nb", "a\0b"] {
+        assert!(Handshake::new(&through, invalid, 443, alloc()).is_err());
+        let mut header = get("http://example.test/");
+        header.headers.push((s("x-test"), s(invalid)));
+        let url = format_in!(alloc(), "http://example.test/{invalid}");
+        for request in [header, get(&url)] {
+            let mut client = client();
+            client.request(RequestId(1), request).unwrap();
+            assert!(matches!(client.next_event(), Some(Event::Failed { .. })));
+            assert!(ios(&mut client).is_empty());
+        }
+    }
+}
+
+#[test]
+fn connect_preserves_tunnel_bytes_after_the_final_head() {
+    let through = proxy(ProxyKind::Http, "proxy.test", 3128, None);
+    let mut tunnel = Handshake::new(&through, "example.test", 443, alloc()).unwrap();
+    let mut written = Vec::new_in(alloc());
+    tunnel.outgoing(&mut written);
+    assert!(tunnel.received(b"HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r").unwrap().is_none());
+    let rest = tunnel.received(b"\nContent-Length: 999\r\n\r\n\x16\x03\x01").unwrap().unwrap();
+    assert_eq!(rest.as_slice(), b"\x16\x03\x01");
+}
+
 /// An `https` origin through an HTTP proxy tunnels through `CONNECT`, its TLS starting only
 /// once the proxy said yes; a proxy that says no fails the request in the proxy's step, naming
 /// the proxy and its status.
@@ -779,13 +939,13 @@ fn no_proxy_takes_names_addresses_and_ranges() {
     let proxies = from_vars(
         &[
             ("https_proxy", "http://proxy.test:3128"),
-            ("no_proxy", ".internal.test, localhost 10.0.0.0/8,[::1],*.corp.test"),
+            ("no_proxy", ".internal.test, localhost 10.0.0.0/8,[::1],*.corp.test,192.0.2.1."),
             ("NO_PROXY", "upper.test"),
         ],
         false,
     )
     .unwrap();
-    for direct in ["internal.test", "a.b.internal.test", "LOCALHOST", "10.1.2.3", "::1", "x.corp.test"] {
+    for direct in ["internal.test", "a.b.internal.test", "LOCALHOST", "10.1.2.3", "::1", "x.corp.test", "192.0.2.1"] {
         assert_eq!(via(&proxies, true, direct), None, "{direct}");
     }
     for proxied in ["xinternal.test", "upper.test", "11.0.0.1", "::2", "example.test"] {

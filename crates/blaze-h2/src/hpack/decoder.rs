@@ -16,7 +16,7 @@ use blaze_own::cap::Vec;
 
 use super::{
     Halt, HpackFault, get_int, huffman,
-    table::{STATIC, STATIC_LEN, Side, Table, entry_size},
+    table::{ENTRY_OVERHEAD, STATIC, STATIC_LEN, Side, Table, entry_size},
 };
 use crate::{Buffer, head::Fields};
 
@@ -36,7 +36,7 @@ pub struct Decoder<'a> {
     allowed: u32,
     /// A size update is owed at the next block's start: the allowed maximum went below the
     /// table's.
-    update_owed: bool,
+    update_owed: Option<u32>,
     name: Buffer<'a, u8>,
     value: Buffer<'a, u8>,
 }
@@ -48,7 +48,7 @@ impl<'a> Decoder<'a> {
         Decoder {
             table: Table::new(Side::Decoder, allowed, alloc),
             allowed,
-            update_owed: false,
+            update_owed: None,
             name: Buffer::new_in(alloc),
             value: Buffer::new_in(alloc),
         }
@@ -63,7 +63,7 @@ impl<'a> Decoder<'a> {
     /// at most `allowed` is owed first when it is below the table's maximum now.
     pub fn set_allowed(&mut self, allowed: u32) {
         if allowed < self.table.max() {
-            self.update_owed = true;
+            self.update_owed = Some(self.update_owed.map_or(allowed, |old| old.min(allowed)));
         }
         self.allowed = allowed;
     }
@@ -87,14 +87,15 @@ impl<'a> Decoder<'a> {
                     return Err(HpackFault::SizeUpdatesOverTwo.into());
                 }
                 let size = get_int(block, &mut at, 5)?;
-                if size > self.allowed {
-                    return Err(HpackFault::SizeOverMax { size, most: self.allowed }.into());
+                let most = self.update_owed.unwrap_or(self.allowed);
+                if size > most {
+                    return Err(HpackFault::SizeOverMax { size, most }.into());
                 }
                 self.table.set_max(size);
-                self.update_owed = false;
+                self.update_owed = None;
                 continue;
             }
-            if self.update_owed {
+            if self.update_owed.is_some() {
                 return Err(HpackFault::SizeUpdateMissing.into());
             }
             fields_seen = true;
@@ -102,20 +103,24 @@ impl<'a> Decoder<'a> {
                 // 1xxxxxxx: an indexed field (section 6.1).
                 let index = get_int(block, &mut at, 7)?;
                 let (name, value) = lookup(&self.table, index)?;
-                emit(out, name, value, false, most_list, &mut decoded)?;
-            } else if first & 0x40 != 0 {
-                // 01xxxxxx: a literal with incremental indexing (section 6.2.1).
-                self.literal(block, &mut at, 6)?;
-                emit(out, &self.name, &self.value, false, most_list, &mut decoded)?;
-                self.table.insert(&self.name, &self.value)?;
+                emit(out, name, value, false, entry_size(name, value), most_list, &mut decoded)?;
             } else {
-                // 0001xxxx never indexed (section 6.2.3), 0000xxxx without indexing (6.2.2).
-                let never = first & 0x10 != 0;
-                self.literal(block, &mut at, 4)?;
-                emit(out, &self.name, &self.value, never, most_list, &mut decoded)?;
+                let indexed = first & 0x40 != 0;
+                let never = !indexed && first & 0x10 != 0;
+                let remaining = u64::from(most_list).saturating_sub(decoded.list_size);
+                let table_limit = if indexed { u64::from(self.table.max()) } else { 0 };
+                let size = self.literal(block, &mut at, if indexed { 6 } else { 4 }, remaining.max(table_limit))?;
+                emit(out, &self.name, &self.value, never, size, most_list, &mut decoded)?;
+                if indexed {
+                    if size > table_limit {
+                        self.table.clear();
+                    } else {
+                        self.table.insert(&self.name, &self.value)?;
+                    }
+                }
             }
         }
-        if self.update_owed {
+        if self.update_owed.is_some() {
             return Err(HpackFault::SizeUpdateMissing.into());
         }
         Ok(decoded)
@@ -124,18 +129,25 @@ impl<'a> Decoder<'a> {
     /// Reads a literal's name (indexed or a string) into `self.name` and its value into
     /// `self.value`. A name taken from the dynamic table is copied: the insertion that follows
     /// may evict its entry (section 4.4's caution).
-    fn literal(&mut self, block: &[u8], at: &mut usize, prefix: u8) -> Result<(), Halt> {
+    fn literal(&mut self, block: &[u8], at: &mut usize, prefix: u8, limit: u64) -> Result<u64, Halt> {
         let index = get_int(block, at, prefix)?;
+        let overhead = u64::from(ENTRY_OVERHEAD);
+        let budget = limit.saturating_sub(overhead);
         self.name.clear();
         with alloc = self.name.alloc() {
-            if index == 0 {
-                read_string(block, at, &mut self.name)?;
+            let name_len = if index == 0 {
+                read_string(block, at, &mut self.name, budget)?
             } else {
                 let (name, _) = lookup(&self.table, index)?;
-                self.name.try_extend_from_slice(name)?;
-            }
+                let len = u64::try_from(name.len()).map_err(|_| HpackFault::IntegerOverflow)?;
+                if len <= budget {
+                    self.name.try_extend_from_slice(name)?;
+                }
+                len
+            };
             self.value.clear();
-            read_string(block, at, &mut self.value)
+            let value_len = read_string(block, at, &mut self.value, budget.saturating_sub(name_len))?;
+            Ok(overhead + name_len + value_len)
         }
     }
 }
@@ -153,22 +165,25 @@ fn lookup<'t>(table: &'t Table<'_>, index: u32) -> Result<(&'t [u8], &'t [u8]), 
 }
 
 /// A string literal (section 5.2): `H` and a 7-bit-prefix length, then the octets.
-fn read_string(block: &[u8], at: &mut usize, into: &mut Vec<u8>) -> Result<(), Halt> using alloc: Alloc<'_> {
+fn read_string(block: &[u8], at: &mut usize, into: &mut Vec<u8>, budget: u64) -> Result<u64, Halt> using alloc: Alloc<'_> {
     let Some(&first) = block.get(*at) else {
         return Err(HpackFault::Truncated.into());
     };
     let huffman = first & 0x80 != 0;
-    let len = usize::try_from(get_int(block, at, 7)?).map_err(|_| HpackFault::IntegerOverflow)?;
+    let length = get_int(block, at, 7)?;
+    let len = usize::try_from(length).map_err(|_| HpackFault::IntegerOverflow)?;
     let end = at.checked_add(len).ok_or(HpackFault::Truncated)?;
     let Some(bytes) = block.get(*at..end) else {
         return Err(HpackFault::Truncated.into());
     };
     *at = end;
     if huffman {
-        huffman::decode(bytes, into)
+        huffman::decode_bounded(bytes, into, budget)
     } else {
-        into.try_extend_from_slice(bytes)?;
-        Ok(())
+        if u64::from(length) <= budget {
+            into.try_extend_from_slice(bytes)?;
+        }
+        Ok(u64::from(length))
     }
 }
 
@@ -178,10 +193,11 @@ fn emit(
     name: &[u8],
     value: &[u8],
     never: bool,
+    size: u64,
     most_list: u32,
     decoded: &mut Decoded,
 ) -> Result<(), Halt> {
-    decoded.list_size = decoded.list_size.saturating_add(entry_size(name, value));
+    decoded.list_size = decoded.list_size.saturating_add(size);
     if decoded.list_size > u64::from(most_list) {
         decoded.over = true;
     }

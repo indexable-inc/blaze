@@ -121,6 +121,8 @@ pub(crate) struct FrameError {
 /// What about a frame broke HTTP/3 (RFC 9114, 7).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FrameWhy {
+    Http2Frame { ty: u64 },
+    InvalidFlag { id: u64, value: u64 },
     /// A frame's length is past [`MOST_FRAME`].
     TooLong { ty: u64, len: u64 },
     /// A SETTINGS frame ends inside an id.
@@ -138,6 +140,10 @@ pub(crate) enum FrameWhy {
 impl fmt::Display for FrameWhy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
+            FrameWhy::Http2Frame { ty } => write!(f, "frame type {ty:#x} is reserved for HTTP/2"),
+            FrameWhy::InvalidFlag { id, value } => {
+                write!(f, "SETTINGS flag {id:#x} must be 0 or 1, got {value}")
+            }
             FrameWhy::TooLong { ty, len } => write!(
                 f,
                 "a frame of type {ty:#x} is {len} bytes, past the {MOST_FRAME} this endpoint reads"
@@ -163,15 +169,29 @@ impl fmt::Display for FrameError {
 
 impl core::error::Error for FrameError {}
 
+/// HTTP/2 frame types forbidden on HTTP/3 streams (RFC 9114, 7.2).
+pub(crate) fn reserved(ty: u64) -> bool {
+    matches!(ty, 0x02 | 0x06 | 0x08 | 0x09)
+}
+
 /// The frame at the start of `bytes`: `Ok(None)` while it is not all there.
 pub(crate) fn next(bytes: &[u8]) -> Result<Option<Frame<'_>>, FrameError> {
     let Some((ty, a)) = varint::get(bytes) else { return Ok(None) };
-    let Some((len, b)) = varint::get(&bytes[a..]) else { return Ok(None) };
-    if len > MOST_FRAME {
-        return Err(FrameError { code: code::H3_EXCESSIVE_LOAD, why: FrameWhy::TooLong { ty, len } });
+    if reserved(ty) {
+        return Err(FrameError { code: code::H3_FRAME_UNEXPECTED, why: FrameWhy::Http2Frame { ty } });
     }
+    read_payload(bytes, ty, a)
+}
+
+fn read_payload(bytes: &[u8], ty: u64, a: usize) -> Result<Option<Frame<'_>>, FrameError> {
+    let Some((len, b)) = varint::get(&bytes[a..]) else { return Ok(None) };
     let start = a + b;
-    let end = start + len as usize;
+    let too_long = FrameError { code: code::H3_EXCESSIVE_LOAD, why: FrameWhy::TooLong { ty, len } };
+    if len > MOST_FRAME {
+        return Err(too_long);
+    }
+    let size = usize::try_from(len).map_err(|_| too_long)?;
+    let end = start.checked_add(size).ok_or(too_long)?;
     let Some(payload) = bytes.get(start..end) else { return Ok(None) };
     Ok(Some(Frame { ty, payload, len: end }))
 }
@@ -279,6 +299,9 @@ pub(crate) fn parse_settings(payload: &[u8]) -> Result<Settings, FrameError> {
         if seen.push(id).is_err() {
             return Err(fail(code::H3_EXCESSIVE_LOAD, FrameWhy::SettingsTooMany));
         }
+        if matches!(id, ENABLE_CONNECT_PROTOCOL | H3_DATAGRAM | ENABLE_WEBTRANSPORT) && value > 1 {
+            return Err(fail(code::H3_SETTINGS_ERROR, FrameWhy::InvalidFlag { id, value }));
+        }
         match id {
             QPACK_MAX_TABLE_CAPACITY => settings.qpack_max_table_capacity = value,
             QPACK_BLOCKED_STREAMS => settings.qpack_blocked_streams = value,
@@ -296,12 +319,9 @@ pub(crate) fn parse_settings(payload: &[u8]) -> Result<Settings, FrameError> {
 
 /// One capsule at the start of a CONNECT stream's DATA bytes: its type and payload, and the
 /// bytes it took; `None` while it is not all there.
-pub(crate) fn next_capsule(bytes: &[u8]) -> Option<(u64, &[u8], usize)> {
-    let (ty, a) = varint::get(bytes)?;
-    let (len, b) = varint::get(&bytes[a..])?;
-    let start = a + b;
-    let end = start.checked_add(usize::try_from(len).ok()?)?;
-    Some((ty, bytes.get(start..end)?, end))
+pub(crate) fn next_capsule(bytes: &[u8]) -> Result<Option<(u64, &[u8], usize)>, FrameError> {
+    let Some((ty, a)) = varint::get(bytes) else { return Ok(None) };
+    Ok(read_payload(bytes, ty, a)?.map(|frame| (frame.ty, frame.payload, frame.len)))
 }
 
 /// Appends the DATA frame of a CLOSE_WEBTRANSPORT_SESSION capsule with `code` and `reason` (at
@@ -387,7 +407,7 @@ mod tests {
         put_close(&mut out, 1, "bad_token");
         let frame = next(&out).unwrap().unwrap();
         assert_eq!(frame.ty, DATA);
-        let (ty, payload, len) = next_capsule(frame.payload).unwrap();
+        let (ty, payload, len) = next_capsule(frame.payload).unwrap().unwrap();
         assert_eq!((ty, len), (CLOSE_WEBTRANSPORT_SESSION, frame.payload.len()));
         assert_eq!(&payload[..4], &1u32.to_be_bytes());
         assert_eq!(&payload[4..], b"bad_token");
@@ -398,7 +418,7 @@ mod tests {
         let mut long = Vec::new_in(alloc);
         put_close(&mut long, 0, &reason);
         let frame = next(&long).unwrap().unwrap();
-        let (_, payload, _) = next_capsule(frame.payload).unwrap();
+        let (_, payload, _) = next_capsule(frame.payload).unwrap().unwrap();
         assert_eq!(
             payload.len(),
             4 + 1024,
@@ -407,10 +427,25 @@ mod tests {
     }
 
     #[test]
+    fn flags_are_boolean_and_capsules_have_their_own_type_space() {
+        for id in [H3_DATAGRAM, ENABLE_CONNECT_PROTOCOL, ENABLE_WEBTRANSPORT] {
+            let mut payload = Vec::new_in(testing::heap().alloc());
+            varint::put(&mut payload, id);
+            varint::put(&mut payload, 2);
+            assert_eq!(parse_settings(&payload).unwrap_err().code, code::H3_SETTINGS_ERROR);
+        }
+        for ty in [2u8, 6, 8, 9] {
+            assert_eq!(next(&[ty, 0]).unwrap_err().code, code::H3_FRAME_UNEXPECTED);
+            assert_eq!(next_capsule(&[ty, 0]).unwrap().unwrap().0, u64::from(ty));
+        }
+    }
+
+    #[test]
     fn an_oversized_frame_is_excessive_load() {
         let mut out = Vec::new_in(testing::heap().alloc());
         varint::put(&mut out, DATA);
         varint::put(&mut out, MOST_FRAME + 1);
         assert_eq!(next(&out).unwrap_err().code, code::H3_EXCESSIVE_LOAD);
+        assert_eq!(next_capsule(&out).unwrap_err().code, code::H3_EXCESSIVE_LOAD);
     }
 }

@@ -238,7 +238,7 @@ impl<C: Peer> Pair<C> {
                 [self.server.next_deadline(), self.client.deadline()].into_iter().flatten().min();
             match next {
                 Some(at) if at <= until => self.set(at.max(self.now)),
-                _ => return self.set(until),
+                Some(_) | None => return self.set(until),
             }
         }
         panic!("the clock took {MOST_STEPS} steps before {until:?}");
@@ -268,9 +268,9 @@ impl Pair<Endpoint<'static>> {
     fn open(&mut self) -> (SessionId, SessionId) {
         let client = self.client.connect(SERVER, URL, &[("origin", "https://ix.dev")]).unwrap();
         self.settle();
-        let server = self.server_events.iter().find_map(|it| match it {
-            Event::SessionRequest { session, .. } => Some(*session),
-            _ => None,
+        let server = self.server_events.iter().find_map(|it| {
+            let Event::SessionRequest { session, .. } = it else { return None };
+            Some(*session)
         });
         let server =
             server.unwrap_or_else(|| panic!("no SessionRequest: {:?}", self.server_events));
@@ -290,9 +290,8 @@ impl Pair<Endpoint<'static>> {
 fn data_of(events: &[Event<'_>], stream: StreamRef) -> Vec<u8, Shared> {
     let mut out = Vec::new_in(alloc());
     for event in events {
-        if let Event::StreamData { stream: at, bytes } = event
-            && *at == stream
-        {
+        let Event::StreamData { stream: at, bytes } = event else { continue };
+        if *at == stream {
             out.extend_from_slice(bytes);
         }
     }
@@ -304,14 +303,25 @@ fn finished(events: &[Event<'_>], stream: StreamRef) -> bool {
 }
 
 fn opened(events: &[Event<'_>], session: SessionId, direction: Direction) -> Option<StreamRef> {
-    events.iter().find_map(|it| match it {
-        Event::StreamOpened { session: at, stream }
-            if *at == session && stream.direction() == direction =>
-        {
-            Some(*stream)
-        }
-        _ => None,
+    events.iter().find_map(|it| {
+        let Event::StreamOpened { session: at, stream } = it else { return None };
+        (*at == session && stream.direction() == direction).then_some(*stream)
     })
+}
+
+#[test]
+fn connect_rejects_invalid_extra_fields_before_dialing() {
+    let mut pair = Pair::new();
+    for field in [
+        ("origin", "x\r\ny"),
+        ("origin", "x\0y"),
+        ("connection", "close"),
+        (":injected", "x"),
+        ("content-length", "1"),
+    ] {
+        assert!(pair.client.connect(SERVER, URL, &[field]).is_err(), "{field:?}");
+    }
+    assert!(pair.client.next_transmit().is_none());
 }
 
 #[test]
@@ -322,9 +332,9 @@ fn settings_are_exchanged_and_the_connect_is_accepted() {
         .connect(SERVER, URL, &[("origin", "https://ix.dev"), ("user-agent", "test")])
         .unwrap();
     pair.settle();
-    let request = pair.server_events.iter().find_map(|it| match it {
-        Event::SessionRequest { request, .. } => Some(request.clone()),
-        _ => None,
+    let request = pair.server_events.iter().find_map(|it| {
+        let Event::SessionRequest { request, .. } = it else { return None };
+        Some(request.clone())
     });
     let request = request.unwrap_or_else(|| panic!("{:?}", pair.server_events));
     assert_eq!(request.path, "/explore/v1?x=1");
@@ -345,9 +355,9 @@ fn settings_are_exchanged_and_the_connect_is_accepted() {
         assert_eq!(settings.qpack_max_table_capacity, 0, "{side}");
     }
 
-    let session = pair.server_events.iter().find_map(|it| match it {
-        Event::SessionRequest { session, .. } => Some(*session),
-        _ => None,
+    let session = pair.server_events.iter().find_map(|it| {
+        let Event::SessionRequest { session, .. } = it else { return None };
+        Some(*session)
     });
     pair.server.accept(session.unwrap()).unwrap();
     pair.settle();
@@ -422,14 +432,26 @@ fn a_unidirectional_stream_is_echoed_on_one_the_server_opens() {
 }
 
 #[test]
+fn writes_queue_behind_a_blocked_webtransport_send() {
+    let mut pair = Pair::new();
+    let (_, client) = pair.open();
+    let stream = pair.client.open(client, Direction::Uni).unwrap().unwrap();
+    // Exceed QUIC's 512 KiB send buffer without pumping the peer.
+    let bytes = Vec::from_iter_in(core::iter::repeat(0u8).take(513 << 10), alloc());
+    pair.client.send(stream, &bytes).unwrap();
+    pair.client.send(stream, b"tail").unwrap();
+    pair.client.finish(stream).unwrap();
+}
+
+#[test]
 fn a_datagram_crosses_with_its_session() {
     let mut pair = Pair::new();
     let (server, client) = pair.open();
     pair.client.send_datagram(client, b"dgram").unwrap();
     pair.settle();
-    let got = pair.server_events.iter().find_map(|it| match it {
-        Event::Datagram { session, bytes } if *session == server => Some(bytes.clone()),
-        _ => None,
+    let got = pair.server_events.iter().find_map(|it| {
+        let Event::Datagram { session, bytes } = it else { return None };
+        (*session == server).then(|| bytes.clone())
     });
     assert_eq!(got.as_deref(), Some(&b"dgram"[..]), "{:?}", pair.server_events);
 }
@@ -439,15 +461,15 @@ fn a_refused_session_ends_with_its_status() {
     let mut pair = Pair::new();
     let client = pair.client.connect(SERVER, "https://localhost:4433/elsewhere", &[]).unwrap();
     pair.settle();
-    let session = pair.server_events.iter().find_map(|it| match it {
-        Event::SessionRequest { session, .. } => Some(*session),
-        _ => None,
+    let session = pair.server_events.iter().find_map(|it| {
+        let Event::SessionRequest { session, .. } = it else { return None };
+        Some(*session)
     });
     pair.server.refuse(session.unwrap(), 404).unwrap();
     pair.settle();
-    let closed = pair.client_events.iter().find_map(|it| match it {
-        Event::SessionClosed { session, closed } if *session == client => Some(closed.clone()),
-        _ => None,
+    let closed = pair.client_events.iter().find_map(|it| {
+        let Event::SessionClosed { session, closed } = it else { return None };
+        (*session == client).then(|| closed.clone())
     });
     assert_eq!(closed, Some(Closed::Refused { status: 404 }), "{:?}", pair.client_events);
     assert_eq!(
@@ -471,11 +493,11 @@ fn a_certificate_not_pinned_fails_the_handshake_naming_the_server() {
     let mut pair = Pair::of(server, client);
     let session = pair.client.connect(SERVER, URL, &[]).unwrap();
     pair.settle();
-    let closed = pair.client_events.iter().find_map(|it| match it {
-        Event::SessionClosed { session: at, closed: Closed::Failed(error) } if *at == session => {
-            Some(error.clone())
-        }
-        _ => None,
+    let closed = pair.client_events.iter().find_map(|it| {
+        let Event::SessionClosed { session: at, closed: Closed::Failed(error) } = it else {
+            return None;
+        };
+        (*at == session).then(|| error.clone())
     });
     let error = closed.unwrap_or_else(|| panic!("{:?}", pair.client_events));
     assert_eq!((error.peer, error.step), (Some(SERVER), Step::Handshake), "{error}");
@@ -492,9 +514,9 @@ fn a_closed_session_tells_the_peer_its_code_and_reason() {
     pair.server.close(server, 7, "bye").unwrap();
     pair.settle();
     let closed = |events: &[Event<'static>], session: SessionId| {
-        events.iter().find_map(|it| match it {
-            Event::SessionClosed { session: at, closed } if *at == session => Some(closed.clone()),
-            _ => None,
+        events.iter().find_map(|it| {
+            let Event::SessionClosed { session: at, closed } = it else { return None };
+            (*at == session).then(|| closed.clone())
         })
     };
     let bye = String::from_str_in("bye", alloc());
@@ -517,6 +539,38 @@ fn a_closed_session_tells_the_peer_its_code_and_reason() {
 }
 
 #[test]
+fn critical_streams_are_unique_and_control_frames_are_exact() {
+    use super::frame::code::{H3_FRAME_ERROR, H3_FRAME_UNEXPECTED, H3_ID_ERROR, H3_STREAM_CREATION_ERROR};
+
+    // Each slice starts a new unidirectional stream. Leave it open, since FIN on a
+    // critical stream would itself be a connection error.
+    let cases: &[(&[&[u8]], u64)] = &[
+        (&[&[0, 4, 0], &[0]], H3_STREAM_CREATION_ERROR),
+        (&[&[2], &[2]], H3_STREAM_CREATION_ERROR),
+        (&[&[3], &[3]], H3_STREAM_CREATION_ERROR),
+        (&[&[0, 4, 0, 4, 0]], H3_FRAME_UNEXPECTED),
+        (&[&[0, 4, 0, 7, 2, 0, 0]], H3_FRAME_ERROR),
+        // Client GOAWAY carries a push ID, which also cannot increase.
+        (&[&[0, 4, 0, 7, 1, 0, 7, 1, 1]], H3_ID_ERROR),
+    ];
+    for &(streams, expected) in cases {
+        let epoch = Instant::now();
+        let (server, pin) = server(epoch);
+        let mut pair = Pair::of(server, Mute::new(epoch, pin));
+        pair.pump();
+        for &bytes in streams {
+            let id = pair.client.conn.streams().open(blaze_quic::Dir::Uni).unwrap();
+            assert_eq!(pair.client.conn.send_stream(id).write(bytes).unwrap(), bytes.len());
+            pair.pump();
+        }
+        let Some(blaze_quic::ConnectionError::ApplicationClosed(close)) = &pair.client.lost else {
+            panic!("expected an application close for {streams:?}, got {:?}", pair.client.lost);
+        };
+        assert_eq!(close.error_code.into_inner(), expected, "{streams:?}");
+    }
+}
+
+#[test]
 fn a_peer_with_no_settings_fails_at_exactly_the_settings_wait() {
     let epoch = Instant::now();
     let (server, pin) = server(epoch);
@@ -530,55 +584,53 @@ fn a_peer_with_no_settings_fails_at_exactly_the_settings_wait() {
     assert!(pair.client.lost.is_none(), "closed before the wait ended: {:?}", pair.client.lost);
 
     pair.run_until(connected + SETTINGS_WAIT);
-    match &pair.client.lost {
-        Some(blaze_quic::ConnectionError::ApplicationClosed(close)) => {
-            assert_eq!(close.error_code.into_inner(), frame::code::H3_MISSING_SETTINGS);
-            let reason = core::str::from_utf8(&close.reason);
-            assert!(
-                reason.is_ok_and(|it| it.contains("no SETTINGS within 10 s")),
-                "{reason:?}"
-            );
-        }
-        other => panic!("the server did not close for missing SETTINGS: {other:?}"),
-    }
+    let Some(blaze_quic::ConnectionError::ApplicationClosed(close)) = &pair.client.lost else {
+        panic!("the server did not close for missing SETTINGS: {:?}", pair.client.lost);
+    };
+    assert_eq!(close.error_code.into_inner(), frame::code::H3_MISSING_SETTINGS);
+    let reason = core::str::from_utf8(&close.reason);
+    assert!(reason.is_ok_and(|it| it.contains("no SETTINGS within 10 s")), "{reason:?}");
 
     pair.run_until(connected + SETTINGS_WAIT + Duration::from_secs(5));
-    let error = pair.server_events.iter().find_map(|it| match it {
-        Event::ConnectionClosed { error: Some(error), .. } => Some(error.clone()),
-        _ => None,
+    let error = pair.server_events.iter().find_map(|it| {
+        let Event::ConnectionClosed { error: Some(error), .. } = it else { return None };
+        Some(error.clone())
     });
     let error = error.unwrap_or_else(|| panic!("{:?}", pair.server_events));
     assert_eq!((error.peer, error.step), (Some(CLIENT), Step::Settings), "{error}");
 }
 
 #[test]
-fn a_request_that_is_not_webtransport_is_answered_and_reported() {
-    let mut pair = Pair::new();
-    pair.open();
-    // A second CONNECT on the same connection, for another protocol, written by hand.
-    let conn = super::ConnId(0);
-    let mut head = Vec::new_in(alloc());
-    super::qpack::encode(
-        &[
-            (":method", "CONNECT"),
-            (":protocol", "websocket"),
-            (":scheme", "https"),
-            (":authority", "x"),
-            (":path", "/"),
-        ],
-        &mut head,
-    );
-    let mut bytes = Vec::new_in(alloc());
-    frame::put(&mut bytes, frame::HEADERS, &head);
-    pair.client.raw_request(conn, &bytes);
-    pair.settle();
-    let refused = pair.server_events.iter().find_map(|it| match it {
-        Event::Refused { error, .. } => Some(error.clone()),
-        _ => None,
-    });
-    let error = refused.unwrap_or_else(|| panic!("{:?}", pair.server_events));
-    assert_eq!(error.step, Step::Connect);
-    assert!(error.why.contains("websocket"), "{error}");
+fn a_second_connect_is_refused_for_an_unknown_protocol_or_a_full_session_limit() {
+    for (protocol, reason) in [("websocket", "websocket"), ("webtransport", "already active")] {
+        let mut pair = Pair::new();
+        pair.open();
+        pair.server_events.clear();
+        let conn = super::ConnId(0);
+        let mut head = Vec::new_in(alloc());
+        super::qpack::encode(
+            &[
+                (":method", "CONNECT"),
+                (":protocol", protocol),
+                (":scheme", "https"),
+                (":authority", "x"),
+                (":path", "/"),
+            ],
+            &mut head,
+        );
+        let mut bytes = Vec::new_in(alloc());
+        frame::put(&mut bytes, frame::HEADERS, &head);
+        pair.client.raw_request(conn, &bytes);
+        pair.settle();
+        let refused = pair.server_events.iter().find_map(|it| {
+            let Event::Refused { error, .. } = it else { return None };
+            Some(error.clone())
+        });
+        let error = refused.unwrap_or_else(|| panic!("{:?}", pair.server_events));
+        assert_eq!(error.step, Step::Connect);
+        assert!(error.why.contains(reason), "{error}");
+        assert!(!pair.server_events.iter().any(|it| matches!(it, Event::SessionRequest { .. })));
+    }
 }
 
 fn acks_of(events: &[Event<'_>], stream: StreamRef) -> usize {

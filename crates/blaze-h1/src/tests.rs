@@ -315,6 +315,10 @@ fn length_close_and_empty_bodies() {
     assert_eq!(parse(r, &[], false).expect("close").1, b"until the end");
     let r = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n";
     assert_eq!(parse(r, &[], true).expect("head").1, b"");
+    let head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n";
+    assert_eq!(parse(head, &[], true).expect("HEAD coding metadata").1, b"");
+    let cached = b"HTTP/1.1 304 Not Modified\r\nTransfer-Encoding: gzip, chunked\r\n\r\n";
+    assert_eq!(parse(cached, &[], false).expect("304 coding metadata").1, b"");
     let r = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 204 No Content\r\n\r\n";
     assert_eq!(parse(r, &[], false).expect("interim").0, 204);
     let r = b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nhello";
@@ -361,6 +365,49 @@ fn ambiguous_framing_is_refused() {
     assert_eq!(got.map_err(|e| e.why), Err(Why::ChunkLineOver { most: 8 }));
 }
 
+#[test]
+fn line_and_framing_errors_survive_every_split() {
+    for (wire, why) in [
+        ("HTTP/1.1 200 OK\n\r\n", Why::StatusLine),
+        ("HTTP/1.1 600 Invalid\r\n\r\n", Why::StatusLine),
+        ("HTTP/1.1 200 OK\r\nX: a\rb\r\n\r\n", Why::HeaderLine),
+        ("HTTP/1.1 200 OK\r\nContent-Length: 0, 0\r\n\r\n", Why::ContentLength),
+        ("HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551616\r\n\r\n", Why::ContentLength),
+        ("HTTP/1.1 204 Empty\r\nContent-Length: 0\r\n\r\n", Why::ContentLength),
+        ("HTTP/1.1 103 Hints\r\nTransfer-Encoding: chunked\r\n\r\n", Why::TransferEncoding),
+        ("HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", Why::TransferEncoding),
+        ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n", Why::LengthAndChunked),
+        ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1;x=\r\n", Why::ChunkSize),
+        ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10000000000000000\r\n", Why::ChunkSize),
+        ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\n\r\n", Why::ChunkSize),
+        ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX: a\n\r\n", Why::HeaderLine),
+        ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nContent-Length: 0\r\n\r\n", Why::HeaderLine),
+    ] {
+        for cut in 0..=wire.len() {
+            assert_eq!(parse(wire.as_bytes(), &[cut], false).map_err(|e| e.why), Err(why), "{wire:?} at {cut}");
+        }
+    }
+    let same = b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\ncontent-length: 01\r\n\r\nx";
+    assert_eq!(parse(same, &[], false).expect("equal lengths").1, b"x");
+    let chunk = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1 ; x = \"a\\\"b\"\r\nx\r\n0\r\nX: a\r\nY: b\r\n\r\n";
+    assert_eq!(parse(chunk, &[], false).expect("quoted extension").1, b"x");
+    let limits = Limits { most_headers: 1, ..LIMITS };
+    assert_eq!(parse_planted(limits, chunk, &[], false, NoPlant).map_err(|e| e.why), Err(Why::HeadersOver { most: 1 }));
+}
+
+#[test]
+fn interim_heads_share_the_budget_and_failure_is_terminal() {
+    let mut r = parser(Limits { most_head: 32, ..LIMITS }, Method::Other);
+    r.feed_head(b"HTTP/1.1 100 Continue\r\n\r\n").expect("interim");
+    let error = r.feed_head(b"HTTP/1.1 200 OK\r\n\r\n").expect_err("combined head budget");
+    assert_eq!(error.why, Why::HeadOver { most: 32 });
+    let mut out = Vec::new_in(heap());
+    assert_eq!(r.feed(b"x", &mut out), Err(error));
+    assert_eq!(r.feed_head(b"\r\n"), Err(error));
+    assert_eq!(r.closed(), Err(error));
+    assert!(out.is_empty() && !r.reusable());
+}
+
 fn ranged(response: &[u8], asked: Range) -> Result<(u64, u64), Why> {
     let mut r = parser(LIMITS, Method::Other);
     r.feed(response, &mut Vec::new_in(heap())).map_err(|e| e.why)?;
@@ -372,6 +419,12 @@ fn a_range_is_taken_only_as_asked() {
     let asked = Range { first: 100, last: Some(199) };
     let ok = b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 100-199/1000\r\nContent-Length: 100\r\n\r\n";
     assert_eq!(ranged(ok, asked), Ok((100, 199)));
+    let repeated = b"HTTP/1.1 206 Partial\r\nContent-Range: bytes 100-199/200\r\ncontent-range: bytes 100-199/200\r\n\r\n";
+    assert_eq!(ranged(repeated, asked), Err(Why::ContentRange));
+    let overflow = b"HTTP/1.1 206 Partial\r\nContent-Range: bytes 100-199/18446744073709551616\r\n\r\n";
+    assert_eq!(ranged(overflow, asked), Err(Why::ContentRange));
+    let short_body = b"HTTP/1.1 206 Partial\r\nContent-Range: bytes 100-199/200\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n0\r\n\r\n";
+    assert_eq!(ranged(short_body, asked), Err(Why::RangeMismatch { first: 100, last: 199 }));
     // Short because the resource ends there.
     let short = b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 100-149/150\r\nContent-Length: 50\r\n\r\n";
     assert_eq!(ranged(short, asked), Ok((100, 149)));
@@ -424,6 +477,24 @@ fn redirects_are_bounded_and_keep_their_scheme() {
     assert!(follow.next(from, 302, at("https://crates.io:443/x")).is_ok());
 }
 
+#[test]
+fn redirects_validate_each_destination_before_counting_a_hop() {
+    let from = Origin { scheme: "https", authority: "example.test" };
+    let policy = Redirects { most: 2, cross_scheme: true, cross_origin: true };
+    let mut follow = Follow::new(policy);
+    for bad in ["ftp://host/", "//user:pw@host/", "//host:65536/", "//[broken]/", "/\\host/", "///host/"] {
+        assert_eq!(follow.next(from, 302, at(bad)), Err(Why::Location));
+    }
+    assert_eq!(follow.next(from, 302, at("HTTP://host/")), Err(Why::RedirectScheme));
+    assert_eq!(follow.hops(), 0);
+    let plain = Origin { scheme: "http", ..from };
+    assert!(follow.next(plain, 302, at("https://example.test/")).is_ok());
+    let mut same = Follow::new(Redirects { cross_origin: false, ..policy });
+    assert_eq!(same.next(plain, 302, at("https://example.test/")), Err(Why::RedirectOrigin));
+    assert_eq!(same.next(from, 302, at("//example.test:80/")), Err(Why::RedirectOrigin));
+    assert!(same.next(from, 302, at("//EXAMPLE.test:443/a")).is_ok());
+}
+
 fn at(location: &str) -> Option<&[u8]> {
     Some(location.as_bytes())
 }
@@ -450,6 +521,22 @@ fn requests_are_written_in_one_order_and_checked() {
     assert_eq!(refuse(Request { headers: &[("Bad Name", "a")], ..request }), Err(Why::HeaderName { index: 0 }));
     assert_eq!(refuse(Request { headers: &[("a", "b"), ("host", "evil")], ..request }), Err(Why::HeaderName { index: 1 }));
     assert_eq!(refuse(Request { target: "/a b", ..request }), Err(Why::Target));
+    assert_eq!(refuse(Request { method: "GET\n", ..request }), Err(Why::Method));
+    for host in ["[]", "[::1]x", "host:", "host:+80", "host:65536", "a@b"] {
+        assert_eq!(refuse(Request { host, ..request }), Err(Why::Host));
+    }
+    for target in ["/a#b", "/\\other", "http://other/", "http://user@cache.example:8443/"] {
+        assert_eq!(refuse(Request { target, ..request }), Err(Why::Target));
+    }
+    for name in ["cOnTeNt-LeNgTh", "Transfer-Encoding"] {
+        let before = out.len();
+        let headers = [(name, "0")];
+        let bad = Request { headers: &headers, body_len: Some(1), ..request };
+        assert_eq!(write_request(&bad, &mut out).map_err(|e| e.why), Err(Why::HeaderName { index: 0 }));
+        assert_eq!(out.len(), before);
+    }
+    let proxy = Request { host: "[::1]", target: "http://[::1]:80/a?q", ..request };
+    write_request(&proxy, &mut out).expect("absolute proxy target");
     assert_eq!(refuse(Request { range: Some(Range { first: 5, last: Some(4) }), ..request }), Err(Why::RangeOrder { first: 5, last: 4 }));
 }
 
