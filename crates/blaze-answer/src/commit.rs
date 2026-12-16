@@ -1,6 +1,5 @@
-//! A request's operations to the bytes it writes: the coordinator's [`Commit`] (ids, rows,
-//! tombstones, the moves they make), each worker's [`RunWriter`] (the reverse entries of the rows
-//! it made), and [`compact`]. The output is [`Effects`]: segments, then the root.
+//! [`Commit`] derives cell moves and reverse postings from each row or tombstone.
+//! Both [`Commit::finish`] and [`compact`] produce [`Effects`], the segments followed by the root.
 
 use blaze_drive::cells::Cell;
 use blaze_drive::key::{Key, Name};
@@ -9,8 +8,8 @@ use blaze_own::{ABTreeMap, ABTreeSet, Alloc, BTreeMap, BTreeSet, DropWith, Linea
 
 use crate::answer::{AnswerView, SegmentRef, encode_root};
 use crate::bytes::{bits, pack, packed_bytes};
-use crate::segment::{DictBuilder, RowHead, RowView, RowsBuilder, RunSums, RunView, SegmentKind, encode_cells, encode_owed, encode_run};
-use crate::{AnswerError, CellDigest, CellNo, Flags, INPUT, LinesKey, MAX_CELLS, MAX_READS_PER_ROW, MAX_RUNS, MAX_SEGMENTS, MAX_SUMMARY, MAX_TASKS, Plant, Serial, TaskId, TreeDigest};
+use crate::segment::{DictBuilder, RowHead, RowView, RowsBuilder, RunSums, SegmentKind, encode_cells, encode_owed, encode_run};
+use crate::{AnswerError, CellDigest, CellNo, Flags, LinesKey, MAX_CELLS, MAX_READS_PER_ROW, MAX_RUNS, MAX_SEGMENTS, MAX_SUMMARY, MAX_TASKS, Plant, Serial, TaskId, TreeDigest};
 
 /// A row's fields as the engine's `Row` gives them, less its reads and defines (passed beside it
 /// as cell numbers) and its causes and findings (which are records, not the row's).
@@ -124,6 +123,15 @@ impl<'m> Effects<'m> {
         &self.buffers.writes
     }
 
+    /// The reader changes written here, excluding runs carried from earlier commits.
+    #[cfg(test)]
+    pub(crate) fn written_run(&self) -> Option<&[u8]> {
+        self.writes().iter().find_map(|write| match write {
+            Write::Segment { at, bytes } if at.kind == SegmentKind::Run => Some(bytes.as_slice()),
+            Write::Segment { .. } | Write::Root { .. } => None,
+        })
+    }
+
     /// Exactly the segments named in the new root, including carried segments.
     pub fn segments(&self) -> &[SegmentRef] {
         &self.buffers.segments
@@ -152,8 +160,8 @@ impl<'m> Effects<'m> {
 }
 
 /// One request's change to the answer `last`, on the coordinator: it gives ids to new names and
-/// cells, takes each task's new row or tombstone and computes the cells they move, takes the
-/// workers' runs, and writes the next answer's segments and root ([`Commit::finish`]).
+/// cells, computes moves and index changes from each task's new row or tombstone, and writes
+/// the next answer's segments and root ([`Commit::finish`]).
 pub struct Commit<'v, 'a, 'm> {
     last: &'v AnswerView<'a>,
     serial: Serial,
@@ -395,6 +403,7 @@ impl<'v, 'a, 'm> Commit<'v, 'a, 'm> {
         }
         let last = self.last;
         let old = last.row(task);
+        self.replace_reads(task, old, reads)?;
         for (cell, digest) in sorted.iter() {
             let was = old.and_then(|row| row.digest_of(*cell)).unwrap_or(CellDigest::ABSENT);
             if was != *digest {
@@ -450,12 +459,12 @@ impl<'v, 'a, 'm> Commit<'v, 'a, 'm> {
         Ok(())
     }
 
-    /// `task` has no row from this request on: a tombstone, and every cell it defined moves to
-    /// absent. Its reverse entries are its worker's ([`RunWriter::row_retired`]).
+    /// Retire `task` with a tombstone, remove its reader postings and move its defines to absent.
     pub fn retire(&mut self, task: TaskId) -> Result<(), AnswerError> {
         self.give_value(task)?;
         let last = self.last;
         let Some(old) = last.row(task) else { return Err(AnswerError::NoRow { task }) };
+        self.replace_reads(task, Some(old), &[])?;
         for (cell, was) in old.defines() {
             if was != CellDigest::ABSENT {
                 self.moves(task, cell, CellDigest::ABSENT);
@@ -468,19 +477,46 @@ impl<'v, 'a, 'm> Commit<'v, 'a, 'm> {
         Ok(())
     }
 
-    /// A worker's run ([`RunWriter::finish`]): merged into this request's one run.
-    pub fn add_run(&mut self, bytes: &[u8]) -> Result<(), AnswerError> {
-        let run = RunView::open(bytes, SegmentKind::Run, INPUT)?;
-        run.verify(INPUT)?;
-        for (cell, task, sign) in run.all() {
-            self.known_task(TaskId(task))?;
-            if cell >= self.cells() {
-                return Err(AnswerError::UnknownCell { cell: CellNo(cell) });
+    fn distinct(cells: impl Iterator<Item = CellNo>) -> Vec<CellNo> using alloc: Alloc<'_> {
+        let mut out = LinearGuard::new(Vec::new(), |v: Vec<CellNo>| v.drop_with(alloc));
+        out.extend_from_iter(cells);
+        out.sort_unstable();
+        out.dedup();
+        LinearGuard::dismiss(out)
+    }
+
+    /// Rows preserve order and repetitions. Each distinct cell has just one posting per reader.
+    fn replace_reads(&mut self, task: TaskId, old: Option<RowView<'_>>, new: &[CellNo]) -> Result<(), AnswerError> {
+        if old.is_none() && new.is_empty() {
+            return Ok(());
+        }
+        if old.is_some_and(|row| row.reads().eq(new.iter().copied())) {
+            return Ok(());
+        }
+        let alloc = self.buffers.alloc;
+        let was = LinearGuard::new(
+            with alloc = alloc { Self::distinct(old.into_iter().flat_map(|row| row.reads())) },
+            |v: Vec<CellNo>| v.drop_with(alloc),
+        );
+        let now = LinearGuard::new(
+            with alloc = alloc { Self::distinct(new.iter().copied()) },
+            |v: Vec<CellNo>| v.drop_with(alloc),
+        );
+        let mut added = now.iter().copied().peekable();
+        for cell in was.iter().copied() {
+            while let Some(next) = added.next_if(|next| *next < cell) {
+                with alloc = alloc { self.buffers.entries.push((next.0, task.0, 1)); }
             }
-            if self.plant == Plant::LastReaderRemovalDropped && sign == -1 && self.last.readers(CellNo(cell), self.buffers.alloc)?.as_slice() == [TaskId(task)] {
+            if added.next_if_eq(&cell).is_some() {
                 continue;
             }
-            with alloc = self.buffers.alloc { self.buffers.entries.push((cell, task, sign)); }
+            if self.plant == Plant::LastReaderRemovalDropped && self.last.readers(cell, alloc)?.as_slice() == [task] {
+                continue;
+            }
+            with alloc = alloc { self.buffers.entries.push((cell.0, task.0, -1)); }
+        }
+        with alloc = alloc {
+            self.buffers.entries.extend_from_iter(added.map(|cell| (cell.0, task.0, 1)));
         }
         Ok(())
     }
@@ -559,104 +595,6 @@ impl<'v, 'a, 'm> Commit<'v, 'a, 'm> {
             return Err(AnswerError::CompactionOwed { what: "segments", count: refs.len(), cap: MAX_SEGMENTS });
         }
         Ok(effects.finish(tree, summary, self.plant))
-    }
-}
-
-/// One worker's reverse entries for the rows it made: (cell, task, +1) for a cell a row reads now
-/// and did not, -1 for one it read and does not. Its bytes go to [`Commit::add_run`].
-pub struct RunWriter<'m> {
-    serial: Serial,
-    run: LinearGuard<RunEntries<'m>, for<'a> fn(RunEntries<'a>)>,
-}
-
-#[blaze::linear]
-struct RunEntries<'m> {
-    alloc: Alloc<'m>,
-    entries: Vec<(u32, u32, i32)>,
-}
-
-impl<'m> RunWriter<'m> {
-    /// A worker's writer for the request of `serial`.
-    pub fn new(serial: Serial, alloc: Alloc<'m>) -> RunWriter<'m> {
-        fn release(#[blaze::consumes] run: RunEntries<'_>) {
-            let RunEntries { alloc, entries } = run;
-            entries.drop_with(alloc);
-        }
-        let release: for<'a> fn(RunEntries<'a>) = release;
-        RunWriter { serial, run: LinearGuard::new(RunEntries { alloc, entries: Vec::new() }, release) }
-    }
-
-    pub fn read_added(&mut self, cell: CellNo, task: TaskId) {
-        with alloc = self.run.alloc { self.run.entries.push((cell.0, task.0, 1)); }
-    }
-
-    pub fn read_removed(&mut self, cell: CellNo, task: TaskId) {
-        with alloc = self.run.alloc { self.run.entries.push((cell.0, task.0, -1)); }
-    }
-
-    fn distinct(cells: impl Iterator<Item = CellNo>) -> Vec<CellNo> using alloc: Alloc<'_> {
-        let mut out = LinearGuard::new(Vec::new(), |v: Vec<CellNo>| v.drop_with(alloc));
-        out.extend_from_iter(cells);
-        out.sort_unstable();
-        let mut len = 0;
-        for i in 0..out.len() {
-            if len == 0 || out[i] != out[len - 1] {
-                out.as_mut_slice().swap(i, len);
-                len += 1;
-            }
-        }
-        out.truncate(len);
-        LinearGuard::dismiss(out)
-    }
-
-    /// `task`'s row was `old` (as the last answer has it) and now reads `new`.
-    pub fn row_reads(&mut self, task: TaskId, old: Option<RowView<'_>>, new: &[CellNo]) {
-        let alloc = self.run.alloc;
-        let was = LinearGuard::new(
-            with alloc = alloc { Self::distinct(old.into_iter().flat_map(|row| row.reads())) },
-            |v: Vec<CellNo>| v.drop_with(alloc),
-        );
-        let now = LinearGuard::new(
-            with alloc = alloc { Self::distinct(new.iter().copied()) },
-            |v: Vec<CellNo>| v.drop_with(alloc),
-        );
-        let (mut i, mut j) = (0, 0);
-        while i < was.len() || j < now.len() {
-            match (was.get(i), now.get(j)) {
-                (Some(a), Some(b)) if a == b => {
-                    i += 1;
-                    j += 1;
-                }
-                (Some(a), Some(b)) if a < b => {
-                    self.read_removed(*a, task);
-                    i += 1;
-                }
-                (Some(a), None) => {
-                    self.read_removed(*a, task);
-                    i += 1;
-                }
-                (_, Some(b)) => {
-                    self.read_added(*b, task);
-                    j += 1;
-                }
-                (None, None) => break,
-            }
-        }
-    }
-
-    /// `task`'s row `old` is retired: it reads nothing.
-    pub fn row_retired(&mut self, task: TaskId, old: RowView<'_>) {
-        self.row_reads(task, Some(old), &[]);
-    }
-
-    /// The worker's run; `None` when it changed no reader.
-    pub fn finish(mut self) -> Result<Option<impl core::ops::Deref<Target = Vec<u8>> + 'm>, AnswerError> {
-        let run = &mut *self.run;
-        let alloc = run.alloc;
-        let bytes = with (alloc = alloc) {
-            encode_run(SegmentKind::Run, &mut run.entries, RunSums::Request, Plant::None, self.serial)?
-        };
-        Ok(bytes.map(|v| LinearGuard::new(v, move |bytes: Vec<u8>| bytes.drop_with(alloc))))
     }
 }
 
@@ -742,13 +680,28 @@ pub fn compact<'m>(last: &AnswerView<'_>, plant: Plant, alloc: Alloc<'m>) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::segment::RunView;
     use blaze_drive::key::Kind;
 
     fn segment<'a>(effects: &'a Effects<'_>, id: ContentId) -> Option<&'a [u8]> {
         effects.writes().iter().find_map(|write| match write {
             Write::Segment { at, bytes } if at.id == id => Some(bytes.as_slice()),
-            _ => None,
+            Write::Segment { .. } | Write::Root { .. } => None,
         })
+    }
+
+    fn input(file: TaskId) -> RowIn {
+        RowIn {
+            key: Key(ContentId([1; 32])),
+            out: ContentId([2; 32]),
+            file,
+            stage: 5,
+            wave: 0,
+            flags: Flags(0),
+            source: ContentId([3; 32]),
+            findings: 0,
+            record: Key(ContentId([4; 32])),
+        }
     }
 
     #[test]
@@ -767,10 +720,8 @@ mod tests {
                 commit.owe_cells(&[owed]).unwrap();
                 assert!(matches!(commit.owe_cells(&[owed, owed]), Err(AnswerError::OwedTwice { .. })));
                 commit.owe_cells(&[owed]).unwrap();
-                let mut writer = RunWriter::new(commit.serial(), alloc);
-                writer.read_added(cell, task);
+                commit.put_row(task, &input(task), &[cell], &[]).unwrap();
                 if finish {
-                    commit.add_run(&writer.finish().unwrap().unwrap()).unwrap();
                     let effects = commit.finish(&TreeDigest([3; 32]), &[], &LinesKey([0; 32])).unwrap();
                     assert!(!effects.root().is_empty());
                 }
@@ -791,45 +742,28 @@ mod tests {
         let mut first = Commit::new(&empty, Plant::None, alloc);
         let producer = first.task(Name { kind: Kind::BodyCheck, subject: ContentId([1; 32]) }).unwrap();
         let reader = first.task(Name { kind: Kind::BodyCheck, subject: ContentId([2; 32]) }).unwrap();
-        let row = RowIn {
-            key: Key(ContentId([1; 32])),
-            out: ContentId([2; 32]),
-            file: reader,
-            stage: 5,
-            wave: 0,
-            flags: Flags(0),
-            source: ContentId([3; 32]),
-            findings: 0,
-            record: Key(ContentId([4; 32])),
-        };
+        let row = input(reader);
         let mut reads = LinearGuard::new(Vec::new(), |v: Vec<CellNo>| v.drop_with(alloc));
         with alloc = alloc {
             reads.extend_from_iter((0..UNCHANGED + 2).map(|i| first.cell(producer, Cell(u128::from(i).to_le_bytes())).unwrap()));
         }
         let removed = reads[0];
         let added = reads.pop().unwrap();
-        let mut writer = RunWriter::new(first.serial(), alloc);
         first.put_row(reader, &row, &reads, &[]).unwrap();
-        writer.row_reads(reader, None, &reads);
-        first.add_run(&writer.finish().unwrap().unwrap()).unwrap();
         let base = first.finish(&TreeDigest([1; 32]), &[], &LinesKey([0; 32])).unwrap();
         let last = AnswerView::open(base.root(), |at| segment(&base, at.id), Plant::None, heap.shared()).unwrap();
-        let old = last.row(reader).unwrap();
         reads.reverse();
-        let mut reorder = RunWriter::new(Serial(2), alloc);
-        reorder.row_reads(reader, Some(old), &reads);
-        assert!(reorder.finish().unwrap().is_none(), "observation order leaves posting membership unchanged");
+        let mut reorder = Commit::new(&last, Plant::None, alloc);
+        reorder.put_row(reader, &row, &reads, &[]).unwrap();
+        let reordered = reorder.finish(&TreeDigest([2; 32]), &[], &LinesKey([0; 32])).unwrap();
+        assert!(reordered.written_run().is_none(), "observation order leaves posting membership unchanged");
 
         *reads.last_mut().unwrap() = added;
         let mut next = Commit::new(&last, Plant::None, alloc);
-        let mut writer = RunWriter::new(next.serial(), alloc);
         next.put_row(reader, &row, &reads, &[]).unwrap();
-        writer.row_reads(reader, Some(old), &reads);
-        let run = writer.finish().unwrap().unwrap();
-        let changes = RunView::open(&run, SegmentKind::Run, INPUT).unwrap();
-        assert!(changes.all().eq([(removed.0, reader.0, -1), (added.0, reader.0, 1)]));
-        next.add_run(&run).unwrap();
         let edited = next.finish(&TreeDigest([2; 32]), &[], &LinesKey([0; 32])).unwrap();
+        let changes = RunView::open(edited.written_run().unwrap(), SegmentKind::Run, 0).unwrap();
+        assert!(changes.all().eq([(removed.0, reader.0, -1), (added.0, reader.0, 1)]));
         let reopened = AnswerView::open(edited.root(), |at| segment(&edited, at.id).or_else(|| segment(&base, at.id)), Plant::None, heap.shared()).unwrap();
         assert!(reopened.row(reader).unwrap().reads().eq(reads.iter().copied()));
         assert_eq!(reopened.readers(added, alloc).unwrap().as_slice(), &[reader]);
