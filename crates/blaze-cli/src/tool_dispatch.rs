@@ -46,7 +46,7 @@ impl<'a> ToolSearch<'a> {
     }
 
     fn exe_path(&self) -> Result<&str, CliError> {
-        self.exe.to_str().ok_or(CliError::Text { what: "blaze executable path is not UTF-8 during sibling lookup" })
+        self.exe.to_str().ok_or_else(|| CliError::Text { what: "blaze executable path is not UTF-8 during sibling lookup" })
     }
 
     fn known<'b>(&self, tool: SiblingTool, alloc: Alloc<'b>) -> Result<Result<Command, MissingTool<'b>>, CliError> {

@@ -1799,10 +1799,10 @@ mod d189_sidecar_reach_tests {
         let tree_name = crate::engine_names::tree_record_part_name(krate_a);
         let at = partial.windows(32).position(|bytes| bytes == tree_name.subject.0).expect("tree part");
         partial[at] ^= 1;
-        assert!(matches!(
-            scope_owned_keys_into(krate_a, scope_a, &partial, &mut Vec::new_in(alloc)),
-            Err(PublishError::InvalidPayload { .. })
-        ));
+        match scope_owned_keys_into(krate_a, scope_a, &partial, &mut Vec::new_in(alloc)).expect_err("partial scope") {
+            PublishError::InvalidPayload { .. } => {}
+            other => panic!("unexpected scope failure: {other:?}"),
+        }
         for (k, b) in [
             (page_a, b"page_a".as_slice()),
             (deps_key, deps.as_slice()),
