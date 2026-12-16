@@ -252,6 +252,20 @@ pub(crate) struct RInstr {
 
 /// A compiled field (see the module).
 pub struct Tape<'a> {
+    // The release function must accept every storage lifetime. Simplified
+    // and parent tapes can then share the shorter of their lifetimes.
+    pub(crate) buffers: LinearGuard<TapeBuffers<'a>, for<'b> fn(TapeBuffers<'b>)>,
+    pub(crate) root: u32,
+    pub(crate) level: Level,
+    pub(crate) aabb: Aabb3,
+    pub(crate) sites: u32,
+    pub(crate) regs: u32,
+    pub(crate) out: u16,
+    pub(crate) digest: Digest,
+    pub(crate) limits: Limits,
+}
+
+pub(crate) struct TapeBuffers<'a> {
     alloc: Alloc<'a>,
     pub(crate) instrs: Vec<Instr>,
     pub(crate) pool: Vec<f64>,
@@ -259,28 +273,18 @@ pub struct Tape<'a> {
     pub(crate) data: Vec<f64>,
     pub(crate) grid_blocks: Vec<[f64; 2]>,
     pub(crate) grid_summaries: Vec<GridSummary>,
-    pub(crate) root: u32,
-    pub(crate) level: Level,
-    pub(crate) aabb: Aabb3,
-    pub(crate) sites: u32,
     pub(crate) prog: Vec<RInstr>,
-    pub(crate) regs: u32,
-    pub(crate) out: u16,
-    pub(crate) digest: Digest,
-    pub(crate) limits: Limits,
 }
 
-impl Drop for Tape<'_> {
-    fn drop(&mut self) {
-        with alloc = self.alloc {
-            self.instrs.clear_and_free();
-            self.pool.clear_and_free();
-            self.tables.clear_and_free();
-            self.data.clear_and_free();
-            self.grid_blocks.clear_and_free();
-            self.grid_summaries.clear_and_free();
-            self.prog.clear_and_free();
-        }
+fn free_tape(#[blaze::consumes] buffers: TapeBuffers<'_>) {
+    with alloc = buffers.alloc {
+        buffers.instrs.free();
+        buffers.pool.free();
+        buffers.tables.free();
+        buffers.data.free();
+        buffers.grid_blocks.free();
+        buffers.grid_summaries.free();
+        buffers.prog.free();
     }
 }
 
@@ -312,17 +316,17 @@ const MAGIC: [u8; 4] = *b"BCFT";
 impl<'a> Tape<'a> {
     /// Instructions.
     pub fn len(&self) -> usize {
-        self.instrs.len()
+        self.buffers.instrs.len()
     }
 
     /// Whether there are none (never, for a tape this crate made).
     pub fn is_empty(&self) -> bool {
-        self.instrs.is_empty()
+        self.buffers.instrs.is_empty()
     }
 
     /// The SSA instructions.
     pub fn instrs(&self) -> &[Instr] {
-        &self.instrs
+        &self.buffers.instrs
     }
 
     /// The root's index.
@@ -362,7 +366,7 @@ impl<'a> Tape<'a> {
 
     /// The values of its `Const` instructions, in order.
     pub fn consts(&self) -> impl Iterator<Item = f64> + '_ {
-        self.instrs.iter().filter(|i| i.op == Op::Const).map(|i| self.pool[i.extra as usize])
+        self.buffers.instrs.iter().filter(|i| i.op == Op::Const).map(|i| self.buffers.pool[i.extra as usize])
     }
 
     /// Whether a `Const` instruction holds exactly `v`.
@@ -386,7 +390,7 @@ impl<'a> Tape<'a> {
         put(&schema_digest());
         put(&[self.level as u8, 0, 0, 0]);
         put(&self.root.to_le_bytes());
-        for n in [self.instrs.len(), self.pool.len(), self.tables.len(), self.data.len()] {
+        for n in [self.buffers.instrs.len(), self.buffers.pool.len(), self.buffers.tables.len(), self.buffers.data.len()] {
             put(&(n as u32).to_le_bytes());
         }
         if parts.aabb {
@@ -394,7 +398,7 @@ impl<'a> Tape<'a> {
                 put(&v.to_bits().to_le_bytes());
             }
         }
-        for i in self.instrs.iter() {
+        for i in self.buffers.instrs.iter() {
             put(&[i.op as u8, 0, 0, 0]);
             for a in i.args {
                 put(&a.to_le_bytes());
@@ -402,12 +406,12 @@ impl<'a> Tape<'a> {
             put(&i.extra.to_le_bytes());
         }
         if parts.pool {
-            for v in self.pool.iter() {
+            for v in self.buffers.pool.iter() {
                 let v = if parts.pool_as_f32 { f64::from(*v as f32) } else { *v };
                 put(&v.to_bits().to_le_bytes());
             }
         }
-        for t in self.tables.iter() {
+        for t in self.buffers.tables.iter() {
             put(&[t.kind as u8, 0, 0, 0]);
             put(&t.start.to_le_bytes());
             put(&t.len.to_le_bytes());
@@ -415,7 +419,7 @@ impl<'a> Tape<'a> {
                 put(&v.to_bits().to_le_bytes());
             }
         }
-        for v in self.data.iter() {
+        for v in self.buffers.data.iter() {
             put(&v.to_bits().to_le_bytes());
         }
     }
@@ -716,18 +720,20 @@ fn finish<'a>(
     }
     let Parts { instrs, pool, tables, data, root } = LinearGuard::dismiss(parts);
     let mut tape = Tape {
-        alloc,
-        instrs,
-        pool,
-        tables,
-        data,
-        grid_blocks: LinearGuard::dismiss(grid_blocks),
-        grid_summaries: LinearGuard::dismiss(grid_summaries),
+        buffers: LinearGuard::new(TapeBuffers {
+            alloc,
+            instrs,
+            pool,
+            tables,
+            data,
+            grid_blocks: LinearGuard::dismiss(grid_blocks),
+            grid_summaries: LinearGuard::dismiss(grid_summaries),
+            prog: LinearGuard::dismiss(prog),
+        }, free_tape as for<'b> fn(TapeBuffers<'b>)),
         root,
         level,
         aabb,
         sites,
-        prog: LinearGuard::dismiss(prog),
         regs: next,
         out,
         digest: [0; 32],
@@ -760,12 +766,8 @@ enum Folded {
 
 /// The canonical emitter (see the module): hash-consing, folding, the bit-exact identities.
 pub(crate) struct Emit<'a> {
-    alloc: Alloc<'a>,
+    pub(crate) buffers: crate::Buffers<EmitBuffers<'a>>,
     most: u32,
-    pub instrs: Vec<Instr>,
-    pub pool: Vec<f64>,
-    pub tables: Vec<Table>,
-    pub data: Vec<f64>,
     by_instr: Map<Instr, u32, FixedState, Alloc<'a>>,
     by_group: Map<[u64; 7], u32, FixedState, Alloc<'a>>,
     by_table: Map<(u8, u64), u32, FixedState, Alloc<'a>>,
@@ -773,13 +775,22 @@ pub(crate) struct Emit<'a> {
     pub orphans: bool,
 }
 
-impl Drop for Emit<'_> {
-    fn drop(&mut self) {
+pub(crate) struct EmitBuffers<'a> {
+    alloc: Alloc<'a>,
+    pub instrs: Vec<Instr>,
+    pub pool: Vec<f64>,
+    pub tables: Vec<Table>,
+    pub data: Vec<f64>,
+}
+
+impl EmitBuffers<'_> {
+    #[blaze::consumes]
+    fn free(self) {
         with alloc = self.alloc {
-            self.instrs.clear_and_free();
-            self.pool.clear_and_free();
-            self.tables.clear_and_free();
-            self.data.clear_and_free();
+            self.instrs.free();
+            self.pool.free();
+            self.tables.free();
+            self.data.free();
         }
     }
 }
@@ -788,12 +799,14 @@ impl<'a> Emit<'a> {
     pub fn new(alloc: Alloc<'a>, limits: &Limits) -> Emit<'a> {
         let map = || MapOpts { hasher: FixedState, alloc, capacity: None };
         Emit {
-            alloc,
+            buffers: LinearGuard::new(EmitBuffers {
+                alloc,
+                instrs: Vec::new(),
+                pool: Vec::new(),
+                tables: Vec::new(),
+                data: Vec::new(),
+            }, EmitBuffers::free),
             most: limits.most_instrs,
-            instrs: Vec::new(),
-            pool: Vec::new(),
-            tables: Vec::new(),
-            data: Vec::new(),
             by_instr: Map::new(map()),
             by_group: Map::new(map()),
             by_table: Map::new(map()),
@@ -811,8 +824,8 @@ impl<'a> Emit<'a> {
         if let Some(i) = self.by_group.get(&key) {
             return *i;
         }
-        let i = self.pool.len() as u32;
-        with alloc = self.alloc { self.pool.extend_from_slice(values) };
+        let i = self.buffers.pool.len() as u32;
+        with alloc = self.buffers.alloc { self.buffers.pool.extend_from_slice(values) };
         self.by_group.insert(key, i);
         i
     }
@@ -822,17 +835,17 @@ impl<'a> Emit<'a> {
         if let Some(i) = self.by_table.get(&(kind as u8, key)) {
             return *i;
         }
-        let i = self.tables.len() as u32;
-        let start = self.data.len() as u32;
-        with alloc = self.alloc { self.data.extend_from_slice(rows) };
-        with alloc = self.alloc { self.tables.push(Table { kind, head, start, len: rows.len() as u32 }) };
+        let i = self.buffers.tables.len() as u32;
+        let start = self.buffers.data.len() as u32;
+        with alloc = self.buffers.alloc { self.buffers.data.extend_from_slice(rows) };
+        with alloc = self.buffers.alloc { self.buffers.tables.push(Table { kind, head, start, len: rows.len() as u32 }) };
         self.by_table.insert((kind as u8, key), i);
         i
     }
 
     fn const_of(&self, v: u32) -> Option<f64> {
-        let i = &self.instrs[v as usize];
-        if i.op == Op::Const { Some(self.pool[i.extra as usize]) } else { None }
+        let i = &self.buffers.instrs[v as usize];
+        if i.op == Op::Const { Some(self.buffers.pool[i.extra as usize]) } else { None }
     }
 
     fn is_const(&self, v: u32, x: f64) -> bool {
@@ -849,7 +862,7 @@ impl<'a> Emit<'a> {
             Op::Sub if self.is_const(b, 0.0) => return Folded::Alias(a),
             Op::Min | Op::Max if a == b => return Folded::Alias(a),
             Op::Select if c == d => return Folded::Alias(c),
-            Op::Neg if self.instrs[a as usize].op == Op::Neg => return Folded::Alias(self.instrs[a as usize].args[0]),
+            Op::Neg if self.buffers.instrs[a as usize].op == Op::Neg => return Folded::Alias(self.buffers.instrs[a as usize].args[0]),
             _ => {}
         }
         let pure = matches!(
@@ -887,7 +900,7 @@ impl<'a> Emit<'a> {
                 None => return Folded::Keep(i),
             }
         }
-        let k = if op == Op::PowConst { self.pool[i.extra as usize] } else { 0.0 };
+        let k = if op == Op::PowConst { self.buffers.pool[i.extra as usize] } else { 0.0 };
         Folded::Const(crate::eval::pure::<f64>(op, v[0], v[1], v[2], v[3], k, false))
     }
 
@@ -908,11 +921,11 @@ impl<'a> Emit<'a> {
         if let Some(v) = self.by_instr.get(&i) {
             return Ok(*v);
         }
-        if self.instrs.len() as u64 >= u64::from(self.most) {
+        if self.buffers.instrs.len() as u64 >= u64::from(self.most) {
             return Err(CompileError::TooLong { most: u64::from(self.most) });
         }
-        let v = self.instrs.len() as u32;
-        with alloc = self.alloc { self.instrs.push(i) };
+        let v = self.buffers.instrs.len() as u32;
+        with alloc = self.buffers.alloc { self.buffers.instrs.push(i) };
         self.by_instr.insert(i, v);
         Ok(v)
     }
@@ -926,16 +939,16 @@ impl<'a> Emit<'a> {
     /// The parts, for [`finish`].
     fn into_parts(mut self, root: u32) -> Parts {
         Parts {
-            instrs: replace_linear(&mut self.instrs, Vec::new()),
-            pool: replace_linear(&mut self.pool, Vec::new()),
-            tables: replace_linear(&mut self.tables, Vec::new()),
-            data: replace_linear(&mut self.data, Vec::new()),
+            instrs: replace_linear(&mut self.buffers.instrs, Vec::new()),
+            pool: replace_linear(&mut self.buffers.pool, Vec::new()),
+            tables: replace_linear(&mut self.buffers.tables, Vec::new()),
+            data: replace_linear(&mut self.buffers.data, Vec::new()),
             root,
         }
     }
 
     pub fn alloc(&self) -> Alloc<'a> {
-        self.alloc
+        self.buffers.alloc
     }
 }
 
@@ -950,10 +963,10 @@ pub(crate) struct Source<'s> {
 
 impl<'s> Source<'s> {
     pub fn of(t: &'s Tape<'_>) -> Source<'s> {
-        Source { instrs: &t.instrs, pool: &t.pool, tables: &t.tables, data: &t.data }
+        Source { instrs: &t.buffers.instrs, pool: &t.buffers.pool, tables: &t.buffers.tables, data: &t.buffers.data }
     }
     pub fn of_emit(e: &'s Emit<'_>) -> Source<'s> {
-        Source { instrs: &e.instrs, pool: &e.pool, tables: &e.tables, data: &e.data }
+        Source { instrs: &e.buffers.instrs, pool: &e.buffers.pool, tables: &e.buffers.tables, data: &e.buffers.data }
     }
 }
 
