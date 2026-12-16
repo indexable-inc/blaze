@@ -20,6 +20,7 @@ OPTIONS:
   --target <triple>              Target triple (aarch64-apple-darwin, aarch64-unknown-linux-gnu, x86_64-unknown-linux-gnu)
   -o, --out <output-binary>      Explicit output executable path
   --out-dir <dir>                Output directory for binary and intermediate artifacts (default: target/blaze-bootstrap)
+  --cache-dir <dir>              Reuse compiled functions (defaults to BLAZE_BOOTSTRAP_CACHE if set)
   --sysroot <path>               Offline toolchain shelf directory (default: $HOME/.blaze/toolchain)
   --print-closure                Print resolved crate graph in topological order and exit
   --check-item <selector,...>    Check functions or evaluate free constants by key without linking
@@ -136,6 +137,7 @@ pub struct BuildArgs<'a> {
     pub target: Option<Text<'a>>,
     pub out: Option<Text<'a>>,
     pub out_dir: Option<Text<'a>>,
+    pub cache_dir: Option<Text<'a>>,
     pub sysroot: Option<Text<'a>>,
     pub print_closure: bool,
     pub check_items: Option<Buffer<'a, CheckItem<'a>>>,
@@ -151,6 +153,7 @@ impl<'a> BuildArgs<'a> {
             target: None,
             out: None,
             out_dir: None,
+            cache_dir: None,
             sysroot: None,
             print_closure: false,
             check_items: None,
@@ -167,6 +170,17 @@ impl<'a> BuildArgs<'a> {
             selectors.push(CheckItem::parse(selector)?);
         }
         self.check_items = Some(selectors);
+        Ok(())
+    }
+
+    fn set_cache_dir(&mut self, path: Text<'a>) -> Result<(), BootstrapError<'a>> using alloc: Alloc<'a> {
+        if self.cache_dir.is_some() {
+            return Err(BootstrapError::Cli(fmt_msg(format_args!("duplicate --cache-dir"), alloc)));
+        }
+        if path.as_str().trim().is_empty() || path.as_str().starts_with('-') {
+            return Err(BootstrapError::Cli(fmt_msg(format_args!("--cache-dir requires a directory"), alloc)));
+        }
+        self.cache_dir = Some(path);
         Ok(())
     }
 
@@ -266,6 +280,10 @@ fn parse_action<'a>(args: &[&str]) -> Result<CliAction<'a>, BootstrapError<'a>> 
                 let val = take_value(rest, &mut i, "--out-dir")?;
                 parsed.out_dir = Some(val);
             }
+            "--cache-dir" => {
+                let val = take_value(rest, &mut i, arg)?;
+                parsed.set_cache_dir(val)?;
+            }
             "--sysroot" => {
                 let val = take_value(rest, &mut i, "--sysroot")?;
                 parsed.sysroot = Some(val);
@@ -282,6 +300,7 @@ fn parse_action<'a>(args: &[&str]) -> Result<CliAction<'a>, BootstrapError<'a>> 
                         "--target" => parsed.target = Some(s),
                         "--out" => parsed.out = Some(s),
                         "--out-dir" => parsed.out_dir = Some(s),
+                        "--cache-dir" => parsed.set_cache_dir(s)?,
                         "--sysroot" => parsed.sysroot = Some(s),
                         _ => {
                             return Err(BootstrapError::Cli(fmt_msg(
@@ -360,6 +379,40 @@ mod tests {
         assert!(matches!(&error, BootstrapError::Cli(_)));
         drop(error);
         blocks.assert_empty();
+    }
+
+    #[test]
+    fn cache_dir_accepts_both_forms_and_releases_storage_on_every_path() {
+        use blaze_own::testing::{Counting, TestHeap};
+
+        let blocks = Counting::new(TestHeap);
+        let erased = blaze_own::Erased::new(&blocks);
+        let alloc = erased.handle();
+        let valid: &[&[&str]] = &[
+            &["build", "--cache-dir", "fn cache"],
+            &["build", "--cache-dir=fn cache"],
+        ];
+        for args in valid {
+            let CliAction::Build(parsed) = parse_args(args, alloc).unwrap() else {
+                panic!("expected build arguments")
+            };
+            assert_eq!(parsed.cache_dir.as_deref(), Some("fn cache"));
+            drop(parsed);
+            blocks.assert_empty();
+        }
+        let invalid: &[&[&str]] = &[
+            &["build", "--cache-dir"],
+            &["build", "--cache-dir="],
+            &["build", "--cache-dir", " \t"],
+            &["build", "--cache-dir", "--print-closure"],
+            &["build", "--cache-dir=-bad"],
+            &["build", "--cache-dir", "first", "--cache-dir=second"],
+            &["build", "--cache-dir=first", "--cache-dir", "second"],
+        ];
+        for args in invalid {
+            assert!(matches!(parse_args(args, alloc), Err(BootstrapError::Cli(_))), "{args:?}");
+            blocks.assert_empty();
+        }
     }
 
     #[test]

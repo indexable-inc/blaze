@@ -1,0 +1,296 @@
+//! Identity and framing of a single bootstrap function's sealed machine code.
+//! The host supplies storage. A cache hit must already be a verified record.
+
+use blaze_build::SiteGap;
+use blaze_code::record::{Space, Target, TrapSource};
+use blaze_export::Tier;
+use blaze_ids::{ContentId, Hasher};
+use blaze_lir::Verified;
+use blaze_lir::func::RefKind;
+use blaze_lir::legalize::SoftFloat;
+use blaze_own::Alloc;
+use blaze_tier::record::{Declares, read};
+use blaze_tier::{Named, Names, Outside, RoutinePlaces};
+
+use crate::guarded::Buffer;
+use crate::target::TargetSpec;
+
+pub const CACHE_KEY_DOMAIN: &str = "blaze-bootstrap-fn-v1";
+/// Bump whenever emission, optimization, sealing or position patching changes.
+pub const COMPILER_CODEGEN_VERSION: &str = "blaze-bootstrap-codegen-v1";
+pub const ENTRY_MAGIC: [u8; 8] = *b"BZFN01\0\0";
+const ENTRY_DOMAIN: &str = "blaze-bootstrap-fn-entry-v1";
+const HEADER: usize = 60;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct FnCacheKey(pub [u8; 32]);
+
+impl FnCacheKey {
+    pub fn shard_byte(&self) -> u8 {
+        self.0[0]
+    }
+
+    pub fn to_hex(&self) -> [u8; 64] {
+        blaze_hex::encode_array(&self.0)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct FnCacheStats {
+    pub hits: usize,
+    pub misses: usize,
+    pub stores: usize,
+    pub corrupt: usize,
+}
+
+pub trait FnCodeCache: Sync {
+    fn get<'a>(&self, key: &FnCacheKey, alloc: Alloc<'a>) -> Option<Buffer<'a, u8>>;
+    fn put(&self, key: &FnCacheKey, record_bytes: &[u8]);
+    fn stats(&self) -> FnCacheStats;
+}
+
+fn hash_name(h: &mut Hasher, names: &dyn Names, declares: &dyn Declares, outside: Outside) {
+    match names.name(outside) {
+        None => {
+            h.part(&[0]);
+        }
+        Some(Named::C(name)) => {
+            h.part(&[1]).part(name.as_bytes());
+        }
+        Some(Named::Symbol(symbol)) => {
+            h.part(&[2]).part(&symbol.0);
+            let space = match outside {
+                Outside::Func(_) | Outside::TlsGetter => Space::Func,
+                Outside::Static(_) | Outside::TlsDesc => Space::Static,
+                Outside::Vtable(_) => Space::Vtable,
+                Outside::Tls(_) => Space::Tls,
+            };
+            if let Some(row) = declares.declared(Target { space, symbol }) {
+                h.part(&[1, row.kind.byte()]).part(&row.item.to_le_bytes()).part(row.name);
+            } else {
+                h.part(&[0]);
+            }
+        }
+        Some(Named::WeakC(name)) => {
+            h.part(&[3]).part(name.as_bytes());
+        }
+    }
+}
+
+/// Key the final post-inline body and all late-bound inputs to the record.
+pub fn compute_fn_cache_key<F>(
+    compiler_codegen_version: &str,
+    target: TargetSpec,
+    tier: Tier,
+    verified: Verified<'_>,
+    names: &dyn Names,
+    declares: &dyn Declares,
+    traps: &[TrapSource],
+    mut resolve_pos: F,
+    scratch: Alloc<'_>,
+) -> Result<FnCacheKey, SiteGap>
+where
+    F: FnMut(u128, u32) -> Result<(u32, u32), SiteGap>,
+{
+    let mut h = Hasher::new(CACHE_KEY_DOMAIN);
+    let machine = target.machine();
+    h.part(compiler_codegen_version.as_bytes())
+        .part(target.triple().as_bytes())
+        .part(&[machine.arch as u8])
+        .part(&[machine.os as u8])
+        .part(&machine.features.to_le_bytes())
+        .part(&[match tier {
+            Tier::Fast => 0,
+            Tier::Optimized => 1,
+        }]);
+
+    // persist::write_columns uses the same columns! list as View, plus Head.
+    let view = verified.view();
+    h.part(blaze_lir::persist::to_bytes_in(&view, scratch).as_slice());
+    for rec in view.refs {
+        let outside = match RefKind::from_word(rec.kind).expect("verified LIR reference kind") {
+            RefKind::Func => Outside::Func(rec.place),
+            RefKind::Static => Outside::Static(rec.place),
+            RefKind::Vtable => Outside::Vtable(rec.place),
+            RefKind::Tls => Outside::Tls(rec.place),
+            RefKind::Data => continue, // Local bytes and relocations are in the LIR.
+        };
+        hash_name(&mut h, names, declares, outside);
+    }
+    hash_name(&mut h, names, declares, Outside::TlsDesc);
+    hash_name(&mut h, names, declares, Outside::TlsGetter);
+    let routines = names.routines();
+    if routines == RoutinePlaces::NONE {
+        h.part(&[0]);
+    } else {
+        h.part(&[1]);
+        for routine in SoftFloat::ALL {
+            if let Some(place) = routines.place(routine) {
+                h.part(&place.to_le_bytes());
+                hash_name(&mut h, names, declares, Outside::Func(place));
+            } else {
+                h.part(&[]);
+            }
+        }
+    }
+
+    // A moved caller can have identical item-relative LIR but different
+    // line/column words in its final Location data, even without a trap.
+    for pos in view.data_positions {
+        let (line, col) = resolve_pos(pos.item_key(), pos.site)?;
+        h.part(&line.to_le_bytes()).part(&col.to_le_bytes());
+    }
+    h.part(&(traps.len() as u64).to_le_bytes());
+    for trap in traps {
+        h.part(&trap.ordinal.to_le_bytes()).part(&[trap.kind as u8]);
+        if let Some(subject) = trap.subject {
+            h.part(&[1]).part(&subject.item.to_le_bytes()).part(&subject.count.to_le_bytes());
+            for value in subject.discriminants {
+                h.part(&value.to_le_bytes());
+            }
+        } else {
+            h.part(&[0]);
+        }
+        if let Some((item, offset)) = trap.site {
+            let (line, col) = resolve_pos(item, offset)?;
+            h.part(&[1]).part(&item.to_le_bytes()).part(&offset.to_le_bytes())
+                .part(&line.to_le_bytes()).part(&col.to_le_bytes());
+        } else {
+            h.part(&[0]);
+        }
+    }
+    Ok(FnCacheKey(h.finish().0))
+}
+
+pub fn encode_cache_entry<'a>(
+    key: &FnCacheKey,
+    record_bytes: &[u8],
+    alloc: Alloc<'a>,
+) -> Buffer<'a, u8> {
+    let len = u32::try_from(record_bytes.len()).expect("bootstrap function record exceeds 4 GiB");
+    let mut frame = Buffer::with_capacity_in(HEADER + record_bytes.len(), alloc);
+    frame.extend_from_slice(&ENTRY_MAGIC);
+    frame.extend_from_slice(&key.0);
+    frame.extend_from_slice(&len.to_le_bytes());
+    frame.extend_from_slice(&ContentId::of(ENTRY_DOMAIN, record_bytes).0[..16]);
+    frame.extend_from_slice(record_bytes);
+    frame
+}
+
+/// Treat incomplete writes, mismatched keys and invalid inner records as misses.
+pub fn decode_cache_entry<'a>(
+    expected_key: &FnCacheKey,
+    frame: &[u8],
+    alloc: Alloc<'a>,
+) -> Option<Buffer<'a, u8>> {
+    let payload = frame.get(HEADER..)?;
+    if frame[..8] != ENTRY_MAGIC || frame[8..40] != expected_key.0 {
+        return None;
+    }
+    let len = u32::from_le_bytes(frame[40..44].try_into().ok()?);
+    if payload.len() != len as usize || frame[44..HEADER] != ContentId::of(ENTRY_DOMAIN, payload).0[..16] {
+        return None;
+    }
+    read(payload).ok()?;
+    Some(Buffer::from_slice_in(payload, alloc))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blaze_code::record::{Symbol, TrapKind};
+    use blaze_lir::builder::{DataPosition, Param, Variadic};
+    use blaze_lir::func::{Conv, PositionField};
+    use blaze_lir::{BlockKind, Builder, Flags, Full, Ty};
+    use blaze_own::HeapArena;
+    use blaze_tier::record::{Declare, DeclaredKind, Emitted, encoded, seal_x86_64};
+
+    struct Directory {
+        callee: Named<'static>,
+        declaration: &'static [u8],
+    }
+
+    impl Names for Directory {
+        fn name(&self, of: Outside) -> Option<Named<'_>> {
+            (of == Outside::Func(0)).then_some(self.callee)
+        }
+
+        fn routines(&self) -> RoutinePlaces {
+            RoutinePlaces::NONE
+        }
+    }
+
+    impl Declares for Directory {
+        fn declared(&self, target: Target) -> Option<Declare<'_>> {
+            (target.space == Space::Func).then_some(Declare {
+                kind: DeclaredKind::Instance, item: 7, name: self.declaration,
+            })
+        }
+    }
+
+    #[test]
+    fn late_bound_inputs_invalidate_the_frame() {
+        let arena = HeapArena::new();
+        let alloc = arena.alloc();
+        let mut b = Builder::<_, Full>::new_in(64, alloc);
+        let result = [Param::of(Ty::I32)];
+        let sig = b.sig(Conv::C, Variadic::No, &[], &result);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let pos = DataPosition { offset: 0, item: 9, site: 3, field: PositionField::Line };
+        let data = b.data_with_positions(&[0; 4], 2, &[], &[pos]);
+        let ptr = b.data_addr(data);
+        let callee = b.reference(RefKind::Func, 0);
+        let call = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &result);
+        let value = b.call(Flags::NONE, callee, call, &[ptr]);
+        b.ret(&[value]);
+        let func = b.finish_verified().unwrap();
+
+        let trap = TrapSource {
+            ordinal: 0, kind: TrapKind::LetElse, site: Some((11, 5)), subject: None,
+        };
+        let key = |version: &str, target, tier, callee, declaration: &'static [u8], line, col, source| {
+            let dir = Directory { callee, declaration };
+            compute_fn_cache_key(
+                version, target, tier, func.verified(), &dir, &dir, &[source],
+                |item, site| {
+                    if item == 9 {
+                        assert_eq!(site, 3);
+                        Ok((line, 1))
+                    } else {
+                        assert_eq!((item, site), (11, 5));
+                        Ok((2, col))
+                    }
+                },
+                alloc,
+            ).unwrap()
+        };
+        let version = COMPILER_CODEGEN_VERSION;
+        let target = TargetSpec::LinuxX86_64;
+        let tier = Tier::Optimized;
+        let symbol = Named::Symbol(Symbol([42; 32]));
+        let original = key(version, target, tier, symbol, b"a", 1, 1, trap);
+        let mut record = Emitted::new_in(alloc);
+        with alloc = alloc { record.code.push(0xc3); }
+        let bytes = encoded(&seal_x86_64(record).unwrap(), alloc);
+        let frame = encode_cache_entry(&original, bytes.as_slice(), alloc);
+        assert!(decode_cache_entry(&original, &frame, alloc).is_some());
+        for changed in [
+            key("v2", target, tier, symbol, b"a", 1, 1, trap),
+            key(version, TargetSpec::LinuxArm64, tier, symbol, b"a", 1, 1, trap),
+            key(version, target, Tier::Fast, symbol, b"a", 1, 1, trap),
+            key(version, target, tier, Named::Symbol(Symbol([43; 32])), b"a", 1, 1, trap),
+            key(version, target, tier, symbol, b"b", 1, 1, trap),
+            key(version, target, tier, symbol, b"a", 2, 1, trap),
+            key(version, target, tier, symbol, b"a", 1, 2, trap),
+            key(version, target, tier, symbol, b"a", 1, 1, TrapSource { ordinal: 1, ..trap }),
+        ] {
+            assert_ne!(original, changed);
+            assert!(decode_cache_entry(&changed, &frame, alloc).is_none());
+        }
+        let foreign = |name| key(version, target, tier, name, b"", 1, 1, trap);
+        assert_ne!(foreign(Named::C("foo")), foreign(Named::C("bar")));
+        assert_ne!(foreign(Named::C("foo")), foreign(Named::WeakC("foo")));
+    }
+}

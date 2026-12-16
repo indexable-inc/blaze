@@ -4,6 +4,7 @@
 //! usage error prints.
 //!
 //!     blaze run -q -p scripts --bin changed -- '{"base": "origin/main"}'
+//!     blaze run -q -p scripts --bin changed -- '{"command":"route","base":"origin/main"}'
 //!     blaze run -q -p scripts --bin changed -- selftest
 //!
 //! Where this differed from the Python: a manifest that is not TOML is refused in blaze-toml's
@@ -26,6 +27,9 @@ struct named like its crate).
 
 The input is one JSON object:
 
+    command      `affected` (default) or `route` to print a verification plan as JSON
+    run          execute the route in parallel groups, logging to stderr (false)
+    stage1_exe   absolute path to a pinned Stage-1 compiler for the route (empty)
     base         the ref the change is measured from: every file that differs between its merge
                  base with HEAD and the working tree (committed or not, untracked too) is the change
                  (empty; provide base, files_stdin, or force_full)
@@ -92,6 +96,9 @@ const EVERYTHING: [&str; 5] = ["Cargo.toml", "Cargo.lock", ".rustfmt.toml", "pin
 const TABLES: [&str; 3] = ["dependencies", "build-dependencies", "dev-dependencies"];
 
 struct Args {
+    command: String,
+    run: bool,
+    stage1_exe: String,
     base: String,
     direct: bool,
     root: String,
@@ -105,10 +112,14 @@ struct Args {
 impl Input for Args {
     const FIELDS: &'static [&'static str] = &[
         "base", "direct", "root", "dependents", "print", "files_stdin", "threshold_pct", "force_full",
+        "command", "run", "stage1_exe",
     ];
 
     fn parse(f: &Fields<'_>) -> Result<Args, InputError> {
         let args = Args {
+            command: f.one_of("command", &["affected", "route"], Some("affected"))?,
+            run: f.bool("run", Some(false))?,
+            stage1_exe: f.str("stage1_exe", Some(""))?,
             base: f.str("base", Some(""))?,
             direct: f.bool("direct", Some(false))?,
             root: f.str("root", Some("."))?,
@@ -508,6 +519,177 @@ fn ci_output(root: &Path, packages: &[Package], files: &[&str], args: &Args) -> 
     ))
 }
 
+struct OracleStep {
+    id: String,
+    kind: &'static str,
+    parallel_group: usize,
+    argv: Vec<String>,
+    why: &'static str,
+    est_secs: usize,
+}
+
+struct RoutePlan {
+    found: Found,
+    rust_files: Vec<String>,
+    steps: Vec<OracleStep>,
+}
+
+const CANARY_CRATES: &[&str] = &[
+    "blaze-ladder", "blaze-typeck", "blaze-borrow", "blaze-lir", "blaze-emit", "blaze-build",
+    "blaze-zir", "blaze-scope", "blaze-ty", "blaze-solve", "blaze-consteval", "blaze-own",
+];
+
+fn route(packages: &[Package], files: &[&str], args: &Args) -> Result<RoutePlan, String> {
+    let found = if args.force_full.is_empty() {
+        affected(packages, files, args.dependents)?
+    } else {
+        affected_with_whole(packages, &[], args.dependents, &args.force_full)?
+    };
+    let mut rust_files = Vec::new();
+    let mut dirs = BTreeSet::new();
+    for &file in files {
+        if file.ends_with(".rs") && let Some(pkg) = owning_package(packages, file) {
+            rust_files.push(file.to_owned());
+            if pkg.name != "scripts" || pkg.dir.starts_with("crates/") {
+                dirs.insert(pkg.dir.as_str());
+            }
+        }
+    }
+    let mut steps = Vec::new();
+    if !dirs.is_empty() {
+        let base = if args.base.is_empty() { "HEAD" } else { &args.base };
+        let context = if found.changed == ["blaze-bootstrap"] { "blaze-bootstrap" } else { "blaze-cli" };
+        let mut argv = Vec::from(["make", "-C", "tools/mblaze", "stage1-check-changes"].map(str::to_owned));
+        argv.push(format!("BASE={base}"));
+        argv.push(format!("ITEM_CONTEXT={context}"));
+        if dirs.len() == 1 {
+            argv.push(format!("PATH_FILTER={}", dirs.first().unwrap()));
+        }
+        if !args.stage1_exe.is_empty() {
+            argv.push(format!("STAGE1_EXE={}", args.stage1_exe));
+        }
+        steps.push(OracleStep {
+            id: "stage1-check-changes".into(),
+            kind: "stage1-check-changes",
+            parallel_group: 0,
+            argv,
+            why: "--check-changes checks only touched items and exits before AOT emit in < 15s.",
+            est_secs: 15,
+        });
+    }
+    if !found.order.is_empty() {
+        let mut argv = Vec::from(["blaze", "check", "--driver=ready"].map(str::to_owned));
+        if found.all || found.changed.is_empty() {
+            argv.extend(found.args());
+        } else {
+            argv.extend(found.changed.iter().flat_map(|name| ["-p".to_owned(), name.clone()]));
+        }
+        steps.push(OracleStep {
+            id: "ready-check".into(),
+            kind: "ready-check",
+            parallel_group: 1,
+            argv,
+            why: "--driver=ready fails fast if the incremental cache is refused instead of silently starting a 25-minute cold check.",
+            est_secs: 20,
+        });
+    }
+    // Whole-workspace inputs mark every member changed. Bound only that fan-out.
+    // `scripts` is binary-only (no `src/lib.rs`) and runs its own `selftest` step instead.
+    let limit = if found.all { 4 } else { found.changed.len() };
+    for name in found
+        .order
+        .iter()
+        .filter(|name| name.as_str() != "scripts" && found.changed.binary_search(name).is_ok())
+        .take(limit)
+    {
+        steps.push(OracleStep {
+            id: format!("unit-test:{name}"),
+            kind: "unit-test",
+            parallel_group: 2,
+            argv: ["blaze", "test", "-p", name.as_str(), "--lib"].map(str::to_owned).into(),
+            why: "Run library tests for the changed package.",
+            est_secs: 25,
+        });
+    }
+    if found.all || found.order.iter().any(|name| CANARY_CRATES.contains(&name.as_str())) {
+        steps.push(OracleStep {
+            id: "canary-ladder".into(),
+            kind: "canary-ladder",
+            parallel_group: 2,
+            argv: ["blaze", "test", "-p", "blaze-ladder", "--test", "canary_ladder"].map(str::to_owned).into(),
+            why: "Exercise the compiler ladder across affected semantics and code generation.",
+            est_secs: 10,
+        });
+    }
+    if files.contains(&"scripts/src/bin/changed.rs") {
+        steps.push(OracleStep {
+            id: "script-selftest".into(),
+            kind: "script-selftest",
+            parallel_group: 2,
+            argv: ["blaze", "run", "-q", "-p", "scripts", "--bin", "changed", "--", "selftest"].map(str::to_owned).into(),
+            why: "Check the changed package selector and route planner offline.",
+            est_secs: 5,
+        });
+    }
+    Ok(RoutePlan { found, rust_files, steps })
+}
+
+impl RoutePlan {
+    fn groups(&self) -> impl Iterator<Item = &[OracleStep]> {
+        self.steps.chunk_by(|a, b| a.parallel_group == b.parallel_group)
+    }
+
+    fn shown(&self, base: &str) -> String {
+        let found = &self.found;
+        let secs: usize = self.groups().filter_map(|g| g.iter().map(|s| s.est_secs).max()).sum();
+        let steps = json::list(self.steps.iter().map(|s| json!({
+            "id": s.id,
+            "kind": s.kind,
+            "parallel_group": s.parallel_group,
+            "argv": s.argv,
+            "why": s.why,
+            "est_secs": s.est_secs,
+        })));
+        let value = json!({
+            "command": "route",
+            "base": base,
+            "changed": found.changed,
+            "dependents": found.dependents,
+            "order": found.order,
+            "all": found.all,
+            "why_all": found.why_all,
+            "elsewhere": found.elsewhere,
+            "rust_files": self.rust_files,
+            "est_parallel_secs": secs,
+            "steps": steps,
+        });
+        dumps_indent(&value, 1)
+    }
+
+    fn execute(&self, root: &Path) -> Result<(), String> {
+        for group in self.groups() {
+            std::thread::scope(|scope| {
+                let mut jobs = Vec::new();
+                for step in group {
+                    eprintln!("[group {}] {} starting", step.parallel_group, step.id);
+                    jobs.push(scope.spawn(move || {
+                        let argv: Vec<_> = step.argv.iter().map(String::as_str).collect();
+                        let ran = run(&argv, root).map_err(|e| format!("{}: {e}", step.id))?;
+                        eprint!("{}{}", ran.out(), ran.err());
+                        if ran.status != 0 {
+                            return Err(format!("{} exited {}", step.id, ran.status));
+                        }
+                        eprintln!("{} passed", step.id);
+                        Ok(())
+                    }));
+                }
+                jobs.into_iter().try_for_each(|job| job.join().expect("route worker panicked"))
+            })?;
+        }
+        Ok(())
+    }
+}
+
 fn main_with(args: &Args) {
     if args.base.is_empty() && !args.files_stdin && args.force_full.is_empty() {
         fail(SCRIPT, "provide `base`, `files_stdin: true`, or `force_full`");
@@ -518,6 +700,14 @@ fn main_with(args: &Args) {
     let packages = workspace(&root).unwrap_or_else(|e| fail(SCRIPT, &e));
     let files = input_files(&root, args).unwrap_or_else(|e| fail(SCRIPT, &e));
     let files: Vec<&str> = files.iter().map(String::as_str).collect();
+    if args.command == "route" {
+        let plan = route(&packages, &files, args).unwrap_or_else(|e| fail(SCRIPT, &e));
+        println!("{}", plan.shown(&args.base));
+        if args.run {
+            plan.execute(&root).unwrap_or_else(|e| fail(SCRIPT, &e));
+        }
+        return;
+    }
     if args.print == "github-output" {
         print!("{}", ci_output(&root, &packages, &files, args).unwrap_or_else(|e| fail(SCRIPT, &e)));
         return;
@@ -653,6 +843,72 @@ fn selftest_ci(packages: &[Package]) -> Result<(), String> {
     Ok(())
 }
 
+fn selftest_route() -> Result<(), String> {
+    let cases = [
+        ("blaze-own", "lib.rs", true),
+        ("blaze-lir", "simplify.rs", true),
+        ("blaze-emit", "arm64.rs", true),
+        ("blaze-borrow", "lib.rs", true),
+        ("blaze-cli", "main.rs", false),
+        ("blaze-ladder", "lib.rs", true),
+        ("blaze-bootstrap", "codegen.rs", false),
+        ("support", "lib.rs", true),
+    ];
+    let packages: Vec<_> = cases.iter().map(|&(name, _, _)| name).chain(["scripts"]).map(|name| Package {
+        name: name.to_owned(),
+        dir: if name == "scripts" { name.to_owned() } else { format!("crates/{name}") },
+        needs: match name {
+            "blaze-lir" => BTreeSet::from(["support".to_owned()]),
+            "blaze-emit" => BTreeSet::from(["blaze-lir".to_owned()]),
+            _ => BTreeSet::new(),
+        },
+        dev_needs: BTreeSet::new(),
+    }).collect();
+    let mut args: Args = input::read(r#"{"command":"route","base":"origin/main","stage1_exe":"/pin/stage1"}"#)
+        .and_then(|it| input::of(&it, "")).map_err(|e| e.0)?;
+    expect(args.command == "route" && !args.run, "route defaults to planning only");
+    for (name, source, canary) in cases {
+        let file = format!("crates/{name}/src/{source}");
+        let plan = route(&packages, &[&file], &args)?;
+        let steps = &plan.steps;
+        let context = if name == "blaze-bootstrap" { name } else { "blaze-cli" };
+        expect(plan.rust_files == [file] && plan.found.changed == [name], "only the touched owner is direct");
+        expect(
+            steps[0].argv == [
+                "make", "-C", "tools/mblaze", "stage1-check-changes", "BASE=origin/main",
+                &format!("ITEM_CONTEXT={context}"), &format!("PATH_FILTER=crates/{name}"), "STAGE1_EXE=/pin/stage1",
+            ],
+            &format!("scoped item check for {name}"),
+        );
+        expect(steps[1].argv == ["blaze", "check", "--driver=ready", "-p", name], "ready on direct owner");
+        expect(steps[2].id == format!("unit-test:{name}") && steps[2].argv == ["blaze", "test", "-p", name, "--lib"],
+            "test only the directly touched package");
+        expect(steps.len() == if canary { 4 } else { 3 }, &format!("canary selection for {name}"));
+        if canary {
+            expect(steps[3].argv == ["blaze", "test", "-p", "blaze-ladder", "--test", "canary_ladder"],
+                "direct or dependent compiler change runs the ladder");
+        }
+        expect(plan.shown(&args.base).contains("\"est_parallel_secs\": 60"), "sum of group maxima");
+    }
+    args.base.clear();
+    args.stage1_exe.clear();
+    let both = route(&packages, &["crates/blaze-emit/src/arm64.rs", "crates/blaze-lir/src/simplify.rs"], &args)?;
+    expect(both.steps[0].argv == ["make", "-C", "tools/mblaze", "stage1-check-changes", "BASE=HEAD", "ITEM_CONTEXT=blaze-cli"],
+        "multiple crates have no path filter or implicit pin");
+    expect(both.steps[2].id == "unit-test:blaze-lir" && both.steps[3].id == "unit-test:blaze-emit",
+        "unit tests follow dependencies");
+    let docs = route(&packages, &["docs/usage.md"], &args)?;
+    expect(docs.steps.is_empty() && docs.found.elsewhere == 1, "documentation needs no oracle");
+    let script = route(&packages, &["scripts/src/bin/changed.rs"], &args)?;
+    expect(script.steps.iter().map(|s| s.kind).eq(["ready-check", "script-selftest"]),
+        "scripts alone skip Stage-1 and --lib, and run the router selftest");
+    args.force_full = "forced".to_owned();
+    let full = route(&packages, &[], &args)?;
+    expect(full.found.all && full.steps[0].argv == ["blaze", "check", "--driver=ready", "--workspace"]
+        && full.steps.iter().filter(|s| s.kind == "unit-test").count() == 4, "bounded full-workspace route");
+    Ok(())
+}
+
 fn selftest() {
     let manifests = [
         (
@@ -781,6 +1037,7 @@ fn selftest() {
     let want = "{\n \"changed\": [\n  \"a\"\n ],\n \"dependents\": [],\n \"order\": [\n  \"a\"\n ],\n \"all\": false,\n \"why_all\": \"\",\n \"args\": [\n  \"-p\",\n  \"a\"\n ],\n \"elsewhere\": 2\n}";
     expect(shown(&small) == want, &format!("the printed JSON is its bytes: {:?}", shown(&small)));
     selftest_ci(&packages).unwrap_or_else(|e| fail(SCRIPT, &e));
+    selftest_route().unwrap_or_else(|e| fail(SCRIPT, &e));
     println!("{SCRIPT} selftest: ok");
 }
 
