@@ -169,15 +169,21 @@ fn checks() -> usize {
 
 /// A `u32` that counts its checks.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[repr(transparent)]
+#[repr(C)]
 struct Counted(u32);
 
-// SAFETY: a `u32`: no padding, every bit pattern a value; `check` only counts and checks the size.
+// SAFETY: `#[repr(C)]` single-field `u32` wrapper is `Copy + 'static` with the exact
+// size, alignment, and layout of `u32`: no padding, pointer, reference, or ownership,
+// and every bit pattern is valid. No offsets or columns are reachable (`COLUMNS`
+// defaults to `false`). `PLAIN` and `SHALLOW_PLAIN` default to `false` so both walks
+// count visits. The default `check_shallow` calls `check`, which verifies size and
+// alignment without constructing a typed reference or relying on the surrounding buffer.
 unsafe impl Record for Counted {
     const SCHEMA: crate::SchemaHash = schema("Counted");
     fn check(bytes: &[u8], _: &[u8]) -> Result<(), FormatError> {
-        CHECKS.with(|it| it.set(it.get() + 1));
-        match bytes.len() == 4 {
+        // Only a test observation. Wrapping cannot affect which bytes are accepted.
+        CHECKS.with(|it| it.set(it.get().wrapping_add(1)));
+        match bytes.len() == size_of::<Self>() && bytes.as_ptr().cast::<Self>().is_aligned() {
             true => Ok(()),
             false => Err(FormatError::Invalid { at: 0, what: "not a Counted" }),
         }

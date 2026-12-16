@@ -2806,7 +2806,7 @@ mod tests {
             decode_typed_record::<WireSampleRecord, _>(wire.as_slice(), bytes.len() as u64, alloc)
                 .expect("decode aligned record");
         assert_eq!(hdr.uncompressed_len, bytes.len() as u64);
-        assert_eq!(aligned.as_ptr() as usize % crate::ALIGN, 0, "record must be ALIGN-aligned for mmap/zero-copy");
+        assert!(aligned.as_ptr().addr().is_multiple_of(crate::ALIGN), "record must be ALIGN-aligned for mmap/zero-copy");
         let opened = open::<WireSampleRecord>(&aligned).expect("zero-copy open");
         assert_eq!(opened.checksum, 0xDEAD_BEEF_CAFE_BABE);
         assert_eq!(opened.offsets.get(&aligned), &vals);

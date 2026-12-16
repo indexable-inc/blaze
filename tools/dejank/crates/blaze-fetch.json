@@ -2,7 +2,7 @@
   "crate": "blaze-fetch",
   "status": "clean",
   "wave": 2,
-  "last_pr": 3959,
+  "last_pr": 3980,
   "fixed": [
     {
       "pr": 3938,
@@ -54,6 +54,16 @@
         "crates/blaze-fetch/src/tests/auth.rs",
         "crates/blaze-fetch/src/unpack.rs"
       ]
+    },
+    {
+      "pr": 3980,
+      "lane": "H127",
+      "severity": "P2",
+      "summary": "Deduplication #2 / Tuple #6 delegates tree-v3 listing and validation to blaze-pack",
+      "mechanism": "Fetch sorts entries in place before calling blaze_pack::tree::listing_in. Parsing uses the shared HEADER, bad_path and check_in. TreeRefused preserves allocation failures and reports paths from bounded Cut diagnostics.",
+      "files": [
+        "crates/blaze-fetch/src/tree.rs"
+      ]
     }
   ],
   "open": [
@@ -65,15 +75,6 @@
         "crates/blaze-fetch/src/delta_sync.rs"
       ],
       "blocked_by": "Cargo.lock lane (H99)"
-    },
-    {
-      "severity": "P2",
-      "summary": "Deduplication #2 / Tuple #6: port crates/blaze-fetch/src/tree.rs listing/check/parse to canonical CheckedTreeListing in crates/blaze-pack/src/tree.rs",
-      "files": [
-        "crates/blaze-fetch/src/tree.rs",
-        "crates/blaze-pack/src/tree.rs"
-      ],
-      "blocked_by": "H73 (blaze-pack)"
     }
   ],
   "placement": {
@@ -85,6 +86,6 @@
     "All 19 BrandedAlloc::new sites across stream_exec.rs, p2p_swarm.rs, remote_cas.rs, and tests/auth.rs are migrated to sound generative BrandedAlloc::scope (#3959).",
     "Canonical BZWC01 CheckedCodeFrame / inspect_code_frame now lives in blaze-format/src/wire_codec.rs and matches delta_sync.rs byte-for-byte; only the 1-line blaze-format.workspace = true Cargo.toml wire remains queued behind Cargo.lock lane H99 (#3959).",
     "Cross-crate seams with blaze-git-fetch, blaze-remote, and blaze-p2p are verified clean after fetch_request error propagation and checked Git path offset handling (#3938, #3959).",
-    "Deduplication #2 (tree.rs -> blaze-pack/src/tree.rs) is tracked as a P2 follow-up queued after H73."
+    "H127 static audit found no unsafe code outside tests. The crate root enforces #![cfg_attr(not(test), forbid(unsafe_code))]. The test-only Bounded allocator tracks the largest refused request and forwards all six Allocator methods to TestHeap with the original pointers and layouts."
   ]
 }
