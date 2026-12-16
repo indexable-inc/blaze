@@ -1,0 +1,46 @@
+{
+  "crate": "paths",
+  "status": "dirty",
+  "wave": 2,
+  "last_pr": 3935,
+  "fixed": [
+    {
+      "pr": 3909,
+      "lane": "H49",
+      "severity": "P0",
+      "summary": "Fix UB from unchecked UTF-8 conversion of Windows prefixes in paths",
+      "mechanism": "Replaced unchecked UTF-8 conversion of Windows path prefixes with validated UTF-8 conversion in crates/paths/src/utf8.rs.",
+      "files": [
+        "crates/paths/src/utf8.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P2",
+      "summary": "Retire single-consumer crates/paths by removing test_utils::project_root() and consolidating callers onto test_utils::repo_root() / blaze-paths",
+      "files": [
+        "crates/paths/src/lib.rs",
+        "crates/paths/src/utf8.rs",
+        "crates/test-utils/src/lib.rs",
+        "crates/test-utils/Cargo.toml",
+        "crates/syntax/src/tests.rs",
+        "crates/syntax/src/image.rs",
+        "crates/syntax/src/parsing/reparsing.rs"
+      ],
+      "blocked_by": "Requires cross-crate edits to test-utils, syntax, Cargo.toml, std-allow-rust, and lockfiles outside H75 file scope."
+    }
+  ],
+  "placement": {
+    "optimal": false,
+    "split_candidates": [
+      "test-utils",
+      "blaze-paths"
+    ],
+    "notes": "Single-consumer UTF-8 std::Path wrapper depended on only by crates/test-utils/Cargo.toml (zero production binary reaches it). Exact retirement plan: (1) keep blaze-paths as the canonical no_std home for validated relative ConstPath values and host-path helpers; (2) in crates/test-utils/src/lib.rs remove project_root(), its Utf8PathBuf import, and redundant wrapper assertion while keeping repo_root() -> PathBuf; (3) migrate all 8 callers of project_root() (crates/syntax/src/tests.rs: 3, crates/syntax/src/image.rs: 2, crates/syntax/src/parsing/reparsing.rs: 3) to repo_root() and drop redundant .into_std_path_buf() calls; (4) remove paths.workspace from crates/test-utils/Cargo.toml, workspace Cargo.toml, and std-allow-rust; (5) delete crates/paths and refresh lockfiles."
+  },
+  "conclusions": [
+    "Zero P0/P1 soundness or correctness defects remain in crates/paths after H49 (#3909) and H75 (blaze-paths, paths) tuple audit (#3935); UTF-8 boundaries, POSIX backslashes, Windows drives, UNC shares, and verbatim prefixes verified.",
+    "Status remains dirty solely because placement.optimal is false pending retirement into test-utils/blaze-paths (architecture.json deletions_and_merges rank 11)."
+  ]
+}
