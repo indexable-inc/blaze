@@ -230,7 +230,7 @@ fn drive<'a>(
     let package = args.package.as_deref().or(member);
     // The Stage-0 Rust subset has no Instant. Mark phase boundaries for the
     // host to timestamp, including the start of a phase that later fails.
-    let trace = check_items.is_some() || (package == Some("blaze-cli") && !args.print_closure);
+    let trace = check_items.is_some() || fn_cache.is_some() || (package == Some("blaze-cli") && !args.print_closure);
     let phase = |name: &str| -> Result<(), BootstrapError<'a>> {
         if trace {
             write_err(&format!(
@@ -615,10 +615,8 @@ fn drive<'a>(
 
     // Stage 6: Native codegen + standalone Mach-O/ELF/PE32+ linking.
     phase("emit")?;
-    let CompiledProgram { mut world, emit } = compiled;
-    let view = world.view().map_err(BootstrapError::World)?;
     let linked = emit_and_link(
-        &view, &emit, bin_name, target, alloc, trace, &mut progress,
+        compiled, bin_name, target, trace, &mut progress,
         heap, jobs, workers::run, &workers::BootstrapExportRunner { jobs },
         fn_cache,
     )?;
