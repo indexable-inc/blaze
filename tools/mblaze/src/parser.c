@@ -13,7 +13,8 @@ typedef struct MbParser {
     uint32_t pending_gt;
     uint32_t pending_lt;
     uint32_t mod_depth;
-    bool from_path_attr;
+    MbStr mod_dir;    /* File's default child directory, including the final slash. */
+    MbStr inline_dir; /* Scoped override while parsing inline modules. */
     MbMacroEnv *macro_env;
     FILE *err_out;
     MbDiagSink *diag;
@@ -359,6 +360,7 @@ static bool skip_inner_attrs(MbParser *p) {
 typedef struct MbItemAttrs {
     uint32_t align;
     uint8_t tag_bytes;
+    bool tag_signed;
     bool linear;
     bool provide;
     bool drop_with;
@@ -368,7 +370,10 @@ typedef struct MbItemAttrs {
 static void apply_item_attrs(MbItem *it, const MbItemAttrs *attrs) {
     if (it->kind == MB_ITEM_FN && attrs->consumes) { it->is_consumes = true; }
     if (it->kind == MB_ITEM_STRUCT) { it->repr_align = attrs->align; }
-    if (it->kind == MB_ITEM_ENUM) { it->repr_tag_bytes = attrs->tag_bytes; }
+    if (it->kind == MB_ITEM_ENUM) {
+        it->repr_tag_bytes = attrs->tag_bytes;
+        it->repr_tag_signed = attrs->tag_signed;
+    }
     if (it->kind == MB_ITEM_STRUCT || it->kind == MB_ITEM_ENUM) { it->is_linear = attrs->linear; }
     if (it->kind == MB_ITEM_TRAIT) {
         it->is_provide = attrs->provide;
@@ -403,9 +408,22 @@ static bool parse_outer_attrs_ex(MbParser *p, bool *out_cfg_test, MbStr *out_pat
             p_peek(p, 2u)->kind == MB_TOK_LPAREN) {
             size_t i;
             for (i = 3u; p_peek(p, i)->kind == MB_TOK_IDENT; i += 1u) {
-                if (mb_str_eq_cstr(p_peek(p, i)->text, "u8")) { attrs->tag_bytes = 1u; }
-                else if (mb_str_eq_cstr(p_peek(p, i)->text, "u16")) { attrs->tag_bytes = 2u; }
-                else if (mb_str_eq_cstr(p_peek(p, i)->text, "align")) {
+                MbStr name = p_peek(p, i)->text;
+                MbPrimKind prim = parse_prim_name(name);
+                uint8_t bytes = 0u;
+                if (prim == MB_PRIM_U8 || prim == MB_PRIM_I8) { bytes = 1u; }
+                else if (prim == MB_PRIM_U16 || prim == MB_PRIM_I16) { bytes = 2u; }
+                else if (prim == MB_PRIM_U32 || prim == MB_PRIM_I32) { bytes = 4u; }
+                else if (prim == MB_PRIM_U64 || prim == MB_PRIM_I64) { bytes = 8u; }
+                else if (prim == MB_PRIM_USIZE || prim == MB_PRIM_ISIZE) { bytes = (uint8_t)sizeof(size_t); }
+                if (bytes != 0u) {
+                    if (attrs->tag_bytes != 0u) {
+                        p_error(p, p_peek(p, i)->span, "multiple integer representations in repr");
+                        return false;
+                    }
+                    attrs->tag_bytes = bytes;
+                    attrs->tag_signed = name.ptr[0] == 'i';
+                } else if (mb_str_eq_cstr(name, "align")) {
                     const MbToken *n = p_peek(p, i + 2u);
                     if (p_peek(p, i + 1u)->kind != MB_TOK_LPAREN || n->kind != MB_TOK_INT ||
                         n->int_suffix.len != 0u || n->int_val_hi != 0u || n->int_val == 0u ||
@@ -540,7 +558,15 @@ static bool parse_type_args(MbParser *p, MbType ***out_args, size_t *out_count) 
             const MbToken *ctok = p_advance(p);
             MbType *ct = alloc_type(p, MB_TY_CONST_VAL, ctok->span);
             if (ctok->kind == MB_TOK_INT) {
-                ct->array_len = is_neg ? (uint64_t)(-(int64_t)ctok->int_val) : ctok->int_val;
+                uint64_t mag = ctok->int_val;
+                if (ctok->int_val_hi != 0u || (is_neg && mag > (uint64_t)INT64_MAX + UINT64_C(1))) {
+                    vec_free(&args);
+                    p_error(p, ctok->span, is_neg ? "negative const argument is out of range for i64" :
+                                                   "const argument is out of range for u64");
+                    return false;
+                }
+                /* array_len stores the unsigned bit pattern, including INT64_MIN. */
+                ct->array_len = is_neg ? UINT64_C(0) - mag : mag;
                 ct->const_is_bool = false;
                 ct->prim = is_neg ? MB_PRIM_I64 : MB_PRIM_USIZE;
             } else if (ctok->kind == MB_TOK_CHAR) {
@@ -1343,7 +1369,7 @@ static MbType *parse_type(MbParser *p) {
                 /* Reference to fixed-size array `&[T; N]` / `&mut [T; N]` */
                 MbType *arr = alloc_type(p, MB_TY_ARRAY, sp);
                 arr->inner = elem;
-                if (p_at(p, MB_TOK_INT) && p_peek(p, 1u)->kind == MB_TOK_RBRACKET) {
+                if (p_at(p, MB_TOK_INT) && p_cur(p)->int_val_hi == 0u && p_peek(p, 1u)->kind == MB_TOK_RBRACKET) {
                     arr->array_len = p_cur(p)->int_val;
                     (void)p_advance(p);
                 } else if (p_at(p, MB_TOK_IDENT) && p_peek(p, 1u)->kind == MB_TOK_RBRACKET) {
@@ -1354,7 +1380,7 @@ static MbType *parse_type(MbParser *p) {
                     if (len_e == NULL) {
                         return NULL;
                     }
-                    if (len_e->kind == MB_EXPR_INT) {
+                    if (len_e->kind == MB_EXPR_INT && len_e->int_val_hi == 0u) {
                         arr->array_len = len_e->int_val;
                     } else if (len_e->kind == MB_EXPR_IDENT) {
                         arr->array_len_const = len_e->name;
@@ -1417,7 +1443,7 @@ static MbType *parse_type(MbParser *p) {
         }
         ty = alloc_type(p, MB_TY_ARRAY, sp);
         ty->inner = elem;
-        if (p_at(p, MB_TOK_INT) && p_peek(p, 1u)->kind == MB_TOK_RBRACKET) {
+        if (p_at(p, MB_TOK_INT) && p_cur(p)->int_val_hi == 0u && p_peek(p, 1u)->kind == MB_TOK_RBRACKET) {
             ty->array_len = p_cur(p)->int_val;
             (void)p_advance(p);
         } else if (p_at(p, MB_TOK_IDENT) && p_peek(p, 1u)->kind == MB_TOK_RBRACKET) {
@@ -1428,7 +1454,7 @@ static MbType *parse_type(MbParser *p) {
             if (len_e == NULL) {
                 return NULL;
             }
-            if (len_e->kind == MB_EXPR_INT) {
+            if (len_e->kind == MB_EXPR_INT && len_e->int_val_hi == 0u) {
                 ty->array_len = len_e->int_val;
             } else if (len_e->kind == MB_EXPR_IDENT) {
                 ty->array_len_const = len_e->name;
@@ -1479,6 +1505,12 @@ static MbType *parse_type(MbParser *p) {
 }
 
 static MbPat *parse_pattern(MbParser *p);
+
+static void parse_range_end_literal(MbParser *p, MbPat *pat) {
+    const MbToken *tok = p_advance(p);
+    pat->range_end_val = tok->int_val;
+    pat->range_end_val_hi = tok->int_val_hi;
+}
 
 static MbPat *parse_single_pattern(MbParser *p) {
     const MbToken *tok = p_cur(p);
@@ -1616,16 +1648,13 @@ static MbPat *parse_single_pattern(MbParser *p) {
         pat->range_inclusive = incl;
         if (p_at(p, MB_TOK_CHAR)) {
             pat->range_is_char = true;
-            pat->range_end_val = p_cur(p)->int_val;
-            (void)p_advance(p);
+            parse_range_end_literal(p, pat);
         } else if (p_at(p, MB_TOK_MINUS) && p_peek(p, 1u)->kind == MB_TOK_INT) {
             (void)p_advance(p);
             pat->range_end_neg = true;
-            pat->range_end_val = p_cur(p)->int_val;
-            (void)p_advance(p);
+            parse_range_end_literal(p, pat);
         } else if (p_at(p, MB_TOK_INT)) {
-            pat->range_end_val = p_cur(p)->int_val;
-            (void)p_advance(p);
+            parse_range_end_literal(p, pat);
         } else if (is_path_segment_tok(p_cur(p)->kind) ||
                    (p_at(p, MB_TOK_COLONCOLON) && is_path_segment_tok(p_peek(p, 1u)->kind))) {
             MbPathRef end_path;
@@ -1653,6 +1682,7 @@ static MbPat *parse_single_pattern(MbParser *p) {
         pat = alloc_pat(p, MB_PAT_INT, sp);
         pat->is_neg = true;
         pat->int_val = p_cur(p)->int_val;
+        pat->int_val_hi = p_cur(p)->int_val_hi;
         (void)p_advance(p);
         if (p_at(p, MB_TOK_DOTDOTEQ) || p_at(p, MB_TOK_DOTDOT)) {
             bool incl = p_at(p, MB_TOK_DOTDOTEQ);
@@ -1668,8 +1698,7 @@ static MbPat *parse_single_pattern(MbParser *p) {
                 if (p_at(p, MB_TOK_INT)) {
                     pat->range_inclusive = incl;
                     pat->range_end_neg = end_neg;
-                    pat->range_end_val = p_cur(p)->int_val;
-                    (void)p_advance(p);
+                    parse_range_end_literal(p, pat);
                 } else if (!end_neg && (is_path_segment_tok(p_cur(p)->kind) ||
                                         p_at(p, MB_TOK_COLONCOLON))) {
                     MbPathRef end_path;
@@ -1690,6 +1719,7 @@ static MbPat *parse_single_pattern(MbParser *p) {
     if (tok->kind == MB_TOK_INT) {
         MbPat *pat = alloc_pat(p, MB_PAT_INT, tok->span);
         pat->int_val = tok->int_val;
+        pat->int_val_hi = tok->int_val_hi;
         (void)p_advance(p);
         if (p_at(p, MB_TOK_DOTDOTEQ) || p_at(p, MB_TOK_DOTDOT)) {
             bool incl = p_at(p, MB_TOK_DOTDOTEQ);
@@ -1705,8 +1735,7 @@ static MbPat *parse_single_pattern(MbParser *p) {
                 if (p_at(p, MB_TOK_INT)) {
                     pat->range_inclusive = incl;
                     pat->range_end_neg = end_neg;
-                    pat->range_end_val = p_cur(p)->int_val;
-                    (void)p_advance(p);
+                    parse_range_end_literal(p, pat);
                 } else if (!end_neg && (is_path_segment_tok(p_cur(p)->kind) ||
                                         p_at(p, MB_TOK_COLONCOLON))) {
                     MbPathRef end_path;
@@ -1747,8 +1776,7 @@ static MbPat *parse_single_pattern(MbParser *p) {
                 pat->range_end_val = 0x10FFFFu;
             } else if (p_at(p, MB_TOK_CHAR)) {
                 pat->range_inclusive = incl;
-                pat->range_end_val = p_cur(p)->int_val;
-                (void)p_advance(p);
+                parse_range_end_literal(p, pat);
             } else {
                 p_error_expected(p, "char upper bound in range pattern");
                 return NULL;
@@ -1958,14 +1986,12 @@ static MbPat *parse_single_pattern(MbParser *p) {
                 pat->range_end_val = UINT64_MAX;
             } else if (p_at(p, MB_TOK_INT)) {
                 pat->range_inclusive = incl;
-                pat->range_end_val = p_cur(p)->int_val;
-                (void)p_advance(p);
+                parse_range_end_literal(p, pat);
             } else if (p_at(p, MB_TOK_MINUS) && p_peek(p, 1u)->kind == MB_TOK_INT) {
                 (void)p_advance(p);
                 pat->range_inclusive = incl;
                 pat->range_end_neg = true;
-                pat->range_end_val = p_cur(p)->int_val;
-                (void)p_advance(p);
+                parse_range_end_literal(p, pat);
             } else if (is_path_segment_tok(p_cur(p)->kind) || p_at(p, MB_TOK_COLONCOLON)) {
                 MbPathRef end_path;
                 if (!parse_path_ref(p, &end_path)) { return NULL; }
@@ -2329,6 +2355,11 @@ static MbExpr *parse_match_expr(MbParser *p) {
                     if (p_at(p, MB_TOK_INT)) {
                         MbSpan isp = p_cur(p)->span;
                         MbExpr *ti = alloc_expr(p, MB_EXPR_TUPLE_INDEX, isp);
+                        if (p_cur(p)->int_val_hi != 0u || p_cur(p)->int_val > UINT32_MAX) {
+                            p_error(p, isp, "tuple index too large");
+                            arm.body = NULL;
+                            break;
+                        }
                         ti->lhs = arm.body;
                         ti->tuple_idx = (uint32_t)p_advance(p)->int_val;
                         arm.body = ti;
@@ -2904,10 +2935,11 @@ static MbExpr *parse_primary(MbParser *p, bool allow_struct_lit) {
     if (tok->kind == MB_TOK_INT) {
         MbExpr *e = alloc_expr(p, MB_EXPR_INT, tok->span);
         e->int_val = tok->int_val;
+        e->int_val_hi = tok->int_val_hi;
         if (tok->int_suffix.len > 0u) {
             e->int_suffix = parse_prim_name(tok->int_suffix);
             if (e->int_suffix == MB_PRIM_NONE || e->int_suffix == MB_PRIM_BOOL ||
-                e->int_suffix == MB_PRIM_STR) {
+                e->int_suffix == MB_PRIM_CHAR || e->int_suffix == MB_PRIM_STR) {
                 p_error(p, tok->span, "invalid integer literal suffix");
                 return NULL;
             }
@@ -3179,6 +3211,10 @@ static MbExpr *parse_primary(MbParser *p, bool allow_struct_lit) {
                     return NULL;
                 }
                 e = alloc_expr(p, MB_EXPR_ARRAY_LIT, sp);
+                if (cnt_expr->kind == MB_EXPR_INT && cnt_expr->int_val_hi != 0u) {
+                    p_error(p, cnt_expr->span, "array repeat count is out of range for u64");
+                    return NULL;
+                }
                 if (cnt_expr->kind == MB_EXPR_INT && cnt_expr->int_val == 0u) {
                     /* Zero-length repeat `[x; 0]` -> empty array literal */
                     e->is_array_repeat = false;
@@ -3618,7 +3654,7 @@ static MbExpr *parse_postfix_rest(MbParser *p, MbExpr *expr, bool statement) {
                 MbSpan isp = p_cur(p)->span;
                 uint64_t iv = p_cur(p)->int_val;
                 MbExpr *ti;
-                if (iv > UINT32_MAX) {
+                if (p_cur(p)->int_val_hi != 0u || iv > UINT32_MAX) {
                     p_error(p, isp, "tuple index too large");
                     return NULL;
                 }
@@ -5366,6 +5402,34 @@ static bool load_file_to_arena(MbArena *arena, const char *path, char **out_buf,
     return true;
 }
 
+static MbStr module_file_dir(const char *filename) {
+    const char *file = filename != NULL ? filename : "";
+    const char *slash = strrchr(file, '/');
+    MbStr dir = {file, slash != NULL ? (size_t)(slash - file) + 1u : 0u};
+    return dir;
+}
+
+/* Rust 2018: a non-root foo.rs owns foo/, never its siblings. Stage-0
+ * treats #[path] files like crate roots, lib.rs, main.rs and mod.rs. */
+static MbStr module_child_dir(MbArena *arena, const char *file, bool from_path_attr) {
+    MbStr dir = module_file_dir(file);
+    const char *base = file + dir.len;
+    const char *dot = strrchr(base, '.');
+    MbStr stem = {base, dot != NULL ? (size_t)(dot - base) : strlen(base)};
+    MbStrBuf path;
+    if (from_path_attr || stem.len == 0u || mb_str_eq_cstr(stem, "main") ||
+        mb_str_eq_cstr(stem, "lib") || mb_str_eq_cstr(stem, "mod")) {
+        return dir;
+    }
+    mb_strbuf_init(&path);
+    mb_strbuf_push_str(&path, dir);
+    mb_strbuf_push_str(&path, stem);
+    mb_strbuf_push_char(&path, '/');
+    dir = mb_arena_copy_str(arena, mb_strbuf_as_str(&path));
+    mb_strbuf_free(&path);
+    return dir;
+}
+
 static bool load_external_mod(
     MbParser *p,
     MbSpan sp,
@@ -5375,19 +5439,10 @@ static bool load_external_mod(
     size_t *out_count,
     const char **out_path
 ) {
-    const char *cur_file = (p->filename != NULL) ? p->filename : "";
-    const char *slash = strrchr(cur_file, '/');
-    size_t dir_len = (slash != NULL) ? (size_t)(slash - cur_file) : 0u;
-    const char *base_name = (slash != NULL) ? (slash + 1) : cur_file;
-    const char *dot = strrchr(base_name, '.');
-    size_t stem_len = (dot != NULL) ? (size_t)(dot - base_name) : strlen(base_name);
-    bool is_root_stem = (stem_len == 4u && memcmp(base_name, "main", 4u) == 0) ||
-                        (stem_len == 3u && memcmp(base_name, "lib", 3u) == 0) ||
-                        (stem_len == 3u && memcmp(base_name, "mod", 3u) == 0);
-    bool is_dir_mod = (p->mod_depth == 0u) || p->from_path_attr || is_root_stem || (stem_len == 0u);
-    bool loaded_from_custom_path = false;
-    const char *exts[2];
-    size_t attempt;
+    MbStr dirs[2];
+    size_t dir_count = 0u;
+    size_t i;
+    bool custom = custom_path.len != 0u;
     char *loaded_path = NULL;
     char *src = NULL;
     size_t src_len = 0u;
@@ -5397,82 +5452,46 @@ static bool load_external_mod(
         return false;
     }
 
-    if (custom_path.len > 0u) {
-        size_t cp_attempt;
-        for (cp_attempt = 0u; loaded_path == NULL && cp_attempt < 2u; cp_attempt += 1u) {
-            bool use_stem_dir = (cp_attempt == 1u);
-            MbStrBuf path_sb;
-            if (use_stem_dir && (custom_path.ptr[0] == '/' || is_dir_mod)) {
-                continue;
+    if (custom && custom_path.ptr[0] == '/') {
+        dirs[dir_count++] = mb_str_empty();
+    } else if (p->inline_dir.len != 0u) {
+        /* Inline modules own all relative child paths, including #[path]. */
+        dirs[dir_count++] = p->inline_dir;
+    } else {
+        /* A relative #[path] historically tries the file directory first,
+         * then the stem directory when different. */
+        if (custom) {
+            MbStr physical = module_file_dir(p->filename);
+            if (!mb_str_eq(physical, p->mod_dir)) {
+                dirs[dir_count++] = physical;
             }
-            mb_strbuf_init(&path_sb);
-            if (custom_path.ptr[0] != '/' && dir_len > 0u) {
-                MbStr dir_s;
-                dir_s.ptr = cur_file;
-                dir_s.len = dir_len;
-                mb_strbuf_push_str(&path_sb, dir_s);
-                mb_strbuf_push_char(&path_sb, '/');
-            }
-            if (use_stem_dir) {
-                MbStr stem_s;
-                stem_s.ptr = base_name;
-                stem_s.len = stem_len;
-                mb_strbuf_push_str(&path_sb, stem_s);
-                mb_strbuf_push_char(&path_sb, '/');
-            }
-            mb_strbuf_push_str(&path_sb, custom_path);
-            if (load_file_to_arena(p->arena, path_sb.data, &src, &src_len)) {
-                loaded_path = mb_arena_strdup(p->arena, mb_strbuf_as_str(&path_sb));
-                loaded_from_custom_path = true;
-            }
-            mb_strbuf_free(&path_sb);
         }
-        if (loaded_path == NULL) {
-            p_error(p, sp, "cannot locate external module file specified by #[path]");
-            return false;
-        }
+        dirs[dir_count++] = p->mod_dir;
     }
 
-    exts[0] = ".rs";
-    exts[1] = "/mod.rs";
-
-    /* Rust 2018+ module file resolution:
-     * - Crate roots (`mod_depth == 0`), `lib.rs`, `main.rs`, `mod.rs`, and `#[path]` files
-     *   resolve `mod m;` strictly in `<dir>/<m>.rs` and `<dir>/<m>/mod.rs`.
-     * - Non-root, non-`mod.rs` files `<dir>/<stem>.rs` resolve `mod m;` strictly in
-     *   `<dir>/<stem>/<m>.rs` and `<dir>/<stem>/<m>/mod.rs` (never sibling `<dir>/<m>.rs`). */
-    for (attempt = 0u; loaded_path == NULL && attempt < 2u; attempt += 1u) {
-        bool use_stem_dir = !is_dir_mod;
-        const char *suffix = exts[attempt];
-        MbStrBuf path_sb;
-        mb_strbuf_init(&path_sb);
-        if (dir_len > 0u) {
-            MbStr dir_s;
-            dir_s.ptr = cur_file;
-            dir_s.len = dir_len;
-            mb_strbuf_push_str(&path_sb, dir_s);
-            mb_strbuf_push_char(&path_sb, '/');
+    for (i = 0u; i < dir_count && loaded_path == NULL; i += 1u) {
+        size_t attempt;
+        for (attempt = 0u; attempt < (custom ? 1u : 2u); attempt += 1u) {
+            MbStrBuf path;
+            mb_strbuf_init(&path);
+            mb_strbuf_push_str(&path, dirs[i]);
+            mb_strbuf_push_str(&path, custom ? custom_path : mod_name);
+            if (!custom) {
+                mb_strbuf_push_cstr(&path, attempt == 0u ? ".rs" : "/mod.rs");
+            }
+            if (load_file_to_arena(p->arena, path.data, &src, &src_len)) {
+                loaded_path = mb_arena_strdup(p->arena, mb_strbuf_as_str(&path));
+            }
+            mb_strbuf_free(&path);
+            if (loaded_path != NULL) {
+                break;
+            }
         }
-        if (use_stem_dir) {
-            MbStr stem_s;
-            stem_s.ptr = base_name;
-            stem_s.len = stem_len;
-            mb_strbuf_push_str(&path_sb, stem_s);
-            mb_strbuf_push_char(&path_sb, '/');
-        }
-        mb_strbuf_push_str(&path_sb, mod_name);
-        mb_strbuf_push_cstr(&path_sb, suffix);
-
-        if (load_file_to_arena(p->arena, path_sb.data, &src, &src_len)) {
-            loaded_path = mb_arena_strdup(p->arena, mb_strbuf_as_str(&path_sb));
-            mb_strbuf_free(&path_sb);
-            break;
-        }
-        mb_strbuf_free(&path_sb);
     }
 
     if (loaded_path == NULL) {
-        p_error(p, sp, "cannot locate external module file (.rs or /mod.rs)");
+        p_error(p, sp, custom ? "cannot locate external module file specified by #[path]"
+                              : "cannot locate external module file (.rs or /mod.rs)");
         return false;
     }
     *out_path = loaded_path;
@@ -5503,7 +5522,7 @@ static bool load_external_mod(
         sub_p.tokens = sub_toks.items;
         sub_p.token_count = sub_toks.len;
         sub_p.mod_depth = p->mod_depth + 1u;
-        sub_p.from_path_attr = loaded_from_custom_path;
+        sub_p.mod_dir = module_child_dir(p->arena, loaded_path, custom);
         sub_p.macro_env = p->macro_env;
         sub_p.err_out = p->err_out;
         sub_p.diag = p->diag;
@@ -5549,10 +5568,25 @@ static MbItem *parse_mod(MbParser *p, bool is_pub, bool skip_cfg_test, MbStr cus
     if (!p_expect(p, MB_TOK_LBRACE) || !skip_inner_attrs(p)) {
         return NULL;
     }
-    if (!parse_items_into(p, MB_TOK_RBRACE, &item->mod_items, &item->mod_item_count) &&
-        !(!p->had_error && p_at(p, MB_TOK_RBRACE) &&
-          (p->err_count == errors_before || mb_diag_keep_going(p->diag)))) {
-        return NULL;
+    {
+        MbStr parent = p->inline_dir;
+        MbStr component = custom_path.len != 0u ? custom_path : name;
+        MbStrBuf path;
+        bool parsed;
+        mb_strbuf_init(&path);
+        if (custom_path.len == 0u || custom_path.ptr[0] != '/') {
+            mb_strbuf_push_str(&path, parent.len != 0u ? parent : p->mod_dir);
+        }
+        mb_strbuf_push_str(&path, component);
+        mb_strbuf_push_char(&path, '/');
+        p->inline_dir = mb_strbuf_as_str(&path);
+        parsed = parse_items_into(p, MB_TOK_RBRACE, &item->mod_items, &item->mod_item_count);
+        p->inline_dir = parent;
+        mb_strbuf_free(&path);
+        if (!parsed && !(!p->had_error && p_at(p, MB_TOK_RBRACE) &&
+                         (p->err_count == errors_before || mb_diag_keep_going(p->diag)))) {
+            return NULL;
+        }
     }
     if (!p_expect(p, MB_TOK_RBRACE)) {
         return NULL;
@@ -5872,6 +5906,7 @@ bool mb_parse_module(
     memset(&p, 0, sizeof(p));
     p.arena = arena;
     p.filename = filename;
+    p.mod_dir = module_file_dir(filename);
     p.tokens = tokens->items;
     p.token_count = tokens->len;
     p.macro_env = macro_env;

@@ -1173,7 +1173,24 @@ typedef struct SourcePaths {
     size_t capacity;
 } SourcePaths;
 
-static bool collect_source_paths(SourcePaths *paths, const char *path) {
+/* All source walks, including cache keys, share the driver's one output
+ * directory. Compare directory identities so spelling and aliases don't matter. */
+#ifdef _WIN32
+static BY_HANDLE_FILE_INFORMATION output_dir_info;
+
+static bool directory_info(const char *path, BY_HANDLE_FILE_INFORMATION *info) {
+    HANDLE h = CreateFileA(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    BOOL ok;
+    if (h == INVALID_HANDLE_VALUE) { return false; }
+    ok = GetFileInformationByHandle(h, info);
+    return CloseHandle(h) != 0 && ok != 0;
+}
+#else
+static struct stat output_dir_info;
+#endif
+
+static bool walk_source_paths(SourcePaths *paths, const char *path) {
     bool directory;
 #ifdef _WIN32
     DWORD attrs = GetFileAttributesA(path);
@@ -1181,12 +1198,23 @@ static bool collect_source_paths(SourcePaths *paths, const char *path) {
         return false;
     }
     directory = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0u;
+    if (directory) {
+        BY_HANDLE_FILE_INFORMATION info;
+        if (!directory_info(path, &info)) { return false; }
+        if (info.dwVolumeSerialNumber == output_dir_info.dwVolumeSerialNumber &&
+            info.nFileIndexHigh == output_dir_info.nFileIndexHigh &&
+            info.nFileIndexLow == output_dir_info.nFileIndexLow) { return true; }
+    }
 #else
     struct stat st;
     if (lstat(path, &st) != 0 || (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode))) {
         return false;
     }
     directory = S_ISDIR(st.st_mode);
+    if (directory &&
+        st.st_dev == output_dir_info.st_dev && st.st_ino == output_dir_info.st_ino) {
+        return true;
+    }
 #endif
     if (!directory) {
         char *copy;
@@ -1229,7 +1257,7 @@ static bool collect_source_paths(SourcePaths *paths, const char *path) {
 #endif
             if (strcmp(name, ".") != 0 && strcmp(name, "..") != 0 &&
                 (!path_join2(child, sizeof(child), path, name) ||
-                 !collect_source_paths(paths, child))) {
+                 !walk_source_paths(paths, child))) {
                 (void)fprintf(stderr, "error[sources]: cannot collect %s/%s\n", path, name);
                 ok = false;
                 break;
@@ -1245,6 +1273,10 @@ static bool collect_source_paths(SourcePaths *paths, const char *path) {
 #endif
         return ok;
     }
+}
+
+static bool collect_source_paths(SourcePaths *paths, const char *path) {
+    return walk_source_paths(paths, path);
 }
 
 static int source_path_cmp(const void *a, const void *b) {
@@ -1331,6 +1363,9 @@ static bool cc_compile_logged(
             if (argc + 4u >= BOOTSTRAP_MAX_ARGV) { return false; }
             argv[argc++] = sources[i];
         }
+#ifndef _WIN32
+        if (!compile_only) { argv[argc++] = "-lm"; }
+#endif
         argv[argc++] = "-o";
         argv[argc++] = out_path;
         argv[argc] = NULL;
@@ -2455,7 +2490,13 @@ static bool graph_row_dependencies(Stage1Crate *crates, size_t index, const char
     memcpy(crate->crate_dir, dir, (size_t)(features - dir));
     ++features;
     sha256_init(&hash);
-    sha256_update(&hash, (const uint8_t *)features, strlen(features));
+    /* The per-crate cache key must also cover a resolved library outside
+     * the package walk (including an explicitly selected file in target/). */
+    cache_string(&hash, features);
+    if (!os_is_file(crate->lib_path) || !cache_hash_file(&hash, crate->lib_path)) {
+        (void)fprintf(stderr, "error[workspace]: cannot hash library '%s'\n", crate->lib_path);
+        return false;
+    }
     sha256_final(&hash, crate->features);
     return true;
 }
@@ -2616,11 +2657,13 @@ static bool hash_source_manifest(
  * and directory enumeration order. Never follow links out of the tree. */
 #include "bootstrap_sources.inc"
 
-static bool hash_blaze_cli_sources(const char *mblaze_bin, uint8_t out[32]) {
+static bool hash_workspace_sources(const Stage1Crate *deps, size_t count,
+                                   const char *root_package,
+                                   const char *const *extra, size_t extra_count,
+                                   uint8_t out[32]) {
     SourcePaths paths = {NULL, 0u, 0u};
-    Stage1Crate *deps = (Stage1Crate *)calloc(BOOTSTRAP_MAX_CRATES, sizeof(*deps));
     char workspace[BOOTSTRAP_PATH_CAP];
-    size_t i, count = 0u, prefix;
+    size_t i, prefix, unique = 0u;
     bool ok = false;
     /* Match the absolute paths produced by workspace.c. Stripping through
      * the last /crates/ could attest a different package in this checkout. */
@@ -2634,21 +2677,32 @@ static bool hash_blaze_cli_sources(const char *mblaze_bin, uint8_t out[32]) {
 #endif
     prefix = strlen(workspace);
     if (prefix != 0u && workspace[prefix - 1u] == '/') { --prefix; }
-    /* --print-graph lists the CLI itself as <bin-only>. Include it explicitly. */
-    if (deps == NULL ||
-        !discover_workspace_crates(mblaze_bin, "crates/blaze-cli", deps, BOOTSTRAP_MAX_CRATES, &count) ||
-        !collect_source_paths(&paths, "Cargo.toml") ||
+    /* Include the entry package once, whether it has a library graph row
+     * (blaze-bootstrap) or is listed as <bin-only> (blaze-cli). */
+    if (!collect_source_paths(&paths, "Cargo.toml") ||
         !collect_source_paths(&paths, "Cargo.lock") ||
-        !collect_source_paths(&paths, "blaze.lock") ||
-        !collect_source_paths(&paths, "pins") ||
-        !collect_source_paths(&paths, "crates/blaze-cli")) { goto done; }
+        !collect_source_paths(&paths, root_package)) { goto done; }
+    for (i = 0u; i < extra_count; ++i) {
+        if (!collect_source_paths(&paths, extra[i])) { goto done; }
+    }
     for (i = 0u; i < count; ++i) {
         const char *root = deps[i].crate_dir;
+        const char *lib = deps[i].lib_path;
+        /* workspace.c resolves [lib].path independently of the package
+         * directory. Keep the normalized checkout-relative name in the hash. */
+        if (strncmp(lib, workspace, prefix) != 0 || lib[prefix] != '/' ||
+            strstr(lib + prefix, "/../") != NULL ||
+            !os_is_file(lib + prefix + 1u) ||
+            !collect_source_paths(&paths, lib + prefix + 1u)) {
+            (void)fprintf(stderr, "error[sources]: invalid workspace library '%s'\n", lib);
+            goto done;
+        }
         if (strncmp(root, workspace, prefix) != 0 || root[prefix] != '/') {
             (void)fprintf(stderr, "error[sources]: package outside workspace '%s'\n", root);
             goto done;
         }
         root += prefix + 1u;
+        if (strcmp(root, root_package) == 0) { continue; }
         if (strncmp(root, "crates/", 7u) != 0 || strstr(root, "..") != NULL ||
             strchr(root + 7u, '/') != NULL || !collect_source_paths(&paths, root)) {
             (void)fprintf(stderr, "error[sources]: unsupported package path '%s'\n", root);
@@ -2656,11 +2710,30 @@ static bool hash_blaze_cli_sources(const char *mblaze_bin, uint8_t out[32]) {
         }
     }
     qsort(paths.files, paths.count, sizeof(*paths.files), source_path_cmp);
+    for (i = 0u; i < paths.count; ++i) {
+        if (unique != 0u && strcmp(paths.files[unique - 1u], paths.files[i]) == 0) {
+            free((void *)paths.files[i]);
+        } else {
+            paths.files[unique++] = paths.files[i];
+        }
+    }
+    paths.count = unique;
     ok = hash_source_manifest(paths.files, paths.count, out);
 done:
-    if (!ok) { (void)fprintf(stderr, "error[sources]: incomplete blaze-cli source closure\n"); }
+    if (!ok) { (void)fprintf(stderr, "error[sources]: incomplete source closure for '%s'\n", root_package); }
     for (i = 0u; i < paths.count; ++i) { free((void *)paths.files[i]); }
     free(paths.files);
+    return ok;
+}
+
+static bool hash_blaze_cli_sources(const char *mblaze_bin, uint8_t out[32]) {
+    static const char root[] = "crates/blaze-cli";
+    static const char *const extra[] = {"blaze.lock", "pins"};
+    Stage1Crate *deps = (Stage1Crate *)calloc(BOOTSTRAP_MAX_CRATES, sizeof(*deps));
+    size_t count = 0u;
+    bool ok = deps != NULL &&
+        discover_workspace_crates(mblaze_bin, root, deps, BOOTSTRAP_MAX_CRATES, &count) &&
+        hash_workspace_sources(deps, count, root, extra, sizeof(extra) / sizeof(extra[0]), out);
     free(deps);
     return ok;
 }
@@ -2767,7 +2840,9 @@ static bool run_stage1(
     ParallelCompileTask *tasks = NULL;
     CompileResult *results = NULL;
     const char **link_objs = NULL;
-    const char **manifest_paths = NULL;
+    const char *const extra[] = {rt_dir, STAGE1_ENTRY, pal_rs, std_shim_c, sys_bridge_c};
+    const size_t extra_count = sizeof(extra) / sizeof(extra[0]);
+    uint8_t after_build[32];
     size_t crate_count = 0u;
     size_t task_count = 0u;
     size_t i;
@@ -2822,8 +2897,7 @@ static bool run_stage1(
     tasks = (ParallelCompileTask *)calloc(task_count, sizeof(ParallelCompileTask));
     results = (CompileResult *)calloc(task_count, sizeof(*results));
     link_objs = (const char **)calloc(task_count, sizeof(const char *));
-    manifest_paths = (const char **)calloc(crate_count + 3u, sizeof(const char *));
-    if (tasks == NULL || results == NULL || link_objs == NULL || manifest_paths == NULL) {
+    if (tasks == NULL || results == NULL || link_objs == NULL) {
         (void)fprintf(stderr, "error[stage1]: out of memory for parallel compile plan\n");
         goto cleanup;
     }
@@ -2849,13 +2923,11 @@ static bool run_stage1(
             t->mblaze_argv[a++] = "--crate-name";
             t->mblaze_argv[a++] = "blaze_sys";
             t->mblaze_argv[a++] = pal_rs;
-            manifest_paths[i] = pal_rs;
         } else {
             t->mblaze_argv[a++] = "--workspace";
             t->mblaze_argv[a++] = STAGE1_WS;
             t->mblaze_argv[a++] = "--workspace-pkg";
             t->mblaze_argv[a++] = crates[i].name;
-            manifest_paths[i] = crates[i].lib_path;
         }
         t->mblaze_argv[a++] = "-o";
         t->mblaze_argv[a++] = t->c_path;
@@ -2883,7 +2955,6 @@ static bool run_stage1(
         t->mblaze_argv[a++] = t->c_path;
         t->mblaze_argv[a] = NULL;
         link_objs[crate_count] = t->o_path;
-        manifest_paths[crate_count] = STAGE1_ENTRY;
     }
 
     /* Runtime shim 1: mblaze_std_shim.c */
@@ -2897,7 +2968,6 @@ static bool run_stage1(
             goto cleanup;
         }
         link_objs[crate_count + 1u] = t->o_path;
-        manifest_paths[crate_count + 1u] = std_shim_c;
     }
 
     /* Runtime shim 2: mblaze_sys_bridge.c */
@@ -2911,10 +2981,11 @@ static bool run_stage1(
             goto cleanup;
         }
         link_objs[crate_count + 2u] = t->o_path;
-        manifest_paths[crate_count + 2u] = sys_bridge_c;
     }
 
-    if (!hash_source_manifest(manifest_paths, crate_count + 3u, out_source_dig)) {
+    /* Cover external modules, embedded data, the PAL and runtime headers.
+     * Use the same sorted path + NUL + file digest framing as Stage 2. */
+    if (!hash_workspace_sources(crates, crate_count, STAGE1_WS, extra, extra_count, out_source_dig)) {
         goto cleanup;
     }
 
@@ -2998,6 +3069,11 @@ static bool run_stage1(
         }
     }
 
+    if (!hash_workspace_sources(crates, crate_count, STAGE1_WS, extra, extra_count, after_build) ||
+        memcmp(out_source_dig, after_build, sizeof(after_build)) != 0) {
+        (void)fprintf(stderr, "error[stage1]: source inputs changed or could not be verified\n");
+        goto cleanup;
+    }
     if (!sha256_file(out_stage1_bin, out_stage1_dig, bin_hex)) {
         goto cleanup;
     }
@@ -3016,7 +3092,6 @@ cleanup:
             os_remove_if_exists(tasks[i].o_path);
         }
     }
-    free(manifest_paths);
     free(results);
     free(link_objs);
     free(tasks);
@@ -4106,6 +4181,14 @@ int main(int argc, char **argv) {
         return 1;
     }
     if (!os_mkdir_p(stage0_dir)) {
+        return 1;
+    }
+#ifdef _WIN32
+    if (!directory_info(cfg.out_dir, &output_dir_info)) {
+#else
+    if (stat(cfg.out_dir, &output_dir_info) != 0) {
+#endif
+        (void)fprintf(stderr, "error[bootstrap]: cannot identify output directory '%s'\n", cfg.out_dir);
         return 1;
     }
 #ifndef _WIN32

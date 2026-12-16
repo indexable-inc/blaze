@@ -56,6 +56,7 @@ typedef struct MbSymItem {
     MbStr local_name; /* unprefixed name within its module */
     MbStr c_name;     /* module-prefixed name */
     bool is_prelude;  /* true for synthesized core/alloc prelude templates */
+    bool evaluating_const; /* Active only while folding this initializer. */
     const struct MbBlockImports *block_imports;
 } MbSymItem;
 
@@ -339,6 +340,12 @@ typedef struct MbDeferredTry {
     struct MbDeferredTry *next;
 } MbDeferredTry;
 
+typedef enum MbDiscriminantState {
+    MB_DISC_PENDING,
+    MB_DISC_VISITING,
+    MB_DISC_COMPLETE
+} MbDiscriminantState;
+
 typedef struct MbResolver {
     MbArena *arena;
     const char *filename;
@@ -350,6 +357,7 @@ typedef struct MbResolver {
     MbRVec mods;          /* MbModScope */
     MbRVec struct_tmpls;  /* MbSymItem */
     MbRVec enum_tmpls;    /* MbSymItem */
+    MbDiscriminantState **discriminants; /* [template][variant] during const folding */
     MbRVec type_aliases;  /* MbSymItem */
     MbRVec traits;        /* MbSymItem */
     int32_t provide_trait_id; /* one-based #[blaze::provide] trait index, zero if absent */
@@ -393,6 +401,8 @@ typedef struct MbResolver {
     MbLookupIndex alias_index;
     MbLookupIndex trait_index;
     MbLookupIndex const_index;
+    MbLookupIndex const_by_c_name;
+    MbLookupIndex const_by_item_alias;
     MbLookupIndex static_index;
     MbLookupIndex fn_tmpl_index;
     MbLookupIndex fn_index;
@@ -883,6 +893,7 @@ typedef struct MbInferredInt {
     struct MbInferredInt *next;
     struct MbInferredInt *last;
     bool signed_only;
+    bool wide_only;
 } MbInferredInt;
 
 static MbInferredInt *pending_int(MbResolver *r, const MbType *ty) {
@@ -930,12 +941,27 @@ static bool unify_inferred_ints(MbResolver *r, MbType *a, MbType *b, MbSpan span
     if (left == right) { return true; }
     if (left != NULL && right != NULL) {
         left->signed_only = left->signed_only || right->signed_only;
+        if (left->wide_only || right->wide_only) {
+            MbPrimKind prim = left->signed_only ? MB_PRIM_I128 : MB_PRIM_U128;
+            MbInferredInt *n;
+            if (left->type->prim != prim) {
+                for (n = left; n != NULL; n = n->next) { n->type->prim = prim; }
+            }
+            if (right->type->prim != prim) {
+                for (n = right; n != NULL; n = n->next) { n->type->prim = prim; }
+            }
+            left->wide_only = true;
+        }
         left->last->next = right;
         left->last = right->last;
         right->parent = left;
     } else {
         MbInferredInt *n = (left != NULL) ? left : right;
         MbPrimKind prim = (left != NULL) ? b->prim : a->prim;
+        if (n->wide_only && prim != MB_PRIM_I128 && prim != MB_PRIM_U128) {
+            r_error(r, span, "integer literal out of range for type");
+            return false;
+        }
         if (n->signed_only && !mb_prim_is_signed(prim)) {
             r_error(r, span, "unary '-' requires a signed integer or float operand");
             return false;
@@ -1270,6 +1296,28 @@ static int32_t find_trait_in(MbResolver *r, int32_t mod_id, MbStr local_name) {
 
 static int32_t find_const_in(MbResolver *r, int32_t mod_id, MbStr local_name) {
     return find_indexed_symbol(r, &r->const_index, &r->consts, mod_id, local_name, true);
+}
+
+/* Include newly instantiated associated constants. Item names usually equal
+ * C names, so store only exceptions and retain the first match across both. */
+static int32_t find_global_const(MbResolver *r, MbStr name, bool include_item_name) {
+    MbLookupIndex *index = &r->const_by_c_name;
+    int32_t found;
+    for (; index->indexed_len < r->consts.len; index->indexed_len += 1u) {
+        size_t i = index->indexed_len;
+        const MbSymItem *si = get_const(r, i);
+        if (!lookup_index_add(index, 0, si->c_name, (MbStr){0}, (uint32_t)i) ||
+            (!mb_str_eq(si->item->name, si->c_name) &&
+             !lookup_index_add(&r->const_by_item_alias, 0, si->item->name, (MbStr){0}, (uint32_t)i))) {
+            return lookup_name_error(r);
+        }
+    }
+    found = lookup_name(index, 0, name, (MbStr){0});
+    if (include_item_name) {
+        int32_t alias = lookup_name(&r->const_by_item_alias, 0, name, (MbStr){0});
+        if (alias >= 0 && (found < 0 || alias < found)) { return alias; }
+    }
+    return found;
 }
 
 static int32_t find_static_in(MbResolver *r, int32_t mod_id, MbStr local_name) {
@@ -2061,6 +2109,12 @@ static int32_t ensure_simd_struct(MbResolver *r, MbType *el_ty, size_t lanes, Mb
     MbItem *st;
     MbFieldDecl *fld;
 
+    /* The C99 backend represents 128-bit integers as structs, so they
+     * cannot participate in scalar lane casts or arithmetic. */
+    if (el_ty->kind == MB_TY_PRIM && (el_ty->prim == MB_PRIM_I128 || el_ty->prim == MB_PRIM_U128)) {
+        r_error(r, sp, "128-bit integer SIMD lanes are unsupported");
+        return -1;
+    }
     if (lanes == 0u) { lanes = 1u; }
     mb_strbuf_init(&sb);
     mb_strbuf_push_cstr(&sb, "Simd__");
@@ -2111,8 +2165,8 @@ static MbType *make_simd_mask_ty(MbResolver *r, MbType *element, size_t lanes, M
     MbStr runtime_name = mb_str_from_cstr("MbSimdMask");
     int32_t si = find_concrete_struct(r, runtime_name);
     if (si < 0 || lanes == 0u || lanes > 64u || element->kind != MB_TY_PRIM ||
-        !mb_prim_is_signed(element->prim)) {
-        r_error(r, span, "SIMD Mask requires a signed integer element and 1 to 64 lanes");
+        !mb_prim_is_signed(element->prim) || element->prim == MB_PRIM_I128) {
+        r_error(r, span, "SIMD Mask requires a signed integer element of at most 64 bits and 1 to 64 lanes");
         return NULL;
     }
     MbStrBuf name;
@@ -6579,6 +6633,19 @@ static void register_const_layout_type(MbResolver *r, MbType *ty, unsigned depth
     if (!ty->is_enum_ty) { (void)mb_const_env_register_struct_layout(&r->const_env, item); }
 }
 
+static MbType *resolve_layout_call(MbResolver *r, MbExpr *e, MbRtMethodKind method) {
+    MbType *target = mb_clone_type_subst(r->arena, e->callee->type_args[0], NULL);
+    if (!resolve_type(r, target, r->cur_mod_id, r->cur_self_ty)) { return NULL; }
+    /* Typed const expressions bypass syntax cloning and qualification. */
+    register_const_layout_type(r, target, 0u);
+    e->rt_method = method;
+    e->rt_extra_ty = target;
+    e->resolved_ty = make_prim_ty(r, MB_PRIM_USIZE, e->span);
+    return e->resolved_ty;
+}
+
+static bool resolve_discriminant(MbResolver *r, size_t ti, size_t vi);
+
 static void qualify_const_expr(MbResolver *r, MbExpr *e, int32_t mod_id) {
     size_t i;
     if (e == NULL) { return; }
@@ -6626,6 +6693,14 @@ static void qualify_const_expr(MbResolver *r, MbExpr *e, int32_t mod_id) {
             fi = rp.has_tail ? -1 : find_fn_tmpl_in(r, rp.mod_id, name);
             if (ci >= 0) { e->resolved_ident_c_name = get_const(r, (size_t)ci)->c_name; }
             else if (fi >= 0) { e->resolved_ident_c_name = get_fn_tmpl(r, (size_t)fi)->c_name; }
+            else if (r->discriminants != NULL && rp.has_tail) {
+                int32_t ti = find_enum_tmpl_in(r, rp.mod_id, rp.item_name);
+                if (ti < 0) { ti = find_enum_tmpl_in(r, 0, rp.item_name); }
+                if (ti >= 0) {
+                    int32_t vi = find_enum_variant(get_enum_tmpl(r, (size_t)ti)->item, rp.tail_name);
+                    if (vi >= 0 && !resolve_discriminant(r, (size_t)ti, (size_t)vi)) { return; }
+                }
+            }
         }
     }
     qualify_const_expr(r, e->lhs, mod_id);
@@ -6658,15 +6733,15 @@ static void qualify_const_expr(MbResolver *r, MbExpr *e, int32_t mod_id) {
 }
 
 static bool eval_const_value(MbResolver *r, const MbExpr *e, int32_t mod_id, MbConstVal *out) {
-    MbExpr *expr = mb_clone_expr_subst(r->arena, e, NULL);
-    MbStr saved_scope = r->const_env.cur_scope_prefix;
-    bool ok;
-    qualify_const_expr(r, expr, mod_id);
-    r->const_env.cur_scope_prefix = get_mod(r, mod_id)->prefix;
+    /* Syntax clones discard inferred types, including Cast::* destinations. */
+    if (e != NULL && e->resolved_ty == NULL) {
+        MbExpr *expr = mb_clone_expr_subst(r->arena, e, NULL);
+        qualify_const_expr(r, expr, mod_id);
+        if (r->discriminants != NULL && r->had_error) { return false; }
+        e = expr;
+    }
     mb_const_env_clear_err(&r->const_env);
-    ok = mb_const_eval_expr(&r->const_env, expr, out);
-    r->const_env.cur_scope_prefix = saved_scope;
-    return ok;
+    return mb_const_eval_in_scope(&r->const_env, e, get_mod(r, mod_id)->prefix, out);
 }
 
 static int32_t resolve_const_ident(MbResolver *r, int32_t mod_id, MbStr name) {
@@ -6678,27 +6753,90 @@ static int32_t resolve_const_ident(MbResolver *r, int32_t mod_id, MbStr name) {
     return ci < 0 ? find_const_in(r, 0, name) : ci;
 }
 
-static bool eval_const_u64(MbResolver *r, const MbExpr *e, int32_t mod_id, uint64_t *out) {
-    if (e == NULL) {
+/* Preserve two's-complement bits only when storing a signed scalar. */
+static bool eval_signed_const_bits(MbResolver *r, const MbExpr *expr, int32_t mod_id, uint64_t *out) {
+    MbConstVal value;
+    int64_t number;
+    if (expr == NULL) { return false; }
+    if (!eval_const_value(r, expr, mod_id, &value)) {
+        if (r->const_env.last_err.kind == MB_CERR_CYCLE) {
+            r_error(r, expr->span, r->const_env.last_err.message);
+        }
         return false;
     }
-    if (e->resolved_const_item_idx >= 0 && (size_t)e->resolved_const_item_idx < r->consts.len) {
-        MbSymItem *cs = get_const(r, (size_t)e->resolved_const_item_idx);
-        if (cs->item->has_resolved_const_int) {
-            *out = cs->item->resolved_const_u64;
-            return true;
-        }
-        if (cs->item->const_val != NULL && cs->item->const_val != e) {
-            uint64_t cv = 0u;
-            if (eval_const_u64(r, cs->item->const_val, cs->mod_id, &cv)) {
-                cs->item->has_resolved_const_int = true;
-                cs->item->resolved_const_u64 = cv;
-                *out = cv;
-                return true;
+    if (!mb_cval_as_i64(&value, &number)) { return false; }
+    *out = (uint64_t)number;
+    return true;
+}
+
+static bool wide_const_error(MbConstErrKind kind) {
+    return kind == MB_CERR_CYCLE || kind == MB_CERR_OVERFLOW ||
+           kind == MB_CERR_SHIFT_OVERFLOW || kind == MB_CERR_DIV_BY_ZERO;
+}
+
+/* Recursive resolution can grow r->consts. Keep the index and arena item,
+ * never a vector element, across evaluation. Field reads share the same
+ * cycle guard but must not cache a field as the value of the entire item. */
+static bool eval_const_item_u64(MbResolver *r, size_t index, const MbExpr *field, uint64_t *out) {
+    MbSymItem *sym = get_const(r, index);
+    MbItem *item = sym->item;
+    bool ok;
+    if (field == NULL && item->has_resolved_const_int) {
+        *out = item->resolved_const_u64;
+        return true;
+    }
+    if (sym->evaluating_const) {
+        r_error_sym(r, item->span, "cyclic const dependency for", sym->c_name);
+        return false;
+    }
+    sym->evaluating_const = true;
+    if (field == NULL && item->const_ty != NULL && item->const_ty->kind == MB_TY_PRIM &&
+        (item->const_ty->prim == MB_PRIM_I128 || item->const_ty->prim == MB_PRIM_U128)) {
+        /* A forward reference may precede full-width registration. Only cache
+         * the result here if the complete value fits the requested domain. */
+        MbConstVal value;
+        if (item->resolved_const_cval != NULL) {
+            ok = mb_cval_as_u64((const MbConstVal *)item->resolved_const_cval, out);
+        } else {
+            ok = eval_const_value(r, item->const_val, sym->mod_id, &value);
+            if (!ok && wide_const_error(r->const_env.last_err.kind)) {
+                r_error(r, item->span, r->const_env.last_err.message);
             }
+            ok = ok && mb_cval_as_u64(&value, out);
         }
+    } else if (field == NULL && item->const_ty != NULL && item->const_ty->kind == MB_TY_PRIM &&
+               mb_prim_is_signed(item->const_ty->prim)) {
+        ok = eval_signed_const_bits(r, item->const_val, sym->mod_id, out);
+    } else {
+        ok = eval_const_u64(r, field != NULL ? field : item->const_val, sym->mod_id, out);
+    }
+    get_const(r, index)->evaluating_const = false;
+    if (ok && field == NULL) {
+        item->has_resolved_const_int = true;
+        item->resolved_const_u64 = *out;
+        item->resolved_const_i64 = mb_i64_from_bits(*out);
+    }
+    return ok;
+}
+
+static bool eval_const_item_count(MbResolver *r, size_t index, uint64_t *out) {
+    const MbItem *item = get_const(r, index)->item;
+    uint64_t bits;
+    if (!eval_const_item_u64(r, index, NULL, &bits)) { return false; }
+    if (item->const_ty != NULL && item->const_ty->kind == MB_TY_PRIM &&
+        mb_prim_is_signed(item->const_ty->prim) && item->const_ty->prim != MB_PRIM_I128 &&
+        item->resolved_const_i64 < 0) { return false; }
+    *out = bits;
+    return true;
+}
+
+static bool eval_const_u64(MbResolver *r, const MbExpr *e, int32_t mod_id, uint64_t *out) {
+    if (e == NULL) { return false; }
+    if (e->resolved_const_item_idx >= 0 && (size_t)e->resolved_const_item_idx < r->consts.len) {
+        return eval_const_item_count(r, (size_t)e->resolved_const_item_idx, out);
     }
     if (e->kind == MB_EXPR_INT) {
+        if (e->int_val_hi != 0u) { return false; }
         *out = e->int_val;
         return true;
     }
@@ -6712,23 +6850,7 @@ static bool eval_const_u64(MbResolver *r, const MbExpr *e, int32_t mod_id, uint6
     }
     if (e->kind == MB_EXPR_IDENT) {
         int32_t ci = resolve_const_ident(r, mod_id, e->name);
-        if (ci >= 0) {
-            MbSymItem *cs = get_const(r, (size_t)ci);
-            if (cs->item->has_resolved_const_int) {
-                *out = cs->item->resolved_const_u64;
-                return true;
-            }
-            if (cs->item->const_val != NULL && cs->item->const_val != e) {
-                uint64_t cv = 0u;
-                if (eval_const_u64(r, cs->item->const_val, cs->mod_id, &cv)) {
-                    cs->item->has_resolved_const_int = true;
-                    cs->item->resolved_const_u64 = cv;
-                    *out = cv;
-                    return true;
-                }
-            }
-        }
-        return false;
+        return ci >= 0 && eval_const_item_count(r, (size_t)ci, out);
     }
     if (e->kind == MB_EXPR_PATH && e->path_seg_count > 0u) {
         if (e->path_seg_count == 2u && MB_STR_EQ_LIT(e->path_segs[0], "Self") &&
@@ -6780,20 +6902,7 @@ static bool eval_const_u64(MbResolver *r, const MbExpr *e, int32_t mod_id, uint6
                 }
             }
             if (ci >= 0) {
-                MbSymItem *cs = get_const(r, (size_t)ci);
-                if (cs->item->has_resolved_const_int) {
-                    *out = cs->item->resolved_const_u64;
-                    return true;
-                }
-                if (cs->item->const_val != NULL && cs->item->const_val != e) {
-                    uint64_t cv = 0u;
-                    if (eval_const_u64(r, cs->item->const_val, cs->mod_id, &cv)) {
-                        cs->item->has_resolved_const_int = true;
-                        cs->item->resolved_const_u64 = cv;
-                        *out = cv;
-                        return true;
-                    }
-                }
+                return eval_const_item_count(r, (size_t)ci, out);
             }
             if (rp.has_tail) {
                 int32_t eti = find_enum_tmpl_in(r, rp.mod_id, rp.item_name);
@@ -6802,26 +6911,13 @@ static bool eval_const_u64(MbResolver *r, const MbExpr *e, int32_t mod_id, uint6
                     const MbItem *en = get_enum_tmpl(r, (size_t)eti)->item;
                     int32_t vi = find_enum_variant(en, rp.tail_name);
                     if (vi >= 0 && en->variants[vi].kind == MB_VAR_UNIT) {
-                        *out = (uint64_t)en->variants[vi].discriminant_value;
+                        *out = en->variants[vi].discriminant_value;
                         return true;
                     }
                 }
             }
         }
         return false;
-    }
-    if (e->kind == MB_EXPR_CALL && e->arg_count == 1u && e->callee != NULL &&
-        ((e->callee->kind == MB_EXPR_IDENT && mb_str_eq_cstr(e->callee->name, "idx")) ||
-         (e->callee->kind == MB_EXPR_PATH && e->callee->path_seg_count >= 2u &&
-          mb_str_eq_cstr(e->callee->path_segs[e->callee->path_seg_count - 2u], "Cast") &&
-          (mb_str_eq_cstr(e->callee->path_segs[e->callee->path_seg_count - 1u], "widen") ||
-           mb_str_eq_cstr(e->callee->path_segs[e->callee->path_seg_count - 1u], "narrow_or_stop") ||
-           mb_str_eq_cstr(e->callee->path_segs[e->callee->path_seg_count - 1u], "truncate") ||
-           mb_str_eq_cstr(e->callee->path_segs[e->callee->path_seg_count - 1u], "saturate"))))) {
-        return eval_const_u64(r, e->args[0], mod_id, out);
-    }
-    if (e->kind == MB_EXPR_CAST) {
-        return eval_const_u64(r, e->lhs, mod_id, out);
     }
     if (e->kind == MB_EXPR_FIELD && e->lhs != NULL) {
         int32_t ci = -1;
@@ -6860,7 +6956,7 @@ static bool eval_const_u64(MbResolver *r, const MbExpr *e, int32_t mod_id, uint6
                 size_t fi;
                 for (fi = 0u; fi < cv->field_count; fi += 1u) {
                     if (mb_str_eq(cv->fields[fi].name, e->name)) {
-                        return eval_const_u64(r, cv->fields[fi].value, cs->mod_id, out);
+                        return eval_const_item_u64(r, (size_t)ci, cv->fields[fi].value, out);
                     }
                 }
             }
@@ -6951,112 +7047,21 @@ static bool eval_const_u64(MbResolver *r, const MbExpr *e, int32_t mod_id, uint6
             }
         }
     }
-    if (e->kind == MB_EXPR_BINARY) {
-        uint64_t l = 0u;
-        uint64_t rv = 0u;
-        if (!eval_const_u64(r, e->lhs, mod_id, &l) || !eval_const_u64(r, e->rhs, mod_id, &rv)) {
-            return false;
-        }
-        switch (e->bin_op) {
-            case MB_BIN_ADD:
-                if (l > UINT64_MAX - rv) { return false; }
-                *out = l + rv;
-                return true;
-            case MB_BIN_SUB:
-                if (l < rv) { return false; }
-                *out = l - rv;
-                return true;
-            case MB_BIN_MUL:
-                if (rv != 0u && l > UINT64_MAX / rv) { return false; }
-                *out = l * rv;
-                return true;
-            case MB_BIN_DIV:
-                if (rv == 0u) { return false; }
-                *out = l / rv;
-                return true;
-            case MB_BIN_REM:
-                if (rv == 0u) { return false; }
-                *out = l % rv;
-                return true;
-            case MB_BIN_SHL:
-                if (rv >= 64u) { return false; }
-                *out = l << rv;
-                return true;
-            case MB_BIN_SHR:
-                if (rv >= 64u) { return false; }
-                *out = l >> rv;
-                return true;
-            case MB_BIN_BIT_OR:
-                *out = l | rv;
-                return true;
-            case MB_BIN_BIT_AND:
-                *out = l & rv;
-                return true;
-            case MB_BIN_BIT_XOR:
-                *out = l ^ rv;
-                return true;
-            case MB_BIN_LT: *out = (l < rv) ? 1u : 0u; return true;
-            case MB_BIN_LE: *out = (l <= rv) ? 1u : 0u; return true;
-            case MB_BIN_GT: *out = (l > rv) ? 1u : 0u; return true;
-            case MB_BIN_GE: *out = (l >= rv) ? 1u : 0u; return true;
-            case MB_BIN_EQ: *out = (l == rv) ? 1u : 0u; return true;
-            case MB_BIN_NE: *out = (l != rv) ? 1u : 0u; return true;
-            default:
-                break;
-        }
-    }
-    if (e->kind == MB_EXPR_MATCH && e->cond != NULL) {
-        uint64_t vals[4] = { 0u, 0u, 0u, 0u };
-        size_t nvals = 0u;
-        bool ok_sc = false;
-        if (e->cond->kind == MB_EXPR_TUPLE && e->cond->elem_count >= 1u && e->cond->elem_count <= 4u) {
-            size_t ti;
-            ok_sc = true;
-            nvals = e->cond->elem_count;
-            for (ti = 0u; ti < nvals; ti += 1u) {
-                if (!eval_const_u64(r, e->cond->elems[ti], mod_id, &vals[ti])) { ok_sc = false; break; }
-            }
-        } else if (eval_const_u64(r, e->cond, mod_id, &vals[0])) {
-            ok_sc = true;
-            nvals = 1u;
-        }
-        if (ok_sc) {
-            size_t ai;
-            for (ai = 0u; ai < e->arm_count; ai += 1u) {
-                const MbPat *p = e->arms[ai].pat;
-                bool matched = false;
-                if (p == NULL || p->kind == MB_PAT_WILDCARD || p->kind == MB_PAT_IDENT) {
-                    matched = true;
-                } else if (nvals == 1u && p->kind == MB_PAT_BOOL && vals[0] == (p->bool_val ? 1u : 0u)) {
-                    matched = true;
-                } else if (nvals == 1u && p->kind == MB_PAT_INT && vals[0] == p->int_val) {
-                    matched = true;
-                } else if (p->kind == MB_PAT_TUPLE && p->sub_pat_count == nvals) {
-                    size_t ti;
-                    matched = true;
-                    for (ti = 0u; ti < nvals; ti += 1u) {
-                        const MbPat *sp = p->sub_pats[ti];
-                        if (sp->kind == MB_PAT_WILDCARD || sp->kind == MB_PAT_IDENT) { continue; }
-                        if (sp->kind == MB_PAT_BOOL && vals[ti] == (sp->bool_val ? 1u : 0u)) { continue; }
-                        if (sp->kind == MB_PAT_INT && vals[ti] == sp->int_val) { continue; }
-                        matched = false;
-                        break;
-                    }
-                }
-                if (matched) {
-                    return eval_const_u64(r, e->arms[ai].body, mod_id, out);
-                }
-            }
-        }
-    }
-    /* Delegate general const expressions (const fn calls, loops, struct/array layout, 128-bit) to const_eval.c */
+    /* Keep operand widths and signs through the entire binary expression.
+     * Match bindings, guard patterns and guards must share one lexical scope.
+     * Preserve inferred cast targets on resolved expressions. */
     {
         MbConstVal cv;
-        if (eval_const_value(r, e, mod_id, &cv) && mb_cval_as_u64(&cv, out)) {
-            return true;
+        if (!eval_const_value(r, e, mod_id, &cv)) {
+            if (r->const_env.last_err.kind == MB_CERR_CYCLE) {
+                r_error(r, e->span, r->const_env.last_err.message);
+            }
+            return false;
         }
+        if (cv.kind == MB_CVAL_BOOL) { *out = cv.v.b ? 1u : 0u; return true; }
+        if (cv.kind == MB_CVAL_CHAR) { *out = cv.v.ch; return true; }
+        return mb_cval_as_u64(&cv, out);
     }
-    return false;
 }
 
 static bool type_has_impl_trait(const MbType *ty) {
@@ -7390,20 +7395,11 @@ static bool resolve_type(MbResolver *r, MbType *ty, int32_t mod_id, MbType *self
                 if (ci < 0) { ci = find_const_in(r, get_mod(r, mod_id)->crate_root_id, ty->array_len_const); }
                 if (ci < 0) { ci = find_const_in(r, get_mod(r, r->cur_mod_id)->crate_root_id, ty->array_len_const); }
                 if (ci < 0) { ci = find_const_in(r, 0, ty->array_len_const); }
-                if (ci >= 0 && !get_const(r, (size_t)ci)->item->has_resolved_const_int) {
-                    MbSymItem *cs = get_const(r, (size_t)ci);
-                    uint64_t cv = 0u;
-                    if (eval_const_u64(r, cs->item->const_val, cs->mod_id, &cv)) {
-                        cs->item->has_resolved_const_int = true;
-                        cs->item->resolved_const_u64 = cv;
-                    }
-                }
-                if (ci < 0 || !get_const(r, (size_t)ci)->item->has_resolved_const_int) {
+                if (ci < 0 || !eval_const_item_count(r, (size_t)ci, &ty->array_len)) {
                     if (r->defer_unknown_types) { return false; }
                     r_error_sym(r, ty->span, "unknown or non-constant array length", ty->array_len_const);
                     return false;
                 }
-                ty->array_len = get_const(r, (size_t)ci)->item->resolved_const_u64;
                 ty->array_len_const = mb_str_empty();
             } else if (ty->array_len_expr != NULL) {
                 uint64_t cv = 0u;
@@ -8038,9 +8034,9 @@ static bool resolve_type(MbResolver *r, MbType *ty, int32_t mod_id, MbType *self
                 if (ci < 0) { ci = find_const_in(r, r->cur_mod_id, item_name); }
                 if (ci < 0) { ci = find_const_in(r, 0, item_name); }
                 if (ci >= 0) {
-                    MbSymItem *csi = get_const(r, (size_t)ci);
                     uint64_t cv = 0u;
-                    if (eval_const_u64(r, csi->item->const_val, csi->mod_id, &cv)) {
+                    if (eval_const_item_u64(r, (size_t)ci, NULL, &cv)) {
+                        const MbSymItem *csi = get_const(r, (size_t)ci);
                         ty->kind = MB_TY_CONST_VAL;
                         ty->array_len = cv;
                         ty->const_is_bool = (csi->item->const_ty != NULL &&
@@ -8093,17 +8089,8 @@ static bool resolve_type(MbResolver *r, MbType *ty, int32_t mod_id, MbType *self
                 if (ci < 0) { ci = find_const_in(r, r->cur_mod_id, item_name); }
                 if (ci < 0) { ci = find_const_in(r, 0, item_name); }
                 if (ci >= 0) {
-                    MbSymItem *cs = get_const(r, (size_t)ci);
                     uint64_t cv = 0u;
-                    bool got = cs->item->has_resolved_const_int;
-                    if (got) {
-                        cv = cs->item->resolved_const_u64;
-                    } else if (cs->item->const_val != NULL && eval_const_u64(r, cs->item->const_val, cs->mod_id, &cv)) {
-                        cs->item->has_resolved_const_int = true;
-                        cs->item->resolved_const_u64 = cv;
-                        got = true;
-                    }
-                    if (got) {
+                    if (eval_const_item_u64(r, (size_t)ci, NULL, &cv)) {
                         ty->kind = MB_TY_CONST_VAL;
                         ty->prim = MB_PRIM_USIZE;
                         ty->array_len = cv;
@@ -8470,14 +8457,6 @@ static bool name_in_list(const MbStr *names, size_t count, MbStr target) {
     return false;
 }
 
-static void collect_captures_expr(
-    const MbResolver *r,
-    const MbExpr *e,
-    const MbStr *bound,
-    size_t bound_count,
-    MbRVec *caps
-);
-
 /* Shadow checks can stop at the first match. Capture collection uses the
  * same binding order but visits every name, including shorthand fields. */
 typedef bool (*MbVisitPatName)(MbStr name, void *ctx);
@@ -8506,145 +8485,95 @@ static bool visit_pat_names(const MbPat *p, MbVisitPatName visit, void *ctx) {
     return false;
 }
 
+/* visit_pat_names stops on true, here indicating allocation failure. */
 static bool collect_pat_name(MbStr name, void *ctx) {
-    (void)rvec_push((MbRVec *)ctx, &name);
-    return false;
+    return !rvec_push((MbRVec *)ctx, &name);
 }
 
-static void collect_captures_pat_names(const MbPat *p, MbRVec *extra_bound) {
-    (void)visit_pat_names(p, collect_pat_name, extra_bound);
-}
-
-static void collect_captures_expr(
-    const MbResolver *r,
-    const MbExpr *e,
-    const MbStr *bound,
-    size_t bound_count,
-    MbRVec *caps
+/* Each scope restores the shared binding stack on success. On failure the
+ * caller discards both vectors, including any partial capture list. */
+static bool collect_captures_expr(
+    const MbResolver *r, const MbExpr *e, MbRVec *bound, MbRVec *caps
 ) {
     size_t i;
-    if (e == NULL) {
-        return;
-    }
+    size_t base = bound->len;
+    if (e == NULL) { return true; }
     switch (e->kind) {
         case MB_EXPR_IDENT:
-            if (!name_in_list(bound, bound_count, e->name)) {
-                const MbLocal *loc = find_local(r, e->name);
-                if (loc != NULL) {
-                    const MbStr *existing = (const MbStr *)caps->data;
-                    if (!name_in_list(existing, caps->len, e->name)) {
-                        (void)rvec_push(caps, &e->name);
-                    }
-                }
-            }
-            return;
-        case MB_EXPR_BLOCK: {
-            MbRVec inner_bound;
-            rvec_init(&inner_bound, sizeof(MbStr));
-            for (i = 0u; i < bound_count; i += 1u) {
-                (void)rvec_push(&inner_bound, &bound[i]);
-            }
+            return name_in_list((const MbStr *)bound->data, bound->len, e->name) ||
+                   find_local(r, e->name) == NULL ||
+                   name_in_list((const MbStr *)caps->data, caps->len, e->name) ||
+                   rvec_push(caps, &e->name);
+        case MB_EXPR_BLOCK:
             for (i = 0u; i < e->stmt_count; i += 1u) {
                 const MbStmt *st = e->stmts[i];
                 if (st->kind == MB_STMT_LET) {
-                    collect_captures_expr(r, st->init, (const MbStr *)inner_bound.data, inner_bound.len, caps);
                     /* The failure branch still sees the pre-pattern bindings. */
-                    collect_captures_expr(r, st->else_branch, (const MbStr *)inner_bound.data, inner_bound.len, caps);
+                    if (!collect_captures_expr(r, st->init, bound, caps) ||
+                        !collect_captures_expr(r, st->else_branch, bound, caps)) { return false; }
                     if (st->pat != NULL) {
-                        collect_captures_pat_names(st->pat, &inner_bound);
-                    } else {
-                        (void)rvec_push(&inner_bound, &st->name);
-                    }
-                } else {
-                    collect_captures_expr(r, st->expr, (const MbStr *)inner_bound.data, inner_bound.len, caps);
-                }
+                        if (visit_pat_names(st->pat, collect_pat_name, bound)) { return false; }
+                    } else if (!rvec_push(bound, &st->name)) { return false; }
+                } else if (!collect_captures_expr(r, st->expr, bound, caps)) { return false; }
             }
-            collect_captures_expr(r, e->tail, (const MbStr *)inner_bound.data, inner_bound.len, caps);
-            rvec_free(&inner_bound);
-            return;
-        }
-        case MB_EXPR_CLOSURE: {
-            MbRVec inner_bound;
-            rvec_init(&inner_bound, sizeof(MbStr));
-            for (i = 0u; i < bound_count; i += 1u) {
-                (void)rvec_push(&inner_bound, &bound[i]);
-            }
+            if (!collect_captures_expr(r, e->tail, bound, caps)) { return false; }
+            break;
+        case MB_EXPR_CLOSURE:
             for (i = 0u; i < e->closure_param_count; i += 1u) {
-                (void)rvec_push(&inner_bound, &e->closure_params[i].name);
+                if (!rvec_push(bound, &e->closure_params[i].name)) { return false; }
             }
             for (i = 0u; i < e->closure_using_count; i += 1u) {
-                (void)rvec_push(&inner_bound, &e->closure_usings[i].name);
+                if (!rvec_push(bound, &e->closure_usings[i].name)) { return false; }
             }
-            collect_captures_expr(r, e->lhs, (const MbStr *)inner_bound.data, inner_bound.len, caps);
-            rvec_free(&inner_bound);
-            return;
-        }
-        case MB_EXPR_FOR: {
-            MbRVec inner_bound;
-            collect_captures_expr(r, e->cond, bound, bound_count, caps);
-            rvec_init(&inner_bound, sizeof(MbStr));
-            for (i = 0u; i < bound_count; i += 1u) {
-                (void)rvec_push(&inner_bound, &bound[i]);
-            }
-            collect_captures_pat_names(e->for_pat, &inner_bound);
-            collect_captures_expr(r, e->then_branch, (const MbStr *)inner_bound.data, inner_bound.len, caps);
-            rvec_free(&inner_bound);
-            return;
-        }
+            if (!collect_captures_expr(r, e->lhs, bound, caps)) { return false; }
+            break;
+        case MB_EXPR_FOR:
+            if (!collect_captures_expr(r, e->cond, bound, caps) ||
+                visit_pat_names(e->for_pat, collect_pat_name, bound) ||
+                !collect_captures_expr(r, e->then_branch, bound, caps)) { return false; }
+            break;
         case MB_EXPR_IF:
         case MB_EXPR_WHILE:
             if (e->let_pat != NULL) {
-                MbRVec inner_bound;
-                collect_captures_expr(r, e->let_scrut, bound, bound_count, caps);
-                rvec_init(&inner_bound, sizeof(MbStr));
-                for (i = 0u; i < bound_count; i += 1u) {
-                    (void)rvec_push(&inner_bound, &bound[i]);
-                }
-                collect_captures_pat_names(e->let_pat, &inner_bound);
-                collect_captures_expr(r, e->let_guard, (const MbStr *)inner_bound.data, inner_bound.len, caps);
-                collect_captures_expr(r, e->then_branch, (const MbStr *)inner_bound.data, inner_bound.len, caps);
-                rvec_free(&inner_bound);
-                collect_captures_expr(r, e->else_branch, bound, bound_count, caps);
-                return;
-            }
-            collect_captures_expr(r, e->cond, bound, bound_count, caps);
-            collect_captures_expr(r, e->then_branch, bound, bound_count, caps);
-            collect_captures_expr(r, e->else_branch, bound, bound_count, caps);
-            return;
+                if (!collect_captures_expr(r, e->let_scrut, bound, caps) ||
+                    visit_pat_names(e->let_pat, collect_pat_name, bound) ||
+                    !collect_captures_expr(r, e->let_guard, bound, caps)) { return false; }
+            } else if (!collect_captures_expr(r, e->cond, bound, caps)) { return false; }
+            if (!collect_captures_expr(r, e->then_branch, bound, caps)) { return false; }
+            bound->len = base;
+            return collect_captures_expr(r, e->else_branch, bound, caps);
         case MB_EXPR_MATCH:
-            collect_captures_expr(r, e->cond, bound, bound_count, caps);
+            if (!collect_captures_expr(r, e->cond, bound, caps)) { return false; }
             for (i = 0u; i < e->arm_count; i += 1u) {
-                MbRVec inner_bound;
-                size_t k;
-                rvec_init(&inner_bound, sizeof(MbStr));
-                for (k = 0u; k < bound_count; k += 1u) {
-                    (void)rvec_push(&inner_bound, &bound[k]);
-                }
-                collect_captures_pat_names(e->arms[i].pat, &inner_bound);
-                collect_captures_expr(r, e->arms[i].guard, (const MbStr *)inner_bound.data, inner_bound.len, caps);
-                collect_captures_expr(r, e->arms[i].body, (const MbStr *)inner_bound.data, inner_bound.len, caps);
-                rvec_free(&inner_bound);
+                if (visit_pat_names(e->arms[i].pat, collect_pat_name, bound) ||
+                    !collect_captures_expr(r, e->arms[i].guard_scrut, bound, caps) ||
+                    visit_pat_names(e->arms[i].guard_pat, collect_pat_name, bound) ||
+                    !collect_captures_expr(r, e->arms[i].guard, bound, caps) ||
+                    !collect_captures_expr(r, e->arms[i].body, bound, caps)) { return false; }
+                bound->len = base;
             }
-            return;
+            break;
         default:
-            collect_captures_expr(r, e->lhs, bound, bound_count, caps);
-            collect_captures_expr(r, e->rhs, bound, bound_count, caps);
-            collect_captures_expr(r, e->callee, bound, bound_count, caps);
-            collect_captures_expr(r, e->cond, bound, bound_count, caps);
-            collect_captures_expr(r, e->then_branch, bound, bound_count, caps);
-            collect_captures_expr(r, e->else_branch, bound, bound_count, caps);
-            collect_captures_expr(r, e->struct_base, bound, bound_count, caps);
+            if (!collect_captures_expr(r, e->lhs, bound, caps)) { return false; }
+            if (!collect_captures_expr(r, e->rhs, bound, caps)) { return false; }
+            if (!collect_captures_expr(r, e->callee, bound, caps)) { return false; }
+            if (!collect_captures_expr(r, e->cond, bound, caps)) { return false; }
+            if (!collect_captures_expr(r, e->then_branch, bound, caps)) { return false; }
+            if (!collect_captures_expr(r, e->else_branch, bound, caps)) { return false; }
+            if (!collect_captures_expr(r, e->struct_base, bound, caps)) { return false; }
             for (i = 0u; i < e->arg_count; i += 1u) {
-                collect_captures_expr(r, e->args[i], bound, bound_count, caps);
+                if (!collect_captures_expr(r, e->args[i], bound, caps)) { return false; }
             }
             for (i = 0u; i < e->field_count; i += 1u) {
-                collect_captures_expr(r, e->fields[i].value, bound, bound_count, caps);
+                if (!collect_captures_expr(r, e->fields[i].value, bound, caps)) { return false; }
             }
             for (i = 0u; i < e->elem_count; i += 1u) {
-                collect_captures_expr(r, e->elems[i], bound, bound_count, caps);
+                if (!collect_captures_expr(r, e->elems[i], bound, caps)) { return false; }
             }
-            return;
+            break;
     }
+    bound->len = base;
+    return true;
 }
 
 
@@ -9296,19 +9225,21 @@ static bool const_value_pattern(MbResolver *r, MbPat *pat, const MbConstVal *val
             pat->kind = MB_PAT_ARRAY;
             pat->sub_pat_count = value->v.str.len;
             break;
+        case MB_CVAL_I64:
+        case MB_CVAL_U64:
+        case MB_CVAL_I128:
+        case MB_CVAL_U128: {
+            MbU128 magnitude = mb_cval_integer_magnitude(value, &pat->is_neg);
+            pat->kind = MB_PAT_INT;
+            pat->int_val = magnitude.lo;
+            pat->int_val_hi = magnitude.hi;
+            break;
+        }
         case MB_CVAL_UNIT: pat->kind = MB_PAT_TUPLE; break;
         case MB_CVAL_BOOL: pat->kind = MB_PAT_BOOL; pat->bool_val = value->v.b; break;
         case MB_CVAL_CHAR: pat->kind = MB_PAT_CHAR; pat->char_val = value->v.ch; break;
         case MB_CVAL_STR: pat->kind = MB_PAT_STR; pat->name = value->v.str; break;
-        default: {
-            int64_t signed_value;
-            pat->kind = MB_PAT_INT;
-            if (mb_cval_as_u64(value, &pat->int_val)) { break; }
-            if (!mb_cval_as_i64(value, &signed_value)) { return false; }
-            pat->is_neg = signed_value < 0;
-            pat->int_val = pat->is_neg ? UINT64_C(0) - (uint64_t)signed_value : (uint64_t)signed_value;
-            break;
-        }
+        default: return false;
     }
     if (pat->sub_pat_count > 0u) {
         pat->sub_pats = (MbPat **)mb_arena_alloc_array(r->arena, pat->sub_pat_count, sizeof(MbPat *), 8u);
@@ -9349,7 +9280,6 @@ static bool resolve_aggregate_const_pattern(MbResolver *r, MbPat *pat, MbType *t
     MbConstVal value;
     const MbItem *decl;
     const MbSymItem *sym;
-    MbStr saved_scope;
     bool ok;
     if (resolve_expr(r, &path, ty) == NULL) { return false; }
     if (path.resolved_const_item_idx < 0 || !mb_type_eq(path.resolved_ty, ty)) {
@@ -9369,11 +9299,7 @@ static bool resolve_aggregate_const_pattern(MbResolver *r, MbPat *pat, MbType *t
         }
     }
     decl = sym->item;
-    saved_scope = r->const_env.cur_scope_prefix;
-    r->const_env.cur_scope_prefix = get_mod(r, sym->mod_id)->prefix;
-    mb_const_env_clear_err(&r->const_env);
-    ok = mb_const_eval_expr(&r->const_env, decl->const_val, &value);
-    r->const_env.cur_scope_prefix = saved_scope;
+    ok = eval_const_value(r, decl->const_val, sym->mod_id, &value);
     if (!ok || value.kind != (ty->is_enum_ty ? MB_CVAL_ENUM : MB_CVAL_STRUCT) || !const_value_pattern(r, pat, &value)) {
         r_error(r, pat->span, "cannot evaluate aggregate constant as a structural pattern");
         return false;
@@ -9406,15 +9332,126 @@ static bool resolve_variant_pattern_path(
 
 static MbPrimKind resolve_prim_from_str(MbStr name);
 
-/* Pattern literals carry a 64-bit magnitude. Never truncate wider domains. */
-static uint64_t unsigned_pattern_max(MbPrimKind pk) {
-    switch (pk) {
-        case MB_PRIM_U8: return UINT8_MAX;
-        case MB_PRIM_U16: return UINT16_MAX;
-        case MB_PRIM_U32: return UINT32_MAX;
-        case MB_PRIM_U64: return UINT64_MAX;
-        default: return 0u;
+typedef struct MbIntegerDomain {
+    MbU128 zero;
+    MbU128 max;
+} MbIntegerDomain;
+
+/* An unsigned offset from the domain minimum orders both signed and unsigned
+ * endpoints and lets adjacent intervals merge without signed overflow. */
+static bool integer_pattern_offset(MbIntegerDomain domain, uint64_t hi, uint64_t lo,
+                                   bool negative, MbU128 *out) {
+    MbU128 value = mb_u128_make(hi, lo);
+    bool valid = negative ? mb_u128_checked_sub(domain.zero, value, out)
+                          : mb_u128_checked_add(domain.zero, value, out);
+    return valid && mb_u128_cmp(*out, domain.max) <= 0;
+}
+
+static MbIntegerDomain integer_domain(MbResolver *r, MbPrimKind prim) {
+    unsigned bits;
+    MbIntegerDomain domain = { {0u, 0u}, {UINT64_MAX, UINT64_MAX} };
+    switch (prim) {
+        case MB_PRIM_U8:
+        case MB_PRIM_I8:    bits = 8u; break;
+        case MB_PRIM_U16:
+        case MB_PRIM_I16:   bits = 16u; break;
+        case MB_PRIM_U32:
+        case MB_PRIM_I32:   bits = 32u; break;
+        case MB_PRIM_U64:
+        case MB_PRIM_I64:   bits = 64u; break;
+        case MB_PRIM_U128:
+        case MB_PRIM_I128:  bits = 128u; break;
+        case MB_PRIM_USIZE:
+        case MB_PRIM_ISIZE: bits = (unsigned)r->const_env.ptr_size * 8u; break;
+        default:            bits = 64u; break;
     }
+    if (bits <= 64u) {
+        domain.max = mb_u128_from_u64(bits == 64u ? UINT64_MAX : (UINT64_C(1) << bits) - 1u);
+    }
+    if (!mb_prim_is_unsigned(prim)) {
+        domain.zero = bits == 128u ? mb_u128_make(UINT64_C(1) << 63u, 0u)
+                                   : mb_u128_from_u64(UINT64_C(1) << (bits - 1u));
+    }
+    return domain;
+}
+
+static MbU128 integer_pattern_max(MbIntegerDomain domain) {
+    MbU128 max;
+    /* The positive limit is the distance from zero to the last offset. */
+    (void)mb_u128_checked_sub(domain.max, domain.zero, &max);
+    return max;
+}
+
+static bool check_integer_bound(MbResolver *r, MbPrimKind prim, uint64_t hi, uint64_t lo,
+                                bool negative, MbSpan span) {
+    MbU128 offset;
+    if (mb_prim_is_int(prim) && (!negative || mb_prim_is_signed(prim)) &&
+        integer_pattern_offset(integer_domain(r, prim), hi, lo, negative, &offset)) {
+        return true;
+    }
+    r_error(r, span, "integer literal out of range for type");
+    return false;
+}
+
+static bool resolve_pattern_const(MbResolver *r, MbPat *pat, MbType *ty, int32_t ci) {
+    const MbSymItem *sym = get_const(r, (size_t)ci);
+    const MbItem *item = sym->item;
+    MbConstVal value;
+    if (!unify_inferred_ints(r, ty, item->const_ty, pat->span)) { return false; }
+    if (!mb_type_eq(ty, item->const_ty)) {
+        r_error(r, pat->span, "constant pattern does not match the scrutinee type");
+        return false;
+    }
+    if (item->resolved_const_cval != NULL) {
+        return const_value_pattern(r, pat, item->resolved_const_cval);
+    }
+    if (item->has_resolved_const_int && ty->kind == MB_TY_PRIM &&
+        ty->prim != MB_PRIM_I128 && ty->prim != MB_PRIM_U128) {
+        value = ty->prim == MB_PRIM_CHAR ? mb_cval_char((uint32_t)item->resolved_const_u64)
+              : mb_prim_is_signed(ty->prim) ? mb_cval_i64(item->resolved_const_i64, ty->prim)
+              : mb_cval_u64(item->resolved_const_u64, ty->prim);
+    } else if (item->const_val == NULL || !eval_const_value(r, item->const_val, sym->mod_id, &value)) {
+        r_error_sym(r, pat->span, "cannot evaluate constant pattern", item->name);
+        return false;
+    }
+    return const_value_pattern(r, pat, &value);
+}
+
+static bool resolve_integer_pattern_path(MbResolver *r, MbPat *pat, MbType *ty) {
+    MbResolvedPath rp;
+    int32_t ci = -1;
+    if (pat->path_seg_count == 2u &&
+        (mb_str_eq_cstr(pat->path_segs[1], "MIN") || mb_str_eq_cstr(pat->path_segs[1], "MAX"))) {
+        MbPrimKind pk = resolve_prim_from_str(pat->path_segs[0]);
+        if (mb_prim_is_int(pk)) {
+            MbType owner = { .kind = MB_TY_PRIM, .prim = pk };
+            bool is_max = mb_str_eq_cstr(pat->path_segs[1], "MAX");
+            MbIntegerDomain domain = integer_domain(r, pk);
+            MbU128 magnitude = is_max ? integer_pattern_max(domain) : domain.zero;
+            if (!unify_inferred_ints(r, ty, &owner, pat->span)) { return false; }
+            if (ty->prim != pk) {
+                r_error(r, pat->span, "constant pattern does not match the scrutinee type");
+                return false;
+            }
+            pat->kind = MB_PAT_INT;
+            pat->is_neg = !is_max && mb_prim_is_signed(pk);
+            pat->int_val = magnitude.lo;
+            pat->int_val_hi = magnitude.hi;
+            return true;
+        }
+    }
+    if (pat->path_seg_count == 1u) {
+        ci = resolve_const_ident(r, r->cur_mod_id, pat->path_segs[0]);
+    } else if (resolve_mod_path(r, r->cur_mod_id, pat->path_segs, pat->path_seg_count, &rp)) {
+        MbStr name = rp.has_tail ? member_name(r->arena, rp.item_name, rp.tail_name) : rp.item_name;
+        ci = find_const_in(r, rp.mod_id, name);
+        if (ci < 0 && rp.has_tail) { ci = find_const_in(r, 0, name); }
+    }
+    if (ci < 0) {
+        r_error(r, pat->span, "unknown integer constant in pattern");
+        return false;
+    }
+    return resolve_pattern_const(r, pat, ty, ci);
 }
 
 static bool resolve_drop_with(MbResolver *r, MbType *ty, MbSpan span, MbDropWith **out);
@@ -9473,24 +9510,11 @@ static bool resolve_pat_rec(
             return true;
 
         case MB_PAT_IDENT: {
-            if (!pat->is_mut && !pat->is_ref && ty != NULL && ty->kind == MB_TY_PRIM) {
+            if (!pat->is_mut && !pat->is_ref) {
+                MbType *dt = ty;
                 int32_t ci = resolve_const_ident(r, r->cur_mod_id, pat->name);
-                if (ci >= 0) {
-                    const MbItem *cit = get_const(r, (size_t)ci)->item;
-                    if (cit->has_resolved_const_int) {
-                        if (ty->prim == MB_PRIM_CHAR) {
-                            pat->kind = MB_PAT_CHAR;
-                            pat->char_val = (uint32_t)cit->resolved_const_u64;
-                            return true;
-                        }
-                        if (mb_prim_is_int(ty->prim)) {
-                            pat->kind = MB_PAT_INT;
-                            pat->int_val = cit->resolved_const_u64;
-                            pat->is_neg = false;
-                            return true;
-                        }
-                    }
-                }
+                while (dt->kind == MB_TY_REF && dt->inner != NULL) { dt = dt->inner; }
+                if (ci >= 0) { return resolve_pattern_const(r, pat, dt, ci); }
             }
             MbType *bind_ty = pat->is_ref ? make_ref_ty(r, ty, pat->is_ref_mut, pat->span) : ty;
             pat->resolved_ident_ty = bind_ty;
@@ -9530,7 +9554,7 @@ static bool resolve_pat_rec(
                 r_error(r, pat->span, "integer pattern does not match scrutinee type");
                 return false;
             }
-            return true;
+            return check_integer_bound(r, dt->prim, pat->int_val_hi, pat->int_val, pat->is_neg, pat->span);
         }
 
         case MB_PAT_CHAR: {
@@ -9555,17 +9579,43 @@ static bool resolve_pat_rec(
             } else if (dt->kind != MB_TY_PRIM || !mb_prim_is_int(dt->prim)) {
                 r_error(r, pat->span, "integer range pattern requires integer scrutinee");
                 return false;
-            } else if (pat->range_end_path && pat->path_seg_count == 2u &&
-                       mb_str_eq_cstr(pat->path_segs[1], "MAX") &&
-                       resolve_prim_from_str(pat->path_segs[0]) == dt->prim &&
-                       (pat->range_inclusive || unsigned_pattern_max(dt->prim) != 0u)) {
-                /* An inclusive maximum imposes no upper bound. Preserve that
-                 * fact through emission even when MAX cannot fit in u64. */
-                if (pat->range_inclusive) { pat->range_no_end = true; }
-                else { pat->range_end_val = unsigned_pattern_max(dt->prim); }
-                pat->range_end_path = false;
-                pat->path_seg_count = 0u;
-                pat->path_segs = NULL;
+            } else {
+                if (pat->path_seg_count != 0u) {
+                    MbPat bound = { .span = pat->span, .path_segs = pat->path_segs,
+                                    .path_seg_count = pat->path_seg_count };
+                    if (!resolve_integer_pattern_path(r, &bound, dt)) { return false; }
+                    if (pat->range_end_path) {
+                        pat->range_end_val_hi = bound.int_val_hi;
+                        pat->range_end_val = bound.int_val;
+                        pat->range_end_neg = bound.is_neg;
+                    } else {
+                        pat->int_val_hi = bound.int_val_hi;
+                        pat->int_val = bound.int_val;
+                        pat->is_neg = bound.is_neg;
+                    }
+                    pat->range_end_path = false;
+                    pat->path_seg_count = 0u;
+                    pat->path_segs = NULL;
+                }
+                if ((!pat->range_no_start && !check_integer_bound(r, dt->prim, pat->int_val_hi,
+                                                                   pat->int_val, pat->is_neg, pat->span)) ||
+                    (!pat->range_no_end && !check_integer_bound(r, dt->prim, pat->range_end_val_hi,
+                                                                pat->range_end_val, pat->range_end_neg, pat->span))) {
+                    return false;
+                }
+                /* Once the domain is fixed, omit tautological comparisons at its limits. */
+                if (pending_int(r, dt) == NULL) {
+                    MbIntegerDomain domain = integer_domain(r, dt->prim);
+                    if (pat->is_neg == mb_prim_is_signed(dt->prim) &&
+                        mb_u128_cmp(mb_u128_make(pat->int_val_hi, pat->int_val), domain.zero) == 0) {
+                        pat->range_no_start = true;
+                    }
+                    if (pat->range_inclusive && !pat->range_end_neg &&
+                        mb_u128_cmp(mb_u128_make(pat->range_end_val_hi, pat->range_end_val),
+                                    integer_pattern_max(domain)) == 0) {
+                        pat->range_no_end = true;
+                    }
+                }
             }
             return true;
         }
@@ -9734,70 +9784,9 @@ static bool resolve_pat_rec(
                 return true;
             }
 
-            /* Primitive integer MIN/MAX constants in match patterns (e.g. `u64::MAX => ...`) */
             if (deref_ty != NULL && deref_ty->kind == MB_TY_PRIM && mb_prim_is_int(deref_ty->prim) &&
-                pat->path_seg_count == 2u &&
-                (mb_str_eq_cstr(pat->path_segs[1], "MIN") || mb_str_eq_cstr(pat->path_segs[1], "MAX"))) {
-                MbPrimKind pk = deref_ty->prim;
-                bool is_max = mb_str_eq_cstr(pat->path_segs[1], "MAX");
-                pat->kind = MB_PAT_INT;
-                if (mb_prim_is_unsigned(pk)) {
-                    if (!is_max) { pat->int_val = 0u; }
-                    else if (pk == MB_PRIM_U8) { pat->int_val = UINT8_MAX; }
-                    else if (pk == MB_PRIM_U16) { pat->int_val = UINT16_MAX; }
-                    else if (pk == MB_PRIM_U32) { pat->int_val = UINT32_MAX; }
-                    else { pat->int_val = UINT64_MAX; }
-                    pat->is_neg = false;
-                } else {
-                    if (pk == MB_PRIM_I8) { pat->is_neg = !is_max; pat->int_val = is_max ? (uint64_t)INT8_MAX : (uint64_t)128u; }
-                    else if (pk == MB_PRIM_I16) { pat->is_neg = !is_max; pat->int_val = is_max ? (uint64_t)INT16_MAX : (uint64_t)32768u; }
-                    else if (pk == MB_PRIM_I32) { pat->is_neg = !is_max; pat->int_val = is_max ? (uint64_t)INT32_MAX : (uint64_t)2147483648u; }
-                    else { pat->is_neg = !is_max; pat->int_val = is_max ? (uint64_t)INT64_MAX : (UINT64_C(1) << 63); }
-                }
-                if (out_irrefutable != NULL) { *out_irrefutable = false; }
-                return true;
-            }
-
-            /* Module-scoped const path in match patterns (e.g. `kind::ENTER => ...`) */
-            if (deref_ty != NULL && deref_ty->kind == MB_TY_PRIM && mb_prim_is_int(deref_ty->prim) &&
-                pat->path_seg_count >= 2u) {
-                MbResolvedPath rp;
-                if (resolve_mod_path(r, r->cur_mod_id, pat->path_segs, pat->path_seg_count, &rp)) {
-                    int32_t ci = -1;
-                    if (!rp.has_tail) {
-                        ci = find_const_in(r, rp.mod_id, rp.item_name);
-                    } else {
-                        MbStrBuf csb;
-                        MbStr comb;
-                        mb_strbuf_init(&csb);
-                        mb_strbuf_push_str(&csb, rp.item_name);
-                        mb_strbuf_push_cstr(&csb, "__");
-                        mb_strbuf_push_str(&csb, rp.tail_name);
-                        comb = mb_arena_copy_str(r->arena, mb_strbuf_as_str(&csb));
-                        mb_strbuf_free(&csb);
-                        ci = find_const_in(r, rp.mod_id, comb);
-                        if (ci < 0) { ci = find_const_in(r, 0, comb); }
-                    }
-                    if (ci >= 0) {
-                        MbSymItem *cs = get_const(r, (size_t)ci);
-                        uint64_t cv = 0u;
-                        bool got = cs->item->has_resolved_const_int;
-                        if (got) {
-                            cv = cs->item->resolved_const_u64;
-                        } else if (cs->item->const_val != NULL && eval_const_u64(r, cs->item->const_val, cs->mod_id, &cv)) {
-                            cs->item->has_resolved_const_int = true;
-                            cs->item->resolved_const_u64 = cv;
-                            got = true;
-                        }
-                        if (got) {
-                            pat->kind = MB_PAT_INT;
-                            pat->is_neg = false;
-                            pat->int_val = cv;
-                            if (out_irrefutable != NULL) { *out_irrefutable = false; }
-                            return true;
-                        }
-                    }
-                }
+                pat->path_seg_count >= 2u && pat->var_kind == MB_VAR_UNIT) {
+                return resolve_integer_pattern_path(r, pat, deref_ty);
             }
 
             /* Enum variant pattern */
@@ -9997,30 +9986,30 @@ static bool is_untyped_int_array_expr(const MbExpr *e) {
     return true;
 }
 
-static void retype_untyped_int_expr(MbExpr *e, MbType *ty);
+static void retype_untyped_int_expr(MbResolver *r, MbExpr *e, MbType *ty);
 
-static void retype_untyped_int_array_expr(MbExpr *e, MbType *arr_ty) {
+static void retype_untyped_int_array_expr(MbResolver *r, MbExpr *e, MbType *arr_ty) {
     size_t i;
     if (e == NULL || arr_ty == NULL || e->kind != MB_EXPR_ARRAY_LIT || arr_ty->kind != MB_TY_ARRAY) { return; }
     e->resolved_ty = arr_ty;
     if (e->is_array_repeat) {
         if (arr_ty->inner->kind == MB_TY_ARRAY) {
-            retype_untyped_int_array_expr(e->lhs, arr_ty->inner);
+            retype_untyped_int_array_expr(r, e->lhs, arr_ty->inner);
         } else {
-            retype_untyped_int_expr(e->lhs, arr_ty->inner);
+            retype_untyped_int_expr(r, e->lhs, arr_ty->inner);
         }
     } else {
         for (i = 0u; i < e->elem_count; i += 1u) {
             if (arr_ty->inner->kind == MB_TY_ARRAY) {
-                retype_untyped_int_array_expr(e->elems[i], arr_ty->inner);
+                retype_untyped_int_array_expr(r, e->elems[i], arr_ty->inner);
             } else {
-                retype_untyped_int_expr(e->elems[i], arr_ty->inner);
+                retype_untyped_int_expr(r, e->elems[i], arr_ty->inner);
             }
         }
     }
 }
 
-static void retype_untyped_int_expr(MbExpr *e, MbType *ty) {
+static void retype_untyped_int_expr(MbResolver *r, MbExpr *e, MbType *ty) {
     size_t i;
     if (e == NULL || mb_type_is_never(e->resolved_ty)) { return; }
     if (e->kind == MB_EXPR_RETURN || e->kind == MB_EXPR_BREAK || e->kind == MB_EXPR_CONTINUE) {
@@ -10028,25 +10017,27 @@ static void retype_untyped_int_expr(MbExpr *e, MbType *ty) {
         return;
     }
     if (e->kind == MB_EXPR_INT && e->int_suffix == MB_PRIM_NONE) {
+        if (ty != NULL && ty->kind == MB_TY_PRIM && mb_prim_is_int(ty->prim) &&
+            e->int_val_hi != 0u && !check_integer_bound(r, ty->prim, e->int_val_hi, e->int_val, false, e->span)) { return; }
         e->resolved_ty = ty;
         return;
     }
     if (e->kind == MB_EXPR_MATCH) {
         e->resolved_ty = ty;
         for (i = 0u; i < e->arm_count; i += 1u) {
-            retype_untyped_int_expr(e->arms[i].body, ty);
+            retype_untyped_int_expr(r, e->arms[i].body, ty);
         }
         return;
     }
     if (e->kind == MB_EXPR_IF) {
         e->resolved_ty = ty;
-        retype_untyped_int_expr(e->then_branch, ty);
-        retype_untyped_int_expr(e->else_branch, ty);
+        retype_untyped_int_expr(r, e->then_branch, ty);
+        retype_untyped_int_expr(r, e->else_branch, ty);
         return;
     }
     if (e->kind == MB_EXPR_BLOCK && e->tail != NULL) {
         e->resolved_ty = ty;
-        retype_untyped_int_expr(e->tail, ty);
+        retype_untyped_int_expr(r, e->tail, ty);
     }
 }
 
@@ -10165,7 +10156,7 @@ static void match_retype(MbResolver *r, MbExpr *expr, MbType *ty) {
         expr->resolved_ty = ty;
         expr->resolved_struct_idx = ty->resolved_sym_idx;
     } else if (is_untyped_int_expr(expr)) {
-        retype_untyped_int_expr(expr, ty);
+        retype_untyped_int_expr(r, expr, ty);
     }
 }
 
@@ -10232,22 +10223,6 @@ typedef struct MbIntegerInterval {
     MbU128 hi;
 } MbIntegerInterval;
 
-typedef struct MbIntegerDomain {
-    MbU128 zero;
-    MbU128 max;
-    bool wide;
-} MbIntegerDomain;
-
-/* An unsigned offset from the domain minimum orders both signed and unsigned
- * endpoints and lets adjacent intervals merge without signed overflow. */
-static bool integer_pattern_offset(MbIntegerDomain domain, uint64_t magnitude,
-                                   bool negative, MbU128 *out) {
-    MbU128 value = mb_u128_from_u64(magnitude);
-    bool valid = negative ? mb_u128_checked_sub(domain.zero, value, out)
-                          : mb_u128_checked_add(domain.zero, value, out);
-    return valid && mb_u128_cmp(*out, domain.max) <= 0;
-}
-
 static bool collect_integer_intervals(MbRVec *intervals, const MbPat *pat,
                                       MbIntegerDomain domain) {
     MbIntegerInterval range = { {0u, 0u}, domain.max };
@@ -10264,20 +10239,15 @@ static bool collect_integer_intervals(MbRVec *intervals, const MbPat *pat,
     if (pat->kind == MB_PAT_RANGE) {
         if (pat->path_seg_count != 0u) { return true; }
         if (!pat->range_no_start &&
-            !integer_pattern_offset(domain, pat->int_val, pat->is_neg, &range.lo)) { return true; }
+            !integer_pattern_offset(domain, pat->int_val_hi, pat->int_val, pat->is_neg, &range.lo)) { return true; }
         if (!pat->range_no_end &&
-            (!integer_pattern_offset(domain, pat->range_end_val, pat->range_end_neg, &range.hi) ||
+            (!integer_pattern_offset(domain, pat->range_end_val_hi, pat->range_end_val, pat->range_end_neg, &range.hi) ||
              (!pat->range_inclusive &&
               !mb_u128_checked_sub(range.hi, mb_u128_from_u64(1u), &range.hi)))) { return true; }
     } else if (pat->kind == MB_PAT_INT || pat->kind == MB_PAT_CHAR) {
-        if (domain.wide && pat->kind == MB_PAT_INT && pat->path_seg_count == 2u &&
-            mb_str_eq_cstr(pat->path_segs[1], "MAX")) {
-            range.lo = domain.max;
-        } else if (!(domain.wide && pat->kind == MB_PAT_INT && pat->path_seg_count == 2u &&
-                     mb_str_eq_cstr(pat->path_segs[1], "MIN")) &&
-                   !integer_pattern_offset(domain,
-                       pat->kind == MB_PAT_CHAR ? pat->char_val : pat->int_val,
-                       pat->is_neg, &range.lo)) { return true; }
+        if (!integer_pattern_offset(domain, pat->int_val_hi,
+                                    pat->kind == MB_PAT_CHAR ? pat->char_val : pat->int_val,
+                                    pat->is_neg, &range.lo)) { return true; }
         range.hi = range.lo;
     } else {
         return true;
@@ -10289,27 +10259,6 @@ static int compare_integer_intervals(const void *lhs, const void *rhs) {
     const MbIntegerInterval *a = (const MbIntegerInterval *)lhs;
     const MbIntegerInterval *b = (const MbIntegerInterval *)rhs;
     return mb_u128_cmp(a->lo, b->lo);
-}
-
-static MbIntegerDomain integer_domain(MbResolver *r, MbPrimKind prim) {
-    static const unsigned widths[] = {
-        [MB_PRIM_U8] = 8u, [MB_PRIM_I8] = 8u,
-        [MB_PRIM_U16] = 16u, [MB_PRIM_I16] = 16u,
-        [MB_PRIM_U32] = 32u, [MB_PRIM_I32] = 32u,
-        [MB_PRIM_U64] = 64u, [MB_PRIM_I64] = 64u,
-        [MB_PRIM_U128] = 128u, [MB_PRIM_I128] = 128u
-    };
-    unsigned bits = (prim == MB_PRIM_USIZE || prim == MB_PRIM_ISIZE)
-        ? (unsigned)r->const_env.ptr_size * 8u : widths[prim];
-    MbIntegerDomain domain = { {0u, 0u}, {UINT64_MAX, UINT64_MAX}, bits == 128u };
-    if (bits <= 64u) {
-        domain.max = mb_u128_from_u64(bits == 64u ? UINT64_MAX : (UINT64_C(1) << bits) - 1u);
-    }
-    if (!mb_prim_is_unsigned(prim)) {
-        domain.zero = bits == 128u ? mb_u128_make(UINT64_C(1) << 63u, 0u)
-                                   : mb_u128_from_u64(UINT64_C(1) << (bits - 1u));
-    }
-    return domain;
 }
 
 static bool intervals_cover_domain(MbRVec intervals, MbIntegerDomain domain) {
@@ -11229,7 +11178,7 @@ static MbType *resolve_match(MbResolver *r, MbExpr *e, MbType *expected) {
                 }
                 if (all_untyped) {
                     for (k = 0u; k < i; k += 1u) {
-                        retype_untyped_int_expr(e->arms[k].body, arm_ty);
+                        retype_untyped_int_expr(r, e->arms[k].body, arm_ty);
                     }
                     result_ty = arm_ty;
                 } else {
@@ -12038,11 +11987,9 @@ static int32_t find_or_instantiate_assoc_const(
     cname = mb_arena_copy_str(r->arena, mb_strbuf_as_str(&csb));
     mb_strbuf_free(&csb);
 
-    for (i = 0u; i < r->consts.len; i += 1u) {
-        MbSymItem *csi = get_const(r, i);
-        if (mb_str_eq(csi->c_name, cname) || mb_str_eq(csi->item->name, cname)) {
-            return (int32_t)i;
-        }
+    {
+        int32_t existing = find_global_const(r, cname, true);
+        if (existing >= 0 || r->had_error) { return existing; }
     }
 
     for (i = 0u; i < impl_count; i += 1u) {
@@ -14826,6 +14773,7 @@ static void lookahead_bind_pattern(MbResolver *r, const MbPat *pat, MbType *type
     MbType *base = deref_base(type);
     if (pat == NULL) { return; }
     if (pat->kind == MB_PAT_IDENT) {
+        if (!pat->is_mut && !pat->is_ref && resolve_const_ident(r, r->cur_mod_id, pat->name) >= 0) { return; }
         lookahead_local(r, pat->name, type);
     } else if (pat->kind == MB_PAT_REF && type != NULL && type->kind == MB_TY_REF) {
         lookahead_bind_pattern(r, pat->inner, type->inner);
@@ -17524,9 +17472,12 @@ static MbType *resolve_block_expr(MbResolver *r, MbExpr *block, MbType *expected
         if (local->kind != MB_ITEM_CONST || local->const_ty == NULL || local->const_val == NULL) { continue; }
         if (!resolve_type(r, local->const_ty, r->cur_mod_id, r->cur_self_ty) ||
             resolve_expr(r, local->const_val, local->const_ty) == NULL) { goto done; }
-        if (eval_const_u64(r, local->const_val, r->cur_mod_id, &cv)) {
+        if (local->const_ty->kind == MB_TY_PRIM && local->const_ty->prim != MB_PRIM_I128 &&
+            mb_prim_is_signed(local->const_ty->prim)
+                ? eval_signed_const_bits(r, local->const_val, r->cur_mod_id, &cv)
+                : eval_const_u64(r, local->const_val, r->cur_mod_id, &cv)) {
             local->resolved_const_u64 = cv;
-            local->resolved_const_i64 = (int64_t)cv;
+            local->resolved_const_i64 = mb_i64_from_bits(cv);
             local->has_resolved_const_int = true;
         }
     }
@@ -17676,6 +17627,42 @@ static bool resolve_temporary_drop(MbResolver *r, MbExpr *expr, MbDropWith **out
     if ((base->kind == MB_EXPR_IDENT && base->resolved_const_item_idx < 0) ||
         (base->kind == MB_EXPR_UNARY && base->un_op == MB_UN_DEREF)) { return true; }
     return resolve_drop_with(r, expr->resolved_ty, expr->span, out);
+}
+
+typedef enum {
+    ATOMIC_LOAD_ORDER, ATOMIC_STORE_ORDER, ATOMIC_RMW_ORDER, ATOMIC_FAILURE_ORDER
+} AtomicOrderUse;
+
+static bool resolve_atomic_order(MbResolver *r, MbExpr *arg, AtomicOrderUse use) {
+    MbType *ty = resolve_expr(r, arg, NULL);
+    MbStr name;
+    if (ty == NULL) { return false; }
+    if (ty->kind != MB_TY_NAMED || !mb_str_eq_cstr(ty->name, "MbOrdering")) {
+        r_error(r, arg->span, "atomic operation requires an Ordering argument");
+        return false;
+    }
+    /* The prelude shares MbOrdering with cmp. Dynamic values are checked by
+     * the runtime before access, including in single-threaded builds. */
+    if (arg->kind != MB_EXPR_IDENT) { return true; }
+    name = arg->resolved_ident_c_name;
+    if (mb_str_eq_cstr(name, "MB_ORD_LESS") || mb_str_eq_cstr(name, "MB_ORD_EQUAL") ||
+        mb_str_eq_cstr(name, "MB_ORD_GREATER")) {
+        r_error(r, arg->span, "comparison ordering is invalid for atomic operations");
+        return false;
+    }
+    if ((use == ATOMIC_LOAD_ORDER || use == ATOMIC_FAILURE_ORDER) &&
+        (mb_str_eq_cstr(name, "MB_ORD_RELEASE") || mb_str_eq_cstr(name, "MB_ORD_ACQREL"))) {
+        r_error(r, arg->span, use == ATOMIC_LOAD_ORDER
+            ? "invalid atomic load ordering: Release and AcqRel are not allowed"
+            : "invalid compare_exchange failure ordering: Release and AcqRel are not allowed");
+        return false;
+    }
+    if (use == ATOMIC_STORE_ORDER &&
+        (mb_str_eq_cstr(name, "MB_ORD_ACQUIRE") || mb_str_eq_cstr(name, "MB_ORD_ACQREL"))) {
+        r_error(r, arg->span, "invalid atomic store ordering: Acquire and AcqRel are not allowed");
+        return false;
+    }
+    return true;
 }
 
 static MbType *resolve_expr(MbResolver *r, MbExpr *e, MbType *expected) {
@@ -18036,7 +18023,7 @@ static MbType *resolve_format_args_expr(MbResolver *r, MbExpr *e) {
     size_t count;
     size_t i;
     if (e->arg_count < 2u || e->args[0]->kind != MB_EXPR_INT ||
-        e->args[0]->int_val > (uint64_t)(e->arg_count - 2u)) {
+        e->args[0]->int_val_hi != 0u || e->args[0]->int_val > (uint64_t)(e->arg_count - 2u)) {
         r_error(r, e->span, "malformed format_args! expansion");
         return NULL;
     }
@@ -18048,7 +18035,7 @@ static MbType *resolve_format_args_expr(MbResolver *r, MbExpr *e) {
         MbExpr *part = e->args[i];
         if (((i - count) % 2u != 0u && part->kind != MB_EXPR_STR) ||
             ((i - count) % 2u == 0u &&
-             (part->kind != MB_EXPR_INT || mb_fmt_arg_index(part->int_val) >= count ||
+             (part->kind != MB_EXPR_INT || part->int_val_hi != 0u || mb_fmt_arg_index(part->int_val) >= count ||
               mb_fmt_kind(part->int_val) >= MB_FMT_KIND_COUNT))) {
             r_error(r, e->span, "malformed format_args! piece");
             return NULL;
@@ -19685,6 +19672,28 @@ static MbType *instantiate_bounded_range(MbResolver *r, MbExpr *e, MbType *item)
     return e->resolved_ty;
 }
 
+static MbType *resolve_integer_literal(MbResolver *r, MbExpr *e, MbType *expected, bool negative) {
+    if (e->int_suffix != MB_PRIM_NONE) {
+        e->resolved_ty = make_prim_ty(r, e->int_suffix, e->span);
+    } else if (expected != NULL && expected->kind == MB_TY_PRIM && mb_prim_is_int(expected->prim) &&
+               (e->int_val_hi == 0u || pending_int(r, expected) == NULL)) {
+        e->resolved_ty = expected;
+    } else if (e->int_val_hi != 0u && (negative || (e->int_val_hi >> 63u) != 0u)) {
+        e->resolved_ty = make_prim_ty(r, negative ? MB_PRIM_I128 : MB_PRIM_U128, e->span);
+    } else if (e->int_val_hi != 0u) {
+        e->resolved_ty = make_inferred_int(r, e->span);
+        if (e->resolved_ty == NULL) { return NULL; }
+        pending_int(r, e->resolved_ty)->wide_only = true;
+        e->resolved_ty->prim = MB_PRIM_U128;
+    } else {
+        return e->resolved_ty = make_inferred_int(r, e->span);
+    }
+    if (e->int_val_hi != 0u && !check_integer_bound(r, e->resolved_ty->prim, e->int_val_hi, e->int_val, negative, e->span)) {
+        return NULL;
+    }
+    return e->resolved_ty;
+}
+
 static MbType *resolve_expr_inner(MbResolver *r, MbExpr *e, MbType *expected) {
     if (e == NULL) {
         return NULL;
@@ -19743,16 +19752,8 @@ static MbType *resolve_expr_inner(MbResolver *r, MbExpr *e, MbType *expected) {
             return e->resolved_ty;
         }
 
-        case MB_EXPR_INT: {
-            if (e->int_suffix != MB_PRIM_NONE) {
-                e->resolved_ty = make_prim_ty(r, e->int_suffix, e->span);
-            } else if (expected != NULL && expected->kind == MB_TY_PRIM && mb_prim_is_int(expected->prim)) {
-                e->resolved_ty = expected;
-            } else {
-                e->resolved_ty = make_inferred_int(r, e->span);
-            }
-            return e->resolved_ty;
-        }
+        case MB_EXPR_INT:
+            return resolve_integer_literal(r, e, expected, false);
 
         case MB_EXPR_IDENT: {
             MbLocal *loc = find_local_mut(r, e->name);
@@ -19791,7 +19792,7 @@ static MbType *resolve_expr_inner(MbResolver *r, MbExpr *e, MbType *expected) {
                         ini->resolved_struct_idx = expected->resolved_sym_idx;
                         ini->resolved_array_len = sn;
                         if (ini->rt_method == MB_RT_SIMD_SPLAT && ini->arg_count == 1u) {
-                            retype_untyped_int_expr(ini->args[0], sel);
+                            retype_untyped_int_expr(r, ini->args[0], sel);
                         } else if (ini->rt_method == MB_RT_SIMD_FROM_ARRAY && ini->arg_count == 1u &&
                                    ini->args[0]->rt_method == MB_RT_ARRAY_FROM_FN) {
                             ini->args[0]->resolved_array_len = sn;
@@ -19812,12 +19813,14 @@ static MbType *resolve_expr_inner(MbResolver *r, MbExpr *e, MbType *expected) {
                         MbType *new_arr = make_array_ty(r, want_el, loc->ty->array_len, loc->ty->span);
                         loc->ty = new_arr;
                         loc->untyped_int_let->resolved_ty = new_arr;
-                        retype_untyped_int_array_expr(loc->untyped_int_let->init, new_arr);
+                        retype_untyped_int_array_expr(r, loc->untyped_int_let->init, new_arr);
                         loc->untyped_int_let = NULL;
                     }
                 }
                 if (expected != NULL && enum_infer(r, loc->ty) != NULL) {
+                    size_t index = (size_t)(loc - (MbLocal *)r->locals.data);
                     if (!join_inferred_enum(r, expected, loc->ty, e->span)) { return NULL; }
+                    loc = &((MbLocal *)r->locals.data)[index];
                 }
                 e->resolved_ident_c_name = loc->c_name;
                 e->resolved_ty = loc->ty;
@@ -19953,25 +19956,14 @@ static MbType *resolve_expr_inner(MbResolver *r, MbExpr *e, MbType *expected) {
                     }
                 }
                 ci = find_const_in(r, 0, e->name);
+                if (ci < 0) { ci = find_global_const(r, e->name, false); }
+                if (r->had_error) { return NULL; }
                 if (ci >= 0) {
                     MbSymItem *csi = get_const(r, (size_t)ci);
                     e->resolved_ident_c_name = csi->c_name;
                     e->resolved_const_item_idx = ci;
                     e->resolved_ty = csi->item->const_ty;
                     return e->resolved_ty;
-                }
-                /* Match pre-resolved c_name (e.g. `blaze_zstd__ZstdLimits__USUAL`) */
-                {
-                    size_t cci;
-                    for (cci = 0u; cci < r->consts.len; cci += 1u) {
-                        MbSymItem *csi = get_const(r, cci);
-                        if (mb_str_eq(csi->c_name, e->name)) {
-                            e->resolved_ident_c_name = csi->c_name;
-                            e->resolved_const_item_idx = (int32_t)cci;
-                            e->resolved_ty = csi->item->const_ty;
-                            return e->resolved_ty;
-                        }
-                    }
                 }
                 si = find_static_in(r, 0, e->name);
                 if (si >= 0) {
@@ -20613,16 +20605,8 @@ static MbType *resolve_expr_inner(MbResolver *r, MbExpr *e, MbType *expected) {
                 mb_strbuf_free(&csb);
                 ci = find_const_in(r, rp.mod_id, cname);
                 if (ci < 0) { ci = find_const_in(r, 0, cname); }
-                if (ci < 0) {
-                    size_t cci;
-                    for (cci = 0u; cci < r->consts.len; cci += 1u) {
-                        MbSymItem *csi = get_const(r, cci);
-                        if (mb_str_eq(csi->c_name, cname) || mb_str_eq(csi->item->name, cname)) {
-                            ci = (int32_t)cci;
-                            break;
-                        }
-                    }
-                }
+                if (ci < 0) { ci = find_global_const(r, cname, true); }
+                if (r->had_error) { return NULL; }
                 if (ci < 0 && assoc_target != NULL) {
                     ci = find_or_instantiate_assoc_const(r, assoc_target, rp.tail_name, e->span, const_qual);
                     if (r->had_error) { return NULL; }
@@ -21318,7 +21302,7 @@ static MbType *resolve_expr_inner(MbResolver *r, MbExpr *e, MbType *expected) {
 
         case MB_EXPR_CLOSURE: {
             MbRVec cap_names_vec;
-            MbStr *param_names = NULL;
+            MbRVec bound_names;
             int32_t cid;
             MbStrBuf cname_sb;
             MbStr cname;
@@ -21332,22 +21316,21 @@ static MbType *resolve_expr_inner(MbResolver *r, MbExpr *e, MbType *expected) {
             }
             cid = (int32_t)r->closures.len;
 
-            rvec_init(&cap_names_vec, sizeof(MbStr));
-            size_t bound_count = e->closure_param_count + e->closure_using_count;
-            if (bound_count > 0u) {
-                param_names = (MbStr *)mb_arena_alloc_array(r->arena, bound_count, sizeof(MbStr), 8u);
-                for (i = 0u; i < e->closure_param_count; i += 1u) {
-                    param_names[i] = e->closure_params[i].name;
-                    if (e->closure_params[i].ty == NULL ||
-                        type_contains_infer(e->closure_params[i].ty)) {
-                        all_params_typed = false;
-                    }
+            for (i = 0u; i < e->closure_param_count; i += 1u) {
+                if (e->closure_params[i].ty == NULL || type_contains_infer(e->closure_params[i].ty)) {
+                    all_params_typed = false;
+                    break;
                 }
             }
-            for (i = 0u; i < e->closure_using_count; i += 1u) {
-                param_names[e->closure_param_count + i] = e->closure_usings[i].name;
+            rvec_init(&cap_names_vec, sizeof(MbStr));
+            rvec_init(&bound_names, sizeof(MbStr));
+            if (!collect_captures_expr(r, e, &bound_names, &cap_names_vec)) {
+                rvec_free(&bound_names);
+                rvec_free(&cap_names_vec);
+                r_error(r, e->span, "out of memory collecting closure captures");
+                return NULL;
             }
-            collect_captures_expr(r, e->lhs, param_names, bound_count, &cap_names_vec);
+            rvec_free(&bound_names);
 
             mb_strbuf_init(&cname_sb);
             mb_strbuf_push_cstr(&cname_sb, "MbClosure_");
@@ -21520,7 +21503,10 @@ static MbType *resolve_expr_inner(MbResolver *r, MbExpr *e, MbType *expected) {
 
         case MB_EXPR_UNARY: {
             if (e->un_op == MB_UN_NEG) {
-                MbType *ot = resolve_expr(r, e->lhs, expected);
+                /* The magnitude of i128::MIN is valid only beneath unary minus. */
+                MbType *ot = e->lhs != NULL && e->lhs->kind == MB_EXPR_INT && e->lhs->int_val_hi != 0u
+                    ? resolve_integer_literal(r, e->lhs, expected, true)
+                    : resolve_expr(r, e->lhs, expected);
                 if (ot == NULL) { return NULL; }
                 if (ot->kind != MB_TY_PRIM || (!mb_prim_is_signed(ot->prim) && !mb_prim_is_float(ot->prim))) {
                     r_error(r, e->span, "unary '-' requires a signed integer or float operand");
@@ -21889,13 +21875,17 @@ static MbType *resolve_expr_inner(MbResolver *r, MbExpr *e, MbType *expected) {
                     e->lhs->rhs != NULL && e->lhs->rhs->kind != MB_EXPR_RANGE) {
                     MbLocal *ml = find_local_mut(r, e->lhs->lhs->name);
                     if (ml != NULL && ml->untyped_int_let != NULL && ml->ty != NULL && ml->ty->kind == MB_TY_ARRAY) {
+                        size_t index = (size_t)(ml - (MbLocal *)r->locals.data);
                         rt = resolve_expr(r, e->rhs, NULL);
                         if (rt == NULL) { return NULL; }
-                        if (!is_untyped_int_expr(e->rhs)) {
+                        /* The RHS can grow locals and finish inferring this binding. */
+                        ml = &((MbLocal *)r->locals.data)[index];
+                        if (ml->untyped_int_let != NULL && ml->ty != NULL &&
+                            ml->ty->kind == MB_TY_ARRAY && !is_untyped_int_expr(e->rhs)) {
                             MbType *new_arr = make_array_ty(r, rt, ml->ty->array_len, ml->ty->span);
                             ml->ty = new_arr;
                             ml->untyped_int_let->resolved_ty = new_arr;
-                            retype_untyped_int_array_expr(ml->untyped_int_let->init, new_arr);
+                            retype_untyped_int_array_expr(r, ml->untyped_int_let->init, new_arr);
                             ml->untyped_int_let = NULL;
                         }
                         lt = resolve_expr(r, e->lhs, NULL);
@@ -22127,7 +22117,16 @@ static MbType *resolve_expr_inner(MbResolver *r, MbExpr *e, MbType *expected) {
                                       : ((lt->kind == MB_TY_REF && lt->inner != NULL &&
                                           lt->inner->kind == MB_TY_PRIM) ? lt->inner : lt));
                 if (lt == NULL || rt == NULL) { return NULL; }
-                if (is_simd_struct_ty(r, lt, NULL, NULL) && mb_type_eq(lt, rt)) {
+                MbType *lane = NULL;
+                if (is_simd_struct_ty(r, lt, &lane, NULL) && mb_type_eq(lt, rt)) {
+                    if (lane->kind != MB_TY_PRIM || (!mb_prim_is_int(lane->prim) && !mb_prim_is_float(lane->prim))) {
+                        r_error(r, e->span, "SIMD binary operators require numeric lanes");
+                        return NULL;
+                    }
+                    if (e->bin_op >= MB_BIN_BIT_AND && e->bin_op <= MB_BIN_SHR && !mb_prim_is_int(lane->prim)) {
+                        r_error(r, e->span, "SIMD bitwise operators and shifts require integer lanes");
+                        return NULL;
+                    }
                     e->resolved_ty = lt;
                     return lt;
                 }
@@ -22376,12 +22375,8 @@ static MbType *resolve_expr_inner(MbResolver *r, MbExpr *e, MbType *expected) {
                 /* Rust 2024 prelude `size_of::<T>()` / `align_of::<T>()` bare calls */
                 if ((mb_str_eq_cstr(e->callee->name, "size_of") || mb_str_eq_cstr(e->callee->name, "align_of")) &&
                     e->arg_count == 0u && e->callee->type_arg_count == 1u) {
-                    MbType *targ = mb_clone_type_subst(r->arena, e->callee->type_args[0], NULL);
-                    if (!resolve_type(r, targ, r->cur_mod_id, r->cur_self_ty)) { return NULL; }
-                    e->rt_method = mb_str_eq_cstr(e->callee->name, "size_of") ? MB_RT_MEM_SIZE_OF : MB_RT_MEM_ALIGN_OF;
-                    e->rt_extra_ty = targ;
-                    e->resolved_ty = make_prim_ty(r, MB_PRIM_USIZE, e->span);
-                    return e->resolved_ty;
+                    return resolve_layout_call(r, e, mb_str_eq_cstr(e->callee->name, "size_of")
+                        ? MB_RT_MEM_SIZE_OF : MB_RT_MEM_ALIGN_OF);
                 }
                 if ((mb_str_eq_cstr(e->callee->name, "size_of_val") || mb_str_eq_cstr(e->callee->name, "align_of_val")) &&
                     e->arg_count == 1u) {
@@ -22485,13 +22480,8 @@ static MbType *resolve_expr_inner(MbResolver *r, MbExpr *e, MbType *expected) {
                     if (mb_str_eq_cstr(rp.item_name, "__mb_offset_of") &&
                         e->arg_count == 1u && e->callee->type_arg_count == 1u &&
                         e->args[0]->kind == MB_EXPR_STR) {
-                        MbType *targ = mb_clone_type_subst(r->arena, e->callee->type_args[0], NULL);
-                        if (!resolve_type(r, targ, r->cur_mod_id, r->cur_self_ty)) { return NULL; }
-                        e->rt_method = MB_RT_MEM_OFFSET_OF;
-                        e->rt_extra_ty = targ;
                         e->rt_name = e->args[0]->str_val;
-                        e->resolved_ty = make_prim_ty(r, MB_PRIM_USIZE, e->span);
-                        return e->resolved_ty;
+                        return resolve_layout_call(r, e, MB_RT_MEM_OFFSET_OF);
                     }
                     if (mb_str_eq_cstr(rp.item_name, "successors") && e->arg_count == 2u) {
                         MbType *opt_t = resolve_expr(r, e->args[0], NULL);
@@ -22633,12 +22623,8 @@ static MbType *resolve_expr_inner(MbResolver *r, MbExpr *e, MbType *expected) {
                     }
                     if ((mb_str_eq_cstr(rp.item_name, "size_of") || mb_str_eq_cstr(rp.item_name, "align_of")) &&
                         e->arg_count == 0u && e->callee->type_arg_count == 1u) {
-                        MbType *targ = mb_clone_type_subst(r->arena, e->callee->type_args[0], NULL);
-                        if (!resolve_type(r, targ, r->cur_mod_id, r->cur_self_ty)) { return NULL; }
-                        e->rt_method = mb_str_eq_cstr(rp.item_name, "size_of") ? MB_RT_MEM_SIZE_OF : MB_RT_MEM_ALIGN_OF;
-                        e->rt_extra_ty = targ;
-                        e->resolved_ty = make_prim_ty(r, MB_PRIM_USIZE, e->span);
-                        return e->resolved_ty;
+                        return resolve_layout_call(r, e, mb_str_eq_cstr(rp.item_name, "size_of")
+                            ? MB_RT_MEM_SIZE_OF : MB_RT_MEM_ALIGN_OF);
                     }
                     fti = find_fn_tmpl_in(r, rp.mod_id, rp.item_name);
                     if (fti < 0) { fti = find_fn_tmpl_in(r, 0, rp.item_name); }
@@ -23071,12 +23057,8 @@ static MbType *resolve_expr_inner(MbResolver *r, MbExpr *e, MbType *expected) {
                     }
                     if ((mb_str_eq_cstr(rp.tail_name, "size_of") || mb_str_eq_cstr(rp.tail_name, "align_of")) &&
                         e->arg_count == 0u && e->callee->type_arg_count == 1u) {
-                        MbType *targ = mb_clone_type_subst(r->arena, e->callee->type_args[0], NULL);
-                        if (!resolve_type(r, targ, r->cur_mod_id, r->cur_self_ty)) { return NULL; }
-                        e->rt_method = mb_str_eq_cstr(rp.tail_name, "size_of") ? MB_RT_MEM_SIZE_OF : MB_RT_MEM_ALIGN_OF;
-                        e->rt_extra_ty = targ;
-                        e->resolved_ty = make_prim_ty(r, MB_PRIM_USIZE, e->span);
-                        return e->resolved_ty;
+                        return resolve_layout_call(r, e, mb_str_eq_cstr(rp.tail_name, "size_of")
+                            ? MB_RT_MEM_SIZE_OF : MB_RT_MEM_ALIGN_OF);
                     }
                     if (mb_str_eq_cstr(rp.tail_name, "needs_drop") && e->arg_count == 0u &&
                         e->callee->type_arg_count == 1u) {
@@ -25216,6 +25198,7 @@ static MbType *resolve_expr_inner(MbResolver *r, MbExpr *e, MbType *expected) {
                 MbLocal *vl = find_local_mut(r, e->lhs->name);
                 if (vl != NULL && vl->untyped_int_let != NULL && vl->untyped_int_let->init != NULL &&
                     vl->untyped_int_let->init->rt_method == MB_RT_VEC_NEW) {
+                    size_t index = (size_t)(vl - (MbLocal *)r->locals.data);
                     MbType *at = resolve_expr(r, e->args[0], NULL);
                     MbType *el = NULL;
                     if (at == NULL) { return NULL; }
@@ -25226,23 +25209,26 @@ static MbType *resolve_expr_inner(MbResolver *r, MbExpr *e, MbType *expected) {
                     } else if (at->kind == MB_TY_REF && at->inner != NULL && at->inner->kind == MB_TY_ARRAY) {
                         el = at->inner->inner;
                     }
-                    if (el != NULL) {
+                    vl = &((MbLocal *)r->locals.data)[index];
+                    if (el != NULL && vl->untyped_int_let != NULL) {
                         int32_t vsti = find_prelude_struct_tmpl(r, mb_str_from_cstr("Vec"));
                         if (vsti >= 0) {
                             MbStr vname;
                             int32_t vsi = instantiate_struct(r, vsti, &el, 1u, e->span, &vname);
-                            if (vsi >= 0) {
+                            vl = &((MbLocal *)r->locals.data)[index];
+                            if (vsi >= 0 && vl->untyped_int_let != NULL && vl->untyped_int_let->init != NULL) {
                                 MbType *vty = make_named_ty(r, vname, vsi, false, false, e->span);
                                 vl->ty = vty;
                                 vl->untyped_int_let->resolved_ty = vty;
                                 vl->untyped_int_let->init->resolved_ty = vty;
                                 vl->untyped_int_let->init->resolved_struct_idx = vsi;
                                 vl->untyped_int_let = NULL;
-                                e->lhs->resolved_ty = vty;
-                                recv_ty = vty;
                             }
                         }
                     }
+                    /* A nested call may already have selected the element type. */
+                    e->lhs->resolved_ty = vl->ty;
+                    recv_ty = vl->ty;
                 }
             }
 
@@ -28942,7 +28928,7 @@ static MbType *resolve_expr_inner(MbResolver *r, MbExpr *e, MbType *expected) {
                             MbStr tname;
                             int32_t tsi;
                             size_t ti;
-                            e->args[0]->elems[0]->resolved_ty = r->cur_fn->ret_ty;
+                            if (resolve_integer_literal(r, e->args[0]->elems[0], r->cur_fn->ret_ty, false) == NULL) { return NULL; }
                             nels[0] = r->cur_fn->ret_ty;
                             for (ti = 1u; ti < acc_t->type_arg_count; ti += 1u) {
                                 nels[ti] = acc_t->type_args[ti];
@@ -29557,8 +29543,7 @@ static MbType *resolve_expr_inner(MbResolver *r, MbExpr *e, MbType *expected) {
                     MbType *el_t = st->fields[0].ty->inner;
                     size_t lanes = st->fields[0].ty->array_len;
                     if (mb_str_eq_cstr(e->name, "saturating_sub") && e->arg_count == 1u &&
-                        el_t->kind == MB_TY_PRIM && mb_prim_is_int(el_t->prim) &&
-                        el_t->prim != MB_PRIM_U128 && el_t->prim != MB_PRIM_I128) {
+                        el_t->kind == MB_TY_PRIM && mb_prim_is_int(el_t->prim)) {
                         MbType *rhs = resolve_expr(r, e->args[0], base_ty);
                         if (rhs == NULL) { return NULL; }
                         if (!mb_type_eq(base_ty, rhs)) {
@@ -29733,14 +29718,15 @@ static MbType *resolve_expr_inner(MbResolver *r, MbExpr *e, MbType *expected) {
                         e->resolved_ty = vt;
                         return e->resolved_ty;
                     }
-                    if (mb_str_eq_cstr(e->name, "load") && e->arg_count >= 1u) {
-                        if (resolve_expr(r, e->args[0], NULL) == NULL) { return NULL; }
+                    if (mb_str_eq_cstr(e->name, "load") && e->arg_count == 1u) {
+                        if (!resolve_atomic_order(r, e->args[0], ATOMIC_LOAD_ORDER)) { return NULL; }
                         e->rt_method = MB_RT_ATOMIC_LOAD;
                         e->resolved_ty = vt;
                         return e->resolved_ty;
                     }
-                    if (mb_str_eq_cstr(e->name, "store") && e->arg_count >= 2u) {
-                        if (resolve_expr(r, e->args[0], vt) == NULL || resolve_expr(r, e->args[1], NULL) == NULL) { return NULL; }
+                    if (mb_str_eq_cstr(e->name, "store") && e->arg_count == 2u) {
+                        if (resolve_expr(r, e->args[0], vt) == NULL ||
+                            !resolve_atomic_order(r, e->args[1], ATOMIC_STORE_ORDER)) { return NULL; }
                         e->rt_method = MB_RT_ATOMIC_STORE;
                         e->resolved_ty = make_prim_ty(r, MB_PRIM_UNIT, e->span);
                         return e->resolved_ty;
@@ -29748,9 +29734,19 @@ static MbType *resolve_expr_inner(MbResolver *r, MbExpr *e, MbType *expected) {
                     if ((mb_str_eq_cstr(e->name, "fetch_add") || mb_str_eq_cstr(e->name, "fetch_sub") ||
                          mb_str_eq_cstr(e->name, "swap") || mb_str_eq_cstr(e->name, "fetch_and") ||
                          mb_str_eq_cstr(e->name, "fetch_or") || mb_str_eq_cstr(e->name, "fetch_xor")) &&
-                        e->arg_count >= 2u) {
-                        MbType *a0t = resolve_expr(r, e->args[0], is_aptr ? (base_ty->inner != NULL ? vt : NULL) : vt);
-                        if (a0t == NULL || resolve_expr(r, e->args[1], NULL) == NULL) { return NULL; }
+                        e->arg_count == 2u) {
+                        MbType *a0t;
+                        if (is_aptr && !mb_str_eq_cstr(e->name, "swap")) {
+                            r_error(r, e->span, "unsupported fetch operation on AtomicPtr");
+                            return NULL;
+                        }
+                        if (mb_str_eq_cstr(st->name, "MbAtomicBool") &&
+                            (mb_str_eq_cstr(e->name, "fetch_add") || mb_str_eq_cstr(e->name, "fetch_sub"))) {
+                            r_error(r, e->span, "AtomicBool does not support fetch_add or fetch_sub");
+                            return NULL;
+                        }
+                        a0t = resolve_expr(r, e->args[0], is_aptr && base_ty->inner == NULL ? NULL : vt);
+                        if (a0t == NULL || !resolve_atomic_order(r, e->args[1], ATOMIC_RMW_ORDER)) { return NULL; }
                         if (is_aptr && base_ty->inner == NULL && a0t->kind == MB_TY_RAW_PTR) { vt = a0t; }
                         e->rt_method = mb_str_eq_cstr(e->name, "fetch_add") ? MB_RT_ATOMIC_FETCH_ADD :
                                        mb_str_eq_cstr(e->name, "fetch_sub") ? MB_RT_ATOMIC_FETCH_SUB :
@@ -29761,7 +29757,7 @@ static MbType *resolve_expr_inner(MbResolver *r, MbExpr *e, MbType *expected) {
                         return e->resolved_ty;
                     }
                     if ((mb_str_eq_cstr(e->name, "compare_exchange") ||
-                         mb_str_eq_cstr(e->name, "compare_exchange_weak")) && e->arg_count >= 4u) {
+                         mb_str_eq_cstr(e->name, "compare_exchange_weak")) && e->arg_count == 4u) {
                         int32_t eti = find_enum_tmpl_in(r, 0, mb_str_from_cstr("Result"));
                         MbType *args2[2];
                         MbStr cname;
@@ -29779,8 +29775,8 @@ static MbType *resolve_expr_inner(MbResolver *r, MbExpr *e, MbType *expected) {
                             a1t = resolve_expr(r, e->args[1], vt);
                             if (a0t == NULL || a1t == NULL) { return NULL; }
                         }
-                        if (resolve_expr(r, e->args[2], NULL) == NULL ||
-                            resolve_expr(r, e->args[3], NULL) == NULL) { return NULL; }
+                        if (!resolve_atomic_order(r, e->args[2], ATOMIC_RMW_ORDER) ||
+                            !resolve_atomic_order(r, e->args[3], ATOMIC_FAILURE_ORDER)) { return NULL; }
                         args2[0] = vt;
                         args2[1] = vt;
                         idx = instantiate_enum(r, eti, args2, 2u, e->span, &cname);
@@ -33226,7 +33222,12 @@ static MbType *resolve_expr_inner(MbResolver *r, MbExpr *e, MbType *expected) {
                     return NULL;
                 }
                 st = get_struct(r, (size_t)conc_si);
-                if (e->struct_base != NULL) {
+                if (st->is_union) {
+                    if (explicit_count != 1u || e->struct_base != NULL || e->has_default_rest) {
+                        r_error_sym(r, e->span, "union literal requires exactly one field", st->name);
+                        return NULL;
+                    }
+                } else if (e->struct_base != NULL) {
                     MbType *st_ty = make_named_ty(r, cname, conc_si, false, false, e->span);
                     MbType *bt = resolve_expr(r, e->struct_base, st_ty);
                     if (bt == NULL || !mb_type_compat(st_ty, bt)) {
@@ -34197,14 +34198,14 @@ static MbType *resolve_expr_inner(MbResolver *r, MbExpr *e, MbType *expected) {
                             for (pj = 0u; pj < ci; pj += 1u) {
                                 MbExpr *prev = ((MbExpr **)chain.data)[pj];
                                 if (is_untyped_int_expr(prev->then_branch)) {
-                                    retype_untyped_int_expr(prev->then_branch, tt);
+                                    retype_untyped_int_expr(r, prev->then_branch, tt);
                                 }
                             }
                             res_ty = tt;
                         } else if (tt->kind == MB_TY_PRIM && (tt->prim == MB_PRIM_I64 || tt->prim == MB_PRIM_I32) &&
                                    res_ty->kind == MB_TY_PRIM && mb_prim_is_int(res_ty->prim) &&
                                    is_untyped_int_expr(node->then_branch)) {
-                            retype_untyped_int_expr(node->then_branch, res_ty);
+                            retype_untyped_int_expr(r, node->then_branch, res_ty);
                             tt = res_ty;
                         } else {
                             r_error(r, node->span, "'if' and 'else' branches have incompatible types");
@@ -34232,14 +34233,14 @@ static MbType *resolve_expr_inner(MbResolver *r, MbExpr *e, MbType *expected) {
                         for (ci = 0u; ci < chain.len; ci += 1u) {
                             MbExpr *node = ((MbExpr **)chain.data)[ci];
                             if (is_untyped_int_expr(node->then_branch)) {
-                                retype_untyped_int_expr(node->then_branch, et);
+                                retype_untyped_int_expr(r, node->then_branch, et);
                             }
                         }
                         res_ty = et;
                     } else if (et->kind == MB_TY_PRIM && (et->prim == MB_PRIM_I64 || et->prim == MB_PRIM_I32) &&
                                res_ty->kind == MB_TY_PRIM && mb_prim_is_int(res_ty->prim) &&
                                is_untyped_int_expr(cur)) {
-                        retype_untyped_int_expr(cur, res_ty);
+                        retype_untyped_int_expr(r, cur, res_ty);
                     } else {
                         r_error(r, e->span, "'if' and 'else' branches have incompatible types");
                         rvec_free(&chain);
@@ -37248,7 +37249,7 @@ static void eval_const_subexprs(MbResolver *r, MbExpr *e) {
     if (e->kind == MB_EXPR_METHOD_CALL || e->kind == MB_EXPR_CALL || e->kind == MB_EXPR_BLOCK) {
         MbConstVal cv;
         mb_const_env_clear_err(&r->const_env);
-        if (mb_const_eval_expr(&r->const_env, e, &cv) &&
+        if (mb_const_eval_in_scope(&r->const_env, e, get_mod(r, r->cur_mod_id)->prefix, &cv) &&
             (cv.kind == MB_CVAL_ARRAY || cv.kind == MB_CVAL_STRUCT || cv.kind == MB_CVAL_ENUM ||
              cv.kind == MB_CVAL_U64 || cv.kind == MB_CVAL_I64 ||
              cv.kind == MB_CVAL_BOOL || cv.kind == MB_CVAL_CHAR)) {
@@ -37590,6 +37591,90 @@ static void populate_trait_solver(MbResolver *r) {
     r->ts_populated = true;
 }
 
+/* A forward reference to an implicit variant needs only its nearest
+ * explicit predecessor and the intervening increments. Walk those iteratively. */
+static bool resolve_discriminant(MbResolver *r, size_t ti, size_t vi) {
+    MbSymItem *tmpl = get_enum_tmpl(r, ti);
+    MbItem *en = tmpl->item;
+    MbDiscriminantState *state = r->discriminants[ti];
+    const bool unsigned_repr = mb_enum_unsigned_repr(en);
+    const unsigned bits = en->repr_tag_bytes ? 8u * en->repr_tag_bytes : 64u;
+    const uint64_t limit = UINT64_MAX >> (64u - bits);
+    const uint64_t maximum = unsigned_repr ? limit : limit >> 1u;
+    size_t j = vi;
+    if (state[j] == MB_DISC_COMPLETE) { return true; }
+    while (j > 0u && en->variants[j].discriminant == NULL && state[j - 1u] != MB_DISC_COMPLETE) {
+        --j;
+    }
+    for (; j <= vi; ++j) {
+        MbVariantDecl *v = &en->variants[j];
+        if (state[j] == MB_DISC_VISITING) {
+            r_error_sym(r, v->span, "cyclic enum discriminant dependency for", v->name);
+            return false;
+        }
+        state[j] = MB_DISC_VISITING;
+        if (v->discriminant != NULL) {
+            MbConstVal value;
+            int64_t signed_value = 0;
+            int32_t saved_mod = r->cur_mod_id;
+            bool ok;
+            r->cur_mod_id = tmpl->mod_id;
+            ok = eval_const_value(r, v->discriminant, tmpl->mod_id, &value);
+            r->cur_mod_id = saved_mod;
+            if (!ok) {
+                if (!r->had_error) { r_error_sym(r, v->span, "cannot evaluate enum discriminant", v->name); }
+                return false;
+            }
+            if (unsigned_repr ? !mb_cval_as_u64(&value, &v->discriminant_value)
+                              : !mb_cval_as_i64(&value, &signed_value)) {
+                r_error_sym(r, v->span, "enum discriminant out of range for repr", v->name);
+                return false;
+            }
+            if (!unsigned_repr) { v->discriminant_value = (uint64_t)signed_value; }
+        } else if (j == 0u) {
+            v->discriminant_value = 0u;
+        } else {
+            uint64_t previous = en->variants[j - 1u].discriminant_value;
+            if (previous == maximum) {
+                r_error_sym(r, v->span, "enum discriminant out of range for repr", v->name);
+                return false;
+            }
+            v->discriminant_value = previous + 1u;
+        }
+        /* A negative signed value must be sign-extended from the repr width. */
+        if (v->discriminant_value > maximum &&
+            (unsigned_repr || v->discriminant_value < ~maximum)) {
+            r_error_sym(r, v->span, "enum discriminant out of range for repr", v->name);
+            return false;
+        }
+        state[j] = MB_DISC_COMPLETE;
+    }
+    return true;
+}
+
+/* A strictly increasing sequence is already unique. Otherwise compare all
+ * values, including implicit successors, without sorting the variant table. */
+static bool unique_discriminants(MbResolver *r, const MbItem *en) {
+    MbLookupIndex seen = {0};
+    size_t i;
+    for (i = 0u; i < en->variant_count; ++i) {
+        const MbVariantDecl *v = &en->variants[i];
+        /* The i64 fields stay fixed for the lifetime of this local index. */
+        MbStr key = {(const char *)&v->discriminant_value, sizeof(v->discriminant_value)};
+        size_t before = seen.len;
+        if (!lookup_index_add(&seen, 0, key, (MbStr){0}, 0u)) {
+            r_error(r, v->span, "out of memory indexing enum discriminants");
+            break;
+        }
+        if (seen.len == before) {
+            r_error_sym(r, v->span, "duplicate enum discriminant", v->name);
+            break;
+        }
+    }
+    free(seen.slots);
+    return i == en->variant_count;
+}
+
 bool mb_resolve_module(
     MbArena *arena,
     MbModule *mod,
@@ -37671,30 +37756,32 @@ bool mb_resolve_module(
     }
     populate_const_env(&r, mod);
 
-    /* Keep declaration-order variant indices for payload access. Rust integer
-     * casts instead use the value assigned here, including implicit successors. */
+    /* Keep declaration-order indices for payload access. Casts use the values
+     * computed on demand, including forward references and implicit successors. */
+    r.discriminants = (MbDiscriminantState **)mb_arena_alloc_array(
+        r.arena, r.enum_tmpls.len, sizeof(*r.discriminants), 8u);
     for (i = 0u; i < r.enum_tmpls.len; ++i) {
-        MbSymItem *tmpl = get_enum_tmpl(&r, i);
-        MbItem *en = tmpl->item;
+        const MbItem *en = get_enum_tmpl(&r, i)->item;
+        r.discriminants[i] = (MbDiscriminantState *)mb_arena_alloc_array(
+            r.arena, en->variant_count, sizeof(*r.discriminants[i]), 8u);
+    }
+    for (i = 0u; i < r.enum_tmpls.len; ++i) {
+        const MbItem *en = get_enum_tmpl(&r, i)->item;
+        const bool unsigned_repr = mb_enum_unsigned_repr(en);
+        bool increasing = true;
         size_t j;
         for (j = 0u; j < en->variant_count; ++j) {
-            MbVariantDecl *v = &en->variants[j];
-            if (v->discriminant != NULL) {
-                MbConstVal value;
-                if (!eval_const_value(&r, v->discriminant, tmpl->mod_id, &value) ||
-                    !mb_cval_as_i64(&value, &v->discriminant_value)) {
-                    r_error_sym(&r, v->span, "cannot evaluate enum discriminant as i64", v->name);
-                    goto done;
-                }
-            } else if (j != 0u) {
-                if (en->variants[j - 1u].discriminant_value == INT64_MAX) {
-                    r_error_sym(&r, v->span, "enum discriminant exceeds i64", v->name);
-                    goto done;
-                }
-                v->discriminant_value = en->variants[j - 1u].discriminant_value + 1;
+            const MbVariantDecl *v = &en->variants[j];
+            uint64_t previous = j == 0u ? 0u : en->variants[j - 1u].discriminant_value;
+            if (!resolve_discriminant(&r, i, j)) { goto done; }
+            if (j != 0u && (unsigned_repr ? v->discriminant_value <= previous
+                                          : mb_i64_from_bits(v->discriminant_value) <= mb_i64_from_bits(previous))) {
+                increasing = false;
             }
         }
+        if (!increasing && !unique_discriminants(&r, en)) { goto done; }
     }
+    r.discriminants = NULL;
 
     /* Pass 2a: Link trait impls & verify required trait methods are implemented */
     for (i = 0u; i < r.impls.len; i += 1u) {
@@ -37891,19 +37978,55 @@ bool mb_resolve_module(
             continue;
         }
         if (c->const_ty->kind == MB_TY_PRIM &&
+            (c->const_ty->prim == MB_PRIM_U128 || c->const_ty->prim == MB_PRIM_I128)) {
+            /* Evaluate at full width even for small initializers. Narrowing first
+             * would lose high limbs and misinterpret positive i128 values >= 2^63. */
+            MbConstVal cv;
+            if (eval_const_value(&r, c->const_val, csi.mod_id, &cv)) {
+                if (cv.kind == MB_CVAL_U64) {
+                    cv = c->const_ty->prim == MB_PRIM_U128
+                        ? mb_cval_u128(mb_u128_from_u64(cv.v.u64))
+                        : mb_cval_i128(mb_i128_make(0u, cv.v.u64));
+                } else if (cv.kind == MB_CVAL_I64 && c->const_ty->prim == MB_PRIM_I128) {
+                    cv = mb_cval_i128(mb_i128_from_i64(cv.v.i64));
+                }
+                if ((cv.kind == MB_CVAL_U128 && c->const_ty->prim == MB_PRIM_U128) ||
+                    (cv.kind == MB_CVAL_I128 && c->const_ty->prim == MB_PRIM_I128)) {
+                    MbConstVal *stored = (MbConstVal *)mb_arena_alloc(arena, sizeof(*stored), 8u);
+                    *stored = cv;
+                    c->resolved_const_cval = stored;
+                    (void)mb_const_env_register_const_val(&r.const_env, csi.local_name, cv);
+                    if (!mb_str_eq(csi.c_name, csi.local_name)) {
+                        (void)mb_const_env_register_const_val(&r.const_env, csi.c_name, cv);
+                    }
+                    continue;
+                }
+            } else if (wide_const_error(r.const_env.last_err.kind)) {
+                r_error(&r, c->span, r.const_env.last_err.message);
+                c->resolve_failed = true;
+                if (!r_keep_going(&r)) { goto done; }
+                r_reset_item_state(&r);
+                continue;
+            }
+            eval_const_subexprs(&r, c->const_val);
+            continue;
+        }
+        if (c->const_ty->kind == MB_TY_PRIM &&
             (mb_prim_is_int(c->const_ty->prim) || c->const_ty->prim == MB_PRIM_CHAR)) {
             uint64_t uval = 0u;
-            if (eval_const_u64(&r, c->const_val, csi.mod_id, &uval)) {
+            if (eval_const_item_u64(&r, i, NULL, &uval)) {
                 MbConstVal cv_int = (c->const_ty->prim == MB_PRIM_CHAR) ? mb_cval_char((uint32_t)uval)
-                                    : mb_prim_is_signed(c->const_ty->prim) ? mb_cval_i64((int64_t)uval, c->const_ty->prim)
+                                    : mb_prim_is_signed(c->const_ty->prim) ? mb_cval_i64(c->resolved_const_i64, c->const_ty->prim)
                                     : mb_cval_u64(uval, c->const_ty->prim);
-                c->resolved_const_u64 = uval;
-                c->resolved_const_i64 = (int64_t)uval;
-                c->has_resolved_const_int = true;
                 (void)mb_const_env_register_const_val(&r.const_env, csi.local_name, cv_int);
                 if (!mb_str_eq(csi.c_name, csi.local_name)) {
                     (void)mb_const_env_register_const_val(&r.const_env, csi.c_name, cv_int);
                 }
+            } else if (r.had_error) {
+                c->resolve_failed = true;
+                if (!r_keep_going(&r)) { goto done; }
+                r_reset_item_state(&r);
+                continue;
             }
         }
         if (!c->has_resolved_const_int &&
@@ -37912,8 +38035,7 @@ bool mb_resolve_module(
              c->const_val->kind == MB_EXPR_MATCH ||
              (c->const_val->kind == MB_EXPR_UNARY && c->const_ty->kind != MB_TY_SLICE))) {
             MbConstVal cv;
-            mb_const_env_clear_err(&r.const_env);
-            if (mb_const_eval_expr(&r.const_env, c->const_val, &cv) &&
+            if (eval_const_value(&r, c->const_val, csi.mod_id, &cv) &&
                 (cv.kind == MB_CVAL_ARRAY || cv.kind == MB_CVAL_STRUCT || cv.kind == MB_CVAL_ENUM ||
                  cv.kind == MB_CVAL_U64 || cv.kind == MB_CVAL_I64 || cv.kind == MB_CVAL_STR ||
                  cv.kind == MB_CVAL_BOOL || cv.kind == MB_CVAL_CHAR)) {
@@ -37936,8 +38058,7 @@ bool mb_resolve_module(
             eval_const_subexprs(&r, c->const_val);
             {
                 MbConstVal cv;
-                mb_const_env_clear_err(&r.const_env);
-                if (mb_const_eval_expr(&r.const_env, c->const_val, &cv) &&
+                if (eval_const_value(&r, c->const_val, csi.mod_id, &cv) &&
                     (cv.kind == MB_CVAL_ENUM || cv.kind == MB_CVAL_STRUCT || cv.kind == MB_CVAL_ARRAY ||
                      cv.kind == MB_CVAL_STR || cv.kind == MB_CVAL_BOOL)) {
                     (void)mb_const_env_register_const_val(&r.const_env, csi.local_name, cv);
@@ -38205,6 +38326,8 @@ done:
     free(r.alias_index.slots);
     free(r.trait_index.slots);
     free(r.const_index.slots);
+    free(r.const_by_c_name.slots);
+    free(r.const_by_item_alias.slots);
     free(r.static_index.slots);
     free(r.fn_tmpl_index.slots);
     free(r.fn_index.slots);

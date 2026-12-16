@@ -375,6 +375,8 @@ MbConstVal mb_cval_enum_tuple(
 bool mb_cval_eq(const MbConstVal *a, const MbConstVal *b);
 bool mb_cval_as_u64(const MbConstVal *v, uint64_t *out);
 bool mb_cval_as_i64(const MbConstVal *v, int64_t *out);
+/* Requires an I64, U64, I128 or U128 value and a non-null sign output. */
+MbU128 mb_cval_integer_magnitude(const MbConstVal *v, bool *negative);
 void mb_cval_format_into(MbStrBuf *sb, const MbConstVal *v);
 const char *mb_const_err_name(MbConstErrKind err);
 
@@ -407,6 +409,8 @@ bool mb_i128_checked_rem(MbI128 a, MbI128 b, MbI128 *out);
  * ========================================================================= */
 
 bool mb_const_eval_expr(MbConstEnv *env, const MbExpr *expr, MbConstVal *out);
+/* Use a known module scope (including the root) without searching definitions. */
+bool mb_const_eval_in_scope(MbConstEnv *env, const MbExpr *expr, MbStr scope, MbConstVal *out);
 bool mb_const_eval_const(MbConstEnv *env, MbStr name, MbConstVal *out);
 bool mb_const_eval_fn_call(
     MbConstEnv *env,

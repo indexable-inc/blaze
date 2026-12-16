@@ -2569,44 +2569,37 @@ static char *mb_default_lib_name(const char *pkg_name) {
     return s;
 }
 
-bool mb_ws_load_crate(
-    const char *manifest_or_dir,
+/* The graph index and standalone loader must use exactly the same key. */
+static bool mb_manifest_path(const char *input, char *path, size_t cap, MbWsError *err) {
+    if (!mb_normalize_path(input, path, cap, err)) {
+        return false;
+    }
+    if (mb_path_is_dir(path)) {
+        size_t len = strlen(path);
+        const char *suffix = path[len - 1u] == '/' ? "Cargo.toml" : "/Cargo.toml";
+        size_t n = strlen(suffix);
+        if (n >= cap - len) {
+            mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "manifest path too long");
+            return false;
+        }
+        memcpy(path + len, suffix, n + 1u);
+    }
+    return true;
+}
+
+static bool mb_load_manifest(
+    const char *manifest_path,
     const MbWorkspaceRoot *ws_root,
     MbCrateManifest *out_manifest,
     MbWsError *err
 ) {
-    char norm_input[4096];
-    char manifest_path[4096];
     char crate_dir[4096];
     char *src = NULL;
     size_t len = 0u;
     MbCrateManifest m;
     size_t i;
 
-    mb_ws_error_clear(err);
-    if (out_manifest) {
-        memset(out_manifest, 0, sizeof(*out_manifest));
-    }
-    if (!manifest_or_dir || !out_manifest) {
-        mb_ws_set_err(err, MB_WS_ERR_INVALID_ARG, manifest_or_dir, 0u, "invalid args to load_crate");
-        return false;
-    }
-
-    if (!mb_normalize_path(manifest_or_dir, norm_input, sizeof(norm_input), err)) {
-        return false;
-    }
-    if (mb_path_is_dir(norm_input)) {
-        int n = snprintf(manifest_path, sizeof(manifest_path), "%s/Cargo.toml", norm_input);
-        if (n < 0 || (size_t)n >= sizeof(manifest_path)) {
-            mb_ws_set_err(err, MB_WS_ERR_IO, norm_input, 0u, "manifest path too long");
-            return false;
-        }
-        (void)snprintf(crate_dir, sizeof(crate_dir), "%s", norm_input);
-    } else {
-        (void)snprintf(manifest_path, sizeof(manifest_path), "%s", norm_input);
-        mb_dirname_copy(manifest_path, crate_dir, sizeof(crate_dir));
-    }
-
+    mb_dirname_copy(manifest_path, crate_dir, sizeof(crate_dir));
     if (!mb_read_entire_file(manifest_path, &src, &len, err)) {
         return false;
     }
@@ -2761,6 +2754,25 @@ bool mb_ws_load_crate(
 
     *out_manifest = m;
     return true;
+}
+
+bool mb_ws_load_crate(
+    const char *manifest_or_dir,
+    const MbWorkspaceRoot *ws_root,
+    MbCrateManifest *out_manifest,
+    MbWsError *err
+) {
+    char path[4096];
+    mb_ws_error_clear(err);
+    if (out_manifest) {
+        memset(out_manifest, 0, sizeof(*out_manifest));
+    }
+    if (!manifest_or_dir || !out_manifest) {
+        mb_ws_set_err(err, MB_WS_ERR_INVALID_ARG, manifest_or_dir, 0u, "invalid args to load_crate");
+        return false;
+    }
+    return mb_manifest_path(manifest_or_dir, path, sizeof(path), err) &&
+           mb_load_manifest(path, ws_root, out_manifest, err);
 }
 
 /* =========================================================================
@@ -2952,50 +2964,96 @@ static bool mb_eval_target_spec(
     return true;
 }
 
-static bool mb_graph_find_node_by_manifest(
-    const MbWorkspaceGraph *g,
-    const char *norm_manifest_path,
-    size_t *out_idx
-) {
-    size_t i;
-    for (i = 0u; i < g->node_count; ++i) {
-        if (strcmp(g->nodes[i].manifest.manifest_path, norm_manifest_path) == 0) {
-            *out_idx = i;
-            return true;
+/* Only needed while constructing the graph. Store node indices plus one so
+ * realloc never invalidates a key and zero marks an empty slot. */
+typedef struct MbManifestIndex {
+    size_t *slots;
+    size_t node_cap;
+} MbManifestIndex;
+
+static uint64_t mb_fnv1a_bytes(const void *data, size_t len);
+
+static size_t mb_manifest_slot(const MbWorkspaceGraph *g, const MbManifestIndex *index,
+                               const char *path) {
+    size_t mask = 2u * index->node_cap - 1u;
+    size_t slot = (size_t)mb_fnv1a_bytes(path, strlen(path)) & mask;
+    while (index->slots[slot] != 0u) {
+        size_t id = index->slots[slot] - 1u;
+        if (strcmp(g->nodes[id].manifest.manifest_path, path) == 0) {
+            break;
         }
+        slot = (slot + 1u) & mask;
     }
-    return false;
+    return slot;
+}
+
+static bool mb_graph_grow(MbWorkspaceGraph *g, MbManifestIndex *index) {
+    size_t cap, i;
+    size_t *slots;
+    MbGraphNode *nodes;
+    if (index->node_cap > SIZE_MAX / 2u) {
+        return false;
+    }
+    cap = index->node_cap ? index->node_cap * 2u : 16u;
+    if (cap > SIZE_MAX / sizeof(*nodes) || cap > SIZE_MAX / sizeof(*slots) / 2u) {
+        return false;
+    }
+    slots = (size_t *)calloc(2u * cap, sizeof(*slots));
+    if (!slots) {
+        return false;
+    }
+    nodes = (MbGraphNode *)realloc(g->nodes, cap * sizeof(*nodes));
+    if (!nodes) {
+        free(slots);
+        return false;
+    }
+    g->nodes = nodes;
+    free(index->slots);
+    index->slots = slots;
+    index->node_cap = cap;
+    for (i = 0u; i < g->node_count; ++i) {
+        size_t slot = mb_manifest_slot(g, index, nodes[i].manifest.manifest_path);
+        slots[slot] = i + 1u;
+    }
+    return true;
 }
 
 static bool mb_graph_add_node(
     MbWorkspaceGraph *g,
+    MbManifestIndex *index,
     const char *manifest_or_dir,
     size_t *out_idx,
     MbWsError *err
 ) {
-    MbCrateManifest loaded;
-    size_t existing = 0u;
-    MbGraphNode *next;
+    char path[4096];
+    size_t slot = 0u;
+    MbGraphNode *node;
 
-    if (!mb_ws_load_crate(manifest_or_dir, g->has_workspace ? &g->workspace : NULL, &loaded, err)) {
+    if (!mb_manifest_path(manifest_or_dir, path, sizeof(path), err)) {
         return false;
     }
-    if (mb_graph_find_node_by_manifest(g, loaded.manifest_path, &existing)) {
-        mb_ws_crate_free(&loaded);
-        *out_idx = existing;
-        return true;
+    if (index->node_cap) {
+        slot = mb_manifest_slot(g, index, path);
+        if (index->slots[slot]) {
+            *out_idx = index->slots[slot] - 1u;
+            return true;
+        }
     }
-    next = (MbGraphNode *)realloc(g->nodes, (g->node_count + 1u) * sizeof(MbGraphNode));
-    if (!next) {
-        mb_ws_crate_free(&loaded);
-        mb_ws_set_err(err, MB_WS_ERR_OOM, manifest_or_dir, 0u, "out of memory");
+    if (g->node_count == index->node_cap) {
+        if (!mb_graph_grow(g, index)) {
+            mb_ws_set_err(err, MB_WS_ERR_OOM, path, 0u, "cannot grow workspace graph");
+            return false;
+        }
+        slot = mb_manifest_slot(g, index, path);
+    }
+    node = &g->nodes[g->node_count];
+    memset(node, 0, sizeof(*node));
+    if (!mb_load_manifest(path, g->has_workspace ? &g->workspace : NULL, &node->manifest, err)) {
         return false;
     }
-    g->nodes = next;
-    memset(&g->nodes[g->node_count], 0, sizeof(MbGraphNode));
-    g->nodes[g->node_count].manifest = loaded;
     *out_idx = g->node_count;
     g->node_count += 1u;
+    index->slots[slot] = g->node_count;
     return true;
 }
 
@@ -3249,6 +3307,7 @@ bool mb_ws_resolve_graph(
     MbTargetCfg host_cfg;
     const MbTargetCfg *target_cfg;
     MbWorkspaceGraph g;
+    MbManifestIndex manifests = {0};
     size_t root_idx = 0u;
     size_t i;
     bool changed;
@@ -3273,15 +3332,13 @@ bool mb_ws_resolve_graph(
                                    ? opts->workspace_root_override
                                    : root_manifest_or_dir;
         if (!mb_ws_find_workspace_root(ws_start, &g.workspace, &g.has_workspace, err)) {
-            mb_ws_graph_free(&g);
-            return false;
+            goto fail;
         }
     }
 
     /* Load root crate. */
-    if (!mb_graph_add_node(&g, root_manifest_or_dir, &root_idx, err)) {
-        mb_ws_graph_free(&g);
-        return false;
+    if (!mb_graph_add_node(&g, &manifests, root_manifest_or_dir, &root_idx, err)) {
+        goto fail;
     }
 
     /* Seed root crate active features. */
@@ -3289,8 +3346,7 @@ bool mb_ws_resolve_graph(
         mb_crate_has_feature_def(&g.nodes[root_idx].manifest, "default")) {
         if (!mb_node_enable_feature_closure(&g.nodes[root_idx], "default", NULL)) {
             mb_ws_set_err(err, MB_WS_ERR_OOM, NULL, 0u, "out of memory");
-            mb_ws_graph_free(&g);
-            return false;
+            goto fail;
         }
     }
     if (opts) {
@@ -3298,8 +3354,7 @@ bool mb_ws_resolve_graph(
             if (opts->root_features[i] != NULL) {
                 if (!mb_node_enable_feature_closure(&g.nodes[root_idx], opts->root_features[i], NULL)) {
                     mb_ws_set_err(err, MB_WS_ERR_OOM, NULL, 0u, "out of memory");
-                    mb_ws_graph_free(&g);
-                    return false;
+                    goto fail;
                 }
             }
         }
@@ -3311,8 +3366,7 @@ bool mb_ws_resolve_graph(
         changed = false;
         if (++iter_guard > 4096u) {
             mb_ws_set_err(err, MB_WS_ERR_CYCLE, NULL, 0u, "feature/dependency resolution did not converge");
-            mb_ws_graph_free(&g);
-            return false;
+            goto fail;
         }
 
         for (node_idx = 0u; node_idx < g.node_count; ++node_idx) {
@@ -3335,8 +3389,7 @@ bool mb_ws_resolve_graph(
                 if (dep->cfg_expr != NULL && dep->cfg_expr[0] != '\0') {
                     bool match = false;
                     if (!mb_eval_target_spec(dep->cfg_expr, target_cfg, node, &match, err)) {
-                        mb_ws_graph_free(&g);
-                        return false;
+                        goto fail;
                     }
                     if (!match) {
                         continue;
@@ -3359,8 +3412,7 @@ bool mb_ws_resolve_graph(
                             "dependency '%s' sets workspace = true but no [workspace] root was found",
                             dep->dep_key
                         );
-                        mb_ws_graph_free(&g);
-                        return false;
+                        goto fail;
                     }
                     ws_dep = mb_ws_lookup_dep(&g.workspace, lookup_name);
                     if (!ws_dep && dep->package != NULL) {
@@ -3375,8 +3427,7 @@ bool mb_ws_resolve_graph(
                             "workspace dependency '%s' not found in [workspace.dependencies]",
                             lookup_name
                         );
-                        mb_ws_graph_free(&g);
-                        return false;
+                        goto fail;
                     }
                     if (!dep->default_features_set) {
                         use_default_feats = ws_dep->default_features;
@@ -3389,8 +3440,7 @@ bool mb_ws_resolve_graph(
                                 sizeof(resolved_dep_dir),
                                 err
                             )) {
-                            mb_ws_graph_free(&g);
-                            return false;
+                            goto fail;
                         }
                         has_local_path = true;
                     }
@@ -3402,8 +3452,7 @@ bool mb_ws_resolve_graph(
                             sizeof(resolved_dep_dir),
                             err
                         )) {
-                        mb_ws_graph_free(&g);
-                        return false;
+                        goto fail;
                     }
                     has_local_path = true;
                 }
@@ -3419,13 +3468,11 @@ bool mb_ws_resolve_graph(
                             "external non-path dependency '%s' disallowed in strict local mode",
                             lookup_name
                         );
-                        mb_ws_graph_free(&g);
-                        return false;
+                        goto fail;
                     }
                     if (!mb_strlist_push_unique(&g.external_deps, &g.external_dep_count, lookup_name, NULL)) {
                         mb_ws_set_err(err, MB_WS_ERR_OOM, NULL, 0u, "out of memory");
-                        mb_ws_graph_free(&g);
-                        return false;
+                        goto fail;
                     }
                     continue;
                 }
@@ -3433,9 +3480,8 @@ bool mb_ws_resolve_graph(
                 /* 4. Load target crate (deduplicated by canonical manifest path). */
                 {
                     size_t prev_count = g.node_count;
-                    if (!mb_graph_add_node(&g, resolved_dep_dir, &target_idx, err)) {
-                        mb_ws_graph_free(&g);
-                        return false;
+                    if (!mb_graph_add_node(&g, &manifests, resolved_dep_dir, &target_idx, err)) {
+                        goto fail;
                     }
                     if (g.node_count > prev_count) {
                         changed = true;
@@ -3448,8 +3494,7 @@ bool mb_ws_resolve_graph(
 
                 if (!mb_node_add_dep_edge(node, target_idx, &edge_added)) {
                     mb_ws_set_err(err, MB_WS_ERR_OOM, NULL, 0u, "out of memory");
-                    mb_ws_graph_free(&g);
-                    return false;
+                    goto fail;
                 }
                 if (edge_added) {
                     changed = true;
@@ -3461,8 +3506,7 @@ bool mb_ws_resolve_graph(
                     bool fc = false;
                     if (!mb_node_enable_feature_closure(&g.nodes[target_idx], "default", &fc)) {
                         mb_ws_set_err(err, MB_WS_ERR_OOM, NULL, 0u, "out of memory");
-                        mb_ws_graph_free(&g);
-                        return false;
+                        goto fail;
                     }
                     if (fc) {
                         changed = true;
@@ -3475,8 +3519,7 @@ bool mb_ws_resolve_graph(
                                 &g.nodes[target_idx], ws_dep->features[fi], &fc
                             )) {
                             mb_ws_set_err(err, MB_WS_ERR_OOM, NULL, 0u, "out of memory");
-                            mb_ws_graph_free(&g);
-                            return false;
+                            goto fail;
                         }
                         if (fc) {
                             changed = true;
@@ -3487,8 +3530,7 @@ bool mb_ws_resolve_graph(
                     bool fc = false;
                     if (!mb_node_enable_feature_closure(&g.nodes[target_idx], dep->features[fi], &fc)) {
                         mb_ws_set_err(err, MB_WS_ERR_OOM, NULL, 0u, "out of memory");
-                        mb_ws_graph_free(&g);
-                        return false;
+                        goto fail;
                     }
                     if (fc) {
                         changed = true;
@@ -3519,8 +3561,7 @@ bool mb_ws_resolve_graph(
                                             &g.nodes[target_idx], slash + 1, &fc
                                         )) {
                                         mb_ws_set_err(err, MB_WS_ERR_OOM, NULL, 0u, "out of memory");
-                                        mb_ws_graph_free(&g);
-                                        return false;
+                                        goto fail;
                                     }
                                     if (fc) {
                                         changed = true;
@@ -3536,12 +3577,17 @@ bool mb_ws_resolve_graph(
 
     /* Compute exact deterministic topological order (Kahn + lexicographic tie-breaking). */
     if (!mb_kahn_topo_sort(&g, err)) {
-        mb_ws_graph_free(&g);
-        return false;
+        goto fail;
     }
 
+    free(manifests.slots);
     *out_graph = g;
     return true;
+
+fail:
+    free(manifests.slots);
+    mb_ws_graph_free(&g);
+    return false;
 }
 
 bool mb_ws_select_subgraph(
@@ -3576,18 +3622,25 @@ bool mb_ws_select_subgraph(
         return false;
     }
 
-    for (root_idx = 0u; root_idx < graph->node_count; ++root_idx) {
-        const MbCrateManifest *manifest = &graph->nodes[root_idx].manifest;
-        if (manifest->lib_name && strcmp(manifest->lib_name, pkg_or_lib_name) == 0) {
-            break;
-        }
-    }
-    if (root_idx == graph->node_count) {
-        for (root_idx = 0u; root_idx < graph->node_count; ++root_idx) {
-            const MbCrateManifest *manifest = &graph->nodes[root_idx].manifest;
-            if (manifest->name && strcmp(manifest->name, pkg_or_lib_name) == 0) {
-                break;
+    /* Bootstrap feeds --print-graph's library names back to --workspace-pkg.
+     * A package can share another node's library name, so retain library
+     * precedence but never choose between two matches by discovery order. */
+    root_idx = graph->node_count;
+    for (unsigned pass = 0u; pass < 2u && root_idx == graph->node_count; ++pass) {
+        for (i = 0u; i < graph->node_count; ++i) {
+            const MbCrateManifest *manifest = &graph->nodes[i].manifest;
+            const char *name = pass == 0u ? manifest->lib_name : manifest->name;
+            if (!name || strcmp(name, pkg_or_lib_name) != 0) {
+                continue;
             }
+            if (root_idx != graph->node_count) {
+                const char *first = graph->nodes[root_idx].manifest.manifest_path;
+                mb_ws_set_err(err, MB_WS_ERR_INVALID_ARG, manifest->manifest_path, 0u,
+                              "ambiguous crate '%s', also matched by '%s'",
+                              pkg_or_lib_name, first ? first : "<unknown manifest>");
+                return false;
+            }
+            root_idx = i;
         }
     }
     if (root_idx == graph->node_count) {

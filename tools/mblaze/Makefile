@@ -4,6 +4,7 @@
 CC ?= cc
 CFLAGS ?= -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion -Wsign-conversion
 SANFLAGS ?= -fsanitize=address,undefined
+MATH_LIB := $(if $(filter Windows_NT,$(OS)),,-lm)
 
 SRCS := \
 	src/arena.c \
@@ -42,19 +43,19 @@ mblaze: $(OUT)
 .PHONY: check-parallel-link
 $(OUT): $(PARALLEL_OBJS) check-parallel-link
 	$(if $(parallel_rebuilt)$(filter-out check-parallel-link,$?),\
-	    set -eu; $(CC) $(CFLAGS) $(SANFLAGS) $(PARALLEL_OBJS) -o "$@"; \
+	    set -eu; $(CC) $(CFLAGS) $(SANFLAGS) $(PARALLEL_OBJS) $(MATH_LIB) -o "$@"; \
 	    tmp=$$(mktemp "$(PARALLEL_FLAGS).XXXXXX"); trap 'rm -f "$$tmp"' EXIT; \
 	    $(parallel_flags) > "$$tmp"; mv "$$tmp" "$(PARALLEL_FLAGS)")
 else
 mblaze: $(SRCS)
 	rm -f "$(PARALLEL_FLAGS)"
-	$(CC) $(CFLAGS) $(SANFLAGS) $(SRCS) -o "$(OUT)"
+	$(CC) $(CFLAGS) $(SANFLAGS) $(SRCS) $(MATH_LIB) -o "$(OUT)"
 
 # Fixture and bootstrap checks use an unsanitized Stage-0 executable.
 $(OUT): $(SRCS) $(wildcard src/*.h) Makefile
 	mkdir -p "$(@D)"
 	rm -f "$(PARALLEL_FLAGS)"
-	$(CC) $(CFLAGS) $(SRCS) -o "$@"
+	$(CC) $(CFLAGS) $(SRCS) $(MATH_LIB) -o "$@"
 endif
 
 $(PARALLEL_OBJ_DIR):
@@ -63,7 +64,7 @@ $(PARALLEL_OBJ_DIR):
 # macOS Make 3.81 can see equal timestamps after a fast rebuild. Force all
 # objects on a flag mismatch, independent of the stamp's modification time.
 parallel_quote = '$(subst ','"'"',$(1))'
-parallel_flags = printf '%s\000' $(call parallel_quote,$(CC)) $(call parallel_quote,$(CFLAGS)) $(call parallel_quote,$(SANFLAGS))
+parallel_flags = printf '%s\000' $(call parallel_quote,$(CC)) $(call parallel_quote,$(CFLAGS)) $(call parallel_quote,$(SANFLAGS)) $(call parallel_quote,$(MATH_LIB))
 ifneq ($(filter mblaze-parallel $(PARALLEL_OBJS),$(MAKECMDGOALS)),)
 ifneq ($(shell $(parallel_flags) | cmp -s - "$(PARALLEL_FLAGS)" || echo changed),)
 .PHONY: force-parallel-object
@@ -144,7 +145,7 @@ test-stage0-case: $(OUT)
 	"$(abspath $(OUT))" "tools/mblaze/tests/$$CASE.rs" -o "$$dir/test.c"; \
 	for opt in -O0 -O1; do \
 	    step="compile $$opt"; \
-	    $(CC) $(filter-out -O%,$(CFLAGS)) "$$opt" -I tools/mblaze/runtime "$$dir/test.c" -o "$$dir/test"; \
+	    $(CC) $(filter-out -O%,$(CFLAGS)) "$$opt" -I tools/mblaze/runtime "$$dir/test.c" $(MATH_LIB) -o "$$dir/test"; \
 	    step="run $$opt"; "$$dir/test" > "$$dir/$$opt.stdout"; \
 	done; \
 	step="compare stdout"; cmp "$$dir/-O0.stdout" "$$dir/-O1.stdout"; \
@@ -177,7 +178,7 @@ STAGE1_CFLAGS := $(CFLAGS) $(SANFLAGS)
 .PHONY: mblaze-stage0 bootstrap stage1-live test-stage1-driver
 
 mblaze-stage0: $(SRCS)
-	$(CC) $(CFLAGS) $(SRCS) -o "$(STAGE0_OUT)"
+	$(CC) $(CFLAGS) $(SRCS) $(MATH_LIB) -o "$(STAGE0_OUT)"
 
 bootstrap: bootstrap.c bootstrap_cache.inc bootstrap_sources.inc src/hop_chain.h src/hop_chain.c src/process_pool.h src/process_pool.c
 	$(CC) $(STAGE1_CFLAGS) bootstrap.c -o "$(BOOTSTRAP_OUT)"
@@ -221,7 +222,7 @@ test-host:
 	    prefix="$$work/$$fixture"; \
 	    "$(abspath $(OUT))" "tools/mblaze/tests/$$fixture.rs" -o "$$prefix.c"; \
 	    $(CC) $(CFLAGS) $(SANFLAGS) -DMBLAZE_PTHREADS -pthread -I tools/mblaze/runtime "$$prefix.c" \
-	        tools/mblaze/runtime/mblaze_std_shim.c -o "$$prefix"; \
+	        tools/mblaze/runtime/mblaze_std_shim.c $(MATH_LIB) -o "$$prefix"; \
 	done; \
 	mv "$$work/64_exit_code" "$$work/replacement"; \
 	ln "$$work/65_host" "$$work/app"; \
@@ -255,7 +256,7 @@ STAGE1_MAIN_C ?= $(abspath $(OUT))_stage1_main.c
 .PHONY: stage1-debug-link
 stage1-debug-link:
 	$(CC) -std=c99 -O0 -I runtime "$(STAGE1_MAIN_C)" \
-		-DMBLAZE_PTHREADS -pthread runtime/mblaze_std_shim.c runtime/mblaze_sys_bridge.c -o "$(abspath $(OUT))_stage1_debug"
+		-DMBLAZE_PTHREADS -pthread runtime/mblaze_std_shim.c runtime/mblaze_sys_bridge.c $(MATH_LIB) -o "$(abspath $(OUT))_stage1_debug"
 
 STAGE1_SMOKE_DIR ?= /tmp/blaze-stage-out
 STAGE1_CACHE_DIR ?= $(if $(strip $(HOME)),$(HOME)/.cache/mblaze/stage1)
