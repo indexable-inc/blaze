@@ -86,7 +86,8 @@ impl TargetSpec {
             Self::LinuxArm64 => Machine {
                 arch: Arch::Arm64,
                 os: Os::Linux,
-                features: Machine::LSE,
+                // Generic Linux includes ARMv8.0 CPUs without LSE.
+                features: 0,
             },
             Self::LinuxX86_64 => Machine {
                 arch: Arch::X86_64,
@@ -191,7 +192,6 @@ const LINUX_ARM64_CFG: &[(&str, Option<&str>)] = &[
     ("target_endian", Some("little")),
     ("target_env", Some("gnu")),
     ("target_family", Some("unix")),
-    ("target_feature", Some("lse")),
     ("target_feature", Some("neon")),
     ("target_has_atomic", Some("128")),
     ("target_has_atomic", Some("16")),
@@ -225,3 +225,17 @@ const LINUX_X86_64_CFG: &[(&str, Option<&str>)] = &[
     ("target_vendor", Some("unknown")),
     ("unix", None),
 ];
+
+#[cfg(test)]
+#[test]
+fn arm64_lse_matches_target_cfg() {
+    let arena = blaze_own::HeapArena::new();
+    let alloc = arena.alloc();
+    let lse = CfgAtom::pair("target_feature", "lse", alloc);
+    assert_eq!(TargetSpec::LinuxArm64.machine().features & Machine::LSE, 0);
+    assert_ne!(TargetSpec::MacosArm64.machine().features & Machine::LSE, 0);
+    for target in [TargetSpec::LinuxArm64, TargetSpec::MacosArm64] {
+        let desc = target.target_desc(alloc);
+        assert_eq!(desc.cfg.as_slice().contains(&lse), target.machine().features & Machine::LSE != 0);
+    }
+}

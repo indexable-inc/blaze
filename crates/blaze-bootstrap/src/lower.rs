@@ -18,7 +18,7 @@ use blaze_id::ItemKey as ScopeItemKey;
 use blaze_ids::{ContentId, Hasher};
 use blaze_lir::func::{FnAttrs, Inline};
 use blaze_own::{Alloc, DropWith, LinearGuard, cap};
-use blaze_scope::names::Written;
+use blaze_scope::names::{PathError, Resolved, Why, Written};
 use blaze_scope::resolve::Names;
 use blaze_surface::{DefKind, ItemDetail, Namespace, PathKind};
 use blaze_typeck::dyn_compat::{FnFacts, MemberFacts, MemberShape, Receiver};
@@ -231,8 +231,7 @@ pub enum ConstContext {
     Argument(PTy),
 }
 
-/// Bounds can be grouped by subject because projection lookup only consumes
-/// one parameter at a time. Keep the source order within each group.
+/// Group bounds by their subject, preserving source order within each group.
 struct ParamBounds<'a> {
     traits: Buffer<'a, (ItemKey, List)>,
     preliminary: usize,
@@ -246,6 +245,9 @@ pub struct ParamScope<'a> {
     entries: Buffer<'a, ParamEntry>,
     by_name: Map<Name, usize, FixedState, Alloc<'a>>,
     bounds: Buffer<'a, ParamBounds<'a>>,
+    // For chains like T::A::B the next subject is the interned projection,
+    // including its GAT arguments, rather than a parameter ordinal.
+    projection_bounds: Map<PTy, ParamBounds<'a>, FixedState, Alloc<'a>>,
     pub parent_count: u32,
     pub own_count: u32,
     pub declared_count: u32,
@@ -259,7 +261,7 @@ pub struct ParamScope<'a> {
     pub body_owner: Option<ItemKey>,
     pub body_modules: Buffer<'a, ScopeItemKey>,
     pub signature_owner: Option<ItemKey>,
-    pub pending_expr: Option<(ItemKey, BodyRange, Option<ScopeId>, ConstContext)>,
+    pub pending_exprs: Buffer<'a, (ItemKey, BodyRange, Option<ScopeId>, ConstContext)>,
     pub pending_bound: Option<ItemKey>,
     /// Set only while walking the output. Nested `impl Trait` occurrences
     /// share the defining function and are numbered in source preorder.
@@ -275,6 +277,7 @@ impl<'a> ParamScope<'a> {
             entries: Buffer::new_in(alloc),
             by_name: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
             bounds: Buffer::new_in(alloc),
+            projection_bounds: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
             parent_count: 0,
             own_count: 0,
             declared_count: 0,
@@ -284,7 +287,7 @@ impl<'a> ParamScope<'a> {
             body_owner: None,
             body_modules: Buffer::new_in(alloc),
             signature_owner: None,
-            pending_expr: None,
+            pending_exprs: Buffer::new_in(alloc),
             pending_bound: None,
             return_owner: None,
             return_bounds: Buffer::new_in(alloc),
@@ -302,6 +305,12 @@ impl<'a> ParamScope<'a> {
         child.bounds.reserve(parent.bounds.len());
         for group in parent.bounds.iter() {
             child.bounds.push(ParamBounds {
+                traits: Buffer::from_slice_in(&group.traits, alloc),
+                preliminary: 0,
+            });
+        }
+        for (&subject, group) in parent.projection_bounds.iter() {
+            child.projection_bounds.insert(subject, ParamBounds {
                 traits: Buffer::from_slice_in(&group.traits, alloc),
                 preliminary: 0,
             });
@@ -385,14 +394,14 @@ impl<'a> ParamScope<'a> {
     }
 
     pub(crate) fn retain_preliminary_bounds(&mut self) {
-        for group in self.bounds.iter_mut() {
+        for group in self.bounds.iter_mut().chain(self.projection_bounds.values_mut()) {
             group.traits.retain(|&(_, args)| args.len == 1);
             group.preliminary = group.traits.len();
         }
     }
 
     pub(crate) fn remove_preliminary_bounds(&mut self) {
-        for group in self.bounds.iter_mut() {
+        for group in self.bounds.iter_mut().chain(self.projection_bounds.values_mut()) {
             let start = group.preliminary;
             if start == 0 {
                 continue;
@@ -415,6 +424,30 @@ impl<'a> ParamScope<'a> {
         }
     }
 
+    fn type_param(&self, name: Name) -> Option<ParamEntry> {
+        self.lookup(name).filter(|entry: &ParamEntry| !entry.is_const)
+    }
+
+    /// A block type hides the parameter both as a bare type and as a path head.
+    fn head_param(
+        &self,
+        view: &ZirBodyView<'_>,
+        path: form::PathRef,
+        head: Segment,
+        ctx: &dyn LowerContext<'_>,
+    ) -> Result<Option<ParamEntry>, Refused> {
+        if path.absolute || head.kind != SegKind::Ident {
+            return Ok(None);
+        }
+        let Some(id) = head.name else { return Ok(None) };
+        let name = view.name_text(id)?;
+        Ok(self.type_param(Name::of(name)).filter(|_: &ParamEntry| {
+            !self.body_owner.zip(path.scope).is_some_and(
+                |(owner, block): (ItemKey, ScopeId)| ctx.block_shadows_type(owner, block, name),
+            )
+        }))
+    }
+
     pub fn total_count(&self) -> u32 {
         self.parent_count.saturating_add(self.own_count)
     }
@@ -434,7 +467,7 @@ pub trait LowerContext<'n> {
         ns: Namespace,
         written: Written<'_, &str>,
         alloc: Alloc<'_>,
-    ) -> Result<blaze_scope::names::Resolved, blaze_scope::names::PathError>;
+    ) -> Result<Resolved, PathError>;
     /// Signatures borrow the item's marks. Expanded bodies carry their own in ZIR.
     fn text_marks(&self) -> Option<blaze_scope::crate_roots::TextMarks<'n>> {
         None
@@ -570,17 +603,43 @@ pub fn lower_predicates<'n>(
     } else {
         ctx.lang_item(LangItem::Sized)
     };
-    let mut where_sizes = Buffer::new_in(alloc);
+    let mut param_sizes: Buffer<'n, Sizing> = Buffer::new_in(alloc);
 
     // 1. Collect `?Sized` relaxations from `where` clauses first so implicit `Sized` is accurate.
     if let Ok(where_rows) = view.rows(view.list(head::WHERE)) {
         for &node in where_rows {
             if let Ok(WherePred::Type { ty, bounds, .. }) = WherePred::decode(node) {
-                let subj = lower_type_ref(view, ty, module, ctx, scope, None, tys, alloc)?;
+                // Leave unrelated subjects (including projections that need
+                // inline bounds) for the full predicate pass below.
                 let sizing = written_size(view, bounds, module, ctx, alloc);
-                if sizing != Sizing::Default {
-                    where_sizes.push((subj, sizing));
+                if sizing == Sizing::Default {
+                    continue;
                 }
+                // Projections cannot be bare parameters. Defer them until
+                // inline bounds are available, but still lower module paths
+                // since a qualified alias can expand to a parameter.
+                if let TypeRef::Path(pid) = view.ty(ty)? {
+                    let path = view.path(pid)?;
+                    let segments = view.segments(path)?;
+                    if segments.len() > 1 {
+                        let head = Segment::decode(segments[0])?;
+                        if matches!(head.kind, SegKind::SelfTy | SegKind::Anchor)
+                            || scope.head_param(view, path, head, ctx)?.is_some()
+                        {
+                            continue;
+                        }
+                    }
+                }
+                let subj = lower_type_ref(view, ty, module, ctx, scope, None, tys, alloc)?;
+                let PNode::Param(index) = tys.view().node(subj)? else { continue };
+                if index < scope.parent_count || index >= scope.total_count() {
+                    continue;
+                }
+                let slot = (index - scope.parent_count) as usize;
+                if slot >= param_sizes.len() {
+                    param_sizes.resize(slot + 1, Sizing::Default);
+                }
+                param_sizes[slot] = param_sizes[slot].merge(sizing);
             }
         }
     }
@@ -600,12 +659,9 @@ pub fn lower_predicates<'n>(
                 GenericParam::Lifetime { .. } => {}
                 GenericParam::Type { bounds, .. } => {
                     let param_ty = tys.intern(PNode::Param(own_param_idx))?;
-                    let mut sizing = written_size(view, bounds, module, ctx, alloc);
-                    for &(subj, written) in where_sizes.iter() {
-                        if subj == param_ty && sizing != Sizing::Explicit {
-                            sizing = written;
-                        }
-                    }
+                    let inline_size = written_size(view, bounds, module, ctx, alloc);
+                    let slot = (own_param_idx - scope.parent_count) as usize;
+                    let sizing = inline_size.merge(param_sizes.get(slot).copied().unwrap_or(Sizing::Default));
                     if let Some(sized) = sizing.implied(ctx, sized_trait) {
                         let args = tys.intern_list(&[param_ty])?;
                         out_clauses.push(PClause::Trait { trait_: sized, args });
@@ -805,6 +861,16 @@ enum Sizing {
 }
 
 impl Sizing {
+    fn merge(self, other: Self) -> Self {
+        if self == Self::Explicit || other == Self::Explicit {
+            Self::Explicit
+        } else if self == Self::Relaxed || other == Self::Relaxed {
+            Self::Relaxed
+        } else {
+            Self::Default
+        }
+    }
+
     fn implied(self, ctx: &dyn LowerContext<'_>, sized: Option<ItemKey>) -> Option<ItemKey> {
         let sized = sized?;
         match self {
@@ -1097,8 +1163,16 @@ fn emit_trait_bound(
 ) -> Result<(), Refused> {
     out.push(PClause::Trait { trait_, args });
     if let Some(&subject) = tys.view().list(args)?.first() {
-        if let PNode::Param(index) = tys.view().node(subject)? {
+        let node = tys.view().node(subject)?;
+        if let PNode::Param(index) = node {
             scope.push_trait_bound(index, trait_, args);
+        } else if let PNode::Alias { .. } = node {
+            let alloc = *scope.bounds.allocator();
+            let group = scope.projection_bounds.entry(subject).or_insert_with(|| ParamBounds {
+                traits: Buffer::new_in(alloc),
+                preliminary: 0,
+            });
+            group.traits.push((trait_, args));
         }
     }
     Ok(())
@@ -1362,11 +1436,11 @@ pub fn collect_positional_generic_args<'n>(
             let expected = declaration.and_then(|item| ctx.const_param_ty(item, index));
             match GenericArg::decode(an)? {
                 GenericArg::Type(t) => {
-                    if expected.is_some_and(|ty| {
-                        matches!(ctx.body_types().unwrap_or_else(|| tys.view()).node(ty), Ok(PNode::Uint(UintTy::Usize)))
-                    }) {
+                    if expected.is_some() {
                         if let TypeRef::Path(pid) = view.ty(t)? {
-                            out.push(lower_path_type(view, pid, module, ctx, scope, None, tys, alloc, true)?);
+                            out.push(lower_path_type(
+                                view, pid, module, ctx, scope, impl_trait_clauses.as_deref_mut(), tys, alloc, expected,
+                            )?);
                             continue;
                         }
                     }
@@ -1454,7 +1528,7 @@ fn lower_const_argument<'n>(
                 }
             }
         } else if matches!(node, PNode::Adt(..) | PNode::Uint(UintTy::Usize)) {
-            let folded = lower_const_expr_arg(view, c, module, ctx, scope, tys, alloc)?;
+            let folded = lower_const_expr_arg(view, c, block, module, ctx, scope, tys, alloc)?;
             if matches!(tys.view().node(folded)?, PNode::ConstValue { ty: found, .. } if found == ty) {
                 return Ok(folded);
             }
@@ -1495,7 +1569,7 @@ fn lower_usize_expr<'n>(
             }
         }
     }
-    let ty = lower_const_expr_arg(view, c, module, ctx, scope, tys, alloc)?;
+    let ty = lower_const_expr_arg(view, c, block, module, ctx, scope, tys, alloc)?;
     if matches!(tys.view().node(ty)?, PNode::Error) {
         return deferred_const(view, c, block, ConstContext::ArrayLength, ctx, scope, tys);
     }
@@ -1528,7 +1602,11 @@ fn deferred_const<'n>(
         } else if let Some(bits) = ctx.eval_const_u64(key) {
             return Ok(tys.usize_value(bits)?);
         }
-        scope.pending_expr = Some((key, range, block, expected));
+        if !scope.pending_exprs.iter().any(
+            |entry: &(ItemKey, BodyRange, Option<ScopeId>, ConstContext)| entry.0 == key,
+        ) {
+            scope.pending_exprs.push((key, range, block, expected));
+        }
     }
     Ok(tys.intern(PNode::Error)?)
 }
@@ -1537,6 +1615,7 @@ fn deferred_const<'n>(
 fn lower_const_expr_arg<'n>(
     view: &ZirBodyView<'_>,
     c: ConstIdx,
+    block: Option<ScopeId>,
     module: ScopeItemKey,
     ctx: &dyn LowerContext<'n>,
     scope: &ParamScope<'n>,
@@ -1566,7 +1645,7 @@ fn lower_const_expr_arg<'n>(
         return Ok(tys.usize_value(value)?);
     }
     if trimmed.ends_with(')') {
-        if let Some(bytes) = integer_size_bound(trimmed, module, ctx, scope, tys.view(), alloc) {
+        if let Some(bytes) = integer_size_bound(trimmed, block, module, ctx, scope, tys.view(), alloc) {
             return Ok(tys.usize_value(u64::from(bytes))?);
         }
     }
@@ -1699,11 +1778,50 @@ fn literal_array_length<'n>(
     u64::try_from(evaluate(&view, view.body()?.0, width, 0)?).ok()
 }
 
+/// A builtin can itself be imported under a different spelling. Only a module
+/// or an absent binding permits falling back to the written name.
+fn resolved_primitive(name: &str, resolution: Result<Resolved, PathError>) -> Option<Prim> {
+    match resolution {
+        Ok(found) => {
+            let def = found.whole(1)?;
+            if def.kind == DefKind::Module {
+                return parse_prim(name);
+            }
+            let blaze_scope::Builtin::Named(builtin) = blaze_scope::builtin_of(def.key)? else {
+                return None;
+            };
+            parse_prim(builtin)
+        }
+        Err(error) if error.why == Why::NotFound => parse_prim(name),
+        Err(_) => None,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn const_u8_does_not_shadow_primitive_u8() {
+    let arena = blaze_own::HeapArena::new();
+    let mut tys = PortableTys::new_in(arena.alloc());
+    let mut scope = ParamScope::empty(arena.alloc());
+    let name = Name::of("u8");
+    let usize_ty = tys.intern(PNode::Uint(UintTy::Usize)).unwrap();
+    scope.push_entry(ParamEntry { name, index: 0, is_const: true, const_ty: Some(usize_ty) });
+    assert!(scope.lookup(name).unwrap().is_const);
+    assert!(scope.type_param(name).is_none());
+    let absent = PathError { module: ScopeItemKey(ContentId([0; 32])), at: 0, why: Why::NotFound };
+    assert!(matches!(resolved_primitive("u8", Err(absent)), Some(Prim::Uint(UintTy::U8))));
+
+    let mut types = ParamScope::empty(arena.alloc());
+    types.push_entry(ParamEntry { name, index: 0, is_const: false, const_ty: None::<PTy> });
+    assert!(types.type_param(name).is_some());
+}
+
 /// Integer byte conversions declare their lengths with `size_of::<Self>()`.
 /// Resolve the callee before folding so a shadowing function is never treated
 /// as core's size query. Widths come from the target, including for usize.
 fn integer_size_bound<'n>(
     source: &str,
+    block: Option<ScopeId>,
     module: ScopeItemKey,
     ctx: &dyn LowerContext<'n>,
     scope: &ParamScope<'n>,
@@ -1712,6 +1830,8 @@ fn integer_size_bound<'n>(
 ) -> Option<u8> {
     use blaze_expand::TokenKind;
     let names = ctx.names();
+    let module = block.and_then(|s: ScopeId| scope.body_modules.get(s.0 as usize)).copied().unwrap_or(module);
+    let local = scope.body_owner.zip(block);
     let krate = names.crate_of(module)?;
     let tokens = blaze_expand::lex(source, names.edition(krate), alloc).ok()?;
     let [callee, a, b, lt, arg, gt, open, close] = tokens.tokens() else { return None };
@@ -1725,14 +1845,24 @@ fn integer_size_bound<'n>(
         return None;
     }
     let written = Written { kind: PathKind::Plain, segments: &[tokens.text_of(callee)] };
-    let def = names.path(module, Namespace::Values, written, alloc).ok()?.whole(1)?;
+    let Ok(callee_path) = ctx.path(local, module, Namespace::Values, written, alloc) else {
+        return None;
+    };
+    let def = callee_path.whole(1)?;
     let item = ctx.items().get(&to_tc_key(def.key))?;
     if names.krate(item.krate).name != "core" || item.name != Some("size_of") {
         return None;
     }
     let node = match tokens.text_of(arg) {
         "Self" => types.node(scope.self_ty?).ok()?,
-        text => pnode_of_prim(parse_prim(text)?),
+        text => {
+            if scope.type_param(Name::of(text)).is_some() {
+                return None;
+            }
+            let written = Written { kind: PathKind::Plain, segments: &[text] };
+            let resolution = ctx.path(local, module, Namespace::Types, written, alloc);
+            pnode_of_prim(resolved_primitive(text, resolution)?)
+        }
     };
     let bits = names.krate(krate).cfg.atoms().iter()
         .find(|(name, _)| *name == "target_pointer_width")?.1?.parse::<u8>().ok()?;
@@ -1882,7 +2012,7 @@ pub fn lower_type_ref<'n>(
             PNode::FnPtr(interned, header)
         }
         TypeRef::Path(pid) => {
-            return lower_path_type(view, pid, module, ctx, scope, impl_trait_clauses, tys, alloc, false);
+            return lower_path_type(view, pid, module, ctx, scope, impl_trait_clauses, tys, alloc, None::<PTy>);
         }
         TypeRef::Dyn(bounds) => {
             return lower_dyn_type(view, bounds, module, ctx, scope, tys, alloc);
@@ -2162,6 +2292,112 @@ fn lower_dyn_type<'n>(
     Ok(tys.dynamic(&preds)?)
 }
 
+/// Each segment projects from the preceding result. A qualified trait applies
+/// only to the first step, then the projection's own bounds determine the next.
+fn lower_projections<'n>(
+    view: &ZirBodyView<'_>,
+    pid: PathIdx,
+    first: Segment,
+    mut subject: PTy,
+    module: ScopeItemKey,
+    ctx: &dyn LowerContext<'n>,
+    scope: &mut ParamScope<'n>,
+    mut impl_trait_clauses: Option<&mut Buffer<'n, PClause>>,
+    tys: &mut PortableTys<'_>,
+    alloc: Alloc<'n>,
+) -> Result<PTy, Refused> {
+    let pr = view.path(pid)?;
+    let range = view.site(view.path_range(pid)?)?;
+    let segments = view.segments(pr)?;
+    let mut all_args: Buffer<'n, PTy> = Buffer::new_in(alloc);
+    for (index, &node) in segments.iter().enumerate().skip(1) {
+        let seg = Segment::decode(node)?;
+        let id = seg.name.ok_or(Refused::Form { what: "missing associated type name", range })?;
+        let name = Name::of(view.name_text(id)?);
+        all_args.clear();
+        let mut candidate: Option<(ItemKey, List)> = None;
+        if let Some(tr_ty) = first.trait_.filter(|_: &TypeId| index == 1) {
+            let TypeRef::Path(tr_pid) = view.ty(tr_ty)? else {
+                return Err(Refused::Form { what: "expected trait path in projection", range });
+            };
+            let (trait_, tr_seg) = resolve_trait_path_key(view, tr_pid, scope.body_owner, module, ctx, alloc)
+                .ok_or(Refused::Form { what: "unresolved trait in projection", range })?;
+            all_args.push(subject);
+            collect_positional_generic_args(
+                view, tr_seg.args, Some(trait_), 0, pr.scope, module, ctx, scope,
+                impl_trait_clauses.as_deref_mut(), tys, &mut all_args, alloc,
+            )?;
+            let args = tys.intern_list(&all_args)?;
+            candidate = declaring_trait(trait_, args, name, ctx, tys, range)?;
+        } else {
+            // The enclosing trait also binds Self, even without a written
+            // where-clause. Do not use that binding for an unrelated T in
+            // a blanket impl whose Self happens to be T.
+            let mut self_head = first.kind == SegKind::SelfTy;
+            if let Some(anchor) = first.ty.filter(|_: &TypeId| index == 1 && first.kind == SegKind::Anchor) {
+                if let TypeRef::Path(anchor_pid) = view.ty(anchor)? {
+                    if let [head] = view.segments(view.path(anchor_pid)?)? {
+                        self_head = Segment::decode(*head)?.kind == SegKind::SelfTy;
+                    }
+                }
+            }
+            let mut indexing_self: Option<(ItemKey, List)> = None;
+            if index == 1 && self_head {
+                if let Some(trait_) = scope.self_trait.or_else(|| scope.self_impl.map(|(key, _)| key)) {
+                    if let Some((_, rest)) = scope.self_impl {
+                        all_args.push(subject);
+                        all_args.extend_from_slice(tys.view().list(rest)?);
+                    } else {
+                        let count = if scope.parent_count == 0 { scope.total_count() } else { scope.parent_count };
+                        for i in 0..count {
+                            all_args.push(tys.intern(scope.identity_param(i))?);
+                        }
+                    }
+                    let args = tys.intern_list(&all_args)?;
+                    candidate = declaring_trait(trait_, args, name, ctx, tys, range)?;
+                    if first.kind == SegKind::SelfTy && segments.len() == 2 {
+                        // Plain Self::Assoc can occur while indexing this trait.
+                        indexing_self = Some((trait_, args));
+                    }
+                }
+            }
+            let bounds = if let PNode::Param(i) = tys.view().node(subject)? {
+                scope.bounds.get(i as usize)
+            } else {
+                scope.projection_bounds.get(&subject)
+            };
+            if let Some(group) = bounds {
+                for &(trait_, args) in group.traits.iter() {
+                    if let Some(found) = declaring_trait(trait_, args, name, ctx, tys, range)? {
+                        if candidate.is_some() && candidate != Some(found) {
+                            return Err(Refused::Form { what: "ambiguous associated type", range });
+                        }
+                        candidate = Some(found);
+                    }
+                }
+            }
+            candidate = candidate.or(indexing_self);
+        }
+        let Some((trait_, base)) = candidate else {
+            // The preliminary predicate pass can encounter U::Item before U's
+            // bound. Only plain, single-step shorthand participates in recovery.
+            if first.kind != SegKind::Anchor && segments.len() == 2 {
+                return Ok(tys.intern(PNode::Error)?);
+            }
+            return Err(Refused::Form { what: "unresolved associated type", range });
+        };
+        all_args.clear();
+        all_args.extend_from_slice(tys.view().list(base)?);
+        collect_positional_generic_args(
+            view, seg.args, ctx.assoc_type(trait_, name), 0, pr.scope, module, ctx, scope,
+            impl_trait_clauses.as_deref_mut(), tys, &mut all_args, alloc,
+        )?;
+        let args = tys.intern_list(&all_args)?;
+        subject = tys.intern(PNode::Alias { trait_, name, args })?;
+    }
+    Ok(subject)
+}
+
 fn lower_path_type<'n>(
     view: &ZirBodyView<'_>,
     pid: PathIdx,
@@ -2171,7 +2407,7 @@ fn lower_path_type<'n>(
     mut impl_trait_clauses: Option<&mut Buffer<'n, PClause>>,
     tys: &mut PortableTys<'_>,
     alloc: Alloc<'n>,
-    expects_usize: bool,
+    expected_const: Option<PTy>,
 ) -> Result<PTy, Refused> {
     let pr = view.path(pid)?;
     // A local type alias or use can occur inside a nested generic argument.
@@ -2183,109 +2419,25 @@ fn lower_path_type<'n>(
 
     let first_seg = Segment::decode(seg_nodes[0])?;
 
-    // 1. Anchored qualified path: `<T as Trait<Args>>::Assoc<GatArgs>`.
-    if first_seg.kind == SegKind::Anchor {
-        let Some(anchor_ty_id) = first_seg.ty else {
-            return Ok(tys.intern(PNode::Error)?);
-        };
-        let self_ty = lower_type_ref(view, anchor_ty_id, module, ctx, scope, None, tys, alloc)?;
-        let Some(tr_ty_id) = first_seg.trait_.filter(|_| seg_nodes.len() >= 2) else {
-            return Ok(self_ty);
-        };
-        let Ok(TypeRef::Path(tr_pid)) = view.ty(tr_ty_id) else {
-            return Ok(self_ty);
-        };
-        if let Some((trait_, tr_seg)) = resolve_trait_path_key(view, tr_pid, scope.body_owner, module, ctx, alloc) {
-            let assoc_seg = Segment::decode(seg_nodes[1])?;
-            let assoc_name = assoc_seg
-                .name
-                .and_then(|n| view.name_text(n).ok())
-                .map_or(Name::of(""), Name::of);
-            let mut all_args = Buffer::new_in(alloc);
-            all_args.push(self_ty);
-            collect_positional_generic_args(
-                view,
-                tr_seg.args,
-                Some(trait_),
-                0,
-                pr.scope,
-                module,
-                ctx,
-                scope,
-                impl_trait_clauses.as_deref_mut(),
-                tys,
-                &mut all_args,
-                alloc,
-            )?;
-            collect_positional_generic_args(
-                view,
-                assoc_seg.args,
-                ctx.assoc_type(trait_, assoc_name),
-                0,
-                pr.scope,
-                module,
-                ctx,
-                scope,
-                impl_trait_clauses.as_deref_mut(),
-                tys,
-                &mut all_args,
-                alloc,
-            )?;
-            let args_list = tys.intern_list(&all_args)?;
-            return Ok(tys.intern(PNode::Alias { trait_, name: assoc_name, args: args_list })?);
-        }
-        return Ok(self_ty);
-    }
-
-    // 2. Leading `Self` or `Self::Assoc`.
-    if first_seg.kind == SegKind::SelfTy {
-        let Some(self_ty) = scope.self_ty else {
+    // A qualified path or leading Self supplies the projection's subject.
+    if first_seg.kind == SegKind::Anchor || first_seg.kind == SegKind::SelfTy {
+        let subject = if first_seg.kind == SegKind::Anchor {
+            let Some(anchor) = first_seg.ty else {
+                return Err(Refused::Form { what: "missing projection anchor", range: view.site(view.path_range(pid)?)? });
+            };
+            lower_type_ref(view, anchor, module, ctx, scope, None, tys, alloc)?
+        } else if let Some(self_ty) = scope.self_ty {
+            self_ty
+        } else {
             return Ok(tys.intern(PNode::Error)?);
         };
         if seg_nodes.len() == 1 {
-            return Ok(self_ty);
-        }
-        if let Some(trait_) = scope.self_trait.or_else(|| scope.self_impl.map(|(key, _)| key)) {
-            let assoc_seg = Segment::decode(seg_nodes[1])?;
-            let assoc_name = assoc_seg
-                .name
-                .and_then(|n| view.name_text(n).ok())
-                .map_or(Name::of(""), Name::of);
-            let mut all_args = Buffer::new_in(alloc);
-            // Inside a trait, `Self` is `Param(0)` and trait's own params are `Param(1..n)`.
-            if let Some((_, rest)) = scope.self_impl {
-                all_args.push(self_ty);
-                all_args.extend_from_slice(tys.view().list(rest)?);
-            } else {
-                let trait_params = if scope.parent_count == 0 { scope.total_count() } else { scope.parent_count };
-                for i in 0..trait_params {
-                    all_args.push(tys.intern(scope.identity_param(i))?);
-                }
+            if first_seg.trait_.is_some() {
+                return Err(Refused::Form { what: "missing associated type", range: view.site(view.path_range(pid)?)? });
             }
-            let args = tys.intern_list(&all_args)?;
-            let range = view.site(view.path_range(pid)?)?;
-            let (trait_, base) = declaring_trait(trait_, args, assoc_name, ctx, tys, range)?
-                .unwrap_or((trait_, args));
-            all_args.clear();
-            all_args.extend_from_slice(tys.view().list(base)?);
-            collect_positional_generic_args(
-                view,
-                assoc_seg.args,
-                ctx.assoc_type(trait_, assoc_name),
-                0,
-                pr.scope,
-                module,
-                ctx,
-                scope,
-                impl_trait_clauses.as_deref_mut(),
-                tys,
-                &mut all_args,
-                alloc,
-            )?;
-            let args_list = tys.intern_list(&all_args)?;
-            return Ok(tys.intern(PNode::Alias { trait_, name: assoc_name, args: args_list })?);
+            return Ok(subject);
         }
-        return Ok(tys.intern(PNode::Error)?);
+        return lower_projections(view, pid, first_seg, subject, module, ctx, scope, impl_trait_clauses, tys, alloc);
     }
 
     // Collect plain segment names and decoded segments.
@@ -2303,61 +2455,22 @@ fn lower_path_type<'n>(
         decoded_segs.push(seg);
     }
 
-    // A block type hides the parameter both as a bare type and as a path head.
-    let head_param = if !pr.absolute && first_seg.kind == SegKind::Ident {
-        seg_texts.first().and_then(|&head| {
-            scope.lookup(Name::of(head)).filter(|entry| {
-                entry.is_const || !scope.body_owner.zip(pr.scope)
-                    .is_some_and(|(owner, block)| ctx.block_shadows_type(owner, block, head))
-            })
-        })
-    } else {
-        None
-    };
-
-    // Resolve T::Assoc through the parameter's bounds before module lookup.
-    let associated = decoded_segs.len() == 2 && seg_texts.len() == 2;
-    if let Some(param) = head_param.filter(|p| associated && !p.is_const) {
-        let name = Name::of(seg_texts[1]);
-        let mut candidate = None;
-        let bounds = scope.bounds.get(param.index as usize).map_or(&[][..], |group| group.traits.as_slice());
-        for &(trait_, args) in bounds {
-            if let Some((trait_, args)) = declaring_trait(
-                trait_, args, name, ctx, tys, view.site(view.path_range(pid)?)?,
-            )? {
-                if candidate.is_some() && candidate != Some((trait_, args)) {
-                    return Err(Refused::Form {
-                        what: "ambiguous associated type", range: view.site(view.path_range(pid)?)?,
-                    });
-                }
-                candidate = Some((trait_, args));
-            }
-        }
-        if let Some((trait_, args)) = candidate {
-            let mut all_args = Buffer::new_in(alloc);
-            all_args.extend_from_slice(tys.view().list(args)?);
-            collect_positional_generic_args(
-                view, decoded_segs[1].args, ctx.assoc_type(trait_, name), 0, pr.scope,
-                module, ctx, scope, impl_trait_clauses.as_deref_mut(), tys, &mut all_args, alloc,
-            )?;
-            let args = tys.intern_list(&all_args)?;
-            return Ok(tys.intern(PNode::Alias { trait_, name, args })?);
+    // A bare argument like Array<N> parses as a type path even in a declared const slot.
+    let single = !pr.absolute && decoded_segs.len() == 1 && first_seg.kind == SegKind::Ident && seg_texts.len() == 1;
+    if single && expected_const.is_some() {
+        if let Some(param) = scope.lookup(Name::of(seg_texts[0])).filter(|p: &ParamEntry| p.is_const) {
+            return Ok(tys.intern(PNode::ConstParam(param.index))?);
         }
     }
 
-    // 3. Single plain identifier: primitive or lexical generic parameter.
-    if !pr.absolute && decoded_segs.len() == 1 && first_seg.kind == SegKind::Ident && seg_texts.len() == 1 {
-        let name = seg_texts[0];
-        if let Some(prim) = parse_prim(name) {
-            return Ok(tys.intern(pnode_of_prim(prim))?);
+    // 3. Lexical generic parameters precede module bindings and builtins.
+    if let Some(param) = scope.head_param(view, pr, first_seg, ctx)? {
+        if seg_nodes.len() > 1 {
+            let subject = tys.intern(PNode::Param(param.index))?;
+            return lower_projections(view, pid, first_seg, subject, module, ctx, scope, impl_trait_clauses, tys, alloc);
         }
-        if let Some(entry) = head_param {
-            let node = if entry.is_const {
-                PNode::ConstParam(entry.index)
-            } else {
-                PNode::Param(entry.index)
-            };
-            return Ok(tys.intern(node)?);
+        if single {
+            return Ok(tys.intern(PNode::Param(param.index))?);
         }
     }
 
@@ -2372,15 +2485,29 @@ fn lower_path_type<'n>(
         });
     };
     let written = Written { kind, segments: &seg_texts };
-    let Ok(resolved) = ctx.path(scope.body_owner.zip(pr.scope), site, Namespace::Types, written, alloc) else {
+    let resolution = ctx.path(scope.body_owner.zip(pr.scope), site, Namespace::Types, written, alloc);
+    if single {
+        if let Some(prim) = resolved_primitive(seg_texts[0], resolution) {
+            return Ok(tys.intern(pnode_of_prim(prim))?);
+        }
+    }
+    let Ok(resolved) = resolution else {
+        if matches!(resolution, Err(error) if error.why == Why::Ambiguous) {
+            return Err(Refused::Form {
+                what: "ambiguous type path", range: view.site(view.path_range(pid)?)?,
+            });
+        }
         // Rust parses a bare identifier in angle brackets as a type. If it
         // names only a value, recover its const kind before checking arguments.
         // Body turbofish arguments arrive individually, without the outer
         // declaration. signature_usize checks the resolved constant's type.
-        if !pr.absolute && seg_texts.len() == 1 && first_seg.kind == SegKind::Ident {
+        if single {
             let def = ctx.path(scope.body_owner.zip(pr.scope), site, Namespace::Values, written, alloc)
                 .ok().and_then(|value| value.whole(1));
             if let Some(def) = def {
+                let expects_usize = expected_const.is_some_and(|ty: PTy| {
+                    matches!(ctx.body_types().unwrap_or_else(|| tys.view()).node(ty), Ok(PNode::Uint(UintTy::Usize)))
+                });
                 let pending = if expects_usize || scope.body_owner.is_some() {
                     Some(&mut scope.pending_bound)
                 } else {
@@ -2533,13 +2660,23 @@ fn type_path_site(
     path_site(ctx.names(), module, mark, first, supers)
 }
 
+/// Resolved identities used to classify explicit method receivers.
+#[derive(Clone, Copy, Default)]
+pub struct ReceiverItems {
+    pub pin: Option<ItemKey>,
+    pub owned_box: Option<ItemKey>,
+    pub rc: Option<ItemKey>,
+    pub arc: Option<ItemKey>,
+    pub global_alloc: Option<ItemKey>,
+}
+
 /// Lowers `Param` list of a function or method (including `self`, `&self`, `&mut self`,
 /// `self: Box<Self>`, and trailing `using` capability parameters).
 pub fn lower_fn_params<'n>(
     view: &ZirBodyView<'_>,
     module: ScopeItemKey,
     ctx: &dyn LowerContext<'n>,
-    pin: Option<ItemKey>,
+    receivers: ReceiverItems,
     scope: &mut ParamScope<'n>,
     predicates: &mut Buffer<'n, PClause>,
     tys: &mut PortableTys<'_>,
@@ -2591,7 +2728,7 @@ pub fn lower_fn_params<'n>(
                             )?,
                             None => base_self,
                         };
-                        receiver = typed_receiver(tys.view(), typed, base_self, pin)?;
+                        receiver = typed_receiver(tys.view(), typed, base_self, receivers)?;
                         typed
                     }
                     SelfKind::No => base_self,
@@ -2622,28 +2759,53 @@ pub fn lower_fn_params<'n>(
     Ok((inputs, using_params, self_param, receiver))
 }
 
-/// A typed receiver still contributes a virtual slot when it borrows Self
-/// through Pin (notably Future::poll). Match resolved types so aliases work.
+/// Recognize a single borrowing or owning pointer to Self under any Pin layers.
 fn typed_receiver(
     tys: PTys<'_>,
     mut ty: PTy,
     self_ty: PTy,
-    pin: Option<ItemKey>,
+    receivers: ReceiverItems,
 ) -> Result<Receiver, Refused> {
-    if ty == self_ty {
-        return Ok(Receiver::Value);
-    }
     let mut pinned = false;
     loop {
+        if ty == self_ty {
+            return Ok(if pinned { Receiver::Other } else { Receiver::Value });
+        }
         match tys.node(ty)? {
-            PNode::Adt(item, args) if Some(item) == pin => {
+            PNode::Adt(item, args) if Some(item) == receivers.pin => {
                 let [inner] = tys.list(args)? else { return Ok(Receiver::Other) };
                 pinned = true;
                 ty = *inner;
             }
+            PNode::Adt(item, args) => {
+                let owner = if Some(item) == receivers.owned_box {
+                    Receiver::Box
+                } else if Some(item) == receivers.rc {
+                    Receiver::Rc
+                } else if Some(item) == receivers.arc {
+                    Receiver::Arc
+                } else {
+                    return Ok(Receiver::Other);
+                };
+                let args = tys.list(args)?;
+                if args.first().copied() != Some(self_ty) {
+                    return Ok(Receiver::Other);
+                }
+                if let [_, allocator] = args {
+                    let PNode::Adt(global, _) = tys.node(*allocator)? else {
+                        return Ok(Receiver::Other);
+                    };
+                    if Some(global) != receivers.global_alloc {
+                        return Ok(Receiver::Other);
+                    }
+                } else if args.len() != 1 {
+                    return Ok(Receiver::Other);
+                }
+                return Ok(if pinned { Receiver::PinOfPointer } else { owner });
+            }
             PNode::Ref(mutbl, inner) if inner == self_ty => {
                 return Ok(match (pinned, mutbl) {
-                    (true, _) => Receiver::PinOfPointer,
+                    (true, Mutbl::Mut) | (true, Mutbl::Not) => Receiver::PinOfPointer,
                     (false, Mutbl::Mut) => Receiver::RefMut,
                     (false, Mutbl::Not) => Receiver::Ref,
                 });
@@ -2651,13 +2813,53 @@ fn typed_receiver(
             PNode::Bool | PNode::Char | PNode::Int(..) | PNode::Uint(..) | PNode::Float(..) | PNode::Str
             | PNode::Never | PNode::Tuple(..) | PNode::Record(..) | PNode::Union(..) | PNode::Ref(..)
             | PNode::OutRef(..) | PNode::Ptr(..) | PNode::Array(..) | PNode::Slice(..) | PNode::Pat(..)
-            | PNode::Adt(..) | PNode::FnDef(..) | PNode::FnPtr(..) | PNode::Closure { .. } | PNode::Future(..)
+            | PNode::FnDef(..) | PNode::FnPtr(..) | PNode::Closure { .. } | PNode::Future(..)
             | PNode::Coroutine { .. } | PNode::Param(..) | PNode::Alias { .. } | PNode::Opaque(..)
             | PNode::Infer | PNode::Error | PNode::ConstValue { .. } | PNode::ConstParam(..)
             | PNode::Dynamic(..) | PNode::ExTrait(..) | PNode::ExProj { .. } | PNode::ExAuto(..)
             | PNode::Foreign(..) => return Ok(Receiver::Other),
         }
     }
+}
+
+/// In a projection only the direct Self in the subject position is exempt.
+/// Trait and associated-type arguments are still part of the signature.
+fn signature_names_self(tys: PTys<'_>, inputs: &[PTy], output: PTy) -> Result<bool, Refused> {
+    let scratch = blaze_own::HeapArena::new();
+    let alloc = scratch.alloc();
+    let mut work = Buffer::from_slice_in(inputs, alloc);
+    work.push(output);
+    let mut seen: Map<PTy, (), FixedState, Alloc<'_>> =
+        Map::new(MapOpts { hasher: FixedState, alloc, capacity: None });
+    while let Some(ty) = work.pop() {
+        if seen.insert(ty, ()).is_some() {
+            continue;
+        }
+        let node = tys.node(ty)?;
+        match node {
+            PNode::Param(0) => return Ok(true),
+            PNode::Alias { args, .. } => {
+                let mut args = tys.list(args)?;
+                if let Some((&subject, rest)) = args.split_first() {
+                    if tys.node(subject)? == PNode::Param(0) {
+                        args = rest;
+                    }
+                }
+                work.extend_from_slice(args);
+            }
+            PNode::Tuple(..) | PNode::Record(..) | PNode::Union(..) | PNode::Adt(..)
+            | PNode::FnDef(..) | PNode::FnPtr(..) | PNode::Closure { .. } | PNode::Coroutine { .. }
+            | PNode::Opaque(..) | PNode::Dynamic(..) | PNode::ExTrait(..) | PNode::Ref(..)
+            | PNode::OutRef(..) | PNode::Ptr(..) | PNode::Slice(..) | PNode::ConstValue { .. }
+            | PNode::Array(..) | PNode::Future(..) | PNode::Pat(..) | PNode::ExProj { .. } => {
+                tys.children_of(node, &mut work)?;
+            }
+            PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_)
+            | PNode::Str | PNode::Never | PNode::Param(_) | PNode::ConstParam(_)
+            | PNode::Infer | PNode::Error | PNode::ExAuto(_) | PNode::Foreign(_) => {}
+        }
+    }
+    Ok(false)
 }
 
 /// Builds `MemberFacts` for a trait method for `TraitMembers::Known` dyn-compatibility checks.
@@ -2667,12 +2869,24 @@ pub fn trait_fn_member_facts(
     own_non_lifetime_params: u32,
     flags: u32,
     opaque_return: bool,
+    inputs: &[PTy],
+    output: PTy,
     clauses: &[PClause],
     sized_trait: Option<ItemKey>,
     tys: PTys<'_>,
 ) -> MemberFacts {
-    let where_self_sized = sized_trait.is_some_and(|sized| {
-        clauses.iter().any(|c| match *c {
+    let rest = if receiver == Receiver::Absent { inputs } else { inputs.get(1..).unwrap_or(&[]) };
+    let self_outside_receiver = match signature_names_self(tys, rest, output) {
+        Ok(found) => found,
+        Err(_) => {
+            return MemberFacts {
+                name,
+                shape: MemberShape::Unread(blaze_typeck::dyn_compat::Unread::SignatureType),
+            };
+        }
+    };
+    let where_self_sized = sized_trait.is_some_and(|sized: ItemKey| {
+        clauses.iter().any(|c: &PClause| match *c {
             PClause::Trait { trait_, args } if trait_ == sized => {
                 tys.list(args).ok().and_then(|a| a.first().copied())
                     .and_then(|t| tys.node(t).ok())
@@ -2691,9 +2905,78 @@ pub fn trait_fn_member_facts(
             where_self_sized,
             is_async: (flags & sig::ASYNC) != 0,
             opaque_return,
-            self_outside_receiver: false,
+            self_outside_receiver,
         }),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn typed_receivers_require_one_pointer_to_self_under_pin() {
+    let arena = blaze_own::HeapArena::new();
+    let mut tys = PortableTys::new_in(arena.alloc());
+    let items = ReceiverItems {
+        pin: Some(ItemKey(1)),
+        owned_box: Some(ItemKey(2)),
+        rc: Some(ItemKey(3)),
+        arc: Some(ItemKey(4)),
+        global_alloc: Some(ItemKey(5)),
+    };
+    let this = tys.intern(PNode::Param(0)).unwrap();
+    let borrowed = tys.intern(PNode::Ref(Mutbl::Not, this)).unwrap();
+    let one = tys.intern_list(&[this]).unwrap();
+    let boxed = tys.intern(PNode::Adt(ItemKey(2), one)).unwrap();
+    let boxed_arg = tys.intern_list(&[boxed]).unwrap();
+    let pinned = tys.intern(PNode::Adt(ItemKey(1), boxed_arg)).unwrap();
+    let pinned_self = tys.intern(PNode::Adt(ItemKey(1), one)).unwrap();
+    let empty = tys.intern_list(&[]).unwrap();
+    let global = tys.intern(PNode::Adt(ItemKey(5), empty)).unwrap();
+    let explicit = tys.intern_list(&[this, global]).unwrap();
+    let rc = tys.intern(PNode::Adt(ItemKey(3), explicit)).unwrap();
+    let arc = tys.intern(PNode::Adt(ItemKey(4), one)).unwrap();
+    let custom = tys.intern_list(&[this, boxed]).unwrap();
+    let custom_box = tys.intern(PNode::Adt(ItemKey(2), custom)).unwrap();
+    let classify = |ty: PTy| typed_receiver(tys.view(), ty, this, items).unwrap();
+    assert_eq!(classify(this), Receiver::Value);
+    assert_eq!(classify(borrowed), Receiver::Ref);
+    assert_eq!(classify(boxed), Receiver::Box);
+    assert_eq!(classify(pinned), Receiver::PinOfPointer);
+    assert_eq!(classify(pinned_self), Receiver::Other);
+    assert_eq!(classify(rc), Receiver::Rc);
+    assert_eq!(classify(arc), Receiver::Arc);
+    assert_eq!(classify(custom_box), Receiver::Other);
+}
+
+#[cfg(test)]
+#[test]
+fn method_self_exemption_is_limited_to_receiver_and_projection_subject() {
+    let arena = blaze_own::HeapArena::new();
+    let mut tys = PortableTys::new_in(arena.alloc());
+    let this = tys.intern(PNode::Param(0)).unwrap();
+    let borrowed = tys.intern(PNode::Ref(Mutbl::Not, this)).unwrap();
+    let name = Name::of("Assoc");
+    let args = tys.intern_list(&[this]).unwrap();
+    let projection = tys.intern(PNode::Alias { trait_: ItemKey(1), name, args }).unwrap();
+    let args = tys.intern_list(&[this, borrowed]).unwrap();
+    let gat = tys.intern(PNode::Alias { trait_: ItemKey(1), name, args }).unwrap();
+    let mut shared = projection;
+    for _ in 0..32 {
+        let pair = tys.intern_list(&[shared, shared]).unwrap();
+        shared = tys.intern(PNode::Tuple(pair)).unwrap();
+    }
+    let outside = |receiver: Receiver, inputs: &[PTy], output: PTy| {
+        let member = trait_fn_member_facts(
+            Name::of("method"), receiver, 0, 0, false, inputs, output, &[], None, tys.view(),
+        );
+        let MemberShape::Fn(facts) = member.shape else { panic!("expected method facts") };
+        facts.self_outside_receiver
+    };
+    assert!(!outside(Receiver::Ref, &[borrowed, projection], projection));
+    assert!(!outside(Receiver::Ref, &[borrowed], shared));
+    assert!(outside(Receiver::Ref, &[borrowed, borrowed], projection));
+    assert!(outside(Receiver::Ref, &[borrowed], this));
+    assert!(outside(Receiver::Ref, &[borrowed], gat));
+    assert!(outside(Receiver::Absent, &[this], projection));
 }
 
 /// Parses `TraitFlags` from a trait item's ZIR signature flags and attributes.

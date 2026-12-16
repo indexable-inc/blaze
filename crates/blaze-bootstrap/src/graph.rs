@@ -92,6 +92,23 @@ pub fn find_path_lock_id<'a>(
     }))
 }
 
+/// Narrow feature unification only when the manifest layout identifies one owner.
+/// Leave missing and ambiguous binaries to `select_target_bin` for diagnostics.
+pub fn unique_bin_owner<'w>(ws: &'w Units<'_>, bin: &str) -> Option<&'w str> {
+    let mut owner: Option<&'w str> = None;
+    for member in ws.members.iter() {
+        for target in member.bins.iter() {
+            if target.name.as_str() == bin {
+                if owner.is_some() {
+                    return None;
+                }
+                owner = Some(member.name.as_str());
+            }
+        }
+    }
+    owner
+}
+
 /// Builds the [`Ask`] selecting root packages for `blaze-unit-graph::Resolution`.
 ///
 /// When `package` is `Some(name)`, only that workspace member is rooted; otherwise every path
