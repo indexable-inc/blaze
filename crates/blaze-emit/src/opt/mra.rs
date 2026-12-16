@@ -134,11 +134,180 @@ const CALLEE_SAVED_FP_MASK: u32 = a64_abi::CALLEE_SAVED_FP_MASK;
 
 /// Calls may use AAPCS64 (including the indirect result) or InternalFast.
 /// Both allocators intersect this union with physical definitions.
-const ALL_CALL_ARG_PHYS_MASK: u64 =
-    a64_abi::CALL_ARG_PHYS_MASK | 0x0000_fe00 | (0x00ff_0000u64 << 32);
+const ALL_CALL_ARG_PHYS_MASK: u64 = a64_abi::ALL_CALL_ARG_PHYS_MASK;
 
 /// Bitmask of AAPCS64 return-value physical regs (`X0..=X7`, `V0..=V7`).
 const RET_VAL_PHYS_MASK: u64 = a64_abi::RET_VAL_PHYS_MASK;
+
+/// True iff `op` is a full-width register-preserving self-move (`dst == src`) that can be elided
+/// when unpinned and noteless.
+///
+/// Narrow 32-bit `Mov` (`wide: false`) clears the high 32 bits of `Xd`, and scalar
+/// `FpAlu { op: FpAluOp::Mov, .. }` clears upper vector lanes of `Vd`, so neither is redundant
+/// even when `dst == src`.
+#[inline]
+pub(super) fn is_redundant_self_move(op: MOp) -> bool {
+    match op {
+        MOp::Mov { dst, src, wide } => wide && dst == src,
+        MOp::MovSp { dst, src } => dst == src,
+        MOp::VecAlu { op: vec_op, dst, rn, rm: _, elem_size: _ } => match vec_op {
+            VecAluOp::Mov => dst == rn,
+            VecAluOp::Zero
+            | VecAluOp::Not
+            | VecAluOp::And
+            | VecAluOp::Orr
+            | VecAluOp::Eor
+            | VecAluOp::Bsl
+            | VecAluOp::Bit
+            | VecAluOp::Bif
+            | VecAluOp::Add
+            | VecAluOp::Sub
+            | VecAluOp::Mul
+            | VecAluOp::Mla
+            | VecAluOp::Mls
+            | VecAluOp::Smin
+            | VecAluOp::Smax
+            | VecAluOp::Umin
+            | VecAluOp::Umax
+            | VecAluOp::Sqadd
+            | VecAluOp::Uqadd
+            | VecAluOp::Sqsub
+            | VecAluOp::Uqsub
+            | VecAluOp::Fadd
+            | VecAluOp::Fsub
+            | VecAluOp::Fmul
+            | VecAluOp::Fdiv
+            | VecAluOp::Fneg
+            | VecAluOp::Fabs
+            | VecAluOp::Fsqrt
+            | VecAluOp::Fmin
+            | VecAluOp::Fmax
+            | VecAluOp::FminNm
+            | VecAluOp::FmaxNm
+            | VecAluOp::Fmla
+            | VecAluOp::Fmls
+            | VecAluOp::Cmeq
+            | VecAluOp::Cmgt
+            | VecAluOp::Cmge
+            | VecAluOp::Cmhi
+            | VecAluOp::Cmhs
+            | VecAluOp::DupGen
+            | VecAluOp::DupElem0
+            | VecAluOp::Addv
+            | VecAluOp::AddpD
+            | VecAluOp::Addp
+            | VecAluOp::FaddpScalar
+            | VecAluOp::FaddpV
+            | VecAluOp::UminvB
+            | VecAluOp::UmovLane { .. }
+            | VecAluOp::Ext { .. }
+            | VecAluOp::Tbl1
+            | VecAluOp::Neg
+            | VecAluOp::Ushl
+            | VecAluOp::Sshl
+            | VecAluOp::ShlImm { .. }
+            | VecAluOp::UshrImm { .. }
+            | VecAluOp::SshrImm { .. }
+            | VecAluOp::Rev32
+            | VecAluOp::Rev16
+            | VecAluOp::Rev64
+            | VecAluOp::InsGpr { .. }
+            | VecAluOp::InsElem0 { .. }
+            | VecAluOp::Sdot
+            | VecAluOp::Udot
+            | VecAluOp::Fcvtl4h
+            | VecAluOp::Fcvtl2_8h
+            | VecAluOp::Fcvtn4s
+            | VecAluOp::Bfcvtn4s
+            | VecAluOp::Shll4h16
+            | VecAluOp::Shll2_8h16
+            | VecAluOp::MoviImm { .. }
+            | VecAluOp::Cnt16b
+            | VecAluOp::Addlp { .. }
+            | VecAluOp::Xtn2s
+            | VecAluOp::Mull { .. }
+            | VecAluOp::Uzp2_4s => false,
+        },
+        MOp::MovImm { .. }
+        | MOp::AddImm { .. }
+        | MOp::SubImm { .. }
+        | MOp::AddReg { .. }
+        | MOp::SubReg { .. }
+        | MOp::AddExt { .. }
+        | MOp::SubExt { .. }
+        | MOp::LogicalImm { .. }
+        | MOp::LogicalReg { .. }
+        | MOp::Mvn { .. }
+        | MOp::ShiftVar { .. }
+        | MOp::Ubfm { .. }
+        | MOp::Sbfm { .. }
+        | MOp::Bfxil { .. }
+        | MOp::Extr { .. }
+        | MOp::Rbit { .. }
+        | MOp::Clz { .. }
+        | MOp::Rev { .. }
+        | MOp::Mul { .. }
+        | MOp::Madd { .. }
+        | MOp::Msub { .. }
+        | MOp::Umulh { .. }
+        | MOp::Smulh { .. }
+        | MOp::CarryAddSub { .. }
+        | MOp::Udiv { .. }
+        | MOp::Sdiv { .. }
+        | MOp::Umin { .. }
+        | MOp::Umax { .. }
+        | MOp::Smin { .. }
+        | MOp::Smax { .. }
+        | MOp::CmpImm { .. }
+        | MOp::CmpReg { .. }
+        | MOp::TstImm { .. }
+        | MOp::TstReg { .. }
+        | MOp::CcmpImm { .. }
+        | MOp::CcmpReg { .. }
+        | MOp::Csel { .. }
+        | MOp::Csinc { .. }
+        | MOp::Csinv { .. }
+        | MOp::Csneg { .. }
+        | MOp::Ldr { .. }
+        | MOp::Str { .. }
+        | MOp::Ldp { .. }
+        | MOp::Stp { .. }
+        | MOp::FpAlu { .. }
+        | MOp::FpCmp { .. }
+        | MOp::Fcsel { .. }
+        | MOp::Adrp { .. }
+        | MOp::AddLo12 { .. }
+        | MOp::AdrTable { .. }
+        | MOp::Bl
+        | MOp::BExt
+        | MOp::Blr { .. }
+        | MOp::Br { .. }
+        | MOp::B { .. }
+        | MOp::BCond { .. }
+        | MOp::Cbz { .. }
+        | MOp::Cbnz { .. }
+        | MOp::Tbz { .. }
+        | MOp::Tbnz { .. }
+        | MOp::Ret
+        | MOp::Brk { .. }
+        | MOp::Prfm { .. }
+        | MOp::Crc32 { .. }
+        | MOp::Sha256H { .. }
+        | MOp::Sha256H2 { .. }
+        | MOp::Sha256Su0 { .. }
+        | MOp::Sha256Su1 { .. }
+        | MOp::Ldar { .. }
+        | MOp::Stlr { .. }
+        | MOp::LseRmw { .. }
+        | MOp::LseCas { .. }
+        | MOp::Ldxr { .. }
+        | MOp::Stxr { .. }
+        | MOp::Udf
+        | MOp::Nop
+        | MOp::ParallelCopy { .. }
+        | MOp::RawWord { .. } => false,
+    }
+}
 
 
 #[inline]
@@ -2497,15 +2666,10 @@ fn rewrite_single_inst(
         },
     };
     let rewritten = remap_op_regs(op, physical, |r, _| physical(r));
-    // A scalar FMOV clears upper vector lanes even when the register
-    // numbers agree, just as MOV Wd, Wd clears the high half of Xd.
-    let identity = note_head == NO_NOTE && !flags.contains(MInstFlags::PINNED)
+    let identity = note_head == NO_NOTE
+        && !flags.contains(MInstFlags::PINNED)
         && writes.is_empty()
-        && matches!(rewritten,
-            MOp::Mov { dst, src, wide: true }
-            | MOp::MovSp { dst, src }
-            | MOp::VecAlu { op: VecAluOp::Mov, dst, rn: src, .. } if dst == src
-        );
+        && is_redundant_self_move(rewritten);
     if !identity {
         out.push(rewritten, flags, vdef, vuse, note_head);
     }
@@ -6220,23 +6384,26 @@ pub(super) mod tests {
 
     #[test]
     fn fixed_stxr_status_excludes_a_dying_virtual_input() {
-        let mut f = new_ssa(Os::MacOs);
-        let entry = f.new_block(false);
-        let src = MReg::V(f.alloc_vreg(VRegClass::Gpr64));
-        f.begin_block(entry);
-        f.push_parallel_copy(&[(src, MReg::gpr(9))], MInstFlags::NONE);
-        f.push_inst(MOp::Stxr {
-            status: MReg::gpr(9), src, base: MReg::gpr(1),
-            size: super::MemSize::X64, rel: true,
-        }, MInstFlags::MEM_WRITE);
-        f.push_inst(MOp::Ret, MInstFlags::TERMINATOR);
-        f.end_block(entry);
-        f.rebuild_cfg(test_alloc());
-        allocate_mfunc(&mut f, MRaOpts::default(), test_alloc()).expect("fixed early clobber");
-        assert_eq!(mverify(&f), Ok(()));
-        assert!(f.ops.iter().any(|op| matches!(op,
-            MOp::Stxr { status, src, .. } if *status == MReg::gpr(9) && status != src
-        )));
+        for fast_mode in [false, true] {
+            let mut f = new_ssa(Os::MacOs);
+            let entry = f.new_block(false);
+            let src = MReg::V(f.alloc_vreg(VRegClass::Gpr64));
+            f.begin_block(entry);
+            f.push_parallel_copy(&[(src, MReg::gpr(9))], MInstFlags::NONE);
+            f.push_inst(MOp::Stxr {
+                status: MReg::gpr(9), src, base: MReg::gpr(1),
+                size: super::MemSize::X64, rel: true,
+            }, MInstFlags::MEM_WRITE);
+            f.push_inst(MOp::Ret, MInstFlags::TERMINATOR);
+            f.end_block(entry);
+            f.rebuild_cfg(test_alloc());
+            let opts = MRaOpts { fast_mode, ..MRaOpts::default() };
+            allocate_mfunc(&mut f, opts, test_alloc()).expect("fixed early clobber");
+            assert_eq!(mverify(&f), Ok(()));
+            assert!(f.ops.iter().any(|op| matches!(op,
+                MOp::Stxr { status, src, .. } if *status == MReg::gpr(9) && status != src
+            )));
+        }
     }
 
     #[test]
@@ -7708,23 +7875,41 @@ pub(super) mod tests {
         use crate::opt::mfunc::{FpAluOp, VecAluOp};
 
         for double in [false, true] {
-            let mut f = new_ssa(Os::MacOs);
-            let block = f.new_block(false);
-            let reg = MReg::vec(8);
-            let scalar = MOp::FpAlu {
-                op: FpAluOp::Mov, dst: reg, rn: reg, rm: None, ra: None, double,
-            };
-            f.begin_block(block);
-            f.push_inst(scalar, MInstFlags::NONE);
-            f.push_inst(MOp::VecAlu {
-                op: VecAluOp::Mov, dst: reg, rn: reg, rm: None, elem_size: 0,
-            }, MInstFlags::NONE);
-            f.push_inst(MOp::Ret, MInstFlags::TERMINATOR);
-            f.end_block(block);
-            let out = allocate_mfunc(&mut f, MRaOpts::default(), test_alloc()).unwrap();
-            assert_eq!(mverify(&f), Ok(()));
-            assert_eq!(f.ops.as_slice(), &[scalar, MOp::Ret]);
-            assert_eq!(out.used_callee_saved_fps, 1 << 8);
+            for mode in [0u8, 1u8, 2u8] {
+                let mut f = new_ssa(Os::MacOs);
+                let block = f.new_block(false);
+                let reg = MReg::vec(8);
+                let scalar = MOp::FpAlu {
+                    op: FpAluOp::Mov, dst: reg, rn: reg, rm: None, ra: None, double,
+                };
+                f.begin_block(block);
+                f.push_inst(scalar, MInstFlags::NONE);
+                f.push_inst(MOp::VecAlu {
+                    op: VecAluOp::Mov, dst: reg, rn: reg, rm: None, elem_size: 0,
+                }, MInstFlags::NONE);
+                f.push_inst(MOp::Ret, MInstFlags::TERMINATOR);
+                f.end_block(block);
+                let out = match mode {
+                    0 => allocate_mfunc(&mut f, MRaOpts::default(), test_alloc()).unwrap(),
+                    1 => allocate_mfunc(
+                        &mut f,
+                        MRaOpts { fast_mode: true, ..MRaOpts::default() },
+                        test_alloc(),
+                    )
+                    .unwrap(),
+                    _ => super::mra_fast::allocate_mfunc_tpde_forward(
+                        &mut f,
+                        MRaOpts::default(),
+                        true,
+                        test_alloc(),
+                    )
+                    .unwrap()
+                    .0,
+                };
+                assert_eq!(mverify(&f), Ok(()));
+                assert_eq!(f.ops.as_slice(), &[scalar, MOp::Ret]);
+                assert_eq!(out.used_callee_saved_fps, 1 << 8);
+            }
         }
     }
 
