@@ -25,7 +25,7 @@ use blaze_own::Vec;
 use super::{SimplifyError, to_u32, trunc_u32};
 use crate::{
     Block, Flags, Func, Op, Ty, View,
-    arith::{iconst_value, sext, wide_value},
+    arith::{sext, wide_value},
     op::{Field, Layout, RewriteSink, rewrite_fields},
     verify,
 };
@@ -196,22 +196,22 @@ pub(super) fn reachable<A: Allocator + Copy>(view: &View<'_>, jump: &[u32], allo
 
 /// The edges into each block from the reached blocks, as their arguments' places in `extra`
 /// (CSR), and whether every such edge is a target with arguments.
-pub(super) struct Incoming<A: Allocator> {
+pub(crate) struct Incoming<A: Allocator> {
     starts: Vec<u32, A>,
     args: Vec<u32, A>,
     /// Per block: every edge into it is a target with arguments, and it is not the entry: its
     /// parameters may be dropped with their arguments.
-    pub(super) targets_only: Vec<bool, A>,
+    pub(crate) targets_only: Vec<bool, A>,
 }
 
 impl<A: Allocator> Incoming<A> {
     /// Where the arguments of each edge into `block` start in `extra`.
-    pub(super) fn edges_into(&self, block: usize) -> &[u32] {
+    pub(crate) fn edges_into(&self, block: usize) -> &[u32] {
         &self.args[self.starts[block] as usize..self.starts[block + 1] as usize]
     }
 }
 
-pub(super) fn incoming<A: Allocator + Copy>(
+pub(crate) fn incoming<A: Allocator + Copy>(
     view: &View<'_>,
     reached: &[bool],
     jump: &[u32],
@@ -230,9 +230,10 @@ pub(super) fn incoming<A: Allocator + Copy>(
             let term = view.terminator(Block(to_u32(b)));
             let chosen = jump[term];
             each(view, term, |item| {
-                if let Item::Edge(edge) = item
-                    && (chosen == NONE || edge.ordinal == chosen)
-                {
+                if let Item::Edge(edge) = item {
+                    if chosen != NONE && edge.ordinal != chosen {
+                        return;
+                    }
                     let to = edge.block as usize;
                     match edge.args {
                         Some((at, _)) => emit(to, to_u32(at)),
@@ -256,23 +257,13 @@ pub(super) fn owners<A: Allocator + Copy>(view: &View<'_>, alloc: &A) -> Vec<u32
     owner
 }
 
-/// The integer value of `value` when an `iconst` or `iconst_wide` of a scalar integer type
-/// makes it: the evaluator's reading of the constant ([`iconst_value`], [`wide_value`]).
+/// Read only flagless scalar integer literals, with the evaluator's width rules.
 pub(super) fn constant_of(view: &View<'_>, value: u32) -> Option<u128> {
     let at = value as usize;
-    let ty = Ty(view.tys[at]);
-    if !ty.is_scalar() || !ty.is_int() || view.flags(at) != Flags::NONE {
+    if *view.flags.get(at)? != Flags::NONE.0 {
         return None;
     }
-    let width = ty.bits(view.head.ptr_bits);
-    match view.op(at) {
-        Op::Iconst => Some(iconst_value(view.data[at], width)),
-        Op::IconstWide => {
-            let start = view.data[at] as usize;
-            Some(wide_value(&view.extra[start..start + ty.const_words() as usize], width))
-        }
-        _ => None,
-    }
+    super::decode::const_int(view, at).map(|(value, _)| value)
 }
 
 /// What a rewrite keeps and changes: [`rebuild`]'s input.
@@ -389,17 +380,24 @@ pub(super) fn rebuild<A: Allocator + Copy>(view: View<'_>, edit: &Edit<A>, alloc
             resolved_stands[params.start + k] = edit.stands[arg as usize];
         }
     }
-    // Path-compress `resolved_stands` so transitive chains across arbitrary block order resolve in O(1).
+    // Compress the entire path. Updating only v revisits every suffix of a reverse-layout chain.
     for v in 0..len {
         let mut cur = resolved_stands[v];
-        for _ in 0..=len {
-            let next = resolved_stands[cur as usize];
-            if next == cur {
-                break;
+        let mut steps = 0;
+        while resolved_stands[cur as usize] != cur {
+            if steps == len {
+                return Err(SimplifyError::Refused { inst: v, what: "cyclic coalesced parameter aliases" });
             }
+            steps += 1;
+            cur = resolved_stands[cur as usize];
+        }
+        let root = cur;
+        cur = to_u32(v);
+        while resolved_stands[cur as usize] != root {
+            let next = resolved_stands[cur as usize];
+            resolved_stands[cur as usize] = root;
             cur = next;
         }
-        resolved_stands[v] = cur;
     }
 
     let mut new_block = filled(blocks, NONE, &alloc);
@@ -881,34 +879,6 @@ pub(crate) fn removable(op: Op) -> bool {
     }
 }
 
-/// Extracts `(value, width)` when `rhs_inst` is a scalar integer `Iconst` or `IconstWide`,
-/// with `value` masked to `width` bits via [`iconst_value`] / [`wide_value`].
-fn const_rhs_int(view: &View<'_>, rhs_inst: u32) -> Option<(u128, u32)> {
-    let at = usize::try_from(rhs_inst).ok()?;
-    let ty = view.tys.get(at).copied().map(Ty)?;
-    if !ty.is_scalar() || !ty.is_int() || view.flags.get(at).copied()? != 0 {
-        return None;
-    }
-    let width = ty.bits(view.head.ptr_bits);
-    if width == 0 {
-        return None;
-    }
-    match view.ops.get(at).copied().and_then(Op::from_byte)? {
-        Op::Iconst => {
-            let word = view.data.get(at).copied()?;
-            Some((iconst_value(word, width), width))
-        }
-        Op::IconstWide => {
-            let start = view.data.get(at).copied().and_then(|d| usize::try_from(d).ok())?;
-            let words = usize::try_from(ty.const_words()).ok()?;
-            let end = start.checked_add(words)?;
-            let slice = view.extra.get(start..end)?;
-            Some((wide_value(slice, width), width))
-        }
-        _ => None,
-    }
-}
-
 /// The whole observable result of a direct call. The constant index belongs to the callee.
 pub(crate) enum EmptyReturn {
     Void,
@@ -951,8 +921,7 @@ pub(crate) fn empty_return(view: View<'_>) -> Option<EmptyReturn> {
         .then_some(EmptyReturn::Constant(first))
 }
 
-/// Whether `inst` is a verified `#[blaze::pure]` direct `Op::Call` (`Flags::PURE`) with no `sret`
-/// output parameter: total, non-trapping, zero side effects, and safe to drop when unused.
+/// Purity covers the callee, but not an implicit byval copy or sret output at the call site.
 fn is_pure_removable_call(view: &View<'_>, inst: usize) -> bool {
     if view.ops.get(inst).copied().and_then(Op::from_byte) != Some(Op::Call) {
         return false;
@@ -970,9 +939,7 @@ fn is_pure_removable_call(view: &View<'_>, inst: usize) -> bool {
         return false;
     };
     let sig = view.sig(crate::func::SigId(sig_word));
-    !sig.params
-        .iter()
-        .any(|p| crate::func::ParamKind::from_byte(p.kind) == Some(crate::func::ParamKind::Sret))
+    sig.params.iter().all(|p| p.kind == crate::func::ParamKind::Value.to_byte())
 }
 
 /// Whether `inst` is a scalar integer division or remainder whose compile-time constant divisor
@@ -998,50 +965,42 @@ fn is_trap_free_div_rem(view: &View<'_>, inst: usize) -> bool {
     let Some(rhs_inst) = at.checked_add(1).and_then(|i| view.extra.get(i).copied()) else {
         return false;
     };
-    let Some((rhs, width)) = const_rhs_int(view, rhs_inst) else {
+    let Some(rhs) = constant_of(view, rhs_inst) else {
         return false;
     };
-    match op {
-        Op::Udiv | Op::Urem => rhs != 0,
-        Op::Sdiv | Op::Srem => {
-            let signed = sext(rhs, width);
-            signed != 0 && signed != -1
-        }
-        _ => false,
-    }
+    rhs != 0 && (!matches!(op, Op::Sdiv | Op::Srem) || sext(rhs, ty.bits(view.head.ptr_bits)) != -1)
 }
 
 /// The target a trivial terminator becomes a `jump` to, [`NONE`] if it is not trivial: a
 /// `br` on a constant, a `br` whose two targets are the same block with the same arguments,
 /// a `switch` on a constant (its matching case, else its default).
-fn trivial(view: &View<'_>, inst: usize) -> u32 {
-    match view.op(inst) {
-        Op::Br => {
-            let mut o = view.operands(inst);
-            let cond = o.value();
-            let (then, otherwise) = (o.target(), o.target());
-            match constant_of(view, cond.0) {
-                Some(value) => match value != 0 {
-                    true => 0,
-                    false => 1,
-                },
-                None if then.block == otherwise.block && then.args.0 == otherwise.args.0 => 0,
-                None => NONE,
-            }
+pub(super) fn trivial(view: &View<'_>, inst: usize) -> u32 {
+    let op = view.op(inst);
+    if op == Op::Br {
+        let mut o = view.operands(inst);
+        let cond = o.value();
+        let (then, otherwise) = (o.target(), o.target());
+        match constant_of(view, cond.0) {
+            Some(value) => match value != 0 {
+                true => 0,
+                false => 1,
+            },
+            None if then.block == otherwise.block && then.args.0 == otherwise.args.0 => 0,
+            None => NONE,
         }
-        Op::Switch => {
-            let mut o = view.operands(inst);
-            let scrutinee = o.value();
-            let Some(value) = constant_of(view, scrutinee.0) else { return NONE };
-            let width = Ty(view.tys[scrutinee.index()]).bits(view.head.ptr_bits);
-            o.target();
-            let found = o.cases(scrutinee).position(|(words, _)| wide_value(words, width) == value);
-            match found {
-                Some(case) => 1 + case as u32,
-                None => 0,
-            }
+    } else if op == Op::Switch {
+        let mut o = view.operands(inst);
+        let scrutinee = o.value();
+        let Some(value) = constant_of(view, scrutinee.0) else { return NONE };
+        let width = Ty(view.tys[scrutinee.index()]).bits(view.head.ptr_bits);
+        o.target();
+        let found = o.cases(scrutinee).position(|(words, _)| wide_value(words, width) == value);
+        match found {
+            Some(case) => 1 + case as u32,
+            None => 0,
         }
-        _ => NONE,
+    } else {
+        NONE
     }
 }
 
@@ -1114,7 +1073,7 @@ fn dead_inner<A: Allocator + Copy>(
         if view.op(at) == Op::Param {
             // A live parameter makes its argument on every edge into its block live.
             let b = owner[at] as usize;
-            let k = at - view.params(Block(b as u32)).start;
+            let k = at - view.block(Block(b as u32)).start;
             for &args in into.edges_into(b) {
                 mark(&mut live, &mut work, &mut live_count, view.extra[args as usize + k]);
             }
@@ -1218,13 +1177,9 @@ pub fn coalesce_cfg<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Fun
     }
     let mut inst_kept = filled(len, false, &alloc);
     for b in 0..blocks {
-        if reached.get(b).copied().unwrap_or(false)
-            && let Ok(b_u32) = u32::try_from(b)
-        {
-            for inst in view.block(Block(b_u32)) {
-                if let Some(slot) = inst_kept.get_mut(inst) {
-                    *slot = true;
-                }
+        if reached[b] {
+            for inst in view.block(Block(to_u32(b))) {
+                inst_kept[inst] = true;
             }
         }
     }
@@ -1386,31 +1341,25 @@ pub(super) fn push_raw_inst<A: Allocator>(func: &mut Func<A>, op: Op, flags: Fla
     push_inst_at(func, op, flags, ty, data, 0, 0)
 }
 
-enum WidePayload {
-    TwoWords,
-    ZeroExtendToType,
-}
-
-/// Narrow integers store their low bits inline. Wider integers can use the
-/// inline form only when sign-extending the immediate recovers the value.
-fn emit_iconst<A: Allocator>(
+/// Encode the unsigned input at the destination width. In particular, a u64 with
+/// bit 63 set is positive at i128, even if its low word fits a signed i32.
+pub(super) fn push_iconst_at<A: Allocator>(
     ptr_bits: u32,
     func: &mut Func<A>,
     ty: Ty,
     val: u64,
     loc: u32,
-    payload: WidePayload,
 ) -> u32 {
     let bits = ty.bits(ptr_bits);
     let data = if bits <= 32 {
         trunc_u32(val & ((1u64 << bits) - 1))
-    } else if let Ok(v32) = i32::try_from(val.cast_signed()) {
+    } else if let Ok(v32) = i32::try_from(sext(u128::from(val), bits)) {
         v32.cast_unsigned()
     } else {
         let idx = to_u32(func.extra.len());
         func.extra.push(trunc_u32(val));
         func.extra.push(trunc_u32(val >> 32));
-        if bits == 128 && matches!(payload, WidePayload::ZeroExtendToType) {
+        if bits == 128 {
             func.extra.push(0);
             func.extra.push(0);
         }
@@ -1419,20 +1368,7 @@ fn emit_iconst<A: Allocator>(
     push_inst_at(func, Op::Iconst, Flags::NONE, ty, data, 0, loc)
 }
 
-pub(super) fn push_iconst_at<A: Allocator>(
-    ptr_bits: u32,
-    func: &mut Func<A>,
-    ty: Ty,
-    val: u64,
-    loc: u32,
-) -> u32 {
-    emit_iconst(ptr_bits, func, ty, val, loc, WidePayload::TwoWords)
-}
-
-/// AMAC also emits 128-bit constants with a zero upper half.
-pub(super) fn push_iconst_full<A: Allocator>(func: &mut Func<A>, ty: Ty, val: u64) -> u32 {
-    emit_iconst(64, func, ty, val, 0, WidePayload::ZeroExtendToType)
-}
+pub(super) use self::push_iconst as push_iconst_full;
 
 pub(super) fn push_iconst<A: Allocator>(func: &mut Func<A>, ty: Ty, val: u64) -> u32 {
     push_iconst_at(64, func, ty, val, 0)

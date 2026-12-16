@@ -39,7 +39,6 @@ use super::{
 };
 use crate::{
     Block, BlockKind, Flags, Func, IntCond, Op, Ty, View,
-    arith::{iconst_value, wide_value},
     func::{ParamFactsRec, SigId},
     verify,
 };
@@ -91,23 +90,10 @@ fn flip_br_flags(flags: Flags) -> Flags {
 /// Extracts unsigned scalar integer constant value (masked to width) when `inst` is a flagless
 /// `Op::Iconst` or `Op::IconstWide`.
 fn const_int(view: &View<'_>, inst: usize) -> Option<u128> {
-    if inst >= view.len() || at(view.flags, inst) != 0 {
+    if *view.flags.get(inst)? != 0 {
         return None;
     }
-    let ty = Ty(at(view.tys, inst));
-    if !ty.is_scalar() || !ty.is_int() {
-        return None;
-    }
-    let width = ty.bits(view.head.ptr_bits);
-    match view.op(inst) {
-        Op::Iconst => Some(iconst_value(at(view.data, inst), width)),
-        Op::IconstWide => {
-            let start = to_idx(at(view.data, inst));
-            let end = start.checked_add(to_idx(ty.const_words()))?;
-            Some(wide_value(view.extra.get(start..end)?, width))
-        }
-        _ => None,
-    }
+    super::decode::const_int(view, inst).map(|(value, _)| value)
 }
 
 /// Recognizes a 2-valued tag expression `tag_inst` driven by a `Ty::I1` boolean `cond`:
@@ -126,28 +112,26 @@ fn match_bool_tag(view: &View<'_>, tag_inst: u32) -> Option<(u32, u128, u128)> {
     if !ty.is_scalar() || !ty.is_int() {
         return None;
     }
-    match view.op(ti) {
-        Op::Zext => {
-            let src = at(view.data, ti);
-            if Ty(at(view.tys, to_idx(src))) == Ty::I1 {
-                Some((src, 1, 0))
-            } else {
-                None
-            }
+    if view.op(ti) == Op::Zext {
+        let src = at(view.data, ti);
+        if Ty(at(view.tys, to_idx(src))) == Ty::I1 {
+            Some((src, 1, 0))
+        } else {
+            None
         }
-        Op::Select => {
-            let start = to_idx(at(view.data, ti));
-            let cond = *view.extra.get(start)?;
-            let t_val = *view.extra.get(start.checked_add(1)?)?;
-            let f_val = *view.extra.get(start.checked_add(2)?)?;
-            if Ty(at(view.tys, to_idx(cond))) != Ty::I1 {
-                return None;
-            }
-            let kt = const_int(view, to_idx(t_val))?;
-            let kf = const_int(view, to_idx(f_val))?;
-            Some((cond, kt, kf))
+    } else if view.op(ti) == Op::Select {
+        let start = to_idx(at(view.data, ti));
+        let cond = *view.extra.get(start)?;
+        let t_val = *view.extra.get(start.checked_add(1)?)?;
+        let f_val = *view.extra.get(start.checked_add(2)?)?;
+        if Ty(at(view.tys, to_idx(cond))) != Ty::I1 {
+            return None;
         }
-        _ => None,
+        let kt = const_int(view, to_idx(t_val))?;
+        let kf = const_int(view, to_idx(f_val))?;
+        Some((cond, kt, kf))
+    } else {
+        None
     }
 }
 
@@ -157,25 +141,23 @@ fn match_bool_not(view: &View<'_>, val: u32) -> Option<u32> {
     if vi >= view.len() || Ty(at(view.tys, vi)) != Ty::I1 {
         return None;
     }
-    match view.op(vi) {
-        Op::Not => {
-            let inner = at(view.data, vi);
-            (Ty(at(view.tys, to_idx(inner))) == Ty::I1).then_some(inner)
+    if view.op(vi) == Op::Not {
+        let inner = at(view.data, vi);
+        (Ty(at(view.tys, to_idx(inner))) == Ty::I1).then_some(inner)
+    } else if view.op(vi) == Op::Xor {
+        let start = to_idx(at(view.data, vi));
+        let a = *view.extra.get(start)?;
+        let b = *view.extra.get(start.checked_add(1)?)?;
+        if const_int(view, to_idx(b)) == Some(1) && Ty(at(view.tys, to_idx(a))) == Ty::I1 {
+            Some(a)
+        } else if const_int(view, to_idx(a)) == Some(1) && Ty(at(view.tys, to_idx(b))) == Ty::I1
+        {
+            Some(b)
+        } else {
+            None
         }
-        Op::Xor => {
-            let start = to_idx(at(view.data, vi));
-            let a = *view.extra.get(start)?;
-            let b = *view.extra.get(start.checked_add(1)?)?;
-            if const_int(view, to_idx(b)) == Some(1) && Ty(at(view.tys, to_idx(a))) == Ty::I1 {
-                Some(a)
-            } else if const_int(view, to_idx(a)) == Some(1) && Ty(at(view.tys, to_idx(b))) == Ty::I1
-            {
-                Some(b)
-            } else {
-                None
-            }
-        }
-        _ => None,
+    } else {
+        None
     }
 }
 
@@ -318,92 +300,85 @@ fn fold_option_tags_and_branches<A: Allocator + Copy>(
     let mut br_flips = 0u32;
 
     for inst in 0..len {
-        match view.op(inst) {
-            Op::Icmp => {
-                let start = to_idx(at(view.data, inst));
-                let Some(cond_word) = view.extra.get(start).copied() else {
-                    continue;
-                };
-                let Some(cc) = IntCond::from_word(cond_word) else {
-                    continue;
-                };
-                if !matches!(cc, IntCond::Eq | IntCond::Ne) {
-                    continue;
-                }
-                let (Some(&lhs), Some(&rhs)) =
-                    (view.extra.get(start + 1), view.extra.get(start + 2))
-                else {
-                    continue;
-                };
-                let matched = if let Some(k) = const_int(&view, to_idx(rhs)) {
-                    match_bool_tag(&view, lhs).map(|(c, kt, kf)| (c, kt, kf, k))
-                } else if let Some(k) = const_int(&view, to_idx(lhs)) {
-                    match_bool_tag(&view, rhs).map(|(c, kt, kf)| (c, kt, kf, k))
-                } else {
-                    None
-                };
-                let Some((cond, kt, kf, k)) = matched else {
-                    continue;
-                };
-                let (t_res, f_res) = match cc {
-                    IntCond::Eq => (kt == k, kf == k),
-                    IntCond::Ne => (kt != k, kf != k),
-                    _ => continue,
-                };
-                let rw = if t_res == f_res {
-                    TagRewrite::ConstBool(t_res)
-                } else if t_res && !f_res {
-                    TagRewrite::Alias(cond)
-                } else {
-                    TagRewrite::Invert(cond)
-                };
-                set_at(&mut rewrites, inst, rw);
-                tag_folds = tag_folds.saturating_add(1);
+        let op = view.op(inst);
+        if op == Op::Icmp {
+            let start = to_idx(at(view.data, inst));
+            let Some(cond_word) = view.extra.get(start).copied() else {
+                continue;
+            };
+            let Some(cc) = IntCond::from_word(cond_word) else {
+                continue;
+            };
+            if !matches!(cc, IntCond::Eq | IntCond::Ne) {
+                continue;
             }
-            Op::Switch => {
-                let start = to_idx(at(view.data, inst));
-                let Some(&scrut) = view.extra.get(start) else {
-                    continue;
-                };
-                let Some((cond, kt, kf)) = match_bool_tag(&view, scrut) else {
-                    continue;
-                };
-                let (
-                    Some((t_blk, t_args_start, t_argc)),
-                    Some((f_blk, f_args_start, f_argc)),
-                ) = (
-                    resolve_switch_target(&view, inst, kt),
-                    resolve_switch_target(&view, inst, kf),
-                )
-                else {
-                    continue;
-                };
-                set_at(
-                    &mut rewrites,
-                    inst,
-                    TagRewrite::SwitchToBr {
-                        cond,
-                        t_blk,
-                        t_args_start,
-                        t_argc,
-                        f_blk,
-                        f_args_start,
-                        f_argc,
-                    },
-                );
-                tag_folds = tag_folds.saturating_add(1);
+            let (Some(&lhs), Some(&rhs)) =
+                (view.extra.get(start + 1), view.extra.get(start + 2))
+            else {
+                continue;
+            };
+            let matched = if let Some(k) = const_int(&view, to_idx(rhs)) {
+                match_bool_tag(&view, lhs).map(|(c, kt, kf)| (c, kt, kf, k))
+            } else if let Some(k) = const_int(&view, to_idx(lhs)) {
+                match_bool_tag(&view, rhs).map(|(c, kt, kf)| (c, kt, kf, k))
+            } else {
+                None
+            };
+            let Some((cond, kt, kf, k)) = matched else {
+                continue;
+            };
+            let equal = cc == IntCond::Eq;
+            let (t_res, f_res) = ((kt == k) == equal, (kf == k) == equal);
+            let rw = if t_res == f_res {
+                TagRewrite::ConstBool(t_res)
+            } else if t_res && !f_res {
+                TagRewrite::Alias(cond)
+            } else {
+                TagRewrite::Invert(cond)
+            };
+            set_at(&mut rewrites, inst, rw);
+            tag_folds = tag_folds.saturating_add(1);
+        } else if op == Op::Switch {
+            let start = to_idx(at(view.data, inst));
+            let Some(&scrut) = view.extra.get(start) else {
+                continue;
+            };
+            let Some((cond, kt, kf)) = match_bool_tag(&view, scrut) else {
+                continue;
+            };
+            let (
+                Some((t_blk, t_args_start, t_argc)),
+                Some((f_blk, f_args_start, f_argc)),
+            ) = (
+                resolve_switch_target(&view, inst, kt),
+                resolve_switch_target(&view, inst, kf),
+            )
+            else {
+                continue;
+            };
+            set_at(
+                &mut rewrites,
+                inst,
+                TagRewrite::SwitchToBr {
+                    cond,
+                    t_blk,
+                    t_args_start,
+                    t_argc,
+                    f_blk,
+                    f_args_start,
+                    f_argc,
+                },
+            );
+            tag_folds = tag_folds.saturating_add(1);
+        } else if op == Op::Br {
+            let start = to_idx(at(view.data, inst));
+            let Some(&cond) = view.extra.get(start) else {
+                continue;
+            };
+            if let Some(inner) = match_bool_not(&view, cond) {
+                set_at(&mut rewrites, inst, TagRewrite::FlipBr { inner });
+                br_flips = br_flips.saturating_add(1);
             }
-            Op::Br => {
-                let start = to_idx(at(view.data, inst));
-                let Some(&cond) = view.extra.get(start) else {
-                    continue;
-                };
-                if let Some(inner) = match_bool_not(&view, cond) {
-                    set_at(&mut rewrites, inst, TagRewrite::FlipBr { inner });
-                    br_flips = br_flips.saturating_add(1);
-                }
-            }
-            _ => {}
         }
     }
 
@@ -560,7 +535,7 @@ fn strict_op(op: Op) -> bool {
         )
 }
 
-fn strict_operands(view: &View<'_>, inst: usize, mut visit: impl FnMut(u32)) {
+pub(crate) fn strict_operands(view: &View<'_>, inst: usize, mut visit: impl FnMut(u32)) {
     let op = view.op(inst);
     if op == Op::Select {
         visit(at(view.extra, to_idx(at(view.data, inst))));
@@ -576,9 +551,9 @@ fn strict_operands(view: &View<'_>, inst: usize, mut visit: impl FnMut(u32)) {
 /// optimistic about selects and block parameters, then propagate every unknown
 /// input to its users. A loop-carried value stays defined iff no unknown reaches
 /// it, even through a backedge. Each forwarding edge is visited at most once.
-fn known_defined<A: Allocator + Copy>(
+pub(crate) fn known_defined<A: Allocator + Copy>(
     view: &View<'_>,
-    pred_count: &[u32],
+    has_pred: impl Fn(usize) -> bool,
     alloc: A,
 ) -> Vec<bool, A> {
     let mut defined = filled(view.len(), true, &alloc);
@@ -594,7 +569,7 @@ fn known_defined<A: Allocator + Copy>(
     for b in 0..view.blocks() {
         let block = Block(to_u32(b));
         // Only non-landing block arguments have explicit incoming values.
-        let normal_params = at(pred_count, b) != 0 && !view.block_kind(block).is_landing();
+        let normal_params = has_pred(b) && !view.block_kind(block).is_landing();
         for inst in view.block(block) {
             let op = view.op(inst);
             // Entry parameters start at instruction zero and may carry Uninit from a caller.
@@ -696,6 +671,10 @@ fn check_pure_arm(
             let start = to_idx(at(view.data, inst));
             if known(at(view.extra, start + 1)) && known(at(view.extra, start + 2)) {
                 set_at(observed, inst, expected_pred);
+            } else if Ty(at(view.tys, to_idx(at(view.extra, start)))).is_vector() {
+                // A vector mask reads the selected lanes, even if the result is
+                // discarded. A scalar condition merely forwards the whole value.
+                return None;
             }
         }
     }
@@ -790,7 +769,7 @@ fn fold_one_pure_filter_diamond<A: Allocator + Copy>(
 
     // An earlier strict use proves a value defined only on paths through that
     // block. Stamp facts with the branch block so they never leak to a sibling.
-    let defined = known_defined(&view, &pred_count, alloc);
+    let defined = known_defined(&view, |b| at(&pred_count, b) != 0, alloc);
     let mut observed = filled(len, NONE, &alloc);
 
     // Find the first eligible pure filter/map diamond.

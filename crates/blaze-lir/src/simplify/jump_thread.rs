@@ -550,14 +550,15 @@ impl EdgeFacts {
     }
 }
 
-/// Records any sound value facts implied by taking edge `ordinal` out of terminator `pred_term`.
+/// Records sound value facts implied by taking this incoming edge.
 fn derive_edge_facts(
     view: &View<'_>,
-    pred_term: usize,
-    ordinal: u32,
+    edge: InEdge,
     global_vals: &[EvalVal],
     out: &mut EdgeFacts,
 ) {
+    let pred_term = view.terminator(Block(edge.pred));
+    let ordinal = edge.ordinal;
     let is_stable = |v: u32| -> bool {
         let idx = to_idx(v);
         idx < view.len() && view.op(idx) != Op::Uninit
@@ -754,11 +755,14 @@ fn derive_edge_facts(
             let width = Ty(at(view.tys, scrut.index(), 0)).bits(view.head.ptr_bits);
             let _default = o.target();
             if ordinal >= 1 {
-                let want = to_idx(ordinal - 1);
-                for (idx, (words, _)) in o.cases(scrut).enumerate() {
-                    if idx == want {
-                        out.push(scrut.0, EvalVal::Int(wide_value(words, width)));
-                        return;
+                // The CSR edge already locates the case: constant, block, argc,
+                // then args. Scanning from case zero per successor is quadratic.
+                let words = to_idx(Ty(at(view.tys, scrut.index(), 0)).const_words());
+                if let Some(end) = edge.args_start.checked_sub(2) {
+                    if let Some(start) = end.checked_sub(words) {
+                        if let Some(bits) = view.extra.get(start..end) {
+                            out.push(scrut.0, EvalVal::Int(wide_value(bits, width)));
+                        }
                     }
                 }
             } else if let Some((a, b)) = two_const_range(view, scrut.index()) {
@@ -780,7 +784,32 @@ fn derive_edge_facts(
                 }
             }
         }
-        _ => {}
+        Op::Param | Op::Iconst | Op::IconstWide | Op::Fconst | Op::FconstWide | Op::Vconst
+        | Op::Null | Op::Uninit | Op::Add | Op::Sub | Op::Mul | Op::Neg | Op::Udiv | Op::Sdiv
+        | Op::Urem | Op::Srem | Op::And | Op::Or | Op::Xor | Op::Not | Op::Shl | Op::Lshr
+        | Op::Ashr | Op::Rotl | Op::Rotr | Op::Umulhi | Op::Smulhi | Op::UaddSat | Op::SaddSat
+        | Op::UsubSat | Op::SsubSat | Op::Umin | Op::Umax | Op::Smin | Op::Smax | Op::UaddOverflow
+        | Op::SaddOverflow | Op::UsubOverflow | Op::SsubOverflow | Op::UmulOverflow
+        | Op::SmulOverflow | Op::Clz | Op::Ctz | Op::Popcnt | Op::Bswap | Op::Bitrev | Op::Icmp
+        | Op::Fcmp | Op::Select | Op::Zext | Op::Sext | Op::Trunc | Op::Fpext | Op::Fptrunc
+        | Op::FptoUi | Op::FptoSi | Op::UitoFp | Op::SitoFp | Op::Bitcast | Op::Fadd | Op::Fsub
+        | Op::Fmul | Op::Fdiv | Op::Frem | Op::FminNum | Op::FmaxNum | Op::Fminimum | Op::Fmaximum
+        | Op::Fcopysign | Op::Fneg | Op::Fabs | Op::Sqrt | Op::Floor | Op::Ceil | Op::Ftrunc
+        | Op::Nearest | Op::Fround | Op::Fma | Op::Fmuladd | Op::Freeze | Op::Assume | Op::PtrAdd
+        | Op::PtrAddr | Op::Expose | Op::FromExposed | Op::PtrWithAddr | Op::FuncAddr
+        | Op::DataAddr | Op::TlsAddr | Op::SlotAddr | Op::SlotLive | Op::SlotDead | Op::Load
+        | Op::Store | Op::Memcpy | Op::Memmove | Op::Memset | Op::Memcmp | Op::AtomicLoad
+        | Op::AtomicStore | Op::AtomicRmw | Op::Cmpxchg | Op::Fence | Op::Splat | Op::Extract
+        | Op::Insert | Op::Shuffle | Op::Swizzle | Op::ReduceAdd | Op::ReduceMul | Op::ReduceAnd
+        | Op::ReduceOr | Op::ReduceXor | Op::ReduceUmin | Op::ReduceUmax | Op::ReduceSmin
+        | Op::ReduceSmax | Op::ReduceFadd | Op::ReduceFmul | Op::ReduceFmin | Op::ReduceFmax
+        | Op::Bitmask | Op::MaskedLoad | Op::MaskedStore | Op::Gather | Op::Scatter | Op::Call
+        | Op::CallIndirect | Op::TargetIntrinsic | Op::Asm | Op::Project | Op::FrameAddress
+        | Op::ReturnAddress | Op::StackPointer | Op::Jump | Op::Return | Op::Unreachable | Op::Trap
+        | Op::Resume | Op::Invoke | Op::InvokeIndirect | Op::TailCall | Op::TailCallIndirect
+        | Op::AsmBr | Op::Suspend | Op::Cancelled | Op::AddrSpaceCast | Op::GpuBarrier
+        | Op::SubgroupOp | Op::GpuBuiltin | Op::GpuDiscard | Op::GpuDeriv | Op::TexSample
+        | Op::RayQuery | Op::DynAlloca | Op::StackSave | Op::StackRestore => {}
     }
 }
 
@@ -802,8 +831,7 @@ fn collect_dom_edge_facts<A: Allocator + Copy>(
             let in_edges = cfg.incoming_of(cur);
             if let [sole] = in_edges {
                 if sole.pred != cur && at(&cfg.unique_pred, to_idx(cur), NONE) == sole.pred {
-                    let pred_term = view.terminator(Block(sole.pred));
-                    derive_edge_facts(view, pred_term, sole.ordinal, global_vals, out);
+                    derive_edge_facts(view, *sole, global_vals, out);
                 }
             }
         }
@@ -1050,18 +1078,35 @@ fn is_nonneg_int(view: &View<'_>, inst: usize) -> bool {
     view.op(inst) == Op::Zext || signed_const(view, inst).is_some_and(|c| c >= 0)
 }
 
-/// Returns whether byte offset `off` is a provably non-negative multiple of `step` (or any
-/// non-negative offset when `step == 1`), so a pointer loop stepping by `+step` from `entry_base`
-/// to `PtrAdd[INBOUNDS](entry_base, off)` cannot overshoot `end` and wrap through address 0.
+/// The bound must be fixed across backedges. INBOUNDS permits negative
+/// offsets, so inequality alone needs an independent forward-order proof.
+fn fixed_forward_end<A: Allocator + Copy>(
+    view: &View<'_>,
+    cfg: &Cfg<A>,
+    hdr: u32,
+    end: usize,
+    off: usize,
+    unsigned_less: bool,
+) -> bool {
+    let owner = at(&cfg.owner, end, NONE);
+    owner != hdr && cfg.is_dom(hdr, owner)
+        && Ty(at(view.tys, off, 0)).bits(view.head.ptr_bits) == view.head.ptr_bits
+        && (unsigned_less || view.flags(end).contains(Flags::NUW) || is_nonneg_int(view, off))
+}
+
+/// Prove divisibility in the unsigned pointer-width domain. The caller
+/// separately proves forward ordering and invariance of the bound.
 fn offset_is_step_multiple(
     view: &View<'_>,
     off: usize,
     step: i128,
     step_u128: u128,
-    is_ult: bool,
 ) -> bool {
     if step <= 0 || step_u128 == 0 {
         return false;
+    }
+    if step == 1 {
+        return true;
     }
     let ptr_bits = view.head.ptr_bits;
     let mut stack = [(0usize, 0u8); 16];
@@ -1082,16 +1127,13 @@ fn offset_is_step_multiple(
             if c < 0 {
                 return false;
             }
-            if !((is_ult && step == 1) || (c % step) == 0) {
+            if c % step != 0 {
                 return false;
             }
             continue;
         }
         if depth == 0 {
-            if step != 1 {
-                return false;
-            }
-            continue;
+            return false;
         }
         let flags = view.flags(cur);
         match view.op(cur) {
@@ -1100,19 +1142,19 @@ fn offset_is_step_multiple(
                     return false;
                 }
                 let inner = to_idx(view.operands(cur).value().0);
+                if view.op(cur) == Op::Sext && !step_u128.is_power_of_two() && !is_nonneg_int(view, inner) {
+                    return false;
+                }
                 set_at(&mut stack, sp, (inner, depth - 1));
                 sp += 1;
             }
             Op::Shl => {
-                if step == 1 {
-                    continue;
-                }
                 let mut o = view.operands(cur);
                 let _v = o.value();
                 let sh_idx = to_idx(o.value().0);
                 let ok = signed_const(view, sh_idx).is_some_and(|sh| {
                     sh >= 0
-                        && sh < i128::from(ptr_bits)
+                        && sh < i128::from(Ty(at(view.tys, cur, 0)).bits(ptr_bits))
                         && u32::try_from(sh)
                             .ok()
                             .and_then(|sh_u32| 1u128.checked_shl(sh_u32))
@@ -1144,9 +1186,6 @@ fn offset_is_step_multiple(
                 }
             }
             Op::And => {
-                if step == 1 {
-                    continue;
-                }
                 if !step_u128.is_power_of_two() {
                     return false;
                 }
@@ -1171,12 +1210,7 @@ fn offset_is_step_multiple(
                         }
                     }
                 }
-                if step == 1 {
-                    continue;
-                }
-                let preserves_div = step_u128.is_power_of_two()
-                    || flags.contains(Flags::NUW)
-                    || flags.contains(Flags::NSW);
+                let preserves_div = step_u128.is_power_of_two() || flags.contains(Flags::NUW);
                 if !preserves_div || sp + 2 > stack.len() {
                     return false;
                 }
@@ -1184,11 +1218,33 @@ fn offset_is_step_multiple(
                 set_at(&mut stack, sp + 1, (a, depth - 1));
                 sp += 2;
             }
-            _ => {
-                if step != 1 {
-                    return false;
-                }
-            }
+            Op::Param | Op::Iconst | Op::IconstWide | Op::Fconst | Op::FconstWide | Op::Vconst
+            | Op::Null | Op::Uninit | Op::Neg | Op::Udiv | Op::Sdiv | Op::Urem | Op::Srem | Op::Or
+            | Op::Xor | Op::Not | Op::Lshr | Op::Ashr | Op::Rotl | Op::Rotr | Op::Umulhi
+            | Op::Smulhi | Op::UaddSat | Op::SaddSat | Op::UsubSat | Op::SsubSat | Op::Umin
+            | Op::Umax | Op::Smin | Op::Smax | Op::UaddOverflow | Op::SaddOverflow
+            | Op::UsubOverflow | Op::SsubOverflow | Op::UmulOverflow | Op::SmulOverflow | Op::Clz
+            | Op::Ctz | Op::Popcnt | Op::Bswap | Op::Bitrev | Op::Icmp | Op::Fcmp | Op::Select
+            | Op::Zext | Op::Sext | Op::Trunc | Op::Fpext | Op::Fptrunc | Op::FptoUi | Op::FptoSi
+            | Op::UitoFp | Op::SitoFp | Op::Bitcast | Op::Fadd | Op::Fsub | Op::Fmul | Op::Fdiv
+            | Op::Frem | Op::FminNum | Op::FmaxNum | Op::Fminimum | Op::Fmaximum | Op::Fcopysign
+            | Op::Fneg | Op::Fabs | Op::Sqrt | Op::Floor | Op::Ceil | Op::Ftrunc | Op::Nearest
+            | Op::Fround | Op::Fma | Op::Fmuladd | Op::Freeze | Op::Assume | Op::PtrAdd
+            | Op::PtrAddr | Op::Expose | Op::FromExposed | Op::PtrWithAddr | Op::FuncAddr
+            | Op::DataAddr | Op::TlsAddr | Op::SlotAddr | Op::SlotLive | Op::SlotDead | Op::Load
+            | Op::Store | Op::Memcpy | Op::Memmove | Op::Memset | Op::Memcmp | Op::AtomicLoad
+            | Op::AtomicStore | Op::AtomicRmw | Op::Cmpxchg | Op::Fence | Op::Splat | Op::Extract
+            | Op::Insert | Op::Shuffle | Op::Swizzle | Op::ReduceAdd | Op::ReduceMul
+            | Op::ReduceAnd | Op::ReduceOr | Op::ReduceXor | Op::ReduceUmin | Op::ReduceUmax
+            | Op::ReduceSmin | Op::ReduceSmax | Op::ReduceFadd | Op::ReduceFmul | Op::ReduceFmin
+            | Op::ReduceFmax | Op::Bitmask | Op::MaskedLoad | Op::MaskedStore | Op::Gather
+            | Op::Scatter | Op::Call | Op::CallIndirect | Op::TargetIntrinsic | Op::Asm
+            | Op::Project | Op::FrameAddress | Op::ReturnAddress | Op::StackPointer | Op::Jump
+            | Op::Br | Op::Switch | Op::Return | Op::Unreachable | Op::Trap | Op::Resume
+            | Op::Invoke | Op::InvokeIndirect | Op::TailCall | Op::TailCallIndirect | Op::AsmBr
+            | Op::Suspend | Op::Cancelled | Op::AddrSpaceCast | Op::GpuBarrier | Op::SubgroupOp
+            | Op::GpuBuiltin | Op::GpuDiscard | Op::GpuDeriv | Op::TexSample | Op::RayQuery
+            | Op::DynAlloca | Op::StackSave | Op::StackRestore => return false,
         }
     }
     sp == 0
@@ -1465,8 +1521,7 @@ fn is_edge_arg_nonnull<A: Allocator + Copy>(
         return true;
     }
     let mut facts = EdgeFacts::empty();
-    let pred_term = view.terminator(Block(edge.pred));
-    derive_edge_facts(view, pred_term, edge.ordinal, vals, &mut facts);
+    derive_edge_facts(view, edge, vals, &mut facts);
     collect_dom_edge_facts(view, cfg, edge.pred, vals, &mut facts);
     facts.lookup(arg, vals) == EvalVal::PtrNonNull
 }
@@ -1573,10 +1628,10 @@ fn is_top_tested_loop_bounded_nonnull_ptr_add<A: Allocator + Copy>(
     let mut eo = view.operands(end_idx);
     let end_base = eo.value().0;
     let end_off = to_idx(eo.value().0);
-    if end_base != entry_base {
+    if end_base != entry_base || !fixed_forward_end(view, cfg, hdr, end_idx, end_off, guard.is_ult) {
         return false;
     }
-    offset_is_step_multiple(view, end_off, step, step_u128, guard.is_ult)
+    offset_is_step_multiple(view, end_off, step, step_u128)
 }
 
 /// Bottom-tested (rotated) loop case: every entry edge to `hdr(p, ...)` passes the same
@@ -1700,7 +1755,8 @@ fn is_bottom_tested_loop_bounded_nonnull_ptr_add<A: Allocator + Copy>(
         }
     }
 
-    offset_is_step_multiple(view, end_off, step, step_u128, all_ult)
+    fixed_forward_end(view, cfg, hdr, end_idx, end_off, all_ult)
+        && offset_is_step_multiple(view, end_off, step, step_u128)
 }
 
 /// Checks whether `inst = PtrAdd(base, by)` (even without `INBOUNDS`/`NUW`) is the induction step
@@ -1721,7 +1777,7 @@ fn is_loop_bounded_nonnull_ptr_add<A: Allocator + Copy>(
     let Some(step) = signed_const(view, by) else {
         return false;
     };
-    if step <= 0 {
+    if step <= 0 || Ty(at(view.tys, by, 0)).bits(view.head.ptr_bits) > view.head.ptr_bits {
         return false;
     }
     let Ok(step_u128) = u128::try_from(step) else {
@@ -1970,47 +2026,35 @@ fn compute_global_vals<A: Allocator + Copy>(view: &View<'_>, cfg: &Cfg<A>, alloc
 /// Whether `op` is strictly pure and non-trapping, safe to bypass when threading around a block `M`.
 #[inline]
 fn is_pure_thread_op(op: Op) -> bool {
-    matches!(
-        op,
-        Op::Iconst
-            | Op::IconstWide
-            | Op::Fconst
-            | Op::FconstWide
-            | Op::Null
-            | Op::Uninit
-            | Op::Add
-            | Op::Sub
-            | Op::Mul
-            | Op::Neg
-            | Op::And
-            | Op::Or
-            | Op::Xor
-            | Op::Not
-            | Op::Shl
-            | Op::Lshr
-            | Op::Ashr
-            | Op::Rotl
-            | Op::Rotr
-            | Op::Umin
-            | Op::Umax
-            | Op::Smin
-            | Op::Smax
-            | Op::Icmp
-            | Op::Select
-            | Op::Zext
-            | Op::Sext
-            | Op::Trunc
-            | Op::Bitcast
-            | Op::Freeze
-            | Op::PtrAddr
-            | Op::FromExposed
-            | Op::PtrWithAddr
-            | Op::PtrAdd
-            | Op::SlotAddr
-            | Op::DataAddr
-            | Op::FuncAddr
-            | Op::TlsAddr
-    )
+    match op {
+        Op::Iconst | Op::IconstWide | Op::Fconst | Op::FconstWide | Op::Null | Op::Uninit | Op::Add
+        | Op::Sub | Op::Mul | Op::Neg | Op::And | Op::Or | Op::Xor | Op::Not | Op::Shl | Op::Lshr
+        | Op::Ashr | Op::Rotl | Op::Rotr | Op::Umin | Op::Umax | Op::Smin | Op::Smax | Op::Icmp
+        | Op::Select | Op::Zext | Op::Sext | Op::Trunc | Op::Bitcast | Op::Freeze | Op::PtrAddr
+        | Op::FromExposed | Op::PtrWithAddr | Op::PtrAdd | Op::SlotAddr | Op::DataAddr
+        | Op::FuncAddr | Op::TlsAddr => true,
+        Op::Param | Op::Vconst | Op::Udiv | Op::Sdiv | Op::Urem | Op::Srem | Op::Umulhi
+        | Op::Smulhi | Op::UaddSat | Op::SaddSat | Op::UsubSat | Op::SsubSat | Op::UaddOverflow
+        | Op::SaddOverflow | Op::UsubOverflow | Op::SsubOverflow | Op::UmulOverflow
+        | Op::SmulOverflow | Op::Clz | Op::Ctz | Op::Popcnt | Op::Bswap | Op::Bitrev | Op::Fcmp
+        | Op::Fpext | Op::Fptrunc | Op::FptoUi | Op::FptoSi | Op::UitoFp | Op::SitoFp | Op::Fadd
+        | Op::Fsub | Op::Fmul | Op::Fdiv | Op::Frem | Op::FminNum | Op::FmaxNum | Op::Fminimum
+        | Op::Fmaximum | Op::Fcopysign | Op::Fneg | Op::Fabs | Op::Sqrt | Op::Floor | Op::Ceil
+        | Op::Ftrunc | Op::Nearest | Op::Fround | Op::Fma | Op::Fmuladd | Op::Assume | Op::Expose
+        | Op::SlotLive | Op::SlotDead | Op::Load | Op::Store | Op::Memcpy | Op::Memmove
+        | Op::Memset | Op::Memcmp | Op::AtomicLoad | Op::AtomicStore | Op::AtomicRmw | Op::Cmpxchg
+        | Op::Fence | Op::Splat | Op::Extract | Op::Insert | Op::Shuffle | Op::Swizzle
+        | Op::ReduceAdd | Op::ReduceMul | Op::ReduceAnd | Op::ReduceOr | Op::ReduceXor
+        | Op::ReduceUmin | Op::ReduceUmax | Op::ReduceSmin | Op::ReduceSmax | Op::ReduceFadd
+        | Op::ReduceFmul | Op::ReduceFmin | Op::ReduceFmax | Op::Bitmask | Op::MaskedLoad
+        | Op::MaskedStore | Op::Gather | Op::Scatter | Op::Call | Op::CallIndirect
+        | Op::TargetIntrinsic | Op::Asm | Op::Project | Op::FrameAddress | Op::ReturnAddress
+        | Op::StackPointer | Op::Jump | Op::Br | Op::Switch | Op::Return | Op::Unreachable
+        | Op::Trap | Op::Resume | Op::Invoke | Op::InvokeIndirect | Op::TailCall
+        | Op::TailCallIndirect | Op::AsmBr | Op::Suspend | Op::Cancelled | Op::AddrSpaceCast
+        | Op::GpuBarrier | Op::SubgroupOp | Op::GpuBuiltin | Op::GpuDiscard | Op::GpuDeriv
+        | Op::TexSample | Op::RayQuery | Op::DynAlloca | Op::StackSave | Op::StackRestore => false,
+    }
 }
 
 /// A resolved target slice in `view.extra` for a terminator of block `M`.
@@ -2421,8 +2465,7 @@ fn eval_block_for_edge<A: Allocator + Copy>(
 
     // Derive facts along `edge` (`edge.pred -> m_block`) and its dominating unique-edge ancestors.
     let mut facts = EdgeFacts::empty();
-    let pred_term = view.terminator(Block(edge.pred));
-    derive_edge_facts(view, pred_term, edge.ordinal, global_vals, &mut facts);
+    derive_edge_facts(view, edge, global_vals, &mut facts);
     collect_dom_edge_facts(view, cfg, edge.pred, global_vals, &mut facts);
 
     // Seed M's parameters from the incoming edge's arguments refined by `facts`.
@@ -2473,11 +2516,9 @@ fn eval_block_for_edge<A: Allocator + Copy>(
 /// so threaded edges and external uses remain dominated without introducing a block parameter.
 #[inline]
 fn is_hoistable_const(view: &View<'_>, inst: usize) -> bool {
-    match view.op(inst) {
-        Op::Iconst | Op::IconstWide | Op::Fconst | Op::FconstWide | Op::Null | Op::SlotAddr => true,
-        Op::Uninit => Ty(at(view.tys, inst, 0)).is_scalar(),
-        _ => false,
-    }
+    let op = view.op(inst);
+    matches!(op, Op::Iconst | Op::IconstWide | Op::Fconst | Op::FconstWide | Op::Null | Op::SlotAddr)
+        || (op == Op::Uninit && Ty(at(view.tys, inst, 0)).is_scalar())
 }
 
 /// One reachable incoming edge in the local post-threading quotient CFG `Q`.
@@ -2597,10 +2638,9 @@ impl<A: Allocator + Copy> PostCfg<A> {
             each(view, view.terminator(Block(b_u32)), |item| {
                 if let Item::Edge(edge) = item {
                     if edge.block == m_block && edge.args.is_some() {
-                        if let Ok(idx) =
-                            threaded.binary_search_by_key(&(b_u32, edge.ordinal), |e| (e.pred, e.ordinal))
-                            && let Some(te) = threaded.get(idx)
-                        {
+                        if let Some(te) = threaded
+                            .binary_search_by_key(&(b_u32, edge.ordinal), |e| (e.pred, e.ordinal))
+                            .map_or(None, |idx| threaded.get(idx)) {
                             let to_local = at(&scratch.block_to_local, to_idx(te.target.block), NONE);
                             if to_local != NONE {
                                 with alloc = wave_alloc { succs.push((to_local, true)) };
@@ -2803,6 +2843,17 @@ fn plan_block_threading<A: Allocator + Copy>(
     if in_edges.is_empty() {
         return None;
     }
+    // Each incoming edge may scan the full switch twice (decision and
+    // target lookup). Bound the smaller dimension to keep work linear in
+    // the total edge count, still admitting large switches with few inputs.
+    if term_op == Op::Switch && in_edges.len() > MAX_THREAD_BLOCK_INSTS {
+        let mut operands = view.operands(term);
+        let _scrutinee = operands.value();
+        let _default = operands.target();
+        if to_idx(operands.word()) > MAX_THREAD_BLOCK_INSTS {
+            return None;
+        }
+    }
 
     let mut threaded: Vec<ThreadedEdge, A> = Vec::new_in(cfg_alloc);
     let mut hoisted: Vec<u32, A> = Vec::new_in(cfg_alloc);
@@ -2891,42 +2942,41 @@ fn plan_block_threading<A: Allocator + Copy>(
         return None;
     }
 
-    // Cheap O(|cross| * |ext_targets|) preconditions before constructing `PostCfg`:
-    // any threaded edge from outside `OldDom(M)` targeting `s` inside `OldDom(M)` stays
-    // unconditionally reachable in `G'`, and every `ub` dominated by `s` in `G` is guaranteed to
-    // have `s` in `Need(inst)` with a reachable threaded incoming edge.
-    let mut ext_threaded_targets: Vec<u32, A> = Vec::new_in(cfg_alloc);
+    // A threaded entry into s bypasses M for every use in s's dominator
+    // subtree. Index the union of these subtrees in DFS order, separately
+    // for parameters (only targets that cannot accept a promoted value).
+    let mut targets: Vec<u32, A> = Vec::new_in(cfg_alloc);
     for te in threaded.iter() {
         if cfg.is_dom(te.target.block, m_block) && !cfg.is_dom(te.pred, m_block) {
-            ext_threaded_targets.push(te.target.block);
+            targets.push(te.target.block);
         }
     }
-    ext_threaded_targets.sort_unstable();
-    ext_threaded_targets.dedup();
-    if !ext_threaded_targets.is_empty() {
-        for inst in params.end..term {
-            if is_hoistable_const(view, inst) {
+    targets.sort_unstable_by_key(|&s| cfg.inner.dom_tin(s));
+    let mut roots: Vec<u32, A> = Vec::new_in(cfg_alloc);
+    for (is_param, defs) in [(false, params.end..term), (true, params.clone())] {
+        roots.clear();
+        for &s in &targets {
+            if is_param && s != 0 && s != m_block && at(&cfg.plain_only, to_idx(s), false)
+                && !view.block_kind(Block(s)).is_landing()
+            {
+                continue;
+            }
+            if !roots.last().is_some_and(|&root| cfg.is_dom(s, root)) {
+                roots.push(s);
+            }
+        }
+        if roots.is_empty() {
+            continue;
+        }
+        for inst in defs {
+            if !is_param && is_hoistable_const(view, inst) {
                 continue;
             }
             for &ub in cross.of(inst) {
-                for &s in ext_threaded_targets.iter() {
-                    if cfg.is_dom(ub, s) {
-                        return None;
-                    }
-                }
-            }
-        }
-        for inst in params.start..params.end {
-            for &ub in cross.of(inst) {
-                for &s in ext_threaded_targets.iter() {
-                    if cfg.is_dom(ub, s)
-                        && (s == 0
-                            || s == m_block
-                            || !at(&cfg.plain_only, to_idx(s), false)
-                            || view.block_kind(Block(s)).is_landing())
-                    {
-                        return None;
-                    }
+                let tin = cfg.inner.dom_tin(ub);
+                let n = roots.partition_point(|&root| cfg.inner.dom_tin(root) <= tin);
+                if n > 0 && cfg.is_dom(ub, at(&roots, n - 1, NONE)) {
+                    return None;
                 }
             }
         }
@@ -4306,11 +4356,13 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         // With wrapping multiplication, 0x5555_5555_5555_5556 * 3 gives 2.
         // With signed multiplication, -1 * 3 puts the end before the base.
-        for (flags, len_ty, expected_branches) in [
-            (Flags::NONE, Ty::I64, 2),
-            (Flags::NSW, Ty::I64, 2),
-            (Flags::NUW, Ty::I64, 1),
-            (Flags::NSW, Ty::I32, 1),
+        for (flags, end_flags, len_ty, expected_branches) in [
+            (Flags::NONE, Flags::NUW, Ty::I64, 2),
+            (Flags::NSW, Flags::NUW, Ty::I64, 2),
+            (Flags::NUW, Flags::NUW, Ty::I64, 1),
+            (Flags::NSW, Flags::NUW, Ty::I32, 1),
+            // Even a NUW product can be a negative signed byte offset.
+            (Flags::NUW, Flags::INBOUNDS, Ty::I64, 2),
         ] {
             let mut b = Builder::<_, Full>::new_in(64, alloc);
             let mut ptr = Param::of(Ty::PTR);
@@ -4329,7 +4381,7 @@ mod tests {
             } else {
                 b.binary(Op::Mul, flags, n, step)
             };
-            let end = b.ptr_add(Flags::NUW, base, bytes);
+            let end = b.ptr_add(end_flags, base, bytes);
             b.jump((hdr, &[base]));
 
             b.begin(hdr);
@@ -4384,7 +4436,7 @@ mod tests {
             let x1 = b.param(Ty::I64);
             let sh3 = b.iconst(Ty::I64, 3);
             let byte_len = b.binary(Op::Shl, Flags::NONE, x1, sh3);
-            let end = b.ptr_add(Flags::INBOUNDS, x0, byte_len);
+            let end = b.ptr_add(Flags::INBOUNDS.union(Flags::NUW), x0, byte_len);
             let zero = b.iconst(Ty::I64, 0);
             b.jump((hdr, &[x0, zero]));
 
@@ -5168,9 +5220,9 @@ mod tests {
     }
 
     /// Bottom-tested (rotated) `slice::IterMut` / `slice::fill` loop on `&mut [u16]`:
-    /// entry guard `p0 != end`, header `hdr(p)` containing `p_next = PtrAdd(p, 2)` and
+    /// entry guard `p0 < end`, header `hdr(p)` containing `p_next = PtrAdd(p, 2)` and
     /// `Switch(Select(Ule(PtrAddr(p), 0), addr, 1), trap, [0=>exit, 1=>body])`, and latch `body`
-    /// testing `p_next != end -> hdr(p_next) else exit`. Verifies:
+    /// testing `p_next < end -> hdr(p_next) else exit`. Verifies:
     /// 1. Direct rotated loop with both `Flags::INBOUNDS` and `Flags::NONE` eliminates `Switch`,
     ///    `Trap`, `Select`, and `PtrAddr`.
     /// 2. Sub-slice rotated loop with a dedicated preheader and `Op::Sub` of two `Shl` offsets
@@ -5203,7 +5255,7 @@ mod tests {
             let sh1 = b.iconst(Ty::I64, 1);
             let byte_len = b.binary(Op::Shl, Flags::NONE, len, sh1);
             let end = b.ptr_add(Flags::INBOUNDS, p0, byte_len);
-            let has_any = b.icmp(IntCond::Ne, p0, end);
+            let has_any = b.icmp(IntCond::Ult, p0, end);
             b.br(Flags::NONE, has_any, (hdr, &[p0]), (exit, &[]));
 
             b.begin(hdr);
@@ -5222,7 +5274,7 @@ mod tests {
 
             b.begin(body);
             b.store(Flags::NONE, fill_val, p, 0, MemAttrs::aligned(1));
-            let cont = b.icmp(IntCond::Ne, p_next, end);
+            let cont = b.icmp(IntCond::Ult, p_next, end);
             b.br(Flags::NONE, cont, (hdr, &[p_next]), (exit, &[]));
 
             b.begin(exit);
@@ -5272,7 +5324,7 @@ mod tests {
             let sub_bytes = b.binary(Op::Sub, Flags::NONE, end_bytes, start_bytes);
             let p0 = b.ptr_add(Flags::INBOUNDS, base, start_bytes);
             let end = b.ptr_add(Flags::INBOUNDS, p0, sub_bytes);
-            let has_any = b.icmp(IntCond::Ne, p0, end);
+            let has_any = b.icmp(IntCond::Ult, p0, end);
             b.br(Flags::NONE, has_any, (preheader, &[]), (exit, &[]));
 
             b.begin(preheader);
@@ -5294,7 +5346,7 @@ mod tests {
 
             b.begin(body);
             b.store(Flags::NONE, fill_val, p, 0, MemAttrs::aligned(1));
-            let cont = b.icmp(IntCond::Ne, p_next, end);
+            let cont = b.icmp(IntCond::Ult, p_next, end);
             b.br(Flags::NONE, cont, (hdr, &[p_next]), (exit, &[]));
 
             b.begin(exit);

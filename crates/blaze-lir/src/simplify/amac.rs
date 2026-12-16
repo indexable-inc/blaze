@@ -3540,7 +3540,7 @@ mod tests {
         let sig = b.sig(
             Conv::C,
             Variadic::No,
-            &[Param::of(Ty::I64), Param::of(Ty::I64)],
+            &[Param::of(Ty::I64), crate::simplify::defined_param(Ty::I64)],
             &[Param::of(Ty::I64)],
         );
         b.set_signature(sig);

@@ -5,12 +5,13 @@ use core::ops::Range;
 
 use blaze_own::Vec;
 
-use crate::func::{CompoundRec, FnAttrs, Head, LirTablesView, NONE, ParamRec, SigRec};
+use crate::func::{CompoundRec, FnAttrs, Head, LirTablesView, NONE, ParamRec, SigRec, SlotRec};
 
 use super::{
-    At, Block, BlockKind, CfgAnalysis, Conv, EdgeKind, Flags, Layout, Op, Operands, Result, SigId,
-    Ty, Value, VerifyError, View, WalkError, Word, block, check_op_result, check_ty, func, index,
-    inline_word, operand_edges, optional, structure_debug, structure_tables, types, walk, within,
+    At, Block, BlockKind, CfgAnalysis, Conv, EdgeKind, Flags, Layout, MemoryFact, Op, Operands,
+    Result, SigId, Ty, Value, VerifyError, View, WalkError, Word, block, check_memory,
+    check_op_result, check_ty, func, index, inline_word, memory_fact, operand_edges, optional,
+    structure_debug, structure_tables, types, walk, within,
 };
 
 struct BlockFacts {
@@ -37,6 +38,9 @@ struct CrossBlockUse {
 /// without saving operations or operand payloads.
 pub struct StreamVerifier<A: Allocator + Copy> {
     tys: Vec<u16, A>,
+    // Sparse, sorted by emission order. Keep only facts a later memory operation can use.
+    memory_facts: Vec<(Value, MemoryFact), A>,
+    checked_slots: Vec<SlotRec, A>,
     blocks: Vec<BlockFacts, A>,
     layout: Vec<Block, A>,
     successors: Vec<u32, A>,
@@ -58,6 +62,8 @@ impl<A: Allocator + Copy> StreamVerifier<A> {
     pub fn new(alloc: A) -> Self {
         Self {
             tys: Vec::new_in(alloc),
+            memory_facts: Vec::new_in(alloc),
+            checked_slots: Vec::new_in(alloc),
             blocks: Vec::new_in(alloc),
             layout: Vec::new_in(alloc),
             successors: Vec::new_in(alloc),
@@ -107,10 +113,10 @@ impl<A: Allocator + Copy> StreamVerifier<A> {
     }
 
     pub fn begin_block(&mut self, id: Block, tables: &LirTablesView<'_>) {
-        if self.is_valid()
-            && let Err(error) = self.start_block(id, tables)
-        {
-            self.refuse(error);
+        if self.is_valid() {
+            if let Err(error) = self.start_block(id, tables) {
+                self.refuse(error);
+            }
         }
     }
 
@@ -119,6 +125,9 @@ impl<A: Allocator + Copy> StreamVerifier<A> {
         &self,
         tables: &LirTablesView<'_>,
     ) -> core::result::Result<(), &'static str> {
+        if !tables.slots.starts_with(self.checked_slots.as_slice()) {
+            return Err("slot table changed after entry");
+        }
         if !tables.sigs.starts_with(self.checked_sigs.as_slice())
             || !tables.sig_params.starts_with(self.checked_sig_params.as_slice())
             || !tables.compounds.starts_with(self.checked_compounds.as_slice())
@@ -133,6 +142,9 @@ impl<A: Allocator + Copy> StreamVerifier<A> {
         &mut self,
         tables: &LirTablesView<'_>,
     ) -> core::result::Result<(), &'static str> {
+        if tables.slots.len() < self.checked_slots.len() {
+            return Err("slot table changed after entry");
+        }
         if tables.sigs.len() < self.checked_sigs.len()
             || tables.sig_params.len() < self.checked_sig_params.len()
             || tables.compounds.len() < self.checked_compounds.len()
@@ -145,6 +157,8 @@ impl<A: Allocator + Copy> StreamVerifier<A> {
                 return Err("signature tables changed after entry");
             }
         }
+        let slots = self.checked_slots.len();
+        self.checked_slots.extend_from_slice(&tables.slots[slots..]);
         let sigs = self.checked_sigs.len();
         let params = self.checked_sig_params.len();
         let compounds = self.checked_compounds.len();
@@ -270,7 +284,8 @@ impl<A: Allocator + Copy> StreamVerifier<A> {
             return Err("`gpu_discard` is only valid in `gpu_fragment` functions");
         }
 
-        let view = tables.with_ops(&[], &[], &self.tys, &[], &[], &[], &[], &[], &[]);
+        let mut view = tables.with_ops(&[], &[], &self.tys, &[], &[], &[], &[], &[], &[]);
+        view.slots = &self.checked_slots;
         check_ty(&view, ty)?;
         check_op_result(op, flags, ty)?;
         if !optional(attrs, view.mem_attrs.len()) {
@@ -330,6 +345,17 @@ impl<A: Allocator + Copy> StreamVerifier<A> {
         let operands = Operands::from_words(words, view.tys, ty);
         let own = view.sig(SigId(view.head.sig));
         types(&view, operands, op, flags, ty, &own, self.tys.allocator())?;
+        check_memory(&view, operands, op, ty, |value| {
+            match self.memory_facts.binary_search_by_key(&value, |(v, _)| *v) {
+                Ok(i) => Some(self.memory_facts[i].1),
+                Err(_) => None,
+            }
+        })?;
+        if op == Op::SlotAddr || Ty::int(view.head.ptr_bits) == Some(ty) {
+            if let Some(fact) = memory_fact(op, operands, view.head.ptr_bits) {
+                self.memory_facts.push((val, fact));
+            }
+        }
         let current_facts = &mut self.blocks[current.index()];
         if self.params_open && Some(&current) == self.layout.first() {
             let count = current_facts.parameters as usize;
@@ -387,7 +413,9 @@ impl<A: Allocator + Copy> StreamVerifier<A> {
                         result = require_no_arguments(target, self.argument_types.len());
                     }
                     EdgeKind::Unwind if landing => {}
-                    _ => result = Err("an edge to a block of the wrong kind"),
+                    EdgeKind::Normal | EdgeKind::Label | EdgeKind::Unwind | EdgeKind::Suspend => {
+                        result = Err("an edge to a block of the wrong kind");
+                    }
                 }
             });
             result?;
@@ -434,10 +462,10 @@ impl<A: Allocator + Copy> StreamVerifier<A> {
                     "a landing block whose parameters are not the one exception pointer",
                 ));
             }
-            if let Some(range) = &facts.first_arguments
-                && params != &self.argument_types[range.clone()]
-            {
-                return Err(block(ordinal, "arguments that are not their block's parameters"));
+            if let Some(range) = &facts.first_arguments {
+                if params != &self.argument_types[range.clone()] {
+                    return Err(block(ordinal, "arguments that are not their block's parameters"));
+                }
             }
             if facts.has_return_edge && facts.predecessor_count != 1 {
                 return Err(block(ordinal, "a return edge to a block with another predecessor"));
@@ -502,9 +530,74 @@ fn require_no_arguments(
 mod tests {
     use alloc::alloc::Global;
 
+    use crate::flags::{AtomicRmw, Ordering};
     use crate::func::LirTables;
 
     use super::*;
+
+    #[test]
+    fn stream_checks_constant_dyn_alloca_alignment() {
+        let cases: &[(Op, u32, &[u32], bool)] = &[
+            (Op::Iconst, 0, &[], false),
+            (Op::Iconst, 3, &[], false),
+            (Op::Iconst, 8, &[], true),
+            (Op::IconstWide, 0, &[1, 1], false),
+            (Op::IconstWide, 0, &[0, 1], true),
+        ];
+        for &(op, data, words, valid) in cases {
+            let mut tables = LirTables::new_in(Head { ptr_bits: 64, sig: 0, attrs: 0 }, Global);
+            tables.sigs.push(SigRec { conv: Conv::C as u8, ..SigRec::default() });
+            let view = tables.view();
+            let mut verifier = StreamVerifier::new(Global);
+            let entry = verifier.create_block(BlockKind::Normal);
+            verifier.begin_block(entry, &view);
+            verifier.push_op(Value(0), Op::Iconst, Flags::NONE, Ty::I64, 16, &[], 0, 0, &view);
+            verifier.push_op(Value(1), op, Flags::NONE, Ty::I64, data, words, 0, 0, &view);
+            verifier.push_op(Value(2), Op::DynAlloca, Flags::NONE, Ty::PTR, 0, &[0, 1], 0, 0, &view);
+            verifier.push_op(Value(3), Op::Return, Flags::NONE, Ty::NONE, 0, &[0], 0, 0, &view);
+            let result = verifier.finish(&view);
+            if valid {
+                result.unwrap();
+            } else {
+                assert_eq!(result.unwrap_err().rule, "a constant dyn_alloca alignment that is not a power of two");
+            }
+        }
+    }
+
+    #[test]
+    fn stream_checks_direct_atomic_slot_size_and_alignment() {
+        let relaxed = Flags::NONE.with_ordering(Ordering::Relaxed);
+        let pair = Ty::compound(0).unwrap();
+        let ops: &[(Op, Ty, Flags, &[u32])] = &[
+            (Op::AtomicLoad, Ty::I64, relaxed, &[]),
+            (Op::AtomicStore, Ty::NONE, relaxed, &[1, 0]),
+            (Op::AtomicRmw, Ty::I64, relaxed, &[AtomicRmw::Add as u32, 0, 1]),
+            (Op::Cmpxchg, pair, relaxed.with_failure(Ordering::Relaxed), &[0, 1, 1]),
+        ];
+        for &(op, ty, flags, words) in ops {
+            for (size, align, valid) in [(4, 3, false), (8, 2, false), (8, 3, true)] {
+                let mut tables = LirTables::new_in(Head { ptr_bits: 64, sig: 0, attrs: 0 }, Global);
+                tables.sigs.push(SigRec { conv: Conv::C as u8, ..SigRec::default() });
+                tables.slots.push(SlotRec { size, align, ..SlotRec::default() });
+                tables.compounds.push(CompoundRec { first: 0, len: 2 });
+                tables.compound_tys.extend_from_slice(&[Ty::I64.0, Ty::I1.0]);
+                let view = tables.view();
+                let mut verifier = StreamVerifier::new(Global);
+                let entry = verifier.create_block(BlockKind::Normal);
+                verifier.begin_block(entry, &view);
+                verifier.push_op(Value(0), Op::SlotAddr, Flags::NONE, Ty::PTR, 0, &[], 0, 0, &view);
+                verifier.push_op(Value(1), Op::Iconst, Flags::NONE, Ty::I64, 7, &[], 0, 0, &view);
+                verifier.push_op(Value(2), op, flags, ty, 0, words, 0, 0, &view);
+                verifier.push_op(Value(3), Op::Return, Flags::NONE, Ty::NONE, 0, &[0], 0, 0, &view);
+                let result = verifier.finish(&view);
+                if valid {
+                    result.unwrap();
+                } else {
+                    assert_eq!(result.unwrap_err().rule, "an atomic access wider than its slot or its alignment");
+                }
+            }
+        }
+    }
 
     #[test]
     fn stream_rejects_signature_changes_after_checking_instructions() {

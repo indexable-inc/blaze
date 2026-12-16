@@ -23,9 +23,9 @@ use super::{
         each, emit_folded_br, filled, for_each_use, forward_fixups_with_aliases, push_emit_val, push_mapped_extra,
         owners, resolve_or_forward_fixups,
     },
-    at, idx_or_zero as to_idx, set_at, to_u32,
+    at, idx_or_zero as to_idx, set_at, stream_fusion::known_defined, to_u32,
 };
-use crate::{Block, BlockKind, Func, Op, Ty, View, cfg::AllPreds, verify};
+use crate::{Block, BlockKind, Func, Op, Ty, View, cfg::{AllPreds, CfgAnalysis, build_csr}, verify};
 
 /// Telemetry returned by [`unswitch_loops`].
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
@@ -42,6 +42,10 @@ pub struct UnswitchOutput<A: Allocator> {
 
 /// Maximum total instructions inside a loop eligible for cloning during unswitching.
 const MAX_UNSWITCH_INSTS: usize = 128;
+
+/// Each invariant-branch analysis walks both outside regions and all live-outs.
+/// Share a fixed budget across successful clones and failed candidates alike.
+const MAX_REACHABILITY_ANALYSES: u32 = 16;
 
 #[inline]
 fn is_pure_const(view: &View<'_>, inst: usize) -> bool {
@@ -72,13 +76,14 @@ fn is_pure_guard_op(op: Op) -> bool {
 fn is_outer_invariant(
     view: &View<'_>,
     val: u32,
+    defined: &[bool],
     in_loop: &[bool],
     inst_block: &[u32],
     preheader: u32,
 ) -> bool {
     let vi = to_idx(val);
     let vb = at(inst_block, vi);
-    (!at(in_loop, to_idx(vb)) && vb <= preheader) || is_pure_const(view, vi)
+    at(defined, vi) && ((!at(in_loop, to_idx(vb)) && vb <= preheader) || is_pure_const(view, vi))
 }
 
 enum UnswitchKind<A: Allocator> {
@@ -135,6 +140,7 @@ struct UnswitchPlan<A: Allocator> {
 
 fn find_inner_loop_guard_candidate<A: Allocator + Copy>(
     view: &View<'_>,
+    defined: &[bool],
     preheader: u32,
     header: u32,
     loop_blocks: &[u32],
@@ -142,12 +148,12 @@ fn find_inner_loop_guard_candidate<A: Allocator + Copy>(
     inst_block: &[u32],
     preds: &AllPreds<A>,
     escaped_vals: &[u32],
+    in_inner: &mut [bool],
+    pos_true: &mut [u32],
     alloc: A,
 ) -> Option<UnswitchKind<A>> {
     let wave_allocator = blaze_own::Erased::new(alloc);
     let wave_alloc = wave_allocator.handle();
-    let blocks = view.blocks();
-    let mut in_inner = filled(blocks, false, &alloc);
 
     for &ih in loop_blocks {
         if ih == header || view.block_kind(Block(ih)) != BlockKind::Normal {
@@ -207,11 +213,11 @@ fn find_inner_loop_guard_candidate<A: Allocator + Copy>(
             with alloc = wave_alloc { blaze_own::cap::Vec::new() },
             move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
         );
-        set_at(&mut in_inner, ih_idx, true);
+        set_at(in_inner, ih_idx, true);
         inner_blocks.push(ih);
         for &l in inner_latches.iter() {
-            if !at(&in_inner, to_idx(l)) {
-                set_at(&mut in_inner, to_idx(l), true);
+            if !at(in_inner, to_idx(l)) {
+                set_at(in_inner, to_idx(l), true);
                 inner_blocks.push(l);
                 with alloc = wave_alloc { with alloc = wave_alloc { with alloc = wave_alloc { with alloc = wave_alloc { work.push(l) } } } };
             }
@@ -223,8 +229,8 @@ fn find_inner_loop_guard_candidate<A: Allocator + Copy>(
                     bad_inner = true;
                     break;
                 }
-                if !at(&in_inner, to_idx(p)) {
-                    set_at(&mut in_inner, to_idx(p), true);
+                if !at(in_inner, to_idx(p)) {
+                    set_at(in_inner, to_idx(p), true);
                     inner_blocks.push(p);
                     with alloc = wave_alloc { with alloc = wave_alloc { with alloc = wave_alloc { with alloc = wave_alloc { work.push(p) } } } };
                 }
@@ -233,9 +239,9 @@ fn find_inner_loop_guard_candidate<A: Allocator + Copy>(
                 break;
             }
         }
-        if bad_inner || at(&in_inner, to_idx(outer_entry_blk)) {
+        if bad_inner || at(in_inner, to_idx(outer_entry_blk)) {
             for &ib in &inner_blocks {
-                set_at(&mut in_inner, to_idx(ib), false);
+                set_at(in_inner, to_idx(ib), false);
             }
             continue;
         }
@@ -245,7 +251,7 @@ fn find_inner_loop_guard_candidate<A: Allocator + Copy>(
         let ih_term = view.terminator(Block(ih));
         if view.op(ih_term) != Op::Br {
             for &ib in &inner_blocks {
-                set_at(&mut in_inner, to_idx(ib), false);
+                set_at(in_inner, to_idx(ib), false);
             }
             continue;
         }
@@ -258,13 +264,13 @@ fn find_inner_loop_guard_candidate<A: Allocator + Copy>(
         let e_argc = to_idx(at(view.extra, e_at + 1));
 
         let (inner_body, inner_exit, body_is_then, body_argc, exit_args_start, exit_argc) =
-            if at(&in_inner, to_idx(t_blk)) && t_blk != ih && !at(&in_inner, to_idx(e_blk)) {
+            if at(in_inner, to_idx(t_blk)) && t_blk != ih && !at(in_inner, to_idx(e_blk)) {
                 (t_blk, e_blk, true, t_argc, e_at + 2, e_argc)
-            } else if at(&in_inner, to_idx(e_blk)) && e_blk != ih && !at(&in_inner, to_idx(t_blk)) {
+            } else if at(in_inner, to_idx(e_blk)) && e_blk != ih && !at(in_inner, to_idx(t_blk)) {
                 (e_blk, t_blk, false, e_argc, hat + 3, t_argc)
             } else {
                 for &ib in &inner_blocks {
-                    set_at(&mut in_inner, to_idx(ib), false);
+                    set_at(in_inner, to_idx(ib), false);
                 }
                 continue;
             };
@@ -276,7 +282,7 @@ fn find_inner_loop_guard_candidate<A: Allocator + Copy>(
             || preds.get(to_idx(inner_body)) != Some(&[ih])
         {
             for &ib in &inner_blocks {
-                set_at(&mut in_inner, to_idx(ib), false);
+                set_at(in_inner, to_idx(ib), false);
             }
             continue;
         }
@@ -294,7 +300,7 @@ fn find_inner_loop_guard_candidate<A: Allocator + Copy>(
             || cond_idx >= h_body_end
         {
             for &ib in &inner_blocks {
-                set_at(&mut in_inner, to_idx(ib), false);
+                set_at(in_inner, to_idx(ib), false);
             }
             continue;
         }
@@ -312,10 +318,10 @@ fn find_inner_loop_guard_candidate<A: Allocator + Copy>(
                 } else if vi >= ih_params.start && vi < ih_params.end {
                     uses_ih_param = true;
                     let init_v = at(&init_args, vi - ih_params.start);
-                    if !is_outer_invariant(view, init_v, in_loop, inst_block, preheader) {
+                    if !is_outer_invariant(view, init_v, defined, in_loop, inst_block, preheader) {
                         guard_ok = false;
                     }
-                } else if !is_outer_invariant(view, v, in_loop, inst_block, preheader) {
+                } else if !is_outer_invariant(view, v, defined, in_loop, inst_block, preheader) {
                     guard_ok = false;
                 }
             });
@@ -325,7 +331,7 @@ fn find_inner_loop_guard_candidate<A: Allocator + Copy>(
         }
         if !guard_ok || !uses_ih_param {
             for &ib in &inner_blocks {
-                set_at(&mut in_inner, to_idx(ib), false);
+                set_at(in_inner, to_idx(ib), false);
             }
             continue;
         }
@@ -341,7 +347,7 @@ fn find_inner_loop_guard_candidate<A: Allocator + Copy>(
             let is_ih_param = eab == ih && eai >= ih_params.start && eai < ih_params.end;
             if !is_ih_param {
                 let ok_before_entry = (!at(in_loop, to_idx(eab)) && eab <= preheader)
-                    || (at(in_loop, to_idx(eab)) && !at(&in_inner, to_idx(eab)) && eab <= outer_entry_blk);
+                    || (at(in_loop, to_idx(eab)) && !at(in_inner, to_idx(eab)) && eab <= outer_entry_blk);
                 if !ok_before_entry {
                     exit_args_ok = false;
                     break;
@@ -351,7 +357,7 @@ fn find_inner_loop_guard_candidate<A: Allocator + Copy>(
         }
         if !exit_args_ok {
             for &ib in &inner_blocks {
-                set_at(&mut in_inner, to_idx(ib), false);
+                set_at(in_inner, to_idx(ib), false);
             }
             continue;
         }
@@ -364,10 +370,10 @@ fn find_inner_loop_guard_candidate<A: Allocator + Copy>(
             }
             let term = view.terminator(Block(ib));
             each(view, term, |item| {
-                if let Item::Edge(edge) = item
-                    && !at(&in_inner, to_idx(edge.block))
-                {
-                    exits_ok = false;
+                if let Item::Edge(edge) = item {
+                    if !at(in_inner, to_idx(edge.block)) {
+                        exits_ok = false;
+                    }
                 }
             });
             if !exits_ok {
@@ -377,7 +383,7 @@ fn find_inner_loop_guard_candidate<A: Allocator + Copy>(
         // Reject if any outer-loop escaped value lives inside `inner_blocks`.
         if exits_ok {
             for &ev in escaped_vals {
-                if at(&in_inner, to_idx(at(inst_block, to_idx(ev)))) {
+                if at(in_inner, to_idx(at(inst_block, to_idx(ev)))) {
                     exits_ok = false;
                     break;
                 }
@@ -385,48 +391,43 @@ fn find_inner_loop_guard_candidate<A: Allocator + Copy>(
         }
         if !exits_ok {
             for &ib in &inner_blocks {
-                set_at(&mut in_inner, to_idx(ib), false);
+                set_at(in_inner, to_idx(ib), false);
             }
             continue;
         }
 
         // Build exact `L_true` emission positions to guarantee def-before-use ordering and
         // ensure no illegal escape of `inner_blocks` defs.
-        let mut pos_true = filled(blocks, NONE, &alloc);
         let mut next_pos = 0u32;
-        for b in 0..=to_idx(preheader) {
-            set_at(&mut pos_true, b, next_pos);
-            next_pos += 1;
-        }
         for &lb in loop_blocks {
-            if lb < ih && !at(&in_inner, to_idx(lb)) {
-                set_at(&mut pos_true, to_idx(lb), next_pos);
+            if lb < ih && !at(in_inner, to_idx(lb)) {
+                set_at(pos_true, to_idx(lb), next_pos);
                 next_pos += 1;
             }
         }
-        set_at(&mut pos_true, to_idx(inner_body), next_pos);
+        set_at(pos_true, to_idx(inner_body), next_pos);
         next_pos += 1;
         for &ib in &inner_blocks {
             if ib != ih && ib != inner_body {
-                set_at(&mut pos_true, to_idx(ib), next_pos);
+                set_at(pos_true, to_idx(ib), next_pos);
                 next_pos += 1;
             }
         }
-        set_at(&mut pos_true, ih_idx, next_pos);
+        set_at(pos_true, ih_idx, next_pos);
         next_pos += 1;
         for &lb in loop_blocks {
-            if lb > ih && !at(&in_inner, to_idx(lb)) {
-                set_at(&mut pos_true, to_idx(lb), next_pos);
+            if lb > ih && !at(in_inner, to_idx(lb)) {
+                set_at(pos_true, to_idx(lb), next_pos);
                 next_pos += 1;
             }
         }
 
         let mut uses_ok = true;
-        for b in 0..blocks {
-            let bu = to_u32(b);
-            let b_in_loop = at(in_loop, b);
-            let b_in_inner = at(&in_inner, b);
-            let b_pos = at(&pos_true, b);
+        // Outside uses of inner definitions were already rejected via escaped_vals.
+        for &bu in loop_blocks {
+            let b = to_idx(bu);
+            let b_in_inner = at(in_inner, b);
+            let b_pos = at(pos_true, b);
             for inst in view.block(Block(bu)) {
                 for_each_use(view, inst, |v| {
                     let vi = to_idx(v);
@@ -439,25 +440,23 @@ fn find_inner_loop_guard_candidate<A: Allocator + Copy>(
                     }
                     // Values defined in `inner_blocks` may only be used outside `inner_blocks` if
                     // they are `ih_params` used in a post-`ih` block of `loop_blocks`.
-                    if !b_in_inner && at(&in_inner, vb_idx) {
+                    if !b_in_inner && at(in_inner, vb_idx) {
                         let is_ih_param = vb == ih && vi >= ih_params.start && vi < ih_params.end;
-                        if !(is_ih_param && b_in_loop && bu > ih) {
+                        if !(is_ih_param && bu > ih) {
                             uses_ok = false;
                             return;
                         }
                     }
                     // Verify def-before-use in `L_true` emission order for every instruction in `loop_blocks`.
-                    if b_in_loop {
-                        let is_ih_param = vb == ih && vi >= ih_params.start && vi < ih_params.end;
-                        if !is_ih_param {
-                            if at(in_loop, vb_idx) {
-                                let v_pos = at(&pos_true, vb_idx);
-                                if v_pos == NONE || v_pos > b_pos || (vb == bu && vi >= inst) {
-                                    uses_ok = false;
-                                }
-                            } else if vb > preheader {
+                    let is_ih_param = vb == ih && vi >= ih_params.start && vi < ih_params.end;
+                    if !is_ih_param {
+                        if at(in_loop, vb_idx) {
+                            let v_pos = at(pos_true, vb_idx);
+                            if v_pos == NONE || v_pos > b_pos || (vb == bu && vi >= inst) {
                                 uses_ok = false;
                             }
+                        } else if vb > preheader {
+                            uses_ok = false;
                         }
                     }
                 });
@@ -471,7 +470,7 @@ fn find_inner_loop_guard_candidate<A: Allocator + Copy>(
         }
 
         for &ib in &inner_blocks {
-            set_at(&mut in_inner, to_idx(ib), false);
+            set_at(in_inner, to_idx(ib), false);
         }
         if !uses_ok {
             continue;
@@ -663,10 +662,8 @@ fn check_exit_edges_have_escaped_defs(
         } else {
             let mut hit = false;
             each(view, term, |item| {
-                if let Item::Edge(edge) = item
-                    && edge.block == shared_exit
-                {
-                    hit = true;
+                if let Item::Edge(edge) = item {
+                    hit |= edge.block == shared_exit;
                 }
             });
             hit
@@ -707,29 +704,6 @@ fn analyze_invariant_br<A: Allocator + Copy>(
     // Require `br_blk` itself to be reachable from `header` in both copies.
     if !at(&in_l_true, to_idx(br_blk)) || !at(&in_l_false, to_idx(br_blk)) {
         return None;
-    }
-
-    // Cloning an `Invoke`/`InvokeIndirect`/`AsmBr` into BOTH copies when its normal/fallthrough
-    // target lies outside `in_loop` would violate LIR's single-predecessor rule on that target.
-    for &lb in &l_true_blocks {
-        if !at(&in_l_false, to_idx(lb)) {
-            continue;
-        }
-        let term = view.terminator(Block(lb));
-        if matches!(view.op(term), Op::Invoke | Op::InvokeIndirect | Op::AsmBr) {
-            let mut bad_edge = false;
-            each(view, term, |item| {
-                if let Item::Edge(edge) = item
-                    && !at(in_loop, to_idx(edge.block))
-                    && !view.block_kind(Block(edge.block)).is_landing()
-                {
-                    bad_edge = true;
-                }
-            });
-            if bad_edge {
-                return None;
-            }
-        }
     }
 
     if !check_copy_defs(view, preheader, in_loop, inst_block, &l_true_blocks, &in_l_true, br_inst, true)
@@ -829,19 +803,6 @@ fn analyze_invariant_br<A: Allocator + Copy>(
             if !at(in_loop, to_idx(p)) {
                 return None;
             }
-            let p_term = view.terminator(Block(p));
-            let mut edge_ok = true;
-            each(view, p_term, |item| {
-                if let Item::Edge(edge) = item
-                    && edge.block == shared_exit
-                    && edge.args.is_none()
-                {
-                    edge_ok = false;
-                }
-            });
-            if !edge_ok {
-                return None;
-            }
         }
         for &u in &shared_user_blocks {
             if u < shared_exit {
@@ -899,7 +860,11 @@ fn analyze_invariant_br<A: Allocator + Copy>(
     })
 }
 
-fn find_unswitch_candidate<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> Option<UnswitchPlan<A>> {
+fn find_unswitch_candidate<A: Allocator + Copy>(
+    view: &View<'_>,
+    remaining_analyses: &mut u32,
+    alloc: A,
+) -> Option<UnswitchPlan<A>> {
     let wave_allocator = blaze_own::Erased::new(alloc);
     let wave_alloc = wave_allocator.handle();
     let blocks = view.blocks();
@@ -908,9 +873,27 @@ fn find_unswitch_candidate<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> Op
     }
 
     let inst_block = owners(view, &alloc);
-    let preds = AllPreds::build(view, alloc);
+    let cfg = CfgAnalysis::build(view, alloc);
+    let preds = AllPreds::from_cfg(&cfg, alloc);
+    let defined = known_defined(view, |b| preds.get(b).is_some_and(|ps| !ps.is_empty()), alloc);
+
+    // Index cross-block uses once, including target arguments. A failed nested-guard
+    // search need only inspect users of the (bounded) loop's own definitions.
+    let mut use_offsets = filled(view.len().saturating_add(1), 0u32, &alloc);
+    let mut users: Vec<u32, A> = Vec::new_in(alloc);
+    build_csr(&mut use_offsets, &mut users, |v, n| v.resize(n, NONE), |emit| {
+        for (inst, &user) in inst_block.iter().enumerate() {
+            for_each_use(view, inst, |v| {
+                if at(&inst_block, to_idx(v)) != user {
+                    emit(to_idx(v), user);
+                }
+            });
+        }
+    });
 
     let mut in_loop = filled(blocks, false, &alloc);
+    let mut in_inner = filled(blocks, false, &alloc);
+    let mut pos_true = filled(blocks, NONE, &alloc);
     for h in 1..blocks {
         let header = to_u32(h);
         let mut latches = blaze_own::LinearGuard::new(
@@ -927,7 +910,10 @@ fn find_unswitch_candidate<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> Op
                 preheader = p;
             }
         }
-        if latches.is_empty() || outside_preds != 1 || preheader == NONE {
+        if latches.is_empty() || outside_preds != 1 || preheader == NONE
+            || !cfg.strictly_dominates(preheader, header)
+            || !latches.iter().all(|&l| cfg.dominates(header, l))
+        {
             continue;
         }
         if view.op(view.terminator(Block(preheader))) != Op::Jump {
@@ -949,7 +935,7 @@ fn find_unswitch_candidate<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> Op
         let mut malformed = false;
         while let Some(cur) = work.pop() {
             for &p in preds.get(to_idx(cur)).unwrap_or(&[]) {
-                if p < header {
+                if p < header || loop_blocks.len() > MAX_UNSWITCH_INSTS {
                     malformed = true;
                     break;
                 }
@@ -963,7 +949,7 @@ fn find_unswitch_candidate<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> Op
                 break;
             }
         }
-        if malformed {
+        if malformed || loop_blocks.len() > MAX_UNSWITCH_INSTS {
             for &bb in &loop_blocks {
                 set_at(&mut in_loop, to_idx(bb), false);
             }
@@ -971,17 +957,25 @@ fn find_unswitch_candidate<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> Op
         }
         loop_blocks.sort_unstable();
 
-        // Check total instruction budget and ensure no landing blocks.
+        // Both cloning paths require ordinary, argument-carrying edges. Invoke and
+        // asm_br have unique return sites. Suspend changes entry values on resume
+        // and its state number must identify a single suspension point.
         let mut total_insts = 0usize;
-        let mut has_landing = false;
+        let mut cloneable = true;
         for &bb in &loop_blocks {
-            if view.block_kind(Block(bb)).is_landing() {
-                has_landing = true;
+            let term = view.terminator(Block(bb));
+            total_insts += view.block(Block(bb)).len();
+            if total_insts > MAX_UNSWITCH_INSTS
+                || view.block_kind(Block(bb)).is_landing()
+                || !matches!(view.op(term), Op::Jump | Op::Br | Op::Switch)
+                || view.block(Block(bb)).any(|i| matches!(view.op(i),
+                    Op::Asm | Op::GpuBarrier | Op::SubgroupOp | Op::GpuDeriv | Op::TexSample))
+            {
+                cloneable = false;
                 break;
             }
-            total_insts += view.block(Block(bb)).len();
         }
-        if has_landing || total_insts > MAX_UNSWITCH_INSTS {
+        if !cloneable {
             for &bb in &loop_blocks {
                 set_at(&mut in_loop, to_idx(bb), false);
             }
@@ -1014,14 +1008,15 @@ fn find_unswitch_candidate<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> Op
             let cv = at(view.extra, idx);
             let cvi = to_idx(cv);
             let cb = at(&inst_block, cvi);
-            let candidate = if !at(&in_loop, to_idx(cb)) && cb <= preheader {
+            // The preheader runs even when the original branch is never reached.
+            let candidate = if !at(&in_loop, to_idx(cb)) && cb <= preheader && at(&defined, cvi) {
                 Some((cv, None))
             } else if matches!(view.op(cvi), Op::Icmp | Op::Fcmp) && at(view.flags, cvi) == 0 {
                 let cat = to_idx(at(view.data, cvi));
                 let lhs = at(view.extra, cat + 1);
                 let rhs = at(view.extra, cat + 2);
-                if is_outer_invariant(view, lhs, &in_loop, &inst_block, preheader)
-                    && is_outer_invariant(view, rhs, &in_loop, &inst_block, preheader)
+                if is_outer_invariant(view, lhs, &defined, &in_loop, &inst_block, preheader)
+                    && is_outer_invariant(view, rhs, &defined, &in_loop, &inst_block, preheader)
                 {
                     Some((cv, Some(cvi)))
                 } else {
@@ -1033,6 +1028,10 @@ fn find_unswitch_candidate<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> Op
             let Some((inv_cond, hoist_cmp)) = candidate else {
                 continue;
             };
+            if *remaining_analyses == 0 {
+                break;
+            }
+            *remaining_analyses -= 1;
             if let Some(analysis) = analyze_invariant_br(
                 view,
                 preheader,
@@ -1067,38 +1066,34 @@ fn find_unswitch_candidate<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> Op
         // 2. Otherwise check the single-exit escape invariant and look for a nested inner loop
         //    whose first-iteration header guard `cond(init_args)` is outer-loop-invariant.
         let mut escaped_vals: Vec<u32, A> = Vec::new_in(alloc);
-        let mut seen_escaped_vals = Set::new(SetOpts { hasher: FixedState, alloc, capacity: None });
-        let mut escaped_user_blocks: Vec<u32, A> = Vec::new_in(alloc);
-        for b in 0..blocks {
-            if at(&in_loop, b) {
-                continue;
-            }
-            let b_u32 = to_u32(b);
-            for inst in view.block(Block(b_u32)) {
-                for_each_use(view, inst, |v| {
-                    if at(&in_loop, to_idx(at(&inst_block, to_idx(v)))) {
-                        if seen_escaped_vals.insert(v) {
-                            escaped_vals.push(v);
-                        }
-                        if escaped_user_blocks.last() != Some(&b_u32) {
-                            escaped_user_blocks.push(b_u32);
-                        }
+        let mut first_user = NONE;
+        for &bb in &loop_blocks {
+            for inst in view.block(Block(bb)) {
+                let start = to_idx(at(&use_offsets, inst));
+                let end = to_idx(at(&use_offsets, inst + 1));
+                let mut escapes = false;
+                for &user in &users[start..end] {
+                    if !at(&in_loop, to_idx(user)) {
+                        first_user = first_user.min(user);
+                        escapes = true;
                     }
-                });
+                }
+                if escapes {
+                    escaped_vals.push(to_u32(inst));
+                }
             }
         }
 
         let direct_exit = if escaped_vals.is_empty() {
             None
-        } else if exit_blocks.len() == 1
-            && let Some(&ex) = exit_blocks.first()
-        {
+        } else if let [ex] = exit_blocks.as_slice() {
+            let ex = *ex;
             let ps = preds.get(to_idx(ex)).unwrap_or(&[]);
             let all_preds_in_loop = !ps.is_empty()
                 && ex > preheader
                 && !view.block_kind(Block(ex)).is_landing()
                 && ps.iter().all(|&p| at(&in_loop, to_idx(p)))
-                && escaped_user_blocks.iter().all(|&u| u >= ex);
+                && first_user >= ex;
             if all_preds_in_loop {
                 Some(ex)
             } else {
@@ -1116,6 +1111,7 @@ fn find_unswitch_candidate<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> Op
 
         let Some(kind) = find_inner_loop_guard_candidate(
             view,
+            &defined,
             preheader,
             header,
             &loop_blocks,
@@ -1123,6 +1119,8 @@ fn find_unswitch_candidate<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> Op
             &inst_block,
             &preds,
             &escaped_vals,
+            &mut in_inner,
+            &mut pos_true,
             alloc,
         ) else {
             for &bb in &loop_blocks {
@@ -1134,7 +1132,6 @@ fn find_unswitch_candidate<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> Op
         let mut l_true_blocks: Vec<u32, A> = Vec::with_capacity_in(loop_blocks.len(), alloc);
         let mut l_false_blocks: Vec<u32, A> = Vec::with_capacity_in(loop_blocks.len(), alloc);
         if let UnswitchKind::InnerLoopGuard { inner_header, inner_body, ref inner_blocks, .. } = kind {
-            let mut in_inner = filled(blocks, false, &alloc);
             for &ib in inner_blocks {
                 set_at(&mut in_inner, to_idx(ib), true);
             }
@@ -1273,9 +1270,10 @@ pub fn unswitch_loops<A: Allocator + Copy>(
     let wave_alloc = wave_allocator.handle();
     let mut cur = view.to_func_in(alloc);
     let mut total = 0u32;
+    let mut remaining_analyses = MAX_REACHABILITY_ANALYSES;
 
     for _ in 0..max_loops {
-        let Some(plan) = find_unswitch_candidate(&cur.view(), alloc) else {
+        let Some(plan) = find_unswitch_candidate(&cur.view(), &mut remaining_analyses, alloc) else {
             break;
         };
         let v = cur.view();
@@ -1856,7 +1854,8 @@ pub fn unswitch_loops<A: Allocator + Copy>(
 
         // 4. Emit remaining non-loop blocks after `preheader` (inserting promoted params on `direct_exit`
         //    and binding true-only/false-only exit regions directly to their dominating copy's values!).
-        let mut val_map_tmp: Vec<u32, A> = Vec::new_in(alloc);
+        // Keep outside definitions in both copy maps as we emit them. Only promoted
+        // loop definitions differ, and their exit parameters belong to val_map_out.
         for b in (preheader_idx + 1)..blocks {
             if at(&in_loop, b) {
                 continue;
@@ -1869,6 +1868,8 @@ pub fn unswitch_loops<A: Allocator + Copy>(
             for inst in params.start..params.end {
                 let nv = copy_with_exit_args(&v, inst, &val_map_out, &blk_map_outside, None, &[], &mut func, &mut fixups_out);
                 set_at(&mut val_map_out, inst, nv);
+                set_at(&mut val_map_true, inst, nv);
+                set_at(&mut val_map_false, inst, nv);
             }
             if plan.direct_exit == Some(b_u32) {
                 for &ev in &plan.escaped_vals {
@@ -1884,33 +1885,18 @@ pub fn unswitch_loops<A: Allocator + Copy>(
             }
             let true_only = at(&plan.reach_out_true, b) && !at(&plan.reach_out_false, b);
             let false_only = at(&plan.reach_out_false, b) && !at(&plan.reach_out_true, b);
-            if true_only || false_only {
-                if val_map_tmp.len() != len {
-                    val_map_tmp = filled(len, NONE, &alloc);
-                }
-                for (dst, &src) in val_map_tmp.iter_mut().zip(val_map_out.iter()) {
-                    *dst = src;
-                }
-                let (copy_blocks, copy_vals, blk_fixups) = if true_only {
-                    (plan.l_true_blocks.as_slice(), val_map_true.as_slice(), &mut fixups_true)
+            for inst in params.end..range.end {
+                let (values, blk_fixups) = if true_only {
+                    (&val_map_true, &mut fixups_true)
+                } else if false_only {
+                    (&val_map_false, &mut fixups_false)
                 } else {
-                    (plan.l_false_blocks.as_slice(), val_map_false.as_slice(), &mut fixups_false)
+                    (&val_map_out, &mut fixups_out)
                 };
-                for &lb in copy_blocks {
-                    for li in v.block(Block(lb)) {
-                        set_at(&mut val_map_tmp, li, at(copy_vals, li));
-                    }
-                }
-                for inst in params.end..range.end {
-                    let nv = copy_with_exit_args(&v, inst, &val_map_tmp, &blk_map_outside, None, &[], &mut func, blk_fixups);
-                    set_at(&mut val_map_out, inst, nv);
-                    set_at(&mut val_map_tmp, inst, nv);
-                }
-            } else {
-                for inst in params.end..range.end {
-                    let nv = copy_with_exit_args(&v, inst, &val_map_out, &blk_map_outside, None, &[], &mut func, &mut fixups_out);
-                    set_at(&mut val_map_out, inst, nv);
-                }
+                let nv = copy_with_exit_args(&v, inst, values, &blk_map_outside, None, &[], &mut func, blk_fixups);
+                set_at(&mut val_map_out, inst, nv);
+                set_at(&mut val_map_true, inst, nv);
+                set_at(&mut val_map_false, inst, nv);
             }
         }
 
@@ -1939,13 +1925,14 @@ mod tests {
         eval::{self, Outcome, Val},
         func::{Conv, SlotKind},
         ifconv::if_convert,
+        simplify::defined_param,
     };
 
     #[test]
     fn unswitch_hoists_invariant_branch_out_of_loop_and_preserves_semantics() {
         // `for i in 0..n { acc += if mode { i * 3 } else { i + 5 }; }`
         let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
-        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64), Param::of(Ty::I1)], &[Param::of(Ty::I64)]);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64), defined_param(Ty::I1)], &[Param::of(Ty::I64)]);
         b.set_signature(sig);
         let [entry, header, body, fast, slow, latch, exit] = [(); 7].map(|_| b.create_block(BlockKind::Normal));
         b.begin(entry);
@@ -1996,6 +1983,44 @@ mod tests {
     }
 
     #[test]
+    fn unswitch_does_not_observe_uninit_on_zero_trip_paths() {
+        for compare in [false, true] {
+            let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            let [entry, header, body, latch, exit] = [(); 5].map(|_| b.create_block(BlockKind::Normal));
+            b.begin(entry);
+            let n = b.param(Ty::I64);
+            let zero = b.iconst(Ty::I64, 0);
+            let one = b.iconst(Ty::I64, 1);
+            let empty = b.icmp(IntCond::Eq, n, zero);
+            let unknown = b.uninit(Ty::I1);
+            let mode = b.select(Flags::NONE, empty, unknown, empty);
+            b.jump((header, &[zero]));
+
+            b.begin(header);
+            let i = b.param(Ty::I64);
+            let more = b.icmp(IntCond::Ult, i, n);
+            b.br(Flags::NONE, more, (body, &[]), (exit, &[]));
+            b.begin(body);
+            // For n == 0 neither a direct branch nor a comparison may observe mode.
+            let guard = if compare { b.icmp(IntCond::Eq, mode, empty) } else { mode };
+            b.br(Flags::NONE, guard, (latch, &[]), (exit, &[]));
+            b.begin(latch);
+            let next = b.binary(Op::Add, Flags::NONE, i, one);
+            b.jump((header, &[next]));
+            b.begin(exit);
+            b.ret(&[i]);
+
+            let func = b.finish_checked().unwrap();
+            let out = unswitch_loops(func.view(), 1, TestHeap).unwrap();
+            assert_eq!(out.stats.loops_unswitched, 0);
+            let result = eval::run_in(out.func.view(), &[Val::Int(0)], 100, TestHeap).unwrap();
+            assert!(matches!(result, Outcome::Returned(ref vals) if vals.as_slice() == [Val::Int(0)]));
+        }
+    }
+
+    #[test]
     fn unswitch_hoists_invariant_inner_guard_out_of_bsearch_batch() {
         // Exact nested `bsearch_batch` shape:
         //   entry -> h_q(q, sum) -> b_q -> h_bs(lo, hi) -> b_bs -> {lt_blk, ge_blk} -> h_bs
@@ -2004,7 +2029,7 @@ mod tests {
         let sig = b.sig(
             Conv::C,
             Variadic::No,
-            &[Param::of(Ty::I64), Param::of(Ty::I64)],
+            &[defined_param(Ty::I64), Param::of(Ty::I64)],
             &[Param::of(Ty::I64)],
         );
         b.set_signature(sig);
@@ -2116,7 +2141,7 @@ mod tests {
         let sig = b.sig(
             Conv::C,
             Variadic::No,
-            &[Param::of(Ty::I64), Param::of(Ty::I64)],
+            &[defined_param(Ty::I64), Param::of(Ty::I64)],
             &[Param::of(Ty::I64)],
         );
         b.set_signature(sig);
@@ -2184,7 +2209,7 @@ mod tests {
         let sig = b.sig(
             Conv::C,
             Variadic::No,
-            &[Param::of(Ty::I64), Param::of(Ty::I64)],
+            &[defined_param(Ty::I64), Param::of(Ty::I64)],
             &[Param::of(Ty::I64)],
         );
         b.set_signature(sig);
@@ -2253,7 +2278,7 @@ mod tests {
         let sig = b.sig(
             Conv::C,
             Variadic::No,
-            &[Param::of(Ty::I64), Param::of(Ty::I64), Param::of(Ty::I64)],
+            &[defined_param(Ty::I64), Param::of(Ty::I64), Param::of(Ty::I64)],
             &[Param::of(Ty::I64)],
         );
         b.set_signature(sig);
@@ -2460,7 +2485,7 @@ mod tests {
         let sig = b.sig(
             Conv::C,
             Variadic::No,
-            &[Param::of(Ty::I64), Param::of(Ty::I1), Param::of(Ty::I64)],
+            &[Param::of(Ty::I64), defined_param(Ty::I1), Param::of(Ty::I64)],
             &[Param::of(Ty::I64)],
         );
         b.set_signature(sig);

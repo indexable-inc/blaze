@@ -122,6 +122,10 @@ fn is_value_only_pure_call(view: &View<'_>, inst: usize) -> bool {
     true
 }
 
+/// Bound both repeated predecessor scans and stored memberships in deeply nested loops.
+const MAX_BODY_VISITS: u8 = 8;
+struct BodyLimit;
+
 /// Unique natural loop headers (sorted outermost-first by ascending `rpo_num`) with their
 /// deduplicated back-edge latches packed into flat CSR.
 struct HeaderGroupedLoops<A: Allocator> {
@@ -180,9 +184,7 @@ impl<A: Allocator + Copy> HeaderGroupedLoops<A> {
             for &to in dom.succs(b) {
                 if dom.dominates(to, b) {
                     let slot = get_u32(&header_slot, u32_ix(to)).unwrap_or(NONE);
-                    if slot != NONE
-                        && let Some(cur) = latch_cur.get_mut(u32_ix(slot))
-                    {
+                    if let Some(cur) = latch_cur.get_mut(u32_ix(slot)) {
                         let pos = u32_ix(*cur);
                         *cur = cur.saturating_add(1);
                         set_at(&mut latch_data, pos, b);
@@ -206,31 +208,38 @@ impl<A: Allocator + Copy> HeaderGroupedLoops<A> {
         latches: &[u32],
         dom: &CfgAnalysis<A>,
         in_loop: &mut [bool],
+        remaining: &mut [u8],
         work: &mut Vec<u32, A>,
         body_blocks: &mut Vec<u32, A>,
-    ) {
+    ) -> Result<(), BodyLimit> {
         body_blocks.clear();
         work.clear();
-        set_at(in_loop, u32_ix(header), true);
-        body_blocks.push(header);
+        // Charge on discovery, before queuing any predecessor scan. Even partial
+        // walks consume budget, and body_blocks records every mark to clear.
+        let mut discover = |b: u32| -> Result<bool, BodyLimit> {
+            let i = u32_ix(b);
+            if in_loop[i] {
+                return Ok(false);
+            }
+            remaining[i] = remaining[i].checked_sub(1).ok_or(BodyLimit)?;
+            in_loop[i] = true;
+            body_blocks.push(b);
+            Ok(true)
+        };
+        discover(header)?;
         for &latch in latches {
-            let li = u32_ix(latch);
-            if !in_loop.get(li).copied().unwrap_or(true) {
-                set_at(in_loop, li, true);
-                body_blocks.push(latch);
+            if discover(latch)? {
                 work.push(latch);
             }
         }
         while let Some(cur) = work.pop() {
             for &p in dom.preds(cur) {
-                let pi = u32_ix(p);
-                if !in_loop.get(pi).copied().unwrap_or(true) {
-                    set_at(in_loop, pi, true);
-                    body_blocks.push(p);
+                if discover(p)? {
                     work.push(p);
                 }
             }
         }
+        Ok(())
     }
 }
 
@@ -250,13 +259,15 @@ impl LoopPass {
             | Op::Trunc | Op::Fpext | Op::Fptrunc | Op::UitoFp | Op::SitoFp | Op::Bitcast | Op::Fadd
             | Op::Fsub | Op::Fmul | Op::Fneg | Op::Fabs | Op::Fma | Op::PtrAdd | Op::SlotAddr => true,
             Op::Fdiv | Op::FminNum | Op::FmaxNum | Op::Fminimum | Op::Fmaximum | Op::Fcopysign | Op::Sqrt
-            | Op::Floor | Op::Ceil | Op::Ftrunc | Op::Nearest | Op::Fround | Op::PtrAddr | Op::Expose
-            | Op::FromExposed | Op::FuncAddr | Op::DataAddr | Op::Splat => matches!(self, Self::Licm),
+            | Op::Floor | Op::Ceil | Op::Ftrunc | Op::Nearest | Op::Fround | Op::PtrAddr
+            | Op::FuncAddr | Op::DataAddr | Op::Splat => matches!(self, Self::Licm),
             Op::Vconst | Op::Null | Op::UaddSat | Op::SaddSat | Op::UsubSat | Op::SsubSat | Op::Umin
             | Op::Umax | Op::Smin | Op::Smax | Op::Clz | Op::Ctz | Op::Popcnt | Op::Bswap | Op::Bitrev
             | Op::FptoUi | Op::FptoSi | Op::Fmuladd => matches!(self, Self::Nest),
             Op::Param | Op::Uninit | Op::Udiv | Op::Sdiv | Op::Urem | Op::Srem | Op::UaddOverflow
             | Op::SaddOverflow | Op::UsubOverflow | Op::SsubOverflow | Op::UmulOverflow | Op::SmulOverflow
+            // Exposing provenance and recovering it must stay ordered even for constant addresses.
+            | Op::Expose | Op::FromExposed
             | Op::Frem | Op::Freeze | Op::Assume | Op::PtrWithAddr | Op::TlsAddr | Op::SlotLive
             | Op::SlotDead | Op::Load | Op::Store | Op::Memcpy | Op::Memmove | Op::Memset | Op::Memcmp
             | Op::AtomicLoad | Op::AtomicStore | Op::AtomicRmw | Op::Cmpxchg | Op::Fence | Op::Extract
@@ -354,7 +365,8 @@ pub fn hoist_loop_invariants<A: Allocator + Copy>(
     let mut total_hoisted = 0u32;
 
     let mut in_loop = filled(blocks, false, &alloc);
-    let mut in_any_loop = filled(blocks, false, &alloc);
+    let mut in_any_loop = Some(filled(blocks, false, &alloc));
+    let mut remaining = filled(blocks, MAX_BODY_VISITS, &alloc);
     let mut work: Vec<u32, A> = Vec::new_in(alloc);
     let mut body_blocks: Vec<u32, A> = Vec::new_in(alloc);
 
@@ -371,16 +383,31 @@ pub fn hoist_loop_invariants<A: Allocator + Copy>(
 
     for (hi, &header) in loops.headers.iter().enumerate() {
         let latches = loops.latches(hi);
-        HeaderGroupedLoops::collect_body(
+        if let Err(BodyLimit) = HeaderGroupedLoops::collect_body(
             header,
             latches,
             &dom,
             &mut in_loop,
+            &mut remaining,
             &mut work,
             &mut body_blocks,
-        );
+        ) {
+            // A partial body proves neither invariance nor absence from all loops.
+            in_any_loop = None;
+            for &bb in &body_blocks {
+                set_at(&mut in_loop, u32_ix(bb), false);
+            }
+            work.clear();
+            continue;
+        }
+        // Suspend replaces entry parameters on the next poll. Dominance alone cannot
+        // prove a value derived from those parameters invariant across that edge.
+        let mut suspends = false;
         for &bb in &body_blocks {
-            set_at(&mut in_any_loop, u32_ix(bb), true);
+            if let Some(membership) = &mut in_any_loop {
+                set_at(membership, u32_ix(bb), true);
+            }
+            suspends |= view.op(view.terminator(Block(bb))) == Op::Suspend;
         }
 
         // Find unique outside preheader dominating `header` and ending in `Op::Jump`/`Op::Br`
@@ -399,7 +426,7 @@ pub fn hoist_loop_invariants<A: Allocator + Copy>(
             && dom.dominates(preheader, header)
             && matches!(view.op(view.terminator(Block(preheader))), Op::Jump | Op::Br);
 
-        if valid_preheader {
+        if valid_preheader && !suspends {
             // Sort loop blocks in ascending RPO order: every pure SSA def inside the loop
             // strictly dominates its uses and therefore precedes them in RPO, enabling single-pass
             // transitive LICM hoisting without a fixed-point loop!
@@ -417,7 +444,7 @@ pub fn hoist_loop_invariants<A: Allocator + Copy>(
 
     // 2. Hoist expensive 3-4-chunk 64-bit `Op::IconstWide` constants out of ALL enclosing loops
     //    to the nearest dominating non-loop block (computed in one `O(B)` RPO pass).
-    if !in_any_loop.first().copied().unwrap_or(true) {
+    if let Some(in_any_loop) = in_any_loop.filter(|m| !m.first().copied().unwrap_or(true)) {
         let mut outer_non_loop = filled(blocks, NONE, &alloc);
         for &b in dom.rpo.iter() {
             let bi = u32_ix(b);
@@ -492,20 +519,13 @@ pub fn hoist_loop_invariants<A: Allocator + Copy>(
                 if !is_value_only_pure_call(&view, inst) && (!pure || !inst_flags_zero(&view, inst)) {
                     continue;
                 }
-                // Step 2 already hoisted expensive 3-4-chunk 64-bit `IconstWide` constants out of
-                // all enclosing loops; do not hoist cheap 1-2-inst logical masks (e.g. `MASK_7BYTES`)
-                // which fold into immediates and would otherwise burn a live GPR across the loop.
-                if op == Op::IconstWide
-                    && let Some(ty) = inst_ty(&view, inst)
-                    && ty.is_scalar()
-                    && ty.is_int()
-                    && ty.bits(view.head.ptr_bits) == 64
-                    && ty.const_words() == 2
-                    && let Some(at) = get_u32(view.data, inst).map(u32_ix)
-                    && let Some(words) = view.extra.get(at..at.saturating_add(2))
-                    && !is_expensive_wide_const(low_u64(wide_value(words, 64)))
-                {
-                    continue;
+                // Step 2 alone places wide i64 constants. Leave cheap masks and
+                // constants without a proven non-loop destination in place.
+                if op == Op::IconstWide {
+                    let Some(ty) = inst_ty(&view, inst) else { continue };
+                    if ty.is_scalar() && ty.is_int() && ty.bits(view.head.ptr_bits) == 64 && ty.const_words() == 2 {
+                        continue;
+                    }
                 }
                 let mut all_ok = true;
                 // Check every operand, including the full argument list of calls and intrinsics.

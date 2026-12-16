@@ -34,7 +34,7 @@ use super::{
     at, idx_or_zero as to_idx, set_at, to_u32,
 };
 use crate::{
-    Block, BlockKind, Func, Op, Ty, View,
+    Block, BlockKind, Flags, Func, Op, Ty, View,
     verify,
 };
 
@@ -97,24 +97,14 @@ fn csr_slice<'a>(off: &[u32], data: &'a [u32], idx: usize) -> &'a [u32] {
 }
 
 #[inline]
-fn is_duplicable_dispatch_op(op: Op) -> bool {
-    !matches!(
-        op,
-        Op::Store
-            | Op::Call
-            | Op::CallIndirect
-            | Op::Invoke
-            | Op::InvokeIndirect
-            | Op::AtomicStore
-            | Op::AtomicRmw
-            | Op::Cmpxchg
-            | Op::Fence
-            | Op::Memcpy
-            | Op::Memmove
-            | Op::Memset
-            | Op::Asm
-            | Op::AsmBr
-    )
+fn is_duplicable_dispatch_op(view: &View<'_>, inst: usize) -> bool {
+    // The opcode fetch stays on its original path, after the guard. All other
+    // instructions must be duplicable under the exhaustive loop classifier.
+    let op = view.op(inst);
+    if op == Op::Load {
+        return !view.flags(inst).contains(Flags::VOLATILE);
+    }
+    super::licm::LoopPass::Nest.is_pure(op)
 }
 
 /// Resolves `old_val` through `val_map`, falling back to any active per-block pending param alias
@@ -431,13 +421,12 @@ pub fn tail_duplicate_dispatch<A: Allocator + Copy>(
         let jat = to_idx(at(view.data, term));
         let target = to_idx(at(view.extra, jat));
         let argc = to_idx(at(view.extra, jat.saturating_add(1)));
-        if target < b
-            && argc == view.params(Block(to_u32(target))).len()
-            && let Some(cur) = back_jump_cur.get_mut(target)
-        {
-            let pos = to_idx(*cur);
-            *cur = cur.saturating_add(1);
-            set_at(&mut back_jump_data, pos, b_u32);
+        if target < b && argc == view.params(Block(to_u32(target))).len() {
+            if let Some(cur) = back_jump_cur.get_mut(target) {
+                let pos = to_idx(*cur);
+                *cur = cur.saturating_add(1);
+                set_at(&mut back_jump_data, pos, b_u32);
+            }
         }
     }
 
@@ -492,14 +481,13 @@ pub fn tail_duplicate_dispatch<A: Allocator + Copy>(
             let mut record_use = |v: u32| {
                 let def_b = at(&inst_block, to_idx(v));
                 let def_bi = to_idx(def_b);
-                if def_b != 0
-                    && def_bi != ob
-                    && let Some(cur) = ext_use_cur.get_mut(def_bi)
-                {
-                    let pos = to_idx(*cur);
-                    *cur = cur.saturating_add(1);
-                    set_at(&mut ext_use_val, pos, v);
-                    set_at(&mut ext_use_blk, pos, ob_u32);
+                if def_b != 0 && def_bi != ob {
+                    if let Some(cur) = ext_use_cur.get_mut(def_bi) {
+                        let pos = to_idx(*cur);
+                        *cur = cur.saturating_add(1);
+                        set_at(&mut ext_use_val, pos, v);
+                        set_at(&mut ext_use_blk, pos, ob_u32);
+                    }
                 }
             };
             for_each_use(&view, inst, |v| record_use(v));
@@ -528,7 +516,9 @@ pub fn tail_duplicate_dispatch<A: Allocator + Copy>(
 
         if term_op == Op::Switch {
             let body_len = term.saturating_sub(params.end);
-            if body_len > MAX_DISPATCH_INSTS {
+            // Each promoted header def can be appended to every case of a
+            // repeated target. Bound params too, to keep emitted edge data linear.
+            if body_len > MAX_DISPATCH_INSTS || params.len() > MAX_DISPATCH_INSTS {
                 continue;
             }
             let sw_at = to_idx(at(view.data, term));
@@ -537,7 +527,7 @@ pub fn tail_duplicate_dispatch<A: Allocator + Copy>(
             if n_cases < MIN_SWITCH_CASES {
                 continue;
             }
-            if !(params.end..term).all(|i| is_duplicable_dispatch_op(view.op(i))) {
+            if !(params.end..term).all(|i| is_duplicable_dispatch_op(&view, i)) {
                 continue;
             }
 
@@ -618,10 +608,10 @@ pub fn tail_duplicate_dispatch<A: Allocator + Copy>(
             let guard = b;
             let guard_u32 = b_u32;
             let guard_body_len = term.saturating_sub(params.end);
-            if guard_body_len > MAX_GUARD_INSTS {
+            if guard_body_len > MAX_GUARD_INSTS || params.len() > MAX_DISPATCH_INSTS {
                 continue;
             }
-            if !(params.end..term).all(|i| is_duplicable_dispatch_op(view.op(i))) {
+            if !(params.end..term).all(|i| is_duplicable_dispatch_op(&view, i)) {
                 continue;
             }
             let hat = to_idx(at(view.data, term));
@@ -649,7 +639,7 @@ pub fn tail_duplicate_dispatch<A: Allocator + Copy>(
                     continue;
                 }
                 let dec_params = view.params(Block(dec_u32));
-                if dec_params.len() != dec_br_argc {
+                if dec_params.len() != dec_br_argc || dec_params.len() > MAX_DISPATCH_INSTS {
                     continue;
                 }
                 let dec_range = view.block(Block(dec_u32));
@@ -663,7 +653,7 @@ pub fn tail_duplicate_dispatch<A: Allocator + Copy>(
                 {
                     continue;
                 }
-                if !(dec_params.end..dec_term).all(|i| is_duplicable_dispatch_op(view.op(i))) {
+                if !(dec_params.end..dec_term).all(|i| is_duplicable_dispatch_op(&view, i)) {
                     continue;
                 }
                 let sw_at = to_idx(at(view.data, dec_term));
@@ -879,9 +869,7 @@ pub fn tail_duplicate_dispatch<A: Allocator + Copy>(
         let range = view.block(Block(b_u32));
         let params_end = view.params(Block(b_u32)).end;
 
-        if let DispatchKind::Bounded { guard, decode_is_then, .. } = kind
-            && b == guard
-        {
+        if let (true, DispatchKind::Bounded { decode_is_then, .. }) = (b == entry_hdr, &kind) {
             for inst in range.start..entry_hdr_term {
                 let mapped = copy_remapped_with_fixups(&view, inst, &val_map, Some(&blk_map), &mut func, &mut fixups);
                 set_at(&mut val_map, inst, mapped);
@@ -893,7 +881,7 @@ pub fn tail_duplicate_dispatch<A: Allocator + Copy>(
                 &blk_map,
                 &prom_off,
                 &prom_data,
-                decode_is_then,
+                *decode_is_then,
                 None,
                 None,
                 &mut func,

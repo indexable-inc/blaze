@@ -134,6 +134,16 @@ const _: () = assert!((ELEM_MASK | (FORM_MASK << FORM_SHIFT) | (LANES_MASK << LA
 /// The most bits a vector holds (per `vscale` for a scalable one): AVX-512's.
 pub const VECTOR_BITS: u32 = 512;
 
+/// Numeric lanes support literal bits. Pointers carry provenance and resource
+/// handles are opaque, even when their storage width matches an integer.
+enum ScalarKind {
+    None,
+    Integer,
+    Float,
+    Pointer,
+    Handle,
+}
+
 impl Scalar {
     pub const ALL: [Scalar; 15] = [
         Scalar::None,
@@ -198,20 +208,29 @@ impl Scalar {
         }
     }
 
+    const fn kind(self) -> ScalarKind {
+        match self {
+            Scalar::None => ScalarKind::None,
+            Scalar::I1 | Scalar::I8 | Scalar::I16 | Scalar::I32 | Scalar::I64 | Scalar::I128 => {
+                ScalarKind::Integer
+            }
+            Scalar::F16 | Scalar::F32 | Scalar::F64 | Scalar::F128 => ScalarKind::Float,
+            Scalar::Ptr => ScalarKind::Pointer,
+            Scalar::Tex2d | Scalar::Sampler | Scalar::Tlas => ScalarKind::Handle,
+        }
+    }
+
     pub const fn is_int(self) -> bool {
-        matches!(
-            self,
-            Scalar::I1 | Scalar::I8 | Scalar::I16 | Scalar::I32 | Scalar::I64 | Scalar::I128
-        )
+        matches!(self.kind(), ScalarKind::Integer)
     }
 
     pub const fn is_float(self) -> bool {
-        matches!(self, Scalar::F16 | Scalar::F32 | Scalar::F64 | Scalar::F128)
+        matches!(self.kind(), ScalarKind::Float)
     }
 
     /// Whether this scalar is an opaque GPU resource handle (`tex2d`, `sampler`, `tlas`).
     pub const fn is_handle(self) -> bool {
-        matches!(self, Scalar::Tex2d | Scalar::Sampler | Scalar::Tlas)
+        matches!(self.kind(), ScalarKind::Handle)
     }
 }
 
@@ -390,7 +409,7 @@ impl Ty {
 
     /// Whether this is a scalar or a vector of pointers.
     pub const fn is_ptr(self) -> bool {
-        matches!(self.elem(), Scalar::Ptr)
+        matches!(self.elem().kind(), ScalarKind::Pointer)
     }
 
     /// Whether this is an opaque GPU device handle (`tex2d`, `sampler`, `tlas`).
@@ -438,10 +457,12 @@ impl Ty {
     /// fixed vector's, in words, rounded up. 0 for a type that has no constants (a pointer, an
     /// opaque GPU handle, a scalable vector, a compound).
     pub const fn const_words(self) -> u32 {
-        match (self.form(), self.elem()) {
-            (_, Scalar::Ptr | Scalar::None | Scalar::Tex2d | Scalar::Sampler | Scalar::Tlas)
-            | (Form::Scalable | Form::Compound, _) => 0,
-            (Form::Scalar | Form::Vector, elem) => (elem.bits(64) * self.lanes()).div_ceil(32),
+        match self.form() {
+            Form::Scalable | Form::Compound => 0,
+            Form::Scalar | Form::Vector => match self.elem().kind() {
+                ScalarKind::Integer | ScalarKind::Float => self.bits(64).div_ceil(32),
+                ScalarKind::None | ScalarKind::Pointer | ScalarKind::Handle => 0,
+            },
         }
     }
 }

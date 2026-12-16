@@ -707,6 +707,42 @@ impl ValFact {
     }
 }
 
+// Operations with no operand-based scalar transfer. Keep this partition shared
+// by expression decoding and evaluation so new opcodes require review.
+macro_rules! opaque_fact_ops {
+    () => {
+        Op::Param | Op::Iconst | Op::IconstWide | Op::Fconst | Op::FconstWide | Op::Vconst | Op::Null
+        | Op::Uninit | Op::Neg | Op::Sdiv | Op::Srem | Op::Rotl | Op::Rotr | Op::Umulhi | Op::Smulhi
+        | Op::SaddSat | Op::SsubSat | Op::Smin | Op::Smax | Op::UaddOverflow | Op::SaddOverflow
+        | Op::UsubOverflow | Op::SsubOverflow | Op::UmulOverflow | Op::SmulOverflow | Op::Bswap | Op::Bitrev
+        | Op::Fcmp | Op::Fpext | Op::Fptrunc | Op::FptoUi | Op::FptoSi | Op::UitoFp | Op::SitoFp | Op::Bitcast
+        | Op::Fadd | Op::Fsub | Op::Fmul | Op::Fdiv | Op::Frem | Op::FminNum | Op::FmaxNum | Op::Fminimum
+        | Op::Fmaximum | Op::Fcopysign | Op::Fneg | Op::Fabs | Op::Sqrt | Op::Floor | Op::Ceil | Op::Ftrunc
+        | Op::Nearest | Op::Fround | Op::Fma | Op::Fmuladd | Op::Assume | Op::PtrAdd | Op::PtrAddr | Op::Expose
+        | Op::FromExposed | Op::PtrWithAddr | Op::FuncAddr | Op::DataAddr | Op::TlsAddr | Op::SlotAddr
+        | Op::SlotLive | Op::SlotDead | Op::Load | Op::Store | Op::Memcpy | Op::Memmove | Op::Memset | Op::Memcmp
+        | Op::AtomicLoad | Op::AtomicStore | Op::AtomicRmw | Op::Cmpxchg | Op::Fence | Op::Splat | Op::Extract
+        | Op::Insert | Op::Shuffle | Op::Swizzle | Op::ReduceAdd | Op::ReduceMul | Op::ReduceAnd | Op::ReduceOr
+        | Op::ReduceXor | Op::ReduceUmin | Op::ReduceUmax | Op::ReduceSmin | Op::ReduceSmax | Op::ReduceFadd
+        | Op::ReduceFmul | Op::ReduceFmin | Op::ReduceFmax | Op::Bitmask | Op::MaskedLoad | Op::MaskedStore
+        | Op::Gather | Op::Scatter | Op::Call | Op::CallIndirect | Op::TargetIntrinsic | Op::Asm
+        | Op::FrameAddress | Op::ReturnAddress | Op::StackPointer | Op::Jump | Op::Br | Op::Switch | Op::Return
+        | Op::Unreachable | Op::Trap | Op::Resume | Op::Invoke | Op::InvokeIndirect | Op::TailCall
+        | Op::TailCallIndirect | Op::AsmBr | Op::Suspend | Op::Cancelled | Op::AddrSpaceCast | Op::GpuBarrier
+        | Op::SubgroupOp | Op::GpuBuiltin | Op::GpuDiscard | Op::GpuDeriv | Op::TexSample | Op::RayQuery
+        | Op::DynAlloca | Op::StackSave | Op::StackRestore
+    };
+}
+
+// Scalar transfers that do not participate in backward branch refinement.
+macro_rules! other_refinement_ops {
+    () => {
+        opaque_fact_ops!()
+        | Op::Shl | Op::Ashr | Op::Mul | Op::Udiv | Op::Urem | Op::Umin | Op::Umax | Op::UaddSat | Op::UsubSat
+        | Op::Select | Op::Project | Op::Clz | Op::Ctz | Op::Popcnt
+    };
+}
+
 /// Soundly evaluates a scalar integer [`Op`] on already-evaluated operand facts.
 ///
 /// - `width`: bit width of the result (`1..=128`).
@@ -747,9 +783,7 @@ pub fn eval_op_fact(
         Op::UaddSat => eval_uadd_sat(a, b, m),
         Op::UsubSat => eval_usub_sat(a, b, m),
         Op::Select => {
-            if let Some(cf) = cond
-                && let Some(cv) = cf.is_constant()
-            {
+            if let Some(cv) = cond.and_then(ValFact::is_constant) {
                 if (cv & 1) != 0 {
                     return a.tighten(m);
                 }
@@ -759,7 +793,7 @@ pub fn eval_op_fact(
         }
         Op::Icmp => ValFact::unknown(1),
         Op::Clz | Op::Ctz | Op::Popcnt => ValFact::from_range(0, u128::from(width), m),
-        _ => ValFact::unknown(m),
+        opaque_fact_ops!() | Op::Project => ValFact::unknown(m),
     }
 }
 
@@ -1112,10 +1146,7 @@ pub fn eval_add_overflow_flag(signed: bool, width: u32, a: ValFact, b: ValFact) 
         let smax = signed_max(width);
         let lo_sum = a.srange.lo.checked_add(b.srange.lo);
         let hi_sum = a.srange.hi.checked_add(b.srange.hi);
-        if let (Some(lo), Some(hi)) = (lo_sum, hi_sum)
-            && lo >= smin
-            && hi <= smax
-        {
+        if matches!((lo_sum, hi_sum), (Some(lo), Some(hi)) if lo >= smin && hi <= smax) {
             return Some(false);
         }
         let always_pos_ov = match lo_sum {
@@ -1131,9 +1162,7 @@ pub fn eval_add_overflow_flag(signed: bool, width: u32, a: ValFact, b: ValFact) 
         }
         None
     } else {
-        if let Some(hi_sum) = a.range.hi.checked_add(b.range.hi)
-            && hi_sum <= m
-        {
+        if a.range.hi.checked_add(b.range.hi).is_some_and(|hi| hi <= m) {
             return Some(false);
         }
         let always_ov = match a.range.lo.checked_add(b.range.lo) {
@@ -1247,7 +1276,7 @@ pub fn eval_icmp_facts(cond: IntCond, width: u32, a: ValFact, b: ValFact) -> Opt
                         None
                     }
                 }
-                _ => None,
+                IntCond::Eq | IntCond::Ne | IntCond::Ult | IntCond::Ule | IntCond::Ugt | IntCond::Uge => None,
             }
         }
     }
@@ -1337,11 +1366,15 @@ struct ValRefEntry {
     tin: u32,
     tout: u32,
     parent_rel: u32,
+    jump_rel: u32,
+    jump_len: u32,
     fact: ValFact,
 }
 
 impl ValRefEntry {
-    const EMPTY: Self = Self { tin: NONE, tout: 0, parent_rel: NONE, fact: ValFact::UNKNOWN_ANY };
+    const EMPTY: Self = Self {
+        tin: NONE, tout: 0, parent_rel: NONE, jump_rel: NONE, jump_len: 0, fact: ValFact::UNKNOWN_ANY,
+    };
 }
 
 /// Fixed-capacity stack table of refinements holding along one edge or block entry.
@@ -1374,9 +1407,7 @@ impl EdgeRefinements {
             return;
         }
         for i in 0..self.len {
-            if let Some(slot) = self.items.get_mut(i)
-                && slot.val == val
-            {
+            if let Some(slot) = self.items.get_mut(i).filter(|slot| slot.val == val) {
                 slot.fact = slot.fact.refine(fact, mask);
                 return;
             }
@@ -1467,9 +1498,9 @@ impl<'c, 'id> CompactCfg<'c, 'id> {
                             if to >= blocks {
                                 return;
                             }
-                            if let Some((start, argc)) = edge.args
-                                && argc == view.params(Block(edge.block)).len()
-                            {
+                            if let Some((start, _)) = edge.args.filter(|&(_, argc)| {
+                                argc == view.params(Block(edge.block)).len()
+                            }) {
                                 emit(to, InEdge { pred, ordinal: edge.ordinal, args_start: to_u32(start) });
                             } else {
                                 set_at(targets_only.as_mut_slice(), to, false);
@@ -1564,15 +1595,15 @@ fn read_iconst(view: &View<'_>, inst: usize) -> Option<(u128, u32)> {
     if width == 0 {
         return None;
     }
-    match view.op(inst) {
-        Op::Iconst => Some((iconst_value(at(view.data, inst, 0), width), width)),
-        Op::IconstWide => {
-            let start = to_idx(at(view.data, inst, 0));
-            let n = to_idx(ty.const_words());
-            let words = view.extra.get(start..start.saturating_add(n))?;
-            Some((wide_value(words, width), width))
-        }
-        _ => None,
+    if view.op(inst) == Op::Iconst {
+        Some((iconst_value(at(view.data, inst, 0), width), width))
+    } else if view.op(inst) == Op::IconstWide {
+        let start = to_idx(at(view.data, inst, 0));
+        let n = to_idx(ty.const_words());
+        let words = view.extra.get(start..start.saturating_add(n))?;
+        Some((wide_value(words, width), width))
+    } else {
+        None
     }
 }
 
@@ -1582,55 +1613,32 @@ fn extract_expr(view: &View<'_>, inst: usize, width: u32) -> (ExprKind, u32, u32
         return (ExprKind::None, NONE, NONE, NONE);
     }
     let op = view.op(inst);
+    let unary = |kind| (kind, at(view.data, inst, NONE), NONE, NONE);
+    let binary = |kind| {
+        let pos = to_idx(at(view.data, inst, 0));
+        (kind, at(view.extra, pos, NONE), at(view.extra, pos.saturating_add(1), NONE), NONE)
+    };
     match op {
-        Op::Freeze | Op::Not | Op::Zext | Op::Sext | Op::Trunc => {
-            let src = at(view.data, inst, NONE);
-            let kind = match op {
-                Op::Freeze => ExprKind::Freeze,
-                Op::Not => ExprKind::Not,
-                Op::Zext => ExprKind::Zext,
-                Op::Sext => ExprKind::Sext,
-                _ => ExprKind::Trunc,
-            };
-            (kind, src, NONE, NONE)
-        }
-        Op::And
-        | Op::Or
-        | Op::Xor
-        | Op::Shl
-        | Op::Lshr
-        | Op::Ashr
-        | Op::Add
-        | Op::Sub
-        | Op::Mul
-        | Op::Udiv
-        | Op::Urem
-        | Op::Umin
-        | Op::Umax
-        | Op::UaddSat
-        | Op::UsubSat => {
-            let pos = to_idx(at(view.data, inst, 0));
-            let a = at(view.extra, pos, NONE);
-            let b = at(view.extra, pos.saturating_add(1), NONE);
-            let kind = match op {
-                Op::And => ExprKind::And,
-                Op::Or => ExprKind::Or,
-                Op::Xor => ExprKind::Xor,
-                Op::Shl => ExprKind::Shl,
-                Op::Lshr => ExprKind::Lshr,
-                Op::Ashr => ExprKind::Ashr,
-                Op::Add => ExprKind::Add,
-                Op::Sub => ExprKind::Sub,
-                Op::Mul => ExprKind::Mul,
-                Op::Udiv => ExprKind::Udiv,
-                Op::Urem => ExprKind::Urem,
-                Op::Umin => ExprKind::Umin,
-                Op::Umax => ExprKind::Umax,
-                Op::UaddSat => ExprKind::UaddSat,
-                _ => ExprKind::UsubSat,
-            };
-            (kind, a, b, NONE)
-        }
+        Op::Freeze => unary(ExprKind::Freeze),
+        Op::Not => unary(ExprKind::Not),
+        Op::Zext => unary(ExprKind::Zext),
+        Op::Sext => unary(ExprKind::Sext),
+        Op::Trunc => unary(ExprKind::Trunc),
+        Op::And => binary(ExprKind::And),
+        Op::Or => binary(ExprKind::Or),
+        Op::Xor => binary(ExprKind::Xor),
+        Op::Shl => binary(ExprKind::Shl),
+        Op::Lshr => binary(ExprKind::Lshr),
+        Op::Ashr => binary(ExprKind::Ashr),
+        Op::Add => binary(ExprKind::Add),
+        Op::Sub => binary(ExprKind::Sub),
+        Op::Mul => binary(ExprKind::Mul),
+        Op::Udiv => binary(ExprKind::Udiv),
+        Op::Urem => binary(ExprKind::Urem),
+        Op::Umin => binary(ExprKind::Umin),
+        Op::Umax => binary(ExprKind::Umax),
+        Op::UaddSat => binary(ExprKind::UaddSat),
+        Op::UsubSat => binary(ExprKind::UsubSat),
         Op::Select => {
             let pos = to_idx(at(view.data, inst, 0));
             let cond = at(view.extra, pos, NONE);
@@ -1680,7 +1688,9 @@ fn extract_expr(view: &View<'_>, inst: usize, width: u32) -> (ExprKind, u32, u32
                 _ => (ExprKind::None, NONE, NONE, NONE),
             }
         }
-        _ => (ExprKind::None, NONE, NONE, NONE),
+        opaque_fact_ops!() | Op::Clz | Op::Ctz | Op::Popcnt | Op::Icmp | Op::Project => {
+            (ExprKind::None, NONE, NONE, NONE)
+        }
     }
 }
 
@@ -2142,7 +2152,12 @@ fn eval_expr_at(
                     None => ValFact::unknown(1),
                 }
             }
-            other => eval_op_fact(other.to_op(), frame.width, frame.src_width, frame.first_val, cur_val, None),
+            ExprKind::None => ValFact::unknown(frame.mask),
+            ExprKind::And | ExprKind::Or | ExprKind::Xor | ExprKind::Shl | ExprKind::Lshr | ExprKind::Ashr
+            | ExprKind::Add | ExprKind::Sub | ExprKind::Mul | ExprKind::Udiv | ExprKind::Urem | ExprKind::Umin
+            | ExprKind::Umax | ExprKind::UaddSat | ExprKind::UsubSat => {
+                eval_op_fact(frame.kind.to_op(), frame.width, frame.src_width, frame.first_val, cur_val, None)
+            }
         };
         cur_val = frame.cached.refine(computed, frame.mask);
         memo.insert(frame.inst, cur_val);
@@ -2294,9 +2309,7 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
         };
         let v_u32 = to_u32(inst);
         let mut f = base.refine(self.dom_ref(b, v_u32, m, work), m);
-        if let Some(er) = extra_refs
-            && let Some(ef) = er.get(v_u32)
-        {
+        if let Some(ef) = extra_refs.and_then(|er| er.get(v_u32)) {
             f = f.refine(ef, m);
         }
         f
@@ -2346,10 +2359,13 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
         let op = self.view.op(inst);
         let kind = at(self.insts.expr_kinds(), inst, ExprKind::None);
         match kind {
-            ExprKind::None | ExprKind::AcyclicParam => match op {
-                Op::Clz | Op::Ctz | Op::Popcnt => ValFact::from_range(0, u128::from(w), m),
-                _ => ValFact::unknown(m),
-            },
+            ExprKind::None | ExprKind::AcyclicParam => {
+                if matches!(op, Op::Clz | Op::Ctz | Op::Popcnt) {
+                    ValFact::from_range(0, u128::from(w), m)
+                } else {
+                    ValFact::unknown(m)
+                }
+            }
             ExprKind::Freeze | ExprKind::Not | ExprKind::Zext | ExprKind::Sext | ExprKind::Trunc => {
                 let src = to_idx(at(self.insts.op0s(), inst, NONE));
                 let src_w = self.width_of(src);
@@ -2404,7 +2420,9 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
                     None => ValFact::unknown(1),
                 }
             }
-            _ => {
+            ExprKind::And | ExprKind::Or | ExprKind::Xor | ExprKind::Shl | ExprKind::Lshr | ExprKind::Ashr
+            | ExprKind::Add | ExprKind::Sub | ExprKind::Mul | ExprKind::Udiv | ExprKind::Urem | ExprKind::Umin
+            | ExprKind::Umax | ExprKind::UaddSat | ExprKind::UsubSat => {
                 let lhs = to_idx(at(self.insts.op0s(), inst, NONE));
                 let rhs = to_idx(at(self.insts.op1s(), inst, NONE));
                 let fa = self.fact_at_block(b, None, lhs, work);
@@ -2523,7 +2541,8 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
                         src_m,
                     );
                 }
-                _ => return,
+                other_refinement_ops!()
+                | Op::Not | Op::And | Op::Or | Op::Xor | Op::Lshr | Op::Add | Op::Sub | Op::Icmp => return,
             }
         }
     }
@@ -2636,7 +2655,9 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
                         break;
                     }
                 }
-                _ => break,
+                other_refinement_ops!()
+                | Op::Not | Op::Zext | Op::Sext | Op::Trunc | Op::And | Op::Or | Op::Xor | Op::Lshr | Op::Add
+                | Op::Sub | Op::Icmp => break,
             }
         }
         (cond_v, want_true)
@@ -2832,7 +2853,7 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
                     self.push_refined_value(rhs, ValFact::from_signed_range(smin, fl.srange.hi, wmask), out);
                     self.push_refined_value(lhs, ValFact::from_signed_range(fr.srange.lo, smax, wmask), out);
                 }
-                _ => {}
+                IntCond::Ne => {}
             }
             return;
         };
@@ -2864,7 +2885,7 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
             IntCond::Sle => Some(ValFact::from_signed_range(smin, sc, wmask)),
             IntCond::Sgt if sc < smax => Some(ValFact::from_signed_range(sc + 1, smax, wmask)),
             IntCond::Sge => Some(ValFact::from_signed_range(sc, smax, wmask)),
-            _ => None,
+            IntCond::Ult | IntCond::Ugt | IntCond::Slt | IntCond::Sgt => None,
         };
         if let Some(df) = direct_opt {
             self.push_refined_value(expr, df, out);
@@ -2874,7 +2895,8 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
         let upper_opt: Option<u128> = match rel {
             IntCond::Ult if c > 0 => Some(c - 1),
             IntCond::Ule | IntCond::Eq => Some(c),
-            _ => None,
+            IntCond::Ult | IntCond::Ne | IntCond::Ugt | IntCond::Uge
+            | IntCond::Slt | IntCond::Sle | IntCond::Sgt | IntCond::Sge => None,
         };
         let expr_idx = to_idx(expr);
         if expr_idx >= self.view.len() {
@@ -2886,11 +2908,10 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
                     let epos = to_idx(at(self.view.data, expr_idx, 0));
                     let sl = at(self.view.extra, epos, NONE);
                     let sr = at(self.view.extra, epos.saturating_add(1), NONE);
-                    if let Some(sub_c) = self.fact_at_block(pred, None, to_idx(sr), work).is_constant()
-                        && let Some(hi) = sub_c.checked_add(upper)
-                        && hi <= wmask
-                    {
-                        self.push_refined_value(sl, ValFact::from_range(sub_c, hi, wmask), out);
+                    if let Some(sub_c) = self.fact_at_block(pred, None, to_idx(sr), work).is_constant() {
+                        if let Some(hi) = sub_c.checked_add(upper).filter(|&hi| hi <= wmask) {
+                            self.push_refined_value(sl, ValFact::from_range(sub_c, hi, wmask), out);
+                        }
                     }
                 }
                 Op::Add => {
@@ -2902,19 +2923,16 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
                     } else {
                         self.fact_at_block(pred, None, to_idx(al), work).is_constant().map(|k| (ar, k))
                     };
-                    if let Some((inner_x, c_neg)) = pair
-                        && c_neg != 0
-                        && c_neg <= wmask
-                    {
+                    if let Some((inner_x, c_neg)) = pair.filter(|&(_, c)| c != 0 && c <= wmask) {
                         let sub_c = (wmask - c_neg).saturating_add(1);
-                        if let Some(hi) = sub_c.checked_add(upper)
-                            && hi <= wmask
-                        {
+                        if let Some(hi) = sub_c.checked_add(upper).filter(|&hi| hi <= wmask) {
                             self.push_refined_value(inner_x, ValFact::from_range(sub_c, hi, wmask), out);
                         }
                     }
                 }
-                _ => {}
+                other_refinement_ops!()
+                | Op::Freeze | Op::Not | Op::Zext | Op::Sext | Op::Trunc | Op::And | Op::Or | Op::Xor | Op::Lshr
+                | Op::Icmp => {}
             }
         }
 
@@ -2927,7 +2945,8 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
                     IntCond::Eq => (!c & wmask, c & wmask),
                     IntCond::Ult if c > 0 => (hi_mask_for_max(c - 1, w, wmask), 0),
                     IntCond::Ule => (hi_mask_for_max(c, w, wmask), 0),
-                    _ => (0, 0),
+                    IntCond::Ult | IntCond::Ne | IntCond::Ugt | IntCond::Uge
+                    | IntCond::Slt | IntCond::Sle | IntCond::Sgt | IntCond::Sge => (0, 0),
                 };
                 if eq_mask != 0 || flip_mask != 0 {
                     let epos = to_idx(at(self.view.data, expr_idx, 0));
@@ -2943,10 +2962,10 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
                 let inner = at(self.view.extra, epos, NONE);
                 let shift = at(self.view.extra, epos.saturating_add(1), NONE);
                 let inner_idx = to_idx(inner);
-                if inner_idx < self.view.len()
-                    && self.view.op(inner_idx) == Op::Xor
-                    && let Some(sc) = self.fact_at_block(pred, None, to_idx(shift), work).is_constant()
-                {
+                if inner_idx < self.view.len() && self.view.op(inner_idx) == Op::Xor {
+                    let Some(sc) = self.fact_at_block(pred, None, to_idx(shift), work).is_constant() else {
+                        return;
+                    };
                     let amount = u32::try_from(sc % u128::from(w)).unwrap_or(0);
                     let eq_mask = if amount == 0 { wmask } else { wmask & !width_mask(amount) };
                     let xpos = to_idx(at(self.view.data, inner_idx, 0));
@@ -2978,7 +2997,9 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
                     None
                 }
             }
-            _ => None,
+            other_refinement_ops!()
+            | Op::Freeze | Op::Not | Op::Zext | Op::Sext | Op::Trunc | Op::And | Op::Or | Op::Lshr
+            | Op::Add | Op::Sub | Op::Icmp => None,
         };
 
         if let Some((a, b, eq_mask, flip_mask)) = xor_masks {
@@ -3065,12 +3086,10 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
 
             if targets_only_b {
                 if let [sole] = edges {
-                    if sole.pred != b
-                        && let Some(&er) = edge_refs_buf.first()
-                    {
+                    if let Some(&er) = edge_refs_buf.first().filter(|_| sole.pred != b) {
                         refs = er;
                     }
-                } else if do_multi_pred_refs && let Some((&first, rest)) = edges.split_first() {
+                } else if let Some((&first, rest)) = edges.split_first().filter(|_| do_multi_pred_refs) {
                     let first_er_opt = edge_refs_buf.first().filter(|er| !er.is_empty());
                     let mut cands = [NONE; MAX_EDGE_REFS * 2];
                     let mut n_cands: usize = 0;
@@ -3345,9 +3364,16 @@ impl<'id> ValueInfo<'id> {
 
         {
             let (base_fact, op0, op1, op2, _, expr_kind, widths, stable) = insts.columns_mut();
+            // Unlike a saved SSA value, a poll argument is supplied anew on
+            // resume. Even a dominating condition cannot refine it across polls.
+            let rebound = if blocks > 0 && view.ops.contains(&Op::Suspend.to_byte()) {
+                view.params(Block(0))
+            } else {
+                0..0
+            };
             for inst in 0..len {
                 let op = view.op(inst);
-                if op == Op::Uninit {
+                if op == Op::Uninit || rebound.contains(&inst) {
                     set_at(stable, inst, false);
                 }
                 let ty = Ty(at(view.tys, inst, 0));
@@ -3667,8 +3693,20 @@ impl<'id> ValueInfo<'id> {
                             p = next_p;
                         }
                         let m = width_mask(u32::from(at(widths, v, 0)));
+                        // Merge two consecutive equal-length jumps plus the new edge.
+                        // This skew binary decomposition costs one link per entry and
+                        // lets queries skip entire expired subtrees in logarithmic time.
+                        let mut jump_rel = p;
+                        let mut jump_len = u32::from(p != NONE);
                         let cum_fact = if p != NONE {
                             let pe = at(val_ref_entries.as_slice(), start + to_idx(p), ValRefEntry::EMPTY);
+                            if pe.jump_rel != NONE {
+                                let mid = val_ref_entries[start + to_idx(pe.jump_rel)];
+                                if mid.jump_len == pe.jump_len {
+                                    jump_rel = mid.jump_rel;
+                                    jump_len = 1 + 2 * pe.jump_len;
+                                }
+                            }
                             pe.fact.refine(entry.fact, m)
                         } else {
                             entry.fact.tighten(m)
@@ -3676,7 +3714,7 @@ impl<'id> ValueInfo<'id> {
                         set_at(
                             val_ref_entries.as_mut_slice(),
                             start + count,
-                            ValRefEntry { tin: b_tin, tout: b_tout, parent_rel: p, fact: cum_fact },
+                            ValRefEntry { tin: b_tin, tout: b_tout, parent_rel: p, jump_rel, jump_len, fact: cum_fact },
                         );
                         set_at(val_top, v, to_u32(count));
                         set_at(val_fill, v, to_u32(count + 1));
@@ -3800,6 +3838,12 @@ impl<'id> ValueInfo<'id> {
             };
             if entry.tout >= b_tout {
                 return entry.fact;
+            }
+            // A jump is safe only when its endpoint also fails to contain b.
+            let jump = to_idx(entry.jump_rel);
+            if jump < idx && slice[jump].tout < b_tout {
+                idx = jump;
+                continue;
             }
             let parent = entry.parent_rel;
             if parent == NONE {

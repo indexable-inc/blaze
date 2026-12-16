@@ -6,14 +6,14 @@
 //! - An SSA value (non-void, non-entry-parameter, non-rematerializable constant) is live across
 //!   suspend `s` iff its definition dominates `s`'s block and some use of it is reachable from
 //!   `s`'s resume or cancel target without re-entering its defining block.
-//! - Constructs the exact spill-slot interference graph between cross-suspend values matching
+//! - Up to 1024 saved values, constructs the exact spill-slot interference graph matching
 //!   [`crate::coroutine`]'s spill-at-def / reload-at-first-use lowering: edge `(u, v)` whenever
 //!   both share a defining block, one is live-out of the other's defining block (which strictly
 //!   subsumes simultaneous liveness across any `Op::Suspend`), or one is spilled in a block
 //!   before the other's first reload in that block.
 //! - Greedily packs non-conflicting values into overlapping byte ranges ordered by descending
 //!   `(align, size)` then ascending instruction index (deterministic, Rule 25), reporting both
-//!   `naive_bytes` and `colored_bytes`.
+//!   `naive_bytes` and `colored_bytes`. Larger frames use disjoint aligned byte ranges.
 //! - Computes `can_sync_complete`: whether an entry-to-`Op::Return` path exists that visits
 //!   zero `Op::Suspend` instructions (enabling a zero-frame-write synchronous fast path).
 //!
@@ -139,38 +139,49 @@ fn def_block_of(view: &View<'_>, block_of: &[u32], v: usize) -> u32 {
     }
 }
 
-/// Computes blocks reachable from `roots`, optionally forbidding entry into `blocked`.
-fn reachable_from<A: Allocator + Copy>(
+/// Maximum, over paths from a resume or cancel target to each block, of
+/// the minimum dominator depth along the path. Zero also denotes no path.
+/// For a use dominated by D, a path avoids D iff every block on it is
+/// strictly deeper than D: otherwise a prefix reaching a block outside
+/// D's subtree could bypass D and still reach the use.
+///
+/// Process buckets deepest first. The first predecessor to reach a block
+/// supplies its best depth, capped by the block's own depth. Each block
+/// enters one bucket at most once, including in irreducible loops.
+fn suspend_depths<A: Allocator + Copy>(
+    view: &View<'_>,
     dom: &CfgAnalysis<A>,
-    roots: &[u32],
-    blocked: u32,
     alloc: &A,
-) -> Vec<bool, A> {
-    let wave_allocator = blaze_own::Erased::new(*alloc);
-    let wave_alloc = wave_allocator.handle();
-    let blocks = dom.blocks;
-    let mut seen = filled(blocks, false, alloc);
-    let mut work = blaze_own::LinearGuard::new(
-        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(blocks) },
-        move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
-    );
-    for &r in roots {
-        let ri = to_idx(r);
-        if r != blocked && ri < blocks && !at_bool(&seen, ri) {
-            set_at(&mut seen, ri, true);
-            with alloc = wave_alloc { work.push(r) };
+) -> Vec<u32, A> {
+    let mut depth = filled(dom.blocks, 0u32, alloc);
+    let mut heads = filled(dom.blocks, NONE, alloc);
+    let mut next = filled(dom.blocks, NONE, alloc);
+    let mut reach = |b: u32, from: u32, heads: &mut [u32], next: &mut [u32]| {
+        let d = from.min(dom.dom_level(b));
+        let i = to_idx(b);
+        if d != 0 && depth[i] == 0 {
+            depth[i] = d;
+            next[i] = heads[to_idx(d)];
+            heads[to_idx(d)] = b;
         }
-    }
-    while let Some(b) = work.pop() {
-        for &s in dom.succs(b) {
-            let si = to_idx(s);
-            if s != blocked && si < blocks && !at_bool(&seen, si) {
-                set_at(&mut seen, si, true);
-                with alloc = wave_alloc { work.push(s) };
+    };
+    for &b in &dom.rpo {
+        if view.op(view.terminator(Block(b))) == Op::Suspend {
+            for &s in dom.succs(b) {
+                reach(s, u32::MAX, &mut heads, &mut next);
             }
         }
     }
-    seen
+    for d in (1..dom.blocks).rev() {
+        while heads[d] != NONE {
+            let b = heads[d];
+            heads[d] = next[to_idx(b)];
+            for &s in dom.succs(b) {
+                reach(s, to_u32(d), &mut heads, &mut next);
+            }
+        }
+    }
+    depth
 }
 
 /// Whether `op`'s cross-suspend spill is emitted at the head of its defining block (before any
@@ -302,14 +313,79 @@ fn color_saved_values<A: Allocator + Copy>(
 
     // Group saved value ordinals by defining block in a flat CSR.
     let mut def_off = filled(blocks + 1, 0u32, &alloc);
-    for &db in def_blks.iter() {
+    for (ord, &db) in def_blks.iter().enumerate() {
         let dbi = to_idx(db);
-        if dbi < blocks
-            && let Some(c) = def_off.get_mut(dbi + 1)
-        {
-            *c += 1;
+        if dbi >= blocks {
+            return Err(SimplifyError::Refused {
+                inst: to_idx(at_u32(&unique_saved, ord)),
+                what: "saved coroutine value has an invalid defining block",
+            });
         }
+        def_off[dbi + 1] += 1;
     }
+
+    // Deterministic ordering by descending `(align, size)` then ascending `inst` (Rule 25).
+    let mut order = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(n) },
+        move |v: blaze_own::cap::Vec<usize>| with alloc = wave_alloc { v.free() },
+    );
+    for i in 0..n {
+        with alloc = wave_alloc { order.push(i) };
+    }
+    order.sort_unstable_by_key(|&i| {
+        let (sz, al) = at_pair(&sizes, i);
+        (Reverse(al), Reverse(sz), at_u32(&unique_saved, i))
+    });
+
+    // Naive sequential layout: distinct non-overlapping offset for every saved value.
+    let mut offsets = filled(n, 0u32, &alloc);
+    let mut naive_at = u64::from(prefix_bytes);
+    for &i in order.iter() {
+        let (size, align) = at_pair(&sizes, i);
+        let start = align_up(naive_at, align);
+        offsets[i] = u32::try_from(start).map_err(|_| SimplifyError::Refused {
+            inst: to_idx(at_u32(&unique_saved, i)),
+            what: "naive coroutine frame offset overflows u32",
+        })?;
+        naive_at = start + u64::from(size);
+    }
+    let naive_bytes = u32::try_from(align_up(naive_at, total_align)).map_err(|_| {
+        SimplifyError::Refused { inst: 0, what: "naive coroutine frame size overflows u32" }
+    })?;
+
+    let finish = |offsets: &[u32], total_bytes: u32| {
+        let mut slots: Vec<CoroFrameSlot, A> = Vec::with_capacity_in(n, alloc);
+        for i in 0..n {
+            let (size, align) = at_pair(&sizes, i);
+            slots.push(CoroFrameSlot {
+                inst: at_u32(&unique_saved, i),
+                offset: at_u32(offsets, i),
+                size,
+                align,
+            });
+        }
+        slots.sort_unstable_by_key(|s| (s.offset, s.inst));
+
+        CoroFramePlan {
+            slots,
+            total_bytes,
+            total_align,
+            stats: CoroFrameStats {
+                saved_values: to_u32(n),
+                naive_bytes,
+                colored_bytes: total_bytes,
+                can_sync_complete,
+            },
+        }
+    };
+
+    // Cap the interference matrix at 128 KiB and bound the number of
+    // backwards CFG walks. Larger frames use distinct aligned slots.
+    const MAX_COLORED: usize = 1024;
+    if n > MAX_COLORED {
+        return Ok(finish(&offsets, naive_bytes));
+    }
+
     for b in 0..blocks {
         let prev = at_u32(&def_off, b);
         if let Some(cur) = def_off.get_mut(b + 1) {
@@ -323,11 +399,9 @@ fn color_saved_values<A: Allocator + Copy>(
     let mut def_ords = filled(n, 0u32, &alloc);
     for (ord, &db) in def_blks.iter().enumerate() {
         let dbi = to_idx(db);
-        if dbi < blocks {
-            let pos = to_idx(at_u32(&def_cur, dbi));
-            set_at(&mut def_ords, pos, to_u32(ord));
-            set_at(&mut def_cur, dbi, to_u32(pos + 1));
-        }
+        let pos = to_idx(at_u32(&def_cur, dbi));
+        set_at(&mut def_ords, pos, to_u32(ord));
+        set_at(&mut def_cur, dbi, to_u32(pos + 1));
     }
 
     // Build exact spill-slot interference bit matrix over saved values.
@@ -441,31 +515,7 @@ fn color_saved_values<A: Allocator + Copy>(
         }
     }
 
-    // Deterministic ordering by descending `(align, size)` then ascending `inst` (Rule 25).
-    let mut order = blaze_own::LinearGuard::new(
-        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(n) },
-        move |v: blaze_own::cap::Vec<usize>| with alloc = wave_alloc { v.free() },
-    );
-    for i in 0..n {
-        with alloc = wave_alloc { order.push(i) };
-    }
-    order.sort_unstable_by_key(|&i| {
-        let (sz, al) = at_pair(&sizes, i);
-        (Reverse(al), Reverse(sz), at_u32(&unique_saved, i))
-    });
-
-    // Naive sequential layout: distinct non-overlapping offset for every saved value.
-    let mut naive_at = u64::from(prefix_bytes);
-    for &i in order.iter() {
-        let (size, align) = at_pair(&sizes, i);
-        naive_at = align_up(naive_at, align) + u64::from(size);
-    }
-    let naive_bytes = u32::try_from(align_up(naive_at, total_align)).map_err(|_| {
-        SimplifyError::Refused { inst: 0, what: "naive coroutine frame size overflows u32" }
-    })?;
-
-    // Graph-colored interval packing: share byte ranges among non-conflicting cross-suspend values.
-    let mut offsets = filled(n, 0u32, &alloc);
+    // Share byte ranges only among non-conflicting values.
     let mut placed = filled(n, false, &alloc);
     let mut taken = blaze_own::LinearGuard::new(
         with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(n) },
@@ -513,29 +563,7 @@ fn color_saved_values<A: Allocator + Copy>(
         SimplifyError::Refused { inst: 0, what: "colored coroutine frame size overflows u32" }
     })?;
 
-    let mut slots: Vec<CoroFrameSlot, A> = Vec::with_capacity_in(n, alloc);
-    for i in 0..n {
-        let (size, align) = at_pair(&sizes, i);
-        slots.push(CoroFrameSlot {
-            inst: at_u32(&unique_saved, i),
-            offset: at_u32(&offsets, i),
-            size,
-            align,
-        });
-    }
-    slots.sort_unstable_by_key(|s| (s.offset, s.inst));
-
-    Ok(CoroFramePlan {
-        slots,
-        total_bytes,
-        total_align,
-        stats: CoroFrameStats {
-            saved_values: to_u32(n),
-            naive_bytes,
-            colored_bytes: total_bytes,
-            can_sync_complete,
-        },
-    })
+    Ok(finish(&offsets, total_bytes))
 }
 
 /// Graph-colors a caller-supplied list of cross-suspend SSA values `saved_insts` starting at byte
@@ -645,120 +673,48 @@ pub fn pack_coroutine_frame_colored<A: Allocator + Copy>(
         work.push(0);
         while let Some(b) = work.pop() {
             let term = view.terminator(Block(b));
-            match view.op(term) {
-                Op::Return => {
-                    can_sync_complete = true;
-                    break;
-                }
-                Op::Suspend => {}
-                _ => {
-                    for &s in dom.succs(b) {
-                        let si = to_idx(s);
-                        if !at_bool(&seen, si) {
-                            set_at(&mut seen, si, true);
-                            work.push(s);
-                        }
+            let op = view.op(term);
+            if op == Op::Return {
+                can_sync_complete = true;
+                break;
+            }
+            if op != Op::Suspend {
+                for &s in dom.succs(b) {
+                    let si = to_idx(s);
+                    if !at_bool(&seen, si) {
+                        set_at(&mut seen, si, true);
+                        work.push(s);
                     }
                 }
             }
         }
     }
 
-    // 2. Map instructions to blocks and record per-value use blocks (unique per value).
-    let mut block_of = filled(len, 0u32, &alloc);
-    for b in 0..blocks {
-        let b_u32 = to_u32(b);
-        for inst in view.block(Block(b_u32)) {
-            set_at(&mut block_of, inst, b_u32);
-        }
-    }
-
+    // 2. Share one CFG traversal across all suspends and all SSA values.
+    let depth = suspend_depths(&view, &dom, &alloc);
+    let block_of = super::dce::owners(&view, &alloc);
     let entry_params = view.params(Block(0));
-    let mut use_blocks: Vec<Vec<u32, A>, A> = Vec::with_capacity_in(len, alloc);
-    for _ in 0..len {
-        use_blocks.push(Vec::new_in(alloc));
-    }
-    for b in 0..blocks {
-        let b_u32 = to_u32(b);
-        if !dom.is_reachable(b_u32) {
+    let mut is_saved = filled(len, false, &alloc);
+    for &b in &dom.rpo {
+        let limit = depth[to_idx(b)];
+        if limit == 0 {
             continue;
         }
-        for inst in view.block(Block(b_u32)) {
+        for inst in view.block(Block(b)) {
             for_each_use(&view, inst, |v| {
-                if let Some(ub) = use_blocks.get_mut(to_idx(v))
-                    && !ub.iter().any(|&x| x == b_u32)
-                {
-                    ub.push(b_u32);
+                let i = to_idx(v);
+                if is_saved[i] || entry_params.contains(&i) || is_rematerializable(view.op(i)) {
+                    return;
+                }
+                let def = def_block_of(&view, &block_of, i);
+                if dom.dom_level(def) < limit {
+                    is_saved[i] = true;
                 }
             });
         }
     }
 
-    // Candidate saveable values: reachable, non-void, non-entry-param, non-rematerializable, used.
-    let mut candidates = blaze_own::LinearGuard::new(
-        with alloc = wave_alloc { blaze_own::cap::Vec::new() },
-        move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
-    );
-    for v in 0..len {
-        if entry_params.contains(&v) {
-            continue;
-        }
-        if Ty(at_u16(view.tys, v)).is_none() || is_rematerializable(view.op(v)) {
-            continue;
-        }
-        if use_blocks.get(v).is_none_or(|ub| ub.is_empty()) {
-            continue;
-        }
-        let def_blk = def_block_of(&view, &block_of, v);
-        if !dom.is_reachable(def_blk) {
-            continue;
-        }
-        with alloc = wave_alloc { candidates.push(to_u32(v)) };
-    }
-
-    // 3. Collect all reachable `Op::Suspend` points and mark every value live across at least one.
-    let mut is_saved = filled(len, false, &alloc);
-
-    for sb in 0..blocks {
-        let sb_u32 = to_u32(sb);
-        if !dom.is_reachable(sb_u32) {
-            continue;
-        }
-        let term = view.terminator(Block(sb_u32));
-        if view.op(term) != Op::Suspend {
-            continue;
-        }
-        let at = to_idx(at_u32(view.data, term));
-        let resume_blk = at_u32(view.extra, at + 1);
-        let cancel_blk = at_u32(view.extra, at + 2);
-        let roots = [resume_blk, cancel_blk];
-        let post_all = reachable_from(&dom, &roots, NONE, &alloc);
-
-        for &v in candidates.iter() {
-            let vi = to_idx(v);
-            let def_blk = def_block_of(&view, &block_of, vi);
-            if !dom.dominates(def_blk, sb_u32) {
-                continue;
-            }
-            let Some(ub_list) = use_blocks.get(vi) else {
-                continue;
-            };
-            let live_across = if !at_bool(&post_all, to_idx(def_blk)) {
-                // Fast path: `def_blk` is not reachable after this suspend, so every block in
-                // `post_all` is reached without re-entering `def_blk`.
-                ub_list.iter().any(|&ub| at_bool(&post_all, to_idx(ub)))
-            } else {
-                // Loop path: walk from `{resume_blk, cancel_blk}` without entering `def_blk`.
-                let post_without_def = reachable_from(&dom, &roots, def_blk, &alloc);
-                ub_list.iter().any(|&ub| at_bool(&post_without_def, to_idx(ub)))
-            };
-            if live_across {
-                set_at(&mut is_saved, vi, true);
-            }
-        }
-    }
-
-    // 4. Number saved values deterministically in ascending instruction order and color.
+    // 3. Number saved values deterministically in ascending instruction order and color.
     let mut saved_insts = blaze_own::LinearGuard::new(
         with alloc = wave_alloc { blaze_own::cap::Vec::new() },
         move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },

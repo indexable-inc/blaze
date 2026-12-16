@@ -810,20 +810,25 @@ impl HeapSymbol {
     pub fn allocation(self) -> Option<AllocRole> {
         match self {
             Self::RustAlloc => Some(AllocRole::Alloc { size_arg: 0, align_arg: Some(1) }),
-            Self::Malloc => Some(AllocRole::Alloc { size_arg: 0, align_arg: None }),
+            // A C malloc may return null, and the default stack alignment of
+            // eight bytes need not satisfy the target's malloc guarantee.
+            Self::Malloc => None,
             Self::RustDealloc | Self::Free => Some(AllocRole::Dealloc { ptr_arg: 0 }),
             Self::Compare | Self::Shim => None,
         }
     }
 
     pub fn forwarding(self, arity: usize) -> HeapFwdCallRole {
-        match (self, arity) {
-            (Self::RustAlloc, 2) | (Self::Malloc, 1) => HeapFwdCallRole::Alloc { size_arg: 0 },
-            (Self::RustDealloc, 3) | (Self::Free, 1) => HeapFwdCallRole::Dealloc { ptr_arg: 0 },
-            (Self::Compare, 3) => HeapFwdCallRole::ReadOnlyMemCmp { lhs_arg: 0, rhs_arg: 1, len_arg: 2 },
-            (Self::Shim, 0) => HeapFwdCallRole::NoAllocShim,
-            _ => HeapFwdCallRole::ClobberingCall,
-        }
+        let (expected, role) = match self {
+            // Forwarding an Alloc also folds its failure checks to success.
+            Self::Malloc => return HeapFwdCallRole::ClobberingCall,
+            Self::RustAlloc => (2, HeapFwdCallRole::Alloc { size_arg: 0 }),
+            Self::RustDealloc => (3, HeapFwdCallRole::Dealloc { ptr_arg: 0 }),
+            Self::Free => (1, HeapFwdCallRole::Dealloc { ptr_arg: 0 }),
+            Self::Compare => (3, HeapFwdCallRole::ReadOnlyMemCmp { lhs_arg: 0, rhs_arg: 1, len_arg: 2 }),
+            Self::Shim => (0, HeapFwdCallRole::NoAllocShim),
+        };
+        if arity == expected { role } else { HeapFwdCallRole::ClobberingCall }
     }
 }
 
@@ -5281,7 +5286,6 @@ mod tests {
             ("__RNvCs123_7___rustc14___rust_dealloc", RustDealloc, 3),
             ("_RNvCs123_7___rustc35___rust_no_alloc_shim_is_unstable_v2", Shim, 0),
             ("__rust_no_alloc_shim_is_unstable_v2", Shim, 0),
-            ("_malloc", Malloc, 1),
             ("free", Free, 1),
             ("memcmp", Compare, 3),
             ("_bcmp", Compare, 3),
@@ -5289,6 +5293,12 @@ mod tests {
             assert_eq!(HeapSymbol::resolve(name), Some(symbol));
             assert_ne!(symbol.forwarding(arity), HeapFwdCallRole::ClobberingCall);
             assert_eq!(symbol.forwarding(arity + 1), HeapFwdCallRole::ClobberingCall);
+        }
+        for name in ["malloc", "_malloc"] {
+            assert_eq!(HeapSymbol::resolve(name), Some(Malloc));
+            assert_eq!(Malloc.allocation(), None);
+            assert_eq!(Malloc.forwarding(1), HeapFwdCallRole::ClobberingCall);
+            assert_eq!(Malloc.forwarding(2), HeapFwdCallRole::ClobberingCall);
         }
         for name in ["__rust_alloc_zeroed", "_Rfoo6memcmp", "_Rfoo7___rustc112___rust_alloc"] {
             assert_eq!(HeapSymbol::resolve(name), None);

@@ -77,7 +77,7 @@ fn layout(
     let align = match align_arg {
         Some(index) if index != size_arg => layout_word(view, *args.get(index)?)?,
         Some(_) => return None,
-        // A malloc-like allocator promises fundamental alignment.
+        // Size-only allocators classified by the caller use a 16-byte slot alignment.
         None => 16,
     };
     if !(1..=256).contains(&size) || align > 16 || !align.is_power_of_two() {
@@ -774,10 +774,10 @@ mod tests {
         }
     }
 
-    fn check_malloc(nonnull: bool) {
+    fn check_size_only_allocator(nonnull: bool) {
         let mut b = builder(&[WORD], &[WORD]);
         let input = b.param(Ty::I64);
-        let malloc = b.reference(RefKind::Func, 0);
+        let allocator = b.reference(RefKind::Func, 0);
         let free = b.reference(RefKind::Func, 1);
         let mut ret = PTR;
         if nonnull {
@@ -786,7 +786,7 @@ mod tests {
         let get = b.sig(Conv::C, Variadic::No, &[WORD], &[ret]);
         let put = b.sig(Conv::C, Variadic::No, &[PTR], &[]);
         let size = b.iconst(Ty::I64, 32);
-        let ptr = b.call(Flags::NONE, malloc, get, &[size]);
+        let ptr = b.call(Flags::NONE, allocator, get, &[size]);
         let null = b.null();
         let oom = b.icmp(IntCond::Eq, ptr, null);
         let failure = b.create_block(BlockKind::Normal);
@@ -828,9 +828,9 @@ mod tests {
     }
 
     #[test]
-    fn malloc_oom_branch_requires_a_nonnull_proof() {
-        check_malloc(false);
-        check_malloc(true);
+    fn size_only_allocator_oom_branch_requires_a_nonnull_proof() {
+        check_size_only_allocator(false);
+        check_size_only_allocator(true);
     }
 
     #[test]
