@@ -228,7 +228,8 @@ fn run_case<T: Tys>(case: &CaseA, decls: &[(u32, &DeclA)], tys: &mut T) -> Parse
                     Expect::Overlap => Overlap::Overlap,
                     Expect::Disjoint => Overlap::Disjoint,
                     Expect::MayOverlap => Overlap::MayOverlap,
-                    _ => return Err(CaseError { line, what: "overlap expects overlap, disjoint or may_overlap".to_string() }),
+                    Expect::Yes(_) | Expect::No | Expect::Maybe | Expect::Overflow | Expect::DynUndecided
+                    | Expect::Ok | Expect::NotLocal | Expect::Uncovered(_) | Expect::CoherentNotScopable => return Err(CaseError { line, what: "overlap expects overlap, disjoint or may_overlap".to_string() }),
                 };
                 match r {
                     Ok(o) => out.push((line, o == want, format!("{want:?}"), format!("{o:?}"))),
@@ -243,7 +244,8 @@ fn run_case<T: Tys>(case: &CaseA, decls: &[(u32, &DeclA)], tys: &mut T) -> Parse
                     Expect::NotLocal => Orphan::NotLocal,
                     Expect::Uncovered(i) => Orphan::UncoveredParam(i),
                     Expect::CoherentNotScopable => Orphan::CoherentTraitNotScopable,
-                    _ => return Err(CaseError { line, what: "orphan expects ok, not_local, uncovered(i) or coherent_not_scopable".to_string() }),
+                    Expect::Yes(_) | Expect::No | Expect::Maybe | Expect::Overflow | Expect::DynUndecided
+                    | Expect::Overlap | Expect::Disjoint | Expect::MayOverlap => return Err(CaseError { line, what: "orphan expects ok, not_local, uncovered(i) or coherent_not_scopable".to_string() }),
                 };
                 match r {
                     Ok(o) => out.push((line, o == want, format!("{want:?}"), format!("{o:?}"))),

@@ -180,9 +180,7 @@ fn old_params_reached(
             continue;
         }
         let k = p.nodes[i];
-        if let Some(x) = which(k)
-            && let Some(slot) = out.get_mut(x as usize)
-        {
+        if let Some(slot) = which(k).and_then(|x| out.get_mut(x as usize)) {
             *slot = true;
         }
         let mut mark = |c: Ty| -> Result<(), crate::error::SolveError> {
@@ -259,9 +257,8 @@ fn params_reached_case(t: &Tape, plant: Plant) -> Result<(), Broke> {
         let roots_len = 1 + t.below(4, "portable roots") as usize;
         let roots: Vec<Ty> = (0..roots_len).map(|_| Ty(t.below(len as u64, "portable root") as u32)).collect();
         let p = Portable { nodes: &nodes, lists: &lists };
-        let which = |k: TyKind| match k {
-            TyKind::Param(x) | TyKind::ConstParam(x) => Some(x),
-            _ => None,
+        let which = |k: TyKind| {
+            if let TyKind::Param(x) | TyKind::ConstParam(x) = k { Some(x) } else { None }
         };
         let mut expected = std::vec![false; 8];
         let old = old_params_reached(p, &roots, which, &mut expected);
@@ -688,6 +685,29 @@ mod predicate_regressions {
         check(&mut tys, &facts, &[repeated], both_static, Answer::Yes);
         check(&mut tys, &facts, &[repeated], mixed, Answer::No);
         check(&mut tys, &facts, &[repeated], unconstrained, Answer::Yes);
+    }
+
+    #[test]
+    fn symbolic_constants_require_consistent_type_evidence() {
+        let facts = world("lang(sized) trait Sized");
+        let mut tys = TestTys::new();
+        let n = tys.mk(TyKind::ConstParam(0)).expect("N");
+        let m = tys.mk(TyKind::ConstParam(1)).expect("M");
+        let placeholder = tys.mk(TyKind::Placeholder(1, 0)).expect("placeholder");
+        let size = tys.mk(TyKind::Uint(UintTy::Usize)).expect("usize");
+        let boolean = tys.mk(TyKind::Bool).expect("bool");
+        let typed = |ct, ty| Clause { pred: Pred::ConstArgHasType { ct, ty }, bound: 0 };
+        let goal = typed(n, size);
+        let stall = Answer::Maybe(crate::Certainty::Ambiguous);
+        check(&mut tys, &facts, &[], goal, stall);
+        check(&mut tys, &facts, &[typed(m, size)], goal, stall);
+        check(&mut tys, &facts, &[], typed(placeholder, size), stall);
+        check(&mut tys, &facts, &[goal], goal, Answer::Yes);
+        check(&mut tys, &facts, &[typed(n, boolean)], goal, Answer::No);
+        check(&mut tys, &facts, &[goal, typed(n, boolean)], goal, stall);
+        let evaluatable = |t| Clause { pred: Pred::ConstEvaluatable(t), bound: 0 };
+        check(&mut tys, &facts, &[], evaluatable(boolean), Answer::No);
+        check(&mut tys, &facts, &[], evaluatable(n), Answer::Yes);
     }
 
     #[test]

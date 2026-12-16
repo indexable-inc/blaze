@@ -148,7 +148,14 @@ impl Revision {
                     Shape::Blanket => ("<T: ?Sized> ", String::from("T")),
                     Shape::Uint(_) => ("", String::from("u8")),
                     Shape::Float(_) => ("", String::from("f32")),
-                    _ => ("", format!("A{index}")),
+                    Shape::Adt(_) => ("", format!("A{index}")),
+                    Shape::Pat | Shape::Bool | Shape::Char | Shape::Int(_) | Shape::Str | Shape::Never
+                    | Shape::Tuple(_) | Shape::Record(..) | Shape::Union(_) | Shape::Ref(_) | Shape::OutRef
+                    | Shape::Ptr(_) | Shape::Array | Shape::Slice | Shape::Foreign(_) | Shape::FnDef(_)
+                    | Shape::FnPtr(_) | Shape::Closure(_) | Shape::Coroutine(_) | Shape::Dynamic(_)
+                    | Shape::AnyInt | Shape::AnyFloat => {
+                        return Err(Broke::Harness(format!("unexpected fixture shape for index {index}")));
+                    }
                 };
                 writeln!(source, "impl @I{slot} {generics}{polarity}T{trait_} for {head}").map_err(harness)?;
             }
@@ -258,7 +265,13 @@ fn self_ty(tys: &mut TestTys, index: usize) -> Result<Ty, Broke> {
         Shape::Adt(def) => TyKind::Adt(def, List::EMPTY),
         Shape::Uint(ty) => TyKind::Uint(ty),
         Shape::Float(ty) => TyKind::Float(ty),
-        _ => return Err(Broke::Harness(format!("no ground self type for index {index}"))),
+        Shape::Pat | Shape::Bool | Shape::Char | Shape::Int(_) | Shape::Str | Shape::Never
+        | Shape::Tuple(_) | Shape::Record(..) | Shape::Union(_) | Shape::Ref(_) | Shape::OutRef
+        | Shape::Ptr(_) | Shape::Array | Shape::Slice | Shape::Foreign(_) | Shape::FnDef(_)
+        | Shape::FnPtr(_) | Shape::Closure(_) | Shape::Coroutine(_) | Shape::Dynamic(_)
+        | Shape::AnyInt | Shape::AnyFloat | Shape::Blanket => {
+            return Err(Broke::Harness(format!("no ground self type for index {index}")));
+        }
     };
     tys.mk(kind).map_err(harness)
 }

@@ -5,8 +5,7 @@
 //! so the chain is the cause's, not the shape's.
 //!
 //! The Reference, "Send and Sync" / "Auto traits": an auto trait holds for a tuple, an ADT, a
-//! raw pointer (here: core's `!Send for *const T` is not in this world, see auto.solve) when
-//! it holds for each constituent; `impl<T> !Send for Rc<T>` (the prelude) refuses `Rc<u8>`.
+//! raw pointer (for a local auto trait) when it holds for each constituent.
 
 use std::format;
 use std::string::String;
@@ -97,14 +96,13 @@ fn an_adt_field_chain() {
     assert_holds("case c = why_no.rs\nstruct S(u8, u16)\ngoal S: Send => yes\n");
 }
 
-/// `*const Rc<u8>: Send`: the raw pointer's pointee (the structural rule; auto.solve
-/// `auto_raw_ptr_pointee`), then the negative impl. TWIN `*const u8: Send` holds here.
+/// A local auto trait decomposes a raw pointer, unlike Send and Sync.
 #[test]
 fn a_raw_pointers_pointee() {
-    let (steps, leaf) = chain("case c = why_no.rs\ngoal *const Rc<u8>: Send => no\n");
+    let (steps, leaf) = chain("case c = why_no.rs\nauto trait Marker\nimpl !Marker for u16\ngoal *const u16: Marker => no\n");
     assert_eq!(steps, [Reached::Root, Reached::PtrTarget], "the pointee");
-    assert!(matches!(leaf, Leaf::NegativeImpl { .. }), "refused by `impl<T> !Send for Rc<T>`: {leaf:?}");
-    assert_holds("case c = why_no.rs\ngoal *const u8: Send => yes\n");
+    assert!(matches!(leaf, Leaf::NegativeImpl { .. }), "refused by `impl !Marker for u16`: {leaf:?}");
+    assert_holds("case c = why_no.rs\nauto trait Marker\nimpl !Marker for u16\ngoal *const u8: Marker => yes\n");
 }
 
 /// A trait with no impl: the root is the leaf, with no candidate at all. TWIN: an impl for

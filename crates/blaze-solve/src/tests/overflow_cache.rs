@@ -34,6 +34,9 @@ struct Wrap<T>(T)
 impl Deep for u8
 impl<T> Deep for Nest<T> where T: Deep
 impl<T> Deep for Wrap<T> where T: Deep
+impl<T> Copy for Wrap<T> where T: Deep
+case marker = overflow_cache.rs
+goal Wrap<Nest<Nest<Nest<Nest<u8>>>>>: Copy => yes
 case child = overflow_cache.rs
 goal Nest<Nest<Nest<Nest<u8>>>>: Deep => overflow
 case parent = overflow_cache.rs
@@ -84,6 +87,14 @@ fn ask_in_order(asks: &[(&str, u32)]) -> Vec<Answer> {
 
 fn overflowed(a: Answer) -> bool {
     matches!(a, Answer::Maybe(c) if c.is_overflow())
+}
+
+#[test]
+fn warm_marker_cannot_bypass_a_smaller_recursion_limit() {
+    let answers = ask_in_order(&[("marker", 64), ("marker", 1), ("marker", 64)]);
+    assert_eq!(answers[0], Answer::Yes);
+    assert!(overflowed(answers[1]));
+    assert_eq!(answers[2], Answer::Yes);
 }
 
 /// `child` at limit 2 overflows and is filed as an overflow entry at depth 2; `parent` at

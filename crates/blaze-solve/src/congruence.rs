@@ -13,6 +13,10 @@ use crate::share::{MOST_KEY_WORDS, SOLVER_CODE_ID};
 const GOAL: u16 = 256;
 const CLAUSE: u16 = 257;
 const ENV: u16 = 258;
+// Internal tag outside the canonical word's one-byte tag space. Preserve order
+// and shape by grouping consecutive operands at the same fanout on every read.
+const OPERANDS: u16 = 259;
+const FANOUT: usize = 8;
 const NO_LINK: u32 = u32::MAX;
 
 /// A node in a table epoch. IDs allocated after a checkpoint expire on rollback,
@@ -185,7 +189,7 @@ impl CongruenceTable {
     ) -> impl Iterator<Item = (CanonTyId, CanonTyId)> + '_ {
         self.trail[mark.0..].iter().filter_map(|undo| match *undo {
             Undo::Union { winner, loser, .. } => Some((winner, loser)),
-            _ => None,
+            Undo::Insert | Undo::Signature { .. } => None,
         })
     }
 
@@ -274,30 +278,53 @@ impl CongruenceTable {
         self.finish_explanation(parsed, labels)
     }
 
+    /// A repeated projection can reuse exactly the same predicate node without
+    /// making any substitutions. Include the proof between its operands too.
+    pub(crate) fn explain_equivalence(
+        &mut self,
+        left: CanonTyId,
+        right: CanonTyId,
+        labels: &mut Vec<u32>,
+    ) using alloc: Alloc<'_> {
+        assert!(self.equiv(left, right));
+        self.note_equivalence(left, right, NO_LINK);
+        self.drain_explanation(labels);
+    }
+
+    fn drain_explanation(&mut self, labels: &mut Vec<u32>) using alloc: Alloc<'_> {
+        let mut at = 0;
+        while at < self.explain_pending.len() {
+            let stamp = self.explain_pending[at];
+            self.expand_proof(stamp, labels);
+            at += 1;
+        }
+        self.clear_explanation();
+    }
+
+    fn clear_explanation(&mut self) {
+        while let Some(stamp) = self.explain_pending.pop() {
+            self.proofs[stamp as usize].seen = false;
+        }
+    }
+
     fn finish_explanation(
         &mut self,
         parsed: Result<Form, CongruenceError>,
         labels: &mut Vec<u32>,
     ) -> Result<CanonTyId, CongruenceError> using alloc: Alloc<'_> {
         self.explaining = false;
-        let result = match parsed {
+        match parsed {
             Ok(form) => {
                 let class = self.class_id(form.root.id);
                 self.note_equivalence(form.root.id, class, NO_LINK);
-                let mut at = 0;
-                while at < self.explain_pending.len() {
-                    let stamp = self.explain_pending[at];
-                    self.expand_proof(stamp, labels);
-                    at += 1;
-                }
+                self.drain_explanation(labels);
                 Ok(class)
             }
-            Err(error) => Err(error),
-        };
-        while let Some(stamp) = self.explain_pending.pop() {
-            self.proofs[stamp as usize].seen = false;
+            Err(error) => {
+                self.clear_explanation();
+                Err(error)
+            }
         }
-        result
     }
 
     fn note_edge(&mut self, stamp: u32) using alloc: Alloc<'_> {
@@ -485,18 +512,36 @@ impl CongruenceTable {
                 return Err(malformed);
             }
             *at += 1 + spec.payload_len;
-            let children = operands.iter().map(|operand| operand.id);
+            let ground = spec.ground && operands.iter().all(|operand| operand.ground);
+            let concrete = spec.ground && !spec.alias && operands.iter().all(|operand| operand.concrete);
+            let projection = if spec.projection_predicate { Some((operands[0], operands[1])) } else { None };
+            // A flat N-ary signature rescans N children after each of N independent
+            // merges. Fold wide rows in place; each update now touches a logarithmic
+            // path of bounded signatures. Each internal edge uses the same undo and
+            // proof machinery as a term, including on an explanation-only lookup.
+            let row = &mut parser[start..];
+            let mut len = row.len();
+            while len > FANOUT {
+                let mut written = 0;
+                for offset in (0..len).step_by(FANOUT) {
+                    let chunk = &row[offset..len.min(offset + FANOUT)];
+                    let (group, _) = self.intern(OPERANDS, &[], chunk.iter().map(|child| child.id))?;
+                    row[written].id = group;
+                    written += 1;
+                }
+                len = written;
+            }
+            let children = row[..len].iter().map(|child| child.id);
             let (id, hit) = self.intern(spec.tag as u16, &words[pos + 1..*at], children)?;
             let root = Parsed {
                 id,
                 kind: spec.kind,
-                ground: spec.ground && operands.iter().all(|operand| operand.ground),
-                concrete: spec.ground && !spec.alias && operands.iter().all(|operand| operand.concrete),
+                ground,
+                concrete,
                 projection_alias: spec.projection_alias,
                 first_ty_var: spec.first_ty_var,
             };
             if spec.kind == WordKind::Predicate {
-                let projection = if spec.projection_predicate { Some((operands[0], operands[1])) } else { None };
                 return Ok(Form { root, hit, projection });
             }
             parser.truncate(start);
@@ -792,5 +837,48 @@ impl<'a> DropWith<Alloc<'a>> for CongruenceTable {
         dirty.drop_with(alloc);
         pending.drop_with(alloc);
         explain_pending.drop_with(alloc);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn wide_signatures_bound_rehash_work_and_rollback_the_whole_path() {
+    use crate::guarded::guard;
+    use crate::testing::tys::TestTys;
+    use crate::{TyKind, Tys};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut tys = TestTys::new();
+    let a = tys.mk(TyKind::Bool).unwrap();
+    let b = tys.mk(TyKind::Char).unwrap();
+    let mut fields = [a; FANOUT * FANOUT + 1];
+    let left = tys.mk_list(&fields).unwrap();
+    fields[FANOUT * FANOUT] = b;
+    let right = tys.mk_list(&fields).unwrap();
+    let left = tys.mk(TyKind::Tuple(left)).unwrap();
+    let right = tys.mk(TyKind::Tuple(right)).unwrap();
+    let words = |t| {
+        let mut out = blaze_own::Vec::new_in(alloc);
+        canon::Canon::new_in(alloc).term(&tys, &mut out, t).unwrap();
+        out
+    };
+    let mut table = guard(CongruenceTable::new(), alloc);
+    with alloc = alloc {
+        let (x, _) = table.0.intern_canon_term(&words(left)).unwrap();
+        let (y, _) = table.0.intern_canon_term(&words(right)).unwrap();
+        let (a, _) = table.0.intern_canon_term(&words(a)).unwrap();
+        let (b, _) = table.0.intern_canon_term(&words(b)).unwrap();
+        assert_ne!(x, y);
+        assert!(table.0.nodes.iter().all(|node| node.children.range().len() <= FANOUT));
+        let mark = table.0.checkpoint();
+        table.0.merge_proven(a, b, CongruencePlant::None, 17).unwrap();
+        assert!(table.0.equiv(x, y));
+        let mut labels = guard(Vec::new(), alloc);
+        table.0.explain_term(&words(left), &mut labels.0).unwrap();
+        table.0.explain_term(&words(right), &mut labels.0).unwrap();
+        assert!(labels.0.contains(&17));
+        table.0.rollback(mark);
+        assert!(!table.0.equiv(x, y));
+        assert_eq!(table.0.intern_canon_term(&words(right)).unwrap(), (y, true));
     }
 }

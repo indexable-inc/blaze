@@ -132,7 +132,7 @@ pub fn least(cands: impl Iterator<Item = Choice>) -> Option<Choice> {
     for c in cands {
         best = match best {
             Some(b) if key(&b) <= key(&c) => Some(b),
-            _ => Some(c),
+            Some(_) | None => Some(c),
         };
     }
     best
@@ -178,7 +178,7 @@ impl TraceAsk {
         let kinds = kinds_of(tys, args);
         match self.self_kind {
             Some(k) if kinds[0] != Some(k) => None,
-            _ => Some(kinds),
+            Some(_) | None => Some(kinds),
         }
     }
 }

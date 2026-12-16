@@ -350,6 +350,9 @@ impl<'c, 'a, T: Tys, F: Facts> Cx<'c, 'a, T, F> {
 
     /// `n` fresh type variables as a list: the arguments of an impl or item being matched.
     pub fn fresh_args(&mut self, n: u32) -> Result<List, Stop> {
+        if n > crate::canon::MAX_VARS {
+            return Err(Stop::Error(SolveError::Limit(crate::error::Limit::Arena)));
+        }
         self.scratch.bound_regions.clear();
         let mut buf = SmallTys::new_with_len(n as usize, self.alloc);
         for slot in buf.iter_mut() {
@@ -377,7 +380,10 @@ impl<'c, 'a, T: Tys, F: Facts> Cx<'c, 'a, T, F> {
     /// `n` placeholders of a new universe: a goal's bound variables when it is proven
     /// (`instantiate_binder_with_placeholders`).
     pub fn placeholders(&mut self, n: u32) -> Result<List, Stop> {
-        *self.universe += 1;
+        if n > crate::canon::MAX_VARS {
+            return Err(Stop::Error(SolveError::Limit(crate::error::Limit::Arena)));
+        }
+        *self.universe = self.universe.checked_add(1).ok_or(SolveError::Limit(crate::error::Limit::Arena))?;
         let u = *self.universe;
         let mut buf = SmallTys::new_with_len(n as usize, self.alloc);
         for (i, slot) in buf.iter_mut().enumerate() {
@@ -412,22 +418,20 @@ impl<'c, 'a, T: Tys, F: Facts> Cx<'c, 'a, T, F> {
             // only the alias's arguments and `term`, never replacing the outer alias head with
             // a non-alias type).
             Pred::Projection { alias, term } => {
-                let alias = match self.kind(alias) {
-                    TyKind::Alias(r, k, d, l) => {
-                        let nl = self.map_list(l, &mut f)?;
-                        if nl == l { alias } else { self.mk(TyKind::Alias(r, k, d, nl))? }
-                    }
-                    _ => f(self, alias)?,
+                let alias = if let TyKind::Alias(r, k, d, l) = self.kind(alias) {
+                    let nl = self.map_list(l, &mut f)?;
+                    if nl == l { alias } else { self.mk(TyKind::Alias(r, k, d, nl))? }
+                } else {
+                    f(self, alias)?
                 };
                 Pred::Projection { alias, term: f(self, term)? }
             }
             Pred::NormalizesTo { alias, term } => {
-                let alias = match self.kind(alias) {
-                    TyKind::Alias(r, k, d, l) => {
-                        let nl = self.map_list(l, &mut f)?;
-                        if nl == l { alias } else { self.mk(TyKind::Alias(r, k, d, nl))? }
-                    }
-                    _ => f(self, alias)?,
+                let alias = if let TyKind::Alias(r, k, d, l) = self.kind(alias) {
+                    let nl = self.map_list(l, &mut f)?;
+                    if nl == l { alias } else { self.mk(TyKind::Alias(r, k, d, nl))? }
+                } else {
+                    f(self, alias)?
                 };
                 Pred::NormalizesTo { alias, term: f(self, term)? }
             }
@@ -494,56 +498,8 @@ impl<'c, 'a, T: Tys, F: Facts> Cx<'c, 'a, T, F> {
     /// The portable predicate `pred` of `p`, imported.
     #[track_caller]
     pub fn import_pred(&mut self, p: Portable<'_>, pred: Pred, args: List) -> Result<Pred, Stop> {
-        let at = core::panic::Location::caller();
-        if matches!(pred, Pred::Eq { .. }) {
-            return Err(Stop::Error(SolveError::Malformed(crate::error::bad_pred())));
-        }
-        if let Pred::DynCompatible(d) = pred {
-            return Ok(Pred::DynCompatible(d));
-        }
         let v = SmallTys::from_list(self.tys, args, self.alloc);
-        let inst = Inst { args: &v, bound: &[] };
-        Ok(match pred {
-            Pred::Trait { trait_, args: a, polarity } => {
-                Pred::Trait { trait_, args: fold::import_list_at(self.tys, self.scratch, p, a, inst, at)?, polarity }
-            }
-            Pred::HostEffect { trait_, args: a, constness } => {
-                Pred::HostEffect { trait_, args: fold::import_list_at(self.tys, self.scratch, p, a, inst, at)?, constness }
-            }
-            Pred::ConstHolds { cond, args: a } => {
-                Pred::ConstHolds { cond, args: fold::import_list_at(self.tys, self.scratch, p, a, inst, at)? }
-            }
-            Pred::ForFields { container, trait_, args_after_self } => Pred::ForFields {
-                container: fold::import_at(self.tys, self.scratch, p, container, inst, at)?,
-                trait_,
-                args_after_self: fold::import_list_at(self.tys, self.scratch, p, args_after_self, inst, at)?,
-            },
-            Pred::WellFormed(t) => Pred::WellFormed(fold::import_at(self.tys, self.scratch, p, t, inst, at)?),
-            Pred::ConstEvaluatable(t) => {
-                Pred::ConstEvaluatable(fold::import_at(self.tys, self.scratch, p, t, inst, at)?)
-            }
-            Pred::Projection { alias: a, term: b }
-            | Pred::NormalizesTo { alias: a, term: b }
-            | Pred::TypeOutlives { ty: a, region: b }
-            | Pred::RegionOutlives { a, b }
-            | Pred::Subtype { a, b }
-            | Pred::Coerce { a, b }
-            | Pred::ConstArgHasType { ct: a, ty: b } => {
-                let mut out = [Ty::NONE; 2];
-                fold::import_slice(self.tys, self.scratch, p, &[a, b], inst, &mut out, at)?;
-                match pred {
-                    Pred::Projection { .. } => Pred::Projection { alias: out[0], term: out[1] },
-                    Pred::NormalizesTo { .. } => Pred::NormalizesTo { alias: out[0], term: out[1] },
-                    Pred::TypeOutlives { .. } => Pred::TypeOutlives { ty: out[0], region: out[1] },
-                    Pred::RegionOutlives { .. } => Pred::RegionOutlives { a: out[0], b: out[1] },
-                    Pred::Subtype { .. } => Pred::Subtype { a: out[0], b: out[1] },
-                    Pred::Coerce { .. } => Pred::Coerce { a: out[0], b: out[1] },
-                    Pred::ConstArgHasType { .. } => Pred::ConstArgHasType { ct: out[0], ty: out[1] },
-                    _ => unreachable!(),
-                }
-            }
-            Pred::DynCompatible(_) | Pred::Eq { .. } => unreachable!(),
-        })
+        import_pred(self.tys, self.scratch, p, pred, &v).map_err(Stop::Error)
     }
 
     // Relating and adding goals.
@@ -563,9 +519,10 @@ impl<'c, 'a, T: Tys, F: Facts> Cx<'c, 'a, T, F> {
         // within the size of the two terms.
         while self.deferred.len() > base {
             let Some((alias, other)) = self.deferred.pop() else { break };
-            let kind = match self.tys.kind(alias) {
-                TyKind::Alias(_, crate::term::AliasKind::Const, ..) => VarKind::Const,
-                _ => VarKind::Ty,
+            let kind = if matches!(self.tys.kind(alias), TyKind::Alias(_, crate::term::AliasKind::Const, ..)) {
+                VarKind::Const
+            } else {
+                VarKind::Ty
             };
             let fresh = self.tys.fresh(kind)?;
             let reach = Reach::Nth(self.added.len() as u32);
@@ -720,6 +677,56 @@ impl<'c, 'a, T: Tys, F: Facts> Cx<'c, 'a, T, F> {
     }
 }
 
+/// The portable predicate `pred` of `p`, imported with `args` (`Cx::import_pred` outside a
+/// context).
+#[track_caller]
+pub(crate) fn import_pred<T: Tys>(tys: &mut T, s: &mut Scratch<'_>, p: Portable<'_>, pred: Pred, args: &[Ty]) -> Result<Pred, SolveError> {
+    let site = core::panic::Location::caller();
+    let inst = Inst { args, bound: &[] };
+    Ok(match pred {
+        Pred::Trait { trait_, args: a, polarity } => {
+            Pred::Trait { trait_, args: fold::import_list_at(tys, s, p, a, inst, site)?, polarity }
+        }
+        Pred::HostEffect { trait_, args: a, constness } => {
+            Pred::HostEffect { trait_, args: fold::import_list_at(tys, s, p, a, inst, site)?, constness }
+        }
+        Pred::ConstHolds { cond, args: a } => {
+            Pred::ConstHolds { cond, args: fold::import_list_at(tys, s, p, a, inst, site)? }
+        }
+        Pred::ForFields { container, trait_, args_after_self } => Pred::ForFields {
+            container: fold::import_at(tys, s, p, container, inst, site)?,
+            trait_,
+            args_after_self: fold::import_list_at(tys, s, p, args_after_self, inst, site)?,
+        },
+        Pred::WellFormed(x) => Pred::WellFormed(fold::import_at(tys, s, p, x, inst, site)?),
+        Pred::ConstEvaluatable(x) => Pred::ConstEvaluatable(fold::import_at(tys, s, p, x, inst, site)?),
+        Pred::Projection { alias: a, term: b }
+        | Pred::NormalizesTo { alias: a, term: b }
+        | Pred::TypeOutlives { ty: a, region: b }
+        | Pred::RegionOutlives { a, b }
+        | Pred::Subtype { a, b }
+        | Pred::Coerce { a, b }
+        | Pred::ConstArgHasType { ct: a, ty: b } => {
+            let mut out = [Ty::NONE; 2];
+            fold::import_slice(tys, s, p, &[a, b], inst, &mut out, site)?;
+            match pred {
+                Pred::Projection { .. } => Pred::Projection { alias: out[0], term: out[1] },
+                Pred::NormalizesTo { .. } => Pred::NormalizesTo { alias: out[0], term: out[1] },
+                Pred::TypeOutlives { .. } => Pred::TypeOutlives { ty: out[0], region: out[1] },
+                Pred::RegionOutlives { .. } => Pred::RegionOutlives { a: out[0], b: out[1] },
+                Pred::Subtype { .. } => Pred::Subtype { a: out[0], b: out[1] },
+                Pred::Coerce { .. } => Pred::Coerce { a: out[0], b: out[1] },
+                Pred::ConstArgHasType { .. } => Pred::ConstArgHasType { ct: out[0], ty: out[1] },
+                Pred::Trait { .. } | Pred::HostEffect { .. } | Pred::ConstHolds { .. }
+                | Pred::ForFields { .. } | Pred::WellFormed(_) | Pred::ConstEvaluatable(_)
+                | Pred::DynCompatible(_) | Pred::Eq { .. } => unreachable!(),
+            }
+        }
+        Pred::DynCompatible(d) => Pred::DynCompatible(d),
+        Pred::Eq { .. } => return Err(SolveError::Malformed(crate::error::bad_pred())),
+    })
+}
+
 /// The result of one evaluated candidate: its row and its response.
 #[derive(Clone, Copy, Debug)]
 pub struct Done {
@@ -758,27 +765,58 @@ pub fn filter_specialized_impls(
     if mode == TypingMode::Coherence {
         return Ok(());
     }
-    let mut i = 0;
-    'outer: while i < cands.len() {
-        let Source::Impl(victim) = cands[i].cand.source else {
-            i += 1;
-            continue;
-        };
-        for j in 0..cands.len() {
-            if i == j {
-                continue;
-            }
-            let Source::Impl(other) = cands[j].cand.source else { continue };
-            let may_drop = allow == InferenceConstraints::Allowed
-                || m.vars_identity(cands[j].resp)
-                || m.equal(cands[j].resp, cands[i].resp);
-            if may_drop && specializes(other, victim)? {
-                cands.remove_shift(i);
-                continue 'outer;
-            }
-        }
-        i += 1;
+    // Specialization is inclusion, so equivalent headers imply each other.
+    // Only strict inclusion can discard an answer. Maintain the maximal
+    // candidates incrementally, then compact once in original order. Both
+    // strict inclusion and the response guard are transitive, so defeated
+    // candidates never need revisiting. A specialization chain costs O(n).
+    let mut maximal: Vec<usize, Alloc<'_>> = Vec::new_in(*cands.allocator());
+    let mut keep = Vec::new_in(*cands.allocator());
+    let may_drop = |a: &Done, b: &Done| {
+        allow == InferenceConstraints::Allowed || m.vars_identity(a.resp) || m.equal(a.resp, b.resp)
+    };
+    if cands.iter().filter(|d| matches!(d.cand.source, Source::Impl(_))).nth(1).is_none() {
+        return Ok(());
     }
+    for (i, row) in cands.iter().enumerate() {
+        keep.push(true);
+        let Source::Impl(a) = row.cand.source else { continue };
+        let mut j = 0;
+        while j < maximal.len() {
+            let k = maximal[j];
+            let other = &cands[k];
+            let Source::Impl(b) = other.cand.source else { unreachable!() };
+            let can_ab = may_drop(row, other);
+            let can_ba = may_drop(other, row);
+            if a != b && (can_ab || can_ba) {
+                let (ab, ba) = if can_ab {
+                    let ab = specializes(a, b)?;
+                    (ab, (ab || can_ba) && specializes(b, a)?)
+                } else {
+                    let ba = specializes(b, a)?;
+                    (ba && specializes(a, b)?, ba)
+                };
+                if ab && !ba && can_ab {
+                    keep[k] = false;
+                    maximal.remove_swap(j);
+                    continue;
+                }
+                if ba && !ab && can_ba {
+                    keep[i] = false;
+                    break;
+                }
+            }
+            j += 1;
+        }
+        if keep[i] {
+            maximal.push(i);
+        }
+    }
+    let mut i = 0;
+    cands.retain(|_| {
+        i += 1;
+        keep[i - 1]
+    });
     Ok(())
 }
 
@@ -873,5 +911,69 @@ impl Merger<'_, '_> {
             Some((r, _)) => Ok(Some(r)),
             None => self.flounder(cands),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn placeholder_universe_cannot_wrap_into_the_root() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let world = crate::testing::world::World::build(&[]).expect("empty world");
+        let mut universe = u32::MAX;
+        let mut cx = Cx {
+            tys: &mut crate::testing::tys::TestTys::new(),
+            ask: Ask::new(&world),
+            reads: &mut crate::readlog::ReadLog::new_in(alloc),
+            added: &mut Vec::new_in(alloc),
+            deferred: &mut Vec::new_in(alloc),
+            scratch: &mut Scratch::new_in(alloc),
+            langs: &mut Langs::new(),
+            universe: &mut universe,
+            via: Via::None,
+            goal: Goal { env: EnvId(0), pred: Pred::DynCompatible(Def(0)), bound: 1 },
+            env: &[],
+            mode: TypingMode::Analysis,
+            alloc,
+        };
+        assert_eq!(cx.placeholders(1), Err(Stop::Error(SolveError::Limit(crate::error::Limit::Arena))));
+        assert_eq!(*cx.universe, u32::MAX);
+        *cx.universe = 0;
+        let limit = Stop::Error(SolveError::Limit(crate::error::Limit::Arena));
+        assert_eq!(cx.placeholders(u32::MAX), Err(limit));
+        assert_eq!(cx.fresh_args(u32::MAX), Err(limit));
+        assert_eq!(*cx.universe, 0);
+        assert_eq!(cx.tys.var_count(), 0);
+    }
+
+    #[test]
+    fn equivalent_headers_survive_and_chains_take_linear_queries() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut resps = crate::canon::Responses::new_in(alloc);
+        let resp = resps.no_constraints(0, Certainty::Yes, Via::None).expect("response");
+        let m = Merger { resps: &mut resps, vars: 0, bail: None };
+        let mut rows = Vec::new_in(alloc);
+        let row = |id| Done { cand: Cand::new(Source::Impl(Def(id)), Rule::Certain(Certainty::Yes)), resp };
+        for id in 0..64 {
+            rows.push(row(id));
+        }
+        let mut queries = 0;
+        filter_specialized_impls(&m, TypingMode::Analysis, InferenceConstraints::NotAllowed, &mut rows, &mut |a, b| {
+            queries += 1;
+            Ok(a.0 > b.0)
+        }).expect("chain");
+        assert_eq!(queries, 2 * 63);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].cand.source, Source::Impl(Def(63)));
+
+        rows.push(row(64));
+        filter_specialized_impls(&m, TypingMode::Analysis, InferenceConstraints::Allowed, &mut rows, &mut |_, _| {
+            Ok(true)
+        }).expect("equivalent headers");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].cand.source, Source::Impl(Def(63)));
+        assert_eq!(rows[1].cand.source, Source::Impl(Def(64)));
     }
 }

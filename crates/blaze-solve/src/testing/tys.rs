@@ -75,7 +75,13 @@ impl TestTys {
             TyKind::Bound(..) | TyKind::ReBound(..) => f |= Flags::HAS_BOUND,
             TyKind::Error => f |= Flags::HAS_ERROR,
             TyKind::Canonical(_) => f |= Flags::HAS_CANONICAL,
-            _ => {}
+            TyKind::Bool | TyKind::Char | TyKind::Int(_) | TyKind::Uint(_) | TyKind::Float(_)
+            | TyKind::Str | TyKind::Never | TyKind::Tuple(_) | TyKind::Record(..) | TyKind::Union(_)
+            | TyKind::Ref(..) | TyKind::OutRef(..) | TyKind::RawPtr(..) | TyKind::Array(..)
+            | TyKind::Slice(_) | TyKind::Pat(..) | TyKind::Adt(..) | TyKind::Foreign(_)
+            | TyKind::FnDef(..) | TyKind::FnPtr(..) | TyKind::Closure(..) | TyKind::Coroutine(..)
+            | TyKind::Dynamic(..) | TyKind::ReStatic | TyKind::ReErased | TyKind::ConstValue(..)
+            | TyKind::ExTrait(..) | TyKind::ExProj(..) | TyKind::ExAuto(_) => {}
         }
         Flags(f)
     }
@@ -104,10 +110,7 @@ impl TestTys {
 
     /// The variable `t` is, if it is one.
     fn var_of(&self, t: Ty) -> Option<Var> {
-        match self.nodes[t.0 as usize] {
-            TyKind::Infer(v) => Some(v),
-            _ => None,
-        }
+        if let TyKind::Infer(v) = self.nodes[t.0 as usize] { Some(v) } else { None }
     }
 
     fn bind(&mut self, v: Var, t: Ty) {
@@ -118,12 +121,13 @@ impl TestTys {
     /// Whether the variable `v` occurs in `t` (after resolving).
     fn occurs(&self, v: Var, t: Ty) -> bool {
         let mut stack = std::vec![t];
+        let mut seen = std::collections::HashSet::new();
         while let Some(x) = stack.pop() {
             let x = self.shallow_resolve(x);
             if self.var_of(x).is_some_and(|w| w.index == v.index) {
                 return true;
             }
-            if !self.flags[x.0 as usize].has(Flags::HAS_INFER) {
+            if !self.flags[x.0 as usize].has(Flags::HAS_INFER | Flags::HAS_RE_INFER) || !seen.insert(x) {
                 continue;
             }
             self.each_child(self.nodes[x.0 as usize], |c| stack.push(c));
@@ -169,7 +173,12 @@ impl TestTys {
             TyKind::Alias(r, a, d, l) => TyKind::Alias(r, a, d, list(self, l)?),
             TyKind::ExTrait(d, l) => TyKind::ExTrait(d, list(self, l)?),
             TyKind::ExProj(d, l, x) => TyKind::ExProj(d, list(self, l)?, sub(self, x)?),
-            other => other,
+            TyKind::Pat(base, ranges) => TyKind::Pat(sub(self, base)?, list(self, ranges)?),
+            TyKind::Bool | TyKind::Char | TyKind::Int(_) | TyKind::Uint(_) | TyKind::Float(_)
+            | TyKind::Str | TyKind::Never | TyKind::Foreign(_) | TyKind::Param(_) | TyKind::Placeholder(..)
+            | TyKind::Bound(..) | TyKind::Canonical(_) | TyKind::Infer(_) | TyKind::Error
+            | TyKind::ReStatic | TyKind::ReErased | TyKind::ReParam(_) | TyKind::ReBound(..)
+            | TyKind::RePlaceholder(..) | TyKind::ConstValue(..) | TyKind::ConstParam(_) | TyKind::ExAuto(_) => k,
         };
         self.mk(k2)
     }
@@ -194,7 +203,7 @@ fn same_head(a: TyKind, b: TyKind) -> bool {
         (Alias(_, k, d, _), Alias(_, l, e, _)) => k == l && d == e,
         (FnPtr(x, h), FnPtr(y, i)) => x.len == y.len && h == i,
         (Dynamic(x, _), Dynamic(y, _)) => x.len == y.len,
-        (Array(..), Array(..)) | (Slice(_), Slice(_)) => true,
+        (Array(..), Array(..)) | (Slice(_), Slice(_)) | (OutRef(..), OutRef(..)) | (Pat(..), Pat(..)) => true,
         (Param(i), Param(j)) | (ConstParam(i), ConstParam(j)) => i == j,
         (Placeholder(u, i), Placeholder(v, j))
         | (Bound(u, i), Bound(v, j))
@@ -202,12 +211,13 @@ fn same_head(a: TyKind, b: TyKind) -> bool {
         | (ReBound(u, i), ReBound(v, j)) => u == v && i == j,
         (ConstValue(a, x), ConstValue(b, y)) => a == b && x == y,
         (Canonical(i), Canonical(j)) => i == j,
-        _ => core::mem::discriminant(&a) == core::mem::discriminant(&b) && children_free(a),
+        (Bool | Char | Str | Never | Error | ReStatic | ReErased | ReParam(_) | Infer(_), _) => a == b,
+        (Int(_) | Uint(_) | Float(_) | Tuple(_) | Record(..) | Union(_) | Ref(..) | OutRef(..)
+        | RawPtr(..) | Array(..) | Slice(_) | Pat(..) | Adt(..) | Foreign(_) | FnDef(..) | FnPtr(..)
+        | Closure(..) | Coroutine(..) | Dynamic(..) | Alias(..) | Param(_) | Placeholder(..)
+        | Bound(..) | Canonical(_) | ReBound(..) | RePlaceholder(..) | ConstValue(..)
+        | ConstParam(_) | ExTrait(..) | ExProj(..) | ExAuto(_), _) => false,
     }
-}
-
-fn children_free(k: TyKind) -> bool {
-    matches!(children(k), Children::None)
 }
 
 impl Tys for TestTys {
@@ -257,7 +267,7 @@ impl Tys for TestTys {
         if let Some(&l) = self.list_map.get(items) {
             return Ok(l);
         }
-        if self.lists.len() >= MAX_NODES {
+        if items.len() > MAX_NODES - self.lists.len() {
             return Err(SolveError::Limit(Limit::Arena));
         }
         let l = List { start: self.lists.len() as u32, len: items.len() as u32 };
@@ -273,17 +283,14 @@ impl Tys for TestTys {
     }
 
     fn shallow_resolve(&self, mut t: Ty) -> Ty {
-        for _ in 0..1 << 20 {
-            match self.nodes[t.0 as usize] {
-                TyKind::Infer(v) => {
-                    let val = self.vars[v.index as usize].1;
-                    if val == Ty::NONE {
-                        return t;
-                    }
-                    t = val;
-                }
-                _ => return t,
+        // Unification binds resolved roots only, so every edge leads to a
+        // strictly later binding or an unbound root. Never return an intermediate slot.
+        while let Some(v) = self.var_of(t) {
+            let val = self.vars[v.index as usize].1;
+            if val == Ty::NONE {
+                return t;
             }
+            t = val;
         }
         t
     }
@@ -315,6 +322,21 @@ impl Tys for TestTys {
                 continue;
             }
             let (kx, ky) = (self.nodes[x.0 as usize], self.nodes[y.0 as usize]);
+            // Check sorts before deferring aliases or binding a general type slot.
+            // Error remains a recovery term of every sort.
+            let is_const = |k| matches!(
+                k,
+                TyKind::Infer(Var { kind: VarKind::Const, .. })
+                    | TyKind::ConstParam(_)
+                    | TyKind::ConstValue(..)
+                    | TyKind::Alias(_, crate::term::AliasKind::Const, ..)
+            );
+            if kx != TyKind::Error && ky != TyKind::Error
+                && (is_region(kx) != is_region(ky) || is_const(kx) != is_const(ky))
+            {
+                fail(self, deferred);
+                return Ok(false);
+            }
             if is_region(kx) || is_region(ky) {
                 // Erased and parametric regions impose no equality, even on fresh slots.
                 let rigid = |k| matches!(k, TyKind::RePlaceholder(..) | TyKind::ReStatic);
@@ -349,22 +371,21 @@ impl Tys for TestTys {
                     continue;
                 }
             }
-            match (kx, ky) {
-                (TyKind::Infer(v), TyKind::Infer(w)) => {
+            match (self.var_of(x), self.var_of(y)) {
+                (Some(v), Some(w)) => {
                     // An integer or float variable keeps its kind: bind the other to it.
-                    let (from, to) = match (v.kind, w.kind) {
-                        (VarKind::Ty, _) => (v, y),
-                        (_, VarKind::Ty) => (w, x),
-                        (k, l) if k == l => (v, y),
-                        _ => {
-                            fail(self, deferred);
-                            return Ok(false);
-                        }
+                    let (from, to) = if v.kind == w.kind || v.kind == VarKind::Ty {
+                        (v, y)
+                    } else if w.kind == VarKind::Ty {
+                        (w, x)
+                    } else {
+                        fail(self, deferred);
+                        return Ok(false);
                     };
                     self.bind(from, to);
                 }
-                (TyKind::Infer(v), k) | (k, TyKind::Infer(v)) => {
-                    let other = if matches!(kx, TyKind::Infer(_)) { y } else { x };
+                (Some(v), None) | (None, Some(v)) => {
+                    let (other, k) = if matches!(kx, TyKind::Infer(_)) { (y, ky) } else { (x, kx) };
                     let ok = match v.kind {
                         VarKind::Ty => !self.occurs(v, other),
                         VarKind::Int => matches!(k, TyKind::Int(_) | TyKind::Uint(_)),
@@ -378,7 +399,7 @@ impl Tys for TestTys {
                     }
                     self.bind(v, other);
                 }
-                _ => {
+                (None, None) => {
                     if !same_head(kx, ky) {
                         fail(self, deferred);
                         return Ok(false);
@@ -425,4 +446,53 @@ impl Tys for TestTys {
     fn var_count(&self) -> u32 {
         self.vars.len() as u32
     }
+}
+
+#[cfg(test)]
+#[test]
+fn pattern_under_out_ref_unifies_and_resolves_structurally() {
+    let mut t = TestTys::new();
+    let region = t.mk(TyKind::ReErased).unwrap();
+    let var = t.fresh(VarKind::Ty).unwrap();
+    let concrete = t.mk(TyKind::Bool).unwrap();
+    let mut wrap = |base| {
+        let pat = t.mk(TyKind::Pat(base, List::EMPTY)).unwrap();
+        t.mk(TyKind::OutRef(region, pat)).unwrap()
+    };
+    let lhs = wrap(var);
+    let rhs = wrap(concrete);
+    let mut deferred = OVec::new_in(blaze_own::testing::heap().alloc());
+    assert!(t.unify(lhs, rhs, Relate::Structural, &mut deferred).unwrap());
+    assert_eq!(t.resolve(lhs, 0).unwrap(), rhs);
+}
+
+#[cfg(test)]
+#[test]
+fn sort_mismatch_rolls_back_before_defer_or_bind() {
+    use crate::term::{AliasKind, Def, ValTy};
+    let mut t = TestTys::new();
+    let ty = t.fresh(VarKind::Ty).unwrap();
+    let n = t.fresh(VarKind::Const).unwrap();
+    let r = t.fresh(VarKind::Region).unwrap();
+    let bool_ty = t.mk(TyKind::Bool).unwrap();
+    let len = t.mk(TyKind::ConstValue(ValTy::USIZE, 4)).unwrap();
+    let alias = t.mk(TyKind::Alias(Rigid::No, AliasKind::Const, Def(1), List::EMPTY)).unwrap();
+    let region = t.mk(TyKind::ReErased).unwrap();
+    let error = t.mk(TyKind::Error).unwrap();
+    let mut deferred = OVec::new_in(blaze_own::testing::heap().alloc());
+    for (a, b) in [(ty, n), (ty, alias), (ty, len), (bool_ty, n), (r, ty), (r, n), (region, bool_ty)] {
+        assert!(!t.unify(a, b, Relate::Lazy, &mut deferred).unwrap());
+        assert!(!t.unify(b, a, Relate::Structural, &mut deferred).unwrap());
+    }
+    let lhs = t.mk(TyKind::Array(ty, n)).unwrap();
+    let malformed = t.mk(TyKind::Array(bool_ty, bool_ty)).unwrap();
+    assert!(!t.unify(lhs, malformed, Relate::Structural, &mut deferred).unwrap());
+    assert_eq!(t.bindings_len(), 0);
+    assert!(deferred.is_empty());
+    assert!(t.unify(error, len, Relate::Structural, &mut deferred).unwrap());
+    assert!(t.unify(alias, n, Relate::Lazy, &mut deferred).unwrap());
+    assert_eq!(deferred.len(), 1);
+    let rhs = t.mk(TyKind::Array(bool_ty, len)).unwrap();
+    assert!(t.unify(lhs, rhs, Relate::Structural, &mut deferred).unwrap());
+    assert_eq!(t.resolve(lhs, 0).unwrap(), rhs);
 }

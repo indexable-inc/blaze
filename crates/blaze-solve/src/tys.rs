@@ -29,8 +29,8 @@ pub enum Relate {
 /// - `kind` is one level, unresolved: a bound variable is still `Infer`; `shallow_resolve`
 ///   follows bindings at the top.
 /// - `unify` is structural: variables bind (with the occurs check; an int variable binds only
-///   to an integer type or int variable, a float one likewise), regions always relate without
-///   binding (solve.md, "Not ported": region equality is not recorded), `Error` relates to
+///   to an integer type or int variable, a float one likewise), region bindings depend on
+///   `REGIONS_BIND`, `Error` relates to
 ///   anything, and with `Relate::Lazy`, where one side is a non-rigid alias and the other is
 ///   not the identical term, the pair (alias first) is pushed to `deferred` and counted as
 ///   related (see [`Relate`]). On `Ok(false)` nothing stays bound (the arena rolls back its
@@ -45,7 +45,7 @@ pub trait Tys {
     type Snapshot: Copy;
 
     /// Whether region inference variables (`VarKind::Region`) can ever be bound in this arena.
-    /// When `false` (as in `blaze-ty`, which has no region unification table), every region
+    /// When `false`, every region
     /// variable forever canonicalizes to `ReErased` with no entry in `Canon::orig`, so goals
     /// with only region variables are eligible for the plain canonical-input memo.
     const REGIONS_BIND: bool = true;
@@ -53,8 +53,12 @@ pub trait Tys {
     fn kind(&self, t: Ty) -> TyKind;
     fn flags(&self, t: Ty) -> Flags;
     /// Rebuilds a bound variable at a new De Bruijn index, keeping its original term sort.
-    fn reindex_bound(&mut self, _original: Ty, depth: u32, var: u32) -> Result<Ty, SolveError> {
-        self.mk(TyKind::Bound(depth, var))
+    fn reindex_bound(&mut self, original: Ty, depth: u32, var: u32) -> Result<Ty, SolveError> {
+        if matches!(self.kind(original), TyKind::ReBound(..)) {
+            self.mk(TyKind::ReBound(depth, var))
+        } else {
+            self.mk(TyKind::Bound(depth, var))
+        }
     }
     /// Moves the free bound variables of an argument under `by` new binders.
     /// An arena with separate term sorts can preserve the sort using its own shifter.
@@ -66,13 +70,13 @@ pub trait Tys {
             if !tys.flags(x).has(Flags::HAS_BOUND) {
                 return Ok(Some(x));
             }
-            match tys.kind(x) {
-                TyKind::Bound(d, i) if d >= depth => {
+            if let TyKind::Bound(d, i) | TyKind::ReBound(d, i) = tys.kind(x) {
+                if d >= depth {
                     let d = d.checked_add(by).ok_or(SolveError::Limit(crate::error::Limit::Walk))?;
-                    Ok(Some(tys.reindex_bound(x, d, i)?))
+                    return Ok(Some(tys.reindex_bound(x, d, i)?));
                 }
-                _ => Ok(None),
             }
+            Ok(None)
         })
     }
     /// The marker answers kept on `t` (solve.md (c)).
@@ -102,4 +106,26 @@ pub trait Tys {
     fn binding(&self, i: u32) -> u32;
     /// One past the largest variable index made so far.
     fn var_count(&self) -> u32;
+}
+
+#[cfg(test)]
+#[test]
+fn shifting_free_regions_preserves_sort_and_checks_depth() {
+    let mut tys = crate::testing::tys::TestTys::new();
+    let mut scratch = crate::fold::Scratch::new_in(blaze_own::testing::heap().alloc());
+    let region = tys.mk(TyKind::ReBound(0, 3)).unwrap();
+    let shifted = tys.shift_in(&mut scratch, region, 2).unwrap();
+    assert_eq!(tys.kind(shifted), TyKind::ReBound(2, 3));
+    assert_eq!(tys.shift_in(&mut scratch, shifted, u32::MAX), Err(SolveError::Limit(crate::error::Limit::Walk)));
+
+    let ty = tys.mk(TyKind::Bool).unwrap();
+    let local = tys.mk(TyKind::Ref(region, ty, crate::term::Mutbl::Not)).unwrap();
+    let outer = tys.mk(TyKind::Ref(shifted, ty, crate::term::Mutbl::Not)).unwrap();
+    let sig = tys.mk_list(&[local, outer]).unwrap();
+    let ptr = tys.mk(TyKind::FnPtr(sig, crate::term::FnPtrHeader::RUST)).unwrap();
+    let moved = tys.shift_in(&mut scratch, ptr, 1).unwrap();
+    let TyKind::FnPtr(list, _) = tys.kind(moved) else { panic!("shift changed the binder") };
+    assert_eq!(tys.list_get(list, 0), local);
+    let TyKind::Ref(r, _, _) = tys.kind(tys.list_get(list, 1)) else { panic!("shift changed the reference") };
+    assert_eq!(tys.kind(r), TyKind::ReBound(3, 3));
 }

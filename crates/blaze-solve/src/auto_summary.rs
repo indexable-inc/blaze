@@ -33,7 +33,7 @@ use blaze_own::{Alloc, Vec};
 use crate::assembly::Cx;
 use crate::error::{Limit, SolveError, Stop};
 use crate::facts::{AdtFlags, Facts, Portable};
-use crate::term::{Def, List, Ty, TyKind};
+use crate::term::{Def, Lang, List, Ty, TyKind};
 use crate::tys::Tys;
 
 /// How deep summaries nest (an ADT's field naming an ADT whose field ..): past it a field is
@@ -107,26 +107,23 @@ pub fn summary<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, d: Def, trait_: Def)
     let mut opaque: Vec<u32, Alloc<'_>> = Vec::new_in(cx.alloc);
     let r = walk_adt(cx, d, trait_, &mut params, &mut opaque);
     cx.scratch.auto.stack.pop();
-    let row = match r {
-        Ok(()) => {
-            params.sort_unstable();
-            params.dedup();
-            let a = &mut cx.scratch.auto;
-            let p = (crate::error::row(a.params.len())?, params.len() as u32);
-            a.params.extend_from_slice(&params);
-            let o = (crate::error::row(a.opaque.len())?, opaque.len() as u32);
-            a.opaque.extend_from_slice(&opaque);
-            let ids = cx.reads.seg.from(sub as usize);
-            let rd = (crate::error::row(a.reads.len())?, ids.len() as u32);
-            a.reads.extend_from_slice(ids);
-            let row = crate::error::row(a.rows.len())?;
-            a.rows.push(Row { params: p, opaque: o, reads: rd });
-            a.by.insert((d, trait_), row);
-            cx.scratch.stats.auto_summaries += 1;
-            Ok(Some(row))
-        }
-        Err(e) => Err(e),
-    };
+    let row = r.and_then(|()| {
+        params.sort_unstable();
+        params.dedup();
+        let a = &mut cx.scratch.auto;
+        let p = (crate::error::row(a.params.len())?, crate::error::row(params.len())?);
+        let o = (crate::error::row(a.opaque.len())?, crate::error::row(opaque.len())?);
+        let ids = cx.reads.seg.from(sub as usize);
+        let rd = (crate::error::row(a.reads.len())?, crate::error::row(ids.len())?);
+        let row = crate::error::row(a.rows.len())?;
+        a.params.extend_from_slice(&params);
+        a.opaque.extend_from_slice(&opaque);
+        a.reads.extend_from_slice(ids);
+        a.rows.push(Row { params: p, opaque: o, reads: rd });
+        a.by.insert((d, trait_), row);
+        cx.scratch.stats.auto_summaries += 1;
+        Ok(Some(row))
+    });
     cx.reads.seg.close(outer, sub);
     cx.reads.lo = outer;
     row
@@ -142,18 +139,77 @@ fn walk_adt<T: Tys, F: Facts>(
     opaque: &mut Vec<u32, Alloc<'_>>,
 ) -> Result<(), Stop> {
     let adt = cx.adt(d)?;
-    let mut work: Vec<Ty, Alloc<'_>> = Vec::new_in(cx.alloc);
+    let lang = cx.trait_def(trait_)?.lang;
+    let mut work = FieldWalk::new_in(cx.alloc);
     let mut found: Vec<u32, Alloc<'_>> = Vec::new_in(cx.alloc);
     for (j, &f) in adt.fields.iter().enumerate() {
         cx.scratch.stats.summary_fields += 1;
         found.clear();
-        if walk_field(cx, adt.portable, f, trait_, &mut work, &mut found)? {
+        work.field = crate::error::row(j)?;
+        if walk_field(cx, adt.portable, f, trait_, lang, &mut work, &mut found)? {
             params.extend_from_slice(&found);
         } else {
-            opaque.push(crate::error::row(j)?);
+            opaque.push(work.field);
         }
     }
     Ok(())
+}
+
+// A portable type is a DAG. Visit shared subtrees once per field, but never
+// treat a back edge in the portable node table as a completed proof.
+enum Visit {
+    Enter(Ty),
+    Exit(Ty),
+}
+
+#[derive(Clone, Copy)]
+enum State {
+    Active(u32),
+    Done(u32),
+}
+
+struct FieldWalk<'a> {
+    stack: Vec<Visit, Alloc<'a>>,
+    seen: Map<Ty, State, FixedState, Alloc<'a>>,
+    field: u32,
+    fuel: usize,
+}
+
+impl<'a> FieldWalk<'a> {
+    fn new_in(alloc: Alloc<'a>) -> Self {
+        Self {
+            stack: Vec::new_in(alloc),
+            seen: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
+            field: 0,
+            fuel: 0,
+        }
+    }
+
+    fn push(&mut self, t: Ty) -> Result<(), Stop> {
+        self.fuel = self.fuel.checked_sub(1).ok_or(Stop::Error(SolveError::Limit(Limit::Walk)))?;
+        self.stack.push(Visit::Enter(t));
+        Ok(())
+    }
+
+    fn next_node(&mut self) -> Result<Option<Ty>, Stop> {
+        while let Some(visit) = self.stack.pop() {
+            match visit {
+                Visit::Exit(t) => {
+                    self.seen.insert(t, State::Done(self.field));
+                }
+                Visit::Enter(t) => match self.seen.get(&t).copied() {
+                    Some(State::Active(j)) if j == self.field => return Err(crate::builtin::malformed()),
+                    Some(State::Done(j)) if j == self.field => {}
+                    Some(State::Active(_) | State::Done(_)) | None => {
+                        self.seen.insert(t, State::Active(self.field));
+                        self.stack.push(Visit::Exit(t));
+                        return Ok(Some(t));
+                    }
+                },
+            }
+        }
+        Ok(None)
+    }
 }
 
 /// Whether the portable type `root` of `p` holds `trait_` when the parameters it pushes onto
@@ -163,19 +219,16 @@ fn walk_field<T: Tys, F: Facts>(
     p: Portable<'_>,
     root: Ty,
     trait_: Def,
-    work: &mut Vec<Ty, Alloc<'_>>,
+    lang: Option<Lang>,
+    work: &mut FieldWalk<'_>,
     found: &mut Vec<u32, Alloc<'_>>,
 ) -> Result<bool, Stop> {
-    work.clear();
-    work.push(root);
-    let mut visited = 0usize;
+    work.stack.clear();
+    work.fuel = crate::fold::MAX_WALK;
+    work.push(root)?;
     let node = |t: Ty| p.nodes.get(t.0 as usize).copied();
-    let elem = |l: List, i: u32| p.lists.get((l.start + i) as usize).copied();
-    while let Some(t) = work.pop() {
-        visited += 1;
-        if visited > crate::fold::MAX_WALK {
-            return Err(Stop::Error(SolveError::Limit(Limit::Walk)));
-        }
+    let elem = |l: List, i: u32| p.lists.get(l.start.checked_add(i)? as usize).copied();
+    while let Some(t) = work.next_node()? {
         let Some(k) = node(t) else { return Err(crate::builtin::malformed()) };
         if let TyKind::Param(i) = k {
             found.push(i);
@@ -207,10 +260,15 @@ fn walk_field<T: Tys, F: Facts>(
                 }
             }
             TyKind::Ref(_, e, _) | TyKind::OutRef(_, e) | TyKind::RawPtr(e, _) | TyKind::Array(e, _) | TyKind::Slice(e) => {
+                // Summaries express only same-trait obligations. Preserve the actual
+                // pointer goal for assembly's exclusions and cross-trait requirements.
+                if crate::structural::pointer_rule(k, lang).is_some() {
+                    return Ok(false);
+                }
                 if crate::structural::possible_impl(cx, trait_, shape, None)? {
                     return Ok(false);
                 }
-                work.push(e);
+                work.push(e)?;
             }
             TyKind::Tuple(l) | TyKind::Record(_, _, l) | TyKind::Union(l) => {
                 if crate::structural::possible_impl(cx, trait_, shape, None)? {
@@ -218,14 +276,15 @@ fn walk_field<T: Tys, F: Facts>(
                 }
                 for i in 0..l.len {
                     let Some(x) = elem(l, i) else { return Err(crate::builtin::malformed()) };
-                    work.push(x);
+                    work.push(x)?;
                 }
             }
             TyKind::Adt(d2, args) => {
                 if crate::structural::possible_impl(cx, trait_, shape, None)? {
                     return Ok(false);
                 }
-                if cx.adt(d2)?.flags.has(AdtFlags::PHANTOM_DATA) {
+                let flags = cx.adt(d2)?.flags;
+                if flags.has(AdtFlags::PHANTOM_DATA) || (flags.has(AdtFlags::IMMOVABLE) && lang == Some(Lang::Unpin)) {
                     return Ok(false);
                 }
                 let Some(row) = summary(cx, d2, trait_)? else { return Ok(false) };
@@ -238,11 +297,41 @@ fn walk_field<T: Tys, F: Facts>(
                         return Err(crate::builtin::malformed());
                     }
                     let Some(x) = elem(args, i) else { return Err(crate::builtin::malformed()) };
-                    work.push(x);
+                    work.push(x)?;
                 }
             }
-            _ => return Ok(false),
+            TyKind::Param(_) | TyKind::Foreign(_) | TyKind::Pat(..) | TyKind::Dynamic(..)
+            | TyKind::Alias(..) | TyKind::Closure(..) | TyKind::Coroutine(..) | TyKind::Placeholder(..)
+            | TyKind::Bound(..) | TyKind::Canonical(_) | TyKind::Infer(_) | TyKind::Error
+            | TyKind::ReStatic | TyKind::ReParam(_) | TyKind::ReErased | TyKind::ReBound(..)
+            | TyKind::RePlaceholder(..) | TyKind::ConstValue(..) | TyKind::ConstParam(_)
+            | TyKind::ExAuto(_) | TyKind::ExTrait(..) | TyKind::ExProj(..) => return Ok(false),
         }
     }
     Ok(true)
+}
+
+#[cfg(test)]
+#[test]
+fn field_walk_shares_completed_nodes_only() {
+    let mut walk = FieldWalk::new_in(blaze_own::testing::heap().alloc());
+    // 30 levels of (child, child) have a billion paths but only 61 edges
+    // including the synthetic root edge.
+    walk.fuel = 61;
+    walk.push(Ty(30)).unwrap();
+    for n in (0..=30).rev() {
+        assert_eq!(walk.next_node().unwrap(), Some(Ty(n)));
+        if n != 0 {
+            walk.push(Ty(n - 1)).unwrap();
+            walk.push(Ty(n - 1)).unwrap();
+        }
+    }
+    assert_eq!(walk.next_node().unwrap(), None);
+    assert!(matches!(walk.push(Ty(0)), Err(Stop::Error(SolveError::Limit(Limit::Walk)))));
+    walk.field = 1;
+    walk.fuel = 2;
+    walk.push(Ty(0)).unwrap();
+    assert_eq!(walk.next_node().unwrap(), Some(Ty(0)));
+    walk.push(Ty(0)).unwrap();
+    assert!(matches!(walk.next_node(), Err(Stop::Error(SolveError::Malformed(_)))));
 }

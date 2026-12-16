@@ -500,7 +500,7 @@ impl Names {
                     for b in bounds {
                         let tn = self.trait_(line, &b.trait_)?.clone();
                         if tn.auto {
-                            autos.push(s.node(TyKind::ExAuto(tn.def)).map_err(e)?);
+                            autos.push((tn.def, s.node(TyKind::ExAuto(tn.def)).map_err(e)?));
                             continue;
                         }
                         let args = s.list(slice_v(line, &vals, cursor, b.args.len())?).map_err(e)?;
@@ -517,18 +517,11 @@ impl Names {
                         return Err(err(line, "a dyn type with two principal traits"));
                     }
                     projs.sort_by_key(|p| p.0);
-                    let mut autos_d: Vec<(Def, Ty)> = autos
-                        .into_iter()
-                        .map(|t| match s.kind_of(t) {
-                            TyKind::ExAuto(d) => (d, t),
-                            _ => (Def(0), t),
-                        })
-                        .collect();
-                    autos_d.sort_by_key(|p| p.0);
-                    autos_d.dedup_by_key(|p| p.0);
+                    autos.sort_by_key(|p| p.0);
+                    autos.dedup_by_key(|p| p.0);
                     let mut all = principal;
                     all.extend(projs.into_iter().map(|p| p.1));
-                    all.extend(autos_d.into_iter().map(|p| p.1));
+                    all.extend(autos.into_iter().map(|p| p.1));
                     let l = s.list(&all).map_err(e)?;
                     let r = self.region(s, line, lt)?;
                     push_v(&mut vals, &mut vp, s.node(TyKind::Dynamic(l, r)).map_err(e)?)?;
@@ -1031,12 +1024,13 @@ impl World {
                 }
                 if let Some(l) = &attrs.lang {
                     let l = lang_of(l).ok_or_else(|| err(line, format!("no lang item `{l}`")))?;
-                    flags |= match l {
-                        Lang::OwnedBox => AdtFlags::BOX,
-                        Lang::PhantomData => AdtFlags::PHANTOM_DATA,
-                        Lang::ManuallyDrop => AdtFlags::MANUALLY_DROP,
-                        _ => 0,
-                    };
+                    if l == Lang::OwnedBox {
+                        flags |= AdtFlags::BOX;
+                    } else if l == Lang::PhantomData {
+                        flags |= AdtFlags::PHANTOM_DATA;
+                    } else if l == Lang::ManuallyDrop {
+                        flags |= AdtFlags::MANUALLY_DROP;
+                    }
                     self.langs.insert(l, def);
                 }
                 if !attrs.extern_ {
@@ -1204,21 +1198,27 @@ impl World {
             by_trait.entry(i.trait_).or_default().push((d, shape));
         }
         for (tr, impls) in by_trait {
-            let mut shapes: Vec<Shape> = impls.iter().map(|p| p.1).collect();
-            shapes.extend([Shape::Blanket, Shape::AnyInt, Shape::AnyFloat]);
-            shapes.sort();
-            shapes.dedup();
-            for s in shapes {
-                let wanted = |x: Shape| -> bool {
-                    match s {
-                        Shape::Blanket => false,
-                        Shape::AnyInt => matches!(x, Shape::Int(_) | Shape::Uint(_)),
-                        Shape::AnyFloat => matches!(x, Shape::Float(_)),
-                        _ => x == s,
+            // Append each impl in key order to its exact and numeric family buckets.
+            // No pass over all impls per distinct head. Blanket candidates stay last.
+            let mut groups: HashMap<Shape, Vec<Def>> = HashMap::new();
+            let mut blanket = Vec::new();
+            for s in [Shape::Blanket, Shape::AnyInt, Shape::AnyFloat] {
+                groups.insert(s, Vec::new());
+            }
+            for (d, s) in impls {
+                if s == Shape::Blanket {
+                    blanket.push(d);
+                } else {
+                    groups.entry(s).or_default().push(d);
+                    if matches!(s, Shape::Int(_) | Shape::Uint(_)) {
+                        groups.entry(Shape::AnyInt).or_default().push(d);
+                    } else if matches!(s, Shape::Float(_)) {
+                        groups.entry(Shape::AnyFloat).or_default().push(d);
                     }
-                };
-                let mut list: Vec<Def> = impls.iter().filter(|p| wanted(p.1)).map(|p| p.0).collect();
-                list.extend(impls.iter().filter(|p| p.1 == Shape::Blanket).map(|p| p.0));
+                }
+            }
+            for (s, mut list) in groups {
+                list.extend_from_slice(&blanket);
                 let portable = Portable { nodes: &self.table.nodes, lists: &self.table.lists };
                 let fps: Vec<prefilter::Fingerprint> =
                     list.iter().map(|d| prefilter::fingerprint_impl(portable, self.impls[d].args)).collect();
@@ -1247,6 +1247,23 @@ impl World {
     fn ask(&self) {
         self.asked.set(self.asked.get() + 1);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn family_buckets_merge_numeric_heads_in_key_order_then_blankets() {
+    let file = super::parse::parse_file(
+        "trait T\nimpl @U T for u8\nimpl @F T for f32\nimpl @I T for i32\nimpl @B<X: ?Sized> T for X\n",
+    ).unwrap();
+    let decls: Vec<_> = file.decls.iter().map(|(line, decl)| (*line, decl)).collect();
+    let world = World::build(&decls).unwrap();
+    let tr = def_of("trait", "T");
+    let id = |name| def_of("impl", name);
+    let mut ints = [id("U"), id("I")];
+    ints.sort();
+    assert_eq!(world.buckets[&(tr, Shape::AnyInt)].impls.as_slice(), &[ints[0], ints[1], id("B")]);
+    assert_eq!(world.buckets[&(tr, Shape::AnyFloat)].impls.as_slice(), &[id("F"), id("B")]);
+    assert_eq!(world.buckets[&(tr, Shape::Blanket)].impls.as_slice(), &[id("B")]);
 }
 
 impl Facts for World {

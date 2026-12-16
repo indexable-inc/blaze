@@ -2,8 +2,8 @@
 //! `DeepRejectCtxt::args_may_unify` (rustc_type_ir fast_reject.rs), done for a whole bucket at
 //! once in `core::simd`.
 //!
-//! A fingerprint is 16 bytes: for each of the first 4 trait arguments (the self type first),
-//! the byte of its head and of its first 3 children. A byte is 0 for a *wildcard* (a term that
+//! A fingerprint has 16 shallow bytes for the heads of the first 4 trait arguments and
+//! their first 3 children, then 4 deep bytes for Self. A byte is 0 for a *wildcard* (a term that
 //! may unify with anything: on the goal side an inference variable, a non-rigid alias, an
 //! error, a bound variable or a region; on the impl side also the impl's own parameters), else
 //! `1 + mix(head) % 255` of the head's kind and definition. A rigid term (a param of the
@@ -25,11 +25,12 @@
 use core::simd::cmp::SimdPartialEq;
 use core::simd::Simd;
 
-use blaze_hash::Fnv1a64;
+use blaze_hash::{FixedState, Fnv1a64, Set, SetOpts};
 use blaze_own::{Alloc, Vec};
 
+use crate::error::{Limit, Malformed, SolveError};
 use crate::facts::Portable;
-use crate::term::{Children, Def, List, Rigid, Ty, TyKind, VarKind, children};
+use crate::term::{Children, Def, List, Rigid, Ty, TyKind, children};
 use crate::tys::Tys;
 
 /// Bytes per fingerprint: 4 arguments of 4 shallow bytes (`0..16`) plus 4 deep ground-type hash
@@ -58,17 +59,41 @@ pub struct Columns<'w> {
 
 impl Columns<'_> {
     pub const EMPTY: Columns<'static> = Columns { bytes: &[], stride: 0, len: 0 };
+
+    pub(crate) fn valid_layout(self) -> bool {
+        self.stride >= self.len
+            && self.stride % 32 == 0
+            && WIDTH.checked_mul(self.stride as usize) == Some(self.bytes.len())
+    }
+
+    // Standalone filters have no error return. Without usable columns no
+    // candidate can be rejected. The solver rejects malformed facts at Ask.
+    fn needs_filter(self, g: &Fingerprint, out: &mut Vec<u32, Alloc<'_>>) -> bool {
+        if self.len == 0 {
+            return false;
+        }
+        if !self.valid_layout() || g.iter().all(|&b| b == 0) {
+            for i in 0..self.len {
+                out.push(i);
+            }
+            return false;
+        }
+        true
+    }
 }
 
-/// The column stride for `len` impls.
+/// The column stride for `len` impls. Zero denotes an empty or unrepresentable
+/// buffer. For nonempty buckets this fails layout validation at the facts boundary.
 pub fn stride_for(len: u32) -> u32 {
-    len.div_ceil(32) * 32
+    let Some(stride) = len.checked_next_multiple_of(32) else { return 0 };
+    if stride as usize > isize::MAX as usize / WIDTH { 0 } else { stride }
 }
 
 /// Writes the columns of `fps` into `out` (cleared), `stride_for(fps.len())` wide.
 pub fn columns_of(fps: &[Fingerprint], out: &mut Vec<u8, Alloc<'_>>) -> u32 {
-    let stride = stride_for(fps.len() as u32);
     out.clear();
+    let Ok(len) = u32::try_from(fps.len()) else { return 0 };
+    let stride = stride_for(len);
     out.resize(WIDTH * stride as usize, 0);
     write_columns(fps, stride, out);
     stride
@@ -76,6 +101,9 @@ pub fn columns_of(fps: &[Fingerprint], out: &mut Vec<u8, Alloc<'_>>) -> u32 {
 
 /// Transpose fingerprints into the active rows of a zero-filled column buffer.
 pub(crate) fn write_columns<'a>(fps: impl IntoIterator<Item = &'a Fingerprint>, stride: u32, out: &mut [u8]) {
+    if stride == 0 {
+        return;
+    }
     let stride = stride as usize;
     for (i, fp) in fps.into_iter().enumerate() {
         for (p, &byte) in fp.iter().enumerate() {
@@ -126,8 +154,10 @@ fn head(k: TyKind, impl_side: bool) -> Option<u64> {
         TyKind::Alias(Rigid::Yes, _, d, _) if !impl_side => (20, d.0 as u64, (d.0 >> 64) as u64),
         TyKind::Param(i) | TyKind::ConstParam(i) if !impl_side => (21, u64::from(i), 0),
         TyKind::Placeholder(u, i) => (22, u64::from(u), u64::from(i)),
-        TyKind::Infer(v) if v.kind == VarKind::Int || v.kind == VarKind::Float => return None,
-        _ => return None,
+        TyKind::Infer(_) | TyKind::Alias(..) | TyKind::Param(_) | TyKind::ConstParam(_)
+        | TyKind::Bound(..) | TyKind::Canonical(_) | TyKind::Error | TyKind::ReStatic
+        | TyKind::ReParam(_) | TyKind::ReErased | TyKind::ReBound(..) | TyKind::RePlaceholder(..)
+        | TyKind::ExTrait(..) | TyKind::ExProj(..) | TyKind::ExAuto(_) => return None,
     };
     let mut h = tag.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ a;
     h = h.wrapping_mul(0xff51_afd7_ed55_8ccd) ^ b;
@@ -187,7 +217,7 @@ fn deep_lane(h: u64, shift: u32) -> u8 {
 
 /// Writes the 4 deep ground-type hash bytes for argument 0 (`Self`) into `fp[16..20]`.
 /// When `deep` is `None` (the type contains any wildcard or exceeds the walk cap), the bytes
-/// stay `0` (wildcard) so the prefilter never drops a matching impl.
+/// become `0` (wildcard) so the prefilter never drops a matching impl.
 #[inline]
 pub fn write_deep_bytes(fp: &mut Fingerprint, deep: Option<u64>) {
     if let Some(h) = deep {
@@ -195,10 +225,17 @@ pub fn write_deep_bytes(fp: &mut Fingerprint, deep: Option<u64>) {
         fp[17] = deep_lane(h, 16);
         fp[18] = deep_lane(h, 32);
         fp[19] = deep_lane(h, 48);
+    } else {
+        fp[16..].fill(0);
     }
 }
 
-fn deep_hash_goal<T: Tys>(tys: &T, root: Ty) -> Option<u64> {
+fn deep_hash(
+    root: Ty,
+    impl_side: bool,
+    kind: impl Fn(Ty) -> Option<TyKind>,
+    get: impl Fn(List, u32) -> Option<Ty>,
+) -> Option<u64> {
     let mut stack = [(Ty::NONE, 0u32); DEEP_STACK_CAP];
     let mut sp = 1usize;
     stack[0] = (root, 0);
@@ -211,14 +248,8 @@ fn deep_hash_goal<T: Tys>(tys: &T, root: Ty) -> Option<u64> {
             return None;
         }
         nodes += 1;
-        let k = tys.kind(tys.shallow_resolve(t));
-        match k {
-            TyKind::FnPtr(..) | TyKind::Dynamic(..) | TyKind::Closure(..) | TyKind::Coroutine(..) | TyKind::Alias(..) => {
-                return None;
-            }
-            _ => {}
-        }
-        let h0 = head(k, false)?;
+        let k = kind(t)?;
+        let h0 = head(k, impl_side)?;
         acc = mix_deep(acc, h0);
         let next_depth = depth + 1;
         match k {
@@ -251,91 +282,8 @@ fn deep_hash_goal<T: Tys>(tys: &T, root: Ty) -> Option<u64> {
             }
             TyKind::Tuple(l) | TyKind::Record(_, _, l) | TyKind::Union(l) | TyKind::Adt(_, l) | TyKind::FnDef(_, l) => {
                 acc = mix_deep(acc, u64::from(l.len));
-                let len = usize::try_from(l.len).ok()?;
-                if sp + len > DEEP_STACK_CAP {
-                    return None;
-                }
-                for i in (0..l.len).rev() {
-                    stack[sp] = (tys.list_get(l, i), next_depth);
-                    sp += 1;
-                }
-            }
-            TyKind::Pat(base, ranges) => {
-                acc = mix_deep(acc, u64::from(ranges.len));
-                let len = usize::try_from(ranges.len).ok()?;
-                if sp + len + 1 > DEEP_STACK_CAP {
-                    return None;
-                }
-                stack[sp] = (base, next_depth);
-                sp += 1;
-                for i in (0..ranges.len).rev() {
-                    stack[sp] = (tys.list_get(ranges, i), next_depth);
-                    sp += 1;
-                }
-            }
-            _ => return None,
-        }
-    }
-    Some(acc)
-}
-
-fn deep_hash_impl(p: Portable<'_>, root: Ty) -> Option<u64> {
-    let get = |l: List, i: u32| -> Option<Ty> {
-        let idx = usize::try_from(l.start.checked_add(i)?).ok()?;
-        p.lists.get(idx).copied()
-    };
-    let mut stack = [(Ty::NONE, 0u32); DEEP_STACK_CAP];
-    let mut sp = 1usize;
-    stack[0] = (root, 0);
-    let mut acc = DEEP_SEED;
-    let mut nodes = 0u32;
-    while sp > 0 {
-        sp -= 1;
-        let (t, depth) = stack[sp];
-        if nodes >= MAX_DEEP_NODES || depth > MAX_DEEP_DEPTH {
-            return None;
-        }
-        nodes += 1;
-        let idx = usize::try_from(t.0).ok()?;
-        let k = *p.nodes.get(idx)?;
-        match k {
-            TyKind::FnPtr(..) | TyKind::Dynamic(..) | TyKind::Closure(..) | TyKind::Coroutine(..) | TyKind::Alias(..) => {
-                return None;
-            }
-            _ => {}
-        }
-        let h0 = head(k, true)?;
-        acc = mix_deep(acc, h0);
-        let next_depth = depth + 1;
-        match k {
-            TyKind::Bool
-            | TyKind::Char
-            | TyKind::Int(_)
-            | TyKind::Uint(_)
-            | TyKind::Float(_)
-            | TyKind::Str
-            | TyKind::Never
-            | TyKind::Foreign(_)
-            | TyKind::ConstValue(..) => {}
-            TyKind::Ref(_, pointee, _) | TyKind::OutRef(_, pointee) | TyKind::RawPtr(pointee, _) | TyKind::Slice(pointee) => {
-                if sp >= DEEP_STACK_CAP {
-                    return None;
-                }
-                stack[sp] = (pointee, next_depth);
-                sp += 1;
-            }
-            TyKind::Array(elem, len) => {
-                if sp + 2 > DEEP_STACK_CAP {
-                    return None;
-                }
-                stack[sp] = (len, next_depth);
-                stack[sp + 1] = (elem, next_depth);
-                sp += 2;
-            }
-            TyKind::Tuple(l) | TyKind::Record(_, _, l) | TyKind::Union(l) | TyKind::Adt(_, l) | TyKind::FnDef(_, l) => {
-                acc = mix_deep(acc, u64::from(l.len));
-                let len = usize::try_from(l.len).ok()?;
-                if sp + len > DEEP_STACK_CAP {
+                let Ok(len) = usize::try_from(l.len) else { return None };
+                if len > DEEP_STACK_CAP - sp {
                     return None;
                 }
                 for i in (0..l.len).rev() {
@@ -345,8 +293,8 @@ fn deep_hash_impl(p: Portable<'_>, root: Ty) -> Option<u64> {
             }
             TyKind::Pat(base, ranges) => {
                 acc = mix_deep(acc, u64::from(ranges.len));
-                let len = usize::try_from(ranges.len).ok()?;
-                if sp + len + 1 > DEEP_STACK_CAP {
+                let Ok(len) = usize::try_from(ranges.len) else { return None };
+                if len >= DEEP_STACK_CAP - sp {
                     return None;
                 }
                 stack[sp] = (base, next_depth);
@@ -356,7 +304,11 @@ fn deep_hash_impl(p: Portable<'_>, root: Ty) -> Option<u64> {
                     sp += 1;
                 }
             }
-            _ => return None,
+            TyKind::FnPtr(..) | TyKind::Dynamic(..) | TyKind::Closure(..) | TyKind::Coroutine(..)
+            | TyKind::Alias(..) | TyKind::Infer(_) | TyKind::Bound(..) | TyKind::Canonical(_)
+            | TyKind::Error | TyKind::ReStatic | TyKind::ReParam(_) | TyKind::ReErased
+            | TyKind::ReBound(..) | TyKind::RePlaceholder(..) | TyKind::ExTrait(..)
+            | TyKind::ExProj(..) | TyKind::ExAuto(_) => return None,
         }
     }
     Some(acc)
@@ -410,7 +362,13 @@ pub fn fingerprint_goal<T: Tys>(tys: &T, args: List) -> Fingerprint {
         }
     }
     if args.len > 0 {
-        write_deep_bytes(&mut fp, deep_hash_goal(tys, tys.list_get(args, 0)));
+        let deep = deep_hash(
+            tys.list_get(args, 0),
+            false,
+            |t| Some(tys.kind(tys.shallow_resolve(t))),
+            |l, i| Some(tys.list_get(l, i)),
+        );
+        write_deep_bytes(&mut fp, deep);
     }
     fp
 }
@@ -418,7 +376,8 @@ pub fn fingerprint_goal<T: Tys>(tys: &T, args: List) -> Fingerprint {
 /// An impl's fingerprint over its header's arguments `args` (portable, over the impl's
 /// generics, which are wildcards).
 pub fn fingerprint_impl(p: Portable<'_>, args: List) -> Fingerprint {
-    let get = |l: List, i: u32| -> Ty { p.lists.get((l.start + i) as usize).copied().unwrap_or(Ty::NONE) };
+    let slot = |l: List, i: u32| -> Option<Ty> { p.lists.get(l.start.checked_add(i)? as usize).copied() };
+    let get = |l, i| slot(l, i).unwrap_or(Ty::NONE);
     let kind = |t: Ty| -> Option<TyKind> { p.nodes.get(t.0 as usize).copied() };
     let mut fp = [0u8; WIDTH];
     for a in 0..args.len.min(4) {
@@ -436,7 +395,7 @@ pub fn fingerprint_impl(p: Portable<'_>, args: List) -> Fingerprint {
         }
     }
     if args.len > 0 {
-        write_deep_bytes(&mut fp, deep_hash_impl(p, get(args, 0)));
+        write_deep_bytes(&mut fp, deep_hash(get(args, 0), true, kind, slot));
     }
     fp
 }
@@ -460,42 +419,82 @@ pub fn header_may_match<T: Tys>(
     if goal.len != header.len {
         return Ok(false);
     }
-    let pget = |l: List, i: u32| -> Ty { p.lists.get((l.start + i) as usize).copied().unwrap_or(Ty::NONE) };
+    let pget = |l: List, i: u32| -> Result<Ty, SolveError> {
+        let at = l.start.checked_add(i).ok_or(SolveError::Malformed(Malformed::PortableIndex {
+            node: l.start, len: p.lists.len() as u32,
+        }))?;
+        p.lists.get(at as usize).copied().ok_or(SolveError::Malformed(Malformed::PortableIndex {
+            node: at, len: p.lists.len() as u32,
+        }))
+    };
     work.clear();
-    for i in 0..goal.len {
-        work.push((tys.list_get(goal, i), pget(header, i)));
+    if goal.len as usize > crate::fold::MAX_WALK {
+        return Err(SolveError::Limit(Limit::Walk));
     }
+    for i in 0..goal.len {
+        work.push((tys.list_get(goal, i), pget(header, i)?));
+    }
+    // A shared tuple DAG can have exponentially many paths. The result of
+    // comparing a resolved pair is independent of the path to that pair.
+    // Keep the usual tiny header allocation-free.
+    let mut seen: Set<(Ty, Ty), FixedState, Alloc<'_>> =
+        Set::new(SetOpts { hasher: FixedState, alloc: *work.allocator(), capacity: None });
     let mut visited = 0usize;
     while let Some((g, h)) = work.pop() {
         visited += 1;
-        if visited > crate::fold::MAX_WALK {
-            return Err(crate::error::SolveError::Limit(crate::error::Limit::Walk));
+        let g = tys.shallow_resolve(g);
+        if visited > 16 && !seen.insert((g, h)) {
+            continue;
         }
-        let Some(&hk) = p.nodes.get(h.0 as usize) else { continue };
+        let hk = *p.nodes.get(h.0 as usize).ok_or(SolveError::Malformed(Malformed::PortableIndex {
+            node: h.0, len: p.nodes.len() as u32,
+        }))?;
         let Some(hh) = head(hk, true) else { continue };
-        let gk = tys.kind(tys.shallow_resolve(g));
+        let gk = tys.kind(g);
         let Some(gh) = head(gk, false) else { continue };
         if gh != hh {
             return Ok(false);
         }
-        match (children(gk), children(hk)) {
-            (Children::One(a), Children::One(b)) => work.push((a, b)),
-            (Children::Two(a, x), Children::Two(b, y)) => {
+        // Charge pending work before enqueuing a wide layer, not just on pop.
+        let remaining = crate::fold::MAX_WALK - visited - work.len();
+        match children(hk) {
+            Children::None => {}
+            Children::One(b) => {
+                let Children::One(a) = children(gk) else { return Ok(false) };
+                if remaining == 0 {
+                    return Err(SolveError::Limit(Limit::Walk));
+                }
+                work.push((a, b));
+            }
+            Children::Two(b, y) => {
+                let Children::Two(a, x) = children(gk) else { return Ok(false) };
+                if remaining < 2 {
+                    return Err(SolveError::Limit(Limit::Walk));
+                }
                 work.push((a, b));
                 work.push((x, y));
             }
-            (Children::List(a), Children::List(b)) => {
-                for i in 0..a.len.min(b.len) {
-                    work.push((tys.list_get(a, i), pget(b, i)));
+            Children::List(b) => {
+                let Children::List(a) = children(gk) else { return Ok(false) };
+                let len = a.len.min(b.len);
+                if len as usize > remaining {
+                    return Err(SolveError::Limit(Limit::Walk));
+                }
+                for i in 0..len {
+                    work.push((tys.list_get(a, i), pget(b, i)?));
                 }
             }
-            (Children::ListThen(a, x), Children::ListThen(b, y)) => {
-                for i in 0..a.len.min(b.len) {
-                    work.push((tys.list_get(a, i), pget(b, i)));
+            Children::ListThen(b, y) => {
+                let Children::ListThen(a, x) = children(gk) else { return Ok(false) };
+                let len = a.len.min(b.len);
+                if len as usize >= remaining {
+                    return Err(SolveError::Limit(Limit::Walk));
+                }
+                for i in 0..len {
+                    work.push((tys.list_get(a, i), pget(b, i)?));
                 }
                 work.push((x, y));
             }
-            _ => {}
         }
     }
     Ok(true)
@@ -515,6 +514,9 @@ fn drops_wildcard() -> bool {
 /// The survivors of `cols` for the goal fingerprint `g`, appended to `out` in order: the scalar
 /// twin of [`filter`], kept as the reference the vector form is tested against.
 pub fn filter_scalar(g: &Fingerprint, cols: Columns<'_>, out: &mut Vec<u32, Alloc<'_>>) {
+    if !cols.needs_filter(g, out) {
+        return;
+    }
     let drop_wild = drops_wildcard();
     'impls: for i in 0..cols.len as usize {
         for (p, &gb) in g.iter().enumerate() {
@@ -531,6 +533,9 @@ pub fn filter_scalar(g: &Fingerprint, cols: Columns<'_>, out: &mut Vec<u32, Allo
 }
 
 fn filter_n<const N: usize>(g: &Fingerprint, cols: Columns<'_>, out: &mut Vec<u32, Alloc<'_>>) {
+    if !cols.needs_filter(g, out) {
+        return;
+    }
     let drop_wild = drops_wildcard();
     let stride = cols.stride as usize;
     let zero = Simd::<u8, N>::splat(0);
@@ -570,15 +575,6 @@ fn filter_n<const N: usize>(g: &Fingerprint, cols: Columns<'_>, out: &mut Vec<u3
 /// picks the instructions from `core::simd`; the width is fixed at compile time from the
 /// target's features (std.md, "SIMD", rule 3: a run-time choice would take a `Cpu` value).
 pub fn filter(g: &Fingerprint, cols: Columns<'_>, out: &mut Vec<u32, Alloc<'_>>) {
-    if cols.len == 0 {
-        return;
-    }
-    if g.iter().all(|&b| b == 0) {
-        for i in 0..cols.len {
-            out.push(i);
-        }
-        return;
-    }
     #[cfg(target_feature = "avx2")]
     filter_n::<32>(g, cols, out);
     #[cfg(not(target_feature = "avx2"))]
@@ -597,6 +593,55 @@ pub fn filter_width(g: &Fingerprint, cols: Columns<'_>, out: &mut Vec<u32, Alloc
 mod head_byte_tests {
     use super::{Portable, fingerprint_impl, impl_head_byte};
     use crate::term::{AliasKind, Def, FnPtrHeader, IntTy, List, Mutbl, Rigid, Ty, TyKind, UintTy, ValTy};
+
+    #[test]
+    fn padded_stride_cannot_wrap() {
+        assert_eq!(super::stride_for(33), 64);
+        assert_eq!(super::stride_for(u32::MAX), 0);
+    }
+
+    #[test]
+    fn wildcard_replaces_stale_deep_bytes() {
+        let mut fp = [7; super::WIDTH];
+        super::write_deep_bytes(&mut fp, None);
+        assert_eq!(&fp[..16], &[7; 16]);
+        assert_eq!(&fp[16..], &[0; 4]);
+    }
+
+    #[test]
+    fn prematch_shared_tuple_dag_and_invalid_offsets() {
+        use crate::error::{Limit, Malformed, SolveError};
+        use crate::testing::tys::TestTys;
+        use crate::tys::Tys;
+
+        let mut arena = TestTys::new();
+        let mut g = arena.mk(TyKind::Bool).unwrap();
+        let mut nodes = [TyKind::Bool; 33];
+        let mut lists = [Ty(0); 65];
+        for i in 0..32u32 {
+            let pair = arena.mk_list(&[g, g]).unwrap();
+            g = arena.mk(TyKind::Tuple(pair)).unwrap();
+            lists[(2 * i) as usize] = Ty(i);
+            lists[(2 * i + 1) as usize] = Ty(i);
+            nodes[(i + 1) as usize] = TyKind::Tuple(List { start: 2 * i, len: 2 });
+        }
+        lists[64] = Ty(32);
+        let p = Portable { nodes: &nodes, lists: &lists };
+        let goal = arena.mk_list(&[g]).unwrap();
+        let args = List { start: 64, len: 1 };
+        let mut work = blaze_own::Vec::new_in(blaze_own::testing::heap().alloc());
+        assert_eq!(super::header_may_match(&arena, goal, p, args, &mut work), Ok(true));
+        let bad = List { start: u32::MAX, len: 1 };
+        assert!(matches!(
+            super::header_may_match(&arena, goal, p, bad, &mut work),
+            Err(SolveError::Malformed(Malformed::PortableIndex { .. }))
+        ));
+        let huge = List { start: 0, len: u32::MAX };
+        assert_eq!(
+            super::header_may_match(&arena, huge, p, huge, &mut work),
+            Err(SolveError::Limit(Limit::Walk))
+        );
+    }
 
     #[test]
     fn impl_head_byte_matches_fingerprint_impl() {

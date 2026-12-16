@@ -164,9 +164,10 @@ fn bodies(world: &World, f: &crate::testing::parse::FileA, table: Option<&Table>
         let answer = solver
             .evaluate_from(&mut tys, &mut src, TypingMode::Analysis, Goal { env, pred: c.pred, bound: c.bound }, &mut reads)
             .map_err(|s| format!("line {}: the solver stopped: {s:?}", g.line))?;
-        let projection_output = match c.pred {
-            Pred::Projection { term, .. } => Some(tys.kind(tys.shallow_resolve(term))),
-            _ => None,
+        let projection_output = if let Pred::Projection { term, .. } = c.pred {
+            Some(tys.kind(tys.shallow_resolve(term)))
+        } else {
+            None
         };
         let mut rs: Vec<Read> = reads.iter().copied().collect();
         rs.sort_unstable();
