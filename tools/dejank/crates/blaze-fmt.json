@@ -2,7 +2,7 @@
   "crate": "blaze-fmt",
   "status": "clean",
   "wave": 3,
-  "last_pr": 3941,
+  "last_pr": 3973,
   "fixed": [
     {
       "pr": 3881,
@@ -89,6 +89,18 @@
         "crates/blaze-fmt/src/visitor.rs",
         "crates/blaze-fmt/src/workspace.rs"
       ]
+    },
+    {
+      "pr": 3973,
+      "lane": "H105",
+      "severity": "P1",
+      "summary": "Snapshot planned minimal-config file identity before formatting so config emission cannot clobber newly created backups",
+      "mechanism": "Planned ConfigOutput::{Create, Replace} prior to formatting, pinning the original file handle and bytes (verifying Unix (dev, ino) + permissions + bytes, and omitting FILE_SHARE_DELETE on Windows before releasing the handle prior to rename) so newly created .bk backups cannot be overwritten.",
+      "files": [
+        "crates/blaze-fmt/src/cli.rs",
+        "crates/blaze-fmt/src/emitter.rs",
+        "crates/blaze-fmt/src/emitter/tests.rs"
+      ]
     }
   ],
   "open": [
@@ -109,6 +121,7 @@
   "conclusions": [
     "Workspace member discovery/dedup in command.rs is expected O(M) and order-preserving (#3881).",
     "Full-crate sweep across parse/ast/span/source-map and formatter/CLI/config/emitter/modules completed with zero remaining in-crate P0/P1 findings and Stage-0 compatibility verified statically (#3941).",
-    "JSON emitter escaping uses blaze_json directly; parse/lower/lowered.txt hashes crate sources and is tracked as P2 for regeneration on next test run (#3941)."
+    "JSON emitter escaping uses blaze_json directly; parse/lower/lowered.txt hashes crate sources and is tracked as P2 for regeneration on next test run (#3941).",
+    "Cross-crate seam with blaze-codemod verified: UTF-8 source-map boundaries, BOM/CRLF preservation, and atomic file/backup staging agree cleanly (#3973)."
   ]
 }

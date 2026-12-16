@@ -2,7 +2,7 @@
   "crate": "blaze-codemod",
   "status": "clean",
   "wave": 3,
-  "last_pr": 3941,
+  "last_pr": 3973,
   "fixed": [
     {
       "pr": 3881,
@@ -23,6 +23,16 @@
       "files": [
         "crates/blaze-codemod/src/lib.rs"
       ]
+    },
+    {
+      "pr": 3973,
+      "lane": "H105",
+      "severity": "P1",
+      "summary": "Close numeric/operator/raw-string token fusion, doc-comment match/migration loss, and BOM/CRLF import seam bugs",
+      "mechanism": "Guarded numeric literal, raw-string, and multi-char operator boundaries against fusion and partial `<-` matches; advanced past outer matches rejected for doc comments so independent nested matches still apply; preserved doc comments during allocator migration and preserved BOM and CRLF formatting on generated imports.",
+      "files": [
+        "crates/blaze-codemod/src/lib.rs"
+      ]
     }
   ],
   "open": [],
@@ -34,6 +44,7 @@
   "conclusions": [
     "Span edit application is single-pass O(L + K log K) with explicit overlap errors (#3881).",
     "Full line-by-line audit of lib.rs completed with zero remaining in-crate P0/P1 findings; preserves #![no_std], explicit allocators, and Stage-0 compatibility (#3941).",
-    "Semantic name resolution and type-driven allocator inference remain intentionally outside this lexical codemod engine (#3941)."
+    "Semantic name resolution and type-driven allocator inference remain intentionally outside this lexical codemod engine (#3941).",
+    "Cross-crate seam with blaze-fmt verified: token-boundary fusion guards, UTF-8 span slicing, doc-comment retention, and BOM/CRLF handling agree cleanly (#3973)."
   ]
 }

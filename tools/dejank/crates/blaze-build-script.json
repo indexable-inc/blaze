@@ -2,7 +2,7 @@
   "crate": "blaze-build-script",
   "status": "clean",
   "wave": 3,
-  "last_pr": 3941,
+  "last_pr": 3973,
   "fixed": [
     {
       "pr": 3881,
@@ -70,6 +70,19 @@
         "crates/blaze-build-script/src/tests.rs",
         "crates/blaze-build-script/src/toolchain.rs"
       ]
+    },
+    {
+      "pr": 3973,
+      "lane": "H105",
+      "severity": "P1",
+      "summary": "Harden git index/incremental status ancestor & case-alias checks and align output name path rules under bzbsout9",
+      "mechanism": "Rejected tracked leaves with descendants in git index parsing, detected gitlink type replacements, widened child-only journal regions to tracked leaf ancestors, and added WholeWhy::PathAlias fallback on case-alias or non-ASCII incremental status ambiguity; rejected backslashes, drive-qualified components, and CR/LF in output names across producers and decoding and bumped LAYOUT to bzbsout9.",
+      "files": [
+        "crates/blaze-build-script/src/git_objects.rs",
+        "crates/blaze-build-script/src/git_tests.rs",
+        "crates/blaze-build-script/src/outputs.rs",
+        "crates/blaze-build-script/src/tests.rs"
+      ]
     }
   ],
   "open": [
@@ -91,6 +104,7 @@
   "conclusions": [
     "Hardcoded 32-slot C compile cache was replaced with content-keyed dependency branches (#3881).",
     "Full 48-file sweep completed with zero remaining in-crate P0/P1 findings; preserves #![no_std], both default and runner feature sets, and Stage-0 compatibility (#3941).",
-    "Native FileArea content rehashing, native directory listing subtrees, direct directory runner workspace read tracking, and CMode::Built base-key wiring live in crates/blaze-proc-macro (native_c.rs, native_script.rs, script.rs, native_unit.rs), outside blaze-build-script (#3941)."
+    "Native FileArea content rehashing, native directory listing subtrees, direct directory runner workspace read tracking, and CMode::Built base-key wiring live in crates/blaze-proc-macro (native_c.rs, native_script.rs, script.rs, native_unit.rs), outside blaze-build-script (#3941).",
+    "Cross-crate seam with blaze-pack verified: git object identity, symlink/gitlink tree invariants, framed cache-key inputs, source pins, native depfiles, and bzbsout9 output path rules align cleanly (#3973)."
   ]
 }
