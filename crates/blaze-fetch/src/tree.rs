@@ -14,12 +14,12 @@
 //! another file or a symlink. [`parse`] refuses all of it as [`listing`] does. A change to any
 //! of this is `blaze tree 4`.
 
-use alloc::{borrow::ToOwned, string::String, vec::Vec};
+use alloc::{string::String, vec::Vec};
 use core::fmt;
 
-use blaze_own::Alloc;
+use blaze_own::{AllocFailure, Erased};
 pub use blaze_pack::tree::Kind;
-use blaze_pack::tree::{self, TreeEntry, TreeProblem};
+use blaze_pack::tree::{self, ParseProblem, TreeEntry, TreeProblem};
 
 use crate::digest::Blake3;
 
@@ -63,7 +63,7 @@ pub enum TreeRefused {
         error: blaze_hex::DecodeError,
     },
     NoHeader,
-    Alloc(blaze_own::AllocFailure),
+    Alloc(AllocFailure),
 }
 
 impl fmt::Display for TreeRefused {
@@ -79,132 +79,109 @@ impl fmt::Display for TreeRefused {
             TreeRefused::Under { path, under } => {
                 write!(f, "the tree's {under:?} is under {path:?}, which is a file")
             }
-            TreeRefused::Line { line, why } => write!(f, "line {line} of the tree's listing {why}"),
+            TreeRefused::Line { line, why } => {
+                fmt::Display::fmt(&ParseProblem::Line { line: *line, why: *why }, f)
+            }
             TreeRefused::Blake3 { line, error } => {
-                write!(f, "line {line} of the tree's listing has no lower-case BLAKE3 of 64 digits: {error}")
+                fmt::Display::fmt(&ParseProblem::Blake3 { line: *line, error: *error }, f)
             }
+            TreeRefused::NoHeader => fmt::Display::fmt(&ParseProblem::NoHeader, f),
             TreeRefused::Alloc(failure) => fmt::Display::fmt(failure, f),
-            TreeRefused::NoHeader => {
-                write!(f, "the listing does not start `{}`", tree::HEADER.trim_end())
-            }
         }
     }
 }
 
 impl core::error::Error for TreeRefused {}
 
-// A 96-byte diagnostic prefix can end in the middle of a UTF-8 character.
-fn cut_to_string(cut: blaze_pack::Cut) -> String {
-    let mut path = String::with_capacity(cut.bytes().len());
+fn reserve_failure<T>(what: &'static str, len: usize) -> AllocFailure {
+    match core::alloc::Layout::array::<T>(len) {
+        Ok(layout) => AllocFailure::Refused { what, layout },
+        Err(_) => AllocFailure::CapacityOverflow { what, len: 0, additional: len },
+    }
+}
+
+fn tree_buffer<T>(what: &'static str, len: usize) -> Result<Vec<T>, TreeRefused> {
+    let mut buffer = Vec::new();
+    buffer.try_reserve_exact(len).map_err(|_| TreeRefused::Alloc(reserve_failure::<T>(what, len)))?;
+    Ok(buffer)
+}
+
+fn path_buffer(len: usize) -> Result<String, AllocFailure> {
+    let mut path = String::new();
+    path.try_reserve_exact(len).map_err(|_| reserve_failure::<u8>("tree path", len))?;
+    Ok(path)
+}
+
+fn cut_to_string(cut: blaze_pack::Cut) -> Result<String, AllocFailure> {
+    // A Cut holds at most 96 bytes, each at worst replaced by one three-byte U+FFFD.
+    let mut path = path_buffer(cut.bytes().len() * 3)?;
     for chunk in cut.as_str_lossy_chunks() {
         path.push_str(chunk.valid());
         if !chunk.invalid().is_empty() {
             path.push('\u{fffd}');
         }
     }
-    path
+    Ok(path)
 }
 
 impl From<TreeProblem> for TreeRefused {
     fn from(problem: TreeProblem) -> Self {
         match problem {
-            TreeProblem::Path { path, why } => Self::Path { path: cut_to_string(path), why },
-            TreeProblem::Twice { path } => Self::Twice { path: cut_to_string(path) },
-            TreeProblem::Under { path, under } => Self::Under {
-                path: cut_to_string(path),
-                under: cut_to_string(under),
-            },
-            TreeProblem::Alloc(failure) => Self::Alloc(failure),
+            TreeProblem::Path { path, why } => cut_to_string(path).map(|path| Self::Path { path, why }),
+            TreeProblem::Twice { path } => cut_to_string(path).map(|path| Self::Twice { path }),
+            TreeProblem::Under { path, under } => cut_to_string(path).and_then(|path| {
+                cut_to_string(under).map(|under| Self::Under { path, under })
+            }),
+            TreeProblem::Alloc(failure) => Err(failure),
         }
+        .unwrap_or_else(Self::Alloc)
     }
 }
 
-fn with_tree_entries<R>(
-    entries: &[Entry],
-    run: impl FnOnce(&mut [TreeEntry<'_>], Alloc<'_>) -> Result<R, TreeProblem>,
-) -> Result<R, TreeRefused> {
-    let mut borrowed: Vec<TreeEntry<'_>> = entries
-        .iter()
-        .map(|entry| TreeEntry {
-            path: &entry.path,
-            kind: entry.kind,
-            blake3: entry.blake3,
-            len: entry.len,
-        })
-        .collect();
-    // Give pack the same global allocator as the entry buffer, including in no_std builds.
-    let erased = blaze_own::Erased::new(*borrowed.allocator());
-    run(borrowed.as_mut_slice(), erased.handle()).map_err(TreeRefused::from)
+impl From<ParseProblem> for TreeRefused {
+    fn from(problem: ParseProblem) -> Self {
+        match problem {
+            ParseProblem::NoHeader => Self::NoHeader,
+            ParseProblem::Line { line, why } => Self::Line { line, why },
+            ParseProblem::Blake3 { line, error } => Self::Blake3 { line, error },
+            ParseProblem::Tree(problem) => Self::from(problem),
+        }
+    }
 }
 
 /// The listing of `entries`, sorted in place by path first.
 pub fn listing(entries: &mut [Entry]) -> Result<Vec<u8>, TreeRefused> {
     entries.sort_unstable_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
-    with_tree_entries(entries, |borrowed, alloc| {
-        let out = tree::listing_in(borrowed, alloc)?;
-        let len = out.len();
-        let mut bytes = Vec::new();
-        bytes.try_reserve_exact(len).map_err(|_| match core::alloc::Layout::array::<u8>(len) {
-            Ok(layout) => TreeProblem::Alloc(blaze_own::AllocFailure::Refused {
-                what: "tree listing",
-                layout,
-            }),
-            Err(_) => TreeProblem::Alloc(blaze_own::AllocFailure::CapacityOverflow {
-                what: "tree listing",
-                len: 0,
-                additional: len,
-            }),
-        })?;
-        bytes.extend_from_slice(out.as_slice());
-        Ok(bytes)
-    })
+    let mut borrowed = tree_buffer("tree entries", entries.len())?;
+    for entry in entries.iter() {
+        borrowed.push(TreeEntry {
+            path: &entry.path,
+            kind: entry.kind,
+            blake3: entry.blake3,
+            len: entry.len,
+        });
+    }
+    // Give pack the same global allocator as the entry buffer, including in no_std builds.
+    let erased = Erased::new(*borrowed.allocator());
+    let out = tree::listing_in(&mut borrowed, erased.handle())?;
+    let mut bytes = tree_buffer("tree listing", out.len())?;
+    bytes.extend_from_slice(out.as_slice());
+    Ok(bytes)
 }
 
 /// The entries of a listing [`listing`] wrote, in its order; anything else is refused.
 pub fn parse(bytes: &[u8]) -> Result<Vec<Entry>, TreeRefused> {
-    let text = core::str::from_utf8(bytes)
-        .map_err(|_| TreeRefused::Line { line: 0, why: "is not UTF-8" })?;
-    let body = text.strip_prefix(tree::HEADER).ok_or(TreeRefused::NoHeader)?;
-    let mut entries: Vec<Entry> = Vec::new(); // alloc: once a tree read
-    for (at, line) in body.split_terminator('\n').enumerate() {
-        let line_no = at + 2;
-        let refused = |why| TreeRefused::Line { line: line_no, why };
-        let mut parts = line.splitn(3, ' ');
-        let kind = parts
-            .next()
-            .and_then(Kind::named)
-            .ok_or(refused("has no kind of file, exec, link or submodule"))?;
-        let hex = parts.next().ok_or(refused("has no BLAKE3"))?;
-        let blake3 = blaze_hex::decode_lower_array::<32>(hex.as_bytes())
-            .map_err(|error| TreeRefused::Blake3 { line: line_no, error })?;
-        let rest = parts.next().ok_or(refused("has no length"))?;
-        let (len, path) = rest.split_once(' ').ok_or(refused("has no path"))?;
-        if len.is_empty()
-            || !len.bytes().all(|it| it.is_ascii_digit())
-            || (len.len() > 1 && len.starts_with('0'))
-        {
-            return Err(refused("has no length in decimal digits with no leading zero"));
-        }
-        let len: u64 = len.parse().map_err(|_| refused("has a length past 64 bits"))?;
-        if kind == Kind::Submodule && len != 20 {
-            return Err(refused("is a submodule whose length is not 20 bytes"));
-        }
-        if tree::bad_path(path).is_some() {
-            return Err(refused("has a path a tree can't have"));
-        }
-        if entries.last().is_some_and(|it| it.path.as_bytes() >= path.as_bytes()) {
-            return Err(refused("is not after the line before it"));
-        }
-        entries.push(Entry { path: path.to_owned(), kind, blake3: Blake3(blake3), len }); // alloc: once an entry
+    let mut entries = tree_buffer::<Entry>("tree entries", 0)?;
+    // Give pack the same global allocator as the entry buffer, including in no_std builds.
+    let erased = Erased::new(*entries.allocator());
+    let parsed = tree::parse_in(bytes, erased.handle())?;
+    entries
+        .try_reserve_exact(parsed.len())
+        .map_err(|_| TreeRefused::Alloc(reserve_failure::<Entry>("tree entries", parsed.len())))?;
+    for entry in parsed.iter() {
+        let mut path = path_buffer(entry.path.len()).map_err(TreeRefused::Alloc)?;
+        path.push_str(entry.path);
+        entries.push(Entry { path, kind: entry.kind, blake3: entry.blake3, len: entry.len });
     }
-    if !text.ends_with('\n') {
-        return Err(TreeRefused::Line {
-            line: body.lines().count() + 1,
-            why: "does not end in a newline",
-        });
-    }
-    // The rules a listing is written under, over what was read: a listing that is not one
-    // [`listing`] could write is never written out (a file under a symlink).
-    with_tree_entries(&entries, |borrowed, alloc| tree::check_in(borrowed, alloc))?;
     Ok(entries)
 }
