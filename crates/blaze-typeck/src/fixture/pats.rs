@@ -64,6 +64,11 @@ impl Bb {
     /// `segments[0]::segments[1]..(elems..)`: a tuple struct or tuple variant by its path, no
     /// `..`.
     pub fn variant_pat(&mut self, segments: &[&str], elems: &[PatId]) -> PatId {
+        self.variant_pat_rest(segments, elems, None)
+    }
+
+    /// As in ZIR, `rest` is the insertion point of `..` among the explicit patterns.
+    pub(crate) fn variant_pat_rest(&mut self, segments: &[&str], elems: &[PatId], rest: Option<u32>) -> PatId {
         let start = self.segments.len() as u32;
         for s in segments {
             self.segments.push(Segment { name: Name::of(s), generic_args: List::EMPTY, has_args: false });
@@ -71,7 +76,7 @@ impl Bb {
         let path = PathIdx(self.paths.len() as u32);
         self.paths.push(BodyPath { scope: ScopeId(0), segments: List { start, len: segments.len() as u32 }, lang: None, anchor: None, inferred_enum: false });
         let elems = self.pat_list(elems);
-        self.push_pat(Pat::TupleStruct { path, elems, rest: None })
+        self.push_pat(Pat::TupleStruct { path, elems, rest })
     }
 
     /// Leading-dot inferred enum unit variant pattern `.Variant`.

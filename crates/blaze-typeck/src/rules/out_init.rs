@@ -494,8 +494,8 @@ pub fn check_out_ref_flow<'a>(
                                 error,
                             })?;
                         *slot = next;
-                        if !was_init && let Some(pw) = piecewise_counts.get_mut(ix) {
-                            *pw = Some(field_count);
+                        if !was_init {
+                            piecewise_counts[ix] = Some(field_count);
                         }
                         frames.push(FlowFrame::RunBlock { block, pc: pc + 1 });
                     }
@@ -691,9 +691,7 @@ pub fn check_out_ref_flow<'a>(
                         let target_idx = scope_stack
                             .len()
                             .checked_sub(1usize.saturating_add(depth as usize));
-                        if let Some(idx) = target_idx
-                            && let Some(sf) = scope_stack.get_mut(idx)
-                        {
+                        if let Some(sf) = target_idx.and_then(|idx| scope_stack.get_mut(idx)) {
                             if let Some(bs) = sf.break_states_start {
                                 for ix in 0..param_count {
                                     let (Some(slot), Some(&cur), Some(param_info)) = (
@@ -727,10 +725,7 @@ pub fn check_out_ref_flow<'a>(
                         let target_idx = scope_stack
                             .len()
                             .checked_sub(1usize.saturating_add(depth as usize));
-                        if let Some(idx) = target_idx
-                            && let Some(sf) = scope_stack.get(idx)
-                            && sf.is_loop
-                        {
+                        if let Some(sf) = target_idx.and_then(|idx| scope_stack.get(idx)).filter(|sf| sf.is_loop) {
                             for ix in 0..param_count {
                                 let (Some(&entry_s), Some(&cur_s), Some(param_info)) = (
                                     saved_states.get(sf.entry_states_start + ix),
@@ -962,10 +957,12 @@ fn out_ref_error_rule(error: OutRefError) -> (&'static str, &'static str) {
 }
 
 fn strip_parens(body: &crate::body::BodyView<'_>, mut expr: ExprId) -> ExprId {
-    for _ in 0..64 {
-        match body.exprs.get(expr.ix()) {
-            Some(&Expr::Paren(inner)) => expr = inner,
-            _ => break,
+    // Valid parenthesis chains are strictly shorter than the expression table.
+    for _ in 0..body.exprs.len() {
+        if let Some(&Expr::Paren(inner)) = body.exprs.get(expr.ix()) {
+            expr = inner;
+        } else {
+            break;
         }
     }
     expr
@@ -1019,7 +1016,7 @@ fn index_out_param(
 /// struct/tuple/record `&out` parameter, returning `(param, field_idx, total_field_count)`.
 fn field_of_out_param(
     body: &crate::body::BodyView<'_>,
-    resolved_fields: &[(ExprId, u32, u32)],
+    resolved_fields: &blaze_hash::HashMap<ExprId, u32, Alloc<'_>>,
     map: &blaze_hash::HashMap<PatId, OutParamId, Alloc<'_>>,
     field_counts: &[Option<u8>],
     expr: ExprId,
@@ -1034,10 +1031,7 @@ fn field_of_out_param(
         .or_else(|| deref_out_param(body, map, base))?;
     let param_ix = usize::try_from(param.0).ok()?;
     let field_count = field_counts.get(param_ix).copied().flatten()?;
-    let idx = resolved_fields
-        .iter()
-        .find_map(|&(fe, _, fi)| (fe == e).then_some(fi))
-        .or(fallback_idx)?;
+    let idx = resolved_fields.get(&e).copied().or(fallback_idx)?;
     let field = u8::try_from(idx).ok()?;
     if field < field_count {
         Some((param, field, field_count))
@@ -1061,7 +1055,7 @@ fn collect_out_params_in_subtree(
     root: ExprId,
     out: &mut Vec<OutParamId, Alloc<'_>>,
     alloc: Alloc<'_>,
-) {
+) -> Result<(), CheckError> {
     let mut stack: Vec<ExprId, Alloc<'_>> = Vec::with_capacity_in(16, alloc);
     stack.push(root);
     let mut captured: blaze_hash::HashSet<OutParamId, Alloc<'_>> = blaze_hash::HashSet::new_in(alloc);
@@ -1069,114 +1063,18 @@ fn collect_out_params_in_subtree(
     while let Some(e) = stack.pop() {
         steps += 1;
         if steps > MAX_FLOW_STEPS {
-            break;
+            return Err(CheckError::Limit(Limit::Steps));
         }
-        let Some(&node) = body.exprs.get(e.ix()) else { continue };
-        match node {
-            Expr::Local(pat) => {
-                if let Some(param) = lookup_out_param(pat_map, pat).filter(|p| captured.insert(*p)) {
-                    out.push(param);
-                }
+        let node = body.expr(e)?;
+        if let Expr::Local(pat) = node {
+            if let Some(param) = lookup_out_param(pat_map, pat).filter(|p| captured.insert(*p)) {
+                out.push(param);
             }
-            Expr::Paren(x)
-            | Expr::Unary { operand: x, .. }
-            | Expr::Ref { operand: x, .. }
-            | Expr::RawRef { operand: x, .. }
-            | Expr::OutRef { operand: x }
-            | Expr::Cast { operand: x, .. }
-            | Expr::Field { base: x, .. }
-            | Expr::TupleField { base: x, .. }
-            | Expr::Loop { body: x }
-            | Expr::Repeat { elem: x, .. }
-            | Expr::Let { init: x, .. }
-            | Expr::Await(x)
-            | Expr::Do(x)
-            | Expr::Defer(x)
-            | Expr::Become { value: x }
-            | Expr::Closure { body: x, .. }
-            | Expr::AsyncBlock { body: x, .. } => stack.push(x),
-            Expr::Return { value: Some(x) } | Expr::Break { value: Some(x), .. } => stack.push(x),
-            Expr::Binary { lhs, rhs, .. }
-            | Expr::Assign { lhs, rhs }
-            | Expr::AssignOp { lhs, rhs, .. } => {
-                stack.push(rhs);
-                stack.push(lhs);
-            }
-            Expr::Index { base, index } => {
-                stack.push(index);
-                stack.push(base);
-            }
-            Expr::If { cond, then, else_ } => {
-                if let Some(el) = else_ {
-                    stack.push(el);
-                }
-                stack.push(then);
-                stack.push(cond);
-            }
-            Expr::Block { stmts, tail, .. } | Expr::ConstBlock { stmts, tail, .. } => {
-                if let Some(t) = tail {
-                    stack.push(t);
-                }
-                if let Ok(slist) = body.stmt_list(stmts) {
-                    for &sid in slist {
-                        if let Ok(st) = body.stmt(sid) {
-                            match st {
-                                Stmt::Let { init, else_, .. } => {
-                                    if let Some(i) = init {
-                                        stack.push(i);
-                                    }
-                                    if let Some(el) = else_ {
-                                        stack.push(el);
-                                    }
-                                }
-                                Stmt::Expr { expr: se, .. } => stack.push(se),
-                                Stmt::Item => {}
-                            }
-                        }
-                    }
-                }
-            }
-            Expr::Match { scrutinee, arms } => {
-                stack.push(scrutinee);
-                if let Ok(alist) = body.arm_list(arms) {
-                    for a in alist {
-                        if let Some(g) = a.guard {
-                            stack.push(g);
-                        }
-                        stack.push(a.body);
-                    }
-                }
-            }
-            Expr::Call { callee, args } => {
-                stack.push(callee);
-                if let Ok(alist) = body.expr_list(args) {
-                    stack.extend_from_slice(alist);
-                }
-            }
-            Expr::MethodCall { receiver, args, .. } => {
-                stack.push(receiver);
-                if let Ok(alist) = body.expr_list(args) {
-                    stack.extend_from_slice(alist);
-                }
-            }
-            Expr::Tuple { elems } | Expr::Array { elems } | Expr::FormatArgs { args: elems, .. } => {
-                if let Ok(elist) = body.expr_list(elems) {
-                    stack.extend_from_slice(elist);
-                }
-            }
-            Expr::Struct { fields, base, .. } | Expr::Record { fields, base } => {
-                if let Some(b) = base.expr() {
-                    stack.push(b);
-                }
-                if let Ok(flist) = body.field_init_list(fields) {
-                    for fi in flist {
-                        stack.push(fi.expr);
-                    }
-                }
-            }
-            _ => {}
+        } else {
+            body.children(node, &mut stack)?;
         }
     }
+    Ok(())
 }
 
 impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
@@ -1229,6 +1127,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
         if params.is_empty() {
             return Ok(());
+        }
+
+        // Preserve the first resolution for each field expression without rescanning
+        // every field of the body for each access or forwarded argument.
+        let mut resolved_fields = blaze_hash::HashMap::new_in(self.alloc);
+        for &(expr, _, index) in self.fields.iter() {
+            resolved_fields.entry(expr).or_insert(index);
         }
 
         let mut block_ops: Vec<Vec<OutFlowOp, Alloc<'a>>, Alloc<'a>> = Vec::new_in(self.alloc);
@@ -1423,7 +1328,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 tasks.push(LowerTask::Expr { block, expr: rhs });
                             } else if let Some((param, field, field_count)) = field_of_out_param(
                                 &self.body,
-                                self.fields.as_slice(),
+                                &resolved_fields,
                                 &pat_map,
                                 param_field_counts.as_slice(),
                                 lhs,
@@ -1455,7 +1360,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 tasks.push(LowerTask::Op { block, op: OutFlowOp::Read { expr: lhs, param } });
                             } else if let Some((param, field, _)) = field_of_out_param(
                                 &self.body,
-                                self.fields.as_slice(),
+                                &resolved_fields,
                                 &pat_map,
                                 param_field_counts.as_slice(),
                                 lhs,
@@ -1482,7 +1387,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         Expr::Ref { operand, .. } | Expr::RawRef { operand, .. } => {
                             if let Some((param, field, _)) = field_of_out_param(
                                 &self.body,
-                                self.fields.as_slice(),
+                                &resolved_fields,
                                 &pat_map,
                                 param_field_counts.as_slice(),
                                 operand,
@@ -1507,7 +1412,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             // and MUST require `dst` to already be initialized (`EscapesUninit`).
                             if let Some((param, _, _)) = field_of_out_param(
                                 &self.body,
-                                self.fields.as_slice(),
+                                &resolved_fields,
                                 &pat_map,
                                 param_field_counts.as_slice(),
                                 operand,
@@ -1529,7 +1434,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         Expr::Field { base, .. } | Expr::TupleField { base, .. } => {
                             if let Some((param, field, _)) = field_of_out_param(
                                 &self.body,
-                                self.fields.as_slice(),
+                                &resolved_fields,
                                 &pat_map,
                                 param_field_counts.as_slice(),
                                 expr,
@@ -1573,15 +1478,18 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                         .map(|t| self.ty.shallow_resolve(t));
                                     let is_out_ty =
                                         a_ty.is_some_and(|t| matches!(self.view(t), TyView::OutRef(_)));
-                                    if let Some(&Expr::OutRef { operand }) = self.body.exprs.get(stripped.ix())
-                                        && let Some((param, field, field_count)) = field_of_out_param(
+                                    let forwarded_field = if let Expr::OutRef { operand } = self.body.expr(stripped)? {
+                                        field_of_out_param(
                                             &self.body,
-                                            self.fields.as_slice(),
+                                            &resolved_fields,
                                             &pat_map,
                                             param_field_counts.as_slice(),
                                             operand,
                                         )
-                                    {
+                                    } else {
+                                        None
+                                    };
+                                    if let Some((param, field, field_count)) = forwarded_field {
                                         if is_out_ty {
                                             tasks.push(LowerTask::Op {
                                                 block,
@@ -1632,7 +1540,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                                 || direct_out_param(&self.body, &pat_map, operand).is_some()
                                                 || field_of_out_param(
                                                     &self.body,
-                                                    self.fields.as_slice(),
+                                                    &resolved_fields,
                                                     &pat_map,
                                                     param_field_counts.as_slice(),
                                                     operand,
@@ -1659,15 +1567,18 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                         .map(|t| self.ty.shallow_resolve(t));
                                     let is_out_ty =
                                         a_ty.is_some_and(|t| matches!(self.view(t), TyView::OutRef(_)));
-                                    if let Some(&Expr::OutRef { operand }) = self.body.exprs.get(stripped.ix())
-                                        && let Some((param, field, field_count)) = field_of_out_param(
+                                    let forwarded_field = if let Expr::OutRef { operand } = self.body.expr(stripped)? {
+                                        field_of_out_param(
                                             &self.body,
-                                            self.fields.as_slice(),
+                                            &resolved_fields,
                                             &pat_map,
                                             param_field_counts.as_slice(),
                                             operand,
                                         )
-                                    {
+                                    } else {
+                                        None
+                                    };
+                                    if let Some((param, field, field_count)) = forwarded_field {
                                         if is_out_ty {
                                             tasks.push(LowerTask::Op {
                                                 block,
@@ -1718,7 +1629,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                                 || direct_out_param(&self.body, &pat_map, operand).is_some()
                                                 || field_of_out_param(
                                                     &self.body,
-                                                    self.fields.as_slice(),
+                                                    &resolved_fields,
                                                     &pat_map,
                                                     param_field_counts.as_slice(),
                                                     operand,
@@ -1824,7 +1735,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 inner_body,
                                 &mut captured,
                                 self.alloc,
-                            );
+                            )?;
                             for &param in captured.iter().rev() {
                                 tasks.push(LowerTask::Op {
                                     block,
@@ -1905,6 +1816,37 @@ mod tests {
         UnwindSitePlan, check_out_ref_flow,
     };
     use crate::ids::{ExprId, Name};
+
+    #[test]
+    fn out_param_walk_distinguishes_a_deep_place_from_an_incomplete_capture_search() {
+        use crate::body::Expr;
+        use crate::fixture::Bb;
+        use crate::ids::ItemKey;
+        use crate::{CheckError, Limit};
+
+        let alloc = heap().alloc();
+        let mut b = Bb::new();
+        let dst = b.param("dst");
+        let mut map = blaze_hash::HashMap::new_in(alloc);
+        map.insert(dst, OutParamId(0));
+        let mut captured = blaze_own::Vec::new_in(alloc);
+        let mut e = b.local(dst);
+        for _ in 0..65 {
+            e = b.e(Expr::Paren(e));
+        }
+        let view = b.view(ItemKey(42), e);
+        assert_eq!(super::direct_out_param(&view, &map, e), Some(OutParamId(0)));
+        super::collect_out_params_in_subtree(&view, &map, e, &mut captured, alloc).unwrap();
+        assert_eq!(captured.as_slice(), &[OutParamId(0)]);
+        captured.clear();
+        let cycle = ExprId(0);
+        let exprs = [Expr::Paren(cycle)];
+        let cyclic = crate::BodyView { exprs: &exprs, root: cycle, ..view };
+        assert_eq!(
+            super::collect_out_params_in_subtree(&cyclic, &map, cycle, &mut captured, alloc),
+            Err(CheckError::Limit(Limit::Steps))
+        );
+    }
 
     #[test]
     fn straight_line_single_init_read_and_escape_succeeds() {

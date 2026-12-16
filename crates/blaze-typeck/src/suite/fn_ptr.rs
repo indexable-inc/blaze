@@ -203,6 +203,24 @@ fn a_closure_that_captures_nothing_is_a_fn_pointer() {
     assert_eq!(d, std::vec![DiagCode::Mismatch]);
 }
 
+#[test]
+fn an_empty_async_closure_cannot_reify_even_with_an_inferred_return_type() {
+    let (fx, main) = world();
+    let mut b = Bb::new();
+    let _p = b.param("p");
+    let body = b.block(&[], None);
+    let cl = b.async_closure(&[], body);
+    let output = b.ty(PNode::Infer);
+    let list = b.t.intern_list(&[output]).expect("intern");
+    let ptr = b.ty(PNode::FnPtr(list, FnPtrHeader::RUST));
+    let f = b.bind("f");
+    let stmt = b.let_(f, Some(ptr), cl);
+    let root = b.block(&[stmt], None);
+    let c = check_body(&fx, &b, main, root, Plant::None, InferPlant::None);
+    assert!(c.diags.iter().any(|d| d.code == DiagCode::Mismatch), "{:?}", c.diags);
+    assert_eq!(adjusts(&fx, &c, cl), "");
+}
+
 /// Calling an `unsafe extern "C" fn(i32, ...) -> i32` fn pointer accepts promoted extra
 /// arguments (`i32`) and reports `DiagCode::VariadicArg` (E0617) on unpromoted ones (`u8`).
 #[test]

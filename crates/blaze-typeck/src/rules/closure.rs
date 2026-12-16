@@ -995,20 +995,26 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         Ok(order)
     }
 
+    /// Allocate the body-sized pattern table only once, even when every
+    /// expression of an array reifies a different closure to a fn pointer.
+    fn take_capture_bound(&mut self) -> PatEpochSet<'a> {
+        self.capture_bound.take().unwrap_or_else(|| PatEpochSet::new_in(self.body.pats.len(), self.alloc))
+    }
+
     /// Constructing a nested closure uses its environment. Its body runs later.
     pub(crate) fn analyze_closures(&mut self) -> Result<(), Stop> {
         if self.closures.is_empty() && self.futures.is_empty() {
             return Ok(());
         }
         let order = self.capture_order()?;
-        let mut indexed_using = false;
         let mut places = Vec::new_in(self.alloc);
         let mut pats = Vec::new_in(self.alloc);
-        let mut bound = PatEpochSet::new_in(self.body.pats.len(), self.alloc);
+        let mut bound = self.take_capture_bound();
         let mut exprs: Vec<(ExprId, u8), Alloc<'a>> = Vec::new_in(self.alloc);
         let mut children: blaze_hash::HashMap<ExprId, InnerCaptures, Alloc<'a>> = blaze_hash::HashMap::new_in(self.alloc);
         let mut inherited = Vec::new_in(self.alloc);
         let mut fields = Vec::new_in(self.alloc);
+        // Also sorts call_using_args for capture_using_args_at_call below.
         let mut places_cx = self.capture_places_new()?;
         for owner in order {
             let node = self.body.expr(owner)?;
@@ -1025,10 +1031,6 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             // Only a gap needs the whole-binding walk to resolve their modes independently.
             let result = self.capture_places(&mut places_cx, owner, async_fn_root)?;
             let need_using = result.is_err() && !self.call_using_args.is_empty();
-            if need_using && !indexed_using {
-                self.call_using_args.sort_unstable_by_key(|&(call, ordinal, ..)| (call, ordinal));
-                indexed_using = true;
-            }
             bound.clear();
             if let Some(params) = params {
                 pats.clear();
@@ -1317,15 +1319,17 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// types": "Non capturing closures to `fn` pointers"): its body names no local of an
     /// enclosing body. The rows the walk finds are dropped: `analyze_closures` records them.
     pub(crate) fn captures_nothing(&mut self, closure: ExprId) -> Result<bool, Stop> {
-        let mut bound = PatEpochSet::new_in(self.body.pats.len(), self.alloc);
+        let mut bound = self.take_capture_bound();
         let mut exprs: Vec<(ExprId, u8), Alloc<'a>> = Vec::new_in(self.alloc);
         let mut pats: Vec<PatId, Alloc<'a>> = Vec::new_in(self.alloc);
         let before = self.captures.len();
         let uses_before = self.capture_uses.len();
-        self.walk_captures(closure, &mut bound, &mut exprs, &mut pats)?;
+        let result = self.walk_captures(closure, &mut bound, &mut exprs, &mut pats);
+        self.capture_bound = Some(bound);
         let none = self.captures.len() == before;
         self.captures.truncate(before);
         self.capture_uses.truncate(uses_before);
+        result?;
         // This answer is provisional for hidden operands. Only lexical resolution can
         // distinguish an outer provider from a local one or a canonical default.
         Ok(none)
@@ -1653,6 +1657,32 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn capture_probes_reuse_storage_but_clear_outer_bindings() {
+    use crate::fixture::{Bb, Fx};
+    use crate::infer::InferCtx;
+    use crate::machine::Plant;
+    use crate::world::Reads;
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut b = Bb::new();
+    let x = b.bind("x");
+    let local = b.local(x);
+    let borrow = b.borrow(Mutbl::Not, local);
+    let inner = b.closure(&[], borrow);
+    let outer = b.closure(&[x], inner);
+    let fx = Fx::new();
+    let mut cx = InferCtx::new_in(alloc);
+    let reads = Reads::new_in(&fx, alloc);
+    let mut m = Machine::new_in(b.view(ItemKey(42), outer), reads, &mut cx, Plant::None, alloc).expect("checker");
+    assert!(m.captures_nothing(outer).expect("outer binds x"));
+    let first_epoch = m.capture_bound.as_ref().expect("scratch").epoch;
+    assert!(!m.captures_nothing(inner).expect("inner captures x"));
+    assert_eq!(m.capture_bound.as_ref().expect("scratch").epoch, first_epoch + 1);
+    assert!(m.captures.is_empty() && m.capture_uses.is_empty());
 }
 
 #[cfg(test)]

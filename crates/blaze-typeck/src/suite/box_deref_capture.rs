@@ -76,6 +76,19 @@ fn box_world() -> BoxWorld {
     let dropped_ty = fx.adt(dropped, &[]);
     fx.imp("impl Drop for Dropped", 0, dropped_ty, Some((drop, &[])), &[], clauses(&[]));
 
+    let drop_with = fx.tr("DropWith", 2, clauses(&[]), &[]);
+    fx.lang(LangItem::DropWith, drop_with);
+    fx.imp("impl DropWith<()> for Started", 0, started_ty, Some((drop_with, &[unit])), &[], clauses(&[]));
+
+    let wrapper = fx.strukt("Wrapper", 0, &[]);
+    let wrapper_ty = fx.adt(wrapper, &[]);
+    fx.imp("impl Deref for Wrapper", 0, wrapper_ty, Some((deref, &[])), &[("Target", cmd_ty)], clauses(&[]));
+    fx.imp("impl DerefMut for Wrapper", 0, wrapper_ty, Some((deref_mut, &[])), &[], clauses(&[]));
+    let owned_impl = fx.imp("impl Owned", 0, owned_ty, None, &[], clauses(&[]));
+    let receiver = fx.r(Mutbl::Mut, owned_ty);
+    fx.impl_fn(owned_impl, "change", true, &[receiver], unit);
+    fx.func("custom_deref", 0, &[wrapper_ty], unit, clauses(&[]));
+
     let read_field = fx.func("read_field", 0, &[started_ty], unit, clauses(&[]));
     let mut_field = fx.func("mut_field", 0, &[started_ty], unit, clauses(&[]));
     let root_box = fx.func("root_box", 0, &[box_cmd], unit, clauses(&[]));
@@ -85,6 +98,109 @@ fn box_world() -> BoxWorld {
     let move_drop_struct = fx.func("move_drop_struct", 0, &[dropped_ty], unit, clauses(&[]));
     fx.finish();
     BoxWorld { fx, read_field, mut_field, root_box, move_box, move_non_copy_field, nested_box, move_drop_struct }
+}
+
+#[test]
+fn raw_pointer_write_reads_the_index_source_and_union_fields_share_one_capture() {
+    let mut fx = Fx::new();
+    let sized = fx.tr("Sized", 1, clauses(&[]), &[]);
+    fx.lang(LangItem::Sized, sized);
+    let copy = fx.tr("Copy", 1, clauses(&[]), &[]);
+    fx.lang(LangItem::Copy, copy);
+    let index = fx.tr("Index", 2, clauses(&[]), &["Output"]);
+    fx.lang(LangItem::Index, index);
+    let (p0, p1) = (fx.param(0), fx.param(1));
+    let index_bound = fx.bound(index, &[p0, p1]);
+    let index_mut = fx.tr("IndexMut", 2, clauses(&[index_bound]), &[]);
+    fx.lang(LangItem::IndexMut, index_mut);
+    let (byte, size, unit) = (fx.u8(), fx.usize(), fx.unit());
+    fx.imp("impl Copy for u8", 0, byte, Some((copy, &[])), &[], clauses(&[]));
+    let union_key = fx.union_("Overlay", &[("a", byte), ("b", byte)]);
+    let overlay = fx.adt(union_key, &[]);
+    let raw = fx.strukt("Raw", 0, &[]);
+    let raw_ty = fx.adt(raw, &[]);
+    let ptr = fx.ty(crate::portable::PNode::Ptr(Mutbl::Mut, byte));
+    fx.imp("impl Index for Raw", 0, raw_ty, Some((index, &[size])), &[("Output", ptr)], clauses(&[]));
+    fx.imp("impl IndexMut for Raw", 0, raw_ty, Some((index_mut, &[size])), &[], clauses(&[]));
+    let owner = fx.func("raw", 0, &[overlay, raw_ty], unit, clauses(&[]));
+    fx.finish();
+
+    let mut b = Bb::new();
+    let u = b.param("u");
+    let r = b.param("r");
+    let base = b.local(r);
+    let idx = b.int(Some(IntSuffix::Uint(UintTy::Usize)));
+    let pointer = b.index(base, idx);
+    let lhs = b.deref_expr(pointer);
+    let rhs = b.int(Some(IntSuffix::Uint(UintTy::U8)));
+    let assign = b.e(Expr::Assign { lhs, rhs });
+    let write = b.semi(assign);
+    let ua = b.local(u);
+    let a = b.e(Expr::Field { base: ua, name: Name::of("a") });
+    let ub = b.local(u);
+    let second = b.e(Expr::Field { base: ub, name: Name::of("b") });
+    let tuple = b.tuple(&[a, second]);
+    let body = b.block(&[write], Some(tuple));
+    let cl = b.closure(&[], body);
+    let st = b.semi(cl);
+    let root = b.block(&[st], None);
+    let c = check_body(&fx, &b, owner, root, Plant::None, InferPlant::None);
+    assert_eq!(c.diags.len(), 0, "{:?}", c.diags);
+    assert!(!c.index_is_mut(pointer));
+    let fields: Vec<_> = c.env_fields_by::<crate::Places>(cl).map(|f| (f.base, f.len, f.how)).collect();
+    assert_eq!(fields, [(r, 0, CaptureKind::ByRef), (u, 0, CaptureKind::ByRef)]);
+}
+
+#[test]
+fn move_closure_preserves_contextual_destructor_but_can_copy_a_field() {
+    let w = box_world();
+    for through_box in [true, false] {
+        let mut b = Bb::new();
+        let s = b.param("s");
+        let ls = b.local(s);
+        let read = if through_box {
+            let cmd = b.e(Expr::Field { base: ls, name: Name::of("command") });
+            b.e(Expr::Field { base: cmd, name: Name::of("prog") })
+        } else {
+            b.e(Expr::Field { base: ls, name: Name::of("limit") })
+        };
+        let cl = b.move_closure(&[], read);
+        let st = b.semi(cl);
+        let root = b.block(&[st], None);
+        let c = check_body(&w.fx, &b, w.read_field, root, Plant::None, InferPlant::None);
+        assert_eq!(c.diags.len(), 0, "{:?}", c.diags);
+        let fields: Vec<_> = c.env_fields_by::<crate::Places>(cl).collect();
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields[0].base, s);
+        assert_eq!(fields[0].how, CaptureKind::ByValue);
+        assert_eq!(fields[0].len, if through_box { 0 } else { 1 });
+    }
+}
+
+#[test]
+fn mutable_autoref_and_ref_mut_pattern_reach_custom_deref_base() {
+    let w = box_world();
+    for pattern in [true, false] {
+        let mut b = Bb::new();
+        let s = b.param_mut("wrapper");
+        let ls = b.local(s);
+        let field = b.e(Expr::Field { base: ls, name: Name::of("extra") });
+        let body = if pattern {
+            let binding = b.bind_ref("x", Mutbl::Mut);
+            let stmt = b.let_(binding, None, field);
+            b.block(&[stmt], None)
+        } else {
+            b.method(field, "change", &[])
+        };
+        let cl = b.closure(&[], body);
+        let st = b.semi(cl);
+        let root = b.block(&[st], None);
+        let c = check_body(&w.fx, &b, w.fx.key_of("custom_deref"), root, Plant::None, InferPlant::None);
+        assert_eq!(c.diags.len(), 0, "{:?}", c.diags);
+        let fields: Vec<_> = c.env_fields_by::<crate::Places>(cl).collect();
+        assert_eq!(fields.len(), 1);
+        assert_eq!((fields[0].base, fields[0].len, fields[0].how), (s, 0, CaptureKind::ByMutRef));
+    }
 }
 
 /// Positive: reading `s.command.prog` inside a closure captures `&(*s.command).prog` (`len == 3`,

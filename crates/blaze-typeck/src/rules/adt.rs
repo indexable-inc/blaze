@@ -25,8 +25,7 @@
 //!   a missing E0277, not a miscompile;
 //! - the definition rule that only a struct's last field may be unsized (E0277, rustc's
 //!   wfcheck `check_type_defn`): a rule of the ADT item, not of a body, so no body check here
-//!   reaches it; blaze-build layout.rs refuses such a layout as `Refusal::Malformed`;
-//! - union single-field rules, and `#[non_exhaustive]` construction from other crates.
+//!   reaches it; blaze-build layout.rs refuses such a layout as `Refusal::Malformed`.
 
 use blaze_own::Alloc;
 
@@ -567,6 +566,95 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         }))
     }
 
+    /// An enum-level attribute reserves new variants, not new fields on existing
+    /// variants. The owning ADT always determines the crate, even for a ctor key.
+    pub(crate) fn foreign_non_exhaustive(&mut self, k: ItemKey, kind: AdtKind, variant_key: ItemKey) -> Result<bool, Stop> {
+        let item = match kind {
+            AdtKind::Struct | AdtKind::Union => k,
+            AdtKind::Enum if k != variant_key && self.reads.supports_variant_attrs() => variant_key,
+            AdtKind::Enum => return Ok(false),
+        };
+        Ok(self.reads.attrs(item)?.0 & crate::world::TypeAttrs::NON_EXHAUSTIVE != 0
+            && !self.reads.same_crate(self.body.owner, k)?)
+    }
+
+    /// A struct expression uses every field, including fields provided by defaults or
+    /// `..base`. A union uses only the selected field. Enum fields inherit visibility.
+    /// Check once before scheduling the children, also for inferred nominal expressions.
+    fn check_construction(
+        &mut self,
+        e: ExprId,
+        ty: Ty,
+        variant: u32,
+        inits: &[crate::body::FieldInit],
+    ) -> Result<(), Stop> {
+        let TyView::Adt(k, _) = self.view(ty) else {
+            return Err(CheckError::Malformed(Malformed::Expr(e)).into());
+        };
+        let adt = self.reads.adt(k)?.ok_or(CheckError::Malformed(Malformed::NoRecord(crate::world::Question::Adt(k))))?;
+        let v = adt.variants.get(variant as usize).ok_or(CheckError::Malformed(Malformed::List {
+            column: "constructor variant", start: variant, len: 1,
+        }))?;
+        let fields = adt.checked_fields(v)?;
+        self.check_ctor_access(e, ty, k, adt, v.key)?;
+        if adt.kind == AdtKind::Union {
+            if inits.len() != 1 {
+                let count = About::Count { expected: 1, got: inits.len() as u32, found: Some(ty) };
+                self.diag(DiagCode::ArgCount, At::Expr(e), count);
+            }
+            for init in inits {
+                if self.find_adt_field(k, variant, fields, init.name).is_some() && !self.reads.member_visible(k, init.name)? {
+                    self.diag(DiagCode::PrivateField, At::Expr(init.expr), About::found_named(ty, init.name));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_ctor_access(
+        &mut self,
+        e: ExprId,
+        ty: Ty,
+        k: ItemKey,
+        adt: crate::world::Adt<'_>,
+        variant_key: ItemKey,
+    ) -> Result<(), Stop> {
+        if self.foreign_non_exhaustive(k, adt.kind, variant_key)? {
+            self.diag(DiagCode::MissingFields, At::Expr(e), About::found(ty));
+        }
+        if adt.kind != AdtKind::Enum {
+            let [v] = adt.variants else {
+                return Err(CheckError::Malformed(Malformed::List {
+                    column: "struct or union variants", start: 0, len: adt.variants.len() as u32,
+                }).into());
+            };
+            if adt.kind == AdtKind::Union {
+                return Ok(());
+            }
+            for field in adt.checked_fields(v)? {
+                if !self.reads.member_visible(k, field.name)? {
+                    self.diag(DiagCode::PrivateField, At::Expr(e), About::found_named(ty, field.name));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A duplicate must not disappear when forming the set of fields to omit from
+    /// defaults or a base. Reuse the set needed for the declaration walk.
+    fn checked_init_set<'s>(
+        &mut self,
+        e: ExprId,
+        ty: Ty,
+        inits: &'s [crate::body::FieldInit],
+    ) -> FieldNameSet<'s, 'a, crate::body::FieldInit> {
+        let (set, duplicate) = FieldNameSet::with_duplicate(inits, self.alloc);
+        if let Some(name) = duplicate {
+            self.diag(DiagCode::NoSuchFieldInit, At::Expr(e), About::found_named(ty, name));
+        }
+        set
+    }
+
     /// Shared states for checking field initializers, base expression (`..base`), and
     /// omitted/defaulted fields of a nominal struct or enum-variant expression (used by both
     /// `expr_struct` and inferred `.{ ... }` in `expr_record`).
@@ -585,6 +673,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     ) -> Result<Flow, Stop> {
         use crate::body::StructBase;
         if f.state == fields_state {
+            if f.a == 0 && f.b == 0 {
+                self.check_construction(e, f.t, f.c, inits)?;
+            }
             if let Some(init) = inits.get(f.a as usize).copied() {
                 f.a += 1;
                 let to = if f.b == 1 { None } else { self.struct_field_ty(f.t, f.c, f.l, init.name, crate::ty::Cause::Expr(init.expr))? };
@@ -629,6 +720,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         e: ExprId,
         inits: &[crate::body::FieldInit],
     ) -> Result<Flow, Stop> {
+        if f.a == 0 {
+            self.check_construction(e, f.t, 0, inits)?;
+        }
         if let Some(init) = inits.get(f.a as usize).copied() {
             f.a += 1;
             let to = self.struct_field_ty(f.t, 0, f.l, init.name, crate::ty::Cause::Expr(init.expr))?;
@@ -1171,8 +1265,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             return Err(CheckError::Unported("functional record update of a union or an enum variant (E0436)").into());
         }
         let Some(v) = adt.variants.first() else { return Ok(()) };
-        let declared = adt.fields.get(v.fields.range()).unwrap_or(&[]);
-        let init_set = FieldNameSet::new(inits, self.alloc);
+        let declared = adt.checked_fields(v)?;
+        let init_set = self.checked_init_set(e, adt_ty, inits);
         for (i, d) in declared.iter().enumerate() {
             if init_set.contains(d.name) {
                 continue;
@@ -1195,7 +1289,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let TyView::Adt(k, _) = self.view(adt_ty) else { return Ok(None) };
         let Some(adt) = self.reads.adt(k)? else { return Ok(None) };
         let Some(v) = adt.variants.get(variant as usize) else { return Ok(None) };
-        let declared = adt.fields.get(v.fields.range()).unwrap_or(&[]);
+        let declared = adt.checked_fields(v)?;
         match self.find_adt_field(k, variant, declared, name).and_then(|i| declared.get(i as usize)) {
             Some(d) => Ok(Some(self.lower(adt.types, d.ty, Lower::Args(args), cause)?)),
             None => Ok(None),
@@ -1215,10 +1309,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let TyView::Adt(k, _) = self.view(adt_ty) else { return Ok(()) };
         let Some(adt) = self.reads.adt(k)? else { return Ok(()) };
         let Some(v) = adt.variants.get(variant as usize) else { return Ok(()) };
-        let range = v.fields.range();
-        let first = range.start;
-        let declared = adt.fields.get(range).unwrap_or(&[]);
-        let init_set = FieldNameSet::new(inits, self.alloc);
+        let first = v.fields.start as usize;
+        let declared = adt.checked_fields(v)?;
+        let init_set = self.checked_init_set(e, adt_ty, inits);
         // Fast path: when every declared field is explicitly written (or `adt` is a union,
         // which cannot have field defaults), skip querying `field_defaults` so read lists stay
         // tight and call sites overriding all fields are not invalidated by default edits.
@@ -1247,8 +1340,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let Some(adt) = self.reads.adt(k)? else { return Ok(()) };
         let Some(v) = adt.variants.get(variant as usize) else { return Ok(()) };
         if adt.kind != AdtKind::Union {
-            let declared = adt.fields.get(v.fields.range()).unwrap_or(&[]);
-            let init_set = FieldNameSet::new(inits, self.alloc);
+            let declared = adt.checked_fields(v)?;
+            let init_set = self.checked_init_set(e, adt_ty, inits);
             if let Some(d) = declared.iter().find(|d| !init_set.contains(d.name)) {
                 self.diag(DiagCode::MissingFields, At::Expr(e), About::found_named(adt_ty, d.name));
             }

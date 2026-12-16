@@ -37,25 +37,65 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// `&`/`&mut` and raw pointers: `Box<dyn Tr>` (one level), `Pin<Box<dyn Tr>>`,
     /// `Pin<&mut dyn Tr>`, a user `Wrap<Rc<[u8]>>`. A work list, no recursion.
     pub(crate) fn target_reaches_unsized(&mut self, lb: TyList) -> bool {
-        let mut work: Vec<Ty, Alloc<'a>> = self.list(lb);
-        let mut seen = 0u32;
+        // Charge before enqueueing. A wide argument list must not allocate and
+        // copy its entire contents before the walk gets to inspect its budget.
+        let mut remaining = MAX_WALK;
+        let mut work: Vec<Ty, Alloc<'a>> = Vec::new_in(self.alloc);
+        let n = self.ty.list_len(lb);
+        if n > remaining {
+            return true;
+        }
+        remaining -= n;
+        for i in 0..n {
+            work.push(self.ty.list_get(lb, i));
+        }
         while let Some(t) = work.pop() {
-            seen += 1;
-            if seen > MAX_WALK {
+            let view = self.view(t);
+            if matches!(view, TyView::Dynamic(_) | TyView::Slice(_)) {
                 return true;
             }
-            match self.view(t) {
-                TyView::Dynamic(_) | TyView::Slice(_) => return true,
-                TyView::Adt(_, args) => {
-                    let args = self.list(args);
-                    for &a in args.iter() {
-                        work.push(a);
-                    }
+            if let TyView::Adt(_, args) = view {
+                let n = self.ty.list_len(args);
+                if n > remaining {
+                    return true;
                 }
-                TyView::Ref(_, pointee) | TyView::Ptr(_, pointee) => work.push(pointee),
-                _ => {}
+                remaining -= n;
+                for i in 0..n {
+                    work.push(self.ty.list_get(args, i));
+                }
+            } else if let TyView::Ref(_, pointee) | TyView::Ptr(_, pointee) = view {
+                if remaining == 0 {
+                    return true;
+                }
+                remaining -= 1;
+                work.push(pointee);
             }
         }
         false
     }
+}
+
+#[cfg(test)]
+#[test]
+fn unsizing_filter_defers_to_the_solver_past_its_budget() {
+    use crate::fixture::{Bb, Fx};
+    use crate::ids::ItemKey;
+    use crate::machine::Plant;
+    use crate::world::Reads;
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let world = Fx::new();
+    let mut body = Bb::new();
+    let root = body.bool();
+    let mut cx = crate::InferCtx::new_in(alloc);
+    let reads = Reads::new_in(&world, alloc);
+    let mut m = Machine::new_in(body.view(ItemKey(42), root), reads, &mut cx, Plant::None, alloc).unwrap();
+    let wide = [m.common.u8_; MAX_WALK as usize + 1];
+    let exact = m.mk_list(&wide[1..]).unwrap();
+    assert!(!m.target_reaches_unsized(exact));
+    let over = m.mk_list(&wide).unwrap();
+    assert!(m.target_reaches_unsized(over));
+    let nested = m.mk(TyView::Adt(ItemKey(43), exact)).unwrap();
+    let outer = m.mk_list(&[nested]).unwrap();
+    assert!(m.target_reaches_unsized(outer));
 }

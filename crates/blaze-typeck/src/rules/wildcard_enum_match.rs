@@ -12,7 +12,7 @@ use crate::error::Stop;
 use crate::ids::{ExprId, PatId};
 use crate::machine::Machine;
 use crate::ty::{TyView, TypeCtx};
-use crate::world::{AdtKind, Def, TypeAttrs, World};
+use crate::world::{AdtKind, Def, World};
 
 impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     pub(crate) fn check_wildcard_enum_match(&mut self) -> Result<(), Stop> {
@@ -47,8 +47,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             if !self.reads.adt(key)?.is_some_and(|adt| adt.kind == AdtKind::Enum) {
                 continue;
             }
-            let attrs = self.reads.attrs(key)?;
-            if attrs.0 & TypeAttrs::NON_EXHAUSTIVE != 0 && !self.reads.same_crate(body.owner, key)? {
+            if self.open_enum(key)? {
                 continue;
             }
 
@@ -89,7 +88,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         Ok(())
     }
 
-    /// Index the resolutions behind pat_ctor_def and union_pat_of once per body,
+    /// Index constructor and union variant resolutions once per body,
     /// only when a bare identifier actually needs disambiguation.
     fn resolved_variant_pats(&self) -> Set<PatId, FixedState, Alloc<'a>> {
         let mut ids = Set::new(SetOpts { hasher: FixedState, alloc: self.alloc, capacity: None });

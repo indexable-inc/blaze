@@ -197,9 +197,6 @@ impl TypedFinding {
     }
 }
 
-/// The most parentheses looked through around one argument (rule 18).
-const MOST_PARENS: u32 = 64;
-
 impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// The `args-inline` pass, after the end sequence; `output` is the body's result type as
     /// `start_body` made it.
@@ -298,12 +295,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         Ok(())
     }
 
-    /// `e` with the parentheses around it looked through; past [`MOST_PARENS`], refused.
+    /// A valid chain must terminate within the body's expression table.
     pub(super) fn unparen(&self, mut e: ExprId) -> Result<ExprId, Stop> {
-        for _ in 0..MOST_PARENS {
-            match self.body.expr(e)? {
-                Expr::Paren(inner) => e = inner,
-                _ => return Ok(e),
+        for _ in 0..self.body.exprs.len() {
+            if let Expr::Paren(inner) = self.body.expr(e)? {
+                e = inner;
+            } else {
+                return Ok(e);
             }
         }
         Err(CheckError::Limit(Limit::Table).into())

@@ -234,17 +234,18 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// `Box<Closure, A>` where the closure received an `FnMut` or `FnOnce` bound from a helper
     /// like `fn_mut(...)` / `fn_once(...)`). Prevents `overloaded_call` from prematurely picking
     /// `Fn` while the closure's own kind inference variable is still unconstrained.
-    fn overloaded_call_min_kind(&mut self, root: Ty) -> Option<crate::ty::ClosureKind> {
+    fn overloaded_call_min_kind(&mut self, root: Ty) -> Result<Option<crate::ty::ClosureKind>, Stop> {
+        const MAX_EDGES: u32 = 65_536;
         let mut stack: blaze_own::Vec<Ty, blaze_own::Alloc<'a>> = blaze_own::Vec::new_in(self.alloc);
         stack.push(root);
+        let mut seen = blaze_hash::HashSet::new_in(self.alloc);
         let mut min_kind: Option<crate::ty::ClosureKind> = None;
-        let mut steps = 0u32;
+        let mut remaining = MAX_EDGES;
         while let Some(ty) = stack.pop() {
-            steps += 1;
-            if steps > 64 {
-                break;
-            }
             let ty = self.ty.shallow_resolve(ty);
+            if !seen.insert(ty) {
+                continue;
+            }
             match self.view(ty) {
                 TyView::Closure(ce, _) => {
                     if let Some(k) = self.closure_expected_kind_of(ce) {
@@ -254,9 +255,14 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         });
                     }
                 }
-                TyView::Ref(_, inner) | TyView::Ptr(_, inner) => stack.push(inner),
+                TyView::Ref(_, inner) | TyView::Ptr(_, inner) => {
+                    remaining = remaining.checked_sub(1).ok_or(crate::CheckError::Limit(crate::Limit::Steps))?;
+                    stack.push(inner);
+                }
                 TyView::Adt(_, args) | TyView::Tuple(args) => {
-                    for i in 0..self.ty.list_len(args) {
+                    let n = self.ty.list_len(args);
+                    remaining = remaining.checked_sub(n).ok_or(crate::CheckError::Limit(crate::Limit::Steps))?;
+                    for i in 0..n {
                         stack.push(self.ty.list_get(args, i));
                     }
                 }
@@ -270,14 +276,14 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 | TyView::ExAuto(_) | TyView::Foreign(_) => {}
             }
         }
-        min_kind
+        Ok(min_kind)
     }
 
     /// Probe each callable trait with a fresh argument tuple. The selected method determines
     /// the receiver adjustment and the result projection. For an async call the expression
     /// produces the call future. Awaiting that future yields the declared output.
     fn overloaded_call(&mut self, e: ExprId, callee: ExprId, t: Ty, n: usize) -> Result<Option<(TyList, Ty)>, Stop> {
-        let min_kind = self.overloaded_call_min_kind(t);
+        let min_kind = self.overloaded_call_min_kind(t)?;
         let mut missing = None;
         for method in super::closure::CALL_METHODS {
             let method_kind = match method.borrow {
@@ -338,16 +344,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
     /// Returns whether `e` (peeling parentheses) is a leading-dot inferred enum variant path
     /// (`.Variant` as the callee of `.Variant(args...)`).
-    fn is_inferred_variant_callee(&self, mut e: ExprId) -> Result<bool, Stop> {
-        for _ in 0..=self.body.exprs.len() {
-            let node = self.body.expr(e)?;
-            if let crate::body::Expr::Paren(inner) = node {
-                e = inner;
-            } else {
-                return Ok(matches!(node, crate::body::Expr::Path(p) if self.body.path(p)?.inferred_enum));
-            }
-        }
-        Ok(false)
+    fn is_inferred_variant_callee(&self, e: ExprId) -> Result<bool, Stop> {
+        let node = self.body.expr(self.unparen(e)?)?;
+        Ok(matches!(node, crate::body::Expr::Path(p) if self.body.path(p)?.inferred_enum))
     }
 
     pub(crate) fn expr_call(&mut self, f: Frame, e: ExprId, callee: ExprId, args: List) -> Result<Flow, Stop> {
@@ -486,6 +485,36 @@ mod tests {
     use crate::portable::PNode;
     use crate::{BodyView, Def, DiagCode, Edition, InferCtx, LangItem, Needs, Outcome, check};
     use edition::PackageEdition;
+
+    #[test]
+    fn callable_kind_reaches_the_first_field_of_a_wide_tuple() {
+        use crate::columns::SigFrom;
+        use crate::ids::ItemKey;
+        use crate::machine::{Machine, PendingClosure, Plant};
+        use crate::ty::{ClosureKind, TyView, TypeCtx};
+        use crate::world::Reads;
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut body = Bb::new();
+        let result = body.bool();
+        let expr = body.closure(&[], result);
+        let world = Fx::new();
+        let mut cx = InferCtx::new_in(alloc);
+        let reads = Reads::new_in(&world, alloc);
+        let mut m = Machine::new_in(body.view(ItemKey(42), expr), reads, &mut cx, Plant::None, alloc).unwrap();
+        m.record_closure(PendingClosure {
+            expr,
+            sig_from: SigFrom::Inferred,
+            expected_kind: Some(ClosureKind::FnOnce),
+        });
+        let mut elements = [m.common.bool_; 65];
+        let io = m.mk_list(&[m.common.bool_]).unwrap();
+        let signature = m.ty.mk(TyView::FnPtr(io, FnPtrHeader::RUST)).unwrap();
+        elements[0] = m.ty.mk(TyView::Closure(expr, signature)).unwrap();
+        let fields = m.mk_list(&elements).unwrap();
+        let tuple = m.ty.mk(TyView::Tuple(fields)).unwrap();
+        assert_eq!(m.overloaded_call_min_kind(tuple).unwrap(), Some(ClosureKind::FnOnce));
+    }
 
     #[test]
     fn blaze_edition_refuses_the_resolved_forget_even_under_another_name() {

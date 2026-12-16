@@ -207,6 +207,9 @@ impl<'a> PTys<'a> {
     /// Appends every child in declaration order. A projection's arguments precede its term.
     pub fn children_of(self, node: PNode, out: &mut impl Extend<PTy>) -> Result<(), CheckError> {
         match node {
+            PNode::Dynamic(l) if l.len as usize > MAX_OBJECT_PREDS => {
+                return Err(CheckError::Limit(crate::error::Limit::ObjectPreds));
+            }
             PNode::Tuple(l) | PNode::Record(_, l) | PNode::Union(l) | PNode::Adt(_, l) | PNode::FnDef(_, l) | PNode::FnPtr(l, _)
             | PNode::Opaque(_, l) | PNode::Closure { args: l, .. } | PNode::Coroutine { args: l, .. }
             | PNode::Alias { args: l, .. } | PNode::Dynamic(l) | PNode::ExTrait(_, l) => {
@@ -472,16 +475,18 @@ impl<'a> PTys<'a> {
     /// Owner-scoped defaults tag for record node `ty` (0 if untagged or not a record with defaults).
     #[inline]
     pub fn record_defaults_tag(&self, ty: PTy) -> u64 {
-        if let Some(&(_, tag)) = self.record_defaults.own.iter().find(|&&(p, _)| p == ty) {
-            return tag;
+        // intern_tagged_record appends in node order. Encoding asks once per node,
+        // so a linear search here would be quadratic in the number of defaults.
+        let rows = &self.record_defaults;
+        let part = match &rows.live {
+            Some(live) if live.from == 0 || ty.0 as usize >= self.nodes.base.len() => live.col.as_slice(),
+            Some(_) | None if (ty.0 as usize) < self.nodes.base.len() => rows.base,
+            Some(_) | None => rows.own,
+        };
+        match part.binary_search_by_key(&ty, |row| row.0) {
+            Ok(i) => part[i].1,
+            Err(_) => 0,
         }
-        if let Some(&(_, tag)) = self.record_defaults.live.and_then(|live| live.col.as_slice().iter().find(|&&(p, _)| p == ty)) {
-            return tag;
-        }
-        if let Some(&(_, tag)) = self.record_defaults.base.iter().find(|&&(p, _)| p == ty) {
-            return tag;
-        }
-        0
     }
 
     /// Number of record default tag rows in the snapshot.
@@ -947,9 +952,19 @@ pub(crate) fn sorted_digests_is_subset(sub: &[u128], sup: &[u128]) -> bool {
 pub struct PortableTys<'a> {
     /// The shared table this one extends (an overlay); `None`: a table of its own.
     base: Option<&'a PortableTys<'a>>,
+    /// A shared borrow alone cannot prevent a Stable base growing under our IDs.
+    lease: Option<OverlayLease<'a>>,
     /// The allocator of the index and the owned columns.
     alloc: Alloc<'a>,
     own: Own<'a>,
+}
+
+struct OverlayLease<'a>(&'a Cell<u32>);
+
+impl Drop for OverlayLease<'_> {
+    fn drop(&mut self) {
+        self.0.set(self.0.get() - 1);
+    }
 }
 
 /// Append-only storage whose elements never move once written: a reference from
@@ -1103,19 +1118,24 @@ impl<'a> OwnIndex<'a> {
 /// snapshots and live views until its defaults row has been written.
 struct StableNodes<'a> {
     column: Box<dyn Stable<PNode> + 'a, Alloc<'a>>,
-    committed: Cell<usize>,
+    committed: Cell<u32>,
+    overlays: Cell<u32>,
 }
 
 impl StableNodes<'_> {
     fn extend_with(&self, nodes: &[PNode], finish: impl FnOnce() -> Result<(), Full>) -> Result<u32, Full> {
         let start = self.committed.get();
-        if self.column.as_slice().len() != start {
+        if self.overlays.get() != 0 {
+            return Err(Full);
+        }
+        if self.column.as_slice().len() != start as usize {
             // A failed defaults append left a hidden tail. Only clear can remove it.
             return Err(Full);
         }
+        let end = start.checked_add(u32::try_from(nodes.len()).map_err(|_| Full)?).ok_or(Full)?;
         let first = self.column.extend(nodes)?;
         finish()?;
-        self.committed.set(start + nodes.len());
+        self.committed.set(end);
         Ok(first)
     }
 }
@@ -1126,12 +1146,13 @@ impl Stable<PNode> for StableNodes<'_> {
     }
 
     fn as_slice(&self) -> &[PNode] {
-        &self.column.as_slice()[..self.committed.get()]
+        &self.column.as_slice()[..self.committed.get() as usize]
     }
 
     fn clear(&mut self) {
         self.column.clear();
         self.committed.set(0);
+        self.overlays.set(0);
     }
 }
 
@@ -1146,18 +1167,19 @@ struct StableCols<'a> {
     index: RefCell<OwnIndex<'a>>,
 }
 
-// Five 24-byte trait-object boxes, the committed length, index and borrow word.
+// Five 24-byte trait-object boxes, two u32 counters, index and borrow word.
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::size_of::<StableCols<'static>>() <= 328);
 // Five 32-byte allocator-carrying vectors plus the index and a full tag word.
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::size_of::<Own<'static>>() <= 360);
-// Allow two words for Option<&PortableTys> and one for Alloc.
+// One word each for the base, its stable overlay lease, and Alloc.
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::size_of::<PortableTys<'static>>() <= 384);
 
 /// [`StableCols`] with its lifetime behind the object.
 trait StableOwn {
+    fn lease(&self) -> Result<OverlayLease<'_>, CheckError>;
     fn nodes(&self) -> &[PNode];
     fn lists(&self) -> &[PTy];
     fn record_schemas(&self) -> &[(RecordSchema, List)];
@@ -1185,6 +1207,14 @@ fn table_full(_: Full) -> CheckError {
 }
 
 impl StableOwn for StableCols<'_> {
+    fn lease(&self) -> Result<OverlayLease<'_>, CheckError> {
+        // Refuse a reentrant overlay while a Stable::extend is in flight.
+        let _guard = self.index.try_borrow().map_err(|_| CheckError::Malformed(Malformed::SharedIntern))?;
+        let count = &self.nodes.overlays;
+        count.set(count.get().checked_add(1).ok_or_else(|| table_full(Full))?);
+        Ok(OverlayLease(count))
+    }
+
     fn nodes(&self) -> &[PNode] {
         self.nodes.as_slice()
     }
@@ -1247,6 +1277,9 @@ impl StableOwn for StableCols<'_> {
         match place_list(base, &index, self.lists.as_slice(), hash, tys)? {
             Ok(found) => Ok(found),
             Err(new) => {
+                if self.nodes.overlays.get() != 0 {
+                    return Err(CheckError::Malformed(Malformed::SharedIntern));
+                }
                 self.lists.extend(tys).map_err(table_full)?;
                 file_list(&mut index, hash, new)
             }
@@ -1255,11 +1288,8 @@ impl StableOwn for StableCols<'_> {
 
     fn register_record_schema(&self, base: Option<&PortableTys<'_>>, schema: RecordSchema, sorted_names: &[Name]) -> Result<(), Full> {
         let _guard = self.index.borrow_mut();
-        if base.is_some_and(|b| b.has_record_schema(schema)) {
-            return Ok(());
-        }
-        if self.record_schemas.as_slice().iter().any(|&(s, _)| s == schema) {
-            return Ok(());
+        if self.nodes.overlays.get() != 0 {
+            return Err(Full);
         }
         let base_n = base.map_or(0, |b| b.own.record_names().len());
         let list = if sorted_names.is_empty() {
@@ -1603,7 +1633,7 @@ impl<'a> PortableTys<'a> {
             PNode::Coroutine { owner, ordinal, .. } => PNode::Coroutine { owner, ordinal, args: self.intern_list(children)? },
             PNode::Alias { trait_, name, .. } => PNode::Alias { trait_, name, args: self.intern_list(children)? },
             PNode::Opaque(k, _) => PNode::Opaque(k, self.intern_list(children)?),
-            PNode::Dynamic(_) => PNode::Dynamic(self.intern_list(children)?),
+            PNode::Dynamic(_) => return self.dynamic(children),
             PNode::ExTrait(k, _) => PNode::ExTrait(k, self.intern_list(children)?),
             PNode::ExProj { trait_, name, args, .. } => {
                 let n = args.len as usize;
@@ -1627,6 +1657,7 @@ impl<'a> PortableTys<'a> {
     pub fn new_in(alloc: Alloc<'a>) -> PortableTys<'a> {
         PortableTys {
             base: None,
+            lease: None,
             alloc,
             own: Own::Owned {
                 nodes: Vec::new_in(alloc),
@@ -1645,6 +1676,7 @@ impl<'a> PortableTys<'a> {
         let node_index = NodeIndex::new_in(nodes, alloc);
         PortableTys {
             base: None,
+            lease: None,
             alloc,
             own: Own::Owned {
                 nodes: if nodes > 0 { Vec::with_capacity_in(nodes, alloc) } else { Vec::new_in(alloc) },
@@ -1681,18 +1713,19 @@ impl<'a> PortableTys<'a> {
             let n = u32::try_from(nodes.as_slice().len()).unwrap_or(u32::MAX);
             return Err(CheckError::Malformed(Malformed::Overlay { base: 0, have: n }));
         }
-        let nodes = StableNodes { column: nodes, committed: Cell::new(0) };
+        let nodes = StableNodes { column: nodes, committed: Cell::new(0), overlays: Cell::new(0) };
         let cols: Box<dyn StableOwn + 'a, Alloc<'a>> = Box::new_in(
             StableCols { nodes, lists, record_schemas, record_names, record_defaults, index: RefCell::new(OwnIndex::new_in(alloc)) },
             alloc,
         );
-        Ok(PortableTys { base: None, alloc, own: Own::Stable(cols) })
+        Ok(PortableTys { base: None, lease: None, alloc, own: Own::Stable(cols) })
     }
 
     /// Resets this table's own columns and interning index to empty (`&mut self`: no live views),
     /// retaining bounded backing capacity for reuse across items.
     pub fn clear(&mut self) {
         self.base = None;
+        self.lease = None;
         match &mut self.own {
             Own::Owned { nodes, lists, record_schemas, record_names, record_defaults, index } => {
                 nodes.clear();
@@ -1731,6 +1764,9 @@ impl<'a> PortableTys<'a> {
         if base.base.is_some() {
             let n = u32::try_from(base.len()).unwrap_or(u32::MAX);
             return Err(CheckError::Malformed(Malformed::Overlay { base: n, have: n }));
+        }
+        if let Own::Stable(s) = &base.own {
+            self.lease = Some(s.lease()?);
         }
         self.base = Some(base);
         Ok(())
@@ -1836,23 +1872,23 @@ impl<'a> PortableTys<'a> {
         }
     }
 
-    fn has_record_schema(&self, schema: RecordSchema) -> bool {
-        if self.base.is_some_and(|b| b.has_record_schema(schema)) {
-            return true;
+    // A schema key is a digest. Reusing it for other names would silently
+    // select the wrong field when copying a type into this table.
+    fn registered_schema(&self, schema: RecordSchema, names: &[Name]) -> Result<bool, Full> {
+        match self.view().record_names(schema) {
+            None => Ok(false),
+            Some(old) if old == names => Ok(true),
+            Some(_) => Err(Full),
         }
-        self.own.record_schemas().iter().any(|&(s, _)| s == schema)
     }
 
     /// Registers `schema -> sorted_names` in this table (idempotent across base and own).
     pub fn register_record_schema(&mut self, schema: RecordSchema, sorted_names: &[Name]) -> Result<(), Full> {
+        if self.registered_schema(schema, sorted_names)? {
+            return Ok(());
+        }
         match &mut self.own {
             Own::Owned { record_schemas, record_names, .. } => {
-                if self.base.is_some_and(|b| b.has_record_schema(schema)) {
-                    return Ok(());
-                }
-                if record_schemas.iter().any(|&(s, _)| s == schema) {
-                    return Ok(());
-                }
                 let base_n = self.base.map_or(0, |b| b.own.record_names().len());
                 let list = if sorted_names.is_empty() {
                     List::EMPTY
@@ -1873,7 +1909,12 @@ impl<'a> PortableTys<'a> {
     pub fn register_record_schema_shared(&self, schema: RecordSchema, sorted_names: &[Name]) -> Result<(), CheckError> {
         match &self.own {
             Own::Owned { .. } => Err(CheckError::Malformed(Malformed::SharedIntern)),
-            Own::Stable(s) => s.register_record_schema(self.base, schema, sorted_names).map_err(table_full),
+            Own::Stable(s) => {
+                if self.registered_schema(schema, sorted_names).map_err(table_full)? {
+                    return Ok(());
+                }
+                s.register_record_schema(self.base, schema, sorted_names).map_err(table_full)
+            }
         }
     }
 
@@ -2715,7 +2756,7 @@ pub struct PTysView<'b> {
     /// Each entry is `[schema.0, (list.start as u64) | ((list.len as u64) << 32)]`.
     record_schemas: &'b [[u64; 2]],
     record_names: &'b [u64],
-    /// Each entry is `[u64::from(pty.0), defaults_tag]`.
+    /// Nonzero defaults in strictly increasing record ID order, as in intern_tagged_record.
     record_defaults: &'b [[u64; 2]],
 }
 
@@ -2853,12 +2894,18 @@ impl<'b> PTysView<'b> {
     #[inline]
     pub fn record_defaults_tag(&self, ty: PTy) -> u64 {
         let want = u64::from(ty.0);
-        self.record_defaults.iter().find(|r| r[0] == want).map_or(0, |r| r[1])
+        match self.record_defaults.binary_search_by_key(&want, |row| row[0]) {
+            Ok(i) => self.record_defaults[i][1],
+            Err(_) => 0,
+        }
     }
 
     /// Appends every direct child of `node` in declaration order (matches [`PTys::children_of`]).
     pub fn children_of(&self, node: PNode, out: &mut impl Extend<PTy>) -> Result<(), CheckError> {
         match node {
+            PNode::Dynamic(l) if l.len as usize > MAX_OBJECT_PREDS => {
+                return Err(CheckError::Limit(crate::error::Limit::ObjectPreds));
+            }
             PNode::Tuple(l)
             | PNode::Record(_, l)
             | PNode::Union(l)
@@ -2904,7 +2951,7 @@ impl<'b> PTysView<'b> {
 
     /// Validates all nodes and lists in place without allocating: every node decodes canonically,
     /// every list lies within `lists`, every child has a strictly smaller index than its parent,
-    /// and every record schema range lies within `record_names`.
+    /// object predicates and record defaults are canonical, and record names are in bounds.
     pub fn validate(&self) -> Result<(), CheckError> {
         let n_nodes = u32::try_from(self.nodes.len()).map_err(|_| CheckError::Limit(crate::error::Limit::Table))?;
         for &entry in self.lists {
@@ -2940,8 +2987,22 @@ impl<'b> PTysView<'b> {
                 | PNode::Closure { args: l, .. }
                 | PNode::Coroutine { args: l, .. }
                 | PNode::Alias { args: l, .. }
-                | PNode::Dynamic(l)
                 | PNode::ExTrait(_, l) => check_list(l)?,
+                PNode::Dynamic(l) => {
+                    if l.len as usize > MAX_OBJECT_PREDS {
+                        return Err(CheckError::Limit(crate::error::Limit::ObjectPreds));
+                    }
+                    let mut previous = None;
+                    for pred in self.list_iter(l)? {
+                        check_child(pred)?;
+                        let bad = CheckError::Malformed(Malformed::ObjectPreds { node: pred.0 });
+                        let key = object_pred_key(self.node(pred)?).ok_or(bad)?;
+                        if previous.is_some_and(|old| old >= key) {
+                            return Err(bad);
+                        }
+                        previous = Some(key);
+                    }
+                }
                 PNode::Ref(_, t) | PNode::OutRef(t) | PNode::Ptr(_, t) | PNode::Slice(t) | PNode::ConstValue { ty: t, .. } => {
                     check_child(t)?;
                 }
@@ -2972,12 +3033,19 @@ impl<'b> PTysView<'b> {
                 | PNode::Foreign(_) => {}
             }
         }
+        let mut previous = None;
+        for &[raw, tag] in self.record_defaults {
+            let id = u32::try_from(raw).map_err(|_| table_full(Full))?;
+            if tag == 0 || previous.is_some_and(|old| old >= id) || !matches!(self.get(PTy(id)), Some(PNode::Record(..))) {
+                return Err(CheckError::Malformed(Malformed::List { column: "types.record_defaults", start: id, len: 1 }));
+            }
+            previous = Some(id);
+        }
         for row in self.record_schemas {
             let packed = row[1];
             let start = Cast::<u64, u32>::truncate(packed);
             let len = Cast::<u64, u32>::truncate(packed >> 32);
-            let end = u64::from(start).saturating_add(u64::from(len));
-            if end > u64::try_from(self.record_names.len()).unwrap_or(u64::MAX) {
+            if !start.checked_add(len).is_some_and(|end| end as usize <= self.record_names.len()) {
                 return Err(CheckError::Malformed(Malformed::List {
                     column: "types.record_names",
                     start,
@@ -3077,7 +3145,7 @@ impl<'a> PortableTys<'a> {
 #[cfg(test)]
 mod ptys_view_tests {
     use super::{
-        PNode, PTy, PTysView, PortableTys, decode_pnode, encode_pnode,
+        Alloc, Box, Cell, Full, PNode, PTy, PTysView, PortableTys, Stable, decode_pnode, encode_pnode,
     };
     use crate::hash::{ContentHash, StableHasher};
     use crate::ids::{IntTy, ItemKey, List, Mutbl, Name, RecordSchema, UintTy};
@@ -3155,10 +3223,7 @@ mod ptys_view_tests {
         assert_eq!(base.intern(PNode::Param(17)), Ok(PTy(1)));
     }
 
-    #[test]
-    fn failed_defaults_append_hides_the_node_from_live_and_fresh_views() {
-        use super::{Alloc, Box, Cell, Full, Stable};
-
+    fn column<E: PartialEq + 'static>(rows: &'static [E]) -> Box<dyn Stable<E>, Alloc<'static>> {
         // Fixed storage accepts exactly the prescribed sequence, then fills.
         struct Column<T: 'static> {
             rows: &'static [T],
@@ -3183,10 +3248,52 @@ mod ptys_view_tests {
                 self.len.set(0);
             }
         }
-        fn column<T: PartialEq + 'static>(rows: &'static [T]) -> Box<dyn Stable<T>, Alloc<'static>> {
-            Box::new_in(Column { rows, len: Cell::new(0) }, heap().alloc())
-        }
+        Box::new_in(Column { rows, len: Cell::new(0) }, heap().alloc())
+    }
 
+    #[test]
+    fn stable_base_cannot_renumber_live_overlay_entries() {
+        const SCHEMA: RecordSchema = RecordSchema(7);
+        const RECORD: PNode = PNode::Record(SCHEMA, List::EMPTY);
+        let alloc = heap().alloc();
+        let base = PortableTys::new_stable(
+            alloc, column(&[RECORD, PNode::Char]), column(&[PTy(0)]),
+            column(&[(SCHEMA, List::EMPTY)]), column(&[]), column(&[(PTy(0), 1)]),
+        ).expect("stable table");
+        assert_eq!(base.intern_record_with_defaults_shared(SCHEMA, List::EMPTY, 1), Ok(PTy(0)));
+        let mut overlay = PortableTys::over(&base, alloc).expect("overlay");
+        let sibling = PortableTys::over(&base, alloc).expect("sibling");
+        let ty = overlay.intern_record_with_defaults(SCHEMA, List::EMPTY, 2).expect("own record");
+        let list = overlay.intern_list(&[ty]).expect("own list");
+        drop(sibling);
+        assert!(base.intern_shared(PNode::Char).is_err());
+        assert!(base.intern_list_shared(&[PTy(0)]).is_err());
+        assert!(base.register_record_schema_shared(SCHEMA, &[]).is_err());
+        assert_eq!(overlay.view().record_defaults_tag(PTy(0)), 1);
+        assert_eq!(overlay.view().record_defaults_tag(ty), 2);
+        assert_eq!(overlay.view().list(list).expect("list"), &[ty]);
+        overlay.clear();
+        assert_eq!(base.intern_shared(PNode::Char), Ok(PTy(1)));
+        assert!(base.intern_list_shared(&[PTy(0)]).is_ok());
+        assert!(base.register_record_schema_shared(SCHEMA, &[]).is_ok());
+        assert!(base.register_record_schema_shared(SCHEMA, &[Name(1)]).is_err());
+    }
+
+    #[test]
+    fn conflicting_schema_registration_cannot_rebind_a_field() {
+        let alloc = heap().alloc();
+        let mut base = PortableTys::new_in(alloc);
+        let schema = RecordSchema(7);
+        base.register_record_schema(schema, &[Name(1)]).expect("original");
+        let mut overlay = PortableTys::over(&base, alloc).expect("overlay");
+        assert_eq!(overlay.register_record_schema(schema, &[Name(1)]), Ok(()));
+        assert_eq!(overlay.register_record_schema(schema, &[Name(2)]), Err(Full));
+        assert_eq!(overlay.view().record_field_index(schema, Name(1)), Some(0));
+        assert_eq!(overlay.view().record_field_index(schema, Name(2)), None);
+    }
+
+    #[test]
+    fn failed_defaults_append_hides_the_node_from_live_and_fresh_views() {
         const SCHEMA: RecordSchema = RecordSchema(7);
         const RECORD: PNode = PNode::Record(SCHEMA, List::EMPTY);
         let mut table = PortableTys::new_stable(
@@ -3214,6 +3321,44 @@ mod ptys_view_tests {
         let place = super::place_node(None, &mut index, &[], PNode::Bool).expect("place");
         assert!(place.finish(|| Err(super::table_full(super::Full))).is_err());
         assert!(index.node_index.probe(&[], &PNode::Bool).is_err());
+    }
+
+    #[test]
+    fn mapped_defaults_are_unique_ordered_nonzero_record_tags() {
+        let rec = encode_pnode(PNode::Record(RecordSchema(7), List::EMPTY));
+        let nodes = [rec, encode_pnode(PNode::Bool), rec];
+        let defaults = [[0, 1], [2, 4]];
+        let view = PTysView::new(&nodes, &[], &[], &[], &defaults);
+        view.validate().expect("ordered sparse tags");
+        assert_eq!(view.record_defaults_tag(PTy(0)), 1);
+        assert_eq!(view.record_defaults_tag(PTy(1)), 0);
+        assert_eq!(view.record_defaults_tag(PTy(2)), 4);
+        for bad in [[[0, 1], [0, 4]], [[2, 4], [0, 1]], [[0, 0], [2, 4]], [[0, 1], [1, 4]], [[0, 1], [3, 4]]] {
+            assert!(PTysView::new(&nodes, &[], &[], &[], &bad).validate().is_err());
+        }
+    }
+
+    #[test]
+    fn mapped_objects_reject_conflicting_principals_and_predicate_overflow() {
+        let nodes = [
+            encode_pnode(PNode::ExTrait(ItemKey(1), List::EMPTY)),
+            encode_pnode(PNode::ExTrait(ItemKey(2), List::EMPTY)),
+            encode_pnode(PNode::Dynamic(List { start: 0, len: 2 })),
+        ];
+        let src = PTysView::flat(&nodes, &[0, 1]);
+        assert!(src.validate().is_err());
+        let mut dst = PortableTys::new_in(heap().alloc());
+        assert!(dst.copy_from_view(src, PTy(2), None).is_err());
+        let preds = [0; super::MAX_OBJECT_PREDS + 1];
+        let list = List { start: 0, len: u32::try_from(preds.len()).expect("small list") };
+        let oversized = [nodes[0], encode_pnode(PNode::Dynamic(list))];
+        let src = PTysView::flat(&oversized, &preds);
+        let limit = super::CheckError::Limit(crate::error::Limit::ObjectPreds);
+        assert_eq!(src.validate(), Err(limit));
+        let mut children = std::vec::Vec::<PTy>::new();
+        assert_eq!(src.children_of(PNode::Dynamic(list), &mut children), Err(limit));
+        assert!(children.is_empty());
+        assert_eq!(dst.copy_from_view(src, PTy(1), None), Err(limit));
     }
 
     #[test]

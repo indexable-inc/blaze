@@ -196,6 +196,122 @@ fn only_foreign_non_exhaustive_enums_require_a_catch_all() {
 }
 
 #[test]
+fn listing_every_known_variant_needs_a_default_only_for_foreign_open_enums() {
+    for foreign in [false, true] {
+        let mut fx = Fx::new();
+        let (key, ty) = pair(&mut fx);
+        fx.set_attrs(key, TypeAttrs(TypeAttrs::NON_EXHAUSTIVE));
+        if foreign {
+            fx.set_foreign(key);
+        }
+        let f = owner(&mut fx, ty);
+        let mut b = Bb::new();
+        let x = b.param("value");
+        let scrutinee = b.local(x);
+        let a = b.path_pat(&["Pair", "A"]);
+        let z = b.path_pat(&["Pair", "B"]);
+        let either = b.or_pat(&[a, z]);
+        let arms = [
+            (either, None, b.block(&[], None)),
+            (b.wild(), Some(b.bool()), b.block(&[], None)),
+        ];
+        let root = b.match_guarded(scrutinee, &arms);
+        let c = super::check_body(&fx, &b, f, root, Plant::None, super::InferPlant::None);
+        assert_eq!(c.diags.len(), usize::from(foreign), "{:?}", c.diags);
+        assert_eq!(c.diags.iter().any(|d| d.code == super::DiagCode::NonExhaustiveMatch), foreign);
+        assert!(c.reads.holds(&Question::SameCrate(key)));
+    }
+}
+
+#[test]
+fn future_variant_must_be_covered_for_each_tuple_suffix() {
+    for complete in [false, true] {
+        let mut fx = Fx::new();
+        let (key, inner) = pair(&mut fx);
+        fx.set_attrs(key, TypeAttrs(TypeAttrs::NON_EXHAUSTIVE));
+        fx.set_foreign(key);
+        let boolean = fx.ty(PNode::Bool);
+        let tuple = fx.tuple(&[inner, boolean]);
+        let wrapper = fx.strukt("Wrapper", 0, &[("value", tuple)]);
+        let input = fx.adt(wrapper, &[]);
+        let f = owner(&mut fx, input);
+        let mut b = Bb::new();
+        let x = b.param("value");
+        let scrutinee = b.local(x);
+        let a = b.path_pat(&["Pair", "A"]);
+        let z = b.path_pat(&["Pair", "B"]);
+        let either = b.or_pat(&[a, z]);
+        let any = b.wild();
+        let known = b.tuple_pat(&[either, any]);
+        let known = b.struct_pat(&["Wrapper"], &[("value", known)], false);
+        let any = b.wild();
+        let suffix = if complete { b.wild() } else { b.lit_pat(crate::body::Lit::Bool(true)) };
+        let default = b.tuple_pat(&[any, suffix]);
+        let default = b.struct_pat(&["Wrapper"], &[("value", default)], false);
+        let arms = [(known, b.block(&[], None)), (default, b.block(&[], None))];
+        let root = b.match_(scrutinee, &arms);
+        let c = super::check_body(&fx, &b, f, root, Plant::None, super::InferPlant::None);
+        assert_eq!(c.diags.len(), usize::from(!complete), "{:?}", c.diags);
+        assert_eq!(c.diags.iter().any(|d| d.code == super::DiagCode::NonExhaustiveMatch), !complete);
+        assert!(c.reads.holds(&Question::SameCrate(key)));
+    }
+}
+
+#[test]
+fn open_enum_is_inhabited_even_without_a_live_variant() {
+    for empty in [false, true] {
+        let mut fx = Fx::new();
+        let never = fx.never();
+        let (key, _) = if empty {
+            fx.enum_full("Open", 0, &[])
+        } else {
+            fx.enum_full("Open", 0, &[("Dead", CtorKind::Tuple, &[("0", never)])])
+        };
+        fx.set_attrs(key, TypeAttrs(TypeAttrs::NON_EXHAUSTIVE));
+        fx.set_foreign(key);
+        let inner = fx.adt(key, &[]);
+        let (outer, _) = fx.enum_full("Outer", 0, &[
+            ("Unit", CtorKind::Unit, &[]),
+            ("Future", CtorKind::Tuple, &[("0", inner)]),
+        ]);
+        let input = fx.adt(outer, &[]);
+        let f = owner(&mut fx, input);
+        let mut b = Bb::new();
+        let x = b.param("value");
+        let scrutinee = b.local(x);
+        let arms = [(b.path_pat(&["Outer", "Unit"]), b.block(&[], None))];
+        let root = b.match_(scrutinee, &arms);
+        // The lint only sees Outer. The nested ownership query must come from
+        // the exhaustiveness proof and block publication until answered.
+        fx.withhold(Question::SameCrate(key));
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut tc = InferCtx::new_in(alloc);
+        let result = check_with(&b.view(f, root), &fx, &mut tc, &Needs::new_in(alloc), Plant::None, alloc).expect("check");
+        assert!(matches!(result, Outcome::Need(n) if n.questions.contains(&Question::SameCrate(key))));
+        fx.clear_withheld();
+        let c = super::check_body(&fx, &b, f, root, Plant::None, super::InferPlant::None);
+        assert!(c.diags.iter().any(|d| d.code == super::DiagCode::NonExhaustiveMatch));
+        assert!(c.reads.holds(&Question::SameCrate(key)));
+    }
+}
+
+#[test]
+fn a_private_never_field_cannot_prove_emptiness() {
+    let mut fx = Fx::new();
+    let never = fx.never();
+    let key = fx.strukt("Secret", 0, &[("hidden", never)]);
+    fx.hide_member(key, "hidden");
+    let ty = fx.adt(key, &[]);
+    let f = owner(&mut fx, ty);
+    let mut b = Bb::new();
+    let x = b.param("value");
+    let scrutinee = b.local(x);
+    let root = b.match_(scrutinee, &[]);
+    let c = super::check_body(&fx, &b, f, root, Plant::None, super::InferPlant::None);
+    assert!(c.diags.iter().any(|d| d.code == super::DiagCode::NonExhaustiveMatch));
+}
+
+#[test]
 fn if_let_and_while_let_are_not_matches() {
     let mut fx = Fx::new();
     let (_, ty) = pair(&mut fx);

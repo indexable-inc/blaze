@@ -10,7 +10,8 @@ use core::alloc::Allocator;
 use crate::body::RhsEvaluation;
 use crate::{
     AdjustKind, BodyView, CaptureKind, CaptureProj, CheckError, Checked, Def, Expr, ExprId,
-    List, Mutbl, Needs, Outcome, PNode, PTy, Pat, PatId, Places, Range, Stmt, TypeCtx, UnOp, World,
+    List, Mutbl, Needs, Outcome, PNode, PTy, Pat, PatId, Places, Range, Stmt, TypeCtx, UnOp,
+    UsingPassMode, World,
 };
 
 use super::{AdtCopyArgs, ClosureCopy, CopyWalk, Facts, Identity, Role, pty_is_copy};
@@ -83,13 +84,38 @@ pub fn emit_structural_air<A: Allocator + Copy, F: Facts>(
     lower.start(entry);
     for (index, &pat) in body.params.iter().enumerate() {
         let local = Local(index as u32 + 1);
-        if matches!(lower.node(lower.pat_ty(pat)?)?, PNode::OutRef(_)) {
+        let ty = lower.pat_ty(pat)?;
+        if matches!(lower.node(ty)?, PNode::OutRef(_)) {
             lower.builder.mark_out_param(local);
         }
-        let place = lower.builder.local(local.0);
+        let mut place = lower.builder.local(local.0);
+        if matches!(body.pats.get(pat.ix()), Some(Pat::Tuple { .. } | Pat::TupleStruct { .. }
+            | Pat::Struct { .. } | Pat::Record { .. } | Pat::Slice { .. }))
+        {
+            // Parameter patterns have no initializer expression. Only the head
+            // records the references removed before type checking the product.
+            let sig = facts.sig(body.owner).map_err(|_| INVALID)?;
+            let heads = facts.region_tys().unwrap_or_else(|| ck.types.view());
+            let PNode::FnPtr(list, _) = heads.node(sig.regions().col.ty()).map_err(|_| INVALID)? else {
+                return Err(INVALID);
+            };
+            let inputs = heads.list(list).map_err(|_| INVALID)?;
+            if !sig.well_formed() || sig.inputs() != args || inputs.len() != body.params.len() + 1 {
+                return Err(INVALID);
+            }
+            let mut input = inputs[index];
+            while let PNode::Ref(mutbl, inner) = heads.node(input).map_err(|_| INVALID)? {
+                if inner.0 >= input.0 {
+                    return Err(INVALID);
+                }
+                let mark = if mutbl == Mutbl::Not { PlaceMark::SharedDeref } else { PlaceMark::None };
+                place = lower.builder.project_in(place, Proj::Deref, mark);
+                input = inner;
+            }
+        }
         let span = lower.pat_span(pat);
         lower.cleanup.push(Cleanup::Local(local, span, false));
-        lower.bind(pat, Some(place))?;
+        lower.bind(pat, Some((place, ty)), false)?;
     }
     let ret = lower.builder.local(0);
     lower.expr(body.root, ret)?;
@@ -162,7 +188,12 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
                 facts: self.facts,
                 copy_memo: &[],
                 adt_args: AdtCopyArgs::Facts,
-                closures: ClosureCopy::Never,
+                closures: ClosureCopy::ByValueCaptures {
+                    owner: self.body.owner,
+                    ck: self.ck,
+                    cap_offsets: &[],
+                    cap_rows: &[],
+                },
                 alloc: self.alloc,
             },
             ty,
@@ -261,24 +292,36 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
     }
 
     fn deref(&mut self, place: Place, ty: PTy) -> Emit<Place> {
-        let (proj, mark) = match self.node(ty)? {
-            PNode::Adt(key, _) if self.facts.adt(key).is_some_and(|adt| adt.is_box) => {
-                (Proj::DerefBox, PlaceMark::None)
+        let node = self.node(ty)?;
+        let (proj, mark) = if let PNode::Adt(key, _) = node {
+            if !self.facts.adt(key).ok_or(INVALID)?.is_box {
+                return Err(INVALID);
             }
-            PNode::Ref(Mutbl::Not, _) | PNode::Ptr(..) => (Proj::Deref, PlaceMark::SharedDeref),
-            _ => (Proj::Deref, PlaceMark::None),
+            (Proj::DerefBox, PlaceMark::None)
+        } else if matches!(node, PNode::Ref(Mutbl::Not, _) | PNode::Ptr(..)) {
+            (Proj::Deref, PlaceMark::SharedDeref)
+        } else if matches!(node, PNode::Ref(Mutbl::Mut, _) | PNode::OutRef(_)) {
+            (Proj::Deref, PlaceMark::None)
+        } else {
+            return Err(INVALID);
         };
         Ok(self.builder.project_in(place, proj, mark))
     }
 
     fn field(&mut self, place: Place, ty: PTy, field: u32) -> Emit<Place> {
-        let mark = match self.node(ty)? {
-            PNode::Adt(key, _) if self.facts.adt(key).is_some_and(|adt| adt.drop_impl) => {
-                PlaceMark::DropField
+        let mut proj = Proj::Field(field);
+        let mut mark = PlaceMark::None;
+        if let PNode::Adt(key, _) = self.node(ty)? {
+            let adt = self.facts.adt(key).ok_or(INVALID)?;
+            if adt.drop_impl {
+                mark = PlaceMark::DropField;
             }
-            _ => PlaceMark::None,
-        };
-        Ok(self.builder.project_in(place, Proj::Field(field), mark))
+            if adt.union {
+                // Same overlapping projection as blaze-borrow::lower::field.
+                proj = Proj::Subslice { from: field, to: field, from_end: false };
+            }
+        }
+        Ok(self.builder.project_in(place, proj, mark))
     }
 
     fn path_place(&self, e: ExprId) -> bool {
@@ -295,19 +338,20 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
             Expr::Paren(inner) => return self.place(inner),
             Expr::Field { base, .. } | Expr::TupleField { base, .. } => {
                 let Some((place, base_ty)) = self.place(base)? else { return Ok(None) };
-                let field = match self.body.exprs[e.ix()] {
-                    Expr::TupleField { index, .. } => index,
-                    _ => {
-                        let row =
-                            self.ck.fields.column::<0>().binary_search(&e).map_err(|_| INVALID)?;
-                        self.ck.fields.column::<2>()[row]
-                    }
+                let field = if let Expr::TupleField { index, .. } = self.body.exprs[e.ix()] {
+                    index
+                } else {
+                    let row = self.ck.fields.column::<0>().binary_search(&e).map_err(|_| INVALID)?;
+                    self.ck.fields.column::<2>()[row]
                 };
                 self.field(place, base_ty, field)?
             }
             Expr::Index { base, index } => {
                 let Some((place, base_ty)) = self.place(base)? else { return Ok(None) };
                 self.discard(index)?;
+                if !self.open {
+                    return Ok(None);
+                }
                 let mark = if matches!(self.node(base_ty)?, PNode::Slice(_)) {
                     PlaceMark::SliceElement
                 } else {
@@ -319,7 +363,18 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
                 let Some((place, ptr)) = self.place(operand)? else { return Ok(None) };
                 self.deref(place, ptr)?
             }
-            _ => {
+            Expr::Missing | Expr::Lit(_) | Expr::Path(_) | Expr::Block { .. }
+            | Expr::If { .. } | Expr::Let { .. } | Expr::Match { .. } | Expr::Loop { .. }
+            | Expr::Break { .. } | Expr::Continue { .. } | Expr::Return { .. }
+            | Expr::Become { .. } | Expr::Call { .. } | Expr::MethodCall { .. }
+            | Expr::Unary { op: UnOp::Not | UnOp::Neg, .. } | Expr::Binary { .. }
+            | Expr::Assign { .. } | Expr::AssignOp { .. } | Expr::Ref { .. }
+            | Expr::Cast { .. } | Expr::Tuple { .. } | Expr::Array { .. } | Expr::Repeat { .. }
+            | Expr::Struct { .. } | Expr::Record { .. } | Expr::Closure { .. }
+            | Expr::FormatArgs { .. } | Expr::Await(_) | Expr::Do(_) | Expr::Defer(_)
+            | Expr::AsyncBlock { .. } | Expr::Underscore | Expr::OffsetOf { .. }
+            | Expr::RawRef { .. } | Expr::OutRef { .. } | Expr::ConstBlock { .. }
+            | Expr::Asm { .. } => {
                 let place = self.temp(e, Role::Value);
                 self.raw_expr(e, place)?;
                 place
@@ -350,7 +405,11 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
                     }
                     dest
                 }
-                _ => {
+                AdjustKind::NeverToAny | AdjustKind::ReifyFnPointer
+                | AdjustKind::ClosureFnPointer | AdjustKind::UnsafeFnPointer
+                | AdjustKind::MutToConstPointer | AdjustKind::Unsize
+                | AdjustKind::UnionInject { .. } | AdjustKind::UnionWiden
+                | AdjustKind::RecordProject | AdjustKind::UniformityWiden => {
                     let dest = self.temp(e, Role::Value);
                     self.builder.assign(dest, self.operand(place, ty)?, span);
                     dest
@@ -403,59 +462,144 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
         Ok(())
     }
 
-    fn bind(&mut self, root: PatId, root_source: Option<Place>) -> Emit<()> {
+    fn using_inputs(&mut self, call: ExprId, ops: &mut Vec<Operand, A>, span: Span) -> Emit<()> {
+        let ck = self.ck;
+        for arg in ck.call_using_args_of(call) {
+            if let UsingPassMode::CanonicalDefault { by_ref, .. } = arg.pass {
+                if by_ref {
+                    let witness = self.temp(call, Role::Value);
+                    self.builder.assign(witness, Operand::Const, span);
+                    let dest = self.temp(call, Role::Borrow);
+                    self.borrow(dest, witness, BorrowKind::Shared, span);
+                    ops.push(Operand::Move(dest));
+                } else {
+                    ops.push(Operand::Const);
+                }
+                continue;
+            }
+            let mut place = self.binding(arg.binding)?;
+            let ty = *ck.local_ty.get(arg.binding.ix()).ok_or(INVALID)?;
+            let (reborrow, mutbl) = match arg.pass {
+                UsingPassMode::CopyLocal => {
+                    ops.push(self.operand(place, ty)?);
+                    continue;
+                }
+                UsingPassMode::Borrow { mutbl } => (false, mutbl),
+                UsingPassMode::Reborrow { mutbl } => (true, mutbl),
+                UsingPassMode::Convert { reborrow, .. } | UsingPassMode::Unsize { reborrow } => {
+                    (reborrow, Mutbl::Not)
+                }
+                UsingPassMode::CanonicalDefault { .. } => return Err(INVALID),
+            };
+            if reborrow {
+                place = self.deref(place, ty)?;
+            }
+            let mut dest = self.temp(call, Role::Borrow);
+            self.borrow(dest, place, borrow_kind(mutbl), span);
+            if matches!(arg.pass, UsingPassMode::Convert { .. }) {
+                let result = self.temp(call, Role::Result);
+                self.builder.call(&[Operand::Copy(dest)], result, span);
+                dest = result;
+            }
+            ops.push(Operand::Move(dest));
+        }
+        Ok(())
+    }
+
+    fn bind(&mut self, root: PatId, root_source: Option<(Place, PTy)>, guarded: bool) -> Emit<()> {
+        enum Task {
+            Bind(PatId, Option<Place>, PTy),
+            Start(Block),
+            Finish(Block, Span),
+        }
+        // The pattern checker unifies same-name bindings in or-patterns.
+        // Each alternative initializes that local on its own CFG predecessor.
+        let mut named: blaze_hash::HashMap<crate::Name, Local, A> = blaze_hash::HashMap::new_in(self.alloc);
+        let mut alternatives = false;
         let mut work = Vec::new_in(self.alloc);
-        work.push((root, root_source));
-        while let Some((p, source)) = work.pop() {
+        let incoming = root_source.map_or(self.pat_ty(root)?, |s| s.1);
+        work.push(Task::Bind(root, root_source.map(|s| s.0), incoming));
+        while let Some(task) = work.pop() {
+            let (p, source, incoming) = match task {
+                Task::Bind(p, source, incoming) => (p, source, incoming),
+                Task::Start(block) => {
+                    self.start(block);
+                    continue;
+                }
+                Task::Finish(join, span) => {
+                    self.goto(join, span);
+                    continue;
+                }
+            };
             let span = self.pat_span(p);
             let ty = self.pat_ty(p)?;
             match *self.body.pats.get(p.ix()).ok_or(INVALID)? {
-                Pat::Bind { ann, sub, .. } => {
-                    let local = match self.bindings[p.ix()] {
+                Pat::Bind { ann, sub, name, .. } => {
+                    let local = match named.get(&name).copied() {
                         Some(local) => {
                             self.builder.stmt(StmtKind::StorageLive(local), span);
-                            self.cleanup.push(Cleanup::Local(local, span, true));
                             local
                         }
                         None => {
-                            let local = self.local(Identity::Binding(p), span);
-                            self.bindings[p.ix()] = Some(local);
-                            self.locals_by_pat.push((p, local));
+                            let local = if let Some(local) = self.bindings[p.ix()] {
+                                self.builder.stmt(StmtKind::StorageLive(local), span);
+                                self.cleanup.push(Cleanup::Local(local, span, true));
+                                local
+                            } else {
+                                self.local(Identity::Binding(p), span)
+                            };
+                            if alternatives {
+                                named.insert(name, local);
+                            }
                             local
                         }
                     };
+                    if self.bindings[p.ix()].is_none() {
+                        self.bindings[p.ix()] = Some(local);
+                        self.locals_by_pat.push((p, local));
+                    }
                     let dest = self.builder.local(local.0);
                     let binding_ty = *self.ck.local_ty.get(p.ix()).ok_or(INVALID)?;
                     if let Some(place) = source {
-                        let mode = ann.by_ref.or(match (self.node(ty)?, self.node(binding_ty)?) {
-                            (_, PNode::Ref(mutbl, inner)) if inner == ty && ty != binding_ty => {
-                                Some(mutbl)
-                            }
-                            _ => None,
-                        });
+                        let mode = if let PNode::Ref(mutbl, inner) = self.node(binding_ty)? {
+                            ann.by_ref.or((inner == ty && ty != binding_ty).then_some(mutbl))
+                        } else {
+                            ann.by_ref
+                        };
                         if let Some(mutbl) = mode {
                             self.borrow(dest, place, borrow_kind(mutbl), span);
                         } else {
-                            self.builder.assign(dest, self.operand(place, binding_ty)?, span);
+                            let operand = self.operand(place, binding_ty)?;
+                            // A guard can reject the arm. Until Stage A has guard
+                            // aliases, never move from the scrutinee before it passes.
+                            if guarded && matches!(operand, Operand::Move(_)) {
+                                return Err(INVALID);
+                            }
+                            self.builder.assign(dest, operand, span);
                         }
                     }
                     if let Some(sub) = sub {
-                        work.push((sub, source));
+                        work.push(Task::Bind(sub, source, incoming));
                     }
                 }
                 Pat::Ref { inner, .. } => {
                     let source = source.map(|place| self.deref(place, ty)).transpose()?;
-                    work.push((inner, source));
+                    let PNode::Ref(_, referent) = self.node(ty)? else { return Err(INVALID) };
+                    work.push(Task::Bind(inner, source, referent));
                 }
                 Pat::Tuple { elems, rest } | Pat::TupleStruct { elems, rest, .. } => {
-                    let (source, ty) = self.pattern_base(source, ty)?;
+                    let (source, ty) = self.pattern_base(source, incoming)?;
                     let (source, variant) = self.variant(p, source, ty)?;
-                    let count = match self.node(ty)? {
-                        PNode::Tuple(list) => list.len,
-                        PNode::Adt(key, _) => {
-                            self.facts.field_count(key, variant).unwrap_or(elems.len)
+                    let count = if let PNode::Tuple(list) = self.node(ty)? {
+                        list.len
+                    } else if let PNode::Adt(key, _) = self.node(ty)? {
+                        if rest.is_some_and(|r| r < elems.len) {
+                            self.facts.field_count(key, variant).ok_or(INVALID)?
+                        } else {
+                            elems.len
                         }
-                        _ => elems.len,
+                    } else {
+                        return Err(INVALID);
                     };
                     let elems = self.body.pat_lists.get(elems.range()).ok_or(INVALID)?;
                     let base = work.len();
@@ -466,34 +610,37 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
                         }
                         let place =
                             source.map(|place| self.field(place, ty, field)).transpose()?;
-                        work.push((child, place));
+                        let field_ty = self.field_pat_ty(ty, variant, field, child)?;
+                        work.push(Task::Bind(child, place, field_ty));
                     }
                     work[base..].reverse();
                 }
                 Pat::Struct { fields, .. } | Pat::Record { fields, .. } => {
-                    let (source, ty) = self.pattern_base(source, ty)?;
+                    let (source, ty) = self.pattern_base(source, incoming)?;
                     let (source, variant) = self.variant(p, source, ty)?;
                     let fields = self.body.field_pats.get(fields.range()).ok_or(INVALID)?;
                     let base = work.len();
                     for field in fields {
-                        let index = match self.node(ty)? {
-                            PNode::Adt(key, _) => self.facts.field(key, variant, field.name),
-                            PNode::Record(schema, _) => {
-                                self.ck.types.view().record_field_index(schema, field.name)
-                            }
-                            _ => None,
+                        let index = if let PNode::Adt(key, _) = self.node(ty)? {
+                            self.facts.field(key, variant, field.name)
+                        } else if let PNode::Record(schema, _) = self.node(ty)? {
+                            self.ck.types.view().record_field_index(schema, field.name)
+                        } else {
+                            return Err(INVALID);
                         };
-                        let place = match source {
-                            Some(place) => Some(self.field(place, ty, index.ok_or(INVALID)?)?),
-                            None => None,
-                        };
-                        work.push((field.pat, place));
+                        let index = index.ok_or(INVALID)?;
+                        let place = source.map(|place| self.field(place, ty, index)).transpose()?;
+                        let field_ty = self.field_pat_ty(ty, variant, index, field.pat)?;
+                        work.push(Task::Bind(field.pat, place, field_ty));
                     }
                     work[base..].reverse();
                 }
                 Pat::Slice { elems, rest } => {
-                    let (source, ty) = self.pattern_base(source, ty)?;
+                    let (source, ty) = self.pattern_base(source, incoming)?;
                     let slice = matches!(self.node(ty)?, PNode::Slice(_));
+                    let (PNode::Array(element, _) | PNode::Slice(element)) = self.node(ty)? else {
+                        return Err(INVALID);
+                    };
                     let elems = self.body.pat_lists.get(elems.range()).ok_or(INVALID)?;
                     let len = elems.len() as u32;
                     let min_length =
@@ -509,33 +656,70 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
                             Some(rest) if i > rest => {
                                 Proj::ConstantIndex { offset: len - i, min_length, from_end: true }
                             }
-                            _ => Proj::ConstantIndex { offset: i, min_length, from_end: false },
+                            Some(_) | None => Proj::ConstantIndex { offset: i, min_length, from_end: false },
                         };
                         let place =
                             source.map(|place| self.builder.project_in(place, proj, mark));
-                        work.push((child, place));
+                        let ty = if rest == Some(i) { self.pat_ty(child)? } else { element };
+                        work.push(Task::Bind(child, place, ty));
                     }
                     work[base..].reverse();
                 }
                 Pat::Or { alts } => {
+                    alternatives = true;
                     let alts = self.body.pat_lists.get(alts.range()).ok_or(INVALID)?;
-                    let (&first, _) = alts.split_first().ok_or(INVALID)?;
-                    work.push((first, source));
+                    let on = source.ok_or(INVALID)?;
+                    if alts.is_empty() {
+                        return Err(INVALID);
+                    }
+                    let join = self.builder.block();
+                    let mut targets = Vec::with_capacity_in(alts.len(), self.alloc);
+                    for _ in alts {
+                        targets.push(self.builder.block());
+                    }
+                    self.switch(on, &targets, span);
+                    work.push(Task::Start(join));
+                    for (&alt, &block) in alts.iter().zip(targets.iter()).rev() {
+                        work.push(Task::Finish(join, span));
+                        work.push(Task::Bind(alt, source, incoming));
+                        work.push(Task::Start(block));
+                    }
                 }
                 Pat::Lit(_)
                 | Pat::NegLit(_)
                 | Pat::Path(_)
                 | Pat::Range { .. }
                 | Pat::Regex { .. }
-                | Pat::Missing
                 | Pat::Wild => {
                     if let Some(place) = source {
                         self.builder.mention(place, span);
                     }
                 }
+                Pat::Missing => return Err(INVALID),
             }
         }
         Ok(())
+    }
+
+    // pat_ty is already peeled. Recover the incoming type before projecting
+    // through a nested product, where an implicit dereference changes the place.
+    fn field_pat_ty(&self, ty: PTy, variant: u32, field: u32, child: PatId) -> Emit<PTy> {
+        let tys = self.ck.types.view();
+        let node = self.node(ty)?;
+        if let PNode::Tuple(l) | PNode::Record(_, l) = node {
+            return tys.list(l).map_err(|_| INVALID)?.get(field as usize).copied().ok_or(INVALID);
+        }
+        let PNode::Adt(k, args) = node else { return Err(INVALID) };
+        if matches!(self.body.pats.get(child.ix()), Some(Pat::Bind { sub: None, .. } | Pat::Wild)) {
+            return self.pat_ty(child);
+        }
+        match self.facts.field_lead(k, variant, field) {
+            Some(super::FieldLead::Plain) => self.pat_ty(child),
+            Some(super::FieldLead::Param(i)) => {
+                tys.list(args).map_err(|_| INVALID)?.get(i as usize).copied().ok_or(INVALID)
+            }
+            Some(super::FieldLead::Ref { .. } | super::FieldLead::Unread) | None => Err(INVALID),
+        }
     }
 
     fn pattern_base(
@@ -544,6 +728,9 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
         mut ty: PTy,
     ) -> Emit<(Option<Place>, PTy)> {
         while let PNode::Ref(_, inner) = self.node(ty)? {
+            if inner.0 >= ty.0 {
+                return Err(INVALID);
+            }
             source = source.map(|place| self.deref(place, ty)).transpose()?;
             ty = inner;
         }
@@ -556,29 +743,30 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
         source: Option<Place>,
         ty: PTy,
     ) -> Emit<(Option<Place>, u32)> {
-        let row = self.ck.pat_defs.column::<0>().binary_search(&pat).ok();
-        let variant = match row.map(|row| self.ck.pat_defs.column::<1>()[row]) {
-            Some(Def::Ctor { variant, .. }) => variant,
-            _ => 0,
-        };
-        let source = match self.node(ty)? {
-            PNode::Adt(key, _) if self.facts.adt(key).is_some_and(|adt| adt.is_enum) => {
-                source.map(|place| self.builder.project(place, Proj::Downcast(variant)))
+        if let PNode::Adt(key, _) = self.node(ty)? {
+            if self.facts.adt(key).ok_or(INVALID)?.is_enum {
+                let row = self.ck.pat_defs.column::<0>().binary_search(&pat).map_err(|_| INVALID)?;
+                let Def::Ctor { adt, variant, .. } = self.ck.pat_defs.column::<1>()[row] else {
+                    return Err(INVALID);
+                };
+                if adt != key {
+                    return Err(INVALID);
+                }
+                return Ok((source.map(|p| self.builder.project(p, Proj::Downcast(variant))), variant));
             }
-            _ => source,
-        };
-        Ok((source, variant))
+        }
+        Ok((source, 0))
     }
 
     fn init_pattern(&mut self, p: PatId, init: Option<ExprId>, else_: Option<ExprId>) -> Emit<()> {
         let source = match init {
-            Some(e) => self.place(e)?.map(|(place, _)| place),
+            Some(e) => self.place(e)?,
             None => None,
         };
         if !self.open {
             return Ok(());
         }
-        if let (Some(place), Some(other)) = (source, else_) {
+        if let (Some((place, _)), Some(other)) = (source, else_) {
             let success = self.builder.block();
             let failure = self.builder.block();
             let span = self.pat_span(p);
@@ -590,7 +778,7 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
             }
             self.start(success);
         }
-        self.bind(p, source)
+        self.bind(p, source, false)
     }
 
     fn block(&mut self, stmts: List, tail: Option<ExprId>, dest: Place, span: Span) -> Emit<()> {
@@ -631,15 +819,12 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
         span: Span,
     ) -> Emit<()> {
         let mark = self.cleanup.len();
-        let (on, binding) = match *self.body.exprs.get(cond.ix()).ok_or(INVALID)? {
-            Expr::Let { pat, init } => {
-                let Some((on, _)) = self.place(init)? else { return self.leave(mark) };
-                (on, Some(pat))
-            }
-            _ => {
-                let Some((on, _)) = self.place(cond)? else { return self.leave(mark) };
-                (on, None)
-            }
+        let (on, binding) = if let Expr::Let { pat, init } = *self.body.exprs.get(cond.ix()).ok_or(INVALID)? {
+            let Some((on, ty)) = self.place(init)? else { return self.leave(mark) };
+            (on, Some((pat, ty)))
+        } else {
+            let Some((on, _)) = self.place(cond)? else { return self.leave(mark) };
+            (on, None)
         };
         let yes = self.builder.block();
         let no = self.builder.block();
@@ -647,8 +832,8 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
         let branch = self.cleanup.len();
         self.switch(on, &[yes, no], span);
         self.start(yes);
-        if let Some(pat) = binding {
-            self.bind(pat, Some(on))?;
+        if let Some((pat, ty)) = binding {
+            self.bind(pat, Some((on, ty)), false)?;
         }
         self.expr(then, dest)?;
         self.leave(branch)?;
@@ -671,7 +856,7 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
 
     fn match_expr(&mut self, scrutinee: ExprId, arms: List, dest: Place, span: Span) -> Emit<()> {
         let mark = self.cleanup.len();
-        let Some((on, _)) = self.place(scrutinee)? else { return self.leave(mark) };
+        let Some((on, ty)) = self.place(scrutinee)? else { return self.leave(mark) };
         let arms = self.body.arms.get(arms.range()).ok_or(INVALID)?;
         let join = self.builder.block();
         let mut live = false;
@@ -681,7 +866,7 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
             let branch = self.cleanup.len();
             self.switch(on, &[matched, next], self.pat_span(arm.pat));
             self.start(matched);
-            self.bind(arm.pat, Some(on))?;
+            self.bind(arm.pat, Some((on, ty)), arm.guard.is_some())?;
             if let Some(guard) = arm.guard {
                 if let Some((guard, _)) = self.place(guard)? {
                     let accepted = self.builder.block();
@@ -733,7 +918,7 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
                 place = match capture.proj(ck, i).ok_or(INVALID)?.0 {
                     CaptureProj::Deref => self.deref(place, ty)?,
                     CaptureProj::Field { variant, field } => {
-                        if matches!(self.node(ty)?, PNode::Adt(key, _) if self.facts.adt(key).is_some_and(|adt| adt.is_enum))
+                        if matches!(self.node(ty)?, PNode::Adt(key, _) if self.facts.adt(key).ok_or(INVALID)?.is_enum)
                         {
                             place = self.builder.project(place, Proj::Downcast(variant));
                         }
@@ -746,7 +931,7 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
                 CaptureKind::ByValue => {
                     ops.push(self.operand(place, capture.place_ty(ck).ok_or(INVALID)?)?)
                 }
-                how => {
+                how @ (CaptureKind::ByRef | CaptureKind::ByMutRef) => {
                     let temp = self.temp(e, Role::Borrow);
                     let kind = if how == CaptureKind::ByRef {
                         BorrowKind::Shared
@@ -809,13 +994,13 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
             }
             Expr::Ref { operand, .. } | Expr::OutRef { operand } | Expr::RawRef { operand, .. } => {
                 let Some((place, _)) = self.place(operand)? else { return Ok(()) };
-                match self.body.exprs[e.ix()] {
-                    Expr::Ref { mutbl, .. } => self.borrow(dest, place, borrow_kind(mutbl), span),
-                    Expr::OutRef { .. } => self.borrow(dest, place, BorrowKind::Out, span),
-                    _ => {
-                        self.builder.mention(place, span);
-                        self.builder.assign(dest, Operand::Const, span);
-                    }
+                if let Expr::Ref { mutbl, .. } = self.body.exprs[e.ix()] {
+                    self.borrow(dest, place, borrow_kind(mutbl), span);
+                } else if matches!(self.body.exprs[e.ix()], Expr::OutRef { .. }) {
+                    self.borrow(dest, place, BorrowKind::Out, span);
+                } else {
+                    self.builder.mention(place, span);
+                    self.builder.assign(dest, Operand::Const, span);
                 }
             }
             Expr::Assign { lhs, rhs } | Expr::AssignOp { lhs, rhs, .. } => {
@@ -849,6 +1034,7 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
                 self.inputs(&[callee], &mut ops)?;
                 self.inputs(args, &mut ops)?;
                 if self.open {
+                    self.using_inputs(e, &mut ops, span)?;
                     self.builder.call(&ops, dest, span);
                     if matches!(self.node(self.expr_ty(e)?)?, PNode::Never) {
                         self.abort(span);
@@ -980,16 +1166,19 @@ mod tests {
         BodyView, ExprId, InferCtx, ItemKey, Mutbl, Name, Needs, PNode, PTy, PTys, PatId,
     };
 
-    struct StructuralFacts;
+    #[derive(Default)]
+    struct StructuralFacts {
+        union: Option<ItemKey>,
+    }
 
     impl Facts for StructuralFacts {
-        fn adt(&self, _: ItemKey) -> Option<AdtFacts> {
+        fn adt(&self, key: ItemKey) -> Option<AdtFacts> {
             Some(AdtFacts {
                 copy: false,
                 drop_impl: false,
                 needs_drop: true,
                 lifetimes: 0,
-                union: false,
+                union: self.union == Some(key),
                 is_enum: false,
                 is_box: false,
             })
@@ -1070,6 +1259,10 @@ mod tests {
     }
 
     fn emit(fx: &Fx, body: &BodyView<'_>) -> EmittedBorrowAir<Alloc<'static>> {
+        emit_with(fx, body, &StructuralFacts::default())
+    }
+
+    fn emit_with(fx: &Fx, body: &BodyView<'_>, facts: &StructuralFacts) -> EmittedBorrowAir<Alloc<'static>> {
         let alloc = blaze_own::testing::heap().alloc();
         let mut cx = InferCtx::new_in(alloc);
         let result = check_with_borrow_air(
@@ -1078,7 +1271,7 @@ mod tests {
             &mut cx,
             &Needs::new_in(alloc),
             alloc,
-            &StructuralFacts,
+            facts,
             alloc,
         )
         .expect("check");
@@ -1091,13 +1284,199 @@ mod tests {
         };
         let integrated = air.expect("integrated emission");
         let direct =
-            checked.into_borrow_air(body, &StructuralFacts, alloc).expect("direct emission");
+            checked.into_borrow_air(body, facts, alloc).expect("direct emission");
         assert_eq!(&integrated.air.stmts[..], &direct.air.stmts[..]);
         integrated
     }
 
     fn binding(emitted: &EmittedBorrowAir<Alloc<'_>>, pat: PatId) -> Local {
         emitted.locals_by_pat.iter().find(|&&(p, _)| p == pat).expect("binding").1
+    }
+
+    #[test]
+    fn drop_walk_visits_unsized_slice_elements() {
+        use crate::borrow_air::{ClosureDrop, DropWalk, pty_needs_drop};
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut fx = Fx::new();
+        let token = fx.strukt("Token", 0, &[]);
+        let token = fx.adt(token, &[]);
+        let slice = fx.ty(PNode::Slice(token));
+        let nested = fx.tuple(&[slice]);
+        let scalar = fx.u32();
+        let plain = fx.ty(PNode::Slice(scalar));
+        let tys = fx.t.view();
+        for (root, expected) in [(slice, true), (nested, true), (plain, false)] {
+            let drops = pty_needs_drop(
+                DropWalk {
+                    facts: &StructuralFacts::default(),
+                    copy_memo: &[],
+                    drop_memo: &[],
+                    closures: ClosureDrop::Ignore,
+                    alloc,
+                },
+                root,
+                || Ok(false),
+                |t| Some(tys.node(t).expect("fixture type")),
+                |l| Some(tys.list(l).expect("fixture arguments")),
+                |err| err,
+            );
+            assert_eq!(drops, Ok(expected));
+        }
+    }
+
+    #[test]
+    fn signature_shape_rejects_holes_and_shares_the_column_budget() {
+        use crate::borrow_air::{ShapeBuf, ShapeRefusal, read_shape};
+        use crate::regions::{Arity, Count, MOST_REGION_STEPS};
+
+        struct Counts;
+        impl Arity for Counts {
+            fn adt_lifetimes(&self, _: ItemKey) -> Count { Count::Known(u32::MAX) }
+            fn trait_lifetimes(&self, _: ItemKey) -> Count { Count::NotKnown }
+            fn opaque_captures(&self, _: ItemKey) -> Count { Count::Known(MOST_REGION_STEPS) }
+            fn alias_lifetimes(&self, _: ItemKey, _: Name) -> Count { Count::NotKnown }
+        }
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut shape = ShapeBuf::new_in(alloc);
+        let mut fx = Fx::new();
+        let hole = fx.ty(PNode::Infer);
+        let ty = fx.u32();
+        let key = fx.strukt("Many", 0, &[]);
+        let many = fx.adt(key, &[]);
+        let borrowed = fx.r(Mutbl::Not, ty);
+        let opaque = fx.ty(PNode::Opaque(key, crate::List::EMPTY));
+        let tys = fx.t.view();
+        assert_eq!(read_shape(tys, &[hole], ty, &Counts, &mut shape, alloc),
+            Err(ShapeRefusal::Unnameable { part: 0 }));
+        assert_eq!(read_shape(tys, &[], many, &Counts, &mut shape, alloc),
+            Err(ShapeRefusal::Bound { part: 0 }));
+        assert_eq!(read_shape(tys, &[opaque], borrowed, &Counts, &mut shape, alloc),
+            Err(ShapeRefusal::Bound { part: 1 }));
+        let inputs = vec![ty; MOST_REGION_STEPS as usize - 1];
+        assert_eq!(read_shape(tys, &inputs, ty, &Counts, &mut shape, alloc),
+            Err(ShapeRefusal::Bound { part: MOST_REGION_STEPS - 1 }));
+        assert_eq!(read_shape(tys, &inputs[1..], ty, &Counts, &mut shape, alloc), Ok(()));
+    }
+
+    #[test]
+    fn or_pattern_initializes_one_local_from_both_borrowed_fields() {
+        let mut fx = Fx::new();
+        let number = fx.u32();
+        let boolean = fx.ty(PNode::Bool);
+        let tuple = fx.tuple(&[boolean, number, number]);
+        let borrowed = fx.r(Mutbl::Not, tuple);
+        let unit = fx.unit();
+        let owner = fx.func("f", 0, &[borrowed], unit, vec![]);
+        fx.finish();
+
+        let mut b = Bb::new();
+        let arg = b.param("arg");
+        let scrutinee = b.local(arg);
+        let yes = b.lit_pat(crate::body::Lit::Bool(true));
+        let no = b.lit_pat(crate::body::Lit::Bool(false));
+        let left = b.bind("x");
+        let right = b.bind("x");
+        let wild = b.wild();
+        let a = b.tuple_pat(&[yes, left, wild]);
+        let wild = b.wild();
+        let z = b.tuple_pat(&[no, wild, right]);
+        let pat = b.or_pat(&[a, z]);
+        let body = b.block(&[], None);
+        let root = b.match_(scrutinee, &[(pat, body)]);
+        let emitted = emit(&fx, &b.view(owner, root));
+        let air = &emitted.air;
+        let local = binding(&emitted, left);
+        assert_eq!(local, binding(&emitted, right));
+        assert_eq!(air.loans.len(), 2);
+        for (i, loan) in air.loans.iter().enumerate() {
+            let row = air.place(loan.place);
+            assert_eq!(row.proj, Some(Proj::Field(i as u32 + 1)));
+            assert!(air.place(row.parent.expect("deref")).of_shared_ref);
+        }
+        assert_eq!(air.stmts.iter().filter(|s| s.kind == StmtKind::StorageLive(local)).count(), 2);
+        assert_eq!(air.stmts.iter().filter(|s| s.kind == StmtKind::StorageDead(local)).count(), 1);
+    }
+
+    #[test]
+    fn guard_must_not_consume_scrutinee_before_acceptance() {
+        let mut fx = Fx::new();
+        let key = fx.strukt("Token", 0, &[]);
+        let token = fx.adt(key, &[]);
+        let unit = fx.unit();
+        let owner = fx.func("f", 0, &[token], unit, vec![]);
+        fx.finish();
+        let mut b = Bb::new();
+        let arg = b.param("arg");
+        let scrutinee = b.local(arg);
+        let x = b.bind("x");
+        let wild = b.wild();
+        let guard = b.bool();
+        let first = b.block(&[], None);
+        let second = b.block(&[], None);
+        let root = b.match_guarded(scrutinee, &[(x, Some(guard), first), (wild, None, second)]);
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut cx = InferCtx::new_in(alloc);
+        let result = check_with_borrow_air(
+            &b.view(owner, root), &fx, &mut cx, &Needs::new_in(alloc), alloc, &StructuralFacts::default(), alloc,
+        ).expect("check");
+        assert!(matches!(result, BorrowAirOutcome::Done { air: Err(super::INVALID), .. }));
+    }
+
+    #[test]
+    fn implicit_capability_argument_borrows_the_lexical_binding() {
+        let mut fx = Fx::new();
+        let key = fx.strukt("Arena", 0, &[]);
+        let arena = fx.adt(key, &[]);
+        let borrowed = fx.r(Mutbl::Not, arena);
+        let unit = fx.unit();
+        fx.func("mk", 0, &[], arena, vec![]);
+        let consume = fx.func("consume", 0, &[borrowed], unit, vec![]);
+        fx.set_using_params(consume, &[crate::world::UsingParam {
+            name: Name::of("alloc"), param_index: 0, mutbl: Mutbl::Not,
+        }]);
+        let owner = fx.func("f", 0, &[], unit, vec![]);
+        fx.finish();
+        let mut b = Bb::new();
+        let arena = b.bind("arena");
+        let mk = b.path(&["mk"]);
+        let init = b.call(mk, &[]);
+        let stmt = b.let_(arena, None, init);
+        b.mark_region(stmt);
+        let consume = b.path(&["consume"]);
+        let call = b.call(consume, &[]);
+        let root = b.block(&[stmt], Some(call));
+        let emitted = emit(&fx, &b.view(owner, root));
+        let air = &emitted.air;
+        let place = air.local_place(binding(&emitted, arena));
+        assert!(air.loans.iter().any(|l| l.kind == BorrowKind::Shared && l.place == place));
+        assert!(air.stmts.iter().any(|s| matches!(s.kind,
+            StmtKind::Call { args, .. } if air.ops(args).len() == 2)));
+    }
+
+    #[test]
+    fn union_fields_use_overlapping_projections() {
+        let mut fx = Fx::new();
+        let number = fx.u32();
+        let union = fx.union_("Bits", &[("a", number), ("b", number)]);
+        let bits = fx.adt(union, &[]);
+        let pair = fx.tuple(&[number, number]);
+        let owner = fx.func("f", 0, &[bits], pair, vec![]);
+        fx.finish();
+        let mut b = Bb::new();
+        let x = b.param("x");
+        let a = b.local(x);
+        let a = b.field_expr(a, "a");
+        let z = b.local(x);
+        let z = b.field_expr(z, "b");
+        let root = b.tuple(&[a, z]);
+        let emitted = emit_with(&fx, &b.view(owner, root), &StructuralFacts { union: Some(union) });
+        let air = &emitted.air;
+        for i in 0..2 {
+            let proj = Proj::Subslice { from: i, to: i, from_end: false };
+            assert!(air.stmts.iter().any(|s| matches!(s.kind,
+                StmtKind::Assign { value: Value::Use(Operand::Copy(p)), .. } if air.place(p).proj == Some(proj))));
+        }
     }
 
     #[test]
@@ -1172,13 +1551,11 @@ mod tests {
         let emitted = emit(&fx, &b.view(owner, root));
         let air = &emitted.air;
         let local = binding(&emitted, x);
-        let mut moved = air.stmts.iter().filter_map(|s| match s.kind {
-            StmtKind::Assign { value: Value::Use(Operand::Move(p)), .. }
-                if air.place(p).local == local =>
-            {
-                Some(air.place(p).proj)
+        let mut moved = air.stmts.iter().filter_map(|s| {
+            if let StmtKind::Assign { value: Value::Use(Operand::Move(p)), .. } = s.kind {
+                return (air.place(p).local == local).then_some(air.place(p).proj);
             }
-            _ => None,
+            None
         });
         assert_eq!(moved.next(), Some(Some(Proj::Field(0))));
         assert_eq!(moved.next(), None);

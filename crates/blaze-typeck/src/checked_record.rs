@@ -275,8 +275,7 @@ pub enum CheckedRecordError {
     /// The list rows do not cover the list entries in order: row `row` starts at `start`
     /// where the rows before it end at `expected`.
     ListRows { row: u32, start: u32, expected: u32 },
-    /// Re-interning the type table did not give the record's index back (a repeated node or
-    /// list: the table was not hash-consed).
+    /// Re-interning a type or list changed its index, or a capture owner was out of order.
     NotCanonical { column: &'static str, row: u32 },
     /// The type table refused a node or list.
     Types(CheckError),
@@ -298,7 +297,7 @@ impl core::fmt::Display for CheckedRecordError {
                 write!(f, "{AT}: row {row} of `{column}` names the list {start}+{len}, outside the list entries")
             }
             CheckedRecordError::ListRows { row, start, expected } => write!(f, "{AT}: list row {row} starts at {start}, where the rows before it end at {expected}"),
-            CheckedRecordError::NotCanonical { column, row } => write!(f, "{AT}: row {row} of `{column}` is not at the index re-interning gives it"),
+            CheckedRecordError::NotCanonical { column, row } => write!(f, "{AT}: row {row} of `{column}` is out of canonical order"),
             CheckedRecordError::Types(e) => write!(f, "{AT}: the type table refused a row: {e:?}"),
         }
     }
@@ -389,6 +388,15 @@ impl<'r> Get<'r> {
     }
     fn u32(&mut self) -> Result<u32, E> {
         Ok(u32::from_le_bytes(self.take()?))
+    }
+    /// Both capture tables are searched by owner with partition_point.
+    fn capture_owner(&mut self, previous: &mut Option<ExprId>) -> Result<ExprId, E> {
+        let owner = ExprId(self.u32()?);
+        if previous.is_some_and(|old| old > owner) {
+            return Err(E::NotCanonical { column: self.col.name(), row: self.n });
+        }
+        *previous = Some(owner);
+        Ok(owner)
     }
     fn u64(&mut self) -> Result<u64, E> {
         Ok(u64::from_le_bytes(self.take()?))
@@ -1942,8 +1950,9 @@ impl<'r> CheckedRecord<'r> {
             Ok(())
         })?;
         let mut captures = if soa_for(Col::Captures) > 0 { Soa::with_capacity_in(soa_for(Col::Captures), alloc) } else { Soa::new_in(alloc) };
+        let mut previous_owner = None;
         self.each(Col::Captures, |g| {
-            let e = ExprId(g.u32()?);
+            let e = g.capture_owner(&mut previous_owner)?;
             let p = PatId(g.u32()?);
             let t = g.u8()?;
             let k = match t {
@@ -1968,8 +1977,9 @@ impl<'r> CheckedRecord<'r> {
         })?;
         let mut capture_places = if soa_for(Col::CapturePlaces) > 0 { Soa::with_capacity_in(soa_for(Col::CapturePlaces), alloc) } else { Soa::new_in(alloc) };
         let n_projs = capture_projs.len() as u64;
+        let mut previous_owner = None;
         self.each(Col::CapturePlaces, |g| {
-            let e = ExprId(g.u32()?);
+            let e = g.capture_owner(&mut previous_owner)?;
             let p = PatId(g.u32()?);
             let start = g.u32()?;
             let len = g.u32()?;

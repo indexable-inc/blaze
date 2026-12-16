@@ -20,9 +20,8 @@
 //! (rules/mut_places.rs, rustc's `convert_place_derefs_to_mutable`; `Checked::index_mut`).
 //!
 //! Privacy: autoderef passes a field the body may not name ([`World::member_visible`]) to find
-//! a visible one of the name at a later step; when none is found the first private match is
-//! taken with NO finding (OPEN: rustc's E0616 there). `offset_of!` refuses a private field as
-//! E0616.
+//! a visible one of the name at a later step. If none is found, report E0616 and use the
+//! first private field's type for recovery. `offset_of!` reports E0616 immediately.
 
 use crate::diag::{About, At, DiagCode};
 use crate::error::{CheckError, Malformed, ParamSite, Stop};
@@ -65,7 +64,7 @@ impl<'b, 'w, 'c, W: World, C: TypeCtx> Machine<'b, 'w, 'c, '_, W, C> {
             return Ok(Flow::Done(self.common.err));
         }
         let (steps, limit) = self.autoderef(base_ty, false)?;
-        let mut first_private: Option<(usize, crate::ids::ItemKey, crate::ty::TyList, usize)> = None;
+        let mut first_private = None;
         for (i, step) in steps.iter().enumerate() {
             let found = match self.view(step.ty) {
                 TyView::Tuple(l) if name.is_none() => {
@@ -73,9 +72,7 @@ impl<'b, 'w, 'c, W: World, C: TypeCtx> Machine<'b, 'w, 'c, '_, W, C> {
                 }
                 TyView::Record(schema, l) if name.is_some() => {
                     if let Some(want) = name {
-                        if let Some(at) = self.record_field_index(schema, want)
-                            && at < self.ty.list_len(l)
-                        {
+                        if let Some(at) = self.record_field_index(schema, want).filter(|&at| at < self.ty.list_len(l)) {
                             Some((self.ty.list_get(l, at), 0, at, false))
                         } else if let Some((ty, at)) = self.open_record_tail_field(step.ty, want)? {
                             Some((ty, 0, at, false))
@@ -92,8 +89,10 @@ impl<'b, 'w, 'c, W: World, C: TypeCtx> Machine<'b, 'w, 'c, '_, W, C> {
                         None
                     } else {
                         let want = name.unwrap_or(Name::of_index(index));
-                        let Some(v) = adt.variants.first() else { continue };
-                        let fields = adt.fields.get(v.fields.range()).unwrap_or(&[]);
+                        let v = adt.variants.first().ok_or(CheckError::Malformed(Malformed::List {
+                            column: "ADT variants", start: 0, len: 1,
+                        }))?;
+                        let fields = adt.checked_fields(v)?;
                         match self.find_adt_field(k, 0, fields, want).map(|idx| idx as usize) {
                             Some(at) => {
                                 // Skip inaccessible fields of wrapper structs (e.g.
@@ -103,7 +102,7 @@ impl<'b, 'w, 'c, W: World, C: TypeCtx> Machine<'b, 'w, 'c, '_, W, C> {
                                 // field of that name, it is E0616 there.
                                 if !self.reads.member_visible(k, want)? {
                                     if first_private.is_none() {
-                                        first_private = Some((i, k, args, at));
+                                        first_private = Some((i, k, args, at, adt, fields[at]));
                                     }
                                     None
                                 } else {
@@ -122,7 +121,14 @@ impl<'b, 'w, 'c, W: World, C: TypeCtx> Machine<'b, 'w, 'c, '_, W, C> {
                         }
                     }
                 }
-                _ => None,
+                TyView::Tuple(_) | TyView::Record(..) | TyView::Bool | TyView::Char | TyView::Int(_)
+                | TyView::Uint(_) | TyView::Float(_) | TyView::Str | TyView::Never | TyView::Union(_)
+                | TyView::Ref(..) | TyView::OutRef(_) | TyView::Ptr(..) | TyView::Array(..) | TyView::Slice(_)
+                | TyView::Pat(..) | TyView::FnDef(..) | TyView::FnPtr(..) | TyView::Closure(..)
+                | TyView::ClosureOf { .. } | TyView::CoroutineOf { .. } | TyView::Future(..) | TyView::Param(_)
+                | TyView::Alias { .. } | TyView::Opaque(..) | TyView::Infer(_) | TyView::Error
+                | TyView::ConstValue { .. } | TyView::ConstParam(_) | TyView::ConstInfer(_) | TyView::Dynamic(_)
+                | TyView::ExTrait(..) | TyView::ExProj { .. } | TyView::ExAuto(_) | TyView::Foreign(_) => None,
             };
             if let Some((ty, variant, at, union_)) = found {
                 self.adjust_autoderef(base, &steps, i);
@@ -135,11 +141,7 @@ impl<'b, 'w, 'c, W: World, C: TypeCtx> Machine<'b, 'w, 'c, '_, W, C> {
                 return Ok(Flow::Done(ty));
             }
         }
-        if let Some((i, k, args, at)) = first_private
-            && let Some(adt) = self.field_adt(k)?
-            && let Some(v) = adt.variants.first()
-            && let Some(field) = adt.fields.get(v.fields.range()).and_then(|fs| fs.get(at)).copied()
-        {
+        if let Some((i, k, args, at, adt, field)) = first_private {
             // E0616 (rustc's `ban_private_field_access`: "field `{}` of {} `{}` is private"):
             // autoderef found the field only where the body may not name it (the Reference,
             // "Visibility and privacy"). The field's type is still given, so one private
@@ -222,10 +224,10 @@ impl<'b, 'w, 'c, W: World, C: TypeCtx> Machine<'b, 'w, 'c, '_, W, C> {
                     }
                     Some(adt) => {
                         let var_idx = variant.unwrap_or(0);
-                        let fs = match adt.variants.get(var_idx) {
-                            Some(v) => adt.fields.get(v.fields.range()).unwrap_or(&[]),
-                            None => &[],
-                        };
+                        let v = adt.variants.get(var_idx).ok_or(CheckError::Malformed(Malformed::List {
+                            column: "ADT variants", start: var_idx as u32, len: 1,
+                        }))?;
+                        let fs = adt.checked_fields(v)?;
                         match self.find_adt_field(k, var_idx as u32, fs, want).map(|i| i as usize) {
                             Some(_) if adt.kind != AdtKind::Enum && !self.reads.member_visible(k, want)? => {
                                 // E0616: a field the body may not name. Not autoderef's
@@ -242,7 +244,14 @@ impl<'b, 'w, 'c, W: World, C: TypeCtx> Machine<'b, 'w, 'c, '_, W, C> {
                     }
                     None => None,
                 },
-                _ => None,
+                TyView::Tuple(_) | TyView::Record(..) | TyView::Bool | TyView::Char | TyView::Int(_)
+                | TyView::Uint(_) | TyView::Float(_) | TyView::Str | TyView::Never | TyView::Union(_)
+                | TyView::Ref(..) | TyView::OutRef(_) | TyView::Ptr(..) | TyView::Array(..) | TyView::Slice(_)
+                | TyView::Pat(..) | TyView::FnDef(..) | TyView::FnPtr(..) | TyView::Closure(..)
+                | TyView::ClosureOf { .. } | TyView::CoroutineOf { .. } | TyView::Future(..) | TyView::Param(_)
+                | TyView::Alias { .. } | TyView::Opaque(..) | TyView::Infer(_) | TyView::Error
+                | TyView::ConstValue { .. } | TyView::ConstParam(_) | TyView::ConstInfer(_) | TyView::Dynamic(_)
+                | TyView::ExTrait(..) | TyView::ExProj { .. } | TyView::ExAuto(_) | TyView::Foreign(_) => None,
             };
             match next {
                 Some(t) => cur = t,

@@ -42,12 +42,10 @@
 //! hold, the program writes or uniquely borrows through `Index::index`'s shared reference:
 //! E0596 (rustc's borrow check: "cannot borrow data in an index of `T` as mutable"), except
 //! below a raw pointer's dereference (`*v[0] = x` with `v[0]: *mut T`), where the index's place
-//! is only read for the pointer and `Index::index` is right, as rustc's
-//! `try_mutable_overloaded_place_op` leaves it there. The derefs of the indexed base are
+//! is only read for the pointer even when `IndexMut` exists. The derefs of a directly indexed base are
 //! upgraded too: `b[0] = 2` through a `DerefMut` wrapper records `*DerefMut` on `b`.
 //!
-//! Linear in the body: each expression joins a chain at most twice (once below a raw pointer,
-//! once directly; a marked expression's chain below is marked already, as strongly), and the
+//! Linear in the body: each expression joins a mutable chain at most once, and the
 //! adjustments are scanned once. No recursion: work lists.
 
 use blaze_own::{Alloc, Vec};
@@ -60,15 +58,6 @@ use crate::ids::{ExprId, ItemKey, LangItem, Mutbl, PatId, UintTy};
 use crate::machine::Machine;
 use crate::ty::{Cause, Goal, Ty, TyView, TypeCtx};
 use crate::world::World;
-
-/// An expression no mutable place goes through.
-const UNUSED: u8 = 0;
-/// Part of a mutable place only below a raw pointer's dereference (`*p` with `p: *mut T` read
-/// out of it): the place itself is only read, for the pointer.
-const THROUGH_RAW: u8 = 1;
-/// Part of a mutable place with no raw pointer's dereference between it and the root: written
-/// or uniquely borrowed itself.
-const DIRECT: u8 = 2;
 
 impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// Proofs may write their own mutable bindings. A reference stored in
@@ -96,12 +85,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             return Ok(());
         }
         let n = self.body.exprs.len();
-        // Per expression: `UNUSED`, `THROUGH_RAW` (a mutable place only below a raw pointer's
-        // dereference) or `DIRECT` (the module doc's "IndexMut").
-        let mut mutable: Vec<u8, Alloc<'a>> = Vec::new_in(self.alloc);
-        for _ in 0..n {
-            mutable.push(UNUSED);
-        }
+        let mut mutable = Vec::with_capacity_in(n, self.alloc);
+        mutable.resize(n, false);
         let mut roots: Vec<ExprId, Alloc<'a>> = Vec::new_in(self.alloc);
         self.mutable_roots(&mut roots)?;
         while let Some(root) = roots.pop() {
@@ -110,17 +95,15 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 continue;
             }
             let mut x = root;
-            let mut how = DIRECT;
             loop {
                 let node = self.body.expr(x)?;
                 let Some(slot) = mutable.get_mut(x.ix()) else {
                     return Err(Stop::Error(CheckError::Malformed(Malformed::Expr(x))));
                 };
-                if *slot >= how {
-                    // Its chain below was walked from it already, as strongly.
+                if *slot {
                     break;
                 }
-                *slot = how;
+                *slot = true;
                 match node {
                     Expr::Paren(base)
                     | Expr::Field { base, .. }
@@ -131,7 +114,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         let &op_ty = self.expr_ty.get(operand.ix()).ok_or(Stop::Error(CheckError::Malformed(Malformed::Expr(operand))))?;
                         let t = self.try_structurally_resolve(op_ty)?;
                         if matches!(self.view(t), TyView::Ptr(..)) {
-                            how = THROUGH_RAW;
+                            break;
                         }
                         x = operand
                     }
@@ -148,7 +131,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
     /// The overloaded dereferences of the mutable places become `DerefMut` (the module doc).
     /// Gives each expression's type after its adjustments, when it has any.
-    fn mut_derefs(&mut self, mutable: &[u8]) -> Result<Vec<Option<Ty>, Alloc<'a>>, Stop> {
+    fn mut_derefs(&mut self, mutable: &[bool]) -> Result<Vec<Option<Ty>, Alloc<'a>>, Stop> {
         let shared_deref = AdjustKind::Deref { overloaded: Some(Mutbl::Not) };
         let n = self.body.exprs.len();
         // Each expression's adjustments, in order: the type an adjustment starts from is the
@@ -171,7 +154,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 None => *self.expr_ty.get(e.ix()).ok_or(Stop::Error(CheckError::Malformed(Malformed::Expr(e))))?,
             };
             *prev = Some(target);
-            if kind != shared_deref || mutable.get(e.ix()).copied() == Some(UNUSED) {
+            if kind != shared_deref || !mutable[e.ix()] {
                 continue;
             }
             let tr = match deref_mut {
@@ -197,16 +180,14 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
     /// Each overloaded index that is a mutable place calls `IndexMut::index_mut` where `Self:
     /// IndexMut<Idx>` may hold (that goal registered, the expression listed in `index_mut`);
-    /// where it does not, a `DIRECT` one is E0596 and one `THROUGH_RAW` stays `Index::index`
-    /// (the module doc).
-    fn mut_indexes(&mut self, mutable: &[u8], adjusted: &[Option<Ty>]) -> Result<(), Stop> {
+    /// where it does not, emit E0596.
+    fn mut_indexes(&mut self, mutable: &[bool], adjusted: &[Option<Ty>]) -> Result<(), Stop> {
         let body = self.body;
         // The `IndexMut` lang item, read only when a mutable place meets an overloaded index.
         let mut index_mut: Option<Option<ItemKey>> = None;
         for (ix, &node) in body.exprs.iter().enumerate() {
             let Expr::Index { base, index } = node else { continue };
-            let how = mutable[ix];
-            if how == UNUSED {
+            if !mutable[ix] {
                 continue;
             }
             let e = ExprId(ix as u32);
@@ -233,16 +214,14 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 }
             };
             let Some(tr) = tr else {
-                if how == DIRECT {
-                    self.missing_lang(LangItem::IndexMut, At::Expr(e));
-                }
+                self.missing_lang(LangItem::IndexMut, At::Expr(e));
                 continue;
             };
             let args = self.mk_list(&[self_ty, idx_ty])?;
             if self.ty.may_hold(Goal::Trait { trait_: tr, args }, &mut self.reads)? {
                 self.register_trait(tr, args, Cause::Expr(e))?;
                 self.index_mut.push(e);
-            } else if how == DIRECT {
+            } else {
                 self.diag(DiagCode::IndexNotMut, At::Expr(e), About::found(self_ty));
             }
         }
@@ -262,7 +241,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let mut pats: Vec<PatId, Alloc<'a>> = Vec::new_in(self.alloc);
         for &node in body.exprs {
             match node {
-                Expr::Ref { mutbl: Mutbl::Mut, operand } | Expr::RawRef { mutbl: Mutbl::Mut, operand } => {
+                Expr::Ref { mutbl: Mutbl::Mut, operand } | Expr::RawRef { mutbl: Mutbl::Mut, operand }
+                | Expr::OutRef { operand } => {
                     roots.push(operand)
                 }
                 Expr::Assign { lhs: l, .. } | Expr::AssignOp { lhs: l, .. } => lhs.push(l),
@@ -296,7 +276,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 Expr::Paren(inner) => lhs.push(inner),
                 Expr::Tuple { elems } | Expr::Array { elems } => lhs.extend_from_slice(body.expr_list(elems)?),
                 Expr::Call { args, .. } => lhs.extend_from_slice(body.expr_list(args)?),
-                Expr::Struct { fields, .. } => {
+                Expr::Struct { fields, .. } | Expr::Record { fields, .. } => {
                     for fi in body.field_init_list(fields)? {
                         lhs.push(fi.expr);
                     }
@@ -310,11 +290,16 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
     /// Whether pattern `p` holds an explicit `ref mut` binding anywhere (rustc's
     /// `contains_explicit_ref_binding` giving `Mut`). `work` is scratch.
-    fn binds_ref_mut(&self, p: PatId, work: &mut Vec<PatId, Alloc<'a>>) -> Result<bool, Stop> {
+    pub(crate) fn binds_ref_mut(&self, p: PatId, work: &mut Vec<PatId, Alloc<'a>>) -> Result<bool, Stop> {
         let body = self.body;
         work.clear();
         work.push(p);
+        let mut remaining = body.pats.len();
         while let Some(p) = work.pop() {
+            if remaining == 0 || work.len() >= remaining {
+                return Err(CheckError::Limit(crate::error::Limit::Steps).into());
+            }
+            remaining -= 1;
             match body.pat(p)? {
                 Pat::Bind { ann, sub, .. } => {
                     if ann.by_ref == Some(Mutbl::Mut) {
