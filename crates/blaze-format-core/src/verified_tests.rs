@@ -16,7 +16,7 @@ use blaze_own::Alloc;
 use blaze_sim::{Broke, Config, Tape};
 use core::mem::{align_of, offset_of, size_of};
 
-use crate::declared::{ByteEnum, Declared, FromByte};
+use crate::declared::{ByteEnum, Declared, Fields, FromByte, Layout, Verdict};
 use crate::planted::{self, Plant};
 use crate::{
     FormatError, HEADER_LEN, MAGIC, Offset, Own, Part, Record, Rel, SchemaHash, Slice, Text,
@@ -693,4 +693,91 @@ fn a_narrow_reference_has_a_schema_of_its_own() {
     assert_eq!((size_of::<Rel<u32, i16>>(), size_of::<Slice<u32, i16>>()), (2, 4));
     assert_eq!((size_of::<Rel<u32>>(), size_of::<Slice<u32>>()), (4, 8));
     let _ = MAGIC;
+}
+
+#[test]
+fn declared_rejects_packed_and_unsound_nested_fields() {
+    #[repr(C, packed)]
+    #[derive(Clone, Copy)]
+    struct Packed {
+        a: u8,
+        b: u32,
+    }
+    impl Declared for Packed {
+        const SCHEMA: SchemaHash = schema("verified_tests Packed 1");
+        type Layout = Fields<(u8, (u32, ()))>;
+    }
+
+    #[repr(C, packed(1))]
+    #[derive(Clone, Copy)]
+    struct PackedSingle {
+        word: u32,
+    }
+    impl Declared for PackedSingle {
+        const SCHEMA: SchemaHash = schema("verified_tests PackedSingle 1");
+        type Layout = Fields<(u32, ())>;
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct LyingBool {
+        flag: bool,
+    }
+    impl Declared for LyingBool {
+        const SCHEMA: SchemaHash = schema("verified_tests LyingBool 1");
+        type Layout = Fields<(u8, ())>;
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct OuterStruct {
+        inner: LyingBool,
+    }
+    impl Declared for OuterStruct {
+        const SCHEMA: SchemaHash = schema("verified_tests OuterStruct 1");
+        type Layout = Fields<(LyingBool, ())>;
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct OuterArray {
+        items: [LyingBool; 2],
+    }
+    impl Declared for OuterArray {
+        const SCHEMA: SchemaHash = schema("verified_tests OuterArray 1");
+        type Layout = Fields<([LyingBool; 2], ())>;
+    }
+
+    assert_eq!(<<Packed as Declared>::Layout as Layout<Packed>>::VERDICT, Verdict::MisalignedField);
+    assert!(!<Packed as Record>::SOUND);
+    assert_eq!(
+        <<PackedSingle as Declared>::Layout as Layout<PackedSingle>>::VERDICT,
+        Verdict::MisalignedField
+    );
+    assert!(!<PackedSingle as Record>::SOUND);
+
+    assert_eq!(<<LyingBool as Declared>::Layout as Layout<LyingBool>>::VERDICT, Verdict::FieldType);
+    assert!(!<LyingBool as Record>::SOUND);
+    assert_eq!(
+        <<OuterStruct as Declared>::Layout as Layout<OuterStruct>>::VERDICT,
+        Verdict::UnsoundField
+    );
+    assert!(!<OuterStruct as Record>::SOUND);
+    assert_eq!(
+        <<OuterArray as Declared>::Layout as Layout<OuterArray>>::VERDICT,
+        Verdict::UnsoundField
+    );
+    assert!(!<OuterArray as Record>::SOUND);
+
+    assert_eq!(<<Leaf as Declared>::Layout as Layout<Leaf>>::VERDICT, Verdict::Sound);
+    assert!(<Leaf as Record>::SOUND);
+    assert_eq!(<<Node as Declared>::Layout as Layout<Node>>::VERDICT, Verdict::Sound);
+    assert!(<Node as Record>::SOUND);
+    assert_eq!(<<Root as Declared>::Layout as Layout<Root>>::VERDICT, Verdict::Sound);
+    assert!(<Root as Record>::SOUND);
+    crate::declared::assert_declared::<Leaf>();
+    crate::declared::assert_declared::<Node>();
+    crate::declared::assert_declared::<Root>();
+    assert!(std::panic::catch_unwind(|| Verdict::MisalignedField.assert()).is_err());
+    assert!(std::panic::catch_unwind(|| Verdict::UnsoundField.assert()).is_err());
 }

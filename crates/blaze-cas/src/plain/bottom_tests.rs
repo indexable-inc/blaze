@@ -19,7 +19,7 @@
 use std::{alloc::System, collections::BTreeMap, fmt, path::Path, time::Duration};
 
 use blaze_core::{
-    Boot, Completion, Done, Driver, Effect, FileName, NoBoot, Tag as EffectTag,
+    Boot, Completion, DirName, Done, Driver, Effect, FileName, IoError, NoBoot, Tag as EffectTag,
     sim::{Faults, Sim},
     wait::Deadline,
 };
@@ -559,4 +559,246 @@ fn the_simulated_limits_hold_what_the_cases_draw() {
     assert!(most.files < limits.files, "{} files at most, the limit {}", most.files, limits.files);
     assert!(most.end <= limits.device_bytes, "the device used to {} of {}", most.end, limits.device_bytes);
     assert!(most.table_bytes < u64::from(limits.super_bytes), "a table of {} bytes, a slot of {}", most.table_bytes, limits.super_bytes);
+}
+
+/// A deterministic fault-injecting driver over `Sim` for testing `OverBlock` flip invariants:
+/// - fails one `Effect::Sync` on demand,
+/// - records every superblock `Effect::WriteAt` offset (`at < 2 * super_bytes`),
+/// - optionally corrupts the next superblock write to simulate a torn write,
+/// - optionally holds back one `Effect::Sync` completion so a concurrent write can land first.
+struct FlipProbe {
+    sim: Sim,
+    super_bytes: u64,
+    fail_next_sync: bool,
+    tear_next_slot: bool,
+    hold_next_sync: bool,
+    held_sync: Option<Completion>,
+    slot_offsets: Vec<u64>,
+    synthetic: Vec<Completion>,
+}
+
+impl FlipProbe {
+    fn new(sim: Sim, super_bytes: u64) -> Self {
+        Self {
+            sim,
+            super_bytes,
+            fail_next_sync: false,
+            tear_next_slot: false,
+            hold_next_sync: false,
+            held_sync: None,
+            slot_offsets: Vec::new(),
+            synthetic: Vec::new(),
+        }
+    }
+
+    fn release_held_sync(&mut self) {
+        if let Some(done) = self.held_sync.take() {
+            self.synthetic.push(done);
+        }
+    }
+}
+
+impl Driver for FlipProbe {
+    fn submit(&mut self, effects: &mut Vec<Effect>) {
+        let mut forward: Vec<Effect> = Vec::with_capacity(effects.len());
+        for effect in effects.drain(..) {
+            if self.fail_next_sync
+                && let Effect::Sync { tag, .. } = &effect
+            {
+                self.fail_next_sync = false;
+                self.synthetic.push(Completion { tag: *tag, done: Done::Failed(IoError("injected sync failure".to_string())) });
+                continue;
+            }
+            if let Effect::WriteAt { file, at, mut bytes, tag } = effect {
+                if at < 2 * self.super_bytes {
+                    self.slot_offsets.push(at);
+                    if self.tear_next_slot {
+                        self.tear_next_slot = false;
+                        // Corrupt the slot bytes to simulate a torn superblock write.
+                        if let Some(first) = bytes.first_mut() {
+                            *first ^= 0xff;
+                        }
+                    }
+                }
+                forward.push(Effect::WriteAt { file, at, bytes, tag });
+                continue;
+            }
+            forward.push(effect);
+        }
+        if !forward.is_empty() {
+            self.sim.submit(&mut forward);
+        }
+    }
+
+    fn poll(&mut self, out: &mut Vec<Completion>, until: Deadline) -> usize {
+        let mut count = 0;
+        if !self.synthetic.is_empty() {
+            count += self.synthetic.len();
+            out.append(&mut self.synthetic);
+        }
+        let mut got: Vec<Completion> = Vec::new();
+        self.sim.poll(&mut got, until);
+        for item in got {
+            if self.hold_next_sync && matches!(item.done, Done::Synced) {
+                self.hold_next_sync = false;
+                self.held_sync = Some(item);
+            } else {
+                out.push(item);
+                count += 1;
+            }
+        }
+        count
+    }
+
+    fn in_flight(&self) -> usize {
+        self.sim.in_flight() + usize::from(self.held_sync.is_some()) + self.synthetic.len()
+    }
+
+    fn now(&self) -> Duration {
+        self.sim.now()
+    }
+
+    fn wall_ns(&self) -> u64 {
+        self.sim.wall_ns()
+    }
+
+    fn boot(&self) -> Result<Boot, NoBoot> {
+        self.sim.boot()
+    }
+}
+
+fn drive_one(bottom: &mut OverBlock<FlipProbe, System, BottomPlant>, effect: Effect, tag: EffectTag) -> Done {
+    let mut effects = vec![effect];
+    bottom.submit(&mut effects);
+    let mut out = Vec::new();
+    for _ in 0..10_000 {
+        let until = Deadline::after(bottom.now(), Duration::from_secs(60));
+        bottom.poll(&mut out, until);
+        if let Some(at) = out.iter().position(|it| it.tag == tag) {
+            return out.swap_remove(at).done;
+        }
+    }
+    panic!("effect {tag:?} never completed");
+}
+
+#[test]
+fn failed_flip_never_overwrites_last_durable_superblock() {
+    let limits = Limits::SIMULATED;
+    let sim = Sim::new(7, Faults::default());
+    let mut bottom = OverBlock::open(FlipProbe::new(sim, u64::from(limits.super_bytes)), device(), limits, System, BottomPlant::None).expect("open");
+
+    // Flip 1 (generation 1) lands durably in slot 1 (offset = super_bytes).
+    let d0 = drive_one(&mut bottom, Effect::Write { file: file_n(0), bytes: bytes_n(0, 128), tag: EffectTag(1) }, EffectTag(1));
+    assert!(matches!(d0, Done::Written), "file 0 write: {d0:?}");
+    assert_eq!(bottom.generation(), Generation(1));
+    assert_eq!(bottom.inner().slot_offsets, vec![u64::from(limits.super_bytes)]);
+
+    // Flip 2 (generation 2) fails during SyncData; generation 1 remains the only durable slot.
+    bottom.inner().fail_next_sync = true;
+    let d1 = drive_one(&mut bottom, Effect::Write { file: file_n(1), bytes: bytes_n(1, 128), tag: EffectTag(2) }, EffectTag(2));
+    assert!(matches!(d1, Done::Failed(_)), "file 1 must fail when SyncData fails: {d1:?}");
+    assert_eq!(bottom.generation(), Generation(1));
+
+    // Flip 3 (generation 3) MUST target inactive slot 0 (offset 0), NOT slot 1 (offset super_bytes),
+    // so tearing its write still leaves generation 1 intact in slot 1 on recovery.
+    bottom.inner().tear_next_slot = true;
+    let d2 = drive_one(&mut bottom, Effect::Write { file: file_n(2), bytes: bytes_n(2, 128), tag: EffectTag(3) }, EffectTag(3));
+    assert!(matches!(d2, Done::Written), "file 2 write with torn slot bytes: {d2:?}");
+    assert_eq!(bottom.inner().slot_offsets, vec![u64::from(limits.super_bytes), 0]);
+
+    let mut sim = bottom.into_inner().sim;
+    sim.crash();
+    let mut reopened = OverBlock::open(FlipProbe::new(sim, u64::from(limits.super_bytes)), device(), limits, System, BottomPlant::None)
+        .expect("slot 1 must remain intact after tearing the inactive slot following a failed flip");
+    assert_eq!(reopened.generation(), Generation(1));
+    let read0 = drive_one(&mut reopened, Effect::ReadAll { file: file_n(0), tag: EffectTag(4) }, EffectTag(4));
+    assert_eq!(read0, Done::Read(bytes_n(0, 128)));
+
+    // Now test recovery of a durable generation whose slot differs from `generation % 2`:
+    // fail flip 2 (SyncData), then let flip 3 succeed in slot 0 (odd generation 3 in even slot 0),
+    // crash, reopen, and verify the next flip (generation 4) targets slot 1, never slot 0.
+    reopened.inner().fail_next_sync = true;
+    let d_fail = drive_one(&mut reopened, Effect::Write { file: file_n(1), bytes: bytes_n(1, 128), tag: EffectTag(5) }, EffectTag(5));
+    assert!(matches!(d_fail, Done::Failed(_)));
+    let d_ok = drive_one(&mut reopened, Effect::Write { file: file_n(2), bytes: bytes_n(2, 128), tag: EffectTag(6) }, EffectTag(6));
+    assert!(matches!(d_ok, Done::Written));
+    assert_eq!(reopened.generation(), Generation(3));
+    assert_eq!(reopened.inner().slot_offsets, vec![0]);
+
+    let mut sim = reopened.into_inner().sim;
+    sim.crash();
+    let mut after_odd_in_zero = OverBlock::open(FlipProbe::new(sim, u64::from(limits.super_bytes)), device(), limits, System, BottomPlant::None)
+        .expect("reopen generation 3 from slot 0");
+    assert_eq!(after_odd_in_zero.generation(), Generation(3));
+    let d3 = drive_one(&mut after_odd_in_zero, Effect::Write { file: file_n(3), bytes: bytes_n(3, 128), tag: EffectTag(7) }, EffectTag(7));
+    assert!(matches!(d3, Done::Written));
+    assert_eq!(
+        after_odd_in_zero.inner().slot_offsets,
+        vec![u64::from(limits.super_bytes)],
+        "generation 4 after reopening generation 3 from slot 0 must write to slot 1"
+    );
+}
+
+#[test]
+fn superblock_snapshot_excludes_writes_landed_during_sync_data() {
+    let limits = Limits::SIMULATED;
+    let sim = Sim::new(11, Faults::default());
+    let mut bottom = OverBlock::open(FlipProbe::new(sim, u64::from(limits.super_bytes)), device(), limits, System, BottomPlant::None).expect("open");
+
+    // Hold back SyncData for file 0's durable write so a concurrent WriteUnsynced for file 1 lands
+    // while file 0's SyncData is still in flight.
+    bottom.inner().hold_next_sync = true;
+    let mut effects = vec![Effect::Write { file: file_n(0), bytes: bytes_n(0, 128), tag: EffectTag(1) }];
+    bottom.submit(&mut effects);
+
+    let mut out = Vec::new();
+    for _ in 0..1_000 {
+        let until = Deadline::after(bottom.now(), Duration::from_secs(60));
+        bottom.poll(&mut out, until);
+        if bottom.inner().held_sync.is_some() {
+            break;
+        }
+    }
+    assert!(bottom.inner().held_sync.is_some(), "SyncData must be held in flight");
+    assert!(out.is_empty(), "file 0 must not complete before SyncData");
+
+    // Now land file 1 (unsynced) while file 0's SyncData is paused.
+    let d1 = drive_one(&mut bottom, Effect::WriteUnsynced { file: file_n(1), bytes: bytes_n(1, 256), tag: EffectTag(2) }, EffectTag(2));
+    assert!(matches!(d1, Done::Written), "file 1 unsynced write: {d1:?}");
+
+    // Release file 0's SyncData and finish its flip.
+    bottom.inner().release_held_sync();
+    let mut done0 = None;
+    for _ in 0..10_000 {
+        let until = Deadline::after(bottom.now(), Duration::from_secs(60));
+        bottom.poll(&mut out, until);
+        if let Some(at) = out.iter().position(|it| it.tag == EffectTag(1)) {
+            done0 = Some(out.swap_remove(at).done);
+            break;
+        }
+    }
+    assert!(matches!(done0, Some(Done::Written)), "file 0 durable write: {done0:?}");
+
+    // Crash and reopen: the superblock for generation 1 was snapshotted before SyncData and MUST
+    // contain file 0 while excluding file 1 (whose write landed after SyncData began).
+    let mut sim = bottom.into_inner().sim;
+    sim.crash();
+    let mut reopened = OverBlock::open(FlipProbe::new(sim, u64::from(limits.super_bytes)), device(), limits, System, BottomPlant::None).expect("reopen");
+    assert_eq!(reopened.generation(), Generation(1));
+    assert_eq!(
+        drive_one(&mut reopened, Effect::ReadAll { file: file_n(0), tag: EffectTag(3) }, EffectTag(3)),
+        Done::Read(bytes_n(0, 128))
+    );
+    let listed = drive_one(&mut reopened, Effect::List { dir: DirName::Root, tag: EffectTag(4) }, EffectTag(4));
+    let Done::Listed(entries) = listed else {
+        panic!("expected Done::Listed, got {listed:?}");
+    };
+    assert!(
+        entries.iter().any(|(name, _)| *name == file_n(0)),
+        "file 0 must be listed in generation 1's superblock: {entries:?}"
+    );
+    assert!(
+        !entries.iter().any(|(name, _)| *name == file_n(1)),
+        "file 1 landed after SyncData started and must not be present in generation 1's superblock: {entries:?}"
+    );
 }

@@ -177,19 +177,19 @@ impl<T> Pool<T> {
 
     /// Up to `BATCH` new slots, committed, their links made; their first index and count.
     fn carve(&self) -> Result<(u32, u32), MemError> {
-        let start = self.carved.0.fetch_add(Self::CARVE, Ordering::Relaxed);
-        if start >= self.max {
-            self.carved.0.fetch_min(self.max, Ordering::Relaxed);
-            return Err(MemError::Exhausted {
-                tag: self.tag,
-                reserved: self.slots.reserved(),
-                wanted: (start as usize).saturating_add(1).saturating_mul(Self::SIZE),
-            });
-        }
-        let end = start.saturating_add(Self::CARVE).min(self.max);
+        let (start, end) = match claim_range(&self.carved.0, Self::CARVE, self.max) {
+            Ok(range) => range,
+            Err(cur) => {
+                return Err(MemError::Exhausted {
+                    tag: self.tag,
+                    reserved: self.slots.reserved(),
+                    wanted: (cur as usize).saturating_add(1).saturating_mul(Self::SIZE),
+                });
+            }
+        };
         self.slots.ensure(end as usize * Self::SIZE)?;
         for index in start..end {
-            // SAFETY: `[start, end)` came from the `fetch_add` just now: no other thread has
+            // SAFETY: `[start, end)` came from the saturating CAS just now: no other thread has
             // these indices.
             unsafe { self.slot_links.init(index) }?;
         }
@@ -199,17 +199,18 @@ impl<T> Pool<T> {
 
     /// A new batch descriptor of the caller's own, when the empty stack has none.
     fn new_descriptor(&self) -> Result<u32, MemError> {
-        let index = self.batches_carved.0.fetch_add(1, Ordering::Relaxed);
-        if index >= self.max_batches {
-            self.batches_carved.0.fetch_min(self.max_batches, Ordering::Relaxed);
-            return Err(MemError::Exhausted {
-                tag: self.tag,
-                reserved: self.batches.reserved(),
-                wanted: (index as usize).saturating_add(1).saturating_mul(mem::size_of::<Batch>()),
-            });
-        }
+        let (index, _) = match claim_range(&self.batches_carved.0, 1, self.max_batches) {
+            Ok(range) => range,
+            Err(cur) => {
+                return Err(MemError::Exhausted {
+                    tag: self.tag,
+                    reserved: self.batches.reserved(),
+                    wanted: (cur as usize).saturating_add(1).saturating_mul(mem::size_of::<Batch>()),
+                });
+            }
+        };
         self.batches.ensure((index as usize + 1) * mem::size_of::<Batch>())?;
-        // SAFETY: `index` came from the `fetch_add` just now: no other thread has it.
+        // SAFETY: `index` came from the saturating CAS just now: no other thread has it.
         unsafe { self.batch_links.init(index) }?;
         Ok(index)
     }
@@ -286,10 +287,11 @@ impl<'p, T> Cache<'p, T> {
     /// Takes the value out and keeps its slot for the next allocation.
     #[inline]
     pub fn free(&mut self, pooled: Pooled<'p, T>) -> T {
-        debug_assert!(core::ptr::eq(pooled.pool, self.pool), "a Pooled of another pool");
+        assert!(core::ptr::eq(pooled.pool, self.pool), "a Pooled of another pool");
         let pooled = mem::ManuallyDrop::new(pooled);
-        // SAFETY: the slot holds the value `pooled` owned, read out once; `pooled` is
-        // forgotten, so it neither drops the value nor returns the slot.
+        // SAFETY: `assert!` above proved `pooled` belongs to `self.pool`; the slot holds the
+        // value `pooled` owned, read out once; `pooled` is forgotten, so it neither drops the
+        // value nor returns the slot.
         let value = unsafe { pooled.ptr.read() };
         self.keep(pooled.index);
         value
@@ -767,15 +769,18 @@ impl<'p, T> Limbo<'p, T> {
         let horizon = Horizon::now();
         let passed =
             self.held[self.head..].partition_point(|retired| horizon.passed(retired.grace));
-        for at in self.head..self.head + passed {
-            let index = self.held[at].index;
+        let end = self.head + passed;
+        while self.head < end {
+            let index = self.held[self.head].index;
+            self.head += 1;
+            let pool = self.cache.pool;
+            let _return_slot = ReturnSlot { cache: &mut self.cache, index };
             // SAFETY: the slot holds the value its `Pooled` owned when it was retired (the
-            // `Pooled` was forgotten), no reader can reach it once its grace has passed, and the
-            // head moves past it below, so it is dropped once.
-            unsafe { self.cache.pool.slot(index).drop_in_place() };
-            self.cache.keep(index);
+            // `Pooled` was forgotten), no reader can reach it once its grace has passed, and
+            // `self.head` moved past it above so even if `T::drop` panics it is never dropped
+            // twice; `_return_slot` returns the slot index on normal return and unwind alike.
+            unsafe { pool.slot(index).drop_in_place() };
         }
-        self.head += passed;
         passed
     }
 
@@ -839,14 +844,43 @@ impl<T> Drop for Limbo<'_, T> {
     fn drop(&mut self) {
         // As `blaze_reclaim::Limbo`: its owner drops it only once no reader can reach what it
         // holds, so everything goes at once.
-        for at in self.head..self.held.len() {
-            let index = self.held[at].index;
-            // SAFETY: the slot holds the value retired into it, dropped once: the limbo is
-            // going away and its owner says no reader is left.
-            unsafe { self.cache.pool.slot(index).drop_in_place() };
-            self.cache.keep(index);
+        while self.head < self.held.len() {
+            let index = self.held[self.head].index;
+            self.head += 1;
+            let pool = self.cache.pool;
+            let _return_slot = ReturnSlot { cache: &mut self.cache, index };
+            // SAFETY: the slot holds the value retired into it, dropped once: `self.head` moved
+            // past it above, the limbo is going away and its owner says no reader is left.
+            unsafe { pool.slot(index).drop_in_place() };
         }
-        self.head = self.held.len();
+    }
+}
+
+/// Returns a retired slot's index to its cache even if `T::drop` unwinds.
+struct ReturnSlot<'a, 'p, T> {
+    cache: &'a mut Cache<'p, T>,
+    index: u32,
+}
+
+impl<T> Drop for ReturnSlot<'_, '_, T> {
+    fn drop(&mut self) {
+        self.cache.keep(self.index);
+    }
+}
+
+/// Monotonically claims `[start, end)` of up to `step` indices below `max` via saturating CAS,
+/// never wrapping `u32` or exceeding `max`.
+pub(crate) fn claim_range(cursor: &AtomicU32, step: u32, max: u32) -> Result<(u32, u32), u32> {
+    let mut cur = cursor.load(Ordering::Relaxed);
+    loop {
+        if cur >= max {
+            return Err(cur);
+        }
+        let next = cur.saturating_add(step).min(max);
+        match cursor.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(start) => return Ok((start, next)),
+            Err(actual) => cur = actual,
+        }
     }
 }
 

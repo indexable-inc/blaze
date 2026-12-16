@@ -15,11 +15,12 @@
 //! Two slots of [`Limits::super_bytes`] at 0 and at `super_bytes`, then data from the first
 //! [`Limits::align`] past them. A slot holds a generation, the live extents (each file's name,
 //! place, capacity, length and change time), the folders, and a digest of the slot
-//! (`ContentId` over every byte before it). Generation `g` is written to slot `g % 2`, so the
-//! slot of `g - 1` stands while `g` is written: a torn write of `g` is read as `g - 1`. A slot
-//! all zeros is generation 0, empty (a new device); a slot whose digest fails is not read. An
-//! open reads both and takes the newest whole one; neither whole is refused by name
-//! ([`BottomError::NoHead`]), never read as empty.
+//! (`ContentId` over every byte before it). Each flip targets the inactive slot
+//! (`durable_slot ^ 1`), never derived from `generation % 2`, so the last confirmed durable slot
+//! always stands even after a failed flip: a torn write of a flip is read as the prior durable
+//! generation. A slot all zeros is generation 0, empty (a new device); a slot whose digest fails
+//! is not read. An open reads both and takes the newest whole one; neither whole is refused by
+//! name ([`BottomError::NoHead`]), never read as empty.
 //!
 //! # The free map
 //!
@@ -285,8 +286,7 @@ const MAGIC: [u8; 8] = *b"BLZBOTM1";
 const DIGEST: usize = 32;
 const DIGEST_DOMAIN: &str = "blaze-cas bottom superblock";
 
-/// A generation of the table: how many flips made it, 0 a new device's empty table. Its slot
-/// is its parity, so the slot of the one before stands while it is written.
+/// A generation of the table: how many flips made it, 0 a new device's empty table.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Debug)]
 pub struct Generation(pub u64);
 
@@ -295,11 +295,6 @@ impl Generation {
 
     pub fn next(self) -> Generation {
         Generation(self.0 + 1)
-    }
-
-    /// The slot it is written to: 0 or 1.
-    fn slot(self) -> u64 {
-        self.0 % 2
     }
 }
 
@@ -405,16 +400,19 @@ struct Op {
     then: Then,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Debug)]
 enum Stage {
     Queued,
-    SyncData,
+    /// Waiting on the data sync; holds the superblock snapshot encoded before `Effect::Sync` was
+    /// emitted so concurrent write completions cannot slip unsynced extents into this slot.
+    SyncData { slot: Vec<u8> },
     Slot,
     SyncSlot,
 }
 
 struct Flip<A: Allocator + Copy> {
     generation: Generation,
+    slot_index: u8,
     stage: Stage,
     waiters: Vec<(Tag, Done), A>,
 }
@@ -442,8 +440,11 @@ pub struct OverBlock<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> {
     /// Runs taken by a write in flight that has not landed.
     reserved: Vec<Run, A>,
     dropped: Vec<Dropped, A>,
-    /// The newest durable generation, and the next a flip takes.
+    /// The newest durable generation, the slot holding it (`0` or `1`), and the next generation a
+    /// flip takes. Flips always target `durable_slot ^ 1` so a failed flip can never cause the
+    /// next flip to overwrite the last confirmed durable superblock.
     durable: Generation,
+    durable_slot: u8,
     next: Generation,
     /// The plant's stored map: written by each flip (the map as of the flip before), and the
     /// one read at open when it is trusted.
@@ -479,6 +480,7 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
             reserved: Vec::new_in(alloc),
             dropped: Vec::new_in(alloc),
             durable: Generation::EMPTY,
+            durable_slot: 0,
             next: Generation::EMPTY.next(),
             stale_free: Vec::new_in(alloc),
             trusted_free: None,
@@ -521,12 +523,14 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
         let half = it.limits.super_bytes as usize;
         let read = [it.decode(&slots[..half]), it.decode(&slots[half..])];
         let newest = match read {
-            [Some(a), Some(b)] => Some(if a.generation >= b.generation { a } else { b }),
-            [Some(a), None] | [None, Some(a)] => Some(a),
+            [Some(a), Some(b)] => Some(if a.generation >= b.generation { (0u8, a) } else { (1u8, b) }),
+            [Some(a), None] => Some((0u8, a)),
+            [None, Some(b)] => Some((1u8, b)),
             [None, None] => None,
         };
-        let Some(head) = newest else { return Err(BottomError::NoHead { device }) };
+        let Some((durable_slot, head)) = newest else { return Err(BottomError::NoHead { device }) };
         it.durable = head.generation;
+        it.durable_slot = durable_slot;
         it.next = head.generation.next();
         it.files = head.files;
         it.dirs = head.dirs;
@@ -739,8 +743,8 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
 
     // ---- the superblock ----
 
-    fn slot_at(&self, generation: Generation) -> u64 {
-        generation.slot() * u64::from(self.limits.super_bytes)
+    fn slot_at(&self, slot_index: u8) -> u64 {
+        u64::from(slot_index) * u64::from(self.limits.super_bytes)
     }
 
     /// The table as `generation`'s slot.
@@ -1105,24 +1109,42 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
     /// `done` for `tag` once a flip that starts after now is durable.
     fn flip(&mut self, tag: Tag, done: Done) {
         if let Some(last) = self.flips.last_mut()
-            && last.stage == Stage::Queued
+            && matches!(last.stage, Stage::Queued)
         {
             last.waiters.push((tag, done));
             return;
         }
         let mut waiters = Vec::new_in(self.alloc);
         waiters.push((tag, done));
-        // Its generation is the next one free when it starts, not now.
-        self.flips.push(Flip { generation: Generation::EMPTY, stage: Stage::Queued, waiters });
+        // Its generation and target slot are chosen when it starts, not now.
+        self.flips.push(Flip { generation: Generation::EMPTY, slot_index: 0, stage: Stage::Queued, waiters });
         if self.flips.len() == 1 {
             self.start_flip();
         }
     }
 
     fn start_flip(&mut self) {
-        let Some(flip) = self.flips.first_mut() else { return };
-        flip.generation = self.next;
-        flip.stage = Stage::SyncData;
+        if self.flips.is_empty() {
+            return;
+        }
+        let generation = self.next;
+        let slot_index = self.durable_slot ^ 1;
+        // Snapshot and encode the live table BEFORE emitting `Effect::Sync`: any write that lands
+        // while `SyncData` is in flight is not covered by this sync and must wait for the next
+        // flip instead of slipping into this superblock.
+        let slot = match self.encode(generation) {
+            Ok(slot) => slot,
+            // The refusal handed on whole (`BottomError::into_io` consumes it), not dropped
+            // after its words were read.
+            Err(why) => {
+                self.end_flip(Err(why.into_io()));
+                return;
+            }
+        };
+        let flip = &mut self.flips[0];
+        flip.generation = generation;
+        flip.slot_index = slot_index;
+        flip.stage = Stage::SyncData { slot };
         self.next = self.next.next();
         self.mark();
         let own = self.tag();
@@ -1132,11 +1154,14 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
     }
 
     fn flip_step(&mut self, done: Done) {
-        let Some(flip) = self.flips.first() else { return };
-        let (generation, stage) = (flip.generation, flip.stage);
-        let ok = match (stage, &done) {
-            (Stage::SyncData | Stage::SyncSlot, Done::Synced) | (Stage::Slot, Done::Written) => true,
-            _ => false,
+        let Some(flip) = self.flips.first_mut() else { return };
+        let (generation, slot_index) = (flip.generation, flip.slot_index);
+        let ok = match (&flip.stage, &done) {
+            (Stage::SyncData { .. } | Stage::SyncSlot, Done::Synced)
+            | (Stage::Slot, Done::Written) => true,
+            (Stage::Queued, _)
+            | (Stage::SyncData { .. } | Stage::SyncSlot, _)
+            | (Stage::Slot, _) => false,
         };
         if !ok {
             let why = match done {
@@ -1146,28 +1171,24 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
             };
             return self.end_flip(Err(why));
         }
+        let stage = core::mem::replace(&mut flip.stage, Stage::Queued);
         match stage {
-            Stage::SyncData => match self.encode(generation) {
-                Ok(slot) => {
-                    let (at, bytes) = match self.plant.has(BottomPlant::BothSlotsInOneStep) {
-                        true => {
-                            // clone: the plant's second copy of the slot.
-                            let mut both = slot.clone();
-                            both.extend_from_slice(&slot);
-                            (0, both)
-                        }
-                        false => (self.slot_at(generation), slot),
-                    };
-                    self.set_stage(Stage::Slot);
-                    let own = self.tag();
-                    // clone: a name, a refcount.
-                    self.out.push(Effect::WriteAt { file: self.device.share(), at, bytes, tag: own });
-                    self.ops.push(Op { own: own.0, outer: Tag(0), file: None, then: Then::Flip });
-                }
-                // The refusal handed on whole (`BottomError::into_io` consumes it), not dropped
-                // after its words were read.
-                Err(why) => self.end_flip(Err(why.into_io())),
-            },
+            Stage::SyncData { slot } => {
+                let (at, bytes) = match self.plant.has(BottomPlant::BothSlotsInOneStep) {
+                    true => {
+                        // clone: the plant's second copy of the slot.
+                        let mut both = slot.clone();
+                        both.extend_from_slice(&slot);
+                        (0, both)
+                    }
+                    false => (self.slot_at(slot_index), slot),
+                };
+                self.set_stage(Stage::Slot);
+                let own = self.tag();
+                // clone: a name, a refcount.
+                self.out.push(Effect::WriteAt { file: self.device.share(), at, bytes, tag: own });
+                self.ops.push(Op { own: own.0, outer: Tag(0), file: None, then: Then::Flip });
+            }
             // Under the plant too: its one write held both slots, and one sync follows it.
             Stage::Slot => {
                 self.set_stage(Stage::SyncSlot);
@@ -1175,6 +1196,7 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
             }
             Stage::SyncSlot => {
                 self.durable = generation;
+                self.durable_slot = slot_index;
                 let durable = self.durable;
                 self.dropped.retain(|it| it.after.is_none_or(|after| after > durable));
                 self.end_flip(Ok(()));
