@@ -1147,6 +1147,56 @@ impl LaunchHint {
     }
 }
 
+/// The program shape includes workspace, crate, package, binary and root.
+/// Only the target OS and architecture qualify it here. Neither the producer
+/// nor the exact launch certificate participates in this advisory pointer.
+#[derive(Clone, Copy)]
+struct DemandHint(CasKey);
+
+impl DemandHint {
+    const RECORD: &str = "blaze run demand symbols 1";
+
+    fn target(shape: ContentId, isa: Isa) -> Self {
+        let arch: u8 = match isa.arch {
+            blaze_emit::Arch::Arm64 => 1,
+            blaze_emit::Arch::X86_64 => 2,
+            blaze_emit::Arch::Nvptx64 => 3,
+            blaze_emit::Arch::Amdgpu => 4,
+        };
+        let os: u8 = match isa.os {
+            Os::MacOs => 1,
+            Os::Linux => 2,
+        };
+        let mut hash = Hasher::new("blaze run target demand pointer 1");
+        hash.id(&shape).update(&[arch, os]);
+        Self(CasKey(hash.finish()))
+    }
+
+    fn load<'s, D: Driver>(self, lent: &'s Lent<D, StoreAlloc>) -> Option<&'s [[u8; 32]]> {
+        let rec = lent.pointed(ReservedTag::Drive.tag(), &self.0).ok()??;
+        let bytes = lent.get(&rec).ok()??.bytes;
+        let (symbols, tail) = bytes.as_chunks::<32>();
+        if !tail.is_empty() || symbols.is_empty() || symbols.len() > run_parent::DEMAND_LIMIT
+            || ContentId::of(Self::RECORD, bytes) != rec.0
+        {
+            return None;
+        }
+        Some(symbols)
+    }
+
+    fn save<D: Driver>(self, lent: &Lent<D, StoreAlloc>, symbols: &[[u8; 32]]) -> Option<[CasKey; 2]> {
+        if symbols.is_empty() || symbols.len() > run_parent::DEMAND_LIMIT {
+            return None;
+        }
+        let bytes = symbols.as_flattened();
+        let rec = CasKey(ContentId::of(Self::RECORD, bytes));
+        let tag = ReservedTag::Drive.tag();
+        lent.put(&rec, Namespace::LOCAL, tag, bytes).ok()?;
+        lent.point(tag, &self.0, &rec).ok()?;
+        Some([self.0, rec])
+    }
+}
+
 /// Indexed by launch descriptor. These rows only prioritize
 /// speculative work. No key from this index can authorize code placement.
 fn slot_index_ptr(name: start_list::ListName) -> CasKey {
@@ -2210,7 +2260,11 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     } else {
         ReachableWave::for_run(boot_image == BootImageOutcome::Reused, alloc)
     };
+    let demand_hint = overrides.pgo_shape.map(|shape| DemandHint::target(shape, builder.isa));
     if let Some(frontier) = wave.as_mut() {
+        if let Some(symbols) = demand_hint.and_then(|hint| hint.load(lent)) {
+            needs.replay = Some(run_parent::DemandReplay::new(symbols, alloc));
+        }
         lazy.make_by(run_parent::Codes::Pooled);
         lazy.head().map_err(OwnError::Parent)?;
         let start = lazy.start().ok_or_else(|| OwnError::Parent(ParentError::NothingAsked))?;
@@ -3017,6 +3071,18 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
             return Err(run);
         }
     };
+    let mut saved_demand = None;
+    if ran.status == 0 && ran.torn.is_none() && !ran.terminated && crash.is_none()
+        && head.line.form != EntryForm::Comptime && (boot_image != BootImageOutcome::Reused || tally.need_rpcs != 0)
+    {
+        if let Some(hint) = demand_hint {
+            let order = needs.confirmed_demand();
+            saved_demand = hint.save(lent, order.as_slice());
+            if let Some(keys) = saved_demand {
+                walked.extend_from_slice(&keys);
+            }
+        }
+    }
     if let Some(crash) = &crash {
         err.line(cx, format_args!("{crash}")).map_err(OwnError::Out)?;
     }
@@ -3248,6 +3314,13 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         crate::store::roots::collect_code_keys_with_targets(lent, &placed_cas_keys, &mut walked)
             .map_err(root_read)?;
         walked.extend_from_slice(&datum_keys);
+        // Root replacement on a launch with no new traps must retain the
+        // last useful frontier too. A missing advisory pointer is harmless.
+        if let Some(hint) = demand_hint.filter(|_| saved_demand.is_none()) {
+            if let Ok(Some(rec)) = lent.pointed(ReservedTag::Drive.tag(), &hint.0) {
+                walked.extend_from_slice(&[hint.0, rec]);
+            }
+        }
         if let Some(ptr) = hint_ptr() {
             match lent.pointed(ReservedTag::Drive.tag(), &ptr) {
                 Ok(Some(rec)) => walked.extend_from_slice(&[ptr, rec]),
@@ -6638,6 +6711,7 @@ where
     let mut follow_effects = Vec::new_in(alloc);
     let mut new_spec_jobs = Covariant::new(CapVec::new(), alloc);
     let mut new_cached_ready = Covariant::new(CapVec::new(), alloc);
+    let mut replay = needs.replay.take();
 
     out_flush.queue_ahead(ahead, out)?;
 
@@ -6693,13 +6767,23 @@ where
                     if !lazy.can_prefetch_wave(limit) {
                         break;
                     }
-                    let Some((parent, depth)) = frontier.next_parent(limit) else { break };
                     let cached_start = new_cached_ready.len();
                     let front = pool.shared_front();
-                    lazy.prefetch_wave(
-                        parent, depth, &*tier_table, limit, shared, front, frontier,
-                        &mut new_spec_jobs, &mut new_cached_ready,
-                    );
+                    let depth = if let Some(job) = replay.as_mut().and_then(|prior| {
+                        prior.next(lazy, needs, limit, shared, &mut new_cached_ready)
+                    }) {
+                        with alloc = alloc { new_spec_jobs.push((job, 0)) };
+                        1
+                    } else if new_cached_ready.len() != cached_start {
+                        1
+                    } else {
+                        let Some((parent, depth)) = frontier.next_parent(limit) else { break };
+                        lazy.prefetch_wave(
+                            parent, depth, &*tier_table, limit, shared, front, frontier,
+                            &mut new_spec_jobs, &mut new_cached_ready,
+                        );
+                        depth
+                    };
                     for &sym in &new_cached_ready.as_slice()[cached_start..] {
                         frontier.ready(sym, depth);
                     }
@@ -6987,7 +7071,9 @@ where
         }
         let immediate = woken || recheck_guest || remaining == 0
             || wave.as_ref().is_some_and(|frontier| {
-                frontier.can_refill(jit_config, &sched, lazy.can_prefetch_wave(frontier.limit(jit_config)))
+                let available = lazy.can_prefetch_wave(frontier.limit(jit_config));
+                frontier.can_refill(jit_config, &sched, available)
+                    || (open && available && replay.as_ref().is_some_and(|prior| prior.pending(lazy)))
             });
         recheck_guest = false;
 
@@ -7147,6 +7233,7 @@ where
                                             lazy.watch().see(Step::Waits);
                                         }
                                         let sym = needs.decode_symbol(need).map_err(LoopError::Parent)?;
+                                        needs.observe_demand(sym);
                                         if needs.try_answer_settled(need, out).map_err(LoopError::Parent)? {
                                             lazy.note_need_rpc();
                                             out_flush.flush(&mut child, out, bounds, &mut open, false)?;
@@ -9025,7 +9112,13 @@ mod tests {
             if advance_wave {
                 sim_io.inbox.extend_from_slice(&m_main);
             }
-            let first_wave = C_D1_COUNT as u32 + 16;
+            // This row only appears after main completes. Ordinary wave
+            // expansion excludes it by its cold attribute on every seed.
+            let replay_cold = seed == 2;
+            if replay_cold {
+                needs.replay = Some(run_parent::DemandReplay::new(&[sym_of(C_COLD)], alloc));
+            }
+            let first_wave = C_D1_COUNT as u32 + 16 + u32::from(replay_cold);
             let stop = [Act::Await { answers: first_wave }, Act::Exit { after: ms(5), status: 0 }];
             let next = encode_need(sym_of(C_D2_0), 1, 2);
             let wrapper = encode_need(sym_of(C_CACHED), 1, 3);
@@ -9063,7 +9156,9 @@ mod tests {
             for id in [C_BEHIND_0, C_BEHIND_1, C_D2_0, C_D2_1, C_D2_BIG, C_D3, C_D4] {
                 assert_eq!(pool.compile_counts.get(&sym_of(id)).copied(), Some(1), "seed {seed}: {id:#x}");
             }
-            for id in [C_COLD, C_COLD + 1, C_COLD + 2, C_ERROR] {
+            assert_eq!(pool.compile_counts.get(&sym_of(C_COLD)).copied(), replay_cold.then_some(1));
+            assert!(!needs.is_executed(&sym_of(C_COLD)));
+            for id in [C_COLD + 1, C_COLD + 2, C_ERROR] {
                 assert_eq!(pool.compile_counts.get(&sym_of(id)), None, "seed {seed}: cold {id:#x}");
             }
             assert_eq!(pool.compile_counts.get(&sym_of(C_D5)).copied(), advance_wave.then_some(1));
@@ -9983,6 +10078,110 @@ mod tests {
                 Ok(_) => panic!("accepted incompatible launch descriptor"),
             }
         }
+    }
+
+    #[test]
+    fn demand_frontier_round_trip_is_bounded_scoped_and_advisory() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let lent = sim_store(2042, 90, &StoreSettings::default(), alloc).expect("store");
+        let isa = SimTarget::new(b"hint").isa;
+        let shape = ContentId([3; 32]);
+        let hint = DemandHint::target(shape, isa);
+        assert!(hint.load(&lent).is_none());
+        let mut needs = placed_needs([1; 32], &[start_list::Row {
+            symbol: WireSymbol(sym_of(1)), key: CodeKey(ContentId([6; 32])), record: RecordId([7; 32]),
+        }], alloc);
+        needs.observe_demand(WireSymbol(sym_of(9)));
+        needs.observe_demand(WireSymbol(sym_of(1)));
+        needs.observe_demand(WireSymbol(sym_of(1)));
+        assert_eq!(needs.confirmed_demand().as_slice(), &[sym_of(1)]);
+        let full = Vec::from_iter_in((0..run_parent::DEMAND_LIMIT).map(|i| sym_of(i as u128)), alloc);
+        hint.save(&lent, full.as_slice()).expect("save");
+        let rows = hint.load(&lent).expect("load");
+        assert_eq!(rows.len(), run_parent::DEMAND_LIMIT);
+        assert!(rows.iter().enumerate().all(|(i, s)| *s == sym_of(i as u128)));
+        assert!(DemandHint::target(ContentId([4; 32]), isa).load(&lent).is_none());
+        assert!(DemandHint::target(shape, Isa { os: Os::Linux, ..isa }).load(&lent).is_none());
+        assert!(DemandHint::target(shape, Isa { arch: blaze_emit::Arch::X86_64, ..isa }).load(&lent).is_none());
+        let tag = ReservedTag::Drive.tag();
+        for (domain, bytes) in [
+            (DemandHint::RECORD, &[1u8; 31][..]),
+            ("blaze run demand symbols 0", &[2u8; 32][..]),
+        ] {
+            let rec = CasKey(ContentId::of(domain, bytes));
+            lent.put(&rec, Namespace::LOCAL, tag, bytes).expect("damaged record");
+            lent.point(tag, &hint.0, &rec).expect("replace pointer");
+            assert!(hint.load(&lent).is_none());
+        }
+    }
+
+    #[test]
+    fn demand_frontier_rekeys_after_edit_and_demand_overtakes_replay() {
+        use blaze_run::jit_sched::JobClass;
+
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let shared = heap.shared();
+        let io = Io::simulated(SimWorld::new(234, Limits::USUAL));
+        let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("cx");
+        let fs = io.need_fs().expect("fs");
+        let dir = fs.root();
+        let lent = sim_store(2043, 91, &StoreSettings::default(), alloc).expect("store");
+        let old = SimTarget::new(b"before");
+        let current = SimTarget::new(b"after");
+        let shape = ContentId([5; 32]);
+        let prior = [9, 6, 2, 7, 4, 3, 1, 5].map(sym_of);
+        DemandHint::target(shape, old.isa).save(&lent, &prior).expect("save");
+        let symbols = DemandHint::target(shape, current.isa).load(&lent).expect("same target");
+        let mut replay = run_parent::DemandReplay::new(symbols, alloc);
+        let mut store = MemoryStore::new_in(alloc);
+        let ids = SimFront::new(&[6], &EmptyForm, [1; 32], [2; 32]).ids().expect("ids");
+        let stale = blaze_ladder::body_ids::instance_key(
+            CodeSymbol(sym_of(6)), ItemKey(6), &name_of(6), &ids, &old.builder, &old.builder.producer, alloc,
+        ).expect("old key");
+        store.put(blaze_ladder::code_records::CodeClass::Toolchain, stale, make_entry(6, shared).as_slice())
+            .expect("old entry");
+        let mut lazy = current.pooled(
+            SimFront::new(&[1, 2, 3, 4, 5, 6], &EmptyForm, [1; 32], [3; 32]),
+            &lent, RecordsDir { cx: &cx, dir: &dir }, &mut store, alloc,
+        );
+        lazy.head().expect("current roots");
+        let needs = placed_needs([8; 32], &[start_list::Row {
+            symbol: WireSymbol(sym_of(2)), key: CodeKey(ContentId([4; 32])), record: RecordId([5; 32]),
+        }], alloc);
+        let mut cached = Covariant::new(CapVec::new(), alloc);
+        let mut wave = ReachableWave::for_run(false, alloc).expect("miss");
+        // The wave owns the backlog. Even a single scheduler queue slot
+        // suffices because dispatch only hands tickets to idle workers.
+        let config = JitConfig { max_speculative_queued: 1, ..JitConfig::new(4, 0, DEMAND_BOUND) };
+        let mut sched = JitScheduler::new(config, alloc).expect("scheduler");
+        let mut effects = Vec::new_in(alloc);
+        let mut pending = ByHash::new_in(alloc);
+        for id in [6, 4, 3, 1, 5] {
+            if id == 4 {
+                assert!(replay.next(&mut lazy, &needs, 1, shared, &mut cached).is_none());
+                assert!(replay.pending(&lazy), "no credit must preserve ranked rows");
+            }
+            let job = replay.next(&mut lazy, &needs, wave.limit(config), shared, &mut cached).expect("fresh job");
+            assert_eq!(job.symbol, sym_of(id));
+            assert!(wave.enqueue(job.symbol, 1, Locality::of(&job, None, None)));
+            pending.insert(job.symbol, job);
+        }
+        assert!(cached.is_empty());
+        assert!(!replay.pending(&lazy));
+        wave.dispatch(config, &mut sched, TIERED_RUN_ID, Nanos(1), &mut effects).expect("fan out");
+        assert_eq!(sched.speculative_busy(), 3);
+        let symbol = [6, 4, 3, 1, 5].map(sym_of).into_iter()
+            .find(|s| !sched.is_compile_active(TIERED_RUN_ID, RunSymbol(*s))).expect("queued");
+        let lookup = lazy.begin_pooled_demand(&WireSymbol(symbol), shared).expect("join");
+        let target = DemandTarget::stage(symbol, lookup, &mut pending, Some(&mut wave)).expect("promote");
+        let waiter = Waiter { run: TIERED_RUN_ID, thread: ThreadId(1), slot: None, asked_at: Nanos(2) };
+        effects.clear();
+        target.schedule(&mut sched, RunSymbol(symbol), Some(waiter), Nanos(2), &mut effects, shared).expect("trap");
+        assert!(matches!(effects.as_slice(), [JitEffect::DispatchCompile {
+            symbol: RunSymbol(s), class: JobClass::Demand, ..
+        }] if *s == symbol));
+        lazy.withdraw_all_in_flight().expect("cancel");
     }
 
     #[test]
