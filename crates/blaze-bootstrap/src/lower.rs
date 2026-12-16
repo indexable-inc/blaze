@@ -259,6 +259,8 @@ pub struct ParamScope<'a> {
     /// Inside an impl the trait's arguments are not the impl's generic parameters.
     pub self_impl: Option<(ItemKey, List)>,
     pub body_owner: Option<ItemKey>,
+    /// Scope's original declaration, including for a synthetic anonymous constant.
+    pub macro_owner: Option<ScopeItemKey>,
     pub body_modules: Buffer<'a, ScopeItemKey>,
     pub signature_owner: Option<ItemKey>,
     pub pending_exprs: Buffer<'a, (ItemKey, BodyRange, Option<ScopeId>, ConstContext)>,
@@ -285,6 +287,7 @@ impl<'a> ParamScope<'a> {
             self_trait: None,
             self_impl: None,
             body_owner: None,
+            macro_owner: None,
             body_modules: Buffer::new_in(alloc),
             signature_owner: None,
             pending_exprs: Buffer::new_in(alloc),
@@ -2107,8 +2110,18 @@ pub fn lower_type_ref<'n>(
             let names = ctx.names();
             let krate = names.crate_of(module).ok_or(refusal("type macro outside a known crate"))?;
             let scoped = blaze_scope::body_macros::Scoped { names, module, prepared: None };
+            let owner = scope.macro_owner.or_else(|| {
+                scope.body_owner.or(scope.signature_owner)
+                    .and_then(|key| ctx.items().get(&key).map(|info| info.scope_key))
+            });
+            let held = crate::scope::held_scope(&scoped, owner)
+                .map_err(|_| refusal("type macro scope not read"))?;
+            let lookup: &dyn blaze_zir::body::by_name::MacroNames<'_> = match &held {
+                Some(body) => body,
+                None => &scoped,
+            };
             let host = TypeHost { cfg: &names.krate(krate).cfg, alloc };
-            let mut expand = blaze_zir::body::by_name::ByName::with_names(&scoped, host, alloc);
+            let mut expand = blaze_zir::body::by_name::ByName::with_names(lookup, host, alloc);
             let mut cfg = crate::front::CrateCfg(&names.krate(krate).cfg);
             let edition = names.edition(krate);
             let lowered = match ctx.text_marks() {
@@ -2120,6 +2133,14 @@ pub fn lower_type_ref<'n>(
                 None => blaze_zir::body::lower_type_text_expanding(text, edition, &mut cfg, &mut expand, alloc),
             }.map_err(|_| refusal("invalid type macro input"))?;
             let expanded = lowered.view();
+            if expand.findings().iter().any(|finding| matches!(
+                &finding.why,
+                blaze_zir::body::by_name::NotExpanded::NoMacro(
+                    blaze_zir::body::by_name::NoMacro::Names(blaze_zir::body::expand::MacroLookupError::Need(_)),
+                )
+            )) {
+                return Err(refusal("type macro scope not read"));
+            }
             if !expand.findings().is_empty() || !expanded.diags.is_empty() || !expanded.unhandled.is_empty() {
                 return Err(refusal("type macro expansion failed"));
             }

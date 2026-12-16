@@ -32,6 +32,12 @@ BUILD ONLY:
   -o, --out <output-binary>      Explicit output executable path
   --out-dir <dir>                Output directory for binary and intermediate artifacts (default: target/blaze-bootstrap)
   --print-closure                Print resolved crate graph in topological order and exit
+                                 For offline build scripts, save Cargo stdout at the listed
+                                 build-script path under --out-dir and generated files in
+                                 the adjacent out/ directory. Use macro-build-script for WASI.
+                                 After a fresh capture, save the reported 64 hex digits in
+                                 the adjacent digest file. Refresh all three on input changes.
+                                 Run uses target/blaze-bootstrap.
   --check-item <selector,...>    Check functions or evaluate free constants by key without linking
                                  Separate crate::function names or 32-digit hex keys with commas
   --check-changes <manifest>     Type-check bodies touched by workspace-relative changes

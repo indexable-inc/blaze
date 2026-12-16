@@ -19,7 +19,7 @@ use blaze_export::{
     ElfLinkMode, IncrementalLayoutConfig, SlotPadding, Tier, TlsRuntime, export_records_par_vec,
 };
 use blaze_hash::{FixedState, Map, MapOpts};
-use blaze_ids::ContentId;
+use blaze_ids::{ContentId, Hasher};
 use blaze_lir::body::{Bodies, BodyId};
 use blaze_lir::func::{FnAttrs, RefId, RefKind};
 use blaze_lir::inline::{GuidedInlined, ImportedRef, InlineError, InlinePolicy, NoWeights, inline_guided};
@@ -395,6 +395,7 @@ fn distinct_private_definitions_share_exact_lir_without_source_text() {
         let target = Target { space: Space::Func, symbol: functions[index].symbol };
         let word = DataWord { at: 0, target: Some(target), addend: 0 };
         statics.push(CompiledStatic {
+            export_c_name: None,
             space, item, symbol, bytes: Buffer::from_slice_in(&[0; 8], alloc), align: 8,
             mutable: false, words: Buffer::from_slice_in(&[word], alloc), outside: Buffer::new_in(alloc),
         });
@@ -1881,11 +1882,28 @@ pub fn emit_and_link<'a, R: ExportRunner>(
     }
 
     let mut data_entries: Buffer<'_, Data<'_>> = Buffer::with_capacity_in(program.statics.len(), alloc);
+    let mut data_exports = 0usize;
     for st in program.statics.iter() {
+        let mut bytes = st.bytes.as_slice();
+        if let Some(name) = st.export_c_name {
+            // Blaze's TLS rows describe a runtime index and initialization
+            // template. Neither is an addressable native TLS definition.
+            if st.space == Space::Tls {
+                return Err(BootstrapError::Export(fmt_msg(
+                    format_args!("cannot export runtime-managed TLS static `{name}` as native data"), alloc,
+                )));
+            }
+            // Ensure even an isolated ZST has an address inside a section.
+            // Its symbol size is still the original Rust size.
+            if bytes.is_empty() {
+                bytes = &[0];
+            }
+            data_exports += 1;
+        }
         let place = if st.mutable { DataPlace::Writable } else { DataPlace::ReadOnly };
         data_entries.push(Data {
             target: Target { space: st.space, symbol: st.symbol },
-            bytes: st.bytes.as_slice(),
+            bytes,
             align: st.align,
             words: st.words.as_slice(),
             outside: st.outside.as_slice(),
@@ -1919,18 +1937,54 @@ pub fn emit_and_link<'a, R: ExportRunner>(
     if trace {
         progress("blaze-bootstrap: phase=link\n")?;
     }
-    // Compact ICF pins C exports only. An escaped local must keep its own
-    // address even when the final machine code happens to match another body.
-    let slots = (stats.address_taken != 0)
+    // Independent slots preserve escaped functions and prevent read-only
+    // payload deduplication from aliasing distinct exported static objects.
+    let need_placements = stats.address_taken != 0 || data_exports != 0;
+    let slots = need_placements
         .then_some(IncrementalLayoutConfig::padded_fixed(SlotPadding::None));
-    let (exported, _, captured) = with alloc = alloc {
+    let (mut exported, _, captured) = with alloc = alloc {
         export_records_par_vec(
             &program_in, &[], None, target.platform(), ElfLinkMode::DynamicGlibc,
             &mut out_bytes, slots, runner,
         )
     }.map_err(|err| BootstrapError::Export(fmt_msg(format_args!("{err}"), alloc)))?;
-    if stats.address_taken != 0 && captured.is_none() {
-        return Err(BootstrapError::Export(fmt_msg(format_args!("missing link slot table"), alloc)));
+    if need_placements {
+        let table = captured.as_ref().ok_or_else(|| BootstrapError::Export(fmt_msg(
+            format_args!("missing link slot table"), alloc,
+        )))?;
+        if data_exports != 0 {
+            let scratch = HeapArena::new();
+            let mut rows: Buffer<'_, DataSymbol<'_>> = Buffer::with_capacity_in(data_exports, alloc);
+            let mut identity = Hasher::new("blaze-bootstrap native data symbols 1");
+            identity.part(&exported.identity);
+            for st in program.statics.iter() {
+                if let Some(raw) = st.export_c_name {
+                    let name = crate::front::native_name(target == TargetSpec::MacosArm64, raw, scratch.bump());
+                    let home = table.data_home(Target { space: st.space, symbol: st.symbol })
+                        .ok_or_else(|| BootstrapError::Export(fmt_msg(
+                            format_args!("no placement for exported static `{name}`"), alloc,
+                        )))?;
+                    let size = st.bytes.len() as u64;
+                    identity.part(name.as_bytes()).part(&home.to_le_bytes()).part(&size.to_le_bytes());
+                    rows.push(DataSymbol { name, home, size, writable: st.mutable });
+                }
+            }
+            exported.identity.copy_from_slice(&identity.finish().0[..16]);
+            // Mach-O's external definitions are ordered by symbol name.
+            rows.sort_unstable_by(|a, b| a.name.cmp(b.name));
+            let result = with alloc = alloc {
+                match target {
+                    TargetSpec::MacosArm64 => macho_data_symbols(
+                        &mut out_bytes, &rows, &exported.identity, bin_name, runner,
+                    ),
+                    TargetSpec::LinuxArm64 | TargetSpec::LinuxX86_64 => {
+                        elf_data_symbols(&mut out_bytes, &rows, &exported.identity)
+                    }
+                }
+            };
+            result.map_err(|why| BootstrapError::Export(fmt_msg(format_args!("{why}"), alloc)))?;
+            exported.len = out_bytes.len() as u64;
+        }
     }
     drop(captured);
 
@@ -1943,4 +1997,267 @@ pub fn emit_and_link<'a, R: ExportRunner>(
         exported,
         function_count: fn_count,
     })
+}
+
+// The executable writer exposes symbol names for functions only. Finish the
+// ordinary native symbol tables from its exact placement directory. These
+// readers operate exclusively on the just-linked, little-endian 64-bit image.
+struct DataSymbol<'a> {
+    name: &'a str,
+    home: u64,
+    size: u64,
+    writable: bool,
+}
+
+fn image_u32(bytes: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(bytes[at..at + 4].try_into().expect("four-byte image field"))
+}
+
+fn image_u64(bytes: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(bytes[at..at + 8].try_into().expect("eight-byte image field"))
+}
+
+fn image_offset(bytes: &mut [u8], at: usize, value: usize) -> Result<(), &'static str> {
+    let value = u32::try_from(value).map_err(|_| "native symbol table exceeds 32-bit offset range")?;
+    bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    Ok(())
+}
+
+/// Append a zeroed Elf64_Shdr and point sh_name into the growing .shstrtab.
+fn elf_section(
+    headers: &mut Buffer<'_, u8>,
+    image: &mut cap::Vec<u8>,
+    names_at: usize,
+    name: &[u8],
+    kind: u32,
+) -> Result<u16, &'static str> using alloc: Alloc<'_> {
+    let at = headers.len();
+    headers.resize_with(at + 64, || 0);
+    image_offset(headers, at, image.len() - names_at)?;
+    headers[at + 4..at + 8].copy_from_slice(&kind.to_le_bytes());
+    image.extend_from_slice(name);
+    image.push(0);
+    Ok((at / 64) as u16)
+}
+
+/// Preserve the linker's non-allocated sections. Extend .shstrtab in place
+/// and move the section headers to the end, outside all PT_LOAD ranges.
+/// The ELF PIE's static data file offsets equal its unslid virtual addresses.
+fn elf_data_symbols(
+    image: &mut cap::Vec<u8>,
+    rows: &[DataSymbol<'_>],
+    identity: &[u8; 16],
+) -> Result<(), &'static str> using alloc: Alloc<'_> {
+    let phoff = image_u64(image, 32) as usize;
+    let phnum = u16::from_le_bytes([image[56], image[57]]) as usize;
+    let note = (0..phnum).map(|i| phoff + i * 56).find(|&at| image_u32(image, at) == 4)
+        .ok_or("missing ELF build-id PT_NOTE")?;
+    let id = image_u64(image, note + 8) as usize + 16;
+    image[id..id + 16].copy_from_slice(identity);
+
+    let shoff = image_u64(image, 40) as usize;
+    let count = u16::from_le_bytes([image[60], image[61]]);
+    let names = usize::from(u16::from_le_bytes([image[62], image[63]])) * 64;
+    if count >= 0xff00 - 4 || shoff + usize::from(count) * 64 != image.len() {
+        return Err("unexpected ELF section directory");
+    }
+    let mut headers: Buffer<'_, u8> = Buffer::from_slice_in(&image[shoff..], alloc);
+    let names_at = image_u64(&headers, names + 24) as usize;
+    let names_end = names_at + image_u64(&headers, names + 32) as usize;
+    if names_end.next_multiple_of(8) != shoff {
+        return Err("expected ELF .shstrtab immediately before section headers");
+    }
+    image.truncate(names_end);
+    let mut sections = [0u16; 2];
+    for writable in [false, true] {
+        if rows.iter().any(|row| row.writable == writable) {
+            let name: &[u8] = if writable { b".data" } else { b".rodata" };
+            sections[usize::from(writable)] = elf_section(&mut headers, image, names_at, name, 1)?;
+        }
+    }
+    let strings = elf_section(&mut headers, image, names_at, b".strtab", 3)?;
+    let symbols = elf_section(&mut headers, image, names_at, b".symtab", 2)?;
+    let names_len = (image.len() - names_at) as u64;
+    headers[names + 32..names + 40].copy_from_slice(&names_len.to_le_bytes());
+
+    for (index, &section) in sections.iter().enumerate() {
+        if section != 0 {
+            let mut start = u64::MAX;
+            let mut end = 0u64;
+            for row in rows.iter().filter(|row| usize::from(row.writable) == index) {
+                start = start.min(row.home);
+                end = end.max(row.home + row.size.max(1));
+            }
+            if end > names_at as u64 {
+                return Err("exported static outside ELF file-backed data");
+            }
+            let at = usize::from(section) * 64;
+            headers[at + 8] = 2 | index as u8; // SHF_ALLOC, optional SHF_WRITE
+            headers[at + 16..at + 24].copy_from_slice(&start.to_le_bytes());
+            headers[at + 24..at + 32].copy_from_slice(&start.to_le_bytes());
+            headers[at + 32..at + 40].copy_from_slice(&(end - start).to_le_bytes());
+            headers[at + 48] = 1;
+        }
+    }
+
+    // Elf64_Sym[0] is the local, undefined symbol. All subsequent
+    // STB_GLOBAL | STT_OBJECT entries refer to the physical data sections.
+    let sym_at = image.len().next_multiple_of(8);
+    let sym_size = (rows.len() + 1) * 24;
+    let str_at = sym_at + sym_size;
+    image.resize(str_at + 1, 0);
+    for (i, row) in rows.iter().enumerate() {
+        let at = sym_at + (i + 1) * 24;
+        let name_offset = image.len() - str_at;
+        image_offset(image, at, name_offset)?;
+        image[at + 4] = 0x11;
+        let section = sections[usize::from(row.writable)];
+        image[at + 6..at + 8].copy_from_slice(&section.to_le_bytes());
+        image[at + 8..at + 16].copy_from_slice(&row.home.to_le_bytes());
+        image[at + 16..at + 24].copy_from_slice(&row.size.to_le_bytes());
+        image.extend_from_slice(row.name.as_bytes());
+        image.push(0);
+    }
+    let sym = usize::from(symbols) * 64;
+    headers[sym + 40..sym + 44].copy_from_slice(&u32::from(strings).to_le_bytes());
+    headers[sym + 44] = 1; // sh_info: first non-local symbol
+    headers[sym + 56] = 24;
+    for (section, offset, size, align) in [
+        (strings, str_at, image.len() - str_at, 1u8),
+        (symbols, sym_at, sym_size, 8u8),
+    ] {
+        let at = usize::from(section) * 64;
+        headers[at + 24..at + 32].copy_from_slice(&(offset as u64).to_le_bytes());
+        headers[at + 32..at + 40].copy_from_slice(&(size as u64).to_le_bytes());
+        headers[at + 48] = align;
+    }
+    let new_shoff = image.len().next_multiple_of(8);
+    image.resize(new_shoff, 0);
+    image[40..48].copy_from_slice(&(new_shoff as u64).to_le_bytes());
+    image[60..62].copy_from_slice(&(symbols + 1).to_le_bytes());
+    image.extend_from_slice(&headers);
+    Ok(())
+}
+
+/// Insert external definitions between the local and undefined nlist rows.
+/// Only __LINKEDIT grows. Move its indirect symbol and string tables together
+/// with the undefined rows, then seal the final load commands and tables.
+fn macho_data_symbols<R: ExportRunner>(
+    image: &mut cap::Vec<u8>,
+    rows: &[DataSymbol<'_>],
+    identity: &[u8; 16],
+    identifier: &str,
+    runner: &R,
+) -> Result<(), &'static str> using alloc: Alloc<'_> {
+    use blaze_export::{macho, sign};
+
+    let mut symtab = None;
+    let mut dysymtab = None;
+    let mut signature = None;
+    let mut linkedit = None;
+    let mut text_len = None;
+    let mut uuid = None;
+    let mut sections: [Option<(u8, u64, u64)>; 2] = [None, None];
+    let mut ordinal = 0u8;
+    let mut cmd = 32usize;
+    for _ in 0..image_u32(image, 16) {
+        let kind = image_u32(image, cmd);
+        if kind == 0x19 { // LC_SEGMENT_64
+            let segment = &image[cmd + 8..cmd + 24];
+            if segment.starts_with(b"__LINKEDIT\0") {
+                linkedit = Some(cmd);
+            } else if segment.starts_with(b"__TEXT\0") {
+                text_len = Some(image_u64(image, cmd + 48));
+            }
+            for i in 0..image_u32(image, cmd + 64) {
+                ordinal = ordinal.checked_add(1).ok_or("too many Mach-O sections")?;
+                let at = cmd + 72 + i as usize * 80;
+                let name = &image[at..at + 16];
+                let start = image_u64(image, at + 32);
+                let section = Some((ordinal, start, start + image_u64(image, at + 40)));
+                if segment.starts_with(b"__DATA_CONST\0") && name.starts_with(b"__const\0") {
+                    sections[0] = section;
+                } else if segment.starts_with(b"__DATA\0") && name.starts_with(b"__data\0") {
+                    sections[1] = section;
+                }
+            }
+        } else if kind == 0x02 {
+            symtab = Some(cmd);
+        } else if kind == 0x0b {
+            dysymtab = Some(cmd);
+        } else if kind == 0x1b {
+            uuid = Some(cmd + 8);
+        } else if kind == 0x1d {
+            signature = Some(cmd);
+        }
+        cmd += image_u32(image, cmd + 4) as usize;
+    }
+    let sym = symtab.ok_or("missing Mach-O LC_SYMTAB")?;
+    let dysym = dysymtab.ok_or("missing Mach-O LC_DYSYMTAB")?;
+    let sig = signature.ok_or("missing Mach-O LC_CODE_SIGNATURE")?;
+    let link = linkedit.ok_or("missing Mach-O __LINKEDIT")?;
+    let text = text_len.ok_or("missing Mach-O __TEXT")?;
+    let id = uuid.ok_or("missing Mach-O LC_UUID")?;
+    let start = image_u32(image, sym + 8) as usize;
+    let count = image_u32(image, sym + 12) as usize;
+    let strings = image_u32(image, sym + 16) as usize;
+    let strings_end = strings + image_u32(image, sym + 20) as usize;
+    let undef = image_u32(image, dysym + 24) as usize;
+    let indirect = image_u32(image, dysym + 56) as usize;
+    let indirect_count = image_u32(image, dysym + 60) as usize;
+    if image_u32(image, dysym + 20) != 0 || undef > count
+        || start + count * 16 != indirect || indirect + indirect_count * 4 != strings
+        || strings_end.next_multiple_of(16) != image_u32(image, sig + 8) as usize
+    {
+        return Err("unexpected Mach-O executable symbol table layout");
+    }
+
+    let insert = start + undef * 16;
+    let shift = rows.len() * 16;
+    let new_strings = strings + shift;
+    image_offset(image, sym + 12, count + rows.len())?;
+    image_offset(image, sym + 16, new_strings)?;
+    image_offset(image, dysym + 20, rows.len())?;
+    image_offset(image, dysym + 24, undef + rows.len())?;
+    image_offset(image, dysym + 56, indirect + shift)?;
+    image.resize(strings_end + shift, 0);
+    image.as_mut_slice().copy_within(insert..strings_end, insert + shift);
+    for i in 0..indirect_count {
+        let at = indirect + shift + i * 4;
+        let old = image_u32(image, at);
+        // INDIRECT_SYMBOL_LOCAL and INDIRECT_SYMBOL_ABS are flags, not rows.
+        if old & 0xc000_0000 == 0 && (old as usize) >= undef {
+            image_offset(image, at, old as usize + rows.len())?;
+        }
+    }
+    for (i, row) in rows.iter().enumerate() {
+        let (section, lo, hi) = sections[usize::from(row.writable)]
+            .ok_or("missing Mach-O static data section")?;
+        let value = macho::BASE + row.home;
+        if value < lo || value + row.size.max(1) > hi {
+            return Err("exported static outside its Mach-O section");
+        }
+        let at = insert + i * 16;
+        let name_offset = image.len() - new_strings;
+        image_offset(image, at, name_offset)?;
+        image[at + 4..at + 8].copy_from_slice(&[0x0f, section, 0, 0]); // N_SECT | N_EXT
+        image[at + 8..at + 16].copy_from_slice(&value.to_le_bytes());
+        image.extend_from_slice(row.name.as_bytes());
+        image.push(0);
+    }
+    let end = image.len().next_multiple_of(8);
+    let limit = end.next_multiple_of(16);
+    image.resize(limit, 0);
+    image_offset(image, sym + 20, end - new_strings)?;
+    image_offset(image, sig + 8, limit)?;
+    let signature_len = sign::len(identifier, limit as u64);
+    image_offset(image, sig + 12, signature_len as usize)?;
+    let link_size = limit as u64 + signature_len - image_u64(image, link + 40);
+    image[link + 32..link + 40].copy_from_slice(&link_size.next_multiple_of(macho::PAGE).to_le_bytes());
+    image[link + 48..link + 56].copy_from_slice(&link_size.to_le_bytes());
+    image[id..id + 16].copy_from_slice(identity);
+    if !sign::sign_par(image, identifier, text, true, runner) {
+        return Err("cannot sign Mach-O after adding data symbols");
+    }
+    Ok(())
 }
