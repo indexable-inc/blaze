@@ -1984,7 +1984,7 @@ impl Io {
         pw.poll_waiters.fetch_add(1, Ordering::SeqCst);
         let _dec = DecWaiter(&pw.poll_waiters);
         pw.min_waiter_ns.fetch_min(my_ns, Ordering::SeqCst);
-        if pw.polling.load(Ordering::SeqCst) && my_ns < pw.poll_until_ns.load(Ordering::Acquire) {
+        if pw.polling.load(Ordering::SeqCst) && my_ns < pw.poll_until_ns.load(Ordering::SeqCst) {
             pw.wake();
         }
         let guard = lock.lock();
@@ -2049,14 +2049,35 @@ impl Io {
                 if world.driver.in_flight() == 0 {
                     return PollStep::Polled(0);
                 }
-                let waiter_cap = pw.min_waiter_ns.swap(u64::MAX, Ordering::AcqRel);
-                let poll_until = if waiter_cap < deadline_ns(until) {
+                // Preserve waiting pollers' deadlines while any waiter is queued on `world`:
+                // only clear `min_waiter_ns` when `poll_waiters == 0` (restoring `prev` if a
+                // waiter raced in concurrently) so an early `driver.poll` return or urgent-waiter
+                // yield never discards another blocked poller's earlier deadline.
+                let waiter_cap: u64 = if pw.poll_waiters.load(Ordering::SeqCst) == 0 {
+                    let prev: u64 = pw.min_waiter_ns.swap(u64::MAX, Ordering::SeqCst);
+                    if prev < u64::MAX && pw.poll_waiters.load(Ordering::SeqCst) > 0 {
+                        pw.min_waiter_ns.fetch_min(prev, Ordering::SeqCst);
+                    }
+                    prev
+                } else {
+                    pw.min_waiter_ns.load(Ordering::SeqCst)
+                };
+                let mut poll_until: Deadline = if waiter_cap < deadline_ns(until) {
                     Deadline::at(Duration::from_nanos(waiter_cap))
                 } else {
                     until
                 };
-                pw.poll_until_ns.store(deadline_ns(poll_until), Ordering::Release);
+                pw.poll_until_ns.store(deadline_ns(poll_until), Ordering::SeqCst);
                 pw.polling.store(true, Ordering::SeqCst);
+                // Dekker re-check: any waiter that published an earlier deadline before
+                // `polling = true` is observed here; any waiter that publishes after observes
+                // `polling == true` and `poll_until_ns` and wakes the driver if its deadline is
+                // strictly earlier. Shrinking `poll_until_ns` monotonically preserves that invariant.
+                let late_cap: u64 = pw.min_waiter_ns.load(Ordering::SeqCst);
+                if late_cap < deadline_ns(poll_until) {
+                    poll_until = Deadline::at(Duration::from_nanos(late_cap));
+                    pw.poll_until_ns.store(deadline_ns(poll_until), Ordering::SeqCst);
+                }
                 if pw.urgent_waiters.load(Ordering::SeqCst) > 0 {
                     pw.polling.store(false, Ordering::Release);
                     drop(world);

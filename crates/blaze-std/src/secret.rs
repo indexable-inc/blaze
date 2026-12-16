@@ -360,19 +360,36 @@ impl<T: Zeroize> Secret<T> {
 impl<T> Drop for Secret<T> {
     #[inline(never)]
     fn drop(&mut self) {
-        // SAFETY:
-        // 1. `Secret::drop` runs at most once, and `self.inner` is never accessed as a `T`
-        //    afterward, so dropping `self.inner` in place is sound and preserves `T`'s drop
-        //    invariants even when `T` has niche values (e.g. `NonZero*`, `bool`, references)
-        //    or a custom `Drop` impl.
-        // 2. Immediately after `ManuallyDrop::drop`, the backing storage of `self.inner` is
-        //    still uniquely owned and live for `size_of::<T>()` contiguous bytes, so wiping
-        //    every byte (including padding) via `zeroize_raw_volatile` is sound and cannot
-        //    be eliminated by dead-store elimination.
+        /// Drop guard ensuring the inline secret footprint is volatile-wiped even if `T::drop`
+        /// panics and unwinds.
+        struct WipeOnDrop {
+            ptr: *mut u8,
+            len: usize,
+        }
+
+        impl Drop for WipeOnDrop {
+            fn drop(&mut self) {
+                // SAFETY: `self.ptr..self.ptr + self.len` is the inline backing storage of
+                // `Secret<T>`'s `ManuallyDrop<T>`, derived from the same raw pointer passed to
+                // `ptr::drop_in_place` below so no intermediate `&mut` reborrow invalidates it
+                // under Stacked/Tree Borrows.
+                unsafe {
+                    zeroize_raw_volatile(self.ptr, self.len);
+                }
+            }
+        }
+
+        let inner_ptr: *mut T = (&raw mut self.inner).cast::<T>();
+        let _wipe: WipeOnDrop = WipeOnDrop {
+            ptr: inner_ptr.cast::<u8>(),
+            len: size_of::<T>(),
+        };
+        // SAFETY: `Secret::drop` runs at most once, `ManuallyDrop<T>` is `#[repr(transparent)]`,
+        // and `self.inner` is never accessed as a `T` afterward. Dropping through `inner_ptr`
+        // shares provenance with `_wipe.ptr` and preserves `T`'s drop invariants; `_wipe` runs
+        // unconditionally afterward, even if `T::drop` panics and unwinds.
         unsafe {
-            ManuallyDrop::drop(&mut self.inner);
-            let ptr = (&raw mut self.inner).cast::<u8>();
-            zeroize_raw_volatile(ptr, size_of::<T>());
+            ptr::drop_in_place(inner_ptr);
         }
     }
 }
@@ -636,6 +653,44 @@ mod tests {
                     ptr::read_volatile(raw.add(i)),
                     0x00,
                     "struct byte {i} was not zeroized after inner drop"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn drop_still_wipes_secret_bytes_when_inner_drop_panics() {
+        struct PanickingSecret {
+            key: [u8; 32],
+        }
+        impl Drop for PanickingSecret {
+            fn drop(&mut self) {
+                assert_eq!(self.key, [0xEEu8; 32]);
+                panic!("simulated inner destructor panic");
+            }
+        }
+
+        let mut slot: MaybeUninit<Secret<PanickingSecret>> =
+            MaybeUninit::new(Secret::new(PanickingSecret { key: [0xEEu8; 32] }));
+        let ptr_to_slot: *mut Secret<PanickingSecret> = slot.as_mut_ptr();
+        let panicked: bool = crate::rt::catch_unwind(core::panic::AssertUnwindSafe(move || {
+            // SAFETY: `ptr_to_slot` points to initialized stack storage dropped once here.
+            unsafe {
+                ptr::drop_in_place(ptr_to_slot);
+            }
+        }))
+        .is_err();
+        assert!(panicked, "inner drop must panic");
+
+        // SAFETY: `slot` remains live on this stack frame; verify every secret byte was zeroized
+        // despite the inner `Drop` unwinding.
+        unsafe {
+            let raw: *const u8 = slot.as_ptr().cast::<u8>();
+            for i in 0..size_of::<PanickingSecret>() {
+                assert_eq!(
+                    ptr::read_volatile(raw.add(i)),
+                    0x00,
+                    "secret byte {i} was not zeroized when inner drop panicked"
                 );
             }
         }

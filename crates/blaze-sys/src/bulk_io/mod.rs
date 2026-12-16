@@ -417,30 +417,66 @@ pub fn validate_disjoint_fixed_writes(
     validate_write_ranges(slices.iter().map(|slice| (slice.file_offset, slice.len)))
 }
 
-fn validate_write_ranges(
-    mut ranges: impl Iterator<Item = (u64, usize)> + Clone,
-) -> Result<u64, BulkError> {
-    let overflow = BulkError::InvalidArg { op: BulkOp::WriteFixed, what: "file range overflows" };
-    let mut total = 0u64;
-    while let Some((first_offset, first_len)) = ranges.next() {
+#[blaze::noalloc]
+fn validate_write_ranges<I>(ranges: I) -> Result<u64, BulkError>
+where
+    I: Iterator<Item = (u64, usize)> + Clone,
+{
+    let overflow: BulkError =
+        BulkError::InvalidArg { op: BulkOp::WriteFixed, what: "file range overflows" };
+    let mut total: u64 = 0;
+    let mut prev_start: u64 = 0;
+    let mut prev_end: u64 = 0;
+    let mut prev_len: usize = 0;
+    let mut has_prev: bool = false;
+    let mut sorted: bool = true;
+
+    // Single O(N) fast pass: validate every range bound and total byte count, catch immediate
+    // adjacent overlaps in O(1), and prove disjointness in O(N) whenever ranges are sorted.
+    for (offset, len) in ranges.clone() {
+        if len == 0 {
+            continue;
+        }
+        let bytes: u64 = u64::try_from(len).map_err(|_| overflow)?;
+        let end: u64 = offset.checked_add(bytes).ok_or(overflow)?;
+        if end > i64::MAX as u64 {
+            return Err(overflow);
+        }
+        total = total.checked_add(bytes).ok_or(overflow)?;
+        if has_prev && offset < prev_end {
+            if prev_start < end {
+                return Err(BulkError::OverlappingWrite {
+                    first_offset: prev_start,
+                    first_len: prev_len,
+                    second_offset: offset,
+                    second_len: len,
+                });
+            }
+            sorted = false;
+        }
+        prev_start = offset;
+        prev_end = end;
+        prev_len = len;
+        has_prev = true;
+    }
+
+    if sorted {
+        return Ok(total);
+    }
+
+    // Slow path for genuinely out-of-order ranges (no heap allocation permitted here): all
+    // individual bounds were already proven <= i64::MAX in the linear pass above.
+    let mut outer: I = ranges;
+    while let Some((first_offset, first_len)) = outer.next() {
         if first_len == 0 {
             continue;
         }
-        let first_bytes = u64::try_from(first_len).map_err(|_| overflow)?;
-        let first_end = first_offset.checked_add(first_bytes).ok_or(overflow)?;
-        if first_end > i64::MAX as u64 {
-            return Err(overflow);
-        }
-        total = total.checked_add(first_bytes).ok_or(overflow)?;
-        for (second_offset, second_len) in ranges.clone() {
+        let first_end: u64 = first_offset.wrapping_add(first_len as u64);
+        for (second_offset, second_len) in outer.clone() {
             if second_len == 0 || second_offset >= first_end {
                 continue;
             }
-            let second_bytes = u64::try_from(second_len).map_err(|_| overflow)?;
-            let second_end = second_offset.checked_add(second_bytes).ok_or(overflow)?;
-            if second_end > i64::MAX as u64 {
-                return Err(overflow);
-            }
+            let second_end: u64 = second_offset.wrapping_add(second_len as u64);
             if first_offset < second_end {
                 return Err(BulkError::OverlappingWrite {
                     first_offset,
@@ -684,5 +720,70 @@ mod host {
             }
         }
         Ok(offset)
+    }
+}
+
+#[cfg(test)]
+mod validate_write_ranges_tests {
+    use super::{BulkError, BulkOp, DisjointWrite, validate_disjoint_writes, validate_write_ranges};
+
+    #[test]
+    fn sorted_disjoint_and_touching_ranges_validate_in_linear_pass() {
+        let count: u64 = 20_000;
+        let total: u64 = validate_write_ranges((0..count).map(|i| (i * 4096, 4096))).unwrap();
+        assert_eq!(total, count * 4096);
+
+        let slices: [DisjointWrite<'_>; 3] = [
+            DisjointWrite { file_offset: 0, bytes: b"abcd" },
+            DisjointWrite { file_offset: 4, bytes: b"" },
+            DisjointWrite { file_offset: 4, bytes: b"ef" },
+        ];
+        assert_eq!(validate_disjoint_writes(&slices), Ok(6));
+    }
+
+    #[test]
+    fn unsorted_disjoint_and_overlapping_and_overflow_ranges_are_verified() {
+        let unsorted_ok: [DisjointWrite<'_>; 3] = [
+            DisjointWrite { file_offset: 100, bytes: b"aaaa" },
+            DisjointWrite { file_offset: 0, bytes: b"bb" },
+            DisjointWrite { file_offset: 50, bytes: b"ccc" },
+        ];
+        assert_eq!(validate_disjoint_writes(&unsorted_ok), Ok(9));
+
+        let sorted_overlap: [DisjointWrite<'_>; 2] = [
+            DisjointWrite { file_offset: 10, bytes: b"abcd" },
+            DisjointWrite { file_offset: 13, bytes: b"xy" },
+        ];
+        assert_eq!(
+            validate_disjoint_writes(&sorted_overlap),
+            Err(BulkError::OverlappingWrite {
+                first_offset: 10,
+                first_len: 4,
+                second_offset: 13,
+                second_len: 2,
+            })
+        );
+
+        let unsorted_overlap: [DisjointWrite<'_>; 3] = [
+            DisjointWrite { file_offset: 100, bytes: b"abcd" },
+            DisjointWrite { file_offset: 0, bytes: b"xy" },
+            DisjointWrite { file_offset: 102, bytes: b"zz" },
+        ];
+        assert_eq!(
+            validate_disjoint_writes(&unsorted_overlap),
+            Err(BulkError::OverlappingWrite {
+                first_offset: 100,
+                first_len: 4,
+                second_offset: 102,
+                second_len: 2,
+            })
+        );
+
+        let overflow: [DisjointWrite<'_>; 1] =
+            [DisjointWrite { file_offset: i64::MAX as u64, bytes: b"a" }];
+        assert_eq!(
+            validate_disjoint_writes(&overflow),
+            Err(BulkError::InvalidArg { op: BulkOp::WriteFixed, what: "file range overflows" })
+        );
     }
 }

@@ -158,6 +158,34 @@ mod threads {
         );
         assert_eq!(send.try_send(6), Err(TrySendError::Full(6)));
     }
+
+    /// Regression test: timed-out rendezvous sends must not corrupt delivery tracking for later
+    /// sends (previously `put` advanced while `taken` stayed behind, deadlocking or panicking the
+    /// next `send` even after its value was received).
+    #[test]
+    fn chan_rendezvous_delivers_cleanly_after_timed_out_sends() {
+        let (send, recv) = bounded::<u32>(0);
+        assert_eq!(send.send_timeout(1, Duration::ZERO), Err(SendTimeoutError::Timeout(1)));
+        assert_eq!(
+            send.send_timeout(2, Duration::from_millis(2)),
+            Err(SendTimeoutError::Timeout(2))
+        );
+
+        let receiver = spawn("chan rendezvous recv after timeout", move || {
+            let first = recv.recv().expect("first delivered value");
+            let second = recv.recv_timeout(Duration::from_secs(2)).expect("second delivered value");
+            (first, second)
+        });
+
+        send.send_timeout(10, Duration::from_secs(2))
+            .expect("rendezvous send after prior timeouts must succeed");
+        send.send(20).expect("blocking rendezvous send after prior timeouts must succeed");
+        assert_eq!(receiver.join().expect("receiver joins cleanly"), (10, 20));
+        assert_eq!(
+            send.send_timeout(30, Duration::MAX),
+            Err(SendTimeoutError::Disconnected(30))
+        );
+    }
 }
 
 #[cfg(blaze_check)]

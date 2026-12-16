@@ -149,10 +149,12 @@ struct Rendezvous<T> {
 }
 
 struct Hand<T> {
-    value: Option<T>,
-    /// Values put in the slot, and taken from it, since the channel was made.
-    put: u64,
-    taken: u64,
+    /// Active value offered in the rendezvous slot paired with its unique monotonically
+    /// increasing ticket. Pairing the value with its ticket prevents timed-out or disconnected
+    /// sends from skewing subsequent deliveries (no separate `put` / `taken` counters that can
+    /// diverge when a sender withdraws its value).
+    slot: Option<(u64, T)>,
+    next_ticket: u64,
     /// Receivers waiting in the slot's lock now: a `try_send` succeeds only to one of them.
     receiving: usize,
 }
@@ -278,29 +280,32 @@ impl<T> Shared<T> {
                 if self.disconnected_from_receivers() {
                     return Err(SendTimeoutError::Disconnected(value));
                 }
-                if hand.value.is_none() {
+                if hand.slot.is_none() {
                     break;
                 }
                 if !wait_in(&zero.cond, &mut hand, deadline) {
                     return Err(SendTimeoutError::Timeout(value));
                 }
             }
-            hand.value = Some(value);
-            hand.put += 1;
-            let ticket = hand.put;
+            let ticket = hand.next_ticket;
+            hand.next_ticket = hand.next_ticket.wrapping_add(1);
+            hand.slot = Some((ticket, value));
             zero.cond.notify(true);
             loop {
-                if hand.taken >= ticket {
+                if !matches!(hand.slot, Some((id, _)) if id == ticket) {
                     return Ok(());
                 }
-                // Not taken: the slot still holds this send's value.
+                // Not taken: the slot still holds this send's `(ticket, value)`.
                 if self.disconnected_from_receivers() {
-                    let back = hand.value.take().expect("the value not taken");
+                    let (_, back) = hand.slot.take().expect("the value not taken");
                     zero.cond.notify(true);
                     return Err(SendTimeoutError::Disconnected(back));
                 }
-                if !wait_in(&zero.cond, &mut hand, deadline) && hand.taken < ticket {
-                    let back = hand.value.take().expect("the value not taken");
+                if !wait_in(&zero.cond, &mut hand, deadline) {
+                    if !matches!(hand.slot, Some((id, _)) if id == ticket) {
+                        return Ok(());
+                    }
+                    let (_, back) = hand.slot.take().expect("the value not taken");
                     zero.cond.notify(true);
                     return Err(SendTimeoutError::Timeout(back));
                 }
@@ -320,8 +325,7 @@ impl<T> Shared<T> {
             let mut hand = zero.hand.lock();
             hand.receiving += 1;
             let got = loop {
-                if let Some(value) = hand.value.take() {
-                    hand.taken += 1;
+                if let Some((_, value)) = hand.slot.take() {
                     zero.cond.notify(true);
                     break Ok(value);
                 }
@@ -377,7 +381,7 @@ fn wait_in<T>(cond: &raw::Cond, hand: &mut raw::MutexGuard<'_, Hand<T>>, deadlin
 pub fn bounded<T>(cap: usize) -> (Sender<T>, Receiver<T>) {
     let flavor = match cap {
         0 => Flavor::Zero(Rendezvous {
-            hand: raw::Mutex::new(Hand { value: None, put: 0, taken: 0, receiving: 0 }),
+            hand: raw::Mutex::new(Hand { slot: None, next_ticket: 0, receiving: 0 }),
             cond: raw::Cond::new(),
         }),
         cap => Flavor::Array(ArrayQueue::new(cap)),
@@ -440,11 +444,12 @@ impl<T> Sender<T> {
             },
             Flavor::Zero(zero) => {
                 let mut hand = zero.hand.lock();
-                if hand.receiving == 0 || hand.value.is_some() {
+                if hand.receiving == 0 || hand.slot.is_some() {
                     return Err(TrySendError::Full(value));
                 }
-                hand.value = Some(value);
-                hand.put += 1;
+                let ticket = hand.next_ticket;
+                hand.next_ticket = hand.next_ticket.wrapping_add(1);
+                hand.slot = Some((ticket, value));
                 zero.cond.notify(true);
                 Ok(())
             }
@@ -453,7 +458,7 @@ impl<T> Sender<T> {
 
     /// [`Sender::send`], waiting at most `most` for room.
     pub fn send_timeout(&self, value: T, most: Duration) -> Result<(), SendTimeoutError<T>> {
-        self.send_deadline(value, Instant::now() + most)
+        self.shared.send(value, Instant::now().checked_add(most), Plant::None)
     }
 
     /// [`Sender::send`], waiting for room until `deadline`.
@@ -574,9 +579,8 @@ impl<T> Receiver<T> {
         match &shared.flavor {
             Flavor::Zero(zero) => {
                 let mut hand = zero.hand.lock();
-                match hand.value.take() {
-                    Some(value) => {
-                        hand.taken += 1;
+                match hand.slot.take() {
+                    Some((_, value)) => {
                         zero.cond.notify(true);
                         Ok(value)
                     }
@@ -596,7 +600,7 @@ impl<T> Receiver<T> {
 
     /// [`Receiver::recv`], waiting at most `most`.
     pub fn recv_timeout(&self, most: Duration) -> Result<T, RecvTimeoutError> {
-        self.recv_deadline(Instant::now() + most)
+        self.shared.recv(Shared::<T>::name(), Instant::now().checked_add(most))
     }
 
     /// [`Receiver::recv`], waiting until `deadline`.
@@ -607,7 +611,7 @@ impl<T> Receiver<T> {
     /// [`Receiver::recv_timeout`], its wait's span named `what` (what the caller waits for)
     /// instead of the value's type (rule every-wait-says-what).
     pub fn recv_timeout_named(&self, what: &'static str, within: Duration) -> Result<T, RecvTimeoutError> {
-        self.shared.recv(what, Some(Instant::now() + within))
+        self.shared.recv(what, Instant::now().checked_add(within))
     }
 
     /// Each value as it arrives, until the channel is disconnected.

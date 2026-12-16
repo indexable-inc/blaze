@@ -312,6 +312,51 @@ struct Said {
     segment: Option<u32>,
 }
 
+/// Returns the complete payload bytes of `cmsg`, rejecting any control message truncated by
+/// `msg.msg_controllen` (e.g. `MSG_CTRUNC`) or carrying a `cmsg_len` shorter than a header, so
+/// truncated control messages can never trigger out-of-bounds reads or be misparsed as shorter
+/// integer types.
+///
+/// # Safety
+///
+/// `msg.msg_control` is valid for `msg.msg_controllen` readable bytes, and `cmsg` points to a
+/// `cmsghdr` inside that buffer.
+unsafe fn cmsg_payload<'a>(msg: &'a net::msghdr, cmsg: *const net::cmsghdr) -> Option<&'a [u8]> {
+    let ctrl_start = msg.msg_control as usize;
+    let ctrl_end = ctrl_start.saturating_add(msg.msg_controllen as usize);
+    let data = net::CMSG_DATA(cmsg);
+    let data_addr = data as usize;
+    if data_addr < ctrl_start || data_addr > ctrl_end {
+        return None;
+    }
+    let header_len = net::CMSG_LEN(0) as usize;
+    // SAFETY: caller guarantees `cmsg` is a valid `cmsghdr` inside `msg`'s control buffer.
+    let cmsg_len = unsafe { (*cmsg).cmsg_len } as usize;
+    let declared_len = cmsg_len.checked_sub(header_len)?;
+    let avail = ctrl_end - data_addr;
+    if declared_len > avail {
+        return None;
+    }
+    // SAFETY: `data..data + declared_len` lies strictly inside `msg.msg_control..ctrl_end`.
+    Some(unsafe { core::slice::from_raw_parts(data, declared_len) })
+}
+
+const C_INT_LEN: usize = size_of::<c_int>();
+
+fn decode_byte_or_int(payload: &[u8]) -> Option<u8> {
+    if payload.len() == 1 {
+        Some(payload[0])
+    } else if let Some(&bytes) = payload.first_chunk::<C_INT_LEN>() {
+        Some(c_int::from_ne_bytes(bytes) as u8)
+    } else {
+        None
+    }
+}
+
+fn decode_int_as_u8(payload: &[u8]) -> Option<u8> {
+    payload.first_chunk::<C_INT_LEN>().map(|&bytes| c_int::from_ne_bytes(bytes) as u8)
+}
+
 fn decode(msg: &net::msghdr) -> Said {
     let mut said = Said::default();
     if msg.msg_control.is_null() || (msg.msg_controllen as usize) < size_of::<net::cmsghdr>() {
@@ -319,52 +364,63 @@ fn decode(msg: &net::msghdr) -> Said {
     }
     // SAFETY: the kernel wrote `msg_controllen` bytes of control messages into the buffer
     // `msg_control` points at, which this module owns; each header is read where
-    // `CMSG_FIRSTHDR` or `CMSG_NXTHDR` found it within them, and its data no longer than its
-    // `cmsg_len` says (unaligned reads: the data is aligned only to the header's alignment).
+    // `CMSG_FIRSTHDR` or `CMSG_NXTHDR` found it within them, and every payload access goes
+    // through `cmsg_payload` rejecting truncated messages before decoding.
     unsafe {
         let mut cmsg = net::CMSG_FIRSTHDR(msg);
         while !cmsg.is_null() {
             let (level, kind) = ((*cmsg).cmsg_level, (*cmsg).cmsg_type);
-            let data = net::CMSG_DATA(cmsg);
-            let len = ((*cmsg).cmsg_len as usize).saturating_sub(net::CMSG_LEN(0) as usize);
-            // The codepoint: a byte (Linux's IP_TOS, macOS's IP_RECVTOS) or an int.
-            let byte_or_int = || match len {
-                1 => u8::from(*data),
-                _ => ptr::read_unaligned(data.cast::<c_int>()) as u8,
-            };
-            match (level, kind) {
-                (net::IPPROTO_IP, net::IP_TOS) => said.ecn = Some(Ecn::of_tos(byte_or_int())),
-                #[cfg(target_os = "macos")]
-                (net::IPPROTO_IP, net::IP_RECVTOS) => {
-                    said.ecn = Some(Ecn::of_tos(byte_or_int()));
+            if let Some(payload) = cmsg_payload(msg, cmsg) {
+                match (level, kind) {
+                    (net::IPPROTO_IP, net::IP_TOS) => {
+                        if let Some(tos) = decode_byte_or_int(payload) {
+                            said.ecn = Some(Ecn::of_tos(tos));
+                        }
+                    }
+                    #[cfg(target_os = "macos")]
+                    (net::IPPROTO_IP, net::IP_RECVTOS) => {
+                        if let Some(tos) = decode_byte_or_int(payload) {
+                            said.ecn = Some(Ecn::of_tos(tos));
+                        }
+                    }
+                    (net::IPPROTO_IPV6, net::IPV6_TCLASS) => {
+                        if let Some(tos) = decode_int_as_u8(payload) {
+                            said.ecn = Some(Ecn::of_tos(tos));
+                        }
+                    }
+                    #[cfg(target_os = "linux")]
+                    (net::IPPROTO_IP, net::IP_PKTINFO) => {
+                        if payload.len() >= size_of::<net::in_pktinfo>() {
+                            let info = ptr::read_unaligned(payload.as_ptr().cast::<net::in_pktinfo>());
+                            said.local = Some(IpAddr::V4(Ipv4Addr::from(info.ipi_addr.s_addr.to_ne_bytes())));
+                        }
+                    }
+                    #[cfg(target_os = "macos")]
+                    (net::IPPROTO_IP, net::IP_RECVDSTADDR) => {
+                        if payload.len() >= size_of::<net::in_addr>() {
+                            let addr = ptr::read_unaligned(payload.as_ptr().cast::<net::in_addr>());
+                            said.local = Some(IpAddr::V4(Ipv4Addr::from(addr.s_addr.to_ne_bytes())));
+                        }
+                    }
+                    (net::IPPROTO_IPV6, net::IPV6_PKTINFO) => {
+                        if payload.len() >= size_of::<net::in6_pktinfo>() {
+                            let info = ptr::read_unaligned(payload.as_ptr().cast::<net::in6_pktinfo>());
+                            let ip = Ipv6Addr::from(info.ipi6_addr.s6_addr);
+                            said.local = Some(match ip.to_ipv4_mapped() {
+                                Some(v4) => IpAddr::V4(v4),
+                                None => IpAddr::V6(ip),
+                            });
+                        }
+                    }
+                    #[cfg(target_os = "linux")]
+                    (net::SOL_UDP, net::UDP_GRO) => {
+                        if let Some(&bytes) = payload.first_chunk::<C_INT_LEN>() {
+                            let size = c_int::from_ne_bytes(bytes);
+                            said.segment = u32::try_from(size).ok();
+                        }
+                    }
+                    _ => {}
                 }
-                (net::IPPROTO_IPV6, net::IPV6_TCLASS) => {
-                    said.ecn = Some(Ecn::of_tos(byte_or_int()));
-                }
-                #[cfg(target_os = "linux")]
-                (net::IPPROTO_IP, net::IP_PKTINFO) => {
-                    let info = ptr::read_unaligned(data.cast::<net::in_pktinfo>());
-                    said.local = Some(IpAddr::V4(Ipv4Addr::from(info.ipi_addr.s_addr.to_ne_bytes())));
-                }
-                #[cfg(target_os = "macos")]
-                (net::IPPROTO_IP, net::IP_RECVDSTADDR) => {
-                    let addr = ptr::read_unaligned(data.cast::<net::in_addr>());
-                    said.local = Some(IpAddr::V4(Ipv4Addr::from(addr.s_addr.to_ne_bytes())));
-                }
-                (net::IPPROTO_IPV6, net::IPV6_PKTINFO) => {
-                    let info = ptr::read_unaligned(data.cast::<net::in6_pktinfo>());
-                    let ip = Ipv6Addr::from(info.ipi6_addr.s6_addr);
-                    said.local = Some(match ip.to_ipv4_mapped() {
-                        Some(v4) => IpAddr::V4(v4),
-                        None => IpAddr::V6(ip),
-                    });
-                }
-                #[cfg(target_os = "linux")]
-                (net::SOL_UDP, net::UDP_GRO) => {
-                    let size = ptr::read_unaligned(data.cast::<c_int>());
-                    said.segment = u32::try_from(size).ok();
-                }
-                _ => {}
             }
             cmsg = net::CMSG_NXTHDR(msg, cmsg);
         }
@@ -481,7 +537,7 @@ fn send_into(
             )
         };
         let error = match sent {
-            Ok(0) => io::Error::last_os_error(),
+            Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "sendmmsg sent 0 datagrams")),
             Ok(n) => return Ok(messages.after[n - 1]),
             Err(error) => io::Error::from_raw_os_error(i32::from(error.raw())),
         };
@@ -565,6 +621,7 @@ fn send_into(
             unsafe { sendmsg_x(socket.as_raw_fd(), xs.as_ptr(), messages.len as c_uint, 0) };
         match sent {
             n if n > 0 => return Ok(messages.after[n as usize - 1]),
+            0 => return Err(io::Error::new(io::ErrorKind::WriteZero, "sendmsg_x sent 0 datagrams")),
             _ => {
                 let error = io::Error::last_os_error();
                 if error.kind() != io::ErrorKind::Interrupted {
@@ -770,5 +827,75 @@ mod tests {
             }
         }
         panic!("{seen} of 8 datagrams arrived");
+    }
+
+    /// Regression test: truncated or short control messages (e.g. `MSG_CTRUNC`) must be ignored
+    /// cleanly without out-of-bounds reads, while valid 1-byte and int control messages decode.
+    #[test]
+    fn decode_ignores_truncated_cmsgs_and_parses_valid_ones() {
+        let mut control = Control::ZERO;
+        let mut msg = net::msghdr::ZERO;
+        msg.msg_control = control.0.as_mut_ptr().cast();
+        msg.msg_controllen = size_of::<net::cmsghdr>() as _;
+        // Zero-length IP_TOS payload: must not read past the header.
+        // SAFETY: `control` is zeroed and aligned for `cmsghdr`, and `msg_controllen` covers the header.
+        unsafe {
+            let cmsg = net::CMSG_FIRSTHDR(&msg);
+            assert!(!cmsg.is_null());
+            (*cmsg).cmsg_level = net::IPPROTO_IP;
+            (*cmsg).cmsg_type = net::IP_TOS;
+            (*cmsg).cmsg_len = net::CMSG_LEN(0) as _;
+        }
+        let said = decode(&msg);
+        assert_eq!(said.ecn, None);
+        assert_eq!(said.local, None);
+
+        // Truncated IPV6_PKTINFO: claims full size in `cmsg_len`, but `msg_controllen` cuts it
+        // short after 4 payload bytes (simulating `MSG_CTRUNC`).
+        control = Control::ZERO;
+        msg.msg_control = control.0.as_mut_ptr().cast();
+        msg.msg_controllen = (net::CMSG_LEN(4) as usize) as _;
+        // SAFETY: `control` is large enough for the header + 4 bytes; `decode` must clamp to `msg_controllen`.
+        unsafe {
+            let cmsg = net::CMSG_FIRSTHDR(&msg);
+            assert!(!cmsg.is_null());
+            (*cmsg).cmsg_level = net::IPPROTO_IPV6;
+            (*cmsg).cmsg_type = net::IPV6_PKTINFO;
+            (*cmsg).cmsg_len = net::CMSG_LEN(size_of::<net::in6_pktinfo>() as c_uint) as _;
+        }
+        let truncated = decode(&msg);
+        assert_eq!(truncated.local, None);
+
+        // Truncated 4-byte IPV6_TCLASS cut down to 1 available byte: must NOT be misread as valid ECN.
+        control = Control::ZERO;
+        msg.msg_control = control.0.as_mut_ptr().cast();
+        msg.msg_controllen = (net::CMSG_LEN(1) as usize) as _;
+        // SAFETY: `control` holds header + 1 byte; `cmsg_len` claims a full `c_int`.
+        unsafe {
+            let cmsg = net::CMSG_FIRSTHDR(&msg);
+            assert!(!cmsg.is_null());
+            (*cmsg).cmsg_level = net::IPPROTO_IPV6;
+            (*cmsg).cmsg_type = net::IPV6_TCLASS;
+            (*cmsg).cmsg_len = net::CMSG_LEN(size_of::<c_int>() as c_uint) as _;
+            *net::CMSG_DATA(cmsg) = Ecn::Ect0.bits();
+        }
+        let truncated_tclass = decode(&msg);
+        assert_eq!(truncated_tclass.ecn, None);
+
+        // Valid 1-byte IP_TOS payload (`ECT(0)` = 0x02).
+        control = Control::ZERO;
+        msg.msg_control = control.0.as_mut_ptr().cast();
+        msg.msg_controllen = net::CMSG_SPACE(1) as _;
+        // SAFETY: `control` holds `CMSG_SPACE(1)` bytes.
+        unsafe {
+            let cmsg = net::CMSG_FIRSTHDR(&msg);
+            assert!(!cmsg.is_null());
+            (*cmsg).cmsg_level = net::IPPROTO_IP;
+            (*cmsg).cmsg_type = net::IP_TOS;
+            (*cmsg).cmsg_len = net::CMSG_LEN(1) as _;
+            *net::CMSG_DATA(cmsg) = Ecn::Ect0.bits();
+        }
+        let valid = decode(&msg);
+        assert_eq!(valid.ecn, Some(Ecn::Ect0));
     }
 }

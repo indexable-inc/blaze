@@ -91,7 +91,7 @@ fn open(path: &Path, flags: OpenFlags, plant: Plant) -> io::Result<OwnedFd> {
 }
 
 /// One call until it is not interrupted, at most [`INTERRUPTS_MOST`] times in a row.
-fn uninterrupted(mut call: impl FnMut() -> Result<usize, Errno>) -> Result<usize, Errno> {
+fn uninterrupted<T>(mut call: impl FnMut() -> Result<T, Errno>) -> Result<T, Errno> {
     let mut interrupted = 0;
     loop {
         match call() {
@@ -187,7 +187,7 @@ fn to_sync(path: &Path) -> io::Result<OwnedFd> {
 pub(crate) fn sync(path: &Path) -> io::Result<()> {
     let file = to_sync(path)?;
     // durable: the effect is the sync its caller asked for.
-    sys::fsync(file.fd()).map_err(|errno| os_error(errno, Plant::None))
+    uninterrupted(|| sys::fsync(file.fd())).map_err(|errno| os_error(errno, Plant::None))
 }
 
 /// [`crate::Effect::Barrier`]: the file at `path`, made where it is missing, with its data
@@ -196,7 +196,7 @@ pub(crate) fn sync(path: &Path) -> io::Result<()> {
 pub(crate) fn barrier(path: &Path) -> io::Result<()> {
     let file = to_sync(path)?;
     // durable: the effect is the ordering its caller asked for; Linux's cheapest call for it is a data sync.
-    sys::fdatasync(file.fd()).map_err(|errno| os_error(errno, Plant::None))
+    uninterrupted(|| sys::fdatasync(file.fd())).map_err(|errno| os_error(errno, Plant::None))
 }
 
 /// [`crate::Effect::WriteBack`]: the file's data that is only in memory written to its
@@ -207,7 +207,8 @@ pub(crate) fn write_back(path: &Path) -> io::Result<()> {
     let file = open(path, OpenFlags::READ, Plant::None)?;
     let flags = sys::SyncRange::WAIT_BEFORE | sys::SyncRange::WRITE | sys::SyncRange::WAIT_AFTER;
     // A length of 0 is to the file's end.
-    sys::sync_file_range(file.fd(), 0, 0, flags).map_err(|errno| os_error(errno, Plant::None))
+    uninterrupted(|| sys::sync_file_range(file.fd(), 0, 0, flags))
+        .map_err(|errno| os_error(errno, Plant::None))
 }
 
 /// [`crate::Effect::SyncDir`]: the directory at `path` opened and synced, so the names in it
@@ -215,14 +216,14 @@ pub(crate) fn write_back(path: &Path) -> io::Result<()> {
 pub(crate) fn sync_dir(path: &Path) -> io::Result<()> {
     let dir = open(path, OpenFlags::READ | OpenFlags::DIRECTORY, Plant::None)?;
     // durable: the effect is the sync its caller asked for.
-    sys::fsync(dir.fd()).map_err(|errno| os_error(errno, Plant::None))
+    uninterrupted(|| sys::fsync(dir.fd())).map_err(|errno| os_error(errno, Plant::None))
 }
 
 /// [`crate::Effect::Truncate`]: as [`super::truncate`], whose error message wraps this one.
 pub(crate) fn truncate(path: &Path, len: u64) -> io::Result<()> {
     let flags = OpenFlags::WRITE | OpenFlags::CREATE;
     let file = super::making_parent_unsynced(path, || open(path, flags, Plant::None))?;
-    sys::ftruncate(file.fd(), len).map_err(|errno| os_error(errno, Plant::None))
+    uninterrupted(|| sys::ftruncate(file.fd(), len)).map_err(|errno| os_error(errno, Plant::None))
 }
 
 /// [`crate::Effect::WriteAt`]: `bytes` at `at` of the file at `path`, which exists.
@@ -348,6 +349,23 @@ mod tests {
         let ended = write_all(&storm, file.fd(), b"abc", Some(0), Plant::None);
         assert_eq!(ended.unwrap_err().kind(), io::ErrorKind::Interrupted);
         assert_eq!(storm.calls.get(), INTERRUPTS_MOST + 1, "the bound, and one call past it");
+
+        // Generic `uninterrupted<()>` used by `fsync`/`fdatasync`/`ftruncate` retries boundedly.
+        let mut attempts = 0u32;
+        let ok = uninterrupted(|| -> Result<(), Errno> {
+            attempts += 1;
+            if attempts < 4 { Err(Errno::Intr) } else { Ok(()) }
+        });
+        assert_eq!(ok, Ok(()));
+        assert_eq!(attempts, 4);
+
+        let mut storm_unit = 0u32;
+        let err = uninterrupted(|| -> Result<(), Errno> {
+            storm_unit += 1;
+            Err(Errno::Intr)
+        });
+        assert_eq!(err, Err(Errno::Intr));
+        assert_eq!(storm_unit, INTERRUPTS_MOST + 1);
     }
 
     /// The invariant: a file that is not there is `NotFound`, which is what makes a parent
