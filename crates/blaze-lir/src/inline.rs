@@ -30,6 +30,7 @@ use crate::{
         RefKind, RefRec, SCOPE_IN, SCOPE_OUTSIDE, SigId, SigRec, View,
     },
     op::{Field, Layout, Op, Word, walk},
+    simplify::dce::{EmptyReturn, empty_return},
     summary::{FnSummary, carried},
     ty::Ty,
     VerifyError, verify,
@@ -345,7 +346,9 @@ impl InlinePolicy {
             return false;
         }
         match crate::func::FnAttrs(body.head.attrs).inline() {
-            Inline::Never => false,
+            // Some providers use this filter before exposing local bodies. Keep exact
+            // return-only bodies available for call elimination even under noinline.
+            Inline::Never => empty_return(body).is_some(),
             Inline::Always => true,
             Inline::None | Inline::Hint => {
                 body.len() <= self.max_callee_insts.saturating_mul(self.hot_multiplier.max(1)) as usize
@@ -819,6 +822,11 @@ fn check_legal(
     Ok(true)
 }
 
+/// A direct call replaced by at most one literal cannot grow its caller.
+fn trivial_growth(body: View<'_>) -> u64 {
+    if empty_return(body).is_some() { 0 } else { body.len() as u64 }
+}
+
 /// The callee of the call `at` of node `n`, if the trivial site is inlined.
 fn candidate_trivial<'v, A: Allocator + Copy>(
     nodes: &[Node<'v>],
@@ -857,16 +865,14 @@ fn candidate_trivial<'v, A: Allocator + Copy>(
     if caller.depth >= bound.depth {
         return Ok(None);
     }
-    let callee_len = u64::try_from(callee.len()).unwrap_or(u64::MAX);
+    let callee_len = trivial_growth(callee);
     if used.saturating_add(callee_len) > u64::from(bound.growth) {
         return Ok(None);
     }
     let summary = summary_of(id, callee, summaries, alloc)?;
-    if summary.inline_attr == Inline::Never {
-        return Ok(None);
-    }
     if summary.inline_attr != Inline::Always
-        && (summary.insts > bound.insts || summary.has_loops)
+        && (summary.inline_attr == Inline::Never || summary.insts > bound.insts || summary.has_loops)
+        && callee_len != 0
     {
         return Ok(None);
     }
@@ -919,7 +925,7 @@ fn plan_trivial<'v, A: Allocator + Copy>(
                 let summary = node_summaries[n as usize].expect("callee summary recorded");
                 if !closed_with(body, summary, n, &children)? {
                     for node in &nodes[n as usize..] {
-                        used -= node.view.len() as u64;
+                        used -= trivial_growth(node.view);
                         children.remove(&(node.parent, node.site));
                     }
                     nodes.truncate(n as usize);
@@ -936,7 +942,7 @@ fn plan_trivial<'v, A: Allocator + Copy>(
             candidate_trivial(&nodes, n, at, bodies, bound, used, &mut top.2, summaries, alloc)?
         {
             let child = row(nodes.len(), "inlined bodies")?;
-            used += callee.len() as u64;
+            used += trivial_growth(callee);
             let depth = nodes[n as usize].depth + 1;
             nodes.push(Node {
                 id,
@@ -1145,6 +1151,7 @@ impl<T: Ord, A: Allocator + Copy> MaxHeap<T, A> {
 /// One candidate call site in [`plan_guided`]'s priority worklist.
 struct SiteCandidate<'v> {
     always: bool,
+    eliminate: bool,
     score: u64,
     /// Position of the enclosing top-level call site in root (layout-order tie-breaker).
     root_site: usize,
@@ -1248,17 +1255,20 @@ fn enqueue_sites<'v, A: Allocator + Copy>(
                     what: "a callee of another pointer width than its caller",
                 });
             }
-            if !policy.admits_body(callee) {
+            // Bodies::callee identifies the body this direct edge runs. A symbol
+            // name, an indirect profile or an unresolved external is insufficient.
+            let eliminate = !is_invoke && empty_return(callee).is_some();
+            if !eliminate && !policy.admits_body(callee) {
                 continue;
             }
             let summary = summary_of_with_base(id, callee, base, summaries, alloc)?;
-            if summary.inline_attr == Inline::Never
+            if (summary.inline_attr == Inline::Never && !eliminate)
                 || summary.has_forbidden_ops
                 || !summary.has_return
             {
                 continue;
             }
-            let always = summary.inline_attr == Inline::Always;
+            let always = eliminate || summary.inline_attr == Inline::Always;
             if !always {
                 // Strong refusal for cold/landing call sites and `#[cold]` callees.
                 if block_kind != BlockKind::Normal || summary.is_cold {
@@ -1373,6 +1383,7 @@ fn enqueue_sites<'v, A: Allocator + Copy>(
             let root_site = if n == 0 { at } else { root_site_for_node };
             heap.push(SiteCandidate {
                 always,
+                eliminate,
                 score,
                 root_site,
                 depth: caller.depth.saturating_add(1),
@@ -1459,7 +1470,12 @@ fn plan_guided<'v, A: Allocator + Copy>(
         let sig = body.sig(SigId(body.head.sig));
         let copies = sig.params.iter().filter(|p| p.kind == ParamKind::Byval.to_byte()).count();
         let invoke = usize::from(cand.is_invoke);
-        let added = body.len() - sig.params.len() + sig.rets.len() + 3 * (invoke + copies);
+        let added = if cand.eliminate {
+            // A literal replaces the call in place, and void removes it entirely.
+            0
+        } else {
+            body.len() - sig.params.len() + sig.rets.len() + 3 * (invoke + copies)
+        };
         if insts + added > MAX_CALLER_INSTS {
             continue;
         }
@@ -1482,7 +1498,7 @@ fn plan_guided<'v, A: Allocator + Copy>(
         } else {
             0
         };
-        let added_blocks = body.blocks() + 1 + invoke + splits;
+        let added_blocks = if cand.eliminate { 0 } else { body.blocks() + 1 + invoke + splits };
         if blocks + added_blocks > MAX_CALLER_BLOCKS {
             continue;
         }
@@ -1518,6 +1534,9 @@ fn plan_guided<'v, A: Allocator + Copy>(
         });
         raw_summaries.push(Some(cand.callee_summary));
         raw_children.insert((cand.parent, cand.site), child);
+        if cand.eliminate {
+            continue;
+        }
         enqueue_sites(
             &raw_nodes,
             child,
@@ -2898,6 +2917,20 @@ fn emit<A: Allocator + Copy>(
         let op = body.op(at);
         if matches!(op, Op::Call | Op::Invoke) {
             if let Some(&child) = e.children.get(&(cursor.frame, at)) {
+                // Keep this node in the dependency list and frame order, but skip
+                // both jumps and the continuation phi. Copy wide literals through
+                // the regular operand remapper so their extra words move with them.
+                if op == Op::Call {
+                    if let Some(result) = empty_return(nodes[child as usize].view) {
+                        e.make_frame(child)?;
+                        if let EmptyReturn::Constant(value) = result {
+                            e.copy(child, value)?;
+                            let made = e.frames[child as usize].values[value];
+                            e.frames[cursor.frame as usize].values[at] = made;
+                        }
+                        continue;
+                    }
+                }
                 let at = e.enter(cursor.frame, at, child)?;
                 stack.push(Cursor { frame: child, block: 0, at });
                 continue;

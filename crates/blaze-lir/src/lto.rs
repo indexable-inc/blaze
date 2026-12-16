@@ -5340,6 +5340,97 @@ mod tests {
     }
 
     #[test]
+    fn noinline_return_only_calls_fold_with_their_body_dependencies() {
+        use crate::{builder::Facts, func::{Inline, ParamKind}};
+
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let caller = BodyId([1; 32]);
+        let callee = BodyId([2; 32]);
+        let wide = 0x1234_5678_9abc_def0u128;
+        let result = [Param::of(Ty::I64)];
+        for (returns_value, store, kind, resolved) in [
+            (false, false, ParamKind::Value, true),
+            (true, false, ParamKind::Value, true),
+            (false, true, ParamKind::Value, true),
+            (false, false, ParamKind::Sret, true),
+            (false, false, ParamKind::Byval, true),
+            (true, false, ParamKind::Value, false),
+        ] {
+            let rets: &[Param] = if returns_value { &result } else { &[] };
+            let params = [Param {
+                kind,
+                facts: if kind == ParamKind::Value {
+                    Facts::default()
+                } else {
+                    Facts { size: 8, align: 3, ..Facts::default() }
+                },
+                ..Param::of(Ty::PTR)
+            }];
+            let mut b = Builder::<_, Full>::new_in(64, alloc);
+            let sig = b.sig(Conv::C, Variadic::No, &params, rets);
+            b.set_signature(sig);
+            b.set_attrs(FnAttrs::default().with_inline(Inline::Never));
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let ptr = b.param(Ty::PTR);
+            if store {
+                let v = b.iconst(Ty::I64, 9);
+                b.store(Flags::NONE, v, ptr, 0, MemAttrs::aligned(3));
+            }
+            let constant = returns_value.then(|| b.iconst(Ty::I64, wide));
+            b.ret(constant.as_ref().map_or(&[][..], core::slice::from_ref));
+            let leaf = b.finish_checked().unwrap();
+
+            let mut b = Builder::<_, Full>::new_in(64, alloc);
+            let sig = b.sig(Conv::C, Variadic::No, &[], &result);
+            b.set_signature(sig);
+            let call_sig = b.sig(Conv::C, Variadic::No, &params, rets);
+            let target = b.reference(RefKind::Func, 0);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let slot = b.slot(8, 3, SlotKind::Temp);
+            let addr = b.slot_addr(slot);
+            let call = b.call(Flags::NONE, target, call_sig, &[addr]);
+            let answer = if returns_value { call } else { b.iconst(Ty::I64, 7) };
+            b.ret(&[answer]);
+            let driver = b.finish_checked().unwrap();
+            let bank = TwoBodyBank {
+                driver_id: caller,
+                driver_to_dc: if resolved { target } else { RefId(crate::func::NONE) },
+                dc_id: callee,
+                dc_self_ref: RefId(crate::func::NONE),
+                dc_view: leaf.view(),
+            };
+            let folded = resolved && !store && kind == ParamKind::Value;
+            let fast = crate::inline::inline_trivial(
+                driver.view(), caller, &bank, crate::inline::TRIVIAL, alloc,
+            )
+            .unwrap();
+            assert_eq!(fast.func.ops.contains(&(Op::Call as u8)), !folded);
+            assert_eq!(fast.read.contains(&callee), folded);
+            let mut module = OwnVec::new_in(alloc);
+            module.push(ModuleBody { id: caller, func: driver });
+            module.push(ModuleBody { id: callee, func: leaf.view().to_func_in(alloc) });
+            let out = lto_optimize_module(module, &bank, &NoWeights, InlinePolicy::default(), alloc)
+                .unwrap();
+            let optimized = &out.bodies[0];
+            let view = optimized.func.view();
+            verify(view).unwrap();
+            assert_eq!(view.ops.contains(&(Op::Call as u8)), !folded);
+            assert_eq!(optimized.read.contains(&callee), folded);
+            if folded {
+                let expected = if returns_value { wide } else { 7 };
+                let Outcome::Returned(values) = eval::run_in(view, &[], 10_000, alloc).unwrap()
+                else {
+                    panic!("empty call did not return");
+                };
+                assert_eq!(values.as_slice(), &[Val::Int(expected)]);
+            }
+        }
+    }
+
+    #[test]
     fn default_opt_lto_outlines_a_slow_call_and_resolves_both_edges() {
         let alloc = blaze_own::testing::heap().alloc();
         let scalar = [Param::of(Ty::I64)];

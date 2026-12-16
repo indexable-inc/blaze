@@ -592,11 +592,9 @@ pub struct DirectFastIselSink<'a> {
     // Stack slots & running outgoing call argument high-water mark.
     slot_rel_offs: Vec<u32, Alloc<'a>>,
     slot_recs: Vec<SlotRec, Alloc<'a>>,
-    val_slot_prov: Vec<u32, Alloc<'a>>,
-    slot_events: Vec<(u32, u32), Alloc<'a>>,
+    slot_flow: crate::pass::frame::SlotFlow<'a>,
+    block_first_param: Vec<u32, Alloc<'a>>,
     slot_never_kill: Vec<bool, Alloc<'a>>,
-    first_event_slot: u32,
-    multi_event_slots: bool,
     slot_prov_incomplete: bool,
     slots_cursor: u32,
     most_slot_align: u32,
@@ -668,11 +666,9 @@ impl<'a> DirectFastIselSink<'a> {
             ret_fp_mask: 0,
             slot_rel_offs: Vec::new_in(alloc),
             slot_recs: Vec::new_in(alloc),
-            val_slot_prov: Vec::new_in(alloc),
-            slot_events: Vec::new_in(alloc),
+            slot_flow: crate::pass::frame::SlotFlow::new(alloc),
+            block_first_param: Vec::new_in(alloc),
             slot_never_kill: Vec::new_in(alloc),
-            first_event_slot: NONE_U32,
-            multi_event_slots: false,
             slot_prov_incomplete: false,
             slots_cursor: 0,
             most_slot_align: 16,
@@ -1065,6 +1061,13 @@ impl<'a> DirectFastIselSink<'a> {
             return true;
         }
         let b_idx = target.index();
+        for (ordinal, &source) in arg_words.iter().enumerate() {
+            if self.vals.get(to_idx(source)).is_some_and(|e| e.ty.is_ptr()) {
+                self.slot_flow.edge(
+                    self.cur_mblk.0, source, target.0, u32_of(ordinal).unwrap_or(NONE_U32),
+                );
+            }
+        }
         let Some(&(mut start, mut len)) = self.block_param_ranges.get(b_idx) else {
             self.fail_unsupported(op, inst, "edge target block out of bounds");
             return false;
@@ -1245,6 +1248,66 @@ impl<'a> DirectFastIselSink<'a> {
         }
     }
 
+    /// Only the resolver can distinguish a compiler runtime call from an opaque
+    /// LIR reference. The caller has already checked the non-variadic C ABI.
+    fn lower_small_powi(
+        &mut self,
+        val: Value,
+        place: u32,
+        sig: Sig<'_>,
+        args: &[u32],
+        ty: Ty,
+    ) -> Option<()> {
+        use blaze_lir::simplify::rules::{expand_small_powi, small_powi_exponent};
+
+        let ([base, power], [ret], &[x, k]) = (sig.params, sig.rets, args) else {
+            return None;
+        };
+        if !is_scalar_fp(ty) || Ty(base.ty) != ty || Ty(power.ty) != Ty::I32 || Ty(ret.ty) != ty
+            || [base, power, ret].iter().any(|p| ParamKind::from_byte(p.kind) != Some(ParamKind::Value))
+            || self.vals.get(to_idx(x))?.ty != ty || self.vals.get(to_idx(k))?.ty != Ty::I32
+        {
+            return None;
+        }
+        let bits = trunc_u32(self.get_const_u64(Value(k))?);
+        let blaze_tier::Named::C(name) = self.names.name(Outside::Func(place))? else {
+            return None;
+        };
+        if !matches!(name, "__powisf2" | "__powidf2") {
+            return None;
+        }
+        let exponent = small_powi_exponent(name.as_bytes(), ty, bits)?;
+        let class = vreg_class_for_ty(ty)?;
+        let double = ty == Ty::F64;
+        self.uses_fp = true;
+        let one_bits = if double { 1.0f64.to_bits() } else { u64::from(1.0f32.to_bits()) };
+        if exponent == 0 {
+            let result = &mut self.vals[val.index()];
+            result.const_kind = CONST_FP;
+            result.const_bits = one_bits;
+            return Some(());
+        }
+        let x = self.get_val(Value(x), false);
+        let one = if exponent < 0 {
+            MReg::V(emit_materialize_fp_const(&mut self.mfunc, one_bits, double))
+        } else {
+            x
+        };
+        let result = expand_small_powi(exponent, x, one, |op, rn, rm| {
+            let dst = MReg::V(self.mfunc.alloc_vreg(class));
+            let op = if op == Op::Fmul { FpAluOp::Mul } else {
+                assert_eq!(op, Op::Fdiv);
+                FpAluOp::Div
+            };
+            self.mfunc.push_inst(
+                MOp::FpAlu { op, dst, rn, rm: Some(rm), ra: None, double },
+                MInstFlags::NONE,
+            );
+            dst
+        });
+        self.bind_alias(val, result, ty)
+    }
+
     #[expect(clippy::too_many_arguments, reason = "direct call lowering over raw extra operand slice")]
     fn lower_call_direct(
         &mut self,
@@ -1276,6 +1339,9 @@ impl<'a> DirectFastIselSink<'a> {
             let ref_rec = tables.reference(RefId(callee_word));
             if RefKind::from_word(ref_rec.kind) != Some(RefKind::Func) {
                 self.fail_unsupported(op, val, "call target is not RefKind::Func");
+                return;
+            }
+            if !tail && self.lower_small_powi(val, ref_rec.place, sig, arg_words, res_ty).is_some() {
                 return;
             }
             match self.targets.intern_outside_func(ref_rec.place, self.names) {
@@ -1665,138 +1731,49 @@ impl<'a> DirectFastIselSink<'a> {
         }
     }
 
-    #[inline]
-    fn push_slot_event(&mut self, mblk: u32, slot_raw: u32, dead: bool) {
-        if self.first_event_slot == NONE_U32 {
-            self.first_event_slot = slot_raw;
-        } else if self.first_event_slot != slot_raw {
-            self.multi_event_slots = true;
-        }
-        self.slot_events.push((mblk, (slot_raw << 1) | u32::from(dead)));
-    }
-
-    /// Records LIR stack-slot provenance (`SlotAddr` -> `PtrAdd`/`Freeze`/`PtrWithAddr`) and
-    /// per-`MBlock` `Live`/`Dead` events while streaming so [`Self::pack_slots_colored`] can
-    /// color disjoint/dead local stack slots before [`Self::resolve_deferred_defs`] patches them.
-    fn record_slot_op_events(&mut self, val: Value, op: Op, ty: Ty, data: u32, extra: &[u32]) {
-        if self.slot_recs.is_empty() || self.slot_prov_incomplete {
+    fn record_slot_op_events(
+        &mut self, val: Value, op: Op, ty: Ty, data: u32, extra: &[u32],
+        tables: &LirTablesView<'_>,
+    ) {
+        // The entry block cannot have a back edge. Later blocks can receive
+        // slot pointers before the builder has created their underlying slots.
+        if self.slot_prov_incomplete || (self.is_entry_block && self.slot_recs.is_empty()) {
             return;
         }
-        let v_idx = val.index();
-        if self.val_slot_prov.len() <= v_idx {
-            self.val_slot_prov.resize(v_idx.saturating_add(1), NONE_U32);
+        let layout = op.info().layout;
+        let words: &[u32] = match layout {
+            Layout::None => &[],
+            Layout::Data(_) => core::slice::from_ref(&data),
+            Layout::Extra(_) => extra,
+        };
+        let block = self.cur_mblk.0;
+        if self.slot_flow.define(block, val.0, op, ty, words) {
+            return;
         }
-        let slot_count = self.slot_recs.len();
-        let mblk = self.cur_mblk.0;
-        if op == Op::SlotLive {
-            if to_idx(data) < slot_count {
-                self.push_slot_event(mblk, data, false);
-            }
-        } else if op == Op::SlotDead {
-            if to_idx(data) < slot_count {
-                self.push_slot_event(mblk, data, true);
-            }
-        } else if op == Op::SlotAddr {
-            if to_idx(data) < slot_count {
-                self.val_slot_prov[v_idx] = data;
-            }
-        } else if op == Op::PtrAdd || op == Op::PtrWithAddr {
-            if let Some(&src_raw) = extra.first() {
-                let src_idx = to_idx(src_raw);
-                if let Some(&inherited) = self.val_slot_prov.get(src_idx) {
-                    self.val_slot_prov[v_idx] = inherited;
-                } else {
-                    self.slot_prov_incomplete = true;
-                }
-            }
-        } else if op == Op::Freeze || op == Op::AddrSpaceCast {
-            let src_idx = to_idx(data);
-            if let Some(&inherited) = self.val_slot_prov.get(src_idx) {
-                self.val_slot_prov[v_idx] = inherited;
-            } else {
-                self.slot_prov_incomplete = true;
-            }
-        } else if op == Op::Switch {
-            let scrut = Value(extra.first().copied().unwrap_or(0));
-            let scrut_ty = self.vals.get(scrut.index()).map_or(Ty::NONE, |e| e.ty);
-            let scrut_words = to_idx(scrut_ty.const_words());
-            let mut mark_use = |this: &mut Self, v_raw: u32| {
-                let vi = to_idx(v_raw);
-                if let Some(&s_raw) = this.val_slot_prov.get(vi) {
-                    if s_raw != NONE_U32 {
-                        this.push_slot_event(mblk, s_raw, false);
-                        if let Some(nk) = this.slot_never_kill.get_mut(to_idx(s_raw)) {
-                            *nk = true;
-                        }
-                    }
-                } else {
-                    this.slot_prov_incomplete = true;
-                }
-            };
-            mark_use(self, scrut.0);
-            let def_argc = to_idx(extra.get(2).copied().unwrap_or(0));
-            if let Some(def_args) = extra.get(3..3 + def_argc) {
-                for &arg in def_args {
-                    mark_use(self, arg);
-                }
-            }
-            let mut pos = 3 + def_argc;
-            let n_cases = to_idx(extra.get(pos).copied().unwrap_or(0));
-            pos += 1;
-            for _ in 0..n_cases {
-                pos = pos.saturating_add(scrut_words).saturating_add(1);
-                let c_argc = to_idx(extra.get(pos).copied().unwrap_or(0));
-                pos += 1;
-                if let Some(c_args) = extra.get(pos..pos + c_argc) {
-                    for &arg in c_args {
-                        mark_use(self, arg);
+        // collect_edge_copies records every argument, including switch cases.
+        // Only a switch can also consume a pointer as its condition.
+        if matches!(op, Op::Jump | Op::Br | Op::Switch) {
+            if op == Op::Switch {
+                if let Some(&v) = words.first() {
+                    if self.vals.get(to_idx(v)).is_some_and(|e| e.ty.is_ptr()) {
+                        self.slot_flow.operand(block, v, op, 0, words, tables);
                     }
                 }
-                pos = pos.saturating_add(c_argc);
             }
-        } else {
-            let layout = op.info().layout;
-            let words: &[u32] = match layout {
-                Layout::None => &[],
-                Layout::Data(_) => core::slice::from_ref(&data),
-                Layout::Extra(_) => extra,
-            };
-            let mut val_ord: usize = 0;
-            let mut incomplete = false;
-            let val_slot_prov = &self.val_slot_prov;
-            let slot_events = &mut self.slot_events;
-            let slot_never_kill = &mut self.slot_never_kill;
-            let first_event_slot = &mut self.first_event_slot;
-            let multi_event_slots = &mut self.multi_event_slots;
-            let walked = walk::<()>(words, layout.fields(), ty, &[], &mut |w| {
-                if let Word::Value(v_raw) = w {
-                    let escapes = crate::pass::frame::slot_value_operand_escapes(op, val_ord);
-                    val_ord += 1;
-                    let vi = to_idx(v_raw);
-                    if let Some(&s_raw) = val_slot_prov.get(vi) {
-                        if s_raw != NONE_U32 {
-                            if *first_event_slot == NONE_U32 {
-                                *first_event_slot = s_raw;
-                            } else if *first_event_slot != s_raw {
-                                *multi_event_slots = true;
-                            }
-                            slot_events.push((mblk, s_raw << 1));
-                            if escapes
-                                && let Some(nk) = slot_never_kill.get_mut(to_idx(s_raw))
-                            {
-                                *nk = true;
-                            }
-                        }
-                    } else {
-                        incomplete = true;
-                    }
-                }
-                Ok(())
-            });
-            if incomplete || walked.is_err() {
-                self.slot_prov_incomplete = true;
-            }
+            return;
         }
+        let mut ordinal = 0;
+        let walked = walk::<()>(words, layout.fields(), ty, &[], &mut |word| {
+            if let Word::Value(v) = word {
+                let entry = self.vals.get(to_idx(v)).ok_or(())?;
+                if entry.ty.is_ptr() {
+                    self.slot_flow.operand(block, v, op, ordinal, words, tables);
+                }
+                ordinal += 1;
+            }
+            Ok(())
+        });
+        self.slot_prov_incomplete = walked.is_err();
     }
 
     /// Runs lifetime-colored stack-slot packing (`crate::pass::frame::pack_slots_from_events`)
@@ -1804,11 +1781,22 @@ impl<'a> DirectFastIselSink<'a> {
     /// patches `SlotAddr` and `slot_mem_fixups`, reclaiming disjoint/dead local stack bytes.
     fn pack_slots_colored(&mut self) -> Result<(), DirectIselError> {
         if self.slot_prov_incomplete
-            || !self.multi_event_slots
             || self.slot_recs.len() <= 1
             || self.slots_cursor <= 1024
             || self.mfunc.block_order.is_empty()
         {
+            return Ok(());
+        }
+        let mut slot_events = Vec::new_in(self.alloc);
+        let starts = &self.block_first_param;
+        let flow = core::mem::replace(&mut self.slot_flow, crate::pass::frame::SlotFlow::new(self.alloc));
+        flow.resolve(
+            |target| starts[to_idx(target)],
+            &mut self.slot_never_kill,
+            |block, event| slot_events.push((block, event)),
+        );
+        let Some(&(_, first)) = slot_events.first() else { return Ok(()) };
+        if slot_events.iter().all(|&(_, event)| event >> 1 == first >> 1) {
             return Ok(());
         }
         self.mfunc.rebuild_cfg(self.alloc);
@@ -1854,7 +1842,7 @@ impl<'a> DirectFastIselSink<'a> {
         let mut counts: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(blocks, self.alloc);
         counts.resize(blocks, 0);
         let mut total_events = 0usize;
-        for &(mb_raw, _) in self.slot_events.iter() {
+        for &(mb_raw, _) in slot_events.iter() {
             if let Some(&dense) = mblk_to_dense.get(to_idx(mb_raw))
                 && dense != NONE_U32
             {
@@ -1874,7 +1862,7 @@ impl<'a> DirectFastIselSink<'a> {
         write_at.extend_from_slice(&event_start[..blocks]);
         let mut events: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(total_events, self.alloc);
         events.resize(total_events, 0);
-        for &(mb_raw, ev) in self.slot_events.iter() {
+        for &(mb_raw, ev) in slot_events.iter() {
             if let Some(&dense) = mblk_to_dense.get(to_idx(mb_raw))
                 && dense != NONE_U32
             {
@@ -2037,6 +2025,7 @@ impl<'a> DirectFastIselSink<'a> {
         let mblk = self.block_mblocks.get(block.index()).copied().unwrap_or(MBlock(0));
         self.cur_mblk = mblk;
         self.cur_lir_blk = block.0;
+        self.block_first_param[block.index()] = self.vals_len_u32();
         self.cur_param_idx = 0;
         self.is_entry_block = !self.seen_any_block;
         self.seen_any_block = true;
@@ -2058,6 +2047,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
         self.block_mblocks.push(mblk);
         self.block_kinds.push(kind);
         self.block_param_ranges.push((0, 0));
+        self.block_first_param.push(NONE_U32);
         Block(id)
     }
 
@@ -2176,7 +2166,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
             self.fail_unsupported(op, val, what);
             return;
         }
-        self.record_slot_op_events(val, op, ty, data, extra);
+        self.record_slot_op_events(val, op, ty, data, extra, tables);
 
         if op != Op::Param {
             self.flush_entry_params();
@@ -4436,6 +4426,9 @@ mod tests {
         fn name(&self, of: Outside) -> Option<Named<'_>> {
             match of {
                 Outside::Func(0) => Some(Named::C("helper_add")),
+                Outside::Func(1) => Some(Named::C("__powisf2")),
+                Outside::Func(2) => Some(Named::C("__powidf2")),
+                Outside::Func(3) => Some(Named::WeakC("__powidf2")),
                 Outside::TlsDesc => Some(Named::Symbol(blaze_code::record::Symbol([0x10; 32]))),
                 Outside::Tls(0) => Some(Named::Symbol(blaze_code::record::Symbol([0x11; 32]))),
                 Outside::TlsGetter => Some(Named::Symbol(blaze_code::record::Symbol([0x12; 32]))),
@@ -4445,6 +4438,36 @@ mod tests {
 
         fn routines(&self) -> RoutinePlaces {
             RoutinePlaces::NONE
+        }
+    }
+
+    #[test]
+    fn direct_powi_requires_a_strong_matching_runtime_symbol_and_small_exponent() {
+        let alloc = heap().alloc();
+        for (ty, place, power, expanded) in [
+            (Ty::F32, 1, 0i32, true),
+            (Ty::F32, 1, 3, true),
+            (Ty::F64, 2, -4, true),
+            (Ty::F64, 2, 16, true),
+            (Ty::F64, 2, 15, false),
+            (Ty::F64, 1, 3, false),
+            (Ty::F64, 3, 3, false),
+        ] {
+            let out = compile_via_direct_sink(|b| {
+                let sig = b.sig(Conv::C, Variadic::No, &[Param::of(ty)], &[Param::of(ty)]);
+                let callee = b.sig(
+                    Conv::C, Variadic::No, &[Param::of(ty), Param::of(Ty::I32)], &[Param::of(ty)],
+                );
+                b.set_signature(sig);
+                let entry = b.create_block(BlockKind::Normal);
+                b.begin(entry);
+                let x = b.param(ty);
+                let k = b.iconst(Ty::I32, u128::from(power.cast_unsigned()));
+                let target = b.reference(RefKind::Func, place);
+                let result = b.call(Flags::NONE, target, callee, &[x, k]);
+                b.ret(&[result]);
+            }, alloc);
+            assert_eq!(out.emitted.targets.len(), usize::from(!expanded));
         }
     }
 
@@ -7039,6 +7062,51 @@ mod tests {
             &i64_to_f64, &i128_to_f64, &u128_to_f64, &f64_to_i64, &f64_to_u64,
             &f64_to_i128, &f64_to_u128, &f32_to_i128, &f32_to_u128, &f32_to_f64, &f64_to_f32,
         );
+    }
+
+    #[test]
+    fn direct_isel_colors_bounded_pointer_joins_until_they_escape() {
+        let alloc = heap().alloc();
+        for escape in [false, true] {
+            let out = compile_via_direct_sink(|b| {
+                let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I1)], &[]);
+                b.set_signature(sig);
+                let entry = b.create_block(BlockKind::Normal);
+                let left = b.create_block(BlockKind::Normal);
+                let right = b.create_block(BlockKind::Normal);
+                let join = b.create_block(BlockKind::Normal);
+                b.begin(entry);
+                let cond = b.param(Ty::I1);
+                let a = b.slot(1024, 3, SlotKind::Named);
+                let c = b.slot(1024, 3, SlotKind::Named);
+                let later = b.slot(1024, 3, SlotKind::Named);
+                b.slot_live(a);
+                b.slot_live(c);
+                let pa = b.slot_addr(a);
+                let pc = b.slot_addr(c);
+                b.br(Flags::NONE, cond, (left, &[]), (right, &[]));
+                b.begin(left);
+                b.jump((join, &[pa]));
+                b.begin(right);
+                b.jump((join, &[pc]));
+                b.begin(join);
+                let merged = b.param(Ty::PTR);
+                let selected = b.select(Flags::NONE, cond, merged, pa);
+                if escape {
+                    b.store(Flags::NONE, selected, pa, 0, MemAttrs::aligned(3));
+                } else {
+                    let value = b.iconst(Ty::I64, 7);
+                    b.store(Flags::NONE, value, selected, 0, MemAttrs::aligned(3));
+                }
+                b.slot_dead(a);
+                b.slot_dead(c);
+                b.slot_live(later);
+                b.slot_dead(later);
+                b.ret(&[]);
+            }, alloc);
+            assert!(out.stats.frame_bytes >= 2048);
+            assert_eq!(out.stats.frame_bytes >= 3072, escape);
+        }
     }
 
     /// Regression test (Wave 26B): `DirectFastIselSink::pack_slots_colored` (active on multi-slot

@@ -522,6 +522,110 @@ fn count_op(view: View<'_>, target: Op) -> usize {
     count
 }
 
+#[test]
+fn powi_uses_bounded_products_and_a_final_reciprocal() {
+    let alloc = heap().alloc();
+    let mut mem = EvalMem::new();
+    for (ty, name) in [
+        (Ty::F32, "__powisf2"), (Ty::F64, "__powidf2"),
+        (Ty::F32, "llvm.powi.f32.i32"), (Ty::F64, "llvm.powi.f64.i32"),
+    ] {
+        let bits = |x: f64| {
+            if ty == Ty::F32 { u128::from((x as f32).to_bits()) } else { u128::from(x.to_bits()) }
+        };
+        for (k, muls, result) in [
+            (0i32, 0, 1.0), (1, 0, -2.0), (-1, 0, -0.5), (2, 1, 4.0),
+            (3, 2, -8.0), (4, 2, 16.0), (-4, 2, 0.0625), (7, 4, -128.0),
+            (16, 4, 65536.0), (15, 0, 0.0), (17, 0, 0.0), (i32::MIN, 0, 0.0),
+        ] {
+            let mut b = Builder::new_in(64, alloc);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(ty)], &[Param::of(ty)]);
+            b.set_signature(sig);
+            let abi = b.sig(
+                Conv::C, Variadic::No, &[Param::of(ty), Param::of(Ty::I32)], &[Param::of(ty)],
+            );
+            let intrinsic = b.intrinsic(name, abi);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let base = b.param(ty);
+            let exp = b.iconst(Ty::I32, k as u32 as u128);
+            let pow = b.target_intrinsic(intrinsic, &[base, exp]);
+            b.ret(&[pow]);
+            let original = b.finish_verified().expect("powi fixture").into_func();
+            let optimized = apply_rules(original.view(), RuleFuel::aggressive(), alloc)
+                .expect("expand powi");
+            let view = optimized.func.view();
+            let keep = matches!(k, 15 | 17 | i32::MIN);
+            assert_eq!(count_op(view, Op::TargetIntrinsic), usize::from(keep));
+            assert_eq!(count_op(view, Op::Fmul), muls);
+            assert_eq!(count_op(view, Op::Fdiv), usize::from(!keep && k < 0));
+            if !keep {
+                let input = if k == 0 { f64::NAN } else { -2.0 };
+                let report = eval(view, &[SimVal::Scalar(bits(input))], &mut mem, &NoCallees, alloc);
+                assert_eq!(report.outcome, EvalOutcome::Returned([bits(result), 0], 1));
+                if k == -4 {
+                    // x^4 overflows, but (1/x)^4 would be a nonzero subnormal.
+                    let power = if ty == Ty::F32 { 33u64 } else { 258 };
+                    let x = f64::from_bits((1023 + power) << 52);
+                    let report = eval(view, &[SimVal::Scalar(bits(x))], &mut mem, &NoCallees, alloc);
+                    assert_eq!(report.outcome, EvalOutcome::Returned([0, 0], 1));
+                }
+            }
+        }
+    }
+    assert_eq!(super::small_powi_exponent(b"__powidf2", Ty::F32, 2), None);
+    assert_eq!(super::small_powi_exponent(b"other", Ty::F64, 2), None);
+    mem.drop_with(alloc);
+}
+
+#[test]
+fn demanded_shift_skips_nested_low_bytes_but_preserves_needed_masks() {
+    let alloc = heap().alloc();
+    let mut mem = EvalMem::new();
+    for mask in [0xffu128, 0xffff, 0xff_ffff, 0xffff_ffff] {
+        let mut b = Builder::new_in(64, alloc);
+        let sig = b.sig(
+            Conv::C, Variadic::No, &[Param::of(Ty::I32), Param::of(Ty::I32)], &[Param::of(Ty::I32)],
+        );
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let x = b.param(Ty::I32);
+        let y = b.param(Ty::I32);
+        let byte = b.iconst(Ty::I32, 255);
+        let shift = b.iconst(Ty::I32, 8);
+        let lo = b.binary(Op::And, Flags::NONE, x, byte);
+        let hi = b.binary(Op::Shl, Flags::NONE, y, shift);
+        let packed = b.binary(Op::Or, Flags::NONE, lo, hi);
+        let dirty = b.binary(Op::Xor, Flags::NONE, packed, byte);
+        let limit = b.iconst(Ty::I32, mask);
+        let limited = b.binary(Op::And, Flags::NONE, dirty, limit);
+        let extracted = b.binary(Op::Lshr, Flags::NONE, limited, shift);
+        b.ret(&[extracted]);
+        let original = b.finish_verified().expect("packed bytes").into_func();
+        let optimized = apply_rules(original.view(), RuleFuel::aggressive(), alloc)
+            .expect("simplify byte extraction");
+        let view = optimized.func.view();
+        let result = view.operands(view.terminator(Block(0))).values().get(0);
+        if mask == 255 {
+            assert_eq!(view.op(result.index()), Op::Iconst);
+            assert_eq!(view.data[result.index()], 0);
+        } else if mask == 0xffff_ffff {
+            // The shift must bypass both XOR and OR in the same rewrite.
+            assert_eq!(view.op(result.index()), Op::Lshr);
+            let input = view.operands(result.index()).value();
+            assert_eq!(view.op(input.index()), Op::Shl);
+        }
+        for y in [0u128, 0x12345678, 0xffffffff] {
+            check_idiom_scalar(
+                "packed bytes", original.view(), view, &[SimVal::Scalar(0xaa), SimVal::Scalar(y)],
+                y & (mask >> 8), &mut mem, alloc,
+            ).expect("masked high bytes");
+        }
+    }
+    mem.drop_with(alloc);
+}
+
 fn build_dst_enum_tag_phi<'a>(alloc: Alloc<'a>) -> Func<Alloc<'a>> {
     let mut b = Builder::new_in(64, alloc);
     let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I32)], &[Param::of(Ty::I32)]);

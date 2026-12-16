@@ -1631,6 +1631,7 @@ enum RewritePlan {
     BinaryWithConst { op: Op, lhs: u32, rhs_const: u128 },
     /// Replace with `op(old_lhs, old_rhs)` (e.g., De Morgan `~(~x & ~y) -> x | y`).
     Binary { op: Op, lhs: u32, rhs: u32 },
+    Powi { base: Value, exponent: i32 },
     RebasedMem { base: Value, offset: i32 },
     SliceCmp { nonzero: bool, constant_len: Option<u128> },
     SwitchLut(u8),
@@ -1646,6 +1647,7 @@ impl RewritePlan {
             Self::Keep | Self::SliceCmp { .. } | Self::SwitchLut(_) => view.each_value(inst, f),
             Self::Alias(v) | Self::BinaryWithConst { lhs: v, .. } => f(v),
             Self::ConstInt(_) => {}
+            Self::Powi { base, .. } => f(base.0),
             Self::Binary { lhs, rhs, .. } => {
                 f(lhs);
                 f(rhs);
@@ -1659,6 +1661,64 @@ impl RewritePlan {
             Self::DataRule(rhs) => rhs.each_value(f),
         }
     }
+}
+
+/// Callers check the (T, i32) -> T ABI and supply a resolved runtime or intrinsic name.
+/// Each bit above the first costs one square, each additional set bit one product.
+pub fn small_powi_exponent(name: &[u8], ty: Ty, bits: u32) -> Option<i32> {
+    if !(ty == Ty::F32 && matches!(name, b"__powisf2" | b"llvm.powi.f32.i32"))
+        && !(ty == Ty::F64 && matches!(name, b"__powidf2" | b"llvm.powi.f64.i32"))
+    {
+        return None;
+    }
+    let exponent = bits as i32;
+    let n = exponent.unsigned_abs();
+    (n <= 16 && (n == 0 || n.ilog2() + n.count_ones() - 1 <= 4)).then_some(exponent)
+}
+
+/// Square from the low bit up, as in compiler-rt. Reciprocate only the final
+/// product so rounding and overflow agree. Positive exponents never read `one`.
+pub fn expand_small_powi<V: Copy>(
+    exponent: i32,
+    x: V,
+    one: V,
+    mut binary: impl FnMut(Op, V, V) -> V,
+) -> V {
+    let mut n = exponent.unsigned_abs();
+    let mut power = x;
+    let mut product = None;
+    while n != 0 {
+        if n & 1 != 0 {
+            product = Some(match product {
+                None => power,
+                Some(acc) => binary(Op::Fmul, acc, power),
+            });
+        }
+        n >>= 1;
+        if n != 0 {
+            power = binary(Op::Fmul, power, power);
+        }
+    }
+    let result = product.unwrap_or(one);
+    if exponent < 0 { binary(Op::Fdiv, one, result) } else { result }
+}
+
+// Ordinary Call references only carry a place in the instance table. Never infer
+// the callee from the ABI alone. Named target intrinsics retain the exact name.
+fn powi_plan(view: View<'_>, inst: usize, plans: &[RewritePlan]) -> Option<RewritePlan> {
+    let mut operands = view.operands(inst);
+    let intrinsic = operands.intrinsic();
+    let args = operands.values();
+    let ty = view.ty(Value(inst as u32));
+    let sig = view.sig(SigId(view.intrinsics[intrinsic.index()].sig));
+    if sig.bits != 0 || Conv::from_byte(sig.conv) != Some(Conv::C)
+        || args.len() != 2 || view.ty(args.get(0)) != ty || view.ty(args.get(1)) != Ty::I32
+    {
+        return None;
+    }
+    let (bits, _) = resolve_const(view, args.get(1).0, plans)?;
+    let exponent = small_powi_exponent(view.intrinsic_name(intrinsic), ty, bits as u32)?;
+    Some(RewritePlan::Powi { base: args.get(0), exponent })
 }
 
 fn slicecmp_tail(view: View<'_>, a: Value, b: Value, len: Value) -> bool {
@@ -2138,7 +2198,7 @@ impl<P: RulePlantPolicy> rule_data::RuleMatchEnv for EgraphRuleEnv<'_, '_, '_, P
             RewritePlan::BinaryWithConst { op, lhs, rhs_const } => Some((op, lhs, rhs_const)),
             RewritePlan::Keep | RewritePlan::Alias(_) | RewritePlan::ConstInt(_)
             | RewritePlan::Binary { .. } | RewritePlan::RebasedMem { .. } | RewritePlan::SliceCmp { .. }
-            | RewritePlan::SwitchLut(_) | RewritePlan::DataRule(_) => None,
+            | RewritePlan::Powi { .. } | RewritePlan::SwitchLut(_) | RewritePlan::DataRule(_) => None,
         }
     }
 }
@@ -2193,6 +2253,50 @@ fn resolve_const(view: View<'_>, v: u32, plans: &[RewritePlan]) -> Option<(u128,
         }
     }
     const_int(&view, rv as usize)
+}
+
+/// Return an existing value agreeing on all demanded bits, or None for zero.
+/// Follow at most one operand per level, using only global per-value facts.
+/// The replacement is local to this consumer, even if the pack has other uses.
+fn demanded_value(
+    view: View<'_>,
+    facts: &ValueInfo<'_>,
+    value: Value,
+    want: u128,
+    depth: u8,
+) -> Option<Value> {
+    let possible = |v: Value| !facts.base_fact(v.index()).bits.zeros;
+    if possible(value) & want == 0 {
+        return None;
+    }
+    let op = view.op(value.index());
+    if depth == 0 || !matches!(op, Op::Or | Op::Xor | Op::And | Op::Add) {
+        return Some(value);
+    }
+    let mut args = view.operands(value.index());
+    let (x, y) = (args.value(), args.value());
+    if op == Op::And {
+        for (child, mask) in [(x, y), (y, x)] {
+            if let Some((bits, _)) = const_int(&view, mask.index()) {
+                let sub = want & bits;
+                let replacement = demanded_value(view, facts, child, sub, depth - 1)?;
+                // Removing the mask must not reintroduce a demanded one.
+                if possible(replacement) & (want & !bits) == 0 {
+                    return Some(replacement);
+                }
+                break;
+            }
+        }
+    } else if op != Op::Add || possible(x) & possible(y) == 0 {
+        // Disjoint addends cannot carry, so their sum is also a bitwise OR.
+        if possible(x) & want == 0 {
+            return demanded_value(view, facts, y, want, depth - 1);
+        }
+        if possible(y) & want == 0 {
+            return demanded_value(view, facts, x, want, depth - 1);
+        }
+    }
+    Some(value)
 }
 
 /// Extracts `(inner_var, const_operand)` if `inst` is a `BinaryWithConst` or `op(x, const)`.
@@ -3058,7 +3162,7 @@ fn build_and_extract_block_dp<'a>(
             }
             RewritePlan::BinaryWithConst { .. } | RewritePlan::Alias(_) | RewritePlan::ConstInt(_)
             | RewritePlan::Binary { .. } | RewritePlan::RebasedMem { .. } | RewritePlan::SliceCmp { .. }
-            | RewritePlan::SwitchLut(_) | RewritePlan::DataRule(_) => continue,
+            | RewritePlan::Powi { .. } | RewritePlan::SwitchLut(_) | RewritePlan::DataRule(_) => continue,
         };
 
         let primary_alt = if let Some(rc) = rhs_const_opt {
@@ -4035,6 +4139,28 @@ fn rewrite_with_facts<'a, P: RulePlantPolicy>(
                                     | Op::StackPointer | Op::Jump | Op::Br | Op::Switch | Op::Return | Op::AsmBr, _) => {}
                             }
 
+                            if chosen == RewritePlan::Keep && matches!(op, Op::And | Op::Lshr | Op::Shl) {
+                                if let Some(c) = rconst {
+                                    // Scalar integer widths are powers of two.
+                                    let shift = (c as u32) & (width - 1);
+                                    let want = if op == Op::And {
+                                        c
+                                    } else if op == Op::Lshr {
+                                        wmask << shift
+                                    } else {
+                                        wmask >> shift
+                                    };
+                                    match demanded_value(view, facts, Value(lhs), want & wmask, 6) {
+                                        None => chosen = RewritePlan::ConstInt(0),
+                                        Some(v) if v.0 != lhs => {
+                                            chosen = RewritePlan::BinaryWithConst { op, lhs: v.0, rhs_const: c };
+                                        }
+                                        Some(_) => {}
+                                    }
+                                    used_color |= rconst_col && chosen != RewritePlan::Keep;
+                                }
+                            }
+
                             // Min/max self-operand identities (not in the 30-rule Lean table).
                             if chosen == RewritePlan::Keep
                                 && matches!(op, Op::Umin | Op::Umax | Op::Smin | Op::Smax)
@@ -4105,6 +4231,11 @@ fn rewrite_with_facts<'a, P: RulePlantPolicy>(
             if rewrites_left > 0 && chosen == RewritePlan::Keep {
                 let mut o = view.operands(inst);
                 match op {
+                    Op::TargetIntrinsic if cpu => {
+                        if let Some(plan) = powi_plan(view, inst, &plans) {
+                            chosen = plan;
+                        }
+                    }
                     Op::PtrAdd if !loop_params.is_empty() => {
                         let ptr = o.value();
                         let step = o.value();
@@ -4436,6 +4567,22 @@ fn rewrite_with_facts<'a, P: RulePlantPolicy>(
                 RewritePlan::ConstInt(c) => {
                     let v = writer.iconst(ty, c, loc);
                     val_map[inst] = v.0;
+                }
+                RewritePlan::Powi { base, exponent } => {
+                    let x = map_value(base)?;
+                    let one = if exponent > 0 {
+                        x
+                    } else if ty == Ty::F32 {
+                        writer.push_raw(Op::Fconst, Flags::NONE, ty, 1f32.to_bits(), 0, loc)
+                    } else {
+                        let at = writer.func.extra.len() as u32;
+                        writer.func.extra.push(0);
+                        writer.func.extra.push((1f64.to_bits() >> 32) as u32);
+                        writer.push_raw(Op::FconstWide, Flags::NONE, ty, at, 0, loc)
+                    };
+                    val_map[inst] = expand_small_powi(exponent, x, one, |op, a, b| {
+                        writer.binary(op, Flags::NONE, ty, a, b, loc)
+                    }).0;
                 }
                 RewritePlan::BinaryWithConst { op, lhs, rhs_const } => {
                     let rl = resolve_alias(lhs, &plans);

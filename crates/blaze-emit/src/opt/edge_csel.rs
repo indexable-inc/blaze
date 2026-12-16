@@ -1,5 +1,6 @@
 //! Post-allocation AArch64 edge-move hoisting and diamond lowering.
 
+use blaze_lir::cfg::CfgAnalysis;
 use blaze_own::{Alloc, Vec};
 use blaze_tier::CallClobbers;
 
@@ -434,13 +435,46 @@ pub fn optimize_edge_csel_post_ra<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>) ->
         return stats;
     }
     func.rebuild_cfg(alloc);
+    // Rewrites only contract single-predecessor move blocks. Paths between
+    // surviving blocks retain their dominance relationships and block IDs.
+    let mut dominators = None;
+    let Some(&entry) = func.block_order.first() else { return stats };
+    let mut is_backedge = |func: &MFunc<'_>, block: MBlock, join: MBlock| {
+        if join == entry || join == block {
+            return true;
+        }
+        // A reachable header needs an entry path besides the two diamond arms.
+        if func.block_preds(join).len() <= 2 {
+            return false;
+        }
+        let cfg = dominators.get_or_insert_with(|| {
+            CfgAnalysis::build_from_edges(
+                func.block_insts.len(),
+                entry.0,
+                |b, emit| {
+                    for succ in func.block_succs(MBlock(b)) {
+                        emit(succ.0);
+                    }
+                },
+                alloc,
+            )
+        });
+        cfg.dominates(join.0, block.0)
+    };
     for _ in 0..16 {
         let live = live_in(func, alloc);
-        let find = |phase_a| {
+        let mut find = |phase_a| {
             func.block_order.iter().enumerate().find_map(|(i, &block)| {
                 let br = branch(func, block, func.block_order.get(i + 1).copied())?;
                 let replacement =
                     if phase_a { hoist(func, &br, &live) } else { diamond(func, &br) }?;
+                if let Replacement::Select { join, .. } = &replacement {
+                    // A select feeding the loop header makes the next iteration
+                    // wait on this comparison.
+                    if is_backedge(func, block, *join) {
+                        return None;
+                    }
+                }
                 Some((br, replacement))
             })
         };
@@ -663,6 +697,58 @@ mod tests {
                 assert!(matches!(func.ops.get(3), Some(MOp::Csinv { dst: X3, .. })));
             }
             assert!(func.vflag_use.iter().skip(1).take(taken.len()).all(|&id| id == vuse));
+            assert_eq!(mverify(&func), Ok(()));
+        }
+    }
+
+    #[test]
+    fn edge_csel_guards_loop_carried_moves_independent_of_layout() {
+        let alloc = blaze_own::testing::heap().alloc();
+        for backedge in [true, false] {
+            let mut func = new_func(alloc);
+            let entry = func.new_block(false);
+            let join = func.new_block(false);
+            let branch = func.new_block(false);
+            let edge = func.new_block(false);
+            let exit = func.new_block(false);
+            func.begin_block(entry);
+            if !backedge {
+                func.push_inst(MOp::Cbz { rt: X3, target: branch, wide: true }, TERM);
+            }
+            func.push_inst(MOp::B { target: join }, TERM);
+            func.end_block(entry);
+            // Lay out the join before the branch even in the acyclic case.
+            func.begin_block(join);
+            if backedge {
+                func.push_inst(MOp::Cbz { rt: X0, target: branch, wide: true }, TERM);
+            } else {
+                func.push_inst(mov(X1, X0), MInstFlags::NONE);
+            }
+            func.push_inst(MOp::B { target: exit }, TERM);
+            func.end_block(join);
+            func.begin_block(branch);
+            let cmp = func.push_inst(
+                MOp::CmpImm { rn: X1, imm12: 0, shift12: false, wide: true },
+                MInstFlags::NONE,
+            );
+            func.set_vflag_def(cmp, VFLAG);
+            let br = func.push_inst(MOp::BCond { cond: MCond::Eq, target: edge }, TERM);
+            func.set_vflag_use(br, VFLAG);
+            func.push_inst(MOp::B { target: join }, TERM);
+            func.end_block(branch);
+            func.begin_block(edge);
+            func.push_inst(mov(X0, X2), MInstFlags::NONE);
+            func.push_inst(MOp::B { target: join }, TERM);
+            func.end_block(edge);
+            func.begin_block(exit);
+            func.push_inst(MOp::Ret, TERM);
+            func.end_block(exit);
+            func.rebuild_cfg(alloc);
+            assert_eq!(func.block_preds(join).len(), 3);
+            assert_eq!(mverify(&func), Ok(()));
+            let stats = optimize_edge_csel_post_ra(&mut func, alloc);
+            assert_eq!(stats.csels_emitted, u32::from(!backedge));
+            assert_eq!(func.block_order.contains(&edge), backedge);
             assert_eq!(mverify(&func), Ok(()));
         }
     }
