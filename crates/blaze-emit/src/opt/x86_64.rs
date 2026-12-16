@@ -355,7 +355,9 @@ fn x64_named_args(view: &View<'_>, sig: blaze_lir::func::Sig<'_>, abi: X64Abi) -
 
 /// Total stack argument bytes needed for a call/invoke instruction `inst` (including any
 /// variadic arguments past `sig.params`).
-fn x64_call_stacked_bytes(view: &View<'_>, inst: usize, sig: blaze_lir::func::Sig<'_>, abi: X64Abi) -> u32 {
+fn x64_call_stacked_bytes(
+    view: &View<'_>, inst: usize, sig: blaze_lir::func::Sig<'_>, abi: X64Abi,
+) -> Result<u32, TierError> {
     let at = to_idx(at_u32(view.data, inst));
     let args_at = if matches!(view.op(inst), Op::Invoke | Op::InvokeIndirect) { at + 5 } else { at + 3 };
     let argc = to_idx(at_u32(view.extra, args_at - 1));
@@ -365,8 +367,12 @@ fn x64_call_stacked_bytes(view: &View<'_>, inst: usize, sig: blaze_lir::func::Si
         let synth = ParamRec { facts: 0, ty: ty_at(view.tys, to_idx(av)).0, ext: 0, kind: 0 };
         let p = sig.params.get(idx).unwrap_or(&synth);
         let _ = next_x64_arg(view, abi, idx, p, &mut gi, &mut fi, &mut sb);
+        // Variadic arguments extend the cursor beyond the checked signature.
+        if sb > i32::MAX.cast_unsigned() {
+            return Err(TierError::TooLarge { tier: TIER, what: "x86-64 outgoing stack arguments" });
+        }
     }
-    sb
+    Ok(sb)
 }
 
 /// Total caller-local copy bytes needed for Win64 `ParamKind::Byval` arguments in `sig`.
@@ -455,13 +461,16 @@ where
 }
 
 #[inline]
-fn rel32_delta(target: usize, disp_at: usize) -> i32 {
-    let next_ip = disp_at.saturating_add(4);
-    if target >= next_ip {
-        i32_of(target - next_ip)
-    } else {
-        i32_of(next_ip - target).wrapping_neg()
-    }
+fn patch_x64_delta(code: &mut [u8], at: usize, base: usize, target: usize) -> Result<(), TierError> {
+    // Subtract before narrowing so the full negative range, including -2^31, is usable.
+    let error = || TierError::TooLarge { tier: TIER, what: "x86-64 relative displacement" };
+    let target = isize::try_from(target).map_err(|_| error())?;
+    let base = isize::try_from(base).map_err(|_| error())?;
+    let delta = i32::try_from(target - base).map_err(|_| error())?;
+    let slot = code.get_mut(at..).and_then(|tail| tail.get_mut(..4))
+        .ok_or(TierError::Refused { tier: TIER, inst: None, what: "x86-64 displacement outside emitted code" })?;
+    slot.copy_from_slice(&delta.to_le_bytes());
+    Ok(())
 }
 
 #[inline]
@@ -534,10 +543,7 @@ soa! {
 
 #[inline]
 pub(crate) fn patch_rel32(code: &mut [u8], disp_at: usize, target_off: usize) {
-    let rel = rel32_delta(target_off, disp_at);
-    if let Some(slot) = code.get_mut(disp_at..disp_at + 4) {
-        slot.copy_from_slice(&rel.to_le_bytes());
-    }
+    patch_x64_delta(code, disp_at, disp_at + 4, target_off).expect("x86-64 local branch exceeds rel32");
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -830,6 +836,7 @@ fn check_x64_sig(view: &View<'_>, sig_id: SigId, inst: Option<u32>) -> Result<X6
         return Err(TierError::Refused { tier: TIER, inst, what: "variadic Win64 signature" });
     }
     let sig = view.sig(sig_id);
+    let (mut gi, mut fi, mut stack) = (0usize, 0usize, 0u32);
     for (idx, p) in sig.params.iter().enumerate() {
         let kind = ParamKind::from_byte(p.kind);
         let ty = Ty(p.ty);
@@ -863,6 +870,11 @@ fn check_x64_sig(view: &View<'_>, sig_id: SigId, inst: Option<u32>) -> Result<X6
             None => {
                 return Err(TierError::Refused { tier: TIER, inst, what: "unknown x86-64 param kind" });
             }
+        }
+        // Check each step before the next argument rounds the cursor up again.
+        let _ = next_x64_arg(view, abi, idx, p, &mut gi, &mut fi, &mut stack);
+        if stack > (i32::MAX - abi.incoming_stack_base()).cast_unsigned() {
+            return Err(TierError::TooLarge { tier: TIER, what: "x86-64 stack argument displacement" });
         }
     }
     let max_rets = match abi {
@@ -1617,7 +1629,7 @@ fn check_x64_subset(view: &View<'_>, has_fma: bool, has_avx2: bool, has_avx512: 
                 {
                     return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "x64 tail call must forward sret" });
                 }
-                if call_abi != func_abi || x64_call_stacked_bytes(view, inst, sig, call_abi) > 0 || has_byval {
+                if call_abi != func_abi || x64_call_stacked_bytes(view, inst, sig, call_abi)? > 0 || has_byval {
                     return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "x64 tail call ABI/stack mismatch" });
                 }
                 if sig.rets.len() != func_sig.rets.len()
@@ -2183,6 +2195,14 @@ impl<'b, 'a> X64EmitCtx<'b, 'a> {
         Ok(())
     }
 
+    fn adjusted_spill(&self, slot: u32, sp_adj: i32) -> Result<i32, TierError> {
+        // Frame layout bounds the unadjusted slot. Temporary pushes can still
+        // take the last RSP-relative slot out of signed disp32 range.
+        let off = spill_off(self.spill_base, slot);
+        off.checked_add(if self.frame_reg == RBP { 0 } else { sp_adj })
+            .ok_or(TierError::TooLarge { tier: TIER, what: "x86-64 adjusted spill displacement" })
+    }
+
     fn load_pair_half(
         &self,
         buf: &mut Vec<u8, Alloc<'a>>,
@@ -2195,8 +2215,7 @@ impl<'b, 'a> X64EmitCtx<'b, 'a> {
             X64Loc::GprPair(r_lo, r_hi) => Ok(if hi { r_hi } else { r_lo }),
             X64Loc::PairSpill(s0, s1) => {
                 let slot = if hi { s1 } else { s0 };
-                let adj = if self.has_dyn_alloca { 0 } else { sp_adj };
-                x64::load_disp(buf, 8, scratch, self.frame_reg, spill_off(self.spill_base.wrapping_add(adj), slot));
+                x64::load_disp(buf, 8, scratch, self.frame_reg, self.adjusted_spill(slot, sp_adj)?);
                 Ok(scratch)
             }
             X64Loc::None | X64Loc::Gpr(_) | X64Loc::Xmm(_) | X64Loc::GprSpill(_) | X64Loc::XmmSpill(_)
@@ -2310,7 +2329,7 @@ impl<'b, 'a> X64EmitCtx<'b, 'a> {
             return Ok(r);
         }
         if let X64Loc::GprSpill(s) = loc {
-            let off = spill_off(self.spill_base.wrapping_add(adj), s);
+            let off = self.adjusted_spill(s, sp_adj)?;
             x64::load_disp(buf, 8, scratch, self.frame_reg, off);
         } else if loc == X64Loc::None {
             self.remat_gpr_adjusted(buf, v, scratch, adj)?;
@@ -2350,7 +2369,8 @@ impl<'b, 'a> X64EmitCtx<'b, 'a> {
                 self.frame_reg,
                 at_i32(self.slot_at, to_idx(at_u32(self.view.data, vi)))
                     .wrapping_add(self.frame_delta)
-                    .wrapping_add(frame_adj),
+                    .checked_add(frame_adj)
+                    .ok_or(TierError::TooLarge { tier: TIER, what: "x86-64 adjusted slot displacement" })?,
             );
             return Ok(());
         }
@@ -2760,7 +2780,7 @@ fn emit_opt_x64_inner<'a>(
             let at = to_idx(at_u32(view.data, inst));
             let call_sig = view.sig(SigId(at_u32(view.extra, at + 1)));
             let call_abi = Conv::from_byte(call_sig.conv).and_then(X64Abi::of_conv).unwrap_or(func_abi);
-            let call_has_stack_or_byval = x64_call_stacked_bytes(&view, inst, call_sig, call_abi) > 0
+            let call_has_stack_or_byval = x64_call_stacked_bytes(&view, inst, call_sig, call_abi)? > 0
                 || call_sig.params.iter().any(|p| ParamKind::from_byte(p.kind) == Some(ParamKind::Byval));
             if func_has_stack_or_byval || call_has_stack_or_byval {
                 set_at(&mut tail_calls, inst, false);
@@ -2808,7 +2828,7 @@ fn emit_opt_x64_inner<'a>(
             let at = to_idx(at_u32(view.data, inst));
             let call_sig = view.sig(SigId(at_u32(view.extra, at + 1)));
             let call_abi = Conv::from_byte(call_sig.conv).and_then(X64Abi::of_conv).unwrap_or(func_abi);
-            let stacked = u64::from(x64_call_stacked_bytes(&view, inst, call_sig, call_abi));
+            let stacked = u64::from(x64_call_stacked_bytes(&view, inst, call_sig, call_abi)?);
             let shadow = u64::try_from(call_abi.shadow_bytes()).unwrap_or(0);
             max_outgoing_bytes = max_outgoing_bytes.max(shadow + stacked);
             max_win64_byval_bytes = max_win64_byval_bytes.max(x64_win64_byval_bytes(&view, call_sig, call_abi));
@@ -3446,11 +3466,17 @@ fn emit_opt_x64_inner<'a>(
                     win64_touches_xmm_scratch = true;
                 }
                 if (matches!(op, Op::Call | Op::CallIndirect) && !at_bool(&tail_calls, inst))
-                    || matches!(op, Op::Invoke | Op::InvokeIndirect)
+                    || matches!(op, Op::Invoke | Op::InvokeIndirect | Op::Asm)
                 {
-                    let at = to_idx(at_u32(view.data, inst));
-                    let call_sig = view.sig(SigId(at_u32(view.extra, at + 1)));
-                    let call_abi = Conv::from_byte(call_sig.conv).and_then(X64Abi::of_conv).unwrap_or(func_abi);
+                    // asm::place uses the SysV register pool on both ABIs, including
+                    // RSI and RDI, and admits SysV clobbers.
+                    let call_abi = if op == Op::Asm {
+                        X64Abi::SysV64
+                    } else {
+                        let at = to_idx(at_u32(view.data, inst));
+                        let call_sig = view.sig(SigId(at_u32(view.extra, at + 1)));
+                        Conv::from_byte(call_sig.conv).and_then(X64Abi::of_conv).unwrap_or(func_abi)
+                    };
                     call_sites.push((inst, call_abi));
                     if func_abi == X64Abi::Win64 && call_abi == X64Abi::SysV64 {
                         // The SysV callee can destroy these even if this body never
@@ -3466,7 +3492,7 @@ fn emit_opt_x64_inner<'a>(
                     && x64_bulk_needs_call(&view, inst)
                 {
                     call_sites.push((inst, func_abi));
-                } else if matches!(op, Op::TlsAddr | Op::Resume | Op::Asm | Op::Frem) {
+                } else if matches!(op, Op::TlsAddr | Op::Resume | Op::Frem) {
                     call_sites.push((inst, func_abi));
                 } else if is_i128_ty(ty_at(view.tys, inst))
                     && matches!(op, Op::Udiv | Op::Sdiv | Op::Urem | Op::Srem | Op::FptoSi | Op::FptoUi)
@@ -3705,6 +3731,11 @@ fn emit_opt_x64_inner<'a>(
                 || !has_flag(inst_flags, inst, X64_HAS_ANY_USE)
             {
                 continue;
+            }
+            // Reject an unencodable high-water mark before another allocation
+            // can wrap it. A single instruction adds at most 16 asm outputs.
+            if num_spills > (i32::MAX - spill_base).cast_unsigned() / 8 {
+                return Err(TierError::TooLarge { tier: TIER, what: "x86-64 spill area" });
             }
             // Variable-width asm outputs and wide overflow tuples advance
             // the same high-water mark but never enter a reusable pool.
@@ -4342,6 +4373,19 @@ fn emit_x64_body<'a>(
                 inst += 1;
                 continue;
             }
+            if has_dyn_alloca && view.op(inst) == Op::Asm {
+                // asm::emit and its projections address spills through RSP, but
+                // dynamic frames have negative, RBP-relative spill offsets.
+                let spilled = |i| matches!(at_loc(loc_of, i),
+                    X64Loc::GprSpill(_) | X64Loc::XmmSpill(_) | X64Loc::AsmSpill(_));
+                let mut needs_spill = spilled(inst);
+                lir_helpers::for_each_use(&view, inst, |v| needs_spill |= spilled(to_idx(v)));
+                if needs_spill {
+                    return Err(TierError::Refused {
+                        tier: TIER, inst: Some(u32_of(inst)), what: "x86-64 asm spill in a dynamic frame",
+                    });
+                }
+            }
             let first_target = out.targets.len();
             if asm::emit(&ctx, &mut out, &mut code, inst)? {
                 index_x64_outsides(&mut ctx.c_routines, &out, first_target);
@@ -4427,18 +4471,11 @@ fn emit_x64_body<'a>(
     // 5. Patch all intra-function rel32 jump displacements and PIC switch jump-table entries.
     for p in &patches {
         let target_off = at_usize(block_byte_off, to_idx(p.target_block));
-        patch_rel32(&mut code, p.disp_at, target_off);
+        patch_x64_delta(&mut code, p.disp_at, p.disp_at + 4, target_off)?;
     }
     for jp in &jt_patches {
         let target_off = jp.target_off.unwrap_or_else(|| at_usize(block_byte_off, to_idx(jp.target_block)));
-        let delta = if target_off >= jp.table_base {
-            i32_of(target_off - jp.table_base)
-        } else {
-            i32_of(jp.table_base - target_off).wrapping_neg()
-        };
-        if let Some(slot) = code.get_mut(jp.entry_at..jp.entry_at + 4) {
-            slot.copy_from_slice(&delta.to_le_bytes());
-        }
+        patch_x64_delta(&mut code, jp.entry_at, jp.table_base, target_off)?;
     }
 
     // 6. Resolve each landing row's block number to its byte offset and populate `out.pads`.
@@ -4463,10 +4500,7 @@ fn emit_x64_body<'a>(
         let kind = if got { RelocKind::GotPc32 } else { RelocKind::Pc32 };
         with alloc = alloc { out.relocs.push(Reloc { at: u32_of(at), in_relro: false, kind, target, addend: -4 }); }
         for &disp_at in guard_patches.iter() {
-            if i32::try_from(cold_offset - (disp_at + 4)).is_err() {
-                return Err(TierError::TooLarge { tier: TIER, what: "stack protector failure branch" });
-            }
-            patch_rel32(&mut code, disp_at, cold_offset);
+            patch_x64_delta(&mut code, disp_at, disp_at + 4, cold_offset)?;
         }
     }
     with alloc = alloc { out.code.extend_from_slice(&code); }
@@ -5533,8 +5567,7 @@ fn load_saved_x64_half<'a>(
         x64::load_disp(buf, 8, scratch, RSP, off);
     } else if let X64Loc::PairSpill(lo_slot, hi_slot) = loc {
         let slot = if hi { hi_slot } else { lo_slot };
-        let adj = if ctx.frame_reg == RBP { 0 } else { sp_adj };
-        x64::load_disp(buf, 8, scratch, ctx.frame_reg, spill_off(ctx.spill_base.wrapping_add(adj), slot));
+        x64::load_disp(buf, 8, scratch, ctx.frame_reg, ctx.adjusted_spill(slot, sp_adj)?);
     } else {
         return Err(TierError::Refused { tier: TIER, inst: Some(v), what: "expected x64 i128 pair" });
     }
@@ -5757,10 +5790,9 @@ fn emit_x64_i128_inst<'a>(
                 x64::alu_rr(&mut code, true, 0x09, R11, R10);
             }
 
-            let adj_base = spill_base.wrapping_add(if frame_reg == RBP { 0 } else { sp_adj });
-            x64::store_disp(&mut code, 8, RAX, frame_reg, spill_off(adj_base, base_slot));
-            x64::store_disp(&mut code, 8, RDX, frame_reg, spill_off(adj_base, base_slot + 1));
-            x64::store_disp(&mut code, 8, R11, frame_reg, spill_off(adj_base, base_slot + 2));
+            x64::store_disp(&mut code, 8, RAX, frame_reg, ctx.adjusted_spill(base_slot, sp_adj)?);
+            x64::store_disp(&mut code, 8, RDX, frame_reg, ctx.adjusted_spill(base_slot + 1, sp_adj)?);
+            x64::store_disp(&mut code, 8, R11, frame_reg, ctx.adjusted_spill(base_slot + 2, sp_adj)?);
             for &r in saved_regs.iter().rev() {
                 x64::pop_r64(&mut code, r);
             }
@@ -6581,18 +6613,27 @@ fn emit_x64_alu_mem_inst<'a>(
                     x64::neg_r(&mut code, true, R11); // r11 = -eff_align = !(eff_align - 1)
                     x64::neg_r(&mut code, true, R10); // r10 = -size
                     x64::alu_rr(&mut code, true, 0x01, R10, RSP); // r10 = rsp - size
+                    // For nonzero size, ADD carries exactly when RSP >= size.
+                    x64::jcc_rel8(&mut code, Cc::B, 2);
+                    emit_x64_intrinsic_trap(&mut code, out, None)?;
                     x64::alu_rr(&mut code, true, 0x21, R10, R11); // r10 = aligned_ptr
                     // Reserve outgoing call-arg space below aligned_ptr so future calls never clobber it.
                     let out_bytes = ctx.outgoing_bytes;
                     if out_bytes > 0 {
                         x64::alu_ri(&mut code, true, 5, R10, out_bytes); // r10 = final_sp = aligned_ptr - out
                     }
-                    // Probe every 4 KiB guard page until (rsp - 4096) <= r10.
+                    // SUB reports borrow and zero. Without SUB, AND cleared CF
+                    // and set ZF from the aligned pointer.
+                    x64::jcc_rel8(&mut code, Cc::A, 2);
+                    emit_x64_intrinsic_trap(&mut code, out, None)?;
+                    // Compare the remaining distance before subtracting a page
+                    // so the final step cannot wrap below address zero.
                     let probe_loop = code.len();
-                    x64::lea_base_disp(&mut code, true, R11, RSP, -4096);
-                    x64::alu_rr(&mut code, true, 0x39, R11, R10); // cmp r11, r10
+                    x64::mov_rr(&mut code, true, R11, RSP);
+                    x64::alu_rr(&mut code, true, 0x29, R11, R10);
+                    x64::alu_ri(&mut code, true, 7, R11, 4096);
                     let jbe_done = x64::jcc_rel32(&mut code, Cc::Be);
-                    x64::mov_rr(&mut code, true, RSP, R11);
+                    x64::alu_ri(&mut code, true, 5, RSP, 4096);
                     x64::alu_rr(&mut code, false, 0x31, R11, R11); // xor r11d, r11d
                     x64::store_disp(&mut code, 8, R11, RSP, 0);
                     let jmp_loop = x64::jmp_rel32(&mut code);
@@ -8724,7 +8765,8 @@ fn emit_x64_fp_call_ctrl_inst<'a>(
                         ctx.emit_edge_x64(&mut code, moves, const_writes, then_b, at + 3, then_argc)?;
                         let jmp_t = x64::jmp_rel32(&mut code);
                         patches.push(Rel32Patch { disp_at: jmp_t, target_block: then_b });
-                        patch_here(&mut code, skip_then);
+                        let else_start = code.len();
+                        patch_x64_delta(&mut code, skip_then, skip_then + 4, else_start)?;
                         ctx.emit_edge_x64(&mut code, moves, const_writes, else_b, else_at + 2, else_argc)?;
                         jump_unless_next(&mut code, patches, else_b);
                     }
@@ -8802,7 +8844,7 @@ fn emit_x64_fp_call_ctrl_inst<'a>(
                         };
 
                         let table_base = code.len();
-                        patch_rel32(&mut code, lea_disp, table_base);
+                        patch_x64_delta(&mut code, lea_disp, lea_disp + 4, table_base)?;
                         let mut targets: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(span, alloc);
                         let mut is_default_slot: Vec<bool, Alloc<'a>> = Vec::with_capacity_in(span, alloc);
                         for _ in 0..span {
@@ -8885,10 +8927,12 @@ fn emit_x64_fp_call_ctrl_inst<'a>(
                                 ctx.emit_edge_x64(&mut code, moves, const_writes, case_block, case_args_start, case_argc)?;
                                 let d = x64::jmp_rel32(&mut code);
                                 patches.push(Rel32Patch { disp_at: d, target_block: case_block });
-                                patch_here(&mut code, skip);
+                                let next_case = code.len();
+                                patch_x64_delta(&mut code, skip, skip + 4, next_case)?;
                             }
                             if let Some(skip) = low_mismatch {
-                                patch_here(&mut code, skip);
+                                let next_case = code.len();
+                                patch_x64_delta(&mut code, skip, skip + 4, next_case)?;
                             }
                         }
                         ctx.emit_edge_x64(&mut code, moves, const_writes, default_block, at + 3, default_argc)?;

@@ -1,0 +1,39 @@
+{
+  "crate": "blaze-bpg2",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3915,
+  "fixed": [
+    {
+      "pr": 3900,
+      "lane": "H14",
+      "severity": "P1",
+      "summary": "Extract standalone #![no_std] blaze-bpg2 crate from blaze-emit for deterministic BPG2 profile wire format and query views",
+      "mechanism": "Moved BPG2 profile types, BLAKE3-sealed wire encoding/decoding, and branch/value query views out of blaze-emit/src/opt/bolt.rs into crates/blaze-bpg2/src/lib.rs.",
+      "files": [
+        "crates/blaze-bpg2/Cargo.toml",
+        "crates/blaze-bpg2/src/lib.rs"
+      ]
+    },
+    {
+      "pr": 3915,
+      "lane": "H67",
+      "severity": "P1",
+      "summary": "Fix empty-block terminator underflow, saturating header counts, noncanonical key coalescing, and fallible decode allocation in blaze-bpg2",
+      "mechanism": "Used checked block terminator lookup in block_branch_policy, checked u32/record_len conversions in encode_bytes, and enforced strictly increasing unique branch/value keys with fallible try_reserve_exact (Bpg2Error::NonCanonicalBranch, NonCanonicalValue, Allocation) in decode_bytes.",
+      "files": [
+        "crates/blaze-bpg2/src/lib.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Standalone #![no_std] BPG2 profile crate cleanly decoupled from blaze-emit and blaze-cli (#3900, #3915)."
+  },
+  "conclusions": [
+    "blaze-bpg2 is extracted as a standalone #![no_std] crate shared by blaze-emit and blaze-cli (#3900).",
+    "BPG2 wire encode/decode validates exact checked lengths, BLAKE3 digests, strictly canonical unique keys, fallible reservations, and checked block terminator lookups with zero remaining P0/P1 findings (#3915)."
+  ]
+}
