@@ -1188,6 +1188,11 @@ pub trait Load<'n> {
     /// store reads of one record per marks request (D149 piece I4, F4; rule 77), the second past
     /// the items memo that had the text already.
     fn expansion(&self, krate: usize, call: ItemKey) -> Option<LoadedExpansion<'n>>;
+    /// The call-site header alone. Split stores can answer from the directory without
+    /// opening a payload. A served expansion with no origins is distinct from a missing call.
+    fn expansion_call_part(&self, krate: usize, call: ItemKey) -> Option<Option<&'n [u8]>> {
+        Some(self.expansion(krate, call)?.origins.map(|(header, _)| header))
+    }
     /// The current FileItems snapshot. Text-backed sources produce it once per file.
     #[expect(clippy::too_many_arguments, reason = "a file snapshot's identity, syntax and allocator")]
     fn file_items(&self, krate: usize, index: u32, path: PackagePath<'_>, _surface: blaze_id::ContentId, edition: Edition, blaze: Option<edition::BlazeEdition>, bump: Bump<'n>) -> Result<Option<CurrentFile<'n>>, ItemsRecordError> {
@@ -2694,13 +2699,13 @@ impl<'n> NamesSource<'n> for &'n Records<'n> {
         // The call part alone (`CallView::open`: its fixed words, no column), which the
         // expansion's record keeps: the parts the text's read brought (`Loader`'s
         // `LoadItems::expansion`), peeked as `text_marks` peeks them; a call whose text was not
-        // read here is one loader read.
+        // read here needs only its directory entry, even for a chain of nested calls.
         let kept = self.origin_parts.borrow().get().0.get(&(krate, call)).copied();
-        let parts = match kept {
-            Some(parts) => parts,
-            None => self.load.expansion(krate, call)?.origins,
+        let header = match kept {
+            Some(parts) => parts.map(|(header, _)| header),
+            None => self.load.expansion_call_part(krate, call)?,
         };
-        let Some((call_part, _)) = parts else {
+        let Some(call_part) = header else {
             self.gap("`call_text`: the loader holds no origins for the expansion", Some(call));
             return None;
         };

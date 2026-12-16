@@ -6296,6 +6296,10 @@ impl<'n> blaze_ladder::front2::source::Load<'n> for BodiesLoad<'n> {
     fn expansion(&self, krate: usize, call: ItemKey) -> Option<blaze_ladder::front2::source::LoadedExpansion<'n>> {
         self.inner.expansion(krate, call)
     }
+
+    fn expansion_call_part(&self, krate: usize, call: ItemKey) -> Option<Option<&'n [u8]>> {
+        self.inner.expansion_call_part(krate, call)
+    }
 }
 
 /// Immutable reader order. No stretch rebuilds the scope's parallel columns
@@ -6703,7 +6707,8 @@ pub(crate) struct Prepared<'s, 'f, 'r> {
     /// The store's committed snapshot, for lazy expansion texts.
     snapshot: crate::store::SharedSnapshot,
     expansion_keys: SharedSet<Key, SharedAlloc<'static>>,
-    /// Command/stage-wide bounded expansion cache shared across `Heads` and `Bodies` stretches (0 B in `BODIES_FRAME`).
+    /// Admitted payloads are shared across Heads and Bodies. Each stretch retains only
+    /// distinct compressed payloads it actually needs beyond the shared cache's limits.
     expansion_cache: blaze_own::Arc<crate::front_load::SharedExpansionCache, SharedAlloc<'static>>,
     /// Stage-wide bounded verified fn-text proof set shared across stretches.
     verified_texts: SharedVerifiedTexts,
@@ -11305,7 +11310,7 @@ struct LazyBodySeed<'k, 'ht, 'hs: 'n, 'r, 'm, 'n, 't> {
     evaluated: &'n Recorder<'n>,
     lang_crates: &'t [usize],
     frame: &'n Frame,
-    fb: blaze_own::Bump<'n>,
+    prepared: &'n blaze_scope::prepares::Prepares<'n>,
     g: blaze_own::Alloc<'static>,
     freeze_alloc: blaze_own::Alloc<'static>,
     freeze_reset: &'r blaze_ladder::front2::tables::head::FreezeReset<'r, 'm>,
@@ -11424,7 +11429,7 @@ impl<'n> HeadSeed<'n> for LazyBodySeed<'_, '_, '_, '_, '_, 'n, '_> {
         let froze_res = {
             // The freezer has its own store. Expand constants there through the asking
             // body's sources so its read log also covers includes in dependency heads.
-            let mut consts = crate::engine_head_consts::HeadConsts::new(self.tables.reading_into(self.evaluated), lazy.index, self.fb)
+            let mut consts = crate::engine_head_consts::HeadConsts::over_prepared(self.tables.reading_into(self.evaluated), lazy.index, self.prepared)
                 .with_sources(store.sources);
             let known = BodiesFlightKnown { names: self.names, heads: self.heads, flights: self.dep_flights };
             let mut freezer = SeededHeads::new(SeededHeadsOpts {
@@ -11741,6 +11746,9 @@ where
     // the stretch; shares verified fn-text proofs across stretches via `shared.verified_texts`.
     let import_cache = blaze_ladder::front2::tables::head::FrozenImportCache::with_shared_verified(g, shared.verified_texts);
     let freeze_exhausted: core::cell::Cell<Option<(usize, usize)>> = core::cell::Cell::new(None);
+    // The same preparation table serves bodies and their dependency constants. ScopedBy
+    // calls Tables::macro_at (including the definition text read) before probing this table.
+    let prepared = blaze_scope::prepares::Prepares::new_in(fb);
     let seed_owner: Option<LazyBodySeed<'_, '_, '_, '_, '_, '_, '_>> = stretch_heads.as_ref().map(|table| LazyBodySeed {
         names: opened.records,
         heads: table,
@@ -11749,7 +11757,7 @@ where
         evaluated,
         lang_crates: group.lang,
         frame,
-        fb,
+        prepared,
         g,
         freeze_alloc,
         freeze_reset,
@@ -11772,10 +11780,6 @@ where
     // `heads`, `rounds`, `impls`, `borrows`, `reads`) and rounds into `.blaze/profile.txt`.
     let gauge: &'n BodyGauge<'n> = frame.alloc(BodyGauge { clock });
     let cost: &'n Cost<'n> = frame.alloc(Cost::new(gauge));
-    // One stretch-scoped macro preparation table shared across every body in the stretch so
-    // `ProjectWorld::over_prepared` allocates 0 bytes in `frame` per body and macros are prepared
-    // once per stretch rather than leaked per body.
-    let prepared: &blaze_scope::prepares::Prepares<'_> = blaze_scope::prepares::Prepares::new_in(fb);
     // D189 record-backed `BodyScopes`: lazily initializes `RecordBodyScopes` only when a body in
     // this stretch actually has held block scopes in `BZHB`, skipping per-body re-parsing.
     let scope_failure = &*frame.alloc(core::cell::Cell::new(None));

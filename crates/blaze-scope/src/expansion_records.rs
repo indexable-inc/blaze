@@ -346,6 +346,12 @@ pub struct ExpansionRecord<'s> {
 }
 
 impl<'s> ExpansionRecord<'s> {
+    /// Whether opening this payload needs decoder storage. Raw records borrow the snapshot
+    /// directly. In either case `open_in` validates the complete header and payload.
+    pub fn needs_decode(bytes: &[u8]) -> bool {
+        bytes.len() >= RECORD_HEAD && matches!(u32_at(bytes, 12), FLAG_ZSTD | FLAG_ZSTD_COL)
+    }
+
     /// Writes the raw (uncompressed, `FLAG_RAW`) record of `text` with `column` to `out`.
     pub fn write_raw(text: &str, column: &[u8], out: &mut Vec<u8>) -> Result<(), ExpansionRecordsError> using alloc: Alloc<'_> {
         let head = head_with_flags(text, column, FLAG_RAW)?;
