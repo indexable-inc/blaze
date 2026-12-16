@@ -53,14 +53,13 @@ pub(crate) enum Owned {
 
 impl PartialEq for Owned {
     fn eq(&self, other: &Owned) -> bool {
-        match (self, other) {
-            (Owned::Null, Owned::Null) => true,
-            (Owned::Boolean(a), Owned::Boolean(b)) => a == b,
-            (Owned::Integer(a), Owned::Integer(b)) => a == b,
-            (Owned::Real(a), Owned::Real(b)) => a.to_bits() == b.to_bits(),
-            (Owned::Text(a), Owned::Text(b)) => a == b,
-            (Owned::Blob(a), Owned::Blob(b)) => a == b,
-            _ => false,
+        match self {
+            Owned::Null => matches!(other, Owned::Null),
+            Owned::Boolean(a) => matches!(other, Owned::Boolean(b) if a == b),
+            Owned::Integer(a) => matches!(other, Owned::Integer(b) if a == b),
+            Owned::Real(a) => matches!(other, Owned::Real(b) if a.to_bits() == b.to_bits()),
+            Owned::Text(a) => matches!(other, Owned::Text(b) if a == b),
+            Owned::Blob(a) => matches!(other, Owned::Blob(b) if a == b),
         }
     }
 }

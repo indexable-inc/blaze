@@ -236,13 +236,12 @@ fn query(
                 let read = |index: u32| {
                     statement.column(index).map_err(|error| format!("{text}: {error}"))
                 };
-                let row = match (read(0)?, read(1)?, read(2)?) {
-                    (ValueRef::Integer(id), ValueRef::Text(name), ValueRef::Blob(data)) => {
-                        Row { id, name: name.to_owned(), data: data.to_vec() }
-                    }
-                    other => return Err(format!("{text}: a row of {other:?}")),
+                let values = (read(0)?, read(1)?, read(2)?);
+                let (ValueRef::Integer(id), ValueRef::Text(name), ValueRef::Blob(data)) = values
+                else {
+                    return Err(format!("{text}: a row of {values:?}"));
                 };
-                rows.push(row);
+                rows.push(Row { id, name: name.to_owned(), data: data.to_vec() });
             }
         }
     }

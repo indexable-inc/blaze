@@ -281,10 +281,10 @@ impl Engine {
     pub const fn encoded_len(&self, len: usize) -> Option<usize> {
         let Some(full) = (len / 3).checked_mul(4) else { return None };
         let tail = match (len % 3, self.padding) {
-            (0, _) => 0,
+            (0, Padding::Padded | Padding::Unpadded) => 0,
             (_, Padding::Padded) => 4,
             (1, Padding::Unpadded) => 2,
-            _ => 3,
+            (_, Padding::Unpadded) => 3,
         };
         full.checked_add(tail)
     }

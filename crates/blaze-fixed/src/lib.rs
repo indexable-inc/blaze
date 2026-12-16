@@ -12,9 +12,10 @@
 #![register_tool(blaze)]
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core, blaze::std_use, blaze::implicit_allocator, blaze::process_static)]
+#![deny(unsafe_code)]
 #![blaze::trust(
     unsafe,
-    reason = "inline `MaybeUninit<T>` prefix in `FixedVec`: slots `0..len` hold initialized values dropped once; every `unsafe` block states its invariant"
+    reason = "FixedVec and IntoIter track initialized slots explicitly; Brand::of_arena_borrow requires a live arena"
 )]
 
 pub mod brand;

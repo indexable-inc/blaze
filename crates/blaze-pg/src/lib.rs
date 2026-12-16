@@ -82,6 +82,7 @@
 //! [`BackendKey`] is kept for them), `COPY`, `LISTEN`, and the simple query protocol.
 
 #![no_std]
+#![forbid(unsafe_code)]
 #![feature(allocator_ext)]
 #![feature(register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]

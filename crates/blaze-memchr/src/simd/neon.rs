@@ -15,9 +15,12 @@ use core::arch::aarch64::{
 use super::ByteMask;
 use super::swar::sum_u64_bytes;
 
-/// Zero-cost marker proving NEON ISA availability inside an `unsafe` block for both `rustc`
+/// Zero-cost marker for the caller's NEON proof inside an `unsafe` block for both `rustc`
 /// (avoiding `unused_unsafe` on `+neon` targets) and `blaze` (which requires `unsafe` for
 /// `#[target_feature(enable = "neon")]` intrinsics).
+///
+/// # Safety
+/// The target must support NEON, as required by this module's compile-time gate.
 #[inline(always)]
 const unsafe fn neon_proven() {}
 

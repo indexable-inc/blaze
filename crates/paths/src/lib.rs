@@ -8,7 +8,7 @@
 #![register_tool(blaze)]
 #![blaze::trust(
     unsafe,
-    reason = "`&Path` viewed as `&Utf8Path`, `#[repr(transparent)]` over it, so they share layout and pointer metadata; a UTF-8 path's text lent as `&str` unchecked (`utf8`)"
+    reason = "`&Path` viewed as `&Utf8Path`, `#[repr(transparent)]` over it, so they share layout and pointer metadata (`utf8`)"
 )]
 
 mod utf8;

@@ -279,14 +279,20 @@ macro_rules! widen {
 }
 
 macro_rules! narrow {
+    (@wide u128 => u128, $x:ident) => { $x };
+    (@wide i128 => i128, $x:ident) => { $x };
+    (@wide $s:ident => $w:ident, $x:ident) => { Cast::<$s, $w>::widen($x) };
+    // Every nonnegative signed integer fits in u128.
+    (@signed_fits $wide:ident => u128) => { $wide >= 0 };
+    (@signed_fits $wide:ident => $t:ident) => {
+        if $wide < 0 { $wide >= <$t>::MIN as i128 } else { $wide as u128 <= <$t>::MAX as u128 }
+    };
     ($s:ident unsigned => $t:ident) => {
-        // `x as u128` of a `u128` source is the value itself: the table's one body for all.
-        #[allow(clippy::unnecessary_cast)]
         impl Cast<$s, $t> {
             /// Range-checked conversion returning `Err(wide)` without constructing [`Narrowed`].
             #[inline(always)]
             const fn try_cast(x: $s) -> Result<$t, u128> {
-                let wide = x as u128;
+                let wide = narrow!(@wide $s => u128, x);
                 if wide <= <$t>::MAX as u128 { Ok(x as $t) } else { Err(wide) }
             }
 
@@ -311,14 +317,12 @@ macro_rules! narrow {
         narrow! { @common $s => $t }
     };
     ($s:ident signed => $t:ident) => {
-        // `x as i128` of an `i128` source is the value itself: the table's one body for all.
-        #[allow(clippy::unnecessary_cast)]
         impl Cast<$s, $t> {
             /// Range-checked conversion returning `Err(wide)` without constructing [`Narrowed`].
             #[inline(always)]
             const fn try_cast(x: $s) -> Result<$t, i128> {
-                let wide = x as i128;
-                let fits = if wide < 0 { wide >= <$t>::MIN as i128 } else { wide as u128 <= <$t>::MAX as u128 };
+                let wide = narrow!(@wide $s => i128, x);
+                let fits = narrow!(@signed_fits wide => $t);
                 if fits { Ok(x as $t) } else { Err(wide) }
             }
 

@@ -8,8 +8,9 @@
 //! allocation, or one range of the image, from the disk to the parse.
 //!
 //! The crate's one unsafe module (docs/plan/design/unsafe.md). The unsafe lines are the
-//! owner's bytes lent as a `&'static [u8]` held beside the owner, [`Bytes::held`]'s contract
-//! for an owner this crate cannot name, the `&[u8]` to `&str` view of checked bytes, and
+//! owner's immutable slice pointer borrowed through [`Bytes`], [`Bytes::held`]'s contract
+//! for an owner this crate cannot name, initialization of a zeroed allocation,
+//! the `&[u8]` to `&str` view of checked bytes, and
 //! [`Text::shared`]'s cast of a heap `Arc<[u8]>` to `Arc<str>`. The safe versions check UTF-8
 //! on every read, or copy every file restored from the image.
 //!
@@ -19,14 +20,12 @@
 
 #![cfg_attr(not(test), no_std)]
 #![feature(allocator_ext)]
-// `#[expect(blaze::..)]` names blaze's own lints; inert under rustc.
 #![feature(register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 #![blaze::trust(
     unsafe,
-    reason = "bytes held without a copy: an owner's bytes lent as `&'static [u8]` beside the owner that keeps them (`Bytes::held`), checked UTF-8 viewed as `&str`, and a heap `Arc<[u8]>` of checked UTF-8 cast to `Arc<str>`"
+    reason = "immutable slice pointers pinned by their owners, zeroed byte initialization, and checked UTF-8 views as str and Arc<str>"
 )]
-
 
 extern crate alloc;
 use alloc::string::String;
@@ -49,25 +48,23 @@ static ALLOC: blaze_alloc_count::Counting = blaze_alloc_count::Counting;
 pub struct Bytes {
     /// Borrowed from `owner`, which keeps them at one address, unwritten, for as long as it
     /// is held: an `Arc`'s allocation, what [`Bytes::held`] was given, or nothing (`'static`).
-    bytes: &'static [u8],
+    bytes: *const [u8],
     owner: Owner,
 }
+
+// SAFETY: every owner is Send + Sync. Moving a count leaves its allocation in place,
+// and held ranges must remain readable on any thread until the last count drops.
+unsafe impl Send for Bytes where Owner: Send {}
+// SAFETY: all views are immutable and tied to a borrow of the owning Bytes.
+unsafe impl Sync for Bytes where Owner: Sync {}
 
 #[derive(Clone)]
 enum Owner {
     Heap(Arc<[u8]>),
     /// Bytes kept past any request in their tag's blocks, the count beside them.
-    Kept(
-        #[allow(dead_code)]
-        #[expect(blaze::unwired, reason = "wired: held only for its drop, which gives the blocks back")]
-        Arc<[u8], Kept>,
-    ),
+    Kept { _owner: Arc<[u8], Kept> },
     // dyn: the owner of an image's range, named by the crate that maps it; only ever dropped
-    Held(
-        #[allow(dead_code)]
-        #[expect(blaze::unwired, reason = "wired: held only for its drop, which lets the range go")]
-        Arc<dyn Send + Sync>,
-    ),
+    Held { _owner: Arc<dyn Send + Sync> },
     Static,
 }
 
@@ -77,15 +74,14 @@ impl Bytes {
     ///
     /// # Safety
     ///
-    /// `bytes` must stay valid, at one address and unwritten, for as long as `owner` lives, as
-    /// the bytes of a read-only mapping of a file that is only ever replaced by renaming
-    /// another over it do while the mapping is held.
+    /// `bytes` must be non-null even if empty and valid as a shared slice of initialized
+    /// bytes (one allocation, length at most `isize::MAX`). The pointer must retain read
+    /// access on every thread at the same address, without writes, while the returned
+    /// value or any clone lives. A read-only mapping held by `owner` requires that the mapped
+    /// file cannot be modified or truncated in place.
     // dyn: as `Owner::Held`; one call per file read from the image
     pub unsafe fn held(bytes: *const [u8], owner: Arc<dyn Send + Sync>) -> Bytes {
-        // SAFETY: the caller keeps `bytes` valid and unwritten for as long as `owner` lives,
-        // and this value holds `owner` for as long as it lends them.
-        let bytes = unsafe { &*bytes };
-        Bytes { bytes, owner: Owner::Held(owner) }
+        Bytes { bytes, owner: Owner::Held { _owner: owner } }
     }
 
     /// `len` bytes that `write` fills (they start zero), in one [`Kept`] block of `tag` with
@@ -97,18 +93,11 @@ impl Bytes {
         len: usize,
         write: impl FnOnce(&mut [u8]) -> Result<(), E>,
     ) -> Result<Bytes, E> {
-        let mut made = Arc::<[u8], Kept>::new_zeroed_slice_in(len, Kept(tag));
-        let place = Arc::get_mut(&mut made).expect("a new `Arc` is its only count");
-        // SAFETY: the slice was made zeroed, and zero is a `u8`; no other count can read it
-        // while it is lent here (`get_mut`).
-        write(unsafe { &mut *(place as *mut [core::mem::MaybeUninit<u8>] as *mut [u8]) })?;
-        // SAFETY: as above, every byte is initialized: zeroed, then written by `write`.
-        let shared = unsafe { made.assume_init() };
-        let bytes: *const [u8] = &*shared;
-        // SAFETY: an `Arc`'s allocation never moves and is not written while it is shared (it is
-        // never lent mutably again); this value holds a count of it for as long as it lends it.
-        let bytes = unsafe { &*bytes };
-        Ok(Bytes { bytes, owner: Owner::Kept(shared) })
+        let made = Arc::<[u8], Kept>::new_zeroed_slice_in(len, Kept(tag));
+        // SAFETY: every element is already initialized to zero, a valid u8.
+        let mut shared = unsafe { made.assume_init() };
+        write(Arc::get_mut(&mut shared).expect("a new `Arc` is its only count"))?;
+        Ok(Bytes { bytes: Arc::as_ptr(&shared), owner: Owner::Kept { _owner: shared } })
     }
 
     /// A copy of `bytes` kept in `tag`'s blocks ([`Bytes::kept`]).
@@ -131,23 +120,19 @@ impl Bytes {
     pub fn shared(&self) -> Option<&Arc<[u8]>> {
         match &self.owner {
             Owner::Heap(shared) => Some(shared),
-            Owner::Kept(_) | Owner::Held(_) | Owner::Static => None,
+            Owner::Kept { .. } | Owner::Held { .. } | Owner::Static => None,
         }
     }
 
     /// Whether the two are the same bytes in memory (not only equal ones).
     pub fn ptr_eq(&self, other: &Bytes) -> bool {
-        self.bytes.as_ptr() == other.bytes.as_ptr() && self.bytes.len() == other.bytes.len()
+        core::ptr::eq(self.bytes, other.bytes)
     }
 }
 
 impl From<Arc<[u8]>> for Bytes {
     fn from(shared: Arc<[u8]>) -> Bytes {
-        let bytes: *const [u8] = &*shared;
-        // SAFETY: an `Arc`'s allocation never moves and is not written while it is shared;
-        // this value holds a count of it for as long as it lends the bytes.
-        let bytes = unsafe { &*bytes };
-        Bytes { bytes, owner: Owner::Heap(shared) }
+        Bytes { bytes: Arc::as_ptr(&shared), owner: Owner::Heap(shared) }
     }
 }
 
@@ -162,25 +147,28 @@ impl Deref for Bytes {
 
     #[inline]
     fn deref(&self) -> &[u8] {
-        self.bytes
+        // SAFETY: the pointer came from a static slice, an Arc retained by owner
+        // after all writes, or the caller of held under its shared-slice contract.
+        // Cloning retains that owner, and this borrow cannot outlive self.
+        unsafe { &*self.bytes }
     }
 }
 
 impl AsRef<[u8]> for Bytes {
     fn as_ref(&self) -> &[u8] {
-        self.bytes
+        self
     }
 }
 
 impl Borrow<[u8]> for Bytes {
     fn borrow(&self) -> &[u8] {
-        self.bytes
+        self
     }
 }
 
 impl PartialEq for Bytes {
     fn eq(&self, other: &Bytes) -> bool {
-        self.bytes == other.bytes
+        **self == **other
     }
 }
 
@@ -188,7 +176,7 @@ impl Eq for Bytes {}
 
 impl hash::Hash for Bytes {
     fn hash<H: hash::Hasher>(&self, state: &mut H) {
-        self.bytes.hash(state);
+        (**self).hash(state);
     }
 }
 
@@ -196,11 +184,11 @@ impl fmt::Debug for Bytes {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let kind = match self.owner {
             Owner::Heap(_) => "heap",
-            Owner::Kept(_) => "kept",
-            Owner::Held(_) => "held",
+            Owner::Kept { .. } => "kept",
+            Owner::Held { .. } => "held",
             Owner::Static => "static",
         };
-        write!(f, "Bytes({} bytes, {kind})", self.bytes.len())
+        write!(f, "Bytes({} bytes, {kind})", self.len())
     }
 }
 
@@ -295,8 +283,8 @@ impl Deref for Text {
 
     #[inline]
     fn deref(&self) -> &str {
-        // SAFETY: a `Text`'s bytes are UTF-8: checked by `text_of` or made from a `str`, the
-        // only ways to make one. `Bytes` lends the same immutable bytes on every deref, kept
+        // SAFETY: a `Text`'s bytes are UTF-8: checked by `text_of`, made from a `str`, or
+        // empty by default. `Bytes` lends the same immutable bytes on every deref, kept
         // alive by the count `self` holds.
         unsafe { core::str::from_utf8_unchecked(&self.bytes) }
     }

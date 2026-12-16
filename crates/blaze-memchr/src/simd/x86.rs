@@ -5,9 +5,13 @@
     reason = "x86 unaligned loads read complete byte arrays and SSE2/AVX2 intrinsics carry ISA proofs"
 )]
 
-/// Zero-cost marker proving x86 ISA availability inside an `unsafe` block for both `rustc`
+/// Zero-cost marker for the caller's ISA proof inside an `unsafe` block for both `rustc`
 /// (avoiding `unused_unsafe` on targets where register intrinsics are safe) and `blaze`
 /// (which requires `unsafe` for `#[target_feature]` intrinsics).
+///
+/// # Safety
+/// The enclosing operation requires either the SSE2 module's compile-time
+/// guarantee or an AVX2 proof for the current execution environment.
 #[inline(always)]
 const unsafe fn isa_proven() {}
 
@@ -22,6 +26,9 @@ impl Avx2 {
     ///
     /// AVX2 must be usable, including operating-system support for the extended
     /// register state, wherever the token or chunks created with it are used.
+    /// Both are freely copyable and transferable across threads. A check on
+    /// one core suffices only if the guarantee holds after thread migration
+    /// and on every thread that can receive a copy.
     #[inline]
     pub const unsafe fn new_unchecked() -> Self {
         Self(())
