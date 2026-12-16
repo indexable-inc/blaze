@@ -2564,7 +2564,7 @@ struct BuildState<'a, 'c, P: FrontEnd> {
     image: Option<StaticImage<Global>>,
     tls_vars: Option<TlsVars>,
     tls_rows: u32,
-    foreign_static_fns: Covariant<'static, CapVec<(InstanceKey, Covariant<'static, CapString>)>>,
+    foreign_static_fns: Covariant<'static, Map<InstanceKey, Covariant<'static, CapString>>>,
     static_vtables: GlobalSlots<(VtableKey, u32)>,
     bodies: Vec<Body, Global>,
     args: Vec<PTy, Global>,
@@ -2780,11 +2780,10 @@ impl<'a, 'c, P: FrontEnd> BuildState<'a, 'c, P> {
                     let tabled = make_one::static_fn_tabled(program, instance, self.ground.view());
                     let Some(c) = program.fn_index(tabled) else { continue };
                     if program.function(c).kind == FnKind::Foreign {
-                        if let Err(at) = self.foreign_static_fns.binary_search_by_key(&key, |f| f.0) {
-                            let name = with alloc = self.alloc { CapString::from_str(program.function(c).symbol) };
-                            let name = Covariant::new(name, self.alloc);
-                            with alloc = self.alloc { self.foreign_static_fns.insert_shift(at, (key, name)) };
-                        }
+                        // Only the first occurrence misses `canonical`.
+                        let name = with alloc = self.alloc { CapString::from_str(program.function(c).symbol) };
+                        let name = Covariant::new(name, self.alloc);
+                        with alloc = self.alloc { self.foreign_static_fns.insert(key, name) };
                         with alloc = self.alloc { canonical.0.insert(key, key) };
                         key
                     } else {
@@ -3866,7 +3865,7 @@ impl<'a, 'c, P: FrontEnd> BuildState<'a, 'c, P> {
         // not reach it), before the getter's slot.
         let static_fns = match (self.image.as_ref(), self.survey.stubs.as_mut()) {
             (Some(image), Some(stubs)) => static_fn_slots(image, &self.reached.by_key, &self.foreign_static_fns, stubs, &mut self.bodies)?,
-            _ => global_slots(),
+            (None, None) | (None, Some(_)) | (Some(_), None) => global_slots(),
         };
         let (getter, ender) = self.emit_tls_helpers(main)?;
         let main_name = self.program.function(main).named();
@@ -3966,7 +3965,7 @@ fn build_from<P: FrontEnd>(
             image,
             tls_vars,
             tls_rows,
-            foreign_static_fns: Covariant::new(CapVec::new(), alloc),
+            foreign_static_fns: Covariant::new(Map::new(), alloc),
             static_vtables: global_slots(),
             bodies: Vec::with_capacity_in(fn_count, g),
             args: Vec::new_in(g),
@@ -4170,23 +4169,29 @@ fn build_from<P: FrontEnd>(
 fn static_fn_slots(
     image: &StaticImage<Global>,
     by_key: &Map<InstanceKey, u32>,
-    foreign_fns: &[(InstanceKey, Covariant<'_, CapString>)],
+    foreign_fns: &Map<InstanceKey, Covariant<'_, CapString>>,
     stubs: &mut Stubs,
     bodies: &mut Vec<Body, Global>,
 ) -> Result<GlobalSlots<(InstanceKey, place::StaticFnPlace)>, RunError> {
     let mut out: GlobalSlots<(InstanceKey, place::StaticFnPlace)> = global_slots();
+    let alloc = Alloc::global();
+    let mut seen = guard(Set::new(), alloc);
     for r in image.relocs.iter() {
         let ImageTarget::Fn(key) = r.target else { continue };
-        let Err(at) = out.binary_search_by_key(&key, |f| f.0) else { continue };
-        let dest = if let Some((_, sym)) = foreign_fns.binary_search_by_key(&key, |f| f.0).ok().and_then(|fi| foreign_fns.get(fi)) {
+        if !(with alloc = alloc { seen.0.insert(key) }) {
+            continue;
+        }
+        let dest = if let Some(sym) = foreign_fns.get(&key) {
             place::StaticFnPlace::Symbol(sym.as_str().into())
         } else {
             let slot = match by_key.get(&key) {
                 Some(&slot) => slot,
                 None => {
                     let slot = bodies.len();
-                    // The static whose bytes hold the word: the last whose first byte is at or before it.
-                    let static_ = image.statics.iter().filter(|s| s.1 <= r.at).max_by_key(|s| s.1).map(|s| s.0);
+                    // StaticImage::new lays roots out in key order, so offsets are
+                    // nondecreasing. Take the last equal offset past any empty roots.
+                    let end = image.statics.partition_point(|s| s.1 <= r.at);
+                    let static_ = image.statics[..end].last().map(|s| s.0);
                     stubs.slot = slot;
                     stubs.keep(RunError::StaticFn { static_, key });
                     bodies.push(stubs.body(slot).ok_or(RunError::TooManyInstances)?);
@@ -4195,9 +4200,42 @@ fn static_fn_slots(
             };
             place::StaticFnPlace::Slot(slot)
         };
-        with alloc = Alloc::global() { out.insert_shift(at, (key, dest)) };
+        with alloc = alloc { out.push((key, dest)) };
     }
+    // Assign stub slots in relocation order before sorting the lookup table.
+    out.sort_unstable_by_key(|f| f.0);
     Ok(out)
+}
+
+#[cfg(test)]
+#[test]
+fn static_fn_slots_sort_unique_keys_after_assigning_stubs_in_relocation_order() {
+    use blaze_build::data::ImageReloc;
+    use crate::place::StaticFnPlace::{Slot, Symbol};
+
+    let key = |n: u8| InstanceKey(ContentId([n; 32]));
+    let word = |at, n| ImageReloc { at, target: ImageTarget::Fn(key(n)), addend: 0 };
+    let image = StaticImage {
+        bytes: [0u8; 40].to_vec_in(Global),
+        align: 3,
+        relocs: [word(0, 3), word(8, 2), word(16, 1), word(24, 3), word(32, 2)].to_vec_in(Global),
+        statics: [(ItemKey(1), 0), (ItemKey(2), 16), (ItemKey(3), 16)].to_vec_in(Global),
+    };
+    let alloc = Alloc::global();
+    let reached = guard(Map::new(), alloc);
+    let mut foreign = guard(Map::new(), alloc);
+    let name = with alloc = alloc { CapString::from_str("external") };
+    let name = Covariant::new(name, alloc);
+    with alloc = alloc { foreign.0.insert(key(2), name) };
+    let mut stubs = Stubs { refused: Vec::new_in(Global), slot: 0, last: None };
+    let mut bodies = Vec::new_in(Global);
+    let slots = static_fn_slots(&image, &reached.0, &foreign.0, &mut stubs, &mut bodies).unwrap();
+    assert_eq!(slots.as_slice(), &[(key(1), Slot(1)), (key(2), Symbol("external".into())), (key(3), Slot(0))]);
+    assert_eq!(bodies.len(), 2);
+    assert!(matches!(stubs.refused.as_slice(), [
+        RunError::StaticFn { static_: Some(ItemKey(1)), key: first },
+        RunError::StaticFn { static_: Some(ItemKey(3)), key: second },
+    ] if *first == key(3) && *second == key(1)));
 }
 
 #[cfg(test)]

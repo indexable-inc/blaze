@@ -128,7 +128,7 @@ fn row<'n>(
     };
     let intrinsic = match (symbols.intrinsic, &body) {
         // The rule of front2/intrinsic_rule.rs. A fn this walk lowered a body for is built from
-        // it (the `_` arm: an intrinsic with a fallback body); one it holds no body for is the
+        // it (including an intrinsic with a fallback body); one it holds no body for is the
         // table's, and else refused by the reason its declaration gives.
         (true, None) => {
             use crate::front2::intrinsic_rule::{Built, built, declared_at};
@@ -148,13 +148,8 @@ fn row<'n>(
                 }
             }
         }
-        _ => None,
+        (false, None) | (false, Some(_)) | (true, Some(_)) => None,
     };
-    let intrinsic = intrinsic.or_else(|| {
-        (kind == FnKind::Foreign)
-            .then(|| lazy::seam_rules::libm_float_intrinsic(own.abi, &symbol, head, store.tys.view()))
-            .flatten()
-    });
     // `#[rustc_nounwind]` makes any fn nounwind (core/src/panicking.rs:88-92).
     let build = head_abi::BuildAbi { nounwind: own.nounwind || symbols.nounwind, ..own };
     Ok(finish(body, checked, kind, build, symbols.track_caller, symbol, lits, intrinsic))

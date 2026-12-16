@@ -386,11 +386,10 @@ pub(crate) mod session {
                 scratch: Alloc<'a>,
             ) -> (Items<'a>, Items<'a>) {
                 with alloc = scratch {
-                    let mut statics = guard(CapMap::with_capacity(names.statics.len()), alloc);
-                    for &item in names.statics {
-                        if !names.c_statics.iter().any(|cs| cs.item == item) {
-                            statics.0.entry(static_symbol(item)).or_insert(item);
-                        }
+                    let own = crate::code_records::local_statics(names.statics, names.c_statics, scratch);
+                    let mut statics = guard(CapMap::with_capacity(own.0.len()), alloc);
+                    for &item in own.0.iter() {
+                        statics.0.entry(static_symbol(item)).or_insert(item);
                     }
                     let mut tls = guard(CapMap::with_capacity(names.tls.len()), alloc);
                     for &item in names.tls {
@@ -445,7 +444,7 @@ pub(crate) mod session {
                     EmitProfile::MidOpt => Optimizer { call_mode: CallMode::DirectBl, ..Optimizer::mid_opt() },
                     EmitProfile::Fast => Optimizer { call_mode: CallMode::DirectBl, ..Optimizer::fast() },
                 };
-                let routed = Routed { names: declarations.names, routines: *routines.places() };
+                let routed = Routed { names: declarations.names, routines: *routines.places() }.indexed(scratch);
                 let mut emitted = tier.emit(verified, &routed, abi.machine, scratch)
                     .map_err(tier_err_to_code_record)?;
                 let called = Self::x64_called(routines, emitted.targets.as_slice(), &mut declarations, scratch)?;

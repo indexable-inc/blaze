@@ -11,7 +11,7 @@ use blaze_id::{ContentId, CrateItemKey};
 use blaze_mem::{Frame, Tag};
 use blaze_own::{Alloc, Erased, cap::Vec};
 use crate::guarded::Covariant;
-use blaze_surface::{Edition, ItemKind, Range};
+use blaze_surface::{Edition, Range};
 use blaze_typeck::ItemKey;
 
 #[derive(Clone, Copy)]
@@ -265,20 +265,12 @@ pub(super) fn in_source<'n, S: PositionSource<'n>>(
     position_at(names, place, start.checked_add(site).ok_or(PositionGap::PastText)?, alloc)
 }
 
-/// The item or member whose body's blocks the text `fragment` (outlined as `outline`) is the
-/// module text of: the one key the scope solver gives that text, `(body, "blocks", "", 0)`
-/// (blaze-scope resolve.rs `make_blocks`), found among the crate's bodies that hold items.
-/// `Ok(None)`: the text is a macro call's expansion. A real macro can also declare a module
-/// with the block modules' spelling, so the spelling only rules a text out; the fragment key
-/// rules it in. Two bodies under one key: refused (`NoItem`).
+/// Only for fragments without a usable call origin. Prove ownership by the exact
+/// key assigned by `blaze_scope::resolve::prepare_block`. Missing origins alone
+/// prove nothing, and even a user-written module can have the renderer's name.
 fn block_body_of<'n, S: PositionSource<'n>>(
-    names: S, krate: usize, outline: &blaze_zir::file_items::Outline<'_>, text: &str, fragment: LibKey,
-) -> Result<Option<LibKey>, PositionGap> {
-    let is_block = outline.children(None).any(|(_, item)| item.kind() == ItemKind::Module
-        && item.name.is_some_and(|r| blaze_scope::blocks::is_block_module(item.text(text, r))));
-    if !is_block {
-        return Ok(None);
-    }
+    names: S, krate: usize, fragment: LibKey,
+) -> Result<LibKey, PositionGap> {
     let crate_key = names.crate_key(krate).ok_or(PositionGap::NoItem)?;
     let mut parent = None;
     names.enclosing_keys(krate, |lib| {
@@ -289,29 +281,27 @@ fn block_body_of<'n, S: PositionSource<'n>>(
         }
         Ok(())
     })?;
-    Ok(parent)
+    parent.ok_or(PositionGap::NoFile)
 }
 
 /// A macro call written in a block of a body, placed in that body's own text. The names
-/// library writes a body's blocks as module text, a text of its own that is no macro's
-/// expansion and keeps no call origins (resolve.rs `make_blocks`), so a call written there
+/// library writes a source body's blocks as module text without a call origin
+/// (resolve.rs `prepare_block`), so a call written there
 /// (tempo's `#[derive(serde::Serialize)] struct BlockRef` in `fn serialize`; rand's
 /// `const _: () = unsafe { impl_fill!(..) };`) has its site in the text the block's
 /// rendering copied it from. `text` is the fragment `fragment`'s text and `at` gives a byte of
 /// it (the call's site, `invoked_at`, read only for a body's blocks); the answer is the byte of
 /// the body's text it was copied from, the body's text rendered again today (`module_text`,
-/// the one renderer). `Ok(None)`: `fragment` is a macro call's expansion, not a body's blocks.
+/// the one renderer). A missing origin with no matching body remains `NoFile`.
 /// Refused (`NoItem`): today's rendering is not the text the call was counted in, or the byte
 /// is in no copied slice.
 pub(super) fn block_call_site<'n, S: PositionSource<'n>>(
     names: S, krate: usize, fragment: LibKey, text: &str, at: impl FnOnce() -> Result<u32, PositionGap>, alloc: Alloc<'_>,
-) -> Result<Option<(Anchor<'n>, u32)>, PositionGap> {
-    let edition = names.edition_of(krate).ok_or(PositionGap::NoFile)?;
-    let outline = blaze_zir::file_items::outline(text, edition, alloc);
-    let Some(lib) = block_body_of(names, krate, &outline, text, fragment)? else { return Ok(None) };
+) -> Result<(Anchor<'n>, u32), PositionGap> {
+    let lib = block_body_of(names, krate, fragment)?;
     let body = Anchor::from_lib(names, lib).ok_or(PositionGap::NoItem)?;
     let written = body.text(names).ok_or(PositionGap::NoItem)?;
-    Ok(Some((body, copied_from(written, text, at()?, alloc)?)))
+    Ok((body, copied_from(written, text, at()?, alloc)?))
 }
 
 /// The byte of `body` that byte `at` of its blocks' module text `rendered` was copied from:
@@ -343,18 +333,18 @@ fn copied_from(body: &str, rendered: &str, at: u32, alloc: Alloc<'_>) -> Result<
 /// copy range. Whitespace inside the enclosing body can change either offset.
 pub(super) fn copied_declaration<'n, S: PositionSource<'n>>(
     names: S, krate: usize, anchor: Anchor<'n>, call: LibKey, alloc: Alloc<'_>,
-) -> Result<Option<(Anchor<'n>, ContentId)>, PositionGap> {
+) -> Result<(Anchor<'n>, ContentId), PositionGap> {
     let original = names.expansion_text(krate, call).ok_or(PositionGap::NoFile)?;
     let edition = names.edition_of(krate).ok_or(PositionGap::NoFile)?;
+    let lib = block_body_of(names, krate, call)?;
     let outline = blaze_zir::file_items::outline(original, edition, alloc);
-    let Some(lib) = block_body_of(names, krate, &outline, original, call)? else { return Ok(None) };
     let parent = Anchor::from_lib(names, lib).ok_or(PositionGap::NoItem)?;
     let index = match anchor {
         Anchor::Item(lib) => names.place_of(lib).ok_or(PositionGap::NoItem)?.item,
         Anchor::Member { row, .. } => row.item,
     };
     let entry = outline.items().get(index.0 as usize).ok_or(PositionGap::NoItem)?;
-    Ok(Some((parent, blaze_zir::item_chain(&outline, entry, original))))
+    Ok((parent, blaze_zir::item_chain(&outline, entry, original)))
 }
 
 /// The original source range of the declaration with this outline chain in the
@@ -392,7 +382,7 @@ pub(super) fn written_range(body: &str, chain: ContentId, edition: Edition, allo
         // Rust places a function-like call at the call's own path (past outer attributes), so
         // return the call copy's written range in `body`.
         if let Some(next) = copies.as_slice().get(idx + 1).copied()
-            && rendered.get(end as usize..next.to as usize) == Some("\n")
+            .filter(|next| rendered.get(end as usize..next.to as usize) == Some("\n"))
         {
             let next_end = next.to.checked_add(next.len).ok_or(PositionGap::PastText)?;
             let tail_ok = range.end <= next_end || rendered.get(next_end as usize..range.end as usize) == Some(";");
@@ -409,10 +399,12 @@ pub(super) fn written_range(body: &str, chain: ContentId, edition: Edition, allo
         // the renderer's, no byte of the body: the call's written range ends with its copy.
         // Before (tempo t1855d), the item's range was never inside one copy, and every
         // expression call in a block had no place (`NoItem`).
-        let last = match rendered.get(end as usize..range.end as usize) {
-            _ if range.end <= end => range.end,
-            Some(";") => end,
-            _ => return Err(PositionGap::NoItem),
+        let last = if range.end <= end {
+            range.end
+        } else if rendered.get(end as usize..range.end as usize) == Some(";") {
+            end
+        } else {
+            return Err(PositionGap::NoItem);
         };
         let start = copy.from.checked_add(range.start - copy.to).ok_or(PositionGap::PastText)?;
         let end = start.checked_add(last - range.start).ok_or(PositionGap::PastText)?;
@@ -423,8 +415,30 @@ pub(super) fn written_range(body: &str, chain: ContentId, edition: Edition, allo
 
 #[cfg(test)]
 mod tests {
-    use super::{first_token, written_range};
+    use super::{NamesSource, PositionGap, block_body_of, first_token, written_range};
     use blaze_surface::{Edition, ItemKind};
+
+    #[test]
+    fn only_the_enclosing_body_fragment_key_proves_a_block() {
+        let (names, _, _) = crate::front2::tables::head_tests::world_of(
+            "#![no_std]\npub fn outer() { mod __blaze_block_0 {} }",
+        );
+        let krate = names.crate_key(0).expect("app key");
+        let mut body = None;
+        names.enclosing_keys(0, |key| {
+            if names.name_of(key) == Some("outer") {
+                body = Some(key);
+            }
+            Ok(())
+        }).expect("enclosing bodies");
+        let body = body.expect("outer holds an item");
+        let fragment = blaze_scope::task::key_of(krate, body, "blocks", "", 0);
+        let block = blaze_scope::task::key_of(krate, fragment, "mod", "__blaze_block_0", 0);
+        let named = blaze_scope::task::key_of(krate, block, "mod", "__blaze_block_0", 0);
+        assert_eq!(block_body_of(names, 0, fragment), Ok(body));
+        assert_eq!(block_body_of(names, 0, block), Err(PositionGap::NoFile));
+        assert_eq!(block_body_of(names, 0, named), Err(PositionGap::NoFile));
+    }
 
     /// An expression-position macro call whose enclosing `let` carries an outer attribute
     /// (`reth_node_builder`'s `#[expect(clippy::needless_continue)] let events = stream_select!(..);`):

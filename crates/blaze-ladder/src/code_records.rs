@@ -57,6 +57,7 @@ use blaze_build::tls;
 use blaze_code::record::{Space, Symbol, Target, TrapSource};
 use blaze_emit::opt::direct_isel::{DirectIselError, DirectIselOpts, DirectIselOut};
 use blaze_emit::{AddressWord, CallMode, EmitError, EmitProfile, Isa, Os, RecordEmitError, no_address_word};
+use blaze_hash::cap::Map as CapMap;
 use blaze_ids::producer::{CodeBuilder, ProducerId};
 use blaze_ids::{ContentId, Hasher};
 use blaze_lir::{Op, Verified};
@@ -77,7 +78,7 @@ use crate::front2::poly_canon::{OptTier, PolyShapeKey};
 use crate::front2::program::lazy::SharedBytes;
 use parser::{Edition, LexedStr};
 
-use crate::guarded::{Covariant, dedup_sorted, guard, unique_prefix_by};
+use crate::guarded::{Covariant, Guarded, dedup_sorted, guard, unique_prefix_by};
 use crate::symbols::{SymbolError, fn_symbol_of_name, static_symbol, tls_desc_symbol, tls_getter_symbol, tls_symbol, vtable_trees};
 
 #[path = "code_reads.rs"]
@@ -471,15 +472,15 @@ pub struct InstanceNames<'n> {
     pub tls: &'n [ItemKey],
 }
 
-impl Names for InstanceNames<'_> {
-    fn name(&self, of: Outside) -> Option<Named<'_>> {
+impl<'n> InstanceNames<'n> {
+    fn name_with(&self, of: Outside, foreign: impl FnOnce(ItemKey) -> Option<ForeignStatic<'n>>) -> Option<Named<'n>> {
         let at = |place: u32| place as usize;
         match of {
             Outside::Func(place) => self.funcs.get(at(place)).map(|callee| match *callee {
                 Callee::Symbol(symbol) => Named::Symbol(symbol),
                 Callee::C(name) => Named::C(name),
             }),
-            Outside::Static(place) => self.statics.get(at(place)).map(|&s| match self.c_statics.iter().find(|cs| cs.item == s) {
+            Outside::Static(place) => self.statics.get(at(place)).map(|&s| match foreign(s) {
                 Some(cs) if cs.weak => Named::WeakC(cs.name),
                 Some(cs) => Named::C(cs.name),
                 None => Named::Symbol(static_symbol(s)),
@@ -489,6 +490,12 @@ impl Names for InstanceNames<'_> {
             Outside::TlsDesc => Some(Named::Symbol(tls_desc_symbol())),
             Outside::TlsGetter => Some(Named::Symbol(tls_getter_symbol())),
         }
+    }
+}
+
+impl Names for InstanceNames<'_> {
+    fn name(&self, of: Outside) -> Option<Named<'_>> {
+        self.name_with(of, |key| self.c_statics.iter().find(|cs| cs.item == key).copied())
     }
 
     /// None: an instance's routines are bound after its own references (front2/builtins_shim.rs
@@ -516,6 +523,37 @@ impl Names for Routed<'_> {
 
     fn routines(&self) -> blaze_tier::RoutinePlaces {
         self.routines
+    }
+}
+
+/// Machine emission may resolve every static repeatedly. Keep the first row for
+/// each item in scratch, leaving the caller's ordered tables untouched.
+pub(crate) struct IndexedNames<'a, 'n> {
+    routed: Routed<'n>,
+    foreign: Guarded<'a, CapMap<ItemKey, usize>>,
+}
+
+impl<'n> Routed<'n> {
+    pub(crate) fn indexed<'a>(self, scratch: Alloc<'a>) -> IndexedNames<'a, 'n> {
+        let foreign = with alloc = scratch {
+            let mut index = guard(CapMap::with_capacity(self.names.c_statics.len()), alloc);
+            for (at, row) in self.names.c_statics.iter().enumerate() {
+                index.0.entry(row.item).or_insert(at);
+            }
+            index
+        };
+        IndexedNames { routed: self, foreign }
+    }
+}
+
+impl Names for IndexedNames<'_, '_> {
+    fn name(&self, of: Outside) -> Option<Named<'_>> {
+        let names = self.routed.names;
+        names.name_with(of, |key| self.foreign.0.get(&key).map(|&at| names.c_statics[at]))
+    }
+
+    fn routines(&self) -> blaze_tier::RoutinePlaces {
+        self.routed.routines
     }
 }
 
@@ -634,60 +672,72 @@ pub fn make_entry_reading<'a, 'd>(
 /// Target declarer for sealing `bzcode10` code records emitted by `make_entry_with_vtables`
 /// and `emit_code_record_for_machine_with_abi`.
 struct EntryDeclares<'a, 'd> {
-    declared: &'a [Declared<'d>],
-    names: &'a InstanceNames<'a>,
+    funcs: Guarded<'a, CapMap<Symbol, Declare<'d>>>,
+    statics: Guarded<'a, CapMap<Symbol, ItemKey>>,
+    vtables: Guarded<'a, CapMap<Symbol, ()>>,
+    tls: Guarded<'a, CapMap<Symbol, ItemKey>>,
     tls_getter: Symbol,
     tls_desc: Symbol,
+}
+
+impl<'a, 'd> EntryDeclares<'a, 'd> {
+    fn new(declared: &[Declared<'d>], names: &InstanceNames<'_>, scratch: Alloc<'a>) -> Self {
+        with alloc = scratch {
+            let mut index = Self {
+                funcs: guard(CapMap::with_capacity(declared.len() + names.funcs.len()), alloc),
+                statics: guard(CapMap::with_capacity(names.statics.len()), alloc),
+                vtables: guard(CapMap::with_capacity(names.vtables.len()), alloc),
+                tls: guard(CapMap::with_capacity(names.tls.len()), alloc),
+                tls_getter: tls_getter_symbol(),
+                tls_desc: tls_desc_symbol(),
+            };
+            // The first nonempty declaration wins over any entry-local callee.
+            for d in declared {
+                if !d.name.is_empty() {
+                    index.funcs.0.entry(fn_symbol_of_name(d.name)).or_insert(Declare {
+                        kind: DeclaredKind::Instance, item: d.tabled.0, name: d.name,
+                    });
+                }
+            }
+            for &callee in names.funcs {
+                if let Callee::Symbol(symbol) = callee {
+                    index.funcs.0.entry(symbol).or_insert(Declare {
+                        kind: DeclaredKind::Instance, item: 0, name: b"synthetic:fn",
+                    });
+                }
+            }
+            for &item in names.statics {
+                index.statics.0.entry(static_symbol(item)).or_insert(item);
+            }
+            for &symbol in names.vtables {
+                index.vtables.0.entry(symbol).or_insert(());
+            }
+            for &item in names.tls {
+                index.tls.0.entry(tls_symbol(item)).or_insert(item);
+            }
+            index
+        }
+    }
 }
 
 impl Declares for EntryDeclares<'_, '_> {
     fn declared(&self, t: Target) -> Option<Declare<'_>> {
         match t.space {
-            Space::Func => {
-                if t.symbol == self.tls_getter {
-                    Some(Declare { kind: DeclaredKind::TlsGetter, item: 0, name: &[] })
-                } else if let Some(d) = self.declared.iter().find(|d| {
-                    !d.name.is_empty() && fn_symbol_of_name(d.name) == t.symbol
-                }) {
-                    Some(Declare { kind: DeclaredKind::Instance, item: d.tabled.0, name: d.name })
-                } else if self
-                    .names
-                    .funcs
-                    .iter()
-                    .any(|c| matches!(*c, Callee::Symbol(s) if s == t.symbol))
-                {
-                    // Explicit synthetic/entry-local callee present in `InstanceNames::funcs`
-                    // without a separate `Declared` row (never fabricated on a real miss).
-                    Some(Declare { kind: DeclaredKind::Instance, item: 0, name: b"synthetic:fn" })
-                } else {
-                    None
-                }
+            Space::Func if t.symbol == self.tls_getter => {
+                Some(Declare { kind: DeclaredKind::TlsGetter, item: 0, name: &[] })
+            }
+            Space::Func => self.funcs.0.get(&t.symbol).copied(),
+            Space::Static if t.symbol == self.tls_desc => {
+                Some(Declare { kind: DeclaredKind::TlsDescriptor, item: 0, name: &[] })
             }
             Space::Static => {
-                if t.symbol == self.tls_desc {
-                    Some(Declare { kind: DeclaredKind::TlsDescriptor, item: 0, name: &[] })
-                } else {
-                    let item = self
-                        .names
-                        .statics
-                        .iter()
-                        .copied()
-                        .find(|&s| static_symbol(s) == t.symbol)?;
-                    Some(Declare { kind: DeclaredKind::Static, item: item.0, name: &[] })
-                }
+                let item = self.statics.0.get(&t.symbol)?;
+                Some(Declare { kind: DeclaredKind::Static, item: item.0, name: &[] })
             }
-            Space::Vtable => self
-                .names
-                .vtables
-                .contains(&t.symbol)
+            Space::Vtable => self.vtables.0.contains_key(&t.symbol)
                 .then_some(Declare { kind: DeclaredKind::Vtable, item: 0, name: b"synthetic:vt" }),
             Space::Tls => {
-                let item = self
-                    .names
-                    .tls
-                    .iter()
-                    .copied()
-                    .find(|&s| tls_symbol(s) == t.symbol)?;
+                let item = self.tls.0.get(&t.symbol)?;
                 Some(Declare { kind: DeclaredKind::ThreadLocal, item: item.0, name: &[] })
             }
             Space::Outside | Space::WeakOutside => None,
@@ -701,20 +751,23 @@ fn entry_declarations_require_known_targets() {
     let tls_item = ItemKey(2);
     let synth_fn = fn_symbol_of_name(b"local_synth");
     let synth_vt = Symbol([0x5a; 32]);
+    let real_fn = fn_symbol_of_name(b"declared_fn");
     let names = InstanceNames {
-        funcs: &[Callee::Symbol(synth_fn)],
+        funcs: &[Callee::Symbol(synth_fn), Callee::Symbol(real_fn), Callee::Symbol(tls_getter_symbol())],
         statics: &[static_item],
         c_statics: &[],
         vtables: &[synth_vt],
         tls: &[tls_item],
     };
-    let declares = EntryDeclares {
-        declared: &[],
-        names: &names,
-        tls_getter: tls_getter_symbol(),
-        tls_desc: tls_desc_symbol(),
-    };
+    let heap = blaze_own::testing::heap();
+    let alloc = heap.alloc();
+    let declares = EntryDeclares::new(&[
+        Declared { tabled: ItemKey(5), name: b"declared_fn" },
+        Declared { tabled: ItemKey(4), name: b"declared_fn" },
+    ], &names, alloc);
     for (space, symbol, kind, item) in [
+        (Space::Func, real_fn, DeclaredKind::Instance, 5),
+        (Space::Func, tls_getter_symbol(), DeclaredKind::TlsGetter, 0),
         (Space::Static, static_symbol(static_item), DeclaredKind::Static, static_item.0),
         (Space::Tls, tls_symbol(tls_item), DeclaredKind::ThreadLocal, tls_item.0),
         (Space::Static, tls_desc_symbol(), DeclaredKind::TlsDescriptor, 0),
@@ -736,7 +789,6 @@ fn entry_declarations_require_known_targets() {
     let unknown = ItemKey(3);
     let unknown_fn = fn_symbol_of_name(b"missing_fn");
     let unknown_vt = Symbol([0xa5; 32]);
-    let alloc = blaze_own::testing::heap().alloc();
     for (space, symbol) in [
         (Space::Static, static_symbol(unknown)),
         (Space::Tls, tls_symbol(unknown)),
@@ -986,9 +1038,10 @@ pub(crate) fn make_body_entry_with_vtables<'a, 'd>(
     // The entry key records the target ISA and LSE setting. Use the same baseline
     // on every host that can build this entry.
     let opts = portable_selection(isa);
+    let indexed = Routed { names, routines: names.routines() }.indexed(alloc);
     let (mut record, insts, called, attempt) = match body {
         CodeBody::PreparedAir(air) => {
-            let selected = air.select(names, opts, alloc).map_err(|error| match error {
+            let selected = air.select(&indexed, opts, alloc).map_err(|error| match error {
                 blaze_build::BuildError::AirSink(why) => sink_error(why),
                 error => CodeRecordError::AirBuild(error),
             })?;
@@ -998,13 +1051,13 @@ pub(crate) fn make_body_entry_with_vtables<'a, 'd>(
         CodeBody::Lir(func) => {
             let machine = opts.machine;
             let selected = try_emit_direct_fast_isel_a64(
-                func, names, traps, machine, opts.call_mode, None, false, &[], false, alloc,
+                func, &indexed, traps, machine, opts.call_mode, None, false, &[], false, alloc,
             )?;
             if let Some((record, insts, _)) = selected {
                 (record, insts, blaze_emit::Called::NONE, DirectIselAttempt::Hit)
             } else {
                 let made = blaze_emit::opt::emit_opt_record_routed(
-                    func, names, routines.places(), blaze_emit::OptRecordAbiOpts::for_machine_fast(machine),
+                    func, &indexed, routines.places(), blaze_emit::OptRecordAbiOpts::for_machine_fast(machine),
                     traps, alloc,
                 )
                 .map_err(|why| routines.refusal(why))?;
@@ -1020,13 +1073,8 @@ pub(crate) fn make_body_entry_with_vtables<'a, 'd>(
     declared.sort_unstable_by(|a, b| (a.tabled, a.name).cmp(&(b.tabled, b.name)));
     dedup_sorted(declared);
     // Seal into canonical `bzcode10` (carries landing pads, unwind frame/rows, traps, positions).
-    let entry_declares = EntryDeclares {
-        declared: declared.as_slice(),
-        names,
-        tls_getter: tls_getter_symbol(),
-        tls_desc: tls_desc_symbol(),
-    };
-    declare(&mut record, &entry_declares).map_err(CodeRecordError::Seal)?;
+    declare(&mut record, &EntryDeclares::new(declared.as_slice(), names, alloc))
+        .map_err(CodeRecordError::Seal)?;
     let sealed = seal(record).map_err(CodeRecordError::Seal)?;
     let mut out = EncodedRecord::new_in(alloc);
     out.extend_from_slice(&ENTRY_MAGIC);
@@ -1158,6 +1206,7 @@ pub fn emit_code_record_for_machine_with_profile_and_abi_tracked<'a, 'd>(
     abi_opts: blaze_emit::OptRecordAbiOpts<'_>,
     alloc: Alloc<'a>,
 ) -> Result<(EncodedRecord<'a>, Covariant<'a, CapVec<Declared<'d>>>, CallClobbers, Option<DirectIselAttempt>), CodeRecordError> {
+    let indexed = Routed { names, routines: names.routines() }.indexed(alloc);
     let inst_call_clobbers = if profile == EmitProfile::Fast
         && abi_opts.machine.arch == Arch::Arm64
         && abi_opts.internal_fast_callees.is_empty()
@@ -1172,7 +1221,7 @@ pub fn emit_code_record_for_machine_with_profile_and_abi_tracked<'a, 'd>(
         let direct_res = if abi_opts.internal_fast_callees.is_empty() {
             try_emit_direct_fast_isel_a64(
                 func,
-                names,
+                &indexed,
                 traps,
                 abi_opts.machine,
                 CallMode::GotSlot,
@@ -1191,7 +1240,7 @@ pub fn emit_code_record_for_machine_with_profile_and_abi_tracked<'a, 'd>(
                 let (rec, _insts, called, clob) =
                     blaze_emit::emit_opt_record_for_machine_with_profile_and_abi(
                         func,
-                        names,
+                        &indexed,
                         routines.places(),
                         profile,
                         abi_opts,
@@ -1206,7 +1255,7 @@ pub fn emit_code_record_for_machine_with_profile_and_abi_tracked<'a, 'd>(
         let (rec, _insts, called, clob) =
             blaze_emit::emit_opt_record_for_machine_with_profile_and_abi(
                 func,
-                names,
+                &indexed,
                 routines.places(),
                 profile,
                 abi_opts,
@@ -1220,13 +1269,8 @@ pub fn emit_code_record_for_machine_with_profile_and_abi_tracked<'a, 'd>(
     for r in called.iter() {
         with alloc = alloc { extra_declared.push(routines.declared(r)?) };
     }
-    let entry_declares = EntryDeclares {
-        declared: extra_declared.as_slice(),
-        names,
-        tls_getter: tls_getter_symbol(),
-        tls_desc: tls_desc_symbol(),
-    };
-    declare(&mut record, &entry_declares).map_err(CodeRecordError::Seal)?;
+    declare(&mut record, &EntryDeclares::new(extra_declared.as_slice(), names, alloc))
+        .map_err(CodeRecordError::Seal)?;
     let sealed = seal(record).map_err(CodeRecordError::Seal)?;
     let mut code = EncodedRecord::new_in(alloc);
     encode(&sealed, &mut code);
@@ -1820,7 +1864,8 @@ pub fn instance_declares(
             d.instance(row.tabled, row.name).map_err(large)?;
         }
     }
-    for &s in names.statics.iter().filter(|s| !names.c_statics.iter().any(|cs| cs.item == **s)) {
+    let own = local_statics(names.statics, names.c_statics, alloc);
+    for &s in own.0.iter() {
         d.static_item(s).map_err(large)?;
     }
     let mut trees = guard(CapVec::new(), alloc);
@@ -1943,6 +1988,29 @@ mod entry_tests {
     use blaze_lir::builder::{MemAttrs, Param, Variadic};
     use blaze_lir::func::Conv;
     use blaze_lir::{BlockKind, Builder, Flags, IntCond, Scalar, Ty};
+
+    #[test]
+    fn indexed_static_names_keep_first_binding_and_local_order() {
+        use super::{ForeignStatic, ItemKey, Named, Names, Outside, Routed, local_statics, static_symbol};
+
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let statics = [ItemKey(4), ItemKey(3), ItemKey(2), ItemKey(1), ItemKey(3)];
+        let c_statics = [
+            ForeignStatic { item: ItemKey(3), name: "first", weak: true },
+            ForeignStatic { item: ItemKey(1), name: "strong", weak: false },
+            ForeignStatic { item: ItemKey(3), name: "late", weak: false },
+        ];
+        let names = InstanceNames { funcs: &[], statics: &statics, c_statics: &c_statics, vtables: &[], tls: &[] };
+        let indexed = Routed { names: &names, routines: names.routines() }.indexed(alloc);
+        assert_eq!(indexed.name(Outside::Static(0)), Some(Named::Symbol(static_symbol(ItemKey(4)))));
+        assert_eq!(indexed.name(Outside::Static(1)), Some(Named::WeakC("first")));
+        assert_eq!(indexed.name(Outside::Static(3)), Some(Named::C("strong")));
+        assert_eq!(indexed.name(Outside::Static(4)), Some(Named::WeakC("first")));
+        assert_eq!(indexed.name(Outside::Static(5)), None);
+        let own = local_statics(&statics, &c_statics, alloc);
+        assert_eq!(own.0.as_slice(), &[ItemKey(4), ItemKey(2)]);
+    }
 
     #[test]
     fn aarch64_vector_predicate_select_uses_the_general_selector() {

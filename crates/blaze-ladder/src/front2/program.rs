@@ -752,12 +752,14 @@ fn object_tables<'n, S: super::source::NamesSource<'n>, A: core::alloc::Allocato
                 let dispatch = match &m.shape {
                     tc::dyn_compat::MemberShape::Fn(f) => method_dispatch(m, f, allow_by_value_self),
                     tc::dyn_compat::MemberShape::Unread(u) => return Err(format!("a member the front end could not read ({u:?})")),
-                    _ => continue,
+                    tc::dyn_compat::MemberShape::Const | tc::dyn_compat::MemberShape::Type { .. } => continue,
                 };
                 let item = head.fns.iter().find(|(n, _)| *n == m.name).map(|(_, f)| *f).ok_or_else(|| String::from("a method with no fn filed under its name"))?;
                 methods.push(blaze_build::vtable::ObjectMethod { item, dispatch });
             }
-            let mut h = blaze_ids::Hasher::new("blaze-ladder front2 object trait 4");
+            // Version 5 hashes supertrait arguments with the canonical DAG stream of
+            // code entry read answer 3. This raw hasher does not inherit its domain.
+            let mut h = blaze_ids::Hasher::new("blaze-ladder front2 object trait 5");
             h.update(&k.0.to_le_bytes());
             for m in methods.iter() {
                 let tag: u8 = match m.dispatch {
@@ -1502,7 +1504,7 @@ impl<'n> Front2Program<'n> {
                 Some(of) => format!("{of}::{name}").into_boxed_str(),
                 None => Box::from(&**name),
             },
-            _ => self.item_named(key).unwrap_or_else(|| format!("{:#x}", key.0).into_boxed_str()),
+            Some(Origin::Item(_)) | None => self.item_named(key).unwrap_or_else(|| format!("{:#x}", key.0).into_boxed_str()),
         };
         Some((shown, Box::from(why)))
     }
@@ -1556,7 +1558,10 @@ impl<'n> Front2Program<'n> {
                             mod_rs: None,
                         });
                     }
-                    _ => {}
+                    blaze_scope::task::WalkNote::BothFiles { .. }
+                    | blaze_scope::task::WalkNote::TooManyModules { .. }
+                    | blaze_scope::task::WalkNote::PathValueRefused { .. }
+                    | blaze_scope::task::WalkNote::UnstableCfgVersion { .. } => {}
                 }
             }
         }
@@ -1762,7 +1767,7 @@ fn exported_entry<'n, S: super::source::NamesSource<'n>>(names: S, alloc: Alloc<
         let rank = match export.as_deref() {
             Some(HOSTED_START) => 0,
             Some("main") => 1,
-            _ => continue,
+            Some(_) | None => continue,
         };
         // Never a foreign fn (an `extern` block's): asked only of an exported candidate, so
         // the program's other fns ask nothing more of the record.
@@ -2503,9 +2508,10 @@ impl FrontEnd for Front2Program<'_> {
     /// The Rust start the program was made with (start.rs [`super::start::Entry2::Rust`]);
     /// `None` for every other start, and for a test unit's suite (no start).
     fn rust_start(&self) -> Option<&super::start::RustStart> {
+        use super::start::Entry2;
         match &self.start {
-            Some(super::start::Entry2::Rust(s)) => Some(s),
-            _ => None,
+            Some(Entry2::Rust(s)) => Some(s),
+            Some(Entry2::Hosted(_) | Entry2::CMain(_) | Entry2::Direct(_)) | None => None,
         }
     }
 
@@ -2549,7 +2555,8 @@ impl FrontEnd for Front2Program<'_> {
         }
         match self.front.keys.origin(method) {
             Some(super::keys::Origin::Member { container, kind: MemberKind::Fn, .. }) => Some(*container),
-            _ => None,
+            Some(super::keys::Origin::Member { kind: MemberKind::Const | MemberKind::Type | MemberKind::Ctor | MemberKind::Anon, .. })
+            | Some(super::keys::Origin::Item(_)) | None => None,
         }
     }
 
@@ -2994,9 +3001,32 @@ fn main() {
     let _ = read(&d);
 }
 "#;
+        with_object_table(SOURCE, "BlobLike", |lazy, key| {
+            assert!(lazy.object_trait(key).is_some(), "BlobLike object trait must be available");
+        });
+    }
+
+    #[test]
+    fn object_shape_hashes_supertrait_arguments_in_the_dag_domain() {
+        let source = "pub trait Parent<T> {} pub trait Child: Parent<bool> { type Value; } fn main() {}";
+        with_object_table(source, "Child", |lazy, key| {
+            let child = lazy.object_trait(key).expect("Child table");
+            assert!(child.methods.is_empty(), "an associated type occupies no method slot");
+            let [edge] = child.supers else { panic!("expected one supertrait") };
+            let parent = lazy.object_trait(edge.trait_).expect("Parent table");
+            let mut expected = blaze_ids::Hasher::new("blaze-ladder front2 object trait 5");
+            expected.update(&key.0.to_le_bytes()).update(&edge.trait_.0.to_le_bytes())
+                .update(&parent.shape.0).update(&1u32.to_le_bytes());
+            // Pin the term encoding independently of the writer: DAG v1, Bool, end.
+            expected.part(&[255]).part(&[0]).part(&[254]);
+            assert_eq!(child.shape, expected.finish());
+        });
+    }
+
+    fn with_object_table(source: &str, name: &str, verify: impl FnOnce(&LazyProgram<'_>, blaze_typeck::ItemKey)) {
         let alloc = blaze_own::testing::heap().alloc();
         let tc = fixture_toolchain();
-        let files = [("/obj_const/src/main.rs".to_owned(), SOURCE.to_owned())];
+        let files = [("/obj_const/src/main.rs".to_owned(), source.to_owned())];
         let user = UserCrate {
             name: "obj_const", dir: "/obj_const/", root: "/obj_const/src/main.rs", files: &files,
             edition: edition::PackageEdition::of_manifest("2024").expect("Rust 2024"), panic: blaze_build::Panic::Unwind,
@@ -3006,17 +3036,14 @@ fn main() {
         let inputs = Inputs::new(&user, &tc).expect("fixture crate");
         let crates = inputs.crates();
         let names = inputs.resolve(&crates, erased.bump()).expect("fixture names");
-        let sources = [SourceFile { path: "src/main.rs", text: SOURCE }];
+        let sources = [SourceFile { path: "src/main.rs", text: source }];
         let trait_key = names
             .items(0)
-            .find_map(|(item, _, _)| (names.item_text(item).and_then(|t| t.name) == Some("BlobLike")).then_some(checker_of(item)))
-            .expect("fixture `BlobLike`");
+            .find_map(|(item, _, _)| (names.item_text(item).and_then(|t| t.name) == Some(name)).then_some(checker_of(item)))
+            .expect("fixture trait");
         let mut lazy = LazyProgram::new(&names, &frame, &sources, None, alloc).expect("lazy program");
-        assert!(
-            lazy.object_table(trait_key).expect("trait object with const-sized member signature must build cleanly"),
-            "object_table must build and cache BlobLike"
-        );
-        assert!(lazy.object_trait(trait_key).is_some(), "BlobLike object trait must be available");
+        assert!(lazy.object_table(trait_key).expect("build trait object table"), "object_table must build and cache {name}");
+        verify(&lazy, trait_key);
     }
 
     fn resolve_with_fills<F: FrontEnd>(
