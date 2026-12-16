@@ -136,7 +136,7 @@ pub(crate) fn offset_between<O: Offset>(
     // Both are below 2^63 in any buffer; one that is not is far past every width.
     let (field, target) = match (i64::try_from(field_at), i64::try_from(target_at)) {
         (Ok(field), Ok(target)) => (field, target),
-        _ => return Err(far),
+        (Err(_), Ok(_)) | (Ok(_), Err(_)) | (Err(_), Err(_)) => return Err(far),
     };
     O::of_distance(target - field).ok_or(far)
 }

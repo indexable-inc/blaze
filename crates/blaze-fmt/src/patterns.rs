@@ -526,7 +526,19 @@ pub(crate) fn can_be_overflowed_pat(
                 can_be_overflowed_pat(context, &TuplePatField::Pat(p), len)
             }
             ast::PatKind::Expr(ref expr) => can_be_overflowed_expr(context, expr, len),
-            _ => false,
+            ast::PatKind::Missing
+            | ast::PatKind::Wild
+            | ast::PatKind::Ident(..)
+            | ast::PatKind::Or(..)
+            | ast::PatKind::Deref(..)
+            | ast::PatKind::Range(..)
+            | ast::PatKind::Slice(..)
+            | ast::PatKind::Rest
+            | ast::PatKind::Never
+            | ast::PatKind::Guard(..)
+            | ast::PatKind::Paren(..)
+            | ast::PatKind::MacCall(..)
+            | ast::PatKind::Err(..) => false,
         },
         TuplePatField::Dotdot(..) => false,
     }

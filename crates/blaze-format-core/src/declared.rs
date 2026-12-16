@@ -283,14 +283,22 @@ unsafe impl<S: 'static, L: FieldList<S>> Layout<S> for Fields<L> {
     const PLAIN: bool = L::PLAIN;
     const SHALLOW_PLAIN: bool = L::SHALLOW_PLAIN;
     const COLUMNS: bool = L::COLUMNS;
-    const VERDICT: Verdict = match Type::of::<S>().kind {
-        TypeKind::Struct if TypeId::of::<S>().fields(0) != L::LEN => Verdict::FieldCount,
-        TypeKind::Struct if !L::TYPES => Verdict::FieldType,
-        TypeKind::Struct if !L::ALIGNED => Verdict::MisalignedField,
-        TypeKind::Struct if L::SIZE != size_of::<S>() => Verdict::Padding,
-        TypeKind::Struct if !L::FIELDS_SOUND => Verdict::UnsoundField,
-        TypeKind::Struct => Verdict::Sound,
-        _ => Verdict::NotAStruct,
+    const VERDICT: Verdict = if let TypeKind::Struct = Type::of::<S>().kind {
+        if TypeId::of::<S>().fields(0) != L::LEN {
+            Verdict::FieldCount
+        } else if !L::TYPES {
+            Verdict::FieldType
+        } else if !L::ALIGNED {
+            Verdict::MisalignedField
+        } else if L::SIZE != size_of::<S>() {
+            Verdict::Padding
+        } else if !L::FIELDS_SOUND {
+            Verdict::UnsoundField
+        } else {
+            Verdict::Sound
+        }
+    } else {
+        Verdict::NotAStruct
     };
     const VERIFIED: () = {
         <Self as Layout<S>>::VERDICT.assert();
@@ -349,9 +357,14 @@ unsafe impl<S: FromByte> Layout<S> for ByteEnum {
     const PLAIN: bool = false;
     const SHALLOW_PLAIN: bool = false;
     const COLUMNS: bool = false;
-    const VERDICT: Verdict = match Type::of::<S>().kind {
-        TypeKind::Enum if size_of::<S>() == 1 && Fieldless::<S>::FIELDLESS => Verdict::Sound,
-        _ => Verdict::NotAByteEnum,
+    const VERDICT: Verdict = if let TypeKind::Enum = Type::of::<S>().kind {
+        if size_of::<S>() == 1 && Fieldless::<S>::FIELDLESS {
+            Verdict::Sound
+        } else {
+            Verdict::NotAByteEnum
+        }
+    } else {
+        Verdict::NotAByteEnum
     };
     const VERIFIED: () = <Self as Layout<S>>::VERDICT.assert();
     fn check(bytes: &[u8], buffer: &[u8]) -> Result<(), FormatError> {
@@ -360,7 +373,7 @@ unsafe impl<S: FromByte> Layout<S> for ByteEnum {
                 Ok(())
             }
             _ => Err(FormatError::Invalid {
-                at: (bytes.as_ptr() as usize).wrapping_sub(buffer.as_ptr() as usize) as u64,
+                at: bytes.as_ptr().addr().wrapping_sub(buffer.as_ptr().addr()) as u64,
                 what: S::WHAT,
             }),
         }

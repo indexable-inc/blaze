@@ -1035,11 +1035,13 @@ pub(crate) fn encode_run(kind: SegmentKind, entries: &mut [(u32, u32, i32)], sum
             i += 1;
         }
         let entry = match (sum, sums) {
-            (1, _) => Some(task),
+            (1, RunSums::Request | RunSums::Whole) => Some(task),
             (-1, RunSums::Request) => Some(task | MINUS),
             (0, RunSums::Whole) if plant == Plant::CancelledKept => Some(task),
-            (0, _) => None,
-            _ => return Err(AnswerError::ReadersSum { kind, cell: CellNo(cell), task: TaskId(task), sum }),
+            (0, RunSums::Request | RunSums::Whole) => None,
+            (_, RunSums::Request | RunSums::Whole) => {
+                return Err(AnswerError::ReadersSum { kind, cell: CellNo(cell), task: TaskId(task), sum });
+            }
         };
         if let Some(entry) = entry {
             if cells.last() != Some(&cell) {

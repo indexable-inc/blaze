@@ -6,7 +6,12 @@ use std::borrow::Cow;
 pub(crate) fn transform_missing_snippet<'a>(config: &Config, string: &'a str) -> Cow<'a, str> {
     match config.emit_mode() {
         EmitMode::Coverage => Cow::from(replace_chars(string)),
-        _ => Cow::from(string),
+        EmitMode::Files
+        | EmitMode::Stdout
+        | EmitMode::Checkstyle
+        | EmitMode::Json
+        | EmitMode::ModifiedLines
+        | EmitMode::Diff => Cow::from(string),
     }
 }
 

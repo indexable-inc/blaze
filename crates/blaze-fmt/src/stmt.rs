@@ -31,7 +31,11 @@ impl<'a> Stmt<'a> {
     pub(crate) fn to_item(&self) -> Option<&ast::Item> {
         match self.inner.kind {
             ast::StmtKind::Item(ref item) => Some(&**item),
-            _ => None,
+            ast::StmtKind::Let(..)
+            | ast::StmtKind::Expr(..)
+            | ast::StmtKind::Semi(..)
+            | ast::StmtKind::Empty
+            | ast::StmtKind::MacCall(..) => None,
         }
     }
 
@@ -79,13 +83,15 @@ impl<'a> Stmt<'a> {
         }
 
         match self.as_ast_node().kind {
-            ast::StmtKind::Expr(ref expr) => match expr.kind {
-                ast::ExprKind::Ret(..) | ast::ExprKind::Continue(..) | ast::ExprKind::Break(..) => {
-                    false
-                }
-                _ => true,
-            },
-            _ => false,
+            ast::StmtKind::Expr(ref expr) => !matches!(
+                expr.kind,
+                ast::ExprKind::Ret(..) | ast::ExprKind::Continue(..) | ast::ExprKind::Break(..)
+            ),
+            ast::StmtKind::Let(..)
+            | ast::StmtKind::Item(..)
+            | ast::StmtKind::Semi(..)
+            | ast::StmtKind::Empty
+            | ast::StmtKind::MacCall(..) => false,
         }
     }
 }

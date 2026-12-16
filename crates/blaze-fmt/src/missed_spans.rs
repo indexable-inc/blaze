@@ -321,7 +321,7 @@ impl<'a> FmtVisitor<'a> {
                         self.push_str("\n");
                     }
                 }
-                _ => self.push_str("\n"),
+                Some(_) | None => self.push_str("\n"),
             }
         }
 

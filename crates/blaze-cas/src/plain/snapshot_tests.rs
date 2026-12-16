@@ -265,7 +265,7 @@ fn sweep(tape: &Tape, reader: &Reader<'_>, now: &BTreeSet<u32>) -> Result<(), Br
             Some(bytes) if bytes != value(n).as_slice() => return Err(oracle(SnapBroken::OtherBytes { key: n, through: Through::Snapshot })),
             Some(_) if !was => return Err(oracle(SnapBroken::Uncommitted { key: n, generation, segments })),
             None if was => return Err(oracle(SnapBroken::Absent { key: n, generation, segments })),
-            _ => {}
+            Some(_) | None => {}
         }
         if got.is_none() && !was && now.contains(&n) {
             tape.reached("a key committed after a live snapshot was taken was absent through it");

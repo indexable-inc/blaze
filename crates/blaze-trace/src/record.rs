@@ -49,7 +49,7 @@
 //! [`crate::Event::dispatch`]. The sites are `static`s the macros write, but constant data: their
 //! one word of state is the site's row in [`PROFILE`]'s table and who records it.
 
-use core::cell::{Cell, UnsafeCell};
+use core::cell::{Cell, RefCell, UnsafeCell};
 use core::fmt;
 use core::ptr;
 use core::sync::atomic::{AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering};
@@ -262,6 +262,7 @@ const READY: u8 = 2;
 
 // SAFETY: written once, by the one `set` that moved `state` from EMPTY to WRITING, and read
 // only after `state` is READY (release, then acquire), so no read races the write.
+// Send permits transfer from the setter to the owner, Sync permits shared reads.
 unsafe impl<T: Send + Sync> Sync for Once<T> {}
 
 impl<T> Once<T> {
@@ -440,7 +441,7 @@ enum Claim {
 /// lane's producer and its depth.
 pub(crate) struct Thread {
     pub(crate) sink: Cell<Option<&'static dyn Sink>>,
-    producer: UnsafeCell<Option<Producer<'static, RingsAlloc, SLOT>>>,
+    producer: RefCell<Option<Producer<'static, RingsAlloc, SLOT>>>,
     claim: Cell<Claim>,
     depth: Cell<u16>,
     busy: Cell<bool>,
@@ -455,7 +456,7 @@ pub(crate) struct Thread {
 #[thread_local]
 pub(crate) static THREAD: Thread = Thread {
     sink: Cell::new(None),
-    producer: UnsafeCell::new(None),
+    producer: RefCell::new(None),
     claim: Cell::new(Claim::Open),
     depth: Cell::new(0),
     busy: Cell::new(false),
@@ -537,9 +538,8 @@ fn push(config: &RingConfig, thread: &Thread, payload: &[u64; WORDS]) -> Option<
 /// An entry or a text chunk emitted by the active formatter itself.
 #[inline(always)]
 fn push_part(config: &RingConfig, thread: &Thread, payload: &[u64; WORDS]) -> Option<u64> {
-    // SAFETY: only this thread can access the producer. End the borrow before the platform
-    // hook in claim_and_push: its allocator could itself be instrumented.
-    if let Some(producer) = unsafe { &mut *thread.producer.get() } {
+    // The borrow ends before claim_and_push calls the platform's thread-exit hook.
+    if let Some(producer) = thread.producer.borrow_mut().as_mut() {
         // How::Ring is public. A manually constructed configuration must not inject its
         // entries into the thread's existing lane in a different emitter.
         if !producer.belongs_to(config.rings) {
@@ -567,9 +567,7 @@ fn claim_and_push(config: &RingConfig, thread: &Thread, payload: &[u64; WORDS]) 
         if let Ok(producer) = config.rings.claim() {
             let _guard = Callback::begin();
             if at_thread_exit() {
-                // SAFETY: the slot was empty on entry, and the callback guard prevented
-                // recursive acquisition during thread-exit registration.
-                let slot = unsafe { &mut *thread.producer.get() };
+                let mut slot = thread.producer.borrow_mut();
                 return write_entry(slot.insert(producer), payload);
             }
         }
@@ -580,14 +578,14 @@ fn claim_and_push(config: &RingConfig, thread: &Thread, payload: &[u64; WORDS]) 
 }
 
 /// Gives the exiting thread's lane back.
-unsafe extern "C" fn ended(_: *mut u8) {
+extern "C" fn ended(_: *mut u8) {
     // Later TLS destructors may still trace. Do not reacquire a lane during teardown.
     THREAD.claim.set(Claim::Refused);
-    // SAFETY: the exiting thread is the producer's sole owner.
-    drop(unsafe { (*THREAD.producer.get()).take() });
+    drop(THREAD.producer.take());
 }
 
 #[cfg(target_os = "macos")]
+// SAFETY: dyld takes a C destructor and forwards the opaque argument unchanged.
 unsafe extern "C" {
     /// dyld's thread-exit hook for thread-locals (what std's `thread_local!` destructors use;
     /// private to the platform, rule 45): `dtor(arg)` runs as the thread exits. The link is the
@@ -596,6 +594,8 @@ unsafe extern "C" {
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
+// SAFETY: glibc takes a C destructor, its argument and the DSO address, returning
+// a C int. Only the address of the linker symbol is used, never its contents.
 unsafe extern "C" {
     /// glibc's thread-exit hook (what std's `thread_local!` destructors use).
     fn __cxa_thread_atexit_impl(dtor: unsafe extern "C" fn(*mut u8), arg: *mut u8, dso: *mut u8) -> i32;
@@ -611,7 +611,8 @@ fn at_thread_exit() -> bool {
         _tlv_atexit(ended, ptr::null_mut());
     }
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    // SAFETY: as above; `__dso_handle` is this object's, as the C runtime defines it.
+    // SAFETY: glibc invokes ended on this same thread before releasing its TLS.
+    // It ignores the null argument, and the DSO address identifies this object's code.
     unsafe {
         __cxa_thread_atexit_impl(ended, ptr::null_mut(), (&raw const __dso_handle).cast_mut()) == 0
     }

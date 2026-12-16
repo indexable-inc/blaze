@@ -203,24 +203,28 @@ impl<A: Allocator + Copy> Lane<A> {
             entered: RefCell::new(Vec::new_in(alloc)),
         }
     }
+}
 
+/// Only `Capture::lane` wraps the calling thread's lane. The shared reference to a
+/// lane containing a RefCell makes this writer neither Send nor Sync. Readers
+/// traversing the list only obtain a bare lane, never its writer.
+struct LocalLane<'a, A: Allocator>(&'a Lane<A>);
+
+impl<A: Allocator + Copy> LocalLane<'_, A> {
     /// Appends `op` to this thread's private chunk chain with zero locks and zero cross-core
     /// atomic contention.
-    ///
-    /// # Safety
-    ///
-    /// Must only be called by the owning thread whose [`thread_id`] equals `self.tid`.
     #[inline]
-    unsafe fn push(&self, op: Op<A>, alloc: A) {
+    fn push(&self, op: Op<A>, alloc: A) {
         let mut spare: Option<Box<Chunk<A>, A>> = None;
         loop {
-            let cur = self.tail.load(Ordering::Relaxed);
+            let cur = self.0.tail.load(Ordering::Relaxed);
             // SAFETY: a non-null tail is live until teardown and only this thread writes it.
             let chunk = unsafe { cur.as_ref() };
             if let Some(chunk) = chunk {
                 let len = chunk.len.load(Ordering::Relaxed);
                 if let Some(slot) = chunk.ops.get(len) {
-                    // SAFETY: no callbacks between reading len and publishing the new prefix.
+                    // SAFETY: the local writer alone owns the unpublished slot at len.
+                    // No callbacks run between reading len and publishing the new prefix.
                     unsafe { (*slot.get()).write(op) };
                     chunk.len.store(len + 1, Ordering::Release);
                     return;
@@ -232,10 +236,10 @@ impl<A: Allocator + Copy> Lane<A> {
                 let (next_ptr, _) = Box::into_raw_with_allocator(next);
                 let link = match chunk {
                     Some(chunk) => &chunk.next,
-                    None => &self.head,
+                    None => &self.0.head,
                 };
                 link.store(next_ptr, Ordering::Release);
-                self.tail.store(next_ptr, Ordering::Release);
+                self.0.tail.store(next_ptr, Ordering::Release);
                 return;
             }
             // Allocation may itself trace and move the tail. Re-read it before linking.
@@ -244,48 +248,36 @@ impl<A: Allocator + Copy> Lane<A> {
     }
 
     /// Current innermost entered span on this thread.
-    ///
-    /// # Safety
-    ///
-    /// Must only be called by the owning thread whose [`thread_id`] equals `self.tid`.
     #[inline]
-    unsafe fn current_entered(&self) -> Option<u64> {
-        self.entered.borrow().last().copied()
+    fn current_entered(&self) -> Option<u64> {
+        self.0.entered.borrow().last().copied()
     }
 
     /// Pushes `span_id` onto this thread's entered-span stack.
-    ///
-    /// # Safety
-    ///
-    /// Must only be called by the owning thread whose [`thread_id`] equals `self.tid`.
     #[inline]
-    unsafe fn push_entered(&self, span_id: u64, alloc: A) {
-        let mut stack = self.entered.borrow_mut();
+    fn push_entered(&self, span_id: u64, alloc: A) {
+        let mut stack = self.0.entered.borrow_mut();
         while stack.len() == stack.capacity() {
             let capacity = stack.len().max(4) * 2;
             drop(stack);
             // Allocator callbacks can inspect or grow the same stack.
             let mut larger = Vec::with_capacity_in(capacity, alloc);
-            stack = self.entered.borrow_mut();
+            stack = self.0.entered.borrow_mut();
             if stack.len() < capacity {
                 larger.extend_from_slice(stack.as_slice());
                 core::mem::swap(&mut *stack, &mut larger);
             }
             drop(stack);
             drop(larger);
-            stack = self.entered.borrow_mut();
+            stack = self.0.entered.borrow_mut();
         }
         stack.push(span_id);
     }
 
     /// Removes the innermost matching `span_id` from this thread's entered-span stack.
-    ///
-    /// # Safety
-    ///
-    /// Must only be called by the owning thread whose [`thread_id`] equals `self.tid`.
     #[inline]
-    unsafe fn pop_entered(&self, span_id: u64) {
-        let mut stack = self.entered.borrow_mut();
+    fn pop_entered(&self, span_id: u64) {
+        let mut stack = self.0.entered.borrow_mut();
         if let Some(at) = stack.iter().rposition(|it| *it == span_id) {
             stack.remove_shift(at);
         }
@@ -337,13 +329,14 @@ impl<C: Clock, A: Allocator + Copy> Drop for Capture<C, A> {
         }
         let mut lane_ptr = *self.lanes.get_mut();
         while !lane_ptr.is_null() {
-            // SAFETY: `lane_ptr` was allocated with `Box::new_in(..., self.alloc)` in `lane_for`
+            // SAFETY: `lane_ptr` was allocated with `Box::new_in(..., self.alloc)` in `lane_slow`
             // and `&mut self` guarantees exclusive teardown with no concurrent readers or writers.
             let mut lane = unsafe { Box::from_raw_in(lane_ptr, self.alloc) };
             lane_ptr = *lane.next_lane.get_mut();
             let mut chunk_ptr = *lane.head.get_mut();
             while !chunk_ptr.is_null() {
-                // SAFETY: each chunk in the chain was allocated with `Box::new_in(..., self.alloc)`.
+                // SAFETY: each chunk was boxed with self.alloc and linked exactly once.
+                // Exclusive teardown reclaims it after the last reader or writer.
                 let mut chunk = unsafe { Box::from_raw_in(chunk_ptr, self.alloc) };
                 chunk_ptr = *chunk.next.get_mut();
                 drop(chunk);
@@ -417,15 +410,15 @@ impl<C: Clock, A: Allocator + Copy> Capture<C, A> {
     /// Returns this calling thread's private [`Lane`], creating and lock-free linking it once on
     /// first use. Hot path compares the capture id against a thread-local cached pointer.
     #[inline]
-    fn lane(&self) -> &Lane<A> {
+    fn lane(&self) -> LocalLane<'_, A> {
         let cid = self.id();
         let (cached_cid, cached_ptr) = crate::record::THREAD.capture_lane.get();
         if cached_cid == cid && !cached_ptr.is_null() {
             // SAFETY: `cid` uniquely identifies this live `&self` `Capture` (ids are never reused),
-            // and lanes live until `Capture::drop`.
-            return unsafe { &*cached_ptr.cast::<Lane<A>>() };
+            // and this thread cached its own boxed Lane<A>, live until Capture::drop.
+            return LocalLane(unsafe { &*cached_ptr.cast::<Lane<A>>() });
         }
-        self.lane_slow(cid)
+        LocalLane(self.lane_slow(cid))
     }
 
     #[cold]
@@ -437,7 +430,8 @@ impl<C: Clock, A: Allocator + Copy> Capture<C, A> {
             let mut cur = self.lanes.load(Ordering::Acquire);
             let head = cur;
             while cur != scanned {
-                // SAFETY: the list only grows at its head. Every previous head is reachable.
+                // SAFETY: acquire observes initialized nodes, live until exclusive teardown.
+                // The list only grows at its head, so we reach scanned before crossing null.
                 let lane = unsafe { &*cur };
                 if lane.tid == tid {
                     crate::record::THREAD.capture_lane.set((cid, cur.cast::<()>()));
@@ -482,9 +476,10 @@ impl<C: Clock, A: Allocator + Copy> Capture<C, A> {
                 let chunk = unsafe { &*chunk_ptr };
                 let len = chunk.len.load(Ordering::Acquire);
                 for slot in chunk.ops.iter().take(len) {
-                    // SAFETY: `len` was loaded with `Acquire`, synchronizing with the writer's
-                    // `Release` store after initializing `ops[0..len]`, which are never mutated.
-                    let op = unsafe { (*slot.get()).assume_init_ref() };
+                    // SAFETY: published slots are never mutated or moved until exclusive teardown.
+                    let published = unsafe { &*slot.get() };
+                    // SAFETY: acquiring len observes initialization of every slot below len.
+                    let op = unsafe { published.assume_init_ref() };
                     ops.push(op);
                 }
                 if chunk_ptr == tail || len < CHUNK_CAP {
@@ -562,10 +557,9 @@ impl<C: Clock, A: Allocator + Copy> Capture<C, A> {
         self.records().into_iter().find(|it| it.name == name)
     }
 
-    fn parent(lane: &Lane<A>, parent: Parent) -> Option<u64> {
+    fn parent(lane: &LocalLane<'_, A>, parent: Parent) -> Option<u64> {
         match parent {
-            // SAFETY: `lane` was returned by `self.lane()` for the calling thread.
-            Parent::Current => unsafe { lane.current_entered() },
+            Parent::Current => lane.current_entered(),
             Parent::Root => None,
             Parent::Explicit(id) => Some(id.into_u64()),
         }
@@ -584,7 +578,7 @@ impl<C: Clock, A: Allocator + Copy> Capture<C, A> {
         if !event {
             self.handle_count(id, true).expect("span id exceeds address space").store(1, Ordering::Release);
         }
-        let parent = Capture::<C, A>::parent(lane, parent);
+        let parent = Capture::<C, A>::parent(&lane, parent);
         let captured = Captured {
             id,
             name: meta.name(),
@@ -597,8 +591,7 @@ impl<C: Clock, A: Allocator + Copy> Capture<C, A> {
             end: event.then_some(start),
             entered: 0,
         };
-        // SAFETY: `lane` belongs to the calling thread.
-        unsafe { lane.push(Op::Create(captured), self.alloc) };
+        lane.push(Op::Create(captured), self.alloc);
         id
     }
 
@@ -667,8 +660,7 @@ impl<C: Clock, A: Allocator + Copy + Send + Sync> Sink for Capture<C, A> {
         values.record(&mut fields);
         let lane = self.lane();
         let order = fresh_id(&self.next_update);
-        // SAFETY: `lane` belongs to the calling thread.
-        unsafe { lane.push(Op::Record { id: span.into_u64(), order, fields: fields.fields }, self.alloc) };
+        lane.push(Op::Record { id: span.into_u64(), order, fields: fields.fields }, self.alloc);
     }
 
     fn event(&self, event: &Event<'_>) {
@@ -680,28 +672,23 @@ impl<C: Clock, A: Allocator + Copy + Send + Sync> Sink for Capture<C, A> {
     fn enter(&self, span: &Id) {
         // A chunk allocation can panic after the stack was extended but before the caller
         // receives an enter guard. Roll back that stack entry while unwinding.
-        struct Pending<'a, A: Allocator + Copy>(&'a Lane<A>, u64);
+        struct Pending<'a, A: Allocator + Copy>(LocalLane<'a, A>, u64);
         impl<A: Allocator + Copy> Drop for Pending<'_, A> {
             fn drop(&mut self) {
-                // SAFETY: a Pending never leaves the calling thread or this method.
-                unsafe { self.0.pop_entered(self.1) };
+                self.0.pop_entered(self.1);
             }
         }
         let id = span.into_u64();
         let lane = self.lane();
-        // SAFETY: `lane` belongs to the calling thread.
-        unsafe {
-            lane.push_entered(id, self.alloc);
-            let pending = Pending(lane, id);
-            lane.push(Op::Enter { id }, self.alloc);
-            core::mem::forget(pending);
-        }
+        lane.push_entered(id, self.alloc);
+        let pending = Pending(lane, id);
+        pending.0.push(Op::Enter { id }, self.alloc);
+        core::mem::forget(pending);
     }
 
     fn exit(&self, span: &Id) {
         let lane = self.lane();
-        // SAFETY: `lane` belongs to the calling thread.
-        unsafe { lane.pop_entered(span.into_u64()) };
+        lane.pop_entered(span.into_u64());
     }
 
     fn clone_span(&self, span: &Id) -> Id {
@@ -721,8 +708,7 @@ impl<C: Clock, A: Allocator + Copy + Send + Sync> Sink for Capture<C, A> {
         }
         let tick = self.clock.ticks();
         let lane = self.lane();
-        // SAFETY: `lane` belongs to the calling thread.
-        unsafe { lane.push(Op::Close { id: span.into_u64(), tick }, self.alloc) };
+        lane.push(Op::Close { id: span.into_u64(), tick }, self.alloc);
         true
     }
 }

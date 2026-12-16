@@ -196,7 +196,6 @@ impl ParseSess {
 }
 
 /// `error: message` and where, as a compiler would point at it.
-#[allow(clippy::print_stderr)]
 fn print_error(source_map: &SourceMap, error: &ParseError) {
     let loc = source_map.lookup_char_pos(error.span.lo());
     eprintln!(

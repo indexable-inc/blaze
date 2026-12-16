@@ -1070,7 +1070,7 @@ fn barrier_ordered_commits_cut_full_syncs_and_survive_power_cuts_at_every_step()
             let k = record(600_000 + n);
             match r.get(&k) {
                 Ok(Some(got)) if r.got(got).bytes == value(600_000 + n).as_slice() => {}
-                _ => {
+                Ok(_) | Err(_) => {
                     skip_barrier_caught = true;
                     break;
                 }

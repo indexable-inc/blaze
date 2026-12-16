@@ -60,7 +60,17 @@ pub(crate) fn lit_ends_in_dot(lit: &Lit, context: &RewriteContext<'_>) -> bool {
             lit.suffix.as_ref().map(|s| s.as_str()),
             context.config.float_literal_trailing_zero(),
         ),
-        _ => false,
+        LitKind::Bool
+        | LitKind::Byte
+        | LitKind::Char
+        | LitKind::Integer
+        | LitKind::Str
+        | LitKind::StrRaw(_)
+        | LitKind::ByteStr
+        | LitKind::ByteStrRaw(_)
+        | LitKind::CStr
+        | LitKind::CStrRaw(_)
+        | LitKind::Err(_) => false,
     }
 }
 
@@ -797,13 +807,12 @@ impl<'a> ControlFlow<'a> {
         let fixed_cost = self.keyword.len() + "  {  } else {  }".len();
 
         if let ast::ExprKind::Block(ref else_node, _) = else_block.kind {
-            let (if_expr, else_expr) = match (
+            let (Some(if_expr), Some(else_expr), false) = (
                 stmt::Stmt::from_simple_block(context, self.block, None),
                 stmt::Stmt::from_simple_block(context, else_node, None),
                 pat_expr_str.contains('\n'),
-            ) {
-                (Some(if_expr), Some(else_expr), false) => (if_expr, else_expr),
-                _ => return None,
+            ) else {
+                return None;
             };
 
             let new_width = width.checked_sub(pat_expr_str.len() + fixed_cost)?;
@@ -874,7 +883,6 @@ impl<'a> ControlFlow<'a> {
                 &format!("{}{}{}", matcher, pat_string, self.connector),
                 expr,
                 cond_shape,
-                &RhsAssignKind::Expr(&expr.kind, expr.span),
                 RhsTactics::Default,
                 comments_span,
                 true,
@@ -1093,7 +1101,7 @@ pub(crate) fn rewrite_else_kw_with_comments(
 
     let newline_sep = &shape.indent.to_string_with_newline(context.config);
     let before_sep = match context.config.control_brace_style() {
-        _ if force_newline_else => newline_sep.as_ref(),
+        ControlBraceStyle::AlwaysSameLine if force_newline_else => newline_sep.as_ref(),
         ControlBraceStyle::AlwaysNextLine | ControlBraceStyle::ClosingNextLine => {
             newline_sep.as_ref()
         }
@@ -1101,7 +1109,9 @@ pub(crate) fn rewrite_else_kw_with_comments(
     };
     let after_sep = match context.config.control_brace_style() {
         ControlBraceStyle::AlwaysNextLine if is_last => newline_sep.as_ref(),
-        _ => " ",
+        ControlBraceStyle::AlwaysNextLine
+        | ControlBraceStyle::ClosingNextLine
+        | ControlBraceStyle::AlwaysSameLine => " ",
     };
 
     format!(
@@ -1212,7 +1222,7 @@ fn extract_comment(span: Span, context: &RewriteContext<'_>, shape: Shape) -> Op
             "{indent}{comment}{indent}",
             indent = shape.indent.to_string_with_newline(context.config)
         )),
-        _ => None,
+        Ok(_) | Err(_) => None,
     }
 }
 
@@ -1530,7 +1540,10 @@ pub(crate) fn can_be_overflowed_expr(
         ast::ExprKind::MacCall(ref mac) => {
             match (mac.args.delim, context.config.overflow_delimited_expr()) {
                 (Delimiter::Bracket, true) | (Delimiter::Brace, true) => true,
-                _ => context.use_block_indent() && args_len == 1,
+                (Delimiter::Bracket | Delimiter::Brace, false)
+                | (Delimiter::Parenthesis | Delimiter::Invisible(_), _) => {
+                    context.use_block_indent() && args_len == 1
+                }
             }
         }
 
@@ -1694,7 +1707,7 @@ fn rewrite_index(
         Ok(ref index_str) if !index_str.contains('\n') => {
             return Ok(format!("{expr_str}[{index_str}]"));
         }
-        _ => (),
+        Ok(_) | Err(_) => (),
     }
 
     // Try putting index on the next line and see if it fits in a single line.
@@ -2034,7 +2047,6 @@ fn rewrite_let(
         result,
         expr,
         shape,
-        &RhsAssignKind::Expr(&expr.kind, expr.span),
         RhsTactics::Default,
         comments_span,
         true,
@@ -2113,12 +2125,6 @@ fn rewrite_unary_op(
     rewrite_unary_prefix(context, op.as_str(), expr, shape)
 }
 
-pub(crate) enum RhsAssignKind<'ast> {
-    Expr(&'ast ast::ExprKind, #[allow(dead_code)] Span),
-    Bounds,
-    Ty,
-}
-
 fn rewrite_assignment(
     context: &RewriteContext<'_>,
     lhs: &ast::Expr,
@@ -2139,13 +2145,7 @@ fn rewrite_assignment(
         operator_str
     );
 
-    rewrite_assign_rhs(
-        context,
-        lhs_str,
-        rhs,
-        &RhsAssignKind::Expr(&rhs.kind, rhs.span),
-        shape,
-    )
+    rewrite_assign_rhs(context, lhs_str, rhs, shape)
 }
 
 /// Controls where to put the rhs.
@@ -2166,10 +2166,9 @@ pub(crate) fn rewrite_assign_rhs<S: Into<String>, R: Rewrite>(
     context: &RewriteContext<'_>,
     lhs: S,
     ex: &R,
-    rhs_kind: &RhsAssignKind<'_>,
     shape: Shape,
 ) -> RewriteResult {
-    rewrite_assign_rhs_with(context, lhs, ex, shape, rhs_kind, RhsTactics::Default)
+    rewrite_assign_rhs_with(context, lhs, ex, shape, RhsTactics::Default)
 }
 
 pub(crate) fn rewrite_assign_rhs_expr<R: Rewrite>(
@@ -2177,7 +2176,6 @@ pub(crate) fn rewrite_assign_rhs_expr<R: Rewrite>(
     lhs: &str,
     ex: &R,
     shape: Shape,
-    rhs_kind: &RhsAssignKind<'_>,
     rhs_tactics: RhsTactics,
 ) -> RewriteResult {
     let last_line_width =
@@ -2203,7 +2201,6 @@ pub(crate) fn rewrite_assign_rhs_expr<R: Rewrite>(
         ex,
         orig_shape,
         ex.rewrite_result(context, orig_shape),
-        rhs_kind,
         rhs_tactics,
         has_rhs_comment,
     )
@@ -2214,11 +2211,10 @@ pub(crate) fn rewrite_assign_rhs_with<S: Into<String>, R: Rewrite>(
     lhs: S,
     ex: &R,
     shape: Shape,
-    rhs_kind: &RhsAssignKind<'_>,
     rhs_tactics: RhsTactics,
 ) -> RewriteResult {
     let lhs = lhs.into();
-    let rhs = rewrite_assign_rhs_expr(context, &lhs, ex, shape, rhs_kind, rhs_tactics)?;
+    let rhs = rewrite_assign_rhs_expr(context, &lhs, ex, shape, rhs_tactics)?;
     Ok(lhs + &rhs)
 }
 
@@ -2227,7 +2223,6 @@ pub(crate) fn rewrite_assign_rhs_with_comments<S: Into<String>, R: Rewrite + Spa
     lhs: S,
     ex: &R,
     shape: Shape,
-    rhs_kind: &RhsAssignKind<'_>,
     rhs_tactics: RhsTactics,
     between_span: Span,
     allow_extend: bool,
@@ -2242,7 +2237,7 @@ pub(crate) fn rewrite_assign_rhs_with_comments<S: Into<String>, R: Rewrite + Spa
     } else {
         shape
     };
-    let rhs = rewrite_assign_rhs_expr(context, &lhs, ex, shape, rhs_kind, rhs_tactics)?;
+    let rhs = rewrite_assign_rhs_expr(context, &lhs, ex, shape, rhs_tactics)?;
     if contains_comment {
         let rhs = rhs.trim_start();
         combine_strs_with_missing_comments(context, &lhs, rhs, between_span, shape, allow_extend)
@@ -2256,7 +2251,6 @@ fn choose_rhs<R: Rewrite>(
     expr: &R,
     shape: Shape,
     orig_rhs: RewriteResult,
-    _rhs_kind: &RhsAssignKind<'_>,
     rhs_tactics: RhsTactics,
     has_rhs_comment: bool,
 ) -> RewriteResult {
@@ -2265,7 +2259,7 @@ fn choose_rhs<R: Rewrite>(
         Ok(ref new_str) if !new_str.contains('\n') && unicode_str_width(new_str) <= shape.width => {
             Ok(format!(" {new_str}"))
         }
-        _ => {
+        Ok(_) | Err(_) => {
             // Expression did not fit on the same line as the identifier.
             // Try splitting the line and see if that works better.
             let new_shape = shape_from_rhs_tactic(context, shape, rhs_tactics)

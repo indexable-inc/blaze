@@ -319,8 +319,10 @@ macro_rules! admit_code_extent {
         let code_extent: $crate::plain::extent::CodeExtent<'_> = $extent;
         {
             struct StoreCode<'a>($crate::plain::extent::CodeExtent<'a>);
-            // SAFETY: only the store can construct CodeExtent. The family check
-            // preserves the exact authenticated slice and its mapping lifetime.
+            // SAFETY: CodeExtent's private field comes from a CodeRecord family
+            // check on a range of a proved segment. into_bytes consumes that
+            // wrapper and returns the very same immutable mapped slice for 'a.
+            // No caller-supplied replacement bytes or lifetime extension occur here.
             unsafe impl<'a> ::$tier::record::AuthenticatedCode<'a> for StoreCode<'a> {
                 fn into_bytes(self) -> &'a [u8] {
                     $crate::plain::extent::CodeExtent::bytes(self.0)

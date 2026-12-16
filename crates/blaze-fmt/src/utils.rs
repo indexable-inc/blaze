@@ -300,7 +300,7 @@ fn is_skip(meta_item: &MetaItem) -> bool {
         MetaItemKind::List(ref l) => {
             meta_item.has_name(sym::cfg_attr) && l.len() == 2 && is_skip_nested(&l[1])
         }
-        _ => false,
+        MetaItemKind::NameValue(_) => false,
     }
 }
 
@@ -362,7 +362,10 @@ pub(crate) fn semicolon_for_stmt(
             _ => true,
         },
         ast::StmtKind::Expr(..) => false,
-        _ => true,
+        ast::StmtKind::Let(_)
+        | ast::StmtKind::Item(_)
+        | ast::StmtKind::Empty
+        | ast::StmtKind::MacCall(_) => true,
     }
 }
 
@@ -370,7 +373,11 @@ pub(crate) fn semicolon_for_stmt(
 pub(crate) fn stmt_expr(stmt: &ast::Stmt) -> Option<&ast::Expr> {
     match stmt.kind {
         ast::StmtKind::Expr(ref expr) => Some(expr),
-        _ => None,
+        ast::StmtKind::Let(_)
+        | ast::StmtKind::Item(_)
+        | ast::StmtKind::Semi(_)
+        | ast::StmtKind::Empty
+        | ast::StmtKind::MacCall(_) => None,
     }
 }
 
@@ -683,7 +690,14 @@ pub(crate) fn trim_left_preserve_layout(
                     None
                 }
                 FullCodeCharKind::InString | FullCodeCharKind::EndString => None,
-                _ => prefix_space_width,
+                FullCodeCharKind::Normal
+                | FullCodeCharKind::StartComment
+                | FullCodeCharKind::InComment
+                | FullCodeCharKind::EndComment
+                | FullCodeCharKind::StartStringCommented
+                | FullCodeCharKind::EndStringCommented
+                | FullCodeCharKind::InStringCommented
+                | FullCodeCharKind::StartString => prefix_space_width,
             }
         })
         .min()?;

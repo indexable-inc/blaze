@@ -197,7 +197,9 @@ impl<D: Driver, S: Allocator + Clone> PlainStore<D, S> {
             let proved = core.mapped_at(at);
             let seg = *proved.seg();
             let sidecar = core.sidecar_ref_for(&seg);
-            let replaced = table.insert(
+            // A prior refresh may have unwound before publishing len. Never
+            // retire an entry that find_pass already lent, even on failure.
+            let inserted = table.try_insert(
                 at,
                 Mapped {
                     seg,
@@ -207,7 +209,7 @@ impl<D: Driver, S: Allocator + Clone> PlainStore<D, S> {
                     live: AtomicBool::new(is_live(&seg)),
                 },
             );
-            assert!(replaced.is_none(), "the table is insert-only: index {at} is inserted once");
+            assert!(inserted.is_ok(), "the table is insert-only: index {at} is inserted once");
         }
         // A replacement may itself be an old, resurrected mapping. Activate all
         // such rows before retiring anything, just as for newly inserted rows.
@@ -263,28 +265,16 @@ impl<D: Driver, S: Allocator + Clone> PlainStore<D, S> {
                 }
                 if let Some(i) = mapped.probe(self.sidecars.as_ref(), key) {
                     let run = mapped.run();
-                    // SAFETY: the table is insert-only: each index is inserted once, under the
-                    // writer's lock, and never removed or replaced, so the shared table never
-                    // retires the allocation of a value while the map lives; values are boxed
-                    // one by one and a resize moves pointers, not values. The map lives as long as
-                    // `self`, so the value outlives the guard's borrow for `&self`'s lifetime.
-                    // Its mapping's bytes are the segment's for as long as the clone lives.
+                    // SAFETY: SharedMap boxes each entry and resizes by copying pointers.
+                    // refresh uses only try_insert, so even a duplicate cannot retire the
+                    // box. The pin acquired the published entry, which stays allocated for
+                    // &self. Its Mapping retains the immutable bytes and live is atomic.
                     let mapped: &Mapped = unsafe { &*(mapped as *const Mapped) };
                     return Some((mapped, Entry::read(&run[i * ENTRY..(i + 1) * ENTRY])));
                 }
             }
         }
         None
-    }
-
-    /// The lane at `id`.
-    fn lane_at(&self, id: LaneId) -> &Lock<Lane> {
-        let lanes = self.lanes.pin();
-        let lane = lanes.get(&id.0).expect("a lane id is made with its lane");
-        // SAFETY: as for `table` in `find`: `lanes` is insert-only (each index inserted once,
-        // by `lane`, never removed or replaced), its values allocated one by one, and the map
-        // lives as long as `self`.
-        unsafe { &*(lane.as_ref() as *const Lock<Lane>) }
     }
 
     /// A new lane, for one worker: its puts touch only it until the commit. A worker that puts
@@ -344,7 +334,8 @@ impl<D: Driver, S: Allocator + Clone> PlainStore<D, S> {
         if let Some(answer) = committed() {
             return answer;
         }
-        let mut state = self.lane_at(lane).lock();
+        let lanes = self.lanes.pin();
+        let mut state = lanes.get(&lane.0).expect("a lane id is made with its lane").lock();
         if let Some((kept_tag, kept)) = state.flushing.iter().flat_map(|it| it.iter()).filter(|it| it.batch().namespace() == namespace).find_map(|it| it.get(&key)) {
             if kept_tag == tag && kept == value {
                 return Ok(Put::Same);
@@ -363,7 +354,8 @@ impl<D: Driver, S: Allocator + Clone> PlainStore<D, S> {
     /// The record under `key` in `lane`'s puts not yet committed, in `self.reads`' order,
     /// copied into `frame`; the frame back on a miss.
     fn lane_copy<A: Allocator>(&self, lane: LaneId, key: &Key, frame: A) -> Result<(Tag, Vec<u8, A>), A> {
-        let state = self.lane_at(lane).lock();
+        let lanes = self.lanes.pin();
+        let state = lanes.get(&lane.0).expect("a lane id is made with its lane").lock();
         match state.get_any(&self.reads, key) {
             Some((tag, bytes)) => {
                 let mut out = Vec::with_capacity_in(bytes.len(), frame);
@@ -425,8 +417,9 @@ impl<D: Driver, S: Allocator + Clone> PlainStore<D, S> {
             self.refresh(&writer);
             self.released.fetch_add(1, Ordering::Release);
         }
+        let lanes = self.lanes.pin();
         for (id, flushing) in taken {
-            let mut state = self.lane_at(LaneId(id)).lock();
+            let mut state = lanes.get(&id).expect("a flushed lane remains registered").lock();
             state.flushing = None;
             if outcome.is_err() {
                 // Given back, ahead of the puts made while the commit ran.
@@ -492,7 +485,8 @@ impl<D: Driver, S: Allocator + Clone> Store for PlainStore<D, S> {
         let mut found = self.find(&self.reads, &key.id());
         if found.is_none() {
             if let Some(lane) = self.own_lane() {
-                if self.lane_at(lane).lock().get_any(&self.reads, &Key(key.id())).is_some() {
+                let lanes = self.lanes.pin();
+                if lanes.get(&lane.0).expect("a thread owns a registered lane").lock().get_any(&self.reads, &Key(key.id())).is_some() {
                     return Err(StoreError::Uncommitted { tag: K::TAG, key: key.id() });
                 }
             }

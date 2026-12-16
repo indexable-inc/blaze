@@ -157,7 +157,7 @@ pub fn seek_from<'a>(
             guesses += 1;
             match moved {
                 Some(Ordering::Less) => lo + FENCE,
-                _ => hi - 1 - FENCE,
+                Some(Ordering::Greater) | Some(Ordering::Equal) | None => hi - 1 - FENCE,
             }
         } else {
             lo + (hi - lo) / 2

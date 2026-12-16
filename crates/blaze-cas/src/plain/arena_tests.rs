@@ -307,7 +307,7 @@ fn sweep(tape: &Tape, reader: &Reader<'_>, put: &BTreeSet<u32>, committed: &BTre
             Some(bytes) if bytes != value(n).as_slice() => return Err(oracle(ArenaBroken::OtherBytes { key: n, through: Through::Snapshot })),
             Some(_) if !was => return Err(oracle(ArenaBroken::Later { key: n, arena_seen, segments })),
             None if was => return Err(oracle(ArenaBroken::Absent { key: n, arena_seen, segments })),
-            _ => {}
+            Some(_) | None => {}
         }
         if got.is_some() && !committed.contains(&n) {
             tape.reached("a key put and not committed was read through a snapshot");
@@ -374,7 +374,7 @@ fn after_kill(lent: &Store<'_>, committed: &BTreeSet<u32>, lost: &BTreeSet<u32>)
             Some(got) if got.bytes != value(n).as_slice() => return Err(oracle(ArenaBroken::OtherBytes { key: n, through: Through::AfterKill })),
             Some(_) if lost.contains(&n) && !committed.contains(&n) => return Err(oracle(ArenaBroken::KeptUncommitted { key: n })),
             None if committed.contains(&n) => return Err(oracle(ArenaBroken::Lost { key: n })),
-            _ => {}
+            Some(_) | None => {}
         }
     }
     Ok(())

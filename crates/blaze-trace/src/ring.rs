@@ -199,13 +199,6 @@ impl<A: Allocator> Lines<A> {
     fn word(&self, at: usize) -> &AtomicU64 {
         &self.lines[at / LINE].0[at % LINE]
     }
-
-    /// Every word, in order.
-    fn all(&self) -> &[AtomicU64] {
-        // SAFETY: `Line` is `repr(C)`, 8 words of 8 bytes aligned to 64: no padding, so `count`
-        // lines are `count * LINE` words in a row, borrowed for as long as `self` is.
-        unsafe { core::slice::from_raw_parts(self.lines.as_ptr().cast::<AtomicU64>(), self.lines.len() * LINE) }
-    }
 }
 
 impl<A: Allocator> Cells for Lines<A> {
@@ -535,8 +528,8 @@ impl<A: Allocator + Clone, const W: usize> Emitter<A, W> {
 
     /// `lanes` rings of `len` entries from `alloc`, under `limits` (a simulation's drawn caps).
     pub fn new_limited_in(lanes: usize, len: u64, limits: EmitterLimits, alloc: A) -> Result<Emitter<A, W>, EmitterError> {
-        // Simulation limits can only narrow the shipped bounds. In particular, the unchecked
-        // slot stores require that neither the stride nor the complete allocation wraps.
+        // Simulation limits can only narrow the shipped bounds. Neither the stride nor the
+        // complete allocation may wrap.
         if !matches!(W, 4 | 8)
             || !(1..=limits.most_lanes.min(MOST_LANES)).contains(&lanes)
             || !len.is_power_of_two()
@@ -580,10 +573,11 @@ impl<A: Allocator, const W: usize> Emitter<A, W> {
                 let lane = Lane(index as u32);
                 let ring = self.ring(lane);
                 let next = self.cells.load(ring.head(), Ordering::Relaxed);
-                let words = &self.cells.all()[ring.base..ring.base + Ring::<W>::words(self.len)];
+                let start = ring.base / LINE;
+                let lines = &self.cells.lines.as_slice()[start..start + Ring::<W>::words(self.len) / LINE];
                 // The first push opens its block whatever its number: the last producer's
                 // frontier was its own thread's.
-                return Ok(Producer { emitter: self, words, mask: self.len - 1, block: ring.block(), lane, next, open: next });
+                return Ok(Producer { emitter: self, lines, mask: self.len - 1, block: ring.block(), lane, next, open: next });
             }
         }
         Err(EmitterError::Full { lanes: self.states.len() })
@@ -629,8 +623,8 @@ impl<A: Allocator, const W: usize> Emitter<A, W> {
 /// ends the lane (a `Release` store, so the reader that sees `Ended` sees every entry before).
 pub struct Producer<'e, A: Allocator, const W: usize> {
     emitter: &'e Emitter<A, W>,
-    /// The ring's own words: its head slot, then its `len` slots.
-    words: &'e [AtomicU64],
+    /// The ring's own lines: its head slot, then its `len` slots, rounded up to whole lines.
+    lines: &'e [Line],
     /// `len - 1`: a slot's number from an entry's.
     mask: u64,
     block: u64,
@@ -663,19 +657,17 @@ impl<A: Allocator, const W: usize> Producer<'_, A, W> {
         if n == self.open {
             self.open_block(n);
         }
-        // In locals: the stores below may not be assumed apart from `self`, which would be read
-        // again after each.
-        let words = self.words;
-        let at = W * (1 + (n & self.mask) as usize);
-        // SAFETY: `words` is the ring's `Ring::words(len)` words, at least `W * (1 + len)`, and
-        // `at + W <= W * (1 + len)` because `n & mask < len`; the head is word 0.
-        unsafe {
-            for (w, value) in payload.iter().enumerate() {
-                words.get_unchecked(at + 1 + w).store(*value, Ordering::Relaxed);
-            }
-            words.get_unchecked(at).store(stamp(n), Ordering::Relaxed);
-            words.get_unchecked(0).store(n + 1, Ordering::Release);
+        // Slot zero holds the head. shape guarantees whole slots per line and P + 1 == W.
+        let lines = self.lines;
+        let index = 1 + (n & self.mask) as usize;
+        let per_line = LINE / W;
+        let slots = lines[index / per_line].0.as_chunks::<W>().0;
+        let slot = &slots[index % per_line];
+        for (word, value) in slot[1..].iter().zip(payload) {
+            word.store(*value, Ordering::Relaxed);
         }
+        slot[0].store(stamp(n), Ordering::Relaxed);
+        lines[0].0[0].store(n + 1, Ordering::Release);
         self.next = n + 1;
         n
     }
@@ -687,7 +679,7 @@ impl<A: Allocator, const W: usize> Producer<'_, A, W> {
         // represent its successor: a wrapped head would invalidate outstanding drains.
         assert!(n < u64::MAX, "ring entry number exhausted");
         let end = (n | (self.block - 1)).saturating_add(1);
-        self.words[FRONTIER].store(end, Ordering::Relaxed);
+        self.lines[0].0[FRONTIER].store(end, Ordering::Relaxed);
         fence(Ordering::Release);
         self.open = end;
     }
