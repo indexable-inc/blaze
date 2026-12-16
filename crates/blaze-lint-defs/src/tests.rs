@@ -68,7 +68,9 @@ fn blaze_is_a_tool_with_its_lints_and_group() {
     let lint = lint("blaze::const_impure").expect("blaze's lint");
     assert_eq!(lint.default_level, Level::Warn);
     // Pin the registered tool lint count independently of the generated index.
-    assert_eq!(blaze_lints().len(), 344);
+    assert_eq!(blaze_lints().len(), 347);
+    assert_eq!(index::LINT_COUNT, 1460);
+    assert_eq!(groups().len(), 32);
     assert_eq!(crate::lint("blaze::redundant_auto_derive").expect("blaze::redundant_auto_derive").default_level, Level::Warn);
     assert_eq!(crate::lint("blaze::duplicate_container").expect("blaze::duplicate_container").default_level, Level::Allow);
     assert_eq!(crate::lint("blaze::chained_str_match").expect("blaze::chained_str_match").default_level, Level::Warn);
@@ -82,6 +84,7 @@ fn blaze_is_a_tool_with_its_lints_and_group() {
         ["blaze::const_impure", "blaze::dead", "blaze::test_only", "blaze::cfg_only", "blaze::vecreport"]
     );
     let general = group("blaze::general").expect("blaze's general group");
+    assert_eq!(general.lints.len(), 123);
     let internal = group("blaze::internal").expect("blaze's internal group");
     let pedantic = group("blaze::pedantic_perf").expect("blaze's pedantic_perf group");
     let edition = group("blaze::edition").expect("blaze's edition group");
@@ -168,6 +171,9 @@ fn blaze_is_a_tool_with_its_lints_and_group() {
         "blaze::manual_cap_threading",
         "blaze::non_linear_transfer",
         "blaze::incomplete_key_hash_destructure",
+        "blaze::unchecked_align_round",
+        "blaze::branded_alloc_new",
+        "blaze::unchecked_slice_copy_cast",
         // A dependency doing what the workspace did not grant it.
         "blaze::dependency_capability",
         "blaze::dependency_unsafe",
@@ -1190,6 +1196,9 @@ fn high_perf_warn_by_default_lints_are_registered_in_general() {
         "bool_state_across_try",
         "lossy_io_in_digest",
         "nested_linear_scan",
+        "unchecked_align_round",
+        "branded_alloc_new",
+        "unchecked_slice_copy_cast",
     ] {
         let full = format!("blaze::{short}");
         let entry = lint(&full).unwrap_or_else(|| panic!("missing lint `{full}`"));
@@ -1201,12 +1210,15 @@ fn high_perf_warn_by_default_lints_are_registered_in_general() {
 }
 
 #[test]
-fn budget_state_digest_and_scan_ids_round_trip_through_the_store() {
-    const IDS: [LintId; 4] = [
+fn correctness_lint_ids_round_trip_through_the_store() {
+    const IDS: [LintId; 7] = [
         LintId::named("blaze::fail_open_budget_break"),
         LintId::named("blaze::bool_state_across_try"),
         LintId::named("blaze::lossy_io_in_digest"),
         LintId::named("blaze::nested_linear_scan"),
+        LintId::named("blaze::unchecked_align_round"),
+        LintId::named("blaze::branded_alloc_new"),
+        LintId::named("blaze::unchecked_slice_copy_cast"),
     ];
     let store = Store::default();
     for id in IDS {

@@ -40,9 +40,10 @@ pub const ALLOWED_STATICS: [AllowedStatic; 5] = [
     AllowedStatic { krate: "blaze-trace", name: "PROFILE", why: Allowed::ProfileRing },
 ];
 
-// A file's rows are a bit each in the low 15 bits of `Scope::statics` (bit 15 is reserved in
-// `Scope::key` for `in_hermetic`).
-const _: () = assert!(ALLOWED_STATICS.len() <= 15, "the allowed statics fit Scope::statics");
+// The driver passes crate facts through Scope::statics. Bit 15 in Scope::key
+// belongs to in_hermetic. Keep the owner flag disjoint from every static row.
+pub(crate) const BLAZE_OWN: u16 = 1 << 14;
+const _: () = assert!(ALLOWED_STATICS.len() <= 14, "the allowed statics fit Scope::statics");
 
 /// Whether `path` (relative to the workspace's root) belongs to `bstd::procs::hermetic`, the one
 /// module allowed to invoke the OS's `sandbox-exec` binary directly (`Rule::RawSandboxExec`).
@@ -69,15 +70,18 @@ pub fn is_format_core_path(path: &str) -> bool {
     rest.starts_with("blaze-format-core/")
 }
 
-/// The rows of the crate the file at `path` (relative to the workspace's root,
-/// `crates/<crate>/..`) is in, as [`crate::Scope::statics`]'s mask; none for a file outside
-/// `crates/`.
+/// The allowed static rows and branded allocator ownership bit for a
+/// workspace-relative file, packed for [`crate::Scope::statics`].
 pub fn statics_of_path(path: &str) -> u16 {
-    let Some(rest) = path.strip_prefix("crates/") else { return 0 };
-    let mut mask = 0u16;
+    let Some(rest) = path.strip_prefix("crates/").or_else(|| path.strip_prefix("crates\\")) else {
+        return 0;
+    };
+    let in_crate = |name: &str| {
+        rest.strip_prefix(name).is_some_and(|after| after.starts_with('/') || after.starts_with('\\'))
+    };
+    let mut mask = if in_crate("blaze-own") { BLAZE_OWN } else { 0 };
     for (at, row) in ALLOWED_STATICS.iter().enumerate() {
-        let in_crate = rest.strip_prefix(row.krate).is_some_and(|after| after.starts_with('/'));
-        if in_crate {
+        if in_crate(row.krate) {
             mask |= 1 << at;
         }
     }

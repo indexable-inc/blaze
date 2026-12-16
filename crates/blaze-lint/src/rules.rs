@@ -72,6 +72,9 @@ pub(crate) mod manual_option_result_combinator;
 pub(crate) mod manual_state_machine;
 pub(crate) mod manual_wire_codec;
 pub(crate) mod nested_linear_scan;
+mod unchecked_align_round;
+mod branded_alloc_new;
+pub(crate) mod unchecked_slice_copy_cast;
 pub(crate) mod no_expect_many_args;
 pub(crate) mod non_linear_transfer;
 pub(crate) mod parallel_buckets;
@@ -158,6 +161,9 @@ pub(crate) const MODULES: &[&Module] = &[
     &bool_state_across_try::RULE,
     &lossy_io_in_digest::RULE,
     &nested_linear_scan::RULE,
+    &unchecked_align_round::RULE,
+    &branded_alloc_new::RULE,
+    &unchecked_slice_copy_cast::RULE,
 ];
 
 /// Precomputed bitmask of every module rule in [`RuleSet::enabled`].
@@ -586,7 +592,7 @@ pub(crate) fn path_end(view: &View<'_, '_>, mut at: usize) -> Option<(usize, usi
     }
 }
 
-const STREAM_TEMPLATES: [Template; 27] = [
+const STREAM_TEMPLATES: [Template; 30] = [
     Template::QueryOption,
     Template::RawKeyBytes,
     Template::FreestandingBound,
@@ -614,6 +620,9 @@ const STREAM_TEMPLATES: [Template; 27] = [
     Template::BoolStateAcrossTry,
     Template::LossyIoInDigest,
     Template::NestedLinearScan,
+    Template::UncheckedAlignRound,
+    Template::BrandedAllocNew,
+    Template::UncheckedSliceCopyCast,
 ];
 
 const STREAM_MASK: u128 = {
@@ -731,6 +740,9 @@ impl<'u> Stream<'u> {
         if i >= self.macro_skip_until && tok.k == K::Ident && word == W_FN
             && !tok.in_attr() && !tok.after_dot() && !tok.after_colons()
         {
+            if rules.runs(Rule::UncheckedSliceCopyCast) {
+                unchecked_slice_copy_cast::check_fn(view, &mut self.findings.sink(Template::UncheckedSliceCopyCast, alloc), i);
+            }
             if rules.runs(Rule::FailOpenBudgetBreak) {
                 fail_open_budget_break::check_fn(view, &mut self.findings.sink(Template::FailOpenBudgetBreak, alloc), i);
             }
@@ -740,6 +752,16 @@ impl<'u> Stream<'u> {
             if rules.runs(Rule::LossyIoInDigest) {
                 lossy_io_in_digest::check_fn(view, &mut self.findings.sink(Template::LossyIoInDigest, alloc), i);
             }
+        }
+        if i >= self.macro_skip_until && tok.k == K::P(b'&') && rules.runs(Rule::UncheckedAlignRound) {
+            unchecked_align_round::check_at(view, &mut self.findings.sink(Template::UncheckedAlignRound, alloc), i);
+        }
+        if i >= self.macro_skip_until && i >= self.attr_skip_until
+            && matches!(tok.k, K::Ident | K::Raw) && !tok.in_attr() && !tok.after_dot()
+            && view.scope.statics & crate::allowed::BLAZE_OWN == 0
+            && rules.runs(Rule::BrandedAllocNew) && view.path_ident(i) == Some("BrandedAlloc")
+        {
+            branded_alloc_new::check_at(view, &mut self.findings.sink(Template::BrandedAllocNew, alloc), i);
         }
         if i >= self.macro_skip_until && rules.runs(Rule::NestedLinearScan) {
             self.scans.get_or_insert_with(nested_linear_scan::Stream::new).token(view, i);
@@ -888,7 +910,7 @@ pub(crate) fn find_fn_parts(view: &View<'_, '_>, fn_idx: usize) -> Option<(usize
 
 /// First body brace or declaration semicolon. Discovery and nested-item
 /// skipping must agree even when a type or a capability list contains braces.
-fn item_terminator(view: &View<'_, '_>, mut j: usize, function: bool) -> Option<usize> {
+pub(crate) fn item_terminator(view: &View<'_, '_>, mut j: usize, function: bool) -> Option<usize> {
     let mut angles = 0usize;
     while j < view.len() {
         if view.punct(j, b'(') || view.punct(j, b'[') {

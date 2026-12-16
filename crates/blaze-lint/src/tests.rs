@@ -819,6 +819,7 @@ fn new_rules_are_off_until_named() {
     }
     assert!(Rule::HOUSE.iter().all(|rule| Step::Strict.rules().runs(*rule)));
     assert_eq!(Rule::from_name("no_async"), None);
+    assert_eq!(Rule::COUNT, 124);
     assert_eq!(Rule::ALL.len(), Rule::COUNT);
     assert!(Rule::ALL.iter().enumerate().all(|(at, rule)| rule.id() as usize == at + 1));
 }
@@ -906,6 +907,9 @@ fn edition_module_rules_follow_step_and_file_levels() {
         (Rule::BoolStateAcrossTry, Template::BoolStateAcrossTry, 119, "bool-state-across-try", "bool_state_across_try"),
         (Rule::LossyIoInDigest, Template::LossyIoInDigest, 120, "lossy-io-in-digest", "lossy_io_in_digest"),
         (Rule::NestedLinearScan, Template::NestedLinearScan, 121, "nested-linear-scan", "nested_linear_scan"),
+        (Rule::UncheckedAlignRound, Template::UncheckedAlignRound, 122, "unchecked-align-round", "unchecked_align_round"),
+        (Rule::BrandedAllocNew, Template::BrandedAllocNew, 123, "branded-alloc-new", "branded_alloc_new"),
+        (Rule::UncheckedSliceCopyCast, Template::UncheckedSliceCopyCast, 124, "unchecked-slice-copy-cast", "unchecked_slice_copy_cast"),
     ] {
         assert_eq!(rule.id(), id);
         assert_eq!(template as u16, crate::TEMPLATE_BASE + id);
@@ -915,8 +919,9 @@ fn edition_module_rules_follow_step_and_file_levels() {
         assert_eq!(rule.lint(), Some(lint_name));
         assert_eq!(Rule::from_name(name), Some(rule));
         assert_eq!(Rule::from_lint(lint_name), Some(rule));
-        assert_eq!(rule.version(), 2);
-        assert_eq!(rule.exempt(), TestBits::ANY);
+        let safety = matches!(rule, Rule::UncheckedAlignRound | Rule::BrandedAllocNew | Rule::UncheckedSliceCopyCast);
+        assert_eq!(rule.version(), if safety { 1 } else { 2 });
+        assert_eq!(rule.exempt(), if safety { TestBits::NONE } else { TestBits::ANY });
         assert!(!rule.typed());
         for (step, level) in [
             (Step::Rust, Level::Off),
@@ -964,6 +969,24 @@ fn edition_module_diagnostics_pin_ranges_kinds_and_advice() {
             "fn f() { for x in 0..8 { Vec::contains(&xs, &x); } }",
             "ufcs-linear-scan", "Vec::contains(&xs, &x)", "linear scan inside a loop",
         ),
+        (
+            Template::UncheckedAlignRound,
+            "fn round(x: usize) -> usize { (x + 7) & !7 }",
+            "fn round(x: usize) -> Option<usize> { x.checked_add(7).map(|v| v & !7) }",
+            "unchecked-align-round", "(x + 7) & !7", "checked_next_multiple_of",
+        ),
+        (
+            Template::BrandedAllocNew,
+            "fn make() { BrandedAlloc::<A>::new(a, brand); }",
+            "fn make() { BrandedAlloc::scope(a, |alloc| consume(alloc)); }",
+            "branded-alloc-new", "BrandedAlloc::<A>::new", "BrandedAlloc::scope",
+        ),
+        (
+            Template::UncheckedSliceCopyCast,
+            "fn read<T>(p: &[u8]) -> &[T] where T: Copy { unsafe { slice::from_raw_parts(p.as_ptr().cast::<T>(), 1) } }",
+            "fn read<T: Copy>(p: &[T]) -> &[T] { unsafe { slice::from_raw_parts(p.as_ptr(), p.len()) } }",
+            "unchecked-slice-copy-cast", "from_raw_parts", "FromBytes",
+        ),
     ] {
         let rules = RuleSet::only(&[template.rule()]);
         let mut out = Findings::new_in(alloc);
@@ -985,7 +1008,8 @@ fn edition_module_diagnostics_pin_ranges_kinds_and_advice() {
         }
         assert!(found(&rules, control, FILE).is_empty(), "{control}");
         for test in [TestBits::CFG, TestBits::ATTR] {
-            assert!(found(&rules, text, Scope::file(test, false, false)).is_empty(), "{text}");
+            let hits = found(&rules, text, Scope::file(test, false, false));
+            assert_eq!(hits.is_empty(), template.rule().exempt() == TestBits::ANY, "{text}");
         }
     }
 }
@@ -2186,6 +2210,9 @@ fn zir_tokens_match_text_lint_around_item_holes() {
         "    fn search() -> Result<(), E> { loop { if fuel == 0 { break; } } Ok(()) }\n",
         "    impl Db { fn commit(&mut self) -> Result<(), E> { self.busy = true; self.flush()?; self.busy = false; Ok(()) } }\n",
         "    fn scan() { for e in fs::read_dir(p)?.flatten() { Vec::contains(&seen, &e); } }\n",
+        "    fn round(x: usize) -> usize { (x + 15) & !15 }\n",
+        "    fn make() { BrandedAlloc::new(a, brand); }\n",
+        "    fn read<T: Copy>(b: &[u8]) -> &[T] { unsafe { slice::from_raw_parts(b.as_ptr().cast(), 1) } }\n",
         "    use blake3::Hasher;\n",
         "    // alloc: after the child\n}\n",
     );
@@ -2198,6 +2225,7 @@ fn zir_tokens_match_text_lint_around_item_holes() {
         Rule::LossyMapErr, Rule::SwallowedErrorCause,
         Rule::EagerOkOrConstruct, Rule::LargeResultErr,
         Rule::FailOpenBudgetBreak, Rule::BoolStateAcrossTry, Rule::LossyIoInDigest, Rule::NestedLinearScan,
+        Rule::UncheckedAlignRound, Rule::BrandedAllocNew, Rule::UncheckedSliceCopyCast,
     ]);
     let mut scratch = Vec::new();
     let mut expected = Findings::new_in(alloc);
@@ -2214,6 +2242,7 @@ fn zir_tokens_match_text_lint_around_item_holes() {
         Template::LossyMapErr, Template::SwallowedErrorCause,
         Template::EagerOkOrConstruct, Template::LargeResultErr,
         Template::FailOpenBudgetBreak, Template::BoolStateAcrossTry, Template::LossyIoInDigest, Template::NestedLinearScan,
+        Template::UncheckedAlignRound, Template::BrandedAllocNew, Template::UncheckedSliceCopyCast,
     ] {
         assert_eq!(expected.list.iter().filter(|finding| finding.template == template).count(), 1, "{template:?}");
     }
@@ -2684,6 +2713,69 @@ fn local_scan_helper_and_ufcs_survive_item_holes() {
     let alloc = blaze_own::testing::heap().alloc();
     with alloc = alloc {
         assert_partitioned_findings(text, template, &expected);
+    }
+}
+
+#[test]
+fn impl_copy_params_have_distinct_scope_key_bits() {
+    assert_eq!(crate::ScopeKey::BYTES, 32);
+    assert_eq!(FILE.impl_copy_params, 0);
+    for bit in 0..26 {
+        let scope = Scope { impl_copy_params: 1u32 << bit, ..FILE };
+        assert_eq!(scope.key().base_bits() ^ FILE.key().base_bits(), 1u128 << (101 + bit));
+    }
+}
+
+#[test]
+fn method_scope_carries_unproven_copy_params_even_without_parent_rules() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let text = "impl<A: Copy, Z: Copy, T: Copy + Pod> Buffer<A, Z, T> { fn read(&self) {} }";
+    let start = text.find("fn read").unwrap() as u32;
+    let holes = [Span::new(start, start + "fn read(&self) {}".len() as u32)];
+    let unit = Unit { text, holes: &holes, scope: FILE };
+    let mut out = Findings::new_in(alloc);
+    let parent = lint(&RuleSet::only(&[]), &unit, alloc, &mut out).expect("lint impl");
+    assert_eq!(parent.children.len(), 1);
+    assert_eq!(parent.children[0].impl_copy_params, 1 | (1 << 25));
+}
+
+#[test]
+fn impl_copy_bounds_survive_method_holes_and_stop_at_nested_functions() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let template = Template::UncheckedSliceCopyCast;
+    for (text, expected) in [
+        (
+            "impl<T: Copy> Buffer<T> {
+                fn read(&self) -> &[T] { unsafe { core::mem::transmute(self.bytes()) } }
+            }",
+            true,
+        ),
+        (
+            "impl<T: Copy + Pod> Buffer<T> {
+                fn read(&self) -> &[T] { unsafe { core::mem::transmute(self.bytes()) } }
+            }",
+            false,
+        ),
+        (
+            "impl<T: Copy> Buffer<T> {
+                fn read(&self) -> &[T] where T: Pod { unsafe { core::mem::transmute(self.bytes()) } }
+            }",
+            false,
+        ),
+        (
+            "impl<T: Copy> Buffer<T> {
+                fn read(&self) {
+                    fn inner<T>(bytes: &[u8]) -> &[T] { unsafe { core::mem::transmute(bytes) } }
+                }
+            }",
+            false,
+        ),
+    ] {
+        let start = text.find("transmute").unwrap() as u32;
+        let hit = (template, start, start + "transmute".len() as u32);
+        with alloc = alloc {
+            assert_partitioned_findings(text, template, expected.then_some(hit).as_slice());
+        }
     }
 }
 

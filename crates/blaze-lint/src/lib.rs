@@ -604,6 +604,12 @@ pub enum Rule {
     LossyIoInDigest = 120,
     /// A loop performs a linear search via UFCS or a visible helper.
     NestedLinearScan = 121,
+    /// Alignment rounding can overflow before the low bits are cleared.
+    UncheckedAlignRound = 122,
+    /// A caller constructs a brand outside the generative scope.
+    BrandedAllocNew = 123,
+    /// Reinterpreting bytes as a slice needs more than a Copy bound.
+    UncheckedSliceCopyCast = 124,
 }
 
 impl Rule {
@@ -829,9 +835,9 @@ impl Rule {
             Rule::ConstantTime => ("constant-time", Some("constant_time"), 1, TestBits::ANY),
             Rule::UnprovenUnsafe => ("unproven-unsafe", Some("unproven_unsafe"), 3, TestBits::ANY),
             Rule::WildcardEnumMatch => ("wildcard-enum-match", Some("wildcard_enum_match"), 3, TestBits::NONE),
-            Rule::InterleavedBumpVecPush => ("interleaved-bump-vec-push", Some("interleaved_bump_vec_push"), 4, TestBits::ANY),
-            Rule::QuadraticLoopOp => ("quadratic-loop-op", Some("quadratic_loop_op"), 4, TestBits::ANY),
-            Rule::MaxComplexityAttr => ("max-complexity-attr", Some("max_complexity_attr"), 5, TestBits::ANY),
+            Rule::InterleavedBumpVecPush => ("interleaved-bump-vec-push", Some("interleaved_bump_vec_push"), 5, TestBits::ANY),
+            Rule::QuadraticLoopOp => ("quadratic-loop-op", Some("quadratic_loop_op"), 5, TestBits::ANY),
+            Rule::MaxComplexityAttr => ("max-complexity-attr", Some("max_complexity_attr"), 6, TestBits::ANY),
             Rule::EagerOkOrConstruct => ("eager-ok-or-construct", Some("eager_ok_or_construct"), 1, TestBits::ANY),
             Rule::LargeResultErr => ("large-result-err", Some("large_result_err"), 1, TestBits::ANY),
             Rule::DiscardedError | Rule::PathBySpelling | Rule::HostTargetFact | Rule::CapabilityShadowed
@@ -849,7 +855,8 @@ impl Rule {
             | Rule::BlazeEditionMacroRules | Rule::BlazeEditionDerefImpl | Rule::BlazeEditionManualFuture
             | Rule::BlazeEditionAsCast | Rule::DuplicateContainer | Rule::ChainedStrMatch | Rule::RedundantAutoDerive
             | Rule::SilentStoreErrorDrop | Rule::IncompleteKeyHashDestructure | Rule::LossyMapErr
-            | Rule::FailOpenBudgetBreak | Rule::BoolStateAcrossTry | Rule::LossyIoInDigest | Rule::NestedLinearScan => {
+            | Rule::FailOpenBudgetBreak | Rule::BoolStateAcrossTry | Rule::LossyIoInDigest | Rule::NestedLinearScan
+            | Rule::UncheckedAlignRound | Rule::BrandedAllocNew | Rule::UncheckedSliceCopyCast => {
                 let Some(module) = rules::module(self) else { panic!("module rule missing from MODULES") };
                 (module.name, Some(module.lint), module.version, module.exempt)
             }
@@ -1223,6 +1230,9 @@ pub enum Template {
     BoolStateAcrossTry = 1119,
     LossyIoInDigest = 1120,
     NestedLinearScan = 1121,
+    UncheckedAlignRound = 1122,
+    BrandedAllocNew = 1123,
+    UncheckedSliceCopyCast = 1124,
 }
 
 impl Template {
@@ -1358,7 +1368,8 @@ impl Template {
             | Template::DuplicateContainer | Template::ChainedStrMatch | Template::RedundantAutoDerive
             | Template::SilentStoreErrorDrop | Template::IncompleteKeyHashDestructure | Template::LossyMapErr
             | Template::FailOpenBudgetBreak | Template::BoolStateAcrossTry | Template::LossyIoInDigest
-            | Template::NestedLinearScan => {
+            | Template::NestedLinearScan
+            | Template::UncheckedAlignRound | Template::BrandedAllocNew | Template::UncheckedSliceCopyCast => {
                 let Some(module) = rules::by_template(self) else { panic!("template missing from MODULES") };
                 (module.rule, module.name)
             }
@@ -1660,8 +1671,8 @@ pub struct Scope {
     /// The IO module names the file makes its own ([`OwnHeads`]): a bare head of one (`io::x`)
     /// is the crate's module there, which `sans-io-core` does not report.
     pub own_heads: OwnHeads,
-    /// The rows of [`ALLOWED_STATICS`] of the file's crate, a bit each ([`statics_of_path`]):
-    /// the statics `process-static` does not report there.
+    /// Crate facts from [`statics_of_path`]. Bits 0..14 select [`ALLOWED_STATICS`]
+    /// and bit 14 identifies the implementation of branded allocation.
     pub statics: u16,
     /// An ancestor item carries `#[blaze::lock_exception(..)]` (D179): the locks the item
     /// constructs have their reason, which `lock-without-reason` reads.
@@ -1699,6 +1710,8 @@ pub struct Scope {
     pub(crate) cap_types: u16,
     /// The enclosing file or module imports a digest API.
     pub(crate) has_digest_context: bool,
+    /// Enclosing impl parameters A..=Z with Copy but no byte-validity proof.
+    pub(crate) impl_copy_params: u32,
     pub context: Context,
 }
 
@@ -1769,6 +1782,7 @@ impl Scope {
             battery_bound: 0,
             cap_types: 0,
             has_digest_context: false,
+            impl_copy_params: 0,
             context: Context {
                 clone_above: Walk::NONE,
                 clone_after: None,
@@ -1909,7 +1923,8 @@ impl Scope {
             | (self.unsafe_proven as u128) << 82
             | (self.blaze_edition as u128) << 83
             | (self.cap_types as u128) << 84
-            | (self.has_digest_context as u128) << 100;
+            | (self.has_digest_context as u128) << 100
+            | ((self.impl_copy_params & 0x03FF_FFFF) as u128) << 101;
         let lo = base.to_le_bytes();
         let hi = self.battery_bound.to_le_bytes();
         let mut out = [0u8; ScopeKey::BYTES];
@@ -2084,7 +2099,7 @@ impl RuleSet {
     /// the wrong width (rule 21).
     pub fn id(&self) -> [u8; 32] {
         // Shared token and suppression semantics affect partial rule sets too.
-        let mut hasher = blaze_blake3::Hasher::new_derive_key("blaze-lint rule set 4");
+        let mut hasher = blaze_blake3::Hasher::new_derive_key("blaze-lint rule set 5");
         hasher.update(&(Rule::COUNT as u32).to_le_bytes());
         for rule in Rule::ALL {
             if self.runs(rule) {
@@ -2180,7 +2195,7 @@ impl Step {
         Rule::ManualOptionResultCombinator,
     ];
     /// The rules of [`Step::Edition`].
-    pub const EDITION: [Rule; 51] = [
+    pub const EDITION: [Rule; 54] = [
         Rule::UnsafeComment,
         Rule::Untyped,
         Rule::Recursion,
@@ -2232,6 +2247,9 @@ impl Step {
         Rule::BoolStateAcrossTry,
         Rule::LossyIoInDigest,
         Rule::NestedLinearScan,
+        Rule::UncheckedAlignRound,
+        Rule::BrandedAllocNew,
+        Rule::UncheckedSliceCopyCast,
     ];
 
     /// The step as configuration writes it (`rust`, `suggest`, `edition`, `strict`).
@@ -2299,7 +2317,10 @@ impl Step {
                 .with(Rule::FailOpenBudgetBreak)
                 .with(Rule::BoolStateAcrossTry)
                 .with(Rule::LossyIoInDigest)
-                .with(Rule::NestedLinearScan),
+                .with(Rule::NestedLinearScan)
+                .with(Rule::UncheckedAlignRound)
+                .with(Rule::BrandedAllocNew)
+                .with(Rule::UncheckedSliceCopyCast),
         }
     }
 
@@ -2326,6 +2347,9 @@ impl Step {
             .with(Rule::BoolStateAcrossTry, edition_error)
             .with(Rule::LossyIoInDigest, edition_error)
             .with(Rule::NestedLinearScan, edition_error)
+            .with(Rule::UncheckedAlignRound, edition_error)
+            .with(Rule::BrandedAllocNew, edition_error)
+            .with(Rule::UncheckedSliceCopyCast, edition_error)
             .with(Rule::CostContract, Level::Error)
             .with(Rule::CapabilityInSansIo, Level::Error)
             .with(Rule::LocalBorrowAcrossDo, Level::Error)
