@@ -53,74 +53,62 @@ pub(crate) mod run {
 
     use super::{Isa, Os, RelocTo, bump, emitted_for};
     use crate::tests::run::place_all;
+    use crate::tls_tests::Key;
 
-    unsafe extern "C" {
-        pub(crate) fn pthread_key_create(key: *mut usize, destructor: Option<unsafe extern "C" fn(*mut u8)>) -> i32;
-        pub(crate) fn pthread_getspecific(key: usize) -> *mut u8;
-        fn pthread_setspecific(key: usize, value: *const u8) -> i32;
-        fn calloc(count: usize, size: usize) -> *mut u8;
-    }
-
-    /// D2's descriptor: `key`, `root`, `count`, `cap`, `vars` (the test's getter reads only
-    /// `key`; the sequence reads `root`).
+    /// D2 descriptor. The sequence reads root and the getter uses the owned key.
     #[repr(C)]
     pub(crate) struct Desc {
-        pub(crate) key: u64,
-        pub(crate) root: u64,
-        pub(crate) count: u64,
-        pub(crate) cap: u64,
-        pub(crate) vars: u64,
+        pub(crate) key: Key,
+        root: u64,
+        count: u64,
+        cap: u64,
+        vars: u64,
     }
 
     impl Desc {
-        /// A descriptor of a fresh pthread key, leaked for the test.
-        pub(crate) fn leaked() -> &'static Desc {
-            let mut key = 0usize;
-            // SAFETY: `key` is a live out-parameter.
-            assert_eq!(unsafe { pthread_key_create(&mut key, None) }, 0);
-            Box::leak(Box::new(Desc { key: key as u64, root: key as u64 * 8, count: 1, cap: 1, vars: 0 }))
+        pub(crate) fn new() -> Self {
+            let key = Key::new();
+            Self { root: key.offset() as u64, key, count: 1, cap: 1, vars: 0 }
         }
+    }
+
+    /// The one-place fixture uses a 32-byte D2 header, one slot and its own aligned copy.
+    #[repr(C)]
+    struct Table {
+        header: [u64; 4],
+        slot: *mut u8,
+        copy: u64,
     }
 
     std::thread_local! {
-        /// The getter's calls on this thread (per thread, so tests running at once do not mix).
+        static TABLE: Cell<Table> = const { Cell::new(Table {
+            header: [1, 0, 0, 0], slot: core::ptr::null_mut(), copy: 0,
+        }) };
         pub(crate) static GETTER_CALLS: Cell<u64> = const { Cell::new(0) };
     }
 
-    /// D2's getter contract, cut to what the test needs: a table of 16 slots (header 32 bytes),
-    /// made on the thread's first call, and a zeroed 8-byte copy per index. Leaks at thread exit
-    /// (the test's key has no destructor).
-    pub(crate) extern "C" fn getter(desc: *const Desc, index: u64, root_at: *mut *mut u8) -> *mut u8 {
+    /// # Safety
+    /// The emitted slow path passes a live descriptor for this thread's only test key.
+    /// The returned copy and table stay on the calling thread until it exits.
+    pub(crate) unsafe extern "C" fn getter(desc: *const Desc, index: u64, root_at: *mut *mut u8) -> *mut u8 {
         GETTER_CALLS.with(|n| n.set(n.get() + 1));
-        assert!(index < 16, "the test's table has 16 slots");
-        // SAFETY: `desc` is the test's descriptor, leaked for the test.
-        let desc = unsafe { &*desc };
-        // SAFETY: the key was created by the test.
-        let mut table = unsafe { pthread_getspecific(desc.key as usize) };
-        if table.is_null() {
-            // SAFETY: a plain zeroed allocation of the header and 16 slots.
-            table = unsafe { calloc(1, 32 + 8 * 16) };
-            assert!(!table.is_null());
-            // SAFETY: `table` holds 32 + 128 bytes, 16-aligned; `len` is its first word.
-            unsafe { table.cast::<u64>().write(16) };
-            // SAFETY: as above.
-            assert_eq!(unsafe { pthread_setspecific(desc.key as usize, table) }, 0);
-        }
-        // SAFETY: the sequence passes the root's address, the thread's slot for the key on
-        // macOS, which now holds `table` (pthread_setspecific wrote it).
-        assert_eq!(unsafe { root_at.read() }, table, "the root the sequence found is the key's slot");
-        // SAFETY: slot `index` < 16 is inside the table.
-        let slot = unsafe { table.add(32).cast::<*mut u8>().add(index as usize) };
-        // SAFETY: as above.
-        let mut copy = unsafe { slot.read() };
-        if copy.is_null() {
-            // SAFETY: a plain zeroed 8-byte allocation.
-            copy = unsafe { calloc(1, 8) };
-            assert!(!copy.is_null());
-            // SAFETY: as above.
-            unsafe { slot.write(copy) };
-        }
-        copy
+        assert_eq!(index, 0, "only place zero is declared");
+        // SAFETY: both placements bind the descriptor by shared address through the join.
+        let key = unsafe { &(*desc).key };
+        assert_eq!(root_at, key.slot(), "the sequence found the key's slot");
+        TABLE.with(|cell| {
+            let table = cell.as_ptr();
+            // SAFETY: the fresh worker owns this initialized Cell for its whole run. No
+            // reference to its contents overlaps JIT writes. Only the slot points to copy.
+            let copy = unsafe {
+                let copy = (&raw mut (*table).copy).cast::<u8>();
+                (*table).slot = copy;
+                copy
+            };
+            key.set(table.cast());
+            assert_eq!(key.get(), table.cast::<u8>());
+            copy
+        })
     }
 
     /// `bump` run three times on each of two threads: each counts 1, 2, 3 from its own copy;
@@ -128,25 +116,23 @@ pub(crate) mod run {
     #[test]
     fn the_indexed_access_gives_each_thread_its_own_copy() {
         let func = bump();
-        let desc = Desc::leaked();
-        let key = desc.key as usize;
+        let desc = Desc::new();
         let code = emitted_for(func.view(), &[], Isa { arch: crate::Arch::Arm64, lse: true, os: Os::MacOs }).expect("emits");
         let exec = place_all(&code, |_| unreachable!(), |to| match to {
-            RelocTo::TlsDesc => desc as *const Desc as u64,
+            RelocTo::TlsDesc => &desc as *const Desc as u64,
             RelocTo::TlsGetter => getter as usize as u64,
             RelocTo::TlsIndex(0) => 0,
-            other => panic!("{other:?}"),
+            RelocTo::Static(_) | RelocTo::Vtable(_) | RelocTo::Code(_) | RelocTo::Func(_)
+            | RelocTo::SlotStub(_) | RelocTo::Routine(_) | RelocTo::TlsIndex(_) => panic!("{to:?}"),
         });
-        let entry = exec.code_address() as usize;
+        // SAFETY: bump() -> i64 uses the C ABI. Its code, key and descriptor live
+        // through both joins. Each worker accesses only its own thread-local table.
+        let f: extern "C" fn() -> u64 = unsafe { exec.as_fn() };
         let gate = std::sync::Barrier::new(2);
         let run = || {
-            // SAFETY: an emitted C function of no parameters returning an integer; its words
-            // hold the descriptor (leaked) and the getter.
-            let f = unsafe { std::mem::transmute::<usize, extern "C" fn() -> u64>(entry) };
             gate.wait();
             let counts: Vec<u64> = (0..3).map(|_| f()).collect();
-            // SAFETY: the key was created above.
-            let table = unsafe { pthread_getspecific(key) } as usize;
+            let table = desc.key.get() as usize;
             // Both threads alive here, so neither table is freed and reused for the other.
             gate.wait();
             (counts, table, GETTER_CALLS.with(Cell::get))

@@ -324,15 +324,16 @@ mod tpde_production {
             #[cfg(target_arch = "aarch64")]
             {
                 let exec = blaze_launch_rt::exec::Executable::new(&sealed.record().code, 0).unwrap();
-                // SAFETY: both pointers span len bytes in the same live array, C ABI, no relocations.
-                let mv: extern "C" fn(*mut u8, *const u8) -> *mut u8 = unsafe { exec.as_fn() };
+                // SAFETY: the sealed C memmove fixture takes two pointers and returns dst.
+                let mv: unsafe extern "C" fn(*mut u8, *const u8) -> *mut u8 = unsafe { exec.as_fn() };
                 for (dst, src) in [(2, 1), (1, 2), (1, 1)] {
                     let mut bytes: [u8; 67] = core::array::from_fn(|i| u8::try_from(i).unwrap());
                     let mut expected = bytes;
                     expected.copy_within(src..src + usize::from(len), dst);
                     let base = bytes.as_mut_ptr();
                     let to = base.wrapping_add(dst);
-                    assert_eq!(mv(to, base.wrapping_add(src)), to);
+                    // SAFETY: both ranges span len bytes of bytes, and memmove permits overlap.
+                    assert_eq!(unsafe { mv(to, base.wrapping_add(src)) }, to);
                     assert_eq!(bytes, expected, "len={len} dst={dst} src={src}");
                 }
             }
@@ -603,18 +604,23 @@ fn tbi_aarch64_zero_mask_deref_lsr56_and_canonical_cmp() {
         let compare = Executable::new(&compare.code, 0).unwrap();
         // SAFETY: these are the verified AAPCS64 bodies above, with no external relocations.
         // Both pointer and integer arguments occupy one 64-bit AAPCS64 general register.
-        let deref: extern "C" fn(u64) -> u64 = unsafe { deref.as_fn() };
-        let compare: extern "C" fn(*const u64, *const u64, *mut *const u64) -> u64 = unsafe { compare.as_fn() };
+        let deref: unsafe extern "C" fn(u64) -> u64 = unsafe { deref.as_fn() };
+        let compare: unsafe extern "C" fn(*const u64, *const u64, *mut *const u64) -> u64 = unsafe { compare.as_fn() };
         let mut words = [42u64, 0];
         let base = words.as_mut_ptr();
         let tagged = (base as u64) | (17 << 56);
-        assert_eq!(deref(tagged), 42);
+        // SAFETY: clearing the tag recovers the exposed address of two live writable words.
+        assert_eq!(unsafe { deref(tagged) }, 42);
         assert_eq!(words, [42, 17]);
         let mut out = core::ptr::null();
-        let tagged_ptr = tagged as *const u64;
-        assert_eq!(compare(tagged_ptr, base, &raw mut out), 43);
-        assert_eq!(out, base.cast_const());
-        assert_eq!(compare(tagged_ptr, core::ptr::null(), &raw mut out), 42);
+        let tagged_ptr = base.with_addr(tagged as usize).cast_const();
+        // SAFETY: the untagged first word is readable and out is writable. The second
+        // argument is only compared, so the null control is valid.
+        unsafe {
+            assert_eq!(compare(tagged_ptr, base, &raw mut out), 43);
+            assert_eq!(out, base.cast_const());
+            assert_eq!(compare(tagged_ptr, core::ptr::null(), &raw mut out), 42);
+        }
     }
 }
 
@@ -868,17 +874,26 @@ pub(crate) mod run {
         .expect("the code maps")
     }
 
-    /// Calls the function at `exec`'s first byte with four integer arguments (a function of
-    /// fewer parameters ignores the rest: AAPCS64 passes each in its own register).
+    /// Exercise AAPCS64 register bits directly. Fixtures vary in arity and width, and
+    /// some deliberately supply garbage in the high bits of narrow arguments.
     pub(crate) fn call(exec: &Executable, args: [u64; 4]) -> u64 {
-        // SAFETY: every caller's code is an emitted function of the C convention whose
-        // parameters are at most four integers and whose return is at most one integer,
-        // mapped executable for as long as `exec` lives; its literal words were filled with
-        // addresses of live functions or slot words.
-        let f = unsafe {
-            std::mem::transmute::<usize, extern "C" fn(u64, u64, u64, u64) -> u64>(exec.code_address() as usize)
-        };
-        f(args[0], args[1], args[2], args[3])
+        let result: u64;
+        // SAFETY: the live RX fixtures take inputs in x0..x3 and return at most one
+        // register in x0. Their pointers and patched targets stay live through the call.
+        // They restore SP and callee-saved registers and never unwind. Declare all C
+        // call clobbers (including LR) and permit memory and stack accesses.
+        unsafe {
+            core::arch::asm!(
+                "blr x16",
+                in("x16") exec.code_address(),
+                inlateout("x0") args[0] => result,
+                in("x1") args[1],
+                in("x2") args[2],
+                in("x3") args[3],
+                clobber_abi("C"),
+            );
+        }
+        result
     }
 }
 

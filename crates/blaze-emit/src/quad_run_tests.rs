@@ -34,6 +34,8 @@ use crate::tests::{ISA, emitted, one, run, sum_func};
 use crate::{Code, EmitError, Via, emit_with_routines};
 use blaze_launch_rt::exec::Executable;
 
+// SAFETY: these are the AArch64 compiler_builtins C signatures. Binary128 uses q
+// registers, i128 uses a register pair and comparisons return a C int.
 unsafe extern "C" {
     fn __addtf3(a: f128, b: f128) -> f128;
     fn __subtf3(a: f128, b: f128) -> f128;

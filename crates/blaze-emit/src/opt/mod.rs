@@ -61,8 +61,9 @@ pub mod stack_protect;
 pub(crate) mod x86_64;
 
 pub use lir_helpers::ScratchOrder;
+use pgo::has_backward_edge;
 pub use pgo::{
-    PgoTierClass, automatic_emit_profile, automatic_opt_tier, classify_pareto_tier,
+    EmitProfile, OptTier, PgoTierClass, automatic_emit_profile, automatic_opt_tier, classify_pareto_tier,
     classify_pareto_tier_for_mode, select_emit_profile_for_view, select_tier_for_view, view_has_loops,
 };
 
@@ -125,183 +126,11 @@ use blaze_tier::{Arch, CallClobbers, Emitted, Machine, Names, Tier, TierError, T
 
 use crate::{BULK_INLINE_MOST, Called, EmitError, Isa, RecordEmitError, RoutinePlaces, record::emit_record_sourced};
 
-/// How AArch64 encodes `base ± off` for a frame offset `off` (any `u32`): the one home of that
-/// split, taken by misel's pre-RA `SP + off` addresses, its prologue/epilogue `SP` adjustments,
-/// far saves and incoming-argument loads, and mra's far spill slots. A frame of any size is
-/// addressed; nothing refuses a function for its frame.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum FrameOffForm {
-    /// `add dst, base, #lo` (`off < 4096`).
-    Low(u16),
-    /// `add dst, base, #hi, lsl #12` (`off` a multiple of 4096 below 16 MiB).
-    High(u16),
-    /// `add mid, base, #hi, lsl #12; add dst, mid, #lo` (below 16 MiB).
-    HighLow(u16, u16),
-    /// `mov wMid, #off; add dst, base, wMid, uxtw` (16 MiB and up). The extended-register form
-    /// is the one register-operand `add`/`sub` whose `Rd` and `Rn` read register 31 as `SP`; the
-    /// shifted-register form reads it as `XZR`, so `add xD, sp, xM` cannot be written with it.
-    Reg(u32),
-}
+use mfunc::{FrameOffForm, frame_off_ops};
 
-impl FrameOffForm {
-    fn of(off: u32) -> Self {
-        match (u16::try_from(off >> 12), u16::try_from(off & 0xfff)) {
-            (Ok(0), Ok(lo)) => Self::Low(lo),
-            (Ok(hi), Ok(0)) if hi <= 0xfff => Self::High(hi),
-            (Ok(hi), Ok(lo)) if hi <= 0xfff => Self::HighLow(hi, lo),
-            // A page count past `imm12` (16 MiB and up): the offset goes in a register.
-            (Ok(_), Ok(_)) | (Err(_), Ok(_)) | (Ok(_), Err(_)) | (Err(_), Err(_)) => Self::Reg(off),
-        }
-    }
-
-    /// Whether the form writes a register besides `dst` (`HighLow`'s page sum, `Reg`'s offset).
-    const fn needs_mid(self) -> bool {
-        matches!(self, Self::HighLow(..) | Self::Reg(_))
-    }
-}
-
-/// The one or two instructions putting `base ± off` in `dst` ([`FrameOffForm`]), as an array
-/// and the count of it to emit. `base` and `dst` may be `SP`. `mid` is read only by the forms
-/// that [`FrameOffForm::needs_mid`]: for `HighLow` any register an immediate `add` writes (`SP`,
-/// `dst` itself, or a fresh vreg in SSA); for `Reg` a general register other than `base`.
-fn frame_off_ops(dst: mfunc::MReg, base: mfunc::MReg, off: u32, mid: mfunc::MReg, is_sub: bool) -> ([mfunc::MOp; 2], usize) {
-    use mfunc::{MExt, MOp};
-    let imm = |dst, rn, imm12, shift12| {
-        if is_sub {
-            MOp::SubImm { dst, rn, imm12, shift12, wide: true, sets_flags: false }
-        } else {
-            MOp::AddImm { dst, rn, imm12, shift12, wide: true, sets_flags: false }
-        }
-    };
-    match FrameOffForm::of(off) {
-        FrameOffForm::Low(lo) => {
-            let op = imm(dst, base, lo, false);
-            ([op, op], 1)
-        }
-        FrameOffForm::High(hi) => {
-            let op = imm(dst, base, hi, true);
-            ([op, op], 1)
-        }
-        FrameOffForm::HighLow(hi, lo) => ([imm(mid, base, hi, true), imm(dst, mid, lo, false)], 2),
-        FrameOffForm::Reg(off) => {
-            let ext = if is_sub {
-                MOp::SubExt { dst, rn: base, rm: mid, ext: MExt::Uxtw, wide: true, sets_flags: false }
-            } else {
-                MOp::AddExt { dst, rn: base, rm: mid, ext: MExt::Uxtw, wide: true, sets_flags: false }
-            };
-            ([MOp::MovImm { dst: mid, imm: u64::from(off), wide: false }, ext], 2)
-        }
-    }
-}
-
-/// Explicit compilation effort profile for AArch64 / x86-64 `Optimizer` / `misel` emission
-/// (Rule 3: never a silent fallback; callers and PGO select the tier explicitly).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum EmitProfile {
-    /// **Fast-tier (default for cold / unprofiled loop-free functions, `docs/plan/design/bottom.md`):**
-    /// Skips all expensive LIR mid-end optimization passes (SROA/jump-threading, `aegraph`
-    /// GVN/LICM/strength-reduction, auto-vectorization, GEMM/AMAC/SLP, unrolling, modulo
-    /// scheduling, mach-egraph, superopt, DAG scheduling, cold splitting), uses `O(V + E)` RPO
-    /// block layout (skipping Ext-TSP on both AArch64 and x86-64), skips pre-RA & post-RA `mopt`
-    /// and `msched` (AArch64) and multi-instruction ISLE pattern fusion (x86-64).
-    /// AArch64 and x86-64 stream eligible bodies directly to machine code. Other AArch64
-    /// functions use single-pass bitmask linear-scan `mra_fast`.
-    ///
-    /// Preserves **100% identical runtime semantics**, AAPCS64 / SysV64 / Win64 / `InternalFast` /
-    /// `ColdPreserveAll` ABI, IPRA `CallClobbers`, unwind frames, call/import sites, trap rows,
-    /// and source positions.
-    Fast,
-    /// **Lean mid-end optimizing tier (for unprofiled static loop-bearing functions):**
-    /// Runs ONLY lean linear mid-end passes (`aegraph` + LICM + BCE, plus minimal pre-`aegraph`
-    /// SROA only when local slots or bulk memops exist) and full coalescing `mra` — skipping heavy
-    /// PGO-only loop/vector/superopt passes (`optimize_gemm_loops`, `rewrite_local_aos_to_soa`,
-    /// `interleave_amac_loops`, `swing_modulo_schedule`, 1024-enode `optimize_mach_egraph_hot`,
-    /// multi-round `superopt_a64`, 8-round `auto_vectorize`/`unroll`/`rotate`, `lower_simd_idioms`,
-    /// `slp_vectorize`, `unswitch_loops`, `fuse_adjacent_loops`, `interchange_and_tile_loops`,
-    /// `tail_duplicate_dispatch`, `schedule_dag`, `partition_cold_blocks`, and redundant
-    /// pre-`aegraph` SROA when already clean).
-    MidOpt,
-    /// **Full optimizing tier for Pareto-hot functions and explicit release optimization.**
-    /// Runs the full 25-pass LIR mid-end (`aegraph` + LICM + BCE + loop-versioning BCE hoisting +
-    /// GEMM/SME2 + unswitch + if-convert + memory LICM/DSE + AoS->SoA + loop fusion/interchange +
-    /// SIMD idioms + AMAC + auto-vectorize + SLP + unroll + rotate + prefetch + SMS + tail-dup +
-    /// 1024-enode `mach_egraph` + `superopt_a64` + DAG-sched + cold-split), Ext-TSP block layout,
-    /// pre-RA & post-RA `mopt` + `msched`, and full coalescing/remat/cold-exit-splitting `mra`.
-    Opt,
-}
-
-/// High-level optimization tier mapping CLI build modes (`--fast-dev`, cold `--bundle` /
-/// `--bundle=hot`, PGO-hot functions, and `--release`) cleanly onto [`EmitProfile`]:
-///
-/// - [`OptTier::FastDev`]: `-O0`-equivalent fast dev codegen (`EmitProfile::Fast`). Skips all
-///   expensive multi-pass optimizations (SROA, `aegraph` GVN, LICM, BCE, inlining, peephole
-///   `mopt`, `msched`, Ext-TSP layout, and coalescing regalloc). Eligible AArch64 and x86-64 bodies stream
-///   directly into a record. Other AArch64 bodies use the fast machine-IR pipeline.
-/// - [`OptTier::Balanced`]: lean PGO-hot optimization (`EmitProfile::MidOpt`). Runs single-pass
-///   `aegraph` + LICM + BCE + coalescing `mra` while skipping heavy release-only passes
-///   (GEMM, AoS->SoA, AMAC, SMS, 1024-enode `mach_egraph`, `superopt_a64`, auto-vectorize).
-/// - [`OptTier::Release`]: full optimizing pipeline (`EmitProfile::Opt`). Runs the complete
-///   25-pass mid-end, Ext-TSP layout, pre/post-RA `mopt` + `msched`, and full coalescing `mra`.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-#[repr(u8)]
-pub enum OptTier {
-    FastDev = 0,
-    Balanced = 1,
-    Release = 2,
-}
-
+// The emitter owns pipeline construction. A separate PGO crate would need
+// this inherent method on a local tier type or an explicit extension trait.
 impl OptTier {
-    /// Human-readable name for telemetry, `--stats`, and `.blaze/profile.txt`.
-    #[inline]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::FastDev => "fast-dev",
-            Self::Balanced => "balanced",
-            Self::Release => "release",
-        }
-    }
-
-    /// Maps this high-level tier to the backend [`EmitProfile`].
-    #[inline]
-    pub const fn emit_profile(self) -> EmitProfile {
-        match self {
-            Self::FastDev => EmitProfile::Fast,
-            Self::Balanced => EmitProfile::MidOpt,
-            Self::Release => EmitProfile::Opt,
-        }
-    }
-
-    /// Maps a backend [`EmitProfile`] back to its canonical [`OptTier`].
-    #[inline]
-    pub const fn from_emit_profile(profile: EmitProfile) -> Self {
-        match profile {
-            EmitProfile::Fast => Self::FastDev,
-            EmitProfile::MidOpt => Self::Balanced,
-            EmitProfile::Opt => Self::Release,
-        }
-    }
-
-    /// Selects the canonical [`OptTier`] for one function given build flags and PGO heat:
-    /// - `--release` (without `--fast-dev`): [`OptTier::Release`]
-    /// - PGO-hot functions in dev / `--bundle=all` / `--bundle=hot` / `--fast-dev`: [`OptTier::Balanced`]
-    /// - Cold / non-hot functions in dev / `--bundle=all` / `--bundle=hot` / `--fast-dev`: [`OptTier::FastDev`]
-    #[inline]
-    pub const fn for_function(fast_dev: bool, is_release: bool, is_pgo_hot: bool) -> Self {
-        if is_release && !fast_dev {
-            Self::Release
-        } else if is_pgo_hot {
-            Self::Balanced
-        } else {
-            Self::FastDev
-        }
-    }
-
-    /// Returns `true` iff this tier skips expensive multi-pass optimization (`OptTier::FastDev`).
-    #[inline]
-    pub const fn skips_heavy_opt_passes(self) -> bool {
-        matches!(self, Self::FastDev)
-    }
-
     /// Constructs the matching [`Optimizer`] configuration for `call_mode`.
     #[inline]
     pub const fn optimizer(self, call_mode: CallMode) -> Optimizer {
@@ -672,26 +501,6 @@ pub(crate) fn is_tiny_loop_free_fn(view: blaze_lir::View<'_>) -> bool {
         return false;
     }
     !has_backward_edge(view)
-}
-
-/// Forward-only layouts are acyclic by construction. Reordered blocks can have
-/// backward edges even when the CFG is acyclic.
-fn has_backward_edge(view: View<'_>) -> bool {
-    for b in 0..view.blocks() {
-        let Ok(b_u32) = u32::try_from(b) else {
-            return true;
-        };
-        let mut has_backedge = false;
-        blaze_lir::cfg::for_each_succ(&view, b_u32, |s| {
-            if s <= b_u32 {
-                has_backedge = true;
-            }
-        });
-        if has_backedge {
-            return true;
-        }
-    }
-    false
 }
 
 #[inline]
@@ -2274,7 +2083,7 @@ pub(crate) fn try_tpde_stream_a64<'a>(
         || abi.scratch_order.is_some()
         || !abi.callee_clobbers.is_empty()
         // Fast JIT loops need misel's OSR poll sites and loop-entry maps.
-        || (call_mode == CallMode::GotSlot && has_backward_edge(func.view()) && view_has_loops(func.view(), &alloc))
+        || (call_mode == CallMode::GotSlot && view_has_loops(func.view(), &alloc))
     {
         TPDE_OPTIONS.fetch_add(1, Ordering::Relaxed);
         return Ok(None);

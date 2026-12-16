@@ -99,6 +99,8 @@ fn placed(func: &Func<Global>, callee: u64) -> blaze_launch_rt::exec::Executable
 }
 
 fn memcpy_at() -> u64 {
+    // SAFETY: C memcpy takes two pointers and a size_t. The byval fixture
+    // copies the argument into a separate, equally sized stack slot.
     unsafe extern "C" {
         fn memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8;
     }
@@ -139,7 +141,7 @@ fn an_sret_parameter_arrives_in_x8() {
     let exec = run::place(&emitted(func.view(), &[]).expect("emits"), |_| unreachable!());
     // SAFETY: an emitted C function of an `sret` pointer and an integer, as Rust calls
     // `extern "C" fn(u64) -> Four` (32 bytes: returned through x8).
-    let f = unsafe { std::mem::transmute::<usize, extern "C" fn(u64) -> Four>(exec.code_address() as usize) };
+    let f = unsafe { exec.as_fn::<extern "C" fn(u64) -> Four>() };
     assert_eq!(f(5), Four([5, 15, 25, 35]));
 }
 
@@ -190,7 +192,7 @@ fn a_byval_parameter_arrives_as_a_pointer() {
     let exec = run::place(&emitted(func.view(), &[]).expect("emits"), |_| unreachable!());
     // SAFETY: an emitted C function of an integer and a 32-byte `byval` struct, as Rust passes
     // `Four` (a pointer to a copy in x1).
-    let f = unsafe { std::mem::transmute::<usize, extern "C" fn(u64, Four) -> u64>(exec.code_address() as usize) };
+    let f = unsafe { exec.as_fn::<extern "C" fn(u64, Four) -> u64>() };
     assert_eq!(f(1000, Four([1, 2, 3, 4])), 1010);
 }
 
@@ -237,7 +239,7 @@ fn two_returns_go_in_x0_and_x1_both_ways() {
     let exec = run::place(&emitted(func.view(), &[]).expect("emits"), |_| unreachable!());
     // SAFETY: an emitted C function of two integers returning two, in x0 and x1 as AAPCS64
     // returns this 16-byte struct.
-    let f = unsafe { std::mem::transmute::<usize, extern "C" fn(u64, u64) -> Two>(exec.code_address() as usize) };
+    let f = unsafe { exec.as_fn::<extern "C" fn(u64, u64) -> Two>() };
     assert_eq!(f(0xffff_ffff, 0x1_0000_0102), Two(0x101, 0x02), "each narrowed to its type");
 }
 
@@ -305,7 +307,8 @@ fn stack_arguments_and_variadic_definitions_are_refused() {
     {
         let exec = run::place(&mac_code, |_| unreachable!());
         // SAFETY: an emitted Apple arm64 C-variadic fn `(u64, ...) -> u64` reading `(u32, u64)` from `...`.
-        let f = unsafe { core::mem::transmute::<usize, unsafe extern "C" fn(u64, ...) -> u64>(exec.code_address() as usize) };
+        let f = unsafe { exec.as_fn::<unsafe extern "C" fn(u64, ...) -> u64>() };
+        // SAFETY: the trailing arguments have the exact promoted types read by va_arg.
         assert_eq!(unsafe { f(100, 23u32, 4000u64) }, 4123);
     }
     let _ = mac_code;
@@ -340,7 +343,8 @@ fn stack_arguments_and_variadic_definitions_are_refused() {
     {
         let exec = run::place(&linux_code, |_| unreachable!());
         // SAFETY: an emitted Linux AAPCS64 C-variadic fn `(u64, ...) -> u64` reading `(u32, u64)` from x1/x2.
-        let f = unsafe { core::mem::transmute::<usize, unsafe extern "C" fn(u64, ...) -> u64>(exec.code_address() as usize) };
+        let f = unsafe { exec.as_fn::<unsafe extern "C" fn(u64, ...) -> u64>() };
+        // SAFETY: the trailing arguments have the exact promoted types read by va_arg.
         assert_eq!(unsafe { f(100, 23u32, 4000u64) }, 4123);
     }
     let _ = linux_code;

@@ -196,7 +196,7 @@ fn an_emitted_callee_reads_its_stacked_arguments() {
     let exec = run::place(&code, |_| unreachable!("no literal words"));
     // SAFETY: an emitted C function of `Many`'s signature (`callee`), mapped while `exec` lives;
     // it reads only its own frame and the caller's stacked area.
-    let f = unsafe { std::mem::transmute::<usize, Many>(exec.code_address() as usize) };
+    let f = unsafe { exec.as_fn::<Many>() };
     for a0 in A0 {
         let got = f(a0, 1, 2, 3, 4, 5, 6, 7, 0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, S, W, T, G, H, U, K);
         assert_eq!(got, want(a0), "a0 {a0}");
@@ -272,7 +272,7 @@ fn sret_beside_a_stacked_argument_both_ways() {
     type Nine = extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u64, u64) -> Four;
     // SAFETY: an emitted C function of `Nine`'s signature, mapped while `exec` lives; it writes
     // only the 32 bytes `x8` points at, which the Rust caller provides.
-    let f = unsafe { std::mem::transmute::<usize, Nine>(exec.code_address() as usize) };
+    let f = unsafe { exec.as_fn::<Nine>() };
     assert_eq!(f(10, 11, 12, 13, 14, 15, 16, 17, 1000), rust_nine(10, 11, 12, 13, 14, 15, 16, 17, 1000));
 
     // The caller: `caller(p) = { r = rust_nine(p, 1..7, 1000); r[0] + r[3] }`.

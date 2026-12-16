@@ -29,7 +29,8 @@ fn test_alloc() -> Alloc<'static> {
 }
 
 fn addr_u64<T>(ptr: *const T) -> u64 {
-    u64::try_from(ptr.addr()).expect("64-bit address")
+    // Relocations and import slots encode addresses later used by native code.
+    u64::try_from(ptr.expose_provenance()).expect("64-bit address")
 }
 
 fn low_u64(v: u128) -> u64 {
@@ -48,6 +49,7 @@ impl Names for NoNames {
     }
 }
 
+// SAFETY: Linux libc signatures, with byte pointers for void* and usize for size_t.
 unsafe extern "C" {
     fn memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8;
     fn memmove(dst: *mut u8, src: *const u8, n: usize) -> *mut u8;
@@ -88,12 +90,18 @@ fn place_x64(e: &Emitted<'_>) -> Option<Executable> {
     if !(poll_only && kinds_ok && words_ok) {
         return None;
     }
-    let relro_align = 8usize.max(1usize << e.relro_align);
-    let got_bytes = 8 * e.targets.len();
-    let data_len = 2 * 4096 + relro_align + e.relro.len() + 8 + got_bytes;
+    assert!(!e.code.is_empty(), "cannot execute an empty code record");
+    let relro_align = 8usize.max(1usize.checked_shl(u32::from(e.relro_align)).expect("relro alignment"));
+    let got_bytes = 8usize.checked_mul(e.targets.len()).expect("GOT size");
+    let data_len = (2 * 4096 + 8usize).checked_add(relro_align)
+        .and_then(|n| n.checked_add(e.relro.len()))
+        .and_then(|n| n.checked_add(got_bytes))
+        .expect("poll page, relro and GOT layout");
+    // Executable owns the mapping through unwinding and sealing failures. Relocate
+    // while RW, then let written seal the code RX and synchronize the icache.
     let exec = Executable::written(e.code.len(), data_len, |code, data| {
-        let code_at = addr_u64(code.as_ptr());
         code.copy_from_slice(&e.code);
+        let code_at = addr_u64(code.as_mut_ptr());
         let poll_skip = (4096 - data.as_ptr().addr() % 4096) % 4096;
         let (poll_and_pad, after_poll) = data.split_at_mut(poll_skip + 4096);
         let poll = &mut poll_and_pad[poll_skip..];
@@ -102,10 +110,10 @@ fn place_x64(e: &Emitted<'_>) -> Option<Executable> {
         let relro_skip = (relro_align - after_poll.as_ptr().addr() % relro_align) % relro_align;
         let (relro, rest) = after_poll[relro_skip..].split_at_mut(e.relro.len());
         relro.copy_from_slice(&e.relro);
-        let relro_at = addr_u64(relro.as_ptr());
+        let relro_at = addr_u64(relro.as_mut_ptr());
         let got_skip = (8 - rest.as_ptr().addr() % 8) % 8;
         let got = &mut rest[got_skip..got_skip + got_bytes];
-        let got_at = addr_u64(got.as_ptr());
+        let got_at = addr_u64(got.as_mut_ptr());
         let addr = |target: u32| match target {
             OWN_CODE => code_at,
             OWN_RELRO => relro_at,
@@ -140,11 +148,27 @@ fn place_x64(e: &Emitted<'_>) -> Option<Executable> {
     Some(exec)
 }
 
-fn call(exec: &Executable, regs: [u64; 4]) -> u64 {
-    // SAFETY: a whole System V function of at most four integer parameters and one integer
-    // result, placed by `place_x64` and live while `exec` is.
-    let f: extern "C" fn(u64, u64, u64, u64) -> u64 = unsafe { exec.as_fn() };
-    f(regs[0], regs[1], regs[2], regs[3])
+/// # Safety
+/// The live mapping must implement a non-variadic SysV fixture with up to four
+/// integer parameters (one GPR each), no external memory operands, and a u64 result.
+unsafe fn call_regs(exec: &Executable, regs: [u64; 4]) -> u64 {
+    let result: u64;
+    // SAFETY: the caller supplies integer-only code. Set the raw argument registers
+    // so narrow arguments can carry deliberate garbage in their high bits without
+    // inventing a Rust function signature. Allow stack use, memory and all C clobbers.
+    unsafe {
+        core::arch::asm!(
+            "call r11",
+            in("r11") exec.code_address(),
+            in("rdi") regs[0],
+            in("rsi") regs[1],
+            in("rdx") regs[2],
+            in("rcx") regs[3],
+            lateout("rax") result,
+            clobber_abi("C"),
+        );
+    }
+    result
 }
 
 #[test]
@@ -162,8 +186,10 @@ fn x64_add_runs_on_hardware() {
     let f = b.finish_checked().unwrap();
     let emitted = Optimizer::standalone().emit(verify(f.view()).unwrap(), &NoNames, LINUX_X64, alloc).expect("emit");
     let exec = place_x64(&emitted).expect("place");
-    assert_eq!(call(&exec, [40, 2, 0, 0]), 42);
-    assert_eq!(call(&exec, [u64::MAX, 2, 0, 0]), 1);
+    // SAFETY: the live add fixture takes two i64s and returns an i64.
+    let run: extern "C" fn(u64, u64) -> u64 = unsafe { exec.as_fn() };
+    assert_eq!(run(40, 2), 42);
+    assert_eq!(run(u64::MAX, 2), 1);
 }
 
 #[test]
@@ -681,7 +707,10 @@ fn x64_bulk_memory_calls_match_evaluator() {
             },
             other => panic!("eval: {other:?}"),
         };
-        assert_eq!(call(&exec, [xv, yv, nv, 0]), want, "x={xv:#x} y={yv:#x} n={nv}");
+        // SAFETY: three i64 parameters and an i64 result.
+        let run: unsafe extern "C" fn(u64, u64, u64) -> u64 = unsafe { exec.as_fn() };
+        // SAFETY: all lengths fit both disjoint 16-byte slots.
+        assert_eq!(unsafe { run(xv, yv, nv) }, want, "x={xv:#x} y={yv:#x} n={nv}");
     }
 }
 
@@ -702,7 +731,8 @@ fn agrees_on(f: &blaze_lir::Func<Alloc<'static>>, what: &str, pairs: &[(u64, u64
             },
             other => panic!("{what}: eval: {other:?}"),
         };
-        assert_eq!(call(&exec, [x, y, 0, 0]), want, "{what} width {width} x={x:#x} y={y:#x}");
+        // SAFETY: the fixture takes two integers of the selected width and returns i64.
+        assert_eq!(unsafe { call_regs(&exec, [x, y, 0, 0]) }, want, "{what} width {width} x={x:#x} y={y:#x}");
     }
 }
 
@@ -879,7 +909,8 @@ fn x64_atomics_match_model() {
             for &(x, y) in pairs.iter() {
                 let (got, left) = model(x & mask(width), y & mask(width));
                 let want = got ^ left.wrapping_mul(k);
-                assert_eq!(call(&exec, [x, y, 0, 0]), want, "{what} width {width} x={x:#x} y={y:#x}");
+                // SAFETY: two integer arguments, one i64 result and only a private aligned stack slot.
+                assert_eq!(unsafe { call_regs(&exec, [x, y, 0, 0]) }, want, "{what} width {width} x={x:#x} y={y:#x}");
             }
         };
         for kind in AtomicRmw::ALL {
@@ -943,7 +974,8 @@ fn x64_opt_matches_evaluator_across_random_lir_programs() {
             skipped.set(skipped.get() + 1);
             return Ok(());
         };
-        let got = call(&exec, regs);
+        // SAFETY: BASELINE draws zero to four integers (at most 64 bits), uses private stack slots and returns i64.
+        let got = unsafe { call_regs(&exec, regs) };
         if got != want {
             return Err(Broke::Oracle(format!(
                 "x86-64 got {got:#x}, eval {want:#x} on {args:x?}\n{}",
@@ -1039,7 +1071,9 @@ fn x64_i128_ops_match_evaluator() {
                 },
                 other => panic!("{what}: eval: {other:?}"),
             };
-            assert_eq!(call(&exec, [xv, yv, 0, 0]), want, "{what} x={xv:#x} y={yv:#x}");
+            // SAFETY: both inputs and the folded result are i64.
+            let run: extern "C" fn(u64, u64) -> u64 = unsafe { exec.as_fn() };
+            assert_eq!(run(xv, yv), want, "{what} x={xv:#x} y={yv:#x}");
         }
     }
     with alloc = alloc { pairs.free(); }
@@ -1160,12 +1194,13 @@ fn x64_i128_load_store_across_disp32_limit() {
     .expect("emit both i128 accesses with maximum signed displacements");
     let exec = place_x64(&emitted).expect("place i128 copy");
     // SAFETY: this is the SysV signature declared in LIR, with `exec` held live.
-    let run: extern "C" fn(*const u128, *mut u128) = unsafe { exec.as_fn() };
+    let run: unsafe extern "C" fn(*const u128, *mut u128) = unsafe { exec.as_fn() };
     let input = 0xfedc_ba98_7654_3210_0123_4567_89ab_cdef_u128;
     let mut output = 0_u128;
     let bias = usize::try_from(i32::MAX).unwrap();
-    // The generated function adds the bias before accessing either address.
-    run((&raw const input).wrapping_byte_sub(bias), (&raw mut output).wrapping_byte_sub(bias));
+    // SAFETY: wrapping subtraction retains provenance. The fixture adds the
+    // bias back before loading and storing disjoint, live u128 objects.
+    unsafe { run((&raw const input).wrapping_byte_sub(bias), (&raw mut output).wrapping_byte_sub(bias)) };
     assert_eq!(output, input);
 }
 
@@ -1212,7 +1247,10 @@ fn x64_shuffle_matches_rule() {
             let a: [u8; 16] = core::array::from_fn(|i| 0x10 + u8::try_from(i).expect("0..16 fits u8"));
             let bb: [u8; 16] = core::array::from_fn(|i| 0xa0 + u8::try_from(i).expect("0..16 fits u8"));
             let mut out = [0u8; 16];
-            call(&exec, [addr_u64(a.as_ptr()), addr_u64(bb.as_ptr()), addr_u64(out.as_mut_ptr()), 0]);
+            // SAFETY: matches the placed SysV signature.
+            let run: unsafe extern "C" fn(*const u8, *const u8, *mut u8) -> u64 = unsafe { exec.as_fn() };
+            // SAFETY: Each input and the disjoint output hold a full 16-byte vector.
+            unsafe { run(a.as_ptr(), bb.as_ptr(), out.as_mut_ptr()) };
             let w = 16 / n_usize;
             let mut both = [0u8; 32];
             both[..16].copy_from_slice(&a);
@@ -1308,7 +1346,10 @@ fn x64_pshufd_encoding_and_byte_results() {
         let exec = place_x64(&emitted).unwrap();
         let input: [u8; 32] = core::array::from_fn(|i| u8::try_from(i).unwrap());
         let mut out = [0u8; 16];
-        call(&exec, [addr_u64(input.as_ptr()), addr_u64(input[16..].as_ptr()), addr_u64(out.as_mut_ptr()), 0]);
+        // SAFETY: matches the placed SysV signature.
+        let run: unsafe extern "C" fn(*const u8, *const u8, *mut u8) -> u64 = unsafe { exec.as_fn() };
+        // SAFETY: Each input half holds 16 bytes and the 16-byte result is separate.
+        unsafe { run(input.as_ptr(), input[16..].as_ptr(), out.as_mut_ptr()) };
         let want = indices.map(|i| input[usize::try_from(if same { i % 16 } else { i }).unwrap()]);
         assert_eq!(out, want, "{indices:?}, same={same}");
     }
@@ -1344,7 +1385,10 @@ fn x64_shuffle_to_64_bit_vector_stores_8_bytes() {
     let a: [u8; 16] = core::array::from_fn(|i| 0x10 + u8::try_from(i).expect("0..16 fits u8"));
     let bb: [u8; 16] = core::array::from_fn(|i| 0xa0 + u8::try_from(i).expect("0..16 fits u8"));
     let mut out = [0xeeu8; 16];
-    call(&exec, [addr_u64(a.as_ptr()), addr_u64(bb.as_ptr()), addr_u64(out.as_mut_ptr()), 0]);
+    // SAFETY: matches the placed SysV signature.
+    let run: unsafe extern "C" fn(*const u8, *const u8, *mut u8) -> u64 = unsafe { exec.as_fn() };
+    // SAFETY: The two reads span 16 bytes each and the separate output holds the 8-byte store.
+    unsafe { run(a.as_ptr(), bb.as_ptr(), out.as_mut_ptr()) };
     let mut both = [0u8; 32];
     both[..16].copy_from_slice(&a);
     both[16..].copy_from_slice(&bb);
@@ -1403,7 +1447,10 @@ fn x64_cpuid_asm_matches_core() {
     let exec = place_x64(&emitted).expect("place");
     for (leaf, sub_leaf) in [(0u32, 0u32), (1, 0), (7, 0), (0xb, 1)] {
         let mut got = [0u32; 4];
-        call(&exec, [u64::from(leaf), u64::from(sub_leaf), addr_u64(got.as_mut_ptr()), 0]);
+        // SAFETY: matches the placed SysV signature.
+        let run: unsafe extern "C" fn(u32, u32, *mut u32) -> u64 = unsafe { exec.as_fn() };
+        // SAFETY: The CPUID fixture stores four aligned words in got.
+        unsafe { run(leaf, sub_leaf, got.as_mut_ptr()) };
         let want = core::arch::x86_64::__cpuid_count(leaf, sub_leaf);
         // Leaf 0xb's edx is the running core's x2APIC id: compare the rest.
         let want = [want.eax, want.ebx, want.ecx, if leaf == 0xb { got[3] } else { want.edx }];
@@ -1466,7 +1513,9 @@ fn x64_asm_moves_inputs_and_outputs() {
     for (a, c) in [(1u64, 2u64), (0x1_0000_0003, 5), (u64::MAX, 0x77)] {
         // {0} = rax = c, then xchg with rcx = a: x = a, y (rcx) = c.
         let want = ((a << 16) ^ (c << 8) ^ (a & 0xffff_ffff)).wrapping_add(c);
-        assert_eq!(call(&exec, [a, c, 0, 0]), want, "a {a:#x} c {c:#x}");
+        // SAFETY: two i64 arguments and one i64 result.
+        let run: extern "C" fn(u64, u64) -> u64 = unsafe { exec.as_fn() };
+        assert_eq!(run(a, c), want, "a {a:#x} c {c:#x}");
     }
 }
 
@@ -1550,7 +1599,10 @@ fn x64_reduce_of_64_bit_vector_reads_its_lanes() {
                 lanes.iter().copied().max().unwrap()
             };
             with alloc = alloc { lanes.free(); }
-            assert_eq!(call(&exec, [addr_u64(a.as_ptr()), addr_u64(bb.as_ptr()), 0, 0]), want, "{} at {bits} bits", op.name());
+            // SAFETY: matches the placed SysV signature.
+            let run: unsafe extern "C" fn(*const u8, *const u8) -> u64 = unsafe { exec.as_fn() };
+            // SAFETY: The reduction only reads the two live 16-byte vectors.
+            assert_eq!(unsafe { run(a.as_ptr(), bb.as_ptr()) }, want, "{} at {bits} bits", op.name());
         }
         with alloc = alloc { mask.free(); }
     }
@@ -1584,7 +1636,10 @@ fn x64_vectors_past_the_machine_are_taken_to_lanes() {
     let a: [u8; 64] = core::array::from_fn(|i| u8::try_from((i * 7 + 3) & 0xff).expect("masked to u8"));
     let bb: [u8; 64] = core::array::from_fn(|i| u8::try_from(250usize.wrapping_sub(i * 5) & 0xff).expect("masked to u8"));
     let mut out = [0u8; 64];
-    call(&exec, [addr_u64(a.as_ptr()), addr_u64(bb.as_ptr()), addr_u64(out.as_mut_ptr()), 0]);
+    // SAFETY: matches the placed SysV signature.
+    let run: unsafe extern "C" fn(*const u8, *const u8, *mut u8) -> u64 = unsafe { exec.as_fn() };
+    // SAFETY: Each disjoint buffer holds all 64 lanes.
+    unsafe { run(a.as_ptr(), bb.as_ptr(), out.as_mut_ptr()) };
     let want: [u8; 64] = core::array::from_fn(|i| a[i].wrapping_add(bb[i]));
     assert_eq!(out, want);
 }
@@ -1623,7 +1678,10 @@ fn x64_bitmask_of_a_compare_has_each_lanes_bit() {
         let equal = |k: usize| k == 0 || k == 2 || k == 3 || (k >= 5 && k % 4 == 1);
         let bb: [u8; 32] = core::array::from_fn(|i| if equal(i / w) || i % w != w - 1 { a[i] } else { a[i] ^ 0x40 });
         let want = (0..lanes_usize).filter(|&k| equal(k)).fold(0u64, |v, k| v | (1u64 << k));
-        assert_eq!(call(&exec, [addr_u64(a.as_ptr()), addr_u64(bb.as_ptr()), 0, 0]), want, "{lanes} lanes");
+        // SAFETY: matches the placed SysV signature.
+        let run: unsafe extern "C" fn(*const u8, *const u8) -> u64 = unsafe { exec.as_fn() };
+        // SAFETY: The compare reads at most 32 bytes from each array.
+        assert_eq!(unsafe { run(a.as_ptr(), bb.as_ptr()) }, want, "{lanes} lanes");
     }
 }
 
@@ -1654,7 +1712,10 @@ fn x64_64_bit_vector_add_is_taken_to_lanes() {
     let a: [u8; 8] = [1, 2, 3, 250, 128, 0, 77, 255];
     let bb: [u8; 8] = [9, 254, 7, 10, 128, 0, 1, 1];
     let mut out = [0xeeu8; 16];
-    call(&exec, [addr_u64(a.as_ptr()), addr_u64(bb.as_ptr()), addr_u64(out.as_mut_ptr()), 0]);
+    // SAFETY: matches the placed SysV signature.
+    let run: unsafe extern "C" fn(*const u8, *const u8, *mut u8) -> u64 = unsafe { exec.as_fn() };
+    // SAFETY: Each input spans eight lanes and the output has space for all eight.
+    unsafe { run(a.as_ptr(), bb.as_ptr(), out.as_mut_ptr()) };
     let mut want = [0xeeu8; 16];
     for i in 0..8 {
         want[i] = a[i].wrapping_add(bb[i]);
@@ -1688,7 +1749,10 @@ fn x64_vector_bitcast_keeps_the_bits() {
     let exec = place_x64(&emitted).unwrap();
     let a: [u8; 16] = core::array::from_fn(|i| u8::try_from((i * 37 + 11) & 0xff).expect("masked to u8"));
     let mut out = [0u8; 16];
-    call(&exec, [addr_u64(a.as_ptr()), addr_u64(out.as_mut_ptr()), 0, 0]);
+    // SAFETY: matches the placed SysV signature.
+    let run: unsafe extern "C" fn(*const u8, *mut u8) -> u64 = unsafe { exec.as_fn() };
+    // SAFETY: The input and separate output span 16 bytes each.
+    unsafe { run(a.as_ptr(), out.as_mut_ptr()) };
     let mut want = [0u8; 16];
     for (src, dst) in a.chunks_exact(4).zip(want.chunks_exact_mut(4)) {
         let word = u32::from_le_bytes([src[0], src[1], src[2], src[3]]).wrapping_mul(2);
@@ -1738,7 +1802,10 @@ fn x64_vector_shifts_not_neg_match_oracle() {
             let emitted = Optimizer::standalone().emit(verify(f.view()).unwrap(), &NoNames, machine, alloc).unwrap();
             let exec = place_x64(&emitted).unwrap();
             let mut out = [0u32; 4];
-            call(&exec, [addr_u64(a.as_ptr()), addr_u64(counts.as_ptr()), addr_u64(out.as_mut_ptr()), 0]);
+            // SAFETY: matches the placed SysV signature.
+            let run: unsafe extern "C" fn(*const u32, *const u32, *mut u32) -> u64 = unsafe { exec.as_fn() };
+            // SAFETY: The two inputs and separate result each hold four words.
+            unsafe { run(a.as_ptr(), counts.as_ptr(), out.as_mut_ptr()) };
             let want: [u32; 4] = core::array::from_fn(|i| {
                 if op == Op::Shl {
                     a[i].wrapping_shl(counts[i])
@@ -1770,7 +1837,10 @@ fn x64_vector_shifts_not_neg_match_oracle() {
         let emitted = Optimizer::standalone().emit(verify(f.view()).unwrap(), &NoNames, machine, alloc).unwrap();
         let exec = place_x64(&emitted).unwrap();
         let mut out = [0u32; 4];
-        call(&exec, [addr_u64(a.as_ptr()), addr_u64(out.as_mut_ptr()), 0, 0]);
+        // SAFETY: matches the placed SysV signature.
+        let run: unsafe extern "C" fn(*const u32, *mut u32) -> u64 = unsafe { exec.as_fn() };
+        // SAFETY: Both disjoint buffers span four words.
+        unsafe { run(a.as_ptr(), out.as_mut_ptr()) };
         let want: [u32; 4] = core::array::from_fn(|i| (!a[i]).wrapping_neg());
         assert_eq!(out, want, "not+neg features={:#x}", machine.features);
     }
@@ -1832,15 +1902,10 @@ fn x64_runs_i128_overflow_and_bitrev_oracle() {
         for &lhs in &edges {
             for &rhs in &edges {
                 let mut out: u128 = 0;
-                let got_ovf = call(
-                    &exec,
-                    [
-                        addr_u64(core::ptr::from_ref(&lhs)),
-                        addr_u64(core::ptr::from_ref(&rhs)),
-                        addr_u64(core::ptr::from_mut(&mut out).cast_const()),
-                        0,
-                    ],
-                );
+                // SAFETY: matches the placed SysV signature.
+                let run: unsafe extern "C" fn(*const u128, *const u128, *mut u128) -> u64 = unsafe { exec.as_fn() };
+                // SAFETY: The three disjoint u128 objects are 16-byte aligned.
+                let got_ovf = unsafe { run(&lhs, &rhs, &mut out) };
                 let (want_val, want_ovf) = if op == Op::UaddOverflow {
                     lhs.overflowing_add(rhs)
                 } else if op == Op::UsubOverflow {
@@ -1888,15 +1953,10 @@ fn x64_runs_i128_overflow_and_bitrev_oracle() {
     let exec = place_x64(&emitted).unwrap();
     for &x in &edges {
         let mut out: u128 = 0;
-        call(
-            &exec,
-            [
-                addr_u64(core::ptr::from_ref(&x)),
-                addr_u64(core::ptr::from_mut(&mut out).cast_const()),
-                0,
-                0,
-            ],
-        );
+        // SAFETY: matches the placed SysV signature.
+        let run: unsafe extern "C" fn(*const u128, *mut u128) -> u64 = unsafe { exec.as_fn() };
+        // SAFETY: Both u128 objects are distinct and 16-byte aligned.
+        unsafe { run(&x, &mut out) };
         assert_eq!(out, x.reverse_bits(), "i128 bitrev mismatch for {x:#x}");
     }
 }
@@ -1950,7 +2010,9 @@ fn x64_crc32_and_pshufb_match_hardware_oracle() {
                 (0x1234_5678_ffff_ffff, 0x0123_4567_89ab_cdef),
                 (0xabcd_0000_dead_beef, 0xfedc_ba98_7654_3210),
             ] {
-                let got = call(&exec, [crc, data, 0, 0]);
+                // SAFETY: the CRC fixture wraps the narrow intrinsic in an i64 binary function.
+                let run: extern "C" fn(u64, u64) -> u64 = unsafe { exec.as_fn() };
+                let got = run(crc, data);
                 let want = u64::from(ref_crc32c(crc as u32, data, bits));
                 assert_eq!(got, want, "{name}({crc:#x}, {data:#x})");
             }
@@ -1981,7 +2043,10 @@ fn x64_crc32_and_pshufb_match_hardware_oracle() {
         let tbl: [u8; 16] = core::array::from_fn(|i| u8::try_from(0xa0 + i).unwrap());
         let mask: [u8; 16] = [15, 0, 0x80, 7, 0x13, 0xff, 4, 2, 0x81, 14, 1, 0x25, 0x90, 8, 9, 10];
         let mut out = [0u8; 16];
-        call(&exec, [addr_u64(tbl.as_ptr()), addr_u64(mask.as_ptr()), addr_u64(out.as_mut_ptr()), 0]);
+        // SAFETY: matches the placed SysV signature.
+        let run: unsafe extern "C" fn(*const u8, *const u8, *mut u8) -> u64 = unsafe { exec.as_fn() };
+        // SAFETY: Both inputs and the separate result span 16 bytes each.
+        unsafe { run(tbl.as_ptr(), mask.as_ptr(), out.as_mut_ptr()) };
         let want: [u8; 16] = core::array::from_fn(|i| if mask[i] & 0x80 != 0 { 0 } else { tbl[usize::from(mask[i] & 0x0f)] });
         assert_eq!(out, want, "ssse3 pshufb mismatch");
     }
@@ -2017,7 +2082,10 @@ fn x64_crc32_and_pshufb_match_hardware_oracle() {
             5.. => unreachable!(),
         });
         let mut out = [0u8; 32];
-        call(&exec, [addr_u64(tbl.as_ptr()), addr_u64(mask.as_ptr()), addr_u64(out.as_mut_ptr()), 0]);
+        // SAFETY: matches the placed SysV signature.
+        let run: unsafe extern "C" fn(*const u8, *const u8, *mut u8) -> u64 = unsafe { exec.as_fn() };
+        // SAFETY: Both inputs and the separate result span 32 bytes each.
+        unsafe { run(tbl.as_ptr(), mask.as_ptr(), out.as_mut_ptr()) };
         let want: [u8; 32] = core::array::from_fn(|i| {
             let base = i & !15;
             if mask[i] & 0x80 != 0 { 0 } else { tbl[base + usize::from(mask[i] & 0x0f)] }
@@ -2057,8 +2125,10 @@ fn x64_naked_asm_and_rdtsc_and_fs_zero_match_hardware() {
         let f = b.finish_checked().unwrap();
         let emitted = Optimizer::standalone().emit(verify(f.view()).unwrap(), &NoNames, LINUX_X64, alloc).unwrap();
         let exec = place_x64(&emitted).unwrap();
-        assert_eq!(call(&exec, [0, 0, 0, 0]), 0xdead);
-        assert_eq!(call(&exec, [100, 0, 0, 0]), 116);
+        // SAFETY: both naked return paths take RDI and set RAX.
+        let run: extern "C" fn(u64) -> u64 = unsafe { exec.as_fn() };
+        assert_eq!(run(0), 0xdead);
+        assert_eq!(run(100), 116);
     }
 
     // 2. `rdtsc`: two consecutive calls are monotonic (t2 >= t1 and t1 > 0).
@@ -2090,8 +2160,10 @@ fn x64_naked_asm_and_rdtsc_and_fs_zero_match_hardware() {
         let f = b.finish_checked().unwrap();
         let emitted = Optimizer::standalone().emit(verify(f.view()).unwrap(), &NoNames, LINUX_X64, alloc).unwrap();
         let exec = place_x64(&emitted).unwrap();
-        let t1 = call(&exec, [0, 0, 0, 0]);
-        let t2 = call(&exec, [0, 0, 0, 0]);
+        // SAFETY: the timestamp fixture has no parameters and returns i64.
+        let run: extern "C" fn() -> u64 = unsafe { exec.as_fn() };
+        let t1 = run();
+        let t2 = run();
         assert!(t1 > 0 && t2 >= t1, "rdtsc must be non-zero and monotonic: t1={t1} t2={t2}");
     }
 
@@ -2117,7 +2189,9 @@ fn x64_naked_asm_and_rdtsc_and_fs_zero_match_hardware() {
         let f = b.finish_checked().unwrap();
         let emitted = Optimizer::standalone().emit(verify(f.view()).unwrap(), &NoNames, LINUX_X64, alloc).unwrap();
         let exec = place_x64(&emitted).unwrap();
-        let got = call(&exec, [0, 0, 0, 0]);
+        // SAFETY: the TLS fixture has no parameters and returns i64.
+        let run: extern "C" fn() -> u64 = unsafe { exec.as_fn() };
+        let got = run();
         let want: u64;
         // SAFETY: reading `fs:[0]` on x86-64 Linux returns the current thread's TCB self-pointer.
         unsafe { core::arch::asm!("mov {}, qword ptr fs:[0]", out(reg) want, options(nostack, preserves_flags, readonly)) };
@@ -2177,7 +2251,10 @@ fn x64_vector_sat_insert_fp_and_reduces_match_oracle() {
             let emitted = Optimizer::standalone().emit(verify(f.view()).expect("verify"), &NoNames, mach, alloc).expect("emit");
             let exec = place_x64(&emitted).expect("place");
             let mut out = [0u8; 16];
-            call(&exec, [addr_u64(a8.as_ptr()), addr_u64(b8.as_ptr()), addr_u64(out.as_mut_ptr()), 0]);
+            // SAFETY: matches the placed SysV signature.
+            let run: unsafe extern "C" fn(*const u8, *const u8, *mut u8) -> u64 = unsafe { exec.as_fn() };
+            // SAFETY: Each disjoint array holds all 16 byte lanes.
+            unsafe { run(a8.as_ptr(), b8.as_ptr(), out.as_mut_ptr()) };
             assert_eq!(out, want, "{op:?} mismatch on features={:#x}", mach.features);
         }
     }
@@ -2211,7 +2288,10 @@ fn x64_vector_sat_insert_fp_and_reduces_match_oracle() {
             let emitted = Optimizer::standalone().emit(verify(f.view()).expect("verify"), &NoNames, LINUX_AVX2, alloc).expect("emit");
             let exec = place_x64(&emitted).expect("place");
             let mut out = [0u32; 4];
-            call(&exec, [addr_u64(a32.as_ptr()), addr_u64(b32.as_ptr()), addr_u64(out.as_mut_ptr()), 0]);
+            // SAFETY: matches the placed SysV signature.
+            let run: unsafe extern "C" fn(*const u32, *const u32, *mut u32) -> u64 = unsafe { exec.as_fn() };
+            // SAFETY: Each disjoint array holds all four words.
+            unsafe { run(a32.as_ptr(), b32.as_ptr(), out.as_mut_ptr()) };
             let want: [u32; 4] = core::array::from_fn(|i| {
                 if op == Op::UaddSat {
                     a32[i].saturating_add(b32[i])
@@ -2247,7 +2327,10 @@ fn x64_vector_sat_insert_fp_and_reduces_match_oracle() {
             let emitted = Optimizer::standalone().emit(verify(f.view()).expect("verify"), &NoNames, LINUX_AVX2, alloc).expect("emit");
             let exec = place_x64(&emitted).expect("place");
             let mut out = [0u32; 4];
-            call(&exec, [addr_u64(a32.as_ptr()), 0x1234_5678, addr_u64(out.as_mut_ptr()), 0]);
+            // SAFETY: matches the placed SysV signature.
+            let run: unsafe extern "C" fn(*const u32, u32, *mut u32) -> u64 = unsafe { exec.as_fn() };
+            // SAFETY: The middle operand is i32 and both disjoint vectors span four words.
+            unsafe { run(a32.as_ptr(), 0x1234_5678, out.as_mut_ptr()) };
             assert_eq!(out, [a32[0], a32[1], 0x1234_5678, a32[3]]);
         }
 
@@ -2282,7 +2365,10 @@ fn x64_vector_sat_insert_fp_and_reduces_match_oracle() {
             let af: [f32; 4] = [-16.0, 81.0, -100.0, 36.0];
             let bf: [f32; 4] = [4.0, -9.0, -4.0, 9.0];
             let mut out = [0.0f32; 4];
-            call(&exec, [addr_u64(af.as_ptr()), addr_u64(bf.as_ptr()), addr_u64(out.as_mut_ptr()), 0]);
+            // SAFETY: matches the placed SysV signature.
+            let run: unsafe extern "C" fn(*const f32, *const f32, *mut f32) -> u64 = unsafe { exec.as_fn() };
+            // SAFETY: The two inputs and separate output each hold four floats.
+            unsafe { run(af.as_ptr(), bf.as_ptr(), out.as_mut_ptr()) };
             assert_eq!(out, [-2.0, -3.0, -5.0, -2.0]);
         }
 
@@ -2307,7 +2393,10 @@ fn x64_vector_sat_insert_fp_and_reduces_match_oracle() {
             let f = b.finish_checked().expect("reduce32 verifies");
             let emitted = Optimizer::standalone().emit(verify(f.view()).expect("verify"), &NoNames, LINUX_AVX2, alloc).expect("emit");
             let exec = place_x64(&emitted).expect("place");
-            let got = call(&exec, [addr_u64(s32.as_ptr()), 0, 0, 0]);
+            // SAFETY: matches the placed SysV signature.
+            let run: unsafe extern "C" fn(*const i32) -> u64 = unsafe { exec.as_fn() };
+            // SAFETY: The reduction reads exactly four i32 lanes.
+            let got = unsafe { run(s32.as_ptr()) };
             assert_eq!(got, u64::from(want), "AVX2 {op:?} mismatch");
         }
     }

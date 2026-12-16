@@ -179,6 +179,7 @@
 //! guess.
 
 #![cfg_attr(not(test), no_std)]
+#![cfg_attr(not(test), forbid(unsafe_code))]
 #![feature(allocator_api, custom_inner_attributes, register_tool)]
 #![register_tool(blaze)]
 // quad_run_tests.rs calls emitted `f128` functions and names the routines' `f128` signatures.
@@ -226,6 +227,14 @@ fn guard_scratch<'a, T>(
     alloc: blaze_own::Alloc<'a>,
 ) -> ScratchVecGuard<'a, T> {
     ScratchVecGuard(vec, alloc)
+}
+
+/// Keeps capability-owned scratch alive until its last use, including error paths.
+pub(crate) fn scratch_vec<'a, T>(
+    #[blaze::consumes] vec: blaze_own::cap::Vec<T>,
+) -> ScratchVecGuard<'a, T>
+using alloc: blaze_own::Alloc<'a> {
+    guard_scratch(vec, alloc)
 }
 
 #[path = "aarch64_spectre.rs"]

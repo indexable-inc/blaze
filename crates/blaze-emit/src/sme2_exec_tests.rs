@@ -1,5 +1,12 @@
 //! Exercise the SME2 kernels on real hardware. Executable mappings belong to the
 //! emitter's integration tests, outside the instruction encoder.
+//!
+//! SAFETY: `Executable` copies the emitted words to page-aligned memory, seals
+//! it RX and flushes the instruction cache. Entry is at offset zero. The GEMM
+//! kernels take C/A/B in x0..x2 and m/n/k/flags in x3..x6. The epilogue takes
+//! scale bits in w4. Both preserve d8..d15 across streaming
+//! mode changes. Typed vectors supply natural alignment and initialized storage.
+//! Empty outputs return before any access, and k == 0 skips A and B loads.
 
 use blaze_own::Vec;
 
@@ -9,31 +16,12 @@ use crate::opt::sme2::{
     emit_sme2_gemm_u8_u32,
 };
 
-unsafe extern "C" {
-    fn sysctlbyname(
-        name: *const core::ffi::c_char,
-        oldp: *mut core::ffi::c_void,
-        oldlenp: *mut usize,
-        newp: *const core::ffi::c_void,
-        newlen: usize,
-    ) -> core::ffi::c_int;
-}
-
 fn has_macos_feature(name: &core::ffi::CStr) -> bool {
-    let mut val: i32 = 0;
-    let mut len = core::mem::size_of::<i32>();
-    // SAFETY: `name` is a valid NUL-terminated C string; `val` and `len` point to valid
-    // writable stack storage matching `len`; `newp` is null and `newlen` is 0 (read-only query).
-    let rc = unsafe {
-        sysctlbyname(
-            name.as_ptr(),
-            (&raw mut val).cast::<core::ffi::c_void>(),
-            &raw mut len,
-            core::ptr::null(),
-            0,
-        )
-    };
-    rc == 0 && val != 0
+    match blaze_sys::macos::sysctl_u32(name) {
+        Ok(Some(value)) => value != 0,
+        Ok(None) => false,
+        Err(error) => panic!("cannot query {name:?} for SME2 execution: {error:?}"),
+    }
 }
 
 fn ref_gemm_f32(c: &mut [f32], a: &[f32], b: &[f32], m: usize, n: usize, k: usize, accum: bool) {

@@ -277,11 +277,10 @@ fn reason_text(args: core::fmt::Arguments<'_>) -> String {
 /// A tier's refusal as its count's reason: the reason without the instruction's number, so one
 /// form is one line.
 fn reason(error: RecordEmitError) -> String {
-    match error {
-        RecordEmitError::Emit(EmitError::Selector { error: TierError::Refused { what, .. }, .. }) =>
-            reason_text(format_args!("refused: {what}")),
-        other => reason_text(format_args!("{other}")),
+    if let RecordEmitError::Emit(EmitError::Selector { error: TierError::Refused { what, .. }, .. }) = &error {
+        return reason_text(format_args!("refused: {what}"));
     }
+    reason_text(format_args!("{error}"))
 }
 
 /// The evaluator's answer on `args`, or why the program is not compared.
@@ -290,7 +289,8 @@ fn evaluated(view: View<'_>, args: &[Val]) -> Result<u64, String> {
         Err(why) => Err(reason_text(format_args!("refused: {why}"))),
         Ok(Outcome::Returned(values)) => match values.first() {
             Some(Val::Int(it)) => Ok(*it as u64),
-            _ => Err(with alloc = Alloc::global() { String::from_str("a return other than one integer") }),
+            None | Some(Val::Ptr { .. } | Val::Pair(..) | Val::Uninit | Val::Tuple { .. }) =>
+                Err(with alloc = Alloc::global() { String::from_str("a return other than one integer") }),
         },
         // A trap stops this process; traps are run in a child (tests.rs `traps_stop_with_sigtrap`).
         Ok(Outcome::Trapped(_)) => Err(with alloc = Alloc::global() { String::from_str("the run traps") }),

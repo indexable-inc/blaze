@@ -1,25 +1,30 @@
 //! Live Apple Silicon hardware verification & head-to-head benchmarks for `TierName::Optimizer`
 //! against `blaze_lir::eval`, the cell emitter, and the Fast profile.
 
-use std::alloc::Global;
-use std::time::Instant;
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+use std::{alloc::Global, time::Instant};
 
-use blaze_code::image::ImageError;
-use blaze_code::place::{At, PlaceError, Words};
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+use blaze_code::{image::ImageError, place::{At, PlaceError, Words}};
 use blaze_code::record::{Space, Symbol, Target};
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 use blaze_launch_rt::exec::Executable;
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+use blaze_lir::{FloatCond, eval::{self, Outcome, Val}};
 use blaze_lir::{
-    Flags, FloatCond, IntCond, Op, Ty,
+    Flags, IntCond, Op, Ty,
     builder::{Builder, Full, MemAttrs, Param, Variadic},
-    eval::{self, Outcome, Val},
     func::{BlockKind, Conv, RefKind, SlotKind},
     verify,
 };
 use blaze_own::Alloc;
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 use blaze_own::cap::Vec as CapVec;
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+use blaze_tier::{Emitted, record::place};
 use blaze_tier::{
-    Arch, Emitted, Machine, Names, Os, Outside, RoutinePlaces, Tier,
-    record::{encoded, place, read, seal},
+    Arch, Machine, Names, Os, Outside, RoutinePlaces, Tier,
+    record::{encoded, read, seal},
 };
 
 use super::Optimizer;
@@ -28,7 +33,13 @@ use super::mfunc::FpAluOp;
 use super::misel::{
     BitcastMove, ConversionAction, ConversionOp, ConversionPlan, ConversionReject, ConversionShape, InputClean,
 };
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 use crate::POLL_PAGE;
+
+/// Keep test buffers aligned for LIR's `MemAttrs::aligned(4)` and byval promises.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[repr(C, align(16))]
+pub(super) struct Aligned16<T>(pub(super) T);
 
 #[test]
 fn conversion_ops_have_one_scalar_plan_in_both_selectors() {
@@ -188,9 +199,11 @@ impl Names for NoNames {
     }
 }
 
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 struct LeafWords {
     page: u64,
 }
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 impl Words for LeafWords {
     fn word(&mut self, target: Target, _call: bool) -> Result<u64, ImageError> {
         Err(ImageError::Unbound { target })
@@ -1179,6 +1192,7 @@ fn x64_compare_keeps_native_bitmask_and_passes_scalar_mask_parameters() {
 }
 
 /// Places an `Emitted` record into executable memory on this Apple Silicon host.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 fn load_exec(emitted: Emitted<'static>) -> (Executable, usize) {
     let sealed = seal(emitted).expect("emitted record must seal cleanly");
     let bytes = encoded(&sealed, test_alloc());
@@ -1256,7 +1270,7 @@ fn opt_fused_madd_msub_shifted_alu_and_csel_match_evaluator_on_hardware() {
         {
             Outcome::Returned(vals) => match vals[0] {
                 Val::Int(n) => n as u64,
-                _ => panic!("non-int"),
+                Val::Ptr { .. } | Val::Pair(..) | Val::Uninit | Val::Tuple { .. } => panic!("non-int"),
             },
             other => panic!("unexpected {other:?}"),
         };
@@ -1306,7 +1320,7 @@ fn opt_fibonacci_parallel_copy_cycle_matches_evaluator_on_hardware() {
         let expected = match eval::run_in(func.view(), &[Val::Int(nv.into())], 100_000, Global).unwrap() {
             Outcome::Returned(vals) => match vals[0] {
                 Val::Int(x) => x as u64,
-                _ => panic!("non-int"),
+                Val::Ptr { .. } | Val::Pair(..) | Val::Uninit | Val::Tuple { .. } => panic!("non-int"),
             },
             other => panic!("unexpected {other:?}"),
         };
@@ -1395,7 +1409,7 @@ fn opt_beats_reference_and_fast_on_hot_loop_hardware_benchmark() {
     let eval_out = match eval::run_in(func.view(), &[Val::Int(50), Val::Int(7), Val::Int(3)], 200_000, Global).unwrap() {
         Outcome::Returned(vals) => match vals[0] {
             Val::Int(x) => x as u64,
-            _ => panic!("non-int"),
+            Val::Ptr { .. } | Val::Pair(..) | Val::Uninit | Val::Tuple { .. } => panic!("non-int"),
         },
         other => panic!("unexpected {other:?}"),
     };
@@ -1445,9 +1459,9 @@ fn opt_matches_evaluator_across_150_random_lir_programs() {
         let want = match eval::run_in(view, &args, FUEL, Global) {
             Ok(Outcome::Returned(vals)) => match vals.as_slice() {
                 [Val::Int(n)] => *n as u64,
-                _ => return Ok(()),
+                [] | [Val::Ptr { .. } | Val::Pair(..) | Val::Uninit | Val::Tuple { .. }] | [_, _, ..] => return Ok(()),
             },
-            _ => return Ok(()),
+            Ok(Outcome::Trapped(_) | Outcome::Undefined { .. } | Outcome::OutOfFuel) | Err(_) => return Ok(()),
         };
 
         let garbage = tape.next_u64("garbage above arg widths");
@@ -1579,7 +1593,7 @@ fn opt_stack_slots_struct_load_store_and_address_folding_match_evaluator_on_hard
         {
             Outcome::Returned(vals) => match vals[0] {
                 Val::Int(n) => n as u64,
-                _ => panic!("non-int"),
+                Val::Ptr { .. } | Val::Pair(..) | Val::Uninit | Val::Tuple { .. } => panic!("non-int"),
             },
             other => panic!("unexpected {other:?}"),
         };
@@ -1684,7 +1698,7 @@ fn opt_high_register_pressure_spilling_over_30_live_values_matches_evaluator_on_
         {
             Outcome::Returned(vals) => match vals[0] {
                 Val::Int(n) => n as u64,
-                _ => panic!("non-int"),
+                Val::Ptr { .. } | Val::Pair(..) | Val::Uninit | Val::Tuple { .. } => panic!("non-int"),
             },
             other => panic!("unexpected {other:?}"),
         };
@@ -1765,7 +1779,7 @@ fn opt_high_register_pressure_spilling_over_30_live_values_matches_evaluator_on_
         {
             Outcome::Returned(vals) => match vals[0] {
                 Val::Int(x) => x as u64,
-                _ => panic!("non-int"),
+                Val::Ptr { .. } | Val::Pair(..) | Val::Uninit | Val::Tuple { .. } => panic!("non-int"),
             },
             other => panic!("unexpected {other:?}"),
         };
@@ -1921,7 +1935,7 @@ fn opt_scalar_fp_f32_f64_fmadd_fmsub_conversions_and_fcmp_match_evaluator_on_har
         {
             Outcome::Returned(vals) => match vals[0] {
                 Val::Int(n) => n as u64,
-                _ => panic!("non-int"),
+                Val::Ptr { .. } | Val::Pair(..) | Val::Uninit | Val::Tuple { .. } => panic!("non-int"),
             },
             other => panic!("unexpected {other:?}"),
         };
@@ -1946,7 +1960,8 @@ fn opt_data_addr_func_addr_call_indirect_and_code_record_seal_on_hardware() {
             match of {
                 Outside::Static(0) => Some(blaze_tier::Named::Symbol(Symbol::of_name("test_static"))),
                 Outside::Func(0) => Some(blaze_tier::Named::Symbol(Symbol::of_name("test_func"))),
-                _ => None,
+                Outside::Func(_) | Outside::Static(_) | Outside::Vtable(_)
+                | Outside::Tls(_) | Outside::TlsDesc | Outside::TlsGetter => None,
             }
         }
 
@@ -2076,7 +2091,8 @@ fn opt_data_addr_func_addr_call_indirect_and_code_record_seal_on_hardware() {
             match of {
                 Outside::Static(0) => Some(blaze_tier::Named::C("test_static_c")),
                 Outside::Func(0) => Some(blaze_tier::Named::C("test_func_c")),
-                _ => None,
+                Outside::Func(_) | Outside::Static(_) | Outside::Vtable(_)
+                | Outside::Tls(_) | Outside::TlsDesc | Outside::TlsGetter => None,
             }
         }
         fn routines(&self) -> RoutinePlaces {
@@ -2147,7 +2163,8 @@ pub(super) mod std_readiness_tests {
         fn name(&self, of: Outside) -> Option<blaze_tier::Named<'_>> {
             match of {
                 Outside::Func(0) => Some(blaze_tier::Named::Symbol(self.0)),
-                _ => None,
+                Outside::Func(_) | Outside::Static(_) | Outside::Vtable(_)
+                | Outside::Tls(_) | Outside::TlsDesc | Outside::TlsGetter => None,
             }
         }
 
@@ -2163,7 +2180,8 @@ pub(super) mod std_readiness_tests {
             match of {
                 Outside::Func(0) => Some(blaze_tier::Named::Symbol(Symbol::of_name("x64_callee"))),
                 Outside::Static(0) => Some(blaze_tier::Named::Symbol(Symbol::of_name("x64_static"))),
-                _ => None,
+                Outside::Func(_) | Outside::Static(_) | Outside::Vtable(_)
+                | Outside::Tls(_) | Outside::TlsDesc | Outside::TlsGetter => None,
             }
         }
 
@@ -2180,7 +2198,10 @@ pub(super) mod std_readiness_tests {
                 (Space::Func, true) => 0x1_0000_0000,
                 (Space::Func, false) => 0x1_0000_0008,
                 (Space::Static, false) => 0x1_0000_0010,
-                _ => return Err(ImageError::Unbound { target }),
+                (Space::Static, true)
+                | (Space::Vtable | Space::Tls | Space::Outside | Space::WeakOutside, _) => {
+                    return Err(ImageError::Unbound { target });
+                }
             })
         }
 
@@ -2188,7 +2209,9 @@ pub(super) mod std_readiness_tests {
             Ok(match target.space {
                 Space::Func => 0x1_0001_0000,
                 Space::Static => 0x1_0002_0000,
-                _ => return Err(ImageError::Unbound { target }),
+                Space::Vtable | Space::Tls | Space::Outside | Space::WeakOutside => {
+                    return Err(ImageError::Unbound { target });
+                }
             })
         }
     }
@@ -2197,6 +2220,8 @@ pub(super) mod std_readiness_tests {
         x.wrapping_mul(3).wrapping_add(7)
     }
 
+    // SAFETY: these Darwin C symbols use size_t for lengths, int for memset's
+    // value and memcmp's result, and the corresponding float width for fmod[f].
     unsafe extern "C" {
         fn memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8;
         fn memmove(dst: *mut u8, src: *const u8, n: usize) -> *mut u8;
@@ -2207,14 +2232,14 @@ pub(super) mod std_readiness_tests {
     }
 
     struct SymWords<'a> {
-        got: &'a mut [u64],
+        got: &'a mut [u8],
         next_slot: usize,
         extra: &'a [(Symbol, u64)],
         page: u64,
     }
 
     impl<'a> SymWords<'a> {
-        fn new(got: &'a mut [u64], extra: &'a [(Symbol, u64)], page: u64) -> Self {
+        fn new(got: &'a mut [u8], extra: &'a [(Symbol, u64)], page: u64) -> Self {
             Self { got, next_slot: 0, extra, page }
         }
 
@@ -2276,10 +2301,11 @@ pub(super) mod std_readiness_tests {
     impl Words for SymWords<'_> {
         fn word(&mut self, target: Target, _call: bool) -> Result<u64, ImageError> {
             let addr = self.lookup(target).ok_or(ImageError::Unbound { target })?;
-            let idx = self.next_slot;
+            let offset = self.next_slot * 8;
             self.next_slot += 1;
-            self.got[idx] = addr;
-            Ok(core::ptr::addr_of!(self.got[idx]) as u64)
+            let slot = &mut self.got[offset..offset + 8];
+            slot.copy_from_slice(&addr.to_le_bytes());
+            Ok(slot.as_ptr() as u64)
         }
 
         fn value(&mut self, target: Target) -> Result<u64, ImageError> {
@@ -2317,11 +2343,8 @@ pub(super) mod std_readiness_tests {
             let (relro, rest) = after_poll[skip..].split_at_mut(relro_len);
             let got_skip = (8 - rest.as_ptr() as usize % 8) % 8;
             let got_slice = &mut rest[got_skip..got_skip + got_bytes];
-            // SAFETY: `got_slice` is 8-byte aligned and `64 * 8` bytes long inside `Executable`'s data region
-            // adjacent to `code` (guaranteed within ARM64 `adrp` ±4 GiB reach under any ASLR).
-            let got_u64 = unsafe { core::slice::from_raw_parts_mut(got_slice.as_mut_ptr() as *mut u64, 64) };
             let at = At { code: code.as_ptr() as u64, relro: relro.as_ptr() as u64 };
-            let mut words = SymWords::new(got_u64, extra, poll.as_ptr() as u64);
+            let mut words = SymWords::new(got_slice, extra, poll.as_ptr() as u64);
             done = place(&view, sym, at, &mut words, code, relro);
         })
         .expect("exec");
@@ -2460,7 +2483,7 @@ pub(super) mod std_readiness_tests {
 
         let callee_em = Optimizer::standalone().emit(verify(callee_fn.view()).unwrap(), &NoNames, MAC_ARM64, alloc).unwrap();
         let (callee_ex, _cs) = load_exec_with_syms(callee_em, &[]);
-        let callee_addr = unsafe { callee_ex.as_fn::<extern "C" fn()>() as usize as u64 };
+        let callee_addr = callee_ex.code_address();
         let callee_sym = Symbol::of_name("stacked_byval_callee");
 
         let caller_fn = {
@@ -2533,7 +2556,8 @@ pub(super) mod std_readiness_tests {
                     Outside::Static(0) => Some(blaze_tier::Named::Symbol(Symbol::of_name("sym_static_0"))),
                     Outside::Tls(0) => Some(blaze_tier::Named::Symbol(Symbol::of_name("sym_tls_0"))),
                     Outside::TlsDesc => Some(blaze_tier::Named::Symbol(Symbol::of_name("sym_tls_desc"))),
-                    _ => Some(blaze_tier::Named::Symbol(Symbol::of_name("sym_tls_aux"))),
+                    Outside::Func(_) | Outside::Static(_) | Outside::Vtable(_)
+                    | Outside::Tls(_) | Outside::TlsGetter => Some(blaze_tier::Named::Symbol(Symbol::of_name("sym_tls_aux"))),
                 }
             }
             fn routines(&self) -> RoutinePlaces {
@@ -2599,7 +2623,8 @@ pub(super) mod std_readiness_tests {
                     Outside::Func(0) => Some(blaze_tier::Named::Symbol(Symbol::of_name("unw_may_panic"))),
                     Outside::Func(1) => Some(blaze_tier::Named::Symbol(Symbol::of_name("unw_dropper"))),
                     Outside::Func(2) => Some(blaze_tier::Named::Symbol(Symbol::of_name("unw_plain"))),
-                    _ => None,
+                    Outside::Func(_) | Outside::Static(_) | Outside::Vtable(_)
+                    | Outside::Tls(_) | Outside::TlsDesc | Outside::TlsGetter => None,
                 }
             }
             fn routines(&self) -> RoutinePlaces {
@@ -2754,7 +2779,7 @@ pub(super) mod std_readiness_tests {
             .emit(verify(callee_fn.view()).unwrap(), &NoNames, MAC_ARM64, alloc)
             .expect("Optimizer emits (ptr, i128, ptr) -> i128");
         let (opt_callee_ex, _ks1) = load_exec_with_syms(opt_callee_em, &[]);
-        let opt_callee_addr = unsafe { opt_callee_ex.as_fn::<extern "C" fn()>() as usize as u64 };
+        let opt_callee_addr = opt_callee_ex.code_address();
         let f_opt: extern "C" fn(*const u64, u128, *const u64) -> u128 = unsafe { opt_callee_ex.as_fn() };
         assert_eq!(f_opt(&a_word, wide_val, &b_word), want, "host -> Optimizer (ptr, u128, ptr) mismatch");
 
@@ -2765,7 +2790,7 @@ pub(super) mod std_readiness_tests {
         )
             .expect("Reference emits (ptr, i128, ptr) -> i128");
         let (ref_callee_ex, _ks2) = load_exec_with_syms(ref_callee_em, &[]);
-        let ref_callee_addr = unsafe { ref_callee_ex.as_fn::<extern "C" fn()>() as usize as u64 };
+        let ref_callee_addr = ref_callee_ex.code_address();
 
         // Caller that invokes the target via `(ptr, i128, ptr) -> i128`.
         let sym = Symbol::of_name("odd_i128_callee");
@@ -2942,12 +2967,13 @@ pub(super) mod std_readiness_tests {
         );
         with alloc = alloc { words_unscaled.free(); }
         let (ex_unscaled, _k1) = load_exec_with_syms(em_unscaled, &[]);
-        // Pass a `u64` with dirty upper 32 bits in x1 to prove `UXTW` ignores bits 63..32.
-        let f_unscaled: extern "C" fn(*const u8, u64) -> u64 = unsafe { ex_unscaled.as_fn() };
+        // Both fixtures take i32. Set the unspecified upper bits of x1 through the
+        // register harness without inventing a C signature with a u64 argument.
+        use crate::tests::run::call;
         let mut buf = [0u8; 32];
         buf[5..13].copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
         assert_eq!(
-            f_unscaled(buf.as_ptr(), 0xDEAD_BEEF_0000_0005u64),
+            call(&ex_unscaled, [buf.as_ptr() as u64, 0xDEAD_BEEF_0000_0005, 0, 0]),
             0x1122_3344_5566_7788u64,
             "unscaled UXTW load must zero-extend low 32 bits of index"
         );
@@ -2987,10 +3013,9 @@ pub(super) mod std_readiness_tests {
         );
         with alloc = alloc { words_scaled.free(); }
         let (ex_scaled, _k2) = load_exec_with_syms(em_scaled, &[]);
-        let f_scaled: extern "C" fn(*const u32, u64) -> u32 = unsafe { ex_scaled.as_fn() };
         let table = [10u32, 20, 30, 40, 0xCAFE_BABE, 60, 70, 80];
         assert_eq!(
-            f_scaled(table.as_ptr(), 0xFFFF_0000_0000_0004u64),
+            call(&ex_scaled, [table.as_ptr() as u64, 0xFFFF_0000_0000_0004, 0, 0]) as u32,
             0xCAFE_BABE,
             "scaled UXTW #2 load must zero-extend low 32 bits and scale by 4"
         );
@@ -4039,7 +4064,8 @@ block4 normal:
             fn name(&self, of: Outside) -> Option<blaze_tier::Named<'_>> {
                 match of {
                     Outside::Func(0) => Some(blaze_tier::Named::Symbol(self.0)),
-                    _ => None,
+                    Outside::Func(_) | Outside::Static(_) | Outside::Vtable(_)
+                    | Outside::Tls(_) | Outside::TlsDesc | Outside::TlsGetter => None,
                 }
             }
             fn routines(&self) -> blaze_tier::RoutinePlaces {
@@ -4504,6 +4530,9 @@ block4 normal:
     /// the old `variadic signature` refusal in `check_opt_sig` makes the emit fail).
     #[test]
     fn opt_variadic_call_matches_the_baseline_placement_on_hardware() {
+        // SAFETY: Darwin snprintf has these three fixed parameters and returns C int.
+        // Both calls supply 64 writable bytes, NUL-terminated strings and the promoted
+        // int, long, pointer and double arguments in the format's order.
         unsafe extern "C" {
             fn snprintf(s: *mut u8, n: usize, format: *const u8, ...) -> i32;
         }
@@ -4579,7 +4608,8 @@ block4 normal:
                 match of {
                     Outside::Func(0) => Some(blaze_tier::Named::C("__rust_alloc")),
                     Outside::Func(1) => Some(blaze_tier::Named::C("__rust_dealloc")),
-                    _ => None,
+                    Outside::Func(_) | Outside::Static(_) | Outside::Vtable(_)
+                    | Outside::Tls(_) | Outside::TlsDesc | Outside::TlsGetter => None,
                 }
             }
             fn routines(&self) -> RoutinePlaces {
@@ -4677,7 +4707,8 @@ block4 normal:
             fn name(&self, of: Outside) -> Option<blaze_tier::Named<'_>> {
                 match of {
                     Outside::Func(0) => Some(blaze_tier::Named::Symbol(Symbol::of_name("helper_add"))),
-                    _ => None,
+                    Outside::Func(_) | Outside::Static(_) | Outside::Vtable(_)
+                    | Outside::Tls(_) | Outside::TlsDesc | Outside::TlsGetter => None,
                 }
             }
             fn routines(&self) -> RoutinePlaces {

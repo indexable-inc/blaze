@@ -17,6 +17,7 @@ use crate::POLL_PAGE;
 use crate::tests::one;
 use crate::{EmitProfile, Isa, Os, RecordEmitError, emit_opt_record_with_profile, emit_record};
 
+// SAFETY: compiler_builtins passes binary128 in q0 and q1, returning q0 on AArch64.
 unsafe extern "C" {
     fn __addtf3(a: f128, b: f128) -> f128;
 }
@@ -141,7 +142,7 @@ fn placed(record: &[u8], name: &str) -> Executable {
 fn sum_of_one_and_two(exec: &Executable) -> u128 {
     // SAFETY: a placed C function of two quads (q0, q1) returning one (q0), its import word this
     // binary's `__addtf3`; mapped while `exec` lives.
-    let f = unsafe { core::mem::transmute::<usize, extern "C" fn(f128, f128) -> f128>(exec.code_address() as usize) };
+    let f: extern "C" fn(f128, f128) -> f128 = unsafe { exec.as_fn() };
     f(f128::from_bits(ONE), f128::from_bits(TWO)).to_bits()
 }
 

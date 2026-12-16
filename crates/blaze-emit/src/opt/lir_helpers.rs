@@ -119,8 +119,10 @@ pub(crate) fn for_each_use(view: &View<'_>, inst: usize, mut f: impl FnMut(u32))
     match view.op(inst).info().layout {
         Layout::None => {}
         Layout::Data(field) => {
-            if field == Field::Value && let Some(&value) = view.data.get(inst) {
-                f(value);
+            if field == Field::Value {
+                if let Some(&value) = view.data.get(inst) {
+                    f(value);
+                }
             }
         }
         Layout::Extra(fields) => {
@@ -142,13 +144,7 @@ pub(crate) fn for_each_use(view: &View<'_>, inst: usize, mut f: impl FnMut(u32))
     }
 }
 
-/// Adapts LIR successor IDs to the selector and layout's slice indices.
-#[inline]
-pub(super) fn for_each_succ(view: &View<'_>, block: usize, mut f: impl FnMut(usize)) {
-    if let Ok(src) = u32::try_from(block) {
-        blaze_lir::cfg::for_each_succ(view, src, |dst| f(idx(dst)));
-    }
-}
+pub(super) use super::pgo::for_each_succ;
 
 /// Visits every CFG edge target `(target_block, args_start, args_len)` of terminator `inst`.
 pub(crate) fn for_each_edge(view: &View<'_>, inst: usize, mut f: impl FnMut(u32, usize, usize)) {
@@ -404,7 +400,7 @@ pub(super) fn place_data_rows<'a>(
         let mut start = super::misel::align_up_u32(cur, align).ok_or_else(|| data_too_large(size_error))?;
         // Word.at must be 8-aligned. A packed row can put the first pointer
         // at a nonzero byte offset, so align the pointer, preserving row alignment.
-        if direct && let Some(first) = relocs.first() {
+        if let (true, Some(first)) = (direct, relocs.first()) {
             let at = start.checked_add(first.offset).ok_or_else(|| data_too_large("relro word offset"))?;
             let padding = (8 - at % 8) % 8;
             if padding % align != 0 {

@@ -375,6 +375,8 @@ mod runs {
         tests::{ISA, callee, caller_of, emitted, one, run, sum_func},
     };
 
+    // SAFETY: C memcpy takes two pointers and a size_t. Both fixtures copy
+    // 200 bytes between distinct live 256-byte arrays.
     unsafe extern "C" {
         fn memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8;
     }
@@ -511,7 +513,8 @@ mod runs {
                 match of {
                     Outside::Static(0) => Some(Named::WeakC("weak_sym")),
                     Outside::Static(1) => Some(Named::C("strong_sym")),
-                    _ => None,
+                    Outside::Static(2..) | Outside::Func(_) | Outside::Vtable(_)
+                    | Outside::Tls(_) | Outside::TlsDesc | Outside::TlsGetter => None,
                 }
             }
             fn routines(&self) -> blaze_tier::RoutinePlaces {

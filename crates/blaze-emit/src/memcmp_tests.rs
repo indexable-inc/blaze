@@ -20,6 +20,8 @@ use crate::{
     tests::{emitted, run},
 };
 
+// SAFETY: C memcmp takes two read-only buffers and a size_t and returns int.
+// The offsets below leave at least n bytes in both initialized allocations.
 unsafe extern "C" {
     fn memcmp(a: *const u8, b: *const u8, n: usize) -> i32;
 }
@@ -99,7 +101,9 @@ fn check(exec: &blaze_launch_rt::exec::Executable, n: usize) {
             // past `n` would show.
             let mut ba = vec![0u64; n / 8 + 3];
             let mut bb = vec![u64::MAX; n / 8 + 3];
-            // SAFETY: each `u64` buffer viewed as its bytes, alive for the call below.
+            // SAFETY: distinct, exclusively borrowed allocations of initialized u64s
+            // with no padding. Each byte view spans exactly the vector's length in
+            // bytes, has alignment one, and every bit pattern remains a valid u64.
             let (sa, sb) = unsafe {
                 (
                     std::slice::from_raw_parts_mut(ba.as_mut_ptr().cast::<u8>(), ba.len() * 8),

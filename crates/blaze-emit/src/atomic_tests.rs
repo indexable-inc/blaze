@@ -26,7 +26,7 @@ fn isa(lse: bool) -> Isa {
 /// Whether the host AArch64 CPU implements FEAT_LSE (`cas`/`ldadd`/`swp`/etc.). Emitting LSE
 /// code is always tested, but executing it is skipped on ARMv8.0 hosts lacking LSE to avoid
 /// `SIGILL`.
-fn host_lse() -> bool {
+pub(super) fn host_lse() -> bool {
     is_aarch64_feature_detected!("lse")
 }
 
@@ -162,18 +162,12 @@ fn cmpxchg_succeeds_and_fails() {
                         continue;
                     }
                     let exec = run::place(&code, |_| unreachable!());
-                    // SAFETY: an emitted C function of a pointer and two integers returning two
-                    // integers, which AAPCS64 returns in x0 and x1 as it does this struct.
-                    let f = unsafe {
-                        core::mem::transmute::<usize, extern "C" fn(u64, u64, u64) -> Two>(exec.code_address() as usize)
-                    };
                     let top = mask(width);
                     for (old, expected, new) in [(5u64, 5u64, 9u64), (5, 6, 9), (top, top, 0), (top, top - 1, 1), (0, 0, top)] {
                         let (old, expected, new) = (old & top, expected & top, new & top);
                         let sentinel = 0x5a5a_5a5a_5a5a_5a5a & !top;
                         let mut cell = Box::new(old | sentinel);
-                        let at = &mut *cell as *mut u64 as u64;
-                        let Two(got, ok) = f(at, expected, new);
+                        let (got, ok) = call_cmpxchg(&exec, &mut cell, expected, new);
                         let what = format!("{success:?}/{failure:?} weak {weak} i{width} lse {lse}: {old:#x} {expected:#x} {new:#x}");
                         assert_eq!(got, old, "{what}: the old value");
                         assert_eq!(ok, u64::from(old == expected), "{what}: the flag");
@@ -211,13 +205,9 @@ fn far_cells_keep_cmpxchg_old_values() {
                 continue;
             }
             let exec = run::place(&code, |_| unreachable!());
-            // SAFETY: an emitted C function of a pointer and two integers returning two
-            // integers, which AAPCS64 returns in x0 and x1 as it does this struct.
-            let f = unsafe { std::mem::transmute::<usize, extern "C" fn(u64, u64, u64) -> Two>(exec.code_address() as usize) };
             for (old, expected, new) in [(5u64, 5u64, 9u64), (5, 6, 9)] {
                 let mut cell = Box::new(old);
-                let at = &mut *cell as *mut u64 as u64;
-                let Two(got, ok) = f(at, expected, new);
+                let (got, ok) = call_cmpxchg(&exec, &mut cell, expected, new);
                 let what = format!("lse {lse}, after {pad} values: {old:#x} {expected:#x} {new:#x}");
                 assert_eq!(got, old, "{what}: the old value");
                 assert_eq!(ok & 1 == 1, old == expected, "{what}: the flag");
@@ -227,8 +217,32 @@ fn far_cells_keep_cmpxchg_old_values() {
     }
 }
 
-#[repr(C)]
-struct Two(u64, u64);
+/// The input widths range from i1 to i64. The far-frame fixture returns an i1
+/// flag, so only bit zero of x1 is significant there.
+fn call_cmpxchg(
+    exec: &blaze_launch_rt::exec::Executable,
+    cell: &mut u64,
+    expected: u64,
+    new: u64,
+) -> (u64, u64) {
+    let old: u64;
+    let flag: u64;
+    // SAFETY: both live fixtures take a naturally aligned, exclusive cell in x0
+    // and width-masked values in x1 and x2. They return old and success in x0
+    // and x1, restore SP and callee-saved registers, and never unwind. Permit
+    // memory and stack accesses and declare all AAPCS64 call clobbers.
+    unsafe {
+        core::arch::asm!(
+            "blr x16",
+            in("x16") exec.code_address(),
+            inlateout("x0") cell as *mut u64 => old,
+            inlateout("x1") expected => flag,
+            in("x2") new,
+            clobber_abi("C"),
+        );
+    }
+    (old, flag)
+}
 
 /// `atomic_load` and `atomic_store` at every size and ordering they may take, and every fence.
 #[test]
@@ -318,18 +332,17 @@ fn two_threads_racing_fetch_adds_reach_two_n() {
                 continue;
             }
             let exec = run::place(&code, |_| unreachable!());
-            let entry = exec.code_address() as usize;
             let counter = std::sync::atomic::AtomicU64::new(0);
-            let at = counter.as_ptr() as usize;
+            // SAFETY: the live C adder takes a counter pointer and count, returning zero.
+            // Both workers use the same atomic width. The full-width read follows both joins.
+            let f = unsafe { exec.as_fn::<unsafe extern "C" fn(*mut u64, u64) -> u64>() };
             let gate = std::sync::Barrier::new(2);
             std::thread::scope(|s| {
                 for _ in 0..2 {
                     s.spawn(|| {
-                        // SAFETY: an emitted C function of a pointer and a count; the pointer is
-                        // `counter`, alive until the scope ends, written only atomically.
-                        let f = unsafe { std::mem::transmute::<usize, extern "C" fn(usize, u64) -> u64>(entry) };
                         gate.wait();
-                        f(at, N);
+                        // SAFETY: the aligned counter is live and only accessed atomically.
+                        unsafe { f(counter.as_ptr(), N) };
                     });
                 }
             });
