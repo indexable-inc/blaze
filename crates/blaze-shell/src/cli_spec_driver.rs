@@ -74,7 +74,11 @@ const MAN_SUMMARY_MAX_BYTES: usize = 64 * 1024;
 
 fn probe_names<'a>(cmd: &'a str, subcmd: Option<&'a str>) -> Option<(&'a str, Option<&'a str>)> {
     let base = Path::new(cmd).file_name().and_then(|s| s.to_str()).unwrap_or(cmd);
-    if base.is_empty() || base.contains('/') || base.starts_with('.') || base.len() > 64 {
+    // Both the full-spec and summary probes may pass this name to man.
+    // A topic must be a single command name, never a command-line option.
+    if base.is_empty() || base.starts_with('.') || base.starts_with('-') || base.len() > 64
+        || !base.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '+'))
+    {
         return None;
     }
     let sub = subcmd.filter(|s| {
@@ -270,14 +274,6 @@ pub fn lookup_nonblocking(
 ///   parses stdout via [`parse_man_summary_in`], caches the result, and bumps [`spec_revision`].
 pub fn lookup_man_summary_nonblocking(cmd: &str, subcmd: Option<&str>) -> Option<String> {
     let (base_cmd, clean_sub) = probe_names(cmd, subcmd)?;
-    if base_cmd.starts_with('-')
-        || !base_cmd
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' || c == '+')
-    {
-        return None;
-    }
-
     let key: ManSummaryKey = (base_cmd.to_owned(), clean_sub.map(str::to_owned));
 
     let cache = MAN_SUMMARY_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
@@ -569,6 +565,14 @@ mod tests {
             .expect("help probe must drain before waiting");
         assert_eq!(output.len(), 262143);
         assert!(output.ends_with('x'));
+    }
+
+    #[test]
+    fn both_probe_paths_reject_option_like_or_malformed_topics() {
+        for cmd in ["-rf", "/bin/--help", "bad cmd", "x\0y"] {
+            assert!(probe_names(cmd, None).is_none());
+        }
+        assert_eq!(probe_names("/usr/bin/c++", Some("build")), Some(("c++", Some("build"))));
     }
 
     #[test]

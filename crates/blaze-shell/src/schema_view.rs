@@ -8,6 +8,7 @@
 //! - Native 8-bar GPU numeric histograms (`num:...`) and stacked cardinality bars (`cat:...`),
 //! - Clickable field paths that insert `.package.version` directly into the prompt!
 
+use blaze_sh::schema::{MAX_DEPTH, MAX_FIELDS, SCHEMA_MARKER_KEY, SCHEMA_SUBJECT_KEY};
 use blaze_sh::{Record, Table, Value};
 
 use crate::theme;
@@ -15,7 +16,10 @@ use crate::view::{CellMetrics, HitAction, HitRect, Scene, TextFace, truncate_cha
 
 /// Returns `true` if `rec` is a structured schema record emitted by `blaze-sh`'s `schema`/`describe`.
 pub fn is_schema_record(rec: &Record<'_>) -> bool {
-    matches!(rec.get(blaze_sh::schema::SCHEMA_MARKER_KEY), Some(Value::Bool(true)))
+    // The shell also uses this decision to bind `$_` to the inspected subject.
+    matches!(rec.get(SCHEMA_MARKER_KEY), Some(Value::Bool(true)))
+        && rec.contains_key(SCHEMA_SUBJECT_KEY)
+        && matches!(rec.get("fields"), Some(Value::Table(_)))
 }
 
 struct ParsedSchemaRow<'a> {
@@ -30,15 +34,19 @@ struct ParsedSchemaRow<'a> {
     hist: &'a str,
 }
 
-fn extract_rows<'a>(tbl: &'a Table<'a>) -> Vec<ParsedSchemaRow<'a>> {
-    let mut out = Vec::with_capacity(tbl.nrows());
-    for i in 0..tbl.nrows() {
+fn extract_rows<'a>(tbl: &'a Table<'_>) -> Vec<ParsedSchemaRow<'a>> {
+    // Ordinary structured input can carry the same marker. Bound both the
+    // sibling scans and the connector loop by the producer's schema limits.
+    let nrows = tbl.nrows().min(MAX_FIELDS);
+    let mut out = Vec::with_capacity(nrows);
+    for i in 0..nrows {
         let path = tbl.get_by_name(i, "path").and_then(Value::as_str).unwrap_or(".");
         let name = tbl.get_by_name(i, "name").and_then(Value::as_str).unwrap_or(path);
-        let depth = match tbl.get_by_name(i, "depth") {
-            Some(Value::Int(d)) if *d >= 0 => *d as usize,
-            _ => 0,
-        };
+        let depth = tbl
+            .get_by_name(i, "depth")
+            .and_then(Value::as_int)
+            .unwrap_or(0)
+            .clamp(0, MAX_DEPTH as i64 - 1) as usize;
         let ty = tbl.get_by_name(i, "type").and_then(Value::as_str).unwrap_or("any");
         let pattern = tbl.get_by_name(i, "pattern").and_then(Value::as_str).unwrap_or("");
         let present = match tbl.get_by_name(i, "present") {
@@ -57,7 +65,6 @@ fn extract_rows<'a>(tbl: &'a Table<'a>) -> Vec<ParsedSchemaRow<'a>> {
 }
 
 /// Lay out a rich native GPU schema & data-profile card and return its total logical height.
-#[allow(clippy::too_many_arguments)]
 pub fn layout_schema_card(
     scene: &mut Scene,
     rec: &Record<'_>,
@@ -380,11 +387,6 @@ fn draw_dist_spark(
             );
         }
     } else if let Some(rest) = hist.strip_prefix("cat:") {
-        let counts: Vec<u32> = rest.split(',').filter_map(|t| t.parse::<u32>().ok()).collect();
-        let total: u32 = counts.iter().sum();
-        if total == 0 {
-            return;
-        }
         const PALETTE: [[f32; 4]; 6] = [
             theme::rgb(0x56, 0xb6, 0xc2), // teal
             theme::rgb(0x58, 0x9d, 0xf6), // blue
@@ -393,17 +395,31 @@ fn draw_dist_spark(
             theme::rgb(0x6a, 0xab, 0x73), // sage
             theme::rgba(0x88, 0x90, 0x9e, 0.45), // other tail
         ];
+        // The producer emits five categories at most and an optional tail.
+        let mut counts = [0u32; PALETTE.len()];
+        let mut total = 0u64;
+        let mut len = 0;
+        for token in rest.split(',') {
+            let Some(slot) = counts.get_mut(len) else { return };
+            let Ok(count) = token.parse::<u32>() else { return };
+            *slot = count;
+            total += u64::from(count);
+            len += 1;
+        }
+        if total == 0 {
+            return;
+        }
         let bar_h = 5.0;
         let by0 = y0 + (h - bar_h) * 0.5;
         let by1 = by0 + bar_h;
         scene.round_rect(x0, by0, x0 + w, by1, 2.5, theme::BG_TRACK, 0.0, [0.0; 4], clip_id);
         let mut cx = x0;
-        for (i, &c) in counts.iter().enumerate() {
+        for (i, &c) in counts[..len].iter().enumerate() {
             let seg_w = (w * (c as f32 / total as f32)).max(2.0).min(x0 + w - cx);
             if seg_w <= 0.5 {
                 break;
             }
-            let col = PALETTE[i.min(PALETTE.len() - 1)];
+            let col = PALETTE[i];
             scene.round_rect(cx, by0, cx + seg_w, by1, 2.0, col, 0.0, [0.0; 4], clip_id);
             cx += seg_w + 0.75;
             if cx >= x0 + w {
@@ -517,6 +533,53 @@ mod tests {
     use super::*;
     use blaze_own::Rc;
     use blaze_sh::PVec;
+
+    #[test]
+    fn marker_without_a_subject_does_not_override_last_output() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut record = Record::new(alloc);
+        record.insert_str(SCHEMA_MARKER_KEY, Value::Bool(true));
+        record.insert_str("fields", Value::Table(Table::from_col_names(&["depth"], alloc)));
+        assert!(!is_schema_record(&record));
+    }
+
+    #[test]
+    fn schema_card_bounds_imported_depth_rows_and_histogram_counts() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut fields = Table::from_col_names(&["depth"], alloc);
+        for _ in 0..=MAX_FIELDS {
+            fields.push_row_values(&[Value::Int(i64::MAX)]);
+        }
+        let rows = extract_rows(&fields);
+        assert_eq!(rows.len(), MAX_FIELDS);
+        assert!(rows.iter().all(|row| row.depth == MAX_DEPTH - 1));
+
+        let mut scene = Scene::new();
+        draw_dist_spark(&mut scene, "cat:4294967295,4294967295", 0.0, 0.0, 60.0, 10.0, 0);
+        assert_eq!(scene.rects.len(), 3);
+        draw_dist_spark(&mut scene, "cat:1,2,3,4,5,6,7", 0.0, 0.0, 60.0, 10.0, 0);
+        assert_eq!(scene.rects.len(), 3);
+    }
+
+    #[test]
+    fn nested_output_respects_schema_card_field_limit() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut record = Record::new(alloc);
+        for i in 0..MAX_FIELDS - 1 {
+            record.insert_str(&format!("key{i}"), Value::Nothing);
+        }
+        let output = blaze_sh::CommandOutput {
+            exit_code: 0,
+            duration: blaze_sh::Nanos(0),
+            chunks: PVec::new(alloc),
+        };
+        record.insert_str("output", Value::Output(Rc::new_in(output, alloc)));
+        let Value::Record(card) = blaze_sh::schema::infer_schema_value(&Value::Record(record), alloc) else {
+            panic!("expected schema record");
+        };
+        let Some(Value::Table(fields)) = card.get("fields") else { panic!("expected field table") };
+        assert_eq!(fields.nrows(), MAX_FIELDS);
+    }
 
     #[test]
     fn renders_schema_card_with_histograms_and_clickable_paths() {

@@ -101,6 +101,7 @@ pub struct SearchQuery<'a> {
     pub navboost_half_life_ms: u64,
     pub recency_half_life_ms: u64,
     pub focal_seeds: &'a [(DocId, f32)],
+    /// One dense ranking. Only the strongest positive normal score per document counts.
     pub external_scores: Option<&'a [(DocId, f32)]>,
     pub external_scorer: Option<&'a dyn Fn(DocId) -> f32>,
 }
@@ -1051,7 +1052,7 @@ impl<A: Allocator + Clone> SearchEngine<A> {
             let mut ext_ranked: Vec<(DocId, f32), A> =
                 Vec::with_capacity_in(ext_slice.len(), self.alloc.clone());
             for &(doc_id, score) in ext_slice {
-                if !score.is_finite() || score <= 0.0 {
+                if !score.is_normal() || score <= 0.0 {
                     continue;
                 }
                 let Some(rec) = self.docs.get(doc_id.index()) else {
@@ -1065,22 +1066,20 @@ impl<A: Allocator + Clone> SearchEngine<A> {
             ext_ranked.sort_unstable_by(|a, b| {
                 cmp_f32_desc(a.1, b.1).then_with(|| a.0.cmp(&b.0))
             });
-            for (rank_zero, &(doc_id, score)) in ext_ranked.iter().enumerate() {
-                let rank_one = f64::from(u32::try_from(rank_zero + 1).unwrap_or(u32::MAX)) as f32;
-                let ext_rrf = (rrf_k + 1.0) / (rrf_k + rank_one);
-                let combined_ext = blaze_math::lnf(1.0 + score) + ext_rrf;
-                if let Some(cand) = candidates.get_mut(&doc_id) {
-                    cand.external_raw += combined_ext;
-                } else {
-                    candidates.insert(
-                        doc_id,
-                        CandidateAcc {
-                            lexical_raw: 0.0,
-                            rrf_raw: 0.0,
-                            external_raw: combined_ext,
-                            matched_term_ids: Vec::new_in(self.alloc.clone()),
-                        },
-                    );
+            let mut rank_one = 0usize;
+            for &(doc_id, score) in ext_ranked.iter() {
+                let cand = candidates.entry(doc_id).or_insert_with(|| CandidateAcc {
+                    lexical_raw: 0.0,
+                    rrf_raw: 0.0,
+                    external_raw: 0.0,
+                    matched_term_ids: Vec::new_in(self.alloc.clone()),
+                });
+                // Sorted strongest first. The RRF term is strictly positive and
+                // the signed callback runs later, so zero means unranked here.
+                if cand.external_raw == 0.0 {
+                    rank_one += 1;
+                    let ext_rrf = (rrf_k + 1.0) / (rrf_k + rank_one as f32);
+                    cand.external_raw = blaze_math::lnf(1.0 + score) + ext_rrf;
                 }
             }
         }

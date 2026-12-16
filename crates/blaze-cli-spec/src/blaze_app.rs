@@ -7,12 +7,31 @@ use core::fmt;
 use blaze_own::Alloc;
 use blaze_own::cap::{String, Vec};
 pub use bstd::cli::CommandSpec;
+pub use bstd::cli::complete::{CompleteTarget, resolve_complete_target};
 use bstd::cli::{
     FlagSpec, OptSpec, PositionalSpec, PossibleValue, RenamedSpec, SubcommandSpec,
     ValueCompleter, ValueHint,
 };
 
 use crate::{CliSpec, FlagSpec as CompletionFlag, SpecSource, SubcommandSpec as CompletionSubcommand};
+
+/// Resolve normalized shell words including the cursor word. A positional
+/// target hides the resolver's `after_double_dash` bit. Only in that state
+/// does a flag-shaped cursor word also resolve as positional.
+pub fn resolve_blaze_target<'a>(words: &mut [&'a str]) -> Option<CompleteTarget<'a>> {
+    let index = words.len().checked_sub(1)?;
+    let target = resolve_complete_target(&BLAZE_APP, words, index);
+    if matches!(target, CompleteTarget::Positional { .. }) {
+        let prefix = words[index];
+        words[index] = "--";
+        let probe = resolve_complete_target(&BLAZE_APP, words, index);
+        words[index] = prefix;
+        if matches!(probe, CompleteTarget::Positional { .. }) {
+            return None;
+        }
+    }
+    Some(target)
+}
 
 // ---------------------------------------------------------------------------
 // Shared static value sets & dynamic completers
@@ -443,8 +462,8 @@ const STACK_PROTECTOR: OptSpec<'static> = OptSpec {
     help: "Stack protection mode (only none is currently available for this command)",
     possible_values: &[
         PossibleValue { name: "none", .. },
-        PossibleValue { name: "strong", .. },
-        PossibleValue { name: "all", .. },
+        PossibleValue { name: "strong", hidden: true, .. },
+        PossibleValue { name: "all", hidden: true, .. },
     ],
     ..
 };
@@ -3060,23 +3079,25 @@ pub fn render_usage(out: &mut impl fmt::Write) -> fmt::Result {
 pub fn to_cli_spec_in<'a>(subcommand: Option<&str>, alloc: Alloc<'a>) -> CliSpec<'a> {
     let mut cli = CliSpec::empty_in(BLAZE_APP.name, SpecSource::Manual, alloc);
     with alloc = alloc {
-        if let Some(sub) = subcommand {
+        let active = if let Some(sub) = subcommand {
             cli.command.push(' ');
             if let Some(entry) = find_subcommand(sub) {
                 cli.command.push_str(entry.name);
-                collect_flags(entry.spec, &mut cli.flags);
+                entry.spec
             } else {
                 cli.command.push_str(sub);
+                return cli;
             }
         } else {
-            collect_flags(&BLAZE_APP, &mut cli.flags);
-            for sub in BLAZE_APP.subcommands {
-                if !sub.hidden {
-                    cli.subcommands.push(CompletionSubcommand {
-                        name: String::from_str(sub.name),
-                        description: String::from_str(sub.about),
-                    });
-                }
+            &BLAZE_APP
+        };
+        collect_flags(active, &mut cli.flags);
+        for sub in active.subcommands {
+            if !sub.hidden {
+                cli.subcommands.push(CompletionSubcommand {
+                    name: String::from_str(sub.name),
+                    description: String::from_str(sub.about),
+                });
             }
         }
     }
@@ -3147,6 +3168,16 @@ mod tests {
     };
 
     use super::{BLAZE_APP, find_subcommand, render_usage, to_cli_spec_in};
+
+    #[test]
+    fn shell_projection_preserves_nested_commands_and_canonical_aliases() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let profile = to_cli_spec_in(Some("profile"), alloc);
+        assert!(profile.subcommands.iter().any(|s| s.name.as_str() == "gc"));
+        let alias = to_cli_spec_in(Some("engine-check"), alloc);
+        assert_eq!(alias.command.as_str(), "blaze check");
+        assert_eq!(alias, to_cli_spec_in(Some("check"), alloc));
+    }
 
     #[test]
     fn install_parses_source_selection_and_profile_options() {

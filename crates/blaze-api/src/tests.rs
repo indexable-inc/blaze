@@ -403,6 +403,10 @@ fn response_json_and_tab_round_trip() {
 
     let tab = LinearGuard::new(with alloc = a { encode_response_tab(&ok_resp) }, |text| text.drop_with(a));
     assert!(tab.as_str().contains("status:ok"), "tab: {}", tab.as_str());
+    let decoded: Response<Alloc<'_>> =
+        blaze_tab::read_typed(tab.as_str().as_bytes(), blaze_tab::Limits::SHIPPED, a)
+            .expect("decode sparse diagnostics from TAB");
+    assert_eq!(decoded, ok_resp);
 
     let err_resp = Response::Err {
         error: ResponseError {
@@ -705,6 +709,112 @@ fn build_spec_rejects_unknown_keys_and_illegal_combinations() {
         .expect_err("invalid profile must be refused");
     assert_eq!(err.path(), Some("profile"));
     assert_eq!(err.shape(), Some(Shape::UnknownVariant));
+}
+
+#[test]
+fn tab_decoders_bound_expansion_before_rejecting_unknown_fields() {
+    let a = heap();
+    let mut tab = String::from_str_in("{cmd:check extra:[[", a);
+    for _ in 0..1024 {
+        tab.push('x');
+    }
+    tab.push_str("];");
+    for _ in 0..65 {
+        tab.push_str(" [1]");
+    }
+    tab.push_str("]}");
+    for error in [
+        decode_request_tab(tab.as_str(), a).expect_err("request"),
+        decode_build_spec_tab(tab.as_str(), a).expect_err("build"),
+        decode_check_spec_tab(tab.as_str(), a).expect_err("check"),
+        decode_test_spec_tab(tab.as_str(), a).expect_err("test"),
+    ] {
+        match error {
+            crate::ApiTabDecodeError::Syntax(e) => {
+                assert_eq!(e.what, blaze_tab::What::TooLarge { len: 65 * 1024, most: 64 * 1024 });
+            }
+            crate::ApiTabDecodeError::Schema(e) => panic!("expanded the entire table: {e}"),
+        }
+    }
+}
+
+#[test]
+fn target_cannot_be_the_passthrough_separator() {
+    let a = heap();
+    let input = r#"{"targets":["--"]}"#;
+    let build = decode_build_spec_json(input, a).expect_err("separator in build targets");
+    assert_eq!(build.path(), Some("targets[0]"));
+    let check = decode_check_spec_json(input, a).expect_err("separator in check targets");
+    assert_eq!(check.path(), Some("targets[0]"));
+}
+
+#[test]
+fn typed_target_count_survives_cli_expansion() {
+    let a = heap();
+    let packed = r#"{"targets":["x86_64-unknown-linux-gnu,aarch64-unknown-linux-gnu"]}"#;
+    let err = decode_build_spec_json(packed, a).expect_err("two targets in one element");
+    assert_eq!(err.path(), Some("targets[0]"));
+    let err = decode_check_spec_json(r#"{"targets":["native","  "]}"#, a)
+        .expect_err("empty target");
+    assert_eq!(err.path(), Some("targets[1]"));
+
+    let mut spec = decode_build_spec_json(
+        r#"{"targets":["native"],"emit":"bundle","out":"app"}"#, a,
+    ).expect("one target");
+    spec.targets[0] = String::from_str_in("native,aarch64-unknown-linux-gnu", a);
+    assert!(spec.validate().is_err());
+    let tab = LinearGuard::new(with alloc = a { encode_build_spec_tab(&spec) }, |text| text.drop_with(a));
+    match decode_build_spec_tab(tab.as_str(), a).expect_err("packed targets in TAB") {
+        crate::ApiTabDecodeError::Schema(e) => assert_eq!(e.path.as_str(), "targets[0]"),
+        crate::ApiTabDecodeError::Syntax(e) => panic!("unexpected TAB syntax error: {e}"),
+    }
+}
+
+#[test]
+fn plain_spec_diagnostics_match_rpc_before_passthrough() {
+    let a = heap();
+    let json = r#"{"debug":{"stats":true,"plain":true}}"#;
+    let run = r#"{"debug":{"stats":true,"plain":true},"args":["--help"]}"#;
+    let test = r#"{"debug":{"stats":true,"plain":true},"filter":"suite"}"#;
+    for argv in [
+        decode_build_spec_json(json, a).expect("build").to_cli_argv_in(a),
+        decode_check_spec_json(json, a).expect("check").to_cli_argv_in(a),
+        decode_run_spec_json(run, a).expect("run").to_cli_argv_in(a),
+        decode_test_spec_json(test, a).expect("test").to_cli_argv_in(a),
+    ] {
+        let end = argv.iter().position(|s| s.as_str() == "--").unwrap_or(argv.len());
+        let expected = ["--stats", "--color", "never", "--view", "agent"];
+        assert!(end >= expected.len());
+        let flags = &argv.as_slice()[end - expected.len()..end];
+        assert!(flags.iter().map(|s| s.as_str()).eq(expected));
+    }
+}
+
+#[test]
+fn test_filter_cannot_change_harness_behavior() {
+    let a = heap();
+    for json in [r#"{"filter":"--list"}"#, r#"{"filter":"--skip=slow"}"#, r#"{"filter":"-x"}"#] {
+        let err = decode_test_spec_json(json, a).expect_err("harness option used as a filter");
+        assert_eq!(err.path(), Some("filter"));
+        assert!(matches!(err.shape(), Some(Shape::Invalid { .. })));
+    }
+    let (path, shape, _) = expect_schema_err(
+        r#"{"cmd":"test","target":{"kind":"test","filter":"--list"}}"#,
+    );
+    assert_eq!(path.as_str(), "target.filter");
+    assert!(matches!(shape, Shape::Invalid { .. }));
+
+    let mut spec = decode_test_spec_json(r#"{"filter":"suite::a-b"}"#, a).expect("literal filter");
+    let argv = spec.to_cli_argv_in(a);
+    assert_eq!(argv[2].as_str(), "--");
+    assert_eq!(argv[3].as_str(), "suite::a-b");
+    spec.filter = Some(String::from_str_in("--ignored", a));
+    let tab = LinearGuard::new(with alloc = a { encode_test_spec_tab(&spec) }, |text| text.drop_with(a));
+    let err = decode_test_spec_tab(tab.as_str(), a).expect_err("TAB harness option");
+    match err {
+        crate::ApiTabDecodeError::Schema(e) => assert_eq!(e.path.as_str(), "filter"),
+        crate::ApiTabDecodeError::Syntax(e) => panic!("unexpected TAB syntax error: {e}"),
+    }
 }
 
 #[test]

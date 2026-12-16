@@ -28,7 +28,7 @@ use crate::builtins::{
 };
 use crate::error::{ErrorKind, ShellError};
 use crate::persist::{PMap, PVec};
-use crate::protocol::{Answer, EvalOutcome, ExternalMode, Request, Step, StreamChunk};
+use crate::protocol::{Answer, EvalOutcome, ExternalMode, ExternalResult, Request, Step, StreamChunk};
 use crate::span::Span;
 use crate::state::{DefData, EngineState, VarSlot};
 use crate::value::{
@@ -61,16 +61,54 @@ pub(crate) enum Control<'a> {
     Error(ShellError<'a>),
 }
 
+impl<'a> ExternalResult<'a> {
+    /// Preserve ordered capture chunks or synthesize them from buffered output.
+    pub fn into_output(self, alloc: Alloc<'a>) -> Value<'a> {
+        let mut chunks = PVec::new(alloc);
+        if !self.chunks.is_empty() {
+            for ch in self.chunks.iter() {
+                chunks.push(ch.clone());
+            }
+        } else {
+            if !self.stdout.is_empty() {
+                chunks.push(OutputChunk {
+                    at: Nanos(0),
+                    stream: OutputStream::Stdout,
+                    bytes: Rc::from_slice_in(self.stdout.as_slice(), alloc),
+                });
+            }
+            if !self.stderr.is_empty() {
+                chunks.push(OutputChunk {
+                    at: Nanos(0),
+                    stream: OutputStream::Stderr,
+                    bytes: Rc::from_slice_in(self.stderr.as_slice(), alloc),
+                });
+            }
+        }
+
+        Value::Output(Rc::new_in(
+            CommandOutput {
+                exit_code: self.exit_code,
+                duration: Nanos(self.duration_ns.max(0)),
+                chunks,
+            },
+            alloc,
+        ))
+    }
+}
+
 /// Sans-IO resumable execution machine for one submitted shell command line.
 pub struct Machine<'a> {
     parsed: Result<Block<'a>, ShellError<'a>>,
     initial_state: EngineState<'a>,
-    answers: Scoped<'a, Vec<Answer<'a>>>,
+    // Replay the failure status together with its answer, including across a catch.
+    answers: Scoped<'a, Vec<(Answer<'a>, i32)>>,
     emitted_streams: usize,
     fuel_limit: u32,
     replay_remaining: u64,
     done: bool,
-    awaiting_answer: bool,
+    pending_state: Option<EngineState<'a>>,
+    forked_label: Option<ARc<'a, str>>,
 }
 
 impl<'a> Machine<'a> {
@@ -92,7 +130,8 @@ impl<'a> Machine<'a> {
             fuel_limit: fuel,
             replay_remaining: u64::from(fuel) * 64,
             done: false,
-            awaiting_answer: false,
+            pending_state: None,
+            forked_label: None,
         }
     }
 
@@ -102,11 +141,31 @@ impl<'a> Machine<'a> {
         self.done
     }
 
+    /// Take the last fork committed by a successful line, once.
+    pub fn take_forked_label(&mut self) -> Option<ARc<'a, str>> {
+        self.forked_label.take()
+    }
+
+    /// Cwd and environment for the outstanding [`Step::Need`], including earlier
+    /// changes on this line. Lexical scopes have unwound. Panics outside a request.
+    pub fn request_state(&self) -> &EngineState<'a> {
+        self.pending_state.as_ref().expect("request_state requires an outstanding Step::Need")
+    }
+
     /// Supply the host's [`Answer`] for the last [`Step::Need`] request.
     pub fn answer(&mut self, answer: Answer<'a>) {
-        if self.awaiting_answer {
-            with alloc = self.initial_state.alloc() { self.answers.push(answer); }
-            self.awaiting_answer = false;
+        self.record_answer(answer, 1);
+    }
+
+    /// Fail the outstanding request with the host's status while retaining the
+    /// same catch and transactional rollback semantics as [`Answer::Err`].
+    pub fn answer_error(&mut self, err: ShellError<'a>, exit_code: i32) {
+        self.record_answer(Answer::Err(err), exit_code);
+    }
+
+    fn record_answer(&mut self, answer: Answer<'a>, failure_code: i32) {
+        if self.pending_state.take().is_some() {
+            with alloc = self.initial_state.alloc() { self.answers.push((answer, failure_code)); }
         }
     }
 
@@ -115,7 +174,7 @@ impl<'a> Machine<'a> {
         let step = self.advance();
         if self.done {
             // A finished machine will never replay the host's buffers again.
-            self.awaiting_answer = false;
+            self.pending_state = None;
             self.answers = Scoped::new(Vec::new(), self.initial_state.alloc());
         }
         step
@@ -131,7 +190,7 @@ impl<'a> Machine<'a> {
                 terminal_passthrough: false,
             });
         }
-        if self.awaiting_answer {
+        if self.pending_state.is_some() {
             self.done = true;
             let err = ShellError::new(
                 ErrorKind::User,
@@ -178,6 +237,7 @@ impl<'a> Machine<'a> {
             alias_depth: 0,
             terminal_passthrough: false,
             external_exit_set: false,
+            forked_label: None,
         };
 
         let mut result = eval.eval_block_top_level(block);
@@ -197,12 +257,14 @@ impl<'a> Machine<'a> {
             state: mut eval_state,
             terminal_passthrough,
             external_exit_set,
+            forked_label,
             ..
         } = eval;
 
         match result {
             Ok(value) | Err(Control::Return(value)) => {
                 self.done = true;
+                self.forked_label = forked_label;
                 if !external_exit_set {
                     eval_state.last_exit = 0;
                 }
@@ -232,7 +294,7 @@ impl<'a> Machine<'a> {
                         terminal_passthrough: false,
                     });
                 }
-                self.awaiting_answer = true;
+                self.pending_state = Some(eval_state);
                 Step::Need(req)
             }
             Err(Control::Stream(chunk)) => {
@@ -289,7 +351,7 @@ impl<'a> Machine<'a> {
 
 pub(crate) struct Evaluator<'a, 'm> {
     state: EngineState<'a>,
-    answers: &'m [Answer<'a>],
+    answers: &'m [(Answer<'a>, i32)],
     answer_cursor: usize,
     emitted_streams: usize,
     stream_cursor: usize,
@@ -301,6 +363,7 @@ pub(crate) struct Evaluator<'a, 'm> {
     alias_depth: u32,
     terminal_passthrough: bool,
     external_exit_set: bool,
+    forked_label: Option<ARc<'a, str>>,
 }
 
 impl<'a, 'm> Evaluator<'a, 'm> {
@@ -357,13 +420,18 @@ impl<'a, 'm> Evaluator<'a, 'm> {
     ) -> Result<Answer<'a>, Control<'a>> {
         self.charge(1, span)?;
         if self.answer_cursor < self.answers.len() {
-            let ans = self.answers[self.answer_cursor].clone();
+            let (ans, failure_code) = self.answers[self.answer_cursor].clone();
             self.answer_cursor += 1;
             if let Answer::Err(mut err) = ans {
+                self.state.last_exit = failure_code;
+                self.external_exit_set = true;
                 if err.span == Span::ZERO {
                     err.span = span;
                 }
                 return Err(Control::Error(err));
+            }
+            if let (Request::ForkSession { .. }, Answer::Forked(label)) = (&req, &ans) {
+                self.forked_label = Some(Rc::from_str_in(label.as_str(), self.alloc));
             }
             Ok(ans)
         } else {
@@ -444,7 +512,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
         match stmt {
             Stmt::Let { name, mutable, ty, value, span } => {
                 self.charge(1, *span)?;
-                let val = self.eval_expr_inner(value, Value::Nothing, false)?;
+                let val = self.eval_expr_inner(value, None, false)?;
                 if let Some(t) = ty {
                     check_type_ann(&val, *t, *span, self.alloc)?;
                 }
@@ -456,7 +524,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
             }
             Stmt::Assign { target, op, value, span } => {
                 self.charge(1, *span)?;
-                let rhs = self.eval_expr_inner(value, Value::Nothing, false)?;
+                let rhs = self.eval_expr_inner(value, None, false)?;
                 self.apply_assign(target, *op, rhs, *span)?;
                 Ok(Value::Nothing)
             }
@@ -483,14 +551,14 @@ impl<'a, 'm> Evaluator<'a, 'm> {
             }
             Stmt::For { var, iter, body, span } => {
                 self.charge(1, *span)?;
-                let iterable = self.eval_expr_inner(iter, Value::Nothing, false)?;
+                let iterable = self.eval_expr_inner(iter, None, false)?;
                 self.eval_for(var.as_ref(), iterable, body, *span)?;
                 Ok(Value::Nothing)
             }
             Stmt::While { cond, body, span } => {
                 loop {
                     self.charge(1, *span)?;
-                    let c = self.eval_expr_inner(cond, Value::Nothing, false)?;
+                    let c = self.eval_expr_inner(cond, None, false)?;
                     if !c.is_truthy() {
                         break;
                     }
@@ -520,12 +588,12 @@ impl<'a, 'm> Evaluator<'a, 'm> {
             Stmt::Return { value, span } => {
                 self.charge(1, *span)?;
                 let val = match value {
-                    Some(e) => self.eval_expr_inner(e, Value::Nothing, false)?,
+                    Some(e) => self.eval_expr_inner(e, None, false)?,
                     None => Value::Nothing,
                 };
                 Err(Control::Return(val))
             }
-            Stmt::Expr(expr) => self.eval_expr_inner(expr, Value::Nothing, interactive_tail),
+            Stmt::Expr(expr) => self.eval_expr_inner(expr, None, interactive_tail),
         }
     }
 
@@ -620,6 +688,11 @@ impl<'a, 'm> Evaluator<'a, 'm> {
         // `$env.VAR = value`
         if target.var.as_ref() == "env" && target.path.len() == 1 {
             if let PathKey::Field(key) = &target.path[0].key {
+                if matches!(key.as_ref(), "PWD" | "LAST_EXIT") {
+                    return Err(Control::Error(ShellError::formatted(
+                        ErrorKind::Immutable, span, format_args!("the shell manages `$env.{}`", key.as_ref()), alloc,
+                    )));
+                }
                 let new_text = match op {
                     AssignOp::Set => rhs.to_display_string(alloc),
                     AssignOp::AddSet | AssignOp::AppendSet => {
@@ -780,6 +853,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
         expr: &Expr<'a>,
         input: Value<'a>,
     ) -> Result<Value<'a>, Control<'a>> {
+        let input = if matches!(input, Value::Nothing) { None } else { Some(input) };
         self.eval_expr_inner(expr, input, false)
     }
 
@@ -790,16 +864,17 @@ impl<'a, 'm> Evaluator<'a, 'm> {
     ) -> Result<Value<'a>, Control<'a>> {
         let prev_row = core::mem::replace(&mut self.row_ctx, Some(row.share()));
         let prev_in = core::mem::replace(&mut self.current_input, row.share());
-        let res = self.eval_expr_inner(expr, row, false);
+        let res = self.eval_expr_inner(expr, Some(row), false);
         self.row_ctx = prev_row;
         self.current_input = prev_in;
         res
     }
 
+    // None means no upstream stage. Some(Nothing) is an explicit empty pipe.
     fn eval_expr_inner(
         &mut self,
         expr: &Expr<'a>,
-        input: Value<'a>,
+        input: Option<Value<'a>>,
         interactive_tail: bool,
     ) -> Result<Value<'a>, Control<'a>> {
         if self.eval_depth >= MAX_EVAL_DEPTH {
@@ -827,7 +902,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
     fn eval_expr_body(
         &mut self,
         expr: &Expr<'a>,
-        input: Value<'a>,
+        input: Option<Value<'a>>,
         interactive_tail: bool,
     ) -> Result<Value<'a>, Control<'a>> {
         self.charge(1, expr.span)?;
@@ -847,7 +922,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                     match part {
                         InterpPart::Literal(lit) => with alloc = alloc { out.push_str(lit.as_ref()) },
                         InterpPart::Expr(e) => {
-                            let v = self.eval_expr_inner(e, Value::Nothing, false)?;
+                            let v = self.eval_expr_inner(e, None, false)?;
                             v.format_cell(&mut out).map_err(|_| Control::Error(ShellError::new(
                                 ErrorKind::Format, e.span, "cannot format interpolation", alloc,
                             )))?;
@@ -860,14 +935,14 @@ impl<'a, 'm> Evaluator<'a, 'm> {
             ExprKind::List(items) => {
                 let mut out = PVec::new(alloc);
                 for item in items.iter() {
-                    out.push(self.eval_expr_inner(item, Value::Nothing, false)?);
+                    out.push(self.eval_expr_inner(item, None, false)?);
                 }
                 Ok(Value::List(out))
             }
             ExprKind::Record(entries) => {
                 let mut rec = Record::new(alloc);
                 for (k, vexpr) in entries.iter() {
-                    let v = self.eval_expr_inner(vexpr, Value::Nothing, false)?;
+                    let v = self.eval_expr_inner(vexpr, None, false)?;
                     rec.insert(k.share(), v);
                 }
                 Ok(Value::Record(rec))
@@ -883,7 +958,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                 for row_exprs in rows.iter() {
                     let mut vals = Scoped::new(with alloc = alloc { Vec::with_capacity(row_exprs.len()) }, alloc);
                     for cell in row_exprs.iter() {
-                        let value = self.eval_expr_inner(cell, Value::Nothing, false)?;
+                        let value = self.eval_expr_inner(cell, None, false)?;
                         with alloc = alloc { vals.push(value); }
                     }
                     table.push_row_values(vals.as_slice());
@@ -938,7 +1013,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
             }
             ExprKind::IndexSlice { base, index } => {
                 let val = self.eval_expr_inner(base, input, false)?;
-                let idx_val = self.eval_expr_inner(index, Value::Nothing, false)?;
+                let idx_val = self.eval_expr_inner(index, None, false)?;
                 self.eval_index_slice(val, idx_val, expr.span)
             }
             ExprKind::Filter { base, pred } => {
@@ -970,33 +1045,33 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                 }
             }
             ExprKind::Unary { op, expr: inner } => {
-                let val = self.eval_expr_inner(inner, Value::Nothing, false)?;
+                let val = self.eval_expr_inner(inner, None, false)?;
                 self.eval_unary(*op, val, expr.span)
             }
             ExprKind::Binary { op, left, right } => {
                 if *op == BinaryOp::And {
-                    let lhs = self.eval_expr_inner(left, Value::Nothing, false)?;
+                    let lhs = self.eval_expr_inner(left, None, false)?;
                     if !lhs.is_truthy() {
                         return Ok(Value::Bool(false));
                     }
-                    let rhs = self.eval_expr_inner(right, Value::Nothing, false)?;
+                    let rhs = self.eval_expr_inner(right, None, false)?;
                     return Ok(Value::Bool(rhs.is_truthy()));
                 }
                 if *op == BinaryOp::Or {
-                    let lhs = self.eval_expr_inner(left, Value::Nothing, false)?;
+                    let lhs = self.eval_expr_inner(left, None, false)?;
                     if lhs.is_truthy() {
                         return Ok(Value::Bool(true));
                     }
-                    let rhs = self.eval_expr_inner(right, Value::Nothing, false)?;
+                    let rhs = self.eval_expr_inner(right, None, false)?;
                     return Ok(Value::Bool(rhs.is_truthy()));
                 }
-                let lhs = self.eval_expr_inner(left, Value::Nothing, false)?;
-                let rhs = self.eval_expr_inner(right, Value::Nothing, false)?;
+                let lhs = self.eval_expr_inner(left, None, false)?;
+                let rhs = self.eval_expr_inner(right, None, false)?;
                 self.eval_binary_val(*op, lhs, rhs, expr.span)
             }
             ExprKind::Range { start, step, end, inclusive } => {
                 let s = match start {
-                    Some(e) => match self.eval_expr_inner(e, Value::Nothing, false)? {
+                    Some(e) => match self.eval_expr_inner(e, None, false)? {
                         Value::Int(n) => n,
                         other => {
                             return Err(Control::Error(ShellError::formatted(
@@ -1007,7 +1082,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                     None => 0,
                 };
                 let delta = match step {
-                    Some(e) => match self.eval_expr_inner(e, Value::Nothing, false)? {
+                    Some(e) => match self.eval_expr_inner(e, None, false)? {
                         Value::Int(second) => second.checked_sub(s).ok_or_else(|| {
                             Control::Error(ShellError::new(
                                 ErrorKind::Overflow,
@@ -1025,7 +1100,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                     None => 1,
                 };
                 let e_val = match end {
-                    Some(e) => match self.eval_expr_inner(e, Value::Nothing, false)? {
+                    Some(e) => match self.eval_expr_inner(e, None, false)? {
                         Value::Int(n) => Some(n),
                         other => {
                             return Err(Control::Error(ShellError::formatted(
@@ -1042,18 +1117,19 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                 let last_idx = stages.len().saturating_sub(1);
                 for (i, stage) in stages.iter().enumerate() {
                     let stage_interactive = interactive_tail && i == last_idx;
-                    let prev_in = core::mem::replace(&mut self.current_input, acc.share());
+                    let current = acc.as_ref().map(Share::share).unwrap_or(Value::Nothing);
+                    let prev_in = core::mem::replace(&mut self.current_input, current);
                     let res = self.eval_expr_inner(stage, acc, stage_interactive);
                     self.current_input = prev_in;
-                    acc = res?;
+                    acc = Some(res?);
                 }
-                Ok(acc)
+                Ok(acc.unwrap_or(Value::Nothing))
             }
             ExprKind::Call(call) => self.eval_call(call, input, interactive_tail),
             ExprKind::If { cond, then_block, else_branch } => {
-                let c = self.eval_expr_inner(cond, Value::Nothing, false)?;
+                let c = self.eval_expr_inner(cond, None, false)?;
                 if c.is_truthy() {
-                    self.eval_block_scoped(then_block, input, &[])
+                    self.eval_block_scoped(then_block, input.unwrap_or(Value::Nothing), &[])
                 } else if let Some(else_expr) = else_branch {
                     self.eval_expr_inner(else_expr, input, false)
                 } else {
@@ -1061,7 +1137,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                 }
             }
             ExprKind::Match { scrutinee, arms } => {
-                let val = self.eval_expr_inner(scrutinee, Value::Nothing, false)?;
+                let val = self.eval_expr_inner(scrutinee, None, false)?;
                 for arm in arms.iter() {
                     self.charge(1, arm.span)?;
                     if let Some(binding) = self.match_pattern(&arm.pattern, &val)? {
@@ -1070,7 +1146,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                             self.state.set_var(name.as_ref(), value.share(), false);
                         }
                         let guard_ok = match &arm.guard {
-                            Some(g) => match self.eval_expr_inner(g, Value::Nothing, false) {
+                            Some(g) => match self.eval_expr_inner(g, None, false) {
                                 Ok(gv) => gv.is_truthy(),
                                 Err(e) => {
                                     self.state.vars = saved_vars;
@@ -1083,7 +1159,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                             self.state.vars = saved_vars;
                             continue;
                         }
-                        let res = self.eval_expr_inner(&arm.body, input.share(), false);
+                        let res = self.eval_expr_inner(&arm.body, input.as_ref().map(Share::share), false);
                         // Preserve mutations to outer `mut` variables.
                         let mut restored = saved_vars.fork();
                         saved_vars.for_each(&mut |k, old_slot| {
@@ -1104,12 +1180,14 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                 let saved_state = self.state.fork();
                 let saved_exit_set = self.external_exit_set;
                 let saved_passthrough = self.terminal_passthrough;
-                match self.eval_block_scoped(try_block, input, &[]) {
+                let saved_fork = self.forked_label.as_ref().map(Share::share);
+                match self.eval_block_scoped(try_block, input.unwrap_or(Value::Nothing), &[]) {
                     Ok(v) => Ok(v),
                     Err(Control::Error(err)) => {
                         self.state = saved_state;
                         self.external_exit_set = saved_exit_set;
                         self.terminal_passthrough = saved_passthrough;
+                        self.forked_label = saved_fork;
                         if let Some(cb) = catch_block {
                             let err_rec = error_to_record(&err, alloc);
                             if let Some(cv) = catch_var {
@@ -1128,8 +1206,8 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                     Err(other) => Err(other),
                 }
             }
-            ExprKind::Block(block) => self.eval_block_scoped(block, input, &[]),
-            ExprKind::RustCell { code } => self.eval_rust_cell(code.as_str(), input, expr.span),
+            ExprKind::Block(block) => self.eval_block_scoped(block, input.unwrap_or(Value::Nothing), &[]),
+            ExprKind::RustCell { code } => self.eval_rust_cell(code.as_str(), input.unwrap_or(Value::Nothing), expr.span),
         }
     }
 
@@ -1996,7 +2074,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
             Pattern::Wildcard => Ok(Some(None)),
             Pattern::Binding(name) => Ok(Some(Some((name.share(), val.share())))),
             Pattern::Literal(expr) => {
-                let lit = self.eval_expr_inner(expr, Value::Nothing, false)?;
+                let lit = self.eval_expr_inner(expr, None, false)?;
                 if &lit == val { Ok(Some(None)) } else { Ok(None) }
             }
             Pattern::Range { start, end, inclusive } => {
@@ -2073,7 +2151,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
     fn eval_call(
         &mut self,
         call: &CallExpr<'a>,
-        input: Value<'a>,
+        input: Option<Value<'a>>,
         interactive_tail: bool,
     ) -> Result<Value<'a>, Control<'a>> {
         let alloc = self.alloc;
@@ -2084,10 +2162,11 @@ impl<'a, 'm> Evaluator<'a, 'm> {
             }
             // 2. Check user `def`s.
             if let Some(def) = self.state.defs.get(call.head.as_ref()).map(Share::share) {
-                return self.invoke_def(&def, call, input);
+                return self.invoke_def(&def, call, input.unwrap_or(Value::Nothing));
             }
             // 3. Check builtins.
-            if let Some(val) = dispatch_builtin(self, call, input.share())? {
+            let value = input.as_ref().map(Share::share).unwrap_or(Value::Nothing);
+            if let Some(val) = dispatch_builtin(self, call, value)? {
                 return Ok(val);
             }
         }
@@ -2097,37 +2176,43 @@ impl<'a, 'm> Evaluator<'a, 'm> {
         for arg in call.args.iter() {
             match arg {
                 CallArg::Positional(e) => {
-                    let v = self.eval_expr_inner(e, Value::Nothing, false)?;
+                    let v = self.eval_expr_inner(e, None, false)?;
                     let arg = with alloc = alloc { value_to_ext_arg(&v) };
                     self.charge_bytes(arg.len(), e.span)?;
                     with alloc = alloc { ext_args.push(arg); }
                 }
                 CallArg::Flag { name, short, value, .. } => {
-                    with alloc = alloc {
+                    let mut flag = with alloc = alloc {
                         let mut flag = Scoped::new(String::from_str(if *short { "-" } else { "--" }), alloc);
                         flag.push_str(name.as_ref());
-                        ext_args.push(flag);
-                    }
+                        flag
+                    };
+                    // Only an attached `=value` populates this field. A separate
+                    // argument remains positional, including after an alias expansion.
                     if let Some(ve) = value {
-                        let v = self.eval_expr_inner(ve, Value::Nothing, false)?;
+                        let v = self.eval_expr_inner(ve, None, false)?;
                         let arg = with alloc = alloc { value_to_ext_arg(&v) };
                         self.charge_bytes(arg.len(), ve.span)?;
-                        with alloc = alloc { ext_args.push(arg); }
+                        with alloc = alloc {
+                            flag.push('=');
+                            flag.push_str(arg.as_str());
+                        }
                     }
+                    with alloc = alloc { ext_args.push(flag); }
                 }
             }
         }
 
-        let stdin = match &input {
-            Value::Nothing => None,
-            Value::Binary(b) => Some(Scoped::new(with alloc = alloc { Vec::from_slice(b.as_ref()) }, alloc)),
-            Value::Output(o) => Some(o.stdout_bytes(alloc)),
-            Value::String(s) => Some(Scoped::new(with alloc = alloc { Vec::from_slice(s.as_bytes()) }, alloc)),
+        let stdin = input.as_ref().map(|value| match value {
+            Value::Nothing => Scoped::new(Vec::new(), alloc),
+            Value::Binary(b) => Scoped::new(with alloc = alloc { Vec::from_slice(b.as_ref()) }, alloc),
+            Value::Output(o) => o.stdout_bytes(alloc),
+            Value::String(s) => Scoped::new(with alloc = alloc { Vec::from_slice(s.as_bytes()) }, alloc),
             other => {
                 let text = to_text_string(other, alloc);
-                Some(Scoped::new(with alloc = alloc { Vec::from_slice(text.as_bytes()) }, alloc))
+                Scoped::new(with alloc = alloc { Vec::from_slice(text.as_bytes()) }, alloc)
             }
-        };
+        });
 
         if let Some(bytes) = &stdin {
             self.charge_bytes(bytes.len(), call.head_span)?;
@@ -2136,7 +2221,9 @@ impl<'a, 'm> Evaluator<'a, 'm> {
         with alloc = alloc { self.state.env.collect_entries(&mut env_pairs); }
         env_pairs.sort_unstable_by(|a, b| a.0.as_ref().cmp(b.0.as_ref()));
 
-        let mode = if interactive_tail {
+        // The PTY consumes terminal input. A pipeline must deliver its own stdin,
+        // even when it supplies zero bytes to the final stage.
+        let mode = if interactive_tail && stdin.is_none() {
             ExternalMode::Interactive
         } else {
             ExternalMode::Capture
@@ -2169,43 +2256,14 @@ impl<'a, 'm> Evaluator<'a, 'm> {
             return Ok(Value::Nothing);
         }
 
-        let mut chunks = PVec::new(alloc);
-        if !res.chunks.is_empty() {
-            for ch in res.chunks.iter() {
-                chunks.push(ch.clone());
-            }
-        } else {
-            if !res.stdout.is_empty() {
-                chunks.push(OutputChunk {
-                    at: Nanos(0),
-                    stream: OutputStream::Stdout,
-                    bytes: Rc::from_slice_in(res.stdout.as_slice(), alloc),
-                });
-            }
-            if !res.stderr.is_empty() {
-                chunks.push(OutputChunk {
-                    at: Nanos(0),
-                    stream: OutputStream::Stderr,
-                    bytes: Rc::from_slice_in(res.stderr.as_slice(), alloc),
-                });
-            }
-        }
-
-        Ok(Value::Output(Rc::new_in(
-            CommandOutput {
-                exit_code: res.exit_code,
-                duration: Nanos(res.duration_ns.max(0)),
-                chunks,
-            },
-            alloc,
-        )))
+        Ok(res.into_output(alloc))
     }
 
     fn eval_alias(
         &mut self,
         expansion: &str,
         call: &CallExpr<'a>,
-        input: Value<'a>,
+        input: Option<Value<'a>>,
         interactive_tail: bool,
     ) -> Result<Value<'a>, Control<'a>> {
         let alloc = self.alloc;
@@ -2244,7 +2302,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
             let st_val = match stmt {
                 Stmt::Expr(e) => self.eval_expr_inner(
                     e,
-                    if i == 0 { input.share() } else { Value::Nothing },
+                    if i == 0 { input.as_ref().map(Share::share) } else { None },
                     interactive_tail && i + 1 == n,
                 ),
                 other => self.eval_stmt(other, false, None),
@@ -2276,7 +2334,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
         while arg_i < call.args.len() {
             match &call.args[arg_i] {
                 CallArg::Positional(e) => {
-                    let v = self.eval_expr_inner(e, Value::Nothing, false)?;
+                    let v = self.eval_expr_inner(e, None, false)?;
                     with alloc = alloc { pos_vals.push((v, e.span)); }
                     arg_i += 1;
                 }
@@ -2293,11 +2351,11 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                             }
                     });
                     let v = match value {
-                        Some(ve) => Some(self.eval_expr_inner(ve, Value::Nothing, false)?),
+                        Some(ve) => Some(self.eval_expr_inner(ve, None, false)?),
                         None if takes_val => {
                             if let Some(CallArg::Positional(next_e)) = call.args.get(arg_i + 1) {
                                 arg_i += 1;
-                                Some(self.eval_expr_inner(next_e, Value::Nothing, false)?)
+                                Some(self.eval_expr_inner(next_e, None, false)?)
                             } else {
                                 None
                             }
@@ -2319,7 +2377,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                         pos_idx += 1;
                         v.share()
                     } else if let Some(default_expr) = &param.default {
-                        self.eval_expr_inner(default_expr, Value::Nothing, false)?
+                        self.eval_expr_inner(default_expr, None, false)?
                     } else {
                         return Err(Control::Error(ShellError::formatted(
                             ErrorKind::Arity, call.head_span, format_args!("missing required argument `{}` for `{}`", param.name.as_ref(), def.name.as_ref()), alloc,
@@ -2331,7 +2389,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                         pos_idx += 1;
                         v.share()
                     } else if let Some(default_expr) = &param.default {
-                        self.eval_expr_inner(default_expr, Value::Nothing, false)?
+                        self.eval_expr_inner(default_expr, None, false)?
                     } else {
                         Value::Nothing
                     }
@@ -2371,7 +2429,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                     if let Some((_, _, Some(v), _)) = found {
                         v.share()
                     } else if let Some(default_expr) = &param.default {
-                        self.eval_expr_inner(default_expr, Value::Nothing, false)?
+                        self.eval_expr_inner(default_expr, None, false)?
                     } else {
                         Value::Nothing
                     }

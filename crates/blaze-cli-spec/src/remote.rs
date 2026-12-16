@@ -234,8 +234,10 @@ pub fn detect_remote_context<'a>(
     line_before_cursor: &str,
     alloc: Alloc<'a>,
 ) -> Option<RemoteContext<'a>> {
-    let (seg_start, seg) = current_command_segment(line_before_cursor);
-    let (tokens, trailing_ws) = with alloc = alloc { tokenize_segment(seg_start, seg) };
+    let mut tokens = Vec::new();
+    let trailing_ws = visit_command_words(line_before_cursor, |start, raw| {
+        with alloc = alloc { tokens.push(Token { raw, start }) }
+    });
     let mut tokens = LinearGuard::new(tokens, |tokens| tokens.drop_with(alloc));
 
     let (active_text, replace_start) = if trailing_ws {
@@ -263,7 +265,9 @@ pub fn detect_remote_context<'a>(
         "yarn" => (detect_js_pkg(rest, active_text, true)?, active_text, replace_start),
         "brew" => (detect_brew(rest)?, active_text, replace_start),
         "blaze" => {
-            let (provider, query, offset) = detect_blaze(rest, active_text)?;
+            let (provider, query, offset) = with alloc = alloc {
+                detect_blaze(&completed[cmd_idx..], active_text)?
+            };
             (provider, query, replace_start + offset)
         }
         _ => return None,
@@ -322,7 +326,7 @@ fn current_command_segment(line: &str) -> (usize, &str) {
                 in_double = true;
                 i += 1;
             }
-            b';' => {
+            b';' | b'\n' | b'\r' => {
                 seg_start = i + 1;
                 i += 1;
             }
@@ -348,83 +352,38 @@ fn current_command_segment(line: &str) -> (usize, &str) {
     (seg_start, &line[seg_start..])
 }
 
-fn tokenize_segment<'s>(
-    seg_start: usize,
-    seg: &'s str,
-) -> (Vec<Token<'s>>, bool) using alloc: Alloc<'_> {
-    let bytes = seg.as_bytes();
-    let mut tokens = Vec::new();
-    let mut i = 0usize;
-    let mut ended_with_ws = true;
-
-    while i < bytes.len() {
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
+/// Visit raw words of the last command with absolute byte offsets. Returns
+/// true when the cursor is in a fresh argument slot (outside quotes).
+pub fn visit_command_words<'s>(line: &'s str, mut visit: impl FnMut(usize, &'s str)) -> bool {
+    let (base, segment) = current_command_segment(line);
+    let mut start = None;
+    let mut quote = None;
+    let mut escaped = false;
+    for (i, c) in segment.char_indices() {
+        if escaped {
+            escaped = false;
+        } else if c == '\\' && quote != Some('\'') {
+            escaped = true;
+        } else if let Some(q) = quote {
+            if q == c {
+                quote = None;
+            }
+        } else if c == '\'' || c == '"' {
+            quote = Some(c);
+        } else if matches!(c, ' ' | '\t') {
+            if let Some(s) = start.take() {
+                visit(base + s, &segment[s..i]);
+            }
+            continue;
         }
-        if i >= bytes.len() {
-            ended_with_ws = true;
-            break;
-        }
-        ended_with_ws = false;
-        let tok_start = i;
-        let mut in_single = false;
-        let mut in_double = false;
-        let mut escaped = false;
-
-        while i < bytes.len() {
-            let b = bytes[i];
-            if escaped {
-                escaped = false;
-                i += 1;
-                continue;
-            }
-            if in_single {
-                if b == b'\'' {
-                    in_single = false;
-                }
-                i += 1;
-                continue;
-            }
-            if in_double {
-                if b == b'\\' {
-                    escaped = true;
-                } else if b == b'"' {
-                    in_double = false;
-                }
-                i += 1;
-                continue;
-            }
-            match b {
-                b'\\' => {
-                    escaped = true;
-                    i += 1;
-                }
-                b'\'' => {
-                    in_single = true;
-                    i += 1;
-                }
-                b'"' => {
-                    in_double = true;
-                    i += 1;
-                }
-                b if b.is_ascii_whitespace() => {
-                    ended_with_ws = true;
-                    break;
-                }
-                _ => {
-                    i += 1;
-                }
-            }
-        }
-
-        let raw = &seg[tok_start..i];
-        tokens.push(Token {
-            raw,
-            start: seg_start + tok_start,
-        });
+        start.get_or_insert(i);
     }
-
-    (tokens, ended_with_ws)
+    if let Some(s) = start {
+        visit(base + s, &segment[s..]);
+        false
+    } else {
+        true
+    }
 }
 
 fn is_env_assignment(tok: &str) -> bool {
@@ -722,31 +681,34 @@ fn detect_brew(rest: &[Token<'_>]) -> Option<RemoteProvider> {
     Some(RemoteProvider::Homebrew)
 }
 
-fn detect_blaze<'s>(rest: &[Token<'_>], active_text: &'s str) -> Option<(RemoteProvider, &'s str, usize)> {
-    let sub = rest.first()?.raw;
-    if !matches!(sub, "run" | "check" | "build" | "test") {
+fn detect_blaze<'s>(
+    completed: &[Token<'_>],
+    active_text: &'s str,
+) -> Option<(RemoteProvider, &'s str, usize)> using alloc: Alloc<'_> {
+    use crate::blaze_app::{CompleteTarget, resolve_blaze_target};
+    use bstd::cli::ValueCompleter;
+
+    if !active_text.contains(':') {
         return None;
     }
-    let spec = crate::blaze_app::find_subcommand(sub)?.spec;
-    // Keep ordinary value-taking options in sync with the parser's command spec.
-    let pos = count_positionals(&rest[1..], |flag| {
-        spec.opts.iter().any(|opt| {
-            if opt.default_missing_value.is_some() || opt.rest_until_flag {
-                return false;
-            }
-            if let Some(long) = flag.strip_prefix("--") {
-                long == opt.long
-            } else {
-                flag.strip_prefix('-').is_some_and(|tail| tail.chars().eq(opt.short))
-            }
-        })
-    })?;
-    if pos != 0 {
-        return None;
+    let mut words = Vec::with_capacity(completed.len() + 1);
+    for token in completed {
+        words.push(crate::explain::strip_outer_quotes(token.raw));
     }
-    const PREFIX: &str = "github:";
-    let query = active_text.strip_prefix(PREFIX)?;
-    Some((RemoteProvider::GitHubRepo { insert_git_url: false }, query, PREFIX.len()))
+    words.push(active_text);
+    let target = resolve_blaze_target(words.as_mut_slice());
+    words.free();
+    let Some(CompleteTarget::Positional { positional: Some(pos), .. }) = target else {
+        return None;
+    };
+    for &completer in pos.completers {
+        if let ValueCompleter::Prefixed { prefix, kind: "github-repo" } = completer {
+            if let Some(query) = active_text.strip_prefix(prefix) {
+                return Some((RemoteProvider::GitHubRepo { insert_git_url: false }, query, prefix.len()));
+            }
+        }
+    }
+    None
 }
 
 /// Build the remote API URL, optional `gh api` path, and cache key for `(provider, query)`.
@@ -2047,6 +2009,16 @@ mod tests {
             assert!(detect_remote_context("blaze run ", alloc).is_none());
             assert!(detect_remote_context("blaze gc github:rip", alloc).is_none());
             assert!(detect_remote_context("blaze run -p github:rip", alloc).is_none());
+            assert!(detect_remote_context("blaze run -- github:rip", alloc).is_none());
+            assert!(detect_remote_context("blaze run '--' github:rip", alloc).is_none());
+            let value = "blaze run --bin -- github:rip";
+            let ctx = detect_remote_context(value, alloc).expect("option consumed --");
+            assert_eq!(&value[ctx.replace_start..], "rip");
+            assert!(detect_remote_context("blaze run\u{3000}github:rip", alloc).is_none());
+            let line = "echo ok\nblaze -p '雪 | 空' engine-check\tgithub:run";
+            let ctx = detect_remote_context(line, alloc).expect("alias after a quoted option");
+            assert_eq!(&line[ctx.replace_start..], "run");
+            assert_eq!(ctx.query.as_str(), "run");
         });
     }
 }

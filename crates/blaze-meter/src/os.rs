@@ -11,6 +11,18 @@
 use crate::Reading;
 use crate::{Process, System, Why};
 
+/// Both getrusage ABIs return seconds and microseconds. Clamp at the same
+/// limit as Reading::plus so a large process total cannot roll backwards.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+fn timeval_ns(sec: i64, usec: i64) -> u64 {
+    (sec.max(0) as u64).saturating_mul(1_000_000_000).saturating_add((usec.max(0) as u64).saturating_mul(1_000))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn rss_bytes(kib: i64) -> u64 {
+    (kib.max(0) as u64).saturating_mul(1024)
+}
+
 #[cfg(target_os = "macos")]
 mod mach {
     use core::sync::atomic::{AtomicU64, Ordering};
@@ -28,7 +40,7 @@ mod mach {
             TIMEBASE.store(base, Ordering::Relaxed);
         }
         let (numer, denom) = (base >> 32, base & 0xffff_ffff);
-        (u128::from(units) * u128::from(numer) / u128::from(denom)) as u64
+        (u128::from(units) * u128::from(numer) / u128::from(denom)).min(u128::from(u64::MAX)) as u64
     }
 }
 
@@ -37,7 +49,7 @@ pub(crate) fn thread() -> System {
     match blaze_sys::macos::thread_counts() {
         Err(errno) => System { minor_faults: Reading::Unavailable(Why::NotPerThread), major_faults: Reading::Unavailable(Why::NotPerThread), ..System::none(Why::Refused(errno.name())) },
         Ok(counts) => {
-            let ran = counts.user_mach + counts.system_mach > 0;
+            let ran = counts.user_mach != 0 || counts.system_mach != 0;
             let (instructions, cycles) = match (counts.instructions, counts.cycles, ran) {
                 (0, 0, true) => (Reading::Unavailable(Why::ZeroOnThisHardware), Reading::Unavailable(Why::ZeroOnThisHardware)),
                 (instructions, cycles, _) => (Reading::Got(instructions), Reading::Got(cycles)),
@@ -60,13 +72,13 @@ pub(crate) fn process() -> Process {
     match blaze_sys::macos::process_usage() {
         Err(errno) => Process { system: System::none(Why::Refused(errno.name())), most_resident: Reading::Unavailable(Why::Refused(errno.name())) },
         Ok((usage, info)) => {
-            let micros = |t: blaze_sys::macos::Timeval| (t.sec.max(0) as u64) * 1_000_000 + t.usec.max(0) as u64;
+            let ns = |t: blaze_sys::macos::Timeval| timeval_ns(t.sec, i64::from(t.usec));
             Process {
                 system: System {
                     instructions: Reading::Got(info.words[V4::INSTRUCTIONS]),
                     cycles: Reading::Got(info.words[V4::CYCLES]),
-                    user_ns: Reading::Got(micros(usage.user) * 1000),
-                    system_ns: Reading::Got(micros(usage.system) * 1000),
+                    user_ns: Reading::Got(ns(usage.user)),
+                    system_ns: Reading::Got(ns(usage.system)),
                     minor_faults: Reading::Got(usage.minflt.max(0) as u64),
                     major_faults: Reading::Got(usage.majflt.max(0) as u64),
                 },
@@ -113,17 +125,28 @@ mod perf {
 #[cfg(target_os = "linux")]
 fn usage(who: blaze_sys::linux::Who) -> Result<(System, u64), Why> {
     let usage = blaze_sys::linux::getrusage(who).map_err(|errno| Why::Refused(errno.name()))?;
-    let micros = |t: [i64; 2]| (t[0].max(0) as u64) * 1_000_000 + t[1].max(0) as u64;
+    let ns = |t: [i64; 2]| timeval_ns(t[0], t[1]);
     // `rest` is `ru_ixrss` on: `ru_minflt` is its fourth, `ru_majflt` its fifth.
     let system = System {
         instructions: Reading::Unavailable(Why::NotOnThisSystem),
         cycles: Reading::Unavailable(Why::NotOnThisSystem),
-        user_ns: Reading::Got(micros(usage.user) * 1000),
-        system_ns: Reading::Got(micros(usage.system) * 1000),
+        user_ns: Reading::Got(ns(usage.user)),
+        system_ns: Reading::Got(ns(usage.system)),
         minor_faults: Reading::Got(usage.rest[3].max(0) as u64),
         major_faults: Reading::Got(usage.rest[4].max(0) as u64),
     };
-    Ok((system, usage.max_rss_kb.max(0) as u64 * 1024))
+    Ok((system, rss_bytes(usage.max_rss_kb)))
+}
+
+#[cfg(test)]
+#[test]
+fn rusage_units_and_limits() {
+    assert_eq!(timeval_ns(2, 17), 2_000_017_000);
+    assert_eq!(timeval_ns(-1, -1), 0);
+    assert_eq!(timeval_ns(i64::MAX, 1), u64::MAX);
+    assert_eq!(timeval_ns(18_446_744_073, 709_552), u64::MAX);
+    assert_eq!(rss_bytes(1_024), 1_048_576);
+    assert_eq!(rss_bytes(i64::MAX), u64::MAX);
 }
 
 #[cfg(target_os = "linux")]

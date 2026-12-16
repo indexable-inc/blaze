@@ -119,6 +119,41 @@ fn tools_list_exposes_exactly_two_tools() {
 }
 
 #[test]
+fn mcp_request_metadata_stays_out_of_tool_arguments() {
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    with alloc = erased.handle() {
+        let mut core = McpCore::new();
+        let list = core.step(
+            br#"{"jsonrpc":"2.0","id":"a\nb","method":"tools/list","params":{"_meta":{"progressToken":42,"client/custom":true},"cursor":"next"}}"#,
+        );
+        assert!(matches!(&list, Step::Reply(s) if s.as_str().contains(r#""id":"a\nb","jsonrpc":"2.0","result":"#)));
+        list.free();
+        let call = core.step(
+            br#"{"jsonrpc":"2.0","id":0,"method":"tools/call","params":{"_meta":{"progressToken":"tok"},"name":"blaze_eval","arguments":{"code":"42"}}}"#,
+        );
+        assert!(matches!(&call, Step::CallEval { code, .. } if code.as_str() == "42"));
+        call.free();
+        assert_error_code(
+            core.step(br#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"progressToken":false}}}"#),
+            ERR_INVALID_PARAMS,
+            Some("progressToken"),
+        );
+        assert_error_code(
+            core.step(br#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"_meta":null,"name":"blaze_eval","arguments":{"code":"42"}}}"#),
+            ERR_INVALID_PARAMS,
+            Some("_meta"),
+        );
+        assert_error_code(
+            core.step(br#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"blaze_eval","arguments":{"code":"42","_meta":{}}}}"#),
+            ERR_INVALID_PARAMS,
+            Some("_meta"),
+        );
+    }
+    counting.assert_empty();
+}
+
+#[test]
 fn tools_call_blaze_eval_happy_and_error_paths() {
     let counting = Counting::new(TestHeap);
     let erased = Erased::new(&counting);
@@ -420,7 +455,7 @@ fn driver_helpers_resolve_home_parse_diagnostics_and_format_summaries() {
         assert_eq!(rpc_text.as_str(), "check_error: no Cargo.toml found");
         rpc_text.free();
 
-        let rpc_ok = Response::Ok {
+        let rpc_failed = Response::Ok {
             exit_code: i32::MIN,
             diagnostics: DataVec::new_in(&counting),
             artifact: None,
@@ -429,10 +464,116 @@ fn driver_helpers_resolve_home_parse_diagnostics_and_format_summaries() {
             tab: None,
             stats: None,
         };
-        let summary = format_rpc_summary_in(&rpc_ok);
-        assert_eq!(summary.as_str(), "ok (exit_code=-2147483648)");
+        let summary = format_rpc_summary_in(&rpc_failed);
+        assert_eq!(summary.as_str(), "failed (exit_code=-2147483648)");
         summary.free();
     }
+    counting.assert_empty();
+}
+
+#[test]
+fn rpc_failure_summary_surfaces_diagnostic_code_despite_stdout() {
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    with alloc = erased.handle() {
+        let response = blaze_api::decode_response_json(
+            r#"{"status":"ok","exit_code":1,"stdout":"partial","diagnostics":[{"severity":"error","code":"E0308","message":"mismatch"}]}"#,
+            &counting,
+        ).expect("typed RPC response");
+        let summary = format_rpc_summary_in(&response);
+        assert_eq!(summary.as_str(), "failed (exit_code=1)\nerror[E0308]: mismatch");
+        summary.free();
+    }
+    counting.assert_empty();
+}
+
+#[test]
+fn rpc_failure_without_error_keeps_output_before_diagnostics() {
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    with alloc = erased.handle() {
+        let response = blaze_api::decode_response_json(
+            r#"{"status":"ok","exit_code":2,"stderr":"link failed","stdout":"partial","diagnostics":[{"severity":"warning","message":"unused"},{"severity":"note","message":"details"}]}"#,
+            &counting,
+        ).expect("typed RPC response");
+        let summary = format_rpc_summary_in(&response);
+        assert_eq!(
+            summary.as_str(),
+            "failed (exit_code=2)\nlink failed\npartial\nwarning: unused\nnote: details",
+        );
+        summary.free();
+    }
+    counting.assert_empty();
+}
+
+#[test]
+fn diagnostics_distinguish_severity_filenames_from_quoted_locations() {
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    let diagnostics = with alloc = erased.handle() {
+        parse_blaze_diagnostics(
+            "warning:12:4: error[E1]: bad\nwarning: src/lib.rs:12:4: error[E1]: bad",
+        )
+    };
+    assert_eq!(diagnostics.len(), 2);
+    let located = &diagnostics[0];
+    assert_eq!(located.file.as_ref().map(|s| s.as_str()), Some("warning"));
+    assert_eq!((located.line, located.column), (Some(12), Some(4)));
+    assert_eq!(located.severity, DiagnosticSeverity::Error);
+    assert_eq!(located.code.as_ref().map(|s| s.as_str()), Some("E1"));
+    assert_eq!(located.message.as_str(), "bad");
+    let bare = &diagnostics[1];
+    assert!(bare.file.is_none());
+    assert_eq!(bare.severity, DiagnosticSeverity::Warning);
+    assert_eq!(bare.message.as_str(), "src/lib.rs:12:4: error[E1]: bad");
+    diagnostics.drop_with_alloc_elems(erased.handle());
+    counting.assert_empty();
+}
+
+#[test]
+fn diagnostic_paths_can_contain_coordinates_and_native_field_separators() {
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    let diagnostics = with alloc = erased.handle() {
+        parse_blaze_diagnostics(
+            "src/a:1:2:b.rs:3:4: error: bad\nx  error  my  path.rs:1:2  bad\n\
+             warning:1:2:b.rs:3:4: error: bad",
+        )
+    };
+    assert_eq!(diagnostics.len(), 3);
+    let plain = &diagnostics[0];
+    assert_eq!(plain.file.as_ref().map(|s| s.as_str()), Some("src/a:1:2:b.rs"));
+    assert_eq!((plain.line, plain.column), (Some(3), Some(4)));
+    assert_eq!(plain.message.as_str(), "bad");
+    let native = &diagnostics[1];
+    assert_eq!(native.file.as_ref().map(|s| s.as_str()), Some("my  path.rs"));
+    assert_eq!((native.line, native.column), (Some(1), Some(2)));
+    assert_eq!(native.message.as_str(), "bad");
+    let combined = &diagnostics[2];
+    assert_eq!(combined.file.as_ref().map(|s| s.as_str()), Some("warning:1:2:b.rs"));
+    assert_eq!((combined.line, combined.column), (Some(3), Some(4)));
+    assert_eq!(combined.severity, DiagnosticSeverity::Error);
+    diagnostics.drop_with_alloc_elems(erased.handle());
+    counting.assert_empty();
+}
+
+#[test]
+fn diagnostic_locations_preserve_drive_prefix_spaces_and_utf8() {
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    let diagnostics = with alloc = erased.handle() {
+        parse_blaze_diagnostics(
+            "C:\\my project\\λ.rs:12:4: error[E0308]: type: mismatch\n\
+             xqz9m  error[types]  C:\\my project\\λ.rs:12:4  type: mismatch\n",
+        )
+    };
+    assert_eq!(diagnostics.len(), 2);
+    for d in diagnostics.iter() {
+        assert_eq!(d.file.as_ref().map(|s| s.as_str()), Some(r"C:\my project\λ.rs"));
+        assert_eq!((d.line, d.column), (Some(12), Some(4)));
+        assert_eq!(d.message.as_str(), "type: mismatch");
+    }
+    diagnostics.drop_with_alloc_elems(erased.handle());
     counting.assert_empty();
 }
 

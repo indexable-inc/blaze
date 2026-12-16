@@ -163,9 +163,7 @@ impl SysMonState {
 
     /// Toggle collapse/expand on the currently selected process row if it has children.
     pub fn toggle_selected_collapse(&mut self) {
-        if let Some(row) = self.engine.rows().get(self.selected_row)
-            && row.has_children
-        {
+        if let Some(row) = self.engine.rows().get(self.selected_row).filter(|r| r.has_children) {
             let pid = row.pid;
             self.engine.toggle_collapse(pid);
             self.refresh_selected_cmdline();
@@ -324,8 +322,7 @@ impl SysMonState {
             self.scroll_row = 0;
             return;
         }
-        let next = (self.selected_row as isize + delta).clamp(0, (total - 1) as isize) as usize;
-        self.selected_row = next;
+        self.selected_row = self.selected_row.saturating_add_signed(delta).min(total - 1);
         self.clamp_selection_with_len(visible_rows, total);
     }
 
@@ -337,8 +334,7 @@ impl SysMonState {
         }
         let vis = visible_rows.max(1);
         let max_scroll = total.saturating_sub(vis);
-        self.scroll_row =
-            (self.scroll_row as isize + delta_rows).clamp(0, max_scroll as isize) as usize;
+        self.scroll_row = self.scroll_row.saturating_add_signed(delta_rows).min(max_scroll);
         let hi = (self.scroll_row + vis - 1).min(total - 1);
         self.selected_row = self.selected_row.clamp(self.scroll_row, hi);
     }
@@ -421,6 +417,7 @@ pub fn visible_rows_for_height(
         + FOOTER_H;
     let fixed = fixed_without_inspector + INSPECTOR_GAP + INSPECTOR_H;
     let default_h = fixed + INLINE_VISIBLE_ROWS as f32 * ROW_H;
+    let max_h = max_h.filter(|h| h.is_finite());
     let target_h = if fullscreen {
         max_h.unwrap_or(default_h).max(fixed_without_inspector + ROW_H)
     } else {
@@ -439,7 +436,6 @@ pub fn visible_rows_for_height(
 
 /// Render the complete native Metal btop + macOS Activity Monitor card into `scene`,
 /// returning the total logical height consumed.
-#[allow(clippy::too_many_arguments)]
 pub fn layout_sysmon_block(
     scene: &mut Scene,
     block_id: BlockId,
@@ -468,6 +464,7 @@ pub fn layout_sysmon_block(
         + FOOTER_H;
     let fixed_with_inspector = fixed_without_inspector + INSPECTOR_GAP + INSPECTOR_H;
 
+    let max_h = max_h.filter(|h| h.is_finite());
     let visible_rows = visible_rows_for_height(max_h, fullscreen, has_filter_bar);
     let natural_h = fixed_with_inspector + visible_rows as f32 * ROW_H;
     let total_h = if fullscreen {
@@ -569,9 +566,7 @@ pub fn layout_sysmon_block(
     // -------------------------------------------------------------------------
     // f. Selected-Process Inspector Bar
     // -------------------------------------------------------------------------
-    if show_inspector
-        && let Some(row) = selected_row
-    {
+    if let Some(row) = selected_row.filter(|_| show_inspector) {
         draw_selected_inspector(
             scene,
             block_id,
@@ -598,7 +593,6 @@ pub fn layout_sysmon_block(
 // Section Renderers
 // =============================================================================
 
-#[allow(clippy::too_many_arguments)]
 fn draw_header_bar(
     scene: &mut Scene,
     block_id: BlockId,
@@ -765,7 +759,9 @@ fn draw_header_bar(
 
     // Muted summary strip ("312 procs · 2.1k thr · load 2.14 1.98 · up 4d 12h")
     if lx + 48.0 < left_max_x {
-        let load = state.engine.load_avg();
+        let load = state.engine.load_avg().map(|v| {
+            if v.is_finite() && v >= 0.0 { v } else { 0.0 }
+        });
         let summary = format!(
             "{} procs · {} thr · load {:.2} {:.2} · up {}",
             state.engine.process_count(),
@@ -783,7 +779,6 @@ fn draw_header_bar(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn draw_pill_right(
     scene: &mut Scene,
     right_x: f32,
@@ -808,7 +803,6 @@ fn draw_pill_right(
     x0
 }
 
-#[allow(clippy::too_many_arguments)]
 fn draw_telemetry_cards(
     scene: &mut Scene,
     state: &SysMonState,
@@ -830,7 +824,6 @@ fn draw_telemetry_cards(
     draw_mem_card(scene, state, c2_x0, y0, (c2_x0 + card_w).min(x0 + total_w), y0 + h, m, clip_id);
 }
 
-#[allow(clippy::too_many_arguments)]
 fn draw_cpu_card(
     scene: &mut Scene,
     state: &SysMonState,
@@ -907,7 +900,6 @@ fn draw_cpu_card(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn draw_gpu_card(
     scene: &mut Scene,
     state: &SysMonState,
@@ -930,14 +922,15 @@ fn draw_gpu_card(
     // Header: "GPU" + R:<renderer>% T:<tiler>% badges + large bold device util %
     scene.ui_small(ix0, head_y + 2.0, "GPU", theme::INK_3, true, false, cclip);
 
-    let pct_str = format!("{:.0}%", gpu.device_util_pct.clamp(0.0, 100.0));
+    // HistoryRing canonicalizes non-finite samples and signed zero for the plots.
+    let pct_str = format!("{:.0}%", state.engine.gpu_history().latest());
     let pct_w = m.measure_styled(&pct_str, TextFace::Ui, true);
     let pct_x = ix1 - pct_w;
     scene.ui_text(pct_x, head_y, pct_str, GPU_CYAN_BRIGHT, true, false, cclip);
 
     // Compact R:xx% T:xx% badges right next to device util if width permits
-    let t_badge = format!("T:{:.0}%", gpu.tiler_util_pct.clamp(0.0, 100.0));
-    let r_badge = format!("R:{:.0}%", gpu.renderer_util_pct.clamp(0.0, 100.0));
+    let t_badge = format!("T:{:.0}%", state.engine.gpu_tiler_history().latest());
+    let r_badge = format!("R:{:.0}%", state.engine.gpu_renderer_history().latest());
     let t_w = m.measure(&t_badge, TextFace::UiSmall);
     let r_w = m.measure(&r_badge, TextFace::UiSmall);
     let badges_x0 = pct_x - 8.0 - t_w - 6.0 - r_w;
@@ -988,7 +981,6 @@ fn draw_gpu_card(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn draw_mem_card(
     scene: &mut Scene,
     state: &SysMonState,
@@ -1137,7 +1129,6 @@ enum SparkStyle {
 
 /// Draw a 60-sample shaded vertical bar sparkline right-aligned inside `[x0..x1, y0..y1]`,
 /// with an optional secondary ridge overlay (used for GPU Renderer % over Device %).
-#[allow(clippy::too_many_arguments)]
 fn draw_sparkline(
     scene: &mut Scene,
     history: &HistoryRing<64>,
@@ -1259,7 +1250,6 @@ fn draw_sparkline(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn draw_filter_bar(
     scene: &mut Scene,
     state: &SysMonState,
@@ -1322,7 +1312,6 @@ fn draw_filter_bar(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn draw_process_table(
     scene: &mut Scene,
     block_id: BlockId,
@@ -1496,10 +1485,10 @@ fn draw_process_table(
         return;
     }
 
-    let total_mem = state.engine.mem().total_bytes.max(1);
+    let total_mem = state.engine.mem().total_bytes;
     let tree_mode = state.engine.tree_mode();
     let start_idx = state.scroll_row.min(total_rows.saturating_sub(1));
-    let end_idx = (start_idx + visible_rows).min(total_rows);
+    let end_idx = start_idx.saturating_add(visible_rows).min(total_rows);
 
     for (vis_i, abs_idx) in (start_idx..end_idx).enumerate() {
         let row = &rows[abs_idx];
@@ -1643,7 +1632,6 @@ fn draw_process_table(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn draw_sort_header(
     scene: &mut Scene,
     block_id: BlockId,
@@ -1690,7 +1678,6 @@ fn draw_sort_header(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn draw_process_cell(
     scene: &mut Scene,
     block_id: BlockId,
@@ -1915,7 +1902,6 @@ enum ProcessMetric {
     Memory(u64, u64),
 }
 
-#[allow(clippy::too_many_arguments)]
 fn draw_metric_cell(
     scene: &mut Scene,
     metric: ProcessMetric,
@@ -1949,7 +1935,8 @@ fn draw_metric_cell(
         ProcessMetric::Gpu(_) => ("·".to_owned(), theme::INK_4, false, 28.0, None),
         ProcessMetric::Memory(bytes, total) => {
             let color = if bytes >= 512 * 1024 * 1024 { theme::INK_1 } else { theme::INK_2 };
-            let frac = (bytes as f64 / total as f64).clamp(0.0, 1.0) as f32;
+            // A missing host memory sample gives no denominator for process bars.
+            let frac = if total == 0 { 0.0 } else { (bytes.min(total) as f64 / total as f64) as f32 };
             let fill = (frac > 0.001).then_some((frac, 2.0, theme::rgba(0x5b, 0x9b, 0xf8, 0.80)));
             (format_iec_bytes(bytes), color, false, 30.0, fill)
         }
@@ -1970,7 +1957,6 @@ fn draw_metric_cell(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn draw_selected_inspector(
     scene: &mut Scene,
     block_id: BlockId,
@@ -2128,7 +2114,6 @@ fn draw_selected_inspector(
     scene.ui_small(ix0, l2_ty, cmd_shown, theme::INK_2, false, false, cmd_clip);
 }
 
-#[allow(clippy::too_many_arguments)]
 fn draw_footer_bar(
     scene: &mut Scene,
     state: &SysMonState,
@@ -2354,6 +2339,69 @@ mod tests {
     }
 
     #[test]
+    fn malformed_sample_keeps_gpu_badges_in_sync_with_plots() {
+        use blaze_own::cap;
+        use blaze_sysmon::{RawGpuSample, RawMemSample, RawSnapshot};
+
+        let mut st = SysMonState::new();
+        let mut gpu = RawGpuSample::empty();
+        gpu.device_util_pct = f32::NAN;
+        gpu.renderer_util_pct = f32::INFINITY;
+        gpu.tiler_util_pct = f32::NEG_INFINITY;
+        gpu.vram_in_use_bytes = u64::MAX;
+        st.engine.ingest(RawSnapshot {
+            timestamp_ns: 1,
+            wall_time_secs: u64::MAX,
+            cores: cap::Vec::new(),
+            mem: RawMemSample {
+                total_bytes: 1,
+                app_bytes: u64::MAX,
+                wired_bytes: u64::MAX,
+                ..RawMemSample::default()
+            },
+            gpu,
+            processes: cap::Vec::new(),
+            load_avg: [f32::NAN, f32::INFINITY, 0.0],
+            uptime_secs: u64::MAX,
+        });
+        let mut scene = Scene::new();
+        let height = layout_sysmon_block(
+            &mut scene, BlockId(42), &st, 0.0, 0.0, 2048.0, Some(f32::INFINITY),
+            CellMetrics::default(), 0, true,
+        );
+        assert!(height.is_finite());
+        assert!(scene.rects.iter().all(|r| r.rect.iter().all(|v| v.is_finite())));
+        assert!(scene.text_runs.iter().any(|t| t.text == "R:100%"));
+        assert!(scene.text_runs.iter().any(|t| t.text == "T:0%"));
+        assert!(scene.text_runs.iter().any(|t| t.text.contains("load 0.00 0.00")));
+        assert!(scene.text_runs.iter().all(|t| !t.text.contains("NaN") && !t.text.contains("inf")));
+    }
+
+    #[test]
+    fn missing_memory_total_leaves_process_bar_empty() {
+        let mut scene = Scene::new();
+        draw_metric_cell(
+            &mut scene, ProcessMetric::Memory(1024, 0), 0.0, 128.0, 0.0, 0.0,
+            true, CellMetrics::default(), 0,
+        );
+        assert_eq!(scene.text_runs[0].text, "1.0 KiB");
+        assert_eq!(scene.rects.len(), 1);
+        assert_eq!(scene.rects[0].color, theme::BG_TRACK);
+    }
+
+    #[test]
+    fn extreme_process_navigation_stops_at_table_edges() {
+        let mut st = SysMonState::new();
+        st.move_selection_with_len(11, 10, 30);
+        st.move_selection_with_len(isize::MAX, 10, 30);
+        assert_eq!((st.selected_row, st.scroll_row), (29, 20));
+        st.scroll_by_with_len(isize::MAX, 10, 30);
+        assert_eq!((st.selected_row, st.scroll_row), (29, 20));
+        st.scroll_by_with_len(isize::MIN, 10, 30);
+        assert_eq!((st.selected_row, st.scroll_row), (9, 0));
+    }
+
+    #[test]
     fn visible_rows_for_height_matches_inline_and_fullscreen() {
         assert_eq!(visible_rows_for_height(None, false, false), INLINE_VISIBLE_ROWS);
         assert!(visible_rows_for_height(Some(900.0), true, false) > INLINE_VISIBLE_ROWS);
@@ -2448,6 +2496,11 @@ mod tests {
         st.engine.ingest(make_snap(1_000_000_000, 1));
         st.engine.ingest(make_snap(2_000_000_000, 2));
         assert_eq!(st.engine.rows().len(), 16);
+        let parent = st.engine.rows().iter().find(|row| row.pid == 100).unwrap();
+        assert_eq!(parent.cpu_pct, 25.0);
+        assert_eq!(parent.gpu_pct, 12.0);
+        assert_eq!(parent.disk_bps, 3 * 1024 * 1024);
+        assert_eq!(parent.subtree_cpu_pct, 265.0);
 
         // Exercise real move_selection and scroll_by over ingested rows.
         st.move_selection(14, INLINE_VISIBLE_ROWS);

@@ -11,7 +11,7 @@
 //!   JSON strings — zero external crates required.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -29,13 +29,28 @@ const RUST_CELL_TIMEOUT: Duration = Duration::from_secs(30);
 /// Locate the `blaze` executable (`BLAZE_BIN` env var first, then `PATH`).
 /// Never falls back to `rustc` or `cargo` (rules 1 & 3).
 pub fn find_blaze_binary(path_env: Option<&str>) -> Option<PathBuf> {
-    if let Ok(explicit) = std::env::var("BLAZE_BIN") {
-        let p = PathBuf::from(explicit.trim());
+    find_blaze_binary_at(None, path_env, std::env::var_os("BLAZE_BIN"))
+}
+
+fn find_blaze_binary_at(
+    cwd: Option<&Path>,
+    path_env: Option<&str>,
+    explicit: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    if let Some(explicit) = explicit {
+        let name = match explicit.to_str() {
+            Some(name) => std::ffi::OsStr::new(name.trim()),
+            None => explicit.as_os_str(),
+        };
+        let p = cwd.unwrap_or(Path::new("")).join(name);
         if p.is_file() {
             return Some(p);
         }
     }
-    crate::host::which_lookup("blaze", path_env)
+    match cwd {
+        Some(dir) => crate::host::which_lookup_at("blaze", path_env.unwrap_or(crate::host::DEFAULT_EXEC_PATH), dir),
+        None => crate::host::which_lookup("blaze", path_env),
+    }
 }
 
 /// True when a cell's source consists of top-level item definitions (`fn`, `struct`, `enum`,
@@ -217,6 +232,28 @@ fn split_cell_output(stdout: &str) -> (&str, Option<&str>) {
 
 #[cfg(test)]
 #[test]
+fn cell_search_uses_relative_and_empty_path_entries_from_its_own_directory() {
+    use std::os::unix::fs::symlink;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::current_dir().unwrap().join(std::env::temp_dir())
+        .join(format!("blaze-cell-path-{}-{stamp}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let bin = root.join("bin");
+    fs::create_dir(&bin).unwrap();
+    let exe = bin.join("blaze");
+    symlink("/bin/sh", &exe).unwrap();
+    assert_eq!(find_blaze_binary_at(Some(&root), Some("bin"), None), Some(exe.clone()));
+    assert_eq!(find_blaze_binary_at(Some(&bin), Some(""), None), Some(exe));
+    assert_eq!(
+        find_blaze_binary_at(Some(&bin), None, None),
+        crate::host::which_lookup_at("blaze", crate::host::DEFAULT_EXEC_PATH, &bin),
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(test)]
+#[test]
 fn cell_result_has_its_own_line_after_print() {
     let src = synthesize_cell_source(&[], r#"print!("x"); 42"#, "null");
     assert!(src.contains(r#"println!("\n__BLAZE_CELL_JSON__:{}""#));
@@ -241,7 +278,9 @@ pub fn eval_rust_cell<'a>(
         compile_ms: 0,
         run_ms: 0,
     };
-    let Some(blaze_bin) = find_blaze_binary(path_env) else {
+    let Some(blaze_bin) = find_blaze_binary_at(
+        Some(Path::new(cwd)), path_env, std::env::var_os("BLAZE_BIN"),
+    ) else {
         return failure(
             "blaze binary not found on PATH (set BLAZE_BIN or install `blaze`); blaze-shell never falls back to rustc or cargo",
         );

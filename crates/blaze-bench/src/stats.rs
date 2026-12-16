@@ -238,6 +238,8 @@ pub struct UnpairedStats {
     /// Unpaired median speedup percentage: `(1 - cand_med / base_med) * 100`.
     pub speedup_pct: f64,
     /// Welch t-statistic on unpaired log-timings (negative = candidate faster).
+    /// A singleton on either side gives no variance estimate (t = 0, p = 1).
+    /// Distinct constant groups with repeated samples saturate at ±f64::MAX.
     pub welch_t: f64,
     /// Two-sided normal-approximated p-value from Welch's t-statistic.
     pub two_sided_p: f64,
@@ -783,6 +785,22 @@ pub fn analyze_paired(
     analyze_paired_scaled(samples, 1, seed, policy, silicon_delta)
 }
 
+/// Reuse the sorted timing buffer after quantiles. A shared reference keeps small
+/// differences near zero, and sorted accumulation makes permutations identical.
+fn centered_log_moments(values: &mut [f64], reference: f64) -> (f64, f64) {
+    let mut mean = 0.0;
+    for (i, value) in values.iter_mut().enumerate() {
+        *value = ln(*value / reference);
+        mean += (*value - mean) / usize_to_f64(i + 1);
+    }
+    let mut sum_sq = 0.0;
+    for &value in values.iter() {
+        let deviation = value - mean;
+        sum_sq += deviation * deviation;
+    }
+    (mean, sum_sq / usize_to_f64(values.len() - 1))
+}
+
 /// Computes a naive unpaired comparison over separate baseline and candidate timing arrays.
 ///
 /// Exposed primarily to demonstrate and test why naive unpaired benchmarking fails under thermal
@@ -805,10 +823,6 @@ pub fn analyze_unpaired(
 
     let mut a_vals = [0.0f64; MAX_PAIRS];
     let mut b_vals = [0.0f64; MAX_PAIRS];
-    let mut a_logs = [0.0f64; MAX_PAIRS];
-    let mut b_logs = [0.0f64; MAX_PAIRS];
-
-    let mut sum_a = 0.0f64;
     let mut i = 0usize;
     while i < na {
         if baseline_ns[i] == 0 {
@@ -818,15 +832,10 @@ pub fn analyze_unpaired(
                 candidate_ns: 1,
             });
         }
-        let v = u64_to_f64(baseline_ns[i]);
-        a_vals[i] = v;
-        let lv = ln(v);
-        a_logs[i] = lv;
-        sum_a += lv;
+        a_vals[i] = u64_to_f64(baseline_ns[i]);
         i += 1;
     }
 
-    let mut sum_b = 0.0f64;
     let mut j = 0usize;
     while j < nb {
         if candidate_ns[j] == 0 {
@@ -836,50 +845,9 @@ pub fn analyze_unpaired(
                 candidate_ns: 0,
             });
         }
-        let v = u64_to_f64(candidate_ns[j]);
-        b_vals[j] = v;
-        let lv = ln(v);
-        b_logs[j] = lv;
-        sum_b += lv;
+        b_vals[j] = u64_to_f64(candidate_ns[j]);
         j += 1;
     }
-
-    let mean_a = sum_a / usize_to_f64(na);
-    let mean_b = sum_b / usize_to_f64(nb);
-
-    let mut var_a = 0.0f64;
-    let mut k = 0usize;
-    while k < na {
-        let d = a_logs[k] - mean_a;
-        var_a += d * d;
-        k += 1;
-    }
-    if na > 1 {
-        var_a /= usize_to_f64(na - 1);
-    }
-
-    let mut var_b = 0.0f64;
-    let mut m = 0usize;
-    while m < nb {
-        let d = b_logs[m] - mean_b;
-        var_b += d * d;
-        m += 1;
-    }
-    if nb > 1 {
-        var_b /= usize_to_f64(nb - 1);
-    }
-
-    let se = sqrt(var_a / usize_to_f64(na) + var_b / usize_to_f64(nb));
-    let (welch_t, two_sided_p) = if se > 0.0 {
-        let t = (mean_b - mean_a) / se;
-        (t, normal_two_sided_p(t))
-    } else if mean_b > mean_a {
-        (f64::INFINITY, 0.0)
-    } else if mean_b < mean_a {
-        (f64::NEG_INFINITY, 0.0)
-    } else {
-        (0.0, 1.0)
-    };
 
     sort_f64(&mut a_vals[..na]);
     sort_f64(&mut b_vals[..nb]);
@@ -889,6 +857,33 @@ pub fn analyze_unpaired(
         (quantile_sorted(&a_vals[..na], 0.75) - quantile_sorted(&a_vals[..na], 0.25)).max(0.0);
     let candidate_iqr_ns =
         (quantile_sorted(&b_vals[..nb], 0.75) - quantile_sorted(&b_vals[..nb], 0.25)).max(0.0);
+    let (welch_t, two_sided_p) = if na < 2 || nb < 2 {
+        (0.0, 1.0)
+    } else if baseline_ns.iter().all(|&x| x == baseline_ns[0])
+        && candidate_ns.iter().all(|&x| x == candidate_ns[0])
+    {
+        // Adjacent u64 timings can round to the same f64.
+        match candidate_ns[0].cmp(&baseline_ns[0]) {
+            core::cmp::Ordering::Greater => (f64::MAX, 0.0),
+            core::cmp::Ordering::Less => (-f64::MAX, 0.0),
+            core::cmp::Ordering::Equal => (0.0, 1.0),
+        }
+    } else {
+        let reference = a_vals[0].min(b_vals[0]);
+        let (mean_a, var_a) = centered_log_moments(&mut a_vals[..na], reference);
+        let (mean_b, var_b) = centered_log_moments(&mut b_vals[..nb], reference);
+        let se = sqrt(var_a / usize_to_f64(na) + var_b / usize_to_f64(nb));
+        if mean_a == mean_b {
+            (0.0, 1.0)
+        } else if se > 0.0 {
+            let t = (mean_b - mean_a) / se;
+            (t, normal_two_sided_p(t))
+        } else if mean_b > mean_a {
+            (f64::MAX, 0.0)
+        } else {
+            (-f64::MAX, 0.0)
+        }
+    };
     let speedup_pct = if baseline_median_ns > 0.0 {
         (1.0 - candidate_median_ns / baseline_median_ns) * 100.0
     } else {

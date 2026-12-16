@@ -24,11 +24,10 @@ use blaze_json::{
     Limits as JsonLimits, WriteOptions as JsonWriteOptions, from_slice_in, to_string_of_in,
 };
 use blaze_own::{Alloc, String, Vec, cap};
-use blaze_tab::{Limits as TabLimits, read_typed};
 
 use crate::{
     ApiDecodeError, ApiTabDecodeError, CompileMode, DebugOpts, Request, SafetyPolicy, Target,
-    encode_tab, opt_str_eq, put, take_bool_or_false, take_debug_or_none, take_vec_or_empty,
+    decode_tab, encode_tab, opt_str_eq, put, take_bool_or_false, take_debug_or_none, take_vec_or_empty,
 };
 
 /// Type alias for [`BuildSpec`] over an erased [`Alloc`] handle.
@@ -329,6 +328,9 @@ impl<A: Allocator> BuildSpec<A> {
     /// Validate cross-field invariants shared by strict JSON/TAB decoding and REPL pipeline actions.
     pub fn validate(&self) -> Result<(), &'static str> {
         crate::validate_package_names(&self.packages)?;
+        for target in self.targets.iter() {
+            validate_target_entry(target.as_str())?;
+        }
         self.validate_options().map_err(|(_, msg)| msg)
     }
 
@@ -432,9 +434,7 @@ impl<A: Allocator> BuildSpec<A> {
             push_s(&mut argv, "--workers", &alloc);
             push_u32(&mut argv, workers, &alloc);
         }
-        if self.debug.stats {
-            push_s(&mut argv, "--stats", &alloc);
-        }
+        push_debug(&mut argv, self.debug, &alloc);
         argv
     }
 }
@@ -565,9 +565,7 @@ impl<A: Allocator> TestSpec<A> {
             push_s(&mut argv, "--workers", &alloc);
             push_u32(&mut argv, workers, &alloc);
         }
-        if self.debug.stats {
-            push_s(&mut argv, "--stats", &alloc);
-        }
+        push_debug(&mut argv, self.debug, &alloc);
         if let Some(filter) = &self.filter {
             push_s(&mut argv, "--", &alloc);
             push_s(&mut argv, filter.as_str(), &alloc);
@@ -733,9 +731,7 @@ impl<A: Allocator> CheckSpec<A> {
             push_s(&mut argv, "--workers", &alloc);
             push_u32(&mut argv, workers, &alloc);
         }
-        if self.debug.stats {
-            push_s(&mut argv, "--stats", &alloc);
-        }
+        push_debug(&mut argv, self.debug, &alloc);
         argv
     }
 }
@@ -821,9 +817,7 @@ impl<A: Allocator> RunSpec<A> {
             push_s(&mut argv, "--workers", &alloc);
             push_u32(&mut argv, workers, &alloc);
         }
-        if self.debug.stats {
-            push_s(&mut argv, "--stats", &alloc);
-        }
+        push_debug(&mut argv, self.debug, &alloc);
         if !self.args.is_empty() {
             push_s(&mut argv, "--", &alloc);
             for arg in self.args.iter() {
@@ -1017,6 +1011,32 @@ fn take_workers_opt<A: Allocator + Clone>(
     }
 }
 
+/// Keep one triple per list entry. The CLI splits each `--target` on commas,
+/// and treats a standalone `--` as the start of passthrough arguments.
+#[blaze::pure]
+pub fn validate_target_entry(entry: &str) -> Result<(), &'static str> {
+    if entry == "--" {
+        return Err("a target triple cannot be the passthrough separator '--'");
+    }
+    if entry.trim().is_empty() || entry.contains(',') {
+        return Err("each targets entry must contain one nonempty target triple");
+    }
+    Ok(())
+}
+
+fn take_targets<A: Allocator + Clone>(
+    f: &Fields<'_, '_, '_, A>,
+    alloc: A,
+) -> Result<Vec<String<A>, A>, ShapeError<A>> {
+    let targets = take_vec_or_empty::<String<A>, A>(f, "targets", alloc)?;
+    for (index, target) in targets.iter().enumerate() {
+        if let Err(msg) = validate_target_entry(target.as_str()) {
+            return Err(f.cursor("targets")?.index(index)?.invalid("target triple", &msg));
+        }
+    }
+    Ok(targets)
+}
+
 impl<A: Allocator + Clone> FromValue<A> for BuildSpec<A> {
     fn from_value(c: &Cursor<'_, '_, A>) -> Result<Self, ShapeError<A>> {
         c.fields(|f| {
@@ -1034,7 +1054,7 @@ impl<A: Allocator + Clone> FromValue<A> for BuildSpec<A> {
                 Some(ec) => decode_emit_mode_with_profile(&ec, profile)?,
                 None => EmitMode::Jit,
             };
-            let targets = take_vec_or_empty::<String<A>, A>(f, "targets", alloc)?;
+            let targets = take_targets(f, alloc)?;
             let out: Option<String<A>> = f.take_opt("out")?;
             let out_dir: Option<String<A>> = f.take_opt("out_dir")?;
             let pgo_profile = f.take_opt("pgo_profile")?;
@@ -1107,7 +1127,7 @@ impl<A: Allocator + Clone> FromValue<A> for TestSpec<A> {
     fn from_value(c: &Cursor<'_, '_, A>) -> Result<Self, ShapeError<A>> {
         c.fields(|f| {
             let packages = take_vec_or_empty::<String<A>, A>(f, "packages", c.alloc().clone())?;
-            let filter = f.take_opt("filter")?;
+            let filter = crate::take_test_filter(f)?;
             let workers = take_workers_opt(f)?;
             let lib = take_bool_or_false(f, "lib")?;
             let doc = take_bool_or_false(f, "doc")?;
@@ -1169,7 +1189,7 @@ impl<A: Allocator + Clone> FromValue<A> for CheckSpec<A> {
         c.fields(|f| {
             let alloc = c.alloc().clone();
             let packages = take_vec_or_empty::<String<A>, A>(f, "packages", alloc.clone())?;
-            let targets = take_vec_or_empty::<String<A>, A>(f, "targets", alloc)?;
+            let targets = take_targets(f, alloc)?;
             let verify = f.take_opt("verify")?;
             let certify = take_bool_or_false(f, "certify")?;
             let matrix = match f.cursor_opt("matrix")? {
@@ -1310,8 +1330,7 @@ pub fn decode_build_spec_tab<'a>(
     tab: &str,
     alloc: Alloc<'a>,
 ) -> Result<BuildSpec<Alloc<'a>>, ApiTabDecodeError<Alloc<'a>>> {
-    read_typed::<BuildSpec<Alloc<'a>>>(tab.as_bytes(), TabLimits::SHIPPED, alloc)
-        .map_err(Into::into)
+    decode_tab(tab, alloc)
 }
 
 /// Encode `spec` as compact LLM-first `blaze-tab`.
@@ -1343,7 +1362,7 @@ pub fn decode_test_spec_tab<'a>(
     tab: &str,
     alloc: Alloc<'a>,
 ) -> Result<TestSpec<Alloc<'a>>, ApiTabDecodeError<Alloc<'a>>> {
-    read_typed::<TestSpec<Alloc<'a>>>(tab.as_bytes(), TabLimits::SHIPPED, alloc).map_err(Into::into)
+    decode_tab(tab, alloc)
 }
 
 /// Encode `spec` as compact LLM-first `blaze-tab`.
@@ -1376,8 +1395,7 @@ pub fn decode_check_spec_tab<'a>(
     tab: &str,
     alloc: Alloc<'a>,
 ) -> Result<CheckSpec<Alloc<'a>>, ApiTabDecodeError<Alloc<'a>>> {
-    read_typed::<CheckSpec<Alloc<'a>>>(tab.as_bytes(), TabLimits::SHIPPED, alloc)
-        .map_err(Into::into)
+    decode_tab(tab, alloc)
 }
 
 /// Encode `spec` as compact LLM-first `blaze-tab`.
@@ -1428,6 +1446,18 @@ fn str_vec_eq<A: Allocator, B: Allocator>(
 
 fn push_s<B: Allocator + Clone>(out: &mut Vec<String<B>, B>, s: &str, alloc: &B) {
     out.push(String::from_str_in(s, alloc.clone()));
+}
+
+fn push_debug<B: Allocator + Clone>(out: &mut Vec<String<B>, B>, debug: DebugOpts, alloc: &B) {
+    if debug.stats {
+        push_s(out, "--stats", alloc);
+    }
+    if debug.plain {
+        // Match the RPC planner's plain diagnostic view.
+        for word in ["--color", "never", "--view", "agent"] {
+            push_s(out, word, alloc);
+        }
+    }
 }
 
 fn push_u32<B: Allocator + Clone>(out: &mut Vec<String<B>, B>, mut n: u32, alloc: &B) {
