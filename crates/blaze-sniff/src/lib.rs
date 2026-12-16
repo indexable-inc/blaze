@@ -58,11 +58,10 @@ impl SniffResult {
     /// Format a concise display label (including `W×H` when image dimensions are known).
     pub fn format_label(&self, out: &mut dyn Write) -> fmt::Result {
         out.write_str(self.label)?;
-        if let Some((w, h)) = self.dims
-            && w > 0
-            && h > 0
-        {
-            write!(out, " {w}×{h}")?;
+        if let Some((w, h)) = self.dims {
+            if w > 0 && h > 0 {
+                write!(out, " {w}×{h}")?;
+            }
         }
         Ok(())
     }
@@ -147,10 +146,25 @@ pub fn sniff_symlink() -> SniffResult {
 /// Classify a regular file from its filename and up to [`SNIFF_HEAD_BYTES`] of header bytes.
 pub fn sniff_file(name: &str, head: &[u8]) -> SniffResult {
     let base = basename(name);
+    let head = &head[..head.len().min(SNIFF_HEAD_BYTES)];
 
     // 1. High-confidence binary magic headers (beats misleading extensions!).
     if let Some(m) = sniff_magic(head, base) {
         return m;
+    }
+
+    // Both the label and the binary flag drive parser selection. Only a
+    // binary extension may refine this result, never a text filename.
+    if looks_binary(head) {
+        if let Some(binary) = sniff_extension(base).filter(|hint| hint.is_binary) {
+            return binary;
+        }
+        return SniffResult {
+            category: FileCategory::Binary,
+            label: "Binary",
+            dims: None,
+            is_binary: true,
+        };
     }
 
     // 2. Git worktree link file (`.git` regular file starting with `gitdir:`).
@@ -178,7 +192,7 @@ pub fn sniff_file(name: &str, head: &[u8]) -> SniffResult {
         return ext_res;
     }
 
-    // 6. Content fallback: NUL-byte binary check vs UTF-8 text.
+    // 6. Text fallback.
     if head.is_empty() {
         return SniffResult {
             category: FileCategory::Text,
@@ -187,14 +201,7 @@ pub fn sniff_file(name: &str, head: &[u8]) -> SniffResult {
             is_binary: false,
         };
     }
-    if looks_binary(head) {
-        SniffResult {
-            category: FileCategory::Binary,
-            label: "Binary",
-            dims: None,
-            is_binary: true,
-        }
-    } else if head.starts_with(b"{") || head.starts_with(b"[") {
+    if head.starts_with(b"{") || head.starts_with(b"[") {
         SniffResult {
             category: FileCategory::Data,
             label: "JSON",
@@ -511,7 +518,7 @@ fn sniff_exact_filename(base: &str) -> Option<SniffResult> {
         "Makefile" | "makefile" | "GNUmakefile" => (FileCategory::Code, "Makefile"),
         "Dockerfile" => (FileCategory::Config, "Dockerfile"),
         "CMakeLists.txt" => (FileCategory::Config, "CMake"),
-        "go.mod" => (FileCategory::Config, "Go module"),
+        "go.mod" => (FileCategory::Config, "Go manifest"),
         "go.sum" => (FileCategory::Data, "Go checksums"),
         "BUILD" | "BUILD.bazel" | "WORKSPACE" => (FileCategory::Config, "Bazel"),
         "rust-toolchain" | "rust-toolchain.toml" => (FileCategory::Config, "Rust pin"),
@@ -537,8 +544,16 @@ fn sniff_shebang(head: &[u8]) -> Option<SniffResult> {
     if !head.starts_with(b"#!") {
         return None;
     }
-    let end = head.iter().position(|&b| b == b'\n').unwrap_or(head.len()).min(120);
-    let line = core::str::from_utf8(&head[2..end]).ok()?.trim();
+    let body = &head[2..];
+    let first = body.split(|&b| b == b'\n').next()?;
+    let line = match core::str::from_utf8(first) {
+        Ok(line) => line.trim(),
+        Err(_) => return None,
+    };
+    // Rust inner attributes also start with #!.
+    if line.is_empty() || line.starts_with('[') {
+        return None;
+    }
     let label = if line.contains("python") {
         "Python script"
     } else if line.contains("bun") {
@@ -577,7 +592,9 @@ fn sniff_extension(base: &str) -> Option<SniffResult> {
     for (i, b) in ext.bytes().enumerate() {
         lower[i] = b.to_ascii_lowercase();
     }
-    let ext_lc = core::str::from_utf8(&lower[..ext.len()]).ok()?;
+    let Ok(ext_lc) = core::str::from_utf8(&lower[..ext.len()]) else {
+        return None;
+    };
 
     let (cat, label, is_bin) = match ext_lc {
         "rs" => (FileCategory::Code, "Rust", false),
@@ -652,9 +669,8 @@ fn sniff_extension(base: &str) -> Option<SniffResult> {
 }
 
 fn looks_binary(head: &[u8]) -> bool {
-    let check = &head[..head.len().min(512)];
     let mut non_text = 0usize;
-    for &b in check {
+    for &b in head {
         if b == 0 {
             return true;
         }
@@ -662,7 +678,7 @@ fn looks_binary(head: &[u8]) -> bool {
             non_text += 1;
         }
     }
-    non_text * 10 > check.len()
+    non_text * 10 > head.len()
 }
 
 fn basename(path: &str) -> &str {

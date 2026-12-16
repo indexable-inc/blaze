@@ -537,6 +537,18 @@ fn cheater_detection_and_adversarial_fault_rejection() {
 }
 
 #[test]
+fn dkg_rejects_cancelled_polynomial_before_releasing_shares() {
+    let (secret, own) = dkg::part1(pid(1), 2, 2, &make_seed(1)).expect("own round 1");
+    let (_, mut peer) = dkg::part1(pid(2), 2, 2, &make_seed(2)).expect("peer round 1");
+    let opposite = own.commitment.as_slice()[1].to_point().neg();
+    peer.commitment = crate::VerifiableSecretSharingCommitment::new(&[
+        peer.commitment.group_public_key(),
+        GroupElement::from_point(&opposite).expect("nonzero opposite"),
+    ]).expect("two commitments");
+    assert_eq!(dkg::part2(secret, &[peer]).err(), Some(FrostError::IdentityElement));
+}
+
+#[test]
 fn dkg_rejects_bad_pok_bad_vss_and_transcript_mismatch() {
     let (s1_bad_test, _) = dkg::part1(pid(1), 2, 3, &make_seed(1)).expect("p1 r1 for pok test");
     let (s1, r1) = dkg::part1(pid(1), 2, 3, &make_seed(1)).expect("p1 r1");

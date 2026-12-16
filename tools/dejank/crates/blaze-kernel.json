@@ -1,0 +1,62 @@
+{
+  "crate": "blaze-kernel",
+  "status": "dirty",
+  "wave": 2,
+  "last_pr": 3914,
+  "fixed": [
+    {
+      "pr": 3914,
+      "lane": "H52",
+      "severity": "P0",
+      "summary": "Fix inconsistent runtime multiplicities, silently discarded inequality guards, duplicate linear exports, ghost loans, false disjointness, and cross-game aliasing",
+      "mechanism": "Enforced exact multiplicity and inequality-guard checks across kernel.rs and egglog.rs, rejected duplicate linear exports, ghost loans, false disjointness claims, and cross-game resource aliasing across kernel.rs, resource.rs, and arith.rs.",
+      "files": [
+        "crates/blaze-kernel/src/arith.rs",
+        "crates/blaze-kernel/src/egglog.rs",
+        "crates/blaze-kernel/src/kernel.rs",
+        "crates/blaze-kernel/src/resource.rs"
+      ]
+    },
+    {
+      "pr": 3914,
+      "lane": "H52",
+      "severity": "P1",
+      "summary": "Fix partial solver mutations on alloc failure, egglog saturation/merging/explanation cliffs, games loan/move/region bugs, and counter/index overflow",
+      "mechanism": "Made solver mutations rollback-safe on allocation failure (resource.rs, egglog.rs), fixed lost saturation work, late/ground rules, fuel bypass, duplicate e-nodes, quadratic merging, exponential explanation expansion, and budget-exceeded fact counts (egglog.rs), fixed loan-after-move, repeated moves, sparse CFG expansion, synthetic resource ID boundary overflow, and region lifetime violations (games.rs), and added graph/composition overflow checks plus indexed assumption lookups (graph.rs, kernel.rs, games.rs).",
+      "files": [
+        "crates/blaze-kernel/src/egglog.rs",
+        "crates/blaze-kernel/src/games.rs",
+        "crates/blaze-kernel/src/graph.rs",
+        "crates/blaze-kernel/src/kernel.rs",
+        "crates/blaze-kernel/src/lib.rs",
+        "crates/blaze-kernel/src/resource.rs",
+        "crates/blaze-kernel/src/tests.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P2",
+      "summary": "Orphan crate with no external workspace consumer; evaluate splitting trusted verifier from solvers or integrating/archiving",
+      "files": [
+        "crates/blaze-kernel/src/kernel.rs",
+        "crates/blaze-kernel/src/egglog.rs",
+        "crates/blaze-kernel/src/games.rs"
+      ],
+      "blocked_by": "Architecture decision on blaze-kernel production wiring vs archival"
+    }
+  ],
+  "placement": {
+    "optimal": false,
+    "split_candidates": [
+      "kernel.rs trusted verification core",
+      "egglog.rs e-graph saturation solver",
+      "games.rs borrow/region games"
+    ],
+    "notes": "Confirmed orphan crate with zero external Cargo.toml or Rust source consumers in workspace. Separate trusted verification from solver implementations when wired into production."
+  },
+  "conclusions": [
+    "All 8 source files audited and cleared of in-crate P0/P1 soundness, overflow, and complexity defects while preserving #![no_std] (#3914).",
+    "Unsorted external assumption slices can still incur quadratic verification; BorrowProgram does not distinguish direct access from access through a mutable loan."
+  ]
+}

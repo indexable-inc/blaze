@@ -29,14 +29,14 @@ pub struct Counts {
 impl Counts {
     pub fn add(&mut self, o: &Counts) {
         for i in 0..FACTS {
-            self.asked[i] += o.asked[i];
-            self.needed[i] += o.needed[i];
-            self.made[i] += o.made[i];
+            self.asked[i] = self.asked[i].saturating_add(o.asked[i]);
+            self.needed[i] = self.needed[i].saturating_add(o.needed[i]);
+            self.made[i] = self.made[i].saturating_add(o.made[i]);
         }
-        self.failed += o.failed;
-        self.read += o.read;
-        self.parked += o.parked;
-        self.steps += o.steps;
+        self.failed = self.failed.saturating_add(o.failed);
+        self.read = self.read.saturating_add(o.read);
+        self.parked = self.parked.saturating_add(o.parked);
+        self.steps = self.steps.saturating_add(o.steps);
         self.deepest = self.deepest.max(o.deepest);
     }
 }
@@ -67,38 +67,38 @@ pub struct Census {
 impl Census {
     /// A need of `fact` met after entry, classed by the gate ([`GateSet::after_entry`](crate::GateSet::after_entry)).
     pub fn met_after_entry(&mut self, fact: Fact, after: After) {
-        self.after_entry[fact.index()] += 1;
+        self.after_entry[fact.index()] = self.after_entry[fact.index()].saturating_add(1);
         match after {
             After::Expected => {}
-            After::Named => self.named[fact.index()] += 1,
-            After::Gap => self.gaps[fact.index()] += 1,
+            After::Named => self.named[fact.index()] = self.named[fact.index()].saturating_add(1),
+            After::Gap => self.gaps[fact.index()] = self.gaps[fact.index()].saturating_add(1),
         }
     }
 
-    /// What was counted after `before` (`deepest` is this one's).
+    /// Increases since `before` (zero for counters that decreased, `deepest` is this one's).
     pub fn since(&self, before: &Census) -> Census {
         Census {
-            after_entry: core::array::from_fn(|i| self.after_entry[i] - before.after_entry[i]),
-            gaps: core::array::from_fn(|i| self.gaps[i] - before.gaps[i]),
-            named: core::array::from_fn(|i| self.named[i] - before.named[i]),
-            entered: self.entered - before.entered,
-            entered_again: self.entered_again - before.entered_again,
-            restarted_goals: self.restarted_goals - before.restarted_goals,
-            made_again: self.made_again - before.made_again,
+            after_entry: core::array::from_fn(|i| self.after_entry[i].saturating_sub(before.after_entry[i])),
+            gaps: core::array::from_fn(|i| self.gaps[i].saturating_sub(before.gaps[i])),
+            named: core::array::from_fn(|i| self.named[i].saturating_sub(before.named[i])),
+            entered: self.entered.saturating_sub(before.entered),
+            entered_again: self.entered_again.saturating_sub(before.entered_again),
+            restarted_goals: self.restarted_goals.saturating_sub(before.restarted_goals),
+            made_again: self.made_again.saturating_sub(before.made_again),
             deepest: self.deepest,
         }
     }
 
     pub fn add(&mut self, o: &Census) {
         for i in 0..FACTS {
-            self.after_entry[i] += o.after_entry[i];
-            self.gaps[i] += o.gaps[i];
-            self.named[i] += o.named[i];
+            self.after_entry[i] = self.after_entry[i].saturating_add(o.after_entry[i]);
+            self.gaps[i] = self.gaps[i].saturating_add(o.gaps[i]);
+            self.named[i] = self.named[i].saturating_add(o.named[i]);
         }
-        self.entered += o.entered;
-        self.entered_again += o.entered_again;
-        self.restarted_goals += o.restarted_goals;
-        self.made_again += o.made_again;
+        self.entered = self.entered.saturating_add(o.entered);
+        self.entered_again = self.entered_again.saturating_add(o.entered_again);
+        self.restarted_goals = self.restarted_goals.saturating_add(o.restarted_goals);
+        self.made_again = self.made_again.saturating_add(o.made_again);
         self.deepest = self.deepest.max(o.deepest);
     }
 }

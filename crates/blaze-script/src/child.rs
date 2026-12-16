@@ -8,9 +8,10 @@
 //! group of its own, outlives it, and the caller stops it (`blaze stop`).
 
 use std::{
-    ffi::OsStr,
-    fs::File,
-    os::unix::process::CommandExt as _,
+    ffi::{OsStr, c_long},
+    fs::OpenOptions,
+    io::{Error, ErrorKind},
+    os::unix::{ffi::OsStrExt as _, fs::OpenOptionsExt as _, process::CommandExt as _},
     path::Path,
     process::{Command, Stdio},
     time::{Duration, Instant},
@@ -19,25 +20,42 @@ use std::{
 /// How often a running child is asked whether it ended: the wall time's resolution.
 pub const POLL: Duration = Duration::from_millis(1);
 
-/// The kernel's account of a reaped child (`struct rusage`, the same layout on 64-bit macOS
-/// and Linux: two `timeval`s of 16 bytes, then 14 `long`s, `ru_maxrss` first).
+/// Darwin's `suseconds_t` is only 32 bits. Leave the tail padding to the C ABI.
 #[repr(C)]
+#[derive(Default)]
+struct Timeval {
+    seconds: c_long,
+    #[cfg(target_os = "macos")]
+    micros: i32,
+    #[cfg(not(target_os = "macos"))]
+    micros: c_long,
+}
+
+impl Timeval {
+    fn nanos(&self) -> u64 {
+        let seconds = u64::try_from(self.seconds).unwrap_or(0);
+        let micros = u64::try_from(self.micros).unwrap_or(0);
+        seconds.saturating_mul(1_000_000_000).saturating_add(micros.saturating_mul(1_000))
+    }
+}
+
+/// The kernel's account of a reaped child: two `timeval`s and 14 `long`s.
+#[repr(C)]
+#[derive(Default)]
 struct Rusage {
-    utime: [i64; 2],
-    stime: [i64; 2],
-    maxrss: i64,
-    rest: [i64; 13],
+    utime: Timeval,
+    stime: Timeval,
+    maxrss: c_long,
+    rest: [c_long; 13],
 }
 
 /// `struct rusage`'s size on 64-bit macOS and Linux, which [`Rusage`] must have.
 const RUSAGE_BYTES: usize = 144;
+const _: [(); RUSAGE_BYTES] = [(); std::mem::size_of::<Rusage>()];
 
 const WNOHANG: i32 = 1;
 const SIGKILL: i32 = 9;
-const SIGTERM: i32 = 15;
-
-/// Maximum grace window after `SIGTERM` before escalating to `SIGKILL` on the process group.
-const KILL_GRACE: Duration = Duration::from_secs(30);
+const ESRCH: i32 = 3;
 
 unsafe extern "C" {
     fn wait4(pid: i32, status: *mut i32, options: i32, rusage: *mut Rusage) -> i32;
@@ -45,9 +63,28 @@ unsafe extern "C" {
 }
 
 /// `ru_maxrss` in bytes: macOS counts bytes, Linux kibibytes.
-fn rss_bytes(maxrss: i64) -> u64 {
+fn rss_bytes(maxrss: c_long) -> u64 {
     let it = u64::try_from(maxrss).unwrap_or(0);
-    if cfg!(target_os = "macos") { it } else { it * 1024 }
+    if cfg!(target_os = "macos") { it } else { it.saturating_mul(1024) }
+}
+
+/// The caller owns the unreaped leader. Never signal after waiting for it:
+/// once reaped, its numeric group ID can be reused by an unrelated process.
+pub(crate) fn kill_group(pid: u32) -> Result<(), String> {
+    let leader = i32::try_from(pid).map_err(|e| format!("invalid group leader {pid}: {e}"))?;
+    if leader <= 1 {
+        return Err(format!("invalid group leader {leader}"));
+    }
+    // SAFETY: the negative argument names only this child's group.
+    if unsafe { kill(-leader, SIGKILL) } == 0 {
+        return Ok(());
+    }
+    let error = Error::last_os_error();
+    // The whole group may have exited since the last poll.
+    if error.raw_os_error() == Some(ESRCH) {
+        return Ok(());
+    }
+    Err(format!("killing process group {leader}: {error}"))
 }
 
 /// One run that ended by itself.
@@ -74,94 +111,78 @@ pub enum Ended {
 
 /// Runs `argv` in `cwd` with exactly `env` (nothing of this process's environment), no
 /// standard input, its outputs to `<log>.out` and `<log>.err`, as the leader of a process group
-/// of its own. Bounded by `limit`: at it the whole group is killed and the outcome is
-/// [`Ended::TimedOut`]. `Err` is a run that could not be started or waited for, with why.
+/// of its own. Give each concurrent run its own log stem in a trusted directory.
+/// At `limit` the whole group receives SIGKILL before its leader is reaped and the outcome
+/// is [`Ended::TimedOut`]. Start, signal and wait failures return `Err` with their cause.
 pub fn run_logged<E: AsRef<OsStr>>(argv: &[String], cwd: &Path, env: &[(&str, E)], log: &Path, limit: Duration) -> Result<Ended, String> {
     let (program, args) = argv.split_first().ok_or("no program to run")?;
+    if log.file_name().is_none() {
+        return Err(format!("expected a log file name in {}", log.display()));
+    }
     let file = |ext: &str| {
         let path = log.with_extension(ext);
-        File::create(&path).map_err(|e| format!("{} could not be made: {e}", path.display()))
+        // A new private inode on each run. Replacing a name never truncates a
+        // linked file, and create_new refuses any replacement racing this open.
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("replacing log {}: {e}", path.display())),
+        }
+        OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)
+            .map_err(|e| format!("{} could not be made: {e}", path.display()))
     };
-    #[allow(clippy::disallowed_methods, reason = "the one place a script starts a bounded, logged program; its environment and `cwd` are given whole")]
     let mut command = Command::new(program);
-    command.env_clear().args(args).current_dir(cwd).stdin(Stdio::null()).stdout(file("out")?).stderr(file("err")?).process_group(0);
+    command.env_clear().args(args).current_dir(cwd).stdin(Stdio::null()).process_group(0);
     for (name, value) in env {
+        let value: &OsStr = value.as_ref();
+        if name.is_empty() || name.contains('=') || name.contains('\0') || value.as_bytes().contains(&0) {
+            return Err("invalid environment name or value for logged child".to_owned());
+        }
         command.env(name, value);
     }
+    command.stdout(file("out")?).stderr(file("err")?);
     let began = Instant::now();
-    let child = command.spawn().map_err(|e| format!("{program} did not start in {}: {e}", cwd.display()))?;
+    let mut child = command.spawn().map_err(|e| format!("{program} did not start in {}: {e}", cwd.display()))?;
     let pid = i32::try_from(child.id()).map_err(|err| format!("pid {} is not a pid_t: {err}", child.id()))?;
-    let deadline = began + limit;
     let mut status = 0i32;
-    let mut usage = Rusage { utime: [0; 2], stime: [0; 2], maxrss: 0, rest: [0; 13] };
-    // Bounded: at `deadline`, send SIGTERM to the child's process group, then escalate to
-    // SIGKILL after `limit.min(KILL_GRACE)` so a process ignoring SIGTERM can never hang.
-    let mut kill_at: Option<Instant> = None;
-    let mut reaped = false;
+    let mut usage = Rusage::default();
     loop {
-        // SAFETY: `pid` is this process's unreaped child (`Child` never waits on drop); both
-        // pointers are to locals that live across the call.
-        let got = if reaped { 0 } else { unsafe { wait4(pid, &mut status, WNOHANG, &mut usage) } };
-        match got {
-            0 => {
-                // SAFETY: signal 0 delivers nothing; checks if any member remains in pgid `pid`.
-                if reaped && unsafe { kill(-pid, 0) != 0 } {
-                    return Ok(Ended::TimedOut { after: limit });
-                }
-                let now = Instant::now();
-                match kill_at {
-                    None if now >= deadline => {
-                        // SAFETY: `pid` is unreaped and leads its process group (`process_group(0)`).
-                        unsafe {
-                            kill(-pid, SIGTERM);
-                        }
-                        kill_at = Some(now + limit.min(KILL_GRACE));
-                    }
-                    Some(at) if now >= at => {
-                        if !reaped {
-                            // SAFETY: `pid` is still unreaped, so `-pid` still names its group.
-                            unsafe {
-                                kill(-pid, SIGKILL);
-                                wait4(pid, &mut status, 0, &mut usage);
-                            }
-                        } else if unsafe { kill(-pid, 0) == 0 } {
-                            // SAFETY: a descendant still belongs to pgid `pid`, so `pid` cannot
-                            // have been recycled as another process group's id.
-                            unsafe {
-                                kill(-pid, SIGKILL);
-                            }
-                        }
-                        return Ok(Ended::TimedOut { after: limit });
-                    }
-                    _ => {}
-                }
-                #[allow(clippy::disallowed_methods, reason = "a script polls its child; it is on no pool")]
-                std::thread::sleep(POLL);
+        // SAFETY: `pid` is this process's unreaped child. Both pointers are to
+        // writable locals in the platform's C layout and live across the call.
+        let got = unsafe { wait4(pid, &mut status, WNOHANG, &mut usage) };
+        if got == pid {
+            // A traced child can report a stop even without WUNTRACED.
+            if status & 0x7f != 0x7f {
+                break;
             }
-            it if it == pid => {
-                if kill_at.is_some() {
-                    reaped = true;
-                } else {
-                    break;
-                }
+        } else if got < 0 {
+            let error = Error::last_os_error();
+            if error.kind() != ErrorKind::Interrupted {
+                return Err(format!("wait4({pid}): {error}"));
             }
-            _ if kill_at.is_some() => {
-                reaped = true;
-            }
-            _ => return Err(format!("wait4({pid}): {}", std::io::Error::last_os_error())),
         }
+        let remaining = limit.saturating_sub(began.elapsed());
+        if remaining.is_zero() {
+            kill_group(child.id())?;
+            child.wait().map_err(|e| format!("reaping {pid} after timeout: {e}"))?;
+            return Ok(Ended::TimedOut { after: limit });
+        }
+        std::thread::sleep(POLL.min(remaining));
     }
     let wall_ns = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
-    let tv_ns = |tv: [i64; 2]| u64::try_from(tv[0]).unwrap_or(0) * 1_000_000_000 + u64::try_from(tv[1] & 0xffff_ffff).unwrap_or(0) * 1_000;
+    let cpu_ns = usage.utime.nanos().saturating_add(usage.stime.nanos());
     // `WIFEXITED`/`WEXITSTATUS`, the same on both: a signal's end is -1.
     let status = if status & 0x7f == 0 { (status >> 8) & 0xff } else { -1 };
-    Ok(Ended::Exited(Measured { wall_ns, rss_bytes: rss_bytes(usage.maxrss), cpu_ns: tv_ns(usage.utime) + tv_ns(usage.stime), status }))
+    Ok(Ended::Exited(Measured { wall_ns, rss_bytes: rss_bytes(usage.maxrss), cpu_ns, status }))
 }
 
-/// Whether the process `pid` is alive (signal 0: only asks).
+/// Whether the process `pid` exists, including one we lack permission to signal.
 pub fn alive(pid: i32) -> bool {
-    // SAFETY: signal 0 delivers nothing; it only asks whether `pid` exists.
-    unsafe { kill(pid, 0) == 0 }
+    if pid <= 0 {
+        return false;
+    }
+    // SAFETY: signal 0 delivers nothing; positive pid selects one process.
+    unsafe { kill(pid, 0) == 0 || Error::last_os_error().kind() == ErrorKind::PermissionDenied }
 }
 
 #[cfg(test)]

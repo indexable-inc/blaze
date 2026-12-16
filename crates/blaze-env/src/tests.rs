@@ -65,6 +65,7 @@ fn make_verified<'a>(
 
 fn make_lock_for_manifest<'a>(
     layer: LayerKind,
+    platform: HostPlatform,
     manifest_digest: ManifestDigest,
     blaze_ver: &'a str,
     blaze_bytes: &'a [u8],
@@ -75,7 +76,7 @@ fn make_lock_for_manifest<'a>(
     let blaze_art = make_verified(
         "blaze",
         blaze_ver,
-        HostPlatform::DarwinAarch64,
+        platform,
         blaze_bytes,
         CapProfile::Workspace,
         arena,
@@ -134,12 +135,21 @@ fn stale_repo_lockfile_after_editing_blaze_rs_is_hard_refusal() {
     "#;
     let env_v1 = eval_env_source(src_v1, Target::DARWIN_AARCH64, PureEvalBudget::SHIPPED, arena)
         .expect("eval v1");
+    let ripgrep = make_verified(
+        "ripgrep",
+        "14.1.0",
+        HostPlatform::DarwinAarch64,
+        b"ripgrep-bin",
+        CapProfile::Workspace,
+        arena,
+    );
     let lock_v1 = make_lock_for_manifest(
         LayerKind::Repo,
+        HostPlatform::DarwinAarch64,
         env_v1.manifest_digest(),
         "0.20261203.0",
         b"blaze-bin-v1",
-        &[],
+        &[ripgrep.as_locked()],
         env_v1.vars.as_slice(),
         arena,
     );
@@ -282,6 +292,7 @@ fn direnv_entering_and_leaving_repo_switches_path_and_restores_global_env() {
     );
     let global_lock = make_lock_for_manifest(
         LayerKind::Home,
+        HostPlatform::DarwinAarch64,
         ManifestDigest::from_bytes(blaze_blake3::hash(b"global-manifest")),
         "0.20261201.0",
         b"blaze-global-0.20261201.0",
@@ -303,6 +314,7 @@ fn direnv_entering_and_leaving_repo_switches_path_and_restores_global_env() {
     );
     let repo_lock = make_lock_for_manifest(
         LayerKind::Repo,
+        HostPlatform::DarwinAarch64,
         ManifestDigest::from_bytes(blaze_blake3::hash(b"repo-manifest")),
         "0.20261203.0",
         b"blaze-repo-0.20261203.0",
@@ -545,6 +557,7 @@ fn lockfile_canonical_round_trip_and_tampered_digest_refusal() {
     );
     let sealed = make_lock_for_manifest(
         LayerKind::Repo,
+        HostPlatform::DarwinAarch64,
         ManifestDigest::from_bytes(blaze_blake3::hash(b"manifest-roundtrip")),
         "0.20261203.0",
         b"blaze-binary-bytes",
@@ -576,6 +589,12 @@ fn update_planner_verifies_sha256_blake3_slsa_and_refuses_tampering() {
     let frame = test_frame();
     let arena = frame.arena();
 
+    assert_eq!(HostPlatform::parse("aarch64-unknown-linux-musl"), None);
+    assert_eq!(
+        HostPlatform::parse(HostPlatform::LinuxAarch64.triple()),
+        Some(HostPlatform::LinuxAarch64)
+    );
+
     // Tampered raw bytes refused at `verify_artifact` (Rule 74).
     let good_bytes = b"authentic-blaze-binary";
     let bad_bytes = b"tampered-blaze-binary!";
@@ -600,6 +619,15 @@ fn update_planner_verifies_sha256_blake3_slsa_and_refuses_tampering() {
         Err(EnvError::MissingAttestation { .. })
     ));
 
+    let no_cap = CandidateArtifact {
+        cap_manifest_digest: CapProfile::Custom.default_manifest_digest(),
+        ..cand
+    };
+    assert!(matches!(
+        verify_artifact(&ArtifactVerifyInput { candidate: no_cap, raw_bytes: good_bytes }, arena),
+        Err(EnvError::MissingAttestation { .. })
+    ));
+
     // Valid update plan: Install -> Upgrade + Remove!
     let mut m1 = RepoEnv::new()
         .with_blaze("0.20261203.0")
@@ -610,8 +638,8 @@ fn update_planner_verifies_sha256_blake3_slsa_and_refuses_tampering() {
     m1.canonicalize();
 
     let b1 = make_verified("blaze", "0.20261203.0", HostPlatform::DarwinAarch64, b"b1", CapProfile::Workspace, arena);
-    let rg1 = make_verified("ripgrep", "14.0.0", HostPlatform::DarwinAarch64, b"rg1", CapProfile::ReadOnly, arena);
-    let fd1 = make_verified("fd", "9.0.0", HostPlatform::DarwinAarch64, b"fd1", CapProfile::ReadOnly, arena);
+    let rg1 = make_verified("ripgrep", "14.0.0", HostPlatform::DarwinAarch64, b"rg1", CapProfile::Workspace, arena);
+    let fd1 = make_verified("fd", "9.0.0", HostPlatform::DarwinAarch64, b"fd1", CapProfile::Workspace, arena);
 
     let plan1 = plan_env_update(LayerKind::Repo, &m1, None, &b1, &[rg1, fd1], arena)
         .expect("initial plan");
@@ -845,6 +873,7 @@ fn atomic_generation_switch_and_o1_rollback_with_unverified_abort() {
 
     let lock1 = make_lock_for_manifest(
         LayerKind::System,
+        s1.platform,
         s1.manifest_digest(),
         "0.20261203.0",
         b"blaze-sys-v1",
@@ -894,6 +923,7 @@ fn atomic_generation_switch_and_o1_rollback_with_unverified_abort() {
     // Properly locked `s2` commits cleanly as generation 2.
     let lock2 = make_lock_for_manifest(
         LayerKind::System,
+        s2.platform,
         s2.manifest_digest(),
         "0.20261204.0",
         b"blaze-sys-v2",
@@ -980,6 +1010,7 @@ fn run_env_dst_case(tape: &Tape) -> Result<(), Broke> {
                 sys.canonicalize();
                 let lock = make_lock_for_manifest(
                     LayerKind::System,
+                    plat,
                     sys.manifest_digest(),
                     ver,
                     ver.as_bytes(),

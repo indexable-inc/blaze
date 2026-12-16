@@ -93,7 +93,8 @@ impl Machine for HttpExchange {
                 request: TransportReq::Send { conn, offset: 0, len: req_len },
                 next: HttpExchange::Sending { conn, sent: 0, req_len, resp_target, plant },
             },
-            _ => unreachable!("start called on non-Init state"),
+            HttpExchange::Sending { .. } | HttpExchange::Receiving { .. }
+            | HttpExchange::Closing { .. } => unreachable!("start called on non-Init state"),
         }
     }
 
@@ -183,7 +184,12 @@ impl Machine for HttpExchange {
                     (Err(io_err), _) => Turn::Fail(io_err),
                 }
             }
-            _ => unreachable!("answer always matches active waiting state"),
+            (HttpExchange::Init { .. }, _)
+            | (HttpExchange::Sending { .. }, TransportAns::RecvOrTimeout(_) | TransportAns::Closed(_))
+            | (HttpExchange::Receiving { .. }, TransportAns::Sent(_) | TransportAns::Closed(_))
+            | (HttpExchange::Closing { .. }, TransportAns::Sent(_) | TransportAns::RecvOrTimeout(_)) => {
+                unreachable!("answer always matches active waiting state")
+            }
         }
     }
 
@@ -199,7 +205,7 @@ impl Machine for HttpExchange {
                     next: HttpExchange::Closing { outcome: Err(NetErr::Reset) },
                 })
             }
-            _ => CancelAction::Abandon,
+            HttpExchange::Init { .. } | HttpExchange::Closing { .. } => CancelAction::Abandon,
         }
     }
 }
@@ -282,6 +288,8 @@ fn the_oracle_catches_short_send_mishandling() {
         res,
         Err(DriveError::Handler(ScriptError::Mismatch { step: 1, .. }))
     ));
+    assert_eq!(script.steps_run(), 1);
+    assert_eq!(script.finish(), Err(ScriptError::UnconsumedSteps { step: 1, remaining: 1 }));
 }
 
 #[test]
@@ -345,9 +353,11 @@ fn run_task_frame_dma_dst(plant: TaskFramePlant) {
             match action {
                 0 => {
                     // Submit a new DMA read/write buffer from this frame.
-                    if let Ok(ticket) = frame.start_dma() {
-                        with alloc = h.alloc() { live.push(ticket) }
-                    }
+                    let Ok(ticket) = frame.start_dma() else {
+                        result = Err(Broke::Oracle("DMA submission refused below the ticket limit".into()));
+                        break;
+                    };
+                    with alloc = h.alloc() { live.push(ticket) }
                 }
                 1 => {
                     // Kernel CQE arrives for one in-flight (or cancelled) DMA op in any order.
@@ -401,6 +411,34 @@ fn run_task_frame_dma_dst(plant: TaskFramePlant) {
 }
 
 #[test]
+fn drained_frame_drops_state_before_its_arena() {
+    use core::cell::Cell;
+
+    struct Witness<'a>(&'a Cell<u8>, u8);
+    impl Drop for Witness<'_> {
+        fn drop(&mut self) {
+            self.0.set(self.0.get() * 10 + self.1);
+        }
+    }
+    let order = Cell::new(0);
+    let mut frame = TaskFrame::new(Witness(&order, 2), Witness(&order, 1));
+    let ticket = frame.start_dma().unwrap();
+    frame.complete_dma(ticket);
+    assert_eq!(order.get(), 0);
+    drop(frame);
+    assert_eq!(order.get(), 12);
+}
+
+#[test]
+#[should_panic(expected = "cannot replace arena during DMA")]
+fn busy_frame_refuses_mutable_access_to_the_arena() {
+    let mut frame = TaskFrame::new((), ());
+    let ticket = frame.start_dma().unwrap();
+    let _ = frame.parts_mut();
+    frame.complete_dma(ticket);
+}
+
+#[test]
 fn task_frame_dma_cancellation_drain_invariant() {
     run_task_frame_dma_dst(TaskFramePlant::None);
 }
@@ -422,6 +460,43 @@ impl Request for StatReq {
     type Answer<'s> = u64;
 }
 
+#[test]
+fn cleanup_cannot_restart_on_a_fresh_stop() {
+    let first = Stopped::deadline(GraceBudget { max_steps: 1, ..GraceBudget::DEFAULT });
+    let mut script: Script<StatReq, u64> = Script::new();
+    script.expect_stop(StatReq(0), first);
+    script.expect_stop(StatReq(1), Stopped::cancelled(GraceBudget::DEFAULT));
+    let workflow: FnDoWorkflow<(), StatReq, (), u32, _, _> = FnDoWorkflow::new(
+        (),
+        |_: &mut (), _: Option<u64>, _: &mut u32| -> DoStep<StatReq, ()> {
+            DoStep::ask(StatReq(0), 0)
+        },
+        |_: &mut (), stopped: Stopped, callbacks: &mut u32| {
+            let reason = if *callbacks == 0 { CancelReason::Deadline } else { CancelReason::Cancelled };
+            assert_eq!(stopped.reason, reason);
+            assert_eq!(stopped.grace.max_steps, if *callbacks == 0 { 1 } else { 0 });
+            *callbacks += 1;
+            CancelAction::Cleanup(DoStep::ask(StatReq(1), 1))
+        },
+    );
+    let mut callbacks = 0;
+    let result = drive_do(&mut script, &mut callbacks, workflow, DriveOpts { max_steps: 8 });
+    assert_eq!(result, Err(DriveError::Stopped(first)));
+    assert_eq!(callbacks, 2);
+    assert_eq!(script.finish(), Ok(()));
+}
+
+#[test]
+fn batch_refuses_the_first_unrepresentable_completion_index() {
+    let mut batch = Batch::<(), 65537>::new();
+    assert_eq!(batch.cap(), 65536);
+    for i in 0..65536 {
+        assert_eq!(batch.try_push(()), Ok(i));
+    }
+    assert_eq!(batch.try_push(()), Err(()));
+    assert_eq!(batch.into_items().len(), 65536);
+}
+
 struct FanOutHandler;
 impl Handler<Batch<StatReq, 4>> for FanOutHandler {
     type Error = ();
@@ -433,8 +508,8 @@ impl Handler<Batch<StatReq, 4>> for FanOutHandler {
     ) -> Result<Out, Self::Error> {
         let mut out: FixedVec<BatchReady<u64>, 4> = FixedVec::new();
         for (i, req) in request.into_items().iter().enumerate() {
-            let idx = u16::try_from(i).unwrap_or(u16::MAX);
-            let _ = out.push(BatchReady { index: idx, answer: u64::from(req.0) * 10 });
+            let idx = u16::try_from(i).expect("batch index must fit");
+            assert!(out.push(BatchReady { index: idx, answer: u64::from(req.0) * 10 }).is_ok());
         }
         Ok(deliver(Perform::Answered(out)))
     }
@@ -561,7 +636,8 @@ fn consume_chain_drive(
             let _ = actual.split();
             panic!("chain request mismatch")
         }
-        Err(DriveError::Handler(_)) => panic!("chain script error"),
+        Err(DriveError::Handler(ScriptError::CapacityExceeded { .. }
+            | ScriptError::UnconsumedSteps { .. })) => panic!("chain script error"),
         Err(DriveError::Stopped(_)) => panic!("chain stopped"),
         Err(DriveError::StepBudgetExhausted { .. }) => panic!("chain step budget exhausted"),
     }
@@ -877,6 +953,9 @@ fn verify_graph_catches_handle_leak_on_fail_and_done_with_plant_control() {
     );
     // Planted-bug control: SkipLeakCheck misses the leaked handle on Fail.
     assert_eq!(verify_graph_with(&leak_fail, GraphPlant::SkipLeakCheck), Ok(()));
+    let mut lean = FixedString::<4096>::new();
+    assert!(emit_lean(&leak_fail, &mut lean).is_err());
+    assert_eq!(lean.text().unwrap(), "");
 
     // Leak on Done.
     const LEAK_ON_DONE_EDGES: [GraphEdge; 2] = [
@@ -1019,6 +1098,8 @@ fn verify_graph_catches_unbounded_cancel_cleanup_with_plant_control() {
         Err(GraphError::UnboundedCancelCleanup { start: INIT, steps: 17, max_steps: 16 })
     );
     assert_eq!(verify_graph_with(&cyclic_cleanup, GraphPlant::SkipCancelBoundCheck), Ok(()));
+    let max_grace = MachineGraph { grace_max_steps: u32::MAX, ..cyclic_cleanup };
+    assert!(matches!(verify_graph(&max_grace), Err(GraphError::UnboundedCancelCleanup { .. })));
 }
 
 #[test]
@@ -1246,7 +1327,8 @@ fn consume_join_drive(
             let _ = actual.split();
             panic!("join request mismatch")
         }
-        Err(DriveError::Handler(_)) => panic!("join script error"),
+        Err(DriveError::Handler(ScriptError::CapacityExceeded { .. }
+            | ScriptError::UnconsumedSteps { .. })) => panic!("join script error"),
         Err(DriveError::Stopped(_)) => panic!("join stopped"),
         Err(DriveError::StepBudgetExhausted { .. }) => panic!("join step budget exhausted"),
     }
@@ -1387,27 +1469,35 @@ fn buffer_ring_lease_acquire_return_and_planted_controls() {
         assert_eq!(ring.verify_drained(), Err(LeaseError::LeakedLeases { outstanding: 1 }));
 
         // Double-return is caught by `release`, and missed by `SkipDoubleReturnCheck` control.
-        let dup1 = LeasedBuf::new_for_ring(group, id0, 128, brand);
+        let ring_id = ring.ring_id();
+        let dup1 = LeasedBuf::new_for_ring(ring_id, group, id0, 128, brand);
         assert_eq!(
             ring.release(ReturnBuf::new(dup1)),
             Err(LeaseError::AlreadyReturned { buf_id: id0 })
         );
-        let dup2 = LeasedBuf::new_for_ring(group, id0, 128, brand);
+        let dup2 = LeasedBuf::new_for_ring(ring_id, group, id0, 128, brand);
         assert_eq!(
             ring.release_with(ReturnBuf::new(dup2), LeasePlant::SkipDoubleReturnCheck),
             Ok(())
         );
 
-        // Out-of-range buffer id and mismatched ring group are refused with `InvalidBufId`.
-        let oob = LeasedBuf::new_for_ring(group, RingBufId(2), 64, brand);
+        // Out-of-range buffer id, mismatched ring group, and foreign ring id are refused.
+        let oob = LeasedBuf::new_for_ring(ring_id, group, RingBufId(2), 64, brand);
         assert_eq!(
             ring.release(ReturnBuf::new(oob)),
             Err(LeaseError::InvalidBufId { buf_id: RingBufId(2) })
         );
-        let wrong_group = LeasedBuf::new_for_ring(RingGroupId(9), id0, 64, brand);
+        let wrong_group = LeasedBuf::new_for_ring(ring_id, RingGroupId(9), id0, 64, brand);
         assert_eq!(
             ring.release(ReturnBuf::new(wrong_group)),
             Err(LeaseError::InvalidBufId { buf_id: id0 })
+        );
+        let mut peer_ring = BufferRing::new(group, 2, brand).expect("peer ring");
+        let peer_lease = peer_ring.acquire_for_rx(32).expect("peer lease");
+        let peer_id = peer_lease.buf_id();
+        assert_eq!(
+            ring.release(ReturnBuf::new(peer_lease)),
+            Err(LeaseError::InvalidBufId { buf_id: peer_id })
         );
 
         // Re-acquire the freed slot and return it via `ReturnBuf` as a `Machine` request.
@@ -1426,6 +1516,17 @@ fn buffer_ring_lease_acquire_return_and_planted_controls() {
         // Return the last live lease and verify the ring is completely drained.
         assert_eq!(ring.release(b1.into_return()), Ok(()));
         assert_eq!(ring.outstanding(), 0);
+        assert_eq!(ring.verify_drained(), Ok(()));
+
+        // A rejected request still owns its lease even before submission.
+        let pending = ring.acquire_for_rx(96).unwrap();
+        let rejected = drive(
+            &mut ring,
+            &mut (),
+            ReturnLeaseMachine::Start(pending),
+            DriveOpts { max_steps: 0 },
+        );
+        assert_eq!(rejected, Err(DriveError::StepBudgetExhausted { max_steps: 0 }));
         assert_eq!(ring.verify_drained(), Ok(()));
     });
 }
@@ -1549,6 +1650,15 @@ fn record_handler_replays_live_machine_as_zero_io_script() {
     let cancel_text = cancel_src.text().expect("cancel script source fits in 2048 bytes");
     assert!(cancel_text.contains("script.expect_stop("), "missing expect_stop:\n{cancel_text}");
     assert!(cancel_text.contains("Stopped::cancelled("), "missing Stopped::cancelled:\n{cancel_text}");
+
+    let mut live = LiveTransportHandler { step: 0, cancel_at_step: None };
+    let mut custom = RecordHandler::<_, TransportReq, TransportAns, 65>::with_capacity(&mut live);
+    for _ in 0..65 {
+        custom.perform(TransportReq::Close { conn }, |_| ()).unwrap();
+    }
+    let mut source = FixedString::<8192>::new();
+    custom.emit_script_source(&mut source).unwrap();
+    assert!(source.text().unwrap().starts_with("let mut script = Script::<_, _, 65>::with_capacity();"));
 }
 
 #[test]
@@ -1691,6 +1801,7 @@ fn compiled_do_workflow_drives_through_script_handler_and_cancellation() {
     assert_eq!(decode_do_status(DO_STATUS_ASK, 7), Some(DoStatus::Ask { point: 7 }));
     assert_eq!(decode_do_status(DO_STATUS_ASK, u64::from(u32::MAX) + 1), None);
     assert_eq!(decode_do_status(DO_STATUS_DONE, 0), Some(DoStatus::Done));
+    assert_eq!(decode_do_status(DO_STATUS_DONE, u64::MAX), None);
     assert_eq!(decode_do_status(2, 0), None);
 
     let conn = ConnToken { slot: 9, generation: NonZeroU32::new(3).unwrap() };
@@ -1770,6 +1881,51 @@ fn compiled_do_workflow_drives_through_script_handler_and_cancellation() {
 // ---------------------------------------------------------------------------
 // 9. Myhill-Nerode Hopcroft minimizer & Büchi fair-liveness verifier + planted-bug controls
 // ---------------------------------------------------------------------------
+
+#[test]
+fn minimization_preserves_handles_and_rejects_forged_quotients() {
+    use crate::{MAX_GRAPH_STATES, NoPlant, minimize_graph_unverified_with, verify_minimality};
+
+    const ENTRY: StateId = StateId(0);
+    const LIVE: StateId = StateId(1);
+    const EMPTY: StateId = StateId(2);
+    const STATES: [StateNode; 3] = [
+        StateNode { id: ENTRY, name: "Entry", loop_state: false, initial_handles: 0 },
+        StateNode { id: LIVE, name: "Live", loop_state: false, initial_handles: 0 },
+        StateNode { id: EMPTY, name: "Empty", loop_state: false, initial_handles: 0 },
+    ];
+    const EDGES: [GraphEdge; 4] = [
+        GraphEdge { from: ENTRY, kind: EdgeKind::Ask { to: LIVE }, handle_op: HandleOp::Open(HandleSlot(0)), label: "open" },
+        GraphEdge { from: ENTRY, kind: EdgeKind::Ask { to: EMPTY }, handle_op: HandleOp::None, label: "skip" },
+        GraphEdge { from: LIVE, kind: EdgeKind::Abandon, handle_op: HandleOp::None, label: "stop" },
+        GraphEdge { from: EMPTY, kind: EdgeKind::Abandon, handle_op: HandleOp::None, label: "stop" },
+    ];
+    let graph = MachineGraph {
+        name: "DistinctObligations",
+        entry: ENTRY,
+        grace_max_steps: 1,
+        states: &STATES,
+        edges: &EDGES,
+    };
+    assert_eq!(verify_graph(&graph), Ok(()));
+    let mut candidate = minimize_graph_unverified_with(&graph, NoPlant).unwrap();
+    assert!(!candidate.map.are_equivalent(LIVE, EMPTY));
+    assert_eq!(verify_graph(&candidate.graph.as_machine_graph()), Ok(()));
+    assert!(verify_minimality(&graph, &candidate).is_ok());
+
+    let mut oversized = [STATES[0]; MAX_GRAPH_STATES + 1];
+    for (i, state) in oversized.iter_mut().enumerate() {
+        state.id = StateId(u16::try_from(i).unwrap());
+    }
+    let too_many = MachineGraph { states: &oversized, ..graph };
+    assert!(verify_minimality(&too_many, &candidate).is_err());
+    candidate.graph.grace_max_steps = 2;
+    assert!(verify_minimality(&graph, &candidate).is_err());
+    candidate.graph.grace_max_steps = graph.grace_max_steps;
+    let extra = GraphEdge { from: StateId(u16::MAX), ..EDGES[2] };
+    assert!(candidate.graph.edges.push(extra).is_ok());
+    assert!(verify_minimality(&graph, &candidate).is_err());
+}
 
 #[test]
 fn myhill_nerode_collapses_bisimilar_states_prunes_unreachable_and_preserves_verify_graph() {
@@ -2072,6 +2228,19 @@ fn buchi_proves_fair_retry_progress_and_catches_unfair_starvation_with_plant_con
     const WEAK_FAIR: [FairnessRule; 1] = [FairnessRule::WeakState { state: WAITING }];
     let weak_spec = LivenessSpec::with_fairness(&REQ, &ACC, &WEAK_FAIR);
     assert!(verify_buchi_liveness(&graph, &weak_spec).is_ok());
+    let mut repeated = lasso;
+    assert!(repeated.cycle.push(WAITING).is_ok());
+    assert!(!repeated.verify(&graph, &weak_spec));
+
+    // A disabled cancel edge cannot force progress on a normal execution.
+    let mut cancel_edges = EDGES;
+    cancel_edges[2].kind = EdgeKind::CancelCleanup { to: INIT };
+    let cancel_graph = MachineGraph { edges: &cancel_edges, ..graph };
+    let err = verify_buchi_liveness(&cancel_graph, &fair_spec).unwrap_err();
+    let BuchiError::LivenessViolation(witness) = err else {
+        panic!("expected starvation on disabled cancel edge, got {err:?}");
+    };
+    assert!(witness.verify(&cancel_graph, &fair_spec));
 }
 
 #[test]
@@ -2165,6 +2334,34 @@ fn buchi_catches_livelock_cycle_even_under_fairness_and_composes_with_myhill_ner
 }
 
 #[test]
+fn buchi_reports_oversized_fair_cycle_without_truncating_it() {
+    use crate::{BuchiError, FairnessRule, LivenessSpec, MAX_GRAPH_STATES, verify_buchi_liveness};
+
+    const ENTRY: StateId = StateId(0);
+    let mut states = [StateNode { id: ENTRY, name: "Ring", loop_state: false, initial_handles: 0 }; MAX_GRAPH_STATES];
+    let mut edges = [GraphEdge {
+        from: ENTRY, kind: EdgeKind::Ask { to: ENTRY }, handle_op: HandleOp::None, label: "advance",
+    }; MAX_GRAPH_STATES + 1];
+    for (i, state) in states.iter_mut().enumerate() {
+        state.id = StateId(u16::try_from(i).unwrap());
+        edges[i].from = state.id;
+        let to = StateId(u16::try_from((i + 1) % MAX_GRAPH_STATES).unwrap());
+        edges[i].kind = EdgeKind::Ask { to };
+    }
+    edges[MAX_GRAPH_STATES].label = "wait";
+    let graph = MachineGraph {
+        name: "FairRing", entry: ENTRY, grace_max_steps: 1, states: &states, edges: &edges,
+    };
+    // Every fair period needs one full ring traversal and at least one extra self-loop.
+    let rules = [
+        FairnessRule::StrongEdge { from: ENTRY, label: "wait" },
+        FairnessRule::StrongEdge { from: ENTRY, label: "advance" },
+    ];
+    let spec = LivenessSpec::with_fairness(&[ENTRY], &[], &rules);
+    assert_eq!(verify_buchi_liveness(&graph, &spec), Err(BuchiError::WitnessLimit));
+}
+
+#[test]
 fn buchi_handles_fair_edge_staying_inside_livelock_scc() {
     use crate::{BuchiError, FairnessRule, LivenessSpec, verify_buchi_liveness};
 
@@ -2208,6 +2405,22 @@ fn buchi_handles_fair_edge_staying_inside_livelock_scc() {
     };
     assert!(lasso.cycle.as_slice().contains(&DETOUR));
     assert!(lasso.verify(&graph, &spec));
+
+    // The first forced detour introduces another fairness obligation earlier in rule order.
+    let mut nested_edges = EDGES;
+    nested_edges[1].kind = EdgeKind::Ask { to: SPIN_A };
+    nested_edges[2].kind = EdgeKind::Ask { to: DETOUR };
+    let extra = GraphEdge { from: DETOUR, kind: EdgeKind::Ask { to: SPIN_B }, handle_op: HandleOp::None, label: "nested" };
+    let edges = [nested_edges[0], nested_edges[1], nested_edges[2], nested_edges[3], nested_edges[4], extra];
+    let nested = MachineGraph { edges: &edges, ..graph };
+    let rules = [FairnessRule::StrongEdge { from: DETOUR, label: "nested" }, FAIR[0]];
+    let spec = LivenessSpec::with_fairness(&REQS, &ACCS, &rules);
+    let err = verify_buchi_liveness(&nested, &spec).unwrap_err();
+    let BuchiError::LivenessViolation(witness) = err else {
+        panic!("expected fair nested detour, got {err:?}");
+    };
+    assert!(witness.cycle.as_slice().contains(&SPIN_B));
+    assert!(witness.verify(&nested, &spec));
 }
 
 // ---------------------------------------------------------------------------
@@ -2420,6 +2633,12 @@ fn terminal_state_absorbing_enforced_in_graph_myhill_nerode_and_buchi() {
     };
 
     assert_eq!(verify_graph_with_terminals(&valid_graph, &TERMINALS), Ok(()));
+    let terminal = [StateNode { initial_handles: 1, ..VALID_STATES[0] }];
+    let terminal_entry = MachineGraph { states: &terminal, edges: &[], ..valid_graph };
+    assert_eq!(
+        verify_graph_with_terminals(&terminal_entry, &[INIT]),
+        Err(GraphError::HandleLeakedOnTerminal { state: INIT, live_mask: 1 })
+    );
     let minimized = minimize_graph_with_terminals(&valid_graph, &TERMINALS)
         .expect("valid terminal machine must minimize cleanly");
     // Equivalent absorbing terminal states CLOSED_A and CLOSED_B collapse into one class,
@@ -2488,6 +2707,13 @@ fn terminal_state_absorbing_enforced_in_graph_myhill_nerode_and_buchi() {
     );
     assert_eq!(
         verify_buchi_liveness_with_terminals(&dead_graph, &LivenessSpec::new(&[INIT], &[]), &[CLOSED_A]),
+        Err(BuchiError::DeadNonTerminalState(DEAD))
+    );
+    let mut marked = DEAD_STATES;
+    marked[1].loop_state = true;
+    let marked_dead = MachineGraph { states: &marked, ..dead_graph };
+    assert_eq!(
+        verify_buchi_liveness_with_terminals(&marked_dead, &LivenessSpec::new(&[INIT], &[DEAD]), &[CLOSED_A]),
         Err(BuchiError::DeadNonTerminalState(DEAD))
     );
 

@@ -147,7 +147,8 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         extra_blaze_crate: None,
         bstd_feature: BstdFeature::Core,
         summary: "Inline-first vectors with explicit allocator live in `bstd::vec::InlineVec`.",
-        path_rewrites: &[("smallvec::SmallVec", "bstd::vec::InlineVec")],
+        // SmallVec<[T; N]> needs its type arguments rebuilt, not just a rename.
+        path_rewrites: &[],
     },
     CrateMapping {
         package: "arrayvec",
@@ -257,7 +258,8 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         extra_blaze_crate: None,
         bstd_feature: BstdFeature::Core,
         summary: "Bounded channels live in `bstd::sync::Chan`.",
-        path_rewrites: &[("crossbeam_channel::bounded", "bstd::sync::Chan::new")],
+        // A named Chan is not a (Sender, Receiver) pair.
+        path_rewrites: &[],
     },
     CrateMapping {
         package: "serde_json",
@@ -267,13 +269,9 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         extra_blaze_crate: Some("blaze-json"),
         bstd_feature: BstdFeature::Core,
         summary: "Strict RFC 8259 zero-dep JSON reader/writer over `blaze_data::Value` (`blaze-json`).",
-        path_rewrites: &[
-            ("serde_json::Value", "blaze_data::Value"),
-            ("serde_json::from_str", "blaze_json::read_in"),
-            ("serde_json::from_slice", "blaze_json::from_slice_in"),
-            ("serde_json::to_string_pretty", "blaze_json::to_string_pretty"),
-            ("serde_json::to_string", "blaze_json::to_string_in"),
-        ],
+        // Typed JSON calls require a second allocator generic and FromValue/ToValue.
+        // Renaming alone breaks even from_slice::<T>(bytes).
+        path_rewrites: &[],
     },
     CrateMapping {
         package: "serde",
@@ -306,11 +304,8 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         extra_blaze_crate: Some("blaze-toml"),
         bstd_feature: BstdFeature::Core,
         summary: "Strict zero-dep TOML 1.0 parser and lossless editor (`blaze-toml`).",
-        path_rewrites: &[
-            ("toml::Table", "blaze_toml::Document"),
-            ("toml::Value", "blaze_data::Value"),
-            ("toml::from_str", "blaze_toml::Document::parse_in"),
-        ],
+        // Document::parse_in requires explicit limits and allocation.
+        path_rewrites: &[],
     },
     CrateMapping {
         package: "toml_edit",
@@ -370,7 +365,8 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         extra_blaze_crate: None,
         bstd_feature: BstdFeature::Core,
         summary: "Replace stringly `anyhow::Error` with typed error enums implementing `core::error::Error` (0 deps).",
-        path_rewrites: &[("anyhow::Result", "core::result::Result")],
+        // The default error type on anyhow::Result has no core equivalent.
+        path_rewrites: &[],
     },
     CrateMapping {
         package: "thiserror",
@@ -898,16 +894,6 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         path_rewrites: &[],
     },
     CrateMapping {
-        package: "cc",
-        rust_ident: "cc",
-        disposition: DepDisposition::KeepExternal,
-        target: "keep external (build-dep for C FFI like flecs)",
-        extra_blaze_crate: None,
-        bstd_feature: BstdFeature::Core,
-        summary: "Build-script C compiler driver for native C libraries (e.g. flecs); keep on FFI sys crates.",
-        path_rewrites: &[],
-    },
-    CrateMapping {
         package: "libz-ng-sys",
         rust_ident: "libz_ng_sys",
         disposition: DepDisposition::KeepExternal,
@@ -938,16 +924,6 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         path_rewrites: &[],
     },
     CrateMapping {
-        package: "bindgen",
-        rust_ident: "bindgen",
-        disposition: DepDisposition::KeepExternal,
-        target: "keep external (build-dep for C FFI bindings)",
-        extra_blaze_crate: None,
-        bstd_feature: BstdFeature::Core,
-        summary: "C header binding generator for native FFI crates.",
-        path_rewrites: &[],
-    },
-    CrateMapping {
         package: "trybuild",
         rust_ident: "trybuild",
         disposition: DepDisposition::DirectBstd,
@@ -970,20 +946,15 @@ pub const STD_TO_CORE_MODULES: &[&str] = &[
     "arch",
     "array",
     "ascii",
-    "borrow",
     "cell",
     "char",
     "clone",
     "cmp",
     "convert",
     "default",
-    "error",
     "f32",
     "f64",
-    "ffi",
-    "fmt",
     "future",
-    "hash",
     "hint",
     "i8",
     "i16",
@@ -1003,9 +974,7 @@ pub const STD_TO_CORE_MODULES: &[&str] = &[
     "range",
     "result",
     "simd",
-    "slice",
     "str",
-    "task",
     "u8",
     "u16",
     "u32",
@@ -1016,13 +985,36 @@ pub const STD_TO_CORE_MODULES: &[&str] = &[
 
 /// Return true if `std::<module>` is pure `core::<module>`.
 pub fn is_std_core_module(module: &str) -> bool {
-    // `std::ffi::OsStr` / `OsString` are std-only, handled separately at leaf level;
-    // `std::ffi::CStr` / `c_void` / `c_char` are in `core::ffi`.
     STD_TO_CORE_MODULES.contains(&module)
 }
 
 pub(crate) fn is_std_core_leaf(module: &str, rest: &str) -> bool {
-    is_std_core_module(module) && !rest.contains("OsStr") && !rest.contains("CString")
+    // Mixed modules also export std/alloc items. Keep module imports and
+    // globs intact since their downstream uses are unknown.
+    let item = rest.split("::").nth(1);
+    match module {
+        "borrow" => matches!(item, Some("Borrow" | "BorrowMut")),
+        "error" => matches!(item, Some("Error" | "Request" | "request_ref" | "request_value")),
+        "slice" => matches!(item, Some(
+            "from_ref" | "from_mut" | "from_raw_parts" | "from_raw_parts_mut" | "Iter" | "IterMut"
+            | "Chunks" | "ChunksMut" | "ChunksExact" | "ChunksExactMut" | "Windows" | "Split"
+            | "SplitMut" | "SplitN" | "SplitNMut" | "SliceIndex" | "TryFromSliceError"
+        )),
+        "hash" => matches!(item, Some("Hash" | "Hasher" | "BuildHasher" | "BuildHasherDefault")),
+        "ffi" => matches!(item, Some(
+            "CStr" | "FromBytesWithNulError" | "FromBytesUntilNulError" | "VaList" | "VaListImpl"
+            | "c_char" | "c_schar" | "c_uchar" | "c_short" | "c_ushort" | "c_int" | "c_uint"
+            | "c_long" | "c_ulong" | "c_longlong" | "c_ulonglong" | "c_float" | "c_double" | "c_void"
+        )),
+        "fmt" => matches!(item, Some(
+            "Arguments" | "Binary" | "Debug" | "DebugList" | "DebugMap" | "DebugSet"
+            | "DebugStruct" | "DebugTuple" | "Display" | "Error" | "Formatter" | "LowerExp"
+            | "LowerHex" | "Octal" | "Pointer" | "Result" | "UpperExp" | "UpperHex" | "Write"
+            | "Alignment" | "write"
+        )),
+        "task" => matches!(item, Some("Context" | "Poll" | "RawWaker" | "RawWakerVTable" | "Waker" | "ready")),
+        _ => is_std_core_module(module),
+    }
 }
 
 /// Classification of an IO / ambient effect operation detected in Rust source code.
@@ -1184,7 +1176,8 @@ impl EffectKind {
 /// to its `EffectKind`, if it performs ambient IO or system authority.
 pub fn classify_call_effect(path: &str) -> Option<EffectKind> {
     let p = path.trim();
-    let tail = p.strip_prefix("std::").unwrap_or(p);
+    // ::fs is an external crate, unlike the common local alias fs.
+    let tail = p.strip_prefix("::std::").or_else(|| p.strip_prefix("std::")).unwrap_or(p);
     match tail {
         "fs::read_to_string" => Some(EffectKind::ReadFileString),
         "fs::read" | "fs::File::open" | "File::open" => Some(EffectKind::ReadFileBytes),

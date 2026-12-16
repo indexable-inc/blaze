@@ -7,13 +7,13 @@
 //!   [`ParticipantId`].
 //! - **Round 2 ([`part2`])**: Consumes [`Round1SecretPackage`] by value (preventing multi-roster
 //!   polynomial extraction), verifies every peer's Schnorr PoK, binds the canonical Round 1
-//!   transcript digest into [`Round2SecretPackage`], and evaluates confidential [`Round2Package`]s
+//!   transcript digest and validated public keys into [`Round2SecretPackage`], and evaluates confidential [`Round2Package`]s
 //!   addressed to each peer.
 //! - **Round 3 ([`part3`])**: Consumes [`Round2SecretPackage`] by value, verifies the Round 1
 //!   transcript matches Round 2, verifies every incoming share `s_{j->i}` against the sender's
 //!   Feldman VSS commitments (`[s_{j->i}]G == sum_{k=0}^{t-1} [i^k] C_{j,k}`), sums its final
-//!   secret share `s_i = sum_j f_j(i) mod L`, and derives the identical group public key
-//!   `PK = sum_j C_{j,0}` and [`PublicKeyPackage`].
+//!   secret share `s_i = sum_j f_j(i) mod L`, and checks it against the [`PublicKeyPackage`]
+//!   computed in Round 2.
 //!
 //! # Transport Security Requirements
 //! This module is pure `#![blaze::sans_io]`. Callers MUST deliver:
@@ -207,30 +207,16 @@ impl Round2Packages {
     /// Borrows the outbound package addressed to `recipient`.
     #[must_use]
     pub fn for_recipient(&self, recipient: ParticipantId) -> Option<&Round2Package> {
-        for slot in &self.entries[..self.len] {
-            if let Some(pkg) = slot
-                && pkg.recipient == recipient
-            {
-                return Some(pkg);
-            }
-        }
-        None
+        self.entries[..self.len].iter().flatten().find(|pkg| pkg.recipient == recipient)
     }
 
     /// Moves out the outbound package addressed to `recipient` without cloning secret shares,
     /// maintaining a dense `0..self.len()` prefix.
     #[must_use]
     pub fn take_for_recipient(&mut self, recipient: ParticipantId) -> Option<Round2Package> {
-        let mut found = None;
-        for (idx, slot) in self.entries[..self.len].iter().enumerate() {
-            if let Some(pkg) = slot
-                && pkg.recipient == recipient
-            {
-                found = Some(idx);
-                break;
-            }
-        }
-        let idx = found?;
+        let idx = self.entries[..self.len]
+            .iter()
+            .position(|slot| matches!(slot, Some(pkg) if pkg.recipient == recipient))?;
         let taken = self.entries[idx].take();
         let last = self.len - 1;
         if idx != last {
@@ -250,7 +236,7 @@ pub struct Round2SecretPackage {
     min_signers: u16,
     max_signers: u16,
     own_share: SigningShare,
-    own_commitment: VerifiableSecretSharingCommitment,
+    public_keys: PublicKeyPackage,
     round1_digest: [u8; 64],
 }
 
@@ -263,13 +249,13 @@ impl Round2SecretPackage {
 
     fn consume(
         self,
-    ) -> (ParticipantId, u16, u16, SigningShare, VerifiableSecretSharingCommitment, [u8; 64]) {
+    ) -> (ParticipantId, u16, u16, SigningShare, PublicKeyPackage, [u8; 64]) {
         (
             self.identifier,
             self.min_signers,
             self.max_signers,
             self.own_share,
-            self.own_commitment,
+            self.public_keys,
             self.round1_digest,
         )
     }
@@ -349,8 +335,8 @@ pub fn part1(
 
 /// DKG Round 2: consumes [`Round1SecretPackage`] by value (preventing multi-roster polynomial
 /// extraction), verifies all `max_signers - 1` peer Round 1 packages (commitment counts and
-/// Schnorr proofs-of-knowledge), binds the Round 1 transcript digest, and evaluates confidential
-/// polynomial shares for each peer.
+/// Schnorr proofs-of-knowledge), binds the Round 1 transcript digest, rejects cancellation of
+/// combined polynomial coefficients or verifying shares, and evaluates confidential shares.
 pub fn part2(
     secret_package: Round1SecretPackage,
     round1_packages: &[Round1Package],
@@ -360,6 +346,37 @@ pub fn part2(
     let round1_digest = compute_round1_transcript_digest(round1_packages);
 
     let t = usize::from(min_signers);
+    // Validate the aggregate before releasing any evaluations. Nonzero individual
+    // coefficients can cancel, leaving fewer than t unknown coefficients.
+    let mut combined = [Point::IDENTITY; MAX_PARTICIPANTS];
+    for (k, dst) in combined[..t].iter_mut().enumerate() {
+        let mut acc = own_commitment.as_slice()[k].to_point();
+        for peer in round1_packages {
+            acc = acc.add(&peer.commitment.as_slice()[k].to_point());
+        }
+        if acc.is_identity() {
+            return Err(FrostError::IdentityElement);
+        }
+        *dst = acc;
+    }
+
+    let group_public_key = GroupElement::from_prime_order_point(&combined[0])?;
+    let mut entries = [VerifyingShareEntry {
+        identifier: self_id,
+        verifying_share: VerifyingShare::from_element(group_public_key),
+    }; MAX_PARTICIPANTS];
+    let roster = core::iter::once(self_id).chain(round1_packages.iter().map(|peer| peer.sender));
+    for (entry, id) in entries.iter_mut().zip(roster) {
+        let point = eval_points_horner(&combined[..t], id);
+        let element = GroupElement::from_prime_order_point(&point)?;
+        *entry = VerifyingShareEntry {
+            identifier: id,
+            verifying_share: VerifyingShare::from_element(element),
+        };
+    }
+    let public_keys =
+        PublicKeyPackage::new(group_public_key, &entries[..usize::from(max_signers)], min_signers)?;
+
     let mut own_scalar = eval_polynomial(&secret_poly.0[..t], self_id);
     let own_share = match SigningShare::from_scalar(own_scalar) {
         Ok(s) => {
@@ -393,7 +410,7 @@ pub fn part2(
         min_signers,
         max_signers,
         own_share,
-        own_commitment,
+        public_keys,
         round1_digest,
     };
 
@@ -402,13 +419,13 @@ pub fn part2(
 
 /// DKG Round 3: consumes [`Round2SecretPackage`] by value, verifies the Round 1 transcript matches
 /// Round 2, verifies every peer's Feldman VSS share, aggregates the participant's long-lived
-/// [`KeyPackage`], and derives the group [`PublicKeyPackage`].
+/// [`KeyPackage`], and returns the matching group [`PublicKeyPackage`].
 pub fn part3(
     round2_secret: Round2SecretPackage,
     round1_packages: &[Round1Package],
     round2_packages: &[Round2Package],
 ) -> Result<(KeyPackage, PublicKeyPackage), FrostError> {
-    let (self_id, min_signers, max_signers, own_share, own_commitment, expected_r1_digest) =
+    let (self_id, min_signers, max_signers, own_share, public_keys, expected_r1_digest) =
         round2_secret.consume();
     validate_round1_packages(self_id, min_signers, max_signers, round1_packages)?;
 
@@ -463,50 +480,14 @@ pub fn part3(
         }
     };
 
-    // Combine Feldman VSS polynomial commitments C_k = C_{i,k} + sum_{j != i} C_{j,k}.
-    let t = usize::from(min_signers);
-    let mut combined_commitments = [Point::IDENTITY; MAX_PARTICIPANTS];
-    for (k, dst) in combined_commitments[..t].iter_mut().enumerate() {
-        let mut acc = own_commitment.as_slice()[k].to_point();
-        for r1 in round1_packages {
-            acc = acc.add(&r1.commitment.as_slice()[k].to_point());
-        }
-        *dst = acc;
-    }
-
-    let group_public_key = GroupElement::from_prime_order_point(&combined_commitments[0])?;
+    let group_public_key = public_keys.group_public_key();
     let key_package =
         KeyPackage::new(self_id, signing_share, group_public_key, min_signers, max_signers)?;
 
-    // Derive every participant's verifying share Y_m = sum_{k=0}^{t-1} [m^k] C_k.
-    let n = usize::from(max_signers);
-    let mut entries = [VerifyingShareEntry {
-        identifier: self_id,
-        verifying_share: key_package.verifying_share(),
-    }; MAX_PARTICIPANTS];
-
-    // Cross-check our own verifying share against the combined polynomial commitment.
-    let own_expected = eval_points_horner(&combined_commitments[..t], self_id);
-    if !own_expected.equals(&key_package.verifying_share().as_element().to_point()) {
+    if public_keys.verifying_share(self_id) != Some(key_package.verifying_share()) {
         return Err(FrostError::InvalidVssShare { sender: self_id, recipient: self_id });
     }
-    entries[0] = VerifyingShareEntry {
-        identifier: self_id,
-        verifying_share: key_package.verifying_share(),
-    };
-
-    for (idx, r1) in round1_packages.iter().enumerate() {
-        let y_point = eval_points_horner(&combined_commitments[..t], r1.sender);
-        let y_elem = GroupElement::from_prime_order_point(&y_point)?;
-        entries[idx + 1] = VerifyingShareEntry {
-            identifier: r1.sender,
-            verifying_share: VerifyingShare::from_element(y_elem),
-        };
-    }
-
-    let public_key_package = PublicKeyPackage::new(group_public_key, &entries[..n], min_signers)?;
-
-    Ok((key_package, public_key_package))
+    Ok((key_package, public_keys))
 }
 
 /// Computes an order-independent canonical SHA-512 digest of the peer Round 1 packages.

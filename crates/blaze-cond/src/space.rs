@@ -353,7 +353,7 @@ impl Space<'_> {
     pub fn name(&self, var: Var) -> &str {
         let r = &self.vars[usize::from(var.index())].name;
         // The pool holds only what `&str`s put there, cut at their ends.
-        core::str::from_utf8(&self.pool[idx(r.start)..idx(r.end)]).unwrap_or("?")
+        core::str::from_utf8(&self.pool[idx(r.start)..idx(r.end)]).expect("variable spans contain whole UTF-8 strings")
     }
 
     pub fn kind(&self, var: Var) -> VarKind {
@@ -379,9 +379,10 @@ impl Space<'_> {
     /// The variable of a cfg atom (`unix`, `target_os = "linux"`, `test`), if the space holds
     /// it. `feature = "x"` is a feature of `package`.
     pub fn atom(&self, package: &str, atom: Atom<'_>) -> Option<Var> {
-        match (atom.name, atom.value) {
-            ("feature", Some(feature)) => self.find(NameParts::feature(package, feature)),
-            _ => self.find(NameParts::atom(atom)),
+        if let ("feature", Some(feature)) = (atom.name, atom.value) {
+            self.feature(package, feature)
+        } else {
+            self.find(NameParts::atom(atom))
         }
     }
 
@@ -417,28 +418,45 @@ impl Space<'_> {
             }
             targets = bdd.or(arena, targets, cube)?;
         }
-        let mut valid = targets;
-        for &(a, b) in self.implications.iter() {
+        // Construct suffixes first, sharing their nodes. Joining the target
+        // diagram for each implication would rebuild its entire prefix.
+        let mut valid = Cond::TRUE;
+        for &(a, b) in self.implications.iter().rev() {
             let a = bdd.var(arena, Var::new(a))?;
             let b = bdd.var(arena, Var::new(b))?;
             let imp = bdd.or(arena, a.not(), b)?;
             valid = bdd.and(arena, valid, imp)?;
         }
-        Ok(valid)
+        bdd.and(arena, targets, valid)
     }
 
     /// The target a full witness names: the one whose set atoms are exactly the witness's set
     /// target atoms (an atom not in the witness is unset).
     pub fn target_of(&self, witness: &[(Var, bool)]) -> Option<&str> {
-        let set = |v: u16| witness.iter().any(|(w, on)| w.index() == v && *on);
+        if self.targets.is_empty() {
+            return None;
+        }
+        // One bit per possible u16 variable. Target rows are deduplicated
+        // when built, so equal cardinality and inclusion suffice.
+        let mut set = [0u64; 1024];
+        let mut count = 0;
+        for &(var, on) in witness {
+            let i = usize::from(var.index());
+            if on && self.vars.get(i)?.kind == VarKind::TargetAtom {
+                let bit = 1u64 << (i % 64);
+                if set[i / 64] & bit == 0 {
+                    set[i / 64] |= bit;
+                    count += 1;
+                }
+            }
+        }
         self.targets.iter().find_map(|(name, atoms)| {
             let atoms = &self.cubes[idx(atoms.start)..idx(atoms.end)];
-            let all_set = atoms.iter().all(|&v| set(v));
-            let only = witness
-                .iter()
-                .filter(|(v, on)| *on && self.kind(*v) == VarKind::TargetAtom)
-                .all(|(v, _)| atoms.binary_search(&v.index()).is_ok());
-            (all_set && only).then(|| core::str::from_utf8(&self.pool[idx(name.start)..idx(name.end)]).unwrap_or("?"))
+            let matches = atoms.len() == count && atoms.iter().all(|&v| {
+                set[usize::from(v / 64)] & (1u64 << (v % 64)) != 0
+            });
+            matches.then(|| core::str::from_utf8(&self.pool[idx(name.start)..idx(name.end)])
+                .expect("target spans contain whole UTF-8 strings"))
         })
     }
 
@@ -447,20 +465,18 @@ impl Space<'_> {
     pub fn describe(&self, witness: &[(Var, bool)], out: &mut impl fmt::Write) -> fmt::Result {
         let mut first = true;
         for &(v, on) in witness {
-            let kind = self.kind(v);
-            if kind == VarKind::TargetAtom {
-                continue;
-            }
+            let (label, prefix) = match self.vars.get(usize::from(v.index())).ok_or(fmt::Error)?.kind {
+                VarKind::Feature => ("feature ", "feature:"),
+                VarKind::Switch => ("", "cfg:"),
+                VarKind::TargetAtom => continue,
+            };
             if !first {
                 out.write_str(", ")?;
             }
             first = false;
-            let name = self.name(v);
+            let name = self.name(v).strip_prefix(prefix).ok_or(fmt::Error)?;
             let state = if on { "on" } else { "off" };
-            match kind {
-                VarKind::Feature => write!(out, "feature `{}` {state}", name.trim_start_matches("feature:"))?,
-                _ => write!(out, "`{}` {state}", name.trim_start_matches("cfg:"))?,
-            }
+            write!(out, "{label}`{name}` {state}")?;
         }
         if let Some(target) = self.target_of(witness) {
             if !first {

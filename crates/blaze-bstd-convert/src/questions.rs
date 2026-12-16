@@ -18,7 +18,7 @@ use alloc::{
 
 use blaze_data::{Map, Value};
 use blaze_json::{KeyOrder, Limits, Style, WriteOptions, read_in, to_string_in};
-use blaze_own::{Alloc, String as OwnString, Vec as OwnVec};
+use blaze_own::{Alloc, String as OwnString};
 
 use crate::{
     analyze::WorkspaceAnalysis,
@@ -112,6 +112,20 @@ impl Decisions {
         self.answers.get(id).map(String::as_str)
     }
 
+    /// Policies requiring authority or ownership changes cannot be replaced
+    /// by deterministic hashing or a named lock without the caller's consent.
+    pub fn validate_conversion(&self) -> Result<(), crate::ConvertError> {
+        for (field, supported) in [("map:hasher", "fixed_state"), ("sync:locks", "named_bstd_lock")] {
+            if self.get(field).is_some_and(|choice| choice != supported) {
+                return Err(crate::ConvertError::InvalidDecisionsField {
+                    field: field.to_owned(),
+                    expected: supported,
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// Look up the effective strategy for a third-party dependency package.
     pub fn dep_choice(&self, package: &str) -> DepChoice {
         let key = format!("dep:{package}");
@@ -119,10 +133,11 @@ impl Decisions {
             Some("replace_bstd") => DepChoice::ReplaceBstd,
             Some("wrap_sans_io_trait") => DepChoice::WrapSansIoTrait,
             Some("keep_external") => DepChoice::KeepExternal,
-            _ => match lookup_crate(package).map(|m| m.disposition) {
+            Some(_) => DepChoice::KeepExternal,
+            None => match lookup_crate(package).map(|m| m.disposition) {
                 Some(DepDisposition::DirectBstd) => DepChoice::ReplaceBstd,
                 Some(DepDisposition::KeepExternal) => DepChoice::KeepExternal,
-                Some(DepDisposition::NeedsDecision) => DepChoice::ReplaceBstd,
+                Some(DepDisposition::NeedsDecision) => DepChoice::KeepExternal,
                 Some(DepDisposition::Unknown) | None => DepChoice::KeepExternal,
             },
         }
@@ -132,7 +147,8 @@ impl Decisions {
         match self.get("io:state_machine_mode") {
             Some("lift_all_candidates") => SmLiftMode::LiftAllCandidates,
             Some("thread_capabilities_only") => SmLiftMode::ThreadCapabilitiesOnly,
-            _ => SmLiftMode::LiftAllCandidates,
+            None => SmLiftMode::LiftAllCandidates,
+            Some(_) => SmLiftMode::ThreadCapabilitiesOnly,
         }
     }
 
@@ -141,16 +157,17 @@ impl Decisions {
             Some("explicit_alloc_handle") => AllocStrategy::ExplicitAllocHandle,
             Some("cx_frame_scratch") => AllocStrategy::CxFrameScratch,
             Some("keep_alloc_for_now") => AllocStrategy::KeepAllocForNow,
-            _ => AllocStrategy::ExplicitAllocHandle,
+            None => AllocStrategy::ExplicitAllocHandle,
+            Some(_) => AllocStrategy::KeepAllocForNow,
         }
     }
 
     pub fn parameterize_struct_fields(&self) -> bool {
-        self.get("alloc:struct_fields") != Some("keep_struct_fields")
+        matches!(self.get("alloc:struct_fields"), None | Some("parameterize_struct_fields"))
     }
 
     pub fn emit_newtypes_module(&self) -> bool {
-        self.get("newtype:promote_primitives") != Some("report_only")
+        matches!(self.get("newtype:promote_primitives"), None | Some("emit_newtypes_module"))
     }
 
     pub fn comptime_proc_macro_choice(&self, crate_name: &str) -> ComptimeChoice {
@@ -159,7 +176,8 @@ impl Decisions {
             Some("comptime_reflection") => ComptimeChoice::ComptimeReflection,
             Some("declarative_macro") => ComptimeChoice::DeclarativeMacro,
             Some("keep_wasm_proc_macro") => ComptimeChoice::KeepWasmProcMacro,
-            _ => ComptimeChoice::ComptimeReflection,
+            None => ComptimeChoice::ComptimeReflection,
+            Some(_) => ComptimeChoice::KeepWasmProcMacro,
         }
     }
 
@@ -168,7 +186,8 @@ impl Decisions {
         match self.get(&key) {
             Some("blaze_c_import") => CInteropChoice::BlazeCImport,
             Some("keep_build_script") => CInteropChoice::KeepBuildScript,
-            _ => CInteropChoice::BlazeCImport,
+            None => CInteropChoice::BlazeCImport,
+            Some(_) => CInteropChoice::KeepBuildScript,
         }
     }
 
@@ -216,10 +235,19 @@ impl Decisions {
                 expected: "a JSON object",
             });
         };
+        if let Some(version) = root.get("version") {
+            if version.as_u64() != Some(1) {
+                return Err(crate::ConvertError::InvalidDecisionsField {
+                    field: "version".to_owned(),
+                    expected: "the integer 1",
+                });
+            }
+        }
         let bstd_path = match root.get("bstd_path") {
             Some(Value::Text(s)) => Some(s.as_str().to_owned()),
             Some(Value::Null) | None => None,
-            _ => {
+            Some(Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Bytes(_)
+                | Value::List(_) | Value::Map(_)) => {
                 return Err(crate::ConvertError::InvalidDecisionsField {
                     field: "bstd_path".to_owned(),
                     expected: "a string or null",
@@ -227,17 +255,20 @@ impl Decisions {
             }
         };
         let mut answers = BTreeMap::new();
-        if let Some(Value::Map(map)) = root.get("answers") {
-            for (k, v) in map.iter() {
-                if let Value::Text(s) = v {
-                    answers.insert(k.to_owned(), s.as_str().to_owned());
-                } else {
-                    return Err(crate::ConvertError::InvalidDecisionsField {
-                        field: format!("answers.{k}"),
-                        expected: "a string",
-                    });
-                }
-            }
+        let Some(Value::Map(map)) = root.get("answers") else {
+            return Err(crate::ConvertError::InvalidDecisionsField {
+                field: "answers".to_owned(),
+                expected: "an object of decision keys and answers",
+            });
+        };
+        for (k, v) in map.iter() {
+            let Value::Text(s) = v else {
+                return Err(crate::ConvertError::InvalidDecisionsField {
+                    field: format!("answers.{k}"),
+                    expected: "a string",
+                });
+            };
+            answers.insert(k.to_owned(), s.as_str().to_owned());
         }
         Ok(Self { answers, bstd_path })
     }
@@ -436,13 +467,13 @@ pub fn build_questions(analysis: &WorkspaceAnalysis) -> Vec<Question> {
                 QuestionOption {
                     key: "comptime_reflection".to_owned(),
                     label: "Rewrite with `const fn` + `core::mem::type_info` / `bstd::comptime` reflection (Recommended)".to_owned(),
-                    impact: "Eliminates `syn`, `quote`, `proc-macro2`, and Wasm proc-macro execution completely; emits a `comptime` reflection module.".to_owned(),
+                    impact: "Generate a reflection scaffold. Port the macro logic before removing proc-macro dependencies.".to_owned(),
                     recommended: true,
                 },
                 QuestionOption {
                     key: "declarative_macro".to_owned(),
-                    label: "Rewrite as zero-dep `macro_rules!` + `const` assertions".to_owned(),
-                    impact: "Zero proc-macro deps and works on stable Rust too, at the cost of macro_rules! syntax.".to_owned(),
+                    label: "Plan a manual rewrite using `macro_rules!` and `const` assertions".to_owned(),
+                    impact: "Skip the reflection scaffold. The converter does not generate declarative macros.".to_owned(),
                     recommended: false,
                 },
                 QuestionOption {
@@ -477,7 +508,7 @@ pub fn build_questions(analysis: &WorkspaceAnalysis) -> Vec<Question> {
             id: format!("c_interop:{}", krate.name),
             category: QuestionCategory::CInterop,
             prompt: format!(
-                "Crate `{}` uses {lang} build/FFI tooling ({}). Replace `build.rs` + bindgen/cc/cxx with `{macro_name}` + `[package.metadata.blaze.c]`?",
+                "Crate `{}` uses {lang} build/FFI tooling ({}). Generate a migration scaffold for `{macro_name}` and `[package.metadata.blaze.c]`?",
                 krate.name,
                 tools_list.join(", ")
             ),
@@ -485,11 +516,8 @@ pub fn build_questions(analysis: &WorkspaceAnalysis) -> Vec<Question> {
             options: vec![
                 QuestionOption {
                     key: "blaze_c_import".to_owned(),
-                    label: format!("Replace with `{macro_name}` + `[package.metadata.blaze.c]` (Recommended)"),
-                    impact: format!(
-                        "Eliminates `build.rs`, host `libclang`, and `{}`; caches header declarations as records keyed by headers read and compiles {lang} files lazily per unit via blaze's pinned clang.",
-                        tools_list.join("`/`")
-                    ),
+                    label: format!("Generate a `{macro_name}` scaffold (Recommended)"),
+                    impact: "Leaves `build.rs` and build dependencies intact for manual migration.".to_owned(),
                     recommended: true,
                 },
                 QuestionOption {
@@ -562,7 +590,7 @@ pub fn build_questions(analysis: &WorkspaceAnalysis) -> Vec<Question> {
                 QuestionOption {
                     key: "sip_key".to_owned(),
                     label: "`bstd::hash::SipKey` (DoS-resistant, injected from `Io::sip_key`)".to_owned(),
-                    impact: "Safe for untrusted network keys; requires threading `SipKey`.".to_owned(),
+                    impact: "Requires manual SipKey threading. Automatic conversion will refuse this policy.".to_owned(),
                     recommended: false,
                 },
             ],
@@ -588,7 +616,7 @@ pub fn build_questions(analysis: &WorkspaceAnalysis) -> Vec<Question> {
                 QuestionOption {
                     key: "bounded_chan_actor".to_owned(),
                     label: "Convert shared-state locks into single-owner state + `bstd::sync::Chan`".to_owned(),
-                    impact: "Eliminates lock contention entirely; larger structural refactor.".to_owned(),
+                    impact: "Requires a manual ownership refactor. Automatic conversion will refuse this policy.".to_owned(),
                     recommended: false,
                 },
             ],
@@ -627,13 +655,13 @@ pub fn build_questions(analysis: &WorkspaceAnalysis) -> Vec<Question> {
                 QuestionOption {
                     key: "replace_bstd".to_owned(),
                     label: format!("Replace with `{target_desc}` (drives external deps toward 0)"),
-                    impact: format!("Removes `{pkg}` from {} Cargo.toml(s) and rewrites imports/call sites.", users.len()),
+                    impact: format!("Attempt supported path rewrites for `{pkg}`. Unresolved uses require manual migration."),
                     recommended: recommend_replace,
                 },
                 QuestionOption {
                     key: "wrap_sans_io_trait".to_owned(),
-                    label: format!("Isolate `{pkg}` behind a sans-IO capability trait"),
-                    impact: "Keeps core logic 0-dep and simulatable while confining the external dep to a thin driver crate.".to_owned(),
+                    label: format!("Plan to isolate `{pkg}` behind a sans-IO capability trait"),
+                    impact: "Keep the dependency for manual extraction into a driver.".to_owned(),
                     recommended: false,
                 },
                 QuestionOption {
@@ -645,9 +673,6 @@ pub fn build_questions(analysis: &WorkspaceAnalysis) -> Vec<Question> {
             ],
         });
     }
-
-    // Suppress unused helper warning if OwnVec is only used in JSON helpers.
-    let _ = OwnVec::<u8, Alloc<'_>>::new_in;
 
     questions
 }

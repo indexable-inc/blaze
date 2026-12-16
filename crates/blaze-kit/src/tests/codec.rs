@@ -82,6 +82,10 @@ fn leb128_is_the_spec_and_refuses_overlong_values() {
     assert_eq!(read_uleb128(&over, &mut 0, 0), Err(CodecError::Overlong { at: 0 }));
     let long = [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00];
     assert_eq!(read_uleb128(&long, &mut 0, 0), Err(CodecError::Overlong { at: 0 }));
+    let mut at = 1;
+    assert_eq!(read_uleb128(&[7, 0x80, 0], &mut at, 1), Err(CodecError::Overlong { at: 1 }));
+    assert_eq!(at, 1);
+    assert_eq!(delta_decode(&[7, 0x81, 0], &mut [0; 2]), Err(CodecError::Overlong { at: 1 }));
 }
 
 id! {

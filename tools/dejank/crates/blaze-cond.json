@@ -1,0 +1,33 @@
+{
+  "crate": "blaze-cond",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3914,
+  "fixed": [
+    {
+      "pr": 3914,
+      "lane": "H52",
+      "severity": "P1",
+      "summary": "Fix out-of-domain BDD variable imports, portable length arithmetic, quadratic cube/witness cliffs, ISOP recursion bounds, and raw-string cfg round-tripping",
+      "mechanism": "Validated variable domains at BDD node creation (bdd.rs, portable.rs), added checked portable output sizing and early canonical-root validation (portable.rs), eliminated quadratic cube/literal/implication and witness-matching cliffs via suffix-first level-ordered folding and bounded bitmaps (bdd.rs, cfg.rs, space.rs), rejected contradictory ISOP branches with checked counters (isop.rs), and added raw-string parsing and round-trip-safe cfg printing (cfg.rs, isop.rs).",
+      "files": [
+        "crates/blaze-cond/src/bdd.rs",
+        "crates/blaze-cond/src/cfg.rs",
+        "crates/blaze-cond/src/isop.rs",
+        "crates/blaze-cond/src/portable.rs",
+        "crates/blaze-cond/src/space.rs",
+        "crates/blaze-cond/src/tests/mod.rs",
+        "crates/blaze-cond/src/tests/space.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Clean cfg/BDD condition algebra crate consumed by blaze-manifest and blaze-unit-graph."
+  },
+  "conclusions": [
+    "All 10 source files audited with zero remaining P0/P1 defects; finite VarKind matching is explicit and portable encoding is preserved (#3914)."
+  ]
+}

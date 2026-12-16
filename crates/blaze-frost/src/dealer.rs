@@ -43,14 +43,7 @@ impl DealerKeygenOutput {
     /// Looks up the key package belonging to `id`.
     #[must_use]
     pub fn for_participant(&self, id: ParticipantId) -> Option<&KeyPackage> {
-        for slot in &self.key_packages[..self.len] {
-            if let Some(pkg) = slot
-                && pkg.identifier() == id
-            {
-                return Some(pkg);
-            }
-        }
-        None
+        self.get(usize::from(id.get() - 1))
     }
 
     /// Public verification package shared with all participants and the coordinator.

@@ -36,7 +36,7 @@ pub struct MachineIdError<'m> {
 
 impl fmt::Display for MachineIdError<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "`{}` is not of the form of {} (D192: what comes from the machine is keyed by its identity)", self.text, self.what)
+        write!(f, "`{}` is not of the form of {} (D192: what comes from the machine is keyed by its identity)", self.text.escape_debug(), self.what)
     }
 }
 

@@ -1,0 +1,56 @@
+{
+  "crate": "blaze-kit",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3914,
+  "fixed": [
+    {
+      "pr": 3914,
+      "lane": "H52",
+      "severity": "P0",
+      "summary": "Eliminate OOB reads via custom safe Id impls and dangling chunk pointers on allocator panics",
+      "mechanism": "Stored validated table positions directly in branded indices (table.rs) and published replacement chunks before releasing old storage so allocator panics never leave dangling pointers (chunked.rs).",
+      "files": [
+        "crates/blaze-kit/src/chunked.rs",
+        "crates/blaze-kit/src/table.rs"
+      ]
+    },
+    {
+      "pr": 3914,
+      "lane": "H52",
+      "severity": "P1",
+      "summary": "Fix panic-path leaks, affine width truncation, noncanonical LEB128, interval overflow/quadratic union, foreign union-find snapshots, timer wheel wraparound/FIFO, and dict/sparse integrity",
+      "mechanism": "Added panic-safe drop guards on partial clone/move paths (chunked.rs, inline_vec.rs), fixed mixed-width affine arithmetic truncation (newtype.rs), rejected noncanonical LEB128 encodings (codec.rs), fixed interval endpoint overflow and quadratic union (id.rs, interval.rs), tagged union-find snapshots with unique atomic ownership and checked depth/parent mutations (union_find.rs), fixed timer generation wraparound, FIFO ordering, and cleanup (wheel.rs), hardened dict/sparse/table invariants (dict.rs, sparse.rs, table.rs), and removed #[allow(...)] in lib.rs.",
+      "files": [
+        "crates/blaze-kit/src/chunked.rs",
+        "crates/blaze-kit/src/codec.rs",
+        "crates/blaze-kit/src/dict.rs",
+        "crates/blaze-kit/src/id.rs",
+        "crates/blaze-kit/src/inline_vec.rs",
+        "crates/blaze-kit/src/interval.rs",
+        "crates/blaze-kit/src/lib.rs",
+        "crates/blaze-kit/src/newtype.rs",
+        "crates/blaze-kit/src/sparse.rs",
+        "crates/blaze-kit/src/table.rs",
+        "crates/blaze-kit/src/union_find.rs",
+        "crates/blaze-kit/src/wheel.rs",
+        "crates/blaze-kit/src/tests/codec.rs",
+        "crates/blaze-kit/src/tests/heaps.rs",
+        "crates/blaze-kit/src/tests/inline_vec.rs",
+        "crates/blaze-kit/src/tests/sets.rs",
+        "crates/blaze-kit/src/tests/table.rs",
+        "crates/blaze-kit/src/tests/union_find.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Live #![no_std] data-structure kit consumed by blaze-std, blaze-sort, blaze-parquet, and blaze-columns."
+  },
+  "conclusions": [
+    "All 23 source files audited and cleared of P0/P1 defects; #![no_std] preserved and prohibited let-chains, + use<...>, lint allowances, and finite-enum wildcards removed (#3914).",
+    "UnionFind snapshot ownership uses a private relaxed atomic counter; timer handles remain wheel-local."
+  ]
+}

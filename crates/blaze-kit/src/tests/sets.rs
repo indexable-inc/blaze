@@ -158,6 +158,20 @@ fn interval_set_matches_a_btree_set() {
 }
 
 #[test]
+fn interval_singletons_require_a_representable_exclusive_end() {
+    let alloc = counted();
+    let mut typed = IntervalSet::new_in(&alloc);
+    assert!(typed.try_insert(pt(u32::MAX - 1)).is_err());
+    assert!(typed.is_empty());
+    let mut raw = IntervalSet::new_in(&alloc);
+    assert!(raw.insert(u32::MAX - 1));
+    assert_eq!(raw.ranges().next(), Some((u32::MAX - 1)..u32::MAX));
+    assert!(raw.try_insert(u32::MAX).is_err());
+    assert_eq!(raw.try_remove(u32::MAX), Ok(false));
+    assert_eq!(raw.count(), 1);
+}
+
+#[test]
 fn the_oracle_catches_touching_ranges_left_apart() {
     blaze_sim::control(Config::cases(400), Plant::Clean, Plant::IntervalMissesAdjacent, "touch", |tape, p| {
         planted(p, tape, interval_case)

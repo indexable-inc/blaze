@@ -149,7 +149,7 @@ pub fn os_error_name(e: &std::io::Error) -> &'static str {
         Some(1 | 13) => "PermissionError",
         Some(20) => "NotADirectoryError",
         Some(21) => "IsADirectoryError",
-        _ => "OSError",
+        None | Some(_) => "OSError",
     }
 }
 
@@ -247,7 +247,7 @@ pub fn text(data: &[u8]) -> String {
 }
 
 /// How a command ended: run out, or killed at its deadline with what it had printed so far.
-enum Ended {
+pub(crate) enum Ended {
     Exited { status: i32, stdout: Vec<u8>, stderr: Vec<u8>, seconds: f64 },
     TimedOut { stdout: Vec<u8> },
 }
@@ -266,7 +266,7 @@ enum Chunk {
 
 /// Why [`run_to_end`] has no ending to give.
 #[derive(Debug)]
-enum Unran {
+pub(crate) enum Unran {
     /// The program could not be started.
     Start(std::io::Error),
     /// It started and `what` failed after: its output would be cut short, or it may still run.
@@ -283,9 +283,12 @@ impl Unran {
 /// Kills a child this run gives up on and reaps it; a kill or a reap that fails is said (the
 /// program may be left running), never dropped.
 fn kill_and_reap(child: &mut std::process::Child, why: &str) -> Result<(), Unran> {
-    child.kill().map_err(Unran::after(format!("killing it {why}")))?;
+    let group = crate::child::kill_group(child.id());
+    if group.is_err() {
+        child.kill().map_err(Unran::after(format!("killing it {why}")))?;
+    }
     child.wait().map_err(Unran::after(format!("reaping it after killing it {why}")))?;
-    Ok(())
+    group.map_err(|message| Unran::After { what: format!("killing its group {why}"), error: std::io::Error::other(message) })
 }
 
 /// Runs `argv` in `cwd` under exactly `env`, no standard input, both outputs read to their end
@@ -296,14 +299,22 @@ fn run_to_end(argv: &[String], cwd: &Path, env: &Env, timeout: f64) -> Result<En
     let Some((program, args)) = argv.split_first() else {
         return Err(Unran::Start(std::io::Error::new(std::io::ErrorKind::InvalidInput, "no program to run")));
     };
-    let began = Instant::now();
-    #[allow(clippy::disallowed_methods, reason = "as `crate::run`: a script starts a program here; `cwd` is always given")]
+    let limit = Duration::try_from_secs_f64(timeout)
+        .map_err(|e| Unran::Start(std::io::Error::new(std::io::ErrorKind::InvalidInput, e)))?;
+    if env.keys().any(|key| key.is_empty() || key.contains('=')) {
+        return Err(Unran::Start(std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid environment name")));
+    }
     let mut command = Command::new(program);
+    command.args(args).current_dir(cwd).env_clear().envs(env);
+    capture(command, limit)
+}
+
+/// Keep the leader unreaped while a descendant could still be holding a pipe.
+pub(crate) fn capture(mut command: Command, limit: Duration) -> Result<Ended, Unran> {
+    use std::os::unix::process::CommandExt;
+    let began = Instant::now();
     let mut child = command
-        .args(args)
-        .current_dir(cwd)
-        .env_clear()
-        .envs(env)
+        .process_group(0)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -311,8 +322,8 @@ fn run_to_end(argv: &[String], cwd: &Path, env: &Env, timeout: f64) -> Result<En
         .map_err(Unran::Start)?;
     // Each pipe is read on a thread of its own and handed over in chunks, so the deadline is
     // kept while a program (or a child it left holding the pipe) writes or is silent.
-    #[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "blaze-script depends on no crate of crates/ (crossbeam is blaze's)")]
-    let (tx, rx) = std::sync::mpsc::channel::<(usize, Chunk)>();
+    const QUEUED_CHUNKS: usize = 8;
+    let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, Chunk)>(QUEUED_CHUNKS);
     let pipes: [Option<Box<dyn Read + Send>>; 2] = [
         child.stdout.take().map(|it| Box::new(it) as Box<dyn Read + Send>),
         child.stderr.take().map(|it| Box::new(it) as Box<dyn Read + Send>),
@@ -345,27 +356,22 @@ fn run_to_end(argv: &[String], cwd: &Path, env: &Env, timeout: f64) -> Result<En
         }
     }
     drop(tx);
-    let deadline = began + Duration::from_secs_f64(timeout.max(0.0));
     let mut out: [Vec<u8>; 2] = [Vec::new(), Vec::new()];
     let mut open = [true, true];
-    let mut status = None;
-    // Bounded: it ends at the deadline at the latest.
     loop {
-        if status.is_none() {
-            status = child.try_wait().map_err(Unran::after("waiting for it"))?;
+        if !open[0] && !open[1] {
+            if let Some(done) = child.try_wait().map_err(Unran::after("waiting for it"))? {
+                let seconds = began.elapsed().as_secs_f64();
+                let [stdout, stderr] = out;
+                return Ok(Ended::Exited { status: crate::exit_code(done), stdout, stderr, seconds });
+            }
         }
-        if let Some(done) = status
-            && !open[0]
-            && !open[1]
-        {
-            let seconds = began.elapsed().as_secs_f64();
-            let [stdout, stderr] = out;
-            return Ok(Ended::Exited { status: crate::exit_code(done), stdout, stderr, seconds });
-        }
-        let now = Instant::now();
-        if now >= deadline {
+        let remaining = limit.saturating_sub(began.elapsed());
+        if remaining.is_zero() {
             kill_and_reap(&mut child, "at its deadline")?;
-            while let Ok((k, chunk)) = rx.try_recv() {
+            // Preserve queued diagnostics and read failures without chasing a
+            // detached writer that keeps refilling the channel.
+            for (k, chunk) in rx.try_iter().take(QUEUED_CHUNKS) {
                 match chunk {
                     Chunk::Bytes(bytes) => out[k].extend_from_slice(&bytes),
                     Chunk::End => {}
@@ -375,7 +381,7 @@ fn run_to_end(argv: &[String], cwd: &Path, env: &Env, timeout: f64) -> Result<En
             let [stdout, _] = out;
             return Ok(Ended::TimedOut { stdout });
         }
-        let wait = (deadline - now).min(Duration::from_millis(5));
+        let wait = remaining.min(Duration::from_millis(5));
         match rx.recv_timeout(wait) {
             Ok((k, Chunk::Bytes(bytes))) => out[k].extend_from_slice(&bytes),
             Ok((k, Chunk::End)) => open[k] = false,
@@ -388,9 +394,7 @@ fn run_to_end(argv: &[String], cwd: &Path, env: &Env, timeout: f64) -> Result<En
                 // Every reader is gone. One that sent no `End` stopped before its pipe's end
                 // (it panicked): what it read is not all the program printed.
                 if let Some(k) = (0..2).find(|&k| open[k]) {
-                    if status.is_none() {
-                        kill_and_reap(&mut child, "after its pipe's reader stopped")?;
-                    }
+                    kill_and_reap(&mut child, "after its pipe's reader stopped")?;
                     return Err(Unran::After {
                         what: format!("reading its {}", PIPES[k]),
                         error: std::io::Error::other("the pipe's reader thread stopped before the pipe's end (it panicked)"),
@@ -436,6 +440,10 @@ pub fn argv<S: AsRef<str>>(words: &[S]) -> Vec<String> {
     words.iter().map(|it| it.as_ref().to_owned()).collect()
 }
 
+fn utf8_path(path: &Path) -> Result<&str, Fault> {
+    path.to_str().ok_or_else(|| Fault::Failed(format!("non-UTF-8 path: {path:?}")))
+}
+
 fn shown(path: &Path) -> String {
     path.display().to_string()
 }
@@ -478,22 +486,24 @@ pub fn store_of(home: &Path) -> PathBuf {
 
 /// `shutil.copytree(source, target, symlinks=True)`: a link copied as a link.
 fn copy_tree(source: &Path, target: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(target)?;
-    let mut entries: Vec<_> = std::fs::read_dir(source)?.collect::<Result<_, _>>()?;
-    entries.sort_by_key(std::fs::DirEntry::file_name);
-    for entry in entries {
-        let kind = entry.file_type()?;
-        let to = target.join(entry.file_name());
-        if kind.is_symlink() {
-            let link = std::fs::read_link(entry.path())?;
-            #[cfg(unix)]
-            std::os::unix::fs::symlink(&link, &to)?;
-            #[cfg(not(unix))]
-            return Err(std::io::Error::other(format!("no symbolic link {} here", link.display())));
-        } else if kind.is_dir() {
-            copy_tree(&entry.path(), &to)?;
-        } else {
-            std::fs::copy(entry.path(), &to)?;
+    let mut pending = vec![(source.to_owned(), target.to_owned())];
+    while let Some((from, into)) = pending.pop() {
+        std::fs::create_dir(&into)?;
+        let mut entries: Vec<_> = std::fs::read_dir(&from)?.collect::<Result<_, _>>()?;
+        entries.sort_by_key(std::fs::DirEntry::file_name);
+        for entry in entries {
+            let kind = entry.file_type()?;
+            let to = into.join(entry.file_name());
+            if kind.is_symlink() {
+                let link = std::fs::read_link(entry.path())?;
+                std::os::unix::fs::symlink(&link, &to)?;
+            } else if kind.is_dir() {
+                pending.push((entry.path(), to));
+            } else if kind.is_file() {
+                std::fs::copy(entry.path(), &to)?;
+            } else {
+                return Err(std::io::Error::other(format!("special file in store: {}", entry.path().display())));
+            }
         }
     }
     Ok(())
@@ -502,16 +512,31 @@ fn copy_tree(source: &Path, target: &Path) -> std::io::Result<()> {
 /// The store of `home` made a copy of the store directory `source`, or with None emptied, before
 /// the daemon of `home` starts. A `source` that is no directory is a `Failed` naming it.
 pub fn seed_store(source: Option<&Path>, home: &Path) -> Result<(), Fault> {
+    validate_home(home)?;
     let store = store_of(home);
-    remove_tree(&store)?;
-    let Some(source) = source else { return Ok(()) };
+    let Some(source) = source else { return remove_tree(&store) };
+    let source = std::fs::canonicalize(source).map_err(os_at(source))?;
     if !source.is_dir() {
-        return failed(format!("seeding the store of the home {}: no store directory {}", shown(home), shown(source)));
+        return failed(format!("seeding the store of the home {}: no store directory {}", shown(home), shown(&source)));
     }
-    if let Some(parent) = store.parent() {
-        make_dirs(parent, true).map_err(|e| Fault::os(&e, parent))?;
+    make_dirs(home, true).map_err(os_at(home))?;
+    let real_home = std::fs::canonicalize(home).map_err(os_at(home))?;
+    let destination = store_of(&real_home);
+    if source.starts_with(&destination) || destination.starts_with(&source) {
+        return failed(format!("store source {} overlaps {}", shown(&source), shown(&destination)));
     }
-    copy_tree(source, &store).map_err(|e| Fault::os(&e, source))
+    // Resolve an existing destination too, including filesystem case aliases.
+    match std::fs::canonicalize(&store) {
+        Ok(real) => {
+            if source.starts_with(&real) || real.starts_with(&source) {
+                return failed(format!("store source {} overlaps {}", shown(&source), shown(&real)));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(Fault::os(&e, &store)),
+    }
+    remove_tree(&store)?;
+    copy_tree(&source, &store).map_err(os_at(&source))
 }
 
 /// `path` removed with all it holds. One that is not there is removed already; any other
@@ -519,7 +544,7 @@ pub fn seed_store(source: Option<&Path>, home: &Path) -> Result<(), Fault> {
 fn remove_tree(path: &Path) -> Result<(), Fault> {
     match std::fs::remove_dir_all(path) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(Fault::os(&e, path)),
-        _ => Ok(()),
+        Ok(()) | Err(_) => Ok(()),
     }
 }
 
@@ -527,7 +552,7 @@ fn remove_tree(path: &Path) -> Result<(), Fault> {
 fn remove_file_if_there(path: &Path) -> std::io::Result<()> {
     match std::fs::remove_file(path) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-        _ => Ok(()),
+        Ok(()) | Err(_) => Ok(()),
     }
 }
 
@@ -536,10 +561,10 @@ fn make_dirs(path: &Path, exist_ok: bool) -> std::io::Result<()> {
     if path.is_dir() {
         return if exist_ok { Ok(()) } else { Err(std::io::Error::from_raw_os_error(17)) };
     }
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
     }
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
@@ -557,7 +582,7 @@ pub const CLONES: &str =
 static MADE: AtomicU32 = AtomicU32::new(0);
 
 /// A name no other process or call here has: `<prefix><pid>-<n>-<nanos>`.
-fn unique(prefix: &str) -> String {
+pub(crate) fn unique(prefix: &str) -> String {
     let n = MADE.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |it| it.subsec_nanos());
     format!("{prefix}{}-{n}-{nanos:x}", std::process::id())
@@ -595,7 +620,7 @@ fn clone_file(source: &Path, target: &Path) -> Result<(), String> {
     unsafe extern "C" {
         fn ioctl(fd: std::ffi::c_int, request: std::ffi::c_ulong, ...) -> std::ffi::c_int;
     }
-    let (src, dst) = match (std::fs::File::open(source), std::fs::File::create(target)) {
+    let (src, dst) = match (std::fs::File::open(source), std::fs::File::create_new(target)) {
         (Ok(src), Ok(dst)) => (src, dst),
         (Err(e), _) | (_, Err(e)) => return Err(format!("FICLONE: {}", strerror(e.raw_os_error().unwrap_or(0)))),
     };
@@ -615,19 +640,16 @@ fn clone_file(_: &Path, _: &Path) -> Result<(), String> {
 /// None when a file in `directory` (which is there) can be cloned beside itself, as blaze
 /// clones a store's file into a build directory; else why not, as the system says it.
 pub fn cannot_clone(directory: &Path) -> Result<Option<String>, std::io::Error> {
-    let source = directory.join(unique(".clone-probe-"));
-    let target = PathBuf::from(format!("{}.clone", source.display()));
-    let written = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&source)
+    // Own both names before touching either, even in a shared temporary directory.
+    let probe = directory.join(unique(".clone-probe-"));
+    make_dirs(&probe, false)?;
+    let source = probe.join("source");
+    let target = probe.join("target");
+    let written = std::fs::File::create_new(&source)
         .and_then(|mut f| std::io::Write::write_all(&mut f, &vec![0u8; 64 << 10]));
-    let said = written.map(|()| clone_file(&source, &target).err());
-    // The probe's files are removed or the error is said: one left behind keeps a work
-    // directory from being empty, so it is never removed at exit.
-    remove_file_if_there(&source)?;
-    remove_file_if_there(&target)?;
-    said
+    let result = written.map(|()| clone_file(&source, &target).err());
+    std::fs::remove_dir_all(&probe)?;
+    result
 }
 
 /// Where a work directory nobody named may go, best first: `/tmp`, then `blaze-harness` in the
@@ -641,9 +663,7 @@ pub fn cannot_clone(directory: &Path) -> Result<Option<String>, std::io::Error> 
               limit that macOS's long TMPDIR can pass"
 )]
 pub fn work_bases() -> Vec<PathBuf> {
-    #[allow(clippy::disallowed_methods, reason = "storelib's rule, read where it is used as the Python read it")]
-    let caches = std::env::var("XDG_CACHE_HOME")
-        .ok()
+    let caches = std::env::var_os("XDG_CACHE_HOME")
         .filter(|it| !it.is_empty())
         .map(PathBuf::from)
         .or_else(|| blaze_core::home::user().ok().map(|home| home.join(".cache")));
@@ -669,6 +689,9 @@ pub fn work_dir(given: &str, prefix: &str) -> Result<PathBuf, Fault> {
             )),
         };
     }
+    if Path::new(&format!("{prefix}x")).components().count() != 1 || prefix.contains('/') {
+        return failed("work prefix must be a single file name".to_owned());
+    }
     let mut refused: Vec<String> = Vec::new();
     for base in work_bases() {
         let why = match std::fs::create_dir_all(&base).and_then(|()| cannot_clone(&base)) {
@@ -678,7 +701,7 @@ pub fn work_dir(given: &str, prefix: &str) -> Result<PathBuf, Fault> {
         match why {
             None => {
                 let made = base.join(unique(prefix));
-                std::fs::create_dir(&made).map_err(|e| Fault::os(&e, &made))?;
+                make_dirs(&made, false).map_err(|e| Fault::os(&e, &made))?;
                 let path = std::fs::canonicalize(&made).map_err(|e| Fault::os(&e, &made))?;
                 crate::remove_at_exit_if_empty(&path);
                 return Ok(path);
@@ -692,22 +715,52 @@ pub fn work_dir(given: &str, prefix: &str) -> Result<PathBuf, Fault> {
     ))
 }
 
-/// Everything the daemon of `home` kept removed, and with `keep_store` all but its store. The
-/// daemon is stopped first by the caller.
+/// Never clear a root, the current directory, or a link's target by mistake.
+fn validate_home(home: &Path) -> Result<(), Fault> {
+    let (Some(parent), Some(leaf)) = (home.parent(), home.file_name()) else {
+        return failed(format!("expected a dedicated daemon home, got {}", shown(home)));
+    };
+    match std::fs::symlink_metadata(parent.join(leaf)) {
+        Ok(meta) if meta.is_dir() => {
+            let real = std::fs::canonicalize(home).map_err(os_at(home))?;
+            let cwd = std::fs::canonicalize(".").map_err(os_at(Path::new(".")))?;
+            if cwd.starts_with(&real) {
+                return failed(format!("daemon home {} contains the working directory", shown(home)));
+            }
+            Ok(())
+        }
+        Ok(_) => failed(format!("expected a daemon home directory at {}", shown(home))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(Fault::os(&e, home)),
+    }
+}
+
+/// The daemon is stopped first by the caller. Leave a retained store in place
+/// throughout cleanup, even on an error or interruption.
 pub fn empty_home(home: &Path, keep_store: bool) -> Result<(), Fault> {
-    let store = store_of(home);
-    if !keep_store || !store.is_dir() {
+    validate_home(home)?;
+    if !keep_store {
         return remove_tree(home);
     }
-    let name = home.file_name().map(|it| it.to_string_lossy().into_owned()).unwrap_or_default();
-    let aside = home.with_file_name(format!("{name}.store-kept"));
-    remove_tree(&aside)?;
-    std::fs::rename(&store, &aside).map_err(|e| Fault::os(&e, &store))?;
-    remove_tree(home)?;
-    if let Some(parent) = store.parent() {
-        make_dirs(parent, false).map_err(|e| Fault::os(&e, parent))?;
+    let store = store_of(home);
+    match std::fs::symlink_metadata(&store) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return failed(format!("expected a store directory at {}", shown(&store))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return remove_tree(home),
+        Err(e) => return Err(Fault::os(&e, &store)),
     }
-    std::fs::rename(&aside, &store).map_err(|e| Fault::os(&e, &aside))
+    let real_store = std::fs::canonicalize(&store).map_err(os_at(&store))?;
+    for entry in std::fs::read_dir(home).map_err(os_at(home))? {
+        let path = entry.map_err(os_at(home))?.path();
+        if std::fs::symlink_metadata(&path).map_err(os_at(&path))?.is_dir() {
+            if std::fs::canonicalize(&path).map_err(os_at(&path))? != real_store {
+                remove_tree(&path)?;
+            }
+        } else {
+            remove_file_if_there(&path).map_err(os_at(&path))?;
+        }
+    }
+    Ok(())
 }
 
 /// The front of the name of the default build directory of the workspace at `ws`, before its
@@ -731,18 +784,22 @@ fn is_build_id(text: &str) -> bool {
 pub fn default_build_dir(home: &Path, ws: &Path) -> Result<PathBuf, Fault> {
     let builds = layout(home).builds;
     let front = build_dir_name(ws);
-    let mut found: Vec<PathBuf> = match std::fs::read_dir(&builds) {
-        Ok(entries) => entries
-            .filter_map(Result::ok)
-            .map(|it| it.path())
-            .filter(|p| {
-                let name = p.file_name().map(|it| it.to_string_lossy().into_owned()).unwrap_or_default();
-                p.is_dir() && name.starts_with(&front) && is_build_id(&name[front.len()..])
-            })
-            .collect(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+    let mut found = Vec::new();
+    match std::fs::read_dir(&builds) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry.map_err(os_at(&builds))?;
+                let file = entry.file_name();
+                if let Some(id) = file.to_str().and_then(|name| name.strip_prefix(&front)) {
+                    if is_build_id(id) && entry.file_type().map_err(os_at(&entry.path()))?.is_dir() {
+                        found.push(entry.path());
+                    }
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(Fault::os(&e, &builds)),
-    };
+    }
     found.sort();
     if found.len() != 1 {
         let names: Vec<String> =
@@ -762,8 +819,12 @@ pub fn default_build_dir(home: &Path, ws: &Path) -> Result<PathBuf, Fault> {
 /// backtraces and cargo's new build-directory layout off.
 pub fn scrubbed() -> Env {
     let mut env: Env = std::env::vars_os()
-        .map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned()))
-        .filter(|(k, _)| !SCRUBBED.contains(&k.as_str()))
+        .filter(|(k, _)| !SCRUBBED.iter().any(|name| k == std::ffi::OsStr::new(name)))
+        .map(|(k, v)| {
+            let key = k.into_string().unwrap_or_else(|_| crate::fail("engine", "non-UTF-8 environment name"));
+            let value = v.into_string().unwrap_or_else(|_| crate::fail("engine", "non-UTF-8 environment value"));
+            (key, value)
+        })
         .collect();
     env.insert("RUSTUP_TOOLCHAIN".to_owned(), toolchain());
     env.insert("RUST_BACKTRACE".to_owned(), "0".to_owned());
@@ -775,7 +836,8 @@ pub fn scrubbed() -> Env {
 /// Plain cargo with the pinned nightly into `target`, to fetch and read sources with.
 pub fn reference_env(target: &Path, extra: &[(&str, &str)]) -> Env {
     let mut env = scrubbed();
-    env.insert("CARGO_TARGET_DIR".to_owned(), shown(target));
+    let target = target.to_str().unwrap_or_else(|| crate::fail("engine", "non-UTF-8 target directory"));
+    env.insert("CARGO_TARGET_DIR".to_owned(), target.to_owned());
     env.insert("CARGO_INCREMENTAL".to_owned(), "0".to_owned());
     for (k, v) in extra {
         env.insert((*k).to_owned(), (*v).to_owned());
@@ -807,21 +869,21 @@ pub fn first_difference(a: &Path, b: &Path) -> Result<String, Fault> {
     let (mut x, mut y) = (vec![0u8; size], vec![0u8; size]);
     let mut fa = std::fs::File::open(a).map_err(|e| Fault::os(&e, a))?;
     let mut fb = std::fs::File::open(b).map_err(|e| Fault::os(&e, b))?;
-    let mut at = 0usize;
+    let mut at = 0u128;
     loop {
         let nx = fill(&mut fa, &mut x).map_err(|e| Fault::os(&e, a))?;
         let ny = fill(&mut fb, &mut y).map_err(|e| Fault::os(&e, b))?;
         let n = nx.min(ny);
         if let Some(i) = (0..n).find(|&i| x[i] != y[i]) {
-            return Ok(format!("byte {:#x}: {:#04x} against {:#04x}", at + i, x[i], y[i]));
+            return Ok(format!("byte {:#x}: {:#04x} against {:#04x}", at + i as u128, x[i], y[i]));
         }
         if nx != ny {
-            return Ok(format!("one ends at byte {:#x}", at + n));
+            return Ok(format!("one ends at byte {:#x}", at + n as u128));
         }
         if nx == 0 {
             return Ok("the same".to_owned());
         }
-        at += nx;
+        at += nx as u128;
     }
 }
 
@@ -830,62 +892,94 @@ pub fn proof_beside(blaze: &str) -> PathBuf {
     Path::new(blaze).parent().unwrap_or(Path::new("")).join(format!("blaze-v2-proof{EXE}"))
 }
 
+// Resolve relative inputs before changing the child's working directory. In particular,
+// the executable must be the file we inspected, never a PATH lookup or a file in the tree.
+fn absolute_argument(path: &Path) -> Result<String, Fault> {
+    let absolute = std::path::absolute(path).map_err(os_at(path))?;
+    Ok(utf8_path(&absolute)?.to_owned())
+}
+
+fn proof_answer(step: &str, proof: &Path, cwd: &Path, given: &Value) -> Result<(i32, Value), Fault> {
+    let executable = absolute_argument(proof)?;
+    if !Path::new(&executable).is_file() {
+        return failed(format!("{step}: no `blaze-v2-proof` at {executable}"));
+    }
+    match run_to_end(&[executable, dumps(given)], cwd, &scrubbed(), 600.0) {
+        Err(Unran::Start(e)) => failed(format!("{step}: starting `blaze-v2-proof`: {e}")),
+        Err(Unran::After { what, error }) => failed(format!("{step}: {what}: {error}")),
+        Ok(Ended::TimedOut { .. }) => failed(format!("{step}: `blaze-v2-proof` timed out")),
+        Ok(Ended::Exited { status, stdout, .. }) => {
+            if status != 0 && status != 1 {
+                return failed(format!("{step}: `blaze-v2-proof` exited {status}"));
+            }
+            let answer = json::parse_bytes(&stdout)
+                .map_err(|e| Fault::Failed(format!("{step}: invalid proof JSON: {e}")))?;
+            Ok((status, answer))
+        }
+    }
+}
+
 /// The BLAKE3 hash of a source tree, from `blaze-v2-proof` at `proof`
 /// (`blaze_v2_proof::tree`); the directories named in `skip` at the top are left out.
 pub fn tree_digest(root: &Path, skip: &[String], proof: &Path) -> Result<String, Fault> {
-    if !proof.is_file() {
-        return failed(format!("tree digest of {}: no `blaze-v2-proof` at {}", shown(root), shown(proof)));
-    }
-    let given = crate::json!({"tree": shown(root), "skip": skip});
+    let tree = absolute_argument(root)?;
+    let given = crate::json!({"tree": tree, "skip": skip});
     let step = format!("tree digest of {}", shown(root));
-    let ran = run(&step, &[shown(proof), dumps(&given)], root, &scrubbed(), 600.0, false)?;
-    if ran.returncode != 0 {
-        return failed(format!("{step}: `blaze-v2-proof` exited {}:\n{}", ran.returncode, ran.said(3000)));
+    let (status, said) = proof_answer(&step, proof, root, &given)?;
+    if status != 0 {
+        return failed(format!("{step}: `blaze-v2-proof` exited {status}"));
     }
-    let said = json::parse(&ran.stdout);
-    match said.as_ref().ok().and_then(|it| it.get("digest")) {
-        Some(Value::Text(digest)) => Ok(digest.as_str().to_owned()),
-        _ => failed(format!("{step}: `blaze-v2-proof` printed no digest:\n{}", ran.said(3000))),
+    let Some(digest) = said.get("digest").and_then(Value::as_str) else {
+        return failed(format!("{step}: `blaze-v2-proof` printed no digest"));
+    };
+    if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return failed(format!("{step}: expected a 64-hex-digit BLAKE3 digest"));
     }
+    Ok(digest.to_ascii_lowercase())
 }
 
 /// [`first_difference`]'s answer, worded as it words it, found by `blaze-v2-proof` at `proof`
 /// (`blaze_v2_proof::bytes`), then the two bytes at that offset read.
 pub fn first_difference_by(proof: &Path, a: &Path, b: &Path) -> Result<String, Fault> {
     let step = format!("where {} and {} first differ", shown(a), shown(b));
-    if !proof.is_file() {
-        return failed(format!("{step}: no `blaze-v2-proof` at {}", shown(proof)));
+    let first = absolute_argument(a)?;
+    let second = absolute_argument(b)?;
+    let given = crate::json!({"first": first, "second": second});
+    let cwd = Path::new(&first).parent().ok_or_else(|| Fault::Failed(format!("{step}: missing parent directory")))?;
+    let (status, said) = proof_answer(&step, proof, cwd, &given)?;
+    let Some(difference) = said.get("differs_at") else {
+        return failed(format!("{step}: `blaze-v2-proof` printed no `differs_at`"));
+    };
+    if difference.is_null() && status == 0 {
+        return Ok("the same".to_owned());
     }
-    let given = crate::json!({"first": shown(a), "second": shown(b)});
-    let cwd = a.parent().unwrap_or(Path::new("."));
-    let ran = run(&step, &[shown(proof), dumps(&given)], cwd, &scrubbed(), 600.0, false)?;
-    if ran.returncode != 0 && ran.returncode != 1 {
-        return failed(format!("{step}: `blaze-v2-proof` exited {}:\n{}", ran.returncode, ran.said(3000)));
-    }
-    let said = json::parse(&ran.stdout);
-    let at = match said.as_ref().ok().and_then(|it| it.get("differs_at")) {
-        Some(Value::Null) => return Ok("the same".to_owned()),
-        Some(Value::Int(n)) if n.as_u64().is_some() => n.as_u64().unwrap_or(0),
-        _ => return failed(format!("{step}: `blaze-v2-proof` printed no `differs_at`:\n{}", ran.said(3000))),
+    let Some(at) = difference.as_u64() else {
+        return failed(format!("{step}: invalid `differs_at` for exit status {status}"));
     };
     let byte_at = |path: &Path| -> Result<Option<u8>, Fault> {
         use std::io::{Seek, SeekFrom};
         let mut f = std::fs::File::open(path).map_err(|e| Fault::os(&e, path))?;
+        if at > f.metadata().map_err(os_at(path))?.len() {
+            return failed(format!("{step}: offset {at:#x} is past the end of {}", shown(path)));
+        }
         f.seek(SeekFrom::Start(at)).map_err(|e| Fault::os(&e, path))?;
         let mut one = [0u8; 1];
         let n = f.read(&mut one).map_err(|e| Fault::os(&e, path))?;
         Ok((n == 1).then_some(one[0]))
     };
-    match (byte_at(a)?, byte_at(b)?) {
-        (Some(x), Some(y)) => Ok(format!("byte {at:#x}: {x:#04x} against {y:#04x}")),
-        _ => Ok(format!("one ends at byte {at:#x}")),
+    match (byte_at(Path::new(&first))?, byte_at(Path::new(&second))?) {
+        (Some(x), Some(y)) if x != y => Ok(format!("byte {at:#x}: {x:#04x} against {y:#04x}")),
+        (None, Some(_)) | (Some(_), None) => Ok(format!("one ends at byte {at:#x}")),
+        (Some(_), Some(_)) | (None, None) => failed(format!("{step}: files agree at reported offset {at:#x}")),
     }
 }
 
 /// What blaze says its toolchain is (`blaze toolchain --json`), for a result to name.
 pub fn toolchain_identity(blaze: &Path, env: &Env) -> Result<String, Fault> {
     let step = format!("`{} toolchain --json`", shown(blaze));
-    let words = vec![shown(blaze), "toolchain".to_owned(), "--json".to_owned()];
+    // A bare program name uses PATH. Anchor explicit paths before switching to the root.
+    let program = if utf8_path(blaze)?.contains('/') { absolute_argument(blaze)? } else { utf8_path(blaze)?.to_owned() };
+    let words = vec![program, "toolchain".to_owned(), "--json".to_owned()];
     Ok(pystr::strip(&run(&step, &words, &root(), env, 900.0, true)?.stdout).to_owned())
 }
 
@@ -945,29 +1039,15 @@ pub struct BlazeStatus {
 
 pub const STATUS_FORMAT: i64 = 1;
 
-/// storelib's `field_of(message, field, int|str, where)`.
-fn field_of(message: &Map, field: &str, kind: &str, where_: &str) -> Result<Value, Fault> {
-    let value = message.get(field).cloned().unwrap_or(Value::Null);
-    let fits = match kind {
-        "int" => json::is_int(&value),
-        _ => matches!(value, Value::Text(_)),
-    };
-    if !fits {
-        return failed(format!(
-            "{where_}'s `{field}` is {}, not {kind}: {}",
-            repr(&value),
-            repr(&Value::Map(message.clone()))
-        ));
-    }
-    Ok(value)
-}
-
+// Keep status payloads out of diagnostics. Settings can include private environment values.
 fn int_of(message: &Map, field: &str, where_: &str) -> Result<i64, Fault> {
-    Ok(field_of(message, field, "int", where_)?.as_i64().unwrap_or(i64::MAX))
+    message.get(field).and_then(Value::as_i64)
+        .ok_or_else(|| Fault::Failed(format!("{where_}'s `{field}` must be a signed 64-bit integer")))
 }
 
 fn str_of(message: &Map, field: &str, where_: &str) -> Result<String, Fault> {
-    Ok(field_of(message, field, "str", where_)?.as_str().unwrap_or("").to_owned())
+    message.get(field).and_then(Value::as_str).map(str::to_owned)
+        .ok_or_else(|| Fault::Failed(format!("{where_}'s `{field}` must be a string")))
 }
 
 fn only(where_: &str, value: &Map, names: &[&str]) -> Result<(), Fault> {
@@ -985,11 +1065,11 @@ pub fn blaze_status_of(text: &str) -> Result<BlazeStatus, Fault> {
     let parsed: Value = match json::parse(text) {
         Ok(it) => it,
         Err(e) => {
-            return failed(format!("{where_} is not JSON ({e}): {}", first_chars(&repr_str(text), 300)));
+            return failed(format!("{where_} is not JSON ({e})"));
         }
     };
     let Value::Map(value) = &parsed else {
-        return failed(format!("{where_} is not a JSON object: {}", repr_cut(&parsed, 200)));
+        return failed(format!("{where_} is not a JSON object"));
     };
     only(where_, value, &["format", "version", "api_schema", "home", "state", "socket", "daemon"])?;
     let form = int_of(value, "format", where_)?;
@@ -1000,7 +1080,7 @@ pub fn blaze_status_of(text: &str) -> Result<BlazeStatus, Fault> {
     if let Some(raw) = value.get("daemon").filter(|it| !it.is_null()) {
         let inner = format!("{where_}'s `daemon`");
         let Value::Map(it) = raw else {
-            return failed(format!("{inner} is not a JSON object: {}", repr_cut(raw, 200)));
+            return failed(format!("{inner} is not a JSON object"));
         };
         only(
             &inner,
@@ -1009,23 +1089,25 @@ pub fn blaze_status_of(text: &str) -> Result<BlazeStatus, Fault> {
         )?;
         let (Some(Value::List(requests_raw)), Some(Value::Map(settings_raw))) = (it.get("requests"), it.get("settings"))
         else {
-            return failed(format!("{inner}'s `requests` is no list or its `settings` no object: {}", repr_cut(raw, 300)));
+            return failed(format!("{inner}'s `requests` must be a list and `settings` an object"));
         };
-        let requests: Vec<i64> = requests_raw.iter().filter(|r| json::is_int(r)).map(|r| r.as_i64().unwrap_or(i64::MAX)).collect();
-        let mut settings: Vec<(String, Option<String>)> = settings_raw
-            .iter()
-            .filter_map(|(k, v)| match v {
-                Value::Null => Some((k.to_owned(), None)),
-                Value::Text(s) => Some((k.to_owned(), Some(s.as_str().to_owned()))),
-                _ => None,
-            })
-            .collect();
-        settings.sort();
-        if requests.len() != requests_raw.len() || settings.len() != settings_raw.len() {
-            return failed(format!(
-                "{inner} has a request that is no number or a setting that is no string: {}",
-                repr_cut(raw, 300)
-            ));
+        let mut requests = Vec::with_capacity(requests_raw.len());
+        for (index, request) in requests_raw.iter().enumerate() {
+            let Some(number) = request.as_i64() else {
+                return failed(format!("{inner}'s `requests[{index}]` must be a signed 64-bit integer"));
+            };
+            requests.push(number);
+        }
+        let mut settings = Vec::with_capacity(settings_raw.len());
+        for (key, setting) in settings_raw.sorted() {
+            let value = match setting {
+                Value::Null => None,
+                Value::Text(s) => Some(s.as_str().to_owned()),
+                Value::Int(_) | Value::Float(_) | Value::Bool(_) | Value::List(_) | Value::Map(_) | Value::Bytes(_) => {
+                    return failed(format!("{inner}'s settings must contain only strings or null"));
+                }
+            };
+            settings.push((key.to_owned(), value));
         }
         let history = match it.get("history") {
             None | Some(Value::Null) => None,
@@ -1056,7 +1138,7 @@ pub fn blaze_status_of(text: &str) -> Result<BlazeStatus, Fault> {
 }
 
 /// `blaze status --json` asked of the daemon `env`'s home names; it starts none. A failed answer
-/// is `Failed` naming its exit code and stderr; the `Err` says what Python raised, as
+/// is `Failed` naming its exit code; the `Err` says what Python raised, as
 /// `(type name, message)`.
 pub fn blaze_status(blaze: &str, env: &Env, cwd: &Path, timeout: f64) -> Result<BlazeStatus, (&'static str, String)> {
     let words = vec![blaze.to_owned(), "status".to_owned(), "--json".to_owned()];
@@ -1069,11 +1151,13 @@ pub fn blaze_status(blaze: &str, env: &Env, cwd: &Path, timeout: f64) -> Result<
             let secs = if timeout.fract() == 0.0 { format!("{timeout:.0}") } else { crate::pyfmt::float_repr(timeout) };
             Err(("TimeoutExpired", format!("Command '[{}]' timed out after {secs} seconds", listed.join(", "))))
         }
-        Ok(Ended::Exited { status, stdout, stderr, .. }) => {
+        Ok(Ended::Exited { status, stdout, .. }) => {
             if status != 0 {
-                return Err(("Failed", format!("`{blaze} status --json` exited {status}: {}", last_chars(&text(&stderr), 1500))));
+                return Err(("Failed", format!("`{blaze} status --json` exited {status}")));
             }
-            blaze_status_of(&text(&stdout)).map_err(|f| ("Failed", f.said().to_owned()))
+            let status_text = std::str::from_utf8(&stdout)
+                .map_err(|e| ("Failed", format!("`{blaze} status --json` returned invalid UTF-8: {e}")))?;
+            blaze_status_of(status_text).map_err(|f| ("Failed", f.said().to_owned()))
         }
     }
 }
@@ -1226,18 +1310,10 @@ pub struct Engine {
     pub blaze: PathBuf,
     /// `blaze --version`'s line, once the preflight has asked.
     pub version: String,
-    #[allow(clippy::disallowed_types, reason = "blaze-script depends on no crate of crates/ (blaze_core::lock is blaze's)")]
     records: Mutex<Records>,
 }
 
-/// `Path(p).resolve()`: the real path where there is one, else (nothing there) the absolute path
-/// made normal. Any other error reading the path (a permission, a link loop) is said: a lexical
-/// path for a path that is there would name another file than the one the run uses.
-fn resolve(path: &str) -> Result<PathBuf, Fault> {
-    real_or_lexical(Path::new(path))
-}
-
-/// [`resolve`] and [`real_path`]: the real path, or `abspath` of a path that is not there.
+/// [`real_path`]: the real path, or `abspath` of a path that is not there.
 fn real_or_lexical(path: &Path) -> Result<PathBuf, Fault> {
     match std::fs::canonicalize(path) {
         Ok(real) => Ok(real),
@@ -1249,7 +1325,8 @@ fn real_or_lexical(path: &Path) -> Result<PathBuf, Fault> {
 impl Engine {
     /// The engine of `spec`, its assumptions about the binary checked (the preflight).
     pub fn of(spec: &EngineSpec) -> Result<Engine, Fault> {
-        let blaze = resolve(&spec.blaze)?;
+        let blaze = std::fs::canonicalize(&spec.blaze).map_err(os_at(Path::new(&spec.blaze)))?;
+        utf8_path(&blaze)?;
         if !blaze.is_file() {
             return failed(format!("engine.blaze: no file {}", shown(&blaze)));
         }
@@ -1281,13 +1358,16 @@ impl Engine {
     pub fn env(&self, home: &Path, target: Option<&Path>, extra: &[(&str, &str)]) -> Result<Env, Fault> {
         make_dirs(home, true).map_err(|e| Fault::os(&e, home))?;
         let mut env = scrubbed();
-        env.insert("BLAZE_HOME".to_owned(), shown(home));
+        env.insert("BLAZE_HOME".to_owned(), utf8_path(home)?.to_owned());
         env.insert("BLAZE_STATS".to_owned(), "1".to_owned());
-        let path = env.get("PATH").cloned().unwrap_or_default();
-        let dir = self.blaze.parent().map(shown).unwrap_or_default();
-        env.insert("PATH".to_owned(), format!("{dir}:{path}"));
+        let dir = self.blaze.parent().filter(|p| p.is_absolute())
+            .ok_or_else(|| Fault::Failed("expected an absolute engine path".to_owned()))?;
+        let inherited = std::env::var_os("PATH").unwrap_or_default();
+        let paths = std::iter::once(dir.to_owned()).chain(std::env::split_paths(&inherited).filter(|p| !p.as_os_str().is_empty()));
+        let path = std::env::join_paths(paths).map_err(|e| Fault::Failed(format!("building PATH: {e}")))?;
+        env.insert("PATH".to_owned(), path.into_string().map_err(|_| Fault::Failed("non-UTF-8 PATH".to_owned()))?);
         if let Some(target) = target {
-            env.insert("CARGO_TARGET_DIR".to_owned(), shown(target));
+            env.insert("CARGO_TARGET_DIR".to_owned(), utf8_path(target)?.to_owned());
         }
         for (k, v) in extra {
             env.insert((*k).to_owned(), (*v).to_owned());
@@ -1297,13 +1377,13 @@ impl Engine {
 
     /// `blaze COMMAND ARGS` in `ws`.
     pub fn command(&self, step: &str, command: &str, args: &[String], ws: &Path, env: &Env, timeout: f64) -> Result<Ran, Fault> {
-        let mut words = vec![shown(&self.blaze), command.to_owned()];
+        let mut words = vec![utf8_path(&self.blaze)?.to_owned(), command.to_owned()];
         words.extend_from_slice(args);
         run(step, &words, ws, env, timeout, false)
     }
 
     pub fn stop(&self, ws: &Path, env: &Env) -> Result<(), Fault> {
-        self.command("stopping the daemon", "stop", &[], ws, env, 300.0).map(|_| ())
+        self.command("stopping the daemon", "stop", &[], ws, env, 300.0)?.checked("stopping the daemon").map(|_| ())
     }
 
     /// Where the builds of `ws` under `env` put their outputs: the `CARGO_TARGET_DIR` `env`
@@ -1320,8 +1400,11 @@ impl Engine {
     fn preflight(&mut self) -> Result<(), Fault> {
         // The probe's home holds a daemon socket: under the short `/tmp` where there is one, as
         // engine.py chose. The error names the directory.
-        let tmp = crate::TempDir::for_socket("bz-pre-").map_err(|e| Fault::Os(format!("{}: {e}", os_error_name(&e))))?;
-        self.preflight_in(tmp.path())
+        let tmp = work_bases()[0].join(unique("bz-pre-"));
+        make_dirs(&tmp, false).map_err(os_at(&tmp))?;
+        let answer = self.preflight_in(&tmp);
+        remove_tree(&tmp)?;
+        answer
     }
 
     fn preflight_in(&mut self, tmp: &Path) -> Result<(), Fault> {
@@ -1414,14 +1497,15 @@ impl Engine {
         let began = Instant::now();
         let mut said = "it was not asked".to_owned();
         let blaze = shown(&self.blaze);
-        // Bounded: it ends at `timeout`.
-        while began.elapsed().as_secs_f64() < timeout {
-            match blaze_status(&blaze, env, ws, 300.0) {
+        let limit = Duration::try_from_secs_f64(timeout).map_err(|e| Fault::Failed(format!("invalid ready timeout: {e}")))?;
+        while began.elapsed() < limit {
+            let left = limit.saturating_sub(began.elapsed());
+            match blaze_status(&blaze, env, ws, left.as_secs_f64().min(300.0)) {
                 Ok(status) if status.daemon.is_some() => return Ok(began.elapsed().as_secs_f64()),
                 Ok(_) => said = "`blaze status --json` says no daemon is running".to_owned(),
                 Err((name, e)) => said = format!("{name}: {e}"),
             }
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(100).min(limit.saturating_sub(began.elapsed())));
         }
         failed(format!("the daemon did not answer `blaze status --json` for {} in {timeout:.0} s: {said}", shown(ws)))
     }
@@ -1450,21 +1534,27 @@ impl Engine {
             lines.push((label, required(label, line.as_ref())?));
         }
         let total = |field: &str| -> Result<u64, Fault> {
-            let mut sum = 0;
+            let mut sum = 0u64;
             for (label, line) in &lines {
-                sum += work_count(label, line, field)?;
+                sum = sum.checked_add(work_count(label, line, field)?)
+                    .ok_or_else(|| Fault::Failed(format!("{label}: total {field} exceeds u64")))?;
             }
             Ok(sum)
         };
-        if lines.iter().any(|(_, line)| !line.contains_key("links")) {
-            return failed(format!("what the daemon of {key} did: a `blaze-work` line without `links`"));
-        }
         let mut links: Vec<(&str, &Map)> = Vec::new();
         for (label, line) in &lines {
-            for it in line.get("links").and_then(Value::as_list).into_iter().flatten() {
-                if let Value::Map(it) = it {
-                    links.push((label, it));
+            let items: &[Value] = match line.get("links") {
+                None => &[],
+                Some(value) => value.as_list().ok_or_else(|| Fault::Failed(format!("{label}: expected a list of links")))?,
+            };
+            for it in items {
+                let Value::Map(it) = it else {
+                    return failed(format!("{label}: expected a link object"));
+                };
+                if it.get("how").and_then(Value::as_str).is_none() || it.get("path").and_then(Value::as_str).is_none() {
+                    return failed(format!("{label}: expected link method and path"));
                 }
+                links.push((label, it));
             }
         }
         let how = |it: &Map| it.get("how").and_then(Value::as_str).map(str::to_owned);
@@ -1475,6 +1565,8 @@ impl Engine {
             format!("placed whole: {label}: {} ({})", path(it), why.join(", "))
         } else if let Some((label, it)) = links.iter().find(|(_, it)| how(it).as_deref() == Some("first")) {
             format!("first link: {label}: {}", path(it))
+        } else if lines.iter().any(|(_, line)| line.get("link").and_then(Value::as_str) == Some("placed")) {
+            "placed".to_owned()
         } else {
             "patched in place".to_owned()
         };
@@ -1543,9 +1635,12 @@ impl Engine {
 
     /// Writes to `to` what the last build of `ws` left in the query database (`blaze trace`).
     pub fn trace(&self, ws: &Path, env: &Env, to: &Path) -> Result<(), Fault> {
+        let to = std::path::absolute(to).map_err(os_at(to))?;
+        let to = to.as_path();
+        let output = utf8_path(to)?;
         // A trace left from before is removed, or said: else the check below finds it.
         remove_file_if_there(to).map_err(|e| Fault::os(&e, to))?;
-        self.command("the trace", "trace", &["--out".to_owned(), shown(to)], ws, env, 600.0)?.checked("the trace")?;
+        self.command("the trace", "trace", &["--out".to_owned(), output.to_owned()], ws, env, 600.0)?.checked("the trace")?;
         if !to.is_file() {
             return failed(format!("`blaze trace --out {}` exited 0 and wrote no file", shown(to)));
         }
@@ -1635,7 +1730,7 @@ mod tests {
             blaze_status_of(&none.replace("\"daemon\"", "\"extra\": 1, \"daemon\"")).unwrap_err().said(),
             "`blaze status --json` has fields this harness does not know: extra"
         );
-        assert!(blaze_status_of(&none.replace("\"/h\"", "1")).unwrap_err().said().starts_with("`blaze status --json`'s `home` is 1, not str: {'format': 1"));
+        assert!(blaze_status_of(&none.replace("\"/h\"", "1")).unwrap_err().said().contains("`home` must be a string"));
         let running = none.replace(
             "null",
             r#"{"pid": 7, "build": "ab", "exe": "/b", "uptime_ms": 1, "memory_bytes": 2, "budget_bytes": 3, "bugs": 0, "requests": [1], "views": 0, "history": null, "settings": {"b": "x", "a": null}}"#,

@@ -1,0 +1,27 @@
+{
+  "crate": "blaze-phf",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3914,
+  "fixed": [
+    {
+      "pr": 3914,
+      "lane": "H52",
+      "severity": "P1",
+      "summary": "Prevent slot-count overflow during doubling/rounding and stop futile reseeding on intrinsic name-hash collisions",
+      "mechanism": "Added checked arithmetic on slot-count doubling and power-of-two rounding and detected intrinsic name-hash collisions early instead of spinning through futile reseed iterations.",
+      "files": [
+        "crates/blaze-phf/src/lib.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Clean minimal #![no_std] PHF builder/lookup crate with live consumers in parser, syntax, intern, blaze-std, blaze-lint-defs, and target-features."
+  },
+  "conclusions": [
+    "Static audit confirmed bounded seed/pilot searches, displacement occupancy checks, deterministic hashing, and exact candidate-byte comparison with zero remaining P0/P1 defects (#3914)."
+  ]
+}

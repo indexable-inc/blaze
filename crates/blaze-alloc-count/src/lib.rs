@@ -18,11 +18,12 @@
 //! Counts are per thread, so tests running in parallel don't see each other's allocations.
 //! Work a closure hands to other threads is not counted; measure on the thread that does it.
 //!
-//! With `BLAZE_ALLOC_TRACE=1`, each counted allocation also keeps a backtrace, and a failing
-//! [`assert_at_most`] prints where every one of them came from. A test that checks a
+//! With `BLAZE_ALLOC_TRACE=1`, each allocation records its size and shares the backtrace
+//! of its innermost measurement. Capture happens at measurement entry because allocating
+//! code may already hold std's nonrecursive backtrace lock. A test that checks a
 //! [`measure`]'s count itself gets them too: a panic on a thread prints the traces of that
 //! thread's last measurement after the panic message, so a budget assertion right after its
-//! measurement shows where the allocations it counted came from.
+//! measurement shows which measurement sites counted the allocations.
 //!
 //! What it takes from `std` is its subject, and stays (decision D170: the allocation counter is
 //! a test tool, exempt from C1): `std::alloc::System`, the allocator it wraps and forwards to;
@@ -44,6 +45,7 @@ use core::alloc::{GlobalAlloc, Layout};
 use core::cell::{Cell, RefCell};
 use core::fmt::Write as _;
 use std::alloc::System;
+use std::rc::Rc;
 use std::{backtrace::Backtrace, sync::{Once, OnceLock}};
 
 /// The system allocator, counting each thread's allocations while [`measure`] runs on it.
@@ -52,9 +54,9 @@ pub struct Counting;
 /// What a measured closure allocated.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Used {
-    /// Calls to `alloc`, `alloc_zeroed` and `realloc`.
+    /// Calls to `alloc`, `alloc_zeroed` and `realloc`, saturated at `u64::MAX`.
     pub allocations: u64,
-    /// Bytes asked for by those calls (for `realloc`, the new size).
+    /// Bytes asked for by those calls (for `realloc`, the new size), saturated at `u64::MAX`.
     pub bytes: u64,
     /// The most bytes one of those calls asked for.
     pub largest: u64,
@@ -65,15 +67,44 @@ pub struct Used {
     reason = "TRACES holds a measurement's traces only while tracing is on, truncated back as each measurement ends"
 )]
 thread_local! {
-    static ON: Cell<bool> = const { Cell::new(false) };
-    static ALLOCATIONS: Cell<u64> = const { Cell::new(0) };
-    static BYTES: Cell<u64> = const { Cell::new(0) };
-    static LARGEST: Cell<u64> = const { Cell::new(0) };
-    static TRACING: Cell<bool> = const { Cell::new(false) };
+    static ACTIVE: Cell<Option<Measurement>> = const { Cell::new(None) };
     // Set while this crate allocates for itself (a backtrace, the trace list, reading the
     // environment): those allocations are neither counted nor traced.
     static OWN: Cell<bool> = const { Cell::new(false) };
-    static TRACES: RefCell<Vec<(usize, Backtrace)>> = const { RefCell::new(Vec::new()) };
+    static SITE: RefCell<Option<Rc<Backtrace>>> = const { RefCell::new(None) };
+    static TRACES: RefCell<Vec<(usize, Rc<Backtrace>)>> = const { RefCell::new(Vec::new()) };
+}
+
+#[derive(Clone, Copy)]
+struct Measurement {
+    used: Used,
+    tracing: bool,
+}
+
+impl Measurement {
+    fn include(&mut self, used: Used) {
+        self.used.allocations = self.used.allocations.saturating_add(used.allocations);
+        self.used.bytes = self.used.bytes.saturating_add(used.bytes);
+        self.used.largest = self.used.largest.max(used.largest);
+    }
+}
+
+// On normal return and unwind, charge the enclosing measurement for this scope.
+struct RestoreMeasurement {
+    outer: Option<Measurement>,
+    site: Option<Rc<Backtrace>>,
+}
+
+impl Drop for RestoreMeasurement {
+    fn drop(&mut self) {
+        ACTIVE.with(|active| {
+            if let (Some(outer), Some(inner)) = (&mut self.outer, active.get()) {
+                outer.include(inner.used);
+            }
+            active.set(self.outer);
+        });
+        drop(SITE.with(|site| site.replace(self.site.take())));
+    }
 }
 
 static TRACE: OnceLock<bool> = OnceLock::new();
@@ -85,6 +116,8 @@ fn install_panic_hook() {
         own(|| {
             let previous = std::panic::take_hook();
             std::panic::set_hook(Box::new(move |info| {
+                // User hooks can run measurements of their own. Recording an allocation
+                // now only clones the measurement site, even under std's backtrace lock.
                 previous(info);
                 if let Some(report) = panic_report() {
                     own(|| eprintln!("{report}"));
@@ -108,7 +141,7 @@ fn panic_report() -> Option<String> {
                 traces.len()
             );
             for (n, (size, trace)) in traces.iter().enumerate() {
-                let _ = write!(out, "\nallocation {} ({size} bytes):\n{trace}", n + 1);
+                let _ = write!(out, "\nallocation {} ({size} bytes):\nmeasurement site:\n{trace}", n + 1);
             }
             Some(out)
         });
@@ -128,32 +161,47 @@ fn forced() -> bool {
 
 /// Runs `f` with [`OWN`] set, so what it allocates is this crate's and not the measured code's.
 fn own<R>(f: impl FnOnce() -> R) -> R {
-    let was = OWN.with(|own| own.replace(true));
-    let result = f();
-    OWN.with(|own| own.set(was));
-    result
+    struct RestoreOwn(bool);
+    impl Drop for RestoreOwn {
+        fn drop(&mut self) {
+            OWN.with(|own| own.set(self.0));
+        }
+    }
+    let _restore = RestoreOwn(OWN.with(|own| own.replace(true)));
+    f()
 }
 
 #[inline]
 fn record(size: usize) {
     // `try_with`: a thread being torn down may allocate after its locals are gone.
-    if OWN.try_with(Cell::get).unwrap_or(true) || !ON.try_with(Cell::get).unwrap_or(false) {
+    if OWN.try_with(Cell::get).unwrap_or(true) {
         return;
     }
-    let _ = ALLOCATIONS.try_with(|c| c.set(c.get() + 1));
-    let _ = BYTES.try_with(|c| c.set(c.get() + size as u64));
-    let _ = LARGEST.try_with(|c| c.set(c.get().max(size as u64)));
-    if TRACING.try_with(Cell::get).unwrap_or(false) {
-        own(|| {
-            let trace = Backtrace::force_capture();
-            let _ = TRACES.try_with(|traces| traces.borrow_mut().push((size, trace)));
+    let tracing = ACTIVE.try_with(|active| {
+        let Some(mut current) = active.get() else { return false };
+        let bytes = size as u64;
+        current.include(Used { allocations: 1, bytes, largest: bytes });
+        active.set(Some(current));
+        current.tracing
+    });
+    if let Ok(true) = tracing {
+        // GlobalAlloc forbids unwinding, including from diagnostic code. Abort
+        // before dropping an unknown panic payload, which could itself panic.
+        let captured = std::panic::catch_unwind(|| {
+            own(|| {
+                let trace = SITE.with(|site| site.borrow().clone().expect("active trace site"));
+                TRACES.with(|traces| traces.borrow_mut().push((size, trace)));
+            });
         });
+        if captured.is_err() {
+            std::process::abort();
+        }
     }
 }
 
 // SAFETY: every call forwards to `System` with the same arguments, which upholds
-// `GlobalAlloc`'s contract; the counting touches only this thread's `Cell`s and never
-// allocates.
+// `GlobalAlloc`'s contract. Counting uses thread-local cells. Optional tracing
+// suppresses recursive recording and cannot unwind through the allocator.
 unsafe impl GlobalAlloc for Counting {
     #[inline]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
@@ -195,7 +243,7 @@ fn measure_traced<R>(f: impl FnOnce() -> R) -> (R, Used, usize) {
     let tracing = own(|| {
         *TRACE.get_or_init(|| std::env::var_os("BLAZE_ALLOC_TRACE").is_some_and(|v| v == "1"))
     }) || forced();
-    let was_on = ON.with(|on| on.get());
+    let was_on = ACTIVE.with(|active| active.get().is_some());
     if tracing {
         install_panic_hook();
     }
@@ -209,16 +257,15 @@ fn measure_traced<R>(f: impl FnOnce() -> R) -> (R, Used, usize) {
             traces.len()
         })
     });
-    let was_tracing = TRACING.with(|t| t.replace(tracing));
-    ON.with(|on| on.set(true));
-    let outer_largest = LARGEST.with(|c| c.replace(0));
-    let before = (ALLOCATIONS.with(Cell::get), BYTES.with(Cell::get));
+    let current = Measurement { used: Used::default(), tracing };
+    let site = own(|| tracing.then(|| Rc::new(Backtrace::force_capture())));
+    let _restore = RestoreMeasurement {
+        site: SITE.with(|slot| slot.replace(site)),
+        outer: ACTIVE.with(|active| active.replace(Some(current))),
+    };
     let result = f();
-    let after = (ALLOCATIONS.with(Cell::get), BYTES.with(Cell::get));
-    let largest = LARGEST.with(|c| c.replace(outer_largest.max(c.get())));
-    ON.with(|on| on.set(was_on));
-    TRACING.with(|t| t.set(was_tracing));
-    (result, Used { allocations: after.0 - before.0, bytes: after.1 - before.1, largest }, start)
+    let used = ACTIVE.with(|active| active.get().expect("measurement still active").used);
+    (result, used, start)
 }
 
 /// Where each allocation traced since `start` came from, or how to see it.
@@ -227,11 +274,11 @@ fn traces_since(start: usize) -> String {
         TRACES.with(|traces| {
             let traces = traces.borrow();
             if traces.len() <= start {
-                return "\n(set BLAZE_ALLOC_TRACE=1 for a backtrace of each allocation)".to_owned();
+                return "\n(set BLAZE_ALLOC_TRACE=1 for the measurement site of each allocation)".to_owned();
             }
             let mut out = String::new();
             for (n, (size, trace)) in traces[start..].iter().enumerate() {
-                let _ = write!(out, "\nallocation {} ({size} bytes):\n{trace}", n + 1);
+                let _ = write!(out, "\nallocation {} ({size} bytes):\nmeasurement site:\n{trace}", n + 1);
             }
             out
         })
@@ -274,7 +321,7 @@ mod tests {
     }
 
     #[test]
-    fn a_traced_failure_names_where_each_allocation_came_from() {
+    fn a_traced_failure_names_each_measurement_site() {
         FORCE_TRACE.with(|f| f.set(true));
         let failed = std::panic::catch_unwind(|| {
             assert_at_most(0, "two boxes", || (Box::new(1u8), Box::new([0u8; 40])));
@@ -286,7 +333,7 @@ mod tests {
         assert!(message.contains("allocation 1 (1 bytes):\n"), "{message}");
         assert!(message.contains("allocation 2 (40 bytes):\n"), "{message}");
         assert!(
-            message.contains("a_traced_failure_names_where_each_allocation_came_from"),
+            message.contains("a_traced_failure_names_each_measurement_site"),
             "{message}"
         );
     }
@@ -325,7 +372,7 @@ mod tests {
         let message =
             *failed.expect_err("over budget").downcast::<String>().expect("a formatted panic");
         assert!(
-            message.ends_with("(set BLAZE_ALLOC_TRACE=1 for a backtrace of each allocation)"),
+            message.ends_with("(set BLAZE_ALLOC_TRACE=1 for the measurement site of each allocation)"),
             "{message}"
         );
     }
@@ -365,6 +412,43 @@ mod tests {
             let _ = measure(|| Box::new(1u8));
         });
         assert_eq!(outer.largest, 500);
+    }
+
+    #[test]
+    fn tracing_a_backtrace_does_not_recapture_under_its_lock() {
+        FORCE_TRACE.with(|f| f.set(true));
+        let _ = measure(Backtrace::force_capture);
+        FORCE_TRACE.with(|f| f.set(false));
+    }
+
+    #[test]
+    fn saturation_is_local_to_each_measurement() {
+        let (inner, outer) = measure(|| {
+            ACTIVE.with(|active| {
+                let mut current = active.get().unwrap();
+                current.used.bytes = u64::MAX;
+                active.set(Some(current));
+            });
+            record(1);
+            measure(|| record(2)).1
+        });
+        assert_eq!(inner.bytes, 2);
+        assert_eq!(outer.bytes, u64::MAX);
+        assert_eq!(outer.allocations, 2);
+    }
+
+    #[test]
+    fn unwind_restores_nested_and_top_level_measurements() {
+        let (_, outer) = measure(|| {
+            record(4096);
+            let inner = std::panic::catch_unwind(|| measure(|| panic!("inner")));
+            assert!(inner.is_err());
+        });
+        assert!(outer.largest >= 4096);
+        let failed = std::panic::catch_unwind(|| measure(|| panic!("outer")));
+        assert!(failed.is_err());
+        assert!(ACTIVE.with(|active| active.get().is_none()));
+        assert!(!OWN.with(Cell::get));
     }
 
     #[test]

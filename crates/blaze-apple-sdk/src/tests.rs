@@ -135,3 +135,65 @@ fn versions_and_the_sdks_settings_are_read_as_rustc_reads_them() {
     assert_eq!(shown(Version::new(10, 15, 7).expect("in range")).as_str(), "10.15.7");
     assert_eq!(shown(Version::new(27, 0, 0).expect("in range")).as_str(), "27.0");
 }
+
+#[test]
+fn settings_must_describe_one_complete_macos_sdk() {
+    for text in [
+        r#"{"Version":"15.2""#,
+        r#"{"Version":"15.2"}{}"#,
+        r#"{"Version":"15.2","Version":"16"}"#,
+        r#"{"Version":"15.2","\u0056ersion":"16"}"#,
+        r#"{"Version":"15.2","CanonicalName":"iphoneos15.2"}"#,
+        r#"{"Version":"15.2","CanonicalName":"macosxjunk"}"#,
+        r#"{"Version":"15.2","Map":[1,2}"#,
+        r#"{"broken":"\q","Version":"15.2"}"#,
+    ] {
+        assert_eq!(settings_version(text), None, "{text}");
+    }
+    let good = r#"{"Map":[-2.5e+3,null,{"text":"é\/a","flags":[true,false]}],"Version":"15.2"}"#;
+    assert_eq!(settings_version(good).map(|it| it.0), Some("15.2"));
+    // The outer object counts as one container, even when the last array is empty.
+    for arrays in [super::MAX_DEPTH - 1, super::MAX_DEPTH] {
+        let mut text = FixedString::<512>::new();
+        text.write_str(r#"{"Version":"15.2","Map":"#).expect("fits");
+        for _ in 0..arrays {
+            text.write_char('[').expect("fits");
+        }
+        for _ in 0..arrays {
+            text.write_char(']').expect("fits");
+        }
+        text.write_char('}').expect("fits");
+        assert_eq!(settings_version(text.as_str()).is_some(), arrays < super::MAX_DEPTH);
+    }
+}
+
+#[test]
+fn only_one_outer_build_counts() {
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0"><dict>
+        <!-- <key>ProductBuildVersion</key><string>Comment</string> -->
+        <key>Nested</key><array><dict><key>ProductBuildVersion</key><string>Inner</string></dict></array>
+        <key>ProductBuildVersion</key><string>26B118</string></dict></plist>"#;
+    assert_eq!(system_version_build(xml), Build::parse("26B118"));
+    assert_eq!(system_version_build("<key>ProductBuildVersion</key><string>26B118</string>"), Build::parse("26B118"));
+    for bad in [
+        "<dict><key>ProductBuildVersion</key><string>A</string><key>ProductBuildVersion</key><string>B</string></dict>",
+        "<plist><dict><key>ProductBuildVersion</key><string>A</string></dict>",
+        "<!-- <key>ProductBuildVersion</key><string>A</string> -->",
+        "<!-- bad ---><key>ProductBuildVersion</key><string>A</string>",
+        "<key>ProductBuildVersion</key><string>A</string>junk",
+    ] {
+        assert_eq!(system_version_build(bad), None, "{bad}");
+    }
+}
+
+#[test]
+fn ambiguous_folder_is_refused_before_reading() {
+    for folder in ["/sdk/../a", "/sdk/a\0junk", "/sdk/a\n/sdk/b"] {
+        let refused = resolve(Some(folder), never, |_| panic!("read settings"), |_| panic!("read build"));
+        assert_eq!(refused, Err(SdkRefused::SdkRoot { value: folder, why: NotSdk::NotAbsolute }));
+    }
+    let sdk = resolve(None, || Ok("/sdk/a \r\n"), |_| Ok(SETTINGS_27_2), |_| Ok(PLIST_26B118)).expect("one line");
+    assert_eq!(sdk.folder(), "/sdk/a ");
+}

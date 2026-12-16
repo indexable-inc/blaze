@@ -1,0 +1,62 @@
+{
+  "crate": "blaze-bstd-convert",
+  "status": "dirty",
+  "wave": 2,
+  "last_pr": 3914,
+  "fixed": [
+    {
+      "pr": 3914,
+      "lane": "H52",
+      "severity": "P0",
+      "summary": "Prevent clobbering existing outputs/scaffolds and refuse unsound filesystem effect rewrites",
+      "mechanism": "Added exclusive file creation, destination validation, staged writes, and collision-safe scaffold insertion (bin/blaze-bstd-convert.rs, rewrite.rs); refused unsupported filesystem operations such as copy/create instead of lowering them into semantically different writes (sm_compiler.rs, tests_refusals.rs).",
+      "files": [
+        "crates/blaze-bstd-convert/src/bin/blaze-bstd-convert.rs",
+        "crates/blaze-bstd-convert/src/rewrite.rs",
+        "crates/blaze-bstd-convert/src/sm_compiler.rs",
+        "crates/blaze-bstd-convert/src/tests_refusals.rs"
+      ]
+    },
+    {
+      "pr": 3914,
+      "lane": "H52",
+      "severity": "P1",
+      "summary": "Harden edit-batch validation, AST/manifest rewriting, convergent capability propagation, SM lowering bounds, and workspace indexing",
+      "mechanism": "Validated whole edit batches for overlap/order/UTF-8 bounds before publishing; narrowed rewrites to disjoint AST spans and hardened Cargo.toml dependency retention/reparsing and cfg_attr/macro/import handling (rewrite.rs, catalog.rs, analyze.rs); replaced fixed-depth propagation with convergent worklists; added SM refusal checks, effect accounting, and bounded emission planning (sm_compiler.rs); indexed workspace ownership/line lookups and validated CLI/decision inputs and exclusive test tempdirs (analyze.rs, questions.rs, report.rs, bin/blaze-bstd-convert.rs, tests.rs).",
+      "files": [
+        "crates/blaze-bstd-convert/src/analyze.rs",
+        "crates/blaze-bstd-convert/src/bin/blaze-bstd-convert.rs",
+        "crates/blaze-bstd-convert/src/catalog.rs",
+        "crates/blaze-bstd-convert/src/questions.rs",
+        "crates/blaze-bstd-convert/src/report.rs",
+        "crates/blaze-bstd-convert/src/rewrite.rs",
+        "crates/blaze-bstd-convert/src/sm_compiler.rs",
+        "crates/blaze-bstd-convert/src/tests.rs",
+        "crates/blaze-bstd-convert/src/tests_refusals.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P2",
+      "summary": "Consolidate reusable AST/span rewriting with blaze-codemod and split CFG/liveness from emission in sm_compiler.rs",
+      "files": [
+        "crates/blaze-bstd-convert/src/rewrite.rs",
+        "crates/blaze-bstd-convert/src/sm_compiler.rs"
+      ],
+      "blocked_by": null
+    }
+  ],
+  "placement": {
+    "optimal": false,
+    "split_candidates": [
+      "reusable AST/span rewriting from rewrite.rs into blaze-codemod",
+      "CFG/liveness analysis separated from emission in sm_compiler.rs"
+    ],
+    "notes": "Standalone migration CLI/library in apps workspace; overlaps partially with blaze-codemod."
+  },
+  "conclusions": [
+    "All 10 source files audited and cleared of P0/P1 soundness, file-clobbering, and edit-corruption defects while preserving #![forbid(unsafe_code)] (#3914).",
+    "Syntax-only resolution retains inherent limits around cross-file shadowing, macro expansion, and third-party API equivalence."
+  ]
+}

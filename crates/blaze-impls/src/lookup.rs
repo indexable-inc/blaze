@@ -158,6 +158,7 @@ pub enum Incoherent {
 /// Why a lookup stopped.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum ImplLookupError<E> {
+    Graph { from: CrateIndex, error: FormatError },
     /// The record could not be had: the source's own error.
     Records { krate: CrateItemKey, record: RecordKind, error: E },
     /// The record's bytes are not one.
@@ -173,6 +174,9 @@ pub enum ImplLookupError<E> {
 impl<E: fmt::Display> fmt::Display for ImplLookupError<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            ImplLookupError::Graph { from, error } => {
+                write!(f, "invalid crate graph closure for index {}: {error}", from.get())
+            }
             ImplLookupError::Records { krate, record, error } => {
                 write!(f, "the {record} of the crate {krate:x} could not be read: {error}")
             }
@@ -358,8 +362,9 @@ pub fn candidates<'g, 'c, C: ImplRecords>(
         Some(def) => Some(graph.dependents_row(crate_of(graph, def)?)),
         None => None,
     };
-    let reach =
-        Reach::Rows { closure: graph.closure_row(from), trait_row: graph.dependents_row(trait_crate) };
+    let closure = crate::checked_closure(graph, from)
+        .map_err(|error| ImplLookupError::Graph { from, error })?;
+    let reach = Reach::Rows { closure, trait_row: graph.dependents_row(trait_crate) };
     Ok(Candidates::new(Some(*graph), cx, reach, Some(trait_), trait_wants(trait_, shape), self_row))
 }
 
@@ -400,7 +405,8 @@ pub fn inherent_candidates<'g, 'c, C: ImplRecords>(
     };
     let wants = inherent_wants(shape);
     let reach = Reach::Inherent {
-        closure: graph.closure_row(from),
+        closure: crate::checked_closure(graph, from)
+            .map_err(|error| ImplLookupError::Graph { from, error })?,
         def,
         from: match def {
             Some(_) => None,
@@ -433,10 +439,10 @@ impl<'g, 'c, C: ImplRecords> Candidates<'g, 'c, C> {
                 *want = None;
             }
         }
-        if let Some(current) = &mut self.current
-            && current.bucket.as_ref().is_some_and(|(bucket, _)| bucket.key().shape().is_blanket())
-        {
-            current.bucket = None;
+        if let Some(current) = &mut self.current {
+            if current.bucket.as_ref().is_some_and(|(bucket, _)| bucket.key().shape().is_blanket()) {
+                current.bucket = None;
+            }
         }
         self.done |= self.trait_.is_none() && self.wants.iter().all(Option::is_none);
         self
@@ -491,11 +497,19 @@ impl<'g, 'c, C: ImplRecords> Candidates<'g, 'c, C> {
                 if let Some((bucket, at)) = &mut current.bucket {
                     if let Some(row) = bucket.row(*at) {
                         *at += 1;
-                        return row.map(Some).map_err(|error| ImplLookupError::Format {
+                        let row = row.map_err(|error| ImplLookupError::Format {
                             krate,
                             record: RecordKind::Bucket,
                             error,
-                        });
+                        })?;
+                        if !row.impl_.is_of(krate) || BucketKey::of(&row) != bucket.key() {
+                            return Err(ImplLookupError::Format {
+                                krate,
+                                record: RecordKind::Bucket,
+                                error: FormatError::Invalid { at: 0, what: "impl row belongs to another crate or bucket" },
+                            });
+                        }
+                        return Ok(Some(row));
                     }
                     current.bucket = None;
                 }
@@ -580,6 +594,13 @@ fn open_want<'c, C: ImplRecords>(
             bucket: hit.bucket,
             wanted: want.key,
             found: bucket.key(),
+        });
+    }
+    if bucket.hash() != hash || bucket.is_empty() || bucket.len() != hit.rows.widen_to::<usize>() {
+        return Err(ImplLookupError::Format {
+            krate,
+            record: RecordKind::Bucket,
+            error: FormatError::Invalid { at: 0, what: "empty impl bucket or directory hash or row count mismatch" },
         });
     }
     Ok(Some((bucket, 0)))

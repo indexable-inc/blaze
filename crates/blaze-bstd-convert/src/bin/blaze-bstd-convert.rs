@@ -11,6 +11,7 @@ use std::fs;
 use std::io::{self, BufRead, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use syntax::{AstNode, ast::{self, HasName}};
 
 use blaze_bstd_convert::{
     Decisions, SmAllocMode, WorkspaceSnapshot, analyze_workspace, build_questions,
@@ -40,7 +41,14 @@ USAGE:
     reason = "thin CLI driver prints reports and diagnostics to stdout/stderr"
 )]
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args = Vec::new();
+    for arg in std::env::args_os().skip(1) {
+        let Ok(arg) = arg.into_string() else {
+            eprintln!("error: arguments must be UTF-8");
+            return ExitCode::FAILURE;
+        };
+        args.push(arg);
+    }
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
         print!("{USAGE}");
         return ExitCode::SUCCESS;
@@ -67,7 +75,7 @@ fn run(args: &[String], alloc: blaze_own::Alloc<'_>) -> Result<(), String> {
         "analyze" => {
             let root = args.get(1).ok_or_else(|| "analyze requires <workspace-dir>".to_owned())?;
             let json = args.iter().any(|a| a == "--json");
-            let snap = load_workspace(Path::new(root))?;
+            let snap = load_analysis_inputs(Path::new(root), alloc)?;
             let analysis = analyze_workspace(&snap, alloc);
             if json {
                 println!("{}", render_analysis_json(&analysis, alloc).map_err(|e| e.to_string())?);
@@ -79,13 +87,13 @@ fn run(args: &[String], alloc: blaze_own::Alloc<'_>) -> Result<(), String> {
         "questions" => {
             let root = args.get(1).ok_or_else(|| "questions requires <workspace-dir>".to_owned())?;
             let out_path = flag_value(args, "--out");
-            let snap = load_workspace(Path::new(root))?;
+            let snap = load_analysis_inputs(Path::new(root), alloc)?;
             let analysis = analyze_workspace(&snap, alloc);
             let questions = build_questions(&analysis);
             if let Some(path) = out_path {
                 let defaults = Decisions::from_recommended(&questions);
                 let json = defaults.to_json(alloc).map_err(|e| e.to_string())?;
-                fs::write(path, json).map_err(|e| format!("write {path}: {e}"))?;
+                write_new(Path::new(path), &json)?;
                 println!("Wrote recommended decisions template ({} questions) to {path}", questions.len());
             } else {
                 print!("{}", render_questions_markdown(&questions));
@@ -96,12 +104,12 @@ fn run(args: &[String], alloc: blaze_own::Alloc<'_>) -> Result<(), String> {
             let root = args.get(1).ok_or_else(|| "ask requires <workspace-dir>".to_owned())?;
             let out_path = flag_value(args, "--out")
                 .ok_or_else(|| "ask requires --out <decisions.json>".to_owned())?;
-            let snap = load_workspace(Path::new(root))?;
+            let snap = load_analysis_inputs(Path::new(root), alloc)?;
             let analysis = analyze_workspace(&snap, alloc);
             let questions = build_questions(&analysis);
             let decisions = run_interactive_qa(&questions)?;
             let json = decisions.to_json(alloc).map_err(|e| e.to_string())?;
-            fs::write(out_path, json).map_err(|e| format!("write {out_path}: {e}"))?;
+            write_new(Path::new(out_path), &json)?;
             println!("\nSaved {} answers to {out_path}.", decisions.answers.len());
             Ok(())
         }
@@ -143,6 +151,9 @@ fn run(args: &[String], alloc: blaze_own::Alloc<'_>) -> Result<(), String> {
             verify_converted_workspace(&snap, alloc)
         }
         "no-std-core" => {
+            if let Some(bad) = args.iter().find(|a| a.starts_with("--") && *a != "--write") {
+                return Err(format!("unknown no-std-core option {bad}"));
+            }
             let write = args.iter().any(|a| a == "--write");
             let dirs: Vec<&str> = args[1..]
                 .iter()
@@ -158,7 +169,9 @@ fn run(args: &[String], alloc: blaze_own::Alloc<'_>) -> Result<(), String> {
             Ok(())
         }
         "convert" => {
-            let root = args.get(1).ok_or_else(|| "convert requires <workspace-dir>".to_owned())?;
+            validate_convert_args(args)?;
+            let root = args.get(1).filter(|dir| !dir.is_empty() && !dir.starts_with("--"))
+                .ok_or_else(|| "convert requires <workspace-dir>".to_owned())?;
             let out_dir = flag_value(args, "--out")
                 .ok_or_else(|| "convert requires --out <dest-dir> (non-destructive output)".to_owned())?;
             let decisions_path = flag_value(args, "--decisions");
@@ -166,8 +179,11 @@ fn run(args: &[String], alloc: blaze_own::Alloc<'_>) -> Result<(), String> {
             let bstd_path = flag_value(args, "--bstd-path");
             let only_crates = repeated_flag_values(args, "--crate");
 
-            let snap = load_workspace(Path::new(root))?;
+            let snap = load_analysis_inputs(Path::new(root), alloc)?;
             let analysis = analyze_workspace(&snap, alloc);
+            if analysis.crates.is_empty() {
+                return Err(format!("no package manifests found in {root}"));
+            }
             let questions = build_questions(&analysis);
 
             let mut decisions = if let Some(dpath) = decisions_path {
@@ -184,7 +200,14 @@ fn run(args: &[String], alloc: blaze_own::Alloc<'_>) -> Result<(), String> {
             if let Some(bp) = bstd_path {
                 decisions.bstd_path = Some(bp.to_owned());
             }
+            for q in &questions {
+                let answer = decisions.get(&q.id).ok_or_else(|| format!("missing decision {}", q.id))?;
+                if !q.options.iter().any(|opt| opt.key == answer) {
+                    return Err(format!("invalid decision {} = {answer}", q.id));
+                }
+            }
 
+            decisions.validate_conversion().map_err(|e| format!("unsupported automatic conversion: {e}"))?;
             let filter = if only_crates.is_empty() {
                 None
             } else {
@@ -194,11 +217,34 @@ fn run(args: &[String], alloc: blaze_own::Alloc<'_>) -> Result<(), String> {
             let result = convert_workspace(&snap, &analysis, &decisions, filter.as_ref(), alloc);
             write_output_dir(Path::new(out_dir), &result.files, filter.as_ref(), &analysis)?;
             print!("{}", render_conversion_markdown(&result));
-            println!("\nConverted output written to `{out_dir}`.");
+            println!("\nConverted Rust sources and Cargo.toml files written to `{out_dir}`. Assets and other files are excluded.");
             Ok(())
         }
         other => Err(format!("unknown subcommand `{other}`\n\n{USAGE}")),
     }
+}
+
+fn validate_convert_args(args: &[String]) -> Result<(), String> {
+    let mut seen = BTreeSet::new();
+    let mut iter = args.iter().skip(2);
+    while let Some(arg) = iter.next() {
+        if arg != "--crate" && !seen.insert(arg.as_str()) {
+            return Err(format!("duplicate option {arg}"));
+        }
+        match arg.as_str() {
+            "--defaults" => {}
+            "--out" | "--decisions" | "--bstd-path" | "--crate" => {
+                if !iter.next().is_some_and(|v| !v.is_empty() && !v.starts_with("--")) {
+                    return Err(format!("{arg} requires a value"));
+                }
+            }
+            other => return Err(format!("unknown convert option {other}")),
+        }
+    }
+    if seen.contains("--decisions") && seen.contains("--defaults") {
+        return Err("choose either --decisions or --defaults".to_owned());
+    }
+    Ok(())
 }
 
 fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
@@ -232,29 +278,47 @@ fn run_interactive_qa(questions: &[blaze_bstd_convert::Question]) -> Result<Deci
             println!("    {}) {}{} — {}", oi + 1, opt.label, rec, opt.impact);
         }
         print!("  Choice [1-{} / Enter for default]: ", q.options.len());
-        let _ = io::stdout().flush();
-
-        let line = match lines.next() {
-            Some(Ok(l)) => l.trim().to_owned(),
-            _ => String::new(),
-        };
+        io::stdout().flush().map_err(|e| format!("prompt {}: {e}", q.id))?;
+        let input = lines.next().ok_or_else(|| format!("EOF answering {}", q.id))?
+            .map_err(|e| format!("read answer for {}: {e}", q.id))?;
+        let line = input.trim().to_owned();
         let chosen = if line.is_empty() {
             q.default_key().to_owned()
         } else if let Ok(n) = line.parse::<usize>() {
-            q.options
-                .get(n.saturating_sub(1))
+            n.checked_sub(1)
+                .and_then(|index| q.options.get(index))
                 .map(|o| o.key.clone())
-                .unwrap_or_else(|| q.default_key().to_owned())
+                .ok_or_else(|| format!("invalid choice {n} for {}", q.id))?
         } else if q.options.iter().any(|o| o.key == line) {
             line
         } else {
-            q.default_key().to_owned()
+            return Err(format!("invalid choice {line} for {}", q.id));
         };
         println!("  -> selected `{chosen}`\n");
         answers.insert(q.id.clone(), chosen);
     }
 
     Ok(Decisions { answers, bstd_path: None })
+}
+
+// The analysis API cannot carry manifest diagnostics. Keep opaque nested
+// manifests from silently turning into missing crates in CLI conversions.
+fn load_analysis_inputs(root: &Path, alloc: blaze_own::Alloc<'_>) -> Result<WorkspaceSnapshot, String> {
+    let snapshot = load_workspace(root)?;
+    for (path, text) in &snapshot.files {
+        if path == "Cargo.toml" || path.ends_with("/Cargo.toml") {
+            let valid = blaze_toml::Document::with_parsed(text, blaze_toml::Limits::CARGO, alloc, |doc| {
+                match doc.root().get("package") {
+                    Some(package) => package.get("name").and_then(|name| name.as_str()).is_some(),
+                    None => doc.root().get("workspace").is_some(),
+                }
+            }).map_err(|error| format!("parse {path}: {error:?}"))?;
+            if !valid {
+                return Err(format!("{path} needs a package name or a workspace table"));
+            }
+        }
+    }
+    Ok(snapshot)
 }
 
 fn load_workspace(root: &Path) -> Result<WorkspaceSnapshot, String> {
@@ -272,29 +336,34 @@ fn load_workspace(root: &Path) -> Result<WorkspaceSnapshot, String> {
             return Err(format!("exceeded {MAX_DIRS} directories walking {}", root.display()));
         }
         let entries = fs::read_dir(&dir).map_err(|e| format!("read_dir {}: {e}", dir.display()))?;
+        let under_src = dir.strip_prefix(root).map_err(|e| format!("relative path {dir:?}: {e}"))?
+            .iter().any(|part| part == "src");
         for entry in entries {
             let entry = entry.map_err(|e| format!("dir entry: {e}"))?;
             let path = entry.path();
             let name = entry.file_name();
-            let name_str = name.to_string_lossy();
-            if matches!(
-                name_str.as_ref(),
+            let name_str = name.to_str().ok_or_else(|| format!("non-UTF-8 path: {path:?}"))?;
+            if name_str.contains('\\') {
+                return Err(format!("ambiguous path separator: {path:?}"));
+            }
+            if !under_src && matches!(
+                name_str,
                 ".git" | "target" | "vendor" | "node_modules" | ".cache" | ".venv" | ".cargo"
             ) {
                 continue;
             }
             let ftype = entry.file_type().map_err(|e| format!("file_type {}: {e}", path.display()))?;
             if ftype.is_symlink() {
-                continue;
+                return Err(format!("cannot snapshot symlink {}", path.display()));
             }
             if ftype.is_dir() {
                 stack.push(path);
             } else if ftype.is_file() && (name_str == "Cargo.toml" || name_str.ends_with(".rs")) {
-                if let Ok(text) = fs::read_to_string(&path) {
-                    if let Ok(rel) = path.strip_prefix(root) {
-                        let rel_str = rel.to_string_lossy().replace('\\', "/");
-                        files.insert(rel_str, text);
-                    }
+                let text = fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+                let rel = path.strip_prefix(root).map_err(|e| format!("relative path {path:?}: {e}"))?;
+                let key = rel.to_str().ok_or_else(|| format!("non-UTF-8 path: {path:?}"))?.replace('\\', "/");
+                if files.insert(key, text).is_some() {
+                    return Err(format!("duplicate workspace path {rel:?}"));
                 }
             }
         }
@@ -303,28 +372,61 @@ fn load_workspace(root: &Path) -> Result<WorkspaceSnapshot, String> {
     Ok(WorkspaceSnapshot { files })
 }
 
+fn write_new(path: &Path, text: &str) -> Result<(), String> {
+    let mut options = fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.create_new(true).write(true).open(path)
+        .map_err(|e| format!("create {}: {e}", path.display()))?;
+    file.write_all(text.as_bytes()).and_then(|()| file.sync_all())
+        .map_err(|e| format!("write {}: {e}", path.display()))
+}
+
 fn write_output_dir(
     out_dir: &Path,
     files: &BTreeMap<String, String>,
     only_crates: Option<&BTreeSet<String>>,
     analysis: &blaze_bstd_convert::WorkspaceAnalysis,
 ) -> Result<(), String> {
-    // If `--crate` filter is set, write only files belonging to those crates (keeps output clean!).
-    let allowed_dirs: Option<Vec<String>> = only_crates.map(|set| {
-        analysis
-            .crates
-            .iter()
-            .filter(|c| set.contains(&c.name))
-            .map(|c| c.dir.clone())
-            .collect()
-    });
+    // A nested virtual workspace ends the parent package's ownership too.
+    let mut owners = BTreeMap::new();
+    for path in files.keys().map(Path::new) {
+        if path.file_name().is_some_and(|name| name == "Cargo.toml") {
+            if let Some(dir) = path.parent() {
+                owners.insert(dir, None);
+            }
+        }
+    }
+    for krate in &analysis.crates {
+        owners.insert(Path::new(&krate.dir), Some(&krate.name));
+    }
+    if let Some(selected) = only_crates {
+        let names: BTreeSet<_> = analysis.crates.iter().map(|c| c.name.as_str()).collect();
+        for name in selected {
+            if !names.contains(name.as_str()) {
+                return Err(format!("unknown crate {name}"));
+            }
+        }
+    }
+    // Never traverse an existing output subtree, including symlinked directories.
+    fs::create_dir_all(out_dir).map_err(|e| format!("create {}: {e}", out_dir.display()))?;
+    let meta = fs::symlink_metadata(out_dir).map_err(|e| format!("stat {}: {e}", out_dir.display()))?;
+    let mut entries = fs::read_dir(out_dir).map_err(|e| format!("read {}: {e}", out_dir.display()))?;
+    if !meta.is_dir() || entries.next().is_some() {
+        return Err(format!("output must be an empty directory: {}", out_dir.display()));
+    }
 
     for (rel, content) in files {
-        if let Some(dirs) = &allowed_dirs {
-            let matches = dirs
-                .iter()
-                .any(|d| d.is_empty() || rel == &format!("{d}/Cargo.toml") || rel.starts_with(&format!("{d}/")));
-            if !matches {
+        let path = Path::new(rel);
+        if path.components().any(|c| !matches!(c, std::path::Component::Normal(_))) {
+            return Err(format!("invalid workspace output path {rel:?}"));
+        }
+        if let Some(selected) = only_crates {
+            let owner = path.ancestors().skip(1).find_map(|p| owners.get(p).copied()).flatten();
+            if !owner.is_some_and(|name| selected.contains(name)) {
                 continue;
             }
         }
@@ -332,7 +434,7 @@ fn write_output_dir(
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("create_dir_all {}: {e}", parent.display()))?;
         }
-        fs::write(&dest, content).map_err(|e| format!("write {}: {e}", dest.display()))?;
+        write_new(&dest, content)?;
     }
     Ok(())
 }
@@ -347,21 +449,36 @@ fn convert_crate_dir_no_std_core(crate_dir: &Path, write: bool, alloc: blaze_own
         return Err(format!("no src/ directory in {}", crate_dir.display()));
     }
     let snap = load_workspace(crate_dir)?;
-    let is_proc_macro = snap.files.get("Cargo.toml").is_some_and(|toml| {
-        blaze_toml::Document::with_parsed(toml, blaze_toml::Limits::CARGO, alloc, |doc| {
-            doc.root().get("lib").and_then(|lib| lib.get("proc-macro")).and_then(|v| v.as_bool()).unwrap_or(false)
-        })
-        .unwrap_or(false)
-    });
+    if let Some(nested) = snap.files.keys().find(|p| p.starts_with("src/") && p.ends_with("/Cargo.toml")) {
+        return Err(format!("nested crate at {nested} under {}", crate_dir.display()));
+    }
+    let toml = snap.files.get("Cargo.toml").ok_or_else(|| format!("missing {}/Cargo.toml", crate_dir.display()))?;
+    let is_proc_macro = blaze_toml::Document::with_parsed(toml, blaze_toml::Limits::CARGO, alloc, |doc| {
+        if doc.root().get("package").is_none() {
+            return Err("missing package");
+        }
+        let lib = doc.root().get("lib");
+        if let Some(path) = lib.as_ref().and_then(|lib| lib.get("path")) {
+            if path.as_str() != Some("src/lib.rs") {
+                return Err("unsupported lib.path");
+            }
+        }
+        match lib.and_then(|lib| lib.get("proc-macro").or_else(|| lib.get("proc_macro"))) {
+            Some(value) => value.as_bool().ok_or("invalid lib.proc-macro"),
+            None => Ok(false),
+        }
+    }).map_err(|e| format!("parse {}/Cargo.toml: {e:?}", crate_dir.display()))?
+        .map_err(|e| format!("{e} in {}/Cargo.toml", crate_dir.display()))?;
     let mut total_edits = 0usize;
     let mut any_remaining_std = is_proc_macro;
     let mut any_needs_alloc = false;
     let mut rewritten_files: BTreeMap<String, String> = BTreeMap::new();
 
     for (rel, content) in &snap.files {
-        if !rel.starts_with("src/") || !rel.ends_with(".rs") || rel.starts_with("src/bin/") || rel.contains("test") {
+        if !rel.starts_with("src/") || !rel.ends_with(".rs") || rel.starts_with("src/bin/") || rel == "src/main.rs" {
             continue;
         }
+        require_valid_source(rel, content)?;
         let (new_src, edits, rem_std, needs_alloc) = blaze_bstd_convert::rewrite::rewrite_rust_no_std_core(content);
         total_edits += edits;
         if rem_std {
@@ -392,9 +509,31 @@ fn convert_crate_dir_no_std_core(crate_dir: &Path, write: bool, alloc: blaze_own
     }
 
     if write {
+        let library = rewritten_files.get("src/lib.rs").or_else(|| snap.files.get("src/lib.rs"))
+            .ok_or_else(|| format!("{}: missing src/lib.rs", crate_dir.display()))?;
+        if any_remaining_std || !has_no_std_header(&syntax::SourceFile::parse(library, syntax::Edition::CURRENT).tree()) {
+            return Err(format!("{}: incomplete no_std library conversion, no files written", crate_dir.display()));
+        }
+        let mut planned = Vec::new();
         for (rel, content) in &rewritten_files {
+            require_valid_source(rel, content)?;
             let dest = crate_dir.join(rel);
-            fs::write(&dest, content).map_err(|e| format!("write {}: {e}", dest.display()))?;
+            let meta = fs::symlink_metadata(&dest).map_err(|e| format!("stat {}: {e}", dest.display()))?;
+            let current = fs::read_to_string(&dest).map_err(|e| format!("read {}: {e}", dest.display()))?;
+            if !meta.is_file() || meta.permissions().readonly() || snap.files.get(rel) != Some(&current) {
+                return Err(format!("source changed or unwritable: {}", dest.display()));
+            }
+            let tmp = dest.with_extension(format!("rs.{}.tmp", std::process::id()));
+            planned.push((tmp, dest, content, meta));
+        }
+        // Stage every file before publishing any. A failed write must never
+        // truncate the original or modify another hard link to that inode.
+        for (tmp, _, content, meta) in &planned {
+            write_new(tmp, content)?;
+            fs::set_permissions(tmp, meta.permissions()).map_err(|e| format!("chmod {}: {e}", tmp.display()))?;
+        }
+        for (tmp, dest, _, _) in planned {
+            fs::rename(&tmp, &dest).map_err(|e| format!("replace {} from {}: {e}", dest.display(), tmp.display()))?;
         }
     }
 
@@ -409,6 +548,22 @@ fn convert_crate_dir_no_std_core(crate_dir: &Path, write: bool, alloc: blaze_own
         if write { "WROTE" } else { "dry-run" }
     );
     Ok(())
+}
+
+fn require_valid_source(path: &str, content: &str) -> Result<(), String> {
+    let parsed = syntax::SourceFile::parse(content, syntax::Edition::CURRENT);
+    if let Some(error) = parsed.errors_with_bodies().first() {
+        return Err(format!("parse {path}: {error}"));
+    }
+    Ok(())
+}
+
+fn has_no_std_header(file: &syntax::SourceFile) -> bool {
+    file.syntax().children().filter_map(ast::Attr::cast).any(|attr| {
+        let text = attr.syntax().text().to_string();
+        let compact: String = text.split_whitespace().collect();
+        matches!(compact.as_str(), "#![no_std]" | "#![cfg_attr(not(test),no_std)]")
+    })
 }
 
 #[expect(
@@ -437,18 +592,19 @@ fn verify_converted_workspace(snap: &WorkspaceSnapshot, alloc: blaze_own::Alloc<
         } else if rel.ends_with(".rs") {
             rs_total += 1;
             let parsed = syntax::SourceFile::parse(content, syntax::Edition::CURRENT);
-            let errs = parsed.errors().len();
+            let errors = parsed.errors_with_bodies();
+            let errs = errors.len();
             if errs > 0 {
                 rs_parse_errors += 1;
                 if rs_error_samples.len() < 10 && !rel.ends_with("/sans_io_machines.rs") {
-                    let first = &parsed.errors()[0];
+                    let first = &errors[0];
                     let off: usize = first.range().start().into();
                     let line = blaze_bstd_convert::analyze::line_of_offset(content, off);
                     let snippet = content.lines().nth(line.saturating_sub(1)).unwrap_or("").trim();
                     rs_error_samples.push(format!("{rel}:{line}: {first} | `{snippet}`"));
                 }
             }
-            if rel.ends_with("/src/lib.rs") && (content.contains("#![no_std]") || content.contains("#![cfg_attr(not(test), no_std)]")) {
+            if (rel == "src/lib.rs" || rel.ends_with("/src/lib.rs")) && has_no_std_header(&parsed.tree()) {
                 no_std_crates += 1;
             }
             if rel.ends_with("/sans_io_machines.rs") {
@@ -456,22 +612,22 @@ fn verify_converted_workspace(snap: &WorkspaceSnapshot, alloc: blaze_own::Alloc<
                 if errs > 0 {
                     sm_parse_errors += 1;
                     if sm_error_samples.len() < 10 {
-                        let first = &parsed.errors()[0];
+                        let first = &errors[0];
                         let off: usize = first.range().start().into();
                         let line = blaze_bstd_convert::analyze::line_of_offset(content, off);
                         let snippet = content.lines().nth(line.saturating_sub(1)).unwrap_or("").trim();
                         sm_error_samples.push(format!("{rel}:{line}: {first} | `{snippet}`"));
                     }
                 }
-                if content.contains("unreachable!(\"bounded CFG") {
+                if parsed.tree().syntax().descendants().filter_map(ast::MacroCall::cast)
+                    .any(|call| call.syntax().text().to_string().starts_with("unreachable!(\"bounded CFG")) {
                     sm_bounded_unreachables += 1;
                 }
                 let mut seen = BTreeSet::new();
-                for line in content.lines() {
-                    let t = line.trim();
-                    if let Some(rest) = t.strip_prefix("pub struct ").or_else(|| t.strip_prefix("struct ")) {
-                        let name = rest.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').next().unwrap_or("");
-                        if name.ends_with("Machine") && !seen.insert(name.to_owned()) {
+                for item in parsed.tree().syntax().children().filter_map(ast::Struct::cast) {
+                    if let Some(ident) = item.name() {
+                        let name = ident.text().to_string();
+                        if name.ends_with("Machine") && !seen.insert(name) {
                             sm_duplicate_names += 1;
                         }
                     }
@@ -496,6 +652,10 @@ fn verify_converted_workspace(snap: &WorkspaceSnapshot, alloc: blaze_own::Alloc<
         for s in &rs_error_samples {
             println!("  - {s}");
         }
+    }
+    if toml_total == 0 || rs_total == 0 || toml_errors > 0 || rs_parse_errors > 0
+        || sm_duplicate_names > 0 || sm_bounded_unreachables > 0 {
+        return Err("verification failed or workspace is incomplete".to_owned());
     }
     Ok(())
 }

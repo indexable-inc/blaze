@@ -1,0 +1,38 @@
+{
+  "crate": "blaze-frost",
+  "status": "dirty",
+  "wave": 2,
+  "last_pr": 3914,
+  "fixed": [
+    {
+      "pr": 3914,
+      "lane": "H52",
+      "severity": "P1",
+      "summary": "Prevent FROST DKG threshold degradation by validating combined commitments and participant verification shares before round-two release",
+      "mechanism": "Validated combined polynomial commitments and per-participant verification shares prior to releasing round-two secret shares, rejected cancellation/degradation, retained the validated public package for round three, and removed Stage-0 let-chains.",
+      "files": [
+        "crates/blaze-frost/src/dealer.rs",
+        "crates/blaze-frost/src/dkg.rs",
+        "crates/blaze-frost/src/tests.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P2",
+      "summary": "Orphan crate with no in-tree consumer; wire into signing infrastructure or archive",
+      "files": [
+        "crates/blaze-frost/src/lib.rs"
+      ],
+      "blocked_by": "Consumer integration or deprecation decision"
+    }
+  ],
+  "placement": {
+    "optimal": false,
+    "split_candidates": [],
+    "notes": "Confirmed orphan crate with zero in-tree Cargo.toml or source consumers; cohesive standalone FROST threshold-signing implementation."
+  },
+  "conclusions": [
+    "All 8 source files audited with zero remaining confirmed P0/P1 defects (#3914). Constant-time execution, secret zeroization, and external RFC/test-vector execution remain unverified statically."
+  ]
+}

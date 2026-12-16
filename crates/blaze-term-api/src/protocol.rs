@@ -26,6 +26,42 @@ fn json_limits() -> Limits {
     Limits { most_bytes: MAX_MESSAGE_BYTES, ..Limits::SHIPPED }
 }
 
+// Map::insert shifts an ordered index. Bound that work on arbitrary JSON
+// without restricting the size of already sorted canonical attribute maps.
+fn read_message<'a>(raw: &[u8]) -> Result<Value<Alloc<'a>>, ApiError> using alloc: Alloc<'a> {
+    use blaze_json::{Event, Reader};
+    const MAX_UNSORTED_KEYS: usize = 4096;
+    let invalid = |e: blaze_json::Error| ApiError::InvalidJson(formatted(format_args!("{e}")));
+    if raw.len() > MAX_UNSORTED_KEYS * 4 {
+        let mut reader = Reader::new_in(raw, json_limits(), alloc).map_err(invalid)?;
+        let mut maps = JsonList::new_in(alloc);
+        while let Some(item) = reader.next().map_err(invalid)? {
+            match item.event {
+                Event::StartMap => maps.push((0usize, JsonText::new_in(alloc), true)),
+                Event::EndMap => {
+                    maps.pop().expect("reader balances objects");
+                }
+                Event::Key(key) => {
+                    let (count, previous, sorted) = maps.last_mut().expect("reader keys belong to objects");
+                    let current = key.to_string_in(alloc);
+                    *count += 1;
+                    *sorted &= previous.as_str() <= current.as_str();
+                    if *count > MAX_UNSORTED_KEYS && !*sorted {
+                        return Err(ApiError::CapacityExceeded {
+                            kind: "unsorted object keys",
+                            max: MAX_UNSORTED_KEYS,
+                        });
+                    }
+                    *previous = current;
+                }
+                Event::StartList | Event::EndList | Event::Null | Event::Bool(_)
+                | Event::Int(_) | Event::Float(_) | Event::Text(_) => {}
+            }
+        }
+    }
+    read_in(raw, json_limits(), alloc).map_err(invalid)
+}
+
 fn encode_json<'a>(val: &Value<Alloc<'a>>) -> String using alloc: Alloc<'a> {
     match to_string_in(val, COMPACT_INSERTION, alloc) {
         Ok(s) => String::from_str(s.as_str()),
@@ -53,10 +89,9 @@ pub(crate) fn apply_json<'a>(
         let err = ApiError::TooLarge { len: raw.len(), max: MAX_MESSAGE_BYTES };
         return (encode_error(err), false);
     }
-    let val = match read_in(raw, json_limits(), alloc) {
+    let val = match read_message(raw) {
         Ok(v) => v,
-        Err(e) => {
-            let err = ApiError::InvalidJson(formatted(format_args!("{e}")));
+        Err(err) => {
             return (encode_error(err), false);
         }
     };
@@ -72,15 +107,15 @@ pub(crate) fn apply_osc_7770<'a>(
     payload: &[u8],
     meta: ServerMeta<'_>,
 ) -> OscOutcome using alloc: Alloc<'a> {
-    let trimmed = trim_ascii_bytes(payload);
-    if trimmed.len() > MAX_MESSAGE_BYTES {
-        let err = ApiError::TooLarge { len: trimmed.len(), max: MAX_MESSAGE_BYTES };
+    if payload.len() > MAX_MESSAGE_BYTES {
+        let err = ApiError::TooLarge { len: payload.len(), max: MAX_MESSAGE_BYTES };
         return OscOutcome {
             mutated: false,
             reply_osc: None,
             response_json: encode_error(err),
         };
     }
+    let trimmed = trim_ascii_bytes(payload);
     if trimmed.is_empty() {
         let err = ApiError::InvalidField {
             field: "payload",
@@ -94,10 +129,9 @@ pub(crate) fn apply_osc_7770<'a>(
     }
 
     let (map, want_reply) = if trimmed.first() == Some(&b'{') {
-        let val = match read_in(trimmed, json_limits(), alloc) {
+        let val = match read_message(trimmed) {
             Ok(v) => v,
-            Err(e) => {
-                let err = ApiError::InvalidJson(formatted(format_args!("{e}")));
+            Err(err) => {
                 return OscOutcome {
                     mutated: false,
                     reply_osc: None,
@@ -350,15 +384,41 @@ fn handle_entity_list<'a>(
 }
 
 pub(crate) fn encode_snapshot<'a>(reg: &TermRegistry<'a>) -> String using alloc: Alloc<'a> {
+    snapshot_json(reg.revision(), sorted_symbols_list(reg.symbols()), sorted_entities_list(reg.entities(), None))
+}
+
+fn snapshot_json<'a>(
+    revision: u64,
+    symbols: Value<Alloc<'a>>,
+    entities: Value<Alloc<'a>>,
+) -> String using alloc: Alloc<'a> {
     let mut map = Map::with_capacity_in(4, alloc);
     insert_u64(&mut map, "version", u64::from(PROTOCOL_VERSION));
-    insert_u64(&mut map, "revision", reg.revision());
-    map.insert(JsonText::from_str_in("symbols", alloc), sorted_symbols_list(reg.symbols()));
-    map.insert(
-        JsonText::from_str_in("entities", alloc),
-        sorted_entities_list(reg.entities(), None),
-    );
+    insert_u64(&mut map, "revision", revision);
+    map.insert(JsonText::from_str_in("symbols", alloc), symbols);
+    map.insert(JsonText::from_str_in("entities", alloc), entities);
     encode_json(&Value::Map(map))
+}
+
+pub(crate) fn snapshot_envelope(revision: u64) -> usize using alloc: Alloc<'_> {
+    let empty = snapshot_json(revision, Value::List(JsonList::new_in(alloc)), Value::List(JsonList::new_in(alloc)));
+    let len = empty.len();
+    empty.free();
+    len
+}
+
+pub(crate) fn symbol_bytes(record: &SymbolRecord) -> usize using alloc: Alloc<'_> {
+    let json = encode_json(&symbol_to_value(record));
+    let len = json.len();
+    json.free();
+    len
+}
+
+pub(crate) fn entity_bytes(record: &EntityMeta) -> usize using alloc: Alloc<'_> {
+    let json = encode_json(&entity_to_value(record));
+    let len = json.len();
+    json.free();
+    len
 }
 
 pub(crate) fn decode_snapshot<'a>(
@@ -367,8 +427,7 @@ pub(crate) fn decode_snapshot<'a>(
     if raw.len() > MAX_MESSAGE_BYTES {
         return Err(ApiError::TooLarge { len: raw.len(), max: MAX_MESSAGE_BYTES });
     }
-    let val = read_in(raw, json_limits(), alloc)
-        .map_err(|e| ApiError::InvalidJson(formatted(format_args!("{e}"))))?;
+    let val = read_message(raw)?;
     let Some(root) = val.as_map() else {
         return Err(ApiError::InvalidJson(String::from_str("snapshot root must be an object")));
     };
@@ -487,12 +546,22 @@ pub(crate) fn decode_snapshot<'a>(
         }
     }
 
-    Ok(TermRegistry::from_validated_parts(
+    let mut revisions = LinearGuard::new(BTreeSet::new(), |s| s.drop_with(alloc));
+    for rev in symbols.iter().map(|s| s.revision).chain(entities.iter().map(|e| e.revision)) {
+        if rev == 0 || rev > revision || !revisions.insert(rev) {
+            return Err(ApiError::InvalidField {
+                field: "revision",
+                reason: String::from_str("record revisions must be unique and within 1..=registry revision"),
+            });
+        }
+    }
+
+    TermRegistry::from_validated_parts(
         alloc,
         revision,
         LinearGuard::dismiss(symbols),
         LinearGuard::dismiss(entities),
-    ))
+    )
 }
 
 fn sorted_symbols_list<'a>(symbols: &[SymbolRecord]) -> Value<Alloc<'a>> using alloc: Alloc<'a> {
@@ -590,8 +659,12 @@ fn entity_to_value<'a>(meta: &EntityMeta) -> Value<Alloc<'a>> using alloc: Alloc
     insert_str(&mut map, "kind", meta.id.kind.as_str());
     insert_str(&mut map, "id", meta.id.id.as_str());
     if let Some((dev, ino)) = meta.id.parse_file_dev_ino() {
-        insert_u64(&mut map, "dev", dev);
-        insert_u64(&mut map, "ino", ino);
+        // Opaque file IDs (including zero-padded numbers) must round-trip
+        // without introducing conflicting canonical dev/ino fields.
+        if crate::format_u64_pair(dev, ino, &mut [0; 48]) == meta.id.id.as_str() {
+            insert_u64(&mut map, "dev", dev);
+            insert_u64(&mut map, "ino", ino);
+        }
     }
     if let Some(sym) = &meta.symbol {
         insert_str(&mut map, "symbol", sym.as_str());
@@ -760,10 +833,26 @@ fn parse_compact_osc_kv<'a>(
         pairs.push((key, v));
     }
 
-    let mut map = Map::with_capacity_in(pairs.len() + 2, alloc);
+    // Normalize aliases before sorting. Map keeps a sorted index, so inserting
+    // reverse-ordered arbitrary keys directly would shift that index quadratically.
+    for pair in pairs.iter_mut() {
+        pair.0 = match pair.0 {
+            "cp" => "codepoint",
+            "png" => "data_b64",
+            "name" if op_value == Some("entity.bind") => "display_name",
+            key => key,
+        };
+    }
+    pairs.sort_unstable_by(|a, b| a.0.cmp(b.0));
+    if pairs.windows(2).any(|w| w[0].0 == w[1].0) {
+        return Err(ApiError::InvalidField {
+            field: "payload",
+            reason: String::from_str("duplicate compact key or alias"),
+        });
+    }
+    let mut map = Map::new_in(alloc);
     let mut attrs = Map::new_in(alloc);
     let mut want_reply = false;
-    let is_entity_bind = op_value == Some("entity.bind");
     let is_symbol_register = op_value == Some("symbol.register");
 
     for &(key, val) in pairs.iter() {
@@ -806,15 +895,6 @@ fn parse_compact_osc_kv<'a>(
                 })?;
                 insert_u64(&mut map, "ino", n);
             }
-            "cp" | "codepoint" => {
-                insert_str(&mut map, "codepoint", val);
-            }
-            "png" => {
-                insert_str(&mut map, "data_b64", val);
-            }
-            "name" if is_entity_bind => {
-                insert_str(&mut map, "display_name", val);
-            }
             other => {
                 insert_str(&mut map, other, val);
             }
@@ -822,6 +902,12 @@ fn parse_compact_osc_kv<'a>(
     }
 
     if !attrs.is_empty() {
+        if map.contains_key("attrs") {
+            return Err(ApiError::InvalidField {
+                field: "attrs",
+                reason: String::from_str("cannot combine attrs with attr.*"),
+            });
+        }
         map.insert(JsonText::from_str_in("attrs", alloc), Value::Map(attrs));
     }
 

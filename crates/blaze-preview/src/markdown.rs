@@ -308,12 +308,7 @@ pub fn parse_markdown_with_scheme(
         }
 
         // 5. GFM Pipe Table (`| H1 | H2 |` followed by `|---|---:|`)
-        if trimmed.contains('|')
-            && idx.saturating_add(1) < total
-            && let Some(aligns) = parse_gfm_table_sep(
-                raw_lines.get(idx.saturating_add(1)).copied().unwrap_or(""),
-            )
-        {
+        if let Some(aligns) = table_alignments(trimmed, raw_lines.get(idx + 1).copied()) {
             let header_cells = split_pipe_row(trimmed);
             let mut headers = Vec::with_capacity(header_cells.len());
             for cell in header_cells.iter() {
@@ -470,12 +465,7 @@ pub fn parse_markdown_with_scheme(
                 break;
             }
             // Don't swallow a GFM pipe table starting on the next line.
-            if nxt.contains('|')
-                && idx.saturating_add(1) < total
-                && let Some(alignments) = parse_gfm_table_sep(
-                    raw_lines.get(idx.saturating_add(1)).copied().unwrap_or(""),
-                )
-            {
+            if let Some(alignments) = table_alignments(nxt, raw_lines.get(idx + 1).copied()) {
                 alignments.free();
                 break;
             }
@@ -869,8 +859,11 @@ fn split_pipe_row<'s>(line: &'s str) -> Vec<&'s str> using alloc: Alloc<'_> {
     out
 }
 
-fn parse_gfm_table_sep(line: &str) -> Option<Vec<TextAlign>> using alloc: Alloc<'_> {
-    let trimmed = line.trim();
+fn table_alignments(header: &str, separator: Option<&str>) -> Option<Vec<TextAlign>> using alloc: Alloc<'_> {
+    if !header.contains('|') {
+        return None;
+    }
+    let trimmed = separator?.trim();
     if !trimmed.contains('-') || !trimmed.contains('|') {
         return None;
     }
@@ -892,7 +885,7 @@ fn parse_gfm_table_sep(line: &str) -> Option<Vec<TextAlign>> using alloc: Alloc<
         let align = match (left_colon, right_colon) {
             (true, true) => TextAlign::Center,
             (false, true) => TextAlign::Right,
-            _ => TextAlign::Left,
+            (true, false) | (false, false) => TextAlign::Left,
         };
         aligns.push(align);
     }
@@ -908,12 +901,11 @@ fn push_md_span(
     if text.is_empty() {
         return;
     }
-    if let Some(last) = spans.get_mut_at(spans.len().saturating_sub(1))
-        && last.style == style
-        && last.href.as_deref() == href
-    {
-        last.text.push_str(text);
-        return;
+    if let Some(last) = spans.get_mut_at(spans.len().saturating_sub(1)) {
+        if last.style == style && last.href.as_deref() == href {
+            last.text.push_str(text);
+            return;
+        }
     }
     spans.push(MdSpan {
         text: String::from_str(text),
@@ -957,97 +949,72 @@ pub fn parse_inline(text: &str) -> Vec<MdSpan> using alloc: Alloc<'_> {
     while i < len {
         let b = bytes.get(i).copied().unwrap_or(0);
 
-        // Inline HTML span (`<code>...</code>`, `<kbd>...</kbd>`, `<a href="...">...</a>`, `<b>`, `<i>`, `<s>`)
-        if b == b'<'
-            && let Some(end) = next_tag_end(text, i, &mut tag_end)
-            && let Some((span_text, style, href, advance)) =
-                try_parse_inline_html(text, i, end, &mut missing_close)
-        {
-            push_md_span(&mut out, span_text.as_str(), style, href.as_deref());
-            span_text.free();
-            href.drop_with(alloc);
-            i = i.saturating_add(advance);
-            continue;
+        // Each branch advances over complete ASCII delimiters or falls through
+        // to one scalar. Keep failed searches memoized across the paragraph.
+        let rest = &text[i..];
+        if b == b'<' {
+            if let Some(end) = next_tag_end(text, i, &mut tag_end) {
+                if let Some((span_text, style, href, advance)) =
+                    try_parse_inline_html(text, i, end, &mut missing_close)
+                {
+                    push_md_span(&mut out, span_text.as_str(), style, href.as_deref());
+                    span_text.free();
+                    href.drop_with(alloc);
+                    i += advance;
+                    continue;
+                }
+            }
         }
 
-        // Inline code `` `...` ``
-        if b == b'`'
-            && let Some(after) = text.get(i.saturating_add(1)..)
-            && let Some(rel) = after.find('`')
-        {
-            let content = after.get(..rel).unwrap_or("");
-            push_md_span(&mut out, content, MdStyle::Code, None);
-            i = i.saturating_add(rel).saturating_add(2);
-            continue;
-        }
-
-        // Bold `**...**`
-        if b == b'*'
-            && bytes.get(i.saturating_add(1)).copied() == Some(b'*')
-            && let Some(after) = text.get(i.saturating_add(2)..)
-            && let Some(rel) = after.find("**")
-            && rel > 0
-        {
-            let inner = decode_entities(after.get(..rel).unwrap_or(""));
-            push_md_span(&mut out, inner.as_str(), MdStyle::Bold, None);
-            inner.free();
-            i = i.saturating_add(rel).saturating_add(4);
-            continue;
-        }
-
-        // Strikethrough `~~...~~`
-        if b == b'~'
-            && bytes.get(i.saturating_add(1)).copied() == Some(b'~')
-            && let Some(after) = text.get(i.saturating_add(2)..)
-            && let Some(rel) = after.find("~~")
-            && rel > 0
-        {
-            let inner = decode_entities(after.get(..rel).unwrap_or(""));
-            push_md_span(&mut out, inner.as_str(), MdStyle::Strike, None);
-            inner.free();
-            i = i.saturating_add(rel).saturating_add(4);
-            continue;
-        }
-
-        // Italic `*...*`
-        if b == b'*'
-            && let Some(after) = text.get(i.saturating_add(1)..)
-            && let Some(rel) = after.find('*')
-            && rel > 0
-        {
-            let inner = decode_entities(after.get(..rel).unwrap_or(""));
-            push_md_span(&mut out, inner.as_str(), MdStyle::Italic, None);
-            inner.free();
-            i = i.saturating_add(rel).saturating_add(2);
-            continue;
-        }
-
-        // Markdown link `[label](url)` -> render clean `label` in Link style with `href`!
-        if b == b'[' && links_possible {
-            if let Some(after_open) = text.get(i.saturating_add(1)..)
-                && let Some((raw_label, after_url)) = after_open.split_once("](")
-                && let Some((url, remaining)) = after_url.split_once(')')
-            {
-                let label = decode_entities(raw_label);
-                push_md_span(&mut out, label.as_str(), MdStyle::Link, Some(url));
-                label.free();
+        if b == b'`' {
+            if let Some((content, remaining)) = rest[1..].split_once('`') {
+                push_md_span(&mut out, content, MdStyle::Code, None);
                 i = len - remaining.len();
                 continue;
+            }
+        }
+
+        if b == b'*' || b == b'~' {
+            let (delimiter, style) = if rest.starts_with("**") {
+                ("**", MdStyle::Bold)
+            } else if b == b'~' {
+                ("~~", MdStyle::Strike)
+            } else {
+                ("*", MdStyle::Italic)
+            };
+            let pair = rest.strip_prefix(delimiter).and_then(|tail| tail.split_once(delimiter));
+            if let Some((content, remaining)) = pair {
+                if !content.is_empty() {
+                    let inner = decode_entities(content);
+                    push_md_span(&mut out, inner.as_str(), style, None);
+                    inner.free();
+                    i = len - remaining.len();
+                    continue;
+                }
+            }
+        }
+
+        if b == b'[' && links_possible {
+            if let Some((raw_label, after_url)) = rest[1..].split_once("](") {
+                if let Some((url, remaining)) = after_url.split_once(')') {
+                    let label = decode_entities(raw_label);
+                    push_md_span(&mut out, label.as_str(), MdStyle::Link, Some(url));
+                    label.free();
+                    i = len - remaining.len();
+                    continue;
+                }
             }
             links_possible = false;
         }
 
-        // HTML entity `&...;` inside plain prose
-        if b == b'&'
-            && let Some(rest) = text.get(i..)
-            && let Some(semi) = rest.bytes().take(32).position(|c| c == b';')
-        {
-            let raw_ent = rest.get(..=semi).unwrap_or("");
-            let decoded = decode_entities(raw_ent);
-            push_md_span(&mut out, decoded.as_str(), MdStyle::Plain, None);
-            decoded.free();
-            i = i.saturating_add(semi).saturating_add(1);
-            continue;
+        if b == b'&' {
+            if let Some(semi) = rest.bytes().take(32).position(|c| c == b';') {
+                let decoded = decode_entities(&rest[..=semi]);
+                push_md_span(&mut out, decoded.as_str(), MdStyle::Plain, None);
+                decoded.free();
+                i += semi + 1;
+                continue;
+            }
         }
 
         let ch_len = text

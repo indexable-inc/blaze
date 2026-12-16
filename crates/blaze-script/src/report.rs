@@ -53,6 +53,7 @@ impl Verdict {
 }
 
 /// One of an outcome's numbers: `int | float | str | bool | None`.
+/// Unsigned counts above `i64::MAX` use their exact decimal string in both text and JSON.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Number {
     Int(i64),
@@ -63,6 +64,14 @@ pub enum Number {
 }
 
 impl Number {
+    // The public integer variant is signed. Never publish a different measurement.
+    fn unsigned(n: impl TryInto<i64> + std::fmt::Display + Copy) -> Number {
+        match n.try_into() {
+            Ok(value) => Number::Int(value),
+            Err(_) => Number::Str(n.to_string()),
+        }
+    }
+
     /// `str(v)`, as an f-string writes it.
     pub fn shown(&self) -> String {
         match self {
@@ -97,13 +106,13 @@ impl From<i64> for Number {
 
 impl From<usize> for Number {
     fn from(n: usize) -> Number {
-        Number::Int(i64::try_from(n).unwrap_or(i64::MAX))
+        Number::unsigned(n)
     }
 }
 
 impl From<u64> for Number {
     fn from(n: u64) -> Number {
-        Number::Int(i64::try_from(n).unwrap_or(i64::MAX))
+        Number::unsigned(n)
     }
 }
 
@@ -184,7 +193,8 @@ fn said_by(argv: &[&str]) -> Result<String, String> {
 /// The last commit of the checkout, or why it could not be read.
 pub fn commit() -> Result<String, String> {
     let root = root();
-    said_by(&["git", "-C", &root.display().to_string(), "rev-parse", "HEAD"])
+    let path = root.to_str().ok_or("checkout path is not UTF-8")?;
+    said_by(&["git", "-C", path, "rev-parse", "HEAD"])
 }
 
 #[cfg(target_os = "linux")]
@@ -217,11 +227,11 @@ fn cpu_count() -> Result<i64, String> {
 #[cfg(target_os = "linux")]
 fn cores() -> Result<i64, String> {
     unsafe extern "C" {
-        fn sched_getaffinity(pid: std::ffi::c_int, size: usize, mask: *mut u8) -> std::ffi::c_int;
+        fn sched_getaffinity(pid: std::ffi::c_int, size: usize, mask: *mut std::ffi::c_ulong) -> std::ffi::c_int;
     }
-    let mut mask = [0u8; 128];
-    // SAFETY: the mask is 128 bytes, the size given; pid 0 is this process.
-    if unsafe { sched_getaffinity(0, mask.len(), mask.as_mut_ptr()) } != 0 {
+    let mut mask = [std::ffi::c_ulong::MIN; 128 / std::mem::size_of::<std::ffi::c_ulong>()];
+    // SAFETY: cpu_set_t is 1024 bits aligned for unsigned long. Pass the full byte size.
+    if unsafe { sched_getaffinity(0, std::mem::size_of_val(&mask), mask.as_mut_ptr()) } != 0 {
         return Err(format!("sched_getaffinity of this process: {}", std::io::Error::last_os_error()));
     }
     Ok(mask.iter().map(|b| i64::from(b.count_ones())).sum())
@@ -242,7 +252,8 @@ fn uname(flag: &str) -> Result<String, String> {
 fn memory_gib() -> Result<f64, String> {
     let text = std::fs::read_to_string("/proc/meminfo").map_err(|e| crate::os_error(&e, "/proc/meminfo"))?;
     let line = text.lines().find(|line| line.starts_with("MemTotal:")).ok_or("/proc/meminfo has no MemTotal line")?;
-    let kb = line.split_whitespace().nth(1).and_then(|it| it.parse::<u64>().ok()).ok_or_else(|| format!("/proc/meminfo's {line:?} holds no count of kB"))?;
+    let count = line.split_whitespace().nth(1).ok_or("/proc/meminfo has no MemTotal count")?;
+    let kb = count.parse::<u64>().map_err(|e| format!("/proc/meminfo's {line:?} holds no count of kB: {e}"))?;
     Ok(crate::py_round(kb as f64 / f64::from(1u32 << 20), 1))
 }
 
@@ -267,9 +278,12 @@ pub fn host() -> Value {
     out.put("cores", fact(cores().map(|it| json::of(&it))));
     out.put("machine_cores", fact(cpu_count().map(|it| json::of(&it))));
     out.put("memory_gib", fact(memory_gib().map(|f| Number::Float(f).to_value())));
-    #[allow(clippy::disallowed_methods, reason = "report.py's field, read where it is used as the Python read it")]
-    let name = std::env::var("BLAZE_BENCH_MACHINE").ok();
-    out.put("name", json::of(&name));
+    let name = match std::env::var("BLAZE_BENCH_MACHINE") {
+        Ok(value) => json::text(&value),
+        Err(std::env::VarError::NotPresent) => Value::Null,
+        Err(std::env::VarError::NotUnicode(_)) => unreadable("BLAZE_BENCH_MACHINE is not UTF-8".to_owned()),
+    };
+    out.put("name", name);
     Value::Map(out)
 }
 

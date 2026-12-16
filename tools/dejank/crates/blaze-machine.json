@@ -1,0 +1,75 @@
+{
+  "crate": "blaze-machine",
+  "status": "dirty",
+  "wave": 2,
+  "last_pr": 3914,
+  "fixed": [
+    {
+      "pr": 3914,
+      "lane": "H52",
+      "severity": "P0",
+      "summary": "Prevent premature DMA reclamation and cross-frame DMA ticket completion in TaskFrame",
+      "mechanism": "Blocked busy arena access, retained abandoned busy storage on Drop, dropped state before arena, replaced const-fn Option::expect with explicit match, and assigned a unique atomic frame_id to each TaskFrame/DmaTicket so cross-frame completions panic instead of decrementing the wrong frame.",
+      "files": [
+        "crates/blaze-machine/src/task_frame.rs"
+      ]
+    },
+    {
+      "pr": 3914,
+      "lane": "H52",
+      "severity": "P0",
+      "summary": "Prevent duplicate live effects and replay divergence bugs in durable execution",
+      "mechanism": "Reserved journal capacity before submission, recorded cancellation outcomes, retained unmatched requests on uncertain failures, finalized inner handlers before replay validation, and fixed zero-step snapshots, codec length/schema validation, and cleanup hibernation.",
+      "files": [
+        "crates/blaze-machine/src/durable.rs",
+        "crates/blaze-machine/src/lib.rs",
+        "crates/blaze-machine/src/record.rs"
+      ]
+    },
+    {
+      "pr": 3914,
+      "lane": "H52",
+      "severity": "P1",
+      "summary": "Prevent cross-ring lease confusion, cancel-budget replenishment, fuel-exhaustion lease leaks, and automata/graph verification bugs",
+      "mechanism": "Added unique atomic ring_id within 12-byte LeasedBuf and propagated LeaseError on invalid discard (lease.rs); prevented repeated cancellation from replenishing cleanup budgets and added Handler::discard reclamation (lib.rs, lease.rs, record.rs, durable.rs); rejected unrepresentable batch indices, invalid coroutine ordinals, and busy DMA ticket rollover (lib.rs, task_frame.rs); hardened terminal-entry leak/cyclic cleanup/Lean emission checks (graph.rs), Buchi fairness/nested obligations/dead-state/witness/overflow checks (buchi.rs), indexed Myhill-Nerode proof verification (myhill_nerode.rs), and script/recorder fidelity (script.rs, record.rs).",
+      "files": [
+        "crates/blaze-machine/src/buchi.rs",
+        "crates/blaze-machine/src/durable.rs",
+        "crates/blaze-machine/src/graph.rs",
+        "crates/blaze-machine/src/lease.rs",
+        "crates/blaze-machine/src/lib.rs",
+        "crates/blaze-machine/src/myhill_nerode.rs",
+        "crates/blaze-machine/src/record.rs",
+        "crates/blaze-machine/src/script.rs",
+        "crates/blaze-machine/src/task_frame.rs",
+        "crates/blaze-machine/src/tests.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P2",
+      "summary": "race.rs excluded from H52 scope (owned by HC12); sync status after HC12 lands and evaluate splitting durable/myhill_nerode/tests",
+      "files": [
+        "crates/blaze-machine/src/race.rs",
+        "crates/blaze-machine/src/durable.rs",
+        "crates/blaze-machine/src/myhill_nerode.rs"
+      ],
+      "blocked_by": "HC12 race.rs audit and follow-up module split"
+    }
+  ],
+  "placement": {
+    "optimal": false,
+    "split_candidates": [
+      "durable.rs codec and journal logic",
+      "myhill_nerode.rs independent proof verifier",
+      "tests.rs subsystem suites"
+    ],
+    "notes": "Active core sans-IO state machine crate with 14+ workspace consumers. All 10 non-race.rs files cleared of P0/P1 in H52 (#3914); race.rs strictly untouched for HC12."
+  },
+  "conclusions": [
+    "Preserved #![no_std] and #![forbid(unsafe_code)]; removed let-chains, lint allowances, and finite-enum wildcards across all 10 audited files (#3914).",
+    "TaskFrame cross-frame DMA completion (P0) and BufferRing cross-ring lease identity (P1) are closed by construction via unique atomic frame_id/ring_id tags while keeping TaskFrame::new const and LeasedBuf <= 12 bytes (#3914).",
+    "crates/blaze-machine/src/race.rs was intentionally excluded from H52 (owned by HC12)."
+  ]
+}

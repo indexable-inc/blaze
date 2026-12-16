@@ -145,6 +145,21 @@ fn replacement_expands_groups_as_the_regex_crate_does() {
     assert_eq!(named.capture_names().collect::<Vec<_>>(), [None, None, Some("n")]);
     let caps = named.captures("abc").unwrap_or_else(|| panic!("matches"));
     assert_eq!((&caps["n"], caps.name("n").map(|m| m.range())), ("b", Some(1..2)));
+    let wraps_to_zero = usize::MAX / 2 + 1;
+    assert_eq!(caps.get(wraps_to_zero), None);
+    assert_eq!(replaced("x", "x", &format!("${wraps_to_zero}")), "");
+    assert_eq!(replaced("x", "x", "${${$0"), "${${x");
+}
+
+#[test]
+fn repeated_empty_trees_and_capture_banks_are_bounded() {
+    assert_eq!(
+        groups("a(?:(x){0}(?:)){4294967295}b", "ab"),
+        Some(vec![Some("ab".to_owned()), None])
+    );
+    let pattern = "()".repeat(1024);
+    let error = Regex::with_limit(&pattern, usize::MAX).unwrap_err();
+    assert!(matches!(error.kind(), ErrorKind::TooBig { .. }));
 }
 
 #[test]
@@ -178,6 +193,7 @@ fn what_the_matcher_does_not_take_is_refused_by_name() {
         ("a)", ErrorKind::UnopenedGroup),
         ("[a", ErrorKind::UnclosedClass),
         ("[[:alpha:]]", ErrorKind::NestedClass),
+        ("[A-[]", ErrorKind::NestedClass),
         ("[a&&b]", ErrorKind::ClassSetOperation),
         ("[z-a]", ErrorKind::BadRange { from: 'z', to: 'a' }),
         ("[a-\\d]", ErrorKind::PerlClassInRange),

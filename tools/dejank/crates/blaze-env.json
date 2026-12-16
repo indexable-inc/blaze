@@ -1,0 +1,46 @@
+{
+  "crate": "blaze-env",
+  "status": "dirty",
+  "wave": 2,
+  "last_pr": 3914,
+  "fixed": [
+    {
+      "pr": 3914,
+      "lane": "H52",
+      "severity": "P1",
+      "summary": "Enforce canonical lockfile seals, artifact/capability binding, safe direnv escaping, iterative DSL evaluation, sorted indexing, and target/freshness validation",
+      "mechanism": "Required decoded lockfiles to reproduce their canonical seal while accepting valid custom capability digests (lock.rs); bound manifest entries to verified artifacts and digest-derived store paths (lock.rs, update.rs); hardened env-key validation, cache path validation, Fish exit status, and literal PATH removal (direnv.rs); replaced recursive DSL block evaluation with iterative scoped state preserving explicit terminal returns and deterministic sorting (dsl.rs); fixed generation ancestry/target switches/sysctl removals (generation.rs); replaced quadratic scans with sorted binary-search indexes (direnv.rs, generation.rs, update.rs); hardened freshness JSON/timestamp/prerelease checks (freshness.rs) and separated GNU vs musl targets (types.rs).",
+      "files": [
+        "crates/blaze-env/src/direnv.rs",
+        "crates/blaze-env/src/dsl.rs",
+        "crates/blaze-env/src/freshness.rs",
+        "crates/blaze-env/src/generation.rs",
+        "crates/blaze-env/src/lock.rs",
+        "crates/blaze-env/src/tests.rs",
+        "crates/blaze-env/src/types.rs",
+        "crates/blaze-env/src/update.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P2",
+      "summary": "Split dsl.rs into models, lexer/parser, and evaluator; external blaze-tool-env still synthesizes artifact receipts/attestations",
+      "files": [
+        "crates/blaze-env/src/dsl.rs"
+      ],
+      "blocked_by": "External provenance wiring in blaze-tool-env and follow-up dsl.rs split"
+    }
+  ],
+  "placement": {
+    "optimal": false,
+    "split_candidates": [
+      "dsl.rs into configuration models, lexer/parser, and evaluator"
+    ],
+    "notes": "Live sans-IO #![no_std] environment crate consumed by blaze-tool-env and blaze-cli."
+  },
+  "conclusions": [
+    "All 9 source files audited and cleared of in-crate P0/P1 defects; #![no_std] and #![forbid(unsafe_code)] preserved and Stage-0 incompatibilities removed (#3914).",
+    "End-to-end release attestation remains blocked outside blaze-env in blaze-tool-env."
+  ]
+}

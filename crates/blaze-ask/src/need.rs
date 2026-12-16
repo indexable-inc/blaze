@@ -128,7 +128,7 @@ impl Fact {
     pub const fn record(self) -> Record {
         match self {
             Fact::HiddenType | Fact::ConstValue => Record::Body,
-            _ => Record::Item,
+            Fact::Head | Fact::Members | Fact::ImplsOf | Fact::Inherent | Fact::Lang | Fact::Outline => Record::Item,
         }
     }
 

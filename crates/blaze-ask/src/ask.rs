@@ -339,12 +339,12 @@ impl<'t, A: Allocator + Clone, F> Asker<'t, A, F> {
     }
 
     /// Goes on after [`Asked::Parked`] (once woken) or [`Asked::Yielded`].
+    /// Always wait for the wake callback after parking. A running claim keeps its
+    /// original waiter link, but the table can show a completed claim before the
+    /// publisher has detached the task's link for reuse.
     pub fn resume<M: Maker<Frame = F>>(&mut self, maker: &mut M, fuel: u32, wake: &mut dyn FnMut(TaskId)) -> Result<Asked, AskError<A>> {
-        let out = match core::mem::replace(&mut self.state, State::Busy) {
-            State::Idle => {
-                self.state = State::Idle;
-                return Err(AskError::Idle);
-            }
+        let out = match self.state {
+            State::Idle => return Err(AskError::Idle),
             State::Busy => self.drive(maker, fuel, wake),
             State::Parked { on } => match self.meet(maker, on, wake) {
                 Ok(Met::Given(g)) => match self.stack.last_mut() {
@@ -357,10 +357,7 @@ impl<'t, A: Allocator + Clone, F> Asker<'t, A, F> {
                         Ok(Asked::Ready(g))
                     }
                 },
-                Ok(Met::Parked) => {
-                    self.state = State::Parked { on };
-                    Ok(Asked::Parked { on })
-                }
+                Ok(Met::Parked) => Ok(Asked::Parked { on }),
                 Ok(Met::Pushed) => self.drive(maker, fuel, wake),
                 Err(e) => Err(e),
             },
@@ -389,6 +386,7 @@ impl<'t, A: Allocator + Clone, F> Asker<'t, A, F> {
 
     /// Steps the top frame until the stack empties, the asker parks, or the fuel is spent.
     fn drive<M: Maker<Frame = F>>(&mut self, maker: &mut M, fuel: u32, wake: &mut dyn FnMut(TaskId)) -> Result<Asked, AskError<A>> {
+        self.state = State::Busy;
         for _ in 0..fuel {
             let Some(top) = self.stack.last_mut() else {
                 self.state = State::Idle;
@@ -417,7 +415,7 @@ impl<'t, A: Allocator + Clone, F> Asker<'t, A, F> {
                     }
                     continue;
                 }
-                _ => return Err(AskError::Word { need, step }),
+                Step::Made(_) | Step::Failed(_) => return Err(AskError::Word { need, step }),
             };
             let Some(frame) = self.stack.pop() else { return Err(AskError::Idle) };
             match word {
@@ -441,30 +439,39 @@ impl<'t, A: Allocator + Clone, F> Asker<'t, A, F> {
 
     /// Meets `need`: read, pushed to be made here, or parked on.
     fn meet<M: Maker<Frame = F>>(&mut self, maker: &mut M, need: Need, wake: &mut dyn FnMut(TaskId)) -> Result<Met, AskError<A>> {
-        if let Some(pos) = self.stack.iter().position(|f| f.need == need) {
-            return Err(self.local_cycle(pos));
-        }
         let board: &'t Board<A> = self.board;
         let claimed = board.table.claim(need.key().claim_key(), self.me).map_err(|why| AskError::Table { need, why })?;
         match claimed {
             Claimed::Mine(claim) => self.push(maker, need, Some(claim), wake),
             Claimed::Done { value, .. } => {
                 if self.plant == Plant::MakeWhatIsDone {
+                    if let Some(pos) = self.stack.iter().position(|f| f.need == need) {
+                        return Err(self.local_cycle(pos));
+                    }
                     return self.push(maker, need, None, wake);
                 }
                 self.counts.read += 1;
                 Ok(Met::Given(Given::of(value)))
             }
             Claimed::Running { at, owner } => {
-                if self.plant == Plant::ReadRunning {
-                    return Ok(Met::Given(Given::Made(0)));
-                }
                 if owner == self.me {
-                    // Every slot this task owns is on its stack, and the stack was searched:
-                    // only a frame made without its claim (a plant) gets here.
+                    // The table already indexes all active frames. Walk the stack only
+                    // to report a cycle, never for each link in an acyclic chain.
+                    if let Some(pos) = self.stack.iter().position(|f| f.need == need) {
+                        return Err(self.local_cycle(pos));
+                    }
+                    // A nested asker can share this task's id.
                     let mut needs = Vec::new_in(self.alloc.clone());
                     needs.push(need);
                     return Err(self.planted_names(needs));
+                }
+                if self.plant == Plant::ReadRunning {
+                    return Ok(Met::Given(Given::Made(0)));
+                }
+                // A premature resume still owns its waiter link. Enqueuing again
+                // would link the waiter list back to itself and hang publication.
+                if matches!(self.state, State::Parked { .. }) {
+                    return Ok(Met::Parked);
                 }
                 match board.table.wait(at, self.me).map_err(|why| AskError::Table { need, why })? {
                     Waited::Parked => {
@@ -497,7 +504,7 @@ impl<'t, A: Allocator + Clone, F> Asker<'t, A, F> {
         }
         let state = maker.start(need);
         self.stack.push(Frame { need, claim, state, given: None });
-        let depth = u32::from_le_bytes(self.stack.len().to_le_bytes()[..4].try_into().expect("four low bytes"));
+        let depth = u32::try_from(self.stack.len()).unwrap_or(u32::MAX);
         self.counts.deepest = self.counts.deepest.max(depth);
         Ok(Met::Pushed)
     }
@@ -515,10 +522,10 @@ impl<'t, A: Allocator + Clone, F> Asker<'t, A, F> {
     /// frames, from its top down to the chain's slot (bounded by the board's slots).
     fn chain_cycle(&self, at: At, need: Need) -> AskError<A> {
         let mut needs = Vec::new_in(self.alloc.clone());
-        let most = self.board.slots.len();
+        let mut left = self.board.slots.len();
         for (slot, owner) in self.board.table.chain(at) {
             let mut cur = if owner == self.me { self.top_slot() } else { self.board.top(owner) };
-            let mut left = most;
+            let start = needs.len();
             while let Some(c) = cur {
                 if left == 0 {
                     break;
@@ -531,7 +538,11 @@ impl<'t, A: Allocator + Clone, F> Asker<'t, A, F> {
                 }
                 cur = parent;
             }
+            // Owners are visited in dependency order, frames in reverse order.
+            // Put both in dependency order before reversing the entire cycle.
+            needs.as_mut_slice()[start..].reverse();
         }
+        needs.reverse();
         if needs.is_empty() {
             needs.push(need);
         }

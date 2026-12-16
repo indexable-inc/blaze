@@ -1,6 +1,5 @@
-//! What a repository script needs, and nothing of blaze's (docs/plan/design/scripts.md,
-//! "Tier 0"): the pinned released blaze builds this crate and the scripts of `scripts/`, so it
-//! depends on no crate of `crates/` and uses no feature that release lacks.
+//! Shared repository script support (docs/plan/design/scripts.md, "Tier 0").
+//! The pinned release builds this crate, its dependencies and the scripts in `scripts/`.
 //!
 //! - [`input`]: a script's one typed input (AGENTS.md rule scripts-take-typed-input), with the
 //!   refusals `tools/typed-input` gave, word for word.
@@ -51,11 +50,10 @@ pub mod report;
 pub mod toml;
 
 use std::{
-    io::Read,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::atomic::{AtomicU32, Ordering},
-    time::{Duration, Instant},
+    sync::atomic::{AtomicUsize, Ordering},
+    time::Duration,
 };
 
 pub use json::{Map, Put, Value};
@@ -68,7 +66,6 @@ pub fn fail(script: &str, message: &str) -> ! {
 }
 
 /// Directories to remove at exit when they are empty (`atexit.register(os.rmdir...)`).
-#[allow(clippy::disallowed_types, reason = "blaze-script depends on no crate of crates/ (blaze_core::lock is blaze's)")]
 #[expect(
     blaze::process_static,
     reason = "a script process's directories to remove at exit: a handful per run, and the process is one script's run"
@@ -87,7 +84,6 @@ pub fn exit(status: i32) -> ! {
     for path in held.iter().rev() {
         let _ = std::fs::remove_dir(path);
     }
-    #[allow(clippy::disallowed_methods, reason = "a script's status is its interface, as Python's sys.exit")]
     std::process::exit(status)
 }
 
@@ -95,19 +91,19 @@ pub fn exit(status: i32) -> ! {
 /// the results in the items' order, each as soon as it and all before it are done (as a loop over
 /// `ThreadPoolExecutor` futures in submission order).
 pub fn fan_out<T: Sync, R: Send>(jobs: usize, items: &[T], f: impl Fn(&T) -> R + Sync, mut emit: impl FnMut(R)) {
-    let next = AtomicU32::new(0);
+    let next = AtomicUsize::new(0);
     let f = &f;
     let next = &next;
     std::thread::scope(|scope| {
-        #[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "blaze-script depends on no crate of crates/ (crossbeam is blaze's)")]
         let (tx, rx) = std::sync::mpsc::channel::<(usize, R)>();
         for n in 0..jobs.clamp(1, items.len().max(1)) {
             let tx = tx.clone();
             let worker = move || {
-                loop {
-                    let i = next.fetch_add(1, Ordering::Relaxed) as usize;
-                    let Some(item) = items.get(i) else { break };
-                    if tx.send((i, f(item))).is_err() {
+                // Only index ownership is shared here. The channel publishes each result.
+                while let Ok(i) = next.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |i| {
+                    (i < items.len()).then(|| i + 1)
+                }) {
+                    if tx.send((i, f(&items[i]))).is_err() {
                         break;
                     }
                 }
@@ -136,7 +132,11 @@ pub fn fan_out<T: Sync, R: Send>(jobs: usize, items: &[T], f: impl Fn(&T) -> R +
 /// `round(x, digits)` of a float, as Python rounds: to the nearest of the decimal places, the
 /// exact binary value deciding.
 pub fn py_round(x: f64, digits: usize) -> f64 {
-    format!("{x:.digits$}").parse().unwrap_or(x)
+    // Every finite binary64 is an integer multiple of 2^-1074.
+    if digits >= 1074 || !x.is_finite() {
+        return x;
+    }
+    format!("{x:.digits$}").parse().expect("a formatted finite decimal parses as f64")
 }
 
 /// `time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())`: now, in UTC, to the second.
@@ -195,8 +195,6 @@ impl Ran {
 /// that could not be started, with why.
 pub fn run(argv: &[&str], cwd: &Path) -> Result<Ran, String> {
     let (program, args) = argv.split_first().ok_or_else(|| "no program to run".to_owned())?;
-    // The workspace's `toolchain::command` is a crate of blaze's; this crate may depend on none.
-    #[allow(clippy::disallowed_methods, reason = "the one place a script starts a program; `cwd` is always given")]
     let mut command = Command::new(program);
     let done = command
         .args(args)
@@ -211,7 +209,6 @@ pub fn run(argv: &[&str], cwd: &Path) -> Result<Ran, String> {
 /// `subprocess.run(argv, cwd=cwd)`: its exit status, `-N` when signal N ended it.
 pub fn run_shown(argv: &[&str], cwd: &Path) -> Result<i32, String> {
     let (program, args) = argv.split_first().ok_or_else(|| "no program to run".to_owned())?;
-    #[allow(clippy::disallowed_methods, reason = "as `run`: a script starts a program here; `cwd` is always given")]
     let mut command = Command::new(program);
     let status = command
         .args(args)
@@ -221,60 +218,17 @@ pub fn run_shown(argv: &[&str], cwd: &Path) -> Result<i32, String> {
     Ok(exit_code(status))
 }
 
-/// Runs `argv` in `cwd` as [`run`] does, killing it when it has not ended within `limit`, as
-/// `subprocess.run(..., timeout=...)` and `asyncio.timeout` do: `Ok(None)` when it was killed.
+/// Runs `argv` as [`run`] does. The deadline covers the child and both output pipes,
+/// including pipes inherited by descendants. On timeout kill the group and return `Ok(None)`.
 pub fn run_within(argv: &[&str], cwd: &Path, limit: Duration) -> Result<Option<Ran>, String> {
     let (program, args) = argv.split_first().ok_or_else(|| "no program to run".to_owned())?;
-    #[allow(clippy::disallowed_methods, reason = "as `run`: a script starts a program here; `cwd` is always given")]
     let mut command = Command::new(program);
-    let mut child = command
-        .args(args)
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("{program} did not start in {}: {e}", cwd.display()))?;
-    // Both pipes are drained while it runs, so a program that writes much never blocks on one.
-    let drain = |pipe: Option<Box<dyn Read + Send>>| {
-        std::thread::spawn(move || -> std::io::Result<Vec<u8>> {
-            let mut bytes = Vec::new();
-            if let Some(mut pipe) = pipe {
-                pipe.read_to_end(&mut bytes)?;
-            }
-            Ok(bytes)
-        })
-    };
-    let stdout = drain(child.stdout.take().map(|it| Box::new(it) as Box<dyn Read + Send>));
-    let stderr = drain(child.stderr.take().map(|it| Box::new(it) as Box<dyn Read + Send>));
-    let deadline = Instant::now() + limit;
-    // Bounded: it ends at the deadline at the latest, polling every 20 ms.
-    let status = loop {
-        match child.try_wait().map_err(|e| format!("waiting for {program}: {e}"))? {
-            Some(status) => break Some(status),
-            None if Instant::now() >= deadline => break None,
-            None => std::thread::sleep(Duration::from_millis(20)),
-        }
-    };
-    let Some(status) = status else {
-        // A kill or a reap that fails may leave it running: said, never dropped.
-        child.kill().map_err(|e| format!("killing {program} at its deadline: {e}"))?;
-        child.wait().map_err(|e| format!("reaping {program} after killing it at its deadline: {e}"))?;
-        return Ok(None);
-    };
-    let stdout = joined(stdout, program, "standard output")?;
-    let stderr = joined(stderr, program, "standard error")?;
-    Ok(Some(Ran { status: exit_code(status), stdout, stderr }))
-}
-
-/// What a pipe's reader thread of `program` read of its `pipe`: all of it, or `Err` naming the
-/// pipe when the read failed or the reader panicked (never what it had read so far, as if it
-/// were all the program printed).
-fn joined(reader: std::thread::JoinHandle<std::io::Result<Vec<u8>>>, program: &str, pipe: &str) -> Result<Vec<u8>, String> {
-    match reader.join() {
-        Ok(Ok(bytes)) => Ok(bytes),
-        Ok(Err(e)) => Err(format!("reading the {pipe} of {program}: {e}")),
-        Err(_) => Err(format!("the reader of the {pipe} of {program} panicked: what it printed is not all read")),
+    command.args(args).current_dir(cwd);
+    match engine::capture(command, limit) {
+        Ok(engine::Ended::Exited { status, stdout, stderr, .. }) => Ok(Some(Ran { status, stdout, stderr })),
+        Ok(engine::Ended::TimedOut { .. }) => Ok(None),
+        Err(engine::Unran::Start(error)) => Err(format!("{program} did not start in {}: {error}", cwd.display())),
+        Err(engine::Unran::After { what, error }) => Err(format!("{program}: {what}: {error}")),
     }
 }
 
@@ -297,13 +251,14 @@ pub fn exit_code(status: std::process::ExitStatus) -> i32 {
     status.code().expect("an exit status off Unix is a code")
 }
 
-/// `git <args>` in `root`: its standard output, or `Err` with what it said when it failed.
+/// `git <args>` in `root`: its UTF-8 standard output, or `Err` on failure or invalid text.
+/// Callers use NUL-separated names as paths. Lossy decoding can identify a different file.
 pub fn git(root: &Path, args: &[&str]) -> Result<String, String> {
     let mut argv = vec!["git"];
     argv.extend_from_slice(args);
     let ran = run(&argv, root)?;
     match ran.status {
-        0 => Ok(ran.out()),
+        0 => String::from_utf8(ran.stdout).map_err(|e| format!("git output in {}: {}", root.display(), e.utf8_error())),
         status => Err(format!("git {} exited {status}: {}", args.join(" "), ran.err().trim())),
     }
 }
@@ -342,8 +297,6 @@ pub fn universal_newlines(text: String) -> String {
 /// the first `<dir>/<name>` along `PATH` (the default path when it is unset) that is a file
 /// this process may execute.
 pub fn which(name: &str) -> Option<PathBuf> {
-    #[allow(clippy::disallowed_methods, reason = "shutil.which reads the harness's own PATH")]
-    let path = std::env::var_os("PATH");
     let runnable = |at: &Path| {
         use std::os::unix::ffi::OsStrExt;
         let Ok(c) = std::ffi::CString::new(at.as_os_str().as_bytes()) else { return false };
@@ -353,7 +306,11 @@ pub fn which(name: &str) -> Option<PathBuf> {
     if name.contains('/') {
         return runnable(Path::new(name)).then(|| PathBuf::from(name));
     }
-    let dirs = path.unwrap_or_else(|| "/bin:/usr/bin".into());
+    let dirs = std::env::var_os("PATH").unwrap_or_else(|| "/bin:/usr/bin".into());
+    // An explicitly empty PATH disables lookup. Splitting it would search the cwd.
+    if dirs.is_empty() {
+        return None;
+    }
     std::env::split_paths(&dirs).map(|dir| dir.join(name)).find(|at| runnable(at))
 }
 
@@ -391,6 +348,7 @@ pub use blaze_core::temp::TempDir;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     #[test]
     fn a_run_past_its_deadline_is_killed() {
@@ -401,6 +359,8 @@ mod tests {
         let started = Instant::now();
         assert!(run_within(&["sleep", "5"], here, Duration::from_millis(200)).unwrap().is_none());
         assert!(started.elapsed() < Duration::from_secs(4));
+        // A shell that exits immediately leaves both pipes open in its background job.
+        assert!(run_within(&["sh", "-c", "sleep 5 & exit 0"], here, Duration::from_millis(200)).unwrap().is_none());
         // A signal is named by its number, as Python's `returncode` (it was -1 for any).
         let killed = run_within(&["sh", "-c", "kill -9 $$"], here, Duration::from_secs(10)).unwrap().unwrap();
         assert_eq!(killed.status, -9);
@@ -449,6 +409,7 @@ mod tests {
         assert_eq!(py_round(1.23456, 2), 1.23);
         assert_eq!(py_round(2.675, 2), 2.67);
         assert_eq!(py_round(0.5, 0), 0.0);
+        assert_eq!(py_round(0.5, usize::MAX), 0.5);
         assert_eq!(utc_of(0), "1970-01-01T00:00:00Z");
         assert_eq!(utc_of(1_762_819_200 + 3_661), "2025-11-11T01:01:01Z");
         assert_eq!(utc_of(951_782_400), "2000-02-29T00:00:00Z");

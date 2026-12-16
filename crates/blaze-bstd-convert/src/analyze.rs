@@ -24,7 +24,7 @@ use alloc::{
 use blaze_own::Alloc;
 use blaze_toml::{Document, Limits};
 use syntax::{
-    AstNode, Edition, SourceFile, SyntaxKind,
+    AstNode, AstToken, Edition, SourceFile, SyntaxKind,
     ast::{self, HasArgList, HasAttrs, HasName, HasVisibility},
 };
 
@@ -32,9 +32,6 @@ use crate::catalog::{
     DepDisposition, EffectKind, classify_call_effect, classify_macro_effect, is_c_interop_crate,
     is_cpp_interop_crate, is_io_handle_type, is_std_core_leaf, lookup_crate,
 };
-
-/// Upper bound on call-graph effect propagation iterations (`bounded-progress`).
-const MAX_CALLGRAPH_ITERS: usize = 64;
 
 /// A pure in-memory snapshot of a Rust workspace (`relative_path -> text`).
 #[derive(Debug, Clone, Default)]
@@ -381,37 +378,37 @@ pub struct WorkspaceAnalysis {
 pub fn analyze_workspace(snapshot: &WorkspaceSnapshot, alloc: Alloc<'_>) -> WorkspaceAnalysis {
     // 1. Discover every `Cargo.toml` with a `[package]` table (workspace crates).
     let mut crate_manifests: Vec<(String, String, String, bool, Vec<(String, DepSection, bool)>)> = Vec::new();
-    let mut workspace_crate_names: BTreeSet<String> = BTreeSet::new();
-
+    // Virtual and malformed manifests also form ownership boundaries. Never
+    // rewrite their sources as part of an enclosing package.
+    let mut owners = BTreeMap::new();
     for (path, text) in &snapshot.files {
-        if !path.ends_with("Cargo.toml") {
+        if path != "Cargo.toml" && !path.ends_with("/Cargo.toml") {
             continue;
         }
-        if let Some(parsed) = parse_crate_manifest(path, text, alloc) {
-            workspace_crate_names.insert(parsed.name.clone());
-            let dir = parent_dir(path);
-            crate_manifests.push((parsed.name, dir, path.clone(), parsed.is_proc_macro, parsed.deps));
-        }
+        let dir = parent_dir(path);
+        let owner = parse_crate_manifest(text, alloc).map(|parsed| {
+            let index = crate_manifests.len();
+            crate_manifests.push((parsed.name, dir.clone(), path.clone(), parsed.is_proc_macro, parsed.deps));
+            index
+        });
+        owners.insert(dir, owner);
     }
 
-    // Sort longest directory prefix first so nested crates claim their own `.rs` files.
-    let mut dirs_for_match: Vec<(&str, usize)> = crate_manifests
-        .iter()
-        .enumerate()
-        .map(|(idx, (_, dir, _, _, _))| (dir.as_str(), idx))
-        .collect();
-    dirs_for_match.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(b.0)));
-
     let mut crate_rs_files: Vec<Vec<String>> = vec![Vec::new(); crate_manifests.len()];
-    for path in snapshot.files.keys() {
-        if !path.ends_with(".rs") {
-            continue;
-        }
-        for (dir, idx) in &dirs_for_match {
-            if dir.is_empty() || path.starts_with(&format!("{dir}/")) {
-                crate_rs_files[*idx].push(path.clone());
+    for path in snapshot.files.keys().filter(|path| path.ends_with(".rs")) {
+        let mut rest = path.as_str();
+        loop {
+            let dir = rest.rsplit_once('/').map_or("", |(dir, _)| dir);
+            if let Some(owner) = owners.get(dir) {
+                if let Some(index) = owner {
+                    crate_rs_files[*index].push(path.clone());
+                }
                 break;
             }
+            if dir.is_empty() {
+                break;
+            }
+            rest = dir;
         }
     }
 
@@ -437,7 +434,7 @@ pub fn analyze_workspace(snapshot: &WorkspaceSnapshot, alloc: Alloc<'_>) -> Work
                     c_interop.is_cpp = true;
                 }
             }
-            let is_internal = has_path_or_ws || workspace_crate_names.contains(&pkg);
+            let is_internal = has_path_or_ws;
             let (disposition, target) = if is_internal {
                 (None, None)
             } else {
@@ -472,19 +469,25 @@ pub fn analyze_workspace(snapshot: &WorkspaceSnapshot, alloc: Alloc<'_>) -> Work
 
         for rs_path in &rs_files {
             if let Some(src) = snapshot.files.get(rs_path) {
-                if rs_path == "build.rs" || rs_path.ends_with("/build.rs") {
+                let lines = LineIndex::new(src);
+                let parse = SourceFile::parse(src, Edition::CURRENT);
+                let root = parse.tree();
+                let build_script = rs_path.rsplit_once('/').map_or("", |(parent, _)| parent) == dir
+                    && rs_path.rsplit('/').next() == Some("build.rs");
+                if build_script {
                     c_interop.has_build_rs = true;
-                    analyze_build_rs_c_interop(src, &mut c_interop);
+                    analyze_build_rs_c_interop(&root, &mut c_interop);
                 }
-                analyze_c_interop_src_markers(rs_path, src, &mut c_interop);
-                if !rs_path.ends_with("/build.rs") && rs_path != "build.rs" {
-                    analyze_newtype_candidates_in_file(rs_path, src, &mut |c| {
+                analyze_c_interop_src_markers(rs_path, &root, &lines, &mut c_interop);
+                if !build_script {
+                    analyze_newtype_candidates_in_file(rs_path, &root, &lines, &mut |c| {
                         newtype_candidates.push(c);
                     });
                 }
                 analyze_rs_file(
                     rs_path,
-                    src,
+                    &parse,
+                    &lines,
                     &mut std_modules,
                     &mut core_only_std_sites,
                     &mut bstd_std_sites,
@@ -501,6 +504,19 @@ pub fn analyze_workspace(snapshot: &WorkspaceSnapshot, alloc: Alloc<'_>) -> Work
             }
         }
 
+        // Preserve first-seen order (especially header search order), without
+        // scanning every previously seen path at each builder call.
+        for paths in [
+            &mut c_interop.headers,
+            &mut c_interop.include_dirs,
+            &mut c_interop.source_files,
+            &mut c_interop.out_dir_includes,
+        ] {
+            let mut seen = BTreeSet::new();
+            paths.retain(|path| !path.is_empty() && seen.insert(path.clone()));
+        }
+        let mut define_names = BTreeSet::new();
+        c_interop.defines.retain(|(name, _)| define_names.insert(name.clone()));
         let c_interop = if c_interop.is_present() {
             total_c_interop_crates += 1;
             Some(c_interop)
@@ -567,7 +583,7 @@ struct ParsedManifest {
     deps: Vec<(String, DepSection, bool)>,
 }
 
-fn parse_crate_manifest(_path: &str, text: &str, alloc: Alloc<'_>) -> Option<ParsedManifest> {
+fn parse_crate_manifest(text: &str, alloc: Alloc<'_>) -> Option<ParsedManifest> {
     Document::with_parsed(text, Limits::CARGO, alloc, |doc| {
         let root = doc.root();
         let pkg = root.get("package")?;
@@ -575,34 +591,42 @@ fn parse_crate_manifest(_path: &str, text: &str, alloc: Alloc<'_>) -> Option<Par
 
         let is_proc_macro = root
             .get("lib")
-            .and_then(|lib| lib.get("proc-macro"))
+            .and_then(|lib| lib.get("proc-macro").or_else(|| lib.get("proc_macro")))
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
 
         let mut deps = Vec::new();
-        for (sec_key, section) in [
-            ("dependencies", DepSection::Normal),
-            ("dev-dependencies", DepSection::Dev),
-            ("build-dependencies", DepSection::Build),
-        ] {
-            if let Some(table) = root.get(sec_key) {
-                for val in table.children() {
-                    let k = val.key();
-                    let pkg_name = val
-                        .get("package")
-                        .and_then(|p| p.as_str())
-                        .unwrap_or(k)
-                        .to_owned();
-                    let is_local = val.get("path").is_some()
-                        || val.get("workspace").and_then(|w| w.as_bool()).unwrap_or(false);
-                    deps.push((pkg_name, section, is_local));
-                }
+        collect_dependencies(root, &mut deps);
+        if let Some(targets) = root.get("target") {
+            for target in targets.children() {
+                collect_dependencies(target, &mut deps);
             }
         }
-
         Some(ParsedManifest { name, is_proc_macro, deps })
     })
-    .ok()?
+    .unwrap_or(None)
+}
+
+fn collect_dependencies(root: blaze_toml::Item<'_, '_, '_>, deps: &mut Vec<(String, DepSection, bool)>) {
+    for (sec_key, section) in [
+        ("dependencies", DepSection::Normal),
+        ("dev-dependencies", DepSection::Dev),
+        ("build-dependencies", DepSection::Build),
+    ] {
+        if let Some(table) = root.get(sec_key) {
+            for val in table.children() {
+                let k = val.key();
+                let pkg_name = val
+                    .get("package")
+                    .and_then(|p| p.as_str())
+                    .unwrap_or(k)
+                    .to_owned();
+                let is_local = val.get("path").is_some()
+                    || val.get("workspace").and_then(|w| w.as_bool()).unwrap_or(false);
+                deps.push((pkg_name, section, is_local));
+            }
+        }
+    }
 }
 
 fn parent_dir(path: &str) -> String {
@@ -612,10 +636,22 @@ fn parent_dir(path: &str) -> String {
     }
 }
 
+pub(crate) struct LineIndex(Vec<usize>);
+
+impl LineIndex {
+    pub(crate) fn new(src: &str) -> Self {
+        Self(src.match_indices('\n').map(|(offset, _)| offset).collect())
+    }
+
+    pub(crate) fn at(&self, offset: usize) -> usize {
+        self.0.partition_point(|&newline| newline < offset) + 1
+    }
+}
+
 /// Compute 1-based line number from byte offset.
 pub fn line_of_offset(src: &str, offset: usize) -> usize {
     let clamped = offset.min(src.len());
-    src[..clamped].bytes().filter(|&b| b == b'\n').count() + 1
+    src.as_bytes()[..clamped].iter().copied().filter(|&b| b == b'\n').count() + 1
 }
 
 #[expect(
@@ -624,7 +660,8 @@ pub fn line_of_offset(src: &str, offset: usize) -> usize {
 )]
 fn analyze_rs_file(
     file_path: &str,
-    src: &str,
+    parse: &syntax::Parse<SourceFile>,
+    lines: &LineIndex,
     std_modules: &mut BTreeMap<String, usize>,
     core_only_std_sites: &mut usize,
     bstd_std_sites: &mut usize,
@@ -638,12 +675,11 @@ fn analyze_rs_file(
     builtin_derives_used: &mut BTreeMap<String, usize>,
     walls: &mut Vec<Wall>,
 ) {
-    let parse = SourceFile::parse(src, Edition::CURRENT);
     for err in parse.errors() {
         let offset: usize = err.range().start().into();
         walls.push(Wall {
             file: file_path.to_owned(),
-            line: line_of_offset(src, offset),
+            line: lines.at(offset),
             kind: WallKind::ParseError,
             detail: err.to_string(),
         });
@@ -653,144 +689,143 @@ fn analyze_rs_file(
 
     // Scan all nodes once for paths, macros, structs, functions, statics, extern blocks, derives.
     for node in root_node.descendants() {
-        match node.kind() {
-            SyntaxKind::PATH => {
-                // Only inspect outermost paths (skip sub-qualifier paths inside a longer path).
-                if node.parent().is_some_and(|p| p.kind() == SyntaxKind::PATH) {
-                    continue;
+        if node.kind() == SyntaxKind::PATH {
+            // Only inspect outermost paths (skip sub-qualifier paths inside a longer path).
+            if node.parent().is_some_and(|p| p.kind() == SyntaxKind::PATH) {
+                continue;
+            }
+            let txt = node.text().to_string();
+            let compact: String = txt.chars().filter(|c| !c.is_whitespace()).collect();
+            if let Some(rest) = compact.strip_prefix("std::").or_else(|| compact.strip_prefix("::std::")) {
+                let mod_name = rest.split("::").next().unwrap_or("");
+                if !mod_name.is_empty() {
+                    *std_modules.entry(mod_name.to_owned()).or_default() += 1;
+                    if is_std_core_leaf(mod_name, rest) {
+                        *core_only_std_sites += 1;
+                    } else {
+                        *bstd_std_sites += 1;
+                    }
                 }
-                let txt = node.text().to_string();
-                let compact: String = txt.chars().filter(|c| !c.is_whitespace()).collect();
-                if let Some(rest) = compact.strip_prefix("std::").or_else(|| compact.strip_prefix("::std::")) {
-                    let mod_name = rest.split("::").next().unwrap_or("");
-                    if !mod_name.is_empty() {
-                        *std_modules.entry(mod_name.to_owned()).or_default() += 1;
-                        if is_std_core_leaf(mod_name, rest) {
-                            *core_only_std_sites += 1;
-                        } else {
-                            *bstd_std_sites += 1;
+            } else if compact.starts_with("alloc::") {
+                *bstd_std_sites += 1;
+            }
+
+            // Count prelude allocation / collection / lock sites.
+            let head = compact.split('<').next().unwrap_or(&compact);
+            match head {
+                "Vec" | "Vec::new" | "Vec::with_capacity" | "String" | "String::new" | "String::from"
+                | "Box" | "Box::new" | "Arc" | "Arc::new" | "Rc" | "Rc::new" => {
+                    *alloc_sites += 1;
+                }
+                "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet" | "FxHashMap" | "FxHashSet"
+                | "IndexMap" | "IndexSet" => {
+                    *map_sites += 1;
+                }
+                "Mutex" | "RwLock" | "Condvar" | "OnceLock" | "LazyLock" => {
+                    *lock_sites += 1;
+                }
+                _ => {}
+            }
+        } else if node.kind() == SyntaxKind::MACRO_CALL {
+            if let Some(mc) = ast::MacroCall::cast(node) {
+                let mname = mc.path().map(|p| p.syntax().text().to_string()).unwrap_or_default();
+                let leaf = mname.rsplit("::").next().unwrap_or(&mname).trim();
+                match leaf {
+                    "format" | "vec" => {
+                        *alloc_sites += 1;
+                        if leaf == "format" {
+                            *fmt_macro_sites += 1;
                         }
                     }
-                } else if compact.starts_with("alloc::") {
-                    *bstd_std_sites += 1;
-                }
-
-                // Count prelude allocation / collection / lock sites.
-                let head = compact.split('<').next().unwrap_or(&compact);
-                match head {
-                    "Vec" | "Vec::new" | "Vec::with_capacity" | "String" | "String::new" | "String::from"
-                    | "Box" | "Box::new" | "Arc" | "Arc::new" | "Rc" | "Rc::new" => {
-                        *alloc_sites += 1;
+                    "println" | "eprintln" | "print" | "eprint" | "write" | "writeln" => {
+                        *fmt_macro_sites += 1;
                     }
-                    "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet" | "FxHashMap" | "FxHashSet"
-                    | "IndexMap" | "IndexSet" => {
-                        *map_sites += 1;
-                    }
-                    "Mutex" | "RwLock" | "Condvar" | "OnceLock" | "LazyLock" => {
-                        *lock_sites += 1;
+                    "thread_local" => {
+                        let off: usize = mc.syntax().text_range().start().into();
+                        walls.push(Wall {
+                            file: file_path.to_owned(),
+                            line: lines.at(off),
+                            kind: WallKind::ThreadLocal,
+                            detail: "thread_local! static (replace with bstd::workers::Slot or explicit context)".to_owned(),
+                        });
                     }
                     _ => {}
                 }
             }
-            SyntaxKind::MACRO_CALL => {
-                if let Some(mc) = ast::MacroCall::cast(node) {
-                    let mname = mc.path().map(|p| p.syntax().text().to_string()).unwrap_or_default();
-                    let leaf = mname.rsplit("::").next().unwrap_or(&mname).trim();
-                    match leaf {
-                        "format" | "vec" => {
-                            *alloc_sites += 1;
-                            if leaf == "format" {
-                                *fmt_macro_sites += 1;
-                            }
-                        }
-                        "println" | "eprintln" | "print" | "eprint" | "write" | "writeln" => {
-                            *fmt_macro_sites += 1;
-                        }
-                        "thread_local" => {
-                            let off: usize = mc.syntax().text_range().start().into();
-                            walls.push(Wall {
-                                file: file_path.to_owned(),
-                                line: line_of_offset(src, off),
-                                kind: WallKind::ThreadLocal,
-                                detail: "thread_local! static (replace with bstd::workers::Slot or explicit context)".to_owned(),
-                            });
-                        }
-                        _ => {}
+        } else if node.kind() == SyntaxKind::ATTR {
+            let Some(attribute) = ast::Attr::cast(node) else { continue };
+            for attr in attribute.skip_cfg_attrs() {
+                if let Some((name, tokens)) = attr.as_simple_call() {
+                    if name != "derive" {
+                        continue;
                     }
-                }
-            }
-            SyntaxKind::ATTR => {
-                if let Some(attr) = ast::Attr::cast(node) {
-                    let txt = attr.syntax().text().to_string();
-                    if txt.contains("derive(") {
-                        for derive_name in [
-                            "Serialize",
-                            "Deserialize",
-                            "Error",
-                            "Pod",
-                            "Zeroable",
-                            "JsonSchema",
-                            "Archive",
-                            "Component",
-                        ] {
-                            if txt.contains(derive_name) {
-                                *builtin_derives_used.entry(derive_name.to_owned()).or_default() += 1;
-                            }
+                    let names: BTreeSet<String> = tokens.syntax().children_with_tokens()
+                        .filter(|element| element.kind() == SyntaxKind::IDENT)
+                        .filter_map(|element| element.into_token())
+                        .map(|token| token.text().to_owned())
+                        .collect();
+                    for derive_name in [
+                        "Serialize",
+                        "Deserialize",
+                        "Error",
+                        "Pod",
+                        "Zeroable",
+                        "JsonSchema",
+                        "Archive",
+                        "Component",
+                    ] {
+                        if names.contains(derive_name) {
+                            *builtin_derives_used.entry(derive_name.to_owned()).or_default() += 1;
                         }
                     }
                 }
             }
-            SyntaxKind::EXTERN_BLOCK => {
+        } else if node.kind() == SyntaxKind::EXTERN_BLOCK {
+            let off: usize = node.text_range().start().into();
+            walls.push(Wall {
+                file: file_path.to_owned(),
+                line: lines.at(off),
+                kind: WallKind::ExternFfi,
+                detail: "extern FFI block (keep isolated in a sys/driver crate)".to_owned(),
+            });
+        } else if node.kind() == SyntaxKind::STATIC {
+            let txt = node.text().to_string();
+            if txt.contains("Mutex")
+                || txt.contains("RwLock")
+                || txt.contains("OnceLock")
+                || txt.contains("LazyLock")
+                || txt.contains("static mut")
+            {
                 let off: usize = node.text_range().start().into();
                 walls.push(Wall {
                     file: file_path.to_owned(),
-                    line: line_of_offset(src, off),
-                    kind: WallKind::ExternFfi,
-                    detail: "extern FFI block (keep isolated in a sys/driver crate)".to_owned(),
+                    line: lines.at(off),
+                    kind: WallKind::InteriorMutableStatic,
+                    detail: "global interior-mutable static (inject explicit state through Cx/driver)".to_owned(),
                 });
             }
-            SyntaxKind::STATIC => {
-                let txt = node.text().to_string();
-                if txt.contains("Mutex")
-                    || txt.contains("RwLock")
-                    || txt.contains("OnceLock")
-                    || txt.contains("LazyLock")
-                    || txt.contains("static mut")
-                {
-                    let off: usize = node.text_range().start().into();
-                    walls.push(Wall {
-                        file: file_path.to_owned(),
-                        line: line_of_offset(src, off),
-                        kind: WallKind::InteriorMutableStatic,
-                        detail: "global interior-mutable static (inject explicit state through Cx/driver)".to_owned(),
-                    });
+        } else if node.kind() == SyntaxKind::STRUCT {
+            if let Some(st) = ast::Struct::cast(node) {
+                if let Some(cand) = inspect_struct_for_sm(file_path, lines, &st) {
+                    struct_sm_candidates.push(cand);
                 }
             }
-            SyntaxKind::STRUCT => {
-                if let Some(st) = ast::Struct::cast(node) {
-                    if let Some(cand) = inspect_struct_for_sm(file_path, src, &st) {
-                        struct_sm_candidates.push(cand);
-                    }
+        } else if node.kind() == SyntaxKind::FN {
+            if let Some(func) = ast::Fn::cast(node) {
+                // Check if this function is a custom proc-macro entry point.
+                if let Some(pm) = inspect_fn_for_proc_macro(file_path, lines, &func) {
+                    proc_macro_entries.push(pm);
+                }
+                // Analyze function body for effects, calls, and control flow.
+                if let Some(fa) = analyze_fn(file_path, lines, &func) {
+                    functions.push(fa);
                 }
             }
-            SyntaxKind::FN => {
-                if let Some(func) = ast::Fn::cast(node) {
-                    // Check if this function is a custom proc-macro entry point.
-                    if let Some(pm) = inspect_fn_for_proc_macro(file_path, src, &func) {
-                        proc_macro_entries.push(pm);
-                    }
-                    // Analyze function body for effects, calls, and control flow.
-                    if let Some(fa) = analyze_fn(file_path, src, &func) {
-                        functions.push(fa);
-                    }
-                }
-            }
-            _ => {}
         }
     }
 }
 
-fn inspect_struct_for_sm(file_path: &str, src: &str, st: &ast::Struct) -> Option<StructSmCandidate> {
+fn inspect_struct_for_sm(file_path: &str, lines: &LineIndex, st: &ast::Struct) -> Option<StructSmCandidate> {
     let name = st.name()?.text().to_string();
     let ast::FieldList::RecordFieldList(fields) = st.field_list()? else {
         return None;
@@ -841,7 +876,7 @@ fn inspect_struct_for_sm(file_path: &str, src: &str, st: &ast::Struct) -> Option
     Some(StructSmCandidate {
         file: file_path.to_owned(),
         name,
-        line: line_of_offset(src, off),
+        line: lines.at(off),
         io_fields,
         phase_fields,
         bool_flag_fields,
@@ -850,38 +885,40 @@ fn inspect_struct_for_sm(file_path: &str, src: &str, st: &ast::Struct) -> Option
     })
 }
 
-fn inspect_fn_for_proc_macro(file_path: &str, src: &str, func: &ast::Fn) -> Option<ProcMacroEntry> {
+fn inspect_fn_for_proc_macro(file_path: &str, lines: &LineIndex, func: &ast::Fn) -> Option<ProcMacroEntry> {
     let mut kind = None;
     let mut derive_name = None;
 
-    for attr in func.attrs() {
-        let txt = attr.syntax().text().to_string();
-        if txt.contains("proc_macro_derive") {
+    for attr in func.attrs().flat_map(|attribute| attribute.skip_cfg_attrs()) {
+        let Some(name) = attr.simple_name() else { continue };
+        if name == "proc_macro_derive" {
             kind = Some(ProcMacroKind::Derive);
-            if let Some(after) = txt.split('(').nth(1) {
-                let first = after
-                    .split(|c: char| c == ',' || c == ')')
-                    .next()
-                    .unwrap_or("")
-                    .trim();
-                if !first.is_empty() {
-                    derive_name = Some(first.to_owned());
-                }
+            if let Some((_, tokens)) = attr.as_simple_call() {
+                derive_name = tokens.syntax().children_with_tokens()
+                    .filter_map(|item| item.into_token())
+                    .find(|token| token.kind() == SyntaxKind::IDENT)
+                    .map(|token| token.text().to_owned());
             }
-        } else if txt.contains("proc_macro_attribute") {
+        } else if name == "proc_macro_attribute" {
             kind = Some(ProcMacroKind::Attribute);
-        } else if txt.contains("proc_macro") {
+        } else if name == "proc_macro" {
             kind = Some(ProcMacroKind::FunctionLike);
         }
     }
 
     let kind = kind?;
     let fn_name = func.name()?.text().to_string();
-    let body_txt = func.body().map(|b| b.syntax().text().to_string()).unwrap_or_default();
-
-    let pattern = if body_txt.contains("ItemEnum") || body_txt.contains("variants") {
+    let mut identifiers = BTreeSet::new();
+    if let Some(body) = func.body() {
+        for token in body.syntax().descendants_with_tokens().filter_map(|item| item.into_token()) {
+            if token.kind() == SyntaxKind::IDENT {
+                identifiers.insert(token.text().to_owned());
+            }
+        }
+    }
+    let pattern = if identifiers.contains("ItemEnum") || identifiers.contains("variants") {
         ProcMacroPattern::VariantReflection
-    } else if body_txt.contains("ItemStruct") || body_txt.contains("Fields") || body_txt.contains("offset_of") {
+    } else if identifiers.contains("ItemStruct") || identifiers.contains("Fields") || identifiers.contains("offset_of") {
         ProcMacroPattern::FieldReflection
     } else if kind == ProcMacroKind::Attribute {
         ProcMacroPattern::AttributeCodegen
@@ -894,13 +931,13 @@ fn inspect_fn_for_proc_macro(file_path: &str, src: &str, func: &ast::Fn) -> Opti
         file: file_path.to_owned(),
         fn_name,
         derive_name,
-        line: line_of_offset(src, off),
+        line: lines.at(off),
         kind,
         pattern,
     })
 }
 
-fn analyze_fn(file_path: &str, src: &str, func: &ast::Fn) -> Option<FnAnalysis> {
+fn analyze_fn(file_path: &str, lines: &LineIndex, func: &ast::Fn) -> Option<FnAnalysis> {
     let body = func.body()?;
     let name = func.name()?.text().to_string();
     let off: usize = func.syntax().text_range().start().into();
@@ -934,94 +971,90 @@ fn analyze_fn(file_path: &str, src: &str, func: &ast::Fn) -> Option<FnAnalysis> 
     let mut has_control_flow = false;
 
     for node in body.syntax().descendants() {
-        match node.kind() {
-            SyntaxKind::IF_EXPR | SyntaxKind::WHILE_EXPR | SyntaxKind::LOOP_EXPR | SyntaxKind::FOR_EXPR | SyntaxKind::MATCH_EXPR => {
-                has_control_flow = true;
-            }
-            SyntaxKind::CALL_EXPR => {
-                if let Some(call) = ast::CallExpr::cast(node) {
-                    if let Some(callee_expr) = call.expr() {
-                        let callee_txt: String = callee_expr
-                            .syntax()
-                            .text()
-                            .to_string()
-                            .chars()
-                            .filter(|c| !c.is_whitespace())
-                            .collect();
-                        if let Some(eff) = classify_call_effect(&callee_txt) {
-                            let coff: usize = call.syntax().text_range().start().into();
-                            direct_effects.push(EffectSite {
-                                kind: eff,
-                                line: line_of_offset(src, coff),
-                                snippet: truncate_snippet(&call.syntax().text().to_string(), 96),
-                            });
-                        } else {
-                            let leaf = callee_txt.rsplit("::").next().unwrap_or(&callee_txt);
-                            if !leaf.is_empty() && leaf.chars().next().is_some_and(|c| c.is_ascii_lowercase()) {
-                                callees.insert(leaf.to_owned());
-                            }
-                        }
-                        if matches!(
-                            callee_txt.as_str(),
-                            "Vec::new" | "Vec::with_capacity" | "String::new" | "String::from" | "Box::new" | "Arc::new"
-                        ) {
-                            alloc_sites += 1;
-                        }
-                    }
-                }
-            }
-            SyntaxKind::METHOD_CALL_EXPR => {
-                if let Some(mc) = ast::MethodCallExpr::cast(node) {
-                    let mname = mc.name_ref().map(|n| n.text().to_string()).unwrap_or_default();
-                    let recv_txt = mc.receiver().map(|r| r.syntax().text().to_string()).unwrap_or_default();
-                    if matches!(mname.as_str(), "read_to_end" | "read_exact" | "read_to_string")
-                        && (recv_txt.contains("sock") || recv_txt.contains("stream") || recv_txt.contains("conn"))
-                    {
-                        let coff: usize = mc.syntax().text_range().start().into();
-                        direct_effects.push(EffectSite {
-                            kind: EffectKind::NetRead,
-                            line: line_of_offset(src, coff),
-                            snippet: truncate_snippet(&mc.syntax().text().to_string(), 96),
-                        });
-                    } else if matches!(mname.as_str(), "write" | "write_all")
-                        && (recv_txt.contains("sock") || recv_txt.contains("stream") || recv_txt.contains("conn"))
-                    {
-                        let coff: usize = mc.syntax().text_range().start().into();
-                        direct_effects.push(EffectSite {
-                            kind: EffectKind::NetWrite,
-                            line: line_of_offset(src, coff),
-                            snippet: truncate_snippet(&mc.syntax().text().to_string(), 96),
-                        });
-                    } else if matches!(mname.as_str(), "to_string" | "to_owned" | "to_vec") {
-                        alloc_sites += 1;
-                    }
-                }
-            }
-            SyntaxKind::MACRO_CALL => {
-                if let Some(mc) = ast::MacroCall::cast(node) {
-                    let mname = mc.path().map(|p| p.syntax().text().to_string()).unwrap_or_default();
-                    let leaf = mname.rsplit("::").next().unwrap_or(&mname).trim();
-                    if let Some(eff) = classify_macro_effect(leaf) {
-                        let coff: usize = mc.syntax().text_range().start().into();
+        if matches!(node.kind(), SyntaxKind::IF_EXPR | SyntaxKind::WHILE_EXPR | SyntaxKind::LOOP_EXPR | SyntaxKind::FOR_EXPR | SyntaxKind::MATCH_EXPR) {
+            has_control_flow = true;
+        } else if node.kind() == SyntaxKind::CALL_EXPR {
+            if let Some(call) = ast::CallExpr::cast(node) {
+                if let Some(callee_expr) = call.expr() {
+                    let callee_txt: String = callee_expr
+                        .syntax()
+                        .text()
+                        .to_string()
+                        .chars()
+                        .filter(|c| !c.is_whitespace())
+                        .collect();
+                    if let Some(eff) = classify_call_effect(&callee_txt) {
+                        let coff: usize = call.syntax().text_range().start().into();
                         direct_effects.push(EffectSite {
                             kind: eff,
-                            line: line_of_offset(src, coff),
-                            snippet: truncate_snippet(&mc.syntax().text().to_string(), 96),
+                            line: lines.at(coff),
+                            snippet: truncate_snippet(&call.syntax().text().to_string(), 96),
                         });
-                    } else if matches!(leaf, "format" | "vec") {
+                    } else {
+                        let leaf = callee_txt.rsplit("::").next().unwrap_or(&callee_txt);
+                        if !leaf.is_empty() && leaf.chars().next().is_some_and(|c| c.is_ascii_lowercase()) {
+                            callees.insert(leaf.to_owned());
+                        }
+                    }
+                    if matches!(
+                        callee_txt.as_str(),
+                        "Vec::new" | "Vec::with_capacity" | "String::new" | "String::from" | "Box::new" | "Arc::new"
+                    ) {
                         alloc_sites += 1;
                     }
                 }
             }
-            SyntaxKind::AWAIT_EXPR => {
-                let coff: usize = node.text_range().start().into();
-                direct_effects.push(EffectSite {
-                    kind: EffectKind::AwaitFuture,
-                    line: line_of_offset(src, coff),
-                    snippet: truncate_snippet(&node.text().to_string(), 96),
+        } else if node.kind() == SyntaxKind::METHOD_CALL_EXPR {
+            if let Some(mc) = ast::MethodCallExpr::cast(node) {
+                let mname = mc.name_ref().map(|n| n.text().to_string()).unwrap_or_default();
+                let network_receiver = || mc.receiver().is_some_and(|receiver| {
+                    let text = receiver.syntax().text().to_string();
+                    text.contains("sock") || text.contains("stream") || text.contains("conn")
                 });
+                if matches!(mname.as_str(), "read_to_end" | "read_exact" | "read_to_string")
+                    && network_receiver()
+                {
+                    let coff: usize = mc.syntax().text_range().start().into();
+                    direct_effects.push(EffectSite {
+                        kind: EffectKind::NetRead,
+                        line: lines.at(coff),
+                        snippet: truncate_snippet(&mc.syntax().text().to_string(), 96),
+                    });
+                } else if matches!(mname.as_str(), "write" | "write_all")
+                    && network_receiver()
+                {
+                    let coff: usize = mc.syntax().text_range().start().into();
+                    direct_effects.push(EffectSite {
+                        kind: EffectKind::NetWrite,
+                        line: lines.at(coff),
+                        snippet: truncate_snippet(&mc.syntax().text().to_string(), 96),
+                    });
+                } else if matches!(mname.as_str(), "to_string" | "to_owned" | "to_vec") {
+                    alloc_sites += 1;
+                }
             }
-            _ => {}
+        } else if node.kind() == SyntaxKind::MACRO_CALL {
+            if let Some(mc) = ast::MacroCall::cast(node) {
+                let mname = mc.path().map(|p| p.syntax().text().to_string()).unwrap_or_default();
+                let leaf = mname.rsplit("::").next().unwrap_or(&mname).trim();
+                if let Some(eff) = classify_macro_effect(leaf) {
+                    let coff: usize = mc.syntax().text_range().start().into();
+                    direct_effects.push(EffectSite {
+                        kind: eff,
+                        line: lines.at(coff),
+                        snippet: truncate_snippet(&mc.syntax().text().to_string(), 96),
+                    });
+                } else if matches!(leaf, "format" | "vec") {
+                    alloc_sites += 1;
+                }
+            }
+        } else if node.kind() == SyntaxKind::AWAIT_EXPR {
+            let coff: usize = node.text_range().start().into();
+            direct_effects.push(EffectSite {
+                kind: EffectKind::AwaitFuture,
+                line: lines.at(coff),
+                snippet: truncate_snippet(&node.text().to_string(), 96),
+            });
         }
     }
 
@@ -1032,7 +1065,7 @@ fn analyze_fn(file_path: &str, src: &str, func: &ast::Fn) -> Option<FnAnalysis> 
         file: file_path.to_owned(),
         name,
         qualified_name,
-        line: line_of_offset(src, off),
+        line: lines.at(off),
         is_async,
         is_pub,
         is_unsafe,
@@ -1046,31 +1079,34 @@ fn analyze_fn(file_path: &str, src: &str, func: &ast::Fn) -> Option<FnAnalysis> 
 }
 
 fn propagate_transitive_effects(functions: &mut [FnAnalysis]) {
-    let mut iter = 0;
-    while iter < MAX_CALLGRAPH_ITERS {
-        iter += 1;
-        let mut by_name: BTreeMap<String, BTreeSet<EffectKind>> = BTreeMap::new();
-        for f in functions.iter() {
-            by_name
-                .entry(f.name.clone())
-                .or_default()
-                .extend(f.transitive_effects.iter().copied());
+    // Each (name, effect) reaches its callers once, including recursive
+    // cycles. Keep the existing conservative union for duplicate names.
+    let mut callers: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    let mut pending = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut effects = Vec::with_capacity(functions.len());
+    for (index, function) in functions.iter().enumerate() {
+        effects.push(function.transitive_effects.clone());
+        for callee in &function.callees {
+            callers.entry(callee.as_str()).or_default().push(index);
         }
-        let mut changed = false;
-        for f in functions.iter_mut() {
-            let before = f.transitive_effects.len();
-            for callee in &f.callees {
-                if let Some(effs) = by_name.get(callee) {
-                    f.transitive_effects.extend(effs.iter().copied());
+        for &effect in &function.transitive_effects {
+            pending.push((function.name.as_str(), effect));
+        }
+    }
+    while let Some((name, effect)) = pending.pop() {
+        if seen.insert((name, effect)) {
+            if let Some(indices) = callers.get(name) {
+                for &index in indices {
+                    if effects[index].insert(effect) {
+                        pending.push((functions[index].name.as_str(), effect));
+                    }
                 }
             }
-            if f.transitive_effects.len() > before {
-                changed = true;
-            }
         }
-        if !changed {
-            break;
-        }
+    }
+    for (function, result) in functions.iter_mut().zip(effects) {
+        function.transitive_effects = result;
     }
 }
 
@@ -1088,26 +1124,19 @@ fn truncate_snippet(s: &str, max_len: usize) -> String {
 }
 
 fn unquote_str_literal(raw: &str) -> Option<String> {
-    let t = raw.trim();
-    if t.starts_with('"') && t.ends_with('"') && t.len() >= 2 {
-        return Some(t[1..t.len() - 1].to_owned());
+    let text = raw.trim();
+    let parsed = ast::Expr::parse(text, Edition::CURRENT);
+    if !parsed.errors().is_empty() {
+        return None;
     }
-    if let Some(rest) = t.strip_prefix("r\"") {
-        if let Some(inner) = rest.strip_suffix('"') {
-            return Some(inner.to_owned());
-        }
+    let token = parsed.syntax_node().first_token()?;
+    if token.text() != text {
+        return None;
     }
-    if let Some(rest) = t.strip_prefix("r#\"") {
-        if let Some(inner) = rest.strip_suffix("\"#") {
-            return Some(inner.to_owned());
-        }
-    }
-    None
-}
-
-fn push_unique(vec: &mut Vec<String>, val: String) {
-    if !val.is_empty() && !vec.contains(&val) {
-        vec.push(val);
+    let literal = ast::String::cast(token)?;
+    match literal.value() {
+        Ok(value) => Some(value.into_owned()),
+        Err(_) => None,
     }
 }
 
@@ -1122,169 +1151,155 @@ fn looks_like_cpp_path(p: &str) -> bool {
 
 /// Extract concrete headers, include directories, source files, defines, and C/C++ standard from
 /// a crate's `build.rs` via AST (`bindgen::Builder`, `cc::Build`, `cmake::Config`, `cxx_build`, `pkg_config`).
-fn analyze_build_rs_c_interop(src: &str, info: &mut CInteropInfo) {
-    let parse = SourceFile::parse(src, Edition::CURRENT);
-    let root = parse.tree();
-
+fn analyze_build_rs_c_interop(root: &SourceFile, info: &mut CInteropInfo) {
     for node in root.syntax().descendants() {
-        match node.kind() {
-            SyntaxKind::PATH => {
-                if node.parent().is_some_and(|p| p.kind() == SyntaxKind::PATH) {
-                    continue;
-                }
-                let txt: String = node.text().to_string().chars().filter(|c| !c.is_whitespace()).collect();
-                for (prefix, tool, is_cpp) in [
-                    ("bindgen::", "bindgen", false),
-                    ("cc::", "cc", false),
-                    ("cmake::", "cmake", false),
-                    ("cxx_build::", "cxx-build", true),
-                    ("autocxx_build::", "autocxx-build", true),
-                    ("pkg_config::", "pkg-config", false),
-                ] {
-                    if txt.starts_with(prefix) {
-                        info.tools.insert(tool.to_owned());
-                        if is_cpp {
-                            info.is_cpp = true;
-                        }
+        if node.kind() == SyntaxKind::PATH {
+            if node.parent().is_some_and(|p| p.kind() == SyntaxKind::PATH) {
+                continue;
+            }
+            let txt: String = node.text().to_string().chars().filter(|c| !c.is_whitespace()).collect();
+            for (prefix, tool, is_cpp) in [
+                ("bindgen::", "bindgen", false),
+                ("cc::", "cc", false),
+                ("cmake::", "cmake", false),
+                ("cxx_build::", "cxx-build", true),
+                ("autocxx_build::", "autocxx-build", true),
+                ("pkg_config::", "pkg-config", false),
+            ] {
+                if txt.starts_with(prefix) {
+                    info.tools.insert(tool.to_owned());
+                    if is_cpp {
+                        info.is_cpp = true;
                     }
                 }
             }
-            SyntaxKind::METHOD_CALL_EXPR => {
-                let Some(mc) = ast::MethodCallExpr::cast(node) else { continue };
-                let Some(name_ref) = mc.name_ref() else { continue };
-                let mname = name_ref.text().to_string();
-                let Some(arg_list) = mc.arg_list() else { continue };
-                let args: Vec<String> = arg_list.args().map(|a| a.syntax().text().to_string()).collect();
+        } else if node.kind() == SyntaxKind::METHOD_CALL_EXPR {
+            let Some(mc) = ast::MethodCallExpr::cast(node) else { continue };
+            let Some(name_ref) = mc.name_ref() else { continue };
+            let mname = name_ref.text().to_string();
+            let Some(arg_list) = mc.arg_list() else { continue };
+            let args: Vec<String> = arg_list.args().map(|a| a.syntax().text().to_string()).collect();
 
-                match mname.as_str() {
-                    "header" => {
-                        if let Some(h) = args.first().and_then(|a| unquote_str_literal(a)) {
-                            if looks_like_cpp_path(&h) {
-                                info.is_cpp = true;
-                            }
-                            push_unique(&mut info.headers, h);
-                        }
-                    }
-                    "include" => {
-                        if let Some(dir) = args.first().and_then(|a| unquote_str_literal(a)) {
-                            push_unique(&mut info.include_dirs, dir);
-                        }
-                    }
-                    "file" => {
-                        if let Some(f) = args.first().and_then(|a| unquote_str_literal(a)) {
-                            if looks_like_cpp_path(&f) {
-                                info.is_cpp = true;
-                            }
-                            push_unique(&mut info.source_files, f);
-                        }
-                    }
-                    "files" => {
-                        if let Some(arg) = arg_list.args().next() {
-                            for lit in arg.syntax().descendants().filter(|n| n.kind() == SyntaxKind::LITERAL) {
-                                if let Some(f) = unquote_str_literal(&lit.text().to_string()) {
-                                    if looks_like_cpp_path(&f) {
-                                        info.is_cpp = true;
-                                    }
-                                    push_unique(&mut info.source_files, f);
-                                }
-                            }
-                        }
-                    }
-                    "define" => {
-                        if let Some(k) = args.first().and_then(|a| unquote_str_literal(a)) {
-                            let val = args.get(1).and_then(|a| {
-                                let t = a.trim();
-                                if t == "None" {
-                                    None
-                                } else if let Some(inner) = t.strip_prefix("Some(").and_then(|s| s.strip_suffix(')')) {
-                                    unquote_str_literal(inner)
-                                } else {
-                                    unquote_str_literal(t)
-                                }
-                            });
-                            if !info.defines.iter().any(|(ek, _)| ek == &k) {
-                                info.defines.push((k, val));
-                            }
-                        }
-                    }
-                    "cpp" => {
-                        if args.first().is_some_and(|a| a.trim() == "true") {
+            match mname.as_str() {
+                "header" => {
+                    if let Some(h) = args.first().and_then(|a| unquote_str_literal(a)) {
+                        if looks_like_cpp_path(&h) {
                             info.is_cpp = true;
                         }
+                        info.headers.push(h);
                     }
-                    "std" => {
-                        if let Some(s) = args.first().and_then(|a| unquote_str_literal(a)) {
-                            if s.starts_with("c++") || s.starts_with("gnu++") {
-                                info.is_cpp = true;
-                            }
-                            info.std_flag = Some(s);
+                }
+                "include" => {
+                    if let Some(dir) = args.first().and_then(|a| unquote_str_literal(a)) {
+                        info.include_dirs.push(dir);
+                    }
+                }
+                "file" => {
+                    if let Some(f) = args.first().and_then(|a| unquote_str_literal(a)) {
+                        if looks_like_cpp_path(&f) {
+                            info.is_cpp = true;
                         }
+                        info.source_files.push(f);
                     }
-                    "clang_arg" | "flag" | "flag_if_supported" => {
-                        if let Some(flag) = args.first().and_then(|a| unquote_str_literal(a)) {
-                            if let Some(inc) = flag.strip_prefix("-I") {
-                                push_unique(&mut info.include_dirs, inc.to_owned());
-                            } else if let Some(def) = flag.strip_prefix("-D") {
-                                let (k, v) = match def.split_once('=') {
-                                    Some((k, v)) => (k.to_owned(), Some(v.to_owned())),
-                                    None => (def.to_owned(), None),
-                                };
-                                if !info.defines.iter().any(|(ek, _)| ek == &k) {
-                                    info.defines.push((k, v));
-                                }
-                            } else if let Some(std_v) = flag.strip_prefix("-std=") {
-                                if std_v.starts_with("c++") || std_v.starts_with("gnu++") {
+                }
+                "files" => {
+                    if let Some(arg) = arg_list.args().next() {
+                        for lit in arg.syntax().descendants().filter(|n| n.kind() == SyntaxKind::LITERAL) {
+                            if let Some(f) = unquote_str_literal(&lit.text().to_string()) {
+                                if looks_like_cpp_path(&f) {
                                     info.is_cpp = true;
                                 }
-                                info.std_flag = Some(std_v.to_owned());
-                            } else if flag == "-xc++" || flag == "c++" {
-                                info.is_cpp = true;
+                                info.source_files.push(f);
                             }
                         }
                     }
-                    _ => {}
                 }
+                "define" => {
+                    if let Some(k) = args.first().and_then(|a| unquote_str_literal(a)) {
+                        let val = args.get(1).and_then(|a| {
+                            let t = a.trim();
+                            if t == "None" {
+                                None
+                            } else if let Some(inner) = t.strip_prefix("Some(").and_then(|s| s.strip_suffix(')')) {
+                                unquote_str_literal(inner)
+                            } else {
+                                unquote_str_literal(t)
+                            }
+                        });
+                        info.defines.push((k, val));
+                    }
+                }
+                "cpp" => {
+                    if args.first().is_some_and(|a| a.trim() == "true") {
+                        info.is_cpp = true;
+                    }
+                }
+                "std" => {
+                    if let Some(s) = args.first().and_then(|a| unquote_str_literal(a)) {
+                        if s.starts_with("c++") || s.starts_with("gnu++") {
+                            info.is_cpp = true;
+                        }
+                        info.std_flag = Some(s);
+                    }
+                }
+                "clang_arg" | "flag" | "flag_if_supported" => {
+                    if let Some(flag) = args.first().and_then(|a| unquote_str_literal(a)) {
+                        if let Some(inc) = flag.strip_prefix("-I") {
+                            info.include_dirs.push(inc.to_owned());
+                        } else if let Some(def) = flag.strip_prefix("-D") {
+                            let (k, v) = match def.split_once('=') {
+                                Some((k, v)) => (k.to_owned(), Some(v.to_owned())),
+                                None => (def.to_owned(), None),
+                            };
+                            info.defines.push((k, v));
+                        } else if let Some(std_v) = flag.strip_prefix("-std=") {
+                            if std_v.starts_with("c++") || std_v.starts_with("gnu++") {
+                                info.is_cpp = true;
+                            }
+                            info.std_flag = Some(std_v.to_owned());
+                        } else if flag == "-xc++" || flag == "c++" {
+                            info.is_cpp = true;
+                        }
+                    }
+                }
+                _ => {}
             }
-            _ => {}
         }
     }
 }
 
 /// Detect `#[cxx::bridge]` attributes and `include!(concat!(env!("OUT_DIR"), ...))` bindgen sites in `src/`.
-fn analyze_c_interop_src_markers(file_path: &str, src: &str, info: &mut CInteropInfo) {
-    let parse = SourceFile::parse(src, Edition::CURRENT);
-    let root = parse.tree();
-
+fn analyze_c_interop_src_markers(file_path: &str, root: &SourceFile, lines: &LineIndex, info: &mut CInteropInfo) {
     for node in root.syntax().descendants() {
-        match node.kind() {
-            SyntaxKind::ATTR => {
-                let txt = node.text().to_string();
-                if txt.contains("cxx::bridge") {
+        if node.kind() == SyntaxKind::ATTR {
+            let Some(attribute) = ast::Attr::cast(node) else { continue };
+            for attr in attribute.skip_cfg_attrs() {
+                let Some(path) = attr.path() else { continue };
+                let txt: String = path.syntax().text().to_string().chars().filter(|c| !c.is_whitespace()).collect();
+                if txt == "cxx::bridge" || txt == "::cxx::bridge" {
                     info.tools.insert("cxx".to_owned());
                     info.is_cpp = true;
                 }
             }
-            SyntaxKind::MACRO_CALL => {
-                let Some(mc) = ast::MacroCall::cast(node) else { continue };
-                let mpath = mc
-                    .path()
-                    .map(|p| p.syntax().text().to_string().chars().filter(|c| !c.is_whitespace()).collect::<String>())
-                    .unwrap_or_default();
-                if mpath == "include" || mpath.ends_with("::include") {
-                    let body = mc.token_tree().map(|t| t.syntax().text().to_string()).unwrap_or_default();
-                    if body.contains("OUT_DIR") {
-                        let line = line_of_offset(src, mc.syntax().text_range().start().into());
-                        push_unique(&mut info.out_dir_includes, format!("{file_path}:{line}"));
-                    } else if info.tools.contains("cxx") {
-                        // Inside `#[cxx::bridge]`, `include!("path/to/header.h")` names a C++ header.
-                        let inner = body.trim().trim_start_matches('(').trim_end_matches(')').trim();
-                        if let Some(h) = unquote_str_literal(inner) {
-                            push_unique(&mut info.headers, h);
-                        }
+        } else if node.kind() == SyntaxKind::MACRO_CALL {
+            let Some(mc) = ast::MacroCall::cast(node) else { continue };
+            let mpath = mc
+                .path()
+                .map(|p| p.syntax().text().to_string().chars().filter(|c| !c.is_whitespace()).collect::<String>())
+                .unwrap_or_default();
+            if mpath == "include" || mpath.ends_with("::include") {
+                let body = mc.token_tree().map(|t| t.syntax().text().to_string()).unwrap_or_default();
+                if body.contains("OUT_DIR") {
+                    let line = lines.at(mc.syntax().text_range().start().into());
+                    info.out_dir_includes.push(format!("{file_path}:{line}"));
+                } else if info.tools.contains("cxx") {
+                    // Inside `#[cxx::bridge]`, `include!("path/to/header.h")` names a C++ header.
+                    let inner = body.trim().trim_start_matches('(').trim_end_matches(')').trim();
+                    if let Some(h) = unquote_str_literal(inner) {
+                        info.headers.push(h);
                     }
                 }
             }
-            _ => {}
         }
     }
 }
@@ -1297,55 +1312,49 @@ fn is_bare_int_type(ty: &str) -> bool {
 /// `*_ms`/`*_ns`, `align`) that should become explicit `bstd::newtype!` / `bstd::id::id!` types.
 fn analyze_newtype_candidates_in_file(
     file_path: &str,
-    src: &str,
+    root: &SourceFile,
+    lines: &LineIndex,
     emit: &mut impl FnMut(NewtypeCandidate),
 ) {
-    let parse = SourceFile::parse(src, Edition::CURRENT);
-    let root = parse.tree();
-
     for node in root.syntax().descendants() {
-        match node.kind() {
-            SyntaxKind::FN => {
-                let Some(func) = ast::Fn::cast(node) else { continue };
-                let Some(fname) = func.name() else { continue };
-                let owner = format!("fn {}", fname.text());
-                let line = line_of_offset(src, func.syntax().text_range().start().into());
-                let Some(plist) = func.param_list() else { continue };
-                let mut owned_pairs: Vec<(String, String)> = Vec::new();
-                for p in plist.params() {
-                    let Some(pat) = p.pat() else { continue };
-                    let Some(ty) = p.ty() else { continue };
-                    let pname = pat.syntax().text().to_string();
-                    let pname = pname.trim().trim_start_matches("mut ").trim().to_owned();
-                    let ty_txt = ty.syntax().text().to_string().trim().to_owned();
-                    if is_bare_int_type(&ty_txt) {
-                        owned_pairs.push((pname, ty_txt));
-                    }
+        if node.kind() == SyntaxKind::FN {
+            let Some(func) = ast::Fn::cast(node) else { continue };
+            let Some(fname) = func.name() else { continue };
+            let owner = format!("fn {}", fname.text());
+            let line = lines.at(func.syntax().text_range().start().into());
+            let Some(plist) = func.param_list() else { continue };
+            let mut owned_pairs: Vec<(String, String)> = Vec::new();
+            for p in plist.params() {
+                let Some(pat) = p.pat() else { continue };
+                let Some(ty) = p.ty() else { continue };
+                let pname = pat.syntax().text().to_string();
+                let pname = pname.trim().trim_start_matches("mut ").trim().to_owned();
+                let ty_txt = ty.syntax().text().to_string().trim().to_owned();
+                if is_bare_int_type(&ty_txt) {
+                    owned_pairs.push((pname, ty_txt));
                 }
-                let borrowed: Vec<(&str, &str)> =
-                    owned_pairs.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
-                classify_primitive_pairs(file_path, line, &owner, &borrowed, emit);
             }
-            SyntaxKind::STRUCT => {
-                let Some(st) = ast::Struct::cast(node) else { continue };
-                let Some(sname) = st.name() else { continue };
-                let owner = format!("struct {}", sname.text());
-                let line = line_of_offset(src, st.syntax().text_range().start().into());
-                let Some(ast::FieldList::RecordFieldList(rfl)) = st.field_list() else { continue };
-                let mut owned_pairs: Vec<(String, String)> = Vec::new();
-                for f in rfl.fields() {
-                    let Some(fname) = f.name() else { continue };
-                    let Some(ty) = f.ty() else { continue };
-                    let ty_txt = ty.syntax().text().to_string().trim().to_owned();
-                    if is_bare_int_type(&ty_txt) {
-                        owned_pairs.push((fname.text().to_string(), ty_txt));
-                    }
+            let borrowed: Vec<(&str, &str)> =
+                owned_pairs.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+            classify_primitive_pairs(file_path, line, &owner, &borrowed, emit);
+        } else if node.kind() == SyntaxKind::STRUCT {
+            let Some(st) = ast::Struct::cast(node) else { continue };
+            let Some(sname) = st.name() else { continue };
+            let owner = format!("struct {}", sname.text());
+            let line = lines.at(st.syntax().text_range().start().into());
+            let Some(ast::FieldList::RecordFieldList(rfl)) = st.field_list() else { continue };
+            let mut owned_pairs: Vec<(String, String)> = Vec::new();
+            for f in rfl.fields() {
+                let Some(fname) = f.name() else { continue };
+                let Some(ty) = f.ty() else { continue };
+                let ty_txt = ty.syntax().text().to_string().trim().to_owned();
+                if is_bare_int_type(&ty_txt) {
+                    owned_pairs.push((fname.text().to_string(), ty_txt));
                 }
-                let borrowed: Vec<(&str, &str)> =
-                    owned_pairs.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
-                classify_primitive_pairs(file_path, line, &owner, &borrowed, emit);
             }
-            _ => {}
+            let borrowed: Vec<(&str, &str)> =
+                owned_pairs.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+            classify_primitive_pairs(file_path, line, &owner, &borrowed, emit);
         }
     }
 }

@@ -11,7 +11,7 @@
 //!    edges are dropped and recorded as `None` in [`StateEquivalenceMap`].
 //! 2. **Observable signature (`P_0`):** two reachable states start in the same initial partition
 //!    block iff they agree on:
-//!    - `StateNode::loop_state`,
+//!    - `StateNode::loop_state`, absorbing terminal status and incoming live-handle mask,
 //!    - their exact set of terminal observations `(Done | Fail | Abandon, label, handle_op)`, and
 //!    - their exact set of enabled non-terminal transition symbols `(Ask | CancelCleanup, label, handle_op)`.
 //! 3. **Hopcroft partition refinement:** uses a reverse-adjacency CSR index and an `O(1)`-move
@@ -24,7 +24,7 @@
 //!    deterministically in BFS order from `entry` (`StateId(0)`), emits [`MinimizedMachineGraph`]
 //!    (convertible directly back to [`MachineGraph`] via [`MinimizedMachineGraph::as_machine_graph`]),
 //!    and mints [`MinimalityProof`] only after [`verify_minimality`] independently confirms both
-//!    bisimulation congruence and pairwise Myhill-Nerode irreducibility.
+//!    bisimulation congruence and Myhill-Nerode irreducibility by independent Moore refinement.
 
 use crate::fixed::FixedVec;
 use crate::graph::{
@@ -49,12 +49,15 @@ pub enum MinimizeError {
     InvalidHandleSlot { from: StateId, slot: HandleSlot },
     InvalidTerminalState(StateId),
     TransitionFromTerminalState(StateId),
+    HandleError(crate::graph::GraphError),
     QuotientVerificationFailed(QuotientError),
 }
 
 /// Typed error returned by the independent quotient oracle [`verify_minimality`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum QuotientError {
+    InvalidOriginal,
+    InvalidMetadata,
     EntryMismatch { expected: StateId, actual: Option<StateId> },
     UnmappedReachableState(StateId),
     InvalidClassId { state: StateId, class: StateId, class_count: u16 },
@@ -115,7 +118,7 @@ impl StateEquivalenceMap {
     pub fn are_equivalent(&self, a: StateId, b: StateId) -> bool {
         match (self.map_state(a), self.map_state(b)) {
             (Some(ca), Some(cb)) => ca == cb,
-            _ => false,
+            (None, _) | (Some(_), None) => false,
         }
     }
 
@@ -243,20 +246,6 @@ pub struct MinimizedMachine {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum TerminalKind {
-    Done,
-    Fail,
-    Abandon,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct TerminalObs {
-    kind: TerminalKind,
-    handle_op: HandleOp,
-    label: &'static str,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct TransitionSymbol {
     is_cancel_cleanup: bool,
     handle_op: HandleOp,
@@ -292,9 +281,7 @@ fn validate_graph(graph: &MachineGraph<'_>) -> Result<usize, MinimizeError> {
         });
     }
     for (i, state) in graph.states.iter().enumerate() {
-        if let Some(rest) = graph.states.get(i + 1..)
-            && rest.iter().any(|other| other.id == state.id)
-        {
+        if graph.states[i + 1..].iter().any(|other| other.id == state.id) {
             return Err(MinimizeError::DuplicateStateId(state.id));
         }
     }
@@ -302,17 +289,6 @@ fn validate_graph(graph: &MachineGraph<'_>) -> Result<usize, MinimizeError> {
         return Err(MinimizeError::InvalidEntry(graph.entry));
     };
     for edge in graph.edges {
-        if find_state_idx(graph.states, edge.from).is_none() {
-            return Err(MinimizeError::InvalidEdgeSource(edge.from));
-        }
-        match edge.kind {
-            EdgeKind::Ask { to } | EdgeKind::CancelCleanup { to } => {
-                if find_state_idx(graph.states, to).is_none() {
-                    return Err(MinimizeError::InvalidEdgeTarget { from: edge.from, to });
-                }
-            }
-            EdgeKind::Done | EdgeKind::Fail | EdgeKind::Abandon => {}
-        }
         match edge.handle_op {
             HandleOp::None => {}
             HandleOp::Open(slot) | HandleOp::Close(slot) | HandleOp::TransferOut(slot) => {
@@ -341,64 +317,147 @@ fn intern_symbol(
     Some(idx)
 }
 
-fn terminal_obs_of(edge: &GraphEdge) -> Option<TerminalObs> {
-    let kind = match edge.kind {
-        EdgeKind::Done => TerminalKind::Done,
-        EdgeKind::Fail => TerminalKind::Fail,
-        EdgeKind::Abandon => TerminalKind::Abandon,
-        EdgeKind::Ask { .. } | EdgeKind::CancelCleanup { .. } => return None,
-    };
-    Some(TerminalObs { kind, handle_op: edge.handle_op, label: edge.label })
+// Index only validated graphs. Each edge occurs once in its source's row, in declaration
+// order. Targets are original indices, never sparse StateIds.
+struct IndexedGraph<'a> {
+    graph: MachineGraph<'a>,
+    start: [usize; MAX_GRAPH_STATES + 1],
+    rows: [u16; MAX_MINIMIZE_EDGES],
+    target: [Option<usize>; MAX_MINIMIZE_EDGES],
+    terminal: [bool; MAX_GRAPH_STATES],
+    mask: [u32; MAX_GRAPH_STATES],
+    order: FixedVec<usize, MAX_GRAPH_STATES>,
+    rank: [u16; MAX_GRAPH_STATES],
 }
 
-fn same_terminal_signature(graph: &MachineGraph<'_>, a_id: StateId, b_id: StateId) -> bool {
-    for edge in graph.edges {
-        if edge.from == a_id
-            && let Some(obs) = terminal_obs_of(edge)
-        {
-            let found = graph
-                .edges
-                .iter()
-                .any(|other| other.from == b_id && terminal_obs_of(other) == Some(obs));
-            if !found {
-                return false;
-            }
+impl<'a> IndexedGraph<'a> {
+    fn new(graph: &MachineGraph<'a>, terminals: &[StateId]) -> Result<Self, MinimizeError> {
+        let entry = validate_graph(graph)?;
+        let mut index = Self {
+            graph: *graph,
+            start: [0; MAX_GRAPH_STATES + 1],
+            rows: [0; MAX_MINIMIZE_EDGES],
+            target: [None; MAX_MINIMIZE_EDGES],
+            terminal: [false; MAX_GRAPH_STATES],
+            mask: [0; MAX_GRAPH_STATES],
+            order: FixedVec::new(),
+            rank: [NONE_U16; MAX_GRAPH_STATES],
+        };
+        for &id in terminals {
+            let i = find_state_idx(graph.states, id).ok_or(MinimizeError::InvalidTerminalState(id))?;
+            index.terminal[i] = true;
         }
-    }
-    for edge in graph.edges {
-        if edge.from == b_id
-            && let Some(obs) = terminal_obs_of(edge)
-        {
-            let found = graph
-                .edges
-                .iter()
-                .any(|other| other.from == a_id && terminal_obs_of(other) == Some(obs));
-            if !found {
-                return false;
+        let mut source = [0usize; MAX_MINIMIZE_EDGES];
+        for (i, e) in graph.edges.iter().enumerate() {
+            let u = find_state_idx(graph.states, e.from).ok_or(MinimizeError::InvalidEdgeSource(e.from))?;
+            if index.terminal[u] {
+                return Err(MinimizeError::TransitionFromTerminalState(e.from));
             }
+            source[i] = u;
+            index.start[u + 1] += 1;
+            index.target[i] = match e.kind {
+                EdgeKind::Ask { to } | EdgeKind::CancelCleanup { to } => Some(
+                    find_state_idx(graph.states, to)
+                        .ok_or(MinimizeError::InvalidEdgeTarget { from: e.from, to })?,
+                ),
+                EdgeKind::Done | EdgeKind::Fail | EdgeKind::Abandon => None,
+            };
         }
-    }
-    true
-}
+        for i in 0..graph.states.len() {
+            index.start[i + 1] += index.start[i];
+        }
+        let mut cursor = index.start;
+        for (i, &u) in source[..graph.edges.len()].iter().enumerate() {
+            index.rows[cursor[u]] = to_u16(i).expect("validated edge count");
+            cursor[u] += 1;
+        }
 
-fn same_enabled_symbols(edges: &[DenseEdge], u: u16, v: u16) -> bool {
-    for e in edges {
-        if e.from == u {
-            let found = edges.iter().any(|o| o.from == v && o.sym == e.sym);
-            if !found {
-                return false;
+        // Every reachable state has a unique incoming mask. Merging equal-looking
+        // Abandon states with different obligations would create a conflicting join.
+        index.mask[entry] = graph.states[entry].initial_handles;
+        index.rank[entry] = 0;
+        let full = MinimizeError::TooManyStates { count: graph.states.len(), max: MAX_GRAPH_STATES };
+        index.order.push(entry).map_err(|_| full)?;
+        let mut head = 0;
+        while head < index.order.len() {
+            let u = index.order.as_slice()[head];
+            head += 1;
+            if index.terminal[u] && index.mask[u] != 0 {
+                return Err(MinimizeError::HandleError(crate::graph::GraphError::HandleLeakedOnTerminal {
+                    state: graph.states[u].id,
+                    live_mask: index.mask[u],
+                }));
+            }
+            for &row in &index.rows[index.start[u]..index.start[u + 1]] {
+                let i = usize::from(row);
+                let edge = graph.edges[i];
+                let mask = crate::graph::apply_handle_op(edge.from, index.mask[u], edge.handle_op)
+                    .map_err(MinimizeError::HandleError)?;
+                let Some(v) = index.target[i] else {
+                    let from = edge.from;
+                    let live_mask = mask;
+                    let error = match edge.kind {
+                        EdgeKind::Done => crate::graph::GraphError::HandleLeakedOnDone { from, live_mask },
+                        EdgeKind::Fail => crate::graph::GraphError::HandleLeakedOnFail { from, live_mask },
+                        EdgeKind::Abandon => continue,
+                        EdgeKind::Ask { to } | EdgeKind::CancelCleanup { to } => {
+                            return Err(MinimizeError::InvalidEdgeTarget { from, to });
+                        }
+                    };
+                    if mask != 0 {
+                        return Err(MinimizeError::HandleError(error));
+                    }
+                    continue;
+                };
+                if index.rank[v] == NONE_U16 {
+                    index.mask[v] = mask;
+                    index.rank[v] = to_u16(index.order.len()).ok_or(full)?;
+                    index.order.push(v).map_err(|_| full)?;
+                } else if index.mask[v] != mask {
+                    return Err(MinimizeError::HandleError(crate::graph::GraphError::HandleMaskConflict {
+                        state: graph.states[v].id, a: index.mask[v], b: mask,
+                    }));
+                }
             }
         }
+        Ok(index)
     }
-    for e in edges {
-        if e.from == v {
-            let found = edges.iter().any(|o| o.from == u && o.sym == e.sym);
-            if !found {
-                return false;
+
+    fn outgoing(&self, u: usize) -> &[u16] {
+        &self.rows[self.start[u]..self.start[u + 1]]
+    }
+
+    fn same_symbol(&self, i: usize, j: usize) -> bool {
+        let a = self.graph.edges[i];
+        let b = self.graph.edges[j];
+        a.label == b.label && a.handle_op == b.handle_op
+            && match a.kind {
+                EdgeKind::Ask { .. } => matches!(b.kind, EdgeKind::Ask { .. }),
+                EdgeKind::CancelCleanup { .. } => matches!(b.kind, EdgeKind::CancelCleanup { .. }),
+                EdgeKind::Done | EdgeKind::Fail | EdgeKind::Abandon => a.kind == b.kind,
+            }
+    }
+
+    fn same_signature(&self, u: usize, v: usize, classes: &[u16; MAX_GRAPH_STATES]) -> bool {
+        if self.graph.states[u].loop_state != self.graph.states[v].loop_state
+            || self.terminal[u] != self.terminal[v] || self.mask[u] != self.mask[v]
+        {
+            return false;
+        }
+        for (a, b) in [(u, v), (v, u)] {
+            for &row in self.outgoing(a) {
+                let i = usize::from(row);
+                if !self.outgoing(b).iter().any(|&other| {
+                    let j = usize::from(other);
+                    self.same_symbol(i, j)
+                        && self.target[i].map(|t| classes[t]) == self.target[j].map(|t| classes[t])
+                }) {
+                    return false;
+                }
             }
         }
+        true
     }
-    true
 }
 
 /// Runs Hopcroft `O(n log n)` partition refinement on `graph` and independently verifies the
@@ -439,79 +498,11 @@ pub fn minimize_graph_with_terminals_unverified_with<P: Planted<MinimizePlant>>(
     terminal_states: &[StateId],
     plant: P,
 ) -> Result<UnverifiedMinimization, MinimizeError> {
-    let entry_orig = validate_graph(graph)?;
-
-    let mut is_terminal = [false; MAX_GRAPH_STATES];
-    for &tid in terminal_states {
-        let Some(idx) = find_state_idx(graph.states, tid) else {
-            return Err(MinimizeError::InvalidTerminalState(tid));
-        };
-        is_terminal[idx] = true;
-    }
-    if !terminal_states.is_empty() {
-        for edge in graph.edges {
-            if let Some(src_idx) = find_state_idx(graph.states, edge.from)
-                && is_terminal[src_idx]
-            {
-                return Err(MinimizeError::TransitionFromTerminalState(edge.from));
-            }
-        }
-    }
-
-    // -----------------------------------------------------------------------
-    // Pass 1: Iterative BFS reachability from `entry` (dense `0..r` numbering).
-    // -----------------------------------------------------------------------
-    let mut orig_to_reach = [NONE_U16; MAX_GRAPH_STATES];
-    let mut reach_to_orig = [0u16; MAX_GRAPH_STATES];
-    let mut bfs_queue: FixedVec<u16, MAX_GRAPH_STATES> = FixedVec::new();
-
-    let Some(entry_orig_u16) = to_u16(entry_orig) else {
-        return Err(MinimizeError::TooManyStates {
-            count: graph.states.len(),
-            max: MAX_GRAPH_STATES,
-        });
-    };
-    orig_to_reach[entry_orig] = 0;
-    reach_to_orig[0] = entry_orig_u16;
-    let mut r_count: usize = 1;
-    let _ = bfs_queue.push(entry_orig_u16);
-
-    let mut q_head: usize = 0;
-    while q_head < bfs_queue.len() {
-        let u_orig = usize::from(bfs_queue.as_slice()[q_head]);
-        q_head += 1;
-        let u_id = graph.states[u_orig].id;
-        for edge in graph.edges {
-            if edge.from != u_id {
-                continue;
-            }
-            let target = match edge.kind {
-                EdgeKind::Ask { to } | EdgeKind::CancelCleanup { to } => to,
-                EdgeKind::Done | EdgeKind::Fail | EdgeKind::Abandon => continue,
-            };
-            let Some(v_orig) = find_state_idx(graph.states, target) else {
-                return Err(MinimizeError::InvalidEdgeTarget { from: u_id, to: target });
-            };
-            if orig_to_reach[v_orig] == NONE_U16 {
-                let Some(r_u16) = to_u16(r_count) else {
-                    return Err(MinimizeError::TooManyStates {
-                        count: r_count,
-                        max: MAX_GRAPH_STATES,
-                    });
-                };
-                let Some(v_orig_u16) = to_u16(v_orig) else {
-                    return Err(MinimizeError::TooManyStates {
-                        count: graph.states.len(),
-                        max: MAX_GRAPH_STATES,
-                    });
-                };
-                orig_to_reach[v_orig] = r_u16;
-                reach_to_orig[r_count] = v_orig_u16;
-                r_count += 1;
-                let _ = bfs_queue.push(v_orig_u16);
-            }
-        }
-    }
+    let index = IndexedGraph::new(graph, terminal_states)?;
+    let reach_to_orig = index.order.as_slice();
+    let entry_orig = reach_to_orig[0];
+    let r_count = reach_to_orig.len();
+    let orig_to_reach = &index.rank;
 
     // -----------------------------------------------------------------------
     // Pass 2: Extract transition alphabet, deduplicated dense edges, and determinism check.
@@ -519,79 +510,57 @@ pub fn minimize_graph_with_terminals_unverified_with<P: Planted<MinimizePlant>>(
     let mut symbols: FixedVec<TransitionSymbol, MAX_MINIMIZE_EDGES> = FixedVec::new();
     let mut dense_edges: FixedVec<DenseEdge, MAX_MINIMIZE_EDGES> = FixedVec::new();
 
-    for edge in graph.edges {
-        let Some(u_orig) = find_state_idx(graph.states, edge.from) else {
-            continue;
-        };
-        let u = orig_to_reach[u_orig];
-        if u == NONE_U16 {
-            continue;
-        }
-        let (is_cancel_cleanup, to_id) = match edge.kind {
-            EdgeKind::Ask { to } => (false, to),
-            EdgeKind::CancelCleanup { to } => (true, to),
-            EdgeKind::Done | EdgeKind::Fail | EdgeKind::Abandon => continue,
-        };
-        let Some(v_orig) = find_state_idx(graph.states, to_id) else {
-            return Err(MinimizeError::InvalidEdgeTarget { from: edge.from, to: to_id });
-        };
-        let v = orig_to_reach[v_orig];
-        if v == NONE_U16 {
-            continue;
-        }
-        let Some(sym) = intern_symbol(
-            &mut symbols,
-            TransitionSymbol { is_cancel_cleanup, handle_op: edge.handle_op, label: edge.label },
-        ) else {
-            return Err(MinimizeError::TooManyEdges {
-                count: graph.edges.len(),
-                max: MAX_MINIMIZE_EDGES,
-            });
-        };
-        let de = DenseEdge { from: u, to: v, sym };
-        if !dense_edges.as_slice().contains(&de) && dense_edges.push(de).is_err() {
-            return Err(MinimizeError::TooManyEdges {
-                count: graph.edges.len(),
-                max: MAX_MINIMIZE_EDGES,
-            });
-        }
-    }
-
     let mut deterministic = true;
-    let edge_slice = dense_edges.as_slice();
-    for (i, a) in edge_slice.iter().enumerate() {
-        if let Some(rest) = edge_slice.get(i + 1..)
-            && rest.iter().any(|b| b.from == a.from && b.sym == a.sym && b.to != a.to)
-        {
-            deterministic = false;
-            break;
+    for &u_orig in reach_to_orig {
+        let first_edge = dense_edges.len();
+        let u = orig_to_reach[u_orig];
+        for &row in index.outgoing(u_orig) {
+            let i = usize::from(row);
+            let Some(v_orig) = index.target[i] else { continue };
+            let edge = graph.edges[i];
+            let v = orig_to_reach[v_orig];
+            let is_cancel_cleanup = matches!(edge.kind, EdgeKind::CancelCleanup { .. });
+            let Some(sym) = intern_symbol(
+                &mut symbols,
+                TransitionSymbol { is_cancel_cleanup, handle_op: edge.handle_op, label: edge.label },
+            ) else {
+                return Err(MinimizeError::TooManyEdges {
+                    count: graph.edges.len(),
+                    max: MAX_MINIMIZE_EDGES,
+                });
+            };
+            let de = DenseEdge { from: u, to: v, sym };
+            let row_edges = &dense_edges.as_slice()[first_edge..];
+            if row_edges.contains(&de) {
+                continue;
+            }
+            if row_edges.iter().any(|e| e.sym == sym) {
+                deterministic = false;
+            }
+            if dense_edges.push(de).is_err() {
+                return Err(MinimizeError::TooManyEdges {
+                    count: graph.edges.len(),
+                    max: MAX_MINIMIZE_EDGES,
+                });
+            }
         }
     }
 
     // -----------------------------------------------------------------------
     // Pass 3: Initial partition P_0 by `(loop_state, terminal_obs_set, enabled_symbols)`.
     // -----------------------------------------------------------------------
+    let initial = [0u16; MAX_GRAPH_STATES];
     let mut init_class = [0u16; MAX_GRAPH_STATES];
     let mut class_rep = [0u16; MAX_GRAPH_STATES];
     let mut num_blocks: usize = 0;
 
     for u in 0..r_count {
-        let u_orig = usize::from(reach_to_orig[u]);
-        let u_node = graph.states[u_orig];
+        let u_orig = reach_to_orig[u];
         let mut found_block = None;
         for b in 0..num_blocks {
             let rep_reach = usize::from(class_rep[b]);
-            let rep_orig = usize::from(reach_to_orig[rep_reach]);
-            let rep_node = graph.states[rep_orig];
-            if u_node.loop_state == rep_node.loop_state
-                && is_terminal[u_orig] == is_terminal[rep_orig]
-                && same_terminal_signature(graph, u_node.id, rep_node.id)
-                && same_enabled_symbols(
-                    dense_edges.as_slice(),
-                    to_u16(u).unwrap_or(0),
-                    class_rep[b],
-                )
-            {
+            let rep_orig = reach_to_orig[rep_reach];
+            if index.same_signature(u_orig, rep_orig, &initial) {
                 found_block = Some(b);
                 break;
             }
@@ -600,12 +569,12 @@ pub fn minimize_graph_with_terminals_unverified_with<P: Planted<MinimizePlant>>(
             Some(b) => b,
             None => {
                 let b = num_blocks;
-                class_rep[b] = to_u16(u).unwrap_or(0);
+                class_rep[b] = to_u16(u).expect("bounded index");
                 num_blocks += 1;
                 b
             }
         };
-        init_class[u] = to_u16(b_idx).unwrap_or(0);
+        init_class[u] = to_u16(b_idx).expect("bounded index");
     }
 
     // Build Valmari/Hopcroft O(1)-move refinable partition (`elem`, `loc`, `first`, `past`, `block_of`).
@@ -632,7 +601,7 @@ pub fn minimize_graph_with_terminals_unverified_with<P: Planted<MinimizePlant>>(
         let b = usize::from(init_class[u]);
         let pos = cursor[b];
         cursor[b] += 1;
-        elem[pos] = to_u16(u).unwrap_or(0);
+        elem[pos] = to_u16(u).expect("bounded index");
         loc[u] = pos;
         block_of[u] = init_class[u];
     }
@@ -691,16 +660,9 @@ pub fn minimize_graph_with_terminals_unverified_with<P: Planted<MinimizePlant>>(
         let mut split_pos = [0usize; MAX_GRAPH_STATES];
         let mut touched_blocks: FixedVec<u16, MAX_GRAPH_STATES> = FixedVec::new();
 
-        // Bounded pops: every block can be pushed at most O(log n) times (deterministic) or
-        // O(n) times (non-deterministic), with total splits <= r_count - 1 < MAX_GRAPH_STATES.
-        let max_pops = r_count.saturating_mul(4).max(16);
-        let mut pops = 0usize;
-
+        // Initially <= r_count entries. Every push thereafter requires a strict
+        // split, with at most two pushes per split and fewer than r_count splits.
         while let Some(c_u16) = worklist.pop() {
-            if pops >= max_pops {
-                break;
-            }
-            pops += 1;
             let c = usize::from(c_u16);
             in_worklist[c] = false;
 
@@ -722,7 +684,7 @@ pub fn minimize_graph_with_terminals_unverified_with<P: Planted<MinimizePlant>>(
                     if list_len < m {
                         list_src[list_len] = rev_src[e_idx];
                         list_next[list_len] = sym_head[sym];
-                        sym_head[sym] = to_u16(list_len).unwrap_or(NONE_U16);
+                        sym_head[sym] = to_u16(list_len).expect("bounded index");
                         list_len += 1;
                     }
                 }
@@ -830,21 +792,20 @@ pub fn minimize_graph_with_terminals_unverified_with<P: Planted<MinimizePlant>>(
 
     // Optional planted bug: corrupt the quotient by merging two distinct classes.
     if plant.has(MinimizePlant::CorruptMerge) && num_blocks >= 2 {
-        let victim = to_u16(num_blocks - 1).unwrap_or(1);
-        let target = to_u16(num_blocks - 2).unwrap_or(0);
+        let victim = to_u16(num_blocks - 1).expect("bounded index");
+        let target = to_u16(num_blocks - 2).expect("bounded index");
         for u in 0..r_count {
             if block_of[u] == victim {
                 block_of[u] = target;
             }
         }
-        num_blocks -= 1;
     }
 
     // -----------------------------------------------------------------------
     // Pass 6: Canonical BFS-order class numbering starting from `entry` (`StateId(0)`).
     // -----------------------------------------------------------------------
     let mut old_to_canon = [NONE_U16; MAX_GRAPH_STATES];
-    let mut canon_rep_orig = [0u16; MAX_GRAPH_STATES];
+    let mut canon_rep_orig = [0usize; MAX_GRAPH_STATES];
     let mut canon_count: usize = 0;
 
     for u in 0..r_count {
@@ -871,7 +832,7 @@ pub fn minimize_graph_with_terminals_unverified_with<P: Planted<MinimizePlant>>(
     // (preserves bisimulation soundness while breaking minimality).
     if plant.has(MinimizePlant::SplitEquivalent) && canon_count < MAX_GRAPH_STATES {
         for c in 0..canon_count {
-            let c_u16 = to_u16(c).unwrap_or(0);
+            let c_u16 = to_u16(c).expect("bounded index");
             let mut first_member = None;
             let mut second_member = None;
             for u in 0..r_count {
@@ -884,9 +845,8 @@ pub fn minimize_graph_with_terminals_unverified_with<P: Planted<MinimizePlant>>(
                     }
                 }
             }
-            if let Some(u2) = second_member
-                && let Some(new_cid) = to_u16(canon_count)
-            {
+            if let Some(u2) = second_member {
+                let new_cid = to_u16(canon_count).expect("bounded class count");
                 reach_canon[u2] = new_cid;
                 canon_rep_orig[canon_count] = reach_to_orig[u2];
                 canon_count += 1;
@@ -908,17 +868,17 @@ pub fn minimize_graph_with_terminals_unverified_with<P: Planted<MinimizePlant>>(
     }
     let map = StateEquivalenceMap {
         entries: map_entries,
-        class_count: to_u16(canon_count).unwrap_or(0),
-        reachable_count: to_u16(r_count).unwrap_or(0),
+        class_count: to_u16(canon_count).expect("bounded index"),
+        reachable_count: to_u16(r_count).expect("bounded index"),
     };
 
     // Build canonical `MinimizedMachineGraph`.
     let mut min_states: FixedVec<StateNode, MAX_GRAPH_STATES> = FixedVec::new();
     for c in 0..canon_count {
-        let rep = graph.states[usize::from(canon_rep_orig[c])];
+        let rep = graph.states[canon_rep_orig[c]];
         let initial_handles = if c == 0 { graph.states[entry_orig].initial_handles } else { 0 };
         let _ = min_states.push(StateNode {
-            id: StateId(to_u16(c).unwrap_or(0)),
+            id: StateId(to_u16(c).expect("bounded index")),
             name: rep.name,
             loop_state: rep.loop_state,
             initial_handles,
@@ -927,44 +887,25 @@ pub fn minimize_graph_with_terminals_unverified_with<P: Planted<MinimizePlant>>(
 
     let mut min_edges: FixedVec<GraphEdge, MAX_MINIMIZE_EDGES> = FixedVec::new();
     for c in 0..canon_count {
-        let rep_id = graph.states[usize::from(canon_rep_orig[c])].id;
-        let from_id = StateId(to_u16(c).unwrap_or(0));
-        for edge in graph.edges {
-            if edge.from != rep_id {
-                continue;
-            }
+        let from_id = StateId(to_u16(c).expect("bounded class count"));
+        let first_edge = min_edges.len();
+        for &row in index.outgoing(canon_rep_orig[c]) {
+            let edge = graph.edges[usize::from(row)];
             let kind = match edge.kind {
-                EdgeKind::Ask { to } => {
-                    let Some(to_orig) = find_state_idx(graph.states, to) else {
-                        continue;
-                    };
-                    let r_to = orig_to_reach[to_orig];
-                    if r_to == NONE_U16 {
-                        continue;
+                EdgeKind::Ask { to } | EdgeKind::CancelCleanup { to } => {
+                    let v = index.target[usize::from(row)]
+                        .ok_or(MinimizeError::InvalidEdgeTarget { from: edge.from, to })?;
+                    let target = StateId(reach_canon[usize::from(index.rank[v])]);
+                    if matches!(edge.kind, EdgeKind::Ask { .. }) {
+                        EdgeKind::Ask { to: target }
+                    } else {
+                        EdgeKind::CancelCleanup { to: target }
                     }
-                    EdgeKind::Ask { to: StateId(reach_canon[usize::from(r_to)]) }
                 }
-                EdgeKind::CancelCleanup { to } => {
-                    let Some(to_orig) = find_state_idx(graph.states, to) else {
-                        continue;
-                    };
-                    let r_to = orig_to_reach[to_orig];
-                    if r_to == NONE_U16 {
-                        continue;
-                    }
-                    EdgeKind::CancelCleanup { to: StateId(reach_canon[usize::from(r_to)]) }
-                }
-                EdgeKind::Done => EdgeKind::Done,
-                EdgeKind::Fail => EdgeKind::Fail,
-                EdgeKind::Abandon => EdgeKind::Abandon,
+                EdgeKind::Done | EdgeKind::Fail | EdgeKind::Abandon => edge.kind,
             };
-            let new_edge = GraphEdge {
-                from: from_id,
-                kind,
-                handle_op: edge.handle_op,
-                label: edge.label,
-            };
-            if !min_edges.as_slice().contains(&new_edge) && min_edges.push(new_edge).is_err() {
+            let new_edge = GraphEdge { from: from_id, kind, ..edge };
+            if !min_edges.as_slice()[first_edge..].contains(&new_edge) && min_edges.push(new_edge).is_err() {
                 return Err(MinimizeError::TooManyEdges {
                     count: graph.edges.len(),
                     max: MAX_MINIMIZE_EDGES,
@@ -999,49 +940,6 @@ fn mapped_edge_kind(kind: EdgeKind, map: &StateEquivalenceMap) -> Option<EdgeKin
     }
 }
 
-fn same_quotient_transitions(
-    original: &MachineGraph<'_>,
-    map: &StateEquivalenceMap,
-    a_id: StateId,
-    b_id: StateId,
-) -> bool {
-    for e in original.edges {
-        if e.from != a_id {
-            continue;
-        }
-        let Some(ak) = mapped_edge_kind(e.kind, map) else {
-            return false;
-        };
-        let found = original.edges.iter().any(|o| {
-            o.from == b_id
-                && o.handle_op == e.handle_op
-                && o.label == e.label
-                && mapped_edge_kind(o.kind, map) == Some(ak)
-        });
-        if !found {
-            return false;
-        }
-    }
-    for e in original.edges {
-        if e.from != b_id {
-            continue;
-        }
-        let Some(bk) = mapped_edge_kind(e.kind, map) else {
-            return false;
-        };
-        let found = original.edges.iter().any(|o| {
-            o.from == a_id
-                && o.handle_op == e.handle_op
-                && o.label == e.label
-                && mapped_edge_kind(o.kind, map) == Some(bk)
-        });
-        if !found {
-            return false;
-        }
-    }
-    true
-}
-
 /// Independent quotient & minimality oracle: verifies that `candidate` is (1) a sound strong
 /// bisimulation quotient of `original` and (2) Myhill-Nerode minimal (every pair of distinct
 /// classes is finitely distinguishable), minting a [`MinimalityProof`].
@@ -1059,250 +957,150 @@ pub fn verify_minimality_with_terminals(
     candidate: &UnverifiedMinimization,
     terminal_states: &[StateId],
 ) -> Result<MinimalityProof, QuotientError> {
+    let index = IndexedGraph::new(original, terminal_states)
+        .map_err(|_| QuotientError::InvalidOriginal)?;
     let map = &candidate.map;
     let min = &candidate.graph;
-    let class_count = min.states.len();
-    let class_count_u16 = to_u16(class_count).unwrap_or(0);
-
-    let mut is_terminal = [false; MAX_GRAPH_STATES];
-    for &tid in terminal_states {
-        if let Some(idx) = find_state_idx(original.states, tid) {
-            is_terminal[idx] = true;
+    let count = min.states.len();
+    let actual = map.map_state(original.entry);
+    if min.entry != StateId(0) || actual != Some(min.entry) {
+        return Err(QuotientError::EntryMismatch { expected: StateId(0), actual });
+    }
+    if min.name != original.name || min.grace_max_steps != original.grace_max_steps
+        || map.entries().len() != original.states.len() || map.class_count() != count
+        || map.reachable_count() != index.order.len()
+    {
+        return Err(QuotientError::InvalidMetadata);
+    }
+    for (i, entry) in map.entries().iter().enumerate() {
+        if entry.original != original.states[i].id
+            || (index.rank[i] == NONE_U16 && entry.minimized.is_some())
+        {
+            return Err(QuotientError::InvalidMetadata);
         }
     }
 
-    // 1. Entry mapping check.
-    let actual_entry = map.map_state(original.entry);
-    if actual_entry != Some(min.entry) {
-        return Err(QuotientError::EntryMismatch { expected: min.entry, actual: actual_entry });
-    }
-
-    // 2. Compute reachable original states independently via iterative BFS.
-    let mut reachable = [false; MAX_GRAPH_STATES];
-    let mut queue: FixedVec<usize, MAX_GRAPH_STATES> = FixedVec::new();
-    let Some(entry_idx) = find_state_idx(original.states, original.entry) else {
-        return Err(QuotientError::EntryMismatch { expected: min.entry, actual: None });
-    };
-    reachable[entry_idx] = true;
-    let _ = queue.push(entry_idx);
-    let mut qh = 0usize;
-    while qh < queue.len() {
-        let u = queue.as_slice()[qh];
-        qh += 1;
-        let u_id = original.states[u].id;
-        for edge in original.edges {
-            if edge.from != u_id {
-                continue;
+    // Independently refine the original with Moore rounds. Each old block has a
+    // list of representatives of its new subblocks. Only compare within that list,
+    // and only inspect the two outgoing rows. Every non-final round splits a block.
+    let mut classes = [0u16; MAX_GRAPH_STATES];
+    let mut old_count = 1;
+    let mut initial_count = 0;
+    let mut initial = classes;
+    loop {
+        let mut first = [NONE_U16; MAX_GRAPH_STATES];
+        let mut next = [NONE_U16; MAX_GRAPH_STATES];
+        let mut refined = [0u16; MAX_GRAPH_STATES];
+        let mut blocks = 0;
+        for &u in index.order.as_slice() {
+            let b = usize::from(classes[u]);
+            let mut rep = first[b];
+            while rep != NONE_U16 && !index.same_signature(u, usize::from(rep), &classes) {
+                rep = next[usize::from(rep)];
             }
-            if let EdgeKind::Ask { to } | EdgeKind::CancelCleanup { to } = edge.kind
-                && let Some(v) = find_state_idx(original.states, to)
-                && !reachable[v]
-            {
-                reachable[v] = true;
-                let _ = queue.push(v);
+            if rep == NONE_U16 {
+                next[u] = first[b];
+                first[b] = to_u16(u).expect("validated state index");
+                refined[u] = to_u16(blocks).expect("validated state count");
+                blocks += 1;
+            } else {
+                refined[u] = refined[usize::from(rep)];
             }
         }
-    }
-
-    // 3. Every reachable original state maps to a valid class `0..class_count`.
-    let mut class_first_orig = [NONE_U16; MAX_GRAPH_STATES];
-    let mut reachable_count: u16 = 0;
-    for (orig_idx, state) in original.states.iter().enumerate() {
-        if !reachable[orig_idx] {
-            continue;
+        classes = refined;
+        if initial_count == 0 {
+            initial_count = blocks;
+            initial = classes;
         }
-        reachable_count = reachable_count.saturating_add(1);
-        let Some(class) = map.map_state(state.id) else {
-            return Err(QuotientError::UnmappedReachableState(state.id));
-        };
-        let c_idx = usize::from(class.0);
-        if c_idx >= class_count {
-            return Err(QuotientError::InvalidClassId {
-                state: state.id,
-                class,
-                class_count: class_count_u16,
-            });
-        }
-        if class_first_orig[c_idx] == NONE_U16 {
-            class_first_orig[c_idx] = to_u16(orig_idx).unwrap_or(0);
-        } else {
-            let rep_idx = usize::from(class_first_orig[c_idx]);
-            let rep = original.states[rep_idx];
-            if rep.loop_state != state.loop_state
-                || is_terminal[rep_idx] != is_terminal[orig_idx]
-                || !same_terminal_signature(original, rep.id, state.id)
-            {
-                return Err(QuotientError::ObservableMismatch {
-                    state_a: rep.id,
-                    state_b: state.id,
-                    class,
-                });
-            }
-            if !same_quotient_transitions(original, map, rep.id, state.id) {
-                return Err(QuotientError::TransitionMismatch {
-                    state_a: rep.id,
-                    state_b: state.id,
-                    class,
-                });
-            }
-        }
-    }
-
-    // 4. Verify minimized graph edges match each class representative's quotient edges bidirectionally.
-    for c in 0..class_count {
-        if class_first_orig[c] == NONE_U16 {
-            return Err(QuotientError::MinimizedEdgeMismatch {
-                class: StateId(to_u16(c).unwrap_or(0)),
-            });
-        }
-        let rep = original.states[usize::from(class_first_orig[c])];
-        let c_id = StateId(to_u16(c).unwrap_or(0));
-        if min.states.as_slice()[c].loop_state != rep.loop_state {
-            return Err(QuotientError::MinimizedEdgeMismatch { class: c_id });
-        }
-        for oe in original.edges {
-            if oe.from != rep.id {
-                continue;
-            }
-            let Some(mk) = mapped_edge_kind(oe.kind, map) else {
-                return Err(QuotientError::MinimizedEdgeMismatch { class: c_id });
-            };
-            let expected = GraphEdge {
-                from: c_id,
-                kind: mk,
-                handle_op: oe.handle_op,
-                label: oe.label,
-            };
-            if !min.edges.as_slice().contains(&expected) {
-                return Err(QuotientError::MinimizedEdgeMismatch { class: c_id });
-            }
-        }
-        for me in min.edges.as_slice() {
-            if me.from != c_id {
-                continue;
-            }
-            let found = original.edges.iter().any(|oe| {
-                oe.from == rep.id
-                    && oe.handle_op == me.handle_op
-                    && oe.label == me.label
-                    && mapped_edge_kind(oe.kind, map) == Some(me.kind)
-            });
-            if !found {
-                return Err(QuotientError::MinimizedEdgeMismatch { class: c_id });
-            }
-        }
-    }
-
-    // 5. Pairwise Myhill-Nerode minimality (table-filling distinguishability fixpoint):
-    //    bit `(i, j)` in `dist` (8 KB bit-packed matrix for 256x256) becomes `1` once classes
-    //    `i` and `j` are witnessed distinguishable. If any pair `i < j` remains indistinguishable
-    //    at fixpoint, the quotient is not minimal.
-    let mut dist = [[0u64; 4]; MAX_GRAPH_STATES];
-    let min_graph = min.as_machine_graph();
-
-    for i in 0..class_count {
-        let rep_i_term = is_terminal[usize::from(class_first_orig[i])];
-        for j in (i + 1)..class_count {
-            let si = min.states.as_slice()[i];
-            let sj = min.states.as_slice()[j];
-            let rep_j_term = is_terminal[usize::from(class_first_orig[j])];
-            if si.loop_state != sj.loop_state
-                || rep_i_term != rep_j_term
-                || !same_terminal_signature(&min_graph, si.id, sj.id)
-            {
-                set_dist(&mut dist, i, j);
-            }
-        }
-    }
-
-    for _ in 0..class_count {
-        let mut changed = false;
-        for i in 0..class_count {
-            let id_i = min.states.as_slice()[i].id;
-            for j in (i + 1)..class_count {
-                if is_dist(&dist, i, j) {
-                    continue;
-                }
-                let id_j = min.states.as_slice()[j].id;
-                let separated = has_distinguishing_step(&min_graph, id_i, id_j, &dist)
-                    || has_distinguishing_step(&min_graph, id_j, id_i, &dist);
-                if separated {
-                    set_dist(&mut dist, i, j);
-                    changed = true;
-                }
-            }
-        }
-        if !changed {
+        if blocks == old_count {
             break;
         }
+        old_count = blocks;
     }
 
-    for i in 0..class_count {
-        for j in (i + 1)..class_count {
-            if !is_dist(&dist, i, j) {
-                return Err(QuotientError::NotMinimal {
-                    class_a: min.states.as_slice()[i].id,
-                    class_b: min.states.as_slice()[j].id,
+    let mut representatives: [Option<usize>; MAX_GRAPH_STATES] = [None; MAX_GRAPH_STATES];
+    let mut image = [None; MAX_GRAPH_STATES];
+    let mut deterministic = true;
+    for &u in index.order.as_slice() {
+        let state = original.states[u].id;
+        let class = map.entries()[u].minimized.ok_or(QuotientError::UnmappedReachableState(state))?;
+        let c = usize::from(class.0);
+        if c >= count {
+            return Err(QuotientError::InvalidClassId { state, class, class_count: map.class_count });
+        }
+        if let Some(v) = representatives[c] {
+            if classes[u] != classes[v] {
+                let state_a = original.states[v].id;
+                return Err(if initial[u] != initial[v] {
+                    QuotientError::ObservableMismatch { state_a, state_b: state, class }
+                } else {
+                    QuotientError::TransitionMismatch { state_a, state_b: state, class }
                 });
             }
+        } else {
+            representatives[c] = Some(u);
+        }
+        let b = usize::from(classes[u]);
+        if let Some(other) = image[b] {
+            if class != other {
+                return Err(QuotientError::NotMinimal { class_a: other, class_b: class });
+            }
+        }
+        image[b] = Some(class);
+
+        let rows = index.outgoing(u);
+        for (k, &row) in rows.iter().enumerate() {
+            let i = usize::from(row);
+            if index.target[i].is_some() && rows[..k].iter().any(|&other| {
+                let j = usize::from(other);
+                index.target[i] != index.target[j] && index.same_symbol(i, j)
+            }) {
+                deterministic = false;
+            }
         }
     }
 
-    Ok(MinimalityProof {
-        original_states: to_u16(original.states.len()).unwrap_or(0),
-        reachable_states: reachable_count,
-        minimized_states: class_count_u16,
-        refinement_splits: candidate.refinement_splits,
-        deterministic: candidate.deterministic,
-    })
-}
-
-#[inline]
-fn is_dist(dist: &[[u64; 4]; MAX_GRAPH_STATES], i: usize, j: usize) -> bool {
-    let word = j >> 6;
-    let bit = j & 63;
-    (dist[i][word] & (1u64 << bit)) != 0
-}
-
-#[inline]
-fn set_dist(dist: &mut [[u64; 4]; MAX_GRAPH_STATES], i: usize, j: usize) {
-    dist[i][j >> 6] |= 1u64 << (j & 63);
-    dist[j][i >> 6] |= 1u64 << (i & 63);
-}
-
-fn has_distinguishing_step(
-    min_graph: &MachineGraph<'_>,
-    from_a: StateId,
-    from_b: StateId,
-    dist: &[[u64; 4]; MAX_GRAPH_STATES],
-) -> bool {
-    for ea in min_graph.edges {
-        if ea.from != from_a {
-            continue;
+    // Check every canonical row, including its source and all targets, before
+    // trusting any candidate-supplied index. Distinct original edges can coalesce.
+    let mut cursor = 0;
+    let edges = min.edges.as_slice();
+    for (c, node) in min.states.as_slice().iter().enumerate() {
+        let class = StateId(to_u16(c).expect("bounded class count"));
+        let mismatch = QuotientError::MinimizedEdgeMismatch { class };
+        let u = representatives[c].ok_or(mismatch)?;
+        let rep = original.states[u];
+        let initial_handles = if c == 0 { rep.initial_handles } else { 0 };
+        if classes[u] != class.0 || node.id != class || node.name != rep.name
+            || node.loop_state != rep.loop_state
+            || node.initial_handles != initial_handles
+        {
+            return Err(mismatch);
         }
-        let (is_cancel, to_a) = match ea.kind {
-            EdgeKind::Ask { to } => (false, to),
-            EdgeKind::CancelCleanup { to } => (true, to),
-            EdgeKind::Done | EdgeKind::Fail | EdgeKind::Abandon => continue,
-        };
-        let ta_idx = usize::from(to_a.0);
-        // `from_a` has an edge `(is_cancel, handle_op, label)` to `to_a`; check if `from_b` has
-        // ANY matching edge to a state indistinguishable from `to_a`.
-        let matched = min_graph.edges.iter().any(|eb| {
-            if eb.from != from_b || eb.handle_op != ea.handle_op || eb.label != ea.label {
-                return false;
-            }
-            match (is_cancel, eb.kind) {
-                (false, EdgeKind::Ask { to: to_b })
-                | (true, EdgeKind::CancelCleanup { to: to_b }) => {
-                    !is_dist(dist, ta_idx, usize::from(to_b.0))
+        let start = cursor;
+        for &row in index.outgoing(u) {
+            let edge = original.edges[usize::from(row)];
+            let kind = mapped_edge_kind(edge.kind, map).ok_or(mismatch)?;
+            let expected = GraphEdge { from: class, kind, ..edge };
+            if !edges[start..cursor].contains(&expected) {
+                if edges.get(cursor) != Some(&expected) {
+                    return Err(mismatch);
                 }
-                _ => false,
+                cursor += 1;
             }
-        });
-        if !matched {
-            return true;
         }
     }
-    false
+    if let Some(extra) = edges.get(cursor) {
+        return Err(QuotientError::MinimizedEdgeMismatch { class: extra.from });
+    }
+    let splits = to_u16(old_count - initial_count).expect("bounded refinement count");
+    if candidate.refinement_splits != splits || candidate.deterministic != deterministic {
+        return Err(QuotientError::InvalidMetadata);
+    }
+    Ok(MinimalityProof {
+        original_states: to_u16(original.states.len()).expect("validated state count"),
+        reachable_states: map.reachable_count,
+        minimized_states: map.class_count,
+        refinement_splits: splits,
+        deterministic,
+    })
 }

@@ -1,0 +1,27 @@
+{
+  "crate": "blaze-id",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3914,
+  "fixed": [
+    {
+      "pr": 3914,
+      "lane": "H52",
+      "severity": "P3",
+      "summary": "Correct documented item-hash width in lib.rs from 247 to 191 bits",
+      "mechanism": "Aligned item-hash bit-width documentation with the actual 191-bit layout.",
+      "files": [
+        "crates/blaze-id/src/lib.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Core foundational ID crate with 60+ workspace consumers; distinct responsibility from blaze-ids."
+  },
+  "conclusions": [
+    "Full audit of lib.rs and carried.rs found zero P0/P1 defects: full-key equality uses all 32 bytes, ItemKey::slice_of has sound transparent layout/alignment, and Display does not truncate stored identity (#3914)."
+  ]
+}

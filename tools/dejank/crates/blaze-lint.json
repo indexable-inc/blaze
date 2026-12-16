@@ -1,0 +1,47 @@
+{
+  "crate": "blaze-lint",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3885,
+  "fixed": [
+    {
+      "pr": 3885,
+      "lane": "H22",
+      "severity": "P0",
+      "summary": "Harden lint engine UTF-8/range guards, lexer-backed anti-bypass marks, rule accuracy, complexity cliffs, and finite-enum exhaustiveness",
+      "mechanism": "Added UTF-8/unit-plan/hole-range panic guards (engine.rs, units.rs), lexer-backed comment/trust-reason/contract anti-bypass hardening (engine.rs, marks.rs), false-negative and complexity fixes across #3847 and core rules, eliminated Theta(N^2) cliffs in complexity_lint/autofix/pgo/scan/scope_track, and removed finite-enum wildcards plus stale cache invalidation bugs.",
+      "files": [
+        "crates/blaze-lint/src/autofix.rs",
+        "crates/blaze-lint/src/complexity_lint.rs",
+        "crates/blaze-lint/src/engine.rs",
+        "crates/blaze-lint/src/lib.rs",
+        "crates/blaze-lint/src/marks.rs",
+        "crates/blaze-lint/src/pgo.rs",
+        "crates/blaze-lint/src/rules/bool_state_across_try.rs",
+        "crates/blaze-lint/src/rules/fail_open_budget_break.rs",
+        "crates/blaze-lint/src/rules/lossy_io_in_digest.rs",
+        "crates/blaze-lint/src/rules/nested_linear_scan.rs",
+        "crates/blaze-lint/src/rules/prefer_bstd_battery.rs",
+        "crates/blaze-lint/src/rules/scope_track.rs",
+        "crates/blaze-lint/src/rules/silent_store_error_drop.rs",
+        "crates/blaze-lint/src/rules/swallowed_error_cause.rs",
+        "crates/blaze-lint/src/rules/thread_bound_cache.rs",
+        "crates/blaze-lint/src/rules/verified_by_construction.rs",
+        "crates/blaze-lint/src/rules/zip_truncating.rs",
+        "crates/blaze-lint/src/scan.rs",
+        "crates/blaze-lint/src/sequences.rs",
+        "crates/blaze-lint/src/units.rs",
+        "crates/blaze-lint/src/wave2_correctness.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Clean lint engine and rule crate; Wave-2 H22 audit complete (#3885)."
+  },
+  "conclusions": [
+    "Wave-2 H22 audit cleared all P0/P1 panic guards, anti-bypass mark verification, rule soundness, finite-enum wildcards, and Theta(N^2) complexity cliffs (#3885)."
+  ]
+}

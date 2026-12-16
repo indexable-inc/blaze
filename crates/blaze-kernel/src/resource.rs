@@ -14,10 +14,11 @@
 use blaze_own::{Alloc, AllocFailure, DropWith, FixedVec, cap::CompactVec};
 use blaze_qtt::Qty;
 
+use crate::arith::spans_overlap;
 use crate::kernel::{
     AccessMode, BoundaryContract, DisjointClass, KernelProof, LoanId, MAX_TRACKED_LOANS,
     MAX_TRACKED_RESOURCES, ProofProducer, ResourceId, ResourceOp, ResourceProof, ResourceSlot,
-    ScopeId, compute_resource_proof_digest,
+    ScopeId, compute_resource_proof_digest, conflicting_slot,
 };
 
 /// Typed diagnostic emitted by [`ResourceSolver`] on linear / aliasing / frame / scope violations.
@@ -136,8 +137,10 @@ impl ResourceSolver {
                 if existing.id == res {
                     return Err(ResourceError::DuplicateResource(res));
                 }
-                let overlap = byte_lo < existing.byte_hi && existing.byte_lo < byte_hi;
-                if overlap && (mode.is_exclusive() || existing.mode.is_exclusive()) {
+                if spans_overlap(byte_lo, byte_hi, existing.byte_lo, existing.byte_hi)
+                    && (mode.is_exclusive() || existing.mode.is_exclusive()
+                        || existing.group != disjoint_group)
+                {
                     return Err(ResourceError::OverlappingFrame { res, other: existing.id });
                 }
             }
@@ -181,6 +184,10 @@ impl ResourceSolver {
         if r.consumed {
             return Err(ResourceError::AlreadyConsumed(src));
         }
+        // Erased witnesses have no runtime storage to lend.
+        if r.qty == Qty::Zero {
+            return Err(ResourceError::UnknownResource(src));
+        }
         if r.active_mut {
             return Err(ResourceError::AliasConflict { res: src });
         }
@@ -213,6 +220,9 @@ impl ResourceSolver {
         if r.consumed {
             return Err(ResourceError::AlreadyConsumed(src));
         }
+        if r.qty == Qty::Zero {
+            return Err(ResourceError::UnknownResource(src));
+        }
         if !r.mode.is_exclusive() {
             return Err(ResourceError::MutableBorrowOfShared(src));
         }
@@ -237,16 +247,17 @@ impl ResourceSolver {
     ) -> Result<(), ResourceError> using alloc: Alloc<'_> {
         let l_idx = self.find_active_loan(loan).ok_or(ResourceError::UnknownLoan(loan))?;
         let entry = self.loans.as_slice()[l_idx];
+        self.trace
+            .try_push(ResourceOp::ReleaseLoan { loan })
+            .map_err(|_| ResourceError::AllocFailed)?;
         self.loans.as_mut_slice()[l_idx].active = false;
         if entry.is_mut {
             self.resources.as_mut_slice()[entry.src_idx].active_mut = false;
         } else {
             let slot = &mut self.resources.as_mut_slice()[entry.src_idx];
-            slot.active_shared = slot.active_shared.saturating_sub(1);
+            // Each active shared loan contributes exactly one to its source.
+            slot.active_shared -= 1;
         }
-        self.trace
-            .try_push(ResourceOp::ReleaseLoan { loan })
-            .map_err(|_| ResourceError::AllocFailed)?;
         Ok(())
     }
 
@@ -289,6 +300,11 @@ impl ResourceSolver {
             return Err(ResourceError::CapacityExceeded);
         }
 
+        self.trace
+            .try_push(ResourceOp::SplitFrame {
+                whole, left, right, left_group, right_group, split_at,
+            })
+            .map_err(|_| ResourceError::AllocFailed)?;
         self.resources.as_mut_slice()[w_idx].live = false;
         self.resources.as_mut_slice()[w_idx].consumed = true;
         let _ = self.resources.push(TrackedResource {
@@ -318,18 +334,6 @@ impl ResourceSolver {
             active_mut: false,
         });
 
-        self.trace
-            .try_push(
-                ResourceOp::SplitFrame {
-                    whole,
-                    left,
-                    right,
-                    left_group,
-                    right_group,
-                    split_at,
-                },
-            )
-            .map_err(|_| ResourceError::AllocFailed)?;
         Ok(())
     }
 
@@ -366,6 +370,16 @@ impl ResourceSolver {
         if self.resources.len() >= MAX_TRACKED_RESOURCES {
             return Err(ResourceError::CapacityExceeded);
         }
+        // A shared frame may still have aliases outside the join. Relabeling
+        // their bytes with a distinct class would assert false disjointness.
+        for other in self.resources.as_slice() {
+            if other.live && other.id != left && other.id != right
+                && other.group != whole_group
+                && spans_overlap(l.byte_lo, r.byte_hi, other.byte_lo, other.byte_hi)
+            {
+                return Err(ResourceError::OverlappingFrame { res: whole, other: other.id });
+            }
+        }
         self.trace
             .try_push(ResourceOp::JoinFrame { left, right, whole, whole_group })
             .map_err(|_| ResourceError::AllocFailed)?;
@@ -399,11 +413,11 @@ impl ResourceSolver {
         if r.active_mut || r.active_shared > 0 {
             return Err(ResourceError::AliasConflict { res });
         }
-        self.resources.as_mut_slice()[idx].live = false;
-        self.resources.as_mut_slice()[idx].consumed = true;
         self.trace
             .try_push(ResourceOp::Consume { res })
             .map_err(|_| ResourceError::AllocFailed)?;
+        self.resources.as_mut_slice()[idx].live = false;
+        self.resources.as_mut_slice()[idx].consumed = true;
         Ok(())
     }
 
@@ -461,6 +475,9 @@ impl ResourceSolver {
                     .map_err(|_| ResourceError::CapacityExceeded)?;
             }
         }
+        if let Some(id) = conflicting_slot(&contract) {
+            return Err(ResourceError::BoundaryMismatch(id));
+        }
         Ok(contract)
     }
 
@@ -472,6 +489,18 @@ impl ResourceSolver {
         for loan in self.loans.as_slice() {
             if loan.active {
                 return Err(ResourceError::UnclosedLoan(loan.loan));
+            }
+        }
+        if let Some(id) = conflicting_slot(boundary) {
+            return Err(ResourceError::BoundaryMismatch(id));
+        }
+        for slot in boundary.slots.as_slice() {
+            let idx = self.find_live_res(slot.res).ok_or(ResourceError::BoundaryMismatch(slot.res))?;
+            let r = self.resources.as_slice()[idx];
+            if r.mode != slot.mode || r.qty != slot.qty || r.scope != slot.scope
+                || r.group != slot.disjoint_group
+            {
+                return Err(ResourceError::BoundaryMismatch(slot.res));
             }
         }
         for r in self.resources.as_slice() {

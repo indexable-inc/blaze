@@ -218,6 +218,7 @@ pub fn calibrate_profile_with_threshold(
     let mut launch_len: usize = 0;
 
     let mut scalar_peak_gflops: u32 = 0;
+    let mut compute_len = 0usize;
 
     for (index, m) in measurements.iter().enumerate() {
         if m.elapsed_ns == 0 {
@@ -235,8 +236,8 @@ pub fn calibrate_profile_with_threshold(
                 lat_raw[lat_len] = (working_set_bytes, ps);
                 lat_len += 1;
             }
-            ProbeKind::BandwidthSweep { working_set_bytes, stride_bytes: _ } => {
-                if working_set_bytes == 0 {
+            ProbeKind::BandwidthSweep { working_set_bytes, stride_bytes } => {
+                if working_set_bytes == 0 || stride_bytes == 0 || m.bytes_moved == 0 {
                     return Err(ProbeError::InvalidMeasurement { index });
                 }
                 if bw_len >= MAX_SAMPLES_PER_KIND {
@@ -257,7 +258,14 @@ pub fn calibrate_profile_with_threshold(
                 bank_raw[bank_len] = (stride_words, ps);
                 bank_len += 1;
             }
-            ProbeKind::ComputeRoofline { flops_per_elem: _ } => {
+            ProbeKind::ComputeRoofline { flops_per_elem } => {
+                if compute_len >= MAX_SAMPLES_PER_KIND {
+                    return Err(ProbeError::TooManySamples { max: MAX_SAMPLES_PER_KIND });
+                }
+                if flops_per_elem == 0 || m.flops_done == 0 {
+                    return Err(ProbeError::InvalidMeasurement { index });
+                }
+                compute_len += 1;
                 let gflops = measured_gflops(m.flops_done, m.elapsed_ns);
                 if gflops > scalar_peak_gflops {
                     scalar_peak_gflops = gflops;
@@ -305,13 +313,18 @@ pub fn calibrate_profile_with_threshold(
     for (bw_slot, tier) in tier_bw[..tier_count].iter_mut().zip(tiers[..tier_count].iter()) {
         if *bw_slot == 0 {
             let target_ws = tier.max_ws;
-            let mut best_ratio = u64::MAX;
-            let mut best_bw = 1u32;
+            let mut best_hi = u64::MAX;
+            let mut best_lo = 1u64;
+            let mut best_bw = 0u32;
             for &(ws, gb_s) in &bw_raw[..bw_len] {
-                let ratio = ws_ratio(ws, target_ws);
-                if ratio < best_ratio {
-                    best_ratio = ratio;
-                    best_bw = gb_s.max(1);
+                let hi = ws.max(target_ws);
+                let lo = ws.min(target_ws);
+                let lhs = u128::from(hi) * u128::from(best_lo);
+                let rhs = u128::from(best_hi) * u128::from(lo);
+                if lhs < rhs || (lhs == rhs && gb_s > best_bw) {
+                    best_hi = hi;
+                    best_lo = lo;
+                    best_bw = gb_s;
                 }
             }
             *bw_slot = best_bw;
@@ -603,12 +616,6 @@ fn dedup_by_first_min_u16(sorted: &mut [(u16, u64)]) -> usize {
     write
 }
 
-fn ws_ratio(a: u64, b: u64) -> u64 {
-    let lo = a.min(b).max(1);
-    let hi = a.max(b);
-    hi / lo
-}
-
 /// Real live CPU microbenchmark runner (test-only, uses `std::time::Instant`) executing a
 /// [`ProbeKind`] plan against real in-memory buffers allocated via explicit [`blaze_own::Alloc`].
 #[cfg(test)]
@@ -731,8 +738,8 @@ using alloc: blaze_own::Alloc<'_> {
                 }
                 let elapsed_ns = (start.elapsed().as_nanos() as u64).max(1);
                 let _sink = black_box(acc);
-                let bytes_moved =
-                    (passes as u64) * (touches_per_pass as u64) * u64::from(stride_bytes.max(8));
+                // Each touch reads one u64 regardless of the gap between loads.
+                let bytes_moved = (passes as u64) * (touches_per_pass as u64) * 8;
                 out.push(ProbeMeasurement { kind, elapsed_ns, bytes_moved, flops_done: 0 });
             }
             ProbeKind::BankStrideSweep { stride_words, lanes } => {

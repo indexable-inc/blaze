@@ -73,7 +73,18 @@ fn above(path: &str, below: &str) -> bool {
 /// Whether `path` is one of the machine's tool folders or under one, or names Apple's
 /// developer tools.
 fn os_tool_path(path: &str) -> bool {
-    OS_TOOL_FOLDERS.iter().any(|folder| within(path, folder)) || DEVELOPER_WORDS.iter().any(|word| path.contains(word))
+    OS_TOOL_FOLDERS.iter().any(|folder| protected_tree(path, folder))
+        || DEVELOPER_WORDS.iter().any(|word| path.as_bytes().windows(word.len()).any(|part| part.eq_ignore_ascii_case(word.as_bytes())))
+}
+
+// The host volume may be case-insensitive. Fold only for denials, never grants.
+fn protected_tree(path: &str, folder: &str) -> bool {
+    path.get(..folder.len()).is_some_and(|head| head.eq_ignore_ascii_case(folder))
+        && matches!(path.as_bytes().get(folder.len()), None | Some(b'/'))
+}
+
+fn canonical(path: &str) -> bool {
+    path.strip_prefix('/').is_some_and(|rest| rest.split('/').all(|part| !matches!(part, "" | "." | "..")))
 }
 
 /// The set's folder on this machine: its real path (Seatbelt matches real paths), absolute,
@@ -88,7 +99,7 @@ pub struct HostRoot<'h> {
 pub enum HostRootError<'h> {
     /// Not absolute, the root itself, or with an empty, `.` or `..` part, or a trailing `/`.
     NotCanonical { path: &'h str },
-    /// A quote, backslash or control character: a profile string cannot hold it.
+    /// Unsafe in a profile string or in a single PATH entry.
     Unsayable { path: &'h str },
     /// In a folder of the machine's own tools or system, or named for Apple's developer tools.
     OsFolder { path: &'h str },
@@ -98,7 +109,7 @@ impl fmt::Display for HostRootError<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             HostRootError::NotCanonical { path } => write!(f, "{path}: the base tool set's folder must be an absolute real path without `.` or `..` (D192)"),
-            HostRootError::Unsayable { path } => write!(f, "{path}: a quote, backslash or control character cannot be put in the sandbox's profile (D192)"),
+            HostRootError::Unsayable { path } => write!(f, "{path:?}: a quote, backslash, colon or control character cannot be put in the sandbox's profile or PATH (D192)"),
             HostRootError::OsFolder { path } => write!(f, "{path}: the base tool set's folder is in a folder of the machine's own tools or system (D192)"),
         }
     }
@@ -108,14 +119,14 @@ impl core::error::Error for HostRootError<'_> {}
 
 impl<'h> HostRoot<'h> {
     pub fn new(path: &'h str) -> Result<HostRoot<'h>, HostRootError<'h>> {
-        if path.chars().any(|c| c == '"' || c == '\\' || c.is_control()) {
+        if path.chars().any(|c| matches!(c, '"' | '\\' | ':') || c.is_control()) {
             return Err(HostRootError::Unsayable { path });
         }
-        let Some(rest) = path.strip_prefix('/') else { return Err(HostRootError::NotCanonical { path }) };
-        if rest.is_empty() || rest.split('/').any(|part| part.is_empty() || part == "." || part == "..") {
+        if !canonical(path) {
             return Err(HostRootError::NotCanonical { path });
         }
-        if os_tool_path(path) || SYSTEM_FOLDERS.iter().any(|folder| within(path, folder)) {
+        if os_tool_path(path) || SYSTEM_FOLDERS.iter().any(|folder| protected_tree(path, folder))
+            || OS_TOOL_FOLDERS.iter().any(|folder| protected_tree(folder, path)) {
             return Err(HostRootError::OsFolder { path });
         }
         Ok(HostRoot { path })
@@ -202,7 +213,7 @@ impl fmt::Display for OsToolGrant<'_> {
         write!(
             f,
             "the sandbox's profile grants {} (line {}), a folder of the machine's own tools: a step runs only the pinned base tool set (D192)",
-            self.path, self.line
+            self.path.escape_debug(), self.line
         )
     }
 }
@@ -217,26 +228,32 @@ impl core::error::Error for OsToolGrant<'_> {}
 /// the profile is a path (a profile string holds no quote).
 pub fn os_tool_in_profile<'p>(profile: &'p str, allows: ProfileAllows<'_>) -> Result<(), OsToolGrant<'p>> {
     let set = allows.set_root.path;
-    let inside = |path: &str| within(path, set) || allows.sdk_root.is_some_and(|sdk| within(path, sdk));
-    let over = |path: &str| above(path, set) || allows.sdk_root.is_some_and(|sdk| above(path, sdk));
+    let sdk_root = allows.sdk_root.filter(|sdk| canonical(sdk) && !OS_TOOL_FOLDERS.iter().any(|folder| protected_tree(folder, sdk)));
+    let inside = |path: &str| within(path, set) || sdk_root.is_some_and(|sdk| within(path, sdk));
+    let over = |path: &str| above(path, set) || sdk_root.is_some_and(|sdk| above(path, sdk));
     for (at, text) in profile.lines().enumerate() {
-        let metadata = text.trim_start().starts_with("(allow file-read-metadata");
+        let mut metadata = text.trim_start().starts_with("(allow file-read-metadata (literal ");
         // Each quoted string is an odd piece of the line split at its quotes; the word before
         // its opening quote is its filter.
         let mut pieces = text.split('"');
         let mut before = pieces.next().unwrap_or("");
         while let Some(path) = pieces.next() {
             let literal = before.trim_end().ends_with("(literal");
-            if !inside(path) && !(metadata && literal && over(path)) && os_tool_path(path) {
+            let subtree = before.trim_end().ends_with("(subpath");
+            let invalid = (literal || subtree || path.starts_with('/'))
+                && ((path != "/" && !canonical(path)) || path.chars().any(|c| c == '\\' || c.is_control()));
+            let covers_tools = subtree && (path == "/" || OS_TOOL_FOLDERS.iter().any(|folder| protected_tree(folder, path)));
+            if invalid || covers_tools || (!inside(path) && !(metadata && literal && over(path)) && os_tool_path(path)) {
                 return Err(OsToolGrant { line: at + 1, path });
             }
             before = pieces.next().unwrap_or("");
+            metadata = metadata && before.trim() == ") (literal";
         }
     }
     Ok(())
 }
 
-/// An answer that cannot be a line of `etc/answers`: empty, or not printable ASCII.
+/// An empty, overlong, space-terminated or non-printable answer.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct BadAnswer<'t> {
     pub key: &'static str,
@@ -245,31 +262,36 @@ pub struct BadAnswer<'t> {
 
 impl fmt::Display for BadAnswer<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "the answer {} = {:?} is not one line of printable ASCII (D192)", self.key, self.value)
+        write!(f, "the answer {} = {:?} must be 1..={} printable ASCII bytes without trailing spaces (D192)", self.key, self.value, crate::pins::MOST_NAME)
     }
 }
 
 impl core::error::Error for BadAnswer<'_> {}
+
+impl<'t> Answers<'t> {
+    pub(crate) fn lines(&self) -> [(&'static str, &'t str); 8] {
+        let uname = &self.uname;
+        [
+            ("hostname", self.hostname),
+            ("uname.m", uname.m),
+            ("uname.n", self.hostname),
+            ("uname.o", uname.o),
+            ("uname.p", uname.p),
+            ("uname.r", uname.r),
+            ("uname.s", uname.s),
+            ("uname.v", uname.v),
+        ]
+    }
+}
 
 /// The `etc/answers` file of a set whose answers are `answers` (the module's doc states the
 /// format): what the archive's build writes, so the file's bytes, and the set's digest, follow
 /// from the pins file. An answer the file cannot hold is refused (the pins reader refuses it
 /// first; a hand-made [`Answers`] meets it here).
 pub fn answers_file<'t>(answers: &Answers<'t>) -> Result<String, BadAnswer<'t>> using alloc: Alloc<'_> {
-    let uname = &answers.uname;
-    let lines = [
-        ("hostname", answers.hostname),
-        ("uname.m", uname.m),
-        ("uname.n", answers.hostname),
-        ("uname.o", uname.o),
-        ("uname.p", uname.p),
-        ("uname.r", uname.r),
-        ("uname.s", uname.s),
-        ("uname.v", uname.v),
-    ];
     let mut out = guard(String::from_str(""), alloc);
-    for (key, value) in lines {
-        if value.is_empty() || !value.bytes().all(|b| (0x20..0x7f).contains(&b)) {
+    for (key, value) in answers.lines() {
+        if !crate::pins::answer_ok(value) {
             return Err(BadAnswer { key, value });
         }
         out.push_str(key);

@@ -48,22 +48,30 @@ pub trait Input: Sized {
 
 /// The JSON value of `text`: inline, the path of a file, or `-` for standard input.
 pub fn read(text: &str) -> Result<Value, InputError> {
-    let held;
-    let text = if text == "-" {
-        let mut all = String::new();
-        std::io::stdin().read_to_string(&mut all).map_err(|e| InputError(e.to_string()))?;
-        held = all;
-        held.as_str()
+    // Read one byte past the parser's limit so a valid prefix cannot hide a longer input.
+    // Apply the bound before buffering, even for a pipe or a file with no reported size.
+    let limit = blaze_json::Limits::SHIPPED.most_bytes;
+    let probe = u64::try_from(limit).map_err(|e| InputError(format!("JSON byte limit: {e}")))?
+        .checked_add(1).ok_or_else(|| InputError("JSON byte limit leaves no room for lookahead".to_owned()))?;
+    let mut held = Vec::new();
+    let bytes = if text == "-" {
+        std::io::stdin().take(probe).read_to_end(&mut held).map_err(|e| InputError(e.to_string()))?;
+        held.as_slice()
     } else if !text.trim_start().starts_with(['{', '[']) {
         // `Path(text).read_text()`: the path as `Path` writes it (`""` is `.`), in the error too.
         let path = pure_path(text);
-        held = std::fs::read_to_string(&path).map_err(|e| InputError(os_error(&e, &path)))?;
-        held.as_str()
+        std::fs::File::open(&path)
+            .and_then(|file| file.take(probe).read_to_end(&mut held))
+            .map_err(|e| InputError(os_error(&e, &path)))?;
+        held.as_slice()
     } else {
-        text
+        text.as_bytes()
     };
+    if bytes.len() > limit {
+        return Err(InputError(format!("the input exceeds the JSON limit of {limit} bytes")));
+    }
     // Strict (blaze-json): a key given twice is refused (`json::parse`).
-    json::parse(text).map_err(|e| InputError(format!("the input is not JSON: {e}")))
+    json::parse_bytes(bytes).map_err(|e| InputError(format!("the input is not JSON: {e}")))
 }
 
 /// `T` read from the JSON `text` (inline, a path, or `-`); ends the script naming what is wrong.
@@ -134,7 +142,7 @@ impl Fields<'_> {
     pub fn int(&self, name: &str, default: Option<i64>) -> Result<i64, InputError> {
         match self.get(name) {
             None => self.required(name, default),
-            Some(Value::Int(n)) if n.as_i64().is_some() => Ok(n.as_i64().unwrap_or(0)),
+            Some(value @ Value::Int(n)) => n.as_i64().ok_or_else(|| self.not_a(name, "int", value)),
             Some(other) => Err(self.not_a(name, "int", other)),
         }
     }

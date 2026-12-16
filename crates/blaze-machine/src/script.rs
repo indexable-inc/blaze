@@ -214,10 +214,12 @@ where
         let Some(expect) = self.steps.get_mut(step).and_then(Option::take) else {
             return Err(ScriptError::UnexpectedRequest { step, actual: request });
         };
-        self.cursor += 1;
         if expect.request != request {
+            // The error owns both requests. Leave this slot empty and the cursor
+            // here so a failed final match cannot pass finish() or resume replay.
             return Err(ScriptError::Mismatch { step, expected: expect.request, actual: request });
         }
+        self.cursor += 1;
         let perf = match expect.outcome {
             Perform::Answered(ans) => Perform::Answered(ans.into()),
             Perform::Stopped(s) => Perform::Stopped(s),

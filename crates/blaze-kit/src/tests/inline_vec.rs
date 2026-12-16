@@ -7,6 +7,36 @@ use blaze_sim::{Broke, Config, Tape};
 use super::{Failing, Why, counted, ensure, no_leaks, planted, step, under_every_failure};
 use crate::{InlineVec, plant::Plant};
 
+#[cfg(panic = "unwind")]
+#[test]
+fn interrupted_edits_preserve_the_live_tail() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    let alloc = counted();
+    let mut v: InlineVec<u32, 2, _> = InlineVec::new_in(&alloc);
+    v.extend([0, 1, 2, 3]);
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        v.retain(|n| {
+            assert_ne!(*n, 2);
+            *n != 0
+        });
+    }));
+    assert!(result.is_err());
+    assert_eq!(v.as_slice(), &[1, 2, 3]);
+
+    struct Item(u32);
+    impl Drop for Item {
+        fn drop(&mut self) {
+            assert_ne!(self.0, 1);
+        }
+    }
+    let mut items: InlineVec<Item, 4, _> = InlineVec::new_in(&alloc);
+    items.extend((0..4).map(Item));
+    let result = catch_unwind(AssertUnwindSafe(|| items.remove_range(1..3)));
+    assert!(result.is_err());
+    assert!(items.iter().map(|item| item.0).eq([0, 3]));
+}
+
 fn case(tape: &Tape) -> Result<(), Broke> {
     let alloc = counted();
     {

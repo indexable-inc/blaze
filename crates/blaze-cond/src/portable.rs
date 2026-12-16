@@ -18,7 +18,7 @@
 
 use blaze_int::{Int, idx};
 use blaze_own::cap::CompactVec;
-use blaze_own::{Alloc, Arena, DropWith, LinearGuard, planted::Planted};
+use blaze_own::{Alloc, AllocFailure, Arena, DropWith, LinearGuard, planted::Planted};
 
 use crate::bdd::{Bdd, Cond, PlantedBdd, Var};
 use crate::error::{CondError, ImportError};
@@ -42,11 +42,17 @@ pub fn export<'a>(
     out.clear();
     bdd.post_order(arena, cond)?;
     let rows = bdd.order.len();
-    out.try_reserve_exact(HEADER + rows * ROW)?;
+    let bytes = rows.checked_mul(ROW).and_then(|n| n.checked_add(HEADER))
+        .ok_or(AllocFailure::CapacityOverflow { what: "portable condition", len: rows, additional: HEADER })?;
+    out.try_reserve_exact(bytes)?;
     out.try_extend_from_slice(&bdd.slot_ref(cond).to_le_bytes())?;
     out.try_extend_from_slice(&rows.narrow_or_stop::<u32>().to_le_bytes())?;
     for &n in bdd.order.iter() {
         let (var, low, high) = bdd.node_of(n);
+        if usize::from(var) >= space.len() {
+            out.clear();
+            return Err(CondError::UnknownVar { var, vars: space.len().narrow_or_stop::<u16>() });
+        }
         out.try_extend_from_slice(&space.key(Var::new(var)).0.to_le_bytes())?;
         out.try_extend_from_slice(&bdd.slot_ref(low).to_le_bytes())?;
         out.try_extend_from_slice(&bdd.slot_ref(high).to_le_bytes())?;
@@ -83,6 +89,9 @@ pub fn import<'a>(
         return Err(ImportError::Length { len });
     }
     let Ok(rows32) = u32::try_from(rows) else { return Err(ImportError::Length { len }) };
+    if root >> 1 != rows32 {
+        return Err(ImportError::NotCanonical { row: rows32 });
+    }
     // Each row's condition and variable; index 0 is the constant.
     // Sized for every row: the pushes below never grow it.
     let alloc = arena.alloc();
@@ -115,9 +124,6 @@ pub fn import<'a>(
         let lo = if low & 1 == 1 { lc.not() } else { lc };
         let node = bdd.mk(arena, var.index(), lo, hc)?;
         with alloc = alloc { made.push((node, var.index())) };
-    }
-    if root >> 1 > rows32 || (rows32 > 0 && root >> 1 != rows32) {
-        return Err(ImportError::NotCanonical { row: rows32 });
     }
     let (rc, _) = made[idx(root >> 1)];
     let cond = if root & 1 == 1 { rc.not() } else { rc };

@@ -41,6 +41,7 @@ pub struct LangItem {
 /// Why a lang item lookup stopped.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum LangError<'t, E> {
+    Graph { from: CrateIndex, error: FormatError },
     /// Two crates `from` loads define `name` (E0152): the first by index order, and the other.
     Duplicate { name: LangName<'t>, first: LangItem, second: LangItem },
     Records { krate: CrateItemKey, error: E },
@@ -52,6 +53,9 @@ pub enum LangError<'t, E> {
 impl<E: fmt::Display> fmt::Display for LangError<'_, E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            LangError::Graph { from, error } => {
+                write!(f, "invalid crate graph closure for index {}: {error}", from.get())
+            }
             LangError::Duplicate { name, first, second } => write!(
                 f,
                 "the lang item `{name}` is defined twice: as {:x} in the crate {:x} and as {:x} in the crate {:x} (E0152)",
@@ -81,6 +85,8 @@ pub fn lang_item<'t, C: LangRecords>(
     cx: &C,
 ) -> Result<Option<LangItem>, LangError<'t, C::Error>> {
     let mut found: Option<LangItem> = None;
+    crate::checked_closure(graph, from)
+        .map_err(|error| LangError::Graph { from, error })?;
     for at in graph.closure(from) {
         if !graph.flags(at).contains(CrateFlags::LANG_ITEMS) {
             continue;
@@ -92,6 +98,12 @@ pub fn lang_item<'t, C: LangRecords>(
             return Err(LangError::WrongCrate { krate, found: view.krate() });
         }
         let item = view.get(name);
+        if item.is_some_and(|key| !key.is_of(krate)) {
+            return Err(LangError::Format {
+                krate,
+                error: FormatError::Invalid { at: 0, what: "lang item belongs to another crate" },
+            });
+        }
         cx.note(LangRead { krate, name, found: item });
         let Some(item) = item else { continue };
         let here = LangItem { krate, item };

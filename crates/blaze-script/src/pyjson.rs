@@ -6,88 +6,118 @@ use crate::json::Value;
 
 /// `json.dumps(value)`.
 pub fn dumps(value: &Value) -> String {
-    let mut out = String::new();
-    write(&mut out, value, true, false);
-    out
+    render(value, Style::Ascii)
 }
 
 /// `json.dumps(value, sort_keys=True)`: every object's keys in code-point order.
 pub fn dumps_sort_keys(value: &Value) -> String {
-    let mut out = String::new();
-    write(&mut out, value, true, true);
-    out
+    render(value, Style::Sorted)
 }
 
 /// `json.dumps(value, indent=indent)`: each item on its own line, `indent` spaces deeper than
 /// its holder, `","` ending all but the last, `[]` and `{}` when empty.
 pub fn dumps_indent(value: &Value, indent: usize) -> String {
-    let mut out = String::new();
-    write_indented(&mut out, value, indent, 0);
-    out
-}
-
-fn write_indented(out: &mut String, value: &Value, indent: usize, depth: usize) {
-    let items: Vec<(Option<&str>, &Value)> = match value {
-        Value::List(items) if !items.is_empty() => items.iter().map(|it| (None, it)).collect(),
-        Value::Map(fields) if !fields.is_empty() => fields.iter().map(|(k, v)| (Some(k), v)).collect(),
-        other => return write(out, other, true, false),
-    };
-    let (open, close) = if matches!(value, Value::List(_)) { ('[', ']') } else { ('{', '}') };
-    let inner = " ".repeat(indent * (depth + 1));
-    out.push(open);
-    for (i, (key, item)) in items.into_iter().enumerate() {
-        out.push_str(if i > 0 { ",\n" } else { "\n" });
-        out.push_str(&inner);
-        if let Some(key) = key {
-            string(out, key, true);
-            out.push_str(": ");
-        }
-        write_indented(out, item, indent, depth + 1);
-    }
-    out.push('\n');
-    out.push_str(&" ".repeat(indent * depth));
-    out.push(close);
+    render(value, Style::Indented(indent))
 }
 
 /// `json.dumps(value, ensure_ascii=False)`.
 pub fn dumps_unicode(value: &Value) -> String {
-    let mut out = String::new();
-    write(&mut out, value, false, false);
-    out
+    render(value, Style::Unicode)
 }
 
-fn write(out: &mut String, value: &Value, ascii: bool, sort_keys: bool) {
-    match value {
-        Value::Null => out.push_str("null"),
-        Value::Bool(true) => out.push_str("true"),
-        Value::Bool(false) => out.push_str("false"),
-        Value::Int(n) => out.push_str(&n.to_string()),
-        Value::Float(f) => out.push_str(&float(*f)),
-        Value::Text(s) => string(out, s, ascii),
-        // `json.dumps` of `bytes` raises; no JSON read or built by a script holds them.
-        Value::Bytes(b) => crate::fail("pyjson", &format!("bytes have no JSON form: {}", crate::pyfmt::repr_bytes(b))),
-        Value::List(items) => {
-            out.push('[');
-            for (i, item) in items.iter().enumerate() {
-                if i > 0 {
-                    out.push_str(", ");
-                }
-                write(out, item, ascii, sort_keys);
-            }
-            out.push(']');
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Style {
+    Ascii,
+    Sorted,
+    Indented(usize),
+    Unicode,
+    Repr,
+}
+
+impl Style {
+    fn quote(self, out: &mut String, text: &str) {
+        match self {
+            Self::Repr => out.push_str(&crate::pyfmt::repr_str(text)),
+            Self::Unicode => string(out, text, false),
+            Self::Ascii | Self::Sorted | Self::Indented(_) => string(out, text, true),
         }
-        Value::Map(fields) => {
-            let entries: Vec<(&str, &Value)> = if sort_keys { fields.sorted().collect() } else { fields.iter().collect() };
-            out.push('{');
-            for (i, (key, item)) in entries.into_iter().enumerate() {
-                if i > 0 {
-                    out.push_str(", ");
-                }
-                string(out, key, ascii);
-                out.push_str(": ");
-                write(out, item, ascii, sort_keys);
+    }
+
+    fn separate(self, out: &mut String, depth: usize, comma: bool) {
+        if comma {
+            out.push(',');
+        }
+        if let Self::Indented(width) = self {
+            let spaces = width.checked_mul(depth).unwrap_or_else(|| crate::fail("pyjson", "indentation overflow"));
+            out.push('\n');
+            out.try_reserve(spaces).unwrap_or_else(|e| crate::fail("pyjson", &format!("cannot indent: {e}")));
+            out.extend(std::iter::repeat_n(' ', spaces));
+        } else if comma {
+            out.push(' ');
+        }
+    }
+}
+
+/// Keep only one cursor per open container. Values constructed directly need not obey the
+/// reader's depth limit. Writing into one buffer also avoids copying each subtree per ancestor.
+pub(crate) fn render(value: &Value, style: Style) -> String {
+    enum Cursor<'a> {
+        List(&'a crate::json::List, usize),
+        Map(&'a crate::json::Map, usize),
+    }
+    let repr = style == Style::Repr;
+    let mut out = String::new();
+    let mut stack = Vec::new();
+    let mut next = value;
+    loop {
+        match next {
+            Value::Null => out.push_str(if repr { "None" } else { "null" }),
+            Value::Bool(true) => out.push_str(if repr { "True" } else { "true" }),
+            Value::Bool(false) => out.push_str(if repr { "False" } else { "false" }),
+            Value::Int(n) => out.push_str(&n.to_string()),
+            Value::Float(f) if repr => out.push_str(&crate::pyfmt::float_repr(*f)),
+            Value::Float(f) => out.push_str(&float(*f)),
+            Value::Text(s) => style.quote(&mut out, s),
+            Value::Bytes(b) if repr => out.push_str(&crate::pyfmt::repr_bytes(b)),
+            Value::Bytes(_) => crate::fail("pyjson", "bytes have no JSON form"),
+            Value::List(items) => {
+                out.push('[');
+                stack.push(Cursor::List(items, 0));
             }
-            out.push('}');
+            Value::Map(fields) => {
+                out.push('{');
+                stack.push(Cursor::Map(fields, 0));
+            }
+        }
+        loop {
+            let Some(cursor) = stack.pop() else { return out };
+            let (close, count) = match cursor {
+                Cursor::List(items, i) => {
+                    if let Some(item) = items.get(i) {
+                        stack.push(Cursor::List(items, i + 1));
+                        style.separate(&mut out, stack.len(), i != 0);
+                        next = item;
+                        break;
+                    }
+                    (']', i)
+                }
+                Cursor::Map(fields, i) => {
+                    let entry = if style == Style::Sorted { fields.sorted_at(i) } else { fields.entry_at(i) };
+                    if let Some((key, item)) = entry {
+                        stack.push(Cursor::Map(fields, i + 1));
+                        style.separate(&mut out, stack.len(), i != 0);
+                        style.quote(&mut out, key);
+                        out.push_str(": ");
+                        next = item;
+                        break;
+                    }
+                    ('}', i)
+                }
+            };
+            if count > 0 {
+                style.separate(&mut out, stack.len(), false);
+            }
+            out.push(close);
         }
     }
 }
@@ -105,7 +135,7 @@ pub fn string(out: &mut String, s: &str, ascii: bool) {
             '\u{8}' => out.push_str("\\b"),
             '\u{c}' => out.push_str("\\f"),
             c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c if ascii && !c.is_ascii() => {
+            c if ascii && (!c.is_ascii() || c == '\u{7f}') => {
                 let mut units = [0u16; 2];
                 for unit in c.encode_utf16(&mut units) {
                     out.push_str(&format!("\\u{unit:04x}"));
@@ -147,11 +177,24 @@ mod tests {
     use crate::json;
 
     #[test]
+    fn deep_values_share_a_stack_safe_writer() {
+        let mut value = Value::Null;
+        for _ in 0..10_000 {
+            value = json::list([value]);
+        }
+        let left = "[".repeat(10_000);
+        let right = "]".repeat(10_000);
+        assert_eq!(dumps(&value), format!("{left}null{right}"));
+        assert_eq!(crate::pyfmt::repr(&value), format!("{left}None{right}"));
+    }
+
+    #[test]
     fn a_value_is_written_as_python_writes_it() {
         let value = json!({"a": [1, 2.5, "x\ty", null, true], "é": {"b": 1.0}});
         assert_eq!(dumps(&value), r#"{"a": [1, 2.5, "x\ty", null, true], "\u00e9": {"b": 1.0}}"#);
         assert_eq!(dumps_unicode(&value), "{\"a\": [1, 2.5, \"x\\ty\", null, true], \"é\": {\"b\": 1.0}}");
         assert_eq!(dumps(&json!("\u{1F600}\u{1}")), r#""\ud83d\ude00\u0001""#);
+        assert_eq!(dumps(&json!("\u{7f}")), r#""\u007f""#);
     }
 
     #[test]

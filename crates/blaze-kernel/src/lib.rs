@@ -1,14 +1,14 @@
 //! `blaze-kernel`: Public Narrow-Waist Universal Proof Kernel for Blaze.
 //!
 //! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]`, zero stored allocators,
-//! zero ambient state. Separates a tiny, immutable, linear-time trusted kernel from untrusted
+//! zero ambient state. Separates a small trusted kernel from untrusted
 //! pluggable solvers that all discharge into the exact same narrow waist:
 //!
 //! 1. **[`graph`] (`KernelGraph`, `DefHash`, `NodeKind`, `NodeIdx`)**: 5-kind (`Data`, `Term`,
 //!    `Spec`, `Rule`, `Lowering`) content-addressed BLAKE3 single-slab SoA graph with O(1)
 //!    deduplicating interning and invariant-branded 4-byte indices.
 //! 2. **[`kernel`] (`ProofKernel`, `MemSafetyProof`, `VerifiedMemSafety`, `KernelProof`,
-//!    `ProofProducer`)**: Tiny linear-time `O(|proof|)` kernel (zero search, zero backtracking)
+//!    `ProofProducer`)**: Single-pass kernel with trusted assumption lookups
 //!    verifying QTT `{Zero, One, Many}` multiplicities & ghost erasure (reusing `blaze_qtt::Qty`),
 //!    definitional/congruence equality, checked interval/difference arithmetic, Horn-clause proof
 //!    trees, non-monotonic linear resource/frame traces, and zero-overhead cross-game composition.

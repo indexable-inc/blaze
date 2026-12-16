@@ -8,6 +8,8 @@
 //! One reader of the grammar ([`read`]) feeds a [`Sink`]: the postfix ops in the task's arena
 //! ([`parse`]), or a value with no allocation at all ([`holds`], [`lone_atom`]), so a caller that
 //! only asks whether a predicate holds over a list of atoms needs no arena.
+//! Values borrow their decoded text. Use raw strings for quotes and backslashes.
+//! Cooked escapes and CR normalization would require new storage and are refused.
 
 #![blaze::sans_io]
 
@@ -90,17 +92,28 @@ impl<'s> Lexer<'s> {
             b')' => one(self, Tok::Close),
             b',' => one(self, Tok::Comma),
             b'=' => one(self, Tok::Eq),
-            b'"' => {
-                let mut i = start + 1;
-                while i < bytes.len() && bytes[i] != b'"' {
-                    i += if bytes[i] == b'\\' { 2 } else { 1 };
+            b'"' | b'r' if b == b'"' || matches!(bytes.get(start + 1), Some(b'#' | b'"')) => {
+                let raw = b == b'r';
+                let mut quote = start + usize::from(raw);
+                while bytes.get(quote) == Some(&b'#') {
+                    quote += 1;
                 }
-                if i >= bytes.len() {
-                    self.at = bytes.len();
+                let hashes = quote - start - usize::from(raw);
+                if hashes > 255 || bytes.get(quote) != Some(&b'"') {
                     return (Tok::Bad, start);
                 }
-                self.at = i + 1;
-                (Tok::Str(&self.text[start + 1..i]), start)
+                let mut i = quote + 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\r' || (!raw && bytes[i] == b'\\') {
+                        return (Tok::Bad, i);
+                    }
+                    if bytes[i] == b'"' && bytes[i + 1..].starts_with(&bytes[quote - hashes..quote]) {
+                        self.at = i + 1 + hashes;
+                        return (Tok::Str(&self.text[quote + 1..i]), start);
+                    }
+                    i += 1;
+                }
+                (Tok::Bad, start)
             }
             b if b == b'_' || b.is_ascii_alphabetic() || b >= 0x80 => {
                 let mut i = start;
@@ -205,13 +218,13 @@ fn read<'s, S: Sink<'s>>(text: &'s str, sink: &mut S) -> Result<(S::Value, usize
         // what it completes.
         loop {
             let Some(top) = open.last_mut() else { return Ok((value, lexer.at)) };
-            top.count += 1;
+            top.count = top.count.checked_add(1).ok_or(ParseError::Unexpected { at: lexer.at })?;
             top.acc = sink.fold(top.fun, top.acc, value);
             let Opened { fun, count, at: fat, acc } = *top;
             let (tok, at) = lexer.next();
             let close = match tok {
                 Tok::Comma => {
-                    if lexer.peek() == Tok::Close && fun != Fun::Not {
+                    if lexer.peek() == Tok::Close {
                         lexer.next();
                         true
                     } else {
@@ -423,6 +436,11 @@ pub fn lower<'a>(
                 if stack.len() < n {
                     return Err(CondError::MalformedExpr { at });
                 }
+                // Pop the deepest variables first. Folding a flat list in
+                // ascending variable order rebuilds every prefix, costing
+                // quadratic nodes even though the final diagram is linear.
+                let base = stack.len() - n;
+                stack.as_mut_slice()[base..].sort_unstable_by_key(|&c| (bdd.level_of(c), c));
                 let mut acc = if all { Cond::TRUE } else { Cond::FALSE };
                 for _ in 0..n {
                     let Some(c) = stack.pop() else { return Err(CondError::MalformedExpr { at }) };
@@ -440,8 +458,9 @@ pub fn lower<'a>(
 
 /// The key an absent atom would have.
 fn absent_key(package: &str, atom: Atom<'_>) -> VarKey {
-    match (atom.name, atom.value) {
-        ("feature", Some(feature)) => NameParts::feature(package, feature).key(),
-        _ => NameParts::atom(atom).key(),
+    if let ("feature", Some(feature)) = (atom.name, atom.value) {
+        NameParts::feature(package, feature).key()
+    } else {
+        NameParts::atom(atom).key()
     }
 }

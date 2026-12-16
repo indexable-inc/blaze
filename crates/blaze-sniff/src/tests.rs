@@ -62,6 +62,30 @@ fn sniffs_dotfiles_shebangs_and_directories() {
 }
 
 #[test]
+fn binary_prefix_precedes_text_parser_hints() {
+    for name in ["Cargo.toml", "data.json", ".git", "run"] {
+        let result = sniff_file(name, b"#!/bin/sh\n\0");
+        assert!(result.is_binary);
+        assert_eq!(result.label, "Binary");
+    }
+    assert!(sniff_file(".git", b"gitdir: x\0").is_binary);
+    assert_eq!(sniff_file("image.png", b"\0").label, "PNG");
+    let mut bytes = [b'a'; crate::SNIFF_HEAD_BYTES + 1];
+    bytes[crate::SNIFF_HEAD_BYTES] = 0;
+    assert!(!sniff_file("file.rs", &bytes).is_binary);
+    bytes[crate::SNIFF_HEAD_BYTES - 1] = 0;
+    assert!(sniff_file("file.rs", &bytes).is_binary);
+}
+
+#[test]
+fn file_labels_select_the_right_renderer() {
+    assert_eq!(sniff_file("lib.rs", b"#![no_std]\n").label, "Rust");
+    assert!(!is_dir_label(sniff_file("go.mod", b"").label));
+    let dir = sniff_dir("project", DirMarkers { has_go_mod: true, ..Default::default() });
+    assert!(is_dir_label(dir.label));
+}
+
+#[test]
 fn sim_fuzz_arbitrary_headers_never_panics_and_is_deterministic() {
     use blaze_sim::{Config, check};
 

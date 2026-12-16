@@ -64,8 +64,9 @@ pub fn abspath(path: &str) -> String {
     if path.starts_with('/') {
         return normpath(path);
     }
-    let here = std::env::current_dir().map(|it| it.to_string_lossy().into_owned()).unwrap_or_default();
-    normpath(&join(&here, path))
+    let here = std::env::current_dir().unwrap_or_else(|e| crate::fail("abspath", &format!("working directory: {e}")));
+    let here = here.to_str().unwrap_or_else(|| crate::fail("abspath", "working directory is not UTF-8"));
+    normpath(&join(here, path))
 }
 
 /// `os.path.relpath(path, start)`.
@@ -83,22 +84,81 @@ pub fn relpath(path: &str, start: &str) -> String {
 /// `fnmatch.fnmatchcase(name, pattern)`: `*` any run, `?` any one character, `[abc]`, `[a-z]`
 /// and `[!a]` one of a set (a `[` with no `]` after it is itself).
 pub fn fnmatch(name: &str, pattern: &str) -> bool {
-    let name: Vec<char> = name.chars().collect();
-    let pattern: Vec<char> = pattern.chars().collect();
-    matches(&name, &pattern)
+    // Search literal runs directly, without retrying a long common prefix at each offset.
+    if !pattern.contains(['?', '[']) {
+        let Some((prefix, rest)) = pattern.split_once('*') else { return name == pattern };
+        let Some(mut tail) = name.strip_prefix(prefix) else { return false };
+        let mut parts = rest.rsplitn(2, '*');
+        let Some(suffix) = parts.next() else { return false };
+        let Some(body) = tail.strip_suffix(suffix) else { return false };
+        tail = body;
+        if let Some(middle) = parts.next() {
+            for literal in middle.split('*') {
+                let Some((_, after)) = tail.split_once(literal) else { return false };
+                tail = after;
+            }
+        }
+        return true;
+    }
+    // Each non-star token consumes exactly one character. Anchor both ends, then take
+    // the earliest occurrence of each middle run, leaving maximal room for the rest.
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut rest = chars.as_slice();
+    let mut tokens = Vec::new();
+    let mut may_have_set = true;
+    while let Some((&c, after)) = rest.split_first() {
+        rest = after;
+        match c {
+            '*' => tokens.push(Token::Star),
+            '?' => tokens.push(Token::Any),
+            '[' if may_have_set => {
+                if let Some(class) = set(rest) {
+                    rest = class.after;
+                    tokens.push(Token::Class(class));
+                } else {
+                    // A failed set can only leave a leading literal ']' or no ']' at all.
+                    may_have_set = false;
+                    tokens.push(Token::Literal('['));
+                }
+            }
+            c => tokens.push(Token::Literal(c)),
+        }
+    }
+    let chars: Vec<char> = name.chars().collect();
+    let mut tail = chars.as_slice();
+    let mut runs = tokens.split(|t| matches!(t, Token::Star));
+    let Some(prefix) = runs.next() else { return false };
+    if !accepts(prefix, tail) {
+        return false;
+    }
+    tail = &tail[prefix.len()..];
+    let Some(suffix) = runs.next_back() else { return tail.is_empty() };
+    let Some(end) = tail.len().checked_sub(suffix.len()) else { return false };
+    if !accepts(suffix, &tail[end..]) {
+        return false;
+    }
+    tail = &tail[..end];
+    for run in runs.filter(|run| !run.is_empty()) {
+        let Some(at) = tail.windows(run.len()).position(|window| accepts(run, window)) else { return false };
+        tail = &tail[at + run.len()..];
+    }
+    true
 }
 
-fn matches(name: &[char], pattern: &[char]) -> bool {
-    let Some((&first, rest)) = pattern.split_first() else { return name.is_empty() };
-    match first {
-        '*' => (0..=name.len()).any(|skip| matches(&name[skip..], rest)),
-        '?' => !name.is_empty() && matches(&name[1..], rest),
-        '[' => match set(rest) {
-            Some(set) => name.first().is_some_and(|c| set.holds(*c)) && matches(&name[1..], set.after),
-            None => name.first() == Some(&'[') && matches(&name[1..], rest),
-        },
-        c => name.first() == Some(&c) && matches(&name[1..], rest),
-    }
+enum Token<'a> {
+    Star,
+    Any,
+    Literal(char),
+    Class(Set<'a>),
+}
+
+fn accepts(run: &[Token<'_>], name: &[char]) -> bool {
+    run.len() <= name.len() && run.iter().zip(name).all(|(token, c)| match token {
+        Token::Star => false,
+        Token::Any => true,
+        Token::Literal(literal) => literal == c,
+        Token::Class(class) => class.holds(*c),
+    })
 }
 
 /// A `[...]` of a pattern: its characters and ranges, whether a `!` negates it, and the
@@ -141,75 +201,65 @@ fn has_magic(s: &str) -> bool {
     s.contains(['*', '?', '['])
 }
 
-/// `os.path.split`: the part before the last `/` (without trailing slashes unless it is all
-/// slashes) and the part after.
-fn split(path: &str) -> (&str, &str) {
-    match path.rfind('/') {
-        None => ("", path),
-        Some(at) => {
-            let head = &path[..=at];
-            let trimmed = head.trim_end_matches('/');
-            (if trimmed.is_empty() { head } else { trimmed }, &path[at + 1..])
-        }
-    }
-}
-
-/// `glob.glob(pattern)`, not recursive and without hidden names: the paths that exist and
-/// match, each part of the pattern matched against one directory's names, in no set order
-/// (Python's callers sort them, and so must a port's).
+/// `glob.glob(pattern)`, not recursive and without hidden names. Return matches in
+/// deterministic text order. Inaccessible directories and names outside the UTF-8
+/// domain of this matcher yield no matches.
 pub fn glob(pattern: &str) -> Vec<String> {
-    glob_in(pattern, false)
-}
-
-fn glob_in(pattern: &str, dirs_only: bool) -> Vec<String> {
-    let (dir, base) = split(pattern);
-    if !has_magic(pattern) {
-        let there = if base.is_empty() { Path::new(dir).is_dir() } else { Path::new(pattern).symlink_metadata().is_ok() };
-        return if there && (!dirs_only || Path::new(pattern).is_dir()) { vec![pattern.to_owned()] } else { vec![] };
-    }
-    let dirs: Vec<String> = if dir.is_empty() {
-        vec![String::new()]
-    } else if dir != pattern && has_magic(dir) {
-        glob_in(dir, true)
-    } else {
-        vec![dir.to_owned()]
+    let Some(first) = pattern.find(['*', '?', '[']) else {
+        let path = Path::new(pattern);
+        let there = if pattern.ends_with('/') { path.is_dir() } else { path.symlink_metadata().is_ok() };
+        return if there { vec![pattern.to_owned()] } else { vec![] };
     };
-    let mut out = Vec::new();
-    for dir in dirs {
-        if has_magic(base) {
-            let listed = std::fs::read_dir(if dir.is_empty() { "." } else { dir.as_str() });
-            let Ok(listed) = listed else { continue };
-            for entry in listed.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if name.starts_with('.') && !base.starts_with('.') {
-                    continue;
+    let prefix = &pattern[..first];
+    let start = prefix.rfind('/').map_or(0, |at| at + 1);
+    let head = &pattern[..start];
+    let trimmed = head.trim_end_matches('/');
+    let dir = if trimmed.is_empty() { head } else { trimmed };
+    let mut dirs = vec![dir.to_owned()];
+    let mut parts = pattern[start..].split('/').filter(|part| !part.is_empty()).peekable();
+    while let Some(base) = parts.next() {
+        let dirs_only = parts.peek().is_some() || pattern.ends_with('/');
+        let mut out = Vec::new();
+        for dir in dirs {
+            if has_magic(base) {
+                let listed = std::fs::read_dir(if dir.is_empty() { "." } else { dir.as_str() });
+                let Ok(listed) = listed else { continue };
+                for entry in listed.flatten() {
+                    let name = entry.file_name();
+                    let Some(name) = name.to_str() else { continue };
+                    if name.starts_with('.') && !base.starts_with('.') {
+                        continue;
+                    }
+                    if fnmatch(name, base) && (!dirs_only || entry.path().is_dir()) {
+                        out.push(join(&dir, name));
+                    }
                 }
-                if dirs_only && !entry.path().is_dir() {
-                    continue;
-                }
-                if fnmatch(&name, base) {
-                    out.push(if dir.is_empty() { name } else { join(&dir, &name) });
-                }
-            }
-        } else {
-            let path = join(&dir, base);
-            let there = if base.is_empty() {
-                Path::new(&dir).is_dir()
             } else {
-                Path::new(&path).symlink_metadata().is_ok()
-            };
-            if there && (!dirs_only || Path::new(&path).is_dir()) {
-                out.push(path);
+                let path = join(&dir, base);
+                let there = if dirs_only { Path::new(&path).is_dir() } else { Path::new(&path).symlink_metadata().is_ok() };
+                if there {
+                    out.push(path);
+                }
             }
         }
+        dirs = out;
+        if dirs.is_empty() {
+            break;
+        }
     }
-    out
+    if pattern.ends_with('/') {
+        for dir in &mut dirs {
+            dir.push('/');
+        }
+    }
+    dirs.sort();
+    dirs
 }
 
 /// Every path under `top` (not `top` itself) whose file name `matches`, files and directories
 /// alike, as Python 3.13's `Path(top).rglob(pattern)` walks: hidden directories are entered, a
-/// symlinked directory is not, and a directory that cannot be listed is passed over. In no
-/// order: sorting the paths (`Path`'s order, part by part) is Python's `sorted()` of them.
+/// symlinked directory is not, and a directory that cannot be listed is passed over. Results
+/// are in path component order, as in Python's `sorted()`.
 pub fn rglob(top: &Path, matches: impl Fn(&str) -> bool) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut dirs = vec![top.to_path_buf()];
@@ -220,11 +270,13 @@ pub fn rglob(top: &Path, matches: impl Fn(&str) -> bool) -> Vec<PathBuf> {
             if entry.file_type().is_ok_and(|it| it.is_dir()) {
                 dirs.push(path.clone());
             }
+            // Traverse every directory, even when its own name cannot be matched as text.
             if entry.file_name().to_str().is_some_and(&matches) {
                 out.push(path);
             }
         }
     }
+    out.sort();
     out
 }
 
@@ -279,6 +331,10 @@ mod tests {
         assert!(fnmatch("d", "[!abc]") && !fnmatch("a", "[!abc]"));
         assert!(fnmatch("m", "[a-z]") && !fnmatch("M", "[a-z]"));
         assert!(fnmatch("]", "[]]") && fnmatch("[x", "[x"));
+        assert!(fnmatch("fooéa.x", "f**[!x]?é*?.x"));
+        assert!(!fnmatch("aba", "ab*ba"));
+        assert!(!fnmatch(&"a".repeat(256), &format!("{}z", "*a".repeat(100))));
+        assert!(fnmatch("", &"*".repeat(50_000)));
     }
 
     #[test]

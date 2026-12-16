@@ -27,7 +27,8 @@
 //!    result type and every captured variable cannot) — GhostCell's argument (Yanovski et al.,
 //!    ICFP 2021).
 //! 2. `Ix` has private fields; the only ways to make one are `check` (which compares the index
-//!    with the view's length) and `ids` (which yields indices below it).
+//!    with the view's length) and `ids` (which yields indices below it). Each stores that
+//!    position independently of the id. A safe `Id` implementation can change its answer.
 //! 3. The view holds `&'t [T]`, a shared borrow of the table's entries for the whole closure, so
 //!    the length cannot change while any `Ix<'b, _>` exists.
 //!
@@ -126,7 +127,7 @@ impl<I: Id, T, A: Allocator> Table<I, T, A> {
         let len = self.values.len();
         match len.narrow::<u32>() {
             Ok(raw) if raw < MOST => Some(I::from_u32(raw)),
-            _ => None,
+            Ok(_) | Err(_) => None,
         }
     }
 
@@ -220,7 +221,7 @@ impl<I: Id, T, A: Allocator> Table<I, T, A> {
     }
 
     /// Every id the table has, in order.
-    pub fn ids(&self) -> impl ExactSizeIterator<Item = I> + DoubleEndedIterator + use<I, T, A> {
+    pub fn ids(&self) -> core::iter::Map<core::ops::Range<u32>, fn(u32) -> I> {
         (0..raw_of(self.values.len())).map(I::from_u32)
     }
 
@@ -271,6 +272,7 @@ type Brand<'b> = PhantomData<fn(&'b ()) -> &'b ()>;
 /// An id proven below the length of the [`Branded`] view of brand `'b` (see the module).
 pub struct Ix<'b, I> {
     id: I,
+    position: u32,
     _brand: Brand<'b>,
 }
 
@@ -325,7 +327,12 @@ impl<'b, 't, I: Id, T> Branded<'b, 't, I, T> {
     /// `id`, proven in range for this view; `None` past the end.
     #[inline(always)]
     pub fn check(self, id: I) -> Option<Ix<'b, I>> {
-        if id.index() < self.values.len() { Some(Ix { id, _brand: PhantomData }) } else { None }
+        let at = id.index();
+        if at < self.values.len() {
+            Some(Ix { id, position: raw_of(at), _brand: PhantomData })
+        } else {
+            None
+        }
     }
 
     /// The entry `ix` names, with no bounds check.
@@ -335,13 +342,13 @@ impl<'b, 't, I: Id, T> Branded<'b, 't, I, T> {
         // view (the brand is fresh per `Table::checked` and invariant), each of which gives
         // only indices below `values.len()`, and `values` is a shared borrow that cannot
         // change length while the brand lives (the module's argument, points 1 to 3).
-        unsafe { self.values.get_unchecked(ix.id.index()) }
+        unsafe { self.values.get_unchecked(blaze_int::idx(ix.position)) }
     }
 
     /// Every id of the view, each already proven in range.
     #[inline]
     pub fn ids(self) -> impl ExactSizeIterator<Item = Ix<'b, I>> + DoubleEndedIterator {
-        (0..raw_of(self.values.len())).map(|raw| Ix { id: I::from_u32(raw), _brand: PhantomData })
+        (0..raw_of(self.values.len())).map(|position| Ix { id: I::from_u32(position), position, _brand: PhantomData })
     }
 
     /// The entries as a slice.
@@ -380,6 +387,10 @@ impl<I: Id, A: Allocator> TableSet<I, A> {
     #[inline]
     pub fn try_insert(&mut self, id: I) -> Result<bool, AllocFailure> {
         let at = id.index();
+        // The set must be enumerable as 32-bit ids, with u32::MAX reserved.
+        if at >= blaze_int::idx(u32::MAX) {
+            return Err(overflow(type_name::<Self>(), at, 1));
+        }
         let word = at / 64;
         if word >= self.words.len() {
             self.words.try_reserve(word + 1 - self.words.len())?;
@@ -503,10 +514,15 @@ impl<I: Id, V, A: Allocator> TableMap<I, V, A> {
     pub fn try_insert(&mut self, id: I, value: V) -> Result<Option<V>, Refused<V>> {
         let at = id.index();
         if at >= self.slots.len() {
-            if let Err(why) = self.slots.try_reserve(at + 1 - self.slots.len()) {
+            // Bound both the slot count (even on 32-bit targets) and the id yielded by iter.
+            if at >= blaze_int::idx(u32::MAX) {
+                return Err(Refused { value, why: overflow(type_name::<Self>(), at, 1) });
+            }
+            let needed = at + 1;
+            if let Err(why) = self.slots.try_reserve(needed - self.slots.len()) {
                 return Err(Refused { value, why });
             }
-            self.slots.resize_with(at + 1, || None);
+            self.slots.resize_with(needed, || None);
         }
         let before = self.slots[at].replace(value);
         if before.is_none() {
@@ -535,8 +551,8 @@ impl<I: Id, V, A: Allocator> TableMap<I, V, A> {
 
     /// Empties the map, keeping its room.
     pub fn clear(&mut self) {
-        self.slots.clear();
         self.len = 0;
+        self.slots.clear();
     }
 
     /// Each id with a value, ascending.

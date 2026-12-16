@@ -25,7 +25,7 @@ use blaze_own::{Alloc, DropWith, FixedString, LinearGuard, replace_linear, take_
 /// Explicit traversal bounds so scanning a huge or recursive mount always terminates cleanly.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DustLimits {
-    /// Maximum total filesystem entries (files + dirs) visited per root scan.
+    /// Maximum entries visited, including duplicate hardlinks and special files.
     pub max_entries: u64,
     /// Maximum subdirectory nesting depth below the root.
     pub max_depth: u16,
@@ -74,6 +74,7 @@ pub struct DustProgress {
     /// Most recent `mtime` (Unix nanoseconds) across all visited descendants (0 if empty).
     pub max_mtime_ns: i64,
     pub done: bool,
+    /// A traversal bound, invalid directory component or byte overflow limited the result.
     pub capped: bool,
 }
 
@@ -101,6 +102,7 @@ pub struct DustMachine {
     active_dir: Option<QueuedDir>,
     /// Seen `(dev, ino)` pairs for multi-link files (`nlink > 1`) so hardlinks are counted once.
     seen_inodes: BTreeSet<(u64, u64)>,
+    visited: u64,
     progress: DustProgress,
 }
 
@@ -128,12 +130,13 @@ impl DustMachine {
     pub fn new_in<'a>(
         root_path: &str,
         limits: DustLimits,
-    ) -> LinearGuard<Self, impl FnOnce(Self) + use<'a>> using alloc: Alloc<'a> {
+    ) -> LinearGuard<Self, impl FnOnce(Self) + 'a> using alloc: Alloc<'a> {
         let machine = Self {
             limits,
             queue: Vec::new(),
             active_dir: None,
             seen_inodes: BTreeSet::new(),
+            visited: 0,
             progress: DustProgress::default(),
         };
         let mut scan = LinearGuard::new(machine, move |m| m.drop_with(alloc));
@@ -171,13 +174,12 @@ impl DustMachine {
     }
 
     /// Feed one entry discovered inside the currently active directory.
-    /// Returns `false` once [`DustLimits::max_entries`] is reached so the driver can stop early.
+    /// Returns `false` if there is no active read or the entry budget is exhausted.
     pub fn feed_entry(&mut self, entry: DirEntryMeta<'_>) -> bool using alloc: Alloc<'_> {
-        if self.progress.done {
+        let Some(cur) = self.active_dir.as_ref() else {
             return false;
-        }
-        let total_seen = self.progress.files.saturating_add(self.progress.dirs);
-        if total_seen >= self.limits.max_entries {
+        };
+        if self.visited >= self.limits.max_entries {
             self.progress.capped = true;
             self.progress.done = true;
             replace_linear(&mut self.queue, Vec::new()).drop_with_alloc_elems(alloc);
@@ -185,47 +187,54 @@ impl DustMachine {
             return false;
         }
 
-        if entry.mtime_ns > self.progress.max_mtime_ns {
+        if self.visited == 0 || entry.mtime_ns > self.progress.max_mtime_ns {
             self.progress.max_mtime_ns = entry.mtime_ns;
         }
+        self.visited += 1;
         match entry.kind {
-            EntryKind::File => {
-                if entry.nlink > 1
-                    && let Some(ino) = entry.inode
-                    && !self.record_hardlink(ino)
-                {
-                    return true;
+            EntryKind::File | EntryKind::Symlink => {
+                // The entry budget bounds the inode set too. Never follow a link.
+                if entry.nlink > 1 {
+                    if let Some(ino) = entry.inode {
+                        if !self.seen_inodes.insert(ino) {
+                            return true;
+                        }
+                    }
                 }
-                self.progress.files = self.progress.files.saturating_add(1);
-                self.progress.bytes = self.progress.bytes.saturating_add(entry.bytes);
-            }
-            EntryKind::Symlink => {
-                // Never follow symlinks (prevents cycles & double-counting); count link metadata bytes only.
-                self.progress.files = self.progress.files.saturating_add(1);
-                self.progress.bytes = self.progress.bytes.saturating_add(entry.bytes);
+                self.progress.files += 1;
+                let (bytes, overflow) = self.progress.bytes.overflowing_add(entry.bytes);
+                self.progress.capped |= overflow;
+                self.progress.bytes = if overflow { u64::MAX } else { bytes };
             }
             EntryKind::Dir => {
-                self.progress.dirs = self.progress.dirs.saturating_add(1);
-                if let Some(cur) = self.active_dir.as_ref()
-                    && cur.depth < self.limits.max_depth
-                    && self.queue.len() < self.limits.max_queued_dirs
-                    && !entry.name.is_empty()
-                    && entry.name != "."
-                    && entry.name != ".."
+                self.progress.dirs += 1;
+                if cur.depth >= self.limits.max_depth
+                    || self.queue.len() >= self.limits.max_queued_dirs
+                    || entry.name.is_empty()
+                    || entry.name == "."
+                    || entry.name == ".."
+                    || entry.name.contains('/')
+                    || entry.name.contains('\0')
+                    || (cfg!(windows) && (entry.name.contains('\\') || entry.name.contains(':')))
                 {
-                    self.queue.reserve(1);
-                    let mut child = String::with_capacity(cur.path.len() + 1 + entry.name.len());
-                    child.push_str(cur.path.as_str());
-                    if !child.as_str().ends_with('/') {
-                        child.push('/');
-                    }
-                    child.push_str(entry.name);
-                    let next_depth = cur.depth.saturating_add(1);
-                    self.queue.push(QueuedDir {
-                        path: child,
-                        depth: next_depth,
-                    });
+                    self.progress.capped = true;
+                    return true;
                 }
+                let separator = !cur.path.as_str().is_empty() && !cur.path.as_str().ends_with('/');
+                // Both lengths are at most isize::MAX, so their sum plus one fits usize.
+                let len = cur.path.len() + usize::from(separator) + entry.name.len();
+                if len > isize::MAX as usize {
+                    self.progress.capped = true;
+                    return true;
+                }
+                self.queue.reserve(1);
+                let mut child = String::with_capacity(len);
+                child.push_str(cur.path.as_str());
+                if separator {
+                    child.push('/');
+                }
+                child.push_str(entry.name);
+                self.queue.push(QueuedDir { path: child, depth: cur.depth + 1 });
             }
             EntryKind::Other => {}
         }
@@ -238,14 +247,6 @@ impl DustMachine {
         if self.queue.is_empty() {
             self.progress.done = true;
         }
-    }
-
-    /// Deduplicate multi-link inodes (capped to avoid unbounded memory on pathological trees).
-    fn record_hardlink(&mut self, key: (u64, u64)) -> bool using alloc: Alloc<'_> {
-        if self.seen_inodes.len() >= 16_384 {
-            return true;
-        }
-        self.seen_inodes.insert(key)
     }
 }
 
@@ -339,7 +340,7 @@ pub fn recency_heat(age_secs: u64) -> f32 {
 /// Format `bytes` in IEC binary units (`8 B`, `44.9 KiB`, `43.9 MiB`, `2.1 GiB`, `1.4 TiB`) into `alloc`.
 pub fn format_iec_bytes_in<'a>(
     bytes: u64,
-) -> LinearGuard<String, impl FnOnce(String) + use<'a>> using alloc: Alloc<'a> {
+) -> LinearGuard<String, impl FnOnce(String) + 'a> using alloc: Alloc<'a> {
     use core::fmt::Write as _;
     const KIB: u64 = 1024;
     const MIB: u64 = 1024 * 1024;
@@ -481,6 +482,79 @@ mod tests {
             assert!(m.active_dir.is_none());
             m.finish_dir();
             assert!(matches!(m.next_need(), DustNeed::Done(_)));
+        }
+    }
+
+    #[test]
+    fn visits_include_duplicates_and_special_files() {
+        with alloc = blaze_own::testing::heap().alloc() {
+            let mut m = DustMachine::new_in(".", DustLimits {
+                max_entries: 3,
+                ..DustLimits::INTERACTIVE
+            });
+            let file = DirEntryMeta {
+                name: "first",
+                kind: EntryKind::File,
+                inode: Some((1, 2)),
+                nlink: 2,
+                bytes: 10,
+                mtime_ns: -5,
+            };
+            assert!(!m.feed_entry(file));
+            assert!(matches!(m.next_need(), DustNeed::ReadDir { .. }));
+            assert!(m.feed_entry(file));
+            assert!(m.feed_entry(DirEntryMeta { name: "second", ..file }));
+            assert!(m.feed_entry(DirEntryMeta { kind: EntryKind::Other, ..file }));
+            assert!(!m.feed_entry(file));
+            assert_eq!(m.progress().bytes, 10);
+            assert_eq!(m.progress().max_mtime_ns, -5);
+            assert!(m.progress().done && m.progress().capped);
+        }
+    }
+
+    #[test]
+    fn hardlinks_stay_exact_past_sixteen_thousand_inodes() {
+        with alloc = blaze_own::testing::heap().alloc() {
+            let mut m = DustMachine::new_in(".", DustLimits::INTERACTIVE);
+            assert!(matches!(m.next_need(), DustNeed::ReadDir { .. }));
+            for ino in (0..16_385).chain([0, 16_384]) {
+                assert!(m.feed_entry(DirEntryMeta {
+                    name: "link",
+                    kind: EntryKind::File,
+                    inode: Some((1, ino)),
+                    nlink: 2,
+                    bytes: 1,
+                    mtime_ns: 0,
+                }));
+            }
+            m.finish_dir();
+            assert_eq!(m.progress().bytes, 16_385);
+            assert_eq!(m.progress().files, 16_385);
+            assert!(!m.progress().capped);
+        }
+    }
+
+    #[test]
+    fn skipped_directories_mark_partial_results() {
+        with alloc = blaze_own::testing::heap().alloc() {
+            for (name, max_depth, max_queued_dirs) in [("../outside", 1, 1), ("a", 0, 1), ("a", 1, 0)] {
+                let mut m = DustMachine::new_in(".", DustLimits {
+                    max_entries: 8,
+                    max_depth,
+                    max_queued_dirs,
+                });
+                assert!(matches!(m.next_need(), DustNeed::ReadDir { .. }));
+                assert!(m.feed_entry(DirEntryMeta {
+                    name,
+                    kind: EntryKind::Dir,
+                    inode: None,
+                    nlink: 1,
+                    bytes: 0,
+                    mtime_ns: 0,
+                }));
+                m.finish_dir();
+                assert!(m.progress().done && m.progress().capped);
+            }
         }
     }
 

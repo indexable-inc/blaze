@@ -1,0 +1,30 @@
+{
+  "crate": "blaze-hw-probe",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3914,
+  "fixed": [
+    {
+      "pr": 3914,
+      "lane": "H52",
+      "severity": "P1",
+      "summary": "Harden hardware calibration validation, exact bandwidth/stride accounting, fallible accelerator attachment, and swizzle/dispatch synthesis",
+      "mechanism": "Validated calibration measurements and bounded compute sample collection with exact integer ratios and actual accessed bytes (probe.rs); added fallible non-mutating try_set_neural_accelerator without silently discarding memory levels (profile.rs); widened swizzle address arithmetic, bounded vector iteration, checked thread/resource accounting, matched neural accelerator dispatch to supported element types, and stabilized schedule tie-breaking (synth.rs).",
+      "files": [
+        "crates/blaze-hw-probe/src/probe.rs",
+        "crates/blaze-hw-probe/src/profile.rs",
+        "crates/blaze-hw-probe/src/synth.rs",
+        "crates/blaze-hw-probe/src/tests.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Live calibration and schedule-synthesis crate consumed by gpu, blaze-gpu-emit, and blaze-silicon."
+  },
+  "conclusions": [
+    "No unsafe code, FFI, sysctl, or CPUID exists in blaze-hw-probe; all 5 source files audited and cleared of P0/P1 defects (#3914)."
+  ]
+}

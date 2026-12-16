@@ -502,7 +502,8 @@ impl HostPlatform {
             "aarch64-apple-darwin" | "darwin" | "macos" | "DarwinAarch64" => {
                 Some(HostPlatform::DarwinAarch64)
             }
-            "aarch64-unknown-linux-gnu" | "aarch64-unknown-linux-musl" | "linux" | "LinuxAarch64" => {
+            // LinuxAarch64 identifies the GNU ABI in pins and cache keys.
+            "aarch64-unknown-linux-gnu" | "linux" | "LinuxAarch64" => {
                 Some(HostPlatform::LinuxAarch64)
             }
             "aarch64-blaze-os" | "blaze-os" | "bare-metal" | "BlazeOsBareMetalAarch64" => {
@@ -713,8 +714,13 @@ impl CapProfile {
         }
     }
 
-    /// Deterministic BLAKE3 digest representing this built-in capability profile.
+    /// Deterministic BLAKE3 digest for built-ins. Custom profiles have no
+    /// default and require an explicit manifest digest at verification.
     pub fn default_manifest_digest(self) -> CapManifestDigest {
+        match self {
+            CapProfile::Custom => return CapManifestDigest::ZERO,
+            CapProfile::ReadOnly | CapProfile::Workspace | CapProfile::Net | CapProfile::Full => {}
+        }
         let mut h = blaze_blake3::Hasher::new_derive_key("blaze-env cap-profile v1");
         h.update(self.as_str().as_bytes());
         CapManifestDigest::from_bytes(h.finalize())

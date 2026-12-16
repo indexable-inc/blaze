@@ -11,7 +11,7 @@ use blaze_text::{Put, Writes};
 use crate::ArenaGuard;
 use crate::dsl::EnvVar;
 use crate::lock::VerifiedEnvLock;
-use crate::types::{EnvCacheKey, EnvError, LockDigest, ShellKind};
+use crate::types::{EnvCacheKey, EnvError, LayerKind, LockDigest, ShellKind};
 
 /// Previously applied Blaze environment state (passed in from `_BLAZE_ENV_STATE` by the shell).
 #[derive(PartialEq, Eq, Debug)]
@@ -85,21 +85,7 @@ pub fn compute_env_cache_key(
     EnvCacheKey::from_bytes(h.finalize())
 }
 
-/// Validates that `key` is a safe POSIX/Fish environment variable identifier
-/// (`[A-Za-z_][A-Za-z0-9_]*`) and never directly clobbers `PATH` (managed via `path_prepend`).
-pub fn is_valid_env_key(key: &str) -> bool {
-    let bytes = key.as_bytes();
-    let Some(&first) = bytes.first() else {
-        return false;
-    };
-    if key == "PATH" {
-        return false;
-    }
-    if !(first.is_ascii_alphabetic() || first == b'_') {
-        return false;
-    }
-    bytes.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'_')
-}
+pub use crate::lock::is_valid_env_key;
 
 fn join_store_bin<'a>(
     blaze_home: &str,
@@ -117,19 +103,6 @@ fn join_store_bin<'a>(
     arena.try_put_str(out.as_str()).map_err(|_| EnvError::AllocFailed)
 }
 
-fn push_unique_path<'a>(
-    list: &mut ArenaGuard<'a, &'a str>,
-    candidate: &'a str,
-    arena: Arena<'a>,
-) -> Result<(), EnvError> {
-    for existing in list.as_slice() {
-        if *existing == candidate {
-            return Ok(());
-        }
-    }
-    with alloc = arena.alloc() { list.append(candidate) }
-}
-
 /// Computes the exact minimal `export` / `unset` + O(1) `PATH` delta transitioning from
 /// `prev_state` to `(global_lock, active_repo_lock)`.
 ///
@@ -143,6 +116,14 @@ pub fn compute_shell_delta<'a>(
     opts: &EnvDeltaOpts<'_, 'a>,
     arena: Arena<'a>,
 ) -> Result<ShellDelta<'a>, EnvError> {
+    if opts.global_lock.is_some_and(|lock| lock.lock().layer != LayerKind::Home)
+        || opts.active_repo_lock.is_some_and(|lock| lock.lock().layer != LayerKind::Repo)
+    {
+        return Err(EnvError::MalformedWireLine { line: 0, what: "wrong shell lock layer" });
+    }
+    if !opts.blaze_home.starts_with('/') || opts.blaze_home.contains([':', '\0']) {
+        return Err(EnvError::MalformedWireLine { line: 0, what: "invalid absolute Blaze home for PATH" });
+    }
     let cache_key = compute_env_cache_key(
         opts.blaze_home,
         opts.global_lock.map(VerifiedEnvLock::lock_digest),
@@ -160,76 +141,64 @@ pub fn compute_shell_delta<'a>(
         });
     }
 
-    // 1. Desired PATH entries: repo-pinned blaze + repo packages FIRST, then global blaze + global packages.
-    let mut desired_paths: ArenaGuard<'a, &'a str> = ArenaGuard::new();
-    if let Some(repo) = opts.active_repo_lock {
-        let l = repo.lock();
-        push_unique_path(
-            &mut desired_paths,
-            join_store_bin(opts.blaze_home, l.blaze_pin.store_rel_path, arena)?,
-            arena,
-        )?;
-        for pkg in l.packages.as_slice() {
-            push_unique_path(
-                &mut desired_paths,
-                join_store_bin(opts.blaze_home, pkg.store_rel_path, arena)?,
-                arena,
-            )?;
+    // Deduplicate before joining the home prefix. Keep the first occurrence in
+    // repo-before-global order, independent of equal-key sort implementation.
+    let mut paths = ArenaGuard::new();
+    for verified in [opts.active_repo_lock, opts.global_lock].into_iter().flatten() {
+        let lock = verified.lock();
+        for pkg in core::iter::once(&lock.blaze_pin).chain(lock.packages.as_slice().iter()) {
+            let index = paths.len();
+            with alloc = arena.alloc() { paths.append((pkg.store_rel_path, index)) }?;
         }
     }
-    if let Some(global) = opts.global_lock {
-        let l = global.lock();
-        push_unique_path(
-            &mut desired_paths,
-            join_store_bin(opts.blaze_home, l.blaze_pin.store_rel_path, arena)?,
-            arena,
-        )?;
-        for pkg in l.packages.as_slice() {
-            push_unique_path(
-                &mut desired_paths,
-                join_store_bin(opts.blaze_home, pkg.store_rel_path, arena)?,
-                arena,
-            )?;
+    paths.as_mut_slice().sort_unstable();
+    let mut ordered = ArenaGuard::new();
+    let mut previous = None;
+    for &(path, index) in paths.as_slice() {
+        if previous != Some(path) {
+            with alloc = arena.alloc() { ordered.append((index, path)) }?;
+            previous = Some(path);
+        }
+    }
+    ordered.as_mut_slice().sort_unstable();
+    let mut desired_paths = ArenaGuard::new();
+    for &(_, path) in ordered.as_slice() {
+        let bin = join_store_bin(opts.blaze_home, path, arena)?;
+        with alloc = arena.alloc() { desired_paths.append(bin) }?;
+    }
+    let mut path_remove = ArenaGuard::new();
+    let base = opts.blaze_home.trim_end_matches('/');
+    for &old in opts.prev_state.applied_path_entries.as_slice() {
+        let retained = old.strip_prefix(base).and_then(|suffix| suffix.strip_prefix('/'))
+            .is_some_and(|path| paths.as_slice().binary_search_by_key(&path, |p| p.0).is_ok());
+        if !retained {
+            with alloc = arena.alloc() { path_remove.append(old) }?;
         }
     }
 
-    // 2. Desired env vars: start with global, then overlay active repo (repo overrides global).
-    let mut desired_vars: ArenaGuard<'a, EnvVar<'a>> = ArenaGuard::new();
+    // Verified locks have sorted unique keys. Overlay repo values once.
+    let repo = opts.active_repo_lock.map_or(&[][..], |v| v.lock().vars.as_slice());
+    let mut desired_vars = with alloc = arena.alloc() { ArenaGuard::try_from_slice(repo) }?;
     if let Some(global) = opts.global_lock {
         for &var in global.lock().vars.as_slice() {
-            if is_valid_env_key(var.key) {
-                with alloc = arena.alloc() { desired_vars.upsert(var) }?;
+            if repo.binary_search_by_key(&var.key, |v| v.key).is_err() {
+                with alloc = arena.alloc() { desired_vars.append(var) }?;
             }
         }
     }
-    if let Some(repo) = opts.active_repo_lock {
-        for &var in repo.lock().vars.as_slice() {
-            if is_valid_env_key(var.key) {
-                with alloc = arena.alloc() { desired_vars.upsert(var) }?;
-            }
-        }
-    }
-    desired_vars.as_mut_slice().sort_unstable_by(|a, b| a.key.cmp(b.key));
-
-    // 3. Paths to remove: any previously applied Blaze store path no longer in `desired_paths`.
-    let mut path_remove: ArenaGuard<'a, &'a str> = ArenaGuard::new();
-    for &prev_p in opts.prev_state.applied_path_entries.as_slice() {
-        let still_needed = desired_paths.as_slice().iter().any(|p| *p == prev_p);
-        if !still_needed {
-            with alloc = arena.alloc() { path_remove.append(prev_p) }?;
-        }
-    }
+    desired_vars.as_mut_slice().sort_unstable_by_key(|v| v.key);
 
     // 4. Exports: any desired var that is new OR whose value changed (including restoring global value!).
     let mut exports: ArenaGuard<'a, EnvVar<'a>> = ArenaGuard::new();
+    let mut prior = with alloc = arena.alloc() {
+        ArenaGuard::try_from_slice(opts.prev_state.applied_vars.as_slice())
+    }?;
+    prior.as_mut_slice().sort_unstable_by_key(|v| v.key);
     for &var in desired_vars.as_slice() {
-        let prev_val = opts
-            .prev_state
-            .applied_vars
-            .as_slice()
-            .iter()
-            .find(|v| v.key == var.key)
-            .map(|v| v.value);
+        let prev_val = match prior.as_slice().binary_search_by_key(&var.key, |v| v.key) {
+            Ok(index) => Some(prior.as_slice()[index].value),
+            Err(_) => None,
+        };
         if prev_val != Some(var.value) {
             with alloc = arena.alloc() { exports.append(var) }?;
         }
@@ -238,7 +207,7 @@ pub fn compute_shell_delta<'a>(
     // 5. Unsets: any previously applied var no longer in `desired_vars`.
     let mut unsets: ArenaGuard<'a, &'a str> = ArenaGuard::new();
     for &prev_var in opts.prev_state.applied_vars.as_slice() {
-        let still_desired = desired_vars.as_slice().iter().any(|v| v.key == prev_var.key);
+        let still_desired = desired_vars.as_slice().binary_search_by_key(&prev_var.key, |v| v.key).is_ok();
         if !still_desired && is_valid_env_key(prev_var.key) {
             with alloc = arena.alloc() { unsets.append(prev_var.key) }?;
         }
@@ -298,10 +267,16 @@ pub fn render_shell_hook<P: Put + ?Sized>(shell: ShellKind, out: &mut P) {
     match shell {
         ShellKind::Bash => {
             out.str(
-                "_blaze_env_hook() {\n\
-                 \x20\x20local prev_exit=$?\n\
-                 \x20\x20eval \"$(command blaze env apply bash)\"\n\
-                 \x20\x20return $prev_exit\n\
+                "declare -F _blaze_env_clear >/dev/null || unset BLAZE_ENV_CACHE\n\
+                 _blaze_env_hook() {\n\
+                 \x20\x20local _blaze_exit=$? _blaze_script\n\
+                 \x20\x20if _blaze_script=$(command blaze env apply bash); then\n\
+                 \x20\x20  if [[ -n $_blaze_script ]]; then\n\
+                 \x20\x20    if declare -F _blaze_env_clear >/dev/null; then _blaze_env_clear; fi\n\
+                 \x20\x20    eval \"$_blaze_script\"\n\
+                 \x20\x20  fi\n\
+                 \x20\x20elif declare -F _blaze_env_clear >/dev/null; then _blaze_env_clear; fi\n\
+                 \x20\x20return $_blaze_exit\n\
                  }\n\
                  case \";${PROMPT_COMMAND:-};\" in\n\
                  \x20\x20*\";_blaze_env_hook;\"*) ;;\n\
@@ -311,8 +286,15 @@ pub fn render_shell_hook<P: Put + ?Sized>(shell: ShellKind, out: &mut P) {
         }
         ShellKind::Zsh => {
             out.str(
-                "_blaze_env_hook() {\n\
-                 \x20\x20eval \"$(command blaze env apply zsh)\"\n\
+                "(( $+functions[_blaze_env_clear] )) || unset BLAZE_ENV_CACHE\n\
+                 _blaze_env_hook() {\n\
+                 \x20\x20local _blaze_script\n\
+                 \x20\x20if _blaze_script=$(command blaze env apply zsh); then\n\
+                 \x20\x20  if [[ -n $_blaze_script ]]; then\n\
+                 \x20\x20    if (( $+functions[_blaze_env_clear] )); then _blaze_env_clear; fi\n\
+                 \x20\x20    eval \"$_blaze_script\"\n\
+                 \x20\x20  fi\n\
+                 \x20\x20elif (( $+functions[_blaze_env_clear] )); then _blaze_env_clear; fi\n\
                  }\n\
                  typeset -ag chpwd_functions\n\
                  if (( ${chpwd_functions[(I)_blaze_env_hook]} == 0 )); then\n\
@@ -323,11 +305,59 @@ pub fn render_shell_hook<P: Put + ?Sized>(shell: ShellKind, out: &mut P) {
         }
         ShellKind::Fish => {
             out.str(
-                "function _blaze_env_hook --on-variable PWD\n\
-                 \x20\x20command blaze env apply fish | source\n\
+                "functions -q _blaze_env_clear; or set -eg BLAZE_ENV_CACHE\n\
+                 function _blaze_env_hook --on-variable PWD\n\
+                 \x20\x20set -l _blaze_script (command blaze env apply fish)\n\
+                 \x20\x20if test $status -ne 0\n\
+                 \x20\x20  functions -q _blaze_env_clear; and _blaze_env_clear\n\
+                 \x20\x20else if set -q _blaze_script[1]\n\
+                 \x20\x20  functions -q _blaze_env_clear; and _blaze_env_clear\n\
+                 \x20\x20  printf '%s\\n' $_blaze_script | source\n\
+                 \x20\x20end\n\
                  end\n\
                  _blaze_env_hook\n",
             );
+        }
+    }
+}
+
+// Match complete literal entries, including adjacent duplicates. Shell pattern
+// substitution inside double quotes cannot safely embed arbitrary path text.
+fn remove_paths<P: Put + ?Sized>(
+    shell: ShellKind,
+    remove: &[&str],
+    prepend: &[&str],
+    out: &mut P,
+) {
+    if remove.is_empty() && prepend.is_empty() {
+        return;
+    }
+    match shell {
+        ShellKind::Bash | ShellKind::Zsh => {
+            out.str("_blaze_rest=\"${PATH-}:\"\n_blaze_clean= _blaze_sep=\n\
+                     while [[ -n $_blaze_rest ]]; do\n\
+                     _blaze_part=${_blaze_rest%%:*}\n\
+                     _blaze_rest=${_blaze_rest#*:}\n\
+                     case \"$_blaze_part\" in\n");
+            for (i, path) in remove.iter().chain(prepend.iter()).enumerate() {
+                if i != 0 {
+                    out.byte(b'|');
+                }
+                write_shell_escaped(shell, path, out);
+            }
+            out.str(") ;;\n*) _blaze_clean=\"$_blaze_clean$_blaze_sep$_blaze_part\"; _blaze_sep=: ;;\n\
+                     esac\ndone\nexport PATH=\"$_blaze_clean\"\n\
+                     unset _blaze_rest _blaze_clean _blaze_part _blaze_sep\n");
+        }
+        ShellKind::Fish => {
+            out.str("for _blaze_part in");
+            for path in remove.iter().chain(prepend.iter()) {
+                out.byte(b' ');
+                write_shell_escaped(shell, path, out);
+            }
+            out.str("\nwhile contains -- \"$_blaze_part\" $PATH\n\
+                     set -l _blaze_idx (contains -i -- \"$_blaze_part\" $PATH)\n\
+                     set -eg PATH[$_blaze_idx]; or break\nend\nend\n");
         }
     }
 }
@@ -340,38 +370,30 @@ pub fn render_shell_delta<P: Put + ?Sized>(delta: &ShellDelta<'_>, shell: ShellK
 
     match shell {
         ShellKind::Bash | ShellKind::Zsh => {
-            // Strip previously applied Blaze store paths before prepending the active ordered set.
-            if !delta.path_remove.is_empty() || !delta.path_prepend.is_empty() {
-                out.str("_blaze_clean_path=\":${PATH}:\"\n");
-                for &rm in delta.path_remove.as_slice() {
-                    out.str("_blaze_clean_path=\"${_blaze_clean_path//:");
-                    write_shell_escaped(shell, rm, out);
-                    out.str(":/:}\"\n");
+            // The CLI only reads the cache key and emits complete snapshots.
+            // Keep cleanup in the shell, never in evaluated environment data.
+            out.str("_blaze_env_clear() {\nunset BLAZE_ENV_CACHE\n");
+            remove_paths(shell, &[], delta.path_prepend.as_slice(), out);
+            for var in delta.exports.as_slice() {
+                if is_valid_env_key(var.key) {
+                    out.str("unset -v ").str(var.key).byte(b'\n');
                 }
-                for add in delta.path_prepend.as_slice() {
-                    out.str("_blaze_clean_path=\"${_blaze_clean_path//:");
-                    write_shell_escaped(shell, add, out);
-                    out.str(":/:}\"\n");
-                }
-                out.str("_blaze_clean_path=\"${_blaze_clean_path#:}\"\n");
-                out.str("_blaze_clean_path=\"${_blaze_clean_path%:}\"\n");
-                if !delta.path_prepend.is_empty() {
-                    out.str("export PATH=");
-                    for (idx, p) in delta.path_prepend.as_slice().iter().enumerate() {
-                        if idx > 0 {
-                            out.byte(b':');
-                        }
-                        write_shell_escaped(shell, p, out);
+            }
+            out.str("unset -f _blaze_env_clear\n}\n");
+            remove_paths(shell, delta.path_remove.as_slice(), delta.path_prepend.as_slice(), out);
+            if !delta.path_prepend.is_empty() {
+                out.str("export PATH=");
+                for (idx, p) in delta.path_prepend.as_slice().iter().enumerate() {
+                    if idx > 0 {
+                        out.byte(b':');
                     }
-                    out.str("${_blaze_clean_path:+:${_blaze_clean_path}}\n");
-                } else {
-                    out.str("export PATH=\"${_blaze_clean_path}\"\n");
+                    write_shell_escaped(shell, p, out);
                 }
-                out.str("unset _blaze_clean_path\n");
+                out.str("\"${PATH:+:$PATH}\"\n");
             }
             for &key in delta.unsets.as_slice() {
                 if is_valid_env_key(key) {
-                    out.str("unset ").str(key).byte(b'\n');
+                    out.str("unset -v ").str(key).byte(b'\n');
                 }
             }
             for &var in delta.exports.as_slice() {
@@ -384,19 +406,26 @@ pub fn render_shell_delta<P: Put + ?Sized>(delta: &ShellDelta<'_>, shell: ShellK
             out.str("export BLAZE_ENV_CACHE='").show(&delta.cache_key).str("'\n");
         }
         ShellKind::Fish => {
-            for &rm in delta.path_remove.as_slice() {
-                out.str("set -l _idx (contains -i -- ");
-                write_shell_escaped(shell, rm, out);
-                out.str(" $PATH); and set -e PATH[$_idx]\n");
+            out.str("function _blaze_env_clear\nset -eg BLAZE_ENV_CACHE\n");
+            remove_paths(shell, &[], delta.path_prepend.as_slice(), out);
+            for var in delta.exports.as_slice() {
+                if is_valid_env_key(var.key) {
+                    out.str("set -eg ").str(var.key).byte(b'\n');
+                }
             }
-            for p in delta.path_prepend.as_slice().iter().rev() {
-                out.str("fish_add_path --prepend --move ");
-                write_shell_escaped(shell, p, out);
-                out.byte(b'\n');
+            out.str("functions -e _blaze_env_clear\nend\n");
+            remove_paths(shell, delta.path_remove.as_slice(), delta.path_prepend.as_slice(), out);
+            if !delta.path_prepend.is_empty() {
+                out.str("set -gx PATH");
+                for p in delta.path_prepend.as_slice() {
+                    out.byte(b' ');
+                    write_shell_escaped(shell, p, out);
+                }
+                out.str(" $PATH\n");
             }
             for &key in delta.unsets.as_slice() {
                 if is_valid_env_key(key) {
-                    out.str("set -e ").str(key).byte(b'\n');
+                    out.str("set -eg ").str(key).byte(b'\n');
                 }
             }
             for &var in delta.exports.as_slice() {
