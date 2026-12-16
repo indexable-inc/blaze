@@ -28,7 +28,7 @@ pub(crate) const fn bit_width(max: u32) -> u8 {
 /// The most groups of eight one bit-packed run is written with.
 const GROUPS: usize = 63;
 
-/// The allocator refused the room of a packed run.
+/// The packed run exceeds format or allocator limits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Refused;
 
@@ -40,6 +40,9 @@ pub(crate) fn encode<A: Allocator>(
     width: u8,
     value: impl Fn(usize) -> u32,
 ) -> Result<(), Refused> {
+    if width > 32 || i32::try_from(n).is_err() {
+        return Err(Refused);
+    }
     if width == 0 {
         // Every value is 0: one repeated run of no value bytes says so.
         if n > 0 {
@@ -108,8 +111,7 @@ pub(crate) enum LevelError {
 const PIECE: usize = 512;
 
 /// `count` values of `width` bits from the hybrid in `bytes`, each given to `each`. Values a
-/// last run has past `count` (a group's filling) are not read; a run that says more values than
-/// are left is held to `count`. The bytes read.
+/// last run has past `count` must be padding in its final packed group. Returns the bytes read.
 pub(crate) fn decode(bytes: &[u8], width: u8, count: usize, mut each: impl FnMut(u32)) -> Result<usize, LevelError> {
     if width > 32 {
         return Err(LevelError::Width);
@@ -121,25 +123,32 @@ pub(crate) fn decode(bytes: &[u8], width: u8, count: usize, mut each: impl FnMut
     while left > 0 {
         let header = read_varint(bytes, &mut at)?;
         let run = usize::try_from(header >> 1).map_err(|_| LevelError::Header)?;
+        if run == 0 {
+            return Err(LevelError::Header);
+        }
         if header & 1 == 0 {
-            let raw = bytes.get(at..at + value_bytes).ok_or(LevelError::Truncated)?;
-            at += value_bytes;
+            if run > left {
+                return Err(LevelError::Header);
+            }
+            let end = at.checked_add(value_bytes).ok_or(LevelError::Header)?;
+            let raw = bytes.get(at..end).ok_or(LevelError::Truncated)?;
+            at = end;
             let mut value = 0u32;
             for (i, byte) in raw.iter().enumerate() {
                 value |= u32::from(*byte) << (8 * i);
             }
-            if run == 0 {
+            if bit_width(value) > width {
                 return Err(LevelError::Header);
             }
-            for _ in 0..run.min(left) {
+            for _ in 0..run {
                 each(value);
             }
-            left -= run.min(left);
+            left -= run;
         } else {
             let values = run.checked_mul(8).ok_or(LevelError::Header)?;
             let len = run.checked_mul(usize::from(width)).ok_or(LevelError::Header)?;
             let end = at.checked_add(len).ok_or(LevelError::Header)?;
-            if values == 0 {
+            if run > left.div_ceil(8) || i32::try_from(values).is_err() {
                 return Err(LevelError::Header);
             }
             if end > bytes.len() {
@@ -162,7 +171,8 @@ pub(crate) fn unpack(data: &[u8], len: usize, w: u8, count: usize, scratch: &mut
     while done < count {
         let take = (count - done).min(PIECE);
         // Pieces start on whole bytes: `PIECE * w` bits are.
-        let from = done * usize::from(w) / 8;
+        // Divide first so a byte offset that fits on 32-bit never needs a wider bit offset.
+        let from = (done / 8) * usize::from(w);
         let bytes = bits::packed_len(take, w);
         let out = &mut scratch[..take];
         if from + bytes + bits::PAD + 1 <= data.len() {
@@ -182,6 +192,8 @@ pub(crate) fn unpack(data: &[u8], len: usize, w: u8, count: usize, scratch: &mut
 fn read_varint(bytes: &[u8], at: &mut usize) -> Result<u64, LevelError> {
     blaze_leb128::read_u32(bytes, at).map(u64::from).map_err(|error| match error {
         blaze_leb128::LebError::Truncated => LevelError::Truncated,
-        _ => LevelError::Header,
+        blaze_leb128::LebError::Overflow
+        | blaze_leb128::LebError::NotShortest { .. }
+        | blaze_leb128::LebError::PlaceTooSmall { .. } => LevelError::Header,
     })
 }

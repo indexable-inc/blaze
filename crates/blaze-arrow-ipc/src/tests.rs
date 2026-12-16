@@ -77,7 +77,7 @@ fn rows(batch: &Batch<Global>) -> std::vec::Vec<std::string::String> {
                         (_, Some(int), ..) => int.to_string(),
                         (_, _, Some(float), _) => float.to_string(),
                         (_, _, _, Some(bools)) => bools.value(row).to_string(),
-                        _ => "?".to_owned(),
+                        (None, None, None, None) => "?".to_owned(),
                     },
                 })
                 .collect();
@@ -196,4 +196,202 @@ fn a_cut_stream_and_another_batch_are_refused() {
     let mut out = Vec::new_in(Global);
     assert_eq!(writer.write(&batch(["a", "b"], ["x", "y", "z"]), &mut out), Err(IpcError::FieldsDiffer));
     assert!(out.is_empty());
+    assert_eq!(writer.write(&batch(["a", "b"], ["x", "y", "z"]), &mut out), Err(IpcError::Failed));
+    writer.finish(&mut out);
+    assert_eq!(out, stream(&fields()[..1], &[], &[], Global).unwrap());
+}
+
+#[test]
+fn metadata_lengths_include_the_prefix_in_file_blocks() {
+    let max = usize::try_from(i32::MAX).unwrap();
+    assert_eq!(crate::write::metadata_lengths(max - 8), Ok((i32::MAX - 8, i32::MAX)));
+    for bytes in [max - 7, max, usize::MAX] {
+        assert!(matches!(crate::write::metadata_lengths(bytes), Err(IpcError::TooLarge { .. })));
+    }
+}
+
+#[test]
+fn flatbuffer_extents_and_signed_vtable_offsets() {
+    // A shared vtable follows the table at byte 4.
+    let bytes = [4, 0, 0, 0, 248, 255, 255, 255, 7, 0, 0, 0, 6, 0, 8, 0, 4, 0];
+    let tab = Tab::root(&bytes).unwrap();
+    assert_eq!(tab.i32(0, 0), Ok(7));
+    assert_eq!(tab.i32(usize::MAX, 0), Ok(0));
+    assert!(tab.i64(0, 0).is_err());
+    for (index, value) in [(0, 0), (0, 16), (4, 0), (12, 5), (14, 9), (14, 255)] {
+        let mut bad = bytes;
+        bad[index] = value;
+        assert!(Tab::root(&bad).is_err());
+    }
+    let mut bad = bytes;
+    bad[16] = 2;
+    assert!(Tab::root(&bad).unwrap().u8(0, 0).is_err());
+}
+
+#[test]
+fn flatbuffer_strings_and_vector_bounds() {
+    let mut bytes = [12, 0, 0, 0, 0, 0, 6, 0, 8, 0, 4, 0, 6, 0, 0, 0, 4, 0, 0, 0, 1, 0, 0, 0, b'a', 0];
+    assert_eq!(Tab::root(&bytes).unwrap().string(0), Ok(Some("a")));
+    assert!(Tab::root(&bytes[..25]).unwrap().string(0).is_err());
+    bytes[24] = 255;
+    assert!(Tab::root(&bytes).unwrap().string(0).is_err());
+    bytes[20..24].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(Tab::root(&bytes).unwrap().tables(0).is_err());
+    bytes[20..24].copy_from_slice(&0u32.to_le_bytes());
+    let tables = Tab::root(&bytes).unwrap().tables(0).unwrap();
+    assert!(tables.nth(usize::MAX).is_err());
+    bytes[16] = 0;
+    assert!(Tab::root(&bytes).unwrap().tables(0).is_err());
+}
+
+#[test]
+fn flatbuffer_depth_counts_vector_children_too() {
+    let mut b = Builder::new_in(Global);
+    let empty = b.start();
+    let mut root = b.end(empty);
+    for _ in 0..8 {
+        let children = b.offsets(&[root]);
+        let mut t = b.start();
+        b.offset(&mut t, 0, children);
+        root = b.end(t);
+    }
+    let mut bytes = Vec::new_in(Global);
+    b.finish(root, &mut bytes);
+    let mut tab = Tab::root(bytes.as_slice()).unwrap();
+    for _ in 1..8 {
+        tab = tab.tables(0).unwrap().nth(0).unwrap();
+    }
+    assert!(tab.tables(0).unwrap().nth(0).is_err());
+}
+
+#[test]
+fn an_end_marker_is_only_recognized_between_messages() {
+    let fields = [Field::new("x", Type::One(Scalar::U64), false)];
+    let column = Column::values([u64::from_le_bytes(END)], Global);
+    let batch = Batch::try_new(Vec::from_iter_in(fields.iter().cloned(), Global), Vec::from_iter_in([column], Global)).unwrap();
+    let bytes = stream(&fields, &[], &[batch], Global).unwrap();
+    let mut body = bytes.as_slice()[..bytes.len() - END.len()].to_vec();
+    assert_eq!(read_stream(&body, Global).unwrap().batches.len(), 1);
+    body.extend_from_slice(&[0; 4]); // Legacy end marker.
+    assert_eq!(read_stream(&body, Global).unwrap().batches.len(), 1);
+    body.extend_from_slice(&END);
+    assert!(matches!(read_stream(&body, Global), Err(IpcError::Order { .. })));
+}
+
+#[test]
+fn record_extents_are_validated_before_reserving_rows() {
+    let read = |scalar, rows: i64, nulls: i64, buffers: &[i64], body: &[u8]| {
+        let fields = [Field::new("x", Type::One(scalar), true)];
+        let mut bytes = stream(&fields, &[], &[], Global).unwrap();
+        bytes.truncate(bytes.len() - END.len());
+        let mut b = Builder::new_in(Global);
+        let mut node = [0; 16];
+        node[..8].copy_from_slice(&rows.to_le_bytes());
+        node[8..].copy_from_slice(&nulls.to_le_bytes());
+        let nodes = b.structs(&node, 1);
+        let raw: std::vec::Vec<u8> = buffers.iter().flat_map(|n| n.to_le_bytes()).collect();
+        let buffers = b.structs(&raw, raw.len() / 16);
+        let mut record = b.start();
+        b.i64(&mut record, 0, rows);
+        b.offset(&mut record, 1, nodes);
+        b.offset(&mut record, 2, buffers);
+        let record = b.end(record);
+        let mut message = b.start();
+        b.i16(&mut message, 0, crate::write::VERSION);
+        b.u8(&mut message, 1, crate::write::header::RECORD);
+        b.offset(&mut message, 2, record);
+        b.i64(&mut message, 3, i64::try_from(body.len()).unwrap());
+        let root = b.end(message);
+        let mut meta = Vec::new_in(Global);
+        b.finish(root, &mut meta);
+        bytes.extend_from_slice(&END[..4]);
+        bytes.extend_from_slice(&i32::try_from(meta.len()).unwrap().to_le_bytes());
+        bytes.extend_from_slice(&meta);
+        bytes.extend_from_slice(body);
+        read_stream(bytes.as_slice(), Global)
+    };
+    let buffers = [0, 0, 0, 8];
+    assert!(read(Scalar::I64, 1, 0, &buffers, &[0; 8]).is_ok());
+    for scalar in [Scalar::I64, Scalar::Text] {
+        for rows in [i64::MAX, -1] {
+            assert!(read(scalar, rows, 0, &buffers, &[0; 8]).is_err());
+        }
+    }
+    assert!(read(Scalar::I64, 1, 2, &buffers, &[0; 8]).is_err());
+    assert!(read(Scalar::I64, 1, 1, &[0, 1, 8, 8], &[1; 16]).is_err());
+    assert!(read(Scalar::I64, 1, 0, &[0, 1, 8, 8], &[0; 16]).is_err());
+    assert!(read(Scalar::I64, 1, 0, &[0, 0, -1, 8], &[0; 8]).is_err());
+    assert!(read(Scalar::I64, 1, 0, &[0, 0, 0, 8, 0, 0], &[0; 8]).is_err());
+    let mut text = [0; 16];
+    text[4] = 1;
+    text[8] = 0xff;
+    assert!(read(Scalar::Text, 1, 0, &[0, 0, 0, 8, 8, 1], &text).is_err());
+}
+
+#[test]
+fn footer_cannot_repeat_a_record_block() {
+    let batches = [batch(["a", "bb"], ["main", "f", "g"]), batch(["bb", "c"], ["main", "h", "f"])];
+    let bytes = file(&fields(), &[], &batches, Global).unwrap();
+    let len_at = bytes.len() - 10;
+    let len = usize::try_from(crate::fb::i32_of(&bytes, len_at).unwrap()).unwrap();
+    let footer = &bytes[len_at - len..len_at];
+    let records = Tab::root(footer).unwrap().structs(3, 24).unwrap();
+    let at = len_at - len + footer.windows(48).position(|it| it == records).unwrap();
+    let mut broken = bytes.clone();
+    broken[at + 24..at + 48].copy_from_slice(&records[..24]);
+    assert!(matches!(read_file(&broken, Global), Err(IpcError::NotArrow { .. })));
+}
+
+#[test]
+fn footer_blocks_must_describe_the_actual_message() {
+    let batches = [batch(["a", "bb"], ["main", "f", "g"])];
+    let bytes = file(&fields(), &[], &batches, Global).unwrap();
+    let len_at = bytes.len() - 10;
+    let len = usize::try_from(crate::fb::i32_of(&bytes, len_at).unwrap()).unwrap();
+    let footer = &bytes[len_at - len..len_at];
+    let records = Tab::root(footer).unwrap().structs(3, 24).unwrap();
+    let at = len_at - len + footer.windows(24).position(|it| it == records).unwrap();
+    for (slot, width) in [(0, 8), (8, 4), (16, 8)] {
+        let mut broken = bytes.clone();
+        broken[at + slot..at + slot + width].fill(0xff);
+        assert!(read_file(&broken, Global).is_err());
+    }
+    let mut broken = bytes.clone();
+    broken[at + 16..at + 24].fill(0);
+    assert!(read_file(&broken, Global).is_err());
+}
+
+#[test]
+fn null_dictionary_indices_ignore_negative_physical_values() {
+    let fields = [Field::new("key", Type::One(Scalar::Dict), true)];
+    let column = Column::dict([Some(0), None], texts(&["a"]), Global).unwrap();
+    let batch = Batch::try_new(Vec::from_iter_in(fields.iter().cloned(), Global), Vec::from_iter_in([column], Global)).unwrap();
+    let mut bytes = stream(&fields, &[], &[batch], Global).unwrap();
+    // The writer's Int table contains the vtable distance, padding, is_signed and bit_width.
+    let index = [8u8, 0, 12, 0, 8, 0, 7, 0, 8, 0, 0, 0, 0, 0, 0, 0, 32, 0, 0, 0];
+    let at = bytes.windows(index.len()).position(|it| it == &index[..]).unwrap();
+    bytes[at + 15] = 1;
+    let end = bytes.len() - END.len();
+    bytes[end - 4..end].copy_from_slice(&(-1i32).to_le_bytes());
+    let read = read_stream(&bytes, Global).unwrap();
+    let column = read.batches[0].column(0);
+    assert_eq!(column.text(0), Some("a"));
+    assert!(column.is_null(1));
+    let Values::Dict { keys, .. } = column.buffer() else { panic!("expected dictionary") };
+    assert_eq!(keys.as_slice(), &[0, 0]);
+    bytes[end - 8..end - 4].copy_from_slice(&(-1i32).to_le_bytes());
+    assert!(matches!(read_stream(&bytes, Global), Err(IpcError::Corrupt { .. })));
+}
+
+#[test]
+fn dictionary_rehash_preserves_existing_keys_and_skips_nulls() {
+    let fields = [Field::new("key", Type::One(Scalar::Dict), true)];
+    let values = texts(&["a", "b", "c", "d", "e", "f", "g", "h", "i"]);
+    let keys = (0u32..9).map(Some).chain([None, Some(0)]);
+    let column = Column::dict(keys, values, Global).unwrap();
+    let batch = Batch::try_new(Vec::from_iter_in(fields.iter().cloned(), Global), Vec::from_iter_in([column], Global)).unwrap();
+    let expected = rows(&batch);
+    let bytes = stream(&fields, &[], &[batch], Global).unwrap();
+    let read = read_stream(&bytes, Global).unwrap();
+    assert_eq!(rows(&read.batches[0]), expected);
 }

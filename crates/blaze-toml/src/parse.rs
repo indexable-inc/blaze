@@ -3,7 +3,7 @@
 use core::alloc::Allocator;
 
 use blaze_own::{
-    Alloc, BrandedAlloc, Erased, LinearGuard,
+    Alloc, BrandedAlloc, DropWith, Erased, LinearGuard,
     cap::{CompactString, CompactVec},
     planted::{NoPlant, Planted},
     with_brand,
@@ -39,6 +39,15 @@ enum Began {
 enum Within {
     Start,
     After,
+}
+
+/// The distinctions that matter when a path meets an existing key.
+#[derive(Clone, Copy)]
+enum Existing {
+    Table(Origin),
+    ArrayOfTables,
+    ArrayValue,
+    Scalar,
 }
 
 /// A dotted key's parts, in place.
@@ -111,6 +120,9 @@ impl<'t, 'id> Document<'t, 'id> {
         if text.len() > most {
             return Err(Error { at: 0, what: What::TooLarge { len: text.len(), most } });
         }
+        if limits.most_nodes == 0 {
+            return Err(Error { at: 0, what: What::TooManyNodes { most: 0 } });
+        }
         let mut doc = LinearGuard::new(
             Document {
                 text,
@@ -137,7 +149,11 @@ impl<'t, 'id> Document<'t, 'id> {
                 },
             )
             .map_err(|refused| Error { at: 0, what: What::Memory(refused.why) })?;
+        let erased = Erased::new(alloc.alloc());
+        let handle = erased.handle();
+        let mut index = LinearGuard::new(CompactVec::<u32>::new(), move |v| v.drop_with(handle));
         let parser = Parser {
+            index: &mut *index,
             text,
             b: text.as_bytes(),
             at: 0,
@@ -148,8 +164,7 @@ impl<'t, 'id> Document<'t, 'id> {
             depth: 0,
             plant,
         };
-        // The node columns retain the brand. Borrow the same allocator for both buffers.
-        let erased = Erased::new(alloc.alloc());
+
         let branded = alloc;
         with alloc = erased.handle() { parser.document(branded)? };
         Ok(LinearGuard::dismiss(doc))
@@ -161,6 +176,9 @@ struct Parser<'t, 'd, 'id, P: Planted<TomlPlant>> {
     b: &'t [u8],
     at: usize,
     limits: Limits,
+    /// Keyed nodes only, in sorted runs whose sizes are the set bits of the length,
+    /// largest first. No key copies or references into the growable string arena.
+    index: &'d mut CompactVec<u32>,
     doc: &'d mut Document<'t, 'id>,
     /// The table key/values go into: the last header's, or the root.
     table: u32,
@@ -229,7 +247,7 @@ impl<'t, 'id, P: Planted<TomlPlant>> Parser<'t, '_, 'id, P> {
                 Ok(true)
             }
             Some(b'\r') => Err(self.err(self.at, What::BareCarriageReturn)),
-            _ => Ok(false),
+            Some(_) | None => Ok(false),
         }
     }
 
@@ -358,7 +376,7 @@ impl<'t, 'id, P: Planted<TomlPlant>> Parser<'t, '_, 'id, P> {
                 }
                 Text { at: narrow(start), len: narrow(self.at - start), arena: false }
             }
-            _ => return Err(self.unexpected(start, Expected::Key)),
+            Some(_) | None => return Err(self.unexpected(start, Expected::Key)),
         };
         Ok(Part { text, span: Span { start: narrow(start), end: narrow(self.at) } })
     }
@@ -384,7 +402,7 @@ impl<'t, 'id, P: Planted<TomlPlant>> Parser<'t, '_, 'id, P> {
             parent = self.descend_dotted(parent, *part, branded)?;
         }
         let last = key.last();
-        if let Some(existing) = self.doc.child(parent, self.doc.text_of(last.text)) {
+        if let Some(existing) = self.lookup(parent, last.text) {
             let first = self.first(existing);
             return Err(self.err(widen(last.span.start), What::Duplicate { first }));
         }
@@ -400,72 +418,108 @@ impl<'t, 'id, P: Planted<TomlPlant>> Parser<'t, '_, 'id, P> {
         }
     }
 
-    fn found(&self, parent: u32, part: Part) -> Option<(u32, Kind, Origin)> {
-        let id = self.doc.child(parent, self.doc.text_of(part.text))?;
-        Some((id, self.doc.nodes.kinds()[widen(id)], self.doc.nodes.origins()[widen(id)]))
+    fn order<'a>(doc: &'a Document<'t, 'id>, id: u32) -> (u32, u32, &'a str) {
+        let key = doc.nodes.keys()[widen(id)];
+        (doc.nodes.parents()[widen(id)], key.len, doc.text_of(key))
+    }
+
+    /// Search at most one sorted run per bit instead of rescanning all siblings.
+    fn lookup(&self, parent: u32, key: Text) -> Option<u32> {
+        let wanted = (parent, key.len, self.doc.text_of(key));
+        let ids = self.index.as_slice();
+        let mut end = ids.len();
+        while end != 0 {
+            let start = end & (end - 1);
+            let run = &ids[start..end];
+            if let Ok(i) = run.binary_search_by(|&id| Self::order(self.doc, id).cmp(&wanted)) {
+                return Some(run[i]);
+            }
+            end = start;
+        }
+        None
+    }
+
+    fn found(&self, parent: u32, part: Part) -> Option<(u32, Existing)> {
+        let id = self.lookup(parent, part.text)?;
+        let origin = self.doc.nodes.origins()[widen(id)];
+        let existing = match self.doc.nodes.kinds()[widen(id)] {
+            Kind::Table => Existing::Table(origin),
+            Kind::Array => match origin {
+                Origin::Header => Existing::ArrayOfTables,
+                Origin::Value | Origin::Inline | Origin::Implicit | Origin::Dotted => Existing::ArrayValue,
+            },
+            Kind::String | Kind::Integer | Kind::Float | Kind::Bool | Kind::Datetime => Existing::Scalar,
+        };
+        Some((id, existing))
     }
 
     /// A step of a header's key that is not its last: a table on the way, made if missing.
-    fn descend_header<A: Allocator>(&mut self, parent: u32, part: Part, alloc: &BrandedAlloc<'id, A>) -> Result<u32, Error> {
+    fn descend_header<A: Allocator>(&mut self, parent: u32, part: Part, branded: &BrandedAlloc<'id, A>) -> Result<u32, Error> using alloc: Alloc<'_> {
         let at = widen(part.span.start);
         match self.found(parent, part) {
-            None => self.add(Kind::Table, Origin::Implicit, parent, part, part.span, 0, alloc),
-            Some((id, Kind::Table, Origin::Inline)) | Some((id, Kind::Array, Origin::Value)) => {
+            None => self.add(Kind::Table, Origin::Implicit, parent, part, part.span, 0, branded),
+            Some((id, Existing::Table(Origin::Inline) | Existing::ArrayValue)) => {
                 Err(self.err(at, What::Closed { first: self.first(id) }))
             }
-            Some((id, Kind::Table, _)) => Ok(id),
-            Some((id, Kind::Array, _)) => Ok(self.doc.nodes.last_children()[widen(id)]),
-            Some((id, _, _)) => Err(self.err(at, What::NotATable { first: self.first(id) })),
+            Some((id, Existing::Table(Origin::Implicit | Origin::Header | Origin::Dotted))) => Ok(id),
+            Some((id, Existing::ArrayOfTables)) => Ok(self.doc.nodes.last_children()[widen(id)]),
+            Some((id, Existing::Table(Origin::Value) | Existing::Scalar)) => Err(self.err(at, What::NotATable { first: self.first(id) })),
         }
     }
 
     /// A key/value's key part that is not its last: a dotted table, made if missing.
-    fn descend_dotted<A: Allocator>(&mut self, parent: u32, part: Part, alloc: &BrandedAlloc<'id, A>) -> Result<u32, Error> {
+    fn descend_dotted<A: Allocator>(&mut self, parent: u32, part: Part, branded: &BrandedAlloc<'id, A>) -> Result<u32, Error> using alloc: Alloc<'_> {
         let at = widen(part.span.start);
         match self.found(parent, part) {
-            None => self.add(Kind::Table, Origin::Dotted, parent, part, part.span, 0, alloc),
-            Some((id, Kind::Table, Origin::Dotted)) => Ok(id),
-            Some((id, Kind::Table, Origin::Inline)) | Some((id, Kind::Array, Origin::Value)) => {
+            None => self.add(Kind::Table, Origin::Dotted, parent, part, part.span, 0, branded),
+            Some((id, Existing::Table(Origin::Dotted))) => Ok(id),
+            Some((id, Existing::Table(Origin::Implicit))) => {
+                self.doc.nodes.origins_mut()[widen(id)] = Origin::Dotted;
+                Ok(id)
+            }
+            Some((id, Existing::Table(Origin::Inline) | Existing::ArrayValue)) => {
                 Err(self.err(at, What::Closed { first: self.first(id) }))
             }
-            Some((id, Kind::Table, _)) => Err(self.err(at, What::Redefined { first: self.first(id) })),
-            Some((id, _, _)) => Err(self.err(at, What::NotATable { first: self.first(id) })),
+            Some((id, Existing::Table(Origin::Header | Origin::Value))) => Err(self.err(at, What::Redefined { first: self.first(id) })),
+            Some((id, Existing::Scalar | Existing::ArrayOfTables)) => Err(self.err(at, What::NotATable { first: self.first(id) })),
         }
     }
 
     /// The table `[a.b]` defines.
-    fn define_table<A: Allocator>(&mut self, parent: u32, part: Part, span: Span, alloc: &BrandedAlloc<'id, A>) -> Result<u32, Error> {
+    fn define_table<A: Allocator>(&mut self, parent: u32, part: Part, span: Span, branded: &BrandedAlloc<'id, A>) -> Result<u32, Error> using alloc: Alloc<'_> {
         let at = widen(part.span.start);
         match self.found(parent, part) {
-            None => self.add(Kind::Table, Origin::Header, parent, part, span, 0, alloc),
-            Some((id, Kind::Table, Origin::Implicit)) => {
+            None => self.add(Kind::Table, Origin::Header, parent, part, span, 0, branded),
+            Some((id, Existing::Table(Origin::Implicit))) => {
                 self.doc.nodes.origins_mut()[widen(id)] = Origin::Header;
                 self.doc.nodes.spans_mut()[widen(id)] = span;
                 Ok(id)
             }
-            Some((id, Kind::Table | Kind::Array, _)) => {
+            Some((id, Existing::Table(Origin::Inline | Origin::Dotted | Origin::Header | Origin::Value)
+                | Existing::ArrayValue | Existing::ArrayOfTables)) => {
                 Err(self.err(at, What::Redefined { first: self.first(id) }))
             }
-            Some((id, _, _)) => Err(self.err(at, What::NotATable { first: self.first(id) })),
+            Some((id, Existing::Scalar)) => Err(self.err(at, What::NotATable { first: self.first(id) })),
         }
     }
 
     /// A new element of the array of tables `[[a.b]]` names.
-    fn array_table<A: Allocator>(&mut self, parent: u32, part: Part, span: Span, alloc: &BrandedAlloc<'id, A>) -> Result<u32, Error> {
+    fn array_table<A: Allocator>(&mut self, parent: u32, part: Part, span: Span, branded: &BrandedAlloc<'id, A>) -> Result<u32, Error> using alloc: Alloc<'_> {
         let array = match self.found(parent, part) {
-            None => self.add(Kind::Array, Origin::Header, parent, part, span, 0, alloc)?,
-            Some((id, Kind::Array, Origin::Header)) => id,
-            Some((id, _, _)) => {
+            None => self.add(Kind::Array, Origin::Header, parent, part, span, 0, branded)?,
+            Some((id, Existing::ArrayOfTables)) => id,
+            Some((id, Existing::Table(Origin::Implicit | Origin::Header | Origin::Dotted | Origin::Inline | Origin::Value)
+                | Existing::ArrayValue | Existing::Scalar)) => {
                 let first = self.first(id);
                 return Err(self.err(widen(part.span.start), What::NotAnArrayOfTables { first }));
             }
         };
         let element = Part { text: Text::EMPTY, span: part.span };
-        self.add(Kind::Table, Origin::Header, array, element, span, 0, alloc)
+        self.add(Kind::Table, Origin::Header, array, element, span, 0, branded)
     }
 
     /// A node under `parent`, last among its children.
-    fn add<A: Allocator>(&mut self, kind: Kind, origin: Origin, parent: u32, key: Part, span: Span, payload: u64, alloc: &BrandedAlloc<'id, A>) -> Result<u32, Error> {
+    fn add<A: Allocator>(&mut self, kind: Kind, origin: Origin, parent: u32, key: Part, span: Span, payload: u64, branded: &BrandedAlloc<'id, A>) -> Result<u32, Error> using alloc: Alloc<'_> {
         let nodes = &mut self.doc.nodes;
         if nodes.len() >= self.limits.most_nodes {
             return Err(Error { at: widen(span.start), what: What::TooManyNodes { most: self.limits.most_nodes } });
@@ -473,7 +527,7 @@ impl<'t, 'id, P: Planted<TomlPlant>> Parser<'t, '_, 'id, P> {
         let id = narrow(nodes.len());
         nodes
             .try_push(
-                alloc,
+                branded,
                 Node {
                     kind,
                     origin,
@@ -494,6 +548,18 @@ impl<'t, 'id, P: Planted<TomlPlant>> Parser<'t, '_, 'id, P> {
             last => nodes.next_siblings_mut()[widen(last)] = id,
         }
         nodes.last_children_mut()[widen(parent)] = id;
+        if nodes.kinds()[widen(parent)] == Kind::Table {
+            self.index.try_push(id)
+                .map_err(|refused| Error { at: widen(span.start), what: What::Memory(refused.why) })?;
+            // A binary carry combines only the trailing runs. Each ID participates
+            // at most once per size, and document sibling order never changes.
+            let end = self.index.len();
+            let start = end & (end - 1);
+            let doc = &*self.doc;
+            self.index.as_mut_slice()[start..].sort_unstable_by(|&a, &b| {
+                Self::order(doc, a).cmp(&Self::order(doc, b))
+            });
+        }
         Ok(id)
     }
 
@@ -526,7 +592,7 @@ impl<'t, 'id, P: Planted<TomlPlant>> Parser<'t, '_, 'id, P> {
                         continue;
                     }
                     Some(b) if b == closer => true,
-                    _ => return Err(self.unexpected(self.at, expected)),
+                    Some(_) | None => return Err(self.unexpected(self.at, expected)),
                 },
             };
             if close {
@@ -604,7 +670,7 @@ impl<'t, 'id, P: Planted<TomlPlant>> Parser<'t, '_, 'id, P> {
             }
             Some(b'0'..=b'9') if self.is_datetime() => (Kind::Datetime, self.datetime()?),
             Some(b'+' | b'-' | b'0'..=b'9' | b'i' | b'n') => self.number()?,
-            _ => return Err(self.unexpected(start, Expected::Value)),
+            Some(_) | None => return Err(self.unexpected(start, Expected::Value)),
         };
         let span = Span { start: narrow(start), end: narrow(self.at) };
         self.add(kind, Origin::Value, parent, key, span, payload, branded).map(Began::Done)
@@ -810,7 +876,7 @@ impl<'t, 'id, P: Planted<TomlPlant>> Parser<'t, '_, 'id, P> {
                     value = value * 10 + u32::from(b - b'0');
                     self.at += 1;
                 }
-                _ => return Err(self.unexpected(self.at, Expected::DatetimePart)),
+                Some(_) | None => return Err(self.unexpected(self.at, Expected::DatetimePart)),
             }
         }
         Ok(value)
@@ -856,7 +922,7 @@ impl<'t, 'id, P: Planted<TomlPlant>> Parser<'t, '_, 'id, P> {
                     self.at += 1;
                     true
                 }
-                _ => false,
+                Some(_) | None => false,
             };
         }
         if want_time {
@@ -902,7 +968,7 @@ impl<'t, 'id, P: Planted<TomlPlant>> Parser<'t, '_, 'id, P> {
                         let total = i16::try_from(hours * 60 + minutes).unwrap_or_else(|_| unreachable!("under a day"));
                         Some(Offset::Minutes(if sign == b'-' { -total } else { total }))
                     }
-                    _ => None,
+                    Some(_) | None => None,
                 };
             }
         }
@@ -946,11 +1012,12 @@ impl<'t, 'id, P: Planted<TomlPlant>> Parser<'t, '_, 'id, P> {
             _ => None,
         };
         let negative = sign == Some(b'-');
-        for (word, value) in [("inf", f64::INFINITY), ("nan", f64::NAN)] {
+        // Pin the quiet NaN payload and sign even on targets with a different default NaN.
+        for (word, bits) in [("inf", f64::INFINITY.to_bits()), ("nan", 0x7ff8_0000_0000_0000)] {
             if self.b[i..].starts_with(word.as_bytes()) {
                 self.at = i + 3;
-                let value = if negative { -value } else { value };
-                return Ok((Kind::Float, value.to_bits()));
+                let sign_bit = if negative { 1u64 << 63 } else { 0 };
+                return Ok((Kind::Float, bits | sign_bit));
             }
         }
         if sign.is_none() && self.b.get(i) == Some(&b'0') {
@@ -958,16 +1025,21 @@ impl<'t, 'id, P: Planted<TomlPlant>> Parser<'t, '_, 'id, P> {
                 Some(b'x') => 16,
                 Some(b'o') => 8,
                 Some(b'b') => 2,
-                _ => 0,
+                Some(_) | None => 0,
             };
             if radix != 0 {
                 let end = self.digits_underscored(i + 2, radix)?;
                 let mut value: u64 = 0;
-                for &b in &self.b[i + 2..end] {
-                    let Some(d) = char::from(b).to_digit(radix) else { continue };
+                for (offset, &b) in self.b[i + 2..end].iter().enumerate() {
+                    if b == b'_' {
+                        continue;
+                    }
+                    let Some(d) = char::from(b).to_digit(radix) else {
+                        return Err(self.unexpected(i + 2 + offset, Expected::Digit));
+                    };
                     value = match value.checked_mul(u64::from(radix)).and_then(|v| v.checked_add(u64::from(d))) {
                         Some(v) if v <= i64::MAX.cast_unsigned() => v,
-                        _ => return Err(self.err(start, What::IntegerOutOfRange)),
+                        Some(_) | None => return Err(self.err(start, What::IntegerOutOfRange)),
                     };
                 }
                 self.at = end;
@@ -1009,7 +1081,7 @@ impl<'t, 'id, P: Planted<TomlPlant>> Parser<'t, '_, 'id, P> {
             return match written.parse::<f64>() {
                 Ok(f) if f.is_finite() => Ok((Kind::Float, f.to_bits())),
                 Ok(_) => Err(self.err(start, What::FloatOutOfRange)),
-                Err(error) => unreachable!("{written:?} is a TOML float, which Rust reads: {error}"),
+                Err(_) => Err(self.err(start, What::FloatOutOfRange)),
             };
         }
         let mut magnitude: u64 = 0;
@@ -1021,7 +1093,10 @@ impl<'t, 'id, P: Planted<TomlPlant>> Parser<'t, '_, 'id, P> {
         }
         let value = match negative {
             true => 0i64.checked_sub_unsigned(magnitude),
-            false => i64::try_from(magnitude).ok(),
+            false => match i64::try_from(magnitude) {
+                Ok(n) => Some(n),
+                Err(_) => return Err(self.err(start, What::IntegerOutOfRange)),
+            },
         };
         match value {
             Some(n) => Ok((Kind::Integer, n.cast_unsigned())),

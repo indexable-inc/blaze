@@ -338,6 +338,14 @@ fn class_item(text: &str, open: usize, first: bool, at: usize) -> Result<Option<
     }
     let (low, after) = one(at)?;
     if bytes.get(after) == Some(&b'-') && !matches!(bytes.get(after + 1), Some(b']') | None) {
+        // The hyphen is literal before a named class `[:name:]`. Scanning only ASCII
+        // letters (never crossing `[` or `-`) keeps total lookahead linear in the pattern.
+        if let Some(rest) = text[after + 1..].strip_prefix("[:") {
+            let name_len = rest.bytes().take_while(|b| b.is_ascii_alphabetic()).count();
+            if name_len > 0 && rest[name_len..].starts_with(":]") {
+                return Ok(Some((Item::One(low), after)));
+            }
+        }
         let (high, end) = one(after + 1)?;
         return Ok(Some((Item::Range(low, high), end)));
     }

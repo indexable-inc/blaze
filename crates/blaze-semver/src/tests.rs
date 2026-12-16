@@ -83,6 +83,7 @@ fn the_specs_order() {
     );
 }
 
+#[cfg(feature = "data")]
 #[test]
 fn versions_and_requirements_are_their_text_as_values() {
     use blaze_data::{Cursor, FromValue, Shape, ToValue, Value};
@@ -156,7 +157,9 @@ fn version_refusals_name_the_offset_and_part() {
 
 /// Each requirement with versions it admits and versions it does not.
 const CARGO_BOOK: &[(&str, &[&str], &[&str])] = &[
-    ("^1.2.3", &["1.2.3", "1.9.9"], &["1.2.2", "2.0.0"]),
+    ("^1.2.3", &["1.2.3", "1.9.9"], &["1.2.2", "1.3.0-alpha", "2.0.0"]),
+    ("^1.2.3, >=1.3.0-alpha", &["1.3.0-beta"], &["1.3.1-alpha"]),
+    ("=1.2.3+build", &["1.2.3", "1.2.3+other"], &["1.2.4+build"]),
     ("1.2.3", &["1.2.3", "1.9.9"], &["1.2.2", "2.0.0"]),
     ("^1.2", &["1.2.0", "1.99.0"], &["1.1.9", "2.0.0"]),
     ("^1", &["1.0.0", "1.99.99"], &["0.9.0", "2.0.0"]),

@@ -235,6 +235,106 @@ fn bomb_limits_and_header_refusals() {
     );
 }
 
+#[test]
+fn huffman_requires_weight_one_symbols() {
+    let mut table = crate::huffman::HuffTable::new_empty();
+    assert_eq!(table.decode_description(&[128, 0x20]), Err(ZstdError::CorruptHuffman));
+}
+
+#[test]
+fn dictionary_offsets_expire_after_the_frame_window() {
+    let h = heap();
+    let alloc = h.alloc();
+    let dict = [b'd'; 2048];
+    // A 1024-byte RLE block fills the window. The last block uses RLE sequence
+    // codes for a three-byte match at offset (1 << 11) + 3 - 3 = 2048.
+    let exact = [
+        0x28, 0xb5, 0x2f, 0xfd, 0, 0, 0x02, 0x20, 0, b'x',
+        0x45, 0, 0, 0, 1, 0x54, 0, 11, 0, 3, 8,
+    ];
+    let out = decompress_with_dict_in(&exact, &dict, ZstdLimits::SHIPPED, alloc)
+        .expect("dictionary at window boundary");
+    assert_eq!(out.as_slice().get(1024..), Some(&b"ddd"[..]));
+
+    // One literal before the match puts its start beyond the window.
+    let beyond = [
+        0x28, 0xb5, 0x2f, 0xfd, 0, 0, 0x02, 0x20, 0, b'x',
+        0x4d, 0, 0, 8, b'y', 1, 0x54, 1, 11, 0, 3, 8,
+    ];
+    assert!(matches!(
+        decompress_with_dict_in(&beyond, &dict, ZstdLimits::SHIPPED, alloc),
+        Err(ZstdError::BadOffset { offset: 2048, .. })
+    ));
+}
+
+#[test]
+fn block_sizes_respect_the_frame_window() {
+    let h = heap();
+    let alloc = h.alloc();
+    // No content size, 1024-byte window, final block of size 1025.
+    for header in [0x09u8, 0x0b, 0x0d] {
+        let frame = [0x28, 0xb5, 0x2f, 0xfd, 0, 0, header, 0x20, 0];
+        assert_eq!(
+            decompress_in(&frame, ZstdLimits::SHIPPED, alloc),
+            Err(ZstdError::BlockTooLarge { size: 1025 })
+        );
+    }
+
+    // Four compressed bytes: RLE literals and zero sequences.
+    for (sizes, expected) in [(0x05u8, 1024usize), (0x15, 1025)] {
+        let frame = [0x28, 0xb5, 0x2f, 0xfd, 0, 0, 0x25, 0, 0, sizes, 0x40, b'x', 0];
+        let result = decompress_in(&frame, ZstdLimits::SHIPPED, alloc);
+        if expected == 1024 {
+            assert_eq!(result.expect("exact window").as_slice(), &[b'x'; 1024]);
+        } else {
+            assert!(result.is_err());
+        }
+    }
+}
+
+#[test]
+fn frame_header_alone_does_not_reserve_output() {
+    let h = heap();
+    let alloc = h.alloc();
+    let mut decoder = ZstdDecoder::new_in(alloc);
+    let mut out = OwnVec::new_in(alloc);
+    let before = out.capacity();
+    // Single segment, 8 MiB content size, missing the first block header.
+    let frame = [0x28, 0xb5, 0x2f, 0xfd, 0xa0, 0, 0, 0x80, 0];
+    assert_eq!(
+        decoder.decompress_into(&frame, ZstdLimits::SHIPPED, &mut out),
+        Err(ZstdError::Truncated)
+    );
+    assert_eq!(out.capacity(), before);
+}
+
+#[test]
+fn declared_size_limits_writes_even_with_a_larger_window() {
+    let h = heap();
+    let alloc = h.alloc();
+    let mut decoder = ZstdDecoder::new_in(alloc);
+    let mut out = OwnVec::new_in(alloc);
+    out.extend_from_slice(b"prefix");
+    // Window 1024, content size 256, RLE block of 257 bytes.
+    let frame = [0x28, 0xb5, 0x2f, 0xfd, 0x40, 0, 0, 0, 0x0b, 8, 0, b'x'];
+    assert!(decoder.decompress_into(&frame, ZstdLimits::SHIPPED, &mut out).is_err());
+    assert_eq!(out.as_slice(), b"prefix");
+}
+
+#[test]
+fn sequence_budget_includes_literals_and_minimum_match() {
+    let h = heap();
+    let alloc = h.alloc();
+    // One literal, one sequence with RLE codes LL=1, OF=0 (repeat 1), ML=0 (length 3).
+    let frame = [
+        0x28, 0xb5, 0x2f, 0xfd, 0, 0, 0x45, 0, 0, 8, b'x', 1, 0x54, 1, 0, 0, 1,
+    ];
+    let tight = ZstdLimits { most_output_bytes: 3, ..ZstdLimits::SHIPPED };
+    assert_eq!(decompress_in(&frame, tight, alloc), Err(ZstdError::OutputTooLarge { limit: 3 }));
+    let exact = ZstdLimits { most_output_bytes: 4, ..tight };
+    assert_eq!(decompress_in(&frame, exact, alloc).expect("exact budget").as_slice(), b"xxxx");
+}
+
 fn draw_payload<A: Allocator + Copy>(
     tape: &Tape,
     min_len: usize,
@@ -323,13 +423,11 @@ fn property_zstd_round_trip_and_hostile_bytes_never_panic() {
             Broke::Oracle(format_in!(alloc, "compress_in failed: {e}").as_str().into())
         })?;
         let expected_fcs = u64::try_from(data.len()).unwrap_or(0);
-        match frame_content_size(compressed.as_slice()) {
-            Ok(Some(fcs)) if fcs == expected_fcs => {}
-            other => {
-                return Err(Broke::Oracle(
-                    format_in!(alloc, "frame_content_size mismatch: {other:?}").as_str().into(),
-                ));
-            }
+        let actual = frame_content_size(compressed.as_slice());
+        if actual != Ok(Some(expected_fcs)) {
+            return Err(Broke::Oracle(
+                format_in!(alloc, "frame_content_size mismatch: {actual:?}").as_str().into(),
+            ));
         }
         let decoded =
             decompress_in(compressed.as_slice(), ZstdLimits::SHIPPED, alloc).map_err(|e| {

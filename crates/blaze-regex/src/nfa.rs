@@ -143,9 +143,9 @@ impl<A: Allocator> Nfa<A> {
                         break;
                     }
                     Inst::Char { ch: expected, case_insensitive, next } => {
-                        if let Some(actual) = next_char_info
-                            && char_matches(expected, actual, case_insensitive)
-                        {
+                        if next_char_info.is_some_and(|actual| {
+                            char_matches(expected, actual, case_insensitive)
+                        }) {
                             copy_thread_slots(
                                 vm.work_slots.as_mut_slice(),
                                 vm.curr.slots.as_slice(),
@@ -165,9 +165,7 @@ impl<A: Allocator> Nfa<A> {
                         }
                     }
                     Inst::AnyChar { dot_all, next } => {
-                        if let Some(actual) = next_char_info
-                            && (dot_all || actual != '\n')
-                        {
+                        if next_char_info.is_some_and(|actual| dot_all || actual != '\n') {
                             copy_thread_slots(
                                 vm.work_slots.as_mut_slice(),
                                 vm.curr.slots.as_slice(),
@@ -187,9 +185,9 @@ impl<A: Allocator> Nfa<A> {
                         }
                     }
                     Inst::Class { range_start, range_len, negated, next } => {
-                        if let Some(actual) = next_char_info
-                            && self.class_matches(range_start, range_len, negated, actual)
-                        {
+                        if next_char_info.is_some_and(|actual| {
+                            self.class_matches(range_start, range_len, negated, actual)
+                        }) {
                             copy_thread_slots(
                                 vm.work_slots.as_mut_slice(),
                                 vm.curr.slots.as_slice(),
@@ -298,9 +296,9 @@ impl<A: Allocator> Nfa<A> {
                         }
                     }
                     Inst::Char { ch: expected, case_insensitive, next } => {
-                        if let Some(actual) = next_char_info
-                            && char_matches(expected, actual, case_insensitive)
-                        {
+                        if next_char_info.is_some_and(|actual| {
+                            char_matches(expected, actual, case_insensitive)
+                        }) {
                             copy_thread_slots(
                                 vm.work_slots.as_mut_slice(),
                                 vm.curr.slots.as_slice(),
@@ -320,9 +318,7 @@ impl<A: Allocator> Nfa<A> {
                         }
                     }
                     Inst::AnyChar { dot_all, next } => {
-                        if let Some(actual) = next_char_info
-                            && (dot_all || actual != '\n')
-                        {
+                        if next_char_info.is_some_and(|actual| dot_all || actual != '\n') {
                             copy_thread_slots(
                                 vm.work_slots.as_mut_slice(),
                                 vm.curr.slots.as_slice(),
@@ -342,9 +338,9 @@ impl<A: Allocator> Nfa<A> {
                         }
                     }
                     Inst::Class { range_start, range_len, negated, next } => {
-                        if let Some(actual) = next_char_info
-                            && self.class_matches(range_start, range_len, negated, actual)
-                        {
+                        if next_char_info.is_some_and(|actual| {
+                            self.class_matches(range_start, range_len, negated, actual)
+                        }) {
                             copy_thread_slots(
                                 vm.work_slots.as_mut_slice(),
                                 vm.curr.slots.as_slice(),
@@ -382,7 +378,7 @@ impl<A: Allocator> Nfa<A> {
 
     #[inline]
     fn state(&self, id: StateId) -> Option<Inst> {
-        let idx = usize::try_from(id.0).ok()?;
+        let Ok(idx) = usize::try_from(id.0) else { return None };
         self.states.get(idx).copied()
     }
 
@@ -443,9 +439,7 @@ impl<A: Allocator> Nfa<A> {
         while let Some(frame) = eps_stack.pop() {
             match frame {
                 EpsFrame::RestoreSlot { slot, prev } => {
-                    if let Ok(idx) = usize::try_from(slot)
-                        && let Some(cell) = work_slots.get_mut(idx)
-                    {
+                    if let Some(cell) = work_slots.get_mut(slot) {
                         *cell = prev;
                     }
                 }
@@ -476,16 +470,13 @@ impl<A: Allocator> Nfa<A> {
                                 .map_err(|r| RegexError::alloc(r.why))?;
                         }
                         Inst::Save { slot, next } => {
-                            if let Ok(slot_idx) = usize::try_from(slot)
-                                && slot_idx < work_slots.len()
-                            {
-                                let prev = work_slots.get(slot_idx).copied().flatten();
-                                if let Some(cell) = work_slots.get_mut(slot_idx) {
-                                    *cell = Some(at_pos);
+                            if let Ok(slot) = usize::try_from(slot) {
+                                if let Some(cell) = work_slots.get_mut(slot) {
+                                    let prev = cell.replace(at_pos);
+                                    eps_stack
+                                        .try_push(EpsFrame::RestoreSlot { slot, prev })
+                                        .map_err(|r| RegexError::alloc(r.why))?;
                                 }
-                                eps_stack
-                                    .try_push(EpsFrame::RestoreSlot { slot, prev })
-                                    .map_err(|r| RegexError::alloc(r.why))?;
                             }
                             eps_stack
                                 .try_push(EpsFrame::Explore(next))
@@ -522,7 +513,7 @@ impl<A: Allocator> Nfa<A> {
 #[derive(Clone, Copy)]
 enum EpsFrame {
     Explore(StateId),
-    RestoreSlot { slot: u32, prev: Option<usize> },
+    RestoreSlot { slot: usize, prev: Option<usize> },
 }
 
 struct ThreadList<S: Allocator> {
@@ -623,7 +614,7 @@ impl<S: Allocator> PikeVmScratch<S> {
                     .flatten(),
             ) {
                 (Some(start), Some(end)) => Some(Match { start, end }),
-                _ => None,
+                (None, None | Some(_)) | (Some(_), None) => None,
             };
             groups.try_push(entry).map_err(|r| RegexError::alloc(r.why))?;
         }
@@ -971,11 +962,13 @@ pub(crate) fn compile_ast<A: Allocator + Copy>(
                 let inner_entry = results.pop().unwrap_or(match_state);
                 let (primary, secondary) =
                     if greedy { (inner_entry, exit) } else { (exit, inner_entry) };
-                if let Ok(idx) = usize::try_from(split.0)
-                    && let Some(slot) = states.get_mut(idx)
-                {
-                    *slot = Inst::Split { primary, secondary };
-                }
+                let invalid_split = RegexError::new(
+                    0,
+                    RegexErrorKind::TooManyStates { limit: limits.most_states },
+                );
+                let idx = usize::try_from(split.0).map_err(|_| invalid_split)?;
+                let slot = states.get_mut(idx).ok_or(invalid_split)?;
+                *slot = Inst::Split { primary, secondary };
                 let loop_entry = if return_split { split } else { inner_entry };
                 if remaining_min > 0 {
                     frames
@@ -1017,7 +1010,7 @@ fn push_state<A: Allocator>(
 
 #[inline]
 fn node_at(nodes: &[Node], id: NodeId) -> Option<Node> {
-    let idx = usize::try_from(id.0).ok()?;
+    let Ok(idx) = usize::try_from(id.0) else { return None };
     nodes.get(idx).copied()
 }
 

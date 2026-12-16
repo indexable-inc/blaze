@@ -62,18 +62,15 @@ impl Table {
         oversubscribed: false,
     };
 
-    /// The table of `lens`, one length per symbol of the alphabet, each 1 to [`MAX_LEN`] (the
-    /// reader checked each as it was read; one outside is counted as no code). At most
-    /// [`MAX_ALPHA`] lengths are read.
+    /// The reader validates the alphabet and lengths. Invalidate the whole table on a
+    /// bad rebuild so no prefix can still decode to an old or renumbered symbol.
     pub(crate) fn build(&mut self, lens: &[u8]) {
-        let lens = lens.get(..MAX_ALPHA).unwrap_or(lens);
-        self.count = [0; 21];
+        *self = Self::EMPTY;
+        if lens.len() > MAX_ALPHA || lens.iter().any(|len| !(1..=MAX_LEN).contains(len)) {
+            return;
+        }
         for &len in lens {
-            if (1..=MAX_LEN).contains(&len)
-                && let Some(count) = self.count.get_mut(usize::from(len))
-            {
-                *count += 1;
-            }
+            self.count[usize::from(len)] += 1;
         }
         // The Kraft sum in units of 2^-20: at most 258 << 19, far below u32's range.
         let mut kraft = 0u32;
@@ -81,7 +78,6 @@ impl Table {
             kraft += u32::from(count) << (u32::from(MAX_LEN) - len);
         }
         self.oversubscribed = kraft > 1 << MAX_LEN;
-        self.fast = [0; FAST_SIZE];
         if self.oversubscribed {
             // Never decoded from: a selector that picks it is refused.
             return;
@@ -90,42 +86,28 @@ impl Table {
         // shifted one bit longer. Not over-subscribed, so every code of length `L` fits `L` bits.
         let (mut code, mut at) = (0u32, 0u16);
         for len in 1..=usize::from(MAX_LEN) {
-            let count = self.count.get(len).copied().unwrap_or(0);
-            if let (Some(first), Some(offset)) = (self.first.get_mut(len), self.offset.get_mut(len)) {
-                *first = code;
-                *offset = at;
-            }
+            let count = self.count[len];
+            self.first[len] = code;
+            self.offset[len] = at;
             at += count;
             code = (code + u32::from(count)) << 1;
         }
         let mut next = self.offset;
         for (symbol, &len) in (0u16..).zip(lens.iter()) {
-            if !(1..=MAX_LEN).contains(&len) {
-                continue;
-            }
-            if let Some(slot) = next.get_mut(usize::from(len)) {
-                if let Some(sorted) = self.sorted.get_mut(usize::from(*slot)) {
-                    *sorted = symbol;
-                }
-                *slot += 1;
-            }
+            // Each length owns exactly count[len] slots, at most MAX_ALPHA in all.
+            let slot = &mut next[usize::from(len)];
+            self.sorted[usize::from(*slot)] = symbol;
+            *slot += 1;
         }
         for len in 1..=FAST_BITS {
-            let at = usize::try_from(len).unwrap_or(0);
-            let (first, count, offset) = (
-                self.first.get(at).copied().unwrap_or(0),
-                self.count.get(at).copied().unwrap_or(0),
-                self.offset.get(at).copied().unwrap_or(0),
-            );
+            let at = len as usize;
             let span = 1usize << (FAST_BITS - len);
-            for k in 0..count {
-                let symbol = self.sorted.get(usize::from(offset + k)).copied().unwrap_or(0);
-                // A length of at most 10 above a symbol below 512: fits 16 bits.
-                let entry = symbol | (u16::try_from(len).unwrap_or(0) << LEN_SHIFT);
-                let start = usize::try_from((first + u32::from(k)) << (FAST_BITS - len)).unwrap_or(FAST_SIZE);
-                if let Some(slots) = self.fast.get_mut(start..start.saturating_add(span)) {
-                    slots.fill(entry);
-                }
+            for k in 0..self.count[at] {
+                let symbol = self.sorted[usize::from(self.offset[at] + k)];
+                let entry = symbol | ((len as u16) << LEN_SHIFT);
+                // Kraft ensures the code is below 2^len, so its span fits FAST_SIZE.
+                let start = (self.first[at] + u32::from(k)) as usize * span;
+                self.fast[start..start + span].fill(entry);
             }
         }
     }
@@ -134,19 +116,22 @@ impl Table {
     /// `None` for bits that are no code.
     #[inline]
     pub(crate) fn decode(&self, next: u32) -> Option<(u16, u32)> {
-        let prefix = usize::try_from(next >> (u32::from(MAX_LEN) - FAST_BITS)).unwrap_or(FAST_SIZE);
-        let entry = self.fast.get(prefix).copied().unwrap_or(0);
+        if self.oversubscribed || next >= 1 << MAX_LEN {
+            return None;
+        }
+        let prefix = (next >> (u32::from(MAX_LEN) - FAST_BITS)) as usize;
+        let entry = self.fast[prefix];
         if entry != 0 {
             return Some((entry & SYMBOL_MASK, u32::from(entry >> LEN_SHIFT)));
         }
         for len in FAST_BITS + 1..=u32::from(MAX_LEN) {
-            let at = usize::try_from(len).unwrap_or(0);
+            let at = len as usize;
             let code = next >> (u32::from(MAX_LEN) - len);
-            let first = self.first.get(at).copied().unwrap_or(0);
-            let count = u32::from(self.count.get(at).copied().unwrap_or(0));
+            let first = self.first[at];
+            let count = u32::from(self.count[at]);
             if code >= first && code - first < count {
-                let offset = u32::from(self.offset.get(at).copied().unwrap_or(0));
-                let index = usize::try_from(offset + code - first).unwrap_or(MAX_ALPHA);
+                let offset = u32::from(self.offset[at]);
+                let index = (offset + (code - first)) as usize;
                 return self.sorted.get(index).map(|&symbol| (symbol, len));
             }
         }

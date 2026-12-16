@@ -33,56 +33,27 @@ impl<A: Allocator + Copy> ZstdDict<A> {
     /// If `dict_bytes` exceeds [`MAX_DICT_BYTES`], only its trailing [`MAX_DICT_BYTES`] are kept
     /// (the closest prefix to the start of compressed frames).
     pub fn try_new_in(dict_bytes: &[u8], alloc: A) -> Result<Self, ZstdError> {
-        let slice = if dict_bytes.len() > MAX_DICT_BYTES {
-            dict_bytes
-                .get(dict_bytes.len() - MAX_DICT_BYTES..)
-                .unwrap_or(&[])
-        } else {
-            dict_bytes
-        };
-
+        let slice = dict_bytes
+            .get(dict_bytes.len().saturating_sub(MAX_DICT_BYTES)..)
+            .ok_or(ZstdError::CorruptSequences)?;
         let mut bytes = Vec::try_with_capacity_in(slice.len(), alloc)?;
         bytes.try_extend_from_slice(slice)?;
 
-        let mut fast_table = Vec::try_with_capacity_in(LZ77_FAST_HASH_SIZE, alloc)?;
-        let z32 = [0u32; 256];
-        let mut rem = LZ77_FAST_HASH_SIZE;
-        while rem >= z32.len() {
-            fast_table.try_extend_from_slice(&z32)?;
-            rem -= z32.len();
-        }
-        if rem > 0
-            && let Some(tail) = z32.get(..rem)
-        {
-            fast_table.try_extend_from_slice(tail)?;
-        }
-        if let Some(arr) = fast_table
+        let mut fast_table = Vec::new_in(alloc);
+        crate::encode::ensure_zeroed(&mut fast_table, LZ77_FAST_HASH_SIZE, 0u32)?;
+        let fast: &mut [u32; LZ77_FAST_HASH_SIZE] = fast_table
             .as_mut_slice()
-            .get_mut(..LZ77_FAST_HASH_SIZE)
-            .and_then(|s| <&mut [u32; LZ77_FAST_HASH_SIZE]>::try_from(s).ok())
-        {
-            lz77_preload_fast(slice, arr);
-        }
+            .try_into()
+            .map_err(|_| ZstdError::CorruptSequences)?;
+        lz77_preload_fast(slice, fast);
 
-        let mut default_table = Vec::try_with_capacity_in(LZ77_DEF_BUCKETS, alloc)?;
-        let z64 = [0u64; 128];
-        let mut rem = LZ77_DEF_BUCKETS;
-        while rem >= z64.len() {
-            default_table.try_extend_from_slice(&z64)?;
-            rem -= z64.len();
-        }
-        if rem > 0
-            && let Some(tail) = z64.get(..rem)
-        {
-            default_table.try_extend_from_slice(tail)?;
-        }
-        if let Some(arr) = default_table
+        let mut default_table = Vec::new_in(alloc);
+        crate::encode::ensure_zeroed(&mut default_table, LZ77_DEF_BUCKETS, 0u64)?;
+        let default: &mut [u64; LZ77_DEF_BUCKETS] = default_table
             .as_mut_slice()
-            .get_mut(..LZ77_DEF_BUCKETS)
-            .and_then(|s| <&mut [u64; LZ77_DEF_BUCKETS]>::try_from(s).ok())
-        {
-            lz77_preload_default(slice, arr);
-        }
+            .try_into()
+            .map_err(|_| ZstdError::CorruptSequences)?;
+        lz77_preload_default(slice, default);
 
         let hash = xxh64(slice, 0);
         Ok(Self { bytes, hash, fast_table, default_table })

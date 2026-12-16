@@ -133,17 +133,15 @@ fn index(x: u64, n: usize) -> usize {
 /// `data` as one bzip2 stream with `opts`, in `alloc`.
 pub fn encode_in<A: Allocator + Clone>(data: &[u8], opts: EncodeOpts, alloc: A) -> Result<Vec<u8, A>, AllocFailure> {
     let mut bits = Bits { out: Vec::new_in(alloc.clone()), acc: 0, n: 0 };
-    let (magic, level_byte) = match opts.fault {
-        Fault::Magic => (*b"BZx", b'0' + opts.level),
-        Fault::Level(byte) => (*b"BZh", byte),
-        _ => (*b"BZh", b'0' + opts.level),
-    };
+    let level = opts.level.clamp(1, 9);
+    let magic = if opts.fault == Fault::Magic { *b"BZx" } else { *b"BZh" };
+    let level_byte = if let Fault::Level(byte) = opts.fault { byte } else { b'0' + level };
     for byte in magic {
         bits.put(u64::from(byte), 8)?;
     }
     bits.put(u64::from(level_byte), 8)?;
-    let cap = usize::try_from(u32::from(opts.level.clamp(1, 9)) * LEVEL_BYTES - 19).unwrap_or(usize::MAX);
-    let mut block = Vec::try_with_capacity_in(cap, alloc.clone())?;
+    let cap = usize::try_from(u32::from(level) * LEVEL_BYTES - 19).unwrap_or(usize::MAX);
+    let mut block = Vec::try_with_capacity_in(cap.min(data.len()), alloc.clone())?;
     let mut stream_crc = 0u32;
     let mut first = true;
     let mut at = 0usize;
@@ -156,7 +154,8 @@ pub fn encode_in<A: Allocator + Clone>(data: &[u8], opts: EncodeOpts, alloc: A) 
         while run < 259 && data.get(at + run) == Some(&byte) {
             run += 1;
         }
-        let (four, one) = ([byte, byte, byte, byte, 0], [byte]);
+        // A run of 4..=259 takes a count byte of 0..=255.
+        let (four, one) = ([byte, byte, byte, byte, run.saturating_sub(4) as u8], [byte]);
         let chunk: &[u8] = if run >= 4 { &four } else { &one };
         let taken = if run >= 4 { run } else { 1 };
         if block.len() + chunk.len() > cap {
@@ -168,12 +167,6 @@ pub fn encode_in<A: Allocator + Clone>(data: &[u8], opts: EncodeOpts, alloc: A) 
             crc = Crc32Msb::new();
         }
         block.try_extend_from_slice(chunk)?;
-        if run >= 4
-            && let Some(count) = block.last_mut()
-        {
-            // The count of copies past the four: `run` is at most 259.
-            *count = u8::try_from(run - 4).unwrap_or(255);
-        }
         last_was_run = run >= 4;
         for _ in 0..taken {
             crc.byte(byte);
@@ -334,10 +327,11 @@ fn write_block<A: Allocator + Clone>(
     alloc: A,
 ) -> Result<(), AllocFailure> {
     let fault = if first { opts.fault } else { Fault::None };
-    let block = match fault {
+    let block = if fault == Fault::RunWithoutCount && ends_in_run {
         // Drop the count of the last run.
-        Fault::RunWithoutCount if ends_in_run => block.get(..block.len() - 1).unwrap_or(block),
-        _ => block,
+        &block[..block.len() - 1]
+    } else {
+        block
     };
     let (last, orig) = bwt(block, alloc.clone())?;
 
@@ -402,6 +396,8 @@ fn write_block<A: Allocator + Clone>(
         let mut table = u8::try_from(index(draw, tables)).unwrap_or(0);
         if g == 0 && matches!(fault, Fault::Oversubscribed | Fault::BadCode) {
             table = 0;
+        } else if g == 0 && fault == Fault::IncompleteTable {
+            table = (tables - 1) as u8;
         }
         selectors.try_extend_from_slice(&[table])?;
     }
@@ -418,8 +414,10 @@ fn write_block<A: Allocator + Clone>(
     for t in 0..tables {
         lengths(&freq[t][..alpha], &mut lens[t][..alpha]);
         let incomplete = (fault == Fault::BadCode && t == 0) || (fault == Fault::IncompleteTable && t == tables - 1);
-        if incomplete && let Some(l) = lens[t][..alpha].iter_mut().find(|l| **l < MAX_LEN) {
-            *l += 1;
+        if incomplete {
+            if let Some(l) = lens[t][..alpha].iter_mut().find(|l| **l < MAX_LEN) {
+                *l += 1;
+            }
         }
         if fault == Fault::Oversubscribed && t == 0 {
             lens[t][..alpha].fill(1);
@@ -458,19 +456,19 @@ fn write_block<A: Allocator + Clone>(
         }
         bits.put(word, 16)?;
     }
-    let sent_tables = match fault {
-        Fault::Tables(n) => n,
-        _ => u8::try_from(tables).unwrap_or(6),
-    };
-    bits.put(u64::from(sent_tables), 3)?;
-    if matches!(fault, Fault::Tables(_)) {
+    if let Fault::Tables(n) = fault {
+        bits.put(u64::from(n), 3)?;
         return Ok(());
     }
-    let sent_selectors = match fault {
-        Fault::NoSelectors => 0,
-        Fault::SelectorsShort => groups - 1,
-        Fault::ExtraSelectors(more) => (groups + usize::from(more)).min(32_767),
-        _ => groups,
+    bits.put(tables as u64, 3)?;
+    let sent_selectors = if fault == Fault::NoSelectors {
+        0
+    } else if fault == Fault::SelectorsShort {
+        groups - 1
+    } else if let Fault::ExtraSelectors(more) = fault {
+        groups.saturating_add(usize::from(more)).min(32_767)
+    } else {
+        groups
     };
     bits.put(u64::try_from(sent_selectors).unwrap_or(0), 15)?;
     if sent_selectors == 0 {
@@ -491,10 +489,12 @@ fn write_block<A: Allocator + Clone>(
         }
     }
     for t in 0..tables {
-        let start = match fault {
-            Fault::StartLength(v) if t == 0 => v,
-            _ => lens[t][0],
-        };
+        let mut start = lens[t][0];
+        if t == 0 {
+            if let Fault::StartLength(v) = fault {
+                start = v;
+            }
+        }
         bits.put(u64::from(start), 5)?;
         if start != lens[t][0] {
             return Ok(());

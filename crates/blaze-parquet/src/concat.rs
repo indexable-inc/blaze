@@ -91,8 +91,10 @@ fn recode<A: Allocator + Copy>(
             });
         }
         let len = header.compressed_page_size.narrow::<usize>().map_err(|_| corrupt("a page of negative size"))?;
-        let stored = raw.get(at + header_len..at + header_len + len).ok_or_else(|| corrupt("a page past its chunk"))?;
-        at += header_len + len;
+        let start = at.checked_add(header_len).ok_or_else(|| corrupt("page header offset overflow"))?;
+        let end = start.checked_add(len).ok_or_else(|| corrupt("page body offset overflow"))?;
+        let stored = raw.get(start..end).ok_or_else(|| corrupt("a page past its chunk"))?;
+        at = end;
         let size = header.uncompressed_page_size.narrow::<usize>().map_err(|_| corrupt("a page of negative size"))?;
         plain.clear();
         let body: &[u8] = if compress::decompress(name, codec, stored, size, plain)? { plain } else { stored };
@@ -101,7 +103,10 @@ fn recode<A: Allocator + Copy>(
         header.compressed_page_size =
             body.len().narrow::<i32>().map_err(|_| ParquetError::TooLarge { column: crate::column_name(name), what: "a page past 2 GiB" })?;
         if header.ty == meta::page::DICTIONARY_PAGE {
-            dictionary.get_or_insert(out.len());
+            if dictionary.is_some() || data.is_some() {
+                return Err(corrupt("a duplicate or misplaced dictionary page"));
+            }
+            dictionary = Some(out.len());
         } else {
             data.get_or_insert(out.len());
         }
@@ -128,7 +133,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Copy> Concat<B, A> {
         if inputs.is_empty() {
             return Err(Failed { input: None, doing: "starting a merge of no input", error: ParquetError::SchemaDiffers });
         }
-        let mut out = Vec::with_capacity_in(piece.saturating_add(1 << 20), alloc);
+        let mut out = Vec::with_capacity_in(piece.clamp(4, 1 << 20), alloc);
         out.extend_from_slice(&MAGIC);
         Ok(Concat {
             inputs,
@@ -156,27 +161,35 @@ impl<B: AsRef<[u8]>, A: Allocator + Copy> Concat<B, A> {
         while self.at.0 < self.inputs.len() {
             let (input_at, group_at) = self.at;
             let failed = |doing, error| Failed { input: Some(input_at), doing, error };
+            let too_large = |what| failed("merging", ParquetError::TooLarge { column: crate::column_name(""), what });
+            let handed = self.handed;
+            let offset = |at: usize| {
+                let absolute = handed.checked_add(at).ok_or_else(|| too_large("output offset overflow"))?;
+                i64::try_from(absolute).map_err(|_| too_large("output past i64::MAX"))
+            };
             let input = &self.inputs[input_at];
             if group_at == 0 {
                 if input.meta.schema.as_slice() != self.inputs[0].meta.schema.as_slice() {
                     return Err(failed("checking the schema of the input", ParquetError::SchemaDiffers));
                 }
-                self.rows += input.meta.num_rows;
+                self.rows = self.rows.checked_add(input.meta.num_rows).ok_or_else(|| too_large("row count overflow"))?;
             }
             if group_at == input.meta.row_groups.len() {
                 self.at = (input_at + 1, 0);
                 continue;
             }
             let group = &input.meta.row_groups[group_at];
-            let bytes = &input.bytes.as_ref()[..input.data_end];
-            let mut columns = Vec::with_capacity_in(group.columns.len(), self.alloc);
-            let group_start = self.handed + self.out.len();
+            let bytes = input.bytes.as_ref().get(..input.data_end).ok_or_else(|| {
+                failed("reading an input", ParquetError::Corrupt { column: crate::column_name(""), what: "input shortened after open" })
+            })?;
+            let mut columns = Vec::with_capacity_in(group.columns.len().min(1024), self.alloc);
+            let group_start = offset(self.out.len())?;
             let mut compressed = 0i64;
             for chunk in group.columns.iter() {
                 let corrupt = |what| {
                     failed("copying a column chunk of the input", ParquetError::Corrupt { column: crate::column_name(""), what })
                 };
-                let Some(column) = &chunk.meta else {
+                let Some(column) = chunk.local_meta() else {
                     return Err(corrupt("a column chunk in another file"));
                 };
                 let start = column.start().narrow::<usize>().map_err(|_| corrupt("a chunk at a negative offset"))?;
@@ -186,14 +199,21 @@ impl<B: AsRef<[u8]>, A: Allocator + Copy> Concat<B, A> {
                     .and_then(|end| bytes.get(start..end))
                     .filter(|_| start >= MAGIC.len())
                     .ok_or_else(|| corrupt("a chunk past the input's data"))?;
-                let new_start = self.handed + self.out.len();
+                let new_start = offset(self.out.len())?;
                 let mut column = column.clone_in(self.alloc);
+                let base = column.start();
+                let chunk_size = column.total_compressed_size;
+                let relocate = |at: i64| {
+                    let relative = at.checked_sub(base)
+                        .filter(|it| *it >= 0 && *it < chunk_size)
+                        .ok_or_else(|| corrupt("a page offset outside its column chunk"))?;
+                    new_start.checked_add(relative).ok_or_else(|| too_large("page offset overflow"))
+                };
+                column.data_page_offset = relocate(column.data_page_offset)?;
+                column.dictionary_page_offset = column.dictionary_page_offset.map(relocate).transpose()?;
+                column.index_page_offset = column.index_page_offset.map(relocate).transpose()?;
                 if column.codec == self.compression.codec() {
                     self.out.extend_from_slice(raw);
-                    let shift = new_start.widen_to::<u64>().cast_signed() - column.start();
-                    column.data_page_offset += shift;
-                    column.dictionary_page_offset = column.dictionary_page_offset.map(|it| it + shift);
-                    column.index_page_offset = column.index_page_offset.map(|it| it + shift);
                 } else {
                     let name = column.path.last().map_or("", |it| it.as_str());
                     let (data, dictionary) = recode(
@@ -205,43 +225,45 @@ impl<B: AsRef<[u8]>, A: Allocator + Copy> Concat<B, A> {
                         (&mut self.plain, &mut self.packed),
                     )
                     .map_err(|error| failed("compressing a column chunk of the input", error))?;
-                    let offset = |at: usize| (self.handed + at).widen_to::<u64>().cast_signed();
-                    column.data_page_offset = offset(data);
-                    column.dictionary_page_offset = dictionary.map(offset);
+                    column.data_page_offset = offset(data)?;
+                    column.dictionary_page_offset = dictionary.map(offset).transpose()?;
                     column.index_page_offset = None;
                     column.codec = self.compression.codec();
-                    column.total_compressed_size = (self.handed + self.out.len() - new_start).widen_to::<u64>().cast_signed();
+                    column.total_compressed_size = offset(self.out.len())? - new_start;
                 }
-                compressed += column.total_compressed_size;
+                compressed = compressed.checked_add(column.total_compressed_size).ok_or_else(|| too_large("group size overflow"))?;
                 columns.push(ColumnChunk {
                     file_path: None,
-                    file_offset: new_start.widen_to::<u64>().cast_signed(),
+                    file_offset: new_start,
                     meta: Some(column),
                 });
             }
-            let ordinal = i16::try_from(self.groups.len()).ok();
+            // The optional ordinal is omitted for groups beyond the signed i16 range.
+            let ordinal = (self.groups.len() <= 32767).then(|| self.groups.len().truncate_to::<i16>());
             self.groups.push(RowGroup {
                 columns,
                 total_byte_size: group.total_byte_size,
                 num_rows: group.num_rows,
-                file_offset: Some(group_start.widen_to::<u64>().cast_signed()),
+                file_offset: Some(group_start),
                 total_compressed_size: group.total_compressed_size.map(|_| compressed),
                 ordinal,
             });
             self.at = (input_at, group_at + 1);
             if self.out.len() >= self.piece {
-                return Ok(Some(self.hand_out()));
+                return self.hand_out().map(Some);
             }
         }
         self.footer()?;
         self.done = true;
-        Ok(Some(self.hand_out()))
+        self.hand_out().map(Some)
     }
 
-    fn hand_out(&mut self) -> Vec<u8, A> {
-        let piece = core::mem::replace(&mut self.out, Vec::with_capacity_in(self.piece.saturating_add(1 << 20), self.alloc));
-        self.handed += piece.len();
-        piece
+    fn hand_out(&mut self) -> Result<Vec<u8, A>, Failed> {
+        self.handed = self.handed.checked_add(self.out.len()).ok_or_else(|| Failed {
+            input: None, doing: "ending an output piece",
+            error: ParquetError::TooLarge { column: crate::column_name(""), what: "output offset overflow" },
+        })?;
+        Ok(core::mem::replace(&mut self.out, Vec::new_in(self.alloc)))
     }
 
     fn footer(&mut self) -> Result<(), Failed> {

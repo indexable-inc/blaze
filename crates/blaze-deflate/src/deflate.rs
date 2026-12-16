@@ -53,7 +53,7 @@ pub enum Level {
 pub enum DeflateError {
     /// A write or finish after [`Deflate::finish`].
     Finished,
-    /// A buffer could not be had.
+    /// A buffer could not be had. The stream cannot resume a partial write.
     Alloc(AllocFailure),
 }
 
@@ -138,6 +138,7 @@ enum Stream {
     Open,
     /// The final block is out: every write and finish is [`DeflateError::Finished`].
     Finished,
+    Failed(AllocFailure),
 }
 
 /// A streaming deflater: see the module. Ends with [`Deflate::finish`]. `P` is the plant seam
@@ -180,12 +181,12 @@ impl<A: Allocator + Clone, P: Planted<DeflatePlant>> PlantedDeflate<A, P> {
             level,
             params: params(level),
             data: Vec::new_in(alloc.clone()),
-            head: Vec::from_elem_in(NONE, HASH_SIZE, alloc.clone()),
-            prev: Vec::from_elem_in(NONE, WINDOW, alloc.clone()),
+            head: Vec::new_in(alloc.clone()),
+            prev: Vec::new_in(alloc.clone()),
             pos: 0,
             block_start: 0,
             carry: None,
-            syms: Vec::with_capacity_in(BLOCK_SYMBOLS + 1, alloc),
+            syms: Vec::new_in(alloc),
             lit_freq: [0; LIT_SYMBOLS],
             dist_freq: [0; DIST_SYMBOLS],
             bits: Bits { value: 0, n: 0 },
@@ -198,30 +199,47 @@ impl<A: Allocator + Clone, P: Planted<DeflatePlant>> PlantedDeflate<A, P> {
 impl<A: Allocator, P: Planted<DeflatePlant>> PlantedDeflate<A, P> {
     /// `input` taken; whatever whole blocks it completes are appended to `out`.
     pub fn write<B: Allocator>(&mut self, input: &[u8], out: &mut Vec<u8, B>) -> Result<(), DeflateError> {
-        if self.stream == Stream::Finished {
-            return Err(DeflateError::Finished);
-        }
-        self.data.try_extend_from_slice(input).map_err(DeflateError::Alloc)?;
-        while self.data.len() - self.pos >= CHUNK + LOOKAHEAD {
-            let limit = self.pos + CHUNK;
-            self.encode(limit, out)?;
-            self.slide();
-        }
-        Ok(())
+        self.process(input, out, false)
     }
 
     /// The rest encoded, the final block sent and the stream padded to a byte.
     pub fn finish<B: Allocator>(&mut self, out: &mut Vec<u8, B>) -> Result<(), DeflateError> {
-        if self.stream == Stream::Finished {
-            return Err(DeflateError::Finished);
+        self.process(&[], out, true)
+    }
+
+    fn process<B: Allocator>(&mut self, input: &[u8], out: &mut Vec<u8, B>, last: bool) -> Result<(), DeflateError> {
+        match self.stream {
+            Stream::Open => {}
+            Stream::Finished => return Err(DeflateError::Finished),
+            Stream::Failed(failure) => return Err(DeflateError::Alloc(failure)),
         }
-        let end = self.data.len();
-        self.encode(end, out)?;
-        self.emit_block(true, out)?;
-        out.try_reserve(8).map_err(DeflateError::Alloc)?;
-        self.bits.align(out);
-        self.stream = Stream::Finished;
-        self.data.clear();
+        // An error can leave a full symbol buffer and a partially emitted stream.
+        // No consumed count is available to resume it.
+        if let Err(failure) = self.append(input, out, last) {
+            self.stream = Stream::Failed(failure);
+            return Err(DeflateError::Alloc(failure));
+        }
+        Ok(())
+    }
+
+    fn append<B: Allocator>(&mut self, input: &[u8], out: &mut Vec<u8, B>, last: bool) -> Result<(), AllocFailure> {
+        // Bound the tail moved by slide even on a single multi-gigabyte write.
+        for chunk in input.chunks(CHUNK) {
+            self.data.try_extend_from_slice(chunk)?;
+            while self.data.len() - self.pos >= CHUNK + LOOKAHEAD {
+                let limit = self.pos + CHUNK;
+                self.encode(limit, out)?;
+                self.slide();
+            }
+        }
+        if last {
+            self.encode(self.data.len(), out)?;
+            self.emit_block(true, out)?;
+            // emit_block's spare 64 bytes cover the pending word and alignment.
+            self.bits.align(out);
+            self.stream = Stream::Finished;
+            self.data.clear();
+        }
         Ok(())
     }
 
@@ -301,13 +319,20 @@ impl<A: Allocator, P: Planted<DeflatePlant>> PlantedDeflate<A, P> {
     }
 
     /// Positions up to `limit` encoded (a match may end past it).
-    fn encode<B: Allocator>(&mut self, limit: usize, out: &mut Vec<u8, B>) -> Result<(), DeflateError> {
+    fn encode<B: Allocator>(&mut self, limit: usize, out: &mut Vec<u8, B>) -> Result<(), AllocFailure> {
         if self.level == Level::Store {
             self.pos = self.pos.max(limit);
             if self.pos - self.block_start >= BLOCK_SPAN {
                 self.emit_block(false, out)?;
             }
             return Ok(());
+        }
+        if self.head.is_empty() && self.pos < limit {
+            self.head.try_reserve(HASH_SIZE)?;
+            self.prev.try_reserve(WINDOW)?;
+            self.syms.try_reserve(BLOCK_SYMBOLS)?;
+            self.head.resize(HASH_SIZE, NONE);
+            self.prev.resize(WINDOW, NONE);
         }
         let lazy = self.params.lazy;
         while self.pos < limit {
@@ -348,17 +373,17 @@ impl<A: Allocator, P: Planted<DeflatePlant>> PlantedDeflate<A, P> {
         Ok(())
     }
 
-    fn check_block<B: Allocator>(&mut self, out: &mut Vec<u8, B>) -> Result<(), DeflateError> {
+    fn check_block<B: Allocator>(&mut self, out: &mut Vec<u8, B>) -> Result<(), AllocFailure> {
         if self.syms.len() >= BLOCK_SYMBOLS || self.pos - self.block_start >= BLOCK_SPAN {
             self.emit_block(false, out)?;
         }
         Ok(())
     }
 
-    fn emit_block<B: Allocator>(&mut self, last: bool, out: &mut Vec<u8, B>) -> Result<(), DeflateError> {
+    fn emit_block<B: Allocator>(&mut self, last: bool, out: &mut Vec<u8, B>) -> Result<(), AllocFailure> {
         let span = &self.data[self.block_start..self.pos];
         let bound = span.len() + 5 * (span.len() / STORED_MOST + 1) + 64;
-        out.try_reserve(bound).map_err(DeflateError::Alloc)?;
+        out.try_reserve(bound)?;
         let block = Block { span, syms: &self.syms, lit_freq: &self.lit_freq, dist_freq: &self.dist_freq };
         block.write(&mut self.bits, out, self.level, last);
         self.syms.clear();

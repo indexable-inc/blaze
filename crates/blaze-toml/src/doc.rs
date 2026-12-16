@@ -344,7 +344,7 @@ impl<'d, 't, 'id> Item<'d, 't, 'id> {
                 Ok(index) => self.doc.datetimes.get(index),
                 Err(_) => unreachable!("a datetime's index fits"),
             },
-            _ => None,
+            Kind::Table | Kind::Array | Kind::Integer | Kind::Float | Kind::String | Kind::Bool => None,
         }
     }
 
@@ -360,7 +360,7 @@ impl<'d, 't, 'id> Item<'d, 't, 'id> {
     pub fn get(&self, key: &str) -> Option<Item<'d, 't, 'id>> {
         match self.kind() {
             Kind::Table => self.doc.child(self.id, key).map(|id| Item { doc: self.doc, id }),
-            _ => None,
+            Kind::Datetime | Kind::Array | Kind::Integer | Kind::Float | Kind::String | Kind::Bool => None,
         }
     }
 
@@ -382,7 +382,7 @@ impl<'d, 't, 'id> Item<'d, 't, 'id> {
     pub fn at(&self, index: usize) -> Option<Item<'d, 't, 'id>> {
         match self.kind() {
             Kind::Array => self.children().nth(index),
-            _ => None,
+            Kind::Datetime | Kind::Table | Kind::Integer | Kind::Float | Kind::String | Kind::Bool => None,
         }
     }
 }

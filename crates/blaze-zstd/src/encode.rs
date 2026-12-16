@@ -31,15 +31,13 @@ const MAX_WINDOW_DEFAULT: usize = 1 << 21;
 const WINDOW_DESC_2M: u8 = 11u8 << 3;
 
 #[inline]
-fn ensure_zeroed<T: Copy, A: Allocator>(
+pub(super) fn ensure_zeroed<T: Copy, A: Allocator>(
     table: &mut Vec<T, A>,
     len: usize,
     zero: T,
 ) -> Result<(), ZstdError> {
-    if table.len() >= len {
-        if let Some(s) = table.as_mut_slice().get_mut(..len) {
-            s.fill(zero);
-        }
+    if let Some(s) = table.as_mut_slice().get_mut(..len) {
+        s.fill(zero);
         return Ok(());
     }
     table.clear();
@@ -50,9 +48,8 @@ fn ensure_zeroed<T: Copy, A: Allocator>(
         table.try_extend_from_slice(&chunk)?;
         rem -= chunk.len();
     }
-    if rem > 0
-        && let Some(tail) = chunk.get(..rem)
-    {
+    if rem > 0 {
+        let tail = chunk.get(..rem).ok_or(ZstdError::CorruptSequences)?;
         table.try_extend_from_slice(tail)?;
     }
     Ok(())
@@ -234,10 +231,13 @@ fn plan_seq_table(
         return SeqTableChoice::Predefined;
     }
     let mut norm = [0i16; 64];
-    if let Some(max_sym) = normalize_fse_counts(counts, total, target_log, &mut norm)
-        && let Some(norm_slice) = norm.get(..=max_sym)
-        && custom_enc.rebuild_from_norm(norm_slice, target_log).is_ok()
-    {
+    let Some(max_sym) = normalize_fse_counts(counts, total, target_log, &mut norm) else {
+        return SeqTableChoice::Predefined;
+    };
+    let Some(norm_slice) = norm.get(..=max_sym) else {
+        return SeqTableChoice::Predefined;
+    };
+    if custom_enc.rebuild_from_norm(norm_slice, target_log).is_ok() {
         return SeqTableChoice::Custom { norm, max_sym, log: target_log };
     }
     SeqTableChoice::Predefined
@@ -478,16 +478,18 @@ impl<A: Allocator + Copy> ZstdEncoder<A> {
                     .hash_table
                     .as_mut_slice()
                     .get_mut(..LZ77_FAST_HASH_SIZE)
-                    .and_then(|s| s.try_into().ok())
-                    .ok_or(ZstdError::CorruptSequences)?;
+                    .ok_or(ZstdError::CorruptSequences)?
+                    .try_into()
+                    .map_err(|_| ZstdError::CorruptSequences)?;
                 ActiveTable::Fast(table_arr)
             } else {
                 let table_arr: &mut [u64; LZ77_DEF_BUCKETS] = self
                     .hash_table_dfast
                     .as_mut_slice()
                     .get_mut(..LZ77_DEF_BUCKETS)
-                    .and_then(|s| s.try_into().ok())
-                    .ok_or(ZstdError::CorruptSequences)?;
+                    .ok_or(ZstdError::CorruptSequences)?
+                    .try_into()
+                    .map_err(|_| ZstdError::CorruptSequences)?;
                 ActiveTable::Default(table_arr)
             };
 
@@ -511,13 +513,13 @@ impl<A: Allocator + Copy> ZstdEncoder<A> {
                     .get(block_start.saturating_sub(dict_len)..block_end.saturating_sub(dict_len))
                     .ok_or(ZstdError::CorruptLiterals)?;
 
-                if input_block.len() >= 4
-                    && let Some(byte) = is_all_same(input_block)
-                {
-                    write_block_header(out, last_block, 1, block_len)?;
-                    out.try_push(byte).map_err(|r| r.why)?;
-                    block_start = block_end;
-                    continue;
+                if input_block.len() >= 4 {
+                    if let Some(byte) = is_all_same(input_block) {
+                        write_block_header(out, last_block, 1, block_len)?;
+                        out.try_push(byte).map_err(|r| r.why)?;
+                        block_start = block_end;
+                        continue;
+                    }
                 }
 
                 let mut trial_rep = rep;

@@ -42,7 +42,7 @@ impl<A: Allocator> Ident<A> {
                 bytes[..text.len()].copy_from_slice(text.as_bytes());
                 Ident { repr: Repr::Inline { len, bytes } }
             }
-            _ => Ident { repr: Repr::Heap(String::from_str_in(text, alloc)) },
+            Ok(_) | Err(_) => Ident { repr: Repr::Heap(String::from_str_in(text, alloc)) },
         }
     }
 
@@ -134,7 +134,8 @@ fn cmp_dotted(a: &str, b: &str, plant: impl Planted<SemverPlant>) -> Ordering {
             (Some(_), None) => return Ordering::Greater,
             (Some(x), Some(y)) => match one(x, y) {
                 Ordering::Equal => {}
-                other => return other,
+                Ordering::Less => return Ordering::Less,
+                Ordering::Greater => return Ordering::Greater,
             },
         }
     }

@@ -116,7 +116,7 @@ pub enum ZstdError {
     TooManyFrames { limit: usize },
     /// Block header used reserved block type `3`.
     BadBlockType,
-    /// Block size or regenerated block size exceeded the RFC 8878 128 KiB maximum.
+    /// Block size or regenerated size exceeded the smaller of the frame window and 128 KiB.
     BlockTooLarge { size: usize },
     /// Literals section header or payload was malformed.
     CorruptLiterals,
@@ -164,7 +164,7 @@ impl fmt::Display for ZstdError {
             }
             ZstdError::BadBlockType => write!(f, "bstd::zstd: reserved block type 3"),
             ZstdError::BlockTooLarge { size } => {
-                write!(f, "bstd::zstd: block size ({size} bytes) exceeds 128 KiB maximum")
+                write!(f, "bstd::zstd: block size ({size} bytes) exceeds frame window or 128 KiB")
             }
             ZstdError::CorruptLiterals => write!(f, "bstd::zstd: corrupt literals section"),
             ZstdError::CorruptHuffman => write!(f, "bstd::zstd: corrupt Huffman stream or table"),

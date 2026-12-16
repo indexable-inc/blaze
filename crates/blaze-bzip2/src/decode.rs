@@ -13,8 +13,8 @@
 //! bytes of bzip2's first run-length code (four equal bytes then a count of 0 to 255 more),
 //! which is undone last.
 //!
-//! **Memory.** One block's working set, allocated when a stream's header is read, at the size it
-//! states and no more: `level * 100,000` words of `tt` (3.6 MB at level 9), the 18,002 selectors
+//! **Memory.** One block's working set, allocated after a block's counts are checked, capped by
+//! the remaining output budget and the stream level: `level * 100,000` words of `tt` (3.6 MB at level 9), the 18,002 selectors
 //! and the six tables (about 17 KB). A later concatenated stream of a larger level grows `tt` to
 //! its size, once; nothing else grows with the input. The decoder itself holds about 2 KB.
 //!
@@ -79,7 +79,7 @@ pub struct Limits {
 /// What [`Decoder::new`] takes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct DecoderOpts<A> {
-    /// Where the block's working set is allocated, once a stream's header says its size.
+    /// Where the block's working set is allocated, once the block's counts are checked.
     pub alloc: A,
     pub limits: Limits,
 }
@@ -175,6 +175,7 @@ pub struct PlantedDecoder<A: Allocator, P> {
     /// Table indices in their move-to-front order, for undoing the selectors' code.
     selector_mtf: [u8; MAX_TABLES],
     lens: [u8; MAX_ALPHA],
+    table_bits: [u64; MAX_TABLES],
 
     // The symbols.
     mtf: [u8; 256],
@@ -182,7 +183,7 @@ pub struct PlantedDecoder<A: Allocator, P> {
     nblock: u32,
     run: u32,
     run_weight: u32,
-    group: u32,
+    group: u16,
     group_left: u8,
     table: u8,
 
@@ -195,7 +196,7 @@ pub struct PlantedDecoder<A: Allocator, P> {
     copy_byte: u8,
     crc: Crc32Msb,
 
-    // The working set, allocated at the first header.
+    // The working set, allocated at the first block's counts.
     tt: Vec<u32, A>,
     selectors: Vec<u8, A>,
     huffman: Vec<Table, A>,
@@ -238,6 +239,7 @@ impl<A: Allocator + Clone, P: Planted<Bzip2Plant>> PlantedDecoder<A, P> {
             selectors_sent: 0,
             selector_mtf: [0; MAX_TABLES],
             lens: [0; MAX_ALPHA],
+            table_bits: [0; MAX_TABLES],
             mtf: [0; 256],
             counts: [0; 256],
             nblock: 0,
@@ -283,7 +285,20 @@ impl<A: Allocator + Clone, P: Planted<Bzip2Plant>> PlantedDecoder<A, P> {
         match self.state {
             State::Between => Ok(()),
             State::Failed(error) => Err(error),
-            _ => Err(Bzip2Error { at: self.at(), why: Why::Truncated }),
+            State::First
+            | State::Header
+            | State::BlockMagic
+            | State::BlockCrc
+            | State::BlockHead
+            | State::MapRanges
+            | State::MapBytes { .. }
+            | State::Counts
+            | State::Selector { .. }
+            | State::TableStart { .. }
+            | State::TableLength { .. }
+            | State::Symbols
+            | State::Output
+            | State::StreamCrc => Err(Bzip2Error { at: self.at(), why: Why::Truncated }),
         }
     }
 
@@ -339,7 +354,8 @@ impl<A: Allocator + Clone, P: Planted<Bzip2Plant>> PlantedDecoder<A, P> {
     #[inline]
     fn skip(&mut self, n: u32) {
         self.nbits -= n;
-        self.bit += u64::from(n);
+        // Diagnostic positions stop at their public maximum on very long inputs.
+        self.bit = self.bit.saturating_add(u64::from(n));
     }
 
     /// The next 32 bits as a `u32`.
@@ -371,6 +387,7 @@ impl<A: Allocator + Clone, P: Planted<Bzip2Plant>> PlantedDecoder<A, P> {
                     if [b, z, h] != *b"BZh" {
                         return Err(Why::Magic { got: [b, z, h] });
                     }
+                    self.mark = self.bit.saturating_sub(8);
                     if !(b'1'..=b'9').contains(&level) {
                         return Err(Why::Level { byte: level });
                     }
@@ -379,7 +396,6 @@ impl<A: Allocator + Clone, P: Planted<Bzip2Plant>> PlantedDecoder<A, P> {
                         return Err(Why::LevelOver { level, most: self.limits.most_level });
                     }
                     self.block_max = u32::from(level) * LEVEL_BYTES;
-                    self.make_room()?;
                     self.block = 0;
                     self.stream_crc = 0;
                     self.state = State::BlockMagic;
@@ -441,9 +457,8 @@ impl<A: Allocator + Clone, P: Planted<Bzip2Plant>> PlantedDecoder<A, P> {
                     for low in 0u8..16 {
                         // `range` is below 16: the byte is at most 255.
                         let byte = range * 16 + low;
-                        if (bytes >> (15 - low)) & 1 == 1
-                            && let Some(slot) = self.seq_to_byte.get_mut(usize::from(self.in_use))
-                        {
+                        if (bytes >> (15 - low)) & 1 == 1 {
+                            let slot = self.seq_to_byte.get_mut(usize::from(self.in_use)).ok_or(Why::NoSymbols)?;
                             *slot = byte;
                             self.in_use += 1;
                         }
@@ -465,11 +480,13 @@ impl<A: Allocator + Clone, P: Planted<Bzip2Plant>> PlantedDecoder<A, P> {
                     if self.selectors_sent == 0 {
                         return Err(Why::NoSelectors);
                     }
+                    self.make_room()?;
                     self.selector_mtf = [0, 1, 2, 3, 4, 5];
                     self.state = State::Selector { index: 0, mtf: 0 };
                 }
                 State::Selector { index, mtf } => {
                     // Bounded: a selector's unary code is at most `tables` bits.
+                    self.mark = self.bit.saturating_sub(u64::from(mtf));
                     let mut mtf = mtf;
                     loop {
                         if !self.fill(input, at, 1) {
@@ -484,12 +501,12 @@ impl<A: Allocator + Clone, P: Planted<Bzip2Plant>> PlantedDecoder<A, P> {
                             return Err(Why::Selector { selector: index, tables: self.tables });
                         }
                     }
-                    let table = self.selector_mtf.get(usize::from(mtf)).copied().unwrap_or(0);
-                    if let Some(moved) = self.selector_mtf.get_mut(..=usize::from(mtf)) {
-                        moved.rotate_right(1);
-                    }
-                    if let Some(slot) = self.selectors.get_mut(usize::from(index)) {
-                        *slot = table;
+                    let bad = Why::Selector { selector: index, tables: self.tables };
+                    let moved = self.selector_mtf.get_mut(..=usize::from(mtf)).ok_or(bad)?;
+                    moved.rotate_right(1);
+                    if usize::from(index) < MAX_SELECTORS {
+                        let slot = self.selectors.get_mut(usize::from(index)).ok_or(bad)?;
+                        *slot = *moved.first().ok_or(bad)?;
                     }
                     self.state = match index + 1 {
                         next if next == self.selectors_sent => State::TableStart { table: 0 },
@@ -500,7 +517,11 @@ impl<A: Allocator + Clone, P: Planted<Bzip2Plant>> PlantedDecoder<A, P> {
                     if !self.fill(input, at, 5) {
                         return Ok(Status::NeedsInput);
                     }
+                    self.table_bits[usize::from(table)] = self.bit;
                     let length = self.take(5).to_le_bytes()[0];
+                    if !(1..=MAX_LEN).contains(&length) {
+                        return Err(Why::CodeLength { table, symbol: 0, length });
+                    }
                     self.state = State::TableLength { table, symbol: 0, length };
                 }
                 State::TableLength { table, symbol, length } => {
@@ -520,9 +541,8 @@ impl<A: Allocator + Clone, P: Planted<Bzip2Plant>> PlantedDecoder<A, P> {
                         match self.peek(2) {
                             0b00 | 0b01 => {
                                 self.skip(1);
-                                if let Some(slot) = self.lens.get_mut(usize::from(symbol)) {
-                                    *slot = length;
-                                }
+                                let slot = self.lens.get_mut(usize::from(symbol)).ok_or(Why::BadCode { table })?;
+                                *slot = length;
                                 symbol += 1;
                             }
                             0b10 => {
@@ -535,10 +555,9 @@ impl<A: Allocator + Clone, P: Planted<Bzip2Plant>> PlantedDecoder<A, P> {
                             }
                         }
                     }
-                    let lens = self.lens.get(..usize::from(alpha)).unwrap_or(&[]);
-                    if let Some(built) = self.huffman.get_mut(usize::from(table)) {
-                        built.build(lens);
-                    }
+                    let lens = self.lens.get(..usize::from(alpha)).ok_or(Why::BadCode { table })?;
+                    let built = self.huffman.get_mut(usize::from(table)).ok_or(Why::BadCode { table })?;
+                    built.build(lens);
                     self.state = match table + 1 {
                         next if next < self.tables => State::TableStart { table: next },
                         _ => {
@@ -564,7 +583,7 @@ impl<A: Allocator + Clone, P: Planted<Bzip2Plant>> PlantedDecoder<A, P> {
                         return Err(Why::BlockCrc { stored: self.stored_crc, computed });
                     }
                     self.stream_crc = combine(self.stream_crc, computed);
-                    self.block += 1;
+                    self.block = self.block.saturating_add(1);
                     self.state = State::BlockMagic;
                 }
                 State::StreamCrc => {
@@ -579,7 +598,7 @@ impl<A: Allocator + Clone, P: Planted<Bzip2Plant>> PlantedDecoder<A, P> {
                     // byte was taken.
                     let padding = self.nbits;
                     self.skip(padding);
-                    self.stream += 1;
+                    self.stream = self.stream.saturating_add(1);
                     self.block = 0;
                     self.state = State::Between;
                 }
@@ -599,10 +618,15 @@ impl<A: Allocator + Clone, P: Planted<Bzip2Plant>> PlantedDecoder<A, P> {
         u16::from_be_bytes([a, b])
     }
 
-    /// The working set at the size this stream's header states: allocated once at the first
-    /// header, `tt` grown once more for a later stream of a larger level.
+    /// Every four literal bytes can require one extra RLE1 count, even for a zero count.
+    /// Thus a valid block can use at most five words per four remaining output bytes.
     fn make_room(&mut self) -> Result<(), Why> {
-        let need = usize::try_from(self.block_max).unwrap_or(usize::MAX);
+        let remaining = self.limits.most_out.saturating_sub(self.out_total);
+        let mut words = u64::from(self.block_max);
+        if !self.plant.has(Bzip2Plant::OutputUnbounded) {
+            words = words.min(remaining.saturating_add(remaining / 4));
+        }
+        let need = usize::try_from(words).map_err(|_| Why::BlockOver { most: self.block_max, run: 1 })?;
         if self.tt.len() < need {
             self.tt.try_reserve_exact(need - self.tt.len()).map_err(Why::Alloc)?;
             self.tt.resize(need, 0);
@@ -641,13 +665,19 @@ impl<A: Allocator + Clone, P: Planted<Bzip2Plant>> PlantedDecoder<A, P> {
     fn symbols(&mut self, input: &[u8], at: &mut usize) -> Result<bool, Why> {
         let end = self.in_use + 1;
         loop {
+            self.mark = self.bit;
             if self.group_left == 0 {
-                let kept = u16::try_from(usize::from(self.selectors_sent).min(MAX_SELECTORS)).unwrap_or(u16::MAX);
-                let table = match usize::try_from(self.group) {
-                    Ok(group) if group < usize::from(kept) => self.selectors.get(group).copied().unwrap_or(0),
-                    _ => return Err(Why::SelectorsShort { group: self.group, selectors: kept }),
-                };
-                if self.huffman.get(usize::from(table)).is_none_or(|t| t.oversubscribed) {
+                let kept = self.selectors_sent.min(MAX_SELECTORS as u16);
+                let short = Why::SelectorsShort { group: u32::from(self.group), selectors: kept };
+                if self.group >= kept {
+                    return Err(short);
+                }
+                let table = *self.selectors.get(usize::from(self.group)).ok_or(short)?;
+                if table >= self.tables {
+                    return Err(Why::Selector { selector: self.group, tables: self.tables });
+                }
+                if self.huffman.get(usize::from(table)).ok_or(Why::BadCode { table })?.oversubscribed {
+                    self.mark = self.table_bits[usize::from(table)];
                     return Err(Why::Oversubscribed { table });
                 }
                 self.table = table;
@@ -657,75 +687,68 @@ impl<A: Allocator + Clone, P: Planted<Bzip2Plant>> PlantedDecoder<A, P> {
             if !self.fill(input, at, u32::from(MAX_LEN)) {
                 return Ok(false);
             }
-            self.mark = self.bit;
             let next = self.peek(u32::from(MAX_LEN)).to_le_bytes();
             let next = u32::from_le_bytes([next[0], next[1], next[2], next[3]]);
             let table = self.table;
             let Some((symbol, len)) = self.huffman.get(usize::from(table)).and_then(|t| t.decode(next)) else {
                 return Err(Why::BadCode { table });
             };
+            if symbol > end || !(1..=u32::from(MAX_LEN)).contains(&len) {
+                return Err(Why::BadCode { table });
+            }
             self.skip(len);
             self.group_left -= 1;
             if symbol <= 1 {
-                // RUNA adds the weight, RUNB twice it; the weight doubles. The run is held to the
-                // block's room, so the weight stays below twice the block's size.
-                self.run = self.run.saturating_add((u32::from(symbol) + 1).saturating_mul(self.run_weight));
-                self.run_weight = self.run_weight.saturating_mul(2);
-                if self.nblock.saturating_add(self.run) > self.block_max {
+                // RUNA adds the weight, RUNB twice it. Refuse an oversized run before
+                // doubling its weight, even if the next code ends the block.
+                let overflow = Why::BlockOver { most: self.block_max, run: u32::MAX };
+                let add = self.run_weight.checked_mul(u32::from(symbol) + 1).ok_or(overflow)?;
+                self.run = self.run.checked_add(add).ok_or(overflow)?;
+                if self.run > self.block_max - self.nblock {
                     return Err(Why::BlockOver { most: self.block_max, run: self.run });
                 }
+                self.run_weight = self.run_weight.checked_mul(2).ok_or(overflow)?;
                 continue;
             }
             if self.run > 0 {
-                self.flush_run()?;
+                self.append(self.mtf[0], self.run)?;
+                self.run = 0;
+                self.run_weight = 1;
             }
             if symbol == end {
                 return Ok(true);
             }
             // A move-to-front index, 1 to `in_use - 1` (the alphabet's codes stop at `end`).
             let index = usize::from(symbol - 1);
-            let Some(&front) = self.mtf.get(index) else {
-                return Err(Why::BadCode { table });
-            };
-            if !(index == 1 && self.plant.has(Bzip2Plant::MtfOneKept))
-                && let Some(moved) = self.mtf.get_mut(..=index)
-            {
+            let moved = self.mtf.get_mut(..=index).ok_or(Why::BadCode { table })?;
+            let front = *moved.last().ok_or(Why::BadCode { table })?;
+            if !(index == 1 && self.plant.has(Bzip2Plant::MtfOneKept)) {
                 moved.rotate_right(1);
             }
-            let byte = self.seq_to_byte.get(usize::from(front)).copied().unwrap_or(0);
-            if self.nblock >= self.block_max {
-                return Err(Why::BlockOver { most: self.block_max, run: 1 });
-            }
-            let Some(slot) = self.tt.get_mut(usize::try_from(self.nblock).unwrap_or(usize::MAX)) else {
-                return Err(Why::BlockOver { most: self.block_max, run: 1 });
-            };
-            *slot = u32::from(byte);
-            self.nblock += 1;
-            if let Some(count) = self.counts.get_mut(usize::from(byte)) {
-                *count += 1;
-            }
+            self.append(front, 1)?;
         }
     }
 
-    /// The pending run of the front byte into `tt` (checked against the block's room as it grew).
-    fn flush_run(&mut self) -> Result<(), Why> {
-        let front = self.mtf.first().copied().unwrap_or(0);
-        let byte = self.seq_to_byte.get(usize::from(front)).copied().unwrap_or(0);
-        let start = usize::try_from(self.nblock).unwrap_or(usize::MAX);
-        let end = start.saturating_add(usize::try_from(self.run).unwrap_or(usize::MAX));
-        if self.nblock.saturating_add(self.run) > self.block_max {
-            return Err(Why::BlockOver { most: self.block_max, run: self.run });
+    /// A literal or a complete RUNA/RUNB run. Only the output budget can make the
+    /// allocated prefix shorter than a legal block.
+    fn append(&mut self, front: u8, run: u32) -> Result<(), Why> {
+        let bad = Why::BadCode { table: self.table };
+        if u16::from(front) >= self.in_use {
+            return Err(bad);
         }
-        let Some(slots) = self.tt.get_mut(start..end) else {
-            return Err(Why::BlockOver { most: self.block_max, run: self.run });
-        };
+        let byte = self.seq_to_byte[usize::from(front)];
+        let over = Why::BlockOver { most: self.block_max, run };
+        let end = self.nblock.checked_add(run).ok_or(over)?;
+        if end > self.block_max {
+            return Err(over);
+        }
+        let start = usize::try_from(self.nblock).map_err(|_| over)?;
+        let stop = usize::try_from(end).map_err(|_| over)?;
+        let slots = self.tt.get_mut(start..stop).ok_or(Why::OutputOver { most: self.limits.most_out })?;
         slots.fill(u32::from(byte));
-        if let Some(count) = self.counts.get_mut(usize::from(byte)) {
-            *count += self.run;
-        }
-        self.nblock += self.run;
-        self.run = 0;
-        self.run_weight = 1;
+        // Each count is at most the total, bounded above by block_max.
+        self.counts[usize::from(byte)] += run;
+        self.nblock = end;
         Ok(())
     }
 
@@ -734,6 +757,7 @@ impl<A: Allocator + Clone, P: Planted<Bzip2Plant>> PlantedDecoder<A, P> {
     fn start_output(&mut self) -> Result<(), Why> {
         let len = self.nblock;
         if self.orig_ptr >= len {
+            self.mark = self.stored_crc_bit.saturating_add(33);
             return Err(Why::OrigPtr { orig_ptr: self.orig_ptr, len });
         }
         // Where each byte's run starts in sorted order: the counts of the bytes below it.
@@ -745,17 +769,23 @@ impl<A: Allocator + Clone, P: Planted<Bzip2Plant>> PlantedDecoder<A, P> {
         }
         // Bounded: one pass over the block's `len` bytes.
         for i in 0..len {
-            let byte = self.tt.get(usize::try_from(i).unwrap_or(usize::MAX)).copied().unwrap_or(0) & 0xff;
-            let slot = next.get_mut(usize::try_from(byte).unwrap_or(256)).ok_or(Why::Link { pos: byte, len })?;
+            let bad = Why::Link { pos: i, len };
+            let index = usize::try_from(i).map_err(|_| bad)?;
+            let byte = self.tt.get(index).ok_or(bad)?.to_le_bytes()[0];
+            let slot = &mut next[usize::from(byte)];
             let pos = *slot;
             *slot += 1;
             if pos >= len {
                 return Err(Why::Link { pos, len });
             }
-            let link = self.tt.get_mut(usize::try_from(pos).unwrap_or(usize::MAX)).ok_or(Why::Link { pos, len })?;
+            let bad = Why::Link { pos, len };
+            let index = usize::try_from(pos).map_err(|_| bad)?;
+            let link = self.tt.get_mut(index).ok_or(bad)?;
             *link |= i << 8;
         }
-        let start = self.tt.get(usize::try_from(self.orig_ptr).unwrap_or(usize::MAX)).copied().unwrap_or(0);
+        let bad = Why::Link { pos: self.orig_ptr, len };
+        let index = usize::try_from(self.orig_ptr).map_err(|_| bad)?;
+        let start = *self.tt.get(index).ok_or(bad)?;
         self.t_pos = start >> 8;
         self.left = len;
         self.last = NO_BYTE;
@@ -823,7 +853,9 @@ impl<A: Allocator + Clone, P: Planted<Bzip2Plant>> PlantedDecoder<A, P> {
         let Some(slot) = output.get_mut(*produced) else {
             return Ok(false);
         };
-        if self.out_total >= self.limits.most_out && !self.plant.has(Bzip2Plant::OutputUnbounded) {
+        if self.out_total == u64::MAX
+            || (self.out_total >= self.limits.most_out && !self.plant.has(Bzip2Plant::OutputUnbounded))
+        {
             return Err(Why::OutputOver { most: self.limits.most_out });
         }
         *slot = byte;

@@ -356,7 +356,7 @@ pub(crate) fn parse_pattern_internal<A: Allocator + Copy>(
                                 })
                                 .map_err(|r| RegexError::alloc(r.why))?;
                         }
-                        _ => {
+                        Some(_) | None => {
                             let (new_flags, scoped) =
                                 parse_inline_flags(&mut cursor, offset, flags, plant)?;
                             flags = new_flags;
@@ -746,43 +746,40 @@ fn parse_inline_flags(
     plant: RegexPlant,
 ) -> Result<(Flags, bool), RegexError> {
     let mut enabling = true;
-    let mut seen_any_flag = false;
-    let mut seen_minus = false;
+    let mut seen = Flags::from_options(ParseOptions::DEFAULT);
+    let mut needs_flag = true;
 
     while let Some((off, ch)) = cursor.next_char() {
         match ch {
-            'i' => {
+            'i' if !seen.case_insensitive => {
+                seen.case_insensitive = true;
                 if plant != RegexPlant::IgnoreCaseFlag {
                     flags.case_insensitive = enabling;
                 }
-                seen_any_flag = true;
+                needs_flag = false;
             }
-            's' => {
+            's' if !seen.dot_all => {
+                seen.dot_all = true;
                 flags.dot_all = enabling;
-                seen_any_flag = true;
+                needs_flag = false;
             }
-            'm' => {
+            'm' if !seen.multi_line => {
+                seen.multi_line = true;
                 flags.multi_line = enabling;
-                seen_any_flag = true;
+                needs_flag = false;
             }
             '-' => {
-                if seen_minus {
+                if !enabling {
                     return Err(RegexError::new(off, RegexErrorKind::InvalidFlag));
                 }
-                seen_minus = true;
+                needs_flag = true;
                 enabling = false;
             }
-            ')' => {
-                if !seen_any_flag {
+            ')' | ':' => {
+                if needs_flag {
                     return Err(RegexError::new(open_offset, RegexErrorKind::InvalidFlag));
                 }
-                return Ok((flags, false));
-            }
-            ':' => {
-                if !seen_any_flag {
-                    return Err(RegexError::new(open_offset, RegexErrorKind::InvalidFlag));
-                }
-                return Ok((flags, true));
+                return Ok((flags, ch == ':'));
             }
             _ => {
                 return Err(RegexError::new(off, RegexErrorKind::InvalidFlag));
@@ -982,7 +979,8 @@ fn parse_hex_escape(cursor: &mut Cursor<'_>, esc_offset: usize) -> Result<char, 
 
 #[inline]
 fn hex_value(ch: char) -> Option<u8> {
-    blaze_hex::nibble(u8::try_from(ch).ok()?)
+    let Ok(byte) = u8::try_from(ch) else { return None };
+    blaze_hex::nibble(byte)
 }
 
 /// Parse a character class `[...]` or `[^...]` after consuming `[`.

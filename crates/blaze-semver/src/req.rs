@@ -117,19 +117,21 @@ impl<A: Allocator> VersionReq<A> {
 
 /// One comparator from the cursor, stopping at the first byte past it.
 fn comparator<A: Allocator>(cursor: &mut Cursor<'_>, alloc: A) -> Result<Comparator<A>, Error> {
-    let explicit = match (cursor.peek(), cursor.text.as_bytes().get(cursor.at + 1).copied()) {
-        (Some(b'>'), Some(b'=')) => Some((Op::GreaterEq, 2)),
-        (Some(b'<'), Some(b'=')) => Some((Op::LessEq, 2)),
-        (Some(b'='), _) => Some((Op::Exact, 1)),
-        (Some(b'>'), _) => Some((Op::Greater, 1)),
-        (Some(b'<'), _) => Some((Op::Less, 1)),
-        (Some(b'~'), _) => Some((Op::Tilde, 1)),
-        (Some(b'^'), _) => Some((Op::Caret, 1)),
-        _ => None,
+    let explicit = if cursor.eat(b'>') {
+        Some(if cursor.eat(b'=') { Op::GreaterEq } else { Op::Greater })
+    } else if cursor.eat(b'<') {
+        Some(if cursor.eat(b'=') { Op::LessEq } else { Op::Less })
+    } else if cursor.eat(b'=') {
+        Some(Op::Exact)
+    } else if cursor.eat(b'~') {
+        Some(Op::Tilde)
+    } else if cursor.eat(b'^') {
+        Some(Op::Caret)
+    } else {
+        None
     };
     let mut op = match explicit {
-        Some((op, len)) => {
-            cursor.at += len;
+        Some(op) => {
             cursor.spaces();
             op
         }
@@ -141,7 +143,7 @@ fn comparator<A: Allocator>(cursor: &mut Cursor<'_>, alloc: A) -> Result<Compara
             cursor.at += 1;
             true
         }
-        _ => false,
+        Some(_) | None => false,
     };
     let major = cursor.number(Part::Major)?;
     let mut wild = false;
@@ -162,7 +164,6 @@ fn comparator<A: Allocator>(cursor: &mut Cursor<'_>, alloc: A) -> Result<Compara
             if bare {
                 op = Op::Wildcard;
             }
-            wild = true;
         } else if wild {
             return Err(cursor.err(Part::Patch, What::AfterWildcard));
         } else {
@@ -254,15 +255,13 @@ impl<A: Allocator> Comparator<A> {
         if v.major != self.major {
             return false;
         }
-        if let Some(minor) = self.minor
-            && v.minor != minor
-        {
+        if self.minor.is_some_and(|minor| v.minor != minor) {
             return false;
         }
-        if let Some(patch) = self.patch
-            && v.patch != patch
-        {
-            return v.patch > patch;
+        if let Some(patch) = self.patch {
+            if v.patch != patch {
+                return v.patch > patch;
+            }
         }
         self.pre_cmp(v).is_ge()
     }

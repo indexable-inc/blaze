@@ -52,6 +52,40 @@ fn host_ports_by_example() {
     assert_eq!(HostPort::parse("localhost:80").expect("a host name").socket_addr(), None);
 }
 
+#[test]
+fn bracketed_hosts_are_ipv6_literals() {
+    for host in ["[::]", "[1::]", "[1:2:3:4:5:6:7:8]", "[::ffff:192.0.2.1]", "[1:2:3:4:5:6:192.0.2.1]"] {
+        let at = HostPort::new(host, 443).expect("IPv6 literal");
+        assert!(at.socket_addr().is_some(), "{host}");
+    }
+    for host in [
+        "[a]", "[:::]", "[1::2::3]", "[12345::]", "[1:2:3:4:5:6:7]", "[1:2:3:4:5:6:7:8::]",
+        "[::ffff:192.0.2.256]", "[::192.0.2.01]", "[::192.0.2]", "[192.0.2.1]", "[::1:]",
+    ] {
+        assert_eq!(HostPort::new(host, 443).unwrap_err().why, HostPortWhy::BadBrackets, "{host}");
+        assert_eq!(Url::parse(&format!("https://{host}/")).unwrap_err().why, UrlWhy::BadAuthority);
+    }
+}
+
+#[test]
+fn authority_and_target_syntax() {
+    for raw in ["https:///p", "http:path", "https://?query", "http://[::1]:"] {
+        assert_eq!(Url::parse(raw).unwrap_err().why, UrlWhy::BadAuthority, "{raw}");
+    }
+    for raw in ["https://h/%", "https://h/?%e", "https://h/#%gg", "mailto:%é", "https://h/\u{a0}", "https://h/\u{85}"] {
+        assert_eq!(Url::parse(raw).unwrap_err().why, UrlWhy::Forbidden, "{raw}");
+    }
+    for (raw, target) in [
+        ("mailto:é@x?x=%25#frag", "é@x?x=%25"),
+        ("https://[::1]?x=%2f#é", "/?x=%2f"),
+        ("https://h/é%20字#frag", "/é%20字"),
+        ("file:///dir/name", "/dir/name"),
+    ] {
+        let url = Url::parse(raw).expect("valid URL");
+        assert_eq!((url.as_str(), url.target()), (raw, target));
+    }
+}
+
 /// Each hostile form, refused with the reason that names it.
 #[test]
 fn hostile_urls_are_refused_by_name() {

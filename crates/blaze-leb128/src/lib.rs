@@ -177,7 +177,7 @@ fn append<A: Allocator>(out: &mut Vec<u8, A>, bytes: &[u8; MAX_LEN], len: usize)
 pub fn write_u64_in<A: Allocator>(out: &mut Vec<u8, A>, value: u64) {
     match u8::try_from(value) {
         Ok(byte) if byte < 0x80 => out.push(byte),
-        _ => {
+        Ok(_) | Err(_) => {
             let (bytes, len) = encode_u64(value);
             append(out, &bytes, len);
         }
@@ -189,7 +189,7 @@ pub fn write_u64_in<A: Allocator>(out: &mut Vec<u8, A>, value: u64) {
 pub fn write_i64_in<A: Allocator>(out: &mut Vec<u8, A>, value: i64) {
     match i8::try_from(value) {
         Ok(small) if (-64..64).contains(&small) => out.push(small.cast_unsigned() & 0x7f),
-        _ => {
+        Ok(_) | Err(_) => {
             let (bytes, len) = encode_i64(value);
             append(out, &bytes, len);
         }
@@ -397,11 +397,31 @@ pub fn read_i64_shortest(bytes: &[u8], at: &mut usize) -> Result<i64, LebError> 
     Ok(value)
 }
 
+/// Five continuation bytes already prove overflow, even at end of input.
+#[inline]
+fn decode_32(bytes: &[u8], at: usize) -> Result<(u64, usize, u32), LebError> {
+    let rest = bytes.get(at..).ok_or(LebError::Truncated)?;
+    if let Some(word) = rest.first_chunk::<8>() {
+        let word = u64::from_le_bytes(*word);
+        let stop = (!word & STOPS).trailing_zeros();
+        if stop >= 8 * PADDED as u32 {
+            return Err(LebError::Overflow);
+        }
+        let value = compact(word & (u64::MAX >> (63 - stop)));
+        return Ok((value, byte_count(stop), 7 * (stop / 8 + 1)));
+    }
+    match decode_short(&rest[..rest.len().min(PADDED)]) {
+        Err(LebError::Truncated) if rest.len() >= PADDED => Err(LebError::Overflow),
+        Err(err) => Err(err),
+        Ok(decoded) => Ok(decoded),
+    }
+}
+
 /// Reads an unsigned value of at most 5 bytes and 32 bits, as wasm's `u32`.
 #[inline]
 pub fn read_u32(bytes: &[u8], at: &mut usize) -> Result<u32, LebError> {
-    let (value, len) = decode_u64(bytes.get(*at..).ok_or(LebError::Truncated)?)?;
-    let value = u32::try_from(value).ok().filter(|_| len <= PADDED).ok_or(LebError::Overflow)?;
+    let (value, len, _) = decode_32(bytes, *at)?;
+    let value = u32::try_from(value).map_err(|_| LebError::Overflow)?;
     *at += len;
     Ok(value)
 }
@@ -409,23 +429,26 @@ pub fn read_u32(bytes: &[u8], at: &mut usize) -> Result<u32, LebError> {
 /// Reads a signed value of at most 5 bytes and 32 bits, as wasm's `i32`.
 #[inline]
 pub fn read_i32(bytes: &[u8], at: &mut usize) -> Result<i32, LebError> {
-    let (value, len) = decode_i64(bytes.get(*at..).ok_or(LebError::Truncated)?)?;
-    let value = i32::try_from(value).ok().filter(|_| len <= PADDED).ok_or(LebError::Overflow)?;
+    let (value, len, bits) = decode_32(bytes, *at)?;
+    let unused = 64 - bits;
+    let signed = ((value << unused) as i64) >> unused;
+    let value = i32::try_from(signed).map_err(|_| LebError::Overflow)?;
     *at += len;
     Ok(value)
 }
 
-/// Moves `*at` past a signed or unsigned value of at most [`MAX_LEN`] bytes, not decoding it.
+/// Moves `*at` past a signed or unsigned 64-bit value without decoding it.
 #[inline]
 pub fn skip(bytes: &[u8], at: &mut usize) -> Result<(), LebError> {
     let rest = bytes.get(*at..).ok_or(LebError::Truncated)?;
     let len = match rest.first_chunk::<8>() {
         Some(word) => match !u64::from_le_bytes(*word) & STOPS {
-            0 => match rest.get(8..MAX_LEN.min(rest.len())).unwrap_or(&[]) {
-                [ninth, ..] if *ninth < 0x80 => 9,
-                [_, tenth] if *tenth < 0x80 => 10,
-                [_, _] => return Err(LebError::Overflow),
-                _ => return Err(LebError::Truncated),
+            0 => match *rest.get(8).ok_or(LebError::Truncated)? {
+                0..=0x7f => 9,
+                0x80..=0xff => match *rest.get(9).ok_or(LebError::Truncated)? {
+                    0 | 1 | 0x7f => 10,
+                    _ => return Err(LebError::Overflow),
+                },
             },
             ends => byte_count(ends.trailing_zeros()),
         },

@@ -153,9 +153,7 @@ mod reference {
     }
 
     pub fn skip(bytes: &[u8], at: &mut usize) -> Option<()> {
-        let len = bytes.get(*at..)?.iter().take(10).position(|&byte| byte < 0x80)? + 1;
-        *at += len;
-        Some(())
+        read_uleb(bytes, at).map(|_| ()).or_else(|| read_sleb(bytes, at).map(|_| ()))
     }
 }
 
@@ -387,6 +385,35 @@ fn refuses_what_does_not_fit() {
         assert_eq!(at, 0, "an error leaves the position");
     }
     assert_eq!(read_u64(&[0], &mut 2), Err(LebError::Truncated));
+}
+
+#[test]
+fn fifth_continuation_is_overflow_even_at_eof() {
+    let bytes = [0, 0x80, 0x80, 0x80, 0x80, 0x80, 0, 0, 0];
+    for end in 1..=bytes.len() {
+        let mut at = 1;
+        let error = if end <= PADDED { LebError::Truncated } else { LebError::Overflow };
+        assert_eq!(read_u32(&bytes[..end], &mut at), Err(error));
+        assert_eq!(at, 1);
+        assert_eq!(read_i32(&bytes[..end], &mut at), Err(error));
+        assert_eq!(at, 1);
+    }
+}
+
+#[test]
+fn skip_accepts_exactly_the_signed_or_unsigned_tenth_bytes() {
+    let mut bytes = [0x80; MAX_LEN + 1];
+    for last in 0..=u8::MAX {
+        bytes[MAX_LEN] = last;
+        let mut at = 1;
+        if last == 0 || last == 1 || last == 0x7f {
+            assert_eq!(skip(&bytes, &mut at), Ok(()));
+            assert_eq!(at, bytes.len());
+        } else {
+            assert_eq!(skip(&bytes, &mut at), Err(LebError::Overflow));
+            assert_eq!(at, 1);
+        }
+    }
 }
 
 #[test]

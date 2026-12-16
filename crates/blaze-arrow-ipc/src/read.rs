@@ -8,7 +8,7 @@ use blaze_int::Int;
 use blaze_own::{String, Vec};
 
 use crate::{
-    END, IpcError, MAGIC,
+    IpcError, MAGIC,
     fb::{Tab, i32_of, i64_of},
     write::{header, ty},
 };
@@ -42,7 +42,10 @@ fn int_of(table: Tab<'_>, field: usize) -> Result<(usize, bool), IpcError> {
     let bits = table.i32(0, 0)?;
     let signed = table.bool(1)?;
     match bits {
-        8 | 16 | 32 | 64 => Ok((usize::try_from(bits / 8).unwrap_or(0), signed)),
+        8 => Ok((1, signed)),
+        16 => Ok((2, signed)),
+        32 => Ok((4, signed)),
+        64 => Ok((8, signed)),
         _ => Err(IpcError::Unsupported { field: Some(field), what: "an integer of a width", code: i64::from(bits) }),
     }
 }
@@ -50,7 +53,7 @@ fn int_of(table: Tab<'_>, field: usize) -> Result<(usize, bool), IpcError> {
 /// The scalar and buffers of a field of type `tag`, dictionary-encoded by `dictionary`.
 fn leaf_of(field: usize, tag: u8, table: Option<Tab<'_>>, dictionary: Option<Tab<'_>>) -> Result<(Scalar, Phys), IpcError> {
     let unsupported = |what, code| IpcError::Unsupported { field: Some(field), what, code };
-    let need = || table.ok_or(IpcError::Corrupt { field: Some(field), what: "a type with no table" });
+    let table = table.ok_or(IpcError::Corrupt { field: Some(field), what: "a type with no table" })?;
     if let Some(dictionary) = dictionary {
         if tag != ty::UTF8 {
             return Err(unsupported("a dictionary of values other than Utf8", i64::from(tag)));
@@ -65,17 +68,18 @@ fn leaf_of(field: usize, tag: u8, table: Option<Tab<'_>>, dictionary: Option<Tab
         ty::BOOL => (Scalar::Bool, Phys::Bool),
         ty::UTF8 => (Scalar::Text, Phys::Utf8),
         ty::INT => {
-            let (bytes, signed) = int_of(need()?, field)?;
+            let (bytes, signed) = int_of(table, field)?;
             let scalar = match (bytes, signed) {
                 (1 | 2 | 4, true) => Scalar::I32,
                 (8, true) => Scalar::I64,
                 (1 | 2, false) => Scalar::U16,
                 (4, false) => Scalar::U32,
-                _ => Scalar::U64,
+                (8, false) => Scalar::U64,
+                _ => return Err(unsupported("an integer width", 0)),
             };
             (scalar, Phys::Int { bytes, signed })
         }
-        ty::FLOAT => match need()?.i16(0, 0)? {
+        ty::FLOAT => match table.i16(0, 0)? {
             1 => (Scalar::F64, Phys::F32),
             2 => (Scalar::F64, Phys::F64),
             other => return Err(unsupported("a float of a precision", i64::from(other))),
@@ -89,33 +93,44 @@ fn read_schema<A: Allocator + Clone>(schema: Tab<'_>, alloc: &A) -> Result<Schem
         return Err(IpcError::Unsupported { field: None, what: "a big-endian schema", code: 1 });
     }
     let tables = schema.tables(1)?;
-    let mut fields = Vec::with_capacity_in(tables.len(), alloc.clone());
-    let mut leaves = Vec::with_capacity_in(tables.len(), alloc.clone());
+    let mut fields = Vec::with_capacity_in(tables.len().min(256), alloc.clone());
+    let mut leaves = Vec::with_capacity_in(tables.len().min(256), alloc.clone());
     for at in 0..tables.len() {
         let field = tables.nth(at)?;
         let name = Name::Owned(String::from_str_in(field.string(0)?.unwrap_or(""), alloc.clone()));
         let nullable = field.bool(1)?;
         let tag = field.u8(2, 0)?;
+        let table = field.table(3)?.ok_or(IpcError::Corrupt { field: Some(at), what: "a missing field type" })?;
+        let children = field.tables(5)?;
         let (ty, leaf) = if tag == ty::LIST {
-            let children = field.tables(5)?;
+            if field.table(4)?.is_some() {
+                return Err(IpcError::Unsupported { field: Some(at), what: "a dictionary of lists", code: i64::from(tag) });
+            }
             if children.len() != 1 {
                 return Err(IpcError::Corrupt { field: Some(at), what: "a list of other than one child" });
             }
             let item = children.nth(0)?;
-            let (scalar, phys) = leaf_of(at, item.u8(2, 0)?, item.table(3)?, item.table(4)?)?;
-            if item.u8(2, 0)? == ty::LIST {
+            let item_tag = item.u8(2, 0)?;
+            if item_tag == ty::LIST {
                 return Err(IpcError::Unsupported { field: Some(at), what: "a list of lists", code: i64::from(ty::LIST) });
             }
+            if item.tables(5)?.len() != 0 {
+                return Err(IpcError::Corrupt { field: Some(at), what: "a scalar item with children" });
+            }
+            let (scalar, phys) = leaf_of(at, item_tag, item.table(3)?, item.table(4)?)?;
             (Type::List(scalar), Leaf { phys, list: true })
         } else {
-            let (scalar, phys) = leaf_of(at, tag, field.table(3)?, field.table(4)?)?;
+            if children.len() != 0 {
+                return Err(IpcError::Corrupt { field: Some(at), what: "a scalar field with children" });
+            }
+            let (scalar, phys) = leaf_of(at, tag, Some(table), field.table(4)?)?;
             (Type::One(scalar), Leaf { phys, list: false })
         };
         fields.push(Field { name, ty, nullable });
         leaves.push(leaf);
     }
     let pairs = schema.tables(2)?;
-    let mut metadata = Vec::with_capacity_in(pairs.len(), alloc.clone());
+    let mut metadata = Vec::with_capacity_in(pairs.len().min(256), alloc.clone());
     for at in 0..pairs.len() {
         let pair = pairs.nth(at)?;
         let key = String::from_str_in(pair.string(0)?.unwrap_or(""), alloc.clone());
@@ -131,8 +146,6 @@ struct Parts<'a> {
     nodes: &'a [u8],
     buffers: &'a [u8],
     body: &'a [u8],
-    node: usize,
-    buffer: usize,
 }
 
 impl<'a> Parts<'a> {
@@ -141,32 +154,38 @@ impl<'a> Parts<'a> {
             return Err(IpcError::Unsupported { field: None, what: "a compressed record batch", code: 0 });
         }
         let rows = usize::try_from(record.i64(0, 0)?).map_err(|_| IpcError::Corrupt { field: None, what: "a negative row count" })?;
-        Ok(Parts { rows, nodes: record.structs(1, 16)?, buffers: record.structs(2, 16)?, body, node: 0, buffer: 0 })
+        Ok(Parts { rows, nodes: record.structs(1, 16)?, buffers: record.structs(2, 16)?, body })
+    }
+
+    fn finish(self) -> Result<(), IpcError> {
+        if !self.nodes.is_empty() || !self.buffers.is_empty() {
+            return Err(IpcError::Corrupt { field: None, what: "unused field nodes or buffers" });
+        }
+        Ok(())
     }
 
     /// The next field node: its rows and nulls.
     fn node(&mut self, field: usize) -> Result<(usize, usize), IpcError> {
-        let at = 16 * self.node;
-        if at >= self.nodes.len() {
-            return Err(IpcError::Corrupt { field: Some(field), what: "fewer field nodes than fields" });
-        }
-        self.node += 1;
+        let (node, rest) = self.nodes.split_at_checked(16)
+            .ok_or(IpcError::Corrupt { field: Some(field), what: "fewer field nodes than fields" })?;
+        self.nodes = rest;
         let corrupt = IpcError::Corrupt { field: Some(field), what: "a negative length or null count" };
-        let rows = usize::try_from(i64_of(self.nodes, at)?).map_err(|_| corrupt)?;
-        let nulls = usize::try_from(i64_of(self.nodes, at + 8)?).map_err(|_| corrupt)?;
+        let rows = usize::try_from(i64_of(node, 0)?).map_err(|_| corrupt)?;
+        let nulls = usize::try_from(i64_of(node, 8)?).map_err(|_| corrupt)?;
+        if nulls > rows {
+            return Err(IpcError::Corrupt { field: Some(field), what: "more nulls than rows" });
+        }
         Ok((rows, nulls))
     }
 
     /// The next buffer's bytes.
     fn buffer(&mut self, field: usize) -> Result<&'a [u8], IpcError> {
-        let at = 16 * self.buffer;
-        if at >= self.buffers.len() {
-            return Err(IpcError::Corrupt { field: Some(field), what: "fewer buffers than its fields have" });
-        }
-        self.buffer += 1;
+        let (buffer, rest) = self.buffers.split_at_checked(16)
+            .ok_or(IpcError::Corrupt { field: Some(field), what: "fewer buffers than its fields have" })?;
+        self.buffers = rest;
         let corrupt = IpcError::Corrupt { field: Some(field), what: "a buffer past its message's body" };
-        let offset = usize::try_from(i64_of(self.buffers, at)?).map_err(|_| corrupt)?;
-        let len = usize::try_from(i64_of(self.buffers, at + 8)?).map_err(|_| corrupt)?;
+        let offset = usize::try_from(i64_of(buffer, 0)?).map_err(|_| corrupt)?;
+        let len = usize::try_from(i64_of(buffer, 8)?).map_err(|_| corrupt)?;
         let end = offset.checked_add(len).ok_or(corrupt)?;
         self.body.get(offset..end).ok_or(corrupt)
     }
@@ -177,7 +196,7 @@ impl<'a> Parts<'a> {
         if bytes.len() < rows.div_ceil(8) {
             return Err(IpcError::Corrupt { field: Some(field), what: "a bitmap shorter than its rows" });
         }
-        let mut out = Vec::with_capacity_in(rows, alloc.clone());
+        let mut out = Vec::with_capacity_in(rows.min(4096), alloc.clone());
         for row in 0..rows {
             out.push(bytes[row / 8] >> (row % 8) & 1 == 1);
         }
@@ -187,19 +206,27 @@ impl<'a> Parts<'a> {
     /// A validity buffer: `None` when no row is null (its bytes may be absent then).
     fn validity<A: Allocator + Clone>(&mut self, rows: usize, nulls: usize, field: usize, alloc: &A) -> Result<Option<Vec<bool, A>>, IpcError> {
         if nulls == 0 {
-            self.buffer(field)?;
+            let bytes = self.buffer(field)?;
+            if !bytes.is_empty() {
+                if bytes.len() < rows.div_ceil(8) || (0..rows).any(|row| bytes[row / 8] >> (row % 8) & 1 == 0) {
+                    return Err(IpcError::Corrupt { field: Some(field), what: "invalid bitmap for an all-valid field" });
+                }
+            }
             return Ok(None);
         }
-        self.bits(rows, field, alloc).map(Some)
+        let bits = self.bits(rows, field, alloc)?;
+        if bits.iter().filter(|bit| !**bit).count() != nulls {
+            return Err(IpcError::Corrupt { field: Some(field), what: "a null count inconsistent with validity bits" });
+        }
+        Ok(Some(bits))
     }
 
     /// The next buffer as `count` values of `N` bytes.
     fn fixed<const N: usize>(&mut self, count: usize, field: usize) -> Result<impl Iterator<Item = [u8; N]> + 'a, IpcError> {
         let bytes = self.buffer(field)?;
-        if count.checked_mul(N).is_none_or(|it| bytes.len() < it) {
-            return Err(IpcError::Corrupt { field: Some(field), what: "a buffer shorter than its values" });
-        }
-        Ok(bytes[..count * N].chunks_exact(N).map(|it| {
+        let values = count.checked_mul(N).and_then(|len| bytes.get(..len))
+            .ok_or(IpcError::Corrupt { field: Some(field), what: "a buffer shorter than its values" })?;
+        Ok(values.chunks_exact(N).map(|it| {
             let mut out = [0; N];
             out.copy_from_slice(it);
             out
@@ -209,12 +236,14 @@ impl<'a> Parts<'a> {
     /// `count + 1` offsets, rebased onto their first: the offsets and where they began.
     fn offsets<A: Allocator + Clone>(&mut self, count: usize, field: usize, alloc: &A) -> Result<(Vec<u32, A>, usize), IpcError> {
         let corrupt = IpcError::Corrupt { field: Some(field), what: "offsets that are negative or go down" };
-        let mut out = Vec::with_capacity_in(count + 1, alloc.clone());
+        let len = count.checked_add(1).ok_or(corrupt)?;
+        let offsets = self.fixed::<4>(len, field)?;
+        let mut out = Vec::with_capacity_in(len.min(4096), alloc.clone());
         let mut first = None;
-        for raw in self.fixed::<4>(count + 1, field)? {
+        for raw in offsets {
             let offset = usize::try_from(i32::from_le_bytes(raw)).map_err(|_| corrupt)?;
             let base = *first.get_or_insert(offset);
-            let rebased = offset.checked_sub(base).and_then(|it| u32::try_from(it).ok()).ok_or(corrupt)?;
+            let rebased = u32::try_from(offset.checked_sub(base).ok_or(corrupt)?).map_err(|_| corrupt)?;
             if out.last().is_some_and(|last| *last > rebased) {
                 return Err(corrupt);
             }
@@ -227,8 +256,9 @@ impl<'a> Parts<'a> {
     fn texts<A: Allocator + Clone>(&mut self, count: usize, field: usize, alloc: &A) -> Result<Texts<A>, IpcError> {
         let (offsets, first) = self.offsets(count, field, alloc)?;
         let data = self.buffer(field)?;
-        let end = first + offsets.last().map_or(0, |it| it.widen_to::<usize>());
-        let text = data.get(first..end).ok_or(IpcError::Corrupt { field: Some(field), what: "offsets past their text" })?;
+        let len = offsets.last().map_or(0, |it| it.widen_to::<usize>());
+        let text = data.get(first..).and_then(|bytes| bytes.get(..len))
+            .ok_or(IpcError::Corrupt { field: Some(field), what: "offsets past their text" })?;
         let text = core::str::from_utf8(text).map_err(|_| IpcError::Corrupt { field: Some(field), what: "text that is not UTF-8" })?;
         Texts::from_parts(offsets, String::from_str_in(text, alloc.clone())).map_err(|error| IpcError::Column { field, error })
     }
@@ -240,6 +270,7 @@ impl<'a> Parts<'a> {
         scalar: Scalar,
         count: usize,
         field: usize,
+        valid: Option<&[bool]>,
         dicts: &[(i64, Texts<A>)],
         alloc: &A,
     ) -> Result<Values<A>, IpcError> {
@@ -252,11 +283,18 @@ impl<'a> Parts<'a> {
             i128::from_le_bytes(bytes)
         };
         let corrupt = IpcError::Corrupt { field: Some(field), what: "an integer past its column's type" };
+        let key_validity = if matches!(phys, Phys::Dict { .. }) { valid } else { None };
         macro_rules! ints {
             ($n:literal, $signed:expr, $t:ty, $v:ident) => {{
-                let mut out = Vec::with_capacity_in(count, alloc.clone());
-                for raw in self.fixed::<$n>(count, field)? {
-                    out.push(<$t>::try_from(int(&raw, $signed)).map_err(|_| corrupt)?);
+                let values = self.fixed::<$n>(count, field)?;
+                let mut out = Vec::with_capacity_in(count.min(4096), alloc.clone());
+                for (row, raw) in values.enumerate() {
+                    // A null dictionary slot has no specified physical index.
+                    if key_validity.is_some_and(|bits| !bits[row]) {
+                        out.push(0);
+                    } else {
+                        out.push(<$t>::try_from(int(&raw, $signed)).map_err(|_| corrupt)?);
+                    }
                 }
                 Values::$v(out)
             }};
@@ -267,7 +305,8 @@ impl<'a> Parts<'a> {
                     1 => ints!(1, $signed, $t, $v),
                     2 => ints!(2, $signed, $t, $v),
                     4 => ints!(4, $signed, $t, $v),
-                    _ => ints!(8, $signed, $t, $v),
+                    8 => ints!(8, $signed, $t, $v),
+                    _ => return Err(corrupt),
                 }
             };
         }
@@ -278,13 +317,14 @@ impl<'a> Parts<'a> {
                 Scalar::I64 => by_width!(bytes, signed, i64, I64),
                 Scalar::U16 => by_width!(bytes, signed, u16, U16),
                 Scalar::U32 => by_width!(bytes, signed, u32, U32),
-                _ => by_width!(bytes, signed, u64, U64),
+                Scalar::U64 => by_width!(bytes, signed, u64, U64),
+                Scalar::Bool | Scalar::F64 | Scalar::Text | Scalar::Dict => return Err(corrupt),
             },
             Phys::F32 => Values::F64(Vec::from_iter_in(self.fixed::<4>(count, field)?.map(|it| f64::from(f32::from_le_bytes(it))), alloc.clone())),
             Phys::F64 => Values::F64(Vec::from_iter_in(self.fixed::<8>(count, field)?.map(f64::from_le_bytes), alloc.clone())),
             Phys::Utf8 => Values::Text(self.texts(count, field, alloc)?),
             Phys::Dict { id, bytes, signed } => {
-                let Values::U32(keys) = by_width!(bytes, signed, u32, U32) else { unreachable!("u32 keys are U32") };
+                let Values::U32(keys) = by_width!(bytes, signed, u32, U32) else { return Err(corrupt) };
                 let values = dicts.iter().find(|it| it.0 == id).ok_or(IpcError::NoDictionary { id })?;
                 // clone: a dictionary's values, once a batch that names it
                 Values::Dict { keys, values: values.1.clone() }
@@ -301,7 +341,7 @@ fn record<A: Allocator + Clone>(
     alloc: &A,
 ) -> Result<Batch<A>, IpcError> {
     let mut parts = Parts::of(record, body)?;
-    let mut columns = Vec::with_capacity_in(schema.fields.len(), alloc.clone());
+    let mut columns = Vec::with_capacity_in(schema.fields.len().min(256), alloc.clone());
     for (at, (field, leaf)) in schema.fields.iter().zip(schema.leaves.iter()).enumerate() {
         let (rows, nulls) = parts.node(at)?;
         if rows != parts.rows {
@@ -319,14 +359,15 @@ fn record<A: Allocator + Clone>(
                 return Err(IpcError::Unsupported { field: Some(at), what: "a list with null elements", code: 0 });
             }
             parts.validity(elements, 0, at, alloc)?;
-            let values = parts.values(leaf.phys, scalar, elements, at, dicts, alloc)?;
+            let values = parts.values(leaf.phys, scalar, elements, at, None, dicts, alloc)?;
             Column::list(offsets, valid, values)
         } else {
-            let values = parts.values(leaf.phys, scalar, rows, at, dicts, alloc)?;
+            let values = parts.values(leaf.phys, scalar, rows, at, valid.as_deref(), dicts, alloc)?;
             Column::try_new(values, valid)
         };
         columns.push(column.map_err(|error| IpcError::Column { field: at, error })?);
     }
+    parts.finish()?;
     let fields = Vec::from_iter_in(schema.fields.iter().cloned(), alloc.clone());
     Batch::try_new(fields, columns).map_err(|error| IpcError::Column { field: 0, error })
 }
@@ -346,11 +387,15 @@ fn dictionary<A: Allocator + Clone>(
     let data = batch.table(1)?.ok_or(IpcError::Corrupt { field: Some(field), what: "a dictionary batch with no data" })?;
     let mut parts = Parts::of(data, body)?;
     let (rows, nulls) = parts.node(field)?;
+    if rows != parts.rows {
+        return Err(IpcError::Corrupt { field: Some(field), what: "a dictionary length different from its batch" });
+    }
     if nulls != 0 {
         return Err(IpcError::Unsupported { field: Some(field), what: "a dictionary with null values", code: 0 });
     }
     parts.validity(rows, 0, field, alloc)?;
     let values = parts.texts(rows, field, alloc)?;
+    parts.finish()?;
     match dicts.iter_mut().find(|it| it.0 == id) {
         Some((_, old)) if delta => {
             for value in values.iter() {
@@ -372,8 +417,9 @@ enum Raw<'a> {
 
 fn raw(bytes: &[u8], at: usize) -> Result<(Raw<'_>, usize), IpcError> {
     let word = |at: usize| -> Result<[u8; 4], IpcError> {
-        let got = bytes.get(at..at + 4).ok_or(IpcError::Truncated { what: "a message's length", at })?;
-        Ok([got[0], got[1], got[2], got[3]])
+        let missing = IpcError::Truncated { what: "a message's length", at };
+        let got = bytes.get(at..).and_then(|rest| rest.get(..4)).ok_or(missing)?;
+        got.try_into().map_err(|_| missing)
     };
     let (len, meta) = match word(at)? {
         [0xFF, 0xFF, 0xFF, 0xFF] => (i32::from_le_bytes(word(at + 4)?), at + 8),
@@ -384,7 +430,9 @@ fn raw(bytes: &[u8], at: usize) -> Result<(Raw<'_>, usize), IpcError> {
     if len == 0 {
         return Ok((Raw::End, meta));
     }
-    let flat = bytes.get(meta..meta + len).ok_or(IpcError::Truncated { what: "a message's metadata", at: meta })?;
+    let truncated = IpcError::Truncated { what: "a message's metadata", at: meta };
+    let start = meta.checked_add(len).ok_or(truncated)?;
+    let flat = bytes.get(meta..start).ok_or(truncated)?;
     let message = Tab::root(flat)?;
     let version = message.i16(0, 0)?;
     if version < 3 {
@@ -393,7 +441,6 @@ fn raw(bytes: &[u8], at: usize) -> Result<(Raw<'_>, usize), IpcError> {
     let tag = message.u8(1, 0)?;
     let header = message.table(2)?;
     let body_len = usize::try_from(message.i64(3, 0)?).map_err(|_| IpcError::Corrupt { field: None, what: "a negative body length" })?;
-    let start = meta + len;
     let end = start.checked_add(body_len).ok_or(IpcError::Truncated { what: "a message's body", at: start })?;
     let body = bytes.get(start..end).ok_or(IpcError::Truncated { what: "a message's body", at: start })?;
     Ok((Raw::Message { tag, header, body }, end))
@@ -419,7 +466,10 @@ pub fn messages<A: Allocator + Clone>(bytes: &[u8], alloc: A) -> Result<Vec<Mess
         }
         out.push(match message {
             Raw::End => Message::End,
-            Raw::Message { tag: header::SCHEMA, .. } => Message::Schema,
+            Raw::Message { tag: header::SCHEMA, header: it, .. } => {
+                header(it)?;
+                Message::Schema
+            }
             Raw::Message { tag: header::DICTIONARY, header: it, body } => {
                 let it = header(it)?;
                 let data = it.table(1)?.ok_or(IpcError::Corrupt { field: None, what: "a dictionary batch with no data" })?;
@@ -447,7 +497,7 @@ impl<A: Allocator> Read<A> {
     }
 }
 
-/// One stream followed across calls, and the next one after its [`END`].
+/// One stream followed across calls, and the next one after its [`crate::END`].
 pub struct StreamReader<A: Allocator + Clone> {
     schema: Option<Schema<A>>,
     dicts: Vec<(i64, Texts<A>), A>,
@@ -460,15 +510,25 @@ impl<A: Allocator + Clone> StreamReader<A> {
         StreamReader { schema: None, dicts: Vec::new_in(alloc.clone()), streams: 0, alloc }
     }
 
-    /// The batches of `bytes`, whole messages, appended to `into`. [`END`] ends the stream;
+    /// The batches of `bytes`, whole messages, appended to `into`. [`crate::END`] ends the stream;
     /// bytes after it begin a new one, its schema first.
     pub fn read(&mut self, bytes: &[u8], into: &mut Vec<Batch<A>, A>) -> Result<(), IpcError> {
+        self.read_messages(bytes, into, false)
+    }
+
+    fn read_messages(&mut self, bytes: &[u8], into: &mut Vec<Batch<A>, A>, single: bool) -> Result<(), IpcError> {
         let mut at = 0;
         while at < bytes.len() {
             let (message, next) = raw(bytes, at)?;
             at = next;
             let (tag, header, body) = match message {
                 Raw::End => {
+                    if single {
+                        if at != bytes.len() {
+                            return Err(IpcError::Order { what: "bytes after the stream's end" });
+                        }
+                        break;
+                    }
                     if self.schema.take().is_none() {
                         return Err(IpcError::Order { what: "an end of stream before any schema" });
                     }
@@ -480,8 +540,9 @@ impl<A: Allocator + Clone> StreamReader<A> {
             let header = header.ok_or(IpcError::Corrupt { field: None, what: "a message with no header" })?;
             match (tag, &self.schema) {
                 (header::SCHEMA, None) => {
+                    let streams = self.streams.checked_add(1).ok_or(IpcError::Order { what: "too many streams" })?;
                     self.schema = Some(read_schema(header, &self.alloc)?);
-                    self.streams += 1;
+                    self.streams = streams;
                 }
                 (header::SCHEMA, Some(_)) => return Err(IpcError::Order { what: "a second schema before the stream's end" }),
                 (_, None) => return Err(IpcError::Order { what: "a batch before the stream's schema" }),
@@ -510,12 +571,11 @@ impl<A: Allocator + Clone> StreamReader<A> {
     }
 }
 
-/// One whole stream: its schema, batches and [`END`] (which may be absent at the bytes' end).
+/// One whole stream: its schema, batches and [`crate::END`] (which may be absent at the bytes' end).
 pub fn read_stream<A: Allocator + Clone>(bytes: &[u8], alloc: A) -> Result<Read<A>, IpcError> {
     let mut reader = StreamReader::new(alloc.clone());
     let mut batches = Vec::new_in(alloc.clone());
-    let body = bytes.strip_suffix(&END).unwrap_or(bytes);
-    reader.read(body, &mut batches)?;
+    reader.read_messages(bytes, &mut batches, true)?;
     let schema = reader.schema.ok_or(IpcError::Order { what: "a stream with no schema" })?;
     Ok(Read { fields: schema.fields, metadata: schema.metadata, batches })
 }
@@ -534,14 +594,26 @@ pub fn read_file<A: Allocator + Clone>(bytes: &[u8], alloc: A) -> Result<Read<A>
     let schema = read_schema(schema, &alloc)?;
     let mut dicts = Vec::new_in(alloc.clone());
     let mut batches = Vec::new_in(alloc.clone());
+    let mut previous_end = 8;
     for (slot, want) in [(2, header::DICTIONARY), (3, header::RECORD)] {
         let blocks = footer.structs(slot, 24)?;
         for block in blocks.chunks_exact(24) {
             let offset = usize::try_from(i64_of(block, 0)?).map_err(|_| IpcError::NotArrow { why: "a block at a negative offset" })?;
-            let (message, _) = raw(bytes, offset)?;
+            let bad = IpcError::NotArrow { why: "invalid block lengths or offset" };
+            let metadata = usize::try_from(i32_of(block, 8)?).map_err(|_| bad)?;
+            let body_len = usize::try_from(i64_of(block, 16)?).map_err(|_| bad)?;
+            let end = offset.checked_add(metadata).and_then(|at| at.checked_add(body_len)).ok_or(bad)?;
+            if offset < previous_end || end > start {
+                return Err(bad);
+            }
+            previous_end = end;
+            let (message, next) = raw(&bytes[..end], offset)?;
             let Raw::Message { tag, header: Some(header), body } = message else {
                 return Err(IpcError::Corrupt { field: None, what: "a block that is no message" });
             };
+            if next != end || body.len() != body_len {
+                return Err(bad);
+            }
             if tag != want {
                 return Err(IpcError::Corrupt { field: None, what: "a block of another message than its list's" });
             }

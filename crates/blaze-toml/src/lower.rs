@@ -51,7 +51,7 @@ impl Item<'_, '_, '_> {
                     build.start_list(0);
                     true
                 }
-                _ => {
+                Kind::String | Kind::Integer | Kind::Float | Kind::Bool | Kind::Datetime => {
                     build.value(leaf(item, alloc.clone()));
                     false
                 }

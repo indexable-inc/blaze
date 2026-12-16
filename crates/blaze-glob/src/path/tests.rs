@@ -128,6 +128,19 @@ fn posix_classes_and_characters() {
 }
 
 #[test]
+fn hyphen_before_named_class_is_literal() {
+    let class = pat("[é-[:digit:]]");
+    for ch in ["é", "-", "7"] {
+        assert!(class.matches(ch), "{ch}");
+    }
+    assert!(!class.matches("i"));
+    assert!(!pat("[!é-[:digit:]]").matches("7"));
+    assert!(pat(r"[é\-[:digit:]]").matches("-"));
+    assert!(pat("[A-[:x]").matches("B"));
+    assert_eq!(PathPattern::new("[é-[:oops:]]"), Err(PathPatternError::UnknownClass { at: 4 }));
+}
+
+#[test]
 fn refusals_name_their_offset() {
     assert_eq!(PathPattern::new(""), Err(PathPatternError::Empty));
     assert_eq!(PathPattern::new("a[bc"), Err(PathPatternError::UnclosedClass { at: 1 }));

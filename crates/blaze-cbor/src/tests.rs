@@ -324,6 +324,40 @@ fn the_field_reader_reads_records() {
 }
 
 #[test]
+fn field_lengths_require_whole_pairs_and_checked_ranges() {
+    let mut r = Reader::new(&[0xa2, 0, 1, 2]);
+    assert_eq!(r.map(2, "cap"), Err(Error { at: 0, why: why::MAP_PAST_INPUT }));
+    assert_eq!(r.at(), 0);
+    let mut r = Reader::new(&[0xa1, 0, 1]);
+    assert_eq!(r.map(1, "cap"), Ok(1));
+    assert_eq!(r.take(usize::MAX), Err(Error { at: 1, why: why::END_IN_VALUE }));
+    assert_eq!(r.at(), 1);
+    assert_eq!(r.take(2).unwrap(), &[0, 1]);
+}
+
+#[test]
+fn rejected_values_do_not_advance_the_stream() {
+    let frame = Frame::with_reserve(1usize << 20, Tag::Codegen).expect("reserve");
+    let erased = Erased::new(&frame);
+    let alloc = erased.handle();
+    for (text, events, at, why) in [
+        ("", 0, 0, why::END_AT_VALUE),
+        ("81 ff", 1, 1, why::INDEFINITE),
+        ("a1 60 61 ff", 2, 2, why::NOT_UTF8),
+    ] {
+        let bytes = hex(text, alloc);
+        let mut decoder = Decoder::new_in(&bytes, Limits::DEFAULT, alloc).unwrap();
+        for _ in 0..events {
+            assert!(decoder.next().unwrap().is_some());
+        }
+        for _ in 0..2 {
+            assert_eq!(decoder.next(), Err(Error { at, why }));
+            assert_eq!(decoder.at(), at);
+        }
+    }
+}
+
+#[test]
 fn events_stream_both_ways() {
     let frame = Frame::with_reserve(4usize << 30, Tag::Codegen).expect("reserve");
     let erased = Erased::new(&frame);
@@ -369,6 +403,7 @@ fn events_stream_both_ways() {
     assert_eq!(e.event(&Event::EndList).unwrap_err().what, StreamWhat::Unbalanced);
     e.event(&Event::Key("aa")).unwrap();
     e.event(&Event::Bool(true)).unwrap();
+    assert_eq!(e.event(&Event::Key("ab")).unwrap_err().what, StreamWhat::TooMany);
     e.event(&Event::EndMap).unwrap();
     assert_eq!(e.event(&Event::Null).unwrap_err().what, StreamWhat::AfterEnd);
     e.finish().unwrap();
@@ -508,7 +543,7 @@ fn has_nan(v: &Value<Alloc<'_>>) -> bool {
         Value::Float(x) => x.is_nan(),
         Value::List(list) => list.iter().any(has_nan),
         Value::Map(map) => map.iter().any(|(_, v)| has_nan(v)),
-        _ => false,
+        Value::Null | Value::Bool(_) | Value::Int(_) | Value::Text(_) | Value::Bytes(_) => false,
     }
 }
 
@@ -579,7 +614,7 @@ fn depth_of(v: &Value<Alloc<'_>>) -> usize {
     match v {
         Value::List(list) => 1 + list.iter().map(depth_of).max().unwrap_or(0),
         Value::Map(map) => 1 + map.iter().map(|(_, v)| depth_of(v)).max().unwrap_or(0),
-        _ => 0,
+        Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Text(_) | Value::Bytes(_) => 0,
     }
 }
 

@@ -168,6 +168,12 @@ pub fn write_into<'a, A: Allocator>(
 
     loop {
         if let Some(current) = pending.take() {
+            if depth >= options.most_depth && matches!(current, Value::List(_) | Value::Map(_)) {
+                return Err(WriteError {
+                    path: format_write_path(&stack, options.keys, alloc),
+                    what: WriteWhat::TooDeep { most: options.most_depth },
+                });
+            }
             match current {
                 Value::Null => out.push_str("null"),
                 Value::Bool(true) => out.push_str("true"),
@@ -198,12 +204,6 @@ pub fn write_into<'a, A: Allocator>(
                         stack.push(WriteFrame::Table { items, cols, row: 0, col: 0, in_row: false });
                         depth += 1;
                     } else {
-                        if depth.saturating_add(1) > options.most_depth {
-                            return Err(WriteError {
-                                path: format_write_path(&stack, options.keys, alloc),
-                                what: WriteWhat::TooDeep { most: options.most_depth },
-                            });
-                        }
                         out.push('[');
                         stack.push(WriteFrame::List { items, next: 0 });
                         depth += 1;
@@ -213,12 +213,6 @@ pub fn write_into<'a, A: Allocator>(
                     if map.is_empty() {
                         out.push_str("{}");
                     } else {
-                        if depth.saturating_add(1) > options.most_depth {
-                            return Err(WriteError {
-                                path: format_write_path(&stack, options.keys, alloc),
-                                what: WriteWhat::TooDeep { most: options.most_depth },
-                            });
-                        }
                         out.push('{');
                         stack.push(WriteFrame::Map { map, next: 0 });
                         depth += 1;
@@ -338,7 +332,7 @@ fn detect_table<'v, 'a, A: Allocator>(
     let min_coverage_pct = match options.tables {
         TableMode::Off => return None,
         TableMode::HomogeneousOnly => 100u8,
-        TableMode::Auto { min_coverage_pct } => min_coverage_pct.min(100),
+        TableMode::Auto { min_coverage_pct } => min_coverage_pct,
     };
     if items.is_empty() {
         return None;
@@ -405,23 +399,10 @@ fn detect_table<'v, 'a, A: Allocator>(
     }
 }
 
-fn meets_coverage(total_present: usize, total_cells: usize, min_coverage_pct: u8) -> bool {
-    let pct = usize::from(min_coverage_pct);
-    if pct == 0 {
-        return true;
-    }
-    if pct >= 100 {
-        return total_present == total_cells;
-    }
-    match (total_present.checked_mul(100), total_cells.checked_mul(pct)) {
-        (Some(lhs), Some(rhs)) => lhs >= rhs,
-        _ => {
-            // Overflow-safe fallback for gigantic counts: compare after scaling down by 100.
-            let lhs = total_present / 100;
-            let rhs = (total_cells / 100).saturating_mul(pct);
-            lhs >= rhs
-        }
-    }
+pub(super) fn meets_coverage(total_present: usize, total_cells: usize, min_coverage_pct: u8) -> bool {
+    let present = u128::try_from(total_present).expect("usize fits in u128");
+    let cells = u128::try_from(total_cells).expect("usize fits in u128");
+    present * 100 >= cells * u128::from(min_coverage_pct.min(100))
 }
 
 fn format_write_path<'v, 'a, A: Allocator>(
@@ -435,31 +416,25 @@ fn format_write_path<'v, 'a, A: Allocator>(
         match frame {
             WriteFrame::List { next: 0, .. } | WriteFrame::Map { next: 0, .. } => {}
             WriteFrame::List { next, .. } => {
-                if let Ok(next_before) = write_step(&mut out, Step::Index(*next - 1), before) {
-                    before = next_before;
-                }
+                before = write_step(&mut out, Step::Index(*next - 1), before).expect("String writes are infallible");
             }
             WriteFrame::Map { map, next } => {
                 let entry = match keys {
                     KeyOrder::Sorted => map.sorted_at(*next - 1),
                     KeyOrder::Insertion => map.entry_at(*next - 1),
                 };
-                if let Some((key, _)) = entry
-                    && let Ok(next_before) = write_step(&mut out, Step::Key(key), before)
-                {
-                    before = next_before;
+                if let Some((key, _)) = entry {
+                    before = write_step(&mut out, Step::Key(key), before).expect("String writes are infallible");
                 }
             }
             WriteFrame::Table { cols, row, col, in_row, .. } => {
                 if *in_row {
-                    if let Ok(next_before) = write_step(&mut out, Step::Index(*row), before) {
-                        before = next_before;
-                    }
-                    if *col > 0
-                        && let Some(&col_name) = cols.get(*col - 1)
-                        && let Ok(next_before) = write_step(&mut out, Step::Key(col_name), before)
-                    {
-                        before = next_before;
+                    before = write_step(&mut out, Step::Index(*row), before).expect("String writes are infallible");
+                    if *col > 0 {
+                        if let Some(&col_name) = cols.get(*col - 1) {
+                            before = write_step(&mut out, Step::Key(col_name), before)
+                                .expect("String writes are infallible");
+                        }
                     }
                 }
             }
@@ -470,9 +445,12 @@ fn format_write_path<'v, 'a, A: Allocator>(
 
 fn write_indent(out: &mut String<Alloc<'_>>, indent: u8, depth: usize) {
     out.push('\n');
-    let spaces = depth.saturating_mul(usize::from(indent));
-    for _ in 0..spaces {
-        out.push(' ');
+    const SPACES: &str = "                                ";
+    let mut spaces = depth.saturating_mul(usize::from(indent));
+    while spaces > 0 {
+        let count = spaces.min(SPACES.len());
+        out.push_str(&SPACES[..count]);
+        spaces -= count;
     }
 }
 
@@ -528,17 +506,15 @@ fn write_quoted(text: &str, out: &mut String<Alloc<'_>>) {
             0x00..=0x1F => "",
             _ => continue,
         };
-        if let Some(chunk) = text.get(run..i) {
-            out.push_str(chunk);
-        }
+        // Each run starts at zero or just after an escaped ASCII byte.
+        // The match above stops only at ASCII, so both ends are scalar boundaries.
+        out.push_str(&text[run..i]);
         match short.is_empty() {
             true => blaze_own::format_into!(out, "\\u{{{b:x}}}"),
             false => out.push_str(short),
         }
         run = i + 1;
     }
-    if let Some(tail) = text.get(run..) {
-        out.push_str(tail);
-    }
+    out.push_str(&text[run..]);
     out.push('"');
 }

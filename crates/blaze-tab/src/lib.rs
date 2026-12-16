@@ -54,7 +54,7 @@
 //!    dependencies (`#![no_std]`, `#![blaze::sans_io]`).
 
 #![no_std]
-#![feature(register_tool, custom_inner_attributes)]
+#![feature(allocator_api, register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
@@ -93,7 +93,8 @@ pub enum Duplicates {
 /// Bounds a read holds untrusted text to, and the duplicate-key policy.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Limits {
-    /// Maximum input length in bytes ([`What::TooLarge`] past it); at least 1.
+    /// Raw input byte limit, at least 1. Column keys copied into rows share a separate
+    /// budget of 16 times this limit or 64 KiB, whichever is larger.
     pub most_bytes: usize,
     /// Maximum nested containers open at once ([`What::TooDeep`] past it); at least 1.
     ///
@@ -189,7 +190,7 @@ impl fmt::Display for Expected {
 pub enum What {
     /// Input bytes are not valid UTF-8 from this byte offset.
     Utf8,
-    /// Input exceeds [`Limits::most_bytes`].
+    /// Raw input or expanded column keys exceed their respective byte budget.
     TooLarge { len: usize, most: usize },
     /// Container nesting exceeds [`Limits::most_depth`].
     TooDeep { most: usize },
@@ -233,7 +234,7 @@ impl fmt::Display for What {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             What::Utf8 => f.write_str("the text is not valid UTF-8"),
-            What::TooLarge { len, most } => write!(f, "the text is {len} bytes, past the limit of {most}"),
+            What::TooLarge { len, most } => write!(f, "input or expanded keys reached {len} bytes, past the limit of {most}"),
             What::TooDeep { most } => write!(f, "nesting exceeds limit of {most} containers"),
             What::End { expected } => write!(f, "unexpected end of text where {expected} was wanted"),
             What::Unexpected { found, expected } => write!(f, "{found:?} where {expected} was wanted"),
@@ -302,10 +303,10 @@ impl<A: Allocator> core::error::Error for ReadError<A> {}
 /// scalar values (bytes that are not UTF-8 continuation bytes `0b10xxxxxx`).
 pub fn line_col(text: &[u8], at: usize) -> (usize, usize) {
     let clamped = at.min(text.len());
-    let before = text.get(..clamped).unwrap_or(text);
+    let before = &text[..clamped];
     let line_start = before.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
     let line = 1 + before.iter().filter(|&&b| b == b'\n').count();
-    let tail = before.get(line_start..).unwrap_or(&[]);
+    let tail = &before[line_start..];
     let col = 1 + tail.iter().filter(|&&b| b & 0xC0 != 0x80).count();
     (line, col)
 }

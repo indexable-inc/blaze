@@ -46,6 +46,10 @@ fn patterns_match_as_glob_s_do() {
         ("a/**", "a/", true),
         ("a/**", "a/x/y", true),
         ("a/**/**/b", "a/b", true),
+        ("**/**/**/β", "é/x/β", true),
+        ("**/**/**/β", "é/xβ", false),
+        ("{a,b}", "{a,b}", true),
+        ("{a,b}", "a", false),
         ("**/", "a", true),
         ("**/", "a/b", true),
         ("a/**", "a/xyz", true),
@@ -103,21 +107,23 @@ fn naive(pattern: &Pattern<'_, Global>, text: &str) -> bool {
                 Token::AnySequence | Token::AnyRecursiveSequence => {
                     match from(&tokens[at + 1..], text.clone()) {
                         Got::Sub => {}
-                        got => return got,
+                        Got::Match => return Got::Match,
+                        Got::Entire => return Got::Entire,
                     }
                     while let Some(c) = text.next() {
-                        if *token == Token::AnyRecursiveSequence && !is_separator(c) {
+                        if matches!(token, Token::AnyRecursiveSequence) && !is_separator(c) {
                             continue;
                         }
                         match from(&tokens[at + 1..], text.clone()) {
                             Got::Sub => {}
-                            got => return got,
+                            Got::Match => return Got::Match,
+                            Got::Entire => return Got::Entire,
                         }
                     }
                 }
-                one => {
+                Token::Char(_) | Token::AnyChar | Token::AnyWithin(_) | Token::AnyExcept(_) => {
                     let Some(c) = text.next() else { return Got::Entire };
-                    let takes = match one {
+                    let takes = match token {
                         Token::Char(it) => *it == c,
                         Token::AnyChar => true,
                         Token::AnyWithin(classes) => Class::holds(classes, c),

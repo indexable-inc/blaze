@@ -98,9 +98,28 @@ fn big_numbers_are_exact_or_refused() {
 }
 
 #[test]
+fn number_limits_stop_each_run_and_errors_are_terminal() {
+    let limits = Limits { most_number_len: 4, ..Limits::SHIPPED };
+    for text in ["12345.", "1.234e", "1e+23"] {
+        assert_eq!(read_in(text.as_bytes(), limits, heap()).unwrap_err().what, What::NumberTooLong { most: 4 });
+    }
+    assert!(read_in(b"1e+2", limits, heap()).is_ok());
+    for text in ["1e400 null", "18446744073709551616 true", r#"{"bad" "ok":1}"#] {
+        let mut reader = Reader::new_in(text.as_bytes(), Limits::SHIPPED, heap()).unwrap();
+        if text.starts_with('{') {
+            assert!(matches!(reader.next(), Ok(Some(crate::Item { event: Event::StartMap, .. }))));
+        }
+        let first = reader.next().unwrap_err();
+        assert_eq!(reader.next(), Err(first));
+    }
+}
+
+#[test]
 fn escapes_and_surrogate_pairs() {
     assert_eq!(read(r#""\"\\\/\b\f\n\r\té\u0000""#), value!(in heap(); "\"\\/\u{8}\u{c}\n\r\té\u{0}"));
-    assert_eq!(read(r#""😀""#), value!(in heap(); "\u{1F600}"));
+    assert_eq!(read(r#""\uD83D\uDE00""#), value!(in heap(); "\u{1F600}"));
+    assert_eq!(refused(r#""\uD83D\ué000""#.as_bytes()).what, What::LoneSurrogate);
+    assert_eq!(refused(r#"{"😀":1,"\uD83D\uDE00":2}"#.as_bytes()).what, What::DuplicateKey);
     assert_eq!(read(r#""😀""#), value!(in heap(); "\u{1F600}"));
     assert_eq!(read("\"é😀\""), value!(in heap(); "é😀"));
     assert_eq!(refused(br#""\ud800""#), Error { at: 1, what: What::LoneSurrogate });
@@ -241,6 +260,39 @@ fn the_writer_is_deterministic() {
 }
 
 #[test]
+fn pretty_indent_tracks_each_level_past_shipped_depth() {
+    let limits = Limits { most_depth: 256, ..Limits::SHIPPED };
+    let input = nested_text(256);
+    let v = read_in(input.as_bytes(), limits, heap()).unwrap();
+    let text = to_string_in(&v, WriteOptions::PRETTY, heap()).unwrap();
+    for (line, content) in text.as_str().lines().enumerate() {
+        let depth = 256 - line.abs_diff(256);
+        assert_eq!(content.len() - content.trim_start().len(), 2 * depth);
+    }
+    assert_eq!(compact(&read_in(text.as_bytes(), limits, heap()).unwrap()), input);
+}
+
+#[test]
+fn custom_base64_symbols_cannot_break_json_strings() {
+    use blaze_base64::{Alphabet, Engine, Padding};
+    const SPECIAL: Alphabet = Alphabet::new(b"\"\\\nDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/");
+    const INVALID: Alphabet = Alphabet::new(b"\xffBCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/");
+    let mut bytes = blaze_own::Vec::new_in(heap());
+    // Symbols 0, 1, 2, 0 followed by a full chunk boundary and a padded tail.
+    bytes.extend_from_slice(&[0, 16, 128]);
+    bytes.extend_from_slice(&[0; 46]);
+    let value = V::Bytes(bytes);
+    let options = |alphabet: &'static Alphabet| WriteOptions {
+        bytes: BytesAs::Base64(Engine::new(alphabet, Padding::Padded)),
+        ..WriteOptions::COMPACT
+    };
+    let text = to_string_in(&value, options(&SPECIAL), heap()).unwrap();
+    let decoded = format!("\"\\\n{}==", "\"".repeat(63));
+    assert_eq!(read(text.as_str()), V::Text(String::from_str_in(&decoded, heap())));
+    assert_eq!(to_string_in(&value, options(&INVALID), heap()).unwrap_err().what, Unwritable::Bytes);
+}
+
+#[test]
 fn what_json_cannot_say_is_refused_by_path() {
     let mut bytes = blaze_own::Vec::new_in(heap());
     bytes.extend_from_slice(b"hi");
@@ -263,7 +315,8 @@ fn the_reader_streams_events() {
     while let Some(item) = reader.next().unwrap() {
         let shown = match item.event {
             Event::Key(k) | Event::Text(k) => format!("{}:{}{}", item.at, k.raw(), if k.as_plain().is_some() { "" } else { "*" }),
-            other => format!("{}:{other:?}", item.at),
+            Event::Null | Event::Bool(_) | Event::Int(_) | Event::Float(_) |
+            Event::StartList | Event::EndList | Event::StartMap | Event::EndMap => format!("{}:{:?}", item.at, item.event),
         };
         seen.push(shown);
     }
@@ -479,7 +532,7 @@ fn depth_of(v: &V) -> usize {
     match v {
         Value::List(list) => 1 + list.iter().map(depth_of).max().unwrap_or(0),
         Value::Map(map) => 1 + map.iter().map(|(_, v)| depth_of(v)).max().unwrap_or(0),
-        _ => 0,
+        Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Text(_) | Value::Bytes(_) => 0,
     }
 }
 
@@ -489,7 +542,7 @@ fn longest_number(v: &V) -> usize {
         Value::Int(_) | Value::Float(_) => compact(v).len(),
         Value::List(list) => list.iter().map(longest_number).max().unwrap_or(0),
         Value::Map(map) => map.iter().map(|(_, v)| longest_number(v)).max().unwrap_or(0),
-        _ => 0,
+        Value::Null | Value::Bool(_) | Value::Text(_) | Value::Bytes(_) => 0,
     }
 }
 

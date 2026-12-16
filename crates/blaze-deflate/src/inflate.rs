@@ -29,7 +29,7 @@
 //! buffer refilled by one unaligned 8-byte load; an 11-bit literal/length table and an 8-bit
 //! distance table with subtables behind them ([`crate::fast`]), each entry packed with the
 //! symbol's byte or base, extra bits and code length; two literals per refill; no bounds
-//! checked inside, because it runs only while 8 bytes of input and a match plus 16 bytes of
+//! checked inside, because it runs only while 8 bytes of input and a full match of
 //! output remain and every limit is a match away; matches copied 16 bytes at a time, distance 1
 //! as a fill and shorter distances doubled first. The careful decoder takes the tails, block
 //! headers and every error, and is the twin the tests hold it equal to (equal bytes, equal
@@ -109,6 +109,7 @@ pub struct Fed {
 /// A canonical Huffman decoder: counts per length, symbols sorted by code, and the first-level
 /// table (`symbol | length << 16`, 0 for a code longer than [`FAST_BITS`] or for no code).
 struct Huffman {
+    max_len: u32,
     counts: [u16; 16],
     symbols: [u16; 288],
     fast: [u32; FAST_SIZE],
@@ -125,15 +126,21 @@ enum Decoded {
 }
 
 impl Huffman {
-    const EMPTY: Huffman = Huffman { counts: [0; 16], symbols: [0; 288], fast: [0; FAST_SIZE] };
+    const EMPTY: Huffman = Huffman { max_len: 0, counts: [0; 16], symbols: [0; 288], fast: [0; FAST_SIZE] };
 
     /// The code of `lens` (one length per symbol, 0 for none). An oversubscribed code is refused,
     /// and an incomplete one too but for zlib's exceptions: one code of length 1 for literals or
     /// distances, and no code at all for distances (a block of literals only).
     fn build(&mut self, lens: &[u8], tree: Tree) -> Result<(), Why> {
+        if lens.len() > self.symbols.len() {
+            return Err(Why::Oversubscribed(tree));
+        }
         self.counts = [0; 16];
+        self.max_len = 0;
         for &len in lens {
-            self.counts[usize::from(len)] += 1;
+            let count = self.counts.get_mut(usize::from(len)).ok_or(Why::BadCode(tree))?;
+            *count += 1;
+            self.max_len = self.max_len.max(u32::from(len));
         }
         self.counts[0] = 0;
         let mut left: i32 = 1;
@@ -192,7 +199,9 @@ impl Huffman {
             };
         }
         let (mut code, mut first, mut index) = (0i32, 0i32, 0i32);
-        for len in 1..=15u32 {
+        // Empty and one-bit trees have holes. Once known invalid, a prefix
+        // cannot be repaired by fetching more bytes from the next frame.
+        for len in 1..=self.max_len {
             if len > have {
                 return Decoded::More;
             }
@@ -253,6 +262,7 @@ enum State {
     Lengths { have: u16 },
     Codes,
     Done,
+    Failed(Why),
 }
 
 /// Where decoded bytes go, and where a match's earlier bytes are read from: the seam between
@@ -424,6 +434,7 @@ struct Core<P> {
     hclen: u16,
     /// Bytes of input taken.
     taken: u64,
+    window: usize,
     limits: Limits,
     /// Whole bytes the bit buffer read past the final block.
     tail: [u8; 8],
@@ -449,6 +460,7 @@ impl<P: Planted<DeflatePlant>> Core<P> {
             hdist: 0,
             hclen: 0,
             taken: 0,
+            window: WINDOW,
             limits,
             tail: [0; 8],
             tail_len: 0,
@@ -458,8 +470,17 @@ impl<P: Planted<DeflatePlant>> Core<P> {
     fn finish(&self) -> Result<(), Error> {
         match self.state {
             State::Done => Ok(()),
-            _ => Err(Error::new(Format::Deflate, self.taken, Why::Truncated)),
+            State::Failed(why) => Err(Error::new(Format::Deflate, self.taken, why)),
+            State::Header | State::StoredHeader | State::Stored { .. } | State::TableHeader
+            | State::Precode { .. } | State::Lengths { .. } | State::Codes => {
+                Err(Error::new(Format::Deflate, self.taken, Why::Truncated))
+            }
         }
+    }
+
+    fn fail(&mut self, why: Why) -> Error {
+        self.state = State::Failed(why);
+        Error::new(Format::Deflate, self.taken, why)
     }
 
     fn tail(&self) -> &[u8] {
@@ -471,11 +492,11 @@ impl<P: Planted<DeflatePlant>> Core<P> {
             self.bits |= u64::from(input[*at]) << self.nbits;
             self.nbits += 8;
             *at += 1;
-            self.taken += 1;
+            self.taken = self.taken.saturating_add(1);
         }
     }
 
-    /// The low `n` bits (at most 32), taken.
+    /// Consume up to 48 bits of a match. Only fields up to 32 bits use the result.
     fn take(&mut self, n: u32) -> u32 {
         let value = (self.bits & ((1u64 << n) - 1)) as u32;
         self.bits >>= n;
@@ -502,7 +523,7 @@ impl<P: Planted<DeflatePlant>> Core<P> {
 
     /// Whether `more` bytes of output are within the limits.
     fn room(&self, more: u64) -> Result<(), Why> {
-        let output = self.written + more;
+        let output = self.written.checked_add(more).ok_or(Why::OutputOver { most: self.limits.most_out })?;
         if output > self.limits.most_out {
             return Err(Why::OutputOver { most: self.limits.most_out });
         }
@@ -517,6 +538,7 @@ impl<P: Planted<DeflatePlant>> Core<P> {
         loop {
             match self.state {
                 State::Done => return Ok(()),
+                State::Failed(why) => return Err(why),
                 State::Header => {
                     self.refill(input, at);
                     if self.nbits < 3 {
@@ -581,7 +603,7 @@ impl<P: Planted<DeflatePlant>> Core<P> {
                     if n == 0 {
                         return Ok(());
                     }
-                    self.taken += n as u64;
+                    self.taken = self.taken.saturating_add(n as u64);
                     self.room(n as u64)?;
                     out.put_bytes(self.written, &input[*at..*at + n])?;
                     self.written += n as u64;
@@ -596,7 +618,8 @@ impl<P: Planted<DeflatePlant>> Core<P> {
                     self.hlit = self.take(5) as u16 + 257;
                     self.hdist = self.take(5) as u16 + 1;
                     self.hclen = self.take(4) as u16 + 4;
-                    if self.hlit > 286 || self.hdist > 30 {
+                    // HDIST spans 1..=32. Symbols 30 and 31 are illegal only if used.
+                    if self.hlit > 286 {
                         return Err(Why::TooManyCodes { literals: self.hlit, distances: self.hdist });
                     }
                     self.tables.pre_lens = [0; 19];
@@ -685,10 +708,10 @@ impl<P: Planted<DeflatePlant>> Core<P> {
     /// The symbols of a Huffman block, to its end (`true`) or the input's (`false`).
     fn codes<O: Out>(&mut self, input: &[u8], at: &mut usize, out: &mut O) -> Result<bool, Why> {
         loop {
-            if self.path == Path::Fast
-                && let Some(flat) = out.flat()
-            {
-                self.fast_codes(input, at, flat);
+            if self.path == Path::Fast {
+                if let Some(flat) = out.flat() {
+                    self.fast_codes(input, at, flat);
+                }
             }
             self.refill(input, at);
             out.make_room(self.written)?;
@@ -734,8 +757,9 @@ impl<P: Planted<DeflatePlant>> Core<P> {
                 return Ok(false);
             }
             let distance = usize::from(DIST_BASE[usize::from(dsym)]) + ((rest >> dlen) & ((1 << dist_extra) - 1)) as usize;
-            if distance as u64 > self.written {
-                return Err(Why::TooFar { distance: distance as u32, have: self.written });
+            let available = self.written.min(self.window as u64);
+            if distance == 0 || distance as u64 > available {
+                return Err(Why::TooFar { distance: distance as u32, have: available });
             }
             self.room(length as u64)?;
             self.take(head + dlen + dist_extra);
@@ -748,7 +772,7 @@ impl<P: Planted<DeflatePlant>> Core<P> {
     /// away that none needs checking (see [`InflateInto`]). It stops, with the state as the
     /// careful decoder would have it, before anything it does not do itself: a block's end, a
     /// code that is no code, a distance past the output, the last 8 bytes of input or the last
-    /// [`FAST_ROOM`] of output, or a bound within one match. The careful decoder takes that
+    /// [`MAX_MATCH`] of output, or a bound within one match. The careful decoder takes that
     /// symbol, with its errors, and the loop runs again after it.
     ///
     /// Its refill is the careful decoder's, done at once: the bytes that bring the buffer past
@@ -762,7 +786,7 @@ impl<P: Planted<DeflatePlant>> Core<P> {
         // Bytes taken before this call's input, so `taken` is `base + pos` throughout.
         let base = self.taken - pos as u64;
         let (most_out, ratio) = (self.limits.most_out, self.limits.most_ratio);
-        while pos + 8 <= input.len() && w + FAST_ROOM <= out.len() {
+        while pos + 8 <= input.len() && w + MAX_MATCH <= out.len() {
             let n = (64 - nbits as usize) >> 3;
             if nbits < 64 {
                 let word = u64::from_le_bytes(input[pos..pos + 8].try_into().expect("8 bytes"));
@@ -770,7 +794,7 @@ impl<P: Planted<DeflatePlant>> Core<P> {
             }
             pos += n;
             nbits += 8 * n as u32;
-            let most = (base + pos as u64).saturating_mul(ratio).saturating_add(RATIO_SLACK).min(most_out);
+            let most = base.saturating_add(pos as u64).saturating_mul(ratio).saturating_add(RATIO_SLACK).min(most_out);
             if (w + MAX_MATCH) as u64 > most {
                 break;
             }
@@ -822,7 +846,7 @@ impl<P: Planted<DeflatePlant>> Core<P> {
             let distance = (d >> 16) as usize
                 + ((rest >> dlen) as usize & ((1 << dextra) - 1))
                 + usize::from(self.plant.has(DeflatePlant::FastDistanceOffByOne));
-            if distance > w {
+            if distance == 0 || distance > w || distance > self.window {
                 break;
             }
             bits = rest >> (dlen + dextra);
@@ -835,18 +859,13 @@ impl<P: Planted<DeflatePlant>> Core<P> {
             _ => bits & ((1 << nbits) - 1),
         };
         self.nbits = nbits;
-        self.taken = base + pos as u64;
+        self.taken = base.saturating_add(pos as u64);
         self.written = w as u64;
         *at = pos;
     }
 }
 
-/// Output the fast loop keeps free past its write position: the longest match and the most a
-/// 16-byte copy writes past a match's end.
-const FAST_ROOM: usize = MAX_MATCH + 16;
-
-/// `length` bytes from `distance` back, written at `at` 16 at a time: up to 15 bytes past the
-/// match are overwritten (the fast loop keeps them free). A distance under 16 first doubles the
+/// Exactly `length` bytes from `distance` back. A distance under 16 first doubles the
 /// pattern until a whole period of 16 or more lies behind the write position.
 #[inline(always)]
 fn copy_match(out: &mut [u8], at: usize, distance: usize, length: usize) {
@@ -854,7 +873,7 @@ fn copy_match(out: &mut [u8], at: usize, distance: usize, length: usize) {
     let mut done = 0;
     if distance == 1 {
         let byte = out[src];
-        out[at..at + length.next_multiple_of(16)].fill(byte);
+        out[at..at + length].fill(byte);
         return;
     }
     while done < length && distance + done < 16 {
@@ -863,11 +882,14 @@ fn copy_match(out: &mut [u8], at: usize, distance: usize, length: usize) {
         done += n;
     }
     let period = (distance + done) / distance * distance;
-    while done < length {
+    while done + 16 <= length {
         let from = at + done - period;
         let chunk: [u8; 16] = out[from..from + 16].try_into().expect("16 bytes");
         out[at + done..at + done + 16].copy_from_slice(&chunk);
         done += 16;
+    }
+    if done < length {
+        out.copy_within(at + done - period..at + length - period, at + done);
     }
 }
 
@@ -902,6 +924,10 @@ impl<A: Allocator + Clone, P: Planted<DeflatePlant>> PlantedInflate<A, P> {
 }
 
 impl<A: Allocator, P: Planted<DeflatePlant>> PlantedInflate<A, P> {
+    pub(crate) fn set_window(&mut self, window: usize) {
+        self.core.window = window;
+    }
+
     /// Takes what it can of `input`, appending the output it makes to `out`. Once the stream has
     /// ended nothing more is taken. On an error the stream is refused for good: `out` holds what
     /// was made before it, which the caller must not take as the stream's output.
@@ -909,9 +935,16 @@ impl<A: Allocator, P: Planted<DeflatePlant>> PlantedInflate<A, P> {
         let mut at = 0usize;
         let core = &mut *self.core;
         let mut ring = Ring { window: &mut self.window, flushed: &mut self.flushed, out };
+        if let State::Failed(why) = core.state {
+            return Err(Error::new(Format::Deflate, core.taken, why));
+        }
         let ran = core.run(input, &mut at, &mut ring);
-        let flushed = ring.flush(core.written);
-        ran.and(flushed).map_err(|why| Error::new(Format::Deflate, core.taken, why))?;
+        if let Err(why @ Why::Alloc(_)) = ran {
+            return Err(core.fail(why));
+        }
+        // Publish the prefix even on malformed input, but never retry a failed flush.
+        ring.flush(core.written).map_err(|why| core.fail(why))?;
+        ran.map_err(|why| core.fail(why))?;
         Ok(Fed { consumed: at, done: core.state == State::Done })
     }
 
@@ -932,7 +965,7 @@ impl<A: Allocator, P: Planted<DeflatePlant>> PlantedInflate<A, P> {
 
     /// Bytes of output so far.
     pub fn written(&self) -> u64 {
-        self.core.written
+        self.flushed
     }
 
     /// Bytes of input taken so far, the bit buffer's included.
@@ -963,6 +996,10 @@ impl PlantedInflateInto<NoPlant> {
 }
 
 impl<P: Planted<DeflatePlant>> PlantedInflateInto<P> {
+    pub(crate) fn set_window(&mut self, window: usize) {
+        self.core.window = window;
+    }
+
     /// [`InflateInto::new`] (the fast loop on) with its plant seam: `plant` is a control's
     /// [`DeflatePlant`].
     pub const fn new_planted(limits: Limits, plant: P) -> PlantedInflateInto<P> {
@@ -975,8 +1012,15 @@ impl<P: Planted<DeflatePlant>> PlantedInflateInto<P> {
     /// past `out`'s end is [`Why::OutputOver`].
     pub fn feed(&mut self, input: &[u8], out: &mut [u8]) -> Result<Fed, Error> {
         let mut at = 0usize;
-        let ran = self.core.run(input, &mut at, &mut Flat { out });
-        ran.map_err(|why| Error::new(Format::Deflate, self.core.taken, why))?;
+        if let State::Failed(why) = self.core.state {
+            return Err(Error::new(Format::Deflate, self.core.taken, why));
+        }
+        if self.core.written > out.len() as u64 {
+            return Err(self.core.fail(Why::OutputOver { most: out.len() as u64 }));
+        }
+        if let Err(why) = self.core.run(input, &mut at, &mut Flat { out }) {
+            return Err(self.core.fail(why));
+        }
         Ok(Fed { consumed: at, done: self.core.state == State::Done })
     }
 
