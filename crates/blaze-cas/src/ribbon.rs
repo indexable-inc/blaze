@@ -46,6 +46,21 @@ fn band_starts(n: usize) -> Option<usize> {
     n.checked_add(n.div_ceil(50))
 }
 
+fn layout(count: usize, width: Width) -> Option<(u32, usize, usize)> {
+    let starts = match band_starts(count)?.narrow::<u32>() {
+        Ok(starts) => starts,
+        Err(Narrowed { .. }) => return None,
+    };
+    let slots = blocks(starts as usize).checked_mul(64)?;
+    let len = HEADER.checked_add((slots / 8).checked_mul(width as usize)?)?;
+    Some((starts, slots, len))
+}
+
+/// Size the wire image before collecting keys for a length-delimited sidecar.
+pub(crate) fn encoded_len(count: usize, width: Width) -> Option<usize> {
+    layout(count, width).map(|(_, _, len)| len)
+}
+
 #[test]
 fn band_has_stable_words_and_uses_every_input_bit() {
     let zero = [0; 32];
@@ -107,12 +122,7 @@ impl<A: Allocator + Clone> RibbonFilter<A> {
         alloc: A,
         begin: impl FnOnce(usize) -> Option<Vec<u8, A>>,
     ) -> Option<Vec<u8, A>> {
-        let starts = match band_starts(keys.len())?.narrow::<u32>() {
-            Ok(starts) => starts,
-            Err(Narrowed { .. }) => return None,
-        };
-        let slots = blocks(starts as usize) * 64;
-        let len = HEADER + slots / 8 * width as usize;
+        let (starts, slots, len) = layout(keys.len(), width)?;
         let mut frame = begin(len)?;
         let prefix = frame.len();
         frame.extend_from_slice(&starts.to_le_bytes());
@@ -187,10 +197,11 @@ impl<'a> RibbonFilterRef<'a> {
     pub fn from_bytes(bytes: &'a [u8]) -> Option<Self> {
         let starts = u32::from_le_bytes(*bytes.first_chunk::<4>()?) as usize;
         let width = usize::from(bytes.get(4)?.checked_sub(BAND_TAG)?);
-        if !matches!(width, 8 | 10) || bytes.len() != HEADER + blocks(starts) * width * 8 {
+        let planes = &bytes[HEADER..];
+        if !matches!(width, 8 | 10) || planes.len() != blocks(starts).checked_mul(width * 8)? {
             return None;
         }
-        Some(Self { starts, width, planes: &bytes[HEADER..] })
+        Some(Self { starts, width, planes })
     }
 
     pub(crate) fn matches_sidecar(&self, count: usize) -> bool {
@@ -209,4 +220,16 @@ impl<'a> RibbonFilterRef<'a> {
         let (slot, row) = band(key, self.starts);
         (0..self.width).all(|bit| parity(self.planes, self.width, slot, row, bit) == 0)
     }
+}
+
+#[test]
+fn ribbon_rejects_plane_lengths_that_wrap_on_32_bit_hosts() {
+    assert_eq!(encoded_len(usize::MAX, Width::Ten), None);
+    assert_eq!(encoded_len(0, Width::Ten), Some(HEADER));
+    assert_eq!(encoded_len(1, Width::Ten), Some(HEADER + 3 * 80));
+    // 53,687,092 blocks of 80 bytes require 2^32 + 64 bytes.
+    let mut bytes = [0; HEADER + 64];
+    bytes[..4].copy_from_slice(&(53_687_090u32 * 64).to_le_bytes());
+    bytes[4] = BAND_TAG | Width::Ten as u8;
+    assert!(RibbonFilterRef::from_bytes(&bytes).is_none());
 }

@@ -450,8 +450,16 @@ fn resurrect_history(tape: &Tape, rplant: ResurrectPlant) -> ResurrectResult<()>
                 commit_r(&mut sim, &mut w, "commit fill")?;
             }
             compact_all_r(&mut sim, d, &mut next_id, boot, durable, liveness, &root)?;
-            sim.advance(Duration::from_nanos(GRACE_NS + 2_000_000_000));
-            compact_all_r(&mut sim, d, &mut next_id, boot, durable, liveness, &root)?;
+            if tape.coin("retired file lost before grace expires") {
+                // A retired row is a cleanup obligation. It can outlive the
+                // bytes, including when the name vanished outside the store.
+                let view = open_r(&mut sim, d, &mut next_id, boot, durable, liveness, Plant::None, &root)?;
+                assert!(view.manifest_for_test().retired.iter().any(|r| !r.log && r.id == seg_x_id));
+                sim.delete(&seg_file(d, seg_x_id));
+            } else {
+                sim.advance(Duration::from_nanos(GRACE_NS + 2_000_000_000));
+                compact_all_r(&mut sim, d, &mut next_id, boot, durable, liveness, &root)?;
+            }
 
             assert!(!sim.exists(&seg_file(d, seg_x_id)), "setup: pointer seg-X must be unlinked before A commits");
 
@@ -1144,9 +1152,7 @@ fn open_and_check_durable_oracle(
             return Err(broke_m(RematBroken::CorruptRecord { step, key: k.0 }));
         }
     }
-    if let Some((rname, extras)) = if_root_present
-        && reader.root_named(rname).is_some()
-    {
+    if let Some((_, extras)) = if_root_present.filter(|&(rname, _)| reader.root_named(rname).is_some()) {
         for (k, want) in extras {
             let Some(got) = reader.get(k) else {
                 return Err(broke_m(RematBroken::MissingRecord { step, key: k.0 }));

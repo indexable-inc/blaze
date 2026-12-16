@@ -511,7 +511,7 @@ struct Inner<D: Driver, A: Allocator + Clone> {
     /// Arenas a get lent from, retained across commits until exclusive
     /// reclamation between requests or until this `Lent` drops.
     kept_arenas: Vec<Arc<Arena, Kept>, A>,
-    /// Copies lent from the store's growable batches. Only the outer vector grows.
+    /// Lent private chunks and copies from growable batches. Only the outer vector grows.
     kept_held: Vec<Vec<Block, A>, A>,
 }
 
@@ -915,7 +915,7 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
     }
 
     /// Batched pre-CRC'd twin of [`Lent::put_parts`] for one `namespace`: takes worker-computed
-    /// `(Key, Tag, &[u8], crc)` items (verified against [`record_crc`] in debug builds), skips
+    /// `(Key, Tag, &[u8], crc)` items (verified against [`record_crc`] before staging), skips
     /// committed-segment probing completely when the store has zero committed segments, or probes
     /// mapped segments in parallel through `par` when committed segments exist, preserving exact
     /// `TwoValues` conflict detection (Rule 21) and durable insertion order (Rule 43).
@@ -939,9 +939,12 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         if !inner.store.core().writes().contains(&namespace) {
             return Err((0, LentError::NotWritable { namespace }));
         }
-        for (idx, &(key, tag, _, _)) in items.iter().enumerate() {
+        for (idx, &(key, tag, bytes, crc)) in items.iter().enumerate() {
             if tag == ReservedTag::Pointer.tag() {
                 return Err((idx, LentError::PointerTag { key }));
+            }
+            if crc != record_crc(&key.0, tag, bytes) {
+                return Err((idx, stopped("checking a put batch")(StoreError::Checksum { tag, key: key.0 })));
             }
         }
         let empty_store = inner.store.core().is_empty_for_reads();
@@ -1052,14 +1055,7 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
             // were hot in L1/L2 cache, else computed over the parts as they are copied in, so the
             // commit reads the record once (its layout's copy) and never computes it again.
             let crc = match pre_crc {
-                Some(crc) => {
-                    debug_assert_eq!(
-                        crc,
-                        parts.iter().fold(record_crc(&key.0, tag, &[]), |c, part| crc32c::extend(c, part)),
-                        "pre-computed CRC must match format::record_crc"
-                    );
-                    crc
-                }
+                Some(crc) => crc,
                 None => parts.iter().fold(record_crc(&key.0, tag, &[]), |crc, part| crc32c::extend(crc, part)),
             };
             inner.puts.try_reserve(1).map_err(|_| LentError::Arena { bytes: total })?;
@@ -1126,8 +1122,9 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         };
         inner.puts.try_reserve(1).map_err(|_| LentError::Arena { bytes: total })?;
         inner.order.try_reserve(1).map_err(|_| LentError::Arena { bytes: total })?;
+        let index = u32::try_from(chunk_at).map_err(|_| LentError::Arena { bytes: total })?;
         let chunk = &mut inner.chunks[chunk_at];
-        let block = chunk.len();
+        let block = u32::try_from(chunk.len()).map_err(|_| LentError::Arena { bytes: total })?;
         // Within the capacity reserved above: the buffer does not move (`lend`'s contract). A
         // block may take the end of one part and the start of the next.
         let mut one = Block([0; 16]);
@@ -1152,7 +1149,7 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         inner.counts.arena_bytes += (need * 16) as u64;
         inner.counts.held_bytes += (need * 16) as u64;
         inner.counts.copied += 1;
-        Ok((Place::Chunk(chunk_at as u32), block as u32, len))
+        Ok((Place::Chunk(index), block, len))
     }
 
     /// The pointer `name` set to `target`, a record this store holds under `tag` (this
@@ -1320,6 +1317,14 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         // The measure (rule 16): the calling thread's time in the commit, from its layout to its
         // flip and the new segment's map (the driver's wall clock: the simulation's in a test).
         let began = inner.store.driver().wall_ns();
+        // Reserve before publication so retaining outstanding lends cannot fail afterwards.
+        let keep_lent_keys = planted!(self.plant, LentPlant::KeepsLentKeys);
+        if !keep_lent_keys {
+            let keep = inner.lent.iter().filter(|lent| **lent).count();
+            inner.kept_held.try_reserve(keep).map_err(|_| LentError::Arena {
+                bytes: keep.saturating_mul(core::mem::size_of::<Vec<Block, A>>()),
+            })?;
+        }
         // Both visibilities lend directly to layout, so batch_bytes stays zero.
         let committed = self.commit_pending_par(inner, upto, scope, par)?;
         inner.committed = upto;
@@ -1334,7 +1339,6 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         // chunk no get lent from is freed; a chunk that lent stays to the `Lent`'s end, holding
         // no key: its lends are read until then (`lend`'s contract), and nothing new reaches it.
         let free_lent = planted!(self.plant, LentPlant::FreesLent);
-        let keep_lent_keys = planted!(self.plant, LentPlant::KeepsLentKeys);
         let Inner { chunks, lent, puts, counts, shared, shared_lent, shared_pending, sealed, kept_arenas, .. } = inner;
         for (chunk, lent) in chunks.iter_mut().zip(lent.iter()) {
             if (!*lent || free_lent) && chunk.capacity() > 0 {
@@ -1363,6 +1367,19 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
             Place::Chunk(chunk) => keep_lent_keys && chunks[chunk as usize].capacity() > 0,
             Place::Shared { .. } => false,
         });
+        if !keep_lent_keys {
+            // Move only headers. No later commit needs to walk past old lends or
+            // retain the order of records that already have a mapped home.
+            for chunk in chunks.drain(..) {
+                if chunk.capacity() != 0 {
+                    inner.kept_held.push(chunk);
+                }
+            }
+            lent.clear();
+            inner.order.clear();
+            inner.committed = 0;
+            *sealed = 0;
+        }
         Ok(committed)
     }
 
@@ -1413,10 +1430,10 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         })?;
         for (i, key) in inner.order.iter().enumerate().skip(from) {
             let Some(at) = inner.puts.get(key).filter(|at| at.order == i) else { continue };
-            if let Place::Shared { slab, .. } = at.place
-                && inner.shared_pending[slab as usize] != 0
-            {
-                entries.push((slab, RunEntry { key: *key, block: at.block, len: at.len, tag: at.tag, namespace: at.namespace }));
+            if let Place::Shared { slab, .. } = at.place {
+                if inner.shared_pending[slab as usize] != 0 {
+                    entries.push((slab, RunEntry { key: *key, block: at.block, len: at.len, tag: at.tag, namespace: at.namespace }));
+                }
             }
         }
         entries.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.key.cmp(&b.1.key)));

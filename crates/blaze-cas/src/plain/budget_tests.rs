@@ -206,6 +206,36 @@ fn compaction_maps_merge_candidates_without_mapping_an_unrelated_namespace() {
 }
 
 #[test]
+fn lazy_dry_run_cannot_poison_reach_or_rewrite_a_fully_live_tiny_run() {
+    let root = test_root();
+    let mut sim = Sim::new(336, Faults::default());
+    let mut writer = open_whole(&mut sim, 1, 1, u64::MAX, false, Plant::None, &root);
+    writer.put(key(1), Namespace::LOCAL, TAG, b"x").expect("put");
+    let permanent = writer.root("perm", &[key(1)]).expect("root");
+    writer.release_lease();
+    commit_ok(&mut sim, &mut writer);
+
+    let mut gc = Plain::new(cfg(2, 2, u64::MAX, false, &root), &root);
+    let mut effects = core::default::Default::default();
+    gc.open(&mut effects);
+    settle!(&mut sim, &mut gc, &mut effects);
+    gc.handed();
+    assert_eq!(gc.mapped_segments(Namespace::LOCAL).count(), 0);
+    let now = sim.wall_ns();
+    assert!(matches!(gc.plan_gc(now), Err(blaze_keyed::store::StoreError::Unfinished { .. })));
+    while gc.map_compact_reach(now, true, &mut effects).expect("prepare dry run") {
+        settle!(&mut sim, &mut gc, &mut effects);
+    }
+    assert_eq!(gc.plan_gc(now).expect("prepared plan").evict_roots, 0);
+    assert!(gc.compact(&mut effects));
+    settle!(&mut sim, &mut gc, &mut effects);
+    let slice = gc.take_sliced().expect("GC outcome");
+    assert!(!slice.aborted, "an aborted slice cannot prove that a live run was spared");
+    assert_eq!((slice.evicted_roots, slice.segments), (0, 0));
+    assert_eq!(gc.root_named("perm"), Some(permanent));
+}
+
+#[test]
 fn s3_fifo_keeps_reused_roots_through_a_one_hit_flood() {
     let root = test_root();
     const CAP: u64 = 28 << 10;

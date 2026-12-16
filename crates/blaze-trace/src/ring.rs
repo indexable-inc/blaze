@@ -282,7 +282,7 @@ pub struct PushOps {
 }
 
 /// The operations of pushing `payload` as entry `n` of `ring`, in order (the module's steps 1 to
-/// 5): `P + 4` of them whatever the ring holds, no loop, no wait. What a simulation interleaves;
+/// 4): `P + 5` of them whatever the ring holds, no loop, no wait. What a simulation interleaves;
 /// [`Producer::push`] does the same stores directly.
 pub fn push_ops<const W: usize, const P: usize>(
     ring: Ring<W>,
@@ -291,11 +291,12 @@ pub fn push_ops<const W: usize, const P: usize>(
     plant: impl Planted<Plant>,
 ) -> PushOps {
     const { shape::<W, P>() };
+    assert!(n < u64::MAX, "ring entry number exhausted");
     // The fillers are fences, which order nothing more than the protocol's own operations do.
     let mut ops = [Op::Fence(Ordering::Release); MOST_PUSH_OPS];
     let block = ring.block();
     if n % block == 0 {
-        ops[0] = Op::Store { at: ring.frontier(), value: n + block, order: Ordering::Relaxed };
+        ops[0] = Op::Store { at: ring.frontier(), value: n.saturating_add(block), order: Ordering::Relaxed };
     }
     if plant.has(Plant::WaitForReader) && n >= ring.len {
         // The plant: do not overwrite an entry the reader has not passed.
@@ -460,7 +461,7 @@ impl<const W: usize, const P: usize, S: Planted<Plant>> Drain<W, P, S> {
                 let frontier = cells.load(ring.frontier(), Ordering::Relaxed);
                 let n = self.n;
                 self.advance();
-                if frontier > n + ring.len {
+                if frontier > n.saturating_add(ring.len) {
                     return Ok(Step::Got(Got::Lost { from: n, count: 1 }));
                 }
                 Ok(Step::Got(Got::Entry { n, words: self.words }))
@@ -534,7 +535,14 @@ impl<A: Allocator + Clone, const W: usize> Emitter<A, W> {
 
     /// `lanes` rings of `len` entries from `alloc`, under `limits` (a simulation's drawn caps).
     pub fn new_limited_in(lanes: usize, len: u64, limits: EmitterLimits, alloc: A) -> Result<Emitter<A, W>, EmitterError> {
-        if !(1..=limits.most_lanes).contains(&lanes) || !len.is_power_of_two() || !(2..=limits.most_len).contains(&len) {
+        // Simulation limits can only narrow the shipped bounds. In particular, the unchecked
+        // slot stores require that neither the stride nor the complete allocation wraps.
+        if !matches!(W, 4 | 8)
+            || !(1..=limits.most_lanes.min(MOST_LANES)).contains(&lanes)
+            || !len.is_power_of_two()
+            || !(2..=limits.most_len.min(MOST_LEN)).contains(&len)
+            || lanes > (isize::MAX as usize / size_of::<AtomicU64>()) / Ring::<W>::words(len)
+        {
             return Err(EmitterError::Shape { lanes, len });
         }
         let cells = Lines::new_in(lanes * Ring::<W>::words(len) / LINE, alloc.clone());
@@ -633,6 +641,10 @@ pub struct Producer<'e, A: Allocator, const W: usize> {
 }
 
 impl<A: Allocator, const W: usize> Producer<'_, A, W> {
+    pub(crate) fn belongs_to(&self, emitter: &Emitter<A, W>) -> bool {
+        core::ptr::eq(self.emitter, emitter)
+    }
+
     pub fn lane(&self) -> Lane {
         self.lane
     }
@@ -671,7 +683,10 @@ impl<A: Allocator, const W: usize> Producer<'_, A, W> {
     /// Steps 1 and 2: the frontier moves to the end of `n`'s block, then the fence.
     #[inline(never)]
     fn open_block(&mut self, n: u64) {
-        let end = (n | (self.block - 1)) + 1;
+        // The last partial block ends at MAX. Fail before touching a slot if we cannot
+        // represent its successor: a wrapped head would invalidate outstanding drains.
+        assert!(n < u64::MAX, "ring entry number exhausted");
+        let end = (n | (self.block - 1)).saturating_add(1);
         self.words[FRONTIER].store(end, Ordering::Relaxed);
         fence(Ordering::Release);
         self.open = end;
@@ -681,5 +696,37 @@ impl<A: Allocator, const W: usize> Producer<'_, A, W> {
 impl<A: Allocator, const W: usize> Drop for Producer<'_, A, W> {
     fn drop(&mut self) {
         self.emitter.states[self.lane.0 as usize].store(ENDED, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Emitter, EmitterError, EmitterLimits, Got, Lane};
+    use core::sync::atomic::Ordering;
+
+    #[test]
+    fn simulation_limits_cannot_wrap_slot_storage() {
+        let limits = EmitterLimits { most_lanes: usize::MAX, most_len: u64::MAX };
+        let alloc = blaze_own::testing::heap().shared();
+        assert!(matches!(
+            Emitter::<_, 8>::new_limited_in(1, 1 << 61, limits, alloc),
+            Err(EmitterError::Shape { .. })
+        ));
+    }
+
+    #[test]
+    fn last_partial_block_drains_without_wrapping() {
+        use super::Cells;
+        let emitter = Emitter::<_, 4>::new_in(1, 64, blaze_own::testing::heap().shared()).unwrap();
+        let lane = Lane(0);
+        let from = u64::MAX - 1;
+        emitter.cells().store(emitter.ring(lane).head(), from, Ordering::Release);
+        let mut producer = emitter.claim().unwrap();
+        let words = [1, 2, 3];
+        assert_eq!(producer.push(&words), from);
+        let mut got = None;
+        let next = emitter.drain(lane, from, |entry| got = Some(entry)).unwrap();
+        assert_eq!(got, Some(Got::Entry { n: from, words }));
+        assert_eq!(next, u64::MAX);
     }
 }

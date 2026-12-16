@@ -25,23 +25,24 @@ impl Placed {
 
     /// Pushes the `len` values of `values` straight into `out`, one after another: a record's
     /// size is a multiple of its alignment, so none needs padding after the first.
+    /// Panics if the byte length overflows or the iterator does not yield exactly `len` values.
     pub fn push_each<T: Record, P: WriterIn>(
         out: &mut Writer<P>,
         len: usize,
-        values: impl Iterator<Item = T>,
+        mut values: impl Iterator<Item = T>,
     ) -> Placed {
         if len == 0 {
+            assert!(values.next().is_none(), "nonempty iterator for an empty column");
             return Placed::EMPTY;
         }
-        out.bytes.reserve(align_of::<T>() + len * size_of::<T>());
+        let bytes = len.checked_mul(size_of::<T>()).expect("column byte length overflow");
+        out.bytes.reserve(bytes.checked_add(align_of::<T>()).expect("column capacity overflow"));
         let at = out.next::<T>();
-        let mut pushed = 0;
-        for value in values {
-            out.push(&value);
-            pushed += 1;
+        for _ in 0..len {
+            out.push(&values.next().expect("too few values for column"));
         }
-        debug_assert_eq!(pushed, len);
-        debug_assert_eq!(out.bytes.len() as u64, at + (len * size_of::<T>()) as u64);
+        assert!(values.next().is_none(), "too many values for column");
+        debug_assert_eq!(out.bytes.len() as u64, at + bytes as u64);
         Placed { at, len }
     }
 

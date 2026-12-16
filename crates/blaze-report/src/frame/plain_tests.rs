@@ -166,3 +166,52 @@ fn the_default_view_follows_the_terminal() {
     assert_eq!(View::parse("agent"), Some(View::Agent));
     assert_eq!(View::parse("eyes"), None);
 }
+
+#[test]
+fn insertions_must_not_split_a_scalar() {
+    let mut out = Buffer::new(blaze_own::testing::heap().alloc());
+    for start in 1..4 {
+        let plain = Plain {
+            text: Some("🦀".as_bytes()),
+            start,
+            end: start,
+            fix: Some((Edit { start, end: start, insert: "x" }, "insert")),
+            ..syntax()
+        };
+        let bad = super::plain::PlainError::OutOfText { start, end: start, len: 4 };
+        assert_eq!(agent(&mut out, &plain), Err(bad));
+        assert_eq!(json(&mut out, &plain), Err(bad));
+        assert!(out.as_str().is_empty());
+    }
+}
+
+#[test]
+fn closing_commands_and_ids_stay_in_one_record() {
+    let mut out = Buffer::new(blaze_own::testing::heap().alloc());
+    let closing = PlainClosing {
+        counts: Counts::default(),
+        fixes: &["bad\n\"id"],
+        coverage: None,
+        command: "a\"b\\c",
+    };
+    json_closing(&mut out, &closing);
+    assert_eq!(
+        out.as_str(),
+        "{\"errors\":0,\"warnings\":0,\"fixes\":1,\"command\":\"a\\\"b\\\\c --fix bad\\n\\\"id\",\"not_checked\":[]}\n"
+    );
+    out.clear();
+    agent_closing(&mut out, &closing);
+    assert_eq!(out.as_str(), "0 errors, 1 fix: a\"b\\c --fix bad \"id\n");
+}
+
+#[test]
+fn removing_only_a_line_break_is_a_deletion() {
+    let plain = Plain {
+        text: Some(b"\r\n"),
+        start: 0,
+        end: 2,
+        fix: Some((Edit { start: 0, end: 2, insert: "" }, "join")),
+        ..syntax()
+    };
+    assert!(agent_of(&plain).contains("fix: delete `\\r\\n` (1:1-2:1)"));
+}

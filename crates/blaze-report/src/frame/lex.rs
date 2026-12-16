@@ -54,26 +54,19 @@ fn valid(text: &[u8]) -> &str {
     }
 }
 
-/// The classes of the bytes `lo..hi` of a file: sorted, disjoint `(start, end, class)` runs;
+/// The classes of a file: sorted, disjoint `(start, end, class)` runs;
 /// a byte in none is plain.
 pub(crate) struct Classes {
     runs: Vec<(u32, u32, Class)>,
+    // At each scope transition, the innermost header in force from this byte on.
+    headers: Vec<(u32, Option<u32>)>,
 }
 
 /// A file kind's highlighting: the classes of a range of its bytes, and where the innermost
 /// scope enclosing a byte is headed. A kind is a unit struct implementing this and a line in
 /// [`highlighter`].
 pub(crate) trait Highlighter {
-    /// The runs of `lo..hi`, appended to `runs` sorted and disjoint (they may reach outside).
-    fn runs(&self, text: &[u8], lo: u32, hi: u32, runs: &mut Vec<(u32, u32, Class)>) using alloc: Alloc<'_>;
-
-    /// The first byte of the header of the innermost item enclosing `byte` (a `fn`'s
-    /// signature, an `impl`, a TOML table's `[name]`), when the kind has items. `item` is
-    /// where the caller's item starts, when known: a scan may begin there.
-    fn enclosing(&self, text: &[u8], item: Option<u32>, byte: u32) -> Option<u32> using alloc: Alloc<'_> {
-        let _ = (text, item, byte);
-        None
-    }
+    fn index(&self, text: &[u8], classes: &mut Classes) using alloc: Alloc<'_>;
 }
 
 /// Rust, from blaze-lex's tokens.
@@ -96,31 +89,21 @@ pub(crate) fn highlighter(path: &str) -> &'static dyn Highlighter {
 }
 
 impl Highlighter for Plain {
-    fn runs(&self, _: &[u8], _: u32, _: u32, _: &mut Vec<(u32, u32, Class)>) using alloc: Alloc<'_> {}
-}
-
-impl Highlighter for Rust {
-    fn runs(&self, text: &[u8], lo: u32, hi: u32, runs: &mut Vec<(u32, u32, Class)>) using alloc: Alloc<'_> {
-        rust_runs(text, lo, hi, runs);
-    }
-
-    fn enclosing(&self, text: &[u8], item: Option<u32>, byte: u32) -> Option<u32> using alloc: Alloc<'_> {
-        rust_enclosing(text, item.filter(|&it| it <= byte).unwrap_or(0), byte)
-    }
+    fn index(&self, _: &[u8], _: &mut Classes) using alloc: Alloc<'_> {}
 }
 
 impl Highlighter for Toml {
-    /// Line by line from the line holding `lo`: a multi-line string opened above it is the one
-    /// case drawn wrong, as plain text.
-    fn runs(&self, text: &[u8], lo: u32, hi: u32, runs: &mut Vec<(u32, u32, Class)>) using alloc: Alloc<'_> {
-        let from = text[..lo as usize].iter().rposition(|&b| b == b'\n').map_or(0, |at| at + 1);
-        let hi = (hi as usize).min(text.len());
-        let mut at = from;
+    fn index(&self, text: &[u8], classes: &mut Classes) using alloc: Alloc<'_> {
+        let runs = &mut classes.runs;
+        let mut at = 0;
+        let mut line = 0;
         // Whether the line so far is before its `=` (a key) or after it (a value).
         let mut key_side = true;
         let mut header = false;
-        let mut depth = 0u32;
-        while at < hi {
+        // A comma resumes the innermost container, even after a nested one or
+        // a quoted bracket. Never rescan the whole array for each element.
+        let mut containers: Vec<u8> = Vec::new();
+        while at < text.len() {
             let byte = text[at];
             let start = at as u32;
             let run = |runs: &mut Vec<(u32, u32, Class)>, end: usize, class: Class| {
@@ -129,17 +112,19 @@ impl Highlighter for Toml {
             };
             at = match byte {
                 b'\n' => {
-                    key_side = true;
+                    key_side = containers.last() != Some(&b'[');
                     header = false;
+                    line = at + 1;
                     at + 1
                 }
                 b'#' => {
                     let end = text[at..].iter().position(|&b| b == b'\n').map_or(text.len(), |it| at + it);
                     run(runs, end, Class::Comment)
                 }
-                b'[' if key_side && depth == 0 && line_start(text, at) => {
+                b'[' if key_side && containers.is_empty() && line_start(text, at) => {
                     // `[name]` or `[[name]]`: the brackets punctuation, the name a name.
                     header = true;
+                    classes.headers.push((line as u32, Some(start)));
                     let end = text[at..].iter().position(|&b| b == b'\n' || b == b'#').map_or(text.len(), |it| at + it);
                     let close = text[at..end].iter().rposition(|&b| b == b']').map_or(end, |it| at + it + 1);
                     let open = at + text[at..close].iter().take_while(|&&b| b == b'[').count();
@@ -156,29 +141,31 @@ impl Highlighter for Toml {
                 b'"' | b'\'' => {
                     let triple = text[at..].starts_with(if byte == b'"' { b"\"\"\"" } else { b"'''" });
                     let end = string_end(text, at, byte, triple);
-                    run(runs, end, if key_side && !header && depth == 0 { Class::Function } else { Class::Str })
+                    run(runs, end, if key_side && !header { Class::Function } else { Class::Str })
                 }
-                b'=' if depth == 0 => {
+                b'=' => {
                     key_side = false;
                     run(runs, at + 1, Class::Punct)
                 }
                 b'[' | b'{' => {
-                    depth += 1;
+                    containers.push(byte);
+                    key_side = byte == b'{';
                     run(runs, at + 1, Class::Punct)
                 }
                 b']' | b'}' => {
-                    depth = depth.saturating_sub(1);
+                    containers.pop();
+                    key_side = false;
                     run(runs, at + 1, Class::Punct)
                 }
-                b',' if depth > 0 => {
+                b',' if !containers.is_empty() => {
                     // In an inline table, a key comes after a comma.
-                    key_side = text[..at].iter().rposition(|&b| b == b'{' || b == b'[').is_some_and(|it| text[it] == b'{');
+                    key_side = containers.last() == Some(&b'{');
                     run(runs, at + 1, Class::Punct)
                 }
                 _ if byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-' || byte == b'+' => {
                     let end = text[at..]
                         .iter()
-                        .position(|&b| !(b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'+' | b'.' | b':')))
+                        .position(|&b| !(b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'+' | b':') || (b == b'.' && !key_side)))
                         .map_or(text.len(), |it| at + it);
                     let word = &text[at..end];
                     let class = if key_side {
@@ -190,40 +177,13 @@ impl Highlighter for Toml {
                     } else {
                         Class::Plain
                     };
-                    // A dotted key's dots stay plain: the key's words are runs of their own.
-                    let end = if key_side { at + word.iter().position(|&b| b == b'.').unwrap_or(word.len()) } else { end };
-                    let end = end.max(at + 1);
                     if class == Class::Plain { end } else { run(runs, end, class) }
                 }
                 _ if byte.is_ascii_punctuation() => run(runs, at + 1, Class::Punct),
                 _ => at + 1,
             };
-            if byte == b'{' && !key_side {
-                key_side = true;
-            }
         }
-    }
-
-    /// The nearest table header (`[name]`, `[[name]]`) on a line above `byte`'s.
-    fn enclosing(&self, text: &[u8], _: Option<u32>, byte: u32) -> Option<u32> using alloc: Alloc<'_> {
-        let byte = (byte as usize).min(text.len());
-        let mut end = text[..byte].iter().rposition(|&b| b == b'\n')?;
-        // A span on a header's own line is in that table: nothing above it encloses it.
-        if text[end + 1..].iter().find(|&&b| b != b' ' && b != b'\t') == Some(&b'[') {
-            return None;
-        }
-        loop {
-            let start = text[..end].iter().rposition(|&b| b == b'\n').map_or(0, |at| at + 1);
-            let line = &text[start..end];
-            let first = line.iter().position(|&b| b != b' ' && b != b'\t');
-            if let Some(first) = first.filter(|&at| line[at] == b'[') {
-                return Some((start + first) as u32);
-            }
-            if start == 0 {
-                return None;
-            }
-            end = start - 1;
-        }
+        containers.free();
     }
 }
 
@@ -253,122 +213,139 @@ fn string_end(text: &[u8], at: usize, quote: u8, triple: bool) -> usize {
 }
 
 impl Classes {
-    /// `kind`'s classes of the bytes `lo..hi`.
-    pub(crate) fn of(kind: &dyn Highlighter, text: &[u8], lo: u32, hi: u32) -> Classes using alloc: Alloc<'_> {
-        let mut runs = Vec::new();
-        kind.runs(text, lo, hi, &mut runs);
-        Classes { runs }
+    pub(crate) fn of(kind: &dyn Highlighter, text: &[u8]) -> Classes using alloc: Alloc<'_> {
+        let mut classes = Classes { runs: Vec::new(), headers: Vec::new() };
+        kind.index(&text[..text.len().min(u32::MAX as usize)], &mut classes);
+        classes
     }
 
     pub(crate) fn free(self) using alloc: Alloc<'_> {
         self.runs.free();
+        self.headers.free();
+    }
+
+    pub(crate) fn enclosing(&self, item: Option<u32>, byte: u32) -> Option<u32> {
+        let at = self.headers.partition_point(|entry| entry.0 <= byte);
+        let header = self.headers.get(at.checked_sub(1)?)?.1?;
+        let from = item.filter(|&start| start <= byte).unwrap_or(0);
+        (header >= from && header <= byte).then_some(header)
     }
 
     /// The class of the byte at `byte`.
     pub(crate) fn at(&self, byte: u32) -> Class {
         let at = self.runs.partition_point(|run| run.1 <= byte);
-        match self.runs.get(at) {
-            Some(&(start, _, class)) if start <= byte => class,
-            _ => Class::Plain,
-        }
+        self.runs.get(at).filter(|run| run.0 <= byte).map_or(Class::Plain, |run| run.2)
     }
 }
 
-/// Lexed from the file's start (a string or comment may open far above `lo`), keeping the
-/// tokens that end past `lo`, up to the first that starts at or past `hi`.
-fn rust_runs(text: &[u8], lo: u32, hi: u32, runs: &mut Vec<(u32, u32, Class)>) using alloc: Alloc<'_> {
-    {
+impl Highlighter for Rust {
+    fn index(&self, text: &[u8], classes: &mut Classes) using alloc: Alloc<'_> {
         let source = valid(text);
         let mut tokens: Vec<(u32, u32, TokenKind)> = Vec::new();
         let mut at = 0u32;
         for token in tokenize(source, FrontmatterAllowed::Yes, Cpu::BASELINE) {
             let end = at + token.len;
-            if at >= hi {
-                break;
-            }
-            if end > lo {
-                tokens.push((at, end, token.kind));
-            }
+            tokens.push((at, end, token.kind));
             at = end;
         }
         let next_significant = |from: usize| (from..tokens.len()).find(|&it| !trivia(tokens[it].2));
         let mut attribute: Option<u32> = None;
         let mut macro_bang = usize::MAX;
         let mut after_fn = false;
+        let mut stack: Vec<Option<u32>> = Vec::new();
+        let mut header = None;
+        let mut statement = None;
+        let mut item = false;
         for i in 0..tokens.len() {
             let (start, end, kind) = tokens[i];
             if let Some(depth) = attribute.as_mut() {
-                match kind {
-                    TokenKind::OpenBracket => *depth += 1,
-                    TokenKind::CloseBracket => *depth = depth.saturating_sub(1),
-                    _ => {}
+                if kind == TokenKind::OpenBracket {
+                    *depth += 1;
+                } else if kind == TokenKind::CloseBracket {
+                    *depth = depth.saturating_sub(1);
+                    if *depth == 0 {
+                        attribute = None;
+                    }
                 }
-                if *depth == 0 && kind == TokenKind::CloseBracket {
-                    attribute = None;
-                }
-                runs.push((start, end, Class::Attribute));
+                classes.runs.push((start, end, Class::Attribute));
                 continue;
             }
-            let class = match kind {
-                TokenKind::Whitespace => continue,
-                TokenKind::LineComment { .. } | TokenKind::BlockComment { .. } => Class::Comment,
-                TokenKind::Literal { kind, .. } => match kind {
-                    LiteralKind::Int { .. } | LiteralKind::Float { .. } => Class::Number,
-                    _ => Class::Str,
-                },
-                TokenKind::Lifetime { .. } | TokenKind::RawLifetime => Class::Lifetime,
-                TokenKind::Pound => {
-                    let next = next_significant(i + 1);
-                    let opens = match next.map(|it| tokens[it].2) {
-                        Some(TokenKind::OpenBracket) => true,
-                        Some(TokenKind::Bang) => {
-                            next.and_then(|it| next_significant(it + 1)).map(|it| tokens[it].2)
-                                == Some(TokenKind::OpenBracket)
-                        }
-                        _ => false,
-                    };
-                    if opens {
-                        attribute = Some(0);
-                        Class::Attribute
-                    } else {
-                        Class::Punct
-                    }
+            let class = if kind == TokenKind::Whitespace {
+                continue;
+            } else if trivia(kind) {
+                Class::Comment
+            } else if let TokenKind::Literal { kind, .. } = kind {
+                if matches!(kind, LiteralKind::Int { .. } | LiteralKind::Float { .. }) {
+                    Class::Number
+                } else {
+                    Class::Str
                 }
-                TokenKind::Bang if i == macro_bang => Class::Macro,
-                TokenKind::Ident | TokenKind::RawIdent => {
-                    let word = &source[start as usize..end as usize];
-                    let next = next_significant(i + 1);
-                    let next_kind = next.map(|it| tokens[it].2);
-                    // `name!` but not `name != x`: the `!` with no `=` right after it.
-                    let bang = next_kind == Some(TokenKind::Bang)
-                        && next.is_some_and(|it| tokens.get(it + 1).is_none_or(|after| after.2 != TokenKind::Eq));
-                    let class = if bang {
-                        macro_bang = next.unwrap_or(usize::MAX);
-                        Class::Macro
-                    } else if KEYWORDS.contains(&word) {
-                        Class::Keyword
-                    } else if after_fn || next_kind == Some(TokenKind::OpenParen) {
-                        Class::Function
-                    } else if word.starts_with(|c: char| c.is_ascii_uppercase()) || PRIMITIVES.contains(&word) {
-                        Class::Type
-                    } else {
-                        Class::Plain
-                    };
-                    after_fn = word == "fn";
-                    if class == Class::Plain {
-                        continue;
-                    }
-                    class
+            } else if matches!(kind, TokenKind::Lifetime { .. } | TokenKind::RawLifetime) {
+                Class::Lifetime
+            } else if kind == TokenKind::Pound {
+                let mut next = next_significant(i + 1);
+                if let Some(bang) = next.filter(|&it| tokens[it].2 == TokenKind::Bang) {
+                    next = next_significant(bang + 1);
                 }
-                _ => {
-                    after_fn = false;
+                if next.is_some_and(|it| tokens[it].2 == TokenKind::OpenBracket) {
+                    attribute = Some(0);
+                    Class::Attribute
+                } else {
                     Class::Punct
                 }
+            } else if kind == TokenKind::Bang && i == macro_bang {
+                Class::Macro
+            } else if matches!(kind, TokenKind::Ident | TokenKind::RawIdent) {
+                let word = &source[start as usize..end as usize];
+                item |= kind == TokenKind::Ident && ITEMS.contains(&word);
+                let next = next_significant(i + 1);
+                let next_kind = next.map(|it| tokens[it].2);
+                // `name!` but not `name != x`: the `!` with no `=` right after it.
+                let bang = next_kind == Some(TokenKind::Bang)
+                    && next.is_some_and(|it| tokens.get(it + 1).is_none_or(|after| after.2 != TokenKind::Eq));
+                let class = if bang {
+                    macro_bang = next.unwrap_or(usize::MAX);
+                    Class::Macro
+                } else if KEYWORDS.contains(&word) {
+                    Class::Keyword
+                } else if after_fn || next_kind == Some(TokenKind::OpenParen) {
+                    Class::Function
+                } else if word.starts_with(|c: char| c.is_ascii_uppercase()) || PRIMITIVES.contains(&word) {
+                    Class::Type
+                } else {
+                    Class::Plain
+                };
+                after_fn = word == "fn";
+                class
+            } else {
+                after_fn = false;
+                Class::Punct
             };
             if class != Class::Plain {
-                runs.push((start, end, class));
+                classes.runs.push((start, end, class));
+            }
+            // Save the current innermost item even for ordinary blocks. Leaving a
+            // block then restores it in constant time regardless of nesting depth.
+            if matches!(kind, TokenKind::OpenBrace | TokenKind::CloseBrace | TokenKind::Semi) {
+                let previous = header;
+                if kind == TokenKind::OpenBrace {
+                    stack.push(header);
+                    if item {
+                        header = statement;
+                    }
+                } else if kind == TokenKind::CloseBrace {
+                    header = stack.pop().flatten();
+                }
+                if previous != header {
+                    classes.headers.push((end, header));
+                }
+                statement = None;
+                item = false;
+            } else if !trivia(kind) && class != Class::Attribute {
+                statement = statement.or(Some(start));
             }
         }
+        stack.free();
         tokens.free();
     }
 }
@@ -376,74 +353,24 @@ fn rust_runs(text: &[u8], lo: u32, hi: u32, runs: &mut Vec<(u32, u32, Class)>) u
 /// The keywords that make a braced body an item's: the scopes the frame shows the header of.
 const ITEMS: &[&str] = &["enum", "fn", "impl", "macro_rules", "mod", "static", "struct", "trait", "union"];
 
-/// The first byte of the header of the innermost item whose braces hold `byte`, lexed from
-/// `from` (an item's start, or the file's): a stack of the open braces, each with the start of
-/// its statement when that statement names an item (`pub fn f(..) {`, `impl X for Y {`), its
-/// attributes passed over. No recursion: the stack is a vector.
-fn rust_enclosing(text: &[u8], from: u32, byte: u32) -> Option<u32> using alloc: Alloc<'_> {
-    let source = valid(text.get(from as usize..)?);
-    let mut stack: Vec<Option<u32>> = Vec::new();
-    // The first token of the statement so far (not an attribute's), and whether it names an item.
-    let mut statement: Option<u32> = None;
-    let mut item = false;
-    // `#` seen; then the depth of the attribute's brackets.
-    let mut pound = false;
-    let mut attribute = 0u32;
-    let mut at = from;
-    for token in tokenize(source, FrontmatterAllowed::No, Cpu::BASELINE) {
-        let start = at;
-        at += token.len;
-        if start >= byte {
-            break;
-        }
-        let kind = token.kind;
-        if trivia(kind) {
-            continue;
-        }
-        if attribute > 0 {
-            match kind {
-                TokenKind::OpenBracket => attribute += 1,
-                TokenKind::CloseBracket => attribute -= 1,
-                _ => {}
-            }
-            continue;
-        }
-        match kind {
-            TokenKind::Pound => {
-                pound = true;
-                continue;
-            }
-            TokenKind::Bang if pound => continue,
-            TokenKind::OpenBracket if pound => {
-                pound = false;
-                attribute = 1;
-                continue;
-            }
-            _ => pound = false,
-        }
-        match kind {
-            TokenKind::OpenBrace => {
-                stack.push(if item { statement } else { None });
-                statement = None;
-                item = false;
-            }
-            TokenKind::CloseBrace => {
-                stack.pop();
-                statement = None;
-                item = false;
-            }
-            TokenKind::Semi => {
-                statement = None;
-                item = false;
-            }
-            _ => {
-                statement = statement.or(Some(start));
-                let word = &source[(start - from) as usize..(at - from) as usize];
-                item |= kind == TokenKind::Ident && ITEMS.contains(&word);
-            }
-        }
+#[test]
+fn headers_follow_nested_items_and_tables() {
+    with alloc = blaze_own::testing::heap().alloc() {
+        let source = "impl Thing { #[attr] fn inner() { { x } } y } z";
+        let byte = |word| source.find(word).expect("test token") as u32;
+        let classes = Classes::of(&Rust, source.as_bytes());
+        assert_eq!(classes.enclosing(None, byte("x")), Some(byte("fn")));
+        assert_eq!(classes.enclosing(None, byte("y")), Some(0));
+        assert_eq!(classes.enclosing(None, byte("z")), None);
+        classes.free();
+
+        let source = "[table]\na.b.c = { x = [1,2], y = true }\n[next]\nvalue = 2";
+        let byte = |word| source.find(word).expect("test token") as u32;
+        let classes = Classes::of(&Toml, source.as_bytes());
+        assert_eq!(classes.at(byte("y")), Class::Function);
+        assert_eq!(classes.at(byte("true")), Class::Keyword);
+        assert_eq!(classes.enclosing(None, byte("true")), Some(0));
+        assert_eq!(classes.enclosing(None, byte("value")), Some(byte("[next]")));
+        classes.free();
     }
-    let header = stack.iter().rev().find_map(|it| *it);
-    stack.free();
-    header
 }

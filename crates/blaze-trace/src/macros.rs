@@ -27,22 +27,22 @@ macro_rules! __fields {
         $crate::$done!(@site $site $ns $vs [$message $($args)*])
     };
     ($done:ident $site:tt [$($n:expr),*] [$($v:expr),*] $k:ident = % $e:expr $(, $($rest:tt)*)?) => {
-        $crate::__fields!($done $site [$($n,)* stringify!($k)] [$($v,)* ::core::option::Option::Some($crate::Value::Display(&$e))] $($($rest)*)?)
+        $crate::__fields!($done $site [$($n,)* ::core::stringify!($k)] [$($v,)* ::core::option::Option::Some($crate::Value::Display(&$e))] $($($rest)*)?)
     };
     ($done:ident $site:tt [$($n:expr),*] [$($v:expr),*] $k:ident = ? $e:expr $(, $($rest:tt)*)?) => {
-        $crate::__fields!($done $site [$($n,)* stringify!($k)] [$($v,)* ::core::option::Option::Some($crate::Value::Debug(&$e))] $($($rest)*)?)
+        $crate::__fields!($done $site [$($n,)* ::core::stringify!($k)] [$($v,)* ::core::option::Option::Some($crate::Value::Debug(&$e))] $($($rest)*)?)
     };
     ($done:ident $site:tt [$($n:expr),*] [$($v:expr),*] $k:ident = $e:expr $(, $($rest:tt)*)?) => {
-        $crate::__fields!($done $site [$($n,)* stringify!($k)] [$($v,)* $crate::ToValue::to_value(&$e)] $($($rest)*)?)
+        $crate::__fields!($done $site [$($n,)* ::core::stringify!($k)] [$($v,)* $crate::ToValue::to_value(&$e)] $($($rest)*)?)
     };
     ($done:ident $site:tt [$($n:expr),*] [$($v:expr),*] % $k:ident $(, $($rest:tt)*)?) => {
-        $crate::__fields!($done $site [$($n,)* stringify!($k)] [$($v,)* ::core::option::Option::Some($crate::Value::Display(&$k))] $($($rest)*)?)
+        $crate::__fields!($done $site [$($n,)* ::core::stringify!($k)] [$($v,)* ::core::option::Option::Some($crate::Value::Display(&$k))] $($($rest)*)?)
     };
     ($done:ident $site:tt [$($n:expr),*] [$($v:expr),*] ? $k:ident $(, $($rest:tt)*)?) => {
-        $crate::__fields!($done $site [$($n,)* stringify!($k)] [$($v,)* ::core::option::Option::Some($crate::Value::Debug(&$k))] $($($rest)*)?)
+        $crate::__fields!($done $site [$($n,)* ::core::stringify!($k)] [$($v,)* ::core::option::Option::Some($crate::Value::Debug(&$k))] $($($rest)*)?)
     };
     ($done:ident $site:tt [$($n:expr),*] [$($v:expr),*] $k:ident $(, $($rest:tt)*)?) => {
-        $crate::__fields!($done $site [$($n,)* stringify!($k)] [$($v,)* $crate::ToValue::to_value(&$k)] $($($rest)*)?)
+        $crate::__fields!($done $site [$($n,)* ::core::stringify!($k)] [$($v,)* $crate::ToValue::to_value(&$k)] $($($rest)*)?)
     };
 }
 
@@ -54,16 +54,16 @@ macro_rules! __span {
             $name,
             $target,
             $level,
-            ::core::option::Option::Some(file!()),
-            ::core::option::Option::Some(line!()),
-            ::core::option::Option::Some(module_path!()),
+            ::core::option::Option::Some(::core::file!()),
+            ::core::option::Option::Some(::core::line!()),
+            ::core::option::Option::Some(::core::module_path!()),
             $crate::field::FieldSet::new(&[$($n),*]),
             $crate::Kind::SPAN,
         );
         static SITE: $crate::Site = $crate::Site::new(&META);
-        if $crate::Level::compiled($level)
-            && let ::core::option::Option::Some(how) = SITE.how()
-        {
+        if !$crate::Level::compiled($level) {
+            $crate::Span::none()
+        } else if let ::core::option::Option::Some(how) = SITE.how() {
             $crate::Span::open(&SITE, how, $parent, &[$($v),*])
         } else {
             $crate::Span::none()
@@ -79,44 +79,27 @@ macro_rules! __span {
 macro_rules! __event {
     (@site ($target:expr, $parent:expr, $level:expr) [$($n:expr),*] [$($v:expr),*] []) => {{
         static META: $crate::Metadata<'static> = $crate::Metadata::new(
-            concat!("event ", file!(), ":", line!()),
+            ::core::concat!("event ", ::core::file!(), ":", ::core::line!()),
             $target,
             $level,
-            ::core::option::Option::Some(file!()),
-            ::core::option::Option::Some(line!()),
-            ::core::option::Option::Some(module_path!()),
+            ::core::option::Option::Some(::core::file!()),
+            ::core::option::Option::Some(::core::line!()),
+            ::core::option::Option::Some(::core::module_path!()),
             $crate::field::FieldSet::new(&[$($n),*]),
             $crate::Kind::EVENT,
         );
         static SITE: $crate::Site = $crate::Site::new(&META);
-        if $crate::Level::compiled($level)
-            && let ::core::option::Option::Some(how) = SITE.how()
-        {
-            $crate::Event::emit(&SITE, how, $parent, &[$($v),*]);
+        if $crate::Level::compiled($level) {
+            if let ::core::option::Option::Some(how) = SITE.how() {
+                $crate::Event::emit(&SITE, how, $parent, &[$($v),*]);
+            }
         }
     }};
     (@site ($target:expr, $parent:expr, $level:expr) [$($n:expr),*] [$($v:expr),*] [$($message:tt)+]) => {{
-        static META: $crate::Metadata<'static> = $crate::Metadata::new(
-            concat!("event ", file!(), ":", line!()),
-            $target,
-            $level,
-            ::core::option::Option::Some(file!()),
-            ::core::option::Option::Some(line!()),
-            ::core::option::Option::Some(module_path!()),
-            $crate::field::FieldSet::new(&[$($n,)* "message"]),
-            $crate::Kind::EVENT,
-        );
-        static SITE: $crate::Site = $crate::Site::new(&META);
-        if $crate::Level::compiled($level)
-            && let ::core::option::Option::Some(how) = SITE.how()
-        {
-            $crate::Event::emit(
-                &SITE,
-                how,
-                $parent,
-                &[$($v,)* ::core::option::Option::Some($crate::Value::Display(&format_args!($($message)+)))],
-            );
-        }
+        $crate::__event!(@site ($target, $parent, $level)
+            [$($n,)* "message"]
+            [$($v,)* ::core::option::Option::Some($crate::Value::Display(&::core::format_args!($($message)+)))]
+            [])
     }};
 }
 
@@ -131,10 +114,10 @@ macro_rules! span {
         $crate::__fields!(__span ($target, $crate::Parent::Current, $level, $name) [] [] $($rest)*)
     };
     (parent: $parent:expr, $level:expr, $name:literal $($rest:tt)*) => {
-        $crate::__fields!(__span (module_path!(), $crate::Parent::of($parent), $level, $name) [] [] $($rest)*)
+        $crate::__fields!(__span (::core::module_path!(), $crate::Parent::of($parent), $level, $name) [] [] $($rest)*)
     };
     ($level:expr, $name:literal $($rest:tt)*) => {
-        $crate::__fields!(__span (module_path!(), $crate::Parent::Current, $level, $name) [] [] $($rest)*)
+        $crate::__fields!(__span (::core::module_path!(), $crate::Parent::Current, $level, $name) [] [] $($rest)*)
     };
 }
 
@@ -149,10 +132,10 @@ macro_rules! event {
         $crate::__fields!(__event ($target, $crate::Parent::Current, $level) [] [] $($rest)+)
     };
     (parent: $parent:expr, $level:expr, $($rest:tt)+) => {
-        $crate::__fields!(__event (module_path!(), $crate::Parent::of($parent), $level) [] [] $($rest)+)
+        $crate::__fields!(__event (::core::module_path!(), $crate::Parent::of($parent), $level) [] [] $($rest)+)
     };
     ($level:expr, $($rest:tt)+) => {
-        $crate::__fields!(__event (module_path!(), $crate::Parent::Current, $level) [] [] $($rest)+)
+        $crate::__fields!(__event (::core::module_path!(), $crate::Parent::Current, $level) [] [] $($rest)+)
     };
 }
 

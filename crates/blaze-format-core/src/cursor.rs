@@ -414,10 +414,10 @@ impl<'a> Reader<'a> {
 
     #[inline]
     fn counted(&mut self, start: Reader<'a>, count: u64, each: usize) -> Result<usize, Error> {
-        if let Ok(n) = usize::try_from(count)
-            && n.checked_mul(each.max(1)).is_some_and(|need| need <= self.rest.len())
-        {
-            return Ok(n);
+        if let Ok(n) = usize::try_from(count) {
+            if n.checked_mul(each.max(1)).is_some_and(|need| need <= self.rest.len()) {
+                return Ok(n);
+            }
         }
         Err(self.reset(start, Wanted::Count { count, left: self.rest.len() }))
     }

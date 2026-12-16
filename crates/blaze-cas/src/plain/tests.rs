@@ -166,11 +166,12 @@ struct Meter {
 
 impl Meter {
     fn asked(&mut self, effect: &Effect) {
-        if let Some(reads) = &mut self.manifest_reads
-            && let Effect::Read { file, at, len, .. } = effect
-            && file.as_str().starts_with("plain/manifests-")
-        {
-            reads.push((*at, *len));
+        if let Some(reads) = &mut self.manifest_reads {
+            if let Effect::Read { file, at, len, .. } = effect {
+                if file.as_str().starts_with("plain/manifests-") {
+                    reads.push((*at, *len));
+                }
+            }
         }
         let Effect::WriteAt { file, bytes, tag, .. } = effect else { return };
         let segment = file.as_str().rsplit('/').next().is_some_and(|leaf| leaf.starts_with("seg-"));
@@ -354,10 +355,10 @@ fn run_traced(sim: &mut Sim, actors: &mut [Actor<'_>], budget: &mut Option<u32>,
                 trace.done(&completion);
             }
             actor.store.complete(completion, wall, &mut actor.effects);
-            if let Some(trace) = trace
-                && let Some(why) = actor.store.broken()
-            {
-                trace.broke(why);
+            if let Some(trace) = trace {
+                if let Some(why) = actor.store.broken() {
+                    trace.broke(why);
+                }
             }
         }
     }
@@ -593,10 +594,10 @@ impl Trace {
 
     /// The asked effect of `tag` answered: off the queue of what is still in flight.
     fn retire(&mut self, tag: u64) {
-        if let Some(queue) = self.asked.get_mut(&tag)
-            && !queue.is_empty()
-        {
-            queue.remove(0);
+        if let Some(queue) = self.asked.get_mut(&tag) {
+            if !queue.is_empty() {
+                queue.remove(0);
+            }
         }
         if self.asked.get(&tag).is_some_and(|it| it.is_empty()) {
             self.asked.remove(&tag);
@@ -944,14 +945,16 @@ fn oracle_since<A: Allocator + Clone>(store: &Plain<A>, ledger: &Ledger, cut: bo
     // reported is a segment no commit completed (a commit an injected failure stopped before
     // its first flip landed), which the open finds unnamed and says so.
     let named: BTreeSet<u64> = ledger.committed.values().map(|it| it.segment).collect();
-    if !cut
-        && let Some(it) = store.report().lost.iter().find(|it| it.segment.is_none_or(|it| named.contains(&it)))
-    {
-        return Err(format!("lost without a power cut: {it:?}"));
+    if !cut {
+        if let Some(it) = store.report().lost.iter().find(|it| it.segment.is_none_or(|it| named.contains(&it))) {
+            return Err(format!("lost without a power cut: {it:?}"));
+        }
     }
     let loss = cut && !durable;
-    if !loss && let Some(it) = store.report().lost.iter().find(|it| it.segment.is_some_and(|it| named.contains(&it))) {
-        return Err(format!("a committed segment lost with no power cut or in durable mode: {it:?}"));
+    if !loss {
+        if let Some(it) = store.report().lost.iter().find(|it| it.segment.is_some_and(|it| named.contains(&it))) {
+            return Err(format!("a committed segment lost with no power cut or in durable mode: {it:?}"));
+        }
     }
     // The newest generation the first open since the cut read whole: with no power cut, the
     // newest committed.
@@ -1071,11 +1074,11 @@ fn scenario_traced(
         let settled = run_traced(&mut sim, &mut actors, &mut budget, taken, trace);
         for (i, actor) in actors.iter_mut().enumerate() {
             let got = actor.store.take_committed();
-            if let Some(trace) = trace
-                && let Some(got) = &got
-            {
-                let who = trace.who(i);
-                trace.push(Event::Committed { who, outcome: format!("{got:x?} (keys {:?})", pending[i]) });
+            if let Some(trace) = trace {
+                if let Some(got) = &got {
+                    let who = trace.who(i);
+                    trace.push(Event::Committed { who, outcome: format!("{got:x?} (keys {:?})", pending[i]) });
+                }
             }
             if let Some(Ok(committed)) = got {
                 let keys = pending[i].take().expect("a commit was pending");
@@ -1323,10 +1326,10 @@ fn caught(seeds: u64, plants: [Plant; 3], durable: bool, cut: impl Fn(u64) -> Op
     for seed in 0..seeds {
         let honest = scenario(seed, 3, 6, cut(seed), 0, HONEST, durable);
         assert!(honest.is_ok(), "seed {seed} without the plant: {honest:?}");
-        if caught.is_none()
-            && let Err(why) = scenario(seed, 3, 6, cut(seed), 0, plants, durable)
-        {
-            caught = Some(why);
+        if caught.is_none() {
+            if let Err(why) = scenario(seed, 3, 6, cut(seed), 0, plants, durable) {
+                caught = Some(why);
+            }
         }
     }
     assert!(caught.is_some(), "no seed of {seeds} caught {plants:?}");
@@ -3624,10 +3627,10 @@ impl Verifier for Builder {
 
 fn scratch(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("blaze-plain-{name}-{}", std::process::id()));
-    if let Err(why) = std::fs::remove_dir_all(&dir)
-        && why.kind() != std::io::ErrorKind::NotFound
-    {
-        panic!("cannot clear {dir:?}: {why}");
+    if let Err(why) = std::fs::remove_dir_all(&dir) {
+        if why.kind() != std::io::ErrorKind::NotFound {
+            panic!("cannot clear {dir:?}: {why}");
+        }
     }
     dir
 }
@@ -3819,10 +3822,10 @@ fn sealing(seed: u64, rounds: u32, per: u32, cut_after: Option<u32>, fail_one_in
             cut = true;
             break;
         }
-        if let Some(why) = actors.iter().find_map(|it| it.store.broken())
-            && !injected(why)
-        {
-            return Err(format!("a writer broke on its own: {why}"));
+        if let Some(why) = actors.iter().find_map(|it| it.store.broken()) {
+            if !injected(why) {
+                return Err(format!("a writer broke on its own: {why}"));
+            }
         }
         if round == 0 && early.is_none() {
             let held: Vec<u32> = ledger.committed.keys().copied().collect();
@@ -3872,11 +3875,10 @@ fn sealing(seed: u64, rounds: u32, per: u32, cut_after: Option<u32>, fail_one_in
             return Err(format!("segment {id:016x} was proved by its sealed row and is not whole on the disk: {why}"));
         }
     }
-    if let Some(at) = sealed_at
-        && r.store.report().whole.is_some_and(|whole| whole >= at)
-        && !r.store.fully_checked().is_empty()
-    {
-        return Err(format!("the boot's last seal (generation {at}) survived, and the next boot checked {:x?} in full", r.store.fully_checked()));
+    if let Some(at) = sealed_at {
+        if r.store.report().whole.is_some_and(|whole| whole >= at) && !r.store.fully_checked().is_empty() {
+            return Err(format!("the boot's last seal (generation {at}) survived, and the next boot checked {:x?} in full", r.store.fully_checked()));
+        }
     }
     Ok(())
 }

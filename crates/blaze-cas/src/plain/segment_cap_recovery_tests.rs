@@ -1861,9 +1861,7 @@ fn run_phase_commit_relied_cratescope(tape: &Tape, control: PhaseReliedPlant) ->
             return Err(bad_history("gc compact could not start"));
         }
         settle(&mut sim, &mut gc, &mut fx, "gc sweep dead phase segment", recovery_error, bad_history)?;
-        if let Some(sliced) = gc.take_sliced()
-            && sliced.dropped > 0
-        {
+        if gc.take_sliced().is_some_and(|sliced| sliced.dropped > 0) {
             swept = true;
             break;
         }

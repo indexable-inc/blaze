@@ -110,7 +110,34 @@ pub struct Report {
     pub severity: Severity,
 }
 
+/// Visit every report before and after its causes, in declaration order.
+enum Visit {
+    Enter,
+    Leave,
+}
+
 impl Report {
+    fn walk<'a, A: core::alloc::Allocator + 'a>(
+        &'a self,
+        alloc: A,
+    ) -> impl Iterator<Item = (Visit, &'a Report, usize)> + 'a {
+        let mut parents = blaze_own::Vec::new_in(alloc);
+        let mut current = Some((self, self.causes.iter()));
+        let rest = core::iter::from_fn(move || {
+            let (report, mut causes) = current.take()?;
+            if let Some(cause) = causes.next() {
+                parents.push((report, causes));
+                current = Some((cause, cause.causes.iter()));
+                Some((Visit::Enter, cause, parents.len()))
+            } else {
+                let depth = parents.len();
+                current = parents.pop();
+                Some((Visit::Leave, report, depth))
+            }
+        });
+        core::iter::once((Visit::Enter, self, 0)).chain(rest)
+    }
+
     pub fn new(severity: Severity, headline: Text) -> Report {
         Report {
             at: None,
@@ -199,7 +226,8 @@ impl Report {
     pub fn subject(&self) -> Option<&str> {
         self.at.as_ref()?.0.iter().find_map(|span| match span {
             Span::Package { name, .. } => Some(name.as_str()),
-            _ => None,
+            Span::Plain(_) | Span::Code(_) | Span::Path(_) | Span::Version(_) | Span::Hash(_)
+            | Span::Var(_) | Span::Count(_) | Span::Took(_) | Span::Command(_) | Span::Strong(_) => None,
         })
     }
 
@@ -215,6 +243,17 @@ impl Report {
 
     /// [`Report::flat`] at the end of `out`.
     pub fn flat_into(&self, out: &mut String) {
+        for (visit, report, depth) in self.walk(std::alloc::Global) {
+            if let Visit::Enter = visit {
+                if depth != 0 {
+                    out.push_str("\n  caused by: ");
+                }
+                report.flat_lines(out);
+            }
+        }
+    }
+
+    fn flat_lines(&self, out: &mut String) {
         self.headline.flat_into(out);
         for fact in &self.facts {
             out.push_str("\n  ");
@@ -237,10 +276,6 @@ impl Report {
         if let Some(log) = &self.log {
             out.push_str("\n  log: ");
             out.push_str(log);
-        }
-        for cause in &self.causes {
-            out.push_str("\n  caused by: ");
-            cause.flat_into(out);
         }
     }
 }

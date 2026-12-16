@@ -718,10 +718,7 @@ fn history(tape: &Tape, cas_plant: CasPlant) -> SimResult<()> {
                 let mut gc_fx = Vec::new_in(Global);
                 if gc.compact(&mut gc_fx) {
                     settle_one(&mut sim, &mut gc, &mut gc_fx, "op3 young tier merge")?;
-                    if let Some(sliced) = gc.take_sliced()
-                        && sliced.merged
-                        && !sliced.aborted
-                    {
+                    if gc.take_sliced().is_some_and(|sliced| sliced.merged && !sliced.aborted) {
                         tape.reached("young_tier_merge");
                         let reader = open_proc(&mut sim, &mut next_id, boot, false, Plant::None, &root)?;
                         for &(id, seg_gen) in &young_recs {
@@ -824,9 +821,7 @@ fn history(tape: &Tape, cas_plant: CasPlant) -> SimResult<()> {
                 tape.reached("crash_recovered");
                 // Sync `current_tool_indexes` from the recovered manifest before checking oracle.
                 let reader = open_proc(&mut sim, &mut next_id, boot, false, Plant::None, &root)?;
-                if let Some(rk) = reader.root_named("tool.0")
-                    && let Some(got) = reader.get(&rk)
-                {
+                if let Some(got) = reader.root_named("tool.0").and_then(|rk| reader.get(&rk)) {
                     current_tool_indexes.clear();
                     for chunk in got.bytes.chunks_exact(32) {
                         if let Some(&raw) = chunk.first_chunk::<32>() {

@@ -113,8 +113,7 @@ pub struct PlainStore<D: Driver, A: Allocator + Clone> {
     sidecars: Option<SidecarMapped>,
     /// How many of `table`'s indexes are in: published with `Release` after their inserts.
     len: CachePadded<AtomicUsize>,
-    /// Seqlock-style parity counter bumped around retiring compacted segments from `live` so
-    /// lock-free readers never miss a record moved into a newer merged segment.
+    /// Published after replacement mappings are visible and before any old row is retired.
     table_epoch: CachePadded<AtomicU64>,
     /// The namespaces a read asks, in order.
     reads: Vec<Namespace>,
@@ -188,10 +187,10 @@ impl<D: Driver, S: Allocator + Clone> PlainStore<D, S> {
         let core = writer.core();
         let generation = Generation(core.generation());
         let rows = core.named_rows();
-        let mut live_ids: Vec<u64> = Vec::with_capacity_in(rows.len(), Global);
-        live_ids.extend(rows.iter().filter(|it| it.local && !core.is_segment_dropped(it.id)).map(|it| it.id));
+        let mut live_ids = Vec::with_capacity_in(rows.len(), Global);
+        live_ids.extend(rows.iter().filter(|it| it.local && !core.is_segment_dropped(it.id)).map(|it| it.digest));
         live_ids.sort_unstable();
-        let is_live = |id: u64| live_ids.binary_search(&id).is_ok();
+        let is_live = |seg: &Segment| live_ids.binary_search(&seg.digest).is_ok();
         let from = self.len.load(Ordering::Relaxed);
         let table = self.table.pin();
         for at in from..core.mapped_count() {
@@ -205,28 +204,33 @@ impl<D: Driver, S: Allocator + Clone> PlainStore<D, S> {
                     map: proved.mapping().share(),
                     proof: proved.proof(generation),
                     sidecar,
-                    live: AtomicBool::new(is_live(seg.id)),
+                    live: AtomicBool::new(is_live(&seg)),
                 },
             );
             assert!(replaced.is_none(), "the table is insert-only: index {at} is inserted once");
         }
-        self.generation.store(core.generation(), Ordering::Release);
-        self.len.store(core.mapped_count(), Ordering::Release);
-        let mut retiring = false;
+        // A replacement may itself be an old, resurrected mapping. Activate all
+        // such rows before retiring anything, just as for newly inserted rows.
+        let mut retired = Vec::new_in(Global);
         for at in 0..from {
             if let Some(mapped) = table.get(&at) {
-                let want = is_live(mapped.seg.id);
+                let want = is_live(&mapped.seg);
                 if mapped.live.load(Ordering::Relaxed) != want {
-                    if !retiring {
-                        self.table_epoch.fetch_add(1, Ordering::AcqRel);
-                        retiring = true;
+                    if want {
+                        mapped.live.store(true, Ordering::Release);
+                    } else {
+                        retired.push(mapped);
                     }
-                    mapped.live.store(want, Ordering::Release);
                 }
             }
         }
-        if retiring {
+        self.generation.store(core.generation(), Ordering::Release);
+        self.len.store(core.mapped_count(), Ordering::Release);
+        if !retired.is_empty() {
             self.table_epoch.fetch_add(1, Ordering::Release);
+            for mapped in retired {
+                mapped.live.store(false, Ordering::Release);
+            }
         }
     }
 
@@ -234,24 +238,24 @@ impl<D: Driver, S: Allocator + Clone> PlainStore<D, S> {
     /// lock, no check, Ribbon-accelerated and skipping compacted/retired segments.
     fn find(&self, spaces: &[Namespace], key: &blaze_ids::ContentId) -> Option<(&Mapped, Entry)> {
         let probe_key = Key(*key);
-        let epoch = self.table_epoch.load(Ordering::Acquire);
-        let skip_retired = (epoch & 1) == 0;
-        if let Some(hit) = self.find_pass(spaces, &probe_key, skip_retired) {
-            return Some(hit);
+        loop {
+            let epoch = self.table_epoch.load(Ordering::Acquire);
+            let hit = self.find_pass(spaces, &probe_key);
+            // Observing a retirement also observes its epoch. Retry even a hit
+            // in case we skipped a moved record in a higher-priority namespace.
+            if self.table_epoch.load(Ordering::Acquire) == epoch {
+                return hit;
+            }
         }
-        if skip_retired && self.table_epoch.load(Ordering::Acquire) != epoch {
-            return self.find_pass(spaces, &probe_key, false);
-        }
-        None
     }
 
-    fn find_pass(&self, spaces: &[Namespace], key: &Key, skip_retired: bool) -> Option<(&Mapped, Entry)> {
+    fn find_pass(&self, spaces: &[Namespace], key: &Key) -> Option<(&Mapped, Entry)> {
         let len = self.len.load(Ordering::Acquire);
         let table = self.table.pin();
         for space in spaces {
             for at in (0..len).rev() {
                 let Some(mapped) = table.get(&at) else { continue };
-                if skip_retired && !mapped.live.load(Ordering::Acquire) {
+                if !mapped.live.load(Ordering::Acquire) {
                     continue;
                 }
                 if mapped.seg.namespace != *space {
@@ -287,10 +291,9 @@ impl<D: Driver, S: Allocator + Clone> PlainStore<D, S> {
     /// through [`Store::put`] gets one on its first put; a pool that names its workers (a
     /// simulation's) asks for them here.
     pub fn lane(&self) -> Result<LaneId, StoreError> {
-        let id = self.next_lane.fetch_add(1, Ordering::Relaxed);
-        if id >= LANES_MOST {
-            return Err(StoreError::Other { what: "more threads put into one plain store than its lane cap, LANES_MOST" });
-        }
+        let id = self.next_lane.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
+            (id < LANES_MOST).then(|| id + 1)
+        }).map_err(|_| StoreError::Other { what: "more threads put into one plain store than its lane cap, LANES_MOST" })?;
         let mut open = Vec::with_capacity_in(self.writes.len(), Global);
         open.extend(self.writes.iter().map(|it| Held::new(*it)));
         let lanes = self.lanes.pin();
@@ -576,6 +579,29 @@ mod tests {
         let sim = Sim::new(17, Faults::default());
         let writer = Driven::with(sim, Path::new("/sim"), cfg, Global).expect("open");
         PlainStore::new(writer).expect("map")
+    }
+
+    #[test]
+    fn a_refresh_cannot_make_a_previously_retired_record_visible() {
+        let store = store();
+        let lane = store.lane().expect("lane");
+        let key = Key(ContentId::of("retired", b"old"));
+        store.put_in(lane, key, Namespace::LOCAL, Certificate::TAG, b"old").expect("put");
+        store.commit_lanes().expect("commit");
+        let (mapped, _) = store.find(&store.reads, &key.0).expect("live");
+        mapped.live.store(false, Ordering::Release);
+        // A later refresh has published replacements for unrelated records.
+        store.table_epoch.fetch_add(1, Ordering::Release);
+        assert!(store.get(None, &key, Global).is_none());
+        assert_eq!(store.put_in(lane, key, Namespace::LOCAL, Certificate::TAG, b"old").expect("put again"), Put::Written);
+    }
+
+    #[test]
+    fn repeated_lane_exhaustion_does_not_reuse_insert_only_slots() {
+        let store = store();
+        store.next_lane.store(usize::MAX, Ordering::Relaxed);
+        assert!(store.lane().is_err());
+        assert!(store.lane().is_err());
     }
 
     #[test]

@@ -81,8 +81,26 @@ pub fn render_into(out: &mut String, report: &Report, caps: Caps, roots: &Roots<
     };
     painted(out, caps, style, report.severity.label());
     out.push_str(": ");
-    headline(out, report, caps, roots);
-    body(out, report, caps, roots, 0);
+    // Leave at least half the row for the message, even for a long chain of causes.
+    let limit = crate::ui::Theme::from_caps(&caps).width / 2;
+    for (visit, report, depth) in report.walk(std::alloc::Global) {
+        let indent = (depth * 2).min(limit);
+        match visit {
+            crate::Visit::Enter => {
+                if depth != 0 {
+                    spaces(out, indent);
+                    painted(out, caps, DIM, "caused by");
+                    out.push_str(": ");
+                }
+                headline(out, report, caps, roots);
+                body(out, report, caps, roots, indent);
+            }
+            crate::Visit::Leave => {
+                fixes(out, report, caps, roots, indent);
+                footer(out, report, caps, roots, indent);
+            }
+        }
+    }
 }
 
 /// How a report is written as JSON: one line, each map's keys in the order its type declares
@@ -135,8 +153,7 @@ fn headline(out: &mut String, report: &Report, caps: Caps, roots: &Roots<'_>) {
     out.push('\n');
 }
 
-/// The box (where, the facts, what it blocks), the causes, the fixes and the footer, each line
-/// `indent` columns in.
+/// The box (where, the facts, what it blocks), each line `indent` columns in.
 fn body(out: &mut String, report: &Report, caps: Caps, roots: &Roots<'_>, indent: usize) {
     let blocks = report.blocks.as_ref().map(crate::Blocks::text);
     // alloc: a report's lines, once
@@ -156,15 +173,6 @@ fn body(out: &mut String, report: &Report, caps: Caps, roots: &Roots<'_>, indent
         };
         boxed(out, text, caps, roots, indent, glyph, if last { " " } else { "│" });
     }
-    for cause in &report.causes {
-        spaces(out, indent + 2);
-        painted(out, caps, DIM, "caused by");
-        out.push_str(": ");
-        headline(out, cause, caps, roots);
-        body(out, cause, caps, roots, indent + 2);
-    }
-    fixes(out, report, caps, roots, indent);
-    footer(out, report, caps, roots, indent);
 }
 
 /// One line of the box, `glyph` before it and `rest` before each line it wraps onto.
@@ -180,13 +188,13 @@ fn boxed(
     spaces(out, indent + 2);
     painted(out, caps, DIM, glyph);
     out.push(' ');
-    let Some(width) = caps.width else {
+    let Some(width) = caps.width.filter(|&cols| cols != 0) else {
         inline(out, text, caps, roots);
         out.push('\n');
         return;
     };
-    // The words wrap at the width less the margin, and never below 20 columns.
-    let room = (width as usize).saturating_sub(indent + 4).max(20);
+    // Keep an indivisible word whole even when the margin occupies the entire row.
+    let room = usize::from(width).saturating_sub(indent + 4).max(1);
     let mut atoms = Atoms::default();
     atoms.of(text, caps, roots);
     let mut column = 0;
@@ -260,10 +268,8 @@ fn fixes(out: &mut String, report: &Report, caps: Caps, roots: &Roots<'_>, inden
 fn footer(out: &mut String, report: &Report, caps: Caps, roots: &Roots<'_>, indent: usize) {
     // The package's full list of what it blocks when the box names only some, else the rule's
     // long text.
-    let more = match (&report.blocks, report.subject()) {
-        (Some(blocks), Some(subject)) if blocks.more() => Some(subject),
-        _ => report.rule.as_deref(),
-    };
+    let more = report.blocks.as_ref().filter(|blocks| blocks.more())
+        .and_then(|_| report.subject()).or(report.rule.as_deref());
     if report.log.is_none() && more.is_none() {
         return;
     }
@@ -487,13 +493,19 @@ impl<'t> Atoms<'t> {
                         if word.is_empty() {
                             continue;
                         }
-                        let width = blaze_unicode::str_width(word);
+                        let width = if word.contains('\x1b') {
+                            visible_width(word)
+                        } else {
+                            blaze_unicode::str_width(word)
+                        };
                         // alloc: a report's atoms, once
                         self.list.push(Atom { space, what: Piece::Word(word), width });
                         space = 0;
                     }
                 }
-                span => {
+                Span::Code(_) | Span::Path(_) | Span::Package { .. } | Span::Version(_)
+                | Span::Hash(_) | Span::Var(_) | Span::Count(_) | Span::Took(_)
+                | Span::Command(_) | Span::Strong(_) => {
                     self.scratch.clear();
                     piece(&mut self.scratch, span, Atoms::caps(caps), roots);
                     let width = visible_width(&self.scratch);

@@ -303,6 +303,19 @@ impl Aligned {
 }
 
 #[test]
+fn field_offset_overflow_is_an_error() {
+    let bytes = [0u8; 2];
+    assert!(crate::check_field::<u8>(&bytes[1..], usize::MAX, &bytes).is_err());
+}
+
+#[test]
+#[should_panic(expected = "too few values for column")]
+fn a_short_iterator_cannot_publish_an_oversized_column() {
+    let mut out = out_of(Slice::<u32>::SCHEMA);
+    crate::Placed::push_each(&mut out, 2, core::iter::once(1u32));
+}
+
+#[test]
 fn a_zero_sized_slice_checks_and_follows_at_maximum_count() {
     type EmptyRows = Slice<[bool; 0]>;
     let mut out = out_of(EmptyRows::SCHEMA);
@@ -333,13 +346,18 @@ fn distinct_overlapping_slices_share_one_visit_budget() {
     out.push(&Slice::<Slice<bool>>::between(at, slices, 256));
     let buffer = Aligned::of(&out.finish(at));
     // The root charges 256 visits. Exactly 170 of the distinct slices fit after that.
-    assert_eq!(
-        open::<Slice<Slice<bool>>>(buffer.bytes()).err(),
-        Some(FormatError::Invalid {
-            at: slices + 170 * size_of::<Slice<bool>>() as u64,
-            what: "record reference graph exceeds check budget",
-        })
-    );
+    let bytes = buffer.bytes();
+    let expected = Some(FormatError::Invalid {
+        at: slices + 170 * size_of::<Slice<bool>>() as u64,
+        what: "record reference graph exceeds check budget",
+    });
+    let _scope = crate::check_ctx::enter(bytes, at).expect("outer walk");
+    assert_eq!(open::<Slice<Slice<bool>>>(bytes).err(), expected);
+    // Keeping this exhausted walk alive must not exhaust another worker's budget.
+    #[cfg(target_thread_local)]
+    std::thread::scope(|scope| {
+        scope.spawn(|| assert_eq!(open::<Slice<Slice<bool>>>(bytes).err(), expected));
+    });
 }
 
 #[test]
@@ -385,7 +403,7 @@ fn cached_text_still_requires_both_utf8_boundaries() {
             at: target,
             what: "text that is not UTF-8",
         }).err();
-        let _scope = crate::check_ctx::enter(buffer.bytes());
+        let _scope = crate::check_ctx::enter(buffer.bytes(), at).expect("outer walk");
         for _ in 0..2 {
             assert_eq!(open::<Slice<Text>>(buffer.bytes()).err(), expected);
         }
@@ -405,6 +423,28 @@ struct DagNode {
 impl Declared for DagNode {
     const SCHEMA: SchemaHash = schema("verified_tests DagNode 1");
     type Layout = Fields<(Rel<DagNode>, (Rel<DagNode>, (bool, ([u8; 3], ()))))>;
+}
+
+#[test]
+fn a_long_reference_chain_exhausts_depth_before_the_stack() {
+    let mut out = out_of(<DagNode as Record>::SCHEMA);
+    let leaf = out.push(&DagNode { left: Rel::NONE, right: Rel::NONE, ok: true, pad: [0; 3] });
+    let mut child = leaf;
+    for _ in 0..256 {
+        let at = out.next::<DagNode>();
+        child = out.push(&DagNode {
+            left: Rel::between(at, child),
+            right: Rel::NONE,
+            ok: true,
+            pad: [0; 3],
+        });
+    }
+    let buffer = Aligned::of(&out.finish(child));
+    assert!(matches!(
+        open::<DagNode>(buffer.bytes()),
+        Err(FormatError::Invalid { what: "too many active record checks on one buffer", .. })
+    ));
+    crate::record_at::<DagNode>(buffer.bytes(), leaf).expect("failed walk released its guards");
 }
 
 #[test]

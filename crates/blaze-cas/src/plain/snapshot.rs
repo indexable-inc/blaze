@@ -67,8 +67,9 @@ use blaze_core::{Driver, FileName, Mapping};
 use blaze_hash::{BuildKeyHasher, Map, MapOpts};
 use blaze_own::Share;
 use blaze_ids::ContentId;
+use blaze_int::Int;
 use blaze_keyed::kind::{Namespace, ReservedTag, Tag};
-use blaze_keyed::store::{ENTRY, Generation, SegmentProof, StoreError};
+use blaze_keyed::store::{ENTRY, Generation, HEADER, SegmentProof, StoreError};
 
 use super::arena::ArenaView;
 use super::core::{GRACE_NS, Plain, Probe};
@@ -368,15 +369,21 @@ impl Listed {
         let Some(row) = row else {
             return Ok(None);
         };
-        let entry = Entry::read(&run[row * ENTRY..(row + 1) * ENTRY]);
-        let invalid = || SnapshotError::LazyMap {
+        let invalid = |what, at| SnapshotError::LazyMap {
             segment: self.seg.id,
             generation: proof.generation().0,
-            why: StoreError::Layout { segment: proof.segment(), what: "snapshot record outside its segment", at: entry.at },
+            why: StoreError::Layout { segment: proof.segment(), what, at },
         };
-        let start = usize::try_from(entry.at).map_err(|_| invalid())?;
-        let end = start.checked_add(entry.len as usize).ok_or_else(invalid)?;
-        let bytes = file.get(start..end).ok_or_else(invalid)?;
+        let entry = Entry::decode(&run[row * ENTRY..(row + 1) * ENTRY])
+            .map_err(|what| invalid(what, self.seg.index_at + (row * ENTRY).widen_to::<u64>()))?;
+        // A damaged place may still fit the mapping while naming framing or index bytes.
+        let outside = || invalid("snapshot record outside its payload area", entry.at);
+        let start = usize::try_from(entry.at).map_err(|_| outside())?;
+        let end = start.checked_add(entry.len.widen_to::<usize>()).ok_or_else(outside)?;
+        if start < HEADER || end.widen_to::<u64>() > self.seg.index_at {
+            return Err(outside());
+        }
+        let bytes = file.get(start..end).ok_or_else(outside)?;
         Ok(Some((entry, Proved { bytes, proof })))
     }
 
@@ -503,6 +510,12 @@ impl<A: Allocator> Snapshot<A> {
         let sidecar_mapped = plain.sidecar_shared_mapped();
         for &space in reads {
             for (manifest_row, at) in in_space(plain, space) {
+                let Some(at) = at else {
+                    if planted!(plant, SnapshotPlant::SkipsMapAll) {
+                        continue;
+                    }
+                    return Err(SnapshotError::NotWhole { generation });
+                };
                 listed.push(Listed::mapped(plain, manifest_row, at, branded));
             }
         }
@@ -756,14 +769,15 @@ impl<A: Allocator> Snapshot<A> {
 }
 
 /// The indexes (in `plain`'s maps) of the staged and committed segments of `space`, in the
-/// order `Plain::find_in` probes them.
-fn in_space<P: Allocator + Clone>(plain: &Plain<P>, space: Namespace) -> impl Iterator<Item = (usize, usize)> + '_ {
+/// order `Plain::find_in` probes them. Keep missing mappings visible so a stale
+/// file ID cannot silently omit a live row from an eager snapshot.
+fn in_space<P: Allocator + Clone>(plain: &Plain<P>, space: Namespace) -> impl Iterator<Item = (usize, Option<usize>)> + '_ {
     let committed = plain
         .view
         .iter()
         .filter(move |&&row| plain.row_namespace(row) == Some(space))
-        .filter_map(move |&row| plain.mapped_row(row).map(|mapped| (row, mapped)));
-    plain.staged_rows_in(space).chain(committed)
+        .map(move |&row| (row, plain.mapped_row(row)));
+    plain.staged_rows_in(space).map(|(row, map)| (row, Some(map))).chain(committed)
 }
 
 /// The planted bug [`SnapshotPlant::ShortPrefix`]: a bisection that compares the first eight

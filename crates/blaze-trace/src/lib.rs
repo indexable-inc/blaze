@@ -45,12 +45,12 @@
 //!
 //! # What a site costs
 //!
-//! Recorded by nobody: one relaxed load of the site's state and a branch; no field is
-//! evaluated. Recorded by the rings: per edge, a counter read and one 32-byte slot written.
+//! Recorded by nobody: no field is evaluated. Recorded by the rings: one open slot per
+//! span and, per edge, a counter read and one 32-byte slot written.
 //! `trace!` and `trace_span!` compile out of builds without debug assertions
 //! ([`Level::COMPILED`]). Evidence: [`tests::no_sink_evaluates_no_field`], `examples/cost.rs`.
 //!
-//! Measured 2026-11-15, one run, this machine (an arm64 Mac), `examples/cost.rs` in release,
+//! Historical measurements before eager span IDs, 2026-11-15, an arm64 Mac, `examples/cost.rs` in release,
 //! ns per span (open, enter, exit, close), 2M spans a thread; first run, then after the fixes:
 //!
 //! | case                                       | first, 1 / 8 thr | now, 1 / 8 thr |
@@ -83,10 +83,7 @@
 // callers give such values as fields today (the module says when they go).
 extern crate alloc;
 
-use core::{
-    fmt,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use core::fmt;
 
 pub mod capture;
 mod macros;
@@ -121,7 +118,7 @@ impl Level {
     /// Whether a site at `level` is compiled in: what each macro asks first, a constant.
     #[inline(always)]
     pub const fn compiled(level: Level) -> bool {
-        level.0 <= Level::COMPILED.0
+        level.0 != 0 && level.0 <= Level::COMPILED.0
     }
 
     /// `TRACE` to `ERROR`.
@@ -164,7 +161,7 @@ impl core::str::FromStr for Level {
         }
         match text.parse::<u8>() {
             Ok(n @ 1..=5) => Ok(Level(n)),
-            _ => Err(NoLevel),
+            Ok(_) | Err(_) => Err(NoLevel),
         }
     }
 }
@@ -461,7 +458,7 @@ impl<'a> Attributes<'a> {
     pub fn parent(&self) -> Option<&Id> {
         match &self.parent {
             Parent::Explicit(id) => Some(id),
-            _ => None,
+            Parent::Current | Parent::Root => None,
         }
     }
 
@@ -494,6 +491,7 @@ impl<'a> Event<'a> {
 
     /// Gives the event to `sink`.
     pub fn dispatch(sink: &dyn Sink, meta: &'static Metadata<'static>, parent: Parent, values: Values<'_>) {
+        let _guard = record::Callback::begin();
         sink.event(&Event { meta, values, parent });
     }
 
@@ -521,7 +519,7 @@ impl<'a> Event<'a> {
     pub fn parent(&self) -> Option<&Id> {
         match &self.parent {
             Parent::Explicit(id) => Some(id),
-            _ => None,
+            Parent::Current | Parent::Root => None,
         }
     }
 
@@ -566,9 +564,7 @@ impl<'a> Record<'a> {
 /// Called on the thread the span or event happens on; a span's [`Sink::try_close`] on the
 /// thread its last handle drops on.
 pub trait Sink: Sync {
-    /// Whether it keeps `meta`'s spans or events: the entry's sink is asked once a site (the
-    /// answer kept in the site's state), a thread's own sink at every call, before any field is
-    /// evaluated.
+    /// Whether it keeps this site's spans or events, asked before evaluating any fields.
     fn enabled(&self, meta: &'static Metadata<'static>) -> bool;
 
     /// A span begins: its id, for the calls about it that follow.
@@ -629,9 +625,7 @@ pub struct Installed;
 /// the rings do not. The program's entry calls it once, before it starts work; a second call
 /// is refused and changes nothing.
 pub fn install(sink: &'static dyn Sink) -> Result<(), Installed> {
-    record::PROFILE.entry.set(sink)?;
-    record::decide_all();
-    Ok(())
+    record::PROFILE.entry.set(sink)
 }
 
 /// The entry's sink, kept in the profile ring's static ([`record::PROFILE`]).
@@ -640,24 +634,9 @@ fn entry() -> Option<&'static dyn Sink> {
     record::PROFILE.entry.get().copied()
 }
 
-/// Sets the calling thread's own sink (`None`: the entry's again): the one it had. While any
-/// thread has one, every site takes the sink path, which asks the calling thread's sink.
+/// Sets the calling thread's own sink (`None`: the entry's again), returning the previous one.
 pub fn set_thread(sink: Option<&'static dyn Sink>) -> Option<&'static dyn Sink> {
-    let had = record::THREAD.sink.replace(sink);
-    match (had.is_some(), sink.is_some()) {
-        (false, true) => {
-            if record::PROFILE.thread_sinks.fetch_add(1, Ordering::AcqRel) == 0 {
-                record::decide_all();
-            }
-        }
-        (true, false) => {
-            if record::PROFILE.thread_sinks.fetch_sub(1, Ordering::AcqRel) == 1 {
-                record::decide_all();
-            }
-        }
-        _ => {}
-    }
-    had
+    record::THREAD.sink.replace(sink)
 }
 
 /// Runs `f` with `sink` as the calling thread's, then gives the thread back the one it had,
@@ -685,7 +664,11 @@ pub fn current() -> Option<&'static dyn Sink> {
 /// The sink to give `meta`'s span or event to, if any wants it.
 #[inline]
 pub fn enabled(meta: &'static Metadata<'static>) -> Option<&'static dyn Sink> {
+    if record::Callback::active() {
+        return None;
+    }
     let sink = current()?;
+    let _guard = record::Callback::begin();
     if sink.enabled(meta) { Some(sink) } else { None }
 }
 
@@ -703,21 +686,22 @@ struct Open {
 #[cold]
 #[inline(never)]
 fn sink_enter(open: &Open) {
+    let _guard = record::Callback::begin();
     open.sink.enter(&open.id);
 }
 
 #[cold]
 #[inline(never)]
 fn sink_exit(open: &Open) {
+    let _guard = record::Callback::begin();
     open.sink.exit(&open.id);
 }
 
 /// Who records a span.
 enum Inner {
     None,
-    /// The rings: its site, the rings' config (taken once, at open) and its span id, 0 until
-    /// its first entry.
-    Ring { site: &'static Site, config: &'static record::RingConfig, span: AtomicU64 },
+    /// The open entry gives every clone and every concurrent enter the same identity.
+    Ring { site: &'static Site, config: &'static record::RingConfig, span: u64 },
     Sink(Open),
 }
 
@@ -734,18 +718,16 @@ impl Span {
         Span { inner: Inner::None }
     }
 
-    /// Begins a span of `site` as [`Site::how`] decided: what the span macros do. A ring span
-    /// with no field and no named parent writes nothing yet: its first entry is its enter.
+    /// Begins a span of `site` as [`Site::how`] decided. A refused open disables the span.
     #[inline]
     pub fn open(site: &'static Site, how: record::How, parent: Parent, values: Values<'_>) -> Span {
         match how {
             record::How::Ring(config, id) => {
-                let span = if parent == Parent::Current && values.iter().all(Option::is_none) {
-                    0
-                } else {
-                    record::open(config, id, parent, values)
-                };
-                Span { inner: Inner::Ring { site, config, span: AtomicU64::new(span) } }
+                let span = record::open(config, id, parent, values);
+                if span == 0 {
+                    return Span::none();
+                }
+                Span { inner: Inner::Ring { site, config, span } }
             }
             record::How::Sink(sink) => Span::new(sink, site.metadata(), parent, values),
         }
@@ -753,6 +735,7 @@ impl Span {
 
     /// Begins a span of `meta` in `sink`.
     pub fn new(sink: &'static dyn Sink, meta: &'static Metadata<'static>, parent: Parent, values: Values<'_>) -> Span {
+        let _guard = record::Callback::begin();
         let id = sink.new_span(&Attributes { meta, values, parent });
         Span { inner: Inner::Sink(Open { sink, id, meta }) }
     }
@@ -763,11 +746,7 @@ impl Span {
     fn edge_in(&self) -> *const record::Thread {
         match &self.inner {
             Inner::None => core::ptr::null(),
-            Inner::Ring { site, config, span } => {
-                let (given, here) = record::enter(config, site.id(), span.load(Ordering::Relaxed));
-                span.store(given, Ordering::Relaxed);
-                here
-            }
+            Inner::Ring { site, config, span } => record::enter(config, site.id(), *span),
             Inner::Sink(open) => {
                 sink_enter(open);
                 // Not null, so the guard leaves it; a sink's exit never reads it.
@@ -784,14 +763,14 @@ impl Span {
             // SAFETY: a ring span's `edge_in` returned `here` on this thread: the guards that
             // hold it are not `Send`.
             Inner::Ring { site, config, span } => unsafe {
-                record::exit(config, here, site.id(), span.load(Ordering::Relaxed));
+                record::exit(config, here, site.id(), *span);
             },
             Inner::Sink(open) => sink_exit(open),
         }
     }
 
     /// A guard's drop: out of line, so the guard's own drop, inlined at every site, is one test
-    /// of `here`, null only for a span nothing records (a register, where the span's tag would
+    /// of `here`, null when the enter was not recorded (a register, where the span's tag would
     /// be a load of the guard just stored).
     #[inline(never)]
     fn leave(&self, here: *const record::Thread) {
@@ -818,36 +797,24 @@ impl Span {
         f()
     }
 
-    /// The span id of a ring span, writing its open entry if it has none yet.
-    fn ring_id(site: &'static Site, span: &AtomicU64) -> u64 {
-        let id = span.load(Ordering::Relaxed);
-        if id != 0 {
-            return id;
-        }
-        let Some(config) = record::config() else { return 0 };
-        let id = record::open(config, site.id(), Parent::Current, &[]);
-        span.store(id, Ordering::Relaxed);
-        id
-    }
-
     /// Gives its field `field` the value `value`. Nothing for a field its site did not name,
     /// or a value that is `None`.
     pub fn record<V: ToValue>(&self, field: &str, value: V) -> &Span {
         match &self.inner {
             Inner::None => {}
             Inner::Ring { site, config, span } => {
-                if let Some(field) = site.metadata().fields().field(field)
-                    && let Some(value) = value.to_value()
-                {
-                    let id = Span::ring_id(*site, span);
-                    record::record(config, site.id(), id, field.index() as u16, &value);
+                if let Some(field) = site.metadata().fields().field(field) {
+                    if let Some(value) = value.to_value() {
+                        record::record(config, site.id(), *span, field.index(), &value);
+                    }
                 }
             }
             Inner::Sink(open) => {
-                if let Some(field) = open.meta.fields().field(field)
-                    && let Some(value) = value.to_value()
-                {
-                    open.sink.record(&open.id, &Record { field, value });
+                if let Some(field) = open.meta.fields().field(field) {
+                    if let Some(value) = value.to_value() {
+                        let _guard = record::Callback::begin();
+                        open.sink.record(&open.id, &Record { field, value });
+                    }
                 }
             }
         }
@@ -858,10 +825,7 @@ impl Span {
     pub fn id(&self) -> Option<Id> {
         match &self.inner {
             Inner::None => None,
-            Inner::Ring { site, span, .. } => match Span::ring_id(*site, span) {
-                0 => None,
-                id => Some(Id(id)),
-            },
+            Inner::Ring { span, .. } => Some(Id(*span)),
             Inner::Sink(open) => Some(open.id),
         }
     }
@@ -890,9 +854,12 @@ impl Clone for Span {
             inner: match &self.inner {
                 Inner::None => Inner::None,
                 Inner::Ring { site, config, span } => {
-                    Inner::Ring { site: *site, config: *config, span: AtomicU64::new(span.load(Ordering::Relaxed)) }
+                    Inner::Ring { site: *site, config: *config, span: *span }
                 }
-                Inner::Sink(open) => Inner::Sink(Open { id: open.sink.clone_span(&open.id), ..*open }),
+                Inner::Sink(open) => {
+                    let _guard = record::Callback::begin();
+                    Inner::Sink(Open { id: open.sink.clone_span(&open.id), ..*open })
+                }
             },
         }
     }
@@ -905,6 +872,7 @@ impl Drop for Span {
         #[cold]
         #[inline(never)]
         fn close(open: &Open) {
+            let _guard = record::Callback::begin();
             open.sink.try_close(open.id);
         }
         if let Inner::Sink(open) = &self.inner {
@@ -927,7 +895,7 @@ impl fmt::Debug for Span {
             Inner::Ring { site, span, .. } => f
                 .debug_struct("Span")
                 .field("name", &site.metadata().name())
-                .field("id", &span.load(Ordering::Relaxed))
+                .field("id", span)
                 .finish(),
             Inner::Sink(open) => f.debug_struct("Span").field("name", &open.meta.name()).field("id", &open.id).finish(),
         }
@@ -948,7 +916,9 @@ impl EnteredSpan {
     pub fn exit(mut self) -> Span {
         let span = core::mem::replace(&mut self.span, Span::none());
         let here = core::mem::replace(&mut self.here, core::ptr::null());
-        span.edge_out(here);
+        if !here.is_null() {
+            span.edge_out(here);
+        }
         span
     }
 

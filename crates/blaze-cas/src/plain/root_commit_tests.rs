@@ -84,6 +84,62 @@ fn command(lent: &Store<'_>, range: std::ops::Range<u32>) -> Result<(), super::l
 }
 
 #[test]
+fn a_matching_crc_cannot_hide_different_bytes() {
+    let root = test_root();
+    let mut store = Driven::with(Sim::new(41, Faults::default()), Path::new("/sim"), durable_local(1, 900, &root), &root).expect("open");
+    let k = key(0);
+    // The reflected CRC-32C generator, including its low bit.
+    let first = [0u8; 5];
+    let second = [0xf1, 0x76, 0xec, 0x05, 0x01];
+    assert_eq!(super::record_crc(&k.0, TAG, &first), super::record_crc(&k.0, TAG, &second));
+    store.put(k, Namespace::LOCAL, TAG, &first).expect("first");
+    assert!(matches!(store.put(k, Namespace::LOCAL, TAG, &second), Err(super::PutError::Mismatch(_))));
+    let mut batch = super::Batch::new(Namespace::LOCAL);
+    batch.put(k, TAG, &second).expect("second");
+    assert!(matches!(store.commit_with(&[&batch]), Err(blaze_keyed::store::StoreError::TwoValues(_))));
+    store.commit_with(&[]).expect("commit first");
+    assert!(matches!(store.commit_with(&[&batch]), Err(blaze_keyed::store::StoreError::TwoValues(_))));
+}
+
+#[test]
+fn rejecting_a_beside_batch_does_not_leave_its_first_value_held() {
+    let root = test_root();
+    let mut store = Driven::with(Sim::new(43, Faults::default()), Path::new("/sim"), durable_local(1, 900, &root), &root).expect("open");
+    let owner = super::beside_key(key(0));
+    let tag = blaze_keyed::kind::ReservedTag::Index.tag();
+    let first = key(1).0.0;
+    let second = key(2).0.0;
+    let items = [
+        (owner, first.as_slice(), super::record_crc(&owner.0, tag, &first)),
+        (owner, second.as_slice(), super::record_crc(&owner.0, tag, &second)),
+    ];
+    assert!(matches!(store.index_beside_presorted_batch_par(&items, &super::Serial), Err(blaze_keyed::store::StoreError::TwoValues(_))));
+    assert!(store.get(&owner).expect("lookup").is_none());
+}
+
+#[test]
+fn an_unset_separates_two_unions_in_the_same_commit() {
+    use super::{IndexedRootUnion, ROOT_LIFE_NS};
+
+    let root = test_root();
+    let mut store = Driven::with(Sim::new(42, Faults::default()), Path::new("/sim"), durable_local(1, 900, &root), &root).expect("open");
+    store.put(key(1), Namespace::LOCAL, TAG, &value(1)).expect("leaf");
+    let first = store.index(&[]).expect("first index");
+    let second = store.index(&[key(1)]).expect("second index");
+    store.core_mut().root_through_union(ROOT, IndexedRootUnion {
+        indexes: &[first], added: &[first], expected_base: None,
+    }, ROOT_LIFE_NS).expect("first union");
+    store.unroot(ROOT);
+    let new = store.core_mut().root_through_union(ROOT, IndexedRootUnion {
+        indexes: &[], added: &[second], expected_base: None,
+    }, ROOT_LIFE_NS).expect("new union");
+    store.commit_with(&[]).expect("commit");
+    assert_eq!(store.core().root_named(ROOT), Some(new));
+    let found = store.get(&new).expect("lookup").expect("union record");
+    assert_eq!(store.got(found).bytes, second.0.0.as_slice());
+}
+
+#[test]
 fn one_edit_commits_only_the_new_leaf_index_and_root() {
     use super::core::ROOT_LIFE_NS;
 

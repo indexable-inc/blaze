@@ -44,6 +44,7 @@
 //! | `const_cmp`, `const_trait_impl` | comparing two `TypeId`s in a constant |
 #![no_std]
 #![feature(type_info, const_cmp, const_trait_impl)]
+#![feature(thread_local, cfg_target_thread_local)]
 // `register_tool` for `#[blaze::args]` (writer.rs) and each module's `#![blaze::sans_io]`.
 #![feature(register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
@@ -249,7 +250,7 @@ fn field_bytes<'a, F: Record>(
     buffer: &[u8],
 ) -> Result<&'a [u8], FormatError> {
     let at = (record.as_ptr() as usize).wrapping_sub(buffer.as_ptr() as usize) as u64;
-    let at = at + offset as u64;
+    let at = at.saturating_add(offset as u64);
     let Some(end) = offset.checked_add(size_of::<F>()).filter(|&end| end <= record.len()) else {
         return Err(FormatError::Invalid { at, what: "a field past the end of its record" });
     };
@@ -566,7 +567,7 @@ unsafe impl<T: Record, O: Offset> Record for Rel<T, O> {
         if T::PLAIN {
             return validate();
         }
-        let scope = check_ctx::nested(buffer);
+        let scope = check_ctx::enter(buffer, at)?;
         scope.check::<T>(check_ctx::KIND_REL, at, start, 1, validate)
     }
     fn check_shallow(bytes: &[u8], buffer: &[u8]) -> Result<(), FormatError> {
@@ -594,7 +595,7 @@ unsafe impl<T: Record, O: Offset> Record for Slice<T, O> {
         let Some((at, start, len)) = slice.destination(buffer)? else {
             return Ok(());
         };
-        let scope = check_ctx::nested(buffer);
+        let scope = check_ctx::enter(buffer, at)?;
         scope.check::<T>(check_ctx::KIND_SLICE, at, start, len, || {
             raw::view_slice::<T, true>(&buffer[start..start + size_of::<T>() * len], len, buffer)
                 .map(|_| ())
@@ -723,7 +724,7 @@ pub fn record_at<R: Record>(buffer: &[u8], at: u64) -> Result<&Verified<R>, Form
     if !(buffer.as_ptr() as usize).wrapping_add(start).is_multiple_of(align_of::<R>()) {
         return Err(bad());
     }
-    let _scope = check_ctx::enter(buffer);
+    let _scope = check_ctx::enter(buffer, at)?;
     raw::view::<R, true>(&buffer[start..end], buffer)?;
     // SAFETY: `Verified`'s invariant, for the buffer's bytes up to the `R`'s end: they start at
     // the start of `buffer`, the `R` is their last `size_of::<R>()` bytes, aligned for it
@@ -863,6 +864,9 @@ mod check_ctx {
     use super::{ContentId, FormatError, Record, SchemaHash};
 
     const SLOTS: usize = 64;
+    // The total visit budget bounds work, but a linear chain uses one stack frame
+    // per edge before the first proof can be cached. Bound active guards separately.
+    const MAX_ACTIVE: usize = 128;
     const MEMO_ENTRIES: usize = 2048;
     const UTF8_RANGES: usize = 64;
     pub(super) const KIND_REL: u8 = 1;
@@ -895,6 +899,7 @@ mod check_ctx {
     }
 
     struct SlotInner {
+        worker: usize,
         ptr: usize,
         len: usize,
         refs: usize,
@@ -909,6 +914,7 @@ mod check_ctx {
 
     impl SlotInner {
         const EMPTY: Self = Self {
+            worker: 0,
             ptr: 0,
             len: 0,
             refs: 0,
@@ -920,8 +926,8 @@ mod check_ctx {
             utf8_count: 0,
         };
 
-        fn matches(&self, ptr: usize, len: usize) -> bool {
-            self.refs != 0 && self.ptr == ptr && self.len == len
+        fn matches(&self, worker: usize, ptr: usize, len: usize) -> bool {
+            self.refs != 0 && self.worker == worker && self.ptr == ptr && self.len == len
         }
 
         fn retain(&mut self) {
@@ -1000,91 +1006,73 @@ mod check_ctx {
         CheckSlot { busy: AtomicBool::new(false), inner: UnsafeCell::new(SlotInner::EMPTY) }
     }; SLOTS];
     static ASSIGNING: AtomicBool = AtomicBool::new(false);
+    // Separate simultaneous walks of the same bytes so other threads cannot
+    // exhaust a walk's depth or visit budget. Only the address is observed.
+    #[cfg_attr(target_thread_local, thread_local)]
+    static WORKER: u8 = 0;
 
     pub(super) struct ScopeGuard<'a> {
         slot: Option<&'static CheckSlot>,
         _buffer: &'a [u8],
     }
 
-    pub(super) fn enter(buffer: &[u8]) -> ScopeGuard<'_> {
-        scope(buffer, true)
-    }
-
-    pub(super) fn nested(buffer: &[u8]) -> ScopeGuard<'_> {
-        scope(buffer, false)
-    }
-
-    fn scope(buffer: &[u8], root: bool) -> ScopeGuard<'_> {
+    pub(super) fn enter(buffer: &[u8], at: u64) -> Result<ScopeGuard<'_>, FormatError> {
         let mut guard = ScopeGuard { slot: None, _buffer: buffer };
         if crate::planted::forward() || crate::planted::not_utf8() {
-            return guard;
+            return Ok(guard);
         }
+        let worker = core::ptr::addr_of!(WORKER) as usize;
         let ptr = buffer.as_ptr() as usize;
         let len = buffer.len();
-        let home = ((ptr >> 4) ^ (ptr >> 12) ^ len) % SLOTS;
-        if !root {
-            let reentered = POOL[home].with(|inner| {
-                if !inner.matches(ptr, len) {
-                    return false;
+        let home = ((ptr >> 4) ^ (ptr >> 12) ^ len ^ (worker >> 12)) % SLOTS;
+        // A check can reenter open on the same bytes. Waiting for the outer
+        // guard to drop would wait on ourselves. Overlapping walks share proofs
+        // and budget only while all guards borrow the same immutable buffer.
+        let join = |slot: &'static CheckSlot| {
+            slot.with(|inner| {
+                if !inner.matches(worker, ptr, len) {
+                    return Ok(false);
+                }
+                if inner.refs >= MAX_ACTIVE {
+                    return Err(FormatError::Invalid {
+                        at,
+                        what: "too many active record checks on one buffer",
+                    });
                 }
                 inner.retain();
-                true
-            });
-            if reentered {
-                guard.slot = Some(&POOL[home]);
-                return guard;
-            }
+                Ok(true)
+            })
+        };
+        if join(&POOL[home])? {
+            guard.slot = Some(&POOL[home]);
+            return Ok(guard);
         }
 
-        // Each root walk gets exclusive ownership of its (ptr, len) slot so validation
-        // budgets are 100% deterministic under concurrent opens, and pool saturation waits
-        // for a bounded in-flight walk rather than falling back to unbounded validation.
-        loop {
-            let mut free = None;
-            let mut conflict = false;
-            {
-                let _assigning = acquire(&ASSIGNING);
-                for i in 0..SLOTS {
-                    let slot = &POOL[(home + i) % SLOTS];
-                    let outcome = slot.with(|inner| {
-                        if inner.refs == 0 {
-                            if free.is_none() {
-                                free = Some(slot);
-                            }
-                            return 0u8;
-                        }
-                        if inner.matches(ptr, len) {
-                            if root {
-                                return 2u8;
-                            }
-                            inner.retain();
-                            return 1u8;
-                        }
-                        0u8
-                    });
-                    if outcome == 1 {
-                        guard.slot = Some(slot);
-                        return guard;
-                    }
-                    if outcome == 2 {
-                        conflict = true;
-                        break;
-                    }
-                }
-                if !conflict {
-                    if let Some(slot) = free {
-                        slot.with(|inner| {
-                            inner.ptr = ptr;
-                            inner.len = len;
-                            inner.retain();
-                        });
-                        guard.slot = Some(slot);
-                        return guard;
-                    }
-                }
+        let _assigning = acquire(&ASSIGNING);
+        let mut free = None;
+        for i in 0..SLOTS {
+            let slot = &POOL[(home + i) % SLOTS];
+            if join(slot)? {
+                guard.slot = Some(slot);
+                return Ok(guard);
             }
-            spin_loop();
+            if free.is_none() && slot.with(|inner| inner.refs == 0) {
+                free = Some(slot);
+            }
         }
+        // Nested opens on distinct buffers can hold the entire pool themselves.
+        let slot = free.ok_or(FormatError::Invalid {
+            at,
+            what: "too many buffers undergoing record checks",
+        })?;
+        slot.with(|inner| {
+            inner.worker = worker;
+            inner.ptr = ptr;
+            inner.len = len;
+            inner.retain();
+        });
+        guard.slot = Some(slot);
+        Ok(guard)
     }
 
     impl Drop for ScopeGuard<'_> {
@@ -1093,6 +1081,7 @@ mod check_ctx {
                 slot.with(|inner| {
                     inner.refs -= 1;
                     if inner.refs == 0 {
+                        inner.worker = 0;
                         inner.ptr = 0;
                         inner.len = 0;
                         inner.visits_left = 0;
@@ -1139,7 +1128,7 @@ mod check_ctx {
     }
 
     pub(super) fn check_utf8_range(start: usize, len: usize, buffer: &[u8]) -> Result<(), FormatError> {
-        let guard = nested(buffer);
+        let guard = enter(buffer, start as u64)?;
         let end = start + len;
         let invalid = || FormatError::Invalid { at: start as u64, what: "text that is not UTF-8" };
         let Some(slot) = guard.slot else {

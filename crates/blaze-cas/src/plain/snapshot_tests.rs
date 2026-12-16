@@ -508,6 +508,25 @@ fn write_segments(dir: &TempDir, root: &Frame, groups: &[&[u32]]) -> std::path::
 }
 
 #[test]
+fn snapshot_rejects_same_boot_entries_pointing_into_framing() {
+    use blaze_keyed::store::{ALIGN, ENTRY, FOOTER};
+
+    for into_index in [false, true] {
+        let dir = TempDir::for_test("blaze-cas-snapshot-place");
+        let root = test_root();
+        let file = write_segments(&dir, &root, &[&[0]]);
+        let mut bytes = std::fs::read(&file).expect("read segment");
+        let index = bytes.len() - FOOTER - ENTRY;
+        let place = if into_index { u64::try_from(index).unwrap() / ALIGN } else { 0 };
+        bytes[index + 32..index + 37].copy_from_slice(&place.to_le_bytes()[..5]);
+        std::fs::write(file, bytes).expect("damage just the place");
+        let reader = Lent::new(host_store(&dir, 2, 1, &root), &root);
+        let snap = reader.open_lazy_snapshot_in(&root).expect("same boot");
+        assert!(matches!(snap.get(&key(0)), Err(SnapshotError::LazyMap { why: StoreError::Layout { .. }, .. })));
+    }
+}
+
+#[test]
 fn lazy_snapshot_skips_missing_and_corrupt_earlier_boot_tails() {
     for missing in [false, true] {
         let dir = TempDir::for_test("blaze-cas-snapshot-tail");

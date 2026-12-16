@@ -128,6 +128,89 @@ fn wraps_words_and_spans_of_multi_byte_characters_by_columns() {
 }
 
 #[test]
+fn causes_keep_sibling_and_footer_order() {
+    let report = Report::text("root", None)
+        .cause(Report::text("first", None).cause(Report::text("leaf", None)).log("details"))
+        .cause(Report::text("second", None))
+        .fix(Fix::run(&["retry"]));
+    assert_eq!(
+        render(&report, Caps::PLAIN, &Roots::NONE),
+        "error: root\n  caused by: first\n    caused by: leaf\n\n    log   details\n  caused by: second\n\n  fix   retry\n"
+    );
+    assert_eq!(
+        report.flat(),
+        "root\n  fix: retry\n  caused by: first\n  log: details\n  caused by: leaf\n  caused by: second"
+    );
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        let text = json(&report);
+        let back: Report = blaze_json::from_slice_in(text.as_str().as_bytes(), blaze_json::Limits::SHIPPED, alloc).unwrap();
+        assert_eq!(back, report);
+        text.free();
+    }
+}
+
+#[test]
+fn direct_report_decode_bounds_malformed_cause_chains() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let levels = blaze_json::Limits::SHIPPED.most_depth / 2;
+    let open = r#"{"facts":[],"fixes":[],"causes":["#;
+    let mut valid = open.repeat(levels);
+    valid.push_str(&r#"],"headline":[],"severity":"Note"}"#.repeat(levels));
+    let mut report: Report = blaze_json::from_slice_in(valid.as_bytes(), blaze_json::Limits::SHIPPED, alloc).unwrap();
+    for _ in 1..levels {
+        report = report.causes.pop().unwrap();
+    }
+    assert!(report.causes.is_empty());
+
+    // A relaxed reader can construct a much deeper value than a report may own.
+    let depth = 4096;
+    let mut text = open.repeat(depth);
+    text.push_str("null");
+    text.push_str(&"]}".repeat(depth));
+    let limits = blaze_json::Limits { most_depth: depth * 2, ..blaze_json::Limits::SHIPPED };
+    let value = blaze_json::read_in(text.as_bytes(), limits, alloc).unwrap();
+    let error = blaze_data::Cursor::root(&value, alloc).get::<Report>().unwrap_err();
+    assert_eq!(error.path.as_str().matches("causes[0]").count(), levels);
+    assert!(error.note.as_str().contains("cause nesting"));
+}
+
+#[test]
+fn deep_causes_have_bounded_indentation() {
+    let depth = 4096;
+    let mut report = Report::text("leaf", None);
+    for _ in 0..depth {
+        report = Report::text("x", None).cause(report);
+    }
+    let caps = Caps { width: Some(32), ..Caps::PLAIN };
+    let drawn = render(&report, caps, &Roots::NONE);
+    let flat = report.flat();
+    let alloc = blaze_own::testing::heap().alloc();
+    let encoded;
+    with alloc = alloc {
+        let text = json(&report);
+        encoded = text.as_str().matches("\"causes\"").count();
+        text.free();
+    }
+    // Release the fixture one node at a time, independently of the renderer.
+    while let Some(cause) = report.causes.pop() {
+        report = cause;
+    }
+    assert_eq!(encoded, depth + 1);
+    assert_eq!(drawn.lines().count(), depth + 1);
+    assert!(drawn.lines().all(|line| line.len() <= 32));
+    assert_eq!(flat.matches("caused by: ").count(), depth);
+    assert!(flat.ends_with("caused by: leaf"));
+}
+
+#[test]
+fn narrow_box_counts_only_visible_columns() {
+    let report = Report::error(Text::plain("x")).at(Text::plain("\x1b[1mab\x1b[0m cd ef"));
+    let caps = Caps { width: Some(9), ..Caps::PLAIN };
+    assert_eq!(render(&report, caps, &ROOTS), "error: x\n  ─ \x1b[1mab\x1b[0m cd\n    ef\n");
+}
+
+#[test]
 fn a_linked_path_of_multi_byte_characters_is_measured_without_its_escapes() {
     // The path shows as 8 columns (`ré/🦀.rs`) and fits the 20 to the column; the word after
     // it wraps.
@@ -394,6 +477,8 @@ fn ui_formatting_wrapping_notice_group_and_run_history() {
     assert_eq!(wrap_words("one\r\ntwo\tend", 5, ">", " "), ">one\n two\n end");
     assert_eq!(wrap_words("word", 5, ">> ", " "), ">> \n word");
     assert!(wrap_words("one", 0, ">", " ").is_empty());
+    let unknown = Theme::from_caps(&Caps { width: Some(0), ..Caps::PLAIN });
+    assert!(unknown.notice("note", crate::palette::Token::Warning, "visible").contains("visible"));
 
     // NoticeGroup collapses multiple stale stores into one scannable block.
     let store_home = format!("~/{}", blaze_paths::home::STORE);
@@ -408,6 +493,16 @@ fn ui_formatting_wrapping_notice_group_and_run_history() {
     assert!(block.contains("705.8 MiB"));
     assert!(block.contains("2.97 GiB"));
     assert!(block.contains("blaze clean"));
+    let long = "x".repeat(1024);
+    let group = Theme::PLAIN.notice_group(
+        "note", crate::palette::Token::Warning, "paths", &[(&long, "first"), ("a", "second")], None,
+    );
+    assert!(group.contains(&long));
+    assert!(group.contains("a  second"));
+    let rows = [vec![long.clone()], vec!["a".to_owned()]];
+    let table = Theme::PLAIN.table(&["p"], &rows, &[]);
+    assert!(table.contains(&long));
+    assert!(table.ends_with("  a\n"));
 
     // RunRecord wire round-trip + history trend table.
     let r1 = RunRecord {
@@ -434,4 +529,6 @@ fn ui_formatting_wrapping_notice_group_and_run_history() {
     let table = render_run_history(&Theme::PLAIN, &[r1, r2]);
     assert!(table.contains("-96.5%"));
     assert!(table.contains("99% (105/106)"));
+    let large = RunRecord { compiled: u32::MAX, cached: u32::MAX, ..r1 };
+    assert!(render_run_history(&Theme::PLAIN, &[large]).contains("50% (4294967295/8589934590)"));
 }

@@ -1528,7 +1528,7 @@ impl<'id> SharedCodeRegistry<'id> {
         dead_apps: &[AppHash],
         dead_records: &[CodeRecordHash],
     ) -> Result<PreparedPageReclaim<'id>, ProfileError> using alloc: Alloc<'_> {
-        if dead_records.is_empty() {
+        if dead_records.is_empty() && dead_apps.is_empty() {
             return Ok(PreparedPageReclaim {
                 _brand: brand.brand(),
                 dead_slots: CompactVec::new(),
@@ -1599,7 +1599,7 @@ impl<'id> SharedCodeRegistry<'id> {
                 let idx = page_id.index();
                 let meta = self.pages.column::<3>()[idx];
                 let drop_cnt = dropped_refs.get(&rec_hash).copied().unwrap_or(0);
-                if meta.app_ref_count.saturating_sub(drop_cnt) > 0 {
+                if meta.app_ref_count != drop_cnt {
                     return Err(ProfileError::CannotReclaimLiveRecord { record_hash: rec_hash });
                 }
                 dead_map
@@ -1607,6 +1607,20 @@ impl<'id> SharedCodeRegistry<'id> {
                     .map_err(|_| ProfileError::AllocFailed)?;
                 dead_slots.try_push((page_id, rec_hash))?;
                 reclaimed_bytes = reclaimed_bytes.saturating_add(u64::from(meta.payload.len));
+            }
+        }
+
+        // A stale plan may have retained a page because another app shared it.
+        // If that app was collected meanwhile, deleting the last owner without
+        // its page would produce an image that the wire decoder rejects.
+        for (&record_hash, &dropped) in dropped_refs.iter() {
+            if !dead_map.contains_key(&record_hash) {
+                let id = self.lookup_page(&record_hash)
+                    .ok_or(ProfileError::WireMissingReferencedRecord { record_hash })?;
+                let refs = self.pages.column::<3>()[id.index()].app_ref_count;
+                if refs <= dropped {
+                    return Err(ProfileError::WireOrphanPage { record_hash });
+                }
             }
         }
 

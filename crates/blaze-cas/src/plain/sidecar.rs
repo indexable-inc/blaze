@@ -77,6 +77,13 @@ pub(crate) struct SidecarBuilder {
 }
 
 impl SidecarBuilder {
+    /// A root's flattened indexes can exceed both an addressable key array
+    /// and the frame's u32 Ribbon length even when each index fits separately.
+    pub(crate) fn supports(count: usize, width: Width) -> bool {
+        core::alloc::Layout::array::<[u8; 32]>(count).is_ok()
+            && crate::ribbon::encoded_len(count, width).is_some_and(|len| u32::try_from(len).is_ok())
+    }
+
     pub(crate) fn new(count: u32) -> Self {
         Self::with_width(count as usize, Width::Eight)
     }
@@ -169,8 +176,15 @@ impl SidecarBuilder {
         let begin = |ribbon_len: usize| {
             use blaze_own::AllocFailure;
 
-            let raw_len = RECORD_HEADER + ribbon_len + ptrhash.len() + rows_len + repgm.len();
-            let capacity = raw_len.next_multiple_of(ALIGN);
+            let fields = [count, ribbon_len, ptrhash.len(), repgm.len()];
+            if fields.iter().any(|&value| u32::try_from(value).is_err()) {
+                return None;
+            }
+            let raw_len = RECORD_HEADER.checked_add(ribbon_len)?
+                .checked_add(ptrhash.len())?
+                .checked_add(rows_len)?
+                .checked_add(repgm.len())?;
+            let capacity = raw_len.checked_add(ALIGN - 1)? & !(ALIGN - 1);
             let mut record = match Vec::try_with_capacity_in(capacity, SIDECAR_ALLOC) {
                 Ok(record) => record,
                 Err(AllocFailure::CapacityOverflow { .. } | AllocFailure::Refused { .. }) => {
@@ -180,7 +194,7 @@ impl SidecarBuilder {
             record.extend_from_slice(&MAGIC);
             record.extend_from_slice(&VERSION.to_le_bytes());
             record.extend_from_slice(&digest.0);
-            for value in [count, ribbon_len, ptrhash.len(), repgm.len()] {
+            for value in fields {
                 record.extend_from_slice(
                     &u32::try_from(value).expect("segment sidecar field fits u32").to_le_bytes(),
                 );
@@ -769,10 +783,10 @@ impl SidecarIndex {
     fn take_corrupt_digest(&self) -> Option<ContentId> {
         let pending = &self.shared.as_ref()?.0.corrupt_slots;
         while let Some((slot, digest)) = pending.pop() {
-            if let Some(SnapshotSidecar::Mapped(layout)) = self.entries.get(&digest.0)
-                && layout.slot == slot
-            {
-                return Some(digest);
+            if let Some(SnapshotSidecar::Mapped(layout)) = self.entries.get(&digest.0) {
+                if layout.slot == slot {
+                    return Some(digest);
+                }
             }
         }
         None
@@ -826,11 +840,13 @@ impl SidecarIndex {
         seg: &Segment,
         trust_corrupt: bool,
     ) -> Option<SnapshotSidecar> {
+        // Snapshots can reject a key before mapping the run, so the later
+        // probe_segment count check cannot protect this path.
         match self.entries.get(&seg.digest.0)? {
-            SnapshotSidecar::Mapped(layout) => {
-                Some(SnapshotSidecar::Mapped(SidecarRef { trust_corrupt, ..*layout }))
-            }
-            SnapshotSidecar::Owned(owned) => Some(SnapshotSidecar::Owned(owned.share())),
+            SnapshotSidecar::Mapped(layout) => (layout.entry_count == seg.count)
+                .then_some(SnapshotSidecar::Mapped(SidecarRef { trust_corrupt, ..*layout })),
+            SnapshotSidecar::Owned(owned) => (owned.layout.entry_count == seg.count)
+                .then(|| SnapshotSidecar::Owned(owned.share())),
         }
     }
 
@@ -923,6 +939,14 @@ mod tests {
     use blaze_keyed::kind::Namespace;
 
     #[test]
+    fn oversized_root_filters_are_refused_before_key_collection() {
+        assert!(SidecarBuilder::supports(1, Width::Ten));
+        assert!(!SidecarBuilder::supports(usize::MAX, Width::Ten));
+        // The starts fit u32, but ten planes need more than 4 GiB.
+        assert!(!SidecarBuilder::supports(3_500_000_000, Width::Ten));
+    }
+
+    #[test]
     fn incompatible_accelerators_cannot_hide_sorted_members() {
         let mut run = Vec::new_in(SIDECAR_ALLOC);
         for i in 0..256u64 {
@@ -1005,6 +1029,7 @@ mod tests {
         assert_eq!(index.shared.as_ref().unwrap().0.states.len(), 1);
         assert_eq!(index.raw_record_digest(&seg.digest), Some(sealed.as_slice()));
         assert!(index.has_sealed(&seg));
+        assert!(index.snapshot_ref(&Segment { count: 127, ..seg }, false).is_none());
         let key = Key(format::key_at(&run, 64));
         assert!(matches!(
             probe_segment(index.accel(&seg, false), &run, &key),
