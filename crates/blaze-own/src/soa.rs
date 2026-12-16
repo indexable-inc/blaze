@@ -167,10 +167,13 @@ impl Cols {
     ///
     /// # Safety
     ///
-    /// Column `field` holds `T`s and `row` is below the capacity.
+    /// `field` names a column of `T` with a non-null, aligned start. `row` may
+    /// equal capacity only to form an end pointer. At zero capacity the aligned
+    /// sentinel permits a zero offset and an empty slice.
     #[inline]
     unsafe fn at<T>(self, field: usize, row: usize) -> *mut T {
-        // SAFETY: the column has room for the capacity's rows (the caller's promise).
+        // SAFETY: a nonzero byte offset stays within the slab or one past it.
+        // Zero offsets, including every ZST offset, need no allocation.
         unsafe { self.starts[field].cast::<T>().add(row) }
     }
 }
@@ -267,8 +270,7 @@ pub trait Columns: Sized + sealed::Sealed {
     where
         Self: 'a;
 
-    /// Drops rows `from..to` of every column; every column is dropped, a panic in one among
-    /// the ways.
+    /// Drops rows `from..to` of every column, including the remaining columns on unwind.
     ///
     /// # Safety
     ///
@@ -307,11 +309,17 @@ pub trait CloneColumns: Columns {
 /// column when every field is `TrivialClone`, else a row at a time (a panicking clone leaves
 /// `out` holding the rows made).
 fn clone_rows<C: CloneColumns, A: Allocator, B: Allocator>(src: &Soa<C, A>, out: &mut Soa<C, B>) {
+    if src.len == 0 {
+        return;
+    }
     if C::trivial() {
         for (field, info) in C::FIELDS.iter().enumerate() {
-            // SAFETY: column `field` of `src` holds `len` values; `out`'s has room for them and
-            // is empty, in another block. Each field's clone is its bitwise copy
-            // (`TrivialClone`, which `trivial` says of every field).
+            if info.size == 0 {
+                continue;
+            }
+            // SAFETY: `src.len > 0` and `info.size > 0`, so `src` and `out` hold distinct live
+            // blocks (`out` is empty with `cap >= src.len`). Each field's clone is its bitwise
+            // copy (`TrivialClone`, which `trivial` says of every field).
             unsafe { ptr::copy_nonoverlapping(src.col_start(field), out.col_start(field), info.size * src.len) };
         }
         out.len = src.len;
@@ -335,6 +343,9 @@ pub trait DebugColumns: Columns {
 ///
 /// As [`Columns::permute`], for this one column.
 unsafe fn permute_one<T>(column: *mut T, order: &[usize], scratch: *mut T) {
+    if size_of::<T>() == 0 {
+        return;
+    }
     for (k, &from) in order.iter().enumerate() {
         // SAFETY: `from` is a row holding a value, read once (a permutation); slot `k` of the
         // scratch is in it and empty. Bitwise moves: nothing is dropped or duplicated.
@@ -353,10 +364,16 @@ unsafe fn permute_one<T>(column: *mut T, order: &[usize], scratch: *mut T) {
 /// Both ranges are below the capacity of the block `cols` is in; the source holds values, which
 /// the caller then counts at the destination.
 pub(crate) unsafe fn shift<C: Columns>(cols: Cols, from: usize, to: usize, rows: usize) {
+    if rows == 0 {
+        return;
+    }
     for (field, info) in C::FIELDS.iter().enumerate() {
+        if info.size == 0 {
+            continue;
+        }
         let start = cols.starts[field];
-        // SAFETY: both ranges are in the column (the caller's promise); `copy` allows the
-        // overlap. A field sized 0 copies no bytes.
+        // SAFETY: `rows > 0` and `info.size > 0`, so both ranges are in the live column (the
+        // caller's promise); `copy` allows the overlap.
         unsafe { ptr::copy(start.add(from * info.size), start.add(to * info.size), rows * info.size) };
     }
 }
@@ -390,6 +407,9 @@ pub(crate) fn growth_capacity<C: Columns>(cap: usize, needed: usize) -> usize {
 /// Start pointer of column `field` inside a slab at `base` of capacity `cap`.
 #[inline(always)]
 pub(crate) fn col_start_in<C: Columns>(base: NonNull<u8>, cap: usize, field: usize) -> *mut u8 {
+    // Every preceding field has at least this alignment, so its size and hence
+    // the entire prefix are multiples of this alignment. Offset the slab pointer
+    // directly to preserve its provenance across all disjoint columns.
     // A row of fields sized 0 has every prefix 0, so its capacity of `usize::MAX` / `u32::MAX`
     // multiplies to 0; otherwise `prefix * cap <= row_size * cap`, the block's size.
     base.as_ptr().wrapping_add(C::PREFIX[field].wrapping_mul(cap))
@@ -421,7 +441,7 @@ impl<C: Columns> Compact<'_, C> {
     /// compaction, or its unwinding.
     fn finish(c: Compact<'_, C>) {
         let unseen = c.total - c.read;
-        if c.read != c.write {
+        if unseen > 0 && c.read != c.write {
             // SAFETY: rows `read..total` hold values; `write..` below them are empty.
             unsafe { shift::<C>(c.cols, c.read, c.write, unseen) };
         }
@@ -467,6 +487,8 @@ macro_rules! tuple_columns {
             type Slices<'a> = ($(&'a [$t],)+) where Self: 'a;
             type SlicesMut<'a> = ($(&'a mut [$t],)+) where Self: 'a;
 
+            /// # Safety
+            /// Each field has an exclusively writable empty slot at `row`.
             #[inline]
             unsafe fn write(self, cols: Cols, row: usize) {
                 // SAFETY: row `row` of each column is in the block and empty (the caller's
@@ -474,6 +496,8 @@ macro_rules! tuple_columns {
                 $( unsafe { cols.at::<$t>($i, row).write(self.$i) }; )+
             }
 
+            /// # Safety
+            /// `from <= to` and every column has exclusive empty slots in `from..to`.
             #[inline]
             unsafe fn fill(self, cols: Cols, from: usize, to: usize)
             where
@@ -501,12 +525,16 @@ macro_rules! tuple_columns {
                 )+
             }
 
+            /// # Safety
+            /// The caller relinquishes ownership of every initialized field at `row`.
             #[inline]
             unsafe fn read(cols: Cols, row: usize) -> Self {
                 // SAFETY: row `row` of each column holds a value (the caller's promise).
                 ($( unsafe { cols.at::<$t>($i, row).read() }, )+)
             }
 
+            /// # Safety
+            /// Every field at `row` remains valid for shared access throughout `'a`.
             #[inline]
             unsafe fn get<'a>(cols: Cols, row: usize) -> Self::Ref<'a>
             where
@@ -516,6 +544,8 @@ macro_rules! tuple_columns {
                 ($( unsafe { &*cols.at::<$t>($i, row) }, )+)
             }
 
+            /// # Safety
+            /// Every initialized field at `row` is exclusively borrowed for `'a`.
             #[inline]
             unsafe fn get_mut<'a>(cols: Cols, row: usize) -> Self::Mut<'a>
             where
@@ -525,6 +555,8 @@ macro_rules! tuple_columns {
                 ($( unsafe { &mut *cols.at::<$t>($i, row) }, )+)
             }
 
+            /// # Safety
+            /// Each aligned column has `len` initialized elements shared for `'a`.
             #[inline]
             unsafe fn slices<'a>(cols: Cols, len: usize) -> Self::Slices<'a>
             where
@@ -535,6 +567,9 @@ macro_rules! tuple_columns {
                 ($( unsafe { slice::from_raw_parts(cols.at::<$t>($i, 0), len) }, )+)
             }
 
+            /// # Safety
+            /// Each disjoint aligned column grants exclusive access to its first
+            /// `len` initialized elements for `'a`.
             #[inline]
             unsafe fn slices_mut<'a>(cols: Cols, len: usize) -> Self::SlicesMut<'a>
             where
@@ -548,7 +583,13 @@ macro_rules! tuple_columns {
                 ($( unsafe { slice::from_raw_parts_mut(cols.at::<$t>($i, 0), len) }, )+)
             }
 
+            /// # Safety
+            /// The caller transfers the initialized range `from..to` in every
+            /// column to the guards, including on unwind.
             unsafe fn drop_rows(cols: Cols, from: usize, to: usize) {
+                if from == to {
+                    return;
+                }
                 // One guard per column, all dropped at the end of the scope: a panicking drop in
                 // one column still drops the others.
                 $(
@@ -562,6 +603,10 @@ macro_rules! tuple_columns {
                 )+
             }
 
+            /// # Safety
+            /// `order` permutes the exclusively owned initialized prefix of its
+            /// length. Disjoint scratch fits that many elements of any column
+            /// and meets every column's alignment.
             unsafe fn permute(cols: Cols, order: &[usize], scratch: *mut u8) {
                 // SAFETY: as the trait's contract, one column at a time; the scratch is aligned
                 // to the most aligned field and holds `order.len()` of the largest.
@@ -745,21 +790,26 @@ impl<C: Columns, A: Allocator> Soa<C, A> {
         let layout = Soa::<C, A>::layout(new_cap).ok_or(overflow)?;
         let block = self.alloc.allocate(layout).map_err(|_| AllocFailure::Refused { what, layout })?;
         let base = block.cast::<u8>();
-        for (field, info) in C::FIELDS.iter().enumerate() {
-            #[cfg(test)]
-            if plant::on(Plant::SoaGrowSkipsColumn) && field + 1 == C::FIELDS.len() {
-                continue;
+        if self.len != 0 {
+            for (field, info) in C::FIELDS.iter().enumerate() {
+                if info.size == 0 {
+                    continue;
+                }
+                #[cfg(test)]
+                if plant::on(Plant::SoaGrowSkipsColumn) && field + 1 == C::FIELDS.len() {
+                    continue;
+                }
+                // SAFETY: `self.len > 0` and `info.size > 0`, so the old column holds `len` values
+                // of `info.size` bytes and the new slab has room for `new_cap >= len` in a distinct
+                // allocation. The bytes move: the old block is freed below without a drop.
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        self.col_start(field),
+                        Soa::<C, A>::col_start_in(base, new_cap, field),
+                        info.size * self.len,
+                    )
+                };
             }
-            // SAFETY: the old column holds `len` values of `info.size` bytes; the new one has
-            // room for `new_cap >= len`; distinct blocks. The bytes move: the old block is freed
-            // below without a drop.
-            unsafe {
-                ptr::copy_nonoverlapping(
-                    self.col_start(field),
-                    Soa::<C, A>::col_start_in(base, new_cap, field),
-                    info.size * self.len,
-                )
-            };
         }
         // All rows now belong to the new block, even if freeing the old one unwinds.
         let (old_base, old_cap) = (self.base, self.cap);
@@ -1042,38 +1092,39 @@ impl<C: Columns, A: Allocator> Soa<C, A> {
         if len < 2 || C::ROW_SIZE == 0 {
             return;
         }
-        let this: &Soa<C, A> = self;
-        let mut keyed = Vec::with_capacity_in(len, &this.alloc);
+        let mut keyed = Vec::with_capacity_in(len, &self.alloc);
         for row in 0..len {
-            keyed.push((key(this, row), row));
+            keyed.push((key(self, row), row));
         }
         // By key, then by row: stable, and an unstable sort needs no buffer.
         keyed.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
-        let mut order = Vec::with_capacity_in(len, &this.alloc);
+        let mut order = Vec::with_capacity_in(len, &self.alloc);
         order.extend(keyed.iter().map(|&(_, row)| row));
         drop(keyed);
         let bytes = C::MOST_SIZE * len;
         let Ok(layout) = Layout::from_size_align(bytes, C::ALIGN) else {
             unreachable!("no larger than the block, whose layout was made")
         };
-        let Ok(scratch) = this.alloc.allocate(layout) else {
+        let Ok(scratch) = self.alloc.allocate(layout) else {
             fail(AllocFailure::Refused { what: type_name::<C>(), layout });
         };
         let scratch = scratch.cast::<u8>();
-        let alloc = &this.alloc;
+        let alloc = &self.alloc;
         let _free = DropGuard::new(scratch, move |scratch| {
             // SAFETY: the scratch is `alloc`'s for `layout`, freed once.
             unsafe { alloc.deallocate(scratch, layout) };
         });
+        let cols = starts_in::<C>(self.base, self.cap);
         // SAFETY: `order` is a permutation of `0..len` (each row once, sorted), rows `0..len`
-        // hold values, and the scratch is sized and aligned as `permute` asks. The writes go
-        // through the block's pointers, no reference to a row being alive.
-        unsafe { C::permute(this.cols(), &order, scratch.as_ptr()) };
+        // hold values, and the scratch is sized and aligned as `permute` asks. No `&Soa` or row
+        // reference is live while permuting.
+        unsafe { C::permute(cols, &order, scratch.as_ptr()) };
     }
 }
 
-// SAFETY (`may_dangle`): the drop drops the `C`s it owns (`PhantomData<C>` says so) and reads
-// nothing else of them.
+// SAFETY: `_owns: PhantomData<C>` keeps dropck's transitive ownership checks for
+// fields with drop glue. Apart from running that glue, Drop uses only layout
+// metadata and the allocator, whose lifetime requirements remain in force.
 unsafe impl<#[may_dangle] C: Columns, A: Allocator> Drop for Soa<C, A> {
     fn drop(&mut self) {
         let (base, cap, len, cols) = (self.base, self.cap, self.len, self.cols());
@@ -1085,8 +1136,10 @@ unsafe impl<#[may_dangle] C: Columns, A: Allocator> Drop for Soa<C, A> {
                 unsafe { alloc.deallocate(base, layout) };
             }
         });
-        // SAFETY: rows `0..len` hold values, dropped once; nothing reads them after.
-        unsafe { C::drop_rows(cols, 0, len) };
+        if len > 0 {
+            // SAFETY: rows `0..len` hold values, dropped once; nothing reads them after.
+            unsafe { C::drop_rows(cols, 0, len) };
+        }
     }
 }
 
@@ -2786,6 +2839,31 @@ mod tests {
     }
 
     #[test]
+    fn aligned_zst_columns_stay_aligned_across_growth() {
+        #[repr(align(256))]
+        struct Marker;
+
+        let mut owned: Soa<(u8, Marker, u64), _> = Soa::new_in(crate::testing::heap().alloc());
+        crate::testing::with_arena(|arena| {
+            let mut frame: crate::FrameSoa<'_, (u8, Marker, u64)> = crate::FrameSoa::new();
+            for len in 0..=9 {
+                for (bytes, markers, words) in [owned.columns_mut(), frame.columns_mut()] {
+                    assert!(markers.as_ptr().is_aligned());
+                    assert_eq!(markers.len(), len);
+                    if len > 0 {
+                        bytes[len - 1] += 1;
+                        words[len - 1] += 2;
+                        assert_eq!(bytes[0], 4);
+                        assert_eq!(words[0], 7);
+                    }
+                }
+                owned.push((3, Marker, 5));
+                frame.push(&arena, (3, Marker, 5));
+            }
+        });
+    }
+
+    #[test]
     fn soa_columns_and_columns_mut_simultaneous_disjoint_borrows() {
         let arena = Inline::<1024>::new();
         let mut soa: Soa<(u8, u64, (), u16), _> = Soa::from_elem_in((1, 10, (), 100), 5, &arena);
@@ -2914,5 +2992,140 @@ mod tests {
         );
         assert_eq!(total_w, Ok(5 + 6 + 7));
         assert_eq!(named.weights(), &[5, 6, 7]);
+    }
+
+    #[test]
+    fn empty_zst_and_aligned_zst_clone_sort_and_drop_soundness() {
+        #[repr(align(256))]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        struct AlignedZst;
+
+        let counting = Counting::new(crate::testing::heap().alloc());
+        {
+            // Empty non-ZST clone must not pass aliased dangling pointers or allocate.
+            let empty: Soa<(u64, u8), _> = Soa::new_in(&counting);
+            let empty_copy = empty.clone();
+            assert!(empty_copy.is_empty());
+            assert_eq!(counting.allocations(), 0);
+
+            // All-ZST clone preserves length with zero allocations.
+            let mut all_zst: Soa<(AlignedZst, ()), _> = Soa::new_in(&counting);
+            all_zst.push((AlignedZst, ()));
+            all_zst.push((AlignedZst, ()));
+            let zst_copy = all_zst.clone();
+            assert_eq!(zst_copy.len(), 2);
+            assert!(zst_copy.column::<0>().as_ptr().is_aligned());
+            assert_eq!(counting.allocations(), 0);
+
+            // Mixed over-aligned ZST + non-ZST grow, clone, sort_by_key, and retain.
+            let mut mixed: Soa<(u8, AlignedZst, u64), _> = Soa::new_in(&counting);
+            mixed.push((3, AlignedZst, 30));
+            mixed.push((1, AlignedZst, 10));
+            mixed.push((2, AlignedZst, 20));
+            let mut cloned = mixed.clone();
+            cloned.sort_by_key(|table, row| table.column::<0>()[row]);
+            assert_eq!(cloned.column::<0>(), &[1, 2, 3]);
+            assert_eq!(cloned.column::<2>(), &[10, 20, 30]);
+            assert!(cloned.column::<1>().as_ptr().is_aligned());
+            cloned.retain(|table, row| table.column::<0>()[row] != 2);
+            assert_eq!(cloned.column::<0>(), &[1, 3]);
+            assert_eq!(cloned.column::<2>(), &[10, 30]);
+        }
+        counting.assert_empty();
+    }
+
+    #[test]
+    fn multi_column_drop_and_retain_panic_unwind_cleanly() {
+        use core::cell::Cell;
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        struct CountDrop<'a> {
+            drops: &'a Cell<usize>,
+            panic: bool,
+        }
+
+        impl Drop for CountDrop<'_> {
+            fn drop(&mut self) {
+                self.drops.set(self.drops.get() + 1);
+                if self.panic {
+                    panic!("injected column drop panic");
+                }
+            }
+        }
+
+        let counting = Counting::new(crate::testing::heap().alloc());
+        let col0_drops = Cell::new(0usize);
+        let col1_drops = Cell::new(0usize);
+
+        // Panic in one column's Drop during Soa::drop still drops sibling columns and frees slab.
+        {
+            let mut soa = Soa::new_in(&counting);
+            soa.push((
+                CountDrop { drops: &col0_drops, panic: false },
+                CountDrop { drops: &col1_drops, panic: false },
+            ));
+            soa.push((
+                CountDrop { drops: &col0_drops, panic: false },
+                CountDrop { drops: &col1_drops, panic: true },
+            ));
+            soa.push((
+                CountDrop { drops: &col0_drops, panic: false },
+                CountDrop { drops: &col1_drops, panic: false },
+            ));
+            assert!(catch_unwind(AssertUnwindSafe(move || drop(soa))).is_err());
+        }
+        assert_eq!(col0_drops.get(), 3);
+        assert_eq!(col1_drops.get(), 3);
+        counting.assert_empty();
+
+        // Panic during retain compacts unseen rows and drops every row exactly once.
+        col0_drops.set(0);
+        col1_drops.set(0);
+        {
+            let mut soa = Soa::new_in(&counting);
+            soa.push((
+                CountDrop { drops: &col0_drops, panic: false },
+                CountDrop { drops: &col1_drops, panic: false },
+            ));
+            soa.push((
+                CountDrop { drops: &col0_drops, panic: true },
+                CountDrop { drops: &col1_drops, panic: false },
+            ));
+            soa.push((
+                CountDrop { drops: &col0_drops, panic: false },
+                CountDrop { drops: &col1_drops, panic: false },
+            ));
+            assert!(catch_unwind(AssertUnwindSafe(|| {
+                soa.retain(|_, row| row != 1);
+            }))
+            .is_err());
+            assert_eq!(soa.len(), 2);
+            assert_eq!(col0_drops.get(), 1);
+            assert_eq!(col1_drops.get(), 1);
+            drop(soa);
+        }
+        assert_eq!(col0_drops.get(), 3);
+        assert_eq!(col1_drops.get(), 3);
+        counting.assert_empty();
+    }
+
+    #[test]
+    fn may_dangle_allows_non_drop_ref_rows_to_drop_after_referent() {
+        let counting = Counting::new(crate::testing::heap().alloc());
+        {
+            let mut soa: Soa<(&u32, u8), _> = Soa::new_in(&counting);
+            let value = 42u32;
+            soa.push((&value, 7));
+            assert_eq!(soa.column::<0>()[0], &42);
+            // `value` drops before `soa`; `#[may_dangle]` permits `Soa::drop` since `&u32` has no drop glue.
+        }
+        counting.assert_empty();
+
+        crate::testing::with_arena(|arena| {
+            let mut frame: crate::FrameSoa<'_, (&u32, u8)> = crate::FrameSoa::new();
+            let value = 99u32;
+            frame.push(&arena, (&value, 3));
+            assert_eq!(frame.column::<0>()[0], &99);
+        });
     }
 }

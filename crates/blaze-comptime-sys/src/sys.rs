@@ -750,6 +750,12 @@ impl<'a, P: Planted<SysPlant>> Sys<'a, P> {
         self.buffers.0.env_all.as_deref()
     }
 
+    /// Derive the C environment pointers from writable storage before publication.
+    #[cfg(feature = "child")]
+    pub(crate) fn environ_words_mut(&mut self) -> Option<&mut [u8]> {
+        self.buffers.0.env_all.as_deref_mut()
+    }
+
     /// The arguments after [`Sys::args`], `argv[0]` first, NUL-ended words.
     pub fn args_words(&self) -> Option<&[u8]> {
         self.buffers.0.args.as_deref()
@@ -877,12 +883,12 @@ impl<'a, P: Planted<SysPlant>> Sys<'a, P> {
             }
             Answer::Words { words } => {
                 scratch.extend_from_slice(words.as_bytes());
-                Got::Bytes
+                Got::Words
             }
             Answer::Clock { ns } => Got::Clock(ns),
             Answer::Random { bytes } => {
                 scratch.extend_from_slice(bytes);
-                Got::Bytes
+                Got::Random
             }
             Answer::Done => Got::Done,
             Answer::Spawned { status, stdout, stderr } => {
@@ -1136,7 +1142,7 @@ impl<'a, P: Planted<SysPlant>> Sys<'a, P> {
                 let at = at?;
                 self.finish(Ok(Ret::Env(set.then_some(at))))
             }
-            (Pending::Environ, Got::Bytes) => {
+            (Pending::Environ, Got::Words) => {
                 let words = if self.buffers.0.vars.is_empty() {
                     self.scratch_owned()
                 } else {
@@ -1161,7 +1167,7 @@ impl<'a, P: Planted<SysPlant>> Sys<'a, P> {
                 replace_linear(&mut self.buffers.0.env_all, Some(words)).drop_with(alloc);
                 self.finish(Ok(Ret::State))
             }
-            (Pending::Args, Got::Bytes) => {
+            (Pending::Args, Got::Words) => {
                 let words = self.scratch_owned();
                 replace_linear(&mut self.buffers.0.args, Some(words)).drop_with(alloc);
                 self.finish(Ok(Ret::State))
@@ -1171,7 +1177,7 @@ impl<'a, P: Planted<SysPlant>> Sys<'a, P> {
                 self.ask(&Call::Sleep { ns: deadline - now }, Pending::Done { ret: 0 })
             }
             (Pending::WaitClock { .. }, Got::Clock(_)) => self.finish(Ok(Ret::Int(0))),
-            (Pending::Random { len }, Got::Bytes) if self.scratch().len() == len as usize => self.finish(Ok(Ret::Scratch)),
+            (Pending::Random { len }, Got::Random) if self.scratch().len() == len as usize => self.finish(Ok(Ret::Scratch)),
             (Pending::Done { ret }, Got::Done) => self.finish(Ok(Ret::Int(ret))),
             (Pending::WriteOut { open, len, at, moves }, Got::Done) => {
                 let data_at = at as usize;
@@ -2456,7 +2462,9 @@ enum Got {
     /// In `scratch`.
     File,
     Listing,
-    Bytes,
+    /// Only a validated Words reply can back argv or environ.
+    Words,
+    Random,
     Stat { kind: FileKind, len: u64 },
     Value { set: bool },
     Clock(u64),

@@ -212,6 +212,8 @@ unsafe impl Allocator for HeapArena {
         Ok(NonNull::slice_from_raw_parts(ptr, layout.size()))
     }
 
+    /// # Safety
+    /// Relinquish a live block from this allocator with a layout that fits it.
     unsafe fn deallocate(&self, _ptr: NonNull<u8>, _layout: Layout) {}
 }
 
@@ -227,6 +229,9 @@ unsafe impl crate::BumpAlloc for HeapArena {}
 
 // Sound under `min_specialization`: a concrete type with no lifetime.
 impl crate::ExtendTop for HeapArena {
+    /// # Safety
+    /// As required by `ExtendTop`, exclusively own a live, nonempty bump block for the borrow.
+    /// Keep its alignment and request at least its current size.
     unsafe fn extend_top(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> crate::Extension {
         let (addr, cursor) = (ptr.addr().get(), self.cursor.get());
         // The newest block ends at the cursor, inside the current chunk; any other block,

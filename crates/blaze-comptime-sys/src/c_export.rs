@@ -21,6 +21,13 @@
 //!   `__error`, `mach_vm_allocate`, `mach_vm_protect`, `mach_vm_deallocate`).
 //! - Linux: direct raw kernel syscalls (`svc 0` on aarch64, `syscall` on x86-64) plus
 //!   `__errno_location` (`How::Own`) and `getpagesize`.
+//!
+//! All shims use the non-unwinding C ABI. A Rust panic reaching a shim boundary
+//! aborts the process. Foreign callbacks must return normally, without throwing
+//! or jumping over Rust frames. Call only on the installing thread, outside
+//! signal handlers, with the native ABI and live, correctly aligned argument
+//! storage. Inputs must be initialized and stable during use, outputs writable
+//! and disjoint from live Rust borrows, and C strings terminated in one allocation.
 
 #![expect(
     unsafe_code,
@@ -68,6 +75,7 @@ const ETIMEDOUT: c_int = if cfg!(target_os = "macos") { 60 } else { 110 };
 
 // ---- no_std C-library allocator (`How::Own` symbols only) ----------------------------------
 
+// SAFETY: the host POSIX allocator takes size_t lengths and a writable void **.
 unsafe extern "C" {
     #[link_name = "posix_memalign"]
     fn libc_posix_memalign(memptr: *mut *mut c_void, alignment: usize, size: usize) -> c_int;
@@ -97,6 +105,9 @@ unsafe impl Allocator for LibcAlloc {
         Ok(NonNull::slice_from_raw_parts(ptr, layout.size()))
     }
 
+    /// # Safety
+    /// `ptr` must be a live allocation from this allocator with a fitting
+    /// layout. No outstanding access may survive the call.
     unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
         if layout.size() != 0 {
             // SAFETY: caller guarantees `ptr` came from `allocate` with `layout` and is live.
@@ -135,6 +146,8 @@ mod raw_os {
         revents: i16,
     }
 
+    // SAFETY: Darwin LP64 libSystem prototypes use 32-bit ports and nfds_t,
+    // 64-bit Mach VM addresses/sizes, and the C pollfd layout above.
     unsafe extern "C" {
         fn __error() -> *mut c_int;
         #[link_name = "read$NOCANCEL"]
@@ -217,6 +230,9 @@ mod raw_os {
         if p > 0 { p as u64 } else { 16384 }
     }
 
+    /// # Safety
+    /// Pass the checked anonymous private mapping arguments of `child::c_mmap`.
+    /// Use only successful mappings, within their extent and permissions.
     unsafe extern "C" fn real_mmap(
         _addr: *mut c_void,
         len: usize,
@@ -253,6 +269,9 @@ mod raw_os {
         core::ptr::with_exposed_provenance_mut(address as usize)
     }
 
+    /// # Safety
+    /// The caller controls the page range and must ensure the permission
+    /// change cannot invalidate live accesses, including those of the layer.
     unsafe extern "C" fn real_mprotect(addr: *mut c_void, len: usize, prot: c_int) -> c_int {
         // SAFETY: `mach_task_self_` is libSystem's immutable process-lifetime task port global.
         let task = unsafe { mach_task_self_ };
@@ -268,6 +287,8 @@ mod raw_os {
 
     /// Weak `dlsym` lookup for `How::Own` symbols when `dlsym` itself is statically overridden:
     /// returns `NULL` (symbol not dynamically loaded) rather than recursing into our `dlsym`.
+    /// # Safety
+    /// No pointer is accessed. The hook always returns null.
     unsafe extern "C" fn noop_dlsym(_handle: *mut c_void, _name: *const c_char) -> *mut c_void {
         core::ptr::null_mut()
     }
@@ -342,6 +363,8 @@ mod raw_os {
         nsec: i64,
     }
 
+    // SAFETY: both Linux libc queries take no arguments and return the
+    // current thread's int * and an int, respectively.
     unsafe extern "C" {
         fn __errno_location() -> *mut c_int;
         fn getpagesize() -> c_int;
@@ -358,6 +381,8 @@ mod raw_os {
         if ret > LAST_OK { Err(ret.wrapping_neg() as c_int) } else { Ok(ret) }
     }
 
+    /// # Safety
+    /// Use the Linux exit_group number and an integer status.
     #[cfg(target_arch = "aarch64")]
     unsafe fn syscall1(nr: usize, a0: usize) -> usize {
         let ret: usize;
@@ -366,6 +391,8 @@ mod raw_os {
         ret
     }
 
+    /// # Safety
+    /// Use the Linux clock_gettime number and a writable native timespec.
     #[cfg(target_arch = "aarch64")]
     unsafe fn syscall2(nr: usize, a0: usize, a1: usize) -> usize {
         let ret: usize;
@@ -374,6 +401,10 @@ mod raw_os {
         ret
     }
 
+    /// # Safety
+    /// Use a matching Linux syscall number and argument layout. Any buffer must
+    /// remain live with the requested access. Protection changes must preserve
+    /// all live references and accesses.
     #[cfg(target_arch = "aarch64")]
     unsafe fn syscall3(nr: usize, a0: usize, a1: usize, a2: usize) -> usize {
         let ret: usize;
@@ -382,6 +413,9 @@ mod raw_os {
         ret
     }
 
+    /// # Safety
+    /// Use Linux ppoll with a writable pollfd array and timeout matching the
+    /// supplied lengths and a null signal mask.
     #[cfg(target_arch = "aarch64")]
     unsafe fn syscall5(nr: usize, a0: usize, a1: usize, a2: usize, a3: usize, a4: usize) -> usize {
         let ret: usize;
@@ -401,6 +435,8 @@ mod raw_os {
         ret
     }
 
+    /// # Safety
+    /// Use Linux mmap for a fresh anonymous region without fixed replacement.
     #[cfg(target_arch = "aarch64")]
     unsafe fn syscall6(nr: usize, a0: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize) -> usize {
         let ret: usize;
@@ -421,6 +457,8 @@ mod raw_os {
         ret
     }
 
+    /// # Safety
+    /// Use the Linux exit_group number and an integer status.
     #[cfg(target_arch = "x86_64")]
     unsafe fn syscall1(nr: usize, a0: usize) -> usize {
         let ret: usize;
@@ -438,6 +476,8 @@ mod raw_os {
         ret
     }
 
+    /// # Safety
+    /// Use the Linux clock_gettime number and a writable native timespec.
     #[cfg(target_arch = "x86_64")]
     unsafe fn syscall2(nr: usize, a0: usize, a1: usize) -> usize {
         let ret: usize;
@@ -456,6 +496,10 @@ mod raw_os {
         ret
     }
 
+    /// # Safety
+    /// Use a matching Linux syscall number and argument layout. Any buffer must
+    /// remain live with the requested access. Protection changes must preserve
+    /// all live references and accesses.
     #[cfg(target_arch = "x86_64")]
     unsafe fn syscall3(nr: usize, a0: usize, a1: usize, a2: usize) -> usize {
         let ret: usize;
@@ -475,6 +519,9 @@ mod raw_os {
         ret
     }
 
+    /// # Safety
+    /// Use Linux ppoll with a writable pollfd array and timeout matching the
+    /// supplied lengths and a null signal mask.
     #[cfg(target_arch = "x86_64")]
     unsafe fn syscall5(nr: usize, a0: usize, a1: usize, a2: usize, a3: usize, a4: usize) -> usize {
         let ret: usize;
@@ -496,6 +543,8 @@ mod raw_os {
         ret
     }
 
+    /// # Safety
+    /// Use Linux mmap for a fresh anonymous region without fixed replacement.
     #[cfg(target_arch = "x86_64")]
     unsafe fn syscall6(nr: usize, a0: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize) -> usize {
         let ret: usize;
@@ -577,6 +626,9 @@ mod raw_os {
         if p > 0 { p as u64 } else { 4096 }
     }
 
+    /// # Safety
+    /// Pass the checked anonymous private mapping arguments of `child::c_mmap`.
+    /// Use only successful mappings, within their extent and permissions.
     unsafe extern "C" fn real_mmap(
         addr: *mut c_void,
         len: usize,
@@ -596,6 +648,9 @@ mod raw_os {
         }
     }
 
+    /// # Safety
+    /// The caller controls the page range and must ensure the permission
+    /// change cannot invalidate live accesses, including those of the layer.
     unsafe extern "C" fn real_mprotect(addr: *mut c_void, len: usize, prot: c_int) -> c_int {
         // SAFETY: caller upholds POSIX `mprotect`; `child::c_mprotect` already rejected `PROT_EXEC`.
         let ret = unsafe { syscall3(SYS_MPROTECT, addr as usize, len, prot as usize) };
@@ -608,6 +663,8 @@ mod raw_os {
         }
     }
 
+    /// # Safety
+    /// No pointer is accessed. The hook always returns null.
     unsafe extern "C" fn noop_dlsym(_handle: *mut c_void, _name: *const c_char) -> *mut c_void {
         core::ptr::null_mut()
     }
@@ -689,8 +746,9 @@ impl Pending {
         Self { bytes: LinearGuard::new(Vec::new(), release_bytes as fn(_)) }
     }
 
-    fn append(&mut self, bytes: &[u8]) using alloc: Alloc<'_> {
-        self.bytes.extend_from_slice(bytes);
+    fn append(&mut self, bytes: &[u8]) {
+        // Match release_bytes even when receive is given a different output allocator.
+        with alloc = layer_alloc() { self.bytes.extend_from_slice(bytes); }
     }
 
     fn take_reply(&mut self, into: &mut Vec<u8>) -> Result<Option<()>, TransportError> using alloc: Alloc<'_> {
@@ -757,7 +815,7 @@ impl Transport for Pipe {
             match raw_os::read(self.fd, &mut self.chunk) {
                 Ok(0) if !self.pending.bytes.is_empty() => return Err(TransportError::Frame),
                 Ok(0) => return Err(TransportError::Closed),
-                Ok(got) => with alloc = layer_alloc() { self.pending.append(&self.chunk[..got]); },
+                Ok(got) => self.pending.append(&self.chunk[..got]),
                 Err(EINTR) => {}
                 Err(errno) => return Err(TransportError::Io { errno }),
             }
@@ -794,6 +852,11 @@ impl Transport for Pipe {
 /// The initialized reply must remain readable and immutable in one allocation after return,
 /// until the next callback or hook removal. For terminal frames the host sets `*reply_len_out = 0` and
 /// returns `0`.
+///
+/// # Safety
+/// The caller supplies a live context, a readable request, and distinct writable
+/// output slots for this call only. The callback may not retain those pointers,
+/// reenter the layer, unwind, or return storage aliasing the layer or request.
 pub type InprocFrameFn = unsafe extern "C" fn(
     ctx: *mut u8,
     req_ptr: *const u8,
@@ -806,19 +869,15 @@ static INPROC_ENDED: AtomicBool = AtomicBool::new(false);
 
 pub(crate) struct InprocTransport {
     // Owned by the guarded layer. A rejected nested install cannot retarget a live callback.
-    hook: Option<(InprocFrameFn, *mut u8)>,
+    hook: (InprocFrameFn, *mut u8),
     pending: Pending,
 }
 
-impl InprocTransport {
-    pub(crate) fn clear(&mut self) {
-        self.hook = None;
-    }
-
+impl Pending {
     /// # Safety
     /// Non-null, nonempty in-range replies must satisfy the lifetime contract of `InprocFrameFn`.
     unsafe fn accept_reply(&mut self, ptr: *const u8, len: usize) -> Result<(), TransportError> {
-        if !self.pending.bytes.is_empty() {
+        if !self.bytes.is_empty() {
             return Err(TransportError::Frame);
         }
         if len == 0 {
@@ -830,14 +889,14 @@ impl InprocTransport {
         // SAFETY: the frame cap fits isize and the callback keeps this allocation live.
         let reply = unsafe { core::slice::from_raw_parts(ptr, len) };
         reply_body(reply)?.ok_or(TransportError::Frame)?;
-        with alloc = layer_alloc() { self.pending.append(reply); }
+        self.append(reply);
         Ok(())
     }
 }
 
 impl Transport for InprocTransport {
     fn send(&mut self, frame: &[u8]) -> Result<(), TransportError> {
-        let (cb, ctx) = self.hook.ok_or(TransportError::Closed)?;
+        let (cb, ctx) = self.hook;
         let mut reply_ptr: *const u8 = core::ptr::null();
         let mut reply_len: usize = 0;
         // SAFETY: caller of `install_inproc_callback` guarantees `cb` and `ctx` remain valid for
@@ -850,7 +909,7 @@ impl Transport for InprocTransport {
             return Err(TransportError::Io { errno: rc });
         }
         // SAFETY: the installed callback guarantees a live host reply after returning success.
-        unsafe { self.accept_reply(reply_ptr, reply_len) }
+        unsafe { self.pending.accept_reply(reply_ptr, reply_len) }
     }
 
     fn receive(&mut self, into: &mut Vec<u8>) -> Result<(), TransportError> using alloc: Alloc<'_> {
@@ -927,13 +986,13 @@ pub unsafe extern "C" fn __blaze_comptime_early_init() {
 /// `cb` and `ctx` must remain valid for every `blaze-comptime` frame emitted while this hook is
 /// active, and calls must be serialized on one thread per [`crate::child`]'s single-thread
 /// contract. No pointers from a previous invocation may be retained across installation.
-/// The callback must uphold the reply lifetime documented on [`InprocFrameFn`].
+/// The callback must uphold the full contract documented on [`InprocFrameFn`].
 pub unsafe fn install_inproc_callback(cb: InprocFrameFn, ctx: *mut u8) -> Result<(), InstallError> {
     if INPROC_ENDED.load(Ordering::Acquire) {
         return Err(InstallError::Twice);
     }
     let alloc = layer_alloc();
-    let transport = TransportSlot::Inproc(InprocTransport { hook: Some((cb, ctx)), pending: Pending::new() });
+    let transport = TransportSlot::Inproc(InprocTransport { hook: (cb, ctx), pending: Pending::new() });
     let limits = Limits { page: raw_os::page_size(), .. };
     child::install_layer(HOST_OS, limits, alloc, transport, raw_os::host_real())
 }
@@ -952,13 +1011,12 @@ pub unsafe extern "C" fn __blaze_comptime_install_inproc(cb: InprocFrameFn, ctx:
     }
 }
 
-/// Clears the active in-process `(cb, ctx)` host callback pair after an invocation returns or
-/// unwinds so no dangling host context pointer can outlive one in-process run.
+/// Releases the active in-process layer, its host callback and pending reply.
 ///
 /// # Safety
 ///
 /// Must be called on the same serialized thread after the in-process invocation has returned or
-/// been caught by `catch_unwind`.
+/// been caught by `catch_unwind`. No layer-owned pointers may be used afterward.
 pub unsafe fn clear_inproc_callback() {
     match child::clear_inproc() {
         Ok(()) | Err(ChildFault::NotInstalled) => {}
@@ -980,8 +1038,8 @@ pub unsafe extern "C" fn __blaze_comptime_clear_inproc() {
 // ---- shim dispatch helpers -----------------------------------------------------------------
 
 #[inline]
-fn resolve(name: &'static str) -> usize {
-    match child::function(name) {
+fn resolve(name: &'static str) -> *const () {
+    match child::function_ptr(name) {
         Some(addr) => addr,
         None => panic!("blaze-comptime-sys: missing child binding for exported C symbol `{name}`"),
     }
@@ -992,11 +1050,16 @@ macro_rules! export_direct {
     ($($(#[$attr:meta])* $name:ident($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty)?;)*) => {
         $(
             $(#[$attr])*
+            /// # Safety
+            /// Use the host C prototype and pointer, handle, and lifetime rules of
+            /// the named function on the installing thread. The module's buffer
+            /// and non-unwinding requirements apply to all arguments and callbacks.
             #[cfg_attr(not(test), unsafe(no_mangle))]
             pub unsafe extern "C" fn $name($($arg: $ty),*) $(-> $ret)? {
                 let addr = resolve(stringify!($name));
-                // SAFETY: `child::function` returns the address of `child.rs`'s `extern "C"`
-                // implementation for this exact symbol with matching C-ABI signature.
+                // SAFETY: the table preserves the function pointer's provenance.
+                // Each symbol names a child implementation with matching C ABI,
+                // including native scalar widths and thin pointers for C objects.
                 let target: unsafe extern "C" fn($($ty),*) $(-> $ret)? = unsafe { core::mem::transmute(addr) };
                 // SAFETY: caller upholds the POSIX C-ABI contract for this symbol.
                 unsafe { target($($arg),*) }
@@ -1112,17 +1175,24 @@ mod native_widths {
     }
 }
 
+/// # Safety
+/// Invoke on the installing thread. The refusal never reads the group array.
 pub unsafe extern "C" fn setgroups(size: c_int, list: *const c_uint) -> c_int {
     // SAFETY: the refusal target never reads the list.
     unsafe { native_widths::setgroups(size as _, list) }
 }
 
+/// # Safety
+/// Invoke on the installing thread with a live spawn attribute object.
 pub unsafe extern "C" fn posix_spawnattr_setflags(attr: *mut c_void, flags: c_int) -> c_int {
     // SAFETY: caller supplies the attribute pointer, flags are passed as POSIX short.
     unsafe { native_widths::posix_spawnattr_setflags(attr, flags as i16) }
 }
 
 // Linux nfds_t is unsigned long. Preserve the existing u32 Rust API.
+/// # Safety
+/// On the installing thread provide `count` writable native pollfd records
+/// with initialized fd and events fields. Zero count permits a null pointer.
 pub unsafe extern "C" fn poll(fds: *mut c_void, count: u32, timeout: c_int) -> c_int {
     // SAFETY: same caller-provided array, widened count without truncation.
     unsafe { native_widths::poll(fds, count as child::Nfds, timeout) }
@@ -1145,6 +1215,9 @@ mod native_mode {
 macro_rules! mode_api {
     ($($name:ident($($arg:ident: $ty:ty),* $(,)? ; mode $(, $flags:ident)?);)*) => {
         $(
+            /// # Safety
+            /// Call on the installing thread with any path readable through its
+            /// terminating NUL and mode representable in the native mode_t.
             pub unsafe extern "C" fn $name($($arg: $ty,)* mode: c_uint $(, $flags: c_int)?) -> c_int {
                 // SAFETY: the caller supplies the native arguments with mode_t widened to c_uint.
                 unsafe { native_mode::$name($($arg,)* mode as child::Mode $(, $flags)?) }
@@ -1196,6 +1269,9 @@ export_direct! {
     posix_spawnattr_setsigdefault(attr: *mut c_void, sigdefault: *const c_void) -> c_int;
 }
 
+/// # Safety
+/// Use the installing thread and a path readable through its NUL terminator.
+/// The optional mode is ignored.
 #[cfg_attr(not(test), unsafe(no_mangle))]
 pub unsafe extern "C" fn open(path: *const c_char, flags: c_int, _args: ...) -> c_int {
     let addr = resolve("open");
@@ -1205,6 +1281,9 @@ pub unsafe extern "C" fn open(path: *const c_char, flags: c_int, _args: ...) -> 
     unsafe { target(path, flags) }
 }
 
+/// # Safety
+/// Use the installing thread and a path readable through its NUL terminator.
+/// The optional mode is ignored.
 #[cfg_attr(not(test), unsafe(no_mangle))]
 pub unsafe extern "C" fn openat(at: c_int, path: *const c_char, flags: c_int, _args: ...) -> c_int {
     let addr = resolve("openat");
@@ -1214,6 +1293,9 @@ pub unsafe extern "C" fn openat(at: c_int, path: *const c_char, flags: c_int, _a
     unsafe { target(at, path, flags) }
 }
 
+/// # Safety
+/// On the installing thread pass an int for F_DUPFD, F_DUPFD_CLOEXEC and
+/// F_SETFL, or a writable MAXPATHLEN char buffer for Darwin F_GETPATH.
 #[cfg_attr(not(test), unsafe(no_mangle))]
 pub unsafe extern "C" fn fcntl(fd: c_int, cmd: c_int, mut args: ...) -> c_int {
     let addr = resolve("fcntl");
@@ -1236,6 +1318,8 @@ pub unsafe extern "C" fn fcntl(fd: c_int, cmd: c_int, mut args: ...) -> c_int {
     }
 }
 
+/// # Safety
+/// Call on the installing thread. The layer never reads the variadic arguments.
 #[cfg_attr(not(test), unsafe(no_mangle))]
 pub unsafe extern "C" fn ioctl(fd: c_int, request: u64, _args: ...) -> c_int {
     let addr = resolve("ioctl");
@@ -1303,11 +1387,15 @@ pub mod macos_exports {
         }
     }
 
+    /// # Safety
+    /// Call on the installing thread with the SDK's writable path buffer.
     pub unsafe extern "C" fn sysdir_get_next_search_path_enumeration(state: u32, path: *mut c_char) -> c_int {
         // SAFETY: forward the caller's writable path and preserve the unsigned state bits.
         unsafe { native_sysdir::sysdir_get_next_search_path_enumeration(state, path) as c_int }
     }
 
+    /// # Safety
+    /// Call on the installing thread. Both SDK arguments are passed by value.
     pub unsafe extern "C" fn sysdir_start_search_path_enumeration(dir: c_int, domain: c_int) -> c_int {
         // SAFETY: preserve all bits of the two unsigned SDK enums.
         unsafe { native_sysdir::sysdir_start_search_path_enumeration(dir as c_uint, domain as c_uint) as c_int }
@@ -1317,6 +1405,9 @@ pub mod macos_exports {
         _dyld_image_count() -> u32;
     }
 
+    /// # Safety
+    /// On the installing thread provide a readable NUL-terminated path and
+    /// either null or a writable, disjoint PATH_MAX-byte destination.
     #[cfg_attr(not(test), unsafe(export_name = "realpath$DARWIN_EXTSN"))]
     pub unsafe extern "C" fn c_realpath_darwin_extsn(path: *const c_char, resolved: *mut c_char) -> *mut c_char {
         let addr = resolve("realpath$DARWIN_EXTSN");
@@ -1373,6 +1464,9 @@ pub mod linux_exports {
         getpgid(pid: c_int) -> c_int;
     }
 
+    /// # Safety
+    /// Use the installing thread and a path readable through its NUL terminator.
+    /// The optional mode is ignored.
     #[cfg_attr(not(test), unsafe(no_mangle))]
     pub unsafe extern "C" fn open64(path: *const c_char, flags: c_int, _args: ...) -> c_int {
         let addr = resolve("open64");
@@ -1382,6 +1476,9 @@ pub mod linux_exports {
         unsafe { target(path, flags) }
     }
 
+    /// # Safety
+    /// Use the installing thread and a path readable through its NUL terminator.
+    /// The optional mode is ignored.
     #[cfg_attr(not(test), unsafe(no_mangle))]
     pub unsafe extern "C" fn openat64(at: c_int, path: *const c_char, flags: c_int, _args: ...) -> c_int {
         let addr = resolve("openat64");
@@ -1485,7 +1582,7 @@ mod tests {
 
     #[test]
     fn synchronous_reply_boundaries_are_checked_before_copying() {
-        let mut transport = InprocTransport { hook: None, pending: Pending::new() };
+        let mut transport = Pending::new();
         let bytes = [0, 0, 0, 1, 7, 0];
         let p = bytes.as_ptr();
         // SAFETY: all in-range inputs are live slices of bytes. Invalid ranges are rejected before access.
@@ -1498,6 +1595,6 @@ mod tests {
             assert_eq!(transport.accept_reply(p, 5), Ok(()));
             assert_eq!(transport.accept_reply(p, 5), Err(TransportError::Frame));
         }
-        assert_eq!(&transport.pending.bytes[..], &bytes[..5]);
+        assert_eq!(&transport.bytes[..], &bytes[..5]);
     }
 }

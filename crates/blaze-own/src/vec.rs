@@ -172,7 +172,8 @@ impl<T, A: Allocator> Vec<T, A> {
 
     #[inline]
     pub fn as_mut_slice(#[blaze::consumes] &mut self) -> &mut [T] {
-        // SAFETY: as `as_slice`, and `&mut self` is the only access.
+        // SAFETY: the buffer supplies an aligned, non-null pointer even when empty.
+        // Its initialized prefix of `len` elements is exclusively borrowed here.
         unsafe { slice::from_raw_parts_mut(self.buf.ptr(), self.len) }
     }
 
@@ -292,7 +293,7 @@ impl<T, A: Allocator> Vec<T, A> {
         if let Err(why) = self.buf.try_reserve(self.len, 1) {
             return Err(Refused { value, why });
         }
-        // SAFETY: as `push`.
+        // SAFETY: successful reservation leaves slot `len` in bounds and vacant.
         unsafe { ptr::write(self.buf.ptr().add(self.len), value) };
         self.len += 1;
         Ok(())
@@ -470,7 +471,7 @@ impl<T, A: Allocator> Vec<T, A> {
             out_of_bounds("Vec::try_insert_many", index, self.len);
         }
         self.try_reserve(values.len())?;
-        // SAFETY: as in `insert_many`.
+        // SAFETY: `index <= len` and reservation succeeded for all `values.len()` slots.
         unsafe { self.insert_cloned(index, values) };
         Ok(())
     }
@@ -531,7 +532,7 @@ impl<T, A: Allocator> Vec<T, A> {
             unsafe { ptr::write(self.buf.ptr().add(self.len), clone) };
             self.len += 1;
         }
-        // SAFETY: as above, the last of the reserved slots.
+        // SAFETY: the loop filled only `more - 1` slots, leaving slot `len` reserved and empty.
         unsafe { ptr::write(self.buf.ptr().add(self.len), value) };
         self.len += 1;
     }
@@ -777,7 +778,8 @@ impl<T, A: Allocator> Vec<T, A> {
                 continue;
             }
             if at.read != at.write {
-                // SAFETY: as in `retain_mut`.
+                // SAFETY: `write < read` puts the hole before the initialized source.
+                // Advancing both cursors transfers ownership to the kept prefix.
                 unsafe { ptr::copy_nonoverlapping(base.add(at.read), base.add(at.write), 1) };
             }
             at.read += 1;
@@ -920,8 +922,9 @@ pub trait CollectIn: Iterator + Sized {
 
 impl<I: Iterator> CollectIn for I {}
 
-// SAFETY (`may_dangle`): the drop drops the `T`s it owns (the buffer's `PhantomData<T>` tells
-// drop check so) and reads nothing else of `T`.
+// SAFETY: `RawBuf::_owns: PhantomData<T>` preserves drop checking for owned elements
+// that need drop glue. We only drop the initialized prefix, without inspecting any
+// borrowed data in `T`. The allocator remains live until the buffer is freed.
 unsafe impl<#[may_dangle] T, A: Allocator> Drop for Vec<T, A> {
     fn drop(&mut self) {
         // SAFETY: the first `len` slots hold values (the invariant), each dropped once; the
@@ -1136,7 +1139,8 @@ impl<T, A: Allocator> IntoIter<T, A> {
     }
 
     pub fn as_mut_slice(&mut self) -> &mut [T] {
-        // SAFETY: as `as_slice`, with `&mut self` the only access.
+        // SAFETY: `front..back` is the initialized, unconsumed range in the aligned
+        // buffer. The exclusive borrow prevents iteration while the slice is live.
         unsafe {
             slice::from_raw_parts_mut(self.buf.ptr().add(self.front), self.back - self.front)
         }
@@ -1200,7 +1204,9 @@ impl<T: fmt::Debug, A: Allocator> fmt::Debug for IntoIter<T, A> {
     }
 }
 
-// SAFETY (`may_dangle`): drops the `T`s not given out and reads nothing else of `T`.
+// SAFETY: `RawBuf::_owns: PhantomData<T>` preserves drop checking for owned elements
+// that need drop glue. We only drop the unconsumed range, without inspecting any
+// borrowed data in `T`. The buffer is freed afterwards.
 unsafe impl<#[may_dangle] T, A: Allocator> Drop for IntoIter<T, A> {
     fn drop(&mut self) {
         let left = self.back - self.front;
@@ -1275,4 +1281,34 @@ impl<T, A: Allocator> Drop for Drain<'_, T, A> {
         // else (`front` moved past them), each dropped once.
         unsafe { ptr::drop_in_place(ptr::slice_from_raw_parts_mut(base.add(first), left)) };
     }
+}
+
+#[cfg(test)]
+#[test]
+fn into_iter_drops_overaligned_zsts_once_from_both_ends() {
+    use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    use crate::testing::TestHeap;
+
+    static DROPS: AtomicUsize = AtomicUsize::new(0);
+
+    #[repr(align(256))]
+    struct Aligned;
+
+    impl Drop for Aligned {
+        fn drop(&mut self) {
+            DROPS.fetch_add(1, Relaxed);
+        }
+    }
+
+    DROPS.store(0, Relaxed);
+    let mut iter = Vec::from_array_in([Aligned, Aligned, Aligned, Aligned], TestHeap).into_iter();
+    assert!(iter.as_slice().as_ptr().is_aligned());
+    drop(iter.next().unwrap());
+    drop(iter.next_back().unwrap());
+    assert_eq!(DROPS.load(Relaxed), 2);
+    assert_eq!(iter.len(), 2);
+    assert!(iter.as_mut_slice().as_mut_ptr().is_aligned());
+    drop(iter);
+    assert_eq!(DROPS.load(Relaxed), 4);
 }

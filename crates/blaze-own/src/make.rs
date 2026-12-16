@@ -157,8 +157,10 @@ pub trait CloneIn<B: Allocator> {
     ///
     /// # Safety
     ///
-    /// The `values.len()` slots from `dst.add(*count)` are in one allocation, hold no value and
-    /// do not overlap `values`. The new count must fit in `usize`, even for zero-sized values.
+    /// `dst` must be non-null and aligned even for an empty copy or zero-sized elements.
+    /// The offset to `dst.add(*count)` must be valid, and the next `values.len()` slots
+    /// must be empty and exclusively writable. Any bytes written must lie in one
+    /// allocation and be disjoint from `values`, `count` and `alloc`. The final count must fit in `usize`.
     #[doc(hidden)]
     #[inline]
     unsafe fn try_clone_slice_in(
@@ -208,6 +210,9 @@ impl<T: Copy, B: Allocator> CloneIn<B> for T {
     }
 
     /// One block copy: each value's copy is the value itself.
+    ///
+    /// # Safety
+    /// Supply the empty, disjoint slots and representable count required by `CloneIn::try_clone_slice_in`.
     #[inline]
     unsafe fn try_clone_slice_in(values: &[T], dst: *mut T, count: &mut usize, _alloc: &B) -> Result<(), AllocFailure>
     where

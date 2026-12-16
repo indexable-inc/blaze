@@ -56,12 +56,16 @@ const DFAST_SHORT_LOG: u32 = 16;
 /// 256 KiB `ht_long` + 256 KiB `ht_short`).
 pub const LZ77_DEF_BUCKETS: usize = 65_536;
 
+/// # Safety
+/// `p` must permit reading four initialized bytes in one allocation at any alignment.
 #[inline(always)]
 unsafe fn read_u32_unaligned(p: *const u8) -> u32 {
     // SAFETY: Caller guarantees `p..p + 4` is readable.
     unsafe { ptr::read_unaligned(p.cast::<u32>()) }.to_le()
 }
 
+/// # Safety
+/// `p` must permit reading eight initialized bytes in one allocation at any alignment.
 #[inline(always)]
 unsafe fn read_u64_unaligned(p: *const u8) -> u64 {
     // SAFETY: Caller guarantees `p..p + 8` is readable.
@@ -129,6 +133,9 @@ fn hash8_tagged(val: u64, pos: usize, log: u32) -> (usize, u32) {
     (idx, pos_low_nz(pos) | tag)
 }
 
+/// # Safety
+/// All pointers must come from one readable byte slice of at least eight bytes.
+/// `b_end` is its exclusive end, `b_end8 = b_end - 8`, and `a <= b <= b_end`.
 #[inline(always)]
 unsafe fn match_len_ptr(
     mut a: *const u8,
@@ -176,6 +183,10 @@ unsafe fn match_len_ptr(
 /// AArch64 `ldp q, q; stp q, q` while keeping `store_size (16) != stride (32)` so LLVM's
 /// `LoopIdiomRecognize` never lowers the loop to `bl memcpy` and preserves full leaf-function
 /// register allocation.
+///
+/// # Safety
+/// Provide disjoint spans of `len + 31` bytes, readable and initialized at
+/// `src` and exclusively writable at `dst`. Even an empty run copies 16 bytes.
 #[inline(always)]
 unsafe fn copy_literals_wild16(src: *const u8, dst: *mut u8, len: usize) {
     // SAFETY: Caller guarantees `src..src + len + 31` (and at least `src..src + 16`) is readable
@@ -256,6 +267,13 @@ pub fn lz77_preload_default(dict: &[u8], buckets: &mut [u64; LZ77_DEF_BUCKETS]) 
 /// Keeping allocation (`try_reserve`) and trailing `copy_nonoverlapping` outside this function
 /// lets LLVM allocate all loop-carried state across caller-saved + callee-saved AArch64 GPRs
 /// without spilling across `bl memcpy`.
+///
+/// # Safety
+/// `base` must expose `end` readable bytes, `start <= end`, `n = end - start`
+/// must fit in `u32`, and `1 <= win <= 1 << 20`. Supply exclusive, aligned,
+/// disjoint storage separate from the input and `rep` for the initialized
+/// `LZ77_FAST_HASH_SIZE`-entry table, `n + 48` literal bytes and `n / 3 + 32`
+/// sequence slots.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 unsafe fn lz77_scan_fast_leaf(
@@ -276,7 +294,7 @@ unsafe fn lz77_scan_fast_leaf(
     let match_limit = end.saturating_sub(33);
     let [mut r0, mut r1, mut r2] = *rep;
 
-    // SAFETY:
+    // Bounds used below:
     // - Caller guarantees `base..base + end` is readable (`start <= end <= isize::MAX`),
     //   `ht` points to `LZ77_FAST_HASH_SIZE` `u32`s, `lit_start` has `(end - start) + 48`
     //   writable bytes non-overlapping with `base`, and `seq_start` has `(end - start) / 3 + 32`
@@ -306,6 +324,7 @@ unsafe fn lz77_scan_fast_leaf(
     //   within `lit_start`'s `(end - start) + 48` reserved bytes.
     // - Every emitted sequence consumes `match_len >= 4` input bytes, so at most `(end - start) / 4`
     //   `SeqOp`s are written within `seq_start`'s `(end - start) / 3 + 32` reserved slots.
+    // SAFETY: The scan limit leaves wildcopy slack and each checked offset stays in the input.
     unsafe {
         let b_end = base.add(end);
         let b_end8 = base.add(end.saturating_sub(8));
@@ -556,7 +575,7 @@ pub fn lz77_scan_fast<A: Allocator>(
     let seq_start = seqs_out.as_mut_ptr();
     let win = max_window.min(1 << 20).max(1);
 
-    // SAFETY:
+    // Bounds used below:
     // - `start <= end <= input.len()`, so `base..base + end` is readable.
     // - `ht` points to `LZ77_FAST_HASH_SIZE` mutable `u32`s.
     // - `literals_out` and `seqs_out` were cleared and reserved for `block_len + 48` bytes and
@@ -564,6 +583,7 @@ pub fn lz77_scan_fast<A: Allocator>(
     // - The leaf returns `lit_written <= lit_anchor - start <= block_len` and
     //   `seq_written <= block_len / 4`, so `lit_written + (end - lit_anchor) <= block_len`
     //   fits in `literals_out` and `seq_written` fits in `seqs_out`.
+    // SAFETY: The reserved outputs fit both initialized prefixes and the final literal copy.
     unsafe {
         let (lit_written, seq_written, lit_anchor) =
             lz77_scan_fast_leaf(base, start, end, win, ht, rep, lit_start, seq_start);
@@ -580,6 +600,9 @@ pub fn lz77_scan_fast<A: Allocator>(
     Ok(())
 }
 
+/// # Safety
+/// `base` must expose at least `pos + 8` readable bytes, disjoint from the
+/// exclusive, aligned `1 << DFAST_SHORT_LOG`-entry table at `ht_short`.
 #[inline(always)]
 unsafe fn insert_dfast_short(base: *const u8, ht_short: *mut u32, pos: usize) {
     // SAFETY: Caller guarantees `pos + 8 <= input.len()` and `ht_short` has
@@ -591,6 +614,9 @@ unsafe fn insert_dfast_short(base: *const u8, ht_short: *mut u32, pos: usize) {
     }
 }
 
+/// # Safety
+/// Meet [`insert_dfast_short`]'s requirements and supply a separate exclusive,
+/// aligned `DFAST_LONG_U32S`-entry table at `ht_long`.
 #[inline(always)]
 unsafe fn insert_dfast_both(
     base: *const u8,
@@ -614,6 +640,12 @@ unsafe fn insert_dfast_both(
 /// Keeping allocation (`try_reserve`) and trailing `copy_nonoverlapping` outside this function
 /// lets LLVM allocate all loop-carried state across caller-saved + callee-saved AArch64 GPRs
 /// without spilling across `bl memcpy`.
+///
+/// # Safety
+/// The input, outputs and disjointness must satisfy [`lz77_scan_fast_leaf`].
+/// Here `1 <= win <= 1 << 21` and the exclusive, initialized table at
+/// `ht_long` must span both contiguous arrays of `DFAST_LONG_U32S` and
+/// `1 << DFAST_SHORT_LOG` aligned `u32` entries in one allocation.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 unsafe fn lz77_scan_default_leaf(
@@ -634,7 +666,7 @@ unsafe fn lz77_scan_default_leaf(
     let match_limit = end.saturating_sub(33);
     let [mut r0, mut r1, mut r2] = *rep;
 
-    // SAFETY:
+    // Bounds used below:
     // - Caller guarantees `base..base + end` is readable (`start <= end <= isize::MAX`),
     //   `ht_long` points to `DFAST_LONG_U32S + (1 << DFAST_SHORT_LOG) = 131_072` `u32`s within
     //   `hash_table`'s `131_072` `u32` buffer, `lit_start` has `(end - start) + 48` writable bytes
@@ -666,6 +698,7 @@ unsafe fn lz77_scan_default_leaf(
     // - `lit_dst` writes at most `end - start` committed bytes (+ <= 31B paired wildcopy slack)
     //   within `lit_start`'s `(end - start) + 48` reserved bytes; `seq_dst` matches
     //   `lz77_scan_fast_leaf`.
+    // SAFETY: The split tables cover both hash ranges and the scan limit leaves room for lazy probes.
     unsafe {
         let ht_short = ht_long.add(DFAST_LONG_U32S);
         let b_end = base.add(end);
@@ -1104,16 +1137,17 @@ pub fn lz77_scan_default<A: Allocator>(
     let seq_start = seqs_out.as_mut_ptr();
     let win = max_window.min(1 << 21).max(1); // 2 MiB window (matches C zstd `-3`).
 
-    // SAFETY:
+    // Bounds used below:
     // - `start <= end <= input.len()`, so `base..base + end` is readable.
     // - `hash_table` has `LZ77_DEF_BUCKETS = 65_536` `u64`s = `131_072` `u32`s with `u64`
     //   align >= `u32`; `ht_long` covers `DFAST_LONG_U32S = 65_536` `u32`s and `ht_short`
-    //   covers `1 << DFAST_SHORT_LOG = 32_768` `u32`s (`98_304 <= 131_072`).
+    //   covers the remaining `1 << DFAST_SHORT_LOG = 65_536` `u32`s.
     // - `literals_out` and `seqs_out` were cleared and reserved for `block_len + 48` bytes and
     //   `block_len / 3 + 32` `SeqOp`s, disjoint from `input`.
     // - The leaf returns `lit_written <= lit_anchor - start <= block_len` and
     //   `seq_written <= block_len / 4`, so `lit_written + (end - lit_anchor) <= block_len`
     //   fits in `literals_out` and `seq_written` fits in `seqs_out`.
+    // SAFETY: Both tables fit the bucket allocation and the tail completes the initialized literals.
     unsafe {
         let (lit_written, seq_written, lit_anchor) =
             lz77_scan_default_leaf(base, start, end, win, ht_long, rep, lit_start, seq_start);
@@ -1135,6 +1169,11 @@ pub fn lz77_scan_default<A: Allocator>(
 /// Keeping `try_reserve` and `set_len` in the outer wrapper lets LLVM allocate the hot 4-symbol
 /// reverse bitstream loop across all AArch64 caller-saved and callee-saved GPRs with zero stack
 /// spills, using raw pointer decrement (`src_ptr = src_ptr.sub(4)`).
+///
+/// # Safety
+/// `src_base` must expose `len` readable bytes and `codes_ptr` must point to
+/// 256 readable, aligned `u32` entries with `entry >> 16 <= 11`. Provide
+/// `len + (len >> 1) + 24` exclusive output bytes disjoint from both inputs.
 #[inline(never)]
 unsafe fn huff_encode_stream_leaf(
     src_base: *const u8,
@@ -1148,7 +1187,7 @@ unsafe fn huff_encode_stream_leaf(
     let rem = len & 3;
     let body_len = len - rem;
 
-    // SAFETY:
+    // Bounds used below:
     // - Caller guarantees `src_base..src_base + len` is readable, `codes_ptr` points to 256 `u32`
     //   entries (`code | (num_bits << 16)` with `num_bits <= 11`), and `out_start` has at least
     //   `len + (len >> 1) + 24` writable bytes non-overlapping with `src_base`.
@@ -1158,6 +1197,7 @@ unsafe fn huff_encode_stream_leaf(
     // - After every unconditional flush `bits <= 7`. Four symbols emit at most `4 * 11 = 44` bits,
     //   so `bits + n32 + n10 <= 7 + 44 = 51 <= 63` (strictly `< 64`) and every 8-byte unaligned
     //   flush stays within reserved capacity.
+    // SAFETY: Byte symbols index 256 codes and the 11-bit limit bounds every output store.
     unsafe {
         let body_end = src_base.add(body_len);
         let mut tail_ptr = src_base.add(len);
@@ -1240,11 +1280,13 @@ pub fn huff_encode_stream_raw<A: Allocator>(
     reserve_huff_stream(segment.len(), packed_codes, dst)?;
 
     let start_len = dst.len();
-    // SAFETY:
-    // - `segment` is readable for `segment.len()` bytes; `packed_codes` has 256 entries.
+    // Bounds used below:
+    // - `segment` is readable for `segment.len()` bytes. `reserve_huff_stream`
+    //   checked all 256 code widths against the 11-bit limit.
     // - `dst` has `max_bytes >= segment.len() * 11 / 8 + 24` spare bytes past `start_len`,
     //   disjoint from `segment`, and `huff_encode_stream_leaf` writes `written <= max_bytes - 8`
     //   bytes starting at `dst.as_mut_ptr().add(start_len)`.
+    // SAFETY: The validated widths and reservation cover the encoded prefix and flush slack.
     unsafe {
         let out_start = dst.as_mut_ptr().add(start_len);
         let written = huff_encode_stream_leaf(
@@ -1263,6 +1305,10 @@ pub fn huff_encode_stream_raw<A: Allocator>(
 ///
 /// Returns `None` if any symbol in `src_base..src_base + len` has `num_bits == 0` in `codes_ptr`,
 /// otherwise returns the number of encoded bytes written starting at `out_start`.
+///
+/// # Safety
+/// The same requirements as [`huff_encode_stream_leaf`] apply, including
+/// full output capacity even when an absent code causes an early return.
 #[inline(never)]
 unsafe fn huff_encode_stream_checked_leaf(
     src_base: *const u8,
@@ -1421,6 +1467,9 @@ const _: () = {
     assert!(core::mem::offset_of!(FseSeqEncTables, ml_st) == 1280 * 2);
 };
 
+/// # Safety
+/// Use the transition and state offsets and bit bound for one alphabet.
+/// The valid triples are LL `(0, 768, 9)`, OF `(64, 1024, 8)`, ML `(128, 1280, 9)`.
 #[inline(always)]
 unsafe fn fse_step_indexed<const TT_OFF: usize, const ST_OFF: usize, const MAX_NB: u32>(
     tables: &FseSeqEncTables,
@@ -1432,7 +1481,7 @@ unsafe fn fse_step_indexed<const TT_OFF: usize, const ST_OFF: usize, const MAX_N
     // is the exact `u64`-element offset of `ll_tt`/`of_tt`/`ml_tt` (64 entries each, disjoint from
     // `sym & 63`) and `ST_OFF` (`768`, `1024`, `1280`) is the exact `u16`-element offset of
     // `ll_st`/`of_st`/`ml_st` (256 entries each, disjoint from `idx & 255`) within
-    // `#[repr(C)] FseSeqEncTables` (`align >= 8`). `nb <= 9 < 32`.
+    // `#[repr(C)] FseSeqEncTables`. Each field has its element alignment. `nb <= 9 < 32`.
     unsafe {
         let tt_idx = (sym.widen_to::<usize>() & 63) | TT_OFF;
         let packed = *base.cast::<u64>().add(tt_idx);
@@ -1449,11 +1498,9 @@ unsafe fn fse_step_indexed<const TT_OFF: usize, const ST_OFF: usize, const MAX_N
 }
 
 #[inline(always)]
-unsafe fn encode_ll_lut_raw(lit_len: u32, ll_lut: *const u32) -> (u32, u32, u32) {
+fn encode_ll_lut(lit_len: u32, ll_lut: &[u32; 64]) -> (u32, u32, u32) {
     if lit_len < 64 {
-        // SAFETY: `lit_len < 64` is within `ll_lut: &[u32; 64]`. Low 6 bits of `p` hold the LL
-        // code (`0..=24 < 64`); caller masks `& 63` in `fse_step_indexed` (zero `& 0xFF`).
-        let p = unsafe { *ll_lut.add(lit_len.widen_to::<usize>()) };
+        let p = ll_lut[lit_len.widen_to::<usize>()];
         return (p, lit_len.wrapping_sub(p >> 16), (p >> 8) & 0xFF);
     }
     let bits = 31u32 - lit_len.leading_zeros();
@@ -1462,12 +1509,10 @@ unsafe fn encode_ll_lut_raw(lit_len: u32, ll_lut: *const u32) -> (u32, u32, u32)
 }
 
 #[inline(always)]
-unsafe fn encode_ml_lut_raw(match_len: u32, ml_lut: *const u32) -> (u32, u32, u32) {
+fn encode_ml_lut(match_len: u32, ml_lut: &[u32; 128]) -> (u32, u32, u32) {
     let adj = match_len.wrapping_sub(3);
     if adj < 128 {
-        // SAFETY: `adj < 128` is within `ml_lut: &[u32; 128]`. Low 6 bits of `p` hold the ML code
-        // (`0..=42 < 64`); caller masks `& 63` in `fse_step_indexed` (zero `& 0xFF`).
-        let p = unsafe { *ml_lut.add(adj.widen_to::<usize>()) };
+        let p = ml_lut[adj.widen_to::<usize>()];
         return (p, match_len.wrapping_sub(p >> 16), (p >> 8) & 0xFF);
     }
     let bits = 31u32 - adj.leading_zeros();
@@ -1490,6 +1535,13 @@ unsafe fn encode_ml_lut_raw(match_len: u32, ml_lut: *const u32) -> (u32, u32, u3
 ///   `7 + 8 + 9 + 9 + 16 = 49 <= 63` bits before Flush #1 (leaving `bits <= 7`).
 /// - Chunk 2 (`ml_extra [<=16] + of_extra [<=31]`):
 ///   `7 + 16 + 31 = 54 <= 63` bits before Flush #2 (leaving `bits <= 7`).
+///
+/// # Safety
+/// Supply `n >= 1` readable, aligned sequences and `12 * n + 48` exclusive
+/// output bytes disjoint from all inputs. For all but the last sequence,
+/// LL and ML minus three must be in `0..131072`. Both LUT widths and the
+/// last LL and ML widths must be at most 16, the last OF width at most 31,
+/// and LL, OF and ML logs at most 9, 8 and 9 respectively.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 unsafe fn fse_pack_sequences_leaf(
@@ -1516,10 +1568,8 @@ unsafe fn fse_pack_sequences_leaf(
     let mut buf: u64 = 0;
     let mut bits: u32 = 0;
     let mut out_ptr = out_start;
-    let ll_lut_ptr = ll_lut.as_ptr();
-    let ml_lut_ptr = ml_lut.as_ptr();
 
-    // SAFETY:
+    // Bounds used below:
     // - Caller guarantees `n >= 1`, `seq_start..seq_start + n` is readable, `ll_lut`, `ml_lut`,
     //   and `tables` are valid immutable references, and `out_start` has `n * 12 + 48` writable
     //   bytes disjoint from inputs (each sequence emits <= 89 bits < 12 bytes, leaving >= 48 bytes
@@ -1528,6 +1578,7 @@ unsafe fn fse_pack_sequences_leaf(
     //   visiting `seq_start[n - 2]` down to `seq_start[0]` strictly in-bounds.
     // - Both unconditional flushes maintain `bits <= 7` at entry and stay `<= 54 < 64` before
     //   each flush (`bits & !7 <= 48 < 64`).
+    // SAFETY: The reverse walk stops at the first sequence and each flush fits the padded output.
     unsafe {
         // Emit last sequence's extra bits (`last_ll_bits <= 16`, `last_ml_bits <= 16`,
         // `last_of_bits <= 31`).
@@ -1559,12 +1610,12 @@ unsafe fn fse_pack_sequences_leaf(
             let of_b = 31u32 ^ (off | 1).leading_zeros();
             let of_extra = off & !u32::MAX.wrapping_shl(of_b);
 
-            let (ml_code, ml_extra, ml_b) = encode_ml_lut_raw(ml_len, ml_lut_ptr);
+            let (ml_code, ml_extra, ml_b) = encode_ml_lut(ml_len, ml_lut);
             let p_mo = u64::from(ml_extra) | (u64::from(of_extra) << ml_b);
             let n_mo = ml_b + of_b;
 
             let ll_len = (*sp).lit_len;
-            let (ll_code, ll_extra, ll_b) = encode_ll_lut_raw(ll_len, ll_lut_ptr);
+            let (ll_code, ll_extra, ll_b) = encode_ll_lut(ll_len, ll_lut);
 
             // Stage 2: Execute all 3 FSE state transitions back-to-back in one branch-free basic
             // block so OoO overlaps all 6 table loads and `next_{of,ml,ll}` stay back-edge-only
@@ -1672,10 +1723,13 @@ pub fn fse_pack_sequences_fast<A: Allocator>(
     comp_buf.try_reserve(max_bytes)?;
 
     let start_len = comp_buf.len();
-    // SAFETY:
+    // Bounds used below:
     // - `n >= 1`, `raw_seqs`, `ll_lut`, `ml_lut`, and `tables` are valid immutable references.
+    // - The assertions above bound the logs, extra widths and sequence lengths
+    //   used to determine how many bits each flush consumes.
     // - `comp_buf` has `n * 12 + 48` spare bytes past `start_len`, disjoint from inputs, and
     //   `fse_pack_sequences_leaf` writes `written <= max_bytes - 8` bytes starting at `out_start`.
+    // SAFETY: The validated bit widths bound the initialized prefix within the reserved output.
     unsafe {
         let out_start = comp_buf.as_mut_ptr().add(start_len);
         let written = fse_pack_sequences_leaf(
@@ -1721,7 +1775,7 @@ pub fn count_seq_symbols_fast(
     let of_cnt = of_counts.as_mut_ptr();
     let ml_cnt = ml_counts.as_mut_ptr();
 
-    // SAFETY:
+    // Bounds used below:
     // - `p` starts at `raw_seqs.as_ptr()` and advances by 1 until `p == end = raw_seqs.as_ptr().add(raw_seqs.len())`,
     //   so every `*p` field read stays strictly within `raw_seqs`.
     // - `ll_lut_ptr` points to 64 `u32`s and is dereferenced only when `ll < 64`; `ml_lut_ptr`
@@ -1731,6 +1785,7 @@ pub fn count_seq_symbols_fast(
     //   arm clamps `.min(35)`), `ml_c < 64` (fast arm masks `& 63`, slow arms return `0` or clamp
     //   `.min(52)`), and `of_c < 32` (`(of | 1).leading_zeros() <= 31`, so `31 ^ lz <= 31`),
     //   guaranteeing in-bounds exclusive access for arbitrary `SeqOp` and LUT inputs.
+    // SAFETY: The length guards bound LUT reads and the masked or clamped codes bound counter writes.
     unsafe {
         let mut p = raw_seqs.as_ptr();
         let end = p.add(raw_seqs.len());

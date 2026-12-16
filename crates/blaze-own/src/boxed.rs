@@ -232,8 +232,9 @@ impl<T, A: Allocator> Box<[T], A> {
     }
 }
 
-// SAFETY (`may_dangle`): the drop drops the `T` it owns (`PhantomData<T>` tells drop check so) and
-// reads nothing else of it.
+// SAFETY: `PhantomData<T>` records ownership for dropck. Under `may_dangle`,
+// layout comes from pointer metadata alone. Only drop glue accesses the value,
+// and the allocator remains live through the deallocation guard.
 unsafe impl<#[may_dangle] T: ?Sized, A: Allocator> Drop for Box<T, A> {
     fn drop(&mut self) {
         // SAFETY: `ptr` points to a live `T` (the invariant), whose size and alignment its
@@ -339,6 +340,8 @@ pub trait CallOnce<Args: Tuple>: FnOnce<Args> {
 }
 
 impl<Args: Tuple, F: FnOnce<Args>> CallOnce<Args> for F {
+    /// # Safety
+    /// The caller must treat the closure as moved out even if the call unwinds.
     unsafe fn call_once_in_place(&mut self, args: Args) -> F::Output {
         // SAFETY: the place is moved-from after (the caller's promise), so this is its one move.
         let closure = unsafe { ptr::read(self) };

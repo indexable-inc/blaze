@@ -180,7 +180,8 @@ impl<T, Y: Yield> SpinMutex<T, Y> {
         // of these two fields is read exactly once and never dropped in place.
         // (Two statements: a tuple of the two would itself be a generic temporary.)
         let value = unsafe { core::ptr::read(&opts.value) };
-        // SAFETY: as above.
+        // SAFETY: reading `value` left `yielder` intact. Forgetting `opts`
+        // below prevents it from dropping the moved yielder.
         let yielder = unsafe { core::ptr::read(&opts.yielder) };
         core::mem::forget(opts);
         SpinMutex { held: AtomicBool::new(false), name, rounds, yielder, value: UnsafeCell::new(value) }

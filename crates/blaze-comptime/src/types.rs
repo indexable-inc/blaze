@@ -1011,8 +1011,10 @@ pub struct SynthesizedStructEntry {
 /// Flat zero-stored-allocator arena & content-addressed memoization cache for comptime
 /// structural type construction (Rule 11, Rule 21, Rule 95).
 ///
-/// Every growing method takes `using alloc: Alloc<'_>`, and teardown runs deterministically via
-/// [`DropWith<Alloc<'_>>`].
+/// Keep the allocation region alive for the arena's lifetime. Supply the same
+/// `using alloc: Alloc<'_>` to all growing methods and to [`DropWith<Alloc<'_>>`].
+/// Even a rolled-back operation can retain capacity in that region.
+#[blaze::linear]
 pub struct ComptimeTypeArena {
     /// One canonical handle and optional row in its corresponding metadata table.
     index: BTreeMap<TypeKey, (ComptimeType, Option<usize>)>,
@@ -2436,18 +2438,17 @@ impl Default for ComptimeTypeArena {
 }
 
 impl DropWith<Alloc<'_>> for ComptimeTypeArena {
+    #[blaze::consumes]
     fn drop_with(self, alloc: Alloc<'_>) {
-        with alloc = alloc { self.index.free() }
-        self.ty_kinds.drop_with(alloc);
-        self.ty_keys.drop_with(alloc);
-        self.generic_args.drop_with(alloc);
-        self.fields.drop_with(alloc);
-        self.synth_arg_keys.drop_with(alloc);
-        self.source_structs.drop_with(alloc);
-        self.synthesized.drop_with(alloc);
-        self.enum_variants.drop_with(alloc);
-        self.synthesized_enums.drop_with(alloc);
-        self.text.drop_with(alloc);
+        let Self {
+            index, ty_kinds, ty_keys, generic_args, fields, synth_arg_keys,
+            source_structs, synthesized, enum_variants, synthesized_enums, text, ..
+        } = self;
+        // Pair teardown guards the remaining columns if an earlier release unwinds.
+        let types = ((index, ty_kinds), (ty_keys, generic_args));
+        let structs = ((fields, synth_arg_keys), (source_structs, synthesized));
+        let enums = (enum_variants, synthesized_enums);
+        (types, (structs, (enums, text))).drop_with(alloc);
     }
 }
 

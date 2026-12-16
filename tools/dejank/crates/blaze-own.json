@@ -2,7 +2,7 @@
   "crate": "blaze-own",
   "status": "dirty",
   "wave": 3,
-  "last_pr": 3899,
+  "last_pr": 3990,
   "fixed": [
     {
       "pr": 3884,
@@ -61,6 +61,57 @@
         "crates/blaze-own/src/frame_flat.rs",
         "crates/blaze-own/src/indexed_vec.rs",
         "crates/blaze-own/src/tests/unmanaged_dod.rs"
+      ]
+    },
+    {
+      "pr": 3990,
+      "lane": "H112",
+      "severity": "P0",
+      "summary": "Exhaustive Miri-grade unsafe soundness, Stacked/Tree Borrows provenance, unwind-safety, ZST, and cross-crate seam audit across blaze-own and (blaze-code, blaze-ty, blaze-comptime, blaze-comptime-sys)",
+      "mechanism": "Fixed TypedCodeWindow::from_writable_slice Stacked Borrows provenance invalidation via Option<NonNull<u8>>, replaced &'a mut [T] with raw NonNull<T> in Heap4::Hole and CapHeapHole, detached cap::RawBuf::try_shrink_to(0) before deallocate, switched cap::Arc/Rc try_unwrap/get_mut/make_mut to raw field projections, fixed VecDeque/cap::VecDeque zero-length as_mut_slices overlap, guarded FlatMap/FlatSet/Packed unwind leaks, fixed btree Internal::adopt exclusivity and VacantEntry::try_insert median height, dropped &Soa before C::permute in Soa::sort_by_key and guarded empty/ZST Soa copies/drops, fixed Inline<BYTES> ZST alloc/dealloc/grow/shrink and Counting::resize zero-size guard, eliminated all 18 unsafe blocks in xxhash.rs, achieved zero undocumented unsafe across all 60+ blaze-own modules and all 5 seam crates, and hardened blaze-comptime-sys/blaze-ty/blaze-comptime seams.",
+      "files": [
+        "crates/blaze-own/src/alloc_ref.rs",
+        "crates/blaze-own/src/arc.rs",
+        "crates/blaze-own/src/boxed.rs",
+        "crates/blaze-own/src/brand.rs",
+        "crates/blaze-own/src/btree.rs",
+        "crates/blaze-own/src/buckets.rs",
+        "crates/blaze-own/src/cap.rs",
+        "crates/blaze-own/src/deque.rs",
+        "crates/blaze-own/src/fixed.rs",
+        "crates/blaze-own/src/frame_box.rs",
+        "crates/blaze-own/src/frame_deque.rs",
+        "crates/blaze-own/src/ghost.rs",
+        "crates/blaze-own/src/heap4.rs",
+        "crates/blaze-own/src/heap_arena.rs",
+        "crates/blaze-own/src/indexed_soa.rs",
+        "crates/blaze-own/src/indexed_vec.rs",
+        "crates/blaze-own/src/lists.rs",
+        "crates/blaze-own/src/lz77.rs",
+        "crates/blaze-own/src/make.rs",
+        "crates/blaze-own/src/paths.rs",
+        "crates/blaze-own/src/perm_token.rs",
+        "crates/blaze-own/src/pod.rs",
+        "crates/blaze-own/src/raw.rs",
+        "crates/blaze-own/src/raw_soa.rs",
+        "crates/blaze-own/src/rc.rs",
+        "crates/blaze-own/src/soa.rs",
+        "crates/blaze-own/src/spec.rs",
+        "crates/blaze-own/src/spin.rs",
+        "crates/blaze-own/src/testing.rs",
+        "crates/blaze-own/src/thin_arc.rs",
+        "crates/blaze-own/src/vec.rs",
+        "crates/blaze-own/src/xxhash.rs",
+        "crates/blaze-code/src/lib.rs",
+        "crates/blaze-ty/src/pod_ty.rs",
+        "crates/blaze-comptime/src/host.rs",
+        "crates/blaze-comptime/src/impl_for.rs",
+        "crates/blaze-comptime/src/types.rs",
+        "crates/blaze-comptime-sys/src/c_export.rs",
+        "crates/blaze-comptime-sys/src/child.rs",
+        "crates/blaze-comptime-sys/src/lib.rs",
+        "crates/blaze-comptime-sys/src/sys.rs",
+        "crates/blaze-comptime-sys/src/tests.rs"
       ]
     }
   ],
@@ -134,6 +185,7 @@
     "ArenaBase/Ref32/ArenaVec brand-reuse P0 is closed by construction in H51 (#3899) with zero layout regression (Ref32/Option<Ref32> = 4 B, ArenaVec = 8 B).",
     "BrandedAlloc::scope shipped with all 19 internal blaze-own callers migrated (#3899).",
     "Batch 1 migrated 41 sites in 16 files across blaze-export, blaze-hash, blaze-pack, blaze-profile, blaze-tool-prove, and blaze-verify.",
+    "Exhaustive Miri-grade unsafe soundness, Stacked/Tree Borrows provenance, unwind-safety, ZST, dropck, Send/Sync, and cross-crate seam audit completed in H112 (#3990) with zero undocumented unsafe blocks and zero remaining soundness findings in blaze-own besides retiring safe BrandedAlloc::new.",
     "The 49 external files in open[0].files define Batch 2 across 15 crates. Safe brand reuse can still cause cross-allocator frees and use-after-free until the constructor is restricted."
   ]
 }

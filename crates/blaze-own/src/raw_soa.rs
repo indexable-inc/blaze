@@ -37,7 +37,7 @@ struct CompactRaw<'a, C: Columns> {
 impl<C: Columns> CompactRaw<'_, C> {
     fn finish(c: CompactRaw<'_, C>) {
         let unseen = c.total - c.read;
-        if c.read != c.write {
+        if unseen > 0 && c.read != c.write {
             // SAFETY: rows `read..total` hold values; `write..` below them are empty.
             unsafe { shift::<C>(c.cols, c.read, c.write, unseen) };
         }
@@ -622,7 +622,8 @@ impl<C: Columns> crate::cap::Soa<C> {
         let mut guard = DropGuard::new((len, f), |(mut remaining, mut f)| {
             while remaining > 0 {
                 remaining -= 1;
-                // SAFETY: rows `0..remaining` hold initialized values not yet read out.
+                // SAFETY: before decrement, `remaining` counted the unread prefix.
+                // Its new value indexes the last initialized row of that prefix.
                 let row = unsafe { C::read(cols, remaining) };
                 f(row);
             }
@@ -1084,8 +1085,9 @@ impl<C: Columns> Default for FrameSoa<'_, C> {
     }
 }
 
-// SAFETY (`may_dangle` on `C` only): drops only owned `C` column elements (`RawSoa::_owns`) and
-// reads nothing a `C` borrows. NOT on `'a`: elements live in the arena borrowed for `'a`.
+// SAFETY: `RawSoa::_owns: PhantomData<C>` preserves dropck's transitive ownership
+// checks for fields with drop glue. Drop only runs that glue and never inspects
+// borrowed data itself. The arena lifetime `'a` must remain live throughout Drop.
 unsafe impl<'a, #[may_dangle] C: Columns> Drop for FrameSoa<'a, C> {
     #[inline]
     fn drop(&mut self) {

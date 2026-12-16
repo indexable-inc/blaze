@@ -1794,10 +1794,12 @@ impl<T> RawBuf<T> {
             return Ok(());
         }
         if cap == 0 {
-            // SAFETY: `self.ptr` was allocated in `alloc` with `old`.
-            unsafe { alloc.deallocate(self.ptr.cast(), old) };
+            let old_ptr = self.ptr;
             self.ptr = NonNull::dangling();
             self.cap = 0;
+            // SAFETY: `old_ptr` was allocated in `alloc` with `old`, and `self` is detached
+            // before deallocation so an unwinding `deallocate` cannot cause double-free/UAF.
+            unsafe { alloc.deallocate(old_ptr.cast(), old) };
             return Ok(());
         }
         // SAFETY: `cap < self.cap`, whose array layout already succeeded.
@@ -2537,7 +2539,11 @@ impl<T> VecDeque<T> {
         // initialized slices inside `self.ptr[..self.cap]`.
         unsafe {
             let first = slice::from_raw_parts(self.ptr.as_ptr().add(self.head as usize), first_len);
-            let second = slice::from_raw_parts(self.ptr.as_ptr(), second_len);
+            let second = if second_len == 0 {
+                &[]
+            } else {
+                slice::from_raw_parts(self.ptr.as_ptr(), second_len)
+            };
             (first, second)
         }
     }
@@ -2554,7 +2560,11 @@ impl<T> VecDeque<T> {
         // strictly non-overlapping initialized regions of `self.ptr`.
         unsafe {
             let first = slice::from_raw_parts_mut(self.ptr.as_ptr().add(self.head as usize), first_len);
-            let second = slice::from_raw_parts_mut(self.ptr.as_ptr(), second_len);
+            let second = if second_len == 0 {
+                &mut []
+            } else {
+                slice::from_raw_parts_mut(self.ptr.as_ptr(), second_len)
+            };
             (first, second)
         }
     }
@@ -3167,7 +3177,9 @@ impl<T> Arc<T> {
     /// Returns a mutable reference to the inner `T` iff this is the unique handle.
     #[inline]
     pub fn get_mut(&mut self) -> Option<&mut T> {
-        if self.inner().strong.load(Acquire) != 1 {
+        // SAFETY: `self.ptr` points to a live `ArcInner<T>`; projecting only `strong` avoids
+        // creating an intermediate `&T` covering `value` before returning `&mut T`.
+        if unsafe { &*(&raw const (*self.ptr.as_ptr()).strong) }.load(Acquire) != 1 {
             return None;
         }
         // SAFETY: `strong == 1` with `Acquire` synchronization and `&mut self` guarantees sole access.
@@ -3180,7 +3192,9 @@ impl<T> Arc<T> {
     where
         T: Clone,
     {
-        if self.inner().strong.load(Acquire) != 1 {
+        // SAFETY: `self.ptr` points to a live `ArcInner<T>`; projecting only `strong` avoids
+        // creating an intermediate `&T` covering `value` when already uniquely owned.
+        if unsafe { &*(&raw const (*self.ptr.as_ptr()).strong) }.load(Acquire) != 1 {
             let Self { ptr: new_ptr, _owns } = Self::new((**self).clone());
             let old_ptr = mem::replace(&mut self.ptr, new_ptr);
             // SAFETY: `old_ptr` was allocated in `alloc` and we owned one strong count.
@@ -3200,8 +3214,9 @@ impl<T> Arc<T> {
             return Err(Self { ptr, _owns });
         }
         atomic::fence(Acquire);
-        // SAFETY: strong count transitioned 1 -> 0 with Acquire fence; value is uniquely ours.
-        let value = unsafe { ptr::read(&(*ptr.as_ptr()).value) };
+        // SAFETY: strong count transitioned 1 -> 0 with Acquire fence; raw field projection moves
+        // `value` out without creating an intermediate `&T`.
+        let value = unsafe { ptr::read(&raw const (*ptr.as_ptr()).value) };
         // SAFETY: `ptr` was allocated in `alloc` with `Layout::new::<ArcInner<T>>()`.
         unsafe { alloc.deallocate(ptr.cast(), Layout::new::<ArcInner<T>>()) };
         Ok(value)
@@ -3385,7 +3400,9 @@ impl<T> Rc<T> {
 
     #[inline]
     pub fn get_mut(&mut self) -> Option<&mut T> {
-        if self.inner().strong.get() != 1 {
+        // SAFETY: `self.ptr` points to a live `RcInner<T>`; projecting only `strong` avoids
+        // creating an intermediate `&T` covering `value` before returning `&mut T`.
+        if unsafe { &*(&raw const (*self.ptr.as_ptr()).strong) }.get() != 1 {
             return None;
         }
         // SAFETY: single-threaded and `strong == 1` with `&mut self` guarantees sole access.
@@ -3397,7 +3414,9 @@ impl<T> Rc<T> {
     where
         T: Clone,
     {
-        if self.inner().strong.get() != 1 {
+        // SAFETY: `self.ptr` points to a live `RcInner<T>`; projecting only `strong` avoids
+        // creating an intermediate `&T` covering `value` when already uniquely owned.
+        if unsafe { &*(&raw const (*self.ptr.as_ptr()).strong) }.get() != 1 {
             let Self { ptr: new_ptr, _owns } = Self::new((**self).clone());
             let old_ptr = mem::replace(&mut self.ptr, new_ptr);
             // SAFETY: `old_ptr` was allocated in `alloc` and we owned one strong count.
@@ -3412,13 +3431,14 @@ impl<T> Rc<T> {
     pub fn try_unwrap(self) -> Result<T, Self> using alloc: Alloc<'_> {
         let Self { ptr, _owns } = self;
         // SAFETY: `ptr` points to a live `RcInner<T>` whose strong count includes this handle.
-        let strong = unsafe { &(*ptr.as_ptr()).strong };
+        let strong = unsafe { &*(&raw const (*ptr.as_ptr()).strong) };
         if strong.get() != 1 {
             return Err(Self { ptr, _owns });
         }
         strong.set(0);
-        // SAFETY: strong count transitioned 1 -> 0; value is uniquely ours.
-        let value = unsafe { ptr::read(&(*ptr.as_ptr()).value) };
+        // SAFETY: strong count transitioned 1 -> 0; raw field projection moves `value` out
+        // without creating an intermediate `&T`.
+        let value = unsafe { ptr::read(&raw const (*ptr.as_ptr()).value) };
         // SAFETY: `ptr` was allocated in `alloc` with `Layout::new::<RcInner<T>>()`.
         unsafe { alloc.deallocate(ptr.cast(), Layout::new::<RcInner<T>>()) };
         Ok(value)
@@ -3441,6 +3461,9 @@ impl<T> Rc<T> {
     }
 }
 
+/// # Safety
+/// `ptr` must point to a live `RcInner<T>` whose strong count includes the consumed
+/// handle. If supplied, `alloc` must own the block with layout `Layout::new::<RcInner<T>>()`.
 #[inline]
 unsafe fn release_rc<T>(ptr: NonNull<RcInner<T>>, alloc: Option<&Alloc<'_>>) {
     // SAFETY: `ptr` is live while our strong count is held.
@@ -3724,6 +3747,11 @@ impl<H, T> ThinArc<H, T> {
     }
 }
 
+/// # Safety
+/// `ptr` must point to a live `ThinArc<H, T>` block with an initialized header and
+/// the number of initialized tail elements recorded in its prefix. For a mortal block,
+/// the caller must surrender one strong count and any supplied allocator must own
+/// the block with the layout computed by `thin_block_layout::<H, T>` for that length.
 #[inline]
 unsafe fn release_thin_arc<H, T>(ptr: NonNull<u8>, alloc: Option<&Alloc<'_>>) {
     // SAFETY: offset 0 is always a live `CapThinPrefix`.
@@ -3939,16 +3967,36 @@ impl Hash for ThinStr {
 const HEAP4_ARITY: usize = 4;
 
 struct CapHeapHole<'a, T> {
-    data: &'a mut [T],
+    data: NonNull<T>,
+    #[cfg(debug_assertions)]
+    len: usize,
     element: ManuallyDrop<T>,
     at: usize,
+    _borrow: PhantomData<&'a mut [T]>,
 }
 
 impl<'a, T> CapHeapHole<'a, T> {
+    /// # Safety
+    /// `at` must be in bounds. The caller must let the guard restore the held
+    /// element before using the slice again, including during unwinding.
     unsafe fn new(data: &'a mut [T], at: usize) -> Self {
-        // SAFETY: `at < data.len()` guaranteed by caller; written back on drop.
-        let element = unsafe { ptr::read(data.get_unchecked(at)) };
-        Self { data, element: ManuallyDrop::new(element), at }
+        debug_assert!(at < data.len());
+        #[cfg(debug_assertions)]
+        let len = data.len();
+        // SAFETY: `data.as_mut_ptr()` is non-null and aligned for `T`, carrying exclusive
+        // provenance over the slice for `'a`.
+        let ptr = unsafe { NonNull::new_unchecked(data.as_mut_ptr()) };
+        // SAFETY: `at < data.len()` guaranteed by caller; using raw pointers avoids creating
+        // `&mut [T]` or `&mut T` covering the vacated hole slot.
+        let element = unsafe { ptr::read(ptr.as_ptr().add(at)) };
+        Self {
+            data: ptr,
+            #[cfg(debug_assertions)]
+            len,
+            element: ManuallyDrop::new(element),
+            at,
+            _borrow: PhantomData,
+        }
     }
 
     #[inline(always)]
@@ -3956,17 +4004,27 @@ impl<'a, T> CapHeapHole<'a, T> {
         &self.element
     }
 
+    /// # Safety
+    /// `index` must be in bounds and distinct from the current hole `self.at`.
     #[inline(always)]
     unsafe fn get(&self, index: usize) -> &T {
-        // SAFETY: `index < data.len() && index != at` guaranteed by caller.
-        unsafe { self.data.get_unchecked(index) }
+        #[cfg(debug_assertions)]
+        debug_assert!(index < self.len && index != self.at);
+        // SAFETY: `index` is in bounds and distinct from `self.at`, so the slot holds an
+        // initialized `T` disjoint from the vacated hole.
+        unsafe { &*self.data.as_ptr().add(index) }
     }
 
+    /// # Safety
+    /// `index` must name an initialized slot in the slice distinct from `self.at`.
     #[inline(always)]
     unsafe fn move_to(&mut self, index: usize) {
-        // SAFETY: `index < data.len()` and `index != self.at`.
+        #[cfg(debug_assertions)]
+        debug_assert!(index < self.len && index != self.at);
+        // SAFETY: `index` is in bounds and distinct from `self.at`; raw pointer copy avoids
+        // constructing any reference covering the vacated hole.
         unsafe {
-            let base = self.data.as_mut_ptr();
+            let base = self.data.as_ptr();
             ptr::copy_nonoverlapping(base.add(index), base.add(self.at), 1);
         }
         self.at = index;
@@ -3975,10 +4033,10 @@ impl<'a, T> CapHeapHole<'a, T> {
 
 impl<T> Drop for CapHeapHole<'_, T> {
     fn drop(&mut self) {
-        // SAFETY: `self.at` is the live hole slot; write `element` back once.
+        // SAFETY: `self.at` is the live hole slot; write `element` back once via raw pointer
+        // without constructing `&mut T` over the vacated duplicate slot.
         unsafe {
-            let at = self.at;
-            ptr::copy_nonoverlapping(&raw const *self.element, self.data.get_unchecked_mut(at), 1);
+            ptr::copy_nonoverlapping(&raw const *self.element, self.data.as_ptr().add(self.at), 1);
         }
     }
 }
@@ -4108,6 +4166,8 @@ impl<T: Ord> Heap4<T> {
         core::iter::from_fn(move || self.data.pop())
     }
 
+    /// # Safety
+    /// `at` must be less than `self.data.len()` so the initial hole is in bounds.
     unsafe fn sift_up(&mut self, at: usize) {
         // SAFETY: `at < self.data.len()`.
         let mut hole = unsafe { CapHeapHole::new(self.data.as_mut_slice(), at) };
@@ -4122,6 +4182,8 @@ impl<T: Ord> Heap4<T> {
         }
     }
 
+    /// # Safety
+    /// `at` must be less than `self.data.len()` so the initial hole is in bounds.
     unsafe fn sift_down(&mut self, at: usize, plant: impl Planted<Heap4Plant>) {
         let len = self.data.len();
         let checked = if plant.has(Heap4Plant::SkipsFourthChild) { HEAP4_ARITY - 1 } else { HEAP4_ARITY };
@@ -4510,11 +4572,12 @@ impl<K: Ord, V> FlatMap<K, V> {
     /// the capability that allocated it.
     pub fn from_sorted(#[blaze::consumes] entries: CompactVec<(K, V)>) -> Result<Self, NotSorted>
     using alloc: Alloc<'_> {
-        if let Some(error) = sorted::first_unsorted(entries.as_slice()) {
-            entries.free();
+        let guard = crate::LinearGuard::new(entries, |entries| entries.drop_with(alloc));
+        if let Some(error) = sorted::first_unsorted(guard.as_slice()) {
+            drop(guard);
             return Err(error);
         }
-        Ok(Self { entries })
+        Ok(Self { entries: crate::LinearGuard::dismiss(guard) })
     }
 
     pub fn get<Q: Ord + ?Sized>(&self, key: &Q) -> Option<&V>
@@ -4678,11 +4741,12 @@ impl<K: Ord> FlatSet<K> {
     /// the capability that allocated it.
     pub fn from_sorted(#[blaze::consumes] values: CompactVec<K>) -> Result<Self, NotSorted>
     using alloc: Alloc<'_> {
-        if let Some(at) = values.as_slice().windows(2).position(|pair| pair[0] >= pair[1]) {
-            values.free();
+        let guard = crate::LinearGuard::new(values, |values| values.drop_with(alloc));
+        if let Some(at) = guard.as_slice().windows(2).position(|pair| pair[0] >= pair[1]) {
+            drop(guard);
             return Err(NotSorted { at: at + 1 });
         }
-        Ok(Self { values })
+        Ok(Self { values: crate::LinearGuard::dismiss(guard) })
     }
 
     fn find<Q: Ord + ?Sized>(&self, value: &Q) -> Result<usize, usize>
@@ -4790,25 +4854,19 @@ impl<T: Pack, const K: usize> Packed<T, K> {
     pub fn try_with_capacity(bytes: usize, values: usize) -> Result<Self, AllocFailure>
     using alloc: Alloc<'_>
     {
-        let mut out = Self::new();
+        let mut out = crate::LinearGuard::new(Self::new(), |out| out.drop_with(alloc));
         if out.bytes.needs_to_grow(bytes) {
             // SAFETY: `out.bytes` is empty (no prior block).
-            if let Err(err) = unsafe { out.bytes.try_grow_in(&alloc, bytes, true) } {
-                out.free();
-                return Err(err);
-            }
+            unsafe { out.bytes.try_grow_in(&alloc, bytes, true)? };
         }
         if K > 0 {
             let checkpoints = values.div_ceil(K);
             if out.index.needs_to_grow(checkpoints) {
                 // SAFETY: `out.index` is empty (no prior block).
-                if let Err(err) = unsafe { out.index.try_grow_in(&alloc, checkpoints, true) } {
-                    out.free();
-                    return Err(err);
-                }
+                unsafe { out.index.try_grow_in(&alloc, checkpoints, true)? };
             }
         }
-        Ok(out)
+        Ok(crate::LinearGuard::dismiss(out))
     }
 
     #[inline]
@@ -4909,7 +4967,10 @@ impl<T: Pack, const K: usize> Packed<T, K> {
     }
 
     pub fn try_clone_in(&self) -> Result<Self, AllocFailure> using alloc: Alloc<'_> {
-        let mut bytes = RawParts::<u8, usize>::new();
+        let mut bytes = DropGuard::new(RawParts::<u8, usize>::new(), |bytes| {
+            // SAFETY: `bytes` was allocated in `alloc` below (or is empty).
+            unsafe { bytes.free_in(&alloc) };
+        });
         if bytes.needs_to_grow(self.bytes.len()) {
             // SAFETY: `bytes` is empty.
             unsafe { bytes.try_grow_in(&alloc, self.bytes.len(), true)? };
@@ -4920,14 +4981,11 @@ impl<T: Pack, const K: usize> Packed<T, K> {
         let mut index = RawParts::<usize, usize>::new();
         if index.needs_to_grow(self.index.len()) {
             // SAFETY: `index` is empty.
-            if let Err(err) = unsafe { index.try_grow_in(&alloc, self.index.len(), true) } {
-                // SAFETY: `bytes` was allocated in `alloc` above.
-                unsafe { bytes.free_in(&alloc) };
-                return Err(err);
-            }
+            unsafe { index.try_grow_in(&alloc, self.index.len(), true)? };
         }
         // SAFETY: `index` has room for `self.index.len()` elements.
         unsafe { index.extend_from_slice_unchecked(self.index.as_slice()) };
+        let bytes = DropGuard::dismiss(bytes);
         Ok(Self { bytes, index, len: self.len, _values: PhantomData })
     }
 
@@ -4944,11 +5002,12 @@ impl<T: Pack, const K: usize> Packed<T, K> {
     #[blaze::consumes]
     pub fn free(self) using alloc: Alloc<'_> {
         let Self { bytes: raw_b, index: raw_i, .. } = self;
-        // SAFETY: both buffers were allocated in `alloc`.
-        unsafe {
-            raw_b.free_in(&alloc);
-            raw_i.free_in(&alloc);
-        }
+        let _free_index = DropGuard::new(raw_i, |raw_i| {
+            // SAFETY: `raw_i` was allocated in `alloc` and is freed even if freeing `raw_b` unwinds.
+            unsafe { raw_i.free_in(&alloc) };
+        });
+        // SAFETY: `raw_b` was allocated in `alloc`.
+        unsafe { raw_b.free_in(&alloc) };
     }
 
     /// Consumes the packed sequence without freeing (0 instructions — `u8` and `usize` need no drop).
@@ -6942,5 +7001,176 @@ mod tests {
             s.drop_with(bump);
         }
         inline.reset();
+    }
+
+    #[test]
+    fn cap_raw_buf_shrink_to_zero_detaches_before_dealloc() {
+        let alloc = crate::raw::PanicDealloc::new();
+        let erased = Erased::new(&alloc);
+        let handle = erased.handle();
+        let mut buf = with alloc = handle { crate::cap::RawBuf::<u32>::with_capacity(8) };
+        alloc.arm();
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            with alloc = handle {
+                let _ = buf.try_shrink_to(0);
+            }
+        }));
+        assert!(unwound.is_err());
+        assert_eq!(buf.capacity(), 0);
+        assert_eq!(buf.non_null(), core::ptr::NonNull::dangling());
+        buf.drop_with(handle);
+        alloc.assert_empty();
+    }
+
+    #[test]
+    fn cap_heap4_unique_mut_refs_and_panicking_cmp_preserve_soundness() {
+        struct MutOrd<'a>(&'a mut u32);
+        impl PartialEq for MutOrd<'_> {
+            fn eq(&self, other: &Self) -> bool {
+                *self.0 == *other.0
+            }
+        }
+        impl Eq for MutOrd<'_> {}
+        impl PartialOrd for MutOrd<'_> {
+            fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+        impl Ord for MutOrd<'_> {
+            fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+                (*self.0).cmp(&*other.0)
+            }
+        }
+
+        let counting = Counting::new(heap().alloc());
+        let erased = Erased::new(&counting);
+        let handle = erased.handle();
+        let mut vals = [40u32, 10, 30, 5, 25, 15, 35, 20];
+        with alloc = handle {
+            let mut h = crate::cap::Heap4::<MutOrd<'_>>::new();
+            for slot in &mut vals {
+                h.push(MutOrd(slot));
+            }
+            let mut prev = 0u32;
+            while let Some(item) = h.pop() {
+                *item.0 += 1;
+                assert!(*item.0 > prev);
+                prev = *item.0;
+            }
+            h.free();
+        };
+        counting.assert_empty();
+
+        // Panicking Ord during sift_down must still restore the hole with zero double-drops.
+        struct PanicCmp<'a> {
+            key: u32,
+            armed: &'a core::cell::Cell<bool>,
+            drops: &'a core::cell::Cell<u32>,
+        }
+        impl Drop for PanicCmp<'_> {
+            fn drop(&mut self) {
+                self.drops.set(self.drops.get() + 1);
+            }
+        }
+        impl PartialEq for PanicCmp<'_> {
+            fn eq(&self, other: &Self) -> bool {
+                self.key == other.key
+            }
+        }
+        impl Eq for PanicCmp<'_> {}
+        impl PartialOrd for PanicCmp<'_> {
+            fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+        impl Ord for PanicCmp<'_> {
+            fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+                assert!(!self.armed.get(), "injected Ord panic");
+                self.key.cmp(&other.key)
+            }
+        }
+
+        let armed = core::cell::Cell::new(false);
+        let drops = core::cell::Cell::new(0u32);
+        let mut h = with alloc = handle {
+            let mut h = crate::cap::Heap4::<PanicCmp<'_>>::new();
+            for k in [5u32, 1, 4, 2, 3, 6] {
+                h.push(PanicCmp { key: k, armed: &armed, drops: &drops });
+            }
+            h
+        };
+        armed.set(true);
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = h.pop();
+        }));
+        assert!(unwound.is_err());
+        armed.set(false);
+        h.drop_with(handle);
+        assert_eq!(drops.get(), 6);
+        counting.assert_empty();
+    }
+
+    #[test]
+    fn cap_flat_from_sorted_panicking_ord_zero_leaks() {
+        use crate::cap::{FlatMap, FlatSet};
+
+        struct PanicKey<'a> {
+            id: u32,
+            drops: &'a core::cell::Cell<u32>,
+        }
+        impl Drop for PanicKey<'_> {
+            fn drop(&mut self) {
+                self.drops.set(self.drops.get() + 1);
+            }
+        }
+        impl PartialEq for PanicKey<'_> {
+            fn eq(&self, other: &Self) -> bool {
+                self.id == other.id
+            }
+        }
+        impl Eq for PanicKey<'_> {}
+        impl PartialOrd for PanicKey<'_> {
+            fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+        impl Ord for PanicKey<'_> {
+            fn cmp(&self, _other: &Self) -> core::cmp::Ordering {
+                panic!("injected key cmp panic");
+            }
+        }
+
+        let counting = Counting::new(heap().alloc());
+        let erased = Erased::new(&counting);
+        let handle = erased.handle();
+        let drops = core::cell::Cell::new(0u32);
+
+        let map_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            with alloc = handle {
+                let mut entries = CompactVec::new();
+                entries.push((PanicKey { id: 1, drops: &drops }, CountDrop(&drops)));
+                entries.push((PanicKey { id: 2, drops: &drops }, CountDrop(&drops)));
+                if let Ok(map) = FlatMap::from_sorted(entries) {
+                    map.free();
+                }
+            }
+        }));
+        assert!(map_res.is_err());
+        assert_eq!(drops.get(), 4);
+        counting.assert_empty();
+
+        let set_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            with alloc = handle {
+                let mut values = CompactVec::new();
+                values.push(PanicKey { id: 1, drops: &drops });
+                values.push(PanicKey { id: 2, drops: &drops });
+                if let Ok(set) = FlatSet::from_sorted(values) {
+                    set.free();
+                }
+            }
+        }));
+        assert!(set_res.is_err());
+        assert_eq!(drops.get(), 6);
+        counting.assert_empty();
     }
 }

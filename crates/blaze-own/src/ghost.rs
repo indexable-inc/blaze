@@ -152,13 +152,11 @@ const _: () = {
     assert!(size_of::<GhostCell<'_, [u8; 32]>>() == 32);
 };
 
-// SAFETY (Iris/GhostCell Send invariant):
-// Owning a `GhostCell<'id, T>` by value confers exclusive ownership of its `T` (just like `T`
-// itself), and no `&GhostCell` alias can exist while moving `GhostCell` by value. Therefore
-// sending `GhostCell<'id, T>` across threads is sound whenever `T: Send`.
+// SAFETY: Moving the cell transfers exclusive ownership of its contents.
+// No borrow can survive the move, and `T: Send` permits the transfer.
 unsafe impl<T: ?Sized + Send> Send for GhostCell<'_, T> {}
 
-// SAFETY (Iris/GhostCell Sync invariant):
+// SAFETY: The token controls access to the contents across threads.
 // A shared `&GhostCell<'id, T>` can only be dereferenced by presenting a token of the unique
 // invariant brand `'id`:
 // - Shared access (`borrow` via `&GhostToken<'id>`, `&Perm<'id, T>`, or `SharedPerm<'id, T>`)

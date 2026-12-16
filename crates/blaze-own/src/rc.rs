@@ -65,7 +65,8 @@ impl<T: ?Sized + Unsize<U>, U: ?Sized, A: Allocator> CoerceUnsized<Weak<U, A>> f
 ///
 /// # Safety
 ///
-/// The block at `ptr` is live.
+/// The block at `ptr` must keep both initialized count cells available for
+/// shared access on this thread throughout `'a`, even after the value is gone.
 unsafe fn counts<'a, T: ?Sized>(ptr: NonNull<Inner<T>>) -> (&'a Cell<usize>, &'a Cell<usize>) {
     let raw = ptr.as_ptr();
     // SAFETY: the block is live (the caller's promise); its counts are cells, shared by the
@@ -272,7 +273,7 @@ impl<T: ?Sized, A: Allocator> Rc<T, A> {
 
     #[inline]
     fn weak(&self) -> &Cell<usize> {
-        // SAFETY: as `strong`.
+        // SAFETY: this strong owner keeps both count cells live for the borrow.
         unsafe { counts(self.ptr) }.1
     }
 
@@ -360,7 +361,9 @@ impl<T: ?Sized, A: AllocatorClone> Clone for Rc<T, A> {
     }
 }
 
-// SAFETY (`may_dangle`): the drop drops the `T` it owns and reads nothing else of it.
+// SAFETY: `PhantomData<Inner<T>>` records ownership of `T` for dropck. Under
+// `may_dangle`, only the last strong owner touches the value, solely to run
+// its drop glue. The implicit weak count keeps storage live through that call.
 unsafe impl<#[may_dangle] T: ?Sized, A: Allocator> Drop for Rc<T, A> {
     fn drop(&mut self) {
         let strong = self.strong().get() - 1;
@@ -385,7 +388,8 @@ impl<T: ?Sized, A: Allocator> Weak<T, A> {
 
     #[inline]
     fn weak(&self) -> &Cell<usize> {
-        // SAFETY: as `strong`.
+        // SAFETY: this weak reference keeps both cells live for the borrow,
+        // even after the last strong owner has dropped the value.
         unsafe { counts(self.ptr) }.1
     }
 

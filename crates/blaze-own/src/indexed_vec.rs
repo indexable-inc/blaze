@@ -277,7 +277,8 @@ impl<T, I: LenIdx> RawParts<T, I> {
 
     #[inline]
     pub(crate) fn as_mut_slice(&mut self) -> &mut [T] {
-        // SAFETY: as `as_slice`, with exclusive `&mut self` access.
+        // SAFETY: the pointer is aligned and non-null even when empty. The
+        // initialized prefix of `len()` elements is exclusively borrowed here.
         unsafe { slice::from_raw_parts_mut(self.as_mut_ptr(), self.len()) }
     }
 
@@ -768,11 +769,10 @@ impl<'id, T, I: LenIdx> Default for FrameVecIdx<'id, T, I> {
     }
 }
 
-// SAFETY (`may_dangle` on `T` only): `Drop` drops only the owned `T` elements (which
-// `RawParts::_owns: PhantomData<T>` reports to dropck) and reads nothing a `T` borrows. NOT on
-// `'id`: the elements sit in the arena borrowed for `'id`, and dropping them reads that memory,
-// so `'id` must be live at the drop (else a vector declared before its frame would drop its
-// elements out of freed blocks: `Arena`'s point 4).
+// SAFETY: `RawParts::_owns: PhantomData<T>` preserves drop checking for owned elements
+// that need drop glue. We only drop the initialized prefix, without inspecting any
+// borrowed data in `T`. Only `T` has `may_dangle` because the arena backing the
+// prefix must remain live through destruction via `'id` (see `Arena`'s point 4).
 unsafe impl<'id, #[may_dangle] T, I: LenIdx> Drop for FrameVecIdx<'id, T, I> {
     #[inline]
     fn drop(&mut self) {
@@ -1074,8 +1074,8 @@ impl<'id, T, I: LenIdx> UnmanagedVecIdx<'id, T, I> {
     /// `alloc` (even if an element's destructor unwinds).
     #[blaze::consumes]
     pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        // SAFETY: the same allocator binding as in try_grow_cold must still be live.
-        // Consuming self transfers sole ownership of the block to free_in.
+        // SAFETY: the single live allocator binding for `'id` supplies the block's
+        // owner. Consuming self transfers sole ownership of the block to free_in.
         unsafe { self.raw.free_in(alloc.alloc()) };
     }
 
@@ -1244,7 +1244,8 @@ impl<'id, T, I: LenIdx> FrameVecIdx<'id, T, I> {
             // SAFETY: `processed < original`: the slot holds a value not yet looked at, lent
             // alone (the guard holds only the length).
             let cur: *mut T = unsafe { base.add(walk.processed) };
-            // SAFETY: as above.
+            // SAFETY: `cur` points at the initialized, unprocessed slot. The guard
+            // borrows only the length, so the predicate has exclusive element access.
             if !keep(unsafe { &mut *cur }) {
                 walk.processed += 1;
                 walk.deleted += 1;

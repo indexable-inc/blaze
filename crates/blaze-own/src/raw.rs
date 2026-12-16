@@ -299,6 +299,8 @@ mod tests {
             self.heap.allocate(layout)
         }
 
+        /// # Safety
+        /// Relinquish a live block from this allocator with a layout that fits it.
         unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
             // SAFETY: the caller supplies a live block and its layout from this heap.
             unsafe { self.heap.deallocate(ptr, layout) };
@@ -328,6 +330,8 @@ mod tests {
         fn allocate(&self, _: Layout) -> Result<NonNull<[u8]>, AllocError> {
             Err(AllocError)
         }
+        /// # Safety
+        /// No valid block can be passed here because allocation always fails.
         unsafe fn deallocate(&self, _: NonNull<u8>, _: Layout) {}
     }
 
@@ -352,6 +356,8 @@ mod tests {
         fn allocate(&self, _: Layout) -> Result<NonNull<[u8]>, AllocError> {
             Err(AllocError)
         }
+        /// # Safety
+        /// No valid block can be passed here because allocation always fails.
         unsafe fn deallocate(&self, _: NonNull<u8>, _: Layout) {}
     }
 
@@ -396,7 +402,8 @@ mod tests {
     }
 }
 
-// SAFETY (`may_dangle`): the drop frees the block and reads no `T`.
+// SAFETY: `may_dangle` applies only to `T`. Drop frees the storage through the live
+// allocator without reading or dropping any element. The container owns element drops.
 unsafe impl<#[may_dangle] T, A: Allocator> Drop for RawBuf<T, A> {
     fn drop(&mut self) {
         if let Some(layout) = self.current() {

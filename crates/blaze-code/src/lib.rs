@@ -25,7 +25,8 @@ pub mod unwind;
 pub use record::{CodeId, InstanceKey, Read};
 
 /// Output for datum and unwind encoders. Unwind entries patch lengths and
-/// addresses in place. Pass a capability vector as `&mut (&mut bytes, alloc)`.
+/// addresses in place. Pass a capability vector as `&mut (&mut bytes, alloc)`,
+/// using the same allocator that owns its backing block for growth and teardown.
 pub trait ByteSink {
     fn bytes_mut(&mut self) -> &mut [u8];
     fn clear(&mut self);
