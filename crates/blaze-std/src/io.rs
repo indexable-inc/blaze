@@ -310,6 +310,16 @@ pub(crate) enum Ends {
     Watch,
 }
 
+impl Ends {
+    fn is_terminal(self, done: &Done) -> bool {
+        match self {
+            Self::Once => true,
+            Self::Stream => matches!(done, Done::Unlistened | Done::Failed(_)),
+            Self::Watch => matches!(done, Done::Unwatched | Done::Failed(_)),
+        }
+    }
+}
+
 /// Everything behind one [`Io`].
 struct World {
     driver: Backend,
@@ -1022,7 +1032,7 @@ impl Io {
         match (&self.reach, &other.reach) {
             (Reach::Shared { world: a, .. }, Reach::Shared { world: b, .. }) => core::ptr::eq(&**a, &**b),
             (Reach::Hosted, Reach::Hosted) => true,
-            _ => false,
+            (Reach::Shared { .. }, Reach::Hosted) | (Reach::Hosted, Reach::Shared { .. }) => false,
         }
     }
 
@@ -1750,12 +1760,12 @@ impl Io {
     /// another (a publish's temporary file).
     pub(crate) fn fresh(&self) -> u64 {
         let mut world = self.lock_urgent();
-        if let Some(slot) = self.peer_temp
-            && let Some(entry) = world.peer_temps.get_mut(slot)
-        {
-            let fresh = entry.0;
-            entry.0 += 1;
-            return fresh;
+        if let Some(slot) = self.peer_temp {
+            if let Some(entry) = world.peer_temps.get_mut(slot) {
+                let fresh = entry.0;
+                entry.0 += 1;
+                return fresh;
+            }
         }
         let fresh = world.next;
         world.next += 1;
@@ -2096,9 +2106,23 @@ impl Io {
         }
     }
 
-    /// The tag's waiter is gone: its completions are dropped as they arrive.
+    /// Drop buffered completions and discard future ones until the tag ends.
     pub(crate) fn forget(&self, tag: Tag, ends: Ends) {
-        self.lock_urgent().abandoned.push((tag, ends));
+        let mut world = self.lock_urgent();
+        let World { got, abandoned, .. } = &mut *world;
+        let mut finished = false;
+        got.retain(|completion| {
+            if completion.tag != tag {
+                return true;
+            }
+            finished |= ends.is_terminal(&completion.done);
+            false
+        });
+        if finished {
+            abandoned.retain(|(id, _)| *id != tag);
+        } else if !abandoned.iter().any(|(id, _)| *id == tag) {
+            abandoned.push((tag, ends));
+        }
     }
 
     /// The next completion of `tag`, if one was polled: taken for its waiter.
@@ -2192,12 +2216,7 @@ fn keep(got: &mut Vec<Completion>, abandoned: &mut Vec<(Tag, Ends)>, completion:
         got.push(completion);
         return;
     };
-    let last = match abandoned[at].1 {
-        Ends::Once => true,
-        Ends::Stream => matches!(completion.done, Done::Unlistened | Done::Failed(_)),
-        Ends::Watch => matches!(completion.done, Done::Unwatched | Done::Failed(_)),
-    };
-    if last {
+    if abandoned[at].1.is_terminal(&completion.done) {
         abandoned.swap_remove(at);
     }
 }
@@ -2357,5 +2376,87 @@ impl fmt::Debug for Io {
             None => "native",
         };
         write!(f, "Io({kind}, at {:?})", world.driver.now())
+    }
+}
+
+#[cfg(test)]
+mod forget_tests {
+    use super::{Completion, Done, Ends, Io, Tag, Vec, World, keep};
+    use blaze_core::{Conn, IoError};
+
+    #[test]
+    fn forget_drains_only_the_buffered_once_tag() {
+        let io = Io::sim(1);
+        let tag = Tag(1);
+        {
+            let mut world = io.lock_urgent();
+            world.got.push(Completion { tag, done: Done::Fired });
+            world.got.push(Completion { tag: Tag(2), done: Done::Written });
+        }
+        io.forget(tag, Ends::Once);
+        let world = io.lock_urgent();
+        assert!(world.abandoned.is_empty());
+        assert!(matches!(world.got.as_slice(), [Completion { tag: Tag(2), done: Done::Written }]));
+    }
+
+    #[test]
+    fn forget_tracks_a_pending_once_tag_until_delivery() {
+        let io = Io::sim(2);
+        let tag = Tag(1);
+        io.forget(tag, Ends::Once);
+        io.forget(tag, Ends::Once);
+        let mut world = io.lock_urgent();
+        let World { got, abandoned, .. } = &mut *world;
+        assert_eq!(abandoned.as_slice(), &[(tag, Ends::Once)]);
+        keep(got, abandoned, Completion { tag, done: Done::Fired });
+        assert!(got.is_empty());
+        assert!(abandoned.is_empty());
+    }
+
+    #[test]
+    fn forget_drains_buffered_events_and_tracks_only_open_streams_and_watches() {
+        for (ends, event, terminal) in [
+            (Ends::Stream, Done::Accepted { conn: Conn(1) }, Done::Unlistened),
+            (Ends::Watch, Done::Changed { files: Vec::new(), lost: false }, Done::Unwatched),
+        ] {
+            let io = Io::sim(3);
+            let tag = Tag(1);
+            io.lock_urgent().got.push(Completion { tag, done: event });
+            io.forget(tag, ends);
+            let mut world = io.lock_urgent();
+            let World { got, abandoned, .. } = &mut *world;
+            assert!(got.is_empty());
+            assert_eq!(abandoned.as_slice(), &[(tag, ends)]);
+            keep(got, abandoned, Completion { tag, done: terminal });
+            assert!(got.is_empty());
+            assert!(abandoned.is_empty());
+        }
+    }
+
+    #[test]
+    fn forget_drains_ended_and_failed_streams_and_watches() {
+        let accepted = || Done::Accepted { conn: Conn(1) };
+        let changed = || Done::Changed { files: Vec::new(), lost: false };
+        for (ends, event, terminal) in [
+            (Ends::Stream, accepted(), Done::Unlistened),
+            (Ends::Watch, changed(), Done::Unwatched),
+            (Ends::Stream, accepted(), Done::Failed(IoError("listen failed".into()))),
+            (Ends::Watch, changed(), Done::Failed(IoError("watch failed".into()))),
+        ] {
+            let io = Io::sim(4);
+            let tag = Tag(1);
+            {
+                let mut world = io.lock_urgent();
+                if matches!(&terminal, Done::Failed(_)) {
+                    world.abandoned.push((tag, ends));
+                }
+                world.got.push(Completion { tag, done: event });
+                world.got.push(Completion { tag, done: terminal });
+            }
+            io.forget(tag, ends);
+            let world = io.lock_urgent();
+            assert!(world.got.is_empty());
+            assert!(world.abandoned.is_empty());
+        }
     }
 }

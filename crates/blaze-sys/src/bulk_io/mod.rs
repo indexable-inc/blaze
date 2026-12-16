@@ -205,6 +205,7 @@ pub struct BatchReadReq<'a> {
     pub path: &'a [u8],
     pub slot_index: usize,
     pub max_bytes: usize,
+    /// Minimum required bytes, capped at `max_bytes`. Only a probe determines truncation.
     pub expected_len: Option<usize>,
 }
 
@@ -212,6 +213,166 @@ pub struct BatchReadReq<'a> {
 pub struct BatchReadOutcome {
     pub bytes_read: usize,
     pub truncated: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ReadAction {
+    /// Read a nonempty window into the slot at the same offset.
+    Read { offset: usize, len: usize },
+    /// Read one byte from the same open file into a separate scratch buffer.
+    ProbeCap { offset: u64 },
+    Complete(BatchReadOutcome),
+    Error(BulkError),
+}
+
+#[derive(Clone, Copy)]
+enum ReadState {
+    Reading,
+    ProbingCap,
+    Done(BatchReadOutcome),
+    Failed(BulkError),
+}
+
+/// Progress of one bounded read. A partial read may be the final bytes of the
+/// file, so charge a short-read retry only when more bytes actually arrive.
+pub struct ReadProgress {
+    state: ReadState,
+    max_bytes: usize,
+    minimum: usize,
+    exhausted_expected: usize,
+    max_step: usize,
+    after_short_read: bool,
+    transferred: usize,
+    retries: usize,
+}
+
+impl ReadProgress {
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub fn new(max_bytes: usize, expected_len: Option<usize>, max_step: usize) -> Self {
+        let minimum = expected_len.unwrap_or(0).min(max_bytes);
+        Self {
+            state: if max_bytes == 0 { ReadState::ProbingCap } else { ReadState::Reading },
+            max_bytes,
+            minimum,
+            exhausted_expected: match expected_len {
+                Some(_) => minimum,
+                None => max_bytes,
+            },
+            max_step: if max_step == 0 { 1 } else { max_step },
+            after_short_read: false,
+            transferred: 0,
+            retries: 0,
+        }
+    }
+
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    fn step_len(&self) -> usize {
+        self.max_bytes.saturating_sub(self.transferred).min(self.max_step)
+    }
+
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub fn next_action(&self) -> ReadAction {
+        match self.state {
+            ReadState::Reading => ReadAction::Read {
+                offset: self.transferred,
+                len: self.step_len(),
+            },
+            ReadState::ProbingCap => ReadAction::ProbeCap { offset: self.transferred as u64 },
+            ReadState::Done(outcome) => ReadAction::Complete(outcome),
+            ReadState::Failed(err) => ReadAction::Error(err),
+        }
+    }
+
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub fn on_read(&mut self, result: Result<usize, Errno>, stats: &mut BulkStats) {
+        match self.state {
+            ReadState::Reading => {}
+            ReadState::ProbingCap | ReadState::Done(_) | ReadState::Failed(_) => return,
+        }
+        match result {
+            Ok(0) => {
+                if self.transferred < self.minimum {
+                    self.fail_short(self.minimum);
+                } else {
+                    self.complete(false, stats);
+                }
+            }
+            Ok(n) => {
+                if self.after_short_read && !self.try_retry(stats) {
+                    self.fail_short(self.exhausted_expected);
+                    return;
+                }
+                let step_len = self.step_len();
+                let advanced = n.min(step_len);
+                self.transferred = self.transferred.saturating_add(advanced);
+                if self.transferred >= self.max_bytes {
+                    self.after_short_read = false;
+                    self.state = ReadState::ProbingCap;
+                } else {
+                    self.after_short_read = advanced < step_len;
+                }
+            }
+            Err(Errno::Intr | Errno::Again) => {
+                if !self.try_retry(stats) {
+                    self.fail_short(self.exhausted_expected);
+                }
+            }
+            Err(errno) => {
+                self.state = ReadState::Failed(BulkError::Os { op: BulkOp::ReadFixed, errno });
+            }
+        }
+    }
+
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub fn on_probe(&mut self, result: Result<usize, Errno>, stats: &mut BulkStats) {
+        match self.state {
+            ReadState::ProbingCap => {}
+            ReadState::Reading | ReadState::Done(_) | ReadState::Failed(_) => return,
+        }
+        match result {
+            Ok(n) => self.complete(n != 0, stats),
+            Err(errno) => {
+                if matches!(errno, Errno::Intr | Errno::Again) && self.try_retry(stats) {
+                    return;
+                }
+                self.state = ReadState::Failed(BulkError::Os { op: BulkOp::ReadFixed, errno });
+            }
+        }
+    }
+
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    fn try_retry(&mut self, stats: &mut BulkStats) -> bool {
+        if self.retries >= MAX_SHORT_IO_RETRIES {
+            return false;
+        }
+        self.retries = self.retries.saturating_add(1);
+        stats.short_io_retries = stats.short_io_retries.saturating_add(1);
+        true
+    }
+
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    fn fail_short(&mut self, expected: usize) {
+        self.state = ReadState::Failed(BulkError::ShortIoExhausted {
+            op: BulkOp::ReadFixed,
+            offset: 0,
+            transferred: self.transferred,
+            expected,
+        });
+    }
+
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    fn complete(&mut self, truncated: bool, stats: &mut BulkStats) {
+        stats.fixed_reads = stats.fixed_reads.saturating_add(1);
+        self.state = ReadState::Done(BatchReadOutcome { bytes_read: self.transferred, truncated });
+    }
 }
 
 #[derive(Clone, Copy, Debug)]

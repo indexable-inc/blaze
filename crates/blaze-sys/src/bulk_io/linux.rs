@@ -22,8 +22,8 @@ use super::host::{Stats, read_chunks};
 use super::{
     BatchReadOutcome, BatchReadReq, BulkError, BulkIo, BulkOp, BulkReader, BulkStats, BulkWriter,
     DisjointWrite, FixedSlabPool, FixedSliceWrite, MAX_RING_BATCH, MAX_SHORT_IO_RETRIES,
-    SealedRoMap, SliceWriter, UNIX_PATH_BYTES, unix_path, validate_disjoint_fixed_writes,
-    validate_disjoint_writes,
+    ReadAction, ReadProgress, SealedRoMap, SliceWriter, UNIX_PATH_BYTES, unix_path,
+    validate_disjoint_fixed_writes, validate_disjoint_writes,
 };
 
 const OFF_SQ_RING: u64 = 0;
@@ -529,109 +529,6 @@ impl LinuxBulkReader<'static> {
     }
 }
 
-/// Finishes a short or `EINTR`/`EAGAIN` read directly against the already-open registered direct
-/// file slot in `ring`, guaranteeing we never reopen by path or splice bytes across two inodes.
-#[blaze::noalloc(trusted = "io_uring short-read retry uses only stack arrays and pre-registered slabs")]
-fn finish_short_read_direct(
-    ring: &mut LinuxBulkRing,
-    direct_slot: u32,
-    slot_index: usize,
-    slot_ptr: *mut u8,
-    start_offset: usize,
-    max_bytes: usize,
-    expected_len: Option<usize>,
-    stats: &mut BulkStats,
-) -> Result<usize, BulkError> {
-    let minimum = expected_len.unwrap_or(0).min(max_bytes);
-    let mut transferred = start_offset;
-    let mut retries = 0usize;
-    while transferred < max_bytes {
-        let remaining = max_bytes.saturating_sub(transferred);
-        let step = remaining.min(MAX_RW_BYTES);
-        // SAFETY: `transferred + step <= max_bytes <= pool.slot_bytes()` was validated upfront.
-        let addr = unsafe { slot_ptr.add(transferred) };
-        let sqe = [Sqe::read_fixed(
-            direct_slot,
-            slot_index as u16,
-            addr,
-            step as u32,
-            transferred as u64,
-        )];
-        let mut res = [0i32; 1];
-        // SAFETY: `pool` remains registered and exclusively borrowed across `run`.
-        unsafe { ring.run(&sqe, &mut res, stats) }?;
-        match completion(res[0]) {
-            Ok(0) => {
-                if transferred < minimum {
-                    return Err(BulkError::ShortIoExhausted {
-                        op: BulkOp::ReadFixed,
-                        offset: 0,
-                        transferred,
-                        expected: minimum,
-                    });
-                }
-                break;
-            }
-            Ok(n) => {
-                transferred = transferred.saturating_add(n);
-                if expected_len.is_none() && n < step {
-                    break;
-                }
-                if expected_len.is_some() && transferred >= minimum {
-                    break;
-                }
-                if transferred >= max_bytes {
-                    break;
-                }
-            }
-            Err(errno) if retryable(errno) => {}
-            Err(errno) => return Err(os(BulkOp::ReadFixed, errno)),
-        }
-        if retries >= MAX_SHORT_IO_RETRIES {
-            return Err(BulkError::ShortIoExhausted {
-                op: BulkOp::ReadFixed,
-                offset: 0,
-                transferred,
-                expected: minimum.max(max_bytes),
-            });
-        }
-        retries = retries.saturating_add(1);
-        stats.short_io_retries = stats.short_io_retries.saturating_add(1);
-    }
-    Ok(transferred)
-}
-
-/// Probes whether the open registered direct file has at least one byte at `offset` (without
-/// reopening or `fstatat`-ing by path).
-#[blaze::noalloc(trusted = "io_uring 1-byte probe uses only a stack byte and pre-registered direct slot")]
-fn probe_truncated_direct(
-    ring: &mut LinuxBulkRing,
-    direct_slot: u32,
-    offset: u64,
-    stats: &mut BulkStats,
-) -> Result<bool, BulkError> {
-    let mut probe = [0u8; 1];
-    let mut retries = 0usize;
-    loop {
-        let sqe = [Sqe::read_probe_1b(direct_slot, probe.as_mut_ptr(), offset)];
-        let mut res = [0i32; 1];
-        // SAFETY: `probe` stays live on the stack until `ring.run` reaps the CQE.
-        unsafe { ring.run(&sqe, &mut res, stats) }?;
-        match completion(res[0]) {
-            Ok(0) => return Ok(false),
-            Ok(_) => return Ok(true),
-            Err(errno) if retryable(errno) => {
-                if retries >= MAX_SHORT_IO_RETRIES {
-                    return Err(os(BulkOp::ReadFixed, errno));
-                }
-                retries = retries.saturating_add(1);
-                stats.short_io_retries = stats.short_io_retries.saturating_add(1);
-            }
-            Err(errno) => return Err(os(BulkOp::ReadFixed, errno)),
-        }
-    }
-}
-
 impl LinuxBulkReader<'_> {
     #[blaze::noalloc(trusted = "io_uring read batch uses only stack arrays and pre-registered slabs")]
     fn read_chunk(
@@ -648,7 +545,6 @@ impl LinuxBulkReader<'_> {
         let mut results = [0i32; MAX_RING_BATCH];
         // Maps active linked-chain index `k` -> index within `requests`.
         let mut chain_req = [0usize; READ_BATCH];
-        let mut chain_read_len = [0usize; READ_BATCH];
         let mut chain_path_off = [0usize; READ_BATCH];
         let mut chain_slot_ptr = [core::ptr::null_mut::<u8>(); READ_BATCH];
         let mut chains = 0usize;
@@ -717,9 +613,6 @@ impl LinuxBulkReader<'_> {
             if let Some(entry) = chain_req.get_mut(chains) {
                 *entry = local_idx;
             }
-            if let Some(entry) = chain_read_len.get_mut(chains) {
-                *entry = read_len;
-            }
             if let Some(entry) = chain_path_off.get_mut(chains) {
                 *entry = path_off;
             }
@@ -779,59 +672,46 @@ impl LinuxBulkReader<'_> {
             let outcome = match open_res {
                 Err(errno) => Err(os(BulkOp::Open, errno)),
                 Ok(_) => {
-                    let bytes_read: Result<usize, BulkError> = match read_res {
-                        Err(errno) if retryable(errno) => {
-                            stats.short_io_retries = stats.short_io_retries.saturating_add(1);
-                            finish_short_read_direct(
-                                ring,
-                                direct_slot,
-                                req.slot_index,
-                                chain_slot_ptr[chain_idx],
-                                0,
-                                req.max_bytes,
-                                req.expected_len,
-                                stats,
-                            )
-                        }
-                        Err(errno) => Err(os(BulkOp::ReadFixed, errno)),
-                        Ok(n) => {
-                            let min_want = req.expected_len.unwrap_or(0).min(req.max_bytes);
-                            let need_more = (req.expected_len.is_some() && n < min_want)
-                                || (n == chain_read_len[chain_idx] && n < req.max_bytes);
-                            if need_more {
-                                stats.short_io_retries = stats.short_io_retries.saturating_add(1);
-                                finish_short_read_direct(
-                                    ring,
+                    let mut progress =
+                        ReadProgress::new(req.max_bytes, req.expected_len, MAX_RW_BYTES);
+                    // A zero-length linked read says nothing about EOF. Probe the open slot.
+                    if req.max_bytes > 0 {
+                        progress.on_read(read_res, stats);
+                    }
+                    loop {
+                        match progress.next_action() {
+                            ReadAction::Read { offset, len } => {
+                                let sqe = [Sqe::read_fixed(
                                     direct_slot,
-                                    req.slot_index,
-                                    chain_slot_ptr[chain_idx],
-                                    n,
-                                    req.max_bytes,
-                                    req.expected_len,
-                                    stats,
-                                )
-                            } else {
-                                Ok(n)
-                            }
-                        }
-                    };
-                    match bytes_read {
-                        Err(err) => Err(err),
-                        Ok(n) => {
-                            let truncated = if n < req.max_bytes {
-                                Ok(false)
-                            } else if let Some(exp) = req.expected_len {
-                                Ok(exp > n)
-                            } else {
-                                probe_truncated_direct(ring, direct_slot, n as u64, stats)
-                            };
-                            match truncated {
-                                Ok(trunc) => {
-                                    stats.fixed_reads = stats.fixed_reads.saturating_add(1);
-                                    Ok(BatchReadOutcome { bytes_read: n, truncated: trunc })
+                                    req.slot_index as u16,
+                                    chain_slot_ptr[chain_idx].wrapping_add(offset),
+                                    len as u32,
+                                    offset as u64,
+                                )];
+                                let mut res = [0i32; 1];
+                                // SAFETY: The registered slot stays exclusively borrowed through
+                                // run, and progress bounds offset + len by the validated max_bytes.
+                                if let Err(err) = unsafe { ring.run(&sqe, &mut res, stats) } {
+                                    break Err(err);
                                 }
-                                Err(err) => Err(err),
+                                progress.on_read(completion(res[0]), stats);
                             }
+                            ReadAction::ProbeCap { offset } => {
+                                let mut probe = [0u8; 1];
+                                let sqe = [Sqe::read_probe_1b(
+                                    direct_slot,
+                                    probe.as_mut_ptr(),
+                                    offset,
+                                )];
+                                let mut res = [0i32; 1];
+                                // SAFETY: The stack byte stays live until run reaps the CQE.
+                                if let Err(err) = unsafe { ring.run(&sqe, &mut res, stats) } {
+                                    break Err(err);
+                                }
+                                progress.on_probe(completion(res[0]), stats);
+                            }
+                            ReadAction::Complete(outcome) => break Ok(outcome),
+                            ReadAction::Error(err) => break Err(err),
                         }
                     }
                 }
@@ -1213,10 +1093,10 @@ impl SliceWriter for LinuxSliceWriter<'_> {
                 copied = copied.wrapping_add(take);
             }
         }
-        if staged_count > 0
-            && let Some(batch) = staged.get(..staged_count)
-        {
-            self.submit_fixed_chunk(pool, batch)?;
+        if staged_count > 0 {
+            if let Some(batch) = staged.get(..staged_count) {
+                self.submit_fixed_chunk(pool, batch)?;
+            }
         }
         Ok(total)
     }
