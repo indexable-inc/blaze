@@ -44,28 +44,60 @@ pub struct LinkedBinary<'a> {
     pub function_count: usize,
 }
 
+const COL_CHECKPOINT_STRIDE: usize = 256;
+
 /// Built once per interned file, shared by all bodies that use it.
 pub(crate) struct IndexedSource<'a> {
     text: &'a str,
     starts: Buffer<'a, usize>,
+    // Absolute byte offset and number of preceding characters on this line.
+    col_checkpoints: Buffer<'a, (u32, u32)>,
 }
 
 impl<'a> IndexedSource<'a> {
     pub(crate) fn new(text: &'a str, alloc: Alloc<'a>) -> Self {
         let mut starts = Buffer::new_in(alloc);
-        starts.push(0);
-        for (i, byte) in text.bytes().enumerate() {
-            if byte == b'\n' {
-                starts.push(i + 1);
+        let mut col_checkpoints = Buffer::new_in(alloc);
+        let mut start = 0usize;
+        for line in text.split('\n') {
+            starts.push(start);
+            let mut from = 0usize;
+            let mut chars = 0usize;
+            while line.len() - from > COL_CHECKPOINT_STRIDE {
+                // Round down so the gap never exceeds the stride, even across UTF-8.
+                let mut next = from + COL_CHECKPOINT_STRIDE;
+                while !line.is_char_boundary(next) {
+                    next -= 1;
+                }
+                // Source sites address only the first u32::MAX bytes.
+                let Ok(byte) = u32::try_from(start + next) else { break };
+                chars += line[from..next].chars().count();
+                // chars <= next <= byte.
+                col_checkpoints.push((byte, chars as u32));
+                from = next;
             }
+            start += line.len() + 1;
         }
-        Self { text, starts }
+        Self { text, starts, col_checkpoints }
     }
 
     pub(crate) fn position(&self, at: usize) -> Option<(u32, u32)> {
-        let line = self.starts.partition_point(|&start| start <= at);
-        let prefix = self.text.get(self.starts[line - 1]..at)?;
-        Some((u32::try_from(line).ok()?, u32::try_from(prefix.chars().count() + 1).ok()?))
+        let offset = u32::try_from(at).ok()?;
+        let line = self.starts.partition_point(|start: &usize| *start <= at);
+        let mut from = self.starts[line - 1];
+        let mut chars = 0usize;
+        if !self.col_checkpoints.is_empty() {
+            let end = self.col_checkpoints.partition_point(|cp: &(u32, u32)| cp.0 <= offset);
+            if end > 0 {
+                let (byte, count) = self.col_checkpoints[end - 1];
+                if byte as usize >= from {
+                    from = byte as usize;
+                    chars = count as usize;
+                }
+            }
+        }
+        let suffix = self.text.get(from..at)?;
+        Some((u32::try_from(line).ok()?, u32::try_from(chars + suffix.chars().count() + 1).ok()?))
     }
 }
 
@@ -104,6 +136,41 @@ fn indexed_positions_match_counted_at_every_byte() {
             assert_eq!(source.position(at), expected);
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn indexed_positions_round_checkpoints_to_utf8_boundaries() {
+    let arena = HeapArena::new();
+    let mut bytes = [b'x'; 600];
+    bytes[255..259].copy_from_slice("🦀".as_bytes());
+    bytes[520] = b'\n';
+    let text = core::str::from_utf8(&bytes).unwrap();
+    let source = IndexedSource::new(text, arena.alloc());
+    assert_eq!(source.col_checkpoints.as_slice(), &[(255, 255), (511, 508)]);
+    assert_eq!(source.position(255), Some((1, 256)));
+    for at in 256..259 {
+        assert_eq!(source.position(at), None);
+    }
+    assert_eq!(source.position(259), Some((1, 257)));
+    assert_eq!(source.position(511), Some((1, 509)));
+    assert_eq!(source.position(521), Some((2, 1)));
+}
+
+#[cfg(test)]
+#[test]
+fn indexed_positions_bound_long_line_scans() {
+    let arena = HeapArena::new();
+    let bytes = [b'x'; 1300];
+    let text = core::str::from_utf8(&bytes).unwrap();
+    let short = IndexedSource::new(&text[..COL_CHECKPOINT_STRIDE], arena.alloc());
+    assert!(short.col_checkpoints.is_empty());
+    let source = IndexedSource::new(text, arena.alloc());
+    assert_eq!(source.col_checkpoints.len(), 5);
+    for at in 0..=text.len() {
+        assert_eq!(source.position(at), Some((1, at as u32 + 1)));
+    }
+    assert_eq!(source.position(text.len() + 1), None);
 }
 
 /// AIR omits imports. The insertion point counts exactly the foreign places before this one.

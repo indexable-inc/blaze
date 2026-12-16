@@ -153,6 +153,7 @@ pub(crate) struct BodyHost<'s, 'a> {
     module: ItemKey,
     location: Option<(Loc, bool)>,
     shown: core::cell::OnceCell<Option<Text<'a>>>,
+    module_path: core::cell::OnceCell<Option<Text<'a>>>,
     alloc: Alloc<'a>,
     // ByName keeps a position placeholder on refusal. The caller must reject that body.
     missing_place: &'s Cell<Option<PlaceOf>>,
@@ -177,6 +178,7 @@ impl<'s, 'a> BodyHost<'s, 'a> {
             module,
             location,
             shown: core::cell::OnceCell::new(),
+            module_path: core::cell::OnceCell::new(),
             alloc,
             missing_place,
         }
@@ -185,6 +187,66 @@ impl<'s, 'a> BodyHost<'s, 'a> {
     fn file(&self) -> Option<&'a SourceFile<'a>> {
         let (loc, _) = self.location?;
         self.names.files.get(loc.file as usize).copied()
+    }
+
+    fn synthetic_block(&self, key: ItemKey, name: &str) -> Option<bool> {
+        if !blaze_scope::blocks::is_block_module(name) {
+            return Some(false);
+        }
+        let Some(module) = self.names.made.get(&key) else { return Some(false) };
+        let (At::Expansion(call), Some(index)) = (module.at, module.item) else {
+            return Some(false);
+        };
+        let (text, outline) = self.names.outline_at(module.at)?;
+        let item = outline.item(index);
+        if self.names.tables.calls.contains_key(&call) {
+            // A statement expansion tags its wrappers with the writing call's key.
+            let Some((_, suffix)) = name.rsplit_once('_') else { return Some(false) };
+            let Ok(ordinal) = suffix.parse::<u32>() else { return Some(false) };
+            let expected = blaze_scope::expanded_blocks::expansion_block_name(call, ordinal, self.alloc);
+            if name != expected.as_str() {
+                return Some(false);
+            }
+        } else if item.parent.is_none() {
+            // A body fragment has only synthetic modules at its top level.
+            return Some(true);
+        }
+        // make_modules gives a block its parent's path_dir. A copied inline
+        // module adds its own directory unless an explicit path overrides it.
+        let parent = module.info.parent?;
+        let path_dir = match self.names.made.get(&parent) {
+            Some(made) => made.path_dir,
+            None => self.names.tree.modules[*self.names.tree.by_key.get(&parent)?].path_dir.as_str(),
+        };
+        if module.dir != path_dir {
+            return Some(false);
+        }
+        let attrs = blaze_scope::task::item_attrs(&self.names.cfg, outline, item, text, self.alloc);
+        Some(attrs.path.is_none() && attrs.path_call.is_none())
+    }
+
+    fn written_module_path(&self) -> Option<&str> {
+        let path = self.names.path_of(self.module)?;
+        if !path.contains(blaze_scope::blocks::BLOCK_MODULE) {
+            return Some(path);
+        }
+        let shown = self.module_path.get_or_init(|| {
+            let chain = self.names.chains.get(&self.module)?;
+            let mut parts = path.split("::");
+            let mut out = Text::from_str_in(parts.next()?, self.alloc);
+            for &key in chain.iter().rev().skip(1) {
+                let name = parts.next()?;
+                if !self.synthetic_block(key, name)? {
+                    out.push_str("::");
+                    out.push_str(name);
+                }
+            }
+            if parts.next().is_some() {
+                return None;
+            }
+            Some(out)
+        });
+        Some(shown.as_ref().map(Text::as_str).unwrap_or(path))
     }
 
     fn resolve_place(&self, what: PlaceOf, call: Option<u32>) -> Result<Place<'_>, HostError> {
@@ -199,7 +261,7 @@ impl<'s, 'a> BodyHost<'s, 'a> {
                 });
                 shown.as_ref().map(|s| Place::Text(s.as_str()))
             }
-            PlaceOf::ModulePath => self.names.path_of(self.module).map(Place::Text),
+            PlaceOf::ModulePath => self.written_module_path().map(Place::Text),
             PlaceOf::Line | PlaceOf::Column => self.location.and_then(|(loc, fixed)| {
                 let at = if fixed { loc.offset } else { loc.offset.checked_add(call?)? };
                 what.counted(self.file()?.text, at as usize).map(Place::Number)
@@ -430,10 +492,21 @@ fn format_scope_error(
         ScopeError::RecursionLimit { .. } => writeln!(out, ": macro recursion limit exceeded"),
         ScopeError::Refused { call, name, why } => {
             use blaze_scope::resolve::{ExpandNote, NamesNote};
-            let failure = c.notes.iter().find_map(|note| match note {
-                NamesNote::Expand { call: key, note: ExpandNote::Failed { failed, .. }, .. }
-                    if key == call => Some(failed),
-                _ => None,
+            let failure = c.notes.iter().find_map(|note: &NamesNote<'_>| match note {
+                NamesNote::Expand { call: key, note, .. } => match note {
+                    ExpandNote::Failed { failed, .. } => (key == call).then_some(failed),
+                    ExpandNote::UnknownCall | ExpandNote::ItemAttrs { .. }
+                    | ExpandNote::AttrNotFound { .. } | ExpandNote::NoDefinition { .. }
+                    | ExpandNote::Lex { .. } | ExpandNote::BuiltinUnknown { .. }
+                    | ExpandNote::BuiltinOtherCalled { .. } | ExpandNote::Eager { .. }
+                    | ExpandNote::Expand { .. } | ExpandNote::Diagnostic { .. }
+                    | ExpandNote::NotItems { .. } | ExpandNote::ForeignDollarCrate { .. }
+                    | ExpandNote::RootsLost { .. } | ExpandNote::NestedInput { .. }
+                    | ExpandNote::ProcModule { .. } => None,
+                },
+                NamesNote::Lower(..) | NamesNote::Root(..)
+                | NamesNote::PreludeImportOutsideRoot { .. } | NamesNote::DeclsRecord { .. }
+                | NamesNote::Made { .. } | NamesNote::ExternDropped { .. } => None,
             });
             match failure {
                 Some(failed) => writeln!(out, ": macro `{name}` refused ({failed})"),

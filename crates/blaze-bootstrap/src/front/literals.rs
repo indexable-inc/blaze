@@ -5,17 +5,35 @@ use blaze_own::{Bump, String, Vec};
 use blaze_zir::body::{Expr, ExprId, FmtPiece as Piece, ZirBodyView};
 use parser::unescape::{self, EscapeError, MixedUnit};
 
-/// ZIR cuts pieces in source coordinates but recognizes braces in the decoded value.
-/// Collapse doubled braces after unescaping, and only in literal template pieces.
-fn text<'a>(src: &str, raw: bool, braces: bool, bump: Bump<'a>) -> Option<&'a str> {
+#[derive(Clone, Copy)]
+enum BraceMode {
+    None,
+    Decoded,
+    SourceOnly,
+}
+
+/// ZIR parses f-string braces in source text and format_args! braces after unescaping.
+fn template_mode(prefix: &str) -> (bool, BraceMode) {
+    let prefix = prefix.trim_end_matches('#');
+    let raw = prefix.ends_with('r');
+    let fstring = prefix.strip_suffix('r').unwrap_or(prefix).ends_with('f');
+    (raw, if fstring { BraceMode::SourceOnly } else { BraceMode::Decoded })
+}
+
+fn text<'a>(src: &str, raw: bool, braces: BraceMode, bump: Bump<'a>) -> Option<&'a str> {
     let mut out = String::with_capacity_in(src.len(), bump);
     let mut valid = true;
     let mut pending: Option<char> = None;
-    let emit = |_: core::ops::Range<usize>, unit: Result<char, EscapeError>| match unit {
+    let emit = |span: core::ops::Range<usize>, unit: Result<char, EscapeError>| match unit {
         Ok(c) => {
+            let pair = match braces {
+                BraceMode::None => false,
+                BraceMode::Decoded => true,
+                BraceMode::SourceOnly => span.len() == 1,
+            };
             if let Some(first) = pending.take() {
-                valid &= first == c;
-            } else if braces && matches!(c, '{' | '}') {
+                valid &= pair && first == c;
+            } else if pair && matches!(c, '{' | '}') {
                 pending = Some(c);
                 return;
             }
@@ -51,7 +69,7 @@ pub(super) fn bytes<'a>(token: &str, bump: Bump<'a>) -> Option<&'a [u8]> {
     };
     let src = quoted.strip_prefix('"')?.strip_suffix('"')?;
     if !byte && !c_string {
-        return Some(text(src, raw, false, bump)?.as_bytes());
+        return Some(text(src, raw, BraceMode::None, bump)?.as_bytes());
     }
     let mut out: Vec<u8, Bump<'a>> = Vec::with_capacity_in(src.len(), bump);
     let mut valid = true;
@@ -97,20 +115,20 @@ pub(super) fn template<'a>(
     let range = view.expr_range(expr).ok()?;
     let start = fmt.template.raw().start.checked_sub(range.raw().start)?;
     let prefix = view.text_at(range).ok()?.get(..start as usize)?.strip_suffix('"')?;
-    let raw = prefix.trim_end_matches('#').ends_with('r');
+    let (raw, braces) = template_mode(prefix);
     let rows = view.rows(fmt.pieces).ok()?;
     let mut pieces: Vec<FmtPiece<'a>, Bump<'a>> =
         Vec::with_capacity_in(rows.len() + usize::from(fmt.newline), bump);
     for &node in rows {
         match view.fmt_piece(node).ok()? {
             Piece::Text(r) => {
-                let value = text(view.text_at(r).ok()?, raw, true, bump)?;
+                let value = text(view.text_at(r).ok()?, raw, braces, bump)?;
                 if !value.is_empty() {
                     pieces.push(FmtPiece::Text(value));
                 }
             }
             Piece::Arg { spec, .. } => {
-                let spec = text(view.text_at(spec).ok()?, raw, false, bump)?;
+                let spec = text(view.text_at(spec).ok()?, raw, BraceMode::None, bump)?;
                 pieces.push(FmtPiece::Arg { spec });
             }
         }
@@ -119,4 +137,32 @@ pub(super) fn template<'a>(
         pieces.push(FmtPiece::Text("\n"));
     }
     Some(pieces.into_bump_slice())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{template_mode, text};
+
+    #[test]
+    fn f_string_pairs_only_source_braces() {
+        let arena = blaze_own::HeapArena::new();
+        let (raw, mode) = template_mode("f");
+        let piece = |src: &str| text(src, raw, mode, arena.bump());
+        assert_eq!(piece(r"\u{7b}\u{7b}"), Some("{{"));
+        assert_eq!(piece(r"\u{7b}"), Some("{"));
+        assert_eq!(piece("{{"), Some("{"));
+        assert_eq!(piece(r"{\u{7b}"), None);
+        assert_eq!(piece("{}"), None);
+    }
+
+    #[test]
+    fn format_args_pairs_decoded_braces() {
+        let arena = blaze_own::HeapArena::new();
+        let (raw, mode) = template_mode("format_args!(");
+        let piece = |src: &str| text(src, raw, mode, arena.bump());
+        assert_eq!(piece(r"\u{7b}\u{7b}"), Some("{"));
+        assert_eq!(piece(r"{\u{7b}"), Some("{"));
+        assert_eq!(piece("{{}}"), Some("{}"));
+        assert_eq!(piece(r"\u{7b}"), None);
+    }
 }

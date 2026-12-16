@@ -17,7 +17,7 @@ use crate::target::TargetSpec;
 
 pub const CACHE_KEY_DOMAIN: &str = "blaze-bootstrap-fn-v1";
 /// Bump whenever emission, optimization, sealing or position patching changes.
-pub const COMPILER_CODEGEN_VERSION: &str = "blaze-bootstrap-codegen-v2";
+pub const COMPILER_CODEGEN_VERSION: &str = "blaze-bootstrap-codegen-v3";
 pub const ENTRY_MAGIC: [u8; 8] = *b"BZFN01\0\0";
 const ENTRY_DOMAIN: &str = "blaze-bootstrap-fn-entry-v1";
 const HEADER: usize = 60;
@@ -94,8 +94,22 @@ where
 {
     let mut h = Hasher::new(CACHE_KEY_DOMAIN);
     let machine = target.machine();
-    h.part(compiler_codegen_version.as_bytes())
-        .part(target.triple().as_bytes())
+    h.part(compiler_codegen_version.as_bytes());
+    // Stage builds can invalidate emission and lowering independently of the version.
+    let digests: [Option<&str>; 4] = [
+        option_env!("BLAZE_STAGE_CODEGEN_DIGEST"),
+        option_env!("BLAZE_STAGE_LOWER_DIGEST"),
+        // The Blaze CLI supplies stage digests under these names.
+        option_env!("BLAZE_STAGE_CODE_BUILDER_DIGEST"),
+        option_env!("BLAZE_STAGE_LOWERING_DIGEST"),
+    ];
+    for digest in digests {
+        match digest {
+            Some(value) => h.part(&[1]).part(value.as_bytes()),
+            None => h.part(&[0]),
+        };
+    }
+    h.part(target.triple().as_bytes())
         .part(&[machine.arch as u8])
         .part(&[machine.os as u8])
         .part(&machine.features.to_le_bytes())
@@ -277,7 +291,7 @@ mod tests {
         let frame = encode_cache_entry(&original, bytes.as_slice(), alloc);
         assert!(decode_cache_entry(&original, &frame, alloc).is_some());
         for changed in [
-            key("v2", target, tier, symbol, b"a", 1, 1, trap),
+            key("blaze-bootstrap-codegen-v2", target, tier, symbol, b"a", 1, 1, trap),
             key(version, TargetSpec::LinuxArm64, tier, symbol, b"a", 1, 1, trap),
             key(version, target, Tier::Fast, symbol, b"a", 1, 1, trap),
             key(version, target, tier, Named::Symbol(Symbol([43; 32])), b"a", 1, 1, trap),

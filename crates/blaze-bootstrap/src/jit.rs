@@ -58,6 +58,34 @@ type NativeKey = usize;
 #[cfg(all(not(mblaze), target_os = "linux"))]
 type NativeKey = u32;
 
+fn lookup_name(name: &str, macos: bool) -> &str {
+    if let Some(verbatim) = name.strip_prefix('\x01') {
+        // Only verbatim names already include the underscore added by Darwin's dlsym.
+        if macos {
+            if let Some(bare) = verbatim.strip_prefix('_') {
+                return bare;
+            }
+        }
+        return verbatim;
+    }
+    name
+}
+
+fn external_names<'a, 's>(
+    entries: &[(Symbol, &'a str)], alloc: Alloc<'s>,
+) -> Result<Map<Symbol, &'a str, FixedState, Alloc<'s>>> {
+    let mut names: Map<Symbol, &'a str, FixedState, Alloc<'s>> =
+        Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(entries.len()) });
+    for &(symbol, name) in entries {
+        if let Some(prev) = names.insert(symbol, name) {
+            if prev != name {
+                return Err(format!("conflicting external names for {symbol}: {prev:?} and {name:?}"));
+            }
+        }
+    }
+    Ok(names)
+}
+
 fn lookup(name: &str) -> usize {
     let mut bytes = name.as_bytes().to_vec();
     bytes.push(0);
@@ -433,20 +461,15 @@ impl<'s, 'a> JitSession<'s, 'a> {
                 if name.as_bytes().contains(&0) || Symbol::of_name(name) != symbol {
                     return Err(format!("invalid external symbol {name:?}"));
                 }
-                let mut addr = if name == "blaze_poll_page" {
+                let addr = if name == "blaze_poll_page" {
                     // Fast-tier loop back-edges emit a direct load from `blaze_poll_page`.
                     // The bootstrap JIT does not arm OSR mid-loop, so a readable zeroed page
                     // carved from `self.data` (within `adrp`/`pc32` reach of `self.code`)
                     // satisfies every safepoint poll with zero faults.
                     self.data.reserve(4096, 4096)?
                 } else {
-                    lookup(name)
+                    lookup(lookup_name(name, cfg!(target_os = "macos")))
                 };
-                if addr == 0 && cfg!(target_os = "macos") {
-                    if let Some(bare) = name.strip_prefix('_') {
-                        addr = lookup(bare);
-                    }
-                }
                 if addr == 0 && target.space == Space::Outside {
                     return Err(format!("dlsym could not resolve {name}"));
                 }
@@ -532,12 +555,22 @@ impl<'s, 'a> JitSession<'s, 'a> {
             let row = &rows[i];
             let at = addresses[i];
             self.data.write(at, row.bytes.as_slice());
+            let outside = if !row.outside.is_empty() {
+                Some(external_names(row.outside.as_slice(), *self.imports.bindings.allocator())?)
+            } else {
+                None
+            };
             for word in row.words.iter() {
                 let base = if let Some(target) = word.target {
                     if target.space == Space::Tls {
                         return Err(format!("static {} holds a thread-local address", row.symbol));
                     }
-                    let name = row.outside.iter().find(|pair| pair.0 == target.symbol).map(|pair| pair.1);
+                    let mut name: Option<&str> = None;
+                    if matches!(target.space, Space::Outside | Space::WeakOutside) {
+                        if let Some(names) = &outside {
+                            name = names.get(&target.symbol).copied();
+                        }
+                    }
                     self.address(target, name)?
                 } else { at };
                 let off = word.at as usize;
@@ -909,6 +942,31 @@ pub(super) fn run<'a>(
         }
     };
     start().map_err(|err| BootstrapError::Emit(fmt_msg(format_args!("JIT: {err}"), alloc)))
+}
+
+#[cfg(test)]
+#[test]
+fn external_names_index_unique_symbols_and_reject_conflicts() {
+    let arena = HeapArena::new();
+    let strlen = Symbol::of_name("strlen");
+    let puts = Symbol::of_name("puts");
+    let entries = [(strlen, "strlen"), (puts, "puts"), (strlen, "strlen")];
+    let names = external_names(&entries, arena.alloc()).expect("identical names may repeat");
+    assert_eq!(names.get(&strlen).copied(), Some("strlen"));
+    assert_eq!(names.get(&puts).copied(), Some("puts"));
+    assert!(names.get(&Symbol::of_name("absent")).is_none());
+    assert!(external_names(&[(strlen, "strlen"), (strlen, "puts")], arena.alloc()).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn lookup_name_strips_only_verbatim_macho_prefixes() {
+    assert_eq!(lookup_name("_strlen", true), "_strlen");
+    assert_eq!(lookup_name("\x01_strlen", true), "strlen");
+    assert_eq!(lookup_name("\x01__strlen", true), "_strlen");
+    assert_eq!(lookup_name("\x01strlen", true), "strlen");
+    assert_eq!(lookup_name("\x01_strlen", false), "_strlen");
+    assert_eq!(lookup_name("_strlen", false), "_strlen");
 }
 
 #[cfg(all(test, not(mblaze)))]

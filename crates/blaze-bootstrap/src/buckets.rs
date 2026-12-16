@@ -1,7 +1,7 @@
 //! Trait impl buckets, inherent impl buckets, trait definitions, and associated-item indices for
 //! Stage-1 `blaze-bootstrap`.
 //!
-//! Materializes `TraitImplIndex` answers for borrowed lookup and files inherent impl members
+//! Materializes exact and blanket impls for borrowed lookup and files inherent impl members
 //! under `(Shape, Name)`. Trait fingerprints use `blaze_impls::trait_mark`.
 
 use blaze_build::vtable::{MethodDispatch, ObjectMethod, ObjectSuper, ObjectTrait};
@@ -9,14 +9,12 @@ use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_id::ItemKey as ScopeItemKey;
 use blaze_ids::{ContentId, Hasher};
 use blaze_impls::trait_mark;
-use blaze_own::{Alloc, DropWith, LinearGuard, cap};
-use blaze_ty::{ImplId, ImplSlice, SelfShapeKey, TraitId, TraitImplIndexBuilder};
+use blaze_own::Alloc;
 use blaze_typeck::dyn_compat::{MemberFacts, MemberShape, MemberVerdict, Receiver, member_verdict};
-use blaze_typeck::infer::item_key;
 use blaze_typeck::{
-    ArgsAfterSelf, AssocGenerics, AssocItem, AssocKind, AssocParent, AssocTyDef, FloatTy, ImplHeader,
-    ImplPolarity, IntTy, ItemKey, LangItem, Mutbl, Name, PClause, PNode, PTy, PTys, PortableTys, Shape,
-    TraitDef, TraitDefaults, TraitFlags, TraitMembers, UintTy,
+    ArgsAfterSelf, AssocGenerics, AssocItem, AssocKind, AssocParent, AssocTyDef, ImplHeader,
+    ImplPolarity, ItemKey, LangItem, Name, PClause, PNode, PTy, PTys, PortableTys, Shape,
+    TraitDef, TraitDefaults, TraitFlags, TraitMembers,
 };
 
 use crate::guarded::Buffer;
@@ -42,17 +40,18 @@ pub struct LoweredTraitDef<'a> {
 pub fn object_method(item: ItemKey, member: &MemberFacts, lang: Option<LangItem>) -> ObjectMethod {
     let dispatch = match member.shape {
         MemberShape::Fn(f) if !f.where_self_sized && member_verdict(member) == MemberVerdict::Compatible => {
-            if f.receiver != Receiver::Value {
-                MethodDispatch::Direct
-            } else if matches!(lang, Some(LangItem::FnOnce | LangItem::AsyncFnOnce))
-                && f.own_non_lifetime_params == 0 && !f.self_outside_receiver && !f.is_async && !f.opaque_return
-            {
-                MethodDispatch::ByValueShim
-            } else {
-                MethodDispatch::None
+            match f.receiver {
+                Receiver::Ref | Receiver::RefMut | Receiver::Box | Receiver::Rc | Receiver::Arc
+                | Receiver::PinOfPointer => MethodDispatch::Direct,
+                Receiver::Value if matches!(lang, Some(LangItem::FnOnce | LangItem::AsyncFnOnce))
+                    && f.own_non_lifetime_params == 0 && !f.self_outside_receiver
+                    && !f.is_async && !f.opaque_return => MethodDispatch::ByValueShim,
+                Receiver::Value | Receiver::Absent | Receiver::Other => MethodDispatch::None,
             }
         }
-        _ => MethodDispatch::None,
+        MemberShape::Fn(_) | MemberShape::Const | MemberShape::Type { .. } | MemberShape::Unread(_) => {
+            MethodDispatch::None
+        }
     };
     ObjectMethod { item, dispatch }
 }
@@ -103,86 +102,17 @@ fn numeric_group(shape: Shape) -> Option<Shape> {
     }
 }
 
-/// The index deliberately coarsens some heads. Keep the original Shape for verification.
-fn index_key(shape: Shape) -> SelfShapeKey {
-    use blaze_ty::{FloatTy as F, IntTy as I, SelfShapeKey as K, SubByteInt, UintTy as U};
-    match shape {
-        Shape::Bool => K::BOOL,
-        Shape::Char => K::CHAR,
-        Shape::Int(i) => K::int(match i {
-            IntTy::Isize => I::Isize,
-            IntTy::I8 => I::I8,
-            IntTy::I16 => I::I16,
-            IntTy::I32 => I::I32,
-            IntTy::I64 => I::I64,
-            IntTy::I128 => I::I128,
-            IntTy::Bits(w) => return K::sub_byte_int(SubByteInt::signed(w.get()).expect("signed impl width")),
-        }),
-        Shape::Uint(u) => K::uint(match u {
-            UintTy::Usize => U::Usize,
-            UintTy::U8 => U::U8,
-            UintTy::U16 => U::U16,
-            UintTy::U32 => U::U32,
-            UintTy::U64 => U::U64,
-            UintTy::U128 => U::U128,
-            UintTy::Bits(w) => return K::sub_byte_int(SubByteInt::unsigned(w.get()).expect("unsigned impl width")),
-        }),
-        Shape::Float(f) => K::float(match f {
-            FloatTy::F16 => F::F16,
-            FloatTy::F32 => F::F32,
-            FloatTy::F64 => F::F64,
-            FloatTy::F128 => F::F128,
-        }),
-        Shape::Str => K::STR,
-        Shape::Never => K::NEVER,
-        Shape::Tuple(n) => K::tuple(n),
-        Shape::Record(schema, n) => K::record(schema, n),
-        Shape::Union(n) => K::union(n),
-        Shape::Ref(Mutbl::Not) => K::REF,
-        Shape::Ref(Mutbl::Mut) => K::MUT_REF,
-        Shape::OutRef => K::OUT_REF,
-        Shape::Ptr(Mutbl::Not) => K::PTR,
-        Shape::Ptr(Mutbl::Mut) => K::MUT_PTR,
-        Shape::Array => K::ARRAY,
-        Shape::Slice => K::SLICE,
-        Shape::Pat => K::PAT,
-        Shape::Adt(k) | Shape::Foreign(k) | Shape::FnDef(k) | Shape::Opaque(k) => K::nominal(item_key(k.0)),
-        Shape::FnPtr(n) => K::fn_ptr(n),
-        // Shape erases closure identity, so all closures share one nominal bucket.
-        Shape::Closure => K::nominal(item_key(0)),
-        Shape::Dynamic(_) => K::DYN_TRAIT,
-        Shape::Param => K::BLANKET,
-        Shape::AnyInt => K::ANY_INT,
-        Shape::AnyFloat => K::ANY_FLOAT,
-    }
-}
-
-/// Each unique header belongs to exactly one of the two sorted slices.
-fn merge_impls(
-    rows: &[(ItemKey, ItemKey, Shape)],
-    shape: Shape,
-    hits: ImplSlice<'_>,
-    keys: &mut Buffer<'_, ItemKey>,
-) {
-    fn row_index(id: ImplId) -> usize {
-        usize::try_from(id.0).expect("bootstrap impl row index")
-    }
-
+/// Exact and blanket headers are disjoint and both in checker key order.
+fn merge_impls(exact: &[ItemKey], blanket: &[ItemKey], keys: &mut Buffer<'_, ItemKey>) {
     let mut b = 0;
-    for &id in hits.exact {
-        let (key, _, head) = rows[row_index(id)];
-        if head != shape && numeric_group(head) != Some(shape) {
-            continue;
-        }
-        while b < hits.blanket.len() && hits.blanket[b] < id {
-            keys.push(rows[row_index(hits.blanket[b])].0);
+    for &key in exact {
+        while b < blanket.len() && blanket[b] < key {
+            keys.push(blanket[b]);
             b += 1;
         }
         keys.push(key);
     }
-    for id in &hits.blanket[b..] {
-        keys.push(rows[row_index(*id)].0);
-    }
+    keys.extend_from_slice(&blanket[b..]);
 }
 
 impl<'a> ImplBuckets<'a> {
@@ -334,46 +264,45 @@ impl<'a> ImplBuckets<'a> {
         self.assoc_generics.insert((trait_, name), generics);
     }
 
-    /// Assign ordinals in checker key order, then retain only the answers World borrows.
-    fn finalize_traits(&mut self) using alloc: Alloc<'_> {
+    /// Partition in checker key order. Keep the full shape so each dynamic
+    /// principal visits only its own rows and the trait's blanket impls.
+    fn finalize_traits(&mut self) {
         self.trait_buckets.clear();
         self.trait_keys.clear();
-        let mut rows = LinearGuard::new(cap::Vec::<(ItemKey, ItemKey, Shape)>::new(), move |v| v.drop_with(alloc));
+        let arena = blaze_own::HeapArena::new();
+        let scratch = arena.alloc();
+        let mut rows = Buffer::new_in(scratch);
         for (&key, header) in self.impls.iter() {
             if let Some(tr) = header.trait_ {
                 rows.push((key, tr, header.self_shape));
             }
         }
-        if rows.is_empty() {
-            return;
-        }
-        rows.sort_unstable_by_key(|row| row.0);
+        rows.sort_unstable_by_key(|row: &(ItemKey, ItemKey, Shape)| row.0);
         self.trait_keys.reserve(rows.len());
-        let mut traits: Map<ItemKey, TraitId, FixedState, Alloc<'a>> =
-            Map::new(MapOpts { hasher: FixedState, alloc: self.alloc, capacity: None });
-        let mut builder = TraitImplIndexBuilder::new_in(self.alloc);
-        for (i, &(_, tr, shape)) in rows.iter().enumerate() {
-            let next = TraitId(u32::try_from(traits.len()).expect("bootstrap trait ordinal"));
-            let id = *traits.entry(tr).or_insert(next);
-            let imp = ImplId(u32::try_from(i).expect("bootstrap impl ordinal"));
+        let mut groups: Map<(ItemKey, Shape), Buffer<'_, ItemKey>, FixedState, Alloc<'_>> =
+            Map::new(MapOpts { hasher: FixedState, alloc: scratch, capacity: None });
+        for &(key, tr, shape) in rows.iter() {
             assert!(!matches!(shape, Shape::AnyInt | Shape::AnyFloat), "numeric wildcard impl head");
-            builder.insert(id, index_key(shape), imp);
-            self.trait_buckets.entry((tr, shape)).or_insert((0, 0));
+            push_bucket(&mut groups, (tr, shape), key, scratch);
             if let Some(group) = numeric_group(shape) {
-                self.trait_buckets.entry((tr, group)).or_insert((0, 0));
+                push_bucket(&mut groups, (tr, group), key, scratch);
             }
         }
 
-        let index = builder.build();
-        for (&(tr, shape), range) in self.trait_buckets.iter_mut() {
+        for (&(tr, shape), exact) in groups.iter() {
             let start = self.trait_keys.len();
-            merge_impls(&rows, shape, index.lookup(traits[&tr], index_key(shape)), &mut self.trait_keys);
-            *range = (start, self.trait_keys.len());
+            match groups.get(&(tr, Shape::Param)) {
+                Some(blanket) if shape != Shape::Param => {
+                    merge_impls(exact, blanket, &mut self.trait_keys);
+                }
+                Some(_) | None => self.trait_keys.extend_from_slice(exact.as_slice()),
+            }
+            self.trait_buckets.insert((tr, shape), (start, self.trait_keys.len()));
         }
     }
 
     pub fn finalize(&mut self) {
-        with alloc = self.alloc { self.finalize_traits(); }
+        self.finalize_traits();
 
         for (&(_shape, name), list) in self.inherent_buckets.iter_mut() {
             if let Some(blankets) = self.inherent_blankets.get(&name) {
@@ -500,4 +429,32 @@ fn push_bucket<'a, K, V>(
         list.push(value);
         map.insert(key, list);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn dynamic_buckets_keep_principals_separate_and_merge_blankets_in_order() {
+    let arena = blaze_own::HeapArena::new();
+    let alloc = arena.alloc();
+    let mut buckets = ImplBuckets::new_in(alloc);
+    let tr = ItemKey(10);
+    let a = Shape::Dynamic(Some(ItemKey(11)));
+    let b = Shape::Dynamic(Some(ItemKey(12)));
+    for (key, shape) in [(5, a), (2, b), (3, Shape::Param), (1, a), (4, b)] {
+        buckets.insert_impl(ItemKey(key), LoweredImplHeader {
+            generics: 0,
+            self_ty: PTy(0),
+            self_shape: shape,
+            trait_: Some(tr),
+            trait_args: ArgsAfterSelf::NONE,
+            assoc_types: Buffer::new_in(alloc),
+            polarity: ImplPolarity::Positive,
+            predicates: Buffer::new_in(alloc),
+            const_params: Buffer::new_in(alloc),
+        });
+    }
+    buckets.finalize();
+    assert_eq!(buckets.impls_of(tr, a), &[ItemKey(1), ItemKey(3), ItemKey(5)]);
+    assert_eq!(buckets.impls_of(tr, b), &[ItemKey(2), ItemKey(3), ItemKey(4)]);
+    assert_eq!(buckets.impls_of(tr, Shape::Dynamic(None)), &[ItemKey(3)]);
 }

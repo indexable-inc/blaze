@@ -124,6 +124,8 @@ impl<'a> OwnedLits<'a> {
 pub(crate) struct Coroutine<'a> {
     pub env: PTy,
     pub output: PTy,
+    /// World output and interior in the owner's capture_tys, with witness precision.
+    pub world: Option<(PTy, PTy, blaze_typeck::InteriorIs)>,
     pub instances: Map<Buffer<'a, PTy>, blaze_build::BuiltCoroutine<Alloc<'a>>, FixedState, Alloc<'a>>,
 }
 
@@ -189,14 +191,47 @@ impl<'a> CheckedBodyEntry<'a> {
         }
 
         let mut coroutines = Map::new(MapOpts { hasher: FixedState, alloc, capacity: None });
-        for (ordinal, _) in blaze_build::coroutines_in(&bv) {
-            let (env, output) = blaze_build::coroutine_facts(
-                &bv, &checked, ordinal, generics, &mut capture_tys, alloc,
-            )?;
-            coroutines.insert(ordinal, Coroutine {
-                env, output,
-                instances: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
-            });
+        {
+            use blaze_typeck::{CheckError, CoroutineWitness, InteriorIs};
+
+            let exec = with alloc = scratch { blaze_typeck::project_exec(&bv, &checked) }
+                .map_err(BuildError::Erasure)?;
+            if let Some(exec) = exec {
+                let exec_body = exec.body();
+                let exec_types = exec.checked().types.view();
+                for (ordinal, expr) in blaze_build::coroutines_in(&exec) {
+                    let (env, output) = blaze_build::coroutine_facts(
+                        &exec, ordinal, generics, &mut capture_tys, alloc,
+                    )?;
+                    let is = match exec.checked().coroutine_witness(expr) {
+                        Some(CoroutineWitness::Complete) => Some(InteriorIs::Exact),
+                        Some(CoroutineWitness::NeedsSavedLocals) => Some(InteriorIs::Superset),
+                        Some(CoroutineWitness::NeedsCapturePlaces) | None => None,
+                    };
+                    let world = if let Some(is) = is {
+                        let (_, w_output, w_interior) = exec.checked().coroutine_at(&exec_body, expr)
+                            .map_err(|_: CheckError| BuildError::Malformed {
+                                what: "invalid checked coroutine facts",
+                            })?
+                            .ok_or(BuildError::Malformed { what: "missing checked coroutine facts" })?;
+                        let w_output = capture_tys.copy_from(exec_types, w_output, None)
+                            .map_err(|_: CheckError| BuildError::Malformed {
+                                what: "cannot copy the checked coroutine output",
+                            })?;
+                        let w_interior = capture_tys.copy_from(exec_types, w_interior, None)
+                            .map_err(|_: CheckError| BuildError::Malformed {
+                                what: "cannot copy the checked coroutine interior",
+                            })?;
+                        Some((w_output, w_interior, is))
+                    } else {
+                        None
+                    };
+                    coroutines.insert(ordinal, Coroutine {
+                        env, output, world,
+                        instances: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
+                    });
+                }
+            }
         }
 
         Ok(Self {
@@ -279,7 +314,7 @@ impl<'a> ConstStore<'a> {
             self.vtable_refs.insert(v.key, v.vtable);
         }
         if is_non_generic {
-            if let Some(bits) = decode_scalar_bits(&rec) {
+            if let Some(bits) = decode_scalar_u128(&rec) {
                 self.scalar_bits.insert(item, bits);
             }
         }
@@ -288,7 +323,7 @@ impl<'a> ConstStore<'a> {
 }
 
 /// Preserve the stored bits, including the declared width of negative signed values.
-fn decode_scalar_bits<A: core::alloc::Allocator>(rec: &ConstRecord<A>) -> Option<u128> {
+pub fn decode_scalar_u128<A: core::alloc::Allocator>(rec: &ConstRecord<A>) -> Option<u128> {
     let root = rec.data.allocs.first()?;
     let bytes = root.bytes.as_slice();
     if !root.relocs.is_empty() || !matches!(bytes.len(), 1 | 2 | 4 | 8 | 16) {
@@ -301,7 +336,7 @@ fn decode_scalar_bits<A: core::alloc::Allocator>(rec: &ConstRecord<A>) -> Option
 
 /// Narrow a scalar only for consumers that require a `u64`.
 pub fn decode_scalar_u64<A: core::alloc::Allocator>(rec: &ConstRecord<A>) -> Option<u64> {
-    u64::try_from(decode_scalar_bits(rec)?).ok()
+    decode_scalar_u128(rec).and_then(|v: u128| u64::try_from(v).ok())
 }
 
 /// Decodes a `bool` scalar (1 byte `0` or `1`, no relocations) from constant data.
@@ -315,6 +350,25 @@ pub fn decode_scalar_bool<A: core::alloc::Allocator>(data: &DataRecord<A>) -> Op
         [1] => Some(true),
         _ => None,
     }
+}
+
+#[cfg(test)]
+#[test]
+fn scalar_preserves_bits_above_u64() {
+    let arena = blaze_own::HeapArena::new();
+    let alloc = arena.alloc();
+    let bits = (1u128 << 127) | 42;
+    let bytes = bits.to_le_bytes();
+    let rec = ConstRecord {
+        key: RecordKey(ContentId::of("test scalar", &bytes)),
+        data: DataRecord::literal(&bytes, alloc),
+        reads: blaze_own::Vec::new_in(alloc),
+        fns: blaze_own::Vec::new_in(alloc),
+        vtables: blaze_own::Vec::new_in(alloc),
+        type_ids: blaze_own::Vec::new_in(alloc),
+    };
+    assert_eq!(decode_scalar_u128(&rec), Some(bits));
+    assert_eq!(decode_scalar_u64(&rec), None);
 }
 
 #[cfg(test)]

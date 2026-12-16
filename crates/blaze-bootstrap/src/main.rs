@@ -32,7 +32,7 @@ use blaze_bootstrap::error::{BootstrapError, fmt_msg};
 use blaze_bootstrap::front::{CompiledProgram, compile_reachable};
 use blaze_bootstrap::graph::{
     ExtraCrateEnvs, StageEnvTable, WorkspaceFs, bin_name_of, bootstrap_crates, build_ask, compute_cli_stage_envs,
-    find_path_lock_id, format_closure, format_missing_packages, select_target_bin, topo_sort,
+    find_path_lock_id, format_closure, format_missing_packages, select_target_bin, topo_sort, unique_bin_owner,
 };
 use blaze_bootstrap::guarded::Buffer;
 use blaze_bootstrap::scope::{crate_index_of_unit, resolve_workspace, verify_workspace_scopes};
@@ -183,7 +183,11 @@ fn drive<'a>(
         ))
     })?;
 
-    let ask: &'a blaze_unit_graph::Ask<'a> = bump.alloc_val(build_ask(&ws, lock, package, alloc)?);
+    let root_package = match package {
+        Some(_) => package,
+        None => args.bin.as_deref().and_then(|bin: &str| unique_bin_owner(&ws, bin)),
+    };
+    let ask: &'a blaze_unit_graph::Ask<'a> = bump.alloc_val(build_ask(&ws, lock, root_package, alloc)?);
     let target_desc: &'a blaze_unit_graph::TargetDesc<'a> = bump.alloc_val(target.target_desc(alloc));
     let host_desc: &'a blaze_unit_graph::TargetDesc<'a> = bump.alloc_val(host.target_desc(alloc));
 
