@@ -1,8 +1,8 @@
 {
   "crate": "blaze-flow",
-  "status": "dirty",
-  "wave": 1,
-  "last_pr": 3879,
+  "status": "clean",
+  "wave": 3,
+  "last_pr": 3943,
   "fixed": [
     {
       "pr": 3879,
@@ -16,32 +16,43 @@
         "crates/blaze-flow/src/moves.rs",
         "crates/blaze-flow/src/tests.rs"
       ]
-    }
-  ],
-  "open": [
-    {
-      "severity": "P0",
-      "summary": "Fix ViewLoanSet loan_id branch aliasing soundness hole (H45)",
-      "files": [
-        "crates/blaze-flow/src/"
-      ],
-      "blocked_by": null
     },
     {
+      "pr": 3902,
+      "lane": "H45",
       "severity": "P0",
-      "summary": "Enforce cert &out initialization check on Return terminators (H45)",
+      "summary": "Fix ViewLoanSet loan_id branch aliasing soundness hole",
+      "mechanism": "Replaced per-branch cloned next_loan_id with a shared overflow-checked ViewLoanCounter (Cell<u32>) borrowed by ViewLoanSet, enforced same-counter merges, deduplicated by loan_id, and preserved immutable parent lineage edges across kill_loan and merge_branch.",
       "files": [
-        "crates/blaze-flow/src/cert.rs"
-      ],
-      "blocked_by": null
+        "crates/blaze-flow/src/lib.rs",
+        "crates/blaze-flow/src/view_borrows.rs",
+        "crates/blaze-flow/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 3902,
+      "lane": "H45",
+      "severity": "P0",
+      "summary": "Enforce cert &out initialization check on Return terminators and flow-sensitive OutTargets tracking",
+      "mechanism": "Added &out pointee definite-initialization verification at Return in cert.rs and moves.rs, upgraded OutTargets to flow-sensitive tracking across reused temporaries, forwarding, alias deref/drop/linear-obligation/borrow provenance, and storage resets, and fixed indirect drop origin liveness in loans.rs.",
+      "files": [
+        "crates/blaze-flow/src/cert.rs",
+        "crates/blaze-flow/src/flow.rs",
+        "crates/blaze-flow/src/loans.rs",
+        "crates/blaze-flow/src/moves.rs",
+        "crates/blaze-flow/src/record.rs",
+        "crates/blaze-flow/src/tests.rs"
+      ]
     }
   ],
+  "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Wave-2 soundness fixes active in H45."
+    "notes": "Wave-2 soundness fixes landed in #3902 (H45); marked clean in Wave-3 (#3943)."
   },
   "conclusions": [
-    "OutTargets is O(V+E), &out entry invariant is enforced, and cert uses a forward worklist (#3879)."
+    "OutTargets is O(V+E), &out entry invariant is enforced, and cert uses a forward worklist (#3879).",
+    "ViewLoanSet uses a shared overflow-checked ViewLoanCounter, cert/moves enforce &out definite initialization at Return with flow-sensitive OutTargets, and indirect drop origin liveness is fixed (#3902); Wave-3 clean sign-off recorded (#3943)."
   ]
 }

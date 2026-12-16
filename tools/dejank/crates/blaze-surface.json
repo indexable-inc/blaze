@@ -1,31 +1,56 @@
 {
   "crate": "blaze-surface",
-  "status": "dirty",
-  "wave": 1,
-  "last_pr": null,
-  "fixed": [],
-  "open": [
+  "status": "clean",
+  "wave": 3,
+  "last_pr": 3943,
+  "fixed": [
     {
+      "pr": 3902,
+      "lane": "H45",
       "severity": "P0",
-      "summary": "Ensure through.rs visibility calculation is order-independent (H45)",
+      "summary": "Ensure through.rs visibility calculation is order-independent",
+      "mechanism": "Made through::merge and Visibility::{narrower, wider} commutative, associative, and strictly monotonic, preserving widest visibility across glob conflicts and skipping invisible re-export edges.",
       "files": [
-        "crates/blaze-surface/src/through.rs"
-      ],
-      "blocked_by": null
+        "crates/blaze-surface/src/through.rs",
+        "crates/blaze-surface/src/through_scratch/tests.rs"
+      ]
     },
     {
+      "pr": 3902,
+      "lane": "H45",
       "severity": "P1",
-      "summary": "Eliminate O(N^2) BFS cliff in through_scratch.rs (H45)",
+      "summary": "Eliminate O(N^2) BFS cliff in through_scratch.rs",
+      "mechanism": "Replaced the O(N^2) fixpoint rescan with a reusable O(N+E) reverse-CSR frontier worklist in ThroughScratch and updated borrow_tests.rs slot byte accounting.",
       "files": [
-        "crates/blaze-surface/src/through_scratch.rs"
-      ],
-      "blocked_by": null
+        "crates/blaze-surface/src/through_scratch.rs",
+        "crates/blaze-surface/src/through_scratch/borrow_tests.rs",
+        "crates/blaze-surface/src/through_scratch/tests.rs"
+      ]
+    },
+    {
+      "pr": 3943,
+      "lane": "H69",
+      "severity": "P1",
+      "summary": "Close all malformed-record edge cases across crate_graph, file_items, impl_index, and lang_items",
+      "mechanism": "Added shared non-overlapping Layout table validation in column.rs, checked offset/count/i32 relative-offset arithmetic returning BuildError::TooLarge, strict ordering/partition/closure/transpose checks in crate_graph.rs, span/tree/attribute checks in file_items.rs, reserved zero-prefix and pre-allocation merged-bucket limit checks in impl_index.rs, and foreign-item/canonical-name-packing checks in lang_items.rs with focused corruption tests.",
+      "files": [
+        "crates/blaze-surface/src/column.rs",
+        "crates/blaze-surface/src/crate_graph.rs",
+        "crates/blaze-surface/src/file_items.rs",
+        "crates/blaze-surface/src/impl_index.rs",
+        "crates/blaze-surface/src/lang_items.rs",
+        "crates/blaze-surface/src/tests/file_items.rs"
+      ]
     }
   ],
+  "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Both open items active in H45."
+    "notes": "H45 (#3902) and H69 (#3943) cleared all P0/P1 issues; crate boundary is clean."
   },
-  "conclusions": []
+  "conclusions": [
+    "through::merge and Visibility lattice ops are order-independent and ThroughScratch runs in O(N+E) via reverse-CSR worklist (#3902).",
+    "crate_graph, file_items, impl_index, and lang_items readers enforce fail-closed checked bounds, non-overlapping layouts, strict ordering, and valid invariants up front (#3943)."
+  ]
 }

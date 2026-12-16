@@ -1,8 +1,8 @@
 {
   "crate": "blaze-drive",
-  "status": "dirty",
-  "wave": 1,
-  "last_pr": 3879,
+  "status": "clean",
+  "wave": 3,
+  "last_pr": 3943,
   "fixed": [
     {
       "pr": 3879,
@@ -13,15 +13,26 @@
       "files": [
         "crates/blaze-drive/src/condition.rs"
       ]
+    },
+    {
+      "pr": 3902,
+      "lane": "H45",
+      "severity": "P1",
+      "summary": "Prevent caching transient fetch failures in fetch_task.rs",
+      "mechanism": "Stopped memoizing transient fetch errors in fetch_task.rs so retries observe recovery rather than pinned failure states.",
+      "files": [
+        "crates/blaze-drive/src/fetch_task.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "H13 fix landed; pending Wave-2 clean sign-off."
+    "notes": "H13 (#3879) and H45 (#3902) fixes landed; Wave-3 clean sign-off recorded (#3943)."
   },
   "conclusions": [
-    "Condition::and is order-independent (#3879)."
+    "Condition::and is order-independent (#3879).",
+    "Transient fetch failures are not cached in fetch_task.rs (#3902); Wave-3 clean sign-off recorded (#3943)."
   ]
 }
