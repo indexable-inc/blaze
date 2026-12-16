@@ -370,3 +370,45 @@ fn a_pad_one_instruction_late_is_caught() {
     let caught = check(16, Frame::PLAIN, &rows, &late, &[]).unwrap_err();
     assert_eq!(caught, (20, Found::Terminate, Found::Cleanup(CODE_AT + 40)));
 }
+
+#[test]
+fn placed_ranges_must_fit_through_the_end_of_the_entry() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut out = LinearGuard::new(CapVec::new(), |v| v.drop_with(alloc));
+    let plain = unwind::of_rows(Some(Frame::PLAIN), &[], 32).unwrap();
+    let placed = Placed { entry_at: ENTRY_AT, code_at: u64::MAX - 31, personality: None };
+    assert_eq!(eh::entry(&plain, placed, &mut (&mut *out, alloc)), Err(EhError::TooLarge { what: "code end" }));
+    let placed = Placed { entry_at: u64::MAX - 7, code_at: CODE_AT, personality: None };
+    assert_eq!(eh::entry(&plain, placed, &mut (&mut *out, alloc)), Err(EhError::TooLarge { what: "entry end" }));
+
+    // Ten rows take 130 bytes, crossing the first ULEB length boundary.
+    let mut rows = [row(8, 48, Action::Catch); 10];
+    for (i, r) in rows.iter_mut().enumerate() {
+        r.start += 4 * u32::try_from(i).unwrap();
+    }
+    let u = unwind::of_rows(Some(Frame::PLAIN), &rows, 52).unwrap();
+    let mut at = Placed { entry_at: ENTRY_AT, code_at: CODE_AT, personality: Some(PERSONALITY) };
+    let made = eh::entry(&u, at, &mut (&mut *out, alloc)).unwrap();
+    let lsda = ENTRY_AT + u64::try_from(made.lsda.unwrap()).unwrap();
+    assert_eq!(find_action(&out, lsda, CODE_AT, CODE_AT + 48), Found::Catch(CODE_AT + 48));
+    at.entry_at = u64::MAX - u64::try_from(out.len()).unwrap();
+    assert_eq!(eh::entry(&u, at, &mut (&mut *out, alloc)), Ok(made));
+    at.entry_at += 1;
+    assert_eq!(eh::entry(&u, at, &mut (&mut *out, alloc)), Err(EhError::TooLarge { what: "entry end" }));
+}
+
+#[test]
+#[should_panic(expected = "invalid AArch64 frame bits")]
+fn a64_program_rejects_unknown_saves() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut out = LinearGuard::new(CapVec::new(), |v| v.drop_with(alloc));
+    eh::frame_program(Frame { x_pairs: 32, d_pairs: 0 }, &mut (&mut *out, alloc));
+}
+
+#[test]
+#[should_panic(expected = "System V AMD64 has no saved D pairs")]
+fn x64_program_rejects_arm_saves() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut out = LinearGuard::new(CapVec::new(), |v| v.drop_with(alloc));
+    eh::x64_frame_program(Frame { x_pairs: 0, d_pairs: 1 }, &mut (&mut *out, alloc));
+}

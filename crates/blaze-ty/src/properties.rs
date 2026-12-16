@@ -143,10 +143,13 @@ impl<'a> DropWith<Alloc<'a>> for Planes {
 }
 
 const END: u32 = u32::MAX;
+type Pending = [u32; 4];
+type ListUndo = (List, Summary, Pending);
 
 pub(crate) struct TyProperties<'a> {
     planes: Guard<'a, Planes>,
     pub(crate) summaries: GuardedVec<'a, Summary>,
+    pending: GuardedVec<'a, Pending>,
     type_heads: GuardedVec<'a, u32>,
     list_heads: GuardedVec<'a, u32>,
     edges: GuardedVec<'a, (Node, u32)>,
@@ -156,11 +159,14 @@ impl<'a> TyProperties<'a> {
     pub(crate) fn new_in(alloc: Alloc<'a>) -> Self {
         let mut summaries = GuardedVec::new_in(alloc);
         summaries.push(Summary::EMPTY);
+        let mut pending = GuardedVec::new_in(alloc);
+        pending.push([0; 4]);
         let mut list_heads = GuardedVec::new_in(alloc);
         list_heads.push(END);
         Self {
             planes: guard(Planes { bits: core::array::from_fn(|_| BitCol::new()) }, alloc),
             summaries,
+            pending,
             list_heads,
             type_heads: GuardedVec::new_in(alloc),
             edges: GuardedVec::new_in(alloc),
@@ -169,6 +175,7 @@ impl<'a> TyProperties<'a> {
 
     pub(crate) fn bytes(&self) -> usize {
         let mut bytes = self.summaries.capacity() * core::mem::size_of::<Summary>()
+            + self.pending.capacity() * core::mem::size_of::<Pending>()
             + (self.type_heads.capacity() + self.list_heads.capacity()) * 4
             + self.edges.capacity() * 8;
         for plane in &self.planes.0.bits {
@@ -177,15 +184,16 @@ impl<'a> TyProperties<'a> {
         bytes
     }
 
-    fn depend(&mut self, child: Node, parent: Node) {
+    fn depend(&mut self, child: Node, parent: Node) -> bool {
         let heads = if child.as_list().is_some() { &mut self.list_heads } else { &mut self.type_heads };
         let head = &mut heads[ix(child.index())];
         if *head != END && self.edges[ix(*head)].0 == parent {
-            return;
+            return false;
         }
         let id = row(self.edges.len()).expect("blaze-ty: property edge overflow");
         self.edges.push((parent, *head));
         *head = id;
+        true
     }
 }
 
@@ -297,30 +305,26 @@ impl Tys<'_> {
     pub fn is_uninhabited(&self, ty: TyId) -> bool { self.props().is_uninhabited(ty) }
     pub fn needs_drop(&self, ty: TyId) -> bool { self.props().needs_drop(ty) }
 
-    fn summarize(&self, list: List) -> Summary {
+    pub(crate) fn init_list_props(&mut self, list: List) {
+        debug_assert_eq!(ix(list.index()), self.props.summaries.len());
         let mut summary = Summary::EMPTY;
-        for arg in self.list(list) {
-            let facts = match arg.ty() {
+        let mut pending = [0; 4];
+        for i in 0..self.list_len(list) {
+            let child = self.list(list)[ix(i)].ty();
+            let facts = match child {
                 Some(ty) => self.props().facts(ty),
                 None => UNKNOWN,
             };
             summary.add(facts);
-        }
-        summary
-    }
-
-    pub(crate) fn init_list_props(&mut self, list: List) {
-        debug_assert_eq!(ix(list.index()), self.props.summaries.len());
-        let summary = self.summarize(list);
-        if summary.product.contains(&Unknown) || summary.union_empty == Unknown {
-            for i in 0..self.list_len(list) {
-                if let Some(ty) = self.list(list)[ix(i)].ty() {
-                    if self.props().facts(ty).contains(&Unknown) {
-                        self.props.depend(ty.node(), list.node());
-                    }
+            // Repeated fields share one edge and thus one future notification.
+            // Non-type arguments stay unknown permanently.
+            if facts.contains(&Unknown) && child.is_none_or(|ty| self.props.depend(ty.node(), list.node())) {
+                for j in 0..4 {
+                    pending[j] += u32::from(facts[j] == Unknown);
                 }
             }
         }
+        self.props.pending.push(pending);
         self.props.summaries.push(summary);
         self.props.list_heads.push(END);
     }
@@ -391,8 +395,9 @@ impl Tys<'_> {
             while let Some((t, plane)) = changes.pop() {
                 self.props.planes.0.bits[plane].set(ix(t.index()), false);
             }
-            while let Some((list, old)) = summaries.pop() {
+            while let Some((list, old, pending)) = summaries.pop() {
                 self.props.summaries[ix(list.index())] = old;
+                self.props.pending[ix(list.index())] = pending;
             }
         }
         result
@@ -403,20 +408,36 @@ impl Tys<'_> {
     fn propagate_dependents(
         &mut self, ty: TyId, facts: Facts,
         changes: &mut GuardedVec<'_, (TyId, usize)>,
-        summaries: &mut GuardedVec<'_, (List, Summary)>,
+        summaries: &mut GuardedVec<'_, ListUndo>,
     ) -> Result<bool, PropConflict> {
-        let mut queue = GuardedVec::<Node>::new_in(self.allocator());
-        let mut next = Some(ty.node());
+        let mut queue = GuardedVec::new_in(self.allocator());
+        let mut next = Some((ty.node(), facts));
         let mut cursor = 0;
-        while let Some(node) = next {
+        while let Some((node, delta)) = next {
+            let mut added = UNKNOWN;
             let mut edge = if let Some(list) = node.as_list() {
                 let i = ix(list.index());
-                let new = self.summarize(list);
                 let old = self.props.summaries[i];
+                let pending = &mut self.props.pending[i];
+                summaries.push((list, old, *pending));
+                let mut new = old;
+                // A decisive child settles the aggregate immediately. Otherwise
+                // the last unknown settles it, without rereading the other fields.
+                for j in 0..4 {
+                    let answer = delta[j];
+                    if answer == Unknown { continue; }
+                    pending[j] -= 1;
+                    let decisive = if j < 2 { False } else { True };
+                    if new.product[j] == Unknown && (answer == decisive || pending[j] == 0) {
+                        new.product[j] = answer;
+                    }
+                    if j == 2 && new.union_empty == Unknown && (answer == False || pending[j] == 0) {
+                        new.union_empty = answer;
+                    }
+                }
                 if old == new {
                     END
                 } else {
-                    summaries.push((list, old));
                     self.props.summaries[i] = new;
                     self.props.list_heads[i]
                 }
@@ -439,13 +460,14 @@ impl Tys<'_> {
                     }
                     let plane = prop.plane() + usize::from(incoming == False);
                     changes.push((t, plane));
+                    added[ix8(prop.0)] = incoming;
                     self.props.planes.0.bits[plane].set(i, true);
                 }
                 if before == changes.len() { END } else { self.props.type_heads[i] }
             };
             while edge != END {
                 let (parent, rest) = self.props.edges[ix(edge)];
-                queue.push(parent);
+                queue.push((parent, added));
                 edge = rest;
             }
             next = queue.get(cursor).copied();
@@ -536,6 +558,30 @@ mod tests {
         assert_eq!(t.prop_state(pair, Prop::IS_COPY), False);
         assert!(t.set_prop(x, Prop::NEEDS_DROP, false).is_err());
         assert!(t.needs_drop(x));
+    }
+
+    #[test]
+    fn wide_list_tracks_distinct_unresolved_children_and_undo() {
+        let mut t = Tys::new_in(blaze_own::testing::heap().alloc());
+        let mut fields = [Ty::BOOL; 256];
+        for i in 0..128u32 {
+            fields[ix(i)] = t.param(i);
+            fields[ix(i) + 128] = fields[ix(i)];
+        }
+        let list = t.mk_ty_list(&fields);
+        let tuple = t.tuple_of(&fields);
+        let row = ix(list.index());
+        assert_eq!(t.props.pending[row], [128; 4]);
+        assert_eq!(t.set_prop(tuple, Prop::IS_COPY, true), Ok(true));
+        for i in 0..127u32 {
+            assert_eq!(t.set_prop(fields[ix(i)], Prop::IS_COPY, true), Ok(true));
+            assert_eq!(t.props.pending[row][0], 127 - i);
+            assert_eq!(t.props.summaries[row].product[0], Unknown);
+        }
+        assert!(t.set_prop(fields[127], Prop::IS_COPY, false).is_err());
+        assert_eq!(t.props.pending[row][0], 1);
+        assert_eq!(t.set_prop(fields[127], Prop::IS_COPY, true), Ok(true));
+        assert_eq!(t.props.summaries[row].product[0], True);
     }
 
     #[test]

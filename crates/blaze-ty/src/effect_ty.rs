@@ -302,7 +302,7 @@ impl EffectRow {
         match self {
             Self::Concrete(s) => Self::Concrete(s),
             Self::Poly { base, var } if var.0 == target.0 => Self::Concrete(base.union(arg)),
-            other => other,
+            other @ Self::Poly { .. } => other,
         }
     }
 
@@ -323,7 +323,8 @@ impl EffectRow {
             (Self::Concrete(a), Self::Concrete(b)) => a.is_subset_of(b),
             (Self::Concrete(a), Self::Poly { base, .. }) => a.is_subset_of(base),
             (Self::Poly { base: a, var: va }, Self::Poly { base: b, var: vb }) => {
-                va.0 == vb.0 && a.is_subset_of(b)
+                b.bits() == EffectSet::ALL_HOST_AND_DEVICE.bits()
+                    || (va.0 == vb.0 && a.is_subset_of(b))
             }
             (Self::Poly { .. }, Self::Concrete(b)) => b.bits() == EffectSet::ALL_HOST_AND_DEVICE.bits(),
         }
@@ -446,7 +447,7 @@ impl EffectRowSet {
     /// Active unbound effect variables in canonical ascending order.
     #[inline]
     pub fn vars(&self) -> &[EffectVar] {
-        self.vars.get(..usize::from(self.var_count)).unwrap_or(&[])
+        &self.vars[..self.var_count()]
     }
 
     /// Number of active unbound effect variables.
@@ -501,7 +502,7 @@ impl EffectRowSet {
             out_len += 1;
         }
 
-        let var_count = u8::try_from(out_len).unwrap_or(u8::MAX);
+        let var_count = u8::try_from(out_len).expect("inline effect variables fit u8");
         Ok(Self { vars: out, var_count, base: self.base.union(other.base) })
     }
 
@@ -520,12 +521,12 @@ impl EffectRowSet {
         for &v in self.vars() {
             if let Some(arg) = lookup(v) {
                 base = base.union(arg);
-            } else if let Some(slot) = out.get_mut(out_len) {
-                *slot = v;
+            } else {
+                out[out_len] = v;
                 out_len += 1;
             }
         }
-        let var_count = u8::try_from(out_len).unwrap_or(u8::MAX);
+        let var_count = u8::try_from(out_len).expect("inline effect variables fit u8");
         Self { vars: out, var_count, base }
     }
 
@@ -668,7 +669,16 @@ pub fn check_higher_order_call(
     caller_allowed: EffectSet,
 ) -> Result<(EffectSet, LoweringMode), EffectPolyError> {
     match sig_row {
-        EffectRow::Concrete(base) => specialize_call(EffectRowSet::concrete(base), &[], caller_allowed),
+        EffectRow::Concrete(base) => {
+            // A fixed signature cannot grow to accommodate the invoked callback.
+            if !callback_effects.is_subset_of(base) {
+                return Err(EffectPolyError::EffectExceedsAllowed {
+                    required: callback_effects,
+                    allowed: base,
+                });
+            }
+            specialize_call(EffectRowSet::concrete(base), &[], caller_allowed)
+        }
         EffectRow::Poly { base, var } => {
             specialize_call(EffectRowSet::poly(base, var), &[(var, callback_effects)], caller_allowed)
         }
@@ -1278,7 +1288,7 @@ impl RcapSet {
     /// Canonical sorted slice of [`ReachCap`] witnesses.
     #[inline]
     pub fn as_slice(&self) -> &[ReachCap] {
-        self.caps.get(..self.len()).unwrap_or(&[])
+        &self.caps[..self.len()]
     }
 
     /// Returns `true` iff any witness in this set has class `class`.
@@ -1290,7 +1300,7 @@ impl RcapSet {
     /// Inserts `cap` maintaining canonical sorted, deduplicated order.
     pub fn insert(&mut self, cap: ReachCap) -> Result<(), CapClassifierError> {
         let cur_len = self.len();
-        let active = self.caps.get(..cur_len).unwrap_or(&[]);
+        let active = self.as_slice();
         match active.binary_search(&cap) {
             Ok(_) => Ok(()),
             Err(pos) => {
@@ -1303,7 +1313,7 @@ impl RcapSet {
                     idx -= 1;
                 }
                 self.caps[pos] = cap;
-                self.len = u8::try_from(cur_len + 1).unwrap_or(u8::MAX);
+                self.len = u8::try_from(cur_len + 1).expect("inline reach capabilities fit u8");
                 self.class_mask |= cap.class.bit();
                 Ok(())
             }
@@ -1335,7 +1345,7 @@ impl RcapSet {
         let mut caps = [Self::SENTINEL; MAX_RCAPS];
         let mut len: u8 = 0;
         let mut class_mask: u16 = 0;
-        // Insert in ascending `CapClassId` discriminant order (`IoFs=2`, `IoNet=3`, `Alloc=4`, `Control=8`)
+        // Insert in ascending `CapClassId` discriminant order
         // so the resulting `RcapSet` is immediately canonical with zero sorting needed.
         if effects.contains(EffectSet::FS) {
             caps[Cast::<u8, usize>::widen(len)] = ReachCap::direct(CapClassId::IoFs);
@@ -1351,6 +1361,12 @@ impl RcapSet {
             caps[Cast::<u8, usize>::widen(len)] = ReachCap::direct(CapClassId::Alloc);
             len += 1;
             class_mask |= CapClassId::Alloc.bit();
+        }
+        // STATE includes thread-local access. The effect alone cannot prove portability.
+        if effects.contains(EffectSet::STATE) {
+            caps[Cast::<u8, usize>::widen(len)] = ReachCap::direct(CapClassId::NonPortable);
+            len += 1;
+            class_mask |= CapClassId::NonPortable.bit();
         }
         if effects.contains(EffectSet::SUSPEND) {
             caps[Cast::<u8, usize>::widen(len)] = ReachCap::direct(CapClassId::Control);
@@ -1377,7 +1393,7 @@ pub const fn rcap_filter_check(
 ) -> Result<(), CapClassifierError> {
     let n = Cast::<u8, usize>::widen(rcaps.len);
     let mut i = 0usize;
-    while i < n && i < MAX_RCAPS {
+    while i < n {
         let cap = rcaps.caps[i];
         if !classifier.admits(cap.class) {
             return Err(CapClassifierError::DisallowedCapability {
@@ -1404,6 +1420,43 @@ mod tests {
         fn str(&mut self, s: &str) {
             assert!(self.0.try_push_str(s).is_ok(), "printed function exceeds buffer");
         }
+    }
+
+    #[test]
+    fn fixed_callback_row_cannot_erase_effects_or_suspend() {
+        for effect in [EffectSet::NET, EffectSet::SUSPEND] {
+            assert_eq!(
+                check_higher_order_call(EffectRow::PURE, effect, EffectSet::HOST_ALL),
+                Err(EffectPolyError::EffectExceedsAllowed { required: effect, allowed: EffectSet::PURE })
+            );
+        }
+        assert_eq!(
+            check_higher_order_call(
+                EffectRow::concrete(EffectSet::SUSPEND),
+                EffectSet::SUSPEND,
+                EffectSet::HOST_ALL,
+            ),
+            Ok((EffectSet::SUSPEND, LoweringMode::MachineCoroutine))
+        );
+    }
+
+    #[test]
+    fn top_base_covers_independent_row_variables() {
+        let row = EffectRow::poly(EffectSet::PURE, EffectVar(1));
+        assert!(row.is_subrow_of(EffectRow::poly(EffectSet::ALL_HOST_AND_DEVICE, EffectVar(2))));
+        assert!(!row.is_subrow_of(EffectRow::poly(EffectSet::HOST_ALL, EffectVar(2))));
+    }
+
+    #[test]
+    fn state_may_reach_thread_local_storage() {
+        let caps = RcapSet::from_effects(EffectSet::ALLOC.union(EffectSet::STATE).union(EffectSet::SUSPEND));
+        assert_eq!(
+            rcap_filter_check(&caps, &CapClassifier::ACTOR_SPAWN_SAFE),
+            Err(CapClassifierError::DisallowedCapability {
+                cap: ReachCap::direct(CapClassId::NonPortable),
+                classifier: CapClassifier::ACTOR_SPAWN_SAFE,
+            })
+        );
     }
 
     #[test]

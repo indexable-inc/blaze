@@ -220,7 +220,7 @@ fn custom_internal_abi_eliminates_spills_and_strictly_preserves_extern_c() {
             param_count: 2,
             ret_count: 1,
             live_across_calls: RegMask::from_slice(&[4, 5]),
-            body_clobbers: RegMask::from_slice(&[0, 1, 2]),
+            body_clobbers: RegMask::from_slice(&[9, 10, 11]),
             scratch_regs_needed: 3,
         },
         FuncAbiSpec {
@@ -230,7 +230,7 @@ fn custom_internal_abi_eliminates_spills_and_strictly_preserves_extern_c() {
             param_count: 2,
             ret_count: 1,
             live_across_calls: RegMask::EMPTY,
-            body_clobbers: RegMask::from_slice(&[0, 1, 2]),
+            body_clobbers: RegMask::from_slice(&[9, 10, 11]),
             scratch_regs_needed: 3,
         },
         FuncAbiSpec {
@@ -357,6 +357,43 @@ fn custom_internal_abi_eliminates_spills_and_strictly_preserves_extern_c() {
         synthesize_custom_abis(TargetAbi::Aapcs64, &funcs, &bad_edges),
         Err(AbiError::UnknownFuncId { func_id: 999 })
     );
+}
+
+#[test]
+fn live_body_writes_force_spills_even_with_free_argument_and_return_registers() {
+    let live = RegMask::from_slice(&[0, 1]);
+    let caller = FuncAbiSpec {
+        func_id: 1,
+        name: "caller",
+        boundary: AbiBoundary::Internal,
+        param_count: 1,
+        ret_count: 1,
+        live_across_calls: live,
+        body_clobbers: RegMask::EMPTY,
+        scratch_regs_needed: 0,
+    };
+    let callee = FuncAbiSpec {
+        func_id: 2,
+        name: "callee",
+        live_across_calls: RegMask::EMPTY,
+        body_clobbers: live,
+        ..caller
+    };
+    let edge = CallEdge {
+        caller: 1,
+        callee: 2,
+        weight: 1_000,
+        arg_regs: RegMask::from_slice(&[9]),
+        ret_regs: RegMask::from_slice(&[10]),
+    };
+    let result = match synthesize_custom_abis(TargetAbi::Aapcs64, &[caller, callee], &[edge]) {
+        Ok(result) => result,
+        Err(e) => panic!("ABI synthesis failed: {e:?}"),
+    };
+    let plan = &result.plans_slice()[1];
+    assert_eq!(plan.clobber_mask.intersect(live), live);
+    assert_eq!(plan.custom_spills_per_call, 2);
+    assert_eq!(result.total_spills_saved, 0);
 }
 
 #[test]
@@ -658,7 +695,7 @@ fn blaze_tab_report_emits_layout_abi_and_specialization_metrics() {
             param_count: 1,
             ret_count: 1,
             live_across_calls: RegMask::EMPTY,
-            body_clobbers: RegMask::from_slice(&[0, 1]),
+            body_clobbers: RegMask::from_slice(&[9, 10]),
             scratch_regs_needed: 2,
         },
     ];

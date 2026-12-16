@@ -230,10 +230,12 @@ impl Words for ByName<'_> {
     }
 
     fn value(&mut self, target: Target) -> Result<u64, ImageError> {
-        match (target.space, self.0.name(target.symbol)) {
-            (Space::Outside, Some("puts")) => Ok(PUTS_AT),
-            (Space::Func, _) if target == func("f") => Ok(F_THUNK),
-            _ => Err(ImageError::Unbound { target }),
+        match target.space {
+            Space::Outside if self.0.name(target.symbol) == Some("puts") => Ok(PUTS_AT),
+            Space::Func if target == func("f") => Ok(F_THUNK),
+            Space::Func | Space::Static | Space::Vtable | Space::Tls | Space::Outside | Space::WeakOutside => {
+                Err(ImageError::Unbound { target })
+            }
         }
     }
 }
@@ -326,7 +328,9 @@ fn datum_weak_and_strong_outside_targets_round_trip_and_fill() {
                 (Space::WeakOutside, Some("puts")) => Ok(PUTS_AT),
                 (Space::WeakOutside, Some("weak_present")) => Ok(WEAK_PRESENT_AT),
                 (Space::WeakOutside, Some("weak_missing")) => Ok(0),
-                _ => Err(ImageError::Unbound { target }),
+                (Space::Func | Space::Static | Space::Vtable | Space::Tls | Space::Outside | Space::WeakOutside, Some(_) | None) => {
+                    Err(ImageError::Unbound { target })
+                }
             }
         }
     }
@@ -368,5 +372,118 @@ fn datum_weak_and_strong_outside_targets_round_trip_and_fill() {
         old.extend_from_slice(&bytes);
         old[..8].copy_from_slice(b"bzdata01");
         assert_eq!(DatumView::read(&old).err(), Some(DatumError::Magic));
+    }
+}
+
+#[test]
+fn datum_requires_canonical_padding_and_exact_section_lengths() {
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        let mut d = Datum::new_in(Place::ReadOnly, 0, alloc);
+        d.bytes.push(7);
+        d.target(func("f"));
+        let mut bytes = encode(d);
+        for offset in [10, 15, 41, 47, 49, 55] {
+            bytes[offset] = 1;
+            assert_eq!(DatumView::read(&bytes).err(), Some(DatumError::Magic));
+            bytes[offset] = 0;
+        }
+        assert!(DatumView::read(&bytes).is_ok());
+        // Each padded section size would wrap to zero on a 32-bit reader.
+        // Use a header-only control so an unrelated length mismatch cannot mask it.
+        let empty = encode(Datum::new_in(Place::ReadOnly, 0, alloc));
+        assert!(DatumView::read(&empty).is_ok());
+        for (offset, count) in [(24, u32::MAX), (28, 0x2000_0000), (32, 0x1000_0000), (36, u32::MAX)] {
+            let mut bad = LinearGuard::new(empty.clone_in(), |v| v.drop_with(alloc));
+            bad[offset..offset + 4].copy_from_slice(&count.to_le_bytes());
+            if offset == 24 {
+                bad[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+            }
+            assert!(matches!(DatumView::read(&bad), Err(DatumError::Length { .. } | DatumError::TooLarge { .. })));
+        }
+        bytes.push(0);
+        assert!(matches!(DatumView::read(&bytes), Err(DatumError::Length { .. })));
+    }
+}
+
+#[test]
+fn datum_rejects_nul_and_overlong_name_rows() {
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        let mut d = Datum::new_in(Place::ReadOnly, 0, alloc);
+        d.weak_outside("a\0b");
+        assert!(matches!(d.seal(), Err(DatumError::Names { .. })));
+
+        let mut d = Datum::new_in(Place::ReadOnly, 0, alloc);
+        d.outside("abc");
+        d.weak_outside("abc");
+        let mut bytes = encode(d);
+        let rows = 40 + 2 * 40;
+        bytes[rows + 16 + 1] = 0;
+        assert!(matches!(DatumView::read(&bytes), Err(DatumError::Names { .. })));
+        bytes[rows + 16 + 1] = b'b';
+        bytes[rows + 12..rows + 16].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(matches!(DatumView::read(&bytes), Err(DatumError::Names { .. })));
+    }
+}
+
+#[test]
+fn datum_addresses_cannot_wrap() {
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        let symbol = Symbol::of_name("p");
+        let mut d = Datum::new_in(Place::ReadOnly, 3, alloc);
+        d.bytes.extend_from_slice(&[0; 8]);
+        d.words.push(Word { at: 0, target: OWN_DATUM, addend: 8 });
+        let bytes = encode(d);
+        let view = DatumView::read(&bytes).unwrap();
+        let mut out = [0; 8];
+        assert!(matches!(
+            fill(&view, symbol, u64::MAX - 7, &mut Run, &mut out),
+            Err(FillError::Word { why: ImageError::OutOfReach { at: 0, .. }, .. })
+        ));
+        assert!(fill(&view, symbol, 8, &mut Run, &mut out).is_ok());
+        assert_eq!(u64::from_le_bytes(out), 16);
+
+        let mut d = Datum::new_in(Place::ReadOnly, 3, alloc);
+        d.bytes.extend_from_slice(&[0; 16]);
+        let target = d.target(func("f"));
+        d.words.push(Word { at: 0, target, addend: i64::MIN });
+        let bytes = encode(d);
+        let view = DatumView::read(&bytes).unwrap();
+        let mut out = [0; 16];
+        assert!(matches!(
+            fill(&view, symbol, 8, &mut Run, &mut out),
+            Err(FillError::Word { why: ImageError::OutOfReach { at: 0, .. }, .. })
+        ));
+        assert!(matches!(
+            fill(&view, symbol, u64::MAX - 7, &mut Run, &mut out),
+            Err(FillError::Word { why: ImageError::OutOfReach { at, .. }, .. }) if at == u64::MAX - 7
+        ));
+    }
+}
+
+#[test]
+#[should_panic(expected = "datum target index out of range")]
+fn target_row_stride_cannot_wrap() {
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        let mut d = Datum::new_in(Place::ReadOnly, 0, alloc);
+        d.target(func("f"));
+        let bytes = encode(d);
+        DatumView::read(&bytes).unwrap().target(usize::MAX / 8 + 1);
+    }
+}
+
+#[test]
+#[should_panic(expected = "datum word index out of range")]
+fn word_row_stride_cannot_wrap() {
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        let mut d = Datum::new_in(Place::ReadOnly, 3, alloc);
+        d.bytes.extend_from_slice(&[0; 8]);
+        d.words.push(Word { at: 0, target: OWN_DATUM, addend: 0 });
+        let bytes = encode(d);
+        DatumView::read(&bytes).unwrap().word(usize::MAX / 16 + 1);
     }
 }

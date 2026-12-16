@@ -24,7 +24,8 @@ pub const BL: (u32, u32) = (0xFC00_0000, 0x9400_0000);
 
 /// `n` rounded up to a multiple of `to`, a power of two.
 pub fn up(n: u64, to: u64) -> u64 {
-    (n + to - 1) & !(to - 1)
+    assert!(to.is_power_of_two(), "alignment must be a power of two");
+    n.checked_add(to - 1).expect("aligned offset exceeds u64") & !(to - 1)
 }
 
 /// The little-endian word at `at`; the caller checked `at + 4 <= code.len()`.
@@ -40,12 +41,22 @@ pub fn write32(code: &mut [u8], at: u64, value: u32) {
 }
 
 /// The instruction at `at`, refused unless it is the `want` the site says.
+/// A generic `LDR64` relocation must be relaxable to ADD. Polls use a
+/// separate, exact form because they deliberately load into XZR.
 pub fn expect(code: &[u8], at: u64, (mask, value): (u32, u32), symbol: Symbol, want: &'static str) -> Result<u32, ImageError> {
-    let inst = read32(code, at);
-    match inst & mask == value {
-        true => Ok(inst),
-        false => Err(ImageError::NotInstruction { symbol, at, want }),
+    let invalid = ImageError::NotInstruction { symbol, at, want };
+    let offset = usize::try_from(at).map_err(|_| invalid)?;
+    if at & 3 != 0 || code.len().saturating_sub(offset) < 4 {
+        return Err(invalid);
     }
+    let inst = read32(code, at);
+    if inst & mask != value {
+        return Err(invalid);
+    }
+    if (mask, value) == LDR64 && inst & 31 == 31 {
+        return Err(ImageError::NotInstruction { symbol, at, want: "a GOT load into a register other than xzr" });
+    }
+    Ok(inst)
 }
 
 /// An instruction field that cannot hold its target: the instruction at `from` (`what`: which
@@ -96,8 +107,11 @@ const fn sign_extend(value: u32, bits: u32) -> i64 {
 /// 4 KiB page of `to` (A64 "ADRP": `Xd = (PC & ~0xFFF) + (imm21 << 12)`), or [`OutOfReach`] when
 /// the pages are not within the signed 21-bit field (plus or minus 4 GiB).
 pub const fn adrp_to(inst: u32, pc: u64, to: u64) -> Result<u32, OutOfReach> {
+    if inst & ADRP.0 != ADRP.1 {
+        return Err(OutOfReach { what: "expected adrp instruction", from: pc, to });
+    }
     let pages = (to >> 12).cast_signed() - (pc >> 12).cast_signed();
-    if pages < -(1i64 << 20) || pages >= (1i64 << 20) {
+    if pc & 3 != 0 || pages < -(1i64 << 20) || pages >= (1i64 << 20) {
         return Err(OutOfReach { what: ADRP_REACH, from: pc, to });
     }
     let imm = low_u32(pages.cast_unsigned()) & 0x1F_FFFF;
@@ -106,13 +120,34 @@ pub const fn adrp_to(inst: u32, pc: u64, to: u64) -> Result<u32, OutOfReach> {
 
 /// The low 12 bits of `to`, scaled by the access size `1 << scale_log2`, into imm12 (bits
 /// 10..21) of an `add` (scale 0) or an `ldr`/`str` (unsigned offset) `inst`; `None` when the low
-/// bits are not a multiple of the access size, which the field cannot say.
+/// bits are not a multiple of the access size or the relocation disagrees with the opcode.
 pub const fn lo12(inst: u32, to: u64, scale_log2: u8) -> Option<u32> {
+    let scale = if inst & 0x1FC0_0000 == 0x1100_0000 {
+        // ADD/SUB immediate, either width, with or without flags. The shift must be zero.
+        0
+    } else if inst & LDST_UIMM.0 == LDST_UIMM.1 {
+        let size = (inst >> 30).to_le_bytes()[0];
+        let opc = (inst >> 22) & 3;
+        if inst & (1 << 26) != 0 && opc >= 2 {
+            // SIMD Q uses size=00. For integer loads opc[1] instead selects sign extension.
+            if size != 0 {
+                return None;
+            }
+            4
+        } else {
+            if opc == 3 && size >= 2 {
+                return None;
+            }
+            size
+        }
+    } else {
+        return None;
+    };
     let low = low_u32(to) & 0xFFF;
-    if low & ((1u32 << scale_log2) - 1) != 0 {
+    if scale_log2 != scale || low & ((1u32 << scale) - 1) != 0 {
         return None;
     }
-    Some((inst & !(0xFFF << 10)) | ((low >> scale_log2) << 10))
+    Some((inst & !(0xFFF << 10)) | ((low >> scale) << 10))
 }
 
 /// [`adrp_to`] in a placed function `symbol`: its refusal names the function and the site.
@@ -122,23 +157,24 @@ pub fn adrp(inst: u32, pc: u64, to: u64, symbol: Symbol) -> Result<u32, ImageErr
 
 /// `ldr Xt, [Xn, #lo12(to)]`; `to` is 8-aligned (an import word).
 pub fn ldr_lo12(inst: u32, to: u64) -> u32 {
-    (inst & !(0xFFF << 10)) | (((low_u32(to) & 0xFFF) >> 3) << 10)
+    assert!(inst & LDR64.0 == LDR64.1, "expected 64-bit ldr");
+    lo12(inst, to, 3).expect("64-bit import word must be 8-aligned")
 }
 
 /// `add Xd, Xn, #lo12(to)`, from an `add` or from the `ldr` it replaces (same registers).
 pub fn add_lo12(inst: u32, to: u64) -> u32 {
-    let rd = inst & 0x1F;
-    let rn = (inst >> 5) & 0x1F;
-    0x9100_0000 | ((low_u32(to) & 0xFFF) << 10) | (rn << 5) | rd
+    if inst & ADD64.0 != ADD64.1 {
+        assert!(inst & LDR64.0 == LDR64.1, "expected unshifted 64-bit add or ldr");
+        assert!(inst & 31 != 31, "relaxing ldr xzr to add would overwrite sp");
+    }
+    ADD64.1 | ((low_u32(to) & 0xFFF) << 10) | (inst & 0x3FF)
 }
 
 /// `bl to` at `pc`.
 pub fn bl(pc: u64, to: u64, symbol: Symbol) -> Result<u32, ImageError> {
-    let delta = to.cast_signed() - pc.cast_signed();
-    if delta % 4 != 0 || !(-(1i64 << 27)..(1i64 << 27)).contains(&delta) {
-        return Err(ImageError::OutOfReach { symbol, at: pc, what: "bl (128 MiB)" });
-    }
-    Ok(0x9400_0000 | (low_u32((delta >> 2).cast_unsigned()) & 0x03FF_FFFF))
+    let imm = words(pc, to, 26, "bl (128 MiB)")
+        .map_err(|e| ImageError::OutOfReach { symbol, at: pc, what: e.what })?;
+    Ok(BL.1 | imm)
 }
 
 /// Where the `bl` at `pc` goes, or `None` when `inst` is not a `bl`.
@@ -146,35 +182,28 @@ pub fn bl_target(inst: u32, pc: u64) -> Option<u64> {
     if inst & BL.0 != BL.1 {
         return None;
     }
-    // Sign-extend the 26-bit word count.
-    let words = sign_extend(inst, 26);
-    Some((pc.cast_signed() + words * 4).cast_unsigned())
+    branch_target(inst, pc)
 }
 
 /// Where the `adrp` at `pc` plus the `add` after it point, or `None` when they are not that pair.
 pub fn adrp_add_target(first: u32, second: u32, pc: u64) -> Option<u64> {
-    if first & ADRP.0 != ADRP.1 || second & ADD64.0 != ADD64.1 {
-        return None;
-    }
-    let lo = u64::from((first >> 29) & 3);
-    let hi = u64::from((first >> 5) & 0x7_FFFF);
-    // Sign-extend the 21-bit page count.
-    let pages = (((hi << 2) | lo) << 43).cast_signed() >> 43;
-    let page = ((pc >> 12).cast_signed() + pages).cast_unsigned();
-    Some((page << 12) + u64::from((second >> 10) & 0xFFF))
+    adrp_pair_target(first, second, pc, ADD64, 1)
 }
 
-/// Where the `adrp` at `pc` plus the `ldr` after it load from, or `None` when they are not that
-/// pair.
+/// Where the `adrp` at `pc` plus the `ldr` after it load from, or `None` for an unrelated pair.
 pub fn adrp_ldr_target(first: u32, second: u32, pc: u64) -> Option<u64> {
-    if first & ADRP.0 != ADRP.1 || second & LDR64.0 != LDR64.1 {
+    adrp_pair_target(first, second, pc, LDR64, 8)
+}
+
+fn adrp_pair_target(first: u32, second: u32, pc: u64, form: (u32, u32), scale: u64) -> Option<u64> {
+    let rd = first & 31;
+    // ADRP discards writes to XZR, whereas register 31 as a base denotes SP.
+    if pc & 3 != 0 || first & ADRP.0 != ADRP.1 || second & form.0 != form.1 || rd == 31 || rd != ((second >> 5) & 31) {
         return None;
     }
-    let lo = u64::from((first >> 29) & 3);
-    let hi = u64::from((first >> 5) & 0x7_FFFF);
-    let pages = (((hi << 2) | lo) << 43).cast_signed() >> 43;
-    let page = ((pc >> 12).cast_signed() + pages).cast_unsigned();
-    Some((page << 12) + u64::from((second >> 10) & 0xFFF) * 8)
+    let imm = (((first >> 5) & 0x7_FFFF) << 2) | ((first >> 29) & 3);
+    let page = plus(pc & !0xFFF, sign_extend(imm, 21) << 12)?;
+    page.checked_add(u64::from((second >> 10) & 0xFFF) * scale)
 }
 
 // The words every stub, thunk, terminator scan and fault reader writes or recognises, in one
@@ -263,21 +292,29 @@ pub const MOV_FP_SP: u32 = 0x9100_03FD;
 /// `ldp x29, x30, [sp], #16`.
 pub const LDP_FP_LR: u32 = 0xA8C1_7BFD;
 
-/// The 64-bit signed distance `to - pc`, as the branch fields read it (two's complement).
-const fn delta(pc: u64, to: u64) -> i64 {
-    to.wrapping_sub(pc).cast_signed()
+/// Check the linear image distance before narrowing. The negative limit is inclusive.
+const fn delta(pc: u64, to: u64, half: u64) -> Option<i64> {
+    let distance = pc.abs_diff(to);
+    if pc & 3 != 0 || distance > half || (to >= pc && distance == half) {
+        return None;
+    }
+    Some(to.wrapping_sub(pc).cast_signed())
 }
 
 /// `pc + delta` for a field's sign-extended offset.
-const fn plus(pc: u64, delta: i64) -> u64 {
-    pc.wrapping_add(delta.cast_unsigned())
+const fn plus(pc: u64, delta: i64) -> Option<u64> {
+    if pc & 3 != 0 {
+        return None;
+    }
+    pc.checked_add_signed(delta)
 }
 
 /// A pc-relative word offset `to - pc` in a signed `bits`-bit field of words, or `what`'s reach.
 const fn words(pc: u64, to: u64, bits: u32, what: &'static str) -> Result<u32, OutOfReach> {
-    let delta = delta(pc, to);
-    let half = 1i64 << (bits + 1);
-    if delta % 4 != 0 || delta < -half || delta >= half {
+    let Some(delta) = delta(pc, to, 1u64 << (bits + 1)) else {
+        return Err(OutOfReach { what, from: pc, to });
+    };
+    if to & 3 != 0 {
         return Err(OutOfReach { what, from: pc, to });
     }
     Ok(low_u32((delta >> 2).cast_unsigned()) & ((1u32 << bits) - 1))
@@ -341,7 +378,7 @@ pub const fn b(pc: u64, to: u64) -> Result<u32, OutOfReach> {
 /// Where the `b` or `bl` at `pc` goes, or `None` when `inst` is neither.
 pub const fn branch_target(inst: u32, pc: u64) -> Option<u64> {
     match inst & B_OR_BL.0 == B_OR_BL.1 {
-        true => Some(plus(pc, field_words(inst, 0, 26))),
+        true => plus(pc, field_words(inst, 0, 26)),
         false => None,
     }
 }
@@ -365,7 +402,7 @@ pub const fn cbnz(rt: Reg, pc: u64, to: u64) -> Result<u32, OutOfReach> {
 /// Where the `cbz`/`cbnz` (either width) or `b.cond` at `pc` goes, or `None` when it is none.
 pub const fn cond_target(inst: u32, pc: u64) -> Option<u64> {
     match inst & CB.0 == CB.1 || inst & B_COND.0 == B_COND.1 {
-        true => Some(plus(pc, field_words(inst, 5, 19))),
+        true => plus(pc, field_words(inst, 5, 19)),
         false => None,
     }
 }
@@ -380,10 +417,9 @@ pub const fn ldr_literal(rt: Reg, pc: u64, to: u64) -> Result<u32, OutOfReach> {
 
 /// `adr xD, to` at `pc`: any byte within plus or minus 1 MiB.
 pub const fn adr(rd: Reg, pc: u64, to: u64) -> Result<u32, OutOfReach> {
-    let delta = delta(pc, to);
-    if delta < -(1i64 << 20) || delta >= (1i64 << 20) {
+    let Some(delta) = delta(pc, to, 1u64 << 20) else {
         return Err(OutOfReach { what: "adr (1 MiB)", from: pc, to });
-    }
+    };
     let imm = low_u32(delta.cast_unsigned()) & 0x1F_FFFF;
     Ok(ADR.1 | ((imm & 3) << 29) | ((imm >> 2) << 5) | rd.number())
 }
@@ -394,37 +430,42 @@ pub const fn adr_target(inst: u32, pc: u64) -> Option<u64> {
         return None;
     }
     let imm = (((inst >> 5) & 0x7_FFFF) << 2) | ((inst >> 29) & 3);
-    Some(plus(pc, sign_extend(imm, 21)))
+    plus(pc, sign_extend(imm, 21))
+}
+
+const fn halfword(hw: u8, count: u8) -> u32 {
+    assert!(hw < count, "move halfword exceeds register width");
+    u32::from_le_bytes([hw, 0, 0, 0]) << 21
 }
 
 /// `movz xD, #imm16, lsl #(16 * hw)`, `hw` 0..=3.
 pub const fn movz(rd: Reg, imm16: u16, hw: u8) -> u32 {
-    MOVZ64.1 | (u32::from_le_bytes([hw & 3, 0, 0, 0]) << 21) | (widen_u16(imm16) << 5) | rd.number()
+    MOVZ64.1 | halfword(hw, 4) | (widen_u16(imm16) << 5) | rd.number()
 }
 
 /// `movk xD, #imm16, lsl #(16 * hw)`: the other 48 bits kept.
 pub const fn movk(rd: Reg, imm16: u16, hw: u8) -> u32 {
-    MOVK64.1 | (u32::from_le_bytes([hw & 3, 0, 0, 0]) << 21) | (widen_u16(imm16) << 5) | rd.number()
+    MOVK64.1 | halfword(hw, 4) | (widen_u16(imm16) << 5) | rd.number()
 }
 
 /// `movn xD, #imm16, lsl #(16 * hw)`: `!(imm16 << 16 * hw)`.
 pub const fn movn(rd: Reg, imm16: u16, hw: u8) -> u32 {
-    MOVN64.1 | (u32::from_le_bytes([hw & 3, 0, 0, 0]) << 21) | (widen_u16(imm16) << 5) | rd.number()
+    MOVN64.1 | halfword(hw, 4) | (widen_u16(imm16) << 5) | rd.number()
 }
 
 /// `movz wD, #imm16, lsl #(16 * hw)`, `hw` 0..=1 (`mov w0, #n`).
 pub const fn movz_w(rd: Reg, imm16: u16, hw: u8) -> u32 {
-    0x5280_0000 | (u32::from_le_bytes([hw & 1, 0, 0, 0]) << 21) | (widen_u16(imm16) << 5) | rd.number()
+    0x5280_0000 | halfword(hw, 2) | (widen_u16(imm16) << 5) | rd.number()
 }
 
 /// `movk wD, #imm16, lsl #(16 * hw)`, `hw` 0..=1.
 pub const fn movk_w(rd: Reg, imm16: u16, hw: u8) -> u32 {
-    0x7280_0000 | (u32::from_le_bytes([hw & 1, 0, 0, 0]) << 21) | (widen_u16(imm16) << 5) | rd.number()
+    0x7280_0000 | halfword(hw, 2) | (widen_u16(imm16) << 5) | rd.number()
 }
 
 /// `movn wD, #imm16, lsl #(16 * hw)`, `hw` 0..=1.
 pub const fn movn_w(rd: Reg, imm16: u16, hw: u8) -> u32 {
-    0x1280_0000 | (u32::from_le_bytes([hw & 1, 0, 0, 0]) << 21) | (widen_u16(imm16) << 5) | rd.number()
+    0x1280_0000 | halfword(hw, 2) | (widen_u16(imm16) << 5) | rd.number()
 }
 
 /// `value` into `xD` in the fixed four-word form (`movz` then three `movk`), the one a stub or a
@@ -479,6 +520,9 @@ const fn pair_offset(off: i32) -> Option<u32> {
 
 /// `stp xT, xT2, [xN, #off]!` (pre-index), `off` a multiple of 8 in -512..=504.
 pub const fn stp_pre(rt: Reg, rt2: Reg, rn: Reg, off: i32) -> Option<u32> {
+    if rn.0 != 31 && (rn.0 == rt.0 || rn.0 == rt2.0) {
+        return None;
+    }
     match pair_offset(off) {
         Some(imm) => Some(STP64_PRE.1 | (imm << 15) | (rt2.number() << 10) | (rn.number() << 5) | rt.number()),
         None => None,
@@ -487,6 +531,9 @@ pub const fn stp_pre(rt: Reg, rt2: Reg, rn: Reg, off: i32) -> Option<u32> {
 
 /// `ldp xT, xT2, [xN], #off` (post-index), as [`stp_pre`].
 pub const fn ldp_post(rt: Reg, rt2: Reg, rn: Reg, off: i32) -> Option<u32> {
+    if rt.0 == rt2.0 || (rn.0 != 31 && (rn.0 == rt.0 || rn.0 == rt2.0)) {
+        return None;
+    }
     match pair_offset(off) {
         Some(imm) => Some(LDP64_POST.1 | (imm << 15) | (rt2.number() << 10) | (rn.number() << 5) | rt.number()),
         None => None,
@@ -503,6 +550,9 @@ pub const fn stp(rt: Reg, rt2: Reg, rn: Reg, off: i32) -> Option<u32> {
 
 /// `ldp xT, xT2, [xN, #off]` (signed offset), as [`stp_pre`].
 pub const fn ldp(rt: Reg, rt2: Reg, rn: Reg, off: i32) -> Option<u32> {
+    if rt.0 == rt2.0 {
+        return None;
+    }
     match pair_offset(off) {
         Some(imm) => Some(0xA940_0000 | (imm << 15) | (rt2.number() << 10) | (rn.number() << 5) | rt.number()),
         None => None,

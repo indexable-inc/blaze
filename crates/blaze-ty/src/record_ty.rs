@@ -457,11 +457,11 @@ impl<'a, 's> RecordTy<'a, 's> {
                     return Err(RecordError::UpdateBaseMismatch { expected_field: sf.name });
                 }
                 Ordering::Equal => {
-                    if bf.key != sf.key {
+                    if bf.ty != sf.ty {
                         return Err(RecordError::FieldTypeMismatch {
                             field: sf.name,
-                            expected: sf.key,
-                            found: bf.key,
+                            expected: sf.ty,
+                            found: bf.ty,
                         });
                     }
                     i += 1;
@@ -496,10 +496,10 @@ impl<'a, 's> RecordTy<'a, 's> {
                 *slot = true;
             }
             if let Some(expected_field) = self.fields.get(idx) {
-                if expected_field.key != ty {
+                if expected_field.key != ty && expected_field.ty != ty {
                     return Err(RecordError::FieldTypeMismatch {
                         field: name,
-                        expected: expected_field.key,
+                        expected: expected_field.ty,
                         found: ty,
                     });
                 }
@@ -559,36 +559,10 @@ impl<'a, 's> RecordTy<'a, 's> {
         size_align: impl Fn(Ty) -> (u32, u32),
         alloc: Alloc<'b>,
     ) -> RecordLayout<'b> {
-        let n = self.fields.len();
-        let mut order: GuardedVec<'b, (usize, u32, u32)> = GuardedVec::with_capacity_in(n, alloc);
-        for (idx, field) in self.fields.iter().enumerate() {
-            let (sz, al) = size_align(field.ty);
-            let align = if al == 0 { 1 } else { al };
-            order.push((idx, sz, align));
-        }
-        // Sort by descending alignment, tie-breaking by canonical field index (deterministic).
-        order.sort_unstable_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
-
-        let mut offsets = GuardedVec::with_capacity_in(n, alloc);
-        offsets.resize(n, 0u32);
-        let mut cursor = 0u32;
-        let mut max_align = 1u32;
-        for &(idx, sz, align) in order.iter() {
-            if align > max_align {
-                max_align = align;
-            }
-            let rem = cursor % align;
-            if rem != 0 {
-                cursor = cursor.saturating_add(align - rem);
-            }
-            if let Some(off) = offsets.get_mut(idx) {
-                *off = cursor;
-            }
-            cursor = cursor.saturating_add(sz);
-        }
-        let rem = cursor % max_align;
-        let total_size = if rem == 0 { cursor } else { cursor.saturating_add(max_align - rem) };
-        RecordLayout { offsets, size: total_size, align: max_align }
+        let layout = crate::product_row::layout_fields(
+            self.fields.iter().map(|field| size_align(field.ty)), alloc,
+        );
+        RecordLayout { offsets: layout.offsets, size: layout.size, align: layout.align }
     }
 }
 
@@ -686,7 +660,7 @@ impl<'a, 's> RecordParamSig<'a, 's> {
         // Validate field names and default placement rules first.
         for f in fields {
             validate_field_name(f.name)?;
-            if f.default.is_some() {
+            if let Some(default) = f.default {
                 match ctx {
                     ParamContext::FnParam
                     | ParamContext::TraitDeclParam
@@ -697,6 +671,11 @@ impl<'a, 's> RecordParamSig<'a, 's> {
                     }
                     ParamContext::NonParam => {
                         return Err(RecordError::DefaultOutsideParam { field: f.name });
+                    }
+                }
+                if let crate::ConstKind::Value(found, _) = cx.tys.const_kind(default) {
+                    if found != f.ty {
+                        return Err(RecordError::FieldTypeMismatch { field: f.name, expected: f.ty, found });
                     }
                 }
             }
@@ -714,11 +693,9 @@ impl<'a, 's> RecordParamSig<'a, 's> {
         canon_to_decl.resize(fields.len(), 0);
 
         for (decl_index, f) in fields.iter().enumerate() {
-            let canon_index = ty.field_index(f.name).unwrap_or(0);
-            let key = ty.fields().get(canon_index).map_or(f.ty, |rf| rf.key);
-            if let Some(slot) = canon_to_decl.get_mut(canon_index) {
-                *slot = decl_index;
-            }
+            let canon_index = ty.field_index(f.name).expect("validated field is in canonical record");
+            let key = ty.fields()[canon_index].key;
+            canon_to_decl[canon_index] = decl_index;
             decl_order.push(ParamFieldEntry {
                 name: f.name,
                 ty: f.ty,
@@ -800,10 +777,10 @@ impl<'a, 's> RecordParamSig<'a, 's> {
                     return Err(RecordError::DuplicateField { name: arg.name });
                 }
                 if let Some(expected_field) = self.ty.fields().get(canon_index) {
-                    if expected_field.key != arg.ty {
+                    if expected_field.key != arg.ty && expected_field.ty != arg.ty {
                         return Err(RecordError::FieldTypeMismatch {
                             field: arg.name,
-                            expected: expected_field.key,
+                            expected: expected_field.ty,
                             found: arg.ty,
                         });
                     }
@@ -857,6 +834,78 @@ mod tests {
 
     fn make_const(cx: &mut TyCx<'_>, ty: Ty, val: u128) -> Const {
         cx.tys.const_value(ty, val)
+    }
+
+    #[test]
+    fn typed_default_must_match_parameter() {
+        let h = heap();
+        let a = h.alloc();
+        let mut cx = TyCx::new_in(a);
+        let found = Ty::uint(UintTy::U32);
+        let default = Some(make_const(&mut cx, found, 0));
+        let fields = [RecordParamField { name: "flag", ty: Ty::BOOL, default }];
+        assert_eq!(RecordParamSig::new(&mut cx, &fields, ParamContext::FnParam, a).unwrap_err(),
+            RecordError::FieldTypeMismatch { field: "flag", expected: Ty::BOOL, found });
+    }
+
+    #[test]
+    fn functional_update_cannot_lengthen_base_lifetime() {
+        let h = heap();
+        let a = h.alloc();
+        let mut cx = TyCx::new_in(a);
+        let expected = cx.tys.reference(crate::Region::STATIC, Ty::BOOL, crate::Mutability::Not);
+        let region = cx.tys.re_early_param(0);
+        let found = cx.tys.reference(region, Ty::BOOL, crate::Mutability::Not);
+        let target = RecordTy::from_fields(&mut cx, &[("x", expected)], a).unwrap();
+        let base = RecordTy::from_fields(&mut cx, &[("x", found)], a).unwrap();
+        assert!(target.same_structure(&base));
+        assert_eq!(target.check_functional_update(&[], &base, a).unwrap_err(),
+            RecordError::FieldTypeMismatch { field: "x", expected, found });
+    }
+
+    #[test]
+    fn exact_reference_type_accepted_for_calls_and_updates() {
+        let h = heap();
+        let a = h.alloc();
+        let mut cx = TyCx::new_in(a);
+        let ty = cx.tys.reference(crate::Region::STATIC, Ty::BOOL, crate::Mutability::Not);
+        let fields = [RecordParamField { name: "x", ty, default: None }];
+        let sig = RecordParamSig::new(&mut cx, &fields, ParamContext::FnParam, a).unwrap();
+        let rec = sig.record_ty();
+        assert!(rec.check_functional_update(&[("x", ty)], rec, a).is_ok());
+        assert!(sig.resolve_call(&[CallArg { name: "x", ty }], false, CallTargetKind::DirectOrTrait, a).is_ok());
+        let region = cx.tys.re_early_param(0);
+        let found = cx.tys.reference(region, Ty::BOOL, crate::Mutability::Not);
+        let mismatch = RecordError::FieldTypeMismatch { field: "x", expected: ty, found };
+        assert_eq!(rec.check_functional_update(&[("x", found)], rec, a).unwrap_err(), mismatch);
+        assert_eq!(sig.resolve_call(&[CallArg { name: "x", ty: found }], false,
+            CallTargetKind::DirectOrTrait, a).unwrap_err(), mismatch);
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid product field alignment")]
+    fn reject_zero_alignment() {
+        let h = heap();
+        let a = h.alloc();
+        RecordTy::from_erased(&[("x", Ty::BOOL)], a).unwrap().compute_layout(|_| (1, 0), a);
+    }
+
+    #[test]
+    #[should_panic(expected = "padded product exceeds u32")]
+    fn reject_tail_padding_overflow() {
+        let h = heap();
+        let a = h.alloc();
+        let rec = RecordTy::from_erased(&[("x", Ty::BOOL), ("y", Ty::STR)], a).unwrap();
+        rec.compute_layout(|ty| if ty == Ty::BOOL { (2, 2) } else { (u32::MAX - 2, 1) }, a);
+    }
+
+    #[test]
+    #[should_panic(expected = "product offset exceeds u32")]
+    fn reject_field_padding_overflow() {
+        let h = heap();
+        let a = h.alloc();
+        let rec = RecordTy::from_erased(&[("x", Ty::BOOL), ("y", Ty::STR)], a).unwrap();
+        rec.compute_layout(|_| (u32::MAX, 2), a);
     }
 
     #[test]

@@ -79,7 +79,7 @@ impl ValidRange {
     /// True if every value in `self` is contained in `outer` (`self ⊆ outer`).
     #[inline]
     pub const fn is_subset_of(self, outer: Self) -> bool {
-        self.min >= outer.min && self.max <= outer.max
+        self.is_valid() && outer.is_valid() && self.min >= outer.min && self.max <= outer.max
     }
 
     /// Tight intersection `self ∩ other`, returning `None` if disjoint or invalid.
@@ -113,7 +113,7 @@ impl ValidRange {
         }
         match (self.min.checked_add(delta), self.max.checked_add(delta)) {
             (Some(lo), Some(hi)) => Some(Self { min: lo, max: hi }),
-            _ => None,
+            (None, _) | (Some(_), None) => None,
         }
     }
 }
@@ -122,8 +122,11 @@ impl ValidRange {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FieldDecl<'a> {
     pub name: &'a str,
+    /// Native array stride, including tail padding.
     pub byte_size: u32,
     pub align: u32,
+    /// Proven source values. Negative minima require signed storage. For nonnegative
+    /// domains the caller must establish signedness if unsigned storage would fit.
     pub valid_range: Option<ValidRange>,
 }
 
@@ -196,17 +199,17 @@ pub enum LayoutError {
     TooManyFields { count: usize, max: usize },
     /// Distinct loop count in PGO profile exceeds [`MAX_LOOPS`].
     TooManyLoops { count: usize, max: usize },
-    /// Field alignment is zero or not a power of two.
+    /// Field alignment is zero, not a power of two, or incompatible with the native stride.
     InvalidAlignment { field_idx: u16, align: u32 },
     /// Cache line size is not a power of two or is smaller than 16 bytes.
     InvalidCacheLine { cache_line_bytes: u32 },
     /// Field `ValidRange` has `min > max`.
     InvalidRange { field_idx: u16, min: i64, max: i64 },
-    /// Field `ValidRange` requires more bits than `byte_size * 8`.
+    /// Source endpoints require more bits than `byte_size * 8` before biasing.
     RangeExceedsFieldWidth { field_idx: u16, required_bits: u8, field_bits: u32 },
     /// Profile sample references a field index `>= decl.fields.len()`.
     FieldIndexOutOfBounds { field_idx: u16, field_count: usize },
-    /// Byte offset or struct size overflowed `u32`.
+    /// Byte offset, struct size or rounded traffic byte count overflowed `u32`.
     LayoutOverflow,
 }
 
@@ -223,7 +226,8 @@ impl PackedField {
     const EMPTY: Self = Self { field_idx: 0, offset: 0, size: 0, align: 1 };
 }
 
-/// Hot/Cold struct splitting synthesis output.
+/// Hot/Cold struct splitting synthesis output. Parts are independently allocated
+/// and paired by index, with no embedded cold pointer in the hot stride.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HotColdPlan {
     /// True when splitting into `HotPart` + `ColdPart` reduces cache-line or working-set bytes.
@@ -298,7 +302,8 @@ pub struct BitPackedField {
     pub word_idx: u16,
     pub bit_offset: u8,
     pub bit_width: u8,
-    /// Minimum valid value subtracted before storing (`encoded = value - bias`).
+    /// Minimum valid value. Encode with `value.abs_diff(bias)`. Zero-width fields
+    /// decode directly to the bias without accessing storage.
     pub bias: i64,
 }
 
@@ -373,7 +378,7 @@ pub struct CacheTrafficReport {
     pub bytes_saved_bps: u32,
     /// Contiguous array-streaming bytes per element before optimization (AoS stride).
     pub streaming_before_bytes_per_elem: u32,
-    /// Contiguous array-streaming bytes per element after optimization (`HotPart` / SoA hot cols).
+    /// Streaming stride of the parts or columns accessed by the hottest loop.
     pub streaming_after_bytes_per_elem: u32,
     /// Percentage (`0..=100`) of streaming array bandwidth saved per element.
     pub streaming_bytes_saved_pct: u32,
@@ -411,7 +416,7 @@ pub fn synthesize_layout(
         return Err(LayoutError::TooManyFields { count: field_count, max: MAX_FIELDS });
     }
 
-    // 1. Validate fields and compute exact original Rust/C struct layout offsets.
+    // 1. Validate fields and compute declaration-order layout offsets.
     let mut orig_offsets = [0u32; MAX_FIELDS];
     let mut cursor = 0u32;
     let mut orig_align = 1u32;
@@ -419,24 +424,33 @@ pub fn synthesize_layout(
     while fi < field_count {
         let field = decl.fields[fi];
         let field_idx_u16 = u16::try_from(fi).map_err(|_| LayoutError::LayoutOverflow)?;
-        if field.align == 0 || !field.align.is_power_of_two() {
+        if !field.align.is_power_of_two() || field.byte_size % field.align != 0 {
             return Err(LayoutError::InvalidAlignment {
                 field_idx: field_idx_u16,
                 align: field.align,
             });
         }
         if let Some(range) = field.valid_range {
-            let bits = range.required_bits().ok_or(LayoutError::InvalidRange {
-                field_idx: field_idx_u16,
-                min: range.min,
-                max: range.max,
-            })?;
-            let field_bits = field.byte_size.saturating_mul(8);
-            if u32::from(bits) > field_bits {
+            if !range.is_valid() {
+                return Err(LayoutError::InvalidRange {
+                    field_idx: field_idx_u16,
+                    min: range.min,
+                    max: range.max,
+                });
+            }
+            // Biasing can make even impossible native endpoints look cheap. A
+            // signed domain needs a sign bit plus both endpoint magnitudes
+            // (complement negative endpoints for two's complement).
+            let bits = if range.min < 0 {
+                65 - (!range.min).max(range.max).leading_zeros()
+            } else {
+                (64 - range.max.leading_zeros()).max(1)
+            };
+            if u64::from(bits) > u64::from(field.byte_size) * 8 {
                 return Err(LayoutError::RangeExceedsFieldWidth {
                     field_idx: field_idx_u16,
-                    required_bits: bits,
-                    field_bits,
+                    required_bits: u8::try_from(bits).map_err(|_| LayoutError::LayoutOverflow)?,
+                    field_bits: field.byte_size * 8,
                 });
             }
         }
@@ -621,27 +635,29 @@ pub fn synthesize_layout(
         &field_weights,
         &is_hot,
         config,
-    );
+    )?;
 
     // 7. Compute exact analytical cache-line traffic before vs after optimization.
-    let traffic = compute_cache_traffic(
+    let (traffic, split_stride) = compute_cache_traffic(
         decl,
         &orig_offsets,
         orig_struct_bytes,
         &hot_fields[..hot_len],
         hot_part_bytes,
         &cold_fields[..cold_len],
+        cold_part_bytes,
         loop_count,
+        &loop_ids,
         &loop_field_weights,
         &is_hot,
         &soa,
         config.cache_line_bytes,
-    );
+    )?;
 
     let split_recommended = hot_len > 0
         && cold_len > 0
         && (traffic.after_lines_per_iter < traffic.before_lines_per_iter
-            || hot_part_bytes < orig_struct_bytes);
+            || split_stride < orig_struct_bytes);
 
     let hot_cold = HotColdPlan {
         split_recommended,
@@ -752,6 +768,7 @@ fn order_by_affinity_clusters(
         ordered[out_len] = seed_field;
         out_len += 1;
         let mut cluster_bytes = fields[seed_field].byte_size;
+        let mut affinity_sums = [0u64; MAX_FIELDS];
 
         // Greedily add remaining fields with highest affinity to the current cluster while
         // fitting within one cache line.
@@ -762,13 +779,12 @@ fn order_by_affinity_clusters(
             while cand_i < len {
                 if !used[cand_i] {
                     let cand_f = indices[cand_i];
-                    if cluster_bytes.saturating_add(fields[cand_f].byte_size) <= cache_line_bytes {
-                        let mut aff_sum = 0u64;
-                        let mut k = cluster_start;
-                        while k < out_len {
-                            aff_sum = aff_sum.saturating_add(affinity[cand_f][ordered[k]]);
-                            k += 1;
-                        }
+                    if fields[cand_f].byte_size <= cache_line_bytes - cluster_bytes {
+                        // Remaining space only shrinks. Each eligible candidate
+                        // has already seen every member except the newest one.
+                        let aff_sum = affinity_sums[cand_f]
+                            .saturating_add(affinity[cand_f][ordered[out_len - 1]]);
+                        affinity_sums[cand_f] = aff_sum;
                         let better = match next_pos {
                             None => true,
                             Some(prev_pos) => {
@@ -864,8 +880,8 @@ fn synthesize_bit_pack(fields: &[FieldDecl<'_>]) -> Result<BitPackPlan, LayoutEr
                     });
                 }
             };
-            let native_bits = fields[fi].byte_size.saturating_mul(8);
-            if u32::from(bits) < native_bits {
+            let native_bits = u64::from(fields[fi].byte_size) * 8;
+            if u64::from(bits) < native_bits {
                 candidates[cand_count] = (fi, bits, range.min);
                 cand_count += 1;
                 original_bounded_bytes = original_bounded_bytes.saturating_add(fields[fi].byte_size);
@@ -925,8 +941,9 @@ fn synthesize_bit_pack(fields: &[FieldDecl<'_>]) -> Result<BitPackPlan, LayoutEr
                 w
             }
         };
-        let bit_offset = words[target_w].bits_used;
-        let new_used = bit_offset.saturating_add(width);
+        let used = words[target_w].bits_used;
+        let bit_offset = if width == 0 { 0 } else { used };
+        let new_used = used + width;
         words[target_w].bits_used = new_used;
         words[target_w].container_bytes = container_bytes_for_bits(new_used);
         words[target_w].field_count = words[target_w].field_count.saturating_add(1);
@@ -972,7 +989,7 @@ fn synthesize_soa(
     field_weights: &[u64; MAX_FIELDS],
     is_hot: &[bool; MAX_FIELDS],
     config: &LayoutConfig,
-) -> SoaPlan {
+) -> Result<SoaPlan, LayoutError> {
     let field_count = decl.fields.len();
 
     // Find hottest loop (by maximum field weight inside that loop).
@@ -988,7 +1005,11 @@ fn synthesize_soa(
             }
             fi += 1;
         }
-        if loop_w > hottest_loop_weight {
+        let wins_tie = match hottest_loop_slot {
+            Some(slot) => loop_w == hottest_loop_weight && loop_ids[li] < loop_ids[slot],
+            None => false,
+        };
+        if loop_w > hottest_loop_weight || wins_tie {
             hottest_loop_weight = loop_w;
             hottest_loop_slot = Some(li);
         }
@@ -1013,14 +1034,13 @@ fn synthesize_soa(
     let touched_bytes_bps = if orig_struct_bytes == 0 {
         10_000
     } else {
-        let bps = u64::from(touched_bytes)
-            .saturating_mul(10_000)
-            .checked_div(u64::from(orig_struct_bytes))
-            .unwrap_or(10_000);
-        u32::try_from(bps).unwrap_or(10_000).min(10_000)
+        let bps = u64::from(touched_bytes) * 10_000 / u64::from(orig_struct_bytes);
+        u32::try_from(bps).map_err(|_| LayoutError::LayoutOverflow)?
     };
 
     let promoted = hottest_loop_slot.is_some()
+        && decl.array_len_hint > 1
+        && decl.fields.iter().all(|field| field.byte_size != 0)
         && decl.array_len_hint >= config.min_soa_array_len
         && touched_bytes > 0
         && touched_bytes_bps < config.soa_touched_threshold_bps;
@@ -1029,7 +1049,7 @@ fn synthesize_soa(
     let mut columns = [SoaColumn::EMPTY; MAX_FIELDS];
     let mut fi = 0usize;
     while fi < field_count {
-        let f_u16 = u16::try_from(fi).unwrap_or(u16::MAX);
+        let f_u16 = u16::try_from(fi).map_err(|_| LayoutError::LayoutOverflow)?;
         columns[fi] = SoaColumn {
             field_idx: f_u16,
             elem_bytes: decl.fields[fi].byte_size,
@@ -1064,7 +1084,7 @@ fn synthesize_soa(
 
     let soa_bytes_per_iter = if promoted { touched_bytes } else { orig_struct_bytes };
 
-    SoaPlan {
+    Ok(SoaPlan {
         promoted,
         hottest_loop_id,
         touched_bytes,
@@ -1074,7 +1094,7 @@ fn synthesize_soa(
         soa_bytes_per_iter,
         columns,
         column_count: field_count,
-    }
+    })
 }
 
 fn count_distinct_lines(
@@ -1124,12 +1144,14 @@ fn compute_cache_traffic(
     hot_fields: &[PackedField],
     hot_part_bytes: u32,
     cold_fields: &[PackedField],
+    cold_part_bytes: u32,
     loop_count: usize,
+    loop_ids: &[u32; MAX_LOOPS],
     loop_field_weights: &[[u64; MAX_FIELDS]; MAX_LOOPS],
     is_hot: &[bool; MAX_FIELDS],
     soa: &SoaPlan,
     cache_line_bytes: u32,
-) -> CacheTrafficReport {
+) -> Result<(CacheTrafficReport, u32), LayoutError> {
     let field_count = decl.fields.len();
 
     // Map each field index to its new offset inside HotPart or ColdPart.
@@ -1144,6 +1166,8 @@ fn compute_cache_traffic(
     let mut weighted_before_lines = 0u128;
     let mut weighted_after_lines = 0u128;
     let mut total_loop_weight = 0u128;
+    // With no positive samples, every field belongs to the hot part.
+    let mut split_stride = hot_part_bytes;
 
     let mut li = 0usize;
     while li < loop_count {
@@ -1184,6 +1208,11 @@ fn compute_cache_traffic(
         }
 
         if loop_w > 0 {
+            if loop_ids[li] == soa.hottest_loop_id {
+                let hot = if after_hot_cnt > 0 { hot_part_bytes } else { 0 };
+                let cold = if after_cold_cnt > 0 { cold_part_bytes } else { 0 };
+                split_stride = hot.checked_add(cold).ok_or(LayoutError::LayoutOverflow)?;
+            }
             let before_l = count_distinct_lines(&mut before_intervals, before_cnt);
             let after_l = count_distinct_lines(&mut after_hot_intervals, after_hot_cnt)
                 .saturating_add(count_distinct_lines(&mut after_cold_intervals, after_cold_cnt));
@@ -1196,35 +1225,30 @@ fn compute_cache_traffic(
     }
 
     let (before_lines_per_iter, after_lines_per_iter) = if total_loop_weight == 0 {
-        let lines = orig_struct_bytes.div_ceil(cache_line_bytes);
-        (lines, lines)
+        (orig_struct_bytes.div_ceil(cache_line_bytes), hot_part_bytes.div_ceil(cache_line_bytes))
     } else {
         let b = weighted_before_lines.div_ceil(total_loop_weight);
         let a = weighted_after_lines.div_ceil(total_loop_weight);
         (
-            u32::try_from(b).unwrap_or(u32::MAX),
-            u32::try_from(a).unwrap_or(u32::MAX),
+            u32::try_from(b).map_err(|_| LayoutError::LayoutOverflow)?,
+            u32::try_from(a).map_err(|_| LayoutError::LayoutOverflow)?,
         )
     };
 
-    let before_traffic_bytes_per_iter = before_lines_per_iter.saturating_mul(cache_line_bytes);
-    let after_traffic_bytes_per_iter = after_lines_per_iter.saturating_mul(cache_line_bytes);
+    let before_traffic_bytes_per_iter = before_lines_per_iter
+        .checked_mul(cache_line_bytes).ok_or(LayoutError::LayoutOverflow)?;
+    let after_traffic_bytes_per_iter = after_lines_per_iter
+        .checked_mul(cache_line_bytes).ok_or(LayoutError::LayoutOverflow)?;
 
     let (bytes_saved_bps, bytes_saved_pct) =
-        compute_savings_bps_pct(before_traffic_bytes_per_iter, after_traffic_bytes_per_iter);
+        compute_savings_bps_pct(before_traffic_bytes_per_iter, after_traffic_bytes_per_iter)?;
 
     let streaming_before_bytes_per_elem = orig_struct_bytes;
-    let streaming_after_bytes_per_elem = if soa.promoted {
-        soa.soa_bytes_per_iter
-    } else if hot_part_bytes > 0 {
-        hot_part_bytes
-    } else {
-        orig_struct_bytes
-    };
+    let streaming_after_bytes_per_elem = if soa.promoted { soa.soa_bytes_per_iter } else { split_stride };
     let (_, streaming_bytes_saved_pct) =
-        compute_savings_bps_pct(streaming_before_bytes_per_elem, streaming_after_bytes_per_elem);
+        compute_savings_bps_pct(streaming_before_bytes_per_elem, streaming_after_bytes_per_elem)?;
 
-    CacheTrafficReport {
+    let traffic = CacheTrafficReport {
         cache_line_bytes,
         before_lines_per_iter,
         after_lines_per_iter,
@@ -1235,19 +1259,118 @@ fn compute_cache_traffic(
         streaming_before_bytes_per_elem,
         streaming_after_bytes_per_elem,
         streaming_bytes_saved_pct,
-    }
+    };
+    Ok((traffic, split_stride))
 }
 
-fn compute_savings_bps_pct(before: u32, after: u32) -> (u32, u32) {
+fn compute_savings_bps_pct(before: u32, after: u32) -> Result<(u32, u32), LayoutError> {
     if before == 0 || after >= before {
-        return (0, 0);
+        return Ok((0, 0));
     }
     let saved = before - after;
-    let bps_u64 = u64::from(saved)
-        .saturating_mul(10_000)
-        .checked_div(u64::from(before))
-        .unwrap_or(0);
-    let bps = u32::try_from(bps_u64).unwrap_or(10_000).min(10_000);
+    let bps_u64 = u64::from(saved) * 10_000 / u64::from(before);
+    let bps = u32::try_from(bps_u64).map_err(|_| LayoutError::LayoutOverflow)?;
     let pct = bps / 100;
-    (bps, pct)
+    Ok((bps, pct))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BYTE: FieldDecl<'static> = FieldDecl {
+        name: "value", byte_size: 1, align: 1, valid_range: None,
+    };
+
+    fn plan(fields: &[FieldDecl<'_>], profile: &[FieldAccessProfile]) -> Result<LayoutPlan, LayoutError> {
+        let decl = TypeDecl { name: "Row", module_path: "test", fields, array_len_hint: 64 };
+        synthesize_layout(&decl, profile, &LayoutConfig::standard_64b())
+    }
+
+    #[test]
+    fn biased_width_does_not_prove_native_representability() {
+        let invalid = ValidRange { min: 1, max: 0 };
+        assert!(!invalid.is_subset_of(ValidRange { min: 0, max: 1 }));
+        for (min, max) in [(-129, -128), (-1, 128), (256, 256)] {
+            let field = FieldDecl { valid_range: ValidRange::new(min, max), ..BYTE };
+            assert_eq!(plan(&[field], &[]), Err(LayoutError::RangeExceedsFieldWidth {
+                field_idx: 0, required_bits: 9, field_bits: 8,
+            }));
+        }
+        for (min, max) in [(-128, 127), (0, 255)] {
+            let field = FieldDecl { valid_range: ValidRange::new(min, max), ..BYTE };
+            assert!(plan(&[field], &[]).is_ok());
+        }
+    }
+
+    #[test]
+    fn constant_after_full_word_has_no_shift_or_storage_cost() {
+        let half = FieldDecl {
+            byte_size: 8, align: 8, valid_range: ValidRange::new(0, i64::from(u32::MAX)), ..BYTE
+        };
+        let constant = FieldDecl { valid_range: ValidRange::new(-1, -1), ..BYTE };
+        let packed = plan(&[half, half, constant], &[]).expect("valid bounds").bit_pack;
+        assert_eq!(packed.word_count, 1);
+        assert_eq!(packed.words[0].bits_used, 64);
+        assert_eq!(packed.fields[2].bit_width, 0);
+        assert_eq!(packed.fields[2].bit_offset, 0);
+        assert_eq!(packed.fields[2].bias, -1);
+    }
+
+    #[test]
+    fn invalid_stride_and_rounded_traffic_overflow_are_rejected() {
+        let invalid = FieldDecl { byte_size: 3, align: 2, ..BYTE };
+        assert_eq!(plan(&[invalid], &[]), Err(LayoutError::InvalidAlignment {
+            field_idx: 0, align: 2,
+        }));
+        let huge = FieldDecl { byte_size: u32::MAX, ..BYTE };
+        assert_eq!(plan(&[huge], &[]), Err(LayoutError::LayoutOverflow));
+    }
+
+    #[test]
+    fn traffic_uses_reordered_stride_and_counts_accessed_cold_parts() {
+        let aligned = FieldDecl { byte_size: 56, align: 8, ..BYTE };
+        let reordered = plan(&[BYTE, aligned, BYTE], &[]).expect("valid layout");
+        assert_eq!(reordered.traffic.before_lines_per_iter, 2);
+        assert_eq!(reordered.traffic.after_lines_per_iter, 1);
+
+        let samples = [
+            FieldAccessProfile { loop_id: 1, field_idx: 0, weight: 100 },
+            FieldAccessProfile { loop_id: 1, field_idx: 1, weight: 1 },
+        ];
+        let mixed = plan(&[BYTE, BYTE], &samples).expect("valid layout");
+        assert_eq!(mixed.traffic.streaming_after_bytes_per_elem, 2);
+        assert!(!mixed.hot_cold.split_recommended);
+    }
+
+    #[test]
+    fn cluster_selection_counts_every_previous_member() {
+        let fields = [FieldDecl { byte_size: 20, ..BYTE }; 4];
+        let mut weights = [0; MAX_FIELDS];
+        weights[..4].copy_from_slice(&[100, 80, 70, 60]);
+        let mut affinity = [[0; MAX_FIELDS]; MAX_FIELDS];
+        affinity[1][0] = 40;
+        affinity[2][0] = 25;
+        affinity[2][1] = 5;
+        affinity[3][1] = 29;
+        let mut order = [0, 1, 2, 3];
+        order_by_affinity_clusters(&mut order, &fields, &weights, &affinity, 64);
+        // 25 + 5 beats 29 for the third and final slot on line one.
+        assert_eq!(order, [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn tied_loops_choose_lowest_id_and_zero_stride_blocks_promotion() {
+        let large = FieldDecl { byte_size: 128, ..BYTE };
+        let small_loop = FieldAccessProfile { loop_id: 1, field_idx: 0, weight: 10 };
+        let large_loop = FieldAccessProfile { loop_id: 2, field_idx: 1, weight: 10 };
+        let fields = [BYTE, large];
+        let first = plan(&fields, &[large_loop, small_loop]).expect("valid layout");
+        assert_eq!(Ok(first), plan(&fields, &[small_loop, large_loop]));
+        assert!(first.soa.promoted);
+        assert_eq!(first.soa.hottest_loop_id, 1);
+        let zero = FieldDecl { byte_size: 0, ..BYTE };
+        let mixed = plan(&[BYTE, large, zero], &[small_loop]).expect("valid ZST");
+        assert!(!mixed.soa.promoted);
+    }
 }

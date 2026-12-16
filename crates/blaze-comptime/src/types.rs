@@ -12,7 +12,7 @@
 use core::fmt;
 
 use blaze_blake3::Hasher;
-use blaze_own::cap::Vec as CapVec;
+use blaze_own::cap::{BTreeMap, Vec as CapVec};
 use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, TextHead};
 
 /// Domain separator for [`SynthesizedStructKey`] derivation.
@@ -758,6 +758,12 @@ pub enum TypeSynthesisError {
     TooManyGenericArgs { count: usize, max: usize },
     /// Type graph walk exceeded [`MAX_CYCLE_DEPTH`] during cycle detection.
     DepthLimitExceeded { max_depth: usize },
+    /// The entire traversal exhausted its work budget.
+    VisitLimitExceeded { max_visits: usize },
+    /// Layout or field offset exceeds the representable byte range.
+    LayoutOverflow,
+    /// An existing type key describes a different type or metadata.
+    ConflictingTypeKey { key: TypeKey },
     /// Target type passed to a reflection helper has no reflected struct fields.
     NotAStruct { ty: ComptimeType },
     /// Indexed access (`T[K]`) or `Pick`/`Omit` referenced a field key absent on `target`,
@@ -828,6 +834,11 @@ impl fmt::Display for TypeSynthesisError {
             Self::DepthLimitExceeded { max_depth } => {
                 write!(f, "comptime type cycle check exceeded depth limit {max_depth}")
             }
+            Self::VisitLimitExceeded { max_visits } => {
+                write!(f, "comptime traversal exceeded {max_visits} visits")
+            }
+            Self::LayoutOverflow => f.write_str("comptime layout exceeds u32 byte range"),
+            Self::ConflictingTypeKey { key } => write!(f, "conflicting definitions for {key:?}"),
             Self::NotAStruct { ty } => {
                 write!(f, "comptime type handle {} has no reflected struct fields", ty.0)
             }
@@ -1003,6 +1014,8 @@ pub struct SynthesizedStructEntry {
 /// Every growing method takes `using alloc: Alloc<'_>`, and teardown runs deterministically via
 /// [`DropWith<Alloc<'_>>`].
 pub struct ComptimeTypeArena {
+    /// One canonical handle and optional row in its corresponding metadata table.
+    index: BTreeMap<TypeKey, (ComptimeType, Option<usize>)>,
     /// Parallel columns for all interned `ComptimeType` nodes.
     ty_kinds: CapVec<TypeExprKind>,
     ty_keys: CapVec<TypeKey>,
@@ -1033,6 +1046,7 @@ impl ComptimeTypeArena {
     #[inline]
     pub const fn new() -> Self {
         Self {
+            index: BTreeMap::new(),
             ty_kinds: CapVec::new(),
             ty_keys: CapVec::new(),
             generic_args: CapVec::new(),
@@ -1100,16 +1114,17 @@ impl ComptimeTypeArena {
     /// Looks up a synthesized struct entry by its [`SynthesizedStructKey`].
     #[inline]
     pub fn get_synthesized(&self, key: SynthesizedStructKey) -> Option<&SynthesizedStructEntry> {
-        self.synthesized.as_slice().iter().find(|entry| entry.key == key)
+        let row = self.index.get(&key.as_type_key())?.1?;
+        self.synthesized.as_slice().get(row).filter(|e| e.key == key)
     }
 
     /// Looks up a synthesized struct entry by its [`ComptimeType`] handle.
     #[inline]
     pub fn get_synthesized_by_ty(&self, ty: ComptimeType) -> Option<&SynthesizedStructEntry> {
-        match self.kind_of(ty)? {
-            TypeExprKind::Synthesized(key) => self.get_synthesized(key),
-            _ => None,
-        }
+        let TypeExprKind::Synthesized(key) = self.kind_of(ty)? else {
+            return None;
+        };
+        self.get_synthesized(key)
     }
 
     /// Returns all synthesized struct entries in registration order.
@@ -1127,13 +1142,14 @@ impl ComptimeTypeArena {
     /// Looks up a synthesized enum entry by its [`SynthesizedEnumKey`].
     #[inline]
     pub fn get_synthesized_enum(&self, key: SynthesizedEnumKey) -> Option<&SynthesizedEnumEntry> {
-        self.synthesized_enums.as_slice().iter().find(|entry| entry.key == key)
+        let row = self.index.get(&key.as_type_key())?.1?;
+        self.synthesized_enums.as_slice().get(row).filter(|e| e.key == key)
     }
 
     /// Looks up a synthesized enum entry by its [`ComptimeType`] handle.
     #[inline]
     pub fn get_synthesized_enum_by_ty(&self, ty: ComptimeType) -> Option<&SynthesizedEnumEntry> {
-        self.synthesized_enums.as_slice().iter().find(|entry| entry.ty == ty)
+        self.get_synthesized_enum(SynthesizedEnumKey(self.key_of(ty)?.0))
     }
 
     /// Returns all synthesized enum entries in registration order.
@@ -1203,13 +1219,18 @@ impl ComptimeTypeArena {
         self.str_at(field.doc)
     }
 
+    fn source_entry(&self, ty: ComptimeType) -> Option<&SourceStructEntry> {
+        let row = self.index.get(&self.key_of(ty)?)?.1?;
+        self.source_structs.as_slice().get(row).filter(|s| s.ty == ty)
+    }
+
     /// Returns the reflected fields (`T::FIELDS`) of either a registered source struct or a
     /// previously synthesized struct, enabling chained transforms like `Partial(SoaColumns(T))`.
     pub fn fields_of(&self, ty: ComptimeType) -> Option<&[SynthesizedField]> {
         if let Some(entry) = self.get_synthesized_by_ty(ty) {
             return Some(self.synthesized_fields(entry));
         }
-        let src = self.source_structs.as_slice().iter().find(|s| s.ty == ty)?;
+        let src = self.source_entry(ty)?;
         let lo = src.fields_start as usize;
         let hi = lo.saturating_add(src.fields_len as usize);
         self.fields.as_slice().get(lo..hi)
@@ -1220,15 +1241,12 @@ impl ComptimeTypeArena {
         if let Some(entry) = self.get_synthesized_by_ty(ty) {
             return Some(entry.repr);
         }
-        self.source_structs.as_slice().iter().find(|s| s.ty == ty).map(|s| s.repr)
+        self.source_entry(ty).map(|s| s.repr)
     }
 
     /// Returns the display name of a registered source struct (if `ty` is a source struct).
     pub fn source_struct_name_of(&self, ty: ComptimeType) -> Option<&str> {
-        self.source_structs
-            .as_slice()
-            .iter()
-            .find(|s| s.ty == ty)
+        self.source_entry(ty)
             .map(|s| self.str_at(s.name))
     }
 
@@ -1260,6 +1278,7 @@ impl ComptimeTypeArena {
     fn intern_str(&mut self, s: &str) -> Result<TextSpan, TypeSynthesisError> using alloc: Alloc<'_> {
         let start = u32::try_from(self.text.len()).map_err(|_| TypeSynthesisError::AllocFailed)?;
         let len = u32::try_from(s.len()).map_err(|_| TypeSynthesisError::AllocFailed)?;
+        start.checked_add(len).ok_or(TypeSynthesisError::AllocFailed)?;
         self.text.try_extend_from_slice(s.as_bytes())?;
         Ok(TextSpan { start, len })
     }
@@ -1270,19 +1289,12 @@ impl ComptimeTypeArena {
         kind: TypeExprKind,
         key: TypeKey,
     ) -> Result<ComptimeType, TypeSynthesisError> using alloc: Alloc<'_> {
-        // Deduplicate by exact structural TypeKey & TypeExprKind when possible.
-        for (i, (&k, &existing_kind)) in self
-            .ty_keys
-            .as_slice()
-            .iter()
-            .zip(self.ty_kinds.as_slice().iter())
-            .enumerate()
-        {
-            if k == key && existing_kind == kind {
-                if let Ok(idx) = u32::try_from(i) {
-                    return Ok(ComptimeType(idx));
-                }
-            }
+        if let Some(&(ty, _)) = self.index.get(&key) {
+            return if self.kind_of(ty) == Some(kind) {
+                Ok(ty)
+            } else {
+                Err(TypeSynthesisError::ConflictingTypeKey { key })
+            };
         }
         let id = u32::try_from(self.ty_kinds.len()).map_err(|_| TypeSynthesisError::AllocFailed)?;
         self.ty_kinds.try_push(kind).map_err(|_| TypeSynthesisError::AllocFailed)?;
@@ -1290,7 +1302,24 @@ impl ComptimeTypeArena {
             let _ = self.ty_kinds.pop();
             return Err(TypeSynthesisError::AllocFailed);
         }
+        if self.index.try_insert(key, (ComptimeType(id), None)).is_err() {
+            let _ = self.ty_keys.pop();
+            let _ = self.ty_kinds.pop();
+            return Err(TypeSynthesisError::AllocFailed);
+        }
         Ok(ComptimeType(id))
+    }
+
+    fn rollback_types(&mut self, len: usize) using alloc: Alloc<'_> {
+        while self.ty_keys.len() > len {
+            let key = self.ty_keys.pop().expect("nonempty type column");
+            self.index.remove(&key).expect("interned type in rollback range");
+        }
+        self.ty_kinds.truncate(len);
+    }
+
+    fn publish_metadata(&mut self, key: TypeKey, row: usize) {
+        self.index.get_mut(&key).expect("type already interned").1 = Some(row);
     }
 
     /// Interns a primitive type (`u32`, `f32`, `bool`, `str`, ...).
@@ -1307,25 +1336,21 @@ impl ComptimeTypeArena {
         key: TypeKey,
         name: &str,
     ) -> Result<ComptimeType, TypeSynthesisError> using alloc: Alloc<'_> {
-        for (i, (&k, &kind)) in self
-            .ty_keys
-            .as_slice()
-            .iter()
-            .zip(self.ty_kinds.as_slice().iter())
-            .enumerate()
-        {
-            if k == key {
-                if let TypeExprKind::Named { name: existing_span, .. } = kind {
-                    if self.str_at(existing_span) == name {
-                        if let Ok(idx) = u32::try_from(i) {
-                            return Ok(ComptimeType(idx));
-                        }
-                    }
+        if let Some(&(ty, _)) = self.index.get(&key) {
+            if let Some(TypeExprKind::Named { name: span, .. }) = self.kind_of(ty) {
+                if self.str_at(span) == name {
+                    return Ok(ty);
                 }
             }
+            return Err(TypeSynthesisError::ConflictingTypeKey { key });
         }
+        let saved_text = self.text.len();
         let span = self.intern_str(name)?;
-        self.push_type(TypeExprKind::Named { key, name: span }, key)
+        let result = self.push_type(TypeExprKind::Named { key, name: span }, key);
+        if result.is_err() {
+            self.text.truncate(saved_text);
+        }
+        result
     }
 
     /// Interns the canonical owned Blaze string type (`bstd::text::String` / `String`).
@@ -1415,44 +1440,36 @@ impl ComptimeTypeArena {
                 .ok_or(TypeSynthesisError::UnknownTypeHandle { field_index: i, handle: arg })?;
         }
         let key = TypeKey::of_generic(ctor_key, &arg_keys[..args.len()]);
-        for (i, (&k, &kind)) in self
-            .ty_keys
-            .as_slice()
-            .iter()
-            .zip(self.ty_kinds.as_slice().iter())
-            .enumerate()
-        {
-            if k != key {
-                continue;
-            }
-            let TypeExprKind::GenericApp {
-                ctor_key: existing_ctor,
-                ctor_name: existing_name,
-                args_start: existing_start,
-                args_len: existing_len,
-            } = kind else {
-                continue;
-            };
-            if existing_ctor == ctor_key
-                && self.str_at(existing_name) == ctor_name
-                && self.generic_args_of(existing_start, existing_len) == args
-            {
-                if let Ok(idx) = u32::try_from(i) {
-                    return Ok(ComptimeType(idx));
-                } else {
-                    return Err(TypeSynthesisError::AllocFailed);
+        if let Some(&(ty, _)) = self.index.get(&key) {
+            if let Some(TypeExprKind::GenericApp {
+                ctor_key: existing_ctor, ctor_name: existing_name, args_start, args_len,
+            }) = self.kind_of(ty) {
+                if existing_ctor == ctor_key && self.str_at(existing_name) == ctor_name
+                    && self.generic_args_of(args_start, args_len) == args
+                {
+                    return Ok(ty);
                 }
             }
+            return Err(TypeSynthesisError::ConflictingTypeKey { key });
         }
         let args_start =
             u32::try_from(self.generic_args.len()).map_err(|_| TypeSynthesisError::AllocFailed)?;
         let args_len = u32::try_from(args.len()).map_err(|_| TypeSynthesisError::AllocFailed)?;
-        self.generic_args.try_extend_from_slice(args)?;
+        args_start.checked_add(args_len).ok_or(TypeSynthesisError::AllocFailed)?;
+        let saved_text = self.text.len();
+        let saved_args = self.generic_args.len();
+        self.generic_args.try_reserve(args.len())?;
         let ctor_span = self.intern_str(ctor_name)?;
-        self.push_type(
+        self.generic_args.try_extend_from_slice(args)?;
+        let result = self.push_type(
             TypeExprKind::GenericApp { ctor_key, ctor_name: ctor_span, args_start, args_len },
             key,
-        )
+        );
+        if result.is_err() {
+            self.text.truncate(saved_text);
+            self.generic_args.truncate(saved_args);
+        }
+        result
     }
 
     /// Creates an explicit recursive placeholder referencing a struct key that has not yet been
@@ -1472,6 +1489,12 @@ impl ComptimeTypeArena {
         repr: StructRepr,
         fields: &[FieldDesc<'_>],
     ) -> Result<ComptimeType, TypeSynthesisError> using alloc: Alloc<'_> {
+        if fields.len() > MAX_SYNTHESIZED_FIELDS {
+            return Err(TypeSynthesisError::TooManyFields {
+                count: fields.len(),
+                max: MAX_SYNTHESIZED_FIELDS,
+            });
+        }
         let mut docs = LinearGuard::new(
             CapVec::<DocumentedFieldDesc<'_>>::new(),
             move |v: CapVec<DocumentedFieldDesc<'_>>| with alloc = alloc { v.free() },
@@ -1509,10 +1532,34 @@ impl ComptimeTypeArena {
                 });
             }
         }
+        if let Some(&(ty, Some(_))) = self.index.get(&key) {
+            if let Some(src) = self.source_entry(ty) {
+                let existing = self.fields_of(ty).expect("registered field range");
+                if self.str_at(src.name) == name && src.repr == repr && existing.len() == fields.len()
+                    && existing.iter().zip(fields).all(|(old, df)| {
+                        self.str_at(old.name) == df.field.name && old.ty == df.field.ty
+                            && old.vis == df.field.vis && self.field_doc(old) == df.doc
+                    })
+                {
+                    return Ok(ty);
+                }
+            }
+            return Err(TypeSynthesisError::ConflictingTypeKey { key });
+        }
+        let target = SynthesizedStructKey(key.0);
+        let mut visits = 0;
+        for (i, df) in fields.iter().enumerate() {
+            if self.check_value_embedding_cycle(df.field.ty, target, target, &mut visits)? {
+                return Err(TypeSynthesisError::SelfEmbeddingCycle {
+                    struct_key: target,
+                    field_index: i,
+                    field_name: TextHead::of(df.field.name),
+                });
+            }
+        }
         let saved_fields = self.fields.len();
         let saved_text = self.text.len();
         let saved_kinds = self.ty_kinds.len();
-        let saved_keys = self.ty_keys.len();
 
         let commit = (|| -> Result<ComptimeType, TypeSynthesisError> {
             with alloc = alloc {
@@ -1556,14 +1603,14 @@ impl ComptimeTypeArena {
                         fields_len,
                     })
                     .map_err(|_| TypeSynthesisError::AllocFailed)?;
+                self.publish_metadata(key, self.source_structs.len() - 1);
                 Ok(ty)
             }
         })();
         if commit.is_err() {
             self.fields.truncate(saved_fields);
             self.text.truncate(saved_text);
-            self.ty_kinds.truncate(saved_kinds);
-            self.ty_keys.truncate(saved_keys);
+            self.rollback_types(saved_kinds);
         }
         commit
     }
@@ -1658,12 +1705,13 @@ impl ComptimeTypeArena {
         // Validate direct/indirect by-value self-embedding cycles BEFORE cache lookup so an
         // unresolved `PendingSelf` can never be cached or returned as a valid hit.
         let cycle_target = self_key_hint.unwrap_or(synth_key);
+        let mut visits = 0;
         for (i, f) in desc.fields.iter().enumerate() {
             if self.check_value_embedding_cycle(
                 f.ty,
                 cycle_target,
                 synth_key,
-                self_key_hint.is_none(),
+                &mut visits,
             )? {
                 return Err(TypeSynthesisError::SelfEmbeddingCycle {
                     struct_key: cycle_target,
@@ -1675,6 +1723,11 @@ impl ComptimeTypeArena {
 
         // Check memoized cache (Rule 21 / Rule 23).
         if let Some(existing) = self.get_synthesized(synth_key) {
+            for (i, field) in self.synthesized_fields(existing).iter().enumerate() {
+                if self.field_doc(field) != docs.get(i).copied().unwrap_or("") {
+                    return Err(TypeSynthesisError::ConflictingTypeKey { key: synth_key.as_type_key() });
+                }
+            }
             let ty = existing.ty;
             self.cache_hits = self.cache_hits.saturating_add(1);
             return Ok(ty);
@@ -1686,7 +1739,6 @@ impl ComptimeTypeArena {
         let saved_text = self.text.len();
         let saved_args = self.synth_arg_keys.len();
         let saved_kinds = self.ty_kinds.len();
-        let saved_keys = self.ty_keys.len();
 
         let commit = (|| -> Result<ComptimeType, TypeSynthesisError> {
             with alloc = alloc {
@@ -1735,6 +1787,7 @@ impl ComptimeTypeArena {
                         ty,
                     })
                     .map_err(|_| TypeSynthesisError::AllocFailed)?;
+                self.publish_metadata(synth_key.as_type_key(), self.synthesized.len() - 1);
                 Ok(ty)
             }
         })();
@@ -1747,8 +1800,7 @@ impl ComptimeTypeArena {
                 self.fields.truncate(saved_fields);
                 self.text.truncate(saved_text);
                 self.synth_arg_keys.truncate(saved_args);
-                self.ty_kinds.truncate(saved_kinds);
-                self.ty_keys.truncate(saved_keys);
+                self.rollback_types(saved_kinds);
                 Err(err)
             }
         }
@@ -1811,6 +1863,18 @@ impl ComptimeTypeArena {
 
         // Check memoized cache (Rule 21 / Rule 23).
         if let Some(existing) = self.get_synthesized_enum(enum_key) {
+            // A named field can acquire its reflected layout after the first KeyOf
+            // request. The enum key covers variant identities, not field offsets.
+            let variants = self.synthesized_enum_variants(existing);
+            if existing.source_struct != source_struct
+                || (source_struct.is_some() && variants.len() != field_meta.len())
+                || variants.iter().zip(field_meta).any(|(v, &(name, index, ty, key, offset))| {
+                    self.str_at(v.field_name) != name || v.field_index != index
+                        || v.field_ty != Some(ty) || v.field_ty_key != key || v.byte_offset != offset
+                })
+            {
+                return Err(TypeSynthesisError::ConflictingTypeKey { key: enum_key.as_type_key() });
+            }
             let ty = existing.ty;
             self.cache_hits = self.cache_hits.saturating_add(1);
             return Ok(ty);
@@ -1820,7 +1884,6 @@ impl ComptimeTypeArena {
         let saved_text = self.text.len();
         let saved_args = self.synth_arg_keys.len();
         let saved_kinds = self.ty_kinds.len();
-        let saved_keys = self.ty_keys.len();
 
         let commit = (|| -> Result<ComptimeType, TypeSynthesisError> {
             with alloc = alloc {
@@ -1875,6 +1938,7 @@ impl ComptimeTypeArena {
                         ty,
                     })
                     .map_err(|_| TypeSynthesisError::AllocFailed)?;
+                self.publish_metadata(enum_key.as_type_key(), self.synthesized_enums.len() - 1);
                 Ok(ty)
             }
         })();
@@ -1887,8 +1951,7 @@ impl ComptimeTypeArena {
                 self.enum_variants.truncate(saved_variants);
                 self.text.truncate(saved_text);
                 self.synth_arg_keys.truncate(saved_args);
-                self.ty_kinds.truncate(saved_kinds);
-                self.ty_keys.truncate(saved_keys);
+                self.rollback_types(saved_kinds);
                 Err(err)
             }
         }
@@ -1999,10 +2062,8 @@ impl ComptimeTypeArena {
         };
         match kind {
             TypeExprKind::OptionOf(inner) => inner,
-            TypeExprKind::GenericApp { ctor_name, args_start, args_len, .. } => {
-                if args_len == 1
-                    && matches!(self.str_at(ctor_name), "Option" | "core::option::Option")
-                {
+            TypeExprKind::GenericApp { ctor_key, args_start, args_len, .. } => {
+                if args_len == 1 && is_option_ctor(ctor_key) {
                     self.generic_args_of(args_start, args_len).first().copied().unwrap_or(ty)
                 } else {
                     ty
@@ -2021,18 +2082,28 @@ impl ComptimeTypeArena {
 
     /// Deterministic compile-time `(size_bytes, align_bytes)` estimate for `ty` used to compute
     /// `KeyOf<T>` field `byte_offset` metadata without machine-state dependence (Rule 21).
+    /// Returns (0, 1) for unavailable estimates. Metadata synthesis uses the fallible walk.
     pub fn deterministic_layout_of(&self, ty: ComptimeType) -> (u32, u32) {
-        self.layout_of_bounded(ty, 0)
+        self.layout_of_bounded(ty, 0, &mut 0).unwrap_or((0, 1))
     }
 
-    fn layout_of_bounded(&self, ty: ComptimeType, depth: usize) -> (u32, u32) {
+    fn layout_of_bounded(
+        &self,
+        ty: ComptimeType,
+        depth: usize,
+        visits: &mut usize,
+    ) -> Result<(u32, u32), TypeSynthesisError> {
         if depth >= MAX_CYCLE_DEPTH {
-            return (0, 1);
+            return Err(TypeSynthesisError::DepthLimitExceeded { max_depth: MAX_CYCLE_DEPTH });
         }
-        let Some(kind) = self.kind_of(ty) else {
-            return (0, 1);
-        };
-        match kind {
+        if *visits >= MAX_CYCLE_VISITS {
+            return Err(TypeSynthesisError::VisitLimitExceeded { max_visits: MAX_CYCLE_VISITS });
+        }
+        *visits += 1;
+        let kind = self.kind_of(ty).ok_or(TypeSynthesisError::UnknownTypeHandle {
+            field_index: 0, handle: ty,
+        })?;
+        Ok(match kind {
             TypeExprKind::Primitive(p) => match p {
                 PrimType::Bool | PrimType::I8 | PrimType::U8 => (1, 1),
                 PrimType::I16 | PrimType::U16 | PrimType::F16 => (2, 2),
@@ -2063,30 +2134,20 @@ impl ComptimeTypeArena {
             TypeExprKind::SliceOf(_) => (0, 1),
             TypeExprKind::VecOf(_) => (24, 8),
             TypeExprKind::ArrayOf { elem, len } => {
-                let (es, ea) = self.layout_of_bounded(elem, depth + 1);
-                let stride = align_up_u32(es, ea);
-                let count = u32::try_from(len).unwrap_or(u32::MAX);
-                (stride.saturating_mul(count), ea)
+                let (es, ea) = self.layout_of_bounded(elem, depth + 1, visits)?;
+                let stride = align_up_u32(es, ea)?;
+                let bytes = u64::from(stride).checked_mul(len)
+                    .ok_or(TypeSynthesisError::LayoutOverflow)?;
+                (u32::try_from(bytes).map_err(|_| TypeSynthesisError::LayoutOverflow)?, ea)
             }
-            TypeExprKind::OptionOf(inner) => {
-                let (is, ia) = self.layout_of_bounded(inner, depth + 1);
-                let has_niche = matches!(
-                    self.kind_of(inner),
-                    Some(
-                        TypeExprKind::RefOf { .. }
-                            | TypeExprKind::Primitive(PrimType::Bool | PrimType::Char)
-                    )
-                );
-                if has_niche {
-                    (is, ia)
-                } else {
-                    let align = ia.max(1);
-                    let total = align_up_u32(align.saturating_add(is), align);
-                    (total, align)
-                }
-            }
-            TypeExprKind::GenericApp { ctor_key, .. } => {
-                if ctor_key == TypeKey::of_named("bstd::archive::RelPtr") {
+            TypeExprKind::OptionOf(inner) => self.option_layout(inner, depth, visits)?,
+            TypeExprKind::GenericApp { ctor_key, args_start, args_len, .. } => {
+                if is_vec_ctor(ctor_key) && args_len == 1 {
+                    (24, 8)
+                } else if is_option_ctor(ctor_key) && args_len == 1 {
+                    let inner = self.generic_args_of(args_start, args_len)[0];
+                    self.option_layout(inner, depth, visits)?
+                } else if ctor_key == TypeKey::of_named("bstd::archive::RelPtr") {
                     (4, 1)
                 } else if ctor_key == TypeKey::of_named("bstd::archive::RelSlice") {
                     (8, 1)
@@ -2095,19 +2156,18 @@ impl ComptimeTypeArena {
                 }
             }
             TypeExprKind::Named { key, .. } => {
-                if let Some(en) = self.synthesized_enums.as_slice().iter().find(|e| e.key.as_type_key() == key) {
+                if let Some(en) = self.get_synthesized_enum_by_ty(ty) {
                     let count = usize::try_from(en.variants_len).unwrap_or(usize::MAX);
                     let sz = en.repr.byte_size_for_count(count);
-                    return (sz, sz.max(1));
+                    let wide = en.repr == EnumRepr::Rust && count > 1 && sz == 1
+                        && self.synthesized_enum_variants(en).iter().any(|v| v.discriminant > 255);
+                    return Ok(if wide { (2, 2) } else { (sz, sz.max(1)) });
                 }
-                if let Some(src) = self.source_structs.as_slice().iter().find(|s| s.key == key) {
-                    let lo = usize::try_from(src.fields_start).unwrap_or(usize::MAX);
-                    let len = usize::try_from(src.fields_len).unwrap_or(0);
-                    let hi = lo.saturating_add(len);
-                    let fields = self.fields.as_slice().get(lo..hi).unwrap_or(&[]);
-                    return self.struct_layout_bounded(src.repr, fields, depth + 1);
+                if let Some(src) = self.source_entry(ty) {
+                    let fields = self.fields_of(ty).ok_or(TypeSynthesisError::NotAStruct { ty })?;
+                    return self.struct_layout_bounded(src.repr, fields, depth + 1, visits);
                 }
-                if key == TypeKey::of_named("bstd::text::String") {
+                if is_string_type(key) {
                     (24, 8)
                 } else if key == TypeKey::of_named("bstd::archive::LeU16")
                     || key == TypeKey::of_named("bstd::archive::LeI16")
@@ -2131,13 +2191,29 @@ impl ComptimeTypeArena {
             TypeExprKind::Synthesized(k) => {
                 if let Some(entry) = self.get_synthesized(k) {
                     let fields = self.synthesized_fields(entry);
-                    self.struct_layout_bounded(entry.repr, fields, depth + 1)
+                    self.struct_layout_bounded(entry.repr, fields, depth + 1, visits)?
                 } else {
-                    (0, 1)
+                    return Err(TypeSynthesisError::NotAStruct { ty });
                 }
             }
-            TypeExprKind::PendingSelf(_) => (0, 1),
+            TypeExprKind::PendingSelf(_) => return Err(TypeSynthesisError::NotAStruct { ty }),
+        })
+    }
+
+    fn option_layout(
+        &self,
+        inner: ComptimeType,
+        depth: usize,
+        visits: &mut usize,
+    ) -> Result<(u32, u32), TypeSynthesisError> {
+        let (size, align) = self.layout_of_bounded(inner, depth + 1, visits)?;
+        if matches!(self.kind_of(inner), Some(
+            TypeExprKind::RefOf { .. } | TypeExprKind::Primitive(PrimType::Bool | PrimType::Char)
+        )) {
+            return Ok((size, align));
         }
+        let tagged = align.checked_add(size).ok_or(TypeSynthesisError::LayoutOverflow)?;
+        Ok((align_up_u32(tagged, align)?, align))
     }
 
     fn struct_layout_bounded(
@@ -2145,11 +2221,12 @@ impl ComptimeTypeArena {
         repr: StructRepr,
         fields: &[SynthesizedField],
         depth: usize,
-    ) -> (u32, u32) {
+        visits: &mut usize,
+    ) -> Result<(u32, u32), TypeSynthesisError> {
         let mut offset = 0u32;
         let mut max_align = 1u32;
         for f in fields {
-            let (sz, raw_align) = self.layout_of_bounded(f.ty, depth);
+            let (sz, raw_align) = self.layout_of_bounded(f.ty, depth, visits)?;
             let align = match repr {
                 StructRepr::Packed => 1,
                 StructRepr::Rust | StructRepr::C | StructRepr::Wire => raw_align.max(1),
@@ -2157,9 +2234,10 @@ impl ComptimeTypeArena {
             if align > max_align {
                 max_align = align;
             }
-            offset = align_up_u32(offset, align).saturating_add(sz);
+            offset = align_up_u32(offset, align)?.checked_add(sz)
+                .ok_or(TypeSynthesisError::LayoutOverflow)?;
         }
-        (align_up_u32(offset, max_align), max_align)
+        Ok((align_up_u32(offset, max_align)?, max_align))
     }
 
     fn unknown_field_key_error(
@@ -2195,54 +2273,48 @@ impl ComptimeTypeArena {
     /// Iterative by-value reachability check for recursive self-embedding cycles.
     ///
     /// Indirection (`RefOf`, `SliceOf`, `VecOf`) provides heap/pointer indirection and breaks
-    /// infinite-size cycles; value containers (`OptionOf`, `ArrayOf` with `len > 0`, `GenericApp`,
+    /// infinite-size cycles; value containers (`OptionOf`, `ArrayOf`, `GenericApp`,
     /// nested `Synthesized`, and registered reflected `Named` structs) propagate value containment.
     fn check_value_embedding_cycle(
         &self,
         root: ComptimeType,
         target_a: SynthesizedStructKey,
         target_b: SynthesizedStructKey,
-        forbid_any_pending: bool,
+        visits: &mut usize,
     ) -> Result<bool, TypeSynthesisError> using alloc: Alloc<'_> {
         let mut stack = LinearGuard::new(
             CapVec::<(ComptimeType, usize)>::new(),
             move |v: CapVec<(ComptimeType, usize)>| with alloc = alloc { v.free() },
         );
         stack.try_push((root, 0)).map_err(|_| TypeSynthesisError::AllocFailed)?;
-        let mut visits = 0usize;
-
         while let Some((cur, depth)) = stack.pop() {
-            visits += 1;
-            if depth >= MAX_CYCLE_DEPTH || visits > MAX_CYCLE_VISITS {
+            if *visits >= MAX_CYCLE_VISITS {
+                return Err(TypeSynthesisError::VisitLimitExceeded { max_visits: MAX_CYCLE_VISITS });
+            }
+            *visits += 1;
+            if depth >= MAX_CYCLE_DEPTH {
                 return Err(TypeSynthesisError::DepthLimitExceeded { max_depth: MAX_CYCLE_DEPTH });
             }
-            let Some(kind) = self.kind_of(cur) else {
-                continue;
-            };
+            let kind = self.kind_of(cur).ok_or(TypeSynthesisError::UnknownTypeHandle {
+                field_index: 0, handle: cur,
+            })?;
             match kind {
                 TypeExprKind::Primitive(_)
                 | TypeExprKind::RefOf { .. }
                 | TypeExprKind::SliceOf(_)
                 | TypeExprKind::VecOf(_) => {}
                 TypeExprKind::Named { key, .. } => {
-                    if let Some(src) = self.source_structs.as_slice().iter().find(|s| s.key == key)
-                    {
-                        let lo = src.fields_start as usize;
-                        let hi = lo.saturating_add(src.fields_len as usize);
-                        if let Some(fields) = self.fields.as_slice().get(lo..hi) {
-                            for f in fields {
-                                stack
-                                    .try_push((f.ty, depth + 1))
-                                    .map_err(|_| TypeSynthesisError::AllocFailed)?;
-                            }
+                    if key == target_a.as_type_key() || key == target_b.as_type_key() {
+                        return Ok(true);
+                    }
+                    if let Some(fields) = self.fields_of(cur) {
+                        for f in fields {
+                            stack.try_push((f.ty, depth + 1))
+                                .map_err(|_| TypeSynthesisError::AllocFailed)?;
                         }
                     }
                 }
-                TypeExprKind::PendingSelf(k) => {
-                    if forbid_any_pending || k == target_a || k == target_b {
-                        return Ok(true);
-                    }
-                }
+                TypeExprKind::PendingSelf(_) => return Ok(true),
                 TypeExprKind::Synthesized(k) => {
                     if k == target_a || k == target_b {
                         return Ok(true);
@@ -2255,20 +2327,14 @@ impl ComptimeTypeArena {
                         }
                     }
                 }
-                TypeExprKind::OptionOf(inner) => {
+                // Even a zero-length array depends on the element alignment.
+                TypeExprKind::OptionOf(inner) | TypeExprKind::ArrayOf { elem: inner, .. } => {
                     stack
                         .try_push((inner, depth + 1))
                         .map_err(|_| TypeSynthesisError::AllocFailed)?;
                 }
-                TypeExprKind::ArrayOf { elem, len } => {
-                    if len > 0 {
-                        stack
-                            .try_push((elem, depth + 1))
-                            .map_err(|_| TypeSynthesisError::AllocFailed)?;
-                    }
-                }
-                TypeExprKind::GenericApp { ctor_key, ctor_name, args_start, args_len } => {
-                    if !is_indirect_generic_ctor(self, ctor_key, ctor_name) {
+                TypeExprKind::GenericApp { ctor_key, args_start, args_len, .. } => {
+                    if !is_indirect_generic_ctor(ctor_key) {
                         for &arg in self.generic_args_of(args_start, args_len) {
                             stack
                                 .try_push((arg, depth + 1))
@@ -2287,7 +2353,7 @@ impl ComptimeTypeArena {
         ty: ComptimeType,
         out: &mut CapVec<u8>,
     ) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
-        self.format_type_name_bounded(ty, out, 0)
+        self.format_type_name_bounded(ty, out, 0, &mut 0)
     }
 
     fn format_type_name_bounded(
@@ -2295,7 +2361,12 @@ impl ComptimeTypeArena {
         ty: ComptimeType,
         out: &mut CapVec<u8>,
         depth: usize,
+        visits: &mut usize,
     ) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
+        if *visits >= MAX_CYCLE_VISITS {
+            return out.try_extend_from_slice(b"...");
+        }
+        *visits += 1;
         if depth >= MAX_CYCLE_DEPTH {
             return out.try_extend_from_slice(b"...");
         }
@@ -2309,26 +2380,26 @@ impl ComptimeTypeArena {
             }
             TypeExprKind::OptionOf(inner) => {
                 out.try_extend_from_slice(b"Option<")?;
-                self.format_type_name_bounded(inner, out, depth + 1)?;
+                self.format_type_name_bounded(inner, out, depth + 1, visits)?;
                 out.try_extend_from_slice(b">")
             }
             TypeExprKind::SliceOf(inner) => {
                 out.try_extend_from_slice(b"[")?;
-                self.format_type_name_bounded(inner, out, depth + 1)?;
+                self.format_type_name_bounded(inner, out, depth + 1, visits)?;
                 out.try_extend_from_slice(b"]")
             }
             TypeExprKind::VecOf(inner) => {
                 out.try_extend_from_slice(b"Vec<")?;
-                self.format_type_name_bounded(inner, out, depth + 1)?;
+                self.format_type_name_bounded(inner, out, depth + 1, visits)?;
                 out.try_extend_from_slice(b">")
             }
             TypeExprKind::RefOf { mutable, inner } => {
                 out.try_extend_from_slice(if mutable { b"&mut " } else { b"&" })?;
-                self.format_type_name_bounded(inner, out, depth + 1)
+                self.format_type_name_bounded(inner, out, depth + 1, visits)
             }
             TypeExprKind::ArrayOf { elem, len } => {
                 out.try_extend_from_slice(b"[")?;
-                self.format_type_name_bounded(elem, out, depth + 1)?;
+                self.format_type_name_bounded(elem, out, depth + 1, visits)?;
                 out.try_extend_from_slice(b"; ")?;
                 push_u64_decimal(len, out)?;
                 out.try_extend_from_slice(b"]")
@@ -2341,7 +2412,11 @@ impl ComptimeTypeArena {
                     if i > 0 {
                         out.try_extend_from_slice(b", ")?;
                     }
-                    self.format_type_name_bounded(arg, out, depth + 1)?;
+                    self.format_type_name_bounded(arg, out, depth + 1, visits)?;
+                    if *visits >= MAX_CYCLE_VISITS && i + 1 < args.len() {
+                        out.try_extend_from_slice(b", ...")?;
+                        break;
+                    }
                 }
                 out.try_extend_from_slice(b">")
             }
@@ -2362,6 +2437,7 @@ impl Default for ComptimeTypeArena {
 
 impl DropWith<Alloc<'_>> for ComptimeTypeArena {
     fn drop_with(self, alloc: Alloc<'_>) {
+        with alloc = alloc { self.index.free() }
         self.ty_kinds.drop_with(alloc);
         self.ty_keys.drop_with(alloc);
         self.generic_args.drop_with(alloc);
@@ -2375,50 +2451,180 @@ impl DropWith<Alloc<'_>> for ComptimeTypeArena {
     }
 }
 
-/// Validates every field identifier and rejects duplicate field names in declaration order
-/// (normalizing raw `r#` prefixes so `foo` and `r#foo` collide).
-fn validate_field_list(fields: &[FieldDesc<'_>]) -> Result<(), TypeSynthesisError> {
-    for (i, f) in fields.iter().enumerate() {
-        if let Err(reason) = validate_ident(f.name) {
-            return Err(TypeSynthesisError::InvalidFieldName {
-                field_index: i,
-                name: TextHead::of(f.name),
-                reason,
-            });
-        }
-        let norm = strip_raw_ident(f.name);
-        for (prev_idx, prev) in fields[..i].iter().enumerate() {
-            if strip_raw_ident(prev.name) == norm {
-                return Err(TypeSynthesisError::DuplicateField {
-                    name: TextHead::of(f.name),
-                    first_index: prev_idx,
-                    duplicate_index: i,
-                });
+#[cfg(test)]
+mod arena_tests {
+    use super::*;
+
+    #[test]
+    fn canonical_keys_refuse_conflicts_and_source_cycles() {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let mut a = ComptimeTypeArena::new();
+            let key = TypeKey::of_named("app::Node");
+            let node = a.named(key, "Node").unwrap();
+            assert_eq!(a.named(key, "Other"), Err(TypeSynthesisError::ConflictingTypeKey { key }));
+            let fake_box = a.generic_app(TypeKey::of_named("app::Box"), "Box", &[node]).unwrap();
+            assert!(matches!(a.register_source_struct("Node", key, StructRepr::Rust,
+                &[FieldDesc::pub_field("next", fake_box)]),
+                Err(TypeSynthesisError::SelfEmbeddingCycle { .. })));
+            let pointer = a.box_of(node).unwrap();
+            let fields = [FieldDesc::pub_field("next", pointer)];
+            for _ in 0..2 {
+                assert_eq!(a.register_source_struct("Node", key, StructRepr::Rust, &fields), Ok(node));
             }
+            assert_eq!(a.source_structs.len(), 1);
+            assert_eq!(a.register_source_struct("Node", key, StructRepr::Rust, &[]),
+                Err(TypeSynthesisError::ConflictingTypeKey { key }));
+            assert_eq!(a.field_type(node, "next"), Ok(pointer));
+            let desc = StructDesc::rust(&fields);
+            a.struct_from_with_docs(key, &[], desc, &["first"]).unwrap();
+            assert!(matches!(a.struct_from_with_docs(key, &[], desc, &["second"]),
+                Err(TypeSynthesisError::ConflictingTypeKey { .. })));
+            a.drop_with(alloc);
         }
     }
-    Ok(())
+
+    #[test]
+    fn wide_dag_charges_one_budget_and_hints_cannot_hide_pending_fields() {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let mut a = ComptimeTypeArena::new();
+            let key = TypeKey::of_named("app::Pair");
+            let mut ty = a.prim(PrimType::Bool).unwrap();
+            for _ in 0..11 {
+                ty = a.generic_app(key, "Pair", &[ty, ty]).unwrap();
+            }
+            let fields = [FieldDesc::pub_field("a", ty), FieldDesc::pub_field("b", ty)];
+            assert!(matches!(a.struct_from(key, &[], StructDesc::rust(&fields)),
+                Err(TypeSynthesisError::VisitLimitExceeded { .. })));
+            let wide = a.generic_app(key, "Pair", &[ty, ty]).unwrap();
+            let mut out = CapVec::new();
+            a.format_type_name(wide, &mut out).unwrap();
+            assert!(out.as_slice().windows(3).any(|w| w == b"..."));
+            out.free();
+            let pending = a.pending_self(SynthesizedStructKey([1; 32])).unwrap();
+            assert!(matches!(a.struct_from_with_key_hint(key, &[],
+                StructDesc::rust(&[FieldDesc::pub_field("a", pending)]),
+                Some(SynthesizedStructKey([2; 32]))),
+                Err(TypeSynthesisError::SelfEmbeddingCycle { .. })));
+            a.drop_with(alloc);
+        }
+    }
+
+    #[test]
+    fn empty_array_still_needs_the_element_layout() {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let mut a = ComptimeTypeArena::new();
+            let key = TypeKey::of_named("app::Loop");
+            let node = a.named(key, "Loop").unwrap();
+            let empty = a.array_of(node, 0).unwrap();
+            assert!(matches!(a.register_source_struct("Loop", key, StructRepr::C,
+                &[FieldDesc::pub_field("items", empty)]),
+                Err(TypeSynthesisError::SelfEmbeddingCycle { .. })));
+            a.drop_with(alloc);
+        }
+    }
+
+    #[test]
+    fn key_of_refuses_stale_offsets_after_late_reflection() {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let mut a = ComptimeTypeArena::new();
+            let key = TypeKey::of_named("app::Inner");
+            let inner = a.named(key, "Inner").unwrap();
+            let byte = a.prim(PrimType::U8).unwrap();
+            let outer = a.register_source_struct("Outer", TypeKey::of_named("app::Outer"),
+                StructRepr::C, &[FieldDesc::pub_field("first", inner),
+                    FieldDesc::pub_field("second", byte)]).unwrap();
+            let keys = a.synthesize_key_of(outer).unwrap();
+            assert_eq!(a.synthesize_key_of(outer), Ok(keys));
+            assert_eq!(a.find_key_of_field(keys, "second").unwrap().byte_offset, 8);
+            a.register_source_struct("Inner", key, StructRepr::C,
+                &[FieldDesc::pub_field("value", byte)]).unwrap();
+            let hits = a.cache_hits();
+            assert_eq!(a.synthesize_key_of(outer),
+                Err(TypeSynthesisError::ConflictingTypeKey { key: a.key_of(keys).unwrap() }));
+            assert_eq!(a.cache_hits(), hits);
+            a.drop_with(alloc);
+        }
+    }
+
+    #[test]
+    fn layout_rejects_overflow_and_sizes_sparse_enums() {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let mut a = ComptimeTypeArena::new();
+            let key = TypeKey::of_named("app::Big");
+            let word = a.prim(PrimType::U32).unwrap();
+            let huge = a.array_of(word, u64::MAX).unwrap();
+            let big = a.register_source_struct("Big", key, StructRepr::C,
+                &[FieldDesc::pub_field("data", huge)]).unwrap();
+            assert_eq!(a.synthesize_key_of(big), Err(TypeSynthesisError::LayoutOverflow));
+            let byte = a.prim(PrimType::U8).unwrap();
+            let tail = a.array_of(byte, u64::from(u32::MAX - 4)).unwrap();
+            let padded = a.register_source_struct("Padded", TypeKey::of_named("app::Padded"),
+                StructRepr::C, &[FieldDesc::pub_field("head", word),
+                    FieldDesc::pub_field("tail", tail)]).unwrap();
+            assert_eq!(a.synthesize_key_of(padded), Err(TypeSynthesisError::LayoutOverflow));
+            assert_eq!(a.synthesized_enum_count(), 0);
+            let variants = [EnumVariantDesc::unit("A", 0), EnumVariantDesc::unit("B", 256)];
+            let sparse = a.enum_from(key, &[], EnumDesc::with_repr("Sparse", EnumRepr::Rust, &variants)).unwrap();
+            assert_eq!(a.deterministic_layout_of(sparse), (2, 2));
+            let opt = a.generic_app(TypeKey::of_named("core::option::Option"), "O", &[word]).unwrap();
+            let direct = a.option_of(word).unwrap();
+            assert_eq!(a.deterministic_layout_of(opt), a.deterministic_layout_of(direct));
+            assert_eq!(a.unwrap_option_type(opt), word);
+            a.drop_with(alloc);
+        }
+    }
 }
 
-/// Validates every documented field identifier and rejects duplicate names.
+/// Validates every field identifier and reports the earliest duplicate in declaration order.
+fn validate_field_list(fields: &[FieldDesc<'_>]) -> Result<(), TypeSynthesisError> {
+    validate_field_names(fields.len(), |i| fields[i].name)
+}
+
 fn validate_documented_field_list(
     fields: &[DocumentedFieldDesc<'_>],
 ) -> Result<(), TypeSynthesisError> {
-    for (i, df) in fields.iter().enumerate() {
-        if let Err(reason) = validate_ident(df.field.name) {
+    validate_field_names(fields.len(), |i| fields[i].field.name)
+}
+
+// Sort only indices so source order and error priority never depend on sort stability.
+// All callers bound the input to MAX_SYNTHESIZED_FIELDS before validation.
+fn first_duplicate<K: Ord>(len: usize, key: impl Fn(usize) -> K) -> Option<(usize, usize)> {
+    let mut indices = [0usize; MAX_SYNTHESIZED_FIELDS];
+    let order = &mut indices[..len];
+    for (i, slot) in order.iter_mut().enumerate() {
+        *slot = i;
+    }
+    order.sort_unstable_by_key(|&i| (key(i), i));
+    order.windows(2)
+        .filter(|pair| key(pair[0]) == key(pair[1]))
+        .map(|pair| (pair[1], pair[0]))
+        .min()
+}
+
+fn validate_field_names<'a>(
+    len: usize,
+    name: impl Fn(usize) -> &'a str,
+) -> Result<(), TypeSynthesisError> {
+    let duplicate = first_duplicate(len, |i| strip_raw_ident(name(i)));
+    for i in 0..len {
+        if let Err(reason) = validate_ident(name(i)) {
             return Err(TypeSynthesisError::InvalidFieldName {
                 field_index: i,
-                name: TextHead::of(df.field.name),
+                name: TextHead::of(name(i)),
                 reason,
             });
         }
-        let norm = strip_raw_ident(df.field.name);
-        for (prev_idx, prev) in fields[..i].iter().enumerate() {
-            if strip_raw_ident(prev.field.name) == norm {
+        if let Some((duplicate_index, first_index)) = duplicate {
+            if duplicate_index == i {
                 return Err(TypeSynthesisError::DuplicateField {
-                    name: TextHead::of(df.field.name),
-                    first_index: prev_idx,
-                    duplicate_index: i,
+                    name: TextHead::of(name(i)),
+                    first_index,
+                    duplicate_index,
                 });
             }
         }
@@ -2426,13 +2632,13 @@ fn validate_documented_field_list(
     Ok(())
 }
 
-/// Validates every enum variant identifier and discriminant against `repr`, rejecting duplicate
-/// names (normalizing raw `r#`), duplicate discriminants, and out-of-range discriminants.
 fn validate_variant_list(
     variants: &[EnumVariantDesc<'_>],
     repr: EnumRepr,
 ) -> Result<(), TypeSynthesisError> {
-    let max_disc = repr.max_discriminant();
+    let names = first_duplicate(variants.len(), |i| strip_raw_ident(variants[i].name));
+    let discs = first_duplicate(variants.len(), |i| variants[i].discriminant);
+    let duplicate = names.into_iter().chain(discs).min();
     for (i, v) in variants.iter().enumerate() {
         if let Err(reason) = validate_ident(v.name) {
             return Err(TypeSynthesisError::InvalidVariantName {
@@ -2441,27 +2647,22 @@ fn validate_variant_list(
                 reason,
             });
         }
-        if v.discriminant > max_disc {
+        if v.discriminant > repr.max_discriminant() {
             return Err(TypeSynthesisError::DiscriminantOutOfRange {
                 variant_index: i,
                 discriminant: v.discriminant,
                 repr,
             });
         }
-        let norm = strip_raw_ident(v.name);
-        for (prev_idx, prev) in variants[..i].iter().enumerate() {
-            if strip_raw_ident(prev.name) == norm {
-                return Err(TypeSynthesisError::DuplicateVariant {
-                    name: TextHead::of(v.name),
-                    first_index: prev_idx,
-                    duplicate_index: i,
-                });
-            }
-            if prev.discriminant == v.discriminant {
+        if let Some((duplicate_index, first_index)) = duplicate {
+            if duplicate_index == i {
+                if names == duplicate {
+                    return Err(TypeSynthesisError::DuplicateVariant {
+                        name: TextHead::of(v.name), first_index, duplicate_index,
+                    });
+                }
                 return Err(TypeSynthesisError::DuplicateDiscriminant {
-                    discriminant: v.discriminant,
-                    first_index: prev_idx,
-                    duplicate_index: i,
+                    discriminant: v.discriminant, first_index, duplicate_index,
                 });
             }
         }
@@ -2469,35 +2670,51 @@ fn validate_variant_list(
     Ok(())
 }
 
-/// Rejects duplicate keys in `Pick`/`Omit` key slices (normalizing raw `r#`).
 fn validate_unique_keys(keys: &[&str]) -> Result<(), TypeSynthesisError> {
-    for (i, &key) in keys.iter().enumerate() {
-        let norm = strip_raw_ident(key);
-        for (prev_idx, &prev) in keys[..i].iter().enumerate() {
-            if strip_raw_ident(prev) == norm {
-                return Err(TypeSynthesisError::DuplicateFieldKey {
-                    key: TextHead::of(key),
-                    first_index: prev_idx,
-                    duplicate_index: i,
-                });
-            }
-        }
+    if let Some((duplicate_index, first_index)) =
+        first_duplicate(keys.len(), |i| strip_raw_ident(keys[i]))
+    {
+        return Err(TypeSynthesisError::DuplicateFieldKey {
+            key: TextHead::of(keys[duplicate_index]), first_index, duplicate_index,
+        });
     }
     Ok(())
 }
 
-/// Rounds `offset` up to the next multiple of `align` (saturating on overflow).
+/// Resolve requested keys once, retaining both request order and field membership.
+fn resolve_keys(
+    arena: &ComptimeTypeArena,
+    target: ComptimeType,
+    fields: &[SynthesizedField],
+    keys: &[&str],
+    positions: &mut [usize],
+) -> Result<[bool; MAX_SYNTHESIZED_FIELDS], TypeSynthesisError> {
+    let mut indices = [0usize; MAX_SYNTHESIZED_FIELDS];
+    let order = &mut indices[..fields.len()];
+    for (i, slot) in order.iter_mut().enumerate() {
+        *slot = i;
+    }
+    let name = |i: usize| strip_raw_ident(arena.str_at(fields[i].name));
+    order.sort_unstable_by_key(|&i| name(i));
+    let mut selected = [false; MAX_SYNTHESIZED_FIELDS];
+    for (index, &key) in keys.iter().enumerate() {
+        let needle = strip_raw_ident(key);
+        let Ok(at) = order.binary_search_by(|&i| name(i).cmp(needle)) else {
+            return Err(arena.unknown_field_key_error(target, key, fields));
+        };
+        positions[index] = order[at];
+        selected[order[at]] = true;
+    }
+    Ok(selected)
+}
+
+/// Align without manufacturing an unaligned offset on overflow.
 #[inline]
-const fn align_up_u32(offset: u32, align: u32) -> u32 {
-    if align <= 1 {
-        return offset;
+fn align_up_u32(offset: u32, align: u32) -> Result<u32, TypeSynthesisError> {
+    if align <= 1 || offset % align == 0 {
+        return Ok(offset);
     }
-    let rem = offset % align;
-    if rem == 0 {
-        offset
-    } else {
-        offset.saturating_add(align - rem)
-    }
+    offset.checked_add(align - offset % align).ok_or(TypeSynthesisError::LayoutOverflow)
 }
 
 /// Zero-allocation case-insensitive optimal-string-alignment (Damerau-Levenshtein) distance
@@ -2959,63 +3176,32 @@ pub fn archived_fn_key() -> TypeKey {
     TypeKey::of_named("blaze::comptime::Archived")
 }
 
-#[inline]
-fn is_string_type(arena: &ComptimeTypeArena, key: TypeKey, name: TextSpan) -> bool {
-    key == TypeKey::of_named("bstd::text::String")
-        || matches!(
-            arena.str_at(name),
-            "String"
-                | "bstd::text::String"
-                | "bstd::cap::String"
-                | "bstd::mem::String"
-                | "alloc::string::String"
-                | "std::string::String"
-        )
+// Display names are not identities. A user-defined Box<T> may store T inline.
+fn is_string_type(key: TypeKey) -> bool {
+    ["bstd::text::String", "bstd::cap::String", "bstd::mem::String",
+        "alloc::string::String", "std::string::String"]
+        .iter().any(|path| key == TypeKey::of_named(path))
 }
 
-#[inline]
-fn is_vec_ctor(arena: &ComptimeTypeArena, ctor_key: TypeKey, ctor_name: TextSpan) -> bool {
-    ctor_key == TypeKey::of_named("bstd::vec::Vec")
-        || ctor_key == TypeKey::of_named("bstd::cap::Vec")
-        || matches!(
-            arena.str_at(ctor_name),
-            "Vec" | "bstd::vec::Vec" | "bstd::cap::Vec" | "alloc::vec::Vec" | "std::vec::Vec"
-        )
+fn is_vec_ctor(key: TypeKey) -> bool {
+    ["bstd::vec::Vec", "bstd::cap::Vec", "alloc::vec::Vec", "std::vec::Vec"]
+        .iter().any(|path| key == TypeKey::of_named(path))
 }
 
-#[inline]
-fn is_box_ctor(arena: &ComptimeTypeArena, ctor_key: TypeKey, ctor_name: TextSpan) -> bool {
-    ctor_key == TypeKey::of_named("bstd::boxed::Box")
-        || ctor_key == TypeKey::of_named("bstd::cap::Box")
-        || matches!(
-            arena.str_at(ctor_name),
-            "Box"
-                | "bstd::boxed::Box"
-                | "bstd::cap::Box"
-                | "alloc::boxed::Box"
-                | "std::boxed::Box"
-        )
+fn is_box_ctor(key: TypeKey) -> bool {
+    ["bstd::boxed::Box", "bstd::cap::Box", "alloc::boxed::Box", "std::boxed::Box"]
+        .iter().any(|path| key == TypeKey::of_named(path))
 }
 
-#[inline]
-fn is_option_ctor(arena: &ComptimeTypeArena, ctor_name: TextSpan) -> bool {
-    matches!(arena.str_at(ctor_name), "Option" | "core::option::Option")
+fn is_option_ctor(key: TypeKey) -> bool {
+    key == TypeKey::of_named("core::option::Option") || key == TypeKey::of_named("std::option::Option")
 }
 
-#[inline]
-fn is_indirect_generic_ctor(
-    arena: &ComptimeTypeArena,
-    ctor_key: TypeKey,
-    ctor_name: TextSpan,
-) -> bool {
-    is_box_ctor(arena, ctor_key, ctor_name)
-        || is_vec_ctor(arena, ctor_key, ctor_name)
-        || ctor_key == TypeKey::of_named("bstd::archive::RelPtr")
-        || ctor_key == TypeKey::of_named("bstd::archive::RelSlice")
-        || matches!(
-            arena.str_at(ctor_name),
-            "RelPtr" | "bstd::archive::RelPtr" | "RelSlice" | "bstd::archive::RelSlice"
-        )
+fn is_indirect_generic_ctor(key: TypeKey) -> bool {
+    is_box_ctor(key)
+        || is_vec_ctor(key)
+        || key == TypeKey::of_named("bstd::archive::RelPtr")
+        || key == TypeKey::of_named("bstd::archive::RelSlice")
 }
 
 /// Evaluates `Borrowed<'a, T>`: rewrites `String -> &'a str`, `Vec<U> -> &'a [U]`,
@@ -3031,11 +3217,12 @@ pub fn synthesize_borrowed(
     lifetime: &str,
 ) -> Result<ComptimeType, TypeSynthesisError> using alloc: Alloc<'_> {
     let valid_lt = validate_lifetime(lifetime)?;
+    let mut visits = 0usize;
     let mut in_progress = LinearGuard::new(
         CapVec::<ComptimeType>::new(),
         move |v: CapVec<ComptimeType>| with alloc = alloc { v.free() },
     );
-    synthesize_borrowed_bounded(arena, target, valid_lt, 0, &mut in_progress)
+    synthesize_borrowed_bounded(arena, target, valid_lt, 0, &mut in_progress, &mut visits)
 }
 
 fn synthesize_borrowed_bounded(
@@ -3044,6 +3231,7 @@ fn synthesize_borrowed_bounded(
     lifetime: &str,
     depth: usize,
     in_progress: &mut CapVec<ComptimeType>,
+    visits: &mut usize,
 ) -> Result<ComptimeType, TypeSynthesisError> using alloc: Alloc<'_> {
     if depth >= MAX_CYCLE_DEPTH {
         return Err(TypeSynthesisError::DepthLimitExceeded { max_depth: MAX_CYCLE_DEPTH });
@@ -3066,7 +3254,7 @@ fn synthesize_borrowed_bounded(
     };
     in_progress.try_push(target).map_err(|r| TypeSynthesisError::from(r.why))?;
     let res = synthesize_mapped_fields(arena, fn_key, target, repr, |a, fty, al| {
-        with alloc = al { borrow_type_bounded(a, fty, lifetime, depth + 1, in_progress) }
+        with alloc = al { borrow_type_bounded(a, fty, lifetime, depth + 1, in_progress, visits) }
     });
     in_progress.pop();
     res
@@ -3078,10 +3266,15 @@ fn borrow_type_bounded(
     lifetime: &str,
     depth: usize,
     in_progress: &mut CapVec<ComptimeType>,
+    visits: &mut usize,
 ) -> Result<ComptimeType, TypeSynthesisError> using alloc: Alloc<'_> {
     if depth >= MAX_CYCLE_DEPTH {
         return Err(TypeSynthesisError::DepthLimitExceeded { max_depth: MAX_CYCLE_DEPTH });
     }
+    if *visits >= MAX_CYCLE_VISITS {
+        return Err(TypeSynthesisError::VisitLimitExceeded { max_visits: MAX_CYCLE_VISITS });
+    }
+    *visits += 1;
     let Some(kind) = arena.kind_of(ty) else {
         return Err(TypeSynthesisError::UnknownTypeHandle { field_index: 0, handle: ty });
     };
@@ -3090,12 +3283,12 @@ fn borrow_type_bounded(
         | TypeExprKind::SliceOf(_)
         | TypeExprKind::RefOf { .. }
         | TypeExprKind::PendingSelf(_) => Ok(ty),
-        TypeExprKind::Named { key, name } => {
-            if is_string_type(arena, key, name) {
+        TypeExprKind::Named { key, .. } => {
+            if is_string_type(key) {
                 let str_prim = arena.prim(PrimType::Str)?;
                 arena.ref_of(false, str_prim)
             } else if arena.fields_of(ty).is_some() {
-                synthesize_borrowed_bounded(arena, ty, lifetime, depth + 1, in_progress)
+                synthesize_borrowed_bounded(arena, ty, lifetime, depth, in_progress, visits)
             } else {
                 Ok(ty)
             }
@@ -3105,14 +3298,14 @@ fn borrow_type_bounded(
             arena.ref_of(false, slice_ty)
         }
         TypeExprKind::OptionOf(inner) => {
-            let mapped = borrow_type_bounded(arena, inner, lifetime, depth + 1, in_progress)?;
+            let mapped = borrow_type_bounded(arena, inner, lifetime, depth + 1, in_progress, visits)?;
             if mapped == inner { Ok(ty) } else { arena.option_of(mapped) }
         }
         TypeExprKind::ArrayOf { elem, len } => {
-            let mapped = borrow_type_bounded(arena, elem, lifetime, depth + 1, in_progress)?;
+            let mapped = borrow_type_bounded(arena, elem, lifetime, depth + 1, in_progress, visits)?;
             if mapped == elem { Ok(ty) } else { arena.array_of(mapped, len) }
         }
-        TypeExprKind::GenericApp { ctor_key, ctor_name, args_start, args_len } => {
+        TypeExprKind::GenericApp { ctor_key, args_start, args_len, .. } => {
             if args_len == 1 {
                 let Some(&inner) = arena.generic_args_of(args_start, args_len).first() else {
                     return Err(TypeSynthesisError::UnknownTypeHandle {
@@ -3120,13 +3313,13 @@ fn borrow_type_bounded(
                         handle: ty,
                     });
                 };
-                if is_vec_ctor(arena, ctor_key, ctor_name) {
+                if is_vec_ctor(ctor_key) {
                     let slice_ty = arena.slice_of(inner)?;
                     return arena.ref_of(false, slice_ty);
                 }
-                if is_box_ctor(arena, ctor_key, ctor_name) {
+                if is_box_ctor(ctor_key) {
                     let mapped =
-                        borrow_type_bounded(arena, inner, lifetime, depth + 1, in_progress)?;
+                        borrow_type_bounded(arena, inner, lifetime, depth + 1, in_progress, visits)?;
                     // Avoid double-referencing (`Box<String> -> &str`, `Box<Vec<U>> -> &[U]`)
                     // or unborrowable `&Borrowed<'a, Nested>` (return the borrowed view directly).
                     return match arena.kind_of(mapped) {
@@ -3146,16 +3339,16 @@ fn borrow_type_bounded(
                         | None => arena.ref_of(false, mapped),
                     };
                 }
-                if is_option_ctor(arena, ctor_name) {
+                if is_option_ctor(ctor_key) {
                     let mapped =
-                        borrow_type_bounded(arena, inner, lifetime, depth + 1, in_progress)?;
+                        borrow_type_bounded(arena, inner, lifetime, depth + 1, in_progress, visits)?;
                     return if mapped == inner { Ok(ty) } else { arena.option_of(mapped) };
                 }
             }
             Ok(ty)
         }
         TypeExprKind::Synthesized(_) => {
-            synthesize_borrowed_bounded(arena, ty, lifetime, depth + 1, in_progress)
+            synthesize_borrowed_bounded(arena, ty, lifetime, depth, in_progress, visits)
         }
     }
 }
@@ -3192,22 +3385,17 @@ pub fn synthesize_borrowed_except(
         let Some(fields) = arena.fields_of(target) else {
             return Err(TypeSynthesisError::NotAStruct { ty: target });
         };
-        for &key in owned_keys {
-            let needle = strip_raw_ident(key);
-            let exists = fields.iter().any(|f| strip_raw_ident(arena.str_at(f.name)) == needle);
-            if !exists {
-                return Err(arena.unknown_field_key_error(target, key, fields));
-            }
-        }
-        for f in fields {
-            let fname = strip_raw_ident(arena.str_at(f.name));
-            let keep_owned = owned_keys.iter().any(|&k| strip_raw_ident(k) == fname);
+        let mut positions = [0usize; MAX_SYNTHESIZED_FIELDS];
+        let selected = resolve_keys(arena, target, fields, owned_keys, &mut positions)?;
+        for (i, f) in fields.iter().enumerate() {
+            let keep_owned = selected[i];
             src_fields
                 .try_push((f.name, f.ty, f.vis, f.doc, keep_owned))
                 .map_err(|r| TypeSynthesisError::from(r.why))?;
         }
     }
 
+    let mut visits = 0usize;
     let mut in_progress = LinearGuard::new(
         CapVec::<ComptimeType>::new(),
         move |v: CapVec<ComptimeType>| with alloc = alloc { v.free() },
@@ -3224,7 +3412,7 @@ pub fn synthesize_borrowed_except(
         let new_ty = if keep_owned {
             fty
         } else {
-            borrow_type_bounded(arena, fty, valid_lt, 1, &mut in_progress)?
+            borrow_type_bounded(arena, fty, valid_lt, 1, &mut in_progress, &mut visits)?
         };
         mapped
             .try_push((name_span, new_ty, vis, doc_span))
@@ -3242,11 +3430,12 @@ pub fn synthesize_archived(
     arena: &mut ComptimeTypeArena,
     target: ComptimeType,
 ) -> Result<ComptimeType, TypeSynthesisError> using alloc: Alloc<'_> {
+    let mut visits = 0usize;
     let mut in_progress = LinearGuard::new(
         CapVec::<ComptimeType>::new(),
         move |v: CapVec<ComptimeType>| with alloc = alloc { v.free() },
     );
-    synthesize_archived_bounded(arena, target, 0, &mut in_progress)
+    synthesize_archived_bounded(arena, target, 0, &mut in_progress, &mut visits)
 }
 
 fn synthesize_archived_bounded(
@@ -3254,6 +3443,7 @@ fn synthesize_archived_bounded(
     target: ComptimeType,
     depth: usize,
     in_progress: &mut CapVec<ComptimeType>,
+    visits: &mut usize,
 ) -> Result<ComptimeType, TypeSynthesisError> using alloc: Alloc<'_> {
     if depth >= MAX_CYCLE_DEPTH {
         return Err(TypeSynthesisError::DepthLimitExceeded { max_depth: MAX_CYCLE_DEPTH });
@@ -3280,7 +3470,7 @@ fn synthesize_archived_bounded(
         fn_key,
         target,
         StructRepr::Wire,
-        |a, fty, al| with alloc = al { archive_type_bounded(a, fty, depth + 1, in_progress) },
+        |a, fty, al| with alloc = al { archive_type_bounded(a, fty, depth + 1, in_progress, visits) },
     );
     in_progress.pop();
     res
@@ -3291,10 +3481,15 @@ fn archive_type_bounded(
     ty: ComptimeType,
     depth: usize,
     in_progress: &mut CapVec<ComptimeType>,
+    visits: &mut usize,
 ) -> Result<ComptimeType, TypeSynthesisError> using alloc: Alloc<'_> {
     if depth >= MAX_CYCLE_DEPTH {
         return Err(TypeSynthesisError::DepthLimitExceeded { max_depth: MAX_CYCLE_DEPTH });
     }
+    if *visits >= MAX_CYCLE_VISITS {
+        return Err(TypeSynthesisError::VisitLimitExceeded { max_visits: MAX_CYCLE_VISITS });
+    }
+    *visits += 1;
     let Some(kind) = arena.kind_of(ty) else {
         return Err(TypeSynthesisError::UnknownTypeHandle { field_index: 0, handle: ty });
     };
@@ -3319,17 +3514,17 @@ fn archive_type_bounded(
             | PrimType::Str
             | PrimType::Never => Err(TypeSynthesisError::UnsupportedWirePrimitive { prim: p }),
         },
-        TypeExprKind::Named { key, name } => {
-            if is_string_type(arena, key, name) {
+        TypeExprKind::Named { key, .. } => {
+            if is_string_type(key) {
                 arena.named(TypeKey::of_named("bstd::archive::RelStr"), "RelStr")
             } else if arena.fields_of(ty).is_some() {
-                synthesize_archived_bounded(arena, ty, depth + 1, in_progress)
+                synthesize_archived_bounded(arena, ty, depth, in_progress, visits)
             } else {
                 Ok(ty)
             }
         }
         TypeExprKind::VecOf(inner) => {
-            let archived_inner = archive_type_bounded(arena, inner, depth + 1, in_progress)?;
+            let archived_inner = archive_type_bounded(arena, inner, depth + 1, in_progress, visits)?;
             arena.generic_app(
                 TypeKey::of_named("bstd::archive::RelSlice"),
                 "RelSlice",
@@ -3337,14 +3532,14 @@ fn archive_type_bounded(
             )
         }
         TypeExprKind::OptionOf(inner) => {
-            let archived_inner = archive_type_bounded(arena, inner, depth + 1, in_progress)?;
+            let archived_inner = archive_type_bounded(arena, inner, depth + 1, in_progress, visits)?;
             if archived_inner == inner { Ok(ty) } else { arena.option_of(archived_inner) }
         }
         TypeExprKind::ArrayOf { elem, len } => {
-            let archived_elem = archive_type_bounded(arena, elem, depth + 1, in_progress)?;
+            let archived_elem = archive_type_bounded(arena, elem, depth + 1, in_progress, visits)?;
             if archived_elem == elem { Ok(ty) } else { arena.array_of(archived_elem, len) }
         }
-        TypeExprKind::GenericApp { ctor_key, ctor_name, args_start, args_len } => {
+        TypeExprKind::GenericApp { ctor_key, args_start, args_len, .. } => {
             if args_len == 1 {
                 let Some(&inner) = arena.generic_args_of(args_start, args_len).first() else {
                     return Err(TypeSynthesisError::UnknownTypeHandle {
@@ -3352,27 +3547,27 @@ fn archive_type_bounded(
                         handle: ty,
                     });
                 };
-                if is_vec_ctor(arena, ctor_key, ctor_name) {
+                if is_vec_ctor(ctor_key) {
                     let archived_inner =
-                        archive_type_bounded(arena, inner, depth + 1, in_progress)?;
+                        archive_type_bounded(arena, inner, depth + 1, in_progress, visits)?;
                     return arena.generic_app(
                         TypeKey::of_named("bstd::archive::RelSlice"),
                         "RelSlice",
                         &[archived_inner],
                     );
                 }
-                if is_box_ctor(arena, ctor_key, ctor_name) {
+                if is_box_ctor(ctor_key) {
                     let archived_inner =
-                        archive_type_bounded(arena, inner, depth + 1, in_progress)?;
+                        archive_type_bounded(arena, inner, depth + 1, in_progress, visits)?;
                     return arena.generic_app(
                         TypeKey::of_named("bstd::archive::RelPtr"),
                         "RelPtr",
                         &[archived_inner],
                     );
                 }
-                if is_option_ctor(arena, ctor_name) {
+                if is_option_ctor(ctor_key) {
                     let archived_inner =
-                        archive_type_bounded(arena, inner, depth + 1, in_progress)?;
+                        archive_type_bounded(arena, inner, depth + 1, in_progress, visits)?;
                     return if archived_inner == inner {
                         Ok(ty)
                     } else {
@@ -3383,7 +3578,7 @@ fn archive_type_bounded(
             Ok(ty)
         }
         TypeExprKind::Synthesized(_) => {
-            synthesize_archived_bounded(arena, ty, depth + 1, in_progress)
+            synthesize_archived_bounded(arena, ty, depth, in_progress, visits)
         }
         TypeExprKind::SliceOf(_)
         | TypeExprKind::RefOf { .. }
@@ -3464,18 +3659,23 @@ pub fn synthesize_key_of(
             });
         }
         let mut offset = 0u32;
+        let mut max_align = 1u32;
+        let mut visits = 0;
         for f in fields {
-            let (sz, raw_align) = arena.deterministic_layout_of(f.ty);
+            let (sz, raw_align) = arena.layout_of_bounded(f.ty, 0, &mut visits)?;
             let align = match repr {
                 StructRepr::Packed => 1,
                 StructRepr::Rust | StructRepr::C | StructRepr::Wire => raw_align.max(1),
             };
-            offset = align_up_u32(offset, align);
+            max_align = max_align.max(align);
+            offset = align_up_u32(offset, align)?;
             snapshot
                 .try_push((f.name, f.ty, f.ty_key, offset))
                 .map_err(|_| TypeSynthesisError::AllocFailed)?;
-            offset = offset.saturating_add(sz);
+            offset = offset.checked_add(sz).ok_or(TypeSynthesisError::LayoutOverflow)?;
         }
+        // Even when every field fits, the trailing padding may not.
+        align_up_u32(offset, max_align)?;
     }
 
     // Build enum display name (`KeyOf<StructName>` or `KeyOf<__synth_...>`).
@@ -3497,10 +3697,8 @@ pub fn synthesize_key_of(
         CapVec::<u8>::new(),
         move |v: CapVec<u8>| with alloc = alloc { v.free() },
     );
-    let mut variant_ranges = LinearGuard::new(
-        CapVec::<(usize, usize)>::new(),
-        move |v: CapVec<(usize, usize)>| with alloc = alloc { v.free() },
-    );
+    let mut variant_ranges = [(0usize, 0usize); MAX_SYNTHESIZED_VARIANTS];
+    let mut indices = [0usize; MAX_SYNTHESIZED_VARIANTS];
     let mut field_name_bytes = LinearGuard::new(
         CapVec::<u8>::new(),
         move |v: CapVec<u8>| with alloc = alloc { v.free() },
@@ -3521,20 +3719,34 @@ pub fn synthesize_key_of(
 
         let vlo = variant_bytes.len();
         push_pascal_variant_name(raw_name, i, &mut variant_bytes)?;
-        let mut vhi = variant_bytes.len();
-        // Disambiguate if two distinct fields (e.g. `fooBar` and `foo_bar`) fold to the same
-        // PascalCase variant name.
-        let collides = variant_ranges.as_slice().iter().any(|&(plo, phi)| {
-            &variant_bytes.as_slice()[plo..phi] == &variant_bytes.as_slice()[vlo..vhi]
-        });
-        if collides {
-            variant_bytes.try_extend_from_slice(b"_")?;
-            push_u64_decimal(u64::try_from(i).unwrap_or(u64::MAX), &mut variant_bytes)?;
-            vhi = variant_bytes.len();
+        variant_ranges[i] = (vlo, variant_bytes.len());
+        indices[i] = i;
+    }
+
+    // Folded names contain no underscores, so appending "_<index>" cannot
+    // collide with any base name. Preserve the first spelling in source order.
+    let mut suffix = [false; MAX_SYNTHESIZED_VARIANTS];
+    {
+        let name = |i: usize| {
+            let (lo, hi) = variant_ranges[i];
+            &variant_bytes.as_slice()[lo..hi]
+        };
+        let order = &mut indices[..snapshot.len()];
+        order.sort_unstable_by_key(|&i| (name(i), i));
+        for pair in order.windows(2) {
+            if name(pair[0]) == name(pair[1]) {
+                suffix[pair[1]] = true;
+            }
         }
-        variant_ranges
-            .try_push((vlo, vhi))
-            .map_err(|_| TypeSynthesisError::AllocFailed)?;
+    }
+    for (i, &(span, _, _, _)) in snapshot.as_slice().iter().enumerate() {
+        if suffix[i] {
+            let lo = variant_bytes.len();
+            push_pascal_variant_name(arena.str_at(span), i, &mut variant_bytes)?;
+            variant_bytes.try_extend_from_slice(b"_")?;
+            push_u64_decimal(u64::try_from(i).expect("bounded variant index"), &mut variant_bytes)?;
+            variant_ranges[i] = (lo, variant_bytes.len());
+        }
     }
 
     let mut variants = LinearGuard::new(
@@ -3551,7 +3763,7 @@ pub fn synthesize_key_of(
             count: snapshot.len(),
             max: MAX_SYNTHESIZED_VARIANTS,
         })?;
-        let (vlo, vhi) = variant_ranges.as_slice()[i];
+        let (vlo, vhi) = variant_ranges[i];
         let vname = core::str::from_utf8(&variant_bytes.as_slice()[vlo..vhi]).unwrap_or("");
         let (flo, fhi) = field_name_ranges.as_slice()[i];
         let fname = core::str::from_utf8(&field_name_bytes.as_slice()[flo..fhi]).unwrap_or("");
@@ -3603,13 +3815,10 @@ pub fn synthesize_pick(
         let Some(fields) = arena.fields_of(target) else {
             return Err(TypeSynthesisError::NotAStruct { ty: target });
         };
-        for &key in keys {
-            let needle = strip_raw_ident(key);
-            let Some(found) =
-                fields.iter().find(|f| strip_raw_ident(arena.str_at(f.name)) == needle)
-            else {
-                return Err(arena.unknown_field_key_error(target, key, fields));
-            };
+        let mut positions = [0usize; MAX_SYNTHESIZED_FIELDS];
+        resolve_keys(arena, target, fields, keys, &mut positions)?;
+        for &position in &positions[..keys.len()] {
+            let found = &fields[position];
             picked
                 .try_push((found.name, found.ty, found.vis, found.doc))
                 .map_err(|_| TypeSynthesisError::AllocFailed)?;
@@ -3649,18 +3858,10 @@ pub fn synthesize_omit(
         let Some(fields) = arena.fields_of(target) else {
             return Err(TypeSynthesisError::NotAStruct { ty: target });
         };
-        // Validate every omitted key exists on `target` before filtering.
-        for &key in keys {
-            let needle = strip_raw_ident(key);
-            let exists = fields.iter().any(|f| strip_raw_ident(arena.str_at(f.name)) == needle);
-            if !exists {
-                return Err(arena.unknown_field_key_error(target, key, fields));
-            }
-        }
-        for f in fields {
-            let fname = strip_raw_ident(arena.str_at(f.name));
-            let omitted = keys.iter().any(|&k| strip_raw_ident(k) == fname);
-            if !omitted {
+        let mut positions = [0usize; MAX_SYNTHESIZED_FIELDS];
+        let selected = resolve_keys(arena, target, fields, keys, &mut positions)?;
+        for (i, f) in fields.iter().enumerate() {
+            if !selected[i] {
                 kept.try_push((f.name, f.ty, f.vis, f.doc))
                     .map_err(|_| TypeSynthesisError::AllocFailed)?;
             }
@@ -3794,6 +3995,79 @@ mod tests {
     }
 
     #[test]
+    fn constructor_display_names_neither_break_cycles_nor_rewrite_unrelated_types() {
+        let alloc = test_alloc();
+        with alloc = alloc {
+            let mut arena = ComptimeTypeArena::new();
+            let pending = arena.pending_self(SynthesizedStructKey([9; 32])).unwrap();
+            let fake_box = arena.generic_app(TypeKey::of_named("app::Box"), "Box", &[pending]).unwrap();
+            assert!(matches!(
+                arena.struct_from(TypeKey::of_named("make"), &[],
+                    StructDesc::rust(&[FieldDesc::pub_field("value", fake_box)])),
+                Err(TypeSynthesisError::SelfEmbeddingCycle { .. })
+            ));
+            let custom = arena.named(TypeKey::of_named("app::String"), "String").unwrap();
+            let wrapper = arena.register_source_struct(
+                "Wrapper", TypeKey::of_named("app::Wrapper"), StructRepr::Rust,
+                &[FieldDesc::pub_field("value", custom)],
+            ).unwrap();
+            let borrowed = Type::borrowed(&mut arena, wrapper, "'a").unwrap();
+            let archived = Type::archived(&mut arena, wrapper).unwrap();
+            assert_eq!(arena.field_type(borrowed, "value"), Ok(custom));
+            assert_eq!(arena.field_type(archived, "value"), Ok(custom));
+            arena.drop_with(alloc);
+        }
+    }
+
+    #[test]
+    fn recursive_transforms_share_visit_budget_across_fields() {
+        let alloc = test_alloc();
+        with alloc = alloc {
+            let mut arena = ComptimeTypeArena::new();
+            let byte = arena.prim(PrimType::U8).unwrap();
+            let pair = arena.register_source_struct(
+                "Pair", TypeKey::of_named("app::Pair"), StructRepr::Rust,
+                &[FieldDesc::pub_field("left", byte), FieldDesc::pub_field("right", byte)],
+            ).unwrap();
+            let mut path = CapVec::<ComptimeType>::new();
+            let limit = Err(TypeSynthesisError::VisitLimitExceeded { max_visits: MAX_CYCLE_VISITS });
+            let mut visits = MAX_CYCLE_VISITS - 1;
+            assert_eq!(synthesize_borrowed_bounded(
+                &mut arena, pair, "'a", 0, &mut path, &mut visits,
+            ), limit);
+            visits = MAX_CYCLE_VISITS - 1;
+            assert_eq!(synthesize_archived_bounded(
+                &mut arena, pair, 0, &mut path, &mut visits,
+            ), limit);
+            assert!(path.as_slice().is_empty());
+            path.free();
+            arena.drop_with(alloc);
+        }
+    }
+
+    #[test]
+    fn sorted_keys_preserve_first_error_and_requested_order() {
+        assert!(matches!(
+            validate_unique_keys(&["z", "a", "r#z", "a"]),
+            Err(TypeSynthesisError::DuplicateFieldKey { first_index: 0, duplicate_index: 2, .. })
+        ));
+        let alloc = test_alloc();
+        with alloc = alloc {
+            let mut arena = ComptimeTypeArena::new();
+            let byte = arena.prim(PrimType::U8).unwrap();
+            let pair = arena.register_source_struct(
+                "Pair", TypeKey::of_named("app::Pair"), StructRepr::Rust,
+                &[FieldDesc::pub_field("z", byte), FieldDesc::pub_field("a", byte)],
+            ).unwrap();
+            let picked = Type::pick(&mut arena, pair, &["r#a", "z"]).unwrap();
+            let fields = arena.fields_of(picked).unwrap();
+            assert_eq!(arena.str_at(fields[0].name), "a");
+            assert_eq!(arena.str_at(fields[1].name), "z");
+            arena.drop_with(alloc);
+        }
+    }
+
+    #[test]
     fn partial_and_soa_columns_synthesize_and_cache_hit() {
         let alloc = test_alloc();
         with alloc = alloc {
@@ -3827,8 +4101,8 @@ mod tests {
             assert_eq!(arena.cache_misses(), 1);
             assert_eq!(arena.cache_hits(), 1);
 
-            let entry = arena.get_synthesized_by_ty(patch_1).expect("synthesized Partial(User)");
-            let fields = arena.synthesized_fields(entry);
+            let entry = *arena.get_synthesized_by_ty(patch_1).expect("synthesized Partial(User)");
+            let fields = arena.synthesized_fields(&entry);
             assert_eq!(fields.len(), 3);
             assert_eq!(arena.str_at(fields[0].name), "id");
             assert_eq!(fields[0].vis, FieldVis::Pub);

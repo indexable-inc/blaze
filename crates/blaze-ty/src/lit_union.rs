@@ -258,7 +258,7 @@ impl LiteralUnionLayout {
         if n <= 256 {
             let niche_count = 256 - n;
             let (niche_start, niche_end, option_size) = if niche_count > 0 {
-                (u16::try_from(n).ok(), Some(255u16), 1u32)
+                (Some(u16::try_from(n).expect("u8 niche start fits u16")), Some(255u16), 1u32)
             } else {
                 (None, None, 2u32)
             };
@@ -275,7 +275,7 @@ impl LiteralUnionLayout {
         }
         let niche_count = 65_536 - n;
         let (niche_start, niche_end, option_size) = if niche_count > 0 {
-            (u16::try_from(n).ok(), Some(u16::MAX), 2u32)
+            (Some(u16::try_from(n).expect("nonempty u16 niche starts below 65536")), Some(u16::MAX), 2u32)
         } else {
             (None, None, 4u32)
         };
@@ -456,19 +456,7 @@ impl<'a, 's> LiteralUnionSet<'a, 's> {
     #[inline]
     pub fn layout(&self) -> LiteralUnionLayout {
         // Constructor guarantees `self.atoms.len() <= MAX_LITERAL_UNION_ATOMS`.
-        match LiteralUnionLayout::for_count(self.atoms.len()) {
-            Ok(layout) => layout,
-            Err(_) => LiteralUnionLayout {
-                variant_count: 0,
-                tag_width: LiteralUnionTagWidth::Zero,
-                size: 0,
-                align: 1,
-                niche_start: None,
-                niche_end: None,
-                niche_count: 0,
-                option_size: 0,
-            },
-        }
+        LiteralUnionLayout::for_count(self.atoms.len()).expect("literal union exceeded its canonical atom limit")
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -763,7 +751,7 @@ impl<'a, 's> LiteralUnionSet<'a, 's> {
 
     /// Decodes a trimmed JSON literal (`"POST"`, `404`, `true`) into its canonical tag.
     pub fn decode_json_atom(&self, raw: &str) -> Result<u16, LiteralUnionError> {
-        let trimmed = raw.trim();
+        let trimmed = raw.trim_matches(|c| matches!(c, ' ' | '\n' | '\r' | '\t'));
         if trimmed == "true" {
             return self
                 .tag_of(LiteralAtom::Bool(true))
@@ -775,6 +763,9 @@ impl<'a, 's> LiteralUnionSet<'a, 's> {
                 .ok_or(LiteralUnionError::InvalidWireValue);
         }
         if let Some(rest) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+            if rest.bytes().any(|b| b < 0x20) {
+                return Err(LiteralUnionError::InvalidWireValue);
+            }
             if !rest.contains('\\') {
                 if rest.contains('"') {
                     return Err(LiteralUnionError::InvalidWireValue);
@@ -805,6 +796,24 @@ impl<'a, 's> LiteralUnionSet<'a, 's> {
                         b'n' => decoded.push(b'\n'),
                         b'r' => decoded.push(b'\r'),
                         b't' => decoded.push(b'\t'),
+                        b'u' => {
+                            let first = json_hex_unit(&bytes[i + 1..])?;
+                            i += 4;
+                            let scalar = if (0xd800..=0xdbff).contains(&first) {
+                                let pair = bytes[i + 1..].strip_prefix(b"\\u")
+                                    .ok_or(LiteralUnionError::InvalidWireValue)?;
+                                let second = json_hex_unit(pair)?;
+                                if !(0xdc00..=0xdfff).contains(&second) {
+                                    return Err(LiteralUnionError::InvalidWireValue);
+                                }
+                                i += 6;
+                                0x10000 + ((first - 0xd800) << 10) + (second - 0xdc00)
+                            } else {
+                                first
+                            };
+                            let ch = char::from_u32(scalar).ok_or(LiteralUnionError::InvalidWireValue)?;
+                            decoded.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
+                        }
                         _ => return Err(LiteralUnionError::InvalidWireValue),
                     }
                 } else {
@@ -866,6 +875,16 @@ impl fmt::Display for LiteralUnionSet<'_, '_> {
     }
 }
 
+fn json_hex_unit(bytes: &[u8]) -> Result<u32, LiteralUnionError> {
+    let digits = bytes.get(..4).ok_or(LiteralUnionError::InvalidWireValue)?;
+    let mut unit = 0;
+    for &byte in digits {
+        let digit = char::from(byte).to_digit(16).ok_or(LiteralUnionError::InvalidWireValue)?;
+        unit = (unit << 4) | digit;
+    }
+    Ok(unit)
+}
+
 fn is_rfc8259_json_int(s: &str) -> bool {
     let digits = s.strip_prefix('-').unwrap_or(s);
     let bytes = digits.as_bytes();
@@ -900,6 +919,30 @@ fn write_json_str(s: &str, out: &mut impl fmt::Write) -> fmt::Result {
 mod tests {
     use super::*;
     use std::string::String;
+
+    #[test]
+    fn full_u16_tag_space_has_no_niche() {
+        let last = LiteralUnionLayout::for_count(65_535).unwrap();
+        assert_eq!((last.niche_start, last.niche_count), (Some(u16::MAX), 1));
+        let full = LiteralUnionLayout::for_count(65_536).unwrap();
+        assert_eq!((full.niche_start, full.niche_count, full.option_size), (None, 0, 4));
+        assert_eq!(LiteralUnionLayout::for_count(65_537), Err(LiteralUnionError::TooManyMembers { count: 65_537 }));
+    }
+
+    #[test]
+    fn json_control_and_surrogate_escapes_preserve_tags() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let set = LiteralUnionSet::singleton(LiteralAtom::Str("\0\u{10000}"), alloc);
+        let mut json = String::new();
+        set.encode_json_atom(0, &mut json).unwrap();
+        assert_eq!(set.decode_json_atom(&json), Ok(0));
+        assert_eq!(set.decode_json_atom(r#""\u0000\ud800\udc00""#), Ok(0));
+        for invalid in ["\"\0\u{10000}\"", r#""\ud800""#, r#""\udc00""#, r#""\u000""#] {
+            assert_eq!(set.decode_json_atom(invalid), Err(LiteralUnionError::InvalidWireValue));
+        }
+        let number = LiteralUnionSet::singleton(LiteralAtom::Int(1), alloc);
+        assert_eq!(number.decode_json_atom("\u{a0}1"), Err(LiteralUnionError::InvalidWireValue));
+    }
 
     #[test]
     fn order_independent_canonicalization_and_dedup() {

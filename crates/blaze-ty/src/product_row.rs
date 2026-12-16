@@ -82,10 +82,12 @@ pub enum ProductRowError<'s> {
     MissingSlot { key: SlotKey<'s> },
     /// Closed unification found an unexpected extra slot.
     UnexpectedSlot { key: SlotKey<'s> },
-    /// Two slots with the same [`SlotKey`] had incompatible lifetime-erased types.
+    /// Two slots with the same [`SlotKey`] had incompatible full value types.
     TypeMismatch { key: SlotKey<'s>, expected: Ty, found: Ty },
     /// Unifying two open rows requires introducing a fresh join row variable.
     BothOpen { lhs: RowVar, rhs: RowVar },
+    /// A concrete argument cannot have an unsolved tail.
+    OpenConcrete { row: RowVar },
     /// Disjoint borrow query referenced a slot not present in the row.
     UnknownSlot { key: SlotKey<'s> },
 }
@@ -116,6 +118,9 @@ impl fmt::Display for ProductRowError<'_> {
             }
             ProductRowError::BothOpen { lhs, rhs } => {
                 write!(f, "cannot unify two open rows '{lhs:?}' and '{rhs:?}' directly")
+            }
+            ProductRowError::OpenConcrete { row } => {
+                write!(f, "concrete product has unsolved row '{row:?}'")
             }
             ProductRowError::UnknownSlot { key } => {
                 write!(f, "unknown product slot '{key:?}'")
@@ -458,50 +463,13 @@ impl<'a, 's> ProductRow<'a, 's> {
         concrete: &ProductRow<'_, 's>,
         alloc: Alloc<'b>,
     ) -> Result<Option<(RowVar, ProductRow<'b, 's>)>, ProductRowError<'s>> {
-        if let (Some(lhs), Some(rhs)) = (self.tail, concrete.tail) {
-            return Err(ProductRowError::BothOpen { lhs, rhs });
+        if let Some(rhs) = concrete.tail {
+            return Err(match self.tail {
+                Some(lhs) => ProductRowError::BothOpen { lhs, rhs },
+                None => ProductRowError::OpenConcrete { row: rhs },
+            });
         }
-        let mut lhs_pairs = GuardedVec::with_capacity_in(self.slots.len(), alloc);
-        for &s in self.slots.iter() {
-            lhs_pairs.push((s.key, s));
-        }
-        let mut rhs_pairs = GuardedVec::with_capacity_in(concrete.slots.len(), alloc);
-        for &s in concrete.slots.iter() {
-            rhs_pairs.push((s.key, s));
-        }
-        let plan = plan_row_unify(
-            RowSide { slots: &lhs_pairs, open: self.tail.is_some(), lacks: &self.lacks },
-            RowSide { slots: &rhs_pairs, open: false, lacks: &[] },
-            alloc,
-        )
-        .map_err(|err| match err {
-            RowPlanError::MissingInRhs { key } => ProductRowError::MissingSlot { key },
-            RowPlanError::MissingInLhs { key } => ProductRowError::UnexpectedSlot { key },
-            RowPlanError::LacksViolatedOnLhs { key } => ProductRowError::LacksViolated {
-                row: self.tail.unwrap_or(RowVar(0)),
-                slot: key,
-            },
-            RowPlanError::LacksViolatedOnRhs { key } => ProductRowError::LacksViolated {
-                row: concrete.tail.unwrap_or(RowVar(0)),
-                slot: key,
-            },
-        })?;
-        for &(key, ps, cs) in plan.matched.iter() {
-            if ps.erased_ty != cs.erased_ty {
-                return Err(ProductRowError::TypeMismatch {
-                    key,
-                    expected: ps.erased_ty,
-                    found: cs.erased_ty,
-                });
-            }
-        }
-        let mut residual = GuardedVec::with_capacity_in(plan.rhs_only.len(), alloc);
-        for &(_, cs) in plan.rhs_only.iter() {
-            residual.push(cs);
-        }
-        Ok(self.tail.map(|row| {
-            (row, ProductRow { slots: residual, tail: None, lacks: GuardedVec::new_in(alloc) })
-        }))
+        Ok(self.unify_impl(concrete, None, alloc)?.lhs_binding)
     }
 
     /// Unifies two potentially open [`ProductRow`]s (`self` and `other`) via [`plan_row_unify`],
@@ -510,6 +478,15 @@ impl<'a, 's> ProductRow<'a, 's> {
         &self,
         other: &ProductRow<'_, 's>,
         fresh_tail: RowVar,
+        alloc: Alloc<'b>,
+    ) -> Result<OpenRowBindings<'b, 's>, ProductRowError<'s>> {
+        self.unify_impl(other, Some(fresh_tail), alloc)
+    }
+
+    fn unify_impl<'b>(
+        &self,
+        other: &ProductRow<'_, 's>,
+        fresh_tail: Option<RowVar>,
         alloc: Alloc<'b>,
     ) -> Result<OpenRowBindings<'b, 's>, ProductRowError<'s>> {
         let mut lhs_pairs = GuardedVec::with_capacity_in(self.slots.len(), alloc);
@@ -529,29 +506,41 @@ impl<'a, 's> ProductRow<'a, 's> {
             RowPlanError::MissingInRhs { key } => ProductRowError::MissingSlot { key },
             RowPlanError::MissingInLhs { key } => ProductRowError::UnexpectedSlot { key },
             RowPlanError::LacksViolatedOnLhs { key } => ProductRowError::LacksViolated {
-                row: self.tail.unwrap_or(RowVar(0)),
+                row: self.tail.expect("only open lhs has Lacks bounds"),
                 slot: key,
             },
             RowPlanError::LacksViolatedOnRhs { key } => ProductRowError::LacksViolated {
-                row: other.tail.unwrap_or(RowVar(0)),
+                row: other.tail.expect("only open rhs has Lacks bounds"),
                 slot: key,
             },
         })?;
         for &(key, ps, cs) in plan.matched.iter() {
-            if ps.erased_ty != cs.erased_ty {
+            if ps.ty != cs.ty {
                 return Err(ProductRowError::TypeMismatch {
                     key,
-                    expected: ps.erased_ty,
-                    found: cs.erased_ty,
+                    expected: ps.ty,
+                    found: cs.ty,
                 });
             }
         }
 
-        let mut merged_lacks = GuardedVec::with_capacity_in(self.lacks.len() + other.lacks.len(), alloc);
-        merged_lacks.extend_from_slice(&self.lacks);
-        merged_lacks.extend_from_slice(&other.lacks);
-        merged_lacks.sort_unstable();
-        merged_lacks.dedup();
+        let mut merged_lacks = GuardedVec::new_in(alloc);
+        if let (Some(lhs), Some(rhs)) = (self.tail, other.tail) {
+            let left = !plan.lhs_only.is_empty();
+            let right = !plan.rhs_only.is_empty();
+            // A substitution R = { field, ..R } has no finite solution.
+            if lhs == rhs && (left || right) {
+                return Err(ProductRowError::BothOpen { lhs, rhs });
+            }
+            // The remaining tail must be disjoint from both explicit prefixes.
+            merged_lacks.extend_from_slice(&self.lacks);
+            merged_lacks.extend_from_slice(&other.lacks);
+            for slot in self.slots.iter().chain(other.slots.iter()) {
+                merged_lacks.push(slot.key);
+            }
+            merged_lacks.sort_unstable();
+            merged_lacks.dedup();
+        }
 
         let make_row = |entries: &[(SlotKey<'s>, ProductSlot<'s>)], tail: Option<RowVar>, lacks: &[SlotKey<'s>]| {
             let mut slots = GuardedVec::with_capacity_in(entries.len(), alloc);
@@ -579,9 +568,15 @@ impl<'a, 's> ProductRow<'a, 's> {
                 } else if plan.rhs_only.is_empty() {
                     (None, Some((r, make_row(&plan.lhs_only, Some(l), &merged_lacks))))
                 } else {
+                    let Some(join) = fresh_tail else {
+                        return Err(ProductRowError::BothOpen { lhs: l, rhs: r });
+                    };
+                    if join == l || join == r {
+                        return Err(ProductRowError::BothOpen { lhs: l, rhs: r });
+                    }
                     (
-                        Some((l, make_row(&plan.rhs_only, Some(fresh_tail), &merged_lacks))),
-                        Some((r, make_row(&plan.lhs_only, Some(fresh_tail), &merged_lacks))),
+                        Some((l, make_row(&plan.rhs_only, Some(join), &merged_lacks))),
+                        Some((r, make_row(&plan.lhs_only, Some(join), &merged_lacks))),
                     )
                 }
             }
@@ -607,36 +602,35 @@ impl<'a, 's> ProductRow<'a, 's> {
         size_align: impl Fn(Ty) -> (u32, u32),
         alloc: Alloc<'b>,
     ) -> ProductLayout<'b> {
-        let n = self.slots.len();
-        let mut order: GuardedVec<'b, (usize, u32, u32)> = GuardedVec::with_capacity_in(n, alloc);
-        for (idx, s) in self.slots.iter().enumerate() {
-            let (sz, al) = size_align(s.ty);
-            let align = if al == 0 { 1 } else { al };
-            order.push((idx, sz, align));
-        }
-        order.sort_unstable_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
-
-        let mut offsets = GuardedVec::with_capacity_in(n, alloc);
-        offsets.resize(n, 0u32);
-        let mut cursor = 0u32;
-        let mut max_align = 1u32;
-        for &(idx, sz, align) in order.iter() {
-            if align > max_align {
-                max_align = align;
-            }
-            let rem = cursor % align;
-            if rem != 0 {
-                cursor = cursor.saturating_add(align - rem);
-            }
-            if let Some(off) = offsets.get_mut(idx) {
-                *off = cursor;
-            }
-            cursor = cursor.saturating_add(sz);
-        }
-        let rem = cursor % max_align;
-        let total = if rem == 0 { cursor } else { cursor.saturating_add(max_align - rem) };
-        ProductLayout { offsets, size: total, align: max_align }
+        assert!(self.tail.is_none(), "open product row has no concrete layout");
+        layout_fields(self.slots.iter().map(|slot| size_align(slot.ty)), alloc)
     }
+}
+
+/// Both public layout APIs are infallible. Reject impossible layouts before
+/// returning offsets that could overlap or an undersized allocation.
+pub(crate) fn layout_fields<'a>(
+    fields: impl ExactSizeIterator<Item = (u32, u32)>,
+    alloc: Alloc<'a>,
+) -> ProductLayout<'a> {
+    let mut order = GuardedVec::with_capacity_in(fields.len(), alloc);
+    for (idx, (size, align)) in fields.enumerate() {
+        assert!(align.is_power_of_two(), "invalid product field alignment");
+        order.push((idx, size, align));
+    }
+    order.sort_unstable_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+    let mut offsets = GuardedVec::with_capacity_in(order.len(), alloc);
+    offsets.resize(order.len(), 0u32);
+    let mut cursor = 0u32;
+    let mut max_align = 1u32;
+    for &(idx, size, align) in order.iter() {
+        max_align = max_align.max(align);
+        let start = cursor.checked_next_multiple_of(align).expect("product offset exceeds u32");
+        offsets[idx] = start;
+        cursor = start.checked_add(size).expect("product field end exceeds u32");
+    }
+    let size = cursor.checked_next_multiple_of(max_align).expect("padded product exceeds u32");
+    ProductLayout { offsets, size, align: max_align }
 }
 
 #[cfg(test)]
@@ -645,6 +639,73 @@ mod tests {
 
     use super::*;
     use crate::ids::{Def, IntTy, List, UintTy};
+
+    #[test]
+    fn matching_erased_keys_do_not_prove_value_lifetimes() {
+        let h = heap();
+        let a = h.alloc();
+        let mut cx = TyCx::new_in(a);
+        let expected = cx.tys.reference(crate::Region::STATIC, Ty::BOOL, crate::Mutability::Not);
+        let region = cx.tys.re_early_param(0);
+        let found = cx.tys.reference(region, Ty::BOOL, crate::Mutability::Not);
+        for name in [Some("field"), None] {
+            let lhs = ProductRow::from_entries(&mut cx, &[(name, expected)], None, &[], a).unwrap();
+            let rhs = ProductRow::from_entries(&mut cx, &[(name, found)], None, &[], a).unwrap();
+            assert!(lhs.eq_canonical(&rhs));
+            let err = ProductRowError::TypeMismatch { key: lhs.slots()[0].key, expected, found };
+            assert_eq!(lhs.unify_with_concrete(&rhs, a).unwrap_err(), err);
+            assert!(matches!(lhs.unify_rows(&rhs, RowVar(1), a), Err(e) if e == err));
+        }
+    }
+
+    #[test]
+    fn reject_open_concrete_and_recursive_substitutions() {
+        let h = heap();
+        let a = h.alloc();
+        let mut cx = TyCx::new_in(a);
+        let r = RowVar(1);
+        let x = ProductRow::from_entries(&mut cx, &[(Some("x"), Ty::BOOL)], Some(r), &[], a).unwrap();
+        let y = ProductRow::from_entries(&mut cx, &[(Some("y"), Ty::BOOL)], Some(RowVar(2)), &[], a).unwrap();
+        let open = ProductRow::from_entries(&mut cx, &[], Some(r), &[], a).unwrap();
+        assert_eq!(ProductRow::empty(a).unify_with_concrete(&open, a).unwrap_err(),
+            ProductRowError::OpenConcrete { row: r });
+        assert!(open.unify_rows(&x, RowVar(3), a).is_err());
+        assert!(x.unify_rows(&y, r, a).is_err());
+        let joined = x.unify_rows(&y, RowVar(3), a).unwrap();
+        let (_, residual) = joined.lhs_binding.unwrap();
+        let xy = ProductRow::from_entries(&mut cx,
+            &[(Some("x"), Ty::BOOL), (Some("y"), Ty::BOOL)], None, &[], a).unwrap();
+        assert_eq!(residual.unify_with_concrete(&xy, a).unwrap_err(),
+            ProductRowError::LacksViolated { row: RowVar(3), slot: SlotKey::Named("x") });
+    }
+
+    #[test]
+    #[should_panic(expected = "open product row")]
+    fn open_row_has_no_layout() {
+        let h = heap();
+        let a = h.alloc();
+        let mut cx = TyCx::new_in(a);
+        let row = ProductRow::from_entries(&mut cx, &[], Some(RowVar(0)), &[], a).unwrap();
+        row.compute_layout(|_| (1, 1), a);
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid product field alignment")]
+    fn reject_non_power_of_two_alignment() {
+        let h = heap();
+        let a = h.alloc();
+        let rec = RecordTy::from_erased(&[("x", Ty::BOOL)], a).unwrap();
+        ProductRow::from_record(&rec, None, a).compute_layout(|_| (3, 3), a);
+    }
+
+    #[test]
+    #[should_panic(expected = "product field end exceeds u32")]
+    fn reject_unrepresentable_field_end() {
+        let h = heap();
+        let a = h.alloc();
+        let rec = RecordTy::from_erased(&[("x", Ty::BOOL), ("y", Ty::BOOL)], a).unwrap();
+        ProductRow::from_record(&rec, None, a).compute_layout(|_| (1 << 31, 1), a);
+    }
 
     #[test]
     fn open_row_polymorphism_works_on_named_records_and_mixed_type_sets() {

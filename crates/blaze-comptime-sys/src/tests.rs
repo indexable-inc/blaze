@@ -26,7 +26,18 @@ fn heap() -> Alloc<'static> {
     blaze_own::testing::heap().alloc()
 }
 
-const FILES: [(&str, &[u8]); 3] = [("/pkg/a.txt", b"alpha bytes"), ("/pkg/src/lib.rs", b"fn f() {}\n"), ("/pkg/src/b.rs", b"")];
+#[cfg(feature = "child")]
+pub(crate) fn open_for_child_read() -> (Sys<'static>, Fd) {
+    let mut host = Host::default();
+    let mut sys = Sys::new(SysOpts { os: Os::Mac, limits: Limits { page: 16384, .. }, alloc: heap(), .. });
+    drive(&mut sys, &mut host).unwrap();
+    sys.open(crate::consts(Os::Mac).at_fdcwd, b"a.txt", 0).unwrap();
+    let fd = Fd(int(drive(&mut sys, &mut host).unwrap()).unwrap() as i32);
+    (sys, fd)
+}
+
+// The model emits listings in this order, which must be bytewise sorted.
+const FILES: [(&str, &[u8]); 3] = [("/pkg/a.txt", b"alpha bytes"), ("/pkg/src/b.rs", b""), ("/pkg/src/lib.rs", b"fn f() {}\n")];
 const DIRS: [&str; 2] = ["/pkg", "/pkg/src"];
 const SPELLED: [&str; 8] = ["a.txt", "src/lib.rs", "lib.rs", "./b.rs", "src/../a.txt", "/pkg/src/lib.rs", "missing", "../a.txt"];
 const VARS: [(&str, Option<&str>); 3] = [("HOME", Some("/home")), ("OUT_DIR", None), ("TARGET", Some("aarch64"))];
@@ -75,6 +86,10 @@ fn harness(what: impl fmt::Debug) -> Broken<SysBroken> {
 #[derive(Default)]
 struct Host {
     env_asks: StdVec<String>,
+    reject_forward: bool,
+    env_all_calls: usize,
+    listing: Option<StdVec<u8>>,
+    truncation_calls: Option<StdVec<String>>,
 }
 
 impl Host {
@@ -82,13 +97,28 @@ impl Host {
         let call = read_call(body, WireLimits::SHIPPED).map_err(harness)?;
         let listing: StdVec<u8>;
         let answer = match call {
-            Call::Hello { protocol } => Answer::Hello { protocol },
+            Call::Hello { protocol } => {
+                if protocol != blaze_comptime::PROTOCOL {
+                    return Err(harness(call));
+                }
+                Answer::Hello { protocol }
+            }
             Call::Cwd => Answer::Value { value: Some(&b"/pkg"[..]) },
             Call::Args => Answer::Words { words: Words::new(b"prog\0").ok_or_else(|| harness("words"))? },
+            Call::EnvAll => {
+                self.env_all_calls += 1;
+                Answer::Words { words: Words::new(b"HOME=/home\0KEEP=1\0").unwrap() }
+            }
             Call::Look { path, want } => {
+                if let Some(seen) = &mut self.truncation_calls {
+                    seen.push(format!("Look({:?}, {want:?})", core::str::from_utf8(path).unwrap()));
+                }
                 let file = FILES.iter().find(|(p, _)| p.as_bytes() == path);
                 let dir = DIRS.iter().any(|d| d.as_bytes() == path);
                 match (want, file, dir) {
+                    (Want::Stat, None, false) if self.truncation_calls.is_some() && path == b"/out/b" => {
+                        Answer::Stat { kind: FileKind::File, len: 1024 }
+                    }
                     (Want::Read, Some((_, bytes)), _) => Answer::File { bytes },
                     (Want::Stat, Some((_, bytes)), _) => Answer::Stat { kind: FileKind::File, len: bytes.len() as u64 },
                     (Want::Read, None, true) => Answer::Error(SysError::IsADir),
@@ -97,25 +127,48 @@ impl Host {
                         let mut names = StdVec::new();
                         let prefix = format!("{}/", core::str::from_utf8(path).map_err(harness)?);
                         for (p, _) in FILES {
-                            if let Some(rest) = p.strip_prefix(prefix.as_str()) && !rest.contains('/') {
-                                names.extend_from_slice(rest.as_bytes());
-                                names.push(0);
+                            if let Some(rest) = p.strip_prefix(prefix.as_str()) {
+                                if !rest.contains('/') {
+                                    names.extend_from_slice(rest.as_bytes());
+                                    names.push(0);
+                                }
                             }
                         }
-                        listing = names;
+                        listing = self.listing.take().unwrap_or(names);
                         Answer::Listing { names: Words::new(&listing).ok_or_else(|| harness("listing"))? }
                     }
                     (Want::List, Some(_), _) => Answer::Error(SysError::NotADir),
-                    _ => Answer::Error(SysError::NotFound),
+                    (Want::Read | Want::Stat | Want::List, None, false) => Answer::Error(SysError::NotFound),
                 }
             }
+            Call::Spawn { cwd, .. } => {
+                assert_eq!(cwd, b"/pkg/src");
+                Answer::Spawned { status: -9, stdout: b"123", stderr: b"45" }
+            }
+            Call::Write { .. } if self.reject_forward => Answer::Error(SysError::NoSpace),
             Call::Env { name } => {
                 let name = String::from_utf8_lossy(name).into_owned();
                 let value = VARS.iter().find(|(n, _)| *n == name).and_then(|(_, v)| *v);
                 self.env_asks.push(name);
                 Answer::Value { value: value.map(str::as_bytes) }
             }
-            _ => Answer::Done,
+            Call::SetLen { path, len } => {
+                if let Some(seen) = &mut self.truncation_calls {
+                    seen.push(format!("SetLen({:?}, {len})", core::str::from_utf8(path).unwrap()));
+                }
+                Answer::Done
+            }
+            Call::WriteFile { path, .. } => {
+                if let Some(seen) = &mut self.truncation_calls {
+                    seen.push(format!("WriteFile({:?})", core::str::from_utf8(path).unwrap()));
+                }
+                Answer::Done
+            }
+            Call::Write { .. } => Answer::Done,
+            Call::Clock { .. } | Call::Random { .. } | Call::CreateDir { .. } | Call::Remove { .. }
+            | Call::Rename { .. } | Call::Sleep { .. } | Call::Thread | Call::Socket | Call::Bridge { .. }
+            | Call::TrackEnv { .. } | Call::TrackPath { .. } | Call::Return { .. } | Call::Exit { .. }
+            | Call::Denied { .. } => return Err(harness(call)),
         };
         let mut out = LinearGuard::new(Vec::new(), |bytes| bytes.drop_with(heap()));
         with alloc = heap() { write_answer(&answer, &mut out, WireLimits::SHIPPED).map_err(harness)?; }
@@ -139,7 +192,7 @@ fn drive<P: Planted<SysPlant>>(sys: &mut Sys<'_, P>, host: &mut Host) -> Result<
                 let reply = host.answer(body)?;
                 sys.step(Nanos(0), GuestEvent::Frame(&reply)).map_err(harness)?;
             }
-            state => return Err(harness(state)),
+            state @ (SysState::Ended { .. } | SysState::Broken) => return Err(harness(state)),
         }
     }
 }
@@ -147,7 +200,7 @@ fn drive<P: Planted<SysPlant>>(sys: &mut Sys<'_, P>, host: &mut Host) -> Result<
 fn int(ret: Option<Result<Ret, Errno>>) -> Result<i64, Errno> {
     match ret {
         Some(Ok(Ret::Int(n))) => Ok(n),
-        Some(Ok(_)) => Ok(0),
+        Some(Ok(Ret::Stat(_) | Ret::Nanos(_) | Ret::Env(_) | Ret::Scratch | Ret::State)) => Err(Errno::Io),
         Some(Err(errno)) => Err(errno),
         None => Err(Errno::Io),
     }
@@ -211,7 +264,7 @@ fn case(tape: &Tape, plant: impl Planted<SysPlant>) -> Result<(), Broken<SysBrok
                     }
                     // A directory opens too (a stub): the model tracks no bytes for it.
                     (None, Ok(fd)) if DIRS.contains(&path.as_str()) => {
-                        let _ = sys.close(Fd(fd as i32));
+                        sys.close(Fd(fd as i32)).map_err(harness)?;
                     }
                     (None, Err(Errno::NoEnt)) => {}
                     (file, got) => {
@@ -228,8 +281,8 @@ fn case(tape: &Tape, plant: impl Planted<SysPlant>) -> Result<(), Broken<SysBrok
                         let start = desc.at.min(desc.bytes.len());
                         let end = (start + len).min(desc.bytes.len());
                         let expected = desc.bytes[start..end].to_vec();
-                        desc.at = end;
-                        let got = got.map(|n| buf[..n].to_vec()).unwrap_or_default();
+                        desc.at += expected.len();
+                        let got = buf[..got.map_err(harness)?].to_vec();
                         if got != expected {
                             return Err(Broken::Oracle(SysBroken::Read { fd: fd as i32, expected, got }));
                         }
@@ -424,49 +477,14 @@ fn out_write_ftruncate_and_pipe_enforce_caps_and_compact() {
 
 #[test]
 fn setenv_updates_in_place_respects_overwrite_false_and_invalidates_environ() {
-    struct EnvHost {
-        env_all_calls: usize,
-    }
-    impl EnvHost {
-        fn run(&mut self, sys: &mut Sys<'_>) -> Option<Result<Ret, Errno>> {
-            loop {
-                match sys.state() {
-                    SysState::Done => return Some(sys.result().unwrap()),
-                    SysState::Ready => return None,
-                    SysState::Starting | SysState::Asking => {
-                        let frame = match sys.next_effect().unwrap() {
-                            GuestEffect::Send { frame } => frame.to_vec(),
-                        };
-                        let (body, _) = split_frame(&frame, WireLimits::SHIPPED).unwrap().unwrap();
-                        let call = read_call(body, WireLimits::SHIPPED).unwrap();
-                        let answer = match call {
-                            Call::Hello { protocol } => Answer::Hello { protocol },
-                            Call::Cwd => Answer::Value { value: Some(b"/pkg") },
-                            Call::EnvAll => {
-                                self.env_all_calls += 1;
-                                Answer::Words { words: Words::new(b"HOME=/home\0KEEP=1\0").unwrap() }
-                            }
-                            _ => Answer::Done,
-                        };
-                        let mut out = LinearGuard::new(Vec::new(), |bytes| bytes.drop_with(heap()));
-                        with alloc = heap() { write_answer(&answer, &mut out, WireLimits::SHIPPED).unwrap(); }
-                        let (reply, _) = split_frame(&out, WireLimits::SHIPPED).unwrap().unwrap();
-                        sys.step(Nanos(0), GuestEvent::Frame(reply)).unwrap();
-                    }
-                    state => panic!("unexpected state {state:?}"),
-                }
-            }
-        }
-    }
-
-    let mut host = EnvHost { env_all_calls: 0 };
+    let mut host = Host::default();
     let limits = Limits { most_env: 2, page: 16384, .. };
     let mut sys = Sys::new(SysOpts { os: Os::Mac, limits, alloc: heap(), .. });
-    host.run(&mut sys);
+    drive(&mut sys, &mut host).unwrap();
 
     // Fetch environ first so `env_all` is populated.
     sys.environ().unwrap();
-    host.run(&mut sys).unwrap().unwrap();
+    drive(&mut sys, &mut host).unwrap().unwrap().unwrap();
     assert_eq!(host.env_all_calls, 1);
     assert!(sys.environ_words().is_some());
 
@@ -484,13 +502,13 @@ fn setenv_updates_in_place_respects_overwrite_false_and_invalidates_environ() {
     // `overwrite = false` does not overwrite an existing overlay variable.
     sys.setenv(b"K", Some(b"ignored"), false).unwrap();
     sys.getenv(b"K").unwrap();
-    let Ret::Env(Some(at)) = host.run(&mut sys).unwrap().unwrap() else { panic!() };
+    let Ret::Env(Some(at)) = drive(&mut sys, &mut host).unwrap().unwrap().unwrap() else { panic!() };
     assert_eq!(sys.env_value(at), Some(&b"v19\0"[..]));
 
     // Unset `HOME`, re-fetch `environ()`, and verify merged words contain `KEEP=1`, `K=v19`, not `HOME`.
     sys.setenv(b"HOME", None, true).unwrap();
     sys.environ().unwrap();
-    host.run(&mut sys).unwrap().unwrap();
+    drive(&mut sys, &mut host).unwrap().unwrap().unwrap();
     assert_eq!(host.env_all_calls, 2);
     let words: StdVec<&[u8]> = sys.environ_words().unwrap().split_inclusive(|b| *b == 0).collect();
     assert!(words.contains(&&b"KEEP=1\0"[..]));
@@ -507,36 +525,11 @@ fn readdir_is_o1_and_rewinddir_resets_cursor() {
     }
 
     let mut sys = Sys::new(SysOpts { os: Os::Mac, limits: Limits { page: 16384, .. }, alloc: heap(), .. });
-    let drive_list = |sys: &mut Sys<'_>| -> Option<Result<Ret, Errno>> {
-        loop {
-            match sys.state() {
-                SysState::Done => return Some(sys.result().unwrap()),
-                SysState::Ready => return None,
-                SysState::Starting | SysState::Asking => {
-                    let frame = match sys.next_effect().unwrap() {
-                        GuestEffect::Send { frame } => frame.to_vec(),
-                    };
-                    let (body, _) = split_frame(&frame, WireLimits::SHIPPED).unwrap().unwrap();
-                    let call = read_call(body, WireLimits::SHIPPED).unwrap();
-                    let answer = match call {
-                        Call::Hello { protocol } => Answer::Hello { protocol },
-                        Call::Cwd => Answer::Value { value: Some(b"/pkg") },
-                        Call::Look { want: Want::List, .. } => Answer::Listing { names: Words::new(&listing).unwrap() },
-                        _ => Answer::Done,
-                    };
-                    let mut out = LinearGuard::new(Vec::new(), |bytes| bytes.drop_with(heap()));
-                    with alloc = heap() { write_answer(&answer, &mut out, WireLimits::SHIPPED).unwrap(); }
-                    let (reply, _) = split_frame(&out, WireLimits::SHIPPED).unwrap().unwrap();
-                    sys.step(Nanos(0), GuestEvent::Frame(reply)).unwrap();
-                }
-                state => panic!("unexpected {state:?}"),
-            }
-        }
-    };
-    drive_list(&mut sys);
+    let mut host = Host { listing: Some(listing), ..Host::default() };
+    drive(&mut sys, &mut host).unwrap();
 
     sys.opendir(b"/pkg").unwrap();
-    let fd = Fd(int(drive_list(&mut sys)).unwrap() as i32);
+    let fd = Fd(int(drive(&mut sys, &mut host).unwrap()).unwrap() as i32);
 
     let read_all = |sys: &mut Sys<'_>| -> StdVec<(StdVec<u8>, u64, u64)> {
         let mut out = StdVec::new();
@@ -553,6 +546,7 @@ fn readdir_is_o1_and_rewinddir_resets_cursor() {
     assert_eq!(first[2].0, b"entry_0000\0");
     assert_eq!(first[501].0, b"entry_0499\0");
     assert_eq!(first[501].2, 501);
+    assert!(first.windows(2).all(|pair| pair[0].1 != pair[1].1));
 
     sys.rewinddir(fd).unwrap();
     let second = read_all(&mut sys);
@@ -562,59 +556,22 @@ fn readdir_is_o1_and_rewinddir_resets_cursor() {
 
 #[test]
 fn open_trunc_uses_stat_and_single_rtt_setlen() {
-    let mut seen_calls: StdVec<String> = StdVec::new();
+    let mut host = Host { truncation_calls: Some(StdVec::new()), ..Host::default() };
     let mut sys = Sys::new(SysOpts { os: Os::Mac, limits: Limits { page: 16384, .. }, alloc: heap(), .. });
-    let pump = |sys: &mut Sys<'_>, seen_calls: &mut StdVec<String>| -> Option<Result<Ret, Errno>> {
-        loop {
-            match sys.state() {
-                SysState::Done => return Some(sys.result().unwrap()),
-                SysState::Ready => return None,
-                SysState::Starting | SysState::Asking => {
-                    let frame = match sys.next_effect().unwrap() {
-                        GuestEffect::Send { frame } => frame.to_vec(),
-                    };
-                    let (body, _) = split_frame(&frame, WireLimits::SHIPPED).unwrap().unwrap();
-                    let call = read_call(body, WireLimits::SHIPPED).unwrap();
-                    let answer = match call {
-                        Call::Hello { protocol } => Answer::Hello { protocol },
-                        Call::Cwd => Answer::Value { value: Some(b"/pkg") },
-                        Call::Look { path, want } => {
-                            seen_calls.push(format!("Look({:?}, {want:?})", core::str::from_utf8(path).unwrap()));
-                            Answer::Stat { kind: FileKind::File, len: 1024 }
-                        }
-                        Call::SetLen { path, len } => {
-                            seen_calls.push(format!("SetLen({:?}, {len})", core::str::from_utf8(path).unwrap()));
-                            Answer::Done
-                        }
-                        Call::WriteFile { path, .. } => {
-                            seen_calls.push(format!("WriteFile({:?})", core::str::from_utf8(path).unwrap()));
-                            Answer::Done
-                        }
-                        _ => Answer::Done,
-                    };
-                    let mut out = LinearGuard::new(Vec::new(), |bytes| bytes.drop_with(heap()));
-                    with alloc = heap() { write_answer(&answer, &mut out, WireLimits::SHIPPED).unwrap(); }
-                    let (reply, _) = split_frame(&out, WireLimits::SHIPPED).unwrap().unwrap();
-                    sys.step(Nanos(0), GuestEvent::Frame(reply)).unwrap();
-                }
-                state => panic!("unexpected {state:?}"),
-            }
-        }
-    };
-    pump(&mut sys, &mut seen_calls);
+    drive(&mut sys, &mut host).unwrap();
 
     let c = crate::MAC;
     // O_WRONLY | O_CREAT | O_TRUNC collapses to a single SetLen(0) round trip.
-    seen_calls.clear();
+    host.truncation_calls.as_mut().unwrap().clear();
     sys.open(c.at_fdcwd, b"/out/a", c.o_wronly | c.o_creat | c.o_trunc).unwrap();
-    let fd1 = Fd(int(pump(&mut sys, &mut seen_calls)).unwrap() as i32);
-    assert_eq!(seen_calls, vec!["SetLen(\"/out/a\", 0)"]);
+    let fd1 = Fd(int(drive(&mut sys, &mut host).unwrap()).unwrap() as i32);
+    assert_eq!(host.truncation_calls.as_ref().unwrap().as_slice(), &["SetLen(\"/out/a\", 0)"]);
 
     // O_WRONLY | O_TRUNC (without O_CREAT) uses Want::Stat, never Want::Read, then SetLen(0).
-    seen_calls.clear();
+    host.truncation_calls.as_mut().unwrap().clear();
     sys.open(c.at_fdcwd, b"/out/b", c.o_wronly | c.o_trunc).unwrap();
-    let fd2 = Fd(int(pump(&mut sys, &mut seen_calls)).unwrap() as i32);
-    assert_eq!(seen_calls, vec!["Look(\"/out/b\", Stat)", "SetLen(\"/out/b\", 0)"]);
+    let fd2 = Fd(int(drive(&mut sys, &mut host).unwrap()).unwrap() as i32);
+    assert_eq!(host.truncation_calls.as_ref().unwrap().as_slice(), &["Look(\"/out/b\", Stat)", "SetLen(\"/out/b\", 0)"]);
 
     sys.close(fd1).unwrap();
     sys.close(fd2).unwrap();
@@ -812,6 +769,7 @@ mod child_transport_tests {
 
     impl Transport for MockTransport {
         fn send(&mut self, frame: &[u8]) -> Result<(), TransportError> {
+            assert!(matches!(child::argv(), Err(ChildFault::Reentered)));
             let (body, _) = split_frame(frame, WireLimits::SHIPPED)
                 .map_err(|_| TransportError::Frame)?
                 .ok_or(TransportError::Frame)?;
@@ -866,7 +824,7 @@ mod child_transport_tests {
         // SAFETY: `child::c_stat` has this exact C-ABI signature.
         let c_stat: unsafe extern "C" fn(*const c_char, *mut c_void) -> c_int = unsafe { core::mem::transmute(stat_addr) };
         // SAFETY: `child::c_open` has this exact C-ABI signature.
-        let c_open: unsafe extern "C" fn(*const c_char, c_int) -> c_int = unsafe { core::mem::transmute(open_addr) };
+        let c_open: unsafe extern "C" fn(*const c_char, c_int, ...) -> c_int = unsafe { core::mem::transmute(open_addr) };
         // SAFETY: `child::c_read` has this exact C-ABI signature.
         let c_read: unsafe extern "C" fn(c_int, *mut c_void, usize) -> isize = unsafe { core::mem::transmute(read_addr) };
         // SAFETY: `child::c_close` has this exact C-ABI signature.
@@ -875,8 +833,11 @@ mod child_transport_tests {
         let c_getenv: unsafe extern "C" fn(*const c_char) -> *const c_char = unsafe { core::mem::transmute(getenv_addr) };
 
         // `stat("a.txt")` writes OS-appropriate `struct stat` with size 11 and regular-file mode.
-        let mut st = [0u8; 144];
-        // SAFETY: `c"a.txt"` is NUL-terminated and `st` has room for both macOS (144 B) and Linux (128 B) `struct stat`.
+        #[repr(align(8))]
+        struct StatBuffer([u8; 144]);
+        let mut storage = StatBuffer([0; 144]);
+        let st = &mut storage.0;
+        // SAFETY: `st` fits macOS and Linux x86_64 (144 B) and Linux aarch64 (128 B).
         let stat_rc = unsafe { c_stat(c"a.txt".as_ptr(), st.as_mut_ptr().cast()) };
         assert_eq!(stat_rc, 0);
         match os {
@@ -887,7 +848,8 @@ mod child_transport_tests {
                 assert_eq!(size, 11);
             }
             Os::Linux => {
-                let mode = u32::from_ne_bytes(st[16..20].try_into().unwrap());
+                let offset = if cfg!(target_arch = "x86_64") { 24 } else { 16 };
+                let mode = u32::from_ne_bytes(st[offset..offset + 4].try_into().unwrap());
                 let size = i64::from_ne_bytes(st[48..56].try_into().unwrap());
                 assert_eq!(mode, 0o100_444u32);
                 assert_eq!(size, 11);
@@ -923,5 +885,428 @@ mod child_transport_tests {
         // SAFETY: `c"OUT_DIR"` is a valid NUL-terminated C string.
         let out_dir_ptr = unsafe { c_getenv(c"OUT_DIR".as_ptr()) };
         assert!(out_dir_ptr.is_null());
+
+        // SAFETY: native signatures and valid C strings, including an input
+        // borrowed from the variable being overwritten.
+        unsafe {
+            let set: unsafe extern "C" fn(*const c_char, *const c_char, c_int) -> c_int =
+                core::mem::transmute(child::function("setenv").unwrap());
+            let env: unsafe extern "C" fn() -> *mut *const *const c_char =
+                core::mem::transmute(child::function("_NSGetEnviron").unwrap());
+            let word = env();
+            assert!(!word.is_null());
+            let old = c_getenv(c"HOME".as_ptr());
+            assert!(!old.is_null());
+            assert_eq!(CStr::from_ptr(old).to_bytes(), b"/home");
+            assert_eq!(set(c"HOME".as_ptr(), old.add(1), 1), 0);
+            let updated = c_getenv(c"HOME".as_ptr());
+            assert!(!updated.is_null());
+            assert_eq!(CStr::from_ptr(updated).to_bytes(), b"home");
+            let mut entry = *word;
+            assert!(!entry.is_null());
+            while !(*entry).is_null() && CStr::from_ptr(*entry).to_bytes() != b"HOME=home" {
+                entry = entry.add(1);
+            }
+            assert!(!(*entry).is_null());
+            assert_eq!(set(c"HOME".as_ptr(), core::ptr::null(), 1), -1);
+            let tty: unsafe extern "C" fn(c_int) -> c_int = core::mem::transmute(child::function("isatty").unwrap());
+            assert_eq!(tty(1), 0);
+            assert_eq!(mock_errno(), Errno::NotTy.code(os));
+            let flags: unsafe extern "C" fn(c_int, c_int, ...) -> c_int =
+                core::mem::transmute(child::function("fcntl").unwrap());
+            let k = crate::consts(os);
+            let fd = c_open(c"a.txt".as_ptr(), k.o_rdwr);
+            let alias = flags(fd, 0, 0i32);
+            assert!(alias >= 0);
+            assert_eq!(flags(fd, 4, k.o_append), 0);
+            assert_eq!(flags(alias, 3), k.o_rdwr | k.o_append);
+            assert_eq!(c_close(alias), 0);
+            assert_eq!(c_close(fd), 0);
+            let protect: unsafe extern "C" fn(*mut c_void, usize, c_int) -> c_int =
+                core::mem::transmute(child::function("mprotect").unwrap());
+            assert_eq!(protect(1 as *mut c_void, 4096, 1), -1);
+            assert_eq!(mock_errno(), Errno::Inval.code(os));
+        }
+    }
+}
+
+#[test]
+fn readonly_creation_and_append_do_not_grant_write_access() {
+    for os in [Os::Linux, Os::Mac] {
+        let c = crate::consts(os);
+        let mut host = Host::default();
+        let mut sys = Sys::new(SysOpts { os, limits: Limits { page: 4096, .. }, alloc: heap(), .. });
+        drive(&mut sys, &mut host).unwrap();
+        for path in [&b"a.txt"[..], &b"/dev/null"[..]] {
+            sys.open(c.at_fdcwd, path, c.o_creat | c.o_append).unwrap();
+            let fd = Fd(int(drive(&mut sys, &mut host).unwrap()).unwrap() as i32);
+            assert_eq!(sys.read(fd, &mut [], None), Ok(0));
+            sys.write(fd, b"x", None).unwrap();
+            assert_eq!(sys.result(), Ok(Err(Errno::BadF)));
+            sys.ftruncate(fd, 0).unwrap();
+            assert_eq!(sys.result(), Ok(Err(Errno::Inval)));
+            sys.close(fd).unwrap();
+        }
+        sys.open(c.at_fdcwd, b"/dev/null", c.o_wronly).unwrap();
+        let null = Fd(int(drive(&mut sys, &mut host).unwrap()).unwrap() as i32);
+        assert_eq!(sys.read(null, &mut [0], None), Err(Errno::BadF));
+        sys.opendir(b"/dev/null").unwrap();
+        assert_eq!(sys.result(), Ok(Err(Errno::NotDir)));
+        sys.open(c.at_fdcwd, b"a.txt/", 0).unwrap();
+        assert_eq!(drive(&mut sys, &mut host).unwrap(), Some(Err(Errno::NotDir)));
+        sys.open(c.at_fdcwd, b"a.txt", c.o_accmode).unwrap();
+        assert_eq!(sys.result(), Ok(Err(Errno::Inval)));
+    }
+}
+
+#[test]
+fn pending_create_and_write_keep_their_descriptor_slot() {
+    let c = crate::MAC;
+    let limits = Limits { most_fds: 4, page: 16384, most_file: u64::MAX, most_held: u64::MAX, .. };
+    let mut host = Host::default();
+    let mut sys = Sys::new(SysOpts { os: Os::Mac, limits, alloc: heap(), .. });
+    drive(&mut sys, &mut host).unwrap();
+    let flags = c.o_creat | c.o_trunc | c.o_rdwr;
+    sys.open(c.at_fdcwd, b"/out/f", flags).unwrap();
+    assert_eq!(sys.dup(Fd(1), 0), Err(Errno::Again));
+    let fd = Fd(int(drive(&mut sys, &mut host).unwrap()).unwrap() as i32);
+    sys.open(c.at_fdcwd, b"/out/g", flags).unwrap();
+    assert_eq!(sys.result(), Ok(Err(Errno::MFile))); // no SetLen sent
+    assert_eq!(sys.dup(fd, 4), Err(Errno::Inval));
+    sys.write(fd, b"x", None).unwrap();
+    assert_eq!(sys.close(fd), Err(Errno::Again));
+    assert_eq!(sys.dup2(Fd(0), fd), Err(Errno::Again));
+    assert_eq!(int(drive(&mut sys, &mut host).unwrap()), Ok(1));
+    assert_eq!(sys.lseek(fd, i64::MAX, 0), Ok(i64::MAX as u64));
+    assert_eq!(sys.read(fd, &mut [0], None), Ok(0));
+    assert_eq!(sys.lseek(fd, 1, 1), Err(Errno::Inval));
+    sys.write(fd, &[], None).unwrap();
+    assert_eq!(sys.result(), Ok(Ok(Ret::Int(0))));
+    assert_eq!(sys.fstat(fd).unwrap().len, 1);
+    sys.write(fd, b"x", None).unwrap();
+    assert_eq!(sys.result(), Ok(Err(Errno::FBig)));
+    sys.ftruncate(fd, u64::MAX).unwrap();
+    assert_eq!(sys.result(), Ok(Err(Errno::FBig)));
+}
+
+#[test]
+fn positional_append_follows_the_target_and_pipes_cannot_seek() {
+    for os in [Os::Linux, Os::Mac] {
+        let c = crate::consts(os);
+        let mut host = Host::default();
+        let mut sys = Sys::new(SysOpts { os, limits: Limits { page: 4096, .. }, alloc: heap(), .. });
+        drive(&mut sys, &mut host).unwrap();
+        sys.open(c.at_fdcwd, b"a.txt", c.o_rdwr | c.o_append).unwrap();
+        let fd = Fd(int(drive(&mut sys, &mut host).unwrap()).unwrap() as i32);
+        sys.write(fd, b"X", Some(0)).unwrap();
+        assert_eq!(int(drive(&mut sys, &mut host).unwrap()), Ok(1));
+        assert_eq!(sys.lseek(fd, 0, 1), Ok(0));
+        assert_eq!(sys.fstat(fd).unwrap().len, if os == Os::Linux { 12 } else { 11 });
+        let (r, w) = sys.pipe().unwrap();
+        sys.write(w, b"x", Some(0)).unwrap();
+        assert_eq!(sys.result(), Ok(Err(Errno::SPipe)));
+        assert_eq!(sys.read(r, &mut [0], None), Err(Errno::Again));
+        let other = sys.dup(Fd(1), 0).unwrap();
+        assert_eq!(sys.fstat(other), sys.fstat(Fd(1)));
+    }
+}
+
+#[test]
+fn directory_listings_count_until_the_last_duplicate_closes() {
+    let mut host = Host::default();
+    let limits = Limits { most_held: 6, page: 16384, .. };
+    let mut sys = Sys::new(SysOpts { os: Os::Mac, limits, alloc: heap(), .. });
+    drive(&mut sys, &mut host).unwrap();
+    sys.opendir(b"/pkg").unwrap();
+    let fd = Fd(int(drive(&mut sys, &mut host).unwrap()).unwrap() as i32);
+    let alias = sys.dup(fd, 0).unwrap();
+    sys.close(fd).unwrap();
+    sys.opendir(b"/pkg").unwrap();
+    assert_eq!(drive(&mut sys, &mut host).unwrap(), Some(Err(Errno::FBig)));
+    sys.close(alias).unwrap();
+    sys.opendir(b"/pkg").unwrap();
+    assert_eq!(int(drive(&mut sys, &mut host).unwrap()), Ok(fd.0 as i64));
+    sys.opendir(b"/pkg/src").unwrap();
+    assert_eq!(drive(&mut sys, &mut host).unwrap(), Some(Err(Errno::FBig)));
+}
+
+#[test]
+fn oversized_hello_preserves_the_wire_fault_without_sending() {
+    let mut sys = Sys::new(SysOpts {
+        os: Os::Mac,
+        limits: Limits { page: 16384, .. },
+        wire: WireLimits { most_frame: 1, ..WireLimits::SHIPPED },
+        alloc: heap(),
+    });
+    assert_eq!(sys.state(), SysState::Broken);
+    assert!(sys.next_effect().is_none());
+    assert!(matches!(sys.result(), Err(crate::Fault::Guest(blaze_comptime::GuestError::Wire(_)))));
+}
+
+#[test]
+fn mismatched_replies_break_the_call_before_publishing_state() {
+    fn reject(sys: &mut Sys<'_>, answer: Answer<'_>) {
+        assert!(sys.next_effect().is_some());
+        let mut out = LinearGuard::new(Vec::new(), |bytes| bytes.drop_with(heap()));
+        with alloc = heap() { write_answer(&answer, &mut out, WireLimits::SHIPPED).unwrap(); }
+        let (body, _) = split_frame(&out, WireLimits::SHIPPED).unwrap().unwrap();
+        assert!(sys.step(Nanos(0), GuestEvent::Frame(body)).is_err());
+        assert_eq!(sys.state(), SysState::Broken);
+    }
+    let opts = || SysOpts { os: Os::Mac, limits: Limits { page: 16384, .. }, alloc: heap(), .. };
+    let mut host = Host::default();
+    let mut sys = Sys::new(opts());
+    drive(&mut sys, &mut host).unwrap();
+    sys.opendir(b"/pkg").unwrap();
+    reject(&mut sys, Answer::File { bytes: b"not a listing" });
+
+    let mut sys = Sys::new(opts());
+    drive(&mut sys, &mut host).unwrap();
+    sys.open(-2, b"a.txt", crate::MAC.o_rdwr).unwrap();
+    reject(&mut sys, Answer::Stat { kind: FileKind::File, len: 11 });
+
+    let mut sys = Sys::new(opts());
+    drive(&mut sys, &mut host).unwrap();
+    sys.random(8).unwrap();
+    reject(&mut sys, Answer::Random { bytes: &[0; 7] });
+
+    let mut sys = Sys::new(opts());
+    let GuestEffect::Send { frame } = sys.next_effect().unwrap();
+    let (body, _) = split_frame(frame, WireLimits::SHIPPED).unwrap().unwrap();
+    let reply = host.answer(body).unwrap();
+    sys.step(Nanos(0), GuestEvent::Frame(&reply)).unwrap();
+    reject(&mut sys, Answer::Value { value: Some(b"relative") });
+}
+
+#[test]
+fn spawn_snapshots_ordered_actions_and_reserves_both_streams() {
+    for (most_file, most_held) in [(4, 5), (5, 4), (5, 5)] {
+        let mut host = Host::default();
+        let limits = Limits { most_file, most_held, page: 4096, .. };
+        let mut sys = Sys::new(SysOpts { os: Os::Linux, limits, alloc: heap(), .. });
+        drive(&mut sys, &mut host).unwrap();
+        let (read, write) = sys.pipe().unwrap();
+        let actions = sys.actions_new();
+        assert_eq!(sys.actions_dup2(actions, -1, 2), Err(Errno::BadF));
+        sys.actions_chdir(actions, b"/pkg").unwrap();
+        sys.actions_chdir(actions, b"src").unwrap();
+        sys.actions_dup2(actions, write.0, 1).unwrap();
+        sys.actions_dup2(actions, 1, 2).unwrap();
+        sys.spawn(b"command", b"", b"", Some(actions)).unwrap();
+        sys.actions_destroy(actions).unwrap();
+        let result = int(drive(&mut sys, &mut host).unwrap());
+        assert_eq!(sys.poll_one(write, 1), 0);
+        let mut buf = [0; 5];
+        if most_file == 5 && most_held == 5 {
+            let pid = result.unwrap() as i32;
+            assert_eq!(sys.waitpid(pid), Ok((pid, 9)));
+            assert_eq!(sys.read(read, &mut buf, None), Ok(5));
+            assert_eq!(&buf, b"12345");
+        } else {
+            assert_eq!(result, Err(Errno::FBig));
+            assert_eq!(sys.read(read, &mut buf, None), Err(Errno::Again));
+        }
+        assert_eq!(sys.waitpid(-1), Err(Errno::Child));
+        sys.close(read).unwrap();
+        assert_eq!(sys.poll_one(write, 0), 8);
+    }
+}
+
+#[test]
+fn rejected_spawn_forward_never_publishes_a_child() {
+    let mut host = Host { reject_forward: true, ..Host::default() };
+    let limits = Limits { page: 4096, .. };
+    let mut sys = Sys::new(SysOpts { os: Os::Linux, limits, alloc: heap(), .. });
+    drive(&mut sys, &mut host).unwrap();
+    let actions = sys.actions_new();
+    let (read, write) = sys.pipe().unwrap();
+    sys.actions_dup2(actions, write.0, 1).unwrap();
+    sys.actions_chdir(actions, b"src").unwrap();
+    sys.spawn(b"command", b"", b"", Some(actions)).unwrap();
+    assert_eq!(int(drive(&mut sys, &mut host).unwrap()), Err(Errno::NoSpc));
+    assert_eq!(sys.read(read, &mut [0; 1], None), Err(Errno::Again));
+    assert_eq!(sys.waitpid(-1), Err(Errno::Child));
+}
+
+#[test]
+fn environment_rejects_embedded_nuls_and_racing_updates() {
+    let mut host = Host::default();
+    let limits = Limits { page: 4096, .. };
+    let mut sys = Sys::new(SysOpts { os: Os::Linux, limits, alloc: heap(), .. });
+    drive(&mut sys, &mut host).unwrap();
+    assert_eq!(sys.setenv(b"A", Some(b"value\0B=injected"), true), Err(Errno::Inval));
+    sys.getenv(b"A\0B").unwrap();
+    assert_eq!(sys.result().unwrap(), Ok(Ret::Env(None)));
+    sys.getenv(b"HOME").unwrap();
+    assert_eq!(sys.setenv(b"HOME", None, true), Err(Errno::Again));
+    assert_eq!(drive(&mut sys, &mut host).unwrap(), Some(Ok(Ret::Env(Some(0)))));
+}
+
+#[test]
+fn wait_any_skips_targeted_children_and_finds_later_spawns() {
+    let mut host = Host::default();
+    let limits = Limits { page: 4096, .. };
+    let mut sys = Sys::new(SysOpts { os: Os::Linux, limits, alloc: heap(), .. });
+    drive(&mut sys, &mut host).unwrap();
+    let actions = sys.actions_new();
+    sys.actions_chdir(actions, b"src").unwrap();
+    let mut pids = [0; 3];
+    for pid in &mut pids {
+        sys.spawn(b"command", b"", b"", Some(actions)).unwrap();
+        *pid = int(drive(&mut sys, &mut host).unwrap()).unwrap() as i32;
+    }
+    assert_eq!(sys.waitpid(pids[1]), Ok((pids[1], 9)));
+    assert_eq!(sys.waitpid(pids[1]), Err(Errno::Child));
+    assert_eq!(sys.waitpid(-1), Ok((pids[0], 9)));
+    assert_eq!(sys.waitpid(-1), Ok((pids[2], 9)));
+    assert_eq!(sys.waitpid(-1), Err(Errno::Child));
+    sys.spawn(b"command", b"", b"", Some(actions)).unwrap();
+    let pid = int(drive(&mut sys, &mut host).unwrap()).unwrap() as i32;
+    assert_eq!(sys.waitpid(-1), Ok((pid, 9)));
+}
+
+#[test]
+fn independent_opens_share_bytes_and_caps_but_keep_offsets() {
+    let mut host = Host::default();
+    let c = crate::MAC;
+    let limits = Limits { most_held: 12, page: 16384, .. };
+    let mut sys = Sys::new(SysOpts { os: Os::Mac, limits, alloc: heap(), .. });
+    drive(&mut sys, &mut host).unwrap();
+    sys.open(c.at_fdcwd, b"a.txt", 0).unwrap();
+    let reader = Fd(int(drive(&mut sys, &mut host).unwrap()).unwrap() as i32);
+    sys.open(c.at_fdcwd, b"./a.txt", c.o_wronly | c.o_append).unwrap();
+    let writer = Fd(int(drive(&mut sys, &mut host).unwrap()).unwrap() as i32);
+    let alias = sys.dup(writer, 0).unwrap();
+    sys.close(writer).unwrap();
+    sys.write(alias, b"!", None).unwrap();
+    assert_eq!(int(drive(&mut sys, &mut host).unwrap()), Ok(1));
+    let mut buf = [0; 12];
+    assert_eq!(sys.read(reader, &mut buf, None), Ok(12));
+    assert_eq!(&buf, b"alpha bytes!");
+    sys.write(alias, b"!", None).unwrap();
+    assert_eq!(sys.result(), Ok(Err(Errno::FBig)));
+    sys.ftruncate(alias, 1).unwrap();
+    assert_eq!(int(drive(&mut sys, &mut host).unwrap()), Ok(0));
+    assert_eq!(sys.fstat(reader).unwrap().len, 1);
+    assert_eq!(sys.lseek(reader, 0, 1), Ok(12));
+    sys.close(alias).unwrap();
+
+    let flags = c.o_trunc | c.o_creat | c.o_wronly;
+    sys.open(c.at_fdcwd, b"a.txt", flags).unwrap();
+    answer_file_operation(&mut sys, Answer::Error(SysError::ReadOnly));
+    assert_eq!(sys.result(), Ok(Err(Errno::RoFs)));
+    assert_eq!(sys.fstat(reader).unwrap().len, 1);
+    sys.open(c.at_fdcwd, b"a.txt", flags).unwrap();
+    let trunc = Fd(int(drive(&mut sys, &mut host).unwrap()).unwrap() as i32);
+    assert_eq!(sys.fstat(reader).unwrap().len, 0);
+    sys.write(trunc, &[7; 12], None).unwrap();
+    assert_eq!(int(drive(&mut sys, &mut host).unwrap()), Ok(12));
+    sys.close(trunc).unwrap();
+    sys.close(reader).unwrap();
+    sys.open(c.at_fdcwd, b"a.txt", 0).unwrap();
+    assert_eq!(int(drive(&mut sys, &mut host).unwrap()), Ok(3));
+}
+
+fn answer_file_operation(sys: &mut Sys<'_>, answer: Answer<'_>) {
+    assert!(sys.next_effect().is_some());
+    let mut out = LinearGuard::new(Vec::new(), |bytes| bytes.drop_with(heap()));
+    with alloc = heap() { write_answer(&answer, &mut out, WireLimits::SHIPPED).unwrap(); }
+    let (body, _) = split_frame(&out, WireLimits::SHIPPED).unwrap().unwrap();
+    sys.step(Nanos(0), GuestEvent::Frame(body)).unwrap();
+}
+
+#[test]
+fn rename_and_unlink_never_retarget_a_live_file_to_its_replacement() {
+    let mut host = Host::default();
+    let c = crate::MAC;
+    let mut sys = Sys::new(SysOpts { os: Os::Mac, limits: Limits { page: 16384, .. }, alloc: heap(), .. });
+    drive(&mut sys, &mut host).unwrap();
+    sys.open(c.at_fdcwd, b"a.txt", c.o_rdwr).unwrap();
+    let source = Fd(int(drive(&mut sys, &mut host).unwrap()).unwrap() as i32);
+    sys.open(c.at_fdcwd, b"src/b.rs", c.o_rdwr).unwrap();
+    let old = Fd(int(drive(&mut sys, &mut host).unwrap()).unwrap() as i32);
+    sys.rename(c.at_fdcwd, b"a.txt", c.at_fdcwd, b"src/b.rs").unwrap();
+    answer_file_operation(&mut sys, Answer::Done);
+    assert_eq!(sys.result(), Ok(Ok(Ret::Int(0))));
+    assert_eq!(sys.path_of(source), Ok(&b"/pkg/src/b.rs"[..]));
+    assert_eq!(sys.path_of(old), Err(Errno::NoEnt));
+    sys.write(old, b"x", None).unwrap();
+    assert_eq!(sys.result(), Ok(Ok(Ret::Int(1))));
+    assert_eq!(sys.fstat(source).unwrap().len, 11);
+    sys.remove(c.at_fdcwd, b"src/b.rs").unwrap();
+    answer_file_operation(&mut sys, Answer::Done);
+    assert_eq!(sys.result(), Ok(Ok(Ret::Int(0))));
+    sys.ftruncate(source, 3).unwrap();
+    assert_eq!(sys.result(), Ok(Ok(Ret::Int(0))));
+    assert_eq!(sys.fstat(source).unwrap().len, 3);
+    sys.open(c.at_fdcwd, b"src/b.rs", c.o_rdwr).unwrap();
+    let fresh = Fd(int(drive(&mut sys, &mut host).unwrap()).unwrap() as i32);
+    assert_eq!(sys.fstat(fresh).unwrap().len, 0);
+}
+
+#[test]
+fn rename_moves_cwd_and_directory_bases_only_after_commit() {
+    let mut host = Host::default();
+    let mut sys = Sys::new(SysOpts { os: Os::Mac, limits: Limits { page: 16384, .. }, alloc: heap(), .. });
+    drive(&mut sys, &mut host).unwrap();
+    sys.opendir(b"src").unwrap();
+    let dir = Fd(int(drive(&mut sys, &mut host).unwrap()).unwrap() as i32);
+    sys.chdir(b"src").unwrap();
+    assert_eq!(int(drive(&mut sys, &mut host).unwrap()), Ok(0));
+    let at = crate::MAC.at_fdcwd;
+    sys.rename(at, b"/pkg/src", at, b"/pkg/new").unwrap();
+    assert_eq!(sys.cwd(), b"/pkg/src");
+    answer_file_operation(&mut sys, Answer::Done);
+    assert_eq!(sys.result(), Ok(Ok(Ret::Int(0))));
+    assert_eq!(sys.cwd(), b"/pkg/new");
+    assert_eq!(sys.path_of(dir), Ok(&b"/pkg/new"[..]));
+    sys.remove(at, b"/pkg/new").unwrap();
+    answer_file_operation(&mut sys, Answer::Done);
+    assert_eq!(sys.result(), Ok(Ok(Ret::Int(0))));
+    assert_eq!(sys.path_of(dir), Err(Errno::NoEnt));
+    for base in [dir.0, at] {
+        sys.open(base, b"relative", 0).unwrap();
+        assert_eq!(sys.result(), Ok(Err(Errno::NoEnt)));
+    }
+}
+
+#[test]
+fn sparse_descriptor_reuse_and_path_only_open_cannot_truncate() {
+    let mut host = Host::default();
+    let mut sys = Sys::new(SysOpts { os: Os::Linux, limits: Limits { page: 4096, .. }, alloc: heap(), .. });
+    drive(&mut sys, &mut host).unwrap();
+    assert_eq!(sys.dup2(Fd(1), Fd(20)), Ok(Fd(20)));
+    assert_eq!(sys.dup(Fd(20), 10), Ok(Fd(10)));
+    assert_eq!(sys.dup(Fd(1), 0), Ok(Fd(3)));
+    sys.close(Fd(0)).unwrap();
+    assert_eq!(sys.pipe(), Ok((Fd(0), Fd(4))));
+    let c = crate::LINUX;
+    assert_eq!(c.o_directory, if cfg!(target_arch = "x86_64") { 0x10000 } else { 0x4000 });
+    sys.open(c.at_fdcwd, b"a.txt", 0x200000 | c.o_trunc | c.o_creat).unwrap();
+    assert_eq!(sys.result(), Ok(Err(Errno::NotSup)));
+    assert!(sys.next_effect().is_none());
+    sys.call(&Call::Exit { code: 7 }).unwrap();
+    assert_eq!(sys.state(), SysState::Ended { code: 7 });
+    let GuestEffect::Send { frame } = sys.next_effect().unwrap();
+    let (body, used) = split_frame(frame, WireLimits::SHIPPED).unwrap().unwrap();
+    assert_eq!(used, frame.len());
+    assert_eq!(read_call(body, WireLimits::SHIPPED).unwrap(), Call::Exit { code: 7 });
+    assert!(sys.next_effect().is_none());
+}
+
+#[test]
+fn variable_indices_survive_growth_and_reassignment() {
+    let mut host = Host::default();
+    let mut sys = Sys::new(SysOpts { os: Os::Linux, limits: Limits { page: 4096, most_env: 128, .. }, alloc: heap(), .. });
+    drive(&mut sys, &mut host).unwrap();
+    for i in 0..128 {
+        sys.setenv(format!("K{i}").as_bytes(), Some(b"v"), true).unwrap();
+    }
+    for i in (0..128u32).rev() {
+        let key = format!("K{i}");
+        sys.setenv(key.as_bytes(), Some(b"next"), true).unwrap();
+        sys.getenv(key.as_bytes()).unwrap();
+        assert_eq!(sys.result(), Ok(Ok(Ret::Env(Some(i)))));
+        assert_eq!(sys.env_value(i), Some(&b"next\0"[..]));
     }
 }

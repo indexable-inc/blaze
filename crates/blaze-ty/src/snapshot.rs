@@ -444,6 +444,20 @@ impl<'a> TySnapshotView<'a> {
                         Role::None | Role::Raw | Role::Def | Role::Scalar => {}
                     }
                 }
+                // Aliases relate two terms of the same sort. Only WellFormed
+                // accepts an arbitrary argument (including a lifetime).
+                if tag == TAG_TY && matches!(k, ty::P_PROJECTION | ty::P_NORMALIZES_TO | ty::P_ALIAS_EQ | ty::P_ALIAS_SUB) {
+                    let lhs = Node(a);
+                    let rhs = Node(b);
+                    let is_alias = |term: Node| {
+                        let head = self.row(term)[0];
+                        if term.tag() == TAG_TY { kind::is_alias(head) } else { head == ct::UNEVALUATED }
+                    };
+                    let either = matches!(k, ty::P_ALIAS_EQ | ty::P_ALIAS_SUB);
+                    if lhs.tag() != rhs.tag() || !(is_alias(lhs) || (either && is_alias(rhs))) {
+                        return Err(Reference);
+                    }
+                }
                 if flags != self.flags(n) {
                     return Err(Properties);
                 }
@@ -636,7 +650,8 @@ fn child_class(tag: u32, k: u8, second: bool, child: u32) -> bool {
         ty::P_REGION_OUTLIVES => TAG_REGION,
         ty::P_CONST_HAS_TYPE => if second { TAG_TY } else { TAG_CONST },
         ty::P_CONST_EVALUATABLE | ty::P_CONST_EQUATE => TAG_CONST,
-        ty::P_PROJECTION | ty::P_WELL_FORMED | ty::P_ALIAS_EQ | ty::P_NORMALIZES_TO => return child != TAG_LIST,
+        ty::P_WELL_FORMED => return child != TAG_LIST,
+        ty::P_PROJECTION | ty::P_ALIAS_EQ | ty::P_NORMALIZES_TO => return matches!(child, TAG_TY | TAG_CONST),
         _ => TAG_LIST,
     };
     child == expected
@@ -842,6 +857,35 @@ mod tests {
         assert!(view.has_params(map.ty(root)));
         assert_eq!(t.markers(root), 17);
         assert_eq!(view.type_count(), t.type_count());
+    }
+
+    #[test]
+    fn alias_predicates_require_matching_terms_and_projection_heads() {
+        let mut t = Tys::new_in(heap().alloc());
+        let def = t.def(ItemKey(ContentId([7; 32])));
+        let alias = t.alias(crate::AliasKind::Projection, def, List::EMPTY);
+        let konst = t.const_unevaluated(def, List::EMPTY);
+        t.pred_projection(alias.arg(), Ty::BOOL.arg());
+        t.pred_normalizes_to(konst.arg(), Const::ERROR.arg());
+        t.pred_alias_eq(Ty::BOOL.arg(), alias.arg());
+        t.pred_alias_sub(alias, Ty::BOOL);
+        t.pred_well_formed(Region::STATIC.arg());
+        t.snapshot().unwrap().view().unwrap();
+
+        for k in [ty::P_PROJECTION, ty::P_NORMALIZES_TO, ty::P_ALIAS_EQ] {
+            for rhs in [Const::ERROR.arg(), Region::STATIC.arg()] {
+                let mut bad = Tys::new_in(heap().alloc());
+                let def = bad.def(ItemKey(ContentId([7; 32])));
+                let lhs = bad.alias(crate::AliasKind::Projection, def, List::EMPTY);
+                bad.intern_node(TAG_TY, k, lhs.node().bits(), rhs.bits());
+                assert_eq!(bad.snapshot().unwrap().view().err(), Some(Reference));
+            }
+        }
+        for k in [ty::P_PROJECTION, ty::P_NORMALIZES_TO, ty::P_ALIAS_EQ, ty::P_ALIAS_SUB] {
+            let mut bad = Tys::new_in(heap().alloc());
+            bad.intern_node(TAG_TY, k, Ty::BOOL.node().bits(), Ty::CHAR.node().bits());
+            assert_eq!(bad.snapshot().unwrap().view().err(), Some(Reference));
+        }
     }
 
     #[test]

@@ -64,10 +64,11 @@ impl OutRefTy {
         let crate::TyKind::OutRef(_, inner) = tys.ty_kind(ty) else {
             return None;
         };
-        match tys.ty_kind(inner) {
-            crate::TyKind::Slice(elem) => Some(OutRefTy::Slice(elem)),
-            _ => Some(OutRefTy::Single(inner)),
-        }
+        Some(if let crate::TyKind::Slice(elem) = tys.ty_kind(inner) {
+            OutRefTy::Slice(elem)
+        } else {
+            OutRefTy::Single(inner)
+        })
     }
 
     /// Interns this [`OutRefTy`] back into `tys` at lifetime `region`.
@@ -233,14 +234,14 @@ impl Iterator for FieldInitIter {
             return None;
         }
         let tz = self.remaining.trailing_zeros();
-        let idx = u8::try_from(tz).ok()?;
+        let idx = u8::try_from(tz).expect("nonzero field mask has at most 127 trailing zeros");
         self.remaining &= self.remaining - 1;
         Some(idx)
     }
 
     #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let n = usize::try_from(self.remaining.count_ones()).unwrap_or(0);
+        let n = usize::try_from(self.remaining.count_ones()).expect("at most 128 fields");
         (n, Some(n))
     }
 }
@@ -346,6 +347,14 @@ pub enum InitState {
 }
 
 impl InitState {
+    const fn fits_target(self, ty: OutRefTy) -> bool {
+        match self {
+            Self::PartialFields(_) => ty.is_single(),
+            Self::PartialSlice { .. } => ty.is_slice(),
+            Self::Init | Self::MovedOut | Self::Uninit => true,
+        }
+    }
+
     /// Returns `true` iff the place is definitely fully initialized and readable.
     #[inline]
     pub const fn is_init(self) -> bool {
@@ -377,7 +386,8 @@ impl InitState {
                     InitState::PartialFields(mask)
                 }
             }
-            other => other,
+            InitState::Init | InitState::Uninit | InitState::MovedOut
+            | InitState::PartialSlice { .. } => self,
         }
     }
 }
@@ -491,6 +501,8 @@ impl UnwindDropPlan {
     /// Computes the exact unwind cleanup plan for `ty` in `state`.
     #[inline]
     pub const fn for_state(ty: OutRefTy, state: InitState) -> Self {
+        // Normalizing a full field mask would otherwise authorize dropping an entire slice.
+        assert!(state.fits_target(ty), "incompatible &out state for unwind cleanup");
         match (ty, state.normalize()) {
             (_, InitState::Uninit | InitState::MovedOut) => UnwindDropPlan::None,
             (OutRefTy::Single(elem_ty), InitState::Init) => UnwindDropPlan::DropSingle { elem_ty },
@@ -500,13 +512,12 @@ impl UnwindDropPlan {
             (OutRefTy::Slice(elem_ty), InitState::PartialSlice { initialized_prefix }) => {
                 UnwindDropPlan::DropSlicePrefix { elem_ty, count: initialized_prefix }
             }
-            (OutRefTy::Single(elem_ty) | OutRefTy::Slice(elem_ty), InitState::PartialFields(mask)) => {
+            (OutRefTy::Single(elem_ty), InitState::PartialFields(mask)) => {
                 UnwindDropPlan::DropFields { elem_ty, mask }
             }
-            // Defensive: a single-slot `&out T` cannot hold a partial slice; treat non-zero
-            // partial prefix on a single slot conservatively as needing drop of `elem_ty`.
-            (OutRefTy::Single(elem_ty), InitState::PartialSlice { .. }) => {
-                UnwindDropPlan::DropSingle { elem_ty }
+            (OutRefTy::Single(_), InitState::PartialSlice { .. })
+            | (OutRefTy::Slice(_), InitState::PartialFields(_)) => {
+                panic!("incompatible &out state for unwind cleanup")
             }
         }
     }
@@ -557,6 +568,11 @@ impl UnwindDropPlan {
 /// - Any mismatched `PartialFields` combination -> `Err(OutRefError::NotInitializedOnExit)`
 /// - Any mismatched `PartialSlice` combination -> `Err(OutRefError::PartialSliceUninitOnExit)`
 pub const fn join_states(lhs: InitState, rhs: InitState) -> Result<InitState, OutRefError> {
+    if let (InitState::PartialFields(a), InitState::PartialFields(b)) = (lhs, rhs) {
+        if a.field_count() != b.field_count() {
+            return Err(OutRefError::NotInitializedOnExit);
+        }
+    }
     match (lhs.normalize(), rhs.normalize()) {
         (InitState::Init, InitState::Init) => Ok(InitState::Init),
         (InitState::Uninit, InitState::Uninit) => Ok(InitState::Uninit),
@@ -575,7 +591,7 @@ pub const fn join_states(lhs: InitState, rhs: InitState) -> Result<InitState, Ou
             }
         }
         (InitState::PartialFields(a), InitState::PartialFields(b)) => {
-            if a.field_count() == b.field_count() && a.raw_bits() == b.raw_bits() {
+            if a.raw_bits() == b.raw_bits() {
                 Ok(InitState::PartialFields(a))
             } else {
                 Err(OutRefError::NotInitializedOnExit)
@@ -637,7 +653,7 @@ pub const fn transition_write_field(
     if !ty.is_single() || field_count == 0 || field >= field_count || field_count > MAX_TRACKED_FIELDS {
         return Err(OutRefError::DoubleInitWithoutDrop);
     }
-    match state.normalize() {
+    match state {
         InitState::Uninit | InitState::MovedOut => {
             let Some(empty) = FieldInitMask::empty(field_count) else {
                 return Err(OutRefError::DoubleInitWithoutDrop);
@@ -677,6 +693,11 @@ pub const fn transition_assign_field(
     if !ty.is_single() || field_count == 0 || field >= field_count || field_count > MAX_TRACKED_FIELDS {
         return Err(OutRefError::DoubleInitWithoutDrop);
     }
+    if let InitState::PartialFields(mask) = state {
+        if mask.field_count() != field_count {
+            return Err(OutRefError::DoubleInitWithoutDrop);
+        }
+    }
     if matches!(state.normalize(), InitState::Init) {
         return Ok(InitState::Init);
     }
@@ -688,7 +709,7 @@ pub const fn transition_assign_field(
 /// Succeeds if the whole target is [`InitState::Init`] or if `field` is already initialized in
 /// [`InitState::PartialFields`]; refuses uninitialized fields with [`OutRefError::ReadBeforeInit`].
 pub const fn check_read_field(state: InitState, field: u8) -> Result<(), OutRefError> {
-    match state.normalize() {
+    match state {
         InitState::Init => Ok(()),
         InitState::PartialFields(mask) if mask.is_field_init(field) => Ok(()),
         InitState::Uninit
@@ -707,7 +728,7 @@ pub const fn transition_move_out_field(
     if field_count == 0 || field >= field_count || field_count > MAX_TRACKED_FIELDS {
         return Err(OutRefError::ReadBeforeInit);
     }
-    match state.normalize() {
+    match state {
         InitState::Init => {
             let Some(full) = FieldInitMask::all(field_count) else {
                 return Err(OutRefError::ReadBeforeInit);
@@ -752,7 +773,7 @@ pub const fn transition_write_slice_prefix(
     state: InitState,
     count: u32,
 ) -> Result<InitState, OutRefError> {
-    if !ty.is_slice() {
+    if !ty.is_slice() || !state.fits_target(ty) {
         return Err(OutRefError::DoubleInitWithoutDrop);
     }
     match state.normalize() {
@@ -779,7 +800,7 @@ pub const fn transition_finish_slice(
     state: InitState,
     expected_len: u32,
 ) -> Result<InitState, OutRefError> {
-    if !ty.is_slice() {
+    if !ty.is_slice() || !state.fits_target(ty) {
         return Err(OutRefError::PartialSliceUninitOnExit);
     }
     match state.normalize() {
@@ -848,6 +869,9 @@ pub const fn check_escape(state: InitState) -> Result<(), OutRefError> {
 
 /// Evaluates the final exit verdict for `ty` on a normal return path.
 pub const fn check_exit_state(ty: OutRefTy, state: InitState) -> InitPathVerdict {
+    if !state.fits_target(ty) {
+        return InitPathVerdict::Rejected(OutRefError::NotInitializedOnExit);
+    }
     match (ty, state.normalize()) {
         (_, InitState::Init) => InitPathVerdict::DefinitelyInit,
         (OutRefTy::Slice(_), InitState::PartialSlice { .. }) => {
@@ -872,6 +896,33 @@ mod tests {
         transition_write_slice_prefix,
     };
     use crate::ids::{Ty, UintTy};
+
+    #[test]
+    fn full_field_masks_do_not_prove_slice_initialization() {
+        let slice = OutRefTy::Slice(Ty::uint(UintTy::U32));
+        let fields = InitState::PartialFields(super::FieldInitMask::all(1).unwrap());
+        assert!(super::PlacementProof::certify(slice, fields).is_err());
+        assert!(transition_finish_slice(slice, fields, 7).is_err());
+    }
+
+    #[test]
+    #[should_panic(expected = "incompatible &out state")]
+    fn unwind_never_drops_slice_from_field_mask() {
+        let slice = OutRefTy::Slice(Ty::uint(UintTy::U32));
+        let fields = InitState::PartialFields(super::FieldInitMask::all(1).unwrap());
+        UnwindDropPlan::for_state(slice, fields);
+    }
+
+    #[test]
+    fn full_masks_retain_field_bounds_until_validated() {
+        let single = OutRefTy::Single(Ty::uint(UintTy::U32));
+        let one = InitState::PartialFields(super::FieldInitMask::all(1).unwrap());
+        let two = InitState::PartialFields(super::FieldInitMask::all(2).unwrap());
+        assert!(join_states(one, two).is_err());
+        assert!(super::check_read_field(one, 1).is_err());
+        assert!(super::transition_assign_field(single, one, 1, 2).is_err());
+        assert!(super::transition_move_out_field(one, 1, 2).is_err());
+    }
 
     #[test]
     fn normal_init_single_and_slice() {

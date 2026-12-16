@@ -52,5 +52,17 @@ pub(crate) fn key(k: u64) -> u64 {
 /// The hash of a 128-bit value.
 #[inline(always)]
 pub(crate) fn wide(v: u128) -> u64 {
-    fold_mul(v.truncate_to::<u64>() ^ K0, (v >> 64).truncate_to::<u64>() ^ K3)
+    // A single product loses an entire half whenever the other factor is zero.
+    let lo = v.truncate_to::<u64>();
+    let hi = (v >> 64).truncate_to::<u64>();
+    fold_mul(fold_mul(lo ^ K0, K1) ^ hi, K3)
+}
+
+#[cfg(test)]
+#[test]
+fn zero_factor_does_not_collapse_scalar_keys() {
+    let lo = u128::from(K0);
+    let hi = u128::from(K3) << 64;
+    assert_ne!(wide(lo), wide(lo | (1 << 64)));
+    assert_ne!(wide(hi), wide(hi | 1));
 }

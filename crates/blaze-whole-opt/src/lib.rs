@@ -15,6 +15,18 @@
 //!    priority worklist propagating constant arguments, [`ValidRange`] bounds, and static `using`
 //!    capability witnesses across module and RPC boundaries under a strict `max_code_growth_bps`
 //!    budget, plus a zero-allocation `blaze-tab` optimization report emitter.
+//!
+//! # Caller obligations
+//!
+//! These passes produce plans only. They neither remove symbols nor establish reachability.
+//! * Supply all direct and possible indirect edges for an internal cluster. Use
+//!   [`AbiBoundary::ExternC`] for exported, address-taken or otherwise open functions whose
+//!   callers require the platform ABI.
+//! * Prove that layout is unobservable before applying a transformation. [`TypeDecl`] carries
+//!   no representation or alias metadata. Exclude FFI, `repr(C)`, escaped field references
+//!   and unsafe code that depends on offsets or independent field storage.
+//! * Model unknown incoming contexts explicitly with [`ENTRY_CALLER_ID`] and [`ArgFact::Unknown`].
+//!   Retain generic bodies for calls outside the proven specialization bindings.
 
 #![no_std]
 #![forbid(unsafe_code)]
