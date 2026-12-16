@@ -1212,10 +1212,8 @@ fn run_bounded_pgo_prewarm<'f, 'm, 'i>(
     Ok((summary, budget.committed_via_checkpoint()))
 }
 
-const JIT_LAUNCHER_BINARY_DOMAIN: &str = "blaze-cli jit launcher binary 1";
-
 /// The profile records the first differing field, never its value. Keep
-/// byte equality as the sole hit test, even for an unknown manifest version.
+/// comparisons diagnostic only. A matching manifest cannot prove an output hit.
 fn launcher_miss(previous: Option<&[u8]>, expected: &[u8]) -> Option<&'static str> {
     let Some(previous) = previous else { return Some("build_jit_slot_invalid") };
     if previous == expected {
@@ -1250,7 +1248,7 @@ fn launcher_miss(previous: Option<&[u8]>, expected: &[u8]) -> Option<&'static st
 
 #[cfg(test)]
 #[test]
-fn launcher_hit_requires_every_manifest_byte() {
+fn launcher_miss_reports_manifest_changes() {
     let expected = b"version=2\ncert=abc\n";
     assert_eq!(launcher_miss(Some(expected), expected), None);
     assert_eq!(launcher_miss(None, expected), Some("build_jit_slot_invalid"));
@@ -1262,14 +1260,12 @@ fn launcher_hit_requires_every_manifest_byte() {
 type LauncherBuffer = (blaze_own::cap::Vec<u8>, SharedAlloc<'static>);
 type SharedLauncher = blaze_own::LinearGuard<LauncherBuffer, fn(LauncherBuffer)>;
 
-/// Prefetched `blaze-launcher` binary path, cached/fresh 128-byte geometry (and optional ~25 MB
-/// raw bytes when cold-scanned), resolved concurrently with crates/native/body_ids/walk/roots
-/// (`Max`, never `Sum`, Rule 100).
+/// Keep the hashed snapshot alive through patching, signing and output verification.
 struct PrefetchedJitLauncher {
     blaze_exe: String<SharedAlloc<'static>>,
     launcher_path: String<SharedAlloc<'static>>,
     geom: crate::launcher_stub::LauncherGeometry,
-    cached_launcher_bytes: Option<SharedLauncher>,
+    launcher: SharedLauncher,
     pid: u32,
 }
 
@@ -1324,9 +1320,6 @@ fn prepare_jit_launcher_geometry(
         bstd::error::ignored(why, Ignore::RecomputeOnCoordinator);
         LauncherPrefetchError::RecomputeLauncherBeside(String::from_str_in(&blaze_exe, shared))
     })?;
-    let (mtime_ns, size) = crate::launcher_stub::stat_file(launcher_path.as_str()).map_err(|why| {
-        LauncherPrefetchError::jit(format_args!("stat `{}` failed: {why}", launcher_path.as_str()), frame, shared)
-    })?;
     // Ensure `<blaze_home>/run` exists and compute the deterministic geometry sidecar path.
     home_root.open_subpath(cx, fs, blaze_paths::home::RUN, frame).map_err(|why| {
         LauncherPrefetchError::jit(format_args!("opening launcher geometry directory: {why}"), frame, shared)
@@ -1345,21 +1338,19 @@ fn prepare_jit_launcher_geometry(
     let pid = blaze_sys::windows::threading::get_current_process_id();
     #[cfg(not(any(unix, windows)))]
     let pid = 0u32;
-    // Load cached 128-byte geometry keyed by `(mtime_ns, size)` so repeat builds NEVER
-    // re-read, re-hash, or re-scan the ~25 MB template `blaze-launcher` binary.
-    let mut cached_launcher_bytes: Option<SharedLauncher> = None;
+    let bytes = crate::launcher_stub::read_file_bytes(launcher_path.as_str(), shared.local()).map_err(|why| {
+        LauncherPrefetchError::jit(format_args!("reading `{}` failed: {why}", launcher_path.as_str()), frame, shared)
+    })?;
+    let launcher_digest = crate::launcher_stub::template_digest(bytes.as_slice());
+    let size = bytes.len() as u64;
     let geom = if let Some(hit) = crate::launcher_stub::read_geometry_sidecar(sidecar_path.as_str())
-        .filter(|g| g.matches(mtime_ns, size))
+        .filter(|g| g.matches(&launcher_digest, bytes.as_slice()))
     {
         hit
     } else {
-        let bytes = crate::launcher_stub::read_file_bytes(launcher_path.as_str(), shared.local()).map_err(|why| {
-            LauncherPrefetchError::jit(format_args!("reading `{}` failed: {why}", launcher_path.as_str()), frame, shared)
-        })?;
         let slot_offset = crate::launcher_stub::find_stub_slot(bytes.as_slice()).map_err(|why| {
             LauncherPrefetchError::jit(format_args!("locating EMBEDDED_STUB_SLOT in `{}`: {why}", launcher_path.as_str()), frame, shared)
         })?;
-        let launcher_digest = blaze_ids::ContentId::of(JIT_LAUNCHER_BINARY_DOMAIN, bytes.as_slice()).0;
         let (codesig_off, page_hashes_off, page_size) = {
             #[cfg(target_os = "macos")]
             {
@@ -1381,7 +1372,6 @@ fn prepare_jit_launcher_geometry(
             }
         };
         let fresh = crate::launcher_stub::LauncherGeometry {
-            mtime_ns,
             size,
             slot_off: u64::try_from(slot_offset).unwrap_or(0),
             codesig_off,
@@ -1393,17 +1383,17 @@ fn prepare_jit_launcher_geometry(
             .map_err(|why| LauncherPrefetchError::jit(
                 format_args!("writing launcher geometry `{sidecar_path}`: {why}"), frame, shared,
             ))?;
-        let (bytes, _) = bytes.into_inner().dismiss();
-        cached_launcher_bytes = Some(blaze_own::LinearGuard::new((bytes, shared), |(bytes, owner)| {
-            blaze_own::DropWith::drop_with(bytes, owner.local());
-        }));
         fresh
     };
+    let (bytes, _) = bytes.into_inner().dismiss();
+    let launcher: SharedLauncher = blaze_own::LinearGuard::new((bytes, shared), |(bytes, owner)| {
+        blaze_own::DropWith::drop_with(bytes, owner.local());
+    });
     Ok(PrefetchedJitLauncher {
         blaze_exe: String::from_str_in(&blaze_exe, shared),
         launcher_path: String::from_str_in(launcher_path.as_str(), shared),
         geom,
-        cached_launcher_bytes,
+        launcher,
         pid,
     })
 }
@@ -1919,7 +1909,7 @@ pub(super) fn build_jit_program<'f>(
                     blaze_exe,
                     launcher_path,
                     geom,
-                    cached_launcher_bytes,
+                    mut launcher,
                     pid,
                 } = prepared;
 
@@ -1945,16 +1935,35 @@ pub(super) fn build_jit_program<'f>(
                 let encoded = with alloc = alloc { manifest.encode() };
                 let manifest_text = &encoded.0;
 
-                // Probe only the output slot. The template was verified during prefetch.
-                let mut existing_slot = [0u8; crate::launcher_stub::STUB_SLOT_SIZE];
-                let has_slot = crate::launcher_stub::read_slot_at(output_path, geom.slot_off, geom.size, &mut existing_slot)
+                #[cfg(target_os = "macos")]
+                let owner = launcher.1.local();
+                let launcher_bytes = &mut launcher.0;
+                let slot_offset = geom.slot_off as usize;
+                crate::launcher_stub::patch_stub_slot(launcher_bytes.as_mut_slice(), slot_offset, manifest_text.as_bytes())
                     .map_err(|why| box_err(ExportCliError::JitLauncher {
-                        shown: owned_fmt(format_args!("reading launcher slot in `{output_path}`: {why}"), frame, heap.alloc()),
+                        shown: owned_fmt(format_args!("patching EMBEDDED_STUB_SLOT: {why}"), frame, heap.alloc()),
                     }, heap))?;
-                let miss = if has_slot {
-                    launcher_miss(crate::launcher_stub::decode_patched_slot(&existing_slot), manifest_text.as_bytes())
-                } else {
-                    Some("build_jit_output_missing_or_resized")
+                #[cfg(target_os = "macos")]
+                with alloc = owner {
+                    crate::launcher_stub::resign_macho_after_patch(launcher_bytes, slot_offset, crate::launcher_stub::STUB_SLOT_SIZE)
+                }.map_err(|why| box_err(ExportCliError::JitLauncher {
+                    shown: owned_fmt(format_args!("Mach-O ad-hoc re-sign failed: {why}"), frame, heap.alloc()),
+                }, heap))?;
+
+                use crate::launcher_stub::{ExpectedLauncher, OutputProbe};
+                let expected = ExpectedLauncher::new(launcher_bytes.as_slice());
+                let mut existing_slot = [0u8; crate::launcher_stub::STUB_SLOT_SIZE];
+                let probe = expected.probe(output_path, geom.slot_off, &mut existing_slot)
+                    .map_err(|why| box_err(ExportCliError::JitLauncher {
+                        shown: owned_fmt(format_args!("verifying launcher `{output_path}`: {why}"), frame, heap.alloc()),
+                    }, heap))?;
+                let miss = match probe {
+                    OutputProbe::Identical => None,
+                    OutputProbe::MissingOrResized => Some("build_jit_output_missing_or_resized"),
+                    OutputProbe::NotExecutable => Some("build_jit_output_not_executable"),
+                    OutputProbe::Different => Some(launcher_miss(
+                        crate::launcher_stub::decode_patched_slot(&existing_slot), manifest_text.as_bytes(),
+                    ).unwrap_or("build_jit_output_digest_changed")),
                 };
                 if let Some(reason) = miss {
                     phases.mark_cx(cx, reason, frame);
@@ -1963,48 +1972,14 @@ pub(super) fn build_jit_program<'f>(
                         launcher_path.as_str(),
                         output_path,
                         &geom,
-                        manifest_text.as_bytes(),
+                        &expected,
                         pid,
                         alloc,
                     ) {
                         Ok(crate::launcher_stub::ClonePatchOutcome::ClonedFast | crate::launcher_stub::ClonePatchOutcome::CopiedFast) => {
                             (geom.size, false)
                         }
-                        Ok(crate::launcher_stub::ClonePatchOutcome::NeedsFullResign) => {
-                            // Non-1-blob Mach-O signature: full read + patch + full ad-hoc resign.
-                            let mut launcher = match cached_launcher_bytes {
-                                Some(bytes) => {
-                                    let (bytes, owner) = blaze_own::LinearGuard::dismiss(bytes);
-                                    crate::guarded::guard(bytes, owner.local())
-                                }
-                                None => crate::launcher_stub::read_file_bytes(launcher_path.as_str(), alloc).map_err(|why| {
-                                    box_err(
-                                        ExportCliError::JitLauncher {
-                                            shown: owned_fmt(format_args!("reading `{}` failed: {why}", launcher_path.as_str()), frame, heap.alloc()),
-                                        },
-                                        heap,
-                                    )
-                                })?.into_inner(),
-                            };
-                            #[cfg(target_os = "macos")]
-                            let owner = launcher.1;
-                            let launcher_bytes = &mut launcher.0;
-                            let slot_offset = geom.slot_off as usize;
-                            crate::launcher_stub::patch_stub_slot(launcher_bytes.as_mut_slice(), slot_offset, manifest_text.as_bytes()).map_err(|why| {
-                                box_err(
-                                    ExportCliError::JitLauncher { shown: owned_fmt(format_args!("patching EMBEDDED_STUB_SLOT: {why}"), frame, heap.alloc()) },
-                                    heap,
-                                )
-                            })?;
-                            #[cfg(target_os = "macos")]
-                            with alloc = owner {
-                                crate::launcher_stub::resign_macho_after_patch(launcher_bytes, slot_offset, crate::launcher_stub::STUB_SLOT_SIZE)
-                            }.map_err(|why| {
-                                box_err(
-                                    ExportCliError::JitLauncher { shown: owned_fmt(format_args!("Mach-O ad-hoc re-sign failed: {why}"), frame, heap.alloc()) },
-                                    heap,
-                                )
-                            })?;
+                        Ok(crate::launcher_stub::ClonePatchOutcome::NeedsFullWrite) => {
                             write_executable(cx, fs, output_path, launcher_bytes.as_slice(), heap)?;
                             (launcher_bytes.len() as u64, false)
                         }
@@ -2018,7 +1993,7 @@ pub(super) fn build_jit_program<'f>(
                         }
                     }
                 } else {
-                    (geom.size, true)
+                    (launcher_bytes.len() as u64, true)
                 }
             } else {
                 let blaze_exe = host.exe().map_err(|why| {
@@ -2037,7 +2012,7 @@ pub(super) fn build_jit_program<'f>(
                         heap,
                     )
                 })?;
-                let launcher_digest = blaze_ids::ContentId::of(JIT_LAUNCHER_BINARY_DOMAIN, launcher_bytes.as_slice()).0;
+                let launcher_digest = crate::launcher_stub::template_digest(launcher_bytes.as_slice());
                 let manifest = crate::launcher_stub::JitBuildManifest {
                     blaze: &blaze_exe,
                     checkout: checkout_abs,

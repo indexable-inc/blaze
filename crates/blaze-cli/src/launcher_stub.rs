@@ -305,7 +305,6 @@ pub(crate) fn inspect_macho_fast_resign(
 /// - General path (multi-blob or CMS-signed `LC_CODE_SIGNATURE` at EOF): replaces the trailing
 ///   signature with a fresh canonical ad-hoc `LC_CODE_SIGNATURE` via `blaze_export::sign::sign`
 ///   and updates `LC_CODE_SIGNATURE.datasize`, `__LINKEDIT.filesize`, and `__LINKEDIT.vmsize`.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn resign_macho_after_patch(
     bytes: &mut blaze_own::cap::Vec<u8>,
     slot_offset: usize,
@@ -412,16 +411,18 @@ pub(crate) fn resign_macho_after_patch(
     Ok(())
 }
 
+pub(crate) fn template_digest(bytes: &[u8]) -> [u8; 32] {
+    blaze_ids::ContentId::of("blaze-cli jit launcher binary 1", bytes).0
+}
+
 /// Magic header for the fixed 128-byte cached launcher geometry sidecar (`BLZLG001`).
 const GEOM_MAGIC: [u8; 8] = *b"BLZLG001";
 /// Encoded byte length of [`LauncherGeometry`].
 pub(crate) const GEOM_BYTES: usize = 128;
 
-/// Cached geometry of a `blaze-launcher` template binary, keyed by `(mtime_ns, size)` so repeated
-/// `blaze build --jit` invocations never re-read, re-hash, or re-scan the ~25 MB launcher binary.
+/// The digest covers every byte of the unpatched launcher template.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct LauncherGeometry {
-    pub mtime_ns: i128,
     pub size: u64,
     pub slot_off: u64,
     pub codesig_off: u64,
@@ -435,7 +436,7 @@ impl LauncherGeometry {
     pub(crate) fn encode(&self) -> [u8; GEOM_BYTES] {
         let mut buf = [0u8; GEOM_BYTES];
         buf[0..8].copy_from_slice(&GEOM_MAGIC);
-        buf[8..24].copy_from_slice(&self.mtime_ns.to_le_bytes());
+        // 8..24 reserved. Ignore the timestamp stored here by older writers.
         buf[24..32].copy_from_slice(&self.size.to_le_bytes());
         buf[32..40].copy_from_slice(&self.slot_off.to_le_bytes());
         buf[40..48].copy_from_slice(&self.codesig_off.to_le_bytes());
@@ -457,7 +458,6 @@ impl LauncherGeometry {
         if bytes.get(96..128) != Some(expected.as_slice()) {
             return None;
         }
-        let mtime_ns = i128::from_le_bytes(bytes.get(8..24)?.try_into().ok()?);
         let size = u64::from_le_bytes(bytes.get(24..32)?.try_into().ok()?);
         let slot_off = u64::from_le_bytes(bytes.get(32..40)?.try_into().ok()?);
         let codesig_off = u64::from_le_bytes(bytes.get(40..48)?.try_into().ok()?);
@@ -474,7 +474,6 @@ impl LauncherGeometry {
         let mut launcher_digest = [0u8; 32];
         launcher_digest.copy_from_slice(bytes.get(64..96)?);
         Some(LauncherGeometry {
-            mtime_ns,
             size,
             slot_off,
             codesig_off,
@@ -484,10 +483,13 @@ impl LauncherGeometry {
         })
     }
 
-    /// Returns `true` when `stat_file` metadata still matches this cached geometry.
-    #[inline]
-    pub(crate) fn matches(&self, mtime_ns: i128, size: u64) -> bool {
-        self.mtime_ns == mtime_ns && self.size == size
+    pub(crate) fn matches(&self, digest: &[u8; 32], bytes: &[u8]) -> bool {
+        if self.launcher_digest != *digest || self.size != bytes.len() as u64 {
+            return false;
+        }
+        let Ok(off) = usize::try_from(self.slot_off) else { return false };
+        let Some(slot) = bytes.get(off..off.saturating_add(STUB_SLOT_SIZE)) else { return false };
+        slot[..32] == blaze_launch::STUB_SLOT_UNPATCHED_HEADER && slot[32..36] == [0; 4]
     }
 
     /// Returns `true` when this geometry supports O(1) in-place 4-page Mach-O SHA-256 delta
@@ -525,40 +527,6 @@ fn with_cstr_path<R>(path: &str, f: impl FnOnce(blaze_sys::Path<'_>) -> R) -> Re
         return Err(ReadFileError::InvalidPath);
     };
     Ok(f(blaze_sys::Path::new(cstr)))
-}
-
-/// Returns `(mtime_ns, size)` for `path` via `stat_at(CWD, path, 0)` (zero allocation).
-#[cfg(unix)]
-pub(crate) fn stat_file(path: &str) -> Result<(i128, u64), ReadFileError> {
-    use blaze_sys::posix::io::CWD;
-    use blaze_sys::posix::proc::stat_at;
-
-    let st = with_cstr_path(path, |p| stat_at(CWD, p, 0))?.map_err(ReadFileError::Os)?;
-    let size = u64::try_from(st.st_size).map_err(|_| ReadFileError::Os(blaze_sys::Errno::Inval))?;
-    let mtime_ns = i128::from(st.st_mtime)
-        .saturating_mul(1_000_000_000)
-        .saturating_add(i128::from(st.st_mtime_nsec));
-    Ok((mtime_ns, size))
-}
-
-#[cfg(not(unix))]
-pub(crate) fn stat_file(path: &str) -> Result<(i128, u64), ReadFileError> {
-    if path.is_empty() || path.as_bytes().contains(&0) {
-        return Err(ReadFileError::InvalidPath);
-    }
-    let meta = std::fs::metadata(path).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            ReadFileError::Os(blaze_sys::Errno::NoEnt)
-        } else {
-            ReadFileError::Os(blaze_sys::Errno::Io)
-        }
-    })?;
-    let mtime_ns = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0i128, |d| i128::try_from(d.as_nanos()).unwrap_or(i128::MAX));
-    Ok((mtime_ns, meta.len()))
 }
 
 #[cfg(unix)]
@@ -599,61 +567,102 @@ fn pwrite_all(fd: blaze_sys::Fd, mut src: &[u8], mut at: u64) -> Result<(), blaz
     Ok(())
 }
 
-/// Reads ONLY the 16 KiB `EMBEDDED_STUB_SLOT` from an existing output executable at `slot_off`
-/// when its size matches `expected_size`, avoiding any 25 MB full-file read on unchanged builds.
-/// Returns `Ok(true)` if the slot was read into `out`, or `Ok(false)` if the file is absent or
-/// has a different size.
-#[cfg(unix)]
-pub(crate) fn read_slot_at(
-    path: &str,
-    slot_off: u64,
-    expected_size: u64,
-    out: &mut [u8; STUB_SLOT_SIZE],
-) -> Result<bool, ReadFileError> {
-    use blaze_sys::Errno;
-    use blaze_sys::posix::io::{CWD, OpenFlags, openat};
-
-    let size = match stat_file(path) {
-        Ok((_, size)) => size,
-        Err(ReadFileError::Os(Errno::NoEnt)) => return Ok(false),
-        Err(err) => return Err(err),
-    };
-    if size != expected_size {
-        return Ok(false);
-    }
-    let fd = match with_cstr_path(path, |p| openat(CWD, p, OpenFlags::READ.with(OpenFlags::CLOSE_ON_EXEC), 0))? {
-        Ok(fd) => fd,
-        Err(Errno::NoEnt) => return Ok(false),
-        Err(errno) => return Err(ReadFileError::Os(errno)),
-    };
-    pread_exact(fd.fd(), out, slot_off).map_err(ReadFileError::Os)?;
-    Ok(true)
+/// The exact image after patching and signing. Both reuse and staged publication
+/// must match this image, even when the template path changes after prefetch.
+pub(crate) struct ExpectedLauncher<'a> {
+    bytes: &'a [u8],
+    digest: [u8; 32],
 }
 
-#[cfg(not(unix))]
-pub(crate) fn read_slot_at(
-    path: &str,
-    slot_off: u64,
-    expected_size: u64,
-    out: &mut [u8; STUB_SLOT_SIZE],
-) -> Result<bool, ReadFileError> {
-    use std::io::{Read as _, Seek as _, SeekFrom};
-    let size = match stat_file(path) {
-        Ok((_, size)) => size,
-        Err(ReadFileError::Os(blaze_sys::Errno::NoEnt)) => return Ok(false),
-        Err(err) => return Err(err),
-    };
-    if size != expected_size {
-        return Ok(false);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OutputProbe {
+    MissingOrResized,
+    NotExecutable,
+    Different,
+    Identical,
+}
+
+impl<'a> ExpectedLauncher<'a> {
+    pub(crate) fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, digest: blaze_blake3::hash(bytes) }
     }
-    let mut file = match std::fs::File::open(path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(_) => return Err(ReadFileError::Os(blaze_sys::Errno::Io)),
-    };
-    file.seek(SeekFrom::Start(slot_off)).map_err(|_| ReadFileError::Os(blaze_sys::Errno::Io))?;
-    file.read_exact(out).map_err(|_| ReadFileError::Os(blaze_sys::Errno::Io))?;
-    Ok(true)
+
+    #[cfg(unix)]
+    fn probe_fd(&self, fd: blaze_sys::Fd) -> Result<OutputProbe, blaze_sys::Errno> {
+        use blaze_sys::posix::proc::{S_IFMT, S_IFREG, stat_fd};
+
+        let st = stat_fd(fd)?;
+        if st.st_mode & S_IFMT != S_IFREG || usize::try_from(st.st_size) != Ok(self.bytes.len()) {
+            return Ok(OutputProbe::MissingOrResized);
+        }
+        // The owner cannot use group/other execute bits. For a foreign file,
+        // require both possible classes without guessing supplementary groups.
+        let required = if st.st_uid == blaze_sys::posix::thread::geteuid() { 0o100 } else { 0o011 };
+        if st.st_mode & required != required {
+            return Ok(OutputProbe::NotExecutable);
+        }
+        let mut hasher = blaze_blake3::Hasher::new();
+        let mut scratch = [0u8; 64 * 1024];
+        let mut at = 0u64;
+        for chunk in self.bytes.chunks(scratch.len()) {
+            let buf = &mut scratch[..chunk.len()];
+            pread_exact(fd, buf, at)?;
+            hasher.update(buf);
+            at += chunk.len() as u64;
+        }
+        if hasher.finalize() == self.digest {
+            Ok(OutputProbe::Identical)
+        } else {
+            Ok(OutputProbe::Different)
+        }
+    }
+
+    /// Only a digest miss needs the old slot, for diagnostics.
+    #[cfg(unix)]
+    pub(crate) fn probe(
+        &self,
+        path: &str,
+        slot_off: u64,
+        old_slot: &mut [u8; STUB_SLOT_SIZE],
+    ) -> Result<OutputProbe, ReadFileError> {
+        use blaze_sys::posix::io::{CWD, OpenFlags, openat};
+
+        let flags = OpenFlags::READ.with(OpenFlags::NONBLOCK).with(OpenFlags::CLOSE_ON_EXEC);
+        let fd = match with_cstr_path(path, |p| openat(CWD, p, flags, 0))? {
+            Ok(fd) => fd,
+            Err(blaze_sys::Errno::NoEnt) => return Ok(OutputProbe::MissingOrResized),
+            Err(errno) => return Err(ReadFileError::Os(errno)),
+        };
+        let probe = self.probe_fd(fd.fd()).map_err(ReadFileError::Os)?;
+        if probe == OutputProbe::Different {
+            pread_exact(fd.fd(), old_slot, slot_off).map_err(ReadFileError::Os)?;
+        }
+        Ok(probe)
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn probe(
+        &self,
+        path: &str,
+        slot_off: u64,
+        old_slot: &mut [u8; STUB_SLOT_SIZE],
+    ) -> Result<OutputProbe, ReadFileError> {
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(OutputProbe::MissingOrResized),
+            Err(_) => return Err(ReadFileError::Os(blaze_sys::Errno::Io)),
+        };
+        if bytes.len() != self.bytes.len() {
+            return Ok(OutputProbe::MissingOrResized);
+        }
+        if blaze_blake3::hash(&bytes) == self.digest {
+            return Ok(OutputProbe::Identical);
+        }
+        let off = usize::try_from(slot_off).map_err(|_| ReadFileError::Os(blaze_sys::Errno::Inval))?;
+        let slot = bytes.get(off..off.saturating_add(STUB_SLOT_SIZE)).ok_or(ReadFileError::Os(blaze_sys::Errno::Inval))?;
+        old_slot.copy_from_slice(slot);
+        Ok(OutputProbe::Different)
+    }
 }
 
 /// Reads a cached 128-byte [`LauncherGeometry`] sidecar file if present and valid.
@@ -661,9 +670,14 @@ pub(crate) fn read_slot_at(
 pub(crate) fn read_geometry_sidecar(sidecar_path: &str) -> Option<LauncherGeometry> {
     use blaze_sys::posix::io::{CWD, OpenFlags, openat};
 
-    let fd = with_cstr_path(sidecar_path, |p| openat(CWD, p, OpenFlags::READ.with(OpenFlags::CLOSE_ON_EXEC), 0))
+    let flags = OpenFlags::READ.with(OpenFlags::NONBLOCK).with(OpenFlags::CLOSE_ON_EXEC);
+    let fd = with_cstr_path(sidecar_path, |p| openat(CWD, p, flags, 0))
         .ok()?
         .ok()?;
+    let st = blaze_sys::posix::proc::stat_fd(fd.fd()).ok()?;
+    if usize::try_from(st.st_size) != Ok(GEOM_BYTES) {
+        return None;
+    }
     let mut buf = [0u8; GEOM_BYTES];
     pread_exact(fd.fd(), &mut buf, 0).ok()?;
     LauncherGeometry::decode(&buf)
@@ -752,8 +766,8 @@ pub(crate) enum ClonePatchOutcome {
     /// Non-APFS / cross-volume (`EXDEV`/`ENOTSUP`) copy fallback + 16 KiB slot `pwrite` + 128 B
     /// Mach-O delta `pwrite`.
     CopiedFast,
-    /// Launcher Mach-O is not a 1-blob ad-hoc signature; caller must run full `resign_macho_after_patch`.
-    NeedsFullResign,
+    /// The signature changes the layout or the platform lacks clone support.
+    NeedsFullWrite,
 }
 
 /// Why [`clone_and_patch_launcher`] failed (Rule 3 & Rule 19: names exact step and cause).
@@ -765,12 +779,11 @@ pub(crate) enum ClonePatchError {
     Copy(blaze_sys::Errno),
     Open(blaze_sys::Errno),
     WriteSlot(blaze_sys::Errno),
-    ReadPage(blaze_sys::Errno),
+    Verify(blaze_sys::Errno),
+    ImageMismatch,
     WriteHashes(blaze_sys::Errno),
     Chmod(blaze_sys::Errno),
     Rename(blaze_sys::Errno),
-    #[cfg(not(unix))]
-    UnsupportedPlatform,
 }
 
 impl fmt::Display for ClonePatchError {
@@ -782,16 +795,11 @@ impl fmt::Display for ClonePatchError {
             ClonePatchError::Copy(e) => write!(f, "copying launcher template on non-CoW filesystem failed: {e}"),
             ClonePatchError::Open(e) => write!(f, "opening staged launcher binary O_RDWR failed: {e}"),
             ClonePatchError::WriteSlot(e) => write!(f, "pwrite of 16 KiB EMBEDDED_STUB_SLOT failed: {e}"),
-            ClonePatchError::ReadPage(e) => write!(f, "pread of boundary code page for Mach-O delta re-hash failed: {e}"),
+            ClonePatchError::Verify(e) => write!(f, "verifying staged launcher failed: {e}"),
+            ClonePatchError::ImageMismatch => f.write_str("staged launcher differs from the signed image"),
             ClonePatchError::WriteHashes(e) => write!(f, "pwrite of Mach-O CodeDirectory SHA-256 delta hashes failed: {e}"),
             ClonePatchError::Chmod(e) => write!(f, "fchmod 0755 on staged launcher binary failed: {e}"),
             ClonePatchError::Rename(e) => write!(f, "atomic rename of staged launcher binary failed: {e}"),
-            #[cfg(not(unix))]
-            ClonePatchError::UnsupportedPlatform => f.write_str(
-                "JIT launcher stub patching is not yet supported on Windows (experimental v0.2) — \
-                 please track & report issues at https://github.com/indexable-inc/blaze/issues/1389 \
-                 or https://discord.gg/KWnzdyJpZ3",
-            ),
         }
     }
 }
@@ -835,65 +843,26 @@ fn copy_file_streaming(from_path: &str, to_path: &str) -> Result<(), ClonePatchE
     Ok(())
 }
 
-/// Computes and `pwrite`s ONLY the affected Mach-O `CS_CodeDirectory` SHA-256 page hashes (typically
-/// 4 pages = 128 bytes for the 4 KiB-aligned 16 KiB `EMBEDDED_STUB_SLOT`) into `__LINKEDIT`.
-/// When the 16 KiB slot is page-aligned, zero `pread` syscalls are performed because `slot_buf`
-/// already holds every modified page's bytes.
+/// Copy the affected CodeDirectory hashes from the already signed snapshot.
 #[cfg(target_os = "macos")]
-fn resign_macho_fd_delta(
+fn write_macho_delta(
     fd: blaze_sys::Fd,
     geom: &LauncherGeometry,
-    slot_buf: &[u8; STUB_SLOT_SIZE],
+    expected: &ExpectedLauncher<'_>,
 ) -> Result<(), ClonePatchError> {
     let page = u64::from(geom.page_size);
-    let slot_start = geom.slot_off;
-    let slot_end = slot_start
-        .checked_add(STUB_SLOT_SIZE as u64)
+    let end = geom.slot_off.checked_add(STUB_SLOT_SIZE as u64)
         .ok_or(ClonePatchError::Slot("slot end overflow"))?;
-    let first_page = slot_start / page;
-    let last_page = slot_end.saturating_sub(1) / page;
-    let page_count = usize::try_from(last_page.saturating_sub(first_page).saturating_add(1))
-        .map_err(|_| ClonePatchError::Slot("page count overflow"))?;
-    // A 16 KiB slot spans at most 17 pages even at 1 KiB page size (4 pages at 4 KiB).
-    if page_count > 17 {
-        return Err(ClonePatchError::Slot("unexpectedly many code-signing pages for 16 KiB slot"));
-    }
-    let mut digests = [0u8; 17 * blaze_export::sign::HASH];
-    let mut page_scratch = [0u8; 65536];
-    let mut out_at = 0usize;
-    for p in first_page..=last_page {
-        let from = p.checked_mul(page).ok_or(ClonePatchError::Slot("page offset overflow"))?;
-        let to = from.saturating_add(page).min(geom.codesig_off);
-        let len = usize::try_from(to.saturating_sub(from))
-            .map_err(|_| ClonePatchError::Slot("page slice length overflow"))?;
-        let digest = if from >= slot_start && to <= slot_end {
-            let rel = usize::try_from(from - slot_start)
-                .map_err(|_| ClonePatchError::Slot("slot relative offset overflow"))?;
-            let slice = slot_buf
-                .get(rel..rel + len)
-                .ok_or(ClonePatchError::Slot("slot page slice out of bounds"))?;
-            blaze_export::sign::page_digest(slice)
-        } else {
-            let buf = page_scratch
-                .get_mut(..len)
-                .ok_or(ClonePatchError::Slot("page size exceeds 64 KiB scratch"))?;
-            pread_exact(fd, buf, from).map_err(ClonePatchError::ReadPage)?;
-            blaze_export::sign::page_digest(buf)
-        };
-        if let Some(dst) = digests.get_mut(out_at..out_at + blaze_export::sign::HASH) {
-            dst.copy_from_slice(&digest);
-        }
-        out_at += blaze_export::sign::HASH;
-    }
-    let hash_off = geom
-        .page_hashes_off
-        .checked_add(
-            first_page
-                .checked_mul(blaze_export::sign::HASH as u64)
-                .ok_or(ClonePatchError::Slot("hash slot offset overflow"))?,
-        )
-        .ok_or(ClonePatchError::Slot("hash table write offset overflow"))?;
-    pwrite_all(fd, &digests[..out_at], hash_off).map_err(ClonePatchError::WriteHashes)
+    let hash_offset = |index: u64| {
+        index.checked_mul(blaze_export::sign::HASH as u64)
+            .and_then(|delta| geom.page_hashes_off.checked_add(delta))
+            .and_then(|off| usize::try_from(off).ok())
+            .ok_or(ClonePatchError::Slot("hash table offset overflow"))
+    };
+    let from = hash_offset(geom.slot_off / page)?;
+    let to = hash_offset((end - 1) / page + 1)?;
+    let hashes = expected.bytes.get(from..to).ok_or(ClonePatchError::Slot("hash table out of bounds"))?;
+    pwrite_all(fd, hashes, from as u64).map_err(ClonePatchError::WriteHashes)
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -909,13 +878,13 @@ const fn ficlone_errno_falls_back_to_copy(errno: blaze_sys::Errno) -> bool {
 /// 2. Opens the clone `O_RDWR`, `pwrite`s ONLY the 16 KiB `EMBEDDED_STUB_SLOT` at `geom.slot_off`,
 ///    and applies the 4-page Mach-O `CS_CodeDirectory` SHA-256 delta re-hash (`128 B` `pwrite`
 ///    into `__LINKEDIT`).
-/// 3. Marks `0o755` via `fchmod` and atomically publishes via `rename_at`.
+/// 3. Sets mode `0o755`, verifies the full staged digest and mode, then publishes via `rename_at`.
 #[cfg(unix)]
 pub(crate) fn clone_and_patch_launcher(
     launcher_path: &str,
     output_path: &str,
     geom: &LauncherGeometry,
-    payload: &[u8],
+    expected: &ExpectedLauncher<'_>,
     pid: u32,
     alloc: Alloc<'_>,
 ) -> Result<ClonePatchOutcome, ClonePatchError> {
@@ -924,11 +893,12 @@ pub(crate) fn clone_and_patch_launcher(
     use blaze_sys::posix::proc::{Unlink, change_mode, rename_at, unlink_at};
 
     if !geom.supports_fast_resign() {
-        return Ok(ClonePatchOutcome::NeedsFullResign);
+        return Ok(ClonePatchOutcome::NeedsFullWrite);
     }
 
-    let mut slot_buf = [0u8; STUB_SLOT_SIZE];
-    encode_patched_slot(&mut slot_buf, payload).map_err(ClonePatchError::Slot)?;
+    let off = usize::try_from(geom.slot_off).map_err(|_| ClonePatchError::Slot("slot offset overflow"))?;
+    let slot = expected.bytes.get(off..off.saturating_add(STUB_SLOT_SIZE))
+        .ok_or(ClonePatchError::Slot("slot out of bounds"))?;
 
     let path = with alloc = alloc {
         let mut path = guard(String::with_capacity(output_path.len().saturating_add(32)), alloc);
@@ -1041,14 +1011,14 @@ pub(crate) fn clone_and_patch_launcher(
         }
     };
 
-    if let Err(errno) = pwrite_all(fd.fd(), &slot_buf, geom.slot_off) {
+    if let Err(errno) = pwrite_all(fd.fd(), slot, geom.slot_off) {
         drop(fd);
         cleanup(tmp.as_str());
         return Err(ClonePatchError::WriteSlot(errno));
     }
 
     #[cfg(target_os = "macos")]
-    if let Err(err) = resign_macho_fd_delta(fd.fd(), geom, &slot_buf) {
+    if let Err(err) = write_macho_delta(fd.fd(), geom, expected) {
         drop(fd);
         cleanup(tmp.as_str());
         return Err(err);
@@ -1059,7 +1029,19 @@ pub(crate) fn clone_and_patch_launcher(
         cleanup(tmp.as_str());
         return Err(ClonePatchError::Chmod(errno));
     }
+    let verified = expected.probe_fd(fd.fd());
     drop(fd);
+    match verified {
+        Ok(OutputProbe::Identical) => {}
+        Ok(OutputProbe::MissingOrResized | OutputProbe::NotExecutable | OutputProbe::Different) => {
+            cleanup(tmp.as_str());
+            return Err(ClonePatchError::ImageMismatch);
+        }
+        Err(errno) => {
+            cleanup(tmp.as_str());
+            return Err(ClonePatchError::Verify(errno));
+        }
+    }
 
     let renamed = with_cstr_path(tmp.as_str(), |from| {
         with_cstr_path(output_path, |to| rename_at(CWD, from, CWD, to))
@@ -1077,17 +1059,17 @@ pub(crate) fn clone_and_patch_launcher(
     }
 }
 
-/// Refuses JIT launcher stub patching loudly on non-Unix platforms (Rule 3: no silent stub).
+/// Publish the already patched image through the portable executable writer.
 #[cfg(not(unix))]
 pub(crate) fn clone_and_patch_launcher(
     _launcher_path: &str,
     _output_path: &str,
     _geom: &LauncherGeometry,
-    _payload: &[u8],
+    _expected: &ExpectedLauncher<'_>,
     _pid: u32,
     _alloc: Alloc<'_>,
 ) -> Result<ClonePatchOutcome, ClonePatchError> {
-    Err(ClonePatchError::UnsupportedPlatform)
+    Ok(ClonePatchOutcome::NeedsFullWrite)
 }
 
 /// Which `CheckScope` variant produced the pinned engine answer embedded in a JIT executable.
@@ -1422,7 +1404,6 @@ mod tests {
     #[test]
     fn launcher_geometry_round_trips_and_rejects_corruption() {
         let geom = LauncherGeometry {
-            mtime_ns: 1_700_000_000_123_456_789,
             size: 26_214_400,
             slot_off: 0x0012_4000,
             codesig_off: 0x018f_0000,
@@ -1430,9 +1411,15 @@ mod tests {
             page_size: 4096,
             launcher_digest: [0x5a; 32],
         };
-        assert!(geom.matches(geom.mtime_ns, geom.size));
-        assert!(!geom.matches(geom.mtime_ns + 1, geom.size));
-        assert!(!geom.matches(geom.mtime_ns, geom.size + 1));
+        let mut image = [0u8; STUB_SLOT_SIZE + 1];
+        image[..16].copy_from_slice(STUB_SLOT_MAGIC);
+        image[16..32].copy_from_slice(STUB_SLOT_UNPATCHED);
+        let cached = LauncherGeometry { slot_off: 0, size: image.len() as u64, ..geom };
+        assert!(cached.matches(&geom.launcher_digest, &image));
+        assert!(!cached.matches(&[0x5b; 32], &image));
+        assert!(!cached.matches(&geom.launcher_digest, &image[..STUB_SLOT_SIZE]));
+        let shifted = LauncherGeometry { slot_off: 1, ..cached };
+        assert!(!shifted.matches(&geom.launcher_digest, &image));
         assert!(geom.supports_fast_resign());
 
         let encoded = geom.encode();
@@ -1451,6 +1438,65 @@ mod tests {
         assert!(!no_sig.supports_fast_resign());
         #[cfg(not(target_os = "macos"))]
         assert!(no_sig.supports_fast_resign());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn same_size_and_mtime_do_not_mask_edits_outside_the_slot() {
+        use std::fs::{File, Permissions};
+        use std::os::unix::fs::{FileExt, PermissionsExt};
+
+        let path = std::env::temp_dir().join(std::format!("blaze-jit-reuse-{}", std::process::id()));
+        let file = File::options().write(true).create_new(true).open(&path).expect("create launcher");
+        let mut image = [0u8; 64 * 1024 + 1];
+        image[..32].copy_from_slice(&blaze_launch::STUB_SLOT_UNPATCHED_HEADER);
+        file.write_all_at(&image, 0).expect("write launcher");
+        file.set_permissions(Permissions::from_mode(0o755)).expect("chmod");
+        let modified = file.metadata().expect("metadata").modified().expect("mtime");
+        let expected = ExpectedLauncher::new(&image);
+        let geom = LauncherGeometry {
+            size: image.len() as u64,
+            slot_off: 0,
+            codesig_off: 0,
+            page_hashes_off: 0,
+            page_size: 0,
+            launcher_digest: template_digest(&image),
+        };
+        let cached = LauncherGeometry::decode(&geom.encode()).expect("cached geometry");
+        assert!(cached.matches(&template_digest(&image), &image));
+        let path_str = path.to_str().expect("UTF-8 temp path");
+        let mut slot = [0u8; STUB_SLOT_SIZE];
+        assert_eq!(expected.probe(path_str, 0, &mut slot), Ok(OutputProbe::Identical));
+        file.write_all_at(&[1], (image.len() - 1) as u64).expect("mutate last byte");
+        file.set_modified(modified).expect("restore mtime");
+        assert_eq!(file.metadata().expect("metadata").modified().expect("mtime"), modified);
+        let edited = std::fs::read(&path).expect("read mutated launcher");
+        assert_eq!(edited.len(), image.len());
+        assert!(!cached.matches(&template_digest(&edited), &edited));
+        assert_eq!(expected.probe(path_str, 0, &mut slot), Ok(OutputProbe::Different));
+        assert_eq!(&slot[..], &image[..STUB_SLOT_SIZE]);
+        std::fs::remove_file(path).expect("remove launcher");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn identical_bytes_require_execute_permission() {
+        use std::os::unix::fs::{FileExt, PermissionsExt};
+
+        let path = std::env::temp_dir().join(std::format!("blaze-jit-mode-{}", std::process::id()));
+        let file = std::fs::File::options().write(true).create_new(true).open(&path).expect("create launcher");
+        let image = [0u8; STUB_SLOT_SIZE];
+        file.write_all_at(&image, 0).expect("write launcher");
+        let expected = ExpectedLauncher::new(&image);
+        let mut slot = [0u8; STUB_SLOT_SIZE];
+        let path_str = path.to_str().expect("UTF-8 temp path");
+        file.set_permissions(std::fs::Permissions::from_mode(0o644)).expect("clear execute bits");
+        assert_eq!(expected.probe(path_str, 0, &mut slot), Ok(OutputProbe::NotExecutable));
+        file.set_permissions(std::fs::Permissions::from_mode(0o655)).expect("clear owner execute bit");
+        assert_eq!(expected.probe(path_str, 0, &mut slot), Ok(OutputProbe::NotExecutable));
+        file.set_permissions(std::fs::Permissions::from_mode(0o755)).expect("restore execute bits");
+        assert_eq!(expected.probe(path_str, 0, &mut slot), Ok(OutputProbe::Identical));
+        std::fs::remove_file(path).expect("remove launcher");
     }
 
     #[test]

@@ -552,6 +552,11 @@ fn the_oracle_catches_a_take_that_maps_after_prefix() {
     );
 }
 
+fn fetch_lock<'a>(io: &Io, home: &'a super::Home, nonce: u64, config: super::SingleflightConfig) -> super::FetchLock<'a> {
+    let boot = super::super::boot_fact(&io.boot().expect("simulation boot"));
+    super::FetchLock { home, facts: super::super::plain_place::Facts { boot: Some(boot), nonce }, pid: 0, config }
+}
+
 #[test]
 fn singleflight_contended_lock_times_out_and_post_commit_reload_skips_origin() {
     use blaze_cas::plain::ExclusiveLock;
@@ -568,8 +573,8 @@ fn singleflight_contended_lock_times_out_and_post_commit_reload_skips_origin() {
     let dir = world.dir(&cx);
 
     // Open two worktrees against the SAME shared developer home `/b` BEFORE any take commits.
-    let (home_b, lent_wt1) = developer_home(&world.io, &cx, "/b", 101);
-    let (_home_b2, lent_wt2) = developer_home(&world.io, &cx, "/b", 102);
+    let (home_b, mut lent_wt1) = developer_home(&world.io, &cx, "/b", 101);
+    let (home_b2, mut lent_wt2) = developer_home(&world.io, &cx, "/b", 102);
 
     // 1. Hold `fetch.<set_hex16>.lock` externally to simulate an active peer; waiter must time out
     //    cleanly under bounded wait (Rule 18) with 0 origin reads!
@@ -595,11 +600,10 @@ fn singleflight_contended_lock_times_out_and_post_commit_reload_skips_origin() {
         &mut FolderOrigin { cx: &cx, folder: &dir },
         &[pub_key],
         set,
-        &lent_wt2,
+        &mut lent_wt2,
         TOOLCHAIN,
         &clock,
-        &home_b,
-        fast_cfg,
+        fetch_lock(&world.io, &home_b2, 103, fast_cfg),
         TakePlant::NONE,
     );
     match bstd::test::expect_err(timed) {
@@ -616,11 +620,10 @@ fn singleflight_contended_lock_times_out_and_post_commit_reload_skips_origin() {
         &mut FolderOrigin { cx: &cx, folder: &dir },
         &[pub_key],
         set,
-        &lent_wt1,
+        &mut lent_wt1,
         TOOLCHAIN,
         &clock,
-        &home_b,
-        fast_cfg,
+        fetch_lock(&world.io, &home_b, 104, fast_cfg),
         TakePlant::NONE,
     )
     .expect("worktree 1 take");
@@ -629,22 +632,25 @@ fn singleflight_contended_lock_times_out_and_post_commit_reload_skips_origin() {
 
     // 3. Worktree 2 (whose `lent_wt2` still had stale pre-commit gen 0 in memory!) runs singleflight:
     //    acquires lock, runs `ReloadLocal -> CheckLocal`, sees worktree 1's commit -> How::Fresh, 0 origin reads!
+    assert!(!rooted(&lent_wt2));
+    lent_wt2.set_cap(1 << 30);
     let t2 = take_from_with_singleflight(
         &cx,
         &mut FolderOrigin { cx: &cx, folder: &dir },
         &[pub_key],
         set,
-        &lent_wt2,
+        &mut lent_wt2,
         TOOLCHAIN,
         &clock,
-        &home_b,
-        fast_cfg,
+        fetch_lock(&world.io, &home_b2, 105, fast_cfg),
         TakePlant::NONE,
     )
     .expect("worktree 2 take");
     assert!(matches!(t2.how, How::Fresh { .. }), "stale worktree 2 must reload peer commit as Fresh, got {:?}", t2.how);
     assert_eq!(t2.reads, 0, "worktree 2 must make 0 origin reads after ReloadLocal hit");
     assert_eq!(t2.head_reads, 0);
+    assert_eq!(lent_wt2.cap_bytes(), 1 << 30);
+    assert_eq!(named_by_root(&lent_wt2, &world.records), Ok(Some(world.records.public.len())));
 }
 
 #[test]
@@ -694,18 +700,18 @@ fn bzpk_pack_emission_and_take_packs_from_dedup_dense_and_sparse() {
 
     // 2. Dense fetch of BOTH overlapping packs into fresh developer home `/dev1`:
     //    overlapping segments deduplicated once; whole BZS1 wire segments selected!
-    let (home1, lent1) = developer_home(&io, &cx, "/dev1", 201);
+    let (home1, mut lent1) = developer_home(&io, &cx, "/dev1", 201);
+    let (waiter_home, mut waiter) = developer_home(&io, &cx, "/dev1", 203);
     let dense = take_packs_from(
         Some(&cx),
         &mut FolderOrigin { cx: &cx, folder: &dir },
         &[pack1, pack2],
         None,
         PackFetchLimits::DEFAULT,
-        &lent1,
+        &mut lent1,
         &clock,
         None,
-        Some(&home1),
-        SingleflightConfig::USUAL,
+        Some(fetch_lock(&io, &home1, 204, SingleflightConfig::USUAL)),
     )
     .expect("dense pack fetch");
     assert_eq!(dense.plan.unique_segments, unique_segs, "overlapping packs must dedup to exact unique segment count");
@@ -717,9 +723,29 @@ fn bzpk_pack_emission_and_take_packs_from_dedup_dense_and_sparse() {
         assert_eq!(got.bytes, expected.as_slice());
     }
 
+    // A waiter opened before the dense commit must retain the reloaded bytes after returning.
+    let (key, expected) = &records.public[0];
+    let hit = take_packs_from(
+        Some(&cx),
+        &mut FolderOrigin { cx: &cx, folder: &dir },
+        &[pack1, pack2],
+        Some(&[*key]),
+        PackFetchLimits::DEFAULT,
+        &mut waiter,
+        &clock,
+        None,
+        Some(fetch_lock(&io, &waiter_home, 205, SingleflightConfig::USUAL)),
+    )
+    .expect("waiter observes dense pack commit");
+    assert_eq!(hit.singleflight, Some(super::super::singleflight::SingleflightOutcome::LocalHit));
+    assert_eq!(hit.already, 1);
+    let got = waiter.get(&CasKey(*key)).expect("get").expect("waiter retained record");
+    assert_eq!(got.bytes, expected.as_slice());
+
     // 3. Sparse fetch of 1 single key into fresh developer home `/dev2` with high whole-segment density threshold:
     //    selects coalesced BLPS range read instead of whole BZS1 wire segment!
-    let (_home2, lent2) = developer_home(&io, &cx, "/dev2", 202);
+    let (_home2, mut lent2) = developer_home(&io, &cx, "/dev2", 202);
+    let (partial_home, mut partial) = developer_home(&io, &cx, "/dev2", 206);
     let one_key = records.public[0].0;
     let mut sparse_limits = PackFetchLimits::DEFAULT;
     sparse_limits.whole_density_num = 10;
@@ -730,11 +756,10 @@ fn bzpk_pack_emission_and_take_packs_from_dedup_dense_and_sparse() {
         &[pack1],
         Some(&[one_key]),
         sparse_limits,
-        &lent2,
+        &mut lent2,
         &clock,
         None,
         None,
-        SingleflightConfig::USUAL,
     )
     .expect("sparse pack fetch");
     assert_eq!(sparse.records, 1, "only the 1 requested record stored");
@@ -742,12 +767,29 @@ fn bzpk_pack_emission_and_take_packs_from_dedup_dense_and_sparse() {
     assert_eq!(sparse.stats.origin_wire_fetches, 0, "sparse fetch avoids whole wire download");
     let got = lent2.get(&CasKey(one_key)).expect("get").expect("present");
     assert_eq!(got.bytes, records.public[0].1.as_slice());
+
+    let both = [one_key, records.public[1].0];
+    let no_context = take_packs_from(
+        None, &mut FolderOrigin { cx: &cx, folder: &dir }, &[pack1], Some(&both),
+        sparse_limits, &mut partial, &clock, None,
+        Some(fetch_lock(&io, &partial_home, 207, SingleflightConfig::USUAL)),
+    );
+    assert!(matches!(no_context, Err(TakeError::SingleflightMissingContext)));
+    let mixed = take_packs_from(
+        Some(&cx), &mut FolderOrigin { cx: &cx, folder: &dir }, &[pack1], Some(&both),
+        sparse_limits, &mut partial, &clock, None,
+        Some(fetch_lock(&io, &partial_home, 208, SingleflightConfig::USUAL)),
+    ).expect("refresh the first key and fetch the second");
+    assert_eq!((mixed.already, mixed.records), (1, 1));
+    for (index, key) in both.iter().enumerate() {
+        let got = partial.get(&CasKey(*key)).expect("get").expect("retained after partial hit");
+        assert_eq!(got.bytes, records.public[index].1.as_slice());
+    }
 }
 
 #[test]
 fn take_packs_from_refuses_tampered_pack_and_tampered_wire_segment() {
     use blaze_remote::pack::PackFetchLimits;
-    use super::super::singleflight::SingleflightConfig;
     use super::take_packs_from;
 
     let io = Io::simulated(SimWorld::new(83, Limits::USUAL));
@@ -779,18 +821,17 @@ fn take_packs_from_refuses_tampered_pack_and_tampered_wire_segment() {
     let last = bad_pack.len() - 1;
     bad_pack[last] ^= 0x80;
     dir.publish_synced(&cx, &path(pack_name.as_str()), Content::bytes(&bad_pack)).expect("corrupt pack");
-    let (_h1, lent1) = developer_home(&io, &cx, "/dev1", 301);
+    let (_h1, mut lent1) = developer_home(&io, &cx, "/dev1", 301);
     let res1 = take_packs_from(
         Some(&cx),
         &mut FolderOrigin { cx: &cx, folder: &dir },
         &[pack_id],
         None,
         PackFetchLimits::DEFAULT,
-        &lent1,
+        &mut lent1,
         &clock,
         None,
         None,
-        SingleflightConfig::USUAL,
     );
     match bstd::test::expect_err(res1) {
         TakeError::Read(Unfetched::Refused(Refused::Digest { .. })) => {}
@@ -805,18 +846,17 @@ fn take_packs_from_refuses_tampered_pack_and_tampered_wire_segment() {
     bad_wire[wlast] ^= 0x40;
     let wire_name = wire_sealed.object.name();
     dir.publish_synced(&cx, &path(wire_name.as_str()), Content::bytes(&bad_wire)).expect("corrupt wire");
-    let (_h2, lent2) = developer_home(&io, &cx, "/dev2", 302);
+    let (_h2, mut lent2) = developer_home(&io, &cx, "/dev2", 302);
     let res2 = take_packs_from(
         Some(&cx),
         &mut FolderOrigin { cx: &cx, folder: &dir },
         &[pack_id],
         None,
         PackFetchLimits::DEFAULT,
-        &lent2,
+        &mut lent2,
         &clock,
         None,
         None,
-        SingleflightConfig::USUAL,
     );
     match bstd::test::expect_err(res2) {
         TakeError::Pack(_) => {}

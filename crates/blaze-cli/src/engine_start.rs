@@ -1893,9 +1893,9 @@ fn suite_item_delta<'a, 'r: 'a, 'm: 'a>(
     Ok(Some(changed))
 }
 
-/// CAS memo domain for native image results (both `send: None` pure-Rust and `send: Some`
+/// CAS memo domain for Linux native image results (both `send: None` pure-Rust and `send: Some`
 /// C-linking binaries such as `psm`/`ring`) keyed by exact closure `CrateScope`, `Script`,
-/// package source/checkout-C digests, SDK/sysroot, and pinned clang shelf identity (rules 21,
+/// package source/checkout-C digests, sysroot, and pinned clang shelf identity (rules 21,
 /// 77). On a hit, verifies the CAS image record (and for `send: Some`, the materialized library
 /// file under `<HOME>/`[`crate::run_parent::RECORDS`]), skipping `CTasks::setup`,
 /// `native_runner_c::built_for`, and opening all `CrateScope` records.
@@ -1912,11 +1912,10 @@ const CHECKOUT_C_MEMO_MAX_DIRS: usize = 4_096;
 const CHECKOUT_C_MEMO_MAX_FILES: usize = 16_384;
 const CHECKOUT_C_MEMO_MAX_BYTES: u64 = 256 << 20;
 
-/// Platform SDK / Linux host sysroot identity hashed into [`native_image_memo_key`].
+/// Linux host sysroot identity hashed into [`native_image_memo_key`].
 #[derive(Clone, Copy)]
 enum MemoSdk<'a> {
     None,
-    Macos(blaze_apple_sdk::SdkId),
     LinuxDefault,
     LinuxHost(crate::sdk::LinuxHostSysroot<'a>),
 }
@@ -1947,7 +1946,7 @@ struct MemoCrateInput<'a> {
 /// Deterministic memo key covering every input to [`crate::engine_native::image_for`] for a
 /// program or test unit without reading any `CrateScope` record payload (rule 21).
 fn native_image_memo_key(
-    platform: blaze_ladder::native_links::Platform,
+    platform: crate::engine_native::StubFreePlatform,
     producer: &blaze_ids::producer::ProducerId<blaze_ids::producer::Native>,
     sdk: MemoSdk<'_>,
     clang_shelf_digest: Option<[u8; 32]>,
@@ -1955,18 +1954,10 @@ fn native_image_memo_key(
     crates: &[MemoCrateInput<'_>],
 ) -> blaze_cas::Key {
     let mut h = blaze_ids::Hasher::new(NATIVE_IMAGE_MEMO_DOMAIN);
-    let platform_byte: u8 = match platform {
-        blaze_ladder::native_links::Platform::MacosArm64 => 0,
-        blaze_ladder::native_links::Platform::LinuxArm64 => 1,
-        blaze_ladder::native_links::Platform::LinuxX86_64 => 2,
-    };
-    h.update(&[platform_byte]).id(producer.id());
+    h.update(&[platform.code()]).id(producer.id());
     match sdk {
         MemoSdk::None => {
             h.update(&[0]);
-        }
-        MemoSdk::Macos(id) => {
-            h.update(&[1]).update(&id.key());
         }
         MemoSdk::LinuxDefault => {
             h.update(&[2]);
@@ -2363,7 +2354,7 @@ fn memo_refused<'w>(why: StartError) -> crate::engine_native::NativeError<'w> {
     crate::engine_native::NativeError::Store(CliError::Start(why))
 }
 
-/// Memoized wrapper around [`crate::engine_native::image_for`] for both pure-Rust (`send: None`)
+/// Linux memo around [`crate::engine_native::image_for`] for both pure-Rust (`send: None`)
 /// and C-linking (`send: Some`, e.g. `psm`/`ring`) programs and test suites: hits in O(closure)
 /// using `list`, `standing.names`, pinned clang shelf identity, and in-memory `Script` checks
 /// (zero `CrateScope` reads, zero `CTasks::setup`, zero `native_runner_c::built_for`, zero
@@ -2384,12 +2375,10 @@ pub(crate) fn native_image_for_cached<'r>(
         let Some(platform) = crate::native_image::platform_for(standing.target) else {
             return Ok(None);
         };
-        let macos_sdk = match platform {
-            blaze_ladder::native_links::Platform::MacosArm64 => {
-                let Ok(sdk) = standing.resolve_sdk(cx) else { return Ok(None) };
-                Some(sdk.identity())
-            }
-            blaze_ladder::native_links::Platform::LinuxArm64 | blaze_ladder::native_links::Platform::LinuxX86_64 => None,
+        // This memo skips opening link tables, so it cannot know which SDK stubs to
+        // validate. Darwin must go through image_for and its content-keyed lookup.
+        let Some(platform) = crate::engine_native::StubFreePlatform::of(platform) else {
+            return Ok(None);
         };
         let Some(first) = closure.first() else { return Ok(None) };
         let Some(root) = (0..list.len()).find(|&r| list.key(r) == first.key) else { return Ok(None) };
@@ -2450,22 +2439,17 @@ pub(crate) fn native_image_for_cached<'r>(
             };
             inputs.push(MemoCrateInput { key, name: list.name(r), scope_at: scope_in.at, script, pkg });
         }
-        let sdk = match platform {
-            blaze_ladder::native_links::Platform::MacosArm64 => MemoSdk::Macos(macos_sdk.expect("resolved macOS SDK above")),
-            blaze_ladder::native_links::Platform::LinuxArm64 | blaze_ladder::native_links::Platform::LinuxX86_64 => {
-                if any_deferred_c {
-                    if !standing.target.is_host() {
-                        return Ok(None);
-                    }
-                    let Ok(resolved) = (standing.linux_sysroot_resolver())() else { return Ok(None) };
-                    match resolved {
-                        Some(sys) => MemoSdk::LinuxHost(sys),
-                        None => MemoSdk::LinuxDefault,
-                    }
-                } else {
-                    MemoSdk::None
-                }
+        let sdk = if any_deferred_c {
+            if !standing.target.is_host() {
+                return Ok(None);
             }
+            let Ok(resolved) = (standing.linux_sysroot_resolver())() else { return Ok(None) };
+            match resolved {
+                Some(sys) => MemoSdk::LinuxHost(sys),
+                None => MemoSdk::LinuxDefault,
+            }
+        } else {
+            MemoSdk::None
         };
         let clang_shelf_digest = blaze_proc_macro::probe_clang::active_clang_pin(crate::graph::TRIPLE);
         Ok(Some(native_image_memo_key(
@@ -2479,9 +2463,11 @@ pub(crate) fn native_image_for_cached<'r>(
     })()
     .map_err(memo_refused)?;
 
-    if let Some(ref memo_key) = memo_key
-        && let Some(decoded) = load_native_image_memo(standing.lent, memo_key, require_record, standing.native.words).map_err(memo_refused)?
-    {
+    let decoded = match &memo_key {
+        Some(key) => load_native_image_memo(standing.lent, key, require_record, standing.native.words).map_err(memo_refused)?,
+        None => None,
+    };
+    if let Some(decoded) = decoded {
         match decoded.send {
             None => return Ok(crate::engine_native::ProgramImage { key: decoded.key, send: None }),
             Some((load_mode, words, items)) => {
@@ -3734,7 +3720,7 @@ pub(crate) fn run_tests_status(
             }
             crate::test_drive::PreparedSuites::Dirty(dirty) => {
                 // Each dirty suite's native image, as `run` has its program's (engine_native.rs `image_for`):
-                // clean cached suites skip native image linking completely, and pure-Rust dirty suites
+                // clean cached suites skip native image linking completely, and pure-Rust dirty Linux suites
                 // hit the CAS memo with zero `CrateScope` reads and zero segment mmaps.
                 let mut images = blaze_own::Vec::with_capacity_in(inventory.suites.len(), frame);
                 for (at, (_, unit)) in inventory.suites.iter().enumerate() {
@@ -4156,8 +4142,7 @@ mod tests {
         use blaze_core::sim::{Faults, Sim};
         use blaze_drive::{Key, Kind, Name};
         use blaze_ids::ContentId;
-        use blaze_ladder::native_links::Platform;
-        use crate::engine_native::NativeLoadMode;
+        use crate::engine_native::{NativeLoadMode, StubFreePlatform as Platform};
         use crate::store::plain_place::{Facts, after_answer, config, open, test_cx};
 
         let alloc = blaze_own::testing::heap().alloc();
@@ -4190,21 +4175,21 @@ mod tests {
         let row0 = super::MemoCrateInput { key: k0, name: "app", scope_at: s0, script: None, pkg: pkg_app };
         let row1 = super::MemoCrateInput { key: k1, name: "core", scope_at: s1, script: None, pkg: pkg_core };
 
-        let base = super::native_image_memo_key(Platform::MacosArm64, &producer_a, super::MemoSdk::None, clang_a, "src/lib.rs", &[row0, row1]);
-        let same = super::native_image_memo_key(Platform::MacosArm64, &producer_a, super::MemoSdk::None, clang_a, "src/lib.rs", &[row0, row1]);
+        let base = super::native_image_memo_key(Platform::LinuxX86_64, &producer_a, super::MemoSdk::None, clang_a, "src/lib.rs", &[row0, row1]);
+        let same = super::native_image_memo_key(Platform::LinuxX86_64, &producer_a, super::MemoSdk::None, clang_a, "src/lib.rs", &[row0, row1]);
         assert_eq!(base, same, "memo key must be deterministic");
         assert_ne!(base, super::native_image_memo_key(Platform::LinuxArm64, &producer_a, super::MemoSdk::None, clang_a, "src/lib.rs", &[row0, row1]), "platform must move key");
-        assert_ne!(base, super::native_image_memo_key(Platform::MacosArm64, &producer_b, super::MemoSdk::None, clang_a, "src/lib.rs", &[row0, row1]), "producer must move key");
-        assert_ne!(base, super::native_image_memo_key(Platform::MacosArm64, &producer_a, super::MemoSdk::None, clang_b, "src/lib.rs", &[row0, row1]), "clang shelf digest must move key");
-        assert_ne!(base, super::native_image_memo_key(Platform::MacosArm64, &producer_a, super::MemoSdk::None, clang_a, "src/main.rs", &[row0, row1]), "program root must move key");
+        assert_ne!(base, super::native_image_memo_key(Platform::LinuxX86_64, &producer_b, super::MemoSdk::None, clang_a, "src/lib.rs", &[row0, row1]), "producer must move key");
+        assert_ne!(base, super::native_image_memo_key(Platform::LinuxX86_64, &producer_a, super::MemoSdk::None, clang_b, "src/lib.rs", &[row0, row1]), "clang shelf digest must move key");
+        assert_ne!(base, super::native_image_memo_key(Platform::LinuxX86_64, &producer_a, super::MemoSdk::None, clang_a, "src/main.rs", &[row0, row1]), "program root must move key");
         assert_ne!(
             base,
-            super::native_image_memo_key(Platform::MacosArm64, &producer_a, super::MemoSdk::None, clang_a, "src/lib.rs", &[row0, super::MemoCrateInput { scope_at: s1_moved, ..row1 }]),
+            super::native_image_memo_key(Platform::LinuxX86_64, &producer_a, super::MemoSdk::None, clang_a, "src/lib.rs", &[row0, super::MemoCrateInput { scope_at: s1_moved, ..row1 }]),
             "CrateScope key must move key"
         );
-        let with_script_a = super::native_image_memo_key(Platform::MacosArm64, &producer_a, super::MemoSdk::None, clang_a, "src/lib.rs", &[super::MemoCrateInput { script: script_a, pkg: pkg_c_a, ..row0 }, row1]);
-        let with_script_b = super::native_image_memo_key(Platform::MacosArm64, &producer_a, super::MemoSdk::None, clang_a, "src/lib.rs", &[super::MemoCrateInput { script: script_b, pkg: pkg_c_a, ..row0 }, row1]);
-        let with_c_moved = super::native_image_memo_key(Platform::MacosArm64, &producer_a, super::MemoSdk::None, clang_a, "src/lib.rs", &[super::MemoCrateInput { script: script_a, pkg: pkg_c_b, ..row0 }, row1]);
+        let with_script_a = super::native_image_memo_key(Platform::LinuxX86_64, &producer_a, super::MemoSdk::None, clang_a, "src/lib.rs", &[super::MemoCrateInput { script: script_a, pkg: pkg_c_a, ..row0 }, row1]);
+        let with_script_b = super::native_image_memo_key(Platform::LinuxX86_64, &producer_a, super::MemoSdk::None, clang_a, "src/lib.rs", &[super::MemoCrateInput { script: script_b, pkg: pkg_c_a, ..row0 }, row1]);
+        let with_c_moved = super::native_image_memo_key(Platform::LinuxX86_64, &producer_a, super::MemoSdk::None, clang_a, "src/lib.rs", &[super::MemoCrateInput { script: script_a, pkg: pkg_c_b, ..row0 }, row1]);
         assert_ne!(base, with_script_a, "adding a script must move key");
         assert_ne!(with_script_a, with_script_b, "changing script out must move key");
         assert_ne!(with_script_a, with_c_moved, "changing checkout C package digest must move key");

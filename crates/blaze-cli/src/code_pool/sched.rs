@@ -1396,6 +1396,38 @@ impl MultiSuiteChannels {
     }
 }
 
+/// The relay creates live children. Claim that first incarnation directly, without
+/// sending an artificial exit for every possible child at startup.
+#[derive(Clone, Copy)]
+enum SuiteSlot {
+    Fresh,
+    Live(Option<EngineCodeKey>),
+    Exited,
+}
+
+impl SuiteSlot {
+    fn claim(&mut self, child: Child, reopen: impl FnOnce() -> Result<(), RelayError>) -> Result<(), RelayError> {
+        match self {
+            Self::Fresh => {}
+            Self::Live(_) => return Err(RelayError::ChildAlreadyLive(child)),
+            Self::Exited => reopen()?,
+        }
+        *self = Self::Live(None);
+        Ok(())
+    }
+
+    fn exit(&mut self, child: Child, notify: impl FnOnce() -> Result<(), RelayError>) -> Result<(), RelayError> {
+        match self {
+            Self::Fresh | Self::Exited => Err(RelayError::ExitedChild(child)),
+            Self::Live(_) => {
+                notify()?;
+                *self = Self::Exited;
+                Ok(())
+            }
+        }
+    }
+}
+
 /// Live multi-suite code worker pool uniting `test_drive` test children and `test_bins`
 /// `CARGO_BIN_EXE_*` helper binary suites over a single [`PoolRelay`] and worker set.
 ///
@@ -1411,7 +1443,7 @@ pub(crate) struct MultiSuitePool<'s, 'n> {
     channels: Arc<MultiSuiteChannels, SharedAlloc<'static>>,
     relay: RefCell<PoolRelay<'static, SuiteRequest, CodeRefusal, SuiteMade>>,
     entry_suite: RefCell<SMap<'static, EngineCodeKey, SuiteId>>,
-    child_key: RefCell<Scratch<'static, Option<EngineCodeKey>>>,
+    children: RefCell<Scratch<'static, SuiteSlot>>,
     fault: Cell<Option<RelayError>>,
     tasks: Scratch<'static, Task<'s, ()>>,
 }
@@ -1444,7 +1476,7 @@ impl<'s, 'n> MultiSuitePool<'s, 'n> {
     /// Non-blockingly pumps worker proc-macro runner asks, completed entries, relay deadlines, and
     /// queued dispatches. Returns `true` if at least one finished entry was drained.
     pub(crate) fn pump(&self) -> Result<bool, MultiSuiteError> {
-        if let Some(fault) = self.fault.take() {
+        if let Some(fault) = self.fault.get() {
             return Err(MultiSuiteError::Relay(fault));
         }
         self.channels
@@ -1511,20 +1543,25 @@ impl<'s, 'n> MultiSuitePool<'s, 'n> {
         key: Option<CodeKey>,
         job: SuiteRequest,
     ) -> Result<(), MultiSuiteError> {
-        if let Some(fault) = self.fault.take() {
+        if let Some(fault) = self.fault.get() {
             return Err(MultiSuiteError::Relay(fault));
         }
         let engine_key = key.map(|k| EngineCodeKey(k.0));
         let suite = job.suite;
-        self.relay
-            .borrow_mut()
-            .ask(self.now_time(), child, engine_key, Affinity(suite.0), job)
-            .map_err(MultiSuiteError::Relay)?;
+        {
+            let mut children = self.children.borrow_mut();
+            let slot = children.get_mut(child.0).ok_or(MultiSuiteError::Relay(RelayError::UnknownChild(child)))?;
+            let SuiteSlot::Live(pending) = slot else {
+                return Err(MultiSuiteError::Relay(RelayError::ExitedChild(child)));
+            };
+            self.relay
+                .borrow_mut()
+                .ask(self.now_time(), child, engine_key, Affinity(suite.0), job)
+                .map_err(MultiSuiteError::Relay)?;
+            *pending = engine_key;
+        }
         // Even a join or an immediate cache hit consumes a relay demand.
         self.asks_above_reserve.set(self.asks_above_reserve.get().saturating_sub(1));
-        if let Some(slot) = self.child_key.borrow_mut().get_mut(child.0) {
-            *slot = engine_key;
-        }
         if let Some(ek) = engine_key {
             self.entry_suite.borrow_mut().entry(ek).or_insert(suite);
         }
@@ -1538,24 +1575,25 @@ impl<'s, 'n> MultiSuitePool<'s, 'n> {
         child: Child,
         with: impl FnOnce(Option<SuiteId>, Reply<'_, CodeRefusal, SuiteMade>) -> R,
     ) -> Result<Option<R>, MultiSuiteError> {
-        if let Some(fault) = self.fault.take() {
+        if let Some(fault) = self.fault.get() {
             return Err(MultiSuiteError::Relay(fault));
         }
-        let producer = self
-            .child_key
-            .borrow()
-            .get(child.0)
-            .copied()
-            .flatten()
-            .and_then(|key| self.entry_suite.borrow().get(&key).copied());
+        let producer = match self.children.borrow().get(child.0) {
+            Some(SuiteSlot::Live(Some(key))) => self.entry_suite.borrow().get(key).copied(),
+            Some(SuiteSlot::Live(None)) => None,
+            Some(SuiteSlot::Fresh | SuiteSlot::Exited) => {
+                return Err(MultiSuiteError::Relay(RelayError::ExitedChild(child)));
+            }
+            None => return Err(MultiSuiteError::Relay(RelayError::UnknownChild(child))),
+        };
         let answered = self
             .relay
             .borrow_mut()
             .answer(child, |reply| with(producer, reply))
             .map_err(MultiSuiteError::Relay)?;
         if answered.is_some() {
-            if let Some(slot) = self.child_key.borrow_mut().get_mut(child.0) {
-                *slot = None;
+            if let Some(SuiteSlot::Live(pending)) = self.children.borrow_mut().get_mut(child.0) {
+                *pending = None;
             }
         }
         Ok(answered)
@@ -1568,24 +1606,26 @@ impl<'s, 'n> MultiSuitePool<'s, 'n> {
     /// owns `child`, while allowing sequential reuse of bounded slots (such as `test_bins`'s
     /// `MAX_CONNS` helper-binary peers) once the prior guard has dropped.
     pub(crate) fn asker(&self, child: Child) -> Result<SuiteAsker<'_, 's, 'n>, MultiSuiteError> {
-        if let Some(fault) = self.fault.take() {
+        if let Some(fault) = self.fault.get() {
             return Err(MultiSuiteError::Relay(fault));
         }
-        self.relay
+        self.children
             .borrow_mut()
-            .reopen(self.now_time(), child)
+            .get_mut(child.0)
+            .ok_or(MultiSuiteError::Relay(RelayError::UnknownChild(child)))?
+            .claim(child, || self.relay.borrow_mut().reopen(self.now_time(), child))
             .map_err(MultiSuiteError::Relay)?;
         Ok(SuiteAsker { pool: self, child })
     }
 
     /// Closes all channels, joins every spawned worker within `end_wait`, and returns the number
-    /// of unconsumed replies drained.
-    pub(crate) fn shutdown(mut self, end_wait: Duration) -> Result<usize, TaskError> {
+    /// of unconsumed replies drained together with any final guard's exit failure.
+    pub(crate) fn shutdown(mut self, end_wait: Duration) -> (Result<usize, TaskError>, Option<RelayError>) {
         self.channels.close();
         let ending = self.cx.until(self.clock.deadline_after(end_wait));
         let joined = join_workers(&mut self.tasks, &ending);
         let dropped = self.channels.drain();
-        joined.map(|()| dropped)
+        (joined.map(|()| dropped), self.fault.get())
     }
 }
 
@@ -1598,10 +1638,13 @@ pub(crate) struct SuiteAsker<'r, 's, 'n> {
 
 impl Drop for SuiteAsker<'_, '_, '_> {
     fn drop(&mut self) {
-        if let Some(slot) = self.pool.child_key.borrow_mut().get_mut(self.child.0) {
-            *slot = None;
-        }
-        if let Err(fault) = self.pool.relay.borrow_mut().exited(self.pool.now_time(), self.child) {
+        // Only asker() constructs a guard, and the slot array never changes length.
+        let result = self.pool.children.borrow_mut()[self.child.0].exit(self.child, || {
+            self.pool.relay.borrow_mut().exited(self.pool.now_time(), self.child)
+        });
+        if let Err(fault) = result {
+            // Relay::exited may already have withdrawn the ask before its pool step
+            // fails. Keep the first fault sticky so no caller reuses a partial exit.
             if self.pool.fault.get().is_none() {
                 self.pool.fault.set(Some(fault));
             }
@@ -1687,16 +1730,7 @@ impl MultiSuiteDriver {
             code_wait: u64::try_from(config.code_wait.as_nanos()).unwrap_or(u64::MAX),
             most_bytes: config.most_kept,
         };
-        let start_time = Time(clock.now_ns());
-        // Every child slot starts idle (`End::Exited`) and is explicitly opened via `SuiteAsker`
-        // (`Relay::reopen`) on spawn and closed via `Relay::exited` on drop. Both one-shot test
-        // rows and bounded reused `test_bins` helper-binary slots share this one checked lifecycle.
-        let relay = match PoolRelay::new(start_time, opts).and_then(|mut relay| {
-            for c in 0..config.children {
-                relay.exited(start_time, Child(c))?;
-            }
-            Ok(relay)
-        }) {
+        let relay = match PoolRelay::new(Time(clock.now_ns()), opts) {
             Ok(relay) => relay,
             Err(err) => {
                 channels.close();
@@ -1707,10 +1741,10 @@ impl MultiSuiteDriver {
                 return Err(MultiSuiteError::Relay(err));
             }
         };
-        let child_key = with alloc = heap.alloc() {
-            let mut keys = Scratch::with_capacity(config.children);
-            keys.resize(config.children, None);
-            keys
+        let children = with alloc = heap.alloc() {
+            let mut slots = Scratch::with_capacity(config.children);
+            slots.resize(config.children, SuiteSlot::Fresh);
+            slots
         };
 
         Ok(MultiSuitePool {
@@ -1724,7 +1758,7 @@ impl MultiSuiteDriver {
             channels,
             relay: RefCell::new(relay),
             entry_suite: RefCell::new(SMap::new_in(shared)),
-            child_key: RefCell::new(child_key),
+            children: RefCell::new(children),
             fault: Cell::new(None),
             tasks,
         })
@@ -1740,6 +1774,54 @@ mod tests {
     use blaze_typeck::ItemKey;
 
     use super::*;
+
+    #[test]
+    fn multi_suite_claims_fresh_slots_and_exits_each_incarnation_once() {
+        const COUNT: usize = 128;
+        let now = Time(0);
+        let mut relay = PoolRelay::<(), ()>::new(now, code_relay::Options {
+            alloc: heap().shared(),
+            hash_seed: 1,
+            children: COUNT,
+            workers: 1,
+            asks: COUNT,
+            deadline: Time(100),
+            code_wait: 10,
+            most_bytes: 1024,
+        }).expect("suite relay");
+        let mut slots = [SuiteSlot::Fresh; COUNT];
+        for (index, slot) in slots.iter_mut().enumerate() {
+            let child = Child(index);
+            slot.claim(child, || panic!("fresh child reopened")).expect("first claim");
+            assert_eq!(
+                slot.claim(child, || panic!("duplicate claim reached relay")),
+                Err(RelayError::ChildAlreadyLive(child)),
+            );
+        }
+        for (index, slot) in slots.iter_mut().enumerate().rev() {
+            let child = Child(index);
+            slot.exit(child, || relay.exited(now, child)).expect("real exit");
+            assert_eq!(
+                slot.exit(child, || panic!("duplicate exit reached relay")),
+                Err(RelayError::ExitedChild(child)),
+            );
+        }
+        assert!(relay.next_wait().is_none());
+        let child = Child(COUNT / 2);
+        let slot = &mut slots[child.0];
+        slot.claim(child, || relay.reopen(now, child)).expect("reuse");
+        assert!(relay.next_wait().is_some());
+        relay.ask(now, child, None, Affinity(0), ()).expect("private ask");
+        let (worker, _, ()) = relay.job().expect("dispatched ask");
+        assert!(relay.asking(child));
+        slot.exit(child, || relay.exited(now, child)).expect("reused child exit");
+        assert!(!relay.asking(child));
+        slot.claim(child, || relay.reopen(now, child)).expect("reuse before reply");
+        relay.refused(now, worker, ()).expect("old worker reply");
+        assert!(!relay.ready(child));
+        slot.exit(child, || relay.exited(now, child)).expect("last exit");
+        assert!(relay.next_wait().is_none());
+    }
 
     #[cfg(unix)]
     #[test]

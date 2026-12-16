@@ -3,6 +3,7 @@
 
 use std::env;
 use std::io::{self, ErrorKind, IsTerminal, Write};
+use std::net::Shutdown;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::net::UnixStream;
@@ -284,6 +285,9 @@ fn submit(argv: Vec<String>, env_kind: EnvKind, version: &str) -> io::Result<Uni
     let mut stream = daemon_start(&endpoint, idle_timeout(None)?)?;
     // The command cannot execute until the final rights marker arrives.
     send(&mut stream, &frame)?;
+    if bstd::procs::CancelToken::active().is_cancelled() {
+        return Err(ErrorKind::Interrupted.into());
+    }
     super::protocol::send_stdio(&stream)?;
     Ok(stream)
 }
@@ -294,6 +298,9 @@ pub(super) fn enabled(resident: bool, no_daemon: Option<&str>, mode: Option<&str
 }
 
 fn local(reason: &dyn std::fmt::Display) -> io::Result<ClientDispatch> {
+    if let Some(code) = bstd::procs::CancelToken::active().exit_code() {
+        return Ok(ClientDispatch::Exit(i32::from(code)));
+    }
     if let Err(error) = writeln!(io::stderr().lock(), "level=warn event=blazed_fallback transport=local reason={:?}", reason.to_string()) {
         bstd::error::ignored(error, super::server::DiagnosticFailed);
     }
@@ -329,33 +336,69 @@ pub(super) fn try_run_via_daemon(args: &Args, version: &str) -> io::Result<Clien
     if mode.as_deref().is_some_and(|value| !matches!(value.to_str(), Some("1" | "true" | "on"))) {
         return local(&"invalid BLAZE_DAEMON");
     }
-    let mut stream = match submit(argv, selected.env_kind, version) {
+    let cancel = bstd::procs::CancelToken::active();
+    if let Some(code) = cancel.exit_code() {
+        return Ok(ClientDispatch::Exit(i32::from(code)));
+    }
+    let stream = match submit(argv, selected.env_kind, version) {
         Ok(stream) => stream,
         Err(error) => return local(&error),
     };
-    let cancel = bstd::procs::CancelToken::active();
+    await_reply(&stream, || cancel.exit_code())
+}
+
+fn await_reply(stream: &UnixStream, exit_code: impl Fn() -> Option<u8> + Sync) -> io::Result<ClientDispatch> {
+    // After the rights marker the client sends no more data. EOF is the
+    // cancellation signal, even while the caller is blocked forwarding a
+    // chunk to stdout. Shutdown also wakes a read halfway through a frame.
+    let result = super::monitored(
+        || {
+            if exit_code().is_none() {
+                return Ok(false);
+            }
+            match stream.shutdown(Shutdown::Both) {
+                Ok(()) => Ok(true),
+                Err(error) if error.kind() == ErrorKind::NotConnected => Ok(true),
+                Err(error) => Err(error),
+            }
+        },
+        || read_reply(stream, &exit_code),
+    );
+    // An interrupt wins over the transport error caused by our own shutdown.
+    match exit_code() {
+        Some(code) => Ok(ClientDispatch::Exit(i32::from(code))),
+        None => result,
+    }
+}
+
+fn read_reply(stream: &UnixStream, exit_code: impl Fn() -> Option<u8>) -> io::Result<ClientDispatch> {
     let mut fd = [PollFd::new(Fd::new(stream.as_raw_fd()), PollEvents::IN)];
     let mut started = false;
     loop {
-        if let Some(code) = cancel.exit_code() {
-            return Ok(ClientDispatch::Exit(i32::from(code)));
-        }
         // Silent compilation may take arbitrarily long. Bound partial frames
         // separately and wake for cancellation even with no output.
         match poll(&mut fd, Some(Timespec::from_duration(Duration::from_millis(100)))) {
-            Ok(0) | Err(Errno::Intr) => continue,
+            Ok(0) | Err(Errno::Intr) => {
+                if let Some(code) = exit_code() {
+                    return Ok(ClientDispatch::Exit(i32::from(code)));
+                }
+                continue;
+            }
             Err(e) => return Err(io::Error::other(e)),
             Ok(_) => {}
         }
-        let Frame::Server(message) = receive(&mut stream, REPLY)? else {
+        let Frame::Server(message) = receive(stream, REPLY)? else {
             return Err(invalid(ProtocolError::UnexpectedMessage));
         };
+        if let Some(code) = exit_code() {
+            return Ok(ClientDispatch::Exit(i32::from(code)));
+        }
         match message {
             ServerMsg::StreamChunk { stream: channel, data } => {
                 started = true;
                 match channel {
-                    OutputStream::Stdout => forward(&mut io::stdout().lock(), &data)?,
-                    OutputStream::Stderr => forward(&mut io::stderr().lock(), &data)?,
+                    OutputStream::Stdout => forward(&mut io::stdout().lock(), &data, &exit_code)?,
+                    OutputStream::Stderr => forward(&mut io::stderr().lock(), &data, &exit_code)?,
                 }
             }
             ServerMsg::Exit { code } => return Ok(ClientDispatch::Exit(code)),
@@ -369,7 +412,36 @@ pub(super) fn try_run_via_daemon(args: &Args, version: &str) -> io::Result<Clien
     }
 }
 
-fn forward(sink: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
-    sink.write_all(bytes)?;
-    sink.flush()
+fn forward(sink: &mut (impl Write + AsRawFd), bytes: &[u8], exit_code: impl Fn() -> Option<u8>) -> io::Result<()> {
+    // Socket shutdown cannot wake a client blocked writing to a full pipe.
+    // Keep writes within POSIX's minimum PIPE_BUF and leave shared fd flags alone.
+    let mut ready = [PollFd::new(Fd::new(sink.as_raw_fd()), PollEvents::OUT)];
+    for chunk in bytes.chunks(512) {
+        loop {
+            if exit_code().is_some() {
+                return Err(ErrorKind::Interrupted.into());
+            }
+            match poll(&mut ready, Some(Timespec::from_duration(TICK))) {
+                Ok(0) | Err(Errno::Intr) => continue,
+                Ok(_) => break,
+                Err(error) => return Err(io::Error::other(error)),
+            }
+        }
+        sink.write_all(chunk)?;
+        sink.flush()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn interrupt_closes_request_during_partial_reply() -> io::Result<()> {
+    use std::io::Read;
+
+    let (client, mut peer) = UnixStream::pair()?;
+    peer.set_read_timeout(Some(REPLY))?;
+    peer.write_all(&[1])?;
+    assert!(matches!(await_reply(&client, || Some(130))?, ClientDispatch::Exit(130)));
+    // Still holding the client socket, so only explicit shutdown can yield EOF.
+    assert_eq!(peer.read(&mut [0])?, 0);
+    Ok(())
 }

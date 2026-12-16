@@ -698,7 +698,7 @@ impl StdPaths {
     }
 
     pub(crate) fn new(home: Option<&Path>, exe: &Path, triple: &str, compiler: ContentId) -> Result<Self, SysrootError> {
-        let name = Self::filename(triple, compiler)?;
+        let (name, scope) = Self::identity(triple, compiler)?;
         if home.is_some_and(|dir| !dir.is_absolute()) {
             return Err(SysrootError::GlobalShard("std shard home must be absolute"));
         }
@@ -709,55 +709,74 @@ impl StdPaths {
                 bundled.push(root.join("share/blaze").join(&name));
             }
         }
-        let target = ContentId::of("blaze target triple 1", triple.as_bytes());
-        let scope = blaze_world::ToolchainCrate::shard_scope(blaze_toolchain::PINNED, target, compiler);
         Ok(Self { local, bundled, scope, pins: None })
     }
 
-    fn filename(triple: &str, compiler: ContentId) -> Result<String, SysrootError> {
+    fn identity(triple: &str, compiler: ContentId) -> Result<(String, ContentId), SysrootError> {
         if triple.is_empty() || !triple.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)) {
             return Err(SysrootError::GlobalShard("invalid std shard target"));
         }
         let pin = blaze_toolchain::PINNED;
-        Ok(format!("std-{}-{triple}-{}.bzex01", blaze_hex::Hex(&compiler.0), pin.hex().as_str()))
+        let target = ContentId::of("blaze target triple 1", triple.as_bytes());
+        let scope = blaze_world::ToolchainCrate::shard_scope(pin, target, compiler);
+        Ok((format!("std-{}-{triple}-{}.bzex01", blaze_hex::Hex(&compiler.0), pin.hex().as_str()), scope))
+    }
+
+    /// One artifact, hence one atomic rename. A trailer keeps all shard offsets
+    /// relative to the start of the mapping. A distinct name prevents a truncated
+    /// signed installation in the private home from becoming an unsigned build.
+    #[cfg(feature = "fetch")]
+    fn signed_artifact(
+        triple: &str,
+        compiler: ContentId,
+        rows: &[(ContentId, ContentId, &[u8])],
+        signer: &bstd::crypto::pqc::ed25519_sign::Ed25519SigningKey,
+        expires: u64,
+    ) -> Result<(String, Vec<u8>), SysrootError> {
+        let (name, scope) = Self::identity(triple, compiler)?;
+        let mut bytes = blaze_build::compiled_world::ToolchainShard::encode(scope, rows)
+            .map_err(|_| SysrootError::GlobalShard("cannot encode signed std shard"))?;
+        let expiry = expires.to_le_bytes();
+        let signature = signer.sign_parts(&[Self::DOMAIN, &scope.0, &expiry, &bytes]);
+        bytes.extend_from_slice(&expiry);
+        bytes.extend_from_slice(&signature);
+        Ok((format!("share/blaze/{name}.signed"), bytes))
     }
 
     fn read(&self, path: &Path, bundled: bool) -> Result<Option<StdImage>, SysrootError> {
-        let sig = path.with_extension("bzex01.sig");
-        if !Self::regular_file(path)? {
-            if Self::regular_file(&sig)? {
-                return Err(SysrootError::GlobalShard("std shard signature without an image"));
+        let envelope = path.with_extension("bzex01.signed");
+        let signed = Self::regular_file(&envelope)?;
+        let source = if signed {
+            envelope.as_path()
+        } else {
+            // Never interpret an old detached installation as a local build.
+            if Self::regular_file(&path.with_extension("bzex01.sig"))? {
+                return Err(SysrootError::GlobalShard("detached std signature requires repacking as a signed envelope"));
             }
-            return Ok(None);
-        }
-        let mapping = blaze_core::Mapping::map_file(path).map_err(|why| SysrootError::Io {
-            action: "mapping std shard", path: path.display().to_string(), why,
+            if !Self::regular_file(path)? {
+                return Ok(None);
+            }
+            if bundled {
+                return Err(SysrootError::GlobalShard("bundled std shard is missing its signature"));
+            }
+            path
+        };
+        let mapping = blaze_core::Mapping::map_file(source).map_err(|why| SysrootError::Io {
+            action: "mapping std shard", path: source.display().to_string(), why,
         })?;
-        // A signed distribution can be installed under BLAZE_HOME as well.
-        // Only an absent sidecar in the private home denotes a local build.
-        let expires = if Self::regular_file(&sig)? {
-            // Signed expiry followed by a detached Ed25519 signature.
-            let mut envelope = [0; 73];
-            let mut file = std::fs::File::open(&sig).map_err(|why| SysrootError::Io {
-                action: "opening std shard signature", path: sig.display().to_string(), why,
-            })?;
-            file.read_exact(&mut envelope[..72]).map_err(|why| SysrootError::Io {
-                action: "reading std shard signature", path: sig.display().to_string(), why,
-            })?;
-            if file.read(&mut envelope[72..]).map_err(|why| SysrootError::Io {
-                action: "checking std shard signature length", path: sig.display().to_string(), why,
-            })? != 0 {
-                return Err(SysrootError::GlobalShard("oversized std shard signature"));
-            }
+        // A concurrent rename cannot change either slice of this mapping.
+        let (image, expires) = if signed {
+            let (image, trailer) = mapping.bytes().split_last_chunk::<72>()
+                .ok_or(SysrootError::GlobalShard("truncated signed std shard"))?;
             let keys = self.pins.as_deref()
                 .ok_or_else(|| SysrootError::GlobalShard("signed std requires BLAZE_SHARD_PUBLIC_KEYS"))?;
-            let expiry = &envelope[..8];
-            let signature = envelope[8..72].try_into().expect("64 signature bytes");
+            let expiry = &trailer[..8];
+            let signature = trailer[8..].try_into().expect("64 signature bytes");
             let mut valid = false;
             for key in keys.split(',') {
                 let pin = parse_hex_32("BLAZE_SHARD_PUBLIC_KEYS", key)?;
                 valid = valid || bstd::crypto::ed25519::verify_parts(
-                    &pin, &[Self::DOMAIN, &self.scope.0, expiry, mapping.bytes()], &signature,
+                    &pin, &[Self::DOMAIN, &self.scope.0, expiry, image], &signature,
                 ).is_ok();
             }
             if !valid {
@@ -769,13 +788,11 @@ impl StdPaths {
             if now.as_secs() >= expires {
                 return Err(SysrootError::GlobalShard("expired std shard"));
             }
-            Some(expires)
-        } else if bundled {
-            return Err(SysrootError::GlobalShard("bundled std shard is missing its signature"));
+            (image, Some(expires))
         } else {
-            None
+            (mapping.bytes(), None)
         };
-        let index = blaze_build::compiled_world::ToolchainShard::open(mapping.bytes(), self.scope)
+        let index = blaze_build::compiled_world::ToolchainShard::open(image, self.scope)
             .map_err(|_| SysrootError::GlobalShard("std shard manifest, scope or digest mismatch"))?;
         Ok(Some(StdImage { bundled, expires, mapping, index }))
     }
@@ -3141,52 +3158,94 @@ mod signed_shard_tests {
             let relative = format!("share/blaze/{name}");
             assert_eq!(paths.bundled, vec![root.join(&relative), bin.join(&relative)]);
             paths.pins = Some(Hex(signer.public_key()).to_string());
+            let envelope = &objects[&format!("{relative}.signed")];
+            assert!(!objects.contains_key(&relative));
+            assert!(!objects.contains_key(&format!("{relative}.sig")));
+            let (raw, trailer) = envelope.split_last_chunk::<72>().unwrap();
             for path in &paths.bundled {
-                let signature = path.with_extension("bzex01.sig");
-                super::write_atomic_exclusive(path, &objects[&relative]).unwrap();
+                let signed = path.with_extension("bzex01.signed");
+                super::write_atomic_exclusive(path, raw).unwrap();
                 let Err(error) = paths.load() else { panic!("loaded unsigned bundled std shard") };
                 bstd::error::ignored(error, crate::Ignore::AssertedFailure);
-                let mut sig = objects[&format!("{relative}.sig")].clone();
-                super::write_atomic_exclusive(&signature, &sig).unwrap();
-                let image = paths.load().unwrap().unwrap();
-                assert_eq!(image.mapping.bytes(), objects[&relative].as_slice());
-                drop(image);
-                sig[8] ^= 1;
-                super::write_atomic_exclusive(&signature, &sig).unwrap();
-                match paths.load() {
-                    Err(super::SysrootError::GlobalShard(_)) => {}
-                    Err(error) => panic!("unexpected signature failure: {error}"),
-                    Ok(_) => panic!("loaded bundled std shard with a forged signature"),
-                }
                 std::fs::remove_file(path).unwrap();
-                let Err(error) = paths.load() else { panic!("accepted bundled signature without an image") };
-                bstd::error::ignored(error, crate::Ignore::AssertedFailure);
-                std::fs::remove_file(signature).unwrap();
+                super::write_atomic_exclusive(&signed, envelope).unwrap();
+                let image = paths.load().unwrap().unwrap();
+                assert!(image.bundled);
+                assert_eq!(image.expires, Some(u64::MAX));
+                assert_eq!(image.mapping.bytes(), envelope.as_slice());
+                drop(image);
+                std::fs::remove_file(signed).unwrap();
             }
             let local = paths.local.as_ref().unwrap();
-            let signature = local.with_extension("bzex01.sig");
-            let sig = &objects[&format!("{relative}.sig")];
-            super::write_atomic_exclusive(&signature, sig).unwrap();
+            let legacy = local.with_extension("bzex01.sig");
+            super::write_atomic_exclusive(&legacy, trailer).unwrap();
             let Err(error) = paths.persist(&[(TOOL.0, TOOL.0, b"local")]) else {
                 panic!("published over a signature without an image")
             };
             bstd::error::ignored(error, crate::Ignore::AssertedFailure);
             assert!(!local.try_exists().unwrap());
-            super::write_atomic_exclusive(local, &objects[&relative]).unwrap();
+            super::write_atomic_exclusive(local, raw).unwrap();
+            let Err(error) = paths.load() else { panic!("accepted detached std installation as unsigned") };
+            bstd::error::ignored(error, crate::Ignore::AssertedFailure);
+            std::fs::remove_file(legacy).unwrap();
+            let signed = local.with_extension("bzex01.signed");
+            super::write_atomic_exclusive(&signed, envelope).unwrap();
             assert_eq!(paths.load().unwrap().unwrap().expires, Some(u64::MAX));
-            let mut forged = sig.clone();
-            forged[8] ^= 1;
-            for bad in [forged.as_slice(), &sig[..71], &[0; 73]] {
-                super::write_atomic_exclusive(&signature, bad).unwrap();
-                let Err(error) = paths.load() else { panic!("loaded std shard with a bad signature") };
+
+            // Even with a valid unsigned local shard present, fail closed on a
+            // corrupt image, forged signature, missing trailer or short envelope.
+            let mut corrupt = envelope.clone();
+            corrupt[raw.len() - 1] ^= 1;
+            let mut forged = envelope.clone();
+            *forged.last_mut().unwrap() ^= 1;
+            for bad in [corrupt.as_slice(), forged.as_slice(), raw, &trailer[..71]] {
+                super::write_atomic_exclusive(&signed, bad).unwrap();
+                let Err(error) = paths.load() else { panic!("loaded a damaged signed std shard") };
                 bstd::error::ignored(error, crate::Ignore::AssertedFailure);
                 let Err(error) = paths.persist(&[(TOOL.0, TOOL.0, b"local")]) else {
-                    panic!("published over a std shard with a bad signature")
+                    panic!("published over a damaged signed std shard")
                 };
                 bstd::error::ignored(error, crate::Ignore::AssertedFailure);
             }
             std::fs::remove_dir_all(root).unwrap();
         });
+    }
+
+    #[test]
+    fn signed_std_replacement_keeps_each_reader_on_one_generation() {
+        let root = std::env::temp_dir().join(format!("blaze-signed-std-race-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let signer = Ed25519SigningKey::from_seed(&[13; 32]);
+        let mut paths = super::StdPaths::new(None, &root.join("bin/blaze"), TARGET, TOOL.0).unwrap();
+        paths.pins = Some(Hex(signer.public_key()).to_string());
+        let id = ContentId([4; 32]);
+        let artifact = |value: u8| {
+            super::StdPaths::signed_artifact(
+                TARGET, TOOL.0, &[(id, ContentId([value; 32]), &[value; 128])],
+                &signer, u64::MAX - u64::from(value),
+            ).unwrap()
+        };
+        let (name, old) = artifact(1);
+        let (replacement, new) = artifact(2);
+        assert_eq!(replacement, name);
+        let path = root.join(name);
+        let assert_generation = |image: &super::StdImage, value: u8| {
+            let (generation, range) = image.index.lookup(id).unwrap();
+            assert_eq!(generation, ContentId([value; 32]));
+            assert_eq!(&image.mapping.bytes()[range], &[value; 128]);
+            assert_eq!(image.expires, Some(u64::MAX - u64::from(value)));
+        };
+        super::write_atomic_exclusive(&path, &old).unwrap();
+        let held = paths.load().unwrap().unwrap();
+        super::publish_file(&path, &new, |part, dst| {
+            // The full successor is synced but still invisible to discovery.
+            assert_generation(&paths.load().unwrap().unwrap(), 1);
+            std::fs::rename(part, dst)
+        }).unwrap();
+        assert_generation(&paths.load().unwrap().unwrap(), 2);
+        assert_generation(&held, 1);
+        drop(held);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

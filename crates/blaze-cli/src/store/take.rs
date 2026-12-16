@@ -93,8 +93,6 @@ enum Ignore {
     SubRecordDecodeError,
     /// A later `put_record` error inside a pack-fetch callback after the first one was already recorded.
     AfterFirstPutError,
-    /// Probing the on-disk head generation before a singleflight reload failed; singleflight keeps the prior generation.
-    HeadGenProbe,
     /// A secondary task or scope error observed while tearing down the overlapped verify pipeline
     /// after an earlier `TakeError` was already recorded and will be returned.
     PipelineTeardown,
@@ -105,18 +103,7 @@ impl bstd::error::Why for Ignore {
         match self {
             Ignore::SubRecordDecodeError => "sub-record-decode-error: reading a BER7 directory sub-record during workspace-base verification failed; WorkspaceBaseInvalid is returned for the root",
             Ignore::AfterFirstPutError => "after-first-put-error: put_err already holds the first store refusal from this pack-fetch callback, which is returned; this later one was met on the way out",
-            Ignore::HeadGenProbe => "head-gen-probe: probing head_generation_on_disk before singleflight reload failed; keeping last_seen_gen and letting singleflight proceed",
             Ignore::PipelineTeardown => "pipeline-teardown: secondary task/scope failure while draining overlapped verify pipeline after an earlier TakeError was recorded",
-        }
-    }
-}
-
-fn head_gen_or<D: Driver>(lent: &Lent<D, StoreAlloc>, fallback: u64) -> u64 {
-    match lent.head_generation_on_disk() {
-        Ok(disk_gen) => disk_gen,
-        Err(why) => {
-            bstd::error::ignored(why, Ignore::HeadGenProbe);
-            fallback
         }
     }
 }
@@ -128,7 +115,7 @@ fn keep_first_put_err(slot: &mut Option<TakeError>, err: TakeError) {
         bstd::error::ignored(err, Ignore::AfterFirstPutError);
     }
 }
-use super::{FolderOrigin, Home, HttpOrigin, NamedOrigin, Opened, OriginAt};
+use super::{CommandLent, FolderOrigin, Home, HttpOrigin, NamedOrigin, Opened, OriginAt};
 use crate::CliError;
 
 /// How long after its head was asked a home's set is current: within it no command asks the
@@ -545,6 +532,8 @@ pub enum TakeError {
     SingleflightLock(StoreError),
     /// Cross-worktree singleflight lock or store path could not be formed.
     SingleflightLockPath,
+    /// A coordinated pack fetch requires a context for lock waits and reloads.
+    SingleflightMissingContext,
     /// Cross-worktree singleflight backoff sleep was interrupted.
     SingleflightSleep(bstd::clock::SleepError),
     /// Segment-packed `BZPK` v1 fetch error.
@@ -583,6 +572,7 @@ impl fmt::Display for TakeError {
             )?,
             TakeError::SingleflightLock(error) => write!(f, "singleflight lock error: {error}")?,
             TakeError::SingleflightLockPath => f.write_str("singleflight lock path could not be formed")?,
+            TakeError::SingleflightMissingContext => f.write_str("coordinated pack fetch requires a context")?,
             TakeError::SingleflightSleep(error) => write!(f, "singleflight backoff wait interrupted: {error}")?,
             TakeError::Pack(error) => write!(f, "BZPK pack fetch: {error}")?,
             #[cfg(test)]
@@ -628,7 +618,9 @@ pub(crate) fn before_first_phase(
     args: Option<&bstd::args::Args>,
     fs: &bstd::fs::Fs,
     net: Option<&bstd::net::Net>,
-    opened: &Opened,
+    opened: &mut Opened,
+    host: &bstd::host::Host,
+    rng: &mut bstd::rng::Rng,
     toolchain: ToolchainId,
     phases: &mut crate::phases::Phases,
     err: &Out,
@@ -651,25 +643,28 @@ pub(crate) fn before_first_phase(
     let id = set.id();
     let named = NamedOrigin::published(cx, fs, net, origin, flags.origin_key, set, &opened.lent, heap)?;
     let clock = phases.clock().clone();
-    let lan_peer = match (&named.at, net) {
-        (OriginAt::Http(_), Some(net)) if !cx.is_simulated() => Some(LanSegzPeer {
+    let lan_peer = match &named.at {
+        OriginAt::Http(_) if !cx.is_simulated() => net.map(|net| LanSegzPeer {
             net,
             targets: &DEFAULT_LAN_TARGETS,
             wait: LAN_SEGZ_PROBE_WAIT,
         }),
-        _ => None,
+        OriginAt::Folder(_) | OriginAt::Http(_) => None,
     };
-    let taken = take_with_lan_peer_locked(
+    let lock = FetchLock {
+        home: &opened.home,
+        facts: super::plain_place::Facts { boot: super::boot_or_said(cx, host, err)?, nonce: super::nonce(rng) },
+        pid: if cx.is_simulated() { 0 } else { host.pid() },
+        config: SingleflightConfig::USUAL,
+    };
+    let (taken, _) = with_singleflight(
         cx,
-        &named,
-        id,
-        &opened.lent,
-        toolchain,
+        lock,
         &clock,
-        lan_peer,
-        Some(&opened.home),
-        SingleflightConfig::USUAL,
-        TakePlant::NONE,
+        id,
+        &mut opened.lent,
+        |local| check_local_fresh(local, id, TakeTarget::Toolchain(toolchain), clock.wall().as_ns()),
+        |local| take_with_lan_peer(cx, &named, id, local, toolchain, &clock, lan_peer, TakePlant::NONE),
     )?;
     if taken.how == How::Took {
         err.line(cx, format_args!("blaze: {taken}"))?;
@@ -833,29 +828,13 @@ pub(crate) fn take_with_lan_peer<D: Driver>(
     lan_peer: Option<LanSegzPeer<'_>>,
     plant: TakePlant,
 ) -> Result<Taken, TakeError> {
-    take_with_lan_peer_locked(cx, named, set, lent, toolchain, clock, lan_peer, None, SingleflightConfig::USUAL, plant)
-}
-
-#[expect(clippy::too_many_arguments, reason = "take entry with explicit LAN peer + cross-worktree singleflight (rules 18, 75)")]
-pub(crate) fn take_with_lan_peer_locked<D: Driver>(
-    cx: &Cx,
-    named: &NamedOrigin,
-    set: ContentId,
-    lent: &Lent<D, StoreAlloc>,
-    toolchain: ToolchainId,
-    clock: &Clock,
-    lan_peer: Option<LanSegzPeer<'_>>,
-    lock_home: Option<&Home>,
-    sf_config: SingleflightConfig,
-    plant: TakePlant,
-) -> Result<Taken, TakeError> {
     let keys = named.check.named_keys();
     let target = TakeTarget::Toolchain(toolchain);
     // The origin's own ledger: the take's head checks and the store's later ones are one client's.
     let ledger = &named.check.ledger;
     match &named.at {
-        OriginAt::Folder(folder) => take_from_inner(Some(cx), &mut FolderOrigin { cx, folder }, keys, ledger, set, lent, target, clock, lan_peer, lock_home, sf_config, plant),
-        OriginAt::Http(at) => take_from_inner(Some(cx), &mut HttpOrigin::new(cx, at, clock), keys, ledger, set, lent, target, clock, lan_peer, lock_home, sf_config, plant),
+        OriginAt::Folder(folder) => take_from_inner(Some(cx), &mut FolderOrigin { cx, folder }, keys, ledger, set, lent, target, clock, lan_peer, plant),
+        OriginAt::Http(at) => take_from_inner(Some(cx), &mut HttpOrigin::new(cx, at, clock), keys, ledger, set, lent, target, clock, lan_peer, plant),
     }
 }
 
@@ -864,39 +843,35 @@ pub(crate) fn take_with_lan_peer_locked<D: Driver>(
 /// are counted in a ledger of its own, in `lent`'s allocator.
 pub(crate) fn take_from<D: Driver, O: Origin + ?Sized>(origin: &mut O, keys: &[PublicKey], set: ContentId, lent: &Lent<D, StoreAlloc>, toolchain: ToolchainId, clock: &Clock, plant: TakePlant) -> Result<Taken, TakeError> {
     let ledger = Ledger::new(*lent.alloc());
-    take_from_inner(None, origin, keys, &ledger, set, lent, TakeTarget::Toolchain(toolchain), clock, None, None, SingleflightConfig::USUAL, plant)
+    take_from_inner(None, origin, keys, &ledger, set, lent, TakeTarget::Toolchain(toolchain), clock, None, plant)
 }
 
-/// [`take_from`] coordinated across worktrees via [`run_singleflight_dir`] on `lock_home`
+/// [`take_from`] coordinated across worktrees via [`run_singleflight_dir`] on `lock.home`
 /// (`fetch.<set_hex16>.lock`, bounded wait via `clock`, double-checked `ReloadLocal -> CheckLocal`).
 #[expect(clippy::too_many_arguments, reason = "singleflight-coordinated Origin take entry for cross-worktree coordination and tests")]
-pub(crate) fn take_from_with_singleflight<D: Driver, O: Origin + ?Sized>(
+pub(crate) fn take_from_with_singleflight<O: Origin + ?Sized>(
     cx: &Cx,
     origin: &mut O,
     keys: &[PublicKey],
     set: ContentId,
-    lent: &Lent<D, StoreAlloc>,
+    lent: &mut CommandLent,
     toolchain: ToolchainId,
     clock: &Clock,
-    lock_home: &Home,
-    sf_config: SingleflightConfig,
+    lock: FetchLock<'_>,
     plant: TakePlant,
 ) -> Result<Taken, TakeError> {
     let ledger = Ledger::new(*lent.alloc());
-    take_from_inner(
-        Some(cx),
-        origin,
-        keys,
-        &ledger,
+    let target = TakeTarget::Toolchain(toolchain);
+    let (taken, _) = with_singleflight(
+        cx,
+        lock,
+        clock,
         set,
         lent,
-        TakeTarget::Toolchain(toolchain),
-        clock,
-        None,
-        Some(lock_home),
-        sf_config,
-        plant,
-    )
+        |local| check_local_fresh(local, set, target, clock.wall().as_ns()),
+        |local| take_from_inner(Some(cx), origin, keys, &ledger, set, local, target, clock, None, plant),
+    )?;
+    Ok(taken)
 }
 
 /// Fetches and verifies a signed `WorkspaceBase` published set (`ws.<workspace_id>.<triple>.<tools>`)
@@ -922,8 +897,8 @@ pub fn take_workspace_base<D: Driver>(
     let ledger = &named.check.ledger;
     let target = TakeTarget::WorkspaceBase { expected_root, shared };
     match &named.at {
-        OriginAt::Folder(folder) => take_from_inner(Some(cx), &mut FolderOrigin { cx, folder }, keys, ledger, set, lent, target, clock, lan_peer, None, SingleflightConfig::USUAL, plant),
-        OriginAt::Http(at) => take_from_inner(Some(cx), &mut HttpOrigin::new(cx, at, clock), keys, ledger, set, lent, target, clock, lan_peer, None, SingleflightConfig::USUAL, plant),
+        OriginAt::Folder(folder) => take_from_inner(Some(cx), &mut FolderOrigin { cx, folder }, keys, ledger, set, lent, target, clock, lan_peer, plant),
+        OriginAt::Http(at) => take_from_inner(Some(cx), &mut HttpOrigin::new(cx, at, clock), keys, ledger, set, lent, target, clock, lan_peer, plant),
     }
 }
 
@@ -944,7 +919,7 @@ pub fn take_workspace_base_from<D: Driver, O: Origin + ?Sized>(
 ) -> Result<Taken, TakeError> {
     let ledger = Ledger::new(*lent.alloc());
     let target = TakeTarget::WorkspaceBase { expected_root, shared };
-    take_from_inner(cx, origin, keys, &ledger, set, lent, target, clock, lan_peer, None, SingleflightConfig::USUAL, plant)
+    take_from_inner(cx, origin, keys, &ledger, set, lent, target, clock, lan_peer, plant)
 }
 
 /// Fetches and verifies a signed `SuiteReceipt` published set
@@ -978,8 +953,8 @@ pub fn take_test_receipt<D: Driver>(
         expected_suite_cert,
     };
     match &named.at {
-        OriginAt::Folder(folder) => take_from_inner(Some(cx), &mut FolderOrigin { cx, folder }, keys, ledger, set, lent, target, clock, lan_peer, None, SingleflightConfig::USUAL, plant),
-        OriginAt::Http(at) => take_from_inner(Some(cx), &mut HttpOrigin::new(cx, at, clock), keys, ledger, set, lent, target, clock, lan_peer, None, SingleflightConfig::USUAL, plant),
+        OriginAt::Folder(folder) => take_from_inner(Some(cx), &mut FolderOrigin { cx, folder }, keys, ledger, set, lent, target, clock, lan_peer, plant),
+        OriginAt::Http(at) => take_from_inner(Some(cx), &mut HttpOrigin::new(cx, at, clock), keys, ledger, set, lent, target, clock, lan_peer, plant),
     }
 }
 
@@ -1006,7 +981,7 @@ pub fn take_test_receipt_from<D: Driver, O: Origin + ?Sized>(
         head_ptr: crate::test_cache::suite_head_ptr_key(checkout, suite_id),
         expected_suite_cert,
     };
-    take_from_inner(cx, origin, keys, &ledger, set, lent, target, clock, lan_peer, None, SingleflightConfig::USUAL, plant)
+    take_from_inner(cx, origin, keys, &ledger, set, lent, target, clock, lan_peer, plant)
 }
 
 /// Returns `Ok(Some(Taken))` when `lent` already holds `set` rooted and within `FRESH_NS`.
@@ -1050,7 +1025,7 @@ fn map_sf_err(err: SingleflightError<TakeError>) -> TakeError {
     }
 }
 
-#[expect(clippy::too_many_arguments, reason = "the take's internal entry with optional parallel decode, LAN peer, and cross-worktree singleflight")]
+#[expect(clippy::too_many_arguments, reason = "the take's internal entry with optional parallel decode and LAN peer")]
 fn take_from_inner<D: Driver, O: Origin + ?Sized>(
     cx: Option<&Cx>,
     origin: &mut O,
@@ -1061,90 +1036,97 @@ fn take_from_inner<D: Driver, O: Origin + ?Sized>(
     target: TakeTarget<'_>,
     clock: &Clock,
     lan_peer: Option<LanSegzPeer<'_>>,
-    lock_home: Option<&Home>,
-    sf_config: SingleflightConfig,
     plant: TakePlant,
 ) -> Result<Taken, TakeError> {
-    let mut run_take_once = |origin: &mut O| -> Result<Taken, TakeError> {
-        let began = now_ns(clock);
-        let wall = clock.wall().as_ns();
-        let seen = published::seen(lent, &set).map_err(TakeError::Published)?;
-        let rooted = match target {
-            TakeTarget::Toolchain(toolchain) => lent.root_named(RootName::toolchain(toolchain).as_str()).is_some(),
-            TakeTarget::WorkspaceBase { .. } => lent.root_named(WorkspaceBaseRoot::of(&set).as_str()).is_some(),
-            TakeTarget::TestReceipt { root_id, .. } => lent.root_named(RootName::test_suite(&root_id).as_str()).is_some(),
-        };
-        let mut taken = Taken { set, generation: seen.generation, how: How::Current, records: 0, bytes: 0, already: 0, take_ns: 0, verify_ns: 0, head_reads: 0, reads: 0, peer: PeerUse::NotTried };
-        if rooted && seen.generation > 0 && wall >= seen.asked_wall_ns && wall - seen.asked_wall_ns < FRESH_NS {
-            taken.how = How::Fresh { asked_ago_ns: wall - seen.asked_wall_ns };
-            return Ok(taken);
-        }
-        let mut counted = Counted { origin, heads: 0, reads: 0 };
-        let result = take_counted(
-            cx,
-            &mut counted,
-            keys,
-            ledger,
-            set,
-            lent,
-            target,
-            clock,
-            lan_peer,
-            plant,
-            #[cfg(test)]
-            None,
-            (seen.generation, wall, rooted),
-            &mut taken,
-        );
-        taken.head_reads = counted.heads;
-        taken.reads = counted.reads;
-        taken.take_ns = now_ns(clock).saturating_sub(began);
-        result.map(|()| taken)
+    let began = now_ns(clock);
+    let wall = clock.wall().as_ns();
+    let seen = published::seen(lent, &set).map_err(TakeError::Published)?;
+    let rooted = match target {
+        TakeTarget::Toolchain(toolchain) => lent.root_named(RootName::toolchain(toolchain).as_str()).is_some(),
+        TakeTarget::WorkspaceBase { .. } => lent.root_named(WorkspaceBaseRoot::of(&set).as_str()).is_some(),
+        TakeTarget::TestReceipt { root_id, .. } => lent.root_named(RootName::test_suite(&root_id).as_str()).is_some(),
     };
+    let mut taken = Taken { set, generation: seen.generation, how: How::Current, records: 0, bytes: 0, already: 0, take_ns: 0, verify_ns: 0, head_reads: 0, reads: 0, peer: PeerUse::NotTried };
+    if rooted && seen.generation > 0 && wall >= seen.asked_wall_ns && wall - seen.asked_wall_ns < FRESH_NS {
+        taken.how = How::Fresh { asked_ago_ns: wall - seen.asked_wall_ns };
+        return Ok(taken);
+    }
+    let mut counted = Counted { origin, heads: 0, reads: 0 };
+    let result = take_counted(
+        cx,
+        &mut counted,
+        keys,
+        ledger,
+        set,
+        lent,
+        target,
+        clock,
+        lan_peer,
+        plant,
+        #[cfg(test)]
+        None,
+        (seen.generation, wall, rooted),
+        &mut taken,
+    );
+    taken.head_reads = counted.heads;
+    taken.reads = counted.reads;
+    taken.take_ns = now_ns(clock).saturating_sub(began);
+    result.map(|()| taken)
+}
 
-    let (Some(cx), Some(home)) = (cx, lock_home) else {
-        return run_take_once(origin);
-    };
+/// A coordinated take can reopen the store for subsequent writes by this command.
+pub(crate) struct FetchLock<'a> {
+    home: &'a Home,
+    facts: super::plain_place::Facts,
+    pid: u32,
+    config: SingleflightConfig,
+}
 
-    let alloc = *lent.alloc();
-    let mut last_seen_gen = lent.generation();
-    let reloaded: core::cell::RefCell<Option<super::CommandLent>> = core::cell::RefCell::new(None);
+/// The driver calls check, reload and fetch sequentially. Replace the command's snapshot
+/// on reload so a partial hit fetches against it and a full hit leaves it ready for callers.
+fn with_singleflight<T>(
+    cx: &Cx,
+    lock: FetchLock<'_>,
+    clock: &Clock,
+    scope: ContentId,
+    lent: &mut CommandLent,
+    mut check: impl FnMut(&CommandLent) -> Result<Option<T>, TakeError>,
+    mut fetch: impl FnMut(&CommandLent) -> Result<T, TakeError>,
+) -> Result<(T, SingleflightOutcome), TakeError> {
+    let FetchLock { home, facts, pid, config } = lock;
+    let local = core::cell::RefCell::new(lent);
     let store_path = bstd::path::Path::new(super::plain_place::STORE_DIR).map_err(|_| TakeError::SingleflightLockPath)?;
-
-    let (taken, _outcome) = run_singleflight_dir(
+    run_singleflight_dir(
         cx,
         home.dir(),
         clock,
-        set,
-        sf_config,
+        scope,
+        config,
+        || check(&local.borrow()),
         || {
-            let wall = clock.wall().as_ns();
-            if let Some(fresh_lent) = reloaded.borrow().as_ref() {
-                check_local_fresh(fresh_lent, set, target, wall)
-            } else {
-                check_local_fresh(lent, set, target, wall)
-            }
-        },
-        || {
-            let disk_gen = head_gen_or(lent, last_seen_gen);
-            if disk_gen > last_seen_gen {
-                last_seen_gen = disk_gen;
+            let mut current = local.borrow_mut();
+            let disk_gen = current.head_generation_on_disk()
+                .map_err(|why| TakeError::RootStore { what: "singleflight head generation", why })?;
+            if disk_gen > current.generation() {
+                let alloc = *current.alloc();
                 let driver = home.dir().lend(&store_path);
-                let dir = driver.dir().share();
-                let cfg = super::plain_place::config(
-                    dir,
-                    &blaze_cas::plain::Settings::default(),
-                    super::plain_place::Facts { boot: None, nonce: 0 },
-                    alloc,
-                );
-                *reloaded.borrow_mut() = Some(super::plain_place::open(driver, cfg, alloc).map_err(TakeError::Place)?);
+                let settings = blaze_cas::plain::Settings {
+                    max_store_bytes: Some(current.cap_bytes()),
+                    trusted_writer: super::TRUSTED_BUILDER,
+                    ..blaze_cas::plain::Settings::default()
+                };
+                let cfg = super::plain_place::config(driver.dir().share(), &settings, facts, alloc);
+                let fresh = super::plain_place::open_par(driver, cfg, alloc, &super::CxPar::new(cx)).map_err(TakeError::Place)?;
+                home.configure_store(&fresh, &settings);
+                fresh.set_pid(pid);
+                fresh.set_session_pinned(home.session_lease.borrow().is_some());
+                **current = fresh;
             }
             Ok(())
         },
-        || run_take_once(origin),
+        || fetch(&local.borrow()),
     )
-    .map_err(map_sf_err)?;
-    Ok(taken)
+    .map_err(map_sf_err)
 }
 
 /// Summary returned by [`take_packs_from`].
@@ -1169,19 +1151,18 @@ pub(crate) struct PackTaken {
 /// - When `needed_keys` is `Some(keys)`, already-local keys are skipped before planning so sparse
 ///   fetches automatically select coalesced `BLPS` range reads and dense fetches select whole `BZS1`
 ///   wire segments (LAN P2P first when `lan_peer` is `Some`).
-/// - When `lock_home` is `Some`, coordinates across worktrees via [`run_singleflight_dir`].
+/// - When `lock` is `Some`, coordinates across worktrees via [`run_singleflight_dir`].
 #[expect(clippy::too_many_arguments, reason = "segment-packed BZPK v1 fetch driver with explicit origin, limits, LAN peer, and optional singleflight")]
-pub(crate) fn take_packs_from<D: Driver, O: Origin + ?Sized>(
+pub(crate) fn take_packs_from<O: Origin + ?Sized>(
     cx: Option<&Cx>,
     origin: &mut O,
     pack_digests: &[ContentId],
     needed_keys: Option<&[ContentId]>,
     limits: PackFetchLimits,
-    lent: &Lent<D, StoreAlloc>,
+    lent: &mut CommandLent,
     clock: &Clock,
     lan_peer: Option<LanSegzPeer<'_>>,
-    lock_home: Option<&Home>,
-    sf_config: SingleflightConfig,
+    lock: Option<FetchLock<'_>>,
 ) -> Result<PackTaken, TakeError> {
     if pack_digests.is_empty() {
         return Ok(PackTaken {
@@ -1202,19 +1183,22 @@ pub(crate) fn take_packs_from<D: Driver, O: Origin + ?Sized>(
         });
     }
 
-    let mut run_once = |origin: &mut O| -> Result<PackTaken, TakeError> {
+    let mut run_once = |lent: &CommandLent| -> Result<PackTaken, TakeError> {
         let began = now_ns(clock);
         let alloc = *lent.alloc();
         let mut place = PlainPlace::new(lent, false);
-        let mut counted = Counted { origin, heads: 0, reads: 0 };
+        let mut counted = Counted { origin: &mut *origin, heads: 0, reads: 0 };
 
         // Filter out already-local keys before planning so sparse vs dense selection sees exact need.
         let mut missing_keys: blaze_own::Vec<ContentId, StoreAlloc> = blaze_own::Vec::new_in(alloc);
+        let mut already: u32 = 0;
         let effective_need: Option<&[ContentId]> = if let Some(keys) = needed_keys {
             missing_keys.reserve(keys.len());
             for &k in keys {
                 if !place.contains(Key(k)).map_err(TakeError::Place)? {
                     missing_keys.push(k);
+                } else {
+                    already = already.saturating_add(1);
                 }
             }
             if missing_keys.is_empty() {
@@ -1230,7 +1214,7 @@ pub(crate) fn take_packs_from<D: Driver, O: Origin + ?Sized>(
                     stats: PackFetchStats::default(),
                     records: 0,
                     bytes: 0,
-                    already: u32::try_from(keys.len()).unwrap_or(u32::MAX),
+                    already,
                     take_ns: now_ns(clock).saturating_sub(began),
                     singleflight: None,
                 });
@@ -1254,7 +1238,6 @@ pub(crate) fn take_packs_from<D: Driver, O: Origin + ?Sized>(
         let mut pinned_peer: Option<SocketAddr> = None;
         let mut records_written: u32 = 0;
         let mut bytes_written: u64 = 0;
-        let mut already: u32 = 0;
 
         loop {
             actions.clear();
@@ -1524,88 +1507,47 @@ pub(crate) fn take_packs_from<D: Driver, O: Origin + ?Sized>(
         })
     };
 
-    let (Some(cx), Some(home)) = (cx, lock_home) else {
-        return run_once(origin);
+    let Some(lock) = lock else {
+        return run_once(lent);
     };
+    let cx = cx.ok_or(TakeError::SingleflightMissingContext)?;
 
     let mut scope_h = blaze_ids::Hasher::new("blaze-cli pack singleflight scope 1");
     for d in pack_digests {
         scope_h.id(d);
     }
-    let scope = scope_h.finish();
-    let alloc = *lent.alloc();
-    let mut last_seen_gen = lent.generation();
-    let reloaded: core::cell::RefCell<Option<super::CommandLent>> = core::cell::RefCell::new(None);
-    let store_path = bstd::path::Path::new(super::plain_place::STORE_DIR).map_err(|_| TakeError::SingleflightLockPath)?;
-
-    let (mut taken, outcome) = run_singleflight_dir(
+    let (mut taken, outcome) = with_singleflight(
         cx,
-        home.dir(),
+        lock,
         clock,
-        scope,
-        sf_config,
-        || {
+        scope_h.finish(),
+        lent,
+        |local| {
             let Some(keys) = needed_keys else { return Ok(None) };
-            let reloaded_ref = reloaded.borrow();
-            let all_present = if let Some(fresh_lent) = reloaded_ref.as_ref() {
-                let mut ok = true;
-                for &k in keys {
-                    if fresh_lent.get(&CasKey(k)).map_err(|e| TakeError::RootStore { what: "pack local check", why: e })?.is_none() {
-                        ok = false;
-                        break;
-                    }
+            for &key in keys {
+                if local.get(&CasKey(key)).map_err(|why| TakeError::RootStore { what: "pack local check", why })?.is_none() {
+                    return Ok(None);
                 }
-                ok
-            } else {
-                let mut ok = true;
-                for &k in keys {
-                    if lent.get(&CasKey(k)).map_err(|e| TakeError::RootStore { what: "pack local check", why: e })?.is_none() {
-                        ok = false;
-                        break;
-                    }
-                }
-                ok
-            };
-            if all_present {
-                Ok(Some(PackTaken {
-                    plan: PackFetchPlan {
-                        unique_segments: 0,
-                        unique_records: 0,
-                        wire_segments: 0,
-                        range_segments: 0,
-                        coalesced_ranges: 0,
-                        planned_wire_bytes: 0,
-                    },
-                    stats: PackFetchStats::default(),
-                    records: 0,
-                    bytes: 0,
-                    already: u32::try_from(keys.len()).unwrap_or(u32::MAX),
-                    take_ns: 0,
-                    singleflight: None,
-                }))
-            } else {
-                Ok(None)
             }
+            Ok(Some(PackTaken {
+                plan: PackFetchPlan {
+                    unique_segments: 0,
+                    unique_records: 0,
+                    wire_segments: 0,
+                    range_segments: 0,
+                    coalesced_ranges: 0,
+                    planned_wire_bytes: 0,
+                },
+                stats: PackFetchStats::default(),
+                records: 0,
+                bytes: 0,
+                already: u32::try_from(keys.len()).unwrap_or(u32::MAX),
+                take_ns: 0,
+                singleflight: None,
+            }))
         },
-        || {
-            let disk_gen = head_gen_or(lent, last_seen_gen);
-            if disk_gen > last_seen_gen {
-                last_seen_gen = disk_gen;
-                let driver = home.dir().lend(&store_path);
-                let dir = driver.dir().share();
-                let cfg = super::plain_place::config(
-                    dir,
-                    &blaze_cas::plain::Settings::default(),
-                    super::plain_place::Facts { boot: None, nonce: 0 },
-                    alloc,
-                );
-                *reloaded.borrow_mut() = Some(super::plain_place::open(driver, cfg, alloc).map_err(TakeError::Place)?);
-            }
-            Ok(())
-        },
-        || run_once(origin),
-    )
-    .map_err(map_sf_err)?;
+        run_once,
+    )?;
     taken.singleflight = Some(outcome);
     Ok(taken)
 }
@@ -3722,7 +3664,7 @@ mod pipeline_tests {
         cx: Option<&bstd::cx::Cx>,
         origin: &mut dyn blaze_remote::read::Origin,
         digests: &[blaze_ids::ContentId],
-        lent: &blaze_cas::plain::Lent<bstd::io::LentDriver, super::StoreAlloc>,
+        lent: &mut super::CommandLent,
         clock: &bstd::clock::Clock,
         label: &str,
     ) -> super::PackTaken {
@@ -3736,7 +3678,6 @@ mod pipeline_tests {
             clock,
             None,
             None,
-            super::super::singleflight::SingleflightConfig::USUAL,
         ) {
             Ok(v) => v,
             Err(e) => panic!("{label}: {e:?}"),
@@ -3787,7 +3728,6 @@ mod pipeline_tests {
 
         use super::super::published::{self, folder::{self, Order}};
         use super::super::published_e2e_tests::{N, SEED, TOOLCHAIN, developer_home, path, plant, planted, set_name};
-        use super::super::singleflight::SingleflightConfig;
         use super::tests::SMALL_SEGMENTS;
         use super::{PACK_INDEX_IN_FLIGHT, TakeError, take_packs_from};
 
@@ -3860,16 +3800,16 @@ mod pipeline_tests {
 
         // 1. Sequential baseline (1 pack at a time, cx = None) vs parallel batched fetch across 20 packs.
         {
-            let (_h_seq, lent_seq) = developer_home(&io, &cx, "/dev-seq", 401);
+            let (_h_seq, mut lent_seq) = developer_home(&io, &cx, "/dev-seq", 401);
             let seq = take_packs_expect_ok(
                 None,
                 &mut FolderOrigin { cx: &cx, folder: &dir },
                 &[pack0],
-                &lent_seq,
+                &mut lent_seq,
                 &clock,
                 "sequential baseline pack fetch",
             );
-            let (_h_par, lent_par) = developer_home(&io, &cx, "/dev-par", 402);
+            let (_h_par, mut lent_par) = developer_home(&io, &cx, "/dev-par", 402);
             let mut recorder = BatchRecordingOrigin {
                 inner: FolderOrigin { cx: &cx, folder: &dir },
                 pack_batch_sizes: blaze_own::Vec::new_in(heap.alloc()),
@@ -3878,7 +3818,7 @@ mod pipeline_tests {
                 Some(&cx),
                 &mut recorder,
                 &pack_digests,
-                &lent_par,
+                &mut lent_par,
                 &clock,
                 "parallel batched pack fetch",
             );
@@ -3903,18 +3843,17 @@ mod pipeline_tests {
             let tamper_name = tamper_obj.name();
             dir.publish_synced(&cx, &path(tamper_name.as_str()), Content::bytes(&bad_bytes))
                 .expect("write tampered pack");
-            let (_h_bad, lent_bad) = developer_home(&io, &cx, "/dev-bad", 403);
+            let (_h_bad, mut lent_bad) = developer_home(&io, &cx, "/dev-bad", 403);
             let tampered = take_packs_from(
                 Some(&cx),
                 &mut FolderOrigin { cx: &cx, folder: &dir },
                 &pack_digests,
                 None,
                 PackFetchLimits::DEFAULT,
-                &lent_bad,
+                &mut lent_bad,
                 &clock,
                 None,
                 None,
-                SingleflightConfig::USUAL,
             );
             match tampered {
                 Err(TakeError::Read(Unfetched::Refused(Refused::Digest { object }))) if object == *tamper_obj => {}
@@ -3932,18 +3871,17 @@ mod pipeline_tests {
             let missing_id = ContentId::of("missing pack index", b"absent");
             let mut with_missing = pack_digests.clone();
             with_missing[5] = missing_id;
-            let (_h_miss, lent_miss) = developer_home(&io, &cx, "/dev-miss", 404);
+            let (_h_miss, mut lent_miss) = developer_home(&io, &cx, "/dev-miss", 404);
             let missing = take_packs_from(
                 Some(&cx),
                 &mut FolderOrigin { cx: &cx, folder: &dir },
                 &with_missing,
                 None,
                 PackFetchLimits::DEFAULT,
-                &lent_miss,
+                &mut lent_miss,
                 &clock,
                 None,
                 None,
-                SingleflightConfig::USUAL,
             );
             match missing {
                 Err(TakeError::Read(Unfetched::Origin { object, error: OriginError::Missing }))

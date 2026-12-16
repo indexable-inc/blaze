@@ -9,7 +9,7 @@
 //!   `2021`/`2024`), hidden `# ` lines, `##` unescaping, `#![...]` hoisting, and automatic
 //!   `fn main()` wrapping.
 //! - Executes `compile_fail` and `no_run` doctests through Blaze's own check pipeline
-//!   (`check_command::run`) and `run` / `should_panic` doctests through Blaze's own test runner
+//!   (`engine_check`) and `run` / `should_panic` doctests through Blaze's own test runner
 //!   (`engine_start::command(..., Command::Test)` with `--lib` so there is no recursion).
 //! - A `compile_fail` doctest that unexpectedly compiles FAILS loudly; any infrastructure refusal
 //!   is reported as `NOT RUN` (failing the run) and never silently reported green (Rule 3).
@@ -83,8 +83,8 @@ pub(crate) enum DoctestKind<'a> {
     Run,
     /// Check / compile only; must compile with 0 errors (not executed).
     NoRun,
-    /// Check / compile only; must FAIL to compile (unexpected clean compile = FAILURE!).
-    CompileFail { expected_code: Option<Covariant<'a, String>> },
+    /// Compilation must fail and emit every error code listed on the fence.
+    CompileFail { expected_codes: Covariant<'a, Vec<Covariant<'a, String>>> },
     /// Compile and execute; must panic.
     ShouldPanic,
 }
@@ -712,7 +712,7 @@ fn parse_fence_info<'a>(info: &str, alloc: Alloc<'a>) -> FenceAttrs<'a> {
     let mut no_run = false;
     let mut compile_fail = false;
     let mut should_panic = false;
-    let mut expected_code: Option<Covariant<'a, String>> = None;
+    let mut expected_codes = Covariant::new(Vec::new(), alloc);
     let mut edition: Option<DoctestEdition> = None;
 
     for token in trimmed.split(|c: char| c == ',' || c == ';' || c.is_ascii_whitespace()) {
@@ -734,7 +734,9 @@ fn parse_fence_info<'a>(info: &str, alloc: Alloc<'a>) -> FenceAttrs<'a> {
             "edition2021" => edition = Some(DoctestEdition::E2021),
             "edition2024" => edition = Some(DoctestEdition::E2024),
             other if is_error_code_token(other) => {
-                expected_code = Some(Covariant::new(with alloc = alloc { String::from_str(other) }, alloc));
+                with alloc = alloc {
+                    expected_codes.push(Covariant::new(String::from_str(other), alloc));
+                }
             }
             // Any unrecognized language/tag (e.g. `text`, `sh`, `bash`, `toml`, `json`, `c`,
             // `mermaid`, `console`, `plain`, `html`) marks this block as non-Rust.
@@ -745,7 +747,7 @@ fn parse_fence_info<'a>(info: &str, alloc: Alloc<'a>) -> FenceAttrs<'a> {
     }
 
     let kind = if compile_fail {
-        DoctestKind::CompileFail { expected_code }
+        DoctestKind::CompileFail { expected_codes }
     } else if no_run {
         DoctestKind::NoRun
     } else if should_panic {
@@ -756,7 +758,7 @@ fn parse_fence_info<'a>(info: &str, alloc: Alloc<'a>) -> FenceAttrs<'a> {
     FenceAttrs { is_rust, kind, ignore, edition }
 }
 
-fn is_error_code_token(token: &str) -> bool {
+pub(crate) fn is_error_code_token(token: &str) -> bool {
     let bytes = token.as_bytes();
     bytes.len() == 5 && bytes[0] == b'E' && bytes[1..].iter().all(u8::is_ascii_digit)
 }
@@ -1544,6 +1546,25 @@ enum CaseVerdict {
     NotRun(std::string::String),
 }
 
+fn compile_fail_verdict(status: Status, expected: &[Covariant<'_, String>], emitted: &[std::string::String], captured: &str) -> CaseVerdict {
+    if status == Status::OK {
+        return if expected.is_empty() {
+            CaseVerdict::Failed("compile_fail doctest compiled unexpectedly".to_owned())
+        } else {
+            CaseVerdict::Failed(format!("compile_fail doctest compiled unexpectedly, expected error codes {expected:?}, emitted {emitted:?}"))
+        };
+    }
+    if status != Status::FAILED {
+        let snippet: std::string::String = captured.chars().take(600).collect();
+        return CaseVerdict::NotRun(format!("compile_fail doctest check ended with unexpected status {status:?}: {snippet}"));
+    }
+    if expected.iter().all(|code| emitted.iter().any(|actual| actual.as_str() == code.as_str())) {
+        CaseVerdict::Passed { reused: false }
+    } else {
+        CaseVerdict::Failed(format!("compile_fail doctest expected error codes {expected:?}, emitted {emitted:?}"))
+    }
+}
+
 const STAGED_PREFIX: &str = ".blaze/doctest-";
 
 pub(crate) fn is_staged_manifest(path: Option<&str>) -> bool {
@@ -1579,8 +1600,11 @@ fn staged_case_id(
     match &dt.kind {
         DoctestKind::Run => hash.part(&[0]),
         DoctestKind::NoRun => hash.part(&[1]),
-        DoctestKind::CompileFail { expected_code } => {
-            hash.part(&[2]).part(expected_code.as_ref().map_or("", |code| code.as_str()).as_bytes())
+        DoctestKind::CompileFail { expected_codes } => {
+            for code in expected_codes.iter() {
+                hash.part(code.as_bytes());
+            }
+            hash.part(&[2])
         }
         DoctestKind::ShouldPanic => hash.part(&[3]),
     };
@@ -1945,26 +1969,25 @@ fn execute_single_doctest(
         let refs: std::vec::Vec<&str> = argv.iter().map(std::string::String::as_str).collect();
         let arg_list = ArgList::from_slices_in(refs.as_slice(), heap.shared());
         let synthetic = Args::from_list(arg_list);
-        let outcome = crate::engine_check::run_with_toolchain(
+        let mut emitted = std::vec::Vec::new();
+        let compile_fail = matches!(&dt.kind, DoctestKind::CompileFail { .. });
+        let outcome = crate::engine_check::run_with_toolchain_and_codes(
             cx, &synthetic, fs, env, net, host, clock, rng, &cap_out, &cap_err, phases, heap, toolchain,
+            compile_fail.then_some(&mut emitted),
         );
         let captured = join_captured(&out_buf, &err_buf);
         match (&dt.kind, outcome) {
-            (DoctestKind::CompileFail { .. }, Ok(Status::FAILED)) => CaseVerdict::Passed { reused: false },
-            (DoctestKind::CompileFail { .. }, Ok(Status::OK)) => {
-                CaseVerdict::Failed("compile_fail doctest compiled unexpectedly".to_owned())
-            }
-            (DoctestKind::CompileFail { .. }, Ok(status)) => {
-                let snippet: std::string::String = captured.chars().take(600).collect();
-                CaseVerdict::NotRun(format!("compile_fail doctest check ended with unexpected status {status:?}: {snippet}"))
+            (DoctestKind::CompileFail { expected_codes }, Ok(status)) => {
+                compile_fail_verdict(status, expected_codes.as_slice(), &emitted, &captured)
             }
             (DoctestKind::NoRun, Ok(Status::OK)) => CaseVerdict::Passed { reused: false },
             (DoctestKind::NoRun, Ok(_)) => CaseVerdict::Failed(first_diagnostic_summary(&captured, "no_run doctest failed to compile")),
             (DoctestKind::Run | DoctestKind::ShouldPanic, Ok(_)) => {
                 CaseVerdict::NotRun("internal error: runnable doctest entered check-only path".to_owned())
             }
-            (_, Err(error)) => {
-                let msg = format!("blaze check error: {error}");
+            (DoctestKind::CompileFail { .. } | DoctestKind::NoRun | DoctestKind::Run | DoctestKind::ShouldPanic, Err(error)) => {
+                let snippet: std::string::String = captured.chars().take(600).collect();
+                let msg = format!("blaze check error: {error}\n{snippet}");
                 bstd::error::ignored(error, DoctestIgnore::ReportedInNotRun);
                 CaseVerdict::NotRun(msg)
             }
@@ -2189,7 +2212,7 @@ pub const R: &str = r#"/// ```\n/// let inside_raw = 1;\n/// ```"#;
         assert_eq!(dts[0].code.0.as_str(), "let top = 1 + 1;\nassert_eq!(top, 2);");
 
         assert_eq!(dts[1].line, 8);
-        assert_eq!(dts[1].kind, DoctestKind::CompileFail { expected_code: None });
+        assert!(matches!(&dts[1].kind, DoctestKind::CompileFail { expected_codes } if expected_codes.is_empty()));
         assert!(!dts[1].ignore);
         assert!(dts[1].code.0.as_str().contains("let x: u32 = 1;"));
 
@@ -2242,10 +2265,31 @@ pub fn attrs() {}
 
         assert!(!dts[2].ignore);
         assert_eq!(dts[2].edition, DoctestEdition::E2024);
-        match &dts[2].kind {
-            DoctestKind::CompileFail { expected_code: Some(code) } => assert_eq!(code.as_str(), "E0308"),
-            other => panic!("expected CompileFail(E0308), got {other:?}"),
-        }
+        assert!(matches!(&dts[2].kind, DoctestKind::CompileFail { expected_codes }
+            if expected_codes.len() == 1 && expected_codes[0].as_str() == "E0308"));
+    }
+
+    #[test]
+    fn compile_fail_requires_every_listed_error_code() {
+        let verdict = |info: &str, emitted: &[&str]| {
+            let attrs = parse_fence_info(info, heap());
+            assert!(attrs.is_rust);
+            let DoctestKind::CompileFail { expected_codes } = attrs.kind else {
+                panic!("expected compile_fail for {info}");
+            };
+            let codes: std::vec::Vec<_> = emitted.iter().map(|code| (*code).to_owned()).collect();
+            compile_fail_verdict(Status::FAILED, expected_codes.as_slice(), &codes, "source text containing E0308")
+        };
+        assert!(matches!(verdict("compile_fail", &[]), CaseVerdict::Passed { .. }));
+        assert!(matches!(verdict("compile_fail,E0308", &["E0308"]), CaseVerdict::Passed { .. }));
+        assert!(matches!(verdict("compile_fail,E0308", &["E0425"]), CaseVerdict::Failed(reason)
+            if reason.contains("E0308") && reason.contains("emitted") && reason.contains("E0425")));
+        assert!(matches!(verdict("compile_fail,E0308", &[]), CaseVerdict::Failed(reason)
+            if reason.contains("E0308") && reason.contains("emitted []")));
+        let multiple = "rust,compile_fail,E0308, E0425";
+        assert!(matches!(verdict(multiple, &["E0425"]), CaseVerdict::Failed(_)));
+        assert!(matches!(verdict(multiple, &["E0308"]), CaseVerdict::Failed(_)));
+        assert!(matches!(verdict(multiple, &["E0425", "E0277", "E0308"]), CaseVerdict::Passed { .. }));
     }
 
     #[test]
