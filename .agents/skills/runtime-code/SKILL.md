@@ -128,31 +128,24 @@ Merged into rule 18, `bounded-progress` (`runtime-code` skill).
 
 ## bounded-progress (rule 18)
 
-Bounded by construction: every resource and every wait has a bound written in the code, not hoped
-for. A bound on each loop is not a bound on the work: bounded loops nested in each other multiply.
-So anything on the answer path that searches (a solver, a prover, a fixpoint) charges one budget
-that is a function of its input's size, counted in steps and never in time (the result is then the
-same on every machine and run, `deterministic-output`), and ends in a typed outcome when the budget
-runs out; a test holds the work used to that bound and to near-linear growth (work at twice the size
-within a stated factor). Memory is workers times a small frame (`one-memory-measure`); a wait has a
-deadline and a name (below); a retry, where a protocol allows one at all (`no-fallback`), has a
-count; a table, queue or cache has a cap, with what happens at the cap stated; an agent's command
-has a timeout (`every-command-has-a-timeout`). How: when you add a loop, a collection that grows
-with input, or a wait, write its bound in the same line and a test that reaching it gives the typed
-outcome. Every loop that waits for progress (a solver, a fixpoint, a readiness probe, a retry, a
-build's rounds) has a bound (fuel, depth or a deadline from the injected clock) and ends in a typed
-outcome: done, or a failure naming what it was doing, the goal or key, and how far it got. Never an
-open loop whose only exit is success, and never a spin with no cap. What no bound in the code
-catches, the watchdog does (a sans-IO core; the daemon's went with the profile crate on 2026-11-27,
-end-state.md D178, so a new one is owed): a task that has not moved for the bound of what it waits
-on, a cycle of waits, and a task started again and again for the same work with no input changed
-(`again`). Each is a hang, and a hang is a bug: the watchdog fails the build with a typed error that
-names the task, what it waits on or repeats, how long and how often, writes it to the command's
-profile and prints its path, so the person sees one line and a file to read, never a build that just
-runs on. A new kind of wait or a new loop over rounds feeds the watchdog in the same change, with a
-test that a planted hang of that kind is reported. A hang found by hand (a person or an agent saw it
-hang) is two bugs: the hang, and the watchdog not catching it; fix both. How an agent's own commands
-are bounded is `every-command-has-a-timeout`. Every blocking wait names what it waits for: it opens
+Bound every loop, collection and wait at its definition. Test the typed outcome at the bound.
+Nested loops multiply work. Charge all branches of a walk, proof search or fixpoint to one
+input-sized step budget, independent of wall time (`deterministic-output`). Test total work
+against that budget and a stated near-linear growth factor when input doubles.
+**Fail closed.** If depth or steps run out before a conclusion, propagate a typed `Limit`
+error naming the operation, goal or key and progress. Never return or memoize a negative proof
+(`false`) or success (`Ok(())`) from an incomplete traversal. Only completed proofs enter the cache.
+
+Bound memory by workers times a small frame (`one-memory-measure`). State what happens at each
+table, queue or cache cap. Cap protocol retries (`no-fallback`). Bound probes, spins and build
+rounds by fuel, depth or an injected deadline. Report completion or a typed failure with goal
+and progress. Bound agent commands per `every-command-has-a-timeout`.
+
+Require a sans-IO watchdog for stalls beyond a wait's bound, wait cycles and repeated work on
+unchanged inputs (`again`). Fail the build with a typed error naming the task, wait or repeated
+work, elapsed time and count. Record it in the command profile and print its path. Wire every
+new wait or round loop into the watchdog and test that it catches a planted hang. For a hang
+found by hand, fix both the hang and the missed detection. Every blocking wait opens
 a span naming the awaited key, lock, channel, IO or child, and its owner when known; a wait with no
 name, and worker time covered by no span, are bugs the profile test fails on. A thread blocks in the
 kernel only through `blaze_core::wait`, which takes an absolute `Deadline` on the injected clock (a
@@ -217,42 +210,39 @@ See [docs/plan/design/deadline-waits.md#macos-private-apis-rule-macos-private-ap
 
 ## type-then-lint-then-rule (rule 73)
 
-When you see suboptimal, WET, drifted, slow, or error-prone code (yours, a lane's, or existing in
-the tree), diagnose **why** it was written that way and make the old/slow way impossible along this
-strict ladder, deleting old paths in one whole-port (`whole-ports`), then sweep the whole class and
-land it agentically (PR + smoke + admin-merge). (1) **Language/`#[comptime]` or `bstd` primitive ->
-closed/proof type** so the wrong, slow, copying, or duplicated code cannot even be written: `using`
-explicit capabilities, `machine` protocol/state-machine types, `#[blaze::linear]` obligations,
-`#[repr(wire)]` zero-copy wire layouts, `#[repr(soa)]` cache-line-packed layouts, unified `using
-alloc` `bstd` containers (`Soa`, `Buckets`, `Lists`, `BitCol`), `#[comptime]` reflection
-(`bstd::reflect::Enum`), an allocator parameter with no default, a position type that is
-item-relative, a lock that cannot be made without a name, a key type built only from all its inputs,
-one home for a closed vocabulary, a tool whose only mode is the right one. Embrace the newtype: when
-a number, a string or a `bool` means something (an id, an index into one table, a byte offset, a
-line, a length, a count, a tick, a size in bytes, a percentage, a name of one kind), wrap it, even
-for one use, and when in doubt, wrap; it costs nothing at run time. A key, a digest or an id is its
-own type per kind (a digest per record kind, a dense id per table), never raw bytes, a `u64` or a
-`usize`; a length, an offset or a count has checked arithmetic; item-relative and absolute positions
-are two types (`item-relative-positions`); a state is an enum or a typestate, not a flag beside the
-data; a unit (bytes, pages, nanoseconds) is in the type. A value that must be handed over or
-consumed (a lease, a reservation, a write to commit or abort) is linear (`#[blaze::linear]`):
-dropping it is an error. What was checked is a proof type only its checker can make (`verify-once`).
-At function and capability boundaries, a bare `bool` flag is a two-variant enum or a
-`#[blaze::args]` options struct (`options-struct`), adjacent parameters of one primitive type are
-avoided (`blaze::bool_param`, `blaze::swappable_parameters`, `blaze::primitive_meaning`), a result
-is a named struct, never an anonymous tuple like `(Option<T>, bool)` or `Option<(A, B, C)>`
-(`blaze::anon_tuple_return`), and capabilities narrow monotonically (`Dir<ReadOnly, Flat>`, `Leaf`,
-`Budget`). Where the language cannot state the type, extend the language (`own-the-language`). (2)
-Where no type can hold it, make it loud: the wrong thing fails at once, naming itself. (3)
-**Deny-by-default compiler lint or ambient ratchet** — a `blaze-lint` with a MachineApplicable fix,
-a `.clippy.toml` ban with a `replacement` (`edit-rust-by-syntax`), an `ambient` ratchet
-(`scripts/src/bin/ambient.rs`), a gate check, or a simulation invariant — deny by default and sweep
-the whole tree in the same change. (4) **Instruction/skill/rule last:** only last, a line in
-`AGENTS.md`, a skill, or a how-to, because prose relies on its reader and is the
-weakest guard. Design every API so the obvious call is the correct one: the safe form is the short
-one, and the risky form is longer and named for its risk. Before adding a lint, list the lints that
-already cover the same mistake (`.clippy.toml`'s bans, clippy's own lints) and extend the one that
-covers it, or say in the change why none does.
+Diagnose why a defect, duplication or slow path was possible. Apply this ladder in order,
+sweep all siblings in one change (`whole-ports`) and land via PR, smoke and admin-merge.
+
+1. **Encode the invariant.** Extend the language or `bstd` as needed (`own-the-language`).
+   Use `using` capabilities, mandatory allocators, `#[comptime]` reflection, `#[repr(wire)]`,
+   `#[repr(soa)]` and unified `using alloc` containers. Require named locks and complete keys.
+   Keep each vocabulary closed and make the safe call shortest. Name riskier calls explicitly.
+   - Compute each semantic fact, plan or invariant once. Only its checker constructs the
+     private-field proof type (`verify-once`). Require that proof at every sink and delete
+     independent reconstructions. Fresh and cached bundles share one verified representation,
+     direct and optimized lowering share one plan, native and simulated IO share one progress
+     decision, and both index directions consume the same update.
+   - The pager or lifecycle owner enforces irreversible transitions with a typed `machine`.
+     Consume the prior state at the irreversible step, before fallible follow-up work. A
+     cleanup error after commit must retain `Committed` and cannot enable rollback or a second
+     commit. Never track state with a loose boolean. Make obligations such as leases, reservations
+     and pending writes `#[blaze::linear]` so dropping one is an error.
+   - Never use `_ =>` on finite enums. Name every variant so additions break every match site.
+     Generalize `wildcard-in-ir-match` to the global `blaze-lint` rule `wildcard-enum-match`.
+   - Wrap meaningful primitives even for one use. Distinguish key, digest and ID kinds, units,
+     names and absolute vs item-relative positions. Check arithmetic on lengths, offsets and
+     counts. Use two-variant enums or `#[blaze::args]` for flags, avoid adjacent same-primitive
+     parameters and return named structs instead of tuples (`blaze::bool_param`,
+     `blaze::swappable_parameters`, `blaze::primitive_meaning`, `blaze::anon_tuple_return`).
+     Capabilities narrow monotonically (`Dir<ReadOnly, Flat>`, `Leaf`, `Budget`).
+2. **Fail immediately** where types cannot enforce a constraint. Name the violation.
+3. **Check the whole tree.** For every root cause, look for a deny-by-default `blaze-lint`
+   rule with a MachineApplicable fix, a `blaze-sim` invariant oracle that catches a planted bug,
+   or a `dups jank` check for the structural motif. Add or strengthen the applicable check and
+   sweep the repo. Consider gate checks, `ambient` ratchets (`scripts/src/bin/ambient.rs`) and
+   `.clippy.toml` bans with a `replacement` (`edit-rust-by-syntax`). Before adding a lint, list
+   overlapping lints including Clippy's and extend one or explain why none fits.
+4. **Use prose last.** Reserve instructions for what the types and checks cannot enforce.
 
 ## nothing-ambient (rule 75)
 
@@ -374,17 +364,10 @@ than repeating `impl From<T> for E` blocks by hand.
 
 ## refactor-friction-by-construction (rule 96)
 
-After every research pass or code change, pause and ask two questions: (1) What took extra reading
-or cross-file archaeology to understand (oversized god-files, sprawling multi-argument functions,
-duplicated setup, unclear ownership or lifecycle boundaries)? (2) Which invariants were fragile or
-enforced only by convention/call order (a value that looks usable before a setup step ran, a
-snapshot that goes stale across a mutation, a second call that silently overwrites an earlier
-write)? Do not leave a mental note or a doc comment hoping the next reader catches it: fix the
-friction by construction — split oversized files into cohesive phase submodules, collapse repeated
-parameter bags into one context/session struct, and replace implicit call-order invariants with
-proof/typestate types (`type-then-lint-then-rule`, `verify-once`, `rename-surprising-methods`) — so
-every future reader understands the module in a fraction of the time and cannot express the wrong
-order.
+After each research pass or edit, fix what required cross-file tracing or depended on call order.
+Split oversized modules by phase, consolidate repeated setup and arguments into one session,
+and make ownership explicit. Use proofs or typestate to prevent premature use, stale snapshots
+and repeated writes (`type-then-lint-then-rule`, `verify-once`, `rename-surprising-methods`).
 
 ## direct-style-actors (rule 98)
 
