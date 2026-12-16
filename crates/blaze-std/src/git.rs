@@ -453,21 +453,42 @@ impl Repo {
                 .windows(2)
                 .all(|w| w[0].as_str().as_bytes() < w[1].as_str().as_bytes());
             if strictly_sorted && parsed_paths.len() >= 16 {
-                let facts = dir.facts_of(cx, &parsed_paths, scratch).map_err(|e| match e {
-                    crate::fs::FactsError::Fs(fs) => RepoError::Fs(fs),
-                    _ => RepoError::OutOfMemory,
-                })?;
-                for (k, &slot) in slot_indices.iter().enumerate() {
-                    if let Some(look) = facts.get(k) {
-                        out[slot] = StatEntry { stat: look_to_file_stat(look, facts.mode(k)) };
+                let mut offset: usize = 0;
+                while offset < parsed_paths.len() {
+                    let end: usize = offset.saturating_add(blaze_core::STAMP_MOST).min(parsed_paths.len());
+                    let path_chunk: &[Path] = &parsed_paths[offset..end];
+                    let slot_chunk: &[usize] = &slot_indices[offset..end];
+                    let facts: crate::fs::Facts<'_> =
+                        dir.facts_of(cx, path_chunk, scratch).map_err(|e| match e {
+                        crate::fs::FactsError::Fs(fs) => RepoError::Fs(fs),
+                        crate::fs::FactsError::OutOfMemory(_) => RepoError::OutOfMemory,
+                        crate::fs::FactsError::Unsorted { .. } => {
+                            unreachable!("bstd::git checked strict sortedness before calling Dir::facts_of")
+                        }
+                        crate::fs::FactsError::TooMany { .. } => {
+                            unreachable!("bstd::git chunked paths to blaze_core::STAMP_MOST before calling Dir::facts_of")
+                        }
+                    })?;
+                    for (k, &slot) in slot_chunk.iter().enumerate() {
+                        if let Some(look) = facts.get(k) {
+                            out[slot] = StatEntry { stat: look_to_file_stat(look, facts.mode(k)) };
+                        }
                     }
+                    offset = end;
                 }
             } else {
-                let looks = dir.looks(cx, parsed_paths.iter())?;
-                for (k, &slot) in slot_indices.iter().enumerate() {
-                    if let Some(look) = looks.get(k) {
-                        out[slot] = StatEntry { stat: look_to_file_stat(look, looks.mode(k)) };
+                let mut offset: usize = 0;
+                while offset < parsed_paths.len() {
+                    let end: usize = offset.saturating_add(blaze_core::STAMP_MOST).min(parsed_paths.len());
+                    let path_chunk: &[Path] = &parsed_paths[offset..end];
+                    let slot_chunk: &[usize] = &slot_indices[offset..end];
+                    let looks: crate::fs::Looks = dir.looks(cx, path_chunk.iter())?;
+                    for (k, &slot) in slot_chunk.iter().enumerate() {
+                        if let Some(look) = looks.get(k) {
+                            out[slot] = StatEntry { stat: look_to_file_stat(look, looks.mode(k)) };
+                        }
                     }
+                    offset = end;
                 }
             }
         }
