@@ -583,6 +583,7 @@ impl fmt::Display for OwnError {
             OwnError::Missing(missing) => write!(f, "{rule}: {missing}"),
             OwnError::NoLauncherFolder { exe } => write!(f, "{rule}: this binary's path `{exe}` has no folder, and `{LAUNCHER}` is looked for beside it"),
             OwnError::NotStarted { launcher, exe, there, error } => match there {
+                Beside::Absent if exe.is_empty() => write!(f, "{rule}: missing explicit launcher `{launcher}`: {error}"),
                 Beside::Absent => write!(f, "{rule}: no `{LAUNCHER}` beside `{exe}` (looked for at `{launcher}`): {error}. Reinstall Blaze to restore the launcher."),
                 Beside::Present => write!(f, "{rule}: `{launcher}` failed to start: {error}"),
                 Beside::NotLooked(why) => write!(f, "{rule}: `{launcher}` failed to start: {error}. Could not check the file: {why}"),
@@ -2226,7 +2227,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     let entry = bstd::mem::format_in!(frame, "{line}");
     // 3. Resolve the binary and start it from the same decision. A grant wire only
     // takes effect at process startup, including a remote checkout's empty grant set.
-    let route = launch_route(line.form, cx.is_simulated(), grants_wire);
+    let route = launch_route(line.form, cx.is_simulated(), grants_wire, overrides.launcher.is_some());
     let exe = if route != LaunchRoute::InProcess && overrides.launcher.is_none() {
         Some(host.exe().map_err(OwnError::Missing)?)
     } else {
@@ -3691,8 +3692,8 @@ impl<F: Front, D: Driver> Front for TierUpFront<'_, '_, F, D> {
         self.inner.top_compile_alloc()
     }
 
-    fn maker_timings(&self, maker: &Self::Maker) -> (u64, u64) {
-        self.inner.maker_timings(maker)
+    fn maker_stats(&self, maker: &Self::Maker) -> (u64, u64, u64) {
+        self.inner.maker_stats(maker)
     }
 
     fn take_last_make(&self, maker: &mut Self::Maker) -> Option<blaze_ladder::run::make_one::MakeSizes> {
@@ -4296,6 +4297,7 @@ struct CompileMade {
     entry: Vec<u8, SharedAlloc<'static>>,
     lir: Option<Vec<u8, SharedAlloc<'static>>>,
     poly_artifact: Option<blaze_ladder::code_records::PolyCanonicalArtifact>,
+    quotient_hits: u64,
     make_ns: u64,
     sizes: Option<blaze_ladder::run::make_one::MakeSizes>,
 }
@@ -4680,6 +4682,7 @@ where
                 entry,
                 lir: outcome.lir_bytes,
                 poly_artifact: outcome.poly_artifact,
+                quotient_hits: outcome.quotient_hits,
                 make_ns: outcome.make_ns,
                 sizes: outcome.sizes,
             })),
@@ -5002,10 +5005,10 @@ enum LaunchRoute {
     WithGrants,
 }
 
-fn launch_route(form: EntryForm, simulated: bool, grants_wire: Option<&str>) -> LaunchRoute {
+fn launch_route(form: EntryForm, simulated: bool, grants_wire: Option<&str>, explicit_launcher: bool) -> LaunchRoute {
     if grants_wire.is_some() {
         LaunchRoute::WithGrants
-    } else if form == EntryForm::Comptime || simulated || !IN_PROCESS_JIT_SUPPORTED {
+    } else if explicit_launcher || form == EntryForm::Comptime || simulated || !IN_PROCESS_JIT_SUPPORTED {
         LaunchRoute::External
     } else {
         LaunchRoute::InProcess
@@ -6767,7 +6770,7 @@ where
             let mut fatal_demand: Option<ParentError> = None;
             let ok = match done.result {
                 Ok(CompileResult::Made(made)) => {
-                    lazy.note_worker_make(made.make_ns, made.sizes.as_ref());
+                    lazy.note_worker_make(made.make_ns, made.quotient_hits, made.sizes.as_ref());
                     let finished = lazy
                         .finish_pooled_symbol(
                             done.symbol,
@@ -7529,19 +7532,21 @@ mod tests {
     fn process_grants_always_reach_a_fresh_runtime_with_inherited_streams() {
         for form in [EntryForm::Unit, EntryForm::CMain, EntryForm::Hosted] {
             for wire in ["1:", "1:fs-read=.", "1:all"] {
-                assert_eq!(launch_route(form, false, Some(wire)), LaunchRoute::WithGrants);
+                assert_eq!(launch_route(form, false, Some(wire), true), LaunchRoute::WithGrants);
+                assert_eq!(launch_route(form, false, Some(wire), false), LaunchRoute::WithGrants);
             }
-            assert_eq!(launch_route(form, true, None), LaunchRoute::External);
-            assert_eq!(launch_route(form, false, None) == LaunchRoute::InProcess, IN_PROCESS_JIT_SUPPORTED);
+            assert_eq!(launch_route(form, false, None, true), LaunchRoute::External);
+            assert_eq!(launch_route(form, true, None, false), LaunchRoute::External);
+            assert_eq!(launch_route(form, false, None, false) == LaunchRoute::InProcess, IN_PROCESS_JIT_SUPPORTED);
         }
-        assert_eq!(launch_route(EntryForm::Comptime, false, None), LaunchRoute::External);
+        assert_eq!(launch_route(EntryForm::Comptime, false, None, false), LaunchRoute::External);
     }
 
     #[cfg(target_os = "macos")]
     #[test]
     fn darwin_guest_exit_callbacks_run_in_the_launcher() {
         for form in [EntryForm::Unit, EntryForm::CMain, EntryForm::Hosted] {
-            assert_eq!(launch_route(form, false, None), LaunchRoute::External);
+            assert_eq!(launch_route(form, false, None, false), LaunchRoute::External);
         }
     }
 
@@ -8899,7 +8904,7 @@ mod tests {
                         return Ok(Some(CompileDone {
                             worker,
                             symbol: job.symbol,
-                            result: Ok(CompileResult::Made(CompileMade { entry, lir: None, poly_artifact: None, make_ns: 50, sizes: None })),
+                            result: Ok(CompileResult::Made(CompileMade { entry, lir: None, poly_artifact: None, quotient_hits: 0, make_ns: 50, sizes: None })),
                         }));
                     }
                 }

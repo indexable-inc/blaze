@@ -331,6 +331,20 @@ fn finish_prebuilt<T>(cx: &Cx, err: &Out, ran: Result<Status, CliError>, cleanup
     ran
 }
 
+pub(crate) const LAUNCHER_ENV: &str = "BLAZE_LAUNCHER";
+
+/// A byte-valued override must never look like an unset variable.
+pub(crate) fn requested_launcher(env: Option<&bstd::env::Env>) -> Result<Option<&str>, CliError> {
+    let Some(env) = env else { return Ok(None) };
+    let key = bstd::env::VarName::new(LAUNCHER_ENV).map_err(CliError::EnvName)?;
+    let Some(value) = env.get_os(&key).map_err(CliError::EnvNotAllowed)? else { return Ok(None) };
+    let path = value.to_str().map_err(|_| CliError::Usage("BLAZE_LAUNCHER must be UTF-8"))?;
+    if !std::path::Path::new(path).is_absolute() || path.contains('\0') {
+        return Err(CliError::Usage("BLAZE_LAUNCHER must be an absolute executable path without NUL"));
+    }
+    Ok(Some(path))
+}
+
 fn requested_run_mode(env: Option<&bstd::env::Env>) -> Result<crate::fast_run::FastRunMode, CliError> {
     crate::fast_run::FastRunMode::from_env_and_flag(crate::fast_run::read_opt_inproc_env(env)?, false)
         .map_err(|err| CliError::Usage(err.summary()))
@@ -2692,7 +2706,11 @@ fn run_program_with(
     status_out: Option<&crate::run_line::RunStatusOut<'_, '_>>,
 ) -> Result<Status, CliError> {
     let mut overrides = crate::own_process::OwnOverrides {
-        launcher: overrides_in.launcher,
+        // jit-exec must re-enter its own embedded executable.
+        launcher: match overrides_in.launcher {
+            Some(exe) => Some(exe),
+            None => requested_launcher(launch.env)?,
+        },
         arg0: overrides_in.arg0,
         store_home: overrides_in.store_home,
         pgo_key: overrides_in.pgo_key,
@@ -2939,6 +2957,11 @@ fn run_program_with(
     }
     // The command rejects forced in-process execution with --open before resolving targets.
     let fast_mode = if launch.open == blaze_run::viewer::OpenExplore::Open {
+        crate::fast_run::FastRunMode::NativeOnly
+    } else if overrides.launcher.is_some() {
+        if requested_run_mode(launch.env)? == crate::fast_run::FastRunMode::ForceInproc {
+            return Err(CliError::Usage("an explicit launcher conflicts with BLAZE_INPROC=1"));
+        }
         crate::fast_run::FastRunMode::NativeOnly
     } else {
         requested_run_mode(launch.env)?

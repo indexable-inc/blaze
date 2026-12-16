@@ -964,9 +964,9 @@ pub(crate) trait Front: Publication {
     fn top_compile_alloc(&self) -> Option<blaze_own::SharedAlloc<'static>> {
         None
     }
-    /// Cumulative `(make_ns, verify_ns)` recorded by `maker`.
-    fn maker_timings(&self, _maker: &Self::Maker) -> (u64, u64) {
-        (0, 0)
+    /// Cumulative `(make_ns, verify_ns, quotient_hits)` recorded by the serial maker.
+    fn maker_stats(&self, _maker: &Self::Maker) -> (u64, u64, u64) {
+        (0, 0, 0)
     }
     /// Takes the last compiled function's [`MakeSizes`] from `maker` for `CompileTopStats`.
     fn take_last_make(&self, _maker: &mut Self::Maker) -> Option<MakeSizes> {
@@ -1490,8 +1490,8 @@ impl<'h, 'r> Front for CommandFront<'h, '_, 'r> {
         Some(self.heap.shared())
     }
 
-    fn maker_timings(&self, maker: &VerifiedRunMaker<'h>) -> (u64, u64) {
-        (maker.make_ns(), maker.verify_ns())
+    fn maker_stats(&self, maker: &VerifiedRunMaker<'h>) -> (u64, u64, u64) {
+        (maker.make_ns(), maker.verify_ns(), maker.inner.as_maker().poly_stats().quotient_hits)
     }
 
     fn take_last_make(&self, maker: &mut VerifiedRunMaker<'h>) -> Option<MakeSizes> {
@@ -1751,6 +1751,7 @@ pub(crate) struct Tally {
     pub made: usize,
     pub unkeyed: usize,
     pub need_rpcs: u64,
+    pub quotient_hits: u64,
     pub make_ns: u64,
     pub verify_ns: u64,
     pub need_serve_ns: u64,
@@ -2436,9 +2437,10 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
         self.tally.need_serve_ns = self.tally.need_serve_ns.saturating_add(ns);
     }
 
-    /// Records compilation timing and per-function `MakeSizes` from a background prefetch worker.
-    pub(crate) fn note_worker_make(&mut self, make_ns: u64, sizes: Option<&MakeSizes>) {
+    /// Records one completed worker job's timing, quotient hits and per-function sizes.
+    pub(crate) fn note_worker_make(&mut self, make_ns: u64, quotient_hits: u64, sizes: Option<&MakeSizes>) {
         self.tally.make_ns = self.tally.make_ns.saturating_add(make_ns);
+        self.tally.quotient_hits += quotient_hits;
         if let Some(sizes) = sizes {
             record_compile_sizes(&mut self.top_compile, &self.front, sizes);
         }
@@ -3601,7 +3603,8 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
     pub(crate) fn tally(&self) -> Tally {
         let mut t = self.tally;
         if let Some(heavy) = self.started.as_ref().and_then(|s| s.heavy.as_ref()) {
-            let (make_ns, verify_ns) = self.front.maker_timings(&heavy.maker);
+            let (make_ns, verify_ns, quotient_hits) = self.front.maker_stats(&heavy.maker);
+            t.quotient_hits += quotient_hits;
             t.make_ns = t.make_ns.saturating_add(make_ns);
             t.verify_ns = t.verify_ns.saturating_add(verify_ns);
         }

@@ -298,6 +298,40 @@ fn control_and_internal_commands_stay_local() {
 }
 
 #[test]
+fn launcher_is_selected_from_each_request_and_never_inherited() -> std::io::Result<()> {
+    use super::{environment, request_env};
+    use crate::engine_start::{LAUNCHER_ENV, requested_launcher};
+
+    let resident = || environment([
+        ("BLAZE_HOME".into(), "/private".into()),
+        (LAUNCHER_ENV.into(), "/resident/launcher".into()),
+    ]);
+    let mut wire = environment([
+        ("BLAZE_HOME".into(), "/private".into()),
+        (LAUNCHER_ENV.into(), "/requested/launcher".into()),
+        ("BLAZE_UI".into(), "plain".into()),
+    ])?.wire;
+    assert!(!wire.iter().any(|(name, _)| name == "BLAZE_HOME"));
+    let env = bstd::env::Env::from_vars(request_env(resident()?, &wire)?);
+    assert_eq!(requested_launcher(Some(&env)).expect("launcher"), Some("/requested/launcher"));
+    assert!(env.each().any(|pair| pair == ("BLAZE_UI", "plain")));
+    let changed = environment([("BLAZE_HOME".into(), "/other".into())])?;
+    assert!(matches!(request_env(changed, &wire), Err(e) if e.get_ref().is_some_and(|s| s.is::<super::server::Refused>())));
+    wire.insert(0, (LAUNCHER_ENV.into(), "/duplicate".into()));
+    assert!(request_env(resident()?, &wire).is_err());
+    wire.remove(0);
+    wire[0].1 = "/path\0hidden".into();
+    assert!(request_env(resident()?, &wire).is_err());
+    wire[0].1 = "relative".into();
+    let invalid = bstd::env::Env::from_vars(request_env(resident()?, &wire)?);
+    assert!(requested_launcher(Some(&invalid)).is_err());
+    wire.remove(0);
+    let unset = bstd::env::Env::from_vars(request_env(resident()?, &wire)?);
+    assert_eq!(requested_launcher(Some(&unset)).expect("unset"), None);
+    Ok(())
+}
+
+#[test]
 fn request_environment_is_private_and_rejects_changed_inputs() -> std::io::Result<()> {
     use super::{DAEMONIZED_MARKER_VALUE, RESIDENT, environment, request_env};
 
