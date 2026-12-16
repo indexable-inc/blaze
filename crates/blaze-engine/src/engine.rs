@@ -2586,17 +2586,13 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             return Ok(());
         }
         if self.plant == Plant::None {
-            // Batch orphan retirement in fixpoint waves so `Paired::seal` runs O(waves) times
-            // instead of once per orphaned inline row (eliminating 27k+ per-orphan seals).
+            // Drain the set directly. Only retire_batch writes removals and queues
+            // the next wave, so all questions here share one sealed snapshot.
             let alloc = self.alloc;
             while !self.orphans.is_empty() {
-                let mut candidates: SVec<'a, Name> = Vec::with_capacity_in(self.orphans.len(), alloc);
-                while let Some(name) = self.orphans.pop_first() {
-                    candidates.push(name);
-                }
                 let mut dead: SVec<'a, Name> = Vec::new_in(alloc);
                 let mut names = core::mem::replace(&mut self.names, Vec::new_in(alloc));
-                for &name in candidates.iter() {
+                while let Some(name) = self.orphans.pop_first() {
                     let Some(row) = self.view.row(name)? else { continue };
                     if !row.inline || self.planned.contains_key(&name) {
                         continue;

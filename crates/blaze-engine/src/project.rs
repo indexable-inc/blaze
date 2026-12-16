@@ -810,15 +810,17 @@ mod tests {
         );
     }
 
-    /// Regression test for `retire_orphans` batching: retiring 128 orphaned inline rows must
-    /// trigger O(1) `Paired::seal()` sorts instead of 128+ per-orphan seals.
+    /// Removing the owner deletes one edge per inline row. Each orphan in turn drops
+    /// a read of the same absent selector, exercising both sides of a retirement wave.
     #[test]
     fn retire_orphans_batches_seals() {
         let a = alloc();
         let t = tools();
         let owner_file = file_name(1);
         let owner_sig = sig_name(1, 0);
-        let orphan_count = 128u32;
+        let orphan_count = 50_000u32;
+        let selector = CellId { of: owner_sig, cell: cell_tag(4) };
+        let defined = cell_tag(3);
 
         let initial_plan = [Planned {
             name: owner_sig,
@@ -830,11 +832,10 @@ mod tests {
             .expect("eng1");
         let fin1 = run_engine(eng1, a, |phase, tasks, buf| {
             for task in tasks {
-                let mut reads = Vec::new_in(a);
+                let mut reads = Vec::with_capacity_in(orphan_count as usize, a);
                 for i in 0..orphan_count {
                     let m_name = inline_name(i);
-                    let mut mdefs = Vec::new_in(a);
-                    mdefs.push((cell_tag(3), src(5000 + i)));
+                    let digest = src(5000 + i);
                     let m_planned = Planned {
                         name: m_name,
                         phase,
@@ -844,14 +845,14 @@ mod tests {
                     let m_done = Done {
                         name: m_name,
                         key: t.key(m_name, &m_planned.source),
-                        out: src(5000 + i),
-                        defines: mdefs,
-                        reads: Vec::new_in(a),
+                        out: digest,
+                        defines: Vec::from_slice_in(&[(defined, digest)], a),
+                        reads: Vec::from_slice_in(&[(selector, ABSENT)], a),
                         findings: 0,
                         failed: false,
                     };
                     buf.made.push(Made { by: task.planned.name, planned: m_planned, done: m_done });
-                    reads.push((CellId { of: m_name, cell: cell_tag(3) }, src(5000 + i)));
+                    reads.push((CellId { of: m_name, cell: defined }, digest));
                 }
                 buf.done.push(Done {
                     name: task.planned.name,
@@ -865,18 +866,27 @@ mod tests {
             }
         });
 
-        // Now retire `owner_file`, leaving all 128 inline rows orphaned.
+        let edges = 2 * u64::from(orphan_count);
+        assert_eq!(fin1.answer.readers.edges() as u64, edges);
+        let readers = fin1.answer.readers.get(&selector).expect("shared selector");
+        assert_eq!(readers.len(), orphan_count as usize);
+        assert!(readers.windows(2).all(|pair| pair[0] < pair[1]));
+
+        // Retiring the owner must leave no row or reader edge behind.
         let eng2 = Engine::new_in(t, fin1.answer, &Edit { files: &[(owner_file, &[])] }, Everything, Plant::None, a)
             .expect("eng2");
         let fin2 = run_engine(eng2, a, |_phase, _tasks, _buf| {});
 
-        assert_eq!(fin2.answer.rows.len(), 0, "owner and all 128 orphans retired");
+        assert!(fin2.answer.rows.is_empty());
+        assert!(fin2.answer.readers.is_empty());
+        assert_eq!(fin2.answer.readers.edges(), 0);
         assert_eq!(fin2.report.retired, 1 + orphan_count, "exact retired count");
-        assert!(
-            fin2.report.index.seals <= 4,
-            "batched retire_orphans must run O(waves) seals, got {} for {} orphans",
-            fin2.report.index.seals,
-            orphan_count
-        );
+        for cost in [fin1.report.index, fin2.report.index] {
+            assert_eq!(cost.writes, edges);
+            assert_eq!(cost.edges, edges);
+            // Includes the name and cell intern tables for 50,000 distinct definers.
+            assert!(cost.bytes <= 128 * edges, "reader index grew past its linear budget: {cost:?}");
+            assert!(cost.seals <= 8, "expected at most four chunks per batch: {cost:?}");
+        }
     }
 }
