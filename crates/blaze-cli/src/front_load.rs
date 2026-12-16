@@ -37,7 +37,9 @@ use bstd::cx::Cx;
 use bstd::mem::Frame;
 use bstd::sync::CachePadded;
 
-use blaze_scope::expansion_records::{Entry as ExpansionEntry, ExpansionRecord, ExpansionRecordsError};
+use blaze_scope::expansion_records::{
+    Entry as ExpansionEntry, ExpansionRecord, ExpansionRecordsError, OpenedExpansion, ScratchBump, StretchBump,
+};
 
 use crate::CliError;
 use crate::names::expansion_texts::ExpansionTexts;
@@ -859,7 +861,7 @@ impl CachedPackFileItems {
 
 // A .bl file enables Blaze extensions while retaining the package's Rust
 // syntax. The extension byte alone cannot distinguish those parser inputs.
-fn pack_edition(edition: FileEdition) -> u16 {
+pub(crate) fn pack_edition(edition: FileEdition) -> u16 {
     u16::from_le_bytes([edition.syntax.byte(), edition.byte()])
 }
 
@@ -895,6 +897,32 @@ struct PackOutlineNode {
     key: PackOutlineKey,
     slot: SingleflightSlot<CachedPackFileItems>,
     children: [bstd::sync::PublishOnce<blaze_own::Box<PackOutlineNode, SharedAlloc<'static>>>; 2],
+}
+
+/// The result cannot borrow the task frame, even on an early return.
+pub(crate) fn with_scratch_bump<R>(tag: blaze_mem::Tag, f: impl FnOnce(ScratchBump<'_>) -> R) -> R {
+    blaze_mem::frame::task(tag, |frame| f(ScratchBump::from_scoped(Bump::of(frame))))
+}
+
+pub(crate) fn encode_file_items<'s>(
+    file: u32, text: &str, edition: FileEdition, digest: ContentId, scratch: ScratchBump<'s>,
+) -> Result<(ContentId, blaze_surface::RecordBytes<'s>), ItemsRecordError> {
+    let outline = blaze_zir::file_items::outline_with_extensions(
+        text, edition.syntax, blaze_zir::Bodies::Skipped, edition.extensions(text), scratch.alloc(),
+    );
+    let encoded = outline.to_file_items(text, digest, scratch.alloc())
+        .map_err(|why| ItemsRecordError::FileItemsBuild { file, why })?;
+    Ok((outline.surface(), encoded))
+}
+
+/// Only the aligned columns backing the returned view outlive this read.
+pub(crate) fn outline_current_file<'n>(
+    file: u32, text: &'n str, edition: FileEdition, digest: ContentId, scratch: ScratchBump<'_>, stretch: StretchBump<'n>,
+) -> Result<CurrentFile<'n>, ItemsRecordError> {
+    let (surface, encoded) = encode_file_items(file, text, edition, digest, scratch)?;
+    let view = blaze_surface::FileItemsView::read(blaze_scope::resolve::aligned(&encoded, stretch.retained_bump()))
+        .map_err(|why| ItemsRecordError::FileItemsRead { file, why })?;
+    Ok(CurrentFile { text, surface, view })
 }
 
 /// Everything a pack worker needs. Path lookup, the mutable text cache and all
@@ -1022,17 +1050,11 @@ impl SharedPackOutlines {
         stale: impl FnOnce(ContentId, &[u8]) -> Result<U, ItemsRecordError>,
     ) -> Result<SlotBuild<CachedPackFileItems, U>, ItemsRecordError> {
         let PackFile { file, text, edition, digest, key, surface: expected } = request;
-        blaze_mem::frame::task(blaze_mem::Tag::Parse, |scratch| {
-            let erased = blaze_own::Erased::new(scratch);
-            let alloc = erased.handle();
+        with_scratch_bump(blaze_mem::Tag::Parse, |scratch| {
+            let alloc = scratch.alloc();
             #[cfg(test)]
             self.outlines.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            let outline = blaze_zir::file_items::outline_with_extensions(
-                text, edition.syntax, blaze_zir::Bodies::Skipped, edition.extensions(text), alloc,
-            );
-            let encoded = outline.to_file_items(text, digest, alloc)
-                .map_err(|why| ItemsRecordError::FileItemsBuild { file, why })?;
-            let surface = outline.surface();
+            let (surface, encoded) = encode_file_items(file, text, edition, digest, scratch)?;
             if surface != expected {
                 return stale(surface, &encoded).map(SlotBuild::Uncached);
             }
@@ -2200,9 +2222,8 @@ impl SharedExpansionCache {
                 if size > MOST_CACHED_EXPANSION_BYTES.saturating_sub(self.bytes.load(Relaxed)) {
                     return Ok(SlotBuild::Uncached(()));
                 }
-                blaze_mem::frame::task(blaze_mem::Tag::Expand, |scratch| {
-                    let erased = blaze_own::Erased::new(scratch);
-                    let record = ExpansionRecord::open_in(bytes, erased.bump())?;
+                with_scratch_bump(blaze_mem::Tag::Expand, |scratch| {
+                    let record = ExpansionRecord::open_in_scratch(bytes, scratch)?;
                     let payload_bytes = record.text.len().saturating_add(record.column.len());
                     if self.bytes.fetch_update(Release, Relaxed, |used| {
                         used.checked_add(payload_bytes).filter(|&total| total <= MOST_CACHED_EXPANSION_BYTES)
@@ -2306,6 +2327,8 @@ pub(crate) struct StoreLoad<'n> {
     expansion_cache: Option<&'n SharedExpansionCache>,
     /// One retained decode per distinct compressed record outside the stage cache.
     /// The directory supplies each call's own header, even when calls share a payload.
+    /// Keep the first miss inline so a single decode needs no table allocation.
+    first_expansion: core::cell::Cell<Option<(Key, ExpansionRecord<'n>)>>,
     local_expansions: RefCell<crate::guarded::Guarded<'n, blaze_hash::cap::Map<Key, ExpansionRecord<'n>>>>,
     outlines: Option<&'n [crate::engine_tasks::Outlined<'n>]>,
     /// Bounded per-loader cache of outlined `CurrentFile` views for `CratesFrom::Opened` (e.g.
@@ -2316,7 +2339,7 @@ pub(crate) struct StoreLoad<'n> {
     /// damaged row); `None`: the crate made no text for the call.
     unserved: RefCell<crate::guarded::Scratch<'n, Unserved>>,
     alloc: Alloc<'n>,
-    bump: Bump<'n>,
+    stretch: StretchBump<'n>,
 }
 
 /// One expansion a question asked that was not served ([`StoreLoad::unserved`]).
@@ -2378,7 +2401,24 @@ impl<'n> StoreLoad<'n> {
         bump: Bump<'n>,
         alloc: Alloc<'n>,
     ) -> Self {
+        Self::from_crates_in_stretch(
+            crates, packages, texts, snapshot, expansion_keys, outlines, StretchBump::from_stretch(bump), alloc,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "loader inputs, each one handle")]
+    pub(crate) fn from_crates_in_stretch(
+        crates: CratesFrom<'n>,
+        packages: &'n [&'n str],
+        texts: impl StoreTexts<'n>,
+        snapshot: Option<&'n StoreSnapshot>,
+        expansion_keys: Option<&'n SharedSet<Key, blaze_own::SharedAlloc<'static>>>,
+        outlines: Option<&'n [crate::engine_tasks::Outlined<'n>]>,
+        stretch: StretchBump<'n>,
+        alloc: Alloc<'n>,
+    ) -> Self {
         let (texts, digests, cx) = texts.split();
+        let bump = stretch.retained_bump();
         let crates = match crates {
             CratesFrom::ByNeed { mut own, own_world_at, rest, records } => {
                 if own.names_proof.needs_module_cache() {
@@ -2409,12 +2449,13 @@ impl<'n> StoreLoad<'n> {
             snapshot,
             expansion_keys,
             expansion_cache,
-            local_expansions: RefCell::new(crate::guarded::guard(blaze_hash::cap::Map::new(), bump.alloc())),
+            first_expansion: core::cell::Cell::new(None),
+            local_expansions: RefCell::new(crate::guarded::guard(blaze_hash::cap::Map::new(), stretch.alloc())),
             outlines,
             opened_file_items: RefCell::new(crate::guarded::guard(blaze_hash::cap::Map::new(), alloc)),
             unserved: RefCell::new(with alloc = alloc { crate::guarded::Scratch::new() }),
             alloc,
-            bump,
+            stretch,
         }
     }
 
@@ -2463,12 +2504,10 @@ impl<'n> StoreLoad<'n> {
         self.unserved.borrow().len()
     }
 
-    /// Passes the first [`ExpansionReadError`] recorded at or after index `since` to `f`
-    /// without cloning or allocating, returning `None` if no expansion read errored since `since`.
+    /// Release the log borrow before calling `f`: it may trigger another expansion read.
     pub(crate) fn with_first_unserved_error_since<R>(&self, since: usize, f: impl FnOnce(&ExpansionReadError) -> R) -> Option<R> {
-        let list = self.unserved.borrow();
-        let err = list.get(since..)?.iter().find_map(|entry| entry.why.as_ref())?;
-        Some(f(err))
+        let err = self.unserved.borrow().get(since..)?.iter().find_map(|entry| entry.why.clone())?;
+        Some(f(&err))
     }
 
     /// `answer` for the call `call` of crate `krate`: `Some` served, else filed unserved.
@@ -2503,8 +2542,13 @@ impl<'n> StoreLoad<'n> {
         if let Some(record) = self.expansion_cache.and_then(|cache| cache.get(key)) {
             return Ok(record);
         }
-        if let Some(record) = self.local_expansions.borrow().0.get(&key).copied() {
-            return Ok(record);
+        if let Some((first, record)) = self.first_expansion.get() {
+            if key == first {
+                return Ok(record);
+            }
+            if let Some(record) = self.local_expansions.borrow().0.get(&key).copied() {
+                return Ok(record);
+            }
         }
         let bytes = snapshot
             .expansion_get(key)
@@ -2515,19 +2559,18 @@ impl<'n> StoreLoad<'n> {
         {
             return Ok(record);
         }
-        if !ExpansionRecord::needs_decode(bytes) {
-            return ExpansionRecord::open_in(bytes, self.bump).map_err(ExpansionReadError::Record);
-        }
-        let record = blaze_mem::frame::task(blaze_mem::Tag::Expand, |scratch| {
-            let erased = blaze_own::Erased::new(scratch);
-            let decoded = ExpansionRecord::open_in(bytes, erased.bump()).map_err(ExpansionReadError::Record)?;
-            Ok::<_, ExpansionReadError>(ExpansionRecord {
-                text: blaze_own::String::from_str_in(decoded.text, self.bump).into_bump_str(),
-                column: Vec::from_slice_in(decoded.column, self.bump).into_bump_slice(),
-            })
-        })?;
-        with alloc = self.bump.alloc() {
-            self.local_expansions.borrow_mut().0.insert(key, record);
+        let record = match ExpansionRecord::open_raw(bytes).map_err(ExpansionReadError::Record)? {
+            OpenedExpansion::Raw(record) => return Ok(record),
+            OpenedExpansion::NeedsDecode => with_scratch_bump(blaze_mem::Tag::Expand, |scratch| {
+                ExpansionRecord::open_into_stretch(bytes, scratch, self.stretch)
+            }).map_err(ExpansionReadError::Record)?,
+        };
+        if self.first_expansion.get().is_none() {
+            self.first_expansion.set(Some((key, record)));
+        } else {
+            with alloc = self.stretch.alloc() {
+                self.local_expansions.borrow_mut().0.insert(key, record);
+            }
         }
         Ok(record)
     }
@@ -2568,24 +2611,47 @@ impl<'n> Load<'n> for StoreLoad<'n> {
     }
 
     fn file(&self, krate: usize, path: PackagePath<'_>) -> Option<&'n str> {
-        let at = path.in_package(self.packages.get(krate)?, self.alloc)?;
-        self.texts.read(krate, &at)
+        with_scratch_bump(blaze_mem::Tag::Parse, |scratch| {
+            let at = path.in_package(self.packages.get(krate)?, scratch.alloc())?;
+            self.texts.read(krate, &at)
+        })
+    }
+
+    fn expansion(&self, krate: usize, call: ItemKey) -> Option<LoadedExpansion<'n>> {
+        self.served(krate, call, self.expansion_read(krate, call))
+    }
+
+    fn expansion_call_part(&self, krate: usize, call: ItemKey) -> Option<Option<&'n [u8]>> {
+        let entry = self.served(krate, call, self.expansion_entry(krate, call))?;
+        Some(Some(entry.call_part))
     }
 
     fn file_items(&self, krate: usize, index: u32, path: PackagePath<'_>, surface: ContentId, syntax: blaze_surface::Edition, blaze: Option<edition::BlazeEdition>, bump: Bump<'n>) -> Result<Option<CurrentFile<'n>>, ItemsRecordError> {
-        let edition = FileEdition { syntax, blaze };
+        with_scratch_bump(blaze_mem::Tag::Parse, |scratch| {
+            let Some(package) = self.packages.get(krate) else { return Ok(None) };
+            let Some(full) = path.in_package(package, scratch.alloc()) else { return Ok(None) };
+            self.file_items_in(krate, index, &full, surface, FileEdition { syntax, blaze }, bump, scratch)
+        })
+    }
+}
+
+impl<'n> StoreLoad<'n> {
+    #[expect(clippy::too_many_arguments, reason = "file identity, expected surface, edition, retained storage and path scratch")]
+    pub(crate) fn file_items_in(
+        &self, krate: usize, index: u32, full: &str, surface: ContentId,
+        edition: FileEdition, bump: Bump<'n>, scratch: ScratchBump<'_>,
+    ) -> Result<Option<CurrentFile<'n>>, ItemsRecordError> {
         let Some(package) = self.packages.get(krate) else { return Ok(None) };
-        let Some(full) = path.in_package(package, self.alloc) else { return Ok(None) };
-        let Some(text) = self.texts.read(krate, &full) else { return Ok(None) };
+        let Some(text) = self.texts.read(krate, full) else { return Ok(None) };
         // The outline planner covers checkout sources. The packed libraries and the
         // text-only driver supply immutable texts from which the view is made once.
         let (Some(outlines), Some(real)) = (self.outlines, full.strip_prefix("/0/")) else {
             let package_edition = edition;
-            let edition = package_edition.for_path(&full);
+            let edition = package_edition.for_path(full);
             let checkout = full.strip_prefix("/0/");
             let known_digest = || match checkout {
                 Some(real) => self.digests.and_then(|d| d.checkout_digest(real)),
-                None => self.digests.and_then(|d| d.pack_digest(&full)),
+                None => self.digests.and_then(|d| d.pack_digest(full)),
             };
             if let CratesFrom::ByNeed { own, own_world_at, rest, records } = self.crates {
                 let target = if krate == 0 {
@@ -2605,7 +2671,7 @@ impl<'n> Load<'n> for StoreLoad<'n> {
                         const WINDOW: u32 = 16;
                         let first = PackFile::new(index, edition, text, digest, surface);
                         let start = index - index % WINDOW;
-                        let items = blaze_scope::items_record::ItemsRecord::from_verified(proof, self.alloc);
+                        let items = blaze_scope::items_record::ItemsRecord::from_verified(proof, scratch.alloc());
                         let others = (start..start.saturating_add(WINDOW)).filter_map(|file| {
                             if file == index {
                                 return None;
@@ -2614,7 +2680,7 @@ impl<'n> Load<'n> for StoreLoad<'n> {
                                 Ok(row) => row?,
                                 Err(error) => return Some(Err(error)),
                             };
-                            let path = row.path.in_package(package, self.alloc)?;
+                            let path = row.path.in_package(package, scratch.alloc())?;
                             let digest = self.digests?.pack_digest(&path)?;
                             let text = self.texts.read(krate, &path)?;
                             Some(Ok(PackFile::new(file, package_edition.for_path(&path), text, digest, row.surface)))
@@ -2636,8 +2702,10 @@ impl<'n> Load<'n> for StoreLoad<'n> {
             }
             // Opened crates have no ScopeRecords singleflight table. Their
             // reader can still borrow verified columns from its own snapshot.
+            let known = known_digest();
+            let file_digest = || ContentId::of(crate::sweep::FILE_DOMAIN, text.as_bytes());
+            let digest = known.unwrap_or_else(file_digest);
             let stored = if let Some(snapshot) = self.snapshot {
-                let digest = known_digest().unwrap_or_else(|| ContentId::of(crate::sweep::FILE_DOMAIN, text.as_bytes()));
                 let request = PackFile::new(index, edition, text, digest, surface);
                 request.stored(snapshot)?.map(|bytes| bytes.open(index, digest, surface)).transpose()?
             } else {
@@ -2645,7 +2713,12 @@ impl<'n> Load<'n> for StoreLoad<'n> {
             };
             let built = match stored {
                 Some((surface, view)) => CurrentFile { text, surface, view },
-                None => CurrentFile::from_text_with_edition(index, text, edition.syntax, edition.blaze, self.bump)?,
+                None => {
+                    // Pack keys use plain BLAKE3. A freshly outlined CurrentFile
+                    // needs the domain-separated FileItemsId, as in from_text_with_edition.
+                    let file_id = if checkout.is_none() && known.is_some() { file_digest() } else { digest };
+                    outline_current_file(index, text, edition, file_id, scratch, self.stretch)?
+                }
             };
             let mut cache = self.opened_file_items.borrow_mut();
             if cache.0.len() < MOST_OPENED_FILE_ITEMS {
@@ -2655,7 +2728,7 @@ impl<'n> Load<'n> for StoreLoad<'n> {
             }
             return Ok(Some(built));
         };
-        let one = crate::job_texts::checkout_outline(outlines, real, Some(edition.byte()), self.alloc)
+        let one = crate::job_texts::checkout_outline(outlines, real, Some(edition.byte()), scratch.alloc())
             .ok_or(ItemsRecordError::FileItemsUnavailable { file: index, what: "the checkout path has no planned file outline", why: OpenRefusal::Found })?;
         if one.edition != edition.byte() {
             return Err(ItemsRecordError::FileItemsUnavailable { file: index, what: "the planned outline has a different edition", why: OpenRefusal::Found });
@@ -2672,15 +2745,6 @@ impl<'n> Load<'n> for StoreLoad<'n> {
         if view.file() != digest { return Err(stale(view.file(), digest)); }
         if found != expected { return Err(stale(expected, found)); }
         Ok(Some(CurrentFile { text, surface, view }))
-    }
-
-    fn expansion(&self, krate: usize, call: ItemKey) -> Option<LoadedExpansion<'n>> {
-        self.served(krate, call, self.expansion_read(krate, call))
-    }
-
-    fn expansion_call_part(&self, krate: usize, call: ItemKey) -> Option<Option<&'n [u8]>> {
-        let entry = self.served(krate, call, self.expansion_entry(krate, call))?;
-        Some(Some(entry.call_part))
     }
 }
 
@@ -2832,6 +2896,10 @@ pub(crate) mod tests {
     /// The same solved directory can be read against a complete generation or one with
     /// its expansion puts deliberately omitted.
     pub(super) fn kept(names: &Names<'_>, texts: bool) -> crate::store::SharedSnapshot {
+        kept_with_extra(names, texts, None)
+    }
+
+    fn kept_with_extra(names: &Names<'_>, texts: bool, extra: Option<&[u8]>) -> crate::store::SharedSnapshot {
         use crate::store::{CommandStore, Facts, Home};
         let io = Io::simulated(SimWorld::new(31, Limits::USUAL));
         let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("a root context");
@@ -2847,6 +2915,10 @@ pub(crate) mod tests {
                     store.put_record(&cx, Key(record.key), blaze_keyed::kind::ReservedTag::Expansion.tag(), &[], &record.bytes).expect("the expansion put");
                 }
             }
+        }
+        if let Some(bytes) = extra {
+            let key = Key(blaze_scope::expansion_records::record_key(bytes));
+            store.put_record(&cx, key, blaze_keyed::kind::ReservedTag::Expansion.tag(), &[], bytes).expect("the extra expansion put");
         }
         store.commit_for_body_reads().expect("the committed test snapshot")
     }
@@ -4372,6 +4444,30 @@ pub(crate) mod tests {
         assert_eq!(second.origins, first.origins);
     }
 
+    #[test]
+    fn file_lookups_retain_only_the_aligned_columns() {
+        let frame = Frame::new(bstd::mem::Tag::Infer).expect("stretch");
+        let bump = Bump::of(&frame);
+        let alloc = blaze_own::testing::heap().alloc();
+        // Keep the loader's index separate to measure the view's backing alone.
+        let load = StoreLoad::new(&[], &["/0/app"], &Files, bump, alloc);
+        let path = PackagePath::new("lib.rs").expect("relative path");
+        let digest = ContentId::of(crate::sweep::FILE_DOMAIN, APP.as_bytes());
+        let outline = blaze_zir::file_items::outline(APP, Edition::E2021, alloc);
+        let encoded = outline.to_file_items(APP, digest, alloc).expect("reference columns");
+        let reference = Frame::new(bstd::mem::Tag::Infer).expect("aligned reference");
+        let columns = blaze_scope::resolve::aligned(&encoded, Bump::of(&reference));
+        let expected = blaze_surface::FileItemsView::read(columns).expect("aligned view");
+        for _ in 0..256 {
+            assert_eq!(load.file(0, path), Some(APP));
+            let file = load.file_items(0, 0, path, outline.surface(), Edition::E2021, None, bump)
+                .expect("file lookup").expect("current file");
+            assert_eq!(file.view.file(), digest);
+            assert_eq!(file.view.len(), expected.len());
+            assert_eq!(frame.used(), reference.used());
+        }
+    }
+
     /// A signature's file lookup needs only the directory, even when no text has been loaded.
     #[test]
     fn repeated_call_text_reads_the_directory_without_the_expansion_payload() {
@@ -4399,6 +4495,8 @@ pub(crate) mod tests {
         assert!(load.unserved().is_empty());
         assert!(load.expansion(0, call).is_none(), "control: payload is absent");
         assert_eq!(load.unserved_len(), 1);
+        assert_eq!(load.with_first_unserved_error_since(0, |_| load.expansion(0, call).is_none()), Some(true));
+        assert_eq!(load.unserved_len(), 2);
     }
 
     /// Once the stage cache stops admitting records, repeated full reads in one stretch
@@ -4422,7 +4520,12 @@ pub(crate) mod tests {
             &inputs, Sysroot::default(), &Repeated, &blaze_scope::task::Serial, blaze_own::testing::bump(),
         ).expect("macro fixture");
         let payloads = payloads(&names);
-        let snapshot = kept(&names, true);
+        // Force raw encoding independently of compression thresholds and origin formats.
+        let alloc = heap.alloc();
+        let mut raw = crate::guarded::guard(blaze_own::cap::Vec::new(), alloc);
+        with alloc = alloc { ExpansionRecord::write_raw("raw", &[], &mut raw.0) }.expect("raw record");
+        let raw_key = blaze_scope::expansion_records::record_key(raw.0.as_slice());
+        let snapshot = kept_with_extra(&names, true, Some(raw.0.as_slice()));
         let key = names.crates()[0].key;
         let full = SharedExpansionCache::new(heap);
         full.entries.store(MOST_CACHED_EXPANSIONS, core::sync::atomic::Ordering::Relaxed);
@@ -4443,8 +4546,21 @@ pub(crate) mod tests {
                 Some(cache) => load.with_expansion_cache(cache),
                 None => load,
             };
+            let raw_entry = ExpansionEntry { record: raw_key, text_len: 3, column_len: 0, call_part: &[], ..entry };
+            let raw_bytes = snapshot.get(Key(raw_key)).expect("read raw").expect("raw payload");
+            let OpenedExpansion::Raw(expected) = ExpansionRecord::open_raw(raw_bytes).expect("raw header") else {
+                panic!("raw fixture compressed");
+            };
+            let before = cycle.used();
+            for _ in 0..256 {
+                let record = load.expansion_payload(raw_entry).expect("raw expansion");
+                assert!(core::ptr::eq(record.text, expected.text));
+            }
+            assert_eq!(cycle.used(), before);
+            assert_eq!(ExpansionRecord::open_raw(bytes).expect("header"), OpenedExpansion::NeedsDecode);
             let first = load.expansion(0, entry.call).expect("first read");
-            assert!(ExpansionRecord::needs_decode(bytes), "fixture must compress");
+            let retained = usize::try_from(u64::from(entry.text_len) + u64::from(entry.column_len)).expect("fixture size");
+            assert_eq!(cycle.used() - before, retained);
             let demands = snapshot.expansion_demands();
             let used = cycle.used();
             for _ in 0..256 {
