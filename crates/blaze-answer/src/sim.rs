@@ -19,7 +19,7 @@ use blaze_own::{Alloc, SharedAlloc};
 use blaze_sim::{Broke, Config as SimConfig, Tape, check, control};
 
 use crate::{
-    AnswerError, AnswerView, CellDigest, CellNo, Commit, DEFINE_BYTES, Effects, Flags, Health, LinesKey, Plant, ROW_FIXED_BYTES, RowIn, RunWriter, SegmentKind, Serial, TaskId, TreeDigest, Write,
+    AnswerError, AnswerView, CellDigest, CellNo, Commit, DEFINE_BYTES, Effects, Flags, Health, LinesKey, Plant, ROW_FIXED_BYTES, RowIn, SegmentKind, Serial, TaskId, TreeDigest, Write,
     compact, has_findings, nothing_changed, summary_of,
 };
 
@@ -367,25 +367,18 @@ fn same_writes(a: &Effects<'_>, b: &Effects<'_>) -> bool {
         && a.writes().iter().zip(b.writes()).all(|pair| match pair {
             (Write::Segment { at: x, bytes: p }, Write::Segment { at: y, bytes: q }) => x == y && p[..] == q[..],
             (Write::Root { bytes: p }, Write::Root { bytes: q }) => p[..] == q[..],
-            _ => false,
+            (Write::Root { .. }, Write::Segment { .. }) | (Write::Segment { .. }, Write::Root { .. }) => false,
         })
 }
 
-/// The request as the engine would make it: ids on the coordinator, each op's reverse entries on
-/// the worker `split` gives it.
-fn commit_request(view: &AnswerView<'_>, req: &Request, split: &[usize], plant: Plant) -> Result<Effects<'static>, AnswerError> {
+/// The engine supplies rows and tombstones. The commit derives every index.
+fn commit_request(view: &AnswerView<'_>, req: &Request, plant: Plant) -> Result<Effects<'static>, AnswerError> {
     let mut commit = Commit::new(view, plant, alloc());
-    let n = split.iter().max().map_or(1, |most| most + 1);
-    let mut workers: StdVec<RunWriter<'static>> = (0..n).map(|_| RunWriter::new(commit.serial(), alloc())).collect();
-    for (op, worker) in req.ops.iter().zip(split) {
-        let worker = &mut workers[*worker];
+    for op in &req.ops {
         match op {
             Op::Retire { task } => {
                 let id = commit.task(body(*task))?;
                 commit.retire(id)?;
-                if let Some(old) = view.row(id) {
-                    worker.row_retired(id, old);
-                }
             }
             Op::Put { task, row } => {
                 let id = commit.task(body(*task))?;
@@ -404,13 +397,7 @@ fn commit_request(view: &AnswerView<'_>, req: &Request, split: &[usize], plant: 
                     defines.push((commit.cell(id, tag(*t))?, CellDigest::of(&ContentId(bytes))));
                 }
                 commit.put_row(id, &row_in(row, file), &reads, &defines)?;
-                worker.row_reads(id, view.row(id), &reads);
             }
-        }
-    }
-    for worker in workers {
-        if let Some(run) = worker.finish()? {
-            commit.add_run(&run)?;
         }
     }
     if let Some(cells) = &req.owed_cells {
@@ -458,12 +445,6 @@ fn compare(view: &AnswerView<'_>, model: &Model, at: &str) -> Result<(), Broke> 
                 oracle(head == m.head && row.serial().0 == m.serial, || format!("{at}: row of task {t}: {head:?} at {}, the model's {:?} at {}", row.serial().0, m.head, m.serial))?;
                 let reads: StdVec<u32> = row.reads().map(|cell| cell.0).collect();
                 oracle(reads == m.reads, || format!("{at}: row of task {t} reads {reads:?}, the model's {:?}", m.reads))?;
-                // One read found by search, not by a walk (`AnswerView::reads_cell`, plan row B1):
-                // every cell asked, the row's reads alone answer yes.
-                for c in 0..cells {
-                    let (found, _) = view.reads_cell(CellNo(c), task).map_err(refused("a read found by search"))?;
-                    oracle(found == m.reads.contains(&c), || format!("{at}: task {t}: reads_cell({c}) is {found}, the model's reads {:?}", m.reads))?;
-                }
                 let defines: StdVec<(u32, [u8; 32])> = row.defines().map(|(cell, d)| (cell.0, d.0)).collect();
                 let want: StdVec<(u32, [u8; 32])> = m.defines.iter().map(|(cell, d)| (*cell, *d)).collect();
                 oracle(defines == want, || format!("{at}: row of task {t} defines {defines:?}, the model's {want:?}"))?;
@@ -485,6 +466,11 @@ fn compare(view: &AnswerView<'_>, model: &Model, at: &str) -> Result<(), Broke> 
         let readers: StdVec<u32> = view.readers(cell, alloc()).map_err(refused("readers"))?.iter().map(|task| task.0).collect();
         let want = model.readers(c);
         oracle(readers == want, || format!("{at}: readers of cell {c}: {readers:?}, the model's {want:?}"))?;
+        // Point lookups must also agree with the forward rows, including retired tasks.
+        for t in 0..tasks {
+            let (found, _) = view.reads_cell(cell, TaskId(t)).map_err(refused("a read found by search"))?;
+            oracle(found == want.contains(&t), || format!("{at}: task {t}: reads_cell({c}) is {found}, the model's readers {want:?}"))?;
+        }
     }
     // The columns of kinds 5 to 8: each against the model's derivation.
     for t in 0..tasks {
@@ -540,16 +526,13 @@ fn compact_store(store: &mut Store, model: &Model, plant: Plant, at: &str) -> Re
 
 /// One committed request (or a crash in its middle), then the checks.
 fn step(tape: &Tape, store: &mut Store, model: &mut Model, req: &Request, plant: Plant, at: &str) -> Result<(), Broke> {
-    let n = 1 + tape.index(3, "workers");
-    let split: StdVec<usize> = req.ops.iter().map(|_| tape.index(n, "worker")).collect();
-    let other: StdVec<usize> = req.ops.iter().map(|_| tape.index(n, "other worker")).collect();
     let effects = {
         let view = store.open(plant).map_err(refused("open"))?;
         // A history is at most 16 requests of at most eight segments (three runs) each, and compacts when
         // health says so: compaction owed here is a broken cap, not a state to handle.
-        let effects = commit_request(&view, req, &split, plant).map_err(refused("commit"))?;
-        let again = commit_request(&view, req, &other, plant).map_err(refused("commit"))?;
-        oracle(same_writes(&effects, &again), || format!("{at}: two worker splits of one request wrote different bytes (rule 25)"))?;
+        let effects = commit_request(&view, req, plant).map_err(refused("commit"))?;
+        let again = commit_request(&view, req, plant).map_err(refused("commit"))?;
+        oracle(same_writes(&effects, &again), || format!("{at}: replaying one request wrote different bytes (rule 25)"))?;
         effects
     };
     finish_step(tape, store, model, req, effects, plant, at)
@@ -613,7 +596,7 @@ fn move_back(tape: &Tape, plant: Plant) -> Result<(), Broke> {
         let at = format!("move back, request {}", i + 1);
         let effects = {
             let view = store.open(plant).map_err(refused("open"))?;
-            commit_request(&view, req, &[0, 0], plant).map_err(refused("commit"))?
+            commit_request(&view, req, plant).map_err(refused("commit"))?
         };
         let all = effects.writes().len();
         store.write(&effects, all);
@@ -625,11 +608,47 @@ fn move_back(tape: &Tape, plant: Plant) -> Result<(), Broke> {
     let retire_reader = request(StdVec::from([Op::Retire { task: 1 }]), 6);
     let effects = {
         let view = store.open(plant).map_err(refused("open before retiring the sole reader"))?;
-        commit_request(&view, &retire_reader, &[0], plant).map_err(refused("retire the sole reader"))?
+        commit_request(&view, &retire_reader, plant).map_err(refused("retire the sole reader"))?
     };
     store.write(&effects, effects.writes().len());
     model.apply(&retire_reader);
     compare(&store.open(plant).map_err(refused("reopen after retiring the sole reader"))?, &model, "sole reader retired")
+}
+
+/// Each step reopens the stored answer. Only a change in membership writes a reader run.
+fn reverse_index_lifecycle(tape: &Tape, plant: Plant) -> Result<(), Broke> {
+    let [a, b, c] = [(0, 0), (0, 1), (0, 2)];
+    let put = |reads: &[(usize, usize)]| Op::Put { task: 1, row: draft(StdVec::from(reads), StdVec::new()) };
+    let mut store = Store::default();
+    let mut model = Model::default();
+    for (at, op, changed) in [
+        ("insert", put(&[a, b, c]), true),
+        ("add duplicate", put(&[a, b, a, c]), false),
+        ("remove one copy", put(&[a, b, c]), false),
+        ("reorder", put(&[c, a, b]), false),
+        ("remove last copy", put(&[c, b]), true),
+        ("retire", Op::Retire { task: 1 }, true),
+        ("reintroduce", put(&[a, b, c]), true),
+    ] {
+        tape.note(format_args!("{at}: {op:?}"));
+        let req = Request {
+            ops: StdVec::from([op]), tree: [(model.serial + 1).to_le_bytes()[0]; 32], lines: [0; 32], summary: StdVec::new(), owed_cells: None,
+        };
+        let view = store.open(plant).map_err(refused("open"))?;
+        let effects = commit_request(&view, &req, plant).map_err(refused("commit"))?;
+        drop(view);
+        store.write(&effects, effects.writes().len());
+        model.apply(&req);
+        compare(&store.open(plant).map_err(refused("reopen"))?, &model, at)?;
+        let wrote_run = effects.written_run().is_some();
+        oracle(wrote_run == changed, || format!("{at}: wrote reader run = {wrote_run}, membership changed = {changed}"))?;
+    }
+    compact_store(&mut store, &model, plant, "compact reintroduced reader")
+}
+
+#[test]
+fn reverse_index_follows_row_membership() {
+    check(SimConfig::cases(1), |tape| reverse_index_lifecycle(tape, Plant::None));
 }
 
 /// The refinement: after every simulated request, compaction, or crash between segments and root, the views over the stored bytes equal the in-memory model for rows, cells, readers, plans, findings, owed tasks, and owed cells.
@@ -672,7 +691,7 @@ fn a_scrub_names_the_corrupt_child_of_an_unchanged_root() {
             ops: StdVec::from([Op::Put { task: 0, row: draft(StdVec::new(), StdVec::from([(0, 1)])) }]),
             tree: [1; 32], lines: [0; 32], summary: StdVec::new(), owed_cells: None,
         };
-        let effects = commit_request(&AnswerView::empty(Plant::None, shared()), &request, &[0], Plant::None).map_err(refused("commit"))?;
+        let effects = commit_request(&AnswerView::empty(Plant::None, shared()), &request, Plant::None).map_err(refused("commit"))?;
         let mut store = Store::default();
         store.write(&effects, effects.writes().len());
         let root = store.root.as_deref().expect("committed root");
@@ -702,7 +721,8 @@ fn control_cancelled_kept() {
 
 #[test]
 fn the_oracle_catches_a_missing_last_reader_removal() {
-    control(SimConfig::cases(20), Plant::None, Plant::LastReaderRemovalDropped, "readers of cell", move_back);
+    control(SimConfig::cases(20), Plant::None, Plant::LastReaderRemovalDropped, "sole reader retired: readers of cell", move_back);
+    control(SimConfig::cases(1), Plant::None, Plant::LastReaderRemovalDropped, "remove last copy: readers of cell", reverse_index_lifecycle);
 }
 
 #[test]
@@ -806,7 +826,6 @@ fn size_of_the_answer() {
         let tag = u8::try_from(c / ROWS).expect("cell tag fits in u8") + 1;
         cells.push(commit.cell(tasks[c % ROWS], Cell([tag; 16])).expect("a cell number"));
     }
-    let mut worker = RunWriter::new(commit.serial(), alloc());
     let mut seen = StdVec::from_iter(core::iter::repeat_n(false, CELLS));
     for (t, task) in tasks.iter().enumerate() {
         let mut distinct = StdVec::with_capacity(DISTINCT);
@@ -834,10 +853,7 @@ fn size_of_the_answer() {
         }
         let row = RowIn { key: Key(ContentId([1; 32])), out: ContentId([2; 32]), file, stage: 5, wave: 0, flags: Flags(0), source: ContentId([3; 32]), findings: 0, record: Key(ContentId([4; 32])) };
         commit.put_row(*task, &row, &reads, &defines).expect("a row");
-        worker.row_reads(*task, None, &reads);
     }
-    let run = worker.finish().expect("the run").expect("readers");
-    commit.add_run(&run).expect("the run is taken");
     let effects = commit.finish(&TreeDigest([9; 32]), b"24000 rows", &LinesKey([8; 32])).expect("the commit");
     let mut store = Store::default();
     let all = effects.writes().len();

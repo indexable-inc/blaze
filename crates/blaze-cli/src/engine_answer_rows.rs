@@ -45,7 +45,7 @@ use core::fmt;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use blaze_answer::{
-    AnswerError, AnswerView, CellDigest, CellNo, Commit, DEFINE_BYTES, Effects, Flags, LinesKey, MAX_READS_PER_ROW, Plant, ROW_COLD_BYTES, ROW_FIXED_BYTES, RowIn, RowView, RunWriter, SegmentKind,
+    AnswerError, AnswerView, CellDigest, CellNo, Commit, DEFINE_BYTES, Effects, Flags, LinesKey, MAX_READS_PER_ROW, Plant, ROW_COLD_BYTES, ROW_FIXED_BYTES, RowIn, RowView, SegmentKind,
     RootView, SegmentRef, Serial, TaskId, TreeDigest, Write, has_findings,
 };
 use blaze_core::Driver;
@@ -592,14 +592,11 @@ impl<'a> LastAnswer for RowsAnswer<'a> {
 }
 
 /// One request's next answer in blaze-answer's form, over the last ([`RowsAnswer::view`], or
-/// `AnswerView::empty` for an answer written anew): the coordinator's `Commit` and one
-/// `RunWriter` for the reverse entries (the engine's merge is single-threaded; per-worker runs
-/// are the switch's choice). The dictionary is the answer's own: every name and cell gets its
-/// dense id from the `Commit`, never from a second table.
+/// `AnswerView::empty` for an answer written anew). [`Commit`] assigns dense ids to names
+/// and cells and derives reverse entries from row changes.
 pub(crate) struct RowsNext<'v, 'a, 'm> {
     last: &'v AnswerView<'a>,
     commit: Commit<'v, 'a, 'm>,
-    run: RunWriter<'m>,
     reads: crate::guarded::Scratch<'m, CellNo>,
     defines: crate::guarded::Scratch<'m, (CellNo, CellDigest)>,
     counts: Counts,
@@ -610,9 +607,8 @@ impl<'v, 'a, 'm> RowsNext<'v, 'a, 'm> {
     /// The request after `last`, whose summary held `counts`.
     pub(crate) fn new(last: &'v AnswerView<'a>, counts: Counts, plant: Plant, alloc: Alloc<'m>) -> RowsNext<'v, 'a, 'm> {
         let commit = Commit::new(last, plant, alloc);
-        let run = RunWriter::new(commit.serial(), alloc);
         with alloc = alloc {
-            RowsNext { last, commit, run, reads: crate::guarded::Scratch::new(), defines: crate::guarded::Scratch::new(), counts, alloc }
+            RowsNext { last, commit, reads: crate::guarded::Scratch::new(), defines: crate::guarded::Scratch::new(), counts, alloc }
         }
     }
 
@@ -710,16 +706,11 @@ impl<'m> NextAnswer for RowsNext<'_, '_, 'm> {
         let Some(task) = last.task(&name) else { return Ok(()) };
         let Some(old) = last.row(task) else { return Ok(()) };
         self.commit.retire(task)?;
-        self.run.row_retired(task, old);
         self.recount(name, Some(old), None)
     }
 
     fn finish(self, tree: &TreeDigest, summary: &[u8], lines: &LinesKey) -> Result<Effects<'m>, LastError> {
-        let RowsNext { mut commit, run, .. } = self;
-        if let Some(entries) = run.finish()? {
-            commit.add_run(&entries)?;
-        }
-        Ok(commit.finish(tree, summary, lines)?)
+        Ok(self.commit.finish(tree, summary, lines)?)
     }
 }
 
@@ -785,7 +776,6 @@ impl<'m> RowsNext<'_, '_, 'm> {
         let stage = stage_byte(row.phase.stage);
         let input = RowIn { key: row.key, out: row.out, file, stage, wave: row.phase.wave, flags: row.flags, source: row.source, findings: row.findings, record: row.record };
         self.commit.put_row_from(task, &input, self.reads.as_slice(), self.defines.as_slice(), from)?;
-        self.run.row_reads(task, old, self.reads.as_slice());
         self.recount(name, old, Some((stage, row.flags, row.key, row.findings)))
     }
 
@@ -854,7 +844,7 @@ mod dictionary_tests {
     fn segment<'b>(writes: &'b [Write], one: &SegmentRef) -> Option<&'b [u8]> {
         writes.iter().find_map(|write| match write {
             Write::Segment { at, bytes } if at == one => Some(bytes.as_slice()),
-            _ => None,
+            Write::Segment { .. } | Write::Root { .. } => None,
         })
     }
 
@@ -1023,7 +1013,7 @@ impl<'w, 'a> RowsFolded<'w, 'a> {
                     let record = match (close.records)(name) {
                         Some(RowPayload::Stored(key)) if key != Key::default() => key,
                         Some(RowPayload::NoPayload) => Key::default(),
-                        _ => return Err(LastError::RowPayload { task: *name }),
+                        Some(RowPayload::Stored(_)) | None => return Err(LastError::RowPayload { task: *name }),
                     };
                     let put = next_row(row, self.work.owed_tasks.get(name), record);
                     next.put_from(*name, &put, row.reads.iter().map(|(id, _)| *id), &row.defines, Serial(generations.row(row).0))?;
