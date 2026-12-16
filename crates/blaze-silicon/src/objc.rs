@@ -8,7 +8,8 @@
 //! arguments land in the exact AAPCS64 registers. Indirect results use `x8`,
 //! while homogeneous floating-point aggregates such as CGRect return in FP registers.
 
-use core::ffi::{CStr, c_char, c_int, c_uint, c_void};
+use core::ffi::{CStr, c_char, c_int, c_void};
+use core::sync::atomic::{AtomicPtr, Ordering};
 
 use crate::error::{ErrorMsg, FixedMsg};
 
@@ -39,7 +40,7 @@ pub(crate) struct MachTimebaseInfo {
 }
 
 /// `RTLD_NOW | RTLD_GLOBAL` on macOS (`0x2 | 0x8`).
-pub(crate) const RTLD_NOW_GLOBAL: c_int = 0x2 | 0x8;
+const RTLD_NOW_GLOBAL: c_int = 0x2 | 0x8;
 
 /// POSIX `open(2)` flags on macOS (`<sys/fcntl.h>`).
 pub(crate) const O_RDONLY: c_int = 0x0000;
@@ -59,6 +60,7 @@ const POSIX_PATH_CAP: usize = 1024;
 /// POSIX `errno` values on macOS (`<sys/errno.h>`).
 pub(crate) const EINTR: c_int = 4;
 pub(crate) const EEXIST: c_int = 17;
+const ENOENT: c_int = 2;
 
 /// `NSUTF8StringEncoding` from Foundation.
 const NS_UTF8_STRING_ENCODING: usize = 4;
@@ -101,7 +103,8 @@ unsafe extern "C" {
 }
 
 unsafe extern "C" {
-    pub(crate) fn dlopen(path: *const c_char, mode: c_int) -> *mut c_void;
+    fn dlopen(path: *const c_char, mode: c_int) -> *mut c_void;
+    fn dlclose(handle: *mut c_void) -> c_int;
     pub(crate) fn dlerror() -> *const c_char;
     pub(crate) fn mach_absolute_time() -> u64;
     pub(crate) fn mach_timebase_info(info: *mut MachTimebaseInfo) -> c_int;
@@ -120,15 +123,97 @@ unsafe extern "C" {
     fn rmdir(path: *const c_char) -> c_int;
 }
 
+/// Keep each system framework loaded for as long as its registered classes and
+/// function pointers can be used, with a single process-lifetime loader reference.
+pub(crate) struct Framework {
+    path: &'static CStr,
+    handle: AtomicPtr<c_void>,
+}
+
+impl Framework {
+    pub(crate) const fn new(path: &'static CStr) -> Self {
+        Self { path, handle: AtomicPtr::new(core::ptr::null_mut()) }
+    }
+
+    pub(crate) fn load(&'static self) -> *mut c_void {
+        let cached = self.handle.load(Ordering::Acquire);
+        if !cached.is_null() {
+            return cached;
+        }
+        // SAFETY: The path names a system framework and is permanently NUL-terminated.
+        // Do not hold locks across dlopen, which may run framework initializers.
+        let loaded = unsafe { dlopen(self.path.as_ptr(), RTLD_NOW_GLOBAL) };
+        if loaded.is_null() {
+            return loaded;
+        }
+        match self.handle.compare_exchange(
+            core::ptr::null_mut(),
+            loaded,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => loaded,
+            Err(winner) => {
+                // SAFETY: Only release our successful dlopen. The winner owns
+                // a separate loader reference even when both handles compare equal.
+                let rc = unsafe { dlclose(loaded) };
+                assert_eq!(rc, 0, "failed to balance concurrent framework load");
+                winner
+            }
+        }
+    }
+}
+
+/// Owns one +1 Objective-C reference, or nil. Initializers consume the
+/// reference passed to them, so transfer it with `into_raw` before `init`.
+pub(crate) struct OwnedId(pub(crate) Id);
+
+impl OwnedId {
+    #[inline]
+    pub(crate) fn into_raw(mut self) -> Id {
+        let raw = self.0;
+        self.0 = core::ptr::null_mut();
+        raw
+    }
+}
+
+impl Drop for OwnedId {
+    fn drop(&mut self) {
+        // SAFETY: Each owner holds exactly one +1 reference or nil after transfer.
+        unsafe { release(self.0) };
+    }
+}
+
+/// Sole obligation to end an active, autoreleased Metal command encoder.
+/// Drop before committing its command buffer or draining its enclosing pool.
+pub(crate) struct Encoder(pub(crate) Id);
+
+impl Drop for Encoder {
+    fn drop(&mut self) {
+        // SAFETY: The encoder remains live in the enclosing pool. This guard
+        // uniquely ends it on normal exit, early return, and Rust unwinding.
+        unsafe { msg0::<()>(self.0, sel(c"endEncoding")) };
+    }
+}
+
 /// RAII Objective-C autorelease pool guard (`objc_autoreleasePoolPush` / `Pop`).
 ///
 /// `!Send` and `!Sync` because autorelease pools are strictly thread-local stacks.
 pub struct AutoreleasePool(*mut c_void);
 
 impl AutoreleasePool {
-    /// Pushes a new Objective-C autorelease pool on the current thread.
+    /// Drain autoreleased objects after the callback, including on unwind.
+    /// Keep ownership of the token private so nested callbacks cannot pop the
+    /// outer pool first and leave the inner pool with an invalid token.
     #[inline]
-    pub fn new() -> Self {
+    pub fn with<R>(body: impl FnOnce() -> R) -> R {
+        let _pool = Self::new();
+        body()
+    }
+
+    /// Bind to a local for one lexical scope, never move it out of that scope.
+    #[inline]
+    pub(crate) fn new() -> Self {
         // SAFETY: `objc_autoreleasePoolPush` initializes a thread-local pool frame and returns
         // an opaque token to be balanced by `objc_autoreleasePoolPop` on the same thread.
         let token = unsafe { objc_autoreleasePoolPush() };
@@ -136,18 +221,11 @@ impl AutoreleasePool {
     }
 }
 
-impl Default for AutoreleasePool {
-    #[inline]
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl Drop for AutoreleasePool {
     #[inline]
     fn drop(&mut self) {
-        // SAFETY: `self.0` was returned by `objc_autoreleasePoolPush` on this thread and
-        // `AutoreleasePool` is `!Send`, so popping it on drop is properly nested.
+        // SAFETY: The token came from this thread's push. All constructors
+        // bind the !Send guard locally, so nested pools have already popped.
         unsafe { objc_autoreleasePoolPop(self.0) };
     }
 }
@@ -424,12 +502,14 @@ pub(crate) fn ns_mutable_array() -> Id {
 /// Inserts `(key, val)` into an `NSMutableDictionary`.
 ///
 /// # Safety
-/// If non-null, `dict` must be a valid `NSMutableDictionary*` and `key`/`val` valid ObjC objects.
+/// If non-null, `dict` must be a valid `NSMutableDictionary*`, `key` a live
+/// object conforming to NSCopying, and `val` a live Objective-C object.
 pub(crate) unsafe fn dict_set_object(dict: Id, key: Id, val: Id) {
     if dict.is_null() || key.is_null() || val.is_null() {
         return;
     }
-    // SAFETY: Caller guarantees `dict` is a valid `NSMutableDictionary` and `key`/`val` are valid ObjC objects.
+    // SAFETY: The mutable dictionary copies the caller's NSCopying key and
+    // retains the live value. All three objects are non-nil.
     unsafe { msg2::<Id, Id, ()>(dict, sel(c"setObject:forKey:"), val, key) };
 }
 
@@ -526,16 +606,15 @@ pub(crate) unsafe fn error_description(err: Id, fallback_context: &str) -> Error
     msg
 }
 
-/// Opens a file with `O_WRONLY | O_CREAT | O_TRUNC` and mode `0o644` (explicit `c_uint` for
-/// arm64 variadic C ABI promotion).
+/// Opens a file with `O_WRONLY | O_CREAT | O_TRUNC` and mode `0o644`.
 ///
 /// # Safety
 /// `path_nul` must point to a valid NUL-terminated C path string.
 pub(crate) unsafe fn posix_open_create_trunc(path_nul: *const c_char) -> c_int {
     let flags = O_WRONLY | O_CREAT | O_TRUNC;
-    let mode: c_uint = 0o644;
-    // SAFETY: `path_nul` is a valid NUL-terminated path; `mode` is promoted to `c_uint` matching
-    // POSIX variadic `open(const char*, int, ...)`.
+    let mode: c_int = 0o644;
+    // SAFETY: The caller provides a valid NUL-terminated path. Darwin mode_t
+    // is unsigned short, promoted to int for the variadic argument.
     unsafe { open(path_nul, flags, mode) }
 }
 
@@ -583,7 +662,6 @@ pub(crate) fn remove_test_archive(dir: &str, archive: Option<&str>) -> Result<()
         let c_path = copy_path_nul(path, &mut buf)?;
         // SAFETY: c_path points to a NUL-terminated filename in buf.
         if unsafe { unlink(c_path) } != 0 {
-            const ENOENT: c_int = 2;
             let errno = last_errno();
             if errno != ENOENT {
                 return Err(ErrorMsg::from_fmt(format_args!("unlink('{path}') failed with errno={errno}")));
@@ -604,7 +682,14 @@ pub(crate) fn posix_path_exists(path: &str) -> Result<bool, ErrorMsg> {
     let c_path = copy_path_nul(path, &mut buf)?;
     // SAFETY: `c_path` points to a valid NUL-terminated path inside `buf` for the duration of `access(2)`.
     let rc = unsafe { access(c_path, F_OK) };
-    Ok(rc == 0)
+    if rc == 0 {
+        return Ok(true);
+    }
+    let errno = last_errno();
+    if errno == ENOENT {
+        return Ok(false);
+    }
+    Err(ErrorMsg::from_fmt(format_args!("access('{path}') failed with errno={errno}")))
 }
 
 /// Ensures directory `path` exists via POSIX `access(F_OK)` + `mkdir(path, 0o755)`.
@@ -658,10 +743,15 @@ pub(crate) fn posix_file_size(path: &str) -> Result<usize, ErrorMsg> {
     let end = unsafe { lseek(fd, 0, SEEK_END) };
     let seek_err = if end < 0 { last_errno() } else { 0 };
     // SAFETY: `fd` is a valid open file descriptor exclusively owned by this function.
-    let _ = unsafe { close(fd) };
+    let close_rc = unsafe { close(fd) };
     if end < 0 {
         return Err(ErrorMsg::from_fmt(format_args!(
             "lseek('{path}', 0, SEEK_END) failed with errno={seek_err}"
+        )));
+    }
+    if close_rc != 0 {
+        return Err(ErrorMsg::from_fmt(format_args!(
+            "close('{path}') failed with errno={}", last_errno()
         )));
     }
     usize::try_from(end).map_err(|_| ErrorMsg::from_str_trunc("file size overflows usize"))

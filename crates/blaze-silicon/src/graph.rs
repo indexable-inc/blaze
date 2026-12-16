@@ -9,7 +9,7 @@ use core::mem::MaybeUninit;
 
 use crate::abi::Pod;
 use crate::error::{ErrorMsg, SiliconError};
-use crate::metal::{MetalBuf, MetalBuffer, MetalDevice, MetalTexFormat, MetalTexture2d};
+use crate::metal::{MetalBuf, MetalBuffer, MetalDevice, MetalSliceGuard, MetalTexFormat, MetalTexture2d};
 use crate::rt::MetalAccelStruct;
 use crate::window::{FRAME_RING_LEN, FramePresentTiming, LiveMetalWindow, RtComputePass};
 
@@ -300,15 +300,22 @@ impl<T: Pod + Default, const N: usize> ReadbackRing<T, N> {
     /// acquire the live window's ring slot at depth three). Frame arithmetic
     /// alone cannot establish GPU completion. Use `read_latest_sync` for depth zero.
     #[inline]
-    pub fn read_completed(&self, frame_idx: u64, in_flight_depth: u64) -> Option<&[T]> {
+    pub fn read_completed(
+        &self,
+        frame_idx: u64,
+        in_flight_depth: u64,
+    ) -> Option<MetalSliceGuard<'_, T>> {
         let slot = Self::read_slot_index(frame_idx, in_flight_depth)?;
-        Some(self.slots[slot].as_slice())
+        match self.slots[slot].try_borrow_slice() {
+            Ok(guard) => Some(guard),
+            Err(_) => None,
+        }
     }
 
     /// Reads the slice written by synchronous headless dispatch `frame_idx` (`frame_idx % N`).
     #[inline]
-    pub fn read_latest_sync(&self, frame_idx: u64) -> &[T] {
-        self.slots[Self::write_slot_index(frame_idx)].as_slice()
+    pub fn read_latest_sync(&self, frame_idx: u64) -> MetalSliceGuard<'_, T> {
+        self.slots[Self::write_slot_index(frame_idx)].borrow_slice()
     }
 
     /// Number of `T` elements per ring slot.
@@ -385,8 +392,9 @@ impl<'a, const MAX_PASSES: usize> PassGraph<'a, MAX_PASSES> {
     /// Views the recorded passes in execution order as a contiguous slice.
     #[inline]
     pub fn as_slice(&self) -> &[RtComputePass<'a>] {
-        // SAFETY: `MaybeUninit<RtComputePass<'a>>` is `#[repr(transparent)]` over `RtComputePass<'a>`,
-        // and `push` guarantees elements `0..self.len` are all initialized.
+        // SAFETY: MaybeUninit has the size and alignment of its element.
+        // push initializes the entire prefix before increasing len, and
+        // the borrow prevents that prefix being overwritten during access.
         unsafe {
             core::slice::from_raw_parts(self.passes.as_ptr().cast::<RtComputePass<'a>>(), self.len)
         }

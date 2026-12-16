@@ -19,8 +19,6 @@
 //!   out-of-range/misaligned `GpuAddr`s, exhausted wave budgets, and non-macOS hosts return typed
 //!   [`SiliconError`]s.
 
-use core::marker::PhantomData;
-
 use crate::abi::{
     BarrierCmd, FrameAllocError, GpuAddr, GpuFrameAlloc, PipelineKey, Pod, RootPtr, UnifiedCmd,
     UnifiedCmdBuf,
@@ -29,7 +27,7 @@ use crate::error::{ErrorMsg, SiliconError};
 use crate::metal::{MetalBuffer, MetalDevice, MetalDispatchTiming, MetalKernel};
 
 #[cfg(target_os = "macos")]
-use crate::objc::{self, AutoreleasePool, Id, MtlSize, msg0, msg1, msg2, msg3, release, sel};
+use crate::objc::{self, AutoreleasePool, Encoder, Id, MtlSize, msg0, msg1, msg2, msg3, release, sel};
 
 /// `MTLBarrierScopeBuffers` (`1 << 0`) from `<Metal/MTLCommandEncoder.h>`.
 pub const MTL_BARRIER_SCOPE_BUFFERS: usize = 1 << 0;
@@ -47,14 +45,6 @@ pub const MAX_TIMELINE_COUNTERS: usize = 16;
 /// `MTLResourceUsageRead | MTLResourceUsageWrite` (`1 | 2`).
 #[cfg(target_os = "macos")]
 const MTL_RESOURCE_USAGE_READ_WRITE: usize = 1 | 2;
-
-#[cfg(target_os = "macos")]
-#[derive(Clone, Copy)]
-struct FrameBacking {
-    raw: Id,
-    base: GpuAddr,
-    len_bytes: usize,
-}
 
 /// RAII guard for a (+1) retained `MTLSharedEvent` handle on macOS.
 #[cfg(target_os = "macos")]
@@ -167,7 +157,7 @@ impl MetalFrameBuffer {
 
     /// Wraps an existing `StorageModeShared` [`MetalBuffer`] after verifying a non-zero capacity
     /// and a valid non-null 64-bit GPU virtual address.
-    pub fn from_buffer(buffer: MetalBuffer) -> Result<Self, SiliconError> {
+    pub fn from_buffer(mut buffer: MetalBuffer) -> Result<Self, SiliconError> {
         if buffer.len_bytes() == 0 {
             return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
                 "MetalFrameBuffer requires len_bytes > 0",
@@ -178,6 +168,13 @@ impl MetalFrameBuffer {
                 "MetalFrameBuffer requires a non-null 64-bit Metal GPU virtual address",
             )));
         }
+        if buffer.is_gpu_in_flight() {
+            return Err(SiliconError::MetalBufferFailed(ErrorMsg::from_str_trunc(
+                "MetalFrameBuffer backing storage is still in flight",
+            )));
+        }
+        buffer.reclaim_for_gpu();
+        buffer.check_gpu_bind()?;
         Ok(Self { buffer })
     }
 
@@ -207,22 +204,11 @@ impl MetalFrameBuffer {
 
     /// Begins a new frame at byte offset `0`, returning a [`MetalFrameScope`] whose `'frame`
     /// lifetime binds every allocated [`RootPtr<'frame, T>`] and [`UnifiedCmdBuf<'frame, N>`]
-    /// to this frame buffer.
+    /// to this frame buffer. Panics if a prior command still holds the buffer.
     #[inline]
     pub fn begin_frame(&mut self) -> MetalFrameScope<'_> {
-        let base_gpu_addr = GpuAddr::new(self.buffer.gpu_address());
-        let len_bytes = self.buffer.len_bytes();
-        #[cfg(target_os = "macos")]
-        let raw_buffer = self.buffer.raw_buffer();
-        let storage = self.buffer.as_mut_slice::<u8>();
-        MetalFrameScope {
-            alloc: GpuFrameAlloc::new(storage, base_gpu_addr),
-            #[cfg(target_os = "macos")]
-            raw_buffer,
-            base_gpu_addr,
-            len_bytes,
-            _buffer_borrow: PhantomData,
-        }
+        assert!(!self.buffer.is_gpu_in_flight(), "cannot begin a frame while GPU work is in flight");
+        MetalFrameScope { alloc: GpuFrameAlloc::from_metal(&mut self.buffer) }
     }
 }
 
@@ -234,11 +220,6 @@ impl MetalFrameBuffer {
 /// bump writes while the GPU executes the frame's command buffer.
 pub struct MetalFrameScope<'frame> {
     alloc: GpuFrameAlloc<'frame>,
-    #[cfg(target_os = "macos")]
-    raw_buffer: Id,
-    base_gpu_addr: GpuAddr,
-    len_bytes: usize,
-    _buffer_borrow: PhantomData<&'frame MetalBuffer>,
 }
 
 impl<'frame> MetalFrameScope<'frame> {
@@ -276,6 +257,8 @@ impl<'frame> MetalFrameScope<'frame> {
     }
 
     /// Borrows the underlying [`GpuFrameAlloc<'frame>`] directly.
+    /// Reading its written bytes requires [`Self::reclaim_for_gpu`] before submission.
+    /// Replacing the allocator with a CPU slice prevents Metal submission.
     #[inline]
     pub fn alloc_raw(&mut self) -> &mut GpuFrameAlloc<'frame> {
         &mut self.alloc
@@ -290,13 +273,13 @@ impl<'frame> MetalFrameScope<'frame> {
     /// Base 64-bit GPU virtual address of byte `0` of this frame buffer.
     #[inline]
     pub const fn base_gpu_addr(&self) -> GpuAddr {
-        self.base_gpu_addr
+        self.alloc.base_gpu_addr()
     }
 
     /// Total byte capacity of the backing frame buffer.
     #[inline]
     pub const fn capacity(&self) -> usize {
-        self.len_bytes
+        self.alloc.capacity()
     }
 
     /// Number of bytes bumped so far in this frame.
@@ -312,24 +295,24 @@ impl<'frame> MetalFrameScope<'frame> {
     }
 
     /// Slice of all bytes written into the unified frame buffer so far.
+    /// Call [`Self::reclaim_for_gpu`] after the last read before submitting this frame.
     #[inline]
     pub fn written_bytes(&self) -> &[u8] {
         self.alloc.written_bytes()
+    }
+
+    /// Ends unscoped reads of this frame, including reads through [`Self::alloc_raw`].
+    pub fn reclaim_for_gpu(&mut self) {
+        self.alloc.reclaim_for_gpu();
     }
 
     /// Resolves a GPU virtual address allocated in this frame to its byte offset inside the
     /// backing [`MetalBuffer`], or `None` if outside `[base, base + used)`.
     #[inline]
     pub fn offset_of(&self, addr: GpuAddr) -> Option<usize> {
-        let delta = addr.raw().checked_sub(self.base_gpu_addr.raw())?;
+        let delta = addr.raw().checked_sub(self.base_gpu_addr().raw())?;
         let offset = u64_to_usize_checked(delta)?;
         (offset < self.alloc.used()).then_some(offset)
-    }
-
-    #[cfg(target_os = "macos")]
-    #[inline]
-    fn raw_buffer(&self) -> Id {
-        self.raw_buffer
     }
 }
 
@@ -833,13 +816,16 @@ impl MetalDevice {
         resident_buffers: &[&MetalBuffer],
         config: UnifiedExecConfig,
     ) -> Result<UnifiedExecStats, SiliconError> {
-        self.execute_unified_raw(
+        // alloc_raw permits replacing the allocator. Only lease the actual backing
+        // buffer, and refuse a caller-provided CPU slice even if its address matches.
+        let buffer = frame.alloc.metal_buffer().ok_or_else(|| {
+            SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
+                "unified frame allocator has no Metal backing buffer",
+            ))
+        })?;
+        self.execute_unified_slice_with_config(
             cmd_buf.commands(),
-            FrameBacking {
-                raw: frame.raw_buffer(),
-                base: frame.base_gpu_addr(),
-                len_bytes: frame.capacity(),
-            },
+            buffer,
             pipelines,
             resident_buffers,
             config,
@@ -890,44 +876,8 @@ impl MetalDevice {
         resident_buffers: &[&MetalBuffer],
         config: UnifiedExecConfig,
     ) -> Result<UnifiedExecStats, SiliconError> {
-        self.execute_unified_raw(
-            cmds,
-            FrameBacking {
-                raw: frame_buffer.raw_buffer(),
-                base: GpuAddr::new(frame_buffer.gpu_address()),
-                len_bytes: frame_buffer.len_bytes(),
-            },
-            pipelines,
-            resident_buffers,
-            config,
-        )
-    }
-
-    /// Refuses cleanly on non-macOS hosts (Rule 3: zero silent fallbacks).
-    #[cfg(not(target_os = "macos"))]
-    pub fn execute_unified_slice_with_config(
-        &self,
-        _cmds: &[UnifiedCmd],
-        _frame_buffer: &MetalBuffer,
-        _pipelines: &[UnifiedPipeline<'_>],
-        _resident_buffers: &[&MetalBuffer],
-        _config: UnifiedExecConfig,
-    ) -> Result<UnifiedExecStats, SiliconError> {
-        Err(SiliconError::UnsupportedPlatform(ErrorMsg::from_str_trunc(
-            "UnifiedCmdBuf Metal execution requires macOS",
-        )))
-    }
-
-    #[cfg(target_os = "macos")]
-    fn execute_unified_raw(
-        &self,
-        cmds: &[UnifiedCmd],
-        frame: FrameBacking,
-        pipelines: &[UnifiedPipeline<'_>],
-        resident_buffers: &[&MetalBuffer],
-        config: UnifiedExecConfig,
-    ) -> Result<UnifiedExecStats, SiliconError> {
-        let FrameBacking { raw: frame_raw, base: frame_base, len_bytes: frame_len_bytes } = frame;
+        let frame_base = frame_buffer.gpu_addr();
+        let frame_len_bytes = frame_buffer.len_bytes();
         // Reject duplicate PipelineKeys up front so dispatch lookup is always unambiguous.
         for (i, pi) in pipelines.iter().enumerate() {
             for pj in pipelines.iter().skip(i + 1) {
@@ -946,6 +896,12 @@ impl MetalDevice {
             config,
         )?;
 
+        let mut leases = crate::metal::SyncLeases::new();
+        leases.bind(frame_buffer)?;
+        for &buffer in resident_buffers {
+            leases.bind(buffer)?;
+        }
+        let frame_raw = frame_buffer.raw_buffer();
         let _pool = AutoreleasePool::new();
         let host_start = objc::monotonic_ns();
 
@@ -961,7 +917,7 @@ impl MetalDevice {
         let mut shared_events: [Option<(GpuAddr, OwnedEvent)>; MAX_TIMELINE_COUNTERS] =
             core::array::from_fn(|_| None);
         let mut event_count = 0usize;
-        let mut active_enc: Option<Id> = None;
+        let mut active_enc: Option<Encoder> = None;
 
         let mut dispatches_encoded = 0u32;
         let mut waves_spawned = 0u32;
@@ -973,11 +929,11 @@ impl MetalDevice {
         // Opens a compute encoder lazily and declares `frame_raw` + all `resident_buffers`
         // resident on the GPU page tables so 64-bit `device T*` pointers inside `[[buffer(0)]]`
         // dereference cleanly on Apple Silicon.
-        let ensure_encoder = |active_enc: &mut Option<Id>,
+        let ensure_encoder = |active_enc: &mut Option<Encoder>,
                               encoders_opened: &mut u32|
          -> Result<Id, SiliconError> {
-            if let Some(enc) = *active_enc {
-                return Ok(enc);
+            if let Some(enc) = active_enc.as_ref() {
+                return Ok(enc.0);
             }
             // SAFETY: `cmd_buf` is a live `id<MTLCommandBuffer>` with no active encoder;
             // `-computeCommandEncoder` returns an autoreleased `id<MTLComputeCommandEncoder>`.
@@ -987,6 +943,7 @@ impl MetalDevice {
                     "MTLCommandBuffer::computeCommandEncoder returned nil",
                 )));
             }
+            *active_enc = Some(Encoder(enc));
             // SAFETY: `enc` and `frame_raw` are valid Metal objects; declares frame buffer
             // resident for any self-referential 64-bit pointers stored inside root structs.
             unsafe {
@@ -1009,16 +966,8 @@ impl MetalDevice {
                     );
                 }
             }
-            *active_enc = Some(enc);
             *encoders_opened += 1;
             Ok(enc)
-        };
-
-        let close_encoder = |active_enc: &mut Option<Id>| {
-            if let Some(enc) = active_enc.take() {
-                // SAFETY: `enc` is the currently active `MTLComputeCommandEncoder` on `cmd_buf`.
-                unsafe { msg0::<()>(enc, sel(c"endEncoding")) };
-            }
         };
 
         let get_or_create_event = |counter_addr: GpuAddr,
@@ -1054,18 +1003,11 @@ impl MetalDevice {
             match *cmd {
                 UnifiedCmd::Dispatch { pipeline_id, root, groups } => {
                     let Some(pipeline) = pipelines.iter().find(|p| p.key == pipeline_id) else {
-                        close_encoder(&mut active_enc);
                         return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
                             "unknown PipelineKey during dispatch encoding",
                         )));
                     };
-                    let offset = match resolve_root_offset(root, frame_base, frame_len_bytes) {
-                        Ok(off) => off,
-                        Err(e) => {
-                            close_encoder(&mut active_enc);
-                            return Err(e);
-                        }
-                    };
+                    let offset = resolve_root_offset(root, frame_base, frame_len_bytes)?;
                     let enc = ensure_encoder(&mut active_enc, &mut encoders_opened)?;
                     let tg_grid = MtlSize {
                         width: u32_to_usize(groups[0]),
@@ -1103,18 +1045,11 @@ impl MetalDevice {
                 }
                 UnifiedCmd::SpawnWave { kernel_id, root, budget_remaining: _ } => {
                     let Some(pipeline) = pipelines.iter().find(|p| p.key == kernel_id) else {
-                        close_encoder(&mut active_enc);
                         return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
                             "unknown PipelineKey during SpawnWave encoding",
                         )));
                     };
-                    let offset = match resolve_root_offset(root, frame_base, frame_len_bytes) {
-                        Ok(off) => off,
-                        Err(e) => {
-                            close_encoder(&mut active_enc);
-                            return Err(e);
-                        }
-                    };
+                    let offset = resolve_root_offset(root, frame_base, frame_len_bytes)?;
                     let enc = ensure_encoder(&mut active_enc, &mut encoders_opened)?;
                     let tg_grid = MtlSize {
                         width: u32_to_usize(pipeline.wave_groups[0]),
@@ -1152,17 +1087,17 @@ impl MetalDevice {
                 }
                 UnifiedCmd::Barrier(barrier) => {
                     let scope = barrier_metal_scope(barrier);
-                    if let Some(enc) = active_enc.filter(|_| scope != 0) {
+                    if let Some(enc) = active_enc.as_ref().filter(|_| scope != 0) {
                         // SAFETY: `enc` is an active `MTLComputeCommandEncoder` and `scope` is
                         // `MTLBarrierScopeBuffers | MTLBarrierScopeTextures` (valid in compute).
                         unsafe {
-                            msg1::<usize, ()>(enc, sel(c"memoryBarrierWithScope:"), scope);
+                            msg1::<usize, ()>(enc.0, sel(c"memoryBarrierWithScope:"), scope);
                         }
                         barriers_encoded += 1;
                     }
                 }
                 UnifiedCmd::SignalAfter(sig) => {
-                    close_encoder(&mut active_enc);
+                    drop(active_enc.take());
                     let ev =
                         get_or_create_event(sig.counter_addr, &mut shared_events, &mut event_count)?;
                     // SAFETY: No command encoder is active on `cmd_buf`; `ev` is a live
@@ -1178,7 +1113,7 @@ impl MetalDevice {
                     timeline_signals += 1;
                 }
                 UnifiedCmd::WaitBefore(sig) => {
-                    close_encoder(&mut active_enc);
+                    drop(active_enc.take());
                     let ev =
                         get_or_create_event(sig.counter_addr, &mut shared_events, &mut event_count)?;
                     // SAFETY: No command encoder is active on `cmd_buf`; `ev` is a live
@@ -1198,7 +1133,6 @@ impl MetalDevice {
                 | UnifiedCmd::SetDynamicState(_)
                 | UnifiedCmd::SetDepthStencil(_)
                 | UnifiedCmd::SetBlendState(_) => {
-                    close_encoder(&mut active_enc);
                     return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
                         "raster-only UnifiedCmd rejected by compute Metal executor",
                     )));
@@ -1206,10 +1140,13 @@ impl MetalDevice {
             }
         }
 
-        close_encoder(&mut active_enc);
+        drop(active_enc);
 
-        // SAFETY: All encoders have ended and cmd_buf has not yet been committed.
-        let command = unsafe { crate::metal::commit_command(cmd_buf, host_start) };
+        // SAFETY: All encoders have ended, cmd_buf is uncommitted, and the stack
+        // leases above outlive both the command's wait and its unwind cleanup.
+        let command = unsafe {
+            crate::metal::commit_command(cmd_buf, host_start, crate::metal::AsyncLeases::new())
+        };
         let timing = command.wait_and_finish_optional_timing()?;
 
         let mut last_signaled_token = 0u64;
@@ -1233,6 +1170,21 @@ impl MetalDevice {
             encoders_opened,
             timing,
         })
+    }
+
+    /// Refuses cleanly on non-macOS hosts (Rule 3: zero silent fallbacks).
+    #[cfg(not(target_os = "macos"))]
+    pub fn execute_unified_slice_with_config(
+        &self,
+        _cmds: &[UnifiedCmd],
+        _frame_buffer: &MetalBuffer,
+        _pipelines: &[UnifiedPipeline<'_>],
+        _resident_buffers: &[&MetalBuffer],
+        _config: UnifiedExecConfig,
+    ) -> Result<UnifiedExecStats, SiliconError> {
+        Err(SiliconError::UnsupportedPlatform(ErrorMsg::from_str_trunc(
+            "UnifiedCmdBuf Metal execution requires macOS",
+        )))
     }
 }
 

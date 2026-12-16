@@ -244,6 +244,13 @@ impl FrameAllocError {
     }
 }
 
+// A live frame cannot retain a mutable slice while a command accesses its bytes. Keep
+// the buffer itself borrowed and map only for individual host operations.
+enum FrameStorage<'frame> {
+    Slice(&'frame mut [u8]),
+    Metal(&'frame mut crate::metal::MetalBuffer),
+}
+
 /// Deterministic per-frame bump allocator over caller-owned memory paired with its GPU base
 /// virtual address.
 ///
@@ -251,7 +258,7 @@ impl FrameAllocError {
 /// whole when the allocator (and every [`RootPtr`] referencing `'frame`) goes out of scope at
 /// frame end — zero heap allocations, zero per-object frees.
 pub struct GpuFrameAlloc<'frame> {
-    storage: &'frame mut [u8],
+    storage: FrameStorage<'frame>,
     base_gpu_addr: GpuAddr,
     cursor: usize,
 }
@@ -263,7 +270,26 @@ impl<'frame> GpuFrameAlloc<'frame> {
     /// Creates a new frame bump allocator over `storage` mapped at `base_gpu_addr` on the GPU.
     #[inline]
     pub fn new(storage: &'frame mut [u8], base_gpu_addr: GpuAddr) -> Self {
-        Self { storage, base_gpu_addr, cursor: 0 }
+        Self { storage: FrameStorage::Slice(storage), base_gpu_addr, cursor: 0 }
+    }
+
+    pub(crate) fn from_metal(buffer: &'frame mut crate::metal::MetalBuffer) -> Self {
+        buffer.reclaim_for_gpu();
+        Self { base_gpu_addr: buffer.gpu_addr(), storage: FrameStorage::Metal(buffer), cursor: 0 }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn metal_buffer(&self) -> Option<&crate::metal::MetalBuffer> {
+        match &self.storage {
+            FrameStorage::Slice(_) => None,
+            FrameStorage::Metal(buffer) => Some(buffer),
+        }
+    }
+
+    pub(crate) fn reclaim_for_gpu(&mut self) {
+        if let FrameStorage::Metal(buffer) = &mut self.storage {
+            buffer.reclaim_for_gpu();
+        }
     }
 
     /// Base virtual GPU address of byte `0` of the backing slice.
@@ -281,22 +307,26 @@ impl<'frame> GpuFrameAlloc<'frame> {
     /// Total byte capacity of the backing slice.
     #[inline]
     pub const fn capacity(&self) -> usize {
-        self.storage.len()
+        match &self.storage {
+            FrameStorage::Slice(bytes) => bytes.len(),
+            FrameStorage::Metal(buffer) => buffer.len_bytes(),
+        }
     }
 
     /// Remaining unallocated bytes in the backing slice.
     #[inline]
     pub const fn remaining(&self) -> usize {
-        self.storage.len() - self.cursor
+        self.capacity() - self.cursor
     }
 
     /// Slice of all bytes written so far in this frame.
     #[inline]
     pub fn written_bytes(&self) -> &[u8] {
-        match self.storage.get(..self.cursor) {
-            Some(s) => s,
-            None => self.storage,
-        }
+        let bytes: &[u8] = match &self.storage {
+            FrameStorage::Slice(bytes) => bytes,
+            FrameStorage::Metal(buffer) => buffer.as_slice(),
+        };
+        &bytes[..self.cursor]
     }
 
     /// Bump-allocates a [`Pod`] root struct from its raw bytes at the requested power-of-two
@@ -345,7 +375,7 @@ impl<'frame> GpuFrameAlloc<'frame> {
             requested: total,
             available,
         })?;
-        if end > self.storage.len() {
+        if end > self.capacity() {
             return Err(FrameAllocError::OutOfMemory { requested: total, available });
         }
 
@@ -354,12 +384,12 @@ impl<'frame> GpuFrameAlloc<'frame> {
             .map_err(|_| FrameAllocError::AddressOverflow)?;
         aligned_gpu.checked_add(last).ok_or(FrameAllocError::AddressOverflow)?;
         let start = self.cursor + pad;
-        self.storage[self.cursor..start].fill(0);
-        let dst = self
-            .storage
-            .get_mut(start..end)
-            .ok_or(FrameAllocError::OutOfMemory { requested: total, available })?;
-        dst.copy_from_slice(value_bytes);
+        let bytes: &mut [u8] = match &mut self.storage {
+            FrameStorage::Slice(bytes) => bytes,
+            FrameStorage::Metal(buffer) => buffer.as_mut_slice(),
+        };
+        bytes[self.cursor..start].fill(0);
+        bytes[start..end].copy_from_slice(value_bytes);
         self.cursor = end;
 
         Ok(RootPtr::from_addr(GpuAddr(aligned_gpu)))

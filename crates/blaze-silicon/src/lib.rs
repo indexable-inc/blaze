@@ -4,8 +4,7 @@
 //! - Strictly `#![no_std]` and `#![deny(blaze::std_use)]`.
 //! - Zero silent CPU fallbacks (Rule 3): every unavailable device, MSL compile error, pipeline
 //!   error, IOSurface error, ANE error, or non-macOS host returns a typed [`SiliconError`].
-//! - All `unsafe` FFI is isolated inside `objc`, `metal`, and `ane`, with one unsafe operation
-//!   per block and an explicit `// SAFETY:` contract on every block.
+//! - Native drivers document their unsafe FFI contracts at each call site.
 
 #![no_std]
 #![feature(register_tool, custom_inner_attributes)]
@@ -74,7 +73,8 @@ pub use gpu_backend::{
 pub use metal::{
     MetalBuf, MetalBuffer, MetalDevice, MetalDeviceInfo, MetalDispatchTiming, MetalKernel,
     MetalLanguageVersion, MetalPipelineCache, MetalPipelineCacheStats,
-    MetalSlotBinding, MetalTexFormat, MetalTexture2d, MetalUniformBinding,
+    MetalSliceGuard, MetalSliceMutGuard, MetalSlotBinding, MetalTexFormat, MetalTexture2d,
+    MetalUniformBinding,
     MTL_PIPELINE_OPTION_FAIL_ON_BINARY_ARCHIVE_MISS, PIPELINE_CACHE_DIR_CAP,
 };
 #[cfg(target_os = "macos")]
