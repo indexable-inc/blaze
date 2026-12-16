@@ -205,6 +205,13 @@ fn walked(tree: &Mem, pattern: &str) -> Vec<String> {
 }
 
 #[test]
+fn deep_literal_walk_uses_the_worklist() {
+    let tree = Mem::of(&["./"]);
+    let pattern = "./".repeat(16_384);
+    assert_eq!(walked(&tree, &pattern), ["."]);
+}
+
+#[test]
 fn a_walk_is_glob_s() {
     let tree = Mem::of(&["/w/m/a/Cargo.toml", "/w/m/a/src/", "/w/m/b/", "/w/m/.c/", "/w/m/file", "/w/n/"]);
     let cases: &[(&str, &[&str])] = &[

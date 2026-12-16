@@ -86,6 +86,25 @@ fn authority_and_target_syntax() {
     }
 }
 
+#[test]
+fn rejected_addresses_keep_credentials_out_of_diagnostics() {
+    for raw in ["https://acct42:pass73@host/", "https://acct42:pass73@bad host/"] {
+        let error = Url::parse(raw).unwrap_err();
+        assert_eq!(error.url, raw);
+        let diagnostics = format!("{error} {error:?} {error:#?}");
+        assert!(!diagnostics.contains("acct42"));
+        assert!(!diagnostics.contains("pass73"));
+        assert!(format!("{error}").contains(error.why.says()));
+    }
+    let raw = "acct42:pass73@proxy:443";
+    let error = HostPort::parse(raw).unwrap_err();
+    assert_eq!(error.given.as_str(), raw);
+    let diagnostics = format!("{error} {error:?} {error:#?}");
+    assert!(!diagnostics.contains("acct42"));
+    assert!(!diagnostics.contains("pass73"));
+    assert!(format!("{error}").contains(error.why.says()));
+}
+
 /// Each hostile form, refused with the reason that names it.
 #[test]
 fn hostile_urls_are_refused_by_name() {

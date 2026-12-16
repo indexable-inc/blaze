@@ -75,13 +75,16 @@ pub(crate) fn decompress<A: Allocator + Copy>(
     size: usize,
     out: &mut Vec<u8, A>,
 ) -> Result<bool, ParquetError> {
-    if codec == codec::UNCOMPRESSED {
-        return Ok(false);
-    }
     let start = out.len();
     let end = start.checked_add(size).filter(|&n| n <= MOST_PAGE)
         .ok_or_else(|| ParquetError::TooLarge { column: column_name(name), what: "a page past 1 GiB uncompressed" })?;
     match codec {
+        codec::UNCOMPRESSED => {
+            if body.len() != size {
+                return Err(ParquetError::Corrupt { column: column_name(name), what: "an uncompressed page of inconsistent sizes" });
+            }
+            Ok(false)
+        }
         codec::LZ4_RAW => {
             if size > 64 * 1024 {
                 lz4::walk(body, size, None)

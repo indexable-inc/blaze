@@ -391,7 +391,7 @@ impl<'t, 'a> Parser<'t, 'a> {
         let Some(key) = cols.get(index) else {
             return Err(self.unexpected(self.at, Expected::ColumnName));
         };
-        let most = self.limits.most_bytes.saturating_mul(16).max(64 * 1024);
+        let most = Limits::copied_key_budget(self.text.len());
         if key.len() > most - self.copied_key_bytes {
             let len = self.copied_key_bytes.saturating_add(key.len());
             return Err(self.err(self.at, What::TooLarge { len, most }));

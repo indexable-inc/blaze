@@ -451,7 +451,7 @@ fn dictionary_indices_must_name_entries() {
     let data = write(&fields(), &[three(true)], &[], options, TestHeap).unwrap();
     let file = File::open(&data, TestHeap).unwrap();
     let at = usize::try_from(file.meta().row_groups[0].columns[2].meta.as_ref().unwrap().data_page_offset).unwrap();
-    let (_, len) = crate::meta::read_page_header(&data[at..]).unwrap();
+    let (_, len, _) = crate::meta::read_page_header(&data[at..]).unwrap();
     let mut bad = data.as_slice().to_vec();
     // Three distinct timestamps, width two, one packed group. Index three is absent.
     assert_eq!(&bad[at + len..at + len + 2], &[2, 3]);
@@ -503,14 +503,70 @@ fn only_index_pages_may_follow_the_last_chunk_value() {
 }
 
 #[test]
-fn tiny_runs_cannot_expand_into_oversized_levels_or_indices() {
+fn v2_levels_only_page_checks_rows_nulls_and_sizes() {
+    use crate::meta::{codec, encoding, page};
+    let field = Field::new("x", Type::One(Scalar::I32), true);
+    let column = Column::options([None::<i32>], TestHeap);
+    let batch = Batch::try_new(Vec::from_iter_in([field], TestHeap), Vec::from_iter_in([column], TestHeap)).unwrap();
+    let options = Options { encoding: Encoding::Plain, compression: Compression::None, ..Options::DEFAULT };
+    let data = write(batch.fields(), core::slice::from_ref(&batch), &[], options, TestHeap).unwrap();
+    for (rows, nulls, size) in [(1, 1, 2), (0, 1, 2), (1, 0, 2), (1, 1, 1), (1, 1, 3)] {
+        let (mut footer, _) = crate::read::footer(&data, TestHeap).unwrap();
+        let chunk = footer.row_groups[0].columns[0].meta.as_mut().unwrap();
+        chunk.codec = codec::ZSTD;
+        let at = usize::try_from(chunk.data_page_offset).unwrap();
+        let header = bytes(|s| {
+            s.i32(1, page::DATA_PAGE_V2);
+            s.i32(2, size);
+            s.i32(3, 2);
+            s.strukt(8, |d| {
+                d.i32(1, 1);
+                d.i32(2, nulls);
+                d.i32(3, rows);
+                d.i32(4, encoding::PLAIN);
+                d.i32(5, 2);
+                d.i32(6, 0);
+            });
+        });
+        let mut file = Vec::from_slice_in(&data[..at], TestHeap);
+        file.extend_from_slice(&header);
+        file.extend_from_slice(&[2, 0]);
+        let end = file.len();
+        chunk.total_compressed_size = i64::try_from(end - at).unwrap();
+        chunk.total_uncompressed_size = i64::try_from(header.len()).unwrap() + i64::from(size);
+        crate::meta::write_file_meta(&mut file, &footer);
+        let footer_len = u32::try_from(file.len() - end).unwrap();
+        file.extend_from_slice(&footer_len.to_le_bytes());
+        file.extend_from_slice(&crate::MAGIC);
+        let result = File::open(&file, TestHeap).unwrap().read_group(0, &[0]);
+        assert_eq!(result.is_ok(), (rows, nulls, size) == (1, 1, 2));
+    }
+}
+
+#[test]
+fn decoded_chunk_accounts_for_previous_pages_offsets_and_expanded_text() {
+    use crate::{compress::MOST_PAGE, read::{decoded_room, text_room}};
+    let rows = MOST_PAGE / 9;
+    assert_eq!(decoded_room("v", Scalar::I64, rows, rows, false), Ok(MOST_PAGE % 9));
+    assert!(decoded_room("v", Scalar::I64, rows + 1, rows + 1, false).is_err());
+    assert!(decoded_room("v", Scalar::I64, usize::MAX, 0, false).is_err());
+    let room = decoded_room("v", Scalar::Text, 3, 2, true).unwrap();
+    assert_eq!(room, MOST_PAGE - 16 - 2 - 12);
+    let left = text_room(room, room - 2, "v").unwrap();
+    assert_eq!(text_room(left, 2, "v"), Ok(0));
+    assert!(matches!(text_room(left, 3, "v"), Err(ParquetError::TooLarge { .. })));
+}
+
+#[test]
+fn tiny_runs_cannot_expand_into_oversized_levels_indices_or_values() {
     let count = 16_777_217i32;
-    for nullable in [true, false] {
-        let field = Field::new("x", Type::One(Scalar::I32), nullable);
-        let column = if nullable {
-            Column::options([None, Some(1i32)], TestHeap)
-        } else {
-            Column::values([1i32, 2], TestHeap)
+    for (nullable, boolean) in [(true, false), (false, false), (false, true)] {
+        let scalar = if boolean { Scalar::Bool } else { Scalar::I32 };
+        let field = Field::new("x", Type::One(scalar), nullable);
+        let column = match (nullable, boolean) {
+            (true, _) => Column::options([None, Some(1i32)], TestHeap),
+            (false, true) => Column::values([true, false], TestHeap),
+            (false, false) => Column::values([1i32, 2], TestHeap),
         };
         let batch = Batch::try_new(Vec::from_iter_in([field], TestHeap), Vec::from_iter_in([column], TestHeap)).unwrap();
         let encoding = if nullable { Encoding::Plain } else { Encoding::Dictionary };
@@ -522,10 +578,10 @@ fn tiny_runs_cannot_expand_into_oversized_levels_or_indices() {
         let chunk = footer.row_groups[0].columns[0].meta.as_mut().unwrap();
         chunk.num_values = i64::from(count);
         let at = usize::try_from(chunk.data_page_offset).unwrap();
-        let (mut page, _) = crate::meta::read_page_header(&data[at..]).unwrap();
+        let (mut page, _, _) = crate::meta::read_page_header(&data[at..]).unwrap();
         page.data.as_mut().unwrap().num_values = count;
-        // A five-byte run of null levels (length prefix) or index zero (width prefix).
-        let body = if nullable {
+        // Null levels or required false booleans (length prefix), or index zero (width prefix).
+        let body = if nullable || boolean {
             &[5u8, 0, 0, 0, 0x82, 0x80, 0x80, 0x10, 0][..]
         } else {
             &[1u8, 0x82, 0x80, 0x80, 0x10, 0][..]
@@ -551,6 +607,8 @@ fn tiny_runs_cannot_expand_into_oversized_levels_or_indices() {
 fn hybrid_and_delta_sections_reject_trailing_runs() {
     for (encoding, column, section_length) in [
         (Encoding::Dictionary, 0usize, true), // RLE booleans
+        (Encoding::Plain, 0, false),          // packed booleans
+        (Encoding::Plain, 7, false),          // plain text
         (Encoding::Plain, 1, true),          // definition levels
         (Encoding::Dictionary, 2, false),
         (Encoding::Delta, 2, false),
@@ -562,7 +620,7 @@ fn hybrid_and_delta_sections_reject_trailing_runs() {
         let (mut footer, end) = crate::read::footer(&data, TestHeap).unwrap();
         let chunk = footer.row_groups[0].columns[column].meta.as_mut().unwrap();
         let at = usize::try_from(chunk.data_page_offset).unwrap();
-        let (mut page, len) = crate::meta::read_page_header(&data[at..]).unwrap();
+        let (mut page, len, _) = crate::meta::read_page_header(&data[at..]).unwrap();
         let mut bad = Vec::from_slice_in(&data[..at], TestHeap);
         page.compressed_page_size += 2;
         page.uncompressed_page_size += 2;
@@ -612,7 +670,7 @@ fn page_counts_sizes_and_list_continuations_are_checked() {
     // The first page has three BOOLEAN values in one byte. Both changes retain
     // the one-byte zigzag representation of the altered header field.
     let at = start(0);
-    let (header, len) = crate::meta::read_page_header(&data[at..]).unwrap();
+    let (header, len, _) = crate::meta::read_page_header(&data[at..]).unwrap();
     for change_count in [false, true] {
         let mut changed = header;
         if change_count {
@@ -629,7 +687,7 @@ fn page_counts_sizes_and_list_continuations_are_checked() {
     }
     // First repetition level of the list, after the length and packed-run header.
     let at = start(9);
-    let (_, len) = crate::meta::read_page_header(&data[at..]).unwrap();
+    let (_, len, _) = crate::meta::read_page_header(&data[at..]).unwrap();
     let mut bad = data.as_slice().to_vec();
     bad[at + len + 5] |= 1;
     assert!(File::open(&bad, TestHeap).unwrap().read_group(0, &[9]).is_err());
@@ -1017,6 +1075,21 @@ fn delta_int32_checks_header_minimum_and_active_width() {
     assert!(delta::decode(&wide, 2, |_| {}).is_ok());
     wide[6] = 65;
     assert!(delta::decode(&wide, 2, |_| {}).is_err());
+}
+
+#[test]
+fn recoding_checks_uncompressed_size_and_zstd_excludes_the_levels_prefix() {
+    use crate::{compress::decompress, meta::codec};
+    let mut out = Vec::from_slice_in(&[42u8], TestHeap);
+    assert!(matches!(decompress("v", codec::UNCOMPRESSED, &[1], 2, &mut out), Err(ParquetError::Corrupt { .. })));
+    let mut frame = Vec::new_in(TestHeap);
+    Compression::COLD.compress(&[1, 2], &mut frame).unwrap();
+    for size in [1, 3] {
+        assert!(matches!(decompress("v", codec::ZSTD, &frame, size, &mut out), Err(ParquetError::Corrupt { .. })));
+        assert_eq!(out.as_slice(), &[42]);
+    }
+    assert!(decompress("v", codec::ZSTD, &frame, 2, &mut out).unwrap());
+    assert_eq!(out.as_slice(), &[42, 1, 2]);
 }
 
 #[test]

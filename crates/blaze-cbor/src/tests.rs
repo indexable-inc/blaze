@@ -336,6 +336,82 @@ fn field_lengths_require_whole_pairs_and_checked_ranges() {
 }
 
 #[test]
+fn dense_containers_share_one_value_budget() {
+    let frame = Frame::with_reserve(16usize << 20, Tag::Codegen).expect("reserve");
+    let erased = Erased::new(&frame);
+    let alloc = erased.handle();
+    let most = Limits::MOST_VALUES;
+    let mut bytes = Vec::with_capacity_in(most + 16, alloc);
+    // The root itself takes one slot. Every remaining byte is a complete item.
+    for item in [0x00, 0x80] {
+        bytes.clear();
+        crate::array(&mut bytes, crate::wide(most));
+        bytes.resize(bytes.len() + most, item);
+        let error = Error { at: 0, why: why::TOO_MANY_VALUES };
+        assert_eq!(crate::check(bytes.as_slice(), Limits::DEFAULT, alloc), Err(error));
+        assert_eq!(read_in(bytes.as_slice(), Limits::DEFAULT, alloc).unwrap_err(), error);
+    }
+
+    // [ {"": 0}, [0, ...] ] uses four slots before the inner list's children.
+    // Closing the map must not refund its entry to the next sibling.
+    for len in [most - 4, most - 3] {
+        bytes.clear();
+        bytes.extend_from_slice(&[0x82, 0xa1, 0x60, 0x00]);
+        crate::array(&mut bytes, crate::wide(len));
+        bytes.resize(bytes.len() + len, 0);
+        let mut decoder = Decoder::new_in(bytes.as_slice(), Limits::DEFAULT, alloc).unwrap();
+        for _ in 0..5 {
+            assert!(decoder.next().unwrap().is_some());
+        }
+        if len == most - 4 {
+            assert_eq!(decoder.next().unwrap().unwrap().event, Event::StartList { len });
+        } else {
+            let error = Error { at: 4, why: why::TOO_MANY_VALUES };
+            for _ in 0..2 {
+                assert_eq!(decoder.next(), Err(error));
+                assert_eq!(decoder.at(), error.at);
+            }
+            assert_eq!(crate::check(bytes.as_slice(), Limits::DEFAULT, alloc), Err(error));
+            assert_eq!(read_in(bytes.as_slice(), Limits::DEFAULT, alloc).unwrap_err(), error);
+        }
+    }
+}
+
+#[test]
+fn allocation_refusal_preserves_the_item_offset() {
+    let storage = blaze_own::Inline::<1>::new();
+    let error = Error { at: 0, why: why::ALLOCATION };
+    for bytes in [[0x42, 0, 1], [0x62, b'a', b'b']] {
+        // The event borrows its payload. Only the owned copy needs space.
+        assert_eq!(crate::check(&bytes, Limits::DEFAULT, &storage), Ok(()));
+        assert_eq!(read_in(&bytes, Limits::DEFAULT, &storage).map(drop), Err(error));
+    }
+    let mut decoder = Decoder::new_in(&[0x81, 0], Limits::DEFAULT, &storage).unwrap();
+    for _ in 0..2 {
+        assert_eq!(decoder.next(), Err(error));
+        assert_eq!(decoder.at(), 0);
+    }
+}
+
+#[test]
+fn maximal_lengths_fail_before_reservation() {
+    let frame = Frame::with_reserve(1usize << 20, Tag::Codegen).expect("reserve");
+    let erased = Erased::new(&frame);
+    let alloc = erased.handle();
+    for (major, why) in [
+        (major::ARRAY, why::ARRAY_PAST_INPUT),
+        (major::MAP, why::MAP_PAST_INPUT),
+        (major::BYTES, why::BYTES_PAST_INPUT),
+        (major::TEXT, why::TEXT_PAST_INPUT),
+    ] {
+        let head = Head::new(major, u64::MAX);
+        let error = Error { at: 0, why };
+        assert_eq!(crate::check(head.as_bytes(), Limits::DEFAULT, alloc), Err(error));
+        assert_eq!(read_in(head.as_bytes(), Limits::DEFAULT, alloc).unwrap_err(), error);
+    }
+}
+
+#[test]
 fn rejected_values_do_not_advance_the_stream() {
     let frame = Frame::with_reserve(1usize << 20, Tag::Codegen).expect("reserve");
     let erased = Erased::new(&frame);

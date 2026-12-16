@@ -367,6 +367,7 @@ struct Chunk<A: Allocator + Copy> {
     page_rows: usize,
     /// The chunk's level entries, and its pages' bytes before compression.
     chunk_values: i64,
+    chunk_text_bytes: usize,
     uncompressed: usize,
     stats: Stats<A>,
     /// How the chunk's pages are encoded, once its first page with values has said; and what
@@ -402,6 +403,7 @@ impl<A: Allocator + Copy> Chunk<A> {
             page_values: 0,
             page_rows: 0,
             chunk_values: 0,
+            chunk_text_bytes: 0,
             uncompressed: 0,
             stats: Stats::new(),
             plan: None,
@@ -512,8 +514,8 @@ impl<A: Allocator + Copy> Chunk<A> {
                         self.stats.nulls += 1;
                     } else {
                         let elements = offsets[row].widen_to::<usize>()..offsets[row + 1].widen_to::<usize>();
-                        let room = i32::MAX.cast_unsigned().widen_to::<usize>().checked_sub(elements.len())
-                            .ok_or_else(|| too_large("a single list exceeds the i32 page count"))?;
+                        let room = crate::read::MOST_EXPANDED_VALUES.checked_sub(elements.len())
+                            .ok_or_else(|| too_large("a single list exceeds the page level limit"))?;
                         if self.page_values > room {
                             self.end_page(options)?;
                         }
@@ -540,7 +542,7 @@ impl<A: Allocator + Copy> Chunk<A> {
         self.page_rows += 1;
         let bytes = (self.ints.len() * 8).saturating_add(self.text.len())
             .saturating_add(self.ends.len() * 4).saturating_add(self.bools.len() / 8);
-        if self.page_values >= i32::MAX.cast_unsigned().widen_to::<usize>()
+        if self.page_values >= crate::read::MOST_EXPANDED_VALUES
             || self.page_rows >= options.page_rows || bytes >= options.page_bytes
         {
             self.end_page(options)?;
@@ -740,6 +742,9 @@ impl<A: Allocator + Copy> Chunk<A> {
     /// A data page, its `header` filled in with its body's sizes, appended to the chunk's pages,
     /// the body compressed as `options` says.
     fn page(&mut self, mut header: PageHeader, options: &Options) -> Result<(), ParquetError> {
+        if self.body.len() > crate::compress::MOST_PAGE {
+            return Err(too_large("a page past 1 GiB uncompressed"));
+        }
         let size = self.body.len().narrow::<i32>().map_err(|_| ParquetError::TooLarge {
             column: column_name("a page"),
             what: "a page past 2 GiB",
@@ -807,6 +812,7 @@ impl<A: Allocator + Copy> Chunk<A> {
         };
         self.page(header, options)?;
         self.chunk_values = self.chunk_values.checked_add(i64::from(num_values)).ok_or_else(|| too_large("chunk value count overflow"))?;
+        self.chunk_text_bytes = self.chunk_text_bytes.checked_add(self.text.len()).ok_or_else(|| too_large("chunk text overflow"))?;
         self.ints.clear();
         self.bools.clear();
         self.text.clear();
@@ -826,8 +832,8 @@ impl<A: Allocator + Copy> Chunk<A> {
         }
         self.body.clear();
         let count = page_entry_count(self.dict_distinct())?;
-        if i32::try_from(self.dict_bytes).is_err() {
-            return Err(too_large("dictionary past 2 GiB"));
+        if self.dict_bytes > crate::compress::MOST_PAGE {
+            return Err(too_large("dictionary past 1 GiB"));
         }
         if self.leaf.kind() == Kind::Text {
             for value in self.text_dict.values() {
@@ -865,6 +871,7 @@ impl<A: Allocator + Copy> Chunk<A> {
     /// Ready for the next row group's chunk.
     fn reset(&mut self) {
         self.chunk_values = 0;
+        self.chunk_text_bytes = 0;
         self.uncompressed = 0;
         self.plan = None;
         self.fallback = Plan::Plain;
@@ -959,6 +966,9 @@ impl<A: Allocator + Copy> Writer<A> {
         let mut group_uncompressed = 0i64;
         for (chunk, field) in self.chunks.iter_mut().zip(self.fields.iter()) {
             chunk.end_page(&self.options)?;
+            let entries = usize::try_from(chunk.chunk_values).map_err(|_| too_large("chunk value count overflow"))?;
+            let room = crate::read::decoded_room(field.name(), chunk.leaf.scalar, entries, self.group_rows, chunk.leaf.list)?;
+            crate::read::text_room(room, chunk.chunk_text_bytes, field.name())?;
             let offset = self.out.len();
             let dictionary = chunk.dictionary_page(&self.options, &mut self.out)?;
             let data_offset = self.out.len();

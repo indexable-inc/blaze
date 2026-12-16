@@ -6,7 +6,6 @@ use blaze_own::{
     Alloc, BrandedAlloc, DropWith, Erased, LinearGuard,
     cap::{CompactString, CompactVec},
     planted::{NoPlant, Planted},
-    with_brand,
 };
 
 use crate::{
@@ -87,11 +86,10 @@ impl Document<'_, '_> {
         plant: impl Planted<TomlPlant>,
         f: impl for<'id> FnOnce(&Document<'t, 'id>) -> R,
     ) -> Result<R, Error> {
-        with_brand(|brand| {
-            let balloc = BrandedAlloc::new(alloc, brand);
+        BrandedAlloc::scope(alloc, |balloc| {
             let doc = LinearGuard::new(
-                Document::parse_in_planted(text, limits, &balloc, plant)?,
-                |d| d.free(&balloc),
+                Document::parse_in_planted(text, limits, balloc, plant)?,
+                |d| d.free(balloc),
             );
             Ok(f(&*doc))
         })

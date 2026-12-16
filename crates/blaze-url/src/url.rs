@@ -21,8 +21,9 @@ use crate::host::HostPort;
 pub struct Scheme(Arc<str>);
 
 /// What [`Url::parse`] or [`Scheme::new`] refused.
-#[derive(Clone, PartialEq, Eq, Debug)] // clone: an error
+#[derive(Clone, PartialEq, Eq)] // clone: an error
 pub struct UrlError {
+    /// Original input, possibly containing credentials. Omitted from diagnostics.
     pub url: String,
     pub why: UrlWhy,
 }
@@ -60,9 +61,15 @@ impl UrlWhy {
     }
 }
 
+impl fmt::Debug for UrlError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UrlError").field("why", &self.why).finish_non_exhaustive()
+    }
+}
+
 impl fmt::Display for UrlError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "URL {:?} {}", self.url, self.why.says())
+        write!(f, "URL {}", self.why.says())
     }
 }
 

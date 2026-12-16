@@ -82,7 +82,7 @@ fn recode<A: Allocator + Copy>(
     let mut at = 0;
     let (mut data, mut dictionary) = (None, None);
     while at < raw.len() {
-        let (mut header, header_len) = meta::read_page_header(&raw[at..])?;
+        let (mut header, header_len, _) = meta::read_page_header(&raw[at..])?;
         if header.ty == meta::page::DATA_PAGE_V2 || header.ty == meta::page::INDEX_PAGE {
             return Err(ParquetError::Unsupported {
                 column: crate::column_name(name),
