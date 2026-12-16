@@ -24,13 +24,13 @@ use crate::ir::{
     ExprId, Model, PredId, ProveBudget, StmtId, VarId, VerifyError, VerifyIr, format_u32_decimal,
 };
 use crate::proof_db::{
-    BodyDigest, CertDigest, ItemId, KernelReject, ObligationDigest, ObligationKind, ProofCert,
+    BodyDigest, CertDigest, DigestComponent, ItemId, KernelReject, ObligationDigest, ObligationKind, ProofCert,
     ProofDb, ProofDbError, ProofKernel, ProofKey, ProofObligation, ProofWitness,
     RefinementWitnessData, SpecDigest, TaggedHasher, UnsafeDischargeWitnessData, rule_bits,
-    witness_tags,
+    domain_point_count, witness_tags,
 };
 use crate::solver::{
-    UnknownReason, Verdict, VerifiedProof, prove_pred, verify_contract,
+    ProofDigest, UnknownReason, Verdict, VerifiedProof, prove_pred, verify_contract,
 };
 use crate::vc::VcObligation;
 
@@ -200,6 +200,7 @@ impl UnsafeObligation {
         proof_key: ProofKey,
         alloc: &BrandedAlloc<'id, Alloc<'_>>,
     ) -> Result<UnsafeDischargeOutcome<'id>, UnsafeProveError> {
+        self.status = UnsafeProofStatus::Unproven;
         // Hashing walks the predicate under the same arena cap as the solver.
         // Exhaustion here is an open goal, before the kernel sees any witness.
         let ob_digest = match self.obligation_digest(ir) {
@@ -214,6 +215,16 @@ impl UnsafeObligation {
             }
             Err(error) => return Err(UnsafeProveError::IrError(error)),
         };
+        self.prove_goal(ir, proof_key, ob_digest, alloc)
+    }
+
+    fn prove_goal<'id>(
+        &mut self,
+        ir: &VerifyIr<'id>,
+        proof_key: ProofKey,
+        ob_digest: ObligationDigest,
+        alloc: &BrandedAlloc<'id, Alloc<'_>>,
+    ) -> Result<UnsafeDischargeOutcome<'id>, UnsafeProveError> {
         let verdict = prove_pred(ir, self.precondition, alloc);
         match verdict {
             Verdict::Proved(backing_proof) => {
@@ -250,11 +261,42 @@ impl UnsafeObligation {
     /// [`ProofKernel::check_witness`], transitioning `self.status` to `Proved` on acceptance.
     pub fn discharge_with_witness(
         &mut self,
+        ir: &VerifyIr<'_>,
         obligation: &ProofObligation,
         witness: &ProofWitness,
     ) -> Result<ProofCert, UnsafeProveError> {
+        self.status = UnsafeProofStatus::Unproven;
         let cert = ProofKernel::check_witness(obligation, witness)
             .map_err(UnsafeProveError::KernelRejected)?;
+        // A witness and its own obligation can agree while describing a different goal.
+        let backing = ProofDigest::predicate(ir, self.precondition)
+            .map_err(UnsafeProveError::IrError)?;
+        match witness {
+            ProofWitness::BoundsWitness(data) if self.kind == UnsafeObligationKind::PtrInBounds => {
+                if data.solver_proof.map(|proof| proof.digest()) != Some(backing) {
+                    return Err(UnsafeProveError::KernelRejected(KernelReject::DigestMismatch {
+                        component: DigestComponent::BoundsSolver,
+                    }));
+                }
+            }
+            ProofWitness::UnsafeDischargeWitness(_) => {
+                let digest = self.obligation_digest(ir).map_err(UnsafeProveError::IrError)?;
+                if !cert.matches_unsafe_goal(digest, self.kind.required_rule_mask(), backing) {
+                    return Err(UnsafeProveError::KernelRejected(KernelReject::DigestMismatch {
+                        component: DigestComponent::UnsafeObligation,
+                    }));
+                }
+            }
+            ProofWitness::BoundsWitness(_)
+            | ProofWitness::InductiveInvariantWitness(_)
+            | ProofWitness::RefinementWitness(_)
+            | ProofWitness::SmtUnsatCoreWitness(_) => {
+                return Err(UnsafeProveError::KernelRejected(KernelReject::WitnessKindMismatch {
+                    expected_tag: witness_tags::UNSAFE_DISCHARGE,
+                    got_tag: witness.tag(),
+                }));
+            }
+        }
         self.status = UnsafeProofStatus::Proved { cert_digest: cert.cert_digest() };
         Ok(cert)
     }
@@ -510,6 +552,7 @@ pub fn check_refinement<'id>(
                     impl_digest: spec.impl_digest,
                     domain_min: spec.domain_min,
                     domain_max: spec.domain_max,
+                    required_equivalence_digest: proof.digest(),
                 },
             };
             let witness = ProofWitness::RefinementWitness(RefinementWitnessData {
@@ -533,15 +576,6 @@ pub fn check_refinement<'id>(
         Verdict::Unknown { failing_vc, reason, hint, steps_used } => {
             Ok(RefinementOutcome::Unknown { failing_vc, reason, hint, steps_used })
         }
-    }
-}
-
-fn domain_point_count(min: i128, max: i128) -> u64 {
-    let diff = max.abs_diff(min);
-    let points = diff.saturating_add(1);
-    match u64::try_from(points) {
-        Ok(v) => v,
-        Err(_) => u64::MAX,
     }
 }
 
@@ -845,10 +879,11 @@ impl<'id> DropWith<&BrandedAlloc<'id, Alloc<'_>>> for UnsafeCachedDischarge<'id>
 /// (`(item_body_digest, inline_spec_digest, ordered_callee_spec_digests)` — strictly excluding
 /// callee bodies, Rule 21).
 ///
-/// On cache hit with matching witness tag and required rule mask, marks `ob.status` as
+/// On cache hit with the exact obligation, predicate and rule mask, marks `ob.status` as
 /// [`UnsafeProofStatus::Proved`] immediately without re-running the solver. On cache miss,
-/// invokes [`UnsafeObligation::prove_and_discharge`] and inserts the sealed [`ProofCert`] into
-/// `db`.
+/// proves the predicate and inserts the sealed [`ProofCert`] into `db`.
+/// A different proved goal under an occupied key returns
+/// [`ProofDbError::ConflictingCertForKey`] and leaves the obligation unproven.
 pub fn prove_or_reuse_unsafe_obligation<'id>(
     ob: &mut UnsafeObligation,
     ir: &VerifyIr<'id>,
@@ -857,17 +892,34 @@ pub fn prove_or_reuse_unsafe_obligation<'id>(
     alloc: &BrandedAlloc<'id, Alloc<'_>>,
 ) -> Result<UnsafeCachedDischarge<'id>, UnsafeProveError> {
     let required_mask = ob.kind.required_rule_mask();
-    if let Some(cert) = db.get(proof_key)
-        && cert.witness_kind_tag() == witness_tags::UNSAFE_DISCHARGE
-        && (cert.checked_rules_mask() & required_mask) == required_mask
-    {
-        ob.status = UnsafeProofStatus::Proved { cert_digest: cert.cert_digest() };
-        return Ok(UnsafeCachedDischarge::CacheHit { cert });
+    ob.status = UnsafeProofStatus::Unproven;
+    let digest = match ob.obligation_digest(ir) {
+        Ok(digest) => digest,
+        Err(error @ VerifyError::StepBudgetExhausted { used, .. }) => {
+            let reason = UnknownReason::IrError(error);
+            let hint = synthesize_proof_hint(
+                ir, ob.precondition, reason, ProveBudget::from_limits(ir.limits(), 0),
+                u64::from(used), 0, alloc,
+            );
+            return Ok(UnsafeCachedDischarge::Unknown { reason, hint, steps_used: used });
+        }
+        Err(error) => return Err(UnsafeProveError::IrError(error)),
+    };
+    if let Some(cert) = db.get(proof_key) {
+        let backing = ProofDigest::predicate(ir, ob.precondition)
+            .map_err(UnsafeProveError::IrError)?;
+        if cert.matches_unsafe_goal(digest, required_mask, backing) {
+            ob.status = UnsafeProofStatus::Proved { cert_digest: cert.cert_digest() };
+            return Ok(UnsafeCachedDischarge::CacheHit { cert });
+        }
     }
 
-    match ob.prove_and_discharge(ir, proof_key, alloc)? {
+    match ob.prove_goal(ir, proof_key, digest, alloc)? {
         UnsafeDischargeOutcome::Discharged { cert, backing_proof } => {
-            let _ = db.insert(cert, alloc).map_err(UnsafeProveError::ProofDbError)?;
+            if let Err(error) = db.insert(cert, alloc) {
+                ob.status = UnsafeProofStatus::Unproven;
+                return Err(UnsafeProveError::ProofDbError(error));
+            }
             Ok(UnsafeCachedDischarge::ProvedAndCached { cert, backing_proof })
         }
         UnsafeDischargeOutcome::Counterexample { model, steps_used } => {

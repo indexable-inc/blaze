@@ -248,6 +248,8 @@ struct State {
     most_choices: u32,
     choices: blaze_own::Vec<Choice, Root>,
     spans: blaze_own::Vec<Span, Root>,
+    /// A reset can reuse the index of a span whose body is still running.
+    span_epoch: u64,
     /// Indices into `spans` of the spans still open, innermost last.
     open: blaze_own::Vec<usize, Root>,
     notes: blaze_own::Vec<Note, Root>,
@@ -269,6 +271,7 @@ impl State {
     }
 
     fn start(&mut self, prefix: &[u64], tail: Tail) {
+        self.span_epoch = self.span_epoch.checked_add(1).expect("tape span epoch exhausted");
         self.prefix.clear();
         self.prefix.reserve(prefix.len());
         let mut i = prefix.len();
@@ -397,6 +400,7 @@ impl Tape {
             most_choices,
             choices: blaze_own::Vec::new_in(root),
             spans: blaze_own::Vec::new_in(root),
+            span_epoch: 0,
             open: blaze_own::Vec::new_in(root),
             notes: blaze_own::Vec::new_in(root),
             reached: blaze_own::Vec::new_in(root),
@@ -711,7 +715,8 @@ impl Tape {
     }
 
     /// `body`'s draws as one span. The lock is held only to note the start and the end, never
-    /// while `body` runs; a span `body` leaves by a panic stays open until `finish` closes it.
+    /// while `body` runs. A panic leaves the span open until its enclosing span ends or
+    /// `finish` closes it.
     #[expect(
         blaze::parallel_collections,
         reason = "`open` is not kept the length of `spans`: it is the stack of the spans still open, each an index into `spans`, pushed as a span opens and popped as it closes"
@@ -720,23 +725,32 @@ impl Tape {
         if self.recording == Recording::Skipped {
             return body(self);
         }
-        self.with(label, |state| {
+        let (epoch, depth, index) = self.with(label, |state| {
             let start = state.drawn();
-            state.open.push(state.spans.len());
+            let index = state.spans.len();
+            let depth = state.open.len();
+            state.open.push(index);
             state.spans.push(Span { label, start, end: start });
+            (state.span_epoch, depth, index)
         });
         let result = body(self);
         let closed = self.with(label, |state| {
-            let end = state.drawn();
-            match state.open.pop() {
-                Some(open) => {
-                    state.spans[open].end = end;
-                    true
-                }
-                None => false,
+            // Neither a reset nor a finish may let this body close a later span.
+            if state.span_epoch != epoch || state.open.get(depth) != Some(&index) {
+                return false;
             }
+            let end = state.drawn();
+            // A nested panic caught by the body can leave descendants on top.
+            // Close those too so a shrink never deletes draws past this span.
+            while let Some(open) = state.open.pop() {
+                state.spans[open].end = end;
+                if open == index {
+                    return true;
+                }
+            }
+            false
         });
-        assert!(closed, "the span `{label}` ended after the tape was reset inside it");
+        assert!(closed, "the span `{label}` ended after the tape was reset or finished inside it");
         result
     }
 

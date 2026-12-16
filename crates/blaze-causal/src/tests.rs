@@ -257,6 +257,10 @@ fn imported_cycles_and_invalid_indices_cannot_fabricate_paths() {
     let roots = imported.top_roots(8);
     assert_eq!(roots.len(), 1);
     assert_eq!(roots[0].root_idx, 5);
+    let meta = CausalMeta::new(0, 0, 8, false);
+    let tab = render_summary_tab(&imported, &meta, alloc).unwrap();
+    let summary = blaze_tab::read(tab.as_bytes(), blaze_tab::Limits::SHIPPED, alloc).unwrap();
+    assert_eq!(summary.as_map().unwrap().get("roots").unwrap().as_u64(), Some(1));
 }
 
 #[test]

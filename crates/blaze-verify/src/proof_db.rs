@@ -75,6 +75,8 @@ pub mod rule_bits {
     pub const UNSAFE_NO_ALIAS: u32 = 1 << 11;
     pub const UNSAFE_BIT_PATTERN: u32 = 1 << 12;
     pub const UNSAFE_CUSTOM_INV: u32 = 1 << 13;
+    pub(super) const UNSAFE_RULES: u32 = UNSAFE_PTR_BOUNDS | UNSAFE_PTR_ALIGN
+        | UNSAFE_PTR_NON_NULL | UNSAFE_NO_ALIAS | UNSAFE_BIT_PATTERN | UNSAFE_CUSTOM_INV;
     pub const SMT_UNSAT_CORE: u32 = 1 << 14;
     pub const CONTRACT: u32 = 1 << 15;
 }
@@ -388,6 +390,8 @@ pub enum ObligationKind {
         impl_digest: BodyDigest,
         domain_min: i128,
         domain_max: i128,
+        /// Digest expected from solving this refinement's verification conditions.
+        required_equivalence_digest: ProofDigest,
     },
     /// Discharges an `unsafe` proof obligation identified by `obligation_digest` and required rules.
     UnsafeDischarge {
@@ -444,6 +448,7 @@ pub struct RefinementWitnessData {
     pub impl_digest: BodyDigest,
     pub verified_min: i128,
     pub verified_max: i128,
+    /// Number of covered integer points, saturated at `u64::MAX` for symbolic proofs.
     pub checked_points: u64,
     pub equivalence_proof: VerifiedProof,
 }
@@ -512,6 +517,7 @@ pub enum DigestComponent {
     InductiveInvariant,
     RefinementSpec,
     RefinementImpl,
+    RefinementEquivalence,
     UnsafeObligation,
     UnsafeBacking,
     SmtQuery,
@@ -595,6 +601,28 @@ pub struct ProofCert {
 }
 
 impl ProofCert {
+    pub(crate) fn matches_unsafe_goal(
+        &self,
+        obligation: ObligationDigest,
+        rules: u32,
+        backing: ProofDigest,
+    ) -> bool {
+        *self == Self::seal_unsafe(self.proof_key, obligation, rules, backing)
+    }
+
+    fn seal_unsafe(
+        key: ProofKey,
+        obligation: ObligationDigest,
+        rules: u32,
+        backing: ProofDigest,
+    ) -> Self {
+        let mut w = TaggedHasher::new(DOMAIN_PROOF_CERT);
+        w.write_digest(&obligation.0);
+        w.write_u32(rules);
+        w.write_digest(backing.as_bytes());
+        Self::seal(key, rules, witness_tags::UNSAFE_DISCHARGE, w.finish())
+    }
+
     #[inline]
     pub const fn cert_digest(&self) -> CertDigest {
         self.cert_digest
@@ -731,7 +759,9 @@ impl ProofKernel {
                     data,
                 )
             }
-            ObligationKind::Refinement { spec_digest, impl_digest, domain_min, domain_max } => {
+            ObligationKind::Refinement {
+                spec_digest, impl_digest, domain_min, domain_max, required_equivalence_digest,
+            } => {
                 let ProofWitness::RefinementWitness(data) = witness else {
                     return Err(mismatch);
                 };
@@ -741,6 +771,7 @@ impl ProofKernel {
                     impl_digest,
                     domain_min,
                     domain_max,
+                    required_equivalence_digest,
                     data,
                 )
             }
@@ -895,12 +926,17 @@ fn check_inductive_witness(
     Ok(ProofCert::seal(proof_key, rules, witness_tags::INDUCTIVE_INVARIANT, w.finish()))
 }
 
+pub(crate) fn domain_point_count(min: i128, max: i128) -> u64 {
+    u64::try_from(max.abs_diff(min)).unwrap_or(u64::MAX).saturating_add(1)
+}
+
 fn check_refinement_witness(
     proof_key: ProofKey,
     spec_digest: SpecDigest,
     impl_digest: BodyDigest,
     domain_min: i128,
     domain_max: i128,
+    required_equivalence_digest: ProofDigest,
     data: &RefinementWitnessData,
 ) -> Result<ProofCert, KernelReject> {
     if data.spec_digest != spec_digest {
@@ -920,11 +956,18 @@ fn check_refinement_witness(
             covered_max: data.verified_max,
         });
     }
-    if data.checked_points == 0 {
-        return Err(KernelReject::InsufficientRefinementPoints { checked: 0 });
+    if data.checked_points < domain_point_count(data.verified_min, data.verified_max) {
+        return Err(KernelReject::InsufficientRefinementPoints { checked: data.checked_points });
     }
     if data.equivalence_proof.vc_count() == 0 {
-        return Err(KernelReject::EmptyProofObject { component: DigestComponent::RefinementSpec });
+        return Err(KernelReject::EmptyProofObject {
+            component: DigestComponent::RefinementEquivalence,
+        });
+    }
+    if data.equivalence_proof.digest() != required_equivalence_digest {
+        return Err(KernelReject::DigestMismatch {
+            component: DigestComponent::RefinementEquivalence,
+        });
     }
 
     let mut w = TaggedHasher::new(DOMAIN_PROOF_CERT);
@@ -949,8 +992,8 @@ fn check_unsafe_discharge_witness(
     if data.obligation_digest != obligation_digest {
         return Err(KernelReject::DigestMismatch { component: DigestComponent::UnsafeObligation });
     }
-    if required_rule_mask == 0
-        || (data.discharged_rule_mask & required_rule_mask) != required_rule_mask
+    if required_rule_mask == 0 || required_rule_mask & !rule_bits::UNSAFE_RULES != 0
+        || data.discharged_rule_mask != required_rule_mask
     {
         return Err(KernelReject::InvalidRuleMask {
             required: required_rule_mask,
@@ -964,16 +1007,11 @@ fn check_unsafe_discharge_witness(
         return Err(KernelReject::DigestMismatch { component: DigestComponent::UnsafeBacking });
     }
 
-    let mut w = TaggedHasher::new(DOMAIN_PROOF_CERT);
-    w.write_digest(&data.obligation_digest.0);
-    w.write_u32(data.discharged_rule_mask);
-    w.write_digest(data.backing_proof.digest().as_bytes());
-
-    Ok(ProofCert::seal(
+    Ok(ProofCert::seal_unsafe(
         proof_key,
-        data.discharged_rule_mask,
-        witness_tags::UNSAFE_DISCHARGE,
-        w.finish(),
+        obligation_digest,
+        required_rule_mask,
+        required_backing_digest,
     ))
 }
 
@@ -1284,9 +1322,23 @@ impl<'id> ProofDb<'id> {
             .ok_or(ProofDbError::InvalidCertRecord)?;
             let tag = *payload.get(mask_end).ok_or(ProofDbError::InvalidCertRecord)?;
 
-            if mask == 0 || tag < witness_tags::BOUNDS || tag > witness_tags::CONTRACT
-                || (tag == witness_tags::CONTRACT && mask != rule_bits::CONTRACT)
-            {
+            let valid_rules = match tag {
+                witness_tags::BOUNDS => {
+                    let required = rule_bits::BOUNDS_LOWER | rule_bits::BOUNDS_UPPER;
+                    mask == required || mask == (required | rule_bits::BOUNDS_SOLVER)
+                }
+                witness_tags::INDUCTIVE_INVARIANT => mask == (
+                    rule_bits::INDUCTIVE_BASE | rule_bits::INDUCTIVE_STEP | rule_bits::INDUCTIVE_EXIT
+                ),
+                witness_tags::REFINEMENT => {
+                    mask == (rule_bits::REFINEMENT_DOMAIN | rule_bits::REFINEMENT_EQUIV)
+                }
+                witness_tags::UNSAFE_DISCHARGE => mask != 0 && mask & !rule_bits::UNSAFE_RULES == 0,
+                witness_tags::SMT_UNSAT_CORE => mask == rule_bits::SMT_UNSAT_CORE,
+                witness_tags::CONTRACT => mask == rule_bits::CONTRACT,
+                _ => return Err(ProofDbError::InvalidCertRecord),
+            };
+            if !valid_rules {
                 return Err(ProofDbError::InvalidCertRecord);
             }
 

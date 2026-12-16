@@ -736,7 +736,7 @@ impl<'code, const SLICE_LEN: usize> SfiCompartment<'code, SLICE_LEN> {
     }
 
     /// Invoke sandboxed C/FFI logic across the typed boundary:
-    /// - charges `fuel_cost` against `x27` fuel,
+    /// - charges a nonzero `fuel_cost` against `x27` fuel,
     /// - copies `input: In` BY VALUE (`CompartmentPod` — zero host pointers or secrets),
     /// - runs `guest_fn` with access ONLY to `&mut CompartmentMemory<SLICE_LEN>` and the relative
     ///   `CompartmentSlot<In>`,
@@ -755,6 +755,11 @@ impl<'code, const SLICE_LEN: usize> SfiCompartment<'code, SLICE_LEN> {
             CompartmentSlot<In>,
         ) -> Result<CompartmentSlot<Out>, CompartmentError>,
     {
+        if fuel_cost == 0 {
+            return Err(CompartmentError::InvalidConfiguration {
+                reason: "x27 fuel_cost must be non-zero",
+            });
+        }
         if fuel_cost > self.fuel_remaining {
             return Err(CompartmentError::FuelExhausted {
                 requested: fuel_cost,
@@ -866,6 +871,14 @@ mod tests {
             comp.call_sandboxed(1u32, 100, |_mem, s| Ok(s)),
             Err(CompartmentError::FuelExhausted { requested: 100, remaining: 25 })
         ));
+        assert!(comp.call_sandboxed(1u32, 25, |_mem, s| Ok(s)).is_ok());
+        assert_eq!(comp.fuel_remaining(), 0);
+        let allocated = comp.memory().allocated_bytes();
+        assert!(matches!(
+            comp.call_sandboxed(1u32, 0, |_mem, s| Ok(s)),
+            Err(CompartmentError::InvalidConfiguration { .. })
+        ));
+        assert_eq!(comp.memory().allocated_bytes(), allocated);
     }
 
     #[test]

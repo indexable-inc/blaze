@@ -380,7 +380,10 @@ impl<'id> CodeDb<'id> {
                 limit: self.limits.max_obligations,
             }
         })?;
-        let next_obs = existing_obs.saturating_add(added_obs);
+        let next_obs = existing_obs.checked_add(added_obs).ok_or(CodeDbError::TooManyObligations {
+            count: u32::MAX,
+            limit: self.limits.max_obligations,
+        })?;
         if next_obs > self.limits.max_obligations {
             return Err(CodeDbError::TooManyObligations {
                 count: next_obs,

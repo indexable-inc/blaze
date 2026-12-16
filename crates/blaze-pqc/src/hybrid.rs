@@ -151,8 +151,7 @@ impl XWingPublicKey {
         }
         zeroize_bytes(&mut rand);
 
-        let (ct_m, ss_m) = encapsulate_768_prevalidated(ek_slice, m);
-        zeroize_bytes(&mut m);
+        let (ct_m, ss_m) = encapsulate_768_prevalidated(ek_slice, &mut m);
 
         let ct_x = x25519_public_key(ek_x);
         let ss_x_res = x25519_checked(ek_x, *pk_x);

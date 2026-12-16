@@ -95,11 +95,13 @@ pub type HybridSignature = crate::hybrid::HybridSignature;
 /// triple-layer (classical + lattice + 256-bit symmetric) confidentiality.
 pub fn encapsulate_with_psk(
     pk: &PublicKey,
-    rand: [u8; 64],
+    mut rand: [u8; 64],
     psk: &PreSharedKey,
     domain: &[u8],
 ) -> Result<(Ciphertext, SharedSecret), XWingError> {
-    let (ct, ss) = pk.encapsulate(rand)?;
+    let result = pk.encapsulate(rand);
+    crate::zeroize_bytes(&mut rand);
+    let (ct, ss) = result?;
     Ok((ct, mix_psk(&ss, psk, domain)))
 }
 

@@ -3,7 +3,7 @@
 
 #![feature(allocator_api, register_tool)]
 #![register_tool(blaze)]
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 
 pub mod prove_command;
 pub mod verification_body;

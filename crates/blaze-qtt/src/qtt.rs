@@ -1287,8 +1287,8 @@ pub struct RuntimeEvalOutcome {
     pub return_value: Option<i64>,
     /// Ordered `(address, value)` memory stores performed at runtime.
     pub stores: [(i64, i64); MAX_EVAL_STORES],
-    /// Number of valid entries in `stores`.
-    pub store_count: usize,
+    // Only the capacity-checked evaluator may advance the slice boundary.
+    store_count: usize,
 }
 
 impl RuntimeEvalOutcome {

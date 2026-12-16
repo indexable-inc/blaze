@@ -181,6 +181,8 @@ fn priority_runs_follow_the_bound() {
     // 4 threads, 10 steps, depth 3: 400 * 2 * 2.302585093 = 1842.07 -> 1843.
     assert_eq!(priority_runs(4, 10, 3, 2), 1843);
     assert_eq!(priority_runs(8, u32::MAX, 9, 9), u64::MAX);
+    assert_eq!(priority_runs(2, 1, u32::MAX, 2), 10);
+    assert_eq!(priority_runs(2, 2, u32::MAX, 2), u64::MAX);
 }
 
 /// A schedule line of another version or form is refused by name. Prints nothing.
