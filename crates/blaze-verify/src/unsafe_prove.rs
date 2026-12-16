@@ -19,6 +19,7 @@
 use blaze_own::cap::CompactVec;
 use blaze_own::{Alloc, BrandedAlloc, DropWith};
 
+use crate::ProofHint;
 use crate::ir::{
     ExprId, Model, PredId, StmtId, VarId, VerifyError, VerifyIr, format_u32_decimal,
 };
@@ -224,8 +225,8 @@ impl UnsafeObligation {
             Verdict::Counterexample { model, steps_used, .. } => {
                 Ok(UnsafeDischargeOutcome::Counterexample { model, steps_used })
             }
-            Verdict::Unknown { reason, steps_used, .. } => {
-                Ok(UnsafeDischargeOutcome::Unknown { reason, steps_used })
+            Verdict::Unknown { reason, hint, steps_used, .. } => {
+                Ok(UnsafeDischargeOutcome::Unknown { reason, hint, steps_used })
             }
         }
     }
@@ -281,6 +282,7 @@ pub enum UnsafeDischargeOutcome<'id> {
     },
     Unknown {
         reason: UnknownReason,
+        hint: ProofHint,
         steps_used: u32,
     },
 }
@@ -410,6 +412,7 @@ pub enum RefinementOutcome<'id> {
     Unknown {
         failing_vc: Option<VcObligation>,
         reason: UnknownReason,
+        hint: ProofHint,
         steps_used: u32,
     },
 }
@@ -512,8 +515,8 @@ pub fn check_refinement<'id>(
                 counterexample: RefinementCounterexample { failing_vc, model, steps_used },
             })
         }
-        Verdict::Unknown { failing_vc, reason, steps_used } => {
-            Ok(RefinementOutcome::Unknown { failing_vc, reason, steps_used })
+        Verdict::Unknown { failing_vc, reason, hint, steps_used } => {
+            Ok(RefinementOutcome::Unknown { failing_vc, reason, hint, steps_used })
         }
     }
 }
@@ -668,7 +671,7 @@ pub enum UnsafeCachedDischarge<'id> {
     /// Refuted with a concrete counterexample model.
     Counterexample { model: Model<'id>, steps_used: u32 },
     /// Solver could not soundly decide the obligation (Rule 3: never silently accepted).
-    Unknown { reason: UnknownReason, steps_used: u32 },
+    Unknown { reason: UnknownReason, hint: ProofHint, steps_used: u32 },
 }
 
 impl<'id> UnsafeCachedDischarge<'id> {
@@ -737,8 +740,8 @@ pub fn prove_or_reuse_unsafe_obligation<'id>(
         UnsafeDischargeOutcome::Counterexample { model, steps_used } => {
             Ok(UnsafeCachedDischarge::Counterexample { model, steps_used })
         }
-        UnsafeDischargeOutcome::Unknown { reason, steps_used } => {
-            Ok(UnsafeCachedDischarge::Unknown { reason, steps_used })
+        UnsafeDischargeOutcome::Unknown { reason, hint, steps_used } => {
+            Ok(UnsafeCachedDischarge::Unknown { reason, hint, steps_used })
         }
     }
 }

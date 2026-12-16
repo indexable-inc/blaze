@@ -1273,3 +1273,41 @@ fn valid_entry_args_discharges_safe_refs_and_refuses_raw_ptr_and_unsafe_cell_ali
         assert!(ob_cell.status.is_unproven());
     });
 }
+
+#[test]
+fn unsafe_discharge_preserves_unknown_hint_without_caching_a_proof() {
+    use crate::ProofHint;
+    use crate::unsafe_prove::{UnsafeCachedDischarge, prove_or_reuse_unsafe_obligation};
+
+    run_leak_checked(|alloc| {
+        let mut ir = LinearGuard::new(VerifyIr::new(VerifyLimits::SHIPPED), |v: VerifyIr<'_>| {
+            v.free(alloc);
+        });
+        let mut db = LinearGuard::new(ProofDb::new(ProofDbLimits::SHIPPED), |d: ProofDb<'_>| {
+            d.free(alloc);
+        });
+        let x = ir.add_var("x", IntSort::Nat, alloc).unwrap();
+        let x = ir.var(x, alloc).unwrap();
+        let square = ir.mul(x, x, alloc).unwrap();
+        let goal = ir.ge(square, x, alloc).unwrap();
+        let key = ProofKey::derive(
+            BodyDigest::from_bytes(b"read_square"),
+            SpecDigest::from_bytes(b"x * x >= x"),
+            &[],
+        );
+        let mut ob = UnsafeObligation::new(ItemId(1), 3, UnsafeObligationKind::CustomInvariant, goal);
+        let verdict = LinearGuard::new(prove_pred(&ir, goal, alloc), |v: Verdict<'_>| v.free(alloc));
+        let Verdict::Unknown { reason, hint, steps_used, .. } = &*verdict else {
+            panic!("expected nonlinear goal to remain open");
+        };
+        assert!(matches!(hint, ProofHint::OpaqueOperation { .. }));
+        let Ok(UnsafeCachedDischarge::Unknown { reason: r, hint: h, steps_used: s }) =
+            prove_or_reuse_unsafe_obligation(&mut ob, &ir, key, &mut db, alloc)
+        else {
+            panic!("unsafe discharge must preserve solver uncertainty");
+        };
+        assert_eq!((r, h, s), (*reason, *hint, *steps_used));
+        assert!(ob.status.is_unproven());
+        assert!(db.get(key).is_none());
+    });
+}

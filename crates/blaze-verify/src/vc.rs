@@ -305,8 +305,18 @@ pub fn generate_vcs_planted<'id>(
     alloc: &BrandedAlloc<'id, Alloc<'_>>,
     plant: impl Planted<VerifyPlant>,
 ) -> Result<VcSet<'id>, VerifyError> {
-    let limits = ir.limits();
-    let mut budget = StepBudget::new(limits.max_steps);
+    let max_steps = ir.limits().max_steps;
+    generate_vcs_budgeted(ir, contract, max_steps, alloc, plant)
+}
+
+pub(crate) fn generate_vcs_budgeted<'id>(
+    ir: &mut VerifyIr<'id>,
+    contract: &FnContract,
+    max_steps: u32,
+    alloc: &BrandedAlloc<'id, Alloc<'_>>,
+    plant: impl Planted<VerifyPlant>,
+) -> Result<VcSet<'id>, VerifyError> {
+    let mut budget = StepBudget::new(max_steps);
     let scratch_alloc = *alloc.alloc();
 
     let mut pending: OwnVec<PendingOb, Alloc<'_>> = OwnVec::new_in(scratch_alloc);
@@ -1044,7 +1054,9 @@ fn flatten_and_conjuncts(
                 stack.try_push((b, depth + 1)).map_err(|_| VerifyError::AllocFailure)?;
                 stack.try_push((a, depth + 1)).map_err(|_| VerifyError::AllocFailure)?;
             }
-            _ => out.try_push(cur).map_err(|_| VerifyError::AllocFailure)?,
+            Pred::False | Pred::Cmp { .. } | Pred::Not(_) | Pred::Or(..) | Pred::Implies(..) => {
+                out.try_push(cur).map_err(|_| VerifyError::AllocFailure)?;
+            }
         }
     }
     Ok(())

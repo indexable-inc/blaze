@@ -137,6 +137,8 @@ pub struct VarInfo {
     pub sort: IntSort,
     /// `true` when synthesized by VC generation (e.g., loop havoc variable).
     pub synthetic: bool,
+    /// Base variable for a synthetic value, or the variable itself for a declaration.
+    pub(crate) source_var: VarId,
 }
 
 /// Arity of an uninterpreted function symbol.
@@ -268,6 +270,38 @@ pub struct FnContract {
     pub body: StmtId,
 }
 
+/// Deterministic per-query fuel. The tableau has a fixed traversal order for every seed.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct ProveBudget {
+    pub step_fuel: u64,
+    pub conflict_fuel: u64,
+    pub seed: u64,
+}
+
+impl ProveBudget {
+    pub const DEFAULT: Self = Self::new(50_000, 20_000, 0);
+
+    pub const fn new(step_fuel: u64, conflict_fuel: u64, seed: u64) -> Self {
+        Self { step_fuel, conflict_fuel, seed }
+    }
+
+    pub const fn from_fuel(fuel: u64, seed: u64) -> Self {
+        Self::new(fuel, fuel, seed)
+    }
+
+    pub(crate) fn from_limits(limits: VerifyLimits, seed: u64) -> Self {
+        Self::new(u64::from(limits.max_steps), u64::from(limits.max_branches), seed)
+    }
+
+    /// Intersect with the arena's caps, so even oversized fuel can never relax a bound.
+    pub fn apply_to_limits(self, mut limits: VerifyLimits) -> VerifyLimits {
+        limits.max_steps = limits.max_steps.min(u32::try_from(self.step_fuel).unwrap_or(u32::MAX));
+        limits.max_branches =
+            limits.max_branches.min(u32::try_from(self.conflict_fuel).unwrap_or(u32::MAX));
+        limits
+    }
+}
+
 /// Bounded resource caps for VC generation, solving, and SMT-LIB2 emission (Rule 18).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct VerifyLimits {
@@ -288,6 +322,10 @@ pub struct VerifyLimits {
 }
 
 impl VerifyLimits {
+    pub fn with_budget(self, budget: ProveBudget) -> Self {
+        budget.apply_to_limits(self)
+    }
+
     /// Production limits shipped by default (`< 1 ms` per function in the common case).
     pub const SHIPPED: VerifyLimits = VerifyLimits {
         max_vars: 256,
@@ -368,12 +406,12 @@ impl StepBudget {
     /// Charges `cost` steps; returns `Err((used, limit))` if the budget would be exceeded.
     #[inline]
     pub fn charge(&mut self, cost: u32) -> Result<(), (u32, u32)> {
-        let next = self.used.saturating_add(cost);
-        if next > self.limit {
+        let next = u64::from(self.used) + u64::from(cost);
+        if next > u64::from(self.limit) {
             self.used = self.limit;
-            Err((self.used, self.limit))
+            Err((self.limit, self.limit))
         } else {
-            self.used = next;
+            self.used += cost;
             Ok(())
         }
     }
@@ -607,7 +645,22 @@ impl<'id> VerifyIr<'id> {
         sort: IntSort,
         alloc: &BrandedAlloc<'id, Alloc<'_>>,
     ) -> Result<VarId, VerifyError> {
-        self.add_var_inner(name, sort, false, alloc)
+        let count = self.var_count();
+        if count >= self.limits.max_vars {
+            return Err(VerifyError::TooManyVars { count, limit: self.limits.max_vars });
+        }
+        let (name_offset, name_len) = self.intern_name(name, alloc)?;
+        let id = VarId(count);
+        with alloc = *alloc.alloc() {
+            self.vars.try_push(VarInfo {
+                name_offset,
+                name_len,
+                sort,
+                synthetic: false,
+                source_var: id,
+            }).map_err(|_| VerifyError::AllocFailure)?;
+        }
+        Ok(id)
     }
 
     /// Synthesizes a fresh havoc variable (e.g., for loop iteration/exit).
@@ -648,28 +701,9 @@ impl<'id> VerifyIr<'id> {
                 name_len,
                 sort: info.sort,
                 synthetic: true,
+                source_var: base,
             }).map_err(|_| VerifyError::AllocFailure)?;
         }
-        Ok(id)
-    }
-
-    fn add_var_inner(
-        &mut self,
-        name: &str,
-        sort: IntSort,
-        synthetic: bool,
-        alloc: &BrandedAlloc<'id, Alloc<'_>>,
-    ) -> Result<VarId, VerifyError> {
-        let count = self.var_count();
-        if count >= self.limits.max_vars {
-            return Err(VerifyError::TooManyVars { count, limit: self.limits.max_vars });
-        }
-        let (name_offset, name_len) = self.intern_name(name, alloc)?;
-        let id = VarId(count);
-        with alloc = *alloc.alloc() {
-            self.vars.try_push(VarInfo { name_offset, name_len, sort, synthetic })
-        }
-            .map_err(|_| VerifyError::AllocFailure)?;
         Ok(id)
     }
 

@@ -29,9 +29,10 @@ use blaze_cert::cic_solver::{ProveOpts, ProveVerdict, prove_fn};
 use blaze_cert::cic_world::{WorldMachineSpec, prove_world_machine};
 use blaze_cert::coind_cegis::{
     BoundedRetryMachine, CegisOpts, CoindVerdict, CountdownProgressMachine, KIndVerdict,
-    LivenessVerdict, PipelineStageMachine, RingBufferMachine, SynthVerdict,
+    DoubleU16Spec, LivenessVerdict, MaxU8Spec, PipelineStageMachine, RingBufferMachine, SynthSpec,
+    SynthVerdict, XorSwapCancelU16Spec,
     prove_coinductive_invariant, prove_coinductive_k_induction, prove_liveness_rank,
-    run_builtin_cegis_demos, synthesize_cic_spec,
+    synthesize_cic_spec, synthesize_verified_impl,
 };
 use blaze_cert::flow_soundness_proofs::{FlowSoundnessKind, verify_flow_soundness_suite};
 use blaze_cert::lang_safety::{LangPropertyKind, verify_language_safety_suite};
@@ -54,10 +55,10 @@ use blaze_manifest::layout::{
 use blaze_own::cap::{BTreeMap, String as CapString};
 #[cfg(test)]
 use blaze_own::cap::Vec as CapVec;
-use blaze_own::{Alloc, BrandedAlloc, Erased, LinearGuard, with_brand};
+use blaze_own::{Alloc, BrandedAlloc, Erased, LinearGuard, TextHead, with_brand};
 use blaze_verify::{
     BodyDigest, CmpOp, EntryParamFacts, EntryParamKind, ExprId as VerifyExprId, IntSort, ItemId,
-    Model, ModelKey, PredId as VerifyPredId, ProofDb, ProofDbLimits, ProofKey, SpecDigest,
+    Model, ModelKey, PredId as VerifyPredId, ProofDb, ProofDbLimits, ProofHint, ProofKey, ProveBudget, SpecDigest,
     UnsafeCachedDischarge, UnsafeObligation, UnsafeObligationKind, VarId, VerifyIr, VerifyLimits,
     prove_or_reuse_unsafe_obligation, synthesize_valid_entry_assumptions,
 };
@@ -83,6 +84,51 @@ const DEFAULT_FUEL: u32 = 8_000;
 
 /// Default deterministic SplitMix64 seed for falsify-first sampling.
 const DEFAULT_SEED: u64 = 0;
+
+const DEFAULT_BUDGET: ProveBudget = ProveBudget {
+    step_fuel: DEFAULT_FUEL as u64,
+    conflict_fuel: ProveBudget::DEFAULT.conflict_fuel,
+    seed: DEFAULT_SEED,
+};
+
+/// Keep the two independent solver limits intact until selecting a backend.
+#[derive(Clone, Copy)]
+pub(crate) struct ProveSettings {
+    budget: ProveBudget,
+    round_trip: bool,
+}
+
+impl ProveSettings {
+    fn cic(self) -> ProveOpts {
+        ProveOpts {
+            fuel: u32::try_from(self.budget.step_fuel).unwrap_or(u32::MAX),
+            seed: self.budget.seed,
+            round_trip_export: self.round_trip,
+            ..ProveOpts::default_fast()
+        }
+    }
+
+    fn cert(self) -> CertValidateOpts {
+        let cic = self.cic();
+        CertValidateOpts {
+            fuel: cic.fuel,
+            seed: cic.seed,
+            round_trip_export: self.round_trip,
+            ..CertValidateOpts::default_fast()
+        }
+    }
+
+    fn cegis(self) -> CegisOpts {
+        let defaults = CegisOpts::default_fast();
+        let steps = self.cic().fuel;
+        CegisOpts {
+            max_candidates: steps.min(defaults.max_candidates),
+            max_cegis_rounds: steps.min(defaults.max_cegis_rounds),
+            bv_opts: bv_options(self.budget, self.round_trip),
+            ..defaults
+        }
+    }
+}
 
 /// Maximum directories visited during a single `blaze prove` walk (Rule 18).
 const WALK_LIMITS: WalkLimits = WalkLimits {
@@ -129,12 +175,15 @@ const SUFFIXES: &[(&str, CicTy)] = &[
 
 const HEX: &[u8; 16] = b"0123456789abcdef";
 
-/// Copies legacy axiom strings into guarded capability storage.
-fn copy_axioms<'a>(axioms: &[impl AsRef<str>], alloc: Alloc<'a>) -> Scratch<'a, Guarded<'a, CapString>> {
+/// Copies certificate axiom names into the report allocator.
+fn copy_axioms<'a>(
+    axioms: &[blaze_cert::Guarded<'_, CapString>],
+    alloc: Alloc<'a>,
+) -> Scratch<'a, Guarded<'a, CapString>> {
     with alloc = alloc {
         let mut copied = Scratch::with_capacity(axioms.len());
         for axiom in axioms {
-            copied.push(copy_text(axiom.as_ref(), alloc));
+            copied.push(copy_text(axiom.as_str(), alloc));
         }
         copied
     }
@@ -150,8 +199,7 @@ fn copy_text<'a>(text: &str, alloc: Alloc<'a>) -> Guarded<'a, CapString> {
 /// Parsed CLI options for `blaze prove`.
 struct ProveCliArgs<'a, 'f> {
     paths: Scratch<'f, &'a str>,
-    fuel: u32,
-    seed: u64,
+    budget: ProveBudget,
     validate_lir: bool,
     validate_worlds: bool,
     synthesize: bool,
@@ -258,6 +306,7 @@ pub struct ObligationReport<'a> {
     pub item: Guarded<'a, CapString>,
     pub kind: ObligationKind,
     pub status: ProveStatus,
+    pub hint: Option<ProofHint>,
     pub axioms: Scratch<'a, Guarded<'a, CapString>>,
     pub round_trip_verified: bool,
     pub fuel_used: u32,
@@ -277,6 +326,7 @@ impl<'a> ObligationReport<'a> {
             item: copy_text(item, alloc),
             kind,
             status,
+            hint: None,
             axioms: with alloc = alloc { Scratch::new() },
             round_trip_verified: false,
             fuel_used: 0,
@@ -353,12 +403,18 @@ fn parse_prove_args<'a, 'f>(
         Err(error) => return Err(crate::parse_error_to_cli(error)),
     };
 
-    let fuel = parsed.opt("fuel").map_or(Ok(DEFAULT_FUEL), |raw| {
-        raw.parse().map_err(|_| CliError::Usage("`blaze prove --fuel` takes a non-negative integer"))
-    })?;
     let seed = parsed.opt("seed").map_or(Ok(DEFAULT_SEED), |raw| {
         raw.parse().map_err(|_| CliError::Usage("`blaze prove --seed` takes an unsigned 64-bit integer"))
     })?;
+    let budget = match parsed.opt("fuel") {
+        Some(raw) => {
+            let fuel: u32 = raw.parse().map_err(|_| {
+                CliError::Usage("`blaze prove --fuel` takes a non-negative integer")
+            })?;
+            ProveBudget::from_fuel(u64::from(fuel), seed)
+        }
+        None => ProveBudget { seed, ..DEFAULT_BUDGET },
+    };
     let view = parsed.opt("view").map_or(Ok(View::Person), |word| {
         View::parse(word).ok_or(CliError::Usage("--view is person, agent or json"))
     })?;
@@ -371,8 +427,7 @@ fn parse_prove_args<'a, 'f>(
 
     Ok(ProveCliArgs {
         paths,
-        fuel,
-        seed,
+        budget,
         validate_lir: parsed.flag("validate-lir"),
         validate_worlds: parsed.flag("validate-worlds"),
         synthesize: parsed.flag("synthesize"),
@@ -412,6 +467,8 @@ fn report_from_verdict<'v, 'a>(
     item: &str,
     kind: ObligationKind,
     verdict: ProveVerdict<'v>,
+    budget: ProveBudget,
+    hotspot: &str,
     alloc: Alloc<'a>,
 ) -> ObligationReport<'a> {
     match verdict {
@@ -438,8 +495,8 @@ fn report_from_verdict<'v, 'a>(
                     return report_refused(item, kind, copy_text(err.as_str(), alloc), alloc);
                 }
             };
-            let pcc_wire = copy_text(serialize_envelope(&env, alloc).as_str(), alloc);
-            let digest = copy_text(verified.envelope_hex(alloc).as_str(), alloc);
+            let pcc_wire = with alloc = alloc { copy_text(serialize_envelope(&env).as_str(), alloc) };
+            let digest = bytes_to_hex(&verified.envelope_blake3(), alloc);
             let export_text = copy_text(cert.export_text.as_str(), alloc);
 
             ObligationReport {
@@ -475,6 +532,7 @@ fn report_from_verdict<'v, 'a>(
         },
         ProveVerdict::Open { remaining_goals, fuel_used } => ObligationReport {
             fuel_used,
+            hint: Some(open_goal_hint(remaining_goals.as_str(), fuel_used, budget, hotspot)),
             reason: Some(copy_text(remaining_goals.as_str(), alloc)),
             ..ObligationReport::new(item, kind, ProveStatus::Open, alloc)
         },
@@ -1264,8 +1322,63 @@ pub(crate) fn lower_cic_fn_to_bv<'a>(func: &CicFn<'_>, alloc: Alloc<'a>) -> Opti
     lower_cic_fn_to_bv_mode(func, false, alloc)
 }
 
-fn bv_options(opts: ProveOpts) -> BvOpts {
-    BvOpts { verify_fresh: opts.round_trip_export, ..BvOpts::default_fast() }
+fn bv_options(budget: ProveBudget, round_trip: bool) -> BvOpts {
+    BvOpts {
+        max_conflicts: u32::try_from(budget.conflict_fuel).unwrap_or(u32::MAX),
+        verify_fresh: round_trip,
+        ..BvOpts::default_fast()
+    }
+}
+
+fn first_param<'s>(func: &CicFn<'s>) -> &'s str {
+    func.params.as_slice().first().map_or("goal", |param| param.name)
+}
+
+/// CIC exposes remaining goals as text, including the kernel's failure tag.
+fn open_goal_hint(goals: &str, used: u32, budget: ProveBudget, hotspot: &str) -> ProofHint {
+    if u64::from(used) >= budget.step_fuel || goals.contains("OutOfFuel") {
+        ProofHint::fuel_exhausted(u64::from(used), budget.step_fuel, 0, budget.conflict_fuel, hotspot)
+    } else if goals.starts_with("world machine ") {
+        ProofHint::missing_loop_invariant(
+            hotspot,
+            "Strengthen invariant(well_formed(state)) and prove it at initialization and on each transition.",
+        )
+    } else if goals.contains("invariant") || goals.contains("loop") {
+        let clause = TextHead::<224>::shown(&format_args!(
+            "Add invariant({hotspot} >= 0) if applicable and prove it after each iteration."
+        ));
+        ProofHint::missing_loop_invariant(hotspot, clause.kept())
+    } else if let Some((_, tail)) = goals.split_once("callee ") {
+        let callee = tail.split_whitespace().next().unwrap_or(hotspot).trim_matches('`');
+        ProofHint::missing_callee_contract(
+            callee,
+            "Add ensures(r == spec(x)) to the callee and prove the result relation there.",
+        )
+    } else {
+        ProofHint::opaque_operation(
+            goals,
+            "Split the goal with assert(r == spec(x)) or prove the intermediate equality in a helper lemma.",
+        )
+    }
+}
+
+fn bv_budget_report<'a>(
+    item: &str,
+    kind: ObligationKind,
+    budget: ProveBudget,
+    conflicts: u32,
+    hotspot: &str,
+    reason: core::fmt::Arguments<'_>,
+    alloc: Alloc<'a>,
+) -> ObligationReport<'a> {
+    ObligationReport {
+        fuel_used: conflicts,
+        hint: Some(ProofHint::fuel_exhausted(
+            0, budget.step_fuel, u64::from(conflicts), budget.conflict_fuel, hotspot,
+        )),
+        reason: Some(format_scratch(alloc, reason)),
+        ..ObligationReport::new(item, kind, ProveStatus::Open, alloc)
+    }
 }
 
 fn bv_refutation<'a>(
@@ -1296,17 +1409,21 @@ fn bv_refutation<'a>(
     }
 }
 
-/// Return None when lowering or the SAT budget requires a retry in the CIC kernel.
+/// Return None only if this obligation needs the CIC kernel instead of BV.
 fn try_bv_proof<'a>(
     qual: &str,
     kind: ObligationKind,
     func: &CicFn<'_>,
-    opts: ProveOpts,
+    opts: ProveSettings,
     alloc: Alloc<'a>,
 ) -> Option<ObligationReport<'a>> {
     let builder = lower_cic_fn_to_bv(func, alloc)?;
-    let bv_opts = bv_options(opts);
-    if opts.check_vacuity && !func.requires.is_empty() {
+    let bv_opts = bv_options(opts.budget, opts.round_trip);
+    let exhausted = |conflicts| bv_budget_report(
+        qual, kind, opts.budget, conflicts, first_param(func),
+        format_args!("exact bitvector check exceeded CDCL conflict budget ({conflicts})"), alloc,
+    );
+    if opts.cic().check_vacuity && !func.requires.is_empty() {
         let vacuity = lower_cic_fn_to_bv_mode(func, true, alloc)?;
         match prove_bv(&vacuity, bv_opts, alloc) {
             BvVerdict::Proved(_) => {
@@ -1320,7 +1437,8 @@ fn try_bv_proof<'a>(
                 });
             }
             BvVerdict::Refuted(_) => {}
-            BvVerdict::BudgetExceeded { .. } | BvVerdict::Refused { .. } => return None,
+            BvVerdict::BudgetExceeded { conflicts } => return Some(exhausted(conflicts)),
+            BvVerdict::Refused { .. } => return None,
         }
     }
 
@@ -1331,26 +1449,27 @@ fn try_bv_proof<'a>(
         BvVerdict::Refuted(ce) => Some(bv_refutation(
             qual, kind, func, None, &ce, "exact bitvector CDCL counterexample", alloc,
         )),
-        BvVerdict::BudgetExceeded { .. } | BvVerdict::Refused { .. } => None,
+        BvVerdict::BudgetExceeded { conflicts } => Some(exhausted(conflicts)),
+        BvVerdict::Refused { .. } => None,
     }
 }
 
 /// Verifies a lowered `CicFn` via the 2040 Bitvector CDCL+LRAT kernel first when possible,
 /// sealing proved LRAT certificates into canonical `BLAZE-PCC-V1` envelopes, and falling
-/// through cleanly to the CIC kernel (`prove_fn`) when unbounded or over budget.
+/// through cleanly to the CIC kernel (`prove_fn`) when the formula is outside the bitvector fragment.
 fn prove_cic_fn_bv_or_cic<'a, 's>(
     qual: &str,
     kind: ObligationKind,
     cic_fn: &CicFn<'s>,
-    opts: ProveOpts,
+    opts: ProveSettings,
     alloc: Alloc<'a>,
     cic_alloc: Alloc<'s>,
 ) -> ObligationReport<'a> {
     if let Some(report) = try_bv_proof(qual, kind, cic_fn, opts, alloc) {
         return report;
     }
-    let verdict = prove_fn(cic_fn, opts, cic_alloc);
-    report_from_verdict(qual, kind, verdict, alloc)
+    let verdict = prove_fn(cic_fn, opts.cic(), cic_alloc);
+    report_from_verdict(qual, kind, verdict, opts.budget, first_param(cic_fn), alloc)
 }
 
 /// Safety checks cannot fall back to CIC. Keep budget exhaustion distinct from refusal.
@@ -1363,7 +1482,7 @@ fn prove_bv_safety<'a>(
     qual: &str,
     func: &CicFn<'_>,
     check: BvSafety<'_>,
-    opts: ProveOpts,
+    opts: ProveSettings,
     alloc: Alloc<'a>,
 ) -> ObligationReport<'a> {
     let (kind, label, prefix, refutation, secrets) = match check {
@@ -1417,18 +1536,15 @@ fn prove_bv_safety<'a>(
         },
     };
 
-    match prove_bv(&builder, bv_options(opts), alloc) {
+    match prove_bv(&builder, bv_options(opts.budget, opts.round_trip), alloc) {
         BvVerdict::Proved(lrat) => {
             seal_bv_lrat_report(qual, kind, prefix, func.name.as_str(), lrat, alloc)
         }
         BvVerdict::Refuted(ce) => bv_refutation(qual, kind, func, secrets, &ce, refutation, alloc),
-        BvVerdict::BudgetExceeded { conflicts } => ObligationReport {
-            fuel_used: conflicts,
-            reason: Some(format_scratch(alloc, format_args!(
-                "{label} check exceeded CDCL conflict budget ({conflicts})",
-            ))),
-            ..ObligationReport::new(qual, kind, ProveStatus::Open, alloc)
-        },
+        BvVerdict::BudgetExceeded { conflicts } => bv_budget_report(
+            qual, kind, opts.budget, conflicts, first_param(func),
+            format_args!("{label} check exceeded CDCL conflict budget ({conflicts})"), alloc,
+        ),
         BvVerdict::Refused { reason } => report_refused(qual, kind, copy_text(reason.as_str(), alloc), alloc),
     }
 }
@@ -1438,7 +1554,7 @@ fn prove_bv_safety<'a>(
 fn prove_cic_fn_overflow<'a>(
     qual: &str,
     cic_fn: &CicFn<'_>,
-    opts: ProveOpts,
+    opts: ProveSettings,
     alloc: Alloc<'a>,
 ) -> ObligationReport<'a> {
     prove_bv_safety(qual, cic_fn, BvSafety::Overflow, opts, alloc)
@@ -1450,7 +1566,7 @@ fn prove_cic_fn_constant_time<'a>(
     qual: &str,
     cic_fn: &CicFn<'_>,
     secret_mask: &[bool],
-    opts: ProveOpts,
+    opts: ProveSettings,
     alloc: Alloc<'a>,
 ) -> ObligationReport<'a> {
     prove_bv_safety(qual, cic_fn, BvSafety::ConstantTime(secret_mask), opts, alloc)
@@ -4250,6 +4366,7 @@ fn discharge_extracted_unsafe_ops<'id, 'a, 's>(
     tree: &CstTree<'s, 'a>,
     fn_node: u32,
     caller_body: BodyDigest,
+    budget: ProveBudget,
     item_name: &str,
     blk: &DiscoveredUnsafe<'s, 'a>,
     callees: &[UnsafeCalleeEntry<'s, 'a>],
@@ -4258,7 +4375,7 @@ fn discharge_extracted_unsafe_ops<'id, 'a, 's>(
     proof_db: &mut ProofDb<'id>,
     telemetry: &mut UnsafeProveTelemetry,
 ) -> ObligationReport<'a> {
-    let mut ir = LinearGuard::new(VerifyIr::new(VerifyLimits::SHIPPED), move |v: VerifyIr<'_>| {
+    let mut ir = LinearGuard::new(VerifyIr::new(VerifyLimits::SHIPPED.with_budget(budget)), move |v: VerifyIr<'_>| {
         v.free(branded);
     });
 
@@ -4625,8 +4742,9 @@ fn discharge_extracted_unsafe_ops<'id, 'a, 's>(
                     ..ObligationReport::new(item_name, ObligationKind::UnsafeProof, ProveStatus::Refuted, alloc)
                 };
             }
-            Ok(UnsafeCachedDischarge::Unknown { steps_used, .. }) => {
+            Ok(UnsafeCachedDischarge::Unknown { steps_used, hint, .. }) => {
                 return ObligationReport {
+                    hint: Some(hint),
                     fuel_used: steps_used,
                     reason: Some(reason("could not discharge")),
                     ..ObligationReport::new(item_name, ObligationKind::UnsafeProof, ProveStatus::Open, alloc)
@@ -4736,7 +4854,7 @@ fn prove_unsafe_blocks_in_fn<'id, 'a, 's>(
     crate_has_blaze_verify: bool,
     fn_has_contract: bool,
     fn_has_trust: bool,
-    opts: ProveOpts,
+    opts: ProveSettings,
     alloc: Alloc<'a>,
     cic_alloc: Alloc<'s>,
     branded: &BrandedAlloc<'id, Alloc<'a>>,
@@ -4792,6 +4910,7 @@ fn prove_unsafe_blocks_in_fn<'id, 'a, 's>(
                 tree,
                 fn_node,
                 caller_body,
+                opts.budget,
                 item_name.0.as_str(),
                 blk,
                 callees,
@@ -4963,7 +5082,7 @@ pub(crate) fn source_may_have_verification_obligations(source: &str) -> bool {
 pub(crate) fn prove_source_text<'a, 's>(
     display_path: &str,
     source: &'s str,
-    opts: ProveOpts,
+    opts: ProveSettings,
     alloc: Alloc<'a>,
     reports: &mut Scratch<'a, ObligationReport<'a>>,
 ) where
@@ -4993,7 +5112,7 @@ pub(crate) fn prove_source_text<'a, 's>(
 pub(crate) fn prove_source_text_with_db<'id, 'a, 's>(
     display_path: &str,
     source: &'s str,
-    opts: ProveOpts,
+    opts: ProveSettings,
     alloc: Alloc<'a>,
     branded: &BrandedAlloc<'id, Alloc<'a>>,
     proof_db: &mut ProofDb<'id>,
@@ -5054,13 +5173,11 @@ pub(crate) fn prove_source_text_with_db<'id, 'a, 's>(
                 if let Some(kw_id) = tree.children(c).next()
                     && let Some(kw) = tree.get(kw_id).map(|k| k.kind)
                 {
-                    match kw {
-                        SyntaxKind::REQUIRES_KW => has_fn_requires = true,
-                        SyntaxKind::ENSURES_KW
-                        | SyntaxKind::RECOMMENDS_KW
-                        | SyntaxKind::DECREASES_KW => has_fn_ensures_or_refused = true,
-                        _ => {}
-                    }
+                    has_fn_requires |= matches!(kw, SyntaxKind::REQUIRES_KW);
+                    has_fn_ensures_or_refused |= matches!(
+                        kw,
+                        SyntaxKind::ENSURES_KW | SyntaxKind::RECOMMENDS_KW | SyntaxKind::DECREASES_KW
+                    );
                 }
             }
         }
@@ -5128,8 +5245,10 @@ pub(crate) fn prove_source_text_with_db<'id, 'a, 's>(
             );
             match lowered {
                 Ok(cic_fn) => {
-                    let verdict = synthesize_cic_spec(&cic_fn, CegisOpts::default_fast(), alloc);
-                    with alloc = alloc { reports.push(report_from_synth_verdict(qual.0.as_str(), verdict, alloc)) };
+                    let verdict = synthesize_cic_spec(&cic_fn, opts.cegis(), alloc);
+                    with alloc = alloc { reports.push(report_from_synth_verdict(
+                        qual.0.as_str(), verdict, opts.budget, alloc,
+                    )) };
                 }
                 Err(reason) => {
                     with alloc = alloc { reports.push(report_refused(
@@ -5301,13 +5420,13 @@ fn record_lir_pair<'a>(
     pass_name: &str,
     control: bool,
     solver: LirSolver,
-    before: LirFixture<'a>,
-    after: LirFixture<'a>,
+    budget: ProveBudget,
+    fixtures: (LirFixture<'a>, LirFixture<'a>),
     alloc: Alloc<'a>,
     reports: &mut Scratch<'a, ObligationReport<'a>>,
 ) {
     let kind = if control { ObligationKind::LirControl } else { ObligationKind::LirPass };
-    let (source, target) = match (before, after) {
+    let (source, target) = match fixtures {
         (Ok(b), Ok(a)) => (b, a),
         (Err(e), _) | (_, Err(e)) => {
             with alloc = alloc { reports.push(report_refused(pass_name, kind, e, alloc)) };
@@ -5332,7 +5451,7 @@ fn record_lir_pair<'a>(
                 refused("SOUNDNESS BUG: planted miscompilation was falsely certified!")
             }
             LirCertOutcome::Certified(cert) => ObligationReport {
-                axioms: copy_axioms(cert.axioms.as_slice(), alloc),
+                axioms: copy_axioms(cert.axioms(), alloc),
                 round_trip_verified: cert.round_trip_verified,
                 fuel_used: cert.fuel_used,
                 proof_steps: cert.proof_steps,
@@ -5349,6 +5468,7 @@ fn record_lir_pair<'a>(
             },
             LirCertOutcome::Open { remaining_goals, fuel_used } => ObligationReport {
                 fuel_used,
+                hint: Some(open_goal_hint(remaining_goals.as_str(), fuel_used, budget, pass_name)),
                 reason: Some(copy_text(remaining_goals.as_str(), alloc)),
                 ..ObligationReport::new(pass_name, kind, ProveStatus::Open, alloc)
             },
@@ -5381,14 +5501,10 @@ fn record_lir_pair<'a>(
             }
             BvTranslationVerdict::BudgetExceeded { conflicts } => {
                 let mode = if control { "control" } else { "validation" };
-                ObligationReport {
-                    fuel_used: conflicts,
-                    reason: Some(format_scratch(
-                        alloc,
-                        format_args!("BV LIR {mode} exceeded conflict budget ({conflicts})"),
-                    )),
-                    ..ObligationReport::new(pass_name, kind, ProveStatus::Open, alloc)
-                }
+                bv_budget_report(
+                    pass_name, kind, budget, conflicts, pass_name,
+                    format_args!("BV LIR {mode} exceeded conflict budget ({conflicts})"), alloc,
+                )
             }
             BvTranslationVerdict::Refused { reason } => refused(reason.as_str()),
         },
@@ -5399,6 +5515,7 @@ fn record_lir_pair<'a>(
 /// Runs Blaze's built-in live symbolic LIR translation validation suite (`--validate-lir`).
 pub(crate) fn run_lir_validation_suite<'a>(
     opts: CertValidateOpts,
+    budget: ProveBudget,
     alloc: Alloc<'a>,
     reports: &mut Scratch<'a, ObligationReport<'a>>,
 ) {
@@ -5407,12 +5524,9 @@ pub(crate) fn run_lir_validation_suite<'a>(
     const I64: LirTy = LirTy::I64;
 
     let symbolic = LirSolver::Symbolic(opts);
-    let bit_vector = LirSolver::BitVector(BvOpts {
-        verify_fresh: opts.round_trip_export,
-        ..BvOpts::default_fast()
-    });
+    let bit_vector = LirSolver::BitVector(bv_options(budget, opts.round_trip_export));
     let mut check = |name: &str, control, solver, before, after| {
-        record_lir_pair(name, control, solver, before, after, alloc, reports);
+        record_lir_pair(name, control, solver, budget, (before, after), alloc, reports);
     };
     let identity = || build_lir(alloc, [I64], I64, |_, [x]| x);
     let add_const = |value| build_lir(alloc, [I64], I64, |b, [x]| {
@@ -5549,10 +5663,7 @@ fn build_bounded_retry_world<'a>(alloc: Alloc<'a>) -> WorldMachineSpec<'a> {
     wf_implies_prop.set_body(wf);
 
     WorldMachineSpec {
-        // The dependency owns this concrete legacy string; keep its type inferred here.
-        name: with alloc = alloc {
-            blaze_own::text::format(alloc, format_args!("world::bounded_retry"))
-        },
+        name: with alloc = alloc { blaze_cert::Guarded::from_str("world::bounded_retry") },
         init_holds_wf,
         step_preserves_wf,
         wf_implies_prop,
@@ -5570,7 +5681,7 @@ fn report_verified_lrat<'a>(
     verified: &VerifiedArtifact<'a>,
     alloc: Alloc<'a>,
 ) -> ObligationReport<'a> {
-    let wire = copy_text(serialize_envelope(envelope, alloc).as_str(), alloc);
+    let wire = with alloc = alloc { copy_text(serialize_envelope(envelope).as_str(), alloc) };
     let mut proof_steps = cert.num_proof_steps;
     let mut fuel_used = cert.conflicts;
     for base in bases {
@@ -5581,7 +5692,7 @@ fn report_verified_lrat<'a>(
         round_trip_verified: true,
         fuel_used,
         proof_steps: proof_steps.max(1),
-        cert_blake3: Some(copy_text(verified.envelope_hex(alloc).as_str(), alloc)),
+        cert_blake3: Some(bytes_to_hex(&verified.envelope_blake3(), alloc)),
         export_text: Some(copy_text(wire.0.as_str(), alloc)),
         pcc_wire: Some(wire),
         ..ObligationReport::new(item, kind, ProveStatus::Proved, alloc)
@@ -5601,22 +5712,10 @@ fn world_violation<'a>(
     }
 }
 
-fn world_budget_exceeded<'a>(
-    item: &str,
-    conflicts: u32,
-    reason: core::fmt::Arguments<'_>,
-    alloc: Alloc<'a>,
-) -> ObligationReport<'a> {
-    ObligationReport {
-        fuel_used: conflicts,
-        reason: Some(format_scratch(alloc, reason)),
-        ..ObligationReport::new(item, ObligationKind::WorldMachine, ProveStatus::Open, alloc)
-    }
-}
-
 fn report_from_coind_verdict<'a>(
     fallback_name: &str,
     verdict: CoindVerdict<'a>,
+    budget: ProveBudget,
     alloc: Alloc<'a>,
 ) -> ObligationReport<'a> {
     let kind = ObligationKind::WorldMachine;
@@ -5633,9 +5732,8 @@ fn report_from_coind_verdict<'a>(
         CoindVerdict::StepViolated(ce) => world_violation(
             fallback_name, &ce, copy_text("coinductive consecution step violated invariant", alloc), alloc,
         ),
-        CoindVerdict::BudgetExceeded { phase, conflicts } => world_budget_exceeded(
-            fallback_name,
-            conflicts,
+        CoindVerdict::BudgetExceeded { phase, conflicts } => bv_budget_report(
+            fallback_name, kind, budget, conflicts, "state",
             format_args!("coinductive phase `{phase}` exceeded CDCL conflict budget ({conflicts})"),
             alloc,
         ),
@@ -5648,6 +5746,7 @@ fn report_from_coind_verdict<'a>(
 fn report_from_kind_verdict<'a>(
     item_name: &str,
     verdict: KIndVerdict<'a>,
+    budget: ProveBudget,
     alloc: Alloc<'a>,
 ) -> ObligationReport<'a> {
     let kind = ObligationKind::WorldMachine;
@@ -5669,9 +5768,8 @@ fn report_from_kind_verdict<'a>(
             )),
             alloc,
         ),
-        KIndVerdict::BudgetExceeded { k_tried, conflicts } => world_budget_exceeded(
-            item_name,
-            conflicts,
+        KIndVerdict::BudgetExceeded { k_tried, conflicts } => bv_budget_report(
+            item_name, kind, budget, conflicts, "state",
             format_args!("k-induction exceeded budget at k={k_tried} ({conflicts} conflicts)"),
             alloc,
         ),
@@ -5684,6 +5782,7 @@ fn report_from_kind_verdict<'a>(
 fn report_from_liveness_verdict<'a>(
     item_name: &str,
     verdict: LivenessVerdict<'a>,
+    budget: ProveBudget,
     alloc: Alloc<'a>,
 ) -> ObligationReport<'a> {
     let kind = ObligationKind::WorldMachine;
@@ -5704,9 +5803,8 @@ fn report_from_liveness_verdict<'a>(
             copy_text("livelock counterexample: rank failed to decrease on non-done transition", alloc),
             alloc,
         ),
-        LivenessVerdict::BudgetExceeded { conflicts } => world_budget_exceeded(
-            item_name,
-            conflicts,
+        LivenessVerdict::BudgetExceeded { conflicts } => bv_budget_report(
+            item_name, kind, budget, conflicts, "state",
             format_args!("liveness rank proof exceeded budget ({conflicts} conflicts)"),
             alloc,
         ),
@@ -5720,6 +5818,7 @@ fn report_from_liveness_verdict<'a>(
 /// and well-founded liveness ranking proof suite (`--validate-worlds`).
 pub(crate) fn run_world_validation_suite<'a>(
     opts: ProveOpts,
+    budget: ProveBudget,
     alloc: Alloc<'a>,
     reports: &mut Scratch<'a, ObligationReport<'a>>,
 ) {
@@ -5729,19 +5828,18 @@ pub(crate) fn run_world_validation_suite<'a>(
         retry.name.as_str(),
         ObligationKind::WorldMachine,
         verdict,
+        budget,
+        first_param(&retry.step_preserves_wf),
         alloc,
     )) };
 
-    let bv_opts = BvOpts {
-        max_conflicts: BvOpts::default_fast().max_conflicts,
-        max_vars: BvOpts::default_fast().max_vars,
-        verify_fresh: opts.round_trip_export,
-    };
+    let bv_opts = bv_options(budget, opts.round_trip_export);
 
     let ring_verdict = prove_coinductive_invariant(&RingBufferMachine, bv_opts, alloc);
     with alloc = alloc { reports.push(report_from_coind_verdict(
         "coind::ring_buffer",
         ring_verdict,
+        budget,
         alloc,
     )) };
 
@@ -5749,6 +5847,7 @@ pub(crate) fn run_world_validation_suite<'a>(
     with alloc = alloc { reports.push(report_from_coind_verdict(
         "coind::bounded_retry",
         retry_coind_verdict,
+        budget,
         alloc,
     )) };
 
@@ -5756,6 +5855,7 @@ pub(crate) fn run_world_validation_suite<'a>(
     with alloc = alloc { reports.push(report_from_kind_verdict(
         "coind::pipeline_k2",
         pipeline_k_verdict,
+        budget,
         alloc,
     )) };
 
@@ -5763,6 +5863,7 @@ pub(crate) fn run_world_validation_suite<'a>(
     with alloc = alloc { reports.push(report_from_liveness_verdict(
         "liveness::countdown",
         countdown_live_verdict,
+        budget,
         alloc,
     )) };
 }
@@ -5775,6 +5876,7 @@ pub(crate) fn run_world_validation_suite<'a>(
 fn report_from_synth_verdict<'a>(
     fallback_name: &str,
     verdict: SynthVerdict<'a>,
+    budget: ProveBudget,
     alloc: Alloc<'a>,
 ) -> ObligationReport<'a> {
     match verdict {
@@ -5800,6 +5902,16 @@ fn report_from_synth_verdict<'a>(
         }
         SynthVerdict::NotFound { candidates_checked, cegis_rounds } => ObligationReport {
             fuel_used: candidates_checked,
+            hint: Some(if budget.step_fuel == 0 || u64::from(candidates_checked) >= budget.step_fuel {
+                ProofHint::fuel_exhausted(
+                    u64::from(candidates_checked), budget.step_fuel, 0, budget.conflict_fuel, fallback_name,
+                )
+            } else {
+                ProofHint::opaque_operation(
+                    "CEGIS candidate search",
+                    "Prove a helper lemma for one result case, then split ensures(...) into cases that constrain the candidate.",
+                )
+            }),
             reason: Some(format_scratch(alloc, format_args!(
                 "CEGIS did not find a verified implementation (checked={candidates_checked}, rounds={cegis_rounds})"
             ))),
@@ -5812,11 +5924,17 @@ fn report_from_synth_verdict<'a>(
 /// `branchless_xor_swap_cancel_u16`), appending verified `ObligationKind::Synthesized` reports
 /// carrying synthesized Rust expressions and `BLAZE-PCC-V1` envelopes.
 pub(crate) fn run_synthesis_suite<'a>(
+    settings: ProveSettings,
     alloc: Alloc<'a>,
     reports: &mut Scratch<'a, ObligationReport<'a>>,
 ) {
-    for verdict in run_builtin_cegis_demos(alloc) {
-        with alloc = alloc { reports.push(report_from_synth_verdict("cegis::<unsynthesized>", verdict, alloc)) };
+    let opts = settings.cegis();
+    for (name, verdict) in [
+        (MaxU8Spec.name(), synthesize_verified_impl(&MaxU8Spec, opts, alloc)),
+        (DoubleU16Spec.name(), synthesize_verified_impl(&DoubleU16Spec, opts, alloc)),
+        (XorSwapCancelU16Spec.name(), synthesize_verified_impl(&XorSwapCancelU16Spec, opts, alloc)),
+    ] {
+        with alloc = alloc { reports.push(report_from_synth_verdict(name, verdict, settings.budget, alloc)) };
     }
 }
 
@@ -5826,8 +5944,9 @@ pub(crate) fn run_synthesis_suite<'a>(
 
 // The certificate suites expose distinct report types with the same evidence fields.
 macro_rules! append_suite {
-    ($alloc:ident, $reports:ident, $suite:ident, $planted:path, $control:ident, $normal:ident) => {
-        for rep in $suite($alloc) {
+    ($alloc:ident, $reports:ident, $suite:ident, $planted:path, $control:ident, $normal:ident) => {{
+        let suite = with alloc = $alloc { $suite() };
+        for rep in suite.as_slice() {
             let kind = if rep.kind == $planted {
                 ObligationKind::$control
             } else {
@@ -5845,7 +5964,7 @@ macro_rules! append_suite {
                 $reports,
             );
         }
-    };
+    }};
 }
 
 /// Runs Blaze's 6 machine-checked language safety metatheorems and 3 causal planted-soundness-hole
@@ -5883,7 +6002,7 @@ fn push_suite_report<'a>(
     report.counterexample = counterexample.map(|text| copy_text(text, alloc));
     if passed {
         let (digest, steps) = match verified {
-            Some(v) => (copy_text(v.envelope_hex(alloc).as_str(), alloc), v.checked_steps().max(1)),
+            Some(v) => (bytes_to_hex(&v.envelope_blake3(), alloc), v.checked_steps().max(1)),
             None => (blake3_hex(summary.as_bytes(), alloc), 1),
         };
         report.round_trip_verified = true;
@@ -5907,6 +6026,18 @@ pub fn run_all_verification_suites<'a>(
     alloc: Alloc<'a>,
     reports: &mut Scratch<'a, ObligationReport<'a>>,
 ) {
+    run_suites_with_conflict_limit(
+        prove_opts, cert_opts, DEFAULT_BUDGET.conflict_fuel, alloc, reports,
+    );
+}
+
+fn run_suites_with_conflict_limit<'a>(
+    prove_opts: ProveOpts,
+    cert_opts: CertValidateOpts,
+    conflict_fuel: u64,
+    alloc: Alloc<'a>,
+    reports: &mut Scratch<'a, ObligationReport<'a>>,
+) {
     run_language_safety_suite(alloc, reports);
 
     append_suite!(
@@ -5922,7 +6053,8 @@ pub fn run_all_verification_suites<'a>(
         MemoryArrayKind::PlantedOobControl, MemoryControl, MemoryArray
     );
 
-    for rep in verify_optimizer_rewrite_suite(alloc) {
+    let rewrites = with alloc = alloc { guard(verify_optimizer_rewrite_suite(), alloc) };
+    for rep in rewrites.0.as_slice() {
         let kind = if rep.is_planted_control {
             ObligationKind::CertifiedOptControl
         } else {
@@ -5941,9 +6073,13 @@ pub fn run_all_verification_suites<'a>(
         );
     }
 
-    run_lir_validation_suite(cert_opts, alloc, reports);
-    run_world_validation_suite(prove_opts, alloc, reports);
-    run_synthesis_suite(alloc, reports);
+    let lir = ProveBudget::new(u64::from(cert_opts.fuel), conflict_fuel, cert_opts.seed);
+    let budget = ProveBudget::new(u64::from(prove_opts.fuel), conflict_fuel, prove_opts.seed);
+    run_lir_validation_suite(cert_opts, lir, alloc, reports);
+    run_world_validation_suite(prove_opts, budget, alloc, reports);
+    run_synthesis_suite(
+        ProveSettings { budget, round_trip: prove_opts.round_trip_export }, alloc, reports,
+    );
 }
 
 /// Audits a canonical `BLAZE-PCC-V1` proof-carrying code wire text through Blaze's zero-trust
@@ -5959,7 +6095,7 @@ pub fn verify_pcc_file_text<'a>(
         Ok(verified) => ObligationReport {
             round_trip_verified: true,
             proof_steps: verified.checked_steps().max(1),
-            cert_blake3: Some(copy_text(verified.envelope_hex(alloc).as_str(), alloc)),
+            cert_blake3: Some(bytes_to_hex(&verified.envelope_blake3(), alloc)),
             pcc_wire: Some(copy_text(wire, alloc)),
             reason: Some(format_scratch(alloc, format_args!(
                 "verified BLAZE-PCC-V1 item `{}` ({:?}, {} checked steps)",
@@ -6908,7 +7044,7 @@ fn is_excluded_dir(rel_path: &str, excluded_dirs: &[&str]) -> bool {
 struct VerifyScan<'r, 'f> {
     cx: &'r Cx,
     size_policy: SizeLimitPolicy,
-    prove_opts: ProveOpts,
+    prove_opts: ProveSettings,
     scratch: Bytes<'f>,
     err: &'r Out,
     frame: &'f Frame,
@@ -7661,7 +7797,7 @@ fn try_incremental_verify_from_receipt<'f>(
     root: &Dir<ReadWrite>,
     expected_scope_hex: &str,
     size_policy: SizeLimitPolicy,
-    prove_opts: ProveOpts,
+    prove_opts: ProveSettings,
     err: &Out,
     frame: &'f Frame,
     alloc: Alloc<'static>,
@@ -7676,7 +7812,7 @@ fn try_incremental_verify_from_receipt<'f>(
         Ok(Some(_)) => {
             return Ok(IncrementalVerifyOutcome::FallbackFullWalk { saw_receipt: true });
         }
-        _ => {
+        Ok(None) | Err(_) => {
             return Ok(IncrementalVerifyOutcome::FallbackFullWalk { saw_receipt: false });
         }
     }
@@ -7844,7 +7980,8 @@ fn try_incremental_verify_from_receipt<'f>(
                         frame,
                     );
                 }
-                _ => {
+                EntryKind::Dir | EntryKind::File | EntryKind::Link
+                | EntryKind::Other | EntryKind::Unknown => {
                     return Ok(IncrementalVerifyOutcome::FallbackFullWalk { saw_receipt: true });
                 }
             },
@@ -7865,7 +8002,8 @@ fn try_incremental_verify_from_receipt<'f>(
                         frame,
                     );
                 }
-                _ => {
+                EntryKind::Dir | EntryKind::File | EntryKind::Link
+                | EntryKind::Other | EntryKind::Unknown => {
                     return Ok(IncrementalVerifyOutcome::FallbackFullWalk { saw_receipt: true });
                 }
             },
@@ -8262,6 +8400,41 @@ fn write_json_optional(out: &mut Guarded<'_, CapString>, value: Option<&Guarded<
     }
 }
 
+fn write_json_hint(out: &mut Guarded<'_, CapString>, hint: Option<&ProofHint>) {
+    let Some(hint) = hint else {
+        with alloc = out.1 { out.0.push_str("null") };
+        return;
+    };
+    with alloc = out.1 { out.0.push_str("{\"kind\":") };
+    write_json_escaped(out, hint.kind_tag());
+    let (detail_key, detail, suggestion_key) = match hint {
+        ProofHint::MissingLoopInvariant { modified_vars, .. } => {
+            ("modified_vars", modified_vars.kept(), "suggested_clause")
+        }
+        ProofHint::MissingCalleeContract { callee, .. } => {
+            ("callee", callee.kept(), "suggested_ensures")
+        }
+        ProofHint::OpaqueOperation { op_desc, .. } => {
+            ("op_desc", op_desc.kept(), "suggested_assert")
+        }
+        ProofHint::FuelExhausted {
+            used_steps, limit_steps, used_conflicts, limit_conflicts, hotspot_var, ..
+        } => {
+            with alloc = out.1 {
+                format_into(&mut out.0, format_args!(
+                    ",\"used_steps\":{used_steps},\"limit_steps\":{limit_steps},\"used_conflicts\":{used_conflicts},\"limit_conflicts\":{limit_conflicts}"
+                ));
+            }
+            ("hotspot_var", hotspot_var.kept(), "suggestion")
+        }
+    };
+    for (key, value) in [(detail_key, detail), (suggestion_key, hint.suggestion_text())] {
+        with alloc = out.1 { format_into(&mut out.0, format_args!(",\"{key}\":")); }
+        write_json_escaped(out, value);
+    }
+    with alloc = out.1 { out.0.push('}') };
+}
+
 /// Renders obligations in deterministic JSON format.
 pub(crate) fn render_json<'f>(
     reports: &[ObligationReport<'_>],
@@ -8298,6 +8471,8 @@ pub(crate) fn render_json<'f>(
             with alloc = out.1 { out.0.push_str(key) };
             write_json_optional(&mut out, value.as_ref());
         }
+        with alloc = out.1 { out.0.push_str(",\"proof_hint\":") };
+        write_json_hint(&mut out, rep.hint.as_ref());
         with alloc = out.1 { out.0.push('}') };
     }
     with alloc = out.1 { format_into(&mut out.0, format_args!("],\"summary\":{{\"total\":{},\"proved\":{},\"refuted\":{},\"vacuous\":{},\"open\":{},\"refused\":{}}}}}\n",
@@ -8313,9 +8488,18 @@ pub(crate) fn render_agent<'f>(
 ) -> Guarded<'f, CapString> {
     let mut out = with alloc = Alloc::of(frame) { guard(CapString::with_capacity(reports.len().saturating_mul(160) + 96), alloc) };
     for rep in reports {
-        with alloc = out.1 { format_into(&mut out.0, format_args!("{}\t{}\t{}\taxioms={}\tround_trip={}\tsteps={}\tfuel={}",
-            rep.status.label_upper(),
-            rep.item.0.as_str(),
+        with alloc = out.1 {
+            out.0.push_str(rep.status.label_upper());
+            out.0.push('\t');
+        }
+        push_tab_cell(&mut out, rep.item.0.as_str());
+        // Fuel hints reserve steps=used/limit for search, distinct from certificate length.
+        let steps_key = if matches!(rep.hint.as_ref(), Some(ProofHint::FuelExhausted { .. })) {
+            "proof_steps"
+        } else {
+            "steps"
+        };
+        with alloc = out.1 { format_into(&mut out.0, format_args!("\t{}\taxioms={}\tround_trip={}\t{steps_key}={}\tfuel={}",
             rep.kind.as_str(),
             rep.axioms.len(),
             if rep.round_trip_verified { "ok" } else { "no" },
@@ -8324,14 +8508,40 @@ pub(crate) fn render_agent<'f>(
         if let Some(short) = rep.short_digest() {
             with alloc = out.1 { format_into(&mut out.0, format_args!("\tblake3={short}")); }
         }
-        if let Some(expr) = rep.synthesized_expr.as_ref() {
-            with alloc = out.1 { format_into(&mut out.0, format_args!("\tsynth={}", expr.0.as_str())); }
+        for (key, value) in [
+            ("\tsynth=", &rep.synthesized_expr),
+            ("\tcounterexample=", &rep.counterexample),
+            ("\treason=", &rep.reason),
+        ] {
+            if let Some(text) = value.as_ref() {
+                with alloc = out.1 { out.0.push_str(key) };
+                push_tab_cell(&mut out, text.0.as_str());
+            }
         }
-        if let Some(ce) = rep.counterexample.as_ref() {
-            with alloc = out.1 { format_into(&mut out.0, format_args!("\tcounterexample={}", ce.0.as_str())); }
-        }
-        if let Some(reason) = rep.reason.as_ref() {
-            with alloc = out.1 { format_into(&mut out.0, format_args!("\treason={}", reason.0.as_str())); }
+        if let Some(hint) = rep.hint.as_ref() {
+            with alloc = out.1 {
+                format_into(&mut out.0, format_args!("\thint_kind={}\thint=", hint.kind_tag()));
+            }
+            push_tab_cell(&mut out, hint.suggestion_text());
+            let (key, detail) = match hint {
+                ProofHint::MissingLoopInvariant { modified_vars, .. } => {
+                    ("\tmodified_vars=", modified_vars.kept())
+                }
+                ProofHint::MissingCalleeContract { callee, .. } => ("\tcallee=", callee.kept()),
+                ProofHint::OpaqueOperation { op_desc, .. } => ("\top=", op_desc.kept()),
+                ProofHint::FuelExhausted {
+                    used_steps, limit_steps, used_conflicts, limit_conflicts, hotspot_var, ..
+                } => {
+                    with alloc = out.1 {
+                        format_into(&mut out.0, format_args!(
+                            "\tsteps={used_steps}/{limit_steps}\tconflicts={used_conflicts}/{limit_conflicts}"
+                        ));
+                    }
+                    ("\thotspot=", hotspot_var.kept())
+                }
+            };
+            with alloc = out.1 { out.0.push_str(key) };
+            push_tab_cell(&mut out, detail);
         }
         with alloc = out.1 { out.0.push('\n') };
     }
@@ -8410,6 +8620,14 @@ pub(crate) fn render_person<'f>(
             }
         }
         with alloc = out.1 { out.0.push('\n') };
+        if let (ProveStatus::Open, Some(hint)) = (rep.status, rep.hint.as_ref()) {
+            with alloc = out.1 { out.0.push_str(ansi_start) };
+            hint.write_human_to(|chunk| {
+                with alloc = out.1 { out.0.push_str(chunk) };
+            });
+            with alloc = out.1 { out.0.push_str(ansi_end) };
+            with alloc = out.1 { out.0.push('\n') };
+        }
     }
 
     with alloc = out.1 { format_into(&mut out.0, format_args!("{}\n", format_args!("prove: {} proved, {} refuted, {} vacuous, {} open, {} refused ({} {})",
@@ -8550,20 +8768,8 @@ pub(crate) fn run(
     let cli = parse_prove_args(args, frame)?;
     let alloc = heap.alloc();
 
-    let prove_opts = ProveOpts {
-        fuel: cli.fuel,
-        seed: cli.seed,
-        check_vacuity: true,
-        round_trip_export: cli.round_trip,
-        falsify_samples: ProveOpts::default_fast().falsify_samples,
-    };
-
-    let cert_opts = CertValidateOpts {
-        fuel: cli.fuel,
-        seed: cli.seed,
-        round_trip_export: cli.round_trip,
-        falsify_samples: CertValidateOpts::default_fast().falsify_samples,
-    };
+    let prove_opts = ProveSettings { budget: cli.budget, round_trip: cli.round_trip };
+    let cert_opts = prove_opts.cert();
 
     let mut reports: Scratch<'static, ObligationReport<'static>> = with alloc = alloc { Scratch::new() };
     let mut tcb_entries: Scratch<'static, TcbAuditEntry<'static>> = with alloc = alloc { Scratch::new() };
@@ -8601,21 +8807,27 @@ pub(crate) fn run(
     }
 
     if cli.verify_all {
-        run_all_verification_suites(prove_opts, cert_opts, alloc, &mut reports);
+        if cli.budget.conflict_fuel == DEFAULT_BUDGET.conflict_fuel {
+            run_all_verification_suites(prove_opts.cic(), cert_opts, alloc, &mut reports);
+        } else {
+            run_suites_with_conflict_limit(
+                prove_opts.cic(), cert_opts, cli.budget.conflict_fuel, alloc, &mut reports,
+            );
+        }
     } else {
         // 2. Live LIR optimizer certification (`--validate-lir`).
         if cli.validate_lir {
-            run_lir_validation_suite(cert_opts, alloc, &mut reports);
+            run_lir_validation_suite(cert_opts, cli.budget, alloc, &mut reports);
         }
 
         // 3. Live sans-IO world/state-machine induction, k-induction & liveness (`--validate-worlds`).
         if cli.validate_worlds {
-            run_world_validation_suite(prove_opts, alloc, &mut reports);
+            run_world_validation_suite(prove_opts.cic(), cli.budget, alloc, &mut reports);
         }
 
         // 4. Proof-Carrying CEGIS synthesis (`--synthesize`).
         if cli.synthesize {
-            run_synthesis_suite(alloc, &mut reports);
+            run_synthesis_suite(prove_opts, alloc, &mut reports);
         }
 
         // 5. Language safety metatheorems & planted-soundness-hole controls (`--verify-language`).
@@ -8813,13 +9025,7 @@ pub(crate) fn run_verify_after_check_with_stats(
     let cx = cx.span("blaze check: verify");
     let frame = cx.frame();
     let alloc = heap.alloc();
-    let prove_opts = ProveOpts {
-        fuel: DEFAULT_FUEL,
-        seed: DEFAULT_SEED,
-        check_vacuity: true,
-        round_trip_export: true,
-        falsify_samples: ProveOpts::default_fast().falsify_samples,
-    };
+    let prove_opts = ProveSettings { budget: DEFAULT_BUDGET, round_trip: true };
     let size_policy = if explicit_verify {
         SizeLimitPolicy::FailLoudly
     } else {
@@ -9019,29 +9225,22 @@ mod tests {
     use bstd::mem::TASK_FRAME;
     use bstd::test::BUDGET;
 
-    fn test_opts() -> ProveOpts {
-        ProveOpts {
-            fuel: DEFAULT_FUEL,
-            seed: DEFAULT_SEED,
-            check_vacuity: true,
-            round_trip_export: true,
-            falsify_samples: ProveOpts::default_fast().falsify_samples,
-        }
-    }
-
-    fn test_cert_opts() -> CertValidateOpts {
-        CertValidateOpts {
-            fuel: DEFAULT_FUEL,
-            seed: DEFAULT_SEED,
-            round_trip_export: true,
-            falsify_samples: CertValidateOpts::default_fast().falsify_samples,
-        }
+    fn test_opts() -> ProveSettings {
+        ProveSettings { budget: DEFAULT_BUDGET, round_trip: true }
     }
 
     fn prove_fixture(path: &str, src: &str) -> Scratch<'static, ObligationReport<'static>> {
+        prove_fixture_with(path, src, test_opts())
+    }
+
+    fn prove_fixture_with(
+        path: &str,
+        src: &str,
+        opts: ProveSettings,
+    ) -> Scratch<'static, ObligationReport<'static>> {
         let alloc = blaze_own::testing::heap().alloc();
         let mut reports = with alloc = alloc { Scratch::new() };
-        prove_source_text(path, src, test_opts(), alloc, &mut reports);
+        prove_source_text(path, src, opts, alloc, &mut reports);
         reports
     }
 
@@ -9204,7 +9403,7 @@ fn nested_return(x: bool) -> bool {
     fn lir_validation_suite_certifies_passes_and_catches_planted_bug() {
         let alloc = blaze_own::testing::heap().alloc();
         let mut reports = with alloc = alloc { Scratch::new() };
-        run_lir_validation_suite(test_cert_opts(), alloc, &mut reports);
+        run_lir_validation_suite(test_opts().cert(), DEFAULT_BUDGET, alloc, &mut reports);
 
         assert_eq!(reports.len(), 9);
         for rep in reports.as_slice() {
@@ -9251,7 +9450,7 @@ fn nested_return(x: bool) -> bool {
     fn world_machine_validation_suite_proves_bounded_retry() {
         let alloc = blaze_own::testing::heap().alloc();
         let mut reports = with alloc = alloc { Scratch::new() };
-        run_world_validation_suite(test_opts(), alloc, &mut reports);
+        run_world_validation_suite(test_opts().cic(), DEFAULT_BUDGET, alloc, &mut reports);
 
         assert!(
             reports.len() >= 5,
@@ -9326,6 +9525,153 @@ fn refl(x: u32) -> bool {
     }
 
     #[test]
+    fn deterministic_bv_prover_refutes_buggy_signed_shift_and_proves_biased_shift() {
+        // The BV lowerer supports unsigned division only. Specify truncation toward
+        // zero independently of the sign-mask implementation with a conditional.
+        let src = r#"
+#![feature(blaze_verify)]
+fn half_buggy(x: i32) -> (r: i32)
+    ensures(r == ((x + (if x < 0 { 1 } else { 0 })) >> 1))
+{
+    x >> 1
+}
+fn half_fixed(x: i32) -> (r: i32)
+    ensures(r == ((x + (if x < 0 { 1 } else { 0 })) >> 1))
+{
+    (x + ((x >> 31) & 1)) >> 1
+}
+"#;
+        let reports = prove_fixture("half.rs", src);
+        let repeated = prove_fixture("half.rs", src);
+        assert_eq!(reports.len(), 2);
+        assert_eq!(repeated.len(), 2);
+        assert_eq!(reports[0].status, ProveStatus::Refuted);
+        let ce = reports[0].counterexample.as_ref().expect("signed counterexample");
+        let x = ce.0.as_str()
+            .strip_prefix("inputs=[x=")
+            .and_then(|s| s.strip_suffix(']'))
+            .expect("single input")
+            .parse::<i32>()
+            .expect("signed i32");
+        assert!(x < 0 && x & 1 == 1);
+        assert_ne!(x >> 1, x / 2);
+        assert_eq!(reports[1].status, ProveStatus::Proved);
+        assert!(reports[1].round_trip_verified);
+        let wire = reports[1].pcc_wire.as_ref().expect("LRAT certificate");
+        let verified = verify_pcc_wire(
+            wire.0.as_str(), &EffectManifest::pure_total(), blaze_own::testing::heap().alloc(),
+        ).expect("check LRAT certificate");
+        assert_eq!(verified.kind(), blaze_cert::pcc::CertKind::BitVecLrat);
+        let mut counts = SummaryCounts::default();
+        for (first, second) in reports.as_slice().iter().zip(repeated.as_slice()) {
+            counts.record(first);
+            assert_eq!(first.hint, None);
+            assert_eq!(
+                first.pcc_wire.as_ref().map(|s| s.0.as_str()),
+                second.pcc_wire.as_ref().map(|s| s.0.as_str()),
+            );
+            assert_eq!(
+                first.export_text.as_ref().map(|s| s.0.as_str()),
+                second.export_text.as_ref().map(|s| s.0.as_str()),
+            );
+        }
+        let frame = Frame::with_reserve(1 << 16, bstd::mem::Tag::Other).expect("frame");
+        let json = render_json(reports.as_slice(), &counts, &frame);
+        let replay = render_json(repeated.as_slice(), &counts, &frame);
+        assert_eq!(json.0.as_str(), replay.0.as_str());
+        assert_eq!(json.0.as_str().matches("\"proof_hint\":null").count(), 2);
+    }
+
+    #[test]
+    fn deterministic_prove_budget_and_proof_hint_rendering() {
+        let heap = blaze_own::testing::heap();
+        let frame = Frame::with_reserve(1 << 18, bstd::mem::Tag::Other).expect("frame");
+        let parse_budget = |argv: &[&str]| {
+            let args = Args::from_list(bstd::args::ArgList::from_slices_in(argv, heap.shared()));
+            let parsed = parse_prove_args(&args, &frame).expect("prove args");
+            parsed.budget
+        };
+        assert_eq!(
+            parse_budget(&["blaze", "prove"]),
+            ProveBudget::new(u64::from(DEFAULT_FUEL), 20_000, DEFAULT_SEED),
+        );
+        assert_eq!(
+            parse_budget(&["blaze", "prove", "--seed", "37"]),
+            ProveBudget::new(u64::from(DEFAULT_FUEL), 20_000, 37),
+        );
+        assert_eq!(
+            bv_options(ProveBudget::from_fuel(u64::MAX, 37), true).max_conflicts,
+            u32::MAX,
+        );
+        let budget = parse_budget(&["blaze", "prove", "--fuel", "1", "--seed", "37"]);
+        assert_eq!(budget, ProveBudget::new(1, 1, 37));
+        // Distribution needs at least one non-root SAT conflict.
+        let src = r#"
+#[blaze::theorem]
+fn distribute(x: u8, y: u8, z: u8) -> bool {
+    (x & (y | z)) == ((x & y) | (x & z))
+}
+"#;
+        let opts = ProveSettings { budget, round_trip: true };
+        assert_eq!((opts.cic().fuel, opts.cic().seed), (1, 37));
+        assert_eq!((opts.cert().fuel, opts.cert().seed), (1, 37));
+        assert_eq!(opts.cegis().bv_opts.max_conflicts, 1);
+        let first = prove_fixture_with("distribute.rs", src, opts);
+        let second = prove_fixture_with("distribute.rs", src, opts);
+        assert_eq!(first.len(), 1);
+        assert_eq!(second.len(), 1);
+        assert_eq!(first[0].status, ProveStatus::Open);
+        assert_eq!(second[0].status, ProveStatus::Open);
+        let fuel = ProofHint::fuel_exhausted(0, 1, 1, 1, "x");
+        assert_eq!(first[0].hint, Some(fuel));
+        assert_eq!(second[0].hint, first[0].hint);
+
+        for (hint, agent_field, json_field, json_fix) in [
+            (
+                fuel,
+                "steps=0/1\tconflicts=1/1\thotspot=x",
+                r#""used_steps":0,"limit_steps":1,"used_conflicts":1,"limit_conflicts":1,"hotspot_var":"x""#,
+                "\"suggestion\":",
+            ),
+            (
+                ProofHint::missing_loop_invariant("i, acc", "invariant(i >= 0)"),
+                "modified_vars=i, acc", "\"modified_vars\":\"i, acc\"", "\"suggested_clause\":",
+            ),
+            (
+                ProofHint::missing_callee_contract("helper", "ensures(r >= 0)"),
+                "callee=helper", "\"callee\":\"helper\"", "\"suggested_ensures\":",
+            ),
+            (
+                ProofHint::opaque_operation("x\t*\nx", "assert(x * x >= 0)"),
+                "op=x * x", "\"op_desc\":\"x\\t*\\nx\"", "\"suggested_assert\":",
+            ),
+        ] {
+            let reports = [ObligationReport {
+                hint: Some(hint),
+                ..ObligationReport::new("demo", ObligationKind::Theorem, ProveStatus::Open, heap.alloc())
+            }];
+            let mut counts = SummaryCounts::default();
+            counts.record(&reports[0]);
+            let person = render_person(&reports, &counts, false, &frame);
+            let agent = render_agent(&reports, &counts, &frame);
+            let json = render_json(&reports, &counts, &frame);
+            for output in [person.0.as_str(), agent.0.as_str(), json.0.as_str()] {
+                assert!(output.contains(hint.kind_tag()), "{output}");
+                assert!(output.contains(hint.suggestion_text()), "{output}");
+            }
+            assert!(person.0.as_str().contains("proof hint ["));
+            assert!(person.0.as_str().contains("fix: "));
+            assert_eq!(agent.0.as_str().lines().count(), 2);
+            assert!(agent.0.as_str().contains("\thint_kind="));
+            assert!(agent.0.as_str().contains("\thint="));
+            assert!(agent.0.as_str().contains(agent_field));
+            assert!(json.0.as_str().contains("\"proof_hint\":{\"kind\":"));
+            assert!(json.0.as_str().contains(json_field));
+            assert!(json.0.as_str().contains(json_fix));
+        }
+    }
+
+    #[test]
     fn e2e_2040_bv_lrat_catches_u32_overflow_and_proves_guarded() {
         let src = r#"
 #![feature(blaze_verify)]
@@ -9380,10 +9726,27 @@ fn good_next(x: u32) -> (r: u32)
     }
 
     #[test]
+    fn synthesis_not_found_distinguishes_exhausted_fuel_from_incomplete_search() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let hint = |candidates_checked, limit| {
+            report_from_synth_verdict(
+                "demo",
+                SynthVerdict::NotFound { candidates_checked, cegis_rounds: 0 },
+                ProveBudget::new(limit, 17, 37),
+                alloc,
+            ).hint
+        };
+        assert_eq!(hint(0, 0), Some(ProofHint::fuel_exhausted(0, 0, 0, 17, "demo")));
+        assert_eq!(hint(2, 2), Some(ProofHint::fuel_exhausted(2, 2, 0, 17, "demo")));
+        assert_eq!(hint(3, 2), Some(ProofHint::fuel_exhausted(3, 2, 0, 17, "demo")));
+        assert!(matches!(hint(1, 2), Some(ProofHint::OpaqueOperation { .. })));
+    }
+
+    #[test]
     fn e2e_2040_cegis_synthesis_produces_pcc_verified_rust() {
         let alloc = blaze_own::testing::heap().alloc();
         let mut reports = with alloc = alloc { Scratch::new() };
-        run_synthesis_suite(alloc, &mut reports);
+        run_synthesis_suite(test_opts(), alloc, &mut reports);
 
         assert!(
             reports.len() >= 3,
@@ -9815,7 +10178,7 @@ fn clean(pub_x: u32, #[blaze::secret] s: u32) -> u32 {
     fn e2e_2040_verify_all_end_to_end_stack() {
         let alloc = blaze_own::testing::heap().alloc();
         let mut reports = with alloc = alloc { Scratch::new() };
-        run_all_verification_suites(test_opts(), test_cert_opts(), alloc, &mut reports);
+        run_all_verification_suites(test_opts().cic(), test_opts().cert(), alloc, &mut reports);
 
         // 9 (lang) + 7 (flow) + 8 (backend/runtime) + 5 (memory/array)
         // + 109 (certified opt: 93 rules across i8/i16/i32/i64 + 16 planted controls)
