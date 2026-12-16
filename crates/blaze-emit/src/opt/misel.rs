@@ -52,7 +52,7 @@ use super::CallMode;
 use super::plans::{
     AbiLoc, AbiWalk, ArgumentPlan, BitcastMove, ConversionAction, ConversionPlan, ConversionShape, InputClean,
 };
-use super::bolt::{Bpg2BodyKey, Bpg2View};
+use blaze_bpg2::{Bpg2BodyKey, Bpg2View};
 use super::edge_csel::{EdgeCselStats, optimize_edge_csel_post_ra};
 use super::frame::FrameLayout;
 use super::layout::{
@@ -20594,10 +20594,10 @@ mod tests {
 
     #[test]
     fn misel_bpg2_branch_weights_flip_emitted_a64_block_order() {
-        use blaze_own::testing::TestHeap;
+        use blaze_own::{DropWith, LinearGuard};
 
         use super::{emit_mfunc_ssa_a64_with_bpg2, emit_mfunc_ssa_a64_with_pgo};
-        use super::super::bolt::{Bpg2BodyKey, Bpg2Profile, BranchEntropyEntry};
+        use blaze_bpg2::{Bpg2BodyKey, Bpg2Profile, BranchEntropyEntry};
 
         // Symmetric side-effecting diamond with distinct non-foldable 16-bit immediates
         // (`0x1357` in `arm_a` storing to `[ptr + 0]` vs `0x2469` in `arm_b` storing to `[ptr + 8]`):
@@ -20649,27 +20649,33 @@ mod tests {
         let entry_br = u32::try_from(view.terminator(entry)).expect("entry br fits u32");
         let sym = Symbol::of_name("misel::bpg2_diamond");
 
-        let prof_favor_a = Bpg2Profile::new_in(
-            &[BranchEntropyEntry {
-                body: sym.0,
-                br_inst: entry_br,
-                taken: 9_950,
-                not_taken: 50,
-                mispredicts: 10,
-            }],
-            &[],
-            TestHeap,
+        let prof_favor_a: LinearGuard<Bpg2Profile, _> = LinearGuard::new(
+            Bpg2Profile::new_in(
+                &[BranchEntropyEntry {
+                    body: sym.0,
+                    br_inst: entry_br,
+                    taken: 9_950,
+                    not_taken: 50,
+                    mispredicts: 10,
+                }],
+                &[],
+                alloc,
+            ),
+            move |profile: Bpg2Profile| profile.drop_with(alloc),
         );
-        let prof_favor_b = Bpg2Profile::new_in(
-            &[BranchEntropyEntry {
-                body: sym.0,
-                br_inst: entry_br,
-                taken: 50,
-                not_taken: 9_950,
-                mispredicts: 10,
-            }],
-            &[],
-            TestHeap,
+        let prof_favor_b: LinearGuard<Bpg2Profile, _> = LinearGuard::new(
+            Bpg2Profile::new_in(
+                &[BranchEntropyEntry {
+                    body: sym.0,
+                    br_inst: entry_br,
+                    taken: 50,
+                    not_taken: 9_950,
+                    mispredicts: 10,
+                }],
+                &[],
+                alloc,
+            ),
+            move |profile: Bpg2Profile| profile.drop_with(alloc),
         );
 
         let (em_a, _, _) = emit_mfunc_ssa_a64_with_bpg2(

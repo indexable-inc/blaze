@@ -11,16 +11,25 @@
 //! - [`Bpg2Profile`]: deterministically sorted & coalesced table with zero-trust BLAKE3-sealed
 //!   [`Bpg2Profile::encode_bytes`] / [`Bpg2Profile::decode_bytes`] persistence (Rule 26).
 //!
-//! Pure sans-IO, zero `unsafe`, `#![no_std]` compatible, deterministic (Rule 25), bounded
+//! Pure sans-IO, `#![no_std]` compatible, deterministic (Rule 25), bounded
 //! (Rule 18), explicit allocator only.
 
-use core::alloc::Allocator;
+#![no_std]
+#![feature(allocator_api, register_tool, custom_inner_attributes)]
+#![register_tool(blaze)]
+#![blaze::sans_io]
+#![deny(blaze::sans_io_core)]
+#![deny(blaze::std_use)]
+#![deny(blaze::implicit_allocator)]
+#![deny(blaze::process_static)]
+#![forbid(unsafe_code)]
+
 use core::fmt;
 
 use blaze_blake3::Hasher;
 use blaze_code::record::Symbol;
 use blaze_lir::{Block, Op, View, body::BodyId};
-use blaze_own::Vec;
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
 
 /// Magic bytes for persisted `BPG2` branch-entropy & value-specialization profile records.
 pub const BPG2_MAGIC: [u8; 4] = *b"BPG2";
@@ -100,23 +109,23 @@ impl BranchEntropyEntry {
     /// Observed misprediction rate in permille (`0..=1000`: `mispredicts * 1000 / total`).
     #[inline]
     pub fn mispredict_permille(&self) -> u32 {
-        let total = self.total();
+        let total: u128 = u128::from(self.taken) + u128::from(self.not_taken);
         if total == 0 {
             return 0;
         }
-        let clamped = self.mispredicts.min(total);
-        let pm = (u128::from(clamped) * 1_000) / u128::from(total);
+        let clamped: u128 = u128::from(self.mispredicts).min(total);
+        let pm: u128 = (clamped * 1_000) / total;
         u32::try_from(pm).unwrap_or(1_000)
     }
 
     /// Observed branch-taken probability in permille (`0..=1000`: `taken * 1000 / total`).
     #[inline]
     pub fn taken_permille(&self) -> u32 {
-        let total = self.total();
+        let total: u128 = u128::from(self.taken) + u128::from(self.not_taken);
         if total == 0 {
             return 0;
         }
-        let pm = (u128::from(self.taken) * 1_000) / u128::from(total);
+        let pm: u128 = (u128::from(self.taken) * 1_000) / total;
         u32::try_from(pm).unwrap_or(1_000)
     }
 
@@ -131,7 +140,7 @@ impl BranchEntropyEntry {
     }
 
     /// Returns `true` when this branch should be if-converted (`csel` / SIMD mask) instead of
-    /// kept as a speculative conditional branch (`mispredict_permille >= threshold_permille`).
+    /// kept speculative (`mispredict_permille >= threshold_permille`).
     #[inline]
     pub fn should_if_convert(&self, threshold_permille: u32) -> bool {
         self.total() > 0 && self.mispredict_permille() >= threshold_permille
@@ -155,8 +164,8 @@ impl ValueProfileEntry {
         if self.total == 0 {
             return 0;
         }
-        let clamped = self.hits.min(self.total);
-        let pm = (u128::from(clamped) * 1_000) / u128::from(self.total);
+        let clamped: u64 = self.hits.min(self.total);
+        let pm: u128 = (u128::from(clamped) * 1_000) / u128::from(self.total);
         u32::try_from(pm).unwrap_or(1_000)
     }
 
@@ -194,10 +203,10 @@ impl From<Symbol> for Bpg2BodyKey {
     }
 }
 
-/// Allocator-agnostic borrowed view over a sorted, coalesced [`Bpg2Profile`].
+/// Borrowed view over a sorted, coalesced [`Bpg2Profile`].
 ///
 /// Allows `layout`, `misel`, `x86_64`, and `opt/mod.rs` to query branch-taken ratios, if-conversion
-/// entropy gates, and value-specialization hints with zero duplication and zero `<A: Allocator>`
+/// entropy gates, and value-specialization hints with zero duplication and zero allocator
 /// generic plumbing.
 #[derive(Clone, Copy, Debug)]
 pub struct Bpg2View<'a> {
@@ -224,9 +233,9 @@ impl<'a> Bpg2View<'a> {
 
     /// Returns the sorted slice of [`BranchEntropyEntry`] rows recorded for `body`.
     pub fn body_branches(self, body: impl Into<Bpg2BodyKey>) -> &'a [BranchEntropyEntry] {
-        let key = body.into().0;
-        let start = self.branches.partition_point(|e| e.body < key);
-        let end = self.branches.partition_point(|e| e.body <= key);
+        let key: [u8; 32] = body.into().0;
+        let start: usize = self.branches.partition_point(|e| e.body < key);
+        let end: usize = self.branches.partition_point(|e| e.body <= key);
         self.branches.get(start..end).unwrap_or(&[])
     }
 
@@ -236,8 +245,8 @@ impl<'a> Bpg2View<'a> {
         body: impl Into<Bpg2BodyKey>,
         br_inst: u32,
     ) -> Option<BranchEntropyEntry> {
-        let key = body.into().0;
-        let idx = self
+        let key: [u8; 32] = body.into().0;
+        let idx: usize = self
             .branches
             .binary_search_by(|e| e.body.cmp(&key).then_with(|| e.br_inst.cmp(&br_inst)))
             .ok()?;
@@ -270,7 +279,7 @@ impl<'a> Bpg2View<'a> {
         if block >= view.blocks() {
             return None;
         }
-        let term = view.terminator(Block(to_u32(block)));
+        let term: usize = view.terminator(Block(to_u32(block)));
         if view.op(term) != Op::Br {
             return None;
         }
@@ -329,9 +338,9 @@ impl<'a> Bpg2View<'a> {
 
     /// Returns the sorted slice of value-specialization hints recorded for `body`.
     pub fn hot_value_hints(self, body: impl Into<Bpg2BodyKey>) -> &'a [ValueProfileEntry] {
-        let key = body.into().0;
-        let start = self.values.partition_point(|e| e.body < key);
-        let end = self.values.partition_point(|e| e.body <= key);
+        let key: [u8; 32] = body.into().0;
+        let start: usize = self.values.partition_point(|e| e.body < key);
+        let end: usize = self.values.partition_point(|e| e.body <= key);
         self.values.get(start..end).unwrap_or(&[])
     }
 
@@ -345,11 +354,11 @@ impl<'a> Bpg2View<'a> {
         param_idx: u16,
         min_permille: u32,
     ) -> Option<ValueProfileEntry> {
-        let key = body.into().0;
-        let start = self
+        let key: [u8; 32] = body.into().0;
+        let start: usize = self
             .values
             .partition_point(|e| e.body < key || (e.body == key && e.param_idx < param_idx));
-        let end = self
+        let end: usize = self
             .values
             .partition_point(|e| e.body < key || (e.body == key && e.param_idx <= param_idx));
         let mut best: Option<ValueProfileEntry> = None;
@@ -357,12 +366,9 @@ impl<'a> Bpg2View<'a> {
             if !e.should_specialize(min_permille) {
                 continue;
             }
-            let take = match best {
+            let take: bool = match best {
                 None => true,
-                Some(prev) => {
-                    e.hits > prev.hits
-                        || (e.hits == prev.hits && e.hit_rate_permille() > prev.hit_rate_permille())
-                }
+                Some(prev) => e.hits > prev.hits,
             };
             if take {
                 best = Some(e);
@@ -374,12 +380,21 @@ impl<'a> Bpg2View<'a> {
 
 /// Sorted, deterministic, BLAKE3-sealed `BPG2` branch-entropy & value-specialization profile.
 #[derive(Debug)]
-pub struct Bpg2Profile<A: Allocator> {
-    branches: Vec<BranchEntropyEntry, A>,
-    values: Vec<ValueProfileEntry, A>,
+#[blaze::linear]
+pub struct Bpg2Profile {
+    branches: Vec<BranchEntropyEntry>,
+    values: Vec<ValueProfileEntry>,
 }
 
-impl<A: Allocator> Bpg2Profile<A> {
+impl<'a> DropWith<Alloc<'a>> for Bpg2Profile {
+    #[blaze::consumes]
+    fn drop_with(self, cx: Alloc<'a>) {
+        self.values.drop_with(cx);
+        self.branches.drop_with(cx);
+    }
+}
+
+impl Bpg2Profile {
     /// Returns a zero-copy allocator-agnostic [`Bpg2View`] over this profile.
     #[inline]
     pub fn as_view(&self) -> Bpg2View<'_> {
@@ -530,7 +545,11 @@ fn read_u64_le(bytes: &[u8], off: usize) -> Option<u64> {
     Some(u64::from_le_bytes(buf))
 }
 
-impl<A: Allocator + Copy> Bpg2Profile<A> {
+impl Bpg2Profile {
+    fn guarded<'a>(alloc: Alloc<'a>) -> LinearGuard<Self, impl FnOnce(Self) + 'a> {
+        LinearGuard::new(Self { branches: Vec::new(), values: Vec::new() }, move |p| p.drop_with(alloc))
+    }
+
     /// Builds a deterministically sorted and deduplicated `BPG2` profile table.
     ///
     /// Duplicate `(body, br_inst)` branch entries and `(body, param_idx, hot_value)` value
@@ -538,120 +557,126 @@ impl<A: Allocator + Copy> Bpg2Profile<A> {
     pub fn new_in(
         raw_branches: &[BranchEntropyEntry],
         raw_values: &[ValueProfileEntry],
-        alloc: A,
+        alloc: Alloc<'_>,
     ) -> Self {
-        let mut branches = Vec::with_capacity_in(raw_branches.len(), alloc);
-        branches.extend_from_slice(raw_branches);
+        let mut profile: LinearGuard<Self, _> = Self::guarded(alloc);
+        with alloc = alloc {
+            profile.branches.extend_from_slice(raw_branches);
+            profile.values.extend_from_slice(raw_values);
+        }
+        profile.coalesce();
+        LinearGuard::dismiss(profile)
+    }
+
+    fn coalesce(&mut self) {
+        let Self { branches, values }: &mut Self = self;
         branches.sort_unstable_by(|a, b| {
             a.body.cmp(&b.body).then_with(|| a.br_inst.cmp(&b.br_inst))
         });
-        let mut bw = 0usize;
+        let mut bw: usize = 0;
         for br in 0..branches.len() {
             let Some(&entry) = branches.get(br) else {
                 break;
             };
-            let merged = if bw > 0
-                && let Some(prev) = branches.get_mut(bw - 1)
-                && prev.body == entry.body
-                && prev.br_inst == entry.br_inst
-            {
-                prev.taken = prev.taken.saturating_add(entry.taken);
-                prev.not_taken = prev.not_taken.saturating_add(entry.not_taken);
-                prev.mispredicts = prev.mispredicts.saturating_add(entry.mispredicts);
-                true
-            } else {
-                false
-            };
-            if !merged {
-                set_at(&mut branches, bw, entry);
-                bw += 1;
+            if bw > 0 {
+                if let Some(prev) = branches.get_mut(bw - 1) {
+                    if prev.body == entry.body && prev.br_inst == entry.br_inst {
+                        prev.taken = prev.taken.saturating_add(entry.taken);
+                        prev.not_taken = prev.not_taken.saturating_add(entry.not_taken);
+                        prev.mispredicts = prev.mispredicts.saturating_add(entry.mispredicts);
+                        continue;
+                    }
+                }
             }
+            set_at(branches, bw, entry);
+            bw += 1;
         }
         branches.truncate(bw);
 
-        let mut values = Vec::with_capacity_in(raw_values.len(), alloc);
-        values.extend_from_slice(raw_values);
         values.sort_unstable_by(|a, b| {
             a.body
                 .cmp(&b.body)
                 .then_with(|| a.param_idx.cmp(&b.param_idx))
                 .then_with(|| a.hot_value.cmp(&b.hot_value))
         });
-        let mut vw = 0usize;
+        let mut vw: usize = 0;
         for vr in 0..values.len() {
             let Some(&entry) = values.get(vr) else {
                 break;
             };
-            let merged = if vw > 0
-                && let Some(prev) = values.get_mut(vw - 1)
-                && prev.body == entry.body
-                && prev.param_idx == entry.param_idx
-                && prev.hot_value == entry.hot_value
-            {
-                prev.hits = prev.hits.saturating_add(entry.hits);
-                prev.total = prev.total.saturating_add(entry.total);
-                true
-            } else {
-                false
-            };
-            if !merged {
-                set_at(&mut values, vw, entry);
-                vw += 1;
+            if vw > 0 {
+                if let Some(prev) = values.get_mut(vw - 1) {
+                    if prev.body == entry.body
+                        && prev.param_idx == entry.param_idx
+                        && prev.hot_value == entry.hot_value
+                    {
+                        prev.hits = prev.hits.saturating_add(entry.hits);
+                        prev.total = prev.total.saturating_add(entry.total);
+                        continue;
+                    }
+                }
             }
+            set_at(values, vw, entry);
+            vw += 1;
         }
         values.truncate(vw);
-
-        Self { branches, values }
     }
 
     /// Cross-run exponential moving decay merge (`old * decay_num / decay_den + fresh`),
     /// dropping entries whose decayed observation counts reach zero (Rule 86).
-    pub fn merge_decayed(&self, fresh: &Self, decay_num: u64, decay_den: u64, alloc: A) -> Self {
-        let den = decay_den.max(1);
-        let mut merged_br = Vec::with_capacity_in(self.branches.len() + fresh.branches.len(), alloc);
-        for e in self.branches.iter() {
-            let taken = e.taken.saturating_mul(decay_num) / den;
-            let not_taken = e.not_taken.saturating_mul(decay_num) / den;
-            let mispredicts = e.mispredicts.saturating_mul(decay_num) / den;
-            if taken > 0 || not_taken > 0 {
-                merged_br.push(BranchEntropyEntry {
-                    body: e.body,
-                    br_inst: e.br_inst,
-                    taken,
-                    not_taken,
-                    mispredicts,
-                });
+    pub fn merge_decayed(&self, fresh: &Self, decay_num: u64, decay_den: u64, alloc: Alloc<'_>) -> Self {
+        let den: u64 = decay_den.max(1);
+        let decay = |val: u64| -> u64 {
+            u64::try_from((u128::from(val) * u128::from(decay_num)) / u128::from(den))
+                .unwrap_or(u64::MAX)
+        };
+        let mut merged: LinearGuard<Self, _> = Self::guarded(alloc);
+        with alloc = alloc {
+            merged.branches.reserve(self.branches.len() + fresh.branches.len());
+            merged.values.reserve(self.values.len() + fresh.values.len());
+            for e in self.branches.iter() {
+                let taken: u64 = decay(e.taken);
+                let not_taken: u64 = decay(e.not_taken);
+                let mispredicts: u64 = decay(e.mispredicts);
+                if taken > 0 || not_taken > 0 {
+                    merged.branches.push(BranchEntropyEntry {
+                        body: e.body,
+                        br_inst: e.br_inst,
+                        taken,
+                        not_taken,
+                        mispredicts,
+                    });
+                }
             }
-        }
-        merged_br.extend_from_slice(fresh.branches.as_slice());
+            merged.branches.extend_from_slice(fresh.branches.as_slice());
 
-        let mut merged_val = Vec::with_capacity_in(self.values.len() + fresh.values.len(), alloc);
-        for e in self.values.iter() {
-            let hits = e.hits.saturating_mul(decay_num) / den;
-            let total = e.total.saturating_mul(decay_num) / den;
-            if total > 0 {
-                merged_val.push(ValueProfileEntry {
-                    body: e.body,
-                    param_idx: e.param_idx,
-                    hot_value: e.hot_value,
-                    hits,
-                    total,
-                });
+            for e in self.values.iter() {
+                let hits: u64 = decay(e.hits);
+                let total: u64 = decay(e.total);
+                if total > 0 {
+                    merged.values.push(ValueProfileEntry {
+                        body: e.body,
+                        param_idx: e.param_idx,
+                        hot_value: e.hot_value,
+                        hits,
+                        total,
+                    });
+                }
             }
+            merged.values.extend_from_slice(fresh.values.as_slice());
         }
-        merged_val.extend_from_slice(fresh.values.as_slice());
-
-        Self::new_in(&merged_br, &merged_val, alloc)
+        merged.coalesce();
+        LinearGuard::dismiss(merged)
     }
 
     /// Encodes this profile into a deterministic `BPG2` byte record sealed with a 32-byte
     /// domain-separated BLAKE3 integrity digest (Rule 25 & Rule 26).
-    pub fn encode_bytes(&self, alloc: A) -> Vec<u8, A> {
-        let total = BPG2_HEADER_BYTES
+    pub fn encode_bytes<'a>(&self, alloc: Alloc<'a>) -> blaze_own::Vec<u8, Alloc<'a>> {
+        let total: usize = BPG2_HEADER_BYTES
             .saturating_add(self.branches.len().saturating_mul(BPG2_BRANCH_BYTES))
             .saturating_add(self.values.len().saturating_mul(BPG2_VALUE_BYTES))
             .saturating_add(BPG2_TRAILER_BYTES);
-        let mut out = Vec::with_capacity_in(total, alloc);
+        let mut out: blaze_own::Vec<u8, Alloc<'a>> = blaze_own::Vec::with_capacity_in(total, alloc);
         out.extend_from_slice(&BPG2_MAGIC);
         out.extend_from_slice(&BPG2_VERSION.to_le_bytes());
         out.extend_from_slice(&to_u32(self.branches.len()).to_le_bytes());
@@ -672,35 +697,35 @@ impl<A: Allocator + Copy> Bpg2Profile<A> {
             out.extend_from_slice(&e.total.to_le_bytes());
         }
 
-        let mut hasher = Hasher::new_derive_key(BPG2_RECORD_DOMAIN);
+        let mut hasher: Hasher = Hasher::new_derive_key(BPG2_RECORD_DOMAIN);
         hasher.update(out.as_slice());
-        let digest = hasher.finalize();
+        let digest: [u8; 32] = hasher.finalize();
         out.extend_from_slice(&digest);
         out
     }
 
     /// Decodes and verifies a persisted `BPG2` profile record, checking magic, version,
     /// exact byte length (overflow-checked), and BLAKE3 integrity digest before trusting bytes.
-    pub fn decode_bytes(bytes: &[u8], alloc: A) -> Result<Self, Bpg2Error> {
+    pub fn decode_bytes(bytes: &[u8], alloc: Alloc<'_>) -> Result<Self, Bpg2Error> {
         if bytes.len() < BPG2_HEADER_BYTES + BPG2_TRAILER_BYTES {
             return Err(Bpg2Error::TooShort);
         }
-        let magic = bytes.get(0..4).ok_or(Bpg2Error::TooShort)?;
+        let magic: &[u8] = bytes.get(0..4).ok_or(Bpg2Error::TooShort)?;
         if magic != BPG2_MAGIC {
             return Err(Bpg2Error::BadMagic);
         }
-        let version = read_u32_le(bytes, 4).ok_or(Bpg2Error::TooShort)?;
+        let version: u32 = read_u32_le(bytes, 4).ok_or(Bpg2Error::TooShort)?;
         if version != BPG2_VERSION {
             return Err(Bpg2Error::BadVersion(version));
         }
-        let n_br = usize::try_from(read_u32_le(bytes, 8).ok_or(Bpg2Error::TooShort)?)
+        let n_br: usize = usize::try_from(read_u32_le(bytes, 8).ok_or(Bpg2Error::TooShort)?)
             .map_err(|_| Bpg2Error::LengthMismatch)?;
-        let n_val = usize::try_from(read_u32_le(bytes, 12).ok_or(Bpg2Error::TooShort)?)
+        let n_val: usize = usize::try_from(read_u32_le(bytes, 12).ok_or(Bpg2Error::TooShort)?)
             .map_err(|_| Bpg2Error::LengthMismatch)?;
 
-        let br_bytes = n_br.checked_mul(BPG2_BRANCH_BYTES).ok_or(Bpg2Error::LengthMismatch)?;
-        let val_bytes = n_val.checked_mul(BPG2_VALUE_BYTES).ok_or(Bpg2Error::LengthMismatch)?;
-        let expected = BPG2_HEADER_BYTES
+        let br_bytes: usize = n_br.checked_mul(BPG2_BRANCH_BYTES).ok_or(Bpg2Error::LengthMismatch)?;
+        let val_bytes: usize = n_val.checked_mul(BPG2_VALUE_BYTES).ok_or(Bpg2Error::LengthMismatch)?;
+        let expected: usize = BPG2_HEADER_BYTES
             .checked_add(br_bytes)
             .and_then(|n| n.checked_add(val_bytes))
             .and_then(|n| n.checked_add(BPG2_TRAILER_BYTES))
@@ -709,82 +734,81 @@ impl<A: Allocator + Copy> Bpg2Profile<A> {
             return Err(Bpg2Error::LengthMismatch);
         }
 
-        let payload_len = bytes.len() - BPG2_TRAILER_BYTES;
-        let payload = bytes.get(..payload_len).ok_or(Bpg2Error::LengthMismatch)?;
-        let trailer = bytes.get(payload_len..).ok_or(Bpg2Error::LengthMismatch)?;
-        let mut hasher = Hasher::new_derive_key(BPG2_RECORD_DOMAIN);
+        let payload_len: usize = bytes.len() - BPG2_TRAILER_BYTES;
+        let payload: &[u8] = bytes.get(..payload_len).ok_or(Bpg2Error::LengthMismatch)?;
+        let trailer: &[u8] = bytes.get(payload_len..).ok_or(Bpg2Error::LengthMismatch)?;
+        let mut hasher: Hasher = Hasher::new_derive_key(BPG2_RECORD_DOMAIN);
         hasher.update(payload);
-        let expected_digest = hasher.finalize();
+        let expected_digest: [u8; 32] = hasher.finalize();
         if expected_digest.as_slice() != trailer {
             return Err(Bpg2Error::BadDigest);
         }
 
-        let mut cur = BPG2_HEADER_BYTES;
-        let mut raw_branches = Vec::with_capacity_in(n_br, alloc);
-        for _ in 0..n_br {
-            let body = read_bytes32(bytes, cur).ok_or(Bpg2Error::LengthMismatch)?;
-            let br_inst = read_u32_le(bytes, cur + 32).ok_or(Bpg2Error::LengthMismatch)?;
-            let taken = read_u64_le(bytes, cur + 36).ok_or(Bpg2Error::LengthMismatch)?;
-            let not_taken = read_u64_le(bytes, cur + 44).ok_or(Bpg2Error::LengthMismatch)?;
-            let mispredicts = read_u64_le(bytes, cur + 52).ok_or(Bpg2Error::LengthMismatch)?;
-            cur += BPG2_BRANCH_BYTES;
-            raw_branches.push(BranchEntropyEntry {
-                body,
-                br_inst,
-                taken,
-                not_taken,
-                mispredicts,
-            });
-        }
+        let mut profile: LinearGuard<Self, _> = Self::guarded(alloc);
+        with alloc = alloc {
+            profile.branches.reserve(n_br);
+            profile.values.reserve(n_val);
+            let mut cur: usize = BPG2_HEADER_BYTES;
+            for _ in 0..n_br {
+                let body: [u8; 32] = read_bytes32(bytes, cur).ok_or(Bpg2Error::LengthMismatch)?;
+                let br_inst: u32 = read_u32_le(bytes, cur + 32).ok_or(Bpg2Error::LengthMismatch)?;
+                let taken: u64 = read_u64_le(bytes, cur + 36).ok_or(Bpg2Error::LengthMismatch)?;
+                let not_taken: u64 = read_u64_le(bytes, cur + 44).ok_or(Bpg2Error::LengthMismatch)?;
+                let mispredicts: u64 = read_u64_le(bytes, cur + 52).ok_or(Bpg2Error::LengthMismatch)?;
+                cur += BPG2_BRANCH_BYTES;
+                profile.branches.push(BranchEntropyEntry {
+                    body,
+                    br_inst,
+                    taken,
+                    not_taken,
+                    mispredicts,
+                });
+            }
 
-        let mut raw_values = Vec::with_capacity_in(n_val, alloc);
-        for _ in 0..n_val {
-            let body = read_bytes32(bytes, cur).ok_or(Bpg2Error::LengthMismatch)?;
-            let param_idx = read_u16_le(bytes, cur + 32).ok_or(Bpg2Error::LengthMismatch)?;
-            let hot_value = read_u64_le(bytes, cur + 34).ok_or(Bpg2Error::LengthMismatch)?;
-            let hits = read_u64_le(bytes, cur + 42).ok_or(Bpg2Error::LengthMismatch)?;
-            let total = read_u64_le(bytes, cur + 50).ok_or(Bpg2Error::LengthMismatch)?;
-            cur += BPG2_VALUE_BYTES;
-            raw_values.push(ValueProfileEntry {
-                body,
-                param_idx,
-                hot_value,
-                hits,
-                total,
-            });
+            for _ in 0..n_val {
+                let body: [u8; 32] = read_bytes32(bytes, cur).ok_or(Bpg2Error::LengthMismatch)?;
+                let param_idx: u16 = read_u16_le(bytes, cur + 32).ok_or(Bpg2Error::LengthMismatch)?;
+                let hot_value: u64 = read_u64_le(bytes, cur + 34).ok_or(Bpg2Error::LengthMismatch)?;
+                let hits: u64 = read_u64_le(bytes, cur + 42).ok_or(Bpg2Error::LengthMismatch)?;
+                let total: u64 = read_u64_le(bytes, cur + 50).ok_or(Bpg2Error::LengthMismatch)?;
+                cur += BPG2_VALUE_BYTES;
+                profile.values.push(ValueProfileEntry {
+                    body,
+                    param_idx,
+                    hot_value,
+                    hits,
+                    total,
+                });
+            }
         }
-
-        Ok(Self::new_in(&raw_branches, &raw_values, alloc))
+        profile.coalesce();
+        Ok(LinearGuard::dismiss(profile))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use blaze_own::testing::TestHeap;
-
     use super::*;
 
     fn body_id(tag: u8) -> [u8; 32] {
-        let mut b = [0u8; 32];
-        b[0] = tag;
-        b[31] = tag.wrapping_mul(7);
-        b
+        [tag; 32]
     }
 
     #[test]
     fn bpg2_roundtrip_corruption_and_policy_thresholds() {
-        let b1 = body_id(1);
-        let b2 = body_id(2);
+        let alloc: Alloc<'_> = blaze_own::testing::heap().alloc();
+        let b1: [u8; 32] = body_id(1);
+        let b2: [u8; 32] = body_id(2);
 
         // 50% mispredict (500‰) -> if-convert; 0.5% mispredict (5‰) -> keep speculative.
-        let unpredictable = BranchEntropyEntry {
+        let unpredictable: BranchEntropyEntry = BranchEntropyEntry {
             body: b1,
             br_inst: 12,
             taken: 500,
             not_taken: 500,
             mispredicts: 500,
         };
-        let predictable = BranchEntropyEntry {
+        let predictable: BranchEntropyEntry = BranchEntropyEntry {
             body: b1,
             br_inst: 24,
             taken: 995,
@@ -797,14 +821,14 @@ mod tests {
         assert!(!predictable.should_if_convert(DEFAULT_IF_CONVERT_PERMILLE));
 
         // 95% invariant `stride == 1` -> specialize; 40% -> do not specialize.
-        let hot_stride = ValueProfileEntry {
+        let hot_stride: ValueProfileEntry = ValueProfileEntry {
             body: b2,
             param_idx: 1,
             hot_value: 1,
             hits: 950,
             total: 1_000,
         };
-        let cold_stride = ValueProfileEntry {
+        let cold_stride: ValueProfileEntry = ValueProfileEntry {
             body: b2,
             param_idx: 2,
             hot_value: 8,
@@ -817,50 +841,95 @@ mod tests {
         assert!(!cold_stride.should_specialize(DEFAULT_VALUE_SPEC_PERMILLE));
 
         // Build profile in unsorted order and verify deterministic round-trip encoding.
-        let prof = Bpg2Profile::new_in(
+        let profile: Bpg2Profile = Bpg2Profile::new_in(
             &[predictable, unpredictable],
             &[cold_stride, hot_stride],
-            TestHeap,
+            alloc,
         );
-        let bytes = prof.encode_bytes(TestHeap);
-        let decoded = Bpg2Profile::decode_bytes(&bytes, TestHeap).expect("valid BPG2 decodes");
+        let prof: LinearGuard<Bpg2Profile, _> = LinearGuard::new(profile, |p| p.drop_with(alloc));
+        let bytes: blaze_own::Vec<u8, Alloc<'_>> = prof.encode_bytes(alloc);
+        let decoded: LinearGuard<Bpg2Profile, _> = LinearGuard::new(
+            Bpg2Profile::decode_bytes(&bytes, alloc).expect("valid BPG2 decodes"),
+            |p| p.drop_with(alloc),
+        );
         assert_eq!(decoded.branches(), prof.branches());
         assert_eq!(decoded.values(), prof.values());
-        assert_eq!(decoded.encode_bytes(TestHeap).as_slice(), bytes.as_slice());
+        assert_eq!(decoded.encode_bytes(alloc).as_slice(), bytes.as_slice());
 
         // Lookup methods.
-        let p_unpred = decoded.branch_policy(b1, 12).expect("branch 12 present");
+        let p_unpred: BranchEntropyEntry = decoded.branch_policy(b1, 12).expect("branch 12 present");
         assert!(p_unpred.should_if_convert(DEFAULT_IF_CONVERT_PERMILLE));
-        let p_pred = decoded.branch_policy(b1, 24).expect("branch 24 present");
+        let p_pred: BranchEntropyEntry = decoded.branch_policy(b1, 24).expect("branch 24 present");
         assert!(!p_pred.should_if_convert(DEFAULT_IF_CONVERT_PERMILLE));
         assert!(decoded.branch_policy(b1, 999).is_none());
 
-        let hints = decoded.hot_value_hints(b2);
+        let hints: &[ValueProfileEntry] = decoded.hot_value_hints(b2);
         assert_eq!(hints.len(), 2);
-        assert!(hints[0].should_specialize(DEFAULT_VALUE_SPEC_PERMILLE));
-        assert!(!hints[1].should_specialize(DEFAULT_VALUE_SPEC_PERMILLE));
+        assert!(hints.first().is_some_and(|e| e.should_specialize(DEFAULT_VALUE_SPEC_PERMILLE)));
+        assert!(hints.get(1).is_some_and(|e| !e.should_specialize(DEFAULT_VALUE_SPEC_PERMILLE)));
 
         // Corruption rejection: flipping any payload or digest byte fails BLAKE3 verification.
-        let mut tampered = Vec::with_capacity_in(bytes.len(), TestHeap);
+        let mut tampered: blaze_own::Vec<u8, Alloc<'_>> = blaze_own::Vec::with_capacity_in(bytes.len(), alloc);
         tampered.extend_from_slice(&bytes);
-        tampered[20] ^= 0x01;
+        *tampered.get_mut(20).expect("payload byte") ^= 0x01;
         assert_eq!(
-            Bpg2Profile::decode_bytes(&tampered, TestHeap).unwrap_err(),
+            Bpg2Profile::decode_bytes(&tampered, alloc).unwrap_err(),
             Bpg2Error::BadDigest
         );
 
         // Bad magic & truncation checks.
-        let mut bad_magic = Vec::with_capacity_in(bytes.len(), TestHeap);
+        let mut bad_magic: blaze_own::Vec<u8, Alloc<'_>> = blaze_own::Vec::with_capacity_in(bytes.len(), alloc);
         bad_magic.extend_from_slice(&bytes);
-        bad_magic[3] = b'1';
+        *bad_magic.get_mut(3).expect("magic byte") = b'1';
         assert_eq!(
-            Bpg2Profile::decode_bytes(&bad_magic, TestHeap).unwrap_err(),
+            Bpg2Profile::decode_bytes(&bad_magic, alloc).unwrap_err(),
             Bpg2Error::BadMagic
         );
         assert_eq!(
-            Bpg2Profile::decode_bytes(&bytes[..10], TestHeap).unwrap_err(),
+            Bpg2Profile::decode_bytes(bytes.get(..10).expect("short prefix"), alloc).unwrap_err(),
             Bpg2Error::TooShort
         );
+    }
+
+    #[test]
+    fn maximum_counts_and_equal_hit_specialization() {
+        let alloc: Alloc<'_> = blaze_own::testing::heap().alloc();
+        let body: [u8; 32] = body_id(3);
+        let branch: BranchEntropyEntry = BranchEntropyEntry {
+            body,
+            br_inst: 1,
+            taken: u64::MAX,
+            not_taken: u64::MAX,
+            mispredicts: u64::MAX,
+        };
+        assert_eq!(branch.taken_permille(), 500);
+        assert_eq!(branch.mispredict_permille(), 500);
+
+        let small: ValueProfileEntry = ValueProfileEntry {
+            body,
+            param_idx: 0,
+            hot_value: 1,
+            hits: u64::MAX / 2,
+            total: u64::MAX,
+        };
+        let large: ValueProfileEntry = ValueProfileEntry { hot_value: 2, total: small.hits, ..small };
+        let old: LinearGuard<Bpg2Profile, _> = LinearGuard::new(
+            Bpg2Profile::new_in(&[branch], &[large, small], alloc),
+            |p| p.drop_with(alloc),
+        );
+        assert_eq!(old.should_specialize(body, 0, 400), Some(small));
+        let empty: LinearGuard<Bpg2Profile, _> = LinearGuard::new(
+            Bpg2Profile::new_in(&[], &[], alloc),
+            |p| p.drop_with(alloc),
+        );
+        let merged: LinearGuard<Bpg2Profile, _> = LinearGuard::new(
+            old.merge_decayed(&empty, 2, 3, alloc),
+            |p| p.drop_with(alloc),
+        );
+        let expected: u64 = (u64::MAX / 3) * 2;
+        assert_eq!(merged.branch_counts(body, 1), Some((expected, expected)));
+        assert_eq!(merged.branch_policy(body, 1).map(|e| e.mispredicts), Some(expected));
+        assert_eq!(merged.values().first().map(|e| e.total), Some(expected));
     }
 
     #[test]
@@ -871,30 +940,31 @@ mod tests {
             func::{BlockKind, Conv},
         };
 
-        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
-        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+        let alloc: Alloc<'_> = blaze_own::testing::heap().alloc();
+        let mut b: Builder<Alloc<'_>, Full> = Builder::new_in(64, alloc);
+        let sig: blaze_lir::func::SigId = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
         b.set_signature(sig);
-        let entry = b.create_block(BlockKind::Normal);
-        let arm_a = b.create_block(BlockKind::Normal);
-        let arm_b = b.create_block(BlockKind::Normal);
+        let entry: Block = b.create_block(BlockKind::Normal);
+        let arm_a: Block = b.create_block(BlockKind::Normal);
+        let arm_b: Block = b.create_block(BlockKind::Normal);
         b.begin(entry);
-        let x = b.param(Ty::I64);
-        let zero = b.iconst(Ty::I64, 0);
-        let cmp = b.icmp(IntCond::Eq, x, zero);
+        let x: blaze_lir::Value = b.param(Ty::I64);
+        let zero: blaze_lir::Value = b.iconst(Ty::I64, 0);
+        let cmp: blaze_lir::Value = b.icmp(IntCond::Eq, x, zero);
         b.br(Flags::NONE, cmp, (arm_a, &[]), (arm_b, &[]));
         b.begin(arm_a);
-        let c1 = b.iconst(Ty::I64, 1);
+        let c1: blaze_lir::Value = b.iconst(Ty::I64, 1);
         b.ret(&[c1]);
         b.begin(arm_b);
-        let c2 = b.iconst(Ty::I64, 2);
+        let c2: blaze_lir::Value = b.iconst(Ty::I64, 2);
         b.ret(&[c2]);
-        let func = b.finish_checked().expect("diamond LIR builds");
-        let view = func.view();
-        let entry_br = u32::try_from(view.terminator(Block(0))).expect("br_inst fits u32");
+        let func: blaze_lir::Func<Alloc<'_>> = b.finish_checked().expect("diamond LIR builds");
+        let view: View<'_> = func.view();
+        let entry_br: u32 = u32::try_from(view.terminator(Block(0))).expect("br_inst fits u32");
 
-        let sym = Symbol::of_name("demo::branch_fn");
-        let bid = BodyId(sym.0);
-        let prof = Bpg2Profile::new_in(
+        let sym: Symbol = Symbol::of_name("demo::branch_fn");
+        let bid: BodyId = BodyId(sym.0);
+        let profile: Bpg2Profile = Bpg2Profile::new_in(
             &[
                 BranchEntropyEntry {
                     body: sym.0,
@@ -934,8 +1004,9 @@ mod tests {
                     total: 1_000,
                 },
             ],
-            TestHeap,
+            alloc,
         );
+        let prof: LinearGuard<Bpg2Profile, _> = LinearGuard::new(profile, |p| p.drop_with(alloc));
 
         // Queries work uniformly across `[u8; 32]`, `BodyId`, and `Symbol`.
         assert_eq!(prof.branch_counts(sym, entry_br), Some((250, 750)));
@@ -957,7 +1028,7 @@ mod tests {
         assert!(!prof.should_if_convert_block(&view, bid, 1, DEFAULT_IF_CONVERT_PERMILLE));
 
         // Value specialization selects the highest-hit dominant candidate for `param_idx = 0`.
-        let spec0 = prof
+        let spec0: ValueProfileEntry = prof
             .should_specialize(sym, 0, DEFAULT_VALUE_SPEC_PERMILLE)
             .expect("param 0 qualifies for specialization");
         assert_eq!(spec0.hot_value, 2);

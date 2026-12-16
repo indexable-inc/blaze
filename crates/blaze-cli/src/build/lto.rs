@@ -2188,10 +2188,10 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
 
 #[cfg(test)]
 mod tests {
+    use blaze_bpg2::BranchEntropyEntry;
     use blaze_cas::plain::{Liveness, Namespace, Settings as StoreSettings};
     use blaze_core::FileName;
     use blaze_core::sim::{Faults, Sim};
-    use blaze_emit::opt::bolt::BranchEntropyEntry;
     use blaze_ids::ContentId;
     use blaze_keyed::kind::ReservedTag;
     use blaze_lir::body::BodyId;

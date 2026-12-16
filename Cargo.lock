@@ -199,6 +199,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-bpg2"
+version = "0.0.0"
+dependencies = [
+ "blaze-blake3",
+ "blaze-code",
+ "blaze-lir",
+ "blaze-own",
+]
+
+[[package]]
 name = "blaze-build"
 version = "0.0.0"
 dependencies = [
@@ -467,6 +477,7 @@ dependencies = [
  "blaze-api",
  "blaze-apple-sdk",
  "blaze-blake3",
+ "blaze-bpg2",
  "blaze-build",
  "blaze-build-script",
  "blaze-cap",
@@ -754,7 +765,7 @@ dependencies = [
 name = "blaze-emit"
 version = "0.0.0"
 dependencies = [
- "blaze-blake3",
+ "blaze-bpg2",
  "blaze-code",
  "blaze-emit",
  "blaze-launch-rt",

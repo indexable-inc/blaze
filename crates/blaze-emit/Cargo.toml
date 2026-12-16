@@ -23,8 +23,7 @@ blaze-code.workspace = true
 blaze-own.workspace = true
 # The template table's form, `Pattern`, and the register descriptions (piece 0).
 blaze-tier.workspace = true
-# `opt/bolt.rs`: BOLT basic-block hashers.
-blaze-blake3.workspace = true
+blaze-bpg2.workspace = true
 # Validates the final bytes of deterministic Tier-1 SFI emission.
 blaze-sfi-verify = { workspace = true, optional = true }
 

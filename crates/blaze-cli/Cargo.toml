@@ -100,6 +100,7 @@ blaze-native.workspace = true
 blaze-code.workspace = true
 blaze-emit.workspace = true
 blaze-blake3.workspace = true
+blaze-bpg2.workspace = true
 # The shared cache's read path (remote-read.md): a named origin folder read by range, checked
 # against a signed head. Without `bucket`: no HTTP client, no TLS, in this binary's graph.
 blaze-remote = { workspace = true, default-features = false }

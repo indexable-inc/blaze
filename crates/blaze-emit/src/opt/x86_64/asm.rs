@@ -292,10 +292,9 @@ pub(super) fn check(view: &View<'_>, inst: usize) -> Option<Result<(), TierError
     }
 }
 
-/// The location of `asm` instruction `inst`'s result of two or more outputs, live until
-/// `end`: a spill slot per member, from `num_spills` on, each busy until `end` (the busy list
-/// is indexed by slot). `None` for any other instruction, which the allocator places itself.
-pub(super) fn member_slots(view: &View<'_>, inst: usize, end: usize, num_spills: &mut u32, busy: &mut Vec<usize, Alloc<'_>>) -> Option<X64Loc> {
+/// Reserve one contiguous slot per output of a multi-output `asm`.
+/// These slots stay outside the reusable spill pools.
+pub(super) fn member_slots(view: &View<'_>, inst: usize, num_spills: &mut u32) -> Option<X64Loc> {
     if view.op(inst) != Op::Asm {
         return None;
     }
@@ -305,9 +304,6 @@ pub(super) fn member_slots(view: &View<'_>, inst: usize, end: usize, num_spills:
     }
     let at = X64Loc::AsmSpill(*num_spills);
     *num_spills += u32_of(n);
-    for _ in 0..n {
-        busy.push(end);
-    }
     Some(at)
 }
 
