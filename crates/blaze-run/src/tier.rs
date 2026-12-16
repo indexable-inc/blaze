@@ -201,7 +201,7 @@ enum State {
     Queued { snapshot: Snapshot },
     Optimizing { snapshot: Snapshot },
     /// Waits for `left` records to be made; holds no worker.
-    Blocked { snapshot: Snapshot, left: u32 },
+    Blocked { snapshot: Snapshot, left: usize },
     Optimized,
     Failed,
     Dropped,
@@ -305,7 +305,9 @@ impl<'id, 'a> Tier<'id, 'a> {
     /// The end of one entry of `job`.
     pub fn done(&mut self, job: Job, ended: Ended<'_, 'a>, out: &mut GuardedVec<'_, Effect>) -> Result<(), Error> {
         let Job { slot, snapshot, instance } = job;
-        if self.slots.states().get(slot.index()) != Some(&State::Optimizing { snapshot }) {
+        if self.slots.states().get(slot.index()) != Some(&State::Optimizing { snapshot })
+            || self.instance(slot) != instance
+        {
             return Err(Error::NotRunning { slot, snapshot });
         }
         self.running -= 1;
@@ -322,7 +324,9 @@ impl<'id, 'a> Tier<'id, 'a> {
                         .inlined_into
                         .entry(each.code)
                         .or_insert_with(|| GuardedVec::new_in(self.alloc));
-                    if !callers.contains(&slot) {
+                    // Only this call can append this slot. Repeated uses of the same
+                    // code in its record therefore always find it at the tail.
+                    if callers.last() != Some(&slot) {
                         callers.push(slot);
                     }
                 }
@@ -335,12 +339,15 @@ impl<'id, 'a> Tier<'id, 'a> {
             Ended::Need(keys) => {
                 if keys.is_empty() {
                     *self.state(slot) = State::Failed;
+                    self.pump(out);
                     return Err(Error::EmptyNeed { slot });
                 }
                 let mut left = 0;
                 for key in keys {
                     match self.making.get_mut(key) {
-                        Some(jobs) if jobs.contains(&slot) => continue,
+                        // Re-entry requires every prior wait list to have been removed.
+                        // Only a duplicate in this very Need can already contain slot.
+                        Some(jobs) if jobs.last() == Some(&slot) => continue,
                         Some(jobs) => jobs.push(slot),
                         None => {
                             let mut jobs = GuardedVec::new_in(self.alloc);

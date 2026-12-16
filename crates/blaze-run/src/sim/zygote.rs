@@ -225,7 +225,8 @@ fn expect_ok(sim: &Sim, how: How, finished: &crate::zygote::Finished<'_>) -> Res
         }
         (Script::SlowPass, How::TimedOut { after }) => oracle(after >= BUDGET, || format!("row {row}: killed before its deadline")),
         (Script::Hang { .. } | Script::SlowPass, _) => Err(wrong("a run past its deadline counted as")),
-        _ => Err(wrong("ended unlike its script")),
+        (Script::Pass | Script::Leftover | Script::Panic | Script::ExitNoReport { .. }
+        | Script::Cut { .. } | Script::BadDigest | Script::Signal { .. }, _) => Err(wrong("ended unlike its script")),
     }
 }
 
@@ -345,6 +346,75 @@ fn the_oracle_catches_a_killed_child_counted_as_passed() {
     control(Config::cases(4_000), Plant::None, Plant::KilledReportStands, "past its deadline counted as", run);
 }
 
+#[test]
+fn pending_rows_follow_decisions_even_when_reaping_lags() {
+    let mut pool = Pool::new(1, blaze_own::testing::heap().alloc()).expect("width 1");
+    let mut out = Vec::new();
+    let test = TestId(key(1));
+    for row in 0..1024 {
+        pool.ask(row, test, BUDGET).expect("queued once");
+    }
+    assert_eq!(pool.running(), 0);
+    assert_eq!(pool.ask(1023, test, BUDGET), Err(PoolError::TwoAsked { row: 1023 }));
+    pool.pump(&mut out);
+    assert_eq!(pool.running(), 1);
+    assert_eq!(pool.ask(0, test, BUDGET), Err(PoolError::TwoAsked { row: 0 }));
+    pool.forked(0, ChildId(1), Nanos(0)).expect("forked");
+    pool.tick(BUDGET, &mut out);
+    pool.tick(BUDGET.after(GRACE), &mut out);
+    pool.tick(BUDGET.after(GRACE).after(GRACE), &mut out);
+    assert_eq!(pool.next_finished().expect("decided").row, 0);
+    assert_eq!(pool.running(), 0);
+    pool.ask(0, test, BUDGET).expect("may ask again after decision");
+    pool.exited(ChildId(1), Status::Signaled { number: 9 }, Nanos(u64::MAX), &mut out).expect("late reap");
+    assert_eq!(pool.ask(0, test, BUDGET), Err(PoolError::TwoAsked { row: 0 }));
+    pool.pump(&mut out);
+    assert_eq!(out.last(), Some(&Effect::Fork { row: 1 }));
+}
+
+#[test]
+fn duplicate_reports_cannot_trigger_early_stack_completion() {
+    let mut bytes = report_of(0, false).repeat(3);
+    let mut stacks = [0; STACKS_CAP];
+    let len = encode_stacks_into(0, &[42], &mut stacks).expect("stacks");
+    bytes.extend_from_slice(&stacks[..len]);
+    for malformed in [bytes, stacks[..len].repeat(2)] {
+        let mut pool = Pool::new(1, blaze_own::testing::heap().alloc()).expect("width 1");
+        let mut out = Vec::new();
+        let child = ChildId(1);
+        pool.ask(0, TestId(key(1)), BUDGET).expect("asked");
+        pool.pump(&mut out);
+        pool.forked(0, child, Nanos(0)).expect("forked");
+        pool.tick(BUDGET, &mut out);
+        out.clear();
+        pool.bytes(child, Stream::Report, &malformed, BUDGET, &mut out).expect("malformed stream");
+        assert!(out.is_empty());
+        pool.tick(BUDGET.after(GRACE), &mut out);
+        assert_eq!(out, vec![Effect::Kill { child }]);
+        pool.exited(child, Status::Signaled { number: 9 }, BUDGET.after(GRACE), &mut out).expect("reap");
+        assert_eq!(out, vec![Effect::Kill { child }]);
+    }
+}
+
+#[test]
+fn reap_before_tick_obeys_deadline_even_if_pipes_close_later() {
+    for now in [Nanos(BUDGET.0 - 1), BUDGET, Nanos(BUDGET.0 + 1)] {
+        let mut pool = Pool::new(1, blaze_own::testing::heap().alloc()).expect("width 1");
+        let mut out = Vec::new();
+        let child = ChildId(1);
+        pool.ask(0, TestId(key(1)), BUDGET).expect("asked");
+        pool.pump(&mut out);
+        pool.forked(0, child, Nanos(0)).expect("forked");
+        pool.bytes(child, Stream::Report, &report_of(0, false), now, &mut out).expect("report");
+        pool.exited(child, Status::Exited { code: 0 }, now, &mut out).expect("reap");
+        pool.closed(child, Stream::Report, now.after(GRACE)).expect("close");
+        pool.closed(child, Stream::Output, now.after(GRACE)).expect("close");
+        let expected = if now < BUDGET { How::Reported(Said::Returned) } else { How::TimedOut { after: now } };
+        assert_eq!(pool.next_finished().expect("decided").how, expected);
+        assert!(pool.idle());
+    }
+}
+
 /// One child, its report cut at every byte, then exit 0: never a pass, always "no report" with
 /// the bytes that came.
 #[test]
@@ -411,6 +481,7 @@ fn output_keeps_its_last_bytes_and_counts_all() {
     pool.exited(ChildId(1), Status::Exited { code: 3 }, Nanos(3), &mut out).expect("reaped");
     let finished = pool.next_finished().expect("a result");
     let captured = finished.captured();
+    assert!(finished.ended(Failure::NoReport { code: 0 }).is_err());
     assert_eq!(captured.total, all.len() as u64);
     assert_eq!(captured.tail, &all[all.len() - OUTPUT_CAP..]);
     assert_eq!(captured.digest, blaze_blake3::hash(&all));
@@ -491,9 +562,32 @@ fn a_report_refuses_lists_out_of_order_and_lengths_over_their_caps() {
     let mut bytes = report_of(0, false);
     bytes[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
     assert!(matches!(wire::frame(&bytes), Err(WireError::TooLong { .. })));
+    assert!(matches!(wire::open(&bytes), Err(WireError::TooLong { cap: wire::ENDED_BODY_CAP, .. })));
+    let mut stacks = [0; STACKS_CAP];
+    encode_stacks_into(0, &[], &mut stacks).expect("empty stacks");
+    stacks[16..20].copy_from_slice(&(STACKS_CAP as u32).to_le_bytes());
+    assert!(matches!(wire::open(&stacks), Err(WireError::TooLong { cap, .. }) if cap == STACKS_CAP - HEADER));
 }
 
 // The child.
+
+#[test]
+fn only_distinct_reads_count_against_the_child_limit() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let spec = Spec { row: 1, temp: "/tmp/t1", env: &[], control: None };
+    let mut child = Child::new(spec, alloc).expect("a good spec");
+    while child.next().is_some() {}
+    for n in 0..crate::oscall::MAX_READS_PER_TEST {
+        assert_eq!(child.saw(Op::Env { name: &format!("VAR_{n}") }), Allowed::Go);
+    }
+    assert_eq!(child.saw(Op::Env { name: "VAR_0" }), Allowed::Go);
+    assert_eq!(child.keep(), Ok(()));
+    assert_eq!(child.saw(Op::Env { name: "EXTRA" }), Allowed::Go);
+    let bytes = child.report(Ending::Returned, &mut [], alloc).expect("bounded report");
+    let Ok(Message::Ended(back)) = wire::open(bytes.as_slice()) else { panic!("expected a complete report") };
+    assert_eq!(back.reads_len(), crate::oscall::MAX_READS_PER_TEST);
+    assert_eq!(back.keep, Err(NotKept::Untraced));
+}
 
 #[test]
 fn a_child_takes_its_steps_in_order_and_reports_once() {

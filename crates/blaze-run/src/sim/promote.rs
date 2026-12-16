@@ -18,7 +18,7 @@ use blaze_sim::{Broke, Config, Tape, check, control};
 
 use super::{harness, key, oracle};
 use crate::heat::Config as HeatConfig;
-use crate::promote::{Config as PromoteConfig, Placement, Promote, SlotEdge, SlotSamples};
+use crate::promote::{Config as PromoteConfig, Error, Placement, Promote, SlotEdge, SlotSamples};
 use crate::slots::{Names, Slots, Write};
 use crate::{CodeRef, Plant, SlotId, Tier};
 
@@ -145,6 +145,29 @@ fn a_sampled_hot_function_is_promoted_once_into_the_hot_region() {
 #[test]
 fn the_oracle_catches_a_slot_promoted_twice() {
     control(Config::cases(2000), Plant::None, Plant::PromoteTwice, "promoted twice", promoted);
+}
+
+#[test]
+fn admission_is_once_across_pending_refused_and_placed_batches() {
+    let heap = blaze_own::testing::heap().alloc();
+    let config = PromoteConfig { hot_bytes: u64::MAX, ..HOT };
+    let mut promote = with alloc = heap { Promote::new(3, HeatConfig { bound: 1 }, config).expect("promotion") };
+    let mut out = GuardedVec::new_in(heap);
+    let a = SlotId(0);
+    let b = SlotId(1);
+    promote.ready(a, optimized(a), u64::MAX - 1).expect("first");
+    assert_eq!(promote.ready(a, optimized(a), 1), Err(Error::Twice { slot: a }));
+    promote.place(&mut out).expect("fits");
+    assert_eq!(promote.ready(a, optimized(a), 1), Err(Error::Twice { slot: a }));
+    out.clear();
+    promote.ready(b, optimized(b), 1).expect("second");
+    // One byte remains but aligning its start would wrap to offset zero.
+    assert_eq!(promote.place(&mut out), Err(Error::HotFull { want: 1, left: 1 }));
+    assert_eq!(promote.ready(b, optimized(b), 1), Err(Error::Twice { slot: b }));
+    promote.ready(SlotId(2), optimized(SlotId(2)), u64::MAX).expect("third");
+    assert_eq!(promote.place(&mut out), Err(Error::HotFull { want: u64::MAX, left: 1 }));
+    assert!(out.is_empty());
+    assert_eq!(promote.used(), u64::MAX - 1);
 }
 
 /// The hot region's order: a callee whose heaviest caller calls it for more than a tenth of its

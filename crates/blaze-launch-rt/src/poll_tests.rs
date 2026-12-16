@@ -123,7 +123,7 @@ fn a_poll_fault_resumes_in_the_variant_with_the_loop_map() {
             }
             expected.push(match place_of(i) {
                 Place::Slot { sp_offset } => sp + u64::from(sp_offset),
-                _ => word,
+                Place::Reg(_) | Place::Cell { .. } => word,
             });
         }
         let resume = on_poll_fault(regs.pc, &mut regs, &records).expect("the poll's fault resumes");

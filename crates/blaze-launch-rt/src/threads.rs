@@ -145,36 +145,15 @@ impl AdoptedMain {
     /// Transfers this thread's [`Mutator`] and sampler registration onto `STATE.key`'s
     /// `ROUNDS`-round pthread destructor ([`ended`]) so guest TLS destructors (including the
     /// indexed-TLS `ender` stub) execute while this thread is still an active mutator.
-    /// Drops immediately if `STATE.key` is unset or `pthread_setspecific` fails.
+    /// A failed binding must stop before the mutator can retire under live destructors.
     #[cfg(unix)]
     pub fn defer_until_thread_exit(mut self) {
         let Some(me) = self.mutator.take() else { return };
         let sampled = self.sampled.take();
-        let raw_key = STATE.key.load(Ordering::Acquire);
-        if raw_key == 0 {
-            if let Some(entered) = sampled {
-                crate::sample::register::leave(entered);
-            }
-            drop(me);
-            return;
-        }
-        let key = (raw_key - 1) as thread::pthread_key_t;
-        // alloc: one `Ending` for this thread's exit, freed by `ended` after `ROUNDS` rounds.
+        // alloc: kept through the last destructor round.
         let ending = Box::into_raw(Box::new(Ending { run: self.run.take(), me, rounds: 0, sampled }));
-        #[cfg(target_os = "macos")]
-        // SAFETY: `adopt_parts` created `key` with `ended` as its destructor; `ending` is owned by this thread.
-        let armed = unsafe { thread::set_specific(key, ending.cast()) }.is_ok();
-        #[cfg(not(target_os = "macos"))]
-        // SAFETY: `adopt_parts` created `key` with `ended` as its destructor; `ending` is owned by this thread.
-        let armed = unsafe { thread::pthread_setspecific(key, ending.cast()) } == 0;
-        if !armed {
-            // SAFETY: `pthread_setspecific` failed, so `ended` will not run; reclaim `ending` now.
-            let Ending { run: _run, me, rounds: _, sampled } = *unsafe { Box::from_raw(ending) };
-            if let Some(entered) = sampled {
-                crate::sample::register::leave(entered);
-            }
-            drop(me);
-        }
+        // SAFETY: this thread owns the new Ending until its destructor runs.
+        unsafe { arm_ending(ending) };
     }
 }
 
@@ -189,32 +168,40 @@ impl Drop for AdoptedMain {
 }
 
 #[cfg(unix)]
-fn ensure_thread_key() -> Result<thread::pthread_key_t, i32> {
-    let existing = STATE.key.load(Ordering::Acquire);
+pub(crate) fn ensure_key(
+    slot: &AtomicUsize,
+    destructor: Option<unsafe extern "C" fn(*mut c_void)>,
+) -> Result<thread::pthread_key_t, i32> {
+    let existing = slot.load(Ordering::Acquire);
     if existing != 0 {
         return Ok((existing - 1) as thread::pthread_key_t);
     }
     #[cfg(target_os = "macos")]
-    let key = thread::key_create(Some(ended)).map_err(|error| i32::from(error.raw()))?;
+    let key = thread::key_create(destructor).map_err(|error| i32::from(error.raw()))?;
     #[cfg(not(target_os = "macos"))]
     let key = {
         let mut key: thread::pthread_key_t = 0;
-        // SAFETY: `key` is a live local the call fills; `ended` has the destructor's signature
+        // SAFETY: `key` is a live local the call fills; `destructor` has the key's signature
         // and lives as long as the process.
-        let refused = unsafe { thread::pthread_key_create(&mut key, Some(ended)) };
+        let refused = unsafe { thread::pthread_key_create(&mut key, destructor) };
         if refused != 0 {
             return Err(refused);
         }
         key
     };
-    match STATE.key.compare_exchange(0, key as usize + 1, Ordering::AcqRel, Ordering::Acquire) {
+    match slot.compare_exchange(0, key as usize + 1, Ordering::AcqRel, Ordering::Acquire) {
         Ok(_) => Ok(key),
         Err(winner) => {
             #[cfg(target_os = "macos")]
-            let _ = thread::key_delete(key);
+            thread::key_delete(key).map_err(|error| i32::from(error.raw()))?;
             #[cfg(not(target_os = "macos"))]
             // SAFETY: `key` was created above and never bound to any thread.
-            unsafe { thread::pthread_key_delete(key) };
+            {
+                let refused = unsafe { thread::pthread_key_delete(key) };
+                if refused != 0 {
+                    return Err(refused);
+                }
+            }
             Ok((winner - 1) as thread::pthread_key_t)
         }
     }
@@ -222,7 +209,7 @@ fn ensure_thread_key() -> Result<thread::pthread_key_t, i32> {
 
 #[cfg(unix)]
 fn adopt_parts(shared: &Arc<Shared>) -> Result<(Mutator, Option<crate::sample::register::Entered>), i32> {
-    let _ = ensure_thread_key()?;
+    ensure_key(&STATE.key, Some(ended))?;
     // One count of the `Arc` is leaked: threads announce to it for the life of the process.
     STATE.shared.store(Arc::into_raw(Arc::clone(shared)).cast_mut(), Ordering::Release);
     let me = shared.birth().begin();
@@ -260,6 +247,49 @@ pub fn adopt(shared: &Arc<Shared>) -> Result<Mutator, i32> {
     Ok(me)
 }
 
+/// # Safety
+/// The calling thread owns this boxed Ending and transfers it to the key.
+#[cfg(unix)]
+unsafe fn arm_ending(ending: *mut Ending) {
+    let Some(key) = STATE.key.load(Ordering::Acquire).checked_sub(1) else {
+        crate::stub_wait::Line::new().text("blaze: missing guest pthread teardown key\n").stop();
+    };
+    // SAFETY: adoption published this key with the Ending destructor.
+    unsafe { bind_key(key as thread::pthread_key_t, ending.cast()) };
+}
+
+/// Returning with an unbound table loses TLS identity. Returning with an unbound
+/// Ending can retire guest code while subsequent destructors still execute it.
+///
+/// # Safety
+/// The key is live and its destructor owns the value on success.
+#[cfg(unix)]
+pub(crate) unsafe fn bind_key(key: thread::pthread_key_t, value: *mut c_void) {
+    #[cfg(target_os = "macos")]
+    // SAFETY: the caller supplies a live key and its matching value.
+    let errno = match unsafe { thread::set_specific(key, value) } {
+        Ok(()) => 0,
+        Err(error) => i32::from(error.raw()),
+    };
+    #[cfg(not(target_os = "macos"))]
+    // SAFETY: the caller supplies a live key and its matching value.
+    let errno = unsafe { thread::pthread_setspecific(key, value) };
+    require_binding(errno, |error| {
+        crate::stub_wait::Line::new()
+            .text("blaze: pthread_setspecific failed with errno ")
+            .number(error as u64)
+            .text("\n")
+            .stop()
+    });
+}
+
+#[cfg(unix)]
+fn require_binding(errno: i32, stop: fn(i32) -> !) {
+    if errno != 0 {
+        stop(errno);
+    }
+}
+
 /// The key's destructor: `ending` is the ending thread's [`Ending`].
 #[cfg(unix)]
 unsafe extern "C" fn ended(ending: *mut c_void) {
@@ -269,17 +299,9 @@ unsafe extern "C" fn ended(ending: *mut c_void) {
     let rounds = unsafe { &mut (*ending).rounds };
     *rounds += 1;
     if *rounds < ROUNDS {
-        let key = STATE.key.load(Ordering::Acquire) - 1;
-        #[cfg(target_os = "macos")]
-        // SAFETY: the key is this module's; the value is this thread's own `Ending`. Set
-        // again, the system calls this destructor again in its next round.
-        let armed = unsafe { thread::set_specific(key as thread::pthread_key_t, ending.cast()) }.is_ok();
-        #[cfg(not(target_os = "macos"))]
-        // SAFETY: the same live key and its own `Ending`.
-        let armed = unsafe { thread::pthread_setspecific(key as thread::pthread_key_t, ending.cast()) } == 0;
-        if armed {
-            return;
-        }
+        // SAFETY: this thread still owns the Ending, now unbound by pthread.
+        unsafe { arm_ending(ending) };
+        return;
     }
     // SAFETY: boxed in `run` and dropped once, here: the `Mutator`'s drop says the thread
     // ended.
@@ -324,18 +346,8 @@ extern "C" fn run(born: *mut c_void) -> *mut c_void {
     ));
     // alloc: one `Ending` a thread, freed by the key's destructor as the thread ends.
     let ending = Box::into_raw(Box::new(Ending { run: registry.map(RunScope::enter), me, rounds: 0, sampled }));
-    let key = STATE.key.load(Ordering::Acquire) - 1;
-    #[cfg(target_os = "macos")]
-    // SAFETY: adopt created this live key with ended as its destructor for this boxed Ending.
-    let armed = unsafe { thread::set_specific(key as thread::pthread_key_t, ending.cast()) }.is_ok();
-    #[cfg(not(target_os = "macos"))]
-    // SAFETY: the key was made by `adopt` before any thread could be created through
-    // `create`; the value is this thread's own.
-    let armed = unsafe { thread::pthread_setspecific(key as thread::pthread_key_t, ending.cast()) } == 0;
-    if !armed {
-        // Running without the destructor would leak the run and lose thread retirement.
-        crate::stub_wait::Line::new().text("blaze: cannot arm guest pthread teardown\n").stop();
-    }
+    // SAFETY: this thread owns the new Ending until its destructor runs.
+    unsafe { arm_ending(ending) };
     start(arg)
 }
 
@@ -396,4 +408,38 @@ fn inherited_run_outlives_parent_until_child_teardown() {
         }).join().expect("child");
     });
     assert!(weak.upgrade().is_none());
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn refused_binding_cannot_return_to_guest_or_finish_retirement() {
+    fn refused(errno: i32) -> ! {
+        std::panic::panic_any(errno)
+    }
+    require_binding(0, refused);
+    let error = std::panic::catch_unwind(|| require_binding(12, refused)).expect_err("must stop");
+    assert_eq!(error.downcast_ref::<i32>(), Some(&12));
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn concurrent_launchers_share_one_tls_key() {
+    let slot = AtomicUsize::new(0);
+    let barrier = std::sync::Barrier::new(2);
+    let acquire = || {
+        barrier.wait();
+        ensure_key(&slot, None).expect("create key")
+    };
+    let key = std::thread::scope(|scope| {
+        let other = scope.spawn(&acquire);
+        let key = acquire();
+        assert_eq!(other.join().expect("concurrent launcher"), key);
+        key
+    });
+    assert_eq!(slot.load(Ordering::Acquire), key as usize + 1);
+    #[cfg(target_os = "macos")]
+    thread::key_delete(key).expect("delete test key");
+    #[cfg(not(target_os = "macos"))]
+    // SAFETY: neither caller bound this test-only key and both have finished.
+    assert_eq!(unsafe { thread::pthread_key_delete(key) }, 0);
 }

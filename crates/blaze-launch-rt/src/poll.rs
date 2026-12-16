@@ -372,22 +372,32 @@ pub fn poll_page_addr() -> u64 {
 /// Binds the process's OSR poll page (`blaze_poll_page`) to the dedicated, never-unmapped data
 /// tail page reserved inside [`crate::sys::Code::map_with_data`], guaranteeing PC-relative reach
 /// (`adrp` ±4 GiB on AArch64, `pc32` ±2 GiB on x86-64) from every placed instruction regardless of
-/// Linux ASLR or large in-process arena reservations.
+/// Linux ASLR or large in-process arena reservations. A failure leaves the previous binding intact.
 #[cfg(unix)]
-pub fn use_reserved_poll_page(addr: usize, len: usize) -> u64 {
+pub fn use_reserved_poll_page(addr: usize, len: usize) -> Result<u64, crate::sys::SysError> {
     use blaze_sys::posix::io;
-    if let Some(ptr) = core::ptr::NonNull::new(addr as *mut u8)
-        && len != 0
-    {
-        // SAFETY: `addr..addr + len` is the dedicated anonymous data page reserved by
-        // `Code::map_with_data` (never unmapped, never executable); protecting it `PROT_READ`
-        // keeps fast-tier back-edge loads fault-free until `arm_poll_page` flips it to `PROT_NONE`.
-        let _ = unsafe { io::mprotect(ptr, len, io::Prot::READ) };
-        POLL_PAGE_LEN.store(len, Ordering::Release);
-        POLL_PAGE_BASE.store(addr, Ordering::Release);
-        return addr as u64;
-    }
-    poll_page_addr()
+    let page = crate::sys::page()?;
+    // Reject ranges that the kernel could round outside the reserved page.
+    let Some(ptr) = core::ptr::NonNull::new(addr as *mut u8)
+        .filter(|_| addr % page == 0 && len == page && addr.checked_add(len).is_some())
+    else {
+        return Err(crate::sys::SysError {
+            call: "invalid reserved poll page",
+            errno: i32::from(blaze_sys::Errno::Inval.raw()),
+            at: addr,
+            len,
+        });
+    };
+    // SAFETY: Code::map_with_data reserved this dedicated, never-unmapped data page.
+    unsafe { io::mprotect(ptr, len, io::Prot::READ) }.map_err(|errno| crate::sys::SysError {
+        call: "mprotect (reserved poll page)",
+        errno: i32::from(errno.raw()),
+        at: addr,
+        len,
+    })?;
+    POLL_PAGE_LEN.store(len, Ordering::Release);
+    POLL_PAGE_BASE.store(addr, Ordering::Release);
+    Ok(addr as u64)
 }
 
 /// Maps the process's dedicated OSR poll page (`blaze_poll_page`) near `hint` (if not already
@@ -832,10 +842,16 @@ mod osr_registry_tests {
     fn reserved_poll_page_stays_within_adrp_reach_of_code_reservation() {
         let page = crate::sys::page().expect("page size");
         let code = crate::sys::Code::map_with_data(page, page).expect("code with poll page");
-        let poll_addr = use_reserved_poll_page(code.data_base(), page);
+        let poll_addr = use_reserved_poll_page(code.data_base(), page).expect("protect reserved poll page");
         assert_eq!(poll_addr, code.data_base() as u64);
         assert_eq!(poll_page_addr(), poll_addr);
         assert!(is_poll_page_addr(code.data_base()));
+        // Never replace a working page with an unaligned range.
+        assert!(use_reserved_poll_page(code.data_base() + 1, page).is_err());
+        assert!(use_reserved_poll_page(code.data_base(), page - 1).is_err());
+        assert!(use_reserved_poll_page(0, page).is_err());
+        assert_eq!(poll_page_addr(), poll_addr);
+        assert!(is_poll_page_addr(code.data_base() + page - 1));
         assert!(
             blaze_code::a64::adrp_to(0x9000_0010, code.base() as u64, poll_addr).is_ok(),
             "reserved poll page must always be within AArch64 ADRP ±4 GiB reach"

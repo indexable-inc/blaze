@@ -96,11 +96,10 @@ impl<'a> RunMeta<'a> {
                     if let Ok(at) = value.trim().parse::<u64>() {
                         meta.started_ms = at;
                     }
-                } else if let Some(value) = line.strip_prefix("slot=")
-                    && let Some((id, name)) = value.split_once(':')
-                    && let Ok(id) = id.trim().parse::<u32>()
-                {
-                    slots.push((id, line_no, name.trim()));
+                } else if let Some((id, name)) = line.strip_prefix("slot=").and_then(|value| value.split_once(':')) {
+                    if let Ok(id) = id.trim().parse::<u32>() {
+                        slots.push((id, line_no, name.trim()));
+                    }
                 }
             }
             // Sort borrowed names once, then own only the last name for each id.
@@ -272,6 +271,8 @@ pub struct Pump<'a, R: Ring> {
     ticks: u32,
     stopped: bool,
     actions: Covariant<'a, Vec<Action<'a>>>,
+    runs_changed: bool,
+    builds_changed: bool,
     scratch: Guarded<'a, Vec<u8>>,
 }
 
@@ -292,6 +293,8 @@ impl<'a, R: Ring> Pump<'a, R> {
             ticks: 0,
             stopped: false,
             actions: Covariant::new(Vec::new(), alloc),
+            runs_changed: false,
+            builds_changed: false,
             scratch: guard(Vec::new(), alloc),
         };
         pump.dir_changed();
@@ -299,14 +302,27 @@ impl<'a, R: Ring> Pump<'a, R> {
         pump
     }
 
-    /// The actions asked since the last take, in order.
+    /// Emit each full snapshot once after its batch of changes. Queuing every
+    /// intermediate prefix would retain quadratic bytes until the next take.
     pub fn take_actions(&mut self) -> Guarded<'a, Vec<Action<'a>>> {
+        with alloc = self.alloc {
+            if self.runs_changed {
+                let text = self.runs_json();
+                self.actions.get_mut().0.push(Action::BroadcastText { text });
+                self.runs_changed = false;
+            }
+            if self.builds_changed {
+                let text = self.builds_json();
+                self.actions.get_mut().0.push(Action::BroadcastText { text });
+                self.builds_changed = false;
+            }
+        }
         guard(blaze_own::replace_linear(&mut self.actions.get_mut().0, Vec::new()), self.alloc)
     }
 
     /// Whether actions are waiting to be taken.
     pub fn has_actions(&self) -> bool {
-        !self.actions.get().0.is_empty()
+        self.runs_changed || self.builds_changed || !self.actions.get().0.is_empty()
     }
 
     /// When the driver must call [`Pump::advance`] next, if nothing else happens first:
@@ -324,9 +340,7 @@ impl<'a, R: Ring> Pump<'a, R> {
                 take(dead.saturating_add(self.config.collect_after));
             }
         }
-        if let Some(idle) = self.idle_since
-            && !self.stopped
-        {
+        if let Some(idle) = self.idle_since.filter(|_| !self.stopped) {
             take(idle.saturating_add(self.config.idle_expiry));
         }
         next
@@ -349,10 +363,16 @@ impl<'a, R: Ring> Pump<'a, R> {
         self.stopped
     }
 
+    /// Timestamp ready events after a potentially long wait, before handling them.
+    /// Timers run separately so a simultaneous viewer join can cancel expiry.
+    pub(super) fn woke(&mut self, now: Duration) {
+        self.now = self.now.max(now);
+    }
+
     /// The clock is at `now`: what is due runs (attach retries, the tick, collection, expiry).
     pub fn advance(&mut self, now: Duration) {
         with alloc = self.alloc {
-            self.now = self.now.max(now);
+            self.woke(now);
             let now = self.now;
             for attaching in self.attaching.get_mut().0.iter_mut() {
                 if attaching.at.is_some_and(|at| at <= now) {
@@ -380,7 +400,7 @@ impl<'a, R: Ring> Pump<'a, R> {
             }
             if kept != runs.len() {
                 runs.truncate(kept);
-                self.broadcast_runs();
+                self.runs_changed = true;
             }
             self.settle();
         }
@@ -446,12 +466,17 @@ impl<'a, R: Ring> Pump<'a, R> {
     /// The listing asked: new and changed builds are read, new rings attached.
     pub fn listed(&mut self, entries: &[Listed<'_>]) {
         with alloc = self.alloc {
+            // Reads are answered only after this listing returns.
+            let mut room = self.config.builds_most.saturating_sub(self.builds.get().0.len());
             for entry in entries {
                 if entry.name.ends_with(".build.json") {
                     let found = self.builds.get().0.binary_search_by(|build| build.name.get().0.as_str().cmp(entry.name));
                     let read = match found {
                         Ok(at) => self.builds.get().0.get(at).is_some_and(|build| build.modified != entry.modified),
-                        Err(_) if self.builds.get().0.len() < self.config.builds_most => true,
+                        Err(_) if room != 0 => {
+                            room -= 1;
+                            true
+                        }
                         Err(_) => {
                             let name = guard(String::from_str(entry.name), self.alloc);
                             self.actions.get_mut().0.push(Action::Report { error: PumpError::TooManyBuilds { name } });
@@ -512,11 +537,16 @@ impl<'a, R: Ring> Pump<'a, R> {
                 }
                 Err(at) => {
                     let name = guard(String::from_str(name), self.alloc);
+                    // A reply from an earlier listing can arrive after a later
+                    // listing filled the last slot. Updates still fit above.
+                    if self.builds.get().0.len() >= self.config.builds_most {
+                        self.actions.get_mut().0.push(Action::Report { error: PumpError::TooManyBuilds { name } });
+                        return;
+                    }
                     self.builds.get_mut().0.insert_shift(at, Build { name, modified, json });
                 }
             }
-            let builds = self.builds_json();
-            self.actions.get_mut().0.push(Action::BroadcastText { text: builds });
+            self.builds_changed = true;
         }
     }
 
@@ -548,7 +578,7 @@ impl<'a, R: Ring> Pump<'a, R> {
             }
             text.push('}');
             self.actions.get_mut().0.push(Action::BroadcastText { text });
-            self.broadcast_runs();
+            self.runs_changed = true;
             self.settle();
         }
     }
@@ -592,9 +622,7 @@ impl<'a, R: Ring> Pump<'a, R> {
             run.ended |= alone;
             changed = true;
         }
-        if changed {
-            self.broadcast_runs();
-        }
+        self.runs_changed |= changed;
         self.settle();
     }
 
@@ -644,13 +672,6 @@ impl<'a, R: Ring> Pump<'a, R> {
         self.runs.get().0.binary_search_by(|run| run.id.get().0.as_str().cmp(stem))
     }
 
-    fn broadcast_runs(&mut self) {
-        with alloc = self.alloc {
-            let text = self.runs_json();
-            self.actions.get_mut().0.push(Action::BroadcastText { text });
-        }
-    }
-
     /// One drain: each run's events to every viewer as one binary frame, a dead run's
     /// `run_ended` once its ring is empty, the runs list every [`Config::runs_every`] ticks.
     fn tick(&mut self) {
@@ -678,7 +699,7 @@ impl<'a, R: Ring> Pump<'a, R> {
                 }
             }
             if changed || self.ticks % self.config.runs_every.max(1) == 0 {
-                self.broadcast_runs();
+                self.runs_changed = true;
             }
             let next = if full { self.now } else { self.now.saturating_add(self.config.tick) };
             self.next_tick = Some(next);

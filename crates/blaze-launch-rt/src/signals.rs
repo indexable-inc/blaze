@@ -105,8 +105,9 @@ const OWNED: [c_int; 2] = [os::SIGSEGV, os::SIGBUS];
 /// Attempts a row read or write makes before the process stops (rule 18).
 pub const TRIES: u32 = 1 << 20;
 
-/// The words of one `sigset_t`.
-const MASK_WORDS: usize = core::mem::size_of::<ProgramMask>().div_ceil(8);
+/// Only the kernel mask is initialized by Linux sigset operations. The rest of
+/// glibc's 128-byte storage must never become atomic words.
+const MASK_WORDS: usize = core::mem::size_of::<os::sigset_t>().div_ceil(8);
 
 /// Most launcher threads [`launcher_thread`] marks.
 const LAUNCHER_THREADS: usize = 8;
@@ -205,7 +206,8 @@ pub fn launcher_thread() -> Result<(), SysError> {
 ///
 /// # Safety
 ///
-/// As libc's `sigaction`: `act` and `old` are each null or point to a live `sigaction`.
+/// As libc's `sigaction`: a non-null `act` supplies the handler, flags and native
+/// mask. A non-null `old` must be writable but need not be initialized.
 pub unsafe extern "C" fn sigaction(sig: c_int, act: *const ProgramAction, old: *mut ProgramAction) -> c_int {
     let Some(slot) = slot(sig) else {
         #[cfg(target_os = "macos")]
@@ -215,29 +217,32 @@ pub unsafe extern "C" fn sigaction(sig: c_int, act: *const ProgramAction, old: *
         // SAFETY: the caller's pointers satisfy glibc `sigaction`'s contract.
         return unsafe { crate::libc_interpose::sigaction(sig, act, old) };
     };
-    // SAFETY: `act` is null or a live C action. `ProgramAction` has its layout on this target.
-    let current = match unsafe { act.as_ref() } {
-        None => match PROGRAM[slot].read(TRIES) {
+    let current = if act.is_null() {
+        match PROGRAM[slot].read(TRIES) {
             Ok(current) => current,
             Err(Busy) => stuck(sig),
-        },
-        Some(act) => {
-            let value = value_of(act);
-            if let Some(flag) = refused_flag(act.sa_flags) {
-                refuse(sig, flag);
-                set_errno(i32::from(Errno::Inval.raw()));
-                return -1;
-            }
-            // SAFETY: called on this thread with no row write of its own in progress.
-            match unsafe { record(slot, &value) } {
-                Ok(before) => before,
-                Err(Busy) => stuck(sig),
-            }
+        }
+    } else {
+        // SAFETY: the C caller initialized the action's public fields. Do not
+        // borrow the whole struct, which can include an unset sa_restorer.
+        let value = unsafe { value_of(act) };
+        if let Some(flag) = refused_flag(c_int::from_ne_bytes(value.flags.to_ne_bytes())) {
+            refuse(sig, flag);
+            set_errno(i32::from(Errno::Inval.raw()));
+            return -1;
+        }
+        if value.handler == os::SIG_ERR {
+            set_errno(i32::from(Errno::Inval.raw()));
+            return -1;
+        }
+        match record(slot, &value) {
+            Ok(before) => before,
+            Err(Busy) => stuck(sig),
         }
     };
-    // SAFETY: `old` is null or writable as a C action, with the layout of `ProgramAction`.
-    if let Some(old) = unsafe { old.as_mut() } {
-        *old = action_of(&current);
+    if !old.is_null() {
+        // SAFETY: the caller provides writable, possibly uninitialized storage.
+        unsafe { old.write(action_of(&current)) };
     }
     0
 }
@@ -263,8 +268,7 @@ pub unsafe extern "C" fn signal(sig: c_int, handler: sighandler_t) -> sighandler
         return os::SIG_ERR;
     }
     let value = Value { handler, flags: flags_word(os::SA_RESTART), mask: [0; MASK_WORDS] };
-    // SAFETY: called on this thread with no row write of its own in progress.
-    match unsafe { record(slot, &value) } {
+    match record(slot, &value) {
         Ok(before) => before.handler,
         Err(Busy) => stuck(sig),
     }
@@ -334,14 +338,46 @@ fn dispatch(sig: c_int, info: *mut os::siginfo_t, ctx: *mut c_void) {
 /// Async-signal-safe bounded stack view for [`crate::poll::apply`] during an OSR poll fault.
 #[cfg(target_arch = "aarch64")]
 struct SignalStack {
-    lo: u64,
-    hi: u64,
+    new_sp: u64,
+    sp: u64,
+    fp: u64,
+}
+
+#[cfg(target_arch = "aarch64")]
+impl SignalStack {
+    fn usable(&self) -> bool {
+        if self.sp == 0 || self.sp % 16 != 0 || self.fp < self.sp || self.fp % 16 != 0 {
+            return false;
+        }
+        if self.new_sp == self.sp {
+            return true;
+        }
+        // Without an alternate stack the signal frame itself lives immediately
+        // below sp. Never use any of it for the variant's outgoing arguments.
+        match os::alt_stack() {
+            Ok(alt) => self.can_spill(ptr::from_ref(self).addr() as u64, &alt),
+            Err(_) => false,
+        }
+    }
+
+    fn can_spill(&self, handler: u64, alt: &os::stack_t) -> bool {
+        let lo = alt.ss_sp.addr() as u64;
+        let Some(hi) = lo.checked_add(alt.ss_size as u64) else { return false };
+        // The interrupted stack is live at sp. Stay in its same 4 KiB
+        // subpage (minimum AArch64 page size) to exclude a guard below it.
+        alt.ss_flags & os::SS_DISABLE == 0
+            && (lo..hi).contains(&handler)
+            && (self.sp <= lo || hi <= self.new_sp)
+            && self.new_sp % 16 == 0
+            && self.new_sp < self.sp
+            && self.new_sp / 4096 == self.sp / 4096
+    }
 }
 
 #[cfg(target_arch = "aarch64")]
 impl crate::poll::StackMemory for SignalStack {
     fn read(&self, at: u64) -> Option<u64> {
-        if at % 8 != 0 || at < self.lo || at.saturating_add(8) > self.hi {
+        if at % 8 != 0 || at < self.sp || at.checked_add(8)? > self.fp {
             return None;
         }
         // SAFETY: `at` is 8-byte aligned and within the faulting thread's live stack frame window.
@@ -349,10 +385,11 @@ impl crate::poll::StackMemory for SignalStack {
     }
 
     fn write(&mut self, at: u64, word: u64) -> Option<()> {
-        if at % 8 != 0 || at < self.lo || at.saturating_add(8) > self.hi {
+        if at % 8 != 0 || at < self.new_sp || at.checked_add(8)? > self.sp {
             return None;
         }
-        // SAFETY: `at` is 8-byte aligned and within the faulting thread's live stack frame window.
+        // SAFETY: usable() established the outgoing area is writable and
+        // separate from the handler. This word is wholly within that area.
         unsafe { core::ptr::write(at as *mut u64, word) };
         Some(())
     }
@@ -442,11 +479,8 @@ pub(crate) fn handle_osr_poll_fault(ctx: *mut c_void) {
         if let Ok(resume) =
             crate::poll::plan_poll_fault(regs.pc, &mut regs, crate::poll::global_osr_registry(), available)
         {
-            let mut stack = SignalStack {
-                lo: resume.sp.min(orig_sp),
-                hi: orig_fp.max(orig_sp).saturating_add(64 << 10),
-            };
-            if crate::poll::apply(&resume, &mut regs, &mut stack).is_ok() {
+            let mut stack = SignalStack { new_sp: resume.sp, sp: orig_sp, fp: orig_fp };
+            if stack.usable() && crate::poll::apply(&resume, &mut regs, &mut stack).is_ok() {
                 #[cfg(target_os = "macos")]
                 {
                     // SAFETY: `ctx` and `uc_mcontext` were validated non-null above.
@@ -506,21 +540,20 @@ unsafe fn run(sig: c_int, info: *mut os::siginfo_t, ctx: *mut c_void, action: &V
             let mask = blaze_sys::linux::SigSet(action.mask[0]);
             #[cfg(target_os = "macos")]
             let mask = set_of(&action.mask);
-            // The old out-parameter started empty if blocking the mask failed.
-            let before = os::set_mask(os::SIG_BLOCK, &mask).unwrap_or(os::SIGSET_EMPTY);
-            if action.flags & flags_word(os::SA_SIGINFO) != 0 {
-                // SAFETY: the action was recorded with SA_SIGINFO, so its word is a
-                // three-argument handler (the caller's contract).
-                let handler = unsafe {
-                    core::mem::transmute::<usize, extern "C" fn(c_int, *mut os::siginfo_t, *mut c_void)>(handler)
-                };
-                handler(sig, info, ctx);
-            } else {
-                // SAFETY: recorded without SA_SIGINFO: a one-argument handler.
-                let handler = unsafe { core::mem::transmute::<usize, extern "C" fn(c_int)>(handler) };
-                handler(sig);
-            }
-            let _ = os::set_mask(os::SIG_SETMASK, &before);
+            with_blocked(sig, &mask, || {
+                if action.flags & flags_word(os::SA_SIGINFO) != 0 {
+                    // SAFETY: the action was recorded with SA_SIGINFO, so its word is a
+                    // three-argument handler (the caller's contract).
+                    let handler = unsafe {
+                        core::mem::transmute::<usize, extern "C" fn(c_int, *mut os::siginfo_t, *mut c_void)>(handler)
+                    };
+                    handler(sig, info, ctx);
+                } else {
+                    // SAFETY: recorded without SA_SIGINFO: a one-argument handler.
+                    let handler = unsafe { core::mem::transmute::<usize, extern "C" fn(c_int)>(handler) };
+                    handler(sig);
+                }
+            });
         }
     }
 }
@@ -529,10 +562,29 @@ unsafe fn run(sig: c_int, info: *mut os::siginfo_t, ctx: *mut c_void, action: &V
 /// handler returns; a signal a process sent is raised again (it stays pending while the
 /// handler runs, then the default ends the process).
 fn default(sig: c_int, from_fault: bool) {
-    // SAFETY: async-signal-safe; installs the default for `sig`.
-    let _ = unsafe { os::set_action(sig, &os::sigaction::DEFAULT) };
+    required(sig, b"restoring default action", os::reset_default(sig));
     if !from_fault {
-        let _ = os::raise_signal(sig);
+        required(sig, b"raising default signal", os::raise_signal(sig));
+    }
+}
+
+/// A failed reset would retry a synchronous fault forever. A failed mask
+/// change leaves no safe mask under which to run a guest handler or writer.
+fn required<T>(sig: c_int, operation: &[u8], result: Result<T, Errno>) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => {
+            let mut line = Line::new();
+            line.put(b"stopped: ");
+            line.put(name(sig));
+            line.put(b" failed while ");
+            line.put(operation);
+            line.put(b" errno=");
+            line.hex(error.raw() as usize);
+            line.put(b"\n");
+            line.write();
+            os::exit_now(70)
+        }
     }
 }
 
@@ -562,7 +614,7 @@ fn is_launcher_thread() -> bool {
 /// or `sigqueue`. Linux: a sent signal's code is at most 0 (`SI_FROMUSER`, include/uapi
 /// asm-generic/siginfo.h). macOS: a sent signal's code is `SI_USER` (0x10001) to `SI_MESGQ`
 /// (0x10005) (sys/signal.h); a fault's (`SEGV_*`, `BUS_*`) is below.
-fn is_fault(code: c_int) -> bool {
+pub(crate) fn is_fault(code: c_int) -> bool {
     #[cfg(target_os = "linux")]
     {
         code > 0
@@ -573,28 +625,17 @@ fn is_fault(code: c_int) -> bool {
     }
 }
 
-/// Writes `value` to `slot`'s program row with both owned signals blocked on this thread, so
-/// a fault handler here never reads the row half-written; answers the value it replaced.
-///
-/// # Safety
-///
-/// Not called from inside a write of this thread's own (no re-entry from a handler of another
-/// signal while a write is open; such a re-entry spins [`TRIES`] times and stops).
-unsafe fn record(slot: usize, value: &Value<MASK_WORDS>) -> Result<Value<MASK_WORDS>, Busy> {
-    let both = owned_set();
-    let before = os::set_mask(os::SIG_BLOCK, &both).unwrap_or(os::SIGSET_EMPTY);
-    let wrote = PROGRAM[slot].replace(value, TRIES, Plant::None);
-    let _ = os::set_mask(os::SIG_SETMASK, &before);
-    wrote
+/// Any guest signal handler can call sigaction and spin on this thread's
+/// own odd sequence. Block all catchable signals until publication.
+fn record(slot: usize, value: &Value<MASK_WORDS>) -> Result<Value<MASK_WORDS>, Busy> {
+    with_blocked(OWNED[slot], &os::full_set(), || PROGRAM[slot].replace(value, TRIES, Plant::None))
 }
 
-/// The set {SIGSEGV, SIGBUS}.
-fn owned_set() -> os::sigset_t {
-    let mut set = os::SIGSET_EMPTY;
-    for &sig in OWNED.iter() {
-        let _ = os::add_to_set(&mut set, sig);
-    }
-    set
+fn with_blocked<T>(sig: c_int, mask: &os::sigset_t, body: impl FnOnce() -> T) -> T {
+    let before = required(sig, b"blocking signals", os::set_mask(os::SIG_BLOCK, mask));
+    let result = body();
+    required(sig, b"restoring signal mask", os::set_mask(os::SIG_SETMASK, &before));
+    result
 }
 
 /// The flags this module does not carry out, refused by name: SA_RESETHAND (the row would have
@@ -615,18 +656,20 @@ fn flags_word(flags: c_int) -> u32 {
     u32::from_ne_bytes(flags.to_ne_bytes())
 }
 
-fn value_of(act: &ProgramAction) -> Value<MASK_WORDS> {
+/// # Safety
+/// `act` points at a C action with handler, flags and native mask initialized.
+unsafe fn value_of(act: *const ProgramAction) -> Value<MASK_WORDS> {
     let mut mask = [0u64; MASK_WORDS];
-    // SAFETY: copies the `size_of::<sigset_t>()` bytes of a live set into `MASK_WORDS * 8`
-    // bytes, at least as many; the regions are distinct locals.
+    // SAFETY: only read the fields the caller initialized, including exactly
+    // the native mask bytes at the start of the C signal set.
     unsafe {
         ptr::copy_nonoverlapping(
-            ptr::from_ref(&act.sa_mask).cast::<u8>(),
+            (&raw const (*act).sa_mask).cast::<u8>(),
             mask.as_mut_ptr().cast::<u8>(),
-            core::mem::size_of::<ProgramMask>(),
-        )
-    };
-    Value { handler: act.sa_sigaction, flags: flags_word(act.sa_flags), mask }
+            core::mem::size_of::<os::sigset_t>(),
+        );
+        Value { handler: (*act).sa_sigaction, flags: flags_word((*act).sa_flags), mask }
+    }
 }
 
 fn set_of(mask: &[u64; MASK_WORDS]) -> ProgramMask {
@@ -637,7 +680,7 @@ fn set_of(mask: &[u64; MASK_WORDS]) -> ProgramMask {
         ptr::copy_nonoverlapping(
             mask.as_ptr().cast::<u8>(),
             ptr::from_mut(&mut set).cast::<u8>(),
-            core::mem::size_of::<ProgramMask>(),
+            core::mem::size_of::<os::sigset_t>(),
         )
     };
     set
@@ -666,24 +709,36 @@ fn alternate_stack() -> Result<(), SysError> {
     let base = unsafe {
         io::mmap(None, whole, io::Prot::READ | io::Prot::WRITE, io::MapFlags::PRIVATE | io::MapFlags::ANONYMOUS, None, 0)
     }.map_err(|error| failed("mmap (an alternate signal stack)", error))?;
-    // SAFETY: the mapping's first page, made inaccessible: the guard below the stack.
-    unsafe { io::mprotect(base, page, io::Prot::NONE) }
-        .map_err(|error| failed("mprotect (the alternate stack's guard page)", error))?;
     let mut stack = os::stack_t::DISABLED;
     stack.ss_sp = base.as_ptr().wrapping_add(page).cast::<c_void>();
     stack.ss_size = size;
     stack.ss_flags = 0;
-    // SAFETY: `size` bytes above the guard page, mapped read+write and never unmapped (the
-    // thread keeps the stack for its life; the launcher's threads live as long as the process).
-    unsafe { os::set_alt_stack(&stack) }
-        .map_err(|error| failed("sigaltstack (installing the thread's alternate stack)", error))
+    // SAFETY: the mapping's first page is the guard below the stack.
+    let installed = unsafe { io::mprotect(base, page, io::Prot::NONE) }
+        .map_err(|error| failed("mprotect (the alternate stack's guard page)", error))
+        .and_then(|()| {
+            // SAFETY: the thread keeps the writable pages above the guard for its lifetime.
+            unsafe { os::set_alt_stack(&stack) }
+                .map_err(|error| failed("sigaltstack (installing the thread's alternate stack)", error))
+        });
+    finish_alt_stack(installed, || {
+        // SAFETY: only reached if the kernel never took ownership of this mapping.
+        unsafe { io::munmap(base, whole) }
+    })
+}
+
+fn finish_alt_stack(installed: Result<(), SysError>, unmap: impl FnOnce() -> Result<(), Errno>) -> Result<(), SysError> {
+    if installed.is_err() {
+        unmap().map_err(|error| failed("munmap (uninstalled alternate stack)", error))?;
+    }
+    installed
 }
 
 fn failed(call: &'static str, error: Errno) -> SysError {
     SysError { call, errno: i32::from(error.raw()), at: 0, len: 0 }
 }
 
-fn errno() -> c_int {
+pub(crate) fn errno() -> c_int {
     // SAFETY: the calling thread's errno word.
     #[cfg(target_os = "macos")]
     let at = unsafe { (io::real().errno)() };
@@ -694,7 +749,7 @@ fn errno() -> c_int {
     unsafe { *at }
 }
 
-fn set_errno(value: c_int) {
+pub(crate) fn set_errno(value: c_int) {
     // SAFETY: the calling thread's errno word.
     #[cfg(target_os = "macos")]
     let at = unsafe { (io::real().errno)() };

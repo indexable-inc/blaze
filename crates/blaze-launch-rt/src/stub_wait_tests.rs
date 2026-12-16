@@ -38,6 +38,48 @@ fn rows(most: u32) -> Waiters {
     Waiters::reserve(NonZeroU32::new(most).expect("a nonzero row count")).expect("the waiters' mapping")
 }
 
+#[test]
+fn claim_rotates_past_a_released_prefix_then_wraps_to_the_only_free_row() {
+    direct();
+    let waiters = rows(3);
+    let first = waiters.claim(1, 1).expect("first");
+    assert_eq!(waiters.popped().expect("published").row, first);
+    waiters.answer(first, Answer::Bound);
+    let clock = Monotonic::new();
+    assert_eq!(waiters.wait(first, Deadline::after(clock.now(), LONG), &clock), Ok(Answer::Bound));
+    waiters.release(first);
+    assert_eq!(waiters.claim(2, 2).expect("second"), 1);
+    assert_eq!(waiters.claim(3, 3).expect("third"), 2);
+    assert_eq!(waiters.claim(4, 4).expect("reused"), first);
+    assert!(waiters.claim(5, 5).is_err());
+}
+
+#[test]
+fn stale_full_observation_is_rechecked_after_pop() {
+    let waiters = rows(2);
+    waiters.claim(1, 1).expect("first");
+    waiters.claim(2, 2).expect("second");
+    let cell = waiters.ring.cell(2);
+    let observed = cell.seq.load(Ordering::Acquire);
+    assert_eq!(observed, 1);
+    assert_eq!(waiters.popped().expect("first published").slot, 1);
+    assert_eq!(cell.confirm_sequence(2, observed), 2);
+}
+
+#[test]
+fn refused_push_does_not_strand_a_waiting_row() {
+    let waiters = rows(2);
+    // Model a tail one lap ahead of the cell, then complete that lap.
+    waiters.ring.tail.store(2, Ordering::Relaxed);
+    waiters.ring.head.store(2, Ordering::Relaxed);
+    assert!(waiters.claim(1, 1).is_err());
+    for (i, cell) in waiters.ring.cells.iter().enumerate() {
+        cell.seq.store(2 + i as u64, Ordering::Release);
+    }
+    assert_eq!(waiters.claim(2, 2).expect("untouched"), 1);
+    assert_eq!(waiters.claim(3, 3).expect("rolled back"), 0);
+}
+
 /// Pops `count` rows within `LONG`, yielding while the ring is empty.
 fn pop_all<const N: usize>(waiters: &Waiters) -> [Waiting; N] {
     let clock = Monotonic::new();

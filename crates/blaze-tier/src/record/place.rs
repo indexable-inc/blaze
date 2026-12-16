@@ -9,20 +9,21 @@
 //! the same register, target and addend after it): the callee's slot word when the `ldr` loads
 //! `x16` or `x17` and the next instruction is `blr` of that register (a call: the value dies at
 //! the `blr`, since x16 and x17 are not kept across a call), else the word holding the target's
-//! entry thunk (a load). An `adrp` takes the word its first such `ldr` takes; an `ldr` whose
+//! entry thunk (a load). A GOT `adrp` must have a matching load before the next page
+//! definition of that register. It takes the word its first such `ldr` takes; an `ldr` whose
 //! `adrp` also serves an `ldr` of the other answer is refused by name. Treating a load as a call
 //! could leave a stale pointer; the rule only calls what the next instruction calls at once.
 //!
 //! Pure: it writes the bytes the caller hands it and nothing else; the caller does the cache
 //! maintenance and the word's release store, as for `bzcode01`.
 
-use blaze_code::a64::{ADD64, ADRP, B_OR_BL, BLR, LDR64, LDST_UIMM, adrp, expect, ldr_lo12, read32, write32};
+use blaze_code::a64::{ADD64, ADRP, B_OR_BL, BL, BLR, LDR64, LDST_UIMM, Reg, adrp, expect, ldr_lo12, read32, write32};
 use blaze_code::image::ImageError;
 use blaze_code::place::{At, PlaceError, Words};
 use blaze_code::record::{OWN_CODE, OWN_RELRO, PositionPart, Space, Symbol};
 
 use super::form::RecordView;
-use super::{Reloc, RelocKind};
+use super::RelocKind;
 
 
 /// [`place_resolved`] of a record with no source-position slot: one with any is refused naming
@@ -75,6 +76,17 @@ pub fn place_resolved(
     if at.relro % align != 0 {
         return Err(PlaceError::Misaligned { symbol, what: "the relro part", at: at.relro, align });
     }
+    // Prove the run ranges before computing instruction PCs. Relro offsets
+    // have no instruction PC, and can be much larger than the code.
+    let end = |base: u64, len: usize, what: &'static str| {
+        base.checked_add(u64::try_from(len).expect("record length fits u64"))
+            .ok_or(ImageError::OutOfReach { symbol, at: base, what })
+    };
+    let code_end = end(at.code, code.len(), "code extent")?;
+    let relro_end = end(at.relro, relro.len(), "relro extent")?;
+    if at.code.max(at.relro) < code_end.min(relro_end) {
+        return Err(PlaceError::Site(ImageError::OutOfReach { symbol, at: at.relro, what: "disjoint code and relro" }));
+    }
     code.copy_from_slice(view.code());
     relro.copy_from_slice(view.relro());
     // The slots first: the seal proved none shares a byte with a relocation or relro word.
@@ -90,25 +102,38 @@ pub fn place_resolved(
         };
         write32(part, u64::from(row.at), resolved);
     }
+    // Defer each GOT page until its first load chooses the word. A register
+    // has only one current page, so repeated loads cost constant time each.
+    let mut pages = [Got::Empty; 31];
     for i in 0..view.relocs() {
         let r = view.reloc(i);
         let off = u64::from(r.at);
-        let pc = at.code + off;
+        let resolve = |words: &mut dyn Words| address(view, words, at, r.target, r.addend, off, symbol);
         match r.kind {
             RelocKind::Page21 => {
                 let inst = expect(code, off, ADRP, symbol, "adrp")?;
-                let to = address(view, words, at, r)?;
-                write32(code, off, adrp(inst, pc, to, symbol)?);
+                Got::clobber(&mut pages, inst & 31, symbol)?;
+                let to = resolve(words)?;
+                write32(code, off, adrp(inst, at.code + off, to, symbol)?);
             }
             RelocKind::PageOff12 { scale } => {
                 let inst = read32(code, off);
-                let to = address(view, words, at, r)?;
-                write32(code, off, page_offset(inst, scale, to, off, symbol)?);
+                let to = resolve(words)?;
+                let patched = page_offset(inst, scale, to, off, symbol)?;
+                // ADD and integer loads (including sign-extending loads) write
+                // Rd/Rt. Stores and SIMD accesses leave the GPR untouched.
+                if inst & ADD64.0 == ADD64.1 || (inst & (1 << 26) == 0 && (inst >> 22) & 3 != 0) {
+                    Got::clobber(&mut pages, inst & 31, symbol)?;
+                }
+                write32(code, off, patched);
             }
             RelocKind::Branch26 => {
                 let inst = expect(code, off, B_OR_BL, symbol, "b or bl")?;
-                let to = address(view, words, at, r)?;
-                let delta = i128::from(to) - i128::from(pc);
+                if inst & BL.0 == BL.1 {
+                    Got::clobber(&mut pages, Reg::LR.number(), symbol)?;
+                }
+                let to = resolve(words)?;
+                let delta = i128::from(to) - i128::from(at.code + off);
                 if delta % 4 != 0 || !(-(1i128 << 27)..(1i128 << 27)).contains(&delta) {
                     return Err(PlaceError::Site(ImageError::OutOfReach { symbol, at: off, what: "b/bl (128 MiB)" }));
                 }
@@ -117,16 +142,42 @@ pub fn place_resolved(
             }
             RelocKind::GotPage21 => {
                 let inst = expect(code, off, ADRP, symbol, "adrp")?;
-                let word = import_word(view, words, i, symbol)?;
-                write32(code, off, adrp(inst, pc, word, symbol)?);
+                let rd = usize::try_from(inst & 31).expect("five-bit register");
+                let page = pages.get_mut(rd).ok_or_else(|| unpaired(symbol, off))?;
+                page.finish(symbol)?;
+                *page = Got::Pending { target: r.target, at: off };
             }
             RelocKind::GotPageOff12 => {
                 let inst = expect(code, off, LDR64, symbol, "ldr")?;
-                let word = import_word(view, words, i, symbol)?;
+                let rn = usize::try_from((inst >> 5) & 31).expect("five-bit register");
+                let page = pages.get_mut(rn).ok_or_else(|| unpaired(symbol, off))?;
+                let call = calls(view.code(), r.at);
+                // A source-position patch must not create or erase the BLR
+                // that selects a call slot instead of the stable thunk.
+                if calls(code, r.at) != call {
+                    return Err(unpaired(symbol, off));
+                }
+                let word = match *page {
+                    Got::Pending { target, at: start } if target == r.target => {
+                        let word = import_word(view, words, target, call, symbol, off)?;
+                        let patched = adrp(read32(code, start), at.code + start, word, symbol)?;
+                        write32(code, start, patched);
+                        *page = Got::Resolved { target, call, word };
+                        word
+                    }
+                    Got::Resolved { target, call: first, word } if target == r.target && first == call => word,
+                    Got::Empty | Got::Pending { .. } | Got::Resolved { .. } => return Err(unpaired(symbol, off)),
+                };
+                // Read the base first. A load back into its own base consumes
+                // the page, and a different destination can kill another page.
+                Got::clobber(&mut pages, inst & 31, symbol)?;
+                if call {
+                    Got::clobber(&mut pages, Reg::LR.number(), symbol)?;
+                }
                 write32(code, off, ldr_lo12(inst, word));
             }
             RelocKind::Abs64 => {
-                let value = address(view, words, at, r)?;
+                let value = resolve(words)?;
                 let start = usize::try_from(r.at).expect("validated record index fits in usize");
                 relro[start..start + 8].copy_from_slice(&value.to_le_bytes());
             }
@@ -134,19 +185,23 @@ pub fn place_resolved(
                 let base = match r.target {
                     OWN_CODE => at.code,
                     OWN_RELRO => at.relro,
-                    index => words.value(view.target(usize::try_from(index).unwrap_or(usize::MAX)))?,
+                    index => words.value(view.target(usize::try_from(index).expect("validated target index")))?,
                 };
-                let disp = x64_disp32(pc, base, r.addend, off, symbol, "x86-64 pc32 (±2 GiB)")?;
+                let disp = x64_disp32(at.code + off, base, r.addend, off, symbol, "x86-64 pc32 (±2 GiB)")?;
                 write32(code, off, disp);
             }
             RelocKind::GotPc32 => {
-                let at_idx = usize::try_from(r.at).unwrap_or(usize::MAX);
-                let is_call = if at_idx >= 2 && matches!(code.get(at_idx - 2..at_idx), Some([0xFF, 0x15] | [0xFF, 0x25])) {
+                let at_idx = usize::try_from(r.at).expect("validated instruction offset");
+                let raw = view.code();
+                let is_call = if at_idx >= 2 && matches!(raw.get(at_idx - 2..at_idx), Some([0xFF, 0x15] | [0xFF, 0x25]))
+                    && code[at_idx - 2..at_idx] == raw[at_idx - 2..at_idx]
+                {
                     true
                 } else if at_idx >= 3
-                    && code.get(at_idx - 3).is_some_and(|&rex| (rex & 0xFB) == 0x48)
-                    && code.get(at_idx - 2) == Some(&0x8B)
-                    && code.get(at_idx - 1).is_some_and(|&modrm| (modrm & 0xC7) == 0x05)
+                    && (raw[at_idx - 3] & 0xFB) == 0x48
+                    && raw[at_idx - 2] == 0x8B
+                    && (raw[at_idx - 1] & 0xC7) == 0x05
+                    && code[at_idx - 3..at_idx] == raw[at_idx - 3..at_idx]
                 {
                     false
                 } else {
@@ -156,37 +211,18 @@ pub fn place_resolved(
                         want: "x86-64 GOT call/jmp (FF 15 / FF 25) or mov r64, [rip+disp32] (48/4C 8B)",
                     }));
                 };
-                let target = view.target(usize::try_from(r.target).unwrap_or(usize::MAX));
-                if target.space == Space::Tls && is_call {
-                    return Err(PlaceError::Site(ImageError::NotInstruction {
-                        symbol,
-                        at: off,
-                        want: "mov r64, [rip+disp32] (a thread-local cannot be called)",
-                    }));
-                }
-                let word = words.word(target, is_call)?;
-                if word % 8 != 0 {
-                    return Err(PlaceError::Misaligned { symbol, what: "a target's word", at: word, align: 8 });
-                }
-                let disp = x64_disp32(pc, word, r.addend, off, symbol, "x86-64 gotpc32 (±2 GiB)")?;
+                let word = import_word(view, words, r.target, is_call, symbol, off)?;
+                let disp = x64_disp32(at.code + off, word, r.addend, off, symbol, "x86-64 gotpc32 (±2 GiB)")?;
                 write32(code, off, disp);
             }
         }
     }
+    for page in &pages {
+        page.finish(symbol)?;
+    }
     for w in 0..view.words() {
         let word = view.word(w);
-        let value = match word.target {
-            OWN_CODE => at.code,
-            OWN_RELRO => at.relro,
-            index => {
-                let target = view.target(usize::try_from(index).expect("validated record index fits in usize"));
-                if target.space.is_outside() && word.addend != 0 {
-                    return Err(PlaceError::Site(ImageError::OutsideAddend { symbol: target.symbol }));
-                }
-                words.value(target)?
-            }
-        };
-        let filled = value.wrapping_add_signed(word.addend);
+        let filled = address(view, words, at, word.target, word.addend, u64::from(word.at), symbol)?;
         let start = usize::try_from(word.at).expect("validated record index fits in usize");
         relro[start..start + 8].copy_from_slice(&filled.to_le_bytes());
     }
@@ -203,7 +239,13 @@ fn x64_disp32(
     symbol: Symbol,
     what: &'static str,
 ) -> Result<u32, PlaceError> {
-    let delta = i128::from(to) + i128::from(addend) - i128::from(pc);
+    let adjusted = i128::from(to) + i128::from(addend);
+    // RIP points past the field. Check the effective address, including the
+    // +4 bias, so a valid -4 addend on a low address remains representable.
+    if u64::try_from(adjusted + 4).is_err() {
+        return Err(PlaceError::Site(ImageError::OutOfReach { symbol, at: off, what }));
+    }
+    let delta = adjusted - i128::from(pc);
     i32::try_from(delta)
         .map(i32::cast_unsigned)
         .map_err(|_| PlaceError::Site(ImageError::OutOfReach { symbol, at: off, what }))
@@ -213,13 +255,31 @@ fn x64_disp32(
 /// byte, or the target's value (a function's entry thunk, a static's or vtable's address, a C
 /// name's address; for `Abs64` on a thread-local, its offset). The seal refused a thread-local
 /// under any other kind and an outside name with an addend.
-fn address(view: &RecordView<'_>, words: &mut dyn Words, at: At, r: Reloc) -> Result<u64, PlaceError> {
-    let base = match r.target {
+fn address(
+    view: &RecordView<'_>,
+    words: &mut dyn Words,
+    at: At,
+    target: u32,
+    addend: i64,
+    off: u64,
+    symbol: Symbol,
+) -> Result<u64, PlaceError> {
+    let base = match target {
         OWN_CODE => at.code,
         OWN_RELRO => at.relro,
-        index => words.value(view.target(usize::try_from(index).expect("validated record index fits in usize")))?,
+        index => {
+            let t = view.target(usize::try_from(index).expect("validated target index"));
+            let value = words.value(t)?;
+            // TLS holds a signed offset in a word, not a virtual address.
+            if t.space == Space::Tls {
+                return value.cast_signed().checked_add(addend).map(i64::cast_unsigned)
+                    .ok_or(PlaceError::Site(ImageError::OutOfReach { symbol, at: off, what: "TLS offset plus addend" }));
+            }
+            value
+        }
     };
-    Ok(base.wrapping_add_signed(r.addend))
+    base.checked_add_signed(addend)
+        .ok_or(PlaceError::Site(ImageError::OutOfReach { symbol, at: off, what: "address plus addend" }))
 }
 
 /// The page offset of `to` in an `add` (scale 0) or a load or store of `1 << scale` bytes.
@@ -229,7 +289,7 @@ pub fn page_offset(inst: u32, scale: u8, to: u64, off: u64, symbol: Symbol) -> R
     let is_ldst = inst & LDST_UIMM.0 == LDST_UIMM.1;
     let fits = match (is_add, is_ldst) {
         (true, _) => scale == 0,
-        (false, true) => access_log2(inst) == u32::from(scale),
+        (false, true) => access_log2(inst) == Some(u32::from(scale)),
         (false, false) => false,
     };
     if !fits {
@@ -250,85 +310,83 @@ pub fn page_offset(inst: u32, scale: u8, to: u64, off: u64, symbol: Symbol) -> R
 
 /// The log2 of the bytes a load or store (unsigned offset) moves: `size`, or 4 for a 128-bit
 /// vector register (`V` set, `size` 0, `opc` bit 1 set).
-fn access_log2(inst: u32) -> u32 {
+fn access_log2(inst: u32) -> Option<u32> {
     let size = inst >> 30;
     let vector = (inst >> 26) & 1 == 1;
-    let opc_high = (inst >> 23) & 1 == 1;
-    match vector && size == 0 && opc_high {
-        true => 4,
-        false => size,
+    let opc = (inst >> 22) & 3;
+    // High opc encodes Q, sign-extending loads, prefetch or reserved
+    // instructions. Only the first two move a register's worth of data.
+    if opc < 2 {
+        Some(size)
+    } else if vector {
+        (size == 0).then_some(4)
+    } else {
+        (size < 2 || (size == 2 && opc == 2)).then_some(size)
     }
 }
 
 /// Whether the `ldr` at `ldr_at` loads x16 or x17 and the next instruction is `blr` of it.
 /// Public for blaze-export optimized.rs, which relaxes exactly these GOT pairs into `bl`.
 pub fn calls(code: &[u8], ldr_at: u32) -> bool {
-    let ldr = read32(code, u64::from(ldr_at));
-    let t = ldr & 0x1F;
-    if t != 16 && t != 17 {
+    if ldr_at % 4 != 0 {
         return false;
     }
-    let next = u64::from(ldr_at) + 4;
-    next + 4 <= u64::try_from(code.len()).expect("code length fits in u64") && read32(code, next) == BLR.1 | (t << 5)
+    let Ok(at) = usize::try_from(ldr_at) else { return false };
+    let Some(pair) = code.get(at..).and_then(|tail| tail.first_chunk::<8>()) else { return false };
+    let ldr = read32(pair, 0);
+    let t = ldr & 0x1F;
+    ldr & LDR64.0 == LDR64.1 && matches!(t, 16 | 17) && read32(pair, 4) == BLR.1 | (t << 5)
 }
 
-/// Whether the `adrp` at `page` and the `ldr` at `off` are one GOT pair: same target and addend,
-/// the `ldr`'s base the `adrp`'s register.
-fn pair(code: &[u8], page: Reloc, off: Reloc) -> bool {
-    let rd = read32(code, u64::from(page.at)) & 0x1F;
-    let rn = (read32(code, u64::from(off.at)) >> 5) & 0x1F;
-    page.target == off.target && page.addend == off.addend && rd == rn
+#[derive(Clone, Copy)]
+enum Got {
+    Empty,
+    Pending { target: u32, at: u64 },
+    Resolved { target: u32, call: bool, word: u64 },
 }
 
-/// The first `GotPageOff12` after the `GotPage21` relocation `i` that pairs with it.
-fn first_off(view: &RecordView<'_>, i: usize) -> Option<usize> {
-    let code = view.code();
-    let page = view.reloc(i);
-    (i + 1..view.relocs()).find(|&j| {
-        let off = view.reloc(j);
-        off.kind == RelocKind::GotPageOff12 && pair(code, page, off)
-    })
+impl Got {
+    fn clobber(pages: &mut [Got; 31], register: u32, symbol: Symbol) -> Result<(), PlaceError> {
+        let rd = usize::try_from(register).expect("five-bit register");
+        if let Some(page) = pages.get_mut(rd) {
+            page.finish(symbol)?;
+            *page = Got::Empty;
+        }
+        Ok(())
+    }
+
+    fn finish(self, symbol: Symbol) -> Result<(), PlaceError> {
+        match self {
+            Got::Pending { at, .. } => Err(unpaired(symbol, at)),
+            Got::Empty | Got::Resolved { .. } => Ok(()),
+        }
+    }
 }
 
-/// The last `GotPage21` before the `GotPageOff12` relocation `j` that pairs with it.
-fn last_page(view: &RecordView<'_>, j: usize) -> Option<usize> {
-    let code = view.code();
-    let off = view.reloc(j);
-    (0..j).rev().find(|&i| {
-        let page = view.reloc(i);
-        page.kind == RelocKind::GotPage21 && pair(code, page, off)
-    })
-}
-
-/// The import word GOT relocation `i` reaches (the module's documentation says which).
-fn import_word(view: &RecordView<'_>, words: &mut dyn Words, i: usize, symbol: Symbol) -> Result<u64, PlaceError> {
-    let code = view.code();
-    let r = view.reloc(i);
-    let unpaired = PlaceError::Site(ImageError::NotInstruction {
+fn unpaired(symbol: Symbol, at: u64) -> PlaceError {
+    PlaceError::Site(ImageError::NotInstruction {
         symbol,
-        at: u64::from(r.at),
-        want: "GOT pair (an adrp and the ldr of the same register, target and addend after it)",
-    });
-    let call = match r.kind {
-        RelocKind::GotPage21 => {
-            let j = first_off(view, i).ok_or(unpaired)?;
-            calls(code, view.reloc(j).at)
-        }
-        _ => {
-            let page = last_page(view, i).ok_or(unpaired)?;
-            let first = first_off(view, page).ok_or(unpaired)?;
-            let mine = calls(code, r.at);
-            if calls(code, view.reloc(first).at) != mine {
-                return Err(PlaceError::Site(ImageError::NotInstruction {
-                    symbol,
-                    at: u64::from(r.at),
-                    want: "GOT pair whose adrp serves only calls or only loads",
-                }));
-            }
-            mine
-        }
-    };
-    let target = view.target(usize::try_from(r.target).expect("validated record index fits in usize"));
+        at,
+        want: "GOT adrp and ldr sharing a register, target and call or load role",
+    })
+}
+
+fn import_word(
+    view: &RecordView<'_>,
+    words: &mut dyn Words,
+    index: u32,
+    call: bool,
+    symbol: Symbol,
+    off: u64,
+) -> Result<u64, PlaceError> {
+    let target = view.target(usize::try_from(index).expect("validated target index"));
+    if call && target.space == Space::Tls {
+        return Err(PlaceError::Site(ImageError::NotInstruction {
+            symbol,
+            at: off,
+            want: "a load (a thread-local cannot be called)",
+        }));
+    }
     let word = words.word(target, call)?;
     if word % 8 != 0 {
         return Err(PlaceError::Misaligned { symbol, what: "a target's word", at: word, align: 8 });
@@ -358,7 +416,8 @@ pub fn trap_at(view: &RecordView<'_>, offset: u64) -> Option<blaze_code::trap::T
             let is_call = match r.kind {
                 RelocKind::Pc32 => r_at >= 1 && code.get(r_at - 1) == Some(&0xE8),
                 RelocKind::GotPc32 => r_at >= 2 && code.get(r_at - 2..r_at) == Some(&[0xFF, 0x15]),
-                _ => false,
+                RelocKind::Page21 | RelocKind::PageOff12 { .. } | RelocKind::GotPage21
+                | RelocKind::GotPageOff12 | RelocKind::Branch26 | RelocKind::Abs64 => false,
             };
             if is_call && r.target != OWN_CODE && r.target != OWN_RELRO {
                 let target = view.target(usize::try_from(r.target).expect("validated record index fits in usize"));
@@ -383,8 +442,9 @@ pub fn trap_at(view: &RecordView<'_>, offset: u64) -> Option<blaze_code::trap::T
             }
             let ended_here = match r.kind {
                 RelocKind::GotPageOff12 => u64::from(r.at) + 8 == offset && calls(code, r.at),
-                RelocKind::Branch26 => u64::from(r.at) + 4 == offset,
-                _ => false,
+                RelocKind::Branch26 => u64::from(r.at) + 4 == offset && read32(code, u64::from(r.at)) & BL.0 == BL.1,
+                RelocKind::Page21 | RelocKind::PageOff12 { .. } | RelocKind::GotPage21
+                | RelocKind::Pc32 | RelocKind::GotPc32 | RelocKind::Abs64 => false,
             };
             if ended_here && r.target != OWN_CODE && r.target != OWN_RELRO {
                 let target = view.target(usize::try_from(r.target).expect("validated record index fits in usize"));

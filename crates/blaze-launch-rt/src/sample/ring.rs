@@ -154,8 +154,15 @@ impl<A: Allocator> Ring<A> {
 
     /// Takes every entry present now, oldest first, into `each`; returns how many.
     pub fn drain(&self, mut each: impl FnMut(SampleEntry)) -> u64 {
+        // Snapshot the producer boundary once. A producer may refill every
+        // slot as soon as pop releases it, even from within the callback.
+        let head = self.head.load(Ordering::Relaxed);
+        let available = self.tail.load(Ordering::Acquire).wrapping_sub(head).min(self.capacity());
         let mut count = 0u64;
-        while let Some(entry) = self.pop() {
+        // A callback can itself pop or drain. Include those advances when
+        // deciding whether we reached the snapshot, but not in our count.
+        while self.head.load(Ordering::Relaxed).wrapping_sub(head) < available {
+            let Some(entry) = self.pop() else { break };
             each(entry);
             count += 1;
         }

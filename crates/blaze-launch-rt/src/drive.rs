@@ -325,7 +325,13 @@ impl Driver {
             },
             KEPT,
         )?;
-        let whole = layout.area as u64 + layout.area_len;
+        let whole = (layout.area as u64).checked_add(layout.area_len).ok_or(
+            Error::Reach(OutOfReach {
+                what: "the launcher's area is longer than the remaining mapping",
+                from: layout.area_len,
+                to: REACH.saturating_sub(layout.area as u64),
+            }),
+        )?;
         if whole > REACH {
             return Err(Error::Reach(OutOfReach {
                 what: "the launcher's mapping is longer than a call reaches its slot's word",
@@ -333,6 +339,8 @@ impl Driver {
                 to: REACH,
             }));
         }
+        // Waiters unmap on drop. Code requires explicit release on every later error.
+        let waiters = Waiters::reserve(stub_wait::MOST_WAITERS)?;
         let mut code = Code::map(whole as usize)?;
         let base = code.base();
         let shared = Arc::new(Shared::new(
@@ -341,16 +349,20 @@ impl Driver {
             base + layout.stubs,
             base + layout.thunks,
             base + layout.area..base + whole as usize,
-            Waiters::reserve(stub_wait::MOST_WAITERS)?,
+            waiters,
             alloc,
         ));
         // The stubs hand this pointer to `table::resolve` for as long as the mapping is live:
         // one count of the `Arc` is held in `stub_context` and reclaimed only in `Driver::release`
         // after unmapping `code`.
-        let context_ptr = Arc::into_raw(Arc::clone(&shared));
-        let context = context_ptr as u64;
+        let context = Arc::as_ptr(&shared) as u64;
         let entry = arch::resolver as usize as u64;
-        code.write(layout.stubs, &arch::stub_head(context, entry))?;
+        if let Err(why) = code.write(layout.stubs, &arch::stub_head(context, entry)) {
+            // SAFETY: neither the mapping nor the shared table has escaped construction.
+            unsafe { code.release() };
+            return Err(Error::Sys(why));
+        }
+        let context_ptr = Arc::into_raw(Arc::clone(&shared));
         Ok(Driver {
             core,
             code,
@@ -707,10 +719,10 @@ impl Driver {
                     }
                     let address = self.address(slot, to) as u64;
                     self.code.store(slot.0 as usize * 8, address)?;
-                    if matches!(to, Target::Body(_))
-                        && let Some(entry) = self.initial_targets.get_mut(slot.0 as usize)
-                    {
-                        *entry = None;
+                    if matches!(to, Target::Body(_)) {
+                        if let Some(entry) = self.initial_targets.get_mut(slot.0 as usize) {
+                            *entry = None;
+                        }
                     }
                 }
                 Write::Commit { gate } => self.code.store(self.area + gate.at as usize, 1)?,

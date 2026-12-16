@@ -646,7 +646,7 @@ mod tests {
                         disposition: SlotDisposition::PromoteToSota,
                     }),
                 },
-                _ => recomp.push(PlannedSlot {
+                Some(_) | None => recomp.push(PlannedSlot {
                     symbol_digest: cur.symbol_digest,
                     code_key: cur.code_key,
                     tier: cur.desired_tier,
@@ -758,7 +758,11 @@ mod tests {
                         skip_sota_cas_rescan: true,
                         skip_image_rewrite: true,
                     } => return Ok(()),
-                    _ => return Err(Broken::Oracle(WarmReuseBroken::ExpectedDirectMmapOnMatchingToday)),
+                    WarmLaunchAction::DirectMmap { .. }
+                    | WarmLaunchAction::ColdBuild
+                    | WarmLaunchAction::PatchImage { .. } => {
+                        return Err(Broken::Oracle(WarmReuseBroken::ExpectedDirectMmapOnMatchingToday));
+                    }
                 }
             }
 

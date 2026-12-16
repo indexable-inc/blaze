@@ -186,7 +186,7 @@ fn offers_agree(tape: &Tape, plant: Plant) -> Result<(), Broke> {
     let same = match (&got, &want) {
         (Ok(got), Ok(want)) => got.as_slice() == want.as_slice(),
         (Err(got), Err(want)) => got == want,
-        _ => false,
+        (Ok(_), Err(_)) | (Err(_), Ok(_)) => false,
     };
     oracle(same, || format!("the offer gave {got:?} where the plain greedy gives {want:?}"))?;
     graph.reversed = true;
@@ -196,7 +196,7 @@ fn offers_agree(tape: &Tape, plant: Plant) -> Result<(), Broke> {
             got.as_slice() == flipped.as_slice() && offer_digest(got) == offer_digest(flipped)
         }
         (Err(got), Err(flipped)) => got == flipped,
-        _ => false,
+        (Ok(_), Err(_)) | (Err(_), Ok(_)) => false,
     };
     oracle(same_order, || "the graph's edges listed reversed gave another offer".to_string())
 }

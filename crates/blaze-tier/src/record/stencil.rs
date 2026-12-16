@@ -96,12 +96,12 @@ impl FunctionStencil {
         let relocs_len = usize_to_u64(self.relocs.len());
         h.update(&relocs_len.to_le_bytes());
         for slot in self.relocs.iter() {
-            hash_reloc_slot(&mut h, *slot);
+            hash_reloc_slot(&mut h, slot.offset, slot.kind, &slot.local_target_idx.to_le_bytes(), slot.addend);
         }
         let words_len = usize_to_u64(self.relro_words.len());
         h.update(&words_len.to_le_bytes());
         for slot in self.relro_words.iter() {
-            hash_word_slot(&mut h, slot.offset, slot.local_target_idx, slot.addend);
+            hash_word_slot(&mut h, slot.offset, &slot.local_target_idx.to_le_bytes(), slot.addend);
         }
         StencilDigest(h.finish().0)
     }
@@ -147,18 +147,18 @@ fn hash_stencil_header(h: &mut Hasher, is_x86_64: bool, code: &[u8], relro: &[u8
 }
 
 #[inline]
-fn hash_reloc_slot(h: &mut Hasher, slot: RelocSlot) {
-    let (kind_tag, scale) = kind_byte(slot.kind);
-    h.update(&slot.offset.to_le_bytes());
+fn hash_reloc_slot(h: &mut Hasher, offset: u32, kind: RelocKind, local: &[u8], addend: i64) {
+    let (kind_tag, scale) = kind_byte(kind);
+    h.update(&offset.to_le_bytes());
     h.update(&[kind_tag, scale]);
-    h.update(&slot.local_target_idx.to_le_bytes());
-    h.update(&slot.addend.to_le_bytes());
+    h.update(local);
+    h.update(&addend.to_le_bytes());
 }
 
 #[inline]
-fn hash_word_slot(h: &mut Hasher, offset: u32, local_target_idx: u16, addend: i64) {
+fn hash_word_slot(h: &mut Hasher, offset: u32, local: &[u8], addend: i64) {
     h.update(&offset.to_le_bytes());
-    h.update(&local_target_idx.to_le_bytes());
+    h.update(local);
     h.update(&addend.to_le_bytes());
 }
 
@@ -232,9 +232,11 @@ pub fn extract_stencil<'a>(
                 let target = view.target(idx);
                 // Grow before taking ownership of the name so a failed reserve cannot strand it.
                 params.targets.reserve(1);
-                let name = match view.name(target.symbol) {
-                    Some(s) => Some(cap::String::from_str(s)),
-                    None => None,
+                let name = if target.space.is_outside() {
+                    let text = view.name(target.symbol).ok_or(FormError::NameMissing { symbol: target.symbol })?;
+                    Some(cap::String::from_str(text))
+                } else {
+                    None
                 };
                 params.targets.push(RelocParam { target, name });
                 Ok(local_idx)
@@ -262,56 +264,82 @@ pub fn extract_stencil<'a>(
 }
 
 #[inline]
-fn normalize_stream_target(remap: &mut [u16], next: &mut u16, raw: u32) -> u16 {
+fn normalize_stream_target<I: Copy + Eq + TryFrom<u32>>(
+    remap: &mut [I], next: &mut u32, raw: u32, own_code: I, own_relro: I,
+) -> Option<I> {
     match raw {
-        OWN_CODE => LOCAL_OWN_CODE,
-        OWN_RELRO => LOCAL_OWN_RELRO,
+        OWN_CODE => Some(own_code),
+        OWN_RELRO => Some(own_relro),
         target => {
             let index = usize::try_from(target).expect("read validated the target index");
             let slot = &mut remap[index];
-            if *slot == LOCAL_OWN_CODE {
-                *slot = *next;
-                *next = (*next + 1).min(LOCAL_OWN_RELRO - 1);
+            if *slot == own_code {
+                let Ok(local) = I::try_from(*next) else {
+                    return None;
+                };
+                if local == own_relro {
+                    return None;
+                }
+                *slot = local;
+                *next += 1;
             }
-            *slot
+            Some(*slot)
         }
     }
 }
 
-/// Compute the canonical digest in one pass. The same 2 KiB stack budget covers 1024 targets.
-/// Larger records use two bytes of scratch per target instead of rescanning earlier relocations.
+/// The 2 KiB stack budget covers 1024 targets. Only records exceeding the number of
+/// *referenced* targets expressible by RelocSlot need a second pass with 32-bit IDs.
 pub fn stencil_digest(view: RecordView<'_>) -> StencilDigest using alloc: Alloc<'_> {
     let targets = view.targets();
+    let narrow = |remap: &mut [u16]| {
+        let mut next = 0u32;
+        digest_with_remap(view, STENCIL_DIGEST_DOMAIN, |raw| {
+            normalize_stream_target(remap, &mut next, raw, LOCAL_OWN_CODE, LOCAL_OWN_RELRO).map(u16::to_le_bytes)
+        })
+    };
     if targets <= 1024 {
         let mut remap = [LOCAL_OWN_CODE; 1024];
-        return digest_with_remap(view, &mut remap[..targets]);
+        return narrow(&mut remap[..targets]).expect("1024 local targets fit in u16");
     }
-    let mut remap = LinearGuard::new(cap::Vec::from_elem(LOCAL_OWN_CODE, targets), move |v| v.drop_with(alloc));
-    digest_with_remap(view, remap.as_mut_slice())
+    {
+        let mut remap = LinearGuard::new(cap::Vec::from_elem(LOCAL_OWN_CODE, targets), move |v| v.drop_with(alloc));
+        if let Some(digest) = narrow(remap.as_mut_slice()) {
+            return digest;
+        }
+    }
+    // Extraction rejects this record as TooLarge. The infallible digest must still
+    // distinguish sharing patterns, so use the full wire ID space in a separate domain.
+    let mut remap = LinearGuard::new(cap::Vec::from_elem(OWN_CODE, targets), move |v| v.drop_with(alloc));
+    let mut next = 0u32;
+    digest_with_remap(view, "blaze-tier function stencil digest wide 1", |raw| {
+        normalize_stream_target(remap.as_mut_slice(), &mut next, raw, OWN_CODE, OWN_RELRO).map(u32::to_le_bytes)
+    }).expect("every new ID consumes a distinct non-sentinel u32 wire index")
 }
 
-fn digest_with_remap(view: RecordView<'_>, remap: &mut [u16]) -> StencilDigest {
-    let mut h = Hasher::new(STENCIL_DIGEST_DOMAIN);
+fn digest_with_remap<const N: usize>(
+    view: RecordView<'_>,
+    domain: &'static str,
+    mut local: impl FnMut(u32) -> Option<[u8; N]>,
+) -> Option<StencilDigest> {
+    let mut h = Hasher::new(domain);
     hash_stencil_header(&mut h, view.is_x86_64(), view.code(), view.relro());
-    let mut next = 0u16;
 
     let n_relocs = view.relocs();
     h.update(&usize_to_u64(n_relocs).to_le_bytes());
     for i in 0..n_relocs {
         let r = view.reloc(i);
-        let local_target_idx = normalize_stream_target(remap, &mut next, r.target);
-        hash_reloc_slot(&mut h, RelocSlot { offset: r.at, kind: r.kind, local_target_idx, addend: r.addend });
+        hash_reloc_slot(&mut h, r.at, r.kind, &local(r.target)?, r.addend);
     }
 
     let n_words = view.words();
     h.update(&usize_to_u64(n_words).to_le_bytes());
     for i in 0..n_words {
         let w = view.word(i);
-        let local_target_idx = normalize_stream_target(remap, &mut next, w.target);
-        hash_word_slot(&mut h, w.at, local_target_idx, w.addend);
+        hash_word_slot(&mut h, w.at, &local(w.target)?, w.addend);
     }
 
-    StencilDigest(h.finish().0)
+    Some(StencilDigest(h.finish().0))
 }
 
 /// Returns `true` iff `reloc` obeys Leyden zero-COW `.text` hygiene: code-section relocations must
@@ -407,6 +435,52 @@ mod tests {
         drop(params);
         drop(stencil);
         counting.assert_empty();
+    }
+
+    #[test]
+    fn internal_target_does_not_inherit_an_outside_name_for_the_same_symbol() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let code = [ADRP_X16, LDR_X16, BLR_X16, BL, RET];
+        let bytes = build_record_calling(&code, "same", "same", 1, alloc);
+        let view = read(bytes.as_slice()).unwrap();
+        let (_stencil, params) = with alloc = alloc { extract_stencil(view).unwrap() };
+        assert_eq!(params.get().targets[0].name.as_deref(), Some("same"));
+        assert!(params.get().targets[1].name.is_none());
+    }
+
+    #[test]
+    fn first_unrepresentable_target_does_not_alias_last_local_slot() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let digest = |reuse_last: bool| with alloc = alloc {
+            let mut e = Emitted::new_in(alloc);
+            let limit = u32::from(LOCAL_OWN_RELRO);
+            for i in 0..=limit {
+                let mut symbol = [0u8; 32];
+                symbol[..4].copy_from_slice(&i.to_be_bytes());
+                let target = e.target(Target { space: Space::Func, symbol: Symbol(symbol) });
+                if i == limit {
+                    e.relro.extend_from_slice(&[0u8; 8]);
+                    e.words.push(blaze_code::record::Word {
+                        at: 0, target: if reuse_last { target - 1 } else { target }, addend: 0,
+                    });
+                } else {
+                    e.code.extend_from_slice(&BL.to_le_bytes());
+                    e.relocs.push(Reloc { at: i * 4, in_relro: false, kind: RelocKind::Branch26, target, addend: 0 });
+                }
+            }
+            declare(&mut e, &BasicDeclares).unwrap();
+            let bytes = encoded(&seal(e).unwrap(), alloc);
+            let view = read(bytes.as_slice()).unwrap();
+            let digest = stencil_digest(view);
+            if reuse_last {
+                let (stencil, _params) = extract_stencil(view).unwrap();
+                assert_eq!(digest, stencil.get().digest());
+            } else {
+                assert!(matches!(extract_stencil(view), Err(FormError::TooLarge { .. })));
+            }
+            digest
+        };
+        assert_ne!(digest(true), digest(false));
     }
 
     #[test]

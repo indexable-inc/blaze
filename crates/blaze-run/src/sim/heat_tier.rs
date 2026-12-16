@@ -247,9 +247,9 @@ fn reloaded(tape: &Tape, plant: Plant) -> Result<(), Broke> {
             optimized: Some(FoundOptimized { code: record.code, inlined: &record.inlined }),
         };
         parent.looked(f, Some(found), &mut out).map_err(harness)?;
-        let published = out.iter().find_map(|effect| match effect {
-            ParentEffect::Publish { slot, tier, code, .. } if *slot == f => Some((*tier, *code)),
-            _ => None,
+        let published = out.iter().find_map(|effect| {
+            let ParentEffect::Publish { slot, tier, code } = effect else { return None };
+            (*slot == f).then_some((*tier, *code))
         });
         let stale = g_edited || h_edited;
         let want = if stale { (Tier::Fast, fast) } else { (Tier::Optimized, record.code) };
@@ -270,4 +270,74 @@ fn an_optimized_record_with_a_changed_callee_is_not_used() {
 #[test]
 fn the_oracle_catches_an_optimized_record_trusted_unchecked() {
     control(Config::cases(64), Plant::None, Plant::TrustOptimized, "stale optimized", reloaded);
+}
+
+#[test]
+fn wrong_instance_cannot_publish_and_empty_need_releases_the_worker() {
+    with_brand(|brand| {
+        let heap = blaze_own::testing::heap().alloc();
+        let alloc = BrandedAlloc::new(heap, brand);
+        let mut tier = LinearGuard::new(
+            tier::Tier::new(2, 1, Snapshot(0), &alloc).expect("tier"),
+            |t| t.free(&alloc),
+        );
+        let mut out = GuardedVec::new_in(heap);
+        for slot in [SlotId(0), SlotId(1)] {
+            tier.hot(slot, instance(slot), &mut out).expect("hot");
+        }
+        let Some(tier::Effect::Optimize(job)) = out.pop() else { panic!("missing first job") };
+        let wrong = Job { instance: instance(SlotId(1)), ..job };
+        let record = Optimized { code: CodeRef(key(1)), inlined: GuardedVec::new_in(heap) };
+        assert_eq!(
+            tier.done(wrong, tier::Ended::Record(record), &mut out),
+            Err(tier::Error::NotRunning { slot: job.slot, snapshot: job.snapshot }),
+        );
+        assert!(out.is_empty());
+        assert_eq!(tier.running(), 1);
+        assert_eq!(
+            tier.done(job, tier::Ended::Need(&[]), &mut out),
+            Err(tier::Error::EmptyNeed { slot: job.slot }),
+        );
+        assert!(matches!(out.as_slice(), [tier::Effect::Optimize(Job { slot: SlotId(1), .. })]));
+    });
+}
+
+#[test]
+fn shared_needs_and_inlined_bodies_count_each_job_once() {
+    with_brand(|brand| {
+        let heap = blaze_own::testing::heap().alloc();
+        let alloc = BrandedAlloc::new(heap, brand);
+        let mut tier = LinearGuard::new(
+            tier::Tier::new(128, 128, Snapshot(0), &alloc).expect("tier"),
+            |t| t.free(&alloc),
+        );
+        let mut out = GuardedVec::new_in(heap);
+        let a = RecordKey(key(1));
+        let b = RecordKey(key(2));
+        for n in 0..128 {
+            let slot = SlotId(n);
+            tier.hot(slot, instance(slot), &mut out).expect("hot");
+            let Some(tier::Effect::Optimize(job)) = out.pop() else { panic!("missing job") };
+            tier.done(job, tier::Ended::Need(&[a, b, a]), &mut out).expect("block");
+        }
+        assert_eq!(out.as_slice(), &[tier::Effect::Make { key: a }, tier::Effect::Make { key: b }]);
+        out.clear();
+        tier.made(a, Ok(()), &mut out).expect("first");
+        assert!(out.is_empty());
+        tier.made(b, Ok(()), &mut out).expect("second");
+        assert_eq!(out.len(), 128);
+        let common = Inlined { instance: InstanceKey(key(201)), code: CodeId(key(202)) };
+        let other = Inlined { instance: InstanceKey(key(203)), code: CodeId(key(204)) };
+        let mut published = GuardedVec::new_in(heap);
+        let mut expected = Vec::new();
+        for effect in out.drain(..) {
+            let tier::Effect::Optimize(job) = effect else { panic!("expected retry") };
+            expected.push(job.slot);
+            let inlined = GuardedVec::from_slice_in(&[common, other, common], heap);
+            let record = Optimized { code: CodeRef(job.instance.0), inlined };
+            tier.done(job, tier::Ended::Record(record), &mut published).expect("done");
+        }
+        assert_eq!(tier.callers_of(common.code), expected.as_slice());
+        assert_eq!(tier.callers_of(other.code), expected.as_slice());
+    });
 }

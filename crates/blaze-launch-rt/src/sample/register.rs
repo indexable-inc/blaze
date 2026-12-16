@@ -38,8 +38,7 @@ impl<A: core::alloc::Allocator + Sync> Register for Native<A> {
     }
 
     fn leave(&self, ticket: Ticket) -> Result<(), SampleError> {
-        self.end(ticket);
-        Ok(())
+        self.try_end(ticket)
     }
 }
 
@@ -98,7 +97,10 @@ impl Refusal {
             SampleError::Kernel { code, thread, .. } => Refusal::Kernel { code, thread: thread & LOW_24 },
             SampleError::Full { capacity } => Refusal::Full { capacity: capacity & LOW_24 },
             SampleError::NotStarted => Refusal::NotStarted,
-            _ => Refusal::Other,
+            SampleError::Zero { .. }
+            | SampleError::Alloc { .. }
+            | SampleError::SignalTaken { .. }
+            | SampleError::AlreadyStarted => Refusal::Other,
         }
     }
 
@@ -195,7 +197,11 @@ pub fn enter_main(thread: u64) {
 pub fn leave(entered: Entered) {
     // An `Entered` exists only once a table was installed, and it never goes.
     let Some(table) = table() else { return };
-    if let Err(error) = table.leave(entered.ticket) {
+    record_leave(table.leave(entered.ticket));
+}
+
+pub(super) fn record_leave(result: Result<(), SampleError>) {
+    if let Err(error) = result {
         UNLEFT.fetch_add(1, Ordering::Relaxed);
         refused(error);
     }

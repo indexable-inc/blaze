@@ -275,3 +275,28 @@ fn a_second_ask_for_one_slot_is_caught() {
 fn a_wake_before_the_store_is_caught() {
     control(SimConfig::cases(4000), Slip::None, Slip::WakeBeforeStore, "woke before the store", run);
 }
+
+#[test]
+fn duplicate_fires_share_capacity_and_only_unanswered_slots_expire_in_slot_order() {
+    let config = Config { most_slots: 3, most_waiters: 3, ask_bound: BOUND };
+    let mut core = FirstCall::new(config, blaze_own::testing::heap().alloc());
+    let mut out = Vec::new();
+    for n in 0..3 {
+        core.slot_of(symbol(n), &mut out).expect("numbered");
+    }
+    for n in [2u32, 1, 0, 0] {
+        core.fired(ThreadId(u64::from(n)), SlotId(n), Nanos(2 - u64::from(n)), &mut out).expect("admitted");
+    }
+    assert_eq!(core.waiting(), 3);
+    core.know(symbol(1), record(1), true, &mut out).expect("offer crossed ask");
+    out.clear();
+    core.tick(Nanos(2).after(BOUND), &mut out);
+    let woken = Woken::Fail(Why::Overran { bound: BOUND });
+    assert_eq!(out.as_slice(), &[
+        Do::Wake { thread: ThreadId(0), slot: SlotId(0), woken },
+        Do::Wake { thread: ThreadId(2), slot: SlotId(2), woken },
+    ]);
+    assert_eq!(core.waiting(), 1);
+    core.published(SlotId(1), &mut out).expect("offered slot still publishing");
+    assert_eq!(core.waiting(), 0);
+}

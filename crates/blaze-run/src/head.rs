@@ -448,7 +448,7 @@ impl ExactSizeIterator for Asks<'_> {}
 pub const fn unsettle(last: Last) -> Last {
     match last {
         Last::Passed { address } => Last::Unsettled { address },
-        other => other,
+        Last::Unsettled { .. } | Last::Failed | Last::NotKept(_) => last,
     }
 }
 

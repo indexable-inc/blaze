@@ -884,6 +884,14 @@ impl<'b> BzexView<'b> {
                 return Err(BzexError::BadSection { what: "unknown slot row flags" });
             }
             if s.code_off != NONE_U32 {
+                // Loaders publish this offset directly as a callable target.
+                if s.code_len == 0 {
+                    return Err(BzexError::BadSection { what: "empty placed slot" });
+                }
+                #[cfg(target_arch = "aarch64")]
+                if !s.code_off.is_multiple_of(4) || s.code_len < 4 {
+                    return Err(BzexError::BadSection { what: "invalid AArch64 slot entry" });
+                }
                 let code_end = u64::from(s.code_off)
                     .checked_add(u64::from(s.code_len))
                     .ok_or(BzexError::Overflow { what: "slot code range" })?;
@@ -914,13 +922,22 @@ impl<'b> BzexView<'b> {
                 Slab::Area => u64::from(area_reserved_len),
                 Slab::Data => u64::from(data_reserved_len),
             };
+            // Even a zero-sized datum owns one addressable byte in the image.
             let end = u64::from(st.off)
-                .checked_add(u64::from(st.len))
+                .checked_add(u64::from(st.len.max(1)))
                 .ok_or(BzexError::Overflow { what: "static range" })?;
-            if end > limit || !st.align.is_power_of_two() {
+            // The area and data bases guarantee the datum ABI's 4 KiB alignment.
+            if end > limit
+                || !st.align.is_power_of_two()
+                || st.align > (1u32 << blaze_code::datum::MOST_ALIGN)
+                || !st.off.is_multiple_of(st.align)
+            {
                 return Err(BzexError::BadSection { what: "static out of range or bad alignment" });
             }
         }
+        // The writer appends each name once. Bound total decoding work even
+        // when many rows point back at the same large UTF-8 range.
+        let mut remaining_text = self.outside_text.len();
         for i in 0..self.outside_count() {
             let o = self.outside_entry(i)?;
             let start = usize::try_from(o.name_off)
@@ -934,6 +951,9 @@ impl<'b> BzexView<'b> {
             let Some(name_bytes) = self.outside_text.get(start..end) else {
                 return Err(BzexError::BadSection { what: "outside name past outside_text" });
             };
+            remaining_text = remaining_text.checked_sub(name_bytes.len()).ok_or(
+                BzexError::BadSection { what: "outside names exceed outside_text length" },
+            )?;
             if core::str::from_utf8(name_bytes).is_err() {
                 return Err(BzexError::BadSection { what: "outside name not UTF-8" });
             }
@@ -1078,9 +1098,7 @@ impl<'b> BzexView<'b> {
     }
 
     pub fn slot(&self, i: usize) -> SlotEntry {
-        let Some(row) =
-            i.checked_mul(SLOT_ROW_LEN).and_then(|base| self.slots.get(base..base + SLOT_ROW_LEN))
-        else {
+        let Some(row) = self.slots.as_chunks::<SLOT_ROW_LEN>().0.get(i) else {
             return SlotEntry {
                 symbol: [0u8; 32],
                 record_id: [0u8; 32],
@@ -1111,9 +1129,7 @@ impl<'b> BzexView<'b> {
     }
 
     pub fn static_entry(&self, i: usize) -> Result<StaticEntry, BzexError> {
-        let row = i
-            .checked_mul(STATIC_ROW_LEN)
-            .and_then(|base| self.statics.get(base..base + STATIC_ROW_LEN))
+        let row = self.statics.as_chunks::<STATIC_ROW_LEN>().0.get(i)
             .ok_or(BzexError::BadSection { what: "static entry index out of range" })?;
         let mut symbol = [0u8; 32];
         symbol.copy_from_slice(&row[0..32]);
@@ -1133,9 +1149,7 @@ impl<'b> BzexView<'b> {
     }
 
     pub fn outside_entry(&self, i: usize) -> Result<OutsideEntry, BzexError> {
-        let row = i
-            .checked_mul(OUTSIDE_ROW_LEN)
-            .and_then(|base| self.outside.get(base..base + OUTSIDE_ROW_LEN))
+        let row = self.outside.as_chunks::<OUTSIDE_ROW_LEN>().0.get(i)
             .ok_or(BzexError::BadSection { what: "outside entry index out of range" })?;
         let mut symbol = [0u8; 32];
         symbol.copy_from_slice(&row[0..32]);
@@ -1164,10 +1178,7 @@ impl<'b> BzexView<'b> {
     }
 
     pub fn tls_var(&self, i: usize) -> TlsVarEntry {
-        let Some(row) = i
-            .checked_mul(TLS_VAR_ROW_LEN)
-            .and_then(|base| self.tls_vars.get(base..base + TLS_VAR_ROW_LEN))
-        else {
+        let Some(row) = self.tls_vars.as_chunks::<TLS_VAR_ROW_LEN>().0.get(i) else {
             return TlsVarEntry {
                 symbol: [0u8; 32],
                 template_static_index: NONE_U32,
@@ -1190,9 +1201,7 @@ impl<'b> BzexView<'b> {
     }
 
     pub fn fix_entry(&self, i: usize) -> Result<FixEntry, BzexError> {
-        let row = i
-            .checked_mul(FIX_ROW_LEN)
-            .and_then(|base| self.fixes.get(base..base + FIX_ROW_LEN))
+        let row = self.fixes.as_chunks::<FIX_ROW_LEN>().0.get(i)
             .ok_or(BzexError::BadSection { what: "fix entry index out of range" })?;
         let slab =
             Slab::from_byte(row[8]).ok_or(BzexError::BadSection { what: "invalid fix slab" })?;
@@ -1206,10 +1215,7 @@ impl<'b> BzexView<'b> {
     }
 
     pub fn unwind_span(&self, i: usize) -> UnwindSpanEntry {
-        let Some(row) = i
-            .checked_mul(UNWIND_ROW_LEN)
-            .and_then(|base| self.unwind_spans.get(base..base + UNWIND_ROW_LEN))
-        else {
+        let Some(row) = self.unwind_spans.as_chunks::<UNWIND_ROW_LEN>().0.get(i) else {
             return UnwindSpanEntry {
                 code_lo_off: 0,
                 code_hi_off: 0,
@@ -1694,6 +1700,100 @@ mod extent_tests {
         assert_ne!(checked.manifest_root(), id);
         assert_eq!(INLINE_HASHES.get(), 2 * EXTENT_COUNT);
         assert_eq!(RECORD_HASHES.get(), 2);
+    }
+
+    #[test]
+    fn row_indices_with_overflowing_end_are_out_of_range() {
+        let bytes = image(4096);
+        let view = BzexView::read(&bytes).expect("valid image");
+        assert_eq!(view.slot(usize::MAX / SLOT_ROW_LEN).code_off, NONE_U32);
+        assert!(view.static_entry(usize::MAX / STATIC_ROW_LEN).is_err());
+        assert!(view.outside_entry(usize::MAX / OUTSIDE_ROW_LEN).is_err());
+        assert_eq!(view.tls_var(usize::MAX / TLS_VAR_ROW_LEN).var_index, NONE_U32);
+        assert!(view.fix_entry(usize::MAX / FIX_ROW_LEN).is_err());
+        assert_eq!(view.unwind_span(usize::MAX / UNWIND_ROW_LEN).slot, NONE_U32);
+    }
+
+    #[test]
+    fn placed_entry_requires_an_instruction_inside_executable_bytes() {
+        let mut bytes = image(4096);
+        let first = HEADER_LEN + (4 * 4096 + 8) + (4096 + 8);
+        bytes[first + 64..first + 68].copy_from_slice(&8192u32.to_le_bytes());
+        bytes[first + 68..first + 72].fill(0);
+        assert!(matches!(seal_image(&mut bytes), Err(BzexError::BadSection { what: "empty placed slot" })));
+        #[cfg(target_arch = "aarch64")]
+        for (off, len) in [(1u32, 4u32), (0, 3)] {
+            bytes[first + 64..first + 68].copy_from_slice(&off.to_le_bytes());
+            bytes[first + 68..first + 72].copy_from_slice(&len.to_le_bytes());
+            assert!(matches!(
+                seal_image(&mut bytes),
+                Err(BzexError::BadSection { what: "invalid AArch64 slot entry" })
+            ));
+        }
+    }
+
+    #[test]
+    fn static_offsets_honor_alignment_and_reservation_in_both_slabs() {
+        let mut bytes = image(4096);
+        let count = MANIFEST_HEADER_LEN + 84;
+        bytes[count..count + 4].copy_from_slice(&1u32.to_le_bytes());
+        let row = bytes.len();
+        bytes.resize(row + STATIC_ROW_LEN, 0);
+        for (slab, limit) in [(Slab::Area, 4 * 4096u32 + 8), (Slab::Data, 4096 + 8)] {
+            bytes[row + 44] = slab as u8;
+            bytes[row + 36..row + 40].copy_from_slice(&8u32.to_le_bytes());
+            bytes[row + 40..row + 44].copy_from_slice(&8u32.to_le_bytes());
+            bytes[row + 32..row + 36].copy_from_slice(&8u32.to_le_bytes());
+            seal_image(&mut bytes).expect("aligned static");
+            bytes[row + 32] = 7;
+            assert!(matches!(
+                seal_image(&mut bytes),
+                Err(BzexError::BadSection { what: "static out of range or bad alignment" })
+            ));
+            bytes[row + 32] = 0;
+            for align in [0u32, 3, 8192] {
+                bytes[row + 40..row + 44].copy_from_slice(&align.to_le_bytes());
+                assert!(matches!(
+                    seal_image(&mut bytes),
+                    Err(BzexError::BadSection { what: "static out of range or bad alignment" })
+                ));
+            }
+            bytes[row + 40..row + 44].copy_from_slice(&8u32.to_le_bytes());
+            bytes[row + 32..row + 36].copy_from_slice(&(u32::MAX - 7).to_le_bytes());
+            assert!(matches!(
+                seal_image(&mut bytes),
+                Err(BzexError::BadSection { what: "static out of range or bad alignment" })
+            ));
+            bytes[row + 36..row + 40].fill(0);
+            bytes[row + 40..row + 44].copy_from_slice(&1u32.to_le_bytes());
+            bytes[row + 32..row + 36].copy_from_slice(&(limit - 1).to_le_bytes());
+            seal_image(&mut bytes).expect("zero-sized static at final byte");
+            bytes[row + 32..row + 36].copy_from_slice(&limit.to_le_bytes());
+            assert!(matches!(
+                seal_image(&mut bytes),
+                Err(BzexError::BadSection { what: "static out of range or bad alignment" })
+            ));
+        }
+    }
+
+    #[test]
+    fn repeated_outside_ranges_cannot_amplify_decoding_work() {
+        let mut bytes = image(4096);
+        let count = MANIFEST_HEADER_LEN + 88;
+        bytes[count..count + 4].copy_from_slice(&2u32.to_le_bytes());
+        bytes[count + 4..count + 8].copy_from_slice(&8u32.to_le_bytes());
+        let rows = bytes.len();
+        bytes.resize(rows + 2 * OUTSIDE_ROW_LEN, 0);
+        bytes[rows + 36] = 4;
+        bytes[rows + OUTSIDE_ROW_LEN + 32] = 4;
+        bytes[rows + OUTSIDE_ROW_LEN + 36] = 4;
+        bytes.extend_from_slice(b"abcdefgh");
+        seal_image(&mut bytes).expect("packed names");
+        bytes[rows + 36] = 8;
+        assert!(matches!(
+            seal_image(&mut bytes),
+            Err(BzexError::BadSection { what: "outside names exceed outside_text length" })
+        ));
     }
 
     #[test]

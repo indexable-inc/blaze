@@ -226,14 +226,14 @@ fn count(len: usize, symbol: Symbol, caller: Option<Symbol>) -> Result<u32, Attr
 /// call, in order, until the program's entry has returned control ([`FirstCalls::close`]).
 pub struct FirstCalls<'a> {
     startup: Startup<'a>,
-    /// The symbols in `startup.order`, sorted: the uniqueness check (the order itself is the record).
-    seen: Guarded<'a, cap::Vec<Symbol>>,
+    /// Membership only. Inserting an early key must not shift every later symbol.
+    seen: Guarded<'a, cap::BTreeMap<Symbol, ()>>,
     closed: bool,
 }
 
 impl<'a> FirstCalls<'a> {
     pub fn new_in(alloc: Alloc<'a>) -> FirstCalls<'a> {
-        FirstCalls { startup: Startup::new_in(alloc), seen: guard(cap::Vec::new(), alloc), closed: false }
+        FirstCalls { startup: Startup::new_in(alloc), seen: guard(cap::BTreeMap::new(), alloc), closed: false }
     }
 
     /// `symbol` was called for the first time in this run, as far as the caller knows; a symbol
@@ -243,9 +243,8 @@ impl<'a> FirstCalls<'a> {
             return;
         }
         let (seen, alloc) = self.seen.get_mut();
-        if let Err(at) = seen.binary_search(&symbol) {
-            with alloc = *alloc {
-                seen.insert_shift(at, symbol);
+        with alloc = *alloc {
+            if seen.insert(symbol, ()).is_none() {
                 self.startup.order.push(symbol);
             }
         }

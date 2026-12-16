@@ -131,8 +131,8 @@ pub struct Promote<'a> {
     /// Sampled edges summed over the run, keyed (callee, caller): a callee's callers are one range.
     edges: ABTreeMap<'a, (SlotId, SlotId), u64>,
     ready: GuardedVec<'a, Ready>,
-    /// A flag a slot: laid out in the hot region (once, for the run).
-    placed: GuardedVec<'a, bool>,
+    /// Membership is permanent from admission, including batches refused by `place`.
+    admitted: GuardedVec<'a, bool>,
     /// The hot region's next free byte.
     next: u64,
     #[cfg(test)]
@@ -157,7 +157,7 @@ impl<'a> Promote<'a> {
             samples: GuardedVec::from_elem(0, slots as usize),
             edges: BTreeMap::new_in(alloc),
             ready: GuardedVec::new(),
-            placed: GuardedVec::from_elem(false, slots as usize),
+            admitted: GuardedVec::from_elem(false, slots as usize),
             next: 0,
             #[cfg(test)]
             plant: Plant::None,
@@ -216,10 +216,11 @@ impl<'a> Promote<'a> {
         if len == 0 {
             return Err(Error::Empty { slot });
         }
-        if self.placed[slot.index()] || self.ready.iter().any(|it| it.slot == slot) {
+        if self.admitted[slot.index()] {
             return Err(Error::Twice { slot });
         }
         self.ready.push(Ready { slot, code, len });
+        self.admitted[slot.index()] = true;
         Ok(())
     }
 
@@ -233,18 +234,18 @@ impl<'a> Promote<'a> {
         let mut laid: GuardedVec<'a, (usize, u64)> = GuardedVec::with_capacity_in(order.len(), self.alloc);
         for &at in order.iter() {
             let len = self.ready[at].len;
-            let start = next.next_multiple_of(self.config.align);
-            let end = start.checked_add(len).filter(|&end| end <= self.config.hot_bytes);
+            let end = next.checked_next_multiple_of(self.config.align)
+                .and_then(|start| start.checked_add(len))
+                .filter(|&end| end <= self.config.hot_bytes);
             let Some(end) = end else {
-                let want: u64 = order.iter().map(|&it| self.ready[it].len).sum();
+                let want = self.ready.iter().fold(0u64, |sum, it| sum.saturating_add(it.len));
                 return Err(Error::HotFull { want, left: self.config.hot_bytes.saturating_sub(self.next) });
             };
-            laid.push((at, start));
+            laid.push((at, end - len));
             next = end;
         }
         for &(at, start) in laid.iter() {
             let Ready { slot, code, len } = self.ready[at];
-            self.placed[slot.index()] = true;
             out.push(Placement { slot, code, at: start, len });
         }
         self.next = next;
@@ -309,14 +310,17 @@ impl<'a> Promote<'a> {
             if into == from {
                 continue;
             }
-            let merged = bytes[into].saturating_add(bytes[from]);
+            let Some(merged) = bytes[into].checked_add(bytes[from]) else { continue };
             if merged > self.config.max_cluster {
                 continue;
             }
             // The merged density under an eighth of the caller cluster's: (Wc + Wm) / (Sc + Sm) <
             // Wc / (8 Sc), compared as exact products.
             let merged_weight = u128::from(weights[into]) + u128::from(weights[from]);
-            if merged_weight * u128::from(bytes[into]) * 8 < u128::from(weights[into]) * u128::from(merged) {
+            // Round the right side up before comparing. An overflowing left product
+            // necessarily exceeds any right product of two u64 values.
+            let threshold = (u128::from(weights[into]) * u128::from(merged)).div_ceil(8);
+            if merged_weight.saturating_mul(u128::from(bytes[into])) < threshold {
                 continue;
             }
             next[tail[into]] = Some(head[from]);
@@ -361,4 +365,24 @@ fn leader_of(leader: &mut [usize], mut at: usize) -> usize {
         at = next;
     }
     root
+}
+
+#[cfg(test)]
+#[test]
+fn saturated_profile_weights_cannot_wrap_the_density_comparison() {
+    let heap = blaze_own::testing::heap().alloc();
+    let config = Config { hot_bytes: u64::MAX, align: 1, max_cluster: u64::MAX };
+    let mut promote = with alloc = heap { Promote::new(2, heat::Config { bound: 1 }, config).expect("promotion") };
+    let caller = SlotId(0);
+    let callee = SlotId(1);
+    promote.samples[0] = u64::MAX;
+    promote.samples[1] = u64::MAX;
+    promote.edges.insert((callee, caller), u64::MAX);
+    promote.ready(caller, CodeRef([1; 32]), u64::MAX - 1).expect("caller");
+    promote.ready(callee, CodeRef([2; 32]), 1).expect("callee");
+    let mut out = GuardedVec::new_in(heap);
+    promote.place(&mut out).expect("exact fit");
+    assert_eq!(out[0].slot, caller);
+    assert_eq!(out[1].slot, callee);
+    assert_eq!(promote.used(), u64::MAX);
 }

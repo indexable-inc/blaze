@@ -17,8 +17,8 @@
 //!
 //! **An index** ([`Made::index_word`]): a record's load site of thread-local `S` is bound on its
 //! first placement: `S` gets the next index, its row (`size` and `align` of the template,
-//! `init` its address, `init_len` its size) is written, `count` raised, and an 8-byte word
-//! holding the index is the site's word. All of it through the write view before the record's
+//! `init` its address, `init_len` its size) and its 8-byte index word are written before
+//! `count` is raised. All of it through the write view before the record's
 //! slot word is stored, so no thread reads a row or a word before both hold. The access path
 //! (blaze-emit pass/tls_index.rs) takes no lock and asks the parent nothing: the table in line,
 //! the getter on a miss.
@@ -32,10 +32,8 @@ use blaze_code::record::Symbol as CodeSymbol;
 use blaze_code::tls::{CAP, DESC_BYTES, DESC_COUNT, ROW_BYTES, descriptor, var_row};
 use blaze_launch::wire::RecordId;
 use blaze_launch::wire::run::Symbol as WireSymbol;
-use blaze_own::cap;
-use crate::guarded::{Guarded, guard};
 
-use super::{Act, MOST_STATICS, Memory, RunMode, RunModeError, StaticAt};
+use super::{Act, HashIndexMap, MOST_STATICS, Memory, RunMode, RunModeError, StaticAt};
 
 /// The run's thread-locals: not told yet, told (the two symbols), or made.
 pub(super) enum ThreadLocals<'a> {
@@ -47,8 +45,8 @@ pub(super) enum ThreadLocals<'a> {
 /// The descriptor made: its address, and each thread-local's index word.
 pub(super) struct Made<'a> {
     at: u64,
-    /// Sorted by symbol: each thread-local numbered, with the word holding its index.
-    vars: Guarded<'a, cap::Vec<(CodeSymbol, u64)>>,
+    /// Symbol to index word. Row numbers follow first use, independent of hash table growth.
+    vars: HashIndexMap<'a, u64>,
 }
 
 impl<'a> ThreadLocals<'a> {
@@ -60,29 +58,28 @@ impl<'a> ThreadLocals<'a> {
 impl Made<'_> {
     /// The word holding thread-local `symbol`'s index, numbering it on its first use: its row
     /// written from `template` (the static under the same symbol, placed before the record
-    /// naming it, or why there is none), `count` raised, then the word stored.
+    /// naming it, or why there is none), the word stored, then `count` raised.
     pub(super) fn index_word(
         &mut self,
         symbol: CodeSymbol,
         template: Result<StaticAt, RunModeError>,
         memory: &mut impl Memory,
     ) -> Result<u64, RunModeError> {
-        let pos = match self.vars.get().0.binary_search_by_key(&symbol, |&(it, _)| it) {
-            Ok(at) => return Ok(self.vars.get().0[at].1),
-            Err(pos) => pos,
-        };
+        if let Some(&word) = self.vars.get(&symbol.0) {
+            return Ok(word);
+        }
         let template = template?;
-        let index = self.vars.get().0.len() as u64;
+        let index = self.vars.len() as u64;
         if index >= CAP {
             return Err(RunModeError::ThreadLocalsFull);
         }
+        let word = memory.reserve(8, 8)?;
         let row = var_row(template.len, template.align, template.at, template.len);
         memory.write(self.at + DESC_BYTES as u64 + index * ROW_BYTES as u64, &row)?;
-        memory.write(self.at + DESC_COUNT as u64, &(index + 1).to_le_bytes())?;
-        let word = memory.reserve(8, 8)?;
         memory.write(word, &index.to_le_bytes())?;
-        let (vars, alloc) = self.vars.get_mut();
-        with alloc = *alloc { vars.insert_shift(pos, (symbol, word)); }
+        // A failed word write must not expose a row that the next symbol can reuse.
+        memory.write(self.at + DESC_COUNT as u64, &(index + 1).to_le_bytes())?;
+        self.vars.insert(symbol.0, word);
         Ok(word)
     }
 }
@@ -112,25 +109,33 @@ impl RunMode<'_> {
         let ThreadLocals::Told { descriptor: symbol, ender } = self.thread_locals else {
             return Err(RunModeError::NotBuilt { what: "a thread-local descriptor made twice or before it was told" });
         };
+        if self.statics.contains_key(&symbol.0) || self.told.contains_key(&symbol.0) {
+            return Err(RunModeError::StaticTwice { symbol: WireSymbol(symbol.0) });
+        }
+        if self.slots.bound_outside.contains_key(&symbol.0) {
+            return Err(RunModeError::DefinedAfterBound { symbol });
+        }
+        let index = u32::try_from(self.statics.len()).map_err(|_| RunModeError::StaticsFull)?;
+        if self.told.len() >= (MOST_STATICS as usize).saturating_sub(self.statics.len()) {
+            return Err(RunModeError::StaticsFull);
+        }
         let (slot, new) = self.slots.number(ender)?;
         if new {
             memory.stub(slot)?;
         }
-        let key = memory.thread_key(memory.thunk(slot))?;
-        let index = u32::try_from(self.statics.len()).ok().filter(|&n| n < MOST_STATICS).ok_or(RunModeError::StaticsFull)?;
+        // Reserve before creating the process-lifetime key. Native publication now has
+        // both a validated static word and room for the full descriptor.
         let len = DESC_BYTES + CAP as usize * ROW_BYTES;
         let at = memory.reserve(len, 16)?;
-        if self.statics.contains_key(&symbol.0) {
-            return Err(RunModeError::StaticTwice { symbol: WireSymbol(symbol.0) });
-        }
+        let key = memory.thread_key(memory.thunk(slot))?;
         // The header alone: the rows are written as indexes are given (zero until then, as the
         // reservation is).
         let header = descriptor(key.key, key.root, 0, CAP, at + DESC_BYTES as u64);
         // In the code area: the program only reads the descriptor; its rows are written by the
         // control thread through the write view ([`super::Memory::write`]).
         memory.publish_static(index, at, &header, super::Room::Code)?;
-        self.statics.insert(symbol.0, StaticAt { index, at, len: u64::try_from(DESC_BYTES).unwrap_or(0), align: 16 });
-        self.thread_locals = ThreadLocals::Made(Made { at, vars: guard(cap::Vec::new(), self.alloc) });
+        self.statics.insert(symbol.0, StaticAt { index, at, len: DESC_BYTES as u64, align: 16 });
+        self.thread_locals = ThreadLocals::Made(Made { at, vars: HashIndexMap::new_in(self.alloc) });
         Ok(())
     }
 }
@@ -372,7 +377,7 @@ pub fn linux_x86_64_hosted_tls_root() -> Result<u64, u64> {
 fn root_word(key: u64) -> Result<u64, RunModeError> {
     match key.checked_mul(8) {
         Some(offset) if offset & blaze_code::tls::ROOT_OWN == 0 => Ok(offset),
-        _ => Err(RunModeError::TlsRoot { offset: key }),
+        Some(_) | None => Err(RunModeError::TlsRoot { offset: key }),
     }
 }
 

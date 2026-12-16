@@ -68,11 +68,11 @@ fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
             }
             // It ends cleanly, or dies without removing its entry.
             1 if table.0.contains_key(&pid) => {
-                if let Some(mut registry) = runs.remove(&pid)
-                    && tape.coin("clean end")
-                {
-                    registry.unregister(&mut effects).map_err(harness)?;
-                    apply(&mut effects, &mut directory);
+                if let Some(mut registry) = runs.remove(&pid) {
+                    if tape.coin("clean end") {
+                        registry.unregister(&mut effects).map_err(harness)?;
+                        apply(&mut effects, &mut directory);
+                    }
                 }
                 table.0.remove(&pid);
             }

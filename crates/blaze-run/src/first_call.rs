@@ -34,7 +34,7 @@
 use core::fmt;
 
 use blaze_hash::{FixedState, Map, MapOpts};
-use blaze_own::Alloc;
+use blaze_own::{ABTreeSet, Alloc, BTreeSet};
 
 use crate::guarded::GuardedVec;
 use crate::{CodeRef, Nanos, SlotId, ThreadId, Why};
@@ -172,13 +172,71 @@ struct Row {
     state: State,
 }
 
+/// Both ends of the first-call protocol coalesce repeated asks and wake one
+/// slot in arrival order, without walking threads parked on other slots.
+pub(crate) struct Waiters<'a> {
+    by_slot: Map<SlotId, GuardedVec<'a, ThreadId>, FixedState, Alloc<'a>>,
+    waiting: Map<(SlotId, ThreadId), (), FixedState, Alloc<'a>>,
+    alloc: Alloc<'a>,
+}
+
+impl<'a> Waiters<'a> {
+    pub(crate) fn new(alloc: Alloc<'a>) -> Self {
+        Self {
+            by_slot: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
+            waiting: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
+            alloc,
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.waiting.len()
+    }
+
+    pub(crate) fn admit(&mut self, slot: SlotId, thread: ThreadId, limit: usize) -> bool {
+        if self.waiting.contains_key(&(slot, thread)) {
+            return true;
+        }
+        if self.len() >= limit {
+            return false;
+        }
+        self.waiting.insert((slot, thread), ());
+        let alloc = self.alloc;
+        self.by_slot.entry(slot).or_insert_with(|| GuardedVec::new_in(alloc)).push(thread);
+        true
+    }
+
+    pub(crate) fn wake(&mut self, slot: SlotId, mut emit: impl FnMut(ThreadId)) {
+        if let Some(threads) = self.by_slot.remove(&slot) {
+            for &thread in threads.as_slice() {
+                self.waiting.remove(&(slot, thread));
+                emit(thread);
+            }
+        }
+    }
+}
+
+/// Walk only due deadlines. Simultaneous callbacks retain the original slot order.
+pub(crate) fn expired<'a>(deadlines: &ABTreeSet<'a, (Nanos, SlotId)>, now: Nanos) -> GuardedVec<'a, SlotId> {
+    let mut due = GuardedVec::new_in(*deadlines.allocator());
+    for &(deadline, slot) in deadlines.iter() {
+        if deadline > now {
+            break;
+        }
+        due.push(slot);
+    }
+    due.sort_unstable();
+    due
+}
+
 /// The first calls of one program. See the module's documentation.
 pub struct FirstCall<'a> {
     config: Config,
     rows: GuardedVec<'a, Row>,
     by_symbol: Map<Symbol, SlotId, FixedState, Alloc<'a>>,
     /// Threads waiting in a stub, each with its slot; at most `config.most_waiters`.
-    waiters: GuardedVec<'a, (SlotId, ThreadId)>,
+    waiters: Waiters<'a>,
+    deadlines: ABTreeSet<'a, (Nanos, SlotId)>,
     #[cfg(test)]
     pub(crate) slip: Slip,
 }
@@ -189,7 +247,8 @@ impl<'a> FirstCall<'a> {
             config,
             rows: GuardedVec::new_in(alloc),
             by_symbol: Map::new(MapOpts { hasher: FixedState, alloc: alloc, capacity: None }),
-            waiters: GuardedVec::new_in(alloc),
+            waiters: Waiters::new(alloc),
+            deadlines: BTreeSet::new_in(alloc),
             #[cfg(test)]
             slip: Slip::None,
         }
@@ -273,13 +332,13 @@ impl<'a> FirstCall<'a> {
             }
             State::Stub | State::Known(_) | State::Asked { .. } | State::Publishing(_) => {}
         }
-        if self.waiters.len() as u64 >= u64::from(self.config.most_waiters) {
+        if !self.waiters.admit(slot, thread, self.config.most_waiters as usize) {
             return Err(Error::Waiters { most: self.config.most_waiters });
         }
-        self.waiters.push((slot, thread));
         match row.state {
             State::Stub => {
                 self.row_mut(slot)?.state = State::Asked { since: now };
+                self.deadlines.insert((now.after(self.config.ask_bound), slot));
                 out.extend([Do::Ask { slot, symbol: row.symbol }]);
             }
             State::Known(code) => self.publish(slot, code, out)?,
@@ -298,7 +357,8 @@ impl<'a> FirstCall<'a> {
         let state = self.row(slot)?.state;
         match (state, answer) {
             (State::Asked { .. }, Ok(code)) => self.publish(slot, code, out),
-            (State::Asked { .. }, Err(why)) => {
+            (State::Asked { since }, Err(why)) => {
+                self.deadlines.remove(&(since.after(self.config.ask_bound), slot));
                 self.row_mut(slot)?.state = State::Failed(why);
                 self.wake(slot, Woken::Fail(why), out);
                 Ok(())
@@ -340,18 +400,15 @@ impl<'a> FirstCall<'a> {
     /// waiters with [`Why::Overran`].
     pub fn tick(&mut self, now: Nanos, out: &mut impl Extend<Do>) {
         let bound = self.config.ask_bound;
-        for index in 0..self.rows.len() {
-            let State::Asked { since } = self.rows[index].state else { continue };
-            if since.after(bound) > now {
-                continue;
-            }
-            let why = Why::Overran { bound };
-            self.rows[index].state = State::Failed(why);
-            self.wake(SlotId(index as u32), Woken::Fail(why), out);
+        for slot in expired(&self.deadlines, now) {
+            self.answered(slot, Err(Why::Overran { bound }), out).expect("only asked slots have deadlines");
         }
     }
 
     fn publish(&mut self, slot: SlotId, code: CodeRef, out: &mut impl Extend<Do>) -> Result<(), Error> {
+        if let State::Asked { since } = self.row(slot)?.state {
+            self.deadlines.remove(&(since.after(self.config.ask_bound), slot));
+        }
         self.row_mut(slot)?.state = State::Publishing(code);
         out.extend([Do::Publish { slot, code }]);
         #[cfg(test)]
@@ -363,9 +420,6 @@ impl<'a> FirstCall<'a> {
 
     /// Wakes every thread waiting in `slot`'s stub, in the order they came.
     fn wake(&mut self, slot: SlotId, woken: Woken, out: &mut impl Extend<Do>) {
-        out.extend(self.waiters.iter().filter_map(|&(at, thread)| {
-            (at == slot).then_some(Do::Wake { thread, slot, woken })
-        }));
-        self.waiters.retain(|&(at, _)| at != slot);
+        self.waiters.wake(slot, |thread| out.extend([Do::Wake { thread, slot, woken }]));
     }
 }

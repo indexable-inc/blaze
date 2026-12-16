@@ -142,8 +142,41 @@ fn sys_err<'s>(name: &'static str, err: Errno, row: Option<u32>) -> DriverError<
 static WAKE: AtomicI32 = AtomicI32::new(-1);
 
 extern "C" fn on_child(_: c_int) {
-    // `write` is async-signal-safe; a full pipe already holds a wake, so EAGAIN loses nothing.
-    let _ = io::write(Fd::new(WAKE.load(Ordering::Relaxed)), &[1u8]);
+    // Retry EINTR. A full pipe already holds a wake, so EAGAIN loses nothing.
+    signal_write(WAKE.load(Ordering::Relaxed), &[1]);
+}
+
+fn signal_write(fd: c_int, bytes: &[u8]) {
+    // Darwin's write goes through libc. Save the entire interrupted C int,
+    // even when it holds a value outside Errno's range. Linux uses raw syscalls.
+    #[cfg(target_os = "macos")]
+    let cell = signal::errno_ptr();
+    #[cfg(target_os = "macos")]
+    // SAFETY: this is the interrupted thread's live, aligned errno cell.
+    let saved = unsafe { cell.read() };
+    write_all(fd, bytes);
+    #[cfg(target_os = "macos")]
+    // SAFETY: still the same thread and live cell as above.
+    unsafe { cell.write(saved) };
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn full_wake_pipe_preserves_interrupted_errno() {
+    let [_read, write] = pipe(None).unwrap();
+    parent_end(write.fd(), None).unwrap();
+    let block = [1; 4096];
+    while matches!(io::write(write.fd(), &block), Ok(n) if n > 0) {}
+    while let Ok(1) = io::write(write.fd(), &[1]) {}
+    assert_eq!(io::write(write.fd(), &[1]), Err(Errno::Again));
+    let cell = signal::errno_ptr();
+    // SAFETY: only this thread accesses its own live errno cell.
+    let observed = unsafe {
+        let old = cell.replace(-12345);
+        signal_write(write.fd().raw(), &[1]);
+        cell.replace(old)
+    };
+    assert_eq!(observed, -12345);
 }
 
 /// The process's thread count now.
@@ -208,13 +241,13 @@ fn no_frameworks<'s>() -> Result<(), DriverError<'s>> {
     Ok(())
 }
 
-fn pipe<'s>(row: Option<u32>) -> Result<[c_int; 2], DriverError<'s>> {
+fn pipe<'s>(row: Option<u32>) -> Result<[io::OwnedFd; 2], DriverError<'s>> {
     let (read, write) = io::pipe().map_err(|err| sys_err("pipe", err, row))?;
-    Ok([read.into_raw(), write.into_raw()])
+    parent_end(read.fd(), row)?;
+    Ok([read, write])
 }
 
-fn parent_end<'s>(fd: c_int, row: Option<u32>) -> Result<(), DriverError<'s>> {
-    let fd = Fd::new(fd);
+fn parent_end<'s>(fd: Fd, row: Option<u32>) -> Result<(), DriverError<'s>> {
     io::set_close_on_exec(fd, true)
         .and_then(|()| io::set_nonblocking(fd, true))
         .map_err(|err| sys_err("fcntl(O_NONBLOCK)", err, row))
@@ -245,22 +278,88 @@ fn fork<'s>(proof: OneThread, row: u32) -> Result<pid_t, DriverError<'s>> {
 
 struct Pipes {
     child: ChildId,
-    report: c_int,
-    output: c_int,
+    report: Option<io::OwnedFd>,
+    output: Option<io::OwnedFd>,
+}
+
+impl Pipes {
+    fn streams(&self) -> impl Iterator<Item = (Stream, Fd)> + '_ {
+        [(Stream::Report, &self.report), (Stream::Output, &self.output)]
+            .into_iter()
+            .filter_map(|(stream, end)| end.as_ref().map(|end| (stream, end.fd())))
+    }
+
+    // Drain buffered data and EOF before reaping, but return to deadlines
+    // even if a child continually refills its output. Empty bytes mean EOF.
+    fn read_ready<'s>(
+        &mut self,
+        stream: Stream,
+        buf: &mut [u8],
+        mut consume: impl FnMut(&[u8]) -> Result<(), PoolError>,
+    ) -> Result<(), DriverError<'s>> {
+        let slot = match stream {
+            Stream::Report => &mut self.report,
+            Stream::Output => &mut self.output,
+        };
+        let fd = slot.as_ref().expect("each open stream is polled once").fd();
+        for _ in 0..16 {
+            match io::read(fd, buf) {
+                Ok(0) => {
+                    *slot = None;
+                    return consume(&[]).map_err(DriverError::Pool);
+                }
+                Ok(n) => consume(&buf[..n]).map_err(DriverError::Pool)?,
+                Err(Errno::Intr) => continue,
+                Err(Errno::Again) => break,
+                Err(err) => return Err(sys_err("read(test child's pipe)", err, None)),
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn poll_sources_skip_closed_streams_and_drop_remaining_descriptors_on_error() {
+    let [report, report_write] = pipe(Some(1)).unwrap();
+    let [output, output_write] = pipe(Some(1)).unwrap();
+    let mut pipes = Pipes { child: ChildId(1), report: Some(report), output: Some(output) };
+    let mut buf = [0; 1];
+    pipes.read_ready(Stream::Output, &mut buf, |_| panic!("empty live pipe")).unwrap();
+    drop(report_write);
+    pipes.read_ready(Stream::Report, &mut buf, |bytes| {
+        assert!(bytes.is_empty());
+        Ok(())
+    }).unwrap();
+    assert!(pipes.streams().map(|(stream, _)| stream).eq([Stream::Output]));
+    assert_eq!(io::write(output_write.fd(), &[1; 17]), Ok(17));
+    let mut read = 0;
+    pipes.read_ready(Stream::Output, &mut buf, |bytes| {
+        read += bytes.len();
+        Ok(())
+    }).unwrap();
+    assert_eq!(read, 16, "yield to deadlines with bytes still queued");
+    // Observe drop from the read side. Darwin need not register a write
+    // filter for a poll slot with an empty interest mask.
+    let [probe, writer] = pipe(None).unwrap();
+    pipes.report = Some(writer);
+    assert_eq!(io::read(probe.fd(), &mut buf), Err(Errno::Again));
+    drop(pipes);
+    assert_eq!(io::read(probe.fd(), &mut buf), Ok(0));
 }
 
 /// The self-pipe and the `SIGCHLD` handler that writes it, for one [`run`]; dropping it puts
 /// the default disposition back and closes both ends.
 struct Wake {
-    ends: [c_int; 2],
+    ends: [io::OwnedFd; 2],
 }
 
 impl Wake {
     fn new<'s>() -> Result<Wake, DriverError<'s>> {
-        let wake = Wake { ends: pipe(None)? };
-        parent_end(wake.ends[0], None)?;
-        parent_end(wake.ends[1], None)?;
-        WAKE.store(wake.ends[1], Ordering::Relaxed);
+        let ends = pipe(None)?;
+        parent_end(ends[1].fd(), None)?;
+        let wake = Wake { ends };
+        WAKE.store(wake.ends[1].fd().raw(), Ordering::Relaxed);
         let mut action = signal::sigaction::DEFAULT;
         action.sa_sigaction = on_child as extern "C" fn(c_int) as usize;
         action.sa_flags = signal::SA_RESTART | signal::SA_NOCLDSTOP;
@@ -276,10 +375,6 @@ impl Drop for Wake {
         // SAFETY: restore default disposition first, so no handler writes a closed descriptor.
         let _ = unsafe { signal::set_handler(signal::SIGCHLD, signal::SIG_DFL) };
         WAKE.store(-1, Ordering::Relaxed);
-        // SAFETY: this `Wake` exclusively owns both pipe ends opened in `Wake::new`.
-        let _ = io::close(unsafe { io::OwnedFd::from_raw(self.ends[0]) });
-        // SAFETY: as above.
-        let _ = io::close(unsafe { io::OwnedFd::from_raw(self.ends[1]) });
     }
 }
 
@@ -301,13 +396,13 @@ pub fn run<'s, S: Suite>(
         pool.ask(one.row, one.test, one.budget).map_err(DriverError::Pool)?;
     }
     let wake_guard = Wake::new()?;
-    let wake = wake_guard.ends;
+    let wake = wake_guard.ends[0].fd();
 
     let mut gate = Gate::new();
     let mut effects = guard(cap::Vec::<Effect>::new(), alloc);
     let mut pipes = guard(cap::Vec::new(), alloc);
     let mut polled = guard(cap::Vec::new(), alloc);
-    let mut polled_fds = guard(cap::Vec::new(), alloc);
+    let mut sources = guard(cap::Vec::new(), alloc);
     let mut buf = [0u8; 64 * 1024];
     loop {
         let now = read_clock(clock)?;
@@ -350,15 +445,14 @@ pub fn run<'s, S: Suite>(
         }
 
         polled.clear();
-        polled_fds.clear();
-        polled.push(io::PollFd::new(Fd::new(wake[0]), io::PollEvents::IN));
-        polled_fds.push(wake[0]);
-        for one in pipes.iter() {
-            for fd in [one.report, one.output] {
-                if fd >= 0 {
-                    polled.push(io::PollFd::new(Fd::new(fd), io::PollEvents::IN));
-                    polled_fds.push(fd);
-                }
+        sources.clear();
+        polled.push(io::PollFd::new(wake, io::PollEvents::IN));
+        sources.push(None);
+        // Pipe indices stay valid until compaction after this poll batch.
+        for (index, one) in pipes.iter().enumerate() {
+            for (stream, fd) in one.streams() {
+                polled.push(io::PollFd::new(fd, io::PollEvents::IN));
+                sources.push(Some((index, stream)));
             }
         }
         let until = pool.next_wake();
@@ -373,45 +467,35 @@ pub fn run<'s, S: Suite>(
         let polled_result = io::poll(polled.as_mut_slice(), Some(timeout));
         waits.woke();
         match polled_result {
-            Ok(_) | Err(Errno::Intr) => {}
+            Ok(_) => {}
+            // Interrupted polls provide no valid readiness batch. Rebuild
+            // the slots and deadline before draining pipes and reaping.
+            Err(Errno::Intr) => continue,
             Err(err) => return Err(sys_err("poll", err, None)),
         }
         let now = read_clock(clock)?;
-        for (slot, &fd) in polled.iter().zip(polled_fds.iter()) {
+        for (slot, &source) in polled.iter().zip(sources.iter()) {
             if slot.found() == io::PollEvents::NONE {
                 continue;
             }
-            if fd == wake[0] {
+            let Some((index, stream)) = source else {
                 // Drains the non-blocking self-pipe into `buf`.
-                while matches!(io::read(Fd::new(wake[0]), &mut buf), Ok(n) if n > 0) {}
+                while matches!(io::read(wake, &mut buf), Ok(n) if n > 0) {}
                 continue;
-            }
-            let Some(one) = pipes.iter_mut().find(|one| one.report == fd || one.output == fd) else { continue };
-            let stream = if one.report == fd { Stream::Report } else { Stream::Output };
-            loop {
-                match io::read(Fd::new(fd), &mut buf) {
-                    Ok(0) => {
-                        // SAFETY: closes the descriptor read to its end; not used again.
-                        let _ = io::close(unsafe { io::OwnedFd::from_raw(fd) });
-                        match stream {
-                            Stream::Report => one.report = -1,
-                            Stream::Output => one.output = -1,
-                        }
-                        pool.closed(one.child, stream, now).map_err(DriverError::Pool)?;
-                        break;
-                    }
-                    Ok(got) => {
-                        pool.bytes(one.child, stream, &buf[..got], now, &mut effects).map_err(DriverError::Pool)?;
-                    }
-                    Err(Errno::Intr) => continue,
-                    Err(Errno::Again) => break,
-                    Err(err) => return Err(sys_err("read(test child's pipe)", err, None)),
+            };
+            let one = &mut pipes[index];
+            let child = one.child;
+            one.read_ready(stream, &mut buf, |bytes| {
+                if bytes.is_empty() {
+                    pool.closed(child, stream, now)
+                } else {
+                    pool.bytes(child, stream, bytes, now, &mut effects)
                 }
-            }
+            })?;
         }
         let mut kept = 0;
         for at in 0..pipes.len() {
-            if pipes[at].report >= 0 || pipes[at].output >= 0 {
+            if pipes[at].report.is_some() || pipes[at].output.is_some() {
                 pipes.swap(kept, at);
                 kept += 1;
             }
@@ -445,20 +529,17 @@ fn fork_one<'s, S: Suite>(
     alloc: Alloc<'_>,
 ) -> Result<Pipes, DriverError<'s>> {
     let mut child = Child::new(suite.spec(row), alloc).map_err(|error| DriverError::Spec { row, error })?;
-    let report = pipe(Some(row))?;
-    let output = pipe(Some(row))?;
+    let [report, report_write] = pipe(Some(row))?;
+    let [output, output_write] = pipe(Some(row))?;
     let proof = gate.check(threads()?).map_err(DriverError::Fork)?;
     let pid = fork(proof, row)?;
     if pid == 0 {
         // The child. The zygote's descriptors (its self-pipe, the other children's pipes, the
         // read ends here) are closed by the descriptors step: every one above 3.
-        child_main(suite, row, &mut child, report[1], output[1], alloc);
+        child_main(suite, row, &mut child, report_write.fd().raw(), output_write.fd().raw(), alloc);
     }
     // The write ends are the child's now; close the zygote's copies so EOF arrives when the child's do.
-    // SAFETY: `report[1]` and `output[1]` are owned by the parent from `pipe` above.
-    let _ = io::close(unsafe { io::OwnedFd::from_raw(report[1]) });
-    // SAFETY: as above.
-    let _ = io::close(unsafe { io::OwnedFd::from_raw(output[1]) });
+    drop((report_write, output_write));
     // The child sets its own group first; this closes the window before it does. ESRCH: it has
     // already ended; EACCES: it already ran `exec` (a test that replaced itself) after its own
     // `setpgid`. Both leave the group as it must be.
@@ -467,9 +548,7 @@ fn fork_one<'s, S: Suite>(
             return Err(sys_err("setpgid", err, Some(row)));
         }
     }
-    parent_end(report[0], Some(row))?;
-    parent_end(output[0], Some(row))?;
-    Ok(Pipes { child: ChildId(pid as u32), report: report[0], output: output[0] })
+    Ok(Pipes { child: ChildId(pid as u32), report: Some(report), output: Some(output) })
 }
 
 // In a child.
@@ -520,7 +599,7 @@ fn write_all(fd: c_int, mut bytes: &[u8]) {
         match io::write(fd, bytes) {
             Ok(wrote) if wrote > 0 => bytes = &bytes[wrote..],
             Err(Errno::Intr) => continue,
-            _ => {
+            Ok(_) | Err(_) => {
                 // The pipe's reader is gone (the zygote ended): nothing can hear this child.
                 return;
             }
@@ -659,7 +738,7 @@ extern "C" fn on_stacks(_: c_int) {
     }
     let mut message = [0u8; STACKS_CAP];
     if let Ok(len) = wire::encode_stacks_into(ROW.load(Ordering::Relaxed), &frames[..count], &mut message) {
-        write_all(3, &message[..len]);
+        signal_write(3, &message[..len]);
     }
 }
 

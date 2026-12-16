@@ -390,7 +390,7 @@ pub fn object(batch: &[Code<'_>], arch: Arch, lines: &impl Lines) -> Result<cap:
     let shoff = at;
     let (lo, hi) = match (batch.first(), batch.last()) {
         (Some(first), Some(last)) => (first.at, last.at + u64::from(last.len)),
-        _ => (0, 0),
+        (None, None) | (None, Some(_)) | (Some(_), None) => (0, 0),
     };
     let em = match arch {
         Arch::Arm64 => c::EM_AARCH64,

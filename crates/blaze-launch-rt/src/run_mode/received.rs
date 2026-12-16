@@ -49,7 +49,7 @@ pub enum SentRefused {
     TotalChanged { total: u64, was: u64 },
     /// A part of this record while record `assembling` is not whole.
     Interleaved { assembling: RecordId },
-    /// Another message came while the record had `got` of its `total` bytes.
+    /// Another message or EOF arrived after only `got` of the record's `total` bytes.
     Partial { got: u64, total: u64 },
     /// The record is held already: the parent sends each record once a run.
     Again,
@@ -75,7 +75,7 @@ impl fmt::Display for SentRefused {
                 write!(f, "a part of it came while record {} is not whole (a record's parts come together)", Short(&assembling.0))
             }
             SentRefused::Partial { got, total } => {
-                write!(f, "another message came when {got} of its {total} bytes had (the record was cut short)")
+                write!(f, "the record was cut short after {got} of its {total} bytes")
             }
             SentRefused::Again => write!(f, "it was sent a second time (the parent sends a record once a run)"),
             SentRefused::HeldFull { total, held } => write!(

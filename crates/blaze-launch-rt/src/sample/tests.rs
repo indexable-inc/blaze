@@ -98,6 +98,20 @@ fn frame_case(tape: &Tape, plant: FramePlant) -> Result<(), Broke> {
     Ok(())
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+#[test]
+fn reserved_but_unreadable_words_are_missing_samples() {
+    let absent = Bounds { low: 0, high: 4096 };
+    let entry = super::capture(Regs { pc: 4, fp: 8, lr: 0 }, absent, absent, 1, &super::Direct);
+    assert_eq!((entry.frame_ret, entry.word), (0, 0));
+
+    let frame = [0u64, 0x1234_5678_9abc_def0];
+    let fp = frame.as_ptr() as u64;
+    let stack = Bounds { low: fp, high: fp + 16 };
+    let entry = super::capture(Regs { pc: fp + 8, fp, lr: 0 }, stack, stack, 1, &super::Direct);
+    assert_eq!((entry.frame_ret, entry.word), (frame[1], 0x9abc_def0));
+}
+
 /// Prints `test sample::tests::a_frame_is_read_only_inside_its_bounds ... ok`.
 #[test]
 fn a_frame_is_read_only_inside_its_bounds() {
@@ -164,6 +178,24 @@ fn the_pace_keeps_its_period_deadline_and_maximum() {
     blaze_sim::check(Config::cases(512), pace_case);
 }
 
+#[test]
+fn registration_fills_in_linear_probes_and_finds_released_slots() {
+    let slots = [const { Cell::new(false) }; 31];
+    let cursor = core::sync::atomic::AtomicUsize::new(0);
+    let probes = Cell::new(0);
+    let claim = |slot: &Cell<bool>| {
+        probes.set(probes.get() + 1);
+        !slot.replace(true)
+    };
+    for _ in 0..slots.len() {
+        assert!(super::claim_slot(&slots, &cursor, claim).is_some());
+    }
+    assert_eq!(probes.get(), slots.len());
+    assert!(super::claim_slot(&slots, &cursor, claim).is_none());
+    slots[0].set(false);
+    assert_eq!(super::claim_slot(&slots, &cursor, claim).map(|(at, _)| at), Some(0));
+}
+
 /// A pass the budget cuts short is continued by the next, so every thread is sampled as often.
 /// Expected: passes. Fails if `resume_at` is ignored (threads 0 and 1 would take every sample).
 #[test]
@@ -205,6 +237,27 @@ fn the_ring_keeps_order_and_counts_what_it_drops() {
     assert_eq!(Ring::try_new_in(0, Global).err(), Some(SampleError::Zero { what: "the sample ring's capacity" }));
 }
 
+#[test]
+fn drain_leaves_samples_published_by_its_callback_for_the_next_pass() {
+    let ring = Ring::try_new_in(1, Global).expect("one slot");
+    let entry = || SampleEntry { pc: 1, lr: 0, fp: 0, frame_ret: 0, word: 0, thread: 1 };
+    assert!(ring.push(entry()));
+    assert_eq!(ring.drain(|sample| {
+        assert_eq!(sample.pc, 1);
+        assert!(ring.push(SampleEntry { pc: 2, ..sample }));
+    }), 1);
+    assert_eq!(ring.pop().expect("next pass").pc, 2);
+
+    let ring = Ring::try_new_in(2, Global).expect("two slots");
+    assert!(ring.push(entry()));
+    assert!(ring.push(entry()));
+    assert_eq!(ring.drain(|sample| {
+        assert!(ring.pop().is_some());
+        assert!(ring.push(SampleEntry { pc: 3, ..sample }));
+    }), 1);
+    assert_eq!(ring.pop().expect("refill after nested pop").pc, 3);
+}
+
 /// The plan's checks and its Linux tick count. Expected: passes.
 #[test]
 fn the_plan_refuses_zero_and_counts_ticks() {
@@ -225,11 +278,38 @@ fn the_plan_refuses_zero_and_counts_ticks() {
 fn every_sampler_symbol_resolves() {
     use blaze_sys::posix::thread::{RTLD_DEFAULT, symbol};
 
-    for (name, why) in super::macos::SYMBOLS {
+    for (name, why) in super::macos::SYMBOLS.into_iter().chain([super::macos::READ_SYMBOL]) {
         // SAFETY: RTLD_DEFAULT searches the images this process has loaded.
         let found = unsafe { symbol(RTLD_DEFAULT, name) };
         assert!(found.is_some(), "{name:?} is gone from this macOS; the sampler uses it for: {why}");
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn ended_threads_return_their_ports_without_another_pass() {
+    let threads = super::macos::Threads::try_new_in(1, Global).expect("one thread slot");
+    for index in 0..16 {
+        let ticket = threads.register_current(index).expect("previous slot was released");
+        threads.try_end(ticket).expect("give the thread port back");
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn ending_during_a_failed_sample_defers_reuse_until_unpin() {
+    let threads = super::macos::Threads::try_new_in(1, Global).expect("one thread slot");
+    let ticket = threads.register_current(1).expect("first registration");
+    let failure = SampleError::Kernel { call: "thread_get_state", code: 5, thread: 1 };
+    let result = threads.with_pinned_port(0, |_, _, index| {
+        assert_eq!(index, 1);
+        threads.try_end(ticket).expect("pass takes cleanup");
+        assert!(matches!(threads.register_current(2), Err(SampleError::Full { capacity: 1 })));
+        Err::<(), _>(failure)
+    });
+    assert_eq!(result, Err(failure));
+    let next = threads.register_current(3).expect("error path unpinned the old port");
+    threads.try_end(next).expect("release the replacement port");
 }
 
 /// STARTS A SAMPLER: the control thread (this test's) samples a spinning thread twenty times, one
@@ -293,7 +373,10 @@ fn macos_sampler_samples_a_running_thread_and_resumes_it() {
         });
         assert!(summary.taken >= 1, "no sample taken: {summary:?}");
         assert_eq!(seen + ring.dropped(), summary.taken, "{summary:?}");
-        assert!(framed >= 1, "no entry read its frame record: {seen} entries");
+        // x86-64 code may omit the frame pointer.
+        if cfg!(target_arch = "aarch64") {
+            assert!(framed >= 1, "no entry read its frame record: {seen} entries");
+        }
     });
 }
 

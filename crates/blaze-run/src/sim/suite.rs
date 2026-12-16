@@ -72,6 +72,35 @@ fn affected_is_exactly_the_tests_that_entered_a_changed_body() {
 }
 
 #[test]
+fn reverse_declarations_and_replacements_keep_only_unrecorded_and_changed_tests() {
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        let mut tests = Tests::new();
+        let id = |n: u8| TestId([n; 32]);
+        for n in (0..=255u8).rev() {
+            tests.declare(id(n));
+            if n != 5 {
+                tests.record(id(n), Verdict::Failed, &[body(1)]);
+                if n != 17 {
+                    tests.record(id(n), Verdict::Passed, &[body(2)]);
+                }
+            }
+            tests.declare(id(n));
+        }
+        assert_eq!(tests.verdict(id(5)), None);
+        assert_eq!(tests.verdict(id(17)), Some(Verdict::Failed));
+        assert_eq!(tests.verdict(id(22)), Some(Verdict::Passed));
+        let mut got = LinearGuard::new(CapVec::new(), |ids: CapVec<TestId>| ids.drop_with(alloc));
+        got.push(id(99));
+        tests.affected(&[body(1), body(1)], &mut got);
+        assert_eq!(got.as_slice(), &[id(99), id(5), id(17)]);
+        tests.record(id(5), Verdict::Passed, &[]);
+        tests.affected(&[], &mut got);
+        assert_eq!(got.len(), 3);
+    }
+}
+
+#[test]
 fn the_oracle_catches_postings_kept_from_an_old_record() {
     control(Config::cases(4000), Plant::None, Plant::StalePostings, "affected gave", run);
 }
@@ -104,4 +133,20 @@ fn entered_reads_the_bitmaps_and_what_optimized_bodies_inlined() {
         let want: Vec<CodeId> = want.into_iter().collect();
         oracle(got.as_slice() == want.as_slice(), || format!("entered gave {:?}, wanted {want:?}", got.as_slice()))
     });
+}
+
+#[test]
+fn threads_marking_the_same_slot_expand_its_inlined_bodies_once() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut got = LinearGuard::new(CapVec::new(), |ids: CapVec<CodeId>| ids.drop_with(alloc));
+    let calls = core::cell::Cell::new(0);
+    let inlined = [body(1), body(2)];
+    with alloc = alloc {
+        entered(&[SlotId(0); 128], &[body(0)], |_| {
+            calls.set(calls.get() + 1);
+            inlined.as_slice()
+        }, &mut got);
+    }
+    assert_eq!(calls.get(), 1);
+    assert_eq!(got.as_slice(), &[body(0), body(1), body(2)]);
 }

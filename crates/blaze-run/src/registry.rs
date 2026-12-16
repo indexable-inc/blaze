@@ -242,10 +242,7 @@ impl Registry {
             }
             let now = processes.start_of(entry.name.pid);
             #[cfg(test)]
-            let alive = match self.plant {
-                Plant::PidOnly => now.is_some(),
-                _ => now == Some(entry.name.start),
-            };
+            let alive = if self.plant == Plant::PidOnly { now.is_some() } else { now == Some(entry.name.start) };
             #[cfg(not(test))]
             let alive = now == Some(entry.name.start);
             if alive {

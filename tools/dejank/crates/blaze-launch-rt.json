@@ -1,8 +1,8 @@
 {
   "crate": "blaze-launch-rt",
-  "status": "dirty",
-  "wave": 2,
-  "last_pr": 3880,
+  "status": "clean",
+  "wave": 3,
+  "last_pr": 3921,
   "fixed": [
     {
       "pr": 3867,
@@ -30,16 +30,85 @@
         "crates/blaze-launch-rt/src/sample/linux.rs",
         "crates/blaze-launch-rt/src/signals.rs"
       ]
+    },
+    {
+      "pr": 3921,
+      "lane": "H62",
+      "severity": "P0",
+      "summary": "Order code placement, icache sync, unwind registration, and AArch64 acquire loads before publishing executable pointers",
+      "mechanism": "Completed placement, instruction-cache invalidation, and unwind registration prior to publishing callable slot/body pointers in run_mode.rs and embed.rs, and emitted AArch64 LDAR acquire loads in arch.rs thunks, resolvers, and commit gates.",
+      "files": [
+        "crates/blaze-launch-rt/src/arch.rs",
+        "crates/blaze-launch-rt/src/embed.rs",
+        "crates/blaze-launch-rt/src/run_mode.rs"
+      ]
+    },
+    {
+      "pr": 3921,
+      "lane": "H62",
+      "severity": "P0",
+      "summary": "Harden hot-patch retreat, OSR frame/sigmask safety, fault-handler chaining, bin_remap storage, stack sampling, and telemetry ring publication",
+      "mechanism": "Preserved ABI sig_hash and retreated affected inliners before hot-patch commit in run_mode.rs/received.rs; bounded OSR frame accesses and initialized sigmask storage in signals.rs; serialized fault-handler install without self-chaining in fault_report.rs; initialized bin_remap storage; guarded kernel stack reads and handler lifetimes in sample/{linux,macos}.rs; used atomic Release/Acquire header publication, single-pointer reader pinning, and CAS cell ownership in telemetry.rs.",
+      "files": [
+        "crates/blaze-launch-rt/src/run_mode.rs",
+        "crates/blaze-launch-rt/src/run_mode/bin_remap.rs",
+        "crates/blaze-launch-rt/src/run_mode/fault_report.rs",
+        "crates/blaze-launch-rt/src/run_mode/received.rs",
+        "crates/blaze-launch-rt/src/sample/linux.rs",
+        "crates/blaze-launch-rt/src/sample/macos.rs",
+        "crates/blaze-launch-rt/src/signals.rs",
+        "crates/blaze-launch-rt/src/telemetry.rs"
+      ]
+    },
+    {
+      "pr": 3921,
+      "lane": "H62",
+      "severity": "P1",
+      "summary": "Fix binary-format/relocation bounds, quadratic scans, poll/SHM/TLS/viewer/zygote resource handling, and Stage-0 hygiene across all 86 files",
+      "mechanism": "Added checked arithmetic, alignment, overlap, and unwind/static validation in bzex.rs, native_lib.rs, records.rs, drive.rs, run_mode.rs, and thread_locals.rs; eliminated quadratic scans in overlay.rs, observe.rs, zygote.rs, stub_wait.rs, run_mode.rs, bin_remap.rs, and sample/attribute.rs; propagated poll-page reservation errors in poll.rs/run_mode.rs; rejected non-fresh SHM rings and invalid completion addresses in shm_jit_ring.rs; fixed TLS key publication/cleanup in threads.rs/tls.rs, bounded sample ring drains, fixed viewer locking/fd ownership, and preserved signal-handler errno.",
+      "files": [
+        "crates/blaze-launch-rt/src/bzex.rs",
+        "crates/blaze-launch-rt/src/drive.rs",
+        "crates/blaze-launch-rt/src/native_lib.rs",
+        "crates/blaze-launch-rt/src/observe.rs",
+        "crates/blaze-launch-rt/src/overlay.rs",
+        "crates/blaze-launch-rt/src/poll.rs",
+        "crates/blaze-launch-rt/src/records.rs",
+        "crates/blaze-launch-rt/src/run_mode.rs",
+        "crates/blaze-launch-rt/src/run_mode/in_process.rs",
+        "crates/blaze-launch-rt/src/run_mode/thread_locals.rs",
+        "crates/blaze-launch-rt/src/sample/attribute.rs",
+        "crates/blaze-launch-rt/src/sample/ring.rs",
+        "crates/blaze-launch-rt/src/shm_jit_ring.rs",
+        "crates/blaze-launch-rt/src/stub_wait.rs",
+        "crates/blaze-launch-rt/src/threads.rs",
+        "crates/blaze-launch-rt/src/tls.rs",
+        "crates/blaze-launch-rt/src/viewer.rs",
+        "crates/blaze-launch-rt/src/viewer/pump.rs",
+        "crates/blaze-launch-rt/src/viewer/resources.rs",
+        "crates/blaze-launch-rt/src/viewer/watch.rs",
+        "crates/blaze-launch-rt/src/zygote.rs"
+      ]
     }
   ],
-  "open": [],
+  "open": [
+    {
+      "severity": "P2",
+      "summary": "Promotion replies lack an originating edit generation and blaze-cli hot_reload derives some ABI hashes from symbol identity",
+      "files": [
+        "crates/blaze-launch-rt/src/run_mode.rs"
+      ],
+      "blocked_by": "blaze-cli / blaze-run wire protocol"
+    }
+  ],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Two waves landed (#3867, #3880); awaiting final clean sign-off."
+    "notes": "All 86 files audited across three waves (#3867, #3880, #3921); runtime execution, JIT publication, signals, sampling, telemetry, and viewer drivers belong together."
   },
   "conclusions": [
     "Exec layout overflow, gate retirement race, Linux AArch64 FP OSR, and SHM ring extent checks are fixed (#3867).",
-    "Hot-patch sig_hash + atomic batching, disarm_poll_page, stat_fd mmap bounds, and Dekker Linux timer shutdown are fixed (#3880)."
+    "Hot-patch sig_hash + atomic batching, disarm_poll_page, stat_fd mmap bounds, and Dekker Linux timer shutdown are fixed (#3880).",
+    "Full 86/86 file audit complete with icache/unwind publication order, AArch64 LDAR, telemetry ring lifetime/CAS safety, OSR/signal/sampling hardening, and O(N^2) removal (#3921)."
   ]
 }

@@ -118,8 +118,115 @@ fn child() {
             read(unmapped_page());
             panic!("the read of an unmapped page returned");
         }
-        _ => panic!("{CASE} names no case: {case:?}"),
+        Some("native-mask") => {
+            native_mask();
+            os::exit_now(42)
+        }
+        Some("reset-error") => {
+            super::required::<()>(os::SIGBUS, b"restoring default action", Err(blaze_sys::Errno::Inval));
+            panic!("a failed reset returned");
+        }
+        Some(_) | None => panic!("{CASE} names no case: {case:?}"),
     }
+}
+
+#[test]
+fn only_uninstalled_alt_stacks_release_their_mapping() {
+    let error = super::failed("sigaltstack", blaze_sys::Errno::NoMem);
+    let mut unmapped = false;
+    assert_eq!(super::finish_alt_stack(Err(error), || {
+        unmapped = true;
+        Ok(())
+    }), Err(super::failed("sigaltstack", blaze_sys::Errno::NoMem)));
+    assert!(unmapped);
+    assert_eq!(super::finish_alt_stack(Ok(()), || panic!("released a live stack")), Ok(()));
+}
+
+#[test]
+fn a_failed_default_reset_stops_instead_of_retrying_the_fault() {
+    let (status, err) = run("reset-error");
+    assert_eq!(status.code(), Some(70));
+    assert!(err.contains("SIGBUS failed while restoring default action errno="), "{err}");
+}
+
+#[test]
+fn action_update_blocks_unrelated_handlers_and_restores_the_mask() {
+    let mask = || os::set_mask(os::SIG_BLOCK, &os::SIGSET_EMPTY).expect("read mask");
+    let before = mask();
+    let during = super::with_blocked(os::SIGBUS, &os::full_set(), mask);
+    assert_eq!(mask(), before);
+    #[cfg(target_os = "linux")]
+    let bits = during.0;
+    #[cfg(target_os = "macos")]
+    let bits = u64::from(during);
+    for sig in [os::SIGBUS, os::SIGSEGV, os::SIGUSR1] {
+        assert_ne!(bits & (1u64 << (sig - 1)), 0);
+    }
+}
+
+#[test]
+fn sigaction_accepts_only_initialized_native_fields_and_rejects_sig_err() {
+    // PROGRAM is process-wide. Avoid replacing another test's SIGBUS action.
+    let (status, err) = run("native-mask");
+    assert_eq!(status.code(), Some(42), "{status}: {err}");
+}
+
+fn native_mask() {
+    let mut input = core::mem::MaybeUninit::<ProgramAction>::uninit();
+    let act = input.as_mut_ptr();
+    let mut old = core::mem::MaybeUninit::<ProgramAction>::uninit();
+    // SAFETY: write all public action fields. The unused C mask tail and
+    // sa_restorer deliberately remain uninitialized, as may old on entry.
+    unsafe {
+        (&raw mut (*act).sa_sigaction).write(os::SIG_IGN);
+        (&raw mut (*act).sa_flags).write(os::SA_RESTART);
+        (&raw mut (*act).sa_mask).cast::<os::sigset_t>().write(os::full_set());
+        assert_eq!(super::MASK_WORDS, 1);
+        assert_eq!(sigaction(os::SIGBUS, act, old.as_mut_ptr()), 0);
+        let original = old.assume_init();
+        let mut previous = core::mem::MaybeUninit::<ProgramAction>::uninit();
+        (&raw mut (*act).sa_sigaction).write(os::SIG_ERR);
+        assert_eq!(sigaction(os::SIGBUS, act, ptr::null_mut()), -1);
+        assert_eq!(super::errno(), i32::from(blaze_sys::Errno::Inval.raw()));
+        assert_eq!(sigaction(os::SIGBUS, &original, previous.as_mut_ptr()), 0);
+        let previous = previous.assume_init();
+        assert_eq!(previous.sa_sigaction, os::SIG_IGN);
+        assert_eq!(previous.sa_flags, os::SA_RESTART);
+        assert_eq!((&raw const previous.sa_mask).cast::<os::sigset_t>().read(), os::full_set());
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn osr_reads_only_the_fast_frame_and_spills_only_off_the_signal_stack() {
+    use crate::poll::StackMemory;
+    let mut words = [1u64, 2, 3, 4, 5, 6];
+    let base = words.as_mut_ptr() as u64;
+    let mut stack = super::SignalStack { new_sp: base, sp: base + 16, fp: base + 32 };
+    assert_eq!(stack.read(base + 8), None);
+    assert_eq!(stack.read(base + 16), Some(3));
+    assert_eq!(stack.read(base + 24), Some(4));
+    assert_eq!(stack.read(base + 32), None);
+    assert_eq!(stack.read(u64::MAX - 7), None);
+    assert_eq!(stack.write(base + 16, 9), None);
+    assert_eq!(stack.write(base + 8, 9), Some(()));
+    assert_eq!(words, [1, 9, 3, 4, 5, 6]);
+
+    let mut alt = os::stack_t::DISABLED;
+    alt.ss_flags = 0;
+    alt.ss_sp = 0x8000 as *mut c_void;
+    alt.ss_size = 0x1000;
+    let mut stack = super::SignalStack { new_sp: 0x2010, sp: 0x2020, fp: 0x2100 };
+    assert!(stack.can_spill(0x8100, &alt));
+    assert!(!stack.can_spill(0x1900, &alt));
+    assert!(!stack.can_spill(0x8100, &os::stack_t::DISABLED));
+    stack.new_sp = 0x2018;
+    assert!(!stack.can_spill(0x8100, &alt));
+    stack.new_sp = 0x1ff0;
+    assert!(!stack.can_spill(0x8100, &alt));
+    stack.new_sp = 0x8010;
+    stack.sp = 0x8020;
+    assert!(!stack.can_spill(0x8100, &alt));
 }
 
 /// Runs `case` in a child; its exit and its stderr.

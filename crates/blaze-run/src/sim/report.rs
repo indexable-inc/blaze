@@ -96,6 +96,21 @@ fn the_summary_is_equal_bytes_whatever_order_tests_ended_in() {
 }
 
 #[test]
+fn not_run_ids_are_unique_even_when_paths_differ() {
+    use crate::report::{NotRun, ReportError, summary_with};
+
+    let first = NotRun { test: test_id(0), path: "a", why: "no runner" };
+    let rows = [first, NotRun { test: test_id(1), path: "b", ..first }, NotRun { path: "c", ..first }];
+    let mut out = String::new();
+    let alloc = blaze_own::testing::heap().alloc();
+    assert_eq!(
+        summary_with(&mut out, Style::json(), &[], 0, &[], &rows, alloc),
+        Err(ReportError::TwoEntries { test: first.test })
+    );
+    assert!(out.is_empty());
+}
+
+#[test]
 fn the_summary_says_each_count() {
     let text = render(Style::text(80, false), &entries(), &findings(), 2);
     assert_eq!(

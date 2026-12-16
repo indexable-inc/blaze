@@ -279,9 +279,7 @@ impl<const N: usize> JitCodeTable<N> {
         }
         let active = &self.entries[..self.len];
         let pos = active.partition_point(|existing| existing.pc_start < entry.pc_start);
-        if let Some(prev_idx) = pos.checked_sub(1)
-            && self.entries[prev_idx].pc_end > entry.pc_start
-        {
+        if pos > 0 && self.entries[pos - 1].pc_end > entry.pc_start {
             return Err(CodeTableError::Overlap {
                 pc_start: entry.pc_start,
                 pc_end: entry.pc_end,
@@ -768,9 +766,7 @@ pub fn walk_jit_frames(
     }
 
     let mut n = 0usize;
-    if let Some(pc) = fault_pc
-        && pc != 0
-    {
+    if let Some(pc) = fault_pc.filter(|&pc| pc != 0) {
         out[n] = WalkedFrame {
             pc,
             fp: initial_fp,
@@ -1106,7 +1102,7 @@ pub fn analyze_crash_frames(
         (Some((lo, hi)), None) if fault_class == FaultClass::StackGuardPage && hi > lo => {
             u64::try_from(hi - lo).unwrap_or(u64::MAX)
         }
-        _ => total_frame_bytes,
+        (None, _) | (Some(_), Some(_)) | (Some(_), None) => total_frame_bytes,
     };
 
     CrashAnalysis {
@@ -1233,8 +1229,8 @@ pub fn format_crash_report(
     w.str(analysis.fault_class.hint());
     w.str(")\n");
 
-    if analysis.fault_class == FaultClass::StackGuardPage
-        && let Some(ref offender) = analysis.top_offender
+    if let (FaultClass::StackGuardPage, Some(offender)) =
+        (analysis.fault_class, analysis.top_offender.as_ref())
     {
         w.str("stack overflow: ");
         w.human_bytes(analysis.stack_used_bytes);

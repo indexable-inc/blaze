@@ -83,6 +83,30 @@ fn bytes_of(e: Emitted<'static>, alloc: Alloc<'static>) -> RecordBytes<'static> 
     encoded(&sealed, alloc)
 }
 
+#[test]
+fn text_append_fits_both_the_wire_count_and_host_slice() {
+    use super::declared::text_range;
+    let limit = usize::try_from(isize::MAX).unwrap().min(usize::try_from(u32::MAX).unwrap());
+    let too_large = Err(FormError::TooLarge { what: "names' text" });
+    assert_eq!(text_range(limit - 1, 1), Ok((u32::try_from(limit - 1).unwrap(), 1)));
+    assert_eq!(text_range(limit, 1), too_large);
+    assert_eq!(text_range(usize::MAX, 1), too_large);
+}
+
+#[test]
+fn duplicate_declarations_require_valid_and_equal_name_bytes() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut e = record(&[0, 0, 5], alloc);
+    let symbol = e.declared[0].symbol;
+    e.declared[1].at = u32::MAX;
+    assert_eq!(seal(e).err(), Some(FormError::DeclaredText { symbol }));
+
+    let mut e = record(&[0, 0, 5], alloc);
+    let at = usize::try_from(e.declared[1].at).unwrap();
+    e.text[at] ^= 1;
+    assert_eq!(seal(e).err(), Some(FormError::DeclaredTwice { symbol }));
+}
+
 /// Prints `bzcode03: the declared section round-trips; two insertion orders write equal bytes`.
 /// Fails if the section is not written, read or sealed alike, if the seal keeps the producer's
 /// order (rule 25), or if a row's kind, item or name comes back other than it went in.

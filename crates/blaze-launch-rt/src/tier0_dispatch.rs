@@ -468,21 +468,15 @@ impl Tier0DispatchRuntime {
             |done, _native_addr| {
                 // Written BEFORE `slot_words[slot_idx].store(addr, Release)` so any reader
                 // observing `slot_word != 0` via `Acquire` is guaranteed to see `done.epoch`.
-                if let Ok(idx) = usize::try_from(done.slot_idx)
-                    && let Some(meta) = self.slot_meta.get(idx)
-                {
-                    meta.epoch.store(done.epoch, Ordering::Relaxed);
-                }
+                // The ring checked this index against slot_words. Both arrays
+                // are allocated together at the same length in try_from_ring.
+                self.slot_meta[done.slot_idx as usize].epoch.store(done.epoch, Ordering::Relaxed);
             },
             |done, _native_addr| {
                 // Written AFTER `slot_words[slot_idx].store(addr, Release)` and BEFORE
                 // `clear_pending(done.slot_idx)` so `PHASE_NATIVE` never precedes a non-zero
                 // `slot_word` and always precedes clearing the pending bit.
-                if let Ok(idx) = usize::try_from(done.slot_idx)
-                    && let Some(meta) = self.slot_meta.get(idx)
-                {
-                    meta.phase.store(PHASE_NATIVE, Ordering::Release);
-                }
+                self.slot_meta[done.slot_idx as usize].phase.store(PHASE_NATIVE, Ordering::Release);
             },
         );
         if report.swapped > 0 {

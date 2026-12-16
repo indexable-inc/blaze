@@ -418,9 +418,7 @@ pub fn open(bytes: &[u8]) -> Result<TapesView<'_>, TapesError> {
                 tape_text(body).map_err(|(at, byte)| TapesError::NotTapeText { tape, at, byte })?;
             }
         }
-        if let Some(before) = before
-            && before >= body
-        {
+        if before.is_some_and(|previous| previous >= body) {
             return Err(TapesError::Order { tape });
         }
         before = Some(body);

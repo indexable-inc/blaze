@@ -21,8 +21,8 @@
 use core::cmp::Reverse;
 use core::fmt;
 
-use blaze_hash::{FixedState, Map, MapOpts, hash_map::Entry};
-use blaze_own::{Alloc, Heap4};
+use blaze_hash::{FixedState, Map, MapOpts, Set, SetOpts, hash_map::Entry};
+use blaze_own::{ABTreeSet, Alloc, BTreeSet, Heap4};
 
 use crate::guarded::GuardedVec;
 use crate::postings::{Ask, Postings};
@@ -348,6 +348,10 @@ pub struct Plan<'a, 'r> {
     /// `asked` order so tests from the same suite stay grouped instead of scattering randomly by
     /// `TestId` hash across all suites at once.
     queue: Heap4<(Reverse<u64>, usize), Alloc<'a>>,
+    /// Outstanding Look effects. Queued rows are counted by the heap itself.
+    looking: usize,
+    /// Only Running rows have a deadline. Killing rows still occupy width until reaped.
+    deadlines: ABTreeSet<'a, (Nanos, usize)>,
     running: u32,
     filtered: u32,
     fail_fast_triggered: bool,
@@ -368,6 +372,8 @@ impl<'a, 'r> Plan<'a, 'r> {
             rows: GuardedVec::new_in(alloc),
             by_test: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
             queue: Heap4::new_in(alloc),
+            looking: 0,
+            deadlines: BTreeSet::new_in(alloc),
             running: 0,
             filtered: 0,
             fail_fast_triggered: false,
@@ -402,24 +408,30 @@ impl<'a, 'r> Plan<'a, 'r> {
                 return Err(PlanError::HeadOrder { row });
             }
         }
-        // The candidates: each test a moved ask names, with the least such ask (for `Missed`).
-        let mut candidates = GuardedVec::new_in(self.alloc);
+        // Expand each changed ask once, keeping only the least one per affected test for Missed.
+        let mut candidates = Map::new(MapOpts { hasher: FixedState, alloc: self.alloc, capacity: None });
         #[cfg(test)]
         let looked_up = if self.plant == Plant::FirstMovedOnly { moved.len().min(1) } else { moved.len() };
         #[cfg(not(test))]
         let looked_up = moved.len();
-        for ask in &moved[..looked_up] {
-            postings.for_each_test(*ask, |test| candidates.push((test, *ask)));
+        if !postings.is_empty() {
+            let mut seen = Set::new(SetOpts { hasher: FixedState, alloc: self.alloc, capacity: None });
+            for &ask in &moved[..looked_up] {
+                if seen.insert(ask) {
+                    postings.for_each_test(ask, |test| {
+                        let least = candidates.entry(test).or_insert(ask);
+                        *least = ask.min(*least);
+                    });
+                }
+            }
         }
-        candidates.sort_unstable();
-        candidates.dedup_by(|later, first| later.0 == first.0);
 
         let kept_count = asked.iter().filter(|one| self.lets_through(one)).count();
         self.rows.reserve(kept_count);
         self.by_test.reserve(kept_count);
         for one in asked {
             let head = kept.binary_search_by(|row| row.test.cmp(&one.test)).ok().map(|row| kept[row]);
-            let candidate = candidates.binary_search_by(|(test, _)| test.cmp(&one.test)).ok().map(|found| candidates[found].1);
+            let candidate = candidates.get(&one.test).copied();
             // A kept pass of a test not decided here, whose asks moved, is unsettled so the head
             // stays valid at the new state.
             let unsettle = matches!((head, candidate), (Some(Kept { last: Last::Passed { .. }, .. }), Some(_)));
@@ -464,14 +476,8 @@ impl<'a, 'r> Plan<'a, 'r> {
                 }
                 (Ok(Last::Failed), _) => self.enqueue(at, Missed::LastFailed),
                 (Ok(Last::NotKept(why)), _) => self.enqueue(at, Missed::LastNotKept(why)),
-                (Ok(Last::Passed { .. }), Some(ask)) => {
-                    self.rows[at].state = State::Looking { missed: Missed::Moved { ask } };
-                    out.extend([Effect::Look { test: one.test }]);
-                }
-                (Ok(Last::Unsettled { .. }), _) => {
-                    self.rows[at].state = State::Looking { missed: Missed::Unsettled };
-                    out.extend([Effect::Look { test: one.test }]);
-                }
+                (Ok(Last::Passed { .. }), Some(ask)) => self.look(at, Missed::Moved { ask }, out),
+                (Ok(Last::Unsettled { .. }), _) => self.look(at, Missed::Unsettled, out),
                 (Ok(Last::Passed { .. }), None) => {
                     out.extend([Effect::Report { test: one.test, outcome: Outcome::Cached(Basis::Unchanged) }]);
                 }
@@ -484,6 +490,12 @@ impl<'a, 'r> Plan<'a, 'r> {
     /// Apply the same selection as the suite prefilter and `blaze test --list`.
     pub fn lets_through(&self, one: &Asked<'_>) -> bool {
         self.config.matches_test(one.path, one.ignore.is_some())
+    }
+
+    fn look(&mut self, at: usize, missed: Missed, out: &mut impl Extend<Effect>) {
+        self.rows[at].state = State::Looking { missed };
+        self.looking += 1;
+        out.extend([Effect::Look { test: self.rows[at].test }]);
     }
 
     /// Queues row `at` to run because of `missed`.
@@ -521,6 +533,7 @@ impl<'a, 'r> Plan<'a, 'r> {
             let Some((_, at)) = self.queue.pop() else { break };
             let deadline = now.after(self.config.deadline);
             self.rows[at].state = State::Running { started: now, deadline };
+            self.deadlines.insert((deadline, at));
             self.running += 1;
             emit(Effect::Start { test: self.rows[at].test, deadline });
         }
@@ -535,6 +548,7 @@ impl<'a, 'r> Plan<'a, 'r> {
     pub fn looked(&mut self, test: TestId, found: bool, now: Nanos, out: &mut impl Extend<Effect>) -> Result<(), PlanError> {
         let Some(at) = self.row_of(test) else { return Err(PlanError::NotLooking { test }) };
         let State::Looking { missed } = self.rows[at].state else { return Err(PlanError::NotLooking { test }) };
+        self.looking -= 1;
         if found {
             self.rows[at].state = State::Done;
             out.extend([Effect::Report { test, outcome: Outcome::Cached(Basis::Answers) }]);
@@ -558,9 +572,8 @@ impl<'a, 'r> Plan<'a, 'r> {
             (State::Running { .. }, exit) => judge(row.should_panic, exit),
             (State::Looking { .. } | State::Queued | State::Done, _) => return Err(PlanError::NotRunning { test }),
         };
-        self.rows[at].state = State::Done;
+        self.release(at);
         self.rows[at].priority = ran.micros;
-        self.running -= 1;
         let outcome = match judged {
             Ok(()) => {
                 if ran.keep.is_ok() {
@@ -587,10 +600,18 @@ impl<'a, 'r> Plan<'a, 'r> {
         if !matches!(self.rows[at].state, State::Running { .. } | State::Killing { .. }) {
             return Err(PlanError::NotRunning { test });
         }
-        self.rows[at].state = State::Done;
-        self.running -= 1;
+        self.release(at);
         self.pump(now, |effect| out.extend([effect]));
         Ok(())
+    }
+
+    /// Both end paths have validated that the run still holds a slot.
+    fn release(&mut self, at: usize) {
+        if let State::Running { deadline, .. } = self.rows[at].state {
+            self.deadlines.remove(&(deadline, at));
+        }
+        self.rows[at].state = State::Done;
+        self.running -= 1;
     }
 
     /// The driver's clock reached `now`: every run past its deadline is killed, in row order.
@@ -599,29 +620,30 @@ impl<'a, 'r> Plan<'a, 'r> {
         if self.plant == Plant::NoDeadline {
             return;
         }
-        for row in self.rows.iter_mut() {
-            let State::Running { started, deadline } = row.state else { continue };
-            if deadline <= now {
-                row.state = State::Killing { after: Nanos(now.0.saturating_sub(started.0)) };
-                out.extend([Effect::Kill { test: row.test }]);
-            }
+        // A late tick can cover several start times. Emit in asked order across all of them.
+        let mut due = GuardedVec::new_in(self.alloc);
+        while self.next_deadline().is_some_and(|deadline| deadline <= now) {
+            let (_, at) = self.deadlines.pop_first().expect("the earliest deadline is due");
+            due.push(at);
+        }
+        due.sort_unstable();
+        for &at in due.as_slice() {
+            let row = &mut self.rows[at];
+            let State::Running { started, .. } = row.state else { unreachable!("only running rows have deadlines") };
+            row.state = State::Killing { after: Nanos(now.0.saturating_sub(started.0)) };
+            out.extend([Effect::Kill { test: row.test }]);
         }
     }
 
     /// The earliest deadline of a run not yet killed: when the driver must call [`Plan::tick`].
     pub fn next_deadline(&self) -> Option<Nanos> {
-        self.rows
-            .iter()
-            .filter_map(|row| match row.state {
-                State::Running { deadline, .. } => Some(deadline),
-                State::Looking { .. } | State::Queued | State::Killing { .. } | State::Done => None,
-            })
-            .min()
+        self.deadlines.first().map(|&(deadline, _)| deadline)
     }
 
-    /// Every test let through has its outcome.
+    /// Every test let through has its outcome. Polling touches only the three counts,
+    /// regardless of how many rows have already finished.
     pub fn done(&self) -> bool {
-        self.decided && self.rows.iter().all(|row| row.state == State::Done)
+        self.decided && self.looking == 0 && self.running == 0 && self.queue.is_empty()
     }
 
     /// How many asked tests the filter, `--skip` or `--ignored` left out (libtest's "filtered out").
@@ -638,6 +660,42 @@ impl<'a, 'r> Plan<'a, 'r> {
     pub const fn fail_fast_skipped(&self) -> u32 {
         self.fail_fast_skipped
     }
+}
+
+#[cfg(test)]
+#[test]
+fn duplicate_moves_issue_one_lookup_and_completion_never_needs_the_rows() {
+    use crate::postings::{FnName, ReadName, encode};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let config = Config {
+        width: 1, deadline: Nanos(100), run_all: false, ignored: Ignored::Skip, benches: false,
+        filter: Filter::All, skip: &[], fail_fast: FailFast::Off,
+    };
+    let test = TestId([1; 32]);
+    let asked = [Asked { test, path: "t", ignore: None, should_panic: ShouldPanic::No, bench: false }];
+    let kept = [Kept { test, last: Last::Passed { address: Address([2; 32]) }, micros: 1 }];
+    let least = Ask::Fn(FnName([3; 32]));
+    let other = Ask::Read(ReadName([4; 32]));
+    let bytes = encode(&[(least, test), (other, test)], alloc).expect("encode postings");
+    let postings = Postings::open(bytes.as_slice()).expect("open postings");
+    let mut plan = Plan::new(config, alloc).expect("plan");
+    let mut out = GuardedVec::new_in(alloc);
+    plan.decide(&asked, &kept, &[other, other, least, other], &postings, Nanos(0), &mut out).expect("decide");
+    assert_eq!(out.as_slice(), &[Effect::Look { test }]);
+
+    // An all-rows scan would incorrectly report completion on this empty slice.
+    let rows = core::mem::replace(&mut plan.rows, GuardedVec::new_in(alloc));
+    assert!(!plan.done());
+    plan.rows = rows;
+    plan.looked(test, false, Nanos(0), &mut out).expect("miss");
+    out.clear();
+    plan.ended(test, Ran { exit: Exit::Returned, keep: Ok(()), micros: 1 }, Nanos(1), &mut out).expect("end");
+    assert_eq!(out.as_slice(), &[
+        Effect::File { test },
+        Effect::Report { test, outcome: Outcome::Passed { ran: Missed::Moved { ask: least }, kept: Ok(()) } },
+    ]);
+    assert!(plan.done());
 }
 
 /// The verdict of a run that ended by itself, by the Reference's "Testing attributes": a test

@@ -748,9 +748,8 @@ fn both_sides(
     let mut read = None;
     let mut more = 0u32;
     for ask in change.head.asks(row) {
-        if let Ask::Read(name) = ask
-            && change.expectations.binary_search(&name).is_ok()
-        {
+        let Ask::Read(name) = ask else { continue };
+        if change.expectations.binary_search(&name).is_ok() {
             match read {
                 None => read = Some(name),
                 Some(_) => more = more.saturating_add(1),

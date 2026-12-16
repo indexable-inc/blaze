@@ -47,6 +47,7 @@
 
 use core::fmt;
 
+use blaze_hash::cap::Set;
 use blaze_own::cap::Vec;
 use blaze_own::{Alloc, BrandedAlloc, DropWith, soa};
 
@@ -214,7 +215,7 @@ struct Batch {
     /// The epoch the publish that unlinked it published, after its stores.
     stamp: u64,
     body: Body,
-    waiting: Vec<ThreadId>,
+    waiting: Set<ThreadId>,
 }
 
 impl<'a> DropWith<Alloc<'a>> for Batch {
@@ -253,7 +254,7 @@ pub struct Slots<'id> {
     bodies: Vec<Placed>,
     batches: Vec<Batch>,
     /// Every thread alive, as told.
-    threads: Vec<ThreadId>,
+    threads: Set<ThreadId>,
     epoch: u64,
     /// The newest stamp of a body freed: no thread may begin on an older epoch.
     freed_through: u64,
@@ -289,7 +290,7 @@ impl<'id> Slots<'id> {
             table,
             bodies: Vec::new(),
             batches: Vec::new(),
-            threads: Vec::new(),
+            threads: Set::new(),
             epoch: 0,
             freed_through: 0,
             most_bodies,
@@ -354,10 +355,10 @@ impl<'id> Slots<'id> {
         self.check(slot)?;
         let at = slot.index();
         let old = self.table.body_words()[at];
-        if let Names::Code { body, .. } = old.names()
-            && self.bodies[body.0 as usize].code == code
-        {
-            return Err(Error::Same { slot, code });
+        if let Names::Code { body, .. } = old.names() {
+            if self.bodies[body.0 as usize].code == code {
+                return Err(Error::Same { slot, code });
+            }
         }
         if self.bodies.len() as u64 >= u64::from(self.most_bodies) {
             return Err(Error::Full { most: self.most_bodies });
@@ -404,7 +405,11 @@ impl<'id> Slots<'id> {
     fn retire(&mut self, stamp: u64, body: Body) using alloc: Alloc<'_> {
         // Reserve before taking ownership of the linear wait list.
         self.batches.reserve(1);
-        let waiting = Vec::from_slice(self.threads.as_slice());
+        // A clone preserves capacity. Avoid copying a past thread peak into every batch.
+        if self.threads.capacity() / 2 > self.threads.len() {
+            self.threads.shrink_to_fit();
+        }
+        let waiting = self.threads.clone_in();
         self.batches.push(Batch { stamp, body, waiting });
     }
 
@@ -454,12 +459,13 @@ impl<'id> Slots<'id> {
         }
         let raw = *alloc.alloc();
         with alloc = raw {
-            self.threads.push(thread);
-            for i in 0..self.batches.len() {
+            self.threads.insert(thread);
+            for i in (0..self.batches.len()).rev() {
                 let batch = &mut self.batches[i];
-                if batch.stamp > epoch {
-                    batch.waiting.push(thread);
+                if batch.stamp <= epoch {
+                    break;
                 }
+                batch.waiting.insert(thread);
             }
         }
         Ok(())
@@ -467,20 +473,11 @@ impl<'id> Slots<'id> {
 
     /// A thread ended: it is in no code any more.
     pub fn thread_ended(&mut self, thread: ThreadId) -> Result<(), Error> {
-        let Some(at) = self.threads.iter().position(|known| *known == thread) else {
+        if !self.threads.remove(&thread) {
             return Err(Error::NoThread { thread });
-        };
-        self.threads.remove_swap(at);
+        }
         for index in 0..self.batches.len() {
-            let batch = &mut self.batches[index];
-            let mut i = 0;
-            while i < batch.waiting.len() {
-                if batch.waiting[i] == thread {
-                    batch.waiting.remove_swap(i);
-                } else {
-                    i += 1;
-                }
-            }
+            self.batches[index].waiting.remove(&thread);
         }
         Ok(())
     }
@@ -513,13 +510,10 @@ impl<'id> Slots<'id> {
         for i in 0..self.batches.len() {
             let batch = &mut self.batches[i];
             if batch.stamp > epoch {
-                continue;
+                break;
             }
-            let Some(at) = batch.waiting.iter().position(|waits| *waits == thread) else {
-                continue;
-            };
             if !self.bodies[batch.body.0 as usize].on_stack {
-                batch.waiting.remove_swap(at);
+                batch.waiting.remove(&thread);
             }
         }
         for body in frames {

@@ -20,6 +20,7 @@
 //! path; the period, the deadline and the maximum are a [`Plan`] the caller gives.
 
 use core::{alloc::Allocator, fmt, ops::Deref};
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use blaze_own::cap::Vec;
 use blaze_own::{DropWith, Erased};
@@ -95,6 +96,21 @@ impl<T, A: Allocator> Drop for Slots<T, A> {
     }
 }
 
+/// Spread new threads over the table. Filling an empty table takes one
+/// probe per registration instead of rescanning an ever longer live prefix.
+/// The cursor is only a hint. The slot's phase transition owns the claim.
+fn claim_slot<'a, T>(
+    slots: &'a [T],
+    cursor: &AtomicUsize,
+    mut claim: impl FnMut(&T) -> bool,
+) -> Option<(usize, &'a T)> {
+    let rotation = Rotation { start: cursor.fetch_add(1, Ordering::Relaxed) };
+    rotation.pass(slots.len()).find_map(|at| {
+        let slot = &slots[at];
+        claim(slot).then_some((at, slot))
+    })
+}
+
 /// A thread's stack: `low..high`, as `sys::stack` gives it at the thread's start.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Bounds {
@@ -154,22 +170,61 @@ pub unsafe trait Memory {
     unsafe fn u32_at(&self, at: u64) -> u32;
 }
 
-/// The process's own memory, read in place.
+/// The process's own memory. Stack bounds describe a reservation: on Linux,
+/// for example, part of the main stack may still be unmapped. A register can
+/// also contain a non-frame value that happens to lie inside that reservation.
+/// Ask the kernel to copy each word and accept only a complete read.
 pub struct Direct;
 
-// SAFETY: each method reads exactly the bytes its contract says the caller checked.
+#[cfg(target_os = "linux")]
+pub(crate) fn read_word<const N: usize>(at: u64) -> Option<[u8; N]> {
+    use blaze_sys::linux::{IoSliceMut, getpid, task::{RemoteSlice, process_vm_readv}};
+
+    let mut word = [0; N];
+    let remote = RemoteSlice { base: at as usize, len: N };
+    let n = process_vm_readv(getpid(), &mut [IoSliceMut::new(&mut word)], &[remote]);
+    (n == Ok(N)).then_some(word)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) use macos::read_word;
+
+#[cfg(target_os = "windows")]
+fn read_word<const N: usize>(at: u64) -> Option<[u8; N]> {
+    use core::ffi::c_void;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn ReadProcessMemory(
+            process: *mut c_void,
+            source: *const c_void,
+            dest: *mut c_void,
+            size: usize,
+            copied: *mut usize,
+        ) -> i32;
+    }
+
+    let mut word = [0u8; N];
+    let mut copied = 0;
+    // SAFETY: the kernel validates the source and copies at most N bytes
+    // to the live array. The current-process pseudo-handle is borrowed.
+    let success = unsafe {
+        ReadProcessMemory(GetCurrentProcess(), at as *const c_void, word.as_mut_ptr().cast(), N, &mut copied)
+    };
+    (success != 0 && copied == N).then_some(word)
+}
+
+// SAFETY: the kernel checks readability and copies into a live local;
+// no potentially stale address is dereferenced by Rust.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 unsafe impl Memory for Direct {
     unsafe fn u64_at(&self, at: u64) -> u64 {
-        // SAFETY: the trait's contract: `at..at + 8` is inside a live thread's stack and
-        // 8-aligned; the stack's thread is stopped (macOS) or is this one (Linux), so the bytes
-        // do not change under the read. Volatile: the compiler may not assume it owns them.
-        unsafe { core::ptr::read_volatile(at as usize as *const u64) }
+        read_word(at).map_or(0, u64::from_ne_bytes)
     }
 
     unsafe fn u32_at(&self, at: u64) -> u32 {
-        // SAFETY: the trait's contract: `at..at + 4` is inside placed code, which is mapped
-        // readable for the whole pass (see [`CodeRange`]).
-        unsafe { core::ptr::read_unaligned(at as usize as *const u32) }
+        read_word(at).map_or(0, u32::from_ne_bytes)
     }
 }
 
@@ -352,7 +407,7 @@ pub struct Rotation {
 
 impl Rotation {
     /// The slots of a table of `len`, in this pass's order.
-    pub fn pass(&self, len: usize) -> impl Iterator<Item = usize> + use<> {
+    pub fn pass(&self, len: usize) -> core::iter::Chain<core::ops::Range<usize>, core::ops::Range<usize>> {
         let start = if len == 0 { 0 } else { self.start % len };
         (start..len).chain(0..start)
     }

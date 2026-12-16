@@ -236,33 +236,30 @@ pub fn resolve_path<'a>(
         None
     };
 
-    // Match `temp_dir` before `checkout_root` so a temp dir under the checkout stays `Where::Temp`.
-    if !temp_dir.is_empty() {
-        let cand = out.as_str();
-        let trimmed_temp = temp_dir.trim_end_matches('/');
-        let temp_match = strip_prefix_dir(cand, trimmed_temp).is_some()
-            || cand
-                .strip_prefix("/private")
-                .is_some_and(|stripped| strip_prefix_dir(stripped, trimmed_temp).is_some())
-            || trimmed_temp
-                .strip_prefix("/private")
-                .is_some_and(|stripped| strip_prefix_dir(cand, stripped).is_some());
-        if temp_match {
-            out.clear();
-            return Where::Temp;
+    // Only the standard macOS aliases refer to the same tree. Treating arbitrary
+    // "/private/..." paths as aliases can omit a host read from a cached result.
+    fn private_alias(path: &str) -> Option<&str> {
+        if !cfg!(target_os = "macos") {
+            return None;
         }
+        let alias = path.strip_prefix("/private")?;
+        let first = alias.strip_prefix('/')?.split('/').next()?;
+        matches!(first, "tmp" | "var" | "etc").then_some(alias)
     }
+    let under = |candidate: &str, base: &str| {
+        strip_prefix_dir(candidate, base)
+            .or_else(|| private_alias(candidate).and_then(|s| strip_prefix_dir(s, base)).map(|off| off + "/private".len()))
+            .or_else(|| private_alias(base).and_then(|s| strip_prefix_dir(candidate, s)))
+    };
 
-    if !checkout_root.is_empty() {
-        let trimmed_root = checkout_root.trim_end_matches('/');
-        let rel_start = strip_prefix_dir(out.as_str(), trimmed_root).or_else(|| {
-            out.as_str()
-                .strip_prefix("/private")
-                .and_then(|s| strip_prefix_dir(s, trimmed_root).map(|off| off + "/private".len()))
-        });
-        if let Some(start) = rel_start {
-            return Where::Root(out.as_str().get(start..).unwrap_or(""));
-        }
+    // A temp directory under the checkout stays private.
+    if under(out.as_str(), temp_dir).is_some() {
+        out.clear();
+        return Where::Temp;
+    }
+    if let Some(start) = under(out.as_str(), checkout_root) {
+        // The prefix matched complete UTF-8 components and an optional slash.
+        return Where::Root(&out.as_str()[start..]);
     }
 
     Where::Outside(out.as_str())
@@ -318,7 +315,17 @@ pub fn classify_checkout_op<'p>(op: &Op<'p>, bins: &[(&'p str, &'p str)]) -> Che
             Some((_, bin_name)) => CheckoutClass::Ask(ReadSpec { kind: ReadKind::WorkspaceBin, name: bin_name }),
             None => CheckoutClass::NotKept(NotKept::Foreign),
         },
-        _ => match classify(op) {
+        Op::Open { access: Access::Write, .. }
+        | Op::Open { access: Access::Read, at: Where::Temp | Where::Constant | Where::Random }
+        | Op::Stat { at: Where::Temp | Where::Constant | Where::Random }
+        | Op::ReadDir { at: Where::Temp | Where::Constant | Where::Random }
+        | Op::Change { .. }
+        | Op::Clock(_)
+        | Op::Random
+        | Op::Connect { .. }
+        | Op::Bind { .. }
+        | Op::UnseenDescriptor
+        | Op::Foreign { .. } => match classify(op) {
             Class::Own => CheckoutClass::Own,
             Class::NotKept(why) => CheckoutClass::NotKept(why),
             Class::Refused { refusal, what } => CheckoutClass::Refused { refusal, what },
@@ -654,7 +661,18 @@ fn refused_what<'p>(op: &Op<'p>, text: &'p str) -> &'p str {
         Op::Change { at: Where::Constant } => "/dev/null",
         Op::Change { at: Where::Random } => "/dev/urandom",
         Op::Bind { loopback: false } => "a non-loopback address",
-        _ => text,
+        Op::Change { at: Where::Root(_) | Where::Temp | Where::Outside(_) }
+        | Op::Bind { loopback: true }
+        | Op::Open { .. }
+        | Op::Stat { .. }
+        | Op::ReadDir { .. }
+        | Op::Clock(_)
+        | Op::Env { .. }
+        | Op::Random
+        | Op::Connect { .. }
+        | Op::Spawn { .. }
+        | Op::UnseenDescriptor
+        | Op::Foreign { .. } => text,
     }
 }
 
@@ -767,6 +785,14 @@ mod tests {
             assert_eq!(resolve_path("/dev/null", cwd, root, temp, &mut buf), Where::Constant);
             assert_eq!(resolve_path("/dev/urandom", cwd, root, temp, &mut buf), Where::Random);
             assert_eq!(resolve_path("/etc/hosts", cwd, root, temp, &mut buf), Where::Outside("/etc/hosts"));
+            let host = "/private/Users/dev/worktrees/wt-a/Cargo.toml";
+            assert_eq!(resolve_path(host, cwd, root, temp, &mut buf), Where::Outside(host));
+            let scratch = "/private/tmp/blaze-test/row-0/scratch.bin";
+            let expected = if cfg!(target_os = "macos") { Where::Temp } else { Where::Outside(scratch) };
+            assert_eq!(resolve_path(scratch, cwd, root, temp, &mut buf), expected);
+            let file = "/tmp/wt/src/a.rs";
+            let expected = if cfg!(target_os = "macos") { Where::Root("src/a.rs") } else { Where::Outside(file) };
+            assert_eq!(resolve_path(file, cwd, "/private/tmp/wt", temp, &mut buf), expected);
         }
     }
 

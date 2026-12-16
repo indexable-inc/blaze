@@ -185,6 +185,57 @@ fn directory_events_read_the_runs_list_once() {
 }
 
 #[test]
+fn a_listing_reserves_build_slots_and_broadcasts_only_the_final_snapshots() {
+    let mut pump: Pump<'_, Queue> = Pump::new(Config { builds_most: 2, ..config() }, Duration::ZERO, alloc());
+    pump.take_actions();
+    pump.listed(&[
+        Listed { name: "a.build.json", modified: 1 },
+        Listed { name: "b.build.json", modified: 1 },
+        Listed { name: "c.build.json", modified: 1 },
+    ]);
+    assert!(matches!(
+        pump.take_actions().as_slice(),
+        [Action::ReadBuild { .. }, Action::ReadBuild { .. }, Action::Report { error: PumpError::TooManyBuilds { .. } }]
+    ));
+    pump.dir_changed();
+    assert!(matches!(pump.take_actions().as_slice(), [Action::ListDir]));
+    pump.listed(&[Listed { name: "d.build.json", modified: 1 }]);
+    assert!(matches!(pump.take_actions().as_slice(), [Action::ReadBuild { .. }]));
+    pump.build_read("a.build.json", 1, br#"{"id":"a"}"#);
+    pump.build_read("b.build.json", 1, br#"{"id":"b"}"#);
+    assert!(pump.has_actions());
+    assert!(matches!(
+        pump.take_actions().as_slice(),
+        [Action::BroadcastText { text }] if text.as_str() == r#"{"type":"builds","builds":[{"id":"a"},{"id":"b"}]}"#
+    ));
+    pump.build_read("d.build.json", 1, br#"{"id":"d"}"#);
+    assert!(matches!(
+        pump.take_actions().as_slice(),
+        [Action::Report { error: PumpError::TooManyBuilds { .. } }]
+    ));
+    for stem in ["a", "b"] {
+        pump.attached(stem, Queue { waiting: 0, pushed: 0 }, RunMeta::parse(None, stem, 0, alloc()));
+    }
+    let actions = pump.take_actions();
+    assert_eq!(actions.len(), 3, "two starts and one runs snapshot");
+    assert!(matches!(actions.last(), Some(Action::BroadcastText { text }) if text.as_str() == pump.runs_json().as_str()));
+}
+
+#[test]
+fn a_long_wait_does_not_backdate_exit_or_idle_expiry() {
+    let mut pump = with_run(0);
+    pump.take_actions();
+    let wake = Duration::from_secs(120);
+    pump.woke(wake);
+    pump.exited(7);
+    pump.advance(wake);
+    assert_eq!(pump.next_deadline(), Some(wake + config().collect_after));
+    assert!(!pump.take_actions().iter().any(|action| matches!(action, Action::Remove { .. } | Action::Stop)));
+    pump.advance(wake + config().collect_after);
+    assert_eq!(pump.next_deadline(), Some(wake + config().idle_expiry));
+}
+
+#[test]
 fn an_exit_ends_the_run_and_idle_stops_the_viewer() {
     let mut pump = with_run(0);
     pump.viewer_joined(ConnId(1));
