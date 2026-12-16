@@ -1,0 +1,30 @@
+{
+  "crate": "blaze-rng",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3936,
+  "fixed": [
+    {
+      "pr": 3912,
+      "lane": "H46",
+      "severity": "P1",
+      "summary": "Replace biased modulo range reduction in blaze-rng::below with unbiased SplitMix64 rejection sampling",
+      "mechanism": "Implemented Lemire/threshold rejection sampling (threshold = n.wrapping_neg() % n) discarding the incomplete prefix of the 64-bit draw space while preserving the zero-bound contract (one draw, returns 0) and deterministic draw-consumption tests.",
+      "files": [
+        "crates/blaze-rng/src/lib.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Dependency-free #![no_std] #![forbid(unsafe_code)] deterministic SplitMix64 PRNG explicitly scoped to simulation, testing, and jitter (never key generation); clean after H46 (#3912) and H78 (#3936)."
+  },
+  "conclusions": [
+    "below(n) uses unbiased rejection sampling over u64 with deterministic draw-consumption tests (#3912).",
+    "Cross-crate security seam verified (#3936): neither blaze-tls nor blaze-pqc declares a dependency on blaze-rng, guaranteeing zero accidental non-CSPRNG leakage into key or nonce generation.",
+    "Unconditional #![no_std] and #![forbid(unsafe_code)] hygiene verified (#3936).",
+    "Zero open P0/P1 issues remain after Wave-2 hardening and cross-crate seam audit (#3912, #3936)."
+  ]
+}

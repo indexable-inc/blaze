@@ -1,0 +1,47 @@
+{
+  "crate": "blaze-pqc",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3936,
+  "fixed": [
+    {
+      "pr": 3912,
+      "lane": "H46",
+      "severity": "P0",
+      "summary": "Harden classical/post-quantum primitives, CT barriers, AEAD/HMAC bounds, single-use handshakes, and secret zeroization",
+      "mechanism": "Strengthened black_box constant-time barriers and fenced zeroization (preserving #![forbid(unsafe_code)]), enforced AES-GCM length/counter bounds and fail-closed auth/GHASH wipes, added constant-time HMAC verification and pad cleanup, enforced single-use channel/hybrid handshakes with error-path secret wipes, and tightened KEM/signature/DER/RSA/NIST-ECC/Ed25519/X25519/SHA3 validation and scratch cleanup.",
+      "files": [
+        "crates/blaze-pqc/src/aes_gcm.rs",
+        "crates/blaze-pqc/src/channel.rs",
+        "crates/blaze-pqc/src/ct.rs",
+        "crates/blaze-pqc/src/der.rs",
+        "crates/blaze-pqc/src/ed25519_sign.rs",
+        "crates/blaze-pqc/src/frodokem.rs",
+        "crates/blaze-pqc/src/hmac.rs",
+        "crates/blaze-pqc/src/hqc.rs",
+        "crates/blaze-pqc/src/hybrid.rs",
+        "crates/blaze-pqc/src/lib.rs",
+        "crates/blaze-pqc/src/mceliece.rs",
+        "crates/blaze-pqc/src/ml_kem.rs",
+        "crates/blaze-pqc/src/mldsa65.rs",
+        "crates/blaze-pqc/src/nist_ecc.rs",
+        "crates/blaze-pqc/src/rsa.rs",
+        "crates/blaze-pqc/src/sha3.rs",
+        "crates/blaze-pqc/src/slh_dsa.rs",
+        "crates/blaze-pqc/src/x25519.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Self-contained #![no_std] (outside tests) #![forbid(unsafe_code)] classical + post-quantum crypto suite; clean after H46 (#3912) and H78 (#3936) seam audit."
+  },
+  "conclusions": [
+    "Constant-time comparison barriers, fenced zeroization, AES-GCM/HMAC bounds, single-use channel/hybrid handshakes, and DER/ECC/KEM/signature validation are hardened by construction (#3912).",
+    "Cross-crate crypto seam verified (#3936): hmac.rs binds 32-byte SHA-256 (blaze-sha256) and 48-byte SHA-384 (blaze-ed25519::sha512), aes_gcm.rs binds 32-byte BLAKE3/SHA-256 multipart digests, and hybrid/hybrid_sig delegate Ed25519 verification to blaze-ed25519.",
+    "Preserves #![forbid(unsafe_code)] with zero dependency on non-cryptographic blaze-rng (#3936).",
+    "Zero open P0/P1 issues remain after Wave-2 hardening and cross-crate seam audit (#3912, #3936)."
+  ]
+}

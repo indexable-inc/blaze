@@ -1,5 +1,5 @@
 //! The checker (certificates.md, "The checker"): proves a derivation against today's facts by
-//! MATCHING ONLY. It never enumerates candidates, never binds an inference variable, never
+//! MATCHING ONLY. It never probes candidates, never binds an inference variable, never
 //! backtracks: each row's goal is decoded once, each impl header named is instantiated once with
 //! the arguments the row gives, and every comparison is structural equality of terms with
 //! regions equal to any region (the solver does not relate regions: solve.md, "Not ported").
@@ -18,7 +18,9 @@
 //! where the language requires one, or that the candidate the solver prefers is still this one)
 //! is the question list's: every read of the solve except the content this check makes again.
 //!
-//! The cost is linear in the rows plus the sizes of the headers instantiated and the terms
+//! Auto rows also inspect the relevant impl heads: absence of an ambient impl is a premise
+//! of the structural rule itself, even for a derivation checked without a question list.
+//! The cost is linear in the rows plus the impl heads inspected, headers instantiated and terms
 //! compared; [`Cost`] counts each. Cycles: a back-edge from row `s` to its ancestor `t` (a later
 //! row) is allowed exactly where the solver's path kind is coinductive: every row in `(s, t]`
 //! (a superset of the cycle's goals, since nested references only go to earlier rows) is a
@@ -31,9 +33,10 @@ use blaze_solve::SolveError;
 use blaze_solve::assembly::Clause;
 use blaze_solve::canon::Decode;
 use blaze_solve::error::{Limit, Malformed, Stop};
-use blaze_solve::facts::{AdtFlags, Ask, Facts, ImplPolarity, Log, Portable, Question, Read, TraitFlags};
+use blaze_solve::facts::{AdtFlags, Ask, Facts, ImplFlags, ImplHeader, ImplPolarity, Log, Portable, Question, Read, TraitFlags};
 use blaze_solve::fold::{self, Inst, Scratch};
-use blaze_solve::term::{AliasKind, Children, Def, Lang, List, Polarity, Pred, Rigid, Ty, TyKind, UintTy, Var, VarKind, children, is_region};
+use blaze_solve::object_shape::{shape_of_ty, shape_with_principal};
+use blaze_solve::term::{AliasKind, Children, Def, Lang, List, Mutbl, Polarity, Pred, Rigid, Shape, Ty, TyKind, UintTy, Var, VarKind, children, is_region};
 use blaze_solve::tys::Tys;
 
 use crate::derivation::{Builtin, Step, StepId, View};
@@ -44,7 +47,7 @@ use crate::guarded::{Guarded, guard};
 pub struct Cost {
     /// Rows checked.
     pub rows: u64,
-    /// Headers instantiated: impl headers, ADT field lists, trait and alias bound lists.
+    /// Headers inspected or instantiated: impl heads, ADT field lists, trait and alias bound lists.
     pub headers: u64,
     /// Term node pairs compared.
     pub nodes_compared: u64,
@@ -212,6 +215,16 @@ fn solve(step: StepId) -> impl Fn(SolveError) -> CheckError {
     move |error| CheckError::Solve { step, error }
 }
 
+fn check_impl_header(step: StepId, impl_: Def, trait_: Def, h: ImplHeader<'_>) -> Result<(), CheckError> {
+    if h.trait_ != trait_ || h.flags.has(ImplFlags::SCOPED) {
+        return Err(CheckError::HeaderMismatch { step, impl_ });
+    }
+    if h.where_clause_bounds.iter().any(|&b| b != 0) {
+        return Err(CheckError::HigherRanked { step });
+    }
+    Ok(())
+}
+
 /// A row's rule as the checker and the emitter share it ([`Checker::expect`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RowRule {
@@ -314,9 +327,7 @@ impl<'a> Checker<'a> {
                 let Pred::Trait { trait_, args: gargs, polarity } = goal else { return Err(CheckError::NotTrait { step }) };
                 let h = ask.impl_header(reads, impl_).map_err(|s| stop(step, s))?;
                 cost.headers += 1;
-                if h.trait_ != trait_ {
-                    return Err(CheckError::HeaderMismatch { step, impl_ });
-                }
+                check_impl_header(step, impl_, trait_, h)?;
                 if !matches!((h.polarity, polarity), (ImplPolarity::Positive, Polarity::Positive) | (ImplPolarity::Negative, Polarity::Negative)) {
                     return Err(CheckError::Polarity { step, impl_ });
                 }
@@ -493,9 +504,7 @@ impl<'a> Checker<'a> {
         let Some(tr) = ad.trait_ else { return Err(CheckError::Assoc { step, item }) };
         let h = ask.impl_header(reads, impl_).map_err(|s| stop(step, s))?;
         cost.headers += 1;
-        if h.trait_ != tr {
-            return Err(CheckError::HeaderMismatch { step, impl_ });
-        }
+        check_impl_header(step, impl_, tr, h)?;
         if h.polarity != ImplPolarity::Positive {
             return Err(CheckError::Polarity { step, impl_ });
         }
@@ -606,20 +615,45 @@ impl<'a> Checker<'a> {
         goal: Pred,
         cost: &mut Cost,
     ) -> Result<(), CheckError> {
-        let (trait_, self_ty, _) = trait_self(tys, goal, step)?;
+        let (trait_, self_ty, gargs) = trait_self(tys, goal, step)?;
+        let refuse = CheckError::NotAuto { step };
+        if gargs.len != 1 {
+            return Err(refuse);
+        }
         let td = ask.trait_def(reads, trait_).map_err(|s| stop(step, s))?;
         let k = tys.kind(self_ty);
-        // "Coroutines can only be `Unpin` if they are movable" (structural.rs `assemble_auto`).
         if !td.flags.has(TraitFlags::AUTO) || (matches!(k, TyKind::Coroutine(..)) && td.lang == Some(Lang::Unpin)) {
-            return Err(CheckError::NotAuto { step });
+            return Err(refuse);
+        }
+        // Opaques use their own bounds instead of the rigid type's impl exclusion.
+        if !matches!(k, TyKind::Alias(_, AliasKind::Opaque, ..)) {
+            let shape = shape_of_ty(tys, self_ty).ok_or(refuse)?;
+            if matches!(shape, Shape::AnyInt | Shape::AnyFloat | Shape::Blanket | Shape::Dynamic(_) | Shape::Foreign(_)) {
+                return Err(refuse);
+            }
+            let base = if let TyKind::Pat(b, _) = k { shape_of_ty(tys, b) } else { None };
+            if possible_impl(ask, reads, trait_, shape, base, cost).map_err(|s| stop(step, s))? {
+                return Err(refuse);
+            }
         }
         self.work.cons.0.clear();
-        if !(with alloc = self.alloc {
-            auto_constituents(tys, ask, reads, &mut self.work, k, cost)
-        }).map_err(|s| stop(step, s))? {
-            return Err(CheckError::NotAuto { step });
+        if unconditional_unpin(k, td.lang) {
+            return Ok(());
         }
-        self.constituent_goals(tys, step, trait_)
+        if matches!(k, TyKind::RawPtr(..)) && matches!(td.lang, Some(Lang::Send | Lang::Sync)) {
+            return Err(refuse);
+        }
+        let constituent = if matches!(k, TyKind::Ref(_, _, Mutbl::Not)) && td.lang == Some(Lang::Send) {
+            ask.lang(reads, Lang::Sync).map_err(|s| stop(step, s))?.ok_or(refuse)?
+        } else {
+            trait_
+        };
+        if !(with alloc = self.alloc {
+            auto_constituents(tys, ask, reads, &mut self.work, k, trait_, td.lang, cost)
+        }).map_err(|s| stop(step, s))? {
+            return Err(refuse);
+        }
+        self.constituent_goals(tys, step, constituent)
     }
 
     fn by_object<T: Tys, F: Facts>(
@@ -800,39 +834,6 @@ fn list_into<T: Tys>(tys: &T, l: List, out: &mut CapVec<Ty>) using alloc: Alloc<
     }
 }
 
-/// The ADT `d`'s fields at `args`, pushed to `w.cons` (`adt_fields`), or its sized tail only.
-fn adt_parts<T: Tys, F: Facts>(
-    tys: &mut T,
-    ask: &Ask<'_, F>,
-    reads: &mut FactReads<'_>,
-    w: &mut Work<'_>,
-    d: Def,
-    args: List,
-    tail_only: bool,
-    cost: &mut Cost,
-) -> Result<AdtFlags, Stop> using alloc: Alloc<'_> {
-    let adt = ask.adt(reads, d)?;
-    cost.headers += 1;
-    list_into(tys, args, &mut w.list.0);
-    if tail_only {
-        if let Some(t) = adt.sized_tail {
-            let t = fold::import(tys, &mut w.scratch, adt.portable, t, Inst { args: &w.list.0, bound: &[] })?;
-            w.cons.0.push(t);
-        }
-        return Ok(adt.flags);
-    }
-    if adt.flags.has(AdtFlags::PHANTOM_DATA) {
-        let Some(&t) = w.list.0.first() else { return Err(Stop::Error(SolveError::Malformed(bad_pred()))) };
-        w.cons.0.push(t);
-        return Ok(adt.flags);
-    }
-    for &f in adt.fields {
-        let t = fold::import(tys, &mut w.scratch, adt.portable, f, Inst { args: &w.list.0, bound: &[] })?;
-        w.cons.0.push(t);
-    }
-    Ok(adt.flags)
-}
-
 /// `step_sizedness` (builtin.rs): whether the rule gives `k: {Meta,}Sized`, its one constituent
 /// (if any) pushed to `w.cons`.
 fn sizedness<T: Tys, F: Facts>(
@@ -876,7 +877,13 @@ fn sizedness<T: Tys, F: Facts>(
             true
         }
         TyKind::Adt(d, args) => {
-            adt_parts(tys, ask, reads, w, d, args, true, cost)?;
+            let adt = ask.adt(reads, d)?;
+            cost.headers += 1;
+            if let Some(t) = adt.sized_tail {
+                list_into(tys, args, &mut w.list.0);
+                let tail = fold::import(tys, &mut w.scratch, adt.portable, t, Inst { args: &w.list.0, bound: &[] })?;
+                w.cons.0.push(tail);
+            }
             true
         }
         TyKind::Infer(Var { kind: VarKind::Ty | VarKind::Region | VarKind::Const, .. })
@@ -903,8 +910,12 @@ fn copy_clone<T: Tys>(tys: &T, k: TyKind, out: &mut CapVec<Ty>) -> bool using al
             out.push(base);
             true
         }
-        TyKind::Closure(_, args) if args.len >= 3 => {
-            out.push(tys.list_get(args, args.len - 1));
+        TyKind::Closure(def, args) if args.len >= 3 => {
+            let env = tys.list_get(args, args.len - 1);
+            if tys.kind(tys.shallow_resolve(env)) == TyKind::Foreign(def) {
+                return false;
+            }
+            out.push(env);
             true
         }
         TyKind::Bool | TyKind::Char | TyKind::Int(_) | TyKind::Uint(_) | TyKind::Float(_)
@@ -918,6 +929,61 @@ fn copy_clone<T: Tys>(tys: &T, k: TyKind, out: &mut CapVec<Ty>) -> bool using al
     }
 }
 
+/// The pointer case which assembly records as `Certain(Yes)` instead of `Structural(Auto)`.
+#[blaze::pure]
+pub(crate) fn unconditional_unpin(k: TyKind, lang: Option<Lang>) -> bool {
+    lang == Some(Lang::Unpin) && matches!(k, TyKind::RawPtr(..) | TyKind::Ref(..) | TyKind::OutRef(..))
+}
+
+/// `structural::possible_impl`: inspect only the head shape, regardless of polarity or
+/// whether the impl's where-clauses would hold. The bucket remains in Questions::from_solve.
+fn possible_impl<F: Facts>(
+    ask: &Ask<'_, F>,
+    reads: &mut FactReads<'_>,
+    trait_: Def,
+    shape: Shape,
+    goal_base: Option<Shape>,
+    cost: &mut Cost,
+) -> Result<bool, Stop> {
+    let bad = Stop::Error(SolveError::Malformed(bad_pred()));
+    for &i in ask.impls(reads, trait_, shape)?.impls {
+        let h = ask.impl_header(reads, i)?;
+        cost.headers += 1;
+        if h.trait_ != trait_ {
+            return Err(bad);
+        }
+        if !h.flags.has(ImplFlags::SCOPED) {
+            if h.args.len != 1 {
+                return Err(bad);
+            }
+            let p = h.portable;
+            let first = |l: List| {
+                if l.len == 0 {
+                    return None;
+                }
+                let t = p.lists.get(idx(l.start))?;
+                p.nodes.get(idx(t.0)).copied()
+            };
+            let head = first(h.args).ok_or(bad)?;
+            let found = shape_with_principal(head, first).ok_or(bad)?;
+            if found == Shape::Blanket {
+                return Ok(true);
+            }
+            if found == shape {
+                // A pattern impl competes only when its base can match the goal's base.
+                let TyKind::Pat(b, _) = head else { return Ok(true) };
+                let Some(base) = goal_base else { return Ok(true) };
+                let kind = *p.nodes.get(idx(b.0)).ok_or(bad)?;
+                let Some(other) = shape_with_principal(kind, first) else { return Ok(true) };
+                if base == Shape::Blanket || other == Shape::Blanket || base == other {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// `step_auto` (structural.rs) without the summaries' shortcut (the same goals, field by field):
 /// whether the structural rule applies to `k`, its constituents pushed to `w.cons`.
 fn auto_constituents<T: Tys, F: Facts>(
@@ -926,6 +992,8 @@ fn auto_constituents<T: Tys, F: Facts>(
     reads: &mut FactReads<'_>,
     w: &mut Work<'_>,
     k: TyKind,
+    trait_: Def,
+    lang: Option<Lang>,
     cost: &mut Cost,
 ) -> Result<bool, Stop> using alloc: Alloc<'_> {
     Ok(match k {
@@ -935,8 +1003,6 @@ fn auto_constituents<T: Tys, F: Facts>(
         | TyKind::Float(_)
         | TyKind::FnDef(..)
         | TyKind::FnPtr(..)
-        | TyKind::Error
-        | TyKind::Infer(Var { kind: VarKind::Int | VarKind::Float, .. })
         | TyKind::Never
         | TyKind::Char => true,
         // `str` is `[u8]`.
@@ -955,20 +1021,44 @@ fn auto_constituents<T: Tys, F: Facts>(
             }
             true
         }
-        TyKind::Closure(_, args) if args.len >= 3 => {
-            w.cons.0.push(tys.list_get(args, args.len - 1));
+        TyKind::Closure(def, args) if args.len >= 3 => {
+            let env = tys.list_get(args, args.len - 1);
+            if tys.kind(tys.shallow_resolve(env)) == TyKind::Foreign(def) {
+                return Ok(false);
+            }
+            w.cons.0.push(env);
             true
         }
-        TyKind::Coroutine(_, args) if args.len == 2 => {
+        TyKind::Coroutine(_, args) if args.len >= 2 => {
             w.cons.0.push(tys.list_get(args, 1));
             true
         }
         TyKind::Adt(d, args) => {
-            adt_parts(tys, ask, reads, w, d, args, false, cost)?;
+            let adt = ask.adt(reads, d)?;
+            cost.headers += 1;
+            if lang == Some(Lang::Unpin) && adt.flags.has(AdtFlags::IMMOVABLE) {
+                return Ok(false);
+            }
+            if adt.flags.has(AdtFlags::PHANTOM_DATA) {
+                if args.len != 1 {
+                    return Ok(false);
+                }
+                w.cons.0.push(tys.list_get(args, 0));
+            } else {
+                list_into(tys, args, &mut w.list.0);
+                for &f in adt.fields {
+                    let t = fold::import(tys, &mut w.scratch, adt.portable, f, Inst { args: &w.list.0, bound: &[] })?;
+                    w.cons.0.push(t);
+                }
+            }
             true
         }
         TyKind::Alias(_, AliasKind::Opaque, d, args) => {
             let op = ask.opaque(reads, d)?;
+            if op.bounds.iter().any(|p| matches!(*p, Pred::Trait { trait_: t, .. } if t == trait_)) {
+                return Ok(false);
+            }
+            let op = ask.opaque_hidden(reads, d)?;
             match op.hidden {
                 Some(h) => {
                     list_into(tys, args, &mut w.list.0);
@@ -980,7 +1070,7 @@ fn auto_constituents<T: Tys, F: Facts>(
             }
         }
         TyKind::Alias(_, AliasKind::Projection | AliasKind::Inherent | AliasKind::Free | AliasKind::Const, ..)
-        | TyKind::Infer(Var { kind: VarKind::Ty | VarKind::Region | VarKind::Const, .. })
+        | TyKind::Infer(_) | TyKind::Error
         | TyKind::Closure(..) | TyKind::Coroutine(..) | TyKind::Dynamic(..) | TyKind::Foreign(_)
         | TyKind::Param(_) | TyKind::Placeholder(..) | TyKind::Bound(..) | TyKind::Canonical(_)
         | TyKind::ReStatic | TyKind::ReParam(_) | TyKind::ReErased | TyKind::ReBound(..)

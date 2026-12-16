@@ -1,0 +1,31 @@
+{
+  "crate": "blaze-ed25519",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3936,
+  "fixed": [
+    {
+      "pr": 3912,
+      "lane": "H46",
+      "severity": "P0",
+      "summary": "Enforce pre-mutation bit-length overflow guards in SHA-512/SHA-384 with padding-boundary regression vectors",
+      "mechanism": "Added checked updated_byte_count accounting with u128::MAX / 8 bit-length ceiling before mutating SHA-512/SHA-384 streaming state and added padding-boundary regression tests in vectors.rs.",
+      "files": [
+        "crates/blaze-ed25519/src/sha512.rs",
+        "crates/blaze-ed25519/src/tests/vectors.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Self-contained #![no_std] #![forbid(unsafe_code)] Ed25519 verification + SHA-384/512 primitive crate; optional future split could extract sha512 as a standalone hash crate since blaze-tls/blaze-pqc/blaze-security import it; clean after H46 (#3912) and H78 (#3936)."
+  },
+  "conclusions": [
+    "SHA-512 and SHA-384 streaming byte accounting enforces checked pre-mutation bit-length bounds (u128::MAX / 8) with regression vectors (#3912).",
+    "Cross-crate crypto seam verified (#3936): verify enforces exact 32-byte public keys and 64-byte signatures returning Result<(), Refused>, consumed cleanly by blaze-tls, blaze-pqc, and blaze-security, while public sha512 serves SHA-384/512 to all three.",
+    "Unconditional #![no_std] and #![forbid(unsafe_code)] hygiene verified (#3936).",
+    "Zero open P0/P1 issues remain after Wave-2 hardening and cross-crate seam audit (#3912, #3936)."
+  ]
+}

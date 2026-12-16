@@ -1,0 +1,31 @@
+{
+  "crate": "blaze-sha1",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3936,
+  "fixed": [
+    {
+      "pr": 3912,
+      "lane": "H46",
+      "severity": "P0",
+      "summary": "Enforce pre-mutation SHA-1 bit-length overflow guards and HMAC state/pad zeroization",
+      "mechanism": "Checked representable SHA-1 message length before mutating streaming state, cleared HMAC state and pad buffers on completion/drop, and added length-limit and HMAC regression tests.",
+      "files": [
+        "crates/blaze-sha1/src/lib.rs",
+        "crates/blaze-sha1/src/tests.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Dependency-free #![no_std] #![forbid(unsafe_code)] SHA-1/HMAC-SHA1 primitive explicitly scoped to Git OIDs, WebSocket handshakes, and HOTP/TOTP; clean after H46 (#3912) and H78 (#3936)."
+  },
+  "conclusions": [
+    "Pre-mutation bit-length overflow guards and HMAC state/pad cleanup are enforced with regression tests (#3912).",
+    "Cross-crate seam verified (#3936): isolated 20-byte digest / 64-byte block primitive with zero dependents among TLS/PQC/security/signing crates, preventing accidental legacy-hash use in modern cryptography.",
+    "Unconditional #![no_std] and #![forbid(unsafe_code)] hygiene verified (#3936).",
+    "Zero open P0/P1 issues remain after Wave-2 hardening and cross-crate seam audit (#3912, #3936)."
+  ]
+}

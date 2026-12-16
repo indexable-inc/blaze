@@ -1,0 +1,38 @@
+{
+  "crate": "blaze-tls",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3936,
+  "fixed": [
+    {
+      "pr": 3912,
+      "lane": "H46",
+      "severity": "P0",
+      "summary": "Harden TLS 1.3, QUIC key schedule, X.509 validation, downgrade sentinels, and RAII secret zeroization by construction",
+      "mechanism": "Enforced intermediate CA EKU, bounded signature backtracking, fail-closed duplicate-extension tracking (X.509/ClientHello/QUIC EE), canonical DER BIT STRING padding and KeyUsage checks, HRR/PQ downgrade defenses, RFC 8446 §4.1.3 downgrade sentinels and §5.1 fragmented-handshake interleaving rejection, fail-closed QUIC PSK binder abort and signature_algorithms bitmask, constant-time ticket_key checks, RAII secret zeroization, post-close_notify blocking, and QuicTls* fail-closed poison state.",
+      "files": [
+        "crates/blaze-tls/src/fuzz_tests.rs",
+        "crates/blaze-tls/src/handshake.rs",
+        "crates/blaze-tls/src/key_schedule.rs",
+        "crates/blaze-tls/src/lib.rs",
+        "crates/blaze-tls/src/quic_keys.rs",
+        "crates/blaze-tls/src/record.rs",
+        "crates/blaze-tls/src/server.rs",
+        "crates/blaze-tls/src/tests.rs",
+        "crates/blaze-tls/src/x509.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Self-contained #![no_std] #![forbid(unsafe_code)] sans-IO TLS 1.3, QUIC key schedule, and X.509 engine over blaze-pqc, blaze-ed25519, and blaze-sha256; clean after H46 (#3912) and H78 (#3936) seam audit."
+  },
+  "conclusions": [
+    "Handshake, HRR/PQ downgrade, RFC 8446 record-interleaving, X.509 EKU/DER, QUIC PSK binder, and RAII secret-zeroization invariants are hardened by construction (#3912).",
+    "Cross-crate crypto seam verified (#3936): key_schedule.rs binds SHA-256 (blaze-sha256) and SHA-384 (blaze-ed25519::sha512) with 48-byte max digest bounds, delegates Finished checks to blaze-pqc::ct_eq_bytes, and delegates Ed25519 verification in handshake.rs/x509.rs to blaze-ed25519.",
+    "Unconditional #![no_std] and #![forbid(unsafe_code)] with zero dependency on non-cryptographic blaze-rng (#3936).",
+    "Zero open P0/P1 issues remain after Wave-2 hardening and cross-crate seam audit (#3912, #3936)."
+  ]
+}

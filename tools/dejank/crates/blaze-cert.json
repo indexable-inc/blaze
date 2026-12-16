@@ -1,8 +1,8 @@
 {
   "crate": "blaze-cert",
-  "status": "dirty",
-  "wave": 1,
-  "last_pr": 3870,
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3936,
   "fixed": [
     {
       "pr": 3870,
@@ -14,15 +14,47 @@
         "crates/blaze-cert/src/coind_cegis.rs",
         "crates/blaze-cert/src/pcc.rs"
       ]
+    },
+    {
+      "pr": 3912,
+      "lane": "H46",
+      "severity": "P0",
+      "summary": "Harden Lean kernel, CIC/SMT lowering, BV-LRAT bounds, PCC digest checks, and opt_gate DAG scaling by construction",
+      "mechanism": "Hardened KernelEnv (canonical Decl::Quot/propext/Classical.choice/Quot.sound, inductive/ctor/recursor positivity, universe, large-elim, and FVar checks; checked de Bruijn/level arithmetic; memoized universe ops), cic_ir/cic_solver (never erasing nested Trap/Ub, mandatory well-formedness under source_ub, refusing unmodeled fixed-width/signed/bitnot/div0 ops), bv_lrat OOM/ID-gap caps, constant-time PCC digest checks, and O(N) memoized opt_gate DAG + checked KBO arithmetic.",
+      "files": [
+        "crates/blaze-cert/src/bv_lrat.rs",
+        "crates/blaze-cert/src/cic_ir.rs",
+        "crates/blaze-cert/src/cic_solver.rs",
+        "crates/blaze-cert/src/lean_auto.rs",
+        "crates/blaze-cert/src/lean_kernel.rs",
+        "crates/blaze-cert/src/opt_gate.rs",
+        "crates/blaze-cert/src/pcc.rs"
+      ]
+    },
+    {
+      "pr": 3936,
+      "lane": "H78",
+      "severity": "P0",
+      "summary": "Close (blaze-cert, blaze-solve) auto-trait certificate divergence flagged by #3887 and tighten impl/closure checks",
+      "mechanism": "Aligned check.rs::by_auto and emit.rs::certain_rule 100% with blaze-solve::structural (#3887): enforced unary auto-trait arity, raw-pointer Send/Sync exclusion, &T: Send -> T: Sync constituent requirement (with missing Lang::Sync refusal), unconditional childless Auto emission/checking for *const/*mut/&/&mut/&out Unpin (preserving Builtin::Error), AdtFlags::IMMOVABLE Unpin refusal, exact unary PhantomData<T> ownership across auto traits including Unpin, extended coroutine args, closure Foreign(def) capture-witness sentinel rejection (both Auto and CopyClone), opaque self-bound disqualification and opaque_hidden reads, standalone ambient impl disqualification (negative, explicit, blanket, pattern-type, ignoring ImplFlags::SCOPED), and scoped-impl plus higher-ranked where-clause refusal on Impl and Normalize rows.",
+      "files": [
+        "crates/blaze-cert/src/check.rs",
+        "crates/blaze-cert/src/emit.rs",
+        "crates/blaze-cert/src/emit_tests.rs",
+        "crates/blaze-cert/src/tests.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Pending Wave-2 formal/check audit (H35)."
+    "notes": "Self-contained #![no_std] #![forbid(unsafe_code)] proof-carrying certificate checker/emitter, Lean kernel, and formal gate; clean after H7A (#3870), H46 (#3912), and H78 (#3936)."
   },
   "conclusions": [
-    "k-induction certificate verification checks every base step 0..k (#3870)."
+    "k-induction certificate verification checks every base step 0..k (#3870).",
+    "Lean kernel, CIC/SMT lowering, BV-LRAT caps, constant-time PCC digests, and O(N) opt_gate DAG checks are hardened by construction (#3912).",
+    "Auto-trait certificate emission and checking match blaze-solve #3887 with zero split-brain divergence across &T: Send <-> T: Sync, raw-pointer Send/Sync exclusions, unconditional pointer/ref Unpin, PhantomData, immovable ADTs, scoped impls, higher-ranked impl where-clauses, opaque bounds/hidden reads, and closure capture sentinels (#3936).",
+    "Zero open P0/P1 issues remain after Wave-2 hardening and cross-crate sync (#3912, #3936)."
   ]
 }

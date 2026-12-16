@@ -1,0 +1,30 @@
+{
+  "crate": "blaze-blake3",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3936,
+  "fixed": [
+    {
+      "pr": 3912,
+      "lane": "H46",
+      "severity": "P0",
+      "summary": "Enforce BLAKE3 streaming/subtree/XOF counter bounds and zeroize keyed hasher and output-reader state on Drop",
+      "mechanism": "Added checked chunk/subtree/XOF position bounds across streaming BLAKE3 hashing and output reading, and added Drop zeroization for owned keyed chaining values, stacks, and output-reader buffers.",
+      "files": [
+        "crates/blaze-blake3/src/lib.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Self-contained #![no_std] #![deny(unsafe_code)] BLAKE3 primitive crate owning its counters, chaining values, stack, and XOF state; clean after H46 (#3912) and H78 (#3936)."
+  },
+  "conclusions": [
+    "Streaming chunk/subtree/XOF counter bounds and Drop zeroization of keyed state and output readers are enforced by construction (#3912).",
+    "Cross-crate crypto seam verified (#3936): exposes canonical 32-byte digests (64-byte block / 1024-byte chunk) via hash and streaming Hasher, consumed consistently by blaze-security and blaze-pqc.",
+    "Unconditional #![no_std] and #![deny(unsafe_code)] hygiene verified (#3936).",
+    "Zero open P0/P1 issues remain after Wave-2 hardening and cross-crate seam audit (#3912, #3936)."
+  ]
+}

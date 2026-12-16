@@ -1,0 +1,31 @@
+{
+  "crate": "blaze-sha256",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3936,
+  "fixed": [
+    {
+      "pr": 3912,
+      "lane": "H46",
+      "severity": "P0",
+      "summary": "Enforce pre-mutation SHA-256 bit-length overflow guards and HMAC chaining/buffer/key zeroization",
+      "mechanism": "Added pre-mutation representable message-length guards in streaming SHA-256, cleared HMAC chaining state, buffered bytes, and temporary key material, and added regression tests.",
+      "files": [
+        "crates/blaze-sha256/src/lib.rs",
+        "crates/blaze-sha256/src/tests.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Dependency-free #![no_std] #![deny(unsafe_code)] SHA-256/HMAC-SHA256 primitive (scoped unsafe only for hardware SIMD acceleration); clean after H46 (#3912) and H78 (#3936)."
+  },
+  "conclusions": [
+    "Pre-mutation bit-length overflow guards and HMAC chaining/buffer/key zeroization are enforced with regression tests (#3912).",
+    "Cross-crate crypto seam verified (#3936): exposes canonical [u8; 32] digests and streaming Sha256 consumed consistently by blaze-tls (key schedule/handshake) and blaze-pqc (HMAC/RSA/multipart hashing).",
+    "Unconditional #![no_std] and #![deny(unsafe_code)] hygiene verified (#3936).",
+    "Zero open P0/P1 issues remain after Wave-2 hardening and cross-crate seam audit (#3912, #3936)."
+  ]
+}
