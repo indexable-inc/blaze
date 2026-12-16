@@ -851,6 +851,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     self.diag(DiagCode::UnresolvedPath, at, About::path(name));
                     return Ok(self.common.err);
                 };
+                if self.mode == blaze_zir::FnMode::Exec && sig.fn_mode != blaze_zir::FnMode::Exec {
+                    self.diag(DiagCode::ModeCall, at, About::path(name));
+                    return Ok(self.common.err);
+                }
                 let parent = self.parent_args(at, k, segs, sig.parent_count)?;
                 let own = self.explicit_fn_args(at, last, k, &sig)?;
                 let args = self.concat(parent, own)?;
@@ -1240,6 +1244,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         };
         match kind {
             AssocKind::Fn { .. } => {
+                if self.mode == blaze_zir::FnMode::Exec && sig.fn_mode != blaze_zir::FnMode::Exec {
+                    self.diag(DiagCode::ModeCall, at, About::path(seg.map(|s| s.name)));
+                    return Ok(self.common.err);
+                }
                 let own = self.explicit_fn_args(at, seg, item, &sig)?;
                 let args = self.concat(parent_args, own)?;
                 self.register_predicates(item, args, cause)?;

@@ -339,7 +339,7 @@ fn hash_item<P: FingerprintPolicy>(
 ) -> (ItemSigHash, ItemBodyHash) {
     let signature = view.item_sig_tokens[item];
     let body = RangeU32 { start: signature.end, end: view.item_tokens[item].end };
-    let settings = [view.edition as u8, view.extensions.bits(), view.item_kind[item]];
+    let settings = [view.edition as u8, view.extensions.bits(), u8::from(view.verification.is_enabled()), view.item_kind[item]];
     let mut sig_hash = Hasher::new_from_context_key(&keys.signature);
     let mut body_hash = Hasher::new_from_context_key(&keys.body);
     sig_hash.update(&settings);

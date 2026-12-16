@@ -266,6 +266,14 @@ impl BodyBuf {
             fmt_uses: &[],
             coroutine: None,
             super_lets: &[],
+            fn_mode: blaze_typeck::FnMode::Exec,
+            source_exprs: &[],
+            source_pats: &[],
+            ghost_lets: &[],
+            ghost_blocks: &[],
+            proof_blocks: &[],
+            decreases: &[],
+            recommends: &[],
             asm_pieces: &self.asm_pieces.0,
             asm_operands: &self.asm_operands.0,
             asm_clobbers: &[],
@@ -296,6 +304,7 @@ impl BodyBuf {
 
 struct Fun {
     key: ItemKey,
+    fn_mode: blaze_typeck::FnMode,
     name: Name,
     /// Its own generic parameters, `Param(0..generics)` in its types.
     generics: u32,
@@ -569,6 +578,7 @@ impl TestWorld {
             let output = self.ty(output);
             self.fns.0.push(Fun {
                 key: ItemKey(key),
+                fn_mode: blaze_typeck::FnMode::Exec,
                 name: Name::of(name),
                 generics,
                 inputs: ins,
@@ -631,6 +641,7 @@ impl TestWorld {
 
     fn sig(&self, key: ItemKey) -> Option<FnSig<'_>> {
         self.fns.0.iter().find(|f| f.key == key).map(|f| FnSig {
+            fn_mode: f.fn_mode,
             parent_count: 0,
             own_count: f.generics,
             declared_count: f.generics,
@@ -1056,15 +1067,12 @@ impl Adts for TestAdts<'_> {
     }
 
     fn fn_sig_meta(&self, item: ItemKey) -> crate::FnSigMeta<'_> {
-        let legacy_const_generics = self
-            .world
-            .fns
-            .0
-            .iter()
-            .find(|f| f.key == item)
-            .map(|f| f.legacy_const_generics.0.as_slice())
-            .unwrap_or(&[]);
-        crate::FnSigMeta { c_variadic: None, legacy_const_generics }
+        let fun = self.world.fns.0.iter().find(|f| f.key == item);
+        crate::FnSigMeta {
+            fn_mode: fun.map_or(blaze_typeck::FnMode::Exec, |f| f.fn_mode),
+            c_variadic: None,
+            legacy_const_generics: fun.map(|f| f.legacy_const_generics.0.as_slice()).unwrap_or(&[]),
+        }
     }
 
     /// The world's `extern "C"` fns are "C" (non-unwinding); every other unwinds.

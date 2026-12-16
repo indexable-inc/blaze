@@ -1882,7 +1882,7 @@ impl MakerState {
         let langs = BackLangs::of(program)?;
         let empty: &[Option<Checked<'static>>] = &[];
         let tables = Tables {
-            closures: ClosureTable::of(program, empty, alloc),
+            closures: ClosureTable::new(alloc),
             coroutines: Coroutines::of(program, empty, alloc),
             const_at: ConstTable::new_in(Global),
         };
@@ -2102,8 +2102,12 @@ impl MakerCore {
             return Ok(());
         }
         let mut todo = guard(CapVec::new(), scratch);
-        let complete = with alloc = scratch {
+        let scanned = with alloc = scratch {
             self.owners_named(&*program, key, i, &mut todo.0)
+        };
+        let complete = match scanned {
+            Ok(value) => value,
+            Err(error) => return Err(on_limit(self, key, error)),
         };
         if todo.0.is_empty() {
             if complete {
@@ -2134,8 +2138,11 @@ impl MakerCore {
             if let Some(row) = row
                 && !self.body_scans.as_slice().get(row).is_some_and(|scan| scan.owners_complete)
             {
-                with alloc = scratch {
-                    self.owners_named(&*program, owner, row, &mut todo.0);
+                let scanned = with alloc = scratch {
+                    self.owners_named(&*program, owner, row, &mut todo.0)
+                };
+                if let Err(error) = scanned {
+                    return Err(on_limit(self, owner, error));
                 }
             }
         }
@@ -2148,11 +2155,12 @@ impl MakerCore {
     /// in that fn's check, front2/coroutines.rs `opaque_hidden`), an `async fn`'s future among
     /// them. A lazy front may acquire an opaque definer later, so only a complete
     /// walk without opaque nodes is stable across instances.
-    fn owners_named<P: FrontEnd>(&self, program: &P, key: ItemKey, i: usize, todo: &mut CapVec<ItemKey>) -> bool using alloc: Alloc<'_> {
-        let Some(Some(done)) = self.checked.as_slice().get(i) else { return false };
+    fn owners_named<P: FrontEnd>(&self, program: &P, key: ItemKey, i: usize, todo: &mut CapVec<ItemKey>) -> Result<bool, RunError> using alloc: Alloc<'_> {
+        let Some(Some(done)) = self.checked.as_slice().get(i) else { return Ok(false) };
+        let exec = published_exec(program, i, done)?;
         let mut roots = guard(CapVec::new(), alloc);
         let mut lists = guard(CapVec::new(), alloc);
-        collect_checked_ty_roots(done, &mut roots.0, &mut lists.0);
+        collect_checked_ty_roots(&exec, &mut roots.0, &mut lists.0);
         let mut has_opaque = false;
         let complete = walk_ty_roots(done.types.view(), roots.0.as_slice(), lists.0.as_slice(), alloc, |n| {
             let owner = match n {
@@ -2177,7 +2185,7 @@ impl MakerCore {
                 with alloc = alloc { todo.push(owner); }
             }
         });
-        complete && !has_opaque
+        Ok(complete && !has_opaque)
     }
 
     /// Speculative [`Self::ensure`] used where a refusal must not immediately fail the root
@@ -2325,35 +2333,27 @@ impl MakerCore {
         }
         // A newly registered body, including an inline-for specialization, starts unscanned.
         self.body_scans.as_mut_slice()[i] = BodyScans::default();
-        let mut refresh = !done.closures.is_empty();
-        if !refresh && let Some((body, _)) = program.function(i).body {
-            let view = body.view(program.body_types(i));
-            refresh = blaze_build::coroutines_in(&view).into_iter().next().is_some();
-        }
-        if let Some(slot) = self.checked.as_mut_slice().get_mut(i) {
-            *slot = Some(done);
-        }
-        if refresh {
-            let tables = self.tables.as_mut().ok_or_else(|| tables_gone(key))?;
-            // This body's closures, one row each ([`ClosureTable::add`]): the table is
-            // never re-made over the bodies checked before.
-            if let (Some((body, _)), Some(done)) = (program.function(i).body, self.checked.as_slice().get(i).and_then(|d| d.as_ref())) {
+        {
+            let exec = published_exec(program, i, &done)?;
+            if !exec.checked().closures.is_empty() || blaze_build::coroutines_in(&exec).next().is_some() {
+                let tables = self.tables.as_mut().ok_or_else(|| tables_gone(key))?;
+                // This body's closures, one row each ([`ClosureTable::add`]): the table is
+                // never re-made over the bodies checked before.
                 let sig = program.sig(i);
-                tables.closures.add(&body.view(program.body_types(i)), done, sig.parent_count + sig.own_count, self.work.alloc);
-            }
-            // This body's async blocks, one row each (front2/coroutines.rs
-            // `CoroutineTable::add`): the table is never re-made over the bodies checked
-            // before, so each checked body is walked once (counted).
-            if let Some(done) = self.checked.as_slice().get(i).and_then(|d| d.as_ref()) {
+                tables.closures.add(&exec, sig.parent_count + sig.own_count, self.work.alloc);
+                // This body's async blocks, one row each (front2/coroutines.rs
+                // `CoroutineTable::add`): the table is never re-made over the bodies checked
+                // before, so each checked body is walked once (counted).
                 checks.coroutine_walks += 1;
-                tables.coroutines.table.add(program, i, done, self.work.alloc);
+                tables.coroutines.table.add(program, i, &done, self.work.alloc);
+                // The library's async items, read again with the rows made so far: before the
+                // first check a lazy front end has no `Poll` row yet, so `MakerState::new`'s
+                // reading is `None` (front2/coroutines.rs `async_items`).
+                tables.coroutines.items = crate::front2::coroutines::async_items(program);
+                tables.coroutines.poll = crate::front2::coroutines::future_poll(program);
             }
-            // The library's async items, read again with the rows made so far: before the
-            // first check a lazy front end has no `Poll` row yet, so `MakerState::new`'s
-            // reading is `None` (front2/coroutines.rs `async_items`).
-            tables.coroutines.items = crate::front2::coroutines::async_items(program);
-            tables.coroutines.poll = crate::front2::coroutines::future_poll(program);
         }
+        self.checked.as_mut_slice()[i] = Some(done);
         Ok(())
     }
 
@@ -4084,7 +4084,7 @@ impl<P: FrontEnd> reads::Beyond for Today<'_, P> {
         let f = self.program.function(c);
         let sig = self.program.sig(c);
         // A signature the table does not hold today: the question is malformed, never a digest.
-        crate::front2::poly_canon::poly_body_text_digest(text, impl_header, &sig, f.abi, scratch)
+        crate::front2::poly_canon::poly_body_text_digest(text, impl_header, &sig, f.abi, self.program.verification_enabled(item), scratch)
             .map(Some)
             .map_err(|_| ReadsError::Malformed { kind: ReadKind::PolyBodyText, item })
     }
@@ -4251,6 +4251,7 @@ fn verify_instance_in<P: FrontEnd, T: Typing<P>>(
             | ReadKind::Normalize
             | ReadKind::DropImpl
             | ReadKind::DropWithImpl
+            | ReadKind::FnMode
             | ReadKind::CVariadic
             | ReadKind::LegacyConstGenerics
             | ReadKind::ForeignFn
@@ -4308,6 +4309,7 @@ fn verify_instance_in<P: FrontEnd, T: Typing<P>>(
             // made from its head; the row's answer decides whether it holds.
             ReadKind::Abi
             | ReadKind::Nounwind
+            | ReadKind::FnMode
             | ReadKind::CVariadic
             | ReadKind::LegacyConstGenerics
             | ReadKind::ForeignFn
@@ -5032,7 +5034,7 @@ fn build_lir_phase<'f, P: FrontEnd>(
             }
         }
     }
-    let view = checked.map(|(body, done)| (body.view(program.body_types(i)), done));
+    let exec = checked.map(|(_, done)| published_exec(program, i, done)).transpose()?;
     let built_from = work.clock.map(|c| c.now());
     let built = if let Some((at, part)) = from_coroutine {
         BuiltPhase::Coroutine { at, part }
@@ -5067,7 +5069,9 @@ fn build_lir_phase<'f, P: FrontEnd>(
             }
         } else if let Some(variant) = ctor_row {
             blaze_build::build_ctor_fn(function.key, variant, &program.sig(i), &mut subst, &adts, g)
-        } else if let Some((view, done)) = view.as_ref() {
+        } else if let Some(exec) = exec.as_ref() {
+            let view = &exec.body();
+            let done = exec.checked();
             if let Some(target) = mono_outline {
                 blaze_build::build_mono_outline(view, done, &program.sig(i), target, &mut subst, &adts, g)
             } else if let Some(target) = witness_body {
@@ -5080,7 +5084,7 @@ fn build_lir_phase<'f, P: FrontEnd>(
                 build_do_machine_instance(view, done, &program.sig(i), function.text, &mut subst, &adts, g)
             } else {
                 let lowered = build_regular_air(
-                    (view, done), &program.sig(i), &mut subst, &adts, stream_cold_air.then_some(work.isa), g,
+                    exec, &program.sig(i), &mut subst, &adts, stream_cold_air.then_some(work.isa), g,
                     work.clock.map(|clock| (clock, &mut work.times.lower_breakdown.regular)),
                 )
                 .map_err(|error| build_refusal(program, name(), checked.map(|(body, _)| body), error))?;
@@ -5101,7 +5105,7 @@ fn build_lir_phase<'f, P: FrontEnd>(
 }
 
 fn build_regular_air<'a>(
-    (view, checked): (&blaze_typeck::BodyView<'_>, &Checked<'_>),
+    exec: &CheckedExecBody<'_>,
     sig: &blaze_typeck::FnSig<'_>,
     subst: &mut Subst<'_, '_>,
     adts: &dyn Adts,
@@ -5112,7 +5116,7 @@ fn build_regular_air<'a>(
     use blaze_own::{DropWith, LinearGuard};
 
     let start = timing.as_ref().map(|(clock, _)| clock.now());
-    let air = blaze_build::lower_checked_to_air(view, checked, sig, subst, adts, alloc)?;
+    let air = blaze_build::lower_checked_to_air(&exec.body(), exec.checked(), sig, subst, adts, alloc)?;
     let lowered = timing.as_ref().map(|(clock, _)| clock.now());
     // Direct selection discards operand uses. Materialize bodies that can
     // generate FuncAddr or assembly symbols so name_ref can see those uses.
@@ -5288,7 +5292,7 @@ fn post_lir_abi<P: FrontEnd>(
         return Ok(None);
     }
     // Empty text leaves only the ABI and structural signature in the digest.
-    match crate::front2::poly_canon::poly_body_text_digest("", None, &sig, f.abi, scratch) {
+    match crate::front2::poly_canon::poly_body_text_digest("", None, &sig, f.abi, program.verification_enabled(f.key), scratch) {
         Ok(signature) => Ok(Some(signature)),
         // Exceeding the optional sharing walk's budget leaves the body unique.
         Err(crate::front2::poly_canon::PolyError::TypeWalkCap { .. }) => Ok(None),
@@ -6075,13 +6079,13 @@ fn walk_ty_roots<'a>(
     complete
 }
 
-/// Collects every `PTy` and `List` root referenced by a checked body `done` so [`walk_ty_roots`]
-/// visits ONLY types belonging to `done` and never unrelated nodes in a shared base `Store.tys`.
+/// Walk only runtime roots. The shared table may also contain verification types.
 fn collect_checked_ty_roots(
-    done: &Checked<'_>,
+    exec: &CheckedExecBody<'_>,
     roots: &mut CapVec<PTy>,
     lists: &mut CapVec<List>,
 ) using alloc: Alloc<'_> {
+    let done = exec.checked();
     roots.clear();
     lists.clear();
     roots.extend_from_slice(done.expr_ty.as_slice());
@@ -6652,6 +6656,7 @@ fn cached_poly_body_text_digest<P: FrontEnd>(
                 impl_header,
                 &dep_sig,
                 dep_f.abi,
+                program.verification_enabled(dep),
                 scratch,
             )?)
         }
@@ -6788,9 +6793,11 @@ fn compute_poly_summary<P: FrontEnd, T: Typing<P>>(
 
         if depth < MAX_POLY_DEPTH {
             let next_depth = depth + 1;
+            let exec = published_exec(&*program, row, done)?;
+            let done = exec.checked();
             let view = done.types.view();
             with alloc = fn_alloc {
-                collect_checked_ty_roots(done, &mut body_roots.0, &mut body_lists.0);
+                collect_checked_ty_roots(&exec, &mut body_roots.0, &mut body_lists.0);
             }
             let mut enqueue = |callee_key: ItemKey, arg_list: List| {
                 if arg_list != List::EMPTY && !visited.0.contains(&callee_key) {
@@ -6925,8 +6932,9 @@ fn finish_poly_summary<P: FrontEnd>(
         };
         walk_ty_roots(sig.types, sig_roots.as_slice(), &[], fn_alloc, &mut collect);
         if let Some(done) = core.checked.as_slice().get(row).and_then(Option::as_ref) {
+            let exec = published_exec(&*program, row, done)?;
             with alloc = fn_alloc {
-                collect_checked_ty_roots(done, &mut body_roots.0, &mut body_lists.0);
+                collect_checked_ty_roots(&exec, &mut body_roots.0, &mut body_lists.0);
             }
             walk_ty_roots(done.types.view(), body_roots.0.as_slice(), body_lists.0.as_slice(), fn_alloc, collect);
         }
@@ -7039,12 +7047,11 @@ fn finish_poly_summary<P: FrontEnd>(
     };
     for &(key, row) in analyzed_rows.iter() {
         let f = program.function(row);
-        let Some((body, _)) = f.body else { continue };
         let Some(done) = core.checked.as_slice().get(row).and_then(Option::as_ref) else { continue };
         let sig = program.sig(row);
-        let view = body.view(program.body_types(row));
+        let exec = published_exec(&*program, row, done)?;
         let has_inline_for = program.has_inline_for(row);
-        let a = analyze_checked_body(key, &sig, f.abi, &view, done, has_inline_for, &facts, fn_alloc).map_err(|e| poly_refused(&*program, row, e))?;
+        let a = analyze_checked_body(key, &sig, f.abi, &exec.body(), exec.checked(), has_inline_for, &facts, fn_alloc).map_err(|e| poly_refused(&*program, row, e))?;
         with alloc = fn_alloc {
             analyses.push(a);
             kept_bodies.push(done);
@@ -7306,9 +7313,10 @@ fn prepare_witness_trampoline_plan<'f, P: FrontEnd>(
         walk_ty_roots(sig.types, sig.inputs, &[], fn_alloc, &mut collect);
         walk_ty_roots(sig.types, &[sig.output], &[], fn_alloc, &mut collect);
         if let Some(done) = core.checked.as_slice().get(i).and_then(Option::as_ref) {
+            let exec = published_exec(&*program, i, done)?;
             let mut roots = guard(CapVec::new(), fn_alloc);
             let mut lists = guard(CapVec::new(), fn_alloc);
-            with alloc = fn_alloc { collect_checked_ty_roots(done, &mut roots.0, &mut lists.0); }
+            with alloc = fn_alloc { collect_checked_ty_roots(&exec, &mut roots.0, &mut lists.0); }
             walk_ty_roots(done.types.view(), roots.0.as_slice(), lists.0.as_slice(), fn_alloc, collect);
         }
     }
@@ -7390,7 +7398,7 @@ fn prepare_witness_trampoline_plan<'f, P: FrontEnd>(
         Covariant::new(CapVec::from_elem(None, raw_args.len()), fn_alloc)
     };
     let mut witness_enum_sibling_ok = true;
-    core.with_bodies(tabled, fn_alloc, |bodies, work| {
+    core.with_bodies(tabled, fn_alloc, |bodies, work| -> Result<(), RunError> {
         work.ref_reads.clear();
         let asking = Asking::new(&*program, i, &work.langs, bodies, &work.query_cache, &work.ref_reads);
         let world = asking.world();
@@ -7490,16 +7498,19 @@ fn prepare_witness_trampoline_plan<'f, P: FrontEnd>(
             if witness_enum_sibling_ok {
                 witness_enum_sibling_ok = check_witness_enums(sig.types, &[sig.output], &[]);
             }
-            if witness_enum_sibling_ok
-                && let Some(done) = bodies.checked.get(i).and_then(Option::as_ref)
-            {
+            if witness_enum_sibling_ok {
+                let Some(done) = bodies.checked.get(i).and_then(Option::as_ref) else {
+                    return Err(RunError::OneBody { key: tabled, why: "a witness plan lost its checked body" });
+                };
+                let exec = published_exec(&*program, i, done)?;
                 let mut roots = guard(CapVec::new(), fn_alloc);
                 let mut lists = guard(CapVec::new(), fn_alloc);
-                with alloc = fn_alloc { collect_checked_ty_roots(done, &mut roots.0, &mut lists.0); }
+                with alloc = fn_alloc { collect_checked_ty_roots(&exec, &mut roots.0, &mut lists.0); }
                 witness_enum_sibling_ok = check_witness_enums(done.types.view(), roots.0.as_slice(), lists.0.as_slice());
             }
         }
-    })?;
+        Ok(())
+    })??;
 
     if !witness_enum_sibling_ok
         || active_witness.iter().zip(plan.levels.iter()).any(|(active, level)| {
@@ -9404,14 +9415,16 @@ impl<'n, G: Grant, T: Typing<RecordsProgram<'n>>> Maker<'n, G, T> {
         let (program, MakerState { core, fn_frame }) = self.made.as_mut()?;
         let i = program.fn_index(tabled)?;
         let function = program.function(i);
-        if function.body.is_none()
-            || program.ctor_of(tabled).is_some()
+        let (body, _) = function.body?;
+        if program.ctor_of(tabled).is_some()
             || Some(tabled) == program.fn_lang(FnLang::DropInPlace)
             || matches!(function.kind, FnKind::Foreign)
         {
             return None;
         }
         let done = core.checked.as_slice().get(i)?.as_ref()?;
+        let exec = CheckedExecBody::from_published(&body.view(program.body_types(i)), done)?;
+        let done = exec.checked();
         let fn_guard = ResetOnDrop(fn_frame);
         let fn_erased = blaze_own::Erased::new(&*fn_guard.0);
         let alloc = fn_erased.handle();
@@ -10299,6 +10312,59 @@ mod ask_progress_tests {
             encode_instance_into(item, args, ground, &mut name).expect("encode instance");
         }
         name
+    }
+
+    #[test]
+    fn verification_only_types_do_not_reach_instance_roots() {
+        const SRC: &str = r#"#![feature(no_core, lang_items, blaze_verify)]
+#![no_core]
+#[lang = "sized"] trait Sized {}
+#[lang = "copy"] trait Copy {}
+fn main() -> i32 {
+    ghost let hidden = 99u64;
+    ghost { let copy = hidden; }
+    proof { let snapshot = hidden; }
+    17i32
+}
+"#;
+        let alloc = blaze_own::testing::heap().alloc();
+        let files = [SourceFile { path: "src/main.rs", text: SRC }];
+        let tc = Toolchain::none(alloc);
+        let new = NewFront { package: "ladder", edition: "2024", shelf: None, overflow: OverflowChecks::Off };
+        let texts = crate::program_texts::ProgramTexts::new(&files, "src/main.rs", new, &tc, blaze_build::Panic::Unwind)
+            .unwrap_or_else(|e| panic!("texts: {e}"));
+        let user = texts.user();
+        let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("inputs: {e}"));
+        let crates = inputs.crates();
+        let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve: {e}"));
+        let main = test_item_key(&names, alloc, "main", Namespace::Values);
+        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+        let mut program = LazyProgram::new(&names, &frame, &files, Some(main), alloc).expect("program");
+        let mut state = test_maker(&program, main, blaze_build::Panic::Unwind, alloc).expect("state");
+        let mut checks = CheckCount::default();
+        let row = state.ensure(&mut program, &mut SecondCheck, main, &mut checks).expect("check").expect("main");
+        {
+            let done = state.core.checked.as_slice()[row].as_ref().expect("checked main");
+            let exec = super::published_exec(&program, row, done).expect("projected main");
+            let view = exec.body();
+            assert!(view.pats.is_empty());
+            assert!(done.local_ty.is_empty());
+            let blaze_typeck::Expr::Block { tail: Some(tail), .. } = view.exprs[view.root.ix()] else {
+                panic!("main lost its runtime tail");
+            };
+            assert_eq!(program.int_lit(main, view.source_expr(tail)), Some(17));
+            let mut roots = guard(CapVec::<PTy>::new(), alloc);
+            let mut lists = guard(CapVec::<List>::new(), alloc);
+            with alloc = alloc { super::collect_checked_ty_roots(&exec, &mut roots.0, &mut lists.0); }
+            let types = done.types.view();
+            assert!(roots.0.iter().any(|&t| matches!(types.node(t), Ok(PNode::Int(blaze_typeck::IntTy::I32)))));
+            assert!(roots.0.iter().all(|&t| !matches!(types.node(t), Ok(PNode::Uint(blaze_typeck::UintTy::U64)))));
+        }
+        let mut entry = Covariant::new(CapVec::<u8>::new(), alloc);
+        let name = instance_name(main, List::EMPTY, PTys::EMPTY, alloc);
+        make_instance(&mut program, &mut SecondCheck, &mut state, &mut checks, main, &name, &mut entry)
+            .unwrap_or_else(|e| panic!("make projected main: {e}"));
+        assert!(!entry.is_empty());
     }
 
     #[test]

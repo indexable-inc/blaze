@@ -16,6 +16,7 @@
 //! a method call do not ask it yet.
 
 use blaze_own::{Alloc, Vec};
+use blaze_zir::FnMode;
 
 use crate::columns::AdjustKind;
 use crate::diag::{About, At, DiagCode};
@@ -26,6 +27,97 @@ use crate::ty::{Cause, Goal, Ty, TyList, TyView, TypeCtx};
 use crate::world::World;
 
 impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
+    /// Calls, including implicit calls, are checked at their use site. A pointer
+    /// or closure has no logical signature and can only be invoked at runtime.
+    pub(super) fn check_call_mode(&mut self, call: ExprId, target: FnMode) {
+        let caller = self.expr_mode(call);
+        let permitted = match caller {
+            FnMode::Exec => target == FnMode::Exec,
+            FnMode::Spec => target == FnMode::Spec,
+            FnMode::Proof => target != FnMode::Exec,
+        };
+        if !permitted {
+            let says = match caller {
+                FnMode::Exec => "Executable code can call only executable functions.",
+                FnMode::Spec => "Specifications can call only spec functions.",
+                FnMode::Proof => "Proofs can call only proof and spec functions.",
+            };
+            self.diag(DiagCode::ModeCall, At::Expr(call), About::Rule { rule: "blaze.verify.call", says });
+        }
+    }
+
+    /// A confirmed item call and a method pick use the same declared signature.
+    pub(super) fn check_item_call(&mut self, call: ExprId, item: ItemKey) -> Result<usize, Stop> {
+        let Some(sig) = self.reads.fn_sig(item)? else {
+            self.diag(DiagCode::UnresolvedPath, At::Expr(call), About::path(None));
+            return Ok(0);
+        };
+        self.check_call_mode(call, sig.fn_mode);
+        Ok(sig.using_params.len())
+    }
+
+    /// Only settled operators are known to be method calls. An integer addition,
+    /// for example, can have a provisional Add::add row until numeric fallback.
+    pub(super) fn check_logical_operations(&mut self) -> Result<(), Stop> {
+        for i in 0..self.callees.len() {
+            let (e, item, args) = self.callees[i];
+            if matches!(self.body.expr(e)?, crate::body::Expr::Binary { .. }
+                | crate::body::Expr::Unary { .. } | crate::body::Expr::AssignOp { .. })
+                && !self.operator_settled_builtin(e, args)?
+            {
+                self.check_item_call(e, item)?;
+            }
+        }
+        // mut_places has now selected Index vs IndexMut and Deref vs DerefMut.
+        // Check the actual method even in an ordinary executable body: its
+        // trait may come from another file that enables verification.
+        for i in 0..self.projected.len() {
+            let (e, tr, name, _) = self.projected[i];
+            if name == Some(Name::of("Output")) && matches!(self.body.expr(e)?, crate::body::Expr::Index { .. })
+                && self.lang(LangItem::Index)? == Some(tr)
+            {
+                if self.index_mut.binary_search(&e).is_ok() {
+                    if let Some(mutable) = self.need_lang(LangItem::IndexMut, At::Expr(e))? {
+                        self.check_place_method(e, mutable, Name::of("index_mut"))?;
+                    }
+                } else {
+                    self.check_place_method(e, tr, Name::of("index"))?;
+                }
+            }
+        }
+        // Includes automatic receiver borrows and coercion reborrows.
+        for i in 0..self.adjust.len() {
+            let e = self.adjust.column::<0>()[i];
+            if let AdjustKind::Deref { overloaded: Some(mutbl) } = self.adjust.column::<1>()[i] {
+                let (lang, name) = match mutbl {
+                    crate::Mutbl::Not => (LangItem::Deref, "deref"),
+                    crate::Mutbl::Mut => (LangItem::DerefMut, "deref_mut"),
+                };
+                if let Some(tr) = self.need_lang(lang, At::Expr(e))? {
+                    self.check_place_method(e, tr, Name::of(name))?;
+                }
+            }
+            if self.has_logical_code() && self.expr_mode(e) != FnMode::Exec
+                && matches!(self.adjust.column::<1>()[i], AdjustKind::Borrow { mutbl: crate::Mutbl::Mut, .. })
+            {
+                self.diag(DiagCode::ModeMutation, At::Expr(e), About::found(self.expr_ty[e.ix()]));
+            }
+        }
+        Ok(())
+    }
+
+    /// Overloaded place operations have no ordinary method call node.
+    fn check_place_method(&mut self, e: ExprId, tr: ItemKey, name: Name) -> Result<(), Stop> {
+        if let Some(method) = self.reads.assoc_item(tr, name)? {
+            self.check_item_call(e, method.item)?;
+        } else if self.expr_mode(e) != FnMode::Exec {
+            // A builtin implementation with no associated item has no
+            // logical signature and may only run in executable code.
+            self.diag(DiagCode::NoMethod, At::Expr(e), About::name(name));
+        }
+        Ok(())
+    }
+
     /// A fn item's inputs and output, instantiated with `args`.
     /// `cause` is the place that instantiates it: a projection in the signature that fails is
     /// reported there.
@@ -214,6 +306,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             let output = self.project(owner, args, Name::of(method.result), Cause::Expr(e))?;
             if let Some(m) = self.reads.assoc_item(tr, Name::of(method.method))? {
                 self.record_callee(e, m.item, args);
+                self.check_item_call(e, m.item)?;
+            } else {
+                self.check_call_mode(e, FnMode::Exec);
             }
             if let Some(mutbl) = method.borrow {
                 let borrowed = self.mk(TyView::Ref(mutbl, t))?;
@@ -279,8 +374,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 self.check_convergent_callee(e, k)?;
                                 // Strip trailing `using` capability parameters from explicit call
                                 // inputs; they are resolved lexically in `check_using_and_regions`.
-                                let using_len =
-                                    self.reads.fn_sig(k)?.map_or(0, |s| s.using_params.len());
+                                let using_len = self.check_item_call(e, k)?;
                                 let inputs = if using_len > 0 {
                                     let all = self.list(inputs);
                                     let explicit_end = all.len().saturating_sub(using_len);
@@ -304,12 +398,17 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         // with one fresh variable per extra argument; `check_c_variadic_args` enforces
                         // C's default argument promotions (E0617) after all arguments are typed.
                         TyView::FnPtr(l, h) if h.c_variadic => {
+                            self.check_call_mode(e, FnMode::Exec);
                             let (inputs, output) = self.fn_ptr_sig(l)?;
                             let inputs = self.c_variadic_extra_inputs(inputs, arg_ids.len())?;
                             Some((inputs, output))
                         }
-                        TyView::FnPtr(l, _) => Some(self.fn_ptr_sig(l)?),
+                        TyView::FnPtr(l, _) => {
+                            self.check_call_mode(e, FnMode::Exec);
+                            Some(self.fn_ptr_sig(l)?)
+                        }
                         TyView::Closure(_, sig) | TyView::ClosureOf { sig, .. } => {
+                            self.check_call_mode(e, FnMode::Exec);
                             if let TyView::FnPtr(l, _) = self.view(sig) {
                                 let (inputs, output) = self.fn_ptr_sig(l)?;
                                 // A closure is called through its `Fn*` impl (the Reference,

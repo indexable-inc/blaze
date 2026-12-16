@@ -453,7 +453,7 @@ pub(crate) fn check_body_keyed<'n, S: NamesSource<'n>>(
             return Err(super::check::const_nested_fail(r, owner, waiting));
         }
     }
-    // Its opaques' hidden types, for an auto trait asked by another body (front2 opaque_auto.rs).
+    // Runtime closures and opaque types use the same projected ordinals.
     super::opaque_auto::file(r, body, &done)?;
     if !done.stalled.is_empty() {
         let mut decision_reads = guard(CapVec::new(), scratch);
@@ -510,9 +510,6 @@ pub(crate) fn check_body_keyed<'n, S: NamesSource<'n>>(
         }
     }
     drop(filed);
-    // Its closures, for a body that names one outside its owner (front2 foreign_closures.rs).
-    let store = &mut *r.store;
-    store.closures.file(&body.typeck.view(tc::PTys::EMPTY), &done, &mut store.tys);
     Ok(done)
 }
 
@@ -541,14 +538,9 @@ pub fn check_body_filed_as<'n, S: NamesSource<'n>>(
     stalls: super::stalled_goals::Stalls,
 ) -> Result<(tc::Checked<'static>, tc::Filed<'static>), CheckFail> {
     let mut done = super::check::check_rounds_as(r, body, scope, count, asked, stalls, None)?;
-    // Its opaques' hidden types, for an auto trait asked by another body (front2 opaque_auto.rs).
+    // Runtime closures and opaque types use the same projected ordinals.
     super::opaque_auto::file(r, body, &done)?;
     let filed = done.file_out();
-    // Its closures, for a body that names one outside its owner (front2 foreign_closures.rs):
-    // the same filing as `check_body_asked`'s, so a closure is found whichever path checked
-    // its owner, and the owner is never checked again for it (rule 77).
-    let store = &mut *r.store;
-    store.closures.file(&body.typeck.view(tc::PTys::EMPTY), &done, &mut store.tys);
     Ok((done, filed))
 }
 

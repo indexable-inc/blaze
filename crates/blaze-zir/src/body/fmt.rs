@@ -214,7 +214,7 @@ impl Machine<'_, '_, '_, '_> {
             let expr_text = Range::new(expr_start, inner.end);
             let sub = LexedStr::new(pe, of(expr_text));
             let sub_input = sub.to_input(pe);
-            let output = PrefixEntryPoint::Expr.parse(sub_input.tokens());
+            let output = PrefixEntryPoint::Expr.parse(sub_input.tokens().with_verification(self.verification()));
             let expr = self.feed_format_expr(&sub, &output, expr_start);
             // Where the expression ended: the token after the last it took.
             let taken = consumed(&output);
@@ -408,7 +408,7 @@ impl Machine<'_, '_, '_, '_> {
                     } else {
                         let sub = LexedStr::new(pe, trimmed);
                         let sub_input = sub.to_input(pe);
-                        let output = PrefixEntryPoint::Expr.parse(sub_input.tokens());
+                        let output = PrefixEntryPoint::Expr.parse(sub_input.tokens().with_verification(self.verification()));
                         let parsed = self.feed_format_expr(&sub, &output, expr_range.start).map(|(expr, _)| expr);
                         let taken = consumed(&output);
                         let total_non_trivia = (0..sub.len())

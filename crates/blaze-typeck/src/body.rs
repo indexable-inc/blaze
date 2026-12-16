@@ -371,6 +371,8 @@ pub struct Anchor {
 pub struct BodyView<'b> {
     /// The item whose body this is.
     pub owner: ItemKey,
+    /// The owner's mode before entering clauses or nested verification blocks.
+    pub fn_mode: blaze_zir::FnMode,
     pub edition: Edition,
     /// The package edition, where it opts into Blaze's clean-core rules.
     pub blaze_edition: Option<edition::BlazeEdition>,
@@ -379,8 +381,12 @@ pub struct BodyView<'b> {
     /// The body's expression.
     pub root: ExprId,
     pub exprs: &'b [Expr],
+    /// Dense execution ids to original ZIR ids. Empty means identity.
+    pub source_exprs: &'b [ExprId],
     pub expr_ranges: &'b [Range],
     pub pats: &'b [Pat],
+    /// As `source_exprs`, for patterns.
+    pub source_pats: &'b [PatId],
     pub pat_ranges: &'b [Range],
     pub stmts: &'b [Stmt],
     pub expr_lists: &'b [ExprId],
@@ -413,6 +419,12 @@ pub struct BodyView<'b> {
     /// The `let` statements written `super let` (the library's `pin!`), in ascending order: each
     /// binding is owned by the scope a temporary of its block's value would be (async plan P11).
     pub super_lets: &'b [StmtId],
+    /// Verification-only bindings in ascending statement order.
+    pub ghost_lets: &'b [StmtId],
+    /// Blocks checked in spec mode, in ascending expression order.
+    pub ghost_blocks: &'b [ExprId],
+    /// Blocks checked in proof mode, in ascending expression order.
+    pub proof_blocks: &'b [ExprId],
     /// `Expr::Asm`'s template pieces.
     pub asm_pieces: &'b [crate::asm::AsmPiece],
     /// `Expr::Asm`'s operands.
@@ -471,9 +483,12 @@ pub struct BodyView<'b> {
     /// For method calls named `<field>_mut`, maps `ExprId -> Name::of("<field>")` (sorted
     /// ascending by `ExprId`) so `Soa` virtual mutable column accessors resolve.
     pub mut_method_bases: &'b [(ExprId, Name)],
-    /// `requires(...)` precondition boolean expressions checked in parameter scope and lowered to
-    /// `StmtKind::Assume` at function entry.
+    /// `requires(...)` precondition predicates checked in parameter scope.
     pub requires: &'b [ExprId],
+    /// Termination measures in declaration order.
+    pub decreases: &'b [ExprId],
+    /// Recommended preconditions in declaration order.
+    pub recommends: &'b [ExprId],
     /// `ensures(...)` postcondition boolean expressions checked in parameter + return scope.
     pub ensures: &'b [ExprId],
     /// Return-value binding pattern for `ensures` (`-> (r: T)` or synthetic `result`), if any.
@@ -572,6 +587,31 @@ fn slice<'b, T>(column: &'static str, all: &'b [T], l: List) -> Result<&'b [T], 
 }
 
 impl<'b> BodyView<'b> {
+    /// Whether the body contains logical syntax, independently of its owner's mode.
+    pub(crate) fn needs_erasure(&self) -> bool {
+        !self.ghost_lets.is_empty() || !self.ghost_blocks.is_empty() || !self.proof_blocks.is_empty()
+            || !self.requires.is_empty() || !self.ensures.is_empty() || self.ensures_ret.is_some()
+            || !self.decreases.is_empty() || !self.recommends.is_empty()
+    }
+
+    pub(crate) fn verification_block(&self, e: ExprId) -> bool {
+        self.ghost_blocks.binary_search(&e).is_ok() || self.proof_blocks.binary_search(&e).is_ok()
+    }
+
+    pub(crate) fn ghost_let(&self, s: StmtId) -> bool {
+        self.ghost_lets.binary_search(&s).is_ok()
+    }
+
+    /// Resolve a projected expression before reading original ZIR columns.
+    pub fn source_expr(&self, id: ExprId) -> ExprId {
+        if self.source_exprs.is_empty() { id } else { self.source_exprs[id.ix()] }
+    }
+
+    /// Resolve a projected pattern before reading original ZIR columns.
+    pub fn source_pat(&self, id: PatId) -> PatId {
+        if self.source_pats.is_empty() { id } else { self.source_pats[id.ix()] }
+    }
+
     /// The written non-elided lifetime at `(closure, param, path, own)`, if any.
     pub fn closure_param_region(&self, closure: ExprId, param: u32, path: u64, own: u32) -> Option<WrittenRegion> {
         let key = (closure.0, param, path, own);

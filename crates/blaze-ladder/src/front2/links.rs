@@ -312,7 +312,10 @@ where
         }
     };
     let mut gather = Gather::new(c.name, c.edition, c.cfg.atoms(), &c.values, bump)?;
-    gather.cfg_version = c.cfg.cfg_version_enabled();
+    gather.cfg.cfg_version = c.cfg.cfg_version_enabled();
+    if let Some(root) = c.files.first() {
+        gather.cfg.verification = root.outline.verification();
+    }
     gather.crate_key = Some(c.key);
     let inputs = taken_inputs(c, alloc)?;
     // The calls whose expansion was walked, sorted: each is walked once.
@@ -417,8 +420,7 @@ struct Written<'a> {
 struct Gather<'a, 'c> {
     krate: &'a str,
     edition: Edition,
-    atoms: &'c [(&'c str, Option<&'c str>)],
-    cfg_version: bool,
+    cfg: CrateCfg<'c>,
     /// The crate's `link_name`/`export_name` values written as macro calls, each expanded at
     /// its item by the names' fill (`CrateNames::values`): read by item key, never expanded here.
     values: &'c [ValueRow<'a>],
@@ -653,8 +655,7 @@ impl<'a, 'c> Gather<'a, 'c> {
         Ok(Gather {
             krate,
             edition,
-            atoms,
-            cfg_version: false,
+            cfg: CrateCfg::atoms_only(atoms),
             values,
             bump,
             scratch: core::cell::RefCell::new(scratch),
@@ -843,7 +844,7 @@ impl<'a, 'c> Gather<'a, 'c> {
         scratch.scope(|frame| {
             let erased = Erased::new(frame);
             let alloc = erased.handle();
-            let low = blaze_zir::body::lower_signature(item_text, self.edition, &mut CrateCfg::with_version(self.atoms, self.cfg_version), alloc)
+            let low = blaze_zir::body::lower_signature(item_text, self.edition, &mut { self.cfg }, alloc)
                 .map_err(|_| LinksError::Cfg { krate: self.krate, at: self.at(at) })?;
             f(&low, alloc)
         })
@@ -939,7 +940,9 @@ impl<'a, 'c> Gather<'a, 'c> {
                         Some(outer) => outer,
                         None => Outer { at, path: self.item_path(text, outline, at)? },
                     };
-                    let block = blaze_zir::file_items::outline(t, self.edition, alloc);
+                    let block = blaze_zir::file_items::outline_with_syntax(
+                        t, self.edition, blaze_zir::Bodies::Skipped, outline.extensions(), self.cfg.verification, alloc,
+                    );
                     let (place, outer) = (self.place, self.body_of.replace(here));
                     let walk = self.text(place, t, &block, &|_| Entry::Unkeyed);
                     self.place = place;
@@ -977,7 +980,7 @@ impl<'a, 'c> Gather<'a, 'c> {
                             item.try_push_str(attrs).map_err(|_| LinksError::Alloc)?;
                             item.try_push_str("\nmod __blaze_block {}").map_err(|_| LinksError::Alloc)?;
                         };
-                        let low = blaze_zir::body::lower_signature(item.as_str(), self.edition, &mut CrateCfg::with_version(self.atoms, self.cfg_version), alloc)
+                        let low = blaze_zir::body::lower_signature(item.as_str(), self.edition, &mut { self.cfg }, alloc)
                             .map_err(|_| LinksError::Cfg { krate: self.krate, at: self.at(at) })?;
                         Ok(low.view().cfg_out())
                     })?
@@ -1090,7 +1093,7 @@ impl<'a, 'c> Gather<'a, 'c> {
         if let Some(predicate) = cfg {
             let tokens = blaze_expand::lex(predicate, self.edition, alloc)
                 .map_err(|_| self.attr_err(at, "a `#[link(cfg(..))]` whose predicate does not lex"))?;
-            let holds = blaze_zir::body::cfg_outcome(&tokens, &mut CrateCfg::with_version(self.atoms, self.cfg_version), alloc)
+            let holds = blaze_zir::body::cfg_outcome(&tokens, &mut { self.cfg }, alloc)
                 .map_err(|_| LinksError::Cfg { krate: self.krate, at })?;
             if !holds {
                 return Ok(None);

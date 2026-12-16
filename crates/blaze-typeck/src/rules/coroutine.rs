@@ -387,6 +387,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             if steps > self.body.exprs.len() {
                 return Err(CheckError::Limit(Limit::Steps).into());
             }
+            if self.body.verification_block(e) {
+                continue;
+            }
             let node = self.body.expr(e)?;
             match node {
                 Expr::Await(_) | Expr::Do(_) => suspends = true,
@@ -398,6 +401,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             if needs_places {
                 if let Expr::Block { stmts, .. } = node {
                     for &s in self.body.stmt_list(stmts)? {
+                        if self.body.ghost_let(s) {
+                            continue;
+                        }
                         match self.body.stmt(s)? {
                             Stmt::Expr { expr, .. } => self.mark_whole_capture(capture, rows, expr, None, whole)?,
                             // An async fn moves each argument into its root block with a
@@ -591,6 +597,19 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
     /// The direct child expressions of `x` into `exprs`, and the patterns it binds into `pats`.
     pub(crate) fn expr_children(&self, x: ExprId, exprs: &mut Vec<ExprId, Alloc<'a>>, pats: &mut Vec<PatId, Alloc<'a>>) -> Result<(), Stop> {
+        self.collect_expr_children(x, exprs, pats, false)
+    }
+
+    pub(crate) fn collect_expr_children(
+        &self,
+        x: ExprId,
+        exprs: &mut Vec<ExprId, Alloc<'a>>,
+        pats: &mut Vec<PatId, Alloc<'a>>,
+        include_logical: bool,
+    ) -> Result<(), Stop> {
+        if !include_logical && self.body.verification_block(x) {
+            return Ok(());
+        }
         let b = self.body;
         match b.expr(x)? {
             Expr::Missing
@@ -603,6 +622,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             Expr::Paren(i) | Expr::Loop { body: i } | Expr::Await(i) | Expr::Do(i) | Expr::Defer(i) | Expr::OutRef { operand: i } => exprs.push(i),
             Expr::Block { stmts, tail, .. } | Expr::ConstBlock { stmts, tail, .. } => {
                 for &s in b.stmt_list(stmts)? {
+                    if !include_logical && b.ghost_let(s) {
+                        continue;
+                    }
                     match b.stmt(s)? {
                         Stmt::Let { pat, init, else_, .. } => {
                             pats.push(pat);

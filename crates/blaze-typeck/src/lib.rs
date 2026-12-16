@@ -39,6 +39,8 @@ mod drop_impl;
 /// Dyn compatibility: the rule's one home (facts in, verdict out).
 pub mod dyn_compat;
 mod error;
+mod erasure;
+pub use erasure::{CheckedExecBody, VerificationBody, project_exec, project_owned, project_owned_body};
 mod expr_buckets;
 mod filed;
 mod hash;
@@ -77,6 +79,7 @@ pub mod typed_body;
 mod world;
 /// ZIR body conversion and the caller's written-type adapter.
 pub mod zir;
+pub use blaze_zir::FnMode;
 
 #[cfg(test)]
 mod tests;

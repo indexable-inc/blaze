@@ -28,7 +28,7 @@ use blaze_surface::{
 pub use crate::parser_edition;
 pub use crate::{
     Bodies, GenericsError, HeaderError, ImplHeader, body_paths, declared_lifetimes,
-    detect_blaze_extensions, impl_delegate_expr, impl_header, impl_may_dangle_params, nested,
+    detect_blaze_extensions, detect_verification_enabled, impl_delegate_expr, impl_header, impl_may_dangle_params, nested,
     place_bytes, syntax_kind,
     token_place,
 };
@@ -66,7 +66,7 @@ pub fn outline<'a>(text: &str, edition: Edition, alloc: Alloc<'a>) -> Outline<'a
 /// [`outline`], each entry's text fed to its digests as `F` says: [`ByTokens`] is [`outline`];
 /// [`ByBytes`], every entry by its bytes, is the control that puts trivia back in the keys.
 pub fn outline_fed_by<'a, F: Feed>(text: &str, edition: Edition) -> Outline<'a> using alloc: Alloc<'a> {
-    source_outline::<SideBySide, F>(text, edition, Bodies::Skipped, Extensions::NONE)
+    source_outline::<SideBySide, F>(text, edition, Bodies::Skipped, Extensions::NONE, detect_verification_enabled(text))
 }
 
 pub use walk::OutlineScratch;
@@ -93,6 +93,7 @@ impl OutlineScratch<'_> {
             parser_edition(edition),
             Bodies::Skipped,
             Extensions::NONE,
+            detect_verification_enabled(text),
             self,
         );
         self.out.copy_in(alloc)
@@ -144,11 +145,24 @@ impl OutlineScratch<'_> {
         bodies: Bodies,
         extensions: Extensions,
     ) -> Outline<'a> using alloc: Alloc<'a> {
+        self.outline_with_syntax(text, edition, bodies, extensions, detect_verification_enabled(text))
+    }
+
+    /// Parse a slice using its parent file's syntax even when the slice omits the attributes.
+    pub fn outline_with_syntax<'a>(
+        &mut self,
+        text: &str,
+        edition: Edition,
+        bodies: Bodies,
+        extensions: Extensions,
+        verification: parser::VerificationEnabled,
+    ) -> Outline<'a> using alloc: Alloc<'a> {
         walk::rows::outline::<SideBySide, ByTokens>(
             text,
             parser_edition(edition),
             bodies,
             extensions,
+            verification,
             self,
         );
         self.out.copy_in(alloc)
@@ -162,8 +176,8 @@ impl OutlineScratch<'_> {
         edition: Edition,
         bodies: Bodies,
     ) -> Outline<'a> using alloc: Alloc<'a> {
-        let extensions = detect_blaze_extensions(text);
-        self.outline_with_extensions(text, edition, bodies, extensions)
+        let (extensions, verification) = crate::syntax_settings(text);
+        self.outline_with_syntax(text, edition, bodies, extensions, verification)
     }
 
     /// [`OutlineScratch::outline_with`], its digests hashed by `C` ([`outline_hashed_by`]).
@@ -178,6 +192,7 @@ impl OutlineScratch<'_> {
             parser_edition(edition),
             bodies,
             Extensions::NONE,
+            detect_verification_enabled(text),
             self,
         );
         self.out.copy_in(alloc)
@@ -245,7 +260,21 @@ pub fn outline_with_extensions<'a>(
     extensions: Extensions,
     alloc: Alloc<'a>,
 ) -> Outline<'a> {
-    with alloc = alloc { source_outline::<SideBySide, ByTokens>(text, edition, bodies, extensions) }
+    outline_with_syntax(text, edition, bodies, extensions, detect_verification_enabled(text), alloc)
+}
+
+/// For fragments inheriting their parent file's syntax, including the verification gate.
+pub fn outline_with_syntax<'a>(
+    text: &str,
+    edition: Edition,
+    bodies: Bodies,
+    extensions: Extensions,
+    verification: parser::VerificationEnabled,
+    alloc: Alloc<'a>,
+) -> Outline<'a> {
+    with alloc = alloc {
+        source_outline::<SideBySide, ByTokens>(text, edition, bodies, extensions, verification)
+    }
 }
 
 /// [`outline_with_extensions`] using the blaze syntax extensions declared in `text`'s leading
@@ -267,7 +296,8 @@ pub fn outline_with_defaults<'a>(
     defaults: Extensions,
     alloc: Alloc<'a>,
 ) -> Outline<'a> {
-    outline_with_extensions(text, edition, bodies, defaults.with(detect_blaze_extensions(text)), alloc)
+    let (extensions, verification) = crate::syntax_settings(text);
+    outline_with_syntax(text, edition, bodies, defaults.with(extensions), verification, alloc)
 }
 
 /// [`outline_with`], its digests hashed by `C`: the seam [`SideBySide`] and its twin
@@ -277,7 +307,7 @@ pub fn outline_hashed_by<'a, C: Compress>(
     edition: Edition,
     bodies: Bodies,
 ) -> Outline<'a> using alloc: Alloc<'a> {
-    source_outline::<C, ByTokens>(text, edition, bodies, Extensions::NONE)
+    source_outline::<C, ByTokens>(text, edition, bodies, Extensions::NONE, detect_verification_enabled(text))
 }
 
 fn source_outline<'a, C: Compress, F: Feed>(
@@ -285,9 +315,10 @@ fn source_outline<'a, C: Compress, F: Feed>(
     edition: Edition,
     bodies: Bodies,
     extensions: Extensions,
+    verification: parser::VerificationEnabled,
 ) -> Outline<'a> using alloc: Alloc<'a> {
     let mut scratch = OutlineScratch::new_in(alloc);
-    walk::rows::outline::<C, F>(text, parser_edition(edition), bodies, extensions, &mut scratch);
+    walk::rows::outline::<C, F>(text, parser_edition(edition), bodies, extensions, verification, &mut scratch);
     scratch.into_outline()
 }
 
@@ -327,6 +358,7 @@ pub struct Outline<'a> {
     flags: ItemFlags,
     /// The blaze syntax extensions active when this outline was parsed.
     extensions: Extensions,
+    verification: parser::VerificationEnabled,
 }
 
 impl Outline<'_> {
@@ -371,12 +403,18 @@ impl Outline<'_> {
             own_flags: self.own_flags,
             flags: self.flags,
             extensions: self.extensions,
+            verification: self.verification,
         }
     }
 
     /// The blaze syntax extensions active when this outline was parsed.
     pub fn extensions(&self) -> Extensions {
         self.extensions
+    }
+
+    /// The parse-wide gate used for every item and deferred body in this file.
+    pub fn verification(&self) -> parser::VerificationEnabled {
+        self.verification
     }
 
     /// Every flag the file's tokens set, its own and its entries' ([`ItemFlags`]).
@@ -437,6 +475,7 @@ impl Outline<'_> {
         crate::names_digest::surface_digest(
             self.file_names,
             self.extensions,
+            self.verification,
             &self.items,
             &self.names,
         )
@@ -558,6 +597,7 @@ impl PartialEq for Outline<'_> {
             && self.own_flags == other.own_flags
             && self.flags == other.flags
             && self.extensions == other.extensions
+            && self.verification == other.verification
     }
 }
 

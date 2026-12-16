@@ -242,7 +242,8 @@ const MAGIC: [u8; 4] = *b"BZHD";
 /// `soa` (`#[repr(soa)]`) and `wire_version: Option<u16>` (`#[repr(wire(vN))]`).
 /// 61: each ADT variant carries its explicit `#[cold]` marker after the constructor kind.
 /// 62: `AdtRow` carries the declaration's `#[non_exhaustive]` flag after `soa`.
-pub const VERSION: u32 = 62;
+/// 63: function qualifiers encode the declaration mode in bits 14–15.
+pub const VERSION: u32 = 63;
 /// The digest domains: the record's out digest, a fn text's check, the regions digest.
 const DIGEST_DOMAIN: &str = "blaze.head-record.v1";
 const TEXT_DOMAIN: &str = "blaze.head-record.text.v1";
@@ -5194,7 +5195,8 @@ pub const EXTENDED_HEAD_MAGIC: [u8; 4] = *b"BZHV";
 
 /// Current version of the `BZHV` extended head envelope.
 /// Version 4 uses byte 25 of each 36-byte variant row for the cold marker.
-pub const EXTENDED_HEAD_VERSION: u32 = 4;
+/// Version 5 stores the function mode in byte 7 of the fixed-width function facts.
+pub const EXTENDED_HEAD_VERSION: u32 = 5;
 
 /// Sentinel stored in [`FnRowFacts::c_variadic`] and [`FnRowFacts::intrinsic`] when absent.
 pub const FN_ROW_NONE: u32 = u32::MAX;
@@ -5379,8 +5381,8 @@ pub struct FnRowFacts {
     pub alloc_shim: u8,
     /// Intrinsic category (`0=none`, `1=Table`, `2=Target`).
     pub intrinsic_kind: u8,
-    /// Reserved padding byte (must be 0).
-    pub _pad0: u8,
+    /// Declaration mode, including for readers that never decode the embedded head.
+    pub fn_mode: tc::FnMode,
     /// Raw `blaze_lir::func::FnAttrs` bitmask.
     pub fn_attrs: u32,
     /// Declared parameter count for C-variadic foreign fns ([`FN_ROW_NONE`] when not variadic).
@@ -5406,7 +5408,7 @@ impl FnRowFacts {
             is_std_internal: 0,
             alloc_shim: 0,
             intrinsic_kind: 0,
-            _pad0: 0,
+            fn_mode: tc::FnMode::Exec,
             fn_attrs: 0,
             c_variadic: FN_ROW_NONE,
             intrinsic: FN_ROW_NONE,
@@ -5444,7 +5446,7 @@ impl FnRowFacts {
             is_std_internal: u8::from(head.qualifiers.internal_symbol()),
             alloc_shim: 0,
             intrinsic_kind: 0,
-            _pad0: 0,
+            fn_mode: head.qualifiers.fn_mode(),
             fn_attrs,
             c_variadic,
             intrinsic: FN_ROW_NONE,
@@ -5508,7 +5510,7 @@ impl FnRowFacts {
             self.is_std_internal,
             self.alloc_shim,
             self.intrinsic_kind,
-            0,
+            self.fn_mode as u8,
             fa[0], fa[1], fa[2], fa[3],
             cv[0], cv[1], cv[2], cv[3],
             iv[0], iv[1], iv[2], iv[3],
@@ -5538,9 +5540,12 @@ impl FnRowFacts {
         if b[6] > 2 {
             return Err(E::Byte { what: "FnRowFacts::intrinsic_kind", byte: b[6] });
         }
-        if b[7] != 0 {
-            return Err(E::Byte { what: "FnRowFacts::_pad0", byte: b[7] });
-        }
+        let fn_mode = match b[7] {
+            0 => tc::FnMode::Exec,
+            1 => tc::FnMode::Proof,
+            2 => tc::FnMode::Spec,
+            byte => return Err(E::Byte { what: "FnRowFacts::fn_mode", byte }),
+        };
         let r0 = u32::from_le_bytes([b[24], b[25], b[26], b[27]]);
         let r1 = u32::from_le_bytes([b[28], b[29], b[30], b[31]]);
         if r0 != 0 || r1 != 0 {
@@ -5554,7 +5559,7 @@ impl FnRowFacts {
             is_std_internal: b[4],
             alloc_shim: b[5],
             intrinsic_kind: b[6],
-            _pad0: 0,
+            fn_mode,
             fn_attrs: u32::from_le_bytes([b[8], b[9], b[10], b[11]]),
             c_variadic: u32::from_le_bytes([b[12], b[13], b[14], b[15]]),
             intrinsic: u32::from_le_bytes([b[16], b[17], b[18], b[19]]),

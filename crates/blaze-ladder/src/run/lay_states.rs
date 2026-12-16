@@ -145,10 +145,10 @@ pub(super) fn roots_of_instance<'a, P: FrontEnd>(
     {
         with alloc = alloc { roots.extend_from_slice(slice); }
     }
-    if include_body
-        && let (Some((body, _)), Some(done)) = (program.function(i).body, bodies.checked.get(i).and_then(Option::as_ref))
-    {
-        let view = body.view(program.body_types(i));
+    if let Some(done) = bodies.checked.get(i).and_then(Option::as_ref).filter(|_| include_body) {
+        let exec = published_exec(program, i, done)?;
+        let view = exec.body();
+        let done = exec.checked();
         let record = done.types.view();
         let mut tys = Covariant::new(CapVec::new(), alloc);
         with alloc = alloc {
@@ -664,7 +664,7 @@ fn build_laid<'a, P: FrontEnd>(
         let (Some((body, _)), Some(done)) = (function.body, bodies.checked.get(ci).and_then(Option::as_ref)) else {
             return Err(refuse(function.named(), "an async block whose owner fn has no checked body"));
         };
-        let view = body.view(program.body_types(ci));
+        let exec = published_exec(program, ci, done)?;
         // The flow's saved locals by identity (async-P8-4): what the build names its slots by.
         let names = StateNames::new(&rows[..], laid.region).map_err(at_owner)?;
         let plan = StatePlan { laid: *laid, names, plant: StatePlant::None };
@@ -674,7 +674,7 @@ fn build_laid<'a, P: FrontEnd>(
         let built = {
             let recorded = Recorded::new(&adts, &reads);
             let mut subst = Subst { args: &args, ground: &mut *ground, scratch: alloc };
-            blaze_build::build_coroutine(&view, done, c.ordinal, &mut subst, &recorded, Some(plan), Global)
+            blaze_build::build_coroutine(&exec.body(), exec.checked(), c.ordinal, &mut subst, &recorded, Some(plan), Global)
         };
         let built = match built {
             Ok(built) => built,
@@ -798,12 +798,19 @@ fn lay_one<'a, P: FrontEnd, L: core::alloc::Allocator + Clone>(
     let mut partial = None;
     let mut temp_partial = None;
     if let (Some((body, _)), Some(done)) = (program.function(ci).body, bodies.checked.get(ci).and_then(Option::as_ref)) {
-        let view = body.view(program.body_types(ci));
+        let exec = CheckedExecBody::from_published(&body.view(program.body_types(ci)), done)
+            .ok_or(BuildError::Malformed { what: "an unprojected coroutine owner" })?;
+        let view = exec.body();
+        let done = exec.checked();
         let p_bits = may_partial_move_bindings(&view, done, alloc);
         let t_bits = may_partial_move_temps(&view, alloc);
-        if let Some(block) = coroutines_in(&view).find(|x| x.0 == c.ordinal).map(|x| x.1)
-            && let Ok(PNode::Tuple(env_list)) = ground.view().node(types[0])
-            && let Ok(env_slice) = ground.view().list(env_list)
+        let (_, block) = coroutines_in(&exec).find(|x| x.0 == c.ordinal)
+            .ok_or(BuildError::Malformed { what: "a coroutine ordinal outside its projected owner" })?;
+        let Ok(PNode::Tuple(env_list)) = ground.view().node(types[0]) else {
+            return Err(BuildError::Malformed { what: "a coroutine environment without its upvar tuple" });
+        };
+        let env_slice = ground.view().list(env_list)
+            .map_err(|_| BuildError::Malformed { what: "a coroutine environment past the ground table" })?;
         {
             let env_tys = with alloc = alloc { Covariant::new(CapVec::from_slice(env_slice), alloc) };
             let mut named = Covariant::new(Set::new(), alloc);

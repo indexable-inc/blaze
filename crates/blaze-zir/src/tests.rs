@@ -39,6 +39,85 @@ impl body::Cfg for TestCfg {
 }
 
 #[test]
+fn verification_gate_reads_tokens_in_leading_attributes() {
+    for src in [
+        "# ! [ feature(/* opt-in */ blaze_verify, other) ]",
+        "#![doc = \"[\"] #![feature(blaze_verify)]",
+        "#!/usr/bin/env blaze\n#![feature(blaze_verify)]",
+        "#![blaze::edition /* release */ = \"2026.11\"]",
+    ] {
+        assert_eq!(detect_verification_enabled(src), VerificationEnabled::Enabled, "{src}");
+    }
+    for src in [
+        "#![feature(other /* , blaze_verify, */)]",
+        "#![doc = \"#![feature(blaze_verify)]\"]",
+        "#![feature(blaze_verify)",
+    ] {
+        assert_eq!(detect_verification_enabled(src), VerificationEnabled::Disabled, "{src}");
+    }
+}
+
+#[test]
+fn verification_is_inherited_by_deferred_bodies_and_record_replay() {
+    let alloc = blaze_own::testing::heap().alloc();
+    for src in [
+        "#![feature(blaze_verify)]\nfn f() { ghost { 1 } proof {} }",
+        "#![blaze::edition = \"2026.11\"]\nfn f() { ghost { 1 } proof {} }",
+        "/* header */ #![no_std] #![feature(other, blaze_verify,)] fn f() { ghost { 1 } proof {} }",
+    ] {
+        assert_eq!(detect_verification_enabled(src), VerificationEnabled::Enabled);
+        with alloc = alloc {
+            let file = guard(outline(src, Edition::CURRENT).expect("source outline"), alloc);
+            let bytes = blaze_format::to_bytes(&*file, blaze_format::Own(alloc));
+            let view = ZirView::read(&bytes).expect("verification record reopens");
+            assert_eq!(view.outline().verification(), VerificationEnabled::Enabled);
+            let lowered = view.lower_item_body(0, &mut TestCfg, &mut body::NoModule, alloc)
+                .expect("item replay");
+            let body = lowered.view();
+            assert!(body.verification().is_enabled());
+            assert!(body.diags.is_empty(), "{:?}", body.diags);
+            for expected in [body::BlockKind::Ghost, body::BlockKind::Proof] {
+                assert!((0..body.exprs.len()).any(|i| {
+                    matches!(body.expr(body::ExprId(i as u32)), Ok(body::Expr::Block { kind, .. }) if kind == expected)
+                }));
+            }
+        }
+    }
+    for src in [
+        "#[feature(blaze_verify)]", "#![feature(blaze_verify_extra)]",
+        "// #![feature(blaze_verify)]", "fn f() {} #![feature(blaze_verify)]",
+        "#![blaze::edition = \"unknown\"]",
+    ] {
+        assert_eq!(detect_verification_enabled(src), VerificationEnabled::Disabled);
+    }
+}
+
+#[test]
+fn item_hashes_include_inherited_verification_with_identical_item_bytes() {
+    let text = "fn f() { 42; }";
+    let alloc = blaze_own::testing::heap().alloc();
+    let parse = |gate: VerificationEnabled| {
+        let outline = file_items::outline_with_syntax(
+            text, body::Edition::E2024, Bodies::Skipped, Extensions::NONE, gate, alloc,
+        );
+        let item = &outline.items()[0];
+        let file = with alloc = alloc {
+            guard(lower::parse(text, Edition::Edition2024, Extensions::NONE, gate, true)
+                .expect("outline"), alloc)
+        };
+        let fingerprint = file.view().item_fingerprint(0);
+        (outline.surface(), item.hash, item.signature_hash, fingerprint.sig_hash, fingerprint.body_hash)
+    };
+    let a = parse(VerificationEnabled::Disabled);
+    let b = parse(VerificationEnabled::Enabled);
+    assert_ne!(a.0, b.0);
+    assert_ne!(a.1, b.1);
+    assert_ne!(a.2, b.2);
+    assert_ne!(a.3, b.3);
+    assert_ne!(a.4, b.4);
+}
+
+#[test]
 fn expanding_begins_once_for_lexed_and_folded_paths() {
     struct Begins(u32);
     impl body::Expand for Begins {

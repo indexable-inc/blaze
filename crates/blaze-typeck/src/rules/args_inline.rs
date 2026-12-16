@@ -299,7 +299,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     }
 
     /// `e` with the parentheses around it looked through; past [`MOST_PARENS`], refused.
-    fn unparen(&self, mut e: ExprId) -> Result<ExprId, Stop> {
+    pub(super) fn unparen(&self, mut e: ExprId) -> Result<ExprId, Stop> {
         for _ in 0..MOST_PARENS {
             match self.body.expr(e)? {
                 Expr::Paren(inner) => e = inner,

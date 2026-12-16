@@ -347,7 +347,7 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
     fn encode_format_template(&mut self, expr: ExprId, uses: &[FmtUse]) -> Result<Range, BuildError>
     using alloc: Alloc<'a> {
         let adts = self.adts;
-        let pieces = adts.format_template(self.body.owner, expr)
+        let pieces = adts.format_template(self.body.owner, self.body.source_expr(expr))
             .ok_or(self.unsupported(expr, "a `format_args!` without a template from its world"))?;
         if uses.len() > usize::from(u16::MAX) {
             return Err(self.unsupported(expr, "a `format_args!` with more than u16::MAX uses"));

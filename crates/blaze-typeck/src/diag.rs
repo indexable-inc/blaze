@@ -322,6 +322,16 @@ pub enum DiagCode {
     /// Invalid or non-regular `re"..."` regex pattern (syntax error, backreference, lookaround,
     /// unsupported anchor, or DFA state budget exceeded; `rules/match_exhaust.rs`).
     InvalidRegexPattern,
+    /// Executable code reads a verification-only binding.
+    ModeRead,
+    /// A call or reification crosses a forbidden verification boundary.
+    ModeCall,
+    /// A write or mutable borrow in a logical context.
+    ModeMutation,
+    /// An illegal transition or control transfer across a verification boundary.
+    ModeControl,
+    /// A termination measure other than an integer or a nonempty tuple of integers.
+    InvalidDecreases,
 }
 
 impl DiagCode {
@@ -446,6 +456,11 @@ impl DiagCode {
             DiagCode::InferredVariantUnknown => "E0599",
             DiagCode::UnalignedBitfieldRef => "E0793",
             DiagCode::InvalidRegexPattern => "E0000",
+            DiagCode::ModeRead => "mode-read",
+            DiagCode::ModeCall => "mode-call",
+            DiagCode::ModeMutation => "mode-mutation",
+            DiagCode::ModeControl => "mode-control",
+            DiagCode::InvalidDecreases => "invalid-decreases",
         }
     }
 }

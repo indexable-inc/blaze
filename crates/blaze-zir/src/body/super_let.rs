@@ -12,7 +12,7 @@
 
 use blaze_own::{Alloc, cap::Vec};
 
-use crate::body::form::{ExprId, Node, StmtId};
+use crate::body::form::{ExprId, StmtId};
 use crate::body::view::ZirBodyView;
 
 /// The bit of a `let` statement's row (`Stmt::Let`, tag 0) that says it was written `super let`.
@@ -25,6 +25,9 @@ pub(crate) const LET_REGION: u16 = 1 << 1;
 /// `with name = expr { ... }` binding.
 pub(crate) const LET_WITH: u16 = 1 << 2;
 
+/// A verification-only `ghost let` statement.
+pub(crate) const LET_GHOST: u16 = 1 << 3;
+
 /// The bit of a block expression's row (`Expr::Block`, tag 5) that says it was synthesized for a
 /// `with name = expr { ... }` block.
 pub(crate) const BLOCK_WITH: u16 = 1 << 8;
@@ -35,28 +38,26 @@ const LET_TAG: u16 = 0;
 /// The tag of a block expression's row (`Expr::encode`).
 const BLOCK_TAG: u16 = 5;
 
-/// Whether row `n` of the `stmts` column is a `let` written `super let`.
-pub(crate) fn is_super_let(n: &Node) -> bool {
-    n.tag == LET_TAG && n.flags & LET_SUPER != 0
-}
-
 /// Every `super let` statement of `view`, in ascending order of its id (one pass over the
 /// column, so sorted by construction).
 pub fn super_lets(view: &ZirBodyView<'_>) -> Vec<StmtId> using alloc: Alloc<'_> {
-    let mut out = Vec::new();
-    for (i, n) in view.stmts.iter().enumerate() {
-        if is_super_let(n) {
-            out.push(StmtId(i as u32));
-        }
-    }
-    out
+    marked_lets(view, LET_SUPER)
 }
 
 /// Every `region r = expr;` statement of `view`, in ascending order of its id.
 pub fn region_stmts(view: &ZirBodyView<'_>) -> Vec<StmtId> using alloc: Alloc<'_> {
-    let mut out = Vec::new();
+    marked_lets(view, LET_REGION)
+}
+
+/// All ghost bindings in ascending statement order.
+pub fn ghost_lets(view: &ZirBodyView<'_>) -> Vec<StmtId> using alloc: Alloc<'_> {
+    marked_lets(view, LET_GHOST)
+}
+
+fn marked_lets(view: &ZirBodyView<'_>, flag: u16) -> Vec<StmtId> using alloc: Alloc<'_> {
+    let mut out: Vec<StmtId> = Vec::new();
     for (i, n) in view.stmts.iter().enumerate() {
-        if n.tag == LET_TAG && n.flags & LET_REGION != 0 {
+        if n.tag == LET_TAG && n.flags & flag != 0 {
             out.push(StmtId(i as u32));
         }
     }
@@ -65,13 +66,7 @@ pub fn region_stmts(view: &ZirBodyView<'_>) -> Vec<StmtId> using alloc: Alloc<'_
 
 /// Every synthetic `let` binding of a `with name = expr { ... }` block, in ascending order.
 pub fn with_stmts(view: &ZirBodyView<'_>) -> Vec<StmtId> using alloc: Alloc<'_> {
-    let mut out = Vec::new();
-    for (i, n) in view.stmts.iter().enumerate() {
-        if n.tag == LET_TAG && n.flags & LET_WITH != 0 {
-            out.push(StmtId(i as u32));
-        }
-    }
-    out
+    marked_lets(view, LET_WITH)
 }
 
 /// Every `Expr::Block` synthesized for a `with name = expr { ... }` expression, in ascending order.

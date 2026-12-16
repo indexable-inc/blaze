@@ -2,8 +2,9 @@
 //! run` reads from the check of a body so it builds the body without checking it again.
 //!
 //! Run needs, per body, the check's answer: blaze-typeck `Checked`, over the run's own
-//! lowering of the body (the lowering is deterministic from the body's text and the heads it
-//! names, so its expression, pattern and local ids are the check's). `Checked` is
+//! lowering of the body. The record stores the executable projection. On a cache hit,
+//! `check_one_key_by` repeats just the deterministic syntax projection to recover the
+//! same expression, pattern and local IDs. Verification owners have no such row. `Checked` is
 //! self-contained: its types are its own `PortableTys`, every item in it is a key from text.
 //! The columns the make reads: `types`, `expr_ty`, `pat_ty`, `local_ty`, `adjusts`,
 //! `callees`, `expr_defs`, `const_args`, `pat_const_args`, `pat_defs`, `fields`, `captures`,

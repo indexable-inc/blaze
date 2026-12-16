@@ -10,6 +10,7 @@
 
 use blaze_hash::{FixedState, HashMap, HashSet, Map, MapOpts, Set, SetOpts};
 use blaze_own::{Alloc, Soa, Vec};
+use blaze_zir::FnMode;
 use core::mem::DropGuard;
 
 use crate::body::BodyView;
@@ -29,6 +30,8 @@ pub(crate) const RECURSION_LIMIT: u32 = 128;
 
 #[derive(Clone, Copy)]
 enum AliasUse {
+    /// Preserve projections but detach inference variables for a logical read.
+    Snapshot,
     /// Expose the value so a caller can inspect its type constructor.
     Shape(Cause),
     /// Let lazy relation constrain the term of a projection obligation.
@@ -163,6 +166,11 @@ pub(crate) enum Node {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Frame {
     pub node: Node,
+    /// Saved on continuations so sibling checks always resume in the parent's mode.
+    pub mode: FnMode,
+    return_boundary: usize,
+    clause: bool,
+    erased_block: bool,
     pub state: u8,
     pub saved: bool,
     pub expect: Expectation,
@@ -603,6 +611,17 @@ const fn decode_closure_kind(tag: u8) -> Option<crate::ty::ClosureKind> {
 /// The machine of one run.
 pub(crate) struct Machine<'b, 'w, 'c, 'a, W: World, C: TypeCtx> {
     pub body: BodyView<'b>,
+    pub mode: FnMode,
+    /// Sites open before entering a clause or logical context are outside it.
+    /// A closure opened inside that context can still return to its own site.
+    return_boundary: usize,
+    expr_modes: Vec<FnMode, Alloc<'a>>,
+    ghost_bindings: Vec<bool, Alloc<'a>>,
+    /// Runtime variable, independent logical variable, and first read. Only resolved
+    /// runtime types may constrain the logical side, never the other way around.
+    /// Only committed frames (local reads and the ensures binder) create entries.
+    /// Candidate probes can constrain the copies but never allocate or publish them.
+    logical_vars: HashMap<Ty, (Ty, At), Alloc<'a>>,
     pub reads: Reads<'w, 'a, W>,
     pub ty: &'c mut C,
     pub alloc: Alloc<'a>,
@@ -908,7 +927,18 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             };
             record_schemas.push((schema, list));
         }
+        let mut expr_modes: Vec<FnMode, Alloc<'a>> = Vec::new_in(alloc);
+        let mut ghost_bindings: Vec<bool, Alloc<'a>> = Vec::new_in(alloc);
+        if body.fn_mode != FnMode::Exec || body.needs_erasure() {
+            expr_modes.resize(n_exprs, body.fn_mode);
+            ghost_bindings.resize(body.pats.len(), false);
+        }
         Ok(Machine {
+            mode: body.fn_mode,
+            return_boundary: 0,
+            expr_modes,
+            ghost_bindings,
+            logical_vars: HashMap::new_in(alloc),
             body,
             reads,
             ty,
@@ -1115,12 +1145,23 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                     crate::body::Stmt::Item => self.place,
                 },
             };
+            self.mode = f.mode;
+            self.return_boundary = f.return_boundary;
             match f.node {
                 Node::Expr(e) => self.step_expr(f, e)?,
-                Node::Pat(p) => self.step_pat(f, p)?,
+                Node::Pat(p) => {
+                    if f.mode != FnMode::Exec {
+                        let slot = self.ghost_bindings.get_mut(p.ix())
+                            .ok_or(CheckError::Malformed(Malformed::Pat(p)))?;
+                        *slot = true;
+                    }
+                    self.step_pat(f, p)?;
+                }
                 Node::Stmt(s) => self.step_stmt(f, s)?,
             }
         }
+        self.mode = self.body.fn_mode;
+        self.return_boundary = 0;
         // Past the walk no node is being checked: a relation made now (fallback) names its
         // own place through `unify_at`, or has none.
         self.place = Cause::Body;
@@ -1161,6 +1202,10 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         let err = self.common.err;
         Frame {
             node,
+            mode: self.mode,
+            return_boundary: self.return_boundary,
+            clause: false,
+            erased_block: false,
             state: 0,
             saved: false,
             expect,
@@ -1172,6 +1217,61 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             u: err,
             l: self.common.empty,
         }
+    }
+
+    pub(crate) fn has_logical_code(&self) -> bool {
+        !self.expr_modes.is_empty()
+    }
+
+    pub(crate) fn ghost_binding(&self, p: PatId) -> bool {
+        self.ghost_bindings.get(p.ix()).copied().unwrap_or(false)
+    }
+
+    pub(crate) fn expr_mode(&self, e: ExprId) -> FnMode {
+        self.expr_modes.get(e.ix()).copied().unwrap_or(self.body.fn_mode)
+    }
+
+    pub(crate) fn snapshot_local(&mut self, p: PatId) -> Result<Ty, Stop> {
+        let t = self.local_ty[p.ix()];
+        if self.mode == FnMode::Exec || self.ghost_binding(p) {
+            return Ok(t);
+        }
+        self.logical_type(t)
+    }
+
+    pub(crate) fn logical_type(&mut self, t: Ty) -> Result<Ty, Stop> {
+        if !self.ty.ty_flags(t).has(TyFlags::HAS_INFER) {
+            return Ok(t);
+        }
+        self.normalize_aliases(t, AliasUse::Snapshot)
+    }
+
+    pub(crate) fn settle_logical_reads(&mut self) -> Result<(), Stop> {
+        if self.logical_vars.is_empty() {
+            return Ok(());
+        }
+        let vars = core::mem::replace(&mut self.logical_vars, HashMap::new_in(self.alloc));
+        for (&runtime, &(logical, at)) in vars.iter() {
+            let resolved = self.ty.resolve(runtime)?;
+            if self.ty.ty_flags(resolved).has(TyFlags::HAS_INFER) {
+                self.logical_vars.insert(runtime, (logical, at));
+            } else {
+                self.demand_eq(at, resolved, logical)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn push_clause(&mut self, e: ExprId, predicate: bool) -> Result<(), Stop> {
+        let mut f = self.frame(Node::Expr(e), Expectation::None, Then::Nothing);
+        f.mode = FnMode::Spec;
+        f.return_boundary = self.ret_sites.len();
+        f.clause = true;
+        if predicate {
+            f.expect = Expectation::HasType(self.common.bool_);
+            f.then = Then::Coerce { to: self.common.bool_, two_phase: false };
+        }
+        self.push(f)
     }
 
     /// Pushes the check of `e`.
@@ -1199,7 +1299,11 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     }
 
     pub(crate) fn push_stmt(&mut self, s: StmtId) -> Result<(), Stop> {
-        let f = self.frame(Node::Stmt(s), Expectation::None, Then::Nothing);
+        let mut f = self.frame(Node::Stmt(s), Expectation::None, Then::Nothing);
+        if self.body.ghost_let(s) {
+            f.mode = FnMode::Spec;
+            f.return_boundary = self.ret_sites.len();
+        }
         self.push(f)
     }
 
@@ -1217,10 +1321,72 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             self.diverges = false;
         }
         let expr = self.body.expr(e)?;
+        if f.state == 0 && !self.expr_modes.is_empty() {
+            if self.body.verification_block(e) {
+                let proof = self.body.proof_blocks.binary_search(&e).is_ok();
+                if proof && f.mode == FnMode::Spec {
+                    self.diag(DiagCode::ModeControl, At::Expr(e), About::Rule {
+                        rule: "mode.proof", says: "a specification cannot enter a proof block",
+                    });
+                }
+                f.erased_block = f.mode == FnMode::Exec;
+                if f.erased_block {
+                    f.expect = Expectation::None;
+                }
+                let inner = if proof { FnMode::Proof } else { FnMode::Spec };
+                if f.mode != inner {
+                    f.return_boundary = self.ret_sites.len();
+                    self.return_boundary = f.return_boundary;
+                    f.mode = inner;
+                    self.mode = inner;
+                }
+            }
+            self.expr_modes[e.ix()] = f.mode;
+        }
+        if self.mode != FnMode::Exec {
+            use crate::body::Expr;
+            let exit = matches!(expr, Expr::Return { .. } | Expr::Become { .. })
+                && self.return_boundary != 0 && self.ret_sites.len() <= self.return_boundary;
+            let jump = matches!(expr, Expr::Break { target, .. } | Expr::Continue { target }
+                if self.expr_mode(target) != self.mode);
+            if exit || jump || matches!(expr, Expr::Do(_) | Expr::Await(_)) {
+                return self.forbidden_control(f, e, expr);
+            }
+        }
         if let Flow::Done(ty) = self.expr_rule(f, e, expr)? {
-            self.finish_expr(f, e, ty)?;
+            if f.erased_block || f.clause {
+                self.diverges = false;
+            }
+            let value = if f.erased_block {
+                self.mode = FnMode::Exec;
+                self.return_boundary = 0;
+                self.common.unit
+            } else {
+                ty
+            };
+            self.finish_expr(f, e, value)?;
+            if f.clause {
+                self.diverges = f.saved;
+            }
         }
         Ok(())
+    }
+
+    /// Check the operand without feeding its type into the enclosing return or break site.
+    fn forbidden_control(&mut self, f: Frame, e: ExprId, expr: crate::body::Expr) -> Result<(), Stop> {
+        use crate::body::Expr;
+        if f.state == 0 {
+            self.diag(DiagCode::ModeControl, At::Expr(e), About::Rule {
+                rule: "mode.control", says: "verification code cannot suspend or escape its checking mode",
+            });
+            if let Expr::Return { value: Some(v) } | Expr::Break { value: Some(v), .. }
+                | Expr::Become { value: v } | Expr::Do(v) | Expr::Await(v) = expr
+            {
+                self.resume(f, 1)?;
+                return self.push_expr(v, Expectation::None, Then::Nothing);
+            }
+        }
+        self.finish_expr(f, e, self.common.err)
     }
 
     /// Writes `e`'s type, folds divergence, and sends the result where `f.then` says.
@@ -2308,7 +2474,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         if root != raw_root && self.ty.ty_flags(root).is_empty() {
             return Ok(root);
         }
-        if flags.has(TyFlags::HAS_INFER) && matches!(self.ty.view(root), TyView::Infer(_) | TyView::ConstInfer(_)) {
+        if !matches!(usage, AliasUse::Snapshot) && flags.has(TyFlags::HAS_INFER) && matches!(self.ty.view(root), TyView::Infer(_) | TyView::ConstInfer(_)) {
             if matches!(usage, AliasUse::Equality) {
                 return Ok(root);
             }
@@ -2357,6 +2523,22 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             }
             let view = self.ty.view(t);
             if !expanded && matches!(view, TyView::Infer(_) | TyView::ConstInfer(_)) {
+                if matches!(usage, AliasUse::Snapshot) {
+                    if let TyView::Infer(var) | TyView::ConstInfer(var) = view {
+                        let fresh = match self.logical_vars.get(&t) {
+                            Some(&(copy, _)) => copy,
+                            None => {
+                                // Numeric fallback belongs to the original. The copy will
+                                // receive its resolved type after runtime fallback.
+                                let copy = self.ty.fresh(var.kind)?;
+                                let at = At::of(self.place);
+                                self.logical_vars.insert(t, (copy, at));
+                                copy
+                            }
+                        };
+                        done.insert(t, fresh);
+                    }
+                }
                 if matches!(usage, AliasUse::Shape(_)) && !selected_without_progress {
                     self.select()?;
                     let resolved = self.ty.shallow_resolve(t);
@@ -2396,6 +2578,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
 
         let projection = TyView::Alias { trait_, args, name };
         match usage {
+            AliasUse::Snapshot => self.mk(projection),
             AliasUse::Equality => {
                 // Lazy equality emits `projection == term` and relates the other side to
                 // `term`. A rigid projection still compares as a constructor if its current
@@ -3329,6 +3512,9 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
 
     /// The active unresolved root of `self.inferred_err_var`, if still an inference variable.
     pub(crate) fn active_inferred_err_var(&mut self) -> Option<Ty> {
+        if self.return_boundary != 0 || self.mode != self.body.fn_mode {
+            return None;
+        }
         let ev = self.inferred_err_var?;
         let r = self.ty.shallow_resolve(ev);
         self.is_ty_var(r).then_some(r)
@@ -3337,7 +3523,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     /// Registers `item`'s where-clauses, instantiated with `args`
     /// (`add_required_obligations_for_hir`).
     pub(crate) fn register_predicates(&mut self, item: ItemKey, args: TyList, cause: Cause) -> Result<(), Stop> {
-        if self.inferred_err_var.is_some()
+        if self.return_boundary == 0 && self.mode == self.body.fn_mode && self.inferred_err_var.is_some()
             && self.reads.lang_path(LangItem::TryTraitFromResidual)? == Some(Def::Fn(item))
         {
             self.deferred_try_obs.push((item, args, cause));

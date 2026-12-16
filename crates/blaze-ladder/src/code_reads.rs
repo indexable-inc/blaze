@@ -29,7 +29,7 @@
 //!   reference, and logs it through [`ReadLog::ask_resolve`].
 //! - `ForeignStatic`, `ForeignFn` (item): a static's or a callee's C symbol, the walk's too
 //!   ([`ReadLog::ask_foreign_static`], [`ReadLog::ask_foreign_fn`]).
-//! - `CVariadic`, `LegacyConstGenerics` (item): the signature attributes a call reads.
+//! - `FnMode`, `CVariadic`, `LegacyConstGenerics` (item): the signature attributes a call reads.
 //! - `Laid` (owner, ordinal, arguments): the full lay of the coroutine one of whose functions
 //!   the entry is (run/lay_states.rs `lay_one`: its state, region, niche and saved locals'
 //!   table), digested ([`laid_answer`]); asked again by laying it again
@@ -139,10 +139,11 @@ pub enum ReadKind {
     /// without requiring `check_one` on warm hits (Rule 21).
     PolyBodyText = 24,
     DropWithImpl = 25,
+    FnMode = 26,
 }
 
 impl ReadKind {
-    const ALL: [ReadKind; 25] = [
+    const ALL: [ReadKind; 26] = [
         ReadKind::Adt,
         ReadKind::Repr,
         ReadKind::Discriminant,
@@ -168,6 +169,7 @@ impl ReadKind {
         ReadKind::CoroutineNiche,
         ReadKind::PolyBodyText,
         ReadKind::DropWithImpl,
+        ReadKind::FnMode,
     ];
 
     /// The kind whose byte is `byte`.
@@ -196,6 +198,7 @@ impl ReadKind {
             ReadKind::Resolve => "the instance a call runs",
             ReadKind::ForeignStatic => "a static's C symbol",
             ReadKind::ForeignFn => "a callee's C symbol",
+            ReadKind::FnMode => "a fn's execution mode",
             ReadKind::CVariadic => "a fn's C-variadic parameter",
             ReadKind::LegacyConstGenerics => "a fn's legacy const generics",
             ReadKind::Laid => "a coroutine's full lay",
@@ -1088,6 +1091,12 @@ impl<'w, 'a> Recorded<'w, 'a> {
     pub fn new(world: &'w dyn Adts, log: &'w ReadLog<'a>) -> Recorded<'w, 'a> {
         Recorded { world, log }
     }
+
+    fn fn_mode(&self, item: ItemKey) -> blaze_typeck::FnMode {
+        let mode = self.world.fn_sig_meta(item).fn_mode;
+        self.log.ask(ReadKind::FnMode, item, 0, &[], Ok(answer(ReadKind::FnMode, &(mode as u8))));
+        mode
+    }
 }
 
 impl LayoutFacts for Recorded<'_, '_> {
@@ -1303,6 +1312,7 @@ impl Adts for Recorded<'_, '_> {
 
     fn fn_sig_meta(&self, item: ItemKey) -> blaze_build::FnSigMeta<'_> {
         blaze_build::FnSigMeta {
+            fn_mode: self.fn_mode(item),
             c_variadic: self.c_variadic(item),
             legacy_const_generics: self.legacy_const_generics(item),
         }
@@ -1653,6 +1663,9 @@ pub fn verify_today<'r>(
                     }
                     Err(e) => return Err(e),
                 }
+            }
+            ReadKind::FnMode => {
+                recorded.fn_mode(item);
             }
             ReadKind::CVariadic => {
                 recorded.c_variadic(item);

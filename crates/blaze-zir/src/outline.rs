@@ -7,7 +7,7 @@ use blaze_surface::{Attr, ErrorOrigin, FileItem, FileItemsView, Item, ItemIndex,
 use parser::{OutlineStep, Step, SyntaxKind as K, Tokens, TopEntryPoint};
 
 use crate::{
-    detect_blaze_extensions, BpTreeView, ByTokens, Compress, Edition, Extensions, Feed,
+    detect_verification_enabled, BpTreeView, ByTokens, Compress, Edition, Extensions, Feed,
     ItemFingerprint, ItemIdx, ItemKind, ItemMetadata, ParseError, RangeU32, SideBySide, ZirFile,
     ZirTag, ZirView,
 };
@@ -54,6 +54,8 @@ impl<'a> Outline<'a> {
     pub fn edition(self) -> Edition { self.view.edition }
 
     pub fn extensions(self) -> Extensions { self.view.extensions }
+
+    pub fn verification(self) -> parser::VerificationEnabled { self.view.verification }
 
     /// Exact declaration rows used by name resolution and incremental keys.
     pub fn file_items(self) -> Option<FileItemsView<'a>> { self.file_items }
@@ -115,7 +117,8 @@ impl<'a> Outline<'a> {
             words.clear();
             words.extend_from_slice(&self.view.raw_tokens[range.as_range()]);
             words.extend_from_slice(&[Tokens::EOF_WORD; Tokens::PAD]);
-            let input = Tokens::new(&words, true).with_extensions(self.extensions());
+            let input = Tokens::new(&words, true).with_extensions(self.extensions())
+                .with_verification(self.verification());
             let output = TopEntryPoint::Expr.parse(input);
             let mut at = range.start;
             for step in output.steps() {
@@ -421,7 +424,7 @@ pub fn outline_with(
 pub fn outline_auto_extensions(
     text: &str, edition: Edition, bodies: Bodies, alloc: Alloc<'_>,
 ) -> Result<ZirFile, ParseError> {
-    outline_with_extensions(text, edition, bodies, detect_blaze_extensions(text), alloc)
+    with alloc = alloc { OutlineScratch::new_in(alloc).outline_auto_extensions(text, edition, bodies) }
 }
 
 pub fn outline_with_extensions(
@@ -444,33 +447,36 @@ impl OutlineScratch<'_> {
     pub fn outline_auto_extensions(
         &mut self, text: &str, edition: Edition, bodies: Bodies,
     ) -> Result<ZirFile, ParseError> using alloc: Alloc<'_> {
-        self.outline_with_extensions(text, edition, bodies, detect_blaze_extensions(text))
+        let (extensions, verification) = crate::syntax_settings(text);
+        self.parse::<SideBySide, ByTokens>(text, edition, bodies, extensions, verification)
     }
 
     /// Reuse the parser stack and span workspace across source files.
     pub fn outline_with_extensions(
         &mut self, text: &str, edition: Edition, bodies: Bodies, extensions: Extensions,
     ) -> Result<ZirFile, ParseError> using alloc: Alloc<'_> {
-        self.parse::<SideBySide, ByTokens>(text, edition, bodies, extensions)
+        self.parse::<SideBySide, ByTokens>(text, edition, bodies, extensions, detect_verification_enabled(text))
     }
 
     pub fn outline_fed_by<F: Feed>(
         &mut self, text: &str, edition: Edition,
     ) -> Result<ZirFile, ParseError> using alloc: Alloc<'_> {
-        self.parse::<SideBySide, F>(text, edition, Bodies::Skipped, Extensions::NONE)
+        self.parse::<SideBySide, F>(text, edition, Bodies::Skipped, Extensions::NONE, detect_verification_enabled(text))
     }
 
     pub fn outline_hashed_by<C: Compress>(
         &mut self, text: &str, edition: Edition, bodies: Bodies,
     ) -> Result<ZirFile, ParseError> using alloc: Alloc<'_> {
-        self.parse::<C, ByTokens>(text, edition, bodies, Extensions::NONE)
+        self.parse::<C, ByTokens>(text, edition, bodies, Extensions::NONE, detect_verification_enabled(text))
     }
 
     fn parse<C: Compress, F: Feed>(
         &mut self, text: &str, edition: Edition, bodies: Bodies, extensions: Extensions,
+        verification: parser::VerificationEnabled,
     ) -> Result<ZirFile, ParseError> using alloc: Alloc<'_> {
         crate::lower::parse_entry_in::<C, F>(
-            text, edition, extensions, TopEntryPoint::SourceFile, bodies == Bodies::Skipped, true, self,
+            text, edition, extensions, verification,
+            TopEntryPoint::SourceFile, bodies == Bodies::Skipped, true, self,
         )
     }
 }
@@ -532,6 +538,7 @@ impl OutlineScratch<'_> {
             previous_end = range.end;
         }
         let mut file = LinearGuard::new(ZirFile::empty(edition, extensions), |file: ZirFile| file.drop_with(alloc));
+        file.verification = detect_verification_enabled(text);
         file.source_len = text.len() as u32;
         file.strings.extend_from_slice(text.as_bytes());
         file.raw_tokens.extend_from_slice(words);

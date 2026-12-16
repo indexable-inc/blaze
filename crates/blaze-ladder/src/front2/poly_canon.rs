@@ -2355,7 +2355,7 @@ pub fn evaluate_poly_dedup_planted<'a>(
     Ok(PolyDedupDecision::Deduplicate { item, shape_key: canonical.shape_key, opt_tier, canonical })
 }
 
-const POLY_TEXT_DOMAIN: &str = "blaze-ladder poly-canon body text sig 5";
+const POLY_TEXT_DOMAIN: &str = "blaze-ladder poly-canon body text sig 6";
 
 /// Computes a deterministic, trivia-free, table-index-independent [`ContentId`] digest covering a
 /// generic function's item text (without whitespace or comments), its optional enclosing `impl`
@@ -2371,14 +2371,16 @@ pub fn poly_body_text_digest(
     impl_header: Option<&str>,
     sig: &blaze_typeck::FnSig<'_>,
     abi: blaze_build::Abi,
+    verification: Option<parser::VerificationEnabled>,
     scratch: Alloc<'_>,
 ) -> Result<ContentId, PolyError> {
     let mut h = Hasher::new(POLY_TEXT_DOMAIN);
+    h.update(&[super::consts::verification_byte(verification)]);
     h.update(&[abi.to_byte()]);
     h.update(&sig.parent_count.to_le_bytes());
     h.update(&sig.own_count.to_le_bytes());
     h.update(&sig.declared_count.to_le_bytes());
-    h.update(&[u8::from(sig.self_param), sig.header.bits(), u8::from(sig.c_variadic)]);
+    h.update(&[sig.fn_mode as u8, u8::from(sig.self_param), sig.header.bits(), u8::from(sig.c_variadic)]);
     h.update(&(sig.legacy_const_generics.len() as u32).to_le_bytes());
     for &pos in sig.legacy_const_generics {
         h.update(&pos.to_le_bytes());
@@ -8480,6 +8482,7 @@ mod tests {
             output: p0_a,
             header: blaze_typeck::FnPtrHeader::RUST,
             c_variadic: false,
+            fn_mode: blaze_typeck::FnMode::Exec,
             legacy_const_generics: &[],
             using_params: &[],
             explicit_empty_using: false,
@@ -8507,6 +8510,7 @@ mod tests {
             output: p0_b,
             header: blaze_typeck::FnPtrHeader::RUST,
             c_variadic: false,
+            fn_mode: blaze_typeck::FnMode::Exec,
             legacy_const_generics: &[],
             using_params: &[],
             explicit_empty_using: false,
@@ -8517,14 +8521,20 @@ mod tests {
         };
         let sig_diff = blaze_typeck::FnSig { output: u64_b, ..sig_b };
 
-        let d1 = poly_body_text_digest("fn id<T>(x: T) -> T { x }", None, &sig_a, blaze_build::Abi::Rust, alloc).expect("a signature the table holds");
-        let d2 = poly_body_text_digest("fn id<T>(x: T) -> T {\n    // comment!\n    x\n}", None, &sig_b, blaze_build::Abi::Rust, alloc).expect("a signature the table holds");
-        let d_body_edit = poly_body_text_digest("fn id<T>(x: T) -> T { let _ = type_name::<T>(); x }", None, &sig_a, blaze_build::Abi::Rust, alloc).expect("a signature the table holds");
-        let d_sig_edit = poly_body_text_digest("fn id<T>(x: T) -> T { x }", None, &sig_diff, blaze_build::Abi::Rust, alloc).expect("a signature the table holds");
-        let d_abi_edit = poly_body_text_digest("fn id<T>(x: T) -> T { x }", None, &sig_a, blaze_build::Abi::C, alloc).expect("a signature the table holds");
-        let d_impl_hdr = poly_body_text_digest("fn id<T>(x: T) -> T { x }", Some("impl<T> Wrap<T>"), &sig_a, blaze_build::Abi::Rust, alloc).expect("a signature the table holds");
-        let d_impl_hdr_bound = poly_body_text_digest("fn id<T>(x: T) -> T { x }", Some("impl<T: Debug> Wrap<T>"), &sig_a, blaze_build::Abi::Rust, alloc).expect("a signature the table holds");
+        let gate = Some(parser::VerificationEnabled::Disabled);
+        let d1 = poly_body_text_digest("fn id<T>(x: T) -> T { x }", None, &sig_a, blaze_build::Abi::Rust, gate, alloc).expect("a signature the table holds");
+        let d2 = poly_body_text_digest("fn id<T>(x: T) -> T {\n    // comment!\n    x\n}", None, &sig_b, blaze_build::Abi::Rust, gate, alloc).expect("a signature the table holds");
+        let d_body_edit = poly_body_text_digest("fn id<T>(x: T) -> T { let _ = type_name::<T>(); x }", None, &sig_a, blaze_build::Abi::Rust, gate, alloc).expect("a signature the table holds");
+        let d_sig_edit = poly_body_text_digest("fn id<T>(x: T) -> T { x }", None, &sig_diff, blaze_build::Abi::Rust, gate, alloc).expect("a signature the table holds");
+        let d_abi_edit = poly_body_text_digest("fn id<T>(x: T) -> T { x }", None, &sig_a, blaze_build::Abi::C, gate, alloc).expect("a signature the table holds");
+        let d_impl_hdr = poly_body_text_digest("fn id<T>(x: T) -> T { x }", Some("impl<T> Wrap<T>"), &sig_a, blaze_build::Abi::Rust, gate, alloc).expect("a signature the table holds");
+        let d_impl_hdr_bound = poly_body_text_digest("fn id<T>(x: T) -> T { x }", Some("impl<T: Debug> Wrap<T>"), &sig_a, blaze_build::Abi::Rust, gate, alloc).expect("a signature the table holds");
 
+        let enabled = poly_body_text_digest(
+            "fn id<T>(x: T) -> T { x }", None, &sig_a, blaze_build::Abi::Rust,
+            Some(parser::VerificationEnabled::Enabled), alloc,
+        ).expect("the same signature with verification enabled");
+        assert_ne!(d1, enabled);
         assert_eq!(d1, d2, "trivia & PTy table order must not change digest");
         assert_ne!(d1, d_body_edit, "body token edit must change digest");
         assert_ne!(d1, d_sig_edit, "signature type edit must change digest");
@@ -8537,14 +8547,14 @@ mod tests {
         let left = blaze_typeck::FnSig { inputs: &[out, b, b, b, p0_b], ..sig_b };
         let right = blaze_typeck::FnSig { inputs: &[p0_b, out, b, b, b], ..sig_b };
         assert_ne!(
-            poly_body_text_digest("f", None, &left, blaze_build::Abi::Rust, alloc).unwrap(),
-            poly_body_text_digest("f", None, &right, blaze_build::Abi::Rust, alloc).unwrap(),
+            poly_body_text_digest("f", None, &left, blaze_build::Abi::Rust, gate, alloc).unwrap(),
+            poly_body_text_digest("f", None, &right, blaze_build::Abi::Rust, gate, alloc).unwrap(),
         );
 
         // A signature type its table does not hold is refused, never digested with a sentinel
         // (the cause: remove the unheld handle and the digest comes back, as `d1` above).
         let sig_unheld = blaze_typeck::FnSig { inputs: &[p0_b], output: p0_b, ..sig_a };
-        let unheld = poly_body_text_digest("fn id<T>(x: T) -> T { x }", None, &sig_unheld, blaze_build::Abi::Rust, alloc);
+        let unheld = poly_body_text_digest("fn id<T>(x: T) -> T { x }", None, &sig_unheld, blaze_build::Abi::Rust, gate, alloc);
         assert_eq!(unheld, Err(PolyError::Ty(p0_b)), "an unheld signature type must be an error");
     }
 
@@ -9133,6 +9143,7 @@ mod tests {
                 output,
                 header: blaze_typeck::FnPtrHeader::RUST,
                 c_variadic: false,
+                fn_mode: blaze_typeck::FnMode::Exec,
                 legacy_const_generics: &[],
                 using_params: &[],
                 explicit_empty_using: false,
@@ -9522,6 +9533,7 @@ mod tests {
                 output,
                 header: blaze_typeck::FnPtrHeader::RUST,
                 c_variadic: false,
+                fn_mode: blaze_typeck::FnMode::Exec,
                 legacy_const_generics: &[],
                 using_params: &[],
                 explicit_empty_using: false,
@@ -9829,6 +9841,7 @@ mod tests {
             output,
             header: blaze_typeck::FnPtrHeader::RUST,
             c_variadic: false,
+            fn_mode: blaze_typeck::FnMode::Exec,
             legacy_const_generics: &[],
             using_params: &[],
             explicit_empty_using: false,
@@ -9897,6 +9910,7 @@ mod tests {
             output,
             header: blaze_typeck::FnPtrHeader::RUST,
             c_variadic: false,
+            fn_mode: blaze_typeck::FnMode::Exec,
             legacy_const_generics: &[],
             using_params: &[],
             explicit_empty_using: false,
@@ -10496,6 +10510,7 @@ mod tests {
             output: ref_t0,
             header: blaze_typeck::FnPtrHeader::RUST,
             c_variadic: false,
+            fn_mode: blaze_typeck::FnMode::Exec,
             legacy_const_generics: &[],
             using_params: &[],
             explicit_empty_using: false,

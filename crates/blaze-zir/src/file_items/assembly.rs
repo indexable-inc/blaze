@@ -53,7 +53,7 @@ impl<'o, 'a> Assembled<'o, 'a> {
     ///
     /// # Panics
     ///
-    /// When a part but the first holds file attributes or file flags, which
+    /// When parts disagree on verification syntax, or a part but the first holds file attributes or file flags, which
     /// [`split_top_level`](crate::split_top_level) never cuts for: a file's own attribute is before its first item.
     pub fn new(
         parts: impl Iterator<Item = (u32, &'o Outline<'a>)>,
@@ -73,6 +73,10 @@ impl<'o, 'a> Assembled<'o, 'a> {
                         && outline.own_flags.is_empty()),
                 "a part but the first holds file attributes or file flags"
             );
+            if let Some(first) = placed.first() {
+                assert_eq!(first.outline.verification, outline.verification,
+                    "all parts must be parsed under the same verification gate");
+            }
             for &(at, key) in outline.keys.iter() {
                 let seen = siblings.entry(key).or_insert(0);
                 let own = outline.items[at.at()].disambiguator;
@@ -195,6 +199,8 @@ impl<'o, 'a> Assembled<'o, 'a> {
             ),
             own_flags: self.parts.first().map_or(ItemFlags::NONE, |part| part.outline.own_flags),
             flags: self.flags,
+            verification: self.parts.first()
+                .map_or(parser::VerificationEnabled::Disabled, |part| part.outline.verification),
             extensions: self
                 .parts
                 .first()

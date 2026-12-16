@@ -590,10 +590,7 @@ pub extern "C" fn main() -> i32 {
         }
 
         fn fn_sig_meta(&self, item: ItemKey) -> blaze_build::FnSigMeta<'_> {
-            blaze_build::FnSigMeta {
-                c_variadic: self.0.c_variadic(item),
-                legacy_const_generics: self.0.legacy_const_generics(item),
-            }
+            self.0.fn_sig_meta(item)
         }
     }
 

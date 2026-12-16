@@ -8,7 +8,7 @@ use crate::{Guarded, scratch::guard};
 use crate::body::form::*;
 
 /// The number of words in the in-memory item head.
-pub const HEAD_WORDS: usize = head::DELEGATE + 2;
+pub const HEAD_WORDS: usize = head::VERIFICATION + 1;
 
 /// What a lowering is about, beyond its columns: the root of a body, or the parts of a
 /// signature. Words by [`Head`]'s constants; lists are (start, len) pairs.
@@ -75,6 +75,12 @@ pub mod head {
     pub const MACHINE: usize = 38;
     /// Optional trait delegation expression byte range (`start`, `end`) for `impl Trait for T by <expr>`, or `NONE`.
     pub const DELEGATE: usize = 39;
+    /// Termination measures in `ids` (start, len).
+    pub const DECREASES: usize = 41;
+    /// Recommended preconditions in `ids` (start, len).
+    pub const RECOMMENDS: usize = 43;
+    /// Parse-wide verification syntax gate, including reparsed expansions.
+    pub const VERIFICATION: usize = 45;
 }
 
 /// A finished lowering and the item text used to interpret its ranges.
@@ -871,18 +877,34 @@ impl<'b> ZirBodyView<'b> {
         slice("ids", self.ids, l)
     }
 
+    pub fn verification(&self) -> parser::VerificationEnabled {
+        parser::VerificationEnabled::from_bool(self.head[head::VERIFICATION] == 1)
+    }
+
+    pub fn fn_mode(&self) -> FnMode {
+        super::machine::sig::fn_mode(self.head[head::FLAGS])
+    }
+
     /// ZirBody `requires(...)` precondition expression ids for a function body.
     pub fn requires(&self) -> Result<&'b [u32], BadRow> {
-        let l = self.list(head::REQUIRES);
-        if l.start == NONE || l.len == 0 {
-            return Ok(&[]);
-        }
-        self.ids(l)
+        self.clause(head::REQUIRES)
     }
 
     /// ZirBody `ensures(...)` postcondition expression ids for a function body.
     pub fn ensures(&self) -> Result<&'b [u32], BadRow> {
-        let l = self.list(head::ENSURES);
+        self.clause(head::ENSURES)
+    }
+
+    pub fn decreases(&self) -> Result<&'b [u32], BadRow> {
+        self.clause(head::DECREASES)
+    }
+
+    pub fn recommends(&self) -> Result<&'b [u32], BadRow> {
+        self.clause(head::RECOMMENDS)
+    }
+
+    fn clause(&self, word: usize) -> Result<&'b [u32], BadRow> {
+        let l = self.list(word);
         if l.start == NONE || l.len == 0 {
             return Ok(&[]);
         }

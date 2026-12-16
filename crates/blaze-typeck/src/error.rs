@@ -53,6 +53,8 @@ pub enum Limit {
 /// Input the driver cannot have been given by a correct lowering or world.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Malformed {
+    /// Execution requires a clean check of the same body.
+    ExecProjection { owner: ItemKey },
     /// A stalled finding did not carry the predicate the decision must replay.
     StalledGoal { trait_: ItemKey, at: crate::ids::Range },
     /// An expression index past the expression array.

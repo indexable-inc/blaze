@@ -4,10 +4,12 @@
 //! its rule and holds what several rules share: argument checking and the `rvalue_hint`.
 
 use blaze_own::{Alloc, Vec};
+use blaze_zir::FnMode;
 
 use crate::body::Expr;
+use crate::diag::{About, At, DiagCode};
 use crate::error::Stop;
-use crate::ids::{ExprId, ItemKey};
+use crate::ids::{ExprId, ItemKey, Mutbl};
 use crate::machine::{Expectation, Flow, Frame, Machine, Then};
 use crate::portable::PNode;
 use crate::ty::{Ty, TyList, TyView, TypeCtx};
@@ -145,10 +147,28 @@ fn has_adt_marker<W: World>(
 impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// One step of `e`'s rule (`check_expr_kind`).
     pub(crate) fn expr_rule(&mut self, f: Frame, e: ExprId, expr: Expr) -> Result<Flow, Stop> {
+        // Both logical modes see immutable runtime snapshots. Check the operation itself, even
+        // when the target is a destructuring assignment with no individual place.
+        if f.state == 0 && self.mode != FnMode::Exec && matches!(
+            expr,
+            Expr::Assign { .. } | Expr::AssignOp { .. } | Expr::OutRef { .. } | Expr::Asm { .. }
+            | Expr::Ref { mutbl: Mutbl::Mut, .. } | Expr::RawRef { mutbl: Mutbl::Mut, .. }
+        ) && !(self.mode == FnMode::Proof && self.logical_mutation_allowed(expr)?) {
+            self.diag(DiagCode::ModeMutation, At::Expr(e), About::Rule {
+                rule: "blaze.verify.mutation",
+                says: "Specifications cannot mutate places. Proofs may mutate only logical storage. Neither may execute assembly.",
+            });
+        }
         match expr {
             Expr::Missing => Ok(Flow::Done(self.common.err)),
             Expr::Lit(lit) => self.expr_lit(f, e, lit),
-            Expr::Local(p) => Ok(Flow::Done(self.local_ty[p.ix()])),
+            Expr::Local(p) => {
+                if self.mode == FnMode::Exec && self.ghost_binding(p) {
+                    self.diag(DiagCode::ModeRead, At::Expr(e), About::found(self.local_ty[p.ix()]));
+                    return Ok(Flow::Done(self.common.err));
+                }
+                Ok(Flow::Done(self.snapshot_local(p)?))
+            }
             Expr::Path(path) => self.expr_path(f.expect, e, path),
             Expr::Paren(inner) => self.expr_paren(f, inner),
             Expr::Block { stmts, tail, scope: _ } => self.expr_block(f, e, stmts, tail),

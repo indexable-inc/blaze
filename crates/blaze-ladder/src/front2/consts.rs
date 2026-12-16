@@ -563,10 +563,11 @@ impl<'n> LitTable<'n> {
             let end = u32::try_from(text.len()).map_err(|_| ConstFail::Literal { item })?;
             Ok(Range { start, end })
         };
+        let typed = body.view(tc::PTys::EMPTY);
         for (i, e) in body.exprs.iter().enumerate() {
             if let tc::Expr::Lit(_) = e {
                 let id = ExprId(i as u32);
-                let r = put(&mut t.text, view.expr_range(id).map_err(|_| ConstFail::Literal { item })?)?;
+                let r = put(&mut t.text, view.expr_range(typed.source_expr(id)).map_err(|_| ConstFail::Literal { item })?)?;
                 t.exprs.0.push(id);
                 t.exprs.1.push(r);
             }
@@ -574,7 +575,7 @@ impl<'n> LitTable<'n> {
         for (i, p) in body.pats.iter().enumerate() {
             if let tc::Pat::Lit(_) | tc::Pat::NegLit(_) = p {
                 let id = PatId(i as u32);
-                let r = put(&mut t.text, view.pat_range(id).map_err(|_| ConstFail::Literal { item })?)?;
+                let r = put(&mut t.text, view.pat_range(typed.source_pat(id)).map_err(|_| ConstFail::Literal { item })?)?;
                 t.pats.0.push(id);
                 t.pats.1.push(r);
             }
@@ -837,12 +838,26 @@ impl Closures<'_> {
     }
 }
 
-/// An item's symbol identity from its key and its text, which
+/// Synthetic owners without a source crate use a separate identity from either syntax gate.
+pub(super) fn item_verification<'n, S: NamesSource<'n>>(names: S, item: ItemKey) -> Option<parser::VerificationEnabled> {
+    super::program::lazy::key_crate(names, item).map(|krate| names.verification_enabled(krate))
+}
+
+pub(super) fn verification_byte(gate: Option<parser::VerificationEnabled>) -> u8 {
+    match gate {
+        Some(parser::VerificationEnabled::Disabled) => 0,
+        Some(parser::VerificationEnabled::Enabled) => 1,
+        None => 2,
+    }
+}
+
+/// An item's symbol identity from its key, text and parse gate, which
 /// the evaluator's fn pointers (their instance keys, in a static's record) and the run's
 /// instance keys (`FrontEnd::code_of`) both take, so a static's fn word names the slot the run
 /// built (rule 30). The reflection intrinsic has its own transitive identity.
-pub(crate) fn item_code_id(item: ItemKey, text: Option<&str>) -> ContentId {
-    let mut h = Hasher::new("blaze-ladder front2 constant item");
+pub(crate) fn item_code_id<'n, S: NamesSource<'n>>(names: S, item: ItemKey, text: Option<&str>) -> ContentId {
+    let mut h = Hasher::new("blaze-ladder front2 constant item 2");
+    h.update(&[verification_byte(item_verification(names, item))]);
     h.update(&item.0.to_le_bytes());
     if let Some(t) = text {
         h.id(&hash_text(t));
@@ -933,9 +948,9 @@ impl<'n, S: NamesSource<'n>> ConstsWorld<'_, '_, 'n, S> {
     /// Source text of an `Origin::Member` (an impl's or trait's fn or const) whose head is not
     /// yet filed in `store.fns`: read from `names` via `each_member_matching` so `code_id(item)`
     /// returns the same `ContentId` before and after `lower_member(item)` makes its head.
-    /// Without this, a compiled caller bakes `item_code_id(item, None)` into its `Op::Const`
+    /// Without this, a compiled caller bakes `item_code_id(names, item, None)` into its `Op::Const`
     /// `RecordKey`, then `check_one` populates `store.fns`, `value_of` records the evaluated
-    /// constant under `item_code_id(item, Some(text))`, and `Settle` loops until `MOST_STEPS`.
+    /// constant under `item_code_id(names, item, Some(text))`, and `Settle` loops until `MOST_STEPS`.
     fn member_text_from_names(&self, item: ItemKey) -> Option<&'n str> {
         let super::keys::Origin::Member { container, kind, name } = self.keys.origin(item)? else {
             return None;
@@ -1215,7 +1230,7 @@ impl<'n, S: NamesSource<'n>> ConstWorld for ConstsWorld<'_, '_, 'n, S> {
                 None => self.member_text_from_names(item),
             },
         };
-        item_code_id(item, text)
+        item_code_id(self.names, item, text)
     }
 
     fn code_signature(&self, item: ItemKey) -> Option<tc::FnSig<'_>> {
@@ -2075,6 +2090,9 @@ impl<'n> Consts<'n> {
         let alloc = r.store.work_alloc();
         if let Some(pre) = prechecked.filter(|p| p.owner == owner) {
             first_diag(owner, pre.checked)?;
+            let tv = pre.body.typeck.view(body_types(&pre.body.tys, r.store));
+            let exec = tc::CheckedExecBody::from_published(&tv, pre.checked)
+                .ok_or_else(|| ConstFail::Eval("unprojected prechecked constant owner".into()))?;
             let has_lits = self.index.as_ref().is_some_and(|ix| ix.prechecked_lits.contains_key(&owner));
             if !has_lits {
                 let view = pre.body.lowered.view();
@@ -2084,9 +2102,7 @@ impl<'n> Consts<'n> {
                 let hash = hash_text(text);
                 if build.is_none() && !pre.checked.closures.is_empty() {
                     let generics = r.store.fns.get(&owner).map_or(0, |h| h.parent + h.own);
-                    let tys = body_types(&pre.body.tys, r.store);
-                    let tv = pre.body.typeck.view(tys);
-                    self.closures.get_or_insert_with(|| crate::run::ClosureTable::new(alloc)).add(&tv, pre.checked, generics, alloc);
+                    self.closures.get_or_insert_with(|| crate::run::ClosureTable::new(alloc)).add(&exec, generics, alloc);
                 }
                 self.ensure_index(alloc).prechecked_lits.insert(owner, PrecheckedLits { text, hash, lits });
             }
@@ -2149,12 +2165,20 @@ impl<'n> Consts<'n> {
             super::inline_for::expand_concrete_body(r, prepared, &mut lowered)
                 .map_err(|error| ConstFail::Check { item, error })?;
         }
-        let (checked, lits, text) = {
+        let mut checked = {
             let view = lowered.lowered.view();
             let spell = Spelling::of(&view).map_err(|why| ConstFail::Spelling { item, why })?;
             let scope = lowered.scope(&spell);
-            let checked = check_body(r, &lowered, &scope).map_err(|error| ConstFail::Check { item, error })?;
-            first_diag(item, &checked)?;
+            check_body(r, &lowered, &scope).map_err(|error| ConstFail::Check { item, error })?
+        };
+        first_diag(item, &checked)?;
+        if !super::program::publish_exec(&mut lowered, &mut checked, r.store.tys.alloc())
+            .map_err(|error| ConstFail::Check { item, error })?
+        {
+            return Err(ConstFail::Eval("a verification function has no executable constant body".into()));
+        }
+        let (lits, text) = {
+            let view = lowered.lowered.view();
             // A macro-bearing head anonymous constant may carry the enclosing item's generic
             // parameters into lowering/typeck so any expanded reference shadows same-named module
             // items instead of silently reading them. If the expanded expression still references
@@ -2172,7 +2196,7 @@ impl<'n> Consts<'n> {
             }
             let text = owner_text(r, item).ok_or(ConstFail::Body { item, error: BodyError::NoHead(item) })?;
             let lits = LitTable::of(&view, &lowered.typeck, item, text, r.store.tys.alloc())?;
-            (checked, lits, text)
+            (lits, text)
         };
         // Its closures' facts, by the build's one rule (`run::ClosureTable::add`): a closure
         // written in a constant's body is laid out from the body that holds it, as a fn's is.
@@ -2182,7 +2206,9 @@ impl<'n> Consts<'n> {
             let generics = r.store.fns.get(&item).map_or(0, |h| h.parent + h.own);
             let tys = body_types(&lowered.tys, r.store);
             let view = lowered.typeck.view(tys);
-            self.closures.get_or_insert_with(|| crate::run::ClosureTable::new(alloc)).add(&view, &checked, generics, alloc);
+            let exec = tc::CheckedExecBody::from_published(&view, &checked)
+                .ok_or_else(|| ConstFail::Eval("unprojected constant owner".into()))?;
+            self.closures.get_or_insert_with(|| crate::run::ClosureTable::new(alloc)).add(&exec, generics, alloc);
         }
         Ok(ConstBody { inputs: None, text, hash: hash_text(text), typeck: lowered.typeck, tys: lowered.tys, checked, lits })
     }
@@ -2211,10 +2237,23 @@ fn owner_text<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, item: ItemKey) -> 
     }
 }
 
-/// Resolves a `const { .. }` block or promoted borrow within `owner`'s unmodified body into a
+/// Resolves a `const { .. }` block or promoted borrow within `owner`'s executable body into a
 /// lightweight [`BodyRootEntry`] naming the root expression and any single expression whose outer
 /// adjustments belong to the enclosing context (`Typed::skip_adjusts`).
 fn resolve_body_root(owner: ItemKey, at: BodyRoot, typeck: &TypeckBody, checked: &Checked<'_>) -> Result<BodyRootEntry, ConstFail> {
+    // Record keys use source IDs. Both prechecked and freshly lowered bodies
+    // evaluate by dense ID, preserving source order among retained expressions.
+    let dense = |id: ExprId, error: ConstFail| -> Result<ExprId, ConstFail> {
+        if typeck.source_exprs.is_empty() {
+            return Ok(id);
+        }
+        let Ok(i) = typeck.source_exprs.binary_search(&id) else { return Err(error) };
+        u32::try_from(i).map(ExprId).map_err(|_| error)
+    };
+    let at = match at {
+        BodyRoot::Block(block) => BodyRoot::Block(dense(block, ConstFail::NotConstBlock { owner, block })?),
+        BodyRoot::Promoted(borrow) => BodyRoot::Promoted(dense(borrow, ConstFail::NotPromoted { owner, borrow })?),
+    };
     match at {
         BodyRoot::Block(block) => match usize::try_from(block.0).ok().and_then(|i| typeck.exprs.get(i)) {
             Some(tc::Expr::ConstBlock { .. }) => {

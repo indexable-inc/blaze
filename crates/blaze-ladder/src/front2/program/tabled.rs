@@ -215,7 +215,17 @@ pub(super) fn lowered_row<'n>(
 ) -> Result<(Body<'n>, crate::front2::row_path::RowPath), (Box<str>, Front2Refusal)> {
     let path = path.map_err(|no| (no.item.boxed(), Front2Refusal::NoRowPath(no)))?;
     match lower_again(names, prepared, keys, store, body, tys) {
-        Ok(again) => Ok((again, path)),
+        Ok(mut again) => {
+            // Relowering changes the shared type table but starts from the original
+            // source. Restore the same dense IDs as the already projected record.
+            if !tc::project_owned_body(&mut again.typeck, tys.alloc()) {
+                return Err((path.into_text(), Front2Refusal::Check(CheckFail::Check {
+                    owner: body.owner,
+                    error: tc::CheckError::Malformed(tc::Malformed::ExecProjection { owner: body.owner }),
+                })));
+            }
+            Ok((again, path))
+        }
         Err(e) => Err((path.into_text(), Front2Refusal::Lower(e))),
     }
 }

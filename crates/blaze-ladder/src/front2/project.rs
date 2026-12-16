@@ -192,7 +192,7 @@ pub struct BodyVerdict<'a> {
     pub facts: Result<BodyReads<'a>, ReadsError>,
     /// The body's checked record (blaze-typeck checked_record.rs, D163 R1): the columns a run
     /// reads in place of checking it again, encoded once where the check left them (borrows.rs
-    /// `check_borrows_in`). `None` for a check that did not finish or whose columns are not
+    /// `check_borrows_in`). `None` for a verification owner or a check that did not finish or whose columns are not
     /// clean (a diagnostic, a stalled goal, an undecided place: the record keeps none); `Err`
     /// for a clean check the record refused, by name. Whether it is kept is the caller's (after
     /// a clean verdict, borrows included).
@@ -646,6 +646,14 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
             fmt_uses: &[],
             coroutine: None,
             super_lets: &[],
+            fn_mode: blaze_zir::FnMode::Exec,
+            source_exprs: &[],
+            source_pats: &[],
+            ghost_lets: &[],
+            ghost_blocks: &[],
+            proof_blocks: &[],
+            decreases: &[],
+            recommends: &[],
             asm_pieces: &[],
             asm_operands: &[],
             asm_clobbers: &[],
@@ -882,7 +890,7 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
             verdict.reads = Some(list.digest(alloc));
         }
         match checked {
-            Ok((done, _)) => {
+            Ok((mut done, _)) => {
                 for d in done.diags.iter() {
                     with alloc = alloc {
                         verdict.diagnostics.push(BodyDiagnostic {
@@ -907,7 +915,16 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
                     with alloc = alloc { verdict.undecided.push(BodyUndecided { cause: u.says(), text, start: at.start, end: at.end }); }
                 }
                 if done.diags.is_empty() {
-                    run_effect_check(&mut r, prepared, &*lowered, &done, &mut verdict.diagnostics, alloc);
+                    // Keep the full type verdict and reads above. Runtime effects,
+                    // borrows and the executable cache must see the same dense IDs.
+                    match super::program::publish_exec(&mut lowered, &mut done, r.store.tys.alloc()) {
+                        Ok(true) => run_effect_check(&mut r, prepared, &lowered, &done, &mut verdict.diagnostics, alloc),
+                        Ok(false) => {}
+                        Err(error) => {
+                            verdict.refused = Some(Refused::Check(error));
+                            return verdict;
+                        }
+                    }
                 }
                 then(&mut r, &*lowered, &done);
             }
@@ -959,7 +976,7 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
         let lowering = Cost::enter(r.store.cost, Part::Lower);
         // Lower through the ordinary path: it files owner/container head regions, local
         // items and record defaults even when the root type check is reused.
-        let lowered = lower_boxed(&mut r, prepared, body, alloc).ok()?;
+        let mut lowered = lower_boxed(&mut r, prepared, body, alloc).ok()?;
         drop(lowering);
         // These forms are rewritten by type checking. Their saved expression/type indices
         // do not describe the original lowering, even if its table lengths happen to match.
@@ -967,6 +984,7 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
             || !lowered.typeck.const_gaps.is_empty()
             || !lowered.type_misses.is_empty()
             || r.store.type_misses.contains_key(&lowered.owner)
+            || !blaze_typeck::project_owned_body(&mut lowered.typeck, r.store.tys.alloc())
             || checked.expr_ty.len() != lowered.typeck.exprs.len()
             || checked.pat_ty.len() != lowered.typeck.pats.len()
             || checked.local_ty.len() != lowered.typeck.pats.len()
@@ -1025,8 +1043,6 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
         // Match check_body_filed_as's post-check filing, so subsequent bodies see this
         // owner's opaque definitions, coroutine interiors and foreign closure signatures.
         super::opaque_auto::file(&mut r, &lowered, checked).ok()?;
-        let store = &mut *r.store;
-        store.closures.file(&lowered.typeck.view(blaze_typeck::PTys::EMPTY), checked, &mut store.tys);
         let mut verdict = BodyVerdict {
             diagnostics: Covariant::new(Vec::new(), alloc),
             findings: Covariant::new(Vec::new(), alloc),
@@ -2448,7 +2464,7 @@ fn lower_effect_ir_in<'n, 'a, S: NamesSource<'n>>(
     drop: Option<Ck>,
 ) -> Result<EffectAir<'a>, EffectLowerError> {
     let lview = body.lowered.view();
-    let t = &body.typeck;
+    let t = body.typeck.view(blaze_typeck::PTys::EMPTY);
     let done_tys = done.types.view();
 
     let mut ints = Covariant::new(Vec::new(), alloc);
@@ -2456,7 +2472,7 @@ fn lower_effect_ir_in<'n, 'a, S: NamesSource<'n>>(
     let mut owned_strs = Covariant::new(Vec::new(), alloc);
     for (e, x) in t.exprs.iter().enumerate() {
         let blaze_typeck::Expr::Lit(lit) = x else { continue };
-        let id = ExprId(e as u32);
+        let id = t.source_expr(ExprId(e as u32));
         let Some(text) = lview.expr_range(id).ok().and_then(|rg| lview.text_at(rg).ok()) else { continue };
         match lit {
             blaze_typeck::Lit::Int(_) => {
@@ -2490,7 +2506,7 @@ fn lower_effect_ir_in<'n, 'a, S: NamesSource<'n>>(
     let mut owned_str_pats = Covariant::new(Vec::new(), alloc);
     for (p, x) in t.pats.iter().enumerate() {
         let (blaze_typeck::Pat::Lit(lit) | blaze_typeck::Pat::NegLit(lit)) = x else { continue };
-        let id = PatId(p as u32);
+        let id = t.source_pat(PatId(p as u32));
         let Some(text) = lview.pat_range(id).ok().and_then(|rg| lview.text_at(rg).ok()) else { continue };
         match lit {
             blaze_typeck::Lit::Int(_) | blaze_typeck::Lit::Char => {

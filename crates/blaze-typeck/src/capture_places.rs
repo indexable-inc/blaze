@@ -797,6 +797,9 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     /// `walk_expr`: the adjustments' uses, then the sub-expressions as tasks (pushed last
     /// first, so they run in source order).
     fn walk(&mut self, cp: &mut CapturePlaces<'a>, e: ExprId, need: Mutbl) -> Result<(), Halt> {
+        if self.body.verification_block(e) {
+            return Ok(());
+        }
         self.walk_adjustment(cp, e, need)?;
         let b = self.body;
         match b.expr(e)? {
@@ -895,6 +898,9 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             Expr::Block { stmts, tail, .. } => {
                 cp.tasks.extend(tail.map(Task::Consume));
                 for &s in b.stmt_list(stmts)?.iter().rev() {
+                    if b.ghost_let(s) {
+                        continue;
+                    }
                     match b.stmt(s)? {
                         // `walk_local`: the initializer is walked, its place matched, then the
                         // `else` block.

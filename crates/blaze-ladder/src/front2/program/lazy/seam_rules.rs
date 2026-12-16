@@ -1246,7 +1246,12 @@ impl<'n> crate::front2::source::Records<'n> {
                         return Err(Unmapped::NoText { call });
                     }
                     let entry = self.text_of(row.key).ok_or(Unmapped::NoText { call })?;
-                    let current = blaze_zir::file_items::outline_item(entry.text, edition, alloc);
+                    // Match the file's original syntax when checking this isolated entry's digest.
+                    let text = self.file_text(krate, file).ok_or(Unmapped::NoText { call })?;
+                    let (extensions, verification) = blaze_zir::syntax_settings(text);
+                    let current = blaze_zir::file_items::outline_with_syntax(
+                        entry.text, edition, blaze_zir::Bodies::Skipped, extensions, verification, alloc,
+                    );
                     let item = current.items().first().ok_or(Unmapped::Input { call })?;
                     let body_hash = record
                         .file_body_hash(file, row.outline)
@@ -1275,7 +1280,6 @@ impl<'n> crate::front2::source::Records<'n> {
                     let len =
                         u32::try_from(entry.text.len()).map_err(|_| Unmapped::NoText { call })?;
                     let end = first.checked_add(len).ok_or(Unmapped::NoText { call })?;
-                    let text = self.file_text(krate, file).ok_or(Unmapped::NoText { call })?;
                     return Ok(CallOrigin { view, text, shown, entry: (first, end), edition });
                 }
             }

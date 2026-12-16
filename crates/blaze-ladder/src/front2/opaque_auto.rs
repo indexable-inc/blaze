@@ -521,25 +521,39 @@ fn shown<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, k: ItemKey) -> Box<str>
     item_shown(r, k).into_boxed_str()
 }
 
-/// Files `body`'s clean check `done` in `Store::hidden` when it defines an opaque or a coroutine. Called where
+/// Files the executable closure rows and any hidden opaque or coroutine types. Called where
 /// a clean check's read list is filed (front2 body_reads.rs), so every clean check is filed
 /// once, the driver's and the work list's alike. Its async blocks' exact interiors are made
 /// here, only for a body that is filed (rule 77: exact_interior.rs).
 pub(crate) fn file<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, body: &Body<'_>, done: &Checked<'_>) -> Result<(), CheckFail> {
     let owner = body.typeck.owner;
-    if !r.store.hidden.wants(owner, &body.typeck.exprs, done) {
+    if !done.diags.is_empty() {
         return Ok(());
     }
     let alloc = r.store.work_alloc();
+    // The witness, its type roots and its ordinal must use the same executable
+    // numbering. This hook can run before the front end publishes the record.
+    let source = body.verification_body(tc::PTys::EMPTY, done);
+    let projected = with alloc = alloc { tc::project_exec(&source.body, source.checked) };
+    let Some(exec) = projected.map_err(|error| CheckFail::Check { owner, error })? else {
+        return Ok(());
+    };
+    let view = exec.body();
+    let done = exec.checked();
+    // Foreign closure lookups share the ordinal space of the executable body.
+    // Keep the full verification record with its original caller.
+    r.store.closures.file(&view, done, &mut r.store.tys);
+    if !r.store.hidden.wants(owner, view.exprs, done) {
+        return Ok(());
+    }
     // Only suspension liveness can refine NeedsSavedLocals. Complete witnesses
     // (including a direct await) already carry both the captures and pending
     // future. Flow uses the same binding rows and cannot refine unknown places.
-    let needs_flow = body.typeck.exprs.iter().enumerate().any(|(i, e)| {
-        matches!(e, tc::Expr::AsyncBlock { .. } | tc::Expr::Closure { is_async: true, .. })
-            && done.coroutine_witness(tc::ExprId(i as u32)) == Some(tc::CoroutineWitness::NeedsSavedLocals)
+    let needs_flow = blaze_build::coroutines_in(&exec).any(|(_, block)| {
+        done.coroutine_witness(block) == Some(tc::CoroutineWitness::NeedsSavedLocals)
     });
     let exacts = if needs_flow {
-        exact_interiors(r, body, done, alloc).map_err(|error| CheckFail::Check { owner, error })?
+        exact_interiors(r, body, &exec, alloc).map_err(|error| CheckFail::Check { owner, error })?
     } else {
         None
     };
@@ -547,7 +561,7 @@ pub(crate) fn file<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, body: &Bo
         owner, why: "missing function head for the coroutine owner's generic arguments",
     }))?;
     with alloc = r.store.hidden.alloc {
-        r.store.hidden.file_row(&body.typeck.view(tc::PTys::EMPTY), head, done, exacts.as_ref())
+        r.store.hidden.file_row(&view, head, done, exacts.as_ref())
     }
     .map_err(|f| gap(owner, f))
 }

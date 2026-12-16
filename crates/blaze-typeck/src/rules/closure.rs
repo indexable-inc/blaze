@@ -967,6 +967,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let mut places = Vec::new_in(self.alloc);
         let mut pats = Vec::new_in(self.alloc);
         places.push(self.body.root);
+        // Verification closures have their own captures. Visit every owner here,
+        // then cut logical edges when computing its parent's environment.
+        places.extend(self.body.requires.iter().copied());
+        places.extend(self.body.ensures.iter().copied());
+        places.extend(self.body.decreases.iter().copied());
+        places.extend(self.body.recommends.iter().copied());
         let mut steps = 0;
         while let Some(e) = places.pop() {
             steps += 1;
@@ -980,7 +986,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 }
             }
             pats.clear();
-            self.expr_children(e, &mut places, &mut pats)?;
+            self.collect_expr_children(e, &mut places, &mut pats, true)?;
         }
         if let Some(&missing) = pending.iter().min() {
             return Err(CheckError::Malformed(crate::error::Malformed::Expr(missing)).into());
@@ -1334,6 +1340,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         pats: &mut Vec<PatId, Alloc<'a>>,
         bound: &mut PatEpochSet<'a>,
     ) -> Result<(), Stop> {
+        if self.body.verification_block(x) {
+            return Ok(());
+        }
         let bv = self.body;
         let el = |l: List| bv.expr_list(l);
         match self.body.expr(x)? {
@@ -1376,6 +1385,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     exprs.push((t, if usage == USE_MOVE { USE_MOVE } else { 0 }));
                 }
                 for &s in self.body.stmt_list(stmts)? {
+                    if self.body.ghost_let(s) {
+                        continue;
+                    }
                     match self.body.stmt(s)? {
                         Stmt::Let { pat, init, else_, .. } => {
                             pats.clear();
@@ -1700,6 +1712,37 @@ mod capability_lifetimes {
         let local = fx.func("local", 0, &[receiver], unit, [].into());
         fx.finish();
         (fx, caller, local)
+    }
+
+    #[test]
+    fn proof_only_move_does_not_prevent_runtime_fn_pointer_coercion() {
+        use crate::body::BodyView;
+        use crate::world::Needs;
+        use crate::{InferCtx, Outcome, check};
+
+        let (fx, _, owner) = spawn_world();
+        let mut b = Bb::new();
+        let x = b.param("actors");
+        let read = b.local(x);
+        let logical = b.move_closure(&[], read);
+        let discard = b.semi(logical);
+        let proof = b.block(&[discard], None);
+        let stmt = b.semi(proof);
+        let body = b.block(&[stmt], None);
+        let live = b.closure(&[], body);
+        let bare = b.path(&["bare"]);
+        let root = b.call(bare, &[live]);
+        let view = BodyView { proof_blocks: &[proof], ..b.view(owner, root) };
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut cx = InferCtx::new_in(alloc);
+        let checked = match check(&view, &fx, &mut cx, &Needs::new_in(alloc), alloc).expect("check") {
+            Outcome::Done(c) => c,
+            Outcome::Need(n) => panic!("unexpected needs {n:?}"),
+        };
+        assert!(checked.diags.is_empty(), "{:?}", checked.diags);
+        assert_eq!(checked.captures.column::<0>(), &[logical]);
+        assert_eq!(checked.captures.column::<1>(), &[x]);
+        assert_eq!(checked.capture_places.column::<0>(), &[logical]);
     }
 
     #[test]

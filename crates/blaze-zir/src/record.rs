@@ -13,12 +13,13 @@ use crate::{Ctx, Edition, Extensions, Hole, ItemFingerprint, ItemIdentityKey, It
 use parser::SyntaxKind as K;
 
 pub const MAGIC: [u8; 8] = *b"BZZIR01\0";
+const VERIFICATION: u32 = 1 << 3;
 const RENDERED_EXPANSION: u32 = 1 << 2;
 
 blaze_format::record! {
     /// One root shared by source files, body slabs and macro expansion slabs.
     #[derive(Clone, Copy)]
-    pub struct ZirRecord: 6 {
+    pub struct ZirRecord: 7 {
         pub magic: [u8; 8],
         pub settings: u32,
         pub source_len: u32,
@@ -122,6 +123,7 @@ pub struct ZirView<'a> {
     pub(crate) surface_names: &'a [[u8; 32]],
     pub edition: Edition,
     pub extensions: Extensions,
+    pub verification: parser::VerificationEnabled,
     pub source_len: u32,
     rendered_expansion: bool,
 }
@@ -187,6 +189,7 @@ impl ZirFile {
             surface_digest: self.surface_digest,
             surface_names: &self.surface_names,
             edition: self.edition, extensions: self.extensions, source_len: self.source_len,
+            verification: self.verification,
             rendered_expansion: self.rendered_expansion,
         }
     }
@@ -264,7 +267,7 @@ impl<'a> ZirView<'a> {
     /// The envelope walk is already complete. Check the cross-column invariants.
     pub fn open_verified(root: &'a Verified<ZirRecord>) -> Result<Self, ZirRecordError> {
         if root.magic != MAGIC { return Err(ZirRecordError::Invalid("BZZIR01 magic")); }
-        if root.settings & !(0xff03 | RENDERED_EXPANSION) != 0 { return Err(ZirRecordError::Invalid("unknown settings")); }
+        if root.settings & !(0xff03 | RENDERED_EXPANSION | VERIFICATION) != 0 { return Err(ZirRecordError::Invalid("unknown settings")); }
         let edition = Edition::from_u32(root.settings & 3);
         let extensions = Extensions::from_bits((root.settings >> 8) as u8)
             .ok_or(ZirRecordError::Invalid("unknown syntax extension"))?;
@@ -311,6 +314,7 @@ impl<'a> ZirView<'a> {
             surface_digest: root.surface_digest,
             surface_names: read_column(field!(root, ZirRecord, surface_names), &mut cursor, 8)?,
             edition, extensions, source_len: root.source_len,
+            verification: parser::VerificationEnabled::from_bool(root.settings & VERIFICATION != 0),
             rendered_expansion: root.settings & RENDERED_EXPANSION != 0,
         };
         if padded_end(Verified::bytes(root), cursor, 8)? != Verified::at(root) {
@@ -811,6 +815,7 @@ impl ZirFile {
         let root = ZirRecord {
             magic: MAGIC,
             settings: self.edition as u32 | ((self.extensions.bits() as u32) << 8)
+                | if self.verification.is_enabled() { VERIFICATION } else { 0 }
                 | if self.rendered_expansion { RENDERED_EXPANSION } else { 0 },
             source_len: self.source_len,
             tags: Slice::between(at + offset_of!(ZirRecord, tags) as u64, tags, self.tags.len()),

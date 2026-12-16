@@ -171,12 +171,18 @@ pub struct CheckTimings {
 pub trait FrontEnd {
     fn fn_count(&self) -> usize;
     fn function(&self, i: usize) -> FnFacts<'_>;
+    /// All declaration flags, including the mode used to select executable owners.
+    fn fn_sig_meta(&self, key: ItemKey) -> blaze_build::FnSigMeta<'_>;
     /// For a C-variadic foreign fn `key` (`...` last), its declared parameter count; `None`
     /// for any other fn.
-    fn c_variadic(&self, key: ItemKey) -> Option<u32>;
+    fn c_variadic(&self, key: ItemKey) -> Option<u32> {
+        self.fn_sig_meta(key).c_variadic
+    }
     /// For fn `key` under `#[rustc_legacy_const_generics(i, ..)]`, the listed argument
     /// positions (blaze-build `Adts::legacy_const_generics`); empty for any other fn.
-    fn legacy_const_generics(&self, key: ItemKey) -> &[u32];
+    fn legacy_const_generics(&self, key: ItemKey) -> &[u32] {
+        self.fn_sig_meta(key).legacy_const_generics
+    }
     fn entry(&self) -> Option<usize>;
     /// Types of heads, including the return type in `rust_start`.
     fn types(&self) -> PTys<'_>;
@@ -619,6 +625,8 @@ pub trait FrontEnd {
         variant: u32,
     ) -> Result<Option<i128>, blaze_build::layout::Missing>;
     fn ctor_of(&self, key: ItemKey) -> Option<(ItemKey, u32)>;
+    /// Syntax gate inherited by a source item's body. Synthetic owners may have no source crate.
+    fn verification_enabled(&self, key: ItemKey) -> Option<parser::VerificationEnabled>;
     /// The fn's code identity: what its instances' keys are made from.
     fn code_of(&self, i: usize) -> ContentId;
     /// Source item text of fn row `i`, available even when the row was opened via `head_row` or

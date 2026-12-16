@@ -264,8 +264,7 @@ pub struct BodyHost<'h, F = fn() -> Option<FilePaths<'h>>, G = fn() -> Option<Pl
     /// `file!()`'s answer, made on the first ask; `None` inside: refused.
     shown_file: core::cell::OnceCell<Option<Covariant<'h, String>>>,
     module_path: Option<&'h str>,
-    atoms: &'h [(&'h str, Option<&'h str>)],
-    cfg_version: bool,
+    cfg: CrateCfg<'h>,
     alloc: Alloc<'h>,
 }
 
@@ -311,8 +310,7 @@ impl<'h> BodyHost<'h> {
             placed: LazyCell::new(placed),
             shown_file: core::cell::OnceCell::new(),
             module_path: names.module_path(module),
-            atoms: names.cfg_atoms(krate).unwrap_or(&[]),
-            cfg_version: names.has_feature(krate, "cfg_version").unwrap_or(false),
+            cfg: CrateCfg::of(names, krate, names.cfg_atoms(krate).unwrap_or(&[])),
             alloc,
         }
     }
@@ -331,7 +329,7 @@ impl<'h, F: FnOnce() -> Option<FilePaths<'h>>, G: FnOnce() -> Option<Placed<'h>>
             && name == "STD_ENV_ARCH"
             && sources.env(self.krate, "CARGO_CRATE_NAME").ok().flatten() == Some("std")
         {
-            if let Some(arch) = self.atoms.iter().find_map(|&(k, v)| (k == "target_arch").then_some(v).flatten()) {
+            if let Some(arch) = self.cfg.atoms.iter().find_map(|&(k, v)| (k == "target_arch").then_some(v).flatten()) {
                 return Ok(Some(arch));
             }
         }
@@ -340,11 +338,11 @@ impl<'h, F: FnOnce() -> Option<FilePaths<'h>>, G: FnOnce() -> Option<Placed<'h>>
 
     /// The crate's cfg atoms: a predicate is true exactly when the crate is compiled with it.
     fn cfg(&self, predicate: &TokenStream<'_>) -> Result<bool, HostError> {
-        blaze_zir::body::cfg_outcome(predicate, &mut CrateCfg::with_version(self.atoms, self.cfg_version), self.alloc)
+        blaze_zir::body::cfg_outcome(predicate, &mut { self.cfg }, self.alloc)
     }
 
     fn cfg_version_enabled(&self) -> bool {
-        self.cfg_version
+        self.cfg.cfg_version
     }
 
     fn include(&self, written: &str, _how: IncludeAs) -> Result<Included<'_>, HostError> {
@@ -493,8 +491,7 @@ mod tests {
             placed: LazyCell::new(placed),
             shown_file: core::cell::OnceCell::new(),
             module_path: Some("tempo_node::rpc"),
-            atoms: &[("unix", None)],
-            cfg_version: false,
+            cfg: super::CrateCfg::atoms_only(&[("unix", None)]),
             alloc: blaze_own::testing::heap().alloc(),
         }
     }

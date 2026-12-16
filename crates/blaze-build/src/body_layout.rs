@@ -19,7 +19,7 @@ use blaze_typeck::{Adt, AdtKind, BodyView, Checked, FnSig, ItemKey, LangItem, PN
 
 use crate::abi_split_result::{self, Boundary, SplitColdVariantAbi, SplitColdVariantPlan, Transport};
 use crate::drop_lower::{self, DropAnalysis};
-use crate::body_lower::{CalleeTarget, ContractAssumeMode, DirectAirLowering, LowerEntry, LoweredAir, lower_checked_direct};
+use crate::body_lower::{CalleeTarget, DirectAirLowering, LowerEntry, LoweredAir, lower_checked_direct};
 use crate::guarded::guard;
 use crate::instance::{PtyMap, ground};
 use crate::intrinsics::target::{self, Target};
@@ -100,24 +100,10 @@ pub fn build_checked_stage_b<A: Allocator + Copy>(
     adts: &dyn Adts,
     alloc: A,
 ) -> Result<AirStageB<A>, BuildError> {
-    build_checked_stage_b_with_contracts(
-        body, checked, sig, subst, adts, alloc, ContractAssumeMode::VerifiedOnly, false,
-    )
-}
-
-/// Lower directly with the same contract proof policy as `lower_checked_to_air_with_contracts`.
-pub fn build_checked_stage_b_with_contracts<A: Allocator + Copy>(
-    body: &BodyView<'_>,
-    checked: &Checked<'_>,
-    sig: &FnSig<'_>,
-    subst: &mut Subst<'_, '_>,
-    adts: &dyn Adts,
-    alloc: A,
-    contract_assume_mode: ContractAssumeMode,
-    verified_contracts: bool,
-) -> Result<AirStageB<A>, BuildError> {
+    let exec = crate::exec_body(body, checked, subst.scratch)?;
+    let body = &exec.body();
     let air = lower_checked_direct(
-        body, checked, sig, subst, adts, alloc, LowerEntry::Build, contract_assume_mode, verified_contracts,
+        &exec, sig, subst, adts, alloc, LowerEntry::Build,
     )?;
     build_direct_stage_b(air, Some(body), subst, adts, alloc)
 }
@@ -487,8 +473,10 @@ pub fn prepare_checked_stage_b_cold<'a>(
     adts: &dyn Adts,
     alloc: Alloc<'a>,
 ) -> Result<ColdAirStageB<'a>, BuildError> {
+    let exec = crate::exec_body(body, checked, subst.scratch)?;
+    let body = &exec.body();
     let air = lower_checked_direct(
-        body, checked, sig, subst, adts, alloc, LowerEntry::Build, ContractAssumeMode::VerifiedOnly, false,
+        &exec, sig, subst, adts, alloc, LowerEntry::Build,
     )?;
     let mut lowering = guard(air, alloc);
     let stage = DirectStage::verify(&mut lowering.0, Some(body), alloc, alloc)?;

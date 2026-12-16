@@ -11,7 +11,8 @@
 //! Every position is a [`TokenRange`] of the record: an entry's extent from its first token
 //! (an attribute's, a doc comment's `#`) to its last, each outer attribute's, its name as one
 //! token. A name is that token's lexeme ([`Tokens::text`]); an entry's digest is
-//! [`Tokens::digest`] of its extent, so it changes when one of its tokens does (its text, its
+//! [`Tokens::digest`] of its extent under the supplied verification gate. Within a gate it changes
+//! when one of its tokens does (its text, its
 //! word, its join, its context's marks) and not when a token of another entry or a space or a
 //! comment of the text the tokens came from does.
 //!
@@ -44,7 +45,7 @@ pub struct TokenEntry {
     pub attrs: TokenRange,
     /// The token that is its name, for a named entry.
     pub name: Option<u32>,
-    /// [`Tokens::digest`] of `extent`.
+    /// Token digest of `extent`, qualified by the parse-wide verification gate.
     pub digest: ContentId,
 }
 
@@ -117,12 +118,13 @@ struct Open {
 /// The outline of `tokens`, a whole token record, in `alloc` (see the module's doc).
 pub fn outline_token_record<'a>(
     tokens: Tokens<'_>,
+    verification: parser::VerificationEnabled,
 ) -> Result<TokenOutline<'a>, TokenOutlineRefused> using alloc: Alloc<'a> {
     let count = u32::try_from(tokens.len()).expect("a token record counts its tokens in u32");
     let input = tokens
         .parser_tokens()
         .ok_or(TokenOutlineRefused::NotWhole { offset: tokens.offset(), tokens: count })?;
-    let output = TopEntryPoint::SourceFile.parse(input);
+    let output = TopEntryPoint::SourceFile.parse(input.with_verification(verification));
     let mut out = TokenOutline {
         entries: vector(alloc),
         attrs: vector(alloc),
@@ -194,7 +196,9 @@ pub fn outline_token_record<'a>(
         return Err(TokenOutlineRefused::Steps { read: at, tokens: count });
     }
     for entry in out.entries.iter_mut() {
-        entry.digest = tokens.digest(entry.extent);
+        let digest = tokens.digest(entry.extent);
+        entry.digest = blaze_ids::Hasher::new("blaze ZIR token outline 1")
+            .part(&[u8::from(verification.is_enabled())]).id(&digest).finish();
     }
     Ok(out)
 }

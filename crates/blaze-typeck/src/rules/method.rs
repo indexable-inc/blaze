@@ -280,6 +280,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     Err(Miss { code, unmet }) => {
                         if code == DiagCode::NoMethod && unmet.is_none() {
                             if let Some(output) = self.try_soa_virtual_method(e, receiver, recv, name, arg_ids.len())? {
+                                self.check_call_mode(e, blaze_zir::FnMode::Exec);
                                 return self.start_args(f, e, arg_ids, self.common.empty, output, 2, false);
                             }
                         }
@@ -789,8 +790,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         }
         let Some((all, output)) = self.fn_def_sig(pick.cand.item, args, Cause::Expr(e))? else { return Ok(None) };
         let all = self.list(all);
-        let using_len =
-            self.reads.fn_sig(pick.cand.item)?.map_or(0, |s| s.using_params.len());
+        let using_len = self.check_item_call(e, pick.cand.item)?;
         let explicit_end = all.len().saturating_sub(using_len);
         if using_len > 0 {
             let using_tys = self.mk_list(&all[explicit_end..])?;

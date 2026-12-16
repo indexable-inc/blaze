@@ -31,6 +31,18 @@ use blaze_scope::body_macros::Prepares;
 use super::world_items::{BodyWorld, Fill, Gap};
 pub use super::body_reads::{check_body_asked, check_body_filed};
 
+impl Body<'_> {
+    /// Pair a completed check with the original lowering before executable publication.
+    /// The verifier can inspect logical owners too, even though they have no runtime row.
+    pub fn verification_body<'a>(
+        &'a self,
+        types: tc::PTys<'a>,
+        checked: &'a tc::Checked<'a>,
+    ) -> tc::VerificationBody<'a> {
+        tc::VerificationBody { body: self.typeck.view(types), checked }
+    }
+}
+
 /// The base round cap for loops and for a body check that stops discovering new holes.
 pub const MOST_ROUNDS: u32 = 256;
 
@@ -2007,6 +2019,11 @@ pub(super) fn diag_about_held<'n, S: NamesSource<'n>>(
             Some(f) => concat(&["abstract row tail `", f.as_str(), "` is not proven to lack this field; add a `Lacks` bound to the `where` clause"]),
             None => "abstract row tail is not proven to lack this field; add a `Lacks` bound to the `where` clause".into(),
         },
+        None if d.code == tc::DiagCode::ModeRead => "executable code cannot read a ghost binding".into(),
+        None if d.code == tc::DiagCode::ModeCall => "function is unavailable in this verification mode".into(),
+        None if d.code == tc::DiagCode::ModeMutation => "verification code cannot mutate or mutably borrow this place".into(),
+        None if d.code == tc::DiagCode::ModeControl => "control cannot cross this verification boundary".into(),
+        None if d.code == tc::DiagCode::InvalidDecreases => "expected an integer or tuple of integers in decreases".into(),
         None if d.code == tc::DiagCode::MachineVerificationFailed => {
             "state `machine` failed compile-time graph/terminal-state/Büchi liveness verification".into()
         }

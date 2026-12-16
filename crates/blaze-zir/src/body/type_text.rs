@@ -120,7 +120,7 @@ fn lower_type<'a, 't>(
         return Err(TypeTextRefused::Empty);
     }
     let input = lexed.to_input(pe);
-    let output = parser::TopEntryPoint::Type.parse(input.tokens());
+    let output = parser::TopEntryPoint::Type.parse(input.tokens().with_verification(super::verification(text, cfg)));
     // The entry wraps a type with tokens after it in one `ERROR` node; a token directly in
     // that node is the first after the type. An error step names the token it stands before.
     let mut depth = 0usize;

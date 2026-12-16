@@ -136,14 +136,25 @@ impl Initializers {
                 Some(lib) => lower_fn(r.names, prepared, r.keys, r.store, lib),
                 None => lower_member(r.names, prepared, r.keys, r.store, k),
             };
-            let Ok(body) = lowered else { continue };
+            let Ok(mut body) = lowered else { continue };
             // The view, spelling and scope borrow `body`: they end with this block, so the
             // body can be handed on below.
             let checked = {
                 let view = body.lowered.view();
                 let Ok(spell) = Spelling::of(&view) else { continue };
+                let Ok(mut c) = check_body(r, &body, &body.scope(&spell)) else { continue };
+                match tc::project_owned(&mut body.typeck, tc::PTys::EMPTY, &mut c, r.store.tys.alloc()) {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(error) => {
+                        let error = crate::front2::check::CheckFail::Check { owner: k, error };
+                        let outcome = super::diags_failed(r, k, &error);
+                        let refusal = crate::front2::program::Front2Refusal::Check(error);
+                        fns.push((k, super::with_refusal(outcome, refusal)));
+                        continue;
+                    }
+                }
                 let scope = body.scope(&spell);
-                let Ok(mut c) = check_body(r, &body, &scope) else { continue };
                 let (q, f) = (queue.len(), fns.len());
                 queue_targets(r, &scope, body.owner, &mut c, queue);
                 needs.read(r, body.owner, Some(&body), &c, queue, fns);

@@ -11,7 +11,7 @@ use blaze_lir::coroutine_machine::MachineShape;
 use blaze_own::{Alloc, DropWith, Erased, LinearGuard, Vec};
 use blaze_typeck::{BodyView, Checked, FnSig, Mutbl, PNode, PTy};
 
-use crate::body_lower::{ContractAssumeMode, DirectAirLowering, LowerEntry, lower_checked_direct};
+use crate::body_lower::{DirectAirLowering, LowerEntry, lower_checked_direct};
 use crate::body_layout::build_pre_split_machine;
 use crate::layout::{LayoutCx, Layouts};
 use crate::vtable::{PolyWitnessBound, Shape};
@@ -29,9 +29,9 @@ pub fn build_do_machine_body<A: Allocator + Copy>(
 ) -> Result<(blaze_lir::Func<A>, MachineShape), BuildError> {
     let erased = Erased::new(alloc);
     let arena = erased.handle();
+    let exec = crate::exec_body(body, checked, subst.scratch)?;
     let air = lower_checked_direct(
-        body, checked, sig, subst, adts, alloc, LowerEntry::Owned { source_entry: true },
-        ContractAssumeMode::VerifiedOnly, false,
+        &exec, sig, subst, adts, alloc, LowerEntry::Owned { source_entry: true },
     )?;
     let mut air = LinearGuard::new(air, |air| air.drop_with(arena));
     let backing = alloc;

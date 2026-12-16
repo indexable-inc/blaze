@@ -11,8 +11,34 @@
 
 use std::vec::Vec;
 
-use blaze_typeck::fixture::Bb;
-use blaze_typeck::{ExprId, ItemKey};
+use blaze_typeck::fixture::{Bb, Fx};
+use blaze_typeck::{BodyView, ExprId, InferCtx, Needs, Outcome};
+
+fn checked_ordinals<'a>(
+    b: &'a Bb,
+    root: ExprId,
+    ghost_blocks: &'a [ExprId],
+) -> (BodyView<'a>, Vec<(u32, ExprId)>) {
+    let mut world = Fx::new();
+    let unit = world.unit();
+    let owner = world.func("async_owner", 0, &[], unit, Default::default());
+    world.finish();
+    let mut body = b.view(owner, root);
+    body.ghost_blocks = ghost_blocks;
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut infer = InferCtx::new_in(alloc);
+    let Outcome::Done(checked) =
+        blaze_typeck::check(&body, &world, &mut infer, &Needs::new_in(alloc), alloc).unwrap()
+    else {
+        panic!("unexpected facts requested for coroutine fixture");
+    };
+    let exec = crate::exec_body(&body, &checked, alloc).unwrap();
+    let runtime = exec.body();
+    let ordinals: Vec<(u32, ExprId)> = crate::coroutines_in(&exec)
+        .map(|(ordinal, id)| (ordinal, runtime.source_expr(id)))
+        .collect();
+    (body, ordinals)
+}
 
 /// `{ let _ = async { async { 1u8 } }; async move { 2u8 } }` with an unrelated block between:
 /// three async blocks (one nested in another), so the ordinals are 0, 1, 2 in `ExprId` order
@@ -32,9 +58,9 @@ fn both_ordinal_rules_agree_on_a_body_with_three_blocks() {
     let plain = b.block(&[], Some(two));
     let last_body = b.block(&[], Some(plain));
     let last = b.async_block(last_body, blaze_typeck::Capture::Move);
-    let root = b.block(&[s], Some(last));
-    let body = b.view(ItemKey(0x0c0f_0001), root);
-    let builder: Vec<(u32, ExprId)> = crate::coroutines_in(&body).collect();
+    let end = b.semi(last);
+    let root = b.block(&[s, end], None);
+    let (body, builder) = checked_ordinals(&b, root, &[]);
     assert_eq!(builder.len(), 3, "three async blocks: {builder:?}");
     assert_eq!(builder.iter().map(|&(_, e)| e).collect::<Vec<_>>(), std::vec![inner, outer, last]);
     for &(ordinal, e) in &builder {
@@ -56,12 +82,28 @@ fn both_ordinal_rules_agree_on_async_closures_and_blocks() {
     let async_cl = b.async_closure(&[], three);
     let s1 = b.semi(sync_cl);
     let s2 = b.semi(blk);
-    let root = b.block(&[s1, s2], Some(async_cl));
-    let body = b.view(ItemKey(0x0c0f_0002), root);
-    let builder: Vec<(u32, ExprId)> = crate::coroutines_in(&body).collect();
+    let end = b.semi(async_cl);
+    let root = b.block(&[s1, s2, end], None);
+    let (body, builder) = checked_ordinals(&b, root, &[]);
     assert_eq!(builder, std::vec![(0, blk), (blaze_typeck::coroutine_id::CLOSURE_BASE + 1, async_cl)]);
     for &(ordinal, e) in &builder {
         assert_eq!(blaze_typeck::coroutine_id::coroutine_ordinal(&body, e), Some(ordinal), "expr {e:?}");
     }
     assert_eq!(blaze_typeck::coroutine_id::coroutine_ordinal(&body, sync_cl), None);
+}
+
+#[test]
+fn erased_future_does_not_consume_a_runtime_ordinal() {
+    let mut b = Bb::new();
+    let one = b.int(None);
+    let hidden = b.async_block(one, blaze_typeck::Capture::Ref);
+    let ghost = b.block(&[], Some(hidden));
+    let first = b.semi(ghost);
+    let two = b.int(None);
+    let runtime = b.async_block(two, blaze_typeck::Capture::Move);
+    let second = b.semi(runtime);
+    let root = b.block(&[first, second], None);
+    let blocks = [ghost];
+    let (_, ordinals) = checked_ordinals(&b, root, &blocks);
+    assert_eq!(ordinals, std::vec![(0, runtime)]);
 }

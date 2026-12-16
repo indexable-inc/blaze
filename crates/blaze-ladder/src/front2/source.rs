@@ -259,14 +259,35 @@ pub trait NamesSource<'n>: Copy {
     /// `NameCell::Extensions` on `Tables` so adding or editing items in any file never records
     /// `NameCell::Whole { section: Items }`.
     fn blaze_extensions(self, krate: usize) -> parser::Extensions {
+        self.blaze_syntax(krate).0
+    }
+
+    /// An isolated item has lost its enclosing file attributes. Keep the parse
+    /// gate separate from extension bits (which can also be enabled individually).
+    fn verification_enabled(self, krate: usize) -> parser::VerificationEnabled {
+        if self.blaze_edition(krate).is_some() || self.has_feature(krate, "blaze_verify") == Some(true) {
+            parser::VerificationEnabled::Enabled
+        } else {
+            self.blaze_syntax(krate).1
+        }
+    }
+
+    fn blaze_syntax(self, krate: usize) -> (parser::Extensions, parser::VerificationEnabled) {
         let mut defaults = self.std_is(krate).unwrap_or(blaze_unit_graph::StdIs::Rust).default_extensions();
         if self.file_paths(krate, 0).is_some_and(|p| parser::is_bl_file(p.package.as_str())) {
             defaults = defaults.with(parser::Extensions::ALL_BLAZE);
         }
-        let written = self.file_text(krate, 0)
-            .map(blaze_zir::detect_blaze_extensions)
-            .unwrap_or(parser::Extensions::NONE);
-        defaults.with(written)
+        // The in-memory solve already parsed the root. Reuse its exact
+        // settings instead of rescanning its attributes for every item.
+        if let Some(file) = self.solved().and_then(|names| names.crates().get(krate))
+            .and_then(|c| c.files.first())
+        {
+            return (defaults.with(file.outline.extensions()), file.outline.verification());
+        }
+        let (written, verification) = self.file_text(krate, 0)
+            .map(blaze_zir::syntax_settings)
+            .unwrap_or((parser::Extensions::NONE, parser::VerificationEnabled::Disabled));
+        (defaults.with(written), verification)
     }
 
     /// The crates the programs of `roots` link (front2 linked.rs, the one reading of the link
@@ -1588,7 +1609,7 @@ pub struct Records<'n> {
     /// Per-crate `#![blaze::...]` extension flags detected once from file 0 (`Records::blaze_extensions`),
     /// avoiding repeated full scans of crate root files on every lowered item head. A root that
     /// did not read is not kept.
-    extensions: BoundedMemo<'n, usize, parser::Extensions>,
+    extensions: BoundedMemo<'n, usize, (parser::Extensions, parser::VerificationEnabled)>,
     /// Per-crate written-local item start cache (`local_position::in_source`), built lazily once
     /// per crate on the first written-local source-position lookup so repeated publications do
     /// not rescan every enclosing body in the crate.
@@ -2498,9 +2519,9 @@ impl<'n> NamesSource<'n> for &'n Records<'n> {
         Some(self.names_of(krate)?.crate_root().has_feature(name))
     }
 
-    fn blaze_extensions(self, krate: usize) -> parser::Extensions {
+    fn blaze_syntax(self, krate: usize) -> (parser::Extensions, parser::VerificationEnabled) {
         if krate >= self.keys.len() {
-            return parser::Extensions::NONE;
+            return (parser::Extensions::NONE, parser::VerificationEnabled::Disabled);
         }
         if let Some(found) = self.extensions.get(&krate) {
             return found;
@@ -2512,14 +2533,17 @@ impl<'n> NamesSource<'n> for &'n Records<'n> {
         // The read is outside the memo: a root that did not read files its error here and is not
         // kept as "default extensions only" for every later asker.
         let Some(text) = self.file_text(krate, 0) else {
-            return defaults;
+            return (defaults, parser::VerificationEnabled::Disabled);
         };
         // Pure by type: it captures only the unit's defaults and the root's text.
-        match self.extensions.get_or_compute(krate, move |_: &usize| defaults.with(blaze_zir::detect_blaze_extensions(text))) {
+        match self.extensions.get_or_compute(krate, move |_: &usize| {
+            let (written, verification) = blaze_zir::syntax_settings(text);
+            (defaults.with(written), verification)
+        }) {
             Ok(found) => found,
             Err(()) => {
                 self.gap("a crate's `#![blaze::...]` extensions: the extensions memo is past its bound or its allocator refused", None);
-                parser::Extensions::NONE
+                (parser::Extensions::NONE, parser::VerificationEnabled::Disabled)
             }
         }
     }

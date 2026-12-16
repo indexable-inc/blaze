@@ -40,6 +40,9 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
                 if !done.diags.is_empty() {
                     return Err(NotPrinted::Untyped);
                 }
+                if lowered.typeck.fn_mode != blaze_typeck::FnMode::Exec {
+                    return writeln!(out, "no runtime flow for a verification function").map_err(|_| NotPrinted::Write);
+                }
                 let facts = gather_facts(r, lowered.owner, done, BorrowLangs::of(r.index), alloc);
                 // Every fn's signature regions are its head record's, read in place (D148).
                 let reader = r.store.regions.reader(r.store.work_alloc());

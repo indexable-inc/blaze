@@ -148,7 +148,7 @@ using alloc: Alloc<'a> {
         let raw = self.check_type(self.raw_ty(base_expr)?)?;
         let pointee = self.ground_types[raw.index()];
         let reference = self.new_type(PNode::Ref(mutbl, pointee))?;
-        let address = self.constant(reference, ConstKind::Promoted(record_expr.0))?;
+        let address = self.constant(reference, ConstKind::Promoted(self.body.source_expr(record_expr).0))?;
         let address = self.to_place(address, base_expr)?;
         self.project(address, Proj::Deref, raw)
     }
@@ -177,7 +177,7 @@ using alloc: Alloc<'a> {
             && let Some((AdjustKind::Borrow { raw: false, .. }, ty)) = adjusted.first()
         {
             let ty = self.check_type(ty)?;
-            (self.constant(ty, ConstKind::Promoted(expr.0))?, adjusted.suffix(1))
+            (self.constant(ty, ConstKind::Promoted(self.body.source_expr(expr).0))?, adjusted.suffix(1))
         } else if promoted
             && matches!(adjusted.first(), Some((AdjustKind::Deref { overloaded: Some(Mutbl::Not) }, _)))
         {
@@ -800,7 +800,9 @@ using alloc: Alloc<'a> {
 using alloc: Alloc<'a> {
         let ty = self.check_type(self.raw_ty(expr)?)?;
         let owner = self.body.owner;
-        let missing = BuildError::NoLiteralValue { expr };
+        // Literal payloads are stored by source id even after projection compacts AIR inputs.
+        let source = self.body.source_expr(expr);
+        let missing = BuildError::NoLiteralValue { expr: source };
         let kind = match lit {
             Lit::Bool(value) => ConstKind::Scalar { bits: u128::from(value) },
             Lit::Int(_) => {
@@ -810,19 +812,20 @@ using alloc: Alloc<'a> {
                     .iter()
                     .find(|&(key, _)| *key == expr)
                     .map(|&(_, v)| v)
-                    .or_else(|| self.adts.int_lit(owner, expr))
+                    .or_else(|| self.adts.int_lit(owner, source))
                     .ok_or(missing)?;
                 ConstKind::Scalar { bits }
             }
             Lit::Float(_) => {
-                ConstKind::Scalar { bits: self.adts.float_lit(owner, expr).ok_or(missing)? }
+                ConstKind::Scalar { bits: self.adts.float_lit(owner, source).ok_or(missing)? }
             }
-            Lit::Char => ConstKind::Scalar { bits: self.adts.int_lit(owner, expr).ok_or(missing)? },
+            Lit::Char => ConstKind::Scalar { bits: self.adts.int_lit(owner, source).ok_or(missing)? },
             Lit::Str | Lit::ByteStr(_) | Lit::CStr => {
                 let adts = self.adts;
-                let data = match lit {
-                    Lit::Str => adts.str_lit(owner, expr).map(str::as_bytes),
-                    _ => adts.byte_str(owner, expr),
+                let data = if matches!(lit, Lit::Str) {
+                    adts.str_lit(owner, source).map(str::as_bytes)
+                } else {
+                    adts.byte_str(owner, source)
                 }
                 .ok_or(missing)?;
                 let start = ix(self.air.0.data.len())?;
@@ -1431,7 +1434,7 @@ using alloc: Alloc<'a> {
         }
         let form = self.expr(expr)?;
         let kind = if let Expr::ConstBlock { .. } = form {
-            ConstKind::Anon(expr.0)
+            ConstKind::Anon(self.body.source_expr(expr).0)
         } else if let Expr::Path(_) = form {
             let def = self.expr_def(expr);
             if !matches!(def, Some(Def::Const(_)))
@@ -1912,7 +1915,7 @@ using alloc: Alloc<'a> {
             }
             Expr::Ref { mutbl, operand } => {
                 if self.checked.promoted.binary_search(&expr).is_ok() {
-                    let value = self.constant(ty, ConstKind::Promoted(expr.0))?;
+                    let value = self.constant(ty, ConstKind::Promoted(self.body.source_expr(expr).0))?;
                     return self.assign(dest, Value::Use(value), span);
                 }
                 let src = self.place_base(operand)?;
@@ -1985,7 +1988,7 @@ using alloc: Alloc<'a> {
             Expr::ConstBlock { .. } => {
                 // The block is a compile-time computation, even when its generic arguments
                 // are symbolic. Its assertions must never enter runtime effect AIR.
-                let value = self.constant(ty, ConstKind::Anon(expr.0))?;
+                let value = self.constant(ty, ConstKind::Anon(self.body.source_expr(expr).0))?;
                 self.assign(dest, Value::Use(value), span)
             }
             Expr::Closure { is_async: false, .. } => self.closure_value(expr, dest),

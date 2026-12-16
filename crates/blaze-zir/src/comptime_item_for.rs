@@ -80,6 +80,8 @@ impl<'a> ItemForBinding<'a> {
 /// from a lowered [`ZirView`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct ZirItemComptimeForBlock<'a> {
+    /// The generated fragment has no enclosing file attributes.
+    pub verification: parser::VerificationEnabled,
     /// Enclosing `ItemKind::Mod` / `ItemKind::ExternBlock` item index, or [`NONE`] at file root.
     pub parent_item: u32,
     /// `ZirTag::Loop` (`FOR_EXPR`) instruction index in the source [`ZirView`].
@@ -415,6 +417,7 @@ pub fn extract_item_comptime_for_blocks<'a>(
         };
 
         out.push(ZirItemComptimeForBlock {
+            verification: view.verification,
             parent_item,
             for_inst: ZirInst(for_inst_u32),
             binding_text: binding_text.trim(),
@@ -522,7 +525,7 @@ pub fn expand_item_comptime_for_to_slab(
     let mut iter_count = 0usize;
     expand_block_into(block, edition, extensions, 0, &mut iter_count, &mut rendered)?;
 
-    let slab = lower_and_validate_expanded_slab(rendered.as_bytes(), edition, extensions)?;
+    let slab = lower_and_validate_expanded_slab(rendered.as_str(), edition, extensions, block.verification)?;
     let slab = LinearGuard::new(slab, move |s: ZirSlab| s.drop_with(alloc));
 
     let top_level_count = count_top_level_items(slab.view());
@@ -615,7 +618,7 @@ pub fn expand_file_item_comptime_fors(
     }
     out.try_push_str(&source[cursor..])?;
 
-    let slab = lower_and_validate_expanded_slab(out.as_bytes(), edition, extensions)?;
+    let slab = lower_and_validate_expanded_slab(out.as_str(), edition, extensions, initial.verification)?;
     let slab = LinearGuard::new(slab, move |s: ZirSlab| s.drop_with(alloc));
 
     let digest = compute_slab_expansion_digest(slab.view());
@@ -637,14 +640,15 @@ pub fn expand_file_item_comptime_fors(
     Ok(ExpandedFileItemFors::Expanded(boxed))
 }
 
-/// Lowers `bytes` to a [`ZirSlab`], runs [`ZirView::validate`], and refuses any lexer/parser
+/// Lowers `text` to a [`ZirSlab`], runs [`ZirView::validate`], and refuses any lexer/parser
 /// syntax error recorded in the surface `FileItems` outline (never silently accepting broken code).
 fn lower_and_validate_expanded_slab(
-    bytes: &[u8],
+    text: &str,
     edition: Edition,
     extensions: Extensions,
+    verification: parser::VerificationEnabled,
 ) -> Result<ZirSlab, ItemComptimeForError> using alloc: Alloc<'_> {
-    let file = lower_file(bytes, edition, extensions).map_err(parse_error_to_item_for_error)?;
+    let file = crate::lower::parse(text, edition, extensions, verification, true).map_err(parse_error_to_item_for_error)?;
     let slab = LinearGuard::new(ZirSlab { file }, move |s: ZirSlab| s.drop_with(alloc));
     slab.view().validate().map_err(|_| ItemComptimeForError::ExpandedLoweringFailed {
         detail: TextHead::of("expanded slab failed ZirView::validate"),
@@ -676,7 +680,7 @@ fn expand_block_into(
 
     let binding = parse_item_for_binding(block.binding_text)?;
     let rows = LinearGuard::new(
-        resolve_type_rows(block.iter_target, binding, edition, extensions)?,
+        resolve_type_rows(block.iter_target, binding, edition, extensions, block.verification)?,
         move |v: CapVec<TypeRow<'_>>| with alloc = alloc { v.free() },
     );
 
@@ -712,7 +716,7 @@ fn expand_block_into(
         // Recursively expand any nested item-level `comptime for` inside the substituted body.
         if substituted.as_str().contains("comptime") {
             let nested_file = LinearGuard::new(
-                lower_file(substituted.as_bytes(), edition, extensions)
+                crate::lower::parse(substituted.as_str(), edition, extensions, block.verification, true)
                     .map_err(parse_error_to_item_for_error)?,
                 move |f: crate::ZirFile| f.drop_with(alloc),
             );
@@ -752,13 +756,14 @@ fn expand_block_into(
                     block.outer_attrs,
                     edition,
                     extensions,
+                    block.verification,
                     out,
                 )?;
                 continue;
             }
         }
 
-        emit_with_outer_attrs(substituted.as_str(), block.outer_attrs, edition, extensions, out)?;
+        emit_with_outer_attrs(substituted.as_str(), block.outer_attrs, edition, extensions, block.verification, out)?;
     }
 
     Ok(())
@@ -771,6 +776,7 @@ fn emit_with_outer_attrs(
     outer_attrs: &str,
     edition: Edition,
     extensions: Extensions,
+    verification: parser::VerificationEnabled,
     out: &mut CapString,
 ) -> Result<(), ItemComptimeForError> using alloc: Alloc<'_> {
     let trimmed = text.trim();
@@ -782,7 +788,7 @@ fn emit_with_outer_attrs(
         return Ok(());
     }
     let lowered = LinearGuard::new(
-        lower_file(trimmed.as_bytes(), edition, extensions).map_err(parse_error_to_item_for_error)?,
+        crate::lower::parse(trimmed, edition, extensions, verification, true).map_err(parse_error_to_item_for_error)?,
         move |f: crate::ZirFile| f.drop_with(alloc),
     );
     let view = lowered.view();
@@ -1200,6 +1206,7 @@ fn resolve_type_rows<'a>(
     binding: ItemForBinding<'_>,
     edition: Edition,
     extensions: Extensions,
+    verification: parser::VerificationEnabled,
 ) -> Result<CapVec<TypeRow<'a>>, ItemComptimeForError> using alloc: Alloc<'_> {
     let target = iter_target.trim();
     if target.is_empty() {
@@ -1239,7 +1246,7 @@ fn resolve_type_rows<'a>(
         for &elem in raw_elems.as_slice() {
             match binding {
                 ItemForBinding::Single(_) | ItemForBinding::Wildcard => {
-                    validate_type_element(elem, edition, extensions)?;
+                    validate_type_element(elem, edition, extensions, verification)?;
                     let mut elems = [""; MAX_ITEM_FOR_TUPLE_ARITY];
                     elems[0] = elem;
                     rows.try_push(TypeRow { elems, len: 1 })
@@ -1277,7 +1284,7 @@ fn resolve_type_rows<'a>(
                     }
                     let mut elems = [""; MAX_ITEM_FOR_TUPLE_ARITY];
                     for (idx, &part) in parts.as_slice().iter().enumerate() {
-                        validate_type_element(part, edition, extensions)?;
+                        validate_type_element(part, edition, extensions, verification)?;
                         elems[idx] = part;
                     }
                     rows.try_push(TypeRow { elems, len: expected_arity })
@@ -1419,6 +1426,7 @@ fn validate_type_element(
     elem: &str,
     edition: Edition,
     extensions: Extensions,
+    verification: parser::VerificationEnabled,
 ) -> Result<(), ItemComptimeForError> {
     let trimmed = elem.trim();
     if trimmed.is_empty() || trimmed == "_" {
@@ -1457,7 +1465,7 @@ fn validate_type_element(
         break;
     }
     let input = lexed.to_input(edition);
-    let tokens = Tokens::from(&input).with_extensions(extensions);
+    let tokens = Tokens::from(&input).with_extensions(extensions).with_verification(verification);
     let output = TopEntryPoint::Type.parse(tokens);
     for step in output.steps() {
         match step {
