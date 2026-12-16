@@ -1,8 +1,8 @@
 {
   "crate": "blaze-tier",
   "status": "clean",
-  "wave": 3,
-  "last_pr": 3921,
+  "wave": 4,
+  "last_pr": 3956,
   "fixed": [
     {
       "pr": 3880,
@@ -28,6 +28,16 @@
         "crates/blaze-tier/src/record/stencil.rs",
         "crates/blaze-tier/src/regs.rs"
       ]
+    },
+    {
+      "pr": 3956,
+      "lane": "H90",
+      "severity": "P1",
+      "summary": "Enforce minimum prologue length for framed records at seal/read time and verify cross-crate record/relocation/register/sample seams with blaze-launch-rt and blaze-run",
+      "mechanism": "Added padless framed-record minimum prologue check (code >= prologue) in record/form.rs while preserving inline-rodata compatibility and launch-time alignment checks via RecordView::unwind(); verified RelocKind, GOT roles, displacement encoding, AArch64 register/poll conventions, stencil remapping, and SampleEntry layouts against blaze-launch-rt and blaze-run.",
+      "files": [
+        "crates/blaze-tier/src/record/form.rs"
+      ]
     }
   ],
   "open": [
@@ -47,6 +57,7 @@
   },
   "conclusions": [
     "record/form.rs validates every (Arch, RelocKind) pair exhaustively (#3880).",
-    "Full 17/17 file audit complete: ARM64 ABI masks, x86-64 sealed record identity, checked placement/relocation arithmetic, bounded GOT tracking, wide stencil digests, and O(N) lookups/validation are enforced (#3921)."
+    "Full 17/17 file audit complete: ARM64 ABI masks, x86-64 sealed record identity, checked placement/relocation arithmetic, bounded GOT tracking, wide stencil digests, and O(N) lookups/validation are enforced (#3921).",
+    "Cross-crate seam audit with blaze-launch-rt and blaze-run complete: framed record minimum prologue length enforced at seal/read time while keeping RecordView::unwind() launch checks and inline-rodata compatibility; RelocKind, register masks, poll/OSR metadata, and SampleEntry layouts verified 100% aligned (#3956)."
   ]
 }
