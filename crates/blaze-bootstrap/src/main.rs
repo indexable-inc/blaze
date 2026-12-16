@@ -2,12 +2,14 @@
 //!
 //! All compiler logic lives in `blaze_bootstrap` and the severed core crates. This binary only
 //! handles host argv, filesystem reads/writes, offline shelf/pack file loading, executable
-//! permissions, and process exit status.
+//! permissions, native JIT placement and process exit status.
 
 #![feature(allocator_api, register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 #![deny(unsafe_code)]
 
+#[expect(unsafe_code, reason = "host executable mappings, guest entry and lazy ABI dispatch")]
+mod jit;
 mod output;
 #[expect(unsafe_code, reason = "scoped host threads for outlining, lowering, codegen and export")]
 mod workers;
@@ -31,7 +33,7 @@ use blaze_bootstrap::front::{CompiledProgram, compile_reachable};
 use blaze_bootstrap::graph::{
     bin_name_of, bootstrap_crates, build_ask, format_closure, format_missing_packages, select_target_bin, topo_sort,
 };
-use blaze_bootstrap::guarded::Buffer;
+use blaze_bootstrap::guarded::{Buffer, Text};
 use blaze_bootstrap::scope::{crate_index_of_unit, resolve_workspace, verify_workspace_scopes};
 use blaze_bootstrap::target::TargetSpec;
 use blaze_manifest::layout::{Entry as LayoutEntry, Layout, Need, Pass as LayoutPass, Units};
@@ -68,23 +70,38 @@ fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
-        CliAction::Build(args) => {
-            let arena = HeapArena::new();
-            match run_build(&args, &arena, heap) {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(err) => {
-                    drop(write_err(&format!("blaze-bootstrap: {err}\n")));
-                    ExitCode::from(1)
-                }
-            }
+        CliAction::Build(args) => execute(&args, None, heap),
+        CliAction::Run(args) => execute(&args.build, Some(args.args.as_slice()), heap),
+    }
+}
+
+fn execute(args: &BuildArgs<'_>, guest: Option<&[Text<'_>]>, heap: &Heap) -> ExitCode {
+    let arena = HeapArena::new();
+    match drive(args, guest, &arena, heap) {
+        Ok(code) => ExitCode::from(code as u8),
+        Err(err) => {
+            drop(write_err(&format!("blaze-bootstrap: {err}\n")));
+            ExitCode::from(1)
         }
     }
 }
 
-fn run_build<'a>(args: &BuildArgs<'_>, arena: &'a HeapArena, heap: &'a Heap) -> Result<(), BootstrapError<'a>> {
+fn drive<'a>(
+    args: &BuildArgs<'_>, guest: Option<&[Text<'_>]>, arena: &'a HeapArena, heap: &'a Heap,
+) -> Result<i32, BootstrapError<'a>> {
     let bump = arena.bump();
     let alloc = bump.alloc();
 
+    let host = TargetSpec::host_default();
+    if guest.is_some() {
+        if let Some(triple) = args.target.as_deref() {
+            if triple != host.triple() {
+                return Err(BootstrapError::Target(fmt_msg(
+                    format_args!("run requires host target `{}`, got `{triple}`", host.triple()), alloc,
+                )));
+            }
+        }
+    }
     let changes = if let Some(path) = args.check_changes.as_ref() {
         let manifest = path.as_str();
         let text = fs::read_to_string(Path::new(manifest)).map_err(|err| {
@@ -102,12 +119,11 @@ fn run_build<'a>(args: &BuildArgs<'_>, arena: &'a HeapArena, heap: &'a Heap) -> 
     } else if let Some(dir) = args.cache_dir.as_deref() {
         Some(DiskFnCache::open(dir, alloc)?)
     } else if let Ok(dir) = std::env::var("BLAZE_BOOTSTRAP_CACHE") {
-        if dir.is_empty() { None } else { Some(DiskFnCache::open(dir.as_str(), alloc)?) }
+        if dir.as_str().is_empty() { None } else { Some(DiskFnCache::open(dir.as_str(), alloc)?) }
     } else {
         None
     };
 
-    let host = TargetSpec::host_default();
     let target = match args.target.as_ref() {
         Some(triple) => TargetSpec::parse(triple.as_str(), alloc)?,
         None => host,
@@ -214,7 +230,7 @@ fn run_build<'a>(args: &BuildArgs<'_>, arena: &'a HeapArena, heap: &'a Heap) -> 
 
     if args.print_closure {
         let closure_text = format_closure(graph, &topo, selected_bin.ok(), target.triple(), alloc);
-        return write_out(closure_text.as_str())
+        return write_out(closure_text.as_str()).map(|()| 0)
             .map_err(|err| BootstrapError::Io(fmt_msg(format_args!("stdout: {err}"), alloc)));
     }
 
@@ -338,6 +354,17 @@ fn run_build<'a>(args: &BuildArgs<'_>, arena: &'a HeapArena, heap: &'a Heap) -> 
     let names: &'a blaze_scope::resolve::Names<'a> = bump.alloc_val(resolved?);
     let scope_summary = verify_workspace_scopes(names, crates, alloc)?;
     let bin_krate = crate_index_of_unit(crates, selected_unit, alloc)?;
+    if let Some(argv) = guest {
+        phase("jit")?;
+        let result = blaze_bootstrap::front::with_lazy_front(
+            names, crates, &texts, bin_krate, arena, heap, &runner,
+            |entry, kind, front| {
+                jit::run(front, entry, kind, bin_name, argv, fn_cache.as_ref().map(|c| c as &dyn FnCodeCache), alloc)
+            },
+        );
+        texts.check_reads()?;
+        return result;
+    }
 
     // Stage 5: Front-end ZIR -> typeck -> AIR -> verified LIR (`blaze-zir`, `blaze-typeck`, `blaze-build`).
     phase(if changes.is_some() {
@@ -355,7 +382,7 @@ fn run_build<'a>(args: &BuildArgs<'_>, arena: &'a HeapArena, heap: &'a Heap) -> 
     );
     texts.check_reads()?;
     let Some(compiled) = compiled? else {
-        return phase("done");
+        return phase("done").map(|()| 0);
     };
 
     // Stage 6: Native codegen + standalone Mach-O/ELF linking (`blaze-emit`, `blaze-tier`, `blaze-export`).
@@ -400,7 +427,7 @@ fn run_build<'a>(args: &BuildArgs<'_>, arena: &'a HeapArena, heap: &'a Heap) -> 
         target.triple(),
     ))
     .map_err(|err| BootstrapError::Io(fmt_msg(format_args!("stdout: {err}"), alloc)))?;
-    phase("done")
+    phase("done").map(|()| 0)
 }
 
 fn resolve_manifest_root<'a>(
@@ -836,4 +863,92 @@ fn write_out(text: &str) -> io::Result<()> {
 fn write_err(text: &str) -> io::Result<()> {
     let mut err = io::stderr().lock();
     err.write_all(text.as_bytes())
+}
+
+#[cfg(all(test, not(mblaze)))]
+mod run_tests {
+    use super::*;
+
+    #[test]
+    fn run_rejects_cross_target_before_opening_the_manifest() {
+        let heap = Heap::process();
+        let arena = HeapArena::new();
+        let host = TargetSpec::host_default();
+        let other = match host {
+            TargetSpec::MacosArm64 => TargetSpec::LinuxArm64,
+            TargetSpec::LinuxArm64 | TargetSpec::LinuxX86_64 => TargetSpec::MacosArm64,
+        };
+        let CliAction::Run(command) = parse_args(&[
+            "run", "--manifest-path", "nonexistent/Cargo.toml", "--target", other.triple(),
+        ], heap.alloc()).unwrap() else { panic!("expected run") };
+        let result = drive(&command.build, Some(&[]), &arena, heap);
+        assert!(matches!(result, Err(BootstrapError::Target(msg)) if msg.contains(host.triple())));
+    }
+
+    struct Workspace(PathBuf);
+
+    impl Drop for Workspace {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).expect("remove the private JIT test workspace");
+        }
+    }
+
+    #[test]
+    fn lazy_run_reuses_disk_records_and_skips_the_cold_branch() {
+        let root = std::env::temp_dir().join(format!("bootstrap-jit-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let workspace = Workspace(root);
+        let root = &workspace.0;
+        let manifest = root.join("Cargo.toml");
+        let cache = root.join("cache");
+        fs::create_dir(root.join("src")).unwrap();
+        fs::write(&manifest, r#"[package]
+name = "seed"
+version = "0.1.0"
+edition = "2021"
+"#).unwrap();
+        fs::write(root.join("Cargo.lock"), r#"version = 3
+
+[[package]]
+name = "seed"
+version = "0.1.0"
+"#).unwrap();
+        fs::write(root.join("src/main.rs"), r#"
+#![no_std]
+#![no_main]
+extern "C" { fn strlen(text: *const u8) -> usize; }
+static OFFSET: i32 = 18;
+fn leaf_fn(x: i32) -> i32 { x + OFFSET }
+fn used_fn(x: i32, scale: f64) -> i32 {
+    if scale == 4.5 { leaf_fn(x) } else { 0 }
+}
+fn never_called_fn() -> i32 { -1 }
+#[no_mangle]
+pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
+    if argc != 2 { return never_called_fn(); }
+    // SAFETY: the runner supplies a NUL-terminated argv[0] for the duration of main.
+    let len = unsafe { strlen(*argv) };
+    used_fn(argc, 4.5) + used_fn(len as i32, 4.5)
+}
+"#).unwrap();
+        let heap = Heap::process();
+        let CliAction::Run(command) = parse_args(&[
+            "run", "--manifest-path", manifest.to_str().unwrap(), "-p", "seed",
+            "--bin", "seed", "--cache-dir", cache.to_str().unwrap(), "--", "--guest",
+        ], heap.alloc()).unwrap() else { panic!("expected run") };
+
+        for hits in [0, 3] {
+            let arena = HeapArena::new();
+            let code = drive(&command.build, Some(command.args.as_slice()), &arena, heap).unwrap();
+            assert_eq!(code, 42);
+            let stats = jit::last_stats();
+            // main, used_fn, leaf_fn and the cold branch each have a stub.
+            // The second calls to used_fn and leaf_fn bypass the resolver.
+            assert!(stats.stub_allocs >= 4);
+            assert_eq!(stats.compiled_fns, 3);
+            assert_eq!(stats.resolutions, 3);
+            assert_eq!(stats.cache_hits, hits);
+            assert_eq!(stats.cache_misses, 3 - hits);
+        }
+    }
 }

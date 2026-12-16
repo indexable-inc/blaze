@@ -1,8 +1,8 @@
 //! Minimal Stage-1 offline bootstrap compiler core (`#![no_std]`, zero third-party deps, zero
-//! CAS/network/JIT/daemon/sockets/bstd).
+//! CAS/network/daemon/sockets/bstd). Executable memory lives in the host binary only.
 //!
 //! Pipeline:
-//! 1. [`cli`]: explicit offline CLI arguments (`build`, `--manifest-path`, `-p`, `--bin`,
+//! 1. [`cli`]: explicit offline CLI arguments (`build`, `run`, `--manifest-path`, `-p`, `--bin`,
 //!    `--target`, `--out`, `--out-dir`, `--sysroot`, `--print-closure`).
 //! 2. [`target`]: target triple -> `TargetDesc` + `blaze_tier::Machine` + `blaze_export::Platform`.
 //! 3. [`graph`]: sans-IO `blaze-manifest` + `blaze-unit-graph` + deterministic Kahn topological
@@ -15,6 +15,8 @@
 //!    and monomorphization reachability lowering (`blaze-zir` -> `blaze-typeck` -> `blaze-build`).
 //! 6. [`codegen`]: `blaze-emit` -> `blaze-tier` `bzcode10` sealing -> `blaze-export` standalone
 //!    Mach-O/ELF linking (functions + static data) + `blaze-export::check` structural verification.
+//!    For `run`, [`front::with_lazy_front`] keeps the instance directory live while
+//!    [`codegen::emit_one_record`] seals each demanded body independently.
 
 #![no_std]
 #![feature(allocator_api, register_tool, custom_inner_attributes)]

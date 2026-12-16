@@ -28,7 +28,7 @@ use blaze_typeck::ItemKey;
 
 use crate::cache::{COMPILER_CODEGEN_VERSION, FnCodeCache, compute_fn_cache_key};
 use crate::error::{BootstrapError, fmt_msg};
-use crate::front::{Binding, CompiledFn, EmitData, EntryKind, HAS_TRAPS};
+use crate::front::{Binding, CompiledFn, EmitData, EntryKind, HAS_TRAPS, LazyBody};
 use crate::guarded::Buffer;
 use crate::target::TargetSpec;
 
@@ -40,14 +40,14 @@ pub struct LinkedBinary<'a> {
     pub function_count: usize,
 }
 
-/// Built once per interned file before emission, then read by all lanes.
-struct IndexedSource<'a> {
+/// Built once per interned file, shared by all bodies that use it.
+pub(crate) struct IndexedSource<'a> {
     text: &'a str,
     starts: Buffer<'a, usize>,
 }
 
 impl<'a> IndexedSource<'a> {
-    fn new(text: &'a str, alloc: Alloc<'a>) -> Self {
+    pub(crate) fn new(text: &'a str, alloc: Alloc<'a>) -> Self {
         let mut starts = Buffer::new_in(alloc);
         starts.push(0);
         for (i, byte) in text.bytes().enumerate() {
@@ -58,7 +58,7 @@ impl<'a> IndexedSource<'a> {
         Self { text, starts }
     }
 
-    fn position(&self, at: usize) -> Option<(u32, u32)> {
+    pub(crate) fn position(&self, at: usize) -> Option<(u32, u32)> {
         let line = self.starts.partition_point(|&start| start <= at);
         let prefix = self.text.get(self.starts[line - 1]..at)?;
         Some((u32::try_from(line).ok()?, u32::try_from(prefix.chars().count() + 1).ok()?))
@@ -355,7 +355,7 @@ fn distinct_private_definitions_share_exact_lir_without_source_text() {
     assert_eq!(stats.dedup_ratio(), 1.0 / 9.0);
     let deps = view.fn_emit_view(WorldFnId(3)).unwrap().air_deps;
     let names = BootstrapNames {
-        refs: References::Body(&program.functions[3], deps), imports: &[], runtime: &runtime,
+        refs: (&program.functions[3], deps), imports: &[], runtime: &runtime,
     };
     assert_eq!(names.name(Outside::Func(0)), Some(Named::Symbol(program.functions[0].symbol)));
     assert_eq!(names.name(Outside::Func(1)), Some(Named::Symbol(program.functions[1].symbol)));
@@ -486,14 +486,8 @@ impl Bodies for InlineBodies<'_, '_, '_, '_> {
     }
 }
 
-#[derive(Clone, Copy)]
-enum References<'p, 'a> {
-    Body(&'p CompiledFn<'a>, TableView<'p, WorldFnId>),
-    Tls(&'p [&'p str]),
-}
-
 struct BootstrapNames<'p, 'a> {
-    refs: References<'p, 'a>,
+    refs: (&'p CompiledFn<'a>, TableView<'p, WorldFnId>),
     imports: &'p [ImportedRef],
     runtime: &'p BootstrapDeclares<'p, 'a>,
 }
@@ -512,7 +506,7 @@ impl Names for BootstrapNames<'_, '_> {
             Outside::TlsDesc => return Some(Named::Symbol(self.runtime.descriptor)),
             Outside::TlsGetter => return Some(Named::Symbol(self.runtime.getter)),
         };
-        let (refs, place) = match self.imports.binary_search_by_key(
+        let ((body, deps), place) = match self.imports.binary_search_by_key(
             &(kind as u32, place), |r| (r.rec.kind, r.rec.place),
         ) {
             Ok(i) => {
@@ -528,27 +522,26 @@ impl Names for BootstrapNames<'_, '_> {
                     return None;
                 }
                 let deps = self.runtime.view.fn_emit_view(id)?.air_deps;
-                (References::Body(body, deps), source.place)
+                ((body, deps), source.place)
             }
             Err(_) => (self.refs, place),
         };
-        match (refs, kind) {
-            (References::Tls(imports), RefKind::Func) => Some(Named::C(*imports.get(place as usize)?)),
-            (References::Tls(_), _) | (_, RefKind::Data) => None,
-            (References::Body(body, deps), RefKind::Func) => {
+        match kind {
+            RefKind::Data => None,
+            RefKind::Func => {
                 match resolve_place(body.foreign, deps, place)? {
                     Binding::Foreign(name) => Some(Named::C(name)),
                     Binding::Local(id) => Some(Named::Symbol(program.functions[self.runtime.canonical(id.0 as usize)].symbol)),
                 }
             }
-            (References::Body(body, _), RefKind::Static) => {
+            RefKind::Static => {
                 program.static_symbols.get(body.statics.get(place as usize)?).copied()
             }
-            (References::Body(body, _), RefKind::Vtable) => {
+            RefKind::Vtable => {
                 let table = body.vtables.get(place as usize)?;
                 Some(Named::Symbol(*program.vtable_symbols.get(table)?))
             }
-            (References::Body(body, _), RefKind::Tls) => {
+            RefKind::Tls => {
                 let key = body.thread_locals.get(place as usize)?;
                 let Some(&Named::Symbol(symbol)) = program.static_symbols.get(key) else { return None };
                 Some(Named::Symbol(symbol))
@@ -561,16 +554,44 @@ impl Names for BootstrapNames<'_, '_> {
     }
 }
 
+pub fn tls_getter() -> Symbol {
+    Symbol(ContentId::of("blaze-bootstrap TLS runtime 1", b"getter").0)
+}
+
+pub fn tls_descriptor() -> Symbol {
+    Symbol(ContentId::of("blaze-bootstrap TLS runtime 1", b"descriptor").0)
+}
+
+pub fn tls_ender() -> Symbol {
+    Symbol(ContentId::of("blaze-bootstrap TLS runtime 1", b"ender").0)
+}
+
+fn tls_declaration(t: Target, getter: Symbol, descriptor: Symbol) -> Option<Declare<'static>> {
+    if t.space == Space::Func && t.symbol == getter {
+        return Some(Declare { kind: DeclaredKind::TlsGetter, item: 0, name: &[] });
+    }
+    if t.space == Space::Static && t.symbol == descriptor {
+        return Some(Declare { kind: DeclaredKind::TlsDescriptor, item: 0, name: &[] });
+    }
+    None
+}
+
+// Bootstrap links by the canonical symbol, distinguishing instances of one item.
+fn declaration(space: Space, symbol: &Symbol, item: u128) -> Option<Declare<'_>> {
+    match space {
+        Space::Func => Some(Declare { kind: DeclaredKind::Instance, item, name: &symbol.0 }),
+        Space::Static => Some(Declare { kind: DeclaredKind::Static, item, name: &[] }),
+        Space::Vtable => Some(Declare { kind: DeclaredKind::Vtable, item, name: &symbol.0 }),
+        Space::Tls => Some(Declare { kind: DeclaredKind::ThreadLocal, item, name: &[] }),
+        Space::Outside | Space::WeakOutside => None,
+    }
+}
+
 impl Declares for BootstrapDeclares<'_, '_> {
     fn declared(&self, t: Target) -> Option<Declare<'_>> {
-        if t.space == Space::Func && t.symbol == self.getter {
-            return Some(Declare { kind: DeclaredKind::TlsGetter, item: 0, name: &[] });
+        if let Some(row) = tls_declaration(t, self.getter, self.descriptor) {
+            return Some(row);
         }
-        if t.space == Space::Static && t.symbol == self.descriptor {
-            return Some(Declare { kind: DeclaredKind::TlsDescriptor, item: 0, name: &[] });
-        }
-        // These records go directly to the standalone exporter. Use the
-        // canonical linked symbol to distinguish instances of one item.
         let (symbol, &definition) = self.items.get_key_value(&t.symbol)?;
         let (space, item) = match definition {
             Definition::Function(id) => {
@@ -582,13 +603,7 @@ impl Declares for BootstrapDeclares<'_, '_> {
         if t.space != space {
             return None;
         }
-        match t.space {
-            Space::Func => Some(Declare { kind: DeclaredKind::Instance, item, name: &symbol.0 }),
-            Space::Static => Some(Declare { kind: DeclaredKind::Static, item, name: &[] }),
-            Space::Vtable => Some(Declare { kind: DeclaredKind::Vtable, item, name: &symbol.0 }),
-            Space::Tls => Some(Declare { kind: DeclaredKind::ThreadLocal, item, name: &[] }),
-            Space::Outside | Space::WeakOutside => None,
-        }
+        declaration(space, symbol, item)
     }
 }
 
@@ -603,7 +618,8 @@ fn can_inline(attrs: u32) -> bool {
 
 fn emit_record<'s, 'a>(
     func: Verified<'_>,
-    names: &BootstrapNames<'_, '_>,
+    names: &impl Names,
+    declares: &dyn Declares,
     tier: Tier,
     traps: &[TrapSource],
     display_name: &str,
@@ -626,7 +642,7 @@ fn emit_record<'s, 'a>(
     .map_err(|err| BootstrapError::Emit(fmt_msg(
         format_args!("native emit failed for `{display_name}`: {err}"), alloc,
     )))?;
-    declare(&mut emitted, names.runtime).map_err(|err| BootstrapError::Record(fmt_msg(
+    declare(&mut emitted, declares).map_err(|err| BootstrapError::Record(fmt_msg(
         format_args!("declare failed for `{display_name}`: {err}"), alloc,
     )))?;
     target.seal(emitted).map_err(|err| BootstrapError::Record(fmt_msg(
@@ -635,19 +651,58 @@ fn emit_record<'s, 'a>(
 }
 
 /// The reference places of each generated TLS routine are its C imports in
-/// blaze-build order. The exporter supplies the descriptor and the startup code.
+/// blaze-build order. The host supplies the descriptor and startup code.
+struct TlsNames<'a>(&'a [&'a str]);
+
+impl Names for TlsNames<'_> {
+    fn name(&self, of: Outside) -> Option<Named<'_>> {
+        match of {
+            Outside::Func(place) => Some(Named::C(*self.0.get(place as usize)?)),
+            Outside::TlsDesc => Some(Named::Symbol(tls_descriptor())),
+            Outside::TlsGetter => Some(Named::Symbol(tls_getter())),
+            Outside::Static(_) | Outside::Vtable(_) | Outside::Tls(_) => None,
+        }
+    }
+
+    fn routines(&self) -> RoutinePlaces {
+        RoutinePlaces::NONE
+    }
+}
+
+impl Declares for TlsNames<'_> {
+    fn declared(&self, t: Target) -> Option<Declare<'_>> {
+        tls_declaration(t, tls_getter(), tls_descriptor())
+    }
+}
+
 fn tls_record<'a>(
     func: Verified<'_>,
     imports: &[&str],
     display_name: &str,
-    runtime: &BootstrapDeclares<'_, '_>,
     target: TargetSpec,
     alloc: Alloc<'a>,
 ) -> Result<Buffer<'a, u8>, BootstrapError<'a>> {
-    let names = BootstrapNames { refs: References::Tls(imports), imports: &[], runtime };
-    let sealed = emit_record(func, &names, Tier::Optimized, &[], display_name, target, alloc, alloc)?;
+    let names = TlsNames(imports);
+    let sealed = emit_record(func, &names, &names, Tier::Optimized, &[], display_name, target, alloc, alloc)?;
     let bytes = encoded(&sealed, alloc);
     Ok(Buffer::from_cap(bytes.into_vec(), alloc))
+}
+
+/// Emit the getter and destructor (in that order) when TLS is first required.
+pub fn tls_records<'a>(
+    target: TargetSpec,
+    alloc: Alloc<'a>,
+) -> Result<(Buffer<'a, u8>, Buffer<'a, u8>), BootstrapError<'a>> {
+    let getter = index::getter(alloc).map_err(|err| BootstrapError::Emit(fmt_msg(
+        format_args!("building thread-local getter: {err:?}"), alloc,
+    )))?;
+    let ender = index::ender(alloc).map_err(|err| BootstrapError::Emit(fmt_msg(
+        format_args!("building thread-local destructor: {err:?}"), alloc,
+    )))?;
+    Ok((
+        tls_record(getter.verified(), &index::GETTER_IMPORTS, "tls_getter", target, alloc)?,
+        tls_record(ender.verified(), &index::ENDER_IMPORTS, "tls_ender", target, alloc)?,
+    ))
 }
 
 const EMIT_PROGRESS_INTERVAL: usize = 16_384;
@@ -998,7 +1053,7 @@ fn check_midopt_wrapper(open: bool, sourced: bool, repeated: Option<blaze_lir::f
     let mut direct = imports[0];
     direct.source_ref = ImportedRef::DIRECT_BODY_REF;
     let names = BootstrapNames {
-        refs: References::Body(caller, row.air_deps), imports: emission_imports(&mut imports), runtime: &runtime,
+        refs: (caller, row.air_deps), imports: emission_imports(&mut imports), runtime: &runtime,
     };
     assert_eq!(names.name(Outside::Func(0)), Some(Named::Symbol(program.functions[1].symbol)));
     assert_eq!(names.name(Outside::Func(1)), Some(Named::C("external")));
@@ -1023,7 +1078,7 @@ fn emit_one<'a>(
         format_args!("missing compiled function {i} for `{display_name}`"), alloc,
     )))?;
     let mut names = BootstrapNames {
-        refs: References::Body(compiled, row.air_deps),
+        refs: (compiled, row.air_deps),
         imports: &[],
         runtime,
     };
@@ -1050,23 +1105,42 @@ fn emit_one<'a>(
     } else {
         (original, compiled.traps)
     };
-    // Key the exact body and symbol directory that the emitter will consume,
-    // including any imports and source positions introduced by inlining.
     let position = |item, site| source_position(view, &runtime.files, item, site);
+    let bytes = encode_function(
+        verified, &names, runtime, tier, traps, display_name, target, cache, position, scratch, alloc,
+    )?;
+    Ok((bytes, tier))
+}
+
+/// Key the exact body and symbol directory consumed by the emitter, including
+/// any imports and source positions introduced by the AOT inliner.
+fn encode_function<'a>(
+    verified: Verified<'_>,
+    names: &impl Names,
+    declares: &dyn Declares,
+    tier: Tier,
+    traps: &[TrapSource],
+    display_name: &str,
+    target: TargetSpec,
+    cache: Option<&dyn FnCodeCache>,
+    mut position: impl FnMut(u128, u32) -> Result<(u32, u32), SiteGap>,
+    scratch: Alloc<'_>,
+    alloc: Alloc<'a>,
+) -> Result<Buffer<'a, u8>, BootstrapError<'a>> {
     let pending = if let Some(cache) = cache {
         let key = compute_fn_cache_key(
-            COMPILER_CODEGEN_VERSION, target, tier, verified, &names, runtime, traps, position, scratch,
+            COMPILER_CODEGEN_VERSION, target, tier, verified, names, declares, traps, &mut position, scratch,
         ).map_err(|err| BootstrapError::Record(fmt_msg(
             format_args!("caller positions in `{display_name}`: {err:?}"), alloc,
         )))?;
         if let Some(hit) = cache.get(&key, alloc) {
-            return Ok((hit, tier));
+            return Ok(hit);
         }
         Some((cache, key))
     } else {
         None
     };
-    let sealed = emit_record(verified, &names, tier, traps, display_name, target, scratch, alloc)?;
+    let sealed = emit_record(verified, names, declares, tier, traps, display_name, target, scratch, alloc)?;
     // Resolve positions in the sealed storage before encoding. Sealing has
     // already proved that no slot overlaps a relocation.
     let sealed = blaze_export::materialize_sealed_record(sealed, position)
@@ -1079,7 +1153,73 @@ fn emit_one<'a>(
     if let Some((cache, key)) = pending {
         cache.put(&key, out.as_slice());
     }
-    Ok((out, tier))
+    Ok(out)
+}
+
+/// Only the current function's edges are needed. Place indices address these
+/// local directories directly, even when the callee has no body yet.
+struct LazyDirectory<'s, 'a> {
+    body: &'s LazyBody<'a>,
+    items: Map<Symbol, ItemKey, FixedState, Alloc<'s>>,
+    getter: Symbol,
+    descriptor: Symbol,
+}
+
+impl Names for LazyDirectory<'_, '_> {
+    fn name(&self, of: Outside) -> Option<Named<'_>> {
+        match of {
+            Outside::Func(p) => self.body.functions.get(p as usize).copied(),
+            Outside::Static(p) => self.body.static_names.get(p as usize).copied(),
+            Outside::Tls(p) => self.body.tls_names.get(p as usize).copied(),
+            Outside::Vtable(p) => self.body.vtable_names.get(p as usize).copied().map(Named::Symbol),
+            Outside::TlsDesc => Some(Named::Symbol(self.descriptor)),
+            Outside::TlsGetter => Some(Named::Symbol(self.getter)),
+        }
+    }
+
+    fn routines(&self) -> RoutinePlaces {
+        RoutinePlaces::NONE
+    }
+}
+
+impl Declares for LazyDirectory<'_, '_> {
+    fn declared(&self, t: Target) -> Option<Declare<'_>> {
+        if let Some(row) = tls_declaration(t, self.getter, self.descriptor) {
+            return Some(row);
+        }
+        let (symbol, item) = self.items.get_key_value(&t.symbol)?;
+        declaration(t.space, symbol, item.0)
+    }
+}
+
+/// Emit one demanded instance without inlining, planning shapes or walking
+/// callees. The returned bytes use the same sealed record and cache as AOT.
+pub fn emit_one_record<'a>(
+    body: &LazyBody<'_>,
+    target: TargetSpec,
+    cache: Option<&dyn FnCodeCache>,
+    alloc: Alloc<'a>,
+) -> Result<Buffer<'a, u8>, BootstrapError<'a>> {
+    let arena = HeapArena::new();
+    let scratch = arena.alloc();
+    let mut items = Map::new(MapOpts {
+        hasher: FixedState, alloc: scratch, capacity: Some(body.items.len()),
+    });
+    for &(symbol, item) in body.items.iter() {
+        if items.insert(symbol, item).is_some_and(|old| old != item) {
+            return Err(BootstrapError::Emit(fmt_msg(
+                format_args!("conflicting declarations for {symbol:?} in `{}`", body.function.display_name), alloc,
+            )));
+        }
+    }
+    let dir = LazyDirectory { body, items, getter: tls_getter(), descriptor: tls_descriptor() };
+    let f = &body.function;
+    let verified = f.func.verified();
+    let tier = emission_tier(verified.view().head.attrs);
+    let position = |item, site| body.source_position(item, site);
+    encode_function(
+        verified, &dir, &dir, tier, f.traps, f.display_name, target, cache, position, scratch, alloc,
+    )
 }
 
 #[cfg(test)]
@@ -1183,14 +1323,64 @@ mod cache_tests {
         bytes
     }
 
+    fn memory_cache() -> MemoryCache {
+        MemoryCache(SpinMutex::new(SpinMutexOpts {
+            name: "bootstrap.test.cache", yielder: Spin, rounds: 0,
+            value: Entry { frame: [0; 4096], len: 0, stats: FnCacheStats::default(), hit_address: 0 },
+        }))
+    }
+
+    #[test]
+    fn lazy_record_needs_only_a_callee_symbol_and_invalidates_on_rebinding() {
+        let arena = HeapArena::new();
+        let alloc = arena.alloc();
+        let cache = memory_cache();
+        let mut b = Builder::<_, Full>::new_in(64, alloc);
+        let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let callee = b.reference(RefKind::Func, 0);
+        let value = b.call(Flags::NONE, callee, sig, &[]);
+        b.ret(&[value]);
+        let first = Symbol([2; 32]);
+        let second = Symbol([3; 32]);
+        let mut body = LazyBody {
+            function: CompiledFn {
+                symbol: Symbol([1; 32]), display_name: "caller", export_c_name: None,
+                func: b.finish_verified().unwrap(), traps: &[], statics: &[],
+                thread_locals: &[], vtables: &[], foreign: &[],
+            },
+            functions: Buffer::from_slice_in(&[Named::Symbol(first)], alloc),
+            items: Buffer::from_slice_in(&[(first, ItemKey(7))], alloc),
+            statics: Buffer::new_in(alloc),
+            static_names: Buffer::new_in(alloc),
+            tls_names: Buffer::new_in(alloc),
+            vtable_names: Buffer::new_in(alloc),
+            positions: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
+        };
+        let emit = |body: &LazyBody<'_>| {
+            emit_one_record(body, TargetSpec::host_default(), Some(&cache), alloc).unwrap()
+        };
+        let cold = emit(&body);
+        let warm = emit(&body);
+        assert_eq!(cold.as_slice(), warm.as_slice());
+        assert_eq!(read(warm.as_slice()).unwrap().declared_of(first).unwrap().item, 7);
+        assert_eq!(cache.stats(), FnCacheStats { hits: 1, misses: 1, stores: 1, corrupt: 0 });
+        body.functions[0] = Named::Symbol(second);
+        body.items[0] = (second, ItemKey(7));
+        let rebound = emit(&body);
+        let record = read(rebound.as_slice()).unwrap();
+        assert_eq!(record.declared_of(second).unwrap().item, 7);
+        assert!(record.declared_of(first).is_none());
+        assert_eq!(cache.stats(), FnCacheStats { hits: 1, misses: 2, stores: 2, corrupt: 0 });
+    }
+
     #[test]
     fn warm_emit_returns_the_cached_record_and_literal_edits_miss() {
         let arena = HeapArena::new();
         let alloc = arena.alloc();
-        let cache = MemoryCache(SpinMutex::new(SpinMutexOpts {
-            name: "bootstrap.test.cache", yielder: Spin, rounds: 0,
-            value: Entry { frame: [0; 4096], len: 0, stats: FnCacheStats::default(), hit_address: 0 },
-        }));
+        let cache = memory_cache();
         let cold = emit(2, Some(&cache), alloc);
         assert_eq!(cache.stats(), FnCacheStats { hits: 0, misses: 1, stores: 1, corrupt: 0 });
         let warm = emit(2, Some(&cache), alloc);
@@ -1277,8 +1467,8 @@ pub fn emit_and_link<'a, R: ExportRunner>(
         view,
         program,
         files,
-        descriptor: Symbol(ContentId::of("blaze-bootstrap TLS runtime 1", b"descriptor").0),
-        getter: Symbol(ContentId::of("blaze-bootstrap TLS runtime 1", b"getter").0),
+        descriptor: tls_descriptor(),
+        getter: tls_getter(),
         items: Map::new(MapOpts {
             hasher: FixedState,
             alloc: declarations.alloc(),
@@ -1387,20 +1577,11 @@ pub fn emit_and_link<'a, R: ExportRunner>(
     }
 
     let tls = if has_tls {
-        let ender_symbol = Symbol(ContentId::of("blaze-bootstrap TLS runtime 1", b"ender").0);
-        let getter = index::getter(alloc).map_err(|err| BootstrapError::Emit(fmt_msg(
-            format_args!("building thread-local getter: {err:?}"), alloc,
-        )))?;
-        let ender = index::ender(alloc).map_err(|err| BootstrapError::Emit(fmt_msg(
-            format_args!("building thread-local destructor: {err:?}"), alloc,
-        )))?;
-        encoded_records.push((tls_record(
-            getter.verified(), &index::GETTER_IMPORTS, "tls_getter", &runtime, target, alloc,
-        )?, Tier::Optimized));
+        let ender_symbol = tls_ender();
+        let (getter, ender) = tls_records(target, alloc)?;
+        encoded_records.push((getter, Tier::Optimized));
         symbol_names.push((runtime.getter, "tls_getter"));
-        encoded_records.push((tls_record(
-            ender.verified(), &index::ENDER_IMPORTS, "tls_ender", &runtime, target, alloc,
-        )?, Tier::Optimized));
+        encoded_records.push((ender, Tier::Optimized));
         symbol_names.push((ender_symbol, "tls_ender"));
         Some(TlsRuntime { descriptor: runtime.descriptor, ender: ender_symbol })
     } else {
