@@ -32,10 +32,9 @@ use blaze_ladder::front2::buckets::Buckets;
 use blaze_ladder::front2::check::{BuildOrder, Records, check_body_counted, eval_len};
 use blaze_typeck::{Clock, QUESTION_KINDS, Tally};
 use blaze_ladder::front2::consts::Consts;
-use blaze_ladder::front2::heads::{HeadError, Store, Want};
+use blaze_ladder::front2::heads::{Store, Want};
 use blaze_ladder::front2::keys::{MemberKind, checker_of};
 use blaze_ladder::front2::spell::Spelling;
-use blaze_ladder::front2::types::Why;
 use blaze_ladder::refusal::SourceFile;
 use blaze_scope::body_macros::Prepares;
 use blaze_own::Alloc;
@@ -296,7 +295,8 @@ fn make<'n>(r: &mut Records<'_, 'n>, w: Want) -> bool {
     loop {
         match r.store.ensure(r.names, r.keys, w) {
             Ok(()) => return true,
-            Err(HeadError::Item(_, Why::NeedConst(c, _))) if lens < MOST_LENS => {
+            Err(error) if lens < MOST_LENS && error.need_const().is_some() => {
+                let c = error.need_const().expect("matched a missing constant");
                 lens += 1;
                 if eval_len(r, c).is_err() {
                     return false;
@@ -346,7 +346,7 @@ fn one<'n>(names: &'n Names<'n>, front: &mut Front2<'n>, st: &mut St<'n>, prepar
                 },
             };
             let c = match &lowered {
-                Err(BodyError::Convert { why: Some(Why::NeedConst(c, _)), .. }) | Err(BodyError::Head { error: HeadError::Item(_, Why::NeedConst(c, _)), .. }) if lens < MOST_LENS => *c,
+                Err(error) if lens < MOST_LENS && error.need_const().is_some() => error.need_const().expect("matched a missing constant"),
                 _ => break lowered,
             };
             lens += 1;

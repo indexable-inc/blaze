@@ -39,7 +39,7 @@ use crate::front2::keys::{Keys, MemberKind, Origin, checker_of, member_key_of};
 use crate::front2::project_records::BodySource;
 use crate::front2::reads::{Fact, FactKind};
 use crate::front2::source::NamesSource;
-use crate::front2::tables::head::{FreezeError, FrozenHead};
+use crate::front2::tables::head::{FreezeError, FreezeFailure, FrozenHead};
 
 /// The domain of a want's digest: the count of its heads, then each head record's digest.
 const WANT_DOMAIN: &str = "blaze-ladder front2 signature digest 1";
@@ -122,10 +122,10 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
         let want = by_origin::key_want(names, keys, key, kind).map_err(|error| HeadDigestError::Fill { fact, error })?;
         // A trait's member signatures share one head, but a provided method's
         // hidden type and coroutines belong to that particular method's body.
-        if matches!(fact.kind, FactKind::Opaque | FactKind::Coroutine)
-            && let Want::Members(container) = want
-        {
-            return Ok(Some(Want::MemberFn(container, key)));
+        if matches!(fact.kind, FactKind::Opaque | FactKind::Coroutine) {
+            if let Want::Members(container) = want {
+                return Ok(Some(Want::MemberFn(container, key)));
+            }
         }
         Ok(Some(want))
     }
@@ -301,7 +301,7 @@ pub fn digest_of_heads(count: usize, digests: impl IntoIterator<Item = ContentId
 pub fn opaque_origin<'n, N: NamesSource<'n>>(names: N, keys: &Keys, store: &Store<'n>, key: ItemKey) -> Result<OpaqueOrigin, HeadRecordError> {
     let &(owner, index) = store.opaques.get(&key).ok_or(HeadRecordError::MissingOpaqueOrigin { key })?;
     let want = crate::front2::fill::want_of_key(names, keys, owner)
-        .map_err(|error| HeadRecordError::OpaqueOwner { key, owner, error })?;
+        .map_err(|error| HeadRecordError::OpaqueOwner { key, cause: Box::new((owner, error)) })?;
     Ok(OpaqueOrigin { want, owner, index })
 }
 
@@ -311,8 +311,8 @@ pub fn opaque_origin<'n, N: NamesSource<'n>>(names: N, keys: &Keys, store: &Stor
 fn register_owner<'n, N: NamesSource<'n>>(names: N, keys: &Keys, key: ItemKey, origin: OpaqueOrigin) -> Result<(), FreezeError> {
     let want = origin.want;
     let lib = want.key();
-    let invalid = || FreezeError::Record { want, at: HeadAt::Opaque(key), error: HeadRecordError::InvalidOpaqueOrigin { key, origin } };
-    let clash = |error| FreezeError::Head { want, error: HeadError::Key(error) };
+    let invalid = || FreezeError::failed(FreezeFailure::Record { want, at: HeadAt::Opaque(key), error: HeadRecordError::InvalidOpaqueOrigin { key, origin: Box::new(origin) } });
+    let clash = |error| FreezeError::failed(FreezeFailure::Head { want, error: HeadError::key(error) });
     let member = match (want, names.kind_of_item(lib)) {
         (Want::Head(_), Some(ItemKind::TypeAlias)) | (Want::Fn(_), Some(ItemKind::Function | ItemKind::Const | ItemKind::Static)) => None,
         (Want::Members(_), Some(ItemKind::Trait)) | (Want::MemberFn(..), Some(ItemKind::Impl)) => {
@@ -391,7 +391,7 @@ pub fn import_with_opaque_origins_boxed_verified<'n, 'a, N: NamesSource<'n>>(
     let mut heads = with alloc = out { Covariant::new(Vec::with_capacity(entries.size_hint().0), out) };
     let mut origins = Covariant::new(Vec::new(), out);
     for entry in entries {
-        let rec = |error| FreezeError::Record { want, at: entry.at, error };
+        let rec = |error| FreezeError::failed(FreezeFailure::Record { want, at: entry.at, error });
         let text = match entry.at { HeadAt::Fn(_) => text_of(entry.at), _ => None };
         let head = head_record::decode_with_origins_boxed_inline_verified(
             entry.record,
@@ -412,7 +412,7 @@ pub fn import_with_opaque_origins_boxed_verified<'n, 'a, N: NamesSource<'n>>(
                 let origin = OpaqueOrigin { want, owner: *fn_, index: *index };
                 origin.check(*key).map_err(rec)?;
                 if preds.is_none() {
-                    return Err(rec(HeadRecordError::MissingOpaqueRow { key: *key, origin }));
+                    return Err(rec(HeadRecordError::MissingOpaqueRow { key: *key, origin: Box::new(origin) }));
                 }
                 with alloc = out {
                     origins.push((*key, origin, true));
@@ -455,16 +455,16 @@ fn verify_opaque_origins<'n, N: NamesSource<'n>>(
         }).min_by_key(|r| r.0);
         if let Some((key, owner, index)) = missing {
             let origin = OpaqueOrigin { want, owner, index };
-            return Err(FreezeError::Record { want, at: HeadAt::Opaque(key), error: HeadRecordError::MissingOpaqueRow { key, origin } });
+            return Err(FreezeError::failed(FreezeFailure::Record { want, at: HeadAt::Opaque(key), error: HeadRecordError::MissingOpaqueRow { key, origin: Box::new(origin) } }));
         }
     }
     for group in origins.chunk_by(|a, b| a.0 == b.0) {
         let (key, origin, _) = group[0];
-        let rec = |error| FreezeError::Record { want, at: HeadAt::Opaque(key), error };
+        let rec = |error| FreezeError::failed(FreezeFailure::Record { want, at: HeadAt::Opaque(key), error });
         let mut rows = 0;
         for &(_, other, is_row) in group {
             if origin != other {
-                return Err(rec(HeadRecordError::ConflictingOpaqueOrigin { key, first: origin, second: other }));
+                return Err(rec(HeadRecordError::ConflictingOpaqueOrigin { key, origins: Box::new((origin, other)) }));
             }
             rows += usize::from(is_row);
         }
@@ -472,12 +472,12 @@ fn verify_opaque_origins<'n, N: NamesSource<'n>>(
             return Err(rec(HeadRecordError::Shape { what: "two opaque definition rows have the same key" }));
         }
         if (origin.want == want && rows == 0) || (store.made(origin.want) && !store.preds.contains_key(&key)) {
-            return Err(rec(HeadRecordError::MissingOpaqueRow { key, origin }));
+            return Err(rec(HeadRecordError::MissingOpaqueRow { key, origin: Box::new(origin) }));
         }
         if store.opaques.contains_key(&key) {
             let first = opaque_origin(names, keys, store, key).map_err(rec)?;
             if first != origin {
-                return Err(rec(HeadRecordError::ConflictingOpaqueOrigin { key, first, second: origin }));
+                return Err(rec(HeadRecordError::ConflictingOpaqueOrigin { key, origins: Box::new((first, origin)) }));
             }
         } else {
             register_owner(names, keys, key, origin)?;

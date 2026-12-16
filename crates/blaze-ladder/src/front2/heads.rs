@@ -149,17 +149,49 @@ pub enum HeadError {
     Cycle(Vec<LibKey, Global>),
     /// `by` needs `need`, which was just made, yet its lookup still fails: a lookup asking for
     /// a want that does not make what it reads.
-    NeedMade { need: Want, by: Want },
+    NeedMade { dependency: Box<Dependency> },
     /// A member's key clashed.
-    Key(KeyClash),
+    Key(Box<KeyClash>),
     /// The item's types: what and where in its text.
-    Item(LibKey, Why),
+    Item(LibKey, Box<Why>),
     /// `by` needs `need`, whose cell the seed ([`Store::ensure_seeded`]) was to file from its
     /// frozen record and could not: the seed's caller holds why (front2/tables/head.rs
     /// `freeze_seeded` returns that error). Never lowered here instead (rule 3).
-    Seed { need: Want, by: Want },
+    Seed { dependency: Box<Dependency> },
     /// Head `at` of cell `want`'s record could not be filed ([`Store::file_heads`]): `what`.
-    Filed { want: Want, at: HeadAt, what: &'static str },
+    Filed { location: Box<(Want, HeadAt)>, what: &'static str },
+}
+
+const _: () = assert!(core::mem::size_of::<HeadError>() <= 56);
+
+#[derive(Debug)]
+pub struct Dependency {
+    pub need: Want,
+    pub by: Want,
+}
+
+impl HeadError {
+    #[cold]
+    pub(crate) fn item(key: LibKey, why: Why) -> Self {
+        Self::Item(key, Box::new(why))
+    }
+
+    #[cold]
+    pub fn key(clash: KeyClash) -> Self {
+        Self::Key(Box::new(clash))
+    }
+
+    #[cold]
+    pub(crate) fn filed(want: Want, at: HeadAt, what: &'static str) -> Self {
+        Self::Filed { location: Box::new((want, at)), what }
+    }
+
+    /// The constant to evaluate before retrying this head, if any.
+    pub fn need_const(&self) -> Option<LibKey> {
+        let Self::Item(_, why) = self else { return None };
+        let Why::NeedConst(key, _) = **why else { return None };
+        Some(key)
+    }
 }
 
 /// What a seed ([`Store::ensure_seeded`]) did with a need.
@@ -194,12 +226,20 @@ impl core::fmt::Display for HeadError {
                 }
                 write!(f, "]")
             }
-            HeadError::NeedMade { need, by } => write!(f, "{by:?} needs {need:?}, which is made, yet asks for it again (its lookup reads what that want does not make)"),
+            HeadError::NeedMade { dependency } => {
+                let Dependency { need, by } = &**dependency;
+                write!(f, "{by:?} needs {need:?}, which is made, yet asks for it again (its lookup reads what that want does not make)")
+            }
             HeadError::Key(c) => write!(f, "{c}"),
-            HeadError::Item(k, Why::NeedConst(value, at)) => write!(f, "item {k:x} needs constant {value:x} at {at:?}"),
-            HeadError::Item(k, why) => write!(f, "item {k:?}: {why:?}"),
-            HeadError::Seed { need, by } => write!(f, "{by:?} needs {need:?}, whose frozen head could not be filed (the seed holds why)"),
-            HeadError::Filed { want, at, what } => write!(f, "the frozen head of {want:?}, head {at:?}: {what}"),
+            HeadError::Item(k, why) => match &**why {
+                Why::NeedConst(value, at) => write!(f, "item {k:x} needs constant {value:x} at {at:?}"),
+                other => write!(f, "item {k:?}: {other:?}"),
+            },
+            HeadError::Seed { dependency } => {
+                let Dependency { need, by } = &**dependency;
+                write!(f, "{by:?} needs {need:?}, whose frozen head could not be filed (the seed holds why)")
+            }
+            HeadError::Filed { location, what } => write!(f, "the frozen head of {:?}, head {:?}: {what}", location.0, location.1),
         }
     }
 }
@@ -2799,7 +2839,7 @@ fn const_regions<'n, H: Heads, S: NamesSource<'n>>(
         Ok((_, _, Some(_))) => Err(RegionGap::Laid(RegionRefusal::not_laid(NotLaidWhy::OutOfStep, whole), SigPart::Output)),
         Ok((params, sig_slots, None)) => {
             let arity = MemberArity { container: counts, heads: HeadsArity { heads: b.heads, opaques: &[], names: b.resolver.names } };
-            match RegionCol::lay(tys.view(), sig_ty, &arity, &sig_slots.0, alloc) {
+            match RegionCol::lay(&tys.view(), sig_ty, &arity, &sig_slots.0, alloc) {
                 Err(e) => Err(RegionGap::Laid(RegionRefusal::Regions(e), SigPart::Output)),
                 Ok(sig_col) => {
                     let mut hr = HeadRegions::new_in(params, alloc);
@@ -3736,7 +3776,7 @@ fn cycle(stack: &[HeadFrame<'_>]) -> Vec<LibKey, Global> {
 }
 
 fn bad(key: LibKey) -> impl Fn(Why) -> HeadError {
-    move |why| HeadError::Item(key, why)
+    move |why| HeadError::item(key, why)
 }
 
 
@@ -4764,12 +4804,12 @@ impl<'n> Store<'n> {
                 own_bounds = &[];
                 own_assoc = &[];
                 clauses = &p.clauses;
-                let low = self.lower_alloc_here(names, lib, it.text, alloc).map_err(|_| HeadError::Item(lib, Why::Unsupported("lowering ADT for `where const`", Range::new(0, 0))))?;
+                let low = self.lower_alloc_here(names, lib, it.text, alloc).map_err(|_| HeadError::item(lib, Why::Unsupported("lowering ADT for `where const`", Range::new(0, 0))))?;
                 let v = low.view();
-                param_names(&v, 0, &mut names_buf, Consts::Keep).map_err(|w| HeadError::Item(lib, w))?;
+                param_names(&v, 0, &mut names_buf, Consts::Keep).map_err(|w| HeadError::item(lib, w))?;
                 own_params = &names_buf;
-                let self_args = params(&mut self.tys, 0, adt.generics, own_consts).map_err(|w| HeadError::Item(lib, w))?;
-                let self_ty = intern(&mut self.tys, PNode::Adt(ck, self_args)).map_err(|w| HeadError::Item(lib, w))?;
+                let self_args = params(&mut self.tys, 0, adt.generics, own_consts).map_err(|w| HeadError::item(lib, w))?;
+                let self_ty = intern(&mut self.tys, PNode::Adt(ck, self_args)).map_err(|w| HeadError::item(lib, w))?;
                 lowered_owner = Some(low);
                 (ck, lib, Some(lib), module, it.text, adt.generics, SelfTy::Ty(self_ty, None))
             }
@@ -4783,9 +4823,9 @@ impl<'n> Store<'n> {
                 own_bounds = &[];
                 own_assoc = &[];
                 clauses = &p.clauses;
-                let low = self.lower_alloc_here(names, lib, it.text, alloc).map_err(|_| HeadError::Item(lib, Why::Unsupported("lowering trait for `where const`", Range::new(0, 0))))?;
+                let low = self.lower_alloc_here(names, lib, it.text, alloc).map_err(|_| HeadError::item(lib, Why::Unsupported("lowering trait for `where const`", Range::new(0, 0))))?;
                 let v = low.view();
-                param_names(&v, 1, &mut names_buf, Consts::Keep).map_err(|w| HeadError::Item(lib, w))?;
+                param_names(&v, 1, &mut names_buf, Consts::Keep).map_err(|w| HeadError::item(lib, w))?;
                 own_params = &names_buf;
                 lowered_owner = Some(low);
                 (ck, lib, Some(lib), module, it.text, tr.generics, SelfTy::Trait(lib))
@@ -4806,17 +4846,17 @@ impl<'n> Store<'n> {
             // Preserve the second lowering's source reads after owner_item_marks.
             Some(low) => signature_settings(names, lib).map(|_| low),
             None => self.lower_alloc_here(names, lib, text, alloc),
-        }.map_err(|_| HeadError::Item(lib, Why::Unsupported("lowering owner for `where const`", Range::new(0, 0))))?;
+        }.map_err(|_| HeadError::item(lib, Why::Unsupported("lowering owner for `where const`", Range::new(0, 0))))?;
         let v = low.view();
-        let rows = v.rows(v.list(head::WHERE)).map_err(|b| HeadError::Item(lib, Why::from(b)))?;
-        let bool_ty = intern(&mut self.tys, PNode::Bool).map_err(|w| HeadError::Item(lib, w))?;
+        let rows = v.rows(v.list(head::WHERE)).map_err(|b| HeadError::item(lib, Why::from(b)))?;
+        let bool_ty = intern(&mut self.tys, PNode::Bool).map_err(|w| HeadError::item(lib, w))?;
         let mut k = 0usize;
         for &n in rows {
-            let lf::WherePred::Const { cond: c } = lf::WherePred::decode(n).map_err(|b| HeadError::Item(lib, Why::from(b)))? else {
+            let lf::WherePred::Const { cond: c } = lf::WherePred::decode(n).map_err(|b| HeadError::item(lib, Why::from(b)))? else {
                 continue;
             };
-            let at = v.const_range(c).map_err(|b| HeadError::Item(lib, Why::from(b)))?;
-            let written = v.text_at(at).map_err(|b| HeadError::Item(lib, Why::from(b)))?.trim();
+            let at = v.const_range(c).map_err(|b| HeadError::item(lib, Why::from(b)))?;
+            let written = v.text_at(at).map_err(|b| HeadError::item(lib, Why::from(b)))?.trim();
             let body_expr = match written.strip_prefix("const") {
                 Some(rest) => rest.trim_start(),
                 None => written,
@@ -4824,7 +4864,7 @@ impl<'n> Store<'n> {
             let offset = blaze_scope::expansion_origins::offset_in(text, body_expr).and_then(|raw_off| raw_off.checked_sub(header_off));
             let site = owner_lib.and_then(|owner_item| offset.and_then(|off| super::anon::head_site_of(names, owner_item, off, body_expr)));
             let member_name = Self::where_const_member_name(k, site, alloc);
-            let cond_key = keys.member(owner_ck, MemberKind::Anon, member_name.0.as_str()).map_err(HeadError::Key)?;
+            let cond_key = keys.member(owner_ck, MemberKind::Anon, member_name.0.as_str()).map_err(HeadError::key)?;
             k += 1;
             if let (Some(owner_item), Some(offset), Some(prefix)) = (owner_lib, offset, prefix)
                 && blaze_zir::nested::may_write_block(body_expr)
@@ -4838,7 +4878,7 @@ impl<'n> Store<'n> {
             let decl_buf = format_scratch(alloc, format_args!("const _: bool = {body_expr};"));
             let decl: &'n str = self.locals.keep_text(decl_buf.0.as_str());
             if let Err(e) = super::anon::file_parts_marks(&mut self.anon_marks, cond_key, decl, owner_marks, &[(prefix_usize, body_expr)], alloc) {
-                return Err(HeadError::Item(lib, Why::Program(blaze_own::format_in!(alloc, "{e}").as_str().into(), Range::new(0, 0))));
+                return Err(HeadError::item(lib, Why::Program(blaze_own::format_in!(alloc, "{e}").as_str().into(), Range::new(0, 0))));
             }
             self.preds.insert(cond_key, Self::condition_preds(Scope::new_in(alloc), clauses, cond_key));
             self.fns.insert(cond_key, FnHead {
@@ -5307,9 +5347,9 @@ impl<'n> Store<'n> {
         let want = Want::Fn(item);
         self.ensure(names, keys, want)?;
         let key = checker_of(item);
-        let head = self.fns.get(&key).ok_or(HeadError::Filed { want, at: HeadAt::Fn(key), what: "the free item's body needs its function head" })?;
+        let head = self.fns.get(&key).ok_or_else(|| HeadError::filed(want, HeadAt::Fn(key), "the free item's body needs its function head"))?;
         let module = self.locals.head(key).map_or(head.module, |local| local.module);
-        let marks = self.marks(names, item, head.text).map_err(|why| HeadError::Item(item, why))?;
+        let marks = self.marks(names, item, head.text).map_err(|why| HeadError::item(item, why))?;
         Ok(FreeBodyHead { head, module, marks })
     }
 
@@ -5337,7 +5377,7 @@ impl<'n> Store<'n> {
                 })
             };
             match if self.made(want) { Ok(Seeded::Filed) } else { seed(self, keys, want) } {
-                Err(SeedFailed) => Err(HeadError::Seed { need: want, by: want }),
+                Err(SeedFailed) => Err(HeadError::Seed { dependency: Box::new(Dependency { need: want, by: want }) }),
                 Ok(_) => self.ensure_seeded(names, keys, want, noted, &mut seed),
             }
         };
@@ -5406,7 +5446,7 @@ impl<'n> Store<'n> {
                 Step::First(w) => (w, false),
             };
             if just_made == Some((need, need_supers)) {
-                return Err(HeadError::NeedMade { need, by: top });
+                return Err(HeadError::NeedMade { dependency: Box::new(Dependency { need, by: top }) });
             }
             // Index parked phases once, only when this invocation sees a dependency.
             // Until the stack drains the root keeps the index nonempty.
@@ -5445,7 +5485,7 @@ impl<'n> Store<'n> {
                                 pending.0.insert((w, ws));
                             }
                         }
-                        Err(SeedFailed) => return Err(HeadError::Seed { need: w, by: top }),
+                        Err(SeedFailed) => return Err(HeadError::Seed { dependency: Box::new(Dependency { need: w, by: top }) }),
                     }
                 }
                 more.clear();
@@ -5459,7 +5499,7 @@ impl<'n> Store<'n> {
                     continue;
                 }
                 Ok(Seeded::Lower) => {}
-                Err(SeedFailed) => return Err(HeadError::Seed { need, by: top }),
+                Err(SeedFailed) => return Err(HeadError::Seed { dependency: Box::new(Dependency { need, by: top }) }),
             }
             with alloc = work {
                 pending.0.insert((need, need_supers));
@@ -5523,7 +5563,7 @@ impl<'n> Store<'n> {
             return Ok(Step::Done);
         }
         if !matches!(keys.origin(ck), Some(super::keys::Origin::Item(lib)) if *lib == key) {
-            keys.item(key).map_err(HeadError::Key)?;
+            keys.item(key).map_err(HeadError::key)?;
         }
         // An impl's fn: its impl's head first (its frame, associated types and clauses), then
         // its own signature alone.
@@ -5543,7 +5583,7 @@ impl<'n> Store<'n> {
                     Ok(Step::Done)
                 }
                 Err(Why::Need(k)) => Ok(Step::Need(k)),
-                Err(why) => Err(HeadError::Item(impl_, why)),
+                Err(why) => Err(HeadError::item(impl_, why)),
             };
         }
         let frame = match lowered {
@@ -5589,7 +5629,7 @@ impl<'n> Store<'n> {
             // A static also records its mutability once the signature is complete.
             (Want::Fn(_), ItemDetail::Fn { .. } | ItemDetail::Const { .. } | ItemDetail::Static { .. }) => {
                 let env = Env { module, params: &[], bounds: Bounds::Done(&[]), self_: SelfTy::None, self_assoc: &[], anon: &[], consts: &[], body: None };
-                let marks = self.marks(names, key, text).map_err(|why| HeadError::Item(key, why))?;
+                let marks = self.marks(names, key, text).map_err(|why| HeadError::item(key, why))?;
                 let made = self.fn_head(names, keys, key, key, ck, None, member_fn::FnParent::new(&env, 0, 0, &[], self.tys.alloc()), &[], &v, text, detail, marks, false, None, false);
                 if made.is_ok() && matches!(detail, ItemDetail::Static { .. }) {
                     let m = if v.head[head::FLAGS] & sig::MUT != 0 { tc::Mutbl::Mut } else { tc::Mutbl::Not };
@@ -5630,7 +5670,7 @@ impl<'n> Store<'n> {
                 Ok(Step::Done)
             }
             Err(Why::Need(k)) => Ok(Step::Need(k)),
-            Err(why) => Err(HeadError::Item(key, self.named_local(names, keys, ck, why))),
+            Err(why) => Err(HeadError::item(key, self.named_local(names, keys, ck, why))),
         }
     }
 
@@ -5734,12 +5774,12 @@ impl<'n> Store<'n> {
                 self.maps.aliases.insert(key, Some((generics, ty)));
             }
             Head::AliasRefused { key, why } => {
-                let text = core::str::from_utf8(&why).map_err(|_| HeadError::Filed { want, at, what: "a refused type alias whose why is not UTF-8" })?;
+                let text = core::str::from_utf8(&why).map_err(|_| HeadError::filed(want, at, "a refused type alias whose why is not UTF-8"))?;
                 self.maps.aliases.insert(key, None);
                 self.maps.alias_gaps.insert(key, AliasGap { text: text.into(), why: None });
             }
             Head::FnRefused { key, why } => {
-                let text = core::str::from_utf8(&why).map_err(|_| HeadError::Filed { want, at, what: "a refused member fn whose why is not UTF-8" })?;
+                let text = core::str::from_utf8(&why).map_err(|_| HeadError::filed(want, at, "a refused member fn whose why is not UTF-8"))?;
                 self.fn_gaps.insert(key, Why::Program(text.into(), Range::new(0, 0)));
                 self.regions.file_refused(key);
             }
@@ -5867,7 +5907,7 @@ impl<'n> Store<'n> {
         let items = extra.map(|def| def.assoc_items(work));
         for side in assoc_side {
             let item = items.as_ref().and_then(|map| map.0.get(&side.name)).copied();
-            let required = |what: &'static str| item.ok_or(HeadError::Filed { want, at, what });
+            let required = |what: &'static str| item.ok_or_else(|| HeadError::filed(want, at, what));
             if let Some(n) = side.generics {
                 self.maps.assoc_generics.insert((key, side.name), n);
             }
@@ -5938,7 +5978,7 @@ impl<'n> Store<'n> {
             // them: its declared lifetimes.
             // A trait has no regions side here: its record's lifetime names that do
             // not line up are the record's own error.
-            self.restore_container(ck, l, regions.as_ref(), None).map_err(|what| HeadError::Filed { want, at, what })?;
+            self.restore_container(ck, l, regions.as_ref(), None).map_err(|what| HeadError::filed(want, at, what))?;
         }
         if let Some(l) = life {
             self.file_container_life(ck, l);
@@ -5984,7 +6024,7 @@ impl<'n> Store<'n> {
     ) -> Result<(), HeadError> {
         let lib = want.key();
         if key != checker_of(lib) {
-            return Err(HeadError::Filed { want, at, what: "an impl other than the cell's own" });
+            return Err(HeadError::filed(want, at, "an impl other than the cell's own"));
         }
         // Its members' container group and names (D148), as `impl_` files them: the
         // group is its filed regions' count, when they were made.
@@ -6158,8 +6198,8 @@ impl<'n> Store<'n> {
         let mut scratch = self.take_parse_scratch();
         let life_res = with_lowered_in(&mut scratch, names, impl_, text, blaze_zir::body::ItemContext::TopLevel, |v| lifetime_names(v, &mut life_names));
         self.put_parse_scratch(scratch);
-        life_res?.map_err(|why| HeadError::Item(impl_, why))?;
-        let self_ty = self.impls.get(&ck).ok_or(HeadError::Filed { want, at, what: "an impl's members' scope asked before its head is filed" })?.self_ty;
+        life_res?.map_err(|why| HeadError::item(impl_, why))?;
+        let self_ty = self.impls.get(&ck).ok_or_else(|| HeadError::filed(want, at, "an impl's members' scope asked before its head is filed"))?.self_ty;
         // Filed regions that do not fit the head are the regions' refusal, never the head's
         // (D148): they are refused by name and the scope is made over none (its members'
         // regions are then refused by name, `RegionRefusal::NoContainer`). Only a names-side
@@ -6172,7 +6212,7 @@ impl<'n> Store<'n> {
         if self.container_scopes.contains_key(&ck) {
             return Ok(());
         }
-        self.file_container(ck, &life_names, None, Some(self_ty)).map_err(|what| HeadError::Filed { want, at, what })
+        self.file_container(ck, &life_names, None, Some(self_ty)).map_err(|what| HeadError::filed(want, at, what))
     }
 
     /// The `(LibKey, scanned_text)` head owner for a top-level library item whose head or body
@@ -7255,7 +7295,7 @@ impl<'n> Store<'n> {
                     {
                         let arity2 = HeadsArity { heads: &self.maps, opaques: &[], names };
                         let view2 = self.tys.view();
-                        if let Ok(sig_col) = RegionCol::lay(view2, sig_ty, &arity2, &sig_slots.0, alloc) {
+                        if let Ok(sig_col) = RegionCol::lay(&view2, sig_ty, &arity2, &sig_slots.0, alloc) {
                             if var.key == ck {
                                 h.sig = Some(sig_col);
                             } else {
@@ -7266,7 +7306,7 @@ impl<'n> Store<'n> {
                                 let mut chr = HeadRegions::new_in(cparams, alloc);
                                 chr.sig = Some(sig_col);
                                 for c in h.clauses.iter() {
-                                    if let Ok(ccol) = RegionCol::lay(view2, c.col.ty(), &arity2, c.col.as_slice(), alloc) {
+                                    if let Ok(ccol) = RegionCol::lay(&view2, c.col.ty(), &arity2, c.col.as_slice(), alloc) {
                                         chr.clauses.push(tc::region_facts::ClauseRegions { nth: c.nth, binders: c.binders, col: ccol });
                                     }
                                 }
@@ -8999,16 +9039,15 @@ impl<'n> Store<'n> {
                 let counts = container.and_then(|c| self.regions.made(c)).map(super::head_record::FiledRegions::arity);
                 let arity = MemberArity { container: counts, heads: HeadsArity { heads: &self.maps, opaques: sink.opaques(), names } };
                 let view = self.tys.view();
-                match (RegionCol::lay(view, sig_ty, &arity, &sig_slots.0, alloc), written_slots.map(|w| RegionCol::lay(view, written, &arity, &w.0, alloc)).transpose()) {
+                match (RegionCol::lay(&view, sig_ty, &arity, &sig_slots.0, alloc), written_slots.map(|w| RegionCol::lay(&view, written, &arity, &w.0, alloc)).transpose()) {
                     (Ok(sig_col), Ok(written_col)) => {
-                        if let (Some((op_k, ex_tr, ex_pr)), Some(count)) = (async_clause_nodes, in_scope)
-                            && let Ok(cap_len) = usize::try_from(count)
-                        {
+                        let captures = in_scope.and_then(|count| usize::try_from(count).ok().map(|len| (count, len)));
+                        if let (Some((op_k, ex_tr, ex_pr)), Some((count, cap_len))) = (async_clause_nodes, captures) {
                             // The implicit future is always opaque zero and captures every parameter.
                             let cap_regs = &captured[..cap_len];
                             let mut op_hr = HeadRegions::new_in(LifetimeParams::new_in(count, alloc), alloc);
                             op_hr.opaque_captures = Some(count);
-                            if let Ok(tr_col) = RegionCol::lay(view, ex_tr, &arity, cap_regs, alloc) {
+                            if let Ok(tr_col) = RegionCol::lay(&view, ex_tr, &arity, cap_regs, alloc) {
                                 op_hr.clauses.push(tc::region_facts::ClauseRegions { nth: 0, binders: 0, col: tr_col });
                             }
                             if let Some(wc) = written_col.as_ref() {
@@ -9018,7 +9057,7 @@ impl<'n> Store<'n> {
                                     proj_regs.0.extend_from_slice(wc.as_slice());
                                     proj_regs
                                 };
-                                if let Ok(pr_col) = RegionCol::lay(view, ex_pr, &arity, &proj_regs.0, alloc) {
+                                if let Ok(pr_col) = RegionCol::lay(&view, ex_pr, &arity, &proj_regs.0, alloc) {
                                     op_hr.clauses.push(tc::region_facts::ClauseRegions { nth: 1, binders: 0, col: pr_col });
                                 }
                             }
@@ -9326,7 +9365,8 @@ pub fn p(q: fn(&u8) -> &u8) {}
             let mut keys = Keys::new_in(a());
             let err = store.ensure(names, &mut keys, Want::Adt(item(names, "E"))).expect_err("duplicate discriminant");
             match err {
-                super::HeadError::Item(_, super::Why::Program(message, _)) => {
+                super::HeadError::Item(_, why) => {
+                    let super::Why::Program(message, _) = *why else { panic!("expected E0081") };
                     assert_eq!(&*message, format!("discriminant value `3` assigned more than once (E0081): variants 3 and {repeated}"));
                 }
                 other => panic!("expected E0081, got {other:?}"),
@@ -10446,7 +10486,10 @@ pub type AliasUserRefusal = [u8; { non_const_fn() + 1 }];
         let mut store = Store::new(sized, &frame, g);
         let mut keys = Keys::new();
         let need_c = match store.ensure(names, &mut keys, Want::Head(alias_const_no_text)) {
-            Err(HeadError::Item(k, Why::NeedConst(c, _))) if k == alias_const_no_text => c,
+            Err(HeadError::Item(k, why)) if k == alias_const_no_text => {
+                let Why::NeedConst(c, _) = *why else { panic!("expected NeedConst") };
+                c
+            }
             other => panic!("expected NeedConst for AliasConstNoText, got {other:?}"),
         };
         {
@@ -10470,7 +10513,7 @@ pub type AliasUserRefusal = [u8; { non_const_fn() + 1 }];
         assert!(store.maps.anon_failed.is_empty(), "NoText must never be filed in anon_failed");
         assert!(!store.maps.alias_gaps.contains_key(&alias_const_no_text), "NoText must never record AliasGap");
 
-        // Also verify `SeededHeads::cell` (`freeze_seeded`) refuses with `FreezeError::Head(HeadError::NoText)`
+        // Also verify `SeededHeads::cell` (`freeze_seeded`) refuses with `FreezeFailure::Head(HeadError::NoText)`
         // and never produces a poisoned `BZFZ` record containing `AliasGap`.
         let mut consts_src = crate::front2::tables::head::StoreConsts { names, index: &index, prepared: &prepared };
         let mut seeded = crate::front2::tables::head::SeededHeads::new(crate::front2::tables::head::SeededHeadsOpts {
@@ -10488,20 +10531,20 @@ pub type AliasUserRefusal = [u8; { non_const_fn() + 1 }];
             Ok(_) => panic!("freeze_seeded must NOT freeze a poisoned AliasGap BZFZ on HeadError::NoText"),
             Err(err) => err,
         };
-        let own_err = match &err {
-            crate::front2::tables::head::FreezeError::Again { failed, .. } => {
+        let own_err = match err.failure() {
+            Some(crate::front2::tables::head::FreezeFailure::Again { failed, .. }) => {
                 match seeded.failure(*failed).map(|(f, _)| f) {
                     Some(crate::front2::tables::head::CellFailure::Own(inner)) => inner,
                     other => panic!("expected CellFailure::Own for {failed:?}, got {other:?}"),
                 }
             }
-            other => other,
+            Some(_) | None => &err,
         };
-        match own_err {
-            crate::front2::tables::head::FreezeError::Head { error: HeadError::NoText(k), .. } => {
+        match own_err.failure() {
+            Some(crate::front2::tables::head::FreezeFailure::Head { error: HeadError::NoText(k), .. }) => {
                 assert_eq!(*k, missing_const_fn);
             }
-            other => panic!("expected FreezeError::Head(HeadError::NoText), got {other:?}"),
+            other => panic!("expected FreezeFailure::Head(HeadError::NoText), got {other:?}"),
         }
 
         // 2b. Wrapped `HeadError::Item(_, Why::Resolve(ResolveError::NoText { .. }, _))` during
@@ -10511,7 +10554,10 @@ pub type AliasUserRefusal = [u8; { non_const_fn() + 1 }];
         let mut store = Store::new(sized, &frame, g);
         let mut keys = Keys::new();
         let adt_need = match store.ensure(names, &mut keys, Want::Head(alias_adt_layout_no_text)) {
-            Err(HeadError::Item(k, Why::NeedConst(c, _))) if k == alias_adt_layout_no_text => c,
+            Err(HeadError::Item(k, why)) if k == alias_adt_layout_no_text => {
+                let Why::NeedConst(c, _) = *why else { panic!("expected NeedConst") };
+                c
+            }
             other => panic!("expected NeedConst for AliasAdtLayoutNoText, got {other:?}"),
         };
         {
@@ -10551,20 +10597,20 @@ pub type AliasUserRefusal = [u8; { non_const_fn() + 1 }];
             Ok(_) => panic!("freeze_seeded must NOT freeze a poisoned AliasGap BZFZ on wrapped adt_row NoText"),
             Err(err) => err,
         };
-        let own_err = match &err {
-            crate::front2::tables::head::FreezeError::Again { failed, .. } => {
+        let own_err = match err.failure() {
+            Some(crate::front2::tables::head::FreezeFailure::Again { failed, .. }) => {
                 match seeded.failure(*failed).map(|(f, _)| f) {
                     Some(crate::front2::tables::head::CellFailure::Own(inner)) => inner,
                     other => panic!("expected CellFailure::Own for {failed:?}, got {other:?}"),
                 }
             }
-            other => other,
+            Some(_) | None => &err,
         };
-        match own_err {
-            crate::front2::tables::head::FreezeError::Head { error: HeadError::NoText(k), .. } => {
+        match own_err.failure() {
+            Some(crate::front2::tables::head::FreezeFailure::Head { error: HeadError::NoText(k), .. }) => {
                 assert_eq!(*k, missing_target);
             }
-            other => panic!("expected FreezeError::Head(HeadError::NoText({missing_target:?})), got {other:?}"),
+            other => panic!("expected FreezeFailure::Head(HeadError::NoText({missing_target:?})), got {other:?}"),
         }
 
         // 3. Positive control: a genuine user const-eval refusal (calling a non-`const fn`) STILL
@@ -10572,7 +10618,10 @@ pub type AliasUserRefusal = [u8; { non_const_fn() + 1 }];
         let mut store = Store::new(sized, &frame, g);
         let mut keys = Keys::new();
         let user_need = match store.ensure(names, &mut keys, Want::Head(alias_user_refusal)) {
-            Err(HeadError::Item(k, Why::NeedConst(c, _))) if k == alias_user_refusal => c,
+            Err(HeadError::Item(k, why)) if k == alias_user_refusal => {
+                let Why::NeedConst(c, _) = *why else { panic!("expected NeedConst") };
+                c
+            }
             other => panic!("expected NeedConst for AliasUserRefusal, got {other:?}"),
         };
         {

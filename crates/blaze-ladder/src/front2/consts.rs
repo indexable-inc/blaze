@@ -471,7 +471,7 @@ pub(super) fn head_infra_error(error: &super::heads::HeadError) -> Option<super:
     match error {
         HeadError::NoText(k) => Some(HeadError::NoText(*k)),
         HeadError::Cfg(k) => Some(HeadError::Cfg(*k)),
-        HeadError::Filed { want, at, what } => Some(HeadError::Filed { want: *want, at: *at, what }),
+        HeadError::Filed { location, what } => Some(HeadError::filed(location.0, location.1, what)),
         HeadError::Item(_, why) => why_infra_head_error(why),
         _ => None,
     }
@@ -514,7 +514,7 @@ fn adt_row<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>,item: ItemKey, adt
     let lib = r.keys.library_in(r.names, adt).ok_or_else(|| refuse(String::from("it has no library key")))?;
     match r.store.ensure(r.names, &mut *r.keys, super::heads::Want::Adt(lib)) {
         Ok(()) => {}
-        Err(error @ super::heads::HeadError::Item(_, Why::NeedConst(..))) => {
+        Err(error) if error.need_const().is_some() => {
             return Err(ConstFail::Body { item, error: BodyError::Head { item: lib, error } });
         }
         Err(e) => {

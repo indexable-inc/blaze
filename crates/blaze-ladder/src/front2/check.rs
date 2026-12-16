@@ -26,7 +26,7 @@ use super::keys::{Keys, Origin, checker_of};
 use super::source::NamesSource;
 use super::spell::Spelling;
 use super::consts::{ConstFail, Consts, int_of};
-use super::types::{SelfTy, Why};
+use super::types::SelfTy;
 use blaze_scope::body_macros::Prepares;
 use super::world_items::{BodyWorld, Fill, Gap};
 pub use super::body_reads::{check_body_asked, check_body_filed};
@@ -2782,7 +2782,7 @@ fn resolve_instance_in<'n, 'a, S: NamesSource<'n>>(
 /// the world to find its record); `None` in a program that declares none (`no_core`).
 fn copy_trait<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, owner: ItemKey) -> Result<Option<ItemKey>, CheckFail> {
     match super::langs::find(r.index, crate::resolve::Paths { names: r.names }, tc::LangItem::Copy) {
-        Ok(Some(lib)) => Ok(Some(r.keys.item(lib).map_err(|clash| CheckFail::Head { owner, error: HeadError::Key(clash) })?)),
+        Ok(Some(lib)) => Ok(Some(r.keys.item(lib).map_err(|clash| CheckFail::Head { owner, error: HeadError::key(clash) })?)),
         Ok(None) => Ok(None),
         Err(why) => {
             let mut gaps = Vec::new_in(Global);
@@ -2983,7 +2983,7 @@ pub(super) fn make_for<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, fill:
     }
 }
 
-/// Makes `fill`; a head whose array length names a constant ([`Why::NeedConst`]) has that
+/// Makes `fill`; a head whose array length names a constant ([`super::types::Why::NeedConst`]) has that
 /// constant evaluated (`Records::consts`) and the fill made again. While a constant is being
 /// evaluated the evaluator is taken out of `r`, so one needed inside it is
 /// [`ConstFail::Nested`] naming it: never a nested evaluation.
@@ -2991,7 +2991,7 @@ fn make<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>,fill: Fill) -> Result
     let mut asked = 0;
     loop {
         let c = match make_once(r, fill) {
-            Err(MakeFail::Head(HeadError::Item(_, Why::NeedConst(c, _)))) => c,
+            Err(MakeFail::Head(error)) => error.need_const().ok_or_else(|| MakeFail::Head(error))?,
             other => return other,
         };
         asked += 1;
@@ -3527,7 +3527,7 @@ fn lower_heads<'n, S: NamesSource<'n>, H: ImplHeads<'n>>(names: S, heads: &mut H
             Ok(Made::Made) => {}
             Ok(Made::Later(why)) => return Ok(Made::Later(why)),
             // A constant the header needs is evaluated by `make`, then the header is retried.
-            Err(e @ HeadError::Item(_, Why::NeedConst(..))) => {
+            Err(e) if e.need_const().is_some() => {
                 if refused.as_ref().is_none_or(|(at, _)| k < *at) {
                     refused = Some((k, e));
                 }

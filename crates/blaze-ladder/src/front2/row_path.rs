@@ -264,7 +264,7 @@ pub fn fill_error_shown<'n, S: NamesSource<'n>>(names: S, keys: &Keys, e: &FillE
         ),
         FillError::LocalWithoutHead { lib: l, form } => format!(
             "the item {} is {form}: no head is made from its key, so no signature, predicates or record is asked of it (front2 by_origin kind_of_local)",
-            lib(*l)
+            lib(**l)
         ),
     }
 }

@@ -14,7 +14,7 @@ use blaze_id::ContentId;
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::Front2;
 use blaze_ladder::front2::heads::Want;
-use blaze_ladder::front2::tables::head::{CellFailure, ConstRefused, FreezeError, HeadCells, SeededHeads, SeededHeadsOpts, StoreConsts, cell_of, const_value_digest};
+use blaze_ladder::front2::tables::head::{CellFailure, ConstRefused, FreezeFailure, HeadCells, SeededHeads, SeededHeadsOpts, StoreConsts, cell_of, const_value_digest};
 use blaze_ladder::refusal::SourceFile;
 use blaze_scope::body_macros::Prepares;
 use blaze_own::Alloc;
@@ -53,23 +53,23 @@ fn frozen_a(text: &str, evaluate: bool) -> Result<(ContentId, u128), String> {
         Ok((_, None)) => panic!("`A`'s reads miss `N`'s value"),
         // Every ask of a failed cell names the cell (lane HF1); its own reason is kept by the
         // source ([`SeededHeads::failure`]): here the constant with no evaluator.
-        Err(FreezeError::Again { want, failed }) => {
-            assert_eq!((want, failed), (cell, cell), "a cell that failed by itself names itself");
+        Err(error) => {
+            let Some(FreezeFailure::Again { want, failed }) = error.failure() else { panic!("freezing `A`: {error}") };
+            assert_eq!((*want, *failed), (cell, cell), "a cell that failed by itself names itself");
             let e = match source.failure(cell) {
-                Some((CellFailure::Own(e @ FreezeError::Const { error: ConstRefused::NoEvaluator, .. }), _)) => e.to_string(),
+                Some((CellFailure::Own(e), _)) if matches!(e.failure(), Some(FreezeFailure::Const { error: ConstRefused::NoEvaluator, .. })) => e.to_string(),
                 other => panic!("`A`'s kept failure: {other:?}"),
             };
             // A failed cell is made once: asked again, it is refused by name, with no attempt.
             let attempts = source.attempts;
             match source.cell(cell) {
-                Err(FreezeError::Again { want, failed }) => assert_eq!((want, failed), (cell, cell), "the refusal asked again"),
+                Err(e) if matches!(e.failure(), Some(FreezeFailure::Again { want, failed }) if (*want, *failed) == (cell, cell)) => {}
                 Err(other) => panic!("`A` asked again: {other}"),
                 Ok(_) => panic!("`A` asked again froze"),
             }
             assert_eq!(source.attempts, attempts, "ORACLE: a failed cell was frozen again");
             Err(e.to_string())
         }
-        Err(e) => panic!("freezing `A`: {e}"),
     }
 }
 

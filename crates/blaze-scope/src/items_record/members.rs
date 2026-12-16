@@ -96,7 +96,7 @@ impl<'a> ItemsRecord<'a> {
 
     /// Member row `k` of the members table, below its count.
     fn member_row(&self, k: usize) -> Result<MemberRow<'a>, ItemsRecordError> {
-        let cols = self.member_cols;
+        let cols = &self.member_cols;
         let meta = cols.meta.get(k);
         let name_len = u32::try_from(meta & 0xffff).unwrap_or(0);
         let kind_byte = u8::try_from((meta >> 16) & 0xff).unwrap_or(0);

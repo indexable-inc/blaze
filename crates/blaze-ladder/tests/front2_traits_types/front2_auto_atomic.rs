@@ -64,12 +64,11 @@
 
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::Front2;
-use blaze_ladder::front2::body::{BodyError, lower_fn};
+use blaze_ladder::front2::body::lower_fn;
 use blaze_ladder::front2::check::{BuildOrder, CheckFail, Records, check_body, eval_len};
 use blaze_ladder::front2::consts::Consts;
-use blaze_ladder::front2::heads::{HeadError, Store};
+use blaze_ladder::front2::heads::Store;
 use blaze_ladder::front2::spell::Spelling;
-use blaze_ladder::front2::types::Why;
 use blaze_ladder::refusal::SourceFile;
 use blaze_scope::body_macros::Prepares;
 use blaze_own::Alloc;
@@ -107,7 +106,8 @@ fn check_fns(text: &str, fns: &[&str]) -> Vec<(String, String)> {
         let mut lens = 0;
         let outcome = loop {
             match lower_fn(&names, prepared, &mut front.keys, &mut store, k) {
-                Err(BodyError::Convert { why: Some(Why::NeedConst(c, _)), .. }) | Err(BodyError::Head { error: HeadError::Item(_, Why::NeedConst(c, _)), .. }) if lens < MOST_LENS => {
+                Err(error) if lens < MOST_LENS && error.need_const().is_some() => {
+                    let c = error.need_const().expect("matched a missing constant");
                     lens += 1;
                     let mut records = Records { names: &names, keys: &mut front.keys, index: &front.index, store: &mut store, buckets: &mut buckets, order: BuildOrder::AsAsked, consts: Some((&mut consts, prepared)) };
                     if let Err(e) = eval_len(&mut records, c) {

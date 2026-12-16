@@ -213,6 +213,17 @@ const _: () = {
     worker_error::<BodyError>();
 };
 
+impl BodyError {
+    /// Length needed by type conversion or by a head the body requested.
+    pub fn need_const(&self) -> Option<LibKey> {
+        if let Self::Convert { why: Some(Why::NeedConst(key, _)), .. } = self {
+            return Some(*key);
+        }
+        let Self::Head { error, .. } = self else { return None };
+        error.need_const()
+    }
+}
+
 impl core::fmt::Display for BodyError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
@@ -343,7 +354,7 @@ impl<'n, S: NamesSource<'n>> blaze_zir::body::ValueNames for ModuleValues<'n, '_
             Ok(Some(target)) => target,
             Ok(None) => return None,
             Err(gap) => {
-                self.failed = Some(ValuesFail::Head(HeadError::Item(gap.item, Why::Unsupported(gap.form, gap.range))));
+                self.failed = Some(ValuesFail::Head(HeadError::item(gap.item, Why::Unsupported(gap.form, gap.range))));
                 return Some(V::Need);
             }
         };
@@ -390,7 +401,7 @@ impl<'n, S: NamesSource<'n>> blaze_zir::body::ValueNames for ModuleValues<'n, '_
             };
             match found {
                 Found::Gap(gap) => {
-                    self.failed = Some(ValuesFail::Head(HeadError::Item(gap.item, Why::Unsupported(gap.form, gap.range))));
+                    self.failed = Some(ValuesFail::Head(HeadError::item(gap.item, Why::Unsupported(gap.form, gap.range))));
                     return V::Need;
                 }
                 Found::Target(target) => return self.target_value_name(target),
@@ -422,7 +433,7 @@ impl<'n, S: NamesSource<'n>> blaze_zir::body::ValueNames for ModuleValues<'n, '_
                             &[],
                             alloc,
                         ) {
-                            Err(gap) => Err(ValuesFail::Head(HeadError::Item(gap.item, Why::Unsupported(gap.form, gap.range)))),
+                            Err(gap) => Err(ValuesFail::Head(HeadError::item(gap.item, Why::Unsupported(gap.form, gap.range)))),
                             Ok(expanded) => match (Paths { names: self.names }).path_with(
                                 expanded.module,
                                 expanded.dollar,
@@ -2094,7 +2105,7 @@ fn refused_head<'n, S: NamesSource<'n>>(names: S, keys: &Keys, store: &Store<'n>
     // `Why` is no `Clone` (it holds a resolver's error): the gap's words, as world_items.rs
     // `fn_row` files a refused head.
     let said = Why::Program(format!("member {key:?}: its head was refused: {why:?}").into_boxed_str(), Range::new(0, 0));
-    BodyError::Head { item: lib, error: HeadError::Item(lib, said) }
+    BodyError::Head { item: lib, error: HeadError::item(lib, said) }
 }
 
 /// Where a body is lowered: its item (a member's is its container), its checker key, text and

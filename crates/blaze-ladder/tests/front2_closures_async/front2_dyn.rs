@@ -79,7 +79,7 @@ fn dyn_types_through_front2() {
     // `Fn(A) -> B` inside `dyn`: `Fn<(A,)>` with the `Output = B` binding.
     head("fn_in_dyn").expect("`dyn Fn(u8) -> u16` is built");
     // Two non-auto traits: refused (E0225).
-    assert!(matches!(head("two_principals"), Err(HeadError::Item(_, Why::TwoPrincipals(..)))), "two non-auto traits in one `dyn` are refused");
+    assert!(matches!(head("two_principals"), Err(HeadError::Item(_, why)) if matches!(*why, Why::TwoPrincipals(..))), "two non-auto traits in one `dyn` are refused");
     // One associated type bound twice: refused (E0719).
     assert!(head("bound_twice").is_err(), "`X` bound twice is refused");
     // `Fn(A) -> B` in an ordinary bound: still refused, by its reason (printed).

@@ -172,7 +172,7 @@ fn token_mark_heads() {
         match (res, must_make, misses.is_empty()) {
             (Ok(()), true, true) => said.push(format!("{name}: made")),
             (Ok(()), true, false) => failed.push(format!("{name}: head had unresolved type misses: {misses:?}")),
-            (Err(HeadError::Item(_, Why::Resolve(..))), false, _) => said.push(format!("{name}: Resolve (the control)")),
+            (Err(HeadError::Item(_, why)), false, _) if matches!(*why, Why::Resolve(..)) => said.push(format!("{name}: Resolve (the control)")),
             (Ok(()), false, false) => said.push(format!("{name}: type miss (the control)")),
             (Ok(()), false, true) => failed.push(format!("{name}: THE CONTROL's head was made cleanly: a `macro_rules!` item's `Hidden` was found at the macro's module")),
             (Err(e), true, _) => failed.push(format!("{name}: no head: {e:?}")),
@@ -338,7 +338,7 @@ dep::define_plain_crate!(PlainId);
             assert!(res.is_ok(), "{name}: expected clean ADT head, got {res:?}");
             assert!(misses.is_empty(), "{name}: expected zero type misses, got {misses:?}");
         } else {
-            let failed_resolve = matches!(res, Err(HeadError::Item(_, Why::Resolve(..)))) || !misses.is_empty();
+            let failed_resolve = matches!(&res, Err(HeadError::Item(_, why)) if matches!(**why, Why::Resolve(..))) || !misses.is_empty();
             assert!(
                 failed_resolve,
                 "{name} (negative control): plain `crate::nonmax::NonMaxU32` must NOT resolve in `dep`, got res={res:?}, misses={misses:?}"

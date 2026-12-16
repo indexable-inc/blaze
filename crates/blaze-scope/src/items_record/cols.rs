@@ -174,7 +174,7 @@ impl<'a> OptInt<'a> {
 
     #[inline]
     pub(super) fn get(&self, i: usize) -> u64 {
-        match self.view {
+        match &self.view {
             Some(view) => view.get(i),
             None => self.default,
         }
@@ -210,7 +210,7 @@ impl<'a> OptId<'a> {
 
     #[inline]
     pub(super) fn get(&self, i: usize) -> &'a [u8; 32] {
-        match self.view {
+        match &self.view {
             Some(view) => view.get(i),
             None => &ZERO_ID,
         }

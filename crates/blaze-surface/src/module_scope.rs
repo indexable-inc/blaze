@@ -941,18 +941,13 @@ impl<'a> ScopeBuilder<&'a str> {
 /// A [`ModuleScope`] record read in place.
 #[derive(Clone, Copy, Debug)]
 pub struct ScopeView<'a> {
-    module: ItemKey,
-    rows: &'a [BindingRow],
-    globs: &'a [GlobRow],
-    errors: &'a [ErrorRow],
-    textual: &'a [TextualRow],
-    marks: &'a [MarkRow],
-    traits: &'a [TraitRow],
-    macro_exports: &'a [TextualRow],
-    paths: Paths<'a>,
+    // Project only the columns each lookup reads from the verified record.
+    root: &'a blaze_format::Verified<ModuleScopeRoot>,
     strings: &'a str,
-    vis_keys: &'a [ContentId],
 }
+
+const _: () = assert!(core::mem::size_of::<ScopeView<'static>>() <= 32);
+const _: () = assert!(core::mem::size_of::<Option<ScopeView<'static>>>() <= 40);
 
 pub(crate) fn vis_of(vis_keys: &[ContentId], vis: VisibilityTag, idx: u16) -> Visibility {
     let key = if idx == NO_VIS_KEY { ZERO } else { vis_keys.get(usize::from(idx)).copied().unwrap_or(ZERO) };
@@ -974,34 +969,29 @@ impl<'a> ScopeView<'a> {
         let root = blaze_format::open::<ModuleScopeRoot>(buffer)?;
         let strings = root.strings.as_str(buffer)?;
         let paths = Paths::read(root.paths.follow(buffer)?, root.segments.follow(buffer)?, strings, buffer)?;
-        let view = ScopeView {
-            module: ItemKey(root.module),
-            rows: root.bindings.follow(buffer)?,
-            globs: root.globs.follow(buffer)?,
-            errors: root.errors.follow(buffer)?,
-            textual: root.textual.follow(buffer)?,
-            marks: root.marks.follow(buffer)?,
-            traits: root.traits.follow(buffer)?,
-            macro_exports: root.macro_exports.follow(buffer)?,
-            paths,
-            strings,
-            vis_keys: root.vis_keys.follow(buffer)?,
-        };
-        for row in view.rows {
+        let bindings = root.bindings.follow(buffer)?;
+        let globs = root.globs.follow(buffer)?;
+        let traits = root.traits.follow(buffer)?;
+        let errors = root.errors.follow(buffer)?;
+        let textual = root.textual.follow(buffer)?;
+        let macro_exports = root.macro_exports.follow(buffer)?;
+        let marks = root.marks.follow(buffer)?;
+        let vis_keys = root.vis_keys.follow(buffer)?;
+        for row in bindings {
             check_text(strings, row.name, row, buffer)?;
-            check_vis_key(view.vis_keys, row.vis_key, row, buffer)?;
+            check_vis_key(vis_keys, row.vis_key, row, buffer)?;
         }
-        check_increasing(view.rows, buffer, "bindings out of order or two of one slot", |row| {
+        check_increasing(bindings, buffer, "bindings out of order or two of one slot", |row| {
             (row.ns, text_of(strings, row.name))
         })?;
-        for row in view.globs {
-            check_vis_key(view.vis_keys, row.vis_key, row, buffer)?;
+        for row in globs {
+            check_vis_key(vis_keys, row.vis_key, row, buffer)?;
         }
-        check_increasing(view.globs, buffer, "glob edges out of order or two of one source", |row| row.source)?;
-        for row in view.traits {
-            check_vis_key(view.vis_keys, row.vis_key, row, buffer)?;
+        check_increasing(globs, buffer, "glob edges out of order or two of one source", |row| row.source)?;
+        for row in traits {
+            check_vis_key(vis_keys, row.vis_key, row, buffer)?;
         }
-        for row in view.errors {
+        for row in errors {
             check_text(strings, row.name, row, buffer)?;
             let has_path = matches!(row.tag, ErrorTag::Import | ErrorTag::Macro | ErrorTag::RestrictedNotAncestor);
             match has_path {
@@ -1012,15 +1002,20 @@ impl<'a> ScopeView<'a> {
                 }
             }
         }
-        for row in view.textual.iter().chain(view.macro_exports) {
+        for row in textual.iter().chain(macro_exports) {
             check_text(strings, row.name, row, buffer)?;
         }
-        check_increasing(view.marks, buffer, "textual marks out of order or repeated", |row| row.child)?;
-        Ok(view)
+        check_increasing(marks, buffer, "textual marks out of order or repeated", |row| row.child)?;
+        Ok(ScopeView { root, strings })
+    }
+
+    #[inline]
+    fn rows(&self) -> &'a [BindingRow] {
+        blaze_format::field!(self.root, ModuleScopeRoot, bindings).items().as_slice()
     }
 
     pub fn module(&self) -> ItemKey {
-        self.module
+        ItemKey(self.root.module)
     }
 
     fn decode(&self, row: &BindingRow) -> ScopeEntry<&'a str> {
@@ -1029,7 +1024,7 @@ impl<'a> ScopeView<'a> {
             name: text_of(self.strings, row.name),
             binding: Binding {
                 def: def_of(row.def, row.def_kind, row.shape),
-                vis: vis_of(self.vis_keys, row.vis, row.vis_key),
+                vis: vis_of(blaze_format::field!(self.root, ModuleScopeRoot, vis_keys).items().as_slice(), row.vis, row.vis_key),
                 origin: row.origin,
                 expansion: row.expansion,
                 state: BindingState::from_record(row.state, row.ambiguity),
@@ -1047,8 +1042,8 @@ impl<'a> ScopeView<'a> {
     pub fn get(&self, ns: Namespace, name: &str) -> Option<Binding> {
         let strings = self.strings.as_bytes();
         let (want, name) = (blaze_format::rows::prefix(name.as_bytes()), name.as_bytes());
-        let at = self
-            .rows
+        let rows = self.rows();
+        let at = rows
             .binary_search_by(|row| {
                 row.ns.cmp(&ns).then_with(|| {
                     // Inside `strings`: `read` checked every binding's name (`check_text`).
@@ -1058,19 +1053,19 @@ impl<'a> ScopeView<'a> {
                 })
             })
             .ok()?;
-        Some(self.decode(&self.rows[at]).binding)
+        Some(self.decode(&rows[at]).binding)
     }
 
     /// Every binding, by namespace and name.
     pub fn bindings(&self) -> impl ExactSizeIterator<Item = ScopeEntry<&'a str>> + 'a {
         let view = *self;
-        self.rows.iter().map(move |row| view.decode(row))
+        self.rows().iter().map(move |row| view.decode(row))
     }
 
     /// The glob edges, by source.
     pub fn globs(&self) -> impl ExactSizeIterator<Item = GlobEdge> + 'a {
-        let vis_keys = self.vis_keys;
-        self.globs.iter().map(move |row| GlobEdge {
+        let vis_keys = blaze_format::field!(self.root, ModuleScopeRoot, vis_keys).items().as_slice();
+        blaze_format::field!(self.root, ModuleScopeRoot, globs).items().as_slice().iter().map(move |row| GlobEdge {
             source: def_of(row.source, row.def_kind, row.shape),
             vis: vis_of(vis_keys, row.vis, row.vis_key),
             expansion: row.expansion,
@@ -1080,8 +1075,13 @@ impl<'a> ScopeView<'a> {
 
     /// The errors of user code, in the order the module's text and expansions are written in.
     pub fn errors(&self) -> impl ExactSizeIterator<Item = ScopeError<&'a str, PathView<'a>>> + 'a {
-        let (strings, paths) = (self.strings, self.paths);
-        self.errors.iter().map(move |row| {
+        let strings = self.strings;
+        let paths = Paths::trusted(
+            blaze_format::field!(self.root, ModuleScopeRoot, paths).items().as_slice(),
+            blaze_format::field!(self.root, ModuleScopeRoot, segments).items().as_slice(),
+            strings,
+        );
+        blaze_format::field!(self.root, ModuleScopeRoot, errors).items().as_slice().iter().map(move |row| {
             use ScopeError as E;
             let name = text_of(strings, row.name);
             let why = Unresolved::from_record(row.why, row.ambiguity);
@@ -1110,24 +1110,25 @@ impl<'a> ScopeView<'a> {
 
     /// The module's `macro_rules!` sequence, in the order they are visible.
     pub fn textual(&self) -> impl ExactSizeIterator<Item = TextualDef<&'a str>> + 'a {
-        textual_of(self.strings, self.textual)
+        textual_of(self.strings, blaze_format::field!(self.root, ModuleScopeRoot, textual).items().as_slice())
     }
 
     /// Where each `mod` child's line falls in [`ScopeView::textual`], by child.
     pub fn marks(&self) -> impl ExactSizeIterator<Item = TextualMark> + 'a {
-        self.marks.iter().map(|row| TextualMark { child: ItemKey(row.child), len: row.len })
+        blaze_format::field!(self.root, ModuleScopeRoot, marks).items().as_slice().iter().map(|row| TextualMark { child: ItemKey(row.child), len: row.len })
     }
 
     /// The textual mark of `child`, by one binary search.
     pub fn mark(&self, child: ItemKey) -> Option<u32> {
-        let at = self.marks.binary_search_by(|row| row.child.cmp(&child.0)).ok()?;
-        Some(self.marks[at].len)
+        let marks = blaze_format::field!(self.root, ModuleScopeRoot, marks).items().as_slice();
+        let at = marks.binary_search_by(|row| row.child.cmp(&child.0)).ok()?;
+        Some(marks[at].len)
     }
 
     /// The `use .. as _` imports, in the module's tree order.
     pub fn traits(&self) -> impl ExactSizeIterator<Item = AnonImport> + 'a {
-        let vis_keys = self.vis_keys;
-        self.traits.iter().map(move |row| AnonImport {
+        let vis_keys = blaze_format::field!(self.root, ModuleScopeRoot, vis_keys).items().as_slice();
+        blaze_format::field!(self.root, ModuleScopeRoot, traits).items().as_slice().iter().map(move |row| AnonImport {
             site: UseSite { expansion: key_of_word(row.expansion), index: row.index },
             def: def_of(row.def, row.def_kind, row.shape),
             vis: vis_of(vis_keys, row.vis, row.vis_key),
@@ -1136,7 +1137,7 @@ impl<'a> ScopeView<'a> {
 
     /// The `#[macro_export]` `macro_rules!` this module's expansions wrote, in tree order.
     pub fn macro_exports(&self) -> impl ExactSizeIterator<Item = TextualDef<&'a str>> + 'a {
-        textual_of(self.strings, self.macro_exports)
+        textual_of(self.strings, blaze_format::field!(self.root, ModuleScopeRoot, macro_exports).items().as_slice())
     }
 }
 
@@ -1159,8 +1160,9 @@ mod prefix_probe {
         /// The twin: the probe `get` made before, `(ns, &str)` compared whole at every step.
         fn get_whole(&self, ns: Namespace, name: &str) -> Option<Binding> {
             let strings = self.strings;
-            let at = self.rows.binary_search_by(|row| (row.ns, super::text_of(strings, row.name)).cmp(&(ns, name))).ok()?;
-            Some(self.decode(&self.rows[at]).binding)
+            let rows = self.rows();
+            let at = rows.binary_search_by(|row| (row.ns, super::text_of(strings, row.name)).cmp(&(ns, name))).ok()?;
+            Some(self.decode(&rows[at]).binding)
         }
     }
 

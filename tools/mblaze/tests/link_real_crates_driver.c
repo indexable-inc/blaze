@@ -174,13 +174,20 @@ typedef struct ChunkState {
     uint32_t flags;
 } ChunkState;
 
+typedef struct CvStack {
+    uint32_t tag;
+    union {
+        struct {
+            uint8_t len;
+            uint32_t cvs[55][8];
+        } Active;
+    } data;
+} CvStack;
 typedef struct Hasher {
     engine__Engine engine;
     uint32_t key[8];
-    uint32_t flags;
     ChunkState chunk;
-    uint32_t stack[55][8];
-    uint8_t stack_len;
+    CvStack stack;
 } Hasher;
 
 extern void blaze_blake3__mb_fn_hash(uint8_t (*_mb_sret)[32], MbSliceConst_u8 input);

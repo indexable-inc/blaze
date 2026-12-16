@@ -907,12 +907,12 @@ impl<'a> Verified<'a> {
     }
 
     /// The crate the record is of.
-    pub fn key(self) -> CrateItemKey {
+    pub fn key(&self) -> CrateItemKey {
         self.head.key
     }
 
     /// How many bytes the record is.
-    pub fn byte_len(self) -> usize {
+    pub fn byte_len(&self) -> usize {
         self.bytes.len()
     }
 
@@ -1236,6 +1236,9 @@ impl<'a> DepRecord<'a> {
 /// textual scope and no marks ([`Verified::check`]).
 #[derive(Clone, Copy, Debug)]
 pub struct ExportsScope<'a>(ScopeView<'a>);
+
+const _: () = assert!(core::mem::size_of::<ExportsScope<'static>>() <= 32);
+const _: () = assert!(core::mem::size_of::<Option<ScopeOf<'static, &'static str>>>() <= 48);
 
 impl<'a> ExportsScope<'a> {
     pub fn view(self) -> ScopeView<'a> {
@@ -1581,7 +1584,8 @@ pub(crate) fn ns_bloom_tag(ns: Namespace) -> u8 {
 /// Maps `(ns, name)` to a deterministic 2-bit mask inside a 128-bit Bloom filter (`u128`).
 #[inline]
 pub fn name_bloom_bits(ns: Namespace, name: &str) -> u128 {
-    let digest = blaze_ids::Hasher::new(BLOOM_DOMAIN).update(&[ns_bloom_tag(ns)]).update(name.as_bytes()).finish();
+    static BLOOM: blaze_ids::Domain = blaze_ids::Domain::new(BLOOM_DOMAIN);
+    let digest = crate::cell_key::tagged_digest(&BLOOM, ns_bloom_tag(ns), &[], name.as_bytes());
     let b0 = u32::from(digest.0[0] & 127);
     let b1 = u32::from(digest.0[1] & 127);
     (1u128 << b0) | (1u128 << b1)

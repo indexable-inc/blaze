@@ -1287,12 +1287,14 @@ fn lower<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, prepared: &Prepares
                 loop {
                     match r.store.ensure(r.names, r.keys, w) {
                         Ok(()) => return Ok(()),
-                        Err(HeadError::Item(_, Why::NeedConst(c, _))) if lens < MOST_LENS => {
+                        Err(error) => {
+                            let Some(c) = error.need_const() else { return Err(Refused::Container(error)) };
+                            if lens >= MOST_LENS {
+                                return Err(Refused::Lengths);
+                            }
                             lens += 1;
                             eval_len(r, c).map_err(Refused::Length)?;
                         }
-                        Err(HeadError::Item(_, Why::NeedConst(..))) => return Err(Refused::Lengths),
-                        Err(e) => return Err(Refused::Container(e)),
                     }
                 }
             };

@@ -108,7 +108,7 @@ impl<'a> ItemsRecord<'a> {
             return Err(short);
         };
         let body = match self.at_of(self.item_code(i))? {
-            Some(At::File(file)) => self.file_entry(file, self.item_outline(i))?.1.hash,
+            Some(At::File(file)) => self.file_body_hash(file, self.item_outline(i))?,
             Some(At::Expansion(_)) => {
                 let offset = le32(self.bytes, r + 32) as usize;
                 let hashes = self.counts[T_ITEMS].checked_mul(GRAIN_ROW).and_then(|n| base.checked_add(n)).ok_or(short)?;
@@ -157,14 +157,14 @@ impl<'a, L: super::LoadItems<'a>> super::RecordItems<'a, L> {
             }
             return Err(ItemsRecordError::NoPlace { key });
         };
-        let (was, previous) = before.file_entry(old_file, old.outline)?;
-        let (now, current) = record.file_entry(file, row.outline)?;
-        if was.surface() != now.surface() {
-            return Err(ItemsRecordError::Stale { krate: record.key(), file: Some(file), call: None, saw: was.surface(), found: now.surface() });
+        let (saw, was, previous) = before.file_entry(old_file, old.outline, |s, item| (s.surface(), s.id(), item.hash))?;
+        let (found, now, current) = record.file_entry(file, row.outline, |s, item| (s.surface(), s.id(), item.hash))?;
+        if saw != found {
+            return Err(ItemsRecordError::Stale { krate: record.key(), file: Some(file), call: None, saw, found });
         }
-        if was.id() == now.id() {
+        if was == now {
             return Ok(Some(ItemNow::Same(row)));
         }
-        Ok(Some(ItemNow::Fresh { row, text, body_changed: previous.hash != current.hash }))
+        Ok(Some(ItemNow::Fresh { row, text, body_changed: previous != current }))
     }
 }

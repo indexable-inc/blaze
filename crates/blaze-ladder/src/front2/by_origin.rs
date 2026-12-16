@@ -249,7 +249,7 @@ pub fn kind_of_local(lib: LibKey, kind: super::locals::LocalKind) -> Result<Item
         LocalKind::Fn => Ok(ItemKind::Fn(lib)),
         LocalKind::Const => Ok(ItemKind::Const(lib)),
         LocalKind::Static => Ok(ItemKind::Static(lib)),
-        other => Err(FillError::LocalWithoutHead { lib, form: other.form() }),
+        other => Err(FillError::LocalWithoutHead { lib: Box::new(lib), form: other.form() }),
     }
 }
 

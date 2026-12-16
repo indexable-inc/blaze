@@ -47,7 +47,7 @@ pub mod members;
 pub use grain::{ItemNow, ItemPieces};
 pub use members::Members;
 
-use core::cell::{Cell, OnceCell, RefCell};
+use core::cell::{Cell, OnceCell, Ref, RefCell};
 
 use blaze_hash::HashMap;
 use blaze_hash::cap::Map;
@@ -230,6 +230,29 @@ pub enum TextOf<'r> {
     File { index: u32, path: PackagePath<'r> },
     /// The expansion of the macro call `call`: its own record's text.
     Expansion { call: ItemKey },
+}
+
+/// A single column lookup never needs the loader's stale-file digests.
+#[derive(Clone, Copy, Debug)]
+pub enum ItemReadError {
+    Short { what: &'static str, at: usize },
+    Utf8 { what: &'static str, at: usize },
+    Byte { what: &'static str, byte: u8 },
+}
+
+const _: () = assert!(core::mem::size_of::<ItemReadError>() <= 32);
+const _: () = assert!(core::mem::size_of::<Result<Option<ItemIdentity<'static>>, ItemReadError>>() <= 208);
+
+impl From<ItemReadError> for ItemsRecordError {
+    #[cold]
+    #[inline(never)]
+    fn from(error: ItemReadError) -> Self {
+        match error {
+            ItemReadError::Short { what, at } => Self::Short { what, at },
+            ItemReadError::Utf8 { what, at } => Self::Utf8 { what, at },
+            ItemReadError::Byte { what, byte } => Self::Byte { what, byte },
+        }
+    }
 }
 
 /// Why an items record was not written or not read.
@@ -2104,6 +2127,31 @@ enum Snapshot<'a> {
     Solved { source: &'a SourceFile<'a>, digest: FileItemsId, surface: ContentId, bump: Bump<'a> },
 }
 
+type FileMemo<'a> = HashMap<u32, Result<Snapshot<'a>, ItemsRecordError>, Alloc<'a>>;
+
+/// Hold the cache borrow until the error is expanded at the public boundary.
+enum SnapshotError<'r, 'a> {
+    MissingFile(u32),
+    MissingEntry(ItemIndex),
+    Cached(Ref<'r, FileMemo<'a>>, u32),
+}
+
+const _: () = assert!(core::mem::size_of::<SnapshotError<'static, 'static>>() <= 32);
+const _: () = assert!(core::mem::size_of::<Result<ContentId, SnapshotError<'static, 'static>>>() <= 48);
+
+impl From<SnapshotError<'_, '_>> for ItemsRecordError {
+    #[cold]
+    #[inline(never)]
+    fn from(error: SnapshotError<'_, '_>) -> Self {
+        match error {
+            SnapshotError::MissingFile(index) => Self::Short { what: "a file row", at: index as usize },
+            SnapshotError::MissingEntry(index) => Self::Short { what: "an entry of the current FileItems record", at: index.at() },
+            SnapshotError::Cached(files, index) => files.get(&index).and_then(|answer| answer.as_ref().err())
+                .expect("a failed file lookup held by the cache borrow").clone(),
+        }
+    }
+}
+
 impl<'a> Snapshot<'a> {
     fn id(&self) -> ContentId {
         match self {
@@ -2803,7 +2851,7 @@ pub struct ItemsRecord<'a> {
     // so a loader serving different text for the same expected id is still checked.
     verified_expansions: RefCell<Guarded<'a, Map<ContentId, &'a str>>>,
     source: Option<ABox<'a, FileSource<'a>>>,
-    current: RefCell<HashMap<u32, Result<Snapshot<'a>, ItemsRecordError>, Alloc<'a>>>,
+    current: RefCell<FileMemo<'a>>,
     decoded: Cell<ItemsDecoded>,
     alloc: Alloc<'a>,
 }
@@ -2902,29 +2950,29 @@ impl<'a> ItemsRecord<'a> {
 
     /// The crate's library name.
     pub fn name(&self) -> Result<&'a str, ItemsRecordError> {
-        self.str_at("the crate's name", self.field(F_NAME_AT), self.field(F_NAME_LEN))
+        self.str_at("the crate's name", self.field(F_NAME_AT), self.field(F_NAME_LEN)).map_err(ItemsRecordError::from)
     }
 
     pub fn decoded(&self) -> ItemsDecoded {
         self.decoded.get()
     }
 
-    fn str_at(&self, what: &'static str, at: u32, len: u32) -> Result<&'a str, ItemsRecordError> {
+    fn str_at(&self, what: &'static str, at: u32, len: u32) -> Result<&'a str, ItemReadError> {
         let (at, len) = (usize::try_from(at).unwrap_or(usize::MAX), usize::try_from(len).unwrap_or(usize::MAX));
         match self.strings {
             StringsMode::Verified(strings) => {
                 let Some(end) = at.checked_add(len).filter(|end| *end <= strings.len()) else {
-                    return Err(ItemsRecordError::Short { what, at });
+                    return Err(ItemReadError::Short { what, at });
                 };
                 // No UTF-8 check here: `check` checked the whole section. A range that cuts a
                 // character (a writer's bug: the writer stores whole strings) is refused by name.
-                strings.get(at..end).ok_or(ItemsRecordError::Utf8 { what, at })
+                strings.get(at..end).ok_or(ItemReadError::Utf8 { what, at })
             }
             StringsMode::Lazy(bytes) => {
                 let Some(slice) = at.checked_add(len).and_then(|end| bytes.get(at..end)) else {
-                    return Err(ItemsRecordError::Short { what, at });
+                    return Err(ItemReadError::Short { what, at });
                 };
-                core::str::from_utf8(slice).map_err(|e| ItemsRecordError::Utf8 { what, at: at.saturating_add(e.valid_up_to()) })
+                core::str::from_utf8(slice).map_err(|e| ItemReadError::Utf8 { what, at: at.saturating_add(e.valid_up_to()) })
             }
         }
     }
@@ -3053,7 +3101,7 @@ impl<'a> ItemsRecord<'a> {
 
     /// The current FileItems body hash of `outline` in `file` without touching the `grain` section.
     pub fn file_body_hash(&self, file: u32, outline: ItemIndex) -> Result<ContentId, ItemsRecordError> {
-        Ok(self.file_entry(file, outline)?.1.hash)
+        Ok(self.file_entry(file, outline, |_, entry| entry.hash)?)
     }
 
     #[inline]
@@ -3069,7 +3117,7 @@ impl<'a> ItemsRecord<'a> {
     #[inline]
     pub(super) fn member_name(&self, k: usize) -> Result<&'a str, ItemsRecordError> {
         let len = u32::try_from(self.member_cols.meta.get(k) & 0xffff).unwrap_or(0);
-        self.str_at("a member's name", self.member_cols.name_at.get_u32(k), len)
+        self.str_at("a member's name", self.member_cols.name_at.get_u32(k), len).map_err(ItemsRecordError::from)
     }
 
     #[inline]
@@ -3081,28 +3129,28 @@ impl<'a> ItemsRecord<'a> {
         (key, head, marks)
     }
 
-    fn module_key(&self, index: u32) -> Result<ItemKey, ItemsRecordError> {
+    fn module_key(&self, index: u32) -> Result<ItemKey, ItemReadError> {
         if (index as usize) < self.counts[T_MODULES] {
             Ok(key_at(self.bytes, self.row(T_MODULES, index as usize)))
         } else {
-            Err(ItemsRecordError::Short { what: "a module row", at: index as usize })
+            Err(ItemReadError::Short { what: "a module row", at: index as usize })
         }
     }
 
     /// The text a row's `at` code names; `None` for no place.
-    fn at_of(&self, code: u32) -> Result<Option<At>, ItemsRecordError> {
+    fn at_of(&self, code: u32) -> Result<Option<At>, ItemReadError> {
         if code == NONE {
             return Ok(None);
         }
         if code & EXPANSION != 0 {
             let i = (code & !EXPANSION) as usize;
             if i >= self.counts[T_EXPANSIONS] {
-                return Err(ItemsRecordError::Short { what: "an expansion row", at: i });
+                return Err(ItemReadError::Short { what: "an expansion row", at: i });
             }
             return Ok(Some(At::Expansion(key_at(self.bytes, self.row(T_EXPANSIONS, i)))));
         }
         if code as usize >= self.counts[T_FILES] {
-            return Err(ItemsRecordError::Short { what: "a file row", at: code as usize });
+            return Err(ItemReadError::Short { what: "a file row", at: code as usize });
         }
         Ok(Some(At::File(code)))
     }
@@ -3133,13 +3181,15 @@ impl<'a> ItemsRecord<'a> {
 
     pub fn file(&self, index: u32) -> Result<Option<FileRow<'a>>, ItemsRecordError> {
         let Some(row) = self.file_surface(index)? else { return Ok(None) };
-        let file = self.snapshot(index)?;
-        Ok(Some(FileRow { path: row.path, shown: row.shown, id: file.id(), len: u32_of(file.text().len(), "a file's length")? }))
+        let (id, len) = self.snapshot(index, |file| (file.id(), file.text().len()))?;
+        Ok(Some(FileRow { path: row.path, shown: row.shown, id, len: u32_of(len, "a file's length")? }))
     }
 
     /// Returns the checked file snapshot without consulting the expansion memo.
     pub fn current_file(&self, index: u32) -> Result<CurrentFile<'a>, ItemsRecordError> {
-        match self.snapshot(index)? {
+        // Release the cache borrow before replacing a solved snapshot.
+        let snapshot = self.snapshot(index, |file| *file)?;
+        match snapshot {
             Snapshot::Record(file) => Ok(file),
             Snapshot::Solved { source, digest, bump, .. } => {
                 let file = CurrentFile::from_digested(index, source.text, digest, &source.outline, bump)?;
@@ -3149,24 +3199,49 @@ impl<'a> ItemsRecord<'a> {
         }
     }
 
-    fn snapshot(&self, index: u32) -> Result<Snapshot<'a>, ItemsRecordError> {
-        if let Some(file) = self.current.borrow().get(&index) {
-            return file.clone();
+    #[inline(always)]
+    fn snapshot<T>(&self, index: u32, read: impl FnOnce(&Snapshot<'a>) -> T) -> Result<T, SnapshotError<'_, 'a>> {
+        let files = self.current.borrow();
+        match files.get(&index) {
+            Some(Ok(file)) => return Ok(read(file)),
+            Some(Err(_)) => return Err(SnapshotError::Cached(files, index)),
+            None => {}
         }
+        drop(files);
+        if index as usize >= self.files() {
+            return Err(SnapshotError::MissingFile(index));
+        }
+        let answer = self.load_snapshot(index);
+        self.current.borrow_mut().insert(index, answer);
+        let files = self.current.borrow();
+        match files.get(&index).expect("just inserted this file") {
+            Ok(file) => Ok(read(file)),
+            Err(_) => Err(SnapshotError::Cached(files, index)),
+        }
+    }
+
+    #[inline(always)]
+    fn file_entry<T>(
+        &self, file: u32, index: ItemIndex, read: impl FnOnce(&Snapshot<'a>, &blaze_surface::Item) -> T,
+    ) -> Result<T, SnapshotError<'_, 'a>> {
+        self.snapshot(file, |current| match current {
+            Snapshot::Record(file) => file.view.item(index).map(|entry| read(current, &entry.item)),
+            Snapshot::Solved { source, .. } => source.outline.items().get(index.at()).map(|entry| read(current, entry)),
+        })?.ok_or(SnapshotError::MissingEntry(index))
+    }
+
+    #[inline(never)]
+    fn load_snapshot(&self, index: u32) -> Result<Snapshot<'a>, ItemsRecordError> {
         let row = self.file_surface(index)?.ok_or(ItemsRecordError::Short { what: "a file row", at: index as usize })?;
         let gone = || ItemsRecordError::Gone { krate: self.key, file: Some(index), call: None };
-        let answer = (|| {
-            let source = self.source.as_ref().ok_or_else(gone)?;
-            let current = source(index, row.path, row.surface, self.edition(), self.std_is().blaze_edition())?.ok_or_else(gone)?;
-            let mut decoded = self.decoded.get();
-            decoded.texts += 1;
-            decoded.text_bytes += current.text.len();
-            self.decoded.set(decoded);
-            self.check_file(index, row.surface, current.surface)?;
-            Ok(Snapshot::Record(current))
-        })();
-        self.current.borrow_mut().insert(index, answer.clone());
-        answer
+        let source = self.source.as_ref().ok_or_else(gone)?;
+        let current = source(index, row.path, row.surface, self.edition(), self.std_is().blaze_edition())?.ok_or_else(gone)?;
+        let mut decoded = self.decoded.get();
+        decoded.texts += 1;
+        decoded.text_bytes += current.text.len();
+        self.decoded.set(decoded);
+        self.check_file(index, row.surface, current.surface)?;
+        Ok(Snapshot::Record(current))
     }
 
     fn check_file(&self, index: u32, saw: ContentId, found: ContentId) -> Result<(), ItemsRecordError> {
@@ -3178,20 +3253,10 @@ impl<'a> ItemsRecord<'a> {
         Ok(())
     }
 
-    fn file_entry(&self, file: u32, index: ItemIndex) -> Result<(Snapshot<'a>, blaze_surface::Item), ItemsRecordError> {
-        let current = self.snapshot(file)?;
-        let entry = match current {
-            Snapshot::Record(file) => file.view.item(index).map(|entry| entry.item),
-            Snapshot::Solved { source, .. } => source.outline.items().get(index.at()).copied(),
-        }.ok_or(ItemsRecordError::Short { what: "an entry of the current FileItems record", at: index.at() })?;
-        Ok((current, entry))
-    }
-
     fn item_span(&self, at: Option<At>, index: ItemIndex, start: u32, len: u32) -> Result<Option<TextSpan>, ItemsRecordError> {
         Ok(match at {
             Some(at @ At::File(file)) => {
-                let (_, entry) = self.file_entry(file, index)?;
-                let range = entry.range;
+                let range = self.file_entry(file, index, |_, entry| entry.range)?;
                 Some(TextSpan { at, start: range.start, len: range.len() })
             }
             Some(at) => Some(TextSpan { at, start, len }),
@@ -3254,7 +3319,7 @@ impl<'a> ItemsRecord<'a> {
     /// ([`ItemsRecordError::Stale`]) every time it is asked.
     pub fn whole(&self, at: At, read: &dyn Fn(TextOf<'_>) -> Option<&'a str>) -> Result<&'a str, ItemsRecordError> {
         let call_key = match at {
-            At::File(file) => return Ok(self.snapshot(file)?.text()),
+            At::File(file) => return Ok(self.snapshot(file, Snapshot::text)?),
             At::Expansion(call) => call,
         };
         let call = Some(call_key);
@@ -3322,11 +3387,11 @@ impl<'a> ItemsRecord<'a> {
     }
 
     /// Surface facts of item row `i`, in key order.
-    pub fn identity_at(&self, i: usize) -> Result<Option<ItemIdentity<'a>>, ItemsRecordError> {
+    pub fn identity_at(&self, i: usize) -> Result<Option<ItemIdentity<'a>>, ItemReadError> {
         if i >= self.counts[T_ITEMS] {
             return Ok(None);
         }
-        let c = self.item_cols;
+        let c = &self.item_cols;
         let meta = c.meta.get(i);
         let name_len = u32::try_from(meta & 0xffff).unwrap_or(0);
         let kind_byte = u8::try_from((meta >> 16) & 0xff).unwrap_or(0);
@@ -3335,7 +3400,7 @@ impl<'a> ItemsRecord<'a> {
         let impl_row = c.impl_row.get_u32(i);
         Ok(Some(ItemIdentity {
             key: self.item_key(i),
-            kind: ItemKind::from_byte(kind_byte).ok_or(ItemsRecordError::Byte { what: "an item kind", byte: kind_byte })?,
+            kind: ItemKind::from_byte(kind_byte).ok_or_else(|| ItemReadError::Byte { what: "an item kind", byte: kind_byte })?,
             module: self.module_key(c.module.get_u32(i))?,
             at: self.at_of(c.code.get_u32(i))?,
             outline: ItemIndex(c.outline.get_u32(i)),
@@ -3355,7 +3420,7 @@ impl<'a> ItemsRecord<'a> {
     /// Visits every function item outside an `extern` block whose signature head mentions
     /// `no_mangle` or `export_name`, scanning only the in-memory `meta` column (zero file reads).
     pub fn each_export_candidate(&self, each: &mut dyn FnMut(ItemKey, Option<&'a str>, bool, bool)) -> Result<(), ItemsRecordError> {
-        let c = self.item_cols;
+        let c = &self.item_cols;
         let mask = u64::from(EXPORT_NO_MANGLE | EXPORT_NAME) << 24;
         for i in 0..self.items() {
             let meta = c.meta.get(i);
@@ -3376,7 +3441,7 @@ impl<'a> ItemsRecord<'a> {
 
     pub fn identity(&self, key: ItemKey) -> Result<Option<ItemIdentity<'a>>, ItemsRecordError> {
         match self.find(T_ITEMS, key) {
-            Some(i) => self.identity_at(i),
+            Some(i) => self.identity_at(i).map_err(ItemsRecordError::from),
             None => Ok(None),
         }
     }
@@ -3440,18 +3505,19 @@ impl<'a> ItemsRecord<'a> {
 
     pub fn item_at(&self, i: usize) -> Result<Option<ItemRow<'a>>, ItemsRecordError> {
         let Some(identity) = self.identity_at(i)? else { return Ok(None) };
-        let c = self.item_cols;
+        let c = &self.item_cols;
         let header_start = c.header_start.get_u32(i);
         let (text, impl_header) = match identity.at {
             Some(at @ At::File(file)) => {
-                let (current, entry) = self.file_entry(file, identity.outline)?;
-                let header = if header_start == NONE { None } else {
-                    let start = current.outer_end(&entry).min(entry.signature.end);
-                    let header = entry.text(current.text(), blaze_surface::Range::new(start, entry.signature.end)).trim();
-                    let (start, len) = span_in(current.text(), header).ok_or(ItemsRecordError::NoPlace { key: identity.key })?;
-                    Some(TextSpan { at, start, len })
-                };
-                (Some(TextSpan { at, start: entry.range.start, len: entry.range.len() }), header)
+                self.file_entry(file, identity.outline, |current, entry| {
+                    let header = if header_start == NONE { None } else {
+                        let start = current.outer_end(entry).min(entry.signature.end);
+                        let header = entry.text(current.text(), blaze_surface::Range::new(start, entry.signature.end)).trim();
+                        let (start, len) = span_in(current.text(), header)?;
+                        Some(TextSpan { at, start, len })
+                    };
+                    Some((Some(TextSpan { at, start: entry.range.start, len: entry.range.len() }), header))
+                })?.ok_or_else(|| ItemsRecordError::NoPlace { key: identity.key })?
             }
             Some(at) => (
                 Some(TextSpan { at, start: c.start.get_u32(i), len: c.len.get_u32(i) }),
@@ -3482,7 +3548,7 @@ impl<'a> ItemsRecord<'a> {
         if i >= self.counts[T_IMPLS] {
             return Ok(None);
         }
-        let c = self.impl_cols;
+        let c = &self.impl_cols;
         let key = self.key_from_tail(Self::tail_at(c.keys, i));
         let meta = c.meta.get(i);
         let bits = u32::try_from(meta & 0xffff_ffff).unwrap_or(0);
@@ -3574,20 +3640,20 @@ impl<'a> ItemsRecord<'a> {
         let (second_at, second_len) = (le32(b, r + 56), le32(b, r + 60));
         let (first, params) = match self.at_of(code)? {
             Some(at @ At::File(file)) => {
-                let (current, item) = self.file_entry(file, ItemIndex(le32(b, r + 68)))?;
-                let missing = || ItemsRecordError::NoPlace { key: def };
-                let range = item.body.ok_or_else(missing)?;
-                let span = |part: &str| {
-                    let (start, len) = span_in(current.text(), part).ok_or_else(missing)?;
-                    Ok::<_, ItemsRecordError>(TextSpan { at, start, len })
-                };
-                let body = span(crate::task::inside(item.text(current.text(), range)))?;
-                let params = if flags & HAS_PARAMS != 0 {
-                    let start = item.name.ok_or_else(missing)?.end;
-                    let between = item.text(current.text(), blaze_surface::Range::new(start, range.start)).trim();
-                    Some(span(crate::task::inside(between))?)
-                } else { None };
-                (Some(body), params)
+                self.file_entry(file, ItemIndex(le32(b, r + 68)), |current, item| {
+                    let range = item.body?;
+                    let span = |part: &str| {
+                        let (start, len) = span_in(current.text(), part)?;
+                        Some(TextSpan { at, start, len })
+                    };
+                    let body = span(crate::task::inside(item.text(current.text(), range)))?;
+                    let params = if flags & HAS_PARAMS != 0 {
+                        let start = item.name?.end;
+                        let between = item.text(current.text(), blaze_surface::Range::new(start, range.start)).trim();
+                        Some(span(crate::task::inside(between))?)
+                    } else { None };
+                    Some((Some(body), params))
+                })?.ok_or_else(|| ItemsRecordError::NoPlace { key: def })?
             }
             _ => (
                 self.span(code, le32(b, r + 48), le32(b, r + 52))?,
@@ -4019,7 +4085,7 @@ extern "system" { pub fn host_call(); }
             assert_eq!(record.owned_members(), 1);
             record.use_solved_texts(names, bump);
             for file in 0..record.files() as u32 {
-                let direct = record.snapshot(file).expect("solved file");
+                let direct = record.snapshot(file, |s| *s).map_err(super::ItemsRecordError::from).expect("solved file");
                 let wire = record.current_file(file).expect("materialized FileItems");
                 assert_eq!(direct.id(), FileItemsId::of(direct.text()).0);
                 assert_eq!(direct.id(), wire.view.file());

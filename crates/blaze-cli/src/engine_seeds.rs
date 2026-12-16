@@ -62,7 +62,7 @@ use blaze_ladder::front2::heads::Want;
 use blaze_ladder::front2::item_shown::ItemShown;
 use blaze_ladder::front2::program::lazy::LoadedPolyCode;
 use blaze_ladder::front2::source::{NamesSource, Records};
-use blaze_ladder::front2::tables::head::{FreezeError, FrozenHead, Known, KnownHeads, NotTheirs, VERSION, WANT_BYTES, cell_id as head_cell_id, want_bytes};
+use blaze_ladder::front2::tables::head::{FreezeError, FreezeFailure, FrozenHead, Known, KnownHeads, NotTheirs, VERSION, WANT_BYTES, cell_id as head_cell_id, want_bytes};
 use blaze_ladder::front2::tables::seeds::{BodyLocals, MOST_CELLS, RequestHeads, SeedError};
 pub(crate) use blaze_ladder::front2::tables::seeds::RequestSeed as BodySeed;
 use blaze_own::{Alloc, SharedAlloc};
@@ -564,7 +564,7 @@ pub(crate) struct SeedTally {
     /// Bodies refused at a seed: a head the frozen form cannot hold yet, or a freeze error.
     pub(crate) refused: u32,
     /// Of those, refused because a head needs a constant's value and the freeze has no
-    /// evaluator yet (front2 tables/head.rs `FreezeError::Const`; `consts: None`): each body's
+    /// evaluator yet (front2 tables/head.rs `FreezeFailure::Const`; `consts: None`): each body's
     /// note names the head and the constant by path and the evaluator's reason.
     pub(crate) refused_const: u32,
     /// The check rounds of the seeded bodies (front2 tables/cost.rs `Spent::rounds`).
@@ -1896,7 +1896,7 @@ impl<'t, 's, 'n> StretchHeads<'t, 's, 'n> {
         }
         match self.resolve(cell) {
             Known::Bytes(bytes) => {
-                let frozen = FrozenHead::read(bytes).map_err(|error| FreezeError::Read { want: cell, error })?;
+                let frozen = FrozenHead::read(bytes).map_err(|error| FreezeError::failed(FreezeFailure::Read { want: cell, error }))?;
                 let mut memo = self.memo.borrow_mut();
                 if memo.len() < MOST_CELLS {
                     memo.insert(key, CachedKnown::Head(frozen));

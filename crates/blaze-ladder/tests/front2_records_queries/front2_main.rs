@@ -521,7 +521,7 @@ impl<'n> WalkHooks<'n> for HisMain<'n> {
             Err(CheckFail::Head { error: HeadError::Item(k, why), .. }) => {
                 let k = *k;
                 let text = names.item_text(k).map(|t| t.text).unwrap_or("");
-                let at = match why {
+                let at = match why.as_ref() {
                     Why::Unsupported(_, r)
                     | Why::UnsupportedIn(_, _, r)
                     | Why::Program(_, r)

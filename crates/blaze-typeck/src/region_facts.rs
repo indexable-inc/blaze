@@ -407,7 +407,7 @@ mod tests {
         let r = t.intern(PNode::Ref(Mutbl::Not, u)).unwrap();
         let io = t.intern_list(&[r, r, r]).unwrap();
         let f = t.intern(PNode::FnPtr(io, FnPtrHeader::RUST)).unwrap();
-        RegionCol::lay(t.view(), f, &NoNominal, slots, blaze_own::testing::heap().alloc()).unwrap()
+        RegionCol::lay(&t.view(), f, &NoNominal, slots, blaze_own::testing::heap().alloc()).unwrap()
     }
 
     /// A view reads what the owned column and parameters read; two columns that differ in one

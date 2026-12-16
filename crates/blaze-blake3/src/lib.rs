@@ -262,9 +262,10 @@ fn one_chunk(e: Engine, key: &[u32; 8], flags: u32, input: &[u8]) -> [u8; OUT_LE
     let mut cv = *key;
     let mut start = CHUNK_START;
     let mut rest = input;
-    while let Some((block, after)) = rest.split_first_chunk::<BLOCK_LEN>()
-        && !after.is_empty()
-    {
+    while let Some((block, after)) = rest.split_first_chunk::<BLOCK_LEN>() {
+        if after.is_empty() {
+            break;
+        }
         single_in_place(e, &mut cv, block, 0, flags | start);
         start = 0;
         rest = after;
@@ -469,6 +470,7 @@ pub(crate) struct ChunkState {
 }
 
 impl ChunkState {
+    #[inline(always)]
     pub(crate) fn new(key: &[u32; 8], counter: u64, flags: u32) -> ChunkState {
         ChunkState {
             cv: *key,
@@ -534,9 +536,10 @@ impl ChunkState {
             self.compress_block(e, &block);
             self.block_len = 0;
         }
-        while let Some((block, after)) = input.split_first_chunk::<BLOCK_LEN>()
-            && !after.is_empty()
-        {
+        while let Some((block, after)) = input.split_first_chunk::<BLOCK_LEN>() {
+            if after.is_empty() {
+                break;
+            }
             self.compress_block(e, block);
             input = after;
         }
@@ -560,6 +563,14 @@ impl ChunkState {
     }
 }
 
+/// A stream of at most one chunk never pushes a chaining value. Keep the
+/// 1,760-byte payload inactive until the first push, including for clones.
+#[derive(Clone)]
+enum CvStack {
+    Empty,
+    Active { len: u8, cvs: [[u32; 8]; MAX_DEPTH + 1] },
+}
+
 /// A message fed in pieces: [`Hasher::new`] (the plain hash), [`Hasher::new_keyed`],
 /// [`Hasher::new_derive_key`] and [`Hasher::new_from_context_key`] (or [`Hasher::on`], any mode
 /// by a handed engine), then [`Hasher::update`]s and [`Hasher::finalize`] (or
@@ -569,48 +580,54 @@ impl ChunkState {
 pub struct Hasher {
     engine: Engine,
     key: [u32; 8],
-    flags: u32,
+    /// Carries the mode flags unchanged across every chunk boundary.
     chunk: ChunkState,
     /// The chaining values of the complete subtrees left of `chunk`, largest first, merged
     /// lazily: the top one waits for what comes after it, since it may be a child of the root.
-    stack: [[u32; 8]; MAX_DEPTH + 1],
-    stack_len: u8,
+    stack: CvStack,
 }
 
+// Stage 0 gives each Engine enum a four-byte tag.
+const _: () = assert!(core::mem::size_of::<Hasher>() <= 1928);
+
 impl Hasher {
+    #[inline(always)]
     fn with_key(engine: Engine, key: [u32; 8], flags: u32) -> Hasher {
         Hasher {
             engine,
             key,
-            flags,
             chunk: ChunkState::new(&key, 0, flags),
-            stack: [[0; 8]; MAX_DEPTH + 1],
-            stack_len: 0,
+            stack: CvStack::Empty,
         }
     }
 
     /// A hasher of BLAKE3's plain mode.
+    #[inline(always)]
     pub fn new() -> Hasher {
         Hasher::with_key(Engine::detected(), IV, 0)
     }
 
     /// A hasher of `mode` that runs by `engine`.
+    #[inline(always)]
     pub fn on(engine: Engine, mode: Mode) -> Hasher {
         let (key, flags) = mode.key_and_flags();
         Hasher::with_key(engine, key, flags)
     }
 
     /// A hasher of the keyed mode under `key`.
+    #[inline(always)]
     pub fn new_keyed(key: &[u8; OUT_LEN]) -> Hasher {
         Hasher::with_key(Engine::detected(), words_of(key), KEYED_HASH)
     }
 
     /// A hasher deriving a key from what it is fed under `context`.
+    #[inline(always)]
     pub fn new_derive_key(context: &str) -> Hasher {
         Hasher::new_from_context_key(&context_key(context))
     }
 
     /// [`Hasher::new_derive_key`] for the context whose [`context_key`] is `key`.
+    #[inline(always)]
     pub fn new_from_context_key(key: &[u8; OUT_LEN]) -> Hasher {
         Hasher::with_key(Engine::detected(), words_of(key), DERIVE_KEY_MATERIAL)
     }
@@ -640,7 +657,7 @@ impl Hasher {
             let counter = self.chunk.counter;
             let cv = self.chunk.output(e).chaining_value();
             self.push_cv(cv, counter);
-            self.chunk = ChunkState::new(&self.key, counter + 1, self.flags);
+            self.chunk = ChunkState::new(&self.key, counter + 1, self.chunk.flags);
         }
         // The chunk is empty here. While more than a chunk is left (so none of it is the last
         // chunk), the largest power-of-two subtree that fits and that the chunks so far leave
@@ -659,17 +676,17 @@ impl Hasher {
                     panic!("missing whole BLAKE3 chunk");
                 };
                 input = rest;
-                self.push_cv(tree::chunk_cv(e, &self.key, self.flags, chunk, counter), counter);
+                self.push_cv(tree::chunk_cv(e, &self.key, self.chunk.flags, chunk, counter), counter);
             } else {
                 let (head, rest) = input.split_at(subtree);
-                let [left, right] = tree::subtree_to_parent(e, &self.key, self.flags, head, counter);
+                let [left, right] = tree::subtree_to_parent(e, &self.key, self.chunk.flags, head, counter);
                 input = rest;
                 // Pushed one at a time, so the right one is never merged before what follows
                 // it is known: it may be a child of the root.
                 self.push_cv(left, counter);
                 self.push_cv(right, counter + chunks / 2);
             }
-            self.chunk = ChunkState::new(&self.key, counter + chunks, self.flags);
+            self.chunk = ChunkState::new(&self.key, counter + chunks, self.chunk.flags);
         }
         self.chunk.update(e, input);
         self
@@ -681,25 +698,31 @@ impl Hasher {
     /// subtrees of any power-of-two size). The new value is not merged: it may be the root's
     /// child, which only what follows it can say.
     fn push_cv(&mut self, cv: [u32; 8], counter: u64) {
+        let CvStack::Active { len, cvs } = &mut self.stack else {
+            let mut cvs = [[0; 8]; MAX_DEPTH + 1];
+            cvs[0] = cv;
+            self.stack = CvStack::Active { len: 1, cvs };
+            return;
+        };
         let keep = counter.count_ones();
-        while u32::from(self.stack_len) > keep {
-            let top = usize::from(self.stack_len);
-            let parent = parent_output(&self.stack[top - 2], &self.stack[top - 1], &self.key, self.flags, self.engine);
-            self.stack[top - 2] = parent.chaining_value();
-            self.stack_len -= 1;
+        while u32::from(*len) > keep {
+            let top = usize::from(*len);
+            let parent = parent_output(&cvs[top - 2], &cvs[top - 1], &self.key, self.chunk.flags, self.engine);
+            cvs[top - 2] = parent.chaining_value();
+            *len -= 1;
         }
-        self.stack[usize::from(self.stack_len)] = cv;
-        self.stack_len += 1;
+        cvs[usize::from(*len)] = cv;
+        *len += 1;
     }
 
     /// The root node: the current chunk (or, if it is empty, the parent of the top two
     /// subtrees) folded with every subtree left of it, right to left.
     fn root(&self) -> Output {
         let e = self.engine;
-        let depth = usize::from(self.stack_len);
-        if depth == 0 {
+        let CvStack::Active { len, cvs } = &self.stack else {
             return self.chunk.output(e);
-        }
+        };
+        let depth = usize::from(*len);
         let (mut output, left) = if self.chunk.len() > 0 {
             // `update` merges the stack lazily: bytes fed into a chunk after a pushed subtree
             // (an update's tail, or `append` into the empty chunk an exactly fed subtree leaves)
@@ -708,24 +731,24 @@ impl Hasher {
             // merged first, as the official crate's `merge_cv_stack` does before it finalizes;
             // folding each into the chunk one by one gives another tree, and another hash.
             let keep = self.chunk.counter.count_ones();
-            let mut top = self.stack_len;
-            let mut merged = self.stack[depth - 1];
+            let mut top = *len;
+            let mut merged = cvs[depth - 1];
             while u32::from(top) > keep {
                 assert!(top >= 2, "blaze_blake3::Hasher: a stack deeper than its chunk counter allows (a bug in `update`)");
                 let below = usize::from(top) - 2;
-                merged = parent_output(&self.stack[below], &merged, &self.key, self.flags, e).chaining_value();
+                merged = parent_output(&cvs[below], &merged, &self.key, self.chunk.flags, e).chaining_value();
                 top -= 1;
             }
             let chunk = self.chunk.output(e).chaining_value();
-            (parent_output(&merged, &chunk, &self.key, self.flags, e), usize::from(top) - 1)
+            (parent_output(&merged, &chunk, &self.key, self.chunk.flags, e), usize::from(top) - 1)
         } else {
             // An empty chunk after input follows only a subtree's two children (`update`), so
             // the stack holds two at least.
             assert!(depth >= 2, "blaze_blake3::Hasher: an empty chunk over one subtree (a bug in `update`)");
-            (parent_output(&self.stack[depth - 2], &self.stack[depth - 1], &self.key, self.flags, e), depth - 2)
+            (parent_output(&cvs[depth - 2], &cvs[depth - 1], &self.key, self.chunk.flags, e), depth - 2)
         };
-        for cv in self.stack.iter().take(left).rev() {
-            output = parent_output(cv, &output.chaining_value(), &self.key, self.flags, e);
+        for cv in cvs.iter().take(left).rev() {
+            output = parent_output(cv, &output.chaining_value(), &self.key, self.chunk.flags, e);
         }
         output
     }
@@ -742,6 +765,7 @@ impl Hasher {
 }
 
 impl Default for Hasher {
+    #[inline(always)]
     fn default() -> Hasher {
         Hasher::new()
     }
@@ -1123,9 +1147,8 @@ fn many_of<const N: usize>(e: Engine, key: &[u32; 8], flags: u32, inputs: &[&[u8
         let mut lane_flags = [0; N];
         let mut last = [false; N];
         for lane in 0..N {
-            if let Some((block, after)) = rest[lane].split_first_chunk::<BLOCK_LEN>()
-                && !after.is_empty()
-            {
+            let next = rest[lane].split_first_chunk::<BLOCK_LEN>();
+            if let Some((block, after)) = next.filter(|(_, after)| !after.is_empty()) {
                 rows[lane] = lanes::block_words(block);
                 block_len[lane] = full;
                 lane_flags[lane] = flags | start[lane];
@@ -1149,7 +1172,10 @@ fn many_of<const N: usize>(e: Engine, key: &[u32; 8], flags: u32, inputs: &[&[u8
             lane_flags,
         );
         for (lane, slot) in slots.iter_mut().enumerate() {
-            if last[lane] && let Some(dest) = slot.take() {
+            if !last[lane] {
+                continue;
+            }
+            if let Some(dest) = slot.take() {
                 let mut digest = [0u32; 8];
                 for (word, column) in digest.iter_mut().zip(&cv) {
                     *word = column[lane];
@@ -1283,6 +1309,22 @@ mod tests {
         BLOCK_LEN, CHUNK_LEN, Hasher, SubtreeHasher, compress, compress_in_place, context_key, first_8,
         finalize_subtrees, finalize_subtrees_from_context_key, finalize_subtrees_keyed, lanes,
     };
+
+    #[test]
+    fn stack_stays_empty_through_the_first_chunk() {
+        let key = [23; 32];
+        let chunk = [42; CHUNK_LEN];
+        let mut h = Hasher::new_keyed(&key);
+        h.update(&chunk);
+        assert!(matches!(&h.stack, super::CvStack::Empty));
+        assert_eq!(h.finalize(), super::keyed_hash(&key, &chunk));
+
+        let mut longer = h.clone();
+        longer.update(&[42]);
+        assert!(matches!(&longer.stack, super::CvStack::Active { len: 1, .. }));
+        assert_eq!(longer.finalize(), super::keyed_hash(&key, &[42; CHUNK_LEN + 1]));
+        assert_eq!(h.finalize(), super::keyed_hash(&key, &chunk));
+    }
 
     /// The in-place moves must implement the public schedule in the same direction.
     #[test]

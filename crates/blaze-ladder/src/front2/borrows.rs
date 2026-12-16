@@ -41,14 +41,13 @@ use super::borrows_nested::{
 };
 use super::stalled_goals::{AsyncInteriors, Decision, Stalls, decide_stalled_goals};
 use super::borrows_unmade::{AdtUnmade, HeadClass};
-use super::heads::{HeadError, Want, member_fn_want};
+use super::heads::{Want, member_fn_want};
 use super::index::Index;
 use super::keys::{Origin, checker_of};
 use super::project::{BodyRef, BodyVerdict, MOST_LENS, ProjectWorld};
 use super::project_records::BodySource;
 use super::source::NamesSource;
 use super::tables::view::BodyHeadFacts;
-use super::types::Why;
 
 /// The facts a callee's generic shape is counted by (D148: the same as its signature column's):
 /// each declared count from the names (`HeadsArity`), an opaque's captures from its head record
@@ -1192,7 +1191,7 @@ fn ensure_why<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, w: Want) -> Re
     let mut lens = 0;
     while let Err(e) = r.store.ensure(r.names, r.keys, w) {
         let class = HeadClass::of(&e);
-        let HeadError::Item(_, Why::NeedConst(c, _)) = e else { return Err(class) };
+        let Some(c) = e.need_const() else { return Err(class) };
         if lens >= MOST_LENS || eval_len(r, c).is_err() {
             return Err(class);
         }
@@ -3991,7 +3990,7 @@ fn ensure_twin_opaque_regions<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>
             swap_one(root_ty)
         };
         let Some(new_ty) = new_ty else { continue };
-        if let Ok(col) = tc::regions::RegionCol::lay(r.store.tys.view(), new_ty, &arity, cl.col.as_slice(), alloc) {
+        if let Ok(col) = tc::regions::RegionCol::lay(&r.store.tys.view(), new_ty, &arity, cl.col.as_slice(), alloc) {
             hr.clauses.push(tc::region_facts::ClauseRegions { nth: cl.nth, binders: cl.binders, col });
         }
     }

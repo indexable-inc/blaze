@@ -1011,19 +1011,19 @@ pub fn head_error_shown<'n, S: NamesSource<'n>>(names: S, e: &HeadError) -> Stri
             out.push(']');
             out
         }
-        HeadError::NeedMade { need, by } => format!(
+        HeadError::NeedMade { dependency } => format!(
             "{} needs {}, which is made, yet asks for it again (its lookup reads what that want does not make)",
-            want_shown(names, *by),
-            want_shown(names, *need)
+            want_shown(names, dependency.by),
+            want_shown(names, dependency.need)
         ),
         HeadError::Key(c) => format!("{c}"),
         HeadError::Item(k, why) => format!("item {}: {why:?}", item(*k)),
-        HeadError::Seed { need, by } => format!(
+        HeadError::Seed { dependency } => format!(
             "{} needs {}, whose frozen head could not be filed (the seed holds why)",
-            want_shown(names, *by),
-            want_shown(names, *need)
+            want_shown(names, dependency.by),
+            want_shown(names, dependency.need)
         ),
-        HeadError::Filed { want, at, what } => format!("the frozen head of {}, head {at:?}: {what}", want_shown(names, *want)),
+        HeadError::Filed { location, what } => format!("the frozen head of {}, head {:?}: {what}", want_shown(names, location.0), location.1),
     }
 }
 

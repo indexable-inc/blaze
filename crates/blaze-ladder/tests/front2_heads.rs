@@ -178,7 +178,8 @@ fn make(r: &mut Records<'_, '_>, w: Want) -> Result<(), Refusal> {
     loop {
         match r.store.ensure(r.names, r.keys, w) {
             Ok(()) => return Ok(()),
-            Err(HeadError::Item(_, Why::NeedConst(c, _))) if lens < MOST_LENS => {
+            Err(error) if lens < MOST_LENS && error.need_const().is_some() => {
+                let c = error.need_const().expect("matched a missing constant");
                 lens += 1;
                 if let Err(e) = eval_len(r, c) {
                     return Err(Refusal { class: format!("const length: {}", cls(&format!("{e:?}"))), file: "check.rs".to_string(), base: None, range: None, owner: None });

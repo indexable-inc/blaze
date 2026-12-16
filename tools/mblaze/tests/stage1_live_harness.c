@@ -1452,7 +1452,7 @@ static void run_own(void) {
 }
 #endif
 
-#if MB_HAVE_blaze_blake3
+#if MB_HAVE_blaze_blake3 || MB_HAVE_blaze_ids
 typedef struct engine__IsaKind {
     uint32_t tag;
 } engine__IsaKind;
@@ -1482,14 +1482,24 @@ typedef struct ChunkState {
     uint8_t blocks_compressed;
     uint32_t flags;
 } ChunkState;
+typedef struct CvStack {
+    uint32_t tag;
+    union {
+        struct {
+            uint8_t len;
+            uint32_t cvs[55][8];
+        } Active;
+    } data;
+} CvStack;
 typedef struct Hasher {
     engine__Engine engine;
     uint32_t key[8];
-    uint32_t flags;
     ChunkState chunk;
-    uint32_t stack[55][8];
-    uint8_t stack_len;
+    CvStack stack;
 } Hasher;
+#endif
+
+#if MB_HAVE_blaze_blake3
 void blaze_blake3__mb_fn_hash(uint8_t (*_mb_sret)[32], MbSliceConst_u8 input);
 Hasher blaze_blake3__Hasher__new(void);
 Hasher * blaze_blake3__Hasher__update(Hasher *self, MbSliceConst_u8 input);
@@ -2340,36 +2350,8 @@ typedef struct MbIdsContentId {
 typedef struct MbIdsFingerprint {
     MbU128 _0;
 } MbIdsFingerprint;
-typedef struct MbIdsB3Tag {
-    uint32_t tag;
-} MbIdsB3Tag;
-typedef struct MbIdsB3Isa {
-    MbIdsB3Tag kind;
-} MbIdsB3Isa;
-typedef struct MbIdsB3Engine {
-    MbIdsB3Tag single;
-    MbIdsB3Tag degree;
-    MbIdsB3Tag pair;
-    MbIdsB3Isa isa;
-} MbIdsB3Engine;
-typedef struct MbIdsB3Chunk {
-    uint32_t cv[8];
-    uint64_t counter;
-    uint8_t block[64];
-    uint8_t block_len;
-    uint8_t blocks_compressed;
-    uint32_t flags;
-} MbIdsB3Chunk;
-typedef struct MbIdsB3Hasher {
-    MbIdsB3Engine engine;
-    uint32_t key[8];
-    uint32_t flags;
-    MbIdsB3Chunk chunk;
-    uint32_t stack[55][8];
-    uint8_t stack_len;
-} MbIdsB3Hasher;
 typedef struct MbIdsHasher {
-    MbIdsB3Hasher _0;
+    Hasher _0;
 } MbIdsHasher;
 typedef struct MbIdsOnce32 {
     MbAtomicU8 state;
@@ -2449,14 +2431,14 @@ typedef struct MbIdsKeyField {
     uint16_t _0;
 } MbIdsKeyField;
 typedef struct MbIdsKeyWriter {
-    MbIdsB3Hasher hasher;
+    Hasher hasher;
 } MbIdsKeyWriter;
 typedef struct MbIdsKeyFeed {
     uint32_t tag;
     union {
         uint8_t _empty;
         struct {
-            MbIdsB3Hasher *_0;
+            Hasher *_0;
         } Hash;
         struct {
             MbSlice_u8 buf;

@@ -65,8 +65,8 @@ fn check_fns(text: &str, fns: &[&str]) -> Vec<(String, String, String)> {
         // Today's path, over a store with nothing made: the face this test is about.
         let mut bare = Store::new(front.index.lang("sized"), front.frame, blaze_own::Alloc::global());
         let plain = match lower_fn(&names, prepared, &mut front.keys, &mut bare, k) {
-            Err(BodyError::Generics { why: Why::Need(_) | Why::NeedConst(..), .. })
-            | Err(BodyError::Head { error: blaze_ladder::front2::heads::HeadError::Item(_, Why::NeedConst(..)), .. }) => "generics need".to_string(),
+            Err(BodyError::Generics { why: Why::Need(_) | Why::NeedConst(..), .. }) => "generics need".to_string(),
+            Err(BodyError::Head { error, .. }) if error.need_const().is_some() => "generics need".to_string(),
             Err(e) => format!("not lowered: {e}"),
             Ok(_) => "lowered".to_string(),
         };

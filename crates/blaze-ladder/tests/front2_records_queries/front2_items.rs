@@ -769,9 +769,8 @@ fn main() {}
 /// with the bits the constant evaluator gave) and "discrs [..]", or the refusal as printed.
 fn adt_rows(text: &str, adts: &[&str]) -> Vec<(String, String)> {
     use blaze_ladder::front2::check::eval_len;
-    use blaze_ladder::front2::heads::{HeadError, Want};
+    use blaze_ladder::front2::heads::Want;
     use blaze_ladder::front2::keys::checker_of;
-    use blaze_ladder::front2::types::Why;
     use blaze_typeck::PNode;
     let tc = open_toolchain();
     let files = [("/hello-world/src/main.rs".to_string(), text.to_string())];
@@ -795,7 +794,8 @@ fn adt_rows(text: &str, adts: &[&str]) -> Vec<(String, String)> {
         let mut lens = 0;
         let refused = loop {
             match records.store.ensure(records.names, records.keys, Want::Adt(lib)) {
-                Err(HeadError::Item(_, Why::NeedConst(c, _))) if lens < 4 => {
+                Err(error) if lens < 4 && error.need_const().is_some() => {
+                    let c = error.need_const().expect("matched a missing constant");
                     lens += 1;
                     if let Err(e) = eval_len(&mut records, c) {
                         break Some(format!("the constant {c:x} its head names: {e:?}"));

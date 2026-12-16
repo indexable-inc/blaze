@@ -743,7 +743,7 @@ impl<'n> Locals<'n> {
         if self.bodies.contains_key(&at.owner) {
             return Ok(());
         }
-        let bad = |why: Why| HeadError::Item(at.item, why);
+        let bad = |why: Why| HeadError::item(at.item, why);
         let scopes = view.scopes.len();
         let mut count = 0usize;
         for s in 0..scopes {
@@ -907,7 +907,7 @@ impl<'n> Locals<'n> {
                         with alloc = alloc {
                             rows.push(Row { scope: s as u32, kind, name: d.name, key, range, path: &[], abs: false, first_mark: None, module: None });
                         }
-                        let ck = keys.local(key, kind).map_err(HeadError::Key)?;
+                        let ck = keys.local(key, kind).map_err(HeadError::key)?;
                         with alloc = self.arena.alloc {
                             self.heads.insert(ck, LocalHead { lib: key, kind, text: d.text, module: at.module, names_at, enclosing: at.owner, scope: s as u32, range, copied: from.is_none(), marks });
                         }
@@ -962,7 +962,7 @@ impl<'n> Locals<'n> {
                 let ordinal = rows[..last].iter().filter(|r| r.kind == kind && r.name == name).count() as u32;
                 let key = super::nested_exports::local_key(crate_key, parent, kind.tag(), name, ordinal);
                 rows[last].key = key;
-                let ck = keys.local(key, kind).map_err(HeadError::Key)?;
+                let ck = keys.local(key, kind).map_err(HeadError::key)?;
                 with alloc = self.arena.alloc {
                     self.heads.insert(ck, LocalHead { lib: key, kind, text, module: at.module, names_at, enclosing: at.owner, scope: s as u32, range, copied, marks });
                 }
@@ -1298,7 +1298,7 @@ impl<'n> Locals<'n> {
         let h = self.heads.get().0.get(&checker_of(key))?;
         Some(match h.kind.detail() {
             Some(d) => Ok((d, h.text, h.names_at)),
-            None => Err(HeadError::Item(key, Why::Unsupported(h.kind.form(), h.range))),
+            None => Err(HeadError::item(key, Why::Unsupported(h.kind.form(), h.range))),
         })
     }
 }

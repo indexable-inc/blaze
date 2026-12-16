@@ -323,7 +323,7 @@ mod tests {
         let clauses = [tc::PClause::Trait { trait_: TR, args }];
         let laid = own.map(|own| {
             let over = if own.is_empty() { p0 } else { tys.intern(tc::PNode::Ref(tc::Mutbl::Not, p0)).unwrap() };
-            RegionCol::lay(tys.view(), over, &NoNominal, own, a()).unwrap()
+            RegionCol::lay(&tys.view(), over, &NoNominal, own, a()).unwrap()
         });
         let views: std::vec::Vec<ClauseView<'_>> = laid.iter().map(|col| ClauseView { nth: 0, binders: 0, col: ColView::of(col), outlives: None }).collect();
         let params = tr_count.map(|n| LifetimeParams::new_in(n, a()));

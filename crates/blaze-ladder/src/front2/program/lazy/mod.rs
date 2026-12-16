@@ -655,9 +655,8 @@ impl<'n, S: NamesSource<'n>> LazySeed<'n, S> {
         cell: crate::front2::heads::Want,
         hit: Option<SharedBytes>,
     ) -> Result<(), ()> {
-        use crate::front2::heads::{HeadError, Want};
+        use crate::front2::heads::Want;
         use crate::front2::tables::head::{ConstValues as _, MOST_FREEZE_CONSTS};
-        use crate::front2::types::Why;
 
         if state.store.made(cell) {
             return Ok(());
@@ -672,8 +671,7 @@ impl<'n, S: NamesSource<'n>> LazySeed<'n, S> {
         for _ in 0..=MOST_FREEZE_CONSTS {
             let c = match state.store.ensure(self.names, &mut state.keys, cell) {
                 Ok(()) => return Ok(()),
-                Err(HeadError::Item(_, Why::NeedConst(c, _))) => c,
-                Err(_) => return Err(()),
+                Err(error) => error.need_const().ok_or(())?,
             };
             if asked.contains(&c) || asked.len() == MOST_FREEZE_CONSTS {
                 return Err(());

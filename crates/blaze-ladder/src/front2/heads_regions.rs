@@ -264,10 +264,6 @@ fn type_site(v: &ZirBodyView<'_>, t: lf::TypeId) -> Result<Range, RegionsRefusal
     read(v.site(r), "a type's range")
 }
 
-fn table<T>(r: Result<T, blaze_typeck::CheckError>) -> Result<T, RegionsRefusal> {
-    r.map_err(|e| RegionsRefusal::Region(RegionError::Table(e)))
-}
-
 fn index(i: usize) -> Result<u32, RegionsRefusal> {
     u32::try_from(i).map_err(|_| RegionsRefusal::Region(RegionError::LifetimePast { index: u32::MAX, count: u32::MAX }))
 }
@@ -961,7 +957,7 @@ fn intern(tys: &mut PortableTys<'_>, n: PNode) -> Result<PTy, RegionsRefusal> {
     tys.intern(n).map_err(|_| RegionsRefusal::Table)
 }
 
-fn lay(cx: &Cx<'_, '_>, tys: PTys<'_>, ty: PTy, slots: &[Region]) -> Result<RegionCol<Mem>, RegionsRefusal> {
+fn lay(cx: &Cx<'_, '_>, tys: &PTys<'_>, ty: PTy, slots: &[Region]) -> Result<RegionCol<Mem>, RegionsRefusal> {
     Ok(RegionCol::lay(tys, ty, cx.facts, slots, cx.alloc)?)
 }
 
@@ -997,10 +993,10 @@ fn self_col(cx: &Cx<'_, '_>, tys: PTys<'_>, st: &mut St, nth: u32, on: On, self_
         On::Made => made(cx, tys, self_ty, nth, out),
         On::Nested { of, gat } => {
             let parent = parts.get(of as usize).and_then(Option::as_ref).ok_or(RegionsRefusal::Unaligned { nth })?;
-            let PNode::Alias { trait_: owner, args: oargs, .. } = table(tys.node(self_ty))? else {
+            let &PNode::Alias { trait_: owner, args: oargs, .. } = tys.region_node(self_ty)? else {
                 return Err(RegionsRefusal::Unaligned { nth });
             };
-            let same = owner == parent.trait_ && table(tys.list(oargs))? == table(tys.list(parent.args))?;
+            let same = owner == parent.trait_ && tys.region_list(oargs)? == tys.region_list(parent.args)?;
             if same {
                 out.extend_from_slice(&parent.slots[..parent.own]);
             }
@@ -1012,7 +1008,7 @@ fn self_col(cx: &Cx<'_, '_>, tys: PTys<'_>, st: &mut St, nth: u32, on: On, self_
             if same {
                 out.extend_from_slice(&parent.slots[parent.own..]);
             } else {
-                for &a in table(tys.list(oargs))? {
+                for &a in tys.region_list(oargs)? {
                     made(cx, tys, a, nth, out)?;
                 }
             }
@@ -1038,7 +1034,7 @@ fn trait_clause(
     let node = PNode::ExTrait(trait_, args);
     let node_ty = intern(tys, node)?;
     let view = tys.view();
-    let list = table(view.list(args))?;
+    let list = view.region_list(args)?;
     let own_n = region_arity(node_ty, node, cx.facts).map_err(RegionError::NotKnown)?;
     let seg = last_segment(v, bound)?;
     let at = type_site(v, bound)?;
@@ -1066,8 +1062,8 @@ fn trait_clause(
     if seg.parenthesized {
         // `Fn(A, B) -> C`: the one argument is the tuple of the inputs (preds.rs `segment_args`).
         let &tuple = list.get(1).ok_or(RegionsRefusal::Unaligned { nth })?;
-        let PNode::Tuple(l) = table(view.node(tuple))? else { return Err(RegionsRefusal::Unaligned { nth }) };
-        let kids = table(view.list(l))?;
+        let &PNode::Tuple(l) = view.region_node(tuple)? else { return Err(RegionsRefusal::Unaligned { nth }) };
+        let kids = view.region_list(l)?;
         let start = out.len();
         let mut j = 0usize;
         for &n in read(v.rows(seg.args), "a bound's inputs")? {
@@ -1113,7 +1109,7 @@ fn trait_clause(
             made(cx, view, d, nth, &mut out)?;
         }
     }
-    let col = lay(cx, view, node_ty, &out)?;
+    let col = lay(cx, &view, node_ty, &out)?;
     let next_binder = st.next_binder;
     Ok((col, Parts { trait_, args, slots: out, own, binder: st.binder, next_binder, inputs }))
 }
@@ -1137,7 +1133,7 @@ fn binding(
     // The owner's lifetimes are the bound's when the owner is the bound's trait at the same
     // arguments; else (`Choice<'a, Error = E>` where `Choice<'a>: Decode<'a>` declares `type Error`)
     // resolve the supertrait's lifetime slots from `parent.trait_` via `cx.supers`.
-    let same = owner == parent.trait_ && table(view.list(oargs))? == table(view.list(parent.args))?;
+    let same = owner == parent.trait_ && view.region_list(oargs)? == view.region_list(parent.args)?;
     if same {
         if let Some(own_slots) = parent.slots.get(..parent.own) {
             out.extend_from_slice(own_slots);
@@ -1166,8 +1162,8 @@ fn binding(
             out.extend_from_slice(rest);
         }
     } else {
-        let parent_args = table(view.list(parent.args))?;
-        let oargs_list = table(view.list(oargs))?;
+        let parent_args = view.region_list(parent.args)?;
+        let oargs_list = view.region_list(oargs)?;
         // `Fn(A) -> B`'s `FnOnce<A>` or `Choice<'a>`'s `Decode<'a>`: the owner's arguments are the
         // bound's (a supertrait at the same arguments): each one's slots are the bound's argument's.
         if oargs_list.len() == parent_args.len() && oargs_list == parent_args {
@@ -1203,7 +1199,7 @@ fn binding(
         }
         None => made(cx, view, term, nth, &mut out)?,
     }
-    let col = lay(cx, view, node_ty, &out)?;
+    let col = lay(cx, &view, node_ty, &out)?;
     Ok((col, st.binder.vars))
 }
 
@@ -1250,7 +1246,7 @@ pub fn fill_clauses(cx: &Cx<'_, '_>, tys: &mut PortableTys<'_>, preds: &Preds, c
                 // container at all is refused.
                 let h = container.ok_or(RegionsRefusal::Inherited { nth: k })?;
                 match h.clauses.iter().find(|r| r.nth == k) {
-                    Some(from) => Some((lay(cx, tys.view(), from.col.ty(), from.col.as_slice())?, from.binders)),
+                    Some(from) => Some((lay(cx, &tys.view(), from.col.ty(), from.col.as_slice())?, from.binders)),
                     None => None,
                 }
             }
@@ -1271,7 +1267,7 @@ pub fn fill_clauses(cx: &Cx<'_, '_>, tys: &mut PortableTys<'_>, preds: &Preds, c
                 let mut out: Vec<Region, Mem> = Vec::new_in(cx.alloc);
                 let view = tys.view();
                 self_col(cx, view, &mut st, nth, on, ty, &parts, &mut out)?;
-                Some((lay(cx, view, ty, &out)?, st.binder.vars))
+                Some((lay(cx, &view, ty, &out)?, st.binder.vars))
             }
             _ => return Err(RegionsRefusal::Unaligned { nth }),
         };
@@ -1332,12 +1328,12 @@ pub fn trait_inherited(cx: &Cx<'_, '_>, tys: &mut PortableTys<'_>, self_clause: 
     for i in 0..count {
         own.push(Region::Param(i));
     }
-    head.clauses.push(ClauseRegions { nth: 0, binders: 0, col: lay(cx, tys.view(), node_ty, &own)? });
+    head.clauses.push(ClauseRegions { nth: 0, binders: 0, col: lay(cx, &tys.view(), node_ty, &own)? });
     for c in trait_head.clauses.iter() {
         if c.nth >= own_clauses {
             return Err(RegionsRefusal::Unaligned { nth: c.nth });
         }
-        head.clauses.push(ClauseRegions { nth: c.nth + 1, binders: c.binders, col: lay(cx, tys.view(), c.col.ty(), c.col.as_slice())? });
+        head.clauses.push(ClauseRegions { nth: c.nth + 1, binders: c.binders, col: lay(cx, &tys.view(), c.col.ty(), c.col.as_slice())? });
     }
     // `after` sits after every clause of the trait, columned or not (`'a: 'b` and `where const`
     // have none): the caller's `inherited[1 + own_clauses + j]`. Each is derived, so it has no
@@ -1373,7 +1369,7 @@ pub fn adt_regions(cx: &Cx<'_, '_>, tys: &mut PortableTys<'_>, preds: &Preds, fi
         let mut st = St::plain(cx.alloc);
         let mut out: Vec<Region, Mem> = Vec::new_in(cx.alloc);
         written(cx, view, &mut st, Elide::Field, f.written, f.ty, &mut out)?;
-        head.fields.push((f.variant, f.field, lay(cx, view, f.ty, &out)?));
+        head.fields.push((f.variant, f.field, lay(cx, &view, f.ty, &out)?));
     }
     Ok(head)
 }
@@ -1419,9 +1415,9 @@ pub fn impl_header_regions(cx: &Cx<'_, '_>, tys: &mut PortableTys<'_>, at: ImplA
     };
     let mut head = HeadRegions::new_in(LifetimeParams::new_in(st.anon, cx.alloc), cx.alloc);
     let view = tys.view();
-    let self_col = lay(cx, view, at.self_ty, &self_slots)?;
+    let self_col = lay(cx, &view, at.self_ty, &self_slots)?;
     let trait_col = match trait_slots {
-        Some((node_ty, slots)) => Some(lay(cx, view, node_ty, &slots)?),
+        Some((node_ty, slots)) => Some(lay(cx, &view, node_ty, &slots)?),
         None => None,
     };
     head.impl_header = Some((self_col, trait_col));
@@ -1435,7 +1431,7 @@ fn header_trait(cx: &Cx<'_, '_>, tys: &mut PortableTys<'_>, st: &mut St, tr: Tra
     let node = PNode::ExTrait(tr.trait_, tr.args);
     let node_ty = intern(tys, node)?;
     let view = tys.view();
-    let list = table(view.list(tr.args))?;
+    let list = view.region_list(tr.args)?;
     let own_n = region_arity(node_ty, node, cx.facts).map_err(RegionError::NotKnown)?;
     let seg = last_segment(v, tr.path)?;
     let at = type_site(v, tr.path)?;
@@ -1518,7 +1514,7 @@ pub fn impl_assoc(cx: &Cx<'_, '_>, tys: PTys<'_>, at: AssocAt) -> Result<(blaze_
     let mut st = St::plain(cx.alloc);
     let mut out: Vec<Region, Mem> = Vec::new_in(cx.alloc);
     written(cx, tys, &mut st, Elide::Field, at.written, at.ty, &mut out)?;
-    Ok((at.name, lay(cx, tys, at.ty, &out)?))
+    Ok((at.name, lay(cx, &tys, at.ty, &out)?))
 }
 
 /// `col` into `head`'s associated type columns, kept in strict name order (the head record's

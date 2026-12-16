@@ -45,15 +45,14 @@ use std::collections::HashMap;
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate, syntax_of};
 use blaze_ladder::front2::Front2;
-use blaze_ladder::front2::body::{BodyError, lower_fn, lower_member};
+use blaze_ladder::front2::body::{lower_fn, lower_member};
 use blaze_ladder::front2::check::{BuildOrder, CheckFail, Records as Check, check_body, eval_len};
 use blaze_ladder::front2::consts::Consts;
-use blaze_ladder::front2::heads::{HeadError, Store, Want};
+use blaze_ladder::front2::heads::{Store, Want};
 use blaze_ladder::front2::index::Index;
 use blaze_ladder::front2::keys::{Keys, MemberKind, checker_of};
 use blaze_ladder::front2::source::{Load, LoadedExpansion, Log, NamesSource, Records};
 use blaze_ladder::front2::spell::Spelling;
-use blaze_ladder::front2::types::Why;
 use blaze_ladder::refusal::SourceFile;
 use blaze_ladder::resolve::{Ns, Paths};
 use blaze_scope::body_macros::Prepares;
@@ -452,7 +451,8 @@ fn width_diagnostics<'n, S: NamesSource<'n>>(front: &mut Front2<'n, S>, item: It
                     Err(error) => panic!("checking the two widths: {error}"),
                 };
             }
-            Err(BodyError::Convert { why: Some(Why::NeedConst(c, _)), .. } | BodyError::Head { error: HeadError::Item(_, Why::NeedConst(c, _)), .. }) => {
+            Err(error) if error.need_const().is_some() => {
+                let c = error.need_const().expect("matched a missing constant");
                 eval_len(&mut records, c).unwrap_or_else(|error| panic!("evaluating the length {c:x}: {error}"));
             }
             Err(error) => panic!("lowering the two widths: {error}"),

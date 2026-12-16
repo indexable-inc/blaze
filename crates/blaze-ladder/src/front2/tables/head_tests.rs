@@ -23,7 +23,7 @@ use blaze_scope::{items_record, names_record};
 use blaze_surface::{Edition, ItemKind};
 use blaze_unit_graph::{Implicit, Prelude, StdIs};
 
-use super::head::{FreezeError, FrozenHead, FrozenHeads, FrozenHeadsOpts, HeadSource, Plant, SeededHeads, SeededHeadsOpts, StoreHeads, StoreHeadsOpts, export, freeze, head_task, reads_seen, want_bytes};
+use super::head::{FreezeError, FreezeFailure, FrozenHead, FrozenHeads, FrozenHeadsOpts, HeadSource, Plant, SeededHeads, SeededHeadsOpts, StoreHeads, StoreHeadsOpts, export, freeze, head_task, reads_seen, want_bytes};
 use crate::front2::by_origin;
 use crate::front2::head_record::{self, HeadAt};
 use crate::front2::heads::{Store, Want};
@@ -649,8 +649,8 @@ fn known_heads_borrow_the_request_buffer_and_are_never_republished() {
     }
     let other = cells(names).iter().copied().find(|&cell| cell != want).expect("another cell");
     assert!(matches!(
-        source.frozen(other),
-        Err(FreezeError::Read { want: asked, error: FrozenError::WrongCell { found } }) if asked == other && found == want
+        source.frozen(other).as_ref().err().and_then(FreezeError::failure),
+        Some(FreezeFailure::Read { want: asked, error: FrozenError::WrongCell { found } }) if *asked == other && *found == want
     ));
     assert_eq!(source.kept_len(), 1);
     assert_eq!(source.frozen_from(0).count(), 0);
@@ -716,8 +716,8 @@ fn a_recursive_owner_refusal_leaves_no_failed_cell() {
         names, sized, pointers, frame, scratch: a(), alloc: a(), consts: None, known: None, owners: None,
     }).with_owner_scope(&scope);
     assert!(matches!(
-        source.frozen(root),
-        Err(FreezeError::OwnerScope { want, why: "recursive owner unavailable" }) if want != root
+        source.frozen(root).as_ref().err().and_then(FreezeError::failure),
+        Some(FreezeFailure::OwnerScope { want, why: "recursive owner unavailable" }) if *want != root
     ));
     assert_eq!(source.failed_len(), 0);
     assert_eq!(source.kept_len(), 0);

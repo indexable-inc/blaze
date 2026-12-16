@@ -761,9 +761,11 @@ fn check_defining<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, opaque: It
         }
         Err(
             BodyError::Convert { why: Some(super::types::Why::NeedConst(key, _)), .. }
-            | BodyError::Head { error: super::heads::HeadError::Item(_, super::types::Why::NeedConst(key, _)), .. }
             | BodyError::Generics { why: super::types::Why::NeedConst(key, _), .. },
         ) => return Err(HiddenFail::NeedConst { key }),
+        Err(BodyError::Head { error, .. }) if error.need_const().is_some() => {
+            return Err(HiddenFail::NeedConst { key: error.need_const().expect("matched a missing constant") });
+        }
         Err(e) => return Ok(Err(format!("its body was not lowered: {e}").into_boxed_str())),
     };
     let view = lowered.lowered.view();

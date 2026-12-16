@@ -1210,7 +1210,7 @@ fn main_test(
     let items_error = |why| RunNamesError::Items { crate_name, why };
     let items = blaze_scope::items_record::ItemsRecord::open(records.items, alloc).map_err(items_error)?;
     for row in 0..items.items() {
-        let Some(item) = items.identity_at(row).map_err(items_error)? else { continue };
+        let Some(item) = items.identity_at(row).map_err(|why| items_error(why.into()))? else { continue };
         if item.module == items.root_module() && item.name == Some("main") && item.kind == blaze_surface::ItemKind::Function
             && items.member_owner(item.key).map_err(items_error)?.is_none()
         {
@@ -1288,10 +1288,10 @@ fn rows_of<'f, 'm>(
         if let Some(input) = answered.crate_input(at, blaze_drive::key::crate_scope_name(&list.key(at))) {
             with alloc = alloc { rows.push((at, input)); }
         }
-        if let Ok(Some(script)) = crate::body_types::owner_script(&list, at)
-            && let Some(input) = answered.script_input(at, script)
-        {
-            with alloc = alloc { scripts.push((at, input)); }
+        if let Ok(Some(script)) = crate::body_types::owner_script(&list, at) {
+            if let Some(input) = answered.script_input(at, script) {
+                with alloc = alloc { scripts.push((at, input)); }
+            }
         }
     }
     let encoded = encode(graph, &rows, frame, alloc)?;
@@ -1338,7 +1338,7 @@ fn tests_of<'s, 'f: 's, 'm: 's, 'c: 's>(
     for unit in units.iter() {
         let index = unit.index;
         let Some((kind, target_name, harness)) = scanned_test_target(unit) else { continue };
-        if let Some(bin) = bin && (kind != "bin" || target_name != bin) {
+        if bin.is_some_and(|bin| kind != "bin" || target_name != bin) {
             continue;
         }
         // run_package::test_packages orders the selection by package name.
@@ -1552,10 +1552,10 @@ pub(crate) fn program_of<'m>(
         // A row naming a script of no kind, or a script with no row in the answer, is refused
         // by name at the crate's first `env!` ([`RunEnvs`]), never here: a crate whose bodies
         // read no environment needs none.
-        if let Ok(Some(script)) = crate::body_types::owner_script(&list, at)
-            && let Some(input) = answered.script_input(at, script)
-        {
-            with alloc = alloc { scripts.push((at, input)); }
+        if let Ok(Some(script)) = crate::body_types::owner_script(&list, at) {
+            if let Some(input) = answered.script_input(at, script) {
+                with alloc = alloc { scripts.push((at, input)); }
+            }
         }
     }
     scripts.sort_unstable_by_key(|(at, _)| *at);

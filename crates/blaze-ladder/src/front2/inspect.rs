@@ -33,11 +33,11 @@ use super::Front2;
 use super::body::{Body, BodyError, lower_fn, lower_member};
 use super::check::{BuildOrder, Records, check_body, eval_len};
 use super::consts::{ConstFail, Consts};
-use super::heads::{HeadError, Store};
+use super::heads::Store;
 use super::keys::{Keys, MemberKind, Origin, checker_of};
 use super::source::NamesSource;
 use super::spell::Spelling;
-use super::types::{Why, type_children_into};
+use super::types::type_children_into;
 use crate::guarded::guard;
 use crate::refusal::SourceFile;
 
@@ -2203,10 +2203,8 @@ fn lower_with_consts<'n>(
     let mut lens = 0u32;
     loop {
         match lower(&mut front.keys, store) {
-            Err(BodyError::Convert { why: Some(Why::NeedConst(c, _)), .. })
-            | Err(BodyError::Head { error: HeadError::Item(_, Why::NeedConst(c, _)), .. })
-                if lens < MOST_LENS =>
-            {
+            Err(error) if lens < MOST_LENS && error.need_const().is_some() => {
+                let c = error.need_const().expect("matched a missing constant");
                 lens += 1;
                 let mut records = Records {
                     names,
