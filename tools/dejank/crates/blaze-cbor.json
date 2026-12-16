@@ -1,0 +1,44 @@
+{
+  "crate": "blaze-cbor",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3947,
+  "fixed": [
+    {
+      "pr": 3925,
+      "lane": "H43",
+      "severity": "P1",
+      "summary": "Harden slice arithmetic, map pair-byte accounting, error rollback, and event-count overflow in blaze-cbor",
+      "mechanism": "Checked slice arithmetic and map pair-byte accounting, prevented failed event reads from mutating decoder state, checked event-count overflow, and rejected excess map keys.",
+      "files": [
+        "crates/blaze-cbor/src/event.rs",
+        "crates/blaze-cbor/src/reader.rs",
+        "crates/blaze-cbor/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 3947,
+      "lane": "H92",
+      "severity": "P1",
+      "summary": "Bound dense-array/container memory amplification and enforce fallible payload and decoder-stack allocations in blaze-cbor",
+      "mechanism": "Enforced cumulative budgets of 1,048,576 values and 256 MiB of payload prior to UTF-8 validation and builder exposure, made direct payload and decoder-stack allocations fallible with cursor preservation on refusal, and added dense-array, cumulative-container, maximal-header, and retry regression tests (closing #3908 H54 follow-up).",
+      "files": [
+        "crates/blaze-cbor/src/event.rs",
+        "crates/blaze-cbor/src/lib.rs",
+        "crates/blaze-cbor/src/tests.rs",
+        "crates/blaze-cbor/src/value.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Self-contained #![no_std] deterministic CBOR codec; Wave-2 hardening complete across H43 (#3925) and H92 (#3947) with zero remaining P0/P1 issues."
+  },
+  "conclusions": [
+    "Dense valid CBOR arrays and maps are bounded by cumulative value (1,048,576) and payload (256 MiB) budgets enforced before UTF-8 scanning or container reservations (#3947, H92).",
+    "Array/Map/Bytes/Text pre-reservations are bounded by remaining input bytes and capped against OOM bombs; failed reads and allocation refusals preserve decoder cursor offset (#3925, #3947).",
+    "Cross-crate follow-up (blaze-data): shared blaze_data::Build still uses infallible container allocations under arbitrary allocator exhaustion; CBOR value/payload budgets bound amplification."
+  ]
+}

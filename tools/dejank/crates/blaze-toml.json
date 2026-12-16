@@ -1,0 +1,45 @@
+{
+  "crate": "blaze-toml",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3947,
+  "fixed": [
+    {
+      "pr": 3925,
+      "lane": "H43",
+      "severity": "P1",
+      "summary": "Harden TOML node limits, duplicate-key complexity, implicit-table conflicts, numeric/NaN semantics, and inline-table edits",
+      "mechanism": "Enforced root node limit, eliminated quadratic duplicate-key lookup, rejected implicit-table conflicts, normalized deterministic signed NaNs and numeric conversion failures, removed array rescanning, and enforced inline-table EditWhat::Overlap and UTF-8 splice boundary checks.",
+      "files": [
+        "crates/blaze-toml/src/doc.rs",
+        "crates/blaze-toml/src/edit.rs",
+        "crates/blaze-toml/src/lower.rs",
+        "crates/blaze-toml/src/parse.rs",
+        "crates/blaze-toml/src/tests.rs",
+        "crates/blaze-toml/src/write.rs"
+      ]
+    },
+    {
+      "pr": 3947,
+      "lane": "H92",
+      "severity": "P2",
+      "summary": "Migrate all BrandedAlloc::new callers in blaze-toml to sound generative BrandedAlloc::scope",
+      "mechanism": "Replaced BrandedAlloc::new + with_brand in Document::with_parsed and tests with generative BrandedAlloc::scope and removed unused with_brand imports, closing the blaze-toml portion of #3907 (H66).",
+      "files": [
+        "crates/blaze-toml/src/parse.rs",
+        "crates/blaze-toml/src/tests.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Self-contained #![no_std] TOML parser/editor/writer; Wave-2 hardening and BrandedAlloc::scope migration complete across H43 (#3925) and H92 (#3947)."
+  },
+  "conclusions": [
+    "Zero BrandedAlloc::new or with_brand occurrences remain in crates/blaze-toml/src/** (#3947, H92).",
+    "Node limits, linear duplicate-key lookup, implicit-table conflicts, deterministic NaNs, and UTF-8 splice boundary edits are hardened by construction (#3925, H43).",
+    "Cross-crate seam audit with blaze-tab over shared blaze-data::Value representation found zero interface mismatches (#3947, H92)."
+  ]
+}

@@ -1,0 +1,42 @@
+{
+  "crate": "blaze-url",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3947,
+  "fixed": [
+    {
+      "pr": 3925,
+      "lane": "H43",
+      "severity": "P1",
+      "summary": "Harden IPv6/embedded-IPv4 validation and authority/whitespace/percent-escape/fragment parsing in blaze-url",
+      "mechanism": "Enforced strict IPv6 and embedded-IPv4 validation and fixed authority, whitespace, percent-escape, and fragment parsing edge cases.",
+      "files": [
+        "crates/blaze-url/src/host.rs",
+        "crates/blaze-url/src/tests.rs",
+        "crates/blaze-url/src/url.rs"
+      ]
+    },
+    {
+      "pr": 3947,
+      "lane": "H92",
+      "severity": "P1",
+      "summary": "Redact rejected URL credentials from Debug and Display diagnostics in blaze-url",
+      "mechanism": "Prevented rejected userinfo/credentials from leaking into Debug and Display error output while preserving public error fields, and added regression coverage.",
+      "files": [
+        "crates/blaze-url/src/host.rs",
+        "crates/blaze-url/src/tests.rs",
+        "crates/blaze-url/src/url.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Self-contained #![no_std] URL and host parser; Wave-2 hardening complete across H43 (#3925) and H92 (#3947) with zero remaining P0/P1 issues."
+  },
+  "conclusions": [
+    "Strict IPv6/embedded-IPv4 parsing, authority/percent-escape/fragment rules, and credential redaction in diagnostics are hardened by construction (#3925, #3947).",
+    "Cross-crate seam audit with blaze-semver confirmed no direct dependency or conversion mismatch (#3947, H92)."
+  ]
+}

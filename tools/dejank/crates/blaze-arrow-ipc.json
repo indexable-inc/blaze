@@ -1,0 +1,31 @@
+{
+  "crate": "blaze-arrow-ipc",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3947,
+  "fixed": [
+    {
+      "pr": 3925,
+      "lane": "H43",
+      "severity": "P1",
+      "summary": "Harden FlatBuffers bounds/depth, dictionary nulls, footer/framing validation, and writer error rollback in blaze-arrow-ipc",
+      "mechanism": "Validated FlatBuffers offsets, vtables, strings, vectors, and nesting depth (cap 8); bounded reservations; handled null physical dictionary indices per Arrow spec; rejected overlapping or repeated footer blocks and malformed framing; and checked writer dictionary growth plus error rollback via try_finish in stream().",
+      "files": [
+        "crates/blaze-arrow-ipc/src/fb.rs",
+        "crates/blaze-arrow-ipc/src/read.rs",
+        "crates/blaze-arrow-ipc/src/tests.rs",
+        "crates/blaze-arrow-ipc/src/write.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Self-contained #![no_std] Arrow IPC codec over blaze-columns; Wave-2 hardening complete in H43 (#3925) and cross-crate seam verified clean in H92 (#3947)."
+  },
+  "conclusions": [
+    "FlatBuffers table/vtable/vector bounds, depth cap (8), null physical dictionary indices, footer block uniqueness, and writer rollback are hardened by construction (#3925, H43).",
+    "Cross-crate seam audit with blaze-parquet over shared blaze-columns types found zero interface mismatches (#3947, H92)."
+  ]
+}

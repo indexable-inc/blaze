@@ -1,0 +1,29 @@
+{
+  "crate": "blaze-leb128",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3947,
+  "fixed": [
+    {
+      "pr": 3925,
+      "lane": "H43",
+      "severity": "P1",
+      "summary": "Enforce deterministic 5th-byte and 10th-byte overflow validation in blaze-leb128 decode_32 and skip",
+      "mechanism": "Enforced deterministic 5th-byte continuation overflow checking in decode_32 and validated signed/unsigned 10th-byte encodings in skip.",
+      "files": [
+        "crates/blaze-leb128/src/lib.rs",
+        "crates/blaze-leb128/src/tests.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Minimal #![no_std] LEB128 varint primitive; Wave-2 hardening complete in H43 (#3925) and Parquet seam verified clean in H92 (#3947)."
+  },
+  "conclusions": [
+    "5th-byte u32 and 10th-byte signed/unsigned 64-bit LEB128 overflow checks are deterministic and strict (#3925, H43).",
+    "Cross-crate seam audit with blaze-parquet confirmed exact integer widths and exhaustive error mapping (#3947, H92)."
+  ]
+}

@@ -1,0 +1,34 @@
+{
+  "crate": "blaze-zstd",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3947,
+  "fixed": [
+    {
+      "pr": 3925,
+      "lane": "H43",
+      "severity": "P1",
+      "summary": "Harden Zstd frame/window/block budgets, dictionary expiry, Huffman/FSE validation, and sequence reservations",
+      "mechanism": "Removed speculative frame preallocation; enforced block, window, and content-size budgets plus RFC 8878 dictionary-window expiry; rejected invalid Huffman trees missing weight-1 symbols and incomplete FSE/Huffman tables; invalidated cached predefined tables before custom compilation; and bounded sequence counts and reservations.",
+      "files": [
+        "crates/blaze-zstd/src/decode.rs",
+        "crates/blaze-zstd/src/dict.rs",
+        "crates/blaze-zstd/src/encode.rs",
+        "crates/blaze-zstd/src/fse.rs",
+        "crates/blaze-zstd/src/huffman.rs",
+        "crates/blaze-zstd/src/lib.rs",
+        "crates/blaze-zstd/src/tests.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Self-contained #![no_std] Zstandard codec; Wave-2 hardening complete in H43 (#3925) and Parquet seam verified clean in H92 (#3947)."
+  },
+  "conclusions": [
+    "Speculative preallocation is removed and RFC 8878 window/block/dictionary/Huffman/FSE invariants are enforced by construction (#3925, H43).",
+    "Cross-crate seam audit with blaze-parquet confirmed aligned output limits, error mapping, and prefix preservation (#3947, H92)."
+  ]
+}

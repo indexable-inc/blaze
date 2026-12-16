@@ -1,0 +1,30 @@
+{
+  "crate": "blaze-json",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3947,
+  "fixed": [
+    {
+      "pr": 3925,
+      "lane": "H43",
+      "severity": "P1",
+      "summary": "Harden parser error terminality, numeric scanning/conversion, custom Base64 escaping, and pretty-print indentation in blaze-json",
+      "mechanism": "Made parser errors terminal, bounded numeric scanning, returned typed float-conversion failures, escaped custom Base64 alphabets, and replaced pretty indentation with overflow-safe chunked writes.",
+      "files": [
+        "crates/blaze-json/src/read.rs",
+        "crates/blaze-json/src/tests.rs",
+        "crates/blaze-json/src/write.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Compact, self-contained #![no_std] JSON codec; Wave-2 hardening complete in H43 (#3925) and cross-crate seam verified clean in H92 (#3947)."
+  },
+  "conclusions": [
+    "Parser terminality, bounded numeric scanning, typed float conversion, Base64 alphabet escaping, and overflow-safe pretty indentation are hardened by construction (#3925, H43).",
+    "Cross-crate seam audit with blaze-tab (dev-only compact serialization comparison) confirmed full API alignment with zero P0/P1 issues (#3947, H92)."
+  ]
+}
