@@ -8,6 +8,7 @@ use crate::ir::{
     Expr, ExprId, FnContract, FuncSymId, Pred, PredId, ProveBudget, Stmt, StmtId, VarId,
     VerifyError, VerifyIr,
 };
+use crate::rewrite::{Node, children};
 use crate::solver::UnknownReason;
 use crate::vc::{VcKind, VcObligation, is_const_expr};
 
@@ -199,57 +200,66 @@ fn counts<'a>(n: u32, alloc: Alloc<'a>) -> Result<OwnVec<u128, Alloc<'a>>, Verif
     Ok(values)
 }
 
-// A VC can exhaust fuel before even classifying the goal. IR constructors intern
-// children before parents, so a reverse pass counts paths to each variable without
-// expanding a shared subtree once per path. Only reachable nodes contribute.
+impl Node {
+    fn slot<'a>(
+        self,
+        preds: &'a mut [u128],
+        exprs: &'a mut [u128],
+    ) -> Result<&'a mut u128, VerifyError> {
+        match self {
+            Self::Pred(p) => {
+                let count = u32::try_from(preds.len()).map_err(|_| VerifyError::AllocFailure)?;
+                preds.get_mut(index(p.0)?).ok_or(VerifyError::InvalidPred { pred: p, count })
+            }
+            Self::Expr(e) => {
+                let count = u32::try_from(exprs.len()).map_err(|_| VerifyError::AllocFailure)?;
+                exprs.get_mut(index(e.0)?).ok_or(VerifyError::InvalidExpr { expr: e, count })
+            }
+        }
+    }
+}
+
+// Ite and Bool cross between the two arenas. Reverse postorder gives a single
+// parent-before-child order even when a subtree has multiple incoming edges.
 fn variable_paths<'a>(
     ir: &VerifyIr<'_>,
     pred: PredId,
     alloc: Alloc<'a>,
 ) -> Result<OwnVec<u128, Alloc<'a>>, VerifyError> {
-    ir.pred(pred)?;
-    let mut preds = counts(pred.0 + 1, alloc)?;
+    let mut preds = counts(ir.pred_count(), alloc)?;
     let mut exprs = counts(ir.expr_count(), alloc)?;
     let mut vars = counts(ir.var_count(), alloc)?;
-    add_paths(preds.as_mut_slice(), pred.0, 1)?;
-    for i in (0..=pred.0).rev() {
-        let paths = *preds.as_slice().get(index(i)?).ok_or(VerifyError::AllocFailure)?;
-        if paths != 0 {
-            match ir.pred(PredId(i))? {
-                Pred::True | Pred::False => {}
-                Pred::Not(p) => add_paths(preds.as_mut_slice(), p.0, paths)?,
-                Pred::And(a, b) | Pred::Or(a, b) | Pred::Implies(a, b) => {
-                    for p in [a, b] {
-                        add_paths(preds.as_mut_slice(), p.0, paths)?;
-                    }
-                }
-                Pred::Cmp { lhs, rhs, .. } => {
-                    for e in [lhs, rhs] {
-                        add_paths(exprs.as_mut_slice(), e.0, paths)?;
-                    }
-                }
-            }
+    let mut pending = OwnVec::new_in(alloc);
+    let mut order = OwnVec::new_in(alloc);
+    let root = Node::Pred(pred);
+    pending.try_push((root, false)).map_err(|_| VerifyError::AllocFailure)?;
+    while let Some((node, exiting)) = pending.pop() {
+        let seen = node.slot(preds.as_mut_slice(), exprs.as_mut_slice())?;
+        if exiting {
+            order.try_push(node).map_err(|_| VerifyError::AllocFailure)?;
+        } else if *seen == 0 {
+            *seen = 1;
+            pending.try_push((node, true)).map_err(|_| VerifyError::AllocFailure)?;
+            children(ir, node, |child| {
+                pending.try_push((child, false)).map_err(|_| VerifyError::AllocFailure)
+            })?;
         }
     }
-    for i in (0..ir.expr_count()).rev() {
-        let paths = *exprs.as_slice().get(index(i)?).ok_or(VerifyError::AllocFailure)?;
-        if paths != 0 {
-            match ir.expr(ExprId(i))? {
-                Expr::Const(_) => {}
-                Expr::Var(v) | Expr::Len(v) => {
-                    add_paths(vars.as_mut_slice(), v.0, paths)?;
-                }
-                Expr::Neg(e) | Expr::App { arg: e, .. } => {
-                    add_paths(exprs.as_mut_slice(), e.0, paths)?;
-                }
-                Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b)
-                | Expr::App2 { lhs: a, rhs: b, .. } => {
-                    for e in [a, b] {
-                        add_paths(exprs.as_mut_slice(), e.0, paths)?;
-                    }
-                }
+    preds.as_mut_slice().fill(0);
+    exprs.as_mut_slice().fill(0);
+    *root.slot(preds.as_mut_slice(), exprs.as_mut_slice())? = 1;
+    while let Some(node) = order.pop() {
+        let paths = *node.slot(preds.as_mut_slice(), exprs.as_mut_slice())?;
+        if let Node::Expr(e) = node {
+            if let Expr::Var(v) | Expr::Len(v) = ir.expr(e)? {
+                add_paths(vars.as_mut_slice(), v.0, paths)?;
             }
         }
+        children(ir, node, |child| {
+            let count = child.slot(preds.as_mut_slice(), exprs.as_mut_slice())?;
+            *count = count.saturating_add(paths);
+            Ok(())
+        })?;
     }
     Ok(vars)
 }
@@ -286,47 +296,34 @@ fn scan(
     pred: PredId,
     alloc: Alloc<'_>,
 ) -> Result<Evidence, VerifyError> {
-    enum Node {
-        Predicate(PredId),
-        Expression(ExprId),
-    }
-
     let mut facts = Evidence::default();
+    let mut preds = counts(ir.pred_count(), alloc)?;
+    let mut exprs = counts(ir.expr_count(), alloc)?;
     let mut pending = OwnVec::new_in(alloc);
-    pending.try_push(Node::Predicate(pred)).map_err(|_| VerifyError::AllocFailure)?;
+    pending.try_push(Node::Pred(pred)).map_err(|_| VerifyError::AllocFailure)?;
     while let Some(node) = pending.pop() {
-        pending.try_reserve(2).map_err(|_| VerifyError::AllocFailure)?;
-        match node {
-            Node::Predicate(id) => match ir.pred(id)? {
-                Pred::True | Pred::False => {}
-                Pred::Not(inner) => pending.push(Node::Predicate(inner)),
-                Pred::And(a, b) | Pred::Or(a, b) | Pred::Implies(a, b) => {
-                    pending.push(Node::Predicate(b));
-                    pending.push(Node::Predicate(a));
+        if let Node::Expr(id) = node {
+            let expr = ir.expr(id)?;
+            if let Expr::App { func, .. } = expr {
+                facts.callee = Some(func);
+                break;
+            }
+            if let Expr::Mul(a, b) = expr {
+                let depth = ir.limits().max_depth;
+                if facts.product.is_none()
+                    && !is_const_expr(ir, a, 0, depth)?
+                    && !is_const_expr(ir, b, 0, depth)?
+                {
+                    facts.product = Some((a, b));
                 }
-                Pred::Cmp { lhs, rhs, .. } => {
-                    pending.push(Node::Expression(rhs));
-                    pending.push(Node::Expression(lhs));
-                }
-            },
-            Node::Expression(id) => match ir.expr(id)? {
-                Expr::Const(_) | Expr::Var(_) | Expr::Len(_) => {}
-                Expr::Neg(a) => pending.push(Node::Expression(a)),
-                expr @ (Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b)) => {
-                    if facts.product.is_none() && matches!(expr, Expr::Mul(..)) {
-                        let depth = ir.limits().max_depth;
-                        if !is_const_expr(ir, a, 0, depth)? && !is_const_expr(ir, b, 0, depth)? {
-                            facts.product = Some((a, b));
-                        }
-                    }
-                    pending.push(Node::Expression(b));
-                    pending.push(Node::Expression(a));
-                }
-                Expr::App { func, .. } | Expr::App2 { func, .. } => {
-                    facts.callee = Some(func);
-                    break;
-                }
-            },
+            }
+        }
+        let seen = node.slot(preds.as_mut_slice(), exprs.as_mut_slice())?;
+        if *seen == 0 {
+            *seen = 1;
+            children(ir, node, |child| {
+                pending.try_push(child).map_err(|_| VerifyError::AllocFailure)
+            })?;
         }
     }
     Ok(facts)
@@ -342,7 +339,9 @@ fn operand(ir: &VerifyIr<'_>, id: ExprId) -> Result<TextHead<40>, VerifyError> {
         Expr::Sub(..) => TextHead::of("(difference)"),
         Expr::Neg(..) => TextHead::of("(-term)"),
         Expr::Mul(..) => TextHead::of("(product)"),
-        Expr::App { func, .. } | Expr::App2 { func, .. } => TextHead::of(ir.func_name(func)),
+        Expr::Ite { .. } => TextHead::of("(conditional)"),
+        Expr::Bool(_) => TextHead::of("(boolean)"),
+        Expr::App { func, .. } => TextHead::of(ir.func_name(func)),
     })
 }
 
@@ -360,6 +359,12 @@ fn verify_error_desc(error: VerifyError) -> &'static str {
         VerifyError::InvalidPred { .. } => "invalid predicate",
         VerifyError::InvalidStmt { .. } => "invalid statement",
         VerifyError::FuncArityMismatch { .. } => "function arity mismatch",
+        VerifyError::MissingDecreases { .. } => "recursive function lacks a decreases clause",
+        VerifyError::MutualRecursionUnsupported { .. } => "mutual recursion is unsupported",
+        VerifyError::InvalidSpecDef { .. } => "invalid specification definition",
+        VerifyError::SubstitutionArity { .. } => "substitution arity mismatch",
+        VerifyError::NonVariableLength { .. } => "length requires a variable",
+        VerifyError::TooManyArguments { .. } => "argument limit exceeded",
         VerifyError::NameTooLong { .. } => "name too long",
     }
 }
@@ -383,6 +388,22 @@ pub(crate) fn synthesize_proof_hint<'id>(
     alloc: &BrandedAlloc<'id, Alloc<'_>>,
 ) -> ProofHint {
     match reason {
+        UnknownReason::SpecFuelExhausted { fuel_tried, residual_spec } => {
+            let name = TextHead::<64>::of(ir.func_name(residual_spec));
+            let mut fuel = FixedString::new();
+            push_u64_dec(u64::from(fuel_tried), &mut |s| push_str(&mut fuel, s));
+            ProofHint::FuelExhausted {
+                used_steps,
+                limit_steps: budget.step_fuel,
+                used_conflicts,
+                limit_conflicts: budget.conflict_fuel,
+                hotspot_var: name,
+                suggestion: head(&[
+                    "Unfolding ", name.kept(), cut_suffix(&name), " exhausted fuel ",
+                    fuel.as_str(), ". Prove an inductive proof fn lemma or add an intermediate assert(...).",
+                ]),
+            }
+        }
         UnknownReason::StepBudgetExhausted { .. }
         | UnknownReason::BranchBudgetExhausted { .. }
         | UnknownReason::IrError(VerifyError::StepBudgetExhausted { .. }) => {
@@ -423,7 +444,7 @@ pub(crate) fn synthesize_proof_hint<'id>(
             if let Some((lhs, rhs)) = facts.product {
                 let (a, b) = match (operand(ir, lhs), operand(ir, rhs)) {
                     (Ok(a), Ok(b)) => (a, b),
-                    (Err(error), _) | (_, Err(error)) => return ir_hint(error),
+                    (Err(error), Ok(_) | Err(_)) | (Ok(_), Err(error)) => return ir_hint(error),
                 };
                 let product = head::<89>(&[
                     a.kept(), cut_suffix(&a), " * ", b.kept(), cut_suffix(&b),
@@ -484,6 +505,7 @@ fn walk_statements(
                 pending.try_push(body).map_err(|_| VerifyError::AllocFailure)?;
             }
             Stmt::Nop
+            | Stmt::Call { .. }
             | Stmt::Assign { .. }
             | Stmt::IndexCheck { .. }
             | Stmt::DisjointCheck { .. }
@@ -509,6 +531,9 @@ fn find_loop_hint(
             }
         }
         VcKind::Postcondition
+        | VcKind::CallRequires { .. }
+        | VcKind::RecursiveDecrease { .. }
+        | VcKind::MeasureDomain { .. }
         | VcKind::IndexBounds { .. }
         | VcKind::DisjointIndex { .. }
         | VcKind::Overflow { .. }

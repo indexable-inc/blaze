@@ -24,10 +24,12 @@ use blaze_own::planted::{NoPlant, Planted};
 use blaze_own::{Alloc, Brand, BrandedAlloc, DropWith, LinearGuard, Vec as OwnVec};
 
 use crate::ir::{
-    Expr, ExprId, FnContract, FuncSymId, Pred, PredId, StepBudget, Stmt, StmtId, VarId, VcId,
+    Expr, ExprId, FnContract, FuncSymId, IntSort, Pred, PredId, StepBudget, Stmt, StmtId, VarId, VcId,
     VerifyError, VerifyIr,
 };
 use crate::plant::VerifyPlant;
+use crate::rewrite::{substitute_expr, substitute_pred};
+use crate::spec::{SpecEnv, argument_domain};
 
 /// Semantic origin of a generated verification condition.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -44,6 +46,12 @@ pub enum VcKind {
     DisjointIndex { label: u32 },
     /// Non-overflow / explicit integer range obligation (`min <= expr && expr <= max`).
     Overflow { label: u32 },
+    /// The caller establishes the callee's instantiated precondition.
+    CallRequires { callee: FuncSymId, label: u32 },
+    /// The measure strictly decreases on this recursive edge.
+    RecursiveDecrease { callee: FuncSymId, label: u32 },
+    /// The measure belongs to the naturals at entry or on a recursive edge.
+    MeasureDomain { label: u32 },
     /// Explicit user `assert` obligation.
     Assertion { label: u32 },
     /// Post-borrow `&mut` prophecy resolution invariant check (Thrust PLDI '25).
@@ -61,6 +69,9 @@ impl VcKind {
             VcKind::IndexBounds { .. } => "index_bounds",
             VcKind::DisjointIndex { .. } => "disjoint_index",
             VcKind::Overflow { .. } => "overflow",
+            VcKind::CallRequires { .. } => "call_requires",
+            VcKind::RecursiveDecrease { .. } => "recursive_decrease",
+            VcKind::MeasureDomain { .. } => "measure_domain",
             VcKind::Assertion { .. } => "assertion",
             VcKind::ProphecyResolution { .. } => "prophecy_resolution",
         }
@@ -306,7 +317,18 @@ pub fn generate_vcs_planted<'id>(
     plant: impl Planted<VerifyPlant>,
 ) -> Result<VcSet<'id>, VerifyError> {
     let max_steps = ir.limits().max_steps;
-    generate_vcs_budgeted(ir, contract, max_steps, alloc, plant)
+    generate_vcs_budgeted(ir, contract, max_steps, alloc, plant, None)
+}
+
+/// Resolve proof calls against their declarations before either solver sees the VC.
+pub fn generate_vcs_with_specs<'id>(
+    ir: &mut VerifyIr<'id>,
+    contract: &FnContract,
+    env: &SpecEnv<'id>,
+    alloc: &BrandedAlloc<'id, Alloc<'_>>,
+) -> Result<VcSet<'id>, VerifyError> {
+    let max_steps = ir.limits().max_steps;
+    generate_vcs_budgeted(ir, contract, max_steps, alloc, NoPlant, Some(env))
 }
 
 pub(crate) fn generate_vcs_budgeted<'id>(
@@ -315,6 +337,7 @@ pub(crate) fn generate_vcs_budgeted<'id>(
     max_steps: u32,
     alloc: &BrandedAlloc<'id, Alloc<'_>>,
     plant: impl Planted<VerifyPlant>,
+    env: Option<&SpecEnv<'id>>,
 ) -> Result<VcSet<'id>, VerifyError> {
     let mut budget = StepBudget::new(max_steps);
     let scratch_alloc = *alloc.alloc();
@@ -324,13 +347,137 @@ pub(crate) fn generate_vcs_budgeted<'id>(
         .try_push(PendingOb { kind: VcKind::Postcondition, pred: contract.ensures })
         .map_err(|_| VerifyError::AllocFailure)?;
 
+    let mut params = OwnVec::new_in(scratch_alloc);
+    if contract.decreases.is_some() {
+        params.try_extend_from_slice(ir.contract_params(contract))
+            .map_err(|_| VerifyError::AllocFailure)?;
+    }
     let mut vc_gen = VcGen {
+        env,
+        caller: Some(*contract),
+        params: params.as_slice(),
+        decreases: contract.decreases,
+        frozen_measure: None,
         ir,
         budget: &mut budget,
         plant_drop_inductive: plant.has(VerifyPlant::DropLoopInductiveStep),
     };
 
-    let after = vc_gen.wp_stmt(contract.body, pending, 0, alloc)?;
+    // Freeze the caller's rank outside WP when assignment or loop havoc can
+    // change it. The callee's rank still uses the original expression template.
+    let mut pre = contract.requires;
+    if let Some(mu) = contract.decreases {
+        let mut modified = OwnVec::new_in(scratch_alloc);
+        vc_gen.collect_modified_vars(contract.body, &mut modified, 0, scratch_alloc)?;
+        if !modified.is_empty() {
+            let mut written = false;
+            let depth = vc_gen.ir.limits().max_depth;
+            let steps = &mut *vc_gen.budget;
+            visit_exprs(vc_gen.ir, Node::Expr(mu), 0, depth, |expr, _depth| {
+                steps.step()?;
+                if let Expr::Var(var) | Expr::Len(var) = expr {
+                    written |= modified.as_slice().contains(&var);
+                }
+                Ok(())
+            })?;
+            if written {
+                let rank = vc_gen.ir.fresh_var(IntSort::Int, alloc)?;
+                let frozen = vc_gen.ir.var(rank, alloc)?;
+                let initial = vc_gen.ir.eq(frozen, mu, alloc)?;
+                pre = vc_gen.ir.and(pre, initial, alloc)?;
+                vc_gen.frozen_measure = Some(frozen);
+            }
+        }
+    }
+    let mut after = vc_gen.wp_stmt(contract.body, pending, 0, alloc)?;
+    vc_gen.entry_domain(&mut after, alloc)?;
+    finish_vcs(&mut vc_gen, after.as_slice(), Some(pre), alloc)
+}
+
+/// Prove that every direct recursive application in a spec decreases within
+/// the naturals. An ITE evaluates its condition on the incoming path, then
+/// evaluates only the selected arm. Argument expressions inherit the call path.
+pub fn generate_spec_termination_vcs<'id>(
+    ir: &mut VerifyIr<'id>,
+    def: crate::spec::SpecDef,
+    env: &crate::spec::SpecEnv<'id>,
+    alloc: &BrandedAlloc<'id, Alloc<'_>>,
+) -> Result<VcSet<'id>, VerifyError> {
+    if env.spec_def(def.symbol) != Some(def) {
+        return Err(VerifyError::InvalidSpecDef { func: def.symbol });
+    }
+    env.check_no_mutual_recursion(ir, alloc)?;
+    let limits = ir.limits();
+    let mut budget = StepBudget::new(limits.max_steps);
+    let mut vc_gen = VcGen {
+        env: None,
+        caller: None,
+        ir,
+        budget: &mut budget,
+        params: env.spec_params(def),
+        decreases: def.decreases,
+        frozen_measure: None,
+        plant_drop_inductive: false,
+    };
+    let mut obs = OwnVec::new_in(*alloc.alloc());
+    vc_gen.entry_domain(&mut obs, alloc)?;
+
+    let mut work = OwnVec::new_in(*alloc.alloc());
+    work.try_push((Node::Expr(def.body), 0u32, None::<PredId>))
+        .map_err(|_| VerifyError::AllocFailure)?;
+    while let Some((node, depth, path)) = work.pop() {
+        vc_gen.budget.step()?;
+        if depth > limits.max_depth {
+            return Err(VerifyError::DepthExceeded { depth, limit: limits.max_depth });
+        }
+        let expr = match node {
+            Node::Expr(id) => Some(vc_gen.ir.expr(id)?),
+            Node::Pred(_) | Node::Args { .. } => None,
+        };
+        if let Some(Expr::Ite { cond, then_expr, else_expr }) = expr {
+            let negated = vc_gen.ir.not(cond, alloc)?;
+            let (on_true, on_false) = match path {
+                Some(guard) => (
+                    vc_gen.ir.and(guard, cond, alloc)?,
+                    vc_gen.ir.and(guard, negated, alloc)?,
+                ),
+                None => (cond, negated),
+            };
+            work.try_extend_from_slice(&[
+                (Node::Expr(else_expr), depth + 1, Some(on_false)),
+                (Node::Expr(then_expr), depth + 1, Some(on_true)),
+                (Node::Pred(cond), depth + 1, path),
+            ]).map_err(|_| VerifyError::AllocFailure)?;
+        } else {
+            if let (Node::Expr(id), Some(Expr::App { func, args_start, args_len })) = (node, expr)
+                && func == def.symbol
+            {
+                vc_gen.recursive_edge(
+                    RecursiveEdge {
+                        callee: func,
+                        args_start,
+                        args_len,
+                        label: id.0.saturating_add(1),
+                        path,
+                    },
+                    &mut obs,
+                    alloc,
+                )?;
+            }
+            node.children(vc_gen.ir, depth, |child, level| {
+                work.try_push((child, level, path)).map_err(|_| VerifyError::AllocFailure)
+            })?;
+        }
+    }
+    finish_vcs(&mut vc_gen, obs.as_slice(), None, alloc)
+}
+
+fn finish_vcs<'id>(
+    vc_gen: &mut VcGen<'_, 'id>,
+    after: &[PendingOb],
+    requires: Option<PredId>,
+    alloc: &BrandedAlloc<'id, Alloc<'_>>,
+) -> Result<VcSet<'id>, VerifyError> {
     vc_gen.check_vc_cap(after.len())?;
 
     let mut out = LinearGuard::new(CompactVec::new(), move |v: CompactVec<VcObligation>| {
@@ -340,10 +487,16 @@ pub(crate) fn generate_vcs_budgeted<'id>(
         .map_err(|_| VerifyError::AllocFailure)?;
 
     for (i, &ob) in after.iter().enumerate() {
-        let guarded = vc_gen.ir.implies(contract.requires, ob.pred, alloc)?;
+        let guarded = match requires {
+            Some(pre) => vc_gen.ir.implies(pre, ob.pred, alloc)?,
+            None => ob.pred,
+        };
+        let id = u32::try_from(i).map_err(|_| VerifyError::TooManyVcs {
+            count: u32::MAX, limit: vc_gen.ir.limits().max_vcs,
+        })?;
         with alloc = *alloc.alloc() {
             out.try_push(VcObligation {
-                id: VcId(u32::try_from(i).expect("VC index is bounded by max_vcs")),
+                id: VcId(id),
                 kind: ob.kind,
                 pred: guarded,
             })
@@ -352,30 +505,92 @@ pub(crate) fn generate_vcs_budgeted<'id>(
     }
 
     let obligations = LinearGuard::dismiss(out);
-    Ok(VcSet { _brand: PhantomData, obligations, steps_used: budget.used() })
+    Ok(VcSet { _brand: PhantomData, obligations, steps_used: vc_gen.budget.used() })
+}
+
+struct RecursiveEdge {
+    callee: FuncSymId,
+    args_start: u32,
+    args_len: u16,
+    label: u32,
+    path: Option<PredId>,
 }
 
 struct VcGen<'a, 'id> {
+    env: Option<&'a SpecEnv<'id>>,
+    caller: Option<FnContract>,
     ir: &'a mut VerifyIr<'id>,
     budget: &'a mut StepBudget,
+    params: &'a [VarId],
+    decreases: Option<ExprId>,
+    frozen_measure: Option<ExprId>,
     plant_drop_inductive: bool,
 }
 
 impl<'a, 'id> VcGen<'a, 'id> {
-    fn charge(&mut self, cost: u32) -> Result<(), VerifyError> {
-        self.budget
-            .charge(cost)
-            .map_err(|(used, limit)| VerifyError::StepBudgetExhausted { used, limit })
-    }
-
     fn check_vc_cap(&self, count: usize) -> Result<(), VerifyError> {
         let limit = self.ir.limits().max_vcs;
-        if count > usize::try_from(limit).expect("VC limit fits usize") {
+        if !matches!(u32::try_from(count), Ok(n) if n <= limit) {
             let [b0, b1, b2, b3, ..] = count.to_le_bytes();
             return Err(VerifyError::TooManyVcs {
                 count: u32::from_le_bytes([b0, b1, b2, b3]),
                 limit,
             });
+        }
+        Ok(())
+    }
+
+    fn entry_domain(
+        &mut self,
+        obs: &mut OwnVec<PendingOb, Alloc<'_>>,
+        alloc: &BrandedAlloc<'id, Alloc<'_>>,
+    ) -> Result<(), VerifyError> {
+        if let Some(mu) = self.decreases {
+            self.check_vc_cap(obs.len() + 1)?;
+            let zero = self.ir.const_int(0, alloc)?;
+            let pred = self.ir.le(zero, mu, alloc)?;
+            obs.try_push(PendingOb { kind: VcKind::MeasureDomain { label: 0 }, pred })
+                .map_err(|_| VerifyError::AllocFailure)?;
+        }
+        Ok(())
+    }
+
+    fn recursive_edge(
+        &mut self,
+        edge: RecursiveEdge,
+        obs: &mut OwnVec<PendingOb, Alloc<'_>>,
+        alloc: &BrandedAlloc<'id, Alloc<'_>>,
+    ) -> Result<(), VerifyError> {
+        let RecursiveEdge { callee, args_start, args_len, label, path } = edge;
+        let mu = self.decreases.ok_or(VerifyError::MissingDecreases { func: callee })?;
+        self.check_vc_cap(obs.len() + 2)?;
+        // A caller-supplied rank could decrease even on a call with identical arguments.
+        let call_mu = substitute_expr(
+            self.ir, mu, self.params, args_start, args_len, self.budget, alloc,
+        )?;
+        let zero = self.ir.const_int(0, alloc)?;
+        let caller_mu = match self.frozen_measure {
+            Some(entry) => entry,
+            None => mu,
+        };
+        let decreases = self.ir.lt(call_mu, caller_mu, alloc)?;
+        let mut domain = self.ir.le(zero, call_mu, alloc)?;
+        // In proof bodies CallRequires already checks argument domains. A spec
+        // has no such statement, so require closure on the recursive edge here.
+        if self.caller.is_none()
+            && let Some(valid) = argument_domain(self.ir, self.params, args_start, args_len, alloc)?
+        {
+            domain = self.ir.and(domain, valid, alloc)?;
+        }
+        for (kind, goal) in [
+            (VcKind::RecursiveDecrease { callee, label }, decreases),
+            (VcKind::MeasureDomain { label }, domain),
+        ] {
+            let pred = match path {
+                Some(guard) => self.ir.implies(guard, goal, alloc)?,
+                None => goal,
+            };
+            obs.try_push(PendingOb { kind, pred }).map_err(|_| VerifyError::AllocFailure)?;
         }
         Ok(())
     }
@@ -392,7 +607,7 @@ impl<'a, 'id> VcGen<'a, 'id> {
         if depth > max_depth {
             return Err(VerifyError::DepthExceeded { depth, limit: max_depth });
         }
-        self.charge(1)?;
+        self.budget.step()?;
 
         let stmt = self.ir.stmt(stmt_id)?;
         match stmt {
@@ -411,12 +626,69 @@ impl<'a, 'id> VcGen<'a, 'id> {
                 Ok(obs)
             }
             Stmt::Assign { var, expr } => {
-                let mut i = 0;
-                while i < obs.len() {
-                    let subst = self.subst_var_in_pred(obs[i].pred, var, expr, 0, alloc)?;
-                    obs[i].pred = subst;
-                    i += 1;
+                for ob in obs.as_mut_slice().iter_mut() {
+                    ob.pred = substitute_pred(
+                        self.ir, ob.pred, &[(var, expr)], self.budget, alloc,
+                    )?;
                 }
+                Ok(obs)
+            }
+            Stmt::Call {
+                callee, args_start, args_len, requires, ensures, is_recursive, label, ..
+            } => {
+                let invalid = VerifyError::InvalidSpecDef { func: callee };
+                let caller = self.caller.ok_or(invalid)?;
+                let recursive = caller.self_symbol == Some(callee);
+                if is_recursive && !recursive {
+                    return Err(invalid);
+                }
+                let template = if recursive {
+                    if caller.decreases.is_none() {
+                        return Err(VerifyError::MissingDecreases { func: callee });
+                    }
+                    Some((self.params, caller.requires, caller.ensures))
+                } else if let Some(env) = self.env {
+                    let lemma = env.lemma_contract(callee).ok_or(invalid)?;
+                    Some((env.lemma_params(lemma), lemma.requires, lemma.ensures))
+                } else {
+                    None
+                };
+                let (requires, ensures) = if let Some((params, pre, post)) = template {
+                    let args = self.ir.app_args(args_start, args_len);
+                    if params.len() != args.len() || args.len() != usize::from(args_len) {
+                        return Err(VerifyError::SubstitutionArity {
+                            params: params.len(), args: args.len(),
+                        });
+                    }
+                    let mut map = OwnVec::new_in(scratch_alloc);
+                    for (&param, &value) in params.iter().zip(args) {
+                        map.try_push((param, value)).map_err(|_| VerifyError::AllocFailure)?;
+                    }
+                    let mut pre = substitute_pred(self.ir, pre, map.as_slice(), self.budget, alloc)?;
+                    let post = substitute_pred(self.ir, post, map.as_slice(), self.budget, alloc)?;
+                    if let Some(domain) = argument_domain(self.ir, params, args_start, args_len, alloc)? {
+                        pre = self.ir.and(pre, domain, alloc)?;
+                    }
+                    (pre, post)
+                } else {
+                    // The original, environment-free API takes pre-instantiated contracts.
+                    (requires, ensures)
+                };
+                // Only the continuation may use the postcondition. Every call-site
+                // check must stand independently under the incoming path assumptions.
+                for ob in obs.as_mut_slice().iter_mut() {
+                    ob.pred = self.ir.implies(ensures, ob.pred, alloc)?;
+                }
+                if recursive {
+                    self.recursive_edge(
+                        RecursiveEdge { callee, args_start, args_len, label, path: None },
+                        &mut obs,
+                        alloc,
+                    )?;
+                }
+                self.check_vc_cap(obs.len() + 1)?;
+                obs.try_push(PendingOb { kind: VcKind::CallRequires { callee, label }, pred: requires })
+                    .map_err(|_| VerifyError::AllocFailure)?;
                 Ok(obs)
             }
             Stmt::Assume { pred } => {
@@ -564,17 +836,33 @@ impl<'a, 'id> VcGen<'a, 'id> {
                 let body_obs = self.wp_stmt(body, body_seed, depth + 1, alloc)?;
 
                 // Build `(invariant && cond)[M := v_iter]`.
-                let inv_iter = self.subst_map_in_pred(invariant, iter_map.as_slice(), 0, alloc)?;
-                let cond_iter = self.subst_map_in_pred(cond, iter_map.as_slice(), 0, alloc)?;
+                let inv_iter =
+                    substitute_pred(self.ir, invariant, iter_map.as_slice(), self.budget, alloc)?;
+                let cond_iter =
+                    substitute_pred(self.ir, cond, iter_map.as_slice(), self.budget, alloc)?;
                 let iter_guard = self.ir.and(inv_iter, cond_iter, alloc)?;
 
                 // Build `(invariant && !cond)[M := v_exit]`.
-                let inv_exit = self.subst_map_in_pred(invariant, exit_map.as_slice(), 0, alloc)?;
-                let cond_exit = self.subst_map_in_pred(cond, exit_map.as_slice(), 0, alloc)?;
+                let inv_exit =
+                    substitute_pred(self.ir, invariant, exit_map.as_slice(), self.budget, alloc)?;
+                let cond_exit =
+                    substitute_pred(self.ir, cond, exit_map.as_slice(), self.budget, alloc)?;
                 let not_cond_exit = self.ir.not(cond_exit, alloc)?;
                 let exit_guard = self.ir.and(inv_exit, not_cond_exit, alloc)?;
 
                 let mut result: OwnVec<PendingOb, Alloc<'alloc>> = OwnVec::new_in(scratch_alloc);
+
+                // If merges the first obs.len() entries positionally. Preserve
+                // the continuation prefix even when one arm contains a loop.
+                for ob in obs.iter() {
+                    self.check_vc_cap(result.len() + 1)?;
+                    let havoced =
+                        substitute_pred(self.ir, ob.pred, exit_map.as_slice(), self.budget, alloc)?;
+                    let guarded = self.ir.implies(exit_guard, havoced, alloc)?;
+                    result
+                        .try_push(PendingOb { kind: ob.kind, pred: guarded })
+                        .map_err(|_| VerifyError::AllocFailure)?;
+                }
 
                 // (a) Loop Base Case: `pre ==> invariant` (evaluated in pre-loop state).
                 self.check_vc_cap(result.len() + 1)?;
@@ -586,29 +874,14 @@ impl<'a, 'id> VcGen<'a, 'id> {
                     .map_err(|_| VerifyError::AllocFailure)?;
 
                 // (b) Inductive Step & Body Safety Obligations (havoced over `M`, preserving unmodified vars).
-                let mut b = 0;
-                while b < body_obs.len() {
+                for ob in body_obs.iter() {
                     self.check_vc_cap(result.len() + 1)?;
                     let havoced =
-                        self.subst_map_in_pred(body_obs[b].pred, iter_map.as_slice(), 0, alloc)?;
+                        substitute_pred(self.ir, ob.pred, iter_map.as_slice(), self.budget, alloc)?;
                     let guarded = self.ir.implies(iter_guard, havoced, alloc)?;
                     result
-                        .try_push(PendingOb { kind: body_obs[b].kind, pred: guarded })
+                        .try_push(PendingOb { kind: ob.kind, pred: guarded })
                         .map_err(|_| VerifyError::AllocFailure)?;
-                    b += 1;
-                }
-
-                // (c) Post-Loop Obligations (`(invariant && !cond) ==> Q`, havoced over `M`).
-                let mut q = 0;
-                while q < obs.len() {
-                    self.check_vc_cap(result.len() + 1)?;
-                    let havoced =
-                        self.subst_map_in_pred(obs[q].pred, exit_map.as_slice(), 0, alloc)?;
-                    let guarded = self.ir.implies(exit_guard, havoced, alloc)?;
-                    result
-                        .try_push(PendingOb { kind: obs[q].kind, pred: guarded })
-                        .map_err(|_| VerifyError::AllocFailure)?;
-                    q += 1;
                 }
 
                 Ok(result)
@@ -627,9 +900,10 @@ impl<'a, 'id> VcGen<'a, 'id> {
         if depth > max_depth {
             return Err(VerifyError::DepthExceeded { depth, limit: max_depth });
         }
-        self.charge(1)?;
+        self.budget.step()?;
         match self.ir.stmt(stmt_id)? {
             Stmt::Nop
+            | Stmt::Call { .. }
             | Stmt::IndexCheck { .. }
             | Stmt::DisjointCheck { .. }
             | Stmt::NonOverflowCheck { .. }
@@ -661,129 +935,6 @@ impl<'a, 'id> VcGen<'a, 'id> {
         }
     }
 
-    fn subst_var_in_pred(
-        &mut self,
-        pred: PredId,
-        var: VarId,
-        replacement: ExprId,
-        depth: u32,
-        alloc: &BrandedAlloc<'id, Alloc<'_>>,
-    ) -> Result<PredId, VerifyError> {
-        let pair = [(var, replacement)];
-        self.subst_map_in_pred(pred, &pair, depth, alloc)
-    }
-
-    fn subst_map_in_pred(
-        &mut self,
-        pred: PredId,
-        map: &[(VarId, ExprId)],
-        depth: u32,
-        alloc: &BrandedAlloc<'id, Alloc<'_>>,
-    ) -> Result<PredId, VerifyError> {
-        if map.is_empty() {
-            return Ok(pred);
-        }
-        let max_depth = self.ir.limits().max_depth;
-        if depth > max_depth {
-            return Err(VerifyError::DepthExceeded { depth, limit: max_depth });
-        }
-        self.charge(1)?;
-        match self.ir.pred(pred)? {
-            Pred::True | Pred::False => Ok(pred),
-            Pred::Cmp { op, lhs, rhs } => {
-                let nl = self.subst_map_in_expr(lhs, map, depth + 1, alloc)?;
-                let nr = self.subst_map_in_expr(rhs, map, depth + 1, alloc)?;
-                if nl == lhs && nr == rhs { Ok(pred) } else { self.ir.cmp(op, nl, nr, alloc) }
-            }
-            Pred::Not(p) => {
-                let np = self.subst_map_in_pred(p, map, depth + 1, alloc)?;
-                if np == p { Ok(pred) } else { self.ir.not(np, alloc) }
-            }
-            Pred::And(a, b) => {
-                let na = self.subst_map_in_pred(a, map, depth + 1, alloc)?;
-                let nb = self.subst_map_in_pred(b, map, depth + 1, alloc)?;
-                if na == a && nb == b { Ok(pred) } else { self.ir.and(na, nb, alloc) }
-            }
-            Pred::Or(a, b) => {
-                let na = self.subst_map_in_pred(a, map, depth + 1, alloc)?;
-                let nb = self.subst_map_in_pred(b, map, depth + 1, alloc)?;
-                if na == a && nb == b { Ok(pred) } else { self.ir.or(na, nb, alloc) }
-            }
-            Pred::Implies(a, b) => {
-                let na = self.subst_map_in_pred(a, map, depth + 1, alloc)?;
-                let nb = self.subst_map_in_pred(b, map, depth + 1, alloc)?;
-                if na == a && nb == b { Ok(pred) } else { self.ir.implies(na, nb, alloc) }
-            }
-        }
-    }
-
-    fn subst_map_in_expr(
-        &mut self,
-        expr: ExprId,
-        map: &[(VarId, ExprId)],
-        depth: u32,
-        alloc: &BrandedAlloc<'id, Alloc<'_>>,
-    ) -> Result<ExprId, VerifyError> {
-        let max_depth = self.ir.limits().max_depth;
-        if depth > max_depth {
-            return Err(VerifyError::DepthExceeded { depth, limit: max_depth });
-        }
-        self.charge(1)?;
-        match self.ir.expr(expr)? {
-            Expr::Const(_) => Ok(expr),
-            Expr::Var(v) => {
-                let mut i = 0;
-                while i < map.len() {
-                    if map[i].0 == v {
-                        return Ok(map[i].1);
-                    }
-                    i += 1;
-                }
-                Ok(expr)
-            }
-            Expr::Len(v) => {
-                // If `v` is replaced by another variable `Expr::Var(w)`, rewrite `len(v)` to `len(w)`.
-                let mut i = 0;
-                while i < map.len() {
-                    if map[i].0 == v {
-                        if let Expr::Var(w) = self.ir.expr(map[i].1)? {
-                            return self.ir.len(w, alloc);
-                        }
-                    }
-                    i += 1;
-                }
-                Ok(expr)
-            }
-            Expr::Add(a, b) => {
-                let na = self.subst_map_in_expr(a, map, depth + 1, alloc)?;
-                let nb = self.subst_map_in_expr(b, map, depth + 1, alloc)?;
-                if na == a && nb == b { Ok(expr) } else { self.ir.add(na, nb, alloc) }
-            }
-            Expr::Sub(a, b) => {
-                let na = self.subst_map_in_expr(a, map, depth + 1, alloc)?;
-                let nb = self.subst_map_in_expr(b, map, depth + 1, alloc)?;
-                if na == a && nb == b { Ok(expr) } else { self.ir.sub(na, nb, alloc) }
-            }
-            Expr::Neg(a) => {
-                let na = self.subst_map_in_expr(a, map, depth + 1, alloc)?;
-                if na == a { Ok(expr) } else { self.ir.neg(na, alloc) }
-            }
-            Expr::Mul(a, b) => {
-                let na = self.subst_map_in_expr(a, map, depth + 1, alloc)?;
-                let nb = self.subst_map_in_expr(b, map, depth + 1, alloc)?;
-                if na == a && nb == b { Ok(expr) } else { self.ir.mul(na, nb, alloc) }
-            }
-            Expr::App { func, arg } => {
-                let na = self.subst_map_in_expr(arg, map, depth + 1, alloc)?;
-                if na == arg { Ok(expr) } else { self.ir.app(func, na, alloc) }
-            }
-            Expr::App2 { func, lhs, rhs } => {
-                let nl = self.subst_map_in_expr(lhs, map, depth + 1, alloc)?;
-                let nr = self.subst_map_in_expr(rhs, map, depth + 1, alloc)?;
-                if nl == lhs && nr == rhs { Ok(expr) } else { self.ir.app2(func, nl, nr, alloc) }
-            }
-        }
-    }
 }
 
 // ============================================================================
@@ -850,8 +1001,10 @@ pub(crate) fn is_const_expr(
     max_depth: u32,
 ) -> Result<bool, VerifyError> {
     let mut stack = [(expr, initial_depth); ITER_STACK_CAP];
+    let mut steps = StepBudget::new(ir.limits().max_steps);
     let mut sp = 1usize;
     while sp > 0 {
+        steps.step()?;
         sp -= 1;
         let Some(&(cur, depth)) = stack.get(sp) else {
             break;
@@ -867,7 +1020,7 @@ pub(crate) fn is_const_expr(
                 stack_push(&mut stack, &mut sp, (b, next), next, max_depth)?;
                 stack_push(&mut stack, &mut sp, (a, next), next, max_depth)?;
             }
-            Expr::Var(_) | Expr::Len(_) | Expr::App { .. } | Expr::App2 { .. } => {
+            Expr::Var(_) | Expr::Len(_) | Expr::App { .. } | Expr::Ite { .. } | Expr::Bool(_) => {
                 return Ok(false);
             }
         }
@@ -880,7 +1033,21 @@ pub fn classify_pred_theory(ir: &VerifyIr<'_>, pred: PredId) -> Result<TheorySli
     let max_depth = ir.limits().max_depth;
     let mut has_nonlinear = false;
     let mut has_bv = false;
-    scan_pred_theory(ir, pred, 0, max_depth, &mut has_nonlinear, &mut has_bv)?;
+    visit_exprs(ir, Node::Pred(pred), 0, max_depth, |expr, depth| {
+        match expr {
+            Expr::Mul(a, b) => {
+                if !is_const_expr(ir, a, depth + 1, max_depth)?
+                    && !is_const_expr(ir, b, depth + 1, max_depth)?
+                {
+                    has_nonlinear = true;
+                }
+            }
+            Expr::App { func, .. } => has_bv |= is_bitvector_func_name(ir.func_name(func)),
+            Expr::Const(_) | Expr::Var(_) | Expr::Len(_) | Expr::Neg(_) | Expr::Add(..)
+            | Expr::Sub(..) | Expr::Ite { .. } | Expr::Bool(_) => {}
+        }
+        Ok(())
+    })?;
     if has_nonlinear {
         Ok(TheorySlice::NonlinearArith)
     } else if has_bv {
@@ -890,90 +1057,94 @@ pub fn classify_pred_theory(ir: &VerifyIr<'_>, pred: PredId) -> Result<TheorySli
     }
 }
 
-fn scan_pred_theory(
-    ir: &VerifyIr<'_>,
-    pred: PredId,
-    initial_depth: u32,
-    max_depth: u32,
-    has_nonlinear: &mut bool,
-    has_bv: &mut bool,
-) -> Result<(), VerifyError> {
-    let mut stack = [(pred, initial_depth); ITER_STACK_CAP];
-    let mut sp = 1usize;
-    while sp > 0 {
-        sp -= 1;
-        let Some(&(cur, depth)) = stack.get(sp) else {
-            break;
-        };
-        if depth > max_depth {
-            return Err(VerifyError::DepthExceeded { depth, limit: max_depth });
-        }
-        let next = depth + 1;
-        match ir.pred(cur)? {
-            Pred::True | Pred::False => {}
-            Pred::Cmp { lhs, rhs, .. } => {
-                scan_expr_theory(ir, lhs, next, max_depth, has_nonlinear, has_bv)?;
-                scan_expr_theory(ir, rhs, next, max_depth, has_nonlinear, has_bv)?;
-            }
-            Pred::Not(p) => stack_push(&mut stack, &mut sp, (p, next), next, max_depth)?,
-            Pred::And(a, b) | Pred::Or(a, b) | Pred::Implies(a, b) => {
-                stack_push(&mut stack, &mut sp, (b, next), next, max_depth)?;
-                stack_push(&mut stack, &mut sp, (a, next), next, max_depth)?;
-            }
-        }
-    }
-    Ok(())
+#[derive(Clone, Copy)]
+enum Node {
+    Expr(ExprId),
+    Pred(PredId),
+    // Resume a wide argument list without consuming one frame per sibling.
+    Args { start: u32, len: u16 },
 }
 
-fn scan_expr_theory(
+impl Node {
+    fn children(
+        self,
+        ir: &VerifyIr<'_>,
+        depth: u32,
+        mut push: impl FnMut(Node, u32) -> Result<(), VerifyError>,
+    ) -> Result<(), VerifyError> {
+        let next = depth + 1;
+        match self {
+            Node::Pred(id) => match ir.pred(id)? {
+                Pred::True | Pred::False => {}
+                Pred::Cmp { lhs, rhs, .. } => {
+                    push(Node::Expr(rhs), next)?;
+                    push(Node::Expr(lhs), next)?;
+                }
+                Pred::Not(p) => push(Node::Pred(p), next)?,
+                Pred::And(a, b) | Pred::Or(a, b) | Pred::Implies(a, b) => {
+                    push(Node::Pred(b), next)?;
+                    push(Node::Pred(a), next)?;
+                }
+            },
+            Node::Expr(id) => match ir.expr(id)? {
+                Expr::Const(_) | Expr::Var(_) | Expr::Len(_) => {}
+                Expr::Neg(a) => push(Node::Expr(a), next)?,
+                Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) => {
+                    push(Node::Expr(b), next)?;
+                    push(Node::Expr(a), next)?;
+                }
+                Expr::Bool(p) => push(Node::Pred(p), next)?,
+                Expr::Ite { cond, then_expr, else_expr } => {
+                    push(Node::Expr(else_expr), next)?;
+                    push(Node::Expr(then_expr), next)?;
+                    push(Node::Pred(cond), next)?;
+                }
+                Expr::App { args_start, args_len, .. } => {
+                    if args_len > 0 {
+                        push(Node::Args { start: args_start, len: args_len }, next)?;
+                    }
+                }
+            },
+            Node::Args { start, len } => {
+                let args = ir.app_args(start, len);
+                let &arg = args.first().ok_or(VerifyError::SubstitutionArity {
+                    params: usize::from(len), args: args.len(),
+                })?;
+                if len > 1 {
+                    push(Node::Args { start: start + 1, len: len - 1 }, depth)?;
+                }
+                push(Node::Expr(arg), depth)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn visit_exprs(
     ir: &VerifyIr<'_>,
-    expr: ExprId,
+    root: Node,
     initial_depth: u32,
     max_depth: u32,
-    has_nonlinear: &mut bool,
-    has_bv: &mut bool,
+    mut visit: impl FnMut(Expr, u32) -> Result<(), VerifyError>,
 ) -> Result<(), VerifyError> {
-    let mut stack = [(expr, initial_depth); ITER_STACK_CAP];
+    let mut stack = [(root, initial_depth); ITER_STACK_CAP];
+    let mut steps = StepBudget::new(ir.limits().max_steps);
     let mut sp = 1usize;
     while sp > 0 {
+        steps.step()?;
         sp -= 1;
-        let Some(&(cur, depth)) = stack.get(sp) else {
-            break;
-        };
+        let &(node, depth) = stack.get(sp).ok_or(VerifyError::DepthExceeded {
+            depth: initial_depth, limit: max_depth,
+        })?;
         if depth > max_depth {
             return Err(VerifyError::DepthExceeded { depth, limit: max_depth });
         }
-        let next = depth + 1;
-        match ir.expr(cur)? {
-            Expr::Const(_) | Expr::Var(_) | Expr::Len(_) => {}
-            Expr::Neg(a) => stack_push(&mut stack, &mut sp, (a, next), next, max_depth)?,
-            Expr::Add(a, b) | Expr::Sub(a, b) => {
-                stack_push(&mut stack, &mut sp, (b, next), next, max_depth)?;
-                stack_push(&mut stack, &mut sp, (a, next), next, max_depth)?;
-            }
-            Expr::Mul(a, b) => {
-                let a_const = is_const_expr(ir, a, next, max_depth)?;
-                let b_const = is_const_expr(ir, b, next, max_depth)?;
-                if !a_const && !b_const {
-                    *has_nonlinear = true;
-                }
-                stack_push(&mut stack, &mut sp, (b, next), next, max_depth)?;
-                stack_push(&mut stack, &mut sp, (a, next), next, max_depth)?;
-            }
-            Expr::App { func, arg } => {
-                if is_bitvector_func_name(ir.func_name(func)) {
-                    *has_bv = true;
-                }
-                stack_push(&mut stack, &mut sp, (arg, next), next, max_depth)?;
-            }
-            Expr::App2 { func, lhs, rhs } => {
-                if is_bitvector_func_name(ir.func_name(func)) {
-                    *has_bv = true;
-                }
-                stack_push(&mut stack, &mut sp, (rhs, next), next, max_depth)?;
-                stack_push(&mut stack, &mut sp, (lhs, next), next, max_depth)?;
-            }
+        if let Node::Expr(id) = node {
+            visit(ir.expr(id)?, depth)?;
         }
+        node.children(ir, depth, |child, level| {
+            stack_push(&mut stack, &mut sp, (child, level), level, max_depth)
+        })?;
     }
     Ok(())
 }
@@ -1044,7 +1215,9 @@ fn flatten_and_conjuncts(
     let scratch = *out.allocator();
     let mut stack: OwnVec<(PredId, u32), Alloc<'_>> = OwnVec::new_in(scratch);
     stack.try_push((pred, initial_depth)).map_err(|_| VerifyError::AllocFailure)?;
+    let mut steps = StepBudget::new(ir.limits().max_steps);
     while let Some((cur, depth)) = stack.pop() {
+        steps.step()?;
         if depth > max_depth {
             return Err(VerifyError::DepthExceeded { depth, limit: max_depth });
         }
@@ -1070,70 +1243,14 @@ fn collect_pred_syms(
     initial_depth: u32,
     max_depth: u32,
 ) -> Result<(), VerifyError> {
-    let scratch = *out.allocator();
-    let mut stack: OwnVec<(PredId, u32), Alloc<'_>> = OwnVec::new_in(scratch);
-    stack.try_push((pred, initial_depth)).map_err(|_| VerifyError::AllocFailure)?;
-    while let Some((cur, depth)) = stack.pop() {
-        if depth > max_depth {
-            return Err(VerifyError::DepthExceeded { depth, limit: max_depth });
+    visit_exprs(ir, Node::Pred(pred), initial_depth, max_depth, |expr, _depth| {
+        match expr {
+            Expr::Var(v) | Expr::Len(v) => push_unique_sym_from(out, start, ReachSym::Var(v)),
+            Expr::App { func, .. } => push_unique_sym_from(out, start, ReachSym::Func(func)),
+            Expr::Const(_) | Expr::Neg(_) | Expr::Add(..) | Expr::Sub(..) | Expr::Mul(..)
+            | Expr::Ite { .. } | Expr::Bool(_) => Ok(()),
         }
-        let next = depth + 1;
-        match ir.pred(cur)? {
-            Pred::True | Pred::False => {}
-            Pred::Cmp { lhs, rhs, .. } => {
-                collect_expr_syms(ir, lhs, out, start, next, max_depth)?;
-                collect_expr_syms(ir, rhs, out, start, next, max_depth)?;
-            }
-            Pred::Not(p) => {
-                stack.try_push((p, next)).map_err(|_| VerifyError::AllocFailure)?;
-            }
-            Pred::And(a, b) | Pred::Or(a, b) | Pred::Implies(a, b) => {
-                stack.try_push((b, next)).map_err(|_| VerifyError::AllocFailure)?;
-                stack.try_push((a, next)).map_err(|_| VerifyError::AllocFailure)?;
-            }
-        }
-    }
-    Ok(())
-}
-
-fn collect_expr_syms(
-    ir: &VerifyIr<'_>,
-    expr: ExprId,
-    out: &mut OwnVec<ReachSym, Alloc<'_>>,
-    start: usize,
-    initial_depth: u32,
-    max_depth: u32,
-) -> Result<(), VerifyError> {
-    let scratch = *out.allocator();
-    let mut stack: OwnVec<(ExprId, u32), Alloc<'_>> = OwnVec::new_in(scratch);
-    stack.try_push((expr, initial_depth)).map_err(|_| VerifyError::AllocFailure)?;
-    while let Some((cur, depth)) = stack.pop() {
-        if depth > max_depth {
-            return Err(VerifyError::DepthExceeded { depth, limit: max_depth });
-        }
-        let next = depth + 1;
-        match ir.expr(cur)? {
-            Expr::Const(_) => {}
-            Expr::Var(v) | Expr::Len(v) => push_unique_sym_from(out, start, ReachSym::Var(v))?,
-            Expr::Neg(a) => {
-                stack.try_push((a, next)).map_err(|_| VerifyError::AllocFailure)?;
-            }
-            Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) => {
-                stack.try_push((b, next)).map_err(|_| VerifyError::AllocFailure)?;
-                stack.try_push((a, next)).map_err(|_| VerifyError::AllocFailure)?;
-            }
-            Expr::App { func, arg } => {
-                push_unique_sym_from(out, start, ReachSym::Func(func))?;
-                stack.try_push((arg, next)).map_err(|_| VerifyError::AllocFailure)?;
-            }
-            Expr::App2 { func, lhs, rhs } => {
-                push_unique_sym_from(out, start, ReachSym::Func(func))?;
-                stack.try_push((rhs, next)).map_err(|_| VerifyError::AllocFailure)?;
-                stack.try_push((lhs, next)).map_err(|_| VerifyError::AllocFailure)?;
-            }
-        }
-    }
-    Ok(())
+    })
 }
 
 /// Decomposes `pred` into `(assumptions ==> goal)`, classifies `goal`'s [`TheorySlice`],
@@ -1361,14 +1478,17 @@ pub fn propagate_prophecy_bindings<'id>(
 ) -> Result<PredId, VerifyError> {
     let limits = ir.limits();
     let mut budget = StepBudget::new(limits.max_steps);
-    let mut vc_gen = VcGen { ir, budget: &mut budget, plant_drop_inductive: false };
     let mut cur_pred = post_pred;
     for &b in bindings.iter().rev() {
-        let proph_e = vc_gen.ir.var(b.prophecy, alloc)?;
-        let owner_e = vc_gen.ir.var(b.owner, alloc)?;
-        let renamed_post = vc_gen.subst_var_in_pred(cur_pred, b.owner, proph_e, 0, alloc)?;
-        let bound_inv = vc_gen.subst_var_in_pred(b.post_invariant, b.current, owner_e, 0, alloc)?;
-        cur_pred = vc_gen.ir.implies(bound_inv, renamed_post, alloc)?;
+        let proph_e = ir.var(b.prophecy, alloc)?;
+        let owner_e = ir.var(b.owner, alloc)?;
+        let renamed_post = substitute_pred(
+            ir, cur_pred, &[(b.owner, proph_e)], &mut budget, alloc,
+        )?;
+        let bound_inv = substitute_pred(
+            ir, b.post_invariant, &[(b.current, owner_e)], &mut budget, alloc,
+        )?;
+        cur_pred = ir.implies(bound_inv, renamed_post, alloc)?;
     }
     Ok(cur_pred)
 }

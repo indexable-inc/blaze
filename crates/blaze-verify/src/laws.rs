@@ -569,7 +569,7 @@ fn build_algebraic_law_pred<'id>(
         }
         (AlgebraicLawForm::UninterpretedHashEq, LawKind::HashEqConsistent) => {
             // a == b ==> hash(a) == hash(b) (discharged by congruence closure!)
-            let hash_fn = ir.add_func("hash", FuncArity::Unary, alloc)?;
+            let hash_fn = ir.add_func("hash", FuncArity::UNARY, alloc)?;
             let ha = ir.app(hash_fn, ea, alloc)?;
             let hb = ir.app(hash_fn, eb, alloc)?;
             let eq_ab = ir.eq(ea, eb, alloc)?;
@@ -1177,7 +1177,7 @@ mod tests {
     use super::*;
     use blaze_own::testing::{Counting, TestHeap};
     use blaze_own::{Erased, FixedString, with_brand};
-    use blaze_sim::{Config, broke, check};
+    use blaze_sim::{Config, Tape, broke, check};
 
     fn run_leak_checked<R>(f: impl for<'id, 'a> FnOnce(&BrandedAlloc<'id, Alloc<'a>>) -> R) -> R {
         let erased = Erased::new(Counting::new(TestHeap));
@@ -1303,13 +1303,11 @@ mod tests {
         let nan_cmp = |a: i64, b: i64| -> Ordering {
             if a == 99 || b == 99 { Ordering::Less } else { a.cmp(&b) }
         };
-        match falsify_ord_laws(nan_cmp, &samples, LawFuel::DEFAULT) {
-            LawCheckResult::Counterexample(w) => {
-                assert_eq!(w.reason, WitnessReason::OrdNotReflexive);
-                assert_eq!(w.args(), &[99, 99]);
-            }
-            other => panic!("buggy NaN Ord MUST fail with Counterexample, got {other:?}"),
-        }
+        assert!(matches!(
+            falsify_ord_laws(nan_cmp, &samples, LawFuel::DEFAULT),
+            LawCheckResult::Counterexample(w)
+                if w.reason == WitnessReason::OrdNotReflexive && w.args() == &[99, 99]
+        ));
 
         // 3. Buggy non-antisymmetric comparator (reflexive on diagonal, but `(1, 2)` and `(2, 1)`
         //    both return `Less`!): MUST fail naming `(1, 2)`!
@@ -1322,13 +1320,11 @@ mod tests {
                 a.cmp(&b)
             }
         };
-        match falsify_ord_laws(non_antisym, &samples, LawFuel::DEFAULT) {
-            LawCheckResult::Counterexample(w) => {
-                assert_eq!(w.reason, WitnessReason::OrdNotAntisymmetric);
-                assert_eq!(w.args(), &[1, 2]);
-            }
-            other => panic!("non-antisymmetric Ord MUST fail with Counterexample, got {other:?}"),
-        }
+        assert!(matches!(
+            falsify_ord_laws(non_antisym, &samples, LawFuel::DEFAULT),
+            LawCheckResult::Counterexample(w)
+                if w.reason == WitnessReason::OrdNotAntisymmetric && w.args() == &[1, 2]
+        ));
 
         // 4. Buggy non-transitive rock-paper-scissors comparator (`0 < 1 < 2 < 0`):
         let rps = |a: i64, b: i64| -> Ordering {
@@ -1338,13 +1334,11 @@ mod tests {
                 _ => a.cmp(&b),
             }
         };
-        match falsify_ord_laws(rps, &[0, 1, 2], LawFuel::DEFAULT) {
-            LawCheckResult::Counterexample(w) => {
-                assert_eq!(w.reason, WitnessReason::OrdNotTransitive);
-                assert_eq!(w.args(), &[0, 1, 2]);
-            }
-            other => panic!("non-transitive Ord MUST fail with Counterexample, got {other:?}"),
-        }
+        assert!(matches!(
+            falsify_ord_laws(rps, &[0, 1, 2], LawFuel::DEFAULT),
+            LawCheckResult::Counterexample(w)
+                if w.reason == WitnessReason::OrdNotTransitive && w.args() == &[0, 1, 2]
+        ));
     }
 
     #[test]
@@ -1363,18 +1357,16 @@ mod tests {
         ));
 
         // Broken: mod-2 equality, identity hash -> `eq(0, 2) == true` but `hash(0) != hash(2)`!
-        match falsify_hash_eq_laws(
-            |a, b| (a & 1) == (b & 1),
-            i64::cast_unsigned,
-            &samples,
-            LawFuel::TIGHT,
-        ) {
-            LawCheckResult::Counterexample(w) => {
-                assert_eq!(w.reason, WitnessReason::HashEqMismatch);
-                assert_eq!(w.args(), &[0, 2]);
-            }
-            other => panic!("inconsistent Hash/Eq MUST fail with Counterexample, got {other:?}"),
-        }
+        assert!(matches!(
+            falsify_hash_eq_laws(
+                |a, b| (a & 1) == (b & 1),
+                i64::cast_unsigned,
+                &samples,
+                LawFuel::TIGHT,
+            ),
+            LawCheckResult::Counterexample(w)
+                if w.reason == WitnessReason::HashEqMismatch && w.args() == &[0, 2]
+        ));
 
         // Lean proof ref discharge + isolated Lean 4 v4.35.0 obligation emission.
         run_leak_checked(|alloc| {
@@ -1401,15 +1393,16 @@ mod tests {
     #[test]
     fn planted_bug_controls_are_caught_by_sim_oracle() {
         // Planted SkipExhaustiveWitnessCheck MUST be caught by the oracle!
-        let check_with_plant = |plant: LawPlant| -> Result<(), blaze_sim::Broke> {
+        let check_with_plant = |tape: &Tape, plant: LawPlant| -> Result<(), blaze_sim::Broke> {
             let universe = (0i64, 10i64);
-            let arms = [(0i64, 4i64)]; // Missing 5..=10!
-            let samples = [0, 1, 4, 5, 6, 10];
+            let last = tape.int_in(0i64..=9, "last covered value");
+            let arm = (0i64, last);
+            let samples = [0, 1, last, last + 1, 4, 5, 6, 10];
             // Intentionally buggy `missing_witness` that falsely claims exhaustive (`None`)!
             let res = falsify_pattern_domain_laws_planted(
-                &[universe, arms[0]],
+                &[universe, arm],
                 &universe,
-                &arms,
+                &[arm],
                 &samples,
                 |&(lo, hi), x| lo <= x && x <= hi,
                 |&(a_lo, a_hi), &(b_lo, b_hi)| b_lo <= a_lo && a_hi <= b_hi,
@@ -1421,8 +1414,10 @@ mod tests {
                 res,
                 LawCheckResult::Counterexample(Witness {
                     reason: WitnessReason::PatternExhaustiveUnsound,
+                    values: [x, ..],
+                    arity: 1,
                     ..
-                })
+                }) if i128::from(last) < x && x <= i128::from(universe.1)
             ) {
                 return Err(broke!(oracle: "missed unsound exhaustive claim"));
             }
@@ -1430,11 +1425,11 @@ mod tests {
         };
 
         // Clean implementation catches the unsound exhaustive claim 100% of the time.
-        check(Config::cases(16), |_tape| check_with_plant(LawPlant::None));
+        check(Config::cases(16), |tape| check_with_plant(tape, LawPlant::None));
 
         // Planted `SkipExhaustiveWitnessCheck` is caught immediately!
-        let planted_outcome = blaze_sim::search(Config::cases(16), |_tape| {
-            check_with_plant(LawPlant::SkipExhaustiveWitnessCheck)
+        let planted_outcome = blaze_sim::search(Config::cases(16), |tape| {
+            check_with_plant(tape, LawPlant::SkipExhaustiveWitnessCheck)
         });
         assert!(
             matches!(planted_outcome, blaze_sim::Verdict::Failed(_)),

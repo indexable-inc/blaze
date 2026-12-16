@@ -11,7 +11,7 @@
 use core::{fmt, marker::PhantomData};
 
 use blaze_own::cap::CompactVec;
-use blaze_own::{Alloc, Brand, BrandedAlloc, DropWith};
+use blaze_own::{Alloc, Brand, BrandedAlloc, DropWith, FixedVec};
 
 /// Dense typed variable identifier inside a [`VerifyIr`].
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -85,6 +85,8 @@ impl fmt::Debug for VcId {
 /// (e.g., `0 <= x` for `Usize`/`U64`, `i64::MIN <= x <= i64::MAX` for `I64`).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum IntSort {
+    /// Boolean represented by 0 (false) or 1 (true).
+    Bool,
     /// Unbounded mathematical integer (`ℤ`).
     Int,
     /// Unbounded non-negative integer (`ℕ`, `0 <= x`, models arbitrary `usize` lengths/indices).
@@ -102,6 +104,7 @@ impl IntSort {
     #[inline]
     pub const fn bounds(self) -> (Option<i128>, Option<i128>) {
         match self {
+            IntSort::Bool => (Some(0), Some(1)),
             IntSort::Int => (None, None),
             IntSort::Nat => (Some(0), None),
             IntSort::I64 => (Some(-9_223_372_036_854_775_808i128), Some(9_223_372_036_854_775_807i128)),
@@ -142,13 +145,21 @@ pub struct VarInfo {
 }
 
 /// Arity of an uninterpreted function symbol.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum FuncArity {
-    Unary,
-    Binary,
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[repr(transparent)]
+pub struct FuncArity(pub u8);
+
+impl FuncArity {
+    pub const ZERO: Self = Self(0);
+    pub const UNARY: Self = Self(1);
+    pub const BINARY: Self = Self(2);
+
+    pub const fn new(count: u8) -> Self {
+        Self(count)
+    }
 }
 
-/// Metadata for an uninterpreted function symbol (`f(x)` or `g(x, y)`).
+/// Metadata for an uninterpreted function symbol.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct FuncSymInfo {
     pub name_offset: u32,
@@ -212,10 +223,12 @@ pub enum Expr {
     Neg(ExprId),
     /// Integer multiplication `lhs * rhs` (linear when either side is constant; non-linear otherwise).
     Mul(ExprId, ExprId),
-    /// Unary uninterpreted function application `func(arg)`.
-    App { func: FuncSymId, arg: ExprId },
-    /// Binary uninterpreted function application `func(lhs, rhs)`.
-    App2 { func: FuncSymId, lhs: ExprId, rhs: ExprId },
+    /// Ordered operands in the arena's application argument pool.
+    App { func: FuncSymId, args_start: u32, args_len: u16 },
+    /// Only the selected arm is evaluated.
+    Ite { cond: PredId, then_expr: ExprId, else_expr: ExprId },
+    /// Embed a proposition as 0 or 1.
+    Bool(PredId),
 }
 
 /// Logical predicate node stored inside [`VerifyIr`].
@@ -253,11 +266,34 @@ pub enum Stmt {
     Assert { pred: PredId, label: u32 },
     /// Trusted assumption (e.g., proven callee postcondition or pattern-type refinement).
     Assume { pred: PredId },
+    /// A proof call with contracts instantiated at the call site.
+    Call {
+        callee: FuncSymId,
+        args_start: u32,
+        args_len: u16,
+        requires: PredId,
+        ensures: PredId,
+        is_recursive: bool,
+        measure: Option<ExprId>,
+        label: u32,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum FnMode {
+    Exec,
+    Proof,
+    Spec,
 }
 
 /// Function contract verified by `blaze-verify` (`requires` / `ensures` + structured body).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct FnContract {
+    pub mode: FnMode,
+    pub params_start: u32,
+    pub params_len: u16,
+    pub decreases: Option<ExprId>,
+    pub self_symbol: Option<FuncSymId>,
     /// Byte offset of function name in `VerifyIr::names`.
     pub name_offset: u32,
     /// Byte length of function name in `VerifyIr::names`.
@@ -374,7 +410,13 @@ pub enum VerifyError {
     InvalidPred { pred: PredId, count: u32 },
     /// Referenced an invalid statement handle.
     InvalidStmt { stmt: StmtId, count: u32 },
-    /// Function symbol arity mismatch (`App` on binary symbol or `App2` on unary symbol).
+    MissingDecreases { func: FuncSymId },
+    MutualRecursionUnsupported { func_a: FuncSymId, func_b: FuncSymId },
+    InvalidSpecDef { func: FuncSymId },
+    SubstitutionArity { params: usize, args: usize },
+    NonVariableLength { var: VarId, replacement: ExprId },
+    TooManyArguments { count: usize },
+    /// The supplied argument count differs from the declared arity.
     FuncArityMismatch { func: FuncSymId, expected: FuncArity, got: FuncArity },
     /// Name exceeds `u16::MAX` bytes.
     NameTooLong { len: usize },
@@ -403,6 +445,10 @@ impl StepBudget {
         self.limit
     }
 
+    pub(crate) fn step(&mut self) -> Result<(), VerifyError> {
+        self.charge(1).map_err(|(used, limit)| VerifyError::StepBudgetExhausted { used, limit })
+    }
+
     /// Charges `cost` steps; returns `Err((used, limit))` if the budget would be exceeded.
     #[inline]
     pub fn charge(&mut self, cost: u32) -> Result<(), (u32, u32)> {
@@ -424,10 +470,8 @@ pub enum ModelKey {
     Var(VarId),
     /// Value of `len(v)`.
     Len(VarId),
-    /// Value of unary uninterpreted function `func(arg_val)`.
-    App { func: FuncSymId, arg: i128 },
-    /// Value of binary uninterpreted function `func(lhs_val, rhs_val)`.
-    App2 { func: FuncSymId, lhs: i128, rhs: i128 },
+    /// Concrete argument values in the model's argument pool.
+    App { func: FuncSymId, args_start: u32, args_len: u16 },
 }
 
 /// Single key-value assignment inside a counterexample model.
@@ -441,19 +485,23 @@ pub struct ModelBinding {
 pub struct Model<'id> {
     _brand: PhantomData<Brand<'id>>,
     bindings: CompactVec<ModelBinding>,
+    app_args: CompactVec<i128>,
 }
 
 impl<'id> Model<'id> {
     /// Creates an empty model.
     #[inline]
     pub const fn empty() -> Model<'id> {
-        Model { _brand: PhantomData, bindings: CompactVec::new() }
+        Model { _brand: PhantomData, bindings: CompactVec::new(), app_args: CompactVec::new() }
     }
 
     /// Creates a model from pre-built bindings.
     #[inline]
-    pub(crate) fn from_bindings(bindings: CompactVec<ModelBinding>) -> Model<'id> {
-        Model { _brand: PhantomData, bindings }
+    pub(crate) fn from_bindings(
+        bindings: CompactVec<ModelBinding>,
+        app_args: CompactVec<i128>,
+    ) -> Model<'id> {
+        Model { _brand: PhantomData, bindings, app_args }
     }
 
     /// Returns all concrete bindings in deterministic sorted order.
@@ -474,31 +522,41 @@ impl<'id> Model<'id> {
 
     /// Looks up a unary uninterpreted function's concrete value `func(arg)`.
     pub fn app_value(&self, func: FuncSymId, arg: i128) -> Option<i128> {
-        self.lookup(ModelKey::App { func, arg })
+        self.app_n_value(func, &[arg])
     }
 
     /// Looks up a binary uninterpreted function's concrete value `func(lhs, rhs)`.
     pub fn app2_value(&self, func: FuncSymId, lhs: i128, rhs: i128) -> Option<i128> {
-        self.lookup(ModelKey::App2 { func, lhs, rhs })
+        self.app_n_value(func, &[lhs, rhs])
+    }
+
+    pub fn app_args(&self, start: u32, len: u16) -> &[i128] {
+        pool_slice(self.app_args.as_slice(), start, len)
+    }
+
+    pub fn app_n_value(&self, func: FuncSymId, args: &[i128]) -> Option<i128> {
+        for binding in self.bindings() {
+            if let ModelKey::App { func: symbol, args_start, args_len } = binding.key {
+                if symbol == func && usize::from(args_len) == args.len()
+                    && self.app_args(args_start, args_len) == args
+                {
+                    return Some(binding.value);
+                }
+            }
+        }
+        None
     }
 
     /// Looks up any [`ModelKey`] in the model.
     pub fn lookup(&self, key: ModelKey) -> Option<i128> {
-        let mut i = 0;
-        let slice = self.bindings.as_slice();
-        while i < slice.len() {
-            if slice[i].key == key {
-                return Some(slice[i].value);
-            }
-            i += 1;
-        }
-        None
+        self.bindings().iter().find(|binding| binding.key == key).map(|binding| binding.value)
     }
 
     /// Releases the model's backing allocation explicitly.
     #[inline]
     pub fn free(self, alloc: &BrandedAlloc<'id, Alloc<'_>>) {
         self.bindings.drop_with(*alloc.alloc());
+        self.app_args.drop_with(*alloc.alloc());
     }
 }
 
@@ -515,6 +573,62 @@ impl fmt::Debug for Model<'_> {
     }
 }
 
+pub(crate) fn pool_slice<T>(pool: &[T], start: u32, len: u16) -> &[T] {
+    let Ok(offset) = usize::try_from(start) else { return &[] };
+    match pool.get(offset..).and_then(|tail| tail.get(..usize::from(len))) {
+        Some(items) => items,
+        None => &[],
+    }
+}
+
+/// One cursor per ancestor keeps the traversal stack independent of function arity.
+/// Evaluation and hashing are allocation-free, even for DAGs with many shared nodes.
+#[derive(Clone, Copy)]
+enum Term {
+    Expr(Expr),
+    Pred(Pred),
+}
+
+const WALK_DEPTH: usize = 256;
+
+impl Term {
+    fn child(self, ir: &VerifyIr<'_>, index: usize) -> Result<Option<Self>, VerifyError> {
+        let expr = |id| ir.expr(id).map(|e| Some(Self::Expr(e)));
+        let pred = |id| ir.pred(id).map(|p| Some(Self::Pred(p)));
+        match self {
+            Self::Expr(Expr::Var(_) | Expr::Len(_) | Expr::Const(_))
+            | Self::Pred(Pred::True | Pred::False) => Ok(None),
+            Self::Expr(Expr::Neg(a)) => if index == 0 { expr(a) } else { Ok(None) },
+            Self::Expr(Expr::Bool(a)) | Self::Pred(Pred::Not(a)) => {
+                if index == 0 { pred(a) } else { Ok(None) }
+            }
+            Self::Expr(Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b))
+            | Self::Pred(Pred::Cmp { lhs: a, rhs: b, .. }) => match index {
+                0 => expr(a),
+                1 => expr(b),
+                _ => Ok(None),
+            },
+            Self::Pred(Pred::And(a, b) | Pred::Or(a, b) | Pred::Implies(a, b)) => match index {
+                0 => pred(a),
+                1 => pred(b),
+                _ => Ok(None),
+            },
+            Self::Expr(Expr::Ite { cond, then_expr, else_expr }) => match index {
+                0 => pred(cond),
+                1 => expr(then_expr),
+                2 => expr(else_expr),
+                _ => Ok(None),
+            },
+            Self::Expr(Expr::App { args_start, args_len, .. }) => {
+                match ir.app_args(args_start, args_len).get(index) {
+                    Some(&arg) => expr(arg),
+                    None => Ok(None),
+                }
+            }
+        }
+    }
+}
+
 /// Flat-arena IR holding variables, functions, expressions, predicates, and statements.
 ///
 /// Stores **zero allocators**: every mutating method takes `&BrandedAlloc<'id, Alloc<'_>>`,
@@ -525,6 +639,8 @@ pub struct VerifyIr<'id> {
     funcs: CompactVec<FuncSymInfo>,
     names: CompactVec<u8>,
     exprs: CompactVec<Expr>,
+    app_args: CompactVec<ExprId>,
+    contract_params: CompactVec<VarId>,
     preds: CompactVec<Pred>,
     stmts: CompactVec<Stmt>,
     stmt_items: CompactVec<StmtId>,
@@ -541,6 +657,8 @@ impl<'id> VerifyIr<'id> {
             funcs: CompactVec::new(),
             names: CompactVec::new(),
             exprs: CompactVec::new(),
+            app_args: CompactVec::new(),
+            contract_params: CompactVec::new(),
             preds: CompactVec::new(),
             stmts: CompactVec::new(),
             stmt_items: CompactVec::new(),
@@ -560,6 +678,8 @@ impl<'id> VerifyIr<'id> {
         self.funcs.drop_with(*alloc.alloc());
         self.names.drop_with(*alloc.alloc());
         self.exprs.drop_with(*alloc.alloc());
+        self.app_args.drop_with(*alloc.alloc());
+        self.contract_params.drop_with(*alloc.alloc());
         self.preds.drop_with(*alloc.alloc());
         self.stmts.drop_with(*alloc.alloc());
         self.stmt_items.drop_with(*alloc.alloc());
@@ -645,6 +765,29 @@ impl<'id> VerifyIr<'id> {
         sort: IntSort,
         alloc: &BrandedAlloc<'id, Alloc<'_>>,
     ) -> Result<VarId, VerifyError> {
+        self.declare_var(name, sort, false, alloc)
+    }
+
+    /// A synthetic variable with its own source identity.
+    pub fn fresh_var(
+        &mut self,
+        sort: IntSort,
+        alloc: &BrandedAlloc<'id, Alloc<'_>>,
+    ) -> Result<VarId, VerifyError> {
+        let mut digits = [0u8; 12];
+        let len = format_u32_decimal(self.var_count(), &mut digits);
+        let bytes = digits.get(..len).ok_or(VerifyError::AllocFailure)?;
+        let name = core::str::from_utf8(bytes).map_err(|_| VerifyError::AllocFailure)?;
+        self.declare_var(name, sort, true, alloc)
+    }
+
+    fn declare_var(
+        &mut self,
+        name: &str,
+        sort: IntSort,
+        synthetic: bool,
+        alloc: &BrandedAlloc<'id, Alloc<'_>>,
+    ) -> Result<VarId, VerifyError> {
         let count = self.var_count();
         if count >= self.limits.max_vars {
             return Err(VerifyError::TooManyVars { count, limit: self.limits.max_vars });
@@ -656,7 +799,7 @@ impl<'id> VerifyIr<'id> {
                 name_offset,
                 name_len,
                 sort,
-                synthetic: false,
+                synthetic,
                 source_var: id,
             }).map_err(|_| VerifyError::AllocFailure)?;
         }
@@ -707,7 +850,7 @@ impl<'id> VerifyIr<'id> {
         Ok(id)
     }
 
-    /// Declares an uninterpreted function symbol (`f(x)` or `g(x, y)`).
+    /// Declares an uninterpreted function symbol of the given arity.
     pub fn add_func(
         &mut self,
         name: &str,
@@ -733,11 +876,49 @@ impl<'id> VerifyIr<'id> {
         body: StmtId,
         alloc: &BrandedAlloc<'id, Alloc<'_>>,
     ) -> Result<FnContract, VerifyError> {
+        self.make_contract_full(name, FnMode::Exec, &[], requires, ensures, body, None, None, alloc)
+    }
+
+    pub fn make_contract_full(
+        &mut self,
+        name: &str,
+        mode: FnMode,
+        params: &[VarId],
+        requires: PredId,
+        ensures: PredId,
+        body: StmtId,
+        decreases: Option<ExprId>,
+        self_symbol: Option<FuncSymId>,
+        alloc: &BrandedAlloc<'id, Alloc<'_>>,
+    ) -> Result<FnContract, VerifyError> {
         self.pred(requires)?;
         self.pred(ensures)?;
         self.stmt(body)?;
+        if let Some(expr) = decreases {
+            self.expr(expr)?;
+        }
+        if let Some(func) = self_symbol {
+            self.check_arity(func, params.len())?;
+        }
+        for &var in params {
+            self.var_info(var)?;
+        }
+        let params_start = u32::try_from(self.contract_params.len())
+            .map_err(|_| VerifyError::AllocFailure)?;
+        let params_len = u16::try_from(params.len()).map_err(|_| VerifyError::AllocFailure)?;
+        with alloc = *alloc.alloc() { self.contract_params.try_reserve(params.len()) }
+            .map_err(|_| VerifyError::AllocFailure)?;
         let (name_offset, name_len) = self.intern_name(name, alloc)?;
-        Ok(FnContract { name_offset, name_len, requires, ensures, body })
+        with alloc = *alloc.alloc() { self.contract_params.try_extend_from_slice(params) }
+            .map_err(|_| VerifyError::AllocFailure)?;
+        Ok(FnContract {
+            name_offset, name_len, mode, params_start, params_len, requires, ensures, body,
+            decreases, self_symbol,
+        })
+    }
+
+    pub fn contract_params(&self, contract: &FnContract) -> &[VarId] {
+        pool_slice(self.contract_params.as_slice(), contract.params_start, contract.params_len)
     }
 
     /// Returns metadata for `var`.
@@ -905,16 +1086,7 @@ impl<'id> VerifyIr<'id> {
         arg: ExprId,
         alloc: &BrandedAlloc<'id, Alloc<'_>>,
     ) -> Result<ExprId, VerifyError> {
-        let info = self.func_info(func)?;
-        if info.arity != FuncArity::Unary {
-            return Err(VerifyError::FuncArityMismatch {
-                func,
-                expected: info.arity,
-                got: FuncArity::Unary,
-            });
-        }
-        self.expr(arg)?;
-        self.push_expr(Expr::App { func, arg }, alloc)
+        self.app_n(func, &[arg], alloc)
     }
 
     pub fn app2(
@@ -924,17 +1096,72 @@ impl<'id> VerifyIr<'id> {
         rhs: ExprId,
         alloc: &BrandedAlloc<'id, Alloc<'_>>,
     ) -> Result<ExprId, VerifyError> {
-        let info = self.func_info(func)?;
-        if info.arity != FuncArity::Binary {
-            return Err(VerifyError::FuncArityMismatch {
-                func,
-                expected: info.arity,
-                got: FuncArity::Binary,
-            });
+        self.app_n(func, &[lhs, rhs], alloc)
+    }
+
+    pub fn app_args(&self, start: u32, len: u16) -> &[ExprId] {
+        pool_slice(self.app_args.as_slice(), start, len)
+    }
+
+    pub(crate) fn check_arity(&self, func: FuncSymId, count: usize) -> Result<u16, VerifyError> {
+        let expected = self.func_info(func)?.arity;
+        let got = FuncArity(u8::try_from(count)
+            .map_err(|_| VerifyError::TooManyArguments { count })?);
+        if expected != got {
+            return Err(VerifyError::FuncArityMismatch { func, expected, got });
         }
-        self.expr(lhs)?;
-        self.expr(rhs)?;
-        self.push_expr(Expr::App2 { func, lhs, rhs }, alloc)
+        Ok(u16::from(got.0))
+    }
+
+    fn store_args(
+        &mut self,
+        func: FuncSymId,
+        args: &[ExprId],
+        alloc: &BrandedAlloc<'id, Alloc<'_>>,
+    ) -> Result<(u32, u16), VerifyError> {
+        let len = self.check_arity(func, args.len())?;
+        for &expr in args {
+            self.expr(expr)?;
+        }
+        let start = u32::try_from(self.app_args.len()).map_err(|_| VerifyError::AllocFailure)?;
+        with alloc = *alloc.alloc() { self.app_args.try_extend_from_slice(args) }
+            .map_err(|_| VerifyError::AllocFailure)?;
+        Ok((start, len))
+    }
+
+    pub fn app_n(
+        &mut self,
+        func: FuncSymId,
+        args: &[ExprId],
+        alloc: &BrandedAlloc<'id, Alloc<'_>>,
+    ) -> Result<ExprId, VerifyError> {
+        self.check_node_cap()?;
+        with alloc = *alloc.alloc() { self.exprs.try_reserve(1) }
+            .map_err(|_| VerifyError::AllocFailure)?;
+        let (args_start, args_len) = self.store_args(func, args, alloc)?;
+        self.push_expr(Expr::App { func, args_start, args_len }, alloc)
+    }
+
+    pub fn ite(
+        &mut self,
+        cond: PredId,
+        then_expr: ExprId,
+        else_expr: ExprId,
+        alloc: &BrandedAlloc<'id, Alloc<'_>>,
+    ) -> Result<ExprId, VerifyError> {
+        self.pred(cond)?;
+        self.expr(then_expr)?;
+        self.expr(else_expr)?;
+        self.push_expr(Expr::Ite { cond, then_expr, else_expr }, alloc)
+    }
+
+    pub fn bool_expr(
+        &mut self,
+        pred: PredId,
+        alloc: &BrandedAlloc<'id, Alloc<'_>>,
+    ) -> Result<ExprId, VerifyError> {
+        self.pred(pred)?;
+        self.push_expr(Expr::Bool(pred), alloc)
     }
 
     // ---- Predicate constructors ----
@@ -1222,83 +1449,203 @@ impl<'id> VerifyIr<'id> {
         self.push_stmt(Stmt::Assume { pred }, alloc)
     }
 
+    pub fn proof_call(
+        &mut self,
+        callee: FuncSymId,
+        args: &[ExprId],
+        requires: PredId,
+        ensures: PredId,
+        label: u32,
+        alloc: &BrandedAlloc<'id, Alloc<'_>>,
+    ) -> Result<StmtId, VerifyError> {
+        self.push_call(callee, args, requires, ensures, false, None, label, alloc)
+    }
+
+    pub fn recursive_call(
+        &mut self,
+        callee: FuncSymId,
+        args: &[ExprId],
+        requires: PredId,
+        ensures: PredId,
+        measure: Option<ExprId>,
+        label: u32,
+        alloc: &BrandedAlloc<'id, Alloc<'_>>,
+    ) -> Result<StmtId, VerifyError> {
+        self.push_call(callee, args, requires, ensures, true, measure, label, alloc)
+    }
+
+    fn push_call(
+        &mut self,
+        callee: FuncSymId,
+        args: &[ExprId],
+        requires: PredId,
+        ensures: PredId,
+        is_recursive: bool,
+        measure: Option<ExprId>,
+        label: u32,
+        alloc: &BrandedAlloc<'id, Alloc<'_>>,
+    ) -> Result<StmtId, VerifyError> {
+        self.pred(requires)?;
+        self.pred(ensures)?;
+        if let Some(expr) = measure {
+            self.expr(expr)?;
+        }
+        self.check_node_cap()?;
+        with alloc = *alloc.alloc() { self.stmts.try_reserve(1) }
+            .map_err(|_| VerifyError::AllocFailure)?;
+        let (args_start, args_len) = self.store_args(callee, args, alloc)?;
+        self.push_stmt(Stmt::Call {
+            callee, args_start, args_len, requires, ensures, is_recursive, measure, label,
+        }, alloc)
+    }
+
     // ---- Direct Concrete Model Evaluation (for counterexample self-check & oracles) ----
 
     /// Evaluates `expr` against a concrete [`Model`], returning `None` if a symbol is missing,
-    /// depth is exceeded, or `i128` arithmetic overflows.
+    /// traversal fuel or stack space is exhausted, or `i128` arithmetic overflows.
     pub fn eval_expr(&self, expr: ExprId, model: &Model<'_>) -> Option<i128> {
-        self.eval_expr_depth(expr, model, 0)
-    }
-
-    fn eval_expr_depth(&self, expr: ExprId, model: &Model<'_>, depth: u32) -> Option<i128> {
-        if depth > self.limits.max_depth {
-            return None;
-        }
-        match self.expr(expr).ok()? {
-            Expr::Const(c) => Some(c),
-            Expr::Var(v) => model.var_value(v),
-            Expr::Len(v) => model.len_value(v),
-            Expr::Add(a, b) => {
-                let va = self.eval_expr_depth(a, model, depth + 1)?;
-                let vb = self.eval_expr_depth(b, model, depth + 1)?;
-                va.checked_add(vb)
-            }
-            Expr::Sub(a, b) => {
-                let va = self.eval_expr_depth(a, model, depth + 1)?;
-                let vb = self.eval_expr_depth(b, model, depth + 1)?;
-                va.checked_sub(vb)
-            }
-            Expr::Neg(a) => self.eval_expr_depth(a, model, depth + 1)?.checked_neg(),
-            Expr::Mul(a, b) => {
-                let va = self.eval_expr_depth(a, model, depth + 1)?;
-                let vb = self.eval_expr_depth(b, model, depth + 1)?;
-                va.checked_mul(vb)
-            }
-            Expr::App { func, arg } => {
-                let va = self.eval_expr_depth(arg, model, depth + 1)?;
-                model.app_value(func, va)
-            }
-            Expr::App2 { func, lhs, rhs } => {
-                let vl = self.eval_expr_depth(lhs, model, depth + 1)?;
-                let vr = self.eval_expr_depth(rhs, model, depth + 1)?;
-                model.app2_value(func, vl, vr)
-            }
-        }
+        let Ok(node) = self.expr(expr) else { return None };
+        self.evaluate(Term::Expr(node), model, None, &mut StepBudget::new(self.limits.max_steps))
     }
 
     /// Evaluates `pred` against a concrete [`Model`].
     pub fn eval_pred(&self, pred: PredId, model: &Model<'_>) -> Option<bool> {
-        self.eval_pred_depth(pred, model, 0)
+        let Ok(node) = self.pred(pred) else { return None };
+        Some(self.evaluate(Term::Pred(node), model, None, &mut StepBudget::new(self.limits.max_steps))? != 0)
     }
 
-    fn eval_pred_depth(&self, pred: PredId, model: &Model<'_>, depth: u32) -> Option<bool> {
-        if depth > self.limits.max_depth {
-            return None;
-        }
-        match self.pred(pred).ok()? {
-            Pred::True => Some(true),
-            Pred::False => Some(false),
-            Pred::Cmp { op, lhs, rhs } => {
-                let vl = self.eval_expr_depth(lhs, model, depth + 1)?;
-                let vr = self.eval_expr_depth(rhs, model, depth + 1)?;
-                Some(op.eval(vl, vr))
+    /// Replay the original goal, evaluating only calls reached on the concrete
+    /// path. Every observed UF value must agree with its definition, including
+    /// calls reached inside a residual body. Exhaustion never confirms a model.
+    pub(crate) fn refutes_with_specs(
+        &self,
+        pred: PredId,
+        model: &Model<'_>,
+        env: &crate::spec::SpecEnv<'id>,
+        steps: &mut StepBudget,
+    ) -> Result<bool, VerifyError> {
+        Ok(self.evaluate(Term::Pred(self.pred(pred)?), model, Some(env), steps) == Some(0))
+    }
+
+    fn evaluate(
+        &self,
+        root: Term,
+        model: &Model<'_>,
+        env: Option<&crate::spec::SpecEnv<'id>>,
+        steps: &mut StepBudget,
+    ) -> Option<i128> {
+        let mut parents = FixedVec::<(Term, usize), WALK_DEPTH>::new();
+        let mut values = FixedVec::<i128, 1024>::new();
+        // The actuals remain below the body's temporaries on the value stack.
+        let mut calls = FixedVec::<(FuncSymId, usize), WALK_DEPTH>::new();
+        let (mut term, mut next) = (root, 0usize);
+        loop {
+            if next == 0 {
+                if steps.charge(1).is_err() { return None; }
+                let Ok(depth) = u32::try_from(parents.len()) else { return None };
+                if depth > self.limits.max_depth {
+                    return None;
+                }
             }
-            Pred::Not(p) => Some(!self.eval_pred_depth(p, model, depth + 1)?),
-            Pred::And(a, b) => {
-                let va = self.eval_pred_depth(a, model, depth + 1)?;
-                let vb = self.eval_pred_depth(b, model, depth + 1)?;
-                Some(va && vb)
+            // The controlling value has just been computed. Skip unselected
+            // children, including any missing symbols or overflows there.
+            let mut resume = next + 1;
+            if next == 1 {
+                if let Term::Expr(Expr::Ite { .. }) = term {
+                    next = if values.pop()? != 0 { 1 } else { 2 };
+                    resume = 3;
+                } else if let Term::Pred(Pred::And(..) | Pred::Or(..) | Pred::Implies(..)) = term {
+                    let left = values.pop()? != 0;
+                    let short_circuit = if matches!(term, Term::Pred(Pred::Or(..))) {
+                        left.then_some(1)
+                    } else if matches!(term, Term::Pred(Pred::Implies(..))) {
+                        (!left).then_some(1)
+                    } else {
+                        (!left).then_some(0)
+                    };
+                    if let Some(result) = short_circuit {
+                        if values.try_push(result).is_err() {
+                            return None;
+                        }
+                        next = 2;
+                    }
+                }
             }
-            Pred::Or(a, b) => {
-                let va = self.eval_pred_depth(a, model, depth + 1)?;
-                let vb = self.eval_pred_depth(b, model, depth + 1)?;
-                Some(va || vb)
+            let Ok(child) = term.child(self, next) else { return None };
+            if let Some(child) = child {
+                if parents.try_push((term, resume)).is_err() { return None; }
+                (term, next) = (child, 0);
+                continue;
             }
-            Pred::Implies(a, b) => {
-                let va = self.eval_pred_depth(a, model, depth + 1)?;
-                let vb = self.eval_pred_depth(b, model, depth + 1)?;
-                Some(!va || vb)
-            }
+            let result = match term {
+                Term::Expr(Expr::Const(c)) => c,
+                Term::Expr(Expr::Var(var)) => {
+                    if let Some(&(func, start)) = calls.as_slice().last() {
+                        let env = env?;
+                        let params = env.spec_params(env.spec_def(func)?);
+                        let index = params.iter().position(|&p| p == var)?;
+                        *values.as_slice().get(start.checked_add(index)?)?
+                    } else {
+                        model.var_value(var)?
+                    }
+                }
+                // Integer actuals alone do not carry the identity of a slice.
+                Term::Expr(Expr::Len(_)) if !calls.as_slice().is_empty() => return None,
+                Term::Expr(Expr::Len(var)) => model.len_value(var)?,
+                Term::Expr(Expr::Neg(_)) => values.pop()?.checked_neg()?,
+                Term::Expr(Expr::Add(..)) => values.pop()?.checked_add(values.pop()?)?,
+                Term::Expr(Expr::Mul(..)) => values.pop()?.checked_mul(values.pop()?)?,
+                Term::Expr(Expr::Sub(..)) => {
+                    let rhs = values.pop()?;
+                    values.pop()?.checked_sub(rhs)?
+                }
+                Term::Expr(Expr::App { func, args_len, .. }) => {
+                    let arity = usize::from(args_len);
+                    let (start, value) = if let Some(def) = env.and_then(|e| e.spec_def(func)) {
+                        if next == arity {
+                            let base = values.len().checked_sub(arity)?;
+                            let params = env?.spec_params(def);
+                            if params.len() != arity { return None; }
+                            for (&param, &arg) in params.iter().zip(values.as_slice().get(base..)?) {
+                                let Ok(info) = self.var_info(param) else { return None };
+                                if !info.sort.contains(arg) { return None; }
+                            }
+                            if calls.try_push((func, base)).is_err()
+                                || parents.try_push((term, arity + 1)).is_err()
+                            {
+                                return None;
+                            }
+                            let Ok(body) = self.expr(def.body) else { return None };
+                            (term, next) = (Term::Expr(body), 0);
+                            continue;
+                        }
+                        let (_, base) = calls.pop()?;
+                        let actual = values.pop()?;
+                        let args = values.as_slice().get(base..)?;
+                        if model.app_n_value(func, args).is_some_and(|v| v != actual) {
+                            return None;
+                        }
+                        (base, actual)
+                    } else {
+                        let base = values.len().checked_sub(arity)?;
+                        (base, model.app_n_value(func, values.as_slice().get(base..)?)?)
+                    };
+                    values.truncate(start);
+                    value
+                }
+                Term::Pred(Pred::True) => 1,
+                Term::Pred(Pred::False) => 0,
+                Term::Pred(Pred::Cmp { op, .. }) => {
+                    let rhs = values.pop()?;
+                    i128::from(op.eval(values.pop()?, rhs))
+                }
+                Term::Pred(Pred::Not(_)) => i128::from(values.pop()? == 0),
+                Term::Expr(Expr::Ite { .. } | Expr::Bool(_))
+                | Term::Pred(Pred::And(..) | Pred::Or(..) | Pred::Implies(..)) => values.pop()?,
+            };
+            let Some(parent) = parents.pop() else { return Some(result) };
+            if values.try_push(result).is_err() { return None; }
+            (term, next) = parent;
         }
     }
 
@@ -1309,17 +1656,64 @@ impl<'id> VerifyIr<'id> {
         hasher: &mut blaze_blake3::Hasher,
         depth: u32,
     ) -> Result<(), VerifyError> {
-        if depth > self.limits.max_depth {
-            return Err(VerifyError::DepthExceeded { depth, limit: self.limits.max_depth });
+        self.hash_term_into(Term::Pred(self.pred(pred)?), hasher, depth)
+    }
+
+    pub(crate) fn hash_expr_into(
+        &self,
+        expr: ExprId,
+        hasher: &mut blaze_blake3::Hasher,
+        depth: u32,
+    ) -> Result<(), VerifyError> {
+        self.hash_term_into(Term::Expr(self.expr(expr)?), hasher, depth)
+    }
+
+    fn hash_term_into(
+        &self,
+        mut term: Term,
+        hasher: &mut blaze_blake3::Hasher,
+        depth: u32,
+    ) -> Result<(), VerifyError> {
+        let mut parents = FixedVec::<(Term, usize), WALK_DEPTH>::new();
+        let mut next = 0usize;
+        let mut budget = StepBudget::new(self.limits.max_steps);
+        let cap = u32::try_from(WALK_DEPTH).map_err(|_| VerifyError::AllocFailure)?;
+        let limit = self.limits.max_depth.min(depth.saturating_add(cap));
+        let mut level = depth;
+        loop {
+            if next == 0 {
+                if level > limit {
+                    return Err(VerifyError::DepthExceeded { depth: level, limit });
+                }
+                budget.step()?;
+                match term {
+                    Term::Pred(pred) => Self::hash_pred_tag(pred, hasher),
+                    Term::Expr(expr) => self.hash_expr_tag(expr, hasher)?,
+                }
+            }
+            if let Some(child) = term.child(self, next)? {
+                level = level.checked_add(1).ok_or(VerifyError::DepthExceeded { depth: level, limit })?;
+                parents.try_push((term, next + 1))
+                    .map_err(|_| VerifyError::DepthExceeded { depth: level, limit })?;
+                (term, next) = (child, 0);
+            } else if let Some(parent) = parents.pop() {
+                level -= 1;
+                (term, next) = parent;
+            } else {
+                return Ok(());
+            }
         }
-        match self.pred(pred)? {
+    }
+
+    fn hash_pred_tag(pred: Pred, hasher: &mut blaze_blake3::Hasher) {
+        match pred {
             Pred::True => {
                 hasher.update(&[0u8]);
             }
             Pred::False => {
                 hasher.update(&[1u8]);
             }
-            Pred::Cmp { op, lhs, rhs } => {
+            Pred::Cmp { op, .. } => {
                 let tag = match op {
                     CmpOp::Lt => 2u8,
                     CmpOp::Le => 3u8,
@@ -1329,42 +1723,28 @@ impl<'id> VerifyIr<'id> {
                     CmpOp::Ge => 7u8,
                 };
                 hasher.update(&[tag]);
-                self.hash_expr_into(lhs, hasher, depth + 1)?;
-                self.hash_expr_into(rhs, hasher, depth + 1)?;
             }
-            Pred::Not(inner) => {
+            Pred::Not(_) => {
                 hasher.update(&[8u8]);
-                self.hash_pred_into(inner, hasher, depth + 1)?;
             }
-            Pred::And(a, b) => {
+            Pred::And(..) => {
                 hasher.update(&[9u8]);
-                self.hash_pred_into(a, hasher, depth + 1)?;
-                self.hash_pred_into(b, hasher, depth + 1)?;
             }
-            Pred::Or(a, b) => {
+            Pred::Or(..) => {
                 hasher.update(&[10u8]);
-                self.hash_pred_into(a, hasher, depth + 1)?;
-                self.hash_pred_into(b, hasher, depth + 1)?;
             }
-            Pred::Implies(a, b) => {
+            Pred::Implies(..) => {
                 hasher.update(&[11u8]);
-                self.hash_pred_into(a, hasher, depth + 1)?;
-                self.hash_pred_into(b, hasher, depth + 1)?;
             }
         }
-        Ok(())
     }
 
-    fn hash_expr_into(
+    fn hash_expr_tag(
         &self,
-        expr: ExprId,
+        expr: Expr,
         hasher: &mut blaze_blake3::Hasher,
-        depth: u32,
     ) -> Result<(), VerifyError> {
-        if depth > self.limits.max_depth {
-            return Err(VerifyError::DepthExceeded { depth, limit: self.limits.max_depth });
-        }
-        match self.expr(expr)? {
+        match expr {
             Expr::Const(c) => {
                 hasher.update(&[20u8]);
                 hasher.update(&c.to_le_bytes());
@@ -1378,36 +1758,33 @@ impl<'id> VerifyIr<'id> {
             Expr::Len(v) => {
                 hasher.update(&[22u8]);
                 hasher.update(&v.0.to_le_bytes());
+                hash_sort(self.var_info(v)?.sort, hasher);
             }
-            Expr::Add(a, b) => {
+            Expr::Add(..) => {
                 hasher.update(&[23u8]);
-                self.hash_expr_into(a, hasher, depth + 1)?;
-                self.hash_expr_into(b, hasher, depth + 1)?;
             }
-            Expr::Sub(a, b) => {
+            Expr::Sub(..) => {
                 hasher.update(&[24u8]);
-                self.hash_expr_into(a, hasher, depth + 1)?;
-                self.hash_expr_into(b, hasher, depth + 1)?;
             }
-            Expr::Neg(a) => {
+            Expr::Neg(_) => {
                 hasher.update(&[25u8]);
-                self.hash_expr_into(a, hasher, depth + 1)?;
             }
-            Expr::Mul(a, b) => {
+            Expr::Mul(..) => {
                 hasher.update(&[26u8]);
-                self.hash_expr_into(a, hasher, depth + 1)?;
-                self.hash_expr_into(b, hasher, depth + 1)?;
             }
-            Expr::App { func, arg } => {
-                hasher.update(&[27u8]);
+            Expr::App { func, args_len, .. } => {
+                hasher.update(&[29u8]);
+                let info = self.func_info(func)?;
+                hasher.update(&info.name_len.to_le_bytes());
+                hasher.update(self.func_name(func).as_bytes());
                 hasher.update(&func.0.to_le_bytes());
-                self.hash_expr_into(arg, hasher, depth + 1)?;
+                hasher.update(&args_len.to_le_bytes());
             }
-            Expr::App2 { func, lhs, rhs } => {
-                hasher.update(&[28u8]);
-                hasher.update(&func.0.to_le_bytes());
-                self.hash_expr_into(lhs, hasher, depth + 1)?;
-                self.hash_expr_into(rhs, hasher, depth + 1)?;
+            Expr::Ite { .. } => {
+                hasher.update(&[30u8]);
+            }
+            Expr::Bool(_) => {
+                hasher.update(&[31u8]);
             }
         }
         Ok(())
@@ -1421,8 +1798,11 @@ impl<'id> DropWith<&BrandedAlloc<'id, Alloc<'_>>> for VerifyIr<'id> {
     }
 }
 
-fn hash_sort(sort: IntSort, hasher: &mut blaze_blake3::Hasher) {
+pub(crate) fn hash_sort(sort: IntSort, hasher: &mut blaze_blake3::Hasher) {
     match sort {
+        IntSort::Bool => {
+            hasher.update(&[5u8]);
+        }
         IntSort::Int => {
             hasher.update(&[0u8]);
         }

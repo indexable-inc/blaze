@@ -888,7 +888,7 @@ pub struct AssumeLowerReport {
 #[inline]
 const fn sort_fits_u64(sort: IntSort) -> bool {
     match sort {
-        IntSort::U64 => true,
+        IntSort::U64 | IntSort::Bool => true,
         IntSort::Range { min, max } => min >= 0 && max <= u64::MAX as i128,
         IntSort::Nat | IntSort::Int | IntSort::I64 => false,
     }
@@ -897,7 +897,7 @@ const fn sort_fits_u64(sort: IntSort) -> bool {
 #[inline]
 const fn sort_fits_i64(sort: IntSort) -> bool {
     match sort {
-        IntSort::I64 => true,
+        IntSort::I64 | IntSort::Bool => true,
         IntSort::Range { min, max } => min >= i64::MIN as i128 && max <= i64::MAX as i128,
         IntSort::U64 | IntSort::Nat | IntSort::Int => false,
     }
@@ -906,7 +906,7 @@ const fn sort_fits_i64(sort: IntSort) -> bool {
 #[inline]
 const fn sort_is_non_negative(sort: IntSort) -> bool {
     match sort {
-        IntSort::Nat | IntSort::U64 => true,
+        IntSort::Nat | IntSort::U64 | IntSort::Bool => true,
         IntSort::Range { min, .. } => min >= 0,
         IntSort::Int | IntSort::I64 => false,
     }
@@ -971,18 +971,25 @@ fn lower_atomic_cmp(
     lhs: ExprId,
     rhs: ExprId,
 ) -> Result<Option<AssumeAtom>, TvCertError> {
-    let le = ir.expr(lhs)?;
-    let re = ir.expr(rhs)?;
-    match (le, re) {
-        (Expr::Var(a), Expr::Var(b)) => {
-            let Some(unsigned) = common_cmp_unsigned(ir.var_info(a)?.sort, ir.var_info(b)?.sort)
-            else {
+    let left = ir.expr(lhs)?;
+    let right = ir.expr(rhs)?;
+    let (a, op, term) = if let Expr::Var(a) = left {
+        (a, op, right)
+    } else if let Expr::Var(a) = right {
+        (a, swap_cmp(op), left)
+    } else {
+        return Ok(None);
+    };
+    let sort = ir.var_info(a)?.sort;
+    match term {
+        Expr::Var(b) => {
+            let Some(unsigned) = common_cmp_unsigned(sort, ir.var_info(b)?.sort) else {
                 return Ok(None);
             };
             Ok(Some(AssumeAtom::VarCmpVar { cond: cmp_to_tv_cond(op, unsigned), lhs: a, rhs: b }))
         }
-        (Expr::Var(a), Expr::Const(c)) => {
-            let Some(unsigned) = var_const_cmp_unsigned(ir.var_info(a)?.sort, c) else {
+        Expr::Const(c) => {
+            let Some(unsigned) = var_const_cmp_unsigned(sort, c) else {
                 return Ok(None);
             };
             Ok(Some(AssumeAtom::VarCmpConst {
@@ -991,46 +998,19 @@ fn lower_atomic_cmp(
                 rhs: c,
             }))
         }
-        (Expr::Const(c), Expr::Var(b)) => {
-            let swapped = swap_cmp(op);
-            let Some(unsigned) = var_const_cmp_unsigned(ir.var_info(b)?.sort, c) else {
+        Expr::Len(arr) => {
+            if !sort_is_non_negative(sort) {
                 return Ok(None);
-            };
-            Ok(Some(AssumeAtom::VarCmpConst {
-                cond: cmp_to_tv_cond(swapped, unsigned),
-                lhs: b,
-                rhs: c,
-            }))
-        }
-        (Expr::Var(idx), Expr::Len(arr)) => {
-            let non_neg = sort_is_non_negative(ir.var_info(idx)?.sort);
+            }
             match op {
-                CmpOp::Lt if non_neg => Ok(Some(AssumeAtom::IdxBelowLen { idx, arr })),
-                CmpOp::Le if non_neg => Ok(Some(AssumeAtom::IdxLeLen { idx, arr })),
-                _ => Ok(None),
+                CmpOp::Lt => Ok(Some(AssumeAtom::IdxBelowLen { idx: a, arr })),
+                CmpOp::Le => Ok(Some(AssumeAtom::IdxLeLen { idx: a, arr })),
+                CmpOp::Eq | CmpOp::Ne | CmpOp::Gt | CmpOp::Ge => Ok(None),
             }
         }
-        (Expr::Len(arr), Expr::Var(idx)) => {
-            let non_neg = sort_is_non_negative(ir.var_info(idx)?.sort);
-            match swap_cmp(op) {
-                CmpOp::Lt if non_neg => Ok(Some(AssumeAtom::IdxBelowLen { idx, arr })),
-                CmpOp::Le if non_neg => Ok(Some(AssumeAtom::IdxLeLen { idx, arr })),
-                _ => Ok(None),
-            }
-        }
-        (Expr::Var(a), Expr::Add(x, y)) => {
-            lower_var_cmp_affine(ir, op, a, x, y, false)
-        }
-        (Expr::Var(a), Expr::Sub(x, y)) => {
-            lower_var_cmp_affine(ir, op, a, x, y, true)
-        }
-        (Expr::Add(x, y), Expr::Var(b)) => {
-            lower_var_cmp_affine(ir, swap_cmp(op), b, x, y, false)
-        }
-        (Expr::Sub(x, y), Expr::Var(b)) => {
-            lower_var_cmp_affine(ir, swap_cmp(op), b, x, y, true)
-        }
-        _ => Ok(None),
+        Expr::Add(x, y) => lower_var_cmp_affine(ir, op, a, x, y, false),
+        Expr::Sub(x, y) => lower_var_cmp_affine(ir, op, a, x, y, true),
+        Expr::Neg(_) | Expr::Mul(..) | Expr::Ite { .. } | Expr::Bool(_) | Expr::App { .. } => Ok(None),
     }
 }
 
@@ -1044,20 +1024,20 @@ fn lower_var_cmp_affine(
 ) -> Result<Option<AssumeAtom>, TvCertError> {
     let xe = ir.expr(x)?;
     let ye = ir.expr(y)?;
-    let (rhs, offset) = match (xe, ye) {
-        (Expr::Var(b), Expr::Const(k)) => {
-            let off = if is_sub {
-                match k.checked_neg() {
-                    Some(v) => v,
-                    None => return Ok(None),
-                }
-            } else {
-                k
-            };
-            (b, off)
+    let (rhs, offset) = if let (Expr::Var(b), Expr::Const(k)) = (xe, ye) {
+        if is_sub {
+            let Some(offset) = k.checked_neg() else { return Ok(None) };
+            (b, offset)
+        } else {
+            (b, k)
         }
-        (Expr::Const(k), Expr::Var(b)) if !is_sub => (b, k),
-        _ => return Ok(None),
+    } else if let (Expr::Const(k), Expr::Var(b)) = (xe, ye) {
+        if is_sub {
+            return Ok(None);
+        }
+        (b, k)
+    } else {
+        return Ok(None);
     };
     let Some(unsigned) = common_cmp_unsigned(ir.var_info(lhs)?.sort, ir.var_info(rhs)?.sort)
     else {

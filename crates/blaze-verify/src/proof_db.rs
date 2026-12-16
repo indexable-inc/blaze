@@ -2,9 +2,8 @@
 //! 21, 25, 26, 73, 74).
 //!
 //! - [`ProofKey`]: deterministic BLAKE3 digest over `(item_body_digest, inline_spec_digest,
-//!   ordered_callee_spec_digests)` — **strictly independent of callee implementation bodies**
-//!   (Rule 21). Editing a callee's body while keeping its `ensures` spec unchanged leaves 100% of
-//!   caller [`ProofKey`]s identical and cached.
+//!   ordered_callee_contract_digests, ordered_unfolded_spec_digests)`. Proof calls depend on
+//!   the contract alone. Unfolding a definition additionally depends on its body.
 //! - [`ProofWitness`]: out-of-band checkable proof artifact (`BoundsWitness`,
 //!   `InductiveInvariantWitness`, `RefinementWitness`, `UnsafeDischargeWitness`,
 //!   `SmtUnsatCoreWitness`).
@@ -21,11 +20,13 @@ use core::marker::PhantomData;
 use blaze_own::cap::CompactVec;
 use blaze_own::{Alloc, Brand, BrandedAlloc, DropWith, LinearGuard};
 
-use crate::ir::{PredId, Stmt, StmtId, VerifyError, VerifyIr};
+use crate::ir::{ExprId, PredId, StepBudget, Stmt, StmtId, VarId, VerifyError, VerifyIr, hash_sort};
 use crate::smtlib2::SmtLogic;
 use crate::solver::{ProofDigest, VerifiedProof};
 
-const DOMAIN_PROOF_KEY: &str = "blaze-verify v1 proof-key";
+const DOMAIN_PROOF_KEY: &str = "blaze-verify v2 proof-key";
+const DOMAIN_PROOF_CONTRACT: &str = "blaze-verify v2 proof-contract";
+const DOMAIN_SPEC_DEF: &str = "blaze-verify v1 spec-definition";
 const DOMAIN_BODY_DIGEST: &str = "blaze-verify v1 item-body";
 const DOMAIN_SPEC_DIGEST: &str = "blaze-verify v1 item-spec";
 const DOMAIN_OBLIGATION_DIGEST: &str = "blaze-verify v1 obligation";
@@ -45,7 +46,8 @@ const TAG_U64: u8 = 0x03;
 const TAG_I128: u8 = 0x04;
 const TAG_BYTES: u8 = 0x05;
 const TAG_DIGEST: u8 = 0x06;
-const TAG_LIST: u8 = 0x07;
+const TAG_CALLEE_CONTRACTS: u8 = 0x07;
+const TAG_UNFOLDED_SPECS: u8 = 0x08;
 
 /// Witness kind wire tags for [`ProofCert`] and [`ProofDb`] serialization.
 pub mod witness_tags {
@@ -54,6 +56,7 @@ pub mod witness_tags {
     pub const REFINEMENT: u8 = 3;
     pub const UNSAFE_DISCHARGE: u8 = 4;
     pub const SMT_UNSAT_CORE: u8 = 5;
+    pub const CONTRACT: u8 = 6;
 }
 
 /// Bitmask constants recording which proof kernel rules were verified for a [`ProofCert`].
@@ -73,6 +76,7 @@ pub mod rule_bits {
     pub const UNSAFE_BIT_PATTERN: u32 = 1 << 12;
     pub const UNSAFE_CUSTOM_INV: u32 = 1 << 13;
     pub const SMT_UNSAT_CORE: u32 = 1 << 14;
+    pub const CONTRACT: u32 = 1 << 15;
 }
 
 /// Dense typed identifier for a verified code item across `proof_db`, `unsafe_prove`, and `codedb`
@@ -82,7 +86,7 @@ pub mod rule_bits {
 pub struct ItemId(pub u32);
 
 /// Content-addressed BLAKE3 digest of an item's implementation body.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct BodyDigest(pub [u8; 32]);
 
 impl BodyDigest {
@@ -94,7 +98,7 @@ impl BodyDigest {
     }
 
     /// Computes a deterministic [`BodyDigest`] from a structured [`VerifyIr`] statement body
-    /// iteratively (zero recursion, bounded by `VerifyLimits::max_nodes`).
+    /// iteratively (zero recursion, bounded by `VerifyLimits::max_steps`).
     pub fn from_ir_stmt<'id>(
         ir: &VerifyIr<'id>,
         root: StmtId,
@@ -108,15 +112,9 @@ impl BodyDigest {
         with alloc = *alloc.alloc() { work.try_push(root) }
             .map_err(|_| VerifyError::AllocFailure)?;
 
-        let mut steps: u32 = 0;
+        let mut steps = StepBudget::new(limits.max_steps);
         while let Some(stmt_id) = work.pop() {
-            steps = steps.saturating_add(1);
-            if steps > limits.max_steps {
-                return Err(VerifyError::StepBudgetExhausted {
-                    used: steps,
-                    limit: limits.max_steps,
-                });
-            }
+            steps.step()?;
             match ir.stmt(stmt_id)? {
                 Stmt::Nop => {
                     w.write_u8(1);
@@ -124,20 +122,15 @@ impl BodyDigest {
                 Stmt::Seq { start, len } => {
                     w.write_u8(2);
                     w.write_u32(len);
-                    let children = ir.seq_items(start, len);
-                    let mut idx = children.len();
-                    while idx > 0 {
-                        idx -= 1;
-                        if let Some(&child) = children.get(idx) {
-                            with alloc = *alloc.alloc() { work.try_push(child) }
-                                .map_err(|_| VerifyError::AllocFailure)?;
-                        }
+                    for &child in ir.seq_items(start, len).iter().rev() {
+                        with alloc = *alloc.alloc() { work.try_push(child) }
+                            .map_err(|_| VerifyError::AllocFailure)?;
                     }
                 }
                 Stmt::Assign { var, expr } => {
                     w.write_u8(3);
-                    w.write_u32(var.0);
-                    w.write_u32(expr.0);
+                    w.write_var(ir, var)?;
+                    w.write_expr(ir, expr)?;
                 }
                 Stmt::If { cond, then_branch, else_branch } => {
                     w.write_u8(4);
@@ -156,19 +149,19 @@ impl BodyDigest {
                 }
                 Stmt::IndexCheck { idx, len, label } => {
                     w.write_u8(6);
-                    w.write_u32(idx.0);
-                    w.write_u32(len.0);
+                    w.write_expr(ir, idx)?;
+                    w.write_expr(ir, len)?;
                     w.write_u32(label);
                 }
                 Stmt::DisjointCheck { i, j, label } => {
                     w.write_u8(7);
-                    w.write_u32(i.0);
-                    w.write_u32(j.0);
+                    w.write_expr(ir, i)?;
+                    w.write_expr(ir, j)?;
                     w.write_u32(label);
                 }
                 Stmt::NonOverflowCheck { expr, min, max, label } => {
                     w.write_u8(8);
-                    w.write_u32(expr.0);
+                    w.write_expr(ir, expr)?;
                     w.write_i128(min);
                     w.write_i128(max);
                     w.write_u32(label);
@@ -182,6 +175,27 @@ impl BodyDigest {
                     w.write_u8(10);
                     w.write_pred(ir, pred)?;
                 }
+                Stmt::Call {
+                    callee, args_start, args_len, requires, ensures, is_recursive, measure, label,
+                } => {
+                    w.write_u8(11);
+                    let args = ir.app_args(args_start, args_len);
+                    if args.len() != usize::from(args_len)
+                        || args.len() != usize::from(ir.func_info(callee)?.arity.0)
+                    {
+                        return Err(VerifyError::InvalidSpecDef { func: callee });
+                    }
+                    w.write_bytes(ir.func_name(callee).as_bytes());
+                    w.write_u32(u32::from(args_len));
+                    for &arg in args {
+                        w.write_expr(ir, arg)?;
+                    }
+                    w.write_pred(ir, requires)?;
+                    w.write_pred(ir, ensures)?;
+                    w.write_u8(u8::from(is_recursive));
+                    w.write_measure(ir, measure)?;
+                    w.write_u32(label);
+                }
             }
         }
         Ok(BodyDigest(w.finish()))
@@ -193,8 +207,8 @@ impl BodyDigest {
     }
 }
 
-/// Content-addressed BLAKE3 digest of an item's contract specification (`requires` / `ensures`).
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// Content-addressed BLAKE3 digest of an item's contract or an unfolded definition.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct SpecDigest(pub [u8; 32]);
 
 impl SpecDigest {
@@ -211,10 +225,50 @@ impl SpecDigest {
         requires: PredId,
         ensures: PredId,
     ) -> Result<SpecDigest, VerifyError> {
-        let mut w = TaggedHasher::new(DOMAIN_SPEC_DIGEST);
+        Self::from_proof_contract(ir, &[], requires, ensures, None)
+    }
+
+    /// Bind each argument position to its formal and domain, including unused formals.
+    /// The implementation body remains private to the callee.
+    pub fn from_proof_contract(
+        ir: &VerifyIr<'_>,
+        params: &[VarId],
+        requires: PredId,
+        ensures: PredId,
+        decreases: Option<ExprId>,
+    ) -> Result<Self, VerifyError> {
+        let mut w = TaggedHasher::new(DOMAIN_PROOF_CONTRACT);
+        w.write_u32(u32::try_from(params.len())
+            .map_err(|_| VerifyError::TooManyArguments { count: params.len() })?);
+        for &param in params {
+            w.write_var(ir, param)?;
+        }
         w.write_pred(ir, requires)?;
         w.write_pred(ir, ensures)?;
-        Ok(SpecDigest(w.finish()))
+        w.write_measure(ir, decreases)?;
+        Ok(Self(w.finish()))
+    }
+
+    /// Hash a definition with its own parameter slice, excluding the slice's storage offset.
+    pub fn from_spec_def(
+        ir: &VerifyIr<'_>,
+        def: crate::spec::SpecDef,
+        params: &[VarId],
+    ) -> Result<Self, VerifyError> {
+        let symbol = ir.func_info(def.symbol)?;
+        if params.len() != usize::from(def.params_len) || params.len() != usize::from(symbol.arity.0) {
+            return Err(VerifyError::InvalidSpecDef { func: def.symbol });
+        }
+        let mut w = TaggedHasher::new(DOMAIN_SPEC_DEF);
+        w.write_bytes(ir.func_name(def.symbol).as_bytes());
+        w.write_u8(symbol.arity.0);
+        for &param in params {
+            w.write_var(ir, param)?;
+        }
+        hash_sort(def.result_sort, &mut w.inner);
+        w.write_expr(ir, def.body)?;
+        w.write_measure(ir, def.decreases)?;
+        Ok(Self(w.finish()))
     }
 
     #[inline]
@@ -258,7 +312,7 @@ impl QueryDigest {
 }
 
 /// Content-addressed BLAKE3 digest sealing a verified [`ProofCert`].
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct CertDigest(pub [u8; 32]);
 
 impl CertDigest {
@@ -270,29 +324,28 @@ impl CertDigest {
 
 /// Content-addressed key for an out-of-band proof record (Rules 21, 25, 65).
 ///
-/// Computed strictly over `(item_body_digest, inline_spec_digest, ordered_callee_spec_digests)`.
-/// Callee implementation bodies are **excluded by construction**, so modifying a callee's body
-/// without altering its `ensures` spec preserves 100% of caller [`ProofKey`]s.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// Proof implementations are private to each callee. Unfolded definitions are part of the proof.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct ProofKey(pub [u8; 32]);
 
 impl ProofKey {
-    /// Derives a deterministic [`ProofKey`] from the item's own body digest, its inline spec
-    /// digest, and the ordered slice of callee [`SpecDigest`]s.
+    /// Each ordered dependency list starts with a distinct tag. Fixed-width digest records
+    /// have their own tag, so moving a digest across the boundary always changes the key.
     pub fn derive(
         item_body_digest: BodyDigest,
         inline_spec_digest: SpecDigest,
-        ordered_callee_spec_digests: &[SpecDigest],
+        ordered_callee_contract_digests: &[SpecDigest],
+        ordered_unfolded_spec_digests: &[SpecDigest],
     ) -> ProofKey {
         let mut w = TaggedHasher::new(DOMAIN_PROOF_KEY);
         w.write_digest(&item_body_digest.0);
         w.write_digest(&inline_spec_digest.0);
-        let count = match u64::try_from(ordered_callee_spec_digests.len()) {
-            Ok(n) => n,
-            Err(_) => 0,
-        };
-        w.write_list_len(count);
-        for spec in ordered_callee_spec_digests {
+        w.feed_slice(&[TAG_CALLEE_CONTRACTS]);
+        for spec in ordered_callee_contract_digests {
+            w.write_digest(&spec.0);
+        }
+        w.feed_slice(&[TAG_UNFOLDED_SPECS]);
+        for spec in ordered_unfolded_spec_digests {
             w.write_digest(&spec.0);
         }
         ProofKey(w.finish())
@@ -450,7 +503,7 @@ impl ProofWitness {
 }
 
 /// Names which digest failed equality inside [`KernelReject::DigestMismatch`].
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DigestComponent {
     BoundsSolver,
     InductiveBase,
@@ -463,10 +516,11 @@ pub enum DigestComponent {
     UnsafeBacking,
     SmtQuery,
     SmtCommitment,
+    Contract,
 }
 
 /// Loud, typed refusal returned by [`ProofKernel::check_witness`] (Rules 3, 19).
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum KernelReject {
     ProofKeyMismatch {
         expected: ProofKey,
@@ -530,9 +584,9 @@ pub enum KernelReject {
     ZeroUnsatCoreDigest,
 }
 
-/// Rule-74 sealed proof certificate minted ONLY by [`ProofKernel::check_witness`] (or restored
+/// Rule-74 sealed proof certificate minted ONLY by [`ProofKernel`] (or restored
 /// through integrity-checked [`ProofDb::decode`]).
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct ProofCert {
     cert_digest: CertDigest,
     proof_key: ProofKey,
@@ -607,6 +661,28 @@ pub fn compute_smt_unsat_commitment(
 pub struct ProofKernel;
 
 impl ProofKernel {
+    /// The compiler supplies the typed item identity and ordered call edges.
+    /// The solver supplies the checked signature and exact unfolding dependencies.
+    pub fn check_contract(
+        body: BodyDigest,
+        callees: &[SpecDigest],
+        result: &crate::solver::SpecVerdict<'_>,
+    ) -> Result<ProofCert, KernelReject> {
+        let (signature, proof) = result.checked_contract().ok_or(KernelReject::MissingSolverProof)?;
+        let proof_key = ProofKey::derive(
+            body, signature, callees, result.unfolded_spec_digests.as_slice(),
+        );
+        if proof.vc_count() == 0 {
+            return Err(KernelReject::EmptyProofObject { component: DigestComponent::Contract });
+        }
+        Ok(ProofCert::seal(
+            proof_key,
+            rule_bits::CONTRACT,
+            witness_tags::CONTRACT,
+            *proof.digest().as_bytes(),
+        ))
+    }
+
     /// Checks `witness` against `obligation`, returning a sealed [`ProofCert`] on acceptance.
     pub fn check_witness(
         obligation: &ProofObligation,
@@ -622,74 +698,80 @@ impl ProofKernel {
 
         let expected_tag = obligation.kind.witness_tag();
         let got_tag = witness.tag();
-        if expected_tag != got_tag {
-            return Err(KernelReject::WitnessKindMismatch { expected_tag, got_tag });
-        }
-
-        match (obligation.kind, witness) {
-            (
-                ObligationKind::Bounds { index_min, index_max, len_min, required_solver_digest },
-                ProofWitness::BoundsWitness(data),
-            ) => check_bounds_witness(
-                obligation.proof_key,
-                index_min,
-                index_max,
-                len_min,
-                required_solver_digest,
-                data,
-            ),
-            (
-                ObligationKind::InductiveInvariant {
-                    base_vc_digest,
-                    step_vc_digest,
-                    exit_vc_digest,
-                    invariant_digest,
-                },
-                ProofWitness::InductiveInvariantWitness(data),
-            ) => check_inductive_witness(
-                obligation.proof_key,
+        let mismatch = KernelReject::WitnessKindMismatch { expected_tag, got_tag };
+        match obligation.kind {
+            ObligationKind::Bounds { index_min, index_max, len_min, required_solver_digest } => {
+                let ProofWitness::BoundsWitness(data) = witness else {
+                    return Err(mismatch);
+                };
+                check_bounds_witness(
+                    obligation.proof_key,
+                    index_min,
+                    index_max,
+                    len_min,
+                    required_solver_digest,
+                    data,
+                )
+            }
+            ObligationKind::InductiveInvariant {
                 base_vc_digest,
                 step_vc_digest,
                 exit_vc_digest,
                 invariant_digest,
-                data,
-            ),
-            (
-                ObligationKind::Refinement { spec_digest, impl_digest, domain_min, domain_max },
-                ProofWitness::RefinementWitness(data),
-            ) => check_refinement_witness(
-                obligation.proof_key,
-                spec_digest,
-                impl_digest,
-                domain_min,
-                domain_max,
-                data,
-            ),
-            (
-                ObligationKind::UnsafeDischarge {
-                    obligation_digest,
-                    required_rule_mask,
-                    required_backing_digest,
-                },
-                ProofWitness::UnsafeDischargeWitness(data),
-            ) => check_unsafe_discharge_witness(
-                obligation.proof_key,
+            } => {
+                let ProofWitness::InductiveInvariantWitness(data) = witness else {
+                    return Err(mismatch);
+                };
+                check_inductive_witness(
+                    obligation.proof_key,
+                    base_vc_digest,
+                    step_vc_digest,
+                    exit_vc_digest,
+                    invariant_digest,
+                    data,
+                )
+            }
+            ObligationKind::Refinement { spec_digest, impl_digest, domain_min, domain_max } => {
+                let ProofWitness::RefinementWitness(data) = witness else {
+                    return Err(mismatch);
+                };
+                check_refinement_witness(
+                    obligation.proof_key,
+                    spec_digest,
+                    impl_digest,
+                    domain_min,
+                    domain_max,
+                    data,
+                )
+            }
+            ObligationKind::UnsafeDischarge {
                 obligation_digest,
                 required_rule_mask,
                 required_backing_digest,
-                data,
-            ),
-            (
-                ObligationKind::SmtUnsatCore { query_digest, logic, min_core_clauses },
-                ProofWitness::SmtUnsatCoreWitness(data),
-            ) => check_smt_unsat_core_witness(
-                obligation.proof_key,
-                query_digest,
-                logic,
-                min_core_clauses,
-                data,
-            ),
-            _ => Err(KernelReject::WitnessKindMismatch { expected_tag, got_tag }),
+            } => {
+                let ProofWitness::UnsafeDischargeWitness(data) = witness else {
+                    return Err(mismatch);
+                };
+                check_unsafe_discharge_witness(
+                    obligation.proof_key,
+                    obligation_digest,
+                    required_rule_mask,
+                    required_backing_digest,
+                    data,
+                )
+            }
+            ObligationKind::SmtUnsatCore { query_digest, logic, min_core_clauses } => {
+                let ProofWitness::SmtUnsatCoreWitness(data) = witness else {
+                    return Err(mismatch);
+                };
+                check_smt_unsat_core_witness(
+                    obligation.proof_key,
+                    query_digest,
+                    logic,
+                    min_core_clauses,
+                    data,
+                )
+            }
         }
     }
 }
@@ -953,14 +1035,14 @@ impl ProofDbLimits {
 }
 
 /// Outcome of inserting a [`ProofCert`] into [`ProofDb`].
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum InsertOutcome {
     Inserted,
     AlreadyCached,
 }
 
 /// Typed error returned by [`ProofDb`] operations (Rules 3, 18, 21, 26).
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ProofDbError {
     AllocFailure,
     CapacityExceeded {
@@ -1202,7 +1284,9 @@ impl<'id> ProofDb<'id> {
             .ok_or(ProofDbError::InvalidCertRecord)?;
             let tag = *payload.get(mask_end).ok_or(ProofDbError::InvalidCertRecord)?;
 
-            if mask == 0 || tag < witness_tags::BOUNDS || tag > witness_tags::SMT_UNSAT_CORE {
+            if mask == 0 || tag < witness_tags::BOUNDS || tag > witness_tags::CONTRACT
+                || (tag == witness_tags::CONTRACT && mask != rule_bits::CONTRACT)
+            {
                 return Err(ProofDbError::InvalidCertRecord);
             }
 
@@ -1299,13 +1383,6 @@ impl TaggedHasher {
     }
 
     #[inline]
-    pub(crate) fn write_list_len(&mut self, count: u64) {
-        let [b0, b1, b2, b3, b4, b5, b6, b7] = count.to_le_bytes();
-        let buf = [TAG_LIST, b0, b1, b2, b3, b4, b5, b6, b7];
-        self.feed_slice(&buf);
-    }
-
-    #[inline]
     pub(crate) fn write_bytes(&mut self, bytes: &[u8]) {
         let len_u64 = match u64::try_from(bytes.len()) {
             Ok(n) => n,
@@ -1315,6 +1392,28 @@ impl TaggedHasher {
         let header = [TAG_BYTES, b0, b1, b2, b3, b4, b5, b6, b7];
         self.feed_slice(&header);
         self.feed_slice(bytes);
+    }
+
+    fn write_var(&mut self, ir: &VerifyIr<'_>, var: VarId) -> Result<(), VerifyError> {
+        let info = ir.var_info(var)?;
+        // Distinct binders may share both spelling and sort.
+        self.write_u32(var.0);
+        self.write_bytes(ir.var_name(var).as_bytes());
+        hash_sort(info.sort, &mut self.inner);
+        Ok(())
+    }
+
+    fn write_measure(&mut self, ir: &VerifyIr<'_>, measure: Option<ExprId>) -> Result<(), VerifyError> {
+        self.write_u8(u8::from(measure.is_some()));
+        if let Some(expr) = measure {
+            self.write_expr(ir, expr)?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn write_expr(&mut self, ir: &VerifyIr<'_>, expr: ExprId) -> Result<(), VerifyError> {
+        ir.hash_expr_into(expr, &mut self.inner, 0)
     }
 
     #[inline]

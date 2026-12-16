@@ -519,12 +519,12 @@ impl<'id> CodeDb<'id> {
             .ok_or(CodeDbError::UnknownItem { item_id, count })
     }
 
-    /// Computes the incremental [`ProofKey`] for `item_id` using ONLY `item_id`'s body digest,
-    /// its own inline spec digest, and the sorted list of its direct callees' [`SpecDigest`]s
-    /// (never any callee's `body_digest`, Rule 21).
+    /// Combine the item, direct callee contracts in symbol order, and the solver's
+    /// ordered list of unfolded definitions. Proof callee bodies remain private.
     pub fn compute_item_proof_key(
         &self,
         item_id: ItemId,
+        unfolded_specs: &[SpecDigest],
         alloc: &BrandedAlloc<'id, Alloc<'_>>,
     ) -> Result<ProofKey, CodeDbError> {
         let record = self.item(item_id)?;
@@ -533,17 +533,17 @@ impl<'id> CodeDb<'id> {
                 v.drop_with(*alloc.alloc());
             });
 
-        // `call_edges` is sorted by `(caller, callee)`, so iterating matching edges yields callees
-        // in deterministic canonical ascending `ItemId` order.
-        for edge in self.call_edges.as_slice() {
-            if edge.caller == item_id {
-                let callee_rec = self.item(edge.callee)?;
-                with alloc = *alloc.alloc() { callee_specs.try_push(callee_rec.spec_digest) }
-                    .map_err(|_| CodeDbError::AllocFailure)?;
-            }
+        let edges = self.call_edges.as_slice();
+        let first = edges.partition_point(|edge| edge.caller < item_id);
+        for edge in edges.iter().skip(first).take_while(|edge| edge.caller == item_id) {
+            let callee_rec = self.item(edge.callee)?;
+            with alloc = *alloc.alloc() { callee_specs.try_push(callee_rec.spec_digest) }
+                .map_err(|_| CodeDbError::AllocFailure)?;
         }
 
-        Ok(ProofKey::derive(record.body_digest, record.spec_digest, callee_specs.as_slice()))
+        Ok(ProofKey::derive(
+            record.body_digest, record.spec_digest, callee_specs.as_slice(), unfolded_specs,
+        ))
     }
 
     /// Updates an item's implementation body digest without touching its specification digest.

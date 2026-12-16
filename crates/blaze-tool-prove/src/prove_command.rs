@@ -77,6 +77,7 @@ use bstd::path::Path;
 use parser::{Edition, LexedStr, StrStep, SyntaxKind, TopEntryPoint};
 
 use crate::CliError;
+pub use crate::verification_body::{prove_verification_body, prove_verification_module};
 use crate::guarded::{Guarded, Scratch, dedup_sorted, format_into, format_scratch, guard};
 
 /// Default LCF proof search step budget for `blaze prove`.
@@ -321,7 +322,7 @@ pub struct ObligationReport<'a> {
 
 impl<'a> ObligationReport<'a> {
     /// Start without evidence. Only successful checks can set round_trip_verified.
-    fn new(item: &str, kind: ObligationKind, status: ProveStatus, alloc: Alloc<'a>) -> Self {
+    pub(crate) fn new(item: &str, kind: ObligationKind, status: ProveStatus, alloc: Alloc<'a>) -> Self {
         Self {
             item: copy_text(item, alloc),
             kind,
@@ -543,7 +544,7 @@ fn report_from_verdict<'v, 'a>(
 }
 
 /// Converts a refused lowering error into an `ObligationReport`.
-fn report_refused<'a>(
+pub(crate) fn report_refused<'a>(
     item: &str,
     kind: ObligationKind,
     reason: Guarded<'a, CapString>,
@@ -560,7 +561,7 @@ fn report_refused<'a>(
 // ============================================================================
 
 #[inline]
-const fn bv_mask_u64(width: u8) -> u64 {
+pub(crate) const fn bv_mask_u64(width: u8) -> u64 {
     if width == 0 {
         0
     } else if width >= 64 {
@@ -593,7 +594,7 @@ const fn max_signed_i128(width: u8) -> i128 {
 }
 
 #[inline]
-const fn low_u64_of_i128(val: i128) -> u64 {
+pub(crate) const fn low_u64_of_i128(val: i128) -> u64 {
     let b = val.to_le_bytes();
     u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
 }
@@ -617,7 +618,7 @@ const fn sign_extend_u64(val: u64, width: u8) -> i64 {
 }
 
 /// Formats an exact bit-level `BvCounterexample` into a concise human/JSON counterexample string.
-fn format_bv_counterexample<'a>(
+pub(crate) fn format_bv_counterexample<'a>(
     ce: &BvCounterexample<'_>,
     signed: Option<&[bool]>,
     alloc: Alloc<'a>,
@@ -1095,7 +1096,7 @@ impl<'r, 's, 'a> CicToBvLowerer<'r, 's, 'a> {
 
 /// Seals a proved `LratCert` into a canonical `BLAZE-PCC-V1` envelope, audits it through the
 /// zero-trust load-time verifier (`verify_pcc_envelope`), and returns an `ObligationReport`.
-fn seal_bv_lrat_report<'a>(
+pub(crate) fn seal_bv_lrat_report<'a>(
     qual: &str,
     kind: ObligationKind,
     spec_prefix: &str,
@@ -1322,7 +1323,7 @@ pub(crate) fn lower_cic_fn_to_bv<'a>(func: &CicFn<'_>, alloc: Alloc<'a>) -> Opti
     lower_cic_fn_to_bv_mode(func, false, alloc)
 }
 
-fn bv_options(budget: ProveBudget, round_trip: bool) -> BvOpts {
+pub(crate) fn bv_options(budget: ProveBudget, round_trip: bool) -> BvOpts {
     BvOpts {
         max_conflicts: u32::try_from(budget.conflict_fuel).unwrap_or(u32::MAX),
         verify_fresh: round_trip,
@@ -1362,7 +1363,7 @@ fn open_goal_hint(goals: &str, used: u32, budget: ProveBudget, hotspot: &str) ->
     }
 }
 
-fn bv_budget_report<'a>(
+pub(crate) fn bv_budget_report<'a>(
     item: &str,
     kind: ObligationKind,
     budget: ProveBudget,
@@ -3852,7 +3853,7 @@ fn classify_param_type_str(raw: &str) -> (EntryParamKind, Option<IntSort>) {
         "i16" => Some(IntSort::Range { min: -32_768, max: 32_767 }),
         "i32" => Some(IntSort::Range { min: -2_147_483_648, max: 2_147_483_647 }),
         "i64" | "isize" => Some(IntSort::I64),
-        "bool" => Some(IntSort::Range { min: 0, max: 1 }),
+        "bool" => Some(IntSort::Bool),
         _ => None,
     };
     (EntryParamKind::Scalar, sort)
@@ -3869,7 +3870,7 @@ fn build_fn_verify_params<'id, 's, 'a>(
 ) -> Option<(Scratch<'a, FnParamModel<'s>>, VerifyPredId)> {
     let mut models: Scratch<'a, FnParamModel<'s>> = with alloc = alloc { Scratch::new() };
     let mut facts: Scratch<'a, EntryParamFacts> = with alloc = alloc { Scratch::new() };
-    let bool_sort = IntSort::Range { min: 0, max: 1 };
+    let bool_sort = IntSort::Bool;
 
     if let Some(param_list) = tree.first_child_of_kind(fn_node, SyntaxKind::PARAM_LIST) {
         for c in tree.children(param_list) {
@@ -4283,20 +4284,17 @@ fn format_verify_model<'a>(
                     format_into(&mut out.0, format_args!("len({})={}", ir.var_name(v), binding.value));
                 }
             }
-            ModelKey::App { func, arg } => {
+            ModelKey::App { func, args_start, args_len } => {
                 with alloc = out.1 {
-                    format_into(
-                        &mut out.0,
-                        format_args!("{}({arg})={}", ir.func_name(func), binding.value),
-                    );
-                }
-            }
-            ModelKey::App2 { func, lhs, rhs } => {
-                with alloc = out.1 {
-                    format_into(
-                        &mut out.0,
-                        format_args!("{}({lhs},{rhs})={}", ir.func_name(func), binding.value),
-                    );
+                    out.0.push_str(ir.func_name(func));
+                    out.0.push('(');
+                    for (index, arg) in model.app_args(args_start, args_len).iter().enumerate() {
+                        if index != 0 {
+                            out.0.push(',');
+                        }
+                        format_into(&mut out.0, format_args!("{arg}"));
+                    }
+                    format_into(&mut out.0, format_args!(")={}", binding.value));
                 }
             }
         }
@@ -4342,6 +4340,16 @@ impl<'id, 'r, 's, 'a> VerifyLowerCtx<'id, 'r, 's, 'a> {
             label: format_scratch(self.alloc, format_args!("{description} on `{ptr}`")),
             callee_spec: None,
         }
+    }
+
+    fn slice_index_goal(&mut self, recv: &str, index: &'r str) -> Option<VerifyPredId> {
+        let len_var = self.resolve_ptr_param(recv, 0)?.slice_len?;
+        let idx_e = self.lower_expr_src(index, &[], 0)?;
+        let zero = self.ir.const_int(0, self.branded).ok()?;
+        let len_e = self.ir.var(len_var, self.branded).ok()?;
+        let ge_zero = self.ir.le(zero, idx_e, self.branded).ok()?;
+        let lt_len = self.ir.lt(idx_e, len_e, self.branded).ok()?;
+        self.ir.and(ge_zero, lt_len, self.branded).ok()
     }
 
     // Both raw slice lengths and pointer offsets allow the one-past-end boundary.
@@ -4552,17 +4560,7 @@ fn discharge_extracted_unsafe_ops<'id, 'a, 's>(
                 }
             }
             ExtractedUnsafeOp::SliceUnchecked { recv_expr, idx_expr, is_mut, span_offset } => {
-                let slice_len_var = lower
-                    .resolve_ptr_param(recv_expr, 0)
-                    .and_then(|param| param.slice_len);
-                let bounds_goal = slice_len_var.and_then(|len_var| {
-                    let idx_e = lower.lower_expr_src(idx_expr, &[], 0)?;
-                    let zero = lower.ir.const_int(0, branded).ok()?;
-                    let len_e = lower.ir.var(len_var, branded).ok()?;
-                    let ge_zero = lower.ir.le(zero, idx_e, branded).ok()?;
-                    let lt_len = lower.ir.lt(idx_e, len_e, branded).ok()?;
-                    lower.ir.and(ge_zero, lt_len, branded).ok()
-                });
+                let bounds_goal = lower.slice_index_goal(recv_expr, idx_expr);
                 push(PendingObligation {
                     kind: PtrInBounds,
                     span_offset: *span_offset,
@@ -4714,7 +4712,7 @@ fn discharge_extracted_unsafe_ops<'id, 'a, 's>(
             );
         }
         let ob_body_digest = BodyDigest::from_bytes(body_key_buf.0.as_bytes());
-        let proof_key = ProofKey::derive(ob_body_digest, caller_spec_digest, pend.callee_spec.as_slice());
+        let proof_key = ProofKey::derive(ob_body_digest, caller_spec_digest, pend.callee_spec.as_slice(), &[]);
         let mut ob = UnsafeObligation::new(
             ItemId(fn_node),
             pend.span_offset,
@@ -4976,6 +4974,7 @@ fn prove_unsafe_blocks_in_fn<'id, 'a, 's>(
 /// - `blaze::theorem`, `blaze::synthesize`, `blaze::proof`, `blaze::secret`,
 ///   `blaze::constant_time`, `blaze::implicit_overflow`, `blaze::contract_test`
 /// - `ensures`, `recommends`, `decreases` specification keywords
+/// - `spec fn`, `proof fn`, proof blocks and ghost bindings, parameters or blocks
 /// - `is` pattern-type refinement keyword (`-> T is ...`)
 /// - `-> (ident:` named return type (`-> (r: T where ...)`)
 ///
@@ -4984,14 +4983,34 @@ fn prove_unsafe_blocks_in_fn<'id, 'a, 's>(
 pub(crate) fn source_may_have_verification_obligations(source: &str) -> bool {
     let bytes = source.as_bytes();
     let mut i = 0usize;
+    let mut previous: &[u8] = &[];
+    let mut before_previous: &[u8] = &[];
 
-    let is_ident_start = |b: u8| b.is_ascii_alphabetic() || b == b'_';
-    let is_ident_cont = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let space = |pos: usize| source.get(pos..)?.chars().next().filter(|c| c.is_whitespace());
+    let is_ident_start = |pos: usize, b: u8| {
+        b.is_ascii_alphabetic() || b == b'_' || (!b.is_ascii() && space(pos).is_none())
+    };
+    let is_ident_cont = |pos: usize, b: u8| is_ident_start(pos, b) || b.is_ascii_digit();
 
     while let Some(&b) = bytes.get(i) {
+        if let Some(c) = space(i) {
+            i += c.len_utf8();
+            continue;
+        }
         if let Some(next_i) = skip_rust_comment_or_literal(bytes, i) {
+            if b != b'/' {
+                previous = &bytes[i..i + 1];
+            }
             i = next_i;
             continue;
+        }
+        // Keep comments transparent and recognize blocks in expression position too.
+        if b == b'{' && matches!(previous, b"proof" | b"ghost")
+            && matches!(before_previous, b"" | b"{" | b"}" | b";" | b"]" | b"=" | b"=>"
+                | b"(" | b"," | b"[" | b"return" | b"break" | b":" | b"|" | b"!"
+                | b"+" | b"-" | b"*" | b"/" | b"%" | b"&" | b"^")
+        {
+            return true;
         }
 
         // 6. Named return type: `-> (ident:` (for `-> (r: T where ...)`)
@@ -5005,8 +5024,8 @@ pub(crate) fn source_may_have_verification_obligations(source: &str) -> bool {
                 while bytes.get(j).is_some_and(u8::is_ascii_whitespace) {
                     j += 1;
                 }
-                if bytes.get(j).is_some_and(|&c| is_ident_start(c)) {
-                    while bytes.get(j).is_some_and(|&c| is_ident_cont(c)) {
+                if bytes.get(j).is_some_and(|&c| is_ident_start(j, c)) {
+                    while bytes.get(j).is_some_and(|&c| is_ident_cont(j, c)) {
                         j += 1;
                     }
                     while bytes.get(j).is_some_and(u8::is_ascii_whitespace) {
@@ -5017,18 +5036,29 @@ pub(crate) fn source_may_have_verification_obligations(source: &str) -> bool {
                     }
                 }
             }
+            before_previous = previous;
+            previous = b"->";
             i += 2;
             continue;
         }
 
         // 7. Identifier tokens & `blaze::<attr>` paths
-        if is_ident_start(b) {
+        if is_ident_start(i, b) {
             let start = i;
             i += 1;
-            while bytes.get(i).is_some_and(|&c| is_ident_cont(c)) {
+            while bytes.get(i).is_some_and(|&c| is_ident_cont(i, c)) {
                 i += 1;
             }
             let word = bytes.get(start..i).unwrap_or_default();
+            if (word == b"fn" && matches!(previous, b"spec" | b"proof"))
+                || (previous == b"ghost"
+                    && matches!(before_previous, b"" | b"{" | b"}" | b";" | b"(" | b"," | b"]" | b"let" | b"pub")
+                    && !matches!(word, b"as" | b"in" | b"if" | b"where"))
+            {
+                return true;
+            }
+            before_previous = previous;
+            previous = word;
             if matches!(
                 word,
                 b"blaze_verify" | b"requires" | b"ensures" | b"recommends" | b"decreases" | b"is"
@@ -5045,10 +5075,10 @@ pub(crate) fn source_may_have_verification_obligations(source: &str) -> bool {
                     while bytes.get(j).is_some_and(u8::is_ascii_whitespace) {
                         j += 1;
                     }
-                    if bytes.get(j).is_some_and(|&c| is_ident_start(c)) {
+                    if bytes.get(j).is_some_and(|&c| is_ident_start(j, c)) {
                         let s2 = j;
                         j += 1;
-                        while bytes.get(j).is_some_and(|&c| is_ident_cont(c)) {
+                        while bytes.get(j).is_some_and(|&c| is_ident_cont(j, c)) {
                             j += 1;
                         }
                         if matches!(
@@ -5069,7 +5099,10 @@ pub(crate) fn source_may_have_verification_obligations(source: &str) -> bool {
             continue;
         }
 
-        i += 1;
+        before_previous = previous;
+        let end = if b == b'=' && bytes.get(i + 1) == Some(&b'>') { i + 2 } else { i + 1 };
+        previous = &bytes[i..end];
+        i = end;
     }
 
     false
@@ -10232,6 +10265,22 @@ fn clean(pub_x: u32, #[blaze::secret] s: u32) -> u32 {
 
     #[test]
     fn source_prefilter_has_zero_false_negatives_and_skips_comments() {
+        for sample in [
+            "fn ordinary() { let spec = 1; let proof = 2; }",
+            "fn proof(spec: usize, ghost: usize) { let proof = ghost; }",
+            "fn ordinary(proof: bool) { if proof {} }",
+            "fn ordinary(ghost: bool) { while ghost {} }",
+            "fn ordinary(ghost: u8) { if 2 > ghost {} }",
+            "fn ordinary() { let proof {} = value; }",
+            "struct ghost {} struct proof {}",
+            "fn proof_fn() { spec_fn(); proof(); ghost(); }",
+            "fn ordinary() { let ghost = 0; let x = ghost as i64; }",
+            "/* proof fn /* ghost let x */ */ // spec fn",
+            r##"let s = r#"proof { ghost let x } spec fn a()"#;"##,
+            r#"let s = "proof fn p() {} ghost { }";"#,
+        ] {
+            assert!(!source_may_have_verification_obligations(sample), "{sample}");
+        }
         let plain_with_comments = r##"
 // requires x < 10
 /* ensures r > x
@@ -10251,6 +10300,21 @@ pub fn ordinary(x: u32) -> (u32, u32) {
         );
 
         let must_match = [
+            "spec /* definition */ fn plus(x: int) -> int { x + 1 }",
+            "pub proof // lemma\n fn lemma() {}",
+            "pub(crate) proof fn private_lemma() {}",
+            "fn f() { let x = ghost { 1 }; }",
+            "fn f() { let n = 1 + ghost { 2 }; }",
+            "fn f() { let n = 8 / /* divisor */ ghost { 2 }; }",
+            "fn f() { let n = -ghost { 3 }; }",
+            "fn f() { proof /* nested /* trivia */ */ { assert(true); } }",
+            "fn f() { let ghost old = 1; }",
+            "fn f() { ghost let old = 1; }",
+            "fn f(ghost x: int) {}",
+            "fn f() { ghost {} }",
+            "fn f() { consume(ghost { 1 }); }",
+            "fn f() -> bool { return ghost { true }; }",
+            "proof\u{2003}fn lemma() {}",
             "#[blaze::theorem]\nfn t(x: u32) -> bool { x == x }",
             "#[blaze::synthesize]\nfn s(x: u8) -> u8 { todo!() }",
             "fn p(x: u32) { #[blaze::proof(x == x)] unsafe {} }",

@@ -21,7 +21,7 @@ use core::fmt::{self, Write};
 use blaze_own::{Alloc, BrandedAlloc, LinearGuard, Vec as OwnVec, with_brand};
 
 use crate::ir::{
-    CmpOp, Expr, ExprId, FuncArity, FuncSymId, IntSort, Pred, PredId, VarId, VerifyError, VerifyIr,
+    CmpOp, Expr, ExprId, FuncSymId, IntSort, Pred, PredId, VarId, VerifyError, VerifyIr,
 };
 pub use crate::vc::{PruneStats, TheorySlice};
 use crate::vc::{
@@ -115,7 +115,23 @@ fn map_verify_err(e: VerifyError) -> SmtEmitError {
     match e {
         VerifyError::AllocFailure => SmtEmitError::AllocFailure,
         VerifyError::DepthExceeded { depth, limit } => SmtEmitError::DepthExceeded { depth, limit },
-        other => SmtEmitError::IrError(other),
+        VerifyError::TooManyVars { .. }
+        | VerifyError::TooManyNodes { .. }
+        | VerifyError::TooManyVcs { .. }
+        | VerifyError::StepBudgetExhausted { .. }
+        | VerifyError::InvalidVar { .. }
+        | VerifyError::InvalidFunc { .. }
+        | VerifyError::InvalidExpr { .. }
+        | VerifyError::InvalidPred { .. }
+        | VerifyError::InvalidStmt { .. }
+        | VerifyError::MissingDecreases { .. }
+        | VerifyError::MutualRecursionUnsupported { .. }
+        | VerifyError::InvalidSpecDef { .. }
+        | VerifyError::SubstitutionArity { .. }
+        | VerifyError::NonVariableLength { .. }
+        | VerifyError::TooManyArguments { .. }
+        | VerifyError::FuncArityMismatch { .. }
+        | VerifyError::NameTooLong { .. } => SmtEmitError::IrError(e),
     }
 }
 
@@ -205,31 +221,33 @@ fn emit_pruned_core<W: Write>(
         TheorySlice::LinearInt | TheorySlice::NonlinearArith => SmtLogic::QfLia,
     };
 
-    let mut syms = SymbolCollector {
-        vars: OwnVec::new_in(scratch),
-        lens: OwnVec::new_in(scratch),
-        funcs: OwnVec::new_in(scratch),
-        has_nonlinear_mul: false,
-        is_bv: pruned.slice == TheorySlice::BitVector,
-        max_depth: limits.max_depth,
-    };
-
-    // Collect ONLY symbols appearing in kept reachable assumptions and the goal formula!
+    let mut vars = OwnVec::new_in(scratch);
+    let mut lens = OwnVec::new_in(scratch);
+    let mut funcs = OwnVec::new_in(scratch);
+    let mut has_nonlinear_mul = false;
     let kept = pruned.kept_assumptions.as_slice();
-    for &kpred in kept {
-        syms.collect_pred(ir, kpred, 0)?;
+    for pred in kept.iter().copied().chain(core::iter::once(pruned.goal)) {
+        walk_pred(ir, pred, smt_logic, scratch, |token| match token {
+            Token::Var(v) => push_unique(&mut vars, v),
+            Token::Len(v) => {
+                push_unique(&mut vars, v)?;
+                push_unique(&mut lens, v)
+            }
+            Token::Function(f) => push_unique(&mut funcs, f),
+            Token::Product(a, b, depth) => {
+                if !is_const_expr(ir, a, depth, limits.max_depth).map_err(map_verify_err)?
+                    && !is_const_expr(ir, b, depth, limits.max_depth).map_err(map_verify_err)?
+                {
+                    has_nonlinear_mul = true;
+                }
+                Ok(())
+            }
+            Token::Text(_) | Token::Constant(_) => Ok(()),
+        })?;
     }
-    syms.collect_pred(ir, pruned.goal, 0)?;
-
-    // Canonical deterministic ordering (Rule 25).
-    syms.vars.sort_unstable();
-    syms.lens.sort_unstable();
-    syms.funcs.sort_unstable();
-
-    let vars = syms.vars;
-    let lens = syms.lens;
-    let funcs = syms.funcs;
-    let has_nonlinear_mul = syms.has_nonlinear_mul;
+    vars.sort_unstable();
+    lens.sort_unstable();
+    funcs.sort_unstable();
 
     let mut w = BoundedWriter::new(out, limits.max_smtlib_bytes);
 
@@ -294,9 +312,10 @@ fn emit_pruned_core<W: Write>(
             write_checked(&mut w, "(declare-fun ")?;
             write_func_symbol(&mut w, ir, f)?;
             write_checked(&mut w, " (")?;
-            write_checked(&mut w, sort_str)?;
-            if info.arity == FuncArity::Binary {
-                write_checked(&mut w, " ")?;
+            for position in 0..info.arity.0 {
+                if position != 0 {
+                    write_checked(&mut w, " ")?;
+                }
                 write_checked(&mut w, sort_str)?;
             }
             write_checked(&mut w, ") ")?;
@@ -330,18 +349,26 @@ fn emit_pruned_core<W: Write>(
                     write_checked(&mut w, ")))\n")?;
                 }
             }
+        } else {
+            for &v in vars.as_slice() {
+                if ir.var_info(v).map_err(map_verify_err)?.sort == IntSort::Bool {
+                    write_checked(&mut w, "(assert (bvule ")?;
+                    write_var_symbol(&mut w, ir, v)?;
+                    write_checked(&mut w, " #x0000000000000001))\n")?;
+                }
+            }
         }
 
         // Kept reachable assumptions (unreachable/out-of-slice assumptions are pruned).
         for &apred in kept {
             write_checked(&mut w, "(assert ")?;
-            emit_pred(&mut w, ir, apred, smt_logic, 0, limits.max_depth)?;
+            emit_pred(&mut w, ir, apred, smt_logic, scratch)?;
             write_checked(&mut w, ")\n")?;
         }
 
         // Negated goal obligation: UNSAT iff valid.
         write_checked(&mut w, "(assert (not ")?;
-        emit_pred(&mut w, ir, pruned.goal, smt_logic, 0, limits.max_depth)?;
+        emit_pred(&mut w, ir, pruned.goal, smt_logic, scratch)?;
         write_checked(&mut w, "))\n(check-sat)\n(get-model)\n")?;
         Ok(())
     })();
@@ -389,164 +416,176 @@ fn emit_sort_axiom_lia<W: Write>(
     Ok(())
 }
 
+enum Token<'a> {
+    Text(&'a str),
+    Constant(i128),
+    Var(VarId),
+    Len(VarId),
+    Function(FuncSymId),
+    Product(ExprId, ExprId, u32),
+}
+
+enum Frame {
+    Predicate(PredId, u32),
+    Expression(ExprId, u32),
+    Text(&'static str),
+}
+
+// Share the exact traversal between declarations and terms. In particular, a
+// predicate nested in an integer expression can introduce its own symbols.
+fn walk_pred<'a>(
+    ir: &'a VerifyIr<'_>,
+    pred: PredId,
+    logic: SmtLogic,
+    scratch: Alloc<'_>,
+    mut visit: impl FnMut(Token<'a>) -> Result<(), SmtEmitError>,
+) -> Result<(), SmtEmitError> {
+    use Frame::{Expression, Predicate, Text};
+    let limit = ir.limits().max_depth;
+    let bv = logic == SmtLogic::QfBv64;
+    let mut stack = OwnVec::new_in(scratch);
+    stack.try_push(Predicate(pred, 0)).map_err(|_| SmtEmitError::AllocFailure)?;
+    // Every frame emits at least one byte. Bound the declaration pass too,
+    // before a shared subexpression can expand into an oversized query.
+    let mut remaining = ir.limits().max_smtlib_bytes;
+    while let Some(frame) = stack.pop() {
+        remaining = remaining.checked_sub(1).ok_or(SmtEmitError::BufferLimitExceeded {
+            limit: ir.limits().max_smtlib_bytes,
+        })?;
+        let depth = match frame {
+            Text(_) => 0,
+            Predicate(_, depth) | Expression(_, depth) => depth,
+        };
+        if depth > limit {
+            return Err(SmtEmitError::DepthExceeded { depth, limit });
+        }
+        let next = depth.saturating_add(1);
+        stack.try_reserve(6).map_err(|_| SmtEmitError::AllocFailure)?;
+        match frame {
+            Text(text) => visit(Token::Text(text))?,
+            Predicate(id, _) => match ir.pred(id).map_err(map_verify_err)? {
+                Pred::True => visit(Token::Text("true"))?,
+                Pred::False => visit(Token::Text("false"))?,
+                Pred::Not(p) => {
+                    visit(Token::Text("(not "))?;
+                    stack.push(Text(")"));
+                    stack.push(Predicate(p, next));
+                }
+                p @ (Pred::And(a, b) | Pred::Or(a, b) | Pred::Implies(a, b)) => {
+                    let op = if matches!(p, Pred::And(..)) {
+                        "(and "
+                    } else if matches!(p, Pred::Or(..)) {
+                        "(or "
+                    } else {
+                        "(=> "
+                    };
+                    visit(Token::Text(op))?;
+                    stack.push(Text(")"));
+                    stack.push(Predicate(b, next));
+                    stack.push(Text(" "));
+                    stack.push(Predicate(a, next));
+                }
+                Pred::Cmp { op, lhs, rhs } => {
+                    let symbol = match op {
+                        CmpOp::Ne => "(not (= ",
+                        CmpOp::Eq => "(= ",
+                        CmpOp::Lt => if bv { "(bvslt " } else { "(< " },
+                        CmpOp::Le => if bv { "(bvsle " } else { "(<= " },
+                        CmpOp::Gt => if bv { "(bvsgt " } else { "(> " },
+                        CmpOp::Ge => if bv { "(bvsge " } else { "(>= " },
+                    };
+                    visit(Token::Text(symbol))?;
+                    stack.push(Text(if op == CmpOp::Ne { "))" } else { ")" }));
+                    stack.push(Expression(rhs, next));
+                    stack.push(Text(" "));
+                    stack.push(Expression(lhs, next));
+                }
+            },
+            Expression(id, _) => match ir.expr(id).map_err(map_verify_err)? {
+                Expr::Const(c) => visit(Token::Constant(c))?,
+                Expr::Var(v) => visit(Token::Var(v))?,
+                Expr::Len(v) => visit(Token::Len(v))?,
+                Expr::Neg(a) => {
+                    visit(Token::Text(if bv { "(bvneg " } else { "(- " }))?;
+                    stack.push(Text(")"));
+                    stack.push(Expression(a, next));
+                }
+                e @ (Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b)) => {
+                    let symbol = if matches!(e, Expr::Add(..)) {
+                        if bv { "(bvadd " } else { "(+ " }
+                    } else if matches!(e, Expr::Sub(..)) {
+                        if bv { "(bvsub " } else { "(- " }
+                    } else {
+                        visit(Token::Product(a, b, next))?;
+                        if bv { "(bvmul " } else { "(* " }
+                    };
+                    visit(Token::Text(symbol))?;
+                    stack.push(Text(")"));
+                    stack.push(Expression(b, next));
+                    stack.push(Text(" "));
+                    stack.push(Expression(a, next));
+                }
+                Expr::Bool(p) => {
+                    visit(Token::Text("(ite "))?;
+                    stack.push(Text(if bv {
+                        " #x0000000000000001 #x0000000000000000)"
+                    } else {
+                        " 1 0)"
+                    }));
+                    stack.push(Predicate(p, next));
+                }
+                Expr::Ite { cond, then_expr, else_expr } => {
+                    visit(Token::Text("(ite "))?;
+                    stack.push(Text(")"));
+                    stack.push(Expression(else_expr, next));
+                    stack.push(Text(" "));
+                    stack.push(Expression(then_expr, next));
+                    stack.push(Text(" "));
+                    stack.push(Predicate(cond, next));
+                }
+                Expr::App { func, args_start, args_len } => {
+                    let args = ir.app_args(args_start, args_len);
+                    if !args.is_empty() {
+                        visit(Token::Text("("))?;
+                        stack.push(Text(")"));
+                    }
+                    let name = ir.func_name(func);
+                    let builtin_arity = if name == "bvnot" { 1 } else { 2 };
+                    if bv && args_len == builtin_arity && is_builtin_smt_bv_op(name) {
+                        visit(Token::Text(name))?;
+                    } else {
+                        visit(Token::Function(func))?;
+                    }
+                    stack.try_reserve(args.len() * 2).map_err(|_| SmtEmitError::AllocFailure)?;
+                    for &arg in args.iter().rev() {
+                        stack.push(Expression(arg, next));
+                        stack.push(Text(" "));
+                    }
+                }
+            },
+        }
+    }
+    Ok(())
+}
+
 fn emit_pred<W: Write>(
     w: &mut BoundedWriter<'_, W>,
     ir: &VerifyIr<'_>,
     pred: PredId,
     logic: SmtLogic,
-    depth: u32,
-    max_depth: u32,
+    scratch: Alloc<'_>,
 ) -> Result<(), SmtEmitError> {
-    if depth > max_depth {
-        return Err(SmtEmitError::DepthExceeded { depth, limit: max_depth });
-    }
-    match ir.pred(pred).map_err(SmtEmitError::IrError)? {
-        Pred::True => write_checked(w, "true"),
-        Pred::False => write_checked(w, "false"),
-        Pred::Not(inner) => {
-            write_checked(w, "(not ")?;
-            emit_pred(w, ir, inner, logic, depth + 1, max_depth)?;
-            write_checked(w, ")")
-        }
-        Pred::And(a, b) => {
-            write_checked(w, "(and ")?;
-            emit_pred(w, ir, a, logic, depth + 1, max_depth)?;
-            write_checked(w, " ")?;
-            emit_pred(w, ir, b, logic, depth + 1, max_depth)?;
-            write_checked(w, ")")
-        }
-        Pred::Or(a, b) => {
-            write_checked(w, "(or ")?;
-            emit_pred(w, ir, a, logic, depth + 1, max_depth)?;
-            write_checked(w, " ")?;
-            emit_pred(w, ir, b, logic, depth + 1, max_depth)?;
-            write_checked(w, ")")
-        }
-        Pred::Implies(a, b) => {
-            write_checked(w, "(=> ")?;
-            emit_pred(w, ir, a, logic, depth + 1, max_depth)?;
-            write_checked(w, " ")?;
-            emit_pred(w, ir, b, logic, depth + 1, max_depth)?;
-            write_checked(w, ")")
-        }
-        Pred::Cmp { op, lhs, rhs } => {
-            let op_str = match (logic, op) {
-                (_, CmpOp::Ne) => {
-                    write_checked(w, "(not (= ")?;
-                    emit_expr(w, ir, lhs, logic, depth + 1, max_depth)?;
-                    write_checked(w, " ")?;
-                    emit_expr(w, ir, rhs, logic, depth + 1, max_depth)?;
-                    return write_checked(w, "))");
-                }
-                (SmtLogic::QfLia, CmpOp::Lt) => "<",
-                (SmtLogic::QfLia, CmpOp::Le) => "<=",
-                (SmtLogic::QfLia, CmpOp::Eq) => "=",
-                (SmtLogic::QfLia, CmpOp::Gt) => ">",
-                (SmtLogic::QfLia, CmpOp::Ge) => ">=",
-                (SmtLogic::QfBv64, CmpOp::Lt) => "bvslt",
-                (SmtLogic::QfBv64, CmpOp::Le) => "bvsle",
-                (SmtLogic::QfBv64, CmpOp::Eq) => "=",
-                (SmtLogic::QfBv64, CmpOp::Gt) => "bvsgt",
-                (SmtLogic::QfBv64, CmpOp::Ge) => "bvsge",
-            };
-            write_checked(w, "(")?;
-            write_checked(w, op_str)?;
-            write_checked(w, " ")?;
-            emit_expr(w, ir, lhs, logic, depth + 1, max_depth)?;
-            write_checked(w, " ")?;
-            emit_expr(w, ir, rhs, logic, depth + 1, max_depth)?;
-            write_checked(w, ")")
-        }
-    }
-}
-
-fn emit_expr<W: Write>(
-    w: &mut BoundedWriter<'_, W>,
-    ir: &VerifyIr<'_>,
-    expr: ExprId,
-    logic: SmtLogic,
-    depth: u32,
-    max_depth: u32,
-) -> Result<(), SmtEmitError> {
-    if depth > max_depth {
-        return Err(SmtEmitError::DepthExceeded { depth, limit: max_depth });
-    }
-    match ir.expr(expr).map_err(SmtEmitError::IrError)? {
-        Expr::Const(c) => match logic {
+    walk_pred(ir, pred, logic, scratch, |token| match token {
+        Token::Text(text) => write_checked(w, text),
+        Token::Constant(c) => match logic {
             SmtLogic::QfLia => write_lia_int(w, c),
             SmtLogic::QfBv64 => write_bv64_int(w, c),
         },
-        Expr::Var(v) => write_var_symbol(w, ir, v),
-        Expr::Len(v) => write_len_symbol(w, ir, v),
-        Expr::Add(a, b) => {
-            let op = match logic {
-                SmtLogic::QfLia => "(+ ",
-                SmtLogic::QfBv64 => "(bvadd ",
-            };
-            write_checked(w, op)?;
-            emit_expr(w, ir, a, logic, depth + 1, max_depth)?;
-            write_checked(w, " ")?;
-            emit_expr(w, ir, b, logic, depth + 1, max_depth)?;
-            write_checked(w, ")")
-        }
-        Expr::Sub(a, b) => {
-            let op = match logic {
-                SmtLogic::QfLia => "(- ",
-                SmtLogic::QfBv64 => "(bvsub ",
-            };
-            write_checked(w, op)?;
-            emit_expr(w, ir, a, logic, depth + 1, max_depth)?;
-            write_checked(w, " ")?;
-            emit_expr(w, ir, b, logic, depth + 1, max_depth)?;
-            write_checked(w, ")")
-        }
-        Expr::Neg(a) => {
-            let op = match logic {
-                SmtLogic::QfLia => "(- ",
-                SmtLogic::QfBv64 => "(bvneg ",
-            };
-            write_checked(w, op)?;
-            emit_expr(w, ir, a, logic, depth + 1, max_depth)?;
-            write_checked(w, ")")
-        }
-        Expr::Mul(a, b) => {
-            let op = match logic {
-                SmtLogic::QfLia => "(* ",
-                SmtLogic::QfBv64 => "(bvmul ",
-            };
-            write_checked(w, op)?;
-            emit_expr(w, ir, a, logic, depth + 1, max_depth)?;
-            write_checked(w, " ")?;
-            emit_expr(w, ir, b, logic, depth + 1, max_depth)?;
-            write_checked(w, ")")
-        }
-        Expr::App { func, arg } => {
-            write_checked(w, "(")?;
-            let fname = ir.func_name(func);
-            if logic == SmtLogic::QfBv64 && is_builtin_smt_bv_op(fname) {
-                write_checked(w, fname)?;
-            } else {
-                write_func_symbol(w, ir, func)?;
-            }
-            write_checked(w, " ")?;
-            emit_expr(w, ir, arg, logic, depth + 1, max_depth)?;
-            write_checked(w, ")")
-        }
-        Expr::App2 { func, lhs, rhs } => {
-            write_checked(w, "(")?;
-            let fname = ir.func_name(func);
-            if logic == SmtLogic::QfBv64 && is_builtin_smt_bv_op(fname) {
-                write_checked(w, fname)?;
-            } else {
-                write_func_symbol(w, ir, func)?;
-            }
-            write_checked(w, " ")?;
-            emit_expr(w, ir, lhs, logic, depth + 1, max_depth)?;
-            write_checked(w, " ")?;
-            emit_expr(w, ir, rhs, logic, depth + 1, max_depth)?;
-            write_checked(w, ")")
-        }
-    }
+        Token::Var(v) => write_var_symbol(w, ir, v),
+        Token::Len(v) => write_len_symbol(w, ir, v),
+        Token::Function(f) => write_func_symbol(w, ir, f),
+        Token::Product(..) => Ok(()),
+    })
 }
 
 fn write_checked<W: Write>(w: &mut BoundedWriter<'_, W>, s: &str) -> Result<(), SmtEmitError> {
@@ -646,86 +685,6 @@ fn is_simple_smt_ident(s: &str) -> bool {
         }
     }
     true
-}
-
-struct SymbolCollector<'alloc> {
-    vars: OwnVec<VarId, Alloc<'alloc>>,
-    lens: OwnVec<VarId, Alloc<'alloc>>,
-    funcs: OwnVec<FuncSymId, Alloc<'alloc>>,
-    has_nonlinear_mul: bool,
-    is_bv: bool,
-    max_depth: u32,
-}
-
-impl<'alloc> SymbolCollector<'alloc> {
-    fn collect_pred(
-        &mut self,
-        ir: &VerifyIr<'_>,
-        pred: PredId,
-        depth: u32,
-    ) -> Result<(), SmtEmitError> {
-        if depth > self.max_depth {
-            return Err(SmtEmitError::DepthExceeded { depth, limit: self.max_depth });
-        }
-        match ir.pred(pred).map_err(SmtEmitError::IrError)? {
-            Pred::True | Pred::False => Ok(()),
-            Pred::Cmp { lhs, rhs, .. } => {
-                self.collect_expr(ir, lhs, depth + 1)?;
-                self.collect_expr(ir, rhs, depth + 1)
-            }
-            Pred::Not(p) => self.collect_pred(ir, p, depth + 1),
-            Pred::And(a, b) | Pred::Or(a, b) | Pred::Implies(a, b) => {
-                self.collect_pred(ir, a, depth + 1)?;
-                self.collect_pred(ir, b, depth + 1)
-            }
-        }
-    }
-
-    fn collect_expr(
-        &mut self,
-        ir: &VerifyIr<'_>,
-        expr: ExprId,
-        depth: u32,
-    ) -> Result<(), SmtEmitError> {
-        if depth > self.max_depth {
-            return Err(SmtEmitError::DepthExceeded { depth, limit: self.max_depth });
-        }
-        match ir.expr(expr).map_err(SmtEmitError::IrError)? {
-            Expr::Const(_) => Ok(()),
-            Expr::Var(v) => push_unique(&mut self.vars, v),
-            Expr::Len(v) => {
-                push_unique(&mut self.vars, v)?;
-                push_unique(&mut self.lens, v)
-            }
-            Expr::Add(a, b) | Expr::Sub(a, b) => {
-                self.collect_expr(ir, a, depth + 1)?;
-                self.collect_expr(ir, b, depth + 1)
-            }
-            Expr::Neg(a) => self.collect_expr(ir, a, depth + 1),
-            Expr::Mul(a, b) => {
-                let a_const = is_const_expr(ir, a, depth + 1, self.max_depth).map_err(map_verify_err)?;
-                let b_const = is_const_expr(ir, b, depth + 1, self.max_depth).map_err(map_verify_err)?;
-                if !a_const && !b_const {
-                    self.has_nonlinear_mul = true;
-                }
-                self.collect_expr(ir, a, depth + 1)?;
-                self.collect_expr(ir, b, depth + 1)
-            }
-            Expr::App { func, arg } => {
-                if !(self.is_bv && is_builtin_smt_bv_op(ir.func_name(func))) {
-                    push_unique(&mut self.funcs, func)?;
-                }
-                self.collect_expr(ir, arg, depth + 1)
-            }
-            Expr::App2 { func, lhs, rhs } => {
-                if !(self.is_bv && is_builtin_smt_bv_op(ir.func_name(func))) {
-                    push_unique(&mut self.funcs, func)?;
-                }
-                self.collect_expr(ir, lhs, depth + 1)?;
-                self.collect_expr(ir, rhs, depth + 1)
-            }
-        }
-    }
 }
 
 fn push_unique<T: Copy + PartialEq>(
