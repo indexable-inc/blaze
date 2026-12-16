@@ -702,7 +702,7 @@ fn read_bytes_32(bytes: &[u8], offset: usize, what: &'static str) -> Result<[u8;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use blaze_own::{LinearGuard, with_brand};
+    use blaze_own::LinearGuard;
 
     fn sample_id(tag: u8) -> ContentId {
         ContentId::of("blaze-ladder toolchain-image test sample 1", &[tag])
@@ -711,9 +711,8 @@ mod tests {
     #[test]
     fn round_trip_encode_open_and_lookup_all_kinds() {
         let heap = blaze_own::testing::heap().alloc();
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(heap, brand);
-            let mut builder = LinearGuard::new(ToolchainImageBuilder::new(), |b| b.drop_with(&alloc));
+        BrandedAlloc::scope(heap, |alloc| {
+            let mut builder = LinearGuard::new(ToolchainImageBuilder::new(), |b| b.drop_with(alloc));
             assert!(builder.is_empty());
 
             let head_key = ItemKey(0x0001_0000_0000_0042);
@@ -726,10 +725,10 @@ mod tests {
             let poly_id = sample_id(3);
             let empty_id = sample_id(4);
 
-            assert_eq!(builder.try_push(EntryKind::PolyCode, poly_key, poly_id, b"poly-code-bytes", &alloc), Ok(()));
-            assert_eq!(builder.try_push(EntryKind::Head, head_key, head_id, b"head-meta", &alloc), Ok(()));
-            assert_eq!(builder.try_push(EntryKind::Air, air_key, air_id, b"BZAIR01-payload-data", &alloc), Ok(()));
-            assert_eq!(builder.try_push(EntryKind::Head, empty_key, empty_id, b"", &alloc), Ok(()));
+            assert_eq!(builder.try_push(EntryKind::PolyCode, poly_key, poly_id, b"poly-code-bytes", alloc), Ok(()));
+            assert_eq!(builder.try_push(EntryKind::Head, head_key, head_id, b"head-meta", alloc), Ok(()));
+            assert_eq!(builder.try_push(EntryKind::Air, air_key, air_id, b"BZAIR01-payload-data", alloc), Ok(()));
+            assert_eq!(builder.try_push(EntryKind::Head, empty_key, empty_id, b"", alloc), Ok(()));
             assert_eq!(builder.len(), 4);
 
             let encoded = with alloc = heap { builder.try_encode() }.expect("encode image");
@@ -768,8 +767,7 @@ mod tests {
     #[test]
     fn deterministic_byte_for_byte_regardless_of_insertion_order() {
         let heap = blaze_own::testing::heap().alloc();
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(heap, brand);
+        BrandedAlloc::scope(heap, |alloc| {
             let items: [(EntryKind, ItemKey, ContentId, &[u8]); 6] = [
                 (EntryKind::Head, ItemKey(10), sample_id(10), b"alpha"),
                 (EntryKind::Head, ItemKey(20), sample_id(20), b"beta-123"),
@@ -779,18 +777,18 @@ mod tests {
                 (EntryKind::PolyCode, ItemKey(77), sample_id(60), b"zeta-code-long"),
             ];
 
-            let mut fwd = LinearGuard::new(ToolchainImageBuilder::new(), |b| b.drop_with(&alloc));
+            let mut fwd = LinearGuard::new(ToolchainImageBuilder::new(), |b| b.drop_with(alloc));
             for &(k, key, id, payload) in items.iter() {
-                assert_eq!(fwd.try_push(k, key, id, payload, &alloc), Ok(()));
+                assert_eq!(fwd.try_push(k, key, id, payload, alloc), Ok(()));
             }
-            let mut rev = LinearGuard::new(ToolchainImageBuilder::new(), |b| b.drop_with(&alloc));
+            let mut rev = LinearGuard::new(ToolchainImageBuilder::new(), |b| b.drop_with(alloc));
             for &(k, key, id, payload) in items.iter().rev() {
-                assert_eq!(rev.try_push(k, key, id, payload, &alloc), Ok(()));
+                assert_eq!(rev.try_push(k, key, id, payload, alloc), Ok(()));
             }
-            let mut perm = LinearGuard::new(ToolchainImageBuilder::new(), |b| b.drop_with(&alloc));
+            let mut perm = LinearGuard::new(ToolchainImageBuilder::new(), |b| b.drop_with(alloc));
             for &idx in &[3usize, 0, 5, 2, 4, 1] {
                 let (k, key, id, payload) = items[idx];
-                assert_eq!(perm.try_push(k, key, id, payload, &alloc), Ok(()));
+                assert_eq!(perm.try_push(k, key, id, payload, alloc), Ok(()));
             }
 
             let (b1, b2, b3) = with alloc = heap {
@@ -808,12 +806,11 @@ mod tests {
     #[test]
     fn rejects_duplicate_entries_on_encode() {
         let heap = blaze_own::testing::heap().alloc();
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(heap, brand);
-            let mut builder = LinearGuard::new(ToolchainImageBuilder::new(), |b| b.drop_with(&alloc));
+        BrandedAlloc::scope(heap, |alloc| {
+            let mut builder = LinearGuard::new(ToolchainImageBuilder::new(), |b| b.drop_with(alloc));
             let k = ItemKey(0xCAFE);
-            assert_eq!(builder.try_push(EntryKind::Air, k, sample_id(1), b"a", &alloc), Ok(()));
-            assert_eq!(builder.try_push(EntryKind::Air, k, sample_id(2), b"b", &alloc), Ok(()));
+            assert_eq!(builder.try_push(EntryKind::Air, k, sample_id(1), b"a", alloc), Ok(()));
+            assert_eq!(builder.try_push(EntryKind::Air, k, sample_id(2), b"b", alloc), Ok(()));
             let result = with alloc = heap { builder.try_encode() };
             assert_eq!(result.err(), Some(ToolchainImageError::DuplicateEntry { kind: EntryKind::Air, key: k }));
         });
@@ -822,11 +819,10 @@ mod tests {
     #[test]
     fn rejects_corruption_truncation_bad_magic_and_unsorted_directory() {
         let heap = blaze_own::testing::heap().alloc();
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(heap, brand);
-            let mut builder = LinearGuard::new(ToolchainImageBuilder::new(), |b| b.drop_with(&alloc));
-            assert_eq!(builder.try_push(EntryKind::Head, ItemKey(1), sample_id(1), b"one", &alloc), Ok(()));
-            assert_eq!(builder.try_push(EntryKind::PolyCode, ItemKey(2), sample_id(2), b"two-bytes", &alloc), Ok(()));
+        BrandedAlloc::scope(heap, |alloc| {
+            let mut builder = LinearGuard::new(ToolchainImageBuilder::new(), |b| b.drop_with(alloc));
+            assert_eq!(builder.try_push(EntryKind::Head, ItemKey(1), sample_id(1), b"one", alloc), Ok(()));
+            assert_eq!(builder.try_push(EntryKind::PolyCode, ItemKey(2), sample_id(2), b"two-bytes", alloc), Ok(()));
             let mut base = with alloc = heap { builder.try_encode() }.expect("encode image");
             drop(builder);
 
@@ -879,9 +875,8 @@ mod tests {
     #[test]
     fn empty_image_round_trips() {
         let heap = blaze_own::testing::heap().alloc();
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(heap, brand);
-            let builder = LinearGuard::new(ToolchainImageBuilder::new(), |b| b.drop_with(&alloc));
+        BrandedAlloc::scope(heap, |alloc| {
+            let builder = LinearGuard::new(ToolchainImageBuilder::new(), |b| b.drop_with(alloc));
             let encoded = with alloc = heap { builder.try_encode() }.expect("encode empty image");
             drop(builder);
             let view = VerifiedToolchainImage::open(encoded.as_slice()).expect("open empty image");

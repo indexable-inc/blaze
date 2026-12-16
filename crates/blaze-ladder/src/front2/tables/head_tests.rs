@@ -33,7 +33,7 @@ use crate::front2::project::head_digest::{import_with_opaque_origins, opaque_ori
 use crate::front2::source::{Load, LoadedExpansion, Log, NamesSource, Records};
 use crate::guarded::{Covariant, dedup_sorted, guard};
 
-const CORE: &str = "#![no_core]
+pub(crate) const CORE: &str = "#![no_core]
 #![feature(no_core, lang_items)]
 pub mod marker {
     #[lang = \"pointee_sized\"]
@@ -80,7 +80,9 @@ pub struct Square(pub u32);
 pub enum Shape {
     Sq(Square),
     #[cold]
+    #[non_exhaustive]
     Pair(u32, u32),
+    #[non_exhaustive]
     Empty,
 }
 impl<T> Area for Rect<T>
@@ -141,18 +143,19 @@ pub fn longer<'a, 'b: 'a>(x: &'a u32, y: &'b u32) -> &'a u32 {
 
 /// World indexes: 0 `app` (the owner), 1 `core`.
 const APP_AT: usize = 0;
-pub(super) const CORE_AT: usize = 1;
+pub(crate) const CORE_AT: usize = 1;
 
 /// The fixture's texts: `app` is [`APP`], or an edit of it.
 struct Texts {
     app: &'static str,
+    core: &'static str,
 }
 
 impl SourceTexts<'static> for Texts {
     fn read(&self, krate: usize, path: &str) -> Option<&'static str> {
         match (krate, path) {
             (APP_AT, "/app/lib.rs") => Some(self.app),
-            (CORE_AT, "/core/lib.rs") => Some(CORE),
+            (CORE_AT, "/core/lib.rs") => Some(self.core),
             _ => None,
         }
     }
@@ -232,13 +235,18 @@ pub(crate) fn world_of(app: &'static str) -> (Src, Option<LibKey>, &'static blaz
 }
 
 fn paired_world(app: &'static str) -> (&'static Names<'static>, Src, &'static blaze_mem::Frame) {
+    paired_world_with_core(app, CORE)
+}
+
+/// Keep the same records pipeline when a test needs declarations in the dependency.
+pub(crate) fn paired_world_with_core(app: &'static str, core: &'static str) -> (&'static Names<'static>, Src, &'static blaze_mem::Frame) {
     let g = a();
     let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the records reader's frame");
     let frame: &'static blaze_mem::Frame = blaze_own::Box::leak_static(blaze_own::Box::new_in(frame, g));
     let bump = frame.alloc(blaze_own::Erased::new(frame)).bump();
     let crates = [input("app", "/app/lib.rs", &[("core", CORE_AT)]), input("core", "/core/lib.rs", &[])];
     let sysroot = Sysroot { core: Some(CrateId(CORE_AT as u32)), ..Sysroot::default() };
-    let solved = resolve_crates(&crates, sysroot, &Texts { app }, &Serial, bump).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
+    let solved = resolve_crates(&crates, sysroot, &Texts { app, core }, &Serial, bump).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let solved: &'static Names<'static> = blaze_own::Box::leak_static(blaze_own::Box::new_in(solved, g));
     let crates = solved.crates();
     let kept = Kept {
@@ -1010,10 +1018,22 @@ fn a_seeded_store_answers_every_ctor_lookup_as_lowering() {
         let shape = row.variants.iter().any(|v| v.name == blaze_typeck::Name::of("Pair"));
         assert_eq!(row.non_exhaustive, shape, "only Shape is non-exhaustive");
         assert_eq!(s.non_exhaustive, row.non_exhaustive, "frozen ADT {adt:?}'s non-exhaustive flag");
+        assert_eq!(s.variant_non_exhaustive[..], row.variant_non_exhaustive[..]);
+        for (at, field) in row.fields.iter().enumerate() {
+            assert_eq!(s.field_index.0.get(&field.name), row.field_index.0.get(&field.name));
+            if row.kind != blaze_typeck::AdtKind::Enum {
+                assert_eq!(s.field_index.0.get(&field.name), Some(&at));
+            }
+        }
         adts += 1;
         for (v, sv) in row.variants.iter().zip(s.variants.iter()) {
             assert_eq!(v, sv, "ORACLE: ADT {adt:?}'s variant");
             assert_eq!(sv.is_cold, sv.name == blaze_typeck::Name::of("Pair"), "only Shape::Pair is cold");
+            if shape {
+                let marked = v.name != blaze_typeck::Name::of("Sq");
+                assert_eq!(lowered.variant_non_exhaustive.get(&v.key), Some(&(*adt, marked, v.ctor)));
+                assert_eq!(seeded.variant_non_exhaustive.get(&v.key), Some(&(*adt, marked, v.ctor)));
+            }
             let at = HeadAt::Ctor(v.key);
             match (lowered.ctors.contains_key(&v.key), seeded.ctors.contains_key(&v.key)) {
                 (false, false) => continue,
