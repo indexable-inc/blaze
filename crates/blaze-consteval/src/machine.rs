@@ -351,6 +351,16 @@ pub struct Settle<'a> {
     stack: Vec<Need, Alloc<'a>>,
     alloc: Alloc<'a>,
     depth: u32,
+    parked: Option<blaze_own::Box<Parked<'a>, Alloc<'a>>>,
+}
+
+/// Only the root may stay live across a miss. All its dependencies reuse the
+/// unit's other workspace, so memory cannot grow by one machine per cycle edge.
+struct Parked<'a> {
+    work: Work<Alloc<'a>>,
+    limits: Limits,
+    steps: u64,
+    result_align: u8,
 }
 
 impl<'a> Settle<'a> {
@@ -358,7 +368,58 @@ impl<'a> Settle<'a> {
     pub fn new(root: Need, depth: u32, alloc: Alloc<'a>) -> Settle<'a> {
         let mut stack = Vec::new_in(alloc);
         stack.push(root);
-        Settle { stack, alloc, depth }
+        Settle { stack, alloc, depth, parked: None }
+    }
+
+    /// Evaluate the current need in one unit, retaining a table initializer's
+    /// prefix across missing records. The world must grow monotonically and
+    /// keep the same code, layouts and ground table throughout this settlement.
+    /// Drivers recording inputs separately on every attempt use [`value_of`]
+    /// so a final attempt observes all the reads.
+    pub fn evaluate<W: ConstWorld, L: Layout>(
+        &mut self,
+        world: &W,
+        layout: &mut L,
+        codes: &mut Codes<Alloc<'a>>,
+        ground: &mut PortableTys<'_>,
+        limits: Limits,
+    ) -> Result<Outcome<'a>, ConstError<'a>> {
+        let Need { item, args, .. } = self.next().expect("a current need");
+        let alloc = self.alloc;
+        if self.stack.len() != 1 {
+            return value_of(world, layout, codes, item, args, ground, limits, alloc);
+        }
+        let Codes { table, work } = codes;
+        let mut parked = self.parked.take().filter(|p| p.limits == limits);
+        let mut m = match parked.as_mut() {
+            None => Machine::new(world, layout, ground, limits, alloc, work),
+            Some(p) => {
+                let Parked { work, steps, result_align, .. } = &mut **p;
+                let mut m = Machine::with_work(world, layout, ground, limits, alloc, work);
+                m.steps = *steps;
+                m.result_align = *result_align;
+                m
+            }
+        };
+        match m.evaluate(table, item, args) {
+            Ok(record) => Ok(Answer::Done(record)),
+            Err(Stop::Refused(refusal)) => Err(ConstError { constant: item, at: m.at, refusal }),
+            Err(Stop::Need(n)) => {
+                if m.retry_const {
+                    // Charge the missing operation only once, when it succeeds.
+                    let steps = m.steps - 1;
+                    let result_align = m.result_align;
+                    let mut p = parked.unwrap_or_else(|| blaze_own::Box::new_in(Parked {
+                        work: core::mem::replace(work, Work::new_in(alloc)),
+                        limits, steps, result_align,
+                    }, alloc));
+                    p.steps = steps;
+                    p.result_align = result_align;
+                    self.parked = Some(p);
+                }
+                Ok(Answer::Need(n))
+            }
+        }
     }
 
     /// The constant to evaluate now; `None` when the root is done.
@@ -788,6 +849,10 @@ struct Machine<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator +
     result_align: u8,
     /// Parked stop when `step` returns `Flow::Stop`.
     error: Option<Stop<'a>>,
+    /// Even a returned callee can leave reads and literal pointers keyed by
+    /// its code slot. Pending slots can be replaced between evaluations.
+    stable_prefix: bool,
+    retry_const: bool,
     plant: Plant,
 }
 
@@ -795,6 +860,10 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
     /// A machine borrowing `work` in place, emptied (every evaluation starts from nothing).
     fn new(world: &'w W, layout: &'l mut L, ground: &'g mut PortableTys<'t>, limits: Limits, alloc: Alloc<'a>, work: &'wk mut Work<K>) -> Self {
         work.reset(limits.memory);
+        Self::with_work(world, layout, ground, limits, alloc, work)
+    }
+
+    fn with_work(world: &'w W, layout: &'l mut L, ground: &'g mut PortableTys<'t>, limits: Limits, alloc: Alloc<'a>, work: &'wk mut Work<K>) -> Self {
         Machine {
             world,
             layout,
@@ -807,6 +876,8 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             result: Val::Zst,
             result_align: 0,
             error: None,
+            stable_prefix: true,
+            retry_const: false,
             plant: Plant::None,
         }
     }
@@ -827,13 +898,23 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
 
     fn evaluate<A: Allocator + Copy>(&mut self, codes: &mut CodeTable<A>, item: ItemKey, args: List) -> R<'a, ConstRecord<Alloc<'a>>> {
         codes.begin_evaluation();
-        let ci = self.code(codes, item, args, &[])?;
+        let ci = match self.work.frames.first() {
+            Some(frame) => frame.code,
+            None => {
+                let ci = self.code(codes, item, args, &[])?;
+                // A recompile's one-time fuel charge disappears on replay.
+                self.stable_prefix &= self.steps == 0;
+                ci
+            }
+        };
         let (code_id, ret) = {
             let c = &codes.list[ci as usize];
             (c.code_id, c.ret)
         };
         let key = RecordKey::of(instance_key(code_id, args, self.ground.view(), self.alloc).map_err(|_| malformed("an instance's arguments past the ground table"))?);
-        self.enter(codes, ci, 0, 0)?;
+        if self.work.frames.is_empty() {
+            self.enter(codes, ci, 0, 0)?;
+        }
         let v = self.run(codes)?;
         let held = match self.world.is_static(item) {
             true => Held::Static,
@@ -927,6 +1008,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         let c = &codes.list[ci as usize];
         // What the code read, once per evaluation: its body, and the records its compile read.
         if self.work.entered.insert(ci) {
+            self.stable_prefix &= c.complete;
             self.world.entered_body(c.item);
             self.read_add(c.hash);
             for &r in c.reads.iter() {
@@ -978,6 +1060,13 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                     Flow::Moved => continue 'frame,
                     Flow::Done => return Ok(self.result),
                     Flow::Stop => {
+                        // Const checks the record before changing machine state.
+                        // Never resume pending code (its ops can be replaced),
+                        // suspended calls or instructions with partial effects.
+                        self.retry_const &= top == 0 && self.stable_prefix && code.consts.len() > 1;
+                        if self.retry_const {
+                            self.work.frames[top] = f;
+                        }
                         self.at = Some(At { body: code.item, range: code.at.get(f.pc as usize).copied().unwrap_or_default() });
                         return Err(self.error.take().unwrap_or_else(|| malformed("stopped with no error")));
                     }
@@ -1542,7 +1631,9 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             for &(_, t) in arg_regs {
                 param_tys.push(t);
             }
+            let before = self.steps;
             let ci = self.code(codes, item, args, &param_tys)?;
+            self.stable_prefix &= self.steps == before;
             codes.list[f.code as usize].calls[k as usize].link.set(ci);
             ci
         };
@@ -1981,7 +2072,10 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             return Ok(Place::of(Pointer { alloc: id, offset: 0 }));
         }
         let world = self.world;
-        let rec = world.record(key).map_err(|_| Stop::Need(Need { kind: NeedKind::Value, item, args }))?;
+        let Ok(rec) = world.record(key) else {
+            self.retry_const = true;
+            return Err(Stop::Need(Need { kind: NeedKind::Value, item, args }));
+        };
         self.read_add(key.0);
         let id = self.decode(rec, None)?;
         self.work.decoded.insert(key, id);

@@ -274,6 +274,55 @@ fn aggregates_built_and_read() {
     assert_eq!(ps.data.allocs[0].bytes.as_slice(), &[0xFF, 0xFF, 0xFF, 0xFF, 2, 0, 0, 0], "a struct's record is its bytes in layout order");
 }
 
+#[test]
+fn cold_table_reads_each_taken_constant_once_after_its_miss() {
+    let mut w = world();
+    w.konst("A", "u8", "1");
+    w.konst("B", "u8", "2");
+    w.konst("C", "u8", "3");
+    w.konst("D", "u8", "4");
+    w.konst("DEAD", "u8", "1 / 0");
+    w.konst("TABLE", "[u8; 5]", "[A, B, C, D, if A == 1 { C } else { DEAD }]");
+    w.build();
+    let cold = w.eval("TABLE").expect("cold table");
+    assert_eq!(cold.data.allocs[0].bytes.as_slice(), &[1, 2, 3, 4, 3]);
+    let reads: StdVec<_> = cold.reads.iter().copied().collect();
+    assert_eq!(w.records(), 5, "the untaken branch must stay cold");
+    assert_eq!(w.record_lookups.get(), 8, "one miss and one hit per distinct dependency");
+    // Keep only the dependencies warm. The fixture returns the first stored
+    // record for a key, so retaining TABLE would compare it to itself.
+    w.clear_records();
+    for name in ["A", "B", "C", "D"] {
+        w.eval(name).expect("warm dependency");
+    }
+    w.record_lookups.set(0);
+    let warm = w.eval("TABLE").expect("warm table");
+    assert_eq!(warm.data.allocs[0].bytes.as_slice(), &[1, 2, 3, 4, 3]);
+    assert_eq!(warm.reads.as_slice(), reads.as_slice());
+    assert_eq!(w.record_lookups.get(), 4);
+
+    // Find the exact uninterrupted instruction budget without pinning an
+    // opcode count. Cold settlement must neither reset fuel nor charge retries.
+    let minimum = (1..=128).find(|&steps| {
+        w.limits.steps = steps;
+        match w.eval("TABLE") {
+            Ok(_) => true,
+            Err(e) => {
+                assert!(matches!(e.refusal, Refusal::StepLimit { limit } if limit == steps));
+                false
+            }
+        }
+    }).expect("the small table must finish in 128 steps");
+    w.clear_records();
+    w.limits.steps = minimum - 1;
+    let err = w.eval("TABLE").expect_err("cold prefix still costs fuel");
+    assert_eq!(err.constant, w.key("TABLE"));
+    assert!(matches!(err.refusal, Refusal::StepLimit { limit } if limit == minimum - 1));
+    w.clear_records();
+    w.limits.steps = minimum;
+    w.eval("TABLE").expect("cold misses cost no extra fuel");
+}
+
 /// The Reference, "Constant items": a constant's value is copied where it is used; a
 /// reference to a constant's value points into its record ("constant promotion"), and a read
 /// through it gives the value.
@@ -1771,6 +1820,11 @@ fn overloaded_deref_and_deref_mut_in_constants() {
     w.konst("NON_CONST", "u32", "{ let n = NonConstWrap { v: 5 }; *n }");
     // 6. Separate constant to check `FnTraitMethod::Absent` (`Final` refusal caches its code).
     w.konst("ABSENT_CHECK", "u32", "{ let x = Wrap { inner: Point { x: 1, y: 2 } }; x.x }");
+    w.const_fn("maybe_read", &[("take", "bool")], "u32",
+        "{ if take { let x = Wrap { inner: Point { x: 1, y: 2 } }; x.x } else { 3 } }");
+    w.konst("LEFT", "u32", "4");
+    w.konst("RIGHT", "u32", "5");
+    w.konst("PENDING_PREFIX", "u32", "maybe_read(false) + LEFT + RIGHT");
     w.build();
 
     // First verify `FnTraitMethod::Absent` refuses cleanly.
@@ -1780,6 +1834,11 @@ fn overloaded_deref_and_deref_mut_in_constants() {
     // Next verify `FnTraitMethod::Pending { trait_ }` returns `Refusal::Missing { item: trait_ }`
     // and recompiles cleanly once loaded.
     w.deref = crate::FnTraitMethod::Pending { trait_: deref_tr };
+    // The call returns, but its untaken arm leaves replaceable code. Both
+    // misses must restart the root, so LEFT is looked up again after RIGHT.
+    w.record_lookups.set(0);
+    assert_eq!(eval_int(&mut w, "PENDING_PREFIX"), Ok(12));
+    assert_eq!(w.record_lookups.get(), 5);
     let e = w.eval("AUTODEREF").expect_err("pending deref_method must return Missing");
     assert!(matches!(e.refusal, Refusal::Missing { item, .. } if item == deref_tr), "expected Missing(Deref), got {:?}", e.refusal);
 

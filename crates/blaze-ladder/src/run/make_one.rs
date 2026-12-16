@@ -942,6 +942,8 @@ pub struct TypeRecordPeak {
     pub owner: ItemKey,
     pub source: crate::seam::TypeRecordSource,
     pub ns: u64,
+    pub rounds: u32,
+    pub rounds_ns: u64,
 }
 
 /// Successful regular bodies in [`MakeSizes::build`]. Generated shims and
@@ -963,9 +965,17 @@ pub struct LowerBreakdown {
     pub type_record_count: u64,
     pub type_record_peak: Option<TypeRecordPeak>,
     pub table_facts: core::time::Duration,
+    pub fact_consts: core::time::Duration,
+    pub fact_statics: core::time::Duration,
     pub consts: core::time::Duration,
     pub coro_lay: core::time::Duration,
     pub resolve_refs: core::time::Duration,
+    /// Included in resolve_refs, across all attempts.
+    pub vtables: core::time::Duration,
+    pub seal_reads: core::time::Duration,
+    /// Between resolution attempts. Includes checks triggered by missing owners.
+    pub ref_fills: core::time::Duration,
+    pub ref_retries: u64,
     pub regular: RegularBuild,
 }
 
@@ -977,10 +987,14 @@ impl LowerBreakdown {
         if let Some(source) = t.type_record_source {
             self.type_record_count += 1;
             if self.type_record_peak.is_none_or(|peak| t.type_record_ns > peak.ns) {
-                self.type_record_peak = Some(TypeRecordPeak { owner, source, ns: t.type_record_ns });
+                self.type_record_peak = Some(TypeRecordPeak {
+                    owner, source, ns: t.type_record_ns, rounds: t.rounds, rounds_ns: t.rounds_ns,
+                });
             }
         }
         self.table_facts += core::time::Duration::from_nanos(t.table_facts_ns);
+        self.fact_consts += core::time::Duration::from_nanos(t.fact_consts_ns);
+        self.fact_statics += core::time::Duration::from_nanos(t.fact_statics_ns);
     }
 }
 
@@ -1707,6 +1721,8 @@ struct RefGaps<'f> {
     seen: Covariant<'f, CapSet<RefGapKey>>,
     first_ask: Option<RunError>,
     missing_objects: Covariant<'f, CapVec<(ItemKey, RunError)>>,
+    // The missing row can differ from the shim instance shown on failure.
+    // Capture names before recovery can change the available body-local heads.
     untabled: Covariant<'f, CapVec<(ItemKey, RunError)>>,
     /// Unchecked opaque/closure/coroutine owners discovered while resolving Phase 2 refs/vtables.
     unchecked_owners: Covariant<'f, CapVec<(Option<ItemKey>, ItemKey, RunError)>>,
@@ -1715,10 +1731,10 @@ struct RefGaps<'f> {
 }
 
 impl<'f> RefGaps<'f> {
-    fn record_untabled(&mut self, key: ItemKey, refusal: RunError, scratch: Alloc<'f>) {
-        with alloc = scratch {
+    fn record_untabled(&mut self, key: ItemKey, refusal: impl FnOnce() -> RunError) {
+        with alloc = self.untabled.get().1 {
             if self.seen.insert(RefGapKey::Untabled(key)) {
-                self.untabled.push((key, refusal));
+                self.untabled.push((key, refusal()));
             }
         }
     }
@@ -3108,6 +3124,7 @@ fn run_resolve_and_emit_phase2<'a, 'f, P: FrontEnd, T: Typing<P>, A: core::alloc
         match phase_step? {
             Phase2::Done => return Ok(()),
             Phase2::Needs(mut gaps) => {
+                let fill_from = core.work.clock.map(|c| c.now());
                 let mut made_any = false;
                 let mut unrecovered: Option<RunError> = None;
                 if let Some(e) = gaps.first_ask {
@@ -3132,11 +3149,7 @@ fn run_resolve_and_emit_phase2<'a, 'f, P: FrontEnd, T: Typing<P>, A: core::alloc
                 gaps.untabled.reverse();
                 while let Some((key, refusal)) = gaps.untabled.pop() {
                     *owners += 1;
-                    if *owners > MOST_HELD_COROUTINES {
-                        return Err(refusal);
-                    }
-                    let first_attempt = with alloc = fn_alloc { tried_table.0.insert(key) };
-                    if !first_attempt {
+                    if *owners > MOST_HELD_COROUTINES || !(with alloc = fn_alloc { tried_table.0.insert(key) }) {
                         return Err(refusal);
                     }
                     if program.head_row(key)?.is_some() {
@@ -3169,6 +3182,11 @@ fn run_resolve_and_emit_phase2<'a, 'f, P: FrontEnd, T: Typing<P>, A: core::alloc
                         return Err(e);
                     }
                     return Err(RunError::OneBody { key: tabled, why: "phase 2 reported missing facts without making progress" });
+                }
+                if let (Some(c), Some(from)) = (core.work.clock, fill_from) {
+                    let times = &mut core.work.times.lower_breakdown;
+                    times.ref_fills += c.now().saturating_sub(from);
+                    times.ref_retries += 1;
                 }
             }
         }
@@ -5292,7 +5310,9 @@ fn resolve_and_emit_phase<'a, 'f, P: FrontEnd, A: core::alloc::Allocator + Copy>
         ) {
             Ok(Named1::Instance(symbol)) => with alloc = fn_alloc { funcs.push(Callee::Symbol(symbol)) },
             Ok(Named1::C(c_name)) => with alloc = fn_alloc { funcs.push(Callee::C(c_name)) },
-            Ok(Named1::Untabled(key, refusal)) => gaps.record_untabled(key, refusal, fn_alloc),
+            Ok(Named1::Untabled(key, callee)) => gaps.record_untabled(key, || callee_refusal(
+                program, name(), instance.args, callee, crate::callee_shown::CalleeGap::NotTabled, work.ground.view(),
+            )),
             Ok(Named1::NeedPoly(key)) => {
                 with alloc = fn_alloc {
                     if gaps.seen.insert(RefGapKey::Poly(key)) {
@@ -5304,7 +5324,9 @@ fn resolve_and_emit_phase<'a, 'f, P: FrontEnd, A: core::alloc::Allocator + Copy>
         }
     }
     let mut vtable_data = Covariant::new(CapVec::new(), fn_alloc);
+    let vtable_from = work.clock.filter(|_| !built.vtables.is_empty()).map(|c| c.now());
     for &want in built.vtables.iter() {
+        let before = reach.tables.len();
         match vtable_rows(
             program,
             &asking,
@@ -5315,15 +5337,24 @@ fn resolve_and_emit_phase<'a, 'f, P: FrontEnd, A: core::alloc::Allocator + Copy>
             i,
             instance.args,
             want,
-            &mut |k, e| gaps.record_untabled(k, e, fn_alloc),
+            &mut gaps,
             &mut vtable_data,
         ) {
             Ok(()) => {}
-            Err(e) => gaps.record(e, fn_alloc)?,
+            Err(e) => {
+                gaps.record(e, fn_alloc)?;
+                // Another root may reach this failed supertable before a
+                // different failing sibling. Preserve the traversal's first error.
+                reach.rewind_tables(before);
+            }
         }
     }
     if let (Some(c), Some(from)) = (work.clock, resolve_from) {
-        work.times.lower_breakdown.resolve_refs += c.now().saturating_sub(from);
+        let end = c.now();
+        work.times.lower_breakdown.resolve_refs += end.saturating_sub(from);
+        if let Some(start) = vtable_from {
+            work.times.lower_breakdown.vtables += end.saturating_sub(start);
+        }
     }
     if !gaps.is_empty() {
         return Ok(Phase2::Needs(gaps));
@@ -5434,7 +5465,9 @@ fn resolve_and_emit_phase<'a, 'f, P: FrontEnd, A: core::alloc::Allocator + Copy>
             let read_list = work.reads.seal(&mut work.ground, fn_alloc)
                 .map_err(|error| RunError::CodeRecord { function: name(), error: CodeRecordError::Reads(error) })?;
             if let (Some(c), Some(from)) = (work.clock, seal_from) {
-                work.times.lower_breakdown.resolve_refs += c.now().saturating_sub(from);
+                let elapsed = c.now().saturating_sub(from);
+                work.times.lower_breakdown.resolve_refs += elapsed;
+                work.times.lower_breakdown.seal_reads += elapsed;
             }
             let emitted_from = work.clock.map(|c| c.now());
             // A matching record can have different incremental dependencies.
@@ -5549,6 +5582,8 @@ struct Reach<'a> {
     rows: Covariant<'a, CapVec<(ItemKey, usize, usize)>>,
     seen: Covariant<'a, CapSet<(ItemKey, [u8; 32])>>,
     text: Covariant<'a, CapVec<u8>>,
+    tables: Covariant<'a, blaze_hash::cap::OrderMap<VtableRef, ()>>,
+    shapes: Covariant<'a, CapMap<ItemKey, Shape<'a>>>,
     carried_symbols: Covariant<'a, CapSet<[u8; 32]>>,
     scratch: EntryBuffer<'a>,
 }
@@ -5559,9 +5594,37 @@ impl<'a> Reach<'a> {
             rows: Covariant::new(CapVec::new(), alloc),
             seen: Covariant::new(CapSet::new(), alloc),
             text: Covariant::new(CapVec::new(), alloc),
+            tables: Covariant::new(blaze_hash::cap::OrderMap::new(), alloc),
+            shapes: Covariant::new(CapMap::new(), alloc),
             carried_symbols: Covariant::new(CapSet::new(), alloc),
             scratch: EntryBuffer::new(CapVec::new(), alloc),
         }
+    }
+
+    fn rewind_tables(&mut self, before: usize) {
+        while self.tables.len() > before {
+            self.tables.pop().expect("a table was visited after the checkpoint");
+        }
+    }
+
+    /// Roots and their supertables share a traversal only within one attempt.
+    /// The shape depends on the principal alone. Concrete arguments and witness
+    /// masks still distinguish tables. A retry rebuilds both sets and the read log.
+    fn visit_table<'w>(
+        &mut self, table: VtableRef, facts: impl Fn(ItemKey) -> Option<blaze_build::vtable::ObjectTrait<'w>>,
+    ) -> Result<Option<&Shape<'a>>, blaze_build::vtable::VtableError> {
+        use blaze_hash::cap::Entry;
+        let alloc = self.shapes.get().1;
+        let repeated = with alloc = alloc { self.tables.insert(table, ()).is_some() };
+        if repeated {
+            return Ok(None);
+        }
+        let entry = with alloc = alloc { self.shapes.entry(table.principal) };
+        let shape = match entry {
+            Entry::Occupied(slot) => slot.into_mut(),
+            Entry::Vacant(slot) => slot.insert(Shape::of(table.principal, facts, alloc)?),
+        };
+        Ok(Some(shape))
     }
 
     fn declarations(&self) -> impl Iterator<Item = Declared<'_>> {
@@ -5613,8 +5676,8 @@ enum Named1<'p> {
     /// The fn a trait's fn resolved to (the selected impl's) is tabled by no row yet: a lazy
     /// front end tables a body's callees as the body names them, and an impl's fn a call
     /// reaches only at ground arguments (`Future::poll` of an `.await`ed future) is named by
-    /// no body. [`run_resolve_and_emit_phase2`] has it checked; `.1` is the refusal if that tables no row.
-    Untabled(ItemKey, RunError),
+    /// no body. [`run_resolve_and_emit_phase2`] recovers the row or reports the instance in `.1`.
+    Untabled(ItemKey, Instance),
     /// A generic callee needs its polymorphization usage summary computed before deciding whether
     /// to canonicalize this call site.
     NeedPoly(ItemKey),
@@ -5666,13 +5729,11 @@ fn name_ref<'p, 'f, P: FrontEnd>(
     // passed as a zero-sized value, named by no body's callees (fn_shim.rs `untabled_owner`).
     // Checked, which tables its row, then this instance made again: the shim is declared then.
     if let Some(owner) = crate::fn_shim::untabled_owner(program, adts, called, ground).map_err(shim_refused)? {
-        let refusal = callee_refusal(program, name(), at, owner, crate::callee_shown::CalleeGap::NotTabled, ground.view());
-        return Ok(Named1::Untabled(owner.item, refusal));
+        return Ok(Named1::Untabled(owner.item, owner));
     }
     let mut declare_shim = |item: ItemKey, ground: &PortableTys<'static>| -> Result<Named1<'p>, RunError> {
         let Some(c) = program.fn_index(item) else {
-            let refusal = callee_refusal(program, name(), at, called, crate::callee_shown::CalleeGap::NotTabled, ground.view());
-            return Ok(Named1::Untabled(item, refusal));
+            return Ok(Named1::Untabled(item, called));
         };
         reach.declare(asking.front.cache, program.function(c).key, called, ground).map(Named1::Instance).map_err(|e| named(e, called, ground))
     };
@@ -5725,8 +5786,7 @@ fn name_ref<'p, 'f, P: FrontEnd>(
         // caller's check does not table as a callee (bstd `main!`'s `guest::start(table,
         // hosted)`: the local `hosted` passed as a fn item, hello world's stop of 2026-11-17
         // g080047). A fn a check of it tables no row for is refused when met again.
-        let refusal = callee_refusal(program, name(), at, callee, crate::callee_shown::CalleeGap::NotTabled, ground.view());
-        return Ok(Named1::Untabled(callee.item, refusal));
+        return Ok(Named1::Untabled(callee.item, callee));
     };
     let target = program.function(c);
     if asking.foreign_fn(c).is_some() {
@@ -5791,8 +5851,7 @@ fn name_ref<'p, 'f, P: FrontEnd>(
             PolyCalleeStep::Use(inst) => inst,
             PolyCalleeStep::NeedPoly(key) => return Ok(Named1::NeedPoly(key)),
             PolyCalleeStep::Untabled(key) => {
-                let refusal = callee_refusal(program, name(), at, Instance { item: key, args: List::EMPTY }, crate::callee_shown::CalleeGap::NotTabled, ground.view());
-                return Ok(Named1::Untabled(key, refusal));
+                return Ok(Named1::Untabled(key, Instance { item: key, args: List::EMPTY }));
             }
         };
         return reach.declare(asking.front.cache, target.key, callee, ground).map(Named1::Instance).map_err(|e| named(e, callee, &*ground));
@@ -8618,7 +8677,7 @@ fn vtable_rows<'f, P: FrontEnd>(
     i: usize,
     at: List,
     want: VtableRef,
-    on_untabled: &mut impl FnMut(ItemKey, RunError),
+    gaps: &mut RefGaps<'f>,
     data: &mut CapVec<(blaze_code::record::Symbol, EncodedRecord<'f>)>,
 ) -> Result<(), RunError> {
     let world = asking.world();
@@ -8637,15 +8696,13 @@ fn vtable_rows<'f, P: FrontEnd>(
         e => sym(e),
     };
     let mut todo = guard(CapVec::new(), alloc);
-    let mut seen = guard(CapSet::new(), alloc);
     with alloc = alloc {
         todo.0.push(want);
     }
     while let Some(t) = todo.0.pop() {
-        if !(with alloc = alloc { seen.0.insert(t) }) {
+        let Some(shape) = reach.visit_table(t, |k| adts.object_trait(k)).map_err(|e| fail(VtableFail::Shape(e)))? else {
             continue;
-        }
-        let shape = Shape::of(t.principal, |k| adts.object_trait(k), alloc).map_err(|e| fail(VtableFail::Shape(e)))?;
+        };
         let id = {
             let mut cx = LayoutCx { ground: &mut *ground, facts: adts, scratch: alloc };
             layouts.of(t.concrete, &mut cx).map_err(|e| fail(VtableFail::Layout(e)))?
@@ -8675,7 +8732,7 @@ fn vtable_rows<'f, P: FrontEnd>(
         let args = ground.view().list(t.args).map_err(|_| full())?;
         let targs = with alloc = alloc { guard(CapVec::from_slice(args), alloc) };
         let witness = t.slot_mask.map(|mask| (mask, layout));
-        let table = Vtable::build(&shape, t.concrete, targs.0.as_slice(), size, align, glue, witness, &mut *ground, adts, alloc, alloc).map_err(|e| fail(VtableFail::Build(e)))?;
+        let table = Vtable::build(shape, t.concrete, targs.0.as_slice(), size, align, glue, witness, &mut *ground, adts, alloc, alloc).map_err(|e| fail(VtableFail::Build(e)))?;
         // The table's datum (code_records.rs `VtableDatum`): its bytes as built (the header's
         // size and alignment, every address word 0), each address word a target by symbol.
         let mut datum = blaze_code::datum::Datum::new_in(blaze_code::datum::Place::ReadOnly, 3, alloc);
@@ -8725,8 +8782,9 @@ fn vtable_rows<'f, P: FrontEnd>(
             // A `dyn Fn*` made from a fn item (or a closure) whose item no row tables yet: as
             // `name_ref`'s, checked and the instance made again (fn_shim.rs `untabled_owner`).
             if let Some(owner) = crate::fn_shim::untabled_owner(program, adts, f, ground).map_err(shim_refused)? {
-                let refusal = callee_refusal(program, name(), at, owner, crate::callee_shown::CalleeGap::VtableWord, ground.view());
-                on_untabled(owner.item, refusal);
+                gaps.record_untabled(owner.item, || callee_refusal(
+                    program, name(), at, owner, crate::callee_shown::CalleeGap::VtableWord, ground.view(),
+                ));
                 whole = false;
                 continue;
             }
@@ -8737,9 +8795,11 @@ fn vtable_rows<'f, P: FrontEnd>(
                     Err(error) => return Err(resolve_refusal(program, adts, ground, name(), f, error)),
                 },
             };
-            let refusal = || callee_refusal(program, name(), at, Instance { item, args }, crate::callee_shown::CalleeGap::VtableWord, ground.view());
+            let target = Instance { item, args };
             let Some(c) = program.fn_index(item) else {
-                on_untabled(item, refusal());
+                gaps.record_untabled(item, || callee_refusal(
+                    program, name(), at, target, crate::callee_shown::CalleeGap::VtableWord, ground.view(),
+                ));
                 whole = false;
                 continue;
             };
@@ -8747,9 +8807,8 @@ fn vtable_rows<'f, P: FrontEnd>(
             // be a method of. Logged with the calls' (`ForeignFn`) all the same.
             asking.foreign_fn(c);
             if !bodied(program, asking.checked(), c) {
-                return Err(refusal());
+                return Err(callee_refusal(program, name(), at, target, crate::callee_shown::CalleeGap::VtableWord, ground.view()));
             }
-            let target = Instance { item, args };
             let inst = match by_value_shim {
                 true => blaze_build::vtable_shim_instance(target, ground).map_err(|e| fail(VtableFail::Build(e)))?,
                 false => target,
@@ -9656,7 +9715,7 @@ impl<'n, G: Grant, T: Typing<RecordsProgram<'n>>> Maker<'n, G, T> {
             loop {
                 reach = Reach::new_in(fn_alloc);
                 vtable_data.clear();
-                let mut untabled = guard(CapVec::new(), fn_alloc);
+                let mut gaps = RefGaps::new_in(fn_alloc);
                 let step = core.with_bodies(item, fn_alloc, |bodies, work| {
                     work.reads.clear();
                     let asking = Asking::new(&*program, 0, &work.langs, bodies, &work.query_cache, &work.reads);
@@ -9673,11 +9732,7 @@ impl<'n, G: Grant, T: Typing<RecordsProgram<'n>>> Maker<'n, G, T> {
                             0,
                             List::EMPTY,
                             want,
-                            &mut |k, e| {
-                                if !untabled.0.iter().any(|(x, _)| *x == k) {
-                                    with alloc = fn_alloc { untabled.0.push((k, e)) };
-                                }
-                            },
+                            &mut gaps,
                             &mut vtable_data,
                         ) {
                             res = Err(e);
@@ -9708,9 +9763,9 @@ impl<'n, G: Grant, T: Typing<RecordsProgram<'n>>> Maker<'n, G, T> {
                         ensure_unchecked_owner(program, &mut self.typing, core, &mut self.checks, 0, opaque, owner, fn_alloc)?;
                     }
                     Err(e) => return Err(e),
-                    Ok(()) if !untabled.0.is_empty() => {
-                        untabled.0.reverse();
-                        while let Some((key, refusal)) = untabled.0.pop() {
+                    Ok(()) if !gaps.untabled.is_empty() => {
+                        gaps.untabled.reverse();
+                        while let Some((key, refusal)) = gaps.untabled.pop() {
                             owners += 1;
                             if owners > MOST_HELD_COROUTINES || core.asked.contains_key(&key) {
                                 return Err(refusal);
@@ -10070,14 +10125,18 @@ mod ask_progress_tests {
             (4, TypeRecordSource::InlineFor, 1),
         ] {
             times.add_check(ItemKey(owner), CheckTimings {
-                type_record_source: Some(source), type_record_ns: ns, ..CheckTimings::default()
+                type_record_source: Some(source),
+                type_record_ns: ns,
+                rounds: if source == TypeRecordSource::Check { 3 } else { 0 },
+                rounds_ns: if source == TypeRecordSource::Check { 9 } else { 0 },
+                ..CheckTimings::default()
             });
         }
         times.add_check(ItemKey(5), CheckTimings::default());
         assert_eq!(times.type_record.as_nanos(), 20);
         assert_eq!(times.type_record_count, 4);
         assert_eq!(times.type_record_peak, Some(super::TypeRecordPeak {
-            owner: ItemKey(2), source: TypeRecordSource::Check, ns: 12,
+            owner: ItemKey(2), source: TypeRecordSource::Check, ns: 12, rounds: 3, rounds_ns: 9,
         }));
     }
 
@@ -11888,6 +11947,57 @@ pub extern "C" fn main() -> i32 {
             entry_b.as_slice(),
             "worker B hitting SharedLazyFront caches must produce byte-identical code entry (Rule 25)"
         );
+    }
+
+    #[test]
+    fn vtable_fanout_shares_shapes_and_deduplicates_exact_tables_per_attempt() {
+        use blaze_build::vtable::{ObjectTrait, VtableRef};
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let queries = core::cell::Cell::new(0);
+        let facts = |_: ItemKey| {
+            queries.set(queries.get() + 1);
+            Some(ObjectTrait {
+                supers: &[], tys: PTys::EMPTY, methods: &[], shape: blaze_ids::ContentId([0; 32]),
+            })
+        };
+        for attempt in 1..=2 {
+            let mut reach = super::Reach::new_in(alloc);
+            for concrete in 0..108 {
+                let table = VtableRef {
+                    concrete: PTy(concrete), principal: ItemKey(13), args: List::EMPTY, slot_mask: None,
+                };
+                assert!(reach.visit_table(table, &facts).expect("shape").is_some());
+                assert!(reach.visit_table(table, &facts).expect("repeat").is_none());
+                let witness = VtableRef { slot_mask: Some(1), ..table };
+                assert!(reach.visit_table(witness, &facts).expect("witness").is_some());
+                let other = VtableRef { args: List { start: 0, len: 1 }, ..table };
+                assert!(reach.visit_table(other, &facts).expect("other args").is_some());
+            }
+            assert_eq!(queries.get(), attempt);
+        }
+    }
+
+    #[test]
+    fn failed_supertable_stays_visible_to_later_roots() {
+        let mut reach = super::Reach::new_in(blaze_own::testing::heap().alloc());
+        let table = blaze_build::vtable::VtableRef {
+            concrete: PTy(0), principal: ItemKey(13), args: List::EMPTY, slot_mask: None,
+        };
+        let before = reach.tables.len();
+        assert!(reach.visit_table(table, |_| None).is_err());
+        reach.rewind_tables(before);
+        assert!(reach.visit_table(table, |_| None).is_err());
+    }
+
+    #[test]
+    fn missing_methods_keep_the_first_instance_per_row() {
+        let mut gaps = super::RefGaps::new_in(blaze_own::testing::heap().alloc());
+        let row = ItemKey(5);
+        gaps.record_untabled(row, || RunError::OneBody { key: ItemKey(6), why: "shim" });
+        gaps.record_untabled(row, || panic!("duplicate missing row formatted twice"));
+        assert!(matches!(gaps.untabled.pop(), Some((ItemKey(5), RunError::OneBody { key: ItemKey(6), why: "shim" }))));
+        assert!(gaps.untabled.is_empty());
     }
 
     #[test]

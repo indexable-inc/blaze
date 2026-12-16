@@ -1823,7 +1823,12 @@ impl<'n> Consts<'n> {
                 definers,
             };
             let layout = layout_32.as_mut().unwrap_or(&mut layout_64);
-            let answer = value_of(&world, layout, &mut codes, n.item, n.args, &mut ground, Limits::DEFAULT, alloc);
+            let answer = if capture.is_some() {
+                // A fresh recorder per attempt requires replaying all reads.
+                value_of(&world, layout, &mut codes, n.item, n.args, &mut ground, Limits::DEFAULT, alloc)
+            } else {
+                settle.evaluate(&world, layout, &mut codes, &mut ground, Limits::DEFAULT)
+            };
             let selected = world.selected.take();
             // A call refused by its callee's kind: the refusal carries what `fn_kind` said
             // (`None`: a head read without `const`; `Some(fact)`: a fact front2 does not hold).

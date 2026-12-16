@@ -16,7 +16,7 @@ use blaze_run::Nanos;
 use blaze_typeck::ItemKey;
 
 use crate::guarded::{Guarded, Scratch, guard};
-use crate::run_parent::{COLD_SPEC_MAX_DEPTH, PgoWeights, PooledJob, Start};
+use crate::run_parent::{COLD_SPEC_MAX_DEPTH, PgoWeights, PooledJob, Start, WaveTail};
 
 type Key = [u8; 32];
 
@@ -247,6 +247,8 @@ pub(crate) struct ReachableWave<'a> {
     staged: Scratch<'a, (u8, Locality, Key)>,
     workers: Scratch<'a, Worker<'a>>,
     parents: Guarded<'a, VecDeque<(Key, u8)>>,
+    // Resume the one partially expanded parent before popping another.
+    tail: Option<(Key, u8, WaveTail<'a>)>,
     // Keep block evidence through promotion. A later trap can reopen an
     // already published parent at depth zero without compiling it again.
     calls: Guarded<'a, Map<Key, Vec<Key, SharedAlloc<'static>>>>,
@@ -263,6 +265,7 @@ impl<'a> ReachableWave<'a> {
             staged: with alloc = alloc { Scratch::new() },
             workers: with alloc = alloc { Scratch::new() },
             parents: guard(VecDeque::new(), alloc),
+            tail: None,
             calls: guard(Map::new(), alloc),
             queued: 0,
             spec_inflight: 0,
@@ -401,12 +404,31 @@ impl<'a> ReachableWave<'a> {
     }
 
     fn can_expand(&self, limit: usize) -> bool {
-        !self.cancelled && !self.parents.0.is_empty() && self.spec_inflight < limit.min(self.max_spec_inflight)
+        !self.cancelled && (self.tail.is_some() || !self.parents.0.is_empty())
+            && self.spec_inflight < limit.min(self.max_spec_inflight)
+    }
+
+    pub(crate) fn pause(&mut self, parent: Key, depth: u8, tail: WaveTail<'a>) {
+        assert!(self.tail.is_none());
+        self.tail = Some((parent, depth, tail));
+    }
+
+    pub(crate) fn take_tail(&mut self, parent: Key, depth: u8) -> Option<WaveTail<'a>> {
+        let (symbol, level, tail) = self.tail.take()?;
+        assert_eq!((symbol, level), (parent, depth));
+        Some(tail)
     }
 
     pub(crate) fn next_parent(&mut self, limit: usize) -> Option<(Key, u8)> {
         if !self.can_expand(limit) {
             return None;
+        }
+        if let Some((symbol, depth, _)) = &self.tail {
+            if self.items.0.get(symbol).expect("paused parent").spec_depth == *depth {
+                return Some((*symbol, *depth + 1));
+            }
+            // Promotion queued a shallower pass with a fresh fanout budget.
+            self.tail = None;
         }
         while let Some((symbol, depth)) = self.parents.0.pop_front() {
             let item = self.items.0.get(&symbol).expect("ready parent");
@@ -541,6 +563,7 @@ impl<'a> ReachableWave<'a> {
         self.workers.clear();
         self.staged.clear();
         self.parents.0.clear();
+        self.tail = None;
         self.calls.0.clear();
         self.items.0.clear();
         self.queued = 0;

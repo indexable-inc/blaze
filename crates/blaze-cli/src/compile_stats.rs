@@ -234,14 +234,14 @@ impl CompileTopStats {
 }
 
 struct StackBuf {
-    // Room for seven u64 nanosecond durations rendered in ms, count and labels.
-    buf: [u8; 192],
+    // Room for the peak owner, three counts and nine u64 durations with labels.
+    buf: [u8; 448],
     len: usize,
 }
 
 impl StackBuf {
     fn new() -> Self {
-        Self { buf: [0u8; 192], len: 0 }
+        Self { buf: [0u8; 448], len: 0 }
     }
 
     fn as_str(&self) -> &str {
@@ -336,6 +336,30 @@ fn format_lower_top_col(b: &LowerBreakdown) -> StackBuf {
                 let _ = write!(buf, " (n={} max={:?} ", b.type_record_count, peak.source);
                 let _ = write_ms1(&mut buf, peak.ns);
                 let _ = write!(buf, "ms owner={:032x})", peak.owner.0);
+                if peak.rounds != 0 {
+                    let _ = write!(buf, " peak_rounds={} round_time=", peak.rounds);
+                    let _ = write_ms1(&mut buf, peak.rounds_ns);
+                    let _ = buf.write_str("ms");
+                }
+            }
+            // Nested timings explain the dominant phase without competing
+            // with it. Gap fills between attempts may themselves check owners.
+            for (label, elapsed) in [
+                ("fact_consts", b.fact_consts),
+                ("fact_statics", b.fact_statics),
+                ("consts", b.consts),
+                ("vtables", b.vtables),
+                ("seal_reads", b.seal_reads),
+                ("ref_fills", b.ref_fills),
+            ] {
+                if label != name && elapsed >= Duration::from_micros(50) {
+                    let _ = write!(buf, " {label}=");
+                    let _ = write_ms1(&mut buf, u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX));
+                    let _ = buf.write_str("ms");
+                }
+            }
+            if b.ref_retries != 0 {
+                let _ = write!(buf, " ref_retries={}", b.ref_retries);
             }
         }
         None => {
@@ -562,6 +586,27 @@ mod tests {
     }
 
     #[test]
+    fn lower_details_keep_nested_timings_separate_from_the_peak() {
+        let breakdown = LowerBreakdown {
+            table_facts: Duration::from_millis(5),
+            fact_consts: Duration::from_millis(3),
+            fact_statics: Duration::from_millis(1),
+            consts: Duration::from_millis(2),
+            resolve_refs: Duration::from_millis(8),
+            vtables: Duration::from_millis(7),
+            seal_reads: Duration::from_micros(500),
+            ref_fills: Duration::from_millis(6),
+            ref_retries: 2,
+            ..LowerBreakdown::default()
+        };
+        assert_eq!(
+            format_lower_top_col(&breakdown).as_str(),
+            "resolve_refs 8.0ms fact_consts=3.0ms fact_statics=1.0ms consts=2.0ms vtables=7.0ms seal_reads=0.5ms ref_fills=6.0ms ref_retries=2",
+        );
+        assert_eq!(format_lower_top_col(&LowerBreakdown::default()).as_str(), "-");
+    }
+
+    #[test]
     fn top_fn_tables_render_dominant_lower_subphase() {
         let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("frame");
         let erased = Erased::new(&frame);
@@ -580,6 +625,8 @@ mod tests {
             owner: blaze_typeck::ItemKey(0xab),
             source: blaze_ladder::seam::TypeRecordSource::Check,
             ns: 5_100_000,
+            rounds: 3,
+            rounds_ns: 4_200_000,
         });
         breakdown.resolve_refs = Duration::from_millis(2);
         breakdown.regular.count = 2;
@@ -605,6 +652,7 @@ mod tests {
         assert!(rendered.contains("42.3ms (10.1/25.4/6.8)"), "{rendered}");
         assert_eq!(rendered.matches("regular(n=2 air=1.2ms address_scan=0.2ms stage_b=24.0ms)").count(), 2);
         assert!(rendered.contains("type_record 7.2ms (n=3 max=Check 5.1ms owner=000000000000000000000000000000ab)"), "{rendered}");
+        assert_eq!(rendered.matches("peak_rounds=3 round_time=4.2ms").count(), 2);
         assert!(rendered.contains("12450"), "{rendered}");
         assert!(rendered.contains("312"), "{rendered}");
         assert!(rendered.contains("142.5"), "{rendered}");

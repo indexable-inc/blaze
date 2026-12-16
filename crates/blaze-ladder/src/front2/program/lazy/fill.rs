@@ -151,8 +151,15 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
                 };
                 let scope = made.scope(&spell);
                 self.select_facts(self.front.names.crate_of(scope.module));
-                let mut r = self.records(true);
-                check_body(&mut r, &made, &scope)
+                self.store.round_watch = clock.map(|clock| crate::front2::check::RoundWatch {
+                    owner: key, clock, rounds: 0, elapsed: core::time::Duration::ZERO,
+                });
+                let result = check_body(&mut self.records(true), &made, &scope);
+                if let Some(watch) = self.store.round_watch.take() {
+                    self.last_check_timings.rounds = watch.rounds;
+                    self.last_check_timings.rounds_ns = u64::try_from(watch.elapsed.as_nanos()).unwrap_or(u64::MAX);
+                }
+                result
             } else {
                 self.last_check_timings.type_record_source = Some(TypeRecordSource::InlineFor);
                 let mut r = self.records(true);
@@ -244,8 +251,21 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         // Again after the callees' and async items' heads: their types name ADTs too (the
         // rounds over the store's table pick them up; nothing missing is nothing made).
         self.adt_rows(Vec::new_in(self.alloc))?;
-        self.body_consts(fmt_owner, consts)?;
-        self.body_statics(fmt_owner, function, statics)?;
+        use blaze_core::wait::Clock as _;
+        if !consts.is_empty() {
+            let start = self.clock.map(|c| c.now());
+            self.body_consts(fmt_owner, consts)?;
+            if let (Some(c), Some(from)) = (self.clock, start) {
+                self.last_check_timings.fact_consts_ns = u64::try_from(c.now().saturating_sub(from).as_nanos()).unwrap_or(u64::MAX);
+            }
+        }
+        if !statics.is_empty() {
+            let start = self.clock.map(|c| c.now());
+            self.body_statics(fmt_owner, function, statics)?;
+            if let (Some(c), Some(from)) = (self.clock, start) {
+                self.last_check_timings.fact_statics_ns = u64::try_from(c.now().saturating_sub(from).as_nanos()).unwrap_or(u64::MAX);
+            }
+        }
         self.body_objects(objects, function)?;
         // Its async blocks' state recipes (coroutine_recipes.rs, as `Front2Program::make_from`
         // makes them), AFTER its callees' heads are in the store: the lowering relates a call
@@ -1289,33 +1309,48 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         }
     }
 
-    /// Locate unseen roots before following relocations through their initializers.
+    /// A standalone static read files only the root. Follow resident roots too,
+    /// since their relocation targets may still be missing on this worker.
     fn body_statics(&mut self, owner: ItemKey, function: &str, mut to_locate: Vec<ItemKey, Alloc<'n>>) -> Result<(), LazyRefusal> {
-        to_locate.retain(|&k| self.statics.kind(k).is_none());
-        if to_locate.is_empty() {
-            return Ok(());
-        }
         to_locate.sort_unstable();
         to_locate.dedup();
         for &k in &to_locate {
+            if self.statics.kind(k).is_some() {
+                continue;
+            }
             self.prepare_local(k, &[owner]);
             self.locate(k)?;
         }
-        let (made, refused) = {
-            let mut r = self.records(true);
-            crate::front2::statics::static_values_by_key(&mut r, to_locate)
-        };
-        if let Some((k, why)) = refused.into_iter().next() {
-            let static_ = self.static_shown(k);
-            return Err(LazyRefusal::Row { function: Box::from(function), refusal: Box::new(Front2Refusal::Static { static_, why }) });
+        let mut work = crate::front2::statics::StaticWorklist::new(to_locate, self.store.tys.alloc());
+        // A refused relocation must not leave its root marked complete.
+        let mut pending = Vec::new_in(self.alloc);
+        while let Some(k) = work.next_key().map_err(|(k, why)| LazyRefusal::Row {
+            function: Box::from(function),
+            refusal: Box::new(Front2Refusal::Static { static_: self.static_shown(k), why }),
+        })? {
+            // A shared record carries relocations, but their targets still need
+            // rows in this worker. Foreign declarations have no initializer.
+            if self.statics.kind(k).is_some() {
+                if self.statics.foreign(k).is_none() {
+                    work.follow(self.static_value(k)?);
+                }
+                continue;
+            }
+            match self.load_static(k) {
+                Ok((kind, Some(record))) => {
+                    work.follow(&record);
+                    pending.push((k, record, kind));
+                }
+                Ok((_, None)) => {}
+                Err(LazyRefusal::Row { refusal, .. }) => {
+                    return Err(LazyRefusal::Row { function: Box::from(function), refusal });
+                }
+                Err(error) => return Err(error),
+            }
         }
-        for (k, symbol) in made.foreign {
-            file_static(&mut self.statics.foreign, k, symbol);
-        }
-        for (k, record) in made.values {
+        pending.sort_unstable_by_key(|(k, ..)| *k);
+        for (k, record, kind) in pending {
             file_static(&mut self.statics.values, k, record);
-        }
-        for (k, kind) in made.kinds {
             file_static(&mut self.statics.kinds, k, kind);
         }
         Ok(())
@@ -1349,14 +1384,22 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
                 Ok(StaticMade::Rust { kind, value: self.static_value(item)? })
             };
         }
+        let (kind, record) = self.load_static(item)?;
+        let Some(record) = record else { return Ok(StaticMade::Foreign { kind }) };
+        file_static(&mut self.statics.values, item, record);
+        file_static(&mut self.statics.kinds, item, kind);
+        Ok(StaticMade::Rust { kind, value: self.static_value(item)? })
+    }
+
+    /// File a foreign leaf immediately. Return a Rust initializer to the caller
+    /// so a body can file its roots only after all relocations are ready.
+    fn load_static(&mut self, item: ItemKey) -> Result<(blaze_build::StaticItem, Option<DataRecord<Global>>), LazyRefusal> {
         let shared = self.shared();
         if let Some(ref shared) = shared
             && let Some((record, kind)) = shared.get_pure_static(item)
         {
             self.locate_record_statics(&record);
-            file_static(&mut self.statics.values, item, record);
-            file_static(&mut self.statics.kinds, item, kind);
-            return Ok(StaticMade::Rust { kind, value: self.static_value(item)? });
+            return Ok((kind, Some(record)));
         }
         // Locate the static first so body-local statics (both Rust `static X: OnceLock<..>`
         // and in-body foreign `extern "C" { static mut environ; }` inside a cached function
@@ -1364,7 +1407,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         // and `self.store.locals` before `foreign_static_of` / `one_static` inspects them.
         self.locate(item)?;
         if let Some(kind) = self.ensure_foreign_static_located(item)? {
-            return Ok(StaticMade::Foreign { kind });
+            return Ok((kind, None));
         }
         let made = {
             let mut r = self.records(true);
@@ -1374,9 +1417,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         if let Some(ref shared) = shared {
             shared.put_pure_static(item, &record, kind);
         }
-        file_static(&mut self.statics.values, item, record);
-        file_static(&mut self.statics.kinds, item, kind);
-        Ok(StaticMade::Rust { kind, value: self.static_value(item)? })
+        Ok((kind, Some(record)))
     }
 
     /// Ensures static `item`'s foreign C symbol and kind are filed in `self.statics` when an

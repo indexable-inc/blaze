@@ -33,7 +33,8 @@ use blaze_zir::body::{ZirBodyView, form as lf, head};
 use blaze_scope::items_record::{ImplRow, SelfHead};
 use blaze_scope::resolve::Names;
 use blaze_surface::{FloatWidth, ImplFlags, IntWidth, UintWidth};
-use blaze_ty::{ImplId, ImplSlice, SelfShapeKey, TraitId, TraitImplIndexBuilder};
+#[cfg(test)]
+use blaze_ty::{ImplId, SelfShapeKey, TraitId};
 use blaze_typeck::{AssocItem, AssocKind, FloatTy, IntTy, ItemKey, Mutbl, Name, PNode, PTy, PTys, Shape, UintTy};
 
 use super::heads::{CoherenceMarks, HeadError, Store, Want, with_lowered};
@@ -495,60 +496,6 @@ pub(crate) fn shape_of(t: PTys<'_>, p: PTy) -> Option<Shape> {
         PNode::Dynamic(l) => Shape::Dynamic(blaze_typeck::object_principal(t, l)),
         PNode::ExTrait(..) | PNode::ExProj { .. } | PNode::ExAuto(_) => return None,
     })
-}
-
-/// Mirrors the checker's fixture. These keys narrow the search and `fits` checks collisions.
-fn index_key(shape: Shape) -> SelfShapeKey {
-    use blaze_ty::{FloatTy as F, IntTy as I, SelfShapeKey as K, SubByteInt, UintTy as U};
-    match shape {
-        Shape::Bool => K::BOOL,
-        Shape::Char => K::CHAR,
-        Shape::Int(i) => K::int(match i {
-            IntTy::Isize => I::Isize,
-            IntTy::I8 => I::I8,
-            IntTy::I16 => I::I16,
-            IntTy::I32 => I::I32,
-            IntTy::I64 => I::I64,
-            IntTy::I128 => I::I128,
-            IntTy::Bits(w) => return K::sub_byte_int(SubByteInt::signed(w.get()).expect("signed impl width")),
-        }),
-        Shape::Uint(u) => K::uint(match u {
-            UintTy::Usize => U::Usize,
-            UintTy::U8 => U::U8,
-            UintTy::U16 => U::U16,
-            UintTy::U32 => U::U32,
-            UintTy::U64 => U::U64,
-            UintTy::U128 => U::U128,
-            UintTy::Bits(w) => return K::sub_byte_int(SubByteInt::unsigned(w.get()).expect("unsigned impl width")),
-        }),
-        Shape::Float(f) => K::float(match f {
-            FloatTy::F16 => F::F16,
-            FloatTy::F32 => F::F32,
-            FloatTy::F64 => F::F64,
-            FloatTy::F128 => F::F128,
-        }),
-        Shape::Str => K::STR,
-        Shape::Never => K::NEVER,
-        Shape::Tuple(n) => K::tuple(n),
-        Shape::Record(schema, n) => K::record(schema, n),
-        Shape::Union(n) => K::union(n),
-        Shape::Ref(Mutbl::Not) => K::REF,
-        Shape::Ref(Mutbl::Mut) => K::MUT_REF,
-        Shape::OutRef => K::OUT_REF,
-        Shape::Ptr(Mutbl::Not) => K::PTR,
-        Shape::Ptr(Mutbl::Mut) => K::MUT_PTR,
-        Shape::Array => K::ARRAY,
-        Shape::Slice => K::SLICE,
-        Shape::Pat => K::PAT,
-        Shape::Adt(k) | Shape::Foreign(k) | Shape::FnDef(k) | Shape::Opaque(k) => K::nominal(blaze_typeck::infer::item_key(k.0)),
-        Shape::FnPtr(n) => K::fn_ptr(n),
-        // The checker erases closure identity.
-        Shape::Closure => K::nominal(blaze_typeck::infer::item_key(0)),
-        Shape::Dynamic(_) => K::DYN_TRAIT,
-        Shape::Param => K::BLANKET,
-        Shape::AnyInt => K::ANY_INT,
-        Shape::AnyFloat => K::ANY_FLOAT,
-    }
 }
 
 /// The extra query answered by each concrete numeric head, before and after lowering.
@@ -2724,9 +2671,8 @@ impl Buckets {
         let view = store.tys.view();
         let work_alloc = store.work_alloc();
         let mut rows = Covariant::new(CapVec::new(), work_alloc);
-        let mut builder = TraitImplIndexBuilder::new_in(work_alloc);
-        // Both callers sort and deduplicate library keys. checker_of reads their big-endian
-        // prefix, so row ordinals preserve checker-key order across exact and blanket runs.
+        // Both callers supply sorted unique library keys. Filtering this one question in
+        // place keeps exact and blanket impls interleaved in checker-key order.
         let mut first_failed = None;
         let mut used_provisional = false;
         {
@@ -2764,39 +2710,17 @@ impl Buckets {
                             continue;
                         }
                     }
-                    let id = ImplId(u32::try_from(rows.len()).expect("trait answer impl ordinal exceeds u32"));
-                    match head {
-                        Some(s) => builder.insert(TraitId(0), index_key(s), id),
-                        None => builder.insert_blanket(TraitId(0), id),
+                    if fits(head, shape) {
+                        with alloc = work_alloc { rows.push((key, h)); }
                     }
-                    with alloc = work_alloc { rows.push((key, head, h)); }
                 }
             }
         }
-        let index = builder.build();
-        let ImplSlice { exact, blanket } = index.lookup(TraitId(0), index_key(shape));
-        let capacity = exact.len() + blanket.len();
-        let mut got = blaze_own::Vec::with_capacity_in(capacity, self.alloc);
-        let mut fps = blaze_own::Vec::with_capacity_in(capacity, self.alloc);
-        let row = |id: ImplId| rows[usize::try_from(id.0).expect("trait answer impl ordinal exceeds usize")];
-        let mut emit = |id: ImplId| {
-            let (key, _, h) = row(id);
+        let mut got = blaze_own::Vec::with_capacity_in(rows.len(), self.alloc);
+        let mut fps = blaze_own::Vec::with_capacity_in(rows.len(), self.alloc);
+        for &(key, h) in rows.iter() {
             got.push(key);
             fps.push(blaze_typeck::infer::fingerprint_portable_impl(view, h.self_ty, h.trait_args.list()));
-        };
-        let mut b = 0;
-        for &id in exact {
-            if !fits(row(id).1, shape) {
-                continue;
-            }
-            while b < blanket.len() && blanket[b] < id {
-                emit(blanket[b]);
-                b += 1;
-            }
-            emit(id);
-        }
-        for &id in &blanket[b..] {
-            emit(id);
         }
         // The gap and fingerprints first: a reader asks `trait_gap` / `impl_fingerprints`
         // once `answers` is populated.
@@ -3104,6 +3028,71 @@ mod discipline_bucket_tests {
             }
         });
         found.expect("fixture declaration")
+    }
+
+    #[test]
+    fn queued_fills_reuse_empty_answers_before_loading_coherence_heads() {
+        use crate::front2::check::{BuildOrder, Records, make_for};
+        use crate::front2::world_items::Fill;
+
+        let (names, sized, frame) = world_of("#![no_std] pub trait Mark {} pub struct Data;");
+        let mut store = Store::new(sized, frame, a());
+        let mut keys = Keys::new_in(a());
+        let index = Index::from_source_in(names, &[0, 1], a()).unwrap();
+        let mark = item(names, "Mark");
+        let data = item(names, "Data");
+        let t = checker_of(mark);
+        let s = Shape::Adt(checker_of(data));
+        let n = Name::of("read");
+        let b = Buckets::lazy_in(names, a());
+        b.answer_candidates(&store, t, s, Homes::ANY, Sight::PROGRAM, &[]).unwrap();
+        b.answer_inherent(&store, s, n, &[]).unwrap();
+        assert!(b.impls_seen(t, s, Seen::From(0)).is_none());
+        let mut buckets = Some(b);
+        let mut r = Records {
+            names, keys: &mut keys, index: &index, store: &mut store, buckets: &mut buckets,
+            order: BuildOrder::AsAsked, consts: None,
+        };
+        for fill in [Fill::Impls(t, s, Seen::Program), Fill::Inherent(s, n)] {
+            make_for(&mut r, fill, t).unwrap();
+        }
+        assert!(!store.made(Want::Head(mark)));
+        assert!(!store.made(Want::Head(data)));
+    }
+
+    #[test]
+    fn one_shape_keeps_blanket_and_numeric_candidates_in_key_order() {
+        let (names, sized, frame) = world_of("#![no_std]
+            pub trait Mark<A> {}
+            impl<T> Mark<bool> for T {}
+            impl Mark<u8> for u8 {}
+            impl Mark<u8> for u16 {}
+            impl Mark<u8> for f32 {}");
+        let mut keys = Keys::new_in(a());
+        let mut store = Store::new(sized, frame, a());
+        let t = checker_of(item(names, "Mark"));
+        let mut candidates = blaze_own::Vec::new_in(a());
+        names.each_impl(0, &mut |at| candidates.push(at.key));
+        candidates.sort_unstable();
+        assert_eq!(candidates.len(), 4);
+        for &key in candidates.iter() {
+            store.ensure(names, &mut keys, Want::Impl(key)).unwrap();
+        }
+        let b = Buckets::lazy_in(names, a());
+        for (shape, count) in [(Shape::Param, 1), (Shape::Uint(UintTy::U8), 2), (Shape::AnyInt, 3), (Shape::AnyFloat, 2)] {
+            b.answer_candidates(&store, t, shape, Homes::ANY, Sight::PROGRAM, &candidates).unwrap();
+            let ids = b.impls_of(t, shape).unwrap();
+            let fps = b.impl_fingerprints(t, shape).unwrap();
+            assert_eq!(ids.len(), count);
+            assert_eq!(fps.len(), count);
+            assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
+            let view = store.tys.view();
+            for (id, fp) in ids.iter().zip(fps) {
+                let h = store.impls.get(id).unwrap();
+                assert!(fits(shape_of(view, h.self_ty), shape));
+                assert_eq!(*fp, blaze_typeck::infer::fingerprint_portable_impl(view, h.self_ty, h.trait_args.list()));
+            }
+        }
     }
 
     #[test]

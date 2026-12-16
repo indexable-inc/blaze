@@ -21,7 +21,7 @@
 use blaze_ladder::crates::{Inputs, Toolchain};
 use blaze_ladder::front2::keys::checker_of;
 use blaze_ladder::front2::program::Front2Program;
-use blaze_ladder::front2::program::lazy::LazyProgram;
+use blaze_ladder::front2::program::lazy::{LazyProgram, SharedLazyFront};
 use blaze_ladder::refusal::SourceFile;
 use blaze_ladder::seam::FrontEnd;
 use blaze_own::Alloc;
@@ -117,6 +117,35 @@ fn lazy_statics_answer_as_the_whole() {
         println!("lazy statics = whole: {} statics, {} differences", l.len(), diffs.len());
         assert!(diffs.is_empty(), "the lazy program answered otherwise:\n{}", diffs.join("\n"));
         assert_eq!(l.len(), 2, "B and the static its record points at (A)");
+    });
+}
+
+#[test]
+fn lazy_static_cache_hits_still_walk_relocations_on_a_fresh_worker() {
+    with_program(|names, files| {
+        let main = key_of(names, Namespace::Values, "main");
+        let a = key_of(names, Namespace::Values, "A");
+        let b = key_of(names, Namespace::Values, "B");
+        let heap = blaze_own::testing::heap();
+        let shared = std::sync::Arc::new_in(SharedLazyFront::new_in(heap.shared()), heap.shared());
+        for (preload, hits) in [(false, 0), (false, 2), (true, 4)] {
+            let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("a frame");
+            let mut lazy = LazyProgram::new(names, &frame, files, Some(main), heap.alloc())
+                .unwrap_or_else(|e| panic!("the lazy program: {e}"));
+            lazy.attach_shared(&shared);
+            if preload {
+                lazy.make_static_value(b).unwrap_or_else(|e| panic!("preload B: {e}"));
+                assert!(lazy.static_item(a).is_none());
+            }
+            lazy.check_one(main).unwrap_or_else(|e| panic!("check_one(main): {e}")).expect("main is a fn");
+            assert_eq!(shared.stats().pure_static_hits, hits);
+            assert_eq!(lazy.static_records().len(), 2);
+            assert!(lazy.static_item(a).is_some());
+            let record = lazy.static_value(b).unwrap_or_else(|e| panic!("B: {e}"));
+            assert!(record.allocs.iter().flat_map(|alloc| alloc.relocs.iter()).any(|r| {
+                matches!(r.target, blaze_build::data::DataTarget::Static(target) if target == a)
+            }));
+        }
     });
 }
 
