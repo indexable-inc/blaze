@@ -358,14 +358,19 @@ impl Files {
     }
 
     /// The canonical in-tree path and entries of the folder `rel`, sorted by name.
-    fn listing(&self, rel: &Path) -> Result<(PathBuf, Vec<(Vec<u8>, Filetype)>), String> {
+    fn listing(&self, rel: &Path) -> Result<(PathBuf, CompleteListing), String> {
         match self {
-            Files::Folder(root) | Files::Member { workspace: root, .. } => Ok(match self.real(root, rel)? {
-                Real::Found(real, top) => (real.strip_prefix(&top).map(Path::to_path_buf).unwrap_or_default(), listing(&real)),
-                Real::Missing | Real::Loop => Default::default(),
-            }),
+            Files::Folder(root) | Files::Member { workspace: root, .. } => match self.real(root, rel)? {
+                Real::Found(real, top) => {
+                    let canon = real.strip_prefix(&top).map_err(|e| format!("cannot resolve `{}`: {e}", rel.display()))?;
+                    let entries = listing(&real).map_err(|e| format!("cannot list `{}`: {e}", rel.display()))?;
+                    Ok((canon.to_path_buf(), entries))
+                }
+                Real::Missing => Err(format!("cannot list missing directory `{}`", rel.display())),
+                Real::Loop => Err(format!("symlink loop listing `{}`", rel.display())),
+            },
             Files::Listed(files) | Files::Repo { files, .. } => {
-                let Some(rel) = rel.to_str() else { return Ok(Default::default()) };
+                let rel = rel.to_str().ok_or_else(|| format!("non-UTF-8 directory path {rel:?}"))?;
                 if let Some((path, commit)) = self.submodule_covering(rel) {
                     return Err(format!("`{rel}` is inside unpopulated git submodule `{path}` at commit {}", blaze_hex::Hex(&commit)));
                 }
@@ -380,10 +385,13 @@ impl Files {
                         entries.push((name.as_bytes().to_vec(), filetype));
                     }
                 }
+                if entries.is_empty() && !rel.is_empty() {
+                    return Err(format!("no listed directory `{rel}`"));
+                }
                 // Sorted by full path, a folder's `name/` sorts after `name.x`: sort by name.
                 entries.sort_by(|a, b| a.0.cmp(&b.0));
                 entries.dedup_by(|a, b| a.0 == b.0);
-                Ok((PathBuf::from(rel), entries))
+                Ok((PathBuf::from(rel), CompleteListing(entries)))
             }
         }
     }
@@ -476,28 +484,52 @@ fn read_normalized_link(top: &Path, path: &Path) -> Result<Option<(bool, PathBuf
     Ok(normalize_link_target(top, &target))
 }
 
-/// A folder's entries, sorted by name.
-fn listing(real: &Path) -> Vec<(Vec<u8>, Filetype)> {
+/// Only complete, name-sorted directories can be recorded as reads.
+struct CompleteListing(Vec<(Vec<u8>, Filetype)>);
+
+impl CompleteListing {
+    fn as_slice(&self) -> &[(Vec<u8>, Filetype)] {
+        &self.0
+    }
+
+    fn into_entries(self) -> Vec<(Vec<u8>, Filetype)> {
+        self.0
+    }
+}
+
+fn collect_complete_listing<T>(
+    dir: impl IntoIterator<Item = Result<T, Error>>,
+    inspect: impl Fn(T) -> Result<(Vec<u8>, Filetype), Error>,
+) -> Result<CompleteListing, Error> {
     let mut entries = Vec::new();
-    if let Ok(dir) = fs::read_dir(real) {
-        for entry in dir.flatten() {
-            let filetype = match entry.file_type() {
-                Ok(ft) if ft.is_symlink() => Filetype::SymbolicLink,
-                Ok(ft) if ft.is_dir() => Filetype::Directory,
-                _ => Filetype::RegularFile,
-            };
-            entries.push((entry.file_name().into_encoded_bytes(), filetype));
-        }
+    for entry in dir {
+        entries.push(inspect(entry?)?);
     }
     entries.sort_by(|a, b| a.0.cmp(&b.0));
-    entries
+    Ok(CompleteListing(entries))
+}
+
+fn listing(real: &Path) -> Result<CompleteListing, Error> {
+    collect_complete_listing(fs::read_dir(real)?, |entry| {
+        let ft = entry.file_type()?;
+        let filetype = if ft.is_symlink() {
+            Filetype::SymbolicLink
+        } else if ft.is_dir() {
+            Filetype::Directory
+        } else if ft.is_file() {
+            Filetype::RegularFile
+        } else {
+            Filetype::Unknown
+        };
+        Ok((entry.file_name().into_encoded_bytes(), filetype))
+    })
 }
 
 /// What a folder's read is answered by: its canonical in-tree path and its names, in order.
-fn listing_digest(canon: &Path, entries: &[(Vec<u8>, Filetype)]) -> ContentId {
+fn listing_digest(canon: &Path, entries: &CompleteListing) -> ContentId {
     let mut hasher = blaze_ids::Hasher::new(READ_DOMAIN);
     hasher.update(canon.as_os_str().as_encoded_bytes()).update(&[0]);
-    for (name, filetype) in entries {
+    for (name, filetype) in entries.as_slice() {
         hasher.update(name).update(&[0, *filetype as u8]);
     }
     hasher.finish()
@@ -817,7 +849,7 @@ impl Sandbox {
                 Some(Found::Folder) => {
                     let (canon, entries) = self.package.files.listing(&rel).map_err(|w| self.refuse(w))?;
                     self.record(Self::subject("dir", &rel), Some(listing_digest(&canon, &entries)));
-                    Ok(ComptimeFound::Listing(vfs::pack_dir_words(&entries)))
+                    Ok(ComptimeFound::Listing(vfs::pack_dir_words(entries.as_slice())))
                 }
                 Some(Found::File(size)) => {
                     self.record(Self::subject("stat", &rel), Some(stat_digest(Filetype::RegularFile, size)));
@@ -1093,7 +1125,7 @@ impl System for Sandbox {
             Found::Folder => {
                 let (canon, entries) = self.package.files.listing(&rel).map_err(|why| self.refuse(why))?;
                 self.record(Self::subject("dir", &rel), Some(listing_digest(&canon, &entries)));
-                Opened { bytes: Vec::new(), pos: 0, rights_base, rights_inheriting, dir: Some((canon, entries)) }
+                Opened { bytes: Vec::new(), pos: 0, rights_base, rights_inheriting, dir: Some((canon, entries.into_entries())) }
             }
             Found::File(size) => {
                 if how.directory() {
@@ -1223,7 +1255,7 @@ mod seen_tests {
         ]));
         assert!(with_sub.bytes(Path::new("Cargo.toml")).expect("manifest").is_some());
         let (_, root_list) = with_sub.listing(Path::new("")).expect("root listing");
-        assert!(root_list.iter().any(|(name, ft)| name.as_slice() == b"v8" && *ft == crate::vfs::Filetype::Directory));
+        assert!(root_list.as_slice().iter().any(|(name, ft)| name.as_slice() == b"v8" && *ft == crate::vfs::Filetype::Directory));
         for bad in ["v8", "v8/include/v8.h"] {
             let bad_p = Path::new(bad);
             assert!(with_sub.find(bad_p, true).is_err(), "{bad} find must fail closed");
@@ -1409,6 +1441,81 @@ mod dir_fd_tests {
 
     fn member_sandbox(tree: &TempTree) -> (Arc<Package>, Sandbox) {
         member_sandbox_at(tree.ws.clone())
+    }
+
+    #[test]
+    fn listing_requires_an_existing_directory() {
+        let tree = make_workspace("listing");
+        let (pkg, _) = member_sandbox(&tree);
+        for rel in ["missing", "Cargo.toml"] {
+            assert!(super::listing(&tree.ws.join(rel)).is_err());
+            assert!(pkg.files.listing(super::Path::new(rel)).is_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn invalid_directory_paths_cannot_be_empty_listings() {
+        let (listed, _) = listed_sandbox(&[("dir/file", b"")]);
+        assert!(listed.files.listing(super::Path::new(OsStr::from_bytes(b"\xff"))).is_err());
+        assert!(listed.files.listing(super::Path::new("missing")).is_err());
+        let tree = make_workspace("listing_loop");
+        symlink("cycle", tree.ws.join("cycle")).expect("cyclic symlink");
+        let (pkg, _) = member_sandbox(&tree);
+        assert!(pkg.files.listing(super::Path::new("cycle")).is_err());
+    }
+
+    #[test]
+    fn incomplete_directory_never_yields_a_listing() {
+        use super::{Error, ErrorKind, collect_complete_listing};
+
+        let inspect = |name| Ok(([name].to_vec(), Filetype::RegularFile));
+        let dir = [Ok(b'a'), Err(Error::from(ErrorKind::Interrupted)), Ok(b'c')];
+        assert!(matches!(collect_complete_listing(dir, inspect), Err(e) if e.kind() == ErrorKind::Interrupted));
+
+        let dir = [Ok(b'a'), Ok(b'b'), Ok(b'c')];
+        let result = collect_complete_listing(dir, |name| {
+            if name == b'b' { Err(Error::from(ErrorKind::PermissionDenied)) } else { inspect(name) }
+        });
+        assert!(matches!(result, Err(e) if e.kind() == ErrorKind::PermissionDenied));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_directory_cannot_record_a_digest() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct RestorePerms<'a> {
+            path: &'a super::Path,
+            perms: fs::Permissions,
+        }
+        impl Drop for RestorePerms<'_> {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(self.path, self.perms.clone());
+            }
+        }
+
+        let tree = make_workspace("unreadable");
+        let (pkg, mut sandbox) = member_sandbox(&tree);
+        let rel = super::Path::new("crates/m/parts");
+        let dir = tree.ws.join(rel);
+        let saved = fs::metadata(&dir).expect("metadata").permissions();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0)).expect("deny directory reads");
+        let restore = RestorePerms { path: &dir, perms: saved };
+        let readable = fs::read_dir(&dir).is_ok();
+        let listing = super::listing(&dir);
+        let files = pkg.files.listing(rel);
+        let digest = answer_now(&pkg, "dir:crates/m/parts");
+        let opened = sandbox.open(ROOT_FD, b"/workspace/crates/m/parts", READ_ONLY);
+        drop(restore);
+        if readable {
+            return; // Privileged users can still enumerate the directory.
+        }
+        assert!(listing.is_err());
+        assert!(files.is_err());
+        assert!(digest.is_err());
+        assert!(opened.is_err());
+        assert!(!sandbox.reads.iter().any(|r| r.subject == "dir:crates/m/parts"));
     }
 
     fn listed_sandbox(entries: &[(&str, &'static [u8])]) -> (Arc<Package>, Sandbox) {
