@@ -1,0 +1,41 @@
+{
+  "crate": "bgit",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3959,
+  "fixed": [
+    {
+      "pr": 3938,
+      "lane": "H37",
+      "severity": "P0",
+      "summary": "Make slab/object/index/ref/manifest/VFS publication crash-atomic, verify loaded and fetched objects, and harden porcelain, transport, and NFS reply draining",
+      "mechanism": "Published slabs, loose objects, indices, refs, manifests, and VFS mounts atomically using exclusive lockfiles/hard links with crash-recovery ordering in disk.rs, index_io.rs, worktree_driver.rs, and vfs_driver.rs; verified loaded/fetched objects, reftables, shallow boundaries, and VFS transactions across disk.rs, net_driver.rs, vfs_cli.rs, lib.rs, and machine.rs; hardened stash collision safety, gitlink handling, and mode-only diffs in porcelain.rs; added preflight and file/dir transition checks in index_io.rs; bounded remote_transport.rs transfers and EOF/TLS/chunked framing; hardened status_driver.rs, fsmonitor.rs, and vfs_driver.rs NFS reply drain loop.",
+      "files": [
+        "crates/bgit/src/disk.rs",
+        "crates/bgit/src/error.rs",
+        "crates/bgit/src/fsmonitor.rs",
+        "crates/bgit/src/index_io.rs",
+        "crates/bgit/src/lib.rs",
+        "crates/bgit/src/machine.rs",
+        "crates/bgit/src/main.rs",
+        "crates/bgit/src/net_driver.rs",
+        "crates/bgit/src/porcelain.rs",
+        "crates/bgit/src/remote_transport.rs",
+        "crates/bgit/src/status_driver.rs",
+        "crates/bgit/src/vfs_cli.rs",
+        "crates/bgit/src/vfs_driver.rs",
+        "crates/bgit/src/worktree_driver.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Native CLI and OS driver over blaze-git (atomic .bgit slabs, worktrees, VFS/NFSv3 mount, Smart HTTP & stdio transport); clean after Wave-2 hardening (#3938 H37) and blaze-git seam verification (#3959 H102)."
+  },
+  "conclusions": [
+    "Wave-2 hardening made disk/index/ref/VFS publication crash-atomic, enforced object/reftable/shallow verification, and hardened porcelain, transport framing, and NFS reply draining across 14 source files (#3938).",
+    "H102 cross-crate seam audit across (bgit, blaze-git, blaze-git-meta) confirmed consistent OID, slab, WAL, index, ref, Merkle VFS, NFSv3, and wire contracts with zero open P0/P1 findings (#3959)."
+  ]
+}

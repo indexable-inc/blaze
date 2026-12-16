@@ -1,0 +1,33 @@
+{
+  "crate": "blaze-git-fetch",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3959,
+  "fixed": [
+    {
+      "pr": 3938,
+      "lane": "H37",
+      "severity": "P0",
+      "summary": "Harden Git protocol v2 framing, pack/delta OID verification, path prevalidation, bounded inflation, and O(N) delta resolution",
+      "mechanism": "Verified pack coordinates, cross-pack bases, and callback-supplied commit/tree bytes against requested OIDs across pack.rs, store.rs, and tree.rs; prevalidated tree paths rejecting .git aliases with ignorable Unicode chars, Win32 devices, and case-folding sibling collisions while preserving valid UTF-8; replaced O(N^2) delta resolution with depth-first OFS and sorted REF queues; bounded inflation, allocations, and aggregate pack budgets; hardened pkt-line rollback and protocol v2 section ordering.",
+      "files": [
+        "crates/blaze-git-fetch/src/pack.rs",
+        "crates/blaze-git-fetch/src/pkt.rs",
+        "crates/blaze-git-fetch/src/protocol.rs",
+        "crates/blaze-git-fetch/src/store.rs",
+        "crates/blaze-git-fetch/src/tests.rs",
+        "crates/blaze-git-fetch/src/tree.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Canonical `#![no_std]` sans-IO Git smart-HTTP protocol v2, packfile indexing/delta resolution, and tree-walking crate; clean after Wave-2 hardening (#3938 H37) and blaze-fetch seam hardening (#3959 H102)."
+  },
+  "conclusions": [
+    "Wave-2 hardening closed OID verification on packs/stores/trees, path-safety prevalidation, bounded inflation/pack budgets, protocol v2 ordering, and O(N^2) delta chains (#3938).",
+    "H102 cross-crate seam audit with blaze-fetch fixed fetch_request error propagation and checked Git path offset handling on the caller side with zero remaining mismatches inside blaze-git-fetch (#3959)."
+  ]
+}
