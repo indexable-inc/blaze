@@ -8271,7 +8271,7 @@ impl<'s, 'a, R: BodyRunner> LazyFront<'a> for OnDemand<'s, 'a, R> {
         let files = &mut self.files;
         // Consecutive sites usually share an owner. Walk its expansion chain
         // once, even when the anchor is missing. Keep bounds checks per site.
-        let mut last_anchor = None;
+        let mut last_anchor: Option<(ItemKey, Result<(&'a blaze_scope::resolve::SourceFile<'a>, u32, usize), SiteGap>)> = None;
         let mut record = |key: u128, site: u32| {
             positions.entry((key, site)).or_insert_with(|| {
                 let item = ItemKey(key);
