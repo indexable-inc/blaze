@@ -171,6 +171,9 @@ enum Life {
 /// One body ever placed. The list is in the order of the area, so it is sorted by offset.
 struct Body {
     range: Range,
+    /// The gate that can jump here on its committed branch. Keep its range even after
+    /// collection because reports from inside the gate can arrive out of order.
+    entry_gate: Option<Range>,
     slot: Slot,
     tier: Tier,
     code: CodeId,
@@ -419,6 +422,7 @@ impl<A: Allocator + Copy, P: Planted<LaunchPlant>> Launch<A, P> {
             let range = self.area.append(bind.len, bind.align)?;
             self.bodies.push(Body {
                 range,
+                entry_gate: None,
                 slot: bind.slot,
                 tier: bind.tier,
                 code: bind.code,
@@ -500,6 +504,7 @@ impl<A: Allocator + Copy, P: Planted<LaunchPlant>> Launch<A, P> {
                 self.bodies[old as usize].life = Life::Retired;
                 batch.bodies.push(old);
             }
+            self.bodies[new].entry_gate = staged.gate;
             self.bodies[new].life = Life::Bound;
         }
         let unlinked = batch.bodies.len() as u32 + u32::from(batch.gate.is_some());
@@ -577,9 +582,9 @@ impl<A: Allocator + Copy, P: Planted<LaunchPlant>> Launch<A, P> {
     /// (`complete`; a walk that gave up holds everything). A walk from outside, of a thread
     /// stopped anywhere, also gives the thread's program counter and the register a call
     /// through a word holds its target in between the load and the jump (x16 on AArch64; on
-    /// x86-64 the call is one instruction). The thread clears each batch
-    /// stamped at or before `epoch` that none of its frames is in. Once clear, always: no
-    /// word names what a batch holds, so the thread cannot enter it again.
+    /// x86-64 the call is one instruction). The thread clears batches stamped at or before
+    /// `epoch` that none of its frames is in or can reach through a gate. A gate can reach
+    /// bodies retired by later commits even after their slot words have changed.
     pub fn report(
         &mut self,
         thread: Thread,
@@ -632,7 +637,10 @@ impl<A: Allocator + Copy, P: Planted<LaunchPlant>> Launch<A, P> {
                 continue;
             };
             let held = batch.gate.is_some_and(holds)
-                || batch.bodies.iter().any(|body| holds(bodies[*body as usize].range));
+                || batch.bodies.iter().any(|index| {
+                    let body = &bodies[*index as usize];
+                    holds(body.range) || body.entry_gate.is_some_and(holds)
+                });
             if !held {
                 batch.waiting.remove_swap(at);
             }
