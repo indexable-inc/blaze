@@ -658,24 +658,7 @@ impl InputShape {
 pub fn input_places<'a>(input: &str, shape: InputShape, edition: Edition, alloc: Alloc<'a>) -> Result<GuardedVec<'a, (u32, u32)>, LexError> {
     with alloc = alloc {
         let mut places = guard(Vec::<(u32, u32)>::new(), alloc);
-        match shape {
-            InputShape::Whole => {
-                crate::tokens::lex_placed(input, edition, alloc, Some(|n, place| places.0.resize(n, place)))?;
-            }
-            InputShape::Inside => {
-                // As `lex_inside`: the text in parentheses, the two of them dropped.
-                let mut group = crate::literal::Buf::new_in(alloc);
-                group.push_char('(');
-                group.push_str(input);
-                group.push_char(')');
-                // Skip the first token and shift offsets back by the opening parenthesis.
-                crate::tokens::lex_placed(group.as_str(), edition, alloc, Some(|n: usize, (start, end): (u32, u32)| {
-                    places.0.resize(n.saturating_sub(1), (start.saturating_sub(1), end.saturating_sub(1)));
-                }))?;
-                // The two parentheses are always tokens: fewer is a text the lexer refused.
-                places.0.pop().ok_or(LexError::Refused { edition })?;
-            }
-        }
+        crate::tokens::lex_placed(input, shape, edition, alloc, Some(|n, place| places.0.resize(n, place)))?;
         Ok(GuardedVec::new(places))
     }
 }

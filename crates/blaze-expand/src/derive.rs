@@ -73,8 +73,8 @@ pub(crate) fn expand(
     }
     let mut w = W { out, input, adt: &adt, facts };
     match which {
-        BuiltinDerive::Copy => w.marker("$crate::marker::Copy", false),
-        BuiltinDerive::Eq => w.marker("$crate::cmp::Eq", adt.packed),
+        BuiltinDerive::Copy => w.derive_copy(),
+        BuiltinDerive::Eq => w.derive_eq(),
         BuiltinDerive::Clone => w.derive_clone(),
         BuiltinDerive::Default => w.derive_default(),
         BuiltinDerive::Debug => w.derive_debug(),
@@ -416,10 +416,23 @@ impl<'a> W<'_, '_, 'a> {
         Ok(())
     }
 
-    /// A marker trait's impl: `Copy`, `Eq`.
-    fn marker(&mut self, path: &str, copy: bool) -> Written {
-        self.header(path, true, copy)?;
+    fn derive_copy(&mut self) -> Written {
+        self.header("$crate::marker::Copy", true, false)?;
         self.code("{ }")
+    }
+
+    /// The header bounds the parameters. Check the actual field types too, including
+    /// concrete types such as `f32`, without borrowing any (possibly packed) field.
+    fn derive_eq(&mut self) -> Written {
+        let adt = self.adt;
+        self.header("$crate::cmp::Eq", true, adt.packed)?;
+        self.code("{ fn assert_receiver_is_total_eq(&self) {")?;
+        for field in adt.fields() {
+            self.code("let _: $crate::cmp::AssertParamIsEq<")?;
+            self.range(&field.ty)?;
+            self.code(">;")?;
+        }
+        self.code("} }")
     }
 
     /// `impl<T: ConstParamTy_> ConstParamTy_ for S<T> { }`: never const, as the trait is no
@@ -875,6 +888,43 @@ mod tests {
 
     fn expand_copy(src: &str) -> Expansion<'static> {
         expand_derive(BuiltinDerive::Copy, src)
+    }
+
+    #[test]
+    fn derive_eq_checks_each_field_with_its_input_hygiene() {
+        use super::{MADE, TokenOrigin};
+
+        for (src, field_count, expected) in [
+            ("struct F(f32);", 1, &["f32"][..]),
+            ("struct Unit;", 0, &[][..]),
+            ("struct S { x: u8, y: f32 }", 2, &["u8", "f32"][..]),
+            (
+                "enum E<T> where T: Copy { A, B(T), C { marker: PhantomData<f32> } }",
+                2,
+                &["T", "PhantomData", "f32"][..],
+            ),
+        ] {
+            let exp = expand_derive(BuiltinDerive::Eq, src);
+            assert!(exp.diagnostics.is_empty(), "{src}");
+            let text = |i| exp.tokens.text_at(i);
+            let method = (0..exp.tokens.len())
+                .find(|&i| text(i) == "assert_receiver_is_total_eq")
+                .expect("Eq must check field types inside its method");
+            assert_eq!(exp.origins[method], TokenOrigin::Made(MADE));
+            let body = method + 1..exp.tokens.len();
+            let checks = body.clone().filter(|&i| text(i) == "AssertParamIsEq");
+            for i in checks.clone() {
+                assert_eq!(text(i - 6), "$crate");
+                assert_eq!(text(i - 3), "cmp");
+                assert_eq!(exp.origins[i], TokenOrigin::Made(MADE));
+            }
+            assert_eq!(checks.count(), field_count, "{src}");
+            let types = body
+                .filter(|&i| matches!(exp.origins[i], TokenOrigin::Input(_)))
+                .map(text)
+                .filter(|s| !s.is_empty());
+            assert!(types.eq(expected.iter().copied()), "{src}");
+        }
     }
 
     #[test]

@@ -120,6 +120,22 @@ fn an_earlier_wildcard_shadows_a_more_specific_arm() {
 }
 
 #[test]
+fn canonical_names_match_without_rewriting_tokens_or_literal_bodies() {
+    let body = "(é)=>{a}; (r#é)=>{b}; (e\u{301})=>{c}; (K)=>{d}; ($t:tt)=>{fallback}";
+    check(body, &tokens("e\u{301}"), Some(0));
+    check(body, &tokens("r#e\u{301}"), Some(1));
+    check(body, &tokens("\u{212a}"), Some(3));
+    let output = check("(a e\u{301} $é:ident)=>{$e\u{301}}", &tokens("a é e\u{301}"), Some(0));
+    assert_eq!(output.tokens.text_at(0), "e\u{301}");
+    check("($($x:ident)é*)=>{ok}", &tokens("x e\u{301} y"), Some(0));
+    check("(1xé)=>{ok}", &tokens("1xe\u{301}"), Some(0));
+    check("(\"é\")=>{a}; ($t:tt)=>{b}", &tokens("\"e\u{301}\""), Some(1));
+    let a = tokens("a::é");
+    let b = tokens("a::r#e\u{301}");
+    assert!(crate::attr_path::same_path(&a, 0..a.len(), &b, 0..b.len()));
+}
+
+#[test]
 fn literal_patterns_and_separators_distinguish_the_suffix_boundary() {
     for (body, matched, rejected) in [
         (r#"("ab") => { 1 }; ($t:tt) => { 2 }"#, r#""ab""#, r#""a"b"#),
@@ -128,6 +144,25 @@ fn literal_patterns_and_separators_distinguish_the_suffix_boundary() {
         assert_eq!(check(body, &tokens(matched), Some(0)).tokens.text_at(0), "1");
         assert_eq!(check(body, &tokens(rejected), Some(1)).tokens.text_at(0), "2");
     }
+}
+
+#[test]
+fn local_ambiguity_preempts_later_matching_arms() {
+    for (body, input, at) in [
+        ("($($a:ident)* $b:ident)=>{}; (x)=>{fallback}", "x", TokenOrigin::Input(0)),
+        ("(head $($t:tt)* tail)=>{}; (head tail)=>{fallback}", "head tail", TokenOrigin::Input(1)),
+        ("($(x)? $(x)?)=>{}; (x)=>{fallback}", "x", TokenOrigin::Made(Transparency::Transparent)),
+    ] {
+        let out = check(body, &tokens(input), None);
+        assert!(out.tokens.is_empty());
+        let [Diagnostic::Binding { message, at: Some(origin) }] = &out.diagnostics[..] else {
+            panic!("expected ambiguity, got {:?}", out.diagnostics)
+        };
+        assert_eq!(*origin, at);
+        assert!(out.note_text(*message).contains("local ambiguity"));
+    }
+    // Two paths consuming the same fixed token can still be resolved later.
+    check("($(x)? x)=>{first}; (x)=>{fallback}", &tokens("x"), Some(0));
 }
 
 #[test]
@@ -233,7 +268,7 @@ fn direct_runs_count_trees_and_preserve_punctuation_boundaries() {
     });
     let (_, steps) = compare(&def, &call, Style::FnLike, Some(0));
     // Match the repetition and EOF, charge one per tree, then two transcription steps
-    // per iteration including the terminal probe plus the repeat and top-level end.
+    // per iteration, two to size the body, plus the repeat and top-level end.
     assert_eq!(steps, 2 + 6 + 2 * (6 + 1) + 2);
     for text in ["", "'static", "x::y->z..=w", "::: ->> ..== +=&", "({a}) []", "a (b+) +! c"] {
         check(FORWARD, &tokens(text), Some(0));
@@ -266,6 +301,81 @@ fn out_of_range_index_depth_is_zero() {
         let out = check(body, &tokens(""), Some(0));
         assert_eq!(out.tokens.text_at(0), "0");
     }
+}
+
+#[test]
+fn repetitions_require_equal_lengths_at_each_level() {
+    let zip = "($($a:ident),*; $($b:ident),*) => { prefix $( $a $b )* }; ($($t:tt)*) => { later }";
+    let nested = "($( ($($a:ident)*; $($b:ident)*) )*) => { $( $( $a ${ignore($b)} )* )* }";
+    let optional = "($($a:ident)?; $($b:ident)?) => { $( $a $b )? }";
+    for (body, input) in [
+        (zip, "a,b; c"), (zip, "; c"), (zip, "a;"), (optional, "; b"),
+        (nested, "(a;b) (c d;e)"), (nested, "(a;b) (;e)"),
+    ] {
+        let out = check(body, &tokens(input), None);
+        assert!(out.tokens.is_empty());
+        let [Diagnostic::Binding { message, .. }] = &out.diagnostics[..] else {
+            panic!("expected a repetition mismatch");
+        };
+        assert!(out.note_text(*message).contains("repeats"));
+    }
+    check(zip, &tokens(";"), Some(0));
+    check(optional, &tokens(";"), Some(0));
+    check(optional, &tokens("a;b"), Some(0));
+    check("($($t:tt)*) => { $($t)? }", &tokens("x y"), None);
+    check("($($t:tt)*) => { $($t)+ }", &tokens(""), None);
+    check("($a:ident) => { $($a)* }", &tokens("a"), None);
+}
+
+#[test]
+fn count_requires_an_unconsumed_repetition_at_the_requested_depth() {
+    for (body, input) in [
+        ("($a:ident) => { ${count($a)} }", "x"),
+        ("($($a:ident)*) => { $( $a ${count($a)} )* }", "x"),
+        ("($($a:ident)*) => { ${count($a, 1)} }", ""),
+        ("($($a:ident)*) => { ${count($a, 1)} }", "x y"),
+    ] {
+        let out = check(body, &tokens(input), None);
+        assert!(out.tokens.is_empty());
+        let [Diagnostic::Binding { message, at: Some(TokenOrigin::Def(_)) }] = &out.diagnostics[..] else {
+            panic!("expected a count depth error");
+        };
+        assert!(out.note_text(*message).contains("${count}"));
+    }
+    let body = "($( ($($a:ident)*) )*) => { ${count($a, 1)} $( ${count($a)} )* }";
+    let empty = check(body, &tokens(""), Some(0));
+    assert_eq!(empty.tokens.len(), 1);
+    assert_eq!(empty.tokens.text_at(0), "0");
+    let mixed = check(body, &tokens("() (x y) (z)"), Some(0));
+    assert_eq!(mixed.tokens.len(), 4);
+    for (i, text) in ["3", "0", "2", "1"].iter().enumerate() {
+        assert_eq!(mixed.tokens.text_at(i), *text);
+    }
+}
+
+#[test]
+fn malformed_repetition_lengths_are_definition_errors() {
+    for body in [
+        r#"($($t:tt)*) => { $( ${len("1")} $t )* }"#,
+        "($($t:tt)*) => { $( ${len(0) extra} $t )* }",
+        "($($t:tt)*) => { $( ${len(0 1)} $t )* }",
+    ] {
+        let def = definition(tokens(body));
+        let program = compile(&def).expect("valid definition streams");
+        assert_eq!(program.error, Some(super::DefError::Message("invalid metavariable expression")));
+    }
+}
+
+#[test]
+fn repetition_lengths_are_known_before_the_first_capture() {
+    let body = "($s:ident $( ($($x:ident)*) )*) => { $( ${len()} $( ${len(1)} ${len()} $s $x )* )* }";
+    let out = check(body, &tokens("s (a b) () (c)"), Some(0));
+    let expected = ["3", "3", "2", "s", "a", "3", "2", "s", "b", "3", "3", "3", "1", "s", "c"];
+    assert_eq!(out.tokens.len(), expected.len());
+    for (i, text) in expected.iter().enumerate() {
+        assert_eq!(out.tokens.text_at(i), *text);
+    }
+    check("($($t:tt)*) => { $( ${len(1)} $t )* }", &tokens("x"), None);
 }
 
 #[test]

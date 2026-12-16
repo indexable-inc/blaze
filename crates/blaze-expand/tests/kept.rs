@@ -254,11 +254,11 @@ fn cfg_version_read_is_recorded_and_invalidated_on_toggle() {
     let cx_on = Cx { cfg_version: true, ..CX };
     let cx_off = Cx { cfg_version: false, ..CX };
 
-    // 1. Expanded with `cfg_version` enabled: produces `true`, records `CrateFeature("cfg_version") = Bool(true)`.
+    // 1. The gate read is true even when no pinned compiler release is available.
     let exp_on = fn_like(&cfg_def, "version(\"1.76\")", &cx_on);
     assert!(exp_on.diagnostics.is_empty(), "{:?}", exp_on.diagnostics);
     assert_eq!(exp_on.tokens.tokens().len(), 1);
-    assert_eq!(exp_on.tokens.text_at(0), "true");
+    assert_eq!(exp_on.tokens.text_at(0), if cfg!(feature = "pins") { "true" } else { "false" });
     assert_eq!(exp_on.reads.list().len(), 1);
     assert_eq!(exp_on.reads.list()[0].kind, ReadKind::CrateFeature);
     assert_eq!(exp_on.reads.subject(&exp_on.reads.list()[0]), "cfg_version");

@@ -162,9 +162,15 @@ pub(crate) fn byte_element(kind: LitKind, text: &str, suffix_len: u32) -> Result
     }
 }
 
-/// An integer literal's value, its suffix whatever it is; `None` when it does not read.
-pub(crate) fn integer_of(text: &str, suffix_len: u32) -> Option<u128> {
-    integer_value(without_suffix(text, suffix_len)).ok()
+/// A repeat count accepts any integer type. The lexer also puts arbitrary
+/// identifiers and float suffixes on an integer-shaped token.
+pub(crate) fn integer_of(text: &str, suffix_len: u32) -> Result<u128, LitError> {
+    let (body, suffix) = text.split_at(text.len() - suffix_len as usize);
+    match suffix {
+        "" | "u8" | "u16" | "u32" | "u64" | "u128" | "usize"
+        | "i8" | "i16" | "i32" | "i64" | "i128" | "isize" => integer_value(body),
+        _ => Err(LitError::Invalid),
+    }
 }
 
 /// The value of a `b'…'` literal's inside (parser::unescape).
@@ -248,38 +254,32 @@ pub fn decode_name_value_str(rest: &str, mut push: impl FnMut(char)) -> bool {
 /// using Rust's lexer and string unescaper, feeding each decoded `char` to `push` in order.
 /// Returns `false` if `token_text` is not a single unsuffixed string literal or contains a fatal
 /// escape error.
-pub fn decode_str_literal(token_text: &str, mut push: impl FnMut(char)) -> bool {
+pub fn decode_str_literal(token_text: &str, push: impl FnMut(char)) -> bool {
+    let Some((kind, body)) = str_literal_parts(token_text) else { return false };
+    string_chars(kind, body, push).is_ok()
+}
+
+/// A quoted source token in the same form as a stream's unsuffixed string.
+pub(crate) fn str_literal_parts(token_text: &str) -> Option<(LitKind, &str)> {
     use rustc_lexer::{FrontmatterAllowed, LiteralKind as L, TokenKind as K};
     let mut tokens = rustc_lexer::tokenize(token_text, FrontmatterAllowed::No);
-    let Some(token) = tokens.next() else { return false };
+    let token = tokens.next()?;
     if tokens.next().is_some() {
-        return false;
+        return None;
     }
-    let K::Literal { kind, suffix_start } = token.kind else { return false };
+    let K::Literal { kind, suffix_start } = token.kind else { return None };
     if suffix_start != token.len {
-        return false;
+        return None;
     }
-    let (raw, start, tail) = match kind {
-        L::Str { terminated: true } => (false, 1usize, 1usize),
-        L::RawStr { n_hashes: Some(n) } => (true, 2 + usize::from(n), 1 + usize::from(n)),
-        _ => return false,
-    };
-    let Some(body_end) = token_text.len().checked_sub(tail) else { return false };
-    let Some(body) = token_text.get(start..body_end) else { return false };
-    let mut ok = true;
-    if raw {
-        parser::unescape::check_raw_str(body, |_, unit| match unit {
-            Ok(ch) => push(ch),
-            Err(_) => ok = false,
-        });
+    let (kind, start, tail) = if let L::Str { terminated: true } = kind {
+        (LitKind::Str, 1usize, 1usize)
+    } else if let L::RawStr { n_hashes: Some(n) } = kind {
+        (LitKind::StrRaw(n), 2 + usize::from(n), 1 + usize::from(n))
     } else {
-        parser::unescape::unescape_str(body, |_, unit| match unit {
-            Ok(ch) => push(ch),
-            Err(error) if error.is_fatal() => ok = false,
-            Err(_) => {}
-        });
-    }
-    ok
+        return None;
+    };
+    let body_end = token_text.len().checked_sub(tail)?;
+    Some((kind, token_text.get(start..body_end)?))
 }
 
 /// Extracts the single Rust identifier (regular or raw `r#...`, including full Unicode XID
@@ -323,10 +323,14 @@ pub(crate) fn string_value(
     suffix_len: u32,
     out: &mut Buf<'_>,
 ) -> Result<(), LitError> {
-    let body = without_suffix(text, suffix_len);
+    string_chars(kind, without_suffix(text, suffix_len), |ch| out.push_char(ch))
+}
+
+/// Decode a token stream's unquoted string body without buffering the value.
+pub(crate) fn string_chars(kind: LitKind, body: &str, push: impl FnMut(char)) -> Result<(), LitError> {
     match kind {
-        LitKind::Str => unescape_str(body, out),
-        LitKind::StrRaw(_) | LitKind::DocStrRaw(_) => raw_str(body, out),
+        LitKind::Str => unescape_str(body, push),
+        LitKind::StrRaw(_) | LitKind::DocStrRaw(_) => raw_str(body, push),
         LitKind::Byte
         | LitKind::Char
         | LitKind::Integer
@@ -384,10 +388,10 @@ fn without_suffix(text: &str, suffix_len: u32) -> &str {
 
 /// The value of a `"…"` literal's inside, appended (parser::unescape, by the one line-break
 /// rule of parser::line_break).
-fn unescape_str(body: &str, out: &mut Buf<'_>) -> Result<(), LitError> {
+fn unescape_str(body: &str, mut push: impl FnMut(char)) -> Result<(), LitError> {
     let mut refused = None;
     parser::unescape::unescape_str(body, |_, unit| match unit {
-        Ok(char) => out.push_char(char),
+        Ok(char) => push(char),
         Err(error) if error.is_fatal() => {
             refused.get_or_insert(lit_error(error));
         }
@@ -398,10 +402,10 @@ fn unescape_str(body: &str, out: &mut Buf<'_>) -> Result<(), LitError> {
 
 /// The value of a raw string's inside, appended: each CR LF one LF, a bare CR refused
 /// (parser::unescape).
-fn raw_str(body: &str, out: &mut Buf<'_>) -> Result<(), LitError> {
+fn raw_str(body: &str, mut push: impl FnMut(char)) -> Result<(), LitError> {
     let mut refused = None;
     parser::unescape::check_raw_str(body, |_, unit| match unit {
-        Ok(char) => out.push_char(char),
+        Ok(char) => push(char),
         Err(error) => {
             refused.get_or_insert(lit_error(error));
         }

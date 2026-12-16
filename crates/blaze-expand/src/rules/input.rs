@@ -12,7 +12,7 @@ use crate::{
     call::{Call, CallKind, Checked},
     error::{ExpandError, Stream, StreamError, Table},
     expansion::TokenOrigin,
-    tokens::{Delim, Edition, LitKind, Raw, Spacing, TokenKind, TokenStream, WholeText, parser_edition},
+    tokens::{Delim, Edition, Ident, LitKind, Raw, Spacing, TokenKind, TokenStream, WholeText, parser_edition},
 };
 
 /// Where a token of the view is from.
@@ -252,9 +252,11 @@ impl<'c, 'f> View<'c, 'f> {
             }
             First::Group(delim) => self.kind(0) == TokenKind::Open(delim),
             First::Token(tok) => match (def.kind(tok), self.kind(0)) {
-                (TokenKind::Ident { .. }, TokenKind::Ident { .. })
-                | (TokenKind::Literal { .. }, TokenKind::Literal { .. }) => {
-                    def.bytes(tok) == self.bytes(0)
+                (TokenKind::Ident { .. }, TokenKind::Ident { .. }) => {
+                    Ident(def.text(tok)) == Ident(self.text(0))
+                }
+                (TokenKind::Literal { suffix_len: a, .. }, TokenKind::Literal { suffix_len: b, .. }) => {
+                    Ident::literal(def.text(tok), a) == Ident::literal(self.text(0), b)
                 }
                 (TokenKind::Punct { char: a, .. }, TokenKind::Punct { char: b, .. }) => a == b,
                 // An invisible group may hold what an earlier expansion matched.
@@ -351,7 +353,6 @@ impl<'c, 'f> View<'c, 'f> {
         // past `cap` tokens is left out unless the parse before asked for it (`least`): a
         // large group after a short fragment is not read. Its words are made for it alone, so
         // a parse costs by the fragment's length, not by the trees after it or the input's.
-        const LOOKAHEAD: usize = 6;
         const FIRST_TREES: usize = 8;
         const FIRST_TOKENS: u32 = 16;
         let (mut trees, mut cap, mut least) = (FIRST_TREES, FIRST_TOKENS, 1usize);
@@ -526,7 +527,9 @@ impl Cursor {
     }
 }
 
-/// The input tokens a parse consumed.
+/// Unconsumed words needed to prove a prefix parse never saw the window's end.
+pub(crate) const LOOKAHEAD: usize = 6;
+
 /// The parser's words a parse took.
 pub(crate) fn consumed(output: &parser::Output) -> usize {
     output

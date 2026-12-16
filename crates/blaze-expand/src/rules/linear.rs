@@ -37,7 +37,7 @@ use super::{
     Arm, Bound as Refused, ConcatElem, DEPTH_BOUND, Def, Engine, Frag, Loc, NONE, Op, Program,
     REP_LIMIT, RepKind,
     input::{Level, View, same_puncts},
-    matcher::{Fragment, Origin, Toks, expect_separator, expect_tt, match_meta_var, same_literal},
+    matcher::{Fragment, Origin, Toks, expect_separator, expect_tt, match_meta_var, same_literal, token_at},
 };
 use crate::tokens::{Delim, Raw, Spacing, TokenKind};
 
@@ -105,6 +105,15 @@ impl<'a> DropWith<Alloc<'a>> for NestTables {
 }
 
 impl<'a> Nests<'a> {
+    /// Declared depth survives even a match with zero iterations.
+    pub(super) fn binder_depth(&self, arm: &Arm, binder: u32) -> u32 {
+        let tables = &self.tables.0;
+        match tables.var_rep[(arm.names + binder) as usize] {
+            NONE => 0,
+            rep => tables.rep_depth[rep as usize] + 1,
+        }
+    }
+
     pub(crate) fn new_in(alloc: Alloc<'a>) -> Self {
         Nests {
             tables: guard(NestTables {
@@ -481,12 +490,7 @@ fn fit(view: &View<'_, '_>, def: Def<'_>, loc: Loc, under: Under, glued: &mut Op
         Loc::Open(_) => taken(token.is_some_and(|at| matches!(view.kind(at), TokenKind::Open(_)))),
         Loc::Close(_) => taken(under.closed),
         Loc::Literal(lhs) => taken(token.is_some_and(|at| same_literal(view, at, def, lhs))),
-        Loc::Ident(lhs) => taken(match (token.map(|at| view.kind(at)), def.kind(lhs)) {
-            (Some(TokenKind::Ident { raw, .. }), TokenKind::Ident { raw: want, .. }) => {
-                raw == want && view.bytes(src.at) == def.bytes(lhs)
-            }
-            _ => false,
-        }),
+        Loc::Ident(lhs) => taken(token.is_some_and(|at| super::matcher::same_name(view, at, def, lhs))),
         Loc::Crate(_) => taken(match token.map(|at| view.kind(at)) {
             Some(TokenKind::Ident { raw, .. }) => raw == Raw::No && view.bytes(src.at) == b"$crate",
             _ => false,
@@ -504,14 +508,22 @@ fn fit(view: &View<'_, '_>, def: Def<'_>, loc: Loc, under: Under, glued: &mut Op
     }
 }
 
-/// What the linear matcher says of an arm.
+/// What either matcher says of an arm.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Outcome {
-    /// The arm matches: its bindings are in [`Linear::flat`].
+    /// The arm matches, with bindings in the active matcher's buffer.
     Matched,
     Failed,
+    /// Multiple parses compete at this token. No later arm may be tried.
+    Ambiguous(super::At),
     /// Not decided here: the exact mode matches the arm (the module's last paragraph).
     Exact,
+}
+
+/// Fixed-token alternatives can advance together, but parsing a fragment must
+/// commit to one position without looking at the rest of the input.
+pub(super) fn ambiguous(fragments: usize, tokens: usize) -> bool {
+    fragments > 1 || (fragments == 1 && tokens != 0)
 }
 
 /// The linear matcher's lists, kept across the arms of a call.
@@ -641,6 +653,7 @@ fn match_in<'f>(
     let mut src = view.top();
     m.work.push(Thread { dot: arm.locs, pend: NONE, after: NONE, sep: false });
     'step: loop {
+        let mut failed_starts = 0;
         let mut next_has_after = false;
         m.bb.clear();
         m.eof.clear();
@@ -653,7 +666,8 @@ fn match_in<'f>(
         while let Some(mut t) = m.work.pop() {
             engine.budget.step()?;
             // The only position there is: what it has made is the match's.
-            let solo = m.work.is_empty() && m.next.is_empty() && m.bb.is_empty() && m.eof.is_empty();
+            let solo = failed_starts == 0
+                && m.work.is_empty() && m.next.is_empty() && m.bb.is_empty() && m.eof.is_empty();
             if solo && t.pend != NONE {
                 m.flush(t.pend);
                 t.pend = NONE;
@@ -760,10 +774,14 @@ fn match_in<'f>(
                     let Some(kind) = kind else { continue };
                     let mut fork = src;
                     let (value, error) = match_meta_var(engine, view, kind, &mut fork);
-                    if error.is_some() {
+                    if let Some(error) = error {
+                        failed_starts += usize::from(error.started(kind, view, src));
                         continue;
                     }
                     match value.is_empty() {
+                        true if super::matcher::pending_vis(kind, view, src) => {
+                            m.bb.push((t, Fragment::Empty, src.at));
+                        }
                         true => {
                             m.emit(&mut t, Event::Bind(binder, Fragment::Empty), solo);
                             t.dot += 1;
@@ -797,16 +815,14 @@ fn match_in<'f>(
                     m.flush(t.pend);
                     Outcome::Matched
                 }
-                _ => Outcome::Failed,
+                [] => Outcome::Failed,
+                [_, _, ..] => Outcome::Ambiguous(super::SITE),
             });
         }
-        // No position takes the token; or a fragment and a token, or two fragments, could
-        // be taken: "if the compiler cannot unambiguously determine how to parse the macro
-        // invocation one token at a time, then it is an error".
-        if (m.bb.is_empty() && m.next.is_empty())
-            || !(m.bb.is_empty() || m.next.is_empty())
-            || m.bb.len() > 1
-        {
+        if ambiguous(m.bb.len() + failed_starts, m.next.len()) {
+            return Ok(Outcome::Ambiguous(token_at(view, src)));
+        }
+        if m.bb.is_empty() && m.next.is_empty() {
             return Ok(Outcome::Failed);
         }
         if !m.next.is_empty() {

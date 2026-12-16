@@ -11,6 +11,7 @@ use blaze_own::{Alloc, DropWith, LinearGuard};
 use blaze_own::cap::Vec as CapVec;
 use crate::guarded::{Guarded, guard};
 use crate::literal::Buf;
+use crate::origin_column::InputShape;
 
 use blaze_id::{ContentId, CrateItemKey, ItemKey, Portable};
 
@@ -344,6 +345,35 @@ impl Mark {
 }
 
 pub(crate) use crate::atoms::hash_bytes;
+
+/// Borrow a name for matching only. The stream retains the original spelling for
+/// rendering, source positions and record keys. Rawness is a separate token bit.
+#[derive(Clone, Copy, Eq)]
+pub(crate) struct Ident<'a>(pub(crate) &'a str);
+
+impl PartialEq for Ident<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        blaze_unicode::eq_canonical(self.0, other.0)
+    }
+}
+
+impl<'a> Ident<'a> {
+    /// Fold the same scalar values for ASCII and non-ASCII spellings (e.g. K and K).
+    pub(crate) fn hash(self, seed: u64) -> u64 {
+        let step = |h: u64, c: u64| (h ^ c).wrapping_mul(0x100_0000_01b3);
+        if self.0.is_ascii() {
+            self.0.bytes().map(u64::from).fold(seed, step)
+        } else {
+            blaze_unicode::nfd_chars(self.0).map(|c| u64::from(u32::from(c))).fold(seed, step)
+        }
+    }
+
+    /// Only a literal's suffix is an identifier. The stream validates its boundary.
+    pub(crate) fn literal(text: &'a str, suffix_len: u32) -> (&'a str, Self) {
+        let (body, suffix) = text.split_at(text.len() - suffix_len as usize);
+        (body, Self(suffix))
+    }
+}
 
 struct ContextHash(u64);
 
@@ -1150,7 +1180,7 @@ pub fn lex<'a>(
     edition: Edition,
     alloc: Alloc<'a>,
 ) -> Result<TokenStream<'a>, LexError> {
-    lex_placed(text, edition, alloc, None::<fn(usize, (u32, u32))>)
+    lex_placed(text, InputShape::Whole, edition, alloc, None::<fn(usize, (u32, u32))>)
 }
 
 /// [`lex`]; with `places`, each token's bytes in `text` are pushed in token order, one entry
@@ -1158,17 +1188,19 @@ pub fn lex<'a>(
 /// One lexer: the places are the lexer's own offsets, never a second reading of the text.
 pub(crate) fn lex_placed<'a>(
     text: &str,
+    shape: InputShape,
     edition: Edition,
     alloc: Alloc<'a>,
     places: Option<impl FnMut(usize, (u32, u32))>,
 ) -> Result<TokenStream<'a>, LexError> {
     with alloc = alloc {
-        lex_placed_in(text, edition, places)
+        lex_placed_in(text, shape, edition, places)
     }
 }
 
 fn lex_placed_in<'a>(
     text: &str,
+    shape: InputShape,
     edition: Edition,
     mut places: Option<impl FnMut(usize, (u32, u32))>,
 ) -> Result<TokenStream<'a>, LexError> using alloc: Alloc<'a> {
@@ -1177,7 +1209,22 @@ fn lex_placed_in<'a>(
         R_BRACK, R_CURLY, R_PAREN, REGEX_STRING, UNDERSCORE,
     };
 
-    let lexed = parser::LexedStr::new(parser_edition(edition), text);
+    // LexedStr asserts its input fits a u32 offset.
+    text_range(0, text.len(), Table::Text)?;
+    let mut prefixed = Buf::new_in(alloc);
+    let mut lexed = parser::LexedStr::new(parser_edition(edition), text);
+    // A macro argument has no file header. Only if the file lexer consumed one,
+    // suppress its file-start special case with a trivia token and skip that token.
+    // Keep offsets relative to the original input, with nothing after its last byte.
+    let header = shape == InputShape::Inside && lexed.len() != 0
+        && matches!(lexed.kind(0), parser::SyntaxKind::SHEBANG | parser::SyntaxKind::FRONTMATTER);
+    if header {
+        let trivia = "/* */";
+        text_range(trivia.len(), text.len(), Table::Text)?;
+        prefixed.push_str(trivia);
+        prefixed.push_str(text);
+        lexed = parser::LexedStr::new(parser_edition(edition), prefixed.as_str());
+    }
     if lexed.errors().next().is_some() {
         return Err(LexError::Refused { edition });
     }
@@ -1192,7 +1239,7 @@ fn lex_placed_in<'a>(
     let mut scratch = Buf::new_in(alloc);
     let mut last: Pending = None;
     let mut offset = 0usize;
-    for i in 0..lexed.len() {
+    for i in usize::from(header)..lexed.len() {
         let kind = lexed.kind(i);
         let start = offset;
         offset += lexed.text_len(i);
@@ -1279,6 +1326,10 @@ fn lex_placed_in<'a>(
         }
         // Anything else (spaces, comments, a shebang) is not a token.
         place_new(&mut places, out.len(), start, offset)?;
+    }
+    // In a call, only a token touching the boundary is joint with the outer closer.
+    if shape == InputShape::Inside {
+        joined_to(&mut out, &mut last, text.len());
     }
     // A group the text leaves open is closed at its end.
     while let Some(delim) = open.0.pop() {
@@ -1446,12 +1497,7 @@ pub fn lex_inside<'a>(
     edition: Edition,
     alloc: Alloc<'a>,
 ) -> Result<TokenStream<'a>, LexError> {
-    let mut group = Buf::new_in(alloc);
-    group.push_char('(');
-    group.push_str(text);
-    group.push_char(')');
-    let whole = lex(group.as_str(), edition, alloc)?;
-    Ok(whole.copy_in(1..whole.len() - 1, alloc)?)
+    lex_placed(text, InputShape::Inside, edition, alloc, None::<fn(usize, (u32, u32))>)
 }
 
 /// [`lex`] of a text an expansion wrote, its tokens given back their hygiene: each token whose
@@ -1479,7 +1525,7 @@ pub fn lex_marked<'a>(
 ) -> Result<TokenStream<'a>, LexError> {
     let mut storage = guard(CapVec::<(u32, u32)>::new(), alloc);
     let places = &mut storage.0;
-    let lexed = lex_placed(text, edition, alloc, Some(|n, place| {
+    let lexed = lex_placed(text, InputShape::Whole, edition, alloc, Some(|n, place| {
         with alloc = alloc { places.resize(n, place) }
     }))?;
     let tokens = lexed.tokens();
@@ -1605,6 +1651,44 @@ mod text_tests {
 
     use super::*;
     use crate::atoms::{Atoms, AtomsBuilder};
+
+    #[test]
+    fn inside_uses_the_real_end_for_comments_and_places() {
+        use crate::origin_column::input_places;
+        let alloc = blaze_own::testing::heap().alloc();
+        let edition = Edition::E2021;
+        let text = ")/// doc";
+        let stream = lex_inside(text, edition, alloc).expect("stray closer then doc");
+        assert_eq!(stream.len(), 7);
+        assert!(matches!(stream.tokens()[0].kind, TokenKind::Punct { char: ')', .. }));
+        assert_eq!(stream.text_at(5), " doc");
+        let places = input_places(text, InputShape::Inside, edition, alloc).expect("doc places");
+        assert_eq!(places.len(), stream.len());
+        assert_eq!(places[0], (0, 1));
+        assert_eq!(&places[1..], &[(1, 8); 6]);
+
+        let text = "[x// rest";
+        let stream = lex_inside(text, edition, alloc).expect("unfinished bracket");
+        assert_eq!(stream.len(), 3);
+        assert_eq!(stream.tokens()[1].kind.spacing(), Spacing::Alone);
+        assert_eq!(stream.tokens()[2].kind, TokenKind::Close(Delim::Bracket));
+        let places = input_places(text, InputShape::Inside, edition, alloc).expect("bracket places");
+        assert_eq!(places.as_slice(), &[(0, 1), (1, 2), (9, 9)]);
+    }
+
+    #[test]
+    fn inside_preserves_header_like_tokens_and_boundary_spacing() {
+        let alloc = blaze_own::testing::heap().alloc();
+        for text in ["", ")", "#!foo", "---\nx\n---\n", "x", "x ", "'a", "[x]", "x +"] {
+            let inside = lex_inside(text, Edition::E2021, alloc).expect("call input");
+            let mut source = Buf::new_in(alloc);
+            source.push_char('{');
+            source.push_str(text);
+            source.push_char('}');
+            let whole = lex(source.as_str(), Edition::E2021, alloc).expect("whole group");
+            assert_eq!(inside, whole.copy_in(1..whole.len() - 1, alloc).expect("contents"), "{text}");
+        }
+    }
 
     #[test]
     fn invalid_literal_suffix_leaves_both_tables_unchanged() {
