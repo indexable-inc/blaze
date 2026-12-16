@@ -712,6 +712,36 @@ struct Listed<T> {
     payload: T,
 }
 
+impl<T> Listed<T> {
+    fn new(offset: usize, path: &str, mode: Mode, payload: T) -> Result<Self, UnpackError> {
+        let (Ok(path_at), Ok(path_len)) = (u32::try_from(offset), u16::try_from(path.len())) else {
+            return Err(UnpackError::Pack(PackRefused::Form { why: "path table offset or length overflow" }));
+        };
+        Ok(Self { path_at, path_len, mode, payload })
+    }
+
+    fn path<'n>(&self, names: &'n [u8]) -> Result<&'n str, UnpackError> {
+        let Ok(at) = usize::try_from(self.path_at) else {
+            return Err(UnpackError::Pack(PackRefused::Form { why: "path offset overflow" }));
+        };
+        let end = at.saturating_add(usize::from(self.path_len));
+        let Some(bytes) = names.get(at..end) else {
+            return Err(UnpackError::Pack(PackRefused::Form { why: "path slice out of bounds" }));
+        };
+        core::str::from_utf8(bytes).map_err(|_| UnpackError::Pack(PackRefused::Form { why: "path not utf8" }))
+    }
+}
+
+#[cfg(all(test, target_pointer_width = "64"))]
+#[test]
+fn git_listing_rejects_offsets_that_would_alias_earlier_paths() {
+    let offset = usize::try_from(u32::MAX).expect("64-bit offset") + 1;
+    assert!(matches!(
+        Listed::new(offset, "src/lib.rs", Mode::File, ()),
+        Err(UnpackError::Pack(PackRefused::Form { .. }))
+    ));
+}
+
 /// The record of `commit` read on demand from a bare git repository's object database (loose
 /// objects and all indexed packfiles, reading only objects reachable from `commit`).
 pub fn git_db_record<'a, D: ObjectSource<Alloc<'a>>>(
@@ -740,7 +770,7 @@ pub fn git_db_record_in<'a, D: ObjectSource<Alloc<'a>>, S: Sink>(
     let mut no_commit = false;
     let mut store_err: Option<StoreWhy> = None;
     let mut alloc_err: Option<AllocFailure> = None;
-    let mut path_overflow = false;
+    let mut path_error = None;
 
     let walked = blaze_git_fetch::walk_with(
         commit,
@@ -770,14 +800,16 @@ pub fn git_db_record_in<'a, D: ObjectSource<Alloc<'a>>, S: Sink>(
                 GitMode::Symlink => Mode::Link,
                 GitMode::Submodule => Mode::Submodule,
             };
-            let (Ok(path_at), Ok(path_len)) = (u32::try_from(names.len()), u16::try_from(path.len())) else {
-                path_overflow = true;
-                return Err(blaze_git_fetch::TreeError::new_for_store(
-                    path.as_bytes(),
-                    blaze_git_fetch::TreeWhy::PathOver { most: u16::MAX },
-                ));
+            let row = match Listed::new(names.len(), path, mode, oid) {
+                Ok(row) => row,
+                Err(err) => {
+                    path_error = Some(err);
+                    return Err(blaze_git_fetch::TreeError::new_for_store(
+                        path.as_bytes(),
+                        blaze_git_fetch::TreeWhy::PathOver { most: u16::MAX },
+                    ));
+                }
             };
-            let row = Listed { path_at, path_len, mode, payload: oid };
             if let Err(why) = names.try_extend_from_slice(path.as_bytes()) {
                 alloc_err = Some(why);
                 return Err(blaze_git_fetch::TreeError::new_for_store(
@@ -798,8 +830,8 @@ pub fn git_db_record_in<'a, D: ObjectSource<Alloc<'a>>, S: Sink>(
     if let Some(why) = alloc_err {
         return Err(UnpackError::Alloc(why));
     }
-    if path_overflow {
-        return Err(UnpackError::Pack(PackRefused::Form { why: "path table offset or length overflow" }));
+    if let Some(err) = path_error {
+        return Err(err);
     }
     if no_commit {
         return Err(UnpackError::NoCommit);
@@ -815,16 +847,7 @@ pub fn git_db_record_in<'a, D: ObjectSource<Alloc<'a>>, S: Sink>(
         Builder::with_sink(pack::Kind::Git, source_id, limits.pack, 0, out, alloc).map_err(UnpackError::Pack)?;
     let mut blob = Vec::new_in(alloc);
     for row in listed.iter() {
-        let Ok(at) = usize::try_from(row.path_at) else {
-            return Err(UnpackError::Pack(PackRefused::Form { why: "path offset overflow" }));
-        };
-        let end = at.saturating_add(usize::from(row.path_len));
-        let Some(path_bytes) = names.get(at..end) else {
-            return Err(UnpackError::Pack(PackRefused::Form { why: "path slice out of bounds" }));
-        };
-        let Ok(path) = core::str::from_utf8(path_bytes) else {
-            return Err(UnpackError::Pack(PackRefused::Form { why: "path not utf8" }));
-        };
+        let path = row.path(names.as_slice())?;
         if row.mode == Mode::Submodule {
             builder.file(path, Mode::Submodule, &row.payload.0).map_err(UnpackError::Pack)?;
             continue;
@@ -887,7 +910,7 @@ pub fn git_pack_record_in<'a, S: Sink>(
     let mut listed: Vec<Listed<ListedPayload>, Alloc<'a>> = Vec::new_in(alloc);
     let mut names: Vec<u8, Alloc<'a>> = Vec::new_in(alloc);
     let mut total = 0u64;
-    let mut failed: Option<AllocFailure> = None;
+    let mut failed: Option<UnpackError> = None;
     blaze_git_fetch::files(&mut index, root, limits.git_tree, alloc, |file| {
         if failed.is_some() {
             return;
@@ -905,25 +928,30 @@ pub fn git_pack_record_in<'a, S: Sink>(
             // Unreachable from `blaze_git_fetch::files`, which only emits `None` for `Submodule`.
             (_, None) | (GitMode::Submodule, Some(_)) => return,
         };
-        let row = Listed { path_at: names.len() as u32, path_len: file.path.len() as u16, mode, payload };
+        let row = match Listed::new(names.len(), file.path, mode, payload) {
+            Ok(row) => row,
+            Err(err) => {
+                failed = Some(err);
+                return;
+            }
+        };
         total = total.saturating_add(size);
         if let Err(why) = names.try_extend_from_slice(file.path.as_bytes()) {
-            failed = Some(why);
+            failed = Some(UnpackError::Alloc(why));
         } else if let Err(refused) = listed.try_push(row) {
-            failed = Some(refused.why);
+            failed = Some(UnpackError::Alloc(refused.why));
         }
     })
     .map_err(UnpackError::GitTree)?;
-    if let Some(why) = failed {
-        return Err(UnpackError::Alloc(why));
+    if let Some(err) = failed {
+        return Err(err);
     }
     let mut source = [0u8; 32];
     source[..20].copy_from_slice(&commit.0);
     let mut builder =
         Builder::with_sink(pack::Kind::Git, source, limits.pack, total, out, alloc).map_err(UnpackError::Pack)?;
     for row in listed.iter() {
-        let at = row.path_at as usize;
-        let path = core::str::from_utf8(&names[at..at + usize::from(row.path_len)]).expect("joined `str`s, cut at their ends");
+        let path = row.path(names.as_slice())?;
         match row.payload {
             ListedPayload::Blob(object) => {
                 let slot = builder.slot(path, row.mode, object.size).map_err(UnpackError::Pack)?;

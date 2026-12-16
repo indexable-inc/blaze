@@ -227,6 +227,123 @@ pub fn payload_digest(kind: PayloadKind, raw: &[u8]) -> ContentId {
     hasher.finish()
 }
 
+fn digest_eq(left: &ContentId, right: &ContentId) -> bool {
+    left.0.iter().zip(&right.0).fold(0u8, |diff, (a, b)| diff | (a ^ b)) == 0
+}
+
+impl WireHeader {
+    fn verify_digest(&self, raw: &[u8]) -> Result<(), WireCodecError> {
+        let computed = payload_digest(self.kind, raw);
+        if !digest_eq(&computed, &self.digest) {
+            return Err(WireCodecError::DigestMismatch { claimed: self.digest, computed });
+        }
+        Ok(())
+    }
+
+    fn decoded_len(&self, limit: u64) -> Result<usize, WireCodecError> {
+        let most = limit.min(isize::MAX as u64);
+        let error = WireCodecError::TooLarge {
+            what: "declared uncompressed payload",
+            len: self.uncompressed_len,
+            most,
+        };
+        if self.uncompressed_len > most {
+            return Err(error);
+        }
+        usize::try_from(self.uncompressed_len).map_err(|_| error)
+    }
+}
+
+/// A borrowed code envelope. Only raw frames expose verified bytes without decoding.
+#[derive(Clone, Copy, Debug)]
+pub struct CheckedCodeFrame<'a> {
+    header: WireHeader,
+    wire: &'a [u8],
+}
+
+/// Inspect code framing without allocation. Nonempty entropy streams still require
+/// decoding to validate stream termination and the digest of the decoded bytes.
+pub fn inspect_code_frame(wire: &[u8]) -> Result<CheckedCodeFrame<'_>, WireCodecError> {
+    let header = inspect_header(wire)?;
+    match header.kind {
+        PayloadKind::Aarch64Code | PayloadKind::X86_64Code => {}
+        PayloadKind::MonotonicU32 | PayloadKind::MonotonicU64 | PayloadKind::SymbolIds
+        | PayloadKind::Tags | PayloadKind::RawBytes => {
+            return Err(WireCodecError::Malformed { what: "expected a code payload", at: 8 });
+        }
+    }
+    let body = &wire[HEADER_LEN..];
+    match header.method {
+        Method::Raw => {
+            if u64::try_from(body.len()) != Ok(header.uncompressed_len) {
+                return Err(WireCodecError::Malformed {
+                    what: "Raw body length disagrees with uncompressed_len",
+                    at: HEADER_LEN as u64,
+                });
+            }
+            header.verify_digest(body)?;
+        }
+        Method::Rans4 | Method::LzRans4 => {
+            if header.uncompressed_len == 0 {
+                if header.method == Method::LzRans4 || !body.is_empty() {
+                    return Err(WireCodecError::Malformed { what: "invalid empty code stream", at: 16 });
+                }
+                header.verify_digest(body)?;
+            } else if body.is_empty() {
+                return Err(WireCodecError::Malformed { what: "missing code stream", at: HEADER_LEN as u64 });
+            } else if digest_eq(&header.digest, &ContentId([0; 32])) {
+                return Err(WireCodecError::Malformed { what: "missing code digest", at: 24 });
+            }
+        }
+        Method::FastLanesDelta | Method::DictBitPack => {
+            return Err(WireCodecError::Malformed { what: "invalid code method", at: 9 });
+        }
+    }
+    Ok(CheckedCodeFrame { header, wire })
+}
+
+impl<'a> CheckedCodeFrame<'a> {
+    pub fn header(&self) -> WireHeader {
+        self.header
+    }
+
+    pub fn wire(&self) -> &'a [u8] {
+        self.wire
+    }
+
+    /// Encoded bytes, including any transforms applied before compression.
+    pub fn body(&self) -> &'a [u8] {
+        &self.wire[HEADER_LEN..]
+    }
+
+    pub fn is_compressed(&self) -> bool {
+        self.header.method != Method::Raw
+    }
+
+    pub fn verified_raw_payload(&self) -> Option<&'a [u8]> {
+        (!self.is_compressed()).then_some(self.body())
+    }
+
+    /// Decode and verify within the supplied limit. Errors leave `out` empty.
+    pub fn decode_into<A: Allocator + Copy>(
+        &self,
+        max_decoded_bytes: u64,
+        out: &mut Vec<u8, A>,
+        alloc: A,
+    ) -> Result<WireHeader, WireCodecError> {
+        let Some(raw) = self.verified_raw_payload() else {
+            return decode_payload(self.wire, max_decoded_bytes, out, alloc);
+        };
+        out.clear();
+        self.header.decoded_len(max_decoded_bytes)?;
+        if let Err(err) = out.try_extend_from_slice(raw) {
+            out.clear();
+            return Err(err.into());
+        }
+        Ok(self.header)
+    }
+}
+
 /// Inspect and validate a `BZWC01` header without allocating.
 pub fn inspect_header(wire: &[u8]) -> Result<WireHeader, WireCodecError> {
     if wire.len() < HEADER_LEN {
@@ -522,19 +639,7 @@ fn decode_payload_inner<A: Allocator + Copy>(
 ) -> Result<WireHeader, WireCodecError> {
     out.clear();
     let header = inspect_header(wire)?;
-    let max_decoded_bytes = max_decoded_bytes.min(isize::MAX as u64);
-    if header.uncompressed_len > max_decoded_bytes {
-        return Err(WireCodecError::TooLarge {
-            what: "declared uncompressed payload",
-            len: header.uncompressed_len,
-            most: max_decoded_bytes,
-        });
-    }
-    let expected_len = usize::try_from(header.uncompressed_len).map_err(|_| WireCodecError::TooLarge {
-        what: "declared uncompressed payload",
-        len: header.uncompressed_len,
-        most: u64::try_from(usize::MAX).unwrap_or(u64::MAX),
-    })?;
+    let expected_len = header.decoded_len(max_decoded_bytes)?;
     let body = &wire[HEADER_LEN..];
 
     let result: Result<(), WireCodecError> = (|| {
@@ -598,10 +703,7 @@ fn decode_payload_inner<A: Allocator + Copy>(
         let skip_digest = false;
 
         if !skip_digest {
-            let computed = payload_digest(header.kind, out.as_slice());
-            if computed != header.digest {
-                return Err(WireCodecError::DigestMismatch { claimed: header.digest, computed });
-            }
+            header.verify_digest(out.as_slice())?;
         }
         Ok(())
     })();
@@ -2243,6 +2345,95 @@ mod tests {
         assert_eq!(hdr.digest, meta.digest);
         assert_eq!(decoded.as_slice(), raw, "lossless round-trip failed for {kind:?}");
         (meta, wire)
+    }
+
+    #[test]
+    fn checked_raw_code_borrows_verified_bytes_and_enforces_limits() {
+        let alloc = heap();
+        let mut wire = OwnVec::new_in(alloc);
+        let mut out = OwnVec::new_in(alloc);
+        let raw = &[0x13, 0x37];
+        for kind in [PayloadKind::Aarch64Code, PayloadKind::X86_64Code] {
+            let meta = encode_payload(kind, raw, &mut wire, alloc).expect("encode raw");
+            assert_eq!(meta.method, Method::Raw);
+            let frame = inspect_code_frame(wire.as_slice()).expect("inspect raw");
+            assert_eq!(frame.header().kind, kind);
+            assert_eq!(frame.wire(), wire.as_slice());
+            assert_eq!(frame.body(), raw);
+            assert!(!frame.is_compressed());
+            assert_eq!(frame.verified_raw_payload(), Some(&wire.as_slice()[HEADER_LEN..]));
+            assert_eq!(frame.decode_into(2, &mut out, alloc), Ok(frame.header()));
+            assert_eq!(out.as_slice(), raw);
+            assert!(matches!(frame.decode_into(1, &mut out, alloc), Err(WireCodecError::TooLarge { .. })));
+            assert!(out.is_empty());
+
+            wire[24] ^= 1;
+            assert!(matches!(inspect_code_frame(wire.as_slice()), Err(WireCodecError::DigestMismatch { .. })));
+            wire[24] ^= 1;
+            wire[16] = 1;
+            assert!(matches!(inspect_code_frame(wire.as_slice()), Err(WireCodecError::Malformed { .. })));
+        }
+        encode_payload(PayloadKind::RawBytes, raw, &mut wire, alloc).expect("encode data");
+        assert!(matches!(inspect_code_frame(wire.as_slice()), Err(WireCodecError::Malformed { .. })));
+    }
+
+    #[test]
+    fn checked_entropy_code_defers_payload_verification_until_decode() {
+        let alloc = heap();
+        let raw = [0x90u8; 256];
+        let mut wire = OwnVec::new_in(alloc);
+        let mut body = OwnVec::new_in(alloc);
+        let mut out = OwnVec::new_in(alloc);
+        for method in [Method::Rans4, Method::LzRans4] {
+            encode_payload(PayloadKind::X86_64Code, &raw, &mut wire, alloc).expect("encode header");
+            // Force both methods independently of the encoder's size heuristic.
+            wire.truncate(HEADER_LEN);
+            wire[9] = method.to_byte();
+            wire[10] = 0;
+            assert!(matches!(inspect_code_frame(wire.as_slice()), Err(WireCodecError::Malformed { .. })));
+            if method == Method::Rans4 {
+                rans4_encode_into(&raw, &mut body).expect("rANS");
+            } else {
+                lz_rans4_encode(&raw, &mut body, alloc).expect("LZ");
+            }
+            wire.extend_from_slice(body.as_slice());
+            let frame = inspect_code_frame(wire.as_slice()).expect("inspect compressed");
+            assert!(frame.is_compressed());
+            assert_eq!(frame.body(), body.as_slice());
+            assert_eq!(frame.verified_raw_payload(), None);
+            assert_eq!(frame.decode_into(256, &mut out, alloc), Ok(frame.header()));
+            assert_eq!(out.as_slice(), &raw);
+
+            wire[24] ^= 1;
+            let frame = inspect_code_frame(wire.as_slice()).expect("envelope only");
+            assert!(matches!(frame.decode_into(256, &mut out, alloc), Err(WireCodecError::DigestMismatch { .. })));
+            assert!(out.is_empty());
+            wire.as_mut_slice()[24..HEADER_LEN].fill(0);
+            assert!(matches!(inspect_code_frame(wire.as_slice()), Err(WireCodecError::Malformed { .. })));
+        }
+    }
+
+    #[test]
+    fn empty_code_envelopes_agree_with_the_decoder() {
+        let alloc = heap();
+        let mut wire = OwnVec::new_in(alloc);
+        let mut out = OwnVec::new_in(alloc);
+        let meta = encode_payload(PayloadKind::Aarch64Code, &[], &mut wire, alloc).expect("empty");
+        assert_eq!(meta.method, Method::Raw);
+        for method in [Method::Raw, Method::Rans4, Method::LzRans4] {
+            wire.truncate(HEADER_LEN);
+            wire[9] = method.to_byte();
+            let frame = inspect_code_frame(wire.as_slice());
+            assert_eq!(frame.is_ok(), method != Method::LzRans4);
+            assert_eq!(frame.is_ok(), decode_payload(wire.as_slice(), 0, &mut out, alloc).is_ok());
+            wire[24] ^= 1;
+            assert!(inspect_code_frame(wire.as_slice()).is_err());
+            assert!(decode_payload(wire.as_slice(), 0, &mut out, alloc).is_err());
+            wire[24] ^= 1;
+            wire.push(0);
+            assert!(inspect_code_frame(wire.as_slice()).is_err());
+            assert!(decode_payload(wire.as_slice(), 0, &mut out, alloc).is_err());
+        }
     }
 
     #[test]

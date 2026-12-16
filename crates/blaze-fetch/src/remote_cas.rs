@@ -1906,7 +1906,6 @@ fn read_u32_le(bytes: &[u8], offset: usize) -> Result<u32, RemoteCasError> {
 #[cfg(test)]
 mod tests {
     use blaze_own::testing::{Counting, TestHeap};
-    use blaze_own::with_brand;
 
     use super::*;
 
@@ -1964,8 +1963,7 @@ mod tests {
     #[test]
     fn remote_cas_blzbat01_batch_wire_codecs_round_trip_and_tamper() {
         let counting = Counting::new(TestHeap);
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(&counting, brand);
+        BrandedAlloc::scope(&counting, |alloc| {
             let k0 = blaze_ids::b3::hash(b"record-zero");
             let k1 = blaze_ids::b3::hash(b"record-one");
             let k2 = blaze_ids::b3::hash(b"record-missing");
@@ -2025,10 +2023,10 @@ mod tests {
             );
             let resp_dec = LinearGuard::new(
                 must_ok(
-                    decode_pull_batch_resp(resp_wire.as_slice(), MAX_BATCH_PAYLOAD_BYTES, &alloc),
+                    decode_pull_batch_resp(resp_wire.as_slice(), MAX_BATCH_PAYLOAD_BYTES, alloc),
                     "dec pull resp",
                 ),
-                |decoded| decoded.free(&alloc),
+                |decoded| decoded.free(alloc),
             );
             assert!(resp_dec.items().len() == 3);
             assert!(resp_dec.items()[0] == resp_items[0]);
@@ -2049,10 +2047,10 @@ mod tests {
             );
             let push_dec = LinearGuard::new(
                 must_ok(
-                    decode_push_batch_req(push_wire.as_slice(), MAX_BATCH_PAYLOAD_BYTES, &alloc),
+                    decode_push_batch_req(push_wire.as_slice(), MAX_BATCH_PAYLOAD_BYTES, alloc),
                     "dec push req",
                 ),
-                |decoded| decoded.free(&alloc),
+                |decoded| decoded.free(alloc),
             );
             assert!(push_dec.items().len() == 2);
             assert!(push_dec.items()[0] == push_items[0]);

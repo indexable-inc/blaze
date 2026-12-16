@@ -1,0 +1,42 @@
+{
+  "crate": "blaze-p2p",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3959,
+  "fixed": [
+    {
+      "pr": 3938,
+      "lane": "H37",
+      "severity": "P0",
+      "summary": "Pin transfer metadata/slice integrity, verify canonical zero-padding, harden peer eviction and FEC geometry, and eliminate quadratic mesh/trust lookups",
+      "mechanism": "Pinned transfer metadata/lengths and immutable slice contents with canonical zero-padding verification before delivery; cleared retry output buffers and reserved terminal-action queue capacity; protected active and quarantined peers during peer-table eviction; checked wire.rs stripe geometry and validated fec.rs destination buffers atomically; switched trust.rs publisher lookup to binary search and mesh.rs top-two candidate selection to linear time.",
+      "files": [
+        "crates/blaze-p2p/src/bloom.rs",
+        "crates/blaze-p2p/src/fec.rs",
+        "crates/blaze-p2p/src/mesh.rs",
+        "crates/blaze-p2p/src/tests.rs",
+        "crates/blaze-p2p/src/trust.rs",
+        "crates/blaze-p2p/src/wire.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P3",
+      "summary": "Zero-caller library integration: wire a live cache transport adapter when enabling LAN/WAN P2P store transport while keeping object identity and integrity in the existing store",
+      "files": [
+        "crates/blaze-p2p/src/mesh.rs"
+      ],
+      "blocked_by": null
+    }
+  ],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Self-contained sans-IO P2P FEC/mesh/bloom/trust library; zero P0/P1 issues after Wave-2 hardening (#3938 H37) and cross-crate seam verification against blaze-fetch and blaze-remote (#3959 H102). Live transport adapter integration tracked as P3."
+  },
+  "conclusions": [
+    "Wave-2 hardening closed transfer metadata pinning, immutable slice and canonical zero-padding checks, peer eviction safety, FEC/wire geometry validation, and linear trust/mesh selection (#3938).",
+    "H102 cross-crate seam audit across (blaze-p2p, blaze-fetch, blaze-remote) confirmed consistent trust, digest, and wire framing contracts with zero open P0/P1 findings (#3959)."
+  ]
+}

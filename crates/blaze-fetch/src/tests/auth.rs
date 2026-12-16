@@ -14,7 +14,7 @@ use blaze_manifest::lock::{Lock, LockId};
 use blaze_own::cap::Vec as CapVec;
 use blaze_own::{
     Alloc, BTreeMap, BrandedAlloc, DropWith, FixedString, Full, LinearGuard, String as OwnString,
-    Vec as OwnVec, VecDeque, with_brand,
+    Vec as OwnVec, VecDeque,
 };
 use blaze_sim::{Broke, Config, Tape};
 use blaze_text::{Writes as _, text_in};
@@ -535,15 +535,14 @@ fn plan_with_registries_includes_configured_sparse_registry_and_skips_others() {
             .str("\"\n")
     });
     let lock = Lock::read(lock_src.as_bytes(), a).expect("lock");
-    with_brand(|brand| {
-        let ba = BrandedAlloc::new(a, brand);
-        let planned = plan_with_registries(&lock, &[PRIVATE_INDEX], a, &ba).expect("plan");
+    BrandedAlloc::scope(a, |ba| {
+        let planned = plan_with_registries(&lock, &[PRIVATE_INDEX], a, ba).expect("plan");
         assert_eq!(planned.plan.units.len(), 1);
         assert_eq!(planned.unit_registries.len(), 1);
         assert_eq!(planned.unit_registries[0], Some("https://registry.corp.example/index/"));
         assert_eq!(planned.plan.skipped.len(), 1);
         assert!(matches!(planned.plan.skipped[0], Skip::OtherRegistry { name: "unconfigured-crate", .. }));
-        planned.drop_with(&ba);
+        planned.drop_with(ba);
     });
 }
 

@@ -1,0 +1,28 @@
+{
+  "crate": "blaze-git-meta",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3959,
+  "fixed": [
+    {
+      "pr": 3938,
+      "lane": "H37",
+      "severity": "P1",
+      "summary": "Validate relative paths, entry counts, and metadata invariants in blaze-git-meta",
+      "mechanism": "Enforced strict relative-path normalization/validation and bounded entry counts across git metadata parsing and serialization in lib.rs.",
+      "files": [
+        "crates/blaze-git-meta/src/lib.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Focused Git metadata parsing and validation crate; clean after Wave-2 hardening (#3938 H37) and cross-crate seam review against blaze-git and blaze-git-fetch (#3959 H102)."
+  },
+  "conclusions": [
+    "Relative path and count validation hardened in #3938 (H37).",
+    "H102 cross-crate seam audit across (blaze-git-meta, blaze-git, blaze-git-fetch) verified OID representations, metadata paths, and tree modes with zero open P0/P1 findings (#3959)."
+  ]
+}

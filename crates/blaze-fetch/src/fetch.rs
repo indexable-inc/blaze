@@ -711,7 +711,13 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
             let alone = self.in_flight == 0;
             if alone || self.in_flight.checked_add(self.next_most(unit)).is_some_and(|n| n <= self.limits.bytes_most) {
                 self.ready.pop_front();
-                return Some(self.ask(unit, now));
+                match self.ask(unit, now) {
+                    Ok(effect) => return Some(effect),
+                    Err(why) => {
+                        self.fail(unit, Why::Git(why));
+                        continue;
+                    }
+                }
             }
             break;
         }
@@ -1420,7 +1426,7 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
         }
     }
 
-    fn ask(&mut self, unit: u32, now: u64) -> Effect<'a> {
+    fn ask(&mut self, unit: u32, now: u64) -> Result<Effect<'a>, PktWhy> {
         let Phase::Ready(step) = self.states[unit as usize].phase else {
             unreachable!("only a ready unit is queued")
         };
@@ -1456,7 +1462,7 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
             }
             (Some(Unit::Git { repo, commit, .. }), Step::Crate | Step::GitFetch) => {
                 url.str(repo.trim_end_matches('/')).str("/git-upload-pack");
-                blaze_git_fetch::fetch_request(*commit, 1, &mut body).expect("a fetch request of one commit fits any limit");
+                blaze_git_fetch::fetch_request(*commit, 1, &mut body)?;
                 (Method::Post, &UPLOAD)
             }
             (None, Step::Crate | Step::Advert | Step::GitFetch) => (Method::Get, &[]),
@@ -1474,7 +1480,7 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
             ask = Ask { unit, seq: state.seq };
         }
         self.asked.push(unit);
-        Effect::Http {
+        Ok(Effect::Http {
             ask,
             method,
             url,
@@ -1485,7 +1491,7 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
             deadline_ns: deadline,
             https_only: true,
             redirects: 10,
-        }
+        })
     }
 
     /// A whole answer of `step`, its length checked: verified, then unpacked or followed.
