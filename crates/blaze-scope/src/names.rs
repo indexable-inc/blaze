@@ -30,7 +30,7 @@ use crate::facts::Name;
 use crate::guarded::{GuardedVec, guard};
 
 mod seam;
-pub use seam::{RootRead, ScopeRead, VariantHit, variant_in};
+pub use seam::{RootRead, ScopeRead, TraitEntry, VariantHit, variant_in};
 
 /// The finished records a path is read through: the working forms of a fresh solve
 /// (`&ScopeBuilder`, `&CrateRootBuilder`) or a names record's views of its own bytes
@@ -395,12 +395,14 @@ fn require_scope<'w, N: Name, W: World<N>>(world: &'w W, origin: ItemKey, target
 }
 
 fn traits_from<'a, N: Name, W: World<N>>(world: &W, module: ItemKey, include_prelude: bool) -> Result<GuardedVec<'a, ItemKey>, PathError> using alloc: Alloc<'a> {
+    let missing = PathError { module, at: 0, why: Why::NotRead { module, layer: Unheld::Step } };
+    let chain = world.chain(module).ok_or(missing)?;
+    let head = world.root_of(module).ok_or(missing)?.head();
     let mut out: GuardedVec<'a, ItemKey> = GuardedVec::new_in(alloc);
     let mut seen = guard(Set::<ItemKey>::new(), alloc);
     let mut stack = guard(Vec::<(ItemKey, Unheld)>::new(), alloc);
     if include_prelude && !world.no_implicit_prelude(module) {
-        let root = world.root_of(module).ok_or(PathError { module, at: 0, why: Why::NotRead { module, layer: Unheld::Step } })?;
-        if let Some(prelude) = root.head().prelude {
+        if let Some(prelude) = head.prelude {
             stack.0.push((prelude, Unheld::Prelude { builtin: None }));
         }
     }
@@ -412,13 +414,19 @@ fn traits_from<'a, N: Name, W: World<N>>(world: &W, module: ItemKey, include_pre
             continue;
         }
         let scope = require_scope::<N, W>(world, module, m, layer)?;
-        scope.each_trait(&mut |key| out.push(key));
+        // Visibility is relative to the original caller even after several glob hops.
+        let local = m == module;
+        scope.each_trait(&mut |entry| {
+            if local || visible(entry.vis, chain, head.krate) {
+                out.push(entry.key);
+            }
+        });
         let next: Unheld = match layer {
             Unheld::Prelude { .. } => Unheld::Prelude { builtin: None },
             Unheld::Step | Unheld::Glob | Unheld::MacroUse => Unheld::Glob,
         };
         for edge in scope.globs().iter() {
-            if edge.source.kind == DefKind::Module {
+            if edge.source.kind == DefKind::Module && (local || visible(edge.vis, chain, head.krate)) {
                 stack.0.push((edge.source.key, next));
             }
         }

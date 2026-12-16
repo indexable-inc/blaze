@@ -107,6 +107,10 @@ pub enum NamesRecordError {
     NotItsScope { module: ItemKey, found: ItemKey },
     /// The `CrateRoot` record did not read.
     Root(FormatError),
+    /// Enum row index where the variant runs cease to partition the table (enum count for a trailing gap).
+    VariantPartition { row: usize },
+    /// A variant's record flag is neither zero nor one.
+    VariantFlag { owner: ItemKey, at: usize },
     /// A variant's name is not UTF-8.
     Name { owner: ItemKey },
     /// A failed call's macro path is not UTF-8.
@@ -645,6 +649,22 @@ impl Head {
         }
         Ok(head)
     }
+
+    /// Both verification modes check the same rows before handing them to `Variants`.
+    fn check_variant(&self, bytes: &[u8], owner: ItemKey, k: usize) -> Result<(), NamesRecordError> {
+        // Head::read checked both sections, and the caller bounded k by self.variants.
+        let v = self.variants_at + k * VARIANT_ROW;
+        if bytes[v + 40] > 1 {
+            return Err(NamesRecordError::VariantFlag { owner, at: v + 40 });
+        }
+        let (at, len) = (le32(bytes, v + 32) as usize, le32(bytes, v + 36) as usize);
+        if at.checked_add(len).is_none_or(|end| end > self.root_at - self.strings_at) {
+            return Err(NamesRecordError::Short { what: "a variant name", at: v });
+        }
+        let start = self.strings_at + at;
+        core::str::from_utf8(&bytes[start..start + len]).map_err(|_| NamesRecordError::Name { owner })?;
+        Ok(())
+    }
 }
 
 /// How a names record's body sections are verified (rule 74).
@@ -731,7 +751,7 @@ pub struct Verified<'m> {
 
 impl<'m> Verified<'m> {
     /// Checks the header, alignment, all section bounds, and the crate root record in O(1),
-    /// deferring per-module `ScopeView::read`, enum variant UTF-8, and failed-call checks until
+    /// deferring per-module `ScopeView::read`, enum variant name and flag checks, and failed-call checks until
     /// each accessed entry is read through [`NamesRecord`].
     pub fn check_header(bytes: &'m [u8]) -> Result<Verified<'m>, NamesRecordError> {
         let head = Head::read(bytes)?;
@@ -824,23 +844,24 @@ impl<'m> Verified<'m> {
                 }
             }
         }
-        let strings_len = head.root_at - head.strings_at;
+        let mut variant_end: usize = 0;
         for i in 0..head.enums {
             let row = head.enums_at + i * ENUM_ROW;
             let owner = key_at(bytes, row);
             let (first, count) = (le32(bytes, row + 32) as usize, le32(bytes, row + 36) as usize);
-            if first.checked_add(count).is_none_or(|end| end > head.variants) {
-                return Err(NamesRecordError::Short { what: "an enum's variant rows", at: row });
+            if first != variant_end {
+                return Err(NamesRecordError::VariantPartition { row: i });
             }
-            for k in first..first + count {
-                let v = head.variants_at + k * VARIANT_ROW;
-                let (at, len) = (le32(bytes, v + 32) as usize, le32(bytes, v + 36) as usize);
-                if at.checked_add(len).is_none_or(|end| end > strings_len) {
-                    return Err(NamesRecordError::Short { what: "a variant name", at: v });
-                }
-                let start = head.strings_at + at;
-                core::str::from_utf8(&bytes[start..start + len]).map_err(|_| NamesRecordError::Name { owner })?;
+            variant_end = first
+                .checked_add(count)
+                .filter(|&end| end <= head.variants)
+                .ok_or(NamesRecordError::Short { what: "an enum's variant rows", at: row })?;
+            for k in first..variant_end {
+                head.check_variant(bytes, owner, k)?;
             }
+        }
+        if variant_end != head.variants {
+            return Err(NamesRecordError::VariantPartition { row: head.enums });
         }
         CrateRootView::read(&bytes[head.root_at..head.root_at + head.root_len]).map_err(NamesRecordError::Root)?;
         // The refused calls: rows by increasing call key, each path and file a UTF-8 range of
@@ -1075,17 +1096,31 @@ impl<'m> NamesRecord<'m> {
             return None;
         }
         if matches!(self.mode, CheckMode::Lazy(_)) {
-            let strings_len = self.head.root_at.checked_sub(self.head.strings_at)?;
+            let expected_first = match i.checked_sub(1) {
+                None => 0usize,
+                Some(prev) => {
+                    let prev_row = self.head.enums_at + prev * ENUM_ROW;
+                    let prev_first = usize::try_from(le32(self.bytes, prev_row + 32)).ok()?;
+                    let prev_count = usize::try_from(le32(self.bytes, prev_row + 36)).ok()?;
+                    prev_first.checked_add(prev_count)?
+                }
+            };
+            if first != expected_first {
+                return None;
+            }
+            let expected_end = if i + 1 < self.head.enums {
+                let next_row = self.head.enums_at + (i + 1) * ENUM_ROW;
+                usize::try_from(le32(self.bytes, next_row + 32)).ok()?
+            } else {
+                self.head.variants
+            };
+            if end_variants != expected_end {
+                return None;
+            }
             for k in first..end_variants {
-                let v = self.head.variants_at.checked_add(k.checked_mul(VARIANT_ROW)?)?;
-                let at = usize::try_from(le32(self.bytes, v + 32)).ok()?;
-                let len = usize::try_from(le32(self.bytes, v + 36)).ok()?;
-                if at.checked_add(len).is_none_or(|end| end > strings_len) {
+                if self.head.check_variant(self.bytes, owner, k).is_err() {
                     return None;
                 }
-                let start = self.head.strings_at.checked_add(at)?;
-                let name_slice = self.bytes.get(start..start.checked_add(len)?)?;
-                core::str::from_utf8(name_slice).ok()?;
             }
         }
         Some(Variants {
@@ -1384,6 +1419,70 @@ mod sizing_tests {
         fn read(&self, krate: usize, path: &str) -> Option<&'a str> {
             (krate == 0 && path == self.0).then_some(self.1)
         }
+    }
+
+    fn two_enums<'a>(bump: Bump<'a>) -> (RecordBytes<'a>, Head) {
+        let texts = OneFile("/enums/lib.rs", "#![no_core]\npub enum A { X } pub enum B { Y }");
+        let input = CrateInput {
+            name: "enums",
+            key: CrateItemKey(ContentId::of("blaze-scope variant rows test", b"enums")),
+            edition: Edition::E2021,
+            implicit: Implicit { std: StdIs::Rust, prelude: Prelude::Rust(edition::Edition::Edition2021), proc_macro: false, entry: false },
+            root: texts.0,
+            shown_from: "/",
+            features: &[],
+            deps: &[],
+            cfg: &[],
+            #[cfg(feature = "build-script")]
+            script: None,
+        };
+        let (solved, _) = resolve_by_records(&[input], Sysroot::default(), &texts, &Serial, &Ready::serial(std::time::Duration::from_secs(60)), bump)
+            .expect("solve enums");
+        let bytes = encode(Arena::of(bump), solved.first().expect("solved crate").names).expect("encode enums");
+        let head = Verified::check(aligned(&bytes, bump)).expect("valid enum runs").head;
+        assert_eq!((head.enums, head.variants), (2, 2));
+        (bytes, head)
+    }
+
+    #[test]
+    fn enum_runs_cannot_overlap_or_leave_gaps() {
+        let frame = blaze_mem::Frame::new(blaze_mem::Tag::Nameres).expect("frame");
+        let erased = blaze_own::Erased::new(&frame);
+        let bump = erased.bump();
+        let (mut bytes, head) = two_enums(bump);
+        let first_owner = key_at(&bytes, head.enums_at);
+        let second_owner = key_at(&bytes, head.enums_at + ENUM_ROW);
+        let second = head.enums_at + ENUM_ROW;
+        // The encoder orders owners by key. Both runs have one row.
+        for (field, row, rejected_owner) in [
+            (second + 32, 1, second_owner),
+            (head.enums_at + 36, 1, first_owner),
+            (second + 36, 2, second_owner),
+        ] {
+            let original = le32(&bytes, field);
+            bytes[field..field + 4].copy_from_slice(&0u32.to_le_bytes());
+            let corrupt = aligned(&bytes, bump);
+            assert!(matches!(Verified::check(corrupt), Err(NamesRecordError::VariantPartition { row: at }) if at == row));
+            let lazy = NamesRecord::open(Verified::check_header(corrupt).expect("valid header"));
+            assert!(lazy.variants(rejected_owner).is_none());
+            bytes[field..field + 4].copy_from_slice(&original.to_le_bytes());
+        }
+    }
+
+    #[test]
+    fn full_and_lazy_reads_reject_non_boolean_variant_flags() {
+        let frame = blaze_mem::Frame::new(blaze_mem::Tag::Nameres).expect("frame");
+        let erased = blaze_own::Erased::new(&frame);
+        let bump = erased.bump();
+        let (mut bytes, head) = two_enums(bump);
+        let owner = key_at(&bytes, head.enums_at);
+        let flag = head.variants_at + 40;
+        bytes[flag] = 2;
+        let corrupt = aligned(&bytes, bump);
+        assert!(matches!(Verified::check(corrupt), Err(NamesRecordError::VariantFlag { owner: key, at }) if key == owner && at == flag));
+        let lazy = NamesRecord::open(Verified::check_header(corrupt).expect("valid header"));
+        assert!(lazy.variants(owner).is_none());
+        assert_eq!(lazy.variants(key_at(corrupt, head.enums_at + ENUM_ROW)).expect("unaffected enum").len(), 1);
     }
 
     /// Deep nested module chains deduplicate via suffix sharing: `chains` and `chain_places`

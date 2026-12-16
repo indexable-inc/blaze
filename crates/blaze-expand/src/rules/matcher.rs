@@ -689,20 +689,14 @@ fn match_loop_inner<'f>(
             }
             Loc::Literal(lhs) => {
                 match token.map(|at| view.kind(at)) {
-                    Some(TokenKind::Literal { kind, .. })
-                        if matches!(
-                            def.kind(lhs),
-                            TokenKind::Literal { kind: k, .. }
-                                if k.without_doc_provenance() == kind.without_doc_provenance()
-                        ) && view.bytes(src.at) == def.bytes(lhs) =>
-                    {
+                    Some(TokenKind::Literal { .. }) if same_literal(view, src.at, def, lhs) => {
                         item.dot += 1;
                     }
                     Some(TokenKind::Literal { .. } | TokenKind::Ident { .. } | TokenKind::Punct { .. }) => {
                         res.add_err(MatchError::Built(CallError::UnexpectedToken(view.origin(src.at))));
                         item.is_error = true;
                     }
-                    _ => {
+                    Some(TokenKind::Open(_) | TokenKind::Close(_)) | None => {
                         let at = token_at(view, src);
                         res.add_err(MatchError::Built(CallError::Binding(at, Msg::ExpectedLiteral(lhs))));
                         item.is_error = true;
@@ -1070,24 +1064,30 @@ fn eat_char(view: &View<'_, '_>, src: &mut Level, c: char) -> bool {
     found
 }
 
+/// Literal bytes concatenate the body and suffix, so their boundary is significant.
+pub(super) fn same_literal(
+    view: &View<'_, '_>,
+    at: u32,
+    def: super::Def<'_>,
+    lhs: super::DefTok,
+) -> bool {
+    let literal = |token: TokenKind| match token {
+        TokenKind::Literal { kind, suffix_len, .. } => {
+            Some((kind.without_doc_provenance(), suffix_len))
+        }
+        TokenKind::Ident { .. } | TokenKind::Punct { .. } | TokenKind::Open(_) | TokenKind::Close(_) => None,
+    };
+    let Some(want) = literal(def.kind(lhs)) else { return false };
+    literal(view.kind(at)) == Some(want) && view.bytes(at) == def.bytes(lhs)
+}
+
 /// Whether `src` starts with the separator: where the input goes on after it.
 pub(super) fn expect_separator(view: &View<'_, '_>, def: super::Def<'_>, src: Level, sep: Sep) -> Option<u32> {
     let mut fork = src;
     let ok = match sep {
         Sep::Ident(lhs) => same_name(view, expect_ident(view, &mut fork, true)?, def, lhs),
         Sep::Lifetime { name, .. } => same_name(view, expect_lifetime(view, &mut fork)?, def, name),
-        // mbe compares a literal's text alone, `'a'` equal to `"a"`; this compares kinds too,
-        // as rustc's token equality does.
-        Sep::Literal(lhs) => {
-            let at = expect_leaf(view, &mut fork)?;
-            match (view.kind(at), def.kind(lhs)) {
-                (TokenKind::Literal { kind: a, .. }, TokenKind::Literal { kind: b, .. }) => {
-                    a.without_doc_provenance() == b.without_doc_provenance()
-                        && view.bytes(at) == def.bytes(lhs)
-                }
-                _ => false,
-            }
-        }
+        Sep::Literal(lhs) => same_literal(view, expect_leaf(view, &mut fork)?, def, lhs),
         Sep::Puncts { at: lhs, len } => {
             let glued = match fork.is_empty() {
                 true => 0,

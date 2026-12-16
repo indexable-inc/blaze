@@ -117,8 +117,32 @@ fn an_earlier_wildcard_shadows_a_more_specific_arm() {
         check(body, &tokens(input), Some(0));
     }
     check("(one two)=>{}; ($i:ident)=>{$i}; (one)=>{later}", &tokens("one"), Some(1));
-    // The first arm matches but cannot transcribe its binding outside the repetition.
-    check("($($i:ident)*)=>{$i}; (one)=>{second}", &tokens("one"), Some(1));
+}
+
+#[test]
+fn literal_patterns_and_separators_distinguish_the_suffix_boundary() {
+    for (body, matched, rejected) in [
+        (r#"("ab") => { 1 }; ($t:tt) => { 2 }"#, r#""ab""#, r#""a"b"#),
+        (r#"($($i:ident)"ab"*) => { 1 }; ($($t:tt)*) => { 2 }"#, r#"x "ab" y"#, r#"x "a"b y"#),
+    ] {
+        assert_eq!(check(body, &tokens(matched), Some(0)).tokens.text_at(0), "1");
+        assert_eq!(check(body, &tokens(rejected), Some(1)).tokens.text_at(0), "2");
+    }
+}
+
+#[test]
+fn a_matching_arm_commits_even_when_transcription_fails() {
+    for body in [
+        "($($a:ident)*) => { $a }; ($x:ident) => { 2 }",
+        "($($a:ident)*) => { prefix $a }; ($x:ident) => { 2 }",
+    ] {
+        let out = check(body, &tokens("x"), None);
+        assert!(out.tokens.is_empty());
+        let [Diagnostic::Binding { message, .. }] = &out.diagnostics[..] else {
+            panic!("wrong failure: {:?}", out.diagnostics)
+        };
+        assert_eq!(out.note_text(*message), "expected simple binding, found nested binding `a`");
+    }
 }
 
 #[test]

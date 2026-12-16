@@ -37,6 +37,7 @@ use crate::frame::{Frame, Tag, task};
 use blaze_own::{Alloc, DropWith};
 use blaze_own::cap::Vec as CapVec;
 use crate::guarded::{Guarded, guard};
+use core::cmp::Reverse;
 use core::fmt::{self, Write as _};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -1566,7 +1567,7 @@ impl<'p, 'd, 'f> Engine<'p, 'd, 'f> {
         Engine { program, def, frame, budget: Budget { steps: 0 }, parser_texts: guard(CapVec::new(), Alloc::of(frame)) }
     }
 
-    /// The call: the first arm that matches and transcribes, else the error rustc gives.
+    /// The first matching arm commits the call, even if its template is invalid.
     fn run(
         &mut self,
         style: Style,
@@ -1581,8 +1582,6 @@ impl<'p, 'd, 'f> Engine<'p, 'd, 'f> {
         let mut scratch = matcher::Match::new_in(self.frame);
         let mut tx = transcribe::Scratch::new_in(self.frame);
         let start = out.exp.tokens.mark();
-        // The arms that can match, in order: the first that matches and transcribes is the
-        // call's, as in rustc.
         let mut lin = linear::Linear::new_in(self.program, self.frame);
         let oracle = ORACLE.load(Ordering::Relaxed);
         if oracle {
@@ -1628,19 +1627,21 @@ impl<'p, 'd, 'f> Engine<'p, 'd, 'f> {
                     out.exp.arm = Some(crate::tokens::index(idx));
                     return Ok(Ok(()));
                 }
-                Ok(Some(_)) => tx.truncate(out, start),
+                Ok(Some(error)) => {
+                    tx.truncate(out, start);
+                    let rules = crate::tokens::index(self.program.arms.len());
+                    return Ok(diagnose(out, error, rules, self));
+                }
                 Err(error) => return Ok(Err(error)),
             }
         }
-        // No arm gave the expansion: every arm of the style again, as rustc's expander tries
-        // them, for the error of the best. An arm that matched failed to transcribe above, so
-        // it is matched again only. This is the exact mode: the position-set matcher, which
-        // keeps every position's first error and what it had bound.
+        // No arm matched. Try every arm of this style in exact mode to diagnose the
+        // closest failure. Only its rank and first error survive the next match.
         if oracle {
             ORACLE_COUNTS[3].fetch_add(1, Ordering::Relaxed);
         }
         let mut track = failure::Tracker::new(self.budget.steps);
-        let mut best: Option<(matcher::Match<'f>, usize)> = None;
+        let mut best: Option<((usize, Reverse<usize>), matcher::MatchError)> = None;
         for idx in 0..self.program.arms.len() {
             let arm = self.program.arms[idx];
             if arm.style != style {
@@ -1648,43 +1649,23 @@ impl<'p, 'd, 'f> Engine<'p, 'd, 'f> {
             }
             track.arm = crate::tokens::index(idx);
             matcher::match_(self, &arm, &mut view, &mut buffers.0, &mut scratch, Some(&mut track))?;
-            match &mut best {
-                Some((prev, prev_idx)) => {
-                    let better = (scratch.unmatched, -(scratch.bound as i64))
-                        < (prev.unmatched, -(prev.bound as i64));
-                    if better {
-                        blaze_own::swap_linear(prev, &mut scratch);
-                        *prev_idx = idx;
-                    }
-                }
-                None => {
-                    let taken = blaze_own::replace_linear(&mut scratch, matcher::Match::new_in(self.frame));
-                    best = Some((taken, idx));
-                }
+            let error = scratch.err.expect("the first matching arm committed the call");
+            let rank = (scratch.unmatched, Reverse(scratch.bound));
+            if best.is_none_or(|(prev, _)| rank < prev) {
+                best = Some((rank, error));
             }
         }
         let rules = crate::tokens::index(self.program.arms.len());
-        let (best, idx) = best.expect("an arm of the style was tried");
-        let arm = self.program.arms[idx];
-        let error = match best.err {
-            Some(matcher::MatchError::Fragment(error)) => error,
-            Some(error) => {
+        let (_, best) = best.expect("an arm of the style was tried");
+        let error = match best {
+            matcher::MatchError::Fragment(error) => error,
+            matcher::MatchError::Built(_) | matcher::MatchError::Expected { .. } => {
                 match failure::match_failure(self, &track, &view, out)? {
                     Ok(Some(found)) => {
                         out.diagnose(found);
                         return Ok(Ok(()));
                     }
-                    Ok(None) => error.build(),
-                    Err(error) => return Ok(Err(error)),
-                }
-            }
-            None => {
-                match transcribe::transcribe(self, &arm, &view, &best.bindings.0, out, &mut tx)? {
-                    Ok(Some(error)) => {
-                        tx.truncate(out, start);
-                        error
-                    }
-                    Ok(None) => unreachable!("an arm that matches and transcribes was found first"),
+                    Ok(None) => best.build(),
                     Err(error) => return Ok(Err(error)),
                 }
             }

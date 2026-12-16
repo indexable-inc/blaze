@@ -45,7 +45,7 @@ use blaze_surface::{Binding, CallShape, CrateRootBuilder, CrateRootHead, DefKind
 
 use crate::asked::Question;
 use crate::crate_scope::Dep;
-use crate::names::{PathError, RootRead, ScopeRead, VariantHit, Why, World, Written, variant_in};
+use crate::names::{PathError, RootRead, ScopeRead, TraitEntry, VariantHit, Why, World, Written, variant_in};
 use crate::nested_input::{CallTokens, NestedInputError};
 use crate::resolve::{Built, CrateNames, EAGER_DEPTH, definition_of};
 use crate::task::{Loc, to_fn_macro_path_head};
@@ -427,7 +427,7 @@ impl<'w, 'a> ScopeRead<'w, &'a str> for ValueScope<'w, 'a> {
         }
     }
 
-    fn each_trait(self, each: &mut dyn FnMut(ItemKey)) {
+    fn each_trait(self, each: &mut dyn FnMut(TraitEntry)) {
         if let ValueScope::Own { scope, .. } = self {
             <&'w ScopeBuilder<&'a str> as ScopeRead<'w, &'a str>>::each_trait(scope, each);
         }

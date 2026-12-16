@@ -11,11 +11,18 @@
 use blaze_id::ItemKey;
 use blaze_surface::{
     Binding, CrateRootBuilder, CrateRootHead, CrateRootView, DefKind, Globs, MacroShapes, Namespace, RefusedWhy, ScopeBuilder,
-    ScopeError, ScopeView,
+    ScopeError, ScopeView, Visibility,
 };
 
 use crate::facts::Name;
 use crate::task::Variant;
+
+/// A trait's binding in this scope, with its visibility.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct TraitEntry {
+    pub key: ItemKey,
+    pub vis: Visibility,
+}
 
 /// A module's finished scope, as the walk reads it. `Copy`: a reference or a view.
 pub trait ScopeRead<'w, N>: Copy {
@@ -32,7 +39,7 @@ pub trait ScopeRead<'w, N>: Copy {
     /// body's outermost written block has none (blocks.rs: its `mod` is dropped).
     fn marked(self, child: ItemKey) -> bool;
     /// Each trait it binds in the type namespace and each `use .. as _` import's trait.
-    fn each_trait(self, each: &mut dyn FnMut(ItemKey));
+    fn each_trait(self, each: &mut dyn FnMut(TraitEntry));
 }
 
 /// A crate's root record, as the walk reads it. `Copy`: a reference or a view.
@@ -89,14 +96,14 @@ impl<'w, N: Name> ScopeRead<'w, N> for &'w ScopeBuilder<N> {
         ScopeBuilder::mark(self, child).is_some()
     }
 
-    fn each_trait(self, each: &mut dyn FnMut(ItemKey)) {
+    fn each_trait(self, each: &mut dyn FnMut(TraitEntry)) {
         for entry in self.bindings.iter() {
             if entry.ns == Namespace::Types && entry.binding.def.kind == DefKind::Trait {
-                each(entry.binding.def.key);
+                each(TraitEntry { key: entry.binding.def.key, vis: entry.binding.vis });
             }
         }
         for anon in self.traits.iter() {
-            each(anon.def.key);
+            each(TraitEntry { key: anon.def.key, vis: anon.vis });
         }
     }
 }
@@ -122,14 +129,14 @@ impl<'w, N: Name> ScopeRead<'w, N> for ScopeView<'w> {
         ScopeView::mark(&self, child).is_some()
     }
 
-    fn each_trait(self, each: &mut dyn FnMut(ItemKey)) {
+    fn each_trait(self, each: &mut dyn FnMut(TraitEntry)) {
         for entry in self.bindings() {
             if entry.ns == Namespace::Types && entry.binding.def.kind == DefKind::Trait {
-                each(entry.binding.def.key);
+                each(TraitEntry { key: entry.binding.def.key, vis: entry.binding.vis });
             }
         }
         for anon in self.traits() {
-            each(anon.def.key);
+            each(TraitEntry { key: anon.def.key, vis: anon.vis });
         }
     }
 }

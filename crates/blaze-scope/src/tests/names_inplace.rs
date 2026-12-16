@@ -69,6 +69,84 @@ impl<'a> LoadNames<'a> for Loaded {
     }
 }
 
+fn trait_fixture(texts: &'static Texts) -> (Names<'static>, NamesRecord<'static>) {
+    let fresh = super::entry::resolved(&[input("k", "/k/lib.rs", &[])], texts);
+    let krate = fresh.crates()[0];
+    assert!(krate.notes.is_empty(), "{:?}", krate.notes);
+    let bump = super::SyncFrame::leaked();
+    let bytes = aligned(&encode(blaze_own::Arena::of(bump), krate).expect("encode"), bump);
+    (fresh, NamesRecord::open(Verified::check(bytes).expect("verify")))
+}
+
+#[test]
+fn trait_globs_respect_the_callers_visibility_in_builders_and_records() {
+    use crate::names::{ScopeRead, World, traits_in_scope};
+
+    static SOURCE: Texts = Texts(&[&[("/k/lib.rs", "#![no_core]
+mod other {
+    pub trait PubAnon {}
+    pub trait PrivAnon {}
+}
+mod a {
+    trait Hidden {}
+    pub trait Public {}
+    pub use crate::other::PubAnon as _;
+    use crate::other::PrivAnon as _;
+    mod child { use super::*; }
+}
+use a::*;
+mod b { use crate::a::*; }
+mod outside { use crate::b::*; }
+")]]);
+
+    fn check<W: World<&'static str>>(world: &W, root: ItemKey, alloc: blaze_own::Alloc<'_>) {
+        let key = |module: ItemKey, name: &'static str| {
+            world.scope(module).expect("scope").get(Namespace::Types, name).expect(name).def.key
+        };
+        let traits = |module: ItemKey| traits_in_scope::<&'static str, _>(world, module, alloc).expect("traits in scope");
+        let a = key(root, "a");
+        let other = key(root, "other");
+        let hidden = key(a, "Hidden");
+        let public = key(a, "Public");
+        let pub_anon = key(other, "PubAnon");
+        let priv_anon = key(other, "PrivAnon");
+        let a_traits = traits(a);
+        assert!(a_traits.contains(&pub_anon) && a_traits.contains(&priv_anon), "both anonymous imports are local to a");
+        let root_traits = traits(root);
+        assert!(root_traits.contains(&public) && root_traits.contains(&pub_anon), "public trait and `pub use .. as _` reach root");
+        assert!(!root_traits.contains(&hidden) && !root_traits.contains(&priv_anon), "private trait and private `as _` stay in a");
+        assert!(traits(key(a, "child")).contains(&hidden), "a child can see its parent's private trait");
+        let b_traits = traits(key(root, "b"));
+        assert!(b_traits.contains(&public) && b_traits.contains(&pub_anon) && !b_traits.contains(&hidden) && !b_traits.contains(&priv_anon), "a private glob imports only visible traits locally");
+        assert!(traits(key(root, "outside")).is_empty(), "b's private glob cannot re-export traits");
+    }
+
+    let (fresh, record) = trait_fixture(&SOURCE);
+    let alloc = super::SyncFrame::leaked().alloc();
+    check(&fresh, fresh.root(0), alloc);
+    check(&record, record.root_module(), alloc);
+}
+
+#[cfg(feature = "records")]
+#[test]
+fn changing_only_trait_import_visibility_invalidates_the_glob_read() {
+    use crate::names_cells::{NameCell, seen_by_record};
+
+    static PRIVATE: Texts = Texts(&[&[("/k/lib.rs", "#![no_core]\nmod a { pub trait T {} } use a::T;")]]);
+    static PUBLIC: Texts = Texts(&[&[("/k/lib.rs", "#![no_core]\nmod a { pub trait T {} } pub use a::T;")]]);
+    let read = |texts: &'static Texts| {
+        let (_, record) = trait_fixture(texts);
+        let module = record.root_module();
+        let key = record.scope(module).expect("root").get(Namespace::Types, "T").expect("T").def.key;
+        let digest = seen_by_record(&record, None, &[], NameCell::Module { module }).expect("read").expect("module");
+        (key, digest)
+    };
+    let (before, private) = read(&PRIVATE);
+    let (after, public) = read(&PUBLIC);
+    assert_eq!(before, after);
+    assert_ne!(private, public);
+}
+
 /// Paths from a crate's root module whose every segment is bound directly where it is looked
 /// up (the extern prelude's names included): no glob is walked. (crate, kind, segments, ns)
 const DIRECT: [(usize, PathKind, &[&str], Namespace); 10] = [

@@ -1020,7 +1020,7 @@ fn has_leading_inner_sans_io<'t>(
     mut text: &'t str,
     mut attr_bracket: impl FnMut(&'t str) -> Option<(&'t str, &'t str)>,
 ) -> bool {
-    for _ in 0..256 {
+    loop {
         text = skip_ws_and_comments(text);
         let Some(after_hash) = text.strip_prefix('#') else { return false };
         let after_hash = skip_ws_and_comments(after_hash);
@@ -1031,9 +1031,11 @@ fn has_leading_inner_sans_io<'t>(
         if is_sans_io_attr(inner) {
             return true;
         }
+        if rest.len() >= text.len() {
+            return false;
+        }
         text = rest;
     }
-    false
 }
 
 /// Scans `text[..target_offset]` with a tiny stack of enclosing `{` offsets (skipping comments,
@@ -4400,6 +4402,13 @@ mod twins {
     use blaze_sim::{Broke, Config};
 
     use super::FileItemsId;
+
+    #[test]
+    fn sans_io_after_many_inner_attributes() {
+        let mut source = "#![doc = \"a\"]\n".repeat(257);
+        source.push_str("#![blaze::sans_io]\n");
+        assert!(super::has_leading_inner_sans_io(&source, super::scan_attr_bracket));
+    }
 
     #[test]
     fn prepared_item_rows_are_canonical_and_scan_source_linearly() {
