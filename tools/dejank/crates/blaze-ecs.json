@@ -1,8 +1,8 @@
 {
   "crate": "blaze-ecs",
   "status": "dirty",
-  "wave": 1,
-  "last_pr": 3916,
+  "wave": 2,
+  "last_pr": 3954,
   "fixed": [
     {
       "pr": 3916,
@@ -50,12 +50,31 @@
         "crates/blaze-ecs/src/ui/mod.rs",
         "crates/blaze-ecs/src/world.rs"
       ]
+    },
+    {
+      "pr": 3954,
+      "lane": "H87",
+      "severity": "P1",
+      "summary": "Fix blaze-ecs <-> blaze-ecs-wasm cross-crate seams and completely decouple explorer.rs and ui/** onto public core-ECS APIs",
+      "mechanism": "Generation-checked refresh/selection/hover/collapse state against recycled slots; added full-width unsigned picking/hover WASM exports; unified WebGPU graph drawing/zoom/picking radius units with shaders; mirrored all IsA prefab edges; preserved component-backed parent storage on parent edits; added sparse/tag/relationship batch snapshot inspection; preserved component values by ComponentId and rejected ambiguous name writes; serialized field edits with generation-validated acknowledgements and HTML-escaped schema attributes; preserved 64-bit JSON precision in export/copy; expanded WASM allocator classes and enabled allocator_api; eliminated every private and pub(crate) core-ECS dependency from explorer.rs and ui/** by adding minimal public APIs on World, ComponentMeta, and guarded.",
+      "files": [
+        "crates/blaze-ecs/src/column.rs",
+        "crates/blaze-ecs/src/explorer.rs",
+        "crates/blaze-ecs/src/guarded.rs",
+        "crates/blaze-ecs/src/lib.rs",
+        "crates/blaze-ecs/src/tests.rs",
+        "crates/blaze-ecs/src/ui/graph.rs",
+        "crates/blaze-ecs/src/ui/mod.rs",
+        "crates/blaze-ecs/src/world.rs",
+        "crates/blaze-ecs-wasm/src/lib.rs",
+        "crates/blaze-ecs-wasm/src/shaders.rs"
+      ]
     }
   ],
   "open": [
     {
       "severity": "P2",
-      "summary": "Split explorer and UI presentation modules into a separate client crate and modularize query_dsl parser vs executor",
+      "summary": "Move decoupled explorer.rs and ui/** modules into a new blaze-ecs-explorer crate (cut line is now 100% public-API-only) and modularize query_dsl parser vs executor",
       "files": [
         "crates/blaze-ecs/src/explorer.rs",
         "crates/blaze-ecs/src/ui/mod.rs",
@@ -76,7 +95,7 @@
     },
     {
       "severity": "P2",
-      "summary": "External reactive effects may repeat if dependency allocation fails after callback execution; legacy bare-slot explorer requests address current slot occupant",
+      "summary": "External reactive effects may repeat if dependency allocation fails after callback execution; sparse reflected components are inspectable but read-only in Explorer; legacy slot-only snapshots lack generation protection",
       "files": [
         "crates/blaze-ecs/src/reactive.rs",
         "crates/blaze-ecs/src/explorer.rs"
@@ -91,12 +110,12 @@
       "crates/blaze-ecs/src/ui/",
       "crates/blaze-ecs/src/query_dsl.rs"
     ],
-    "notes": "Zero P0/P1 defects remain after H53 (#3916), but status stays dirty because explorer presentation and graph UI belong in a separate client crate rather than the core ECS crate; query_dsl parser can also split internally."
+    "notes": "Zero P0/P1 defects remain after H53 (#3916) and H87 (#3954). Explorer/UI extraction cut line is now 100% decoupled (zero private or pub(crate) core-ECS dependencies in explorer.rs or ui/**); moving them into a standalone blaze-ecs-explorer crate is now a mechanical crate-move only (updating Cargo.toml and swapping crate:: -> blaze_ecs::)."
   },
   "conclusions": [
     "Core retains #![no_std] and #![forbid(unsafe_code)]; typed columns use safe typed storage and checked downcasts preserving alignment, ZST, and drop semantics (#3916).",
     "Exhausted u32::MAX entity generations are permanently retired against ABA (#3916).",
     "Snapshot replay is atomic via staged World construction and swap-on-success; v1 remains readable and v2 preserves custom OneOf scopes (#3916).",
-    "Zero open P0/P1 issues remain after static audit and adversarial diff review (#3916); crate stays dirty solely pending placement split of explorer/UI."
+    "ECS <-> WASM cross-crate seam audit verified 32-bit slot/32-bit generation packing vs 16-bit WASM handle packing and 32-byte GPU node/edge layouts, fixed 10 P1 seam bugs, and completely decoupled explorer.rs and ui/** onto public crate-root core APIs for zero-friction extraction into blaze-ecs-explorer (#3954); zero open P0/P1 issues remain after adversarial diff review."
   ]
 }

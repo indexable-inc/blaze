@@ -1,5 +1,7 @@
-//! Internal zero-stored-allocator linearity, formatting, bit-column, and float helpers for
-//! `blaze-ecs` (`#![no_std]`, `#![forbid(unsafe_code)]`, zero `as` casts).
+//! Allocation guards and fallible formatting for clients of the ECS.
+//!
+//! Use [`guard_in`] for a lifetime-bound owner such as a world, [`guard`] for an
+//! independent value, and [`guard_vec_linear`] for a vector of linear elements.
 
 use core::fmt::{self, Write as _};
 
@@ -13,15 +15,15 @@ use super::error::EcsError;
 /// Covariant linear teardown guard pairing a `#[blaze::linear]` value with its owning `Alloc<'a>`.
 ///
 /// Matches Blaze's canonical `Guarded<'a, T>` pattern with zero `as` casts.
-pub(crate) type Guarded<'a, T> = LinearGuard<(T, Alloc<'a>), for<'b> fn((T, Alloc<'b>))>;
+pub type Guarded<'a, T> = LinearGuard<(T, Alloc<'a>), for<'b> fn((T, Alloc<'b>))>;
 
 /// Lifetime-bound linear teardown guard for types that implement `DropWith<Alloc<'a>>` (for
 /// example `World<'a>`, `Table<'a>`, `CapVec<Table<'a>>`, `CapVec<DeferredOp<'a>>`).
-pub(crate) type GuardedIn<'a, T> = LinearGuard<(T, Alloc<'a>), fn((T, Alloc<'a>))>;
+pub type GuardedIn<'a, T> = LinearGuard<(T, Alloc<'a>), fn((T, Alloc<'a>))>;
 
 /// Wrap a `#[blaze::linear]` value in a [`Guarded`] so early `?` returns always tear it down.
 #[inline]
-pub(crate) fn guard<'a, T: for<'b> DropWith<Alloc<'b>>>(
+pub fn guard<'a, T: for<'b> DropWith<Alloc<'b>>>(
     #[blaze::consumes] value: T,
     alloc: Alloc<'a>,
 ) -> Guarded<'a, T> {
@@ -34,7 +36,7 @@ pub(crate) fn guard<'a, T: for<'b> DropWith<Alloc<'b>>>(
 
 /// Dismiss a [`Guarded`] without running teardown, returning the linear value.
 #[inline]
-pub(crate) fn dismiss<'a, T>(#[blaze::consumes] g: Guarded<'a, T>) -> T {
+pub fn dismiss<'a, T>(#[blaze::consumes] g: Guarded<'a, T>) -> T {
     let (value, _alloc) = LinearGuard::dismiss(g);
     value
 }
@@ -42,7 +44,7 @@ pub(crate) fn dismiss<'a, T>(#[blaze::consumes] g: Guarded<'a, T>) -> T {
 /// Wrap a `'a`-bound `#[blaze::linear]` value in a [`GuardedIn`] so early `?` returns always tear
 /// it down via `DropWith<Alloc<'a>>`.
 #[inline]
-pub(crate) fn guard_in<'a, T: DropWith<Alloc<'a>>>(
+pub fn guard_in<'a, T: DropWith<Alloc<'a>>>(
     #[blaze::consumes] value: T,
     alloc: Alloc<'a>,
 ) -> GuardedIn<'a, T> {
@@ -55,7 +57,7 @@ pub(crate) fn guard_in<'a, T: DropWith<Alloc<'a>>>(
 
 /// Dismiss a [`GuardedIn`] without running teardown, returning the linear value.
 #[inline]
-pub(crate) fn dismiss_in<'a, T>(#[blaze::consumes] g: GuardedIn<'a, T>) -> T {
+pub fn dismiss_in<'a, T>(#[blaze::consumes] g: GuardedIn<'a, T>) -> T {
     let (value, _alloc) = LinearGuard::dismiss(g);
     value
 }
@@ -63,7 +65,7 @@ pub(crate) fn dismiss_in<'a, T>(#[blaze::consumes] g: GuardedIn<'a, T>) -> T {
 /// Guard a [`CapVec`] of `#[blaze::linear]` elements so early `?` returns run `T::drop_with(alloc)`
 /// on every pushed element before freeing the vector buffer.
 #[inline]
-pub(crate) fn guard_vec_linear<'a, T: DropWith<Alloc<'a>>>(
+pub fn guard_vec_linear<'a, T: DropWith<Alloc<'a>>>(
     #[blaze::consumes] value: CapVec<T>,
     alloc: Alloc<'a>,
 ) -> GuardedIn<'a, CapVec<T>> {
@@ -215,9 +217,16 @@ pub(crate) fn get_two_mut<T>(
     Some((left.get_mut(lower)?, right.get_mut(0)?))
 }
 
-// Each ECS owner lists its fields once in teardown order. The context
-// determines whether a drained buffer needs a separate deallocation.
-pub(crate) trait Release: Copy {
+mod sealed {
+    pub trait Context {}
+    impl Context for super::Alloc<'_> {}
+    impl Context for super::Bump<'_> {}
+    impl Context for super::Arena<'_> {}
+}
+
+/// Teardown context for ECS owners. Only `Alloc`, `Bump` and `Arena` can
+/// determine whether a drained buffer needs a separate deallocation.
+pub trait Release: Copy + sealed::Context {
     #[blaze::consumes]
     fn buffer<T, I: LenIdx>(self, items: VecIdx<T, I>);
 
@@ -249,8 +258,8 @@ pub(crate) trait Release: Copy {
     }
 }
 
-// Keep lifetime-bound owners tied to the same lifetime as their context.
-pub(crate) trait ReleaseIn<'a>: Release {}
+/// Ties lifetime-bound owners to the same lifetime as their teardown context.
+pub trait ReleaseIn<'a>: Release {}
 
 impl<'a> ReleaseIn<'a> for Alloc<'a> {}
 
@@ -374,20 +383,20 @@ pub(crate) fn bitcol_swap_remove(bits: &mut CapBitCol, row: usize) -> Option<boo
 
 /// Safe `fmt::Write` adapter over [`CapString`] that records any [`AllocFailure`] instead of
 /// panicking or silently swallowing allocation refusal.
-pub(crate) struct CapStringWriter<'s, 'a> {
-    pub(crate) out: &'s mut CapString,
-    pub(crate) alloc: Alloc<'a>,
-    pub(crate) err: Option<AllocFailure>,
+pub struct CapStringWriter<'s, 'a> {
+    out: &'s mut CapString,
+    alloc: Alloc<'a>,
+    err: Option<AllocFailure>,
 }
 
 impl<'s, 'a> CapStringWriter<'s, 'a> {
     #[inline]
-    pub(crate) fn new(out: &'s mut CapString, alloc: Alloc<'a>) -> Self {
+    pub fn new(out: &'s mut CapString, alloc: Alloc<'a>) -> Self {
         Self { out, alloc, err: None }
     }
 
     #[inline]
-    pub(crate) fn finish(self) -> Result<(), AllocFailure> {
+    pub fn finish(self) -> Result<(), AllocFailure> {
         match self.err {
             Some(e) => Err(e),
             None => Ok(()),
@@ -413,7 +422,7 @@ impl fmt::Write for CapStringWriter<'_, '_> {
 /// Convert a finite `f64` to `f32` without integer/float `as` casts (Rule 106) by formatting to a
 /// stack buffer and parsing via Eisel-Lemire exact rounding.
 #[inline]
-pub(crate) fn f64_to_f32_no_cast(v: f64) -> Option<f32> {
+pub fn f64_to_f32_no_cast(v: f64) -> Option<f32> {
     if !v.is_finite() {
         return None;
     }

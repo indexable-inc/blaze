@@ -1,8 +1,8 @@
 {
   "crate": "blaze-cad",
   "status": "clean",
-  "wave": 1,
-  "last_pr": 3916,
+  "wave": 2,
+  "last_pr": 3954,
   "fixed": [
     {
       "pr": 3916,
@@ -41,6 +41,49 @@
         "crates/blaze-cad/src/surface.rs",
         "crates/blaze-cad/src/tx.rs"
       ]
+    },
+    {
+      "pr": 3954,
+      "lane": "H87",
+      "severity": "P1",
+      "summary": "Fix cross-crate CAD/mesh/field/out/picture/cloth/poly/print/PBR seam mismatches across coordinates, winding, bounds, color space, textures, and schema contracts",
+      "mechanism": "Removed double translation rounding on inverse placements and double placement on attached/reflected parts; normalized Y-up GLB previews to Z-up once; fixed Flecs axis conversion and LOD/collider index reservation; corrected cloth reflection winding and glTF 2.0 checking; switched mass/UV/plate/heatmap/blueprint consumers to indexed surface bounds; shared exact position topology with STEP/3MF and fixed STEP multi-solid/tolerance, OBJ material isolation, subnormal GLB quantization, reflected GLB tangents, and full GLB material/mask reading; aligned glTF UV orientation, linear-light decal compositing, single-application normal strength, baked map retention in HDR/wireframe/secondary renders, scale-aware ray thresholds, and straight-alpha coverage; included search bounds/budgets/tolerances/assembly identity in verdict cache keys (CHECK_SCHEMA 4 -> 5) and canonicalized interference operand order.",
+      "files": [
+        "crates/blaze-cad/src/asset.rs",
+        "crates/blaze-cad/src/camera_fidelity.rs",
+        "crates/blaze-cad/src/check.rs",
+        "crates/blaze-cad/src/export.rs",
+        "crates/blaze-cad/src/part.rs",
+        "crates/blaze-cad/src/surface.rs",
+        "crates/blaze-cad/src/tests.rs",
+        "crates/blaze-cad-cloth/src/detail.rs",
+        "crates/blaze-cad-cloth/src/gltf_io.rs",
+        "crates/blaze-cad-field/src/graph.rs",
+        "crates/blaze-cad-field/src/inspect.rs",
+        "crates/blaze-cad-field/src/placement.rs",
+        "crates/blaze-cad-field/src/tape.rs",
+        "crates/blaze-cad-mesh/src/bake.rs",
+        "crates/blaze-cad-mesh/src/check.rs",
+        "crates/blaze-cad-mesh/src/lib.rs",
+        "crates/blaze-cad-mesh/src/measure.rs",
+        "crates/blaze-cad-mesh/src/quant.rs",
+        "crates/blaze-cad-mesh/src/uv_project.rs",
+        "crates/blaze-cad-mesh/src/vecs.rs",
+        "crates/blaze-cad-out/src/blueprint.rs",
+        "crates/blaze-cad-out/src/flecs.rs",
+        "crates/blaze-cad-out/src/glb.rs",
+        "crates/blaze-cad-out/src/glb_read.rs",
+        "crates/blaze-cad-out/src/obj.rs",
+        "crates/blaze-cad-out/src/step.rs",
+        "crates/blaze-cad-out/src/threemf.rs",
+        "crates/blaze-cad-picture/src/lib.rs",
+        "crates/blaze-cad-picture/src/mesh.rs",
+        "crates/blaze-cad-picture/src/quad.rs",
+        "crates/blaze-cad-picture/src/shade.rs",
+        "crates/blaze-cad-poly/src/mesh.rs",
+        "crates/blaze-cad-print/src/dfm.rs",
+        "crates/blaze-cad-print/src/heatmap.rs"
+      ]
     }
   ],
   "open": [
@@ -55,10 +98,22 @@
       "blocked_by": null
     },
     {
-      "severity": "P3",
-      "summary": "Camera edge adjacency is still sorted separately per view",
+      "severity": "P2",
+      "summary": "JPEG and optional glTF texture transforms remain outside full import fidelity; transparent material previews lack general multilayer compositing; preencoded texture transparency needs explicit metadata; distinct OBJ/Flecs names can collide after sanitization; discarded LODs lack switch-distance metadata",
       "files": [
-        "crates/blaze-cad/src/camera_fidelity.rs"
+        "crates/blaze-cad/src/asset.rs",
+        "crates/blaze-cad-out/src/glb_read.rs",
+        "crates/blaze-cad-out/src/obj.rs",
+        "crates/blaze-cad-out/src/flecs.rs"
+      ],
+      "blocked_by": null
+    },
+    {
+      "severity": "P3",
+      "summary": "Camera edge adjacency is still sorted separately per view; cloth COLOR_0 metadata can tint fabric in generic glTF viewers",
+      "files": [
+        "crates/blaze-cad/src/camera_fidelity.rs",
+        "crates/blaze-cad-cloth/src/gltf_io.rs"
       ],
       "blocked_by": null
     }
@@ -74,6 +129,6 @@
   "conclusions": [
     "Checked measurement, grid, and transform validation precedes geometry outputs; exhausted checks no longer silently pass (#3916).",
     "Shared BVH and union-find indexing replaces quadratic spatial and connectivity scans across check, lint, fidelity, place, camera, and surface (#3916).",
-    "Preserves #![no_std] and public function signatures; zero open P0/P1 issues remain after static audit and adversarial diff review (#3916)."
+    "Cross-crate CAD/PBR tuple seam audit verified right-handed metre/Z-up and glTF Y-up (x, z, -y) conventions, fixed 26 P1 seam mismatches across 9 crates, bumped CHECK_SCHEMA to 5, and preserved #![no_std] and all existing public signatures with zero remaining P0/P1 findings after adversarial diff review (#3954)."
   ]
 }

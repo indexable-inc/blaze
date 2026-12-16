@@ -47,9 +47,9 @@
 //! # Records
 //!
 //! A verdict is a record under its [`CheckKey`]: the check, the digests of the shape tapes it
-//! read, its arguments in nanometres / micro-arcseconds and [`CHECK_SCHEMA`]. Moving a part
-//! changes no key of a check of that part alone (its tape is unplaced); editing a detail node
-//! changes none (the tapes are `Detail::Shape`).
+//! read, its arguments, search budgets and [`CHECK_SCHEMA`]. Translation preserves a single-part
+//! check key. Directional checks use the build or pull direction in the part's local frame.
+//! Editing a detail node changes no key (the tapes are `Detail::Shape`).
 
 #![blaze::sans_io]
 
@@ -60,7 +60,7 @@ use blaze_cad_field::{
 };
 use blaze_math::{Aabb3, Mat3, Vec3};
 use blaze_own::planted::{NoPlant, Planted};
-use blaze_own::{Alloc, Vec};
+use blaze_own::{Alloc, Vec, Xxh64};
 use blaze_text::{Put, Show, Writes};
 use blaze_units::{Angle, Length};
 
@@ -69,8 +69,9 @@ use crate::{DraftPlant, FitPlant, InterferencePlant, ModelError, OverhangPlant, 
 
 /// The checks' record layout; bumped when a verdict's meaning or a key's fields change, or when
 /// the same key can get another verdict (2: the wall is the inward chord; 3: [`min_wall`]'s
-/// samples are bracketed, so places once unsettled now settle; 4: incomplete normal probes remain open).
-pub const CHECK_SCHEMA: u32 = 4;
+/// samples are bracketed, so places once unsettled now settle; 4: incomplete normal probes remain open;
+/// 5: include search budgets, exact local directions, projection tolerance and assembly witness order).
+pub const CHECK_SCHEMA: u32 = 5;
 
 /// Minimum tape instruction count worth running `simplify` on during octree descent.
 const MIN_SIMPLIFY_INSTRS: usize = 16;
@@ -93,12 +94,28 @@ pub enum CheckKind {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct CheckKey {
     pub check: CheckKind,
-    /// The shape tapes' digests (sorted, for the symmetric [`no_interference`]; the second is
-    /// zero for a check of one tape; folded deterministically for an N-part assembly).
+    /// Both bounded search digests for a pair, sorted. For one tape, its search digest and a digest of extra
+    /// search parameters. For assemblies, the ordered digest of placed tapes and witness names.
     pub tapes: [Digest; 2],
     /// The arguments, nanometres, micro-arcseconds, or counts, in the check's order.
     pub args: [i64; 3],
     pub schema: u32,
+}
+
+/// Use the spare digest slot for the inputs that do not fit in three scalar arguments.
+/// Each check kind has a fixed layout. Length-prefix variable-width names.
+fn check_digest(feed: impl FnOnce(&mut dyn FnMut(&[u8]))) -> Digest {
+    let mut lanes = [0, 1, 2, 3].map(Xxh64::new);
+    feed(&mut |bytes| {
+        for lane in &mut lanes {
+            lane.update(bytes);
+        }
+    });
+    let mut bytes = [0; 32];
+    for (hash, word) in lanes.iter().zip(bytes.chunks_exact_mut(8)) {
+        word.copy_from_slice(&hash.finish().to_le_bytes());
+    }
+    bytes
 }
 
 /// Why a check did not settle.
@@ -729,7 +746,10 @@ pub fn min_wall_planted<K: AtLeastInside, P: Planted<CadPlant>>(
     let s_tape = compile(g, part.solid.id(), CompileOpts { alloc: o.scratch, detail: Detail::Shape, .. }).map_err(ModelError::Compile)?;
     let key = CheckKey {
         check: CheckKind::MinWall,
-        tapes: [s_tape.digest(), [0; 32]],
+        tapes: [s_tape.search_digest(), check_digest(|h| {
+            h(&o.most_boxes.to_le_bytes());
+            h(&o.most_steps_per_point.to_le_bytes());
+        })],
         args: [o.wall.as_nm(), i64::from(o.samples_per_wall), o.tolerance.as_nm()],
         schema: CHECK_SCHEMA,
     };
@@ -929,12 +949,22 @@ pub fn no_interference_planted(
     if o.tolerance < Length::ZERO {
         return Err(ModelError::Argument { function: "no_interference", arg: "tolerance", accepted: "a length at least zero" });
     }
-    let (a, b) = if !b.level().at_least(Level::Outside) && a.level().at_least(Level::Outside) { (b, a) } else { (a, b) };
-    let (da, db) = (a.digest(), b.digest());
+    for (arg, tape) in [("a", a), ("b", b)] {
+        if tape.aabb().is_empty() {
+            return Err(ModelError::EmptySolid { function: "no_interference", arg });
+        }
+    }
+    // The field search subdivides its first operand, which must be bounded. Prefer an
+    // outside distance for the second and break ties consistently under a finite budget.
+    let (da, db) = (a.search_digest(), b.search_digest());
+    let rank = |t: &Tape<'_>, digest: Digest| (!finite_aabb(&t.aabb()), t.level().at_least(Level::Outside), digest);
+    let swap = rank(a, da) > rank(b, db);
+    let (a, b) = if swap { (b, a) } else { (a, b) };
+    let most_boxes = o.most_boxes.min(a.limits().most_boxes).min(b.limits().most_boxes);
     let key = CheckKey {
         check: CheckKind::NoInterference,
         tapes: if da <= db { [da, db] } else { [db, da] },
-        args: [o.clearance.as_nm(), o.tolerance.as_nm(), 0],
+        args: [o.clearance.as_nm(), o.tolerance.as_nm(), i64::from(most_boxes)],
         schema: CHECK_SCHEMA,
     };
     let mut sc = Scratch::new(o.scratch);
@@ -942,12 +972,12 @@ pub fn no_interference_planted(
     let gap = distance_between_stopping(
         a,
         b,
-        DistanceStopOpts { tolerance: o.tolerance.as_m(), most_boxes: o.most_boxes, stop_below: Some(c), stop_above: Some(c) },
+        DistanceStopOpts { tolerance: o.tolerance.as_m(), most_boxes, stop_below: Some(c), stop_above: Some(c) },
         &mut sc,
     )
     .map_err(ModelError::Inspect)?;
     let (verdict, boxes) = match gap {
-        Gap::Empty => return Err(ModelError::EmptySolid { function: "no_interference", arg: "a" }),
+        Gap::Empty => return Err(ModelError::EmptySolid { function: "no_interference", arg: if swap { "b" } else { "a" } }),
         Gap::Settled(iv) => (
             judge(iv.lo(), iv.hi(), c, o.clearance, || Ok(Unsettled::Straddles { lo: checked_m(iv.lo())?, hi: checked_m(iv.hi())? }))?,
             0,
@@ -974,44 +1004,6 @@ fn judge(lo: f64, hi: f64, c: f64, clearance: Length, open: impl FnOnce() -> Res
     } else {
         Verdict::Unknown(open()?)
     })
-}
-
-/// Deterministic order-independent key fold for an assembly of `n` placed tape digests.
-fn assembly_tapes_key(digests: &mut [Digest]) -> [Digest; 2] {
-    digests.sort_unstable();
-    match digests {
-        [] => [[0; 32], [0; 32]],
-        [a] => [*a, [0; 32]],
-        [a, b] => [*a, *b],
-        many => {
-            let mut acc0 = [0u64; 4];
-            let mut acc1 = [0x9e37_79b9_7f4a_7c15u64; 4];
-            for d in many.iter() {
-                for lane in 0..4 {
-                    let word = u64::from_le_bytes([
-                        d[lane * 8],
-                        d[lane * 8 + 1],
-                        d[lane * 8 + 2],
-                        d[lane * 8 + 3],
-                        d[lane * 8 + 4],
-                        d[lane * 8 + 5],
-                        d[lane * 8 + 6],
-                        d[lane * 8 + 7],
-                    ]);
-                    acc0[lane] = acc0[lane].rotate_left(13).wrapping_mul(0xbf58_476d_1ce4_e5b9) ^ word;
-                    acc1[lane] = acc1[lane].rotate_left(29).wrapping_add(word).wrapping_mul(0x94d0_49bb_1331_11eb);
-                }
-            }
-            let pack = |w: [u64; 4]| -> Digest {
-                let mut out = [0u8; 32];
-                for lane in 0..4 {
-                    out[lane * 8..lane * 8 + 8].copy_from_slice(&w[lane].to_le_bytes());
-                }
-                out
-            };
-            [pack(acc0), pack(acc1)]
-        }
-    }
 }
 
 /// Median BVH with one part per node. Each slice stores its root at the midpoint.
@@ -1107,19 +1099,26 @@ pub fn no_interference_assembly<P: Planted<CadPlant>>(
     u32::try_from(n).map_err(|_| ModelError::TooManyParts { most: u32::MAX })?;
     let mut tapes: Vec<Tape<'_>, Alloc<'_>> = Vec::new_in(s);
     tapes.try_reserve(n).map_err(|_| ModelError::Alloc { what: "assembly interference tapes" })?;
-    let mut digests: Vec<Digest, Alloc<'_>> = Vec::new_in(s);
-    digests.try_reserve(n).map_err(|_| ModelError::Alloc { what: "assembly interference digests" })?;
 
     for part in parts {
         let t = placed_tape(g, part, Detail::Shape, s)?;
-        digests.try_push(t.digest()).map_err(|_| ModelError::Alloc { what: "assembly interference digests" })?;
         tapes.try_push(t).map_err(|_| ModelError::Alloc { what: "assembly interference tapes" })?;
     }
 
+    // A finding names the first offending pair by input index and name.
+    let assembly = check_digest(|h| {
+        for (part, tape) in parts.iter().zip(tapes.iter()) {
+            let name = part.name.as_str().as_bytes();
+            h(&tape.search_digest());
+            h(&tape.limits().most_boxes.to_le_bytes());
+            h(&[name.len() as u8]);
+            h(name);
+        }
+    });
     let key = CheckKey {
         check: CheckKind::NoInterferenceAssembly,
-        tapes: assembly_tapes_key(&mut digests),
-        args: [o.clearance.as_nm(), o.tolerance.as_nm(), n as i64],
+        tapes: [assembly, [0; 32]],
+        args: [o.clearance.as_nm(), o.tolerance.as_nm(), i64::from(o.most_boxes)],
         schema: CHECK_SCHEMA,
     };
 
@@ -1209,7 +1208,9 @@ pub fn fits_within_planted<P: Planted<CadPlant>>(
     let t = compile(g, out.id(), CompileOpts { alloc: o.scratch, detail: Detail::Shape, .. }).map_err(ModelError::Compile)?;
     let key = CheckKey {
         check: CheckKind::FitsWithin,
-        tapes: [t.digest(), [0; 32]],
+        tapes: [t.search_digest(), check_digest(|h| {
+            h(&o.most_boxes.to_le_bytes());
+        })],
         args: [o.tolerance.as_nm(), 0, 0],
         schema: CHECK_SCHEMA,
     };
@@ -1411,16 +1412,6 @@ fn min_along(
     if ub.is_finite() { Ok(MinExtent::Found(ub)) } else { Ok(MinExtent::Empty) }
 }
 
-/// Deterministic key word packing a unit direction and a tolerance (nm) into one `i64`.
-fn dir_tol_key(u: Vec3, tol_nm: i64) -> i64 {
-    let q = |x: f64| core::f64::math::round(x * 1_000_000.0) as i64;
-    let mut h = (tol_nm as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    for c in [q(u.x), q(u.y), q(u.z)] {
-        h = h.rotate_left(17).wrapping_mul(0xbf58_476d_1ce4_e5b9) ^ (c as u64);
-    }
-    h as i64
-}
-
 /// Recover a verified outward unit normal at surface sample `s`. Uses the AD gradient `s.g` when
 /// non-zero (verifying its outward sign at distance `eps` to guard against `O(1e-16)` sign flips
 /// on primitives like `Cone` that compute `±sqrt(dx^2 + dy^2)`), and falls back to central
@@ -1529,8 +1520,15 @@ where
         .map_err(ModelError::Compile)?;
     let key = CheckKey {
         check: cfg.check,
-        tapes: [s_tape.digest(), [0; 32]],
-        args: [cfg.angle.as_microarcsec(), cfg.sample_size.as_nm(), dir_tol_key(local_dir, cfg.base_tolerance.as_nm())],
+        tapes: [s_tape.search_digest(), check_digest(|h| {
+            for x in local_dir.to_array() {
+                h(&x.to_le_bytes());
+            }
+            h(&cfg.tolerance.as_nm().to_le_bytes());
+            h(&cfg.most_boxes.to_le_bytes());
+            h(&cfg.most_steps_per_point.to_le_bytes());
+        })],
+        args: [cfg.angle.as_microarcsec(), cfg.sample_size.as_nm(), cfg.base_tolerance.as_nm()],
         schema: CHECK_SCHEMA,
     };
     let eval_dir = if cfg.flip_eval_dir { -local_dir } else { local_dir };
@@ -1785,4 +1783,60 @@ pub(crate) fn split(b: &Aabb3) -> ([Aabb3; 8], usize) {
         n += 1;
     }
     (out, n)
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+    use blaze_cad_field::{BoxOpts, GraphOpts, HalfSpaceOpts, Placement};
+    use crate::PartOpts;
+
+    #[test]
+    fn surface_key_distinguishes_direction_tolerance_and_budgets() {
+        let scratch = blaze_own::testing::heap().alloc();
+        let mut g = Graph::new(GraphOpts { alloc: scratch, .. });
+        let solid = g.cuboid(BoxOpts { size: [Length::mm(10.0); 3], .. }).expect("cube");
+        let part = Part::new(&mut g, PartOpts { solid, name: "cube" }).expect("part");
+        let opts = OverhangOpts { scratch, most_boxes: 1, .. };
+        let key = |o| overhang_check(&g, &part, o).expect("surface check").key;
+        let baseline = key(opts);
+        assert_ne!(baseline, key(OverhangOpts { build_dir: [1e-7, 0.0, 1.0], ..opts }));
+        assert_ne!(baseline, key(OverhangOpts { tolerance: Length::nm(2_000), ..opts }));
+        assert_ne!(baseline, key(OverhangOpts { most_boxes: 2, ..opts }));
+        assert_ne!(baseline, key(OverhangOpts { most_steps_per_point: 1, ..opts }));
+    }
+
+    #[test]
+    fn symmetric_pair_search_and_ordered_assembly_witnesses() {
+        let scratch = blaze_own::testing::heap().alloc();
+        let mut g = Graph::new(GraphOpts { alloc: scratch, .. });
+        let big = g.cuboid(BoxOpts { size: [Length::mm(100.0); 3], .. }).expect("big");
+        let small = g.cuboid(BoxOpts { size: [Length::mm(1.0); 3], .. }).expect("small");
+        let a: Part = Part::new(&mut g, PartOpts { solid: big, name: "a" }).expect("part a").weaken();
+        let b: Part = Part::new(&mut g, PartOpts { solid: small, name: "b" }).expect("part b")
+            .moved_to(Placement::shift(Length::mm(30.0), Length::ZERO, Length::ZERO)).weaken();
+        let ta = placed_tape(&mut g, &a, Detail::Shape, scratch).expect("tape a");
+        let tb = placed_tape(&mut g, &b, Detail::Shape, scratch).expect("tape b");
+        let opts = InterferenceOpts { scratch, clearance: Length::mm(1.0), most_boxes: 1, .. };
+        let ab = no_interference(&ta, &tb, opts).expect("a b");
+        let ba = no_interference(&tb, &ta, opts).expect("b a");
+        assert_eq!(ab.key, ba.key);
+        assert_eq!(ab.verdict, ba.verdict);
+        let half = g.half_space(HalfSpaceOpts { .. }).expect("half space");
+        let unbounded = compile(&g, half.id(), CompileOpts { alloc: scratch, .. }).expect("half-space tape");
+        let forward = no_interference(&ta, &unbounded, opts).expect("bounded first");
+        let reverse = no_interference(&unbounded, &ta, opts).expect("unbounded first");
+        assert_eq!(forward, reverse);
+        let empty = g.empty().expect("empty");
+        let te = compile(&g, empty.id(), CompileOpts { alloc: scratch, .. }).expect("empty tape");
+        assert!(matches!(no_interference(&te, &ta, opts), Err(ModelError::EmptySolid { arg: "a", .. })));
+        assert!(matches!(no_interference(&ta, &te, opts), Err(ModelError::EmptySolid { arg: "b", .. })));
+        let more = InterferenceOpts { most_boxes: 2, ..opts };
+        assert_ne!(ab.key, no_interference(&ta, &tb, more).expect("more boxes").key);
+        let first = no_interference_assembly(&mut g, &[a, b], opts).expect("assembly");
+        let reversed = no_interference_assembly(&mut g, &[b, a], opts).expect("reversed");
+        assert_ne!(first.key, reversed.key);
+        let renamed = Part { name: Name::new("other"), ..a };
+        assert_ne!(first.key, no_interference_assembly(&mut g, &[renamed, b], opts).expect("renamed").key);
+    }
 }

@@ -67,9 +67,9 @@ pub(crate) fn at(i: u32) -> usize {
 /// The vertices grouped by position: `of_vertex[v]` is `v`'s spot, the spots numbered in the
 /// order of their positions (`geom::point_order`, negative zero as positive), so the numbering is
 /// a function of the positions alone. `first[s]` is the least vertex at spot `s`.
-pub(crate) struct Spots<'s> {
-    pub(crate) of_vertex: V<'s, u32>,
-    pub(crate) first: V<'s, u32>,
+pub struct Spots<'s> {
+    pub of_vertex: Vec<u32, Alloc<'s>>,
+    pub first: Vec<u32, Alloc<'s>>,
 }
 
 impl Spots<'_> {

@@ -75,6 +75,22 @@ fn assert_watertight_manifold(mesh: &PolyMesh, expected_genus: i64, label: &str)
 }
 
 #[test]
+fn verified_bridge_rejects_faces_merged_by_f32_rounding() {
+    let alloc = heap_alloc();
+    let mut mesh = cube_fixture(alloc, "cube");
+    let mut top = [0u32; 4];
+    for (slot, vertex) in top.iter_mut().zip([4, 5, 6, 7]) {
+        let [x, y, z] = mesh.vertex(vertex);
+        *slot = checked(mesh.add_vertex([x, y, z + 1e-9], alloc), "offset corner");
+    }
+    let mut meta = mesh.face_meta(1);
+    meta.mat = crate::MatId(1);
+    checked(mesh.add_face(&top, meta, alloc), "offset face");
+    assert!(matches!(mesh.to_verified_mesh(alloc, alloc), Err(PolyError::NonManifoldEdge)));
+    mesh.free(alloc);
+}
+
+#[test]
 fn primitives_exact_invariants_and_verified_bridge() {
     let alloc = heap_alloc();
 

@@ -370,7 +370,7 @@ pub fn section<'a>(t: &Tape<'_>, frame: &Placement, alloc: Alloc<'a>) -> Result<
         [m.rows[1][0], m.rows[1][1], m.rows[1][2], sh[1]],
         [m.rows[2][0], m.rows[2][1], m.rows[2][2], sh[2]],
     ];
-    let aabb = if finite(&t.aabb()) { frame.inverse().apply_box(&t.aabb()) } else { Aabb3::ALL };
+    let aabb = frame.to_affine().apply_inverse_box(&t.aabb());
     let rewrite = |_: u32, i: &crate::tape::Instr| match i.op {
         Op::X => Rw::Row(rows[0]),
         Op::Y => Rw::Row(rows[1]),

@@ -14,7 +14,8 @@
 //! roundings (each at most `2^-24` times a value below `extent + M`, together `2^-23 · (extent +
 //! M)`, written as `2^-22` to spare), and the `f64` arithmetic of the encoder. An axis of zero extent stores `q = 0`, `scale = 0`,
 //! and is exact. For subnormal scale rounding, add 65536 times the smallest positive f32
-//! (an absolute allowance for the scale, multiply and add).
+//! (an absolute allowance for the scale, multiply and add). If the step rounds to zero,
+//! the entire extent is below this allowance and every code on that axis is zero.
 //!
 //! NORMALS, octahedral (Q. Meyer, J. Süßmuth, G. Sußner, M. Stamminger and G. Greiner, "On
 //! floating-point normal vectors", EGSR 2010; Z. H. Cigolle et al., "A survey of efficient
@@ -161,7 +162,9 @@ pub fn quantize_positions_planted<'a>(
     for p in view.positions() {
         let mut q = [0u16; 3];
         for a in 0..3 {
-            if extent[a] > 0.0 {
+            // glTF replaces zero scales by one to keep its node invertible.
+            // Only zero codes preserve the decoded position under that substitution.
+            if scale[a] > 0.0 {
                 let t = (f64::from(p[a]) - min[a]) / extent[a] * 65535.0;
                 let r = if toward_zero { trunc(t) } else { round_even(t) };
                 // Clamped to the range first, so the conversion is exact.

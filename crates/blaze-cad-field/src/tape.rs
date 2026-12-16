@@ -315,6 +315,21 @@ struct Writes {
 
 const MAGIC: [u8; 4] = *b"BCFT";
 
+#[cfg(test)]
+#[test]
+fn search_digest_includes_root_box_but_piece_digest_ignores_it() {
+    use crate::{BoxOpts, CompileOpts, Graph, GraphOpts, compile};
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut graph = Graph::new(GraphOpts { alloc, .. });
+    let solid = graph.cuboid(BoxOpts { size: [blaze_units::Length::mm(1.0); 3], .. }).expect("cube");
+    let mut tape = compile(&graph, solid.id(), CompileOpts { alloc, .. }).expect("tape");
+    let shape = tape.digest();
+    let search = tape.search_digest();
+    tape.aabb.hi.x += 1.0;
+    assert_eq!(shape, tape.digest());
+    assert_ne!(search, tape.search_digest());
+}
+
 impl<'a> Tape<'a> {
     /// Instructions.
     pub fn len(&self) -> usize {
@@ -339,6 +354,19 @@ impl<'a> Tape<'a> {
     /// The tape's digest: BLAKE3 of its encoding without the box (see the module).
     pub fn digest(&self) -> Digest {
         self.digest
+    }
+
+    /// Identity for searches that subdivide the root box. Unlike a mesh piece key,
+    /// a budgeted search can change its result when only that box changes.
+    pub fn search_digest(&self) -> Digest {
+        let mut h = Hasher::new_derive_key("blaze-cad-field bounded search 1");
+        h.update(&self.digest);
+        for corner in [self.aabb.lo, self.aabb.hi] {
+            for x in corner.to_array() {
+                h.update(&x.to_le_bytes());
+            }
+        }
+        h.finalize()
     }
 
     /// The level of the field it computes.

@@ -1789,6 +1789,81 @@ fn stl_exports_validate_and_agree() {
 }
 
 #[test]
+fn obj_vertex_colour_is_never_used_as_a_homogeneous_weight() {
+    let opts = ObjReadOpts { unit: ObjUnit::Meter, limits: Limits::SHIPPED, alloc: heap(), scratch: heap(), .. };
+    let coloured = b"v 1 0 0 0.5 0 1\nv 0 1 0\nv 0 0 1\nf 1 2 3\n";
+    assert!(matches!(read_obj(coloured, opts), Err(ObjReadError::Syntax { line: 1, .. })));
+    let weighted = b"v 1 0 0 0.5\nv 0 1 0\nv 0 0 1\nf 1 2 3\n";
+    assert_eq!(read_obj(weighted, opts).unwrap().positions[0], [2.0, 0.0, 0.0]);
+}
+
+#[test]
+fn step_distance_tolerance_is_independent_of_file_units() {
+    for unit in [StepUnit::Meter, StepUnit::Millimeter, StepUnit::Inch] {
+        let bytes = step_primitive(
+            StepPrimitive::Sphere { center: [0.0; 3], radius: 0.01 },
+            StepOpts { name: "sphere", unit, limits: Limits::SHIPPED, alloc: heap(), scratch: heap(), .. },
+        ).unwrap();
+        let text = core::str::from_utf8(&bytes).unwrap();
+        let (_, value) = text.split_once("UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(").unwrap();
+        let (number, _) = value.split_once(')').unwrap();
+        let metres = number.parse::<f64>().unwrap() / unit.scale_from_metres();
+        assert!((metres - 1.0e-9).abs() < 1.0e-23);
+    }
+}
+
+#[test]
+fn obj_default_role_does_not_inherit_previous_part_material() {
+    let mesh = MeshView::new(TRIANGLE).unwrap();
+    let parts = [
+        ObjPart { name: "painted", mesh, material_names: &["mat 0"] },
+        ObjPart { name: "bare", mesh, material_names: &[] },
+    ];
+    let unit = ObjUnit::Meter;
+    let limits = Limits::SHIPPED;
+    let bytes = obj(&parts, ObjOpts { title: "", unit, limits, alloc: heap(), .. }).unwrap();
+    let loaded = read_obj(&bytes, ObjReadOpts { unit, limits, alloc: heap(), scratch: heap(), .. }).unwrap();
+    assert_eq!(loaded.roles.as_slice(), &[MaterialRole(0), MaterialRole(1)]);
+}
+
+#[test]
+fn manufacturing_exports_close_shading_seams_and_step_separates_shells() {
+    // Two disjoint tetrahedra. The first has a split vertex on its bottom face.
+    let mut soup = Soup::from_verts_tris(
+        vec![
+            [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0],
+            [2.0, 0.0, 0.0], [3.0, 0.0, 0.0], [2.0, 1.0, 0.0], [2.0, 0.0, 1.0],
+            [-0.0, 0.0, 0.0],
+        ],
+        vec![[8, 2, 1], [4, 6, 5], [0, 1, 3], [4, 5, 7], [0, 3, 2], [4, 7, 6], [1, 2, 3], [5, 6, 7]],
+    );
+    soup.normals[8] = [0.0, 0.0, -1.0];
+    let mesh = check(soup.view().unwrap(), CheckOpts { limits: MeshLimits::SHIPPED, scratch: heap() }).unwrap();
+    let limits = Limits::SHIPPED;
+    let bytes = step_mesh(
+        &mesh,
+        StepOpts { name: "split", unit: StepUnit::Meter, limits, alloc: heap(), scratch: heap(), .. },
+    ).unwrap();
+    let text = core::str::from_utf8(&bytes).unwrap();
+    assert_eq!(text.matches("=VERTEX_POINT(").count(), 8);
+    assert_eq!(text.matches("=EDGE_CURVE(").count(), 12);
+    assert_eq!(text.matches("=CLOSED_SHELL(").count(), 2);
+    assert_eq!(text.matches("=MANIFOLD_SOLID_BREP(").count(), 2);
+
+    let archive = threemf_mesh(
+        &mesh,
+        ThreeMfOpts {
+            title: "split", unit: ThreeMfUnit::Meter, compression: ThreeMfCompression::Stored,
+            limits, alloc: heap(), scratch: heap(), ..
+        },
+    ).unwrap();
+    let count = |tag: &[u8]| archive.windows(tag.len()).filter(|&w| w == tag).count();
+    assert_eq!(count(b"<vertex "), 8);
+    assert_eq!(count(b"<triangle "), 8);
+    assert_eq!(count(b"v1=\"8\""), 0);
+}
+
+#[test]
 fn golden_stl_tetrahedron_and_errors() {
     let solid = Soup::tet_solid([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]);
     let view = solid.view().expect("tet view");

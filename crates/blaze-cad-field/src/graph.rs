@@ -435,18 +435,6 @@ pub(crate) fn finite(b: &Aabb3) -> bool {
     a.iter().chain(c.iter()).all(|v| v.is_finite())
 }
 
-/// `p` applied to `b`, conservatively: the whole space for an unbounded box under a placement
-/// that is not the identity.
-pub(crate) fn place_box(p: &Placement, b: &Aabb3) -> Aabb3 {
-    if p.is_identity() || b.is_empty() {
-        *b
-    } else if finite(b) {
-        p.apply_box(b)
-    } else {
-        Aabb3::ALL
-    }
-}
-
 /// The box of a shape in its own frame.
 fn shape_box(s: &Shape) -> Aabb3 {
     let cube = |x: f64, y: f64, z: f64| Aabb3::new(Vec3::new(-x, -y, -z), Vec3::new(x, y, z));
@@ -1246,7 +1234,7 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
             Node::Empty => Ok(inner),
             Node::Primitive { shape, frame } => {
                 let frame = compose(&frame)?;
-                let aabb = place_box(&frame, &shape_box(&shape));
+                let aabb = frame.apply_box(&shape_box(&shape));
                 self.intern(Node::Primitive { shape, frame }, r.level, aabb, name)
             }
             Node::Placed { inner: i, placement } => {
@@ -1273,7 +1261,7 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
             | Node::Detail { .. }
             | Node::Redistance { .. } => {
                 let p = compose(&Placement::IDENTITY)?;
-                let aabb = place_box(&p, &r.aabb);
+                let aabb = p.apply_box(&r.aabb);
                 self.intern(Node::Placed { inner, placement: p }, r.level, aabb, name)
             }
         }
@@ -1727,7 +1715,15 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
         };
         let f = pp12 as f64 / 1e12;
         let combined = factor as f64 / 1e12;
-        let aabb = if finite(&base) { Aabb3::new(base.lo * combined, base.hi * combined) } else { Aabb3::ALL };
+        // Do not round an empty intersection into a point. Keep exact zeros on
+        // mirror planes and round other products outward, including underflow.
+        let aabb = if base.is_empty() {
+            Aabb3::EMPTY
+        } else {
+            let lo = base.lo.to_array().map(|x| if x == 0.0 { x } else { blaze_math::next_down(x * combined) });
+            let hi = base.hi.to_array().map(|x| if x == 0.0 { x } else { blaze_math::next_up(x * combined) });
+            Aabb3::new(Vec3::from_array(lo), Vec3::from_array(hi))
+        };
         let id = self.intern(node, r.level, aabb, name)?;
         self.wrap(id, p.with_shift_scaled(f), None)
     }
@@ -1757,7 +1753,7 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
             return Err(CadError::argument(NodeKind::Affine, o.name, "linear", Value::Ratio(Mat3::new(rows).det()), "an invertible matrix (determinant away from zero)"));
         };
         let r = *self.rec(s.id);
-        let aabb = if finite(&r.aabb) { a.apply_box(&r.aabb) } else { Aabb3::ALL };
+        let aabb = a.apply_box(&r.aabb);
         let l = a.lipschitz_of_inverse();
         if !crate::placement::fits_grid(l * 1e6) {
             return Err(CadError::argument(NodeKind::Affine, o.name, "linear", Value::Ratio(l), "a representable inverse Lipschitz bound"));

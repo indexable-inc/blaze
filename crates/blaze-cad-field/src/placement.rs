@@ -213,20 +213,17 @@ impl Placement {
 
     /// A box holding the image of `b`.
     pub fn apply_box(&self, b: &Aabb3) -> Aabb3 {
-        if b.is_empty() {
-            return *b;
-        }
-        let c = self.apply(b.center());
-        let h = self.linear().abs().apply(b.half());
-        Aabb3::around(c, h)
+        if self.is_identity() || b.is_empty() { *b } else { self.to_affine().apply_box(b) }
     }
 
     /// The local coordinates of a world point as the four constants of each row: local axis
     /// `i` is `rows[i][0] x + rows[i][1] y + rows[i][2] z + rows[i][3]` (the inverse map).
     pub fn local_rows(&self) -> [[f64; 4]; 3] {
-        let inv = self.inverse();
+        // Only the forward placement is snapped. Rounding its inverse shift again
+        // moves the evaluated field relative to the placed mesh and its bounds.
+        let inv = self.to_affine().inverse();
         let m = inv.linear();
-        let t = inv.shift_m().to_array();
+        let t = inv.shift().to_array();
         let mut rows = [[0.0; 4]; 3];
         for (i, row) in rows.iter_mut().enumerate() {
             *row = [m.rows[i][0], m.rows[i][1], m.rows[i][2], t[i]];

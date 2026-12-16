@@ -134,6 +134,23 @@ pub fn obj<'a>(parts: &[ObjPart<'_>], opts: ObjOpts<'a, '_>) -> Result<Vec<u8, A
     let mut vt_off: u64 = 1;
     let mut vn_off: u64 = 1;
 
+    // OBJ material state persists across o/g boundaries. Once the file uses
+    // materials, even an unnamed role zero must select its own material.
+    let emit_roles = parts.iter().any(|part| {
+        !part.material_names.is_empty() || part.mesh.roles().iter().any(|role| role.0 != 0)
+    });
+    // Keep generated names distinct even when a supplied name sanitizes to
+    // "mat_0". Sanitization never introduces the literal letters "mat".
+    let mut prefix_repeats = 1;
+    for part in parts {
+        for &name in part.material_names {
+            let rest = name.trim_start_matches("mat");
+            let repeats = (name.len() - rest.len()) / 3;
+            if repeats >= prefix_repeats && rest.as_bytes().first().is_some_and(|b| !b.is_ascii_alphanumeric()) {
+                prefix_repeats = repeats + 1;
+            }
+        }
+    }
     for (pi, part) in parts.iter().enumerate() {
         let view = part.mesh;
         let pname = if part.name.is_empty() { "part" } else { part.name };
@@ -179,7 +196,6 @@ pub fn obj<'a>(parts: &[ObjPart<'_>], opts: ObjOpts<'a, '_>) -> Result<Vec<u8, A
         }
 
         let roles = view.roles();
-        let emit_roles = !part.material_names.is_empty() || roles.iter().any(|r| r.0 != 0);
         let mut active_role: Option<MaterialRole> = None;
 
         for (ti, &tri) in view.triangles().iter().enumerate() {
@@ -188,14 +204,14 @@ pub fn obj<'a>(parts: &[ObjPart<'_>], opts: ObjOpts<'a, '_>) -> Result<Vec<u8, A
                 if active_role != Some(role) {
                     active_role = Some(role);
                     out.str("usemtl ");
-                    if let Some(&mname) = part.material_names.get(idx(role.0)) {
-                        if mname.is_empty() {
-                            out.str("mat_").int(role.0);
-                        } else {
-                            obj_sanitize(mname, &mut out);
+                    let name = part.material_names.get(idx(role.0)).copied().unwrap_or("");
+                    if name.is_empty() {
+                        for _ in 0..prefix_repeats {
+                            out.str("mat");
                         }
+                        out.byte(b'_').int(role.0);
                     } else {
-                        out.str("mat_").int(role.0);
+                        obj_sanitize(name, &mut out);
                     }
                     out.byte(b'\n');
                 }
@@ -351,6 +367,11 @@ pub fn read_obj<'a>(bytes: &[u8], opts: ObjReadOpts<'a, '_>) -> Result<LoadedObj
                 let z = parse_next_f64(&mut tokens, line_no, "vertex z")?;
                 let w = match tokens.next() {
                     Some(tok) => {
+                        // Extended xyz rgb records would otherwise scale the
+                        // position by the reciprocal of the red channel.
+                        if tokens.next().is_some() {
+                            return Err(ObjReadError::Syntax { line: line_no, expected: "v x y z [w]" });
+                        }
                         let wv = parse_finite_f64(tok, line_no)?;
                         if wv == 0.0 {
                             return Err(ObjReadError::ZeroWeight { line: line_no });

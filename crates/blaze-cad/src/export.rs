@@ -143,6 +143,27 @@ pub fn transform_of(p: &Placement) -> Transform {
     Transform::Matrix(Matrix { linear: p.linear().rows, translation: p.shift_m().to_array() })
 }
 
+/// CAD placements are absolute, including for attached parts. Scene nodes are parent-local.
+/// Work in metres throughout to avoid snapping a relative shift back onto the placement grid.
+pub(super) fn node_transform<T>(
+    world: Placement,
+    parent: Option<crate::PartId>,
+    earlier: &[T],
+    placement: impl FnOnce(&T) -> Placement,
+) -> Result<Transform, ModelError> {
+    let Some(id) = parent else {
+        return Ok(transform_of(&world));
+    };
+    let frame = placement(earlier.get(id.0 as usize).ok_or(ModelError::NoPart { id: id.0 })?);
+    let inverse = frame.linear().inverse().ok_or(ModelError::Argument {
+        function: "node_transform", arg: "parent", accepted: "an invertible parent placement",
+    })?;
+    Ok(Transform::Matrix(Matrix {
+        linear: inverse.mul(&world.linear()).rows,
+        translation: inverse.apply(world.shift_m() - frame.shift_m()).to_array(),
+    }))
+}
+
 /// Prepare a mesh for GPU export: optionally run Tipsify vertex-cache optimization followed by
 /// vertex-fetch reordering, and stamp `stamp_role` onto all triangles when `Some(r)` with `r != 0`.
 /// Pass `None` to preserve per-triangle multi-material roles already assigned on `view`.
@@ -490,7 +511,7 @@ pub fn export_glb<'a, P: Planted<CadPlant>>(
         let node = blaze_cad_out::Part {
             name: part.name.as_str(),
             parent: part.parent.map(|p| p.0),
-            transform: transform_of(&part.placement),
+            transform: node_transform(part.placement, part.parent, &parts[..n], |p| p.placement)?,
             mesh: Some(view),
             lods: &lod_views[ls..le],
             mass,

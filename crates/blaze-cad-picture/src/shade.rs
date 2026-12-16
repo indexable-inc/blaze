@@ -188,12 +188,22 @@ pub(crate) fn channel(c: u8, s: f64) -> u8 {
     v.max(0.0).min(255.0) as u8
 }
 
-/// Resolve an accumulated RGBA sample sum back to RGBA8 bytes.
+/// Filter premultiplied samples so invisible background RGB cannot tint an edge.
+#[inline]
+pub(crate) fn accumulate(sum: &mut [f64; 4], sample: [f64; 4]) {
+    for c in 0..3 {
+        sum[c] += sample[c] * sample[3];
+    }
+    sum[3] += sample[3];
+}
+
+/// Return straight RGBA for PNG. Single hit samples are always opaque.
 #[inline]
 pub(crate) fn resolve_samples(sum: [f64; 4], inv_count: f64, linear_blend: bool) -> [u8; 4] {
-    let r = sum[0] * inv_count;
-    let g = sum[1] * inv_count;
-    let b = sum[2] * inv_count;
+    let inv_alpha = if sum[3] > 0.0 { 1.0 / sum[3] } else { 0.0 };
+    let r = sum[0] * inv_alpha;
+    let g = sum[1] * inv_alpha;
+    let b = sum[2] * inv_alpha;
     let a = sum[3] * inv_count;
     if linear_blend {
         [quantize(linear_to_srgb(r)), quantize(linear_to_srgb(g)), quantize(linear_to_srgb(b)), quantize(a)]

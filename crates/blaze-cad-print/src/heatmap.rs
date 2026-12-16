@@ -292,35 +292,21 @@ pub fn render_heatmap_rgba<'a>(
     let vcount = view.positions().len();
     let mut cam_pts: Vec<Vec3, Alloc<'_>> = Vec::new_in(scratch);
     cam_pts.try_reserve_exact(vcount)?;
+    for &p in view.positions() {
+        let wp = opts.rotation.apply(mesh_point(p));
+        push(&mut cam_pts, Vec3::new(wp.dot(right), wp.dot(up), wp.dot(fwd)))?;
+    }
+    // Frame the same indexed surface that the printer places on the plate.
     let mut min_x = f64::INFINITY;
     let mut max_x = f64::NEG_INFINITY;
     let mut min_y = f64::INFINITY;
     let mut max_y = f64::NEG_INFINITY;
-    for &p in view.positions() {
-        if !p.iter().all(|v| v.is_finite()) {
-            return Err(PrintError::Argument {
-                function: "render_heatmap_rgba",
-                arg: "positions",
-                accepted: "finite coordinates",
-            });
-        }
-        let wp = opts.rotation.apply(mesh_point(p));
-        let cx = wp.dot(right);
-        let cy = wp.dot(up);
-        let cz = wp.dot(fwd);
-        if cx < min_x {
-            min_x = cx;
-        }
-        if cx > max_x {
-            max_x = cx;
-        }
-        if cy < min_y {
-            min_y = cy;
-        }
-        if cy > max_y {
-            max_y = cy;
-        }
-        push(&mut cam_pts, Vec3::new(cx, cy, cz))?;
+    for &i in view.triangles().iter().flatten() {
+        let p = cam_pts[idx(i)];
+        min_x = min_x.min(p.x);
+        max_x = max_x.max(p.x);
+        min_y = min_y.min(p.y);
+        max_y = max_y.max(p.y);
     }
 
     let span_x = (max_x - min_x).max(1e-6);

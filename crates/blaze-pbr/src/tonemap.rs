@@ -107,9 +107,9 @@ fn agx_transform(rgb: [f64; 3], punchy: bool) -> [f64; 3] {
     let eb = encode(b);
 
     // Outset matrix (AgX working space -> display sRGB-encoded space).
-    let mut or = (1.19687900512017 * er - 0.0528968517574562 * eg - 0.0529716355144438 * eb).clamp(0.0, 1.0);
-    let mut og = (-0.0980208811401368 * er + 1.15190312990417 * eg - 0.0980434501171241 * eb).clamp(0.0, 1.0);
-    let mut ob = (-0.0990297440797205 * er - 0.0989611768448433 * eg + 1.15107367264116 * eb).clamp(0.0, 1.0);
+    let mut or = (1.19687900512017 * er - 0.0980208811401368 * eg - 0.0990297440797205 * eb).clamp(0.0, 1.0);
+    let mut og = (-0.0528968517574562 * er + 1.15190312990417 * eg - 0.0989611768448433 * eb).clamp(0.0, 1.0);
+    let mut ob = (-0.0529716355144438 * er - 0.0980434501171241 * eg + 1.15107367264116 * eb).clamp(0.0, 1.0);
 
     if punchy {
         // Gentle punchy look (power 1.18 + 1.12 luma saturation).

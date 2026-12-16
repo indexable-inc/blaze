@@ -35,7 +35,7 @@ pub struct FlecsOpts<'a, 's, 'n> {
     pub prefab_name: &'n str,
     /// URI or relative path to the paired `.glb` asset (e.g. `"assets/cabin.glb"`).
     pub asset_uri: &'n str,
-    /// Coordinate convention for exported vectors (`Up::Y` matches glTF, `Up::Z` keeps CAD Z-up).
+    /// Output frame for a CAD Z-up scene (`Up::Y` matches glTF, `Up::Z` keeps CAD Z-up).
     pub up: Up = Up::Y,
     /// When `true`, emits the canonical `cad` component schema block before the prefab so the
     /// `.flecs` file is completely standalone and self-describing.
@@ -68,6 +68,26 @@ pub fn flecs_prefab_planted<'a>(
     opts: FlecsOpts<'a, '_, '_>,
     plant: impl Planted<FlecsPlant>,
 ) -> Result<Vec<u8, Alloc<'a>>, FlecsError> {
+    write_prefab(scene, opts, plant, |_| (0, 0))
+}
+
+/// Emit a prefab for a paired GLB whose auxiliary meshes were discarded after export.
+/// For each part, return the counts of additional (LOD, hull) meshes in GLB order.
+/// These count toward mesh indices and hull ranges. Only retained LODs have switch distances.
+pub fn flecs_prefab_with_aux_meshes<'a>(
+    scene: &Scene<'_>,
+    opts: FlecsOpts<'a, '_, '_>,
+    auxiliary: impl Fn(usize) -> (u32, u32),
+) -> Result<Vec<u8, Alloc<'a>>, FlecsError> {
+    write_prefab(scene, opts, NoPlant, auxiliary)
+}
+
+fn write_prefab<'a>(
+    scene: &Scene<'_>,
+    opts: FlecsOpts<'a, '_, '_>,
+    plant: impl Planted<FlecsPlant>,
+    auxiliary: impl Fn(usize) -> (u32, u32),
+) -> Result<Vec<u8, Alloc<'a>>, FlecsError> {
     if opts.prefab_name.is_empty() {
         return Err(FlecsError::EmptyPrefabName);
     }
@@ -88,9 +108,10 @@ pub fn flecs_prefab_planted<'a>(
     // LODs, then collider hulls).
     let mut main_mesh_idx: Vec<Option<u32>, Alloc<'_>> = Vec::try_with_capacity_in(n, opts.scratch)?;
     let mut lod_first_idx: Vec<u32, Alloc<'_>> = Vec::try_with_capacity_in(n, opts.scratch)?;
-    let mut hull_first_idx: Vec<u32, Alloc<'_>> = Vec::try_with_capacity_in(n, opts.scratch)?;
+    let mut hull_ranges: Vec<(u32, u32), Alloc<'_>> = Vec::try_with_capacity_in(n, opts.scratch)?;
     let mut next_mesh = 0u32;
-    for part in scene.parts {
+    for (i, part) in scene.parts.iter().enumerate() {
+        let (extra_lods, extra_hulls) = auxiliary(i);
         let m = if part.mesh.is_some() {
             let id = next_mesh;
             next_mesh = next_mesh.checked_add(1).ok_or(FlecsError::IndexOverflow)?;
@@ -101,12 +122,14 @@ pub fn flecs_prefab_planted<'a>(
         main_mesh_idx.try_push(m).map_err(|r| r.why)?;
         lod_first_idx.try_push(next_mesh).map_err(|r| r.why)?;
         let lods = u32::try_from(part.lods.len()).map_err(|_| FlecsError::IndexOverflow)?;
-        next_mesh = next_mesh.checked_add(lods).ok_or(FlecsError::IndexOverflow)?;
-        hull_first_idx.try_push(next_mesh).map_err(|r| r.why)?;
-        if let Some(Collider::Hulls(hulls)) = part.collider {
-            let count = u32::try_from(hulls.len()).map_err(|_| FlecsError::IndexOverflow)?;
-            next_mesh = next_mesh.checked_add(count).ok_or(FlecsError::IndexOverflow)?;
-        }
+        next_mesh = next_mesh.checked_add(lods).and_then(|m| m.checked_add(extra_lods)).ok_or(FlecsError::IndexOverflow)?;
+        let retained = match part.collider {
+            Some(Collider::Hulls(hulls)) => u32::try_from(hulls.len()).map_err(|_| FlecsError::IndexOverflow)?,
+            Some(Collider::Box { .. } | Collider::Sphere { .. } | Collider::Mesh) | None => 0,
+        };
+        let count = retained.checked_add(extra_hulls).ok_or(FlecsError::IndexOverflow)?;
+        hull_ranges.try_push((next_mesh, count)).map_err(|r| r.why)?;
+        next_mesh = next_mesh.checked_add(count).ok_or(FlecsError::IndexOverflow)?;
     }
 
     // Build parent -> children CSR adjacency (same deterministic scene-order forest as `glb.rs`).
@@ -142,7 +165,7 @@ pub fn flecs_prefab_planted<'a>(
         }
     }
 
-    let meshes = MeshIndices { main: &main_mesh_idx, lod: &lod_first_idx, hull: &hull_first_idx };
+    let meshes = MeshIndices { main: &main_mesh_idx, lod: &lod_first_idx, hull: &hull_ranges };
     let mut out = Bytes::new(opts.alloc);
     {
         let mut w = Writer { out: &mut out, finite: true };
@@ -252,7 +275,7 @@ pub fn flecs_prefab_planted<'a>(
 struct MeshIndices<'a> {
     main: &'a [Option<u32>],
     lod: &'a [u32],
-    hull: &'a [u32],
+    hull: &'a [(u32, u32)],
 }
 
 fn write_part_components<P: Planted<FlecsPlant>>(
@@ -265,7 +288,12 @@ fn write_part_components<P: Planted<FlecsPlant>>(
     plant: &P,
 ) -> Result<(), FlecsError> {
     let part = &scene.parts[index];
-    let up = opts.up;
+    // The shared turn functions take the source frame for a Y-up destination.
+    // Flecs takes the destination frame for a Z-up CAD source instead.
+    let up = match opts.up {
+        Up::Y => Up::Z,
+        Up::Z => Up::Y,
+    };
     let main_mesh = meshes.main[index];
     w.transform(part.transform, up, depth);
 
@@ -332,6 +360,7 @@ fn write_part_components<P: Planted<FlecsPlant>>(
     }
 
     // Collider
+    let (first_hull, hull_count) = meshes.hull[index];
     if let Some(collider) = part.collider {
         w.indent(depth);
         match collider {
@@ -364,19 +393,17 @@ fn write_part_components<P: Planted<FlecsPlant>>(
                 w.f(radius);
                 w.line(" }");
             }
-            Collider::Hulls(hulls) => {
-                w.s("cad.ColliderHulls: { first_mesh: ");
-                w.u(u64::from(meshes.hull[index]));
-                w.s(", count: ");
-                w.u(hulls.len() as u64);
-                w.line(" }");
-            }
+            Collider::Hulls(_) => w.hulls(first_hull, hull_count),
             Collider::Mesh => {
                 w.s("cad.ColliderMesh: { mesh_index: ");
                 w.u(u64::from(main_mesh.ok_or(FlecsError::MissingColliderMesh { part: index })?));
                 w.line(" }");
             }
         }
+    }
+    if hull_count > 0 && !matches!(part.collider, Some(Collider::Hulls(_))) {
+        w.indent(depth);
+        w.hulls(first_hull, hull_count);
     }
 
     // LODs as child entities
@@ -455,6 +482,14 @@ struct Writer<'b, 'a> {
 }
 
 impl Writer<'_, '_> {
+    fn hulls(&mut self, first: u32, count: u32) {
+        self.s("cad.ColliderHulls: { first_mesh: ");
+        self.u(u64::from(first));
+        self.s(", count: ");
+        self.u(u64::from(count));
+        self.line(" }");
+    }
+
     fn transform(&mut self, transform: Transform, up: Up, depth: usize) {
         match transform {
             Transform::Trs(t) => {
@@ -555,5 +590,86 @@ impl Writer<'_, '_> {
         if first {
             self.s("_unnamed");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::heap;
+    use crate::{Joint, JointKind, Part, Socket, Trs};
+
+    #[test]
+    fn cad_placements_follow_the_declared_prefab_frame() {
+        let centre = [1.0, 2.0, 3.0];
+        let sockets = [Socket {
+            name: "pin",
+            transform: Transform::Trs(Trs { translation: centre, scale: [4.0, 5.0, 6.0], ..Trs::IDENTITY }),
+        }];
+        let parts = [Part {
+            name: "arm",
+            parent: None,
+            transform: Transform::Matrix(Matrix { translation: centre, ..Matrix::IDENTITY }),
+            mesh: None,
+            lods: &[],
+            mass: None,
+            joint: Some(Joint { name: "spin", kind: JointKind::Revolute, axis: [0.0, 0.0, 1.0], limits: None }),
+            collider: Some(Collider::Box { centre, half: [4.0, 5.0, 6.0] }),
+            sockets: &sockets,
+        }];
+        let scene = Scene { parts: &parts, materials: &[], .. };
+        let opts = FlecsOpts {
+            prefab_name: "Rig", asset_uri: "rig.glb", include_schema: false, alloc: heap(), scratch: heap(), ..
+        };
+        let y = flecs_prefab(&scene, opts).unwrap();
+        let y = core::str::from_utf8(&y).unwrap();
+        assert!(y.contains("up: \"Y\""));
+        assert!(y.contains(", 1, 3, -2, 1]"));
+        assert!(y.contains("tx: 1, ty: 3, tz: -2"));
+        assert!(y.contains("sx: 4, sy: 6, sz: 5"));
+        assert!(y.contains("ax: 0, ay: 1, az: 0"));
+        assert!(y.contains("cx: 1, cy: 3, cz: -2, hx: 4, hy: 6, hz: 5"));
+
+        let z = flecs_prefab(&scene, FlecsOpts { up: Up::Z, ..opts }).unwrap();
+        let z = core::str::from_utf8(&z).unwrap();
+        assert!(z.contains("up: \"Z\""));
+        assert!(z.contains(", 1, 2, 3, 1]"));
+        assert!(z.contains("tx: 1, ty: 2, tz: 3"));
+        assert!(z.contains("ax: 0, ay: 0, az: 1"));
+        assert!(z.contains("cx: 1, cy: 2, cz: 3, hx: 4, hy: 5, hz: 6"));
+    }
+
+    #[test]
+    fn discarded_meshes_still_occupy_their_glb_slots() {
+        let group = Part {
+            name: "base",
+            parent: None,
+            transform: Transform::IDENTITY,
+            mesh: None,
+            lods: &[],
+            mass: None,
+            joint: None,
+            collider: None,
+            ..
+        };
+        let parts = [group, Part {
+            name: "arm",
+            parent: Some(0),
+            collider: Some(Collider::Sphere { centre: [0.0; 3], radius: 1.0 }),
+            ..group
+        }];
+        let scene = Scene { parts: &parts, materials: &[], .. };
+        let opts = FlecsOpts {
+            prefab_name: "Rig", asset_uri: "rig.glb", include_schema: false, alloc: heap(), scratch: heap(), ..
+        };
+        let bytes = flecs_prefab_with_aux_meshes(&scene, opts, |i| [(2, 3), (1, 4)][i]).unwrap();
+        let text = core::str::from_utf8(&bytes).unwrap();
+        assert!(text.contains("cad.ColliderHulls: { first_mesh: 2, count: 3 }"));
+        assert!(text.contains("cad.ColliderSphere:"));
+        assert!(text.contains("cad.ColliderHulls: { first_mesh: 6, count: 4 }"));
+        assert_eq!(
+            flecs_prefab_with_aux_meshes(&scene, opts, |_| (u32::MAX, 1)),
+            Err(FlecsError::IndexOverflow)
+        );
     }
 }

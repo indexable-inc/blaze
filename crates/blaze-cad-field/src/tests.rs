@@ -642,7 +642,7 @@ fn mm(v: i64) -> f64 {
 }
 
 /// World point to a frame's local point, by the transpose (the frame is rigid) and the exact
-/// shift: an independent route from `local_rows`, which snaps the inverse's shift.
+/// shift: subtract before rotating, independently of the tape's inverse rows.
 fn local(pl: &Placement, p: Vec3) -> Vec3 {
     pl.linear().transpose().apply(p - pl.shift_m())
 }
@@ -762,8 +762,7 @@ fn against_reference<P: Planted<CadPlant>>(t: &Draw, plant: P) -> R {
             return Err(Broken::Harness(std::format!("the reference evaluator has no formula for a node of {root:?}")));
         };
         let got = eval_point(&tape, p, &mut s);
-        // Rounding apart, the only difference is the inverse's shift snapped to the
-        // nanometre: under 1e-9 m a level of placement.
+        // The independent formulas may round differently.
         let close = (got - want).abs() <= 1e-8 || (got.is_infinite() && got == want);
         if !close {
             return broken(CadBroken::ReferenceDiffers { tape: got, reference: want });
@@ -1479,6 +1478,44 @@ fn gyroid_bounded_intersection_and_validation() {
 }
 
 // ---- 18. fast inspection: ray AABB clip & distance_between early-exit ---------------------------------
+
+#[test]
+fn placed_field_uses_the_mesh_frame_without_resnapping_the_inverse() {
+    let mut g = graph(NoPlant);
+    let sp = g.sphere(SphereOpts { radius: nm(10), .. }).unwrap();
+    let turn = Placement::rotation(Axis::Z, Angle::degrees(45.0));
+    let frame = Placement::shift(nm(1), nm(0), nm(0)).then_after(&turn);
+    let placed = g.place(sp, frame).unwrap();
+    let t = compile(&g, placed.id(), CompileOpts { alloc: alloc(), .. }).unwrap();
+    let centre = frame.apply(Vec3::ZERO);
+    let distance = eval_point(&t, centre, &mut Scratch::new(alloc()));
+    assert!((distance + 1e-8).abs() < 1e-18);
+}
+
+#[test]
+fn scale_bounds_round_outward_on_both_faces() {
+    let mut g = graph(NoPlant);
+    let sphere = g.sphere(SphereOpts { radius: nm(100_000_000), .. }).unwrap();
+    let scaled = g.scale(sphere, ScaleOpts { factor: 0.7, .. }).unwrap();
+    let bounds = g.aabb(scaled.id());
+    // The nearest product of 0.1 and 0.7 rounds below the exact product.
+    assert!(bounds.lo.x <= -0.07 && bounds.hi.x >= 0.07);
+}
+
+#[test]
+fn affine_and_section_preserve_empty_and_unbounded_boxes() {
+    let mut g = graph(NoPlant);
+    let empty = g.empty().unwrap();
+    let frame = Placement::mirror(Axis::X);
+    let mapped = g.affine(empty, crate::AffineOpts { linear: frame.linear(), shift: [Length::ZERO; 3], .. }).unwrap();
+    assert!(g.aabb(mapped.id()).is_empty());
+    let scaled = g.scale(mapped, ScaleOpts { factor: 2.0, .. }).unwrap();
+    assert!(g.aabb(scaled.id()).is_empty());
+    let t = compile(&g, empty.id(), CompileOpts { alloc: alloc(), .. }).unwrap();
+    let section = crate::section(&t, &frame, alloc()).unwrap();
+    assert!(section.aabb().is_empty());
+    assert_eq!(frame.apply_box(&Aabb3::ALL), Aabb3::ALL);
+}
 
 #[test]
 fn ray_aabb_clipping_skips_misses_and_jumps_to_entry() {

@@ -1013,12 +1013,21 @@ impl<'a> World<'a> {
     }
 
     pub fn component_id_by_name(&self, name: &str) -> Option<ComponentId> {
+        self.component_ids_by_name(name).first().copied()
+    }
+
+    /// All registrations sharing this display name, in registration order.
+    /// Name-based editors need a unique match before selecting a schema or writing.
+    pub fn component_ids_by_name(&self, name: &str) -> &[ComponentId] {
         let ids = self.components_by_name.as_slice();
         let index = ids.partition_point(|cid| {
             self.components.as_slice()[u32_to_usize(cid.0)].name() < name
         });
-        let cid = *ids.get(index)?;
-        (self.component_meta(cid)?.name() == name).then_some(cid)
+        let tail = &ids[index..];
+        let count = tail.partition_point(|cid| {
+            self.components.as_slice()[u32_to_usize(cid.0)].name() == name
+        });
+        &tail[..count]
     }
 
     #[inline]
@@ -2183,7 +2192,7 @@ impl<'a> World<'a> {
         // by the world itself, including the backing relations of pair data.
         // World::new fills the first slots with builtins before spawning users.
         for &reserved in to_despawn.0.as_slice() {
-            if u32_to_usize(reserved.slot()) < Builtins::NAMES.len() || self.is_pair_relation(reserved) {
+            if self.is_reserved(reserved) {
                 return Err(EcsError::ReservedEntity(reserved));
             }
         }
@@ -2845,6 +2854,13 @@ impl<'a> World<'a> {
 
     pub(crate) fn is_pair_relation(&self, entity: Entity) -> bool {
         self.live_slot(entity).is_ok_and(|slot| slot.pair_component.is_some())
+    }
+
+    /// Live builtins and backing relations for data-bearing pairs belong to the world.
+    pub fn is_reserved(&self, entity: Entity) -> bool {
+        self.live_slot(entity).is_ok_and(|slot| {
+            u32_to_usize(entity.slot()) < Builtins::NAMES.len() || slot.pair_component.is_some()
+        })
     }
 
     fn pair_relation_entity_for_comp(&mut self, cid: ComponentId) -> Result<Entity, EcsError>
@@ -5199,6 +5215,15 @@ impl<'a> World<'a> {
         let meta = self
             .component_meta(comp)
             .ok_or(ReflectError::Ecs(EcsError::UnknownComponent(comp)))?;
+        if meta.is_sparse {
+            let Some(col) = self.sparse_components.get(&comp).filter(|col| col.contains(entity)) else {
+                return Ok(None);
+            };
+            if !meta.reflected {
+                return Err(ReflectError::NotReflected(comp));
+            }
+            return col.entity_to_value(entity, alloc);
+        }
         let table = self.table(slot.table_id)?;
         if !table.has_id(Id::Component(comp)) {
             return Ok(None);
@@ -5222,7 +5247,7 @@ impl<'a> World<'a> {
         let meta = self
             .component_meta(comp)
             .ok_or(ReflectError::Ecs(EcsError::UnknownComponent(comp)))?;
-        if !meta.reflected {
+        if !meta.reflected || meta.is_sparse {
             return Err(ReflectError::NotReflected(comp));
         }
         if !self.table(tid)?.has_id(Id::Component(comp)) {
@@ -5236,6 +5261,16 @@ impl<'a> World<'a> {
         Ok(())
     }
 
+    fn unique_component_for_write(&self, name: &str) -> Result<ComponentId, ReflectError> {
+        match self.component_ids_by_name(name) {
+            [] => Err(ReflectError::ComponentNotFound),
+            [cid] => Ok(*cid),
+            [_, _, ..] => Err(ReflectError::Shape(blaze_data::Shape::Invalid {
+                ty: "ambiguous component name",
+            })),
+        }
+    }
+
     pub fn patch_component_by_name<'b>(
         &mut self,
         entity: Entity,
@@ -5244,7 +5279,7 @@ impl<'a> World<'a> {
     ) -> Result<(), ReflectError>
     using alloc: Alloc<'b> {
         let _ = self.live_slot(entity).map_err(|_| ReflectError::EntityNotFound(entity))?;
-        let cid = self.component_id_by_name(comp_name).ok_or(ReflectError::ComponentNotFound)?;
+        let cid = self.unique_component_for_write(comp_name)?;
         self.patch_component_value(entity, cid, patch)
     }
 
@@ -5258,7 +5293,7 @@ impl<'a> World<'a> {
         let slot = self.live_slot(entity).map_err(|_| ReflectError::EntityNotFound(entity))?;
         let src_tid = slot.table_id;
         let src_row = slot.row;
-        let cid = self.component_id_by_name(comp_name).ok_or(ReflectError::ComponentNotFound)?;
+        let cid = self.unique_component_for_write(comp_name)?;
         let meta = self
             .component_meta(cid)
             .ok_or(ReflectError::Ecs(EcsError::UnknownComponent(cid)))?;
@@ -5289,7 +5324,68 @@ impl<'a> World<'a> {
         Ok(())
     }
 
+    /// Inspect a live entity. Unique component names map to their values directly.
+    /// Ambiguous names map to a list of `{id, value}` records so no value is overwritten.
     pub fn entity_to_value<'b>(&self, entity: Entity) -> Result<Value<Alloc<'b>>, ReflectError>
+    using alloc: Alloc<'b> {
+        let components = self.sparse_component_entries().filter_map(|(&cid, col)| {
+            col.contains(entity).then_some(Id::Component(cid))
+        });
+        let tags = self.sparse_tag_entries().filter_map(|(&tag, set)| {
+            set.contains(&entity).then_some(Id::Tag(tag))
+        });
+        self.entity_value_with_sparse_ids(entity, components.chain(tags))
+    }
+
+    /// Inspect a batch in input order, including disabled components just like
+    /// [`Self::entity_to_value`]. Query filters determine membership before inspection.
+    pub fn entities_to_values<'b>(
+        &self,
+        entities: &[Entity],
+    ) -> Result<OwnVec<Value<Alloc<'b>>, Alloc<'b>>, ReflectError>
+    using alloc: Alloc<'b> {
+        let mut values = OwnVec::try_with_capacity_in(entities.len(), alloc)?;
+        // Sparse columns and tags are indexed by type. For large snapshots,
+        // group their memberships once instead of probing every type for every row.
+        let mut memberships = guard(CapVec::<(Entity, Id)>::new(), alloc);
+        let columns = self.sparse_components.len().saturating_add(self.sparse_tags.len());
+        let rows = self.sparse_component_entries().map(|(_, col)| col.len())
+            .chain(self.sparse_tag_entries().map(|(_, set)| set.len()))
+            .fold(0usize, usize::saturating_add);
+        if rows >= entities.len().saturating_mul(columns) {
+            for &entity in entities {
+                values.try_push(self.entity_to_value(entity)?).map_err(|r| r.why)?;
+            }
+            return Ok(values);
+        }
+        memberships.0.try_reserve(rows)?;
+        for (&cid, col) in self.sparse_component_entries() {
+            for &entity in col.entities() {
+                memberships.0.try_push((entity, Id::Component(cid))).map_err(|r| r.why)?;
+            }
+        }
+        for (&tag, set) in self.sparse_tag_entries() {
+            for &entity in set.as_slice() {
+                memberships.0.try_push((entity, Id::Tag(tag))).map_err(|r| r.why)?;
+            }
+        }
+        memberships.0.as_mut_slice().sort_unstable();
+        let entries = memberships.0.as_slice();
+        for &entity in entities {
+            let start = entries.partition_point(|&(owner, _)| owner < entity);
+            let ids = entries[start..].iter().take_while(|entry| entry.0 == entity)
+                .map(|&(_, id)| id);
+            let value = self.entity_value_with_sparse_ids(entity, ids)?;
+            values.try_push(value).map_err(|r| r.why)?;
+        }
+        Ok(values)
+    }
+
+    fn entity_value_with_sparse_ids<'b>(
+        &self,
+        entity: Entity,
+        sparse_ids: impl Iterator<Item = Id>,
+    ) -> Result<Value<Alloc<'b>>, ReflectError>
     using alloc: Alloc<'b> {
         let slot = self.live_slot(entity).map_err(|_| ReflectError::EntityNotFound(entity))?;
         let table = self.table(slot.table_id)?;
@@ -5316,8 +5412,16 @@ impl<'a> World<'a> {
             None => Value::Null,
         };
         let _ = root.insert(OwnString::try_from_str_in("name", alloc)?, name_val);
+        let _ = root.insert(
+            OwnString::try_from_str_in("is_builtin", alloc)?,
+            Value::Bool(u32_to_usize(entity.slot()) < Builtins::NAMES.len()),
+        );
+        let _ = root.insert(
+            OwnString::try_from_str_in("is_reserved", alloc)?,
+            Value::Bool(self.is_reserved(entity)),
+        );
 
-        let is_prefab = table.has_id(Id::Tag(self.builtins.prefab));
+        let is_prefab = self.has_tag(entity, self.builtins.prefab)?;
         let _ = root.insert(
             OwnString::try_from_str_in("is_prefab", alloc)?,
             Value::Bool(is_prefab),
@@ -5329,22 +5433,40 @@ impl<'a> World<'a> {
         let mut relations = OwnVec::new_in(alloc);
         let mut comps = Map::new_in(alloc);
 
-        for &id in table.archetype() {
+        let pairs = self.sparse_pairs_for(entity).map(|(rel, target)| Id::Pair(rel, target));
+        for id in table.archetype().iter().copied().chain(sparse_ids).chain(pairs) {
             match id {
                 Id::Component(cid) => {
-                    let comp_name = match self.component_meta(cid) {
-                        Some(m) => OwnString::try_from_str_in(m.name(), alloc)?,
-                        None => {
-                            let mut fallback = OwnString::new_in(alloc);
-                            let _ = write!(fallback, "Comp#{}", cid.0);
-                            fallback
-                        }
+                    let meta = self.component_meta(cid).ok_or(EcsError::UnknownComponent(cid))?;
+                    let comp_name = OwnString::try_from_str_in(meta.name(), alloc)?;
+                    let reflected = if meta.is_sparse {
+                        let col = self.sparse_components.get(&cid)
+                            .ok_or(ReflectError::MissingComponent(cid))?;
+                        col.entity_to_value(entity, alloc)?
+                    } else {
+                        table.row_to_value(cid, slot.row, alloc)?
                     };
-                    let val = match table.row_to_value(cid, slot.row, alloc)? {
+                    let val = match reflected {
                         Some(v) => v,
                         None => Value::Text(OwnString::try_from_str_in("<opaque>", alloc)?),
                     };
-                    let _ = comps.insert(comp_name, val);
+                    if self.component_ids_by_name(meta.name()).len() == 1 {
+                        let _ = comps.insert(comp_name, val);
+                    } else {
+                        let mut record = Map::new_in(alloc);
+                        let _ = record.insert(
+                            OwnString::try_from_str_in("id", alloc)?,
+                            Value::Int(Int::from_u64(u64::from(cid.0))),
+                        );
+                        let _ = record.insert(OwnString::try_from_str_in("value", alloc)?, val);
+                        if comps.get(meta.name()).is_none() {
+                            let _ = comps.insert(comp_name, Value::List(OwnVec::new_in(alloc)));
+                        }
+                        let Some(Value::List(records)) = comps.get_mut(meta.name()) else {
+                            return Err(ReflectError::MissingComponent(cid));
+                        };
+                        records.try_push(Value::Map(record)).map_err(|r| r.why)?;
+                    }
                 }
                 Id::Tag(tag_ent) => {
                     let label = self.format_entity_label(tag_ent, alloc)?;
@@ -5383,7 +5505,7 @@ impl<'a> World<'a> {
                 }
             }
         }
-        if let Ok(Some(p_ent)) = self.parent_component_of(entity) {
+        if let Some(p_ent) = self.parent_component_of(entity)? {
             parents
                 .try_push(Value::Int(Int::from_u64(u64::from(p_ent.slot()))))
                 .map_err(|r| ReflectError::Alloc(r.why))?;
@@ -5411,27 +5533,24 @@ impl<'a> World<'a> {
 
     pub fn world_to_value<'b>(&self) -> Result<Value<Alloc<'b>>, ReflectError>
     using alloc: Alloc<'b> {
-        let mut entities = OwnVec::new_in(alloc);
+        let mut live = guard(CapVec::<Entity>::try_with_capacity(self.live_count)?, alloc);
         let mut prefabs = OwnVec::new_in(alloc);
-        let mut prefab_count = 0usize;
 
         for (slot_idx, slot) in self.slots.as_slice().iter().enumerate() {
             if !slot.alive {
                 continue;
             }
-            let Some(raw_slot) = usize_to_u32(slot_idx) else { continue };
+            let raw_slot = usize_to_u32(slot_idx).ok_or(EcsError::EntityCapacityExceeded)?;
             let ent = Entity::from_parts(raw_slot, slot.generation);
-            let ent_val = self.entity_to_value(ent)?;
-            let is_prefab = self
-                .table(slot.table_id)
-                .is_ok_and(|t| t.has_id(Id::Tag(self.builtins.prefab)));
-            if is_prefab {
-                prefab_count = prefab_count.saturating_add(1);
+            live.0.try_push(ent).map_err(|r| r.why)?;
+        }
+        let entities = self.entities_to_values(live.0.as_slice())?;
+        for ent_val in entities.as_slice() {
+            if ent_val.get("is_prefab").and_then(|v| v.as_bool()) == Some(true) {
                 prefabs
                     .try_push(ent_val.copy_in(alloc))
                     .map_err(|r| ReflectError::Alloc(r.why))?;
             }
-            entities.try_push(ent_val).map_err(|r| ReflectError::Alloc(r.why))?;
         }
 
         let mut stats = Map::new_in(alloc);
@@ -5449,7 +5568,7 @@ impl<'a> World<'a> {
         );
         let _ = stats.insert(
             OwnString::try_from_str_in("prefabs", alloc)?,
-            Value::Int(Int::from_u64(u64::try_from(prefab_count).unwrap_or(u64::MAX))),
+            Value::Int(Int::from_u64(u64::try_from(prefabs.len()).unwrap_or(u64::MAX))),
         );
         let _ = stats.insert(
             OwnString::try_from_str_in("observers", alloc)?,
@@ -5478,6 +5597,14 @@ impl<'a> World<'a> {
             let _ = cobj.insert(
                 OwnString::try_from_str_in("reflected", alloc)?,
                 Value::Bool(meta.reflected),
+            );
+            let _ = cobj.insert(
+                OwnString::try_from_str_in("is_sparse", alloc)?,
+                Value::Bool(meta.is_sparse),
+            );
+            let _ = cobj.insert(
+                OwnString::try_from_str_in("ambiguous", alloc)?,
+                Value::Bool(self.component_ids_by_name(meta.name()).len() > 1),
             );
             let schema_val = match meta.schema()? {
                 Some(s) => s,

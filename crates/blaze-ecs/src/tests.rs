@@ -2162,6 +2162,146 @@ fn explorer_http_1_1_wire_framing_round_trip() {
 }
 
 #[test]
+fn explorer_preserves_generation_and_full_width_slots_across_refresh() {
+    let a = alloc();
+    with alloc = a {
+        let mut app = super::ui::ExplorerApp::new().expect("app");
+        assert!(app.load_world_json(br#"{"entities":[{"slot":4294967295,"gen":1,"id":8589934591,"components":{}}]}"#));
+        app.drag_graph(u32::MAX, 15.0, 20.0, true);
+        assert_eq!(app.pick_graph_slot(15.0, 20.0, 0.0), Some(u32::MAX));
+        assert_eq!(app.pick_graph(15.0, 20.0, 0.0), -1);
+        for bad in [
+            r#"{"entities":[{"slot":3,"gen":0}]}"#,
+            r#"{"entities":[{"slot":3,"gen":4294967296}]}"#,
+            r#"{"entities":[{"slot":3,"gen":2,"id":4294967299}]}"#,
+            r#"{"entities":[{"slot":3,"gen":2},{"slot":3,"gen":3}]}"#,
+            r#"{"entities":[{"slot":3,"gen":2,"parents":[4]}]}"#,
+        ] {
+            assert!(!app.load_world_json(bad.as_bytes()));
+            assert_eq!(app.selected_slot(), Some(u32::MAX));
+        }
+        assert!(app.load_world_json(br#"{"entities":[{"slot":4294967295,"gen":4294967295,"id":18446744073709551615,"components":{}}]}"#));
+        assert_eq!(app.selected_slot(), None);
+        assert!(!app.apply_action_json(br#"{"op":"select","slot":4294967295,"gen":1}"#));
+        assert!(app.apply_action_json(br#"{"op":"select","slot":4294967295,"gen":4294967295}"#));
+        app.free();
+    }
+}
+
+#[test]
+fn explorer_mirrors_all_bases_and_only_acknowledged_component_versions() {
+    let a = alloc();
+    with alloc = a {
+        let mut app = super::ui::ExplorerApp::new().expect("app");
+        assert!(app.load_world_json(br#"{"entities":[
+            {"slot":40,"gen":2,"prefabs":[41,42],"components":{"Transform":{"x":1}}},
+            {"slot":41,"gen":1},{"slot":42,"gen":1}
+        ]}"#));
+        app.step_graph(0.016);
+        assert_eq!(app.gpu.edges.len(), 16);
+        assert!(!app.apply_action_json(br#"{"op":"patch_result","raw":"{\"slot\":40,\"gen\":1,\"components\":{}}"}"#));
+        assert!(app.apply_action_json(br#"{"op":"patch_result","raw":"{\"slot\":40,\"gen\":2,\"components\":{\"Transform\":{\"x\":10}}}"}"#));
+        assert!(app.apply_action_json(br#"{"op":"graph_mode","mode":"spatial"}"#));
+        app.step_graph(0.016);
+        assert_eq!(app.gpu.nodes.len(), 8);
+        assert_eq!(app.pick_graph_slot(24.0, 0.0, 0.0), Some(40));
+        assert!(!app.apply_action_json(br#"{"op":"patch_local","slot":40,"gen":1,"comp":"Transform","field":"x","num":30}"#));
+        assert!(!app.apply_action_json(br#"{"op":"patch_local","slot":40,"gen":2,"comp":"Transform","field":"x","num":1e100}"#));
+        assert_eq!(app.pick_graph_slot(24.0, 0.0, 0.0), Some(40));
+        assert!(!app.apply_action_json(br#"{"op":"query_result","raw":"{\"count\":1,\"entities\":[]}"}"#));
+        app.free();
+    }
+}
+
+#[test]
+fn explorer_inspects_sparse_query_rows_and_preserves_parent_storage() {
+    use super::handle_request;
+    let a = alloc();
+    with alloc = a {
+        let mut w = World::new().expect("world");
+        let cid = w.register_sparse::<Score>().expect("register");
+        let child = w.spawn_named("child").expect("child");
+        let parent = w.spawn_named("parent").expect("parent");
+        let next = w.spawn_named("next").expect("next");
+        w.set_parent(child, parent).expect("set parent");
+        w.set_reflected_copy(child, Score(17)).expect("score");
+        let tag = w.spawn_named("Tracked").expect("tag");
+        w.add_tag(tag, w.dont_fragment()).expect("sparse");
+        w.add_tag(child, tag).expect("tag");
+        w.add_pair(child, tag, next).expect("pair");
+        let score = w.inspect_component_value(child, cid).expect("inspect").expect("value");
+        assert_eq!(score.as_u64(), Some(17));
+        let batch = w.entities_to_values(&[parent, child, next]).expect("batch");
+        assert_eq!(batch.as_slice()[1], w.entity_to_value(child).expect("single"));
+        assert!(w.is_reserved(w.child_of()));
+        assert!(!w.is_reserved(child));
+        let query = handle_request(&mut w, "GET", "/api/query?with=Score,Tracked", b"").expect("query");
+        let result = parse_json_body(query.body.as_slice());
+        let row = result.get("entities").and_then(|v| v.at(0)).expect("query row");
+        assert_eq!(row.get("components").and_then(|v| v.get("Score")).and_then(|v| v.as_u64()), Some(17));
+        assert_eq!(row.get("tags").and_then(|v| v.at(0)).and_then(|v| v.as_str()), Some("Tracked"));
+        assert_eq!(row.get("relations").and_then(|v| v.at(0)).and_then(|v| v.get("target_slot"))
+            .and_then(|v| v.as_u64()), Some(u64::from(next.slot())));
+        query.free();
+        let stale = format_in!(a, "/api/entity/{}:{}/parent/{}:{}",
+            child.slot(), child.generation(), next.slot(), next.generation().wrapping_add(1));
+        let rejected = handle_request(&mut w, "POST", stale.as_str(), b"").expect("stale parent");
+        assert_eq!(rejected.status, 404);
+        rejected.free();
+        assert_eq!(w.parent_component_of(child).expect("unchanged"), Some(parent));
+        let path = format_in!(a, "/api/entity/{}:{}/parent/{}:{}",
+            child.slot(), child.generation(), next.slot(), next.generation());
+        let response = handle_request(&mut w, "POST", path.as_str(), b"").expect("reparent");
+        assert_eq!(response.status, 200);
+        response.free();
+        assert_eq!(w.parent_component_of(child).expect("parent"), Some(next));
+        assert!(!w.has_pair(child, w.child_of(), next).expect("pair"));
+        let path = format_in!(a, "/api/entity/{}/parent", child.slot());
+        let response = handle_request(&mut w, "DELETE", path.as_str(), b"").expect("detach");
+        assert_eq!(response.status, 200);
+        response.free();
+        assert_eq!(w.parent_of(child).expect("parent"), None);
+        w.free();
+    }
+}
+
+#[test]
+fn explorer_rejects_ambiguous_component_writes_and_escapes_schema_types() {
+    let a = alloc();
+    with alloc = a {
+        let mut w = World::new().expect("world");
+        let first = w.register_reflected_named::<Score>("Score").expect("register");
+        let second = w.register_reflected_named::<u32>("Score").expect("alias");
+        assert_eq!(w.component_ids_by_name("Score"), &[first, second]);
+        let e = w.spawn().expect("entity");
+        w.set_reflected(e, Score(9)).expect("score");
+        w.set_reflected(e, 11u32).expect("other score");
+        let row = w.entity_to_value(e).expect("inspect");
+        let scores = row.get("components").and_then(|v| v.get("Score"))
+            .and_then(|v| v.as_list()).expect("both registrations");
+        assert_eq!(scores.len(), 2);
+        assert_eq!(scores[0].get("value").and_then(|v| v.as_u64()), Some(9));
+        assert_eq!(scores[1].get("value").and_then(|v| v.as_u64()), Some(11));
+        let path = format_in!(a, "/api/entity/{}/component/Score", e.slot());
+        let response = super::handle_request(&mut w, "PATCH", path.as_str(), b"12").expect("patch");
+        assert_eq!(response.status, 400);
+        response.free();
+        assert_eq!(w.get::<Score>(e).expect("score"), Some(&Score(9)));
+        w.free();
+
+        let mut app = super::ui::ExplorerApp::new().expect("app");
+        assert!(app.load_world_json(br#"{"entities":[{"slot":9,"gen":1,"components":{"Flag":true,"Score":1}}],
+            "components":[{"name":"Score","schema":{"type":"a\" b=\"c"}}]}"#));
+        let html = app.render_main();
+        assert!(html.contains(r#"title="a&quot; b=&quot;c""#));
+        assert!(html.contains(r#"data-type="a&quot; b=&quot;c""#));
+        assert!(!html.contains(r#"a" b="c"#));
+        assert!(html.contains(r#"data-direct="1" data-type="bool" checked"#));
+        app.free();
+    }
+}
+
+#[test]
 fn ui_relational_ecs_app_renders_compact_icons_and_packs_webgpu_buffers() {
     use super::explorer::{handle_request, handle_request_with_wasm};
     use super::ui::ExplorerApp;

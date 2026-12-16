@@ -129,6 +129,7 @@ pub use uv_project::{
     ProjectUvError, ProjectUvOpts, TangentOpts, UvAxis, UvGrainAxis, UvMode, attach_tangents, attach_tangents_planted,
     project_uvs, project_uvs_planted,
 };
+pub use vecs::Spots;
 pub use weld::{Soup, Twins, WeldError, WeldOpts, Welded, weld};
 
 macro_rules! from_alloc_failure {

@@ -23,7 +23,8 @@ use blaze_pbr::{
     TextureView, apply_smart_material, apply_tonemap, decode_tangent_normal, denoise_atrous, dominant_light, eval_direct_brdf,
     eval_ibl_with_irradiance, fbm3, fresnel_schlick_roughness, hash2, perturb_normal, post_process_hdr, rnm_blend,
     sample_bilinear, sample_environment, sample_ggx_vndf, sample_hex_tile, sample_triplanar,
-    srgb_to_linear as pbr_srgb_to_linear,
+    sample_bilinear_normal, sample_bilinear_srgb, sample_hex_tile_normal, sample_hex_tile_srgb, sample_triplanar_normal,
+    sample_triplanar_srgb,
 };
 
 use crate::shade::{
@@ -217,6 +218,18 @@ impl MaterialMaps<'_> {
         normal: None,
         normal_scale: 1.0,
     };
+
+    fn validate_all(maps: &[MaterialMaps<'_>]) -> Result<(), PictureError> {
+        for map in maps {
+            if map.normal.is_some() && (!map.normal_scale.is_finite() || map.normal_scale < 0.0) {
+                return Err(PictureError::Unbounded);
+            }
+            for tex in [map.base_colour, map.metallic_roughness, map.normal].into_iter().flatten() {
+                crate::frame_pixels(tex.width, tex.height, (tex.rgba.len() / 4) as u64)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Default for MaterialMaps<'_> {
@@ -364,6 +377,7 @@ impl<'m> PbrRenderParams<'m> {
     }
 
     /// Extract the read-only, thread-safe PBR parameters from a [`MeshPictureOpts`].
+    /// Baked maps are bound by [`PreparedMeshScene::render_pbr_rows`] on the scene itself.
     #[must_use]
     pub const fn from_mesh_opts(o: &MeshPictureOpts<'_, '_, 'm>) -> PbrRenderParams<'m> {
         PbrRenderParams {
@@ -377,6 +391,29 @@ impl<'m> PbrRenderParams<'m> {
     }
 }
 
+// Byte ranges keep the prepared scene movable and the borrowed view allocator-free.
+struct StoredTexture {
+    width: u32,
+    height: u32,
+    bytes: core::ops::Range<usize>,
+}
+
+struct StoredMaps {
+    textures: [Option<StoredTexture>; 3],
+    normal_scale: f64,
+}
+
+impl StoredMaps {
+    fn view<'a>(&self, pixels: &'a [u8]) -> MaterialMaps<'a> {
+        let texture = |index: usize| self.textures[index].as_ref().map(|tex| TextureMap {
+            width: tex.width, height: tex.height, rgba: &pixels[tex.bytes.clone()],
+        });
+        MaterialMaps {
+            base_colour: texture(0), metallic_roughness: texture(1), normal: texture(2), normal_scale: self.normal_scale,
+        }
+    }
+}
+
 /// Prebuilt immutable BVH + emissive light scene for multi-view or multi-threaded tile rendering.
 ///
 /// Built once via [`PreparedMeshScene::new`], then borrowed as a `Copy + Send + Sync`
@@ -385,6 +422,8 @@ impl<'m> PbrRenderParams<'m> {
 /// while keeping `blaze-cad-picture` 100% `#![no_std]` sans-IO.
 pub struct PreparedMeshScene<'s> {
     bvh: MeshBvh<'s>,
+    maps: Vec<StoredMaps, Alloc<'s>>,
+    pixels: Vec<u8, Alloc<'s>>,
 }
 
 /// Read-only, `Copy + Send + Sync` view of a [`PreparedMeshScene`] for parallel band rendering.
@@ -402,13 +441,36 @@ impl<'s> PreparedMeshScene<'s> {
         scratch: Alloc<'s>,
     ) -> Result<PreparedMeshScene<'s>, PictureError> {
         let bvh = build_bvh(parts, materials, fallback_colour, scratch, NoPlant)?;
-        Ok(PreparedMeshScene { bvh })
+        Ok(PreparedMeshScene { bvh, maps: Vec::new_in(scratch), pixels: Vec::new_in(scratch) })
+    }
+
+    /// Copy default role maps into the scene's allocator. Explicit render-time
+    /// entries override the corresponding roles, including [`MaterialMaps::NONE`].
+    pub fn with_baked_maps(mut self, maps: &[MaterialMaps<'_>]) -> Result<Self, PictureError> {
+        MaterialMaps::validate_all(maps)?;
+        self.maps.clear();
+        self.pixels.clear();
+        for map in maps {
+            let mut textures = [None, None, None];
+            for (slot, source) in textures.iter_mut().zip([map.base_colour, map.metallic_roughness, map.normal]) {
+                if let Some(tex) = source {
+                    let start = self.pixels.len();
+                    let len = tex.width as usize * tex.height as usize * 4;
+                    self.pixels.try_extend_from_slice(&tex.rgba[..len])?;
+                    *slot = Some(StoredTexture { width: tex.width, height: tex.height, bytes: start..self.pixels.len() });
+                }
+            }
+            push(&mut self.maps, StoredMaps { textures, normal_scale: map.normal_scale })?;
+        }
+        Ok(self)
     }
 
     /// Borrow a `Copy + Send + Sync` view of the built BVH for multi-threaded band rendering.
     #[must_use]
     pub fn as_ref(&self) -> PreparedMeshSceneRef<'_> {
-        PreparedMeshSceneRef { bvh: self.bvh.as_ref() }
+        PreparedMeshSceneRef { bvh: MeshBvhRef {
+            maps: &self.maps, pixels: &self.pixels, ..self.bvh.as_ref(&[])
+        } }
     }
 
     /// Render rows `[y_start, y_end)` of a full linear HDR + G-buffer PBR frame (`Shading::Pbr`).
@@ -424,7 +486,9 @@ impl<'s> PreparedMeshScene<'s> {
         out_depth: &mut [f64],
     ) -> Result<PictureStats, PictureError> {
         let params = PbrRenderParams::from_mesh_opts(o);
-        self.as_ref().render_pbr_rows(view, &params, pbr, y_start, y_end, out_hdr, out_gbuf, out_depth)
+        let mut scene = self.as_ref();
+        scene.bvh.material_maps = o.material_maps;
+        scene.render_pbr_rows(view, &params, pbr, y_start, y_end, out_hdr, out_gbuf, out_depth)
     }
 }
 
@@ -445,6 +509,21 @@ impl PreparedMeshSceneRef<'_> {
         out_gbuf: &mut [GBufferPixel],
         out_depth: &mut [f64],
     ) -> Result<PictureStats, PictureError> {
+        self.render_rows(view, params, pbr, y_start, y_end, out_hdr, out_gbuf, out_depth, None)
+    }
+
+    fn render_rows(
+        self,
+        view: View,
+        params: &PbrRenderParams<'_>,
+        pbr: &PbrOpts,
+        y_start: u32,
+        y_end: u32,
+        out_hdr: &mut [[f64; 3]],
+        out_gbuf: &mut [GBufferPixel],
+        out_depth: &mut [f64],
+        mut alpha: Option<&mut [u8]>,
+    ) -> Result<PictureStats, PictureError> {
         if !(1..=4).contains(&params.supersample) {
             return Err(PictureError::BadSupersample { supersample: params.supersample });
         }
@@ -457,6 +536,7 @@ impl PreparedMeshSceneRef<'_> {
             return Err(PictureError::TooManyPixels { pixels, most });
         }
         params.validate(pbr, self.bvh.scene_bounds)?;
+        MaterialMaps::validate_all(self.bvh.material_maps)?;
 
         let ctx = ShadeContext::from_colors(&cam, self.bvh.scene_bounds, params.fallback_colour, params.background, true);
         let mut stats = PictureStats::default();
@@ -479,7 +559,7 @@ impl PreparedMeshSceneRef<'_> {
         let mut out_idx = 0usize;
         for y in y0..y1 {
             for x in 0..view.width {
-                let mut sum = [0.0f64; 3];
+                let mut sum = [0.0f64; 4];
                 let mut g_alb = [0.0f64; 3];
                 let mut g_nrm = [0.0f64; 3];
                 let mut g_pres = 0.0f64;
@@ -541,9 +621,8 @@ impl PreparedMeshSceneRef<'_> {
                         (bg, t, gp, t.is_finite())
                     };
                     best_t = best_t.min(t);
-                    for c in 0..3 {
-                        sum[c] += col[c];
-                    }
+                    let a = if has_surface || pbr.env_background || alpha.is_none() { 1.0 } else { ctx.bg_linear[3] };
+                    crate::shade::accumulate(&mut sum, [col[0], col[1], col[2], a]);
                     if has_surface {
                         for c in 0..3 {
                             g_alb[c] += f64::from(gp.albedo[c]);
@@ -560,7 +639,11 @@ impl PreparedMeshSceneRef<'_> {
                 {
                     return Err(PictureError::Unbounded);
                 }
-                out_hdr[out_idx] = [sum[0] * inv_spp, sum[1] * inv_spp, sum[2] * inv_spp];
+                if let Some(bytes) = alpha.as_deref_mut() {
+                    bytes[out_idx] = crate::shade::quantize(sum[3] * inv_spp);
+                }
+                let inv = if sum[3] > 0.0 { 1.0 / sum[3] } else { 0.0 };
+                out_hdr[out_idx] = [sum[0] * inv, sum[1] * inv, sum[2] * inv];
                 out_depth[out_idx] = best_t;
                 out_gbuf[out_idx] = if hit_g_count > 0 {
                     let inv_g = 1.0 / (hit_g_count as f64);
@@ -655,23 +738,47 @@ pub fn render_mesh_scene_planted<'a>(
     let n_usize = crate::frame_pixels(view.width, view.height, o.most_pixels)?;
 
     let bvh = build_bvh(parts, materials, o.fallback_colour, o.scratch, plant)?;
+    let active_maps: &[MaterialMaps<'_>] = if plant.has(MeshPicturePlant::IgnoreTextures) { &[] } else { o.material_maps };
 
-    // Dedicated full-HDR PBR path: routes through `PreparedMeshScene::render_pbr_rows` +
-    // `finish_pbr_frame` (G-buffer À-Trous denoising + dual-radius HDR bloom + AgX/ACES)!
+    // Use the same HDR row renderer as prepared scenes.
     if let (true, Shading::Pbr(pbr)) = (is_pbr_fast, o.shading) {
-        let scene = PreparedMeshScene { bvh };
+        let scene = PreparedMeshSceneRef { bvh: bvh.as_ref(active_maps) };
+        // RGB postprocessing has no alpha channel. Carry coverage separately
+        // only when a translucent backdrop can actually be seen.
+        let mut alpha = if !pbr.env_background && o.background[3] < 255 {
+            Some(Vec::try_with_capacity_in(n_usize, o.scratch)?)
+        } else {
+            None
+        };
         let mut hdr_buf: Vec<[f64; 3], Alloc<'_>> = Vec::try_with_capacity_in(n_usize, o.scratch)?;
         let mut gbuf: Vec<GBufferPixel, Alloc<'_>> = Vec::try_with_capacity_in(n_usize, o.scratch)?;
         let mut depth: Vec<f64, Alloc<'a>> = Vec::try_with_capacity_in(n_usize, o.alloc)?;
         for _ in 0..n_usize {
+            if let Some(bytes) = &mut alpha {
+                push(bytes, 0u8)?;
+            }
             push(&mut hdr_buf, [0.0; 3])?;
             push(&mut gbuf, GBufferPixel::SKY)?;
             push(&mut depth, f64::INFINITY)?;
         }
-        let stats = scene.render_pbr_rows(view, &o, &pbr, 0, view.height, &mut hdr_buf, &mut gbuf, &mut depth)?;
-        return finish_pbr_frame(&mut hdr_buf, &gbuf, depth, view.width, view.height, &pbr, stats, o.alloc, o.scratch);
+        let params = PbrRenderParams::from_mesh_opts(&o);
+        let stats = scene.render_rows(
+            view, &params, &pbr, 0, view.height, &mut hdr_buf, &mut gbuf, &mut depth, alpha.as_deref_mut(),
+        )?;
+        let mut picture = finish_pbr_frame(&mut hdr_buf, &gbuf, depth, view.width, view.height, &pbr, stats, o.alloc, o.scratch)?;
+        if let Some(bytes) = alpha {
+            for (i, pixel) in picture.pixels.chunks_exact_mut(4).enumerate() {
+                if picture.depth[i].is_finite() {
+                    pixel[3] = bytes[i];
+                } else {
+                    pixel.copy_from_slice(&o.background);
+                }
+            }
+        }
+        return Ok(picture);
     }
 
+    MaterialMaps::validate_all(active_maps)?;
     let mut pixels: Vec<u8, Alloc<'a>> = Vec::try_with_capacity_in(n_usize * 4, o.alloc)?;
     let mut depth: Vec<f64, Alloc<'a>> = Vec::try_with_capacity_in(n_usize, o.alloc)?;
 
@@ -693,7 +800,6 @@ pub fn render_mesh_scene_planted<'a>(
         MeshNormalSource::Geometric => MeshNormalSource::Geometric,
     };
     let active_highlights: &[MeshHighlight] = if plant.has(MeshPicturePlant::IgnoreHighlights) { &[] } else { o.highlights };
-    let active_maps: &[MaterialMaps<'_>] = if plant.has(MeshPicturePlant::IgnoreTextures) { &[] } else { o.material_maps };
 
     let offsets: &[(f64, f64)] = if o.supersample == 1 { &[(0.5, 0.5)] } else { &RGSS_2X2 };
     let miss_pbr = if let (RenderMode::Shaded, Shading::Pbr(pbr)) = (o.mode, o.shading) {
@@ -720,7 +826,7 @@ pub fn render_mesh_scene_planted<'a>(
                 } else if let Some(pbr) = miss_pbr {
                     let seed = (y.wrapping_mul(1973) ^ x.wrapping_mul(9277) ^ ((si as u32).wrapping_mul(26699))) as i64;
                     let params = PbrRenderParams::from_mesh_opts(&o);
-                    let (bg, miss_t) = shade_pbr_miss(bvh.as_ref(), &ctx, &params, &pbr, origin, dir, seed, &mut stats);
+                    let (bg, miss_t) = shade_pbr_miss(bvh.as_ref(active_maps), &ctx, &params, &pbr, origin, dir, seed, &mut stats);
                     // Supersampled depth tracks mesh hits only, even over the ground plane.
                     if o.supersample == 1 {
                         best_t = miss_t;
@@ -729,14 +835,12 @@ pub fn render_mesh_scene_planted<'a>(
                 } else {
                     ctx.miss_sample()
                 };
-                for c in 0..4 {
-                    sum[c] += sample[c];
-                }
+                crate::shade::accumulate(&mut sum, sample);
             }
             if !sum.iter().all(|v| v.is_finite()) {
                 return Err(PictureError::Unbounded);
             }
-            let rgba = if any_hit || miss_pbr.is_some() {
+            let rgba = if sum[3] > 0.0 && (any_hit || miss_pbr.is_some()) {
                 resolve_samples(sum, if o.supersample == 1 { 1.0 } else { 0.25 }, ctx.linear_blend)
             } else {
                 o.background
@@ -875,6 +979,9 @@ struct MeshBvh<'s> {
 /// Borrowed, `Copy + Send + Sync` read-only view of [`MeshBvh`].
 #[derive(Clone, Copy)]
 struct MeshBvhRef<'a> {
+    material_maps: &'a [MaterialMaps<'a>],
+    maps: &'a [StoredMaps],
+    pixels: &'a [u8],
     nodes: &'a [BvhNode],
     tris: &'a [WorldTri],
     scene_bounds: Aabb3,
@@ -884,8 +991,11 @@ struct MeshBvhRef<'a> {
 
 impl MeshBvh<'_> {
     #[inline]
-    fn as_ref(&self) -> MeshBvhRef<'_> {
+    fn as_ref<'a>(&'a self, material_maps: &'a [MaterialMaps<'a>]) -> MeshBvhRef<'a> {
         MeshBvhRef {
+            material_maps,
+            maps: &[],
+            pixels: &[],
             nodes: &self.nodes,
             tris: &self.tris,
             scene_bounds: self.scene_bounds,
@@ -1333,12 +1443,12 @@ fn range_bounds(tris: &[WorldTri]) -> Aabb3 {
 impl MeshBvh<'_> {
     #[inline]
     fn trace(&self, origin: Vec3, dir: Vec3, best_t: f64, stats: &mut PictureStats) -> Option<MeshHit> {
-        self.as_ref().trace(origin, dir, best_t, stats)
+        self.as_ref(&[]).trace(origin, dir, best_t, stats)
     }
 
     #[inline]
     fn occluded(&self, origin: Vec3, dir: Vec3, max_t: f64, stats: &mut PictureStats) -> bool {
-        self.as_ref().occluded(origin, dir, max_t, stats)
+        self.as_ref(&[]).occluded(origin, dir, max_t, stats)
     }
 }
 
@@ -1432,7 +1542,9 @@ impl MeshBvhRef<'_> {
 fn intersect_tri(origin: Vec3, dir: Vec3, tri: &WorldTri, max_t: f64) -> Option<(f64, f64, f64)> {
     let pvec = dir.cross(tri.e2);
     let det = tri.e1.dot(pvec);
-    if !det.is_finite() || det.abs() < 1e-15 {
+    // det scales with the triangle's area in square metres. Test the angle
+    // against the unit normal so scaling a mesh cannot hide its faces.
+    if !det.is_finite() || det == 0.0 || tri.ng.dot(dir).abs() < 1e-15 {
         return None;
     }
     let inv_det = 1.0 / det;
@@ -1503,10 +1615,48 @@ fn mesh_ao(
 
 #[derive(Clone, Copy)]
 struct SampledSurface {
+    uv: [f64; 2],
+    tangent_normal: Option<[f64; 3]>,
     albedo_linear: [f64; 3],
     albedo_srgb: [f64; 3],
     metallic: f64,
     roughness: f64,
+}
+
+/// Sample exported glTF maps once, before any optional CC0 or smart-material layers.
+fn sample_baked(frame: HitFrame<'_>, maps: Option<MaterialMaps<'_>>) -> SampledSurface {
+    let HitFrame { tri, w, u, v, .. } = frame;
+    let uv = [
+        f64::from(tri.uv[0][0]) * w + f64::from(tri.uv[1][0]) * u + f64::from(tri.uv[2][0]) * v,
+        f64::from(tri.uv[0][1]) * w + f64::from(tri.uv[1][1]) * u + f64::from(tri.uv[2][1]) * v,
+    ];
+    let mut surface = SampledSurface {
+        uv,
+        tangent_normal: None,
+        albedo_linear: tri.albedo_linear,
+        albedo_srgb: tri.albedo_srgb,
+        metallic: tri.metallic,
+        roughness: tri.roughness,
+    };
+    if let (true, Some(maps)) = (tri.has_uv, maps) {
+        let [uv_u, uv_v] = uv;
+        if let (false, Some(tex)) = (tri.has_tint_override, maps.base_colour) {
+            let s_lin = tex.sample_srgb_linear_bilinear(uv_u, uv_v);
+            for c in 0..3 {
+                surface.albedo_linear[c] = (surface.albedo_linear[c] * s_lin[c]).clamp(0.0, 1.0);
+                surface.albedo_srgb[c] = linear_to_srgb(surface.albedo_linear[c]);
+            }
+        }
+        if let Some(tex) = maps.metallic_roughness {
+            let mr = tex.sample_bilinear(uv_u, uv_v);
+            surface.roughness = (surface.roughness * mr[1]).clamp(0.04, 1.0);
+            surface.metallic = (surface.metallic * mr[2]).clamp(0.0, 1.0);
+        }
+        if let (true, Some(tex)) = (tri.has_tan, maps.normal) {
+            surface.tangent_normal = Some(decode_tangent_normal(tex.sample_bilinear(uv_u, uv_v), maps.normal_scale));
+        }
+    }
+    surface
 }
 
 fn shade_mesh_hit(
@@ -1524,41 +1674,14 @@ fn shade_mesh_hit(
 ) -> [f64; 4] {
     let HitFrame { tri, p, dir, mut n, ng: ng_face, w, u, v } = frame;
 
-    let mut surface = SampledSurface {
-        albedo_linear: tri.albedo_linear,
-        albedo_srgb: tri.albedo_srgb,
-        metallic: tri.metallic,
-        roughness: tri.roughness,
-    };
-    if let (true, Some(maps)) = (tri.has_uv, material_maps.get(tri.role_idx as usize)) {
-        let uv_u = f64::from(tri.uv[0][0]) * w + f64::from(tri.uv[1][0]) * u + f64::from(tri.uv[2][0]) * v;
-        let uv_v = f64::from(tri.uv[0][1]) * w + f64::from(tri.uv[1][1]) * u + f64::from(tri.uv[2][1]) * v;
-        if let (false, Some(tex)) = (tri.has_tint_override, maps.base_colour) {
-            let s_lin = tex.sample_srgb_linear_bilinear(uv_u, uv_v);
-            let s_raw = tex.sample_bilinear(uv_u, uv_v);
-            for c in 0..3 {
-                surface.albedo_linear[c] = (surface.albedo_linear[c] * s_lin[c]).clamp(0.0, 1.0);
-                surface.albedo_srgb[c] = (surface.albedo_srgb[c] * s_raw[c]).clamp(0.0, 1.0);
-            }
-        }
-        if let Some(tex) = maps.metallic_roughness {
-            let mr = tex.sample_bilinear(uv_u, uv_v);
-            surface.roughness = (surface.roughness * mr[1]).clamp(0.04, 1.0);
-            surface.metallic = (surface.metallic * mr[2]).clamp(0.0, 1.0);
-        }
-        if let (true, Some(tex)) = (tri.has_tan, maps.normal) {
-            let t_raw = tri.tan[0] * w + tri.tan[1] * u + tri.tan[2] * v;
-            if let Some(t_dir) = (t_raw - n * t_raw.dot(n)).normalized() {
-                let b_dir = n.cross(t_dir) * tri.tan_w;
-                let nm = tex.sample_bilinear(uv_u, uv_v);
-                let scale = if maps.normal_scale.is_finite() { maps.normal_scale } else { 1.0 };
-                let nx = (nm[0] * 2.0 - 1.0) * scale;
-                let ny = (nm[1] * 2.0 - 1.0) * scale;
-                let nz = nm[2] * 2.0 - 1.0;
-                if let Some(perturbed) = (t_dir * nx + b_dir * ny + n * nz).normalized() {
-                    n = perturbed;
-                }
-            }
+    // PBR shades its own hits, including secondary bounces, with these same maps.
+    let pbr_hit = matches!((o.mode, o.shading), (RenderMode::Shaded, Shading::Pbr(_)))
+        && !matches!(o.wireframe, Wireframe::Only { .. });
+    let surface = sample_baked(frame, if pbr_hit { None } else { material_maps.get(tri.role_idx as usize).copied() });
+    if let Some(tn) = surface.tangent_normal {
+        let t_raw = tri.tan[0] * w + tri.tan[1] * u + tri.tan[2] * v;
+        if let Some(t) = (t_raw - n * t_raw.dot(n)).normalized() {
+            n = perturb_normal(n, t, n.cross(t) * tri.tan_w, tn);
         }
     }
 
@@ -1591,7 +1714,7 @@ fn shade_mesh_hit(
                     let seed = (sy as i64).wrapping_mul(1973) ^ (sx as i64).wrapping_mul(9277);
                     let params = PbrRenderParams::from_mesh_opts(o);
                     let (hdr, _) = shade_mesh_pbr_hdr(
-                        bvh.as_ref(), ctx, &params, &pbr, HitFrame { n, ..frame }, pbr.reflection_bounces, seed, stats,
+                        bvh.as_ref(material_maps), ctx, &params, &pbr, frame, pbr.reflection_bounces, seed, stats,
                     );
                     let mapped = apply_tonemap(hdr, pbr.exposure, pbr.tonemap);
                     [mapped[0], mapped[1], mapped[2], 1.0]
@@ -2222,11 +2345,13 @@ fn shade_mesh_pbr_hdr(
         (t_orth, n_base.cross(t_orth))
     };
 
-    // Start from the material's scalar PBR factors.
+    let role = tri.role_idx as usize;
+    let maps = bvh.material_maps.get(role).copied().or_else(|| bvh.maps.get(role).map(|m| m.view(bvh.pixels)));
+    let baked = sample_baked(frame, maps);
     let mut surf = SurfacePbr {
-        base_colour: tri.albedo_linear,
-        metallic: tri.metallic,
-        roughness: tri.roughness,
+        base_colour: baked.albedo_linear,
+        metallic: baked.metallic,
+        roughness: baked.roughness,
         ao: 1.0,
         emissive: tri.emissive,
         clearcoat: tri.clearcoat,
@@ -2239,16 +2364,14 @@ fn shade_mesh_pbr_hdr(
     };
 
     let mut n = n_base;
-    let uv = [
-        f64::from(tri.uv[0][0]) * w + f64::from(tri.uv[1][0]) * u + f64::from(tri.uv[2][0]) * v_bary,
-        f64::from(tri.uv[0][1]) * w + f64::from(tri.uv[1][1]) * u + f64::from(tri.uv[2][1]) * v_bary,
-    ];
-
-    // 1. Sample optional CC0 PBR texture pack + optional per-part baked SDF detail normal map.
-    let mut combined_tn: Option<[f64; 3]> = None;
+    let uv = baked.uv;
+    let mut combined_tn = baked.tangent_normal;
     if let (true, Some(Some(part_nmap))) = (tri.has_uv, o.part_normal_maps.get(tri.part_idx as usize)) {
-        let s = sample_bilinear(part_nmap, uv);
-        combined_tn = Some(decode_tangent_normal(s, 1.0));
+        let detail = sample_bilinear_normal(part_nmap, uv, 1.0);
+        combined_tn = Some(match combined_tn {
+            Some(base) => rnm_blend(base, detail),
+            None => detail,
+        });
     }
 
     if let Some(look) = o.material_looks.get(tri.role_idx as usize) {
@@ -2261,37 +2384,47 @@ fn shade_mesh_pbr_hdr(
                 sample_triplanar(tex, p, n_base, 1.0 / pack.uv_scale[0].max(1e-3), pack.hex_tile)
             }
         };
-        if let Some(albedo_tex) = &pack.albedo {
-            let s = sample_map(albedo_tex);
-            // glTF 2.0: linear baseColorFactor * sRGB-decoded baseColorTexture.
-            surf.base_colour = [
-                pbr_srgb_to_linear(s[0]) * tri.albedo_linear[0],
-                pbr_srgb_to_linear(s[1]) * tri.albedo_linear[1],
-                pbr_srgb_to_linear(s[2]) * tri.albedo_linear[2],
-            ];
+        if let (false, Some(tex)) = (tri.has_tint_override, &pack.albedo) {
+            let s = if tri.has_uv {
+                if pack.hex_tile { sample_hex_tile_srgb(tex, scaled_uv, 0.45) } else { sample_bilinear_srgb(tex, scaled_uv) }
+            } else {
+                sample_triplanar_srgb(tex, p, n_base, 1.0 / pack.uv_scale[0].max(1e-3), pack.hex_tile)
+            };
+            for c in 0..3 {
+                surf.base_colour[c] *= s[c];
+            }
         }
         if let Some(orm_tex) = &pack.orm {
             let s = sample_map(orm_tex);
             surf.ao *= s[0].clamp(0.0, 1.0);
-            surf.roughness = (s[1] * tri.roughness).clamp(0.04, 1.0);
-            surf.metallic = (s[2] * tri.metallic).clamp(0.0, 1.0);
+            surf.roughness = (s[1] * surf.roughness).clamp(0.04, 1.0);
+            surf.metallic = (s[2] * surf.metallic).clamp(0.0, 1.0);
         }
-        if let Some(norm_tex) = &pack.normal {
-            let s = sample_map(norm_tex);
-            let detail_tn = decode_tangent_normal(s, pack.normal_scale);
-            combined_tn = Some(match combined_tn {
-                Some(base_tn) => rnm_blend(base_tn, detail_tn),
-                None => detail_tn,
-            });
-        }
-        if let Some(tn) = combined_tn {
-            n = perturb_normal(n_base, t_vec, b_vec, tn);
-            // Keep perturbed normal in the front-facing hemisphere so grazing pixels never black out.
-            if n.dot(view_v) < 0.02 {
-                n = (n + view_v * (0.04 - n.dot(view_v))).normalized().unwrap_or(n_base);
+        if let Some(tex) = &pack.normal {
+            if tri.has_uv {
+                let detail = if pack.hex_tile {
+                    sample_hex_tile_normal(tex, scaled_uv, 0.45, pack.normal_scale)
+                } else {
+                    sample_bilinear_normal(tex, scaled_uv, pack.normal_scale)
+                };
+                combined_tn = Some(match combined_tn {
+                    Some(base) => rnm_blend(base, detail),
+                    None => detail,
+                });
+            } else {
+                n = sample_triplanar_normal(tex, p, n_base, 1.0 / pack.uv_scale[0].max(1e-3), pack.hex_tile, pack.normal_scale);
             }
         }
+    }
+    if let Some(tn) = combined_tn {
+        n = perturb_normal(n_base, t_vec, b_vec, tn);
+    }
+    // Keep the perturbed normal in the front-facing hemisphere.
+    if n != n_base && n.dot(view_v) < 0.02 {
+        n = (n + view_v * (0.04 - n.dot(view_v))).normalized().unwrap_or(n_base);
+    }
 
+    if let Some(look) = o.material_looks.get(tri.role_idx as usize) {
         // 2. Apply SDF-mask smart-material layering (edge wear, crevice grime, upward dust, macro breakup).
         let masks = if tri.has_col {
             let c0 = tri.col[0];
@@ -2310,8 +2443,6 @@ fn shade_mesh_pbr_hdr(
         // even when a distant ray loses precision in origin + dir * t.
         let surface_p = tri.a + tri.e1 * u + tri.e2 * v_bary;
         surf = apply_smart_material(surf, masks, surface_p, n, world_up, &look.smart, pbr.instance_wear);
-    } else if let Some(tn) = combined_tn {
-        n = perturb_normal(n_base, t_vec, b_vec, tn);
     } else if tri.has_col {
         // Even without an explicit SmartMaterial, honor baked SDF AO in `COLOR_0.r`.
         let baked_ao = tri.col[0][0] * w + tri.col[1][0] * u + tri.col[2][0] * v_bary;

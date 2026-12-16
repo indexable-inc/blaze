@@ -891,6 +891,15 @@ pub trait AnySparseColumn {
     /// Whether `entity` has a value stored here.
     fn contains(&self, entity: Entity) -> bool;
 
+    /// Reflect a stored value. Columns without reflection hooks are opaque.
+    fn entity_to_value<'b>(
+        &self,
+        _entity: Entity,
+        _alloc: Alloc<'b>,
+    ) -> Result<Option<Value<Alloc<'b>>>, ReflectError> {
+        Ok(None)
+    }
+
     /// Remove `entity`'s value if present, returning `true` if removed.
     fn remove_entity(&mut self, entity: Entity) -> bool;
 
@@ -1115,6 +1124,16 @@ impl<'a, T: 'static> AnySparseColumn for GuardedSparseColumn<'a, T> {
     #[inline]
     fn contains(&self, entity: Entity) -> bool {
         self.inner.0.index.contains_key(&entity)
+    }
+
+    fn entity_to_value<'b>(
+        &self,
+        entity: Entity,
+        alloc: Alloc<'b>,
+    ) -> Result<Option<Value<Alloc<'b>>>, ReflectError> {
+        let Some(vtable) = self.inner.0.reflect else { return Ok(None) };
+        let Some(value) = self.inner.0.get(entity) else { return Ok(None) };
+        (vtable.to_value)(value, alloc).map(Some)
     }
 
     #[inline]
@@ -1382,7 +1401,7 @@ impl ComponentMeta {
 
     /// Validate that `val` decodes cleanly as this component before mutating any table.
     #[inline]
-    pub(crate) fn validate_value<'a>(
+    pub fn validate_value<'a>(
         &self,
         val: &Value<Alloc<'a>>,
         alloc: Alloc<'a>,

@@ -154,21 +154,10 @@ pub fn project_uvs_planted<'a>(
         return built(out).map_err(ProjectUvError::Built);
     }
 
-    // Compute mesh AABB for grain-axis selection and BoxAtlas normalization.
-    let mut bmin = [f64::INFINITY; 3];
-    let mut bmax = [f64::NEG_INFINITY; 3];
-    for &p in positions {
-        let pw = wide(p);
-        for a in 0..3 {
-            bmin[a] = bmin[a].min(pw[a]);
-            bmax[a] = bmax[a].max(pw[a]);
-        }
-    }
-    let ext = [
-        (bmax[0] - bmin[0]).max(1e-9),
-        (bmax[1] - bmin[1]).max(1e-9),
-        (bmax[2] - bmin[2]).max(1e-9),
-    ];
+    // Only projected triangles determine the grain axis and cylinder centre.
+    let bounds = crate::measure::surface_bounds(view);
+    let center = bounds.centre();
+    let ext = bounds.extent().map(|d| d.max(1e-9));
     let longest_axis = if ext[0] >= ext[1] && ext[0] >= ext[2] {
         UvAxis::X
     } else if ext[1] >= ext[2] {
@@ -245,11 +234,6 @@ pub fn project_uvs_planted<'a>(
             UvMode::Cylindrical { axis, radius, tile_size } => {
                 let inv_tile = 1.0 / tile_size.as_m();
                 let r_m = radius.as_m();
-                let center = [
-                    0.5 * (bmin[0] + bmax[0]),
-                    0.5 * (bmin[1] + bmax[1]),
-                    0.5 * (bmin[2] + bmax[2]),
-                ];
                 let mut angs = [0.0f64; 3];
                 let mut hs = [0.0f64; 3];
                 for (k, &vi) in tri.iter().enumerate() {

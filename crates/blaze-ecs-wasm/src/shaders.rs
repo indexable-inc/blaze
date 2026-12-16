@@ -296,7 +296,7 @@ pub fn emit_node_wgsl(out: &mut dyn fmt::Write) -> fmt::Result {
     let n_xy = IrExpr::Call("bounded", &[IrExpr::Field(&n_var, "xy"), IrExpr::LitF32(super::MAX_COORD)]);
     let params = IrExpr::Call("bounded", &[
         IrExpr::Construct(IrTy::Vec2, &[IrExpr::Field(&n_var, "radius"), IrExpr::Field(&n_var, "flags")]),
-        IrExpr::LitF32(1.0e6),
+        IrExpr::LitF32(blaze_ecs::ui::graph::MAX_NODE_RADIUS),
     ]);
     let n_r = IrExpr::Field(&params, "x");
     let n_flags = IrExpr::Field(&params, "y");
@@ -321,9 +321,11 @@ pub fn emit_node_wgsl(out: &mut dyn fmt::Write) -> fmt::Result {
     let half_vp = IrExpr::Binary(IrBinOp::Mul, &cam_vp, &half);
     let scale_half_vp = IrExpr::Binary(IrBinOp::Mul, &cam_scale, &half_vp);
     let xy_rel = IrExpr::Binary(IrBinOp::Sub, &n_xy, &cam_center);
-    let center_px = IrExpr::Binary(IrBinOp::Mul, &xy_rel, &scale_half_vp);
+    // The hit tester measures both distance and radius in world units. Apply
+    // the camera to the entire quad so zoom also scales its radius.
     let q_pr = IrExpr::Binary(IrBinOp::Mul, &q_var, &pr_var);
-    let sp_init = IrExpr::Binary(IrBinOp::Add, &center_px, &q_pr);
+    let world_offset = IrExpr::Binary(IrBinOp::Add, &xy_rel, &q_pr);
+    let sp_init = IrExpr::Binary(IrBinOp::Mul, &world_offset, &scale_half_vp);
     let sp_var = IrExpr::Var("sp");
 
     let spx = IrExpr::Field(&sp_var, "x");
@@ -458,10 +460,11 @@ pub fn emit_node_wgsl(out: &mut dyn fmt::Write) -> fmt::Result {
 mod tests {
     use gpu::emit::StackWriter;
 
-    use super::{emit_edge_wgsl, emit_node_wgsl};
+    use super::{Pod32, emit_edge_wgsl, emit_node_wgsl};
 
     #[test]
     fn rust_gpu_shaders_emit_valid_webgpu_wgsl() {
+        assert_eq!(core::mem::size_of::<Pod32>(), 8 * core::mem::size_of::<f32>());
         let mut edge = StackWriter::<8192>::new();
         assert!(emit_edge_wgsl(&mut edge).is_ok());
         let es = edge.as_str();
@@ -469,6 +472,7 @@ mod tests {
         assert!(es.contains("@fragment"));
         assert!(es.contains("@group(0) @binding(0) var<uniform> cam: Cam;"));
         assert!(es.contains("@group(0) @binding(1) var<storage, read> edges: array<EdgeInst>;"));
+        assert!(es.contains("arrayLength(&edges)"));
 
         let mut node = StackWriter::<8192>::new();
         assert!(emit_node_wgsl(&mut node).is_ok());
@@ -477,6 +481,8 @@ mod tests {
         assert!(ns.contains("@fragment"));
         assert!(ns.contains("@group(0) @binding(0) var<uniform> cam: Cam;"));
         assert!(ns.contains("@group(0) @binding(1) var<storage, read> nodes: array<NodeInst>;"));
+        assert!(ns.contains("arrayLength(&nodes)"));
+        assert!(ns.contains(" + (q * pr)) * (bounded(cam.scale,"));
         assert!(ns.contains("discard;"));
     }
 }

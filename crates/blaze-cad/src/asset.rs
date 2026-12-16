@@ -16,7 +16,7 @@ use blaze_cad_mesh::{
 };
 use blaze_cad_out::{
     Collider, Encoding, FlecsOpts, GlbOpts, Limits, MassFacts, Material, MaterialTextures, Socket, TextureImage,
-    TexturePack, Up, flecs_prefab, glb, glb_textured,
+    TexturePack, Up, glb,
 };
 use blaze_cad_picture::{
     HighlightStyle, MaterialLook, MaterialMaps, MeshHighlight, MeshPictureOpts, MeshScenePart, PbrOpts, Picture,
@@ -30,7 +30,7 @@ use blaze_text::{Put, Show, Writes};
 use blaze_units::{Angle, Density, Length};
 
 use crate::check::{put_deg, put_mm};
-use crate::export::{ReadyLod, append_colliders, append_lods, export_views, prepare_gpu_mesh};
+use crate::export::{ReadyLod, append_colliders, append_lods, export_views, node_transform, prepare_gpu_mesh};
 use crate::surface::{
     BakeOpts, BakedMaps, Decal, FinishAssignment, MaterialRegion, assign_material_regions, bake_surface_maps, baked_material,
 };
@@ -204,7 +204,7 @@ pub struct AssetBakeOpts {
     pub gutter_px: u32 = 4,
     /// Bake high-resolution CAD field gradients into the tangent-space normal map.
     pub bake_cad_normals: bool = true,
-    /// Normal map scale written to glTF `normalTexture.scale` and applied in preview renders.
+    /// Tangent-space XY scale baked into the normal map shared by glTF and preview renders.
     pub normal_strength: f64 = 1.0,
 }
 
@@ -950,12 +950,72 @@ impl GameAsset<'_> {
                 .try_push(MeshScenePart {
                     mesh: p.mesh.view(),
                     parent: p.parent.map(|id| id.0),
-                    transform: transform_of(&p.placement),
+                    transform: node_transform(p.placement, p.parent, &self.parts[..i], |part| part.placement)?,
                     tint_override: if colors { Some(PART_PALETTE[i % PART_PALETTE.len()]) } else { None },
                 })
                 .map_err(|_| ModelError::Alloc { what })?;
         }
         Ok(scene_parts)
+    }
+
+    /// Reconstruct the neutral factors appended by the GLB writer at the retained mesh roles.
+    fn baked_palette<'m, 's>(
+        &'m self,
+        materials: &[Material<'m>],
+        scratch: Alloc<'s>,
+    ) -> Result<Option<Vec<Material<'m>, Alloc<'s>>>, ModelError> {
+        if !self.parts.iter().any(|p| p.baked.is_some() || p.baked_role.is_some()) {
+            return Ok(None);
+        }
+        let mut palette = Vec::new_in(scratch);
+        palette.try_extend_from_slice(materials).map_err(|_| ModelError::Alloc { what: "asset materials" })?;
+        let mut next = None;
+        for p in self.parts.iter() {
+            if p.baked.is_some() != p.baked_role.is_some() {
+                return Err(ModelError::Argument {
+                    function: "baked_palette", arg: "baked_role", accepted: "one role per baked atlas",
+                });
+            }
+            if let (Some(_), Some(role)) = (&p.baked, p.baked_role) {
+                let idx = role.0 as usize;
+                // Each indexed material occupies at least one byte of the GLB JSON.
+                if idx >= self.glb.len() || next.is_some_and(|expected| idx != expected) {
+                    return Err(ModelError::Argument {
+                        function: "baked_palette", arg: "baked_role", accepted: "consecutive atlas roles in GLB order",
+                    });
+                }
+                next = Some(idx + 1);
+                while palette.len() <= idx {
+                    palette.try_push(baked_material(p.name.as_str()))
+                        .map_err(|_| ModelError::Alloc { what: "asset baked materials" })?;
+                }
+                palette[idx] = baked_material(p.name.as_str());
+            }
+        }
+        Ok(Some(palette))
+    }
+
+    fn preview_maps<'m, 's>(
+        &'m self,
+        palette_len: Option<usize>,
+        overrides: &[MaterialMaps<'m>],
+        scratch: Alloc<'s>,
+    ) -> Result<Vec<MaterialMaps<'m>, Alloc<'s>>, ModelError> {
+        let mut maps = Vec::new_in(scratch);
+        if let Some(len) = palette_len {
+            maps.try_extend_from_slice(overrides).map_err(|_| ModelError::Alloc { what: "preview maps" })?;
+            while maps.len() < len {
+                maps.try_push(MaterialMaps::NONE).map_err(|_| ModelError::Alloc { what: "preview maps" })?;
+            }
+            for p in self.parts.iter() {
+                if let (Some(baked), Some(role)) = (&p.baked, p.baked_role) {
+                    if role.0 as usize >= overrides.len() {
+                        maps[role.0 as usize] = baked.as_material_maps(1.0);
+                    }
+                }
+            }
+        }
+        Ok(maps)
     }
 
     /// Render a preview using the **actual exported, decimated, GPU-optimized meshes** at their
@@ -970,50 +1030,14 @@ impl GameAsset<'_> {
         opts: MeshPictureOpts<'p, '_, '_>,
     ) -> Result<Picture<'p>, ModelError> {
         let scene_parts = self.scene_parts(opts.scratch, false, "asset preview parts")?;
-        let has_baked = self.parts.iter().any(|p| p.baked.is_some());
-        if has_baked && opts.material_maps.is_empty() {
-            let mut ext_mats: Vec<Material<'_>, Alloc<'_>> = Vec::new_in(opts.scratch);
-            let mut ext_maps: Vec<MaterialMaps<'_>, Alloc<'_>> = Vec::new_in(opts.scratch);
-            for &m in materials {
-                ext_mats.try_push(m).map_err(|_| ModelError::Alloc { what: "preview materials" })?;
-                ext_maps.try_push(MaterialMaps::NONE).map_err(|_| ModelError::Alloc { what: "preview material maps" })?;
-            }
-            for p in self.parts.iter() {
-                if let (Some(baked), Some(role)) = (&p.baked, p.baked_role) {
-                    // Each indexed material occupies at least one byte of the GLB JSON.
-                    let want = (role.0 as usize).checked_add(1).filter(|&len| len <= self.glb.len())
-                        .ok_or(ModelError::Argument {
-                            function: "preview", arg: "baked_role", accepted: "a material index within the exported GLB",
-                        })?;
-                    while ext_mats.len() < want {
-                        ext_mats
-                            .try_push(baked_material(p.name.as_str()))
-                            .map_err(|_| ModelError::Alloc { what: "preview baked materials" })?;
-                        ext_maps
-                            .try_push(MaterialMaps::NONE)
-                            .map_err(|_| ModelError::Alloc { what: "preview baked maps" })?;
-                    }
-                    ext_mats[role.0 as usize] = baked_material(p.name.as_str());
-                    ext_maps[role.0 as usize] = baked.as_material_maps(1.0);
-                }
-            }
-            let eff_opts = MeshPictureOpts {
-                highlights: if opts.highlights.is_empty() && !self.missed_highlights.is_empty() {
-                    &self.missed_highlights
-                } else {
-                    opts.highlights
-                },
-                material_maps: &ext_maps,
-                ..opts
-            };
-            return render_mesh_scene(&scene_parts, &ext_mats, view, eff_opts).map_err(ModelError::Picture);
-        }
-        let eff_opts = if opts.highlights.is_empty() && !self.missed_highlights.is_empty() {
-            MeshPictureOpts { highlights: &self.missed_highlights, ..opts }
-        } else {
-            opts
+        let palette = self.baked_palette(materials, opts.scratch)?;
+        let maps = self.preview_maps(palette.as_ref().map(|p| p.len()), opts.material_maps, opts.scratch)?;
+        let eff_opts = MeshPictureOpts {
+            highlights: if opts.highlights.is_empty() { &self.missed_highlights } else { opts.highlights },
+            material_maps: if palette.is_some() { &maps } else { opts.material_maps },
+            ..opts
         };
-        render_mesh_scene(&scene_parts, materials, view, eff_opts).map_err(ModelError::Picture)
+        render_mesh_scene(&scene_parts, palette.as_deref().unwrap_or(materials), view, eff_opts).map_err(ModelError::Picture)
     }
 
     /// Render a fidelity inspection preview of the **actual exported meshes**. Missed features
@@ -1026,7 +1050,6 @@ impl GameAsset<'_> {
         view: View,
         opts: MeshPictureOpts<'p, '_, '_>,
     ) -> Result<Picture<'p>, ModelError> {
-        let scene_parts = self.scene_parts(opts.scratch, false, "asset preview parts")?;
         let wf = match opts.wireframe {
             Wireframe::Off => Wireframe::Overlay { width_px: 0.75, colour: [36, 40, 48] },
             Wireframe::Overlay { .. } | Wireframe::Only { .. } => opts.wireframe,
@@ -1036,7 +1059,7 @@ impl GameAsset<'_> {
             highlights: if opts.highlights.is_empty() { &self.all_highlights } else { opts.highlights },
             ..opts
         };
-        render_mesh_scene(&scene_parts, materials, view, eff_opts).map_err(ModelError::Picture)
+        self.preview(materials, view, eff_opts)
     }
 
     /// Build an immutable [`PreparedMeshScene`] (SAH BVH + emissive NEE light table) once from
@@ -1049,7 +1072,11 @@ impl GameAsset<'_> {
         scratch: Alloc<'_>,
     ) -> Result<PreparedMeshScene<'p>, ModelError> {
         let scene_parts = self.scene_parts(scratch, false, "asset prepared scene parts")?;
-        PreparedMeshScene::new(&scene_parts, materials, [168, 178, 192], alloc).map_err(ModelError::Picture)
+        let palette = self.baked_palette(materials, scratch)?;
+        let maps = self.preview_maps(palette.as_ref().map(|p| p.len()), &[], scratch)?;
+        PreparedMeshScene::new(&scene_parts, palette.as_deref().unwrap_or(materials), [168, 178, 192], alloc)
+            .and_then(|scene| scene.with_baked_maps(&maps))
+            .map_err(ModelError::Picture)
     }
 
     /// Render a photoreal PBR preview using `blaze-pbr` (Cook-Torrance GGX, procedural HDRI IBL,
@@ -1115,7 +1142,7 @@ impl GameAsset<'_> {
                 .try_push(blaze_cad_out::Part {
                     name: ep.name.as_str(),
                     parent: ep.parent.map(|p| p.0),
-                    transform: transform_of(&ep.placement),
+                    transform: node_transform(ep.placement, ep.parent, &self.parts[..i], |part| part.placement)?,
                     mesh: Some(ep.mesh.view()),
                     lods: &[],
                     mass: None,
@@ -1125,8 +1152,26 @@ impl GameAsset<'_> {
                 })
                 .map_err(|_| ModelError::Alloc { what: "flecs nodes" })?;
         }
-        let scene = blaze_cad_out::Scene { parts: &nodes, materials, .. };
-        flecs_prefab(&scene, opts).map_err(ModelError::Flecs)
+        if self.report.parts.len() != self.parts.len()
+            || self.report.parts.iter().zip(self.parts.iter()).any(|(report, part)| report.name != part.name)
+        {
+            return Err(ModelError::Argument {
+                function: "export_flecs_prefab", arg: "report.parts", accepted: "one report per part in GLB order",
+            });
+        }
+        // Preview can shade absent roles with fallback colours. A prefab has to bind
+        // actual named slots, so never emit synthetic copies of the first atlas.
+        if self.parts.iter().find_map(|p| p.baked_role).is_some_and(|role| role.0 as usize > materials.len()) {
+            return Err(ModelError::Argument {
+                function: "export_flecs_prefab", arg: "materials", accepted: "the original palette preceding the baked roles",
+            });
+        }
+        let palette = self.baked_palette(materials, s)?;
+        let scene = blaze_cad_out::Scene { parts: &nodes, materials: palette.as_deref().unwrap_or(materials), .. };
+        blaze_cad_out::flecs::flecs_prefab_with_aux_meshes(&scene, opts, |i| {
+            let report = &self.report.parts[i];
+            (report.lod_count, report.collider_hulls)
+        }).map_err(ModelError::Flecs)
     }
 
     /// Render a preview using the **actual exported meshes** tinted with one distinct colour per
@@ -1583,6 +1628,17 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
         let written_tris = base_view.triangle_count();
 
         let stamp_role = if part_has_regions[i] { None } else { Some(part.material) };
+        // Validate against the input palette before generated atlas roles can mask an invalid ID.
+        let invalid = |role: MaterialRole| role.0 as usize >= o.materials.len();
+        let bad_role = match stamp_role {
+            Some(role) => Some(role).filter(|r| invalid(*r)),
+            None => base_view.roles().iter().copied().find(|r| invalid(*r)),
+        };
+        if let Some(role) = bad_role {
+            return Err(ModelError::Glb(blaze_cad_out::GlbError::UnknownRole {
+                part: i as u32, mesh: blaze_cad_out::MeshSlot::Main, role,
+            }));
+        }
         part_decals_buf.clear();
         for &(_, j) in for_part(&decals, part.name) {
             let pd = &o.decals[j];
@@ -1880,7 +1936,7 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
             .try_push(blaze_cad_out::Part {
                 name: ep.name.as_str(),
                 parent: ep.parent.map(|p| p.0),
-                transform: transform_of(&ep.placement),
+                transform: node_transform(ep.placement, ep.parent, &exported_parts[..i], |part| part.placement)?,
                 mesh: Some(ep.mesh.view()),
                 lods: &lod_views[ls..le],
                 mass,
@@ -1893,10 +1949,10 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
 
     let has_any_baked = exported_parts.iter().any(|ep| ep.baked.is_some());
     let glb_bytes = if has_any_baked {
-        let normal_scale = o.bake.map_or(1.0, |b| b.normal_strength);
         let mut all_mats: Vec<Material<'_>, Alloc<'_>> = Vec::new_in(s);
         let mut mat_tex: Vec<MaterialTextures, Alloc<'_>> = Vec::new_in(s);
         let mut png_images: Vec<&'_ [u8], Alloc<'_>> = Vec::new_in(s);
+        let mut png_alpha = Vec::new_in(s);
         for &mat in o.materials {
             all_mats.try_push(mat).map_err(|_| ModelError::Alloc { what: "asset materials" })?;
             mat_tex.try_push(MaterialTextures::NONE).map_err(|_| ModelError::Alloc { what: "asset material textures" })?;
@@ -1908,6 +1964,9 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
                 png_images.try_push(&baked.base_colour.png).map_err(|_| ModelError::Alloc { what: "asset pngs" })?;
                 png_images.try_push(&baked.metallic_roughness.png).map_err(|_| ModelError::Alloc { what: "asset pngs" })?;
                 png_images.try_push(&baked.normal.png).map_err(|_| ModelError::Alloc { what: "asset pngs" })?;
+                let translucent = baked.base_colour.rgba.chunks_exact(4).any(|p| p[3] < 255);
+                png_alpha.try_extend_from_slice(&[translucent, false, false])
+                    .map_err(|_| ModelError::Alloc { what: "asset texture alpha" })?;
                 all_mats
                     .try_push(baked_material(ep.name.as_str()))
                     .map_err(|_| ModelError::Alloc { what: "asset baked materials" })?;
@@ -1916,15 +1975,16 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
                         base_colour: Some(idx_base),
                         metallic_roughness: Some(idx_base + 1),
                         normal: Some(idx_base + 2),
-                        normal_scale,
+                        // bake_surface_maps already scaled the tangent-space XY components.
+                        normal_scale: 1.0,
                     })
                     .map_err(|_| ModelError::Alloc { what: "asset material textures" })?;
             }
         }
         let scene = blaze_cad_out::Scene { parts: &nodes, materials: &all_mats, images: o.images };
         let pack = TexturePack { png_images: &png_images, material_textures: &mat_tex };
-        glb_textured(&scene, &pack, GlbOpts { encoding: o.encoding, up: o.up, limits: o.limits, alloc: o.alloc, scratch: s })
-            .map_err(ModelError::Glb)?
+        let opts = GlbOpts { encoding: o.encoding, up: o.up, limits: o.limits, alloc: o.alloc, scratch: s };
+        blaze_cad_out::glb::glb_textured_with_alpha(&scene, &pack, opts, &png_alpha).map_err(ModelError::Glb)?
     } else {
         let scene = blaze_cad_out::Scene { parts: &nodes, materials: o.materials, images: o.images };
         glb(&scene, GlbOpts { encoding: o.encoding, up: o.up, limits: o.limits, alloc: o.alloc, scratch: s })

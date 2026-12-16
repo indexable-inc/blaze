@@ -477,6 +477,22 @@ fn supersample_2x2_smooths_silhouettes() {
     assert_eq!(intermediate(&s1), 0, "1x1 classic render of dark solid on white bg has no blended silhouette pixels");
     assert!(intermediate(&s2) >= 20, "2x2 RGSS should produce smooth intermediate silhouette pixels, got {}", intermediate(&s2));
 
+    // PNG stores straight alpha. The RGB of an invisible background must not
+    // contaminate partially covered pixels, even when the background is white.
+    let clear = [255, 255, 255, 0];
+    let transparent = render(&tape, v, PictureOpts {
+        alloc: heap(), scratch: heap(), background: clear, colour: [0; 3], supersample: 2, ..
+    }).expect("transparent silhouette");
+    assert_eq!(&transparent.pixels[..4], &clear);
+    let mut edges = 0;
+    for px in transparent.pixels.chunks_exact(4) {
+        if px[3] > 0 && px[3] < 255 {
+            assert_eq!(&px[..3], &[0, 0, 0]);
+            edges += 1;
+        }
+    }
+    assert!(edges > 0);
+
     // Invalid supersample values return typed errors.
     assert_eq!(
         render(&tape, v, PictureOpts { alloc: heap(), scratch: heap(), supersample: 0, .. }).unwrap_err(),
@@ -1212,6 +1228,68 @@ fn mesh_renderer_samples_baked_base_roughness_and_normal_maps_and_catches_plant(
     .expect("no maps");
     assert_eq!(planted.pixels[..], no_maps.pixels[..], "IgnoreTextures plant should match untextured render");
     assert_ne!(unplanted.pixels[..], planted.pixels[..], "baked PBR maps must alter output vs IgnoreTextures plant");
+
+    // HDR previews use the same maps. Inspect the G-buffer before lighting or
+    // tone mapping can hide an inverted axis, a dropped map or a channel swap.
+    let pbr = PbrOpts {
+        ground_plane: false, env_background: false, denoise: false, reflection_bounces: 0,
+        ao_steps: 0, shadow_samples: 0, bloom_strength: 0.0, ..PbrOpts::STUDIO
+    };
+    let opts = MeshPictureOpts {
+        alloc: heap(), scratch: heap(), shading: Shading::Pbr(pbr), material_maps: &full_maps,
+        background: [255, 255, 255, 0], ..
+    };
+    let scene = PreparedMeshScene::new(&scene_parts, &MAT, opts.fallback_colour, heap()).expect("prepared quad");
+    let mut hdr = [[0.0; 3]; 4];
+    let mut gbuf = [GBufferPixel::SKY; 4];
+    let mut depth = [0.0; 4];
+    scene.render_pbr_rows(
+        View { width: 2, height: 2, ..v }, &opts, &pbr, 0, 2, &mut hdr, &mut gbuf, &mut depth,
+    ).expect("textured HDR");
+    assert!((f64::from(gbuf[0].albedo[0]) - 0.95 * crate::shade::srgb_to_linear(240)).abs() < 1e-6);
+    assert!(gbuf[0].albedo[2] < 0.02 && gbuf[1].albedo[2] > 0.8);
+    assert!(gbuf[0].normal[0] < -0.5 && gbuf[1].normal[0] > 0.5);
+    assert!(gbuf[0].preserve > 0.5 && gbuf[2].preserve == 0.0);
+    let stored = scene.with_baked_maps(&full_maps).expect("retain atlas");
+    let expected = gbuf;
+    let small = View { width: 2, height: 2, ..v };
+    let params = PbrRenderParams { supersample: 1, .. };
+    gbuf = [GBufferPixel::SKY; 4];
+    stored.as_ref().render_pbr_rows(small, &params, &pbr, 0, 2, &mut hdr, &mut gbuf, &mut depth)
+        .expect("borrowed band uses retained atlas");
+    assert_eq!(gbuf, expected);
+    let disabled = MeshPictureOpts { material_maps: &[MaterialMaps::NONE], ..opts };
+    stored.render_pbr_rows(small, &disabled, &pbr, 0, 2, &mut hdr, &mut gbuf, &mut depth)
+        .expect("explicit map override");
+    assert_eq!(gbuf[0].albedo, [0.95; 3]);
+    let invalid = [MaterialMaps { normal_scale: f64::NAN, ..full_maps[0] }];
+    assert_eq!(
+        render_mesh_scene(&scene_parts, &MAT, v, MeshPictureOpts { material_maps: &invalid, ..opts }).unwrap_err(),
+        PictureError::Unbounded
+    );
+
+    let wide = View {
+        width: 4, height: 4, projection: Projection::Orthographic { height: Length::mm(160.0) }, ..v
+    };
+    let rgba = render_mesh_scene(&scene_parts, &MAT, wide, MeshPictureOpts { supersample: 2, ..opts })
+        .expect("transparent HDR");
+    assert_eq!(&rgba.pixels[..4], &opts.background);
+    assert_eq!(rgba.pixels[7], 64, "one of four rotated samples hits the quad");
+    assert_eq!(rgba.pixels[5 * 4 + 3], 255);
+
+    // The same quad spans 10 nanometres after scaling. Its face area is
+    // below 1e-15 m², yet it still covers the entire camera aperture.
+    let tiny = MeshScenePart {
+        transform: Transform::Trs(blaze_cad_out::Trs { scale: [1e-7; 3], ..blaze_cad_out::Trs::IDENTITY }),
+        ..scene_parts[0]
+    };
+    let close = View {
+        width: 2, height: 2, projection: Projection::Orthographic { height: Length::m(8e-9) }, ..v
+    };
+    let detail = render_mesh_scene(&[tiny], &MAT, close, MeshPictureOpts {
+        alloc: heap(), scratch: heap(), mode: RenderMode::Normals, ..
+    }).expect("nanoscale quad");
+    assert_eq!(detail.stats.hits, 4);
 }
 
 /// Revision diff computes exact zero/non-zero metrics and heatmap, rejects mismatched sizes, and

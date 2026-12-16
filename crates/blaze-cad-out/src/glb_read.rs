@@ -1,13 +1,13 @@
 //! A binary glTF 2.0 (`.glb`) reader (Khronos, "glTF 2.0 Specification", 2021): parses the
 //! GLB container, JSON chunk (with a bounded, zero-unsafe `#![no_std]` RFC 8259 parser), BIN
 //! buffer views and accessors, float and `KHR_mesh_quantization` meshes (including `.mesh`
-//! dequantization child nodes, `TEXCOORD_0`, `TANGENT`, and multi-role primitives), node
+//! dequantization child nodes, `TEXCOORD_0`, `TANGENT`, `COLOR_0`, and multi-role primitives), node
 //! hierarchy and transforms, PBR materials with texture bindings, LODs, mass properties, and
 //! embedded PNG images decoded via [`crate::png::decode_png`].
 
 #![blaze::sans_io]
 
-use blaze_cad_mesh::geom::{P3, add, cross, narrow, plus_zero, plus_zeros, sub, unit, wide};
+use blaze_cad_mesh::geom::{P3, add, cross, narrow, plus_zero, plus_zeros, round_even, sub, unit, wide};
 use blaze_cad_mesh::{MaterialRole, Mesh, MeshVecs, PartId, ShapeError};
 use blaze_int::{Int, idx, len32};
 use blaze_own::{Alloc, AllocFailure, String, Vec};
@@ -17,8 +17,8 @@ use crate::Limits;
 use crate::glb::{BYTE, FLOAT, SHORT, UNSIGNED_BYTE, UNSIGNED_INT, UNSIGNED_SHORT};
 use crate::png::{PngError, PngKind, decode_png};
 use crate::scene::{
-    Clearcoat, MassFacts, Material, MaterialTextures, Matrix, Transform, Trs, Up, unturn, unturn_extent, unturn_rotation,
-    unturn_tensor,
+    Anisotropy, Clearcoat, MassFacts, Material, MaterialTextures, Matrix, Sheen, Transform, Transmission, Trs, Up,
+    unturn, unturn_extent, unturn_rotation, unturn_tensor,
 };
 
 type V<'a, T> = Vec<T, Alloc<'a>>;
@@ -133,6 +133,48 @@ pub struct LoadedGlb<'a> {
     pub parts: Vec<LoadedPart<'a>, Alloc<'a>>,
     pub materials: Vec<LoadedMaterial<'a>, Alloc<'a>>,
     pub images: Vec<LoadedImage<'a>, Alloc<'a>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ExtraFactors {
+    index: usize,
+    anisotropy: Option<Anisotropy>,
+    sheen: Option<Sheen>,
+    transmission: Option<Transmission>,
+}
+
+impl ExtraFactors {
+    fn apply(self, material: &mut Material<'_>) {
+        material.anisotropy = self.anisotropy;
+        material.sheen = self.sheen;
+        material.transmission = self.transmission;
+    }
+}
+
+/// A scene with scalar material extensions retained alongside the base material records.
+#[derive(Debug)]
+pub struct GlbWithMaterials<'a> {
+    scene: LoadedGlb<'a>,
+    // Only extended roles occupy space, in increasing material order.
+    factors: V<'a, ExtraFactors>,
+}
+
+impl<'a> GlbWithMaterials<'a> {
+    pub fn scene(&self) -> &LoadedGlb<'a> {
+        &self.scene
+    }
+
+    /// Scalar factors in scene order. Texture bindings remain on the corresponding loaded role.
+    pub fn materials(&self) -> impl Iterator<Item = Material<'_>> + '_ {
+        let mut factors = self.factors.iter().peekable();
+        self.scene.materials.iter().enumerate().map(move |(index, base)| {
+            let mut material = base.as_material();
+            if let Some(f) = factors.next_if(|f| f.index == index) {
+                f.apply(&mut material);
+            }
+            material
+        })
+    }
 }
 
 impl<'a> LoadedGlb<'a> {
@@ -701,8 +743,9 @@ struct RawPrim {
     normal: Option<usize>,
     texcoord: Option<usize>,
     tangent: Option<usize>,
+    colour: Option<usize>,
     indices: Option<usize>,
-    material: Option<u32>,
+    material: MaterialRole,
 }
 
 // Each mesh instance owns its decoded columns, even when accessors are reused.
@@ -766,7 +809,7 @@ impl ReadCtx<'_, '_> {
         parts: &mut V<'_, PartId>,
         roles: &mut V<'_, MaterialRole>,
     ) -> Result<(), GlbReadError> {
-        let role = MaterialRole(prim.material.unwrap_or(0));
+        let role = prim.material;
         let bad = |why| GlbReadError::BadMesh { mesh: mesh_id, why };
         let indices = prim.indices.map(|i| self.accs[i]);
         let count = indices.map_or(local_vertices, |acc| acc.count);
@@ -807,6 +850,7 @@ impl ReadCtx<'_, '_> {
         dequant: Option<([f64; 3], [f64; 3])>,
         alloc: Alloc<'a>,
         budget: &mut MeshBudget,
+        materials: &mut V<'a, LoadedMaterial<'a>>,
     ) -> Result<Mesh<'a>, GlbReadError> {
         let mesh_id = count32(mesh_idx)?;
         let (ps, pe) = self.meshes[mesh_idx];
@@ -821,18 +865,21 @@ impl ReadCtx<'_, '_> {
                 && p.normal == first.normal
                 && p.texcoord == first.texcoord
                 && p.tangent == first.tangent
+                && p.colour == first.colour
         });
 
         let mut positions: V<'a, P3> = Vec::new_in(alloc);
         let mut normals: V<'a, P3> = Vec::new_in(alloc);
         let mut uvs: V<'a, [f32; 2]> = Vec::new_in(alloc);
         let mut tangents: V<'a, [f32; 4]> = Vec::new_in(alloc);
+        let mut colours: V<'a, [u8; 4]> = Vec::new_in(alloc);
         let mut triangles: V<'a, [u32; 3]> = Vec::new_in(alloc);
         let mut parts: V<'a, PartId> = Vec::new_in(alloc);
         let mut roles: V<'a, MaterialRole> = Vec::new_in(alloc);
 
         let all_uv = prims.iter().all(|p| p.texcoord.is_some());
         let all_tan = prims.iter().all(|p| p.tangent.is_some());
+        let has_colour = prims.iter().any(|p| p.colour.is_some());
         let all_norm = prims.iter().all(|p| p.normal.is_some());
         // Each group shares one vertex buffer. Mixed accessors require a fresh base per primitive.
         for group in prims.chunks(if shared { prims.len() } else { 1 }) {
@@ -840,12 +887,28 @@ impl ReadCtx<'_, '_> {
             let base_vertex = count32(positions.len())?;
             let pos = self.accs[prim.position];
             let nv = pos.count;
-            let vertex_bytes = 24 + if all_uv { 8 } else { 0 } + if all_tan { 16 } else { 0 };
+            let vertex_bytes = 24 + if all_uv { 8 } else { 0 } + if all_tan { 16 } else { 0 }
+                + if has_colour { 4 } else { 0 };
             budget.charge(u64::from(nv) * vertex_bytes)?;
             for p in group {
                 let count = p.indices.map_or(nv, |id| self.accs[id].count);
                 // Triangle indices, part ID and material role.
                 budget.charge(u64::from(count / 3) * 20)?;
+                // Only a missing material can name the slot after the original palette.
+                // Allocate it once, when actually drawn, so collider hulls do not add roles.
+                if idx(p.material.0) == materials.len() {
+                    materials.try_push(LoadedMaterial {
+                        name: String::try_from_str_in("", alloc)?,
+                        base_colour: [1.0; 4],
+                        metallic: 1.0,
+                        roughness: 1.0,
+                        emissive: [0.0; 3],
+                        emissive_strength: None,
+                        clearcoat: None,
+                        double_sided: false,
+                        textures: MaterialTextures::NONE,
+                    }).map_err(|r| r.why)?;
+                }
             }
             // Mixed primitives append separate buffers, including for implicit triangle indices.
             if base_vertex.checked_add(nv).is_none() {
@@ -887,9 +950,38 @@ impl ReadCtx<'_, '_> {
             }
             if let Some(id) = prim.tangent.filter(|_| all_tan) {
                 self.read_attribute(self.accs[id], shared, &mut tangents, |[x, y, z, w]| {
-                    let [x, y, z] = unturn_p3([x as f32, y as f32, z as f32], self.up);
+                    if (w != 1.0 && w != -1.0) || [x, y, z] == [0.0; 3] {
+                        return Err(GlbReadError::BadMesh { mesh: mesh_id, why: "invalid tangent direction or handedness" });
+                    }
+                    let xyz = if let Some((_, scale)) = dequant.filter(|_| pos.component != FLOAT) {
+                        let t = [x, y, z];
+                        let scaled = core::array::from_fn(|i| t[i] * scale[i]);
+                        narrow(unit(scaled).ok_or(GlbReadError::BadMesh { mesh: mesh_id, why: "bad quantized tangent" })?)
+                    } else {
+                        narrow([x, y, z])
+                    };
+                    let [x, y, z] = unturn_p3(xyz, self.up);
                     Ok([x, y, z, w as f32])
                 })?;
+            }
+            if has_colour {
+                // Missing colours multiply by white. RGB accessors have implicit opaque alpha.
+                colours.try_reserve(idx(nv))?;
+                for v in 0..nv {
+                    let mut rgba = [255u8; 4];
+                    if let Some(id) = prim.colour {
+                        let acc = self.accs[id];
+                        let start = self.acc_offset(acc, v);
+                        for (i, channel) in rgba[..idx(acc.comps)].iter_mut().enumerate() {
+                            let x = read_component_norm(self.bin, start + i * acc.comp_size, acc);
+                            if !(0.0..=1.0).contains(&x) {
+                                return Err(GlbReadError::BadMesh { mesh: mesh_id, why: "COLOR_0 outside [0,1]" });
+                            }
+                            *channel = round_even(x * 255.0) as u8;
+                        }
+                    }
+                    colours.try_push(rgba).map_err(|r| r.why)?;
+                }
             }
             for &p in group {
                 self.read_prim_triangles(p, base_vertex, nv, part_id, mesh_id, &mut triangles, &mut parts, &mut roles)?;
@@ -904,7 +996,7 @@ impl ReadCtx<'_, '_> {
             normals,
             tangents,
             uvs,
-            colours: Vec::new_in(alloc),
+            colours,
             triangles,
             parts,
             roles,
@@ -977,6 +1069,21 @@ struct RawNode<'j> {
 /// Across instances and LODs, decoded mesh columns may occupy up to eight times
 /// `most_glb_bytes` (at most u32::MAX bytes). Images share the `most_pixels` budget.
 pub fn read_glb<'a>(bytes: &[u8], opts: GlbReadOpts<'a, '_>) -> Result<LoadedGlb<'a>, GlbReadError> {
+    decode_glb(bytes, opts, None)
+}
+
+/// Like [`read_glb`], retaining anisotropy, sheen, transmission, IOR and volume factors.
+pub fn read_glb_with_materials<'a>(bytes: &[u8], opts: GlbReadOpts<'a, '_>) -> Result<GlbWithMaterials<'a>, GlbReadError> {
+    let mut factors = Vec::new_in(opts.alloc);
+    let scene = decode_glb(bytes, opts, Some(&mut factors))?;
+    Ok(GlbWithMaterials { scene, factors })
+}
+
+fn decode_glb<'a>(
+    bytes: &[u8],
+    opts: GlbReadOpts<'a, '_>,
+    mut factors: Option<&mut V<'a, ExtraFactors>>,
+) -> Result<LoadedGlb<'a>, GlbReadError> {
     let s = opts.scratch;
     let a = opts.alloc;
 
@@ -1042,6 +1149,28 @@ pub fn read_glb<'a>(bytes: &[u8], opts: GlbReadOpts<'a, '_>) -> Result<LoadedGlb
         .ok_or(GlbReadError::InvalidStructure { why: "missing asset.version" })?;
     if ver_str != "2.0" {
         return Err(GlbReadError::InvalidStructure { why: "asset.version is not 2.0" });
+    }
+    // Optional extensions have core fallbacks. Required ones can change even the geometry.
+    // These material extensions are supported only in their scalar form. Optional
+    // texture slots may be skipped, but a required one must never silently disappear.
+    let extended = factors.is_some();
+    let mut scalar_extensions: [(&str, &[&str], bool, bool); 7] = [
+        ("KHR_materials_clearcoat", &["clearcoatTexture", "clearcoatRoughnessTexture", "clearcoatNormalTexture"], true, false),
+        ("KHR_materials_emissive_strength", &[], true, false),
+        ("KHR_materials_anisotropy", &["anisotropyTexture"], extended, false),
+        ("KHR_materials_sheen", &["sheenColorTexture", "sheenRoughnessTexture"], extended, false),
+        ("KHR_materials_transmission", &["transmissionTexture"], extended, false),
+        ("KHR_materials_volume", &["thicknessTexture"], extended, false),
+        ("KHR_materials_ior", &[], extended, false),
+    ];
+    for &id in doc.list(root, "extensionsRequired")? {
+        let name = doc.as_str(id);
+        if name != Some("KHR_mesh_quantization") {
+            let Some(entry) = scalar_extensions.iter_mut().find(|entry| entry.2 && Some(entry.0) == name) else {
+                return Err(GlbReadError::InvalidStructure { why: "unsupported required glTF extension" });
+            };
+            entry.3 = true;
+        }
     }
 
     // 3. Buffers and bufferViews.
@@ -1224,6 +1353,9 @@ pub fn read_glb<'a>(bytes: &[u8], opts: GlbReadOpts<'a, '_>) -> Result<LoadedGlb
             let idx_t = ref_index(ti, tex_to_image.len(), "normalTexture.index")?;
             textures.normal = Some(tex_to_image[idx_t]);
             textures.normal_scale = doc.factor(nt, "scale", textures.normal_scale, "bad normalTexture.scale")?;
+            if textures.normal_scale < 0.0 {
+                return Err(GlbReadError::InvalidStructure { why: "negative normalTexture.scale" });
+            }
         }
         let emissive = fixed_f64::<3>(&doc, mj, "emissiveFactor", "bad emissiveFactor")?.unwrap_or([0.0; 3]);
         let double_sided = match doc.get(mj, "doubleSided") {
@@ -1232,7 +1364,21 @@ pub fn read_glb<'a>(bytes: &[u8], opts: GlbReadOpts<'a, '_>) -> Result<LoadedGlb
         };
         let mut clearcoat = None;
         let mut emissive_strength = None;
+        let mut extra = ExtraFactors { index: materials.len(), anisotropy: None, sheen: None, transmission: None };
         if let Some(ext) = doc.get(mj, "extensions") {
+            if doc.as_obj(ext).is_none() {
+                return Err(GlbReadError::InvalidStructure { why: "material extensions must be an object" });
+            }
+            for &(name, slots, _, mandatory) in &scalar_extensions {
+                if let Some(value) = doc.get(ext, name) {
+                    if doc.as_obj(value).is_none() {
+                        return Err(GlbReadError::InvalidStructure { why: "material extension must be an object" });
+                    }
+                    if mandatory && slots.iter().any(|&key| doc.get(value, key).is_some()) {
+                        return Err(GlbReadError::InvalidStructure { why: "unsupported required material texture" });
+                    }
+                }
+            }
             if let Some(cc) = doc.get(ext, "KHR_materials_clearcoat") {
                 clearcoat = Some(Clearcoat {
                     factor: doc.factor(cc, "clearcoatFactor", 0.0, "bad clearcoatFactor")?,
@@ -1242,20 +1388,63 @@ pub fn read_glb<'a>(bytes: &[u8], opts: GlbReadOpts<'a, '_>) -> Result<LoadedGlb
             if let Some(es) = doc.get(ext, "KHR_materials_emissive_strength") {
                 emissive_strength = Some(doc.factor(es, "emissiveStrength", 1.0, "bad emissiveStrength")?);
             }
+            if let Some(an) = doc.get(ext, "KHR_materials_anisotropy") {
+                extra.anisotropy = Some(Anisotropy {
+                    strength: doc.factor(an, "anisotropyStrength", 0.0, "bad anisotropyStrength")?,
+                    rotation: doc.factor(an, "anisotropyRotation", 0.0, "bad anisotropyRotation")?,
+                });
+            }
+            if let Some(sh) = doc.get(ext, "KHR_materials_sheen") {
+                extra.sheen = Some(Sheen {
+                    colour: fixed_f64(&doc, sh, "sheenColorFactor", "bad sheenColorFactor")?.unwrap_or([0.0; 3]),
+                    roughness: doc.factor(sh, "sheenRoughnessFactor", 0.0, "bad sheenRoughnessFactor")?,
+                });
+            }
+            let transmission = doc.get(ext, "KHR_materials_transmission");
+            let ior = doc.get(ext, "KHR_materials_ior");
+            let volume = doc.get(ext, "KHR_materials_volume");
+            if transmission.is_some() || ior.is_some() || volume.is_some() {
+                let mut tr = Transmission { factor: 0.0, .. };
+                if let Some(t) = transmission {
+                    tr.factor = doc.factor(t, "transmissionFactor", 0.0, "bad transmissionFactor")?;
+                }
+                if let Some(i) = ior {
+                    tr.ior = doc.factor(i, "ior", tr.ior, "bad ior")?;
+                }
+                if let Some(v) = volume {
+                    tr.thickness = doc.factor(v, "thicknessFactor", tr.thickness, "bad thicknessFactor")?;
+                    tr.attenuation_colour = fixed_f64(&doc, v, "attenuationColor", "bad attenuationColor")?
+                        .unwrap_or(tr.attenuation_colour);
+                    if let Some(distance) = doc.get(v, "attenuationDistance") {
+                        // Only omission denotes infinite distance (stored internally as zero).
+                        tr.attenuation_distance = doc.as_f64(distance).filter(|&d| d > 0.0)
+                            .ok_or(GlbReadError::InvalidStructure { why: "bad attenuationDistance" })?;
+                    }
+                }
+                extra.transmission = Some(tr);
+            }
         }
-        materials
-            .try_push(LoadedMaterial {
-                name,
-                base_colour,
-                metallic,
-                roughness,
-                emissive,
-                emissive_strength,
-                clearcoat,
-                double_sided,
-                textures,
-            })
-            .map_err(|r| r.why)?;
+        let material = LoadedMaterial {
+            name,
+            base_colour,
+            metallic,
+            roughness,
+            emissive,
+            emissive_strength,
+            clearcoat,
+            double_sided,
+            textures,
+        };
+        let mut scalar = material.as_material();
+        extra.apply(&mut scalar);
+        crate::glb::check_material(count32(materials.len())?, &scalar)
+            .map_err(|_| GlbReadError::InvalidStructure { why: "PBR material factor out of range" })?;
+        if extra.anisotropy.is_some() || extra.sheen.is_some() || extra.transmission.is_some() {
+            if let Some(out) = factors.as_mut() {
+                out.try_push(extra).map_err(|r| r.why)?;
+            }
+        }
+        materials.try_push(material).map_err(|r| r.why)?;
     }
 
     // 6. Meshes and primitives metadata.
@@ -1300,6 +1489,19 @@ pub fn read_glb<'a>(bytes: &[u8], opts: GlbReadOpts<'a, '_>) -> Result<LoadedGlb
                 "TEXCOORD_0", 2, "bad TEXCOORD_0", "attributes.TEXCOORD_0", "TEXCOORD_0 accessor mismatch",
             )?;
             let tangent = attribute("TANGENT", 4, "bad TANGENT", "attributes.TANGENT", "TANGENT accessor mismatch")?;
+            let colour = match doc.get(attrs, "COLOR_0") {
+                Some(v) => {
+                    let i = ref_index(doc.as_u64(v).ok_or(bad("bad COLOR_0"))?, accs.len(), "attributes.COLOR_0")?;
+                    let c = accs[i];
+                    if c.count != nv || !matches!(c.comps, 3 | 4)
+                        || !matches!((c.component, c.normalized), (FLOAT, false) | (UNSIGNED_BYTE | UNSIGNED_SHORT, true))
+                    {
+                        return Err(bad("COLOR_0 accessor mismatch"));
+                    }
+                    Some(i)
+                }
+                None => None,
+            };
             let indices = match doc.get(pj, "indices") {
                 Some(v) => {
                     let ii = ref_index(doc.as_u64(v).ok_or(bad("bad indices"))?, accs.len(), "primitive.indices")?;
@@ -1318,12 +1520,12 @@ pub fn read_glb<'a>(bytes: &[u8], opts: GlbReadOpts<'a, '_>) -> Result<LoadedGlb
                 Some(v) => {
                     let mu = doc.as_u64(v).ok_or(bad("bad material"))?;
                     let m_idx = ref_index(mu, materials.len(), "primitive.material")?;
-                    Some(count32(m_idx)?)
+                    MaterialRole(count32(m_idx)?)
                 }
-                None => None,
+                None => MaterialRole(count32(materials.len())?),
             };
             prims_meta
-                .try_push(RawPrim { position, normal, texcoord, tangent, indices, material })
+                .try_push(RawPrim { position, normal, texcoord, tangent, colour, indices, material })
                 .map_err(|r| r.why)?;
         }
         let p_end = count32(prims_meta.len())?;
@@ -1387,6 +1589,9 @@ pub fn read_glb<'a>(bytes: &[u8], opts: GlbReadOpts<'a, '_>) -> Result<LoadedGlb
             if let Some(dq) = doc.get(ex, "dequantize") {
                 let off = fixed_f64::<3>(&doc, dq, "translation", "bad extras.dequantize.translation")?.unwrap_or([0.0; 3]);
                 let sc = fixed_f64::<3>(&doc, dq, "scale", "bad extras.dequantize.scale")?.unwrap_or([1.0; 3]);
+                if sc.iter().any(|&x| x <= 0.0) {
+                    return Err(GlbReadError::InvalidStructure { why: "non-positive extras.dequantize.scale" });
+                }
                 dequantize = Some((off, sc));
             }
             if let Some(m_val) = doc.get(ex, "mass").and_then(|v| doc.as_f64(v)) {
@@ -1535,6 +1740,8 @@ pub fn read_glb<'a>(bytes: &[u8], opts: GlbReadOpts<'a, '_>) -> Result<LoadedGlb
                     && !kid.has_extras
                     && !kid.has_matrix
                     && !kid.has_rotation
+                    // Keep reflections in the node transform, where consumers handle parity.
+                    && kid.scale.iter().all(|&x| x > 0.0)
                     && kid.name.strip_suffix(".mesh") == Some(node.name);
                 if is_mesh_child {
                     if visited[idx(kid_u)] {
@@ -1601,14 +1808,14 @@ pub fn read_glb<'a>(bytes: &[u8], opts: GlbReadOpts<'a, '_>) -> Result<LoadedGlb
         }
         bounds.try_push((next_linear, next_translation)).map_err(|r| r.why)?;
         let mesh = match main_mesh_idx {
-            Some(mi) => Some(ctx.build_mesh(mi, part_id, main_dequant, a, &mut budget)?),
+            Some(mi) => Some(ctx.build_mesh(mi, part_id, main_dequant, a, &mut budget, &mut materials)?),
             None => None,
         };
 
         let lod_slice = &raw_lods[idx(node.lods.0)..idx(node.lods.1)];
         let mut lods: V<'a, LoadedLod<'a>> = Vec::try_with_capacity_in(lod_slice.len(), a)?;
         for &lod in lod_slice {
-            let lod_mesh = ctx.build_mesh(lod.mesh, part_id, node.dequantize, a, &mut budget)?;
+            let lod_mesh = ctx.build_mesh(lod.mesh, part_id, node.dequantize, a, &mut budget, &mut materials)?;
             lods.try_push(LoadedLod {
                 mesh: lod_mesh,
                 error: lod.error,
