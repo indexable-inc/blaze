@@ -1408,6 +1408,179 @@ fn raw_borrow_deref_projection_without_loading_pointee() {
     assert_eq!(w.eval("SAFE_DANGLE_REF").expect_err("SAFE_DANGLE_REF").refusal, Refusal::Dangling);
 }
 
+#[test]
+fn reference_alignment_is_checked_even_without_a_load() {
+    let mut w = world();
+    let p = w.fx.param(0);
+    let ptr = w.fx.ty(PNode::Ptr(blaze_typeck::Mutbl::Not, p));
+    let count = w.fx.usize();
+    w.intrinsic("offset", 1, &[ptr, count], ptr, Intrinsic::Offset);
+    w.stat("A", "[u32; 2]", "[0, 0]");
+    w.konst("BAD", "*const u32", "unsafe { offset(&raw const A as *const u8, 1usize) as *const u32 }");
+    w.konst("RAW", "*const u32", "unsafe { &raw const *BAD }");
+    w.konst("BORROW", "u8", "{ let _r = unsafe { &*BAD }; 7 }");
+    w.konst("CAST", "&u32", "unsafe { transmute::<*const u32, &u32>(BAD) }");
+    w.build();
+    w.eval("RAW").expect("raw reborrow permits a misaligned address");
+    for name in ["BORROW", "CAST"] {
+        assert_eq!(w.eval(name).expect_err(name).refusal,
+            Refusal::Misaligned { required_log2: 2, actual_log2: 0 });
+    }
+}
+
+#[test]
+fn reference_extent_is_checked_even_without_a_load() {
+    let mut w = world();
+    let ptr = w.ty("*const u32");
+    let wide = w.ty("*const [u32]");
+    let count = w.fx.usize();
+    w.intrinsic("offset", 0, &[ptr, count], ptr, Intrinsic::Offset);
+    w.intrinsic("aggregate_raw_ptr", 0, &[ptr, count], wide, Intrinsic::AggregateRawPtr);
+    w.stat("A", "u32", "1u32 / 0");
+    w.konst("VALID", "u8", "{ let _r = &A; 7 }");
+    w.konst("END", "u8", "{
+        let end = unsafe { offset(&raw const A, 1usize) };
+        let _r = unsafe { &*(end as *const u32) };
+        7
+    }");
+    w.konst("CAST_END", "&u32", "unsafe {
+        transmute::<*const u32, &u32>(offset(&raw const A, 1usize))
+    }");
+    w.konst("SLICE", "u8", "{
+        let p = aggregate_raw_ptr(&raw const A, 2usize);
+        let _r = unsafe { &*p };
+        7
+    }");
+    w.konst("OVERFLOW", "u8", "{
+        let p = aggregate_raw_ptr(&raw const A, 0x4000000000000000usize);
+        let _r = unsafe { &*p };
+        7
+    }");
+    w.build();
+    assert_eq!(eval_int(&mut w, "VALID"), Ok(7));
+    for name in ["END", "CAST_END"] {
+        assert_eq!(w.eval(name).expect_err(name).refusal,
+            Refusal::OutOfBounds { offset: 4, size: 4, len: 4 });
+    }
+    assert_eq!(w.eval("SLICE").expect_err("oversized slice").refusal,
+        Refusal::OutOfBounds { offset: 0, size: 8, len: 4 });
+    assert!(matches!(w.eval("OVERFLOW").expect_err("slice byte overflow").refusal,
+        Refusal::OutOfBounds { .. }));
+}
+
+#[test]
+fn direct_zst_access_requires_a_nonnull_aligned_address() {
+    let mut w = world();
+    w.konst("GOOD", "[u64; 0]", "unsafe { *(8usize as *const [u64; 0]) }");
+    w.konst("REF", "&[u64; 0]", "unsafe { &*(8usize as *const [u64; 0]) }");
+    w.konst("BAD_REF", "&[u64; 0]", "unsafe { &*(1usize as *const [u64; 0]) }");
+    w.konst("BAD_CAST", "&[u64; 0]", "unsafe { transmute::<usize, &[u64; 0]>(1usize) }");
+    w.konst("BAD", "[u64; 0]", "unsafe { *(1usize as *const [u64; 0]) }");
+    w.konst("NULL", "[u64; 0]", "unsafe { *(0usize as *const [u64; 0]) }");
+    w.konst("STORE", "()", "unsafe { *(8usize as *mut [u64; 0]) = [0u64; 0]; }");
+    w.konst("BAD_STORE", "()", "unsafe { *(1usize as *mut [u64; 0]) = [0u64; 0]; }");
+    w.build();
+    w.eval("GOOD").expect("aligned ZST load");
+    w.eval("REF").expect("aligned ZST reference");
+    w.eval("STORE").expect("aligned ZST store");
+    for name in ["BAD", "NULL", "BAD_STORE", "BAD_REF", "BAD_CAST"] {
+        assert_eq!(w.eval(name).expect_err(name).refusal, Refusal::IntAsPointer);
+    }
+}
+
+#[test]
+fn packed_zst_fields_use_the_alignment_of_the_place() {
+    let mut w = world();
+    let packed = w.strukt("Packed", &[("pad", "u8"), ("z", "[u64; 0]")]);
+    w.packed_is(packed);
+    w.konst("ACCESS", "u8", "{
+        let mut a = Packed { pad: 42, z: [0u64; 0] };
+        let p = &raw mut a;
+        unsafe { (*p).z = a.z; a.z = (*p).z; }
+        a.pad
+    }");
+    w.build();
+    assert_eq!(eval_int(&mut w, "ACCESS"), Ok(42));
+}
+
+#[test]
+fn decoded_mutable_static_supports_offsets_and_empty_copies_only() {
+    let mut w = world();
+    let p = w.fx.param(0);
+    let src = w.fx.ty(PNode::Ptr(blaze_typeck::Mutbl::Not, p));
+    let dst = w.fx.ty(PNode::Ptr(blaze_typeck::Mutbl::Mut, p));
+    let count = w.fx.usize();
+    let unit = w.ty("()");
+    // The fixture exposes pointer add through its underlying unsigned offset intrinsic.
+    w.intrinsic("offset", 1, &[src, count], src, Intrinsic::Offset);
+    w.intrinsic("copy_nonoverlapping", 1, &[src, dst, count], unit, Intrinsic::CopyNonoverlapping);
+    w.stat_mut("S", "[u8; 2]", "[1, 2]");
+    // Evaluating this initializer would fail even though its layout is known.
+    w.stat("LAZY", "[u8; 2]", "[1u8 / 0, 2]");
+    w.konst("LAZY_PTR", "*const u8", "&raw const LAZY as *const u8");
+    w.konst("LAZY_EMPTY", "()", "{
+        let mut x = 0u8;
+        unsafe { copy_nonoverlapping::<u8>(offset(LAZY_PTR, 1usize), &raw mut x, 0) }
+    }");
+    w.konst("A", "*const u8", "unsafe { &raw const S as *const u8 }");
+    w.konst("B", "*const u8", "unsafe { offset(A, 1usize) }");
+    w.konst("OOB", "*const u8", "unsafe { offset(A, 3usize) }");
+    w.konst("EMPTY", "u8", "{
+        let mut x = 42u8;
+        unsafe { copy_nonoverlapping::<u8>(A, &raw mut x, 0); }
+        x
+    }");
+    w.konst("READ", "u8", "unsafe { *B }");
+    w.konst("WRITE", "()", "unsafe { *(B as *mut u8) = 3; }");
+    w.build();
+    let item = w.key("S");
+    w.eval("LAZY_EMPTY").expect("layout without static contents");
+    w.eval("A").expect("mutable static pointer record");
+    let b = w.eval("B").expect("in-bounds pointer addition");
+    assert_eq!(b.data.allocs[0].relocs[0].target, DataTarget::Static(item));
+    assert_eq!(b.data.allocs[0].bytes.as_slice(), &1u64.to_le_bytes());
+    assert!(matches!(w.eval("OOB").expect_err("past end").refusal, Refusal::OutOfBounds { len: 2, .. }));
+    assert_eq!(eval_int(&mut w, "EMPTY"), Ok(42));
+    for name in ["READ", "WRITE"] {
+        assert_eq!(w.eval(name).expect_err(name).refusal, Refusal::MutableStatic { item });
+    }
+}
+
+#[test]
+fn records_preserve_mutable_static_targets_through_repeated_decoding() {
+    let mut w = world();
+    w.stat_mut("M", "u32", "7");
+    w.stat("S", "u32", "42");
+    w.konst("PTR", "*const u32", "unsafe { &raw const M }");
+    w.konst("AGAIN", "[*const u32; 3]", "[PTR, &raw const S, PTR]");
+    w.konst("BAD", "u32", "unsafe { *AGAIN[2] }");
+    w.konst("GOOD", "u32", "unsafe { *AGAIN[1] }");
+    w.build();
+    let item = w.key("M");
+    let immutable = w.key("S");
+    let rec = w.eval("AGAIN").unwrap();
+    assert_eq!(rec.mut_statics.as_slice(), &[item]);
+    assert!(!rec.is_mut_static(immutable));
+    assert_eq!(w.eval("BAD").expect_err("mutable static").refusal, Refusal::MutableStatic { item });
+    assert_eq!(eval_int(&mut w, "GOOD"), Ok(42));
+}
+
+#[test]
+fn record_padding_is_still_uninitialized_after_copying() {
+    let mut w = world();
+    w.strukt("Pad", &[("a", "u8"), ("b", "u16")]);
+    w.konst("PAD", "Pad", "Pad { a: 0, b: 42 }");
+    w.konst("COPY_PAD", "Pad", "PAD");
+    w.konst("FIELD", "u16", "COPY_PAD.b");
+    w.konst("BITS", "u32", "transmute::<Pad, u32>(COPY_PAD)");
+    w.build();
+    let rec = w.eval("COPY_PAD").unwrap();
+    assert_eq!(rec.data.allocs[0].bytes.as_slice(), &[42, 0, 0, 0]);
+    assert_eq!(rec.init_masks[0].as_slice(), &[0b0111]);
+    assert_eq!(eval_int(&mut w, "FIELD"), Ok(42));
+    assert_eq!(w.eval("BITS").expect_err("padding").refusal, Refusal::Uninit { offset: 3 });
+}
+
 /// Raw borrows of `static` and `static mut` items in `static` initializers (the shape of
 /// `ANTITHESIS_GUIDANCE_CATALOG`) produce `DataTarget::Static` relocations with the field
 /// offset without reading the target static's bytes; reading or writing a `static mut` through

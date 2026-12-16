@@ -85,6 +85,7 @@ impl Wait {
             | Refusal::IndexOutOfBounds { .. }
             | Refusal::Uninit { .. }
             | Refusal::OutOfBounds { .. }
+            | Refusal::Misaligned { .. }
             | Refusal::Dangling
             | Refusal::PointerAsInt
             | Refusal::IntAsPointer

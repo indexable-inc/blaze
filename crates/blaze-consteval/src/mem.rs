@@ -184,6 +184,15 @@ impl<A: Allocator + Clone> Memory<A> {
         true
     }
 
+    /// Bit zero belongs to byte zero of the allocation, regardless of its heap position.
+    /// Called after `bytes` has checked that this is a live allocation.
+    pub(crate) fn init_mask<B: Allocator>(&self, id: AllocId, alloc: B) -> Vec<u64, B> {
+        let a = &self.allocs[id.0 as usize];
+        let mut mask = Vec::from_elem_in(0u64, a.len.div_ceil(64) as usize, alloc);
+        copy_init_bits(&self.init, a.start, &mut mask, 0, a.len);
+        mask
+    }
+
     /// Zeroes the bytes of `out` (a copy of allocation `id`'s) that were never written.
     pub fn zero_unwritten(&self, id: AllocId, out: &mut [u8]) {
         let Some(a) = self.allocs.get(id.0 as usize) else { return };
@@ -589,17 +598,51 @@ impl<A: Allocator + Clone> Memory<A> {
         Ok(id)
     }
 
-    /// Fills an allocation's bytes from a record: every byte written, the pointer slots given.
+    /// Restore a record's written bits independently of the zeros used for unwritten bytes.
+    pub(crate) fn fill_masked(
+        &mut self,
+        id: AllocId,
+        bytes: &[u8],
+        relocs: &[(u64, AllocId)],
+        mask: &[u64],
+    ) -> Result<(), Refusal<'static>> {
+        if mask.len() != bytes.len().div_ceil(64) {
+            return Err(Refusal::Malformed { what: "a record's initialization mask of the wrong length" });
+        }
+        let mut end = 0;
+        for &(at, _) in relocs {
+            if at < end || at.checked_add(PTR).is_none_or(|n| n > bytes.len() as u64) {
+                return Err(Refusal::Malformed { what: "a record's overlapping or out-of-bounds relocation" });
+            }
+            end = at + PTR;
+            if (at..end).any(|i| mask[(i / 64) as usize] >> (i % 64) & 1 == 0) {
+                return Err(Refusal::Malformed { what: "a record's partially initialized pointer" });
+            }
+        }
+        let start = self.fill_data(id, bytes, relocs)?;
+        copy_init_bits(mask, 0, &mut self.init, start, bytes.len() as u64);
+        Ok(())
+    }
+
+    /// Fills an allocation's bytes, every byte written, the pointer slots given.
     pub fn fill(&mut self, id: AllocId, bytes: &[u8], relocs: &[(u64, AllocId)]) -> Result<(), Refusal<'static>> {
+        let start = self.fill_data(id, bytes, relocs)?;
+        self.set_init(start, start + bytes.len() as u64, true);
+        Ok(())
+    }
+
+    fn fill_data(&mut self, id: AllocId, bytes: &[u8], relocs: &[(u64, AllocId)]) -> Result<u64, Refusal<'static>> {
         let (start, len) = {
             let a = self.get(id)?;
+            if !a.live {
+                return Err(Refusal::Dangling);
+            }
             (a.start, a.len)
         };
         if bytes.len() as u64 != len {
             return Err(Refusal::Malformed { what: "a record's allocation of another size than its type" });
         }
         self.heap[start as usize..(start + len) as usize].copy_from_slice(bytes);
-        self.set_init(start, start + len, true);
         let r = &mut self.relocs[id.0 as usize];
         r.clear();
         r.extend_from_slice(relocs);
@@ -607,7 +650,7 @@ impl<A: Allocator + Clone> Memory<A> {
             r.sort_unstable_by_key(|&(o, _)| o);
         }
         self.allocs[id.0 as usize].loaded = true;
-        Ok(())
+        Ok(start)
     }
 
     /// Gives a not yet loaded static's allocation (of no bytes) a region of its record's size.
@@ -630,6 +673,22 @@ impl<A: Allocator + Clone> Memory<A> {
         a.start = start;
         a.len = size;
         Ok(())
+    }
+}
+
+/// Copy between heap-relative and allocation-relative masks. Stop at the next
+/// word boundary of either side, preserving bits belonging to adjacent allocations.
+fn copy_init_bits(src: &[u64], mut from: u64, dst: &mut [u64], mut to: u64, mut len: u64) {
+    while len != 0 {
+        let (read, write) = (from % 64, to % 64);
+        let n = len.min(64 - read.max(write));
+        let mask = u64::MAX >> (64 - n);
+        let bits = (src[(from / 64) as usize] >> read) & mask;
+        let word = &mut dst[(to / 64) as usize];
+        *word = (*word & !(mask << write)) | (bits << write);
+        from += n;
+        to += n;
+        len -= n;
     }
 }
 
@@ -663,6 +722,50 @@ fn splice_relocs_shifted<A: Allocator>(
 #[cfg(test)]
 mod tests {
     use super::{Memory, Origin, PTR, Pointer, Refusal, Scalar};
+
+    #[test]
+    fn record_mask_preserves_pointer_fragments_and_cross_word_slots() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut mem = Memory::new_in(4096, alloc);
+        let target = mem.allocate(3, 0, false, Origin::Data).unwrap();
+        let src = mem.allocate(69, 0, true, Origin::Data).unwrap();
+        let base = Pointer { alloc: src, offset: 0 };
+        let value = Scalar::Ptr(Pointer { alloc: target, offset: 1 });
+        mem.write(base, PTR, value).unwrap();
+        mem.write(base, 1, Scalar::Int(42)).unwrap();
+        mem.write(base.at(60), PTR, value).unwrap();
+        let mask = mem.init_mask(src, alloc);
+        assert_eq!(mask.as_slice(), &[1 | (15u64 << 60), 15]);
+        let mut bytes = [0; 69];
+        bytes.copy_from_slice(mem.bytes(src).unwrap());
+        mem.zero_unwritten(src, &mut bytes);
+        let dst = mem.allocate(69, 0, false, Origin::Data).unwrap();
+        let out = Pointer { alloc: dst, offset: 0 };
+        mem.fill_masked(dst, &bytes, &[(60, target)], &mask).unwrap();
+        assert_eq!(mem.read(out, 1), Ok(Scalar::Int(42)));
+        assert_eq!(mem.read_bytes(out.at(1), 1), Err(Refusal::Uninit { offset: 1 }));
+        assert_eq!(mem.read(out.at(60), PTR), Ok(value));
+        assert_eq!(mem.read(out.at(68), 1), Err(Refusal::Uninit { offset: 68 }));
+        assert_eq!(mem.read(base.at(60), PTR), Ok(value));
+        assert!(matches!(mem.fill_masked(dst, &bytes, &[(60, target)], &[u64::MAX, 0]), Err(Refusal::Malformed { .. })));
+    }
+
+    #[test]
+    fn record_mask_distinguishes_empty_unwritten_and_zero() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut mem = Memory::new_in(4096, alloc);
+        let empty = mem.allocate(0, 0, false, Origin::Data).unwrap();
+        assert!(mem.init_mask(empty, alloc).is_empty());
+        mem.fill_masked(empty, &[], &[], &[]).unwrap();
+        let id = mem.allocate(64, 0, false, Origin::Data).unwrap();
+        let p = Pointer { alloc: id, offset: 0 };
+        let mask = mem.init_mask(id, alloc);
+        mem.fill_masked(id, &[0; 64], &[], &[u64::MAX]).unwrap();
+        assert_eq!(mem.read(p, 1), Ok(Scalar::Int(0)));
+        mem.fill_masked(id, &[0; 64], &[], &mask).unwrap();
+        assert_eq!(mem.read(p, 1), Err(Refusal::Uninit { offset: 0 }));
+        assert!(matches!(mem.fill_masked(id, &[0; 64], &[], &[]), Err(Refusal::Malformed { .. })));
+    }
 
     #[test]
     fn partial_writes_invalidate_every_remaining_pointer_byte() {

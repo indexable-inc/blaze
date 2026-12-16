@@ -58,6 +58,8 @@ pub enum Refusal<'a> {
     Uninit { offset: u64 },
     /// An access outside its allocation.
     OutOfBounds { offset: u64, size: u64, len: u64 },
+    /// A typed access through a pointer with insufficient guaranteed alignment.
+    Misaligned { required_log2: u8, actual_log2: u8 },
     /// A use of a pointer whose allocation has ended.
     Dangling,
     /// A pointer read or used as an integer: a constant has no addresses.
@@ -163,6 +165,9 @@ impl fmt::Display for ConstError<'_> {
             Refusal::Uninit { offset } => write!(f, "reading uninitialized memory at offset {offset}"),
             Refusal::OutOfBounds { offset, size, len } => {
                 write!(f, "an access of {size} bytes at offset {offset} of an allocation of {len} bytes")
+            }
+            Refusal::Misaligned { required_log2, actual_log2 } => {
+                write!(f, "pointer requires 2^{required_log2} byte alignment, guaranteed only 2^{actual_log2}")
             }
             Refusal::Dangling => write!(f, "a use of a dangling pointer"),
             Refusal::PointerAsInt => write!(f, "a pointer used as an integer: a constant has no addresses"),

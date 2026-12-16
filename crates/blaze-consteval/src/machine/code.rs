@@ -124,9 +124,6 @@ pub(super) enum Meta {
     Drop,
     /// An autoref of an unsized place: it must have its length.
     Need,
-    /// `&raw const x` / `&raw mut x`: a raw pointer, keeping the place's length without
-    /// requiring provenance or a live allocation.
-    Raw,
 }
 
 /// One operation, packed to 16 bytes. Immediates live in the unit pool.
@@ -148,9 +145,10 @@ pub(super) enum Op {
     /// A value's place: a temporary holding it (a place stays as it is).
     Spill { dst: Reg, src: Reg, ty: u32 },
     /// The place a pointer value points to.
-    Deref { dst: Reg, src: Reg },
-    /// A pointer to a place.
-    Borrow { dst: Reg, src: Reg, meta: Meta },
+    Deref { dst: Reg, src: Reg, align: u8 },
+    /// Safe borrows carry the projected pointee, independently of the base pointer.
+    Borrow { dst: Reg, src: Reg, meta: Meta, pointee: PTy, align: u8 },
+    RawBorrow { dst: Reg, src: Reg },
     /// A pointer to an array made a slice's pointer and length (`n` fits in `u32`).
     Unsize { dst: Reg, src: Reg, n: u32 },
     /// A pointer to an array made a slice's pointer and length (`Code::u64s[k]`).
@@ -325,7 +323,7 @@ pub(super) struct Code<A: Allocator + Clone> {
     pub(super) if_lens: Vec<(u64, bool), A>,
     pub(super) slice_ops: Vec<SliceOp, A>,
     pub(super) u64s: Vec<u64, A>,
-    pub(super) statics: Vec<(ItemKey, bool), A>,
+    pub(super) statics: Vec<(ItemKey, bool, PTy), A>,
     /// The constants it reads: item, arguments, record key.
     pub(super) consts: Vec<(ItemKey, List, RecordKey), A>,
     /// The fn pointers it makes: each one's key and the instance it was made from.
@@ -485,7 +483,7 @@ enum C {
     Unary(ExprId),
     Binary(ExprId),
     Cast(ExprId),
-    Ref(ExprId),
+    Ref(ExprId, ExprId),
     RawRef(ExprId),
     Deref(ExprId),
     Field(ExprId),
@@ -533,7 +531,7 @@ impl C {
             | C::Unary(e)
             | C::Binary(e)
             | C::Cast(e)
-            | C::Ref(e)
+            | C::Ref(e, _)
             | C::RawRef(e)
             | C::Deref(e)
             | C::Field(e)
@@ -764,6 +762,7 @@ impl Refusal<'_> {
             Refusal::IndexOutOfBounds { index, len } => Refusal::IndexOutOfBounds { index, len },
             Refusal::Uninit { offset } => Refusal::Uninit { offset },
             Refusal::OutOfBounds { offset, size, len } => Refusal::OutOfBounds { offset, size, len },
+            Refusal::Misaligned { required_log2, actual_log2 } => Refusal::Misaligned { required_log2, actual_log2 },
             Refusal::Dangling => Refusal::Dangling,
             Refusal::PointerAsInt => Refusal::PointerAsInt,
             Refusal::IntAsPointer => Refusal::IntAsPointer,
@@ -824,6 +823,7 @@ impl Refusal<'_> {
             | Refusal::IndexOutOfBounds { .. }
             | Refusal::Uninit { .. }
             | Refusal::OutOfBounds { .. }
+            | Refusal::Misaligned { .. }
             | Refusal::Dangling
             | Refusal::PointerAsInt
             | Refusal::IntAsPointer
@@ -1076,7 +1076,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
     }
 
     fn emit<A: Allocator + Clone>(&self, code: &mut Code<A>, cc: &mut Cc<'w, '_>, op: Op) -> u32 {
-        if matches!(op, Op::Spill { .. } | Op::Discr { .. } | Op::Load { .. } | Op::Build { .. } | Op::Update { .. } | Op::Repeat { .. } | Op::Call { .. } | Op::Intrinsic { .. } | Op::Borrow { .. }) {
+        if matches!(op, Op::Spill { .. } | Op::Discr { .. } | Op::Load { .. } | Op::Build { .. } | Op::Update { .. } | Op::Repeat { .. } | Op::Call { .. } | Op::Intrinsic { .. } | Op::Borrow { .. } | Op::RawBorrow { .. }) {
             cc.temps += 1;
         }
         code.ops.push(op);
@@ -1528,10 +1528,18 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
 
     /// Binds pattern `p` (of binding type `lt`, by reference when `by_ref`) from place `pl`.
     fn bind_at<A: Allocator + Clone>(&mut self, cc: &mut Cc<'w, '_>, code: &mut Code<A>, p: PatId, pl: Reg, lt: PTy, by_ref: bool) -> R<'a, ()> {
+        let target = if by_ref {
+            let PNode::Ref(_, pointee) = self.node(lt)? else {
+                return Err(malformed("a by-reference binding without a reference type"));
+            };
+            Some(pointee)
+        } else {
+            None
+        };
         match self.home(cc, &mut code.slots, p)? {
             Home::Reg(r) => {
-                if by_ref {
-                    self.emit(code, cc, Op::Borrow { dst: r, src: pl, meta: Meta::Keep });
+                if let Some(pointee) = target {
+                    self.emit_borrow(code, cc, r, pl, Meta::Keep, pointee)?;
                 } else {
                     let ty = self.ty(code, lt)?;
                     self.emit(code, cc, Op::Load { dst: r, src: pl, ty });
@@ -1539,9 +1547,9 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             }
             Home::Slot(_) => {
                 let local = self.local_place(cc, code, p)?;
-                if by_ref {
+                if let Some(pointee) = target {
                     let b = self.reg(cc, Kind::V);
-                    self.emit(code, cc, Op::Borrow { dst: b, src: pl, meta: Meta::Keep });
+                    self.emit_borrow(code, cc, b, pl, Meta::Keep, pointee)?;
                     let ty = self.ty(code, lt)?;
                     self.emit(code, cc, Op::Store { place: local, src: b, ty });
                 } else {
@@ -1663,6 +1671,31 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         }
         self.patch(code, cc, done);
         Ok(dst)
+    }
+
+    pub(super) fn pointee_align(&mut self, pointee: PTy) -> R<'a, u8> {
+        if matches!(self.node(pointee)?, PNode::Foreign(..)) {
+            return Ok(0);
+        }
+        let (mut cx, layout) = self.cx();
+        Ok(layout.place_align(pointee, &mut cx)?)
+    }
+
+    fn emit_borrow<A: Allocator + Clone>(
+        &mut self, code: &mut Code<A>, cc: &mut Cc<'w, '_>, dst: Reg, src: Reg, meta: Meta, pointee: PTy,
+    ) -> R<'a, ()> {
+        let align = self.pointee_align(pointee)?;
+        self.emit(code, cc, Op::Borrow { dst, src, meta, pointee, align });
+        Ok(())
+    }
+
+    /// A projection must retain the alignment of the dereferenced type.
+    fn emit_deref<A: Allocator + Clone>(
+        &mut self, code: &mut Code<A>, cc: &mut Cc<'w, '_>, dst: Reg, src: Reg, pointee: PTy,
+    ) -> R<'a, ()> {
+        let align = self.pointee_align(pointee)?;
+        self.emit(code, cc, Op::Deref { dst, src, align });
+        Ok(())
     }
 
     /// The type facts of `t`, kept in the code's table.
@@ -2106,27 +2139,28 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 }
                 cc.rs.push(dst);
             }
-            C::Ref(_) => {
+            C::Ref(_, operand) => {
+                let pointee = self.final_ty_c(cc, operand)?;
                 let src = self.pop_r(cc)?;
                 let dst = self.reg(cc, Kind::V);
-                self.emit(code, cc, Op::Borrow { dst, src, meta: Meta::Keep });
+                self.emit_borrow(code, cc, dst, src, Meta::Keep, pointee)?;
                 cc.rs.push(dst);
             }
             C::RawRef(_) => {
                 let src = self.pop_r(cc)?;
                 let dst = self.reg(cc, Kind::V);
-                self.emit(code, cc, Op::Borrow { dst, src, meta: Meta::Raw });
+                self.emit(code, cc, Op::RawBorrow { dst, src });
                 cc.rs.push(dst);
             }
             C::Deref(e) => {
                 let Expr::Unary { operand, .. } = self.expr_c(cc, e)? else { return Err(malformed("a deref task")) };
                 let t = self.final_ty_c(cc, operand)?;
-                if !matches!(self.node(t)?, PNode::Ref(..) | PNode::Ptr(..)) {
+                let (PNode::Ref(_, pointee) | PNode::Ptr(_, pointee)) = self.node(t)? else {
                     return Err(unsupported("an overloaded `*` in a constant (a const trait)"));
-                }
+                };
                 let src = self.pop_r(cc)?;
                 let dst = self.reg(cc, Kind::P);
-                self.emit(code, cc, Op::Deref { dst, src });
+                self.emit_deref(code, cc, dst, src, pointee)?;
                 cc.rs.push(dst);
             }
             C::Field(e) => {
@@ -2598,7 +2632,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                     }
                     Some(Def::Static(k, m)) => {
                         let sk = code.statics.len() as u32;
-                        code.statics.push((k, m == Mutbl::Mut));
+                        code.statics.push((k, m == Mutbl::Mut, t));
                         let dst = self.reg(cc, Kind::P);
                         self.emit(code, cc, Op::Static { dst, k: sk });
                         cc.rs.push(dst);
@@ -2745,9 +2779,9 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                     cc.tasks.push(C::Call(e));
                     if matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) {
                         // [expr.cmp.place]: comparison operators implicitly borrow both operands.
-                        cc.tasks.push(C::Ref(e));
+                        cc.tasks.push(C::Ref(e, rhs));
                         cc.tasks.push(C::Eval(rhs, Mode::Place));
-                        cc.tasks.push(C::Ref(e));
+                        cc.tasks.push(C::Ref(e, lhs));
                         cc.tasks.push(C::Eval(lhs, Mode::Place));
                     } else {
                         cc.tasks.push(C::Eval(rhs, Mode::Value));
@@ -2772,7 +2806,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                     // [expr.compound-assign.trait]: `a += b` is `AddAssign::add_assign(&mut a, b)`.
                     cc.tasks.push(C::Call(e));
                     cc.tasks.push(C::Eval(rhs, Mode::Value));
-                    cc.tasks.push(C::Ref(e));
+                    cc.tasks.push(C::Ref(e, lhs));
                     cc.tasks.push(C::Eval(lhs, Mode::Place));
                 } else {
                     // Both primitive: the modifying operand first (the Reference, "Compound assignment").
@@ -2784,7 +2818,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 }
             }
             Expr::Ref { operand, .. } | Expr::OutRef { operand } => {
-                cc.tasks.push(C::Ref(e));
+                cc.tasks.push(C::Ref(e, operand));
                 cc.tasks.push(C::Eval(operand, Mode::Place));
             }
             Expr::Cast { operand, .. } => {
@@ -3022,7 +3056,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             Meta::Keep
         };
         let self_ref = self.reg(cc, Kind::V);
-        self.emit(code, cc, Op::Borrow { dst: self_ref, src: place, meta });
+        self.emit_borrow(code, cc, self_ref, place, meta, ty)?;
         let regs = self.arg_regs(cc, code, &[(self_ref, self_ref_ty)])?;
         let k = u32::try_from(code.calls.len()).map_err(|_| malformed("too many calls in a constant"))?;
         let ret_ref = match call_kind {
@@ -3045,7 +3079,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             }
         };
         let dst = self.reg(cc, Kind::P);
-        self.emit(code, cc, Op::Deref { dst, src: ret_ref });
+        self.emit_deref(code, cc, dst, ret_ref, next)?;
         Ok(dst)
     }
 
@@ -3074,17 +3108,23 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                         _ => self.as_value(cc, code, out, ty)?,
                     };
                     let dst = self.reg(cc, Kind::P);
-                    self.emit(code, cc, Op::Deref { dst, src });
+                    self.emit_deref(code, cc, dst, src, next)?;
                     dst
                 }
                 AdjustKind::Deref { overloaded: Some(mutbl) } => self.overloaded_deref(cc, code, out, ty, next, mutbl)?,
-                AdjustKind::Borrow { .. } => {
+                AdjustKind::Borrow { raw: true, .. } => {
+                    let src = self.as_place(cc, code, out, ty)?;
+                    let dst = self.reg(cc, Kind::V);
+                    self.emit(code, cc, Op::RawBorrow { dst, src });
+                    dst
+                }
+                AdjustKind::Borrow { raw: false, .. } => {
                     let src = self.as_place(cc, code, out, ty)?;
                     let unsized_ = matches!(self.node(ty)?, PNode::Str | PNode::Slice(_));
-                    let thin = match self.node(next)? {
-                        PNode::Ref(_, p) | PNode::Ptr(_, p) => !layout::is_unsized(self.world, self.ground, p, self.alloc)?,
-                        _ => false,
+                    let (PNode::Ref(_, pointee) | PNode::Ptr(_, pointee)) = self.node(next)? else {
+                        return Err(malformed("a borrow adjustment without a pointer type"));
                     };
+                    let thin = !layout::is_unsized(self.world, self.ground, pointee, self.alloc)?;
                     let meta = if thin {
                         Meta::Drop
                     } else if unsized_ {
@@ -3093,7 +3133,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                         Meta::Keep
                     };
                     let dst = self.reg(cc, Kind::V);
-                    self.emit(code, cc, Op::Borrow { dst, src, meta });
+                    self.emit_borrow(code, cc, dst, src, meta, pointee)?;
                     dst
                 }
                 AdjustKind::ReifyFnPointer => self.reify(code, cc, ty)?,
@@ -3362,7 +3402,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 let e = self.enum_facts(code, et)?;
                 let ty = self.ty(code, et)?;
                 let place = self.reg(cc, Kind::P);
-                self.emit(code, cc, Op::Deref { dst: place, src: v });
+                self.emit_deref(code, cc, place, v, et)?;
                 let dst = self.reg(cc, Kind::V);
                 let k = code.discr_ops.len() as u32;
                 code.discr_ops.push(DiscrOp { e, ty, bits });
@@ -3437,7 +3477,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 if through {
                     let v = self.as_value(cc, code, pl, t)?;
                     let q = self.reg(cc, Kind::P);
-                    self.emit(code, cc, Op::Deref { dst: q, src: v });
+                    self.emit_deref(code, cc, q, v, inner)?;
                     work.push(P::Pat { p, place: q, ty: inner, fail });
                     continue;
                 }
@@ -3494,7 +3534,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                     let (PNode::Ref(_, it) | PNode::Ptr(_, it)) = node else { return Err(malformed("a reference pattern of a type that is not a reference")) };
                     let v = self.as_value(cc, code, pl, t)?;
                     let q = self.reg(cc, Kind::P);
-                    self.emit(code, cc, Op::Deref { dst: q, src: v });
+                    self.emit_deref(code, cc, q, v, it)?;
                     work.push(P::Pat { p: inner, place: q, ty: it, fail });
                 }
                 Pat::Lit(_) | Pat::NegLit(_) => {
@@ -3795,7 +3835,7 @@ fn shape<'a>(task: C, typed: &Typed<'_>) -> R<'a, (u32, bool)> {
         C::Adjust(..)
         | C::Unary(_)
         | C::Cast(_)
-        | C::Ref(_)
+        | C::Ref(..)
         | C::RawRef(_)
         | C::Deref(_)
         | C::Field(_)

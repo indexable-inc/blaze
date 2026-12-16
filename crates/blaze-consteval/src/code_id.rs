@@ -79,6 +79,39 @@ fn next_code_token<'t>(tokens: &mut impl Iterator<Item = &'t str>) -> Option<Opt
     Some(word)
 }
 
+/// A matcher sees every token, including attributes and nested invocations.
+/// Only an adjacent identifier, bang and opening delimiter start a token tree.
+#[derive(Default)]
+struct MacroNesting {
+    arguments: usize,
+    identifier: bool,
+    bang: bool,
+}
+
+impl MacroNesting {
+    fn next<'t>(&mut self, tokens: &mut impl Iterator<Item = &'t str>) -> Option<Option<&'t str>> {
+        let word = if self.arguments == 0 { next_code_token(tokens)? } else { tokens.next() };
+        let Some(word) = word else { return Some(None) };
+        if matches!(word, "(" | "[" | "{") && (self.bang || self.arguments != 0) {
+            self.arguments += 1;
+        } else if matches!(word, ")" | "]" | "}") {
+            self.arguments = self.arguments.saturating_sub(1);
+        }
+        self.bang = self.identifier && word == "!";
+        self.identifier = word.starts_with("r#")
+            || (word.starts_with(|c: char| c == '_' || c.is_alphabetic())
+                && !matches!(word,
+                    "if" | "else" | "while" | "for" | "loop" | "match" | "return" | "break"
+                    | "continue" | "in" | "as" | "let" | "mut" | "ref" | "const" | "static"
+                    | "unsafe" | "async" | "move" | "yield" | "where" | "fn" | "type" | "pub"
+                    | "use" | "mod" | "struct" | "enum" | "trait" | "impl" | "extern"
+                    | "crate" | "box" | "await" | "dyn" | "true" | "false" | "self" | "Self"
+                    | "super" | "become" | "do" | "try" | "_"
+                ));
+        Some(Some(word))
+    }
+}
+
 /// Conservative name graph for host reads introduced by macros. Only a
 /// body call can demand a deferred expansion. References in a template or
 /// renamed import carry that demand transitively, including through cycles.
@@ -185,9 +218,9 @@ impl<'a> DeferredReads<'a> {
     ) -> Option<()> {
         let mut tokens = tokens.peekable();
         let mut previous = "";
-        let mut arguments = 0usize;
+        let mut nesting = MacroNesting::default();
         let mut in_use = false;
-        while let Some(word) = next_code_token(&mut tokens)? {
+        while let Some(word) = nesting.next(&mut tokens)? {
             // A held block has no crate-level decls. Read its imports from
             // the current tokens, including grouped and chained renames.
             // Keep scanning the entire tree: calls may precede the import.
@@ -203,20 +236,11 @@ impl<'a> DeferredReads<'a> {
                 _ => {}
             }
             let word = word.strip_prefix("r#").unwrap_or(word);
-            let before = previous;
             previous = word;
-            if matches!(word, "(" | "[" | "{") && (before == "!" || arguments != 0) {
-                arguments += 1;
-            } else if matches!(word, ")" | "]" | "}") {
-                arguments = arguments.saturating_sub(1);
-            }
-            // An identifier passed to a macro can itself become a call in
-            // the expansion, including when the identifier is an alias.
-            if tokens.peek() != Some(&"!") {
-                if arguments == 0 || !matches!(before, "(" | "[" | "{" | "," | ":")
-                    || !matches!(tokens.peek().copied(), Some("," | ")" | "]" | "}"))
-                    || !word.starts_with(|c: char| c == '_' || c.is_alphabetic())
-                {
+            // Even the name in a nested literal call can be captured and
+            // re-invoked with a different argument by the outer matcher.
+            if nesting.arguments != 0 {
+                if !word.starts_with(|c: char| c == '_' || c.is_alphabetic()) {
                     continue;
                 }
                 // A forwarded env builtin can only observe the hashed inventory.
@@ -227,6 +251,8 @@ impl<'a> DeferredReads<'a> {
                     self.opaque(template?)?;
                     continue;
                 }
+            } else if tokens.peek() != Some(&"!") {
+                continue;
             }
             if let Some(caller) = template {
                 self.alias(word, caller)?;
@@ -265,13 +291,16 @@ pub fn macro_inputs<'t, 'a>(
 ) -> Option<MacroInputs<'a>> {
     let mut tokens = tokens.peekable();
     let mut reads = MacroInputs(Vec::new(), alloc);
-    while let Some(word) = next_code_token(&mut tokens)? {
+    let mut nesting = MacroNesting::default();
+    while let Some(word) = nesting.next(&mut tokens)? {
         let name = word.strip_prefix("r#").unwrap_or(word);
         if !matches!(name, "include" | "include_str" | "include_bytes" | "env" | "option_env")
             || tokens.peek() != Some(&"!")
         {
             continue;
         }
+        // The literal parser consumes the balanced call as a unit.
+        nesting.identifier = false;
         tokens.next()?;
         let open = tokens.next()?;
         let close = if open == "(" {
@@ -570,6 +599,71 @@ mod tests {
         let mut calls = DeferredReads::new(alloc);
         calls.body(["fn", "include", "(", "env", ":", "Env", ")", "{", "env", ".", "include", "(", ")", "}"].into_iter()).unwrap();
         assert!(calls.body(["forward", "!", "(", "include_bytes", ",", "\"file\"", ")"].into_iter()).is_none());
+    }
+
+    #[test]
+    fn forwarded_names_do_not_depend_on_matcher_separators() {
+        let alloc = blaze_own::testing::heap().alloc();
+        for separator in [";", "=>", "=", "@", "|", "::"] {
+            let tokens = ["invoke", "!", "(", "include_str", separator, "\"data.txt\"", ")"];
+            assert!(DeferredReads::new(alloc).body(tokens.into_iter()).is_none());
+            let mut reads = DeferredReads::new(alloc);
+            reads.body(["invoke", "!", "{", "[", separator, "r#load", separator, "]", "}"].into_iter()).unwrap();
+            reads.alias("include_bytes", "load").unwrap();
+            assert!(reads.complete().is_none());
+        }
+        let attr = ["invoke", "!", "(", "#", "[", "flag", "]", "r#include_bytes", ";", "\"x\"", ")"];
+        assert!(DeferredReads::new(alloc).body(attr.into_iter()).is_none());
+        let mut wrapper = DeferredReads::new(alloc);
+        wrapper.template("wrapper", ["invoke", "!", "(", "@", "r#env", ";", "\"KEY\"", ")"].into_iter()).unwrap();
+        wrapper.body(["wrapper", "!", "(", ")"].into_iter()).unwrap();
+        assert!(wrapper.complete().is_none());
+
+        let nested = ["outer", "!", "(", "r#include_str", "!", "(", "\"data.txt\"", ")", ";", "\"env\"", ")"];
+        assert!(DeferredReads::new(alloc).body(nested.into_iter()).is_none());
+        let direct = ["r#include_str", "!", "(", "\"data.txt\"", ")"];
+        let mut reads = DeferredReads::new(alloc);
+        reads.body(direct.into_iter()).unwrap();
+        assert!(reads.complete().is_some());
+        assert!(matches!(&*macro_inputs(direct.into_iter(), alloc).unwrap(),
+            [MacroInput::Include(path)] if path.as_str() == "data.txt"));
+    }
+
+    #[test]
+    fn nested_invocations_and_doc_attributes_are_matcher_input() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let nested = ["m", "!", "(", "include_str", "!", "(", "\"a\"", ")", ";", "\"b\"", ")"];
+        assert!(DeferredReads::new(alloc).body(nested.into_iter()).is_none());
+        let alias = ["m", "!", "(", "load", "!", "(", "\"a\"", ")", ";", "\"b\"", ")"];
+        let mut reads = DeferredReads::new(alloc);
+        reads.body(alias.into_iter()).unwrap();
+        reads.alias("include_str", "load").unwrap();
+        assert!(reads.complete().is_none());
+        let doc = ["m", "!", "(", "#", "[", "doc", "=", "include_str", "!", "(", "\"x\"", ")", "]", ")"];
+        assert!(DeferredReads::new(alloc).body(doc.into_iter()).is_none());
+        assert!(matches!(&*macro_inputs(doc.into_iter(), alloc).unwrap(),
+            [MacroInput::Include(path)] if path.as_str() == "x"));
+    }
+
+    #[test]
+    fn weak_keyword_macro_names_can_forward_includes() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let tokens = ["union", "!", "(", "include_str", ",", "\"x\"", ")"];
+        assert!(DeferredReads::new(alloc).body(tokens.into_iter()).is_none());
+    }
+
+    #[test]
+    fn unary_negation_does_not_start_macro_arguments() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let tokens = [
+            "let", "include_str", "=", "false", ";",
+            "let", "result", "=", "!", "(", "include_str", "&&", "true", ")", ";",
+            "return", "!", "(", "include_str", "&&", "true", ")", ";",
+        ];
+        let mut reads = DeferredReads::new(alloc);
+        reads.body(tokens.into_iter()).unwrap();
+        reads.body(["macro_rules", "!", "foo", "{", "include_str", "}"].into_iter()).unwrap();
+        assert!(reads.complete().is_some());
     }
 
     #[test]

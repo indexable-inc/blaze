@@ -347,6 +347,7 @@ pub struct World {
     adt_names: Vec<(String, ItemKey)>,
     adts: Vec<AdtRow>,
     reprs: Vec<(ItemKey, PNode)>,
+    packed: Vec<ItemKey>,
     discs: Vec<((ItemKey, u32), ItemKey)>,
     kinds: Vec<(ItemKey, FnKind)>,
     texts: Vec<(ItemKey, String)>,
@@ -439,6 +440,7 @@ impl World {
             adt_names: Vec::new_in(heap()),
             adts: Vec::new_in(heap()),
             reprs: Vec::new_in(heap()),
+            packed: Vec::new_in(heap()),
             discs: Vec::new_in(heap()),
             kinds: Vec::new_in(heap()),
             texts: Vec::new_in(heap()),
@@ -477,6 +479,11 @@ impl World {
     /// generic parameters, so it applies at every argument).
     pub fn drop_impl_on(&mut self, adt: ItemKey) {
         self.drop_impls.push(adt);
+    }
+
+    /// Give a fixture struct byte-packed fields, as in core's unaligned pointer wrapper.
+    pub fn packed_is(&mut self, adt: ItemKey) {
+        self.packed.push(adt);
     }
 
     /// ADT `adt` is core's `ManuallyDrop` (`#[lang = "manually_drop"]`) in this world.
@@ -1150,7 +1157,8 @@ impl LayoutFacts for World {
             PNode::Uint(u) => IntRepr::Unsigned(u),
             _ => panic!("a repr that is not an integer"),
         });
-        Ok(ReprAttrs { int, hide_niche: self.cells.contains(&key), ..ReprAttrs::RUST })
+        let packed = self.packed.contains(&key).then_some(0);
+        Ok(ReprAttrs { int, packed, hide_niche: self.cells.contains(&key), ..ReprAttrs::RUST })
     }
 
     /// From the explicit discriminant's record (the machine makes it a need before it asks).
