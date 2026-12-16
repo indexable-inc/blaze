@@ -13,9 +13,9 @@ use blaze_text::Writes;
 
 use crate::{ArenaGuard, Encoded};
 use crate::dsl::{
-    DotfileSpec, FirewallPortSpec, HomeSpec, ServiceSpec, SystemSpec,
+    DotfileSpec, FirewallPortSpec, HomeSpec, PkgSpec, ServiceSpec, SystemSpec,
 };
-use crate::lock::VerifiedEnvLock;
+use crate::lock::{EnvVar, VerifiedEnvLock};
 use crate::types::{
     Digest32, EnvError, FileMode, GenerationId, HostPlatform, LayerKind, LockDigest, SystemDigest,
 };
@@ -73,9 +73,24 @@ pub enum FirewallChange {
     Revoke(FirewallPortSpec),
 }
 
+// Preserve the evaluated target independently of the public CLI fields.
+// A lock seal alone cannot establish which rows the spec requested.
+#[derive(PartialEq, Eq, Debug)]
+struct SwitchIdentity<'a> {
+    layer: LayerKind,
+    platform: HostPlatform,
+    target_system_blake3: SystemDigest,
+    target_services_hash: Digest32,
+    target_dotfiles_hash: Digest32,
+    blaze_version: &'a str,
+    packages: ArenaGuard<'a, PkgSpec<'a>>,
+    vars: &'a [EnvVar<'a>],
+}
+
 /// Exact minimal declarative state diff computed between two generations.
 #[derive(PartialEq, Eq, Debug)]
 pub struct SwitchPlan<'a> {
+    identity: SwitchIdentity<'a>,
     pub layer: LayerKind,
     pub platform: HostPlatform,
     pub target_system_blake3: SystemDigest,
@@ -89,22 +104,17 @@ pub struct SwitchPlan<'a> {
     pub bare_metal_changed: bool,
 }
 
-impl SwitchPlan<'_> {
+impl<'a> SwitchPlan<'a> {
     // Build directly into the result the CLI consumes so no allocator conversion
     // or second copy of the change lists is needed.
-    fn new(
-        layer: LayerKind,
-        platform: HostPlatform,
-        target_system_blake3: SystemDigest,
-        target_services_hash: Digest32,
-        target_dotfiles_hash: Digest32,
-    ) -> Self {
+    fn new(identity: SwitchIdentity<'a>) -> Self {
         Self {
-            layer,
-            platform,
-            target_system_blake3,
-            target_services_hash,
-            target_dotfiles_hash,
+            layer: identity.layer,
+            platform: identity.platform,
+            target_system_blake3: identity.target_system_blake3,
+            target_services_hash: identity.target_services_hash,
+            target_dotfiles_hash: identity.target_dotfiles_hash,
+            identity,
             dotfiles: ArenaGuard::new(),
             services: ArenaGuard::new(),
             darwin_defaults: ArenaGuard::new(),
@@ -191,6 +201,20 @@ fn diff_services<'a>(
     Ok(())
 }
 
+// Each layer must request at most one row per lock key, even before composition.
+fn layer_packages<'a>(
+    rows: &[PkgSpec<'a>],
+) -> Result<ArenaGuard<'a, PkgSpec<'a>>, EnvError> using alloc: Alloc<'a> {
+    let mut packages = ArenaGuard::try_from_slice(rows)?;
+    packages.as_mut_slice().sort_unstable_by_key(|pkg| (pkg.name, pkg.target));
+    if packages.as_slice().windows(2).any(|pair| {
+        pair[0].name == pair[1].name && pair[0].target == pair[1].target
+    }) {
+        return Err(EnvError::InvalidLedger { what: "duplicate package and target in one layer" });
+    }
+    Ok(packages)
+}
+
 /// Computes the exact minimal declarative diff for a standalone [`HomeSpec`] switch.
 pub fn diff_home_specs<'a>(
     platform: HostPlatform,
@@ -198,13 +222,17 @@ pub fn diff_home_specs<'a>(
     next: &HomeSpec<'a>,
     arena: Arena<'a>,
 ) -> Result<SwitchPlan<'a>, EnvError> {
-    let mut plan = SwitchPlan::new(
-        LayerKind::Home,
+    let packages = with alloc = arena.alloc() { layer_packages(next.packages.as_slice()) }?;
+    let mut plan = SwitchPlan::new(SwitchIdentity {
+        layer: LayerKind::Home,
         platform,
-        next.system_digest(),
-        next.services_hash(),
-        next.dotfiles_hash(),
-    );
+        target_system_blake3: next.system_digest(),
+        target_services_hash: next.services_hash(),
+        target_dotfiles_hash: next.dotfiles_hash(),
+        blaze_version: next.blaze_version,
+        packages,
+        vars: arena.try_put_slice(next.vars.as_slice()).map_err(|_| EnvError::AllocFailed)?,
+    });
     let prev_dots = prev.map_or(&[][..], |h| h.dotfiles.as_slice());
     let prev_svcs = prev.map_or(&[][..], |h| h.services.as_slice());
     with alloc = arena.alloc() { diff_dotfiles(prev_dots, next.dotfiles.as_slice(), &mut plan.dotfiles) }?;
@@ -223,13 +251,40 @@ pub fn diff_system_specs<'a>(
 ) -> Result<SwitchPlan<'a>, EnvError> {
     // Host settings cannot be transferred or undone across different targets.
     let prev = prev.filter(|prior| prior.platform == next.platform);
-    let mut plan = SwitchPlan::new(
-        LayerKind::System,
-        next.platform,
-        next.system_digest(),
-        next.services_hash(),
-        next.dotfiles_hash(),
-    );
+    let mut packages = with alloc = arena.alloc() { layer_packages(next.packages.as_slice()) }?;
+    let mut blaze_version = next.blaze_version;
+    let mut vars: &[EnvVar<'a>] = &[];
+    if let Some(home) = &next.embedded_home {
+        if !home.blaze_version.is_empty() {
+            if !blaze_version.is_empty() && blaze_version != home.blaze_version {
+                return Err(EnvError::InvalidLedger { what: "conflicting system and home Blaze pins" });
+            }
+            blaze_version = home.blaze_version;
+        }
+        let home_packages = with alloc = arena.alloc() { layer_packages(home.packages.as_slice()) }?;
+        // A shared package has one lock row. Conflicting requirements for
+        // the same name and target remain distinct and fail validation.
+        let system_len = packages.len();
+        for &pkg in home_packages.as_slice() {
+            let system = &packages.as_slice()[..system_len];
+            let shared = system.binary_search_by_key(&(pkg.name, pkg.target), |p| (p.name, p.target))
+                .is_ok_and(|i| system[i] == pkg);
+            if !shared {
+                with alloc = arena.alloc() { packages.append(pkg) }?;
+            }
+        }
+        vars = arena.try_put_slice(home.vars.as_slice()).map_err(|_| EnvError::AllocFailed)?;
+    }
+    let mut plan = SwitchPlan::new(SwitchIdentity {
+        layer: LayerKind::System,
+        platform: next.platform,
+        target_system_blake3: next.system_digest(),
+        target_services_hash: next.services_hash(),
+        target_dotfiles_hash: next.dotfiles_hash(),
+        blaze_version,
+        packages,
+        vars,
+    });
 
     // 1. System services.
     let prev_svcs = prev.map_or(&[][..], |s| s.services.as_slice());
@@ -341,6 +396,15 @@ impl<'a> VerifiedSwitch<'a> {
         plan: SwitchPlan<'a>,
         lock: &VerifiedEnvLock<'a>,
     ) -> Result<VerifiedSwitch<'a>, EnvError> {
+        let identity = &plan.identity;
+        if plan.layer != identity.layer
+            || plan.platform != identity.platform
+            || plan.target_system_blake3 != identity.target_system_blake3
+            || plan.target_services_hash != identity.target_services_hash
+            || plan.target_dotfiles_hash != identity.target_dotfiles_hash
+        {
+            return Err(EnvError::InvalidLedger { what: "switch identity changed after diff" });
+        }
         let locked_manifest = lock.lock().manifest_digest;
         if locked_manifest.0 != plan.target_system_blake3.0 {
             return Err(EnvError::StaleRepoLockfile {
@@ -358,6 +422,7 @@ impl<'a> VerifiedSwitch<'a> {
         {
             return Err(EnvError::InvalidLedger { what: "invalid switch layer or Blaze target" });
         }
+        lock.validate_rows(identity.blaze_version, identity.packages.as_slice(), identity.vars)?;
         Ok(VerifiedSwitch { plan, lock_digest: lock.lock_digest() })
     }
 

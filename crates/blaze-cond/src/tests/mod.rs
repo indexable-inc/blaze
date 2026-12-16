@@ -556,7 +556,7 @@ fn printed_pairs_round_trip_without_interpreting_source_escapes() {
     crate::isop::write_atom(&space, Var::new(0), "pkg", &mut text).unwrap();
     assert_eq!(cfg::lone_atom(&text), Ok(Some(atom)));
     assert_eq!(cfg::holds(&text, |a| a == atom), Ok(true));
-    for bad in [r#"x = "\x61""#, "x = r##\"a\"#", "x = r#\"a\"##"] {
+    for bad in [r#"x = "\x80""#, "x = r##\"a\"#", "x = r#\"a\"##"] {
         assert!(cfg::parse(arena, bad).is_err());
         assert!(cfg::holds(bad, |_| true).is_err());
     }

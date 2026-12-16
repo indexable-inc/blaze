@@ -11,9 +11,9 @@ use std::{
     ffi::{OsStr, c_long},
     fs::OpenOptions,
     io::{Error, ErrorKind},
-    os::unix::{ffi::OsStrExt as _, fs::OpenOptionsExt as _, process::CommandExt as _},
+    os::unix::{ffi::OsStrExt as _, fs::OpenOptionsExt as _, process::CommandExt},
     path::Path,
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
 
@@ -56,6 +56,7 @@ const _: [(); RUSAGE_BYTES] = [(); std::mem::size_of::<Rusage>()];
 const WNOHANG: i32 = 1;
 const SIGKILL: i32 = 9;
 const ESRCH: i32 = 3;
+const ECHILD: i32 = 10;
 
 unsafe extern "C" {
     fn wait4(pid: i32, status: *mut i32, options: i32, rusage: *mut Rusage) -> i32;
@@ -70,7 +71,7 @@ fn rss_bytes(maxrss: c_long) -> u64 {
 
 /// The caller owns the unreaped leader. Never signal after waiting for it:
 /// once reaped, its numeric group ID can be reused by an unrelated process.
-pub(crate) fn kill_group(pid: u32) -> Result<(), String> {
+fn kill_group(pid: u32) -> Result<(), String> {
     let leader = i32::try_from(pid).map_err(|e| format!("invalid group leader {pid}: {e}"))?;
     if leader <= 1 {
         return Err(format!("invalid group leader {leader}"));
@@ -85,6 +86,49 @@ pub(crate) fn kill_group(pid: u32) -> Result<(), String> {
         return Ok(());
     }
     Err(format!("killing process group {leader}: {error}"))
+}
+
+/// Only an isolated run owns a group that cleanup can signal.
+#[derive(Clone, Copy)]
+pub(crate) enum GroupMode {
+    Inherited,
+    Isolated,
+}
+
+/// Signal before reaping, even if the leader exited while a descendant held a pipe.
+/// The leader may have left its group, so even a successful group kill is insufficient.
+pub(crate) fn kill_and_reap(child: &mut Child, mode: GroupMode) -> Result<(), String> {
+    let pid = child.id();
+    let group = match mode {
+        GroupMode::Inherited => Ok(()),
+        GroupMode::Isolated => kill_group(pid),
+    };
+    if let Err(e) = child.kill() {
+        if e.raw_os_error() != Some(ESRCH) && !matches!(e.kind(), ErrorKind::NotFound | ErrorKind::InvalidInput) {
+            // A live leader could block wait indefinitely after a failed signal.
+            return Err(match group {
+                Ok(()) => format!("killing leader {pid}: {e}"),
+                Err(cause) => format!("{cause}; killing leader {pid}: {e}"),
+            });
+        }
+    }
+    match (group, child.wait()) {
+        (result, Ok(_)) => result,
+        (Ok(()), Err(e)) => Err(format!("reaping {pid}: {e}")),
+        (Err(group_error), Err(e)) => Err(format!("{group_error}; reaping {pid}: {e}")),
+    }
+}
+
+/// ECHILD means we no longer own this PID. On other wait failures the
+/// unreaped child still pins the group ID, so we can safely stop the run.
+pub(crate) fn wait_error(child: &mut Child, error: Error, mode: GroupMode) -> Error {
+    if error.raw_os_error() == Some(ECHILD) {
+        return error;
+    }
+    match kill_and_reap(child, mode) {
+        Ok(()) => error,
+        Err(cleanup) => Error::other(format!("{error}; {cleanup}")),
+    }
 }
 
 /// One run that ended by itself.
@@ -158,13 +202,12 @@ pub fn run_logged<E: AsRef<OsStr>>(argv: &[String], cwd: &Path, env: &[(&str, E)
         } else if got < 0 {
             let error = Error::last_os_error();
             if error.kind() != ErrorKind::Interrupted {
-                return Err(format!("wait4({pid}): {error}"));
+                return Err(format!("wait4({pid}): {}", wait_error(&mut child, error, GroupMode::Isolated)));
             }
         }
         let remaining = limit.saturating_sub(began.elapsed());
         if remaining.is_zero() {
-            kill_group(child.id())?;
-            child.wait().map_err(|e| format!("reaping {pid} after timeout: {e}"))?;
+            kill_and_reap(&mut child, GroupMode::Isolated).map_err(|e| format!("after timeout: {e}"))?;
             return Ok(Ended::TimedOut { after: limit });
         }
         std::thread::sleep(POLL.min(remaining));
@@ -207,6 +250,32 @@ mod tests {
     }
 
     #[test]
+    fn wait_failure_only_stops_an_owned_group() {
+        let mut child = Command::new("/bin/sh").args(["-c", "exit 3"]).process_group(0).spawn().unwrap();
+        let lost = wait_error(&mut child, Error::from_raw_os_error(ECHILD), GroupMode::Isolated);
+        assert_eq!(child.wait().unwrap().code(), Some(3));
+        assert_eq!(lost.raw_os_error(), Some(ECHILD));
+
+        let mut child = Command::new("/bin/sleep").arg("30").process_group(0).spawn().unwrap();
+        let failed = wait_error(&mut child, Error::new(ErrorKind::InvalidInput, "wait failed"), GroupMode::Isolated);
+        assert_eq!(failed.kind(), ErrorKind::InvalidInput);
+        assert!(!child.try_wait().unwrap().unwrap().success());
+    }
+
+    #[test]
+    fn cleanup_kills_the_leader_even_when_its_group_is_gone() {
+        use std::os::unix::process::ExitStatusExt;
+
+        // Inheriting our group gives the same state as leaving an empty group:
+        // -pid names no group, but the child itself is still running.
+        for mode in [GroupMode::Isolated, GroupMode::Inherited] {
+            let mut child = Command::new("/bin/sleep").arg("2").spawn().unwrap();
+            kill_and_reap(&mut child, mode).unwrap();
+            assert_eq!(child.try_wait().unwrap().unwrap().signal(), Some(SIGKILL));
+        }
+    }
+
+    #[test]
     fn the_deadline_kills_the_whole_group() {
         for (name, script) in [
             ("slow", "sleep 30 & echo $! > pid; wait"),
@@ -221,9 +290,9 @@ mod tests {
             assert_eq!(ran, Ended::TimedOut { after: Duration::from_millis(300) }, "{name}");
             assert!(started.elapsed() < Duration::from_secs(10), "{name}");
             let grandchild: i32 = std::fs::read_to_string(dir.path().join("pid")).unwrap().trim().parse().unwrap();
-            let gone = Instant::now() + Duration::from_secs(5);
+            let signaled = Instant::now();
             // Bounded: five seconds for the kernel to deliver the kill.
-            while alive(grandchild) && Instant::now() < gone {
+            while alive(grandchild) && signaled.elapsed() < Duration::from_secs(5) {
                 std::thread::sleep(Duration::from_millis(10));
             }
             assert!(!alive(grandchild), "{name}: the grandchild {grandchild} outlived the kill of its group");
