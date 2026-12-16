@@ -532,10 +532,12 @@ pub fn build_initial_stack<'a>(
             return Err(ElfError::StackOverflow);
         }
     }
-    // All operands are now bounded by MAX_INITIAL_STACK_BYTES.
-    let random_offset = (strings_len + PLATFORM.len() + 15) & !15usize;
-    let data_len = random_offset + params.random_bytes.len();
-    let total_bytes = header_bytes + data_len;
+    let random_offset = header_bytes.checked_add(strings_len)
+        .and_then(|n| n.checked_add(PLATFORM.len()))
+        .and_then(|n| n.checked_add(15))
+        .ok_or(ElfError::StackOverflow)? & !15usize;
+    let total_bytes = random_offset.checked_add(params.random_bytes.len())
+        .ok_or(ElfError::StackOverflow)?;
     if total_bytes > MAX_INITIAL_STACK_BYTES {
         return Err(ElfError::StackOverflow);
     }
@@ -590,7 +592,7 @@ pub fn build_initial_stack<'a>(
         stack.push(0);
     }
     stack.extend_from_slice(PLATFORM);
-    stack.resize(header_bytes + random_offset, 0);
+    stack.resize(random_offset, 0);
     stack.extend_from_slice(&params.random_bytes);
 
     Ok((start_sp, stack))

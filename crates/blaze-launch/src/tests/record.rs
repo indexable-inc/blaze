@@ -117,7 +117,7 @@ fn owned(tape: &Tape) -> Owned {
         0..=2 => What::Code,
         _ => What::Static { mutable: tape.bool("mutable"), thread_local: tape.bool("thread local") },
     };
-    let bytes: Vec<u8> = (0..8 + pick(tape, 300, "bytes")).map(|at| at as u8).collect();
+    let bytes: Vec<u8> = (0..8 + pick(tape, 300, "bytes")).map(|at| at.to_le_bytes()[0]).collect();
     let places: Vec<(u8, String)> = (0..pick(tape, 6, "places"))
         .map(|at| {
             let kind = pick(tape, 3, "place kind") as u8;

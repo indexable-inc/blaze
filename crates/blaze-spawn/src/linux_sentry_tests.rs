@@ -55,10 +55,12 @@ fn build_test_elf64<'a>(
     let phoff = u64::try_from(ELF64_EHDR_SIZE).unwrap_or(64);
     let interp_bytes = interp.map(|s| s.as_bytes());
     let interp_off = ELF64_EHDR_SIZE + usize::from(phnum) * ELF64_PHDR_SIZE;
-    let interp_len = interp_bytes.map_or(0, |b| b.len() + 1);
-    let code_off = (interp_off + interp_len + 15) & !15usize;
+    let interp_len = interp_bytes.map_or(0, |b| b.len().checked_add(1).expect("ELF interpreter length"));
+    let code_off = interp_off.checked_add(interp_len)
+        .and_then(|n| n.checked_add(15))
+        .expect("aligned ELF code offset") & !15usize;
     let code = INSN_SVC_0.to_le_bytes();
-    let total_len = code_off + code.len();
+    let total_len = code_off.checked_add(code.len()).expect("ELF fixture length");
 
     let mut out = GuardedVec::from_elem(0u8, total_len);
     out[0..4].copy_from_slice(&ELF_MAGIC);

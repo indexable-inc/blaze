@@ -284,6 +284,8 @@ pub fn exit(status: c_int) -> ComptimeError {
 
 #[cfg(test)]
 mod tests {
+    #![forbid(unsafe_code)]
+
     use blaze_own::{DropWith, LinearGuard};
 
     use super::*;

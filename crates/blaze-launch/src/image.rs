@@ -727,14 +727,18 @@ impl<A: Allocator + Copy> Layer<'_, '_, A> {
         Ok(at)
     }
 
-    fn outside(&mut self, name: &str, weak: bool) -> u32 {
-        match self.image.outside.iter().position(|it| it.0 == name && it.1 == weak) {
-            Some(at) => at as u32,
-            None => {
-                self.image.outside.push((String::from(name), weak));
-                self.image.outside.len() as u32 - 1
-            }
+    fn outside(&mut self, name: &str, weak: bool) -> Result<u32, ImageError<'static>> {
+        let symbols = &mut self.image.outside;
+        let found = symbols.iter().position(|it| it.0 == name && it.1 == weak);
+        let at = found.unwrap_or(symbols.len());
+        let index = u32::try_from(at).map_err(|_| ImageError::InvalidField {
+            what: "an outside symbol index",
+            value: at as u64,
+        })?;
+        if found.is_none() {
+            symbols.push((String::from(name), weak));
         }
+        Ok(index)
     }
 
     /// What each place of `record` is, the numbers of its function and static places taken
@@ -777,7 +781,7 @@ impl<A: Allocator + Copy> Layer<'_, '_, A> {
                     }
                 }
                 Named::Extern(name) | Named::Weak(name) => {
-                    let outside = self.outside(name, matches!(named, Named::Weak(_)));
+                    let outside = self.outside(name, matches!(named, Named::Weak(_)))?;
                     let at = self.bases.outside.get(outside as usize).copied().unwrap_or(0);
                     (Bound::At(at), Class::Outside(outside))
                 }
@@ -1425,7 +1429,10 @@ impl Image {
                     within(true, value, 1, "a static")?;
                     Some(StaticAt::Data(value))
                 }
-                2 if value < tls.len() as u64 => Some(StaticAt::Tls(value as u32)),
+                2 if value < tls.len() as u64 => {
+                    let index = u32::try_from(value).map_err(|_| ImageError::StaticKind { kind, value })?;
+                    Some(StaticAt::Tls(index))
+                }
                 _ => return Err(ImageError::StaticKind { kind, value }),
             });
         }

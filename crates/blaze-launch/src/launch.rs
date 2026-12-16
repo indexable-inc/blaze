@@ -478,6 +478,18 @@ impl<A: Allocator + Copy, P: Planted<LaunchPlant>> Launch<A, P> {
         Ok(())
     }
 
+    fn take_staged(&mut self, txn: Txn) -> Result<Staged, Error> {
+        match self.staged.take() {
+            Some(staged) if staged.txn == txn => Ok(staged),
+            Some(staged) => {
+                let open = Some(staged.txn);
+                self.staged = Some(staged);
+                Err(Error::NotStaged { asked: txn, open })
+            }
+            None => Err(Error::NotStaged { asked: txn, open: None }),
+        }
+    }
+
     /// Commits the staged edit `txn`, whose ranges the driver has filled and checked: the
     /// stores that switch the program to it, then the epoch. The bodies it replaced, and its
     /// gate, become a batch that [`Launch::collect`] frees once every thread cleared it.
@@ -487,14 +499,7 @@ impl<A: Allocator + Copy, P: Planted<LaunchPlant>> Launch<A, P> {
     /// through a gate runs the new), every word to its new body. The epoch comes last, so a
     /// thread that loads it loaded it after every unlinking store.
     pub fn commit<O: Items<Write>>(&mut self, txn: Txn, out: &mut O) -> Result<Committed, Error> {
-        let staged = match self.staged.take() {
-            Some(staged) if staged.txn == txn => staged,
-            other => {
-                let open = other.as_ref().map(|it| it.txn);
-                self.staged = other;
-                return Err(Error::NotStaged { asked: txn, open });
-            }
-        };
+        let staged = self.take_staged(txn)?;
         let epoch = self.epoch + 1;
         self.epoch = epoch;
         let first = staged.first as usize;
@@ -544,14 +549,7 @@ impl<A: Allocator + Copy, P: Planted<LaunchPlant>> Launch<A, P> {
     /// Gives up the staged edit `txn`: its ranges are freed at once, since no word ever named
     /// them. The table is as it was before [`Launch::stage`].
     pub fn abort<O: Items<Write>>(&mut self, txn: Txn, out: &mut O) -> Result<(), Error> {
-        let staged = match self.staged.take() {
-            Some(staged) if staged.txn == txn => staged,
-            other => {
-                let open = other.as_ref().map(|it| it.txn);
-                self.staged = other;
-                return Err(Error::NotStaged { asked: txn, open });
-            }
-        };
+        let staged = self.take_staged(txn)?;
         let first = staged.first as usize;
         for index in first..first + staged.count as usize {
             self.free_body(index, out);

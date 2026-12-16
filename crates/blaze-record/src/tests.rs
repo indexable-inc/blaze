@@ -443,7 +443,7 @@ fn a_list_past_the_first_generation_is_stored_and_found() {
         let now = |name: &[u8]| Some(digest(value.filter(|_| name[1] == read)));
         match lookup(&store, bounds, &base, now).unwrap() {
             Found::Hit { answer, .. } => assert_eq!(answer, [read]),
-            miss => panic!("list {read} was filed and not found: {miss:?}"),
+            miss @ Found::Miss { .. } => panic!("list {read} was filed and not found: {miss:?}"),
         }
         // Placed again, it is kept where it is.
         let again = Filing::new_in(base, bounds, heap()).place(&store, &list).unwrap();

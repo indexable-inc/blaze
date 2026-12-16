@@ -187,7 +187,7 @@ fn number(tape: &Tape) -> u64 {
 }
 
 fn small(tape: &Tape) -> u32 {
-    number(tape) as u32
+    (number(tape) & u64::from(u32::MAX)) as u32
 }
 
 fn id(tape: &Tape) -> [u8; 32] {
@@ -209,7 +209,7 @@ fn slots(tape: &Tape) -> Vec<Slot> {
 
 fn owned(tape: &Tape) -> Owned {
     match pick(tape, 16, "message") {
-        16 => Owned::Image { bytes: (0..pick(tape, 300, "bytes")).map(|at| at as u8).collect() },
+        16 => Owned::Image { bytes: (0..pick(tape, 300, "bytes")).map(|at| at.to_le_bytes()[0]).collect() },
         0 => Owned::Hello {
             program: id(tape),
             pid: number(tape),
@@ -237,7 +237,7 @@ fn owned(tape: &Tape) -> Owned {
         },
         11 => Owned::Record {
             id: id(tape),
-            bytes: (0..pick(tape, 300, "bytes")).map(|at| at as u8).collect(),
+            bytes: (0..pick(tape, 300, "bytes")).map(|at| at.to_le_bytes()[0]).collect(),
         },
         12 => Owned::Statics {
             defs: (0..pick(tape, 20, "defs")).map(|_| (small(tape), id(tape))).collect(),
