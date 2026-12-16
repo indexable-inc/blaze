@@ -16,7 +16,7 @@ use crate::codedb::{
     AddItemOpts, CodeDb, CodeDbError, CodeDbLimits, HotUnverifiedResult, ItemProofStatus,
     ProofCoverageSummary, SpecChange, SpecImpactResult, UnprovenUnsafeResult,
 };
-use crate::ir::{IntSort, VerifyIr, VerifyLimits};
+use crate::ir::{FuncArity, IntSort, VerifyError, VerifyIr, VerifyLimits};
 use crate::proof_db::{
     BodyDigest, BoundsWitnessData, DigestComponent, InductiveInvariantWitnessData, InsertOutcome,
     ItemId, KernelReject, ObligationDigest, ObligationKind, ProofCert, ProofDb, ProofDbError,
@@ -44,67 +44,125 @@ fn run_leak_checked<R>(f: impl for<'id, 'a> FnOnce(&BrandedAlloc<'id, Alloc<'a>>
 
 #[test]
 fn proof_key_independent_of_callee_body_edits_and_sensitive_to_spec_and_order() {
-    run_leak_checked(|alloc| {
-        let caller_body = BodyDigest::from_bytes(b"fn caller(x) { callee_a(callee_b(x)) }");
-        let caller_spec = SpecDigest::from_bytes(b"ensures(ret >= 0)");
+    let checked = run_leak_checked(|alloc| {
+        let mut ir = LinearGuard::new(VerifyIr::new(VerifyLimits::SHIPPED), |v: VerifyIr<'_>| {
+            v.free(alloc);
+        });
+        let mut env = LinearGuard::new(crate::SpecEnv::new(), |e: crate::SpecEnv<'_>| e.free(alloc));
+        let x = ir.add_var("x", IntSort::Nat, alloc)?;
+        let arg = ir.var(x, alloc)?;
+        let offset = ir.add_func("offset", FuncArity::UNARY, alloc)?;
+        let ten = ir.const_int(10, alloc)?;
+        env.add_spec_def(&ir, offset, &[x], IntSort::Nat, ten, None, alloc)?;
+        let result = ir.app(offset, arg, alloc)?;
+        let truth = ir.pred_true(alloc)?;
+        let goal = ir.eq(result, ten, alloc)?;
+        let a = ir.add_func("callee_a", FuncArity::UNARY, alloc)?;
+        let b = ir.add_func("callee_b", FuncArity::UNARY, alloc)?;
+        let post = ir.eq(arg, arg, alloc)?;
+        let first = env.add_lemma_contract(&ir, a, &[x], truth, post, None, alloc)?;
+        let second = env.add_lemma_contract(&ir, b, &[x], truth, truth, None, alloc)?;
+        let call_a = ir.proof_call(a, &[arg], truth, post, 1, alloc)?;
+        let call_b = ir.proof_call(b, &[arg], truth, truth, 2, alloc)?;
+        let body = ir.seq(&[call_a, call_b], alloc)?;
+        let caller_body = BodyDigest::from_ir_stmt(&ir, body, alloc)?;
+        let caller = ir.make_contract("caller", truth, goal, body, alloc)?;
+        let caller_spec = SpecDigest::from_proof_contract(&ir, &[], truth, goal, None)?;
+        let y = ir.add_var("y", IntSort::Nat, alloc)?;
+        let ordered = SpecDigest::from_proof_contract(&ir, &[x, y], truth, goal, None)?;
+        assert_ne!(ordered, SpecDigest::from_proof_contract(&ir, &[y, x], truth, goal, None)?);
 
-        let callee_a_spec = SpecDigest::from_bytes(b"callee_a: ensures(ret == x + 1)");
-        let callee_b_spec = SpecDigest::from_bytes(b"callee_b: ensures(ret == x * 2)");
-
-        // Callee bodies v1 vs v2 (optimized SIMD / refactored body) — specs unchanged!
-        let _callee_a_body_v1 = BodyDigest::from_bytes(b"x + 1");
-        let _callee_a_body_v2 = BodyDigest::from_bytes(b"simd_add_one(x)");
-
-        let key_v1 = ProofKey::derive(caller_body, caller_spec, &[callee_a_spec, callee_b_spec]);
-        let key_v2 = ProofKey::derive(caller_body, caller_spec, &[callee_a_spec, callee_b_spec]);
+        // Use fresh arenas so the same expression handles denote different contents after edits.
+        let revision = |lemma_value, spec_value| {
+            let mut ir = LinearGuard::new(VerifyIr::new(VerifyLimits::SHIPPED), |v: VerifyIr<'_>| {
+                v.free(alloc);
+            });
+            let x = ir.add_var("x", IntSort::Nat, alloc)?;
+            let xe = ir.var(x, alloc)?;
+            let truth = ir.pred_true(alloc)?;
+            let post = ir.eq(xe, xe, alloc)?;
+            let value = ir.const_int(lemma_value, alloc)?;
+            let stmt = ir.assign(x, value, alloc)?;
+            let implementation = BodyDigest::from_ir_stmt(&ir, stmt, alloc)?;
+            let contract = SpecDigest::from_proof_contract(&ir, &[x], truth, post, None)?;
+            assert!(contract != SpecDigest::from_proof_contract(&ir, &[x], truth, post, Some(xe))?);
+            let def = crate::spec::SpecDef {
+                symbol: ir.add_func("offset", FuncArity::UNARY, alloc)?,
+                params_start: 0,
+                params_len: 1,
+                result_sort: IntSort::Nat,
+                body: ir.const_int(spec_value, alloc)?,
+                decreases: None,
+                definition_digest: SpecDigest([0; 32]),
+            };
+            let unfolded = SpecDigest::from_spec_def(&ir, def, &[x])?;
+            Ok::<_, VerifyError>((implementation, contract, unfolded))
+        };
+        let (body_a, callee_a_spec, unfolded) = revision(1, 10)?;
+        let (body_b, same_contract, same_definition) = revision(2, 10)?;
+        let (_, unchanged_contract, changed_definition) = revision(1, 11)?;
+        assert!(body_a != body_b);
+        assert_eq!(callee_a_spec, first.contract_digest);
+        let callee_b_spec = second.contract_digest;
+        let key = |first, second, definition| {
+            ProofKey::derive(caller_body, caller_spec, &[first, second], &[definition])
+        };
+        let key_v1 = key(callee_a_spec, callee_b_spec, unfolded);
+        let key_v2 = key(same_contract, callee_b_spec, same_definition);
+        let key_v3 = key(unchanged_contract, callee_b_spec, changed_definition);
         assert!(key_v1 == key_v2, "unchanged callee specs must yield identical ProofKey");
+        assert!(key_v1 != ProofKey::derive(
+            caller_body, caller_spec, &[callee_a_spec], &[callee_b_spec, unfolded],
+        ));
 
         // Changing callee order changes ProofKey.
-        let key_swapped =
-            ProofKey::derive(caller_body, caller_spec, &[callee_b_spec, callee_a_spec]);
+        let key_swapped = key(callee_b_spec, callee_a_spec, unfolded);
         assert!(key_v1 != key_swapped, "callee spec order must be covered by ProofKey");
 
         // Changing a callee's ensures spec changes ProofKey.
         let callee_a_spec_v2 = SpecDigest::from_bytes(b"callee_a: ensures(ret == x + 2)");
-        let key_spec_changed =
-            ProofKey::derive(caller_body, caller_spec, &[callee_a_spec_v2, callee_b_spec]);
+        let key_spec_changed = key(callee_a_spec_v2, callee_b_spec, unfolded);
         assert!(key_v1 != key_spec_changed, "callee spec change must invalidate ProofKey");
 
         // Changing caller's own body changes ProofKey.
         let caller_body_v2 = BodyDigest::from_bytes(b"fn caller(x) { callee_a(callee_b(x)) + 0 }");
         let key_body_changed =
-            ProofKey::derive(caller_body_v2, caller_spec, &[callee_a_spec, callee_b_spec]);
+            ProofKey::derive(caller_body_v2, caller_spec, &[callee_a_spec, callee_b_spec], &[unfolded]);
         assert!(key_v1 != key_body_changed, "caller body change must invalidate ProofKey");
 
-        // Verify ProofDb caches key_v1 and hits on key_v2!
-        let ob = ProofObligation {
-            proof_key: key_v1,
-            kind: ObligationKind::Bounds {
-                index_min: 0,
-                index_max: 63,
-                len_min: 64,
-                required_solver_digest: None,
-            },
+        let budget = crate::ProveBudget::DEFAULT;
+        let standalone = LinearGuard::new(
+            crate::prove_pred_with_specs(&mut ir, goal, &env, budget, alloc)?,
+            |v: crate::SpecVerdict<'_>| v.free(alloc),
+        );
+        assert!(standalone.verdict.is_proved());
+        assert!(matches!(
+            ProofKernel::check_contract(caller_body, &[], &standalone),
+            Err(KernelReject::MissingSolverProof)
+        ));
+        let verified = LinearGuard::new(
+            crate::verify_contract_with_specs(&mut ir, &caller, &env, budget, alloc)?,
+            |v: crate::SpecVerdict<'_>| v.free(alloc),
+        );
+        let certificate = ProofKernel::check_contract(
+            caller_body, &[callee_a_spec, callee_b_spec], &verified,
+        );
+        let Ok(cert) = certificate else {
+            return Ok(false);
         };
-        let witness = ProofWitness::BoundsWitness(BoundsWitnessData {
-            proof_key: key_v1,
-            proven_lower: 0,
-            proven_upper: 63,
-            proven_len_min: 64,
-            solver_proof: None,
-        });
-        let cert = match ProofKernel::check_witness(&ob, &witness) {
-            Ok(c) => c,
-            Err(_) => panic!("valid bounds witness must be accepted"),
-        };
+        assert_eq!(cert.witness_kind_tag(), witness_tags::CONTRACT);
+        assert_eq!(cert.proof_key(), key_v1);
 
         let mut db = LinearGuard::new(ProofDb::new(ProofDbLimits::SHIPPED), |d: ProofDb<'_>| {
             d.free(alloc);
         });
         assert!(db.insert(cert, alloc) == Ok(InsertOutcome::Inserted));
         assert!(db.get(key_v2) == Some(cert));
+        assert!(db.get(key_v3).is_none(), "unfolded body edit must invalidate the caller");
         assert!(db.get(key_spec_changed).is_none());
+        Ok::<_, VerifyError>(true)
     });
+    assert_eq!(checked, Ok(true));
 }
 
 #[test]
@@ -148,10 +206,12 @@ fn proof_kernel_accepts_all_five_witness_kinds_and_rejects_planted_bad_witnesses
             BodyDigest::from_bytes(b"k1"),
             SpecDigest::from_bytes(b"s1"),
             &[],
+            &[],
         );
         let pk_other = ProofKey::derive(
             BodyDigest::from_bytes(b"k_other"),
             SpecDigest::from_bytes(b"s1"),
+            &[],
             &[],
         );
 
@@ -441,7 +501,7 @@ fn proof_db_bounded_capacity_conflict_refusal_and_round_trip_serialization() {
         let mut i: u8 = 0;
         while i < 5 {
             let tag = [i];
-            let key = ProofKey::derive(BodyDigest::from_bytes(&tag), SpecDigest::from_bytes(b"s"), &[]);
+            let key = ProofKey::derive(BodyDigest::from_bytes(&tag), SpecDigest::from_bytes(b"s"), &[], &[]);
             let ob = ProofObligation {
                 proof_key: key,
                 kind: ObligationKind::Bounds {
@@ -600,7 +660,7 @@ fn refinement_checker_proves_equivalent_kernel_and_catches_buggy_divergence_with
             let pre = ir.pred_true(alloc).unwrap();
             let spec_d = SpecDigest::from_bytes(b"spec_hash(x) = (x+17)+(x+17)");
             let impl_d = BodyDigest::from_ir_stmt(&ir, body, alloc).unwrap();
-            let pk = ProofKey::derive(impl_d, spec_d, &[]);
+            let pk = ProofKey::derive(impl_d, spec_d, &[], &[]);
 
             let rspec = RefinementSpec {
                 spec_item: ItemId(0),
@@ -664,7 +724,7 @@ fn refinement_checker_proves_equivalent_kernel_and_catches_buggy_divergence_with
             let pre = ir.pred_true(alloc).unwrap();
             let spec_d = SpecDigest::from_bytes(b"spec_hash(x) = (x+17)+(x+17)");
             let impl_d = BodyDigest::from_ir_stmt(&ir, body, alloc).unwrap();
-            let pk = ProofKey::derive(impl_d, spec_d, &[]);
+            let pk = ProofKey::derive(impl_d, spec_d, &[], &[]);
 
             let rspec = RefinementSpec {
                 spec_item: ItemId(0),
@@ -705,7 +765,7 @@ fn refinement_checker_proves_equivalent_kernel_and_catches_buggy_divergence_with
 
 #[test]
 fn dogfood_blaze_subsystem_codedb_queries_proof_cache_and_unsafe_discharge() {
-    run_leak_checked(|alloc| {
+    let checked = run_leak_checked(|alloc| {
         let mut ir = LinearGuard::new(VerifyIr::new(VerifyLimits::SHIPPED), |x: VerifyIr<'_>| {
             x.free(alloc);
         });
@@ -726,7 +786,7 @@ fn dogfood_blaze_subsystem_codedb_queries_proof_cache_and_unsafe_discharge() {
 
         let spec_hash_body = BodyDigest::from_bytes(b"pub fn spec_hash(x: i64) -> i64 { (x + 3) + (x + 3) }");
         let spec_hash_spec = SpecDigest::from_bytes(b"requires(0 <= x <= 1024) ensures(ret == (x + 3) + (x + 3))");
-        let spec_hash_pk = ProofKey::derive(spec_hash_body, spec_hash_spec, &[]);
+        let spec_hash_pk = ProofKey::derive(spec_hash_body, spec_hash_spec, &[], &[]);
         let spec_hash_ob = ProofObligation {
             proof_key: spec_hash_pk,
             kind: ObligationKind::Bounds {
@@ -792,7 +852,7 @@ fn dogfood_blaze_subsystem_codedb_queries_proof_cache_and_unsafe_discharge() {
             .ok()
             .unwrap();
 
-        let fast_pk = code_db.compute_item_proof_key(id_fast_hash, alloc).ok().unwrap();
+        let fast_pk = code_db.compute_item_proof_key(id_fast_hash, &[], alloc)?;
         let pre_true = ir.pred_true(alloc).unwrap();
         let ref_spec = RefinementSpec {
             spec_item: id_spec_hash,
@@ -945,7 +1005,7 @@ fn dogfood_blaze_subsystem_codedb_queries_proof_cache_and_unsafe_discharge() {
         );
 
         // Discharge `slice_get_unchecked` with `BoundsWitness` + solver proof via `ProofKernel`!
-        let slice_pk = code_db.compute_item_proof_key(id_slice_get, alloc).ok().unwrap();
+        let slice_pk = code_db.compute_item_proof_key(id_slice_get, &[], alloc)?;
         let slice_bounds_verdict =
             LinearGuard::new(prove_pred(&ir, bounds_pre, alloc), |v: Verdict<'_>| v.free(alloc));
         let slice_solver_proof = *slice_bounds_verdict
@@ -1041,7 +1101,12 @@ fn dogfood_blaze_subsystem_codedb_queries_proof_cache_and_unsafe_discharge() {
 
         // Incremental ProofKey + `query_spec_impact`:
         // Cache `pipeline_run`'s ProofCert in `proof_db`.
-        let pipe_pk_before = code_db.compute_item_proof_key(id_pipeline, alloc).ok().unwrap();
+        let pipe_pk_before = code_db.compute_item_proof_key(id_pipeline, &[], alloc)?;
+        let opened = code_db.compute_item_proof_key(id_pipeline, &[spec_hash_spec], alloc)?;
+        assert_ne!(opened, pipe_pk_before);
+        assert_ne!(opened, code_db.compute_item_proof_key(
+            id_pipeline, &[SpecDigest::from_bytes(b"changed definition")], alloc,
+        )?);
         let pipe_ob = ProofObligation {
             proof_key: pipe_pk_before,
             kind: ObligationKind::Bounds {
@@ -1072,7 +1137,7 @@ fn dogfood_blaze_subsystem_codedb_queries_proof_cache_and_unsafe_discharge() {
         let new_fast_body = BodyDigest::from_bytes(b"neon_simd_fast_hash_v2");
         assert!(code_db.update_item_body(id_fast_hash, new_fast_body).is_ok());
         let pipe_pk_after_body_edit =
-            code_db.compute_item_proof_key(id_pipeline, alloc).ok().unwrap();
+            code_db.compute_item_proof_key(id_pipeline, &[], alloc)?;
         assert!(pipe_pk_after_body_edit == pipe_pk_before);
         assert!(proof_db.get(pipe_pk_after_body_edit) == Some(pipe_cert));
 
@@ -1090,7 +1155,7 @@ fn dogfood_blaze_subsystem_codedb_queries_proof_cache_and_unsafe_discharge() {
         let new_fast_spec = SpecDigest::from_bytes(b"requires(0 <= x <= 2048) ensures(ret >= 0)");
         assert!(code_db.update_item_spec(id_fast_hash, new_fast_spec).is_ok());
         let pipe_pk_after_spec_edit =
-            code_db.compute_item_proof_key(id_pipeline, alloc).ok().unwrap();
+            code_db.compute_item_proof_key(id_pipeline, &[], alloc)?;
         assert!(pipe_pk_after_spec_edit != pipe_pk_before);
 
         // `query_hottest_unverified(3)` joins live `self_cpu_ns` with unverified status:
@@ -1122,7 +1187,9 @@ fn dogfood_blaze_subsystem_codedb_queries_proof_cache_and_unsafe_discharge() {
             |r: SpecImpactResult<'_>| r.free(alloc),
         );
         assert!(cyclic.affected_callers() == [id_pipeline, id_cli]);
+        Ok::<_, CodeDbError>(())
     });
+    assert!(checked.is_ok());
 }
 
 #[test]
@@ -1236,6 +1303,7 @@ fn valid_entry_args_discharges_safe_refs_and_refuses_raw_ptr_and_unsafe_cell_ali
             BodyDigest::from_bytes(b"safe_ref_read"),
             SpecDigest::from_bytes(b"fn(&u32)->u32"),
             &[SpecDigest::from_bytes(b"ptr::read")],
+            &[],
         );
         let mut ob_safe = UnsafeObligation::new(ItemId(1), 12, UnsafeObligationKind::PtrNonNull, ref_imp);
         let first = prove_or_reuse_unsafe_obligation(&mut ob_safe, &ir, key, &mut db, alloc).ok().unwrap();
@@ -1254,7 +1322,7 @@ fn valid_entry_args_discharges_safe_refs_and_refuses_raw_ptr_and_unsafe_cell_ali
         let raw_nn_e = ir.var(raw_nn, alloc).ok().unwrap();
         let raw_goal = ir.eq(raw_nn_e, one, alloc).ok().unwrap();
         let raw_imp = ir.implies(entry, raw_goal, alloc).ok().unwrap();
-        let raw_key = ProofKey::derive(BodyDigest::from_bytes(b"raw_deref"), SpecDigest::from_bytes(b"fn(*const u32)"), &[]);
+        let raw_key = ProofKey::derive(BodyDigest::from_bytes(b"raw_deref"), SpecDigest::from_bytes(b"fn(*const u32)"), &[], &[]);
         let mut ob_raw = UnsafeObligation::new(ItemId(2), 4, UnsafeObligationKind::PtrNonNull, raw_imp);
         let raw_out = prove_or_reuse_unsafe_obligation(&mut ob_raw, &ir, raw_key, &mut db, alloc).ok().unwrap();
         assert!(matches!(raw_out, UnsafeCachedDischarge::Counterexample { .. }));
@@ -1265,7 +1333,7 @@ fn valid_entry_args_discharges_safe_refs_and_refuses_raw_ptr_and_unsafe_cell_ali
         let cell_nma_e = ir.var(cell_nma, alloc).ok().unwrap();
         let cell_goal = ir.eq(cell_nma_e, one, alloc).ok().unwrap();
         let cell_imp = ir.implies(entry, cell_goal, alloc).ok().unwrap();
-        let cell_key = ProofKey::derive(BodyDigest::from_bytes(b"cell_mut"), SpecDigest::from_bytes(b"fn(&UnsafeCell<u32>)"), &[]);
+        let cell_key = ProofKey::derive(BodyDigest::from_bytes(b"cell_mut"), SpecDigest::from_bytes(b"fn(&UnsafeCell<u32>)"), &[], &[]);
         let mut ob_cell = UnsafeObligation::new(ItemId(3), 8, UnsafeObligationKind::NoMutableAlias, cell_imp);
         let cell_out = prove_or_reuse_unsafe_obligation(&mut ob_cell, &ir, cell_key, &mut db, alloc).ok().unwrap();
         assert!(matches!(cell_out, UnsafeCachedDischarge::Counterexample { .. }));
@@ -1293,6 +1361,7 @@ fn unsafe_discharge_preserves_unknown_hint_without_caching_a_proof() {
         let key = ProofKey::derive(
             BodyDigest::from_bytes(b"read_square"),
             SpecDigest::from_bytes(b"x * x >= x"),
+            &[],
             &[],
         );
         let mut ob = UnsafeObligation::new(ItemId(1), 3, UnsafeObligationKind::CustomInvariant, goal);

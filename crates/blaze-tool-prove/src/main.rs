@@ -5,7 +5,8 @@
 #![register_tool(blaze)]
 #![deny(unsafe_code)]
 
-mod prove_command;
+pub mod prove_command;
+pub mod verification_body;
 
 use core::fmt;
 
