@@ -1917,7 +1917,7 @@ mod tests {
             assert_eq!(&plan.return_slots[..], &slots[..lanes]);
             assert_eq!(out.stats.sret_eliminated, usize::from(lanes == 3));
             let sig = view.sig(SigId(view.head.sig));
-            assert_eq!(direct_entry_admission(view.head.attrs, sig), Ok(((1u32 << lanes) - 1, 0)));
+            assert_eq!(direct_entry_admission(sig, &view.tables(), true), Ok(((1u32 << lanes) - 1, 0)));
             assert_eq!(direct_call_admission(sig, false, &view.tables(), None), Ok(()));
         }
     }

@@ -298,6 +298,7 @@ struct ColdAirSink<'a> {
     verifier: blaze_lir::StreamVerifier<Alloc<'a>>,
     direct: DirectFastIselSink<'a>,
     os: blaze_tier::Os,
+    internal_fast: bool,
     current: Block,
     eligible: bool,
 }
@@ -316,6 +317,7 @@ impl<'a> ColdAirSink<'a> {
             verifier: blaze_lir::StreamVerifier::new(alloc),
             direct: DirectFastIselSink::new(names, opts, alloc),
             os: opts.machine.os,
+            internal_fast: opts.internal_fast,
             current: Block(NONE),
             eligible: true,
         }
@@ -413,7 +415,7 @@ impl<'a> LirSink<Alloc<'a>> for ColdAirSink<'a> {
     fn finish(self, tables: LirTables<Alloc<'a>>, places: &[u32]) -> Result<Self::Out, BuildError> {
         use blaze_lir::func::RefKind;
         let admitted = self.eligible && !places.is_empty() && !places.contains(&NONE)
-            && direct_tables_eligible(&tables.view())
+            && direct_tables_eligible(&tables.view(), self.internal_fast)
             && !tables.refs.iter().any(|r| matches!(RefKind::from_word(r.kind), Some(RefKind::Static | RefKind::Tls)));
         if admitted {
             self.verifier.finish(&tables.view()).map_err(BuildError::Verify)?;
@@ -441,11 +443,12 @@ impl<'a> LirSink<Alloc<'a>> for ColdAirSink<'a> {
 pub fn is_verified_lir_direct_eligible(
     lir: Verified<'_>,
     os: Option<blaze_tier::Os>,
+    internal_fast: bool,
     alloc: Alloc<'_>,
 ) -> bool {
     let view = lir.view();
     let tables = view.tables();
-    if view.blocks() == 0 || !direct_tables_eligible(&tables) {
+    if view.blocks() == 0 || !direct_tables_eligible(&tables, internal_fast) {
         return false;
     }
 
@@ -479,10 +482,10 @@ pub fn is_verified_lir_direct_eligible(
     !backward_edge || !blaze_lir::summary::FnSummary::compute(view, &alloc).has_loops
 }
 
-fn direct_tables_eligible(tables: &LirTablesView<'_>) -> bool {
+fn direct_tables_eligible(tables: &LirTablesView<'_>, internal_fast: bool) -> bool {
     tables.head.ptr_bits == 64
         && tables.sigs.get(tables.head.sig as usize).is_some()
-        && direct_entry_admission(tables.head.attrs, tables.sig(SigId(tables.head.sig))).is_ok()
+        && direct_entry_admission(tables.sig(SigId(tables.head.sig)), tables, internal_fast).is_ok()
         && tables.slots.iter().all(|&slot| direct_slot_admitted(slot))
         && tables.compound_tys.iter().all(|&ty| direct_type_admitted(Ty(ty)))
         && tables.sig_params.iter().all(|param| direct_type_admitted(Ty(param.ty)))

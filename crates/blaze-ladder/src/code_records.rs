@@ -902,7 +902,7 @@ pub(crate) fn try_emit_direct_fast_isel_a64<'a>(
     opts.call_clobbers = inst_call_clobbers;
     opts.internal_fast = internal_fast;
 
-    if !is_verified_lir_direct_eligible(func, Some(machine.os), alloc) {
+    if !is_verified_lir_direct_eligible(func, Some(machine.os), internal_fast, alloc) {
         return Ok(None);
     }
 

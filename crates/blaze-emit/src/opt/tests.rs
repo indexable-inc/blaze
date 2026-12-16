@@ -1286,8 +1286,9 @@ fn opt_stack_slots_struct_load_store_and_address_folding_match_evaluator_on_hard
     let func = b.finish_checked().unwrap();
     let v = verify(func.view()).unwrap();
     let emitted = Optimizer::standalone().emit(v, &NoNames, MAC_ARM64, Alloc::global()).unwrap();
-    assert!(emitted.frame != 0, "stack-slot function must emit a valid ARM64 frame word");
-    assert!(blaze_code::unwind::Frame::of_word(emitted.frame).unwrap().is_some());
+    assert!(emitted.frame >= 64, "frame must cover the 64-byte slot");
+    let frame = emitted.unwind_frame.expect("over-aligned slot requires an FP record");
+    assert_ne!(frame.word().expect("valid ARM64 unwind frame"), 0);
 
     let (exec, _) = load_exec(emitted);
     let f_ptr: extern "C" fn(u64, u64, u64) -> u64 = unsafe { exec.as_fn() };
@@ -1390,7 +1391,7 @@ fn opt_high_register_pressure_spilling_over_30_live_values_matches_evaluator_on_
     let v = verify(func.view()).unwrap();
     let emitted = Optimizer::standalone().emit(v, &NoNames, MAC_ARM64, Alloc::global()).unwrap();
     assert!(
-        blaze_code::unwind::Frame::of_word(emitted.frame).is_ok(),
+        emitted.unwind_frame.map(blaze_code::unwind::Frame::word).transpose().is_ok(),
         "spilling function must emit a valid unwind frame word"
     );
     let allocates_stack = emitted.code.chunks_exact(4).any(|c| {
