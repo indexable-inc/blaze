@@ -1510,6 +1510,10 @@ fn dyn_trait_unsizing_coercions_produce_vtable_relocs() {
         fn valid_range(&self, _: ItemKey) -> Result<ValidRange, Missing> { Ok(ValidRange::default()) }
     }
     impl ConstWorld for DynWorld<'_> {
+        fn code_signature(&self, _: ItemKey) -> Option<blaze_typeck::FnSig<'_>> {
+            None
+        }
+
         fn body(&self, item: ItemKey) -> Fetch<Option<Typed<'_>>> {
             Ok((item == self.item).then_some(self.typed))
         }

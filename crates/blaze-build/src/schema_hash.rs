@@ -763,7 +763,6 @@ const fn ctor_tag(ctor: CtorKind) -> u8 {
 
 #[cfg(test)]
 mod tests {
-    use blaze_own::Vec;
     use core::cell::RefCell;
 
     use blaze_own::{Alloc, Erased, Inline, Vec};

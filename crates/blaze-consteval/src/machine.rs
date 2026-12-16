@@ -11,6 +11,7 @@ mod late_tests;
 
 use core::alloc::Allocator;
 
+use blaze_build::code_hash::{self, FnCode, FnCodeHashError};
 use blaze_build::vtable::{VtableKey, VtableRef, vtable_key};
 use blaze_build::{Instance, InstanceKey, instance_key};
 use blaze_hash::{HashMap, HashSet, IndexSet};
@@ -99,43 +100,9 @@ const fn unsupported<'a>(what: &'static str) -> Stop<'a> {
 /// Ground argument keys alone do not cover a caller-defined type's layout
 /// or method implementations. Walk the portable type DAG once for their owners.
 fn reflected_arguments<'a>(args: List, ground: PTys<'_>, alloc: Alloc<'a>) -> R<'a, Vec<ItemKey, Alloc<'a>>> {
-    let bad_type = || malformed("`blaze_code_id` has invalid ground arguments");
-    let mut pending = Vec::new_in(alloc);
-    pending.extend_from_slice(ground.list(args).map_err(|_| bad_type())?);
-    let mut seen = HashSet::new_in(alloc);
     let mut owners = Vec::new_in(alloc);
-    while let Some(ty) = pending.pop() {
-        if !seen.insert(ty) {
-            continue;
-        }
-        let node = ground.node(ty).map_err(|_| bad_type())?;
-        match node {
-            PNode::Adt(key, _) | PNode::FnDef(key, _)
-            | PNode::Closure { owner: key, .. } | PNode::Coroutine { owner: key, .. }
-            | PNode::ExTrait(key, _) | PNode::ExAuto(key) => owners.push(key),
-            // instance::node_head packs the 64-bit name over the high half
-            // of the 128-bit trait key. Distinct bindings can alias.
-            PNode::ExProj { .. } => {
-                return Err(unsupported("`blaze_code_id` cannot uniquely encode a trait-object projection"));
-            }
-            PNode::Infer | PNode::Error | PNode::Param(_) | PNode::ConstParam(_)
-            | PNode::Alias { .. } | PNode::Opaque(..) | PNode::Foreign(_) | PNode::Future(..) => {
-                return Err(unsupported("`blaze_code_id` cannot resolve an argument's implementation"));
-            }
-            PNode::Bool | PNode::Char | PNode::Int(..) | PNode::Uint(..) | PNode::Float(..)
-            | PNode::Str | PNode::Never | PNode::Tuple(..) | PNode::Record(..) | PNode::Union(..)
-            | PNode::Ref(..) | PNode::OutRef(..) | PNode::Ptr(..) | PNode::Array(..)
-            | PNode::Slice(..) | PNode::Pat(..) | PNode::ConstValue { .. } | PNode::Dynamic(..)
-            | PNode::FnPtr(..) => {}
-        }
-        let start = pending.len();
-        ground.children_of(node, &mut pending).map_err(|_| bad_type())?;
-        // instance_key visits children before memoizing a parent. Enforce
-        // the portable table's order here so a corrupt cycle cannot loop.
-        if pending[start..].iter().any(|child| child.0 >= ty.0) {
-            return Err(bad_type());
-        }
-    }
+    code_hash::visit_arguments(args, ground, alloc, |item| owners.push(item))
+        .map_err(|error| unsupported(error.what()))?;
     Ok(owners)
 }
 
@@ -149,12 +116,12 @@ fn reflected_instance<'a>(
     alloc: Alloc<'_>,
 ) -> R<'a, [u8; 32]> {
     if code.0 == [0; 32] {
-        return Err(unsupported("`blaze_code_id` could not resolve the transitive implementation"));
+        return Err(unsupported(FnCodeHashError::MissingBody.what()));
     }
     let digest = blaze_build::intrinsics::fn_code_id(code, ordinal, args, ground, alloc)
-        .map_err(|_| malformed("`blaze_code_id` arguments past the ground table"))?;
+        .map_err(|_| malformed("code reflection arguments past the ground table"))?;
     if digest == [0; 32] {
-        return Err(malformed("`blaze_code_id` produced a zero instance identity"));
+        return Err(malformed("code reflection produced a zero instance identity"));
     }
     Ok(digest)
 }
@@ -184,7 +151,7 @@ fn a_symbol_alone_cannot_authorize_reflection() {
     let world = crate::fixture::World::new();
     let item = ItemKey(7);
     assert_ne!(world.code_id(item), ContentId([0; 32]));
-    assert_eq!(world.transitive_code_id(item, &[]), ContentId([0; 32]));
+    assert_eq!(world.transitive_code_id(item, &[]), Err(FnCodeHashError::MissingWorld));
 }
 
 #[cfg(test)]
@@ -2866,32 +2833,13 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 let digest = self.type_schema_hash(t)?;
                 self.write_bytes32(digest, rt)
             }
-            Intrinsic::BlazeCodeId => {
-                let f = t0.ok_or(malformed("`blaze_code_id` with no type"))?;
-                let (owner, ordinal, args) = match self.node(f)? {
-                    PNode::FnDef(item, args) => {
-                        let (resolved_item, resolved_args) = self.resolve(item, args)?;
-                        (resolved_item, None, resolved_args)
-                    }
-                    PNode::Closure { owner, ordinal, args } => (owner, Some(ordinal), args),
-                    PNode::FnPtr(..) => {
-                        return Err(unsupported(
-                            "`blaze_code_id` requires a concrete function item or closure type, not a `fn` pointer",
-                        ));
-                    }
-                    PNode::Bool | PNode::Char | PNode::Int(..) | PNode::Uint(..) | PNode::Float(..)
-                    | PNode::Str | PNode::Never | PNode::Tuple(..) | PNode::Record(..) | PNode::Union(..)
-                    | PNode::Ref(..) | PNode::OutRef(..) | PNode::Ptr(..) | PNode::Array(..)
-                    | PNode::Slice(..) | PNode::Pat(..) | PNode::Adt(..) | PNode::Future(..)
-                    | PNode::Coroutine { .. } | PNode::Param(..) | PNode::Alias { .. } | PNode::Opaque(..)
-                    | PNode::Infer | PNode::Error | PNode::ConstValue { .. } | PNode::ConstParam(..)
-                    | PNode::Dynamic(..) | PNode::ExTrait(..) | PNode::ExProj { .. } | PNode::ExAuto(..)
-                    | PNode::Foreign(..) => {
-                        return Err(unsupported(
-                            "`blaze_code_id` requires a concrete function item or closure type",
-                        ));
-                    }
-                };
+            Intrinsic::BlazeCodeId | Intrinsic::BlazeFnCodeHash => {
+                let f = t0.ok_or(malformed("code reflection with no type"))?;
+                let (mut owner, ordinal, mut args) = code_hash::callable(self.ground.view(), f)
+                    .map_err(|error| unsupported(error.what()))?;
+                if ordinal.is_none() {
+                    (owner, args) = self.resolve(owner, args)?;
+                }
                 if self.work.active.is_empty() {
                     for frame in self.work.frames.iter() {
                         let item = codes.list[frame.code as usize].item;
@@ -2899,13 +2847,19 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                     }
                 }
                 if self.work.active.contains_key(&owner) {
-                    return Err(unsupported("`blaze_code_id` requested the identity of an active constant"));
+                    return Err(unsupported("code reflection requested the identity of an active constant"));
                 }
                 let dependencies = reflected_arguments(args, self.ground.view(), self.alloc)?;
-                let code = self.world.transitive_code_id(owner, &dependencies);
+                let code = self.world.transitive_code_id(owner, &dependencies)
+                    .map_err(|error| unsupported(error.what()))?;
                 let digest = reflected_instance(code, ordinal, args, self.ground.view(), self.alloc)?;
                 self.read_add(code);
-                self.write_bytes32(digest, rt)
+                let hash = if i == Intrinsic::BlazeFnCodeHash {
+                    self.fn_code_hash(f, owner, ordinal, args, digest)?
+                } else {
+                    digest
+                };
+                self.write_bytes32(hash, rt)
             }
             // `raw_eq::<T>(a, b)` ("Determines whether the raw bytes of the two values are
             // equal") and `compare_bytes(left, right, bytes)` ("Lexicographically compare ... as
@@ -3109,7 +3063,80 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         self.static_str(text.as_bytes())
     }
 
+    /// Ground the resolved declaration in the evaluator's table before asking for layouts.
+    /// A closure's type describes its captures, but cannot identify their runtime values.
+    fn fn_code_hash(
+        &mut self,
+        root: PTy,
+        owner: ItemKey,
+        ordinal: Option<u32>,
+        args: List,
+        body_hash: [u8; 32],
+    ) -> R<'a, [u8; 32]> {
+        let world = self.world;
+        let (types, params, output, captures) = match ordinal {
+            None => {
+                let sig = world.code_signature(owner).ok_or(Stop::Refused(Refusal::Missing {
+                    what: "function signature with a body for blaze_fn_code_hash", item: owner,
+                }))?;
+                if sig.parent_count.checked_add(sig.own_count) != Some(args.len) {
+                    return Err(malformed("function code hash argument count differs from signature"));
+                }
+                (sig.types, sig.inputs, sig.output, &[][..])
+            }
+            Some(index) => {
+                let closure = world.closure(owner, index).ok_or(Stop::Refused(Refusal::Missing {
+                    what: "closure facts", item: owner,
+                }))?;
+                let Ok(PNode::FnPtr(sig, _)) = closure.types.node(closure.sig) else {
+                    return Err(malformed("closure signature is not a function pointer"));
+                };
+                let Ok(PNode::Tuple(env)) = closure.types.node(closure.env) else {
+                    return Err(malformed("closure environment is not a tuple"));
+                };
+                let (&output, params) = closure.types.list(sig).ok().and_then(|s| s.split_last())
+                    .ok_or(malformed("closure signature missing its output"))?;
+                let captures = closure.types.list(env).map_err(|_| malformed("invalid closure environment"))?;
+                (closure.types, params, output, captures)
+            }
+        };
+        let limit = blaze_build::schema_hash::MAX_TY_WALK;
+        if params.len().saturating_add(captures.len()) >= limit {
+            return Err(unsupported("function schema exceeds MAX_TY_WALK"));
+        }
+        let size_bytes = self.size_align(root)?.0;
+        let alloc = self.alloc;
+        with alloc = alloc {
+            use blaze_own::{DropWith, LinearGuard};
+            // Interning a grounded type can move the list storage.
+            let substitutions = blaze_own::cap::Vec::try_from_slice(self.ground.view().list(args)
+                .map_err(|_| malformed("invalid function code hash substitutions"))?)
+                .map_err(|_| unsupported("allocation failed for function substitutions"))?;
+            let substitutions = LinearGuard::new(substitutions, move |v| v.drop_with(alloc));
+            let mut signature = LinearGuard::new(blaze_own::cap::Vec::new(), move |v| v.drop_with(alloc));
+            for &ty in params.iter().chain(captures).chain(core::iter::once(&output)) {
+                let ground = blaze_build::ground(types, ty, substitutions.as_slice(), self.ground, self.alloc, world)
+                    .map_err(|error| {
+                        if let blaze_build::BuildError::Projection { trait_, name } = error {
+                            return Stop::Refused(Refusal::Projection { trait_, name });
+                        }
+                        unsupported("blaze_fn_code_hash could not ground a parameter, capture or result")
+                    })?;
+                signature.try_push(ground).map_err(|_| unsupported("allocation failed for function signature"))?;
+            }
+            let Some((&output, inputs)) = signature.as_slice().split_last() else {
+                return Err(malformed("function code hash missing output"));
+            };
+            let (params, captures) = inputs.split_at(params.len());
+            self.schema_digest(root, Some(FnCode { body_hash, size_bytes, params, output, captures }))
+        }
+    }
+
     fn type_schema_hash(&mut self, root: PTy) -> R<'a, [u8; 32]> {
+        self.schema_digest(root, None)
+    }
+
+    fn schema_digest(&mut self, root: PTy, code: Option<FnCode<'_>>) -> R<'a, [u8; 32]> {
         use blaze_build::schema_hash::{
             AdtSchemaInfo, FieldSchemaInfo, MAX_TY_WALK, VariantSchemaInfo, hash_type_schema,
         };
@@ -3121,7 +3148,13 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         let mut fields: Vec<FieldSchemaInfo, Alloc<'a>> = Vec::new_in(self.alloc);
         let mut steps: usize = 0;
 
-        work.push(root);
+        if let Some(signature) = code {
+            work.extend_from_slice(signature.params);
+            work.extend_from_slice(signature.captures);
+            work.push(signature.output);
+        } else {
+            work.push(root);
+        }
         while let Some(ty) = work.pop() {
             if !seen.insert(ty) {
                 continue;
@@ -3134,6 +3167,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 return Err(malformed("schema type past the ground table"));
             };
             match node {
+                PNode::Ref(_, elem) if code.is_some() => work.push(elem),
                 PNode::Tuple(l) | PNode::Record(_, l) | PNode::Union(l) => {
                     work.extend_from_slice(self.ground.view().list(l).map_err(|_| malformed("schema fields past the ground table"))?);
                 }
@@ -3234,7 +3268,12 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             adts: &adts,
             variants: &variants,
             fields: &fields,
+            code,
         };
+        if facts.code.is_some() {
+            return code_hash::hash_fn_code(&facts, tys, root, self.alloc)
+                .map_err(|error| unsupported(error.what()));
+        }
         hash_type_schema(&facts, tys, root, self.alloc)
             .map_err(|err| Stop::Refused(Refusal::Unsupported { what: err.what() }))
     }
@@ -3964,6 +4003,14 @@ struct ConstevalSchemaFacts<'w, 'g, 's, W: ConstWorld> {
     adts: &'s [ResolvedSchemaAdt],
     variants: &'s [ResolvedSchemaVariant],
     fields: &'s [blaze_build::schema_hash::FieldSchemaInfo],
+    code: Option<FnCode<'s>>,
+}
+
+impl<W: ConstWorld> code_hash::FnCodeFacts for ConstevalSchemaFacts<'_, '_, '_, W> {
+    // One call-scoped snapshot, prepared for the resolved instance of the requested root.
+    fn fn_code(&self, _owner: ItemKey, _ordinal: Option<u32>, _args: List) -> Result<FnCode<'_>, FnCodeHashError> {
+        self.code.ok_or(FnCodeHashError::MissingWorld)
+    }
 }
 
 impl<W: ConstWorld> ConstevalSchemaFacts<'_, '_, '_, W> {

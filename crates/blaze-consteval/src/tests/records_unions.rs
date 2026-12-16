@@ -101,6 +101,10 @@ impl LayoutFacts for OneBodyWorld<'_> {
 }
 
 impl ConstWorld for OneBodyWorld<'_> {
+    fn code_signature(&self, _: ItemKey) -> Option<blaze_typeck::FnSig<'_>> {
+        None
+    }
+
     fn body(&self, item: ItemKey) -> Fetch<Option<Typed<'_>>> {
         if item == self.item {
             Ok(Some(self.typed))

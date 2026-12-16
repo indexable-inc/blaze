@@ -864,6 +864,12 @@ impl<P: FrontEnd> ConstWorld for FrontConsts<'_, P> {
         }
     }
 
+    fn code_signature(&self, item: ItemKey) -> Option<blaze_typeck::FnSig<'_>> {
+        let index = self.program.fn_index(item)?;
+        self.program.function(index).body?;
+        Some(self.program.sig(index))
+    }
+
     fn is_static(&self, item: ItemKey) -> bool {
         self.program.static_item(item).is_some()
     }

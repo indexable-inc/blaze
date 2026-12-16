@@ -1227,6 +1227,10 @@ impl blaze_build::type_name::TypeNames for World {
 }
 
 impl ConstWorld for World {
+    fn code_signature(&self, _: ItemKey) -> Option<blaze_typeck::FnSig<'_>> {
+        None
+    }
+
     fn body(&self, item: ItemKey) -> Fetch<Option<Typed<'_>>> {
         Ok(self.bodies.iter().find(|b| b.key == item).map(|b| Typed::new(b.body.view(b.tys.view()), &b.checked, &b.text, b.lits.lend(), b.hash)))
     }

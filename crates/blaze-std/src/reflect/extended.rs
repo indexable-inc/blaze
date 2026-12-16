@@ -34,6 +34,9 @@ pub const fn blaze_type_schema_hash<T: ?Sized>() -> [u8; 32] {
 }
 
 #[rustc_intrinsic]
+pub const fn blaze_fn_code_hash<F>() -> [u8; 32];
+
+#[rustc_intrinsic]
 pub const fn blaze_code_id<F: ?Sized>() -> [u8; 32] {
     [0u8; 32]
 }

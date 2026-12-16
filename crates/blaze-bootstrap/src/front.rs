@@ -1703,6 +1703,11 @@ fn lookup_lang(
 }
 
 impl<'s, 'n> BootstrapWorld<'s, 'n> {
+    fn reflected_definition(&self, item: ItemKey) -> Option<&IndexedItem<'n>> {
+        let info = self.items.get(&item)?;
+        (self.fn_sigs.get(&item)?.has_body && info.foreign_abi.is_none()).then_some(info)
+    }
+
     fn reflected_id(
         &self,
         item: ItemKey,
@@ -1710,10 +1715,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         alloc: Alloc<'_>,
         failed_unit: &core::cell::Cell<Option<usize>>,
     ) -> Option<ContentId> {
-        let info = self.items.get(&item)?;
-        if !self.fn_sigs.get(&item)?.has_body || info.foreign_abi.is_some() {
-            return None;
-        }
+        let info = self.reflected_definition(item)?;
         // Use the function's defining crate as the root, never the binary
         // that asked for its identity. Every linked unit is expanded once.
         let mut pending = Buffer::new_in(alloc);
@@ -6519,8 +6521,16 @@ impl ConstWorld for WorldLayoutFacts<'_, '_, '_> {
         item_symbol_id(item)
     }
 
-    fn transitive_code_id(&self, item: ItemKey, dependencies: &[ItemKey]) -> ContentId {
-        self.world.reflected_id(item, dependencies, self.scratch, &self.failed_unit).unwrap_or(ContentId([0; 32]))
+    fn code_signature(&self, item: ItemKey) -> Option<FnSig<'_>> {
+        self.world.reflected_definition(item)?;
+        self.world.fn_sig_view(item)
+    }
+
+    fn transitive_code_id(
+        &self, item: ItemKey, dependencies: &[ItemKey],
+    ) -> Result<ContentId, blaze_build::code_hash::FnCodeHashError> {
+        self.world.reflected_id(item, dependencies, self.scratch, &self.failed_unit)
+            .ok_or(blaze_build::code_hash::FnCodeHashError::MissingBody)
     }
 
     fn is_static(&self, item: ItemKey) -> bool {
