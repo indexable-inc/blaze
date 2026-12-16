@@ -42,7 +42,7 @@ use blaze_own::{Alloc, DropWith, LinearGuard};
 
 use crate::scratch::ScratchVec;
 
-use crate::column::RecordBytes;
+use crate::column::{Layout, RecordBytes, at_of_record, check_increasing};
 use crate::crate_graph::slice_field;
 use crate::impl_row::{ImplFlags, ImplRow};
 use crate::shape::SelfShape;
@@ -199,7 +199,9 @@ impl BucketKey {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ImplIndexError {
     TooManyRows { krate: CrateItemKey, count: usize },
-    /// An impl whose key is not of the crate whose index is built.
+    /// An impl whose key is not of the crate whose index is built. For an invalid
+    /// owner with the reserved zero prefix, the crate key itself stands in for the
+    /// item key because even an empty index must reject that owner.
     ForeignImpl { krate: CrateItemKey, impl_: ItemKey },
     /// One impl given twice: every row of it is left out, so the index is the same for every
     /// order of the rows.
@@ -231,6 +233,9 @@ impl fmt::Display for ImplIndexError {
                 "the crate {krate:x} has {count} impls, past the impl index's bound of {MAX_ROWS}"
             ),
             ImplIndexError::ForeignImpl { krate, impl_ } => {
+                if krate.prefix() == [0; 8] {
+                    return write!(f, "the impl index's crate {krate:x} has the reserved zero prefix");
+                }
                 write!(f, "the impl {impl_:x} is not of the crate {krate:x} whose impl index is built")
             }
             ImplIndexError::DuplicateImpl { impl_ } => {
@@ -407,6 +412,11 @@ fn check_row(krate: CrateItemKey, row: &ImplRow) -> Result<(), ImplIndexError> {
     if !impl_.is_of(krate) {
         return Err(ImplIndexError::ForeignImpl { krate, impl_ });
     }
+    check_header(row)
+}
+
+fn check_header(row: &ImplRow) -> Result<(), ImplIndexError> {
+    let impl_ = row.impl_;
     if row.shape == SelfShape::PLACEHOLDER {
         return Err(ImplIndexError::PlaceholderSelf { impl_ });
     }
@@ -415,7 +425,8 @@ fn check_row(krate: CrateItemKey, row: &ImplRow) -> Result<(), ImplIndexError> {
     let self_no_type = flags.contains(ImplFlags::SELF_NO_TYPE);
     let trait_unread = flags.contains(ImplFlags::TRAIT_UNREAD);
     let blind = flags.contains(ImplFlags::BLIND);
-    let refused = (self_unread && self_no_type)
+    let refused = row.trait_.is_some_and(|key| key.crate_prefix() == [0; 8])
+        || (self_unread && self_no_type)
         // A self type not read to a shape is filed as for any type.
         || ((self_unread || self_no_type) && !row.shape.is_blanket())
         // An unread row has no trait, and is one kind of unread.
@@ -446,7 +457,7 @@ fn check_row(krate: CrateItemKey, row: &ImplRow) -> Result<(), ImplIndexError> {
 
 /// `krate`'s impl index of `rows`, in any order, its buffers in `alloc`: equal bytes for
 /// every order of the same rows. A row [`check_row`] refuses, or an impl given twice, is
-/// left out and named in [`CrateImpls::refused`]; only a bound of the whole index
+/// left out and named in [`CrateImpls::refused`]; only a reserved crate prefix or a bound of the whole index
 /// ([`ImplIndexError::TooManyRows`], [`ImplIndexError::BucketHashClash`]) refuses it all.
 pub fn build_impl_index<'a>(
     krate: CrateItemKey,
@@ -495,6 +506,9 @@ fn build_impl_index_with_reuse_inner<'a, 'b>(
     #[cfg(test)] plant: DeltaPlant,
     #[cfg(not(test))] _plant: (),
 ) -> Result<CrateImpls<'a>, ImplIndexError> {
+    if krate.prefix() == [0; 8] {
+        return Err(ImplIndexError::ForeignImpl { krate, impl_: ItemKey(krate.0) });
+    }
     if dirty_rows.len() > MAX_ROWS {
         return Err(ImplIndexError::TooManyRows { krate, count: dirty_rows.len() });
     }
@@ -580,7 +594,8 @@ fn build_impl_records<'a, 'b>(
         start = end;
     }
 
-    let est_buckets = groups.len().saturating_add(kept_reused.len());
+    let est_buckets = groups.len().checked_add(kept_reused.len())
+        .ok_or(ImplIndexError::TooManyRows { krate, count: usize::MAX })?;
     let mut buckets = LinearGuard::new(Vec::with_capacity(est_buckets), |v: Vec<Bucket<'a>>| v.drop_with(alloc));
     let mut entries: ScratchVec<'a, DirEntry> = ScratchVec::with_capacity_in(est_buckets, alloc);
     let mut stored: ScratchVec<'a, StoredRow> = ScratchVec::new_in(alloc);
@@ -588,95 +603,76 @@ fn build_impl_records<'a, 'b>(
     let mut unread = Unread { trait_: 0, blind: 0 };
     let mut total_rows = 0usize;
 
-    let emit_reused = |rb: ReuseBucket<'b>,
-                           buckets: &mut Vec<Bucket<'a>>,
-                           entries: &mut ScratchVec<'a, DirEntry>,
-                           traits: &mut ScratchVec<'a, u64>,
-                           unread: &mut Unread,
-                           total_rows: &mut usize| {
-        let mut bytes = RecordBytes::with_capacity_in(rb.bytes.len(), alloc);
-        bytes.extend_from_slice(rb.bytes);
-        let (kind, _, _) = rb.key.parts();
-        with alloc = alloc {
-            entries.push(DirEntry { hash: rb.hash.0, bucket: rb.id, rows: rb.rows, kind });
-            if let Some(trait_) = rb.key.trait_() {
-                traits.push(trait_mark(trait_));
-            }
-            buckets.push(Bucket { id: rb.id, hash: rb.hash, key: rb.key, bytes });
-        }
-        match rb.key {
-            BucketKey::UnreadTrait { .. } => unread.trait_ = unread.trait_.saturating_add(rb.rows),
-            BucketKey::Blind => unread.blind = unread.blind.saturating_add(rb.rows),
-            _ => {}
-        }
-        *total_rows = total_rows.saturating_add(rb.rows as usize);
-    };
-
     let mut gi = 0usize;
     let mut ri = 0usize;
     while gi < groups.len() || ri < kept_reused.len() {
         let take_reuse = match (groups.get(gi), kept_reused.get(ri)) {
-            (Some(&(gh, gkey, gstart, gend)), Some(&rb)) => match gh.cmp(&rb.hash) {
+            (Some(&(gh, ..)), Some(rb)) => match gh.cmp(&rb.hash) {
                 core::cmp::Ordering::Less => false,
                 core::cmp::Ordering::Greater => true,
                 core::cmp::Ordering::Equal => {
-                    // Both have this hash: reuse verbatim when untouched (or when planted bug skips
-                    // the dirty check) and key matches; otherwise re-encode from `groups`.
-                    let count = (gend - gstart) as u32;
-                    let can_reuse = skip_dirty || (dirty_sorted.binary_search(&gh).is_err() && rb.key == gkey && rb.rows == count);
-                    if can_reuse {
-                        emit_reused(rb, &mut buckets, &mut entries, &mut traits, &mut unread, &mut total_rows);
+                    // A freshly filed group supersedes the old bucket even when its size is unchanged.
+                    if skip_dirty {
                         gi += 1;
+                    } else {
                         ri += 1;
-                        continue;
                     }
-                    ri += 1;
-                    false
+                    skip_dirty
                 }
             },
             (Some(_), None) => false,
             (None, Some(_)) => true,
             (None, None) => break,
         };
-        if take_reuse {
-            let rb = kept_reused[ri];
-            emit_reused(rb, &mut buckets, &mut entries, &mut traits, &mut unread, &mut total_rows);
-            ri += 1;
-            continue;
+        // Reject an oversized merge before allocating or copying its next bucket.
+        let count = if take_reuse {
+            kept_reused[ri].rows
+        } else {
+            let (_, _, start, end) = groups[gi];
+            (end - start) as u32
+        };
+        total_rows = total_rows.checked_add(count as usize)
+            .ok_or(ImplIndexError::TooManyRows { krate, count: usize::MAX })?;
+        if total_rows > MAX_ROWS {
+            return Err(ImplIndexError::TooManyRows { krate, count: total_rows });
         }
-        let (hash, key, gstart, gend) = groups[gi];
-        gi += 1;
-        stored.clear();
-        stored.extend_from_iter(keyed[gstart..gend].iter().map(|(_, _, row)| StoredRow {
-            impl_: row.impl_.0,
-            header: row.header,
-            flags: row.flags.bits(),
-        }));
-        let bytes = write_bucket(hash, key, &stored, alloc);
-        let id = blaze_format::buffer_id(&bytes);
+        let (hash, key, id, bytes) = if take_reuse {
+            let rb = kept_reused[ri];
+            ri += 1;
+            let mut bytes = RecordBytes::with_capacity_in(rb.bytes.len(), alloc);
+            bytes.extend_from_slice(rb.bytes);
+            (rb.hash, rb.key, rb.id, bytes)
+        } else {
+            let (hash, key, gstart, gend) = groups[gi];
+            gi += 1;
+            stored.clear();
+            stored.extend_from_iter(keyed[gstart..gend].iter().map(|(_, _, row)| StoredRow {
+                impl_: row.impl_.0,
+                header: row.header,
+                flags: row.flags.bits(),
+            }));
+            let bytes = write_bucket(hash, key, &stored, alloc);
+            (hash, key, blaze_format::buffer_id(&bytes), bytes)
+        };
         let (kind, _, _) = key.parts();
-        let count = (gend - gstart) as u32;
         entries.push(DirEntry { hash: hash.0, bucket: id, rows: count, kind });
         buckets.push(Bucket { id, hash, key, bytes });
         if let Some(trait_) = key.trait_() {
             traits.push(trait_mark(trait_));
         }
-        match key {
-            BucketKey::UnreadTrait { .. } => unread.trait_ = unread.trait_.saturating_add(count),
-            BucketKey::Blind => unread.blind = unread.blind.saturating_add(count),
-            _ => {}
-        }
-        total_rows = total_rows.saturating_add(gend - gstart);
+        let counter = match key {
+            BucketKey::UnreadTrait { .. } => &mut unread.trait_,
+            BucketKey::Blind => &mut unread.blind,
+            BucketKey::Trait { .. } | BucketKey::Blanket { .. } | BucketKey::Inherent { .. } => continue,
+        };
+        *counter = counter.checked_add(count)
+            .ok_or(ImplIndexError::TooManyRows { krate, count: total_rows })?;
     }
     drop(stored);
     drop(groups);
     drop(keyed);
     drop(kept_reused);
     drop(dirty_sorted);
-
-    if total_rows > MAX_ROWS {
-        return Err(ImplIndexError::TooManyRows { krate, count: total_rows });
-    }
 
     traits.sort_unstable();
     traits.dedup();
@@ -764,11 +760,31 @@ pub struct DirectoryView<'a> {
 }
 
 impl<'a> DirectoryView<'a> {
-    /// The directory in `buffer`, its schema and layout checked: O(1), the entries being
-    /// plain.
+    /// Check the complete directory before using its hashes for binary search.
     pub fn read(buffer: &'a [u8]) -> Result<DirectoryView<'a>, FormatError> {
         let root = blaze_format::open_as::<DirectoryRoot>(buffer, DIRECTORY_SCHEMA)?;
-        Ok(Self::view(root))
+        let mut layout = Layout::new(buffer);
+        let view = Self { krate: CrateItemKey(root.krate), entries: layout.pushed(&root.entries)? };
+        layout.finish::<DirectoryRoot>()?;
+        let at = blaze_format::Verified::at(root) as u64;
+        if view.krate.prefix() == [0; 8] || view.entries.len() > MAX_ROWS {
+            return Err(FormatError::Invalid { at, what: "invalid impl directory crate or entry count" });
+        }
+        check_increasing(view.entries, buffer, "impl directory hashes not strictly increasing", |entry| entry.hash)?;
+        let mut total = 0usize;
+        let blind = BucketKey::Blind.hash();
+        for entry in view.entries {
+            let bad = |what| FormatError::Invalid { at: at_of_record(entry, buffer), what };
+            if !matches!(entry.kind, KIND_TRAIT | KIND_BLANKET | KIND_INHERENT | KIND_UNREAD_TRAIT | KIND_BLIND)
+                || (entry.kind == KIND_BLIND) != (entry.hash == blind.0)
+            {
+                return Err(bad("invalid impl directory bucket kind or blind hash"));
+            }
+            total = total.checked_add(entry.rows as usize)
+                .filter(|&n| entry.rows != 0 && n <= MAX_ROWS)
+                .ok_or_else(|| bad("empty impl bucket or too many impl rows"))?;
+        }
+        Ok(view)
     }
 
     /// # Safety
@@ -824,11 +840,30 @@ pub struct BucketView<'a> {
 }
 
 impl<'a> BucketView<'a> {
-    /// The bucket in `buffer`, its schema, layout and key checked: O(1), the rows being plain;
-    /// a row's flags are checked when it is read.
+    /// Check the key and every row before exposing a searchable bucket.
     pub fn read(buffer: &'a [u8]) -> Result<BucketView<'a>, FormatError> {
         let root = blaze_format::open_as::<BucketRoot>(buffer, BUCKET_SCHEMA)?;
-        Self::view(root)
+        let mut layout = Layout::new(buffer);
+        layout.pushed(&root.rows)?;
+        layout.finish::<BucketRoot>()?;
+        let view = Self::view(root)?;
+        if view.hash != view.key.hash() || view.rows.is_empty() || view.rows.len() > MAX_ROWS {
+            return Err(FormatError::Invalid { at: view.at, what: "invalid impl bucket hash or row count" });
+        }
+        check_increasing(view.rows, buffer, "impl keys not strictly increasing", |row| row.impl_)?;
+        let prefix = ItemKey(view.rows[0].impl_).crate_prefix();
+        for stored in view.rows {
+            let row = view.decode(stored)?;
+            if prefix == [0; 8] || row.impl_.crate_prefix() != prefix
+                || check_header(&row).is_err() || BucketKey::of(&row) != view.key
+            {
+                return Err(FormatError::Invalid {
+                    at: at_of_record(stored, buffer),
+                    what: "impl row disagrees with its crate, header or bucket",
+                });
+            }
+        }
+        Ok(view)
     }
 
     /// # Safety
@@ -865,8 +900,11 @@ impl<'a> BucketView<'a> {
 
     /// Row `at`, by impl key's order.
     pub fn row(&self, at: usize) -> Option<Result<ImplRow, FormatError>> {
-        let stored = self.rows.get(at)?;
-        Some(match ImplFlags::from_bits(stored.flags) {
+        self.rows.get(at).map(|stored| self.decode(stored))
+    }
+
+    fn decode(&self, stored: &StoredRow) -> Result<ImplRow, FormatError> {
+        match ImplFlags::from_bits(stored.flags) {
             Ok(flags) => Ok(ImplRow {
                 impl_: ItemKey(stored.impl_),
                 trait_: self.key.trait_(),
@@ -875,7 +913,7 @@ impl<'a> BucketView<'a> {
                 header: stored.header,
             }),
             Err(_) => Err(FormatError::Invalid { at: self.at, what: "an impl row with flags blaze does not know" }),
-        })
+        }
     }
 
     /// The row of `impl_`, by a binary search.
@@ -896,10 +934,38 @@ pub struct NoImplsOfView<'a> {
 }
 
 impl<'a> NoImplsOfView<'a> {
-    /// The record in `buffer`, its schema and layout checked: O(1).
+    /// Check both search columns and the row budget for unread impls.
     pub fn read(buffer: &'a [u8]) -> Result<NoImplsOfView<'a>, FormatError> {
         let root = blaze_format::open_as::<NoImplsRoot>(buffer, NO_IMPLS_SCHEMA)?;
-        Ok(Self::view(root))
+        let mut layout = Layout::new(buffer);
+        let view = Self {
+            krate: CrateItemKey(root.krate),
+            traits: layout.pushed(&root.traits)?,
+            buckets: layout.pushed(&root.buckets)?,
+            unread_trait: root.unread_trait,
+            blind: root.blind,
+        };
+        layout.finish::<NoImplsRoot>()?;
+        let at = blaze_format::Verified::at(root) as u64;
+        let bad = |what| FormatError::Invalid { at, what };
+        let unread = view.unread_trait.checked_add(view.blind)
+            .filter(|&count| count as usize <= MAX_ROWS)
+            .ok_or_else(|| bad("too many unread impl rows"))?;
+        // Trait marks may collide, as may bucket marks. Each distinct trait needs at
+        // least one read row. All blind rows share one bucket.
+        if view.krate.prefix() == [0; 8]
+            || view.traits.len() > MAX_ROWS - unread as usize
+            || view.buckets.len() > MAX_ROWS - view.blind as usize + usize::from(view.blind != 0)
+            || (view.buckets.is_empty() && (!view.traits.is_empty() || unread != 0))
+        {
+            return Err(bad("invalid impl filter crate or mark counts"));
+        }
+        check_increasing(view.traits, buffer, "trait marks not strictly increasing", |&mark| mark)?;
+        check_increasing(view.buckets, buffer, "bucket marks not strictly increasing", |&mark| mark)?;
+        if view.blind != 0 && !view.may_hold_bucket(BucketKey::Blind.hash()) {
+            return Err(bad("missing blind impl bucket mark"));
+        }
+        Ok(view)
     }
 
     /// # Safety
@@ -980,6 +1046,148 @@ mod reuse_tests {
 
     fn def_shape(krate: CrateItemKey, id: u8) -> SelfShape {
         SelfShape::new(crate::shape::Shape::Def(item_in(krate, id))).expect("non-zero crate prefix")
+    }
+
+    #[test]
+    fn directory_rejects_bad_order_kinds_and_counts() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let krate = CrateItemKey(ContentId([1; 32]));
+        let a = DirEntry { hash: [1; 16], bucket: ContentId([2; 32]), rows: 1, kind: KIND_TRAIT };
+        let b = DirEntry { hash: [2; 16], bucket: ContentId([3; 32]), ..a };
+        let mut bytes = write_directory(krate, &[a, b], alloc);
+        assert!(DirectoryView::read(&bytes).is_ok());
+        assert!(DirectoryView::read(&bytes[..bytes.len() - 1]).is_err());
+        // A sorted prefix still fits, but leaves an unreferenced entry before the root.
+        let root = blaze_format::open_as::<DirectoryRoot>(&bytes, DIRECTORY_SCHEMA).unwrap();
+        let len = at_of_record(&root.entries.len, &bytes) as usize;
+        bytes[len..len + 4].copy_from_slice(&1u32.to_le_bytes());
+        assert!(blaze_format::open_as::<DirectoryRoot>(&bytes, DIRECTORY_SCHEMA).is_ok());
+        assert!(DirectoryView::read(&bytes).is_err());
+        bytes[len..len + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(DirectoryView::read(&bytes).is_err());
+        let blind = DirEntry { hash: BucketKey::Blind.hash().0, ..a };
+        assert!(DirectoryView::read(&write_directory(krate, &[blind], alloc)).is_err());
+        let reserved = CrateItemKey(ContentId([0; 32]));
+        assert!(DirectoryView::read(&write_directory(reserved, &[a], alloc)).is_err());
+        match build_impl_index(reserved, &[], alloc) {
+            Ok(index) => {
+                index.drop_with(alloc);
+                panic!("reserved impl index owner accepted");
+            }
+            Err(error) => assert!(matches!(error, ImplIndexError::ForeignImpl { krate, .. } if krate == reserved)),
+        }
+        for entries in [
+            [a, a],
+            [b, a],
+            [a, DirEntry { rows: 0, ..b }],
+            [a, DirEntry { rows: MAX_ROWS as u32, ..b }],
+            [a, DirEntry { rows: u32::MAX, ..b }],
+            [a, DirEntry { kind: u32::MAX, ..b }],
+            [a, DirEntry { kind: KIND_BLIND, ..b }],
+        ] {
+            assert!(DirectoryView::read(&write_directory(krate, &entries, alloc)).is_err());
+        }
+    }
+
+    #[test]
+    fn bucket_rejects_invalid_keys_rows_and_flags_on_open() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let krate = CrateItemKey(ContentId([1; 32]));
+        let key = BucketKey::Inherent { shape: def_shape(krate, 3) };
+        let a = StoredRow { impl_: item_in(krate, 1).0, header: ContentId([3; 32]), flags: 0 };
+        let b = StoredRow { impl_: item_in(krate, 2).0, ..a };
+        let mut bytes = write_bucket(key.hash(), key, &[a, b], alloc);
+        assert!(BucketView::read(&bytes).is_ok());
+        assert!(BucketView::read(&bytes[..bytes.len() - 1]).is_err());
+        let root = blaze_format::open_as::<BucketRoot>(&bytes, BUCKET_SCHEMA).unwrap();
+        let at = blaze_format::Verified::at(root);
+        let len = at_of_record(&root.rows.len, &bytes) as usize;
+        bytes[len..len + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(BucketView::read(&bytes).is_err());
+        bytes[len..len + 4].copy_from_slice(&2u32.to_le_bytes());
+        bytes[at + offset_of!(BucketRoot, kind)..][..4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(BucketView::read(&bytes).is_err());
+        assert!(BucketView::read(&write_bucket(key.hash(), key, &[], alloc)).is_err());
+        assert!(BucketView::read(&write_bucket(BucketKey::Blind.hash(), key, &[a], alloc)).is_err());
+        let placeholder = BucketKey::Inherent { shape: SelfShape::PLACEHOLDER };
+        assert!(BucketView::read(&write_bucket(placeholder.hash(), placeholder, &[a], alloc)).is_err());
+        let reserved = BucketKey::Blanket { trait_: ItemKey(ContentId([0; 32])) };
+        assert!(BucketView::read(&write_bucket(reserved.hash(), reserved, &[a], alloc)).is_err());
+        let unread = BucketKey::UnreadTrait { shape: key.shape() };
+        // A valid inherent row cannot be filed as an unread trait even with a matching hash.
+        assert!(BucketView::read(&write_bucket(unread.hash(), unread, &[a], alloc)).is_err());
+        for rows in [
+            [a, a],
+            [b, a],
+            [a, StoredRow { impl_: ContentId([2; 32]), ..b }],
+            [a, StoredRow { flags: u32::MAX, ..b }],
+            [a, StoredRow { flags: ImplFlags::UNSAFE.bits(), ..b }],
+            [a, StoredRow { flags: ImplFlags::TRAIT_UNREAD.bits(), ..b }],
+            [a, StoredRow { flags: ImplFlags::SELF_UNREAD.bits(), ..b }],
+        ] {
+            assert!(BucketView::read(&write_bucket(key.hash(), key, &rows, alloc)).is_err());
+        }
+    }
+
+    #[test]
+    fn reused_bucket_cannot_hide_a_fresh_group_or_overflow_the_budget() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let krate = CrateItemKey(ContentId([1; 32]));
+        let shape = def_shape(krate, 3);
+        let key = BucketKey::Inherent { shape };
+        let hash = key.hash();
+        let impl_ = item_in(krate, 1);
+        let stored = StoredRow { impl_: impl_.0, header: ContentId([3; 32]), flags: 0 };
+        let bytes = write_bucket(hash, key, &[stored], alloc);
+        let old = ReuseBucket { hash, key, id: blaze_format::buffer_id(&bytes), rows: 1, bytes: &bytes };
+        let fresh = ImplRow { impl_, trait_: None, shape, flags: ImplFlags::NONE, header: ContentId([4; 32]) };
+        let index = build_impl_index_with_reuse(krate, &[fresh], &[old], &[], alloc).unwrap();
+        let index = LinearGuard::new(index, |index: CrateImpls<'_>| index.drop_with(alloc));
+        let view = BucketView::read(&index.buckets[0].bytes).unwrap();
+        assert_eq!(view.find(impl_).unwrap().unwrap(), fresh);
+        let oversized = ReuseBucket { rows: u32::MAX, ..old };
+        let result = build_impl_index_with_reuse(krate, &[], &[oversized], &[], alloc);
+        match result {
+            Ok(index) => {
+                index.drop_with(alloc);
+                panic!("oversized bucket accepted");
+            }
+            Err(error) => assert!(matches!(error, ImplIndexError::TooManyRows { .. })),
+        }
+    }
+
+    #[test]
+    fn filter_rejects_invalid_partitions_marks_and_unread_counts() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let krate = CrateItemKey(ContentId([1; 32]));
+        let none = Unread { trait_: 0, blind: 0 };
+        let mut bytes = write_no_impls(krate, &[1, 2], &[3, 4], none, alloc);
+        assert!(NoImplsOfView::read(&bytes).is_ok());
+        assert!(NoImplsOfView::read(&bytes[..bytes.len() - 1]).is_err());
+        let root = blaze_format::header(&bytes).unwrap().root as usize;
+        let buckets = root + offset_of!(NoImplsRoot, buckets);
+        let offset = i32::from_le_bytes(bytes[buckets..buckets + 4].try_into().unwrap());
+        // Both columns still increase when the second aliases the last trait.
+        for invalid in [offset - 8, i32::MIN, i32::MAX] {
+            bytes[buckets..buckets + 4].copy_from_slice(&invalid.to_le_bytes());
+            assert!(NoImplsOfView::read(&bytes).is_err());
+        }
+        bytes[buckets..buckets + 4].copy_from_slice(&offset.to_le_bytes());
+        bytes[buckets + 4..buckets + 8].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(NoImplsOfView::read(&bytes).is_err());
+        for marks in [[1, 1], [2, 1]] {
+            assert!(NoImplsOfView::read(&write_no_impls(krate, &marks, &[3, 4], none, alloc)).is_err());
+            assert!(NoImplsOfView::read(&write_no_impls(krate, &[], &marks, none, alloc)).is_err());
+        }
+        assert!(NoImplsOfView::read(&write_no_impls(krate, &[1], &[], none, alloc)).is_err());
+        let missing = BucketKey::Blind.hash().mark() ^ 1;
+        for unread in [
+            Unread { trait_: u32::MAX, blind: 1 },
+            Unread { trait_: MAX_ROWS as u32, blind: 0 },
+            Unread { trait_: 0, blind: 1 },
+        ] {
+            assert!(NoImplsOfView::read(&write_no_impls(krate, &[1], &[missing], unread, alloc)).is_err());
+        }
     }
 
     fn draw_row(tape: &Tape, krate: CrateItemKey, slot: u8) -> ImplRow {

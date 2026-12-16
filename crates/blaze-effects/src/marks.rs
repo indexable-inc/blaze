@@ -1,5 +1,5 @@
 //! What an item's `blaze::` effect attributes declare (effect-check.md, "Rows and marks"), read
-//! one attribute at a time while its head is lowered, and the two bytes the head record keeps.
+//! one attribute at a time while its head is lowered, and the five bytes the head record keeps.
 //!
 //! - `#[blaze::expect(w, ..)]` is exact: [`Declared::Exact`] of the listed words
 //!   (`expect()` is the empty row).
@@ -188,6 +188,7 @@ pub struct MarksReader {
     nopanic: bool,
     nonblocking: bool,
     sig_pure: bool,
+    sig_has_effects: bool,
     sig_row: Option<EffectSet>,
     trusted: EffectSet,
     exact: Option<EffectSet>,
@@ -208,6 +209,7 @@ impl MarksReader {
             nopanic: false,
             nonblocking: false,
             sig_pure: false,
+            sig_has_effects: false,
             sig_row: None,
             trusted: EffectSet::PURE,
             exact: None,
@@ -220,7 +222,7 @@ impl MarksReader {
     /// `State`, `Suspend`).
     pub fn read_sig_pure(&mut self) {
         self.sig_pure = true;
-        if self.sig_row.is_some_and(|row| !row.is_pure()) {
+        if self.sig_has_effects {
             self.fail(MarkError::PureWithEffects);
         }
     }
@@ -232,7 +234,10 @@ impl MarksReader {
             self.fail(MarkError::DeviceHostEffect);
             return;
         }
-        if self.sig_pure && (has_row_var || !concrete.is_pure()) {
+        // Intersecting concrete bounds loses evidence of a nonempty or open clause.
+        // Keep that evidence even when the pure qualifier is read last.
+        self.sig_has_effects |= has_row_var || !concrete.is_pure();
+        if self.sig_pure && self.sig_has_effects {
             self.fail(MarkError::PureWithEffects);
             return;
         }
@@ -286,8 +291,10 @@ impl MarksReader {
     }
 
     fn fail(&mut self, e: MarkError) {
-        // The first error is the one named.
-        self.error.get_or_insert(e);
+        // Stable record codes determine precedence across reader visitation orders.
+        if self.error.is_none_or(|prior| e.code() < prior.code()) {
+            self.error = Some(e);
+        }
     }
 
     /// What the attributes and signature effect clauses read declare.
@@ -426,28 +433,26 @@ impl EffectCapBridge {
 
     /// Monotonically attenuates `parent` down to the exact capability domains permitted by
     /// `effects`:
-    /// - `EffectSet::PURE` (`∅` / `pure fn`) returns [`CapabilityPolicy::pure_dependency()`]
-    ///   directly with zero allocations.
+    /// - `EffectSet::PURE` (`∅` / `pure fn`) grants no capabilities and caps the parent's
+    ///   limits at the pure budget without allocating.
     /// - `fs_allow` rules are inherited from `parent` iff `effects.contains(EffectSet::FS)`.
     /// - `net_allow` rules are inherited from `parent` iff `effects.contains(EffectSet::NET)`.
-    /// - Explicit `fs_deny` / `net_deny` / `env_deny` / `proc_deny` rules from `parent` are
-    ///   always preserved (deny always beats allow).
+    /// - Nonempty rows preserve explicit deny rules. Pure rows deny all access already.
     /// - Resource limits are component-wise attenuated against `parent.limits`.
     pub fn attenuate_policy<'id, A: Allocator>(
         effects: EffectSet,
         parent: &CapabilityPolicy<'id>,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<CapabilityPolicy<'id>, CapError> {
+        let mut out = CapabilityPolicy::pure_dependency();
+        out.limits = Self::limits_for_row(effects).attenuate(parent.limits);
         if effects.is_pure() {
-            return Ok(CapabilityPolicy::pure_dependency());
+            return Ok(out);
         }
         let s = EffectCapSummary::of(effects);
-        let mut out = CapabilityPolicy::pure_dependency();
-        out.enforce_builtin_denies = true;
         out.allow_stdio = parent.allow_stdio && (s.needs_fs || s.needs_net);
         out.allow_monotonic_clock = parent.allow_monotonic_clock && (s.may_block || s.may_suspend);
         out.allow_deterministic_rng = parent.allow_deterministic_rng && s.uses_state;
-        out.limits = Self::limits_for_row(effects).attenuate(parent.limits);
 
         let copy_res = (|| -> Result<(), CapError> {
             if s.needs_fs {
@@ -546,6 +551,7 @@ fn blaze_name(path: &str) -> Option<&str> {
 fn expect_list(text: &str) -> Result<EffectSet, MarkError> {
     let inner = text.trim().strip_prefix('(').and_then(|s| s.strip_suffix(')')).ok_or(MarkError::ExpectNeedsList)?;
     let mut row = EffectSet::PURE;
+    let mut repeated = false;
     let mut words = inner.split(',').map(str::trim).peekable();
     while let Some(word) = words.next() {
         if word.is_empty() {
@@ -556,10 +562,11 @@ fn expect_list(text: &str) -> Result<EffectSet, MarkError> {
             return Err(MarkError::UnknownWord);
         }
         let one = EffectSet::from_word(word).ok_or(MarkError::UnknownWord)?;
-        if row.contains(one) {
-            return Err(MarkError::RepeatedWord);
-        }
+        repeated |= row.contains(one);
         row = row.union(one);
+    }
+    if repeated {
+        return Err(MarkError::RepeatedWord);
     }
     if !row.device_violations().is_pure() {
         return Err(MarkError::DeviceHostEffect);
@@ -579,7 +586,7 @@ mod tests {
         r.finish()
     }
 
-    /// Each form to its row; each row survives the head record's two bytes. Flipped by
+    /// Each form to its row; each row survives the head record's five bytes. Flipped by
     /// `Declared::from_marks`'s `PURE_BOUND` start (the `pure` row) and by `expect_list`'s
     /// `union` (the exact row).
     #[test]
@@ -736,6 +743,25 @@ mod tests {
         let [p0, p1] = EffectSet::PANIC.bits().to_le_bytes();
         assert_eq!(ItemRow::from_bytes([4, h0, h1, p0, p1]), None);
         assert_eq!(ItemRow::from_bytes([5, 0, 0, 0, 0]), None);
+    }
+
+    #[test]
+    fn competing_errors_have_stable_precedence() {
+        for reverse in [false, true] {
+            let mut reader = MarksReader::new();
+            if reverse {
+                reader.read("blaze::pure", Args::Other);
+            }
+            reader.read_sig_pure();
+            reader.read_sig_effect_row(EffectSet::FS, false);
+            if !reverse {
+                reader.read("blaze::pure", Args::Other);
+            }
+            assert_eq!(reader.finish(), ItemRow::Malformed(MarkError::MarkWithArgs));
+        }
+        for words in ["(alloc, alloc, bogus)", "(bogus, alloc, alloc)"] {
+            assert_eq!(expect_list(words), Err(MarkError::UnknownWord));
+        }
     }
 
     /// Wave 1 `pure fn` (`sig::PURE`) and `! {Alloc, Fs, Net, Panic}` (`head::EFFECT_ROW`) lower

@@ -27,8 +27,7 @@ use blaze_own::Alloc;
 
 use crate::scratch::ScratchVec;
 
-use crate::column::RecordBytes;
-use crate::crate_graph::slice_field;
+use crate::column::{Layout, RecordBytes, Text, at_of_record, field_at, text_in, text_of};
 
 /// The longest lang item name, in bytes: a bound on a table entry (rule 18), far past every
 /// name rustc's table has (the longest, 36 bytes, is `panic_misaligned_pointer_dereference`).
@@ -81,11 +80,6 @@ impl<'t> LangName<'t> {
         Ok(LangName(text))
     }
 
-    /// The name in `bytes`, as a record holds it, refused when no name writes them.
-    fn from_bytes(bytes: &'t [u8]) -> Option<LangName<'t>> {
-        LangName::new(core::str::from_utf8(bytes).ok()?).ok()
-    }
-
     pub fn as_str(&self) -> &'t str {
         self.0
     }
@@ -110,7 +104,7 @@ pub enum LangItemsError<'t> {
     Duplicate { krate: CrateItemKey, name: LangName<'t>, first: ItemKey, second: ItemKey },
     /// An item not of the crate whose record is built.
     ForeignItem { krate: CrateItemKey, name: LangName<'t>, item: ItemKey },
-    /// The names' bytes together are past what a record's `u32` offsets reach.
+    /// The tables exceed a record's count or relative offset limits.
     TooLarge { bytes: usize },
 }
 
@@ -126,7 +120,7 @@ impl fmt::Display for LangItemsError<'_> {
                 "the lang item `{name}` of the crate {krate:x} names {item:x}, an item of another crate"
             ),
             LangItemsError::TooLarge { bytes } => {
-                write!(f, "lang item names of {bytes} bytes together, past a record's 4 GiB")
+                write!(f, "lang item tables with {bytes} name bytes exceed the record's offset limits")
             }
         }
     }
@@ -140,6 +134,12 @@ blaze_format::record! {
         item: ContentId,
         name_at: u32,
         name_len: u32,
+    }
+}
+
+impl LangEntry {
+    fn text(&self) -> Text {
+        Text { at: self.name_at, len: self.name_len }
     }
 }
 
@@ -185,7 +185,9 @@ fn build_lang_items_record<'a, 't>(
             second: pair[1].1,
         });
     }
-    let total: usize = entries.iter().map(|(name, _)| name.0.len()).sum();
+    let total = entries.iter().try_fold(0usize, |total, (name, _)| {
+        total.checked_add(name.0.len()).ok_or(LangItemsError::TooLarge { bytes: usize::MAX })
+    })?;
     if u32::try_from(total).is_err() {
         return Err(LangItemsError::TooLarge { bytes: total });
     }
@@ -203,8 +205,10 @@ fn build_lang_items_record<'a, 't>(
     let at = out.next::<LangRoot>();
     let root = LangRoot {
         krate: krate.0,
-        entries: slice_field(at, offset_of!(LangRoot, entries), entries_at, rows.len()),
-        names: slice_field(at, offset_of!(LangRoot, names), names_at, names.len()),
+        entries: Slice::between_as(field_at(at, offset_of!(LangRoot, entries)), entries_at, rows.len())
+            .map_err(|_| LangItemsError::TooLarge { bytes: total })?,
+        names: Slice::between_as(field_at(at, offset_of!(LangRoot, names)), names_at, names.len())
+            .map_err(|_| LangItemsError::TooLarge { bytes: total })?,
     };
     let written = out.push(&root);
     debug_assert_eq!(written, at);
@@ -216,7 +220,7 @@ fn build_lang_items_record<'a, 't>(
 pub struct LangItemsView<'a> {
     krate: CrateItemKey,
     entries: &'a [LangEntry],
-    names: &'a [u8],
+    names: &'a str,
 }
 
 impl<'a> LangItemsView<'a> {
@@ -224,20 +228,37 @@ impl<'a> LangItemsView<'a> {
     /// reads names without checking them again.
     pub fn read(buffer: &'a [u8]) -> Result<LangItemsView<'a>, FormatError> {
         let root = blaze_format::open_as::<LangRoot>(buffer, LANG_SCHEMA)?;
-        let at = blaze_format::header(buffer)?.root;
-        let entries = root.entries.follow(buffer)?;
-        let names = root.names.follow(buffer)?;
+        let krate = CrateItemKey(root.krate);
+        let mut layout = Layout::new(buffer);
+        let entries = layout.pushed(&root.entries)?;
+        let bytes = layout.pushed(&root.names)?;
+        layout.finish::<LangRoot>()?;
+        let at = at_of_record(&root.names, buffer);
+        let names = core::str::from_utf8(bytes)
+            .map_err(|_| FormatError::Invalid { at, what: "invalid UTF-8 in lang item names" })?;
+        let mut next = 0usize;
         let mut last: Option<LangName<'a>> = None;
         for entry in entries {
-            let name = name_bytes(names, entry)
-                .and_then(LangName::from_bytes)
-                .ok_or(FormatError::Invalid { at, what: "a lang item name no name writes" })?;
-            if last.is_some_and(|last| last >= name) {
-                return Err(FormatError::Invalid { at, what: "lang items not sorted strictly by name" });
+            let at = at_of_record(entry, buffer);
+            let bad = |what: &'static str| FormatError::Invalid { at, what };
+            if !ItemKey(entry.item).is_of(krate) {
+                return Err(bad("a lang item from another crate"));
             }
+            if usize::try_from(entry.name_at) != Ok(next) {
+                return Err(bad("lang item names are not packed consecutively"));
+            }
+            let text = text_in(names, entry.text()).ok_or(bad("invalid lang item name span"))?;
+            let name = LangName::new(text).map_err(|_| bad("invalid lang item name"))?;
+            if last.is_some_and(|last| last >= name) {
+                return Err(bad("lang items not sorted strictly by name"));
+            }
+            next = next.checked_add(text.len()).ok_or(bad("lang item name offset overflow"))?;
             last = Some(name);
         }
-        Ok(LangItemsView { krate: CrateItemKey(root.krate), entries, names })
+        if next != names.len() {
+            return Err(FormatError::Invalid { at, what: "unclaimed lang item name bytes" });
+        }
+        Ok(LangItemsView { krate, entries, names })
     }
 
     pub fn krate(&self) -> CrateItemKey {
@@ -246,11 +267,10 @@ impl<'a> LangItemsView<'a> {
 
     /// The item the crate defines as `name`.
     pub fn get(&self, name: LangName<'_>) -> Option<ItemKey> {
-        let at = self
-            .entries
-            .binary_search_by(|entry| name_bytes(self.names, entry).cmp(&Some(name.as_str().as_bytes())))
-            .ok()?;
-        Some(ItemKey(self.entries[at].item))
+        match self.entries.binary_search_by(|entry| self.name_of(entry).as_str().cmp(name.as_str())) {
+            Ok(at) => Some(ItemKey(self.entries[at].item)),
+            Err(_) => None,
+        }
     }
 
     /// Every lang item, by name.
@@ -261,16 +281,93 @@ impl<'a> LangItemsView<'a> {
 
     /// The name of `entry`, which `read` checked.
     fn name_of(&self, entry: &LangEntry) -> LangName<'a> {
-        let names: &'a [u8] = self.names;
-        match name_bytes(names, entry).map(core::str::from_utf8) {
-            Some(Ok(text)) => LangName(text),
-            _ => unreachable!("`LangItemsView::read` checked every entry's name"),
-        }
+        LangName(text_of(self.names, entry.text()))
     }
 }
 
-/// The bytes `entry` names in `names`, if they are in it.
-fn name_bytes<'a>(names: &'a [u8], entry: &LangEntry) -> Option<&'a [u8]> {
-    let start = entry.name_at as usize;
-    names.get(start..start.checked_add(entry.name_len as usize)?)
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blaze_format::Aligned;
+    use blaze_own::testing::heap;
+    use crate::crate_graph::slice_field;
+
+    const KRATE: CrateItemKey = CrateItemKey(ContentId([b'a'; 32]));
+
+    fn record(entries: &[LangEntry], names: &[u8]) -> Aligned {
+        let mut out = Writer::new(WriterOpts { schema: LANG_SCHEMA, alloc: heap().alloc(), capacity: None });
+        let entries_at = out.push_slice(entries);
+        let names_at = out.push_slice(names);
+        let at = out.next::<LangRoot>();
+        let root = LangRoot {
+            krate: KRATE.0,
+            entries: slice_field(at, offset_of!(LangRoot, entries), entries_at, entries.len()),
+            names: slice_field(at, offset_of!(LangRoot, names), names_at, names.len()),
+        };
+        assert_eq!(out.push(&root), at);
+        Aligned::copy_from(&out.finish(at))
+    }
+
+    #[test]
+    fn lookups_and_iteration_use_sorted_utf8_names() {
+        let mut other = KRATE.0;
+        other.0[31] = 1;
+        let a = (LangName::new("a").unwrap(), ItemKey(KRATE.0));
+        let b = (LangName::new("é").unwrap(), ItemKey(other));
+        let bytes = Aligned::copy_from(&build_lang_items(KRATE, &[b, a], heap().alloc()).unwrap());
+        let view = LangItemsView::read(&bytes).unwrap();
+        assert!(view.iter().eq([a, b]));
+        assert_eq!(view.get(a.0), Some(a.1));
+        assert_eq!(view.get(b.0), Some(b.1));
+        assert_eq!(view.get(LangName::new("b").unwrap()), None);
+        let empty = Aligned::copy_from(&build_lang_items(KRATE, &[], heap().alloc()).unwrap());
+        assert_eq!(LangItemsView::read(&empty).unwrap().get(a.0), None);
+    }
+
+    #[test]
+    fn entries_must_belong_to_the_crate_and_partition_names_in_order() {
+        let first = LangEntry { item: KRATE.0, name_at: 0, name_len: 1 };
+        let second = LangEntry { name_at: 1, ..first };
+        let pair = [first, second];
+        assert!(LangItemsView::read(&record(&pair, b"ab")).is_ok());
+        for names in [b"ba", b"aa"] {
+            assert!(LangItemsView::read(&record(&pair, names)).is_err());
+        }
+        let foreign = LangEntry { item: ContentId([b'x'; 32]), ..second };
+        assert!(LangItemsView::read(&record(&[first, foreign], b"ab")).is_err());
+        assert!(LangItemsView::read(&record(&pair, b"abc")).is_err());
+        let gap = LangEntry { name_at: 2, ..second };
+        assert!(LangItemsView::read(&record(&[first, gap], b"abc")).is_err());
+        let overlap = LangEntry { name_len: 2, ..first };
+        assert!(LangItemsView::read(&record(&[overlap, second], b"ab")).is_err());
+        for entry in [gap, LangEntry { name_at: u32::MAX, ..second }, LangEntry { name_len: u32::MAX, ..second }] {
+            assert!(LangItemsView::read(&record(&[first, entry], b"ab")).is_err());
+        }
+    }
+
+    #[test]
+    fn names_obey_lang_name_byte_limits_and_encoding() {
+        let check = |bytes: &[u8]| {
+            let entry = LangEntry { item: KRATE.0, name_at: 0, name_len: u32::try_from(bytes.len()).unwrap() };
+            LangItemsView::read(&record(&[entry], bytes)).is_ok()
+        };
+        assert!(check(&[b'a'; MAX_LANG_NAME]));
+        assert!(!check(&[b'a'; MAX_LANG_NAME + 1]));
+        assert!(!check(b""));
+        assert!(!check(b"a\0b"));
+        assert!(!check(b"\xff"));
+    }
+
+    #[test]
+    fn names_cannot_alias_the_entry_table_even_if_the_bytes_match() {
+        let bytes = record(&[LangEntry { item: KRATE.0, name_at: 0, name_len: 1 }], b"a");
+        let view = LangItemsView::read(&bytes).unwrap();
+        let entry = crate::column::at_of_record(&view.entries[0], &bytes);
+        let root = usize::try_from(blaze_format::header(&bytes).unwrap().root).unwrap();
+        let field = root + offset_of!(LangRoot, names);
+        let delta = i32::try_from(entry).unwrap() - i32::try_from(field).unwrap();
+        let mut corrupt = bytes.to_vec();
+        corrupt[field..field + 4].copy_from_slice(&delta.to_le_bytes());
+        assert!(LangItemsView::read(&Aligned::copy_from(&corrupt)).is_err());
+    }
 }

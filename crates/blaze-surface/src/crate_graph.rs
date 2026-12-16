@@ -332,7 +332,9 @@ fn build_graph<'a>(crates: &[CrateInput<'_>]) -> Result<RecordBytes<'a>, GraphEr
     if n > MAX_CRATES {
         return Err(GraphError::TooManyCrates { count: n });
     }
-    let edge_count: usize = crates.iter().map(|it| it.deps.len()).sum();
+    let edge_count = crates.iter().try_fold(0usize, |total, krate| {
+        total.checked_add(krate.deps.len()).ok_or(GraphError::TooManyEdges { count: usize::MAX })
+    })?;
     if edge_count > MAX_EDGES {
         return Err(GraphError::TooManyEdges { count: edge_count });
     }
@@ -480,17 +482,8 @@ fn build_graph<'a>(crates: &[CrateInput<'_>]) -> Result<RecordBytes<'a>, GraphEr
     for i in 0..n {
         let (done, rest) = closure.split_at_mut(i * words);
         let row = &mut rest[..words];
-        row[i / 64] |= 1 << (i % 64);
         let edges = &edge_rows[crate_rows[i].edges_at as usize..][..crate_rows[i].edges_len as usize];
-        for edge in edges {
-            let t = edge.dep as usize;
-            if CrateFlags(crate_rows[t].flags).contains(CrateFlags::PROC_MACRO) {
-                continue;
-            }
-            for (it, from) in row.iter_mut().zip(&done[t * words..(t + 1) * words]) {
-                *it |= *from;
-            }
-        }
+        fill_closure(row, i, &crate_rows, edges, done);
     }
     let mut dependents = ScratchVec::from_elem_in(0u64, n * words, alloc);
     for i in 0..n {
@@ -524,6 +517,21 @@ fn build_graph<'a>(crates: &[CrateInput<'_>]) -> Result<RecordBytes<'a>, GraphEr
     let written = out.push(&root);
     debug_assert_eq!(written, at);
     Ok(out.finish(at))
+}
+
+/// Compute a row from already established rows. Both callers bound the matrix by
+/// MAX_CRATES and establish that every dependency precedes i.
+fn fill_closure(row: &mut [u64], i: usize, crates: &[CrateRow], edges: &[EdgeRow], done: &[u64]) {
+    let words = row.len();
+    row[i / 64] |= 1 << (i % 64);
+    for edge in edges {
+        let t = edge.dep as usize;
+        if !CrateFlags(crates[t].flags).contains(CrateFlags::PROC_MACRO) {
+            for (it, from) in row.iter_mut().zip(&done[t * words..][..words]) {
+                *it |= *from;
+            }
+        }
+    }
 }
 
 /// One dependency as the graph holds it.
@@ -580,25 +588,38 @@ impl<'a> CrateGraphView<'a> {
         let root = blaze_format::open_as::<GraphRoot>(buffer, GRAPH_SCHEMA)?;
         let at = blaze_format::header(buffer)?.root;
         let bad = |what: &'static str| FormatError::Invalid { at, what };
+        let mut layout = crate::column::Layout::new(buffer);
         let view = CrateGraphView {
-            crates: root.crates.follow(buffer)?,
-            edges: root.edges.follow(buffer)?,
-            names: root.names.follow(buffer)?,
-            prefixes: root.prefixes.follow(buffer)?,
-            closure: root.closure.follow(buffer)?,
-            dependents: root.dependents.follow(buffer)?,
+            names: layout.pushed(&root.names)?,
+            edges: layout.pushed(&root.edges)?,
+            crates: layout.pushed(&root.crates)?,
+            prefixes: layout.pushed(&root.prefixes)?,
+            closure: layout.pushed(&root.closure)?,
+            dependents: layout.pushed(&root.dependents)?,
             words: root.words as usize,
         };
+        layout.finish::<GraphRoot>()?;
         let n = view.crates.len();
         if n > MAX_CRATES || view.words != words_for(n) {
             return Err(bad("a crate graph whose row width is not its crates'"));
         }
-        if view.closure.len() != n * view.words || view.dependents.len() != n * view.words {
+        if view.edges.len() > MAX_EDGES {
+            return Err(bad("too many edges in a crate graph"));
+        }
+        let cells = n.checked_mul(view.words).ok_or(bad("crate graph matrix size overflow"))?;
+        if view.closure.len() != cells || view.dependents.len() != cells {
             return Err(bad("a crate graph whose bit matrices are not n by n"));
         }
         if view.prefixes.len() != n {
             return Err(bad("a crate graph with a prefix row count that is not its crates'"));
         }
+        let mut next_edge = 0usize;
+        let mut next_name = 0usize;
+        let mut loaded = 0usize;
+        // A decreasing stack of keys finds the nearest earlier crate with a larger
+        // key in amortized constant time. Each index is below MAX_CRATES.
+        let mut larger = [0u16; MAX_CRATES];
+        let mut depth = 0usize;
         for (i, krate) in view.crates.iter().enumerate() {
             if edition_of_year(krate.edition).is_none() {
                 return Err(bad("a crate of an edition blaze does not know"));
@@ -606,25 +627,68 @@ impl<'a> CrateGraphView<'a> {
             if CrateFlags::from_bits(krate.flags).is_none() {
                 return Err(bad("a crate with flags blaze does not know"));
             }
-            let end = (krate.edges_at as usize).checked_add(krate.edges_len as usize);
-            let Some(edges) = end.and_then(|end| view.edges.get(krate.edges_at as usize..end)) else {
-                return Err(bad("a crate whose edges run past the edge table"));
-            };
+            if krate.edges_at as usize != next_edge {
+                return Err(bad("crate runs do not partition the edges"));
+            }
+            let end = next_edge.checked_add(krate.edges_len as usize).ok_or(bad("edge run overflow"))?;
+            let edges = view.edges.get(next_edge..end).ok_or(bad("edge run past the table"))?;
+            next_edge = end;
+            let mut previous: Option<&[u8]> = None;
+            let mut ready_at = 0usize;
             for edge in edges {
                 if edge.dep as usize >= i {
                     return Err(bad("an edge to a crate not before its dependent"));
                 }
-                if u16::try_from(edge.flags).ok().and_then(EdgeFlags::from_bits).is_none() {
+                ready_at = ready_at.max(edge.dep as usize + 1);
+                if edge.flags & !u32::from(EdgeFlags::ALL) != 0 {
                     return Err(bad("an edge with flags blaze does not know"));
                 }
-                let end = (edge.name_at as usize).checked_add(edge.name_len as usize);
-                let Some(name) = end.and_then(|end| view.names.get(edge.name_at as usize..end)) else {
-                    return Err(bad("an extern name past the name table"));
-                };
+                if edge.name_at as usize != next_name
+                    || !(1..=MAX_EXTERN_NAME).contains(&(edge.name_len as usize))
+                {
+                    return Err(bad("invalid extern name run"));
+                }
+                let end = next_name.checked_add(edge.name_len as usize).ok_or(bad("extern name overflow"))?;
+                let name = view.names.get(next_name..end).ok_or(bad("extern name past the table"))?;
+                next_name = end;
                 if core::str::from_utf8(name).is_err() {
                     return Err(bad("an extern name that is not UTF-8"));
                 }
+                if previous.is_some_and(|last| last >= name) {
+                    return Err(bad("extern names not sorted strictly"));
+                }
+                previous = Some(name);
             }
+            while depth != 0 && view.crates[usize::from(larger[depth - 1])].key < krate.key {
+                depth -= 1;
+            }
+            if depth != 0 && usize::from(larger[depth - 1]) >= ready_at {
+                return Err(bad("a ready crate skipped in key order"));
+            }
+            larger[depth] = i as u16;
+            depth += 1;
+
+            let index = CrateIndex::of_bit(i);
+            let mut expected = [0u64; words_for(MAX_CRATES)];
+            let row = &mut expected[..view.words];
+            fill_closure(row, i, view.crates, edges, view.closure);
+            if view.closure_row(index) != &*row {
+                return Err(bad("crate closure disagrees with dependencies"));
+            }
+            // Only enumerate established bits. Check inclusion and equal cardinality
+            // (at most MAX_CRATES squared), so even extra padding bits are refused.
+            for dep in view.closure(index) {
+                if view.dependents_row(dep)[i / 64] & (1 << (i % 64)) == 0 {
+                    return Err(bad("a missing dependent in the transpose"));
+                }
+                loaded += 1;
+            }
+        }
+        if next_edge != view.edges.len() || next_name != view.names.len() {
+            return Err(bad("unclaimed edges or extern name bytes"));
+        }
+        if loaded != view.dependents.iter().map(|word| word.count_ones() as usize).sum::<usize>() {
+            return Err(bad("an extra dependent in the transpose"));
         }
         for pair in view.prefixes.windows(2) {
             if pair[0].prefix >= pair[1].prefix {
@@ -632,9 +696,12 @@ impl<'a> CrateGraphView<'a> {
             }
         }
         for row in view.prefixes {
+            if row.prefix == [0; 8] {
+                return Err(bad("a reserved crate prefix"));
+            }
             match view.crates.get(row.index as usize) {
                 Some(krate) if CrateItemKey(krate.key).prefix() == row.prefix => {}
-                _ => return Err(bad("a prefix row naming a crate of another prefix")),
+                Some(_) | None => return Err(bad("a prefix row naming a crate of another prefix")),
             }
         }
         Ok(view)
@@ -721,5 +788,145 @@ impl<'a> CrateGraphView<'a> {
     /// Whether `a` loads `b`: true for `a == b`.
     pub fn depends_on(&self, a: CrateIndex, b: CrateIndex) -> bool {
         self.closure_row(a)[b.at() / 64] & (1 << (b.at() % 64)) != 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::column::{at_of, at_of_record};
+    use blaze_format::Aligned;
+
+    fn graph() -> Aligned {
+        let key = |n| CrateItemKey(ContentId([n; 32]));
+        let deps = [
+            DepInput { on: key(1), name: "a", flags: EdgeFlags::NONE },
+            DepInput { on: key(2), name: "b", flags: EdgeFlags::NONE },
+        ];
+        let input = [
+            CrateInput { key: key(1), edition: Edition::E2021, flags: CrateFlags::NONE, deps: &[] },
+            CrateInput { key: key(2), edition: Edition::E2021, flags: CrateFlags::PROC_MACRO, deps: &[] },
+            CrateInput { key: key(3), edition: Edition::E2021, flags: CrateFlags::NONE, deps: &deps },
+            CrateInput { key: key(4), edition: Edition::E2021, flags: CrateFlags::NONE, deps: &deps[..1] },
+        ];
+        Aligned::copy_from(&build_crate_graph(&input, blaze_own::testing::heap().alloc()).unwrap())
+    }
+
+    fn reject(bytes: &[u8], at: usize, replacement: &[u8]) {
+        let mut corrupt = bytes.to_vec();
+        corrupt[at..at + replacement.len()].copy_from_slice(replacement);
+        assert!(CrateGraphView::read(&Aligned::copy_from(&corrupt)).is_err(), "accepted edit at {at}");
+    }
+
+    #[test]
+    fn empty_graph_still_has_canonical_column_offsets() {
+        let bytes = build_crate_graph(&[], blaze_own::testing::heap().alloc()).unwrap();
+        let bytes = Aligned::copy_from(&bytes);
+        assert!(CrateGraphView::read(&bytes).unwrap().is_empty());
+        let root = blaze_format::header(&bytes).unwrap().root as usize;
+        reject(&bytes, root + offset_of!(GraphRoot, edges), &i32::MAX.to_le_bytes());
+    }
+
+    #[test]
+    fn graph_requires_exact_layout_and_partitions() {
+        let bytes = graph();
+        let view = CrateGraphView::read(&bytes).unwrap();
+        for end in 0..bytes.len() {
+            assert!(CrateGraphView::read(&bytes[..end]).is_err());
+        }
+        let mut longer = bytes.to_vec();
+        longer.extend_from_slice(&[0; blaze_format::ALIGN]);
+        let len = longer.len() as u64;
+        let len_at = offset_of!(blaze_format::Header, len);
+        longer[len_at..len_at + 8].copy_from_slice(&len.to_le_bytes());
+        assert!(CrateGraphView::read(&Aligned::copy_from(&longer)).is_err());
+        let root = blaze_format::header(&bytes).unwrap().root as usize;
+        reject(&bytes, root + offset_of!(GraphRoot, words), &u32::MAX.to_le_bytes());
+        reject(&bytes, root + offset_of!(GraphRoot, names) + 4, &u32::MAX.to_le_bytes());
+        reject(&bytes, root + offset_of!(GraphRoot, names) + 4, &4u32.to_le_bytes());
+        let field = root + offset_of!(GraphRoot, dependents);
+        let closure = at_of_record(&view.closure[0], &bytes) as i32;
+        reject(&bytes, field, &(closure - field as i32).to_le_bytes());
+        let last = at_of_record(&view.crates[3], &bytes) as usize;
+        for start in [0u32, 1, 3, u32::MAX] {
+            reject(&bytes, last + offset_of!(CrateRow, edges_at), &start.to_le_bytes());
+        }
+        for len in [0u32, u32::MAX] {
+            reject(&bytes, last + offset_of!(CrateRow, edges_len), &len.to_le_bytes());
+        }
+        let second = at_of_record(&view.edges[1], &bytes) as usize;
+        for start in [0u32, 2, u32::MAX] {
+            reject(&bytes, second + offset_of!(EdgeRow, name_at), &start.to_le_bytes());
+        }
+        for len in [0u32, 2, 256, u32::MAX] {
+            reject(&bytes, second + offset_of!(EdgeRow, name_len), &len.to_le_bytes());
+        }
+        for names in [b"aa", b"ba", b"a\xff"] {
+            reject(&bytes, at_of(view.names, &bytes) as usize, names);
+        }
+    }
+
+    #[test]
+    fn transitive_loads_cross_word_boundaries() {
+        let key = |n| CrateItemKey(ContentId([n; 32]));
+        let mut input: [CrateInput<'_>; 65] = core::array::from_fn(|i| CrateInput {
+            key: key(u8::try_from(i + 1).unwrap()),
+            edition: Edition::E2021,
+            flags: CrateFlags::NONE,
+            deps: &[],
+        });
+        let first = [DepInput { on: key(1), name: "first", flags: EdgeFlags::NONE }];
+        let second = [DepInput { on: key(2), name: "second", flags: EdgeFlags::NONE }];
+        input[1].deps = &first;
+        input[64].deps = &second;
+        let bytes = build_crate_graph(&input, blaze_own::testing::heap().alloc()).unwrap();
+        let bytes = Aligned::copy_from(&bytes);
+        let view = CrateGraphView::read(&bytes).unwrap();
+        let loads = view.closure_row(CrateIndex(64));
+        let loaded_by = view.dependents_row(CrateIndex(0));
+        assert_eq!(loads, &[3, 1]);
+        assert_eq!(loaded_by, &[3, 1]);
+        // Dropping just the transitive edge in both matrices preserves the transpose.
+        let mut shortened = bytes.to_vec();
+        shortened[usize::try_from(at_of_record(&loads[0], &bytes)).unwrap()] = 2;
+        reject(&shortened, usize::try_from(at_of_record(&loaded_by[1], &bytes)).unwrap(), &[0]);
+    }
+
+    #[test]
+    fn graph_rejects_bad_tags_indices_order_and_matrices() {
+        let bytes = graph();
+        let view = CrateGraphView::read(&bytes).unwrap();
+        let first = at_of_record(&view.crates[0], &bytes) as usize;
+        reject(&bytes, first + offset_of!(CrateRow, edition), &0u16.to_le_bytes());
+        reject(&bytes, first + offset_of!(CrateRow, flags), &16u16.to_le_bytes());
+        let edge = at_of_record(&view.edges[0], &bytes) as usize;
+        for flags in [8u32, 65536] {
+            reject(&bytes, edge + offset_of!(EdgeRow, flags), &flags.to_le_bytes());
+        }
+        for dep in [2u32, 3, u32::MAX] {
+            reject(&bytes, edge + offset_of!(EdgeRow, dep), &dep.to_le_bytes());
+        }
+        let prefix = at_of_record(&view.prefixes[0], &bytes) as usize;
+        reject(&bytes, prefix, &[2; 8]);
+        for index in [1u32, u32::MAX] {
+            reject(&bytes, prefix + offset_of!(PrefixRow, index), &index.to_le_bytes());
+        }
+        let mut reserved = bytes.to_vec();
+        reserved[prefix..prefix + 8].fill(0);
+        reject(&reserved, first, &[0; 8]);
+        // Even a consistent prefix index must not permit skipping a smaller ready crate.
+        let mut reversed = bytes.to_vec();
+        let second = at_of_record(&view.crates[1], &bytes) as usize;
+        reversed[first..first + 8].fill(2);
+        reversed[second..second + 8].fill(1);
+        let index = prefix + offset_of!(PrefixRow, index);
+        reversed[index..index + 4].copy_from_slice(&1u32.to_le_bytes());
+        reject(&reversed, index + core::mem::size_of::<PrefixRow>(), &0u32.to_le_bytes());
+        for bits in [1u64, 4, 7, 5 | (1 << 63)] {
+            reject(&bytes, at_of_record(&view.closure[2], &bytes) as usize, &bits.to_le_bytes());
+        }
+        for bits in [9u64, 15, 13 | (1 << 63)] {
+            reject(&bytes, at_of_record(&view.dependents[0], &bytes) as usize, &bits.to_le_bytes());
+        }
     }
 }

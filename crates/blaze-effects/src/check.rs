@@ -9,13 +9,13 @@
 //! `FnOnce`): what it captures by shared reference and mutates is `state` the same way.
 #![blaze::sans_io]
 
-use blaze_own::cap::Vec;
+use blaze_own::cap::{BTreeMap, BTreeSet, Vec};
 use blaze_own::{Alloc, LinearGuard};
 use blaze_ty::effect_ty::{EFFECT_BITS, EffectError, EffectSet, check_exact_effects};
 
 use crate::guard;
 use crate::facts::{Mode, Target};
-use crate::scan::{BoundArg, Cause, Witness};
+use crate::scan::{BoundArg, Cause, Via, Witness};
 use crate::solve::Summary;
 
 /// A summary as its root sees it.
@@ -30,11 +30,11 @@ pub struct Judged<I> {
 const STATE_AT: usize = 4;
 
 /// Judges `summary` at its root.
-pub fn judge<I: Copy>(summary: &Summary<I>) -> Judged<I> {
+pub fn judge<I: Copy + Ord>(summary: &Summary<I>) -> Judged<I> {
     let mut row = summary.row;
     let mut witness = summary.witness;
     if !row.contains(EffectSet::STATE) {
-        for v in summary.via.iter() {
+        let shared = summary.via.iter().filter(|v| {
             let first = match summary.hops.get(crate_usize(v.param)) {
                 // A pointer parameter: its type's hop.
                 Some(Some(h)) => *h,
@@ -43,14 +43,20 @@ pub fn judge<I: Copy>(summary: &Summary<I>) -> Judged<I> {
                 // A parameter the summary does not know: held as shared, never assumed owned.
                 None => Mode::Shared,
             };
-            if v.mode.join(first) == Mode::Shared {
-                row = row.union(EffectSet::STATE);
-                witness[STATE_AT] = Some(v.witness);
-                break;
-            }
+            v.mode.join(first) == Mode::Shared
+        });
+        if let Some(v) = shared.min_by_key(|v| via_key(**v)) {
+            row = row.union(EffectSet::STATE);
+            witness[STATE_AT] = Some(v.witness);
         }
     }
     Judged { row, witness }
+}
+
+// External summaries can repeat a parameter. Follow its strongest path, breaking
+// ties by site and cause so the root and the chain agree on the same witness.
+fn via_key<I: Copy + Ord>(v: Via<I>) -> impl Ord {
+    (v.param, core::cmp::Reverse(v.mode), v.witness.at.lo, v.witness.at.hi, v.witness.cause)
 }
 
 fn crate_usize(n: u32) -> usize {
@@ -152,25 +158,24 @@ pub struct Step<I> {
 /// The chain of `word` from `root`'s witness down to the primitive, through each callee's
 /// summary (`summary` looks one up); ends at a site the body has itself, at a row, at an unseen
 /// call, at recursion, or at a body met twice.
-pub fn chain<'s, I: Copy + Eq + 's>(
+pub fn chain<'s, I: Copy + Ord + 's>(
     root: I,
     first: Witness<I>,
     word: usize,
     summary: impl Fn(I) -> Option<&'s Summary<I>>,
 ) -> Vec<Step<I>> using alloc: Alloc<'_> {
     let mut steps = guard(Vec::<Step<I>>::new(), alloc);
+    let mut seen = guard(BTreeSet::new(), alloc);
     let mut body = root;
     let mut at = first;
-    loop {
-        if steps.iter().any(|s| s.body == body) {
-            break;
-        }
+    while seen.insert(body) {
         steps.push(Step { body, witness: at });
         let Cause::Call { callee, via } = at.cause else { break };
         let Some(s) = summary(callee) else { break };
         let next = match via {
             None => s.witness.get(word).copied().flatten(),
-            Some(p) => s.via.iter().find(|v| v.param == p).map(|v| v.witness),
+            Some(p) => s.via.iter().filter(|v| v.param == p)
+                .min_by_key(|v| via_key(**v)).map(|v| v.witness),
         };
         let Some(next) = next else { break };
         body = callee;
@@ -193,22 +198,35 @@ pub struct ArgViolation<I> {
 /// summary, its row, or every word when it is unseen, against the bound. `summary` looks up a
 /// settled summary; a body with none yet is an error of the driver's order (it solves the
 /// values first), returned as `Err(inst)`.
-pub fn check_bound_args<'s, I: Copy + 's>(
+pub fn check_bound_args<'s, I: Copy + Ord + 's>(
     args: &[BoundArg<I>],
     summary: impl Fn(I) -> Option<&'s Summary<I>>,
 ) -> Result<Vec<ArgViolation<I>>, I> using alloc: Alloc<'_> {
     let mut out = guard(Vec::new(), alloc);
-    for a in args {
+    let mut judged = guard(BTreeMap::<I, Judged<I>>::new(), alloc);
+    // Canonicalize before lookup so even the first missing summary is deterministic.
+    let mut ordered = guard(Vec::<BoundArg<I>>::new(), alloc);
+    ordered.extend_from_slice(args);
+    ordered.sort_unstable_by_key(|a| (a.at.lo, a.at.hi, a.arg, a.bound, a.value));
+    for a in ordered.iter() {
         let (row, witness) = match a.value {
             Target::Body(i) | Target::Allocator(i) => {
-                let Some(s) = summary(i) else { return Err(i) };
-                let j = judge(s);
+                let j = match judged.get(&i) {
+                    Some(j) => *j,
+                    None => {
+                        let Some(s) = summary(i) else { return Err(i) };
+                        let j = judge(s);
+                        judged.insert(i, j);
+                        j
+                    }
+                };
                 (j.row, Some(j.witness))
             }
             Target::Row { row, .. } => (row, None),
             Target::Unseen(_) => (EffectSet::HOST_ALL, None),
         };
-        let extra = row.difference(a.bound);
+        // A broad bound cannot legalize host operations in device code.
+        let extra = row.difference(a.bound).union(row.device_violations());
         if extra.is_pure() {
             continue;
         }
