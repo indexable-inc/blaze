@@ -1,0 +1,56 @@
+{
+  "crate": "blaze-comptime",
+  "status": "clean",
+  "wave": 3,
+  "last_pr": 3944,
+  "fixed": [
+    {
+      "pr": 3922,
+      "lane": "H34",
+      "severity": "P1",
+      "summary": "Harden protocol v3 wire framing, grant/host/guest state machines, deterministic fuel/seed checks, type handles, and impl_for expansion",
+      "mechanism": "Validated mount IDs and canonical cwds in grant.rs; enforced explicit guest request phases and reply validation in guest.rs; unified deadline and pre-increment fuel checks, validated randomness/words/NULs before mutating seed state, bounded listing storage with complete dependency digests, checked output/file-size arithmetic, and made subtree renames atomic in host.rs; enforced symmetric protocol v3 frame/field/body limits in wire.rs; added indexed canonical type handles with conflict rejection/rollback, checked layout/trailing-padding/sparse-enum sizing, and shared visit budgets in types.rs; hardened selector resolution, bounded interpolation, and atomic rollback with source-sensitive v2 expansion digests in impl_for.rs.",
+      "files": [
+        "crates/blaze-comptime/src/grant.rs",
+        "crates/blaze-comptime/src/guest.rs",
+        "crates/blaze-comptime/src/host.rs",
+        "crates/blaze-comptime/src/impl_for.rs",
+        "crates/blaze-comptime/src/lib.rs",
+        "crates/blaze-comptime/src/tests.rs",
+        "crates/blaze-comptime/src/types.rs",
+        "crates/blaze-comptime/src/wire.rs"
+      ]
+    },
+    {
+      "pr": 3944,
+      "lane": "H88",
+      "severity": "P1",
+      "summary": "Expose protocol v3 WireLimits and pre-flight request/reply payload sizing helpers for blaze-comptime-sys",
+      "mechanism": "Added bounded frame/request size helpers in wire.rs and exposed active WireLimits on Guest in guest.rs so blaze-comptime-sys enforces exact protocol v3 payload, path, env, spawn, stream, and random-reply limits before framing requests.",
+      "files": [
+        "crates/blaze-comptime/src/guest.rs",
+        "crates/blaze-comptime/src/wire.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P2",
+      "summary": "Custom unusually small WireLimits can still reject valid file operations during CBOR serialization, and macro output cap equals raw frame body cap (7 bytes of CBOR framing overhead at upper boundary)",
+      "files": [
+        "crates/blaze-comptime/src/wire.rs",
+        "crates/blaze-comptime/src/host.rs"
+      ],
+      "blocked_by": null
+    }
+  ],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Canonical sans-IO compile-time host/guest protocol v3, grants, deterministic execution model, type reflection, and impl_for core shared by 9 workspace callers."
+  },
+  "conclusions": [
+    "Full protocol v3, host/guest/grant state machine, type layout, and impl_for audit cleared all P0/P1 issues (#3922).",
+    "Cross-crate seam audit with blaze-comptime-sys verified protocol v3 framing, all 24 request / 12 reply tags, and all 10 SysError mappings, and exposed exact WireLimits sizing helpers (#3944)."
+  ]
+}

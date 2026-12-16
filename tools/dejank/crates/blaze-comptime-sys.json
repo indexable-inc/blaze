@@ -1,0 +1,54 @@
+{
+  "crate": "blaze-comptime-sys",
+  "status": "clean",
+  "wave": 3,
+  "last_pr": 3944,
+  "fixed": [
+    {
+      "pr": 3922,
+      "lane": "H34",
+      "severity": "P1",
+      "summary": "Harden C-ABI entry points, reentrancy guards, Darwin/Linux stat & dirent layouts, descriptor/pipe lifecycle, env/spawn snapshots, and bounds validation",
+      "mechanism": "Added atomic reentrancy guard before borrowing layer, isolated exported data words, typed C entry points, validated slice/read/iovec bounds copying initialized prefixes only, corrected Darwin/Linux stat and dirent layouts/termination, independent copy-state handles and env mutation copies, writable argv provenance, native poll widths and variadic syscall dispatch, and fresh session on callback replacement in child.rs and c_export.rs; hardened live shared file contents, post-mutation path updates, host answer/length validation, fd/dup/pipe/status-flag/EOF lifecycle, shared-offset race guards, access-mode/append/truncate/pwrite checks, indexed env lookup with NUL validation, and snapshotted spawn actions with deferred child publication in sys.rs.",
+      "files": [
+        "crates/blaze-comptime-sys/src/c_export.rs",
+        "crates/blaze-comptime-sys/src/child.rs",
+        "crates/blaze-comptime-sys/src/sys.rs",
+        "crates/blaze-comptime-sys/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 3944,
+      "lane": "H88",
+      "severity": "P1",
+      "summary": "Fix pipe request/reply lockstep framing, Cwd(None) startup, local wire-limit pre-flights, chunked getrandom, realpath(NULL) C allocation, and readdir_r bounds",
+      "mechanism": "Rejected unsolicited trailing pipe reply bytes while preserving fragmented frame reassembly and truncated-EOF classification in c_export.rs; allowed valid Cwd(None) grants to complete startup (failing relative lookups with ENOENT and supporting absolute spawn chdir) and enforced local pre-flight wire bounds on paths, env, spawn, stream writes, and /dev/null in sys.rs; chunked large getrandom/getentropy requests with accurate partial reporting, allocated C-owned NUL-terminated memory for realpath(_, NULL) compatible with system free, and capped readdir_r writes to caller-guaranteed capacity (distinguishing Darwin ERANGE from field overflow) in child.rs; added focused regression tests in c_export.rs, child.rs, and tests.rs.",
+      "files": [
+        "crates/blaze-comptime-sys/src/c_export.rs",
+        "crates/blaze-comptime-sys/src/child.rs",
+        "crates/blaze-comptime-sys/src/sys.rs",
+        "crates/blaze-comptime-sys/src/tests.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P3",
+      "summary": "Pipe transport cannot distinguish unsolicited replies arriving strictly after pre-send poll without protocol request IDs; Linux x86_64 st_blksize writes low 32 bits of zero-initialized 64-bit field (correct on little-endian)",
+      "files": [
+        "crates/blaze-comptime-sys/src/c_export.rs",
+        "crates/blaze-comptime-sys/src/child.rs"
+      ],
+      "blocked_by": null
+    }
+  ],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Canonical child-side POSIX/C-ABI system layer over blaze-comptime protocol v3 used by blaze-cli, blaze-launch-rt, blaze-launcher, and blaze-proc-macro."
+  },
+  "conclusions": [
+    "Full child C-ABI, descriptor lifecycle, stat/dirent layout, and spawn/env hardening completed (#3922).",
+    "Cross-crate seam audit with blaze-comptime verified all 148 macOS / 157 Linux C exports, protocol v3 framing, errno tables, and stat/dirent ABI, and fixed all 6 transport/startup/limit/C-ABI edge cases with regression tests (#3944)."
+  ]
+}

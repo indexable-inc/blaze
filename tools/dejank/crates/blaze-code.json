@@ -1,0 +1,58 @@
+{
+  "crate": "blaze-code",
+  "status": "clean",
+  "wave": 3,
+  "last_pr": 3944,
+  "fixed": [
+    {
+      "pr": 3922,
+      "lane": "H34",
+      "severity": "P1",
+      "summary": "Harden AArch64 relocation/instruction checks, bzdata02 datum validation, EH/unwind frame bounds, and TLS layout invariants",
+      "mechanism": "Added checked alignment, bounds, relocation, and PC-relative displacement/target arithmetic in a64.rs; rejected ldr xzr GOT relocations (preserving loop polls) and invalid shifts/register aliases; enforced datum sentinel, count, canonical padding, NUL, section-overflow, and relocation-address checks in datum.rs; validated unwind frames, saved registers, ranges, LSDA sizing, and partial rows in eh.rs and unwind.rs; enforced TLS alignment, initialization, rounding, and capacity invariants in tls.rs.",
+      "files": [
+        "crates/blaze-code/src/a64.rs",
+        "crates/blaze-code/src/a64_tests.rs",
+        "crates/blaze-code/src/datum.rs",
+        "crates/blaze-code/src/datum_tests.rs",
+        "crates/blaze-code/src/eh.rs",
+        "crates/blaze-code/src/eh_tests.rs",
+        "crates/blaze-code/src/tls.rs",
+        "crates/blaze-code/src/unwind.rs"
+      ]
+    },
+    {
+      "pr": 3944,
+      "lane": "H88",
+      "severity": "P1",
+      "summary": "Canonicalize Space and TrapKind wire byte codecs, const-decode trap codes with Reason::symbol_name, and unify datum MOST_ALIGN",
+      "mechanism": "Exposed canonical exhaustive Space::ALL/wire_byte/from_wire_byte (delegating Space::byte and Space::from_byte) and TrapKind::ALL/wire_byte/from_wire_byte in record.rs matching exact blaze-export, blaze-tier, and blaze-ladder tags; converted Reason::of/code/says, brk, and is_blr to const fn with exhaustive Reason::symbol_name in trap.rs; delegated datum::MOST_ALIGN directly to record::MOST_PART_ALIGN in datum.rs; added exhaustive byte-domain, trap-code, and alignment regression tests.",
+      "files": [
+        "crates/blaze-code/src/datum.rs",
+        "crates/blaze-code/src/record.rs",
+        "crates/blaze-code/src/trap.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P3",
+      "summary": "Switch downstream duplicate Space/TrapKind wire tag tables (blaze-export, blaze-tier, blaze-ladder) and trap code table (blaze-core) onto blaze-code canonical APIs (architecture.json dedup #4/#5, tuple #10)",
+      "files": [
+        "crates/blaze-code/src/record.rs",
+        "crates/blaze-code/src/trap.rs"
+      ],
+      "blocked_by": "Downstream crate lanes (blaze-export, blaze-tier, blaze-ladder, blaze-core)"
+    }
+  ],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Canonical leaf #![no_std] #![forbid(unsafe_code)] #![blaze::sans_io] owner for code-record value types, Space/TrapKind/Reason wire encodings, AArch64 instruction helpers, bzdata02 datums, TLS descriptors, and unwind/EH tables."
+  },
+  "conclusions": [
+    "Full crate hardening cleared all AArch64 encoding, datum validation, EH/unwind, and TLS P0/P1 defects (#3922).",
+    "Canonical Space::wire_byte/from_wire_byte, TrapKind::wire_byte/from_wire_byte, const trap decoding with Reason::symbol_name, and unified MOST_ALIGN are in place with exhaustive unit tests (#3944).",
+    "Cross-crate alignment, ABI, and layout seam audit against blaze-ty and blaze-whole-opt confirmed zero mismatches (#3944)."
+  ]
+}

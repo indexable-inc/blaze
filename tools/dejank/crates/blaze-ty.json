@@ -1,0 +1,80 @@
+{
+  "crate": "blaze-ty",
+  "status": "clean",
+  "wave": 3,
+  "last_pr": 3944,
+  "fixed": [
+    {
+      "pr": 3922,
+      "lane": "H34",
+      "severity": "P1",
+      "summary": "Harden packed handle bounds, hash mixing, arena/snapshot rollback, inference/relate/fold soundness, and domain layout/effect/region/union checks",
+      "mechanism": "Enforced 30-bit packed handle bounds and list-tag rejection, full-key hash mixing, arena insertion/remap/trailing-word/alias-predicate/impl-index validation, checked universe increments and foreign-snapshot guards, rollback-safe goal/constraint cursors, escaping bound-var checks, exact deep-binder and structural-const memoization, shift-overflow propagation, and incremental property counters with rollback; hardened pod/soa/record/product-row/type-desc layout arithmetic, JSON escape and reflection handle validation, pattern domain/niche/length proofs, indexed cycle-safe region lattice and bounded arena escape traversal, open-row/lifetime unification, conservative union overlap and narrowing masks, ULP budgets, quantized casts, and effect/context/mode/out-ref/view/syscall/unsafe-cap containment.",
+      "files": [
+        "crates/blaze-ty/src/canonical.rs",
+        "crates/blaze-ty/src/context_ty.rs",
+        "crates/blaze-ty/src/cx.rs",
+        "crates/blaze-ty/src/effect_ty.rs",
+        "crates/blaze-ty/src/error.rs",
+        "crates/blaze-ty/src/fold.rs",
+        "crates/blaze-ty/src/hash.rs",
+        "crates/blaze-ty/src/ids.rs",
+        "crates/blaze-ty/src/impl_index.rs",
+        "crates/blaze-ty/src/infer.rs",
+        "crates/blaze-ty/src/inline_closure.rs",
+        "crates/blaze-ty/src/lit_union.rs",
+        "crates/blaze-ty/src/memo.rs",
+        "crates/blaze-ty/src/mode_ty.rs",
+        "crates/blaze-ty/src/numeric_contract.rs",
+        "crates/blaze-ty/src/out_ref_ty.rs",
+        "crates/blaze-ty/src/pat_ty.rs",
+        "crates/blaze-ty/src/pod_ty.rs",
+        "crates/blaze-ty/src/product_row.rs",
+        "crates/blaze-ty/src/properties.rs",
+        "crates/blaze-ty/src/quant_ty.rs",
+        "crates/blaze-ty/src/record_ty.rs",
+        "crates/blaze-ty/src/region_lattice.rs",
+        "crates/blaze-ty/src/region_ty.rs",
+        "crates/blaze-ty/src/relate.rs",
+        "crates/blaze-ty/src/snapshot.rs",
+        "crates/blaze-ty/src/soa_ty.rs",
+        "crates/blaze-ty/src/syscall_ty.rs",
+        "crates/blaze-ty/src/tests.rs",
+        "crates/blaze-ty/src/type_desc.rs",
+        "crates/blaze-ty/src/type_set.rs",
+        "crates/blaze-ty/src/tys.rs",
+        "crates/blaze-ty/src/unified.rs",
+        "crates/blaze-ty/src/union_ty.rs",
+        "crates/blaze-ty/src/unsafe_cap.rs",
+        "crates/blaze-ty/src/view_ty.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P2",
+      "summary": "Pattern endpoints use i128 (constraining high unsigned u128 endpoints) and pointer-sized pattern domains follow host width",
+      "files": [
+        "crates/blaze-ty/src/pat_ty.rs"
+      ],
+      "blocked_by": null
+    },
+    {
+      "severity": "P3",
+      "summary": "Deduplicate SyscallSet bitmask definition against blaze-sys::effects::DomainMask (architecture.json tuple #7; bit assignments verified identical)",
+      "files": [
+        "crates/blaze-ty/src/syscall_ty.rs"
+      ],
+      "blocked_by": "Cross-crate manifest wiring to blaze-sys"
+    }
+  ],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Cohesive type representation, inference, unification, layout/domain type rules, and reflection descriptors shared across typeck, effects, consteval, bootstrap, and ladder."
+  },
+  "conclusions": [
+    "Full core and domain type-system hardening cleared all P0/P1 handle, rollback, memoization, layout, pattern, region, union, and capability defects (#3922).",
+    "Cross-crate seam audit in #3944 confirmed alignment bounds, discriminants/niches, and Tuple #7 syscall bitmasks match blaze-code, blaze-whole-opt, and blaze-sys with zero mismatches."
+  ]
+}
